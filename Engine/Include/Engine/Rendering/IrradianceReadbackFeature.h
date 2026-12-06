@@ -5,17 +5,18 @@
 
 #include <cstdint>
 
+namespace GameEngine::Mathematics
+{
+struct Vector3;
+}
+
 namespace GameEngine::Engine::Renderer
 {
 class ImageBasedLightingFeature;
 
-// The image-based light on an up-facing surface, in lux: what the scene's IBL irradiance cube
-// holds, whichever environment source baked it — the sky (SkyEnvironmentSource), or a scene
-// reflection probe the camera stands in (SceneReflectionProbeEnvironmentSource), which then lights
-// the scene instead of the sky. Each source copies the centre texels of the cube's +Y face into a
-// readback ring right after its diffuse convolve, so the value changes only when a bake reruns,
-// which is only when the environment changes; it is never metered per frame. A consumer that
-// arrives on a steady environment gets one copy of the cube as it rests (DeclareRestingCopy).
+// The IBL irradiance on an up-facing surface, in lux, from the cube the sky or a probe baked. The cube is on
+// world axes and the up is the sky bake eye's (+Y on a flat planet). A source copies the texels at that up
+// after each bake, never per frame; a consumer on a steady environment gets one copy (DeclareRestingCopy).
 //
 // Off until a consumer creates it (RenderServices::EnsureFeature): without the feature no source
 // declares a copy and nothing is paid.
@@ -35,13 +36,11 @@ class ImageBasedLightingFeature;
 class IrradianceReadbackFeature final : public IRenderFeature
 {
   public:
-    // The copied block: kTexelSpan x kTexelSpan RGBA16F texels straddling the centre of the
-    // +Y face, one row per kRowPitchBytes (the copy row alignment D3D12 and WebGPU require).
+    // The copied block: kTexelSpan x kTexelSpan RGBA16F texels straddling the up, inside the face
+    // that holds it, one row per kRowPitchBytes (the copy row alignment WebGPU requires).
     static constexpr uint32_t kTexelSpan = 2;
     static constexpr uint32_t kRowPitchBytes = 256;
     static constexpr uint32_t kSlotBytes = kRowPitchBytes * kTexelSpan;
-    // Array layer of the +Y face in the cube (+X, -X, +Y, -Y, +Z, -Z).
-    static constexpr uint32_t kUpFaceLayer = 2;
 
     IrradianceReadbackFeature();
     ~IrradianceReadbackFeature() override;
@@ -55,12 +54,12 @@ class IrradianceReadbackFeature final : public IRenderFeature
     void DeclareRestingCopy(Rendering::IDevice& device, Rendering::RenderGraph::RGFrame& frame,
                             const ImageBasedLightingFeature& ibl);
 
-    // Declares the copy of `irradianceCube`'s up-facing centre texels into the next ring slot.
-    // `cubeSize` is the cube's face width in texels; `bakeDigest` is the sky input digest the
-    // cube was baked for, carried with the slot.
+    // Declares the copy of `irradianceCube`'s texels at the unit world direction `up` into the next
+    // ring slot. `cubeSize` is the cube's face width in texels; `bakeDigest` is the sky input digest
+    // the cube was baked for, carried with the slot.
     void DeclareCopy(Rendering::IDevice& device, Rendering::RenderGraph::RGFrame& frame,
                      Rendering::RenderGraph::RGTexture irradianceCube, uint32_t cubeSize,
-                     uint64_t bakeDigest);
+                     const Mathematics::Vector3& up, uint64_t bakeDigest);
 
     void OnFrameSubmittedRG(Rendering::RenderGraph::RGFrame& frame,
                             const Rendering::IDevice::GpuSyncToken& token) override;

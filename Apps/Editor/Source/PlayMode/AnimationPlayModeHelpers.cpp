@@ -6,7 +6,6 @@
 #include "AssetCore/Asset.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
-#include "Components/Hierarchy.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "Engine/Rendering/TimelinePlayback.h"
@@ -22,27 +21,7 @@ namespace GameEngine::Editor
 void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root,
                               std::vector<ECS::EntityHandle>& out)
 {
-    out.clear();
-    if (!root.IsValid())
-        return;
-
-    std::vector<ECS::EntityHandle> queue;
-    queue.push_back(root);
-    out.push_back(root);
-
-    for (size_t qi = 0; qi < queue.size(); ++qi)
-    {
-        const ECS::EntityHandle cur = queue[qi];
-        world.Query<ECS::Read<Components::Parent>>().IncludeDisabled().Each(
-            [&](ECS::EntityHandle child, const Components::Parent& p)
-            {
-                if (p.Entity == cur)
-                {
-                    queue.push_back(child);
-                    out.push_back(child);
-                }
-            });
-    }
+    Engine::Renderer::CollectEntitiesInSubtree(world, root, out);
 }
 
 GUID FindFirstModelGuidInSubtree(ECS::World& world,

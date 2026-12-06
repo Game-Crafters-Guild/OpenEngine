@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -61,6 +62,9 @@ struct PackageManifest
     // them). A build ships them, with their own references, when a built scene or
     // prefab uses the component.
     std::map<std::string, std::vector<std::string>> RuntimeAssets;
+    // "publicInclude": package-relative folders of public headers; a folder with an "Editor"
+    // segment is of the editor half. Absent: "Include" under each C++ module root. Empty: none.
+    std::optional<std::vector<std::string>> PublicInclude;
     std::vector<std::string> Platforms;
     bool EnabledByDefault = true;
 };

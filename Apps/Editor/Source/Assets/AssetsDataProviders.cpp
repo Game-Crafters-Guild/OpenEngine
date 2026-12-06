@@ -5,6 +5,8 @@
 #include "UI/SmartFolder/SmartFolderManager.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "VCSIntegration/IVCSIntegration.h"
+#include "Types/Fnv1a.h"
+#include "Types/FormatNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "VCSIntegration/VCSFileStatus.h"
@@ -14,7 +16,6 @@
 #include <iomanip>
 #include <iterator>
 #include <sstream>
-#include <unordered_map>
 #include <cstring>
 #include "Image/ImageHeader.h"
 #include "Logger/Logger.h"
@@ -65,31 +66,6 @@ static bool GetImageDimensions(const std::filesystem::path& path, int& outWidth,
     return true;
 }
 
-static std::string FormatByteSize(uintmax_t bytes)
-{
-    const double kb = 1024.0;
-    const double mb = kb * 1024.0;
-    const double gb = mb * 1024.0;
-    std::ostringstream oss;
-    oss.setf(std::ios::fixed);
-    if (bytes >= (uintmax_t)gb)
-    {
-        oss << std::setprecision(1) << (bytes / gb) << " GB";
-    }
-    else if (bytes >= (uintmax_t)mb)
-    {
-        oss << std::setprecision(1) << (bytes / mb) << " MB";
-    }
-    else if (bytes >= (uintmax_t)kb)
-    {
-        oss << std::setprecision(0) << (bytes / kb) << " KB";
-    }
-    else
-    {
-        oss << bytes << " B";
-    }
-    return oss.str();
-}
 
 static std::string FormatTime(const std::filesystem::file_time_type& ft)
 {
@@ -846,18 +822,6 @@ AssetsGridDataProvider::AssetsGridDataProvider() {
 
 namespace
 {
-static uint64_t Fnv1a64(const char* data, size_t len)
-{
-    // 64-bit FNV-1a
-    uint64_t hash = 1469598103934665603ull;
-    for (size_t i = 0; i < len; ++i)
-    {
-        hash ^= (uint64_t)(unsigned char)data[i];
-        hash *= 1099511628211ull;
-    }
-    return hash;
-}
-
 static uint64_t StableHashPath(const std::filesystem::path& p)
 {
     std::error_code ecAbs;
@@ -867,7 +831,7 @@ static uint64_t StableHashPath(const std::filesystem::path& p)
         abs = p;
     }
     const std::string key = abs.lexically_normal().generic_string();
-    return Fnv1a64(key.data(), key.size());
+    return Hashing::Fnv1a64(key);
 }
 } // namespace
 
@@ -956,7 +920,7 @@ void AssetsGridDataProvider::ApplySort(const SortDescriptor& desc) {
 
     // Precompute VCS status priorities once per sort (avoid per-compare cache lookups).
     // GetFileStatus() is expected to be non-blocking (cached) for UI safety.
-    std::unordered_map<GridId, int> vcsPriorityById;
+    FastHashMap<GridId, int> vcsPriorityById;
     if (m_Sort.field == SortDescriptor::Field::Git)
     {
         if (auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration(); vcs && vcs->IsRepository())
@@ -1199,8 +1163,8 @@ AssetsGridDataProvider::ProjectSearchScan AssetsGridDataProvider::ScanProjectFor
 {
     std::vector<Item> dirs;
     std::vector<Item> files;
-    std::unordered_set<std::string> registeredPaths;
-    std::unordered_set<GridId> usedIds;
+    FastHashSet<std::string> registeredPaths;
+    FastHashSet<GridId> usedIds;
     const size_t expectedAssets = registry ? registry->GetAssetCount() : 0;
     registeredPaths.reserve(expectedAssets);
     usedIds.reserve(expectedAssets + 128);
@@ -1325,11 +1289,11 @@ void AssetsGridDataProvider::ApplyFilter()
 
 void AssetsGridDataProvider::LoadSearchFilesystemSupplement(
     const std::filesystem::path& dir,
-    const std::unordered_set<std::string>& registeredPaths,
+    const FastHashSet<std::string>& registeredPaths,
     const TagSortKeyResolver& tags,
     std::vector<Item>& outDirs,
     std::vector<Item>& outFiles,
-    std::unordered_set<GridId>& usedIds)
+    FastHashSet<GridId>& usedIds)
 {
     std::error_code ec;
     for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::end(it); ++it) {
@@ -1411,7 +1375,7 @@ AssetsGridDataProvider::DirectoryScan AssetsGridDataProvider::ScanDirectory(cons
     if (!scan.Exists)
         return scan;
 
-    std::unordered_set<GridId> usedIds;
+    FastHashSet<GridId> usedIds;
     usedIds.reserve(128);
     usedIds.insert(kUpEntryId);
 
@@ -1522,7 +1486,7 @@ bool AssetsGridDataProvider::ApplyDirectoryScan(DirectoryScan scan, uint64_t gen
         }
     }
 
-    std::unordered_set<GridId> usedIds;
+    FastHashSet<GridId> usedIds;
     usedIds.reserve(scan.Dirs.size() + scan.Files.size() + 1);
     usedIds.insert(kUpEntryId);
     for (const Item& item : scan.Dirs)
@@ -1554,7 +1518,7 @@ void AssetsGridDataProvider::LoadFiles(const std::vector<std::filesystem::path>&
     m_IndexById.clear();
     m_AllItems.clear();
 
-    std::unordered_set<GridId> usedIds;
+    FastHashSet<GridId> usedIds;
     usedIds.reserve(files.size() + 1);
     usedIds.insert(kUpEntryId);
 
@@ -1648,7 +1612,7 @@ void AssetsGridDataProvider::LoadRemoteItems(const std::vector<std::pair<std::fi
     m_IndexById.clear();
     m_AllItems.clear();
 
-    std::unordered_set<GridId> usedIds;
+    FastHashSet<GridId> usedIds;
     usedIds.insert(kUpEntryId);
 
     if (pathAndLabelPairs.empty() && !typeKey.empty())
@@ -1713,7 +1677,7 @@ void AssetsGridDataProvider::AppendRemoteItems(
     if (m_AllItems.size() == 1u && m_AllItems[0].id == kLoadingPlaceholderId)
         return;
 
-    std::unordered_set<GridId> usedIds;
+    FastHashSet<GridId> usedIds;
     for (const Item& it : m_AllItems)
         usedIds.insert(it.id);
 
@@ -1763,7 +1727,7 @@ void AssetsGridDataProvider::LoadVirtualFolders(
     m_IndexById.clear();
     m_AllItems.clear();
 
-    std::unordered_set<GridId> usedIds;
+    FastHashSet<GridId> usedIds;
     usedIds.insert(kUpEntryId);
 
     // ".." entry if a parent path is given
@@ -1849,7 +1813,7 @@ void AssetsGridDataProvider::SetMissingAssetTracker(MissingAssetTracker* tracker
     m_MissingAssetTracker = tracker;
 }
 
-void AssetsGridDataProvider::InjectPhantomsForCurrentDir(std::unordered_set<GridId>& usedIds) {
+void AssetsGridDataProvider::InjectPhantomsForCurrentDir(FastHashSet<GridId>& usedIds) {
     if (!m_MissingAssetTracker || m_CurrentDir.empty())
         return;
 

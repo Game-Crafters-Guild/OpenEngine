@@ -21,7 +21,7 @@ void main()
         return;
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
     float depth = texelFetch(uDepth, pixel, 0).r;
-    vec3 position = GE_DDGIWorldPositionAt(uv, depth, invProj, invView);
+    vec3 position = GE_DDGIPositionAt(uv, depth, invProj, invView);
     normals[pixel.y * size.x + pixel.x] = vec4(GE_DDGINormalFromDepth(
         uDepth, uv, depth, position, cameraPosition.xyz - position, invProj, invView), 1.0);
 }

@@ -2,7 +2,7 @@
 // shared albedo resolve both terrain surfaces run. Pure math — no Vulkan device.
 //
 // These tests execute the SHIPPED shader code. The lattice block of that include is extracted
-// verbatim at build time (Tests/ExtractShaderBlock.cmake) and compiled as C++ through GlslShim.h,
+// verbatim at build time (cmake/ExtractShaderBlock.cmake) and compiled as C++ through GlslShim.h,
 // so editing the shader edits what runs here. A hand-written mirror could not do that: it drifts,
 // and a regex over the shader text proves only that a function exists, not that it is used.
 //

@@ -30,19 +30,19 @@ struct TerrainShadowMap
     Rendering::RenderGraph::RGTexture FieldLit{};
     uint32_t FieldLitBindlessIndex = 0;
     uint32_t FieldLitLevels = 0;
-    // The terrain's height texture (one texel per lattice sample) and its bindless index.
-    Rendering::TextureHandle HeightTexture{};
-    uint32_t HeightBindlessIndex = 0;
-    // The terrain's corner (world X, Z), the world height of normalized 0 and meters per normalized
-    // height unit.
+    // The ground map (R32F, the map's grid): the ground each sample's clearance is measured from, in
+    // meters above BaseY, the ground the terrain draws there. Every receiver measures its own height
+    // from it. As imported into the publishing frame's render graph, and its bindless index.
+    Rendering::RenderGraph::RGTexture Ground{};
+    uint32_t GroundBindlessIndex = 0;
+    // The terrain's corner (world X, Z) and the world height of normalized 0.
     double TerrainX = 0.0;
     double TerrainZ = 0.0;
     double BaseY = 0.0;
-    float HeightScale = 0.0f;
     // The extent (meters) a receiver must be inside to be on the terrain: the authored size.
     float ExtentX = 0.0f;
     float ExtentZ = 0.0f;
-    // The extent (meters) the height texture spans: a tiled terrain's whole tiles, at least the extent.
+    // The extent (meters) the terrain's lattice spans: a tiled terrain's whole tiles, at least the extent.
     float HeightSpanX = 0.0f;
     float HeightSpanZ = 0.0f;
     // The grid (GE_TerrainShadowGrid): its center is the center of the height span; u runs along the

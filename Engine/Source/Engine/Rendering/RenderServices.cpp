@@ -18,7 +18,9 @@
 #include "Engine/Rendering/MaterialBinder.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
+#include "Engine/Rendering/MeshPoolGroupPlan.h"
 #include "Engine/Rendering/MeshReprovisionSource.h"
+#include "Engine/Rendering/ModelRenderSetup.h"
 #include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
 #include "Rendering/Materials/MaterialBuildService.h"
@@ -213,16 +215,17 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
     // as m_Device in Shutdown so a ReleaseView during the teardown window still
     // frees per-view GPU buffers through a live device.
     m_ViewRegistry.SetDevice(m_Device);
-    // The one cross-subsystem lifecycle edge (sec 3.3): ReleaseView clears the
-    // view's draw-builder submissions, temporal history and scatter buffers
-    // after tearing down its own state.
-    m_ViewRegistry.SetViewReleasedCallback(
+    // ReleaseView clears the view's draw-builder submissions, temporal history, scatter buffers, kept world pass
+    // names and frame graph values after it tears down its own state.
+    m_ViewReleasedSubscription = m_ViewRegistry.RegisterViewReleased(
         [this](Rendering::ViewId id)
         {
             m_WorldDrawBuilder.ClearView(id);
             m_ViewTemporalHistory.ReleaseView(id);
             if (m_DrawStreamBuilder)
                 m_DrawStreamBuilder->ReleaseView(static_cast<uint32_t>(id));
+            ReleaseWorldPassNames(id);
+            m_ViewFrameRG.erase(id);
         });
     Rendering::IDevice* const dev = m_Device;
 
@@ -255,8 +258,8 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
         if (v >= kMinRenderScale && v <= kMaxRenderScale)
             SetDefaultRenderScale(v);
         else
-            Logger::Log::Warning("GE_TAA_RENDER_SCALE '{}' out of range [{}, 1.0]; keeping {}", env,
-                                 kMinRenderScale, m_DefaultRenderScale);
+            Logger::Log::Warning("GE_TAA_RENDER_SCALE '{}' out of range [{}, {}]; keeping {}", env,
+                                 kMinRenderScale, kMaxRenderScale, m_DefaultRenderScale);
     }
 
     // Texture residency + binding service: bindless array, GPU texture cache,
@@ -271,13 +274,21 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
     m_MeshGPURegistry.SetGPUScene(m_GpuScene.get());
 
     // Register the shader loader BEFORE creating the GPUDrawStreamBuilder so
-    // its lazy CreatePipeline call (during Initialize) has a valid loader. The
-    // same loader serves the other compute loaders registered further down.
+    // its pipelines asked for at creation have a valid loader. The same loader
+    // serves the other compute loaders registered further down.
     Rendering::GPUDrawStreamBuilder::SetShaderLoader(&LoadCullingShaderFromAssets);
+
+    // The material stack (see MaterialSystem::Initialize). After TextureService::Initialize, which binds
+    // the registry reference before the registry initializes; before the draw stream builder, whose
+    // asks need the pipeline build dispatcher that the material system installs.
+    m_MaterialSystem.Initialize(m_Device, m_PerFrameWritePool, *m_Textures, *this,
+                                [this] { return ResolveWorldPassKeywordsForPrewarm(); });
 
     // Bucketer host driver. 8192 drawCmds/stream = ~200KB per slot
     // (drawCmd + count + indirection). 80-100 batches in a busy scene
     // -> ~16-20MB total. Larger scenes can bump this if needed.
+    // Created after the material system installs the device's pipeline build dispatcher, so that
+    // its pipelines asked for ahead build off this thread.
     try
     {
         m_DrawStreamBuilder = std::make_unique<Rendering::GPUDrawStreamBuilder>(m_Device);
@@ -286,6 +297,8 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
             Logger::Log::Warning(
                 "RenderServices::Initialize: GPUDrawStreamBuilder initialization failed; GPU-driven draw streams will retry lazily");
         }
+        if (m_Profile.UseGpuDrivenDraws)
+            m_DrawStreamBuilder->RequestPipelinesAhead(Rendering::MeshPoolGroupPlan::ConsolidationEnabled());
     }
     catch (const std::exception& e)
     {
@@ -300,16 +313,6 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
             "RenderServices::Initialize: GPUDrawStreamBuilder initialization unknown exception");
         m_DrawStreamBuilder.reset();
     }
-
-    // The material stack (A1.3): prewarm/binder/variants construction, the eager
-    // compiler creation, and the registry init + pre-unregister callback wiring
-    // all live behind the facade now. Placed here (the old registry-init point)
-    // so TextureService::Initialize above still binds the registry reference
-    // before the registry is initialized, exactly as before; the binder/variants/
-    // prewarm construction moved down from the top of Initialize (nothing between
-    // touches them). See MaterialSystem::Initialize.
-    m_MaterialSystem.Initialize(m_Device, m_PerFrameWritePool, *m_Textures, *this,
-                                [this] { return ResolveWorldPassKeywordsForPrewarm(); });
 
     // Per-frame double-buffered SSBO pools for material params and bone palettes.
     if (!InitializePerFrameWritePool())
@@ -362,10 +365,11 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
     // Device-aware defaults.
     // The criterion is the viewport transform, not the API: a backend whose
     // Y-up path inverts screen-space winding needs Clockwise. Vulkan does it
-    // with a negative viewport height; WebGPU's clip space is Y-up against a
-    // top-left framebuffer, which is the same inversion with no flag to set.
+    // with a negative viewport height; the clip space of WebGPU and Metal is Y-up
+    // against a top-left framebuffer, which is the same inversion with no flag to set.
     const Rendering::GraphicsAPI api = dev->GetAPI();
-    if (api == Rendering::GraphicsAPI::Vulkan || api == Rendering::GraphicsAPI::WebGPU)
+    if (api == Rendering::GraphicsAPI::Vulkan || api == Rendering::GraphicsAPI::WebGPU ||
+        api == Rendering::GraphicsAPI::Metal)
     {
         m_FrontFace = Rendering::FrontFace::Clockwise;
     }
@@ -379,8 +383,10 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
     // Pin to D32_FLOAT regardless of device "preferred" format.
     m_DepthFormat = Rendering::TextureFormat::D32_FLOAT;
 
-    // Defaults; callers can reconfigure
-    m_GpuScene->Initialize();
+    // The instance buffers grow with the scene; the limit is what the device addresses.
+    // GPU-driven profiles cull on the GPU (the culling pipeline below).
+    m_GpuScene->Initialize(Rendering::GPUScene::kMaxInstanceRows, Rendering::GPUScene::kMaxMeshRows,
+                           m_Profile.UseGpuDrivenDraws);
 
     // The eager MaterialCompiler creation moved into MaterialSystem::Initialize (A1.3).
 
@@ -399,6 +405,12 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
         {
             Logger::Log::Warning("RenderServices::Initialize: failed to create GPUCullingPipeline; GPU-driven culling will be disabled.");
         }
+        m_CullingStrategySelectedSubscription = m_ViewRegistry.RegisterCullingStrategySelected(
+            [this](const Rendering::ICullingStrategy& strategy)
+            {
+                if (m_GpuCullingPipeline)
+                    m_GpuCullingPipeline->RequestPipelinesOfStrategy(strategy);
+            });
     }
     else
     {
@@ -423,13 +435,11 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
 
     InstallAssetReloadInvalidators();
 
-    // Q6 device-lost re-provision (design §8): recreate the RenderServices-owned
-    // GPU resources after an in-place device rebuild. Fires on the render thread
-    // inside RebuildDevice while the device is AwaitingReprovision (usable). The
-    // registration is idempotent per id and persists across rebuilds; the callback
-    // guards on m_Device so a stray fire after Shutdown is a no-op.
-    m_Device->RegisterDeviceRebuiltCallback(
-        "RenderServicesReprovision", [this](Rendering::IDevice*) { OnDeviceRebuilt(); });
+    // Recreate the GPU resources this class owns after an in-place device rebuild. Each live
+    // RenderServices on the device holds its own registration; Shutdown drops it, so the device
+    // never calls a shut-down object.
+    m_DeviceRebuiltSubscription = m_Device->RegisterDeviceRebuiltCallback(
+        [this](Rendering::IDevice*) { OnDeviceRebuilt(); });
 
     Logger::Log::Info("[Startup] RenderServices::Initialize TOTAL: {:.1f}ms", MsSince(tRSStart));
     return true;
@@ -486,8 +496,6 @@ void RenderServices::CreateFallbackBuffers()
         Rendering::ViewParamsUBO vp{};
         ForwardLightUBO lightUbo{};
         std::memcpy(vp.ge_invProj, kIdentity4x4.Data(), 64);
-        std::memcpy(vp.ge_view, kIdentity4x4.Data(), 64);
-        std::memcpy(vp.ge_viewProj, kIdentity4x4.Data(), 64);
         std::memcpy(vp.ge_proj, kIdentity4x4.Data(), 64);
         // The relative frame of an eye at the world origin: sector (0,0,0).
         std::memcpy(vp.ge_viewRel, kIdentity4x4.Data(), 64);
@@ -499,10 +507,6 @@ void RenderServices::CreateFallbackBuffers()
         vp.ge_depthTerms[3] = 1.0f;
         vp.ge_viewRanges[0] = 0.1f;
         vp.ge_viewRanges[1] = 1000.0f;
-        vp.ge_cameraPosWS[0] = 0.0f;
-        vp.ge_cameraPosWS[1] = 0.0f;
-        vp.ge_cameraPosWS[2] = 0.0f;
-        vp.ge_cameraPosWS[3] = 0.0f;
         vp.ge_screenSize[0] = 1.0f;
         vp.ge_screenSize[1] = 1.0f;
         vp.ge_screenSize[2] = 1.0f;
@@ -902,14 +906,9 @@ bool RenderServices::InitializePerFrameWritePool()
 
 void RenderServices::OnDeviceRebuilt()
 {
-    // Fires on the render thread inside VulkanDevice::RebuildDevice, once the
-    // device is functional and AwaitingReprovision (usable for GPU ops; rendering
-    // stays suppressed). Guard a stray fire after Shutdown — the device-rebuilt
-    // callback persists on the device, which can outlive this RenderServices in
-    // teardown ordering.
-    if (!m_Device)
-        return;
-
+    // Fires on the render thread inside VulkanDevice::RebuildDevice, once the device is usable: AwaitingReprovision,
+    // or Healthy when another RenderServices on the device re-provisioned first. No frame records before every
+    // callback has run. Only while m_DeviceRebuiltSubscription is held, so m_Device is set.
     const auto tReprovStart = std::chrono::steady_clock::now();
     Logger::Log::Warning(
         "RenderServices::OnDeviceRebuilt: re-provisioning RenderServices-owned GPU resources (Q6 slice 3a+4)");
@@ -1055,13 +1054,7 @@ void RenderServices::OnDeviceRebuilt()
     // 10. Render features (§8-completion): each feature that caches persistent GPU
     //     resources outside the per-frame render graph overrides OnDeviceRebuilt to
     //     drop its dead handles here so the first resumed frame binds live resources.
-    //     Covered engine features: ShadowMapRenderFeature (samplers + per-view maps),
-    //     ImageBasedLightingFeature (env cubes + BRDF LUT, re-armed for re-bake),
-    //     SkyRenderFeature (atmosphere LUTs), RetargetRenderFeature (retarget SSBOs),
-    //     LensFlareRenderFeature (mapped instance rings + atlas sampler),
-    //     ExposureReadbackFeature and IrradianceReadbackFeature (mapped readback
-    //     rings). Features holding only RG-transient resources inherit the default
-    //     no-op.
+    //     Features holding only RG-transient resources inherit the default no-op.
     //
     //     Module-owned features: CBTTerrain's CBTRenderFeature now overrides this — it
     //     forgets its dead kernel pipelines + instance buffers and re-arms its lazy
@@ -1069,19 +1062,12 @@ void RenderServices::OnDeviceRebuilt()
     //     PipelineHandle made SetPipeline a silent no-op and the following Dispatch
     //     aborted on "no compute pipeline bound".
     //
-    //     KNOWN DEVICE-RECOVERY GAP (follow-up, still NOT covered): the four remaining
-    //     MODULE-owned render features — Ocean, Terrain, TerrainGrass, VolumetricFog —
-    //     do not recover their rendering resources. They carry persistent GPU resources
-    //     (heightfield/wave buffers, fog froxel volumes + samplers, grass blade/instance
-    //     buffers) that a rebuild leaves dead; scenes using them will fault on the first
-    //     resumed frame until each adds an override. Unlike CBT, none of the four is a
-    //     pure handle-forget: each holds at least one resource with NO lazy re-create
-    //     path, so each needs its own Initialize-re-run design (Ocean's ~14 sub-objects
-    //     each latch their own m_Ready; Terrain's heightmap sampler + 3 one-shot bake
-    //     pipelines; TerrainGrass's blade VB/IB + atlas-params UBOs; fog's 3 samplers).
-    //     Tracked in the §8 inventory (q6 design doc).
-    //     TerrainGrass DOES override this, but only to drop its mapped placement-stats
-    //     readback ring; its rendering resources are still part of the gap above.
+    //     Terrain's TerrainRenderFeature and VolumetricFog's VolumetricFogRenderer override
+    //     it too: the terrain forgets every device object it holds; the fog forgets its
+    //     handles and clears its init gates, so its node's next Declare runs Initialize.
+    //
+    //     Ocean and TerrainGrass keep GPU resources that a rebuild leaves dead; neither
+    //     overrides this for them yet.
     ForEachFeature([&](IRenderFeature& feature) { feature.OnDeviceRebuilt(m_Device); });
 
     // 10b. Point-shadow atlas planners (RenderServices-owned, not feature-owned, so
@@ -1099,28 +1085,15 @@ void RenderServices::OnDeviceRebuilt()
         planner.Reset();
     }
     m_PointShadowAssignments.clear();
-    m_PointShadowAtlasLiveness.clear();
-    m_PointShadowCacheLogState.clear();
-
-    // 11. Render-pipeline node instances (Q6 slice 4, §8 class 7): each live
-    //     stream's RenderPipelineInstance owns node objects that lazily cache
-    //     device handles outside the per-frame render graph (AONode's GTAO
-    //     sampler, FullscreenShader/ComputeShader nodes' samplers). Those handles
-    //     are dead on the rebuilt device; force a full node re-instantiation on
-    //     the next Declare so the first resumed frame binds live resources.
-    m_FrameOrchestrator.OnDeviceRebuilt();
+    m_PointShadowAtlasLiveness.Clear();
+    m_PointShadowCacheLogState.Clear();
 
     const double reprovMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tReprovStart).count();
 
-    // Full re-provision chain complete (design §7 step 9): resume rendering. The
-    // device transitions AwaitingReprovision -> Healthy; RenderingLoop stops
-    // suppressing, and the first Healthy extraction takes the FULL lane (slice 3b
-    // force-dirtied every render column + set the escalation flag) to rebuild all
-    // records — the picture returns. NoteReprovisioned is CAS-guarded on
-    // AwaitingReprovision: if a SECOND device loss was observed mid-re-provision it
-    // already flipped health to Lost, so this is a no-op and the state machine
-    // drives the bounded rebuild retry (M3). We never resume on a partial recovery.
+    // Moves the device from AwaitingReprovision to Healthy. With more than one RenderServices on the device, the first
+    // call resumes it and a later call is a no-op; no frame records before RebuildDevice returns. After a second loss
+    // during the re-provision the health is Lost, the call is a no-op, and the device retries the rebuild.
     //
     // ECS-component-resident handles (EZTree/HLOD/morph runtime meshes) and the
     // change-gated extraction that draws them are restored by slice 3b's world-thread
@@ -1129,8 +1102,8 @@ void RenderServices::OnDeviceRebuilt()
     m_Device->NotifyReprovisionComplete();
     if (m_Device->GetDeviceHealth() == Rendering::DeviceHealth::Healthy)
         Logger::Log::Warning(
-            "RenderServices::OnDeviceRebuilt: full re-provision complete in {:.1f}ms — rendering RESUMED "
-            "(health=Healthy); first extraction rebuilds all records via slice-3b force-dirty.",
+            "RenderServices::OnDeviceRebuilt: re-provision complete in {:.1f}ms (health=Healthy); first extraction "
+            "rebuilds all records via slice-3b force-dirty.",
             reprovMs);
     else
         Logger::Log::Error(
@@ -1155,11 +1128,7 @@ void RenderServices::SetDefaultMSAASampleCount(uint32_t samples)
     // Clamp to what the device can actually create render targets with
     // (Apple GPUs cap at 4; an 8x texture there fails creation outright).
     if (m_Device != nullptr)
-    {
-        const uint32_t deviceMax = std::max(1u, m_Device->GetCapabilities().maxMSAASamples);
-        while (samples > deviceMax)
-            samples /= 2;
-    }
+        samples = CapMsaaSampleCount(samples, m_Device->GetCapabilities().maxMSAASamples);
     if (samples == m_AA.MsaaSamples)
         return;
 
@@ -1186,11 +1155,26 @@ void RenderServices::SetDefaultRenderScale(float scale)
     // ViewParamsUploadNode derives it per view from the actual extent ratio.
 }
 
+float RenderServices::WorldDensityDivisor() const
+{
+    // A density at or below 1 (a web canvas capped below one pixel per point) draws every pixel.
+    return m_DrawWorldAtFullDensity || m_PixelDensity <= 1.0f ? 1.0f : m_PixelDensity;
+}
+
 float RenderServices::ResolveViewRenderScale(Rendering::ViewId viewId) const
 {
-    if (const auto viewScale = m_ViewRegistry.GetViewRenderScale(viewId))
-        return *viewScale;
-    return m_DefaultRenderScale;
+    const std::optional<float> viewScale = m_ViewRegistry.GetViewRenderScale(viewId);
+    const float scale = viewScale.value_or(m_DefaultRenderScale);
+    const float divisor = WorldDensityDivisor();
+    if (divisor == 1.0f)
+        return scale;
+    return std::clamp(scale / divisor, kMinRenderScale, kMaxRenderScale);
+}
+
+void RenderServices::SetPixelDensity(float density)
+{
+    // NaN and non-positive values mean "not known": draw every pixel.
+    m_PixelDensity = density > 0.0f ? density : 1.0f;
 }
 
 void RenderServices::SetDynamicResolutionMode(DynamicResolutionMode mode)
@@ -1233,14 +1217,32 @@ void RenderServices::SetDynamicResolutionMode(DynamicResolutionMode mode)
 
 const DynamicResolutionConfig& RenderServices::GetDynamicResolutionConfig() const
 {
-    return m_DrsController.Config();
+    return m_DrsConfig;
 }
 
 void RenderServices::SetDynamicResolutionConfig(const DynamicResolutionConfig& config)
 {
     m_DrsController.Configure(config);
+    m_DrsConfig = m_DrsController.Config();
+    ConfigureDynamicResolutionRange();
     m_WarnedDrsUnreachable = false;
     m_WarnedDrsIneffective = false;
+}
+
+void RenderServices::ConfigureDynamicResolutionRange()
+{
+    // ResolveViewRenderScale clamps scale / divisor to kMinRenderScale. A minimum at kMinRenderScale x divisor keeps
+    // every scale the controller sets above that clamp, so the drawn ratio x divisor is the scale it set.
+    // The controller reaches only rungs MaxScale - n x QuantizeStep, so that minimum is moved up to the lowest rung at or above it.
+    DynamicResolutionConfig range = m_DrsConfig;
+    const float densityMinScale = kMinRenderScale * m_DrsDensityDivisor;
+    if (densityMinScale > range.MinScale)
+    {
+        constexpr float kRungTolerance = 1e-4f;
+        const float rungs = std::floor((range.MaxScale - densityMinScale) / range.QuantizeStep + kRungTolerance);
+        range.MinScale = range.MaxScale - rungs * range.QuantizeStep;
+    }
+    m_DrsController.Configure(range);
 }
 
 const DynamicResolutionController::Stats& RenderServices::GetDynamicResolutionStats() const
@@ -1262,7 +1264,21 @@ void RenderServices::UpdateDynamicResolution(const DynamicResolutionSample& samp
         return;
     m_DrsLastTickEpoch = appFrameEpoch;
 
-    const float scale = m_DrsController.Update(sample, deltaSeconds);
+    // The cost per quality-scale step changes with the density factor, so what the controller learnt before a change
+    // does not apply after it.
+    const float divisor = WorldDensityDivisor();
+    if (divisor != m_DrsDensityDivisor)
+    {
+        m_DrsDensityDivisor = divisor;
+        ConfigureDynamicResolutionRange();
+        m_DrsController.Reset(m_DefaultRenderScale);
+    }
+
+    // The sample holds the ratio the world was drawn at. The controller works in the quality scale it sets,
+    // so remove the density factor. An unknown ratio (0) stays unknown.
+    DynamicResolutionSample qualitySample = sample;
+    qualitySample.AppliedScale = sample.AppliedScale * divisor;
+    const float scale = m_DrsController.Update(qualitySample, deltaSeconds);
     SetDefaultRenderScale(scale);
 
     // Both notices latch for the episode and are re-armed only by a mode or
@@ -1272,15 +1288,19 @@ void RenderServices::UpdateDynamicResolution(const DynamicResolutionSample& samp
     // warning every few frames -- observed as 7 identical lines in 2 seconds
     // during the 2026-07-24 gate-scene run.
     const auto& stats = m_DrsController.GetStats();
+    // The density can raise the minimum above the game's. Then the notices tell why it differs from the game's.
+    const bool densityRaisedMinimum =
+        m_DrsDensityDivisor > 1.0f && m_DrsController.Config().MinScale > m_DrsConfig.MinScale;
     if (stats.ScalingIneffective && !m_WarnedDrsIneffective)
     {
         m_WarnedDrsIneffective = true;
         Logger::Log::Info(
             "RenderServices: dynamic resolution measured the render-scale lever as ineffective for "
-            "this content — driving {:.2f}..{:.2f} would save only {:.2f} ms against a {:.2f} ms "
+            "this content — driving {:.2f}..{:.2f}{} would save only {:.2f} ms against a {:.2f} ms "
             "target, so it is returning to full resolution. This frame is bound by "
             "resolution-independent work (geometry, shadows, UI), not fill.",
             m_DrsController.Config().MinScale, m_DrsController.Config().MaxScale,
+            densityRaisedMinimum ? " (its minimum is the lowest scale this screen's density allows)" : "",
             stats.EstimatedFullRangeSavingMs, m_DrsController.Config().TargetGpuMs);
     }
 
@@ -1289,11 +1309,13 @@ void RenderServices::UpdateDynamicResolution(const DynamicResolutionSample& samp
     {
         m_WarnedDrsUnreachable = true;
         Logger::Log::Warning(
-            "RenderServices: dynamic resolution is at its minimum scale ({:.2f}) and still over "
+            "RenderServices: dynamic resolution is at its minimum scale ({:.2f}{}) and still over "
             "the {:.2f} ms target (measured {:.2f} ms) — the cost that does not scale with "
             "resolution already exceeds the target; raise the target or reduce fixed-resolution "
             "work",
-            m_DrsController.Config().MinScale, m_DrsController.Config().TargetGpuMs,
+            m_DrsController.Config().MinScale,
+            densityRaisedMinimum ? ", the lowest scale this screen's density allows" : "",
+            m_DrsController.Config().TargetGpuMs,
             stats.SmoothedGpuMs);
     }
 }
@@ -1466,6 +1488,10 @@ void RenderServices::DrainPendingAssetInvalidations()
                 m_Textures->ReloadEmbeddedForModel(
                     inv.Guid, reloaded ? std::span<const EmbeddedImage>(reloaded->GetEmbeddedImages())
                                        : std::span<const EmbeddedImage>{});
+                // The reload dropped the model's material state; its parts with no material of their
+                // own keep drawing only if the state is built again (the slot table may have changed).
+                if (reloaded && !m_MeshGPURegistry.GetModelHandles(inv.Guid).empty())
+                    (void)RegisterLoadedModelRenderResources(*this, inv.Guid, *resident);
             }
             m_ModelsInvalidated.push_back(inv.Guid);
             // Bake reload keeps skeleton/clip ids stable while rest/IBM/keys
@@ -1493,6 +1519,9 @@ std::vector<GUID> RenderServices::TakeModelsInvalidated()
 
 void RenderServices::Shutdown()
 {
+    // A rebuild from here on must not re-provision what this teardown destroys.
+    m_DeviceRebuiltSubscription.Reset();
+    m_CullingStrategySelectedSubscription.Reset();
     // Detach asset-reload subscribers before tearing down anything they touch
     // (texture cache, mesh / model registries). Without this a late
     // AssetReloaded fired during shutdown could call into freed members. The
@@ -1578,7 +1607,7 @@ void RenderServices::Shutdown()
         }
     }
     m_FallbackBuffers.clear();
-    m_SortedTransparentByView.clear();
+    m_SortedTransparentByView.Clear();
     if (m_GpuScene)
         m_GpuScene->Shutdown();
 

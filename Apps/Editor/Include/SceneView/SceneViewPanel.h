@@ -2,18 +2,13 @@
 
 #include "UI/Controls/DockPanel.h"
 #include "UI/Interaction/ContextMenuManipulator.h"
-#include "UI/Interaction/DropTarget.h"
 
-#include "AssetCore/GUID.h"
-#include "ECS/Entity.h"
-#include "Engine/Rendering/ModelEntityFactory.h"
 #include "EditorChangeNotifications.h"
 #include "InspectorRegistry.h"
-#include "Mathematics/Vector3.h"
 #include "SceneView/SceneViewToolStrip.h"
+#include "SceneView/SceneViewport/SceneViewportDropServices.h"
 #include "SceneView/SceneViewport/SceneViewportHost.h"
 #include "UI/Controls/Widgets/SceneView/SceneViewMeasureOverlay.h"
-#include "UI/Interaction/Types.h"
 
 #include <array>
 #include <cstdint>
@@ -27,10 +22,6 @@
 
 namespace GameEngine {
 struct AssetLoadHandle;
-namespace Engine::Renderer
-{
-class RenderServices;
-}
 
 struct EditorContext;
 class INativeContextMenu;
@@ -39,7 +30,6 @@ class UIElement;
 class Label;
 class SceneCameraSettingsPopup;
 class SceneViewController;
-class SceneViewportEdits;
 class SceneViewport;
 struct SceneViewportBinding;
 struct SceneViewportMeasureSettings;
@@ -48,7 +38,7 @@ class SceneViewToolbar;
 class CameraBookmarksWidget;
 class DownloadPillOverlay;
 
-class SceneViewPanel : public DockPanel, public UI::Interaction::IDropTarget, private SceneViewportHost {
+class SceneViewPanel : public DockPanel, private SceneViewportHost {
 public:
     std::string_view DeclaredTabIconClass() const override { return "dock-scene-view-icon"; }
 
@@ -109,10 +99,6 @@ public:
     // used by bookmark widget
     UIElement* GetPreviewPopup() const { return m_BookmarkPreviewPopup; }
 
-    // Render Services from engine
-    Engine::Renderer::RenderServices* GetRenderServices() const { return ResolveRenderServices(); }
-    void SetRenderServices(Engine::Renderer::RenderServices* services) { m_RenderServices = services; }
-
     // Simple accessors for FPS-style navigation state
     bool IsLooking() const;
     bool IsOrbiting() const;
@@ -138,32 +124,17 @@ public:
     void OnPostLayout() override;
     void OnMountVisibilityChanged(bool isVisible) override;
 
-    bool AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const override;
-    bool HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out) const override;
-    UI::Interaction::DropFeedback CanDrop(const UI::Interaction::DropRequest& request) const override;
-    void PerformDrop(const UI::Interaction::DropRequest& request) override;
-    void SetDropPreview(const UI::Interaction::DropPreviewState& state) override;
-
-    // Called every frame from EditorApplication. If a billboard preview is active
-    // and the early download has completed, swaps the billboard for the real 3D model.
-    // Returns true if files were moved from cache to project assets.
-    bool PollDragPreviewDownload();
-
-    /// Capture hierarchy selection at drop time (before spawning entities).
-    void SetCaptureHierarchySelectionForDrop(
-        std::function<std::pair<std::vector<UI::Interaction::ItemId>, UI::Interaction::ItemId>()> cb)
+    /// The hierarchy selection before an asset drop on a pane, read before the drop adds an entity.
+    void SetCaptureHierarchySelectionForDrop(decltype(SceneViewportDropServices::CaptureSelection) callback)
     {
-        m_CaptureHierarchySelectionForDrop = std::move(cb);
+        m_DropServices.CaptureSelection = std::move(callback);
     }
 
-    /// After a successful drop: refresh the hierarchy, select the dropped roots and record the undo step through the edits.
-    /// Runs synchronously at end of PerformDrop so undo order stays before subsequent user actions.
-    void SetOnSceneAssetDropComplete(std::function<void(SceneViewportEdits&,
-                                                        const std::vector<ECS::EntityHandle>&,
-                                                        const std::vector<UI::Interaction::ItemId>&,
-                                                        UI::Interaction::ItemId)> cb)
+    /// After a drop on a pane: refresh the hierarchy, select the dropped roots and record the undo step through the
+    /// pane's edits. Runs before the drop returns, so the undo step comes before the next edit.
+    void SetOnSceneAssetDropComplete(decltype(SceneViewportDropServices::OnDropComplete) callback)
     {
-        m_OnSceneAssetDropComplete = std::move(cb);
+        m_DropServices.OnDropComplete = std::move(callback);
     }
 
     /// Called once when the scene view toolbar has been bound (UXML loaded asynchronously).
@@ -301,13 +272,6 @@ private:
     SceneViewport* BoundViewport(ViewportSlot slot) const;
     /// The pane whose slot shows `controller`, else the active pane.
     SceneViewport* BoundViewportFor(const SceneViewController* controller) const;
-    /// The world of the pane that shows the panel's current controller, or null without one.
-    ECS::World* BoundViewportWorld() const;
-    /// Hands a finished drop on `world` to the drop-complete callback with the viewport's edits.
-    void CompleteSceneAssetDrop(ECS::World& world,
-                                const std::vector<ECS::EntityHandle>& roots,
-                                const std::vector<UI::Interaction::ItemId>& selectionBefore,
-                                UI::Interaction::ItemId anchorBefore);
     void RegisterQuadSplitHandleEvents();
     void BeginQuadSplitDrag(UIElement* handle, QuadSplitDragAxis axis, UIEvent& ev);
     void UpdateQuadSplitDrag(UIEvent& ev);
@@ -316,34 +280,12 @@ private:
     void UpdateAssetPreviewVisual();
     void ApplyAssetPreviewBackground(const std::string& relOrEngine);
 
-    void ClearDropPreviewModel();
-    // Spawns a loaded model where a drop aimed: its entities, its exported materials, its
-    // place at the end of the hierarchy. Returns the root, or an invalid handle (logged)
-    // when the model did not load.
-    ECS::EntityHandle SpawnDroppedModel(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                        const GUID& modelGuid, const std::filesystem::path& modelPath,
-                                        const std::string& name, const Mathematics::Vector3& worldPos);
-    // Spawns a dropped model once its load has landed and records the drop
-    // (CompleteDeferredDrop). Runs from RunWhenAssetLoaded, which drops it when a scene
-    // opened meanwhile cleared the world the drop was aimed at.
-    void SpawnDeferredModelDrop(ECS::World* world, Engine::Renderer::RenderServices* renderServices,
-                                const GUID& modelGuid, const std::filesystem::path& modelPath,
-                                const std::string& name, const Mathematics::Vector3& worldPos,
-                                const std::vector<UI::Interaction::ItemId>& selectionBefore,
-                                UI::Interaction::ItemId anchorBefore);
-    // Records a drop whose root appeared once its asset loaded, as an immediate drop is
-    // recorded: the structure notification, the scene's dirty mark, and the drop
-    // completion (the selection and one undo step).
-    void CompleteDeferredDrop(ECS::World& world, ECS::EntityHandle root,
-                              const std::vector<UI::Interaction::ItemId>& selectionBefore,
-                              UI::Interaction::ItemId anchorBefore);
     // The download manager's pill overlay, or nullptr without a download manager.
     DownloadPillOverlay* GetDownloadPillOverlay() const;
     // Publishes `viewport` to the view overlay host and hands the download pill overlay the
     // viewport and the overlay layer its pills stack under.
     void PublishOverlayLayer(UIElement& viewport);
 
-    Engine::Renderer::RenderServices* ResolveRenderServices() const;
 
     // did we bind widgets to layout?
     bool m_LayoutBound = false;
@@ -376,9 +318,6 @@ private:
     UIElement* m_QuadSplitVerticalTop = nullptr; // not owned
     UIElement* m_QuadSplitVerticalBottom = nullptr; // not owned
     UIElement* m_QuadSplitHorizontal = nullptr; // not owned
-
-    // EngineRender Services
-    Engine::Renderer::RenderServices* m_RenderServices = nullptr;
 
     // Scene View controllers keyed by their default view kind (not owned).
     SceneViewController* m_Controller = nullptr; // not owned
@@ -484,23 +423,8 @@ private:
     float m_CurrentFPS = 0.0f;
     // Accumulator throttling FPS-label text refreshes (see UpdateFPS).
 
-    std::optional<Engine::Renderer::ModelEntityResult> m_DropPreviewModel;
-    GUID m_DropPreviewAssetGuid{};
-
-    ECS::EntityHandle m_DropPreviewBillboard{};
-    std::string m_DropPreviewOnlineSlug;
-
-    // Entity currently outlined as the drop target for a texture-on-mesh drag.
-    // Cleared when the drag leaves the viewport or the payload stops being a texture.
-    ECS::EntityHandle m_DropTargetHighlight{};
-
-    std::function<std::pair<std::vector<UI::Interaction::ItemId>, UI::Interaction::ItemId>()>
-        m_CaptureHierarchySelectionForDrop;
-    std::function<void(SceneViewportEdits&,
-                       const std::vector<ECS::EntityHandle>&,
-                       const std::vector<UI::Interaction::ItemId>&,
-                       UI::Interaction::ItemId)>
-        m_OnSceneAssetDropComplete;
+    // The services every pane's asset drop uses; each pane's binding points here.
+    SceneViewportDropServices m_DropServices;
     std::function<void(SceneViewToolbar*)> m_OnToolbarReady;
     OpenColorPickerWindowFn m_OpenColorPickerWindow;
 };

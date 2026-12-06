@@ -9,6 +9,7 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "UI/Controls/Label.h"
 #include "UI/Parsers/CSSParser.h"
@@ -82,7 +83,7 @@ public:
             std::ofstream layout(m_Root / kLayoutPath);
             layout << kLayout;
         }
-        if (!m_Assets.Initialize(m_Root, &m_Pool) || !m_Assets.GetRegistry().RegisterAsset(m_Root / kLayoutPath))
+        if (!m_Assets.Initialize(m_Root, &m_ReadQueue) || !m_Assets.GetRegistry().RegisterAsset(m_Root / kLayoutPath))
         {
             why = "asset manager init failed";
             return false;
@@ -144,6 +145,7 @@ private:
     SharedDeviceReleaseRetirement m_ReleaseRetirement;
     std::filesystem::path m_Root;
     JobSystem::WorkStealingThreadPool m_Pool{2};
+    FileSystem::FileReadQueue m_ReadQueue{m_Pool};
     AssetManager m_Assets;
     std::unique_ptr<FixedScalePlatform> m_Platform;
     Rendering::IDevice* m_Device = nullptr;

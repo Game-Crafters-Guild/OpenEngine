@@ -117,7 +117,7 @@ To guard against regressions, there are both native and managed tests that exerc
   - `Tests/Integration/AbiNativeSmokeTest.cpp`
     - Loads the C ABI via `GE_GetInterface` and verifies that basic logging and ECS queries succeed.
   - `Tests/Integration/ScriptingAbiLoggerBridgeTests.cpp`
-    - Uses the debug-only hook `GameEngine::ResetNativeLoggerBridgeForTests()` to reset the logger state.
+    - Uses the test hook `GameEngine::ResetNativeLoggerBridgeForTests()` to reset the logger state. The hook is in Debug and DebugFast builds of the engine and not in Release builds.
     - Confirms that when no sinks are configured and `GE_LOGFILE` is set, the first `GE_Log` call attaches a `FileSink` and writes to the expected logfile.
     - Confirms that when sinks are preconfigured, the bridge respects them and ignores `GE_LOGFILE`.
 

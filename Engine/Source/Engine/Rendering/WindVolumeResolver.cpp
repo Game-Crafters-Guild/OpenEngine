@@ -7,6 +7,7 @@
 #include "ECS/World.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,36 +23,33 @@ namespace
 struct ExtractedWindVolume
 {
     Components::WindVolume Volume{};
-    uint64 EntityId = 0;
-    float Center[3]{};
-    float AxisX[3]{1.0f, 0.0f, 0.0f};
-    float AxisY[3]{0.0f, 1.0f, 0.0f};
-    float AxisZ[3]{0.0f, 0.0f, 1.0f};
-    float HalfExtents[3]{0.5f, 0.5f, 0.5f};
+    ECS::EntityHandle Entity;
+    Mathematics::WorldPosition Center{};
+    Mathematics::Vector3 AxisX{1.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 AxisY{0.0f, 1.0f, 0.0f};
+    Mathematics::Vector3 AxisZ{0.0f, 0.0f, 1.0f};
+    Mathematics::Vector3 HalfExtents{0.5f, 0.5f, 0.5f};
     bool ValidSpatial = true;
 };
 
 // A wind volume direction of zero length blows along +X.
 constexpr Mathematics::Vector3 kFallbackWindDirection(1.0f, 0.0f, 0.0f);
 
-float SpatialWeight(const ExtractedWindVolume& vol, float worldX, float worldY, float worldZ)
+// `offset` is the query point minus the volume center, in meters along the world axes.
+float SpatialWeight(const ExtractedWindVolume& vol, const Mathematics::Vector3& offset)
 {
     if (vol.Volume.IsGlobal)
         return 1.0f;
     if (!vol.ValidSpatial)
         return 0.0f;
 
-    const float vx = worldX - vol.Center[0];
-    const float vy = worldY - vol.Center[1];
-    const float vz = worldZ - vol.Center[2];
+    const float lx = offset.x * vol.AxisX.x + offset.y * vol.AxisX.y + offset.z * vol.AxisX.z;
+    const float ly = offset.x * vol.AxisY.x + offset.y * vol.AxisY.y + offset.z * vol.AxisY.z;
+    const float lz = offset.x * vol.AxisZ.x + offset.y * vol.AxisZ.y + offset.z * vol.AxisZ.z;
 
-    const float lx = vx * vol.AxisX[0] + vy * vol.AxisX[1] + vz * vol.AxisX[2];
-    const float ly = vx * vol.AxisY[0] + vy * vol.AxisY[1] + vz * vol.AxisY[2];
-    const float lz = vx * vol.AxisZ[0] + vy * vol.AxisZ[1] + vz * vol.AxisZ[2];
-
-    const float hx = std::max(vol.HalfExtents[0], 0.001f);
-    const float hy = std::max(vol.HalfExtents[1], 0.001f);
-    const float hz = std::max(vol.HalfExtents[2], 0.001f);
+    const float hx = std::max(vol.HalfExtents.x, 0.001f);
+    const float hy = std::max(vol.HalfExtents.y, 0.001f);
+    const float hz = std::max(vol.HalfExtents.z, 0.001f);
 
     float dist = 0.0f;
     if (vol.Volume.Shape == Components::WindVolumeShape::Sphere)
@@ -120,6 +118,35 @@ int32 Quantize(float value, float scale)
     return static_cast<int32>(std::lround(value * scale));
 }
 
+// The volume with its exact center, its unit axes and its half extents from the transform's basis.
+ExtractedWindVolume ExtractVolume(ECS::EntityHandle entity,
+                                  const Components::WindVolume& volume,
+                                  const Components::WorldTransform& transform)
+{
+    ExtractedWindVolume extracted{};
+    extracted.Volume = volume;
+    extracted.Entity = entity;
+    extracted.Center = transform.GetPosition();
+
+    const Mathematics::Vector3 ax(transform.Basis[0]);
+    const Mathematics::Vector3 ay(transform.Basis[1]);
+    const Mathematics::Vector3 az(transform.Basis[2]);
+    const float sx = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+    const float sy = std::sqrt(ay[0] * ay[0] + ay[1] * ay[1] + ay[2] * ay[2]);
+    const float sz = std::sqrt(az[0] * az[0] + az[1] * az[1] + az[2] * az[2]);
+
+    if (sx <= 0.0f || sy <= 0.0f || sz <= 0.0f)
+    {
+        extracted.ValidSpatial = false;
+        return extracted;
+    }
+    extracted.AxisX = ax / sx;
+    extracted.AxisY = ay / sy;
+    extracted.AxisZ = az / sz;
+    extracted.HalfExtents = Mathematics::Vector3(sx, sy, sz) * 0.5f;
+    return extracted;
+}
+
 // Extraction runs once per tick per caller; the scratch keeps its capacity across calls
 // instead of allocating per frame. thread_local because ResolveAt is also called from
 // package extraction systems on their own threads.
@@ -127,50 +154,15 @@ std::vector<ExtractedWindVolume>& ExtractVolumes(ECS::World& world)
 {
     static thread_local std::vector<ExtractedWindVolume> volumes;
     volumes.clear();
-    world.Query<
-             ECS::Read<Components::WindVolume>,
-             ECS::Read<Components::WorldTransform>>()
-        .Each([&](ECS::EntityHandle entity,
-                  const Components::WindVolume& volume,
-                  const Components::WorldTransform& xf)
-              {
-                  ExtractedWindVolume extracted{};
-                  extracted.Volume = volume;
-                  extracted.EntityId = entity.id;
-                  const Mathematics::Vector3 center = xf.GetPosition() - Mathematics::WorldPosition{};
-                  extracted.Center[0] = center.x;
-                  extracted.Center[1] = center.y;
-                  extracted.Center[2] = center.z;
-
-                  const Mathematics::Vector3 ax(xf.Basis[0]);
-                  const Mathematics::Vector3 ay(xf.Basis[1]);
-                  const Mathematics::Vector3 az(xf.Basis[2]);
-                  const float sx = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
-                  const float sy = std::sqrt(ay[0] * ay[0] + ay[1] * ay[1] + ay[2] * ay[2]);
-                  const float sz = std::sqrt(az[0] * az[0] + az[1] * az[1] + az[2] * az[2]);
-
-                  if (sx <= 0.0f || sy <= 0.0f || sz <= 0.0f)
-                  {
-                      extracted.ValidSpatial = false;
-                  }
-                  else
-                  {
-                      extracted.AxisX[0] = ax[0] / sx; extracted.AxisX[1] = ax[1] / sx; extracted.AxisX[2] = ax[2] / sx;
-                      extracted.AxisY[0] = ay[0] / sy; extracted.AxisY[1] = ay[1] / sy; extracted.AxisY[2] = ay[2] / sy;
-                      extracted.AxisZ[0] = az[0] / sz; extracted.AxisZ[1] = az[1] / sz; extracted.AxisZ[2] = az[2] / sz;
-                      extracted.HalfExtents[0] = sx * 0.5f;
-                      extracted.HalfExtents[1] = sy * 0.5f;
-                      extracted.HalfExtents[2] = sz * 0.5f;
-                  }
-
-                  volumes.push_back(extracted);
-              });
+    world.Query<ECS::Read<Components::WindVolume>, ECS::Read<Components::WorldTransform>>().Each(
+        [](ECS::EntityHandle entity, const Components::WindVolume& volume, const Components::WorldTransform& transform)
+        { volumes.push_back(ExtractVolume(entity, volume, transform)); });
 
     std::sort(volumes.begin(), volumes.end(), [](const ExtractedWindVolume& a, const ExtractedWindVolume& b)
     {
         if (a.Volume.Priority != b.Volume.Priority)
             return a.Volume.Priority < b.Volume.Priority;
-        return a.EntityId < b.EntityId;
+        return a.Entity < b.Entity;
     });
 
     return volumes;
@@ -179,17 +171,21 @@ std::vector<ExtractedWindVolume>& ExtractVolumes(ECS::World& world)
 } // namespace
 
 ResolvedWind WindVolumeResolver::ResolveAt(ECS::World& world,
-                                           float32 worldX,
-                                           float32 worldY,
-                                           float32 worldZ,
+                                           const Mathematics::WorldPosition& point,
                                            const ResolvedWind& baseWind)
 {
     const auto& volumes = ExtractVolumes(world);
 
+    // Both ends of each offset round once in the frame of the query point. The anchor is 0 within
+    // kNearOriginFrameMeters, where the offset keeps the bits of the 32-bit world difference.
+    const Mathematics::WorldPosition anchor = point.FrameAnchor();
+    const Mathematics::Vector3 framePoint = point - anchor;
+
     ResolvedWind result = baseWind;
     for (const ExtractedWindVolume& volume : volumes)
     {
-        const float influence = Math::Clamp01(volume.Volume.Weight) * SpatialWeight(volume, worldX, worldY, worldZ);
+        const Mathematics::Vector3 offset = framePoint - (volume.Center - anchor);
+        const float influence = Math::Clamp01(volume.Volume.Weight) * SpatialWeight(volume, offset);
         if (influence <= 0.0f)
             continue;
 
@@ -243,7 +239,9 @@ ResolvedWind WindVolumeResolver::ResolveAt(ECS::World& world,
     return result;
 }
 
-void WindVolumeResolver::ExtractGPU(ECS::World& world, std::vector<Rendering::WindVolumeGPU>& out)
+void WindVolumeResolver::ExtractGPU(ECS::World& world,
+                                    const Mathematics::WorldPosition& frameOrigin,
+                                    std::vector<Rendering::WindVolumeGPU>& out)
 {
     const auto& volumes = ExtractVolumes(world);
     out.clear();
@@ -251,18 +249,19 @@ void WindVolumeResolver::ExtractGPU(ECS::World& world, std::vector<Rendering::Wi
     for (const auto& v : volumes)
     {
         Rendering::WindVolumeGPU gpu{};
+        const Mathematics::Vector3 center = v.Center - frameOrigin;
         for (int i = 0; i < 3; ++i)
         {
-            gpu.CenterShape[i] = v.Center[i];
+            gpu.CenterShape[i] = center[i];
             gpu.AxisXExtent[i] = v.AxisX[i];
             gpu.AxisYExtent[i] = v.AxisY[i];
             gpu.AxisZExtent[i] = v.AxisZ[i];
         }
         gpu.CenterShape[3] = v.Volume.IsGlobal ? -1.0f
             : !v.ValidSpatial ? -2.0f : static_cast<float>(v.Volume.Shape);
-        gpu.AxisXExtent[3] = std::max(v.HalfExtents[0], 0.001f);
-        gpu.AxisYExtent[3] = std::max(v.HalfExtents[1], 0.001f);
-        gpu.AxisZExtent[3] = std::max(v.HalfExtents[2], 0.001f);
+        gpu.AxisXExtent[3] = std::max(v.HalfExtents.x, 0.001f);
+        gpu.AxisYExtent[3] = std::max(v.HalfExtents.y, 0.001f);
+        gpu.AxisZExtent[3] = std::max(v.HalfExtents.z, 0.001f);
         const Mathematics::Vector3 direction =
             Mathematics::Vector3(v.Volume.DirectionX, v.Volume.DirectionY, v.Volume.DirectionZ)
                 .NormalizeOr(kFallbackWindDirection);

@@ -8,6 +8,7 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Core/ThreadingUtils.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cassert>
@@ -47,6 +48,17 @@ uint32_t ColorClassOf(uint32_t materialIndex, std::span<const uint32_t> material
 {
     return materialIndex < materialColorClass.size() ? materialColorClass[materialIndex] : materialIndex;
 }
+
+// A sum of one mixed value per instance: the merge order of the submissions moves
+// from frame to frame, and the same set must give the same hash. The sum also keeps
+// a repeated index (two submissions of one instance) stable.
+uint64_t HashDeformingCasters(std::span<const uint32_t> instances)
+{
+    uint64_t hash = 0;
+    for (const uint32_t instance : instances)
+        hash += Hashing::SplitMix64(instance);
+    return hash;
+}
 } // namespace
 
 void WorldDrawBuilder::ViewBatchState::Reset()
@@ -54,10 +66,11 @@ void WorldDrawBuilder::ViewBatchState::Reset()
     Submissions.clear();
     Keys.clear();
     DeformingKeys.clear();
+    DeformingCasterInstances.clear();
+    DeformingCasterSetHash = 0;
     ShadowCaster = false;
     TransmissiveCaster = false;
     AnimatedVertexModifier = false;
-    AnimatedVertexModifierCaster = false;
 }
 
 bool WorldDrawBuilder::BuildInputs::SameInputs(const BuildInputs& other) const
@@ -301,7 +314,21 @@ bool WorldDrawBuilder::HasAnimatedVertexModifierSubmissions(Rendering::ViewId vi
 bool WorldDrawBuilder::HasAnimatedVertexModifierCasterSubmissions(Rendering::ViewId viewId) const
 {
     const ViewBatchState* view = m_Views.Find(viewId);
-    return view && view->AnimatedVertexModifierCaster;
+    return view && !view->DeformingCasterInstances.empty();
+}
+
+std::span<const uint32_t> WorldDrawBuilder::GetDeformingCasterInstances(Rendering::ViewId viewId) const
+{
+    const ViewBatchState* view = m_Views.Find(viewId);
+    if (!view)
+        return {};
+    return view->DeformingCasterInstances;
+}
+
+uint64_t WorldDrawBuilder::GetDeformingCasterSetHash(Rendering::ViewId viewId) const
+{
+    const ViewBatchState* view = m_Views.Find(viewId);
+    return view ? view->DeformingCasterSetHash : 0u;
 }
 
 void WorldDrawBuilder::DeriveBatchKeysForView(ViewBatchState& view,
@@ -312,10 +339,11 @@ void WorldDrawBuilder::DeriveBatchKeysForView(ViewBatchState& view,
     auto& keys = view.Keys;
     keys.clear();
     keys.reserve(view.Submissions.size());
+    auto& deformingCasters = view.DeformingCasterInstances;
+    deformingCasters.clear();
     bool shadowCaster = false;
     bool transmissiveCaster = false;
     bool animatedVertexModifier = false;
-    bool animatedVertexModifierCaster = false;
 
     for (const auto& rec : view.Submissions)
     {
@@ -351,11 +379,14 @@ void WorldDrawBuilder::DeriveBatchKeysForView(ViewBatchState& view,
         // already pay for the upload, rather than from the frame it first draws.
         // Either way the caches never hold a layer rasterized without a drawn
         // caster, because this derivation precedes every reader in the frame.
-        // A caster implies a renderable, so the first one found ends the search.
-        if (!animatedVertexModifierCaster && MaterialDeformsVertices(*rec.material))
+        // Every deforming caster is listed: the point shadow planner tests each
+        // one against the lights it renders.
+        const bool castsShadows = (rec.flags & kSubmissionFlagCastShadows) != 0u;
+        if ((castsShadows || !animatedVertexModifier) && MaterialDeformsVertices(*rec.material))
         {
             animatedVertexModifier = true;
-            animatedVertexModifierCaster = (rec.flags & kSubmissionFlagCastShadows) != 0u;
+            if (castsShadows)
+                deformingCasters.push_back(rec.instanceIndex);
         }
         if (!rec.material->GetGraphicsPipelineId().IsValid())
             continue;
@@ -428,7 +459,7 @@ void WorldDrawBuilder::DeriveBatchKeysForView(ViewBatchState& view,
     view.ShadowCaster = shadowCaster;
     view.TransmissiveCaster = transmissiveCaster;
     view.AnimatedVertexModifier = animatedVertexModifier;
-    view.AnimatedVertexModifierCaster = animatedVertexModifierCaster;
+    view.DeformingCasterSetHash = HashDeformingCasters(deformingCasters);
 
     // The deforming subset, taken after the dedup so it names the keys the
     // producer will actually record. A deforming material is never

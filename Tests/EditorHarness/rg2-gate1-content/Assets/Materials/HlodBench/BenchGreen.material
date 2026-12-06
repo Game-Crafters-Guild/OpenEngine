@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 3,
+  "materialName": "HLOD Bench - Green",
+  "lightingModel": "StandardPBR",
+  "alphaMode": "Opaque",
+  "doubleSided": true,
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "properties": {
+    "baseColor": [0.15, 0.65, 0.20, 1.0],
+    "metallic": 0.0,
+    "roughness": 0.6
+  },
+  "textures": {}
+}

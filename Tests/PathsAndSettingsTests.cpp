@@ -6,8 +6,10 @@
 #include "Rendering/Sky/SkyRenderer.h"
 #include "ScopedCurrentPath.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -46,6 +48,67 @@ TEST(Paths, SanitizeForFolderName_RemovesForbiddenChars)
     const std::string out = GameEngine::ApplicationPaths::SanitizeForFolderName(in);
     EXPECT_FALSE(out.empty());
     EXPECT_FALSE(ContainsForbiddenChars(out));
+}
+
+namespace
+{
+struct SanitizedName
+{
+    std::string_view In;
+    std::string_view Out;
+};
+
+// Device names in several letter cases, with extensions, trailing spaces and dots, and names that only look close.
+constexpr SanitizedName kSanitizedNames[] = {
+    {"Aux", "Aux_"},
+    {"aux", "aux_"},
+    {"CON", "CON_"},
+    {"con.game", "con_.game"},
+    {"Con.tar.gz", "Con_.tar.gz"},
+    {"nul .txt", "nul _.txt"},
+    {"PRN ", "PRN_"},
+    {"con.", "con_"},
+    {"Aux. ", "Aux_"},
+    {"CON:", "CON_"},
+    {"COM1", "COM1_"},
+    {"COM0", "COM0_"},
+    {"lpt9.log", "lpt9_.log"},
+    {"LPT9", "LPT9_"},
+    {"CONIN$", "CONIN$_"},
+    {"conout$.log", "conout$_.log"},
+    {"COM\xC2\xB9", "COM\xC2\xB9_"},
+    {"COM10", "COM10"},
+    {"Console", "Console"},
+    {".con", ".con"},
+    {"a.con", "a.con"},
+    {"My Game", "My Game"},
+    {"Game.", "Game"},
+    {"Game.. ", "Game"},
+    {"A\tB", "A_B"},
+    {" con ", "con_"},
+    {"Con.?", "Con_._"},
+    {"", "App"},
+    {"...", "App"},
+    {" . ", "App"},
+};
+} // namespace
+
+// The same name gives the same folder name on every host, so an export made on macOS for Windows needs no Windows fix.
+TEST(Paths, SanitizeForFolderName_GivesADeviceNameAnUnderscoreAndStripsTrailingDotsOnEveryHost)
+{
+    for (const SanitizedName& name : kSanitizedNames)
+        EXPECT_EQ(GameEngine::ApplicationPaths::SanitizeForFolderName(name.In), name.Out) << '"' << name.In << '"';
+}
+
+// The callers append ".app" or a solution extension, so the name with an extension must pass the check too.
+TEST(Paths, SanitizeForFolderName_GivesNoNameThatWindowsOpensAsADeviceOrRenames)
+{
+    for (const SanitizedName& name : kSanitizedNames)
+    {
+        const std::string out = GameEngine::ApplicationPaths::SanitizeForFolderName(name.In);
+        EXPECT_FALSE(GameEngine::IsWindowsSpecialPathPart(out)) << '"' << out << '"';
+        EXPECT_FALSE(GameEngine::IsWindowsSpecialPathPart(out + ".app")) << '"' << out << ".app\"";
+    }
 }
 
 TEST(Paths, StandardPaths_GameSavesRoot_IsStableAndSanitized)
@@ -319,6 +382,34 @@ TEST(Paths, NativeLibrary_IgnoresALibraryInTheWorkingDirectory)
     EXPECT_EQ(GameEngine::ScriptingPaths::ResolveNativeLibraryPathFrom(exeDir), exeDir / kLibraryName);
 }
 
+// A script assembly written before the engine's script ABI was compiled against an older API.
+TEST(Paths, ScriptAssemblyIsOlderThanScriptingAbiOnlyWhenWrittenBeforeIt)
+{
+    namespace fs = std::filesystem;
+    const GameEngine::TestUtils::ScopedTempDir tree(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("gameengine-script-abi-age"));
+    const fs::path managedDir = tree.Path() / "bin";
+    const fs::path assembly = tree.Path() / "ScriptAssemblies" / "GameEngine.Scripts.dll";
+    ASSERT_TRUE(fs::create_directories(managedDir));
+    ASSERT_TRUE(fs::create_directories(assembly.parent_path()));
+    const fs::path abi = managedDir / GameEngine::ScriptingPaths::kScriptingAbiAssemblyFileName;
+    ASSERT_TRUE(std::ofstream(abi).good());
+    ASSERT_TRUE(std::ofstream(assembly).good());
+
+    const fs::file_time_type abiTime = fs::last_write_time(abi);
+    fs::last_write_time(assembly, abiTime - std::chrono::hours(1));
+    EXPECT_TRUE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, managedDir));
+
+    fs::last_write_time(assembly, abiTime);
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, managedDir));
+
+    fs::last_write_time(assembly, abiTime + std::chrono::hours(1));
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, managedDir));
+
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, tree.Path() / "absent"));
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(tree.Path() / "absent.dll", managedDir));
+}
+
 #if defined(_WIN32)
 TEST(Paths, StandardPaths_GameSavesRoot_UsesMyGamesConventionalSegment)
 {
@@ -328,4 +419,63 @@ TEST(Paths, StandardPaths_GameSavesRoot_UsesMyGamesConventionalSegment)
     EXPECT_NE(s.find("My Games"), std::string::npos);
 }
 #endif
+
+namespace
+{
+using NativePathChar = std::filesystem::path::value_type;
+
+// A stand-in of the Windows call that reads the executable's path: it gives the length without the terminator when
+// the path fits, else it cuts the path to the size and gives the size. It counts its calls.
+struct CuttingPathCall
+{
+    std::filesystem::path::string_type Path;
+    int Calls = 0;
+
+    std::ptrdiff_t operator()(NativePathChar* buffer, std::size_t size)
+    {
+        ++Calls;
+        const std::size_t written = std::min(Path.size(), size - 1);
+        std::copy_n(Path.data(), written, buffer);
+        buffer[written] = NativePathChar{};
+        return static_cast<std::ptrdiff_t>(Path.size() < size ? Path.size() : size);
+    }
+};
+} // namespace
+
+// The first buffer holds 256 units with the terminator: a path of 255 units fits it in one call, and a path of
+// 256 units is cut and takes a second call.
+TEST(Paths, AnExecutablePathFitsTheFirstBufferOnlyWithRoomForItsTerminator)
+{
+    CuttingPathCall fits{std::filesystem::path::string_type(255, NativePathChar('a'))};
+    EXPECT_EQ(GameEngine::ApplicationPaths::ReadPathIntoGrowingBuffer(fits).native(), fits.Path);
+    EXPECT_EQ(fits.Calls, 1);
+
+    CuttingPathCall cut{std::filesystem::path::string_type(256, NativePathChar('a'))};
+    EXPECT_EQ(GameEngine::ApplicationPaths::ReadPathIntoGrowingBuffer(cut).native(), cut.Path);
+    EXPECT_EQ(cut.Calls, 2) << "buffers of 256 and 512 units";
+}
+
+// A path of 2000 units does not fit the first buffer of 256 units: the read grows the buffer three times.
+TEST(Paths, AnExecutablePathPastTheClassicLimitIsReadWhole)
+{
+    CuttingPathCall call{std::filesystem::path::string_type(2000, NativePathChar('a'))};
+    EXPECT_EQ(GameEngine::ApplicationPaths::ReadPathIntoGrowingBuffer(call).native(), call.Path);
+    EXPECT_EQ(call.Calls, 4) << "buffers of 256, 512, 1024 and 2048 units";
+}
+
+// A failed call gives no path at once, and a path that never fits gives no path after the longest buffer.
+TEST(Paths, AFailedReadOfTheExecutablePathGivesNoPath)
+{
+    int calls = 0;
+    auto failingCall = [&calls](NativePathChar*, std::size_t) -> std::ptrdiff_t {
+        ++calls;
+        return -1;
+    };
+    EXPECT_TRUE(GameEngine::ApplicationPaths::ReadPathIntoGrowingBuffer(failingCall).empty());
+    EXPECT_EQ(calls, 1);
+
+    CuttingPathCall tooLong{std::filesystem::path::string_type(70000, NativePathChar('a'))};
+    EXPECT_TRUE(GameEngine::ApplicationPaths::ReadPathIntoGrowingBuffer(tooLong).empty());
+    EXPECT_EQ(tooLong.Calls, 9) << "buffers of 256 to 65536 units";
+}
 

@@ -14,8 +14,7 @@ enum class AudioFormat {
     WAV,
     MP3,
     OGG,
-    FLAC,
-    AAC
+    FLAC
 };
 
 /**
@@ -53,7 +52,7 @@ enum class AudioPCMFormat : uint8
 /**
  * @brief Audio asset implementation
  * 
- * Handles loading and management of audio files including WAV, MP3, OGG, FLAC, and AAC formats.
+ * Handles loading and management of audio files including WAV, MP3, OGG, and FLAC formats.
  * Provides basic audio data access and format information for audio systems.
  */
 class AudioAsset : public Asset {
@@ -122,8 +121,6 @@ public:
 
     /**
      * @brief Get raw PCM audio data pointer (interleaved). Format is returned by GetPCMFormat().
-     *
-     * For legacy compatibility, this is exposed as a byte pointer.
      */
     const uint8* GetAudioData() const { return reinterpret_cast<const uint8*>(m_PcmData.data()); }
 
@@ -150,7 +147,7 @@ public:
      */
     uint64 GetSampleCount() const { return m_FrameCount; }
 
-    size_t GetMemoryUsage() const override { return (m_PcmData.size() * sizeof(float)) + m_EncodedData.Size(); }
+    size_t GetMemoryUsage() const override { return (m_PcmData.capacity() * sizeof(float)) + m_EncodedData.Size(); }
 
 protected:
     /**

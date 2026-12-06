@@ -1,10 +1,6 @@
-/* InspectorNotice (Apps/Editor/Include/UI/Controls/InspectorNotice.h).
- *
- * The notice is the control's element; the plate, its text, its action and its dismiss come from
- * InspectorNotice.uxml beside this sheet. The control requests this sheet for its own subtree, so
- * nothing loads it unless a notice exists. The buttons' look is the shared small button
- * (controls/Button.css); this sheet places them and edges them in the kind's color.
- */
+/* InspectorNotice (UI/Controls/InspectorNotice.h): the parts of InspectorNotice.uxml beside this sheet. The
+ * buttons are the shared small button (controls/Button.css); this sheet places them and edges them in
+ * the kind's color. The text rule styles the plain text and the Markdown text alike. */
 
 /* A notice must never be squeezed by a crowded flex column: a shrunk notice keeps the tops of its
    first line and loses the rest. */
@@ -41,7 +37,8 @@
 	overflow-wrap: break-word;
 }
 
-/* Content width, at the end of the row it sits on; the dismiss, when given, follows it. */
+/* Content width, at the end of the row it sits on; the second action and the dismiss, when given,
+   follow it. */
 .inspector-notice-action {
 	margin-left: auto;
 }
@@ -65,6 +62,10 @@
 	border-color: var(--ui_color_warning_text);
 }
 
+.inspector-notice-second-action-warning {
+	border-color: var(--ui_color_warning_text);
+}
+
 .inspector-notice-dismiss-warning {
 	border-color: var(--ui_color_warning_text);
 }
@@ -82,6 +83,10 @@
 	border-color: var(--ui_color_text_dim);
 }
 
+.inspector-notice-second-action-information {
+	border-color: var(--ui_color_text_dim);
+}
+
 .inspector-notice-dismiss-information {
 	border-color: var(--ui_color_text_dim);
 }
@@ -96,6 +101,10 @@
 }
 
 .inspector-notice-action-error {
+	border-color: var(--ui_color_error_text);
+}
+
+.inspector-notice-second-action-error {
 	border-color: var(--ui_color_error_text);
 }
 

@@ -14,6 +14,9 @@
 #
 # A definition only the module's own sources read is PRIVATE. One a consumer reads
 # (a public header, an application source, a test) is PUBLIC and listed here.
+#
+# The file also writes Engine's interface compile options as text for the SDK files
+# that carry them out of the build (ge_engine_interface_compile_options_text).
 
 # The reviewed lists, set in the caller's scope. A function rather than plain variables
 # because the check runs deferred, in the top-level directory's scope.
@@ -172,4 +175,20 @@ function(ge_check_engine_public_interface)
             "the module's own sources read it; otherwise add it to the lists in "
             "cmake/EnginePublicInterface.cmake with who reads it, in the same pull request.")
     endif()
+endfunction()
+
+# Engine's interface compile options (Engine/CMakeLists.txt) as text that file(GENERATE) writes
+# without change: a reader that writes the text into a CMake project gets each generator
+# expression unevaluated, for that project's compiler and languages. List separator ';'.
+function(ge_engine_interface_compile_options_text outVar)
+    get_target_property(_options Engine INTERFACE_COMPILE_OPTIONS)
+    if(NOT _options)
+        set(${outVar} "" PARENT_SCOPE)
+        return()
+    endif()
+    # file(GENERATE) evaluates every "$<...>": "$<1:$>" writes "$" and "$<ANGLE-R>" writes ">".
+    string(REPLACE "$<" "@GE_GENEX_OPEN@" _text "${_options}")
+    string(REPLACE ">" "$<ANGLE-R>" _text "${_text}")
+    string(REPLACE "@GE_GENEX_OPEN@" "$<1:$><" _text "${_text}")
+    set(${outVar} "${_text}" PARENT_SCOPE)
 endfunction()

@@ -15,7 +15,7 @@ constexpr uint32 kMaxCellDoublings = 16;
 constexpr float32 kMinCellsAcrossTerrain = 4.0f;
 // The share of BandTop() that the highest point reaches, by LargeOctaves(), measured on the smallest terrain of each
 // count (PageStoreTests). The share changes with the size: up to 8.7 percent under the highest point near 32 km and
-// 32,768 km (counts 4 and 14). Streamed tiles widen the range as they load; #6625 measures the exact top.
+// 32,768 km (counts 4 and 14). Streamed tiles can rise above it; #6625 measures the exact top.
 constexpr std::array<float32, kMaxCellDoublings + 1> kRealizedTopShares = {
     1.0f, 0.87f, 0.80f, 0.815f, 0.82f, 0.81f, 0.85f, 0.865f, 0.805f, 0.785f, 0.825f, 0.81f, 0.805f, 0.825f, 0.76f, 0.79f, 0.795f};
 } // namespace

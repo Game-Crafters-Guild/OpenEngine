@@ -8,6 +8,8 @@
 // and the one register+prewarm entry that depends on it.
 #include "Engine/Rendering/RenderServices.h"
 
+#include "Engine/Rendering/IEnvironmentSource.h" // complete type for the feature's unique_ptr
+#include "Engine/Rendering/ImageBasedLightingFeature.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
@@ -34,7 +36,7 @@ MaterialKeyword RenderServices::ResolveWorldPassKeywordsForPrewarm() const
         for (const auto& pass : bp->passes)
         {
             if (pass.type == kWorldRenderPassType)
-                return Pipeline::Nodes::ParseWorldPassKeywords(pass.passJson) | RecordedHeightFogKeyword();
+                return Pipeline::Nodes::ParseWorldPassKeywords(pass.passJson) | RecordedSceneKeywords();
         }
     }
 
@@ -58,19 +60,24 @@ MaterialKeyword RenderServices::ResolveWorldPassKeywordsForPrewarm() const
     return MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows;
 }
 
-// The height fog keyword a view's world pass recorded: the fog is drawn in every surface's own shader,
-// and a scene whose fog is on (every new scene and template) draws every material with it, so prewarm
-// compiles that variant rather than the one the first draw would replace.
-MaterialKeyword RenderServices::RecordedHeightFogKeyword() const
+// The height fog and sky light keywords a view's world pass recorded, so prewarm compiles the variant the first
+// draw takes. On a sphere a view draws with SkyLightSphere or without it: the set holds SkyLightSphere and the
+// prewarm compiles both (MaterialPrewarmVariantKeys).
+MaterialKeyword RenderServices::RecordedSceneKeywords() const
 {
-    MaterialKeyword fog = MaterialKeyword::None;
+    constexpr MaterialKeyword kSceneKeywords =
+        MaterialKeyword::HeightFog | MaterialKeyword::SkyLightSphere | MaterialKeyword::SkyLightFlatHeight;
+    MaterialKeyword recorded = MaterialKeyword::None;
     m_ViewRegistry.ForEachPerView(
         [&](const ViewRegistry::PerViewResources& pv)
         {
-            if (pv.WorldPassKeywords && HasKeyword(*pv.WorldPassKeywords, MaterialKeyword::HeightFog))
-                fog = MaterialKeyword::HeightFog;
+            if (pv.WorldPassKeywords)
+                recorded |= *pv.WorldPassKeywords & kSceneKeywords;
         });
-    return fog;
+    const auto* ibl = GetFeature<ImageBasedLightingFeature>();
+    if (ibl && ibl->GetSkyLightWorld() == SkyLightWorld::Sphere)
+        recorded |= MaterialKeyword::SkyLightSphere;
+    return recorded;
 }
 
 // The register+prewarm entry stays on RenderServices because it resolves the

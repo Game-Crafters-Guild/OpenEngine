@@ -9,7 +9,7 @@
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "PageStreaming/PageStore/PageStoreWriter.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Terrain/Heightfield.h"
 #include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
@@ -30,13 +30,21 @@ namespace
 // Bytes read per step of the whole-file scan.
 constexpr std::size_t kScanChunkBytes = 64u * 1024u * 1024u;
 
+// The error of a source that could not be read to its end. A read's reason names the file, so the file is named once.
+std::string NotReadToItsEnd(const std::filesystem::path& file, const std::string& reason)
+{
+    if (reason.empty())
+        return "the heightmap " + PathToUtf8(file) + " could not be read to its end";
+    return "the heightmap could not be read to its end: " + reason;
+}
+
 std::string ResolveRawSource(const std::filesystem::path& file, HeightSourceFormat format, uint32 samplesX,
                              uint32 samplesZ, HeightCookSource& out)
 {
     std::error_code ec;
     const uint64 fileBytes = std::filesystem::file_size(file, ec);
     if (ec)
-        return "the heightmap " + file.string() + " could not be read";
+        return "the heightmap " + PathToUtf8(file) + " could not be read";
     const uint64 sampleBytes = format == HeightSourceFormat::R16 ? 2u : 4u;
     if (samplesX < 2 || samplesZ < 2)
         return "the heightmap's grid is not set: set its Samples X and Samples Z";
@@ -58,9 +66,9 @@ std::string ResolvePngSource(const std::filesystem::path& file, HeightCookSource
     if (std::string reason = Terrain::ResolvePngHeightmapSize(file, size); !reason.empty())
         return reason;
     if (size.Width < 2 || size.Height < 2)
-        return "the PNG " + file.string() + " is smaller than 2 x 2 samples";
+        return "the PNG " + PathToUtf8(file) + " is smaller than 2 x 2 samples";
     if (size.Width > kPageStoreMaxSamplesPerAxis || size.Height > kPageStoreMaxSamplesPerAxis)
-        return "the PNG " + file.string() + " is wider than " + std::to_string(kPageStoreMaxSamplesPerAxis) +
+        return "the PNG " + PathToUtf8(file) + " is wider than " + std::to_string(kPageStoreMaxSamplesPerAxis) +
                " samples along an axis";
     out = HeightCookSource{file, HeightSourceFormat::Png16, size.Width, size.Height};
     return {};
@@ -147,13 +155,14 @@ std::string ResolveHeightCookSource(const std::filesystem::path& file, uint32 sa
     return "'" + ext + "' is not a heightmap format: use .r32, .r16 or a 16-bit PNG";
 }
 
-std::string ScanHeightSource(const HeightCookSource& source, AssetIOService* io, HeightSourceIdentity& out,
-                             const std::atomic<bool>* cancel, HeightCookProgress* progress)
+std::string ScanHeightSource(const HeightCookSource& source, FileSystem::FileReadQueue* reads,
+                             HeightSourceIdentity& out, const std::atomic<bool>* cancel,
+                             HeightCookProgress* progress)
 {
     std::error_code ec;
     const uint64 size = std::filesystem::file_size(source.File, ec);
     if (ec)
-        return "the heightmap " + source.File.string() + " could not be read";
+        return "the heightmap " + PathToUtf8(source.File) + " could not be read";
 
     HeightSourceIdentity identity;
     identity.ContentHash = Hashing::kFnv1a64OffsetBasis;
@@ -163,7 +172,7 @@ std::string ScanHeightSource(const HeightCookSource& source, AssetIOService* io,
     HeightStepPlanner planner(ranged ? source.SamplesX : 0u, ranged ? source.SamplesZ : 0u, 1u);
 
     // One chunk is read ahead while the one before it is hashed.
-    SourceRangeReader reader(source.File, io);
+    SourceRangeReader reader(source.File, reads);
     ByteBuffer chunk;
     uint64 offset = 0;
     if (size > 0)
@@ -171,25 +180,17 @@ std::string ScanHeightSource(const HeightCookSource& source, AssetIOService* io,
     while (offset < size)
     {
         if (!reader.Take(chunk))
-            return "the heightmap " + source.File.string() + " could not be read to its end";
+            return NotReadToItsEnd(source.File, reader.LastError());
         offset += chunk.Size();
         if (offset < size)
             reader.Request(offset, std::min<uint64>(kScanChunkBytes, size - offset));
         if (Cancelled(cancel))
-        {
-            if (offset < size)
-                reader.Take(chunk); // never leave a read outstanding past the reader
             return "the cook was cancelled";
-        }
         identity.ContentHash = Hashing::Fnv1a64(chunk.Data(), chunk.Size(), identity.ContentHash);
         if (progress)
             progress->RowsDone.store(offset * source.SamplesZ / size);
         if (ranged && !PlanSteps(chunk.Data(), chunk.Size() / 4u, planner))
-        {
-            if (offset < size)
-                reader.Take(chunk);
             return "the heightmap has samples that are not numbers (nodata): fill them before export";
-        }
     }
     if (ranged)
         identity.StepExponents = planner.StepExponents();
@@ -201,7 +202,7 @@ HeightCookResult CookHeightPageStore(const HeightCookRequest& request)
 {
     HeightCookResult result;
     HeightSourceRows rows;
-    if (result.Error = rows.Open(request.Source, request.Io); !result.Error.empty())
+    if (result.Error = rows.Open(request.Source, request.Reads); !result.Error.empty())
         return result;
 
     const PageStoreHeader header = MakeHeader(request);
@@ -229,7 +230,7 @@ HeightCookResult CookHeightPageStore(const HeightCookRequest& request)
     {
         writer.Abandon();
         result.Error = readOk ? "the page store could not be written (is the disk full?)"
-                              : "the heightmap " + request.Source.File.string() + " could not be read to its end";
+                              : NotReadToItsEnd(request.Source.File, rows.ReadError());
         return result;
     }
     result.StoreBytes = writer.Layout().TotalBytes();

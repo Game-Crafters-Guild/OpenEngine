@@ -11,6 +11,8 @@
 #include "InspectorRegistry.h"
 #include "Inspectors/DefaultComponentInspector.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "Ocean/OceanDepthCacheSave.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleProperties.h"
@@ -25,23 +27,6 @@ namespace GameEngine
 {
 namespace
 {
-
-std::string ReadCachePath(const Components::OceanDepthCacheSource& source)
-{
-    const GUID assetGuid = source.CacheAsset.ToGuid();
-    if (!assetGuid.IsNull())
-    {
-        AssetMetadata metadata{};
-        AssetRegistry& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
-        if (registry.TryGetAssetMetadata(assetGuid, metadata) &&
-            (metadata.Type == AssetType::OceanDepthCache || metadata.Type == AssetType::Unknown))
-        {
-            return metadata.Path.string();
-        }
-    }
-
-    return std::string(source.GetPath());
-}
 
 Ocean::OceanDepthCacheBakeDesc MakeBakeDesc(const Components::OceanDepthCacheSource& source)
 {
@@ -61,7 +46,7 @@ std::string FormatBakeSuccess(const std::filesystem::path& path,
                               const Engine::Renderer::OceanSceneDepthBakeStats& stats)
 {
     std::ostringstream oss;
-    oss << "Saved " << path.string()
+    oss << "Saved " << PathToUtf8(path)
         << " from " << stats.MeshSources << " mesh source";
     if (stats.MeshSources != 1u)
         oss << "s";
@@ -101,7 +86,8 @@ void AddBakeAction(const InspectorContext& ctx)
     button->SetText("Bake Scene Mesh Depth Cache");
     button->AddClass("inspector-button");
     button->SetTooltip(
-        "Bake scene MeshRenderer geometry matching the source bake settings into Path.");
+        "Bake scene MeshRenderer geometry matching the source bake settings into the Cache Asset file, or into a "
+        "new file in the project's Ocean folder when Cache Asset is empty.");
     Button* buttonPtr = button.get();
     rowPtr->AddChild(std::move(button));
 
@@ -169,14 +155,6 @@ void AddBakeAction(const InspectorContext& ctx)
             return;
         }
 
-        const std::string pathText = ReadCachePath(*source);
-        if (pathText.empty())
-        {
-            if (statusLabel)
-                statusLabel->SetText("Bake failed: set Path first.");
-            return;
-        }
-
         Engine::Renderer::OceanSceneDepthBakeOptions options{};
         options.Layers = source->SourceLayers;
         options.LoadMissingAssets = source->BakeLoadMissingAssets;
@@ -187,17 +165,21 @@ void AddBakeAction(const InspectorContext& ctx)
 
         Engine::Renderer::OceanSceneDepthBakeStats stats{};
         std::string error;
-        const std::filesystem::path outPath(pathText);
-        const bool ok = Engine::Renderer::SaveOceanDepthCacheFromSceneMeshes(
-            *world, MakeBakeDesc(*source), options, outPath, &stats, &error);
+        Ocean::OceanDepthCacheAsset cache;
+        Editor::OceanDepthCacheSaveResult saved;
+        if (Engine::Renderer::BakeOceanDepthCacheFromSceneMeshes(*world, MakeBakeDesc(*source), options, cache,
+                                                                  &stats, &error))
+            saved = Editor::SaveOceanDepthCacheAsset(EngineCore::GetInstance().GetAssetManager(), cache,
+                                                     source->CacheAsset.ToGuid(), error);
+        const bool ok = !saved.Asset.IsNull();
 
         if (ok)
         {
             if (const auto* current = world->GetComponent<Components::OceanDepthCacheSource>(ctx.Entity))
             {
                 Components::OceanDepthCacheSource updated = *current;
+                updated.CacheAsset.Set(saved.Asset);
                 updated.BakedRevision = updated.SourceRevision;
-                ++updated.CacheRevision;
                 Editor::CommitComponentUpdate(world, ctx.Entity, ctx.ChangeNotifications, updated);
                 if (ctx.EditorCtx && ctx.EditorCtx->OnSceneDirty)
                     ctx.EditorCtx->OnSceneDirty();
@@ -206,7 +188,7 @@ void AddBakeAction(const InspectorContext& ctx)
 
         if (statusLabel)
         {
-            statusLabel->SetText(ok ? FormatBakeSuccess(outPath, stats)
+            statusLabel->SetText(ok ? FormatBakeSuccess(saved.Path, stats)
                                     : ("Bake failed: " + error));
         }
     });

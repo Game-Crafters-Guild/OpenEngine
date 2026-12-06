@@ -3,6 +3,10 @@
 #include "Engine/Rendering/IRenderFeature.h"
 #include "Assets/LensFlareTypes.h" // LensFlare::FlareGlobals
 #include "Mathematics/Curve.h"     // Math::CurveKey
+#include "Mathematics/Vector3.h"
+#include "Mathematics/Vector4.h"
+#include "Mathematics/WorldPosition.h"
+#include "Types/Color.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineDescTranslator.h"
 
@@ -29,8 +33,8 @@ static_assert(sizeof(FlareInstanceGPU) == 64, "FlareInstanceGPU must be 64 bytes
 // node projects/sizes/rotates it per view.
 struct ResolvedFlareElement
 {
-    float UVRect[4]{0, 0, 1, 1}; // atlas uv min + size
-    float Tint[4]{1, 1, 1, 1};
+    Mathematics::Vector4 UVRect{0, 0, 1, 1}; // atlas uv min (xy) and size (zw)
+    ColorLinear Tint{1, 1, 1, 1};
     float Brightness = 1.0f;
     float Scale = 1.0f;
     float SizeX = 1.0f;
@@ -58,13 +62,13 @@ struct ResolvedFlare
 {
     ::GameEngine::Rendering::TextureHandle Atlas{};
     bool AtlasHasAuthoredAlpha = false;
-    float WorldPos[3]{0, 0, 0};
-    float Forward[3]{0, 0, 1};   // source entity's world forward (angle limit/fade)
+    Mathematics::WorldPosition WorldPos; // the source entity's exact world position
+    Mathematics::Vector3 Forward{0, 0, 1}; // source entity's world forward (angle limit/fade)
     float TransformScale = 1.0f; // source entity's world scale (X axis)
     bool SunMode = false;        // project Forward as an infinite directional source
     float Intensity = 1.0f;
     float Scale = 1.0f;
-    float Tint[4]{1, 1, 1, 1};       // per-source tint multiplier
+    ColorLinear Tint{1, 1, 1, 1};    // per-source tint multiplier
     float MaxDistanceOverride = 0.0f; // > 0 replaces the definition's max distance
     bool Occlude = true;
     LensFlare::FlareGlobals Globals{};

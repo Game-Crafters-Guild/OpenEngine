@@ -1,6 +1,6 @@
 #include "DayCycle/DayCycleRowsHost.h"
 
-#include "DayCycle/DayCycleSunNow.h"
+#include "DayCycle/DayCycleAxis.h"
 #include "UI/UIManager.h"
 
 #include <utility>

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Mathematics/Vector4.h"
 #include "Types/Types.h"
 
@@ -60,7 +61,7 @@ struct OceanInputDrawPacket
     OceanInputBlendMode Blend = OceanInputBlendMode::Replace;
     OceanInputGeometry Geometry = OceanInputGeometry::Rectangle;
     int32 Priority = 0;
-    uint32 EntityId = 0u;
+    ECS::EntityHandle Entity;
     uint64 DrawSourceId = 0u;
     float32 CenterX = 0.0f;
     float32 CenterZ = 0.0f;
@@ -90,6 +91,10 @@ public:
     static void Sort(std::span<OceanInputDrawPacket> packets);
     static float32 ApplyBlend(float32 current, float32 value, float32 weight,
                               OceanInputBlendMode blend);
+    /// Rate of ApplyBlend's result against `current`: the part of a change of `current`
+    /// that passes through the blend (1 when it passes whole, 0 when the blend replaces it).
+    static float32 ApplyBlendRate(float32 current, float32 value, float32 weight,
+                                  OceanInputBlendMode blend);
 
 private:
     std::vector<const IOceanInputDrawSource*> m_Sources;

@@ -6,6 +6,15 @@
   </UIElement>
   <Label id="ScribeEmpty" class="scribe-empty" />
   <Label id="ScribeNotice" class="scribe-notice hidden" />
+  <InspectorNotice id="ScribeStartNotice" class="hidden" kind="information" text="Add Child State adds a state under the root and selects it. Add the tasks and transitions of a state in the .scribe file." />
   <ScrollView id="ScribeOutline" class="scribe-outline" />
-  <UIElement id="ScribeDetails" class="scribe-details inspector-columns" />
+  <UIElement id="ScribeDetails" class="scribe-details">
+    <InspectorNotice id="ScribeRemovedNotice" class="hidden" kind="information" />
+    <UIElement id="ScribeHeading" class="scribe-details-heading hidden">
+      <Label id="ScribeHeadingHolder" class="scribe-details-heading-text" />
+      <Label id="ScribeHeadingKind" class="scribe-row-kind" />
+      <Label id="ScribeHeadingName" class="scribe-details-heading-text" />
+    </UIElement>
+    <UIElement id="ScribeDetailsFields" class="scribe-details-fields" />
+  </UIElement>
 </UIElement>

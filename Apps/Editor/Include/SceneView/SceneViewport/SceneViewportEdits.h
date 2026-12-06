@@ -3,7 +3,7 @@
 #include "SceneView/SceneViewport/SceneViewportBinding.h"
 
 #include "ECS/Entity.h"
-#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "UI/Interaction/Types.h"
 
 #include <cstdint>
@@ -34,12 +34,18 @@ public:
     SceneViewportEdits(ECS::World& world, const SceneViewportBinding& binding);
 
     /// Creates a measure root named "Measure" at the midpoint, with "Measure Start" and "Measure End" children
-    /// at the two world points, and records it as one undo step. colorArgb is 0xAARRGGBB.
+    /// at the two exact world points, and records it as one undo step. colorArgb is 0xAARRGGBB.
     /// Returns an invalid handle when the two points are the same.
-    ECS::EntityHandle CreateMeasure(const Mathematics::Vector3& start,
-                                    const Mathematics::Vector3& end,
+    ECS::EntityHandle CreateMeasure(const Mathematics::WorldPosition& start,
+                                    const Mathematics::WorldPosition& end,
                                     bool is2D,
                                     std::uint32_t colorArgb);
+
+    /// Moves one end of `measureEntity` (endpoint 1 is the start, 2 the end) to the exact world `point`: the
+    /// measure's Start or End, and the end entity's Transform under its parent and its WorldTransform.
+    /// Records no undo step: the caller's interactive edit holds the snapshot.
+    static void MoveMeasureEnd(ECS::World& world, ECS::EntityHandle measureEntity, std::uint8_t endpoint,
+                               const Mathematics::WorldPosition& point);
 
     /// Records the roots of a drop as one undo step that also restores the selection before and after it.
     void RecordDrop(std::vector<ECS::EntityHandle> roots,

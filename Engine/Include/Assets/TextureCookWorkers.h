@@ -31,8 +31,10 @@ class AssetDecodeGate;
  * the gate's texture share, and all asset work never passes the gate. The
  * calling thread is not counted here: on the pool it is a texture decode, which
  * holds its own gate slot for the thread it runs on; off the pool (the build's
- * bake thread) it takes no pool worker. A caller therefore never waits for a
- * slot, and every run finishes even when helpers hold the whole share.
+ * bake thread) it takes no pool worker. A pool job that holds no slot (the far
+ * form's finish job) is one more busy pool worker beside the share that its
+ * helpers fill. A caller therefore never waits for a slot, and every run
+ * finishes even when helpers hold the whole share.
  *
  * Helpers run on the Background lane, so frame work (Normal priority) is always
  * dequeued first. A helper holds its slot for one band only and then goes back

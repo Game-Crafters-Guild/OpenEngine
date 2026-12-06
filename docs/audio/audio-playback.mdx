@@ -20,9 +20,11 @@ An audio file in a project's assets becomes an audio clip. The engine decodes th
 
 Ogg Opus shares the `.ogg` extension with Ogg Vorbis but does not decode. Loading one fails, and the log names the codec: `Audio '<name>' is Ogg Opus, which the engine does not decode; re-encode it as Ogg Vorbis, FLAC, MP3 or WAV`.
 
+AAC (`.aac`) and M4A (`.m4a`) do not decode, and the engine does not import them as audio clips. Importing or loading an `.aac` file logs: `Audio '<name>' is AAC, which the engine does not decode; re-encode it as Ogg Vorbis, FLAC, MP3 or WAV`; an `.m4a` file logs `M4A` in place of `AAC`.
+
 ## Playing a sound
 
-A game plays a clip through the engine's `Audio::AudioSystem`. `Play2D` plays it without a position (music, interface sounds). `Play3D` plays it at a point in the world, panned and attenuated by its distance from the listener. Both return an `AudioEmitterHandle` that names the playing voice. A clip still loading when it is played starts as soon as it is ready.
+A game plays a clip through the engine's `Audio::AudioSystem`. `Play2D` plays it without a position (music, interface sounds). `Play3D` plays it at a point in the world, panned and attenuated by its distance from the listener. Both return an `AudioEmitterHandle` that names the playing voice. When the call cannot start a voice (for example, when audio did not start), it returns a default `AudioEmitterHandle{}`, whose `IsValid()` is false. A clip still loading when it is played starts as soon as it is ready.
 
 :::::tabs
 ::::tab[C++]
@@ -37,7 +39,8 @@ GameEngine::Audio::PlayOptions music{};
 music.loop = true;
 GameEngine::Audio::AudioEmitterHandle track = audio->Play2D(musicClipGuid, music);
 
-audio->Play3D(explosionClipGuid, /*world*/ 0, explosionPosition, /*velocity*/ {0.0f, 0.0f, 0.0f});
+// The position is a Mathematics::WorldPosition: a WorldTransform's GetPosition() as it is.
+audio->Play3D(explosionClipGuid, /*world*/ 0, explosionTransform.GetPosition(), /*velocity*/ {0.0f, 0.0f, 0.0f});
 ```
 
 ::::
@@ -56,6 +59,12 @@ ComponentType<AudioEmitter>.Set(in world, entity, in music);
 :::::
 
 `PlayOptions` sets the voice's linear `volume`, its `pitch` (a playback-rate multiplier, 1 is the recording's own), whether it loops, whether a `Play2D` voice is spatialized, and the mixer `bus` it plays on. An entity with an `AudioEmitter` component plays its clip through the same system without any code.
+
+## Positions in a large world
+
+`Play3D`, `SetEmitter3D`, and `ListenerState::Position` take a `Mathematics::WorldPosition` (meters in doubles). Pass the position as it is. Do not round it to a `Vector3` first. A sound 300 km from the world origin is heard at the same distance and from the same direction as the same sound beside the origin. The mixer gets each voice as its offset from listener 0, rounded once to 32 bits: the error stays within 1 cm on each axis while the voice is within about 131 km of listener 0.
+
+A sound is heard from listener 0. An entity with an `AudioListener` component and a world transform sets that listener each frame. A game without that component calls `SetListener(/*world*/ 0, /*listenerIndex*/ 0, state)` with a `ListenerState`. The state holds the listener's `Position`, its `Forward` and `Up` directions (the engine is left-handed, +Z is forward, and +Y is up), and its `Velocity`. The audio system keeps the position of each voice. A voice that started before the listener moved stays at its place in the world, however far the listener goes.
 
 ## Controlling a playing voice
 
@@ -136,7 +145,7 @@ AudioFalloff GetFalloff(AudioEmitterHandle emitter) const; // what the voice use
 ```cpp title="Full volume within 50 units, then falling as 50 over the distance"
 GameEngine::Audio::PlayOptions opts{};
 opts.falloff.minDistance = 50.0f;
-audio->Play3D(engineClipGuid, /*world*/ 0, enginePosition, /*velocity*/ {0.0f, 0.0f, 0.0f}, opts);
+audio->Play3D(engineClipGuid, /*world*/ 0, engineTransform.GetPosition(), /*velocity*/ {0.0f, 0.0f, 0.0f}, opts);
 ```
 
 ::::

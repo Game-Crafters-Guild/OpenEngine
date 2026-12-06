@@ -24,8 +24,8 @@ bool IsGpuHeightBakeEnabled();
 void SetGpuHeightBakeEnabledForTests(int state);
 
 // Why a tiled terrain's height bake runs on the CPU instead of the GPU kernel. The order of the
-// enumerators is not the check order: the terrain gates (Disabled, TextureLayout, BaseSource) are
-// checked first, then each modifier in priority order (PackModifiersForGpuBake).
+// enumerators is not the check order: the terrain gates (Disabled, TextureLayout, BaseSource,
+// HeightScale) are checked first, then each modifier in priority order (PackModifiersForGpuBake).
 enum class GpuHeightBakeRefusalReason : uint8
 {
     None,
@@ -33,6 +33,7 @@ enum class GpuHeightBakeRefusalReason : uint8
     Disabled,              // GE_TERRAIN_GPU_BAKE=0
     TextureLayout,         // the heights are not in an atlas that holds every tile (Single, Unified)
     BaseSource,            // the base is not the procedural noise the kernel composes
+    HeightScale,           // a height scale the bake cannot divide by: 0, subnormal, infinite or NaN
     // Modifier gates, one modifier and one effect at a time.
     SplineShape,
     GlobalVolume,
@@ -109,10 +110,21 @@ enum class ModifierGpuShape : uint32
     Rectangle = 1u,
 };
 
+// A world position split for a kernel that has no double (WorldPosition::ToSector): the 1,024 m sector and the offset
+// from its origin, rounded once. The kernel subtracts two sectors as integers, so it gets the small difference of two
+// far positions with no far value in its float math.
+struct GpuSectorSplit
+{
+    int32 SectorX = 0;
+    int32 SectorZ = 0;
+    float LocalX = 0.0f;
+    float LocalZ = 0.0f;
+};
+
 // std430 GPU twin of the slice-1 subset of ResolvedModifier (mirror ModifierGpu in
 // terrain_height_bake.comp). Rows are pre-sorted by priority CPU-side; the kernel applies
 // them in array order exactly as TerrainModifierSystem::ApplyHeightModifiers iterates the
-// sorted vector. 80 bytes, std430-compatible (each vec4 group is naturally 16-aligned).
+// sorted vector. 96 bytes, std430-compatible (each vec4 group is naturally 16-aligned).
 struct ModifierGpu
 {
     uint32 Type;      // ModifierGpuType
@@ -120,7 +132,8 @@ struct ModifierGpu
     uint32 Blend;     // Components::TerrainModifierBlend — read by BOTH flatten and noise
     uint32 Octaves;   // noise octaves (unused for flatten)
 
-    // vec4 CenterYaw: x=world center X, y=world center Z, z=yaw radians, w=unused.
+    // vec4 CenterYaw: x=world center X, y=world center Z, z=the entity's yaw in radians (+yaw sends
+    // +Z toward +X), w=unused.
     float CenterX;
     float CenterZ;
     float Yaw;
@@ -132,7 +145,8 @@ struct ModifierGpu
     float RectHalfZ;
     float Falloff;
 
-    // vec4 NoiseParams: noise -> x=frequency, y=amplitude, z=lacunarity, w=persistence;
+    // vec4 NoiseParams: noise -> x=cycles per meter (ModifierNoiseParams::CyclesPerMeter, the CPU
+    // bake's own float), y=amplitude, z=lacunarity, w=persistence;
     // flatten -> x=target height, the AUTHORED world Y. The row stays terrain-independent (one
     // packed list serves the whole bake); the kernel measures TerrainOriginY off per dispatch.
     float NoiseFreqOrTarget;
@@ -142,10 +156,17 @@ struct ModifierGpu
 
     uint32 Seed;            // noise seed (0 -> kernel substitutes 12345, mirroring the CPU)
     float BlendSmoothing;   // SmoothMin / SmoothMax blend radius, metres of height
-    uint32 Pad0;
+    uint32 HasOwnFrame;     // 1 when the Own fields hold the modifier's own frame (ResolvedModifier::OwnFrame)
     uint32 Pad1;
+
+    // vec2 OwnCenter, ivec2 OwnSector: the center in the modifier's own frame and that frame's world sector. A sample
+    // past the near band evaluates the row there (SampleFrameOf).
+    float OwnCenterX;
+    float OwnCenterZ;
+    int32 OwnSectorX;
+    int32 OwnSectorZ;
 };
-static_assert(sizeof(ModifierGpu) == 80, "ModifierGpu must match terrain_height_bake.comp std430 layout");
+static_assert(sizeof(ModifierGpu) == 96, "ModifierGpu must match terrain_height_bake.comp std430 layout");
 
 // How a bake's modifier rows become the height pass's storage binding and its push count.
 //
@@ -208,7 +229,7 @@ static_assert(sizeof(SurfaceRuleConditionGpu) == 32,
 // std430 twin of one authored row PLUS the volume scope it was authored inside (mirror
 // GESurfaceRule). The CPU bake multiplies the volume's shape weight into every row, so a
 // FLATTENED row carries its volume's framing; rows are packed in the order
-// ApplySplatModifiers walks them — modifier priority, then effect stack order. 64 bytes.
+// ApplySplatModifiers walks them — modifier priority, then effect stack order. 80 bytes.
 struct SurfaceRuleGpu
 {
     uint32 MaterialSlot;   // splat channel, clamped by the packer exactly as the CPU clamps
@@ -221,7 +242,7 @@ struct SurfaceRuleGpu
     float  CenterX;
     float  CenterZ;
 
-    float  Yaw;            // radians
+    float  Yaw;            // the entity's yaw in radians: +yaw sends +Z toward +X
     float  Radius;
     float  RectHalfX;
     float  RectHalfZ;
@@ -229,9 +250,16 @@ struct SurfaceRuleGpu
     float  Falloff;
     float  FalloffInward;
     float  VolumeWeight;
-    uint32 Pad0;
+    uint32 HasOwnFrame;    // 1 when the Own fields hold the volume's own frame (ResolvedModifier::OwnFrame)
+
+    // The center in the volume's own frame and that frame's world sector. A texel past the near band evaluates the
+    // scope there (SampleFrameOf).
+    float  OwnCenterX;
+    float  OwnCenterZ;
+    int32  OwnSectorX;
+    int32  OwnSectorZ;
 };
-static_assert(sizeof(SurfaceRuleGpu) == 64,
+static_assert(sizeof(SurfaceRuleGpu) == 80,
               "SurfaceRuleGpu must match terrain_surface_rules.glsl std430 layout");
 
 // How a bake's surface-rule rows become the splat pass's two storage bindings.
@@ -266,8 +294,12 @@ inline SurfaceRuleBindingSizes ComputeSurfaceRuleBindingSizes(size_t ruleCount,
     return s;
 }
 
+// The bits of each axis's sector step in TerrainHeightBakePush::ExactEndSectorSteps (mirror
+// EXACT_END_SECTOR_STEP_BITS in terrain_height_bake.comp).
+inline constexpr uint32 kExactEndSectorStepBits = 16u;
+
 // Push constants for one tile's bake dispatch (mirror PushConstants in
-// terrain_height_bake.comp). 80 bytes, under the 128-byte guaranteed minimum.
+// terrain_height_bake.comp). 128 bytes, the guaranteed minimum.
 struct TerrainHeightBakePush
 {
     int32  RectMinX;   // tile-local interior sample rect (inclusive origin)
@@ -275,8 +307,6 @@ struct TerrainHeightBakePush
     uint32 RectW;      // rect width  in samples (maxX - minX + 1)
     uint32 RectH;      // rect height in samples
 
-    float OriginX;     // tile world origin (XZ)
-    float OriginZ;
     float TileSize;    // tile world size (square)
     float HeightScale;
 
@@ -288,21 +318,36 @@ struct TerrainHeightBakePush
     uint32 Slot;       // atlas slot for this tile
     uint32 ModifierCount;
     uint32 TileRes;    // interior samples per tile axis
-    uint32 SlotStride;
-
     uint32 SlotsPerRow;
     // Surface rule rows in the row buffer (SPLAT kernel only; 0 for height/normal). Rules
     // composite on top of the procedural classification in buffer order.
     uint32 SurfaceRuleCount;
 
-    // The TERRAIN entity's world Y — not the tile's, which OriginX/OriginZ describe. A baked
-    // sample is read back as `normalized * HeightScale + TerrainOriginY`, so the flatten branch
-    // measures its world-space target against this, mirroring NormalizedHeightForWorldY on the
+    // The TERRAIN entity's world Y. A baked sample is read back as `normalized * HeightScale + TerrainOriginY`, so
+    // the flatten branch measures its world-space target against this, mirroring NormalizedHeightForWorldY on the
     // CPU arm.
     float TerrainOriginY;
     float BaseAmplitude; // the base stack's Amplitude (Terrain::TerrainNoiseStack)
+
+    // The tile's place in the terrain's tile grid and the grid's size and origin (XZ) in the terrain's bake frame
+    // (TerrainBakeFrame). A sample is placed from the tile that owns it, at TerrainOrigin + owner * TileSize; the splat
+    // kernels stop the border box only at the terrain's edge. The noise reads the frame's anchor and frame position.
+    int32 TileX;
+    int32 TileZ;
+    uint32 TilesX;
+    uint32 TilesZ;
+    float TerrainOriginX;
+    float TerrainOriginZ;
+    float NoiseAnchorX;
+    float NoiseAnchorZ;
+    // The tile's first sample and the next tile's first sample in world meters, exact, split (SetGpuBakeTileSplits).
+    // A sample past the near band reads a row in the row's own frame from the split of the nearer of the two.
+    GpuSectorSplit ExactOrigin;
+    uint32 ExactEndSectorSteps; // the next split's sector less ExactOrigin's, per axis (kExactEndSectorStepBits each)
+    float ExactEndLocalX;
+    float ExactEndLocalZ;
 };
-static_assert(sizeof(TerrainHeightBakePush) == 80, "TerrainHeightBakePush must match terrain_height_bake.comp push_constant layout");
+static_assert(sizeof(TerrainHeightBakePush) == 128, "TerrainHeightBakePush must match terrain_height_bake.comp push_constant layout");
 
 // One tile's GPU height-bake request. The TerrainModifierSystem records these (with the
 // tile-local sample rect it would have CPU-baked) onto the service when the GPU path is
@@ -310,15 +355,15 @@ static_assert(sizeof(TerrainHeightBakePush) == 80, "TerrainHeightBakePush must m
 // TerrainRenderFeature::QueueGpuHeightBake. Interior-sample rect is inclusive.
 struct GpuHeightBakeTileRequest
 {
-    int32  TileX = 0;        // tile grid coord (may be negative); extraction resolves the atlas slot
+    int32  TileX = 0;        // tile grid coord (0 to TilesPerAxis - 1); extraction resolves the atlas slot
     int32  TileZ = 0;
     int32  RectMinX = 0;     // tile-local interior sample rect (inclusive)
     int32  RectMinZ = 0;
     int32  RectMaxX = 0;
     int32  RectMaxZ = 0;
-    float  OriginX = 0.0f;   // tile world origin (XZ)
-    float  OriginZ = 0.0f;
     float  TileSize = 0.0f;  // tile world size (square)
+    GpuSectorSplit ExactOrigin; // the tile's first sample in world meters, exact (ExactTileCorner), split
+    GpuSectorSplit ExactEnd;    // the next tile's first sample (this tile's last), the same way
 };
 
 // One resolved tile dispatch: the push constants (slot + rect + params) plus the tile index

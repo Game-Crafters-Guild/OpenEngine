@@ -27,11 +27,11 @@ void EditorVcsProviderRegistry::RegisterProvider(EditorVcsProviderDescriptor des
         return;
     }
 
-    m_ModuleOwners[descriptor.TypeId] = ECS::GetActiveRegistrationModule();
+    const ECS::ModuleRegistrationStamp stamp = ECS::GetActiveRegistrationModule();
 
     IVCSIntegration* replaced = nullptr;
-    const auto sameId = [&](const EditorVcsProviderDescriptor& existing) {
-        return existing.TypeId == descriptor.TypeId;
+    const auto sameId = [&](const Entry& existing) {
+        return existing.Descriptor.TypeId == descriptor.TypeId;
     };
     const auto existing = std::find_if(m_Providers.begin(), m_Providers.end(), sameId);
     if (existing != m_Providers.end())
@@ -42,20 +42,21 @@ void EditorVcsProviderRegistry::RegisterProvider(EditorVcsProviderDescriptor des
         Logger::Log::Info("EditorVcsProviderRegistry: provider '{}' re-registered (module "
                           "reload); replacing forward",
                           descriptor.TypeId);
-        replaced = &existing->Integration();
-        *existing = descriptor;
+        replaced = &existing->Descriptor.Integration();
+        existing->Descriptor = descriptor;
+        existing->Module = stamp;
     }
     else
     {
-        m_Providers.push_back(descriptor);
+        m_Providers.push_back(Entry{descriptor, stamp});
     }
 
     // Keep detection order stable and load-order independent.
     std::stable_sort(m_Providers.begin(), m_Providers.end(),
-                     [](const EditorVcsProviderDescriptor& a, const EditorVcsProviderDescriptor& b) {
-                         if (a.DetectionOrder != b.DetectionOrder)
-                             return a.DetectionOrder < b.DetectionOrder;
-                         return a.TypeId < b.TypeId;
+                     [](const Entry& a, const Entry& b) {
+                         if (a.Descriptor.DetectionOrder != b.Descriptor.DetectionOrder)
+                             return a.Descriptor.DetectionOrder < b.Descriptor.DetectionOrder;
+                         return a.Descriptor.TypeId < b.Descriptor.TypeId;
                      });
 
     if (m_Observer)
@@ -64,17 +65,21 @@ void EditorVcsProviderRegistry::RegisterProvider(EditorVcsProviderDescriptor des
 
 std::vector<EditorVcsProviderDescriptor> EditorVcsProviderRegistry::Snapshot() const
 {
-    return m_Providers;
+    std::vector<EditorVcsProviderDescriptor> out;
+    out.reserve(m_Providers.size());
+    for (const Entry& entry : m_Providers)
+        out.push_back(entry.Descriptor);
+    return out;
 }
 
 bool EditorVcsProviderRegistry::TryGet(std::string_view typeId,
                                        EditorVcsProviderDescriptor& outDescriptor) const
 {
     const auto it = std::find_if(m_Providers.begin(), m_Providers.end(),
-                                 [&](const EditorVcsProviderDescriptor& d) { return d.TypeId == typeId; });
+                                 [&](const Entry& entry) { return entry.Descriptor.TypeId == typeId; });
     if (it == m_Providers.end())
         return false;
-    outDescriptor = *it;
+    outDescriptor = it->Descriptor;
     return true;
 }
 
@@ -83,19 +88,19 @@ std::string EditorVcsProviderRegistry::DetectWorkspace(const std::filesystem::pa
     if (projectRoot.empty())
         return {};
 
-    for (const EditorVcsProviderDescriptor& provider : m_Providers)
+    for (const Entry& entry : m_Providers)
     {
-        if (provider.Detect(projectRoot))
-            return provider.TypeId;
+        if (entry.Descriptor.Detect(projectRoot))
+            return entry.Descriptor.TypeId;
     }
     return {};
 }
 
 IVCSIntegration* EditorVcsProviderRegistry::ActiveIntegration() const
 {
-    for (const EditorVcsProviderDescriptor& provider : m_Providers)
+    for (const Entry& entry : m_Providers)
     {
-        IVCSIntegration& integration = provider.Integration();
+        IVCSIntegration& integration = entry.Descriptor.Integration();
         if (integration.IsRepository())
             return &integration;
     }
@@ -104,21 +109,21 @@ IVCSIntegration* EditorVcsProviderRegistry::ActiveIntegration() const
 
 std::string EditorVcsProviderRegistry::ActiveTypeId() const
 {
-    for (const EditorVcsProviderDescriptor& provider : m_Providers)
+    for (const Entry& entry : m_Providers)
     {
-        if (provider.Integration().IsRepository())
-            return provider.TypeId;
+        if (entry.Descriptor.Integration().IsRepository())
+            return entry.Descriptor.TypeId;
     }
     return {};
 }
 
 bool EditorVcsProviderRegistry::TryGetActiveProvider(EditorVcsProviderDescriptor& outDescriptor) const
 {
-    for (const EditorVcsProviderDescriptor& provider : m_Providers)
+    for (const Entry& entry : m_Providers)
     {
-        if (provider.Integration().IsRepository())
+        if (entry.Descriptor.Integration().IsRepository())
         {
-            outDescriptor = provider;
+            outDescriptor = entry.Descriptor;
             return true;
         }
     }
@@ -132,8 +137,8 @@ void EditorVcsProviderRegistry::SetRegistrationObserver(RegistrationObserver obs
     // Replay for providers that registered before the observer existed, so
     // attach order never decides whether a provider is seen.
     if (m_Observer)
-        for (const EditorVcsProviderDescriptor& provider : m_Providers)
-            m_Observer(provider, nullptr);
+        for (const Entry& entry : m_Providers)
+            m_Observer(entry.Descriptor, nullptr);
 }
 
 void EditorVcsProviderRegistry::NotifyBadgeSettingsChanged() const
@@ -147,15 +152,23 @@ void EditorVcsProviderRegistry::SetBadgeSettingsChangedHandler(std::function<voi
     m_BadgeSettingsChangedHandler = std::move(handler);
 }
 
+std::size_t EditorVcsProviderRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+    return std::erase_if(m_Providers, [moduleId, generation](const Entry& entry)
+                         { return entry.Module.Matches(moduleId, generation); });
+}
+
 void EditorVcsProviderRegistry::AppendModulePins(std::string_view moduleId,
                                                  std::vector<std::string>& outPins) const
 {
     if (moduleId.empty())
         return;
-    for (const auto& [typeId, stamp] : m_ModuleOwners)
+    for (const Entry& entry : m_Providers)
     {
-        if (stamp.ModuleId == moduleId)
-            outPins.push_back("VCS provider '" + typeId + "'");
+        if (entry.Module.ModuleId == moduleId)
+            outPins.push_back("VCS provider '" + entry.Descriptor.TypeId + "'");
     }
 }
 

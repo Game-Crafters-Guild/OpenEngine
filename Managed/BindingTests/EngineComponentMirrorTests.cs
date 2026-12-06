@@ -131,12 +131,31 @@ namespace GameEngine.ManagedBindingTests
             Assert.That(playback.PendingEvents[7], Is.EqualTo(new StringId(7)));
         }
 
+        /// <summary>A script adds a ground streaming source to an entity and sets its radius; a new one keeps one window.</summary>
+        [Test]
+        public void AScriptAddsAGroundStreamingSourceWithARadius()
+        {
+            Assert.That(new GroundStreamingSource().Radius, Is.EqualTo(0.0f));
+            WorldHandle world = Ecs.PrimaryWorld;
+            Entity spawn = world.CreateEmptyEntity("EngineComponentMirrorTests.Spawn");
+            try
+            {
+                var source = new GroundStreamingSource { Radius = 50.0f };
+                ComponentType<GroundStreamingSource>.Set(in world, spawn, in source);
+                Assert.That(ComponentType<GroundStreamingSource>.Get(in world, spawn).Radius, Is.EqualTo(50.0f));
+            }
+            finally
+            {
+                world.DestroyEntity(spawn);
+            }
+        }
+
         /// <summary>A script switches a proxy to Shadows Only; WorldTransform, which the engine writes, is refused.</summary>
         [Test]
         public void SetWritesAMirrorAndRefusesAComponentTheEngineOwns()
         {
             WorldHandle world = Ecs.PrimaryWorld;
-            uint proxy = world.CreateEmptyEntity("EngineComponentMirrorTests.Proxy");
+            Entity proxy = world.CreateEmptyEntity("EngineComponentMirrorTests.Proxy");
             try
             {
                 var renderer = new MeshRenderer { ShadowCasting = ShadowCasting.ShadowsOnly };

@@ -399,11 +399,6 @@ button.toolbar-gap,
     margin: 2px 6px 2px 6px;
 }
 
-.animationwindow-properties-search {
-    width: 100%;
-    height: 100%;
-}
-
 .animationwindow-properties-filter-row {
     display: flex;
     flex-direction: row;
@@ -715,9 +710,6 @@ button.toolbar-gap,
 /* Tree rows need relative positioning so the swatch can be pinned absolutely */
 .animationwindow-properties-tree .tree-item {
     position: relative;
-}
-.animationwindow-properties-tree .tree-item:hover {
-    background-color: #2e2e2e;
 }
 
 /* Per-component swatch dot — pinned to the right edge, visible only on row hover */

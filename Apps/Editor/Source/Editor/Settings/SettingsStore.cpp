@@ -1,12 +1,9 @@
 #include "Editor/Settings/SettingsStore.h"
 
-#if defined(__APPLE__)
-#include <cstdio> // renamex_np, RENAME_SWAP
-#endif
-
 #include "Editor/EditorPaths.h"
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/ScopedFileLock.h"
+#include "Types/PathUtils.h"
 
 #include <fstream>
 
@@ -41,7 +38,7 @@ static JsonFileReadResult ReadJsonObjectFile(const fs::path& file, nlohmann::jso
     if (!in.is_open())
     {
         if (outError)
-            *outError = "Failed to open settings file: " + file.string();
+            *outError = "Failed to open settings file: " + PathToUtf8(file);
         return JsonFileReadResult::IoError;
     }
 
@@ -56,7 +53,7 @@ static JsonFileReadResult ReadJsonObjectFile(const fs::path& file, nlohmann::jso
         if (!in.good())
         {
             if (outError)
-                *outError = "Failed while reading settings file: " + file.string();
+                *outError = "Failed while reading settings file: " + PathToUtf8(file);
             return JsonFileReadResult::IoError;
         }
     }
@@ -71,7 +68,7 @@ static JsonFileReadResult ReadJsonObjectFile(const fs::path& file, nlohmann::jso
         {
             outJson = nlohmann::json::object();
             if (outError)
-                *outError = "Settings file root is not a JSON object: " + file.string();
+                *outError = "Settings file root is not a JSON object: " + PathToUtf8(file);
             return JsonFileReadResult::ParseError;
         }
     }
@@ -96,7 +93,7 @@ static bool EnsureParentDir(const fs::path& filePath, std::string* outError)
     if (ec)
     {
         if (outError)
-            *outError = "Failed to create directory: " + parent.string() + " (" + ec.message() + ")";
+            *outError = "Failed to create directory: " + PathToUtf8(parent) + " (" + ec.message() + ")";
         return false;
     }
     return true;
@@ -126,64 +123,6 @@ static bool FileAlreadyHasContents(const fs::path& filePath, const std::string& 
         return false;
 
     return existing == contents;
-}
-
-static bool WriteTextFileAtomic(const fs::path& dstFile, const std::string& contents, std::string* outError)
-{
-    if (!EnsureParentDir(dstFile, outError))
-        return false;
-
-    std::error_code ec;
-    fs::path parent = dstFile.parent_path();
-    const std::string filename = dstFile.filename().string();
-
-    // Keep temp file in the same directory to maximize rename atomicity.
-    fs::path tmp = (parent / (filename + ".tmp")).lexically_normal();
-
-    // If a stale temp exists, best-effort remove.
-    fs::remove(tmp, ec);
-    ec.clear();
-
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::out | std::ios::trunc);
-        if (!out.is_open())
-        {
-            if (outError)
-                *outError = "Failed to open temp file for write: " + tmp.string();
-            return false;
-        }
-        out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-        out.flush();
-        if (!out.good())
-        {
-            if (outError)
-                *outError = "Failed while writing temp file: " + tmp.string();
-            return false;
-        }
-    }
-
-    // Publish the complete replacement. Native publication preserves the
-    // previous destination if replacement fails; it never truncates it first.
-#if defined(__APPLE__)
-    // Atomic exchange: the destination is never absent, not even for the
-    // instant a byte-replacing fallback needs (observed as a visible "blink"
-    // of Preferences.json under a file watcher).
-    if (fs::exists(dstFile, ec) &&
-        ::renamex_np(tmp.c_str(), dstFile.c_str(), RENAME_SWAP) == 0)
-    {
-        std::error_code cleanupEc;
-        fs::remove(tmp, cleanupEc); // now holds the old contents
-        return true;
-    }
-    ec.clear();
-#endif
-    if (!FileSystem::PublishFile(tmp, dstFile))
-    {
-        if (outError)
-            *outError = "Failed to replace settings file: " + dstFile.string();
-        return false;
-    }
-    return true;
 }
 
 SettingsStore::SettingsStore(fs::path filePath)
@@ -327,8 +266,17 @@ bool SettingsStore::Save(std::string* outError)
     // change callback, so building a page runs a save per row; rewriting the
     // file there bumps its mtime, wakes the file watcher and dirties version
     // control for an edit nobody made.
-    if (!FileAlreadyHasContents(m_FilePath, s) && !WriteTextFileAtomic(m_FilePath, s, outError))
-        return false;
+    if (!FileAlreadyHasContents(m_FilePath, s))
+    {
+        const fs::path parentDir = m_FilePath.has_parent_path() ? m_FilePath.parent_path() : fs::path(".");
+        FileSystem::RemoveOrphanedTemporaryFiles(parentDir, PathToUtf8(m_FilePath.filename()));
+        if (!FileSystem::ReplaceFileContents(m_FilePath, s))
+        {
+            if (outError)
+                *outError = "Failed to write or replace settings file: " + PathToUtf8(m_FilePath);
+            return false;
+        }
+    }
 
     // Sync the store to what is now on disk; keys merged in from other
     // processes must not read as "removed by us" on a subsequent Save.

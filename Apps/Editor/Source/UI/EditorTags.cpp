@@ -1,7 +1,9 @@
 #include "UI/EditorTags.h"
 
 #include "Core/Engine.h"
+#include "Editor/Settings/BuildSettingsStore.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Logger/Logger.h"
 
 namespace GameEngine {
 
@@ -24,7 +26,7 @@ std::vector<EditorTagDefinition> EditorTags::GetDefaults()
 std::vector<EditorTagDefinition> EditorTags::Load()
 {
     const std::filesystem::path& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-    if (workspaceRoot.empty())
+    if (!Editor::IsProjectOpen())
         return GetDefaults();
 
     Editor::SettingsStore store = Editor::OpenProjectSettings(workspaceRoot);
@@ -57,15 +59,19 @@ std::vector<EditorTagDefinition> EditorTags::Load()
     return out;
 }
 
-bool EditorTags::Save(const std::vector<EditorTagDefinition>& tags)
+bool EditorTags::Save(const std::vector<EditorTagDefinition>& tags, std::string* outError)
 {
     const std::filesystem::path& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-    if (workspaceRoot.empty())
+    if (!Editor::IsProjectOpen())
+    {
+        if (outError)
+            *outError = "no project is open";
         return false;
+    }
 
     Editor::SettingsStore store = Editor::OpenProjectSettings(workspaceRoot);
-    std::string err;
-    store.Load(&err);
+    std::string loadError;
+    store.Load(&loadError);
 
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& t : tags)
@@ -76,7 +82,18 @@ bool EditorTags::Save(const std::vector<EditorTagDefinition>& tags)
         arr.push_back(std::move(obj));
     }
     store.SetJson("tags", arr);
-    return store.Save(&err);
+    return store.Save(outError);
+}
+
+bool EditorTags::SaveOrLog(const std::vector<EditorTagDefinition>& tags, const std::string& action)
+{
+    std::string reason;
+    if (Save(tags, &reason))
+        return true;
+    Logger::Log::Error("Could not {}: the project's tag list could not be saved: {}. Nothing was changed. Make sure "
+                       "that the project's settings file can be written, then try again.",
+                       action, reason);
+    return false;
 }
 
 } // namespace GameEngine

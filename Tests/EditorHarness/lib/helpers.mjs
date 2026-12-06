@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { ipc, takeScreenshot, sleep } from './ipc.mjs';
+import { ipc, sleep } from './ipc.mjs';
 import { decodePNG, diffImages, fileSha256 } from './pngdiff.mjs';
 
 // Resolve repo root relative to this file: Tests/EditorHarness/lib/helpers.mjs → ../../.. → repo root.
@@ -109,7 +109,7 @@ export async function waitForReload(ms = 2500) {
     await sleep(ms);
 }
 
-export { ipc, takeScreenshot, sleep };
+export { ipc, sleep };
 
 // Bring the editor window to the foreground. Screenshots need a rendered frame,
 // and a minimized or hidden window produces none — take_screenshot then fails

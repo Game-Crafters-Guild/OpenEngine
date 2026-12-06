@@ -1,0 +1,9 @@
+<!-- The tooltip of a folder item (PromptFileItem): the warning while the connection cannot use the folder, what
+     the editor sends, the name and the path, one left-aligned line each, in the shared tooltip text. The classes
+     are the contract with PromptFileItem.cpp. -->
+<UIElement class="prompt-file-tooltip">
+  <Label class="tooltip-text prompt-file-tooltip-line prompt-file-tooltip-warning" />
+  <Label class="tooltip-text prompt-file-tooltip-line prompt-file-tooltip-note" />
+  <Label class="tooltip-text prompt-file-tooltip-line prompt-file-tooltip-name" />
+  <Label class="tooltip-text prompt-file-tooltip-line prompt-file-tooltip-path" />
+</UIElement>

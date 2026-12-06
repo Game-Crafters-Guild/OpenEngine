@@ -10,21 +10,24 @@
 #include "Scene/SceneIO.h"
 #include "Scene/SceneIOContext.h"
 #include "Types/FlatMap.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 
 #include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace GameEngine::ECS
 {
 class World;
+struct PreservedField;
 }
 
 namespace GameEngine::Scene
@@ -75,6 +78,8 @@ struct SceneDoc
         int line = 0;
     };
     std::vector<Include> includes;
+    // Every file that the include expansion merged into this document, at any depth.
+    std::vector<std::filesystem::path> includedFiles;
 
     struct Embed
     {
@@ -84,7 +89,7 @@ struct SceneDoc
         std::unordered_map<std::string, PropValue> properties;
         int headerLine = 0;
     };
-    std::unordered_map<std::string, Embed> embeds;
+    FastHashMap<std::string, Embed, StringHash, std::equal_to<>> embeds;
 
     struct Resource
     {
@@ -93,7 +98,7 @@ struct SceneDoc
         std::string guid; // optional
         int headerLine = 0;
     };
-    std::unordered_map<std::string, Resource> resources;
+    FastHashMap<std::string, Resource, StringHash, std::equal_to<>> resources;
 
     // A body line that is not "Component.field = value" ({line, text}): no '=', no dot, or an empty
     // component or field name. The load reports each one.
@@ -193,16 +198,6 @@ struct Instantiated
 {
     std::vector<ECS::EntityHandle> created;
     std::unordered_map<std::string, ECS::EntityHandle> idToEntity;
-
-    // An entity whose parent is inside a prefab instance: linked once the instance is placed.
-    struct PendingParent
-    {
-        ECS::EntityHandle entity{};
-        std::string parentId;
-        std::filesystem::path file;
-        int line = 0;
-    };
-    std::vector<PendingParent> pendingParents;
 };
 
 // Where a load or a template placement that stops records why: the message, the file and the line.
@@ -228,6 +223,17 @@ struct LoadFailure
 bool ParseDocument(const std::filesystem::path& filePath, const std::string& text, SceneDoc& out,
                    std::string* outError, int* outErrorLine = nullptr);
 bool ValidateDocument(const SceneDoc& doc, std::string* outError, int* outErrorLine = nullptr);
+// Merges into `doc` the [resource] and [embed] sections of the files that `file` includes, at any depth, each
+// file once. False, with the error, its file and its line, when an include fails or names a file outside the
+// asset source roots of the resolver of `options` (ISceneAssetResolver::GetSourceRoots).
+bool ExpandDocumentIncludes(const std::filesystem::path& file, const SceneReadOptions& options, SceneDoc& doc,
+                            std::string* outError, std::filesystem::path* outErrorFile, int* outErrorLine);
+// Refuses a whole component block of a file from its lines alone, before a load changes a world. False fails the
+// read: `*outError` states the fix, `*outFailedIndex` (when non-null) gets the index of the refused line.
+using SceneBlockCheck = bool (*)(std::span<const std::pair<std::string_view, std::string_view>> properties,
+                                 std::string* outError, std::size_t* outFailedIndex);
+// The block check of a built-in component, or null. A plain function: safe on a job worker, with no lock.
+SceneBlockCheck FindBuiltInBlockCheck(std::string_view componentName);
 bool ReadTextFile(const std::filesystem::path& p, std::string& out);
 // Writes `text` to a temporary file beside `p`, then puts it in place of `p`.
 bool WriteTextFileAtomic(const std::filesystem::path& p, const std::string& text);
@@ -247,12 +253,18 @@ inline constexpr std::size_t kMaxPrefabIdLength = kMaxSceneTagLength - kHashedSc
 
 Components::SceneEntityTag MakeTag(const std::string& s);
 std::string SlugifyDisplayNameForSceneEntityId(std::string_view raw);
-std::string AllocateUniqueSceneEntityId(const std::string& preferred, std::unordered_set<std::string>& used);
+std::string AllocateUniqueSceneEntityId(const std::string& preferred,
+                                        FastHashSet<std::string, StringHash, std::equal_to<>>& used);
+// The scene id of an entity that has no tag: "e_" and the decimal index of `entity`, for example e_5123. The index
+// is unique among the live entities of one save.
+std::string SceneEntityFallbackId(ECS::EntityHandle entity);
 std::string JoinPath(std::string_view head, std::string_view id);
 std::string_view LastIdOf(std::string_view pathOrTag);
 std::string SceneTagForPath(std::string_view path);
 bool IsMemberTag(std::string_view tag);
 std::string Addressed(std::string_view address, std::string_view text);
+// The label of `entity` in a message: its Name, else "entity" and its text index:version.
+std::string DescribeEntity(const ECS::World& world, ECS::EntityHandle entity);
 
 // Loading a document's entities.
 SceneReadContext MakeDocumentLoadContext(ECS::World& world, const std::filesystem::path& file, const SceneDoc& doc,
@@ -272,11 +284,15 @@ std::string PrefabCycleMessage(const std::vector<std::filesystem::path>& chain, 
 void RecordUnreadLines(const SceneDoc::UnreadLines& unreadLines, const std::string& entityId,
                        const std::filesystem::path& ownerFile, ECS::EntityHandle h, std::size_t firstRow,
                        SceneDegradation* degradation);
-void PreserveOrDropUnhandledComponent(ECS::World& world, ECS::EntityHandle h, const SceneDoc::ComponentProps& comp,
-                                      const std::string& entityId, const std::filesystem::path& ownerFile);
+void PreserveOrDropUnhandledComponent(ECS::World& world, const SceneReadContext& ctx, ECS::EntityHandle h,
+                                      const SceneDoc::ComponentProps& comp, const std::string& entityId,
+                                      const std::filesystem::path& ownerFile);
 void ApplyComponentBlock(ECS::World& world, const SceneReadContext& ctx, const ISceneComponentSchema& schema,
                          ECS::EntityHandle h, const SceneDoc::ComponentProps& authored, const std::string& entityId,
                          const std::filesystem::path& ownerFile, int headerLine, SceneDegradation* degradation);
+// Keeps `line` on `entity` as a preserved field of its field, which the component has now: a save
+// writes the line back until a write to the field. For an awaited line that the arrived field did not take.
+void KeepUnappliedLine(ECS::World& world, ECS::EntityHandle entity, ECS::PreservedField line);
 void ApplyFallbackName(ECS::World& world, const SceneReadContext& ctx, ECS::EntityHandle h,
                        std::string_view fallbackName, const std::string& entityId);
 void ApplyEntityComponents(ECS::World& world, const SceneReadContext& ctx, const std::filesystem::path& ownerFile,
@@ -286,5 +302,11 @@ void ApplyEntityComponents(ECS::World& world, const SceneReadContext& ctx, const
 // Saving: the authored text of fields the load could not read, and a prefab instance's source path.
 void ApplyPreservedFieldOverrides(ECS::World& world, ECS::EntityHandle entity, std::vector<std::string>& lines);
 bool ResolvePrefabSourceForSave(const SceneWriteContext& ctx, const GUID& source, std::string& outPath);
+
+// Removes each line of `entity` that the driven field list of `context` names, when `world` is the world of that list,
+// and appends it to context.LinesLeftOut when that is set. Keys compare without case; a key that the component's
+// schema does not write is an error in the log, once in a process. Defined in DrivenFields.cpp.
+void RemoveDrivenLines(const SceneWriteContext& context, const ECS::World& world, ECS::EntityHandle entity,
+                       std::vector<std::string>& lines);
 
 } // namespace GameEngine::Scene

@@ -1,4 +1,5 @@
 #include "Editor/Settings/EditorSettingsRegistry.h"
+#include "SettingsCategoryOpener.h"
 
 #include "Logger/Logger.h"
 
@@ -134,6 +135,31 @@ void EditorSettingsRegistry::SetRegistrationObserver(RegistrationObserver observ
     if (m_Observer)
         for (const Entry& entry : m_Categories)
             m_Observer(entry.Descriptor);
+}
+
+namespace
+{
+// Set by the editor (SetSettingsCategoryOpener); empty in a process without one.
+SettingsCategoryOpener s_CategoryOpener;
+} // namespace
+
+void SetSettingsCategoryOpener(SettingsCategoryOpener opener)
+{
+    s_CategoryOpener = std::move(opener);
+}
+
+void EditorSettingsRegistry::ShowCategory(std::string_view categoryId) const
+{
+    if (s_CategoryOpener)
+        s_CategoryOpener(categoryId);
+}
+
+std::size_t EditorSettingsRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+    return std::erase_if(m_Categories, [moduleId, generation](const Entry& entry)
+                         { return entry.Module.Matches(moduleId, generation); });
 }
 
 void EditorSettingsRegistry::AppendModulePins(std::string_view moduleId,

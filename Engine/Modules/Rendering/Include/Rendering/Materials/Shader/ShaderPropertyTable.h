@@ -10,13 +10,20 @@
 // never fragment batching or the shader variant. The declared name is the GLSL
 // spelling (Props.<name>), the .material key and the inspector identity.
 
+#include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/Shader/ShaderDeformationEnvelope.h"
 
 #include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
+
+namespace GameEngine::Mathematics
+{
+struct Vector4;
+}
 
 namespace GameEngine::Rendering
 {
@@ -51,6 +58,8 @@ struct ShaderProperty
     ShaderPropertyOrigin Origin = ShaderPropertyOrigin::Surface;
 
     // Component defaults. Bool is 0/1, int and enum hold the integer value.
+    // Four raw floats, not Mathematics::Vector4: the engine-free shader reflection tool
+    // (ShaderReflectCore) compiles this header without the Mathematics module.
     std::array<float, 4> Default{};
     bool HasRange = false;
     float RangeMin = 0.0f;
@@ -127,5 +136,17 @@ ShaderPropertyTable ParseDeclaredProperties(const ShaderPropertySource& source);
 // vec4 on a lane boundary, vec3 on .xyz (a following scalar may take .w),
 // vec2 on an 8-byte pair, scalars in the next free component.
 ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySource>& sources);
+
+/// The current value of a declared property: the material's value when `properties` holds
+/// the key (coerced to the declared width), otherwise the declared default. Returns true
+/// when the material sets the key.
+bool ReadDeclaredValue(const MaterialPropertyMap& properties,
+                       const ShaderProperty& property, Mathematics::Vector4& out);
+
+/// Whether a declared property's row shows for `document`: `expression` is its visibleIf,
+/// `name`, `name=value` or `name!=value`. `name` resolves against the declared properties,
+/// then alphaMode and lightingModel; an unknown name or an empty expression shows the row.
+bool EvaluateVisibleIf(const std::string& expression, const ShaderPropertyTable& table,
+                       const MaterialDocument& document);
 
 } // namespace GameEngine::Rendering

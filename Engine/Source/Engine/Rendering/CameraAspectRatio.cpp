@@ -3,7 +3,7 @@
 #include "Engine/Rendering/Camera.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
-#include "Rendering/Camera/CameraPixelGrid.h"
+#include "Rendering/Camera/CameraDerivation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -279,7 +279,7 @@ void ApplyActiveCameraAspect(RenderServices& rs,
             pp.state.FracX = uvTransform[2] * pp.state.PaddedWidth;
             pp.state.FracY = -uvTransform[3] * pp.state.PaddedHeight;
             // The snap moved proj and viewProj: rebuild the rebased matrices from them.
-            Engine::Renderer::SetCameraEye(cameraData, activeCamera.Eye());
+            Engine::Renderer::SetCameraEye(cameraData, Engine::Renderer::CameraEye(cameraData));
         }
         rs.Views().SetCameraData(cameraId, cameraData, ranges);
         // The upscale pass centers + letterboxes the output itself, so the view

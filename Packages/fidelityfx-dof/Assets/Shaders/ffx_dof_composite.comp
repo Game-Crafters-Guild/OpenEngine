@@ -13,11 +13,13 @@ layout(set = 0, binding = 3) uniform sampler2D uFarField;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uOutput;
 layout(set = 0, binding = 5, std140) uniform ViewParamsBlock
 {
-    mat4 ge_invProj;
-    mat4 ge_view;
-    vec4 ge_depthTerms;
-    vec4 ge_viewRanges;
-    vec4 ge_cameraPosWS;
+#define GE_VP_MAT4(name) mat4 name;
+#define GE_VP_VEC4(name) vec4 name;
+#define GE_VIEWPARAMS_CORE_ONLY 1
+#include "Includes/view_params_fields.glsl"
+#undef GE_VIEWPARAMS_CORE_ONLY
+#undef GE_VP_VEC4
+#undef GE_VP_MAT4
 } ViewParams;
 #include "Includes/reverse_z.glsl"
 // The view's exposure state. The focus visualizer's colour is display-referred (divided by the

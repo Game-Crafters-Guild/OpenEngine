@@ -219,6 +219,23 @@ vec3 GE_DiffuseTransmissionFarFace(vec3 transmittedAlbedo, float transmission, f
 }
 // GE_SHARED_DIFFUSE_TRANSMISSION_END
 
+// The mean of max(0, n . L) over unit normals n whose mean is a vector m of length `meanLength` (1 where they agree),
+// with `meanDotLight` = dot(m, L), L the unit direction to the light in the frame of m. At meanLength 1 it is
+// max(0, meanDotLight). FarMatchMeasures.cpp and its host test compile this block as C++, so literals carry `f`.
+// GE_SHARED_NORMAL_DISTRIBUTION_DIFFUSE_BEGIN
+float GE_NormalDistributionDiffuse(float meanLength, float meanDotLight)
+{
+    // The normals spread as a uniform cap about m, whose second moment about m is meanLength * (2 * meanLength - 1).
+    // The mean of |n . L| is taken as sqrt(mean^2 + kSpreadScale * variance) of n . L, which is exact for a point.
+    const float kSpreadScale = 0.64f;
+    float lengthKept = max(meanLength, 1.0e-4f);
+    float cosineSquared = meanDotLight * meanDotLight;
+    float secondMoment = (1.0f + (2.0f * lengthKept - 1.0f) * (3.0f * cosineSquared / lengthKept - lengthKept)) / 3.0f;
+    float variance = max(secondMoment - cosineSquared, 0.0f);
+    return 0.5f * (meanDotLight + sqrt(cosineSquared + kSpreadScale * variance));
+}
+// GE_SHARED_NORMAL_DISTRIBUTION_DIFFUSE_END
+
 // Estevez-Kulla 2017 "Production Friendly Microfacet Sheen BRDF" shadowing-masking — the
 // visibility term the glTF KHR_materials_sheen reference uses. The cheap Ashikhmin form it
 // replaces ignores the soft velvet terminator; this fitted lambda reproduces it. `alpha` is
@@ -296,6 +313,11 @@ vec3 GE_LayerFuzzOverCoat(vec3 beneath, vec3 fuzzColor, float fuzzRoughness,
     float refl     = clamp(max(max(fuzzSpec.r, fuzzSpec.g), fuzzSpec.b), 0.0, 1.0);
     return beneath * (1.0 - refl) + fuzzSpec;
 }
+
+#if defined(GE_SURFACE_NORMAL_DISTRIBUTION) && \
+    (defined(GE_SHEEN_ENABLED) || defined(GE_CLEARCOAT_ENABLED) || defined(GE_FUZZ_ENABLED))
+#error "standard_pbr.glsl: a surface whose normals spread (GE_SURFACE_NORMAL_DISTRIBUTION) lights a base layer only; register it without Sheen, ClearCoat or Fuzz"
+#endif
 
 // Evaluate StandardPBR for a single light. The surface properties travel in `so`
 // (baseColor / metallic / roughness / normalWS); V is the view dir and L the
@@ -405,6 +427,11 @@ vec3 GE_EvaluateStandardPBR(SurfaceOutput so, vec3 V, vec3 L)
     // its Beer-Lambert tint) by orders of magnitude. Gated on the keyword so a material without
     // the lobe is byte-identical.
     diffuse *= 1.0 - clamp(so.transmissionWeight, 0.0, 1.0);
+#endif
+#ifdef GE_SURFACE_NORMAL_DISTRIBUTION
+    // The pixel stands for normals that spread about N: the diffuse lobe takes their mean cosine, the specular lobe
+    // the cosine of N. Such a surface has no sheen, coat or fuzz layer (checked above GE_EvaluateStandardPBR).
+    return spec * NdotL + diffuse * GE_NormalDistributionDiffuse(so.meanNormalLength, dot(N, L) * so.meanNormalLength);
 #endif
 
     // --- Optional additive fabric sheen (Charlie/Estevez-Kulla): a retroreflective fuzz

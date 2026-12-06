@@ -26,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -118,8 +119,54 @@ class StackFolder
 
 const Particles::ParticleEmitterState& Emitter(const ParticleSimulationSystem& system, ECS::EntityHandle entity)
 {
-    return system.State()->Emitters.at(entity.id);
+    const auto* state = system.State()->Emitters.Find(entity);
+    if (!state)
+        throw std::out_of_range("no emitter state for entity " + entity.ToString());
+    return **state;
 }
+
+// 300 km from the world origin a 32-bit world position has a step of 31.25 mm.
+constexpr double kFarFromOrigin = 300000.0;
+
+// Particle `index` relative to its emitter, both in the frame the simulation keeps them in.
+Mathematics::Vector3 OffsetFromEmitter(const Particles::ParticleEmitterState& entry, uint32 index)
+{
+    const auto& transform = entry.Transform;
+    return entry.Simulation.Channels().Positions()[index] -
+           Mathematics::Vector3{transform[3][0], transform[3][1], transform[3][2]};
+}
+
+// The exact world position of particle `index`: the corner of the emitter's sector plus its offset.
+Mathematics::WorldPosition ParticleWorldPosition(const Particles::ParticleEmitterState& entry, uint32 index)
+{
+    return Mathematics::WorldPosition::FromSector(entry.Sector, entry.Simulation.Channels().Positions()[index]);
+}
+
+// The exact world position of particle `index` of an emitter that simulates in its local space.
+Mathematics::WorldPosition LocalParticleWorldPosition(const Particles::ParticleEmitterState& entry, uint32 index)
+{
+    return Mathematics::WorldPosition::FromSector(
+        entry.Sector, entry.Transform.TransformPoint(entry.Simulation.Channels().Positions()[index]));
+}
+
+// A birth Property processor with id `id` that combines Position with a constant per axis.
+std::string PositionProperty(uint32 id, const std::string& operation, const std::string& space, const std::string& x,
+                             const std::string& y, const std::string& z)
+{
+    return R"(,{"type":"property","id":)" + std::to_string(id) + R"(,"stage":"birth","parameters":{"target":"position",)" +
+           R"("operation":")" + operation + R"(","basis":"current","space":")" + space + R"(","value":[)" +
+           R"({"mode":"constant","value":)" + x + R"(},{"mode":"constant","value":)" + y +
+           R"(},{"mode":"constant","value":)" + z + "}]}}";
+}
+
+// An update Noise processor with id 3 that pushes particles with the field `algorithm` at `wavelength` meters.
+std::string NoiseField(const std::string& algorithm, const std::string& wavelength)
+{
+    return R"(,{"type":"noise","id":3,"stage":"update","parameters":{"algorithm":")" + algorithm +
+           R"(","wavelength":{"mode":"constant","value":)" + wavelength + "}}}";
+}
+
+constexpr const char* kNoiseFields[] = {"analytic", "gradient"};
 
 class ParticleSimulationSystemTest : public testing::Test
 {
@@ -209,7 +256,7 @@ TEST_F(ParticleSimulationSystemTest, SimulatesWithoutCameraOrGraphicsDevice)
     EXPECT_EQ(world.GetComponent<ParticlePlayback>(emitter)->SimulatedSteps, 1u);
     world.AddComponentImmediate(emitter, ECS::Disabled{});
     system.Update(world, kFrame);
-    EXPECT_TRUE(system.State()->Emitters.empty());
+    EXPECT_TRUE(system.State()->Emitters.Empty());
 }
 
 TEST_F(ParticleSimulationSystemTest, UnifiedScheduleSharesStateWithExtraction)
@@ -465,8 +512,8 @@ TEST_F(ParticleSimulationSystemTest, SpawnRulesSpawnInTheEntityTheirSlotNames)
         ++world.GetComponentForWrite<ParticlePlayback>(child)->Restart;
         system.Update(world, kFrame);
         system.Update(world, kFrame);
-        const auto found = system.State()->Emitters.find(child.id);
-        return found == system.State()->Emitters.end() ? 0u : found->second.Simulation.Count();
+        const auto* found = system.State()->Emitters.Find(child);
+        return found ? (*found)->Simulation.Count() : 0u;
     };
     EXPECT_EQ(spawnedInChild(), 2u);
     world.GetComponentForWrite<ParticleEmitter3D>(parent)->SubEmitters[0].Emitter = {};
@@ -475,7 +522,7 @@ TEST_F(ParticleSimulationSystemTest, SpawnRulesSpawnInTheEntityTheirSlotNames)
     EXPECT_EQ(spawnedInChild(), 2u);
     world.AddComponentImmediate(child, ECS::Disabled{});
     EXPECT_EQ(spawnedInChild(), 0u);
-    EXPECT_TRUE(system.State()->Emitters.find(child.id) == system.State()->Emitters.end());
+    EXPECT_FALSE(system.State()->Emitters.Contains(child));
 }
 
 TEST_F(ParticleSimulationSystemTest, AGameEventSentThroughPlaybackRunsTheStacksGameEventRules)
@@ -851,4 +898,321 @@ TEST_F(ParticleSimulationSystemTest, SwitchedOffCollisionEventsBufferCollectsNot
         collected = world.GetComponent<ParticleCollisionEventsBuffer>(entity)->Count;
     }
     EXPECT_GT(collected, 0u);
+}
+
+// Two emitters with one seed and one stack, one near the origin and one 300 km out on X and Z. The
+// particles spread from a small circle and drift slower than 0.47 m/s, which 32-bit world positions
+// 300 km out cannot hold: there a tick moves a particle by less than half a step. Each particle keeps
+// the same offset from its emitter at both places, within 1 mm.
+TEST_F(ParticleSimulationSystemTest, AWorldSpaceEmitter300KilometersOutMovesItsParticlesAsAtTheOrigin)
+{
+    ECS::World world;
+    const std::string drift =
+        R"(,{"type":"shape","id":3,"stage":"birth","parameters":{"shape":"circle","radius":0.05}},)"
+        R"({"type":"property","id":4,"stage":"birth","parameters":{"target":"velocity","operation":"set","value":[)"
+        R"({"mode":"range","minimum":-0.3,"maximum":0.3},{"mode":"range","minimum":0.1,"maximum":0.4},)"
+        R"({"mode":"range","minimum":-0.3,"maximum":0.3}]}})";
+    const auto nearEmitter = AddEmitter(world, 12, 5.0f, drift);
+    const auto farEmitter = AddEmitter(world, 12, 5.0f, drift);
+    world.GetComponentForWrite<WorldTransform>(nearEmitter)->Position = Mathematics::WorldPosition{0.0125, 2.0, 0.02};
+    world.GetComponentForWrite<WorldTransform>(farEmitter)->Position =
+        Mathematics::WorldPosition{kFarFromOrigin + 0.0125, 2.0, kFarFromOrigin + 0.02};
+    ParticleSimulationSystem system(NewState());
+    for (int frame = 0; frame < 30; ++frame)
+        system.Update(world, kFrame);
+
+    const auto& nearEntry = Emitter(system, nearEmitter);
+    const auto& farEntry = Emitter(system, farEmitter);
+    ASSERT_EQ(nearEntry.Simulation.Count(), 12u);
+    ASSERT_EQ(farEntry.Simulation.Count(), 12u);
+    for (uint32 index = 0; index < nearEntry.Simulation.Count(); ++index)
+    {
+        const Mathematics::Vector3 nearOffset = OffsetFromEmitter(nearEntry, index);
+        const Mathematics::Vector3 farOffset = OffsetFromEmitter(farEntry, index);
+        EXPECT_NEAR(farOffset.x, nearOffset.x, 1.0e-3) << "particle " << index;
+        EXPECT_NEAR(farOffset.y, nearOffset.y, 1.0e-3) << "particle " << index;
+        EXPECT_NEAR(farOffset.z, nearOffset.z, 1.0e-3) << "particle " << index;
+    }
+}
+
+// An emitter that moves from x = 511 m to x = 513 m crosses into the next 1,024 m sector, the corner
+// its particles are kept relative to. Particles it emitted before stay at their world place.
+TEST_F(ParticleSimulationSystemTest, AnEmitterThatCrossesASectorEdgeLeavesItsParticlesInPlace)
+{
+    ECS::World world;
+    const auto entity =
+        AddEmitter(world, 6, 5.0f, R"(,{"type":"trail","id":3,"stage":"update","parameters":{"lifetime":5,"points":8}})");
+    world.GetComponentForWrite<WorldTransform>(entity)->Position = Mathematics::WorldPosition{511.0, 2.0, -3.0};
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+    ASSERT_EQ(Emitter(system, entity).Simulation.Count(), 6u);
+    ASSERT_EQ(Emitter(system, entity).Sector.x, 0);
+    // A trail records its first points on the tick after its particle's birth.
+    system.Update(world, kFrame);
+    ASSERT_GT(Emitter(system, entity).Simulation.Trails().ActiveCount(), 0u);
+
+    world.GetComponentForWrite<WorldTransform>(entity)->Position.X = 513.0;
+    system.Update(world, kFrame);
+    const auto& entry = Emitter(system, entity);
+    ASSERT_EQ(entry.Sector.x, 1);
+    ASSERT_EQ(entry.Simulation.Count(), 6u);
+    for (uint32 index = 0; index < entry.Simulation.Count(); ++index)
+    {
+        const Mathematics::WorldPosition position = ParticleWorldPosition(entry, index);
+        EXPECT_NEAR(position.X, 511.0, 1.0e-4) << "particle " << index;
+        EXPECT_NEAR(position.Y, 2.0, 1.0e-4) << "particle " << index;
+        EXPECT_NEAR(position.Z, -3.0, 1.0e-4) << "particle " << index;
+        const Mathematics::WorldPosition drawn =
+            Mathematics::WorldPosition::FromSector(entry.Sector, entry.Simulation.InterpolatedPosition(index));
+        EXPECT_NEAR(drawn.X, 511.0, 1.0e-4) << "the previous tick's position moved with it, particle " << index;
+    }
+    const auto& trails = entry.Simulation.Trails();
+    ASSERT_GT(trails.ActiveCount(), 0u);
+    for (uint32 slot = 0; slot < trails.SlotCount(); ++slot)
+    {
+        if (!trails.IsActive(slot))
+            continue;
+        for (uint32 point = 0; point < trails.PointCount(slot); ++point)
+        {
+            const auto position = Mathematics::WorldPosition::FromSector(entry.Sector, trails.Point(slot, point).Position);
+            EXPECT_NEAR(position.X, 511.0, 1.0e-4) << "trail " << slot << " point " << point;
+            EXPECT_NEAR(position.Z, -3.0, 1.0e-4) << "trail " << slot << " point " << point;
+        }
+    }
+}
+
+// A parent at x = 511 m and its sub-emitter at x = 513 m, in the next sector: the child's particles
+// start at the parent's event point.
+TEST_F(ParticleSimulationSystemTest, ASubEmitterInTheNextSectorStartsItsParticlesAtTheParentsEventPoint)
+{
+    ECS::World world;
+    const auto parent = AddEmitter(world, 1, 1.0f, SpawnInChild(3));
+    const auto child = AddChild(world, parent);
+    world.GetComponentForWrite<WorldTransform>(parent)->Position = Mathematics::WorldPosition{511.0, 2.0, -3.0};
+    world.GetComponentForWrite<WorldTransform>(child)->Position = Mathematics::WorldPosition{513.0, 2.0, -3.0};
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+    system.Update(world, kFrame);
+    const auto& entry = Emitter(system, child);
+    ASSERT_EQ(entry.Sector.x, 1);
+    ASSERT_EQ(entry.Simulation.Count(), 3u);
+    for (uint32 index = 0; index < entry.Simulation.Count(); ++index)
+    {
+        const Mathematics::WorldPosition position = ParticleWorldPosition(entry, index);
+        EXPECT_NEAR(position.X, 511.0, 1.0e-4) << "particle " << index;
+        EXPECT_NEAR(position.Z, -3.0, 1.0e-4) << "particle " << index;
+    }
+}
+
+// A sub-emitter crosses into the next sector while the parent's spawn requests wait for its next tick.
+// The requests move with its origin, so its particles start at the parent's event point.
+TEST_F(ParticleSimulationSystemTest, SpawnRequestsThatWaitWhileTheirEmitterCrossesASectorEdgeKeepTheirPoint)
+{
+    ECS::World world;
+    const auto parent = AddEmitter(world, 1, 1.0f, SpawnInChild(3));
+    const auto child = AddChild(world, parent);
+    world.GetComponentForWrite<WorldTransform>(parent)->Position = Mathematics::WorldPosition{511.0, 2.0, -3.0};
+    world.GetComponentForWrite<WorldTransform>(child)->Position = Mathematics::WorldPosition{511.0, 2.0, -3.0};
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+    ASSERT_EQ(Emitter(system, child).Simulation.Count(), 0u);
+    world.GetComponentForWrite<WorldTransform>(child)->Position.X = 513.0;
+    system.Update(world, kFrame);
+    const auto& entry = Emitter(system, child);
+    ASSERT_EQ(entry.Sector.x, 1);
+    ASSERT_EQ(entry.Simulation.Count(), 3u);
+    for (uint32 index = 0; index < entry.Simulation.Count(); ++index)
+        EXPECT_NEAR(ParticleWorldPosition(entry, index).X, 511.0, 1.0e-4) << "particle " << index;
+}
+
+// An emitter that emits all the time moves from x = 511 m to x = 513 m in one frame, across the sector
+// edge. The frame's particles spread along its path, as they do within one sector: the previous
+// transform and the last tick's origin moved with the simulation's origin.
+TEST_F(ParticleSimulationSystemTest, AnEmitterThatCrossesASectorEdgeSpreadsTheFramesParticlesAlongItsPath)
+{
+    ECS::World world;
+    const auto entity = world.CreateEntity();
+    ParticleEmitter3D emitter;
+    emitter.Stack.Set(AddStack(StackJson(
+        5.0f, R"({"type":"emitRate","id":2,"stage":"emission","parameters":{"rate":{"mode":"constant","value":600}}})")));
+    emitter.Amount = 256;
+    emitter.Seed = 17;
+    world.AddComponentImmediate(entity, emitter);
+    WorldTransform transform;
+    transform.Position = Mathematics::WorldPosition{511.0, 2.0, -3.0};
+    world.AddComponentImmediate(entity, transform);
+    world.AddComponentImmediate(entity, ParticlePlayback{});
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+    world.GetComponentForWrite<WorldTransform>(entity)->Position.X = 513.0;
+    system.Update(world, kFrame);
+
+    const auto& entry = Emitter(system, entity);
+    ASSERT_EQ(entry.Sector.x, 1);
+    ASSERT_GT(entry.Simulation.Count(), 0u);
+    uint32 onThePath = 0;
+    for (uint32 index = 0; index < entry.Simulation.Count(); ++index)
+    {
+        const double x = ParticleWorldPosition(entry, index).X;
+        EXPECT_GE(x, 511.0 - 1.0e-3) << "particle " << index;
+        EXPECT_LE(x, 513.0 + 1.0e-3) << "particle " << index;
+        onThePath += x > 511.25 && x < 512.75 ? 1u : 0u;
+    }
+    EXPECT_GT(onThePath, 0u) << "the frame's particles lie between the two places";
+}
+
+// A Property processor that sets a Position in simulation or world space, on an emitter that simulates
+// in world or local space, places the particle at that world point in every sector. Near the origin the
+// stored value is the authored float, bit for bit.
+TEST_F(ParticleSimulationSystemTest, APropertyThatSetsAPositionPlacesTheParticleAtThatWorldPointInEverySector)
+{
+    ECS::World world;
+    const auto nearEmitter = AddEmitter(world, 1, 5.0f, PositionProperty(3, "set", "simulation", "10.1", "3.3", "-0.7"));
+    const auto farEmitter = AddEmitter(world, 1, 5.0f, PositionProperty(3, "set", "simulation", "10.1", "3.3", "-0.7"));
+    const auto farWorldEmitter = AddEmitter(world, 1, 5.0f, PositionProperty(3, "set", "world", "10.1", "3.3", "-0.7"));
+    const auto farLocalEmitter = AddEmitter(world, 1, 5.0f, PositionProperty(3, "set", "world", "10.1", "3.3", "-0.7"));
+    world.GetComponentForWrite<WorldTransform>(nearEmitter)->Position = Mathematics::WorldPosition{0.0125, 2.0, 0.02};
+    world.GetComponentForWrite<WorldTransform>(farEmitter)->Position = Mathematics::WorldPosition{600.0, 2.0, 0.0};
+    world.GetComponentForWrite<WorldTransform>(farWorldEmitter)->Position = Mathematics::WorldPosition{600.0, 2.0, 0.0};
+    world.GetComponentForWrite<WorldTransform>(farLocalEmitter)->Position = Mathematics::WorldPosition{600.0, 2.0, 0.0};
+    world.GetComponentForWrite<ParticleEmitter3D>(farLocalEmitter)->LocalSpace = true;
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+
+    const auto& nearEntry = Emitter(system, nearEmitter);
+    ASSERT_EQ(nearEntry.Simulation.Count(), 1u);
+    const Mathematics::Vector3 nearPosition = nearEntry.Simulation.Channels().Positions()[0];
+    EXPECT_EQ(nearPosition.x, 10.1f);
+    EXPECT_EQ(nearPosition.y, 3.3f);
+    EXPECT_EQ(nearPosition.z, -0.7f);
+    const auto& farEntry = Emitter(system, farEmitter);
+    const auto& farWorldEntry = Emitter(system, farWorldEmitter);
+    const auto& farLocalEntry = Emitter(system, farLocalEmitter);
+    ASSERT_EQ(farEntry.Sector.x, 1);
+    ASSERT_EQ(farEntry.Simulation.Count(), 1u);
+    ASSERT_EQ(farWorldEntry.Simulation.Count(), 1u);
+    ASSERT_EQ(farLocalEntry.Simulation.Count(), 1u);
+    for (const Mathematics::WorldPosition& position :
+         {ParticleWorldPosition(farEntry, 0), ParticleWorldPosition(farWorldEntry, 0),
+          LocalParticleWorldPosition(farLocalEntry, 0)})
+    {
+        EXPECT_NEAR(position.X, 10.1, 1.0e-3);
+        EXPECT_NEAR(position.Y, 3.3, 1.0e-3);
+        EXPECT_NEAR(position.Z, -0.7, 1.0e-3);
+    }
+}
+
+// A Property processor that multiplies a Position in simulation space scales it about the world
+// origin in every sector. Near the origin the result is the float product, bit for bit.
+TEST_F(ParticleSimulationSystemTest, APropertyThatMultipliesAPositionScalesItAboutTheWorldOriginInEverySector)
+{
+    ECS::World world;
+    const auto nearEmitter = AddEmitter(world, 1, 5.0f,
+                                        PositionProperty(3, "set", "simulation", "1.1", "2.3", "-0.7") +
+                                            PositionProperty(4, "multiply", "simulation", "3.7", "0.3", "1.9"));
+    const auto farEmitter = AddEmitter(world, 1, 5.0f, PositionProperty(3, "multiply", "simulation", "2", "1", "1"));
+    world.GetComponentForWrite<WorldTransform>(farEmitter)->Position = Mathematics::WorldPosition{600.0, 2.0, 0.0};
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+
+    const auto& nearEntry = Emitter(system, nearEmitter);
+    ASSERT_EQ(nearEntry.Simulation.Count(), 1u);
+    const Mathematics::Vector3 nearPosition = nearEntry.Simulation.Channels().Positions()[0];
+    EXPECT_EQ(nearPosition.x, 1.1f * 3.7f);
+    EXPECT_EQ(nearPosition.y, 2.3f * 0.3f);
+    EXPECT_EQ(nearPosition.z, -0.7f * 1.9f);
+    const auto& farEntry = Emitter(system, farEmitter);
+    ASSERT_EQ(farEntry.Sector.x, 1);
+    ASSERT_EQ(farEntry.Simulation.Count(), 1u);
+    const Mathematics::WorldPosition farPosition = ParticleWorldPosition(farEntry, 0);
+    EXPECT_NEAR(farPosition.X, 1200.0, 1.0e-3);
+    EXPECT_NEAR(farPosition.Y, 2.0, 1.0e-3);
+}
+
+// Two emitters 1 m apart on either side of the sector edge at x = 512 m, with one seed and one Noise
+// field of 1,000 m wavelength. Both sample one continuous field, so their particles move alike.
+TEST_F(ParticleSimulationSystemTest, TwoEmittersOnEitherSideOfASectorEdgeSampleOneNoiseField)
+{
+    for (const char* algorithm : kNoiseFields)
+    {
+        ECS::World world;
+        const auto west = AddEmitter(world, 1, 5.0f, NoiseField(algorithm, "1000"));
+        const auto east = AddEmitter(world, 1, 5.0f, NoiseField(algorithm, "1000"));
+        world.GetComponentForWrite<WorldTransform>(west)->Position = Mathematics::WorldPosition{511.5, 2.0, 0.0};
+        world.GetComponentForWrite<WorldTransform>(east)->Position = Mathematics::WorldPosition{512.5, 2.0, 0.0};
+        ParticleSimulationSystem system(NewState());
+        for (int frame = 0; frame < 30; ++frame)
+            system.Update(world, kFrame);
+        const auto& westEntry = Emitter(system, west);
+        const auto& eastEntry = Emitter(system, east);
+        ASSERT_EQ(westEntry.Sector.x, 0);
+        ASSERT_EQ(eastEntry.Sector.x, 1);
+        ASSERT_EQ(westEntry.Simulation.Count(), 1u);
+        ASSERT_EQ(eastEntry.Simulation.Count(), 1u);
+        const Mathematics::Vector3 westOffset = OffsetFromEmitter(westEntry, 0);
+        const Mathematics::Vector3 eastOffset = OffsetFromEmitter(eastEntry, 0);
+        EXPECT_GT(westOffset.Length(), 0.05f) << algorithm << ": the field moved the particle";
+        EXPECT_NEAR(eastOffset.x, westOffset.x, 1.0e-2) << algorithm;
+        EXPECT_NEAR(eastOffset.y, westOffset.y, 1.0e-2) << algorithm;
+        EXPECT_NEAR(eastOffset.z, westOffset.z, 1.0e-2) << algorithm;
+    }
+}
+
+// Two emitters at x = 511 m with one seed and one Noise field; after their burst one moves across the
+// sector edge to x = 513 m. The particles of both stay together: the field did not jump at the crossing.
+TEST_F(ParticleSimulationSystemTest, ANoiseFieldDoesNotJumpWhenItsEmitterCrossesASectorEdge)
+{
+    const std::string spread = R"(,{"type":"shape","id":4,"stage":"birth","parameters":{"shape":"circle","radius":0.5}})";
+    for (const char* algorithm : kNoiseFields)
+    {
+        ECS::World world;
+        const auto moving = AddEmitter(world, 6, 5.0f, NoiseField(algorithm, "20") + spread);
+        const auto still = AddEmitter(world, 6, 5.0f, NoiseField(algorithm, "20") + spread);
+        world.GetComponentForWrite<WorldTransform>(moving)->Position = Mathematics::WorldPosition{511.0, 2.0, -3.0};
+        world.GetComponentForWrite<WorldTransform>(still)->Position = Mathematics::WorldPosition{511.0, 2.0, -3.0};
+        ParticleSimulationSystem system(NewState());
+        system.Update(world, kFrame);
+        world.GetComponentForWrite<WorldTransform>(moving)->Position.X = 513.0;
+        for (int frame = 0; frame < 29; ++frame)
+            system.Update(world, kFrame);
+        const auto& movingEntry = Emitter(system, moving);
+        const auto& stillEntry = Emitter(system, still);
+        ASSERT_EQ(movingEntry.Sector.x, 1);
+        ASSERT_EQ(stillEntry.Sector.x, 0);
+        ASSERT_EQ(movingEntry.Simulation.Count(), 6u);
+        ASSERT_EQ(stillEntry.Simulation.Count(), 6u);
+        for (uint32 index = 0; index < stillEntry.Simulation.Count(); ++index)
+        {
+            const Mathematics::WorldPosition movingPosition = ParticleWorldPosition(movingEntry, index);
+            const Mathematics::WorldPosition stillPosition = ParticleWorldPosition(stillEntry, index);
+            EXPECT_NEAR(movingPosition.X, stillPosition.X, 1.0e-3) << algorithm << ", particle " << index;
+            EXPECT_NEAR(movingPosition.Y, stillPosition.Y, 1.0e-3) << algorithm << ", particle " << index;
+            EXPECT_NEAR(movingPosition.Z, stillPosition.Z, 1.0e-3) << algorithm << ", particle " << index;
+        }
+    }
+}
+
+// A plane collider at y = 605 m under an emitter 300 km out and 600 m up: the emitter's sector
+// corner is 1,024 m up, and the plane stays at its world height. Each collision event reports the
+// exact world contact, within 1 mm.
+TEST_F(ParticleSimulationSystemTest, ACollisionEvent300KilometersOutReportsTheExactWorldContact)
+{
+    ECS::World world;
+    const auto entity = AddEmitter(
+        world, 4, 1.0f, R"(,{"type":"collision","id":3,"stage":"update","parameters":{"planeOffset":605}})");
+    world.GetComponentForWrite<WorldTransform>(entity)->Position =
+        Mathematics::WorldPosition{kFarFromOrigin + 0.0125, 600.0, kFarFromOrigin + 0.02};
+    world.AddComponentImmediate(entity, ParticleCollisionEventsBuffer{});
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+    system.Update(world, kFrame);
+
+    const auto& events = *world.GetComponent<ParticleCollisionEventsBuffer>(entity);
+    ASSERT_GT(events.Count, 0u) << "every particle starts under the plane";
+    for (uint32 index = 0; index < events.Count; ++index)
+    {
+        EXPECT_NEAR(events.Events[index].Position.X, kFarFromOrigin + 0.0125, 1.0e-3) << "event " << index;
+        EXPECT_NEAR(events.Events[index].Position.Y, 605.0, 1.0e-3) << "event " << index;
+        EXPECT_NEAR(events.Events[index].Position.Z, kFarFromOrigin + 0.02, 1.0e-3) << "event " << index;
+    }
 }

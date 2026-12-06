@@ -1,5 +1,6 @@
 #include "AssetCore/FoldedPathIndex.h"
 
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <system_error>
@@ -17,10 +18,10 @@ std::unordered_map<std::string, std::filesystem::path> BuildFoldedPathIndex(
     {
         if (!it->is_regular_file(ec))
             continue;
-        const std::filesystem::path rel = std::filesystem::relative(it->path(), root, ec);
-        if (ec || rel.empty())
+        const std::filesystem::path relativePath = std::filesystem::relative(it->path(), root, ec);
+        if (ec || relativePath.empty())
             continue;
-        index.emplace(ToLowerAscii(rel.generic_string()), it->path());
+        index.emplace(ToLowerAscii(PathToUtf8(relativePath)), it->path());
     }
     return index;
 }

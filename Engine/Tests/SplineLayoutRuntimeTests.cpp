@@ -57,7 +57,7 @@ TEST(SplineLayoutRuntime, SurfaceCallbackAndPoseHelpersNeedNoEditor)
     const auto shear = Layout::ComputeSeamShearFactors(forwards, 8);
     Layout::ApplySeamShear(poses, shear, V3(0, 0, 0), Layout::PieceAxis::Z);
     const auto identity = Mathematics::Matrix4x4::Identity();
-    const auto inverse = Layout::InvertPlacerWorld(identity.Data());
+    const auto inverse = Layout::InvertPlacerWorld(identity);
     Components::Transform transform;
     Layout::WriteParentLocalPose(transform, inverse, poses.front(), Layout::PieceAxis::Z, 1);
     EXPECT_DOUBLE_EQ(transform.GetPosition().Y, 4.0);

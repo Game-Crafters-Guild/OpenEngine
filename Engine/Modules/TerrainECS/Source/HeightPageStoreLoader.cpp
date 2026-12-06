@@ -7,10 +7,11 @@
 #include "PageStreaming/TerrainPageContainer.h"
 #include "Core/Engine.h"
 #include "Assets/AssetManager.h"
+#include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <system_error>
 
@@ -20,7 +21,10 @@ namespace GameEngine::TerrainECS
 namespace
 {
 
-// What a cook thread needs, resolved on the main thread.
+// How many cooks run at once: each cook already spreads its pyramid over every worker of the pool.
+constexpr uint32 kCooksAtOnce = 1;
+
+// What a cook job needs, resolved on the main thread.
 struct CookJob
 {
     GUID Asset;
@@ -31,20 +35,13 @@ struct CookJob
     std::filesystem::path CacheDirectory;
 };
 
-// Marks the cook finished however its thread leaves.
-struct FinishOnExit
-{
-    std::atomic<bool>& Finished;
-    ~FinishOnExit() { Finished.store(true); }
-};
-
 // Cooks (or finds) the store of `job`, opens it and hands it over. Logs the start and the end
 // with the store's size and the time taken; reports its rows to `progress`.
-void CookStore(CookJob job, std::shared_ptr<std::atomic<bool>> cancel, std::shared_ptr<std::mutex> mutex,
-               std::shared_ptr<std::vector<HeightPageStoreLoader::Cooked>> out,
-               std::shared_ptr<PageStreaming::HeightCookProgress> progress, std::shared_ptr<std::atomic<bool>> finished)
+void CookStore(const CookJob& job, const std::shared_ptr<std::atomic<bool>>& cancel,
+               const std::shared_ptr<std::mutex>& mutex,
+               const std::shared_ptr<std::vector<HeightPageStoreLoader::Cooked>>& out,
+               const std::shared_ptr<PageStreaming::HeightCookProgress>& progress)
 {
-    const FinishOnExit finish{*finished};
     const std::string name = job.Source.filename().string();
     Logger::Log::Info("Terrain pages: preparing the height store of {} ({} x {} samples)", name, job.SamplesX,
                       job.SamplesZ);
@@ -77,7 +74,7 @@ void CookStore(CookJob job, std::shared_ptr<std::atomic<bool>> cancel, std::shar
 }
 
 // The heightmap file and its decode grid, as the terrain decodes it (raw files only: a PNG
-// heightmap is a texture asset and keeps its texture path). Empty source when it has none.
+// heightmap is a texture asset and pages its decoded samples). Empty source when it has none.
 CookJob ResolveCookJob(const GUID& asset, uint64 contentVersion)
 {
     CookJob job;
@@ -90,8 +87,7 @@ CookJob ResolveCookJob(const GUID& asset, uint64 contentVersion)
     const AssetRegistry& registry = engine.GetAssetManager().GetRegistry();
     if (!registry.TryGetAssetMetadata(asset, meta) || meta.Path.empty())
         return job;
-    std::string ext = meta.Path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string ext = LowerCaseExtension(meta.Path);
     if (ext != ".r16" && ext != ".r32")
         return job;
     RawHeightmapLayout declared;
@@ -117,11 +113,8 @@ HeightPageStoreLoader::~HeightPageStoreLoader()
 void HeightPageStoreLoader::StopCooks()
 {
     for (auto& [asset, entry] : m_Entries)
-        entry.Cancel->store(true);
-    for (auto& [asset, entry] : m_Entries)
-        if (entry.Cook.joinable())
-            entry.Cook.join();
-    m_Entries.clear();
+        StopCook(entry);
+    m_Entries.Clear();
     std::lock_guard<std::mutex> lock(*m_CookedMutex);
     m_Cooked->clear();
 }
@@ -142,9 +135,23 @@ void HeightPageStoreLoader::StartCook(const GUID& asset, Entry& entry)
     }
     job.CacheDirectory = m_Location.CacheDirectory;
     entry.Progress = std::make_shared<PageStreaming::HeightCookProgress>();
-    entry.CookFinished = std::make_shared<std::atomic<bool>>(false);
-    entry.Cook = std::thread(CookStore, std::move(job), entry.Cancel, m_CookedMutex, m_Cooked, entry.Progress,
-                             entry.CookFinished);
+    if (!m_CookChannel)
+        m_CookChannel = std::make_unique<JobSystem::JobChannel>(
+            EngineCore::GetInstance().GetJobSystem(),
+            JobSystem::JobChannelDesc{.Name = "Terrain height cook", .MaxRunning = kCooksAtOnce});
+    entry.Cook = m_CookChannel->Submit(
+        [job = std::move(job), cancel = entry.Cancel, mutex = m_CookedMutex, out = m_Cooked,
+         progress = entry.Progress] { CookStore(job, cancel, mutex, out, progress); });
+}
+
+void HeightPageStoreLoader::StopCook(Entry& entry)
+{
+    // A queued cook never starts; a running one sees its cancel flag and ends.
+    entry.Cancel->store(true);
+    if (!entry.Cook.IsValid())
+        return;
+    entry.Cook.Cancel();
+    entry.Cook.Wait();
 }
 
 void HeightPageStoreLoader::OpenPackaged(const GUID& asset, Entry& entry) const
@@ -154,7 +161,7 @@ void HeightPageStoreLoader::OpenPackaged(const GUID& asset, Entry& entry) const
     if (!std::filesystem::exists(container, ec))
     {
         entry.Failed = true;
-        Logger::Log::Info("Terrain pages: no packaged height store for {}; the terrain keeps its height texture",
+        Logger::Log::Info("Terrain pages: no packaged height store for {}, so the terrain draws from pages of its decoded heightmap",
                           asset.ToString());
         return;
     }
@@ -164,7 +171,8 @@ void HeightPageStoreLoader::OpenPackaged(const GUID& asset, Entry& entry) const
         !error.empty())
     {
         entry.Failed = true;
-        Logger::Log::Warning("Terrain pages: {} keeps its height texture: {}", container.string(), error);
+        Logger::Log::Warning("Terrain pages: {} cannot be read, so the terrain draws from pages of its decoded heightmap: {}",
+                             container.string(), error);
         return;
     }
     entry.Reader = std::move(reader);
@@ -175,9 +183,9 @@ void HeightPageStoreLoader::AdoptCooked()
     std::lock_guard<std::mutex> lock(*m_CookedMutex);
     for (Cooked& cooked : *m_Cooked)
     {
-        const auto it = m_Entries.find(cooked.Asset);
-        if (it != m_Entries.end() && it->second.ContentVersion == cooked.ContentVersion)
-            it->second.Reader = std::move(cooked.Reader);
+        Entry* entry = m_Entries.Find(cooked.Asset);
+        if (entry && entry->ContentVersion == cooked.ContentVersion)
+            entry->Reader = std::move(cooked.Reader);
     }
     m_Cooked->clear();
 }
@@ -187,14 +195,13 @@ std::shared_ptr<const PageStreaming::PageStoreReader> HeightPageStoreLoader::Sto
                                                                                     std::string_view terrain)
 {
     AdoptCooked();
-    auto [it, inserted] = m_Entries.try_emplace(asset);
-    Entry& entry = it->second;
+    const std::size_t entriesBefore = m_Entries.Size();
+    Entry& entry = m_Entries.GetOrInsert(asset);
+    bool inserted = m_Entries.Size() != entriesBefore;
     if (!inserted && entry.ContentVersion != contentVersion)
     {
         // The heightmap changed: drop its store and prepare the new one.
-        entry.Cancel->store(true);
-        if (entry.Cook.joinable())
-            entry.Cook.join(); // one cook per asset at a time (HeightStoreCache)
+        StopCook(entry); // one cook per asset at a time (HeightStoreCache)
         entry = Entry{};
         inserted = true;
     }
@@ -214,8 +221,8 @@ std::shared_ptr<const PageStreaming::PageStoreReader> HeightPageStoreLoader::Sto
 
 bool HeightPageStoreLoader::NeverOpensStore(const GUID& asset) const
 {
-    const auto it = m_Entries.find(asset);
-    return it != m_Entries.end() && it->second.Failed;
+    const Entry* entry = m_Entries.Find(asset);
+    return entry && entry->Failed;
 }
 
 void HeightPageStoreLoader::CookStatuses(std::vector<CookStatus>& out) const
@@ -223,7 +230,7 @@ void HeightPageStoreLoader::CookStatuses(std::vector<CookStatus>& out) const
     out.clear();
     for (const auto& [asset, entry] : m_Entries)
     {
-        if (!entry.CookFinished || entry.CookFinished->load())
+        if (!entry.Cook.IsValid() || entry.Cook.IsDone())
             continue;
         const uint64 total = entry.Progress->RowsTotal.load();
         const float32 fraction =

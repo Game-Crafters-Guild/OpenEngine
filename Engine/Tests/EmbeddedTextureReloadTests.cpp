@@ -4,18 +4,21 @@
 
 #include <gtest/gtest.h>
 
+#include "Assets/AssetManager.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/TextureCookActivity.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/TextureService.h"
+#include "LogCapture.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "SceneLoadTracker/SceneLoadTracker.h"
 #include "SceneLoadTrackerTestAccess.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 #include "TestTempDir.h"
 #include "Types/Fnv1a.h"
 
@@ -25,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
@@ -62,9 +66,10 @@ class EmbeddedTextureReload : public testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = SharedHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
+        m_PreviousDirectory = std::filesystem::current_path();
         // The engine runs the job system that decodes embedded images.
         m_Workspace = TestUtils::MakeUniqueTempDirectory("ge-embedded-reload");
         std::filesystem::create_directories(m_Workspace / "Assets");
@@ -80,17 +85,19 @@ class EmbeddedTextureReload : public testing::Test
         config.EnableEditor = false;
         ASSERT_TRUE(engine.Initialize(config));
         m_Services = std::make_unique<RenderServices>();
-        ASSERT_TRUE(m_Services->Initialize(m_Device.get()));
+        ASSERT_TRUE(m_Services->Initialize(m_Device));
     }
 
+    // The device is shared by the executable's tests, so it stays up. The engine moves the
+    // working directory into the workspace, which then cannot be removed until it moves back.
     void TearDown() override
     {
         if (!m_Device)
             return;
         if (m_Services)
             m_Services->Shutdown();
-        m_Device->Shutdown();
         EngineCore::GetInstance().Shutdown();
+        std::filesystem::current_path(m_PreviousDirectory);
         std::error_code error;
         std::filesystem::remove_all(m_Workspace, error);
     }
@@ -136,9 +143,30 @@ class EmbeddedTextureReload : public testing::Test
 
     const GUID m_ModelGuid = GUID::Generate();
     std::filesystem::path m_Workspace;
-    std::unique_ptr<IDevice> m_Device;
+    std::filesystem::path m_PreviousDirectory;
+    IDevice* m_Device = nullptr;
     std::unique_ptr<RenderServices> m_Services;
 };
+
+// The levels of the tracker's stall lines among the captured lines.
+struct StallLineLevels
+{
+    std::size_t Warnings = 0;
+    std::size_t Errors = 0;
+};
+
+StallLineLevels CountStallLines(const std::vector<Logger::LogMessage>& lines)
+{
+    StallLineLevels levels;
+    for (const Logger::LogMessage& line : lines)
+    {
+        if (line.Message.find("SceneLoadTracker: no progress for") == std::string::npos)
+            continue;
+        levels.Warnings += line.Level == Logger::LogLevel::Warning ? 1 : 0;
+        levels.Errors += line.Level == Logger::LogLevel::Error ? 1 : 0;
+    }
+    return levels;
+}
 
 } // namespace
 
@@ -241,6 +269,59 @@ TEST_F(EmbeddedTextureReload, APendingBindHoldsTheReadyQueryUntilTheDrainBindsIt
     PumpUntilSettled(*mat);
     SceneLoadTrackerTestAccess::Tick(tracker,std::chrono::steady_clock::now());
     EXPECT_TRUE(tracker.IsReadyToShow()) << tracker.Describe();
+}
+
+// A pending bind whose texture cooks is running work: past the stall window the load stalls, and
+// the stall line is a warning, not an error.
+TEST_F(EmbeddedTextureReload, ABindWhoseTextureCooksPastTheStallWindowLogsAWarning)
+{
+    SceneLoadTracker tracker;
+    Textures().ReportLoadingWork(tracker);
+    const Vector<EmbeddedImage> images = OneImage(kOrangePng);
+    Material* mat = SpawnMaterial(images);
+    ASSERT_NE(mat, nullptr);
+    ASSERT_EQ(Textures().PendingMaterialTextureBindCount(), 1u);
+    // The texture service's key of an sRGB embedded image.
+    const GUID texture = GUID::Derive(GUID::Derive(GUID{}, "embedded/" + std::to_string(images[0].ContentHash) + "/" +
+                                                               std::to_string(images[0].Data.Size())),
+                                      "srgb");
+    std::vector<Logger::LogMessage> lines;
+    {
+        const TextureCookActivity::Scope cooking =
+            EngineCore::GetInstance().GetAssetManager().GetTextureCookActivity().Begin(texture);
+        TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Warning);
+        const auto start = std::chrono::steady_clock::now();
+        SceneLoadTrackerTestAccess::Tick(tracker, start);
+        SceneLoadTrackerTestAccess::Tick(tracker, start + std::chrono::seconds(11));
+    }
+    EXPECT_TRUE(tracker.GetStatus().Stalled) << tracker.Describe();
+    const StallLineLevels levels = CountStallLines(lines);
+    EXPECT_EQ(levels.Warnings, 1u);
+    EXPECT_EQ(levels.Errors, 0u);
+    PumpUntilSettled(*mat);
+}
+
+// A pending bind whose texture has no cook waits while nothing runs: past the stall window the
+// stall line is an error, not a warning.
+TEST_F(EmbeddedTextureReload, ABindWhoseTextureDoesNotCookPastTheStallWindowLogsAnError)
+{
+    SceneLoadTracker tracker;
+    Textures().ReportLoadingWork(tracker);
+    Material* mat = SpawnMaterial(OneImage(kOrangePng));
+    ASSERT_NE(mat, nullptr);
+    ASSERT_EQ(Textures().PendingMaterialTextureBindCount(), 1u);
+    std::vector<Logger::LogMessage> lines;
+    {
+        TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Warning);
+        const auto start = std::chrono::steady_clock::now();
+        SceneLoadTrackerTestAccess::Tick(tracker, start);
+        SceneLoadTrackerTestAccess::Tick(tracker, start + std::chrono::seconds(11));
+    }
+    EXPECT_TRUE(tracker.GetStatus().Stalled) << tracker.Describe();
+    const StallLineLevels levels = CountStallLines(lines);
+    EXPECT_EQ(levels.Warnings, 0u);
+    EXPECT_EQ(levels.Errors, 1u);
+    PumpUntilSettled(*mat);
 }
 
 // A later bind of a slot replaces an earlier one that still waits on its job: the earlier job can

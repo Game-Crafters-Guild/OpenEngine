@@ -2,11 +2,19 @@
 
 #include "EngineLogCapture.h"
 #include "PagedTiledTerrain.h"
+#include "TestTempDir.h"
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
+#include "Core/Application.h"
+#include "Core/Engine.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
+#include "PageStreaming/Height/HeightLayerStore.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
+#include "PageStreaming/PageStore/PageStoreReader.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Mathematics/RectInt.h"
 #include "Physics/PhysicsWorld.h"
 #include "PhysicsECS/HeightFieldDataProvider.h"
 #include "PhysicsECS/ProceduralMeshColliders.h"
@@ -16,6 +24,7 @@
 #include "PhysicsECS/PhysicsWorldService.h"
 #include "PhysicsECS/Components/BoxColliderShape.h"
 #include "PhysicsECS/Components/CapsuleColliderShape.h"
+#include "PhysicsECS/Components/CharacterController.h"
 #include "PhysicsECS/Components/HeightFieldColliderShape.h"
 #include "PhysicsECS/Components/KinematicBody.h"
 #include "PhysicsECS/Components/MeshColliderShape.h"
@@ -25,6 +34,8 @@
 #include "PhysicsECS/Components/PhysicsWorldSettingsComponent.h"
 #include "PhysicsECS/Components/PlaneColliderShape.h"
 #include "PhysicsECS/Components/SphereColliderShape.h"
+#include "PhysicsECS/Systems/CharacterControllerSystem.h"
+#include "PhysicsECS/Systems/CharacterControllerWritebackSystem.h"
 #include "PhysicsECS/Systems/PhysicsInitSystem.h"
 #include "PhysicsECS/Systems/PhysicsStepSystem.h"
 #include "PhysicsECS/Systems/PhysicsWorldBootstrapSystem.h"
@@ -32,11 +43,15 @@
 #include "PhysicsECS/Systems/PhysicsWritebackSystem.h"
 #include "PhysicsECS/Systems/RegisterPhysicsSystems.h"
 
+#include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainECS/HeightPageStoreLoader.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/Systems/RegisterTerrainSystems.h"
 #include "TerrainECS/Systems/TerrainPhysicsSystem.h"
 #include "TerrainECS/Systems/TerrainWorldHooks.h"
+#include "Ground/GroundPoints.h"
+#include "Components/Terrain/GroundStreamingSource.h"
 #include "TerrainECS/Components/TerrainPageCollider.h"
 #include "TerrainECS/Components/TerrainPlanetPageCollider.h"
 #include "TerrainECS/Planet/PlanetChart.h"
@@ -45,9 +60,12 @@
 #include "TerrainECS/TerrainHeightPageDriver.h"
 #include "TerrainECS/TerrainPages.h"
 #include "Rendering/Core/Device.h"
+#include "Scripting/ScriptsConfig.h"
 #include "Components/Terrain/Terrain.h"
+#include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/RuntimeOnlyEntity.h"
 
+#include "Components/Hierarchy.h"
 #include "Components/Transform.h"
 #include "Core/CpuProfiler.h"
 #include "ECS/ECSTemplates.h"
@@ -55,21 +73,27 @@
 #include "ECS/Systems.h"
 #include "ECS/World.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "ECSModules/Rendering/Systems/RegisterRenderingSystems.h"
 #include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
 #include "Scene/SceneIO.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -101,7 +125,7 @@ struct ScopedPhysicsWorldService
             PhysicsWorldService::Shutdown();
         PhysicsEntityEventCallbacks::ClearAll();
 
-        PhysicsWorldService::Initialize(settings);
+        PhysicsWorldService::Initialize(settings, nullptr);
         PhysicsEntityEventCallbacks::NotifyWorldStateChanged();
     }
 
@@ -133,13 +157,40 @@ struct ScopedTerrainService
     }
 };
 
+// The engine over a temporary workspace with no scripts, for a test that loads an asset by GUID. Declare it
+// before the scoped services: its shutdown runs after theirs.
+struct ScopedEngineCore
+{
+    ScopedEngineCore() : Workspace(GameEngine::TestUtils::MakeUniqueTempDirectory("GameEngine_PhysicsSmokeTests"))
+    {
+        using namespace GameEngine;
+        EngineCore& engine = EngineCore::GetInstance();
+        ScriptsConfig scripts;
+        scripts.disableClr = true;
+        scripts.enableHotReload = false;
+        scripts.enableAsyncHotReload = false;
+        scripts.enableAutoProjectGeneration = false;
+        engine.SetScriptsConfig(scripts);
+        std::filesystem::create_directories(Workspace.Path() / "Assets");
+        ApplicationConfig config;
+        config.WorkspaceDirectory = Workspace.Path().string();
+        config.EnableEditor = false;
+        Initialized = engine.Initialize(config);
+    }
+
+    ~ScopedEngineCore() { GameEngine::EngineCore::GetInstance().Shutdown(); }
+
+    GameEngine::TestUtils::ScopedTempDir Workspace;
+    bool Initialized = false;
+};
+
 TEST(Physics, FallingSphereHitsPlane)
 {
     using namespace GameEngine::Physics;
 
     PhysicsWorldSettings settings = SmallDeterministicSettings();
 
-    PhysicsWorld world(settings);
+    PhysicsWorld world(settings, nullptr);
 
     // Verify contact callbacks fire (high-level event plumbing test).
     int contactBeginCount = 0;
@@ -204,7 +255,7 @@ TEST(Physics, ImpulseAtAPointFarFromTheOriginSpinsTheBody)
 {
     using namespace GameEngine::Physics;
 
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     SphereShapeDef sphere{};
     sphere.radius = 0.5f;
     BodySettings ball{};
@@ -224,13 +275,57 @@ TEST(Physics, ImpulseAtAPointFarFromTheOriginSpinsTheBody)
     EXPECT_NEAR(world.GetLinearVelocity(body).y, 1.0f, 1e-4f);
 }
 
+// The batched velocity read gives each body what GetLinearVelocity gives it, in the order asked, and zero
+// for a static body, for a handle that names no body and for a removed body.
+TEST(Physics, GetLinearVelocitiesReadsEachBodyInOrder)
+{
+    using namespace GameEngine::Physics;
+
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
+    SphereShapeDef sphere{};
+    sphere.radius = 0.5f;
+    BodySettings settings{};
+    settings.shape = world.CreateShape(sphere);
+    settings.motionType = MotionType::Dynamic;
+    settings.layer = Layers::Dynamic;
+    settings.startAwake = true;
+    settings.position = WorldPosition{0.0, 0.0, 0.0};
+    const BodyHandle slow = world.CreateBody(settings);
+    settings.position = WorldPosition{10.0, 0.0, 0.0};
+    const BodyHandle fast = world.CreateBody(settings);
+    settings.position = WorldPosition{30.0, 0.0, 0.0};
+    const BodyHandle removed = world.CreateBody(settings);
+    world.SetLinearVelocity(removed, Vector3(5.0f, 0.0f, 0.0f));
+    world.DestroyBody(removed);
+    settings.motionType = MotionType::Static;
+    settings.layer = Layers::Static;
+    settings.position = WorldPosition{20.0, 0.0, 0.0};
+    const BodyHandle wall = world.CreateBody(settings);
+    world.SetLinearVelocity(slow, Vector3(1.0f, 0.0f, 0.0f));
+    world.SetLinearVelocity(fast, Vector3(0.0f, -2.0f, 300.0f));
+
+    const std::array<BodyHandle, 5> bodies{fast, BodyHandle{}, wall, slow, removed};
+    std::array<Vector3, 5> velocities{};
+    world.GetLinearVelocities(bodies, velocities);
+    const std::array<Vector3, 5> expected{world.GetLinearVelocity(fast), Vector3(), Vector3(),
+                                          world.GetLinearVelocity(slow), Vector3()};
+    for (std::size_t i = 0; i < bodies.size(); ++i)
+    {
+        EXPECT_EQ(velocities[i].x, expected[i].x) << "body " << i;
+        EXPECT_EQ(velocities[i].y, expected[i].y) << "body " << i;
+        EXPECT_EQ(velocities[i].z, expected[i].z) << "body " << i;
+    }
+    EXPECT_EQ(velocities[0].z, 300.0f) << "the fast body's velocity was not read";
+    EXPECT_EQ(velocities[3].x, 1.0f) << "the slow body's velocity was not read";
+}
+
 // A ball that lands on a box 300 km from the origin reports the contact point under its center,
 // to the millimeter: a float would put it on the 31 mm grid.
 TEST(Physics, ContactPointFarFromTheOriginIsExact)
 {
     using namespace GameEngine::Physics;
 
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     WorldPosition contact{};
     bool touched = false;
     world.SetContactCallback([&](const ContactEvent& e)
@@ -280,24 +375,24 @@ TEST(Physics, EntityCallbacks_ContactBeginEnd)
     ScopedPhysicsWorldService svc(settings);
     auto& world = PhysicsWorldService::Get();
 
-    constexpr uint64 groundEid = 1001;
-    constexpr uint64 ballEid = 1002;
+    const uint64 groundEid = ECS::EntityHandle(1001u, 1u).Bits();
+    const uint64 ballEid = ECS::EntityHandle(1002u, 1u).Bits();
 
     int beginCount = 0;
     int endCount = 0;
     bool sawOtherGroundOnBegin = false;
 
     const auto beginId = PhysicsEntityEventCallbacks::SubscribeContactBegin(
-        ECS::EntityHandle(static_cast<uint32>(ballEid)),
+        ECS::EntityHandle::FromBits(ballEid),
         [&](const EntityContactEvent& e)
         {
             ++beginCount;
-            if (e.other == ECS::EntityHandle(static_cast<uint32>(groundEid)))
+            if (e.other == ECS::EntityHandle::FromBits(groundEid))
                 sawOtherGroundOnBegin = true;
         });
 
     const auto endId = PhysicsEntityEventCallbacks::SubscribeContactEnd(
-        ECS::EntityHandle(static_cast<uint32>(ballEid)),
+        ECS::EntityHandle::FromBits(ballEid),
         [&](const EntityContactEvent& /*e*/)
         {
             ++endCount;
@@ -360,8 +455,8 @@ TEST(Physics, EntityCallbacks_TriggerEnterExit)
     ScopedPhysicsWorldService svc(settings);
     auto& world = PhysicsWorldService::Get();
 
-    constexpr uint64 triggerEid = 2001;
-    constexpr uint64 ballEid = 2002;
+    const uint64 triggerEid = ECS::EntityHandle(2001u, 1u).Bits();
+    const uint64 ballEid = ECS::EntityHandle(2002u, 1u).Bits();
 
     int triggerEnterFromTrigger = 0;
     int triggerExitFromTrigger = 0;
@@ -369,14 +464,14 @@ TEST(Physics, EntityCallbacks_TriggerEnterExit)
     int triggerExitFromOther = 0;
 
     PhysicsEntityEventCallbacks::SubscribeTriggerEnter(
-        ECS::EntityHandle(static_cast<uint32>(triggerEid)),
+        ECS::EntityHandle::FromBits(triggerEid),
         [&](const EntityTriggerEvent& e)
         {
             if (e.selfIsTrigger)
                 ++triggerEnterFromTrigger;
         });
     PhysicsEntityEventCallbacks::SubscribeTriggerExit(
-        ECS::EntityHandle(static_cast<uint32>(triggerEid)),
+        ECS::EntityHandle::FromBits(triggerEid),
         [&](const EntityTriggerEvent& e)
         {
             if (e.selfIsTrigger)
@@ -384,14 +479,14 @@ TEST(Physics, EntityCallbacks_TriggerEnterExit)
         });
 
     PhysicsEntityEventCallbacks::SubscribeTriggerEnter(
-        ECS::EntityHandle(static_cast<uint32>(ballEid)),
+        ECS::EntityHandle::FromBits(ballEid),
         [&](const EntityTriggerEvent& e)
         {
             if (!e.selfIsTrigger)
                 ++triggerEnterFromOther;
         });
     PhysicsEntityEventCallbacks::SubscribeTriggerExit(
-        ECS::EntityHandle(static_cast<uint32>(ballEid)),
+        ECS::EntityHandle::FromBits(ballEid),
         [&](const EntityTriggerEvent& e)
         {
             if (!e.selfIsTrigger)
@@ -451,12 +546,12 @@ TEST(Physics, EntityCallbacks_UnsubscribeStopsCallbacks)
     ScopedPhysicsWorldService svc(settings);
     auto& world = PhysicsWorldService::Get();
 
-    constexpr uint64 groundEid = 3001;
-    constexpr uint64 ballEid = 3002;
+    const uint64 groundEid = ECS::EntityHandle(3001u, 1u).Bits();
+    const uint64 ballEid = ECS::EntityHandle(3002u, 1u).Bits();
 
     int beginCount = 0;
     const auto id = PhysicsEntityEventCallbacks::SubscribeContactBegin(
-        ECS::EntityHandle(static_cast<uint32>(ballEid)),
+        ECS::EntityHandle::FromBits(ballEid),
         [&](const EntityContactEvent& /*e*/)
         {
             ++beginCount;
@@ -539,9 +634,9 @@ TEST(Physics, EntityCallbacks_HandlerThatUnsubscribesItselfLeavesTheOthersCalled
     using namespace GameEngine::PhysicsECS;
 
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
-    constexpr uint64 groundEid = 3101;
-    constexpr uint64 ballEid = 3102;
-    const ECS::EntityHandle ballEntity(static_cast<uint32>(ballEid));
+    const uint64 groundEid = ECS::EntityHandle(3101u, 1u).Bits();
+    const uint64 ballEid = ECS::EntityHandle(3102u, 1u).Bits();
+    const ECS::EntityHandle ballEntity = ECS::EntityHandle::FromBits(ballEid);
 
     // The first contact reaches both handlers; the first one ends its own subscription while the
     // delivery runs, and the second must still be called for that contact.
@@ -567,13 +662,54 @@ TEST(Physics, EntityCallbacks_HandlerThatUnsubscribesItselfLeavesTheOthersCalled
     EXPECT_TRUE(otherCalledWithOnce);
 }
 
+TEST(Physics, EntityCallbacks_ASubscribeDuringADeliveryLeavesThatContactDeliveredWhole)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    const ECS::EntityHandle groundEntity(3111u, 1u);
+    const ECS::EntityHandle ballEntity(3112u, 1u);
+
+    // At the first contact, the ball's first handler subscribes entities that the map does not hold yet,
+    // which grows the map while the delivery runs. The ball's second handler and the ground's handler
+    // must still be called for that contact.
+    constexpr uint32 kAddedEntities = 64;
+    int step = 0;
+    int firstStep = -1;
+    int secondFirstStep = -1;
+    int groundFirstStep = -1;
+    PhysicsEntityEventCallbacks::SubscribeContactBegin(ballEntity,
+                                                       [&](const EntityContactEvent&)
+                                                       {
+                                                           if (firstStep >= 0)
+                                                               return;
+                                                           firstStep = step;
+                                                           for (uint32 i = 0; i < kAddedEntities; ++i)
+                                                               PhysicsEntityEventCallbacks::SubscribeContactBegin(
+                                                                   ECS::EntityHandle(3000u + i, 1u), [](const EntityContactEvent&) {});
+                                                       });
+    PhysicsEntityEventCallbacks::SubscribeContactBegin(
+        ballEntity, [&](const EntityContactEvent&) { secondFirstStep = secondFirstStep < 0 ? step : secondFirstStep; });
+    PhysicsEntityEventCallbacks::SubscribeContactBegin(
+        groundEntity, [&](const EntityContactEvent&) { groundFirstStep = groundFirstStep < 0 ? step : groundFirstStep; });
+
+    DropBallOnPlane(PhysicsWorldService::Get(), groundEntity.Bits(), ballEntity.Bits());
+    for (step = 0; step < 600 && firstStep < 0; ++step)
+        PhysicsWorldService::Get().Step(1.0f / 60.0f, 1);
+
+    ASSERT_GE(firstStep, 0);
+    EXPECT_EQ(secondFirstStep, firstStep);
+    EXPECT_EQ(groundFirstStep, firstStep);
+}
+
 TEST(Physics, EntityCallbacks_EndedRunsOnceWhenTheSubscriptionEnds)
 {
     using namespace GameEngine;
     using namespace GameEngine::PhysicsECS;
 
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
-    const ECS::EntityHandle entity(static_cast<uint32>(3201));
+    const ECS::EntityHandle entity(3201u, 1u);
     int unsubscribedEnded = 0;
     int clearedEnded = 0;
     const auto unsubscribed = PhysicsEntityEventCallbacks::SubscribeContactBegin(
@@ -597,7 +733,7 @@ TEST(Physics, EntityCallbacks_WorldShutdownEndsEverySubscription)
 
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
     int ended = 0;
-    PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle(static_cast<uint32>(3301)),
+    PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle(3301u, 1u),
                                                        [](const EntityContactEvent&) {}, [&] { ++ended; });
 
     PhysicsWorldService::Shutdown();
@@ -614,14 +750,14 @@ TEST(Physics, EntityCallbacks_LastSubscriptionEndingInItsHandlerKeepsLaterWorldL
     using namespace GameEngine::PhysicsECS;
 
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
-    constexpr uint64 groundEid = 3401;
-    constexpr uint64 ballEid = 3402;
+    const uint64 groundEid = ECS::EntityHandle(3401u, 1u).Bits();
+    const uint64 ballEid = ECS::EntityHandle(3402u, 1u).Bits();
     int step = 0;
     int oursStep = -1;
     int ours = 0;
     bool laterSawIt = false;
     PhysicsEntityEventCallbacks::SubscriptionId id = 0;
-    id = PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle(static_cast<uint32>(ballEid)),
+    id = PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle::FromBits(ballEid),
                                                             [&](const EntityContactEvent&)
                                                             {
                                                                 ++ours;
@@ -675,15 +811,15 @@ TEST(Physics, PhysicsStepRunsOnTheCallerOutsideAJobInASharedWave)
     plan.Waves.push_back({{0, 1, 2}, ECS::SystemCadence::Simulation});
     manager.SetExecutionPlan(std::move(plan));
 
-    constexpr uint64 groundEid = 3701;
-    constexpr uint64 ballEid = 3702;
+    const uint64 groundEid = ECS::EntityHandle(3701u, 1u).Bits();
+    const uint64 ballEid = ECS::EntityHandle(3702u, 1u).Bits();
     const std::thread::id caller = std::this_thread::get_id();
     int calls = 0;
     bool onCaller = false;
     bool inJob = true;
     PhysicsEntityEventCallbacks::SubscriptionId id = 0;
     id = PhysicsEntityEventCallbacks::SubscribeContactBegin(
-        ECS::EntityHandle(static_cast<uint32>(ballEid)),
+        ECS::EntityHandle::FromBits(ballEid),
         [&](const EntityContactEvent&)
         {
             ++calls;
@@ -708,17 +844,17 @@ TEST(Physics, EntityCallbacks_ContactNormalPointsFromOtherIntoSelf)
     using namespace GameEngine::PhysicsECS;
 
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
-    constexpr uint64 groundEid = 3501;
-    constexpr uint64 ballEid = 3502;
+    const uint64 groundEid = ECS::EntityHandle(3501u, 1u).Bits();
+    const uint64 ballEid = ECS::EntityHandle(3502u, 1u).Bits();
     float ballNormalY = 0.0f;
     float groundNormalY = 0.0f;
-    PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle(static_cast<uint32>(ballEid)),
+    PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle::FromBits(ballEid),
                                                        [&](const EntityContactEvent& e)
                                                        {
                                                            if (ballNormalY == 0.0f)
                                                                ballNormalY = e.normal.y;
                                                        });
-    PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle(static_cast<uint32>(groundEid)),
+    PhysicsEntityEventCallbacks::SubscribeContactBegin(ECS::EntityHandle::FromBits(groundEid),
                                                        [&](const EntityContactEvent& e)
                                                        {
                                                            if (groundNormalY == 0.0f)
@@ -737,7 +873,7 @@ TEST(Physics, TriggerDoesNotBlockFallingSphere)
     using namespace GameEngine::Physics;
 
     PhysicsWorldSettings settings = SmallDeterministicSettings();
-    PhysicsWorld world(settings);
+    PhysicsWorld world(settings, nullptr);
 
     int triggerEnterCount = 0;
     int triggerExitCount = 0;
@@ -800,7 +936,7 @@ TEST(Physics, LayerMatrixCanDisableDynamicVsStatic)
 
     PhysicsWorldSettings settings = SmallDeterministicSettings();
     settings.layerCollisionMatrix.SetPair(Layers::Dynamic, Layers::Static, false);
-    PhysicsWorld world(settings);
+    PhysicsWorld world(settings, nullptr);
 
     PlaneShapeDef plane{};
     plane.normal = Vector3(0.0f, 1.0f, 0.0f);
@@ -843,7 +979,7 @@ TEST(Physics, HeightFieldShapeBlocksSphere)
 {
     using namespace GameEngine::Physics;
 
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
 
     // Create a simple 8x8 heightfield at height 10.0 (raw values)
     const uint32 N = 8;
@@ -911,7 +1047,7 @@ TEST(Physics, HeightFieldVaryingHeightsRaycast)
     // heights, large offset, and body at origin.
     using namespace GameEngine::Physics;
 
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
 
     const uint32 N = 128;
     std::vector<float> samples(N * N);
@@ -1311,6 +1447,15 @@ TEST(Physics, InterpolatedWritebackSkipsOnlyWhenBothPosesEqualTheLastApplied)
     EXPECT_EQ(PhysicsWorldService::GetLastBodiesComposed(), 0u);
 }
 
+// Copies the entity's Transform pose into its WorldTransform, as the transform hierarchy does for a root.
+static void CopyTransformPoseToWorld(GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle entity)
+{
+    const auto* transform = world.GetComponent<GameEngine::Components::Transform>(entity);
+    auto* worldTransform = world.GetComponentForWrite<GameEngine::Components::WorldTransform>(entity);
+    worldTransform->Position = transform->Position;
+    worldTransform->Basis = transform->Basis;
+}
+
 // A kinematic body follows its entity: the step moves the body to the WorldTransform and the writeback
 // leaves the Transform where the game put it. A dynamic body keeps the body's pose.
 TEST(Physics, KinematicBodyFollowsItsTransformAndADynamicBodyKeepsTheBodyPose)
@@ -1338,8 +1483,7 @@ TEST(Physics, KinematicBodyFollowsItsTransformAndADynamicBodyKeepsTheBodyPose)
     {
         auto* transform = world.GetComponentForWrite<Transform>(e);
         transform->Position = GameEngine::Mathematics::WorldPosition::FromVector3(moved);
-        std::memcpy(world.GetComponentForWrite<WorldTransform>(e), transform,
-                    GameEngine::Components::kTransformPoseBytes);
+        CopyTransformPoseToWorld(world, e);
     }
 
     GameEngine::PhysicsECS::PhysicsStepSystem step;
@@ -1373,6 +1517,80 @@ TEST(Physics, KinematicBodyFollowsItsTransformAndADynamicBodyKeepsTheBodyPose)
     EXPECT_GT(std::abs(dynamicPose.position.Z - moved.z), 1.0) << "the dynamic body followed its Transform";
 }
 
+// One frame as the engine runs it: the deferred commands, the lifecycle swap, then the schedule.
+static void RunScheduledFrame(GameEngine::ECS::World& world, GameEngine::ECS::SystemManager& manager,
+                              GameEngine::float32 frameDelta)
+{
+    world.ProcessCommands();
+    world.SwapLifecycleEvents();
+    manager.Update(world, frameDelta);
+}
+
+// An item on a moving dynamic body is a child with an offset in the body's space. After a frame of the
+// physics schedule with the transform hierarchy, the item is at the body's world pose of that frame times
+// its offset: extraction reads both poses after the writeback.
+TEST(Physics, AChildOfAMovingBodyIsAtTheBodysPoseOfTheSameFrame)
+{
+    using namespace GameEngine;
+    using GameEngine::Components::BoxColliderShape;
+    using GameEngine::Components::PhysicsBody;
+    using GameEngine::Components::PhysicsCollider;
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Physics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService svc(settings);
+    auto& pw = PhysicsECS::PhysicsWorldService::Get();
+
+    ECS::World world;
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+    const ECS::EntityHandle body = world.CreateEntity();
+    const Transform pose = Transform::FromTRS(Mathematics::WorldPosition{0.0, 2.0, 0.0}, Mathematics::Quaternion::Identity(),
+                                              Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    world.AddComponentImmediate(body, pose);
+    world.AddComponentImmediate(body, WorldTransform{});
+    PhysicsBody authored{};
+    authored.motionType = Physics::MotionType::Dynamic;
+    world.AddComponentImmediate(body, authored);
+    world.AddComponentImmediate(body, PhysicsCollider{});
+    world.AddComponentImmediate(body, BoxColliderShape{});
+    const ECS::EntityHandle item = world.CreateEntity();
+    const Transform offset = Transform::FromTRS(Mathematics::WorldPosition{0.3, 1.2, 0.4}, Mathematics::Quaternion::Identity(),
+                                                Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    world.AddComponentImmediate(item, offset);
+    world.AddComponentImmediate(item, WorldTransform{});
+    world.AddComponentImmediate(item, Components::Parent{body});
+
+    ECS::SystemScheduleBuilder builder;
+    Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager);
+    constexpr float32 kFrame = 1.0f / 60.0f;
+    RunScheduledFrame(world, manager, kFrame);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(body)->initialized) << "the first frame did not build the body";
+    // 5 m/s along +X moves the body 1/12 m in each frame of 1/60 s.
+    constexpr float32 kSpeed = 5.0f;
+    pw.SetLinearVelocity(world.GetComponent<PhysicsBody>(body)->body, Physics::Vector3(kSpeed, 0.0f, 0.0f));
+    for (int frame = 0; frame < 4; ++frame)
+        RunScheduledFrame(world, manager, kFrame);
+
+    const Mathematics::WorldPosition before = world.GetComponent<WorldTransform>(body)->Position;
+    RunScheduledFrame(world, manager, kFrame);
+    const WorldTransform* bodyWorld = world.GetComponent<WorldTransform>(body);
+    ASSERT_NEAR(bodyWorld->Position.X - before.X, kSpeed * kFrame, 1.0e-3) << "the body did not move in the frame";
+
+    WorldTransform expected;
+    Components::ComposeWorldPose(*bodyWorld, offset, expected);
+    const Mathematics::WorldPosition held = world.GetComponent<WorldTransform>(item)->Position;
+    constexpr float64 kMicrometer = 1.0e-6;
+    EXPECT_NEAR(held.X, expected.Position.X, kMicrometer)
+        << "the item is " << expected.Position.X - held.X << " m behind the body along X";
+    EXPECT_NEAR(held.Y, expected.Position.Y, kMicrometer);
+    EXPECT_NEAR(held.Z, expected.Position.Z, kMicrometer);
+}
+
 // A box body with its Transform and WorldTransform at `position`, for the kinematic tests below.
 static GameEngine::ECS::EntityHandle AddBoxBody(GameEngine::ECS::World& world,
                                                 GameEngine::Physics::PhysicsWorld& pw,
@@ -1403,7 +1621,8 @@ static GameEngine::ECS::EntityHandle AddBoxBody(GameEngine::ECS::World& world,
         e, Transform::FromTRS(GameEngine::Mathematics::WorldPosition::FromVector3(position), Quaternion::Identity(),
                               Vector3(1.0f, 1.0f, 1.0f)));
     WorldTransform wt{};
-    std::memcpy(&wt, world.GetComponent<Transform>(e), GameEngine::Components::kTransformPoseBytes);
+    wt.Position = world.GetComponent<Transform>(e)->Position;
+    wt.Basis = world.GetComponent<Transform>(e)->Basis;
     world.AddComponentImmediate<WorldTransform>(e, wt);
     world.AddComponentImmediate<PhysicsBody>(e, pb);
     if (motionType == MotionType::Kinematic)
@@ -1415,8 +1634,7 @@ static void SetTransformHeight(GameEngine::ECS::World& world, GameEngine::ECS::E
 {
     auto* transform = world.GetComponentForWrite<GameEngine::Components::Transform>(e);
     transform->Position.Y = y;
-    std::memcpy(world.GetComponentForWrite<GameEngine::Components::WorldTransform>(e), transform,
-                GameEngine::Components::kTransformPoseBytes);
+    CopyTransformPoseToWorld(world, e);
 }
 
 // A kinematic platform that the game raises through its Transform moves with a velocity, so a dynamic box
@@ -1560,7 +1778,7 @@ TEST(Physics, BootstrapLogsAFixedTimeStepOfZero)
     }
     PhysicsWorldService::Shutdown();
     const bool refused = std::any_of(lines.begin(), lines.end(), [](const std::string& line)
-                                     { return line.find("fixed delta 0 s refused; give a value above 0") != std::string::npos; });
+                                     { return line.find("fixed delta 0 s refused; give a finite value above 0") != std::string::npos; });
     EXPECT_TRUE(refused);
     EXPECT_EQ(world.GetSimulationClock().GetFixedDeltaSeconds(), ECS::SimulationClock::kDefaultFixedDeltaSeconds);
 }
@@ -1711,7 +1929,7 @@ TEST(Physics, KinematicBodyThatStopsIsPlacedOnItsPoseAndLeftAlone)
         *transform = Transform::FromTRS(
             GameEngine::Mathematics::WorldPosition::FromVector3(start + Vector3(0.1f * frame, 0.0f, 0.0f)),
             Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), 0.05f * frame), Vector3(1.0f, 1.0f, 1.0f));
-        std::memcpy(world.GetComponentForWrite<WorldTransform>(e), transform, GameEngine::Components::kTransformPoseBytes);
+        CopyTransformPoseToWorld(world, e);
         runFrame();
     }
     EXPECT_EQ(PhysicsWorldService::GetLastKinematicBodiesMoving(), 1u);
@@ -1854,14 +2072,14 @@ TEST(Physics, ScriptVelocityWarningOnAKinematicBodyRepeatsInANewPhysicsWorld)
     using GameEngine::Physics::Vector3;
     using GameEngine::PhysicsECS::PhysicsWorldService;
 
-    std::uint32_t entityIds[2] = {};
+    GameEngine::ECS::EntityHandle entities[2] = {};
     for (int session = 0; session < 2; ++session)
     {
         ScopedPhysicsWorldService svc(SmallDeterministicSettings());
         GameEngine::ECS::World world;
         const auto e = AddBoxBody(world, PhysicsWorldService::Get(), MotionType::Kinematic, Vector3(0.5f, 0.5f, 0.5f),
                                   Vector3(0.0f, 2.0f, 0.0f));
-        entityIds[session] = e.id;
+        entities[session] = e;
         std::vector<std::string> lines;
         {
             GameEngine::TestLog::ScopedEngineLogCapture capture(&lines);
@@ -1871,7 +2089,7 @@ TEST(Physics, ScriptVelocityWarningOnAKinematicBodyRepeatsInANewPhysicsWorld)
         }
         EXPECT_EQ(CountKinematicVelocityWarnings(lines), 1) << "physics world " << session;
     }
-    ASSERT_EQ(entityIds[0], entityIds[1]) << "the entity ids differ, so the test proves nothing";
+    ASSERT_EQ(entities[0], entities[1]) << "the entity handles differ, so the test proves nothing";
 }
 
 // ---- Heightfield collider version gate (terrain live-edit propagation) ----
@@ -1889,7 +2107,8 @@ GameEngine::uint64 s_HeightFieldTestVersion = 0;
 // Dirty region reported to consumers whose cursor is behind the current
 // version (mirrors TerrainService's DirtyRegionLog-backed provider).
 bool s_HeightFieldTestHasRegion = false;
-GameEngine::int32 s_HeightFieldTestRegion[4] = {0, 0, 0, 0}; // minX, minZ, maxX, maxZ (exclusive)
+// The changed samples: X and Width on the x axis, Y and Height on the z axis.
+GameEngine::Mathematics::RectInt s_HeightFieldTestRegion;
 
 GameEngine::PhysicsECS::HeightFieldData HeightFieldTestProvider(GameEngine::uint32 /*handle*/,
                                                                 GameEngine::uint32 /*generation*/,
@@ -1902,10 +2121,10 @@ GameEngine::PhysicsECS::HeightFieldData HeightFieldTestProvider(GameEngine::uint
     if (s_HeightFieldTestHasRegion && sinceVersion < s_HeightFieldTestVersion)
     {
         data.hasRegion = true;
-        data.regionMinX = s_HeightFieldTestRegion[0];
-        data.regionMinZ = s_HeightFieldTestRegion[1];
-        data.regionMaxX = s_HeightFieldTestRegion[2];
-        data.regionMaxZ = s_HeightFieldTestRegion[3];
+        data.regionMinX = s_HeightFieldTestRegion.X;
+        data.regionMinZ = s_HeightFieldTestRegion.Y;
+        data.regionMaxX = s_HeightFieldTestRegion.Right();
+        data.regionMaxZ = s_HeightFieldTestRegion.Bottom();
     }
     return data;
 }
@@ -1947,6 +2166,62 @@ GameEngine::ECS::EntityHandle CreateHeightFieldTerrainEntity(GameEngine::ECS::Wo
     world.AddComponentImmediate<Components::PhysicsBody>(e, body);
     return e;
 }
+
+// Gives the test provider an n x n grid at version 1 that rises from 10 m at x = 0 to 40 m at x = n - 1.
+void AssignTestGradient(GameEngine::uint32 sampleCount)
+{
+    s_HeightFieldTestSamples.resize(static_cast<size_t>(sampleCount) * sampleCount);
+    for (GameEngine::uint32 z = 0; z < sampleCount; ++z)
+        for (GameEngine::uint32 x = 0; x < sampleCount; ++x)
+            s_HeightFieldTestSamples[static_cast<size_t>(z) * sampleCount + x] =
+                10.0f + 30.0f * static_cast<GameEngine::float32>(x) / static_cast<GameEngine::float32>(sampleCount - 1);
+    s_HeightFieldTestSampleCount = sampleCount;
+    s_HeightFieldTestVersion = 1;
+}
+
+// Sets the samples [first, end) on both axes of the test provider's grid to `height` as one edit: the
+// version moves, and the provider reports that square as the changed region.
+void SetTestRegionHeight(GameEngine::float32 height, GameEngine::int32 first, GameEngine::int32 end)
+{
+    const auto rowLength = static_cast<size_t>(s_HeightFieldTestSampleCount);
+    for (GameEngine::int32 z = first; z < end; ++z)
+        for (GameEngine::int32 x = first; x < end; ++x)
+            s_HeightFieldTestSamples[static_cast<size_t>(z) * rowLength + static_cast<size_t>(x)] = height;
+    ++s_HeightFieldTestVersion;
+    s_HeightFieldTestHasRegion = true;
+    s_HeightFieldTestRegion = GameEngine::Mathematics::RectInt{first, first, end - first, end - first};
+}
+
+// The height of the first physics surface under (x, z), cast down from 200 m; -1 when the ray hits nothing.
+GameEngine::float32 SurfaceHeightAt(GameEngine::Physics::PhysicsWorld& pw, GameEngine::float32 x, GameEngine::float32 z)
+{
+    using namespace GameEngine::Physics;
+    RayCastQuery q{};
+    q.origin = {x, 200.0, z};
+    q.direction = Vector3(0.0f, -1.0f, 0.0f);
+    q.maxDistance = 500.0f;
+    RayCastResult hit{};
+    if (!pw.RayCast(q, hit))
+        return -1.0f;
+    return static_cast<GameEngine::float32>(hit.hitPoint.Y);
+}
+
+// A dynamic 1 m box asleep with its bottom at `bottomY` over (x, z).
+GameEngine::Physics::BodyHandle CreateRestingBox(GameEngine::Physics::PhysicsWorld& pw, GameEngine::float32 x,
+                                                 GameEngine::float32 bottomY, GameEngine::float32 z)
+{
+    using namespace GameEngine::Physics;
+    BoxShapeDef boxDef{};
+    boxDef.halfExtents = Vector3(0.5f, 0.5f, 0.5f);
+    BodySettings boxSettings{};
+    boxSettings.shape = pw.CreateShape(boxDef);
+    boxSettings.motionType = MotionType::Dynamic;
+    boxSettings.layer = Layers::Dynamic;
+    boxSettings.mass = 1.0f;
+    boxSettings.position = WorldPosition{x, bottomY + 0.5, z};
+    boxSettings.startAwake = false;
+    return pw.CreateBody(boxSettings);
+}
 } // namespace
 
 TEST(Physics, HeightFieldColliderRebuildsOnProviderVersionBump)
@@ -1975,21 +2250,8 @@ TEST(Physics, HeightFieldColliderRebuildsOnProviderVersionBump)
     ECS::World world;
     auto e = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
 
+    // The world has no job pool, so a rebuild builds and lands in the update that sees the version.
     PhysicsInitSystem init;
-    // This test asserts version-gate semantics, not throttling: rebuild on
-    // the first frame the stale version is observed.
-    init.SetRebuildQuiescenceSeconds(0.0f);
-
-    auto surfaceHeightAtOrigin = [&]() -> float32 {
-        RayCastQuery q{};
-        q.origin = {0.0, 100.0, 0.0};
-        q.direction = Vector3(0.0f, -1.0f, 0.0f);
-        q.maxDistance = 500.0f;
-        RayCastResult hit{};
-        if (!pw.RayCast(q, hit))
-            return -1.0f;
-        return static_cast<float>(hit.hitPoint.Y);
-    };
 
     // Initial build.
     init.Update(world, kDt);
@@ -1998,7 +2260,7 @@ TEST(Physics, HeightFieldColliderRebuildsOnProviderVersionBump)
     ASSERT_NE(pb, nullptr);
     ASSERT_TRUE(pb->initialized);
     const BodyHandle initialBody = pb->body;
-    EXPECT_NEAR(surfaceHeightAtOrigin(), kInitialHeight, 0.5f);
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), kInitialHeight, 0.5f);
 
     // Steady state: step, then re-run init with an unchanged version.
     // The body must be left untouched (early-out, no rebuild).
@@ -2018,7 +2280,7 @@ TEST(Physics, HeightFieldColliderRebuildsOnProviderVersionBump)
     pb = world.GetComponent<PhysicsBody>(e);
     ASSERT_TRUE(pb->initialized);
     // The collider must observe a height that only exists post-edit.
-    EXPECT_NEAR(surfaceHeightAtOrigin(), kEditedHeight, 0.5f);
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), kEditedHeight, 0.5f);
 
     // The version gate must be quiescent again after consuming the edit.
     const BodyHandle rebuiltBody = pb->body;
@@ -2163,7 +2425,7 @@ TEST(Physics, APendingHeightFieldBuildRestartsWhenItsColliderChangesData)
 TEST(Physics, AWorldWithoutABackendHandsOutABuilderThatFailsEveryBuild)
 {
     using namespace GameEngine::Physics;
-    PhysicsWorld source;
+    PhysicsWorld source({}, nullptr);
     const PhysicsWorld moved(std::move(source));
     const HeightFieldShapeBuilder builder = source.GetHeightFieldShapeBuilder(); // NOLINT(bugprone-use-after-move)
     ASSERT_NE(builder, nullptr) << "a moved-from world handed out a null builder";
@@ -2451,15 +2713,6 @@ static constexpr int kInitSettleFrames = 3;
 // Frames an init-system allocation test measures once every body has settled.
 static constexpr int kInitMeasuredFrames = 20;
 
-// True where an AllocationCountScope sees Engine's allocations. PhysicsInitSystem runs in
-// Engine, and on Windows each image has its own operator new: a Release Engine.dll carries
-// no allocation hook, so a zero count there would hold whatever the system does.
-#if defined(_WIN32) && !GE_DEBUG_INSTRUMENTATION
-static constexpr bool kEngineAllocationsCounted = false;
-#else
-static constexpr bool kEngineAllocationsCounted = true;
-#endif
-
 // A body with a collider and no shape yet; the caller adds the shape.
 static GameEngine::ECS::EntityHandle CreateBodyWithCollider(GameEngine::ECS::World& world,
                                                             GameEngine::Physics::MotionType motionType)
@@ -2496,8 +2749,8 @@ TEST(Physics, InitSystemSteadyStateAllocatesNothingAndStillBuildsNewBodies)
     using GameEngine::Components::PlaneColliderShape;
     using GameEngine::Components::SphereColliderShape;
 
-    if (!kEngineAllocationsCounted)
-        GTEST_SKIP() << "Engine.dll counts its allocations only in Debug and DebugFast";
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
 
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
     ScopedHeightFieldProvider noTerrain(nullptr);
@@ -2522,8 +2775,8 @@ TEST(Physics, InitSystemSteadyStateAllocatesNothingAndStillBuildsNewBodies)
         ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized);
 
     const std::uint64_t allocations = CountInitFrameAllocations(world, init);
-    std::printf("[Alloc] PhysicsInitSystem steady state, %zu bodies, %d frames: %llu allocations\n",
-                bodies.size(), kInitMeasuredFrames, static_cast<unsigned long long>(allocations));
+    Logger::Log::Info("[Alloc] PhysicsInitSystem steady state, {} bodies, {} frames: {} allocations", bodies.size(),
+                      kInitMeasuredFrames, allocations);
     EXPECT_EQ(allocations, 0u) << "every body is built, so a frame has nothing to gather";
 
     const ECS::EntityHandle added = CreateBodyWithCollider(world, Physics::MotionType::Dynamic);
@@ -2581,8 +2834,8 @@ TEST(Physics, InitSystemSkipsABodyWithNoColliderUntilOneIsAdded)
     using GameEngine::Components::PhysicsBody;
     using GameEngine::Components::SphereColliderShape;
 
-    if (!kEngineAllocationsCounted)
-        GTEST_SKIP() << "Engine.dll counts its allocations only in Debug and DebugFast";
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
 
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
     ScopedHeightFieldProvider noTerrain(nullptr);
@@ -2605,8 +2858,8 @@ TEST(Physics, InitSystemSkipsABodyWithNoColliderUntilOneIsAdded)
     ASSERT_FALSE(world.GetComponent<PhysicsBody>(bare)->initialized);
 
     const std::uint64_t allocations = CountInitFrameAllocations(world, init);
-    std::printf("[Alloc] PhysicsInitSystem beside a body with no collider, %d frames: %llu allocations\n",
-                kInitMeasuredFrames, static_cast<unsigned long long>(allocations));
+    Logger::Log::Info("[Alloc] PhysicsInitSystem beside a body with no collider, {} frames: {} allocations",
+                      kInitMeasuredFrames, allocations);
     EXPECT_EQ(allocations, 0u) << "a body with no collider gives the frame nothing to build";
 
     world.AddComponentImmediate(bare, GameEngine::Components::PhysicsCollider{});
@@ -2766,24 +3019,11 @@ TEST(Physics, HeightFieldColliderDisabledDuringEditRebuildsOnReenable)
     auto e = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
 
     PhysicsInitSystem init;
-    // Version-gate semantics under test, not throttling.
-    init.SetRebuildQuiescenceSeconds(0.0f);
-
-    auto surfaceHeightAtOrigin = [&]() -> float32 {
-        RayCastQuery q{};
-        q.origin = {0.0, 100.0, 0.0};
-        q.direction = Vector3(0.0f, -1.0f, 0.0f);
-        q.maxDistance = 500.0f;
-        RayCastResult hit{};
-        if (!pw.RayCast(q, hit))
-            return -1.0f;
-        return static_cast<float>(hit.hitPoint.Y);
-    };
 
     // Initial build.
     init.Update(world, kDt);
     pw.OptimizeBroadphase();
-    EXPECT_NEAR(surfaceHeightAtOrigin(), kInitialHeight, 0.5f);
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), kInitialHeight, 0.5f);
 
     // Disable the collider, then edit the terrain while it is off.
     GameEngine::ECS::Entity(&world, e).SetEnabled<PhysicsCollider>(false);
@@ -2801,7 +3041,7 @@ TEST(Physics, HeightFieldColliderDisabledDuringEditRebuildsOnReenable)
     const auto* pb = world.GetComponent<PhysicsBody>(e);
     ASSERT_NE(pb, nullptr);
     ASSERT_TRUE(pb->initialized);
-    EXPECT_NEAR(surfaceHeightAtOrigin(), kEditedHeight, 0.5f);
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), kEditedHeight, 0.5f);
 }
 
 // ---- Terrain E1: in-place heightfield region updates (design doc §7) ------
@@ -2818,12 +3058,9 @@ GameEngine::float32 SampleToWorld(GameEngine::uint32 sampleIndex,
 }
 } // namespace
 
-// The review-blocker test: raising terrain in place must refresh the body's
-// broadphase entry. SetHeights only rebuilds the shape's local bounds; the
-// body AABB refreshes via BodyInterface::NotifyShapeChanged. Without that
-// call this test FAILS: the horizontal ray below never enters the body's
-// stale (old-max-height) AABB, so broadphase culls the terrain and the
-// raised region is invisible to collision until a full rebuild.
+// A raise in place above the old maximum height keeps the body and grows its
+// broadphase bounds. SetHeights changes only the shape's local bounds; without
+// NotifyShapeChanged, a ray above the old maximum misses the raised block.
 TEST(Physics, HeightFieldBroadphaseRefreshAfterInPlaceRaise)
 {
     using namespace GameEngine;
@@ -2871,10 +3108,7 @@ TEST(Physics, HeightFieldBroadphaseRefreshAfterInPlaceRaise)
             s_HeightFieldTestSamples[static_cast<size_t>(z) * kN + x] = kRaisedHeight;
     ++s_HeightFieldTestVersion;
     s_HeightFieldTestHasRegion = true;
-    s_HeightFieldTestRegion[0] = kR0;
-    s_HeightFieldTestRegion[1] = kR0;
-    s_HeightFieldTestRegion[2] = kR1;
-    s_HeightFieldTestRegion[3] = kR1;
+    s_HeightFieldTestRegion = Mathematics::RectInt{kR0, kR0, kR1 - kR0, kR1 - kR0};
 
     init.Update(world, kDt);
 
@@ -2973,10 +3207,7 @@ TEST(Physics, HeightFieldInPlaceUpdateRespectsHeightScale)
             s_HeightFieldTestSamples[static_cast<size_t>(z) * kN + x] = kRaisedRaw;
     ++s_HeightFieldTestVersion;
     s_HeightFieldTestHasRegion = true;
-    s_HeightFieldTestRegion[0] = kR0;
-    s_HeightFieldTestRegion[1] = kR0;
-    s_HeightFieldTestRegion[2] = kR1;
-    s_HeightFieldTestRegion[3] = kR1;
+    s_HeightFieldTestRegion = Mathematics::RectInt{kR0, kR0, kR1 - kR0, kR1 - kR0};
 
     init.Update(world, kDt);
 
@@ -3056,10 +3287,7 @@ TEST(Physics, HeightFieldInPlaceLowerWakesSleepingBody)
             s_HeightFieldTestSamples[static_cast<size_t>(z) * kN + x] = kLowered;
     ++s_HeightFieldTestVersion;
     s_HeightFieldTestHasRegion = true;
-    s_HeightFieldTestRegion[0] = kR0;
-    s_HeightFieldTestRegion[1] = kR0;
-    s_HeightFieldTestRegion[2] = kR1;
-    s_HeightFieldTestRegion[3] = kR1;
+    s_HeightFieldTestRegion = Mathematics::RectInt{kR0, kR0, kR1 - kR0, kR1 - kR0};
 
     init.Update(world, kDt);
     pb = world.GetComponent<PhysicsBody>(e);
@@ -3102,7 +3330,6 @@ TEST(Physics, HeightFieldRebuildThatRaisesTheGroundByMoreThanHalfABodyLeavesItOn
     ECS::World world;
     auto e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
     PhysicsInitSystem init;
-    init.SetRebuildQuiescenceSeconds(0.0f);
     init.Update(world, kDt);
     pw.OptimizeBroadphase();
     const auto* pb = world.GetComponent<PhysicsBody>(e);
@@ -3132,6 +3359,296 @@ TEST(Physics, HeightFieldRebuildThatRaisesTheGroundByMoreThanHalfABodyLeavesItOn
         pw.Step(kDt, 1);
     EXPECT_NEAR(pw.GetBodyTransform(box).position.Y, kRaised + kHalfExtent, 0.02f)
         << "the body did not end on top of the raised ground after the rebuild";
+}
+
+namespace
+{
+// A collider position 300 km from the world origin on each axis, off the 31.25 mm step of a 32-bit float there.
+constexpr GameEngine::Mathematics::WorldPosition kFarColliderPosition{300000.02, 300000.01, -300000.02};
+
+// Puts the entity's local and world position at `position`.
+void PlaceEntityAt(GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle entity,
+                   const GameEngine::Mathematics::WorldPosition& position)
+{
+    world.GetComponentForWrite<GameEngine::Components::Transform>(entity)->Position = position;
+    world.GetComponentForWrite<GameEngine::Components::WorldTransform>(entity)->Position = position;
+}
+
+// Builds a flat heightfield collider at `origin` with a 1 m box asleep on it, then rebuilds the ground 0.8 m
+// higher. Gives the gap in meters between the raised surface and the box's bottom right after that update,
+// and the contact distance that the settle puts a buried body at.
+void RaiseTheGroundUnderARestingBox(const GameEngine::Mathematics::WorldPosition& origin, double& outGapOverSurface,
+                                    double& outContactDistance)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+
+    constexpr uint32 kN = 64;
+    constexpr float32 kSize = 100.0f;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    constexpr double kHalfExtent = 0.5;
+    constexpr float32 kSurface = 30.0f;
+    constexpr float32 kRaised = 30.8f;
+
+    s_HeightFieldTestSamples.assign(kN * kN, kSurface);
+    s_HeightFieldTestSampleCount = kN;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    ECS::World world;
+    const ECS::EntityHandle e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
+    PlaceEntityAt(world, e, origin);
+    PhysicsInitSystem init;
+    init.Update(world, kDt);
+    pw.OptimizeBroadphase();
+    const auto* pb = world.GetComponent<PhysicsBody>(e);
+    ASSERT_TRUE(pb->initialized);
+    const BodyHandle terrainBody = pb->body;
+
+    BoxShapeDef boxDef{};
+    boxDef.halfExtents = Vector3(0.5f, 0.5f, 0.5f);
+    BodySettings boxSettings{};
+    boxSettings.shape = pw.CreateShape(boxDef);
+    boxSettings.motionType = MotionType::Dynamic;
+    boxSettings.layer = Layers::Dynamic;
+    boxSettings.mass = 1.0f;
+    boxSettings.position = WorldPosition{origin.X, origin.Y + kSurface + kHalfExtent, origin.Z};
+    boxSettings.startAwake = false;
+    const BodyHandle box = pw.CreateBody(boxSettings);
+    ASSERT_TRUE(box.IsValid());
+
+    s_HeightFieldTestSamples.assign(kN * kN, kRaised);
+    ++s_HeightFieldTestVersion;
+    init.Update(world, kDt);
+    pb = world.GetComponent<PhysicsBody>(e);
+    ASSERT_TRUE(pb->initialized);
+    ASSERT_FALSE(pb->body == terrainBody) << "Expected the rebuild path, not the in-place one";
+
+    outGapOverSurface = pw.GetBodyTransform(box).position.Y - origin.Y - kHalfExtent - static_cast<double>(kRaised);
+    outContactDistance = pw.GetContactDistance();
+}
+
+// Builds a heightfield collider at `origin` with two 1 m boxes asleep in the air beside a region that an
+// in-place edit then lowers. The near face of one box is 5 mm outside the region's wake box, and that of the
+// other is 5 mm inside. Gives how far each box fell in the second after the edit.
+void LowerTheGroundBesideTwoSleepingBoxes(const GameEngine::Mathematics::WorldPosition& origin, double& outOutsideFall,
+                                          double& outInsideFall)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+
+    constexpr uint32 kN = 64;
+    constexpr float32 kSize = 126.0f; // 63 cells of 2 m
+    constexpr float32 kDt = 1.0f / 60.0f;
+    constexpr float32 kSurface = 30.0f;
+    constexpr float32 kLowered = 12.0f;
+    constexpr int32 kRegionFirst = 24;
+    constexpr int32 kRegionEnd = 40;
+    // The +X face of the wake box in collider-local meters: sample 40 at -63 + 40 * 2, plus the 2 m padding.
+    constexpr double kWakeBoxFaceX = 19.0;
+    constexpr double kFaceMargin = 0.005;
+    constexpr double kHalfExtent = 0.5;
+    // The boxes hang 1 m over the ground that stays, inside the height range of the wake box.
+    constexpr double kBoxCenterHeight = 31.5;
+
+    // Flat, with one low row so that the built height range holds the lowered height.
+    s_HeightFieldTestSamples.assign(kN * kN, kSurface);
+    for (uint32 x = 0; x < kN; ++x)
+        s_HeightFieldTestSamples[x] = 10.0f;
+    s_HeightFieldTestSampleCount = kN;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    ECS::World world;
+    const ECS::EntityHandle e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
+    PlaceEntityAt(world, e, origin);
+    PhysicsInitSystem init;
+    init.Update(world, kDt);
+    pw.OptimizeBroadphase();
+    const auto* pb = world.GetComponent<PhysicsBody>(e);
+    ASSERT_TRUE(pb->initialized);
+    const BodyHandle terrainBody = pb->body;
+
+    BoxShapeDef boxDef{};
+    boxDef.halfExtents = Vector3(0.5f, 0.5f, 0.5f);
+    BodySettings boxSettings{};
+    boxSettings.shape = pw.CreateShape(boxDef);
+    boxSettings.motionType = MotionType::Dynamic;
+    boxSettings.layer = Layers::Dynamic;
+    boxSettings.mass = 1.0f;
+    boxSettings.startAwake = false;
+    boxSettings.position = WorldPosition{origin.X + kWakeBoxFaceX + kFaceMargin + kHalfExtent,
+                                         origin.Y + kBoxCenterHeight, origin.Z - 5.0};
+    const BodyHandle outside = pw.CreateBody(boxSettings);
+    boxSettings.position = WorldPosition{origin.X + kWakeBoxFaceX - kFaceMargin + kHalfExtent,
+                                         origin.Y + kBoxCenterHeight, origin.Z + 5.0};
+    const BodyHandle inside = pw.CreateBody(boxSettings);
+    ASSERT_TRUE(outside.IsValid());
+    ASSERT_TRUE(inside.IsValid());
+
+    SetTestRegionHeight(kLowered, kRegionFirst, kRegionEnd);
+    init.Update(world, kDt);
+    pb = world.GetComponent<PhysicsBody>(e);
+    ASSERT_TRUE(pb->body == terrainBody) << "Expected the in-place path, not a rebuild";
+
+    for (int step = 0; step < 60; ++step)
+        pw.Step(kDt, 1);
+    outOutsideFall = origin.Y + kBoxCenterHeight - pw.GetBodyTransform(outside).position.Y;
+    outInsideFall = origin.Y + kBoxCenterHeight - pw.GetBodyTransform(inside).position.Y;
+}
+
+// A 1 m box asleep with its center at `center`. A kinematic box has a velocity of 1 m/s up, so it moves only
+// after it wakes.
+GameEngine::Physics::BodyHandle CreateSleepingBoxAt(GameEngine::Physics::PhysicsWorld& pw,
+                                                    const GameEngine::Physics::WorldPosition& center,
+                                                    GameEngine::Physics::MotionType motionType)
+{
+    using namespace GameEngine::Physics;
+    BoxShapeDef boxDef{};
+    boxDef.halfExtents = Vector3(0.5f, 0.5f, 0.5f);
+    BodySettings boxSettings{};
+    boxSettings.shape = pw.CreateShape(boxDef);
+    boxSettings.motionType = motionType;
+    boxSettings.layer = Layers::Dynamic;
+    boxSettings.mass = 1.0f;
+    boxSettings.position = center;
+    boxSettings.startAwake = false;
+    if (motionType == MotionType::Kinematic)
+        boxSettings.linearVelocity = Vector3(0.0f, 1.0f, 0.0f);
+    return pw.CreateBody(boxSettings);
+}
+
+// True when `bodies` holds `body`.
+bool HoldsBody(const std::vector<GameEngine::Physics::BodyBounds>& bodies, GameEngine::Physics::BodyHandle body)
+{
+    return std::any_of(bodies.begin(), bodies.end(),
+                       [body](const GameEngine::Physics::BodyBounds& entry) { return entry.body == body; });
+}
+} // namespace
+
+// A rebuild that buries a resting body lifts it to the contact distance over the new surface. 300 km from the
+// world origin on each axis the lift is the same as at the origin, within 1 mm.
+TEST(Physics, AHeightFieldRebuildFarFromTheOriginLiftsABuriedBodyOntoTheSurfaceWithinAMillimeter)
+{
+    constexpr double kMillimeter = 1.0e-3;
+    double nearGap = 0.0;
+    double farGap = 0.0;
+    double contactDistance = 0.0;
+    ASSERT_NO_FATAL_FAILURE(
+        RaiseTheGroundUnderARestingBox(GameEngine::Mathematics::WorldPosition{}, nearGap, contactDistance));
+    ASSERT_NO_FATAL_FAILURE(RaiseTheGroundUnderARestingBox(kFarColliderPosition, farGap, contactDistance));
+    EXPECT_NEAR(nearGap, contactDistance, kMillimeter) << "at the origin";
+    EXPECT_NEAR(farGap, contactDistance, kMillimeter) << "300 km out";
+    EXPECT_NEAR(farGap, nearGap, kMillimeter) << "the lift 300 km out differs from the lift at the origin";
+}
+
+// The wake after an in-place edit reaches the bodies that its box reaches, and no others. 300 km from the
+// world origin a body whose face is 5 mm outside the box stays asleep, as it does at the origin.
+TEST(Physics, AHeightFieldWakeBoxFarFromTheOriginWakesOnlyTheBodiesItReaches)
+{
+    const GameEngine::Mathematics::WorldPosition origins[] = {GameEngine::Mathematics::WorldPosition{},
+                                                              kFarColliderPosition};
+    for (const GameEngine::Mathematics::WorldPosition& origin : origins)
+    {
+        SCOPED_TRACE(testing::Message() << "collider at x = " << origin.X);
+        double outsideFall = 0.0;
+        double insideFall = 0.0;
+        ASSERT_NO_FATAL_FAILURE(LowerTheGroundBesideTwoSleepingBoxes(origin, outsideFall, insideFall));
+        EXPECT_EQ(outsideFall, 0.0) << "the wake reached a body 5 mm outside its box";
+        EXPECT_GT(insideFall, 0.5) << "the wake did not reach a body 5 mm inside its box";
+    }
+}
+
+// 300 km from the world origin, on a positive and on a negative axis, a box holds the dynamic bodies whose
+// bounds touch one of its faces and wakes them. A body 5 mm off a face stays out and asleep. A kinematic
+// body in the box wakes, and it is not one of the dynamic bodies that the box gives.
+TEST(Physics, ABoxFarFromTheOriginHoldsAndWakesTheBodiesThatTouchItsFaces)
+{
+    using namespace GameEngine::Physics;
+
+    PhysicsWorld pw(SmallDeterministicSettings(), nullptr);
+    constexpr float32 kDt = 1.0f / 60.0f;
+    // The center of a body whose face touches a face of the box: the two half sizes, 4 m and 0.5 m.
+    constexpr double kTouch = 4.5;
+    constexpr double kOffTheFace = 0.005;
+
+    // The +X face (300,004.01 m) and the -Z face (-300,004.01 m) lie between two 32-bit values, 31.25 mm
+    // apart, and the nearer one is inside the box.
+    WorldBox box;
+    box.Center = WorldPosition{300000.01, 100.0, -300000.01};
+    box.HalfExtents = Vector3(4.0f, 4.0f, 4.0f);
+    const WorldPosition& center = box.Center;
+
+    const BodyHandle touchesPositiveX =
+        CreateSleepingBoxAt(pw, WorldPosition{center.X + kTouch, center.Y, center.Z + 2.0}, MotionType::Dynamic);
+    const BodyHandle offPositiveX = CreateSleepingBoxAt(
+        pw, WorldPosition{center.X + kTouch + kOffTheFace, center.Y, center.Z - 2.0}, MotionType::Dynamic);
+    const BodyHandle touchesNegativeZ =
+        CreateSleepingBoxAt(pw, WorldPosition{center.X + 2.0, center.Y, center.Z - kTouch}, MotionType::Dynamic);
+    const BodyHandle offNegativeZ = CreateSleepingBoxAt(
+        pw, WorldPosition{center.X - 2.0, center.Y, center.Z - kTouch - kOffTheFace}, MotionType::Dynamic);
+    const BodyHandle kinematic = CreateSleepingBoxAt(pw, center, MotionType::Kinematic);
+    for (const BodyHandle body : {touchesPositiveX, offPositiveX, touchesNegativeZ, offNegativeZ, kinematic})
+        ASSERT_TRUE(body.IsValid());
+
+    std::vector<BodyBounds> found;
+    pw.GetDynamicBodiesInAABB(box, found);
+    EXPECT_EQ(found.size(), 2u);
+    EXPECT_TRUE(HoldsBody(found, touchesPositiveX)) << "a body that touches the +X face is not in the box";
+    EXPECT_TRUE(HoldsBody(found, touchesNegativeZ)) << "a body that touches the -Z face is not in the box";
+    EXPECT_FALSE(HoldsBody(found, offPositiveX)) << "a body 5 mm off the +X face is in the box";
+    EXPECT_FALSE(HoldsBody(found, offNegativeZ)) << "a body 5 mm off the -Z face is in the box";
+    EXPECT_FALSE(HoldsBody(found, kinematic)) << "a kinematic body is one of the dynamic bodies";
+    for (const BodyBounds& body : found)
+    {
+        EXPECT_TRUE(body.bounds.Center == pw.GetBodyTransform(body.body).position);
+        EXPECT_EQ(body.bounds.HalfExtents.x, 0.5f);
+    }
+
+    for (int step = 0; step < 10; ++step)
+        pw.Step(kDt, 1);
+    for (const BodyHandle body : {touchesPositiveX, offPositiveX, touchesNegativeZ, offNegativeZ, kinematic})
+        ASSERT_EQ(pw.GetBodyTransform(body).position.Y, center.Y) << "Sanity: an asleep body must not move";
+
+    pw.ActivateBodiesInAABB(box);
+    for (int step = 0; step < 30; ++step)
+        pw.Step(kDt, 1);
+    EXPECT_LT(pw.GetBodyTransform(touchesPositiveX).position.Y, center.Y - 0.5)
+        << "the body that touches the +X face did not wake";
+    EXPECT_LT(pw.GetBodyTransform(touchesNegativeZ).position.Y, center.Y - 0.5)
+        << "the body that touches the -Z face did not wake";
+    EXPECT_EQ(pw.GetBodyTransform(offPositiveX).position.Y, center.Y) << "the body 5 mm off the +X face woke";
+    EXPECT_EQ(pw.GetBodyTransform(offNegativeZ).position.Y, center.Y) << "the body 5 mm off the -Z face woke";
+    EXPECT_GT(pw.GetBodyTransform(kinematic).position.Y, center.Y + 0.25) << "the kinematic body did not wake";
+}
+
+// The region's corners are put in order before the transform, so a negative height scale gives a box that
+// spans both heights, with the padding of 2 m on each side.
+TEST(Physics, ARegionBoxFarFromTheOriginWithANegativeHeightScaleSpansBothHeights)
+{
+    using namespace GameEngine;
+    Components::WorldTransform wt{};
+    wt.Position = kFarColliderPosition;
+    Components::HeightFieldColliderShape shape{};
+    shape.sizeX = 10.0f;
+    shape.sizeZ = 10.0f;
+    shape.heightScale = -2.0f;
+
+    // Raw heights 1 and 3 are local heights -2 and -6.
+    const Physics::WorldBox box = PhysicsECS::HeightFieldRegionWorldBox(wt, shape, 6u, 0, 0, 5, 5, 1.0f, 3.0f);
+    EXPECT_NEAR(box.Center.Y, kFarColliderPosition.Y - 4.0, 1e-3);
+    EXPECT_EQ(box.HalfExtents.y, 4.0f);
+    EXPECT_EQ(box.HalfExtents.x, 7.0f);
 }
 
 // Raising beyond the padded encode range must reject the in-place path
@@ -3165,9 +3682,8 @@ TEST(Physics, HeightFieldRangeExceededFallsBackToRebuild)
     ECS::World world;
     auto e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
 
+    // The world has no job pool, so the fallback rebuild lands in the update that sees the edit.
     PhysicsInitSystem init;
-    // Rebuild on first observation so the fallback lands this frame.
-    init.SetRebuildQuiescenceSeconds(0.0f);
     init.Update(world, kDt);
     pw.OptimizeBroadphase();
     const auto* pb = world.GetComponent<PhysicsBody>(e);
@@ -3176,30 +3692,9 @@ TEST(Physics, HeightFieldRangeExceededFallsBackToRebuild)
 
     constexpr int32 kR0 = 40;
     constexpr int32 kR1 = 56;
-    auto setRegionHeight = [&](float32 h) {
-        for (int32 z = kR0; z < kR1; ++z)
-            for (int32 x = kR0; x < kR1; ++x)
-                s_HeightFieldTestSamples[static_cast<size_t>(z) * kN + x] = h;
-        ++s_HeightFieldTestVersion;
-        s_HeightFieldTestHasRegion = true;
-        s_HeightFieldTestRegion[0] = kR0;
-        s_HeightFieldTestRegion[1] = kR0;
-        s_HeightFieldTestRegion[2] = kR1;
-        s_HeightFieldTestRegion[3] = kR1;
-    };
-    auto surfaceHeightAt = [&](float32 wx, float32 wz) -> float32 {
-        RayCastQuery q{};
-        q.origin = {wx, 200.0f, wz};
-        q.direction = Vector3(0.0f, -1.0f, 0.0f);
-        q.maxDistance = 500.0f;
-        RayCastResult hit{};
-        if (!pw.RayCast(q, hit))
-            return -1.0f;
-        return static_cast<float>(hit.hitPoint.Y);
-    };
     const float32 wc = SampleToWorld((kR0 + kR1) / 2, kN, kSize);
 
-    setRegionHeight(kBeyondRange);
+    SetTestRegionHeight(kBeyondRange, kR0, kR1);
     init.Update(world, kDt);
     pw.OptimizeBroadphase();
     pw.Step(kDt, 1);
@@ -3209,22 +3704,76 @@ TEST(Physics, HeightFieldRangeExceededFallsBackToRebuild)
     ASSERT_TRUE(pb->initialized);
     EXPECT_FALSE(pb->body == initialBody) << "Out-of-range edit must take the rebuild path";
     EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, s_HeightFieldTestVersion);
-    EXPECT_NEAR(surfaceHeightAt(wc, wc), kBeyondRange, 0.5f);
+    EXPECT_NEAR(SurfaceHeightAt(pw, wc, wc), kBeyondRange, 0.5f);
 
     // The rebuild re-padded the range around [10, 60]; a further raise to 64
     // now fits and takes the in-place path (same body).
     const BodyHandle rebuiltBody = pb->body;
-    setRegionHeight(64.0f);
+    SetTestRegionHeight(64.0f, kR0, kR1);
     init.Update(world, kDt);
     pb = world.GetComponent<PhysicsBody>(e);
     EXPECT_TRUE(pb->body == rebuiltBody) << "Post-rebuild raise within the re-padded range should be in-place";
-    EXPECT_NEAR(surfaceHeightAt(wc, wc), 64.0f, 0.5f);
+    EXPECT_NEAR(SurfaceHeightAt(pw, wc, wc), 64.0f, 0.5f);
 }
 
-// Tier-2 rebuilds are throttled on version quiescence: a storm of large
-// edits (one per frame) must not pay one Jolt cook per frame — exactly one
-// rebuild lands, after the version has been stable for the whole window.
-TEST(Physics, HeightFieldThrottleCoalescesRebuildStorm)
+namespace
+{
+// A job pool of one worker. While it is held, a blocker task occupies the worker, so a build submitted
+// meanwhile waits in the queue until Release.
+class HeldJobPool
+{
+public:
+    HeldJobPool() { Hold(); }
+    ~HeldJobPool() { Release(); }
+    HeldJobPool(const HeldJobPool&) = delete;
+    HeldJobPool& operator=(const HeldJobPool&) = delete;
+
+    void Hold()
+    {
+        auto started = std::make_shared<std::promise<void>>();
+        std::future<void> blockerStarted = started->get_future();
+        m_Release = std::promise<void>();
+        Pool.Submit([started, released = m_Release.get_future().share()]() {
+            started->set_value();
+            released.wait();
+        });
+        blockerStarted.wait();
+        m_Held = true;
+    }
+
+    void Release()
+    {
+        if (!m_Held)
+            return;
+        m_Release.set_value();
+        m_Held = false;
+    }
+
+    // Waits until every task of the pool has run. False when that takes more than ten seconds.
+    bool Drain() const
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (Pool.GetPendingTasksApprox() > 0)
+        {
+            if (std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
+
+    JobSystem::WorkStealingThreadPool Pool{1};
+
+private:
+    std::promise<void> m_Release;
+    bool m_Held = false;
+};
+} // namespace
+
+// A whole-grid change to a built heightfield builds the new shape on the job pool: the frame thread builds
+// nothing, the old body stays in the world until the update after the build lands, and that update swaps
+// the new body in. The pool's only worker is held busy, so the build cannot land early.
+TEST(Physics, ALargeHeightFieldChangeBuildsOnTheJobPoolAndTheOldBodyStaysUntilTheSwap)
 {
     using namespace GameEngine;
     using namespace GameEngine::Physics;
@@ -3236,70 +3785,675 @@ TEST(Physics, HeightFieldThrottleCoalescesRebuildStorm)
     auto& pw = PhysicsWorldService::Get();
 
     constexpr uint32 kN = 32;
-    constexpr float32 kSize = 100.0f;
     constexpr float32 kDt = 1.0f / 60.0f;
-    constexpr float32 kWindow = 0.08f; // ~5 frames at 60 Hz
+    s_HeightFieldTestSamples.assign(kN * kN, 10.0f);
+    s_HeightFieldTestSampleCount = kN;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
 
+    HeldJobPool held;
+    ECS::World world;
+    auto e = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDt); // no pool yet: the first body builds in this update
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized);
+    const BodyHandle oldBody = world.GetComponent<PhysicsBody>(e)->body;
+
+    world.SetJobSystem(&held.Pool);
+    s_HeightFieldTestSamples.assign(kN * kN, 30.0f);
+    ++s_HeightFieldTestVersion;
+    // Half a second of updates while the build waits on the pool.
+    for (int frame = 0; frame < 30; ++frame)
+        init.Update(world, kDt);
+    pw.OptimizeBroadphase();
+    EXPECT_TRUE(world.GetComponent<PhysicsBody>(e)->body == oldBody) << "the frame thread rebuilt the body";
+    EXPECT_TRUE(pw.IsBodyValid(oldBody)) << "the old body left the world before the new one was ready";
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), 10.0f, 0.5f);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 1u);
+
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+    EXPECT_TRUE(world.GetComponent<PhysicsBody>(e)->body == oldBody && pw.IsBodyValid(oldBody))
+        << "the body was swapped outside the update";
+
+    init.Update(world, kDt);
+    pw.OptimizeBroadphase();
+    EXPECT_FALSE(world.GetComponent<PhysicsBody>(e)->body == oldBody) << "the landed build was not swapped in";
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 2u);
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), 30.0f, 0.5f);
+}
+
+// A storm of whole-grid changes, one per update, keeps one build in flight: a version change does not
+// start a second build. The landed build is used for the version it read, and the update it lands in
+// starts the build for the newest version, which ends the storm at the last version.
+TEST(Physics, AStormOfLargeHeightFieldChangesKeepsOneBuildInFlightAndEndsAtTheLastVersion)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+
+    constexpr uint32 kN = 32;
+    constexpr float32 kDt = 1.0f / 60.0f;
     s_HeightFieldTestSamples.assign(kN * kN, 20.0f);
     s_HeightFieldTestSampleCount = kN;
     s_HeightFieldTestVersion = 1;
     ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
 
+    HeldJobPool held;
     ECS::World world;
-    auto e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
-
+    auto e = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
     PhysicsInitSystem init;
-    init.SetRebuildQuiescenceSeconds(kWindow);
-    init.Update(world, kDt);
-    pw.OptimizeBroadphase();
-    const auto* pb = world.GetComponent<PhysicsBody>(e);
-    ASSERT_TRUE(pb->initialized);
-    const BodyHandle initialBody = pb->body;
-    const uint64 builtVersion = world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion;
+    init.Update(world, kDt); // no pool yet: the first body builds in this update
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized);
+    const BodyHandle initialBody = world.GetComponent<PhysicsBody>(e)->body;
 
-    // Storm: whole-terrain edits every frame (no region → tier 2). No
-    // rebuild may land while versions keep changing.
-    for (int i = 1; i <= 5; ++i)
+    world.SetJobSystem(&held.Pool);
+    for (int change = 1; change <= 5; ++change)
     {
-        std::fill(s_HeightFieldTestSamples.begin(), s_HeightFieldTestSamples.end(), 20.0f + static_cast<float32>(i));
+        s_HeightFieldTestSamples.assign(kN * kN, 20.0f + static_cast<float32>(change));
         ++s_HeightFieldTestVersion;
         init.Update(world, kDt);
-        pb = world.GetComponent<PhysicsBody>(e);
-        EXPECT_TRUE(pb->body == initialBody) << "Rebuild leaked into the edit storm at bump " << i;
-        EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, builtVersion)
-            << "Throttled gather must not advance lastBuiltVersion (it would never retry)";
+        EXPECT_EQ(held.Pool.GetApproximateQueueSize(), 1u) << "builds queued after change " << change;
+        EXPECT_TRUE(world.GetComponent<PhysicsBody>(e)->body == initialBody) << "a body was swapped at change " << change;
     }
 
-    // Quiet: the version is now stable; the single coalesced rebuild lands
-    // once the quiescence window has elapsed.
-    int rebuilds = 0;
-    BodyHandle lastBody = initialBody;
-    for (int frame = 1; frame <= 20; ++frame)
-    {
-        init.Update(world, kDt);
-        pb = world.GetComponent<PhysicsBody>(e);
-        if (!(pb->body == lastBody))
-        {
-            ++rebuilds;
-            lastBody = pb->body;
-        }
-        if (frame <= 3)
-        {
-            EXPECT_EQ(rebuilds, 0) << "Rebuild landed before the quiescence window elapsed (frame " << frame << ")";
-        }
-    }
-    EXPECT_EQ(rebuilds, 1);
-    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, s_HeightFieldTestVersion);
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+    // The pool is held again, so the update below can only land the build that ran and queue the next one.
+    held.Hold();
+    init.Update(world, kDt);
+    const BodyHandle firstRebuild = world.GetComponent<PhysicsBody>(e)->body;
+    EXPECT_FALSE(firstRebuild == initialBody) << "the build of the first change did not land";
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 2u)
+        << "the landed build is not used for the version it read";
+    EXPECT_EQ(held.Pool.GetApproximateQueueSize(), 1u)
+        << "the build for the newest version did not start in the update the first build landed";
 
-    // The rebuilt collider reflects the final storm state.
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+    init.Update(world, kDt);
+    EXPECT_FALSE(world.GetComponent<PhysicsBody>(e)->body == firstRebuild);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 6u);
     pw.OptimizeBroadphase();
-    RayCastQuery q{};
-    q.origin = {0.0, 100.0, 0.0};
-    q.direction = Vector3(0.0f, -1.0f, 0.0f);
-    q.maxDistance = 500.0f;
-    RayCastResult hit{};
-    ASSERT_TRUE(pw.RayCast(q, hit));
-    EXPECT_NEAR(hit.hitPoint.Y, 25.0f, 0.5f);
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), 25.0f, 0.5f);
+}
+
+// A new heightfield body whose data changes in every update is still built: a version change does not
+// restart its build, so the build that lands becomes the body, and later updates catch it up.
+TEST(Physics, ANewHeightFieldBodyIsBuiltWhileItsDataChangesEveryUpdate)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+
+    constexpr uint32 kN = 32;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    s_HeightFieldTestSamples.assign(kN * kN, 10.0f);
+    s_HeightFieldTestSampleCount = kN;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool held;
+    ECS::World world;
+    world.SetJobSystem(&held.Pool);
+    auto e = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDt);
+    s_HeightFieldTestSamples.assign(kN * kN, 11.0f);
+    ++s_HeightFieldTestVersion;
+    init.Update(world, kDt);
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+
+    // The pool is held again, so only a build that already ran can become the body in this update.
+    held.Hold();
+    s_HeightFieldTestSamples.assign(kN * kN, 12.0f);
+    ++s_HeightFieldTestVersion;
+    init.Update(world, kDt);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized)
+        << "a version change restarted the build, so the body waits for an update with no change";
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 1u);
+
+    held.Release();
+    for (int update = 0; update < 10 && world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion != 3u;
+         ++update)
+    {
+        ASSERT_TRUE(held.Drain());
+        init.Update(world, kDt);
+    }
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 3u);
+    pw.OptimizeBroadphase();
+    EXPECT_NEAR(SurfaceHeightAt(pw, 0.0f, 0.0f), 12.0f, 0.5f);
+}
+
+// A small change made while a build for its collider is in flight does not go in place: it joins the next
+// build. An in-place update would take the body past the build's version, and the landed build would then
+// put the older ground back.
+TEST(Physics, ASmallHeightFieldChangeWaitsForTheBuildInFlight)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+
+    constexpr uint32 kN = 64;
+    constexpr float32 kSize = 100.0f;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    // Gradient [10, 40]: the encode range is padded to [2.5, 47.5], so 60 cannot go in place and 35 can.
+    constexpr float32 kBeyondRange = 60.0f;
+    constexpr float32 kInRange = 35.0f;
+    constexpr int32 kR0 = 40;
+    constexpr int32 kR1 = 56;
+    AssignTestGradient(kN);
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool held;
+    ECS::World world;
+    auto e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
+    PhysicsInitSystem init;
+    init.Update(world, kDt); // no pool yet: the first body builds in this update
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized);
+    const BodyHandle body = world.GetComponent<PhysicsBody>(e)->body;
+    world.SetJobSystem(&held.Pool);
+    const float32 wc = SampleToWorld((kR0 + kR1) / 2, kN, kSize);
+    pw.OptimizeBroadphase();
+    const float32 groundBefore = SurfaceHeightAt(pw, wc, wc);
+
+    SetTestRegionHeight(kBeyondRange, kR0, kR1);
+    init.Update(world, kDt);
+    SetTestRegionHeight(kInRange, kR0, kR1);
+    init.Update(world, kDt);
+    pw.OptimizeBroadphase();
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 1u)
+        << "the small change went in place while a build was in flight";
+    EXPECT_TRUE(world.GetComponent<PhysicsBody>(e)->body == body);
+    EXPECT_NEAR(SurfaceHeightAt(pw, wc, wc), groundBefore, 0.5f);
+
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+    held.Hold();
+    init.Update(world, kDt);
+    pw.OptimizeBroadphase();
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 2u);
+    EXPECT_NEAR(SurfaceHeightAt(pw, wc, wc), kBeyondRange, 0.5f);
+
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+    init.Update(world, kDt);
+    pw.OptimizeBroadphase();
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 3u)
+        << "the small change did not join the next build";
+    EXPECT_NEAR(SurfaceHeightAt(pw, wc, wc), kInRange, 0.5f);
+}
+
+// Small and large changes that alternate, one per update, do not starve the large ones: each build lands,
+// and the changes made while it ran join the next build. A box resting over the changes stays on the
+// ground of each landed build.
+TEST(Physics, AlternatingSmallAndLargeHeightFieldChangesLandEveryLargeOne)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+
+    constexpr uint32 kN = 64;
+    constexpr float32 kSize = 100.0f;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    // Gradient [10, 40]: the encode range is padded to [2.5, 47.5], so 60 and more cannot go in place and 35 can.
+    constexpr float32 kBeyondRange = 60.0f;
+    constexpr float32 kInRange = 35.0f;
+    constexpr int32 kR0 = 40;
+    constexpr int32 kR1 = 56;
+    constexpr int kCycles = 4;
+    AssignTestGradient(kN);
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool held;
+    ECS::World world;
+    auto e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
+    PhysicsInitSystem init;
+    init.Update(world, kDt); // no pool yet: the first body builds in this update
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized);
+    world.SetJobSystem(&held.Pool);
+    held.Release();
+    const float32 wc = SampleToWorld((kR0 + kR1) / 2, kN, kSize);
+    pw.OptimizeBroadphase();
+    const BodyHandle box = CreateRestingBox(pw, wc, SurfaceHeightAt(pw, wc, wc), wc);
+    ASSERT_TRUE(box.IsValid());
+    // The surface rays pass beside the box, inside the changed region.
+    const float32 probe = wc + 3.0f;
+
+    for (int cycle = 0; cycle < kCycles; ++cycle)
+    {
+        // The large change's build waits on the held pool, so it cannot land in the update that starts it.
+        const float32 large = kBeyondRange + 2.0f * static_cast<float32>(cycle);
+        ASSERT_TRUE(held.Drain());
+        held.Hold();
+        SetTestRegionHeight(large, kR0, kR1);
+        init.Update(world, kDt);
+        held.Release();
+        ASSERT_TRUE(held.Drain());
+        SetTestRegionHeight(kInRange, kR0, kR1);
+        init.Update(world, kDt);
+        pw.OptimizeBroadphase();
+        EXPECT_NEAR(SurfaceHeightAt(pw, probe, probe), large, 0.5f) << "the large change of cycle " << cycle << " never collided";
+        for (int step = 0; step < 60; ++step)
+            pw.Step(kDt, 1);
+        EXPECT_NEAR(pw.GetBodyTransform(box).position.Y, large + 0.5f, 0.1f)
+            << "the box is not on the ground of the build that landed in cycle " << cycle;
+    }
+
+    for (int update = 0;
+         update < 10 && world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion != s_HeightFieldTestVersion;
+         ++update)
+    {
+        ASSERT_TRUE(held.Drain());
+        init.Update(world, kDt);
+    }
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, s_HeightFieldTestVersion);
+    pw.OptimizeBroadphase();
+    EXPECT_NEAR(SurfaceHeightAt(pw, probe, probe), kInRange, 0.5f);
+    for (int step = 0; step < 240; ++step)
+        pw.Step(kDt, 1);
+    EXPECT_NEAR(pw.GetBodyTransform(box).position.Y, kInRange + 0.5f, 0.1f) << "the box did not come down to the last ground";
+}
+
+// A raise builds on the pool and the ground goes back down while it runs. When the raise lands, a box
+// resting on the old ground settles on the landed collider, not on the newer, lower samples, so it stays on
+// top instead of falling through.
+TEST(Physics, ALandingSettlesTheBodiesOnTheGroundOfTheLandedBuild)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+    constexpr uint32 kN = 64;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    s_HeightFieldTestSamples.assign(kN * kN, 10.0f);
+    s_HeightFieldTestSampleCount = kN;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool held;
+    ECS::World world;
+    auto e = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDt); // no pool yet: the first body builds in this update
+    pw.OptimizeBroadphase();
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized);
+    const BodyHandle box = CreateRestingBox(pw, 0.0f, 10.0f, 0.0f);
+    ASSERT_TRUE(box.IsValid());
+
+    world.SetJobSystem(&held.Pool);
+    s_HeightFieldTestSamples.assign(kN * kN, 20.0f); // version 2: a large raise, its build waits
+    ++s_HeightFieldTestVersion;
+    init.Update(world, kDt);
+    s_HeightFieldTestSamples.assign(kN * kN, 10.0f); // version 3: back down while the build runs
+    ++s_HeightFieldTestVersion;
+    init.Update(world, kDt);
+
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+    held.Hold();
+    init.Update(world, kDt); // version 2 lands; version 3 starts
+    pw.OptimizeBroadphase();
+    ASSERT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 2u);
+    EXPECT_NEAR(SurfaceHeightAt(pw, 3.0f, 3.0f), 20.0f, 0.5f);
+    for (int step = 0; step < 60; ++step)
+        pw.Step(kDt, 1);
+    EXPECT_GT(pw.GetBodyTransform(box).position.Y, 19.0)
+        << "the body was not settled on the collider that was swapped in";
+    held.Release();
+    ASSERT_TRUE(held.Drain());
+}
+
+// A build that runs while the physics world restarts (Play exit, then the next Play) is never used in the
+// new world: the new world's body is built from the data as it is then.
+TEST(Physics, AHeightFieldBuildFromAnEarlierPhysicsWorldIsNotUsed)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+
+    constexpr uint32 kN = 32;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    s_HeightFieldTestSamples.assign(kN * kN, 10.0f);
+    s_HeightFieldTestSampleCount = kN;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool held;
+    ECS::World world;
+    world.SetJobSystem(&held.Pool);
+    auto e = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDt);
+
+    PhysicsWorldService::Shutdown();
+    PhysicsWorldService::Initialize(SmallDeterministicSettings(), nullptr);
+    s_HeightFieldTestSamples.assign(kN * kN, 30.0f);
+    ++s_HeightFieldTestVersion;
+    held.Release();
+    for (int update = 0; update < 10 && !world.GetComponent<PhysicsBody>(e)->initialized; ++update)
+    {
+        ASSERT_TRUE(held.Drain());
+        init.Update(world, kDt);
+    }
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(e)->initialized);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion, 2u)
+        << "the body was built from a build of the earlier physics world";
+    PhysicsWorldService::Get().OptimizeBroadphase();
+    EXPECT_NEAR(SurfaceHeightAt(PhysicsWorldService::Get(), 0.0f, 0.0f), 30.0f, 0.5f);
+}
+
+// A new heightfield collider whose build the pool refused (stopped pool) frees its key on the next
+// update, so a subsequent update on a live pool builds and lands the body.
+TEST(Physics, ARefusedNewHeightFieldBuildFreesItsCollider)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physicsWorld = PhysicsWorldService::Get();
+
+    constexpr uint32 kSampleCount = 32;
+    constexpr float32 kDeltaTime = 1.0f / 60.0f;
+    constexpr float32 kHeight = 14.0f;
+    s_HeightFieldTestSamples.assign(kSampleCount * kSampleCount, kHeight);
+    s_HeightFieldTestSampleCount = kSampleCount;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    JobSystem::WorkStealingThreadPool closedPool(1);
+    closedPool.Shutdown();
+    HeldJobPool livePool;
+    livePool.Release();
+
+    ECS::World world;
+    world.SetJobSystem(&closedPool);
+    const ECS::EntityHandle terrainEntity = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDeltaTime);
+    ASSERT_FALSE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized)
+        << "a stopped pool cannot build the heightfield";
+
+    world.SetJobSystem(&livePool.Pool);
+    init.Update(world, kDeltaTime);
+    ASSERT_TRUE(livePool.Drain());
+    init.Update(world, kDeltaTime);
+
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized)
+        << "the refused build kept the collider stuck pending";
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(terrainEntity)->lastBuiltVersion, 1u);
+    physicsWorld.OptimizeBroadphase();
+    EXPECT_NEAR(SurfaceHeightAt(physicsWorld, 0.0f, 0.0f), kHeight, 0.5f);
+}
+
+// A rebuild the pool refused (stopped pool) frees its collider on the next update: the collider
+// accepts both an in-place update and a subsequent rebuild on a live pool.
+TEST(Physics, ARefusedHeightFieldRebuildFreesItsColliderForInPlaceAndRebuild)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physicsWorld = PhysicsWorldService::Get();
+
+    constexpr uint32 kSampleCount = 64;
+    constexpr float32 kTerrainSize = 100.0f;
+    constexpr float32 kDeltaTime = 1.0f / 60.0f;
+    // Gradient [10, 40]: encode range pads to [2.5, 47.5], so 60 forces a rebuild and 35 fits in place.
+    constexpr float32 kBeyondRange = 60.0f;
+    constexpr float32 kInRange = 35.0f;
+    constexpr int32 kRegionStart = 40;
+    constexpr int32 kRegionEnd = 56;
+    AssignTestGradient(kSampleCount);
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    JobSystem::WorkStealingThreadPool closedPool(1);
+    closedPool.Shutdown();
+    HeldJobPool livePool;
+    livePool.Release();
+
+    ECS::World world;
+    const ECS::EntityHandle terrainEntity = CreateHeightFieldTerrainEntity(world, kTerrainSize, kTerrainSize);
+    PhysicsInitSystem init;
+    init.Update(world, kDeltaTime); // No pool yet: the initial body builds synchronously.
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized);
+    const BodyHandle initialBody = world.GetComponent<PhysicsBody>(terrainEntity)->body;
+    const float32 probeCoord = SampleToWorld((kRegionStart + kRegionEnd) / 2, kSampleCount, kTerrainSize);
+
+    // Out-of-range edit triggers a rebuild that the stopped pool refuses.
+    world.SetJobSystem(&closedPool);
+    SetTestRegionHeight(kBeyondRange, kRegionStart, kRegionEnd);
+    init.Update(world, kDeltaTime);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(terrainEntity)->lastBuiltVersion, 1u);
+
+    // The next update frees the collider, so an in-range edit updates the body in place.
+    world.SetJobSystem(&livePool.Pool);
+    SetTestRegionHeight(kInRange, kRegionStart, kRegionEnd);
+    init.Update(world, kDeltaTime);
+    physicsWorld.OptimizeBroadphase();
+    EXPECT_TRUE(world.GetComponent<PhysicsBody>(terrainEntity)->body == initialBody)
+        << "the in-range edit should update in place after the refused build frees its key";
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(terrainEntity)->lastBuiltVersion, 3u)
+        << "the refused rebuild blocked subsequent in-place updates";
+    EXPECT_NEAR(SurfaceHeightAt(physicsWorld, probeCoord, probeCoord), kInRange, 0.5f);
+
+    // Refuse another out-of-range rebuild on the stopped pool, then switch to the live pool and rebuild.
+    world.SetJobSystem(&closedPool);
+    SetTestRegionHeight(kBeyondRange, kRegionStart, kRegionEnd);
+    init.Update(world, kDeltaTime);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(terrainEntity)->lastBuiltVersion, 3u);
+
+    world.SetJobSystem(&livePool.Pool);
+    init.Update(world, kDeltaTime);
+    ASSERT_TRUE(livePool.Drain());
+    init.Update(world, kDeltaTime);
+    physicsWorld.OptimizeBroadphase();
+    EXPECT_FALSE(world.GetComponent<PhysicsBody>(terrainEntity)->body == initialBody)
+        << "the collider never rebuilt after the refused rebuild";
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(terrainEntity)->lastBuiltVersion, 4u);
+    EXPECT_NEAR(SurfaceHeightAt(physicsWorld, probeCoord, probeCoord), kBeyondRange, 0.5f);
+}
+
+// Disabling a collider while its build is in flight aborts that build so re-enabling it later
+// builds from the current provider data instead of landing the stale shape.
+TEST(Physics, AnUnvisitedHeightFieldColliderAbortsItsInFlightBuild)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+    using GameEngine::Components::PhysicsCollider;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physicsWorld = PhysicsWorldService::Get();
+
+    constexpr uint32 kSampleCount = 32;
+    constexpr float32 kDeltaTime = 1.0f / 60.0f;
+    constexpr float32 kInitialHeight = 10.0f;
+    constexpr float32 kUpdatedHeight = 30.0f;
+    s_HeightFieldTestSamples.assign(kSampleCount * kSampleCount, kInitialHeight);
+    s_HeightFieldTestSampleCount = kSampleCount;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool heldPool;
+    ECS::World world;
+    world.SetJobSystem(&heldPool.Pool);
+    const ECS::EntityHandle terrainEntity = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDeltaTime);
+    ASSERT_FALSE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized);
+
+    // Disable the collider for one update so the gather skips it and aborts its in-flight build.
+    ECS::Entity(&world, terrainEntity).SetEnabled<PhysicsCollider>(false);
+    init.Update(world, kDeltaTime);
+
+    s_HeightFieldTestSamples.assign(kSampleCount * kSampleCount, kUpdatedHeight);
+    ++s_HeightFieldTestVersion;
+    heldPool.Release();
+    ASSERT_TRUE(heldPool.Drain());
+
+    // Hold the pool again before re-enabling so only an un-aborted first build could land here.
+    heldPool.Hold();
+    ECS::Entity(&world, terrainEntity).SetEnabled<PhysicsCollider>(true);
+    init.Update(world, kDeltaTime);
+    EXPECT_FALSE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized)
+        << "the aborted build landed after the collider was re-enabled";
+
+    heldPool.Release();
+    ASSERT_TRUE(heldPool.Drain());
+    init.Update(world, kDeltaTime);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(terrainEntity)->lastBuiltVersion, 2u);
+    physicsWorld.OptimizeBroadphase();
+    EXPECT_NEAR(SurfaceHeightAt(physicsWorld, 0.0f, 0.0f), kUpdatedHeight, 0.5f);
+}
+
+// Clearing the ECS world moves its lifecycle reset generation while a heightfield build is in flight;
+// the system discards that build even when the reset world reuses the same entity handle.
+TEST(Physics, AWorldResetAbortsAnInFlightHeightFieldBuild)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physicsWorld = PhysicsWorldService::Get();
+
+    constexpr uint32 kSampleCount = 32;
+    constexpr float32 kDeltaTime = 1.0f / 60.0f;
+    constexpr float32 kInitialHeight = 10.0f;
+    constexpr float32 kUpdatedHeight = 30.0f;
+    s_HeightFieldTestSamples.assign(kSampleCount * kSampleCount, kInitialHeight);
+    s_HeightFieldTestSampleCount = kSampleCount;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool heldPool;
+    ECS::World world;
+    world.SetJobSystem(&heldPool.Pool);
+    const ECS::EntityHandle initialEntity = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDeltaTime);
+    ASSERT_FALSE(world.GetComponent<PhysicsBody>(initialEntity)->initialized);
+
+    const uint64 resetGenerationBefore = world.GetLifecycleResetGeneration();
+    world.Clear();
+    ASSERT_NE(world.GetLifecycleResetGeneration(), resetGenerationBefore);
+
+    const ECS::EntityHandle resetEntity = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    ASSERT_EQ(resetEntity, initialEntity);
+
+    s_HeightFieldTestSamples.assign(kSampleCount * kSampleCount, kUpdatedHeight);
+    ++s_HeightFieldTestVersion;
+    heldPool.Release();
+    ASSERT_TRUE(heldPool.Drain());
+
+    // Hold the pool again before updating so only the pre-reset build could land here.
+    heldPool.Hold();
+    init.Update(world, kDeltaTime);
+    EXPECT_FALSE(world.GetComponent<PhysicsBody>(resetEntity)->initialized)
+        << "the build from before the world reset landed on the reset world";
+
+    heldPool.Release();
+    ASSERT_TRUE(heldPool.Drain());
+    init.Update(world, kDeltaTime);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(resetEntity)->initialized);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(resetEntity)->lastBuiltVersion, 2u);
+    physicsWorld.OptimizeBroadphase();
+    EXPECT_NEAR(SurfaceHeightAt(physicsWorld, 0.0f, 0.0f), kUpdatedHeight, 0.5f);
+}
+
+// Updating while no physics world exists drops the scratch and aborts in-flight heightfield builds,
+// so restarting the physics world service does not land the old build.
+TEST(Physics, AShutDownPhysicsWorldAbortsAnInFlightHeightFieldBuild)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+
+    constexpr uint32 kSampleCount = 32;
+    constexpr float32 kDeltaTime = 1.0f / 60.0f;
+    constexpr float32 kInitialHeight = 10.0f;
+    constexpr float32 kUpdatedHeight = 30.0f;
+    s_HeightFieldTestSamples.assign(kSampleCount * kSampleCount, kInitialHeight);
+    s_HeightFieldTestSampleCount = kSampleCount;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    HeldJobPool heldPool;
+    ECS::World world;
+    world.SetJobSystem(&heldPool.Pool);
+    const ECS::EntityHandle terrainEntity = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    PhysicsInitSystem init;
+    init.Update(world, kDeltaTime);
+    ASSERT_FALSE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized);
+
+    // Shut the physics world service down and tick with no physics world to drop the scratch.
+    PhysicsWorldService::Shutdown();
+    init.Update(world, kDeltaTime);
+
+    s_HeightFieldTestSamples.assign(kSampleCount * kSampleCount, kUpdatedHeight);
+    ++s_HeightFieldTestVersion;
+    heldPool.Release();
+    ASSERT_TRUE(heldPool.Drain());
+
+    PhysicsWorldService::Initialize(SmallDeterministicSettings(), nullptr);
+    // Hold the pool again before updating so only an un-aborted pre-shutdown build could land here.
+    heldPool.Hold();
+    init.Update(world, kDeltaTime);
+    EXPECT_FALSE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized)
+        << "the build from before physics world shutdown landed";
+
+    heldPool.Release();
+    ASSERT_TRUE(heldPool.Drain());
+    init.Update(world, kDeltaTime);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(terrainEntity)->initialized);
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(terrainEntity)->lastBuiltVersion, 2u);
+    PhysicsWorldService::Get().OptimizeBroadphase();
+    EXPECT_NEAR(SurfaceHeightAt(PhysicsWorldService::Get(), 0.0f, 0.0f), kUpdatedHeight, 0.5f);
 }
 
 // ============================================================================
@@ -3318,7 +4472,7 @@ struct TileProbe
     GameEngine::uint32 Count = 0;
     GameEngine::uint64 Version = 0;
     bool HasRegion = false;
-    GameEngine::int32 Region[4] = {0, 0, 0, 0}; // minX, minZ, maxX, maxZ (exclusive)
+    GameEngine::Mathematics::RectInt Region; // X and Width on the x axis, Y and Height on the z axis
 };
 TileProbe s_TileProbes[2];
 
@@ -3336,10 +4490,10 @@ GameEngine::PhysicsECS::HeightFieldData PerTileTestProvider(GameEngine::uint32 h
     if (t.HasRegion && sinceVersion < t.Version)
     {
         d.hasRegion = true;
-        d.regionMinX = t.Region[0];
-        d.regionMinZ = t.Region[1];
-        d.regionMaxX = t.Region[2];
-        d.regionMaxZ = t.Region[3];
+        d.regionMinX = t.Region.X;
+        d.regionMinZ = t.Region.Y;
+        d.regionMaxX = t.Region.Right();
+        d.regionMaxZ = t.Region.Bottom();
     }
     return d;
 }
@@ -3415,7 +4569,6 @@ TEST(Physics, TiledColliderEditUpdatesAndWakesOnlyEditedTile)
     const auto tile1 = CreateTileColliderEntity(world, /*handle*/ 2, kSize, kScale, 50.0f, 0.0f, 0.0f);
 
     PhysicsInitSystem init;
-    init.SetRebuildQuiescenceSeconds(0.0f);
     init.Update(world, kDt);
     pw.OptimizeBroadphase();
 
@@ -3456,8 +4609,7 @@ TEST(Physics, TiledColliderEditUpdatesAndWakesOnlyEditedTile)
             s_TileProbes[1].Samples[static_cast<size_t>(z) * kN + x] = kLoweredRaw;
     ++s_TileProbes[1].Version;
     s_TileProbes[1].HasRegion = true;
-    s_TileProbes[1].Region[0] = kR0; s_TileProbes[1].Region[1] = kR0;
-    s_TileProbes[1].Region[2] = kR1; s_TileProbes[1].Region[3] = kR1;
+    s_TileProbes[1].Region = Mathematics::RectInt{kR0, kR0, kR1 - kR0, kR1 - kR0};
 
     init.Update(world, kDt);
 
@@ -3477,6 +4629,107 @@ TEST(Physics, TiledColliderEditUpdatesAndWakesOnlyEditedTile)
     EXPECT_LT(finalY, kSurfaceRaw * kScale - 5.0f)
         << "the box never woke after tile 1 was lowered (ActivateBodiesInAABB missing?)";
     EXPECT_NEAR(finalY, kLoweredRaw * kScale + 0.5f, 1.5f);
+}
+
+namespace
+{
+struct InPlaceDigUnderABox
+{
+    bool InPlace = false;
+    double RestedAboveGround = 0.0;
+    double AfterDigAboveGround = 0.0;
+};
+
+// Rests a 1 m box on flat ground of sampleCount samples a side, digs a 16 x 16 sample block under it
+// 1 m deep, and steps 3 s. The heights are of the box center over the sampled surface, before and
+// after the dig. A box on the ground is 0.5 m over it.
+InPlaceDigUnderABox RestABoxThenDigUnderItInPlace(GameEngine::uint32 sampleCount)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Physics;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::PhysicsBody;
+
+    constexpr float32 kSize = 100.0f;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    constexpr float32 kSurface = 30.0f;
+    constexpr float32 kDug = 29.0f;
+    constexpr int32 kHalfDig = 8;
+    constexpr int kSettleSteps = 120;
+    constexpr int kAfterDigSteps = 180;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsWorldService::Get();
+
+    // One low row gives the shape an encode range of [5, 35], which admits the dug height.
+    s_HeightFieldTestSamples.assign(static_cast<size_t>(sampleCount) * sampleCount, kSurface);
+    for (uint32 x = 0; x < sampleCount; ++x)
+        s_HeightFieldTestSamples[x] = 10.0f;
+    s_HeightFieldTestSampleCount = sampleCount;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+
+    ECS::World world;
+    const ECS::EntityHandle e = CreateHeightFieldTerrainEntity(world, kSize, kSize);
+    PhysicsInitSystem init;
+    init.Update(world, kDt);
+    const BodyHandle terrainBody = world.GetComponent<PhysicsBody>(e)->body;
+
+    const int32 center = static_cast<int32>(sampleCount / 2);
+    const float32 boxXZ = SampleToWorld(static_cast<uint32>(center), sampleCount, kSize);
+    BoxShapeDef boxDef{};
+    boxDef.halfExtents = Vector3(0.5f, 0.5f, 0.5f);
+    BodySettings boxSettings{};
+    boxSettings.shape = pw.CreateShape(boxDef);
+    boxSettings.motionType = MotionType::Dynamic;
+    boxSettings.layer = Layers::Dynamic;
+    boxSettings.mass = 1.0f;
+    boxSettings.position = WorldPosition{boxXZ, kSurface + 0.6f, boxXZ};
+    const BodyHandle box = pw.CreateBody(boxSettings);
+    for (int i = 0; i < kSettleSteps; ++i)
+        pw.Step(kDt, 1);
+
+    InPlaceDigUnderABox result;
+    result.RestedAboveGround = pw.GetBodyTransform(box).position.Y - kSurface;
+
+    const int32 r0 = center - kHalfDig;
+    const int32 r1 = center + kHalfDig;
+    for (int32 z = r0; z < r1; ++z)
+        for (int32 x = r0; x < r1; ++x)
+            s_HeightFieldTestSamples[static_cast<size_t>(z) * sampleCount + x] = kDug;
+    ++s_HeightFieldTestVersion;
+    s_HeightFieldTestHasRegion = true;
+    s_HeightFieldTestRegion = Mathematics::RectInt{r0, r0, r1 - r0, r1 - r0};
+    init.Update(world, kDt);
+    result.InPlace = world.GetComponent<PhysicsBody>(e)->body == terrainBody &&
+                     world.GetComponent<HeightFieldColliderShape>(e)->lastBuiltVersion == s_HeightFieldTestVersion;
+
+    for (int i = 0; i < kAfterDigSteps; ++i)
+        pw.Step(kDt, 1);
+    result.AfterDigAboveGround = pw.GetBodyTransform(box).position.Y - kDug;
+    return result;
+}
+} // namespace
+
+// A page collider has 129 samples a side: 65 blocks, a count that is not a power of two. After an
+// in-place dig the box must fall onto the dug ground and stay on it, not fall through.
+TEST(Physics, ABoxAtRestStaysOnTheGroundAfterAnInPlaceDigUnderItOn129Samples)
+{
+    const InPlaceDigUnderABox dig = RestABoxThenDigUnderItInPlace(129);
+    ASSERT_NEAR(dig.RestedAboveGround, 0.5, 0.05) << "the box must rest on the ground before the dig";
+    ASSERT_TRUE(dig.InPlace) << "the dig must update the collider in place, not rebuild it";
+    EXPECT_NEAR(dig.AfterDigAboveGround, 0.5, 0.05) << "the box fell through the ground after the in-place dig";
+}
+
+// 128 samples a side make 64 blocks, a power of two. This is the control: it passes on both library
+// versions, so a failure at 129 samples comes from the block count.
+TEST(Physics, ABoxAtRestStaysOnTheGroundAfterAnInPlaceDigUnderItOn128Samples)
+{
+    const InPlaceDigUnderABox dig = RestABoxThenDigUnderItInPlace(128);
+    ASSERT_NEAR(dig.RestedAboveGround, 0.5, 0.05) << "the box must rest on the ground before the dig";
+    ASSERT_TRUE(dig.InPlace) << "the dig must update the collider in place, not rebuild it";
+    EXPECT_NEAR(dig.AfterDigAboveGround, 0.5, 0.05) << "the box fell through the ground after the in-place dig";
 }
 
 // A single (untiled) terrain's collider is queued with its shape in one flush; the shape's
@@ -3524,10 +4777,18 @@ namespace
 {
 namespace PagedTE = GameEngine::TerrainECS;
 
+// Hands `world`'s ground points to `pages`, as the extraction does before its page requests.
+void SetGroundPointsOf(GameEngine::ECS::World& world, PagedTE::TerrainPages& pages)
+{
+    PagedTE::GroundPoints points;
+    points.Gather(world);
+    pages.SetGroundPoints(points.List());
+}
+
 // A paged terrain at 1 m on an entity, by default 2048 x 1024 m (16 x 8 level-0 pages, more than one
 // tile's pages: colliders only in the windows), its two tiles loaded at Full as well: the oracle's
 // heights, which the page bodies do not read. Frame drives the terrain's height pages as the
-// extraction does (the dynamic bodies' windows, the request, the update), then TerrainPhysicsSystem
+// extraction does (the ground points' windows, the request, the update), then TerrainPhysicsSystem
 // and the flush.
 class PagedColliderTerrain
 {
@@ -3552,7 +4813,7 @@ public:
     // The world point of terrain-local meters (x, z) from the footprint's minimum corner.
     GameEngine::Mathematics::Vector3 At(GameEngine::float32 x, GameEngine::float32 z) const
     {
-        return {Paged.Request.Shape.OriginX + x, 10.0f, Paged.Request.Shape.OriginZ + z};
+        return {Paged.Request.Shape.Corner.Float32X() + x, 10.0f, Paged.Request.Shape.Corner.Float32Z() + z};
     }
 
     // Frames with one camera at `camera` until `pages` page colliders exist (the window pages land
@@ -3582,9 +4843,48 @@ public:
     void StreamPages(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& camera)
     {
         PagedTE::TerrainPages& pages = PagedTE::TerrainService::Get().GetTerrainPages();
-        pages.GatherBodyWindows(world);
-        pages.Request(Paged.Request, {&camera, 1}, View());
+        SetGroundPointsOf(world, pages);
+        const GameEngine::Mathematics::WorldPosition eye = GameEngine::Mathematics::WorldPosition::FromVector3(camera);
+        pages.Request(Paged.Request, {&eye, 1}, View());
         pages.Update(m_Frame++, 1.0f / 60.0f, false, 2);
+    }
+
+    // Frames of the height pages alone with one camera at `camera` until every page of the CPU window
+    // is on the CPU at level 0. The window pages land on jobs, not all in one frame. False when they
+    // never do.
+    bool StreamPagesUntilTheWindowLands(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& camera)
+    {
+        for (int attempt = 0; attempt < 2000; ++attempt)
+        {
+            StreamPages(world, camera);
+            if (WindowIsOnTheCpu())
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    }
+
+    // True when the CPU window has pages and the level-0 heights of each are on the CPU (sampled at
+    // the page's centre).
+    bool WindowIsOnTheCpu() const
+    {
+        using namespace GameEngine;
+        constexpr float32 kPageMeters = static_cast<float32>(PageStreaming::kPageOwnedSamples);
+        PagedTE::TerrainService& service = PagedTE::TerrainService::Get();
+        const PagedTE::SurfaceHeightQuery query = service.SurfaceQuery(Paged.Component, Components::WorldTransform{});
+        const std::span<const PageStreaming::PageAddress> window = service.FinestWindowPages(Paged.Component);
+        if (window.empty())
+            return false;
+        for (const PageStreaming::PageAddress& page : window)
+        {
+            const Mathematics::Vector3 centre = At((static_cast<float32>(page.X) + 0.5f) * kPageMeters,
+                                                   (static_cast<float32>(page.Z) + 0.5f) * kPageMeters);
+            PagedTE::SurfaceHeightSample sample;
+            if (!query.SampleHeight(Mathematics::WorldPosition::FromVector3(centre),
+                                    PagedTE::SurfaceHeightPolicy::RequireFinest, sample))
+                return false;
+        }
+        return true;
     }
 
     static PagedTE::PageLevelView View()
@@ -3619,8 +4919,8 @@ private:
     GameEngine::uint64 m_Frame = 1;
 };
 
-// A dynamic body entity at world (x, 0, z): it opens a CPU window (GatherBodyWindows).
-void AddDynamicBody(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& at)
+// A dynamic body entity at world (x, 0, z): a ground point, so it opens a CPU window.
+GameEngine::ECS::EntityHandle AddDynamicBody(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& at)
 {
     using namespace GameEngine;
     Components::PhysicsBody body{};
@@ -3631,6 +4931,7 @@ void AddDynamicBody(GameEngine::ECS::World& world, const GameEngine::Mathematics
     const ECS::EntityHandle entity = world.CreateEntity();
     world.AddComponentImmediate(entity, body);
     world.AddComponentImmediate(entity, transform);
+    return entity;
 }
 
 // A downward ray at world (x, z): the height it meets, or false.
@@ -3671,7 +4972,7 @@ void ExpectPageCollidersUnderTheirPages(GameEngine::ECS::World& world, const Pag
     PagedTE::SurfaceHeightSample drawn;
     ASSERT_TRUE(PagedTE::TerrainService::Get()
                     .SurfaceQuery(terrain.Paged.Component, Components::WorldTransform{})
-                    .SampleHeight(point, PagedTE::SurfaceHeightPolicy::RequireFinest, drawn));
+                    .SampleHeight(Mathematics::WorldPosition::FromVector3(point), PagedTE::SurfaceHeightPolicy::RequireFinest, drawn));
     float32 y = 0.0f;
     ASSERT_TRUE(GroundUnder(point.x, point.z, y)) << "no collider under (" << point.x << ", " << point.z << ")";
     EXPECT_NEAR(y, drawn.Height, 0.5f) << "the collider there is not the page's ground";
@@ -3738,7 +5039,7 @@ TEST(Physics, APageBodyHoldsTheTileSamplesInsideAndOnTheApron)
 
     // What tile (0, 0) holds there: the same source, read through no page.
     const PagedTE::TiledTerrainData* tiled = PagedTE::TerrainService::Get().GetTiledTerrainData(terrain.Paged.Tiled);
-    const Terrain::HeightfieldData& tile = tiled->Tiles.at(PagedTE::TileCoord{0, 0})->Heightfield;
+    const Terrain::HeightfieldData& tile = tiled->Tiles.at(PagedTE::TileCoord{0, 0})->Heightfield();
     constexpr uint32 kFirstX = 7u * 128u;
     constexpr uint32 kFirstZ = 3u * 128u;
     const auto pageSample = [&pageData](uint32 x, uint32 z) {
@@ -3754,19 +5055,24 @@ TEST(Physics, APageBodyHoldsTheTileSamplesInsideAndOnTheApron)
     EXPECT_EQ(different, 0u) << "samples differ of " << PagedTE::kFinestPageGridSamples * PagedTE::kFinestPageGridSamples;
 }
 
+namespace
+{
+// A flat height function (GeneratedHeightLattice::FunctionRow): every sample is 0.
+bool FlatHeights(float, std::span<const float>, float, std::span<float> outNormalized)
+{
+    std::fill(outNormalized.begin(), outNormalized.end(), 0.0f);
+    return true;
+}
+
 // A modifier edit over four by four samples of page (1, 1) reaches its body as a region of a new
 // version: the body is updated in place (the same body, rebuilt from no whole grid) and a ray there
-// meets the raised ground the terrain's query answers.
-TEST(Physics, APageEditUpdatesItsBodyInPlace)
+// meets the ground the terrain's query answers, 16 m higher.
+void ExpectAPageRaiseUpdatesItsBodyInPlace(GameEngine::ECS::World& world, PagedColliderTerrain& terrain)
 {
     using namespace GameEngine;
     using GameEngine::Components::HeightFieldColliderShape;
     using GameEngine::Components::PhysicsBody;
 
-    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
-    ScopedTerrainService terrainService;
-    ECS::World world;
-    PagedColliderTerrain terrain(world);
     PagedTE::TerrainPhysicsSystem terrainPhysics;
     PhysicsECS::PhysicsInitSystem init;
     const Mathematics::Vector3 camera = terrain.At(300.0f, 300.0f);
@@ -3812,11 +5118,42 @@ TEST(Physics, APageEditUpdatesItsBodyInPlace)
     PagedTE::SurfaceHeightSample drawn;
     ASSERT_TRUE(PagedTE::TerrainService::Get()
                     .SurfaceQuery(terrain.Paged.Component, Components::WorldTransform{})
-                    .SampleHeight(point, PagedTE::SurfaceHeightPolicy::RequireFinest, drawn));
+                    .SampleHeight(Mathematics::WorldPosition::FromVector3(point), PagedTE::SurfaceHeightPolicy::RequireFinest, drawn));
     float32 groundAfter = 0.0f;
     ASSERT_TRUE(GroundUnder(point.x, point.z, groundAfter));
     EXPECT_NEAR(groundAfter, drawn.Height, 0.5f) << "the body is not the edited ground";
     EXPECT_NEAR(groundAfter - groundBefore, kRaise * 64.0f, 0.5f);
+}
+} // namespace
+
+TEST(Physics, APageEditUpdatesItsBodyInPlace)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    ExpectAPageRaiseUpdatesItsBodyInPlace(world, terrain);
+}
+
+// A page body built over flat ground takes the terrain's declared height band (a Flat base: 0 to its
+// height scale) as its encode range, so the first raise updates it in place (#6668).
+TEST(Physics, AFirstRaiseOfAPageBuiltOverFlatGroundUpdatesItsBodyInPlace)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    PagedTE::PagedTerrainRequest& request = terrain.Paged.Request;
+    PageStreaming::GeneratedHeightLattice lattice = request.Source.Generated->Lattice();
+    lattice.Source = PageStreaming::GeneratedHeightSource::Function;
+    lattice.FunctionRow = FlatHeights;
+    lattice.FunctionIdentity = 1;
+    request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
+    request.Shape.MinHeight = 0.0f;
+    request.Shape.MaxHeight = request.HeightScale;
+    ExpectAPageRaiseUpdatesItsBodyInPlace(world, terrain);
 }
 
 // A dynamic body far from the camera keeps the finest body under it (design D3: the body windows are
@@ -3836,6 +5173,492 @@ TEST(Physics, ADynamicBodyFarFromTheCameraKeepsTheFinestPageBodyUnderIt)
     EXPECT_TRUE(PagedColliderTerrain::FindPageCollider(world, 14, 5).IsValid()) << "no body under the far body";
     EXPECT_TRUE(PagedColliderTerrain::FindPageCollider(world, 13, 4).IsValid());
     EXPECT_TRUE(PagedColliderTerrain::FindPageCollider(world, 2, 2).IsValid()) << "and the camera keeps its own";
+}
+
+namespace
+{
+// A character controller of `motor` far from the camera stands on the streamed ground: the finest
+// pages under it get their bodies, the character lands on them and a ray down at its place meets the
+// same ground.
+void ExpectACharacterFarFromTheCameraStandsOnTheStreamedGround(GameEngine::Physics::CharacterMotor motor)
+{
+    using namespace GameEngine;
+    using GameEngine::Components::CharacterController;
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+
+    ScopedPhysicsWorldService physicsService(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+    world.EnableComponentDirtyFeed(ECS::GetComponentTypeId<WorldTransform>());
+    PagedColliderTerrain terrain(world);
+    // Local (1800, 700): page (14, 5), its window 13..14 x 4..5; the camera's window is 1..2 x 1..2.
+    const Mathematics::Vector3 place = terrain.At(1800.0f, 700.0f);
+    const ECS::EntityHandle character = world.CreateEntity();
+    world.AddComponentImmediate<Transform>(character, Transform{});
+    world.AddComponentImmediate<WorldTransform>(character, WorldTransform{});
+    CharacterController controller{};
+    controller.motor = motor;
+    world.AddComponentImmediate<CharacterController>(character, controller);
+    world.GetComponentForWrite<Transform>(character)->Position = Mathematics::WorldPosition{place.x, 0.0, place.z};
+    world.GetComponentForWrite<WorldTransform>(character)->Position = Mathematics::WorldPosition{place.x, 0.0, place.z};
+
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    EXPECT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, terrain.At(300.0f, 300.0f), 8))
+        << PagedColliderTerrain::CountPageColliders(world) << " page colliders: the camera's, and none for the character";
+    PhysicsECS::PhysicsInitSystem init;
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+
+    // The character starts 3 m above the ground the terrain's query answers there; the pinned levels
+    // answer where no finest page is on the CPU.
+    PagedTE::SurfaceHeightSample drawn;
+    ASSERT_TRUE(PagedTE::TerrainService::Get()
+                    .SurfaceQuery(terrain.Paged.Component, WorldTransform{})
+                    .SampleHeight(Mathematics::WorldPosition::FromVector3(place),
+                                  PagedTE::SurfaceHeightPolicy::AcceptCoarse, drawn));
+    constexpr float64 kDrop = 3.0;
+    const float64 start = static_cast<float64>(drawn.Height) + kDrop;
+    world.GetComponentForWrite<Transform>(character)->Position.Y = start;
+    world.GetComponentForWrite<WorldTransform>(character)->Position.Y = start;
+
+    PhysicsECS::CharacterControllerSystem characterSystem;
+    PhysicsECS::PhysicsStepSystem step;
+    PhysicsECS::CharacterControllerWritebackSystem writeback;
+    constexpr float32 kStep = 1.0f / 60.0f;
+    constexpr uint32 kFallSteps = 180; // three seconds: the fall of kDrop and the time to settle
+    for (uint32 fallStep = 0; fallStep < kFallSteps; ++fallStep)
+    {
+        characterSystem.Update(world, kStep);
+        step.Update(world, kStep);
+        writeback.Update(world, kStep);
+    }
+
+    const float64 feet = world.GetComponent<Transform>(character)->GetPosition().Y;
+    EXPECT_TRUE(world.GetComponent<CharacterController>(character)->grounded)
+        << "the character is not on the ground: it started at y = " << start << " and is at y = " << feet;
+    float32 ground = 0.0f;
+    ASSERT_TRUE(GroundUnder(place.x, place.z, ground)) << "a ray down at the character meets no ground";
+    constexpr float64 kStandTolerance = 0.25; // meters between the character's feet and the ray's hit
+    EXPECT_NEAR(feet, ground, kStandTolerance) << "the character does not stand on the page's ground";
+}
+} // namespace
+
+TEST(Physics, ACharacterFarFromTheCameraStandsOnTheStreamedGround)
+{
+    ExpectACharacterFarFromTheCameraStandsOnTheStreamedGround(GameEngine::Physics::CharacterMotor::Kinematic);
+}
+
+TEST(Physics, ADynamicMotorCharacterFarFromTheCameraStandsOnTheStreamedGround)
+{
+    ExpectACharacterFarFromTheCameraStandsOnTheStreamedGround(GameEngine::Physics::CharacterMotor::Dynamic);
+}
+
+// A new height source restarts the terrain's page stream: every physics step of the restart has ground
+// under a probe in the camera's window, the probe meets the new surface once its pages arrive, and no
+// collider of the old stream outlives the hand-over. Each frame runs in the engine's order: the terrain
+// physics update, the physics step (the probe), the next frame's flush, then PhysicsInit.
+TEST(Physics, AFlatSourceRestartKeepsGroundUnderAProbeAtEveryPhysicsStep)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    PhysicsECS::PhysicsInitSystem init;
+    const Mathematics::Vector3 camera = terrain.At(300.0f, 300.0f);
+    ASSERT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, camera, 4));
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+    float32 before = 0.0f;
+    ASSERT_TRUE(GroundUnder(camera.x, camera.z, before));
+    ASSERT_GT(std::abs(before), 0.5f) << "the premise: the noise ground differs from the new flat ground";
+
+    PagedTE::PagedTerrainRequest& request = terrain.Paged.Request;
+    PageStreaming::GeneratedHeightLattice lattice = request.Source.Generated->Lattice();
+    lattice.Source = PageStreaming::GeneratedHeightSource::Function;
+    lattice.FunctionRow = FlatHeights;
+    lattice.FunctionIdentity = 1;
+    request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
+    request.SourceIdentity = 2;
+    int stepsWithoutGround = 0;
+    bool onNewSurface = false;
+    for (int frame = 0; frame < 2000 && !onNewSurface; ++frame)
+    {
+        terrain.StreamPages(world, camera);
+        terrainPhysics.Update(world, 1.0f / 60.0f);
+        float32 y = 0.0f;
+        const bool met = GroundUnder(camera.x, camera.z, y);
+        stepsWithoutGround += met ? 0 : 1;
+        onNewSurface = met && std::abs(y) < 0.05f;
+        world.ProcessCommands();
+        init.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+        if (!onNewSurface)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(onNewSurface) << "the probe never met the new source's surface";
+    EXPECT_EQ(stepsWithoutGround, 0) << "physics steps of the restart with no ground under the probe";
+    terrain.Frame(world, terrainPhysics, camera);
+    EXPECT_EQ(PagedColliderTerrain::CountPageColliders(world), 4) << "a collider of the old stream outlived its hand-over";
+}
+
+namespace
+{
+// Restarts the page stream of `terrain` as stream `identity`: flat ground at `height` meters, `texel` meters
+// between level-0 samples (a new sample count when it differs from the last one).
+void RestartOnFlatGround(PagedColliderTerrain& terrain, GameEngine::float32 height, GameEngine::float32 texel,
+                         GameEngine::uint64 identity)
+{
+    using namespace GameEngine;
+    PagedTE::PagedTerrainRequest& request = terrain.Paged.Request;
+    PageStreaming::GeneratedHeightLattice lattice = request.Source.Generated->Lattice();
+    const float32 normalized = height / request.HeightScale;
+    lattice.Source = PageStreaming::GeneratedHeightSource::Function;
+    lattice.FunctionRow = [normalized](float32, std::span<const float32>, float32, std::span<float32> outNormalized) {
+        std::fill(outNormalized.begin(), outNormalized.end(), normalized);
+        return true;
+    };
+    lattice.FunctionIdentity = identity;
+    lattice.TileSamples = static_cast<uint32>(std::lround(lattice.TileWorldSize / texel)) + 1u;
+    request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
+    request.SourceIdentity = identity;
+    // The lattice keeps its size; the new sample count gives it the new texel.
+    const float32 sizeX = request.Shape.LatticeSizeX;
+    const float32 sizeZ = request.Shape.LatticeSizeZ;
+    request.Shape.SamplesX = static_cast<uint32>(std::lround(sizeX / texel)) + 1u;
+    request.Shape.SamplesZ = static_cast<uint32>(std::lround(sizeZ / texel)) + 1u;
+}
+
+bool HasBuiltBody(GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle entity)
+{
+    const auto* body = entity.IsValid() ? world.GetComponent<GameEngine::Components::PhysicsBody>(entity) : nullptr;
+    return body && body->body.IsValid();
+}
+} // namespace
+
+// A restart to a new sample count (1 m to 0.5 m between samples) puts four new pages under one old page
+// collider. The old collider stays while one of them has no built body. Then it goes, and a box at rest over
+// the last of the four settles on that page's raised ground, as a box over the first one does.
+TEST(Physics, ANewSampleCountKeepsAnOldColliderUntilEveryPageUnderItIsBuiltThenSettlesTheBoxesOnEach)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    PhysicsECS::PhysicsInitSystem init;
+    constexpr float32 kStep = 1.0f / 60.0f;
+    // The old ground: flat at 0 m, pages of 128 m. The camera at local (300, 300) keeps old pages 1..2 x 1..2.
+    RestartOnFlatGround(terrain, 0.0f, 1.0f, 2);
+    const Mathematics::Vector3 camera = terrain.At(300.0f, 300.0f);
+    ASSERT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, camera, 4));
+    init.Update(world, kStep);
+    world.ProcessCommands();
+
+    // A box at rest at local (350, 350): on old page (2, 2), and on new page (5, 5) after the restart.
+    auto& pw = PhysicsECS::PhysicsWorldService::Get();
+    Physics::BoxShapeDef boxDef{};
+    boxDef.halfExtents = Physics::Vector3(0.5f, 0.5f, 0.5f);
+    Physics::BodySettings settings{};
+    settings.shape = pw.CreateShape(boxDef);
+    settings.motionType = Physics::MotionType::Dynamic;
+    settings.layer = Physics::Layers::Dynamic;
+    const Mathematics::Vector3 place = terrain.At(350.0f, 350.0f);
+    settings.position = Mathematics::WorldPosition{place.x, 0.5 + pw.GetContactDistance(), place.z};
+    const Physics::BodyHandle box = pw.CreateBody(settings);
+    for (int step = 0; step < 60; ++step)
+        pw.Step(kStep, 1);
+    ASSERT_NEAR(pw.GetBodyTransform(box).position.Y, 0.5, 0.05) << "the box does not rest on the old ground";
+
+    // The new ground: flat at 3 m, pages of 64 m. Old page (2, 2) is new pages 4..5 x 4..5, the camera's
+    // window, with (4, 4) first. New page (5, 5) is switched off until the other three are built.
+    RestartOnFlatGround(terrain, 3.0f, 0.5f, 3);
+    // A ray beside the box, on new page (5, 5): a ray at the box would meet the box.
+    const Mathematics::Vector3 probe = terrain.At(370.0f, 370.0f);
+    constexpr int kHeldFrames = 10;
+    ECS::EntityHandle last{};
+    int framesWithThreeBuilt = 0;
+    int stepsWithoutGround = 0;
+    bool switchedOn = false;
+    bool handedOver = false;
+    for (int frame = 0; frame < 2000 && !handedOver; ++frame)
+    {
+        terrain.StreamPages(world, camera);
+        terrainPhysics.Update(world, kStep);
+        world.ProcessCommands();
+        // The search finds only a switched-on collider: before the switch, one it finds is a new one.
+        const ECS::EntityHandle found = PagedColliderTerrain::FindPageCollider(world, 5, 5);
+        if (!switchedOn && found.IsValid())
+        {
+            last = found;
+            world.SetEntityEnabledImmediate(last, false);
+        }
+        init.Update(world, kStep);
+        world.ProcessCommands();
+        pw.Step(kStep, 1);
+        float32 y = 0.0f;
+        stepsWithoutGround += GroundUnder(probe.x, probe.z, y) ? 0 : 1;
+        const bool threeBuilt = HasBuiltBody(world, PagedColliderTerrain::FindPageCollider(world, 4, 4)) &&
+                                HasBuiltBody(world, PagedColliderTerrain::FindPageCollider(world, 4, 5)) &&
+                                HasBuiltBody(world, PagedColliderTerrain::FindPageCollider(world, 5, 4));
+        framesWithThreeBuilt += threeBuilt && !switchedOn ? 1 : 0;
+        if (!switchedOn && framesWithThreeBuilt == kHeldFrames)
+        {
+            EXPECT_TRUE(PagedColliderTerrain::FindPageCollider(world, 2, 2).IsValid())
+                << "the old collider went while the new page under the box had no built body";
+            world.SetEntityEnabledImmediate(last, true);
+            switchedOn = true;
+        }
+        handedOver = HasBuiltBody(world, last) && !PagedColliderTerrain::FindPageCollider(world, 2, 2).IsValid();
+        if (!handedOver)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(switchedOn) << "the three other new pages never had their bodies";
+    ASSERT_TRUE(handedOver) << "the old collider never handed over";
+    EXPECT_EQ(stepsWithoutGround, 0) << "physics steps of the restart with no ground under the box";
+
+    PagedTE::SurfaceHeightSample drawn;
+    ASSERT_TRUE(PagedTE::TerrainService::Get()
+                    .SurfaceQuery(terrain.Paged.Component, Components::WorldTransform{})
+                    .SampleHeight(Mathematics::WorldPosition::FromVector3(place), PagedTE::SurfaceHeightPolicy::RequireFinest,
+                                  drawn));
+    ASSERT_GT(drawn.Height, 2.5f) << "the premise: the new ground is above the box's old rest";
+    for (int step = 0; step < 60; ++step)
+        pw.Step(kStep, 1);
+    EXPECT_NEAR(pw.GetBodyTransform(box).position.Y - 0.5, drawn.Height, 0.1)
+        << "the box over the last new page did not settle on its ground";
+}
+
+// Two restarts close together: the colliders of the first one, whose bodies were never built, go at the
+// second, so the colliders are never more than the newest stream's window and the built old ones.
+TEST(Physics, RestartsCloseTogetherHoldOnlyTheOldCollidersThatHaveABuiltBody)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    const Mathematics::Vector3 camera = terrain.At(300.0f, 300.0f);
+    ASSERT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, camera, 4));
+    PhysicsECS::PhysicsInitSystem init;
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+
+    RestartOnFlatGround(terrain, 0.0f, 1.0f, 2);
+    bool firstWindow = false;
+    for (int frame = 0; frame < 2000 && !firstWindow; ++frame)
+    {
+        terrain.Frame(world, terrainPhysics, camera);
+        firstWindow = PagedColliderTerrain::CountPageColliders(world) == 8;
+        if (!firstWindow)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(firstWindow) << "the first restart's colliders never came beside the old built ones";
+
+    RestartOnFlatGround(terrain, 1.0f, 1.0f, 3);
+    int most = 0;
+    for (int frame = 0; frame < 200; ++frame)
+    {
+        terrain.Frame(world, terrainPhysics, camera);
+        most = std::max(most, PagedColliderTerrain::CountPageColliders(world));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(most, 8) << "the unbuilt colliders of the first restart were held beside the second's";
+}
+
+namespace
+{
+// A box body entity at world (x, 20, z) with `motion`, built by PhysicsInit with the initial velocity
+// `velocityX` along +X and no gravity.
+GameEngine::ECS::EntityHandle AddBuiltBox(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& at,
+                                          GameEngine::Physics::MotionType motion, GameEngine::float32 velocityX)
+{
+    using namespace GameEngine;
+    const ECS::EntityHandle box = CreateBodyWithCollider(world, motion);
+    world.AddComponentImmediate(box, Components::BoxColliderShape{});
+    auto* body = world.GetComponentForWrite<Components::PhysicsBody>(box);
+    body->linearVelocityX = velocityX;
+    body->gravityScale = 0.0f;
+    const Mathematics::WorldPosition position{at.x, 20.0, at.z};
+    world.GetComponentForWrite<Components::Transform>(box)->Position = position;
+    world.GetComponentForWrite<Components::WorldTransform>(box)->Position = position;
+    PhysicsECS::PhysicsInitSystem init;
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+    return box;
+}
+
+// Whether the CPU window of `terrain` holds level-0 page (pageX, pageZ).
+bool CpuWindowHolds(const PagedColliderTerrain& terrain, GameEngine::uint32 pageX, GameEngine::uint32 pageZ)
+{
+    for (const GameEngine::PageStreaming::PageAddress& page :
+         PagedTE::TerrainService::Get().FinestWindowPages(terrain.Paged.Component))
+        if (page.X == pageX && page.Z == pageZ)
+            return true;
+    return false;
+}
+
+// Whether a dynamic box at local (1086, 700) with velocity `velocityX` along +X has page (9, 5) in the
+// CPU window after two frames. The box is on page (8, 5) at 0.48 of its width, so its own window is
+// pages 7..8 on X, to local x = 1152: page (9, 5) is the one it reaches next. A ground streaming source at
+// rest on page (14, 2) comes before the box in the ground points, so the box must keep its own velocity.
+bool APageAheadOfABoxIsInTheCpuWindow(GameEngine::float32 velocityX)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    AddBuiltBox(world, terrain.At(1086.0f, 700.0f), Physics::MotionType::Dynamic, velocityX);
+    const Mathematics::Vector3 sourceAt = terrain.At(1800.0f, 300.0f);
+    Components::WorldTransform sourcePlace{};
+    sourcePlace.Position = Mathematics::WorldPosition{sourceAt.x, 0.0, sourceAt.z};
+    const ECS::EntityHandle source = world.CreateEntity();
+    world.AddComponentImmediate(source, sourcePlace);
+    world.AddComponentImmediate(source, Components::GroundStreamingSource{});
+    const Mathematics::Vector3 camera = terrain.At(300.0f, 300.0f);
+    terrain.StreamPages(world, camera); // the first update configures the page cache
+    terrain.StreamPages(world, camera);
+    EXPECT_TRUE(CpuWindowHolds(terrain, 8, 5)) << "the box's own page is not in the window";
+    return CpuWindowHolds(terrain, 9, 5);
+}
+
+// A ground streaming source at local (x, z), on an entity with a world transform only.
+void AddGroundStreamingSource(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& at)
+{
+    using namespace GameEngine;
+    Components::WorldTransform transform{};
+    transform.Position = Mathematics::WorldPosition{at.x, 0.0, at.z};
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, transform);
+    world.AddComponentImmediate(entity, Components::GroundStreamingSource{});
+}
+
+// Frames with the camera at local (300, 300) until page (14, 5) has a collider, then builds the bodies:
+// whether a ray down at `place` (on that page) meets the height the terrain's query answers there.
+void ExpectARayFarFromTheCameraMeetsTheDrawnGround(GameEngine::ECS::World& world, PagedColliderTerrain& terrain,
+                                                   const GameEngine::Mathematics::Vector3& place)
+{
+    using namespace GameEngine;
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    for (int attempt = 0; attempt < 2000 && !PagedColliderTerrain::FindPageCollider(world, 14, 5).IsValid(); ++attempt)
+    {
+        terrain.Frame(world, terrainPhysics, terrain.At(300.0f, 300.0f));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(PagedColliderTerrain::FindPageCollider(world, 14, 5).IsValid()) << "page (14, 5) never got a collider";
+    PhysicsECS::PhysicsInitSystem init;
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+    PagedTE::SurfaceHeightSample drawn;
+    ASSERT_TRUE(PagedTE::TerrainService::Get()
+                    .SurfaceQuery(terrain.Paged.Component, Components::WorldTransform{})
+                    .SampleHeight(Mathematics::WorldPosition::FromVector3(place), PagedTE::SurfaceHeightPolicy::RequireFinest,
+                                  drawn));
+    float32 y = 0.0f;
+    ASSERT_TRUE(GroundUnder(place.x, place.z, y)) << "a ray down at (" << place.x << ", " << place.z << ") meets nothing";
+    EXPECT_NEAR(y, drawn.Height, 0.5f) << "the collider there is not the page's ground";
+}
+} // namespace
+
+// A body at 300 m/s reaches the page past its window in about 0.22 s, sooner than a new page gets a
+// built collider: its look-ahead puts that page in the CPU window in the frame it asks. At rest it does not.
+TEST(Physics, AFastBodyHasThePageItReachesNextInTheCpuWindow)
+{
+    EXPECT_TRUE(APageAheadOfABoxIsInTheCpuWindow(300.0f)) << "the page ahead of the fast box is not in the window";
+    EXPECT_FALSE(APageAheadOfABoxIsInTheCpuWindow(0.0f)) << "the box at rest has the page ahead in its window";
+}
+
+// A kinematic body makes no contact with static ground, so it asks for none by itself. With a ground
+// streaming source on it, a ray down from it far from the camera meets the drawn ground.
+TEST(Physics, AKinematicBodyWithAGroundStreamingSourceHasGroundUnderItFarFromTheCamera)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    // Local (1800, 700): page (14, 5), its window 13..14 x 4..5; the camera's window is 1..2 x 1..2.
+    const Mathematics::Vector3 place = terrain.At(1800.0f, 700.0f);
+    const ECS::EntityHandle body = AddBuiltBox(world, place, Physics::MotionType::Kinematic, 0.0f);
+    world.AddComponentImmediate(body, Components::GroundStreamingSource{});
+    ExpectARayFarFromTheCameraMeetsTheDrawnGround(world, terrain, terrain.At(1790.0f, 690.0f));
+}
+
+// A ray far from every camera and body meets the drawn ground where a ground streaming source stands.
+TEST(Physics, ARayFarFromEveryCameraMeetsTheDrawnGroundAtAGroundStreamingSource)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    const Mathematics::Vector3 place = terrain.At(1800.0f, 700.0f);
+    AddGroundStreamingSource(world, place);
+    ExpectARayFarFromTheCameraMeetsTheDrawnGround(world, terrain, place);
+}
+
+// A box dropped far from the camera on a terrain moved 125 km along the diagonal and 25 m up comes to
+// rest on the height the terrain's query answers under it, as on a terrain at the origin.
+TEST(Physics, ABoxRestsOnTheDrawnGroundOfATerrainMovedFarFromTheOrigin)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    constexpr float32 kMoveXZ = 88388.0f;
+    constexpr float32 kMoveY = 25.0f;
+    PagedTE::TiledTerrainData* tiled = PagedTE::TerrainService::Get().GetTiledTerrainData(terrain.Paged.Tiled);
+    ASSERT_NE(tiled, nullptr);
+    Components::WorldTransform& placement = *world.GetComponentForWrite<Components::WorldTransform>(terrain.Entity);
+    placement.Position = Mathematics::WorldPosition{kMoveXZ, kMoveY, kMoveXZ};
+    tiled->SetCorner(terrain.Paged.Component, placement);
+    PagedTE::PagedTerrainRequest& request = terrain.Paged.Request;
+    request.Shape.Corner = tiled->Corner();
+    request.Shape.MinHeight += kMoveY;
+    request.Shape.MaxHeight += kMoveY;
+    request.OriginY = kMoveY;
+
+    // Local (1800, 700): page (14, 5), held by the dynamic body's window away from the camera's.
+    const Mathematics::Vector3 place = terrain.At(1800.0f, 700.0f);
+    AddDynamicBody(world, place);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    ASSERT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, terrain.At(300.0f, 300.0f), 8));
+    PhysicsECS::PhysicsInitSystem init;
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+    const PagedTE::SurfaceHeightQuery query = PagedTE::TerrainService::Get().SurfaceQuery(
+        terrain.Paged.Component, *world.GetComponent<Components::WorldTransform>(terrain.Entity));
+    PagedTE::SurfaceHeightSample drawn;
+    ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(place),
+                                   PagedTE::SurfaceHeightPolicy::RequireFinest, drawn));
+
+    auto& pw = PhysicsECS::PhysicsWorldService::Get();
+    Physics::BoxShapeDef boxDef{};
+    boxDef.halfExtents = Physics::Vector3(0.5f, 0.5f, 0.5f);
+    Physics::BodySettings settings{};
+    settings.shape = pw.CreateShape(boxDef);
+    settings.motionType = Physics::MotionType::Dynamic;
+    settings.layer = Physics::Layers::Dynamic;
+    settings.position = Mathematics::WorldPosition{place.x, drawn.Height + 3.0, place.z};
+    const Physics::BodyHandle box = pw.CreateBody(settings);
+    constexpr int kRestSteps = 300; // five seconds: the drop, the tumble on the slope and the rest
+    for (int step = 0; step < kRestSteps; ++step)
+        pw.Step(1.0f / 60.0f, 1);
+
+    const Mathematics::WorldPosition rest = pw.GetBodyTransform(box).position;
+    const Mathematics::WorldPosition restPoint{rest.X, 0.0, rest.Z};
+    PagedTE::SurfaceHeightSample under;
+    ASSERT_TRUE(query.SampleHeight(restPoint, PagedTE::SurfaceHeightPolicy::RequireFinest, under));
+    constexpr float64 kHalfBox = 0.5;
+    constexpr float64 kRestTolerance = 0.1; // meters: the box's tilt on the slope under it
+    EXPECT_NEAR(rest.Y - kHalfBox, under.Height, kRestTolerance) << "the box does not rest on the drawn ground";
 }
 
 // A terrain with at most one tile's level-0 pages (1024 x 512 m: 9 x 5 pages) has a body on every
@@ -3860,7 +5683,7 @@ TEST(Physics, ATerrainOfOneTileOrLessHasABodyOnEveryPageWhereverTheCameraIs)
     PagedTE::SurfaceHeightSample drawn;
     ASSERT_TRUE(PagedTE::TerrainService::Get()
                     .SurfaceQuery(terrain.Paged.Component, Components::WorldTransform{})
-                    .SampleHeight(farCorner, PagedTE::SurfaceHeightPolicy::RequireFinest, drawn));
+                    .SampleHeight(Mathematics::WorldPosition::FromVector3(farCorner), PagedTE::SurfaceHeightPolicy::RequireFinest, drawn));
     float32 y = 0.0f;
     ASSERT_TRUE(GroundUnder(farCorner.x, farCorner.z, y)) << "no ground at the far corner";
     EXPECT_NEAR(y, drawn.Height, 0.5f) << "the collider there is not the page's ground";
@@ -3922,18 +5745,19 @@ TEST(Physics, AHeightmapTerrainWithoutACookedStoreSamplesItsHeightmapAndHasABody
     world.AddComponentImmediate<Components::Terrain>(entity, component);
     world.AddComponentImmediate<Components::WorldTransform>(entity, Components::WorldTransform{});
 
-    const float32 originX = tiled->WorldOriginX;
-    const float32 originZ = tiled->WorldOriginZ;
+    const float32 originX = tiled->Corner().Float32X();
+    const float32 originZ = tiled->Corner().Float32Z();
     const PagedTE::TiledRenderExtent extent = PagedTE::ComputeTiledRenderExtent(tiled->Config);
     const Mathematics::Vector3 camera{originX + 10.0f, 10.0f, originZ + 10.0f};
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
     const Mathematics::Vector3 farPoint{originX + 500.0f, 10.0f, originZ + 380.0f};
     PagedTE::TerrainPages& pages = service.GetTerrainPages();
     PagedTE::TerrainPhysicsSystem terrainPhysics;
     for (uint64 frame = 1; frame < 2000 && PagedColliderTerrain::CountPageColliders(world) != 8 * 8; ++frame)
     {
-        pages.GatherBodyWindows(world);
+        SetGroundPointsOf(world, pages);
         PagedTE::RequestTiledTerrainPages(service, *device, *tiled, extent, render, "Heightmap512", 0.0f, kHeightScale,
-                                          component.TargetPixelError, {&camera, 1}, {}, 0.0f);
+                                          component.TargetPixelError, {&eye, 1}, {}, 0.0f);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         terrainPhysics.Update(world, 1.0f / 60.0f);
         world.ProcessCommands();
@@ -3947,7 +5771,7 @@ TEST(Physics, AHeightmapTerrainWithoutACookedStoreSamplesItsHeightmapAndHasABody
         const float32 u = (point.x - originX) / kSize;
         const float32 v = (point.z - originZ) / kSize;
         PagedTE::SurfaceHeightSample sample;
-        ASSERT_TRUE(query.SampleHeight(point, PagedTE::SurfaceHeightPolicy::RequireFinest, sample))
+        ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), PagedTE::SurfaceHeightPolicy::RequireFinest, sample))
             << "no finest height at (" << point.x << ", " << point.z << ")";
         EXPECT_NEAR(sample.Height, kHeightScale * (0.5f * u + 0.25f * v), 0.01f);
     }
@@ -4046,17 +5870,18 @@ TEST(Physics, ACapsuleOnAFunctionTerrainStandsOnTheFunctionsHeight)
     world.AddComponentImmediate<Components::Terrain>(entity, component);
     world.AddComponentImmediate<Components::WorldTransform>(entity, Components::WorldTransform{});
 
-    const float32 originX = tiled->WorldOriginX;
-    const float32 originZ = tiled->WorldOriginZ;
+    const float32 originX = tiled->Corner().Float32X();
+    const float32 originZ = tiled->Corner().Float32Z();
     const PagedTE::TiledRenderExtent extent = PagedTE::ComputeTiledRenderExtent(tiled->Config);
     const Mathematics::Vector3 camera{originX + 10.0f, 10.0f, originZ + 10.0f};
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
     PagedTE::TerrainPages& pages = service.GetTerrainPages();
     PagedTE::TerrainPhysicsSystem terrainPhysics;
     for (uint64 frame = 1; frame < 2000 && PagedColliderTerrain::CountPageColliders(world) != 8 * 8; ++frame)
     {
-        pages.GatherBodyWindows(world);
+        SetGroundPointsOf(world, pages);
         PagedTE::RequestTiledTerrainPages(service, *device, *tiled, extent, render, "Function512", 0.0f, kHeightScale,
-                                          component.TargetPixelError, {&camera, 1}, {}, 0.0f);
+                                          component.TargetPixelError, {&eye, 1}, {}, 0.0f);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         terrainPhysics.Update(world, 1.0f / 60.0f);
         world.ProcessCommands();
@@ -4068,7 +5893,7 @@ TEST(Physics, ACapsuleOnAFunctionTerrainStandsOnTheFunctionsHeight)
     for (const Mathematics::Vector3& point : points)
     {
         PagedTE::SurfaceHeightSample sample;
-        ASSERT_TRUE(query.SampleHeight(point, PagedTE::SurfaceHeightPolicy::RequireFinest, sample))
+        ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), PagedTE::SurfaceHeightPolicy::RequireFinest, sample))
             << "no finest height at (" << point.x << ", " << point.z << ")";
         EXPECT_NEAR(sample.Height, BowlOnAPlane::Height(point.x - originX, point.z - originZ), 1.0e-3f);
     }
@@ -4115,8 +5940,8 @@ TEST(Physics, ThePageColliderOverTheAuthoredEdgeHasNoGroundPastIt)
     PagedTE::PageRequestTerrain& shape = terrain.Paged.Request.Shape;
     shape.SamplesX = extent.UnifiedWidth;
     shape.SamplesZ = extent.UnifiedHeight;
-    shape.Level0TexelX = extent.WorldSizeX / static_cast<float32>(extent.UnifiedWidth - 1u);
-    shape.Level0TexelZ = extent.WorldSizeZ / static_cast<float32>(extent.UnifiedHeight - 1u);
+    shape.LatticeSizeX = extent.WorldSizeX;
+    shape.LatticeSizeZ = extent.WorldSizeZ;
 
     // Page 4 on X (lattice samples 512 to 640) crosses the edge at 576.
     PagedTE::TerrainPhysicsSystem terrainPhysics;
@@ -4279,8 +6104,8 @@ TEST(Physics, PageCollidersStandUnderTheirPages)
 }
 
 // Through the modules' own schedule (TerrainPhysics, TransformHierarchy, PhysicsInit, the flush
-// before each frame), with the height pages streamed first as the extraction streams them: the page
-// colliders a frame provisions are built under their pages on the next.
+// before each frame), with the whole CPU window streamed first (the schedule streams no pages): the
+// page colliders a frame provisions are built under their pages on the next.
 TEST(Physics, PageCollidersStandUnderTheirPagesThroughTheFrameSchedule)
 {
     using namespace GameEngine;
@@ -4289,8 +6114,7 @@ TEST(Physics, PageCollidersStandUnderTheirPagesThroughTheFrameSchedule)
     ScopedTerrainService terrainService;
     ECS::World world;
     PagedColliderTerrain terrain(world);
-    ASSERT_TRUE(PagedTE::Test::StreamPagesUntilTheCameraPageLands(PagedTE::TerrainService::Get(), terrain.Paged,
-                                                                  terrain.At(300.0f, 300.0f)));
+    ASSERT_TRUE(terrain.StreamPagesUntilTheWindowLands(world, terrain.At(300.0f, 300.0f)));
 
     ECS::SystemScheduleBuilder builder;
     builder.Add<Engine::Renderer::TransformHierarchySystem>("TransformHierarchy", ECS::SystemPhase::Extraction, 1);
@@ -4306,6 +6130,48 @@ TEST(Physics, PageCollidersStandUnderTheirPagesThroughTheFrameSchedule)
         manager.Update(world, 1.0f / 60.0f);
     }
     ExpectPageCollidersUnderTheirPages(world, terrain);
+}
+
+namespace
+{
+// The wave of the named system in the manager's execution plan, or the wave count when it is absent.
+std::size_t WaveOfSystem(const GameEngine::ECS::SystemManager& manager, std::string_view name)
+{
+    const auto& waves = manager.GetExecutionPlan().Waves;
+    for (std::size_t wave = 0; wave < waves.size(); ++wave)
+        for (const std::size_t system : waves[wave].SystemIndices)
+            if (const char* systemName = manager.GetSequentialSystemName(system); systemName && name == systemName)
+                return wave;
+    return waves.size();
+}
+
+// Stands in for a system of another module under the name it is scheduled by. Not final: the builder
+// wraps it in a class that derives from it.
+class ScheduleStubSystem : public GameEngine::ECS::ISystem
+{
+public:
+    const char* GetName() const override { return "ScheduleStub"; }
+    void Update(GameEngine::ECS::World&, GameEngine::float32) override {}
+};
+} // namespace
+
+// The terrain extraction reads the physics world (the ground points' body velocities), so it runs in a
+// wave after PhysicsWorldBootstrap, which makes that world. The stub bootstrap follows TerrainModifiers,
+// as the extraction does, so only the extraction's edge to it puts the extraction one wave later.
+TEST(Physics, TheTerrainExtractionRunsAfterThePhysicsWorldBootstrap)
+{
+    using namespace GameEngine;
+    ECS::SystemScheduleBuilder builder;
+    PagedTE::AddTerrainSystemsToSchedule(builder, nullptr);
+    builder.Add<ScheduleStubSystem>("PhysicsWorldBootstrap", ECS::SystemPhase::Extraction, 1, {"TerrainModifiers"});
+    ECS::SystemManager manager;
+    // Partial: the rendering, spline, CBT and hierarchy systems the terrain systems also name are absent.
+    builder.BuildAndRegisterWithWaves(manager, ECS::ScheduleCompleteness::Partial);
+    const std::size_t bootstrap = WaveOfSystem(manager, "PhysicsWorldBootstrap");
+    const std::size_t extraction = WaveOfSystem(manager, "TerrainExtraction");
+    ASSERT_LT(bootstrap, manager.GetExecutionPlan().Waves.size());
+    ASSERT_LT(extraction, manager.GetExecutionPlan().Waves.size());
+    EXPECT_GT(extraction, bootstrap);
 }
 
 // When a page leaves every window its body is freed at once and its entity destroyed at the next
@@ -4361,6 +6227,166 @@ TEST(Physics, DuplicatedPagedTerrainEntitiesProvisionPageCollidersOnce)
     EXPECT_EQ(PagedColliderTerrain::CountPageColliders(world), 4);
 }
 
+namespace
+{
+// A page collider: the index of its tiled terrain and its page, ordered by terrain, then by page.
+struct PageColliderPage
+{
+    GameEngine::uint32 TerrainIndex = 0;
+    GameEngine::uint32 PageX = 0;
+    GameEngine::uint32 PageZ = 0;
+
+    auto operator<=>(const PageColliderPage&) const = default;
+};
+
+// Every page collider of `world`, switched off or not, sorted.
+std::vector<PageColliderPage> PageColliderPages(GameEngine::ECS::World& world)
+{
+    std::vector<PageColliderPage> pages;
+    world.Query<GameEngine::ECS::Read<GameEngine::Components::TerrainPageCollider>>().IncludeDisabled().Each(
+        [&pages](const GameEngine::Components::TerrainPageCollider& tag) {
+            pages.push_back(PageColliderPage{tag.TiledIndex, tag.PageX, tag.PageZ});
+        });
+    std::sort(pages.begin(), pages.end());
+    return pages;
+}
+
+// A new TerrainPhysicsSystem has no earlier update. Its update of `world` must keep the page colliders as
+// they are: the system that ran before it left none that a new one tears down or adds.
+void ExpectANewSystemKeepsThePageColliders(GameEngine::ECS::World& world)
+{
+    const std::vector<PageColliderPage> before = PageColliderPages(world);
+    PagedTE::TerrainPhysicsSystem fresh;
+    fresh.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+    EXPECT_EQ(PageColliderPages(world), before) << "a new system changes the page colliders";
+}
+
+// One frame of the paged terrains `terrains` with one camera at `camera`: their height pages in one pages
+// update (an update forgets a terrain that no request named), then the system's update and the flush.
+void FrameOfTerrains(GameEngine::ECS::World& world, PagedTE::TerrainPhysicsSystem& system,
+                     std::initializer_list<const PagedColliderTerrain*> terrains,
+                     const GameEngine::Mathematics::Vector3& camera, GameEngine::uint64 frame)
+{
+    PagedTE::TerrainPages& pages = PagedTE::TerrainService::Get().GetTerrainPages();
+    SetGroundPointsOf(world, pages);
+    const GameEngine::Mathematics::WorldPosition eye = GameEngine::Mathematics::WorldPosition::FromVector3(camera);
+    for (const PagedColliderTerrain* terrain : terrains)
+        pages.Request(terrain->Paged.Request, {&eye, 1}, PagedColliderTerrain::View());
+    pages.Update(frame, 1.0f / 60.0f, false, 2);
+    system.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+}
+} // namespace
+
+// A steady update of a paged terrain's colliders asks for no memory: the system keeps its list of paged
+// terrains and their window pages from update to update. The camera and four dynamic bodies open five
+// windows of 2 x 2 pages: 20 window pages.
+TEST(Physics, ASteadyUpdateOfThePageCollidersAsksForNoMemory)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    // Local (1000, 300): window 7..8 x 1..2; (1800, 300): 13..14 x 1..2; (300, 900): 1..2 x 6..7;
+    // (1000, 900): 7..8 x 6..7. The camera's window is 1..2 x 1..2.
+    for (const Mathematics::Vector3& body : {terrain.At(1000.0f, 300.0f), terrain.At(1800.0f, 300.0f),
+                                             terrain.At(300.0f, 900.0f), terrain.At(1000.0f, 900.0f)})
+        AddDynamicBody(world, body);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    const Mathematics::Vector3 camera = terrain.At(300.0f, 300.0f);
+    ASSERT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, camera, 20));
+    terrain.Frame(world, terrainPhysics, camera);
+
+    std::uint64_t allocations = 0;
+    {
+        const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+        terrainPhysics.Update(world, 1.0f / 60.0f);
+        allocations = probe.Count();
+    }
+    EXPECT_EQ(PagedColliderTerrain::CountPageColliders(world), 20);
+
+    // Local (1800, 900): a fifth body opens window 13..14 x 6..7. The update after its pages land
+    // provisions their colliders and asks for memory: the probe sees the system's requests.
+    AddDynamicBody(world, terrain.At(1800.0f, 900.0f));
+    ASSERT_TRUE(terrain.StreamPagesUntilTheWindowLands(world, camera));
+    std::uint64_t provisionAllocations = 0;
+    {
+        const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+        terrainPhysics.Update(world, 1.0f / 60.0f);
+        provisionAllocations = probe.Count();
+    }
+    world.ProcessCommands();
+    EXPECT_EQ(PagedColliderTerrain::CountPageColliders(world), 24);
+
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(allocations, 0u) << "a steady update asked for memory";
+    EXPECT_GT(provisionAllocations, 0u) << "the probe must see the update that provisions page colliders";
+}
+
+// The update after a window shrinks tears down the colliders of the pages that left it, as a new system
+// does. The body's pages get their colliders last, so their keys stay in the system's window set after
+// that update: a set that the next update does not clear keeps those colliders.
+TEST(Physics, TheUpdateAfterAWindowShrinksKeepsNoColliderOfThePagesThatLeftIt)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain terrain(world);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    // Local (300, 700): the camera's window is 1..2 x 4..5.
+    const Mathematics::Vector3 camera = terrain.At(300.0f, 700.0f);
+    ASSERT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, camera, 4));
+    // Local (1800, 300): the body's window is 13..14 x 1..2.
+    const ECS::EntityHandle body = AddDynamicBody(world, terrain.At(1800.0f, 300.0f));
+    ASSERT_TRUE(terrain.ProvisionUntil(world, terrainPhysics, camera, 8));
+    ExpectANewSystemKeepsThePageColliders(world);
+
+    world.DestroyEntity(body);
+    world.ProcessCommands();
+    terrain.Frame(world, terrainPhysics, camera);
+    EXPECT_EQ(PagedColliderTerrain::CountPageColliders(world), 4) << "a page that left the window kept its collider";
+    ExpectANewSystemKeepsThePageColliders(world);
+}
+
+// Two paged terrains, then one: the update after the first terrain goes tears down its colliders and keeps
+// the second terrain's, as a new system does. The second terrain takes the first place in the system's list.
+TEST(Physics, TheUpdateAfterAPagedTerrainGoesKeepsOnlyTheCollidersOfTheOther)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    PagedColliderTerrain first(world);
+    PagedColliderTerrain second(world);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    const Mathematics::Vector3 camera = first.At(300.0f, 300.0f);
+    uint64 frame = 1;
+    for (; frame < 2000 && PagedColliderTerrain::CountPageColliders(world) != 8; ++frame)
+    {
+        FrameOfTerrains(world, terrainPhysics, {&first, &second}, camera, frame);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(PagedColliderTerrain::CountPageColliders(world), 8) << "the two camera windows never got colliders";
+    ExpectANewSystemKeepsThePageColliders(world);
+
+    world.DestroyEntity(first.Entity);
+    world.ProcessCommands();
+    FrameOfTerrains(world, terrainPhysics, {&second}, camera, frame);
+    const std::vector<PageColliderPage> pages = PageColliderPages(world);
+    EXPECT_EQ(pages.size(), 4u);
+    EXPECT_TRUE(std::ranges::all_of(pages, [&second](const PageColliderPage& page) {
+        return page.TerrainIndex == second.Paged.Tiled.Index;
+    })) << "the terrain that went kept a collider";
+    ExpectANewSystemKeepsThePageColliders(world);
+}
+
 // ---- Streamed planet page bodies (design page-streaming-planets-r4-colliders 5) ----
 
 namespace
@@ -4376,7 +6402,7 @@ public:
     static constexpr GameEngine::float64 kRadius = 2000.0;
 
     StreamedColliderPlanet(GameEngine::ECS::World& world, GameEngine::float32 height,
-                           const GameEngine::Mathematics::Vector3& center = {},
+                           const GameEngine::Mathematics::WorldPosition& center = {},
                            GameEngine::float32 level0Texel = 2.0f)
     {
         using namespace GameEngine;
@@ -4386,14 +6412,15 @@ public:
         terrain.PlanetRadius = static_cast<float32>(kRadius);
         world.AddComponentImmediate<Components::Terrain>(Entity, terrain);
         Components::WorldTransform transform{};
-        transform.Position = Mathematics::WorldPosition::FromVector3(center);
+        transform.Position = center;
         world.AddComponentImmediate<Components::WorldTransform>(Entity, transform);
         Request.Center = center;
-        Request.Planet = static_cast<uint32>(Entity.id);
+        Request.Planet = Entity;
         Request.GpuPages = false;
         Request.Name = "planet";
         Request.Shape.ReferenceRadius = kRadius;
         Request.Shape.FaceSamples = PagedTE::PlanetFaceSamples(kRadius, level0Texel);
+        Level0Texel = level0Texel;
         SetHeight(height, 1);
     }
 
@@ -4418,25 +6445,37 @@ public:
     void Frame(GameEngine::ECS::World& world, PagedTE::TerrainPhysicsSystem& system,
                const GameEngine::Mathematics::Vector3& camera)
     {
-        StreamPages(world, camera);
+        StreamPages(world, {&camera, 1});
         system.Update(world, 1.0f / 60.0f);
         world.ProcessCommands();
     }
 
-    void StreamPages(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& camera)
+    // A frame that renders no view: the extraction requests the planet with no camera.
+    void FrameWithNoView(GameEngine::ECS::World& world, PagedTE::TerrainPhysicsSystem& system)
+    {
+        StreamPages(world, {});
+        system.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+    }
+
+    void StreamPages(GameEngine::ECS::World& world, std::span<const GameEngine::Mathematics::Vector3> cameras)
     {
         PagedTE::TerrainPages& pages = PagedTE::TerrainService::Get().GetTerrainPages();
-        pages.GatherBodyWindows(world);
-        pages.RequestPlanet(Request, {&camera, 1}, PagedColliderTerrain::View());
+        SetGroundPointsOf(world, pages);
+        pages.RequestPlanet(Request, cameras, PagedColliderTerrain::View());
         pages.Update(m_Frame++, 1.0f / 60.0f, false, 2);
     }
 
     // The pages that get a body in the planet's CPU windows now.
-    size_t BodyPageCount() const
+    size_t BodyPageCount() const { return BodyPages().size(); }
+
+    std::vector<GameEngine::PageStreaming::PageAddress> BodyPages() const
     {
         PagedTE::PlanetCpuView view;
         const PagedTE::TerrainPages* pages = PagedTE::TerrainService::Get().FindTerrainPages();
-        return pages && pages->FindPlanetCpuView(Request.Planet, view) ? view.BodyPages.size() : 0;
+        if (!pages || !pages->FindPlanetCpuView(Request.Planet, view))
+            return {};
+        return {view.BodyPages.begin(), view.BodyPages.end()};
     }
 
     // Frames until every body page has a body on the current stream. False when that never happens.
@@ -4476,6 +6515,7 @@ public:
 
     GameEngine::ECS::EntityHandle Entity{};
     PagedTE::PlanetPagedRequest Request;
+    GameEngine::float32 Level0Texel = 0.0f; ///< meters between level-0 samples
 
 private:
     GameEngine::uint64 m_Frame = 1;
@@ -4486,7 +6526,9 @@ const GameEngine::Mathematics::Vector3 kPoleCamera{0.0f, 2015.0f, 0.0f};
 
 // The center of a planet whose +Y pole stands about 300 km from the origin.
 constexpr GameEngine::float64 kFarPlanetCenterY = 297990.0;
-const GameEngine::Mathematics::Vector3 kFarPlanetCenter{0.0f, static_cast<GameEngine::float32>(kFarPlanetCenterY), 0.0f};
+const GameEngine::Mathematics::WorldPosition kFarPlanetCenter{0.0, kFarPlanetCenterY, 0.0};
+// A center there that is not a 32-bit value: the nearest 32-bit value is 297,990.3125, 12.5 mm away.
+constexpr GameEngine::float64 kOffGridPlanetCenterY = 297990.3;
 
 // Builds the backend bodies of the collider entities and flushes their components.
 void BuildBodies(GameEngine::ECS::World& world)
@@ -4523,16 +6565,18 @@ TEST(Physics, APlanetWindowPageGetsABodyAndARayDownMeetsTheDrawnSurface)
     }
 }
 
-// The pole's page bodies of a planet 300 km from the origin are built at their exact positions: a ray
-// down meets the drawn surface there within a millimeter.
-TEST(Physics, APlanetPageBodyFarFromTheOriginMeetsTheDrawnSurfaceWithinAMillimeter)
+namespace
+{
+// The pole's page bodies of a planet centered at (0, centerY, 0) are built at their exact positions: a
+// ray down meets the drawn surface about that center within a millimeter.
+void ExpectPoleBodiesMeetTheDrawnSurfaceWithinAMillimeter(GameEngine::float64 centerY)
 {
     using namespace GameEngine;
     constexpr float32 kHeight = 10.0f;
     ScopedPhysicsWorldService svc(SmallDeterministicSettings());
     ScopedTerrainService terrainService;
     ECS::World world;
-    StreamedColliderPlanet planet(world, kHeight, kFarPlanetCenter);
+    StreamedColliderPlanet planet(world, kHeight, Mathematics::WorldPosition{0.0, centerY, 0.0});
     PagedTE::TerrainPhysicsSystem terrainPhysics;
     ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, kPoleCamera));
     BuildBodies(world);
@@ -4540,16 +6584,30 @@ TEST(Physics, APlanetPageBodyFarFromTheOriginMeetsTheDrawnSurfaceWithinAMillimet
     for (const float64 offset : {0.0, 3.25, -11.5, 7.125, 19.75})
     {
         Physics::RayCastQuery query{};
-        query.origin = Physics::WorldPosition{offset, kFarPlanetCenterY + 2100.0, -offset * 0.5};
+        query.origin = Physics::WorldPosition{offset, centerY + 2100.0, -offset * 0.5};
         query.direction = Physics::Vector3(0.0f, -1.0f, 0.0f);
         query.maxDistance = 200.0f;
         Physics::RayCastResult hit{};
         ASSERT_TRUE(PhysicsECS::PhysicsWorldService::Get().RayCast(query, hit) && hit.HasHit())
             << "no planet body under offset " << offset;
-        const float64 expected = kFarPlanetCenterY +
-            std::sqrt(std::pow(StreamedColliderPlanet::kRadius + kHeight, 2.0) - 1.25 * offset * offset);
+        const float64 expected =
+            centerY + std::sqrt(std::pow(StreamedColliderPlanet::kRadius + kHeight, 2.0) - 1.25 * offset * offset);
         EXPECT_NEAR(hit.hitPoint.Y, expected, 0.001) << "the planet body at offset " << offset << " is not the drawn surface";
     }
+}
+} // namespace
+
+// The pole's page bodies of a planet 300 km from the origin meet the drawn surface within a millimeter.
+TEST(Physics, APlanetPageBodyFarFromTheOriginMeetsTheDrawnSurfaceWithinAMillimeter)
+{
+    ExpectPoleBodiesMeetTheDrawnSurfaceWithinAMillimeter(kFarPlanetCenterY);
+}
+
+// A planet whose center is not a 32-bit value: its page bodies stand about the exact center, not about
+// the center rounded to 32 bits, so a ray down meets the drawn surface within a millimeter.
+TEST(Physics, APlanetPageBodyAboutACenterThatIsNotA32BitValueMeetsTheDrawnSurfaceWithinAMillimeter)
+{
+    ExpectPoleBodiesMeetTheDrawnSurfaceWithinAMillimeter(kOffGridPlanetCenterY);
 }
 
 // A camera that leaves the pole for the other side of the planet takes the pole's pages out of every
@@ -4575,6 +6633,311 @@ TEST(Physics, APlanetPageBodyIsReleasedWhenItsPageLeavesEveryWindow)
     for (const TerrainPlanetPageCollider& tag : poleBodies)
         EXPECT_EQ(service.ResolvePageCollider(tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration), nullptr)
             << "the slot of pole page (" << tag.PageX << ", " << tag.PageZ << ") was not released";
+}
+
+namespace
+{
+// One frame of `planet` through the extraction's driver (RequestPlanetHeightPages) with the exact eyes
+// `cameras`, none for a frame that renders no view, then its page bodies.
+void DriverFrame(GameEngine::ECS::World& world, PagedTE::TerrainPhysicsSystem& system,
+                 const GameEngine::Rendering::IDevice& device, const StreamedColliderPlanet& planet,
+                 const GameEngine::Components::Terrain& terrain, const GameEngine::Components::TerrainPlanetRelief& relief,
+                 std::span<const GameEngine::Mathematics::WorldPosition> cameras, GameEngine::uint64 frame)
+{
+    PagedTE::TerrainService& service = PagedTE::TerrainService::Get();
+    PagedTE::TerrainPages& pages = service.GetTerrainPages();
+    SetGroundPointsOf(world, pages);
+    // TerrainRenderedViews::PageFocalScale: 1 / tan(vfov / 2) of the views, 0 when there is none.
+    const GameEngine::float32 focalScale = cameras.empty() ? 0.0f : 1.0f;
+    PagedTE::RequestPlanetHeightPages(service, device, planet.Request.Planet, planet.Request.Center,
+                                      PagedTE::kNoRenderTerrain, "planet", terrain, relief, cameras, {}, focalScale);
+    pages.Update(frame, 1.0f / 60.0f, false, 2);
+    system.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+}
+
+// The entities of the planet page bodies, sorted, and whether each has its backend body.
+std::vector<GameEngine::ECS::EntityHandle> BuiltPlanetBodies(GameEngine::ECS::World& world, bool& allBuilt)
+{
+    std::vector<GameEngine::ECS::EntityHandle> entities;
+    allBuilt = true;
+    world.Query<GameEngine::ECS::Read<TerrainPlanetPageCollider>, GameEngine::ECS::Read<GameEngine::Components::PhysicsBody>>()
+        .Each([&entities, &allBuilt](GameEngine::ECS::EntityHandle entity, const TerrainPlanetPageCollider&,
+                                     const GameEngine::Components::PhysicsBody& body) {
+            entities.push_back(entity);
+            allBuilt = allBuilt && body.body.IsValid();
+        });
+    std::sort(entities.begin(), entities.end());
+    return entities;
+}
+} // namespace
+
+// A frame that renders no view keeps the planet requested (issue 7663): every page body stays built,
+// and the next frame with a view makes no body for ground that was already built.
+TEST(Physics, APlanetKeepsItsPageBodiesThroughAFrameThatRendersNoView)
+{
+    using namespace GameEngine;
+    Rendering::DeviceDesc desc{};
+    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        GTEST_SKIP() << "no Vulkan device: the driver reads the CBT arm from it";
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    const StreamedColliderPlanet planet(world, 0.0f);
+    Components::Terrain terrain = *world.GetComponent<Components::Terrain>(planet.Entity);
+    terrain.SamplesPerMeter = 0.5f; // the fixture's 2 m between level-0 samples
+    Components::TerrainPlanetRelief flat{};
+    flat.Amplitude = 0.0f;
+    const Mathematics::WorldPosition poleEye = Mathematics::WorldPosition::FromVector3(kPoleCamera);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    uint64 frame = 1;
+    for (; frame < 2000; ++frame)
+    {
+        DriverFrame(world, terrainPhysics, *device, planet, terrain, flat, {&poleEye, 1}, frame);
+        const size_t wanted = planet.BodyPageCount();
+        if (wanted != 0 && StreamedColliderPlanet::CountBodies(world) == static_cast<int>(wanted))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    BuildBodies(world);
+    bool allBuilt = false;
+    const std::vector<GameEngine::ECS::EntityHandle> built = BuiltPlanetBodies(world, allBuilt);
+    ASSERT_FALSE(built.empty()) << "the pole camera's pages never got their bodies";
+    ASSERT_TRUE(allBuilt);
+
+    DriverFrame(world, terrainPhysics, *device, planet, terrain, flat, {}, ++frame);
+    EXPECT_EQ(BuiltPlanetBodies(world, allBuilt), built) << "a frame with no view changed the planet's page bodies";
+    EXPECT_TRUE(allBuilt) << "a frame with no view freed a page body";
+
+    DriverFrame(world, terrainPhysics, *device, planet, terrain, flat, {&poleEye, 1}, ++frame);
+    BuildBodies(world);
+    EXPECT_EQ(BuiltPlanetBodies(world, allBuilt), built) << "the view came back and its ground was built again";
+    EXPECT_TRUE(allBuilt);
+}
+
+// A planet 300 km out on +X with a world camera 15 m above its +Y pole: the driver gives the pages the camera
+// from the planet's center, so the pole's pages get bodies, and every body lies on the +Y face. On +X, the world
+// camera taken from the origin points at another face.
+TEST(Physics, APlanetAwayFromTheOriginGetsItsPageBodiesUnderTheCameraThroughTheDriver)
+{
+    using namespace GameEngine;
+    Rendering::DeviceDesc desc{};
+    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        GTEST_SKIP() << "no Vulkan device: the driver reads the CBT arm from it";
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    const Mathematics::WorldPosition center{kFarPlanetCenterY, 0.0, 0.0};
+    const StreamedColliderPlanet planet(world, 0.0f, center);
+    Components::Terrain terrain = *world.GetComponent<Components::Terrain>(planet.Entity);
+    terrain.SamplesPerMeter = 0.5f; // the fixture's 2 m between level-0 samples
+    Components::TerrainPlanetRelief flat{};
+    flat.Amplitude = 0.0f;
+    const Mathematics::WorldPosition camera = center + kPoleCamera;
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    for (uint64 frame = 1; frame < 2000; ++frame)
+    {
+        DriverFrame(world, terrainPhysics, *device, planet, terrain, flat, {&camera, 1}, frame);
+        const size_t wanted = planet.BodyPageCount();
+        if (wanted != 0 && StreamedColliderPlanet::CountBodies(world) == static_cast<int>(wanted))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const std::vector<TerrainPlanetPageCollider> bodies = StreamedColliderPlanet::Bodies(world);
+    ASSERT_FALSE(bodies.empty()) << "the pole camera's pages never got their bodies";
+    for (const TerrainPlanetPageCollider& tag : bodies)
+        EXPECT_EQ(tag.Face, 2u) << "a body under the camera lies on another face than the +Y pole's";
+}
+
+// A camera 15 m above the ground of a planet 1e9 m out on +X, 25 m from its +Y pole along X: the page under
+// the camera is in the CPU window. There the eye's 32-bit value is 25 m off (half its step is 32 m), and a
+// window of 8 m pages reaches at most 12 m from the point it is built around.
+TEST(Physics, ACameraOnTheGroundOfAPlanetFarFromTheOriginHasThePageUnderItInTheCpuWindow)
+{
+    using namespace GameEngine;
+    Rendering::DeviceDesc desc{};
+    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        GTEST_SKIP() << "no Vulkan device: the driver reads the CBT arm from it";
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    constexpr float32 kTexel = 1.0f / 16.0f;
+    const Mathematics::WorldPosition center{1.0e9, 0.0, 0.0};
+    const StreamedColliderPlanet planet(world, 0.0f, center, kTexel);
+    Components::Terrain terrain = *world.GetComponent<Components::Terrain>(planet.Entity);
+    terrain.SamplesPerMeter = 1.0f / kTexel;
+    Components::TerrainPlanetRelief flat{};
+    flat.Amplitude = 0.0f;
+    const Mathematics::Vector3 planetLocalEye{25.0f, 2015.0f, 0.0f};
+    const Mathematics::WorldPosition camera = center + planetLocalEye;
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    for (uint64 frame = 1; frame < 10 && planet.BodyPageCount() == 0; ++frame)
+        DriverFrame(world, terrainPhysics, *device, planet, terrain, flat, {&camera, 1}, frame);
+
+    PagedTE::PlanetCpuView view;
+    ASSERT_TRUE(PagedTE::TerrainService::Get().GetTerrainPages().FindPlanetCpuView(planet.Request.Planet, view));
+    std::vector<PageStreaming::PageAddress> underCamera;
+    PagedTE::AppendPlanetWindowPages(view.Layout, planetLocalEye, underCamera);
+    ASSERT_FALSE(underCamera.empty());
+    const PageStreaming::PageAddress& page = underCamera.front();
+    EXPECT_NE(std::find(view.BodyPages.begin(), view.BodyPages.end(), page), view.BodyPages.end())
+        << "the page under the camera, (" << page.X << ", " << page.Z << ") on face " << uint32(page.Face)
+        << ", is not in the planet's CPU window";
+}
+
+// With no view, a planet keeps the CPU windows of its last view's cameras, and a dynamic body that moves
+// takes its window along: the pole camera's pages keep their bodies, and the body's new pages get theirs.
+TEST(Physics, APlanetWithNoViewKeepsItsLastCamerasWindowsAndFollowsAMovingBody)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    StreamedColliderPlanet planet(world, 10.0f);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    const ECS::EntityHandle body = world.CreateEntity();
+    Components::PhysicsBody physicsBody{};
+    physicsBody.motionType = Physics::MotionType::Dynamic;
+    world.AddComponentImmediate<Components::PhysicsBody>(body, physicsBody);
+    Components::WorldTransform atThePole{};
+    atThePole.Position.Y = 2010.5;
+    world.AddComponentImmediate<Components::WorldTransform>(body, atThePole);
+    ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, kPoleCamera));
+    const std::vector<PageStreaming::PageAddress> poleWindow = planet.BodyPages();
+
+    // The body moves to the +X side of the planet while no view renders it.
+    Components::WorldTransform onTheSide{};
+    onTheSide.Position.X = 2010.5;
+    world.AddComponentImmediate<Components::WorldTransform>(body, onTheSide);
+    bool provisioned = false;
+    for (int attempt = 0; attempt < 2000 && !provisioned; ++attempt)
+    {
+        planet.FrameWithNoView(world, terrainPhysics);
+        const size_t wanted = planet.BodyPageCount();
+        provisioned = wanted > poleWindow.size() && StreamedColliderPlanet::CountBodies(world) == static_cast<int>(wanted);
+        if (!provisioned)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const std::vector<PageStreaming::PageAddress> window = planet.BodyPages();
+    for (const PageStreaming::PageAddress& page : poleWindow)
+        EXPECT_NE(std::ranges::find(window, page), window.end())
+            << "pole page (" << page.X << ", " << page.Z << ") left the window with the view";
+    EXPECT_TRUE(provisioned) << "the moved body's pages never got their bodies with no view";
+}
+
+namespace
+{
+// A ray toward the planet's center that starts 100 m above the planet at unit direction `direction`: the
+// distance from the center at which it meets a body, or false.
+bool PlanetGroundAlong(const GameEngine::Mathematics::Vector3& direction, GameEngine::float64& outRadius)
+{
+    using namespace GameEngine;
+    constexpr float64 kAbove = StreamedColliderPlanet::kRadius + 100.0;
+    Physics::RayCastQuery query{};
+    query.origin = Physics::WorldPosition{direction.x * kAbove, direction.y * kAbove, direction.z * kAbove};
+    query.direction = Physics::Vector3(-direction.x, -direction.y, -direction.z);
+    query.maxDistance = 200.0f;
+    Physics::RayCastResult hit{};
+    if (!PhysicsECS::PhysicsWorldService::Get().RayCast(query, hit) || !hit.HasHit())
+        return false;
+    outRadius = std::sqrt(hit.hitPoint.X * hit.hitPoint.X + hit.hitPoint.Y * hit.hitPoint.Y +
+                          hit.hitPoint.Z * hit.hitPoint.Z);
+    return true;
+}
+
+// A planet with the pole camera and one ground streaming source of `radius` meters on its +X side, its
+// page bodies built, `level0Texel` meters between its level-0 samples. Returns how many pages get a body.
+std::size_t ProvisionAPlanetWithASourceOnItsSide(GameEngine::ECS::World& world, GameEngine::float32 radius,
+                                                 GameEngine::float32 level0Texel = 2.0f)
+{
+    using namespace GameEngine;
+    StreamedColliderPlanet planet(world, 10.0f, {}, level0Texel);
+    Components::WorldTransform onTheSide{};
+    onTheSide.Position.X = StreamedColliderPlanet::kRadius + 10.0;
+    const ECS::EntityHandle source = world.CreateEntity();
+    world.AddComponentImmediate(source, onTheSide);
+    world.AddComponentImmediate(source, Components::GroundStreamingSource{radius});
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    EXPECT_TRUE(planet.ProvisionUntil(world, terrainPhysics, kPoleCamera));
+    BuildBodies(world);
+    return planet.BodyPageCount();
+}
+} // namespace
+
+// A ground streaming source far from the camera on a planet gets its page bodies: a ray down at the source
+// meets the drawn surface.
+TEST(Physics, AGroundStreamingSourceOnAPlanetHasGroundUnderItFarFromTheCamera)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    ProvisionAPlanetWithASourceOnItsSide(world, 0.0f);
+    float64 ground = 0.0;
+    ASSERT_TRUE(PlanetGroundAlong({1.0f, 0.0f, 0.0f}, ground)) << "no planet body under the source";
+    EXPECT_NEAR(ground, StreamedColliderPlanet::kRadius + 10.0, 0.05) << "the body under the source is not the drawn surface";
+}
+
+// On a planet, a source's Radius reaches along the surface: 230 m from the source, past the 128 m that one
+// window of 256 m pages is sure to reach, a source with a radius of 250 m has ground, and it keeps more
+// pages than one with no radius.
+TEST(Physics, AGroundStreamingSourceRadiusReachesAlongAPlanetsSurface)
+{
+    using namespace GameEngine;
+    std::size_t onePlace = 0;
+    {
+        ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+        ScopedTerrainService terrainService;
+        ECS::World world;
+        onePlace = ProvisionAPlanetWithASourceOnItsSide(world, 0.0f);
+    }
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    const std::size_t wide = ProvisionAPlanetWithASourceOnItsSide(world, 250.0f);
+    EXPECT_GT(wide, onePlace) << "the radius kept no more pages";
+    const float64 angle = 230.0 / (StreamedColliderPlanet::kRadius + 10.0);
+    const Mathematics::Vector3 along{static_cast<float32>(std::cos(angle)), 0.0f, static_cast<float32>(std::sin(angle))};
+    float64 ground = 0.0;
+    ASSERT_TRUE(PlanetGroundAlong(along, ground)) << "no planet body 230 m from the source";
+    EXPECT_NEAR(ground, StreamedColliderPlanet::kRadius + 10.0, 0.05);
+}
+
+// On a planet of 64 m pages (0.5 m between samples), a radius of 256 m needs more pages than the sources'
+// share: the source keeps the ground at its place, has none 200 m away, past its own window, and the log
+// says once that its radius was cut.
+TEST(Physics, APlanetSourceWhoseRadiusDoesNotFitTheShareKeepsTheGroundAroundItsPlace)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines);
+        ProvisionAPlanetWithASourceOnItsSide(world, 256.0f, 0.5f);
+        Logger::Log::Flush();
+    }
+    float64 ground = 0.0;
+    ASSERT_TRUE(PlanetGroundAlong({1.0f, 0.0f, 0.0f}, ground)) << "the source with a cut radius has no ground at its place";
+    EXPECT_NEAR(ground, StreamedColliderPlanet::kRadius + 10.0, 0.05);
+    const float64 angle = 200.0 / (StreamedColliderPlanet::kRadius + 10.0);
+    const Mathematics::Vector3 along{static_cast<float32>(std::cos(angle)), 0.0f, static_cast<float32>(std::sin(angle))};
+    EXPECT_FALSE(PlanetGroundAlong(along, ground)) << "the source with a cut radius keeps pages past its own window";
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "1 of its ground streaming sources have a Radius that needs more of"), 1u)
+        << "the cut radius is not said once";
 }
 
 // A stream restart (a new relief) keeps a body under a probe at every frame: the old body stays until
@@ -4607,6 +6970,335 @@ TEST(Physics, APlanetStreamRestartKeepsABodyUnderAProbeAtEveryFrame)
     BuildBodies(world);
     planet.Frame(world, terrainPhysics, kPoleCamera);
     EXPECT_EQ(StreamedColliderPlanet::CountBodies(world, 1), 0) << "a body of the old stream outlived its hand-over";
+}
+
+namespace
+{
+// The calls of profiler scope `name` in the last whole frame.
+GameEngine::uint32 ScopeCalls(std::string_view name)
+{
+    std::vector<std::pair<std::string_view, GameEngine::Profiling::CpuProfiler::Sample>> samples;
+    GameEngine::Profiling::CpuProfiler::Get().CopyFrameSamples(samples);
+    for (const auto& [scope, sample] : samples)
+        if (scope == name)
+            return sample.count;
+    return 0;
+}
+
+// A planet page body as one physics update left it: its backend body and the version of its slot.
+struct PlanetBodyState
+{
+    GameEngine::ECS::EntityHandle Entity;
+    GameEngine::uint32 Face = 0;
+    GameEngine::Physics::BodyHandle Body;
+    GameEngine::uint64 SlotVersion = 0;
+    GameEngine::uint64 BuiltVersion = 0;
+};
+
+std::vector<PlanetBodyState> PlanetBodyStates(GameEngine::ECS::World& world)
+{
+    using namespace GameEngine;
+    std::vector<PlanetBodyState> states;
+    world.Query<ECS::Read<TerrainPlanetPageCollider>, ECS::Read<Components::PhysicsBody>,
+                ECS::Read<Components::HeightFieldColliderShape>>()
+        .Each([&states](ECS::EntityHandle entity, const TerrainPlanetPageCollider& tag,
+                        const Components::PhysicsBody& body, const Components::HeightFieldColliderShape& shape) {
+            const PhysicsECS::HeightFieldData data =
+                PhysicsECS::GetHeightFieldDataProvider()(shape.dataHandle, shape.dataGeneration, shape.lastBuiltVersion);
+            states.push_back({entity, tag.Face, body.body, data.version, shape.lastBuiltVersion});
+        });
+    return states;
+}
+
+// A point 10.5 m over the +X face center of a planet at the origin.
+const GameEngine::Mathematics::Vector3 kPlanetSidePoint{2010.5f, 0.0f, 0.0f};
+
+// Adds a dynamic body at `at` over a planet. The body windows follow the camera's in window order, the
+// nearest to the camera first.
+void AddPlanetProbe(GameEngine::ECS::World& world, const GameEngine::Mathematics::Vector3& at)
+{
+    using namespace GameEngine;
+    const ECS::EntityHandle probe = world.CreateEntity();
+    Components::PhysicsBody probeBody{};
+    probeBody.motionType = Physics::MotionType::Dynamic;
+    world.AddComponentImmediate<Components::PhysicsBody>(probe, probeBody);
+    Components::WorldTransform transform{};
+    transform.Position = Mathematics::WorldPosition::FromVector3(at);
+    world.AddComponentImmediate<Components::WorldTransform>(probe, transform);
+}
+
+// The level-0 face point under the +Y pole of `planet`, on face 2.
+GameEngine::PageStreaming::PageFacePoint PlanetPolePoint(const StreamedColliderPlanet& planet)
+{
+    return GameEngine::PageStreaming::EqualAngleFacePointOf(GameEngine::Mathematics::Vector3F64{0.0, 1.0, 0.0},
+                                                            planet.Request.Shape.FaceSamples);
+}
+
+// Gives the request of `planet` the planet layers of the terrain service and their change record, as the
+// extraction does.
+void RequestPlanetLayers(StreamedColliderPlanet& planet)
+{
+    const PagedTE::TerrainService::PlanetPageOverlay* overlay =
+        PagedTE::TerrainService::Get().FindPlanetPageOverlay(planet.Request.Planet);
+    ASSERT_NE(overlay, nullptr);
+    planet.Request.Overlay = overlay->Layer;
+    planet.Request.Modifiers = overlay->Modifiers;
+    planet.Request.OverlayVersion = overlay->Version;
+    planet.Request.OverlayChanged = overlay->Changed;
+    planet.Request.OverlayChangedSince = overlay->ChangedSince;
+}
+} // namespace
+
+// One small dig on a planet whose window has the pole camera's pages and a dynamic body's pages on the
+// +X face: only the body whose samples the dig changes takes a new version, and that body is updated in
+// place. No other body refills and no body is rebuilt in full (#7664).
+TEST(Physics, OneSmallDigOnAPlanetUpdatesOnlyTheBodyUnderItInPlace)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    StreamedColliderPlanet planet(world, 10.0f);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    PhysicsECS::PhysicsInitSystem init;
+    AddPlanetProbe(world, kPlanetSidePoint);
+    ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, kPoleCamera));
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+    const std::vector<PlanetBodyState> before = PlanetBodyStates(world);
+    ASSERT_GE(before.size(), 6u) << "the window holds too few bodies to tell one refill from all";
+
+    // A 4 x 4 sample dig of 0.5 m at the center of the page under the +Y pole (face 2).
+    const uint32 faceSamples = planet.Request.Shape.FaceSamples;
+    const PageStreaming::PageFacePoint pole = PlanetPolePoint(planet);
+    ASSERT_EQ(pole.Face, 2u);
+    constexpr uint32 kOwned = PageStreaming::kPageOwnedSamples;
+    const uint32 centerX = static_cast<uint32>(pole.X) / kOwned * kOwned + kOwned / 2u;
+    const uint32 centerZ = static_cast<uint32>(pole.Z) / kOwned * kOwned + kOwned / 2u;
+    const PageStreaming::PageSampleRect dig{centerX - 2u, centerZ - 2u, centerX + 1u, centerZ + 1u};
+    PagedTE::TerrainService& service = PagedTE::TerrainService::Get();
+    service.WritePlanetPageLayer(planet.Request.Planet, PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples),
+                                 2u, dig, std::vector<float32>(static_cast<size_t>(dig.Width()) * dig.Height(), -0.5f));
+    ASSERT_NO_FATAL_FAILURE(RequestPlanetLayers(planet));
+
+    // Frames for every refill the window could start, a few each frame, to land. With no job pool a fill
+    // runs in the frame that starts it.
+    Profiling::CpuProfiler& profiler = Profiling::CpuProfiler::Get();
+    const bool wasEnabled = profiler.IsEnabled();
+    profiler.SetEnabled(true);
+    profiler.BeginFrame();
+    constexpr int kFramesForEveryRefill = 16;
+    uint32 fills = 0;
+    for (int frame = 0; frame < kFramesForEveryRefill; ++frame)
+    {
+        planet.Frame(world, terrainPhysics, kPoleCamera);
+        profiler.BeginFrame();
+        fills += ScopeCalls("Terrain.PlanetBodyFill");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    profiler.SetEnabled(wasEnabled);
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+
+    int refilled = 0;
+    int rebuilt = 0;
+    int inPlace = 0;
+    for (const PlanetBodyState& after : PlanetBodyStates(world))
+    {
+        const auto old = std::ranges::find(before, after.Entity, &PlanetBodyState::Entity);
+        ASSERT_NE(old, before.end()) << "the window gained a body";
+        if (after.SlotVersion == old->SlotVersion)
+            continue;
+        ++refilled;
+        if (after.Body != old->Body)
+            ++rebuilt;
+        else if (after.BuiltVersion == after.SlotVersion)
+            ++inPlace;
+    }
+    EXPECT_EQ(refilled, 1) << "of " << before.size() << " bodies";
+    EXPECT_EQ(rebuilt, 0) << "of " << before.size() << " bodies";
+    EXPECT_EQ(inPlace, 1) << "of " << before.size() << " bodies";
+#if GE_ENABLE_CPU_PROFILING
+    // A fill reads the pages around its own: only bodies on the dig's face can read the dug page.
+    const auto poleBodies = std::ranges::count(before, 2u, &PlanetBodyState::Face);
+    ASSERT_LT(poleBodies, static_cast<std::ptrdiff_t>(before.size())) << "the dynamic body's window is not on +X";
+    EXPECT_GE(fills, 1u);
+    EXPECT_LE(fills, static_cast<uint32>(poleBodies)) << "a body the dig does not reach was filled again";
+#endif
+}
+
+// A dig that reaches more bodies than one frame starts fills for (the bodies of two windows on face 2): the
+// fill cap skips the bodies past it and the frame goes on, so after that frame every +X body holds the new
+// layer version (the dig does not reach the +X bodies, and their window comes last).
+TEST(Physics, ADigPastTheFillCapOfAFrameMovesEveryUnreachedBodyToTheNewVersion)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    StreamedColliderPlanet planet(world, 10.0f);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    AddPlanetProbe(world, Mathematics::Vector3(0.35f, 1.0f, 0.0f).Normalize() * 2010.5f);
+    AddPlanetProbe(world, kPlanetSidePoint);
+    ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, kPoleCamera));
+    const std::vector<TerrainPlanetPageCollider> before = StreamedColliderPlanet::Bodies(world);
+    const auto face2Bodies = std::ranges::count(before, 2u, &TerrainPlanetPageCollider::Face);
+    ASSERT_GT(face2Bodies, 0);
+    ASSERT_LT(face2Bodies, static_cast<std::ptrdiff_t>(before.size())) << "no window is on +X";
+
+    // A dig of 0.5 m over 1280 x 1280 samples of face 2 around the pole: it reaches every body of face 2
+    // and stays clear of the face's sides.
+    const uint32 faceSamples = planet.Request.Shape.FaceSamples;
+    const PageStreaming::PageFacePoint pole = PlanetPolePoint(planet);
+    ASSERT_EQ(pole.Face, 2u);
+    constexpr uint32 kHalf = 5u * PageStreaming::kPageOwnedSamples;
+    const uint32 x = static_cast<uint32>(pole.X);
+    const uint32 z = static_cast<uint32>(pole.Z);
+    ASSERT_GT(std::min(x, z), kHalf + PageStreaming::kPageApronSamples);
+    ASSERT_LT(std::max(x, z) + kHalf + PageStreaming::kPageApronSamples, faceSamples);
+    const PageStreaming::PageSampleRect dig{x - kHalf, z - kHalf, x + kHalf - 1u, z + kHalf - 1u};
+    PagedTE::TerrainService::Get().WritePlanetPageLayer(
+        planet.Request.Planet, PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples), 2u, dig,
+        std::vector<float32>(static_cast<size_t>(dig.Width()) * dig.Height(), -0.5f));
+    ASSERT_NO_FATAL_FAILURE(RequestPlanetLayers(planet));
+
+    Profiling::CpuProfiler& profiler = Profiling::CpuProfiler::Get();
+    const bool wasEnabled = profiler.IsEnabled();
+    profiler.SetEnabled(true);
+    profiler.BeginFrame();
+    planet.Frame(world, terrainPhysics, kPoleCamera);
+    profiler.BeginFrame();
+    const uint32 fills = ScopeCalls("Terrain.PlanetBodyFill");
+    profiler.SetEnabled(wasEnabled);
+
+    PagedTE::PlanetCpuView view;
+    ASSERT_TRUE(PagedTE::TerrainService::Get().GetTerrainPages().FindPlanetCpuView(planet.Request.Planet, view));
+    ASSERT_EQ(view.LayerVersion, planet.Request.OverlayVersion);
+    // A started fill lands in a later frame: after this frame, each body that the dig reaches has a version
+    // other than the view's.
+    std::ptrdiff_t oldFace2Bodies = 0;
+    for (const TerrainPlanetPageCollider& tag : StreamedColliderPlanet::Bodies(world))
+    {
+        if (tag.Face == 2u)
+            oldFace2Bodies += tag.LayerVersion != view.LayerVersion ? 1 : 0;
+        else
+            EXPECT_EQ(tag.LayerVersion, view.LayerVersion)
+                << "body (" << tag.Face << ", " << tag.PageX << ", " << tag.PageZ << ") was left on the old version";
+    }
+#if GE_ENABLE_CPU_PROFILING
+    EXPECT_LT(static_cast<std::ptrdiff_t>(fills), oldFace2Bodies) << "the frame filled every reached body: no cap";
+#else
+    static_cast<void>(fills);
+#endif
+}
+
+// A body that lands in the frame of a dig, while the add of its tag is still deferred, starts its refill in
+// that frame: one frame later every body holds the dig's layer version.
+TEST(Physics, ABodyThatLandsInTheFrameOfADigStartsItsRefillInThatFrame)
+{
+#if GE_ENABLE_CPU_PROFILING
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    StreamedColliderPlanet planet(world, 10.0f);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    Profiling::CpuProfiler& profiler = Profiling::CpuProfiler::Get();
+    const bool wasEnabled = profiler.IsEnabled();
+    profiler.SetEnabled(true);
+    // Frames until the first fills (the pole window's) start. With no job pool they land in the next frame.
+    uint32 fills = 0;
+    for (int frame = 0; frame < 2000 && fills == 0u; ++frame)
+    {
+        profiler.BeginFrame();
+        planet.Frame(world, terrainPhysics, kPoleCamera);
+        profiler.BeginFrame();
+        fills = ScopeCalls("Terrain.PlanetBodyFill");
+        if (fills == 0u)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    profiler.SetEnabled(wasEnabled);
+    ASSERT_GT(fills, 0u);
+    ASSERT_EQ(StreamedColliderPlanet::CountBodies(world), 0) << "a fill landed in the frame that started it";
+
+    // The 4 x 4 sample dig of OneSmallDigOnAPlanetUpdatesOnlyTheBodyUnderItInPlace, at the pole page.
+    const uint32 faceSamples = planet.Request.Shape.FaceSamples;
+    const PageStreaming::PageFacePoint pole = PlanetPolePoint(planet);
+    ASSERT_EQ(pole.Face, 2u);
+    constexpr uint32 kOwned = PageStreaming::kPageOwnedSamples;
+    const uint32 centerX = static_cast<uint32>(pole.X) / kOwned * kOwned + kOwned / 2u;
+    const uint32 centerZ = static_cast<uint32>(pole.Z) / kOwned * kOwned + kOwned / 2u;
+    const PageStreaming::PageSampleRect dig{centerX - 2u, centerZ - 2u, centerX + 1u, centerZ + 1u};
+    PagedTE::TerrainService::Get().WritePlanetPageLayer(
+        planet.Request.Planet, PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples), pole.Face, dig,
+        std::vector<float32>(static_cast<size_t>(dig.Width()) * dig.Height(), -0.5f));
+    ASSERT_NO_FATAL_FAILURE(RequestPlanetLayers(planet));
+    planet.Frame(world, terrainPhysics, kPoleCamera); // the fills land at layer version 0; the tags are deferred
+    planet.Frame(world, terrainPhysics, kPoleCamera); // the refills started in the landing frame land
+
+    PagedTE::PlanetCpuView view;
+    ASSERT_TRUE(PagedTE::TerrainService::Get().GetTerrainPages().FindPlanetCpuView(planet.Request.Planet, view));
+    ASSERT_EQ(view.LayerVersion, planet.Request.OverlayVersion);
+    const std::vector<TerrainPlanetPageCollider> bodies = StreamedColliderPlanet::Bodies(world);
+    ASSERT_FALSE(bodies.empty());
+    for (const TerrainPlanetPageCollider& tag : bodies)
+        EXPECT_EQ(tag.LayerVersion, view.LayerVersion)
+            << "body (" << tag.Face << ", " << tag.PageX << ", " << tag.PageZ << ") refilled one frame late";
+#else
+    GTEST_SKIP() << "needs GE_ENABLE_CPU_PROFILING to find the frame that starts the first fills";
+#endif
+}
+
+// A sculpt that loads while the planet's page bodies stand on the ground without it, as a scene open or a
+// new asset reference loads it: the body under the sculpt takes its heights.
+TEST(Physics, APlanetSculptThatLoadsUnderStandingBodiesReachesTheBodyUnderIt)
+{
+    using namespace GameEngine;
+    ScopedEngineCore engine;
+    ASSERT_TRUE(engine.Initialized);
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    StreamedColliderPlanet planet(world, 10.0f);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    PhysicsECS::PhysicsInitSystem init;
+    ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, kPoleCamera));
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+    for (const TerrainPlanetPageCollider& tag : StreamedColliderPlanet::Bodies(world))
+        ASSERT_EQ(tag.LayerVersion, 0u) << "a body holds a layer before the load";
+
+    // A sculpt file with a 7 x 7 sample dig of 0.5 m around the pole.
+    const uint32 faceSamples = planet.Request.Shape.FaceSamples;
+    const PageStreaming::PageFacePoint pole = PlanetPolePoint(planet);
+    const uint32 x = static_cast<uint32>(pole.X);
+    const uint32 z = static_cast<uint32>(pole.Z);
+    const PageStreaming::PageSampleRect dig{x - 3u, z - 3u, x + 3u, z + 3u};
+    PageStreaming::HeightPageLayer sculpt(PageStreaming::kPageStoreMaxFaces,
+                                          PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples));
+    sculpt.WriteLevel0(pole.Face, dig, std::vector<float32>(static_cast<size_t>(dig.Width()) * dig.Height(), -0.5f));
+    const std::filesystem::path file = engine.Workspace.Path() / "Assets" / "PlanetSculpt.gepage";
+    ASSERT_EQ(PageStreaming::SaveHeightLayer(sculpt, file), "");
+    const auto registered = EngineCore::GetInstance().GetAssetManager().GetRegistry().RegisterAssetByPath(file);
+    ASSERT_TRUE(registered.IsOk());
+    PagedTE::TerrainService::Get().EnsurePlanetHeightLayerLoaded(planet.Request.Planet, "Pole planet", faceSamples,
+                                                                 planet.Level0Texel, registered.Value());
+    ASSERT_NO_FATAL_FAILURE(RequestPlanetLayers(planet));
+    ASSERT_NE(planet.Request.Overlay, nullptr) << "the sculpt did not load";
+
+    constexpr int kFramesForEveryRefill = 16;
+    for (int frame = 0; frame < kFramesForEveryRefill; ++frame)
+    {
+        planet.Frame(world, terrainPhysics, kPoleCamera);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    init.Update(world, 1.0f / 60.0f);
+    world.ProcessCommands();
+
+    float32 y = 0.0f;
+    ASSERT_TRUE(GroundUnder(0.0f, 0.0f, y)) << "no planet body under the pole";
+    EXPECT_NEAR(y, StreamedColliderPlanet::kRadius + 10.0 - 0.5, 0.02)
+        << "the body under the sculpt stands on the ground without it";
 }
 
 // A body asleep on the old surface wakes when the hand-over tears the old body down, and comes to rest
@@ -4660,7 +7352,7 @@ namespace
 {
 // A hand-over raises the surface under a body asleep on the pole of a planet centered on `center`, by
 // more than half the body's height. The body must end on top of the new surface.
-void ExpectARaisingHandOverLeavesTheBodyOnTop(const GameEngine::Mathematics::Vector3& center)
+void ExpectARaisingHandOverLeavesTheBodyOnTop(const GameEngine::Mathematics::WorldPosition& center)
 {
     using namespace GameEngine;
     using namespace GameEngine::Physics;
@@ -4684,8 +7376,7 @@ void ExpectARaisingHandOverLeavesTheBodyOnTop(const GameEngine::Mathematics::Vec
     boxSettings.motionType = MotionType::Dynamic;
     boxSettings.layer = Layers::Dynamic;
     boxSettings.mass = 1.0f;
-    const WorldPosition planetCenter = WorldPosition::FromVector3(center);
-    boxSettings.position = planetCenter + Vector3(0.0f, kOldSurface + kHalfExtent, 0.0f);
+    boxSettings.position = center + Vector3(0.0f, kOldSurface + kHalfExtent, 0.0f);
     boxSettings.startAwake = false;
     const BodyHandle box = pw.CreateBody(boxSettings);
     ASSERT_TRUE(box.IsValid());
@@ -4702,7 +7393,7 @@ void ExpectARaisingHandOverLeavesTheBodyOnTop(const GameEngine::Mathematics::Vec
     ASSERT_EQ(StreamedColliderPlanet::CountBodies(world, 1), 0) << "the old stream's bodies were never handed over";
     for (int step = 0; step < 120; ++step)
         pw.Step(kDt, 1);
-    EXPECT_NEAR(pw.GetBodyTransform(box).position.Y - planetCenter.Y, kNewSurface + kHalfExtent, 0.02)
+    EXPECT_NEAR(pw.GetBodyTransform(box).position.Y - center.Y, kNewSurface + kHalfExtent, 0.02)
         << "the body did not end on top of the raised surface after the hand-over";
 }
 } // namespace
@@ -4738,7 +7429,7 @@ PoleFaceSeams FindPoleFaceSeams(const StreamedColliderPlanet& planet)
     using namespace GameEngine;
     const uint32 faceSamples = planet.Request.Shape.FaceSamples;
     const PageStreaming::PageFacePoint pole =
-        PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3(0.0f, 1.0f, 0.0f), faceSamples);
+        PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(0.0, 1.0, 0.0), faceSamples);
     const PagedTE::PlanetChartLayout layout =
         PagedTE::ComputePlanetChartLayout(StreamedColliderPlanet::kRadius, faceSamples);
     const uint32 chartSamples = (1u << layout.Shift) * PageStreaming::kPageOwnedSamples;
@@ -4764,15 +7455,81 @@ GameEngine::Mathematics::Vector3 PlanetSamplePoint(const StreamedColliderPlanet&
 // The level-0 sample coordinate along the face's X axis of the direction of `point`.
 GameEngine::float64 FaceXOf(const StreamedColliderPlanet& planet, const GameEngine::Mathematics::Vector3& point)
 {
-    return GameEngine::PageStreaming::EqualAngleFacePointOf(point.Normalize(), planet.Request.Shape.FaceSamples).X;
+    return GameEngine::PageStreaming::EqualAngleFacePointOf(GameEngine::Mathematics::Vector3F64(point.Normalize()),
+                                                            planet.Request.Shape.FaceSamples)
+        .X;
 }
 
 // The offset of the body position `position` from the planet's center.
 GameEngine::Mathematics::Vector3 FromPlanetCenter(const StreamedColliderPlanet& planet,
                                                   const GameEngine::Mathematics::WorldPosition& position)
 {
-    return position - GameEngine::Mathematics::WorldPosition::FromVector3(planet.Request.Center);
+    return position - planet.Request.Center;
 }
+
+constexpr std::size_t kSeamBandCount = 5;
+
+// Minimum signed contact height error against the sampled surface in one band of the rolling path.
+struct SeamContactBand
+{
+    GameEngine::uint32 ContactCount = 0;
+    GameEngine::float64 MinHeightErrorMeters = 0.0;
+
+    void Record(GameEngine::float64 heightErrorMeters)
+    {
+        if (ContactCount == 0u || heightErrorMeters < MinHeightErrorMeters)
+            MinHeightErrorMeters = heightErrorMeters;
+        ++ContactCount;
+    }
+};
+
+// Maps a face-X coordinate into before/after page seam, before/after chart seam, or elsewhere.
+std::size_t SeamContactBandIndex(GameEngine::float64 faceX, const PoleFaceSeams& seams, GameEngine::float64 reachSamples)
+{
+    const GameEngine::float64 pageSeam = static_cast<GameEngine::float64>(seams.PageSeam);
+    const GameEngine::float64 chartSeam = static_cast<GameEngine::float64>(seams.ChartSeam);
+    if (faceX >= pageSeam - reachSamples && faceX < pageSeam)
+        return 0;
+    if (faceX >= pageSeam && faceX <= pageSeam + reachSamples)
+        return 1;
+    if (faceX >= chartSeam - reachSamples && faceX < chartSeam)
+        return 2;
+    if (faceX >= chartSeam && faceX <= chartSeam + reachSamples)
+        return 3;
+    return 4;
+}
+
+// Collects rolling-sphere contact heights relative to the sampled planet surface across all five bands.
+struct SeamContactRecorder
+{
+    const StreamedColliderPlanet& Planet;
+    const PoleFaceSeams& Seams;
+    GameEngine::Physics::BodyHandle Sphere{};
+    GameEngine::float64 SeamReachSamples = 0.0;
+    const PagedTE::SurfaceHeightQuery* SurfaceQuery = nullptr;
+    std::array<SeamContactBand, kSeamBandCount> Bands{};
+    GameEngine::uint32 UnsampledContacts = 0;
+
+    void OnContact(const GameEngine::Physics::ContactEvent& event)
+    {
+        using namespace GameEngine;
+        if (event.bodyA != Sphere && event.bodyB != Sphere)
+            return;
+        if (event.state == Physics::ContactState::End || SurfaceQuery == nullptr)
+            return;
+        const float64 contactRadius = event.point.ExactOffsetFrom(Planet.Request.Center).Length();
+        const Mathematics::Vector3 offsetFromCenter = FromPlanetCenter(Planet, event.point);
+        PagedTE::SurfaceHeightSample surfaceSample{};
+        if (!SurfaceQuery->SampleHeight(event.point, PagedTE::SurfaceHeightPolicy::RequireFinest, surfaceSample))
+        {
+            ++UnsampledContacts;
+            return;
+        }
+        const float64 surfaceRadius = StreamedColliderPlanet::kRadius + static_cast<float64>(surfaceSample.Height);
+        const std::size_t band = SeamContactBandIndex(FaceXOf(Planet, offsetFromCenter), Seams, SeamReachSamples);
+        Bands[band].Record(contactRadius - surfaceRadius);
+    }
+};
 } // namespace
 
 // A capsule walks across a chart seam near the +Y pole: the two pages' bodies stand in different chart
@@ -4842,99 +7599,89 @@ TEST(Physics, ACapsuleWalksAcrossAChartSeamNearThePoleWithoutAStep)
         << "the capsule did not cross the chart seam";
 }
 
-// A sphere rolls across a page seam and a chart seam near the +Y pole: near each seam its step is no
-// worse than elsewhere. The chart seam is the worst point on the step and the radius, so this finds
-// only a seam step above the path's own 0.023 m bounce; #6342 fixes the bounce and restores both bounds.
-TEST(Physics, ASphereRollsAcrossAPageSeamAndAChartSeamWithoutAHop)
+// A sphere rolling across a page seam and a chart seam near the +Y pole touches the sampled surface
+// within 1.5 mm in each 8-sample band (0.45 mm solver baseline, 0.36 mm bounce-phase spread,
+// >= 2.5 mm on a 3 mm page offset); narrow seam ridges and hops wait on ContactEvent::impulse and #6342.
+TEST(Physics, ASphereRollingAcrossAPageSeamAndAChartSeamTouchesTheSampledSurface)
 {
     using namespace GameEngine;
     using namespace GameEngine::Physics;
     constexpr float32 kDt = 1.0f / 60.0f;
-    constexpr float32 kSurface = 2010.0f;
-    constexpr float32 kBallRadius = 0.5f;
-    constexpr float64 kSeamReach = 8.0;
-    // A float32 coordinate near 2010 m rounds to steps of 1/8192 m. A second difference of three
-    // rounded points moves by up to two steps on each axis, so four steps cover its length.
-    constexpr float32 kTraceQuantum = 4.0f / 8192.0f;
-    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    constexpr float32 kSurfaceMeters = 2010.0f;
+    constexpr float32 kBallRadiusMeters = 0.5f;
+    constexpr float32 kCameraAltitudeMeters = 5.0f;
+    constexpr float32 kRollSpeedMetersPerSecond = 6.0f;
+    constexpr uint32 kApproachSamples = 16u;
+    constexpr uint32 kSeamReachSamples = 8u;
+    constexpr int kMaxRollFrames = 3600;
+    constexpr float64 kMaxContactHeightErrorMeters = 0.0015;
+    ScopedPhysicsWorldService physicsService(SmallDeterministicSettings());
     ScopedTerrainService terrainService;
     ECS::World world;
-    StreamedColliderPlanet planet(world, kSurface - 2000.0f, {}, kTwoPageChartTexel);
+    StreamedColliderPlanet planet(
+        world, static_cast<float32>(kSurfaceMeters - StreamedColliderPlanet::kRadius), {}, kTwoPageChartTexel);
     const PoleFaceSeams seams = FindPoleFaceSeams(planet);
-    const Mathematics::Vector3 start = PlanetSamplePoint(planet, seams.Face, seams.PageSeam - 16u, seams.PoleZ, kSurface);
+    const Mathematics::Vector3 start =
+        PlanetSamplePoint(planet, seams.Face, seams.PageSeam - kApproachSamples, seams.PoleZ, kSurfaceMeters);
     const Mathematics::Vector3 target =
-        PlanetSamplePoint(planet, seams.Face, seams.ChartSeam + 16u, seams.PoleZ, kSurface);
+        PlanetSamplePoint(planet, seams.Face, seams.ChartSeam + kApproachSamples, seams.PoleZ, kSurfaceMeters);
     PagedTE::TerrainPhysicsSystem terrainPhysics;
-    ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, start.Normalize() * (kSurface + 5.0f)));
+    ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, start.Normalize() * (kSurfaceMeters + kCameraAltitudeMeters)));
     BuildBodies(world);
 
-    PhysicsWorld& pw = PhysicsECS::PhysicsWorldService::Get();
+    PhysicsWorld& physicsWorld = PhysicsECS::PhysicsWorldService::Get();
     BodySettings ball{};
-    ball.shape = pw.CreateShape(SphereShapeDef{kBallRadius});
+    ball.shape = physicsWorld.CreateShape(SphereShapeDef{kBallRadiusMeters});
     ball.motionType = MotionType::Dynamic;
     ball.layer = Layers::Dynamic;
-    ball.position = WorldPosition::FromVector3(start.Normalize() * (kSurface + kBallRadius));
+    ball.position = WorldPosition::FromVector3(start.Normalize() * (kSurfaceMeters + kBallRadiusMeters));
     ball.allowSleep = false;
     const Mathematics::Vector3 toTarget = target - start;
     const float32 across = std::sqrt(toTarget.x * toTarget.x + toTarget.z * toTarget.z);
-    ball.linearVelocity = Vector3(6.0f * toTarget.x / across, 0.0f, 6.0f * toTarget.z / across);
-    const BodyHandle body = pw.CreateBody(ball);
+    ball.linearVelocity =
+        Vector3(kRollSpeedMetersPerSecond * toTarget.x / across, 0.0f, kRollSpeedMetersPerSecond * toTarget.z / across);
+    const BodyHandle body = physicsWorld.CreateBody(ball);
     ASSERT_TRUE(body.IsValid());
 
-    std::vector<Mathematics::Vector3> trace;
-    for (int frame = 0; frame < 3600 && FaceXOf(planet, FromPlanetCenter(planet, pw.GetBodyTransform(body).position)) <
-                                            static_cast<float64>(seams.ChartSeam + 8u);
+    SeamContactRecorder recorder{planet, seams, body, static_cast<float64>(kSeamReachSamples)};
+    const PhysicsWorld::ListenerId listenerId = physicsWorld.AddContactListener(
+        [&recorder](const ContactEvent& event) { recorder.OnContact(event); });
+    const WorldPosition planetCenter = planet.Request.Center;
+    const float64 endFaceX = static_cast<float64>(seams.ChartSeam + kSeamReachSamples);
+
+    for (int frame = 0;
+         frame < kMaxRollFrames &&
+         FaceXOf(planet, FromPlanetCenter(planet, physicsWorld.GetBodyTransform(body).position)) < endFaceX;
          ++frame)
     {
-        const Mathematics::Vector3 position = FromPlanetCenter(planet, pw.GetBodyTransform(body).position);
-        planet.Frame(world, terrainPhysics, position.Normalize() * (kSurface + 5.0f));
+        const Mathematics::Vector3 position = FromPlanetCenter(planet, physicsWorld.GetBodyTransform(body).position);
+        planet.Frame(world, terrainPhysics, position.Normalize() * (kSurfaceMeters + kCameraAltitudeMeters));
         BuildBodies(world);
-        pw.Step(kDt, 1);
-        trace.push_back(FromPlanetCenter(planet, pw.GetBodyTransform(body).position));
+        const PagedTE::SurfaceHeightQuery surfaceQuery =
+            PagedTE::ResolveSurfaceHeightQuery(world, planet.Request.Center + position);
+        recorder.SurfaceQuery = &surfaceQuery;
+        physicsWorld.Step(kDt, 1);
+        recorder.SurfaceQuery = nullptr;
+        const float64 radialDistance = physicsWorld.GetBodyTransform(body).position.ExactOffsetFrom(planetCenter).Length();
+        EXPECT_GT(radialDistance, static_cast<float64>(kSurfaceMeters))
+            << "the sphere fell through the surface at frame " << frame;
     }
-    ASSERT_GE(FaceXOf(planet, FromPlanetCenter(planet, pw.GetBodyTransform(body).position)),
-              static_cast<float64>(seams.ChartSeam + 8u))
+    physicsWorld.RemoveContactListener(listenerId);
+
+    ASSERT_GE(FaceXOf(planet, FromPlanetCenter(planet, physicsWorld.GetBodyTransform(body).position)), endFaceX)
         << "the sphere did not roll across both seams";
+    ASSERT_EQ(recorder.UnsampledContacts, 0u) << "one or more sphere contacts missed a finest surface page";
 
-    // Index 0 is within kSeamReach of the page seam, 1 of the chart seam, 2 is the rest of the path.
-    std::array<float32, 3> worstSecond{};
-    for (std::size_t index = 0; index < trace.size(); ++index)
+    constexpr std::array<const char*, kSeamBandCount> kBandLabels = {
+        "before page seam", "after page seam", "before chart seam", "after chart seam", "elsewhere"};
+    for (std::size_t band = 0; band < recorder.Bands.size(); ++band)
     {
-        EXPECT_GT(trace[index].Length(), kSurface) << "the sphere fell through the surface at frame " << index;
-        const float64 faceX = FaceXOf(planet, trace[index]);
-        std::size_t region = 2;
-        if (std::abs(faceX - static_cast<float64>(seams.PageSeam)) <= kSeamReach)
-            region = 0;
-        else if (std::abs(faceX - static_cast<float64>(seams.ChartSeam)) <= kSeamReach)
-            region = 1;
-        if (index < 1 || index + 1 >= trace.size())
-            continue;
-        const Mathematics::Vector3 second = trace[index + 1] - trace[index] * 2.0f + trace[index - 1];
-        worstSecond[region] = std::max(worstSecond[region], second.Length());
-    }
-    ASSERT_GT(worstSecond[0], 0.0f) << "no trace sample lies within " << kSeamReach << " samples of the page seam";
-    ASSERT_GT(worstSecond[1], 0.0f) << "no trace sample lies within " << kSeamReach << " samples of the chart seam";
-    for (std::size_t seam = 0; seam < 2; ++seam)
-    {
-        EXPECT_LE(worstSecond[seam], worstSecond[2] + kTraceQuantum)
-            << "the sphere hops at the " << (seam == 0 ? "page" : "chart") << " seam: second difference "
-            << worstSecond[seam] << " m, elsewhere " << worstSecond[2] << " m";
+        ASSERT_GT(recorder.Bands[band].ContactCount, 0u) << "no contact recorded " << kBandLabels[band];
+        EXPECT_LE(std::abs(recorder.Bands[band].MinHeightErrorMeters), kMaxContactHeightErrorMeters)
+            << "contact height error " << kBandLabels[band] << ": " << recorder.Bands[band].MinHeightErrorMeters
+            << " m (bound " << kMaxContactHeightErrorMeters << " m)";
     }
 }
-
-namespace
-{
-// The calls of profiler scope `name` in the last whole frame.
-GameEngine::uint32 ScopeCalls(std::string_view name)
-{
-    std::vector<std::pair<std::string_view, GameEngine::Profiling::CpuProfiler::Sample>> samples;
-    GameEngine::Profiling::CpuProfiler::Get().CopyFrameSamples(samples);
-    for (const auto& [scope, sample] : samples)
-        if (scope == name)
-            return sample.count;
-    return 0;
-}
-} // namespace
 
 // A resting body over a settled stream asks for no window page: the CPU windows pass only hands the
 // residency its window again. A body or the camera moving one meter builds the window once.
@@ -5066,6 +7813,202 @@ PhysicsBody MakeLiveBody(GameEngine::Physics::PhysicsWorld& pw)
     body.body = pw.CreateBody(settings);
     body.initialized = true;
     return body;
+}
+
+// The World calls that a hook body may make. Each one takes no worldMutex and makes no reentry check.
+constexpr std::array<std::string_view, 1> kHookSafeWorldCalls = {
+    "GetWorldId", // Entity.h:405 returns m_WorldId.
+};
+
+// The functions that a hook body may pass the world to, each read to its end.
+constexpr std::array<std::string_view, 1> kHookSafeWorldCallees = {
+    "ResetNavigationSurfaceMap", // NavigationSurfaceRuntime.cpp:83 reads only world.GetWorldId() (:24).
+};
+
+bool IsIdentifierCharacter(char character)
+{
+    return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '_';
+}
+
+// `source` with each comment replaced by spaces, so that a brace or a word in a comment is not read as code.
+std::string StripComments(std::string_view source)
+{
+    std::string code(source);
+    for (std::size_t at = 0; at + 1 < code.size(); ++at)
+    {
+        if (code[at] == '/' && code[at + 1] == '/')
+        {
+            const std::size_t end = std::min(code.find('\n', at), code.size());
+            std::fill(code.begin() + at, code.begin() + end, ' ');
+            at = end;
+        }
+        else if (code[at] == '/' && code[at + 1] == '*')
+        {
+            const std::size_t close = code.find("*/", at + 2);
+            const std::size_t end = close == std::string::npos ? code.size() : close + 2;
+            std::fill(code.begin() + at, code.begin() + end, ' ');
+            at = end - 1;
+        }
+    }
+    return code;
+}
+
+// The index of the bracket that closes the one at `open`, or npos when nothing closes it.
+std::size_t FindClosingBracket(std::string_view code, std::size_t open, char opening, char closing)
+{
+    int depth = 0;
+    for (std::size_t at = open; at < code.size(); ++at)
+    {
+        if (code[at] == opening)
+            ++depth;
+        else if (code[at] == closing && --depth == 0)
+            return at;
+    }
+    return std::string_view::npos;
+}
+
+std::string_view ReadIdentifier(std::string_view code, std::size_t first)
+{
+    std::size_t last = first;
+    while (last < code.size() && IsIdentifierCharacter(code[last]))
+        ++last;
+    return code.substr(first, last - first);
+}
+
+// The functions that `code` registers as hooks: the `&Name` passed to each RegisterOnRemove or
+// RegisterOnSet. A registration that passes no `&Name` gives an empty name.
+std::vector<std::string> FindRegisteredHooks(std::string_view code)
+{
+    std::vector<std::string> hooks;
+    for (const std::string_view registrar : {std::string_view("RegisterOnRemove<"), std::string_view("RegisterOnSet<")})
+    {
+        for (std::size_t at = code.find(registrar); at != std::string_view::npos; at = code.find(registrar, at + 1))
+        {
+            const std::size_t open = code.find("(&", at);
+            const std::size_t statementEnd = code.find(';', at);
+            if (open == std::string_view::npos || open > statementEnd)
+                hooks.emplace_back();
+            else
+                hooks.emplace_back(ReadIdentifier(code, open + 2));
+        }
+    }
+    return hooks;
+}
+
+// The text between the braces of the definition of `name` in `code`, or nothing when `code` holds no definition.
+std::optional<std::string_view> FindFunctionBody(std::string_view code, std::string_view name)
+{
+    for (std::size_t at = code.find(name); at != std::string_view::npos; at = code.find(name, at + 1))
+    {
+        const std::size_t parameters = at + name.size();
+        if ((at > 0 && IsIdentifierCharacter(code[at - 1])) || parameters >= code.size() || code[parameters] != '(')
+            continue;
+        const std::size_t parametersEnd = FindClosingBracket(code, parameters, '(', ')');
+        if (parametersEnd == std::string_view::npos)
+            continue;
+        const std::size_t open = code.find_first_not_of(" \t\r\n", parametersEnd + 1);
+        if (open == std::string_view::npos || code[open] != '{')
+            continue;
+        const std::size_t close = FindClosingBracket(code, open, '{', '}');
+        if (close == std::string_view::npos)
+            return std::nullopt;
+        return code.substr(open + 1, close - open - 1);
+    }
+    return std::nullopt;
+}
+
+// The name of the function whose argument list holds `at`, or an empty view when `at` is in no call.
+std::string_view FindEnclosingCallee(std::string_view code, std::size_t at)
+{
+    int depth = 0;
+    for (std::size_t index = at; index-- > 0;)
+    {
+        const char character = code[index];
+        if (character == ')')
+            ++depth;
+        else if (character == '(' && depth > 0)
+            --depth;
+        else if (character == '(')
+        {
+            std::size_t nameEnd = index;
+            while (nameEnd > 0 && std::isspace(static_cast<unsigned char>(code[nameEnd - 1])) != 0)
+                --nameEnd;
+            std::size_t nameStart = nameEnd;
+            while (nameStart > 0 && IsIdentifierCharacter(code[nameStart - 1]))
+                --nameStart;
+            return code.substr(nameStart, nameEnd - nameStart);
+        }
+        else if (depth == 0 && (character == ';' || character == '{' || character == '}'))
+            return {};
+    }
+    return {};
+}
+
+// The first use of `world` in a hook body that is not on an allow list, or an empty string when there is none.
+std::string FindUnsafeWorldUse(std::string_view body)
+{
+    static constexpr std::string_view kWorld = "world";
+    for (std::size_t at = body.find(kWorld); at != std::string_view::npos; at = body.find(kWorld, at + 1))
+    {
+        const std::size_t after = at + kWorld.size();
+        if ((at > 0 && IsIdentifierCharacter(body[at - 1])) || (after < body.size() && IsIdentifierCharacter(body[after])))
+            continue;
+        const std::size_t member = body.substr(after, 1) == "." ? after + 1 : body.substr(after, 2) == "->" ? after + 2 : 0;
+        if (member != 0)
+        {
+            const std::string_view call = ReadIdentifier(body, member);
+            if (std::find(kHookSafeWorldCalls.begin(), kHookSafeWorldCalls.end(), call) == kHookSafeWorldCalls.end())
+                return "calls world." + std::string(call);
+            continue;
+        }
+        const std::string_view callee = FindEnclosingCallee(body, at);
+        if (callee.empty() ||
+            std::find(kHookSafeWorldCallees.begin(), kHookSafeWorldCallees.end(), callee) == kHookSafeWorldCallees.end())
+            return "passes the world to " + (callee.empty() ? std::string("an expression") : std::string(callee));
+    }
+    return {};
+}
+
+// What a scan of one hook source found: the hooks it registers, and the first use of the world that
+// one of their bodies may not make (empty when there is none).
+struct HookSourceScan
+{
+    std::vector<std::string> Hooks;
+    std::string Refusal;
+};
+
+HookSourceScan ScanHookSource(std::string_view source)
+{
+    const std::string code = StripComments(source);
+    HookSourceScan scan;
+    scan.Hooks = FindRegisteredHooks(code);
+    for (const std::string& hook : scan.Hooks)
+    {
+        const std::optional<std::string_view> body =
+            hook.empty() ? std::nullopt : FindFunctionBody(code, hook);
+        if (!body)
+        {
+            scan.Refusal = hook.empty() ? "a registration passes no &Function"
+                                        : hook + " has no definition in this file, so its body cannot be read";
+            return scan;
+        }
+        const std::string use = FindUnsafeWorldUse(*body);
+        if (!use.empty())
+        {
+            scan.Refusal = hook + " " + use;
+            return scan;
+        }
+    }
+    return scan;
+}
+
+// The refusal for a hook source that registers one hook, `Hook`, with `hookBody` as its body.
+std::string ScanFixtureHook(std::string_view hookBody)
+{
+    const std::string source = "void Hook(const ECS::World& world, ECS::EntityHandle entity, Foo& foo)\n{\n" +
+                               std::string(hookBody) +
+                               "\n}\nvoid Register(ECS::World& world)\n{\n    world.RegisterOnRemove<Foo>(&Hook);\n}\n";
+    return ScanHookSource(source).Refusal;
 }
 } // namespace
 
@@ -5225,9 +8168,21 @@ TEST(PhysicsWorldHooks, HooksNeverResolveASiblingComponent)
     }
     std::sort(hookSources.begin(), hookSources.end());
 
+    // The scan reads only the bodies of registered hooks, and refuses every use of the world that is
+    // not on an allow list. It cannot see a read through ECS::Entity or inside an unlisted callee.
+    EXPECT_EQ(ScanFixtureHook("foo.Value = 0;"), "");
+    EXPECT_EQ(ScanFixtureHook("(void)world.GetComponent<Bar>(entity);"), "Hook calls world.GetComponent");
+    EXPECT_EQ(ScanFixtureHook("(void)world.HasComponent<Bar>(entity);"), "Hook calls world.HasComponent");
+    EXPECT_EQ(ScanFixtureHook("(void)world.GetArchetypeCount();"), "Hook calls world.GetArchetypeCount");
+    EXPECT_EQ(ScanFixtureHook("(void)world.GetAliveEntitiesSnapshot();"), "Hook calls world.GetAliveEntitiesSnapshot");
+    EXPECT_EQ(ScanFixtureHook("world.Query<Bar>().Each(Visit);"), "Hook calls world.Query");
+    EXPECT_EQ(ScanFixtureHook("Release(world.GetWorldId(), entity);"), "");
+    EXPECT_EQ(ScanFixtureHook("ReleaseFromWorld(foo, world);"), "Hook passes the world to ReleaseFromWorld");
+    EXPECT_EQ(ScanFixtureHook("ResetNavigationSurfaceMap(world, foo);"), "");
+
     // A scan that matched nothing is a staging failure wearing a green tick. The
     // floor is what exists today; it only ever moves up.
-    ASSERT_GE(hookSources.size(), 3u)
+    ASSERT_GE(hookSources.size(), 5u)
         << "found " << hookSources.size()
         << " *WorldHooks.cpp under Engine/ and Apps/ — the scan is broken or the sources "
            "moved, so this test proved nothing";
@@ -5240,13 +8195,16 @@ TEST(PhysicsWorldHooks, HooksNeverResolveASiblingComponent)
         ss << in.rdbuf();
         const std::string src = ss.str();
 
-        EXPECT_EQ(src.find("GetComponent"), std::string::npos)
-            << path.filename().string()
-            << ": a removal hook runs under worldMutex held EXCLUSIVELY, and GetComponent "
-               "takes a shared lock on that same non-recursive mutex — resolving a sibling "
-               "component here self-deadlocks the editor on every scene close. Every hook "
-               "must be self-sufficient from its own component.";
-        EXPECT_EQ(src.find("world.Get"), std::string::npos) << path.filename().string();
+        const HookSourceScan scan = ScanHookSource(src);
+        EXPECT_FALSE(scan.Hooks.empty())
+            << path.filename().string() << ": the scan found no RegisterOnRemove or RegisterOnSet "
+               "of a &Function, so it proved nothing for this file";
+        EXPECT_TRUE(scan.Refusal.empty())
+            << path.filename().string() << ": " << scan.Refusal
+            << " — a removal hook runs under worldMutex held EXCLUSIVELY, and a World call that "
+               "locks that same non-recursive mutex self-deadlocks the editor on every scene close "
+               "(one that checks reentry throws). A call joins kHookSafeWorldCalls or "
+               "kHookSafeWorldCallees only when it is read to take no worldMutex and make no reentry check.";
     }
 }
 
@@ -5318,4 +8276,108 @@ TEST(Physics, ProceduralMeshColliderBuildsAndRebuildsWithoutARenderer)
     EXPECT_NEAR(MeshSurfaceHeightAt(-0.5f, -0.9f), 0.725f, 1e-3f);
     world.DestroyEntityImmediate(entity);
     GameEngine::PhysicsECS::ProceduralMeshColliders::Release(replacement);
+}
+
+namespace
+{
+
+// A side x side .r16 ramp with no import settings in the workspace's assets, registered: its GUID, or a
+// null GUID when the registry refuses it.
+GameEngine::GUID RegisterRawHeightmap(const ScopedEngineCore& engine, GameEngine::uint32 side)
+{
+    const std::filesystem::path file = engine.Workspace.Path() / "Assets" / "Ramp.r16";
+    std::vector<GameEngine::uint16> samples(static_cast<size_t>(side) * side);
+    for (size_t i = 0; i < samples.size(); ++i)
+        samples[i] = static_cast<GameEngine::uint16>(i * 7u);
+    std::ofstream(file, std::ios::binary)
+        .write(reinterpret_cast<const char*>(samples.data()),
+               static_cast<std::streamsize>(samples.size() * sizeof(GameEngine::uint16)));
+    const auto registered = GameEngine::EngineCore::GetInstance().GetAssetManager().GetRegistry().RegisterAssetByPath(file);
+    return registered.IsOk() ? registered.Value() : GameEngine::GUID{};
+}
+
+// The name of the loader's cook channel (HeightPageStoreLoader::StartCook).
+constexpr std::string_view kHeightCookChannelName = "Terrain height cook";
+
+// The terrain height cook channel's counts of jobs that run and wait; zeros before its first cook.
+JobSystem::JobSystemStatistics::Channel HeightCookChannel()
+{
+    const JobSystem::JobSystemStatistics stats = GameEngine::EngineCore::GetInstance().GetJobSystem().GetStatistics();
+    for (const JobSystem::JobSystemStatistics::Channel& channel : stats.Channels)
+        if (channel.Name && std::string_view(channel.Name) == kHeightCookChannelName)
+            return channel;
+    return {};
+}
+
+// True while a thread of the engine pool runs the body of a terrain height cook job. The body ends before the
+// job's Wait returns. The channel takes the job's slot before the body starts and releases it after the job's
+// completion events.
+bool IsHeightCookRunning()
+{
+    const JobSystem::JobSystemStatistics stats = GameEngine::EngineCore::GetInstance().GetJobSystem().GetStatistics();
+    for (const JobSystem::JobSystemStatistics::Occupancy& thread : stats.Threads)
+        if (thread.Running && std::string_view(thread.Running) == kHeightCookChannelName)
+            return true;
+    return false;
+}
+
+} // namespace
+
+// A raw heightmap with no store is cooked by a job of the engine pool, and the loader opens the store.
+TEST(TerrainHeightStoreLoader, ARawHeightmapWithNoStoreCooksAndOpensItsStore)
+{
+    using namespace GameEngine;
+    ScopedEngineCore engine;
+    ASSERT_TRUE(engine.Initialized);
+    ScopedTerrainService terrainService;
+    const GUID asset = RegisterRawHeightmap(engine, 65u);
+    ASSERT_FALSE(asset.IsNull()) << "the raw heightmap did not register";
+    PagedTE::TerrainService::Get().SetHeightPageStoreLocation({.CacheDirectory = engine.Workspace.Path() / ".Cache"});
+    PagedTE::HeightPageStoreLoader& loader = PagedTE::TerrainService::Get().GetHeightPageStores();
+
+    std::shared_ptr<const PageStreaming::PageStoreReader> store;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((!store || HeightCookChannel().Running + HeightCookChannel().Queued != 0u) &&
+           std::chrono::steady_clock::now() < deadline)
+    {
+        store = loader.Store(asset, 1u, "Ramp");
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_NE(store, nullptr) << "no cook handed a store over within 30 s";
+    EXPECT_EQ(store->Layout().Header.SamplesX, 65u);
+    EXPECT_EQ(store->Layout().Header.SamplesZ, 65u);
+    std::vector<PagedTE::HeightPageStoreLoader::CookStatus> cooks;
+    loader.CookStatuses(cooks);
+    EXPECT_TRUE(cooks.empty()) << "a finished cook is still listed";
+    EXPECT_FALSE(loader.NeverOpensStore(asset));
+}
+
+// A running cook stopped by a change of location has ended when the call returns, and its store is not adopted.
+TEST(TerrainHeightStoreLoader, AStoppedCookEndsBeforeTheLocationChangesAndLeavesNoStore)
+{
+    using namespace GameEngine;
+    ScopedEngineCore engine;
+    ASSERT_TRUE(engine.Initialized);
+    ScopedTerrainService terrainService;
+    const GUID asset = RegisterRawHeightmap(engine, 4097u);
+    ASSERT_FALSE(asset.IsNull()) << "the raw heightmap did not register";
+    PagedTE::TerrainService& service = PagedTE::TerrainService::Get();
+    service.SetHeightPageStoreLocation({.CacheDirectory = engine.Workspace.Path() / ".Cache"});
+    ASSERT_EQ(service.GetHeightPageStores().Store(asset, 1u, "Ramp"), nullptr) << "a store opened before its cook ran";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!IsHeightCookRunning() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    ASSERT_TRUE(IsHeightCookRunning()) << "the cook did not start within 10 s";
+
+    service.SetHeightPageStoreLocation({});
+    EXPECT_FALSE(IsHeightCookRunning()) << "the cook still runs after the location changed";
+    // The channel releases the slot after the completion events, so the slot can stay taken after the stop returns.
+    const auto slotDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (HeightCookChannel().Running + HeightCookChannel().Queued != 0u &&
+           std::chrono::steady_clock::now() < slotDeadline)
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    const JobSystem::JobSystemStatistics::Channel channel = HeightCookChannel();
+    EXPECT_EQ(channel.Running + channel.Queued, 0u) << "the stopped cook still holds its channel slot after 10 s";
+    EXPECT_EQ(service.GetHeightPageStores().Store(asset, 1u, "Ramp"), nullptr) << "the stopped cook's store was adopted";
+    EXPECT_TRUE(service.GetHeightPageStores().NeverOpensStore(asset));
 }

@@ -3,6 +3,8 @@
 #include <cstdint>
 #include "Mathematics/Ray.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Mathematics/WorldRay.h"
 
 namespace GameEngine {
 namespace Editor {
@@ -44,19 +46,24 @@ struct ScenePointerEvent
     // Raw key poll: true while S is held (rotate gizmo: snap to 45° increments).
     bool rotateSnap45 = false;
 
-    GizmoRay ray;
+    // The origin of the eye's render-origin sector, held from a button press to its release. Every 32-bit
+    // field below is an offset from it. In sector (0,0,0) it is the world origin.
+    Mathematics::WorldPosition Anchor;
+    // The pointer ray with its exact origin: the eye (perspective) or the eye plus the orthographic offset.
+    Mathematics::WorldRay Ray;
+    // Ray with its origin as a 32-bit offset from Anchor. A tool reads its points against Anchor too.
+    GizmoRay AnchorRay;
 
-    // Camera state in world space, written by
-    // SceneViewController::PopulatePointerCameraState. Project a world point to
-    // view pixels through SceneTools::ProjectWorldToView (SceneViewProjection.h).
-    Mathematics::Vector3 cameraPos{0.0f, 0.0f, 0.0f};
-    Mathematics::Vector3 cameraRight{1.0f, 0.0f, 0.0f};
-    Mathematics::Vector3 cameraUp{0.0f, 1.0f, 0.0f};
-    Mathematics::Vector3 cameraForward{0.0f, 0.0f, 1.0f};
-    // Perspective: tan(vertical FOV / 2), orthoHeight == 0.
-    // Orthographic: full vertical extent in world units, tanHalfFovY == 0.
-    float tanHalfFovY = 0.0f;
-    float orthoHeight = 0.0f;
+    // The camera, written by SceneTools::PopulateScenePointerEvent (SceneViewProjection.h). CameraOffset is the
+    // eye as an offset from Anchor. Project a world point to view pixels through SceneTools::ProjectWorldToView.
+    Mathematics::Vector3 CameraOffset{0.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 CameraRight{1.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 CameraUp{0.0f, 1.0f, 0.0f};
+    Mathematics::Vector3 CameraForward{0.0f, 0.0f, 1.0f};
+    // Perspective: tan(vertical FOV / 2), OrthoHeight == 0.
+    // Orthographic: full vertical extent in world units, TanHalfFovY == 0.
+    float TanHalfFovY = 0.0f;
+    float OrthoHeight = 0.0f;
     bool IsEditor2D = false;
 };
 
@@ -75,4 +82,3 @@ void PopulateScenePointerMods(ScenePointerEvent& ev, std::uint32_t mods);
 } // namespace SceneTools
 } // namespace Editor
 } // namespace GameEngine
-

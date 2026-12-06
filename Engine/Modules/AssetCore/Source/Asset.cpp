@@ -1,5 +1,5 @@
 #include "AssetCore/Asset.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include <chrono>
 
 namespace GameEngine {
@@ -18,7 +18,6 @@ Asset::Asset(const GUID& guid, AssetType type, const std::filesystem::path& path
     m_TypeId = HashAssetTypeId(m_TypeIdString);
 
     UpdateLastModifiedTime();
-    m_LastChecked = std::chrono::file_clock::now();
 }
 
 String Asset::GetName() const {
@@ -63,13 +62,9 @@ ReloadOutcome Asset::Reload() {
         return ReloadOutcome::Failed;
     }
 
-    // Bytes that have been read have been judged, whether or not they loaded.
-    // Recording them either way is what stops NeedsReload() from offering the
-    // same rejected file on every poll for the rest of the session — an asset
-    // that keeps its payload through a failed reload stays Loaded, so nothing
-    // else would ever take it out of the polling set.
+    // Record the file time of the bytes that were read, whether or not they load.
+    // GetLastModified() returns it when the file cannot be read.
     m_LastModified = observed;
-    m_LastChecked = std::chrono::file_clock::now();
 
     // No bytes is not a payload. A save that truncates before it writes puts
     // the file through zero length first, and that is a change a watcher
@@ -78,10 +73,8 @@ ReloadOutcome Asset::Reload() {
     // async path. The live payload beats nothing either way.
     //
     // No retry sleep here: this runs inline on the main thread. The writing
-    // half of the save leaves a timestamp newer than the one just recorded and
-    // raises its own change, so the finished file is offered again on its own;
-    // a file that really is empty leaves that timestamp alone and is not
-    // re-offered.
+    // half of the save raises its own change, so the finished file reloads on
+    // its own.
     if (data.Size() == 0) {
         return ReloadOutcome::Deferred;
     }
@@ -108,18 +101,7 @@ bool Asset::AdoptReload(Asset& staged) {
     // the current on-disk bytes.
     SetState(AssetState::Loaded);
     UpdateLastModifiedTime();
-    m_LastChecked = std::chrono::file_clock::now();
     return true;
-}
-
-bool Asset::NeedsReload() const {
-    if (!Exists() || GetState() != AssetState::Loaded) {
-        return false;
-    }
-
-    // Check if file has been modified since last check
-    auto currentModified = GetLastModified();
-    return currentModified > m_LastModified;
 }
 
 void Asset::UpdateLastModifiedTime() const {

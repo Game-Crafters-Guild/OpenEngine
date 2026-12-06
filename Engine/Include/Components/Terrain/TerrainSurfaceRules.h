@@ -93,7 +93,8 @@ struct TerrainRuleCondition
     float32 Min = 0.0f;
     float32 Max = 1.0f;
 
-    // Ramp width beyond EACH edge, in the same unit. 0 is a hard edge.
+    // Ramp width beyond EACH edge, in the same unit. 0 is a hard edge in that unit; the
+    // bake still spreads the border over kSurfaceRuleBorderWidthMeters on the ground.
     float32 Feather = 0.0f;
 
     // Kind::Noise only: the field this condition bands. Per condition rather
@@ -120,9 +121,8 @@ struct TerrainSurfaceRule
     // Master strength for the row, multiplied into the conditions' product.
     float32 Strength = 1.0f;
 
-    // How the row's weight enters the splat, with TerrainPaintLayerEffect's
-    // semantics exactly: false adds weight and renormalizes, true lerps every
-    // channel toward the pure material so the row reads as that material alone.
+    // How the row's weight enters the splat, as in TerrainPaintLayerEffect: false adds the weight and scales the
+    // texel down when its sum passes 1; true lerps every channel toward the pure material.
     bool Replace = false;
 
     uint8 ConditionCount = 0;

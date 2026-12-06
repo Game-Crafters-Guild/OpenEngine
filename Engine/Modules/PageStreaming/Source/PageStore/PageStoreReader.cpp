@@ -3,7 +3,7 @@
 #include "PageCodec.h"
 #include "PageStoreSerialization.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Types/ByteBuffer.h"
 
 #include <utility>

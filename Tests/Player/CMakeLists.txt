@@ -72,14 +72,20 @@ if(BUILD_TESTING)
     )
 
     add_executable(PlayerTests
+        PlayerFileOpenListTests.cpp
         PlayerHdrOptionsTests.cpp
         PlayerLogTests.cpp
         PlayerRunOptionsTests.cpp
         PlayerStartupReadinessTests.cpp
+        PlayerTextureListSettleTests.cpp
+        PlayerTextureListTests.cpp
+        ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerFileOpenList.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerHdrOptions.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerLog.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerRunOptions.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerStartupReadiness.cpp
+        ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerTextureList.cpp
+        ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerTextureListSettle.cpp
     )
     target_include_directories(PlayerTests PRIVATE
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source

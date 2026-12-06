@@ -3,10 +3,12 @@
 #include "Mathematics/Interpolation.h"
 #include "Components/Terrain/Terrain.h"
 #include "TerrainECS/TerrainDefaultSurfaceRules.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace GameEngine::Editor::TerrainRuleVocabulary
 {
@@ -20,10 +22,11 @@ constexpr float32 kLatitudeDegreesMax = 90.0f;
 // A Latitude band from at least this angle to a pole heads its rule "Polar".
 constexpr float32 kPolarLatitudeMinDegrees = 60.0f;
 
-// The Measures entries, in list order. The kind numbers are not contiguous: 3 is not a kind.
+// The Measures entries, in list order: the ground measures, then Noise. The kind numbers are not
+// contiguous: 3 is not a kind.
 constexpr Kind kPlanarKinds[] = {Kind::SlopeDegrees, Kind::SlopeNormalized, Kind::HeightMeters, Kind::Noise};
-constexpr Kind kPlanetKinds[] = {Kind::SlopeDegrees, Kind::SlopeNormalized, Kind::HeightMeters, Kind::Noise,
-                                 Kind::LatitudeDegrees};
+constexpr Kind kPlanetKinds[] = {Kind::SlopeDegrees, Kind::SlopeNormalized, Kind::HeightMeters,
+                                 Kind::LatitudeDegrees, Kind::Noise};
 
 // Meters domain when the terrain's range is empty (no terrain bound to the
 // inspector yet): the component's default Height Scale.
@@ -68,6 +71,48 @@ const char* ArticleBeforeNumber(const std::string& number)
     return elevenOrEighteen && digitCount % 3 == 2 ? "an" : "a";
 }
 
+// The measure's name inside a sentence, lower case and without its unit.
+std::string_view ConditionMeasureWord(Kind kind)
+{
+    switch (kind)
+    {
+    case Kind::SlopeDegrees:
+        return "slope";
+    case Kind::SlopeNormalized:
+        return "raw slope";
+    case Kind::HeightMeters:
+        return "height";
+    case Kind::Noise:
+        return "noise";
+    case Kind::LatitudeDegrees:
+        return "latitude";
+    }
+    return "slope";
+}
+
+// The one table of a kind's unit: the suffix after a value and the unit's name in a sentence.
+struct ConditionUnit
+{
+    std::string_view Suffix;
+    std::string_view Name;
+};
+
+ConditionUnit ConditionUnitOf(Kind kind)
+{
+    switch (kind)
+    {
+    case Kind::SlopeDegrees:
+    case Kind::LatitudeDegrees:
+        return {"\xC2\xB0", "degrees"}; // U+00B0 DEGREE SIGN
+    case Kind::HeightMeters:
+        return {" m", "meters"};
+    case Kind::SlopeNormalized:
+    case Kind::Noise:
+        break;
+    }
+    return {};
+}
+
 } // namespace
 
 int ConditionDecimals(Kind kind)
@@ -108,21 +153,9 @@ std::string_view ConditionKindLabel(Kind kind)
     return "Slope (degrees)";
 }
 
-std::string_view ConditionUnitSuffix(Kind kind)
-{
-    switch (kind)
-    {
-    case Kind::SlopeDegrees:
-    case Kind::LatitudeDegrees:
-        return "\xC2\xB0"; // U+00B0 DEGREE SIGN
-    case Kind::HeightMeters:
-        return " m";
-    case Kind::SlopeNormalized:
-    case Kind::Noise:
-        break;
-    }
-    return "";
-}
+std::string_view ConditionUnitSuffix(Kind kind) { return ConditionUnitOf(kind).Suffix; }
+
+std::string_view ConditionUnitName(Kind kind) { return ConditionUnitOf(kind).Name; }
 
 std::span<const Kind> ConditionKinds(Components::TerrainDomain domain)
 {
@@ -237,21 +270,9 @@ std::string FormatConditionValue(Kind kind, float32 value)
 namespace
 {
 
-// What the rule does with the weight the band just described — one sentence, one
-// slot, three mutually exclusive answers, all in the same "The rule then ..."
-// shape so the caption reads as one voice however the row is set up.
-//
-// Below full strength the row scales whatever its mode would have given, and the
-// percentage is the whole story; naming the mode there as well would have to
-// promise "fully replaces" for a row that lerps halfway.
-//
-// At full strength the two modes reach genuinely different ground, which is why
-// "Full weight" alone over-promised. CompositeSplatTexel (TerrainSplatComposite.h)
-// is the authority for both: BLEND adds this rule's weight to the texel and
-// renormalizes, so a full-weight row against ground holding none of its material
-// ends up level with it — the ground keeps half, it is not displaced. REPLACE
-// lerps every channel toward the pure material, so at full weight nothing of the
-// ground survives.
+// The "The rule then ..." sentence after the band (CompositeSplatTexel, TerrainSplatComposite.h).
+// Below full strength it gives only the percentage. At full strength, Blend covers bare ground and
+// takes an equal share of covered ground, and Replace takes all of the ground.
 std::string RuleOutcomeSentence(const Components::TerrainSurfaceRule& rule)
 {
     if (rule.Strength < 1.0f)
@@ -262,7 +283,8 @@ std::string RuleOutcomeSentence(const Components::TerrainSurfaceRule& rule)
     }
     if (rule.Replace)
         return " The rule then fully replaces the ground where it applies.";
-    return " The rule then blends this up to an equal share with the ground beneath.";
+    return " At full weight, the rule covers bare ground fully. Bare ground is ground that no earlier rule or "
+           "paint covers. On ground that is already fully covered, it takes an equal share.";
 }
 
 } // namespace
@@ -396,13 +418,46 @@ std::string_view RuleHeadingQualifier(const Components::TerrainSurfaceRule& rule
     return "";
 }
 
+namespace
+{
+
+// One condition of a row heading: "latitude 70° to 90°", "height from 900 m".
+std::string ConditionBandWords(const Components::TerrainRuleCondition& condition)
+{
+    if (condition.RefusedKind != 0)
+        return "refused condition";
+    const std::string measure(ConditionMeasureWord(condition.Kind));
+    if (HasNoUpperLimit(condition))
+        return measure + " from " + FormatConditionValue(condition.Kind, condition.Min);
+    return measure + " " + FormatConditionValue(condition.Kind, condition.Min) + " to "
+         + FormatConditionValue(condition.Kind, condition.Max);
+}
+
+} // namespace
+
+std::string RuleBandWords(const Components::TerrainSurfaceRule& rule)
+{
+    const uint32 conditionCount = std::min<uint32>(rule.ConditionCount, Components::kMaxTerrainRuleConditions);
+    if (conditionCount == 0)
+        return "everywhere";
+    std::vector<std::string> phrases;
+    phrases.reserve(conditionCount);
+    for (uint32 i = 0; i < conditionCount; ++i)
+        phrases.push_back(ConditionBandWords(rule.Conditions[i]));
+    return Join(phrases, ", ");
+}
+
 Components::TerrainRuleCondition MakeDefaultCondition(Kind kind, ConditionDomain heightRangeMeters)
 {
+    // A tenth of the kind's authoring domain: 9 degrees of slope or latitude, 0.1 of noise, a
+    // tenth of the terrain's height range. A band the user narrows then has a soft edge.
+    constexpr float32 kDefaultFeatherFraction = 0.1f;
     const ConditionDomain domain = ConditionAuthoringDomain(kind, heightRangeMeters);
     Components::TerrainRuleCondition condition{};
     condition.Kind = kind;
     condition.Min = domain.Min;
     condition.Max = domain.Max;
+    condition.Feather = kDefaultFeatherFraction * (domain.Max - domain.Min);
     return condition;
 }
 
@@ -414,10 +469,12 @@ std::string_view UnconditionalRuleNote()
 
 std::string_view SurfaceRulesSectionHelp()
 {
-    return "Rules apply top to bottom. Within a rule, conditions AND together and their feathers "
-           "multiply. Rules composite into the same splat as the effects earlier in this volume's "
-           "stack, so at full strength a rule takes ground a paint layer put down - outright in "
-           "Replace, down to an equal share in Blend.";
+    return "Rules apply top to bottom. A rule applies where all of its conditions hold, and the "
+           "feathers of its conditions multiply. Where two rules, or a rule and an effect above it in "
+           "this volume's stack, cover the same ground, the lower one is painted on top. At full strength, a "
+           "rule in Replace takes all the ground that a paint layer put down. A rule in Blend takes an "
+           "equal share of that ground, and covers bare ground fully. A border between materials is "
+           "about 2 m wide on the ground. Paint anything narrower with a paint layer.";
 }
 
 } // namespace GameEngine::Editor::TerrainRuleVocabulary

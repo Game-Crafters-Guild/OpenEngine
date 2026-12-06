@@ -58,6 +58,8 @@ void CreateStack(const InspectorContext& context, AssetManager& assets)
         context.Undo->BeginCompound("Create Particle Stack");
     const auto created = Editor::CreateAssetFile(assets.GetAssetRoot() / kStackFolder, kStackBaseName, kStackExtension,
                                                  DefaultStackText, "Create Particle Stack", context.Undo, &assets);
+    if (created.path.empty())
+        Editor::ReportFailedCreate("Particle Stack", assets.GetAssetRoot() / kStackFolder);
     const GUID guid = created.path.empty() ? GUID{} : assets.ResolveAssetGuid(created.path);
     if (!guid.IsNull())
         AssignStack(context, guid, "Assign Particle Stack");

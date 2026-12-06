@@ -14,6 +14,8 @@
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "BatchTableTesting.h"
+#include "Source/Core/RowPathLimits.h"
+#include "Source/Core/ScatterStatsReadback.h"
 #include "TestDeviceHelper.h"
 
 #include <cstdint>
@@ -886,6 +888,14 @@ TEST(GPUDrawStreamCrossfadeTail, ColourAndShadowTablesKeepEqualRecordTotals)
 // tile the claim exactly with no gap and no overlap -- the property `s * stride`
 // used to give for free, and the one an off-by-one here would destroy silently
 // (a slice would sum another slice's cursors, or scatter into them).
+namespace
+{
+std::vector<uint32_t> NoClassBlocks(size_t sliceCount)
+{
+    return std::vector<uint32_t>(sliceCount, GPUDrawStreamBuilder::kNoCasterClassBlock);
+}
+} // namespace
+
 TEST(GPUDrawStreamCrossfadeTail, PerSliceCursorBlocksTileTheClaimWithoutAliasing)
 {
     constexpr uint32_t kNone = GPUDrawStreamBuilder::kNoTailBlock;
@@ -894,8 +904,9 @@ TEST(GPUDrawStreamCrossfadeTail, PerSliceCursorBlocksTileTheClaimWithoutAliasing
     // owns a tail, the four cascades and the phase-B bucket do not.
     const std::vector<uint32_t> tailIndex{0u, kNone, kNone, kNone, kNone, kNone};
 
-    uint32_t total = 0u;
-    const auto offsets = GPUDrawStreamBuilder::BuildSliceCursorOffsets(tailIndex, kHalf, &total);
+    std::vector<uint32_t> offsets;
+    const uint32_t total =
+        FillSliceCursorOffsets(tailIndex, NoClassBlocks(tailIndex.size()), kHalf, offsets);
     ASSERT_EQ(offsets.size(), tailIndex.size());
 
     // One slice doubles, five do not: 2*7 + 5*7 = 49, against 6*14 = 84 uniform.
@@ -930,8 +941,9 @@ TEST(GPUDrawStreamCrossfadeTail, AllSlicesTailCapableMatchesTheDoubledUniformCla
 {
     constexpr uint32_t kHalf = 5u;
     const std::vector<uint32_t> tailIndex{0u, 1u, 2u};
-    uint32_t total = 0u;
-    const auto offsets = GPUDrawStreamBuilder::BuildSliceCursorOffsets(tailIndex, kHalf, &total);
+    std::vector<uint32_t> offsets;
+    const uint32_t total =
+        FillSliceCursorOffsets(tailIndex, NoClassBlocks(tailIndex.size()), kHalf, offsets);
     EXPECT_EQ(total, 3u * 2u * kHalf);
     for (size_t s = 0; s < offsets.size(); ++s)
         EXPECT_EQ(offsets[s], static_cast<uint32_t>(s) * 2u * kHalf);
@@ -944,35 +956,62 @@ TEST(GPUDrawStreamCrossfadeTail, NoTailCapableSliceClaimsTheUndoubledStride)
     constexpr uint32_t kNone = GPUDrawStreamBuilder::kNoTailBlock;
     constexpr uint32_t kHalf = 11u;
     const std::vector<uint32_t> tailIndex{kNone, kNone, kNone, kNone};
-    uint32_t total = 0u;
-    const auto offsets = GPUDrawStreamBuilder::BuildSliceCursorOffsets(tailIndex, kHalf, &total);
+    std::vector<uint32_t> offsets;
+    const uint32_t total =
+        FillSliceCursorOffsets(tailIndex, NoClassBlocks(tailIndex.size()), kHalf, offsets);
     EXPECT_EQ(total, 4u * kHalf);
     for (size_t s = 0; s < offsets.size(); ++s)
         EXPECT_EQ(offsets[s], static_cast<uint32_t>(s) * kHalf);
 }
 
+// A slice that splits caster classes owns a static and a dynamic half after its head half, and
+// the next slice starts after them, so no class claim reaches a head, a tail or another slice.
+TEST(GPUDrawStreamCasterClass, ASplitSliceOwnsTwoMoreHalvesInsideItsOwnBlock)
+{
+    constexpr uint32_t kNone    = GPUDrawStreamBuilder::kNoTailBlock;
+    constexpr uint32_t kNoClass = GPUDrawStreamBuilder::kNoCasterClassBlock;
+    constexpr uint32_t kHalf    = 7u;
+    // A crossfading camera slice, then three cascades; the middle cascade splits.
+    const std::vector<uint32_t> tailIndex{0u, kNone, kNone, kNone};
+    const std::vector<uint32_t> classIndex{kNoClass, kNoClass, 0u, kNoClass};
+    std::vector<uint32_t> offsets;
+    const uint32_t total = FillSliceCursorOffsets(tailIndex, classIndex, kHalf, offsets);
+    EXPECT_EQ(offsets, (std::vector<uint32_t>{0u, 2u * kHalf, 3u * kHalf, 6u * kHalf}));
+    EXPECT_EQ(total, 7u * kHalf);
+}
+
 // ---- Scatter descriptor layout + push-constant shape -----------------------
 
-TEST(GPUDrawStreamScatterLayout, HasFourteenStorageBufferBindings)
+TEST(GPUDrawStreamScatterLayout, HasSixteenStorageBufferBindings)
 {
     const auto layout = GPUDrawStreamBuilder::MakeScatterDescriptorSetLayout();
-    ASSERT_EQ(layout.bindings.size(), 14u);
-    for (uint32_t i = 0; i < 14u; ++i)
+    ASSERT_EQ(layout.bindings.size(), 16u);
+    for (uint32_t i = 0; i < 16u; ++i)
     {
         EXPECT_EQ(layout.bindings[i].binding, i);
         EXPECT_EQ(layout.bindings[i].type, DescriptorType::StorageBuffer);
     }
+    // Binding 15, the far spheres, is read only.
+    EXPECT_NE(layout.bindings[15].flags & kDescriptorBindingReadOnlyStorage, 0u);
 }
 
-static_assert(sizeof(GPUDrawStreamBuilder::ScatterPushConstants) == 112,
-              "the PC block is 112 B: 13 arena/LOD/routing words + the P0 shadow-arc "
-              "statsBase + the consolidation meshGroupMode + the small-object cull "
-              "threshold + the two per-view SSE coverage scales + the five LOD "
-              "crossfade words (clock, 1/duration, tail-active, tail cursor base, "
-              "tail record base) + the LOD dwell band + the rendered level and phase "
-              "history gate + the three origin sector words; must match "
+static_assert(sizeof(GPUDrawStreamBuilder::ScatterPushConstants) == 100,
+              "the PC block is 100 B of a 128 B limit (Metal and WebGPU): 10 arena/eye/routing words + the "
+              "per-slice statsBase + the consolidation meshGroupMode + the five LOD crossfade words (clock, "
+              "1/duration, tail-active, tail cursor base, tail record base) + the rendered level and phase "
+              "history gate + the three origin sector words + the four caster class block bases; the other "
+              "level inputs are the slice's ScatterSliceLevel record; must match "
               "draw_command_scatter.comp's push_constant block");
 static_assert(GPUDrawStreamBuilder::kClassModeOff == 0u
                   && GPUDrawStreamBuilder::kClassModeShadow == 1u
                   && GPUDrawStreamBuilder::kClassModeColor == 2u,
               "classMode values must match the shader's kClassMode* constants");
+
+// A draw record is 20 B. The record count of a scene with many rows and many slices does not fit 32 bits.
+TEST(GPUDrawStreamArenaBytes, RecordBytesCountPast32Bits)
+{
+    EXPECT_EQ(ScatterArenaRecordBytes(18u, 1000u), 18u * 1000u * 20u);
+    constexpr uint32_t kBlocks = 300u;
+    constexpr uint32_t kRows = 1u << 24;
+    EXPECT_EQ(ScatterArenaRecordBytes(kBlocks, kRows), uint64_t{kBlocks} * kRows * 20u);
+}

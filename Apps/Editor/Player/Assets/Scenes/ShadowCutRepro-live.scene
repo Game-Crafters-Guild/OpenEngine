@@ -17,7 +17,6 @@ PhysicsWorldSettingsComponent.numThreads = -1
 HierarchyOrder.order = 10
 Light.enabled = true
 Light.type = 0
-Light.color = (1, 1, 1)
 Light.intensity = 1e+05
 Light.range = 10
 Light.innerAngle = 0.5
@@ -42,7 +41,6 @@ Light.useColorTemperature = false
 Light.colorTemperature = 6500
 Name.value = "Directional Light"
 Transform.position = (0, 3, 0)
-Transform.rotation = (0.7071067, 3.090862e-08, 2.5121477e-15, 0.7071068)
 Transform.scale = (0.9999992, 0.9999873, 0.9999868)
 
 [entity id="sky_environment"]

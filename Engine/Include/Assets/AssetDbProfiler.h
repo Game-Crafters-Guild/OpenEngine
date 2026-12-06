@@ -14,7 +14,6 @@ namespace GameEngine::AssetDbProfiler
 
 enum class Bucket : uint8_t
 {
-    StageFileIO,
     StageProcessing,
     StageRegistration,
     LockLoadedAssetsMain,
@@ -43,7 +42,7 @@ void EmitSummary(const char* label);
 // true if std::this_thread matches the latched main thread id.
 bool IsOnMainThread();
 
-// Scoped timer for a pipeline stage (Discovery/FileIO/Processing/Registration)
+// Scoped timer for a pipeline stage (Processing/Registration)
 // or a GPU upload site. Does nothing if profiling is disabled.
 struct StageScope
 {

@@ -131,9 +131,8 @@ TEST(CBTSphereRoots, BaseMeshIsClosedManifold)
 // the outward (planet-centre) direction. A consistent orientation is what the LEB decode
 // needs — it preserves orientation, so a uniformly-wound base yields a uniformly-wound
 // sphere (no per-triangle backface flip). The pie-slice order (corner, faceCentre,
-// nextCorner) is uniformly CW-as-seen-from-outside (normal . outward < 0) — that is the
-// consistent orientation; the surface derives + orients the shading normal itself and the
-// material is double-sided, so the direction is cosmetic, but consistency is required.
+// nextCorner) has normal . outward < 0 for every root; the draw reverses it so that every
+// facet is front-facing from outside (CBTDrawFacingTests).
 TEST(CBTSphereRoots, WindingConsistent)
 {
     const auto roots = BuildSphereRoots();

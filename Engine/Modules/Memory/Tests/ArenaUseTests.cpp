@@ -147,7 +147,7 @@ TEST(ArenaUseDeathTest, TwoThreadsInsideOneArenaAtOnceAssert)
             hold->Release();
             first.join();
         },
-        "two threads used this Arena at once");
+        "two uses of this Arena overlapped");
 }
 #endif
 

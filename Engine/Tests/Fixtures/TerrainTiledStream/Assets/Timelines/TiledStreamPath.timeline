@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "assetType": "Timeline",
+  "tracks": [
+    {
+      "type": "position3d",
+      "name": "Camera Path",
+      "propertyPath": "Transform.position",
+      "interpolation": "linear",
+      "valueKeys": [
+        {
+          "time": 0.0,
+          "value": [
+            -3584.0,
+            300.0,
+            -1536.0
+          ],
+          "componentCount": 3
+        },
+        {
+          "time": 10.0,
+          "value": [
+            -3584.0,
+            300.0,
+            -1536.0
+          ],
+          "componentCount": 3
+        },
+        {
+          "time": 153.36,
+          "value": [
+            3584.0,
+            300.0,
+            -1536.0
+          ],
+          "componentCount": 3
+        },
+        {
+          "time": 298.175469,
+          "value": [
+            -1536.0,
+            300.0,
+            3584.0
+          ],
+          "componentCount": 3
+        }
+      ]
+    },
+    {
+      "type": "rotation3d",
+      "name": "Camera Heading",
+      "propertyPath": "Transform.rotation",
+      "interpolation": "linear",
+      "valueKeys": [
+        {
+          "time": 0.0,
+          "value": [
+            0.122788,
+            0.696364,
+            -0.122788,
+            0.696364
+          ],
+          "componentCount": 4
+        },
+        {
+          "time": 153.36,
+          "value": [
+            0.122788,
+            0.696364,
+            -0.122788,
+            0.696364
+          ],
+          "componentCount": 4
+        },
+        {
+          "time": 155.36,
+          "value": [
+            0.16043,
+            -0.37687,
+            0.066452,
+            0.909844
+          ],
+          "componentCount": 4
+        },
+        {
+          "time": 298.175469,
+          "value": [
+            0.16043,
+            -0.37687,
+            0.066452,
+            0.909844
+          ],
+          "componentCount": 4
+        }
+      ]
+    }
+  ]
+}

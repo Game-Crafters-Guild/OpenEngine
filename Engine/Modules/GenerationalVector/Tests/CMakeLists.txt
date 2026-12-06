@@ -23,11 +23,8 @@ add_executable(GenerationalVectorTests
     TestMain.cpp
 )
 
-# Link libraries. Modules are OBJECT libs aggregated into Engine.dll; tests
-# that need module symbols link Engine (the SHARED aggregator) so the import
-# lib resolves them, rather than re-splicing .obj files into the test exe.
-# OBJECT-library transitive propagation through CMake's link graph doesn't
-# reliably reach executables on the VS generator.
+# Link libraries. GenerationalVector itself is header-only (INTERFACE); Engine is
+# linked here so the test inherits its transitive PUBLIC include/compile setup.
 target_link_libraries(GenerationalVectorTests
     PRIVATE
         Engine

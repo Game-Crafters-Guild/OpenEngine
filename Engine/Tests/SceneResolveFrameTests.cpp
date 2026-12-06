@@ -9,25 +9,52 @@
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Name.h"
+#include "Components/Rendering/LensFlareSource.h"
+#include "Components/Rendering/Light.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/Rendering/Ocean.h"
 #include "Components/Rendering/SkinnedMeshRenderer.h"
+#include "Components/Rendering/SkyEnvironment.h"
+#include "Components/Rendering/Skybox.h"
+#include "Components/Spline/SplineComponent.h"
+#include "Components/Spline/SplineExtrude.h"
+#include "Components/Terrain/TerrainModifierVolume.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/Systems.h"
 #include "ECS/World.h"
+#include "ECSModules/Rendering/RenderingLoop.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "ECSModules/Rendering/Systems/RenderExtractionStats.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/SceneBuildPump.h"
+#include "Engine/Rendering/SkyRenderFeature.h"
 #include "EngineLogCapture.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Vector3.h"
+#include "NativeScripting/UserSystemRegistry.h"
+#include "Ocean/OceanRenderFeature.h"
+#include "Scene/AssetManagerSceneResolver.h"
+#include "Scene/SceneIO.h"
 #include "SceneLoadTracker/SceneLoadTracker.h"
 #include "SceneLoadTrackerTestAccess.h"
+#include "SplineECS/SplineService.h"
+#include "SplineRecipes/RecipeBuildStates.h"
+#include "SplineRecipes/RecipeControllers.h"
+#include "SplineRecipes/SplineRecipeSystem.h"
+#include "SplineRecipes/SplineRecipesScriptApi.h"
+#include "StagedTestPaths.h"
 #include "TemporaryWorkspaceEngineFixture.h"
+#include "TerrainECS/Scene/TerrainSceneSchemas.h"
+#include "TerrainGrass/Scene/TerrainGrassSceneSchemas.h"
 
 #include <algorithm>
 #include <chrono>
-#include <iostream>
+#include <cstdio>
+#include <filesystem>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -83,8 +110,45 @@ class SceneResolveFrameTest : public Testing::HeldAssetImportFixture
 class RenderServicesWithoutDeviceTest : public Testing::TemporaryWorkspaceEngineFixture
 {
   protected:
+    // Enables the engine's rendering loop over m_NoDevice; returns its primary world, or null.
+    ECS::World* EnableRenderingLoop()
+    {
+        EngineCore& engine = EngineCore::GetInstance();
+        return engine.EnableRenderingLoop(&m_NoDevice) ? engine.GetPrimaryWorld() : nullptr;
+    }
+
+    // The system of type T that the engine's rendering loop runs, or null.
+    template <typename T>
+    static T* FindLoopSystem()
+    {
+        return EngineCore::GetInstance().GetRenderingLoop()->GetSystemManager()->GetSystem<T>();
+    }
+
+    // True when a frame composed the entity's WorldTransform: the frame ran the transform hierarchy system.
+    static bool WasComposed(ECS::World& world, ECS::EntityHandle entity)
+    {
+        const auto* composed = world.GetComponent<Components::WorldTransform>(entity);
+        return composed && composed->Version != 0u;
+    }
+
     RenderServices m_NoDevice;
 };
+
+// A native user system with a hook after the simulation, as a game module registers one.
+class PostSimulationCounter final : public NativeScripting::IUserSystem
+{
+  public:
+    const char* Name() const override { return "PostSimulationCounter"; }
+    bool HasPostSimulation() const override { return true; }
+    void OnStart(ECS::World&) override {}
+    void OnUpdate(ECS::World&, float) override {}
+    void OnDestroy(ECS::World&) override {}
+    void OnPostSimulation(ECS::World&, float) override { ++Calls; }
+
+    uint32 Calls = 0;
+};
+
+constexpr float32 kFrameSeconds = 1.0f / 60.0f;
 
 } // namespace
 
@@ -143,6 +207,23 @@ TEST_F(SceneResolveFrameTest, EnablingTheRenderingLoopRegistersTheEnginesLoadCat
         EXPECT_NE(std::find(ids.begin(), ids.end(), id), ids.end()) << id << " is not registered";
 }
 
+// The rendering loop gives the statistics of its own extraction system: each frame of the loop
+// adds one tick to them.
+TEST_F(SceneResolveFrameTest, TheRenderingLoopGivesTheStatisticsOfItsOwnExtraction)
+{
+    ASSERT_NE(EnableRenderingLoop(), nullptr);
+    RenderingLoop* loop = EngineCore::GetInstance().GetRenderingLoop();
+    ASSERT_NE(loop, nullptr);
+    const RenderExtractionStats* stats = loop->GetExtractionStats();
+    ASSERT_NE(stats, nullptr) << "the built schedule holds an extraction system";
+    EXPECT_EQ(stats->WindowTicks, 0u) << "no frame ran yet";
+
+    StepFrame();
+    StepFrame();
+    EXPECT_EQ(loop->GetExtractionStats(), stats) << "the same system answers on every frame";
+    EXPECT_EQ(stats->WindowTicks, 2u) << "the statistics do not describe the loop's own ticks";
+}
+
 // A RenderServices with no device enables the loop: the engine logs one error and continues.
 TEST_F(RenderServicesWithoutDeviceTest, EnablingTheRenderingLoopLogsTheMissingDeviceAndContinues)
 {
@@ -155,6 +236,188 @@ TEST_F(RenderServicesWithoutDeviceTest, EnablingTheRenderingLoopLogsTheMissingDe
     EXPECT_NE(engine.GetPrimaryWorld(), nullptr);
     EXPECT_EQ(errors.size(), 1u);
     EXPECT_EQ(TestLog::CountLinesContaining(errors, "RenderServices is not initialized"), 1u);
+}
+
+// A frame of the rendering loop over a RenderServices with no device runs every system and returns,
+// as a frame with no render services does.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOfTheRenderingLoopRunsItsSystems)
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    ASSERT_TRUE(engine.EnableRenderingLoop(&m_NoDevice));
+    ECS::World* world = engine.GetPrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    Components::Transform placed{};
+    placed.Position = Mathematics::WorldPosition{1.0, 2.0, 3.0};
+    const ECS::EntityHandle entity = world->Create<Components::Transform>(placed).GetHandle();
+
+    engine.StepRenderingLoop(kFrameSeconds);
+
+    const auto* composed = world->GetComponent<Components::WorldTransform>(entity);
+    ASSERT_NE(composed, nullptr);
+    EXPECT_NE(composed->Version, 0u) << "the frame did not run the transform hierarchy system";
+    EXPECT_EQ(composed->Position, placed.Position);
+}
+
+// The same frame over a copy of the tiled-stream fixture: a tiled terrain with its modifier volumes,
+// a sky that drives its sun light, and a camera on a timeline.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOverATerrainSceneRunsItsSystems)
+{
+    const std::filesystem::path assets = m_Root / "Assets";
+    std::filesystem::copy(TestPaths::StagedRoot() / "Engine/Tests/Fixtures/TerrainTiledStream/Assets", assets,
+                          std::filesystem::copy_options::recursive);
+    EngineCore& engine = EngineCore::GetInstance();
+    ASSERT_TRUE(engine.EnableRenderingLoop(&m_NoDevice));
+    ECS::World* world = engine.GetPrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    Scene::EnsureTerrainGrassSceneSchemasRegistered();
+    Scene::AssetManagerSceneResolver resolver(engine.GetAssetManager(), assets,
+                                              Scene::AssetManagerSceneResolver::UnknownFile::Register);
+    const Scene::SceneReadOptions options{.AssetResolver = &resolver, .AssetRootOverride = assets};
+    const Scene::SceneInstantiateResult read =
+        Scene::ReadSceneInto(*world, assets / "Scenes" / "TiledStream.scene", options);
+    ASSERT_TRUE(read) << read.Error->message;
+
+    engine.StepRenderingLoop(kFrameSeconds);
+
+    uint32 volumes = 0;
+    uint32 unresolved = 0;
+    world->Query<ECS::Read<Components::TerrainModifierVolume>, ECS::Read<Components::WorldTransform>>().Each(
+        [&volumes, &unresolved](const Components::TerrainModifierVolume&, const Components::WorldTransform& placed)
+        {
+            ++volumes;
+            if (placed.Version == 0u)
+                ++unresolved;
+        });
+    EXPECT_GT(volumes, 0u) << "the scene read placed no modifier volume";
+    EXPECT_EQ(unresolved, 0u) << "the frame did not run the transform hierarchy system";
+}
+
+// The same frame after a native tick: the hook after the simulation runs once.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameAfterANativeTickRunsThePostSimulationHook)
+{
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    constexpr std::string_view kModule = "RenderServicesWithoutDeviceTest";
+    PostSimulationCounter counter;
+    NativeScripting::SetActiveRegistrationModule(kModule);
+    const bool registered = NativeScripting::RegisterUserSystem(&counter);
+    NativeScripting::SetActiveRegistrationModule({});
+    ASSERT_TRUE(registered);
+    NativeScripting::StartUserSystems(*world);
+    NativeScripting::TickUserSystems(*world, kFrameSeconds);
+
+    EngineCore::GetInstance().StepRenderingLoop(kFrameSeconds);
+
+    EXPECT_EQ(counter.Calls, 1u) << "the frame did not run the hook after the simulation";
+    NativeScripting::StopUserSystems(*world);
+    NativeScripting::ClearUserSystems(kModule);
+}
+
+// The same frame over a sky box with an HDRI.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOverASkyboxRunsItsSystems)
+{
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    Components::Skybox skybox{};
+    std::snprintf(skybox.HDRIAssetGuid, sizeof(skybox.HDRIAssetGuid), "%s", GUID::Generate().ToString().c_str());
+    const ECS::EntityHandle entity =
+        world->Create<Components::Transform, Components::Skybox>(Components::Transform{}, skybox).GetHandle();
+
+    EngineCore::GetInstance().StepRenderingLoop(kFrameSeconds);
+
+    EXPECT_TRUE(WasComposed(*world, entity)) << "the frame did not run the transform hierarchy system";
+    EXPECT_NE(m_NoDevice.GetFeature<SkyRenderFeature>(), nullptr) << "the frame did not run the sky system";
+}
+
+// The same frame over a sky that animates its hour and drives a linked sun light: the sky advances the hour
+// and turns the light to shine down from the morning sun.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOverAnAnimatedSkyAdvancesItsHourAndDrivesItsSunLight)
+{
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    Components::Light directional{};
+    directional.Type = Components::LightType::Directional;
+    const ECS::EntityHandle light =
+        world->Create<Components::Transform, Components::Light>(Components::Transform{}, directional).GetHandle();
+    Components::SkyEnvironment animated{};
+    animated.AnimateTimeOfDay = true;
+    animated.SunLight = light;
+    const float32 hour = animated.TimeOfDayHours;
+    const ECS::EntityHandle sky = world->Create<Components::SkyEnvironment>(animated).GetHandle();
+
+    EngineCore::GetInstance().StepRenderingLoop(kFrameSeconds);
+
+    const auto* skyNow = world->GetComponent<Components::SkyEnvironment>(sky);
+    const auto* lightNow = world->GetComponent<Components::Transform>(light);
+    ASSERT_TRUE(skyNow && lightNow);
+    EXPECT_GT(skyNow->TimeOfDayHours, hour) << "the sky did not advance its hour";
+    EXPECT_LT(lightNow->GetRotation().Rotate(Mathematics::Vector3(0.0f, 0.0f, 1.0f)).y, 0.0f)
+        << "the sky did not turn its light to shine down from the sun";
+}
+
+// The same frame over ocean water with a detail normal map: the ocean publishes its water, which the queries
+// and buoyancy read.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOverOceanWaterWithANormalMapRunsItsSystems)
+{
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    Components::OceanSurface water{};
+    water.NormalTexture.Set(GUID::Generate());
+    const ECS::EntityHandle entity =
+        world->Create<Components::Transform, Components::OceanSurface>(Components::Transform{}, water).GetHandle();
+
+    EngineCore::GetInstance().StepRenderingLoop(kFrameSeconds);
+
+    EXPECT_TRUE(WasComposed(*world, entity)) << "the frame did not run the transform hierarchy system";
+    const auto* ocean = m_NoDevice.GetFeature<Ocean::OceanRenderFeature>();
+    ASSERT_NE(ocean, nullptr) << "the frame did not run the ocean extraction";
+    EXPECT_TRUE(ocean->HasOcean()) << "the ocean extraction did not publish its water";
+}
+
+// The same frame over a lens flare source with no flare asset.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOverALensFlareRunsItsSystems)
+{
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    const ECS::EntityHandle entity =
+        world->Create<Components::Transform, Components::LensFlareSource>(Components::Transform{},
+                                                                            Components::LensFlareSource{})
+            .GetHandle();
+
+    EngineCore::GetInstance().StepRenderingLoop(kFrameSeconds);
+
+    EXPECT_TRUE(WasComposed(*world, entity)) << "the frame did not run the transform hierarchy system";
+}
+
+// The same frame over an extrude recipe on a spline of two points: the recipe fails with the reason that
+// a frame with no render services gives it.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOverASplineRecipeFailsItForTheMissingDevice)
+{
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    auto& splines = SplineECS::SplineService::Get();
+    const auto handle = splines.CreateSpline(Spline::SplineType::Linear, false);
+    Spline::SplineData* data = splines.GetSplineData(handle);
+    ASSERT_NE(data, nullptr);
+    data->AddPoint(Mathematics::Vector3(-6.0f, 0.0f, 0.5f), 1.0f);
+    data->AddPoint(Mathematics::Vector3(6.0f, 0.0f, 0.5f), 1.0f);
+    splines.RebuildCache(handle);
+    Components::SplineComponent spline{};
+    spline.SplineDataIndex = handle.Index();
+    spline.SplineDataGeneration = handle.Generation();
+    const ECS::EntityHandle road =
+        world->Create<Components::SplineComponent, Components::WorldTransform, Components::SplineExtrude>(
+                 spline, Components::WorldTransform{}, Components::SplineExtrude{})
+            .GetHandle();
+    const SplineRecipes::SplineRecipeSystem* recipes = FindLoopSystem<SplineRecipes::SplineRecipeSystem>();
+    ASSERT_NE(recipes, nullptr);
+
+    EngineCore::GetInstance().StepRenderingLoop(kFrameSeconds);
+
+    const SplineRecipes::RecipeBuildStates& states = recipes->GetControllers().BuildStates();
+    EXPECT_EQ(states.StateOf(*world, road).State, SplineRecipes::BuildState::Failed);
+    EXPECT_EQ(states.ReasonOf(*world, road), SplineRecipes::kNoRenderDeviceReason);
 }
 
 // A spawned model whose load fails is reported, named by GUID and path, and no
@@ -381,6 +644,6 @@ TEST_F(SceneResolveFrameTest, AResidentSpawnBindsInItsSpawnFrameUnderABurst)
     const GUID materialGuid = meshRenderer->materialAssetGuid.ToGuid();
     EXPECT_TRUE(materialGuid.IsNull() || MaterialRegistered(materialGuid))
         << "the spawn frame bound a mesh whose material is not registered";
-    std::cout << "[SceneResolveFrame] " << kBurst << " resident spawns bound in their spawn frame of "
-              << std::chrono::duration<double, std::milli>(frame).count() << " ms\n";
+    Logger::Log::Info("[SceneResolveFrame] {} resident spawns bound in their spawn frame of {} ms", kBurst,
+                      std::chrono::duration<double, std::milli>(frame).count());
 }

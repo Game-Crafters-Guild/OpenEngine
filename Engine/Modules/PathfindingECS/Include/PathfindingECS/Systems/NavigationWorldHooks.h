@@ -13,6 +13,11 @@ struct NavigationAgent;
 struct NavigationAgentState;
 } // namespace GameEngine::Components
 
+namespace GameEngine::Mathematics
+{
+struct WorldPosition;
+} // namespace GameEngine::Mathematics
+
 namespace GameEngine::PathfindingECS
 {
 
@@ -23,7 +28,7 @@ void ClearNavigationAgentReservations(Components::NavigationAgentState& state);
 // Drop the corridor and restamp occupancy on the cell the agent stands in.
 void StampNavigationAgentOccupancy(const Components::NavigationAgent& agent,
                                    Components::NavigationAgentState& state,
-                                   float32 posX, float32 posZ, float32 currentTime);
+                                   const Mathematics::WorldPosition& position, float32 currentTime);
 
 // Registers the component-teardown hooks that free a NavigationSurface's
 // NavigationWorld map and drop an agent's cell reservations and crowd agent when

@@ -1,14 +1,14 @@
 #pragma once
 
-// NativeScriptManager — owns the native user-script hot-reload lifecycle.
-//
-// Watches the project's native source files (.cpp/.h/.hpp), debounces edit bursts,
-// and drives the async generate→compile→shadow-copy→load→register pipeline. The
-// shape deliberately mirrors the C# ScriptManager (Initialize / Shutdown +
-// play-mode-deferred reload) so the two read alike.
+// NativeScriptManager: the native module hot-reload lifecycle. It watches the sources of each module,
+// debounces edits, builds (generate, compile with the scan step, stamp a copy), then loads and registers
+// the stamped copy on the main thread. Its shape mirrors the C# ScriptManager.
 
+#include "Events/Event.h"
 #include "NativeScripting/MsvcToolchain.h"
 #include "NativeScripting/NativeBuildConfig.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/Types.h"
 
 #include <atomic>
@@ -17,14 +17,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace JobSystem
@@ -44,6 +43,7 @@ namespace NativeScripting
 {
 
 class UserModuleHandle; // NativeScripting/UserModuleHandle.h (full include in the cpp)
+class NativeSourceTree; // Source/NativeSourceTree.h (private to the module)
 
 class NativeScriptManager
 {
@@ -62,10 +62,17 @@ public:
     void Shutdown();
     bool IsInitialized() const { return m_Initialized; }
 
-    // (Re)watch a directory tree for native source edits. An empty path clears the
-    // watch. The editor calls this when a project opens.
-    void SetWatchDirectory(const std::filesystem::path& sourceDir);
-    const std::filesystem::path& WatchDirectory() const { return m_WatchDirectory; }
+    /// (Re)watches the sources of the modules that SetBuildConfig and SetPackageModuleConfigs
+    /// configured: each module's folders, and only the files NativeSourceTree counts as its
+    /// sources. Call it again after the configs change.
+    void WatchSources();
+
+    /// The folder that holds the project module's generated workspace (CMakeLists.txt and the IDE
+    /// presets): the project root in the editor. An IDE opens this folder. Empty before SetBuildConfig.
+    std::filesystem::path ProjectWorkspaceDir() const
+    {
+        return m_HaveConfig ? EffectiveProjectDir(m_BuildConfig) : std::filesystem::path{};
+    }
 
     // Store the engine build interface + project paths used by the async build path
     // (loaded from the staged SDK manifest by the editor). Until this is set, file
@@ -75,7 +82,7 @@ public:
 
     // P1 packages: one NativeBuildConfig per package Cpp module, in resolver
     // topo order (dependencies first). Each carries its own SourceDir (module
-    // root), BuildDir/ActiveDir (under <packageRoot>/.Cache/NativeScripts/) and
+    // root), BuildDir/ActiveDir (under the module's NativeModuleCacheDir) and
     // ModuleName (package assembly name), so build-cache records and registry
     // module ids stay per-module. Built + loaded BEFORE the project module on
     // every kick. Replaces the previous set; call alongside SetBuildConfig.
@@ -105,6 +112,10 @@ public:
     // True when the latest build of a module that ships with the game failed, so a type it would
     // register is missing for that reason. Main thread only.
     bool AnyShippedModuleBuildFailed() const;
+
+    // True when the latest LoadPrebuiltUserModule of the project's module found no build of it while
+    // the project has native scripts, so no type they register exists. Main thread only.
+    bool ProjectHasUnbuiltScripts() const;
 
     // The shipped modules (the project module and runtime package modules; editor-only modules
     // never ship) whose latest build failed. Main thread only.
@@ -157,19 +168,14 @@ public:
         m_OnAfterReload = std::move(afterLoad);
     }
 
-    // C12: purge fan-out for registries this module cannot see (engine plugins,
-    // component handlers/field tables, scene schemas, schedule registrations).
-    // LoadModule invokes it with the module's id + the aborted load's generation
-    // when a DLL whose registrars already ran fails the load handshake and is
-    // about to be unmapped — every registration stamped with that exact
-    // generation must be dropped before the image goes away. EngineCore
-    // installs the handler at startup.
+    /// Called before a refused module image is unmapped, with the module id and aborted generation.
+    /// Every registration stamped with that generation must be dropped while the image is mapped.
     using ModuleRegistrationPurgeHandler =
         std::function<void(std::string_view moduleId, std::uint64_t generation)>;
-    void SetModuleRegistrationPurgeHandler(ModuleRegistrationPurgeHandler handler)
-    {
-        m_ModulePurge = std::move(handler);
-    }
+
+    /// Adds a purge handler that runs in registration order while the returned subscription lives.
+    /// Main thread only.
+    [[nodiscard]] EventSubscription AddModuleRegistrationPurgeHandler(ModuleRegistrationPurgeHandler handler);
 
     // Load generation of `moduleId` (bumped once per real (re)load attempt);
     // 0 = never loaded. Registrations are stamped with it (ECS/ModuleRegistration.h).
@@ -304,20 +310,21 @@ public:
     ModuleBuildWaitResult WaitForModuleBuilds(const std::function<bool()>& isCancelled,
                                               const ModuleBuildWaitReport& report);
 
-    // Synchronous generate→compile→shadow-copy→load→register. Returns with the user's
-    // components visible in the engine registries. Used by tests and as the building
-    // block of the async path. On success the module stays loaded for the process
-    // lifetime (kept in m_LoadedModules; not unloaded — the unload protocol is C12).
+    // Synchronous generate, compile, load of the stamped copy and register, for tests and the async path:
+    // the user's components are visible when it returns. The module stays loaded for the process lifetime.
     NativeBuildResult BuildAndLoad(const NativeBuildConfig& config);
 
     // Player/runtime entry: load the EDITOR-built user module for `projectRoot` WITHOUT building
-    // (a shipped runtime has no compile toolchain). Reads <projectRoot>/.Cache/NativeScripts/build/
-    // last_build.txt (written by the editor's build) and loads the recorded DLL — so the user's
+    // (a shipped runtime has no compile toolchain). Reads last_build.txt in the build folder of the
+    // running configuration's cache, NativeModuleCacheDir(<projectRoot>/.Cache, EngineBuildConfiguration())
+    // (written by the editor's build of that configuration), and loads the recorded DLL — so the user's
     // components register before scene load and their systems are available to tick. Returns false
-    // (project simply has no native scripts) if no prebuilt module is present. Call once at startup.
+    // when no prebuilt module of the running configuration is present: when another configuration has
+    // a build, a warning names the configuration to build; else the project has no native scripts.
+    // A false return also follows a refused or failed load. Call once at startup.
     // Also serves package Cpp modules: the Player calls this once per package with the module's
-    // writable cache dir (PackageCodeModule::CacheDir), whose editor-built record lives at
-    // <cacheDir>/NativeScripts/build — one of the probed layouts. `prebuiltDir` is the package's
+    // writable cache dir (PackageCodeModule::CacheDir), whose editor-built record lives in
+    // NativeModuleCacheDir(<cacheDir>, ...)/build — one of the probed layouts. `prebuiltDir` is the package's
     // shipped-binaries root (PackageCodeModule::PrebuiltDir, P3): when set it is probed FIRST via
     // the same fingerprint-keyed lookup BuildAndLoad uses, so a prebuilt-only package loads in a
     // dev-layout Player even though no editor build cache exists for it.
@@ -350,11 +357,10 @@ private:
     void OnFileChanged(const FileChangeEvent& event); // watcher callback (any thread)
     void ProcessSettledChange();                      // post-debounce: requests a rebuild
 
-    // Async build pipeline. BuildOnly runs on a worker (scan/generate/cmake/shadow-copy,
-    // no engine state); LoadModule runs on the main thread (LoadLibrary triggers the
-    // user DLL's component registrars, which mutate the shared registries). KickBuild
-    // (main thread, from Tick) gates on the source-digest staleness check, then either
-    // loads the cached DLL directly or dispatches BuildOnly to the JobSystem.
+    // BuildOnly runs on a worker (generate and cmake, which scans and stamps the copy; no engine state).
+    // LoadModule runs on the main thread, because the module's registrars change the shared registries.
+    // KickBuild (main thread, from Tick) loads a cached copy or dispatches BuildOnly to the job system.
+
     // A module a build pass found out of date, with the digests its build record will carry.
     struct StaleModule
     {
@@ -377,6 +383,10 @@ private:
     // moduleId = the owning module (NativeBuildConfig::ModuleName); stamps every registration the
     // module makes while loading and scopes the pre-register ClearUserSystems to that module.
     void LoadModule(const std::filesystem::path& dll, const std::string& moduleId, NativeBuildResult& result);
+    // Drops every registration stamped with `{moduleId, generation}` and revokes callables inside
+    // `[imageBase, imageBase + imageSize)` before a refused module image is unmapped.
+    void PurgeAbortedRegistrations(std::string_view moduleId, std::uint64_t generation,
+                                   std::uint64_t imageBase, std::uint64_t imageSize);
 
     // Main-thread result marshalling (workers push, Tick drains).
     void QueueMainThreadTask(std::function<void()> task);
@@ -397,18 +407,25 @@ private:
     // exists() + LoadModule the cached DLL; returns whether it registered. The caller decides via the
     // digests whether the DLL is current (full match) or only ABI-compatible (optimistic load).
     bool LoadCachedDll(const std::filesystem::path& dll, const std::string& moduleId, NativeBuildResult& result);
-    void WriteBuildCache(const std::filesystem::path& buildDir, const std::string& digest,
-                         const std::string& abiDigest, const std::filesystem::path& dll) const;
+    // After a build loaded: writes the build record of `dll`, then prunes the module's active folder.
+    void RecordLoadedBuild(const std::filesystem::path& buildDir, const std::filesystem::path& activeDir,
+                           const std::string& moduleId, const std::string& digest, const std::string& abiDigest,
+                           const std::filesystem::path& dll);
 
     // All build configs in load order: package modules (topo) then the project
     // module when configured.
     std::vector<NativeBuildConfig> ModuleConfigs() const;
 
-    // Delete active/ shadow copies (files only) not referenced by the build cache.
-    // Runs from SetBuildConfig — project open, which precedes any LoadModule for that
-    // project in the session — so it never touches a module this config could map;
-    // modules still mapped from a previously-open project are skipped explicitly.
-    void PruneStaleShadowCopies();
+    // Deletes each build in `activeDir` that the build record, the stamp and this session's mapped images
+    // do not name, at project open and after each load. It deletes nothing while another build holds the
+    // build lock. On Windows, a build whose image a process still maps stays whole.
+    void PruneStaleModuleCopies(const std::filesystem::path& activeDir, const std::filesystem::path& buildDir,
+                                const std::string& moduleId);
+
+    // Writes the IDE presets of the project module (IdeWorkspaceFiles) once the toolchain detection
+    // finished: they name the editor's Ninja tree and the editor's compiler. Without Ninja the editor
+    // builds with the default generator, writes no presets, and the Log says what to install.
+    void WriteIdeWorkspaceFiles();
 
     // WaitForModuleBuilds' predicates. Caller holds m_SettleMutex. Only modules a
     // packaged game ships count: an editor-only module's build never blocks an export.
@@ -417,6 +434,23 @@ private:
     // Keeps m_FailedShippedModules current with a module's latest load outcome.
     // Main thread, caller holds m_SettleMutex.
     void RecordModuleOutcomeLocked(const std::string& moduleId, bool succeeded);
+    // The state of a module whose new build did not load, in a batch or in the play-exit flush: the
+    // first error line of a shipped module (FirstBuildErrorLine) and the older-headers warning.
+    // Main thread, caller holds m_SettleMutex.
+    void RecordNotLoadedLocked(const std::string& moduleId, NativeBuildResult& result);
+    // After the play-exit flush: the older-headers warning for each mapped module outside the flush
+    // (`flushed`) whose build neither waits nor runs and that includes a module of `loadedInFlush`.
+    // No warning while a rebuild is requested or a source change waits. Main thread.
+    void WarnOfModulesLeftOnOlderHeaders(const std::vector<std::string>& flushed,
+                                         const std::vector<std::string>& loadedInFlush) const;
+    // The highest generation of `moduleId` that is mapped, or 0. Main thread.
+    std::uint64_t MappedGeneration(const std::string& moduleId) const;
+    // The dependencies of the module named `moduleId` whose headers it includes (its config's
+    // Dependencies with include folders). Main thread.
+    std::vector<NativeModuleDependency> IncludedModulesOf(const std::string& moduleId) const;
+    // Writes one warning, and appends it to `output` when given, when `moduleId` keeps a mapped
+    // image while a module it includes mapped a newer generation after that image's load. Main thread.
+    void WarnOfOlderHeaders(const std::string& moduleId, std::string* output) const;
 
     // Written under m_SettleMutex (WaitForModuleBuilds reads it from other threads).
     bool m_Initialized = false;
@@ -425,12 +459,16 @@ private:
     // first build can use it. BuildOnly applies it to the build config when ready.
     MsvcToolchain m_Toolchain;
 
-    UniquePtr<FileWatchSubscription> m_WatchSubscription;
-    std::filesystem::path m_WatchDirectory;
+    // The sources of each configured module, as WatchSources built them. The watcher threads read
+    // them in OnFileChanged, so they change only while no subscription exists.
+    std::vector<NativeSourceTree> m_WatchedTrees;
 
     // Engine build interface + project paths for the async build (set by the editor).
     NativeBuildConfig m_BuildConfig;
     bool m_HaveConfig = false;
+    // The IDE presets of the project module wait for the toolchain detection: SetBuildConfig sets
+    // it, and the first Tick after the detection writes them (WriteIdeWorkspaceFiles). Main thread.
+    bool m_IdeWorkspacePending = false;
 
     // Package Cpp module configs (topo order), built + loaded before the project module.
     std::vector<NativeBuildConfig> m_PackageConfigs;
@@ -490,10 +528,14 @@ private:
     std::mutex m_SettleMutex;
     std::condition_variable m_SettleCondition;
     std::vector<std::string> m_ShippedModulesBuilding;
+    // Every module of the dispatched build, editor-only ones too. Main thread only.
+    std::vector<std::string> m_ModulesBuilding;
     std::vector<std::string> m_FailedShippedModules;
+    // ProjectHasUnbuiltScripts' value; written by LoadPrebuiltUserModule on the main thread.
+    bool m_ProjectHasUnbuiltScripts = false;
     // FirstBuildErrorLine's records, by module; written on the main thread beside
     // m_FailedShippedModules.
-    std::unordered_map<std::string, std::string> m_FirstBuildErrors;
+    FlatMap<std::string, std::string> m_FirstBuildErrors;
     bool m_ModuleLoadingSupported = true;
     std::thread::id m_TickThread;
     int m_SettleWaiters = 0;
@@ -505,14 +547,17 @@ private:
     BuildStartedCallback m_OnBuildStarted;
     ReloadHook m_OnBeforeReload;
     ReloadHook m_OnAfterReload;
-    ModuleRegistrationPurgeHandler m_ModulePurge;
+    Event<std::string_view, std::uint64_t> m_ModuleRegistrationPurge;
     ModuleReloadReconcileHandler m_ModuleReconcile;
     EditorModulePinReport m_EditorModulePinReport;
     ModuleImageObserver m_ImageObserver;
 
     // Per-module load generation (main thread): bumped at the top of every real
     // LoadModule attempt, stamped onto everything the module registers.
-    std::unordered_map<std::string, std::uint64_t> m_ModuleGenerations;
+    FlatMap<std::string, std::uint64_t> m_ModuleGenerations;
+    // For each loaded module, the mapped generation of each module it includes at its last load
+    // (main thread). A newer generation later means the module runs against older headers.
+    FlatMap<std::string, FlatMap<std::string, std::uint64_t>> m_IncludedGenerations;
 
     // Trailing-edge debounce: coalesce a burst of saves into one settled event.
     // m_PendingChange is atomic so the per-frame Tick() can early-out on the common
@@ -536,6 +581,7 @@ private:
         std::filesystem::path Dll;
         std::string ModuleId;
         std::filesystem::path BuildDir;
+        std::filesystem::path ActiveDir;
         NativeBuildResult Result;
         std::string FullDigest;
         std::string AbiDigest;
@@ -568,7 +614,11 @@ private:
     ModuleQuiesceCheck m_QuiesceCheck;
     // Module ids whose config carries the EditorSDK interface (editor-kind
     // package modules) — excluded from unload.
-    std::unordered_set<std::string> m_EditorModuleIds;
+    FlatSet<std::string> m_EditorModuleIds;
+
+    // One subscription per distinct watched folder. Declared last, so it ends first: its
+    // callback reads the members above, and the destructor waits for a running callback.
+    std::vector<UniquePtr<FileWatchSubscription>> m_WatchSubscriptions;
 };
 
 } // namespace NativeScripting

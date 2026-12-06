@@ -1,8 +1,10 @@
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRulePresets.h"
 
 #include "TerrainECS/TerrainDefaultSurfaceRules.h"
+#include "Types/FormatNumber.h"
 
 #include <iterator>
+#include <string>
 
 namespace GameEngine::TerrainECS
 {
@@ -22,7 +24,7 @@ constexpr float32 kTemperateRockSlopeMinDegrees = 70.0f;
 constexpr float32 kTemperateRockSlopeFeatherDegrees = 24.0f;
 constexpr float32 kSlopeDegreesMax = 90.0f;
 
-// Steep ground in degrees: full rock from 57 degrees, fading in from 32 degrees.
+// Steep ground in degrees: full rock from 57 degrees, fading in over the 25 degrees below.
 constexpr float32 kSteepSlopeMinDegrees = 57.0f;
 constexpr float32 kSteepSlopeFeatherDegrees = 25.0f;
 // Desert summits: the top of the relief range reads as bare rock. Fractions of the range.
@@ -55,14 +57,18 @@ Components::TerrainSurfaceRule SteepRock()
                           kSteepSlopeFeatherDegrees);
 }
 
+Components::TerrainSurfaceRule PolarSnow()
+{
+    return PlanetBandRule(kDefaultSnowSlot, Kind::LatitudeDegrees, kPolarCapLatitudeMin, kLatitudeDegreesMax,
+                          kPolarCapLatitudeFeather);
+}
+
 // The default planet rows with polar snow before rock, so cliffs at the poles stay rock. The
 // rock row reads slope in degrees; the default rows keep raw slope to equal the planet shading.
 TerrainSurfaceRulesEffect MakeTemperatePlanetRules(float32 minHeightMeters, float32 maxHeightMeters)
 {
     TerrainSurfaceRulesEffect fx = MakeDefaultPlanetSurfaceRules(minHeightMeters, maxHeightMeters);
-    fx.Rules[fx.RuleCount - 1] = PlanetBandRule(kDefaultSnowSlot, Kind::LatitudeDegrees,
-                                                kPolarCapLatitudeMin, kLatitudeDegreesMax,
-                                                kPolarCapLatitudeFeather);
+    fx.Rules[fx.RuleCount - 1] = PolarSnow();
     AppendRule(fx, PlanetBandRule(kDefaultRockSlot, Kind::SlopeDegrees, kTemperateRockSlopeMinDegrees,
                                   kSlopeDegreesMax, kTemperateRockSlopeFeatherDegrees));
     return fx;
@@ -114,11 +120,32 @@ constexpr TerrainSurfaceRulePreset kPresets[] = {
      TerrainDomain::Spherical, MakeBarrenPlanetRules},
 };
 
+// A whole number of degrees: "57°".
+std::string Degrees(float32 degrees)
+{
+    return FormatFixed(degrees, 0) + "\xC2\xB0"; // U+00B0 DEGREE SIGN
+}
+
 } // namespace
 
 std::span<const TerrainSurfaceRulePreset> TerrainSurfaceRulePresets()
 {
     return kPresets;
+}
+
+std::span<const TerrainSurfaceRuleTemplate> TerrainSurfaceRuleTemplates()
+{
+    static const TerrainSurfaceRuleTemplate kTemplates[] = {
+        {"Snow at the poles",
+         "Snow from " + Degrees(kPolarCapLatitudeMin) + " of latitude to each pole, fading in over "
+             + Degrees(kPolarCapLatitudeFeather) + ".",
+         true, PolarSnow},
+        {"Rock on steep ground",
+         "Rock from " + Degrees(kSteepSlopeMinDegrees) + " of slope, fading in over "
+             + Degrees(kSteepSlopeFeatherDegrees) + ".",
+         false, SteepRock},
+    };
+    return kTemplates;
 }
 
 } // namespace GameEngine::TerrainECS

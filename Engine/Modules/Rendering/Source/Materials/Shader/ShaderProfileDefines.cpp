@@ -13,6 +13,7 @@ namespace
 std::atomic<bool> s_CompatShaderProfile{false};
 std::atomic<bool> s_InterpolationFunctionsAvailable{false};
 std::atomic<bool> s_ClipDistancesAvailable{false};
+std::atomic<bool> s_FragmentQuadOperationsAvailable{false};
 }
 
 bool IsCompatShaderProfile()
@@ -45,11 +46,22 @@ void SetClipDistancesAvailable(bool available)
     s_ClipDistancesAvailable.store(available, std::memory_order_relaxed);
 }
 
+bool AreFragmentQuadOperationsAvailable()
+{
+    return s_FragmentQuadOperationsAvailable.load(std::memory_order_relaxed);
+}
+
+void SetFragmentQuadOperationsAvailable(bool available)
+{
+    s_FragmentQuadOperationsAvailable.store(available, std::memory_order_relaxed);
+}
+
 void ApplyShaderCompileProfile(const RendererProfile& profile)
 {
     SetCompatShaderProfile(profile.IsCompat());
     SetInterpolationFunctionsAvailable(profile.UseInterpolationFunctions);
     SetClipDistancesAvailable(profile.UseClipDistance);
+    SetFragmentQuadOperationsAvailable(profile.UseFragmentQuadOperations);
 }
 
 } // namespace Rendering

@@ -4,9 +4,9 @@
 backups/
 results/
 
-# Editor/runtime-generated derived caches for the test projects. The .assetdb is
-# a delete-safe cache (never authoritative) and .Cache holds compiled shaders;
-# both are rebuilt on open, so they must not be checked in.
+# Files the Editor writes for the harness's test projects. The harness projects
+# keep no settings in their .assetdb, so the Editor rebuilds it on open; .Cache
+# holds compiled shaders. Neither is checked in.
 */AssetDatabase.assetdb
 */.Cache/
 

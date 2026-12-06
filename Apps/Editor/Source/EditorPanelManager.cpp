@@ -5,6 +5,7 @@
 #include "Docking/FloatingFrameHost.h"
 #include "EditorPanelIds.h"
 #include "Editor/Registries/EditorPanelRegistry.h"
+#include "Editor/Settings/SettingsCategoryOpener.h"
 #include "Graph/GraphPanelFactory.h"
 #include "Panels/GraphPanel.h"
 #include "UI/ClassBackgroundImageQuery.h"
@@ -56,6 +57,20 @@ std::string ResolvePanelMenuIconFile(const UIManager& ui, const std::string& ico
     return file.empty() ? std::string{} : file.string();
 }
 } // namespace
+
+// A package's notice opens a Settings page by its registered id; the main window shows it.
+EditorPanelManager::EditorPanelManager()
+{
+    Editor::SetSettingsCategoryOpener([this](std::string_view categoryId) {
+        if (m_Windows && !m_Windows->empty())
+            ShowOrActivateSettingsPanelToRegistryCategory((*m_Windows)[0].get(), categoryId);
+    });
+}
+
+EditorPanelManager::~EditorPanelManager()
+{
+    Editor::SetSettingsCategoryOpener({});
+}
 
 std::vector<EditorPanelManager::PanelMenuEntry> EditorPanelManager::GetPanelMenuEntries() const
 {

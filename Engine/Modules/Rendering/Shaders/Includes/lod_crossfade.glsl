@@ -34,6 +34,9 @@ const uint kLodFadeIndexMask = 0x00FFFFFFu;
 // does not carry unused constants into its SPIR-V.
 #if defined(GE_LOD_FADE_PACKING) || defined(GE_LOD_CROSSFADE)
 
+// The fade code (weight and phase): bits 24..31 of the indirection word, and the
+// same bits of the location-14 varying, which does not carry the world tag.
+const uint  kLodFadeCodeMask    = ~kLodFadeIndexMask;
 const uint  kLodFadeWeightShift = 24u;
 const uint  kLodFadeWeightMask  = 0x7Fu;
 const uint  kLodFadeMaxWeight   = 127u;
@@ -48,6 +51,21 @@ const uint kLodFadeToLevelShift = 4u;
 #endif
 
 #ifdef GE_LOD_CROSSFADE
+
+// The location-14 varying is one flat uint (WGSL has no component qualifier): flag
+// bits 0..15, zero in 16..23, the fade code in 24..31. It does not carry the world
+// tag (flag bits 16..31, GPUInstanceDepthClass.h): no fragment stage reads the tag.
+const uint kLodFadeVaryingFlagsMask = 0x0000FFFFu;
+
+uint GE_LodFadePackVarying(uint instanceFlags, uint fadeCode)
+{
+    return (instanceFlags & kLodFadeVaryingFlagsMask) | (fadeCode & kLodFadeCodeMask);
+}
+
+uint GE_LodFadeCodeOf(uint packedVarying)
+{
+    return packedVarying & kLodFadeCodeMask;
+}
 
 // Screen-space ordered dither for the LOD crossfade. A transitioning instance
 // draws twice — incoming level with phase 0, outgoing with phase 1, both

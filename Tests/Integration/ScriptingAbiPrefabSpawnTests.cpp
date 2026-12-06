@@ -20,12 +20,14 @@
 #include "Scene/AssetManagerSceneResolver.h"
 #include "Scene/SceneIO.h"
 #include "Scripting/ECSABI.h"
+#include "Scripting/ScriptingABI.h"
 
 #include <gtest/gtest.h>
 
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -66,13 +68,13 @@ void EnsureProbeRegistered()
     ASSERT_TRUE(registered);
 }
 
-const GE_ECS_Interface_v2& EcsTable()
+const GE_ECS_Interface_v4& EcsTable()
 {
     const void* table = nullptr;
     uint32_t size = 0;
     EXPECT_EQ(GE_ECS_GetInterface(GE_ECS_ABI_VERSION_CURRENT, &table, &size), GE_Result_Ok);
-    EXPECT_GE(size, sizeof(GE_ECS_Interface_v2));
-    return *static_cast<const GE_ECS_Interface_v2*>(table);
+    EXPECT_GE(size, sizeof(GE_ECS_Interface_v4));
+    return *static_cast<const GE_ECS_Interface_v4*>(table);
 }
 
 GE_Handle HandleOf(ECS::World& world)
@@ -83,8 +85,7 @@ GE_Handle HandleOf(ECS::World& world)
 GE_ECS_Transform AbiTransform(const Components::Transform& transform)
 {
     GE_ECS_Transform out{};
-    const Mathematics::Matrix4x4 matrix = transform.ToMatrix4x4(transform.GetPosition() - Mathematics::WorldPosition{});
-    std::memcpy(out.matrix, matrix.Data(), sizeof(out.matrix));
+    std::memcpy(&out, &transform, sizeof(out));
     return out;
 }
 
@@ -182,7 +183,7 @@ TEST_F(ScriptingAbiPrefabSpawnTest, SpawnReturnsARootWhoseTreeMatchesThePrefab)
     ASSERT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, 0, &rootId), GE_Result_Ok) << Log();
     ASSERT_NE(rootId, 0u);
 
-    const ECS::EntityHandle root(rootId);
+    const ECS::EntityHandle root = ECS::EntityHandle::FromBits(rootId);
     EXPECT_EQ(world.GetEntityCount(), before + 3u);
     const auto* marker = world.GetComponent<Components::PrefabInstance>(root);
     ASSERT_NE(marker, nullptr);
@@ -203,6 +204,23 @@ TEST_F(ScriptingAbiPrefabSpawnTest, SpawnReturnsARootWhoseTreeMatchesThePrefab)
     EXPECT_EQ(children, 2u);
 }
 
+// The invalid handle as the parent makes a root: zero is "no entity" in the core and at the C interface, so
+// the value of Entity.None that a script passes is not refused as a dead parent.
+TEST_F(ScriptingAbiPrefabSpawnTest, SpawnUnderTheInvalidHandleMakesARoot)
+{
+    ECS::World world;
+    const GUID squad = LoadSceneHoldingTheSquad(world);
+    ASSERT_FALSE(squad.IsNull());
+    const GE_ECS_Transform at = AbiTransform(Components::Transform{});
+    GE_ECS_Entity rootId = 0;
+    ASSERT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, static_cast<GE_ECS_Entity>(ECS::EntityHandle{}.Bits()), &rootId),
+              GE_Result_Ok)
+        << Log();
+    const ECS::EntityHandle root = ECS::EntityHandle::FromBits(rootId);
+    ASSERT_TRUE(world.IsValid(root));
+    EXPECT_EQ(world.GetComponent<Components::Parent>(root), nullptr);
+}
+
 // A C# system runs with structural changes deferred: the spawn still creates the entities at once, and an
 // entity that existed before keeps its storage.
 TEST_F(ScriptingAbiPrefabSpawnTest, SpawnWhileChangesAreDeferredCreatesAtOnceAndMovesNoExistingEntity)
@@ -213,7 +231,7 @@ TEST_F(ScriptingAbiPrefabSpawnTest, SpawnWhileChangesAreDeferredCreatesAtOnceAnd
     const GE_ECS_Transform at = AbiTransform(Components::Transform{});
     GE_ECS_Entity firstId = 0;
     ASSERT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, 0, &firstId), GE_Result_Ok);
-    const ECS::EntityHandle first(firstId);
+    const ECS::EntityHandle first = ECS::EntityHandle::FromBits(firstId);
     const Components::Transform* firstTransform = world.GetComponent<Components::Transform>(first);
     ASSERT_NE(firstTransform, nullptr);
 
@@ -223,7 +241,7 @@ TEST_F(ScriptingAbiPrefabSpawnTest, SpawnWhileChangesAreDeferredCreatesAtOnceAnd
     EXPECT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, firstId, &secondId), GE_Result_Ok);
     EXPECT_EQ(world.GetEntityCount(), before + 3u);
     EXPECT_EQ(world.GetComponent<Components::Transform>(first), firstTransform);
-    const auto* parent = world.GetComponent<Components::Parent>(ECS::EntityHandle(secondId));
+    const auto* parent = world.GetComponent<Components::Parent>(ECS::EntityHandle::FromBits(secondId));
     ASSERT_NE(parent, nullptr);
     EXPECT_EQ(parent->Entity, first);
     world.SetDeferStructuralChanges(false);
@@ -240,7 +258,7 @@ TEST_F(ScriptingAbiPrefabSpawnTest, DespawnOfTheRootDestroysTheRootAndItsTree)
     const GE_ECS_Transform at = AbiTransform(Components::Transform{});
     GE_ECS_Entity rootId = 0;
     ASSERT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, 0, &rootId), GE_Result_Ok);
-    const ECS::EntityHandle root(rootId);
+    const ECS::EntityHandle root = ECS::EntityHandle::FromBits(rootId);
     const std::vector<ECS::EntityHandle> children = Components::ChildrenOf(world, root);
     ASSERT_EQ(children.size(), 2u);
 
@@ -265,7 +283,7 @@ TEST_F(ScriptingAbiPrefabSpawnTest, DespawnLeavesAChildThatWasMovedOutOfTheTree)
     const GE_ECS_Transform at = AbiTransform(Components::Transform{});
     GE_ECS_Entity rootId = 0;
     ASSERT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, 0, &rootId), GE_Result_Ok);
-    const ECS::EntityHandle root(rootId);
+    const ECS::EntityHandle root = ECS::EntityHandle::FromBits(rootId);
     const std::vector<ECS::EntityHandle> children = Components::ChildrenOf(world, root);
     ASSERT_EQ(children.size(), 2u);
     const ECS::EntityHandle moved = children[0];
@@ -292,6 +310,46 @@ TEST_F(ScriptingAbiPrefabSpawnTest, SpawnOfAPrefabThatIsNotLoadedReturnsNoRoot)
     EXPECT_EQ(EcsTable().SpawnPrefab(HandleOf(world), loose.GetData().data(), &at, 0, &rootId), GE_Result_NotFound);
     EXPECT_EQ(rootId, 0u);
     EXPECT_EQ(world.GetEntityCount(), 0u);
+}
+
+// A root spawned 300 km from the origin keeps its position's doubles bit for bit.
+TEST_F(ScriptingAbiPrefabSpawnTest, SpawnAt300KmKeepsTheDoubles)
+{
+    ECS::World world;
+    const GUID squad = LoadSceneHoldingTheSquad(world);
+    ASSERT_FALSE(squad.IsNull());
+    const Mathematics::WorldPosition far{300000.0001, 1200.0001, -299000.0001};
+    const GE_ECS_Transform at = AbiTransform(Components::Transform::FromTRS(far, Mathematics::Quaternion{},
+                                                                            Mathematics::Vector3{1.0f, 1.0f, 1.0f}));
+    GE_ECS_Entity rootId = 0;
+    ASSERT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, 0, &rootId), GE_Result_Ok) << Log();
+    const auto* transform = world.GetComponent<Components::Transform>(ECS::EntityHandle::FromBits(rootId));
+    ASSERT_NE(transform, nullptr);
+    EXPECT_EQ(transform->Position.X, far.X);
+    EXPECT_EQ(transform->Position.Y, far.Y);
+    EXPECT_EQ(transform->Position.Z, far.Z);
+}
+
+// A pose with a NaN is not a pose: the spawn is refused with the fix in the last error and makes no entity.
+TEST_F(ScriptingAbiPrefabSpawnTest, SpawnAtAPoseThatIsNotFiniteIsRefusedAndMakesNothing)
+{
+    ECS::World world;
+    const GUID squad = LoadSceneHoldingTheSquad(world);
+    ASSERT_FALSE(squad.IsNull());
+    const std::size_t before = world.GetEntityCount();
+    GE_ECS_Transform at = AbiTransform(Components::Transform{});
+    at.positionX = std::numeric_limits<double>::quiet_NaN();
+    GE_ECS_Entity rootId = 7;
+
+    EXPECT_EQ(EcsTable().SpawnPrefab(HandleOf(world), squad.GetData().data(), &at, 0, &rootId), GE_Result_InvalidArg);
+    EXPECT_EQ(rootId, 0u);
+    EXPECT_EQ(world.GetEntityCount(), before);
+    char text[512] = {};
+    int32_t length = 0;
+    ASSERT_EQ(GE_GetLastScriptError(text, static_cast<int32_t>(sizeof(text)), &length), GE_Result_Ok);
+    EXPECT_EQ(std::string_view(text, static_cast<std::size_t>(length)),
+              "EntityCommands.Spawn: `at` is not a pose: a value of its position or its basis is NaN or infinite. "
+              "Give it a position, a rotation and a scale within the float range");
 }
 
 } // namespace

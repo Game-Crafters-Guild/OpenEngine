@@ -1,6 +1,7 @@
 #include "PlayerApplication.h"
 #include "PlayerHdrOptions.h"
 #include "PlayerLog.h"
+#include "PlayerFileOpenList.h"
 #include "PlayerRunOptions.h"
 #include "Core/EngineLoggerBridge.h"
 #include "Core/Application.h"
@@ -17,6 +18,7 @@
 #include "Scripting/ScriptsConfig.h"
 #include "Scripting/ScriptingABI.h"
 #include "Scripting/ECSABI.h"
+#include "Types/PathUtils.h"
 #include "ECS/ECS.h"
 #include "ECS/Component/ComponentRegistry.h"
 #if GE_PLAYER_MOVIE_RECORDER
@@ -229,7 +231,7 @@ std::optional<GameEngine::Video::VideoWriterOptions> ParseMovieOptions(int argc,
         {
             uint64_t width = 0;
             if (i + 1 < argc && GameEngine::TryParsePlayerUint64(argv[++i], width) && width > 0)
-                options.width = static_cast<uint32_t>(std::min<uint64_t>(width, 16384ull));
+                options.width = static_cast<uint32_t>(std::min<uint64_t>(width, GameEngine::kMaxPlayerFrameExtent));
             else
                 Logger::Log::Error("Player: --movie-width requires a positive pixel width");
         }
@@ -237,7 +239,7 @@ std::optional<GameEngine::Video::VideoWriterOptions> ParseMovieOptions(int argc,
         {
             uint64_t height = 0;
             if (i + 1 < argc && GameEngine::TryParsePlayerUint64(argv[++i], height) && height > 0)
-                options.height = static_cast<uint32_t>(std::min<uint64_t>(height, 16384ull));
+                options.height = static_cast<uint32_t>(std::min<uint64_t>(height, GameEngine::kMaxPlayerFrameExtent));
             else
                 Logger::Log::Error("Player: --movie-height requires a positive pixel height");
         }
@@ -380,7 +382,7 @@ static int PlayerMainImpl(int argc, char** argv)
 #endif
     if (configFromArgs && !std::filesystem::exists(configPath))
     {
-        Logger::Log::Error("Player: --config '{}' not found", configPath.string());
+        Logger::Log::Error("Player: --config '{}' not found", GameEngine::PathToUtf8(configPath));
         return 1;
     }
     ApplyWindowModeOverrides(argc, argv, gameConfig);
@@ -396,10 +398,18 @@ static int PlayerMainImpl(int argc, char** argv)
     const bool allowRuntimeHdrToggle = hdrOptions.AllowRuntimeToggle;
 
     // --headless: no window, render device, audio device or input device; the
-    // project's scene, scripts and systems run on a fixed step paced to real time.
+    // project's scene, scripts and systems run on a fixed step paced to real time,
+    // or as fast as the machine allows with --unpaced.
     const std::optional<GameEngine::PlayerRunOptions> runOptions =
-        GameEngine::ParsePlayerRunOptions(argc, argv, std::getenv("GE_AUDIO_OUTPUT"));
+        GameEngine::ParsePlayerRunOptions(argc, argv, launchCwdEc ? std::filesystem::path() : launchCwd);
     if (!runOptions)
+        return 1;
+
+    // --file-open-list: the list file is created and the record starts here; the list is written when this function
+    // returns, after the application is destroyed. A path under the folder of game.config is listed relative to it.
+    const std::optional<GameEngine::PlayerFileOpenList> fileOpenList =
+        GameEngine::PlayerFileOpenList::Start(runOptions->FileOpenListPath, configPath.parent_path());
+    if (!fileOpenList)
         return 1;
 
     // The standalone Player is a runtime, not a dev tool: it should never spawn
@@ -421,12 +431,14 @@ static int PlayerMainImpl(int argc, char** argv)
     appConfig.WindowHeight = gameConfig.windowHeight;
     appConfig.Fullscreen = (gameConfig.windowMode != GameEngine::WindowMode::Windowed);
     appConfig.Headless = runOptions->Headless;
+    appConfig.HeadlessUnpaced = runOptions->Unpaced;
     appConfig.AudioOutput = runOptions->AudioOutput;
     // Resolve the asset root to an absolute path. A relative value from the
     // command line resolves against the LAUNCH cwd (where the user ran the
     // command); without one, the root is the Assets/ the build staged.
     std::filesystem::path assetRoot = GameEngine::ApplicationPaths::GetInstallAssetsRoot();
-    if (std::optional<std::filesystem::path> cliAssetRoot = ParseAssetRoot(argc, argv))
+    const std::optional<std::filesystem::path> cliAssetRoot = ParseAssetRoot(argc, argv);
+    if (cliAssetRoot)
     {
         assetRoot = *cliAssetRoot;
         if (assetRoot.is_relative() && !launchCwdEc)
@@ -507,14 +519,17 @@ static int PlayerMainImpl(int argc, char** argv)
     // in ScriptManager. A configured-but-missing assembly is a loud error
     // (incomplete package / stale config), then the CLR stays off rather than
     // falling back to the dev compile pipeline.
-    const GameEngine::PackagedGameLayout packagedLayout =
-        GameEngine::DetectPackagedGameLayout(StagedContentRoot(), gameConfig.scriptAssemblyPath);
+    // Only a run that names its asset root looks for the project's editor-built scripts.
+    const std::filesystem::path developmentAssetRoot =
+        cliAssetRoot ? std::filesystem::path(appConfig.AssetDirectory) : std::filesystem::path();
+    const GameEngine::PackagedGameLayout packagedLayout = GameEngine::DetectPackagedGameLayout(
+        StagedContentRoot(), gameConfig.scriptAssemblyPath, developmentAssetRoot);
     if (packagedLayout.IsPackaged)
     {
         Logger::Log::Info(
             "Player: packaged game layout detected (game.config + Assets/.assetmanifest at '{}') "
             "— packaged script mode, runtime compilation disabled",
-            packagedLayout.ContentRoot.string());
+            GameEngine::PathToUtf8(packagedLayout.ContentRoot));
     }
     // A Player built without C# scripting loads no assembly, so a missing one is not an error.
 #if GE_ENABLE_SCRIPTING
@@ -523,8 +538,18 @@ static int PlayerMainImpl(int argc, char** argv)
     {
         Logger::Log::Error(
             "Player: game.config scriptAssemblyPath '{}' not found at '{}' — managed "
-            "scripts will not load (repackage the game or fix game.config)",
-            gameConfig.scriptAssemblyPath, packagedLayout.PrebuiltScriptAssembly.string());
+            "scripts will not load. A relative path resolves against '{}', also when --config names "
+            "another game.config. Correct the path, remove scriptAssemblyPath from game.config "
+            "if the game has no C# scripts, or package the game again",
+            gameConfig.scriptAssemblyPath, GameEngine::PathToUtf8(packagedLayout.PrebuiltScriptAssembly),
+            GameEngine::PathToUtf8(packagedLayout.ContentRoot));
+    }
+    if (!useNativeAOT && gameConfig.scriptAssemblyPath.empty() && packagedLayout.PrebuiltScriptAssemblyExists)
+    {
+        Logger::Log::Info(
+            "Player: loads the C# scripts in '{}', which the editor built for the project. The Player does "
+            "not compile scripts: to change them, open the project in the editor, which builds them again",
+            GameEngine::PathToUtf8(packagedLayout.PrebuiltScriptAssembly));
     }
 #endif
 
@@ -560,17 +585,6 @@ static int PlayerMainImpl(int argc, char** argv)
     }
 #endif
 
-    // --screenshot <path>: one-shot FinalColor readback -> PNG -> exit (unattended verification).
-    std::string screenshotPath;
-    for (int i = 1; i + 1 < argc; ++i)
-    {
-        if (std::string(argv[i]) == "--screenshot")
-        {
-            screenshotPath = argv[i + 1];
-            break;
-        }
-    }
-
     // Create and run the player application. Managed GameSystems tick through
     // ManagedSystemBridge in BOTH script modes (NativeAOT and CoreCLR packaged);
     // the Player has no PlayModeDriver to do it.
@@ -580,11 +594,13 @@ static int PlayerMainImpl(int argc, char** argv)
 #if GE_PLAYER_MOVIE_RECORDER
         movieOptions,
 #endif
-        runOptions->QuitAfterFrames, allowRuntimeHdrToggle, screenshotPath);
+        runOptions->QuitAfterFrames, allowRuntimeHdrToggle, runOptions->ScreenshotPath,
+        runOptions->TextureListPath, runOptions->StartUnfocused);
     if (runOptions->Headless)
     {
         app.SetFixedFrameRate(runOptions->HeadlessFps);
-        Logger::Log::Info("Player: headless, fixed step {} fps{}", runOptions->HeadlessFps,
+        Logger::Log::Info("Player: headless, fixed step {} fps{}{}", runOptions->HeadlessFps,
+                          runOptions->Unpaced ? ", unpaced" : "",
                           runOptions->QuitAfterFrames > 0
                               ? ", quits after " + std::to_string(runOptions->QuitAfterFrames) + " frames"
                               : std::string());

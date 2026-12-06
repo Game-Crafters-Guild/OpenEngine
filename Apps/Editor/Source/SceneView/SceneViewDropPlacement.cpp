@@ -3,14 +3,17 @@
 #include "Components/Hierarchy.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
+#include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/ECS.h"
 #include "ECS/Components.h"
-#include "Mathematics/Geometry.h"
-#include "Mathematics/Ray.h"
+#include "EditorContext.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/WorldRay.h"
 #include "Physics/PhysicsQuery.h"
 #include "PhysicsECS/PhysicsWorldService.h"
 #include "Picking/ScenePick.h"
+#include "SceneView/SceneViewController.h"
 #include "AssetCore/AssetTypes.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
@@ -59,15 +62,13 @@ bool HasDisabledInAncestryOrSelf(ECS::World& world, ECS::EntityHandle entity)
 
 } // namespace
 
-SceneViewDropPoint ResolveSceneViewDropPoint(const Mathematics::Ray3D& cameraRay,
+SceneViewDropPoint ResolveSceneViewDropPoint(const Mathematics::WorldRay& cameraRay,
                                              ECS::World& world,
                                              std::span<const ECS::EntityHandle> ignoreEntities)
 {
     using namespace GameEngine::Mathematics;
 
-    Ray3D ray{};
-    ray.origin = cameraRay.origin;
-    ray.direction = NormalizeDir(cameraRay.direction);
+    const WorldRay ray{cameraRay.Origin, NormalizeDir(cameraRay.Direction)};
     SceneViewDropPoint point;
 
     // Physics first: takes priority over the visible mesh because a collision
@@ -76,14 +77,13 @@ SceneViewDropPoint ResolveSceneViewDropPoint(const Mathematics::Ray3D& cameraRay
     if (auto* phys = PhysicsECS::PhysicsWorldService::TryGet())
     {
         Physics::RayCastQuery q{};
-        q.origin = WorldPosition::FromVector3(ray.origin);
-        q.direction = ray.direction;
+        q.origin = ray.Origin;
+        q.direction = ray.Direction;
         q.maxDistance = 1.0e6f;
         Physics::RayCastResult hit{};
         if (phys->RayCast(q, hit) && hit.HasHit())
         {
-            // The drop point is a 32-bit position: the subtraction rounds the exact hit point once.
-            point.Position = hit.hitPoint - WorldPosition{};
+            point.Position = hit.hitPoint;
             return point;
         }
     }
@@ -105,27 +105,34 @@ SceneViewDropPoint ResolveSceneViewDropPoint(const Mathematics::Ray3D& cameraRay
         return point;
     }
 
-    float tPlane = 0.0f;
-    Vector3 planeHit{};
-    const Vector3 planeN(0.0f, 1.0f, 0.0f);
-    const Vector3 planeO(0.0f, 0.0f, 0.0f);
-    if (IntersectRayPlane(ray, planeO, planeN, tPlane, planeHit) && tPlane >= 0.0f)
+    // The y = 0 plane, solved in double from the exact origin. A ray within 1e-4 of parallel to it misses it.
+    constexpr float kParallelDirectionY = 1.0e-4f;
+    if (std::fabs(ray.Direction.y) >= kParallelDirectionY)
     {
-        point.Position = planeHit;
-        return point;
+        const double t = -ray.Origin.Y / static_cast<double>(ray.Direction.y);
+        if (t >= 0.0)
+        {
+            point.Position = ray.Origin + Vector3F64(ray.Direction) * t;
+            point.Position.Y = 0.0;
+            return point;
+        }
     }
 
-    point.Position = RayPointAt(ray, kFallbackAlongRayDistance);
+    point.Position = ray.Origin + ray.Direction * kFallbackAlongRayDistance;
     return point;
 }
 
-SceneViewDropMesh PickSceneViewDropMesh(const Mathematics::Ray3D& cameraRay,
+void PlaceDroppedRoot(ECS::World& world, ECS::EntityHandle root, const Mathematics::WorldPosition& position)
+{
+    if (auto* xf = world.GetComponentForWrite<Components::Transform>(root))
+        xf->Position = position;
+}
+
+SceneViewDropMesh PickSceneViewDropMesh(const Mathematics::WorldRay& cameraRay,
                                         ECS::World& world,
                                         std::span<const ECS::EntityHandle> ignoreEntities)
 {
-    Mathematics::Ray3D ray{};
-    ray.origin = cameraRay.origin;
-    ray.direction = NormalizeDir(cameraRay.direction);
+    const Mathematics::WorldRay ray{cameraRay.Origin, NormalizeDir(cameraRay.Direction)};
 
     Scene::PickOptions pickOpts;
     pickOpts.IncludeTerrain = false;
@@ -138,6 +145,19 @@ SceneViewDropMesh PickSceneViewDropMesh(const Mathematics::Ray3D& cameraRay,
     mesh.Entity = pick.Best.Entity;
     mesh.Pending = pick.Best.MeshBvhPending;
     return mesh;
+}
+
+Engine::Renderer::RenderServices* ResolveSceneViewRenderServices(const SceneViewController* controller,
+                                                                 const EditorContext* context)
+{
+    if (controller)
+    {
+        if (Engine::Renderer::RenderServices* renderServices = controller->GetRenderServices())
+            return renderServices;
+    }
+    if (context && context->RenderServices)
+        return context->RenderServices;
+    return EngineCore::GetInstance().GetRenderServices();
 }
 
 bool IsPlacedModelFile(const std::filesystem::path& file)

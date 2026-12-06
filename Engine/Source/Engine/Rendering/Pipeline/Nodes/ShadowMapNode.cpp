@@ -387,7 +387,7 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
     *sd.Ptr = ShadowDataGPU{};
     // A terrain map published after this node (CBTRender declared later) is written into this
     // upload by the feature, so the declare order does not decide whether the term arrives.
-    feature->AttachShadowDataUpload(viewId, d.Frame.FrameIndex(), sd.Ptr);
+    feature->AttachShadowDataUpload(viewId, d.Frame.FrameIndex(), sd.Ptr, *rs);
     d.PublishBuffer(m_BufferRef.empty() ? std::string(Names::Res::ShadowData) : m_BufferRef,
                     {sd.Buffer, sd.Offset, sizeof(ShadowDataGPU), /*Graph*/ {}});
 
@@ -419,7 +419,7 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
         rs->EmitProducerDepthCommandsForView(viewId);
         FeatureDeclareContext fctx = rs->MakeFeatureDeclareContext(
             d.Frame, viewId, m_NumCascades, PunctualResolution(), /*directionalLightDirWS=*/nullptr,
-            [&d](const char* suffix) { return d.PassName(suffix); });
+            &d);
         feature->Declare(d.Frame, *rs, fctx);
         return; // zeroed ShadowData already published
     }
@@ -477,7 +477,7 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
     // nothing caches after Declare.
     FeatureDeclareContext fctx = rs->MakeFeatureDeclareContext(
         d.Frame, viewId, m_NumCascades, PunctualResolution(), shadowLight->directionWS,
-        [&d](const char* suffix) { return d.PassName(suffix); });
+        &d);
     feature->Declare(d.Frame, *rs, fctx);
 
     // ShadowData content AFTER Declare: the cascade declares just committed
@@ -491,53 +491,35 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
     feature->BuildShadowDataGPU(cascadeFrame, viewId, *rs, d.Frame, m_RGFrameCounter++, gpuData);
     *sd.Ptr = gpuData;
 
-    // MSM moments chain (5e): compute-preferred, declared only when MSM4 is
-    // the live filter. PCSS frames keep the world arm's read-only import —
-    // nothing writes, so its declared ShaderResource state stays truthful.
-    // The old graph's sticky-import + world-pass-invalidation dance was made structural
-    // now: imports dedup by physical handle (the node's import here and the
-    // world arm's land on ONE resource id), a recreated physical is simply a
-    // new import next frame, and the world's declared moments Read schedules
-    // the General -> ShaderReadOnly transition the old comments agonized
-    // over. The graphics 3-pass fallback is NOT ported: every shipping
-    // device takes the compute path; PCSS covers the remainder until a
-    // counterexample shows up.
+    // MSM moments chain: one compute pass per cascade, declared only when MSM4 is the live filter.
+    // The node imports the pooled array and publishes it in the view's frame record; the world
+    // pass's sampled read of that one id orders the cascade writes before the draw.
     const ShadowFilterQuality requestedFilter = feature->ResolveRequestedFilterQuality(*rs, viewId);
     const bool msmActive = requestedFilter == ShadowFilterQuality::MSM4 &&
                            m_MsmCascadeComputePipelineId.IsValid();
-    // EnsureMsmMomentsForView's not-MSM4 branch is what FREES a previously
-    // allocated per-view moments array (32-128 MB) — call it when MSM is
-    // active OR when the quality moved OFF MSM4, but never for
-    // MSM4-with-no-usable-pipeline (headless/shader decline), which would
-    // allocate an array with no producer.
-    if (msmActive || requestedFilter != ShadowFilterQuality::MSM4)
-    {
-        bool momentsRecreated = false;
-        feature->EnsureMsmMomentsForView(viewId, *rs, &momentsRecreated);
-        (void)momentsRecreated; // structural under handle-dedup
-    }
+    // The persistent pool owns the moments array (8 bytes a texel: 2, 8 or 32 MiB a cascade layer at a
+    // MomentsResolution of 512, 1024 or 2048). A view that does not import it lets the pool age it out.
+    // A switch away from MSM4 forgets the adopted array: the first frame back shades through the fallback.
+    if (requestedFilter != ShadowFilterQuality::MSM4)
+        feature->AdoptPooledMsmMoments(viewId, Rendering::TextureHandle{}, d.Frame);
     if (msmActive)
     {
-        const auto momentsTex = feature->GetMsmMomentsTexture(viewId);
         const RenderGraph::RGTexture depthArr = rs->GetShadowMapArrayRG(d.Frame, viewId);
-        if (momentsTex.IsValid() && depthArr.IsValid())
+        if (depthArr.IsValid())
         {
             const auto& cfgLive = feature->GetConfig();
             const std::string momentsName =
                 "MsmMoments.View" + std::to_string(static_cast<uint32_t>(viewId));
-            const RenderGraph::RGTexture moments = d.Frame.ImportExternalTexture(
-                momentsName.c_str(), momentsTex, Rendering::ResourceState::ShaderResource,
-                Rendering::TextureFormat::R16G16B16A16_UNORM, 1, cfgLive.NumCascades);
+            Rendering::TextureDesc momentsDesc = feature->MsmMomentsDesc();
+            momentsDesc.debugName = momentsName.c_str();
+            const RenderGraph::RGTexture moments = d.Frame.ImportPersistentTexture(momentsName.c_str(), momentsDesc);
+            feature->AdoptPooledMsmMoments(
+                viewId, moments.IsValid() ? d.Frame.PhysicalTexture(moments) : Rendering::TextureHandle{}, d.Frame);
             if (moments.IsValid())
             {
-                // Layout truthfulness: the import declares ShaderResource, so
-                // the frame must END there even when no world pass samples the
-                // moments this frame (empty view, keyword-less world) — the
-                // storage writes are cull-exempt and would otherwise strand
-                // written layers in General while next frame's import again
-                // claims ShaderReadOnly. The export transition homogenizes;
-                // on steady frames the world's read already did, and it
-                // collapses to a no-op.
+                rs->PublishMsmMoments(fctx.Seam, d.Frame, viewId, moments);
+                // The frame ends with every layer in ShaderReadOnly also when no world pass samples the
+                // array, so the layout the pool records for the next import is the one the layers hold.
                 d.Frame.MarkOutput(moments, RenderGraph::RGImageLayout::ShaderReadOnly);
                 const uint32_t momentsRes = std::max(1u, cfgLive.MomentsResolution);
                 const uint32_t depthRes = std::max(1u, cfgLive.Resolution);
@@ -569,7 +551,10 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
                         {
                             auto* device = ctx.GetDevice();
                             auto* cl = ctx.Cmd;
-                            if (!device || !cl || !m_MsmCascadeComputePipelineId.IsValid())
+                            // The pool's one-layer view of layer c, the range this pass declares.
+                            const Rendering::TextureViewHandle layerView =
+                                ctx.GetOrCreatePooledMipView(moments, 0u, c);
+                            if (!device || !cl || !m_MsmCascadeComputePipelineId.IsValid() || !layerView.IsValid())
                                 return;
                             const auto momentsPhysical = ctx.GetTexture(moments);
                             const auto depthPhysical = ctx.GetTexture(depthArr);
@@ -605,12 +590,13 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
                                     wdesc.AddCombinedImageSampler("uDepth", depthPhysical,
                                                                   m_MsmDepthSampler);
                                 wdesc.Flush();
-                                // Moments write target (uMoments) — storage image,
-                                // outside NamedDescriptorWriter's coverage; resolve
-                                // its set0 index by reflected name.
-                                Detail::BindStorageImageByName(device, set0,
-                                                               *m_MsmCascadeComputeMeta,
-                                                               "uMoments", momentsPhysical);
+                                // uMoments binds the one-layer view of layer c, the range
+                                // this pass declares; the shader stores at layer 0 of it.
+                                uint32_t momentsBinding = 0;
+                                Rendering::DescriptorType reflectedType{};
+                                if (Rendering::TryGetSet0BindingByName(*m_MsmCascadeComputeMeta, "uMoments",
+                                                                       momentsBinding, reflectedType))
+                                    device->UpdateStorageImageBinding(set0, momentsBinding, layerView);
                                 cl->BindDescriptorSet(0, set0, pipe);
                             }
 

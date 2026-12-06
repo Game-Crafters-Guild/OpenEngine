@@ -99,7 +99,10 @@ namespace Platform { class Window; }
     void SetOnShowVcsLog(std::function<void(const std::filesystem::path&)> callback);
     void SetOnVcsRevert(std::function<void(const std::filesystem::path&)> callback);
     void SetOnShowDiff(std::function<void(const std::filesystem::path&)> callback);
-	
+    // Runs the item that another module registered for folders under the command id, on the folder.
+    // Returns false when the id is not a registered folder item.
+    void SetOnRunDirectoryItem(std::function<bool(uint32_t, const std::filesystem::path&)> callback);
+
     // Shows `path` (an asset path, resolved through the asset manager when relative) selected
     // in the operating system's file manager: the asset menu's Show in Explorer.
     static void ShowInFileManager(const std::filesystem::path& path);
@@ -133,6 +136,7 @@ namespace Platform { class Window; }
     std::function<void(const std::filesystem::path&)> m_OnShowVcsLog;
     std::function<void(const std::filesystem::path&)> m_OnVcsRevert;
     std::function<void(const std::filesystem::path&)> m_OnShowDiff;
+    std::function<bool(uint32_t, const std::filesystem::path&)> m_OnRunDirectoryItem;
 };
 
 } // namespace GameEngine

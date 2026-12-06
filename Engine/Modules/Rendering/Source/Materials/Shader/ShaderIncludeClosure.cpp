@@ -2,48 +2,42 @@
 
 #include "ShaderSourceCache.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Rendering/Materials/MaterialShaderIncludeRoots.h"
+#include "Types/Fnv1a.h"
+
+#include <string_view>
 
 namespace GameEngine { namespace Rendering {
 
 uint64_t HashShaderBytes(const void* data, size_t size, uint64_t seed)
 {
-    const uint8_t* b = static_cast<const uint8_t*>(data);
-    constexpr uint64_t prime = 1099511628211ull;
-    uint64_t h = seed;
-    for (size_t i = 0; i < size; ++i)
-    {
-        h ^= static_cast<uint64_t>(b[i]);
-        h *= prime;
-    }
-    return h;
+    return Hashing::Fnv1a64(data, size, seed);
 }
 
 uint64_t HashShaderString(uint64_t seed, const std::string& s)
 {
-    uint64_t h = HashShaderBytes(s.data(), s.size(), seed);
+    const uint64_t h = Hashing::Fnv1a64(std::string_view(s), seed);
     const uint8_t delim = 0xFF;
-    return HashShaderBytes(&delim, 1, h);
+    return Hashing::Fnv1a64(&delim, 1, h);
 }
 
-// One pass, no intermediate copy of the source: this runs on every compile-key
-// construction, cache HITS included, so a second full-source pass would be real
-// startup cost (a strip-comments-then-scan version measured 5x slower).
-//
-// A directive counts only when `#` is the first non-blank character on its line —
-// what the preprocessor honours, and it also skips the commented-out usage
-// examples the includes carry (Includes/light_packed_fields.glsl documents itself
-// as `//     #include "light_packed_fields.glsl"`). A directive buried inside a
-// `/* */` block WOULD still be scanned; nothing in the shader tree does that (233
-// sources checked), and the failure mode is an extra file in the key, never a
-// missing one.
-//
-// The macro form (`#include GE_VERTEX_MODIFIER_PATH`, left in adapter_vertex.glsl
-// when no vertex modifier is bound) has no quoted operand and is skipped — those
-// files reach the key only when the composer substitutes a literal, and are
-// otherwise left to the cache-info revalidation.
+namespace {
+
+// The first position at or after `position` that is not a space, a tab or a carriage return, or `lineEnd`.
+size_t SkipBlanks(const std::string& text, size_t position, size_t lineEnd)
+{
+    while (position < lineEnd && (text[position] == ' ' || text[position] == '\t' || text[position] == '\r'))
+        ++position;
+    return position;
+}
+
+} // namespace
+
+// One pass with no copy of the source: every compile key, cache hits included, runs this scan.
+// A directive counts only when `#` is the first non-blank character of its line. A directive in a `/* */`
+// block still counts (an extra file in the key, never a missing one); the macro form has no operand and is skipped.
 std::vector<std::string> ScanShaderIncludeDirectives(const std::string& src)
 {
     std::vector<std::string> operands;
@@ -54,22 +48,15 @@ std::vector<std::string> ScanShaderIncludeDirectives(const std::string& src)
         if (lineEnd == std::string::npos)
             lineEnd = src.size();
 
-        size_t p = lineStart;
-        auto skipBlanks = [&]() {
-            while (p < lineEnd && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r'))
-                ++p;
-        };
-        skipBlanks();
+        size_t p = SkipBlanks(src, lineStart, lineEnd);
         if (p < lineEnd && src[p] == '#')
         {
-            ++p;
-            skipBlanks();
+            p = SkipBlanks(src, p + 1, lineEnd);
             static constexpr char kInclude[] = "include";
             const size_t kLen = sizeof(kInclude) - 1;
             if (lineEnd - p >= kLen && src.compare(p, kLen, kInclude) == 0)
             {
-                p += kLen;
-                skipBlanks();
+                p = SkipBlanks(src, p + kLen, lineEnd);
                 if (p < lineEnd && (src[p] == '"' || src[p] == '<'))
                 {
                     const char close = src[p] == '"' ? '"' : '>';
@@ -118,10 +105,8 @@ void CollectFromOperands(const std::vector<std::string>& operands,
         const ShaderSourceCache::EntryPtr entry = cache.Read(resolved->Candidate, resolved->Key);
         if (!entry)
         {
-            // Exists but unreadable. Fold a distinct marker so the key still
-            // moves, and leave it OUT of `covered` so the cache-info
-            // revalidation keeps checking it -- then the compile itself reports
-            // the unreadable include loudly.
+            // The file exists but cannot be read: a marker moves the key, and the file stays out of `covered`
+            // so that the cache-hit check reads it again and the compile reports it.
             out.paths.push_back(resolved->Key + "<unreadable>");
             out.hashes.push_back(0);
             continue;

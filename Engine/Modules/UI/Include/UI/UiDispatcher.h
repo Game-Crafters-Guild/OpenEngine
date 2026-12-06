@@ -52,15 +52,15 @@ public:
         m_Closed = true;
     }
     void Drain() override {
-        // Debug-only: capture the owner thread on first Drain and enforce thereafter
-        #ifdef _DEBUG
+        // Capture the owner thread on the first Drain and enforce it thereafter.
+#if GE_DEBUG_INSTRUMENTATION
         if (!m_OwnerCaptured) {
             m_OwnerThread = std::this_thread::get_id();
             m_OwnerCaptured = true;
         } else {
             assert(std::this_thread::get_id() == m_OwnerThread && "UiDispatcher::Drain must be called from the same thread that first drained (UI thread)");
         }
-        #endif
+#endif
 
         // Enforce the documented no-reentry contract. Drain is UI-thread-only, so a simple
         // bool guard suffices. A nested Drain (e.g. a posted lambda re-enters UIManager
@@ -95,11 +95,11 @@ private:
     std::vector<std::function<void()>> m_DrainBuf; // persistent buffer for Drain(); UI thread only
     bool m_Draining = false; // re-entry guard (UI thread only)
 
-    // Debug-only owner thread enforcement for Drain
-    #ifdef _DEBUG
+    // Owner-thread check state, keyed to the engine ABI switch.
+#if GE_DEBUG_INSTRUMENTATION
     std::thread::id m_OwnerThread{};
     bool m_OwnerCaptured = false;
-    #endif
+#endif
 };
 
 

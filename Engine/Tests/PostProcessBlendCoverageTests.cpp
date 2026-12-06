@@ -12,6 +12,7 @@
 #include "Components/Rendering/PostProcessEffects/ExposureAdjustmentEffect.h"
 #include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
 #include "Components/Rendering/PostProcessEffects/ScreenSpaceReflectionsEffect.h"
+#include "Components/Rendering/PostProcessEffects/VignetteEffect.h"
 #include "Components/Rendering/PostProcessEffects/VolumetricFogEffect.h"
 #include "Components/Rendering/Look.h"
 #include "Engine/Rendering/ColorGradeParamsUBO.h"
@@ -20,14 +21,20 @@
 #include "Rendering/Core/NamedPushConstantWriter.h"
 #include "Rendering/Passes/TonemapPass.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Mathematics/Vector3F64.h"
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
 
 #include <gtest/gtest.h>
 
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,11 +44,10 @@
 #include <fstream>
 #include <functional>
 #include <limits>
-#include <map>
 #include <span>
 #include <sstream>
 #include <string>
-#include <unordered_set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -71,7 +77,7 @@ SettingsBlendGroupMask ContributingGroups(bool colorGrade, bool heightFog, bool 
 // does NOT carry from b. Adding a field here is a statement that it must not
 // blend across volumes — anything reflected but neither blended nor listed
 // fails the coverage test below.
-const std::unordered_set<std::string> kDeliberatelyUnblended = {
+const std::vector<std::string> kDeliberatelyUnblendedNames = {
     // Camera-stamped lens fields: applied after blending from the active
     // camera (ApplyCameraExposure), never volume-blended.
     "dofFocusDistance",
@@ -86,7 +92,7 @@ const std::unordered_set<std::string> kDeliberatelyUnblended = {
 
 // Derived gates and aliases: computed from stored members at read time, so
 // their blend coverage is their members'.
-const std::unordered_set<std::string> kComputedReads = {
+const std::vector<std::string> kComputedReadNames = {
     "bloomLensDirtActive", "bloomHighlightsActive", "halationActive", "bloomScatteringActive",
     "scatteringOctave4Active", "scatteringOctave5Active", "scatteringOctave6Active", "scatteringOctave7Active", "scatteringOctave8Active",
     "bloomOctave4Active", "bloomOctave5Active", "bloomOctave6Active",
@@ -101,6 +107,17 @@ const std::unordered_set<std::string> kComputedReads = {
     "atmosphericCloudActive", "volumetricCloudsActive",
     "bloomIntensity", "volumetricFogIntensity",
 };
+
+GameEngine::FlatSet<std::string> NameSet(const std::vector<std::string>& names)
+{
+    GameEngine::FlatSet<std::string> set;
+    for (const std::string& name : names)
+        set.Insert(name);
+    return set;
+}
+
+const GameEngine::FlatSet<std::string> kDeliberatelyUnblended = NameSet(kDeliberatelyUnblendedNames);
+const GameEngine::FlatSet<std::string> kComputedReads = NameSet(kComputedReadNames);
 
 // Word-fill a settings struct with a sentinel that is a valid, unusual float
 // (and a nonzero int) so every stored field differs from its default.
@@ -144,7 +161,7 @@ TEST(PostProcessBlendCoverage, EveryReflectedFieldBlendsOrIsExcluded)
 
     for (const std::string& name : PostProcessSettings::ReadableFieldNames())
     {
-        if (kDeliberatelyUnblended.count(name) || kComputedReads.count(name))
+        if (kDeliberatelyUnblended.Contains(name) || kComputedReads.Contains(name))
             continue;
         float expected = 0.0f;
         float actual = 0.0f;
@@ -196,7 +213,6 @@ TEST(PostProcessSettingsWrite, ReadableFieldNamesMatchGoldenSet)
     "fogGlowScatter", "fogGlowFadeStart", "fogGlowFadeEnd", "fogGlowTintR",
     "fogGlowTintG", "fogGlowTintB", "halationIntensity", "halationRadius",
     "halationTintR", "halationTintG", "halationTintB", "look",
-    "nightTintStrength", "nightTintR", "nightTintG", "nightTintB",
     "chromaticAberrationIntensity", "chromaticAberrationStartOffset", "chromaticAberrationSaturation",
     "chromaticAberrationLongitudinal", "chromaticAberrationComa", "dofIntensity", "dofMaxRadius",
     "dofSamplingQuality", "dofDebugMode", "dofDebugAlpha", "dofFocusDistance",
@@ -253,18 +269,18 @@ TEST(PostProcessSettingsWrite, ReadableFieldNamesMatchGoldenSet)
     "volumetricFogIntensity",
     };
 
-    std::unordered_set<std::string> expected;
+    GameEngine::FlatSet<std::string> expected;
     for (const char* name : kGolden)
-        EXPECT_TRUE(expected.insert(name).second) << "duplicate golden name: " << name;
+        EXPECT_TRUE(expected.Insert(name)) << "duplicate golden name: " << name;
 
-    std::unordered_set<std::string> actual;
+    GameEngine::FlatSet<std::string> actual;
     for (const std::string& name : PostProcessSettings::ReadableFieldNames())
-        EXPECT_TRUE(actual.insert(name).second) << "duplicate readable name: " << name;
+        EXPECT_TRUE(actual.Insert(name)) << "duplicate readable name: " << name;
 
     for (const std::string& name : expected)
-        EXPECT_TRUE(actual.count(name)) << "readable name lost by the registry migration: " << name;
+        EXPECT_TRUE(actual.Contains(name)) << "readable name lost by the registry migration: " << name;
     for (const std::string& name : actual)
-        EXPECT_TRUE(expected.count(name)) << "unexpected readable name (extend the golden list): " << name;
+        EXPECT_TRUE(expected.Contains(name)) << "unexpected readable name (extend the golden list): " << name;
 }
 
 // Every registered settings field must address the member its shader name
@@ -276,7 +292,7 @@ TEST(PostProcessSettingsWrite, ReadableFieldNamesMatchGoldenSet)
 TEST(PostProcessSettingsWrite, RegistryFieldsResolveDeclaredMembersByName)
 {
     namespace R = GameEngine::Rendering;
-    std::unordered_set<std::string> seen;
+    GameEngine::FlatSet<std::string> seen;
     size_t namedCount = 0;
     size_t blendOnlyCount = 0;
 
@@ -294,7 +310,7 @@ TEST(PostProcessSettingsWrite, RegistryFieldsResolveDeclaredMembersByName)
                 }
                 ++namedCount;
                 const std::string name(field.ShaderName);
-                EXPECT_TRUE(seen.insert(name).second)
+                EXPECT_TRUE(seen.Insert(name))
                     << "shader name registered by two effects: " << name;
 
                 PostProcessSettings s{};
@@ -325,9 +341,9 @@ TEST(PostProcessSettingsWrite, RegistryFieldsResolveDeclaredMembersByName)
     // set is an on-disk/shader contract: it must not move without extending the
     // golden name list above.
     EXPECT_EQ(namedCount, 238u);
-    // Blend-only members (Phase 2): 2 bloom + 41 height fog + 62 volumetric fog
+    // Blend-only members (Phase 2): 2 bloom + 41 height fog + 44 volumetric fog
     // + 1 deband + 3 AO + 7 SSSR + 5 exposure adjustment + 35 volumetric clouds.
-    EXPECT_EQ(blendOnlyCount, 156u);
+    EXPECT_EQ(blendOnlyCount, 138u);
 }
 
 // Every gate an effect registers is readable by name, listed once, and reads
@@ -338,7 +354,7 @@ TEST(PostProcessSettingsWrite, RegistryGatesReadTheirPredicatesByName)
     namespace R = GameEngine::Rendering;
     const auto& names = PostProcessSettings::ReadableFieldNames();
     const PostProcessSettings samples[] = {PostProcessSettings{}, MakeSentinelSettings()};
-    std::unordered_set<std::string> seen;
+    GameEngine::FlatSet<std::string> seen;
     size_t gateCount = 0;
 
     R::PostProcessEffectRegistry::ForEach(
@@ -349,7 +365,7 @@ TEST(PostProcessSettingsWrite, RegistryGatesReadTheirPredicatesByName)
                 ++gateCount;
                 const std::string name(gate.ShaderName);
                 ASSERT_NE(gate.IsActive, nullptr) << name;
-                EXPECT_TRUE(seen.insert(name).second) << "gate registered by two effects: " << name;
+                EXPECT_TRUE(seen.Insert(name)) << "gate registered by two effects: " << name;
                 const R::EffectSettingsGate* found = R::PostProcessEffectRegistry::FindGate(gate.ShaderName);
                 ASSERT_NE(found, nullptr) << name;
                 EXPECT_EQ(found->IsActive, gate.IsActive) << name;
@@ -409,8 +425,8 @@ TEST(PostProcessSettingsWrite, RegistryBlendRulesMatchFieldKinds)
                 }
             }
         });
-    EXPECT_EQ(checked, 394u);
-    EXPECT_EQ(R::PostProcessEffectRegistry::AllSettingsFields().size(), 394u);
+    EXPECT_EQ(checked, 376u);
+    EXPECT_EQ(R::PostProcessEffectRegistry::AllSettingsFields().size(), 376u);
 }
 
 // The three-way grade runs in an ACEScct-shaped log space; the toe branch is
@@ -466,12 +482,14 @@ TEST(PostProcessColorGrade, DefaultSettingsFillIdentityUBO)
     EXPECT_FLOAT_EQ(ubo.highlightsStartDelta, 0.0f);
     EXPECT_FLOAT_EQ(ubo.highlightsEndDelta, 0.0f);
 
-    // Neutral white balance / hue must be EXACT zeros (not the ~1-ulp noise a
-    // computed D65/D65 ratio would leave) so the shader's per-lane gates and the
+    // Neutral white balance and hue are EXACT zeros, not the rounding a computed
+    // D65-to-D65 matrix would leave, so the shader's per-lane gates and the
     // zero-filled placeholder read identity.
-    EXPECT_EQ(ubo.whiteBalanceLMinusOne, 0.0f);
-    EXPECT_EQ(ubo.whiteBalanceMMinusOne, 0.0f);
-    EXPECT_EQ(ubo.whiteBalanceSMinusOne, 0.0f);
+    for (const float entry : {ubo.whiteBalanceRow0X, ubo.whiteBalanceRow0Y, ubo.whiteBalanceRow0Z,
+                              ubo.whiteBalanceRow1X, ubo.whiteBalanceRow1Y, ubo.whiteBalanceRow1Z,
+                              ubo.whiteBalanceRow2X, ubo.whiteBalanceRow2Y, ubo.whiteBalanceRow2Z,
+                              ubo.whiteBalanceActive})
+        EXPECT_EQ(entry, 0.0f);
     EXPECT_EQ(ubo.hueShiftTurns, 0.0f);
 
     // A non-default grade must round its way into the delta-encoded fields.
@@ -493,65 +511,260 @@ TEST(PostProcessColorGrade, DefaultSettingsFillIdentityUBO)
     EXPECT_FLOAT_EQ(ubo.highlightsEndDelta, 0.8f - kColorGradeHighlightsEndDefault);
 }
 
-// White balance resolves to URP's ColorBalanceToLMSCoeffs on the CPU. Pin the
-// physical directions — warm temperature must gain L (long/red) against S
-// (short/blue): adapting to a bluer target white pushes the render warm; and
-// positive tint (a greener target white) must suppress M (medium/green)
-// relative to both L and S, pushing magenta. Also pin hue degrees -> turns and
-// the out-of-range clamps sharing the descriptor bounds.
-TEST(PostProcessColorGrade, WhiteBalanceCoeffsFollowUrpDirections)
+namespace
+{
+
+using GameEngine::Mathematics::Vector3F64;
+// A 3x3 matrix as its three rows.
+using ColorMatrix = std::array<Vector3F64, 3>;
+
+// Rec. 709 linear RGB to XYZ and back, as IEC 61966-2-1 publishes them (four digits).
+constexpr ColorMatrix kRec709ToXyz{Vector3F64(0.4124, 0.3576, 0.1805), Vector3F64(0.2126, 0.7152, 0.0722),
+                                   Vector3F64(0.0193, 0.1192, 0.9505)};
+constexpr ColorMatrix kXyzToRec709{Vector3F64(3.2406, -1.5372, -0.4986), Vector3F64(-0.9689, 1.8758, 0.0415),
+                                   Vector3F64(0.0557, -0.2040, 1.0570)};
+// Bradford cone response, XYZ to LMS (Lam 1985; ICC.1:2010 Annex E).
+constexpr ColorMatrix kBradford{Vector3F64(0.8951, 0.2664, -0.1614), Vector3F64(-0.7502, 1.7135, 0.0367),
+                                Vector3F64(0.0389, -0.0685, 1.0296)};
+// Four published digits in each matrix leave about 1e-3 between the engine and these rebuilds.
+constexpr double kPublishedDigitsTolerance = 2e-3;
+
+// The component of a vector on axis 0, 1 or 2.
+double Component(const Vector3F64& vector, int axis)
+{
+    return axis == 0 ? vector.X : axis == 1 ? vector.Y : vector.Z;
+}
+
+Vector3F64 Multiply(const ColorMatrix& m, const Vector3F64& v)
+{
+    return Vector3F64(Vector3F64::Dot(m[0], v), Vector3F64::Dot(m[1], v), Vector3F64::Dot(m[2], v));
+}
+
+ColorMatrix Multiply(const ColorMatrix& a, const ColorMatrix& b)
+{
+    const ColorMatrix columns{Vector3F64(b[0].X, b[1].X, b[2].X), Vector3F64(b[0].Y, b[1].Y, b[2].Y),
+                              Vector3F64(b[0].Z, b[1].Z, b[2].Z)};
+    return {Multiply(columns, a[0]), Multiply(columns, a[1]), Multiply(columns, a[2])};
+}
+
+void ExpectEqualMatrices(const ColorMatrix& a, const ColorMatrix& b)
+{
+    for (int row = 0; row < 3; ++row)
+        for (int column = 0; column < 3; ++column)
+            EXPECT_EQ(Component(a[row], column), Component(b[row], column)) << "row " << row << ", column " << column;
+}
+
+// The block's white balance matrix: its rows hold M - I.
+ColorMatrix WhiteBalanceMatrix(const GameEngine::Engine::Renderer::ColorGradeParamsUBO& ubo)
+{
+    return {Vector3F64(1.0 + ubo.whiteBalanceRow0X, ubo.whiteBalanceRow0Y, ubo.whiteBalanceRow0Z),
+            Vector3F64(ubo.whiteBalanceRow1X, 1.0 + ubo.whiteBalanceRow1Y, ubo.whiteBalanceRow1Z),
+            Vector3F64(ubo.whiteBalanceRow2X, ubo.whiteBalanceRow2Y, 1.0 + ubo.whiteBalanceRow2Z)};
+}
+
+// The gain of one cone in (cones x M) for a von Kries M, read at the largest entry of the cone's row.
+double ConeGain(const ColorMatrix& cones, const ColorMatrix& scaled, int cone)
+{
+    int largest = 0;
+    for (int column = 1; column < 3; ++column)
+        if (std::abs(Component(cones[cone], column)) > std::abs(Component(cones[cone], largest)))
+            largest = column;
+    return Component(scaled[cone], largest) / Component(cones[cone], largest);
+}
+
+Vector3F64 ConeGains(const ColorMatrix& cones, const ColorMatrix& matrix)
+{
+    const ColorMatrix scaled = Multiply(cones, matrix);
+    return Vector3F64(ConeGain(cones, scaled, 0), ConeGain(cones, scaled, 1), ConeGain(cones, scaled, 2));
+}
+
+ColorMatrix WhiteBalanceMatrixFor(float temperature, float tint)
+{
+    PostProcessSettings settings{};
+    settings.ColorGradeTemperature = temperature;
+    settings.ColorGradeTint = tint;
+    GameEngine::Engine::Renderer::ColorGradeParamsUBO ubo{};
+    GameEngine::Engine::Renderer::FillColorGradeParamsUBO(settings, ubo);
+    return WhiteBalanceMatrix(ubo);
+}
+
+// The Planckian locus in CIE 1960 uv (Krystek 1985, Color Res. Appl. 10(1)).
+std::pair<double, double> PlanckianUv(double kelvin)
+{
+    const double t = kelvin;
+    return {(0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t * t) / (1.0 + 8.42420235e-4 * t + 7.08145163e-7 * t * t),
+            (0.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * t * t) / (1.0 - 2.89741816e-5 * t + 1.61456053e-7 * t * t)};
+}
+
+// The light a Temperature and Tint correct, as ColorGradeEffect documents it, in XYZ at Y = 1. Temperature
+// moves D65 (x 0.3127, y 0.3290; 6504 K) along the Planckian locus, linear in mired to 2856 K (illuminant A)
+// at -100 and to 15000 K at +100; Tint moves it along the locus normal by 0.05 Duv at 100, + toward green.
+Vector3F64 CorrectedLight(double temperature, double tint)
+{
+    const double d65Mired = 1.0e6 / 6504.0;
+    const double endMired = temperature < 0.0 ? 1.0e6 / 2856.0 : 1.0e6 / 15000.0;
+    const double mired = d65Mired + (endMired - d65Mired) * std::abs(temperature) / 100.0;
+    const auto [u0, v0] = PlanckianUv(6504.0);
+    const auto [u1, v1] = PlanckianUv(1.0e6 / mired);
+    const auto [ua, va] = PlanckianUv(1.0e6 / (mired - 0.01));
+    const auto [ub, vb] = PlanckianUv(1.0e6 / (mired + 0.01));
+    double nu = -(vb - va), nv = ub - ua;
+    const double length = std::hypot(nu, nv);
+    nu /= nv < 0.0 ? -length : length;
+    nv = std::abs(nv) / length;
+    const double duv = 0.05 * tint / 100.0;
+    const double x = 0.3127, y = 0.3290;
+    const double d = -2.0 * x + 12.0 * y + 3.0;
+    const double u = 4.0 * x / d + (u1 - u0) + duv * nu;
+    const double v = 6.0 * y / d + (v1 - v0) + duv * nv;
+    const double e = 2.0 * u - 8.0 * v + 4.0;
+    const double sx = 3.0 * u / e, sy = 2.0 * v / e;
+    return Vector3F64(sx / sy, 1.0, (1.0 - sx - sy) / sy);
+}
+
+struct WhiteBalanceSetting
+{
+    float Temperature;
+    float Tint;
+};
+
+// Each control at both range ends, half range, and both together.
+constexpr WhiteBalanceSetting kWhiteBalanceSettings[]{{-100.0f, 0.0f}, {-50.0f, 0.0f}, {50.0f, 0.0f},  {100.0f, 0.0f},
+                                                      {0.0f, -100.0f}, {0.0f, -50.0f}, {0.0f, 50.0f},  {0.0f, 100.0f},
+                                                      {30.0f, -40.0f}, {-60.0f, 25.0f}};
+
+} // namespace
+
+// The white balance corrects a light: the light its Temperature and Tint name, rebuilt here from the
+// published definitions (the Planckian locus, mired, Duv, the Rec. 709 primaries), comes out as the
+// render white D65, which is Rec. 709 RGB (1, 1, 1).
+//
+// REDDENS IF: the temperature map, its anchors, the Tint offset or its sign departs from the
+// documented definition.
+TEST(PostProcessColorGrade, WhiteBalanceTurnsTheCorrectedLightIntoTheRenderWhite)
+{
+    for (const WhiteBalanceSetting& setting : kWhiteBalanceSettings)
+    {
+        SCOPED_TRACE("temperature " + std::to_string(setting.Temperature) + ", tint " + std::to_string(setting.Tint));
+        const Vector3F64 light = Multiply(kXyzToRec709, CorrectedLight(setting.Temperature, setting.Tint));
+        const Vector3F64 white = Multiply(WhiteBalanceMatrixFor(setting.Temperature, setting.Tint), light);
+        for (int channel = 0; channel < 3; ++channel)
+            EXPECT_NEAR(Component(white, channel), 1.0, kPublishedDigitsTolerance) << "channel " << channel;
+    }
+}
+
+// The correction is a von Kries scaling in Bradford cone space: seen through the Bradford cones, the
+// matrix only scales each cone, so each row of (cones x M) is its cone's row scaled by one gain.
+//
+// REDDENS IF: the adaptation runs in another cone space (CAT02, XYZ) or mixes the cones.
+TEST(PostProcessColorGrade, WhiteBalanceScalesEachBradfordConeAlone)
+{
+    const ColorMatrix cones = Multiply(kBradford, kRec709ToXyz);
+    for (const WhiteBalanceSetting& setting : kWhiteBalanceSettings)
+    {
+        SCOPED_TRACE("temperature " + std::to_string(setting.Temperature) + ", tint " + std::to_string(setting.Tint));
+        const ColorMatrix scaled = Multiply(cones, WhiteBalanceMatrixFor(setting.Temperature, setting.Tint));
+        for (int cone = 0; cone < 3; ++cone)
+        {
+            const double gain = ConeGain(cones, scaled, cone);
+            for (int column = 0; column < 3; ++column)
+                EXPECT_NEAR(Component(scaled[cone], column), gain * Component(cones[cone], column),
+                            kPublishedDigitsTolerance)
+                    << "cone " << cone << ", column " << column;
+        }
+    }
+}
+
+// + Temperature warms and - cools; + Tint pushes magenta and - green. At each control's range ends
+// every row of the matrix keeps a positive sum, so a gray ramp rises in every channel. Out-of-range
+// values clamp to the ends, and the hue degrees become turns.
+//
+// REDDENS IF: a control's direction flips, or a range end turns a gray ramp down in a channel.
+TEST(PostProcessColorGrade, WhiteBalanceDirectionsKeepAGrayRampRising)
 {
     using GameEngine::Engine::Renderer::ColorGradeParamsUBO;
     using GameEngine::Engine::Renderer::FillColorGradeParamsUBO;
 
-    PostProcessSettings warm{};
-    warm.ColorGradeTemperature = 50.0f;
-    ColorGradeParamsUBO ubo{};
-    FillColorGradeParamsUBO(warm, ubo);
-    const float warmL = ubo.whiteBalanceLMinusOne + 1.0f;
-    const float warmM = ubo.whiteBalanceMMinusOne + 1.0f;
-    const float warmS = ubo.whiteBalanceSMinusOne + 1.0f;
-    EXPECT_GT(warmL, warmS) << "warm push must gain red over blue";
-    EXPECT_GT(warmL, 1.0f);
-    EXPECT_LT(warmS, 1.0f);
-    // Exact gains independently derived from URP ColorUtils.ColorBalanceToLMSCoeffs:
-    // directional checks alone would survive a constant transcription slip
-    // (illuminant-Y polynomial, slope asymmetry, CAT02 rows); these do not.
-    EXPECT_NEAR(warmL, 1.07597f, 1e-4f);
-    EXPECT_NEAR(warmM, 1.00232f, 1e-4f);
-    EXPECT_NEAR(warmS, 0.71279f, 1e-4f);
+    const Vector3F64 gray{1.0, 1.0, 1.0};
+    const Vector3F64 warm = Multiply(WhiteBalanceMatrixFor(50.0f, 0.0f), gray);
+    EXPECT_GT(warm.X, 1.0) << "warm gains red";
+    EXPECT_LT(warm.Z, 1.0) << "warm loses blue";
+    const Vector3F64 cool = Multiply(WhiteBalanceMatrixFor(-50.0f, 0.0f), gray);
+    EXPECT_LT(cool.X, 1.0) << "cool loses red";
+    EXPECT_GT(cool.Z, 1.0) << "cool gains blue";
+    const Vector3F64 magenta = Multiply(WhiteBalanceMatrixFor(0.0f, 50.0f), gray);
+    EXPECT_LT(magenta.Y, magenta.X) << "+ tint suppresses green against red";
+    EXPECT_LT(magenta.Y, magenta.Z) << "+ tint suppresses green against blue";
+    const Vector3F64 green = Multiply(WhiteBalanceMatrixFor(0.0f, -50.0f), gray);
+    EXPECT_GT(green.Y, green.X) << "- tint lifts green against red";
+    EXPECT_GT(green.Y, green.Z) << "- tint lifts green against blue";
 
-    PostProcessSettings magenta{};
-    magenta.ColorGradeTint = 50.0f;
-    FillColorGradeParamsUBO(magenta, ubo);
-    const float tintL = ubo.whiteBalanceLMinusOne + 1.0f;
-    const float tintM = ubo.whiteBalanceMMinusOne + 1.0f;
-    const float tintS = ubo.whiteBalanceSMinusOne + 1.0f;
-    EXPECT_LT(tintM, tintL) << "positive tint must suppress green against red";
-    EXPECT_LT(tintM, tintS) << "positive tint must suppress green against blue";
-    EXPECT_NEAR(tintL, 1.04100f, 1e-4f);
-    EXPECT_NEAR(tintM, 0.93781f, 1e-4f);
-    EXPECT_NEAR(tintS, 1.24691f, 1e-4f);
+    for (const WhiteBalanceSetting end : {WhiteBalanceSetting{-100.0f, 0.0f}, WhiteBalanceSetting{100.0f, 0.0f},
+                                          WhiteBalanceSetting{0.0f, -100.0f}, WhiteBalanceSetting{0.0f, 100.0f}})
+    {
+        const Vector3F64 rise = Multiply(WhiteBalanceMatrixFor(end.Temperature, end.Tint), gray);
+        for (int channel = 0; channel < 3; ++channel)
+            EXPECT_GT(Component(rise, channel), 0.0) << "temperature " << end.Temperature << ", tint " << end.Tint
+                                          << ", channel " << channel;
+    }
 
+    ExpectEqualMatrices(WhiteBalanceMatrixFor(500.0f, -500.0f), WhiteBalanceMatrixFor(100.0f, -100.0f));
     PostProcessSettings hue{};
     hue.ColorGradeHueShift = 90.0f;
+    ColorGradeParamsUBO ubo{};
     FillColorGradeParamsUBO(hue, ubo);
     EXPECT_FLOAT_EQ(ubo.hueShiftTurns, 0.25f);
-
-    PostProcessSettings wild{};
-    wild.ColorGradeTemperature = 500.0f; // clamps to +100
-    wild.ColorGradeTint = -500.0f;       // clamps to -100
-    wild.ColorGradeHueShift = -900.0f;   // clamps to -180 -> -0.5 turns
-    FillColorGradeParamsUBO(wild, ubo);
+    hue.ColorGradeHueShift = -900.0f;
+    FillColorGradeParamsUBO(hue, ubo);
     EXPECT_FLOAT_EQ(ubo.hueShiftTurns, -0.5f);
-    PostProcessSettings edge{};
-    edge.ColorGradeTemperature = 100.0f;
-    edge.ColorGradeTint = -100.0f;
-    ColorGradeParamsUBO edgeUbo{};
-    FillColorGradeParamsUBO(edge, edgeUbo);
-    EXPECT_FLOAT_EQ(ubo.whiteBalanceLMinusOne, edgeUbo.whiteBalanceLMinusOne);
-    EXPECT_FLOAT_EQ(ubo.whiteBalanceMMinusOne, edgeUbo.whiteBalanceMMinusOne);
-    EXPECT_FLOAT_EQ(ubo.whiteBalanceSMinusOne, edgeUbo.whiteBalanceSMinusOne);
+}
+
+// A cool Temperature with a + Tint can name a light whose cone response is near 0, so its gain runs
+// to infinity. Over the whole square in steps of 1, every cone keeps a gain in (0, 1 / 0.2], the
+// neutral grade is exact identity, and each cone gain moves one way along Tint.
+//
+// REDDENS IF: Tint can carry a cone response of the light below 0.2 of D65's (a pole), the stop
+// sits above 0.2, or the stop makes a gain reverse along Tint.
+TEST(PostProcessColorGrade, WhiteBalanceConeGainsStayBoundedOverTheWholeSquare)
+{
+    constexpr double kMinConeResponse = 0.2;
+    // Relative noise of a gain read from the engine's float matrix: on the stop, neighbors differ by
+    // about 1e-5 of the gain.
+    constexpr double kFloatNoise = 1e-4;
+    const ColorMatrix cones = Multiply(kBradford, kRec709ToXyz);
+    const ColorMatrix identity{Vector3F64(1.0, 0.0, 0.0), Vector3F64(0.0, 1.0, 0.0), Vector3F64(0.0, 0.0, 1.0)};
+    ExpectEqualMatrices(WhiteBalanceMatrixFor(0.0f, 0.0f), identity);
+
+    for (int temperature = -100; temperature <= 100; ++temperature)
+    {
+        const float row = static_cast<float>(temperature);
+        const Vector3F64 direction = ConeGains(cones, WhiteBalanceMatrixFor(row, 100.0f)) -
+                                     ConeGains(cones, WhiteBalanceMatrixFor(row, -100.0f));
+        Vector3F64 previous;
+        for (int tint = -100; tint <= 100; ++tint)
+        {
+            const Vector3F64 gains = ConeGains(cones, WhiteBalanceMatrixFor(row, static_cast<float>(tint)));
+            for (int cone = 0; cone < 3; ++cone)
+            {
+                const double gain = Component(gains, cone);
+                ASSERT_GT(gain, 0.0) << "temperature " << temperature << ", tint " << tint << ", cone " << cone;
+                ASSERT_LE(gain, (1.0 + kFloatNoise) / kMinConeResponse)
+                    << "temperature " << temperature << ", tint " << tint << ", cone " << cone;
+                if (tint > -100)
+                {
+                    const double step = gain - Component(previous, cone);
+                    EXPECT_GE(step * (Component(direction, cone) < 0.0 ? -1.0 : 1.0), -kFloatNoise * gain)
+                        << "temperature " << temperature << ", tint " << tint << ", cone " << cone
+                        << " reverses along Tint";
+                }
+            }
+            previous = gains;
+        }
+    }
+
+    // The corner (-100, +100) is on the stop, so its third cone gain is exactly 1 / floor.
+    const double cornerGain = Component(ConeGains(cones, WhiteBalanceMatrixFor(-100.0f, 100.0f)), 2);
+    EXPECT_NEAR(cornerGain, 1.0 / kMinConeResponse, kFloatNoise / kMinConeResponse);
 }
 
 // FillColorGradeParamsUBO is the single sanitize choke point for the band
@@ -1209,13 +1422,13 @@ TEST(PostProcessVolumetricClouds, PortsLagueMarchWithTemporalHistoryAndBakedNois
     EXPECT_NE(marchSource.find("min(sceneDst - dstToVolume, dstInsideVolume)"), std::string::npos);
     // The volume is a viewer-centered disc, not a box: no corners, no edge to reach.
     EXPECT_NE(marchSource.find("RayCloudVolumeDst"), std::string::npos);
-    EXPECT_NE(marchSource.find("ge_cameraPosWS.xz"), std::string::npos);
+    EXPECT_NE(marchSource.find("ge_cameraPosRel.xz"), std::string::npos);
 
     // Temporal additions live in the resolve pass: reprojection through the
     // previous view-proj at the march's mean cloud distance, and neighborhood
     // variance clamping of the history.
     const std::string resolveSource = readText(resolveShader);
-    EXPECT_NE(resolveSource.find("ge_prevViewProj"), std::string::npos);
+    EXPECT_NE(resolveSource.find("ViewParams.ge_prevViewProjRel"), std::string::npos);
     EXPECT_NE(resolveSource.find("cloudsHistoryValid"), std::string::npos);
     EXPECT_NE(resolveSource.find("SampleCatmullRom"), std::string::npos);
     EXPECT_NE(resolveSource.find("minLumT"), std::string::npos);
@@ -1551,22 +1764,12 @@ TEST(PostProcessDofControls, CameraFocusDistanceDeclaresPositiveEditorMinimum)
     const std::filesystem::path root = std::filesystem::path(GE_RENDERER_REPO_ROOT);
     const std::filesystem::path inspector =
         root / "Apps/Editor/Source/Inspectors/CameraInspector.cpp";
-    const std::filesystem::path schema =
-        root / "Engine/Source/Scene/BuiltInSceneSchemas.cpp";
 
     std::ifstream inspectorStream(inspector);
     ASSERT_TRUE(inspectorStream.is_open()) << inspector;
     const std::string inspectorSource((std::istreambuf_iterator<char>(inspectorStream)),
                                       std::istreambuf_iterator<char>());
     EXPECT_NE(inspectorSource.find("extras, Components::Camera::kFocusDistanceMin"),
-              std::string::npos);
-
-    std::ifstream schemaStream(schema);
-    ASSERT_TRUE(schemaStream.is_open()) << schema;
-    const std::string schemaSource((std::istreambuf_iterator<char>(schemaStream)),
-                                   std::istreambuf_iterator<char>());
-    EXPECT_NE(schemaSource.find(
-                  "c.FocusDistance = std::max(c.FocusDistance, Components::Camera::kFocusDistanceMin)"),
               std::string::npos);
 }
 
@@ -1660,6 +1863,7 @@ TEST(PostProcessDofControls, LowerFNumberNarrowsPhysicalFocusRange)
 namespace BlendLock
 {
 
+namespace Hashing = GameEngine::Hashing;
 using GameEngine::AppendHexBytes;
 using GameEngine::float32;
 using GameEngine::int32;
@@ -1717,10 +1921,6 @@ using GameEngine::uint64;
     X(HalationTintG) \
     X(HalationTintB) \
     X(Look) \
-    X(NightTintStrength) \
-    X(NightTintR) \
-    X(NightTintG) \
-    X(NightTintB) \
     X(ChromaticAberrationIntensity) \
     X(ChromaticAberrationStartOffset) \
     X(ChromaticAberrationSaturation) \
@@ -1951,24 +2151,6 @@ using GameEngine::uint64;
     X(ColorGradeHighlightsEnd) \
     X(VolumetricFogIntensity) \
     X(VolumetricFogIsGlobal) \
-    X(VolumetricFogVolumeShape) \
-    X(VolumetricFogVolumeValid) \
-    X(VolumetricFogVolumeBlendDistance) \
-    X(VolumetricFogVolumeCenterX) \
-    X(VolumetricFogVolumeCenterY) \
-    X(VolumetricFogVolumeCenterZ) \
-    X(VolumetricFogVolumeAxisXX) \
-    X(VolumetricFogVolumeAxisXY) \
-    X(VolumetricFogVolumeAxisXZ) \
-    X(VolumetricFogVolumeAxisYX) \
-    X(VolumetricFogVolumeAxisYY) \
-    X(VolumetricFogVolumeAxisYZ) \
-    X(VolumetricFogVolumeAxisZX) \
-    X(VolumetricFogVolumeAxisZY) \
-    X(VolumetricFogVolumeAxisZZ) \
-    X(VolumetricFogVolumeHalfExtentX) \
-    X(VolumetricFogVolumeHalfExtentY) \
-    X(VolumetricFogVolumeHalfExtentZ) \
     X(VolumetricFogMaxDistance) \
     X(VolumetricFogXYCellSizePixels) \
     X(VolumetricFogZSliceCount) \
@@ -2106,9 +2288,9 @@ using GameEngine::uint64;
     X(ExposureClampMinWeight) \
     X(ExposureClampMaxWeight)
 
-// The inventory follows the struct's declaration order. The randomized input values
-// draw from one stream in that order, so adding a member renumbers the draws of the
-// members after it: regenerate the fixture with GE_PP_BLEND_GOLDEN_REGEN=1.
+// The inventory follows the struct's declaration order. Each member draws its randomized
+// input values from its own stream (MemberRng), so adding a member leaves the inputs of
+// the other members unchanged.
 #define PP_BLEND_LOCK_FIELDS(X) \
     PP_BLEND_LOCK_TOLERANCE_FIELDS(X) \
     PP_BLEND_LOCK_EXACT_FIELDS(X)
@@ -2118,7 +2300,7 @@ constexpr std::size_t kFieldCount = 0 PP_BLEND_LOCK_FIELDS(PP_LOCK_COUNT);
 constexpr std::size_t kExactFieldCount = 0 PP_BLEND_LOCK_EXACT_FIELDS(PP_LOCK_COUNT);
 constexpr std::size_t kToleranceFieldCount = 0 PP_BLEND_LOCK_TOLERANCE_FIELDS(PP_LOCK_COUNT);
 #undef PP_LOCK_COUNT
-static_assert(kFieldCount == 426, "PostProcessSettings member count moved: regenerate PP_BLEND_LOCK_FIELDS");
+static_assert(kFieldCount == 404, "PostProcessSettings member count moved: regenerate PP_BLEND_LOCK_FIELDS");
 static_assert(kToleranceFieldCount == 1, "the ULP-pinned set is Exposure alone");
 static_assert(kExactFieldCount + kToleranceFieldCount == kFieldCount,
               "the lock partition must cover every member exactly once");
@@ -2209,29 +2391,23 @@ inline void FillValue(GameEngine::Engine::Renderer::ExposureCompensationSamples&
         FillValue(stops, r);
 }
 
-// Every locked member draws from one stream in declaration order, so adding or removing a member
-// renumbers the values of the members after it: regenerate the fixture with GE_PP_BLEND_GOLDEN_REGEN=1.
+// The stream of one member: seeded by FNV-1a 64 over the member's name and the case seed.
+// The high word seeds it, because the low bits of an FNV hash mix the input least.
+LockRng MemberRng(uint32 seed, std::string_view member)
+{
+    const uint64_t hash = Hashing::Fnv1a64Value(Hashing::Fnv1a64(member), seed);
+    return LockRng(static_cast<uint32>(hash >> 32));
+}
+
+// Every locked member draws from its own stream, so adding or removing a member leaves the
+// inputs, and so the column goldens, of every other member unchanged.
 PostProcessSettings MakeRandomSettings(uint32 seed)
 {
     PostProcessSettings s{};
-    LockRng r(seed);
-#define PP_LOCK_FILL(M) FillValue(s.M, r);
+#define PP_LOCK_FILL(M) { LockRng stream = MemberRng(seed, #M); FillValue(s.M, stream); }
     PP_BLEND_LOCK_FIELDS(PP_LOCK_FILL)
 #undef PP_LOCK_FILL
     return s;
-}
-
-constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ull;
-constexpr uint64_t kFnvPrime = 1099511628211ull;
-
-void FnvAccumulate(uint64_t& h, const void* p, std::size_t n)
-{
-    const auto* bytes = static_cast<const unsigned char*>(p);
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        h ^= bytes[i];
-        h *= kFnvPrime;
-    }
 }
 
 // FNV-1a 64 over the bit-locked members' object bytes in declaration order
@@ -2239,11 +2415,11 @@ void FnvAccumulate(uint64_t& h, const void* p, std::size_t n)
 // excluded — it is ULP-pinned, not bit-locked).
 uint64_t HashBitLockedFields(const PostProcessSettings& s)
 {
-    uint64_t h = kFnvOffsetBasis;
-#define PP_LOCK_HASH(M) FnvAccumulate(h, &s.M, sizeof(s.M));
+    uint64_t hash = Hashing::kFnv1a64OffsetBasis;
+#define PP_LOCK_HASH(M) hash = Hashing::Fnv1a64(&s.M, sizeof(s.M), hash);
     PP_BLEND_LOCK_EXACT_FIELDS(PP_LOCK_HASH)
 #undef PP_LOCK_HASH
-    return h;
+    return hash;
 }
 
 // Signed-magnitude ULP distance between two finite floats. Saturates rather
@@ -2328,24 +2504,6 @@ void RefCopyVolumetricFogFields(PostProcessSettings& dst, const PostProcessSetti
 {
     dst.VolumetricFogIntensity = src.VolumetricFogIntensity;
     dst.VolumetricFogIsGlobal = src.VolumetricFogIsGlobal;
-    dst.VolumetricFogVolumeShape = src.VolumetricFogVolumeShape;
-    dst.VolumetricFogVolumeValid = src.VolumetricFogVolumeValid;
-    dst.VolumetricFogVolumeBlendDistance = src.VolumetricFogVolumeBlendDistance;
-    dst.VolumetricFogVolumeCenterX = src.VolumetricFogVolumeCenterX;
-    dst.VolumetricFogVolumeCenterY = src.VolumetricFogVolumeCenterY;
-    dst.VolumetricFogVolumeCenterZ = src.VolumetricFogVolumeCenterZ;
-    dst.VolumetricFogVolumeAxisXX = src.VolumetricFogVolumeAxisXX;
-    dst.VolumetricFogVolumeAxisXY = src.VolumetricFogVolumeAxisXY;
-    dst.VolumetricFogVolumeAxisXZ = src.VolumetricFogVolumeAxisXZ;
-    dst.VolumetricFogVolumeAxisYX = src.VolumetricFogVolumeAxisYX;
-    dst.VolumetricFogVolumeAxisYY = src.VolumetricFogVolumeAxisYY;
-    dst.VolumetricFogVolumeAxisYZ = src.VolumetricFogVolumeAxisYZ;
-    dst.VolumetricFogVolumeAxisZX = src.VolumetricFogVolumeAxisZX;
-    dst.VolumetricFogVolumeAxisZY = src.VolumetricFogVolumeAxisZY;
-    dst.VolumetricFogVolumeAxisZZ = src.VolumetricFogVolumeAxisZZ;
-    dst.VolumetricFogVolumeHalfExtentX = src.VolumetricFogVolumeHalfExtentX;
-    dst.VolumetricFogVolumeHalfExtentY = src.VolumetricFogVolumeHalfExtentY;
-    dst.VolumetricFogVolumeHalfExtentZ = src.VolumetricFogVolumeHalfExtentZ;
     dst.VolumetricFogMaxDistance = src.VolumetricFogMaxDistance;
     dst.VolumetricFogXYCellSizePixels = src.VolumetricFogXYCellSizePixels;
     dst.VolumetricFogZSliceCount = src.VolumetricFogZSliceCount;
@@ -2621,10 +2779,6 @@ PostProcessSettings BlendReference(
     // Discrete settings: use B when weight >= 0.5 (highest priority wins)
     out.AutoExposureActive = (w >= 0.5f) ? b.AutoExposureActive : a.AutoExposureActive;
     out.Look           = (w >= 0.5f) ? b.Look : a.Look;
-    out.NightTintStrength = lerp(a.NightTintStrength, b.NightTintStrength, w);
-    out.NightTintR = lerp(a.NightTintR, b.NightTintR, w);
-    out.NightTintG = lerp(a.NightTintG, b.NightTintG, w);
-    out.NightTintB = lerp(a.NightTintB, b.NightTintB, w);
     out.ChromaticAberrationIntensity = lerp(a.ChromaticAberrationIntensity, b.ChromaticAberrationIntensity, w);
     out.ChromaticAberrationStartOffset = lerp(a.ChromaticAberrationStartOffset, b.ChromaticAberrationStartOffset, w);
     out.ChromaticAberrationSaturation = lerp(a.ChromaticAberrationSaturation, b.ChromaticAberrationSaturation, w);
@@ -2852,24 +3006,6 @@ PostProcessSettings BlendReference(
     out.HeightFogColorMode = (w >= 0.5f) ? b.HeightFogColorMode : a.HeightFogColorMode;
     out.VolumetricFogIntensity         = lerp(a.VolumetricFogIntensity, b.VolumetricFogIntensity, w);
     out.VolumetricFogIsGlobal          = (w >= 0.5f) ? b.VolumetricFogIsGlobal : a.VolumetricFogIsGlobal;
-    out.VolumetricFogVolumeShape       = (w >= 0.5f) ? b.VolumetricFogVolumeShape : a.VolumetricFogVolumeShape;
-    out.VolumetricFogVolumeValid       = (w >= 0.5f) ? b.VolumetricFogVolumeValid : a.VolumetricFogVolumeValid;
-    out.VolumetricFogVolumeBlendDistance = lerp(a.VolumetricFogVolumeBlendDistance, b.VolumetricFogVolumeBlendDistance, w);
-    out.VolumetricFogVolumeCenterX     = lerp(a.VolumetricFogVolumeCenterX, b.VolumetricFogVolumeCenterX, w);
-    out.VolumetricFogVolumeCenterY     = lerp(a.VolumetricFogVolumeCenterY, b.VolumetricFogVolumeCenterY, w);
-    out.VolumetricFogVolumeCenterZ     = lerp(a.VolumetricFogVolumeCenterZ, b.VolumetricFogVolumeCenterZ, w);
-    out.VolumetricFogVolumeAxisXX      = lerp(a.VolumetricFogVolumeAxisXX, b.VolumetricFogVolumeAxisXX, w);
-    out.VolumetricFogVolumeAxisXY      = lerp(a.VolumetricFogVolumeAxisXY, b.VolumetricFogVolumeAxisXY, w);
-    out.VolumetricFogVolumeAxisXZ      = lerp(a.VolumetricFogVolumeAxisXZ, b.VolumetricFogVolumeAxisXZ, w);
-    out.VolumetricFogVolumeAxisYX      = lerp(a.VolumetricFogVolumeAxisYX, b.VolumetricFogVolumeAxisYX, w);
-    out.VolumetricFogVolumeAxisYY      = lerp(a.VolumetricFogVolumeAxisYY, b.VolumetricFogVolumeAxisYY, w);
-    out.VolumetricFogVolumeAxisYZ      = lerp(a.VolumetricFogVolumeAxisYZ, b.VolumetricFogVolumeAxisYZ, w);
-    out.VolumetricFogVolumeAxisZX      = lerp(a.VolumetricFogVolumeAxisZX, b.VolumetricFogVolumeAxisZX, w);
-    out.VolumetricFogVolumeAxisZY      = lerp(a.VolumetricFogVolumeAxisZY, b.VolumetricFogVolumeAxisZY, w);
-    out.VolumetricFogVolumeAxisZZ      = lerp(a.VolumetricFogVolumeAxisZZ, b.VolumetricFogVolumeAxisZZ, w);
-    out.VolumetricFogVolumeHalfExtentX = lerp(a.VolumetricFogVolumeHalfExtentX, b.VolumetricFogVolumeHalfExtentX, w);
-    out.VolumetricFogVolumeHalfExtentY = lerp(a.VolumetricFogVolumeHalfExtentY, b.VolumetricFogVolumeHalfExtentY, w);
-    out.VolumetricFogVolumeHalfExtentZ = lerp(a.VolumetricFogVolumeHalfExtentZ, b.VolumetricFogVolumeHalfExtentZ, w);
     out.VolumetricFogMaxDistance       = lerp(a.VolumetricFogMaxDistance, b.VolumetricFogMaxDistance, w);
     out.VolumetricFogXYCellSizePixels  = (w >= 0.5f) ? b.VolumetricFogXYCellSizePixels : a.VolumetricFogXYCellSizePixels;
     out.VolumetricFogZSliceCount       = (w >= 0.5f) ? b.VolumetricFogZSliceCount : a.VolumetricFogZSliceCount;
@@ -3230,11 +3366,13 @@ TEST(PostProcessBlendEquivalence, GoldenFixtureLocksShippedBlendOutputs)
 #undef PP_LOCK_NAME
     ASSERT_EQ(columnNames.size(), kExactFieldCount);
 
-    std::vector<uint64_t> columnHashes(kExactFieldCount, kFnvOffsetBasis);
+    std::vector<uint64_t> columnHashes(kExactFieldCount, Hashing::kFnv1a64OffsetBasis);
     for (const PostProcessSettings& s : outputs)
     {
         std::size_t column = 0;
-#define PP_LOCK_COLUMN(M) FnvAccumulate(columnHashes[column++], &s.M, sizeof(s.M));
+#define PP_LOCK_COLUMN(M)                                                         \
+    columnHashes[column] = Hashing::Fnv1a64(&s.M, sizeof(s.M), columnHashes[column]); \
+    ++column;
         PP_BLEND_LOCK_EXACT_FIELDS(PP_LOCK_COLUMN)
 #undef PP_LOCK_COLUMN
     }
@@ -3276,9 +3414,9 @@ TEST(PostProcessBlendEquivalence, GoldenFixtureLocksShippedBlendOutputs)
     std::ifstream in(fixture);
     ASSERT_TRUE(in.is_open()) << fixture << " (run once with GE_PP_BLEND_GOLDEN_REGEN=1 to capture)";
     std::vector<uint64_t> goldenCaseHashes;
-    std::map<std::string, uint64_t> goldenColumnHashes;
+    GameEngine::FlatMap<std::string, uint64_t> goldenColumnHashes;
     std::vector<std::string> goldenExposure;
-    std::map<std::pair<std::size_t, std::string>, std::string> goldenFields;
+    GameEngine::FlatMap<std::pair<std::size_t, std::string>, std::string> goldenFields;
     std::string tag;
     while (in >> tag)
     {
@@ -3295,7 +3433,7 @@ TEST(PostProcessBlendEquivalence, GoldenFixtureLocksShippedBlendOutputs)
             std::string name;
             uint64_t h = 0;
             in >> name >> std::hex >> h >> std::dec;
-            goldenColumnHashes[name] = h;
+            goldenColumnHashes.InsertOrAssign(name, h);
         }
         else if (tag == "exposure")
         {
@@ -3310,7 +3448,7 @@ TEST(PostProcessBlendEquivalence, GoldenFixtureLocksShippedBlendOutputs)
             std::size_t idx = 0;
             std::string name, hex;
             in >> idx >> name >> hex;
-            goldenFields[{idx, name}] = hex;
+            goldenFields.InsertOrAssign({idx, name}, hex);
         }
         else
         {
@@ -3320,7 +3458,7 @@ TEST(PostProcessBlendEquivalence, GoldenFixtureLocksShippedBlendOutputs)
 
     ASSERT_EQ(goldenCaseHashes.size(), outputs.size())
         << "golden case count drifted — GoldenCases() changed without regenerating the fixture";
-    ASSERT_EQ(goldenColumnHashes.size(), kExactFieldCount)
+    ASSERT_EQ(goldenColumnHashes.Size(), kExactFieldCount)
         << "golden field count drifted — PP_BLEND_LOCK_EXACT_FIELDS changed without "
            "regenerating the fixture";
     ASSERT_EQ(goldenExposure.size(), outputs.size());
@@ -3328,9 +3466,9 @@ TEST(PostProcessBlendEquivalence, GoldenFixtureLocksShippedBlendOutputs)
     // Columns first: this is the projection that names the member.
     for (std::size_t c = 0; c < columnNames.size(); ++c)
     {
-        const auto it = goldenColumnHashes.find(columnNames[c]);
-        ASSERT_TRUE(it != goldenColumnHashes.end()) << "fixture missing field: " << columnNames[c];
-        EXPECT_EQ(columnHashes[c], it->second)
+        const uint64_t* golden = goldenColumnHashes.Find(columnNames[c]);
+        ASSERT_TRUE(golden != nullptr) << "fixture missing field: " << columnNames[c];
+        EXPECT_EQ(columnHashes[c], *golden)
             << "member '" << columnNames[c] << "' blends to different bits than the fixture holds";
     }
     // Then rows, to name the case the member moved in.
@@ -3358,13 +3496,41 @@ TEST(PostProcessBlendEquivalence, GoldenFixtureLocksShippedBlendOutputs)
     {
         emitCaseFields(idx, [&](const char* name, const std::string& hex)
         {
-            const auto it = goldenFields.find({idx, std::string(name)});
-            ASSERT_TRUE(it != goldenFields.end()) << "fixture missing field dump: " << name;
-            EXPECT_EQ(hex, it->second) << "case " << idx << " member " << name;
+            const std::string* golden = goldenFields.Find({idx, std::string(name)});
+            ASSERT_TRUE(golden != nullptr) << "fixture missing field dump: " << name;
+            EXPECT_EQ(hex, *golden) << "case " << idx << " member " << name;
             ++checkedFields;
         });
     }
     EXPECT_EQ(checkedFields, kExactFieldCount * 2);
+}
+
+// A member's random inputs depend only on the case seed and the member's name. So a member
+// added to PostProcessSettings changes no other member's inputs, and a regeneration of the
+// fixture moves only the new member's rows and the case rows.
+TEST(PostProcessBlendEquivalence, RandomInputsDrawEachMemberFromItsOwnStream)
+{
+    using namespace BlendLock;
+    for (const uint32 seed : {7u, 100u, 205u})
+    {
+        const PostProcessSettings all = MakeRandomSettings(seed);
+        std::vector<uint32> firstDraws;
+#define PP_LOCK_ALONE(M)                                                                    \
+    {                                                                                       \
+        PostProcessSettings alone{};                                                        \
+        LockRng stream = MemberRng(seed, #M);                                               \
+        FillValue(alone.M, stream);                                                         \
+        EXPECT_EQ(HexBytes(&alone.M, sizeof(alone.M)), HexBytes(&all.M, sizeof(all.M)))     \
+            << "member " #M " (seed " << seed << ") does not draw from its own stream";     \
+        firstDraws.push_back(MemberRng(seed, #M).Next());                                   \
+    }
+        PP_BLEND_LOCK_FIELDS(PP_LOCK_ALONE)
+#undef PP_LOCK_ALONE
+        std::sort(firstDraws.begin(), firstDraws.end());
+        EXPECT_EQ(std::unique(firstDraws.begin(), firstDraws.end()) - firstDraws.begin(),
+                  static_cast<std::ptrdiff_t>(kFieldCount))
+            << "two members share a stream (seed " << seed << ")";
+    }
 }
 
 // The fixture bit-locks kExactFieldCount members on the strength of one
@@ -3484,7 +3650,7 @@ TEST(PostProcessBlendEquivalence, BitLockedFieldsCarryOnlyExactArithmetic)
 {
     using namespace BlendLock;
     const PostProcessSettings dflt{};
-    std::map<std::string, std::size_t> inexactCases;
+    GameEngine::FlatMap<std::string, std::size_t> inexactCases;
     const std::vector<BlendCase> cases = GoldenCases();
     for (const BlendCase& c : cases)
     {
@@ -3497,7 +3663,7 @@ TEST(PostProcessBlendEquivalence, BitLockedFieldsCarryOnlyExactArithmetic)
         }
         const PostProcessSettings out = RunCase(c);
 #define PP_LOCK_EXACTNESS(M) \
-    if (!BlendsExactly(out.M, a.M, b.M, c.Weight, dflt.M)) ++inexactCases[#M];
+    if (!BlendsExactly(out.M, a.M, b.M, c.Weight, dflt.M)) ++inexactCases.GetOrInsert(#M);
         PP_BLEND_LOCK_EXACT_FIELDS(PP_LOCK_EXACTNESS)
 #undef PP_LOCK_EXACTNESS
     }
@@ -3508,7 +3674,7 @@ TEST(PostProcessBlendEquivalence, BitLockedFieldsCarryOnlyExactArithmetic)
                       << cases.size() << " golden cases — it cannot be bit-locked; move it to "
                       << "PP_BLEND_LOCK_TOLERANCE_FIELDS and pin it to a ULP bound";
     }
-    EXPECT_TRUE(inexactCases.empty());
+    EXPECT_TRUE(inexactCases.Empty());
 
     // The partition earns its keep only if the tolerance half is genuinely
     // inexact: Exposure must fail the same check the locked members pass.
@@ -3791,6 +3957,47 @@ TEST(PostProcessEffectRegistry, EveryDescriptorIsFactoryCreatable)
     EXPECT_EQ(count, 22u);
 }
 
+#if GTEST_HAS_DEATH_TEST
+// A post-process effect type that one test registers after the registry was read.
+struct LateRegisteredEffectProbe
+{
+    float Strength = 0.0f;
+};
+
+// Exit code of the child: 0 when the effect registered after a read is visited last by the next ForEach.
+static int RegisterAfterAReadAndCheckTheOrder()
+{
+    namespace R = GameEngine::Rendering;
+    const GameEngine::ECS::ComponentTypeId typeId =
+        GameEngine::ECS::GetComponentTypeId<LateRegisteredEffectProbe>();
+    size_t before = 0;
+    R::PostProcessEffectRegistry::ForEach([&before](const R::PostProcessEffectDescriptor&) { ++before; });
+
+    R::PostProcessEffectDescriptor desc{};
+    desc.Type = typeId;
+    desc.ComponentName = "LateRegisteredEffectProbe";
+    R::PostProcessEffectRegistry::Register(desc);
+
+    std::vector<GameEngine::ECS::ComponentTypeId> visited;
+    R::PostProcessEffectRegistry::ForEach(
+        [&visited](const R::PostProcessEffectDescriptor& d) { visited.push_back(d.Type); });
+    if (visited.size() != before + 1)
+        return 1;
+    return visited.back() == typeId ? 0 : 2;
+}
+
+// An effect registered after the registry was read is visited by the next ForEach, after every earlier
+// registration. A child process registers the probe, so the registry of this process keeps its 22 effects.
+TEST(PostProcessEffectRegistry, AnEffectRegisteredAfterARead_IsVisitedLastByTheNextForEach)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(RegisterAfterAReadAndCheckTheOrder()), ::testing::ExitedWithCode(0), "");
+    EXPECT_EQ(GameEngine::Rendering::PostProcessEffectRegistry::Find(
+                  GameEngine::ECS::GetComponentTypeId<LateRegisteredEffectProbe>()),
+              nullptr);
+}
+#endif
+
 TEST(PostProcessExtractHooks, BloomFoldClampsAndGatesOnEnabled)
 {
     GameEngine::ECS::World world;
@@ -3819,6 +4026,25 @@ TEST(PostProcessExtractHooks, BloomFoldClampsAndGatesOnEnabled)
     auto out2 = ExtractAllEffects(world, e2);
     EXPECT_FLOAT_EQ(out2.Settings.BloomScatteringAmount, 0.0f);
     EXPECT_FLOAT_EQ(out2.Settings.BloomIntensity, PostProcessSettings{}.BloomIntensity);
+}
+
+// The vignette's Color is a transmission: the fold clamps each channel to [0, 1], so a script or a
+// hand-edited scene cannot make the edge brighter or negative.
+//
+// REDDENS IF: the fold passes an authored Color through unclamped.
+TEST(PostProcessExtractHooks, VignetteFoldClampsItsColorToATransmission)
+{
+    GameEngine::ECS::World world;
+    const GameEngine::ECS::EntityHandle e = world.CreateEntity();
+    GameEngine::Components::VignetteEffect vignette{};
+    vignette.Intensity = 0.5f;
+    vignette.Color = GameEngine::ColorLinear(1.5f, -0.25f, 0.4f);
+    world.AddComponentImmediate(e, vignette);
+
+    const auto out = ExtractAllEffects(world, e);
+    EXPECT_FLOAT_EQ(out.Settings.VignetteColorR, 1.0f);
+    EXPECT_FLOAT_EQ(out.Settings.VignetteColorG, 0.0f);
+    EXPECT_FLOAT_EQ(out.Settings.VignetteColorB, 0.4f);
 }
 
 TEST(PostProcessExtractHooks, AtmosphericCloudPreservesHdrColorAndClampsInvalidChannels)

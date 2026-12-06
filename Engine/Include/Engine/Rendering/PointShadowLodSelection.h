@@ -23,7 +23,9 @@
 
 #include "Engine/Rendering/MeshLODThresholds.h"
 #include "Engine/Rendering/PointShadowAtlasPlanner.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 
 #include <cstdint>
@@ -43,10 +45,9 @@ inline constexpr float kPointShadowFaceProjScaleY = 1.0f;
 
 // LOD selection params for the six depth slices of one point-shadow atlas slot.
 //
-// The light is the camera and the face's tile is the viewport: distance is
-// measured to lightPositionWS, and the SSE budget converts to coverage space
-// through tileResolution, so the error budget is spent in SHADOW-MAP texels
-// rather than screen pixels.
+// The light is the eye, relative to the light's render origin sector, and the face's tile is the
+// viewport: the SSE budget converts to coverage through tileResolution, so the error budget is spent
+// in shadow-map texels. In sector (0,0,0) the eye is the fp32 world position.
 //
 // Takes the cache key type itself rather than a mirror of its fields: a slot's
 // retained depth is only replayable when what the planner keyed is exactly what
@@ -56,14 +57,13 @@ inline constexpr float kPointShadowFaceProjScaleY = 1.0f;
 // smallCullCoverage stays 0 — the rule every shadow bucket follows, since a
 // culled caster's shadow can be far larger than the caster's own coverage.
 inline Rendering::GPUDrawStreamBuilder::ViewLODParams MakePointFaceLodParams(
-    const Mathematics::Vector3& lightPositionWS, uint32_t tileResolution,
+    const Mathematics::WorldPosition& lightPosition, uint32_t tileResolution,
     const PointShadowLodKey& knobs)
 {
     Rendering::GPUDrawStreamBuilder::ViewLODParams p{};
-    p.cameraPos.x = lightPositionWS.x;
-    p.cameraPos.y = lightPositionWS.y;
-    p.cameraPos.z = lightPositionWS.z;
-    p.projScaleY = kPointShadowFaceProjScaleY;
+    p.originSector = ComputeRenderOriginSector(lightPosition);
+    p.cameraPos = lightPosition - Mathematics::WorldPosition::FromSector(p.originSector, Mathematics::Vector3{});
+    p.projection.ScaleY = kPointShadowFaceProjScaleY;
     p.lodBiasGlobal = knobs.Bias;
     p.forceLod = knobs.ForceLevel;
     p.smallCullCoverage = 0.0f;

@@ -218,7 +218,7 @@ TEST_F(SplineDrapeTests, CenterlineDrapesToTerrainWithLift)
     ASSERT_GT(data.TotalArcLength, 0.0f);
 
     SplineDrapedPolylines out;
-    BuildSplineDrapedPolylines(*world, data, Matrix4x4{}, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
+    BuildSplineDrapedPolylines(*world, data, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
                                /*tally=*/nullptr);
 
     ASSERT_GE(out.Center.size(), 2u);
@@ -233,7 +233,7 @@ TEST_F(SplineDrapeTests, CenterlineDrapesToTerrainWithLift)
     for (const Vector3& pt : out.Center)
     {
         Vector3 hit;
-        ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, Vector3(pt.x, authoredY, pt.z), {}, hit));
+        ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, Vector3(pt.x, authoredY, pt.z), {}, hit));
         EXPECT_NEAR(pt.y, hit.y + kDrapeSurfaceLiftMetres, 1.0e-4f);
         EXPECT_LT(pt.y, 1.0f); // and it really left the authored altitude
     }
@@ -251,7 +251,7 @@ TEST_F(SplineDrapeTests, ConformMissKeepsAuthoredAltitude)
     const auto data = MakeStraightSpline(1000.0f, 1010.0f, authoredY);
 
     SplineDrapedPolylines out;
-    BuildSplineDrapedPolylines(*world, data, Matrix4x4{}, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
+    BuildSplineDrapedPolylines(*world, data, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
                                /*tally=*/nullptr);
 
     ASSERT_GE(out.Center.size(), 2u);
@@ -272,7 +272,7 @@ TEST_F(SplineDrapeTests, PartialGapHoldsNearestMeasuredAltitude)
     const auto data = MakeStraightSpline(0.0f, 30.0f, authoredY);
 
     SplineDrapedPolylines out;
-    BuildSplineDrapedPolylines(*world, data, Matrix4x4{}, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
+    BuildSplineDrapedPolylines(*world, data, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
                                /*tally=*/nullptr);
     ASSERT_GE(out.Center.size(), 2u);
 
@@ -283,7 +283,7 @@ TEST_F(SplineDrapeTests, PartialGapHoldsNearestMeasuredAltitude)
     for (const Vector3& pt : out.Center)
     {
         Vector3 hit;
-        if (GameEngine::SplineRecipes::ConformRayDown(*world, Vector3(pt.x, authoredY, pt.z), {}, hit))
+        if (GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, Vector3(pt.x, authoredY, pt.z), {}, hit))
         {
             ++hitCount;
             haveMeasured = true;
@@ -317,7 +317,7 @@ TEST_F(SplineDrapeTests, ScaledEntityScalesWidthAndDensity)
     const Matrix4x4 worldM(glm::scale(glm::mat4(1.0f), glm::vec3(2.0f)));
 
     SplineDrapedPolylines out;
-    BuildSplineDrapedPolylines(*world, data, worldM, {}, /*wantEdges=*/true, SplineConformTarget::Scene, out,
+    BuildSplineDrapedPolylines(*world, data, WorldPosition{}, worldM, {}, /*wantEdges=*/true, SplineConformTarget::Scene, out,
                                /*tally=*/nullptr);
 
     // Sampling density follows WORLD length: ~20 m at the 1 m step is ~21
@@ -349,7 +349,7 @@ TEST_F(SplineDrapeTests, EdgesBuildOnlyWhenRequested)
     const auto data = MakeStraightSpline(-5.0f, 5.0f, 5.0f);
 
     SplineDrapedPolylines out;
-    BuildSplineDrapedPolylines(*world, data, Matrix4x4{}, {}, /*wantEdges=*/true, SplineConformTarget::Scene, out,
+    BuildSplineDrapedPolylines(*world, data, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/true, SplineConformTarget::Scene, out,
                                /*tally=*/nullptr);
 
     ASSERT_GE(out.Center.size(), 2u);
@@ -384,7 +384,7 @@ TEST_F(SplineDrapeTests, EdgeAllMissKeepsAuthoredAltitudeWhileCenterDrapes)
     GameEngine::Spline::RebuildSplineCache(data);
 
     SplineDrapedPolylines out;
-    BuildSplineDrapedPolylines(*world, data, Matrix4x4{}, {}, /*wantEdges=*/true, SplineConformTarget::Scene, out,
+    BuildSplineDrapedPolylines(*world, data, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/true, SplineConformTarget::Scene, out,
                                /*tally=*/nullptr);
 
     ASSERT_GE(out.Center.size(), 2u);
@@ -413,7 +413,7 @@ TEST_F(SplineDrapeTests, WorldMatrixAppliesBeforeDrape)
     const Matrix4x4 worldM = Matrix4x4::Translation(Vector3(2.0f, 0.0f, 0.0f));
 
     SplineDrapedPolylines out;
-    BuildSplineDrapedPolylines(*world, data, worldM, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
+    BuildSplineDrapedPolylines(*world, data, WorldPosition{}, worldM, {}, /*wantEdges=*/false, SplineConformTarget::Scene, out,
                                /*tally=*/nullptr);
 
     ASSERT_GE(out.Center.size(), 2u);
@@ -421,6 +421,56 @@ TEST_F(SplineDrapeTests, WorldMatrixAppliesBeforeDrape)
     EXPECT_NEAR(out.Center.back().x, 7.0f, 1.0e-3f);
     for (const Vector3& pt : out.Center)
         EXPECT_LT(pt.y, 1.0f); // draped, not floating at the authored 5 m
+}
+
+TEST_F(SplineDrapeTests, BezierRoadWithZeroHandlesKeepsBandAlignedAlongRoad)
+{
+    World* world = GetWorld();
+    CreateFlatTerrain(*world);
+
+    // Traveling +X with zero Bezier handles: edges stay at z = +/-5 at every sample.
+    GameEngine::Spline::SplineData roadX;
+    roadX.Type = GameEngine::Spline::SplineType::CubicBezier;
+    roadX.AddPoint(Vector3(0.0f, 0.0f, 0.0f), 5.0f);
+    roadX.AddPoint(Vector3(3.0f, 0.0f, 0.0f), 5.0f);
+    roadX.AddPoint(Vector3(6.0f, 0.0f, 0.0f), 5.0f);
+    GameEngine::Spline::RebuildSplineCache(roadX);
+
+    SplineDrapedPolylines outX;
+    BuildSplineDrapedPolylines(*world, roadX, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/true,
+                               SplineConformTarget::Scene, outX, /*tally=*/nullptr);
+    ASSERT_GE(outX.Center.size(), 3u);
+    ASSERT_EQ(outX.Left.size(), outX.Center.size());
+    ASSERT_EQ(outX.Right.size(), outX.Center.size());
+    for (size_t sample = 0; sample < outX.Center.size(); ++sample)
+    {
+        EXPECT_NEAR(outX.Left[sample].x, outX.Center[sample].x, 1.0e-3f) << "sample " << sample;
+        EXPECT_NEAR(outX.Right[sample].x, outX.Center[sample].x, 1.0e-3f) << "sample " << sample;
+        EXPECT_NEAR(outX.Left[sample].z, 5.0f, 1.0e-3f) << "sample " << sample;
+        EXPECT_NEAR(outX.Right[sample].z, -5.0f, 1.0e-3f) << "sample " << sample;
+    }
+
+    // Traveling -Z with zero Bezier handles: Left/Right must not flip sides at ends.
+    GameEngine::Spline::SplineData roadNegZ;
+    roadNegZ.Type = GameEngine::Spline::SplineType::CubicBezier;
+    roadNegZ.AddPoint(Vector3(0.0f, 0.0f, 6.0f), 2.0f);
+    roadNegZ.AddPoint(Vector3(0.0f, 0.0f, 3.0f), 2.0f);
+    roadNegZ.AddPoint(Vector3(0.0f, 0.0f, 0.0f), 2.0f);
+    GameEngine::Spline::RebuildSplineCache(roadNegZ);
+
+    SplineDrapedPolylines outNegZ;
+    BuildSplineDrapedPolylines(*world, roadNegZ, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/true,
+                               SplineConformTarget::Scene, outNegZ, /*tally=*/nullptr);
+    ASSERT_GE(outNegZ.Center.size(), 3u);
+    ASSERT_EQ(outNegZ.Left.size(), outNegZ.Center.size());
+    ASSERT_EQ(outNegZ.Right.size(), outNegZ.Center.size());
+    for (size_t sample = 0; sample < outNegZ.Center.size(); ++sample)
+    {
+        EXPECT_NEAR(outNegZ.Right[sample].x, -2.0f, 1.0e-3f) << "sample " << sample;
+        EXPECT_NEAR(outNegZ.Left[sample].x, 2.0f, 1.0e-3f) << "sample " << sample;
+        EXPECT_NEAR(outNegZ.Right[sample].z, outNegZ.Center[sample].z, 1.0e-3f) << "sample " << sample;
+        EXPECT_NEAR(outNegZ.Left[sample].z, outNegZ.Center[sample].z, 1.0e-3f) << "sample " << sample;
+    }
 }
 
 // ---- Conform over ground a modifier volume pushed outside the nominal band ----
@@ -438,7 +488,7 @@ TEST_F(SplineDrapeTests, ConformFindsGroundLoweredBelowTheTerrainOrigin)
     GameEngine::SplineRecipes::ConformMissTally tally;
     Vector3 hit;
     const Vector3 sample(0.0f, 5.0f, 0.0f); // authored well above the lowered ground
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, hit, nullptr, &tally))
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, hit, nullptr, &tally))
         << "conform ray found no ground under a lowering volume";
     EXPECT_NEAR(hit.y, -2.0f, 0.05f);
 
@@ -466,14 +516,14 @@ TEST_F(SplineDrapeTests, ConformSurfaceRevisionMovesWhenABakeMovesTheGround)
 
     const Vector3 sample(0.0f, 5.0f, 0.0f);
     Vector3 before;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, before));
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, before));
     const uint64_t revisionBefore = ConformSurfaceRevision(*world, /*conforms by raycast*/ nullptr, UnboundedConformRun());
 
     // What a lowering TerrainHeightOffsetEffect leaves behind on its first bake.
     RebakeTerrainToNormalizedHeight(handle, -2.0f);
 
     Vector3 after;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, after));
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, after));
     EXPECT_NEAR(before.y, 0.0f, 0.05f);
     EXPECT_NEAR(after.y, -2.0f, 0.05f);
     ASSERT_GT(std::abs(before.y - after.y), 1.0f) << "the ground did not move; the case is void";
@@ -497,7 +547,7 @@ TEST_F(SplineDrapeTests, ConformSurfaceRevisionIsQuiescentWhenNothingMoves)
     const uint64_t first = ConformSurfaceRevision(*world, /*conforms by raycast*/ nullptr, UnboundedConformRun());
     // Casting rays is what a rebuild does; reading the ground must not move the digest.
     Vector3 hit;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, Vector3(0.0f, 5.0f, 0.0f), {}, hit));
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, Vector3(0.0f, 5.0f, 0.0f), {}, hit));
     EXPECT_EQ(ConformSurfaceRevision(*world, /*conforms by raycast*/ nullptr, UnboundedConformRun()), first);
     EXPECT_EQ(ConformSurfaceRevision(*world, /*conforms by raycast*/ nullptr, UnboundedConformRun()), first);
 }
@@ -527,7 +577,7 @@ TEST_F(SplineDrapeTests, ConformSurfaceRevisionMovesWhenAModifierFreeTerrainIsMo
 
     const Vector3 sample(0.0f, 20.0f, 0.0f);
     Vector3 before;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, before));
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, before));
     const uint64_t revisionBefore = ConformSurfaceRevision(*world, /*conforms by raycast*/ nullptr, UnboundedConformRun());
 
     // Move the terrain entity 5 m up: not one heightfield sample changes, no bake
@@ -537,7 +587,7 @@ TEST_F(SplineDrapeTests, ConformSurfaceRevisionMovesWhenAModifierFreeTerrainIsMo
     xf->Position.Y += 5.0;
 
     Vector3 after;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, after));
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, after));
     ASSERT_NEAR(after.y - before.y, 5.0f, 0.05f)
         << "the ground did not move with the entity; the case is void";
 
@@ -594,29 +644,30 @@ TEST(ConformMissTallyTest, ReportFiresOnChangedCountAndStaysQuietOtherwise)
     GameEngine::SplineRecipes::ConformMissTally clean;
     clean.Record(true, false, Vector3(0.0f, 0.0f, 0.0f));
     uint32_t lastReported = 0u;
+    const GameEngine::ECS::EntityHandle entity{7u, 1u};
 
     // Nothing missed: nothing to say, and the state stays put.
-    GameEngine::SplineRecipes::ReportConformMisses(clean, /*entityId*/ 7u, lastReported);
+    GameEngine::SplineRecipes::ReportConformMisses(clean, entity, lastReported);
     EXPECT_EQ(lastReported, 0u);
 
     GameEngine::SplineRecipes::ConformMissTally missed;
     missed.Record(false, false, Vector3(1.0f, 2.0f, 3.0f));
-    GameEngine::SplineRecipes::ReportConformMisses(missed, 7u, lastReported);
+    GameEngine::SplineRecipes::ReportConformMisses(missed, entity, lastReported);
     EXPECT_EQ(lastReported, 1u) << "a first miss must report";
 
     // Same count again (the steady state of a rebuilding scene): already reported.
-    GameEngine::SplineRecipes::ReportConformMisses(missed, 7u, lastReported);
+    GameEngine::SplineRecipes::ReportConformMisses(missed, entity, lastReported);
     EXPECT_EQ(lastReported, 1u);
 
     // The count moving is new information and reports again.
     missed.Record(false, false, Vector3(4.0f, 5.0f, 6.0f));
-    GameEngine::SplineRecipes::ReportConformMisses(missed, 7u, lastReported);
+    GameEngine::SplineRecipes::ReportConformMisses(missed, entity, lastReported);
     EXPECT_EQ(lastReported, 2u);
 
     // Recovering to zero clears the state so a later regression reports afresh.
     GameEngine::SplineRecipes::ConformMissTally recovered;
     recovered.Record(true, false, Vector3(0.0f, 0.0f, 0.0f));
-    GameEngine::SplineRecipes::ReportConformMisses(recovered, 7u, lastReported);
+    GameEngine::SplineRecipes::ReportConformMisses(recovered, entity, lastReported);
     EXPECT_EQ(lastReported, 0u);
 }
 
@@ -694,7 +745,7 @@ TEST_F(SplineDrapeTests, ConformTargetDecidesWhetherAPropCountsAsGround)
     const Vector3 sample(0.0f, 5.0f, 0.0f); // authored above both
 
     Vector3 sceneHit;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, sceneHit, nullptr, nullptr,
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, sceneHit, nullptr, nullptr,
                                SplineConformTarget::Scene))
         << "the whole-scene conform found nothing at all";
     EXPECT_NEAR(sceneHit.y, kHalfHeight * 2.0f, 0.05f)
@@ -702,7 +753,7 @@ TEST_F(SplineDrapeTests, ConformTargetDecidesWhetherAPropCountsAsGround)
            "no longer does, the TerrainOnly assertion below stops proving anything";
 
     Vector3 terrainHit;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, terrainHit, nullptr, nullptr,
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, terrainHit, nullptr, nullptr,
                                SplineConformTarget::TerrainOnly))
         << "terrain-only conform found no ground";
     EXPECT_NEAR(terrainHit.y, 0.0f, 0.05f)
@@ -725,7 +776,7 @@ TEST_F(SplineDrapeTests, DrapeConformsToTheTargetItIsGiven)
 
     const auto heightOverTheCart = [&](SplineConformTarget target) {
         SplineDrapedPolylines out;
-        BuildSplineDrapedPolylines(*world, data, Matrix4x4{}, {}, /*wantEdges=*/false, target, out, /*tally=*/nullptr);
+        BuildSplineDrapedPolylines(*world, data, WorldPosition{}, Matrix4x4{}, {}, /*wantEdges=*/false, target, out, /*tally=*/nullptr);
         const auto middle = std::min_element(out.Center.begin(), out.Center.end(),
                                              [](const Vector3& a, const Vector3& b) {
                                                  return std::abs(a.x) < std::abs(b.x);
@@ -752,9 +803,9 @@ TEST_F(SplineDrapeTests, ConformTargetDefaultsToWholeScene)
     const Vector3 sample(0.0f, 5.0f, 0.0f);
 
     Vector3 defaulted;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, defaulted));
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, defaulted));
     Vector3 explicitScene;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, explicitScene, nullptr, nullptr,
+    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, explicitScene, nullptr, nullptr,
                                SplineConformTarget::Scene));
     EXPECT_FLOAT_EQ(defaulted.y, explicitScene.y);
     EXPECT_NEAR(defaulted.y, kHalfHeight * 2.0f, 0.05f);
@@ -776,11 +827,11 @@ TEST_F(SplineDrapeTests, TerrainOnlyConformMissesWhenOnlyPropsAreUnderTheSample)
     Vector3 hit;
     const Vector3 sample(0.0f, 5.0f, 0.0f);
 
-    EXPECT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, hit, nullptr, nullptr,
+    EXPECT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, hit, nullptr, nullptr,
                                SplineConformTarget::Scene))
         << "positive control: the cart is pickable in Scene mode";
 
-    EXPECT_FALSE(GameEngine::SplineRecipes::ConformRayDown(*world, sample, {}, hit, nullptr, &tally,
+    EXPECT_FALSE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, {}, hit, nullptr, &tally,
                                 SplineConformTarget::TerrainOnly))
         << "terrain-only conform accepted a prop as ground";
     EXPECT_EQ(tally.Probes, 1u);
@@ -861,7 +912,7 @@ TEST_F(SplineDrapeTests, ConformSurfaceStateIsReadyOnceTerrainDataResolves)
     // Positive control: "Ready" has to mean a ray can actually land on it, not
     // merely that a handle resolved.
     Vector3 hit;
-    EXPECT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, Vector3(0.0f, 5.0f, 0.0f), {}, hit))
+    EXPECT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, Vector3(0.0f, 5.0f, 0.0f), {}, hit))
         << "the state says Ready, so the ground must be there to hit";
 }
 
@@ -898,7 +949,7 @@ TEST_F(SplineDrapeTests, ReadinessAnswersFromOneFrameWhereTheDigestNeedsTwo)
 
     // A ray confirms what readiness said: there is nothing under the sample.
     Vector3 hit;
-    EXPECT_FALSE(GameEngine::SplineRecipes::ConformRayDown(*world, Vector3(0.0f, 5.0f, 0.0f), {}, hit))
+    EXPECT_FALSE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, Vector3(0.0f, 5.0f, 0.0f), {}, hit))
         << "the state says Provisioning, so no ground should be hittable yet";
 
     // Now provision one, exactly as extraction would, and re-ask both.
@@ -907,7 +958,7 @@ TEST_F(SplineDrapeTests, ReadinessAnswersFromOneFrameWhereTheDigestNeedsTwo)
 
     const uint64_t digestProvisioned = ConformSurfaceRevision(*world, /*conforms by raycast*/ nullptr, UnboundedConformRun());
     EXPECT_EQ(ConformSurfaceState(*world, RunAtOrigin()), GameEngine::SplineRecipes::ConformSurfaceReadiness::Ready);
-    EXPECT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, Vector3(0.0f, 5.0f, 0.0f), {}, hit))
+    EXPECT_TRUE(GameEngine::SplineRecipes::ConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, Vector3(0.0f, 5.0f, 0.0f), {}, hit))
         << "the state says Ready, so the ground must be there to hit";
 
     // Both digests are just numbers. Neither one, read alone, says which side of

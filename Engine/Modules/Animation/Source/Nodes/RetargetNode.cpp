@@ -88,6 +88,38 @@ const std::vector<HumanBone>& FindChainBones(const HumanoidRig& rig, ChainKind k
     return kEmpty;
 }
 
+// The bake's record on `rig`'s row of `hand`; AsWritten when the rig has no such row.
+HandTurn HandTurnOf(const HumanoidRig& rig, HumanBone hand)
+{
+    for (const auto& m : rig.BoneMap())
+        if (m.Canonical == hand) return m.HandTurnSource;
+    return HandTurn::AsWritten;
+}
+
+bool TurnedByFingers(HandTurn turn) { return turn == HandTurn::Fingers || turn == HandTurn::FingersAndThumb; }
+
+// Retarget Q per row of `rig`, its hands paired with `other`'s by the bake's record:
+// a finger turn or a thumb roll stays only when both rows record it, else it is taken off.
+// A hand row without the record, on either rig, and every row under a hand keep their Q.
+std::vector<Mathematics::Quaternion> PairedRetargetQ(const HumanoidRig& rig, const HumanoidRig& other)
+{
+    const auto& boneMap = rig.BoneMap();
+    std::vector<Mathematics::Quaternion> retargetQ(boneMap.size());
+    for (size_t i = 0; i < boneMap.size(); ++i)
+    {
+        const HumanoidBoneMapping& mapping = boneMap[i];
+        retargetQ[i] = mapping.RetargetPoseRotation;
+        const bool isHand = mapping.Canonical == HumanBone::LeftHand || mapping.Canonical == HumanBone::RightHand;
+        const HandTurn paired = isHand ? HandTurnOf(other, mapping.Canonical) : HandTurn::AsWritten;
+        if (mapping.HandTurnSource == HandTurn::AsWritten || paired == HandTurn::AsWritten) continue;
+        if (TurnedByFingers(mapping.HandTurnSource) != TurnedByFingers(paired))
+            retargetQ[i] = Mathematics::Quaternion::Identity();
+        else if (mapping.HandTurnSource == HandTurn::FingersAndThumb && paired == HandTurn::Fingers)
+            retargetQ[i] = (mapping.HandThumbRoll.Conjugated() * mapping.RetargetPoseRotation).Normalized();
+    }
+    return retargetQ;
+}
+
 } // namespace
 
 void RetargetNode::Configure(AnimGraphNode* sourceProvider,
@@ -181,25 +213,22 @@ bool RetargetNode::Build(const SkeletonData& sourceSkeleton,
     // Reset canonical routing.
     for (auto& cr : m_Canonical) cr = CanonicalRouting{};
 
+    // The two rigs' hands pair by the bake's record; a hand row without it is used as written.
+    const std::vector<Mathematics::Quaternion> srcQ = PairedRetargetQ(*m_SourceRig, *m_TargetRig);
+    const std::vector<Mathematics::Quaternion> tgtQ = PairedRetargetQ(*m_TargetRig, *m_SourceRig);
+
     // Source rig: cache canonical -> source bone index + retarget rotation.
     // Per audit P0 #6: re-resolve CachedSourceIndex from SourceBoneName at
     // build time so model hot-reload (different bone count / order) doesn't
     // silently route a stale index to the wrong bone.
-    for (const auto& m : m_SourceRig->BoneMap())
+    for (size_t row = 0; row < m_SourceRig->BoneMap().size(); ++row)
     {
+        const auto& m = m_SourceRig->BoneMap()[row];
         if (m.Canonical == HumanBone::None) continue;
         const auto canonIdx = static_cast<size_t>(m.Canonical);
         if (canonIdx >= m_Canonical.size()) continue;
 
-        // Live re-resolve: trust the name, fall back to the cached index when
-        // names aren't populated (synthetic test skeletons).
-        uint32_t resolved = m.CachedSourceIndex;
-        if (!m.SourceBoneName.empty() && !sourceSkeleton.BoneNameLookup.empty())
-        {
-            const StringId nameId = HashStringId(m.SourceBoneName);
-            const uint32_t live = sourceSkeleton.ResolveBoneIndex(nameId, ~0u);
-            if (live != ~0u) resolved = live;
-        }
+        const uint32_t resolved = m_SourceRig->ResolveSourceBone(m, sourceSkeleton);
         if (resolved == ~0u || resolved >= m_SourceBoneCount) continue;
 
         auto& cr = m_Canonical[canonIdx];
@@ -207,37 +236,32 @@ bool RetargetNode::Build(const SkeletonData& sourceSkeleton,
         cr.SourceBoneIndex = resolved;
         // srcRetargetPose[b] = Q * bind_src[b]
         const Mathematics::Quaternion bind = m_SourceRestRot[resolved];
-        cr.SourceRetargetPose = (m.RetargetPoseRotation * bind).Normalized();
+        cr.SourceRetargetPose = (srcQ[row] * bind).Normalized();
         m_SourceBoneCanonical[resolved] = m.Canonical;
-        m_SourceCanonicalQ[resolved] = m.RetargetPoseRotation;
+        m_SourceCanonicalQ[resolved] = srcQ[row];
     }
 
     // Target rig: cache canonical -> target bone index + retarget rotation.
     // Same hot-reload re-resolve as above.
-    for (const auto& m : m_TargetRig->BoneMap())
+    for (size_t row = 0; row < m_TargetRig->BoneMap().size(); ++row)
     {
+        const auto& m = m_TargetRig->BoneMap()[row];
         if (m.Canonical == HumanBone::None) continue;
         const auto canonIdx = static_cast<size_t>(m.Canonical);
         if (canonIdx >= m_Canonical.size()) continue;
 
-        uint32_t resolved = m.CachedSourceIndex;
-        if (!m.SourceBoneName.empty() && !targetSkeleton.BoneNameLookup.empty())
-        {
-            const StringId nameId = HashStringId(m.SourceBoneName);
-            const uint32_t live = targetSkeleton.ResolveBoneIndex(nameId, ~0u);
-            if (live != ~0u) resolved = live;
-        }
+        const uint32_t resolved = m_TargetRig->ResolveSourceBone(m, targetSkeleton);
         if (resolved == ~0u || resolved >= m_TargetBoneCount) continue;
 
         auto& cr = m_Canonical[canonIdx];
         cr.HasTarget = true;
         cr.TargetBoneIndex = resolved;
         const Mathematics::Quaternion bind = ReadRestRotation(targetSkeleton, resolved);
-        cr.TargetRetargetPose = (m.RetargetPoseRotation * bind).Normalized();
+        cr.TargetRetargetPose = (tgtQ[row] * bind).Normalized();
         // Override the per-target-bone default with the explicit retarget pose.
         m_TargetRetargetPoseLocal[resolved] = cr.TargetRetargetPose;
         m_TargetBoneCanonical[resolved] = m.Canonical;
-        m_TargetCanonicalQ[resolved] = m.RetargetPoseRotation;
+        m_TargetCanonicalQ[resolved] = tgtQ[row];
     }
 
     // Build chain dispatch tables. Walk RetargetMap.ChainMap; for each

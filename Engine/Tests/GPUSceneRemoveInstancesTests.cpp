@@ -4,8 +4,7 @@
 // RemoveInstance calls: same instance rows, same 40 B scatter-hot mirror, same
 // free-slot set, same BatchRegistry counts, same live count. It must also fold
 // duplicate indices, skip out-of-range / already-free indices, run the trailing
-// trim exactly once, and evict a large cluster without the single path's
-// O(cluster·free-list) std::find blowup.
+// trim exactly once, and evict a large cluster in linear time.
 
 #include <gtest/gtest.h>
 
@@ -36,6 +35,12 @@ GPUInstance MakeInstance(uint32_t materialIndex, uint32_t meshIndex, bool mirror
     if (mirrored)
         instance.flags |= kInstanceFlagMirrored;
     return instance;
+}
+
+// Every slot under the scan bound is live or free.
+uint32_t FreeSlotCount(const std::unique_ptr<GPUScene>& scene)
+{
+    return scene->GetInstanceCount() - scene->GetLiveInstanceCount();
 }
 
 class GPUSceneRemoveInstancesTest : public ::testing::Test
@@ -69,7 +74,8 @@ class GPUSceneRemoveInstancesTest : public ::testing::Test
     }
 
     // Assert two scenes are in an identical observable state.
-    static void ExpectStateEqual(const GPUScene& a, const GPUScene& b)
+    // Adds rows to both scenes last: call it at the end of a test.
+    static void ExpectStateEqual(GPUScene& a, GPUScene& b)
     {
         ASSERT_EQ(a.GetInstanceCount(), b.GetInstanceCount()) << "allocated slot count (array size)";
         EXPECT_EQ(a.GetLiveInstanceCount(), b.GetLiveInstanceCount()) << "live count";
@@ -100,19 +106,15 @@ class GPUSceneRemoveInstancesTest : public ::testing::Test
             }
         }
 
-        // Free-list membership compared as a SET, not a sequence. Push order is
-        // not part of the contract: only the surviving free SET is load-bearing
-        // (it decides which slots the next adds reuse, LIFO within it), and the
-        // trailing-trim fixpoint is order-independent either way.
-        std::vector<uint32_t> fa(a.GetFreeInstanceSlots());
-        std::vector<uint32_t> fb(b.GetFreeInstanceSlots());
-        std::sort(fa.begin(), fa.end());
-        std::sort(fb.begin(), fb.end());
-        EXPECT_EQ(fa, fb) << "free-slot set differs";
-
         // BatchRegistry counts.
         EXPECT_EQ(a.GetBatchRegistry().Counts(), b.GetBatchRegistry().Counts())
             << "batch registry counts differ";
+
+        // The same free set: as many adds as the scan bound take the same slots in both.
+        const uint32_t adds = a.GetInstanceCount();
+        for (uint32_t add = 0; add < adds; ++add)
+            EXPECT_EQ(a.AddInstance(FillerInstance(add)), b.AddInstance(FillerInstance(add)))
+                << "add " << add << " took a different slot";
     }
 
     std::unique_ptr<IDevice> m_Device;
@@ -138,8 +140,8 @@ TEST_F(GPUSceneRemoveInstancesTest, BatchEqualsNSingleRemoves)
         single->RemoveInstance(idx);
     batch->RemoveInstances(doomed);
 
-    ExpectStateEqual(*single, *batch);
     EXPECT_EQ(batch->GetLiveInstanceCount(), kCount - static_cast<uint32_t>(doomed.size()));
+    ExpectStateEqual(*single, *batch);
 }
 
 // Span order must not matter: reversed span produces the same state.
@@ -161,7 +163,7 @@ TEST_F(GPUSceneRemoveInstancesTest, SpanOrderIndependent)
     ExpectStateEqual(*s1, *s2);
 }
 
-// Interleaved add / removeBatch / add: reused slots come from the free-list and
+// Interleaved add / removeBatch / add: reused slots come from the free set and
 // the state still matches the single-remove twin.
 TEST_F(GPUSceneRemoveInstancesTest, InterleavedAddRemoveBatchAddReuse)
 {
@@ -186,7 +188,7 @@ TEST_F(GPUSceneRemoveInstancesTest, InterleavedAddRemoveBatchAddReuse)
         batch->AddInstance(FillerInstance(100u + i));
     }
     EXPECT_EQ(batch->GetInstanceCount(), sizeAfterRemove) << "re-adds must recycle, not grow";
-    EXPECT_TRUE(batch->GetFreeInstanceSlots().empty()) << "all freed slots reused";
+    EXPECT_EQ(FreeSlotCount(batch), 0u) << "all freed slots reused";
     ExpectStateEqual(*single, *batch);
 }
 
@@ -217,7 +219,7 @@ TEST_F(GPUSceneRemoveInstancesTest, OutOfRangeAndAlreadyFreeSkipped)
     // without this the whole tail [freed,live] would trim away and reading
     // GetInstances()[live] below would be out of range).
     const uint32_t tail = scene->AddInstance(MakeInstance(4u, 40u));
-    scene->RemoveInstance(freed); // now on the free-list (mid-array, not trimmed)
+    scene->RemoveInstance(freed); // now free (mid-array, not trimmed)
     const uint32_t liveBefore = scene->GetLiveInstanceCount();
 
     const std::vector<uint32_t> mixed = {0xFFFFFFFFu, live, freed, 999999u};
@@ -252,14 +254,14 @@ TEST_F(GPUSceneRemoveInstancesTest, TrailingRunTrimsArray)
     batch->RemoveInstances(tail);
 
     EXPECT_EQ(batch->GetInstanceCount(), 8u) << "trailing free suffix must be trimmed away";
-    EXPECT_TRUE(batch->GetFreeInstanceSlots().empty()) << "trimmed slots leave the free-list";
+    EXPECT_EQ(FreeSlotCount(batch), 0u) << "trimmed slots leave the free set";
     ExpectStateEqual(*single, *batch);
 }
 
 // A pre-existing free slot sitting just below the batch's trailing run must be
 // absorbed by the single trailing-trim: free 6 first (mid-array, no trim), then
 // batch-remove {5,7} — with 5,6,7 all free the trim strips the whole 5..7
-// suffix, converging to size 5 and an empty free-list, identical to the singles.
+// suffix, converging to size 5 and an empty free set, identical to the singles.
 TEST_F(GPUSceneRemoveInstancesTest, TrailingTrimAbsorbsPreExistingFreeSlot)
 {
     constexpr uint32_t kCount = 8u;
@@ -275,14 +277,14 @@ TEST_F(GPUSceneRemoveInstancesTest, TrailingTrimAbsorbsPreExistingFreeSlot)
     single->RemoveInstance(6u);
     batch->RemoveInstance(6u);
     ASSERT_EQ(batch->GetInstanceCount(), kCount);
-    ASSERT_EQ(batch->GetFreeInstanceSlots().size(), 1u);
+    ASSERT_EQ(FreeSlotCount(batch), 1u);
 
     single->RemoveInstance(5u);
     single->RemoveInstance(7u);
     batch->RemoveInstances(std::vector<uint32_t>{5u, 7u});
 
     EXPECT_EQ(batch->GetInstanceCount(), 5u) << "trim strips the 5..7 suffix incl. pre-free 6";
-    EXPECT_TRUE(batch->GetFreeInstanceSlots().empty());
+    EXPECT_EQ(FreeSlotCount(batch), 0u);
     ExpectStateEqual(*single, *batch);
 }
 
@@ -299,17 +301,14 @@ TEST_F(GPUSceneRemoveInstancesTest, RemoveAllEmptiesEverything)
 
     EXPECT_EQ(scene->GetInstanceCount(), 0u);
     EXPECT_EQ(scene->GetLiveInstanceCount(), 0u);
-    EXPECT_TRUE(scene->GetFreeInstanceSlots().empty());
+    EXPECT_EQ(FreeSlotCount(scene), 0u);
     EXPECT_TRUE(scene->GetScatterHot().empty());
     EXPECT_EQ(scene->GetBatchRegistry().BatchCount(), 0u);
 }
 
-// Perf smoke: a large single-call cluster eviction must not exhibit the old
-// O(cluster·free-list) blowup. The pre-P1 path did a std::find over the growing
-// free-list both in the double-remove guard and once per trimmed slot; at this
-// scale that is billions of comparisons. The batched path is O(M log M + free).
-// The bound is deliberately generous (this is a regression tripwire, not a
-// micro-benchmark) — the quadratic path runs many seconds here.
+// Perf smoke: a large single-call cluster eviction stays linear; a quadratic path
+// runs many seconds at this scale. The bound is a regression tripwire, not a
+// micro-benchmark.
 TEST_F(GPUSceneRemoveInstancesTest, LargeBatchRemoveIsNotQuadratic)
 {
     constexpr uint32_t kCount = 40000u;
@@ -329,6 +328,50 @@ TEST_F(GPUSceneRemoveInstancesTest, LargeBatchRemoveIsNotQuadratic)
     EXPECT_LT(elapsedMs, 2000) << "batched removal of " << kCount
                                << " instances took " << elapsedMs
                                << " ms — smells like the O(M^2) std::find path";
+}
+
+// The release ring keeps the rows of the last 1,024 releases, oldest first, as they were before the
+// tombstone. A cursor older than that, or older than a Shutdown(), reads false and visits nothing.
+TEST_F(GPUSceneRemoveInstancesTest, ReleasedRowsOfTheLast1024ReleasesAreReadOldestFirst)
+{
+    constexpr uint32_t kRetainedReleases = 1024u;
+    auto scene = MakeScene();
+    const uint64_t firstCursor = scene->GetReleasedSlotCount();
+    std::vector<GPUInstance> released;
+    for (uint32_t i = 0; i <= kRetainedReleases; ++i)
+    {
+        GPUInstance row = MakeInstance(1u, 10u);
+        row.flags = kInstanceFlagCastsShadows | (i << 16u);
+        row.boundingRadius = 1.0f + static_cast<float>(i);
+        row.boundingCenter = Vector3(static_cast<float>(i), 2.0f, 3.0f);
+        const uint32_t slot = scene->AddInstance(row);
+        released.push_back(scene->GetInstances()[slot]);
+        scene->RemoveInstance(slot);
+    }
+    uint32_t visits = 0;
+    const auto countVisit = [&visits](const GPUScene::ReleasedInstance&) { ++visits; };
+    EXPECT_FALSE(scene->ForEachReleasedInstanceSince(firstCursor, countVisit));
+    EXPECT_EQ(visits, 0u);
+
+    const uint64_t end = scene->GetReleasedSlotCount();
+    std::vector<GPUScene::ReleasedInstance> seen;
+    EXPECT_TRUE(scene->ForEachReleasedInstanceSince(
+        end - kRetainedReleases, [&seen](const GPUScene::ReleasedInstance& row) { seen.push_back(row); }));
+    ASSERT_EQ(seen.size(), kRetainedReleases);
+    uint32_t mismatched = 0;
+    for (uint32_t i = 0; i < kRetainedReleases; ++i)
+    {
+        const GPUInstance& row = released[i + 1u]; // release 0 is out of the ring
+        if (seen[i].Flags != row.flags || seen[i].BoundingRadius != row.boundingRadius ||
+            seen[i].BoundingCenter.x != row.boundingCenter.x)
+            ++mismatched;
+    }
+    EXPECT_EQ(mismatched, 0u);
+
+    visits = 0;
+    scene->Shutdown();
+    EXPECT_FALSE(scene->ForEachReleasedInstanceSince(end, countVisit));
+    EXPECT_EQ(visits, 0u);
 }
 
 } // namespace

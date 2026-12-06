@@ -6,18 +6,14 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 
 namespace GameEngine::Rendering::RenderGraph
 {
 
-// Shared fullscreen-pass spine. Every fullscreen post pass in the engine
-// records the same body — resolve the pipeline variant, create a transient
-// descriptor set, write N sampled-texture + M buffer bindings, set
-// viewport/scissor, Draw(3,1) — and re-rolled it by hand (~40 lines per pass
-// across OceanUnderwater/OceanLightShafts/OceanSceneGrab/SceneColorGrab).
-// AddFullscreenPass owns that body plus the graph declaration; pipeline
-// INTERNING stays with the caller (shaders and blend state are the pass's
-// identity), seeded from MakeFullscreenPipelineDesc's canonical state.
+// Shared fullscreen pass: AddFullscreenPass records the pipeline variant, a transient descriptor set, the
+// texture and buffer bindings, the viewport and scissor and Draw(3, 1), and declares the pass. The caller
+// interns the pipeline, seeded from MakeFullscreenPipelineDesc.
 
 // One sampled-texture input. Resolution order at record time:
 //   1. Texture (graph) — declared Read(Sampled) at build; if its physical
@@ -58,7 +54,9 @@ struct RGFullscreenDesc
     // at record). The caller picks the MSAA-resolve fork where a source can be
     // multisampled — it already knows at declare.
     GraphicsPipelineId Pipeline{};
-    DescriptorSetLayoutDesc Layout{};
+    // The set 0 layout of Pipeline. The caller keeps it until the frame executes; the pass keeps only the pointer.
+    // A null layout is refused at declare: an error names the pass, and the returned pass is invalid.
+    const DescriptorSetLayoutDesc* Layout = nullptr;
     std::span<const RGFullscreenTextureInput> Textures{};
     std::span<const RGFullscreenBufferInput> Buffers{};
     RGTexture Target{};
@@ -84,14 +82,20 @@ inline constexpr uint32_t kMaxFullscreenTextureInputs = 20;
 inline constexpr uint32_t kMaxFullscreenBufferInputs = 6;
 RGPass AddFullscreenPass(RGFrame& frame, const RGFullscreenDesc& desc);
 
-// The self-read snapshot: copy `source` into `dest` so a composite pass can
-// read the scene while writing it. Picks `pipeline` vs `msaaPipeline` (the
-// sampler2DMS resolve fork) off source's SampleCount. Layouts must match the
-// picked pipeline's set 0: one combined-image-sampler at binding 0.
+// The self-read snapshot: copies `source` into `dest` so a composite pass can read the scene while writing it.
+// Picks `msaaPipeline` and `msaaLayout` for a multisampled source, else `pipeline` and `layout` (set 0: one
+// combined-image-sampler at binding 0). The pass keeps the picked pointer until the frame executes; null is refused.
 RGPass AddCopyPass(RGFrame& frame, RGTexture source, RGTexture dest, const char* name,
                    int32_t phase, GraphicsPipelineId pipeline, GraphicsPipelineId msaaPipeline,
-                   const DescriptorSetLayoutDesc& layout, const DescriptorSetLayoutDesc& msaaLayout,
+                   const DescriptorSetLayoutDesc* layout, const DescriptorSetLayoutDesc* msaaLayout,
                    SamplerHandle sampler, uint32_t width = 0, uint32_t height = 0);
+
+/// A fullscreen pipeline from a shader package with a "vs" and an "fs" stage, on canonical fullscreen state, with a
+/// set 0 layout of `bindings` shaped by the package's reflection. When the package does not load or lacks a stage:
+/// false, both outputs untouched, the reason in `outError` (if not null). The names must outlive the descs.
+bool LoadFullscreenPipelineDesc(const char* package, ShaderSourceKind kind, const char* pipelineName,
+                                const char* layoutName, std::span<const DescriptorBinding> bindings,
+                                DescriptorSetLayoutDesc& outLayout, PipelineDesc& outPipeline, std::string* outError);
 
 // The non-MSAA pipeline for AddCopyPass: the stock copy program
 // (Shaders/copy.shaderpkg) on canonical fullscreen state, with its set 0 layout

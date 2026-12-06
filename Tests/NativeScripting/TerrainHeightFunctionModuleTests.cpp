@@ -58,7 +58,7 @@ fs::path ExecutableDirectory()
 // Points the build record at `dll` and loads it as the next generation of kModuleId.
 bool LoadProbe(const fs::path& root, const fs::path& dll)
 {
-    Check(ns::WriteBuildCacheRecord(root / "NativeScripts" / "build",
+    Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
                                     ns::BuildCacheRecord{"terrain-height-function-test", dll.generic_string(), "",
                                                          ns::EngineBuildIdentity()}),
           "could not write the build record");

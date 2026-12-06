@@ -720,6 +720,11 @@ void WebGpuCommandList::CopyBuffer(BufferHandle src, BufferHandle dst, size_t si
 
 void WebGpuCommandList::CopyTexture(TextureHandle src, TextureHandle dst)
 {
+    CopyTextureLayer(src, 0, dst, 0);
+}
+
+void WebGpuCommandList::CopyTextureLayer(TextureHandle src, uint32_t srcLayer, TextureHandle dst, uint32_t dstLayer)
+{
     WebGpuTexture* source = m_Device.GetTexture(src);
     WebGpuTexture* destination = m_Device.GetTexture(dst);
     if (source == nullptr || destination == nullptr || source->texture == nullptr || destination->texture == nullptr)
@@ -733,7 +738,7 @@ void WebGpuCommandList::CopyTexture(TextureHandle src, TextureHandle dst)
         if (!sLogged)
         {
             sLogged = true;
-            Logger::Log::Error("WebGpuCommandList::CopyTexture: '{}' -> '{}' missing CopySrc/CopyDst "
+            Logger::Log::Error("WebGpuCommandList::CopyTextureLayer: '{}' -> '{}' missing CopySrc/CopyDst "
                                "(src usage 0x{:x}, dst usage 0x{:x}); copy skipped",
                                source->debugName, destination->debugName, source->usage,
                                destination->usage);
@@ -746,10 +751,12 @@ void WebGpuCommandList::CopyTexture(TextureHandle src, TextureHandle dst)
     WGPUTexelCopyTextureInfo sourceInfo{};
     sourceInfo.texture = source->texture;
     sourceInfo.aspect = WGPUTextureAspect_All;
+    sourceInfo.origin.z = srcLayer;
 
     WGPUTexelCopyTextureInfo destinationInfo{};
     destinationInfo.texture = destination->texture;
     destinationInfo.aspect = WGPUTextureAspect_All;
+    destinationInfo.origin.z = dstLayer;
 
     WGPUExtent3D extent{};
     extent.width = std::min(source->width, destination->width);
@@ -978,7 +985,7 @@ WGPUBuffer WebGpuCommandList::RepackRowsToAlignedPitch(WGPUBuffer source, uint64
 }
 
 void WebGpuCommandList::ClearColorImageSubresource(TextureHandle /*texture*/, uint32_t /*mip*/, uint32_t /*layer*/,
-                                                   const float /*rgba*/[4])
+                                                   const ColorLinear& /*color*/)
 {
     // Core WebGPU clears only through a render pass load op.
     WebGpuLogUnsupportedOnce("ClearColorImageSubresource");
@@ -1049,8 +1056,8 @@ void WebGpuCommandList::BeginRenderPass(const RenderPassDesc& desc)
         attachment.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
         attachment.loadOp = desc.clearColor[i] ? WGPULoadOp_Clear : WebGpu::ToWgpuLoadOp(desc.colorLoadOp[i]);
         attachment.storeOp = WebGpu::ToWgpuStoreOp(desc.colorStoreOp[i]);
-        attachment.clearValue = WGPUColor{desc.clearColorValue[i][0], desc.clearColorValue[i][1],
-                                          desc.clearColorValue[i][2], desc.clearColorValue[i][3]};
+        const ColorLinear& clearColor = desc.clearColorValue[i];
+        attachment.clearValue = WGPUColor{clearColor.r, clearColor.g, clearColor.b, clearColor.a};
         if (desc.resolveColorTargets[i].IsValid())
         {
             attachment.resolveTarget = ResolveAttachmentView(desc.resolveColorTargets[i], desc.useColorResolveView[i],
@@ -1261,25 +1268,6 @@ void WebGpuCommandList::SetMarker(const char* name)
     if (m_RenderPass != nullptr)       wgpuRenderPassEncoderInsertDebugMarker(m_RenderPass, label);
     else if (m_ComputePass != nullptr) wgpuComputePassEncoderInsertDebugMarker(m_ComputePass, label);
     else if (m_Encoder != nullptr)     wgpuCommandEncoderInsertDebugMarker(m_Encoder, label);
-}
-
-void WebGpuCommandList::ClearRenderTarget(TextureHandle target, float r, float g, float b, float a)
-{
-    RenderPassDesc desc{};
-    desc.colorTargets[0] = target;
-    desc.colorTargetCount = 1;
-    desc.clearColor[0] = true;
-    desc.colorLoadOp[0] = RenderPassDesc::LoadOp::Clear;
-    desc.colorStoreOp[0] = RenderPassDesc::StoreOp::Store;
-    desc.clearColorValue[0][0] = r;
-    desc.clearColorValue[0][1] = g;
-    desc.clearColorValue[0][2] = b;
-    desc.clearColorValue[0][3] = a;
-    desc.clearDepth = false;
-    desc.depthLoadOp = RenderPassDesc::LoadOp::DontCare;
-
-    BeginRenderPass(desc);
-    EndRenderPass();
 }
 
 void WebGpuCommandList::GetTextureSize(TextureHandle texture, uint32_t& outWidth, uint32_t& outHeight)

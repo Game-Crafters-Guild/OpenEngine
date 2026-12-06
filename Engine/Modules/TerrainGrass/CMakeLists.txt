@@ -21,6 +21,7 @@ add_library(TerrainGrass OBJECT
     Source/TerrainGrassPlacementStats.cpp
     Source/TerrainGrassRenderFeature.cpp
     Source/TerrainGrassRenderNode.cpp
+    Source/TerrainGrassRootsReadback.cpp
     Source/RegisterTerrainGrass.cpp
     Source/Scene/TerrainGrassSceneSchemas.cpp
 )
@@ -85,9 +86,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_GROUND_SOURCE_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_GROUND_SOURCE_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_GROUND_SOURCE_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_SURFACE_PAGES_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the ground source selection and footprint from grass_surface_pages.glsl"
             VERBATIM)
         set(CBT_SURFACE_PAGE_LEVEL_HEADER
@@ -98,30 +99,33 @@ if(BUILD_TESTING)
                                      -DOUT=${CBT_SURFACE_PAGE_LEVEL_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_SURFACE_PAGE_LEVEL_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_SURFACE_PAGE_LEVEL_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${CBT_SURFACE_PAGES_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the surface page level rule from cbt_surface_pages.glsl"
             VERBATIM)
 
         # Same seam for the wind seed's noise-domain offset, so the suite EXECUTES the shipped
         # expression rather than restating it: a restatement could not tell whether seed 0 is still
         # the identity that the "unseeded content is unchanged" claim rests on.
-        set(GRASS_VERTEX_MODIFIER_GLSL
-            ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/TerrainGrass/terrain_grass_vertex_modifier.glsl)
+        set(GRASS_WIND_GLSL
+            ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/TerrainGrass/grass_wind.glsl)
         set(GRASS_WIND_SEED_HEADER
             ${CMAKE_CURRENT_BINARY_DIR}/generated/GrassWindSeedOffsetExtracted.h)
         add_custom_command(
             OUTPUT ${GRASS_WIND_SEED_HEADER}
-            COMMAND ${CMAKE_COMMAND} -DSRC=${GRASS_VERTEX_MODIFIER_GLSL}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${GRASS_WIND_GLSL}
                                      -DOUT=${GRASS_WIND_SEED_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_WIND_SEED_OFFSET_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_WIND_SEED_OFFSET_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
-            DEPENDS ${GRASS_VERTEX_MODIFIER_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
-            COMMENT "Extracting the wind seed offset from terrain_grass_vertex_modifier.glsl"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${GRASS_WIND_GLSL}
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the wind seed offset from grass_wind.glsl"
             VERBATIM)
+
+        set(GRASS_VERTEX_MODIFIER_GLSL
+            ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/TerrainGrass/terrain_grass_vertex_modifier.glsl)
 
         # And for one blade vertex's shape and ground-colour sample point, so GrassBladeVertexTests
         # executes the shipped geometry: a sample point that followed the vertex up the blade drew
@@ -134,9 +138,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_BLADE_VERTEX_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_BLADE_VERTEX_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_BLADE_VERTEX_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_VERTEX_MODIFIER_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the blade vertex from terrain_grass_vertex_modifier.glsl"
             VERBATIM)
 
@@ -152,9 +156,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_CANOPY_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_CANOPY_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_CANOPY_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_CANOPY_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the grass canopy from terrain_grass_canopy.glsl"
             VERBATIM)
 
@@ -169,9 +173,9 @@ if(BUILD_TESTING)
                                      -DOUT=${TERRAIN_COLOR_MAP_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_TERRAIN_COLOR_MAP_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_TERRAIN_COLOR_MAP_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${TERRAIN_COLOR_MAP_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the colour map apply from terrain_color_map.glsl"
             VERBATIM)
 
@@ -186,9 +190,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_BLADE_SHAPE_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_BLADE_SHAPE_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_BLADE_SHAPE_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_CLUMP_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the blade shape pack from grass_clump.glsl"
             VERBATIM)
 
@@ -202,10 +206,25 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_FLOOR_THINNING_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_FLOOR_THINNING_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_FLOOR_THINNING_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_PLACEMENT_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the floor-band thinning from grass_placement.glsl"
+            VERBATIM)
+
+        # And for the blade wind record's gust and resting-direction packing, which the vertex stage unpacks.
+        set(GRASS_BLADE_WIND_GLSL ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/TerrainGrass/grass_blade_wind.glsl)
+        set(GRASS_BLADE_WIND_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/GrassBladeWindExtracted.h)
+        add_custom_command(
+            OUTPUT ${GRASS_BLADE_WIND_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${GRASS_BLADE_WIND_GLSL}
+                                     -DOUT=${GRASS_BLADE_WIND_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_GRASS_BLADE_WIND_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_GRASS_BLADE_WIND_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${GRASS_BLADE_WIND_GLSL}
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the blade wind record packing from grass_blade_wind.glsl"
             VERBATIM)
 
         # And for the classify kernel's per-cell box: the ground range with its slope pad and the blade box.
@@ -216,10 +235,24 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_CELL_BOX_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_CELL_BOX_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_CELL_BOX_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_PLACEMENT_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the per-cell ground box from grass_placement.glsl"
+            VERBATIM)
+
+        # And for the wind dispatch: the covered-slot map and the group count that the plan kernel writes.
+        set(GRASS_WIND_DISPATCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/GrassWindDispatchExtracted.h)
+        add_custom_command(
+            OUTPUT ${GRASS_WIND_DISPATCH_HEADER}
+            COMMAND ${CMAKE_COMMAND} -DSRC=${GRASS_PLACEMENT_GLSL}
+                                     -DOUT=${GRASS_WIND_DISPATCH_HEADER}
+                                     "-DBEGIN_MARKER=// GE_SHARED_GRASS_WIND_DISPATCH_BEGIN"
+                                     "-DEND_MARKER=// GE_SHARED_GRASS_WIND_DISPATCH_END"
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            DEPENDS ${GRASS_PLACEMENT_GLSL}
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+            COMMENT "Extracting the wind dispatch's covered-slot map from grass_placement.glsl"
             VERBATIM)
 
         # And for the authored colour decode: the shared sRGB curve and the surface's read of the three
@@ -234,9 +267,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_SRGB_TRANSFER_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_SRGB_TRANSFER_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_SRGB_TRANSFER_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_SRGB_TRANSFER_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the sRGB transfer curve from srgb_transfer.glsl"
             VERBATIM)
         set(GRASS_SURFACE_GLSL
@@ -249,9 +282,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_COLOR_DECODE_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_COLOR_DECODE_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_COLOR_DECODE_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_SURFACE_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the grass colour decode from terrain_grass_surface.glsl"
             VERBATIM)
 
@@ -268,9 +301,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_DIFFUSE_TRANSMISSION_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_DIFFUSE_TRANSMISSION_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_DIFFUSE_TRANSMISSION_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_STANDARD_PBR_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the diffuse transmission lobe from standard_pbr.glsl"
             VERBATIM)
         # And for the lighting model's dielectric reflectance, so the blade's specular weight is checked
@@ -283,9 +316,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_DIELECTRIC_FRESNEL_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_DIELECTRIC_FRESNEL_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_DIELECTRIC_FRESNEL_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_STANDARD_PBR_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the dielectric F0 and Fresnel from standard_pbr.glsl"
             VERBATIM)
         set(GRASS_TRANSLUCENCY_HEADER
@@ -296,9 +329,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_TRANSLUCENCY_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_TRANSLUCENCY_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_TRANSLUCENCY_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_SURFACE_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the grass translucency from terrain_grass_surface.glsl"
             VERBATIM)
 
@@ -311,9 +344,9 @@ if(BUILD_TESTING)
                                      -DOUT=${GRASS_BLADE_LOBE_HEADER}
                                      "-DBEGIN_MARKER=// GE_SHARED_GRASS_BLADE_LOBE_BEGIN"
                                      "-DEND_MARKER=// GE_SHARED_GRASS_BLADE_LOBE_END"
-                                     -P ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                                     -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_SURFACE_GLSL}
-                    ${GRASS_GLSL_SHIM_DIR}/ExtractShaderBlock.cmake
+                    ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             COMMENT "Extracting the blade specular weight from terrain_grass_surface.glsl"
             VERBATIM)
 
@@ -326,7 +359,9 @@ if(BUILD_TESTING)
             ${GRASS_COLOR_DECODE_HEADER}
             ${GRASS_BLADE_SHAPE_HEADER}
             ${GRASS_FLOOR_THINNING_HEADER}
+            ${GRASS_BLADE_WIND_HEADER}
             ${GRASS_CELL_BOX_HEADER}
+            ${GRASS_WIND_DISPATCH_HEADER}
             ${GRASS_GROUND_SOURCE_HEADER}
             ${CBT_SURFACE_PAGE_LEVEL_HEADER}
             ${GRASS_CANOPY_HEADER}

@@ -101,6 +101,8 @@ const std::vector<UserSystemEntry>& GetUserSystems();
 // returns on the next module hot-reload (per-module clear + re-register rebuilds its entries).
 // OnStart/OnUpdate/OnDestroy are forwarded to the user struct only if it declares them.
 void StartUserSystems(ECS::World& world);
+// Ticks every user system's OnUpdate with the world's gameplay delta from `dt`:
+// clamped to SimulationClock::kMaxFrameDeltaSeconds, scaled by time scale, and 0 while paused.
 void TickUserSystems(ECS::World& world, float dt);
 void StopUserSystems(ECS::World& world);
 // True between StartUserSystems and StopUserSystems for this world, across its resets.
@@ -109,7 +111,7 @@ bool AreUserSystemsStarted(const ECS::World& world);
 // Consume the latest completed native tick for this exact world/reset once.
 // A different view/world does not consume it. Stop, module replacement and an
 // in-place world reset revoke it. No tick means no post hook (edit/pause/redraw).
-// Uses the native tick's delta. Returns true when a late hook was dispatched.
+// Uses the gameplay delta computed by TickUserSystems. Returns true when a late hook ran.
 // Ordinary deferred ECS command semantics apply: this is not a command flush.
 bool PostSimulateUserSystems(ECS::World& world);
 

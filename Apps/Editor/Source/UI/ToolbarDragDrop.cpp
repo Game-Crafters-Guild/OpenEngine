@@ -1,17 +1,19 @@
 #include "UI/ToolbarDragDrop.h"
 #include "Editor/EditorPaths.h"
 #include "Editor/Settings/SettingsStore.h"
-#include "UI/UIEvents.h"
-#include "UI/UIElement.h"
+#include "Types/FlatMap.h"
 #include "UI/Controls/Button.h"
 #include "UI/StyleProperties.h"
+#include "UI/UIElement.h"
+#include "UI/UIEvents.h"
 
 #include <algorithm>
 #include <cmath>
-#include <nlohmann/json.hpp>
+#include <limits>
 #include <string>
-#include <unordered_map>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace GameEngine::Editor
 {
@@ -32,6 +34,187 @@ namespace
             if (auto* found = FindContainerByClass(child.get(), classId))
                 return found;
         return nullptr;
+    }
+
+    struct DropTarget
+    {
+        int TargetIndex = 0;
+        float IndicatorX = 0.0f;
+        float IndicatorY = 0.0f;
+        float IndicatorHeight = 0.0f;
+    };
+
+    bool IsHiddenForLayout(const UIElement& element)
+    {
+        if (element.GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
+            return true;
+        if (const auto display = element.Style().Get(Style::Display);
+            display.has_value() && *display == DisplayMode::None)
+            return true;
+        return false;
+    }
+
+    // Resolves the drop slot and indicator box for a wrapped or single-row toolbar:
+    // group visible siblings into visual rows by Y band, pick the containing or nearest
+    // row by pointer Y, then pick the slot by pointer X within that row alone.
+    DropTarget ResolveDropTarget(const UIElement& targetContainer, const UIElement* dragged,
+                                 float pointerX, float pointerY, float fallbackHeight)
+    {
+        DropTarget result;
+        result.TargetIndex = 0;
+        result.IndicatorX = targetContainer.GetLayoutX();
+        result.IndicatorY = targetContainer.GetLayoutY();
+        result.IndicatorHeight = fallbackHeight;
+
+        struct SiblingBox
+        {
+            int ChildIndex = 0;
+            float Left = 0.0f;
+            float Top = 0.0f;
+            float Width = 0.0f;
+            float Bottom = 0.0f;
+        };
+
+        const auto& targetChildren = targetContainer.GetChildren();
+        std::vector<SiblingBox> siblings;
+        siblings.reserve(targetChildren.size());
+        for (size_t childIndex = 0; childIndex < targetChildren.size(); ++childIndex)
+        {
+            const UIElement* child = targetChildren[childIndex].get();
+            if (!child || child == dragged || IsHiddenForLayout(*child))
+                continue;
+            const float top = child->GetLayoutY();
+            const float height = std::max(0.0f, child->GetLayoutHeight());
+            siblings.push_back(SiblingBox{
+                static_cast<int>(childIndex),
+                child->GetLayoutX(),
+                top,
+                child->GetLayoutWidth(),
+                top + height,
+            });
+        }
+        if (siblings.empty())
+            return result;
+
+        std::sort(siblings.begin(), siblings.end(),
+                  [](const SiblingBox& first, const SiblingBox& second)
+                  {
+                      if (first.Top != second.Top)
+                          return first.Top < second.Top;
+                      if (first.Left != second.Left)
+                          return first.Left < second.Left;
+                      return first.ChildIndex < second.ChildIndex;
+                  });
+
+        struct VisualRow
+        {
+            float Top = 0.0f;
+            float Bottom = 0.0f;
+            std::vector<SiblingBox> Items;
+        };
+
+        constexpr float kRowOverlapTolerancePx = 0.5f;
+        std::vector<VisualRow> rows;
+        for (const SiblingBox& sibling : siblings)
+        {
+            bool joinsLastRow = false;
+            if (!rows.empty())
+            {
+                const VisualRow& row = rows.back();
+                const bool rowHasHeight = row.Bottom > row.Top;
+                const bool siblingHasHeight = sibling.Bottom > sibling.Top;
+                if (rowHasHeight && siblingHasHeight)
+                {
+                    const float overlap = std::min(row.Bottom, sibling.Bottom) - sibling.Top;
+                    joinsLastRow = overlap > kRowOverlapTolerancePx;
+                }
+                else if (rowHasHeight)
+                {
+                    joinsLastRow = sibling.Top < row.Bottom - kRowOverlapTolerancePx;
+                }
+                else
+                {
+                    joinsLastRow = std::fabs(sibling.Top - row.Top) <= kRowOverlapTolerancePx;
+                }
+            }
+
+            if (joinsLastRow)
+            {
+                VisualRow& row = rows.back();
+                row.Top = std::min(row.Top, sibling.Top);
+                row.Bottom = std::max(row.Bottom, sibling.Bottom);
+                row.Items.push_back(sibling);
+            }
+            else
+            {
+                VisualRow row;
+                row.Top = sibling.Top;
+                row.Bottom = sibling.Bottom;
+                row.Items.push_back(sibling);
+                rows.push_back(std::move(row));
+            }
+        }
+
+        size_t chosenRowIndex = 0;
+        float bestBandDistance = std::numeric_limits<float>::infinity();
+        float bestCenterDistance = std::numeric_limits<float>::infinity();
+        for (size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex)
+        {
+            const VisualRow& row = rows[rowIndex];
+            float bandDistance = 0.0f;
+            if (pointerY < row.Top)
+                bandDistance = row.Top - pointerY;
+            else if (pointerY > row.Bottom)
+                bandDistance = pointerY - row.Bottom;
+            const float centerY = (row.Top + row.Bottom) * 0.5f;
+            const float centerDistance = std::fabs(pointerY - centerY);
+            if (bandDistance < bestBandDistance ||
+                (bandDistance == bestBandDistance && centerDistance < bestCenterDistance))
+            {
+                bestBandDistance = bandDistance;
+                bestCenterDistance = centerDistance;
+                chosenRowIndex = rowIndex;
+            }
+        }
+
+        VisualRow& chosenRow = rows[chosenRowIndex];
+        std::sort(chosenRow.Items.begin(), chosenRow.Items.end(),
+                  [](const SiblingBox& first, const SiblingBox& second)
+                  {
+                      if (first.Left != second.Left)
+                          return first.Left < second.Left;
+                      return first.ChildIndex < second.ChildIndex;
+                  });
+
+        size_t dropSlot = chosenRow.Items.size();
+        for (size_t itemIndex = 0; itemIndex < chosenRow.Items.size(); ++itemIndex)
+        {
+            const float centerX = chosenRow.Items[itemIndex].Left + chosenRow.Items[itemIndex].Width * 0.5f;
+            if (pointerX < centerX)
+            {
+                dropSlot = itemIndex;
+                break;
+            }
+        }
+
+        if (dropSlot < chosenRow.Items.size())
+        {
+            result.IndicatorX = chosenRow.Items[dropSlot].Left;
+            result.TargetIndex = chosenRow.Items[dropSlot].ChildIndex;
+        }
+        else
+        {
+            const SiblingBox& last = chosenRow.Items.back();
+            result.IndicatorX = last.Left + last.Width;
+            result.TargetIndex = (chosenRowIndex + 1 < rows.size())
+                ? (last.ChildIndex + 1)
+                : static_cast<int>(targetChildren.size());
+        }
+
+        result.IndicatorY = chosenRow.Top;
+        const float rowHeight = chosenRow.Bottom - chosenRow.Top;
+        result.IndicatorHeight = (rowHeight > 0.0f) ? rowHeight : fallbackHeight;
+        return result;
     }
 } // namespace
 
@@ -120,24 +303,19 @@ void ToolbarDragDrop::Setup(UIElement* ghostRoot, const std::vector<ContainerCon
                 for (const auto& cls : btn->GetClasses())
                     if (cls != "dragging") ghost->AddClass(cls);
                 ghost->AddClass("drag-ghost");
+                ghost->AddClass("toolbar-drag-ghost");
                 ghost->Style()
-                    .Set(Style::Position,      PositionType::Absolute)
-                    .Set(Style::PositionLeft,  StyleLength::Px(btnX))
-                    .Set(Style::PositionTop,   StyleLength::Px(btnY))
-                    .Set(Style::Width,         StyleLength::Px(btnW))
-                    .Set(Style::Height,        StyleLength::Px(btnH))
-                    .Set(Style::ZIndex,        10000)
-                    .Set(Style::PointerEvents, false);
+                    .Set(Style::PositionLeft, StyleLength::Px(btnX))
+                    .Set(Style::PositionTop,  StyleLength::Px(btnY))
+                    .Set(Style::Width,        StyleLength::Px(btnW))
+                    .Set(Style::Height,       StyleLength::Px(btnH));
                 m_DragGhostElement = ghost.get();
                 ghostRoot->AddChild(std::move(ghost));
 
                 auto indicator = std::make_unique<UIElement>();
                 indicator->SetId("toolbar-insertion-indicator");
                 indicator->AddClass("toolbar-insertion-indicator");
-                indicator->Style()
-                    .Set(Style::Position,      PositionType::Absolute)
-                    .Set(Style::Display,       DisplayMode::None)
-                    .Set(Style::PointerEvents, false);
+                indicator->Style().Set(Style::Display, DisplayMode::None);
                 m_InsertionIndicator = indicator.get();
                 ghostRoot->AddChild(std::move(indicator));
             }
@@ -150,13 +328,10 @@ void ToolbarDragDrop::Setup(UIElement* ghostRoot, const std::vector<ContainerCon
             if (m_DragGhostElement)
             {
                 m_DragGhostElement->Style()
-                    .Set(Style::Position,      PositionType::Absolute)
-                    .Set(Style::PositionLeft,  StyleLength::Px(e.X - btnW * 0.5f))
-                    .Set(Style::PositionTop,   StyleLength::Px(e.Y - btnH * 0.5f))
-                    .Set(Style::Width,         StyleLength::Px(btnW))
-                    .Set(Style::Height,        StyleLength::Px(btnH))
-                    .Set(Style::ZIndex,        10000)
-                    .Set(Style::PointerEvents, false);
+                    .Set(Style::PositionLeft, StyleLength::Px(e.X - btnW * 0.5f))
+                    .Set(Style::PositionTop,  StyleLength::Px(e.Y - btnH * 0.5f))
+                    .Set(Style::Width,        StyleLength::Px(btnW))
+                    .Set(Style::Height,       StyleLength::Px(btnH));
             }
 
             // Hit-test each container's drop zone, which is the container itself
@@ -192,55 +367,17 @@ void ToolbarDragDrop::Setup(UIElement* ghostRoot, const std::vector<ContainerCon
 
             m_TargetButtonContainer = UIElement::MakeWeakRef(targetContainer);
 
-            // Compute drop index from mouse X vs. sibling centers.
-            const auto& targetChildren = targetContainer->GetChildren();
-            std::vector<UIElement*> others;
-            for (const auto& child : targetChildren)
-                if (child.get() != btn) others.push_back(child.get());
-            std::sort(others.begin(), others.end(),
-                [](UIElement* a, UIElement* b){ return a->GetLayoutX() < b->GetLayoutX(); });
-
-            int  targetIndex = 0;
-            float indicatorX = targetContainer->GetLayoutX();
-
-            if (!others.empty())
-            {
-                int dropSlot = static_cast<int>(others.size());
-                for (size_t i = 0; i < others.size(); ++i)
-                {
-                    const float center = others[i]->GetLayoutX() + others[i]->GetLayoutWidth() * 0.5f;
-                    if (e.X < center) { dropSlot = static_cast<int>(i); break; }
-                }
-
-                if (dropSlot < static_cast<int>(others.size()))
-                {
-                    indicatorX = others[dropSlot]->GetLayoutX();
-                    for (size_t i = 0; i < targetChildren.size(); ++i)
-                        if (targetChildren[i].get() == others[dropSlot])
-                            { targetIndex = static_cast<int>(i); break; }
-                }
-                else
-                {
-                    const UIElement* last = others.back();
-                    indicatorX  = last->GetLayoutX() + last->GetLayoutWidth();
-                    targetIndex = static_cast<int>(targetChildren.size());
-                }
-            }
+            const DropTarget drop = ResolveDropTarget(*targetContainer, btn, e.X, e.Y, btnH);
 
             if (m_InsertionIndicator)
             {
                 m_InsertionIndicator->Style()
-                    .Set(Style::Position,      PositionType::Absolute)
-                    .Set(Style::PositionLeft,  StyleLength::Px(indicatorX))
-                    .Set(Style::PositionTop,   StyleLength::Px(targetContainer->GetLayoutY()))
-                    .Set(Style::Width,         StyleLength::Px(3.0f))
-                    .Set(Style::Height,        StyleLength::Px(btnH))
-                    .Set(Style::BackgroundColor, (m_AccentColor & 0x00FFFFFFu) | 0xCC000000u)
-                    .Set(Style::ZIndex,        9999)
-                    .Set(Style::PointerEvents, false)
-                    .Set(Style::Display,       DisplayMode::Block);
+                    .Set(Style::PositionLeft, StyleLength::Px(drop.IndicatorX))
+                    .Set(Style::PositionTop,  StyleLength::Px(drop.IndicatorY))
+                    .Set(Style::Height,       StyleLength::Px(drop.IndicatorHeight))
+                    .Set(Style::Display,      DisplayMode::Block);
             }
-            m_CurrentDropIndex = targetIndex;
+            m_CurrentDropIndex = drop.TargetIndex;
             e.Stop();
         });
 
@@ -312,8 +449,8 @@ void ToolbarDragDrop::Setup(UIElement* ghostRoot, const std::vector<ContainerCon
 
                     if (m_DragOrderChanged)
                     {
-                        // Lookup settings key by matching container pointer against known configs.
-                        auto saveIfKnown = [&](UIElement* container)
+                        // Find the settings key of the container by its class.
+                        auto saveIfKnown = [this](UIElement* container)
                         {
                             for (const auto& rc : m_Containers)
                                 if (container && container->HasClass(rc.ClassId))
@@ -391,9 +528,9 @@ void ToolbarDragDrop::LoadButtonOrder(UIElement* searchRoot, const std::vector<C
 
     struct LoadedContainer
     {
-        UIElement* element = nullptr;
-        std::string settingsKey;
-        std::vector<std::string> savedOrder;
+        UIElement* Element = nullptr;
+        std::string SettingsKey;
+        std::vector<std::string> SavedOrder;
     };
     std::vector<LoadedContainer> loaded;
     loaded.reserve(containers.size());
@@ -414,7 +551,7 @@ void ToolbarDragDrop::LoadButtonOrder(UIElement* searchRoot, const std::vector<C
         // ResetButtonOrder can later rebuild the same identifiers from the
         // current children and round-trip them back to their original spot
         // instead of dropping them at the end of their container.
-        DefaultOrder& snapshot = m_DefaultOrders[cfg.settingsKey];
+        DefaultOrder& snapshot = m_DefaultOrders.GetOrInsert(cfg.settingsKey);
         if (snapshot.ContainerInstanceId != container->GetInstanceId())
         {
             snapshot.ContainerInstanceId = container->GetInstanceId();
@@ -430,31 +567,30 @@ void ToolbarDragDrop::LoadButtonOrder(UIElement* searchRoot, const std::vector<C
         }
 
         LoadedContainer state;
-        state.element = container;
-        state.settingsKey = cfg.settingsKey;
+        state.Element = container;
+        state.SettingsKey = cfg.settingsKey;
         const auto& json = prefs.Json();
         auto it = json.find(cfg.settingsKey);
         if (it != json.end() && it->is_array())
             for (const auto& item : *it)
-                if (item.is_string()) state.savedOrder.push_back(item.get<std::string>());
+                if (item.is_string()) state.SavedOrder.push_back(item.get<std::string>());
         loaded.push_back(std::move(state));
     }
 
-    // Saved target lists also encode group ownership. Reconstruct that first;
-    // the previous implementation only reordered children already present in
-    // each UXML group, so a cross-group drag was saved but lost after restart.
-    std::unordered_map<std::string, size_t> savedOwner;
+    // Saved target lists encode cross-group ownership as well as order, so move
+    // each button into its persisted group before reordering within each group.
+    FlatMap<std::string, size_t> savedOwner;
     for (size_t containerIndex = 0; containerIndex < loaded.size(); ++containerIndex)
-        for (const std::string& id : loaded[containerIndex].savedOrder)
-            savedOwner[id] = containerIndex;
+        for (const std::string& id : loaded[containerIndex].SavedOrder)
+            savedOwner.InsertOrAssign(id, containerIndex);
 
     for (size_t targetIndex = 0; targetIndex < loaded.size(); ++targetIndex)
     {
-        UIElement* target = loaded[targetIndex].element;
-        for (const std::string& id : loaded[targetIndex].savedOrder)
+        UIElement* target = loaded[targetIndex].Element;
+        for (const std::string& id : loaded[targetIndex].SavedOrder)
         {
-            const auto owner = savedOwner.find(id);
-            if (owner == savedOwner.end() || owner->second != targetIndex)
+            const size_t* owner = savedOwner.Find(id);
+            if (!owner || *owner != targetIndex)
                 continue;
 
             bool alreadyInTarget = false;
@@ -466,7 +602,7 @@ void ToolbarDragDrop::LoadButtonOrder(UIElement* searchRoot, const std::vector<C
 
             for (LoadedContainer& sourceState : loaded)
             {
-                UIElement* source = sourceState.element;
+                UIElement* source = sourceState.Element;
                 if (source == target)
                     continue;
 
@@ -490,16 +626,17 @@ void ToolbarDragDrop::LoadButtonOrder(UIElement* searchRoot, const std::vector<C
     // one later restores it at the position where the user moved it.
     for (LoadedContainer& state : loaded)
     {
-        UIElement* container = state.element;
-        const std::vector<std::string>& savedOrder = state.savedOrder;
+        UIElement* container = state.Element;
+        const std::vector<std::string>& savedOrder = state.SavedOrder;
         if (savedOrder.empty())
             continue;
 
         // Build id->index map for current children.
         auto& children = container->GetMutableChildren();
-        std::unordered_map<std::string, size_t> indexById;
+        FlatMap<std::string, size_t> indexById;
+        indexById.Reserve(children.size());
         for (size_t i = 0; i < children.size(); ++i)
-            if (!children[i]->GetId().empty()) indexById[children[i]->GetId()] = i;
+            if (!children[i]->GetId().empty()) indexById.InsertOrAssign(children[i]->GetId(), i);
 
         // Compute desired final order: saved ids first (filtered to present ids), then remainder.
         std::vector<size_t> newOrder;
@@ -507,10 +644,10 @@ void ToolbarDragDrop::LoadButtonOrder(UIElement* searchRoot, const std::vector<C
         std::vector<bool> used(children.size(), false);
         for (const auto& id : savedOrder)
         {
-            auto it2 = indexById.find(id);
-            if (it2 == indexById.end()) continue;
-            newOrder.push_back(it2->second);
-            used[it2->second] = true;
+            const size_t* index = indexById.Find(id);
+            if (!index) continue;
+            newOrder.push_back(*index);
+            used[*index] = true;
         }
         for (size_t i = 0; i < children.size(); ++i)
             if (!used[i]) newOrder.push_back(i);
@@ -550,29 +687,28 @@ void ToolbarDragDrop::ResetButtonOrder(UIElement* searchRoot, const std::vector<
             changed = true;
         }
 
-        auto it = m_DefaultOrders.find(cfg.settingsKey);
-        if (it == m_DefaultOrders.end()) continue;
+        const DefaultOrder* snapshot = m_DefaultOrders.Find(cfg.settingsKey);
+        if (!snapshot) continue;
 
         UIElement* container = FindContainerByClass(searchRoot, HashStringId(cfg.cssClass));
         if (!container) continue;
 
-        const std::vector<std::string>& defaultIds = it->second.Ids;
+        const std::vector<std::string>& defaultIds = snapshot->Ids;
         auto& children = container->GetMutableChildren();
 
-        // Index by id, with the same "__noid_<n>__" synthetic identifier the
-        // snapshot captured for un-id'd UXML elements. Without these synthetic
-        // entries, the loop below would treat un-id'd children as "unused"
-        // and append them to the end of the container — which is what made
-        // Reset move the UXML toolbar-gap separators away from their seams.
-        std::unordered_map<std::string, size_t> indexById;
+        // Index by id, using the same "__noid_<n>__" key as the snapshot for un-id'd
+        // elements so UXML toolbar-gap separators stay in their authored positions
+        // instead of being appended to the end as unused children.
+        FlatMap<std::string, size_t> indexById;
+        indexById.Reserve(children.size());
         size_t noIdCounter = 0;
         for (size_t i = 0; i < children.size(); ++i)
         {
             const std::string& realId = children[i]->GetId();
             if (!realId.empty())
-                indexById[realId] = i;
+                indexById.InsertOrAssign(realId, i);
             else
-                indexById["__noid_" + std::to_string(noIdCounter++) + "__"] = i;
+                indexById.InsertOrAssign("__noid_" + std::to_string(noIdCounter++) + "__", i);
         }
 
         std::vector<size_t> newOrder;
@@ -580,10 +716,10 @@ void ToolbarDragDrop::ResetButtonOrder(UIElement* searchRoot, const std::vector<
         std::vector<bool> used(children.size(), false);
         for (const auto& id : defaultIds)
         {
-            auto it2 = indexById.find(id);
-            if (it2 == indexById.end()) continue;
-            newOrder.push_back(it2->second);
-            used[it2->second] = true;
+            const size_t* index = indexById.Find(id);
+            if (!index) continue;
+            newOrder.push_back(*index);
+            used[*index] = true;
         }
         for (size_t i = 0; i < children.size(); ++i)
             if (!used[i]) newOrder.push_back(i);

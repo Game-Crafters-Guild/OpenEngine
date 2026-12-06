@@ -2,9 +2,12 @@
 
 #include "AssetCore/AssetRegistry.h" // AssetReference
 #include "AssetCore/GUID.h"
-#include "ECS/Entity.h" // ECS::EntityHandle, ECS::EntityId
+#include "ECS/Entity.h" // ECS::EntityHandle, ECS::EntityHandleHash
+#include "Scene/DrivenFields.h"
 #include "Scene/SceneAssetResolver.h"
 #include "Scene/SceneEmbedMaterializer.h"
+#include "Types/FlatSet.h"
+#include "Types/Types.h"
 
 #include <filesystem>
 #include <string>
@@ -43,12 +46,13 @@ struct SceneReadContext
     // Per-load embed cache (embedGuid -> resolved AssetReference). mutable so
     // const helpers can update the cache while keeping ctx const-by-ref.
     mutable std::unordered_map<GUID, AssetReference> EmbedCache;
+    // The embeds whose materialization runs now. An id that names one of them is refused, so an embed
+    // that reaches itself through its own lines cannot recurse. mutable as EmbedCache is.
+    mutable FlatSet<GUID> EmbedsInMaterialization;
 
-    // Entity-reference resolution for EntityHandle fields. EntityIdMap maps a scene
-    // entity-id string -> the live handle created this load; it is fully populated
-    // before any component is applied, so forward references resolve directly.
-    // EntityIdPrefix namespaces ids for subscenes and additive loads; a prefab file's lines resolve
-    // against a map of the file's own ids, with no prefix.
+    // EntityIdMap maps an entity id to its entity in the scope of the lines that apply: a scene's
+    // entities and the members of its placed prefab instances, a prefab file's own ids, or the ids a
+    // kept component's load resolved. EntityIdPrefix namespaces the ids of subscenes and additive loads.
     const std::unordered_map<std::string, ECS::EntityHandle>* EntityIdMap = nullptr;
     std::string EntityIdPrefix;
 
@@ -57,39 +61,36 @@ struct SceneReadContext
     // back. Null for an apply that writes no scene text: such a reference keeps its GUID alone.
     ECS::World* TargetWorld = nullptr; // not owned
 
-    // Component slots a retired-schema fold owns for this load, keyed by the live
-    // component's schema name. A retired block that folds into a live component
-    // (TerrainCorridorEffect -> TerrainFlattenEffect) claims the slot; the live
-    // component's schema drops later blocks for a claimed slot — warning once, via
-    // Warned — so the fold's outcome does not depend on which block the file lists
-    // first. mutable for the same reason as EmbedCache: schemas receive ctx by
-    // const reference.
-    struct RetiredFoldClaim
-    {
-        bool Warned = false;
-    };
-    mutable std::unordered_map<std::string, std::unordered_map<ECS::EntityId, RetiredFoldClaim>>
-        RetiredFoldClaims;
-
     // Where a schema puts an authored property name that its component has no field for
     // (ReportUnknownField). The scene loader points it at a list for one component block, then records
     // each name in the load report with its file and line; the editor's version-control revert points
     // it at a list and logs each name. Null elsewhere, and the schema refuses the name. mutable so the
     // caller can point it while schemas receive ctx by const reference.
     mutable std::vector<std::string>* UnknownFields = nullptr;
+
+    // Where TryResolveEntityReference puts an entity id that EntityIdMap does not hold. The scene loader
+    // points it at a list for one component block and records each id in the load report. Null
+    // elsewhere, and such an id reads back as an invalid handle. mutable as UnknownFields is.
+    mutable std::vector<std::string>* UnknownEntityIds = nullptr;
 };
 
 // Per-scene-save state threaded through schema dispatch (Serialize) and
 // FormatAssetReferenceForSave. Mirrors SceneReadContext on the save side.
 struct SceneWriteContext
 {
+    /// A context for a save or a line collection of `world`. It holds the driven fields of `world`
+    /// (Scene/DrivenFields.h), so the scene writer leaves their lines out. Main thread.
+    static SceneWriteContext ForWorld(ECS::World& world);
+    /// A context for a read of lines that is not a save, for example a presence probe: it holds no driven field.
+    static SceneWriteContext WithoutWorld();
+
     const std::filesystem::path* SceneFile = nullptr;
     std::filesystem::path AssetRoot;
     ISceneAssetResolver* Resolver = nullptr; // not owned
 
-    // Maps a live entity id -> its saved entity-id string (tag or "e_<id>"), so an
+    // Maps a live entity handle -> its saved entity-id string (tag or "e_<index>"), so an
     // EntityHandle field serializes a stable reference instead of a runtime id.
-    const std::unordered_map<ECS::EntityId, std::string>* EntityTagById = nullptr;
+    const FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash>* EntityTagById = nullptr;
 
     // The saved world's unresolved scene data, if it has any: FormatAssetReferenceForSave reads the
     // authored path of a reference whose GUID still names no asset from it.
@@ -101,6 +102,21 @@ struct SceneWriteContext
     // from the same state; the prefab override writer sets it for the two texts it compares, so a
     // field an instance clears differs from the prefab's line and is saved.
     bool WriteEveryField = false;
+
+    // True for a game save (SceneWriteOptions::writeSimulationTick on a scene file): a schema writes the run state that
+    // only a game save keeps. False for an authored scene, a prefab and every other save.
+    bool IsGameSave = false;
+
+    // The driven fields of the world the context was made for (ForWorld); empty for WithoutWorld. A copy of the
+    // context that collects the lines of another world removes nothing there: the list holds its world's id.
+    DrivenFieldList DrivenFields;
+
+    // Where the scene writer puts each driven line that it leaves out. A save points it at the list of its result;
+    // null elsewhere. mutable as SceneReadContext::UnknownFields is.
+    mutable std::vector<DrivenLineLeftOut>* LinesLeftOut = nullptr;
+
+  private:
+    SceneWriteContext() = default;
 };
 
 } // namespace GameEngine::Scene

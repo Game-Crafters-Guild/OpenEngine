@@ -10,9 +10,9 @@ namespace GameEngine
 
 // Crash-recovery prompt shown when opening a scene that has autosave staging
 // left over from an unclean shutdown. Two explicit, honestly-labeled buttons:
-// Restore (promote the autosaved work) / Discard (delete it and open the last
-// saved state). No Escape shortcut — Discard is destructive, so dismissing the
-// prompt must be a deliberate click.
+// Restore (promote the autosaved work) / Discard (delete the autosaved work that
+// is still staged, then open the scene). No Escape shortcut — Discard is
+// destructive, so dismissing the prompt must be a deliberate click.
 class RestoreSceneBackupModal final : public UIElement
 {
   public:

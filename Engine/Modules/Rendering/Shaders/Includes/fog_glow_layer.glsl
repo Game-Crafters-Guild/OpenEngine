@@ -2,8 +2,8 @@
 // (height_fog_pixel.glsl), the term the surfaces evaluated in their own shaders. The glow is a blur,
 // so one depth per pixel is enough.
 //
-// The includer declares, before this file: uDepth (the view depth), the ViewParams block (its core
-// prefix), the HeightFogParams block, uSkyBackdrop, and the view's exposure state
+// The includer declares, before this file: uDepth (the view depth), the whole ViewParams block, the
+// HeightFogParams block, uSkyBackdrop, and the view's exposure state
 // (exposure_history.glsl).
 #ifndef GE_FOG_GLOW_LAYER_GLSL
 #define GE_FOG_GLOW_LAYER_GLSL

@@ -10,7 +10,7 @@ namespace GameEngine::Ocean
 struct OceanRayTraceDesc
 {
     OceanCollisionOwnerId Owner = 0u;
-    Mathematics::Vector3 Origin{0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition Origin{};
     Mathematics::Vector3 Direction{0.0f, -1.0f, 0.0f};
     float32 MaximumDistance = 1000.0f;
     float32 MinimumSpatialLength = 0.0f;
@@ -21,7 +21,7 @@ struct OceanRayTraceResult
 {
     bool Hit = false;
     float32 Distance = 0.0f;
-    Mathematics::Vector3 PositionWS{0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition PositionWS{};
     Mathematics::Vector3 NormalWS{0.0f, 1.0f, 0.0f};
     OceanSurfaceSample Surface{};
 };

@@ -32,12 +32,12 @@ namespace
 struct alignas(16) SprayParamsGPU
 {
     Mathematics::Matrix4x4 ViewProjection, View;
-    Mathematics::Vector4 Camera, Right, Up, WindTime, Emission, Appearance, Controls, Shift, Light, Viewport;
+    Mathematics::Vector4 Camera, Right, Up, WindTime, Emission, Appearance, Controls, Light, Viewport;
     OceanCascadeLayoutGPU Layout{};
     Mathematics::Vector4 Interaction;
     uint32 ResourceFlags[4]{};
 };
-static_assert(sizeof(SprayParamsGPU) == 448);
+static_assert(sizeof(SprayParamsGPU) == 432);
 constexpr uint64 kParticleBytes = 64;
 // Combined-image bindings 2..27 of the shape set, less the uniform blocks at 4 and 15.
 constexpr uint32 kShapeTextureCount = 24;
@@ -63,12 +63,6 @@ void OceanSprayGPU::SetSettings(const Components::OceanSurface &surface, float w
     if (!Enabled())
         for (auto &[id, h] : m_History)
             h.Active = false;
-}
-void OceanSprayGPU::RebaseOrigin(float x, float y, float z)
-{
-    m_Origin[0] += x;
-    m_Origin[1] += y;
-    m_Origin[2] += z;
 }
 bool OceanSprayGPU::Initialize(IDevice *device)
 {
@@ -174,6 +168,16 @@ bool OceanSprayGPU::Initialize(IDevice *device)
     m_LoadFailed = !m_Draw.IsValid() || !m_Simulate.IsValid() || !m_Cull.IsValid() || !m_Sampler.IsValid();
     return !m_LoadFailed;
 }
+OceanSprayGPU::History &OceanSprayGPU::HistoryForView(Engine::Renderer::ViewRegistry &views, ViewId view)
+{
+    if (!m_ViewReleased)
+        m_ViewReleased = views.RegisterViewReleased([this](ViewId released) { ReleaseView(released); });
+    return m_History.GetOrInsert(view);
+}
+void OceanSprayGPU::ReleaseView(ViewId view)
+{
+    m_History.Erase(view);
+}
 bool OceanSprayGPU::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, OceanRenderFeature &ocean)
 {
     auto *device = d.Services.GetDevice();
@@ -195,12 +199,7 @@ bool OceanSprayGPU::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, O
     if (!target.IsValid() || !depth.IsValid() || d.Frame.Graph().ResourceDesc(depth.Id).SampleCount > 1)
         return false;
     const uint32 capacity = std::clamp(m_Surface.SprayMaxParticles, 256u, 262144u);
-    const auto now = std::chrono::steady_clock::now();
-    std::erase_if(m_History, [&](const auto &entry) {
-        return entry.first != d.View.id && now - entry.second.LastUsed > kOceanViewHistoryIdleTimeout;
-    });
-    auto &h = m_History[d.View.id];
-    h.LastUsed = now;
+    auto &h = HistoryForView(d.Services.Views(), d.View.id);
     if (h.Declared.IsFrame(frame))
         return true;
     const auto params = ocean.GetParamsForView(d.View.id);
@@ -278,8 +277,6 @@ bool OceanSprayGPU::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, O
     u.Controls[0] = static_cast<float>(capacity);
     u.Controls[2] = reset ? 1.0f : 0.0f;
     u.Controls[3] = Math::Clamp01(m_Surface.SprayEmissionThreshold);
-    for (uint32 i = 0; i < 3; ++i)
-        u.Shift[i] = m_Origin[i] - h.Origin[i];
     u.Light[0] = params.SunColor.r / Mathematics::Pi;
     u.Light[1] = params.SunColor.g / Mathematics::Pi;
     u.Light[2] = params.SunColor.b / Mathematics::Pi;
@@ -322,8 +319,10 @@ bool OceanSprayGPU::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, O
     const auto combineLayout = d.Frame.AllocUpload<OceanCascadeLayoutGPU>();
     if (!oceanParams.Valid() || !cascadeLayouts.Valid() || !combineLayout.Valid())
         return false;
-    ocean.FillViewParams(*oceanParams.Ptr, d.View.id, slot, false, seabedReady, false, flowReady, dynReady,
-                         maskReady, clipReady, false, false, false, false);
+    // The spray reads 32-bit world XZ: the frame of sector (0,0).
+    const OceanAnchor sprayFrame{};
+    ocean.FillViewParams(*oceanParams.Ptr, *camera, sprayFrame, d.View.id, slot, false, seabedReady, false,
+                         flowReady, dynReady, maskReady, clipReady, false, false, false, false);
     OceanRenderFeature::SampledCascadeAvailability available{};
     available[OceanSampledCascade::Foam] = true;
     available[OceanSampledCascade::SeabedDepth] = seabedReady;
@@ -331,8 +330,8 @@ bool OceanSprayGPU::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, O
     available[OceanSampledCascade::DynWaves] = dynReady;
     available[OceanSampledCascade::WaveMask] = maskReady;
     available[OceanSampledCascade::Clip] = clipReady;
-    *cascadeLayouts.Ptr = ocean.SampledCascadeLayouts(available);
-    *combineLayout.Ptr = ocean.GetCombineSim().GetLayout();
+    *cascadeLayouts.Ptr = ocean.SampledCascadeLayouts(available, sprayFrame);
+    *combineLayout.Ptr = ocean.GetCombineSim().LayoutInAnchor(sprayFrame);
     const auto foam = ocean.GetFoamSim().ImportWriteRG(d.Frame);
     const auto foamSampler = ocean.GetFoamSampler(), sampler = m_Sampler;
     struct ShapeTexture
@@ -510,7 +509,6 @@ bool OceanSprayGPU::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, O
     h.Time = params.Time;
     h.Declared.Frame = frame;
     h.Active = true;
-    h.Origin = m_Origin;
     return true;
 }
 } // namespace GameEngine::Ocean

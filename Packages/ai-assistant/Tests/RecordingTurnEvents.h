@@ -1,13 +1,27 @@
 #pragma once
 
+#include "PromptFiles/PromptFile.h"
 #include "Providers/IAgentProvider.h"
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
 {
+/// A PNG picked for a prompt: its name, the path its tag names, and its bytes.
+inline PromptFile PromptImage(std::string name, std::string blockPath, std::string bytes)
+{
+    PromptFile image;
+    image.Name = std::move(name);
+    image.BlockPath = std::move(blockPath);
+    image.Kind = PromptFileKind::Image;
+    image.MediaType = "image/png";
+    image.Bytes = std::move(bytes);
+    return image;
+}
+
 /// Records a turn's events as "kind:payload" lines in arrival order, and the result.
 class RecordingTurnEvents : public AgentTurnEvents
 {

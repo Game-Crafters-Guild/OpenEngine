@@ -6,6 +6,7 @@
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "Types/ByteBuffer.h"
 
+#include <algorithm>
 #include <mutex>
 
 namespace GameEngine::PageStreaming
@@ -16,6 +17,7 @@ PageStoreAccess::PageStoreAccess(PageFieldKind kind, const PageStoreHeader& shap
     , m_Shape(shape)
     , m_Levels(BuildPageStoreLevels(shape.SamplesX, shape.SamplesZ))
 {
+    m_Writer.TrackUncommitted(true);
 }
 
 PageStoreAccess::~PageStoreAccess() = default;
@@ -59,17 +61,17 @@ PageFetchOutcome PageStoreAccess::Fetch(const PageAddress& address) const
     return outcome;
 }
 
-void PageStoreAccess::AddChange(const std::optional<PageStoreCommit>& commit)
+void PageStoreAccess::AddChange(std::optional<std::vector<PageAddress>> pages)
 {
     std::lock_guard lock(m_ChangesMutex);
     const uint64 version = m_Version.load(std::memory_order_relaxed) + 1u;
-    m_Changes.push_back(ReadableChange{version, commit});
+    m_Changes.push_back(ReadableChange{version, std::move(pages)});
     if (m_Changes.size() > kReadableChangesKept)
         m_Changes.pop_front();
     m_Version.store(version, std::memory_order_release);
 }
 
-uint64 PageStoreAccess::ReadableSince(uint64 since, std::vector<PageStoreCommit>& outCommits, bool& outWhole) const
+uint64 PageStoreAccess::ReadableSince(uint64 since, std::vector<PageAddress>& outPages, bool& outWhole) const
 {
     std::lock_guard lock(m_ChangesMutex);
     const uint64 version = m_Version.load(std::memory_order_relaxed);
@@ -81,8 +83,8 @@ uint64 PageStoreAccess::ReadableSince(uint64 since, std::vector<PageStoreCommit>
     {
         if (change.Version <= since)
             continue;
-        if (change.Commit)
-            outCommits.push_back(*change.Commit);
+        if (change.Pages)
+            outPages.insert(outPages.end(), change.Pages->begin(), change.Pages->end());
         else
             outWhole = true;
     }
@@ -150,18 +152,34 @@ std::string PageStoreAccess::AddPresentPages(std::span<const PageAddress> added)
     return error;
 }
 
-void PageStoreAccess::Commit(const PageSampleRect& level0Rect, uint32 level)
+void PageStoreAccess::CommitPages(std::vector<PageAddress> pages)
 {
-    AddChange(PageStoreCommit{level0Rect, level});
+    if (pages.empty())
+        return;
+    std::ranges::sort(pages);
+    pages.erase(std::ranges::unique(pages).begin(), pages.end());
+    AddChange(std::move(pages));
+}
+
+void PageStoreAccess::Commit()
+{
+    std::vector<PageAddress> pages;
+    m_Writer.TakeUncommitted(pages);
+    CommitPages(std::move(pages));
 }
 
 std::string PageStoreAccess::Finish()
 {
     std::unique_lock lock(m_Mutex);
     m_Writing = false;
+    std::vector<PageAddress> uncommitted;
+    m_Writer.TakeUncommitted(uncommitted);
     if (std::string error = m_Writer.Finish(); !error.empty())
         return error;
-    return PublishLocked(m_File);
+    if (std::string error = PublishLocked(m_File); !error.empty())
+        return error;
+    CommitPages(std::move(uncommitted));
+    return {};
 }
 
 void PageStoreAccess::Close()

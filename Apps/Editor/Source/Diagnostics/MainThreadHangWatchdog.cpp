@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,7 +40,6 @@ constexpr int kDefaultThresholdMs = 2000;
 // far as the watchdog is concerned: the threshold has to clear a healthy
 // shutdown end to end, not a frame.
 constexpr int kDefaultShutdownThresholdMs = 10000;
-constexpr int kMaxStackFrames = 48;
 
 std::atomic<long long> g_LastBeatNs{0}; // 0 = not armed yet
 std::atomic<const char*> g_Phase{nullptr};
@@ -121,87 +122,126 @@ int ThresholdFromEnv(const char* name, int fallback)
 }
 
 #ifdef _WIN32
-// Opt-in flags share one shape: exactly "1" arms, anything else leaves the
-// flag disarmed.
-bool FlagFromEnv(const char* name)
-{
-    const char* env = std::getenv(name);
-    return env && env[0] == '1' && env[1] == '\0';
-}
-
-// Whether a stall report may suspend the main thread and walk it. True for the
-// frame window; teardown decides separately — see BeginShutdownWatch.
-//
-// Guarded by g_CaptureModeMutex rather than atomic, because reading it and
-// acting on it must be one step: an atomic read would let the loop decide to
-// capture, then block on the publish and suspend a main thread that has since
-// entered teardown. The loop holds the mutex across decide+capture; the main
-// thread holds it to publish. Deliberately NOT Logger::DbgHelpMutex(), which
-// the main thread also takes (Error-log backtraces) — a main thread wedged
-// while holding that one would then silence the report that names the wedge.
-std::mutex g_CaptureModeMutex;
-bool g_StackCaptureArmed = true; // guarded by g_CaptureModeMutex
-// GE_HANG_WATCHDOG_SHUTDOWN_STACKS, resolved at Start().
-std::atomic<bool> g_ShutdownStacksArmed{false};
+// A report keeps at most this many frames, innermost first. A stack with more frames loses its outer
+// frames from the report.
+constexpr int kMaxStackFrames = 48;
+// A capture copies at most this much of the main thread's stack, from the stack pointer up. A deeper
+// stack loses its outer frames from the report.
+constexpr size_t kStackCopyBytes = 256 * 1024;
 
 HANDLE g_MainThread = nullptr; // duplicated handle, closed on Stop()
 
-// Capture raw return addresses of the (suspended) main thread. StackWalk64
-// runs against pre-warmed DbgHelp module tables inside the suspend window;
-// symbolization happens after ResumeThread. The CALLER holds
-// Logger::DbgHelpMutex() across suspend+walk+symbolize: dbghelp is
-// process-global and single-threaded, and acquiring the mutex BEFORE
-// SuspendThread means we can never freeze the main thread mid-CaptureBacktrace
-// (Error-log backtraces) and then walk dbghelp's half-mutated state.
-//
-// Residual hazard: dbghelp's own callbacks can allocate and can touch the
-// loader, so a main thread suspended while it holds the CRT heap or loader
-// lock deadlocks this walk against it — permanently, because the only thread
-// that can resume it is the one now blocked. The capture then converts a main
-// thread that was merely slow into a process that never exits. The proper fix
-// is a copy-context + RtlVirtualUnwind walk that keeps dbghelp entirely out of
-// the suspend window; until then g_StackCaptureArmed bounds where the hazard
-// is accepted, and teardown is outside that bound by default.
-int CaptureMainThreadStack(void** frames, int maxFrames)
-{
-    if (SuspendThread(g_MainThread) == static_cast<DWORD>(-1))
-        return 0;
+// The main thread's stack is [g_MainStackLow, g_MainStackHigh). Start() reads the bounds on the main thread.
+ULONG_PTR g_MainStackLow = 0;
+ULONG_PTR g_MainStackHigh = 0;
 
-    CONTEXT ctx{};
-    ctx.ContextFlags = CONTEXT_FULL;
-    int count = 0;
-    if (GetThreadContext(g_MainThread, &ctx))
-    {
-        STACKFRAME64 sf{};
-        sf.AddrPC.Mode = AddrModeFlat;
-        sf.AddrFrame.Mode = AddrModeFlat;
-        sf.AddrStack.Mode = AddrModeFlat;
+// The copy that one capture makes: g_StackCopySize bytes of the main thread's stack, which were at
+// g_StackCopyAddress. Start() sizes the buffer; after that only the loop thread uses the three.
+std::vector<std::byte> g_StackCopy;
+DWORD64 g_StackCopyAddress = 0;
+SIZE_T g_StackCopySize = 0;
+
 #if defined(_M_X64)
-        const DWORD machine = IMAGE_FILE_MACHINE_AMD64;
-        sf.AddrPC.Offset = ctx.Rip;
-        sf.AddrFrame.Offset = ctx.Rbp;
-        sf.AddrStack.Offset = ctx.Rsp;
+constexpr DWORD kMachine = IMAGE_FILE_MACHINE_AMD64;
+DWORD64 ProgramCounterOf(const CONTEXT& context) { return context.Rip; }
+DWORD64 FramePointerOf(const CONTEXT& context) { return context.Rbp; }
+DWORD64 StackPointerOf(const CONTEXT& context) { return context.Rsp; }
+void StripReturnAddressSignature(STACKFRAME64&, CONTEXT&) {}
 #elif defined(_M_ARM64)
-        const DWORD machine = IMAGE_FILE_MACHINE_ARM64;
-        sf.AddrPC.Offset = ctx.Pc;
-        sf.AddrFrame.Offset = ctx.Fp;
-        sf.AddrStack.Offset = ctx.Sp;
+constexpr DWORD kMachine = IMAGE_FILE_MACHINE_ARM64;
+DWORD64 ProgramCounterOf(const CONTEXT& context) { return context.Pc; }
+DWORD64 FramePointerOf(const CONTEXT& context) { return context.Fp; }
+DWORD64 StackPointerOf(const CONTEXT& context) { return context.Sp; }
+
+// A user-mode address on Windows arm64 has 47 bits. System libraries sign their return addresses:
+// the pointer authentication code is in the bits above, and StackWalk64 does not remove it.
+constexpr DWORD64 kUserAddressMask = (DWORD64{1} << 47) - 1;
+void StripReturnAddressSignature(STACKFRAME64& frame, CONTEXT& context)
+{
+    frame.AddrPC.Offset &= kUserAddressMask;
+    context.Pc &= kUserAddressMask;
+    context.Lr &= kUserAddressMask;
+}
 #else
 #error Unsupported architecture for MainThreadHangWatchdog stack capture
 #endif
-        const HANDLE process = GetCurrentProcess();
-        while (count < maxFrames)
+
+// Suspends the main thread, reads its registers, copies its stack from the stack pointer up into
+// g_StackCopy and resumes it. The suspended thread can hold any lock, so between SuspendThread and
+// ResumeThread only system calls run: no DbgHelp, no allocation, no loader call, no log line.
+bool SnapshotMainThread(CONTEXT& context)
+{
+    std::byte* const copy = g_StackCopy.data();
+    const SIZE_T copyCapacity = g_StackCopy.size();
+    const HANDLE process = GetCurrentProcess();
+    g_StackCopySize = 0;
+
+    if (SuspendThread(g_MainThread) == static_cast<DWORD>(-1))
+        return false;
+
+    context.ContextFlags = CONTEXT_FULL;
+    if (GetThreadContext(g_MainThread, &context))
+    {
+        const DWORD64 stackPointer = StackPointerOf(context);
+        if (stackPointer >= g_MainStackLow && stackPointer < g_MainStackHigh)
         {
-            if (!StackWalk64(machine, process, g_MainThread, &sf, &ctx, nullptr,
-                             SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
-                break;
-            if (sf.AddrPC.Offset == 0)
-                break;
-            frames[count++] = reinterpret_cast<void*>(sf.AddrPC.Offset);
+            const SIZE_T inUse = static_cast<SIZE_T>(g_MainStackHigh - stackPointer);
+            ReadProcessMemory(process, reinterpret_cast<LPCVOID>(stackPointer), copy, std::min(inUse, copyCapacity),
+                              &g_StackCopySize);
+            g_StackCopyAddress = stackPointer;
         }
     }
 
     ResumeThread(g_MainThread);
+    return g_StackCopySize > 0;
+}
+
+// StackWalk64's memory reader for the walk of the copy. It serves the main thread's stack from the
+// copy and refuses the rest of that stack, which the running thread changes. All other memory (code,
+// unwind data) it reads as it is.
+BOOL CALLBACK ReadFromStackCopy(HANDLE process, DWORD64 address, PVOID buffer, DWORD size, LPDWORD bytesRead)
+{
+    *bytesRead = 0;
+    if (address >= g_StackCopyAddress && address - g_StackCopyAddress <= g_StackCopySize &&
+        size <= g_StackCopySize - (address - g_StackCopyAddress))
+    {
+        std::memcpy(buffer, g_StackCopy.data() + (address - g_StackCopyAddress), size);
+        *bytesRead = size;
+        return TRUE;
+    }
+    if (address < g_MainStackHigh && address + size > g_MainStackLow)
+        return FALSE;
+
+    SIZE_T read = 0;
+    const BOOL ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), buffer, size, &read);
+    *bytesRead = static_cast<DWORD>(read);
+    return ok;
+}
+
+// Walks the copied stack from the copied registers: return addresses, innermost first. The caller
+// holds Logger::DbgHelpMutex().
+int WalkStackCopy(CONTEXT& context, void** frames, int maxFrames)
+{
+    STACKFRAME64 frame{};
+    frame.AddrPC.Mode = AddrModeFlat;
+    frame.AddrFrame.Mode = AddrModeFlat;
+    frame.AddrStack.Mode = AddrModeFlat;
+    frame.AddrPC.Offset = ProgramCounterOf(context);
+    frame.AddrFrame.Offset = FramePointerOf(context);
+    frame.AddrStack.Offset = StackPointerOf(context);
+
+    const HANDLE process = GetCurrentProcess();
+    int count = 0;
+    while (count < maxFrames)
+    {
+        if (!StackWalk64(kMachine, process, g_MainThread, &frame, &context, ReadFromStackCopy,
+                         SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+            break;
+        StripReturnAddressSignature(frame, context);
+        if (frame.AddrPC.Offset == 0)
+            break;
+        frames[count++] = reinterpret_cast<void*>(frame.AddrPC.Offset);
+    }
     return count;
 }
 
@@ -243,6 +283,35 @@ std::string SymbolizeFrames(void** frames, int count)
         }
     }
     return out;
+}
+
+// The stack of the snapshot as text, one line per frame; empty when the walk finds no frame. It runs
+// after the main thread is resumed: DbgHelp allocates, loads libraries and is behind
+// Logger::DbgHelpMutex(), and the main thread can hold the lock of each.
+std::string DescribeStackCopy(CONTEXT& context)
+{
+    // The walk asks for one frame more than a report keeps, so it shows when the stack has more.
+    void* frames[kMaxStackFrames + 1];
+    std::lock_guard<std::mutex> dbghelpLock(Logger::DbgHelpMutex());
+    Logger::LoadDbgHelpModules();
+    const int walked = WalkStackCopy(context, frames, kMaxStackFrames + 1);
+    if (walked == 0)
+        return {};
+
+    std::string stack = SymbolizeFrames(frames, std::min(walked, kMaxStackFrames));
+    if (walked > kMaxStackFrames)
+    {
+        stack += "\n    <outer frames cut: a report keeps the innermost ";
+        stack += std::to_string(kMaxStackFrames);
+        stack += " frames>";
+    }
+    if (g_StackCopyAddress + g_StackCopySize < g_MainStackHigh)
+    {
+        stack += "\n    <outer frames cut: the stack is deeper than the ";
+        stack += std::to_string(kStackCopyBytes / 1024);
+        stack += " KiB that a capture copies>";
+    }
+    return stack;
 }
 #endif // _WIN32
 
@@ -301,60 +370,26 @@ void WatchdogLoop()
 
         const char* phase = g_Phase.load(std::memory_order_relaxed);
         const double stalledS = static_cast<double>(silentMs) / 1000.0;
-        // Read after any stack capture below has resumed the main thread.
-        std::string jobSystem;
 #ifdef _WIN32
-        bool captured = false;
-        std::string stack;
-        {
-            std::lock_guard<std::mutex> modeLock(g_CaptureModeMutex);
-            if (g_StackCaptureArmed)
-            {
-                void* frames[kMaxStackFrames];
-                // Held across suspend+walk+symbolize — see CaptureMainThreadStack.
-                std::lock_guard<std::mutex> dbghelpLock(Logger::DbgHelpMutex());
-                // Load the module tables before the suspend: StackWalk64 then does no first-touch
-                // module load in the suspend window. The DbgHelp start runs here, so the loop polls
-                // from its first iteration.
-                Logger::LoadDbgHelpModules();
-                const int n = CaptureMainThreadStack(frames, kMaxStackFrames);
-                stack = SymbolizeFrames(frames, n);
-                captured = true;
-            }
-        }
-        jobSystem = DescribeJobSystem(now);
-
-        if (captured)
-        {
-            Logger::Log::Warning(
-                "[HangWatchdog] main thread unresponsive for {:.1f}s (phase: {}); "
-                "main-thread stack:{}{}",
-                stalledS, phase ? phase : "unknown",
-                stack.empty() ? "\n    <no frames captured>" : stack.c_str(), jobSystem);
-        }
-        else
-        {
-            Logger::Log::Warning(
-                "[HangWatchdog] main thread unresponsive for {:.1f}s (phase: {}); "
-                "no stack: in-process capture suspends the main thread and runs "
-                "dbghelp inside that window, which deadlocks if the suspended "
-                "thread holds the CRT heap or loader lock. Attach out of process "
-                "instead: cdb -pv -p {} -c \"~*k; qd\". "
-                "GE_HANG_WATCHDOG_SHUTDOWN_STACKS=1 arms in-process capture and "
-                "accepts that risk.{}",
-                stalledS, phase ? phase : "unknown", GetCurrentProcessId(), jobSystem);
-        }
-#else
-        jobSystem = DescribeJobSystem(now);
+        CONTEXT context{};
+        const bool haveSnapshot = SnapshotMainThread(context);
+#endif
+        // The stall line goes out before DbgHelp runs. DbgHelp can wait on the loader or on its mutex
+        // while the main thread holds them, and the log must have the stall by then.
         Logger::Log::Warning(
             "[HangWatchdog] main thread unresponsive for {:.1f}s (phase: {}){}",
-            stalledS, phase ? phase : "unknown", jobSystem);
+            stalledS, phase ? phase : "unknown", DescribeJobSystem(now));
+#ifdef _WIN32
+        const std::string stack = haveSnapshot ? DescribeStackCopy(context) : std::string();
+        Logger::Log::Warning(
+            "[HangWatchdog] main-thread stack after {:.1f}s unresponsive:{}",
+            stalledS, stack.empty() ? "\n    <no frames captured>" : stack.c_str());
 #endif
     }
 
-    // No SymCleanup: the dbghelp session is process-shared with the logger's
-    // backtrace path (Backtrace.cpp s_symInitialized), which must stay live
-    // after the watchdog stops.
+    // No SymCleanup: the DbgHelp session is shared with the logger's backtrace
+    // path (Backtrace.cpp LoadDbgHelpModules), which must stay live after the
+    // watchdog stops.
 }
 
 } // namespace
@@ -374,13 +409,6 @@ void MainThreadHangWatchdog::Start(const JobSystem::WorkStealingThreadPool* jobS
         std::memory_order_relaxed);
 
 #ifdef _WIN32
-    {
-        std::lock_guard<std::mutex> modeLock(g_CaptureModeMutex);
-        g_StackCaptureArmed = true;
-    }
-    g_ShutdownStacksArmed.store(FlagFromEnv("GE_HANG_WATCHDOG_SHUTDOWN_STACKS"),
-                                std::memory_order_relaxed);
-
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
                          GetCurrentProcess(), &g_MainThread, 0, FALSE,
                          DUPLICATE_SAME_ACCESS))
@@ -390,6 +418,8 @@ void MainThreadHangWatchdog::Start(const JobSystem::WorkStealingThreadPool* jobS
             GetLastError());
         return;
     }
+    GetCurrentThreadStackLimits(&g_MainStackLow, &g_MainStackHigh);
+    g_StackCopy.resize(kStackCopyBytes);
 #endif
 
     {
@@ -420,30 +450,6 @@ void MainThreadHangWatchdog::BeginShutdownWatch()
     g_Phase.store(kShutdownPhase, std::memory_order_relaxed);
     g_ThresholdMs.store(g_ShutdownThresholdMs.load(std::memory_order_relaxed),
                         std::memory_order_relaxed);
-
-#ifdef _WIN32
-    const bool armed = g_ShutdownStacksArmed.load(std::memory_order_relaxed);
-    {
-        // The switch is synchronous: the loop holds this across decide+capture,
-        // so on return no capture is in flight and none can start without
-        // seeing the new setting. Arriving mid-capture is the normal case here,
-        // not a corner — a terminal device-loss dialog stalls the last frame
-        // for as long as it is open, so the loop is already reporting when the
-        // dialog is answered and teardown begins.
-        std::lock_guard<std::mutex> modeLock(g_CaptureModeMutex);
-        g_StackCaptureArmed = armed;
-    }
-
-    if (armed)
-        Logger::Log::Warning(
-            "[HangWatchdog] GE_HANG_WATCHDOG_SHUTDOWN_STACKS=1: a teardown "
-            "stall will suspend the main thread and walk it with dbghelp. "
-            "dbghelp allocates and touches the loader, so a main thread "
-            "suspended while holding the CRT heap or loader lock deadlocks "
-            "against the capture and the process never exits — and teardown, "
-            "which is a burst of frees and module unloads, is where it holds "
-            "those locks most. Diagnostic runs only.");
-#endif
 }
 
 void MainThreadHangWatchdog::Stop()

@@ -26,13 +26,6 @@ VideoFrameUploader::~VideoFrameUploader()
     m_Staging.Shutdown();
 }
 
-size_t VideoFrameUploader::UploadRowPitch(size_t tightRowPitch) const
-{
-    return m_Device->GetAPI() == Rendering::GraphicsAPI::DirectX12
-        ? AlignUp(tightRowPitch, kD3D12RowPitchAlignment)
-        : tightRowPitch;
-}
-
 bool VideoFrameUploader::EnsureStaging(size_t frameBytes)
 {
     if (m_Staging.IsInitialized())
@@ -117,8 +110,7 @@ bool VideoFrameUploader::Stage(Rendering::TextureHandle texture, const uint8_t* 
     if (!m_SlotUsable || !texture.IsValid() || !pixels || width == 0 || height == 0)
         return false;
 
-    const size_t uploadRowPitch = UploadRowPitch(rowPitchBytes);
-    const size_t uploadBytes = uploadRowPitch * static_cast<size_t>(height);
+    const size_t uploadBytes = rowPitchBytes * static_cast<size_t>(height);
     if (!EnsureStaging(uploadBytes))
         return false;
 
@@ -127,23 +119,10 @@ bool VideoFrameUploader::Stage(Rendering::TextureHandle texture, const uint8_t* 
     if (!alloc.IsValid())
         return false; // ring full — the ring grows next cycle from the recorded demand
 
-    auto* dst = static_cast<uint8_t*>(alloc.ptr);
-    if (uploadRowPitch == rowPitchBytes)
-    {
-        std::memcpy(dst, pixels, uploadBytes);
-    }
-    else
-    {
-        for (uint32_t y = 0; y < height; ++y)
-        {
-            std::memcpy(dst + static_cast<size_t>(y) * uploadRowPitch,
-                        pixels + static_cast<size_t>(y) * rowPitchBytes,
-                        rowPitchBytes);
-        }
-    }
+    std::memcpy(alloc.ptr, pixels, uploadBytes);
 
     m_Staged.push_back(StagedCopy{texture, alloc.buffer, alloc.offset, width, height,
-                                  uploadRowPitch});
+                                  rowPitchBytes});
     return true;
 }
 

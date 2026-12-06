@@ -11,6 +11,7 @@
 #include "ECS/Query.h"
 #include "ECS/World.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/WorldBounds.h"
 
 #include "CBTTerrain/CBTPlanetShading.h"
 
@@ -47,6 +48,13 @@ float32 OverlayDelta(const PageStreaming::HeightPageLayer& overlay, uint32 level
     return Math::Lerp(Math::Lerp(tap(x0, z0), tap(x1, z0), fx), Math::Lerp(tap(x0, z1), tap(x1, z1), fx), fz);
 }
 
+// Level-0 texels per meter along an axis of `samples` over the lattice extent `extent` meters, in double;
+// 0 on an axis of extent 0, which has no footprint.
+float64 TexelsPerMeter(uint32 samples, float32 extent)
+{
+    return extent == 0.0f ? 0.0 : static_cast<float64>(samples - 1u) / static_cast<float64>(extent);
+}
+
 } // namespace
 
 SurfaceHeightQuery::SurfaceHeightQuery(const PageStreaming::CpuPageDirectory& pages,
@@ -61,8 +69,7 @@ SurfaceHeightQuery::SurfaceHeightQuery(const PageStreaming::CpuPageDirectory& pa
     , m_HeightScale(heightScale)
     , m_Edits(edits)
 {
-    m_FootprintSizeX = LatticeSizeX();
-    m_FootprintSizeZ = LatticeSizeZ();
+    PlaceLattice();
 }
 
 SurfaceHeightQuery::SurfaceHeightQuery(const PageRequestTerrain& shape, float32 originY, float32 heightScale)
@@ -70,8 +77,7 @@ SurfaceHeightQuery::SurfaceHeightQuery(const PageRequestTerrain& shape, float32 
     , m_OriginY(originY)
     , m_HeightScale(heightScale)
 {
-    m_FootprintSizeX = LatticeSizeX();
-    m_FootprintSizeZ = LatticeSizeZ();
+    PlaceLattice();
 }
 
 SurfaceHeightQuery::SurfaceHeightQuery(const TerrainData& wholeMap, const TerrainHandle& handle,
@@ -82,8 +88,7 @@ SurfaceHeightQuery::SurfaceHeightQuery(const TerrainData& wholeMap, const Terrai
     , m_OriginY(originY)
     , m_HeightScale(heightScale)
 {
-    m_FootprintSizeX = LatticeSizeX();
-    m_FootprintSizeZ = LatticeSizeZ();
+    PlaceLattice();
 }
 
 SurfaceHeightQuery::SurfaceHeightQuery(const PageStreaming::CpuPageDirectory& pages,
@@ -95,50 +100,64 @@ SurfaceHeightQuery::SurfaceHeightQuery(const PageStreaming::CpuPageDirectory& pa
 {
 }
 
-float32 SurfaceHeightQuery::LatticeSizeX() const
+void SurfaceHeightQuery::PlaceLattice()
 {
-    return m_Shape.SamplesX < 2u ? 0.0f : static_cast<float32>(m_Shape.SamplesX - 1u) * m_Shape.Level0TexelX;
-}
-
-float32 SurfaceHeightQuery::LatticeSizeZ() const
-{
-    return m_Shape.SamplesZ < 2u ? 0.0f : static_cast<float32>(m_Shape.SamplesZ - 1u) * m_Shape.Level0TexelZ;
+    m_FootprintSizeX = m_Shape.LatticeExtentX();
+    m_FootprintSizeZ = m_Shape.LatticeExtentZ();
+    m_TexelsPerMeterX = TexelsPerMeter(m_Shape.SamplesX, m_Shape.LatticeExtentX());
+    m_TexelsPerMeterZ = TexelsPerMeter(m_Shape.SamplesZ, m_Shape.LatticeExtentZ());
 }
 
 void SurfaceHeightQuery::ClipFootprint(float32 sizeX, float32 sizeZ)
 {
-    m_FootprintSizeX = std::min(sizeX, LatticeSizeX());
-    m_FootprintSizeZ = std::min(sizeZ, LatticeSizeZ());
+    m_FootprintSizeX = std::min(sizeX, m_Shape.LatticeExtentX());
+    m_FootprintSizeZ = std::min(sizeZ, m_Shape.LatticeExtentZ());
 }
 
-bool SurfaceHeightQuery::ContainsXZ(float32 worldX, float32 worldZ) const
+bool SurfaceHeightQuery::ContainsOffset(float64 offsetX, float64 offsetZ) const
 {
     if (!IsValid())
         return false;
-    const float32 u = (worldX - m_Shape.OriginX) / m_FootprintSizeX;
-    const float32 v = (worldZ - m_Shape.OriginZ) / m_FootprintSizeZ;
-    return u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f; // false for a degenerate placement too
+    const float64 u = offsetX / m_FootprintSizeX;
+    const float64 v = offsetZ / m_FootprintSizeZ;
+    return u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0; // false for a degenerate placement too
 }
 
-bool SurfaceHeightQuery::SampleHeight(const Mathematics::Vector3& worldPoint, SurfaceHeightPolicy policy,
+bool SurfaceHeightQuery::ContainsXZ(const Mathematics::WorldPosition& worldPoint) const
+{
+    return ContainsOffset(worldPoint.X - m_Shape.Corner.ExactX(), worldPoint.Z - m_Shape.Corner.ExactZ());
+}
+
+PagePoint SurfaceHeightQuery::PointAtOffset(float64 offsetX, float64 offsetZ) const
+{
+    return PagePointAtCoordinate(offsetX * m_TexelsPerMeterX, offsetZ * m_TexelsPerMeterZ, m_Shape.SamplesX,
+                                 m_Shape.SamplesZ);
+}
+
+bool SurfaceHeightQuery::SampleHeight(const Mathematics::WorldPosition& worldPoint, SurfaceHeightPolicy policy,
                                       SurfaceHeightSample& out) const
 {
     if (IsSpherical())
         return SampleSphere(worldPoint, policy, out);
-    if (!ContainsXZ(worldPoint.x, worldPoint.z))
+    // The offset from the footprint's corner and the lattice coordinate are double; only the fraction past
+    // the texel is 32-bit, so its error is at most 2^-25 of a texel at any distance from the corner.
+    const float64 offsetX = worldPoint.X - m_Shape.Corner.ExactX();
+    const float64 offsetZ = worldPoint.Z - m_Shape.Corner.ExactZ();
+    if (!ContainsOffset(offsetX, offsetZ))
         return false;
-    const float32 u = (worldPoint.x - m_Shape.OriginX) / LatticeSizeX();
-    const float32 v = (worldPoint.z - m_Shape.OriginZ) / LatticeSizeZ();
+    const PagePoint point = PointAtOffset(offsetX, offsetZ);
     if (m_WholeMap)
     {
-        out = SurfaceHeightSample{m_OriginY + m_WholeMap->Heightfield.SampleBilinear(u, v) * m_HeightScale, 0,
-                                  SurfaceHeightDetail::Finest};
+        const float32 normalized =
+            m_WholeMap->Heightfield.SampleBilinearTexel(static_cast<int32>(point.TexelX), point.FractionX,
+                                                        static_cast<int32>(point.TexelZ), point.FractionZ);
+        out = SurfaceHeightSample{m_OriginY + normalized * m_HeightScale, 0, SurfaceHeightDetail::Finest};
         return true;
     }
-    return SamplePaged(u, v, policy, out);
+    return SamplePaged(point, policy, out);
 }
 
-bool SurfaceHeightQuery::SamplePaged(float32 u, float32 v, SurfaceHeightPolicy policy, SurfaceHeightSample& out) const
+bool SurfaceHeightQuery::SamplePaged(const PagePoint& point, SurfaceHeightPolicy policy, SurfaceHeightSample& out) const
 {
     if (m_Pages.Empty() || m_Levels.empty())
         return false; // no page source yet: unsampled under every policy
@@ -148,7 +167,7 @@ bool SurfaceHeightQuery::SamplePaged(float32 u, float32 v, SurfaceHeightPolicy p
     bool finerMissing = false;
     for (uint32 level = 0; level < m_Levels.size(); ++level)
     {
-        const PageTexel texel = LocatePageTexel(m_Levels, level, u, v);
+        const PageTexel texel = LocatePageTexel(m_Levels, level, point);
         const PageStreaming::CpuPageEntry entry =
             m_Pages.Page(PageStreaming::PageAddress{0, static_cast<uint8>(level), texel.PageX, texel.PageZ});
         if (entry == PageStreaming::CpuPageEntry::Missing)
@@ -172,11 +191,11 @@ bool SurfaceHeightQuery::SamplePaged(float32 u, float32 v, SurfaceHeightPolicy p
     return false; // not even the top page is on the CPU yet
 }
 
-bool SurfaceHeightQuery::SampleSphere(const Mathematics::Vector3& worldPoint, SurfaceHeightPolicy policy,
+bool SurfaceHeightQuery::SampleSphere(const Mathematics::WorldPosition& worldPoint, SurfaceHeightPolicy policy,
                                       SurfaceHeightSample& out) const
 {
-    const Mathematics::Vector3 direction = worldPoint - m_Sphere.Center;
-    if (m_Pages.Empty() || m_Levels.empty() || !(direction.LengthSquared() > 0.0f))
+    const Mathematics::Vector3F64 direction = worldPoint.ExactOffsetFrom(m_Sphere.Center);
+    if (m_Pages.Empty() || m_Levels.empty() || !(direction.LengthSquared() > 0.0))
         return false;
     const PageStreaming::PageFacePoint point = PageStreaming::EqualAngleFacePointOf(direction, m_Sphere.FaceSamples);
     // The walk of SamplePaged, on the face of the direction.
@@ -232,12 +251,14 @@ bool SurfaceHeightQuery::FillFinestPage(uint32 pageX, uint32 pageZ, std::span<fl
     return true;
 }
 
-bool SurfaceHeightQuery::FinestPageAt(float32 worldX, float32 worldZ, uint32& outPageX, uint32& outPageZ) const
+bool SurfaceHeightQuery::FinestPageAt(const Mathematics::WorldPosition& worldPoint, uint32& outPageX,
+                                      uint32& outPageZ) const
 {
-    if (m_Pages.Empty() || m_Levels.empty() || !ContainsXZ(worldX, worldZ))
+    const float64 offsetX = worldPoint.X - m_Shape.Corner.ExactX();
+    const float64 offsetZ = worldPoint.Z - m_Shape.Corner.ExactZ();
+    if (m_Pages.Empty() || m_Levels.empty() || !ContainsOffset(offsetX, offsetZ))
         return false;
-    const PageTexel texel = LocatePageTexel(m_Levels, 0, (worldX - m_Shape.OriginX) / LatticeSizeX(),
-                                            (worldZ - m_Shape.OriginZ) / LatticeSizeZ());
+    const PageTexel texel = LocatePageTexel(m_Levels, 0, PointAtOffset(offsetX, offsetZ));
     outPageX = texel.PageX;
     outPageZ = texel.PageZ;
     return true;
@@ -260,18 +281,20 @@ bool SurfaceHeightQuery::CollectPageChanges(const SurfaceHeightPageStamp& since,
         // to the edge, PageAndStride), level-L coordinate c at level-0 sample c x 2^L. One level texel
         // more on every side covers the bilinear taps at the page's edges.
         const float32 levelScale = static_cast<float32>(1u << page.Level);
-        const float32 texelX = m_Shape.Level0TexelX * levelScale;
-        const float32 texelZ = m_Shape.Level0TexelZ * levelScale;
+        const float32 texelX = m_Shape.Level0TexelX() * levelScale;
+        const float32 texelZ = m_Shape.Level0TexelZ() * levelScale;
         const PageStreaming::PageStoreLevel& level = m_Levels[page.Level];
         constexpr float32 kOwned = static_cast<float32>(PageStreaming::kPageOwnedSamples);
-        const float32 minX = m_Shape.OriginX + (static_cast<float32>(page.X) * kOwned - 1.0f) * texelX;
-        const float32 minZ = m_Shape.OriginZ + (static_cast<float32>(page.Z) * kOwned - 1.0f) * texelZ;
+        const float32 cornerX = m_Shape.Corner.Float32X();
+        const float32 cornerZ = m_Shape.Corner.Float32Z();
+        const float32 minX = cornerX + (static_cast<float32>(page.X) * kOwned - 1.0f) * texelX;
+        const float32 minZ = cornerZ + (static_cast<float32>(page.Z) * kOwned - 1.0f) * texelZ;
         const float32 maxX = page.X + 1u >= level.PagesX
-                                 ? m_Shape.OriginX + LatticeSizeX() + texelX
-                                 : m_Shape.OriginX + (static_cast<float32>(page.X + 1u) * kOwned + 1.0f) * texelX;
+                                 ? cornerX + m_Shape.LatticeExtentX() + texelX
+                                 : cornerX + (static_cast<float32>(page.X + 1u) * kOwned + 1.0f) * texelX;
         const float32 maxZ = page.Z + 1u >= level.PagesZ
-                                 ? m_Shape.OriginZ + LatticeSizeZ() + texelZ
-                                 : m_Shape.OriginZ + (static_cast<float32>(page.Z + 1u) * kOwned + 1.0f) * texelZ;
+                                 ? cornerZ + m_Shape.LatticeExtentZ() + texelZ
+                                 : cornerZ + (static_cast<float32>(page.Z + 1u) * kOwned + 1.0f) * texelZ;
         out.push_back(Mathematics::Rect::FromEdges(minX, minZ, maxX, maxZ));
     }
     return true;
@@ -295,6 +318,11 @@ void SurfaceHeightQuery::HeightRange(float32& outLow, float32& outHigh) const
 {
     outLow = m_Shape.MinHeight;
     outHigh = m_Shape.MaxHeight;
+    FieldHeightRange(true, outLow, outHigh);
+}
+
+void SurfaceHeightQuery::FieldHeightRange(bool scanUntiledField, float32& outLow, float32& outHigh) const
+{
     if (!m_WholeMap || m_WholeMap->Heightfield.IsEmpty())
         return;
     // The range the baked field holds, not the nominal [0, 1] band: modifier volumes drive samples
@@ -304,8 +332,12 @@ void SurfaceHeightQuery::HeightRange(float32& outLow, float32& outHigh) const
     float32 maxNormalized = 1.0f;
     if (!m_WholeMap->Quadtree.TryGetGlobalHeightRange(field.GetWidth(), field.GetHeight(), minNormalized,
                                                       maxNormalized))
+    {
+        if (!scanUntiledField)
+            return;
         field.GetMinMax(0, 0, static_cast<int32>(field.GetWidth()), static_cast<int32>(field.GetHeight()),
                         minNormalized, maxNormalized);
+    }
     // The scale orders the two products; the extremes keep a negative scale from inverting the range.
     const float32 a = m_OriginY + minNormalized * m_HeightScale;
     const float32 b = m_OriginY + maxNormalized * m_HeightScale;
@@ -323,29 +355,79 @@ constexpr float32 kPlanetLayerMarginShare = 0.25f;
 // atmosphere height, so a crest at this share has air above it as thick as Everest has.
 constexpr float32 kHighestCrestShareOfAtmosphere = 8849.0f / Rendering::SkyPlanet::kEarthAtmosphereHeightMeters;
 
-// The distance from `point` to the surface of `terrain`, or kNotCovered when the terrain does not
-// cover the point. A planet is centered on the world origin, as the renderer draws it. It covers
-// every point but its center: the direction of the point is the query.
-float32 DistanceToSurface(TerrainService& service, const Components::Terrain& terrain,
-                          const Components::WorldTransform& transform, const Mathematics::Vector3& point)
+// The two distances of FindSurfaceTerrainsAt from a point to a terrain's surface, in meters; kNotCovered where
+// the terrain does not count.
+struct SurfaceDistances
 {
+    float64 Covering = kNotCovered; // FindSurfaceHeightTerrain's weight, rounded to 32 bits as it compares them
+    float64 Nearest = kNotCovered;  // the weight at any distance
+};
+
+// A planet, centered on its entity's exact position, counts by |r - radius| for both distances. A planar terrain
+// covers its footprint: the vertical gap to its height range for both; beside it, Nearest is the distance to its
+// box over its kept height range (no sample is read). With no service only a planet's Nearest counts.
+SurfaceDistances DistancesToSurface(TerrainService* service, const Components::Terrain& terrain,
+                                    const Components::WorldTransform& transform, const Mathematics::WorldPosition& point)
+{
+    SurfaceDistances out;
     if (terrain.Domain == Components::TerrainDomain::Spherical)
     {
-        const float32 radial = point.Length();
-        if (!(radial > 0.0f))
-            return kNotCovered;
-        return std::abs(radial - terrain.PlanetRadius);
+        const float64 radial = point.ExactOffsetFrom(transform.GetPosition()).Length();
+        if (!(radial > 0.0))
+            return out;
+        out.Nearest = std::abs(radial - terrain.PlanetRadius);
+        if (service)
+            out.Covering = static_cast<float32>(out.Nearest);
+        return out;
     }
-    const SurfaceHeightQuery query = service.SurfaceQuery(terrain, transform);
-    if (!query.ContainsXZ(point.x, point.z))
-        return kNotCovered;
+    if (!service)
+        return out;
+    const SurfaceHeightQuery query = service->SurfaceQuery(terrain, transform);
     float32 low = 0.0f;
     float32 high = 0.0f;
-    query.HeightRange(low, high);
-    return std::max({low - point.y, point.y - high, 0.0f});
+    if (query.ContainsXZ(point))
+    {
+        query.HeightRange(low, high);
+        const float64 y = point.Y;
+        out.Covering = static_cast<float32>(std::max({low - y, y - high, 0.0}));
+        out.Nearest = out.Covering;
+        return out;
+    }
+    if (!query.IsValid())
+        return out;
+    query.KeptHeightRange(low, high);
+    const float64 originX = query.FootprintOriginX();
+    const float64 originZ = query.FootprintOriginZ();
+    const Mathematics::WorldBounds box = Mathematics::WorldBounds::FromCorners(
+        {originX, low, originZ}, {originX + query.FootprintSizeX(), high, originZ + query.FootprintSizeZ()});
+    out.Nearest = box.DistanceTo(point);
+    return out;
+}
+
+// Keeps `candidate` in `kept` when `distance` counts and is nearer than `keptDistance`; the first wins a tie.
+void KeepNearer(SurfaceHeightTerrain& kept, float64& keptDistance, float64 distance, const SurfaceHeightTerrain& candidate)
+{
+    if (distance < 0.0 || (kept.Terrain && distance >= keptDistance))
+        return;
+    kept = candidate;
+    keptDistance = distance;
+}
+
+// Fills a planet's relief component on `found`; a planar terrain has none.
+void AttachRelief(ECS::World& world, SurfaceHeightTerrain& found)
+{
+    if (found.Terrain && found.Terrain->Domain == Components::TerrainDomain::Spherical)
+        found.Relief = world.GetComponent<Components::TerrainPlanetRelief>(found.Entity);
 }
 
 } // namespace
+
+void SurfaceHeightQuery::KeptHeightRange(float32& outLow, float32& outHigh) const
+{
+    outLow = m_Shape.MinHeight;
+    outHigh = m_Shape.MaxHeight;
+    FieldHeightRange(false, outLow, outHigh);
+}
 
 PlanetReliefShell PlanetReliefShellOf(float32 radius, const Components::TerrainPlanetRelief& relief)
 {
@@ -380,43 +462,49 @@ float32 AtmosphereHeightMeters(const Components::Terrain& terrain, const Compone
     return std::clamp(reliefTop / kHighestCrestShareOfAtmosphere, earthLike, terrain.PlanetRadius);
 }
 
-SurfaceHeightTerrain FindSurfaceHeightTerrain(ECS::World& world, const Mathematics::Vector3& point)
+SurfaceHeightTerrain FindSurfaceHeightTerrain(ECS::World& world, const Mathematics::WorldPosition& point)
 {
-    SurfaceHeightTerrain found;
+    return FindSurfaceTerrainsAt(world, point).Covering;
+}
+
+SurfaceTerrainsAt FindSurfaceTerrainsAt(ECS::World& world, const Mathematics::WorldPosition& point)
+{
+    SurfaceTerrainsAt found;
     TerrainService* service = TerrainService::TryGet();
-    if (!service)
-        return found;
-    float32 nearest = 0.0f;
-    ECS::EntityHandle foundEntity{};
+    float64 nearestCovering = 0.0;
+    float64 nearestDistance = 0.0;
     world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>>().Each(
-        [&](ECS::EntityHandle entity, const Components::Terrain& terrain, const Components::WorldTransform& transform) {
-            const float32 distance = DistanceToSurface(*service, terrain, transform, point);
-            if (distance < 0.0f || (found.Terrain && distance >= nearest))
-                return;
-            found = {&terrain, &transform, static_cast<uint32>(entity.id)};
-            foundEntity = entity;
-            nearest = distance;
+        [&found, &nearestCovering, &nearestDistance, service, &point](
+            ECS::EntityHandle entity, const Components::Terrain& terrain, const Components::WorldTransform& transform) {
+            const SurfaceDistances distances = DistancesToSurface(service, terrain, transform, point);
+            const SurfaceHeightTerrain candidate{&terrain, &transform, entity};
+            KeepNearer(found.Covering, nearestCovering, distances.Covering, candidate);
+            KeepNearer(found.Nearest, nearestDistance, distances.Nearest, candidate);
         });
-    if (found.Terrain && found.Terrain->Domain == Components::TerrainDomain::Spherical)
-        found.Relief = world.GetComponent<Components::TerrainPlanetRelief>(foundEntity);
+    AttachRelief(world, found.Covering);
+    AttachRelief(world, found.Nearest);
     return found;
 }
 
-SurfaceHeightQuery ResolveSurfaceHeightQuery(ECS::World& world, const Mathematics::Vector3& point)
+SurfaceHeightQuery ResolveSurfaceHeightQuery(ECS::World& world, const Mathematics::WorldPosition& point)
+{
+    return SurfaceHeightQueryOf(FindSurfaceHeightTerrain(world, point));
+}
+
+SurfaceHeightQuery SurfaceHeightQueryOf(const SurfaceHeightTerrain& terrain)
 {
     TerrainService* service = TerrainService::TryGet();
-    const SurfaceHeightTerrain terrain = FindSurfaceHeightTerrain(world, point);
     if (!service || !terrain.Terrain)
         return {};
     if (terrain.Terrain->Domain == Components::TerrainDomain::Spherical)
     {
         const TerrainPages* pages = service->FindTerrainPages();
-        return pages ? pages->PlanetSurfaceQuery(terrain.EntityId) : SurfaceHeightQuery{};
+        return pages ? pages->PlanetSurfaceQuery(terrain.Entity) : SurfaceHeightQuery{};
     }
     return service->SurfaceQuery(*terrain.Terrain, *terrain.Transform);
 }
 
-bool FetchFinestSurfaceHeightPage(ECS::World& world, const Mathematics::Vector3& point)
+bool FetchFinestSurfaceHeightPage(ECS::World& world, const Mathematics::WorldPosition& point)
 {
     TerrainService* service = TerrainService::TryGet();
     const SurfaceHeightTerrain terrain = FindSurfaceHeightTerrain(world, point);
@@ -425,7 +513,21 @@ bool FetchFinestSurfaceHeightPage(ECS::World& world, const Mathematics::Vector3&
     return service->FetchFinestHeightPage(*terrain.Terrain, point);
 }
 
-void RequestSurfaceHeightWindow(const Mathematics::Vector3& center)
+FinestSurfaceHeightRead SampleFinestSurfaceHeight(ECS::World& world, const Mathematics::WorldPosition& point,
+                                                  const SurfaceHeightQuery& query, SurfaceHeightSample& out)
+{
+    FinestSurfaceHeightRead read;
+    read.Sampled = query.SampleHeight(point, SurfaceHeightPolicy::AcceptCoarse, out);
+    if (!read.Sampled || out.Detail == SurfaceHeightDetail::Finest || query.IsSpherical())
+        return read;
+    read.Fetched = true;
+    if (!FetchFinestSurfaceHeightPage(world, point))
+        return read;
+    read.Sampled = query.SampleHeight(point, SurfaceHeightPolicy::AcceptCoarse, out);
+    return read;
+}
+
+void RequestSurfaceHeightWindow(const Mathematics::WorldPosition& center)
 {
     if (TerrainService* service = TerrainService::TryGet())
         service->GetTerrainPages().RequestReaderWindow(center);

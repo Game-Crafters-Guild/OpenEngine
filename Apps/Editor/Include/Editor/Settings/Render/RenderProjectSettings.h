@@ -4,10 +4,17 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <vector>
 
 namespace GameEngine::Engine::Renderer
 {
 class RenderServices;
+}
+
+namespace GameEngine::Settings
+{
+class PlayerSettings;
 }
 
 namespace GameEngine::Editor
@@ -68,10 +75,10 @@ bool MaterializeDefaultAntiAliasing(SettingsStore& store,
                                     Engine::Renderer::AntiAliasingDeviceCaps caps);
 
 // The project's AA + render-scale settings (rendering.aaMode / msaa /
-// fxaaQuality / taaRenderScale / drsMode / drsTargetFps), read and written as
-// the one struct that owns their serialized shape. The settings page edits a
-// whole snapshot rather than a key at a time, so the file cannot end up in a
-// state the struct cannot describe.
+// fxaaQuality / taaRenderScale / drsMode / drsTargetFps /
+// drawWorldAtFullDensity), read and written as the one struct that owns their
+// serialized shape. The settings page edits a whole snapshot rather than a key
+// at a time, so the file cannot end up in a state the struct cannot describe.
 //
 // The struct also carries ModeChosen, which is how "this project has never
 // chosen a mode" reaches both MaterializeDefaultAntiAliasing above and the
@@ -101,8 +108,9 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
 // RenderServices: MSAA sample count (rendering.msaa), AA mode
 // (rendering.aaMode), TAAU render scale (rendering.taaRenderScale),
 // render-scale mode + dynamic target (rendering.drsMode / drsTargetFps),
-// directional shadow resolution (rendering.directionalShadowResolution), and
-// mesh LOD selection + budgets (rendering.lodMode / lodErrorBudgetPx /
+// full-density drawing (rendering.drawWorldAtFullDensity), directional
+// shadow resolution (rendering.directionalShadowResolution), and mesh LOD
+// selection + budgets (rendering.lodMode / lodErrorBudgetPx /
 // lodSkinnedBudgetScale).
 //
 // Applies ALL of them: the renderer's state for these knobs afterwards is a
@@ -129,5 +137,22 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
 // because the Player needs the same precedence and never runs this function.
 void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices,
                                 const std::filesystem::path& projectRoot);
+
+// Writes the project's anti-aliasing default once, applies the project's render settings to
+// `renderers` (the main window's first), and makes them the player settings' shipped values.
+// `windowRenderers` gives every window's renderer at each player settings Apply.
+void ApplyProjectRenderSettingsToWindows(
+    const std::filesystem::path& projectRoot,
+    const std::vector<Engine::Renderer::RenderServices*>& renderers,
+    Settings::PlayerSettings& playerSettings,
+    std::function<std::vector<Engine::Renderer::RenderServices*>()> windowRenderers);
+
+// The player settings stop applying to the windows' renderers. Call before the windows close.
+void StopApplyingPlayerSettingsToWindows(Settings::PlayerSettings& playerSettings);
+
+// Registers the Project Settings page that edits the anti-aliasing and render-scale settings above.
+// Each saved row calls onProjectRenderSettingsChanged to apply the file to every window; when it
+// is empty, the main window's renderer reads the file.
+void RegisterAntiAliasingSettingsCategory(std::function<void()> onProjectRenderSettingsChanged);
 
 } // namespace GameEngine::Editor

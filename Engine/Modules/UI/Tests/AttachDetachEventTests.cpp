@@ -28,6 +28,7 @@
 
 #include "AssetCore/AssetEvents.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Rendering/Core/Device.h"
 
 #include <array>
@@ -712,8 +713,9 @@ TEST(AttachDetachEventTests, ReconcilePreservedElementsGetNoPairAndNewOnesAttach
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_attach_detach_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto path = MakeAttachTestUxml("attach_reconcile.uxml",
                                    "<UIElement id=\"root\">\n"
@@ -789,8 +791,9 @@ TEST(AttachDetachEventTests, ReconcileAnnouncesTheElementItReplaces)
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_attach_detach_replace_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto path = MakeAttachTestUxml("attach_reconcile_replace.uxml",
                                    "<UIElement id=\"root\">\n"
@@ -1407,8 +1410,9 @@ TEST(AttachDetachEventTests, LoadingASecondLayoutAnnouncesTheTreeItDestroys)
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_r4_loadlayout_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto pathA = MakeAttachTestUxml("ui_r4_loadlayout_a.uxml",
                           "<UIElement id=\"root\">\n  <UIElement id=\"first\"/>\n</UIElement>\n");
@@ -1472,8 +1476,9 @@ TEST(AttachDetachEventTests, ReconcileTypeChangeAnnouncesTheElementItReplaces)
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_r4_typechange_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto path = MakeAttachTestUxml("ui_r4_typechange_tc.uxml",
                          "<UIElement id=\"root\">\n  <UIElement id=\"slot\"/>\n</UIElement>\n");

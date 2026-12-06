@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -111,6 +112,16 @@ TEST(ScriptingAbi, GameUiExportsAreSafeWithNoHost)
 	EXPECT_EQ(instanceId, 0ull) << "outInstanceId must be zeroed even on the reject path";
 	instanceId = 5;
 	EXPECT_EQ(GE_GameUI_FindElement(0, "", &instanceId), GE_Result_InvalidArg);
+	EXPECT_EQ(instanceId, 0ull);
+	// The point query: with no host nothing takes the point; a point that is not a number
+	// is a caller error.
+	instanceId = 5;
+	EXPECT_EQ(GE_GameUI_FindPointerTargetAt(10.0f, 10.0f, &instanceId), GE_Result_NotFound);
+	EXPECT_EQ(instanceId, 0ull);
+	EXPECT_EQ(GE_GameUI_FindPointerTargetAt(10.0f, 10.0f, nullptr), GE_Result_InvalidArg);
+	instanceId = 5;
+	EXPECT_EQ(GE_GameUI_FindPointerTargetAt(std::numeric_limits<float>::quiet_NaN(), 10.0f, &instanceId),
+	          GE_Result_InvalidArg);
 	EXPECT_EQ(instanceId, 0ull);
 
 	// Element layer: a null callback is rejected up front (before any host lookup) and the

@@ -5,13 +5,19 @@
 
 #include "Editor/Settings/SettingsStore.h"
 
+#include "EngineLogCapture.h"
+#include "Logger/Logger.h"
+#include "ScopedReadOnlyFile.h"
 #include "TestTempDir.h"
-
-#include <gtest/gtest.h>
+#include "Types/PathUtils.h"
 
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
 
 namespace fs = std::filesystem;
 using GameEngine::Editor::SettingsStore;
@@ -47,6 +53,15 @@ class SettingsStoreTests : public ::testing::Test
         std::ifstream in(m_File, std::ios::binary);
         EXPECT_TRUE(in.is_open());
         return nlohmann::json::parse(in);
+    }
+
+    std::string ReadFileRaw() const
+    {
+        std::ifstream in(m_File, std::ios::binary);
+        EXPECT_TRUE(in.is_open());
+        std::ostringstream buffer;
+        buffer << in.rdbuf();
+        return buffer.str();
     }
 
     static constexpr const char* kFullPrefs = R"({
@@ -184,5 +199,61 @@ TEST_F(SettingsStoreTests, SaveRefusesWhenExistingFileUnreadable)
     EXPECT_EQ(onDisk.value("lastProjectPath", ""), "/projects/old");
 }
 #endif
+
+#if !defined(__EMSCRIPTEN__)
+// A read-only settings file must be kept on every platform, matching FileSystem::PublishFile.
+TEST_F(SettingsStoreTests, SaveRefusesAndPreservesReadOnlyFile)
+{
+    WriteFile(kFullPrefs);
+
+    SettingsStore store(m_File);
+    ASSERT_TRUE(store.Load());
+    store.SetString("lastProjectPath", "/projects/new");
+
+    std::vector<std::string> warnings;
+    std::string saveError;
+    {
+        const GameEngine::TestUtils::ScopedReadOnlyFile readOnlyGuard(m_File);
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        EXPECT_FALSE(store.Save(&saveError));
+        Logger::Log::Flush();
+    }
+
+    EXPECT_FALSE(saveError.empty());
+    EXPECT_EQ(ReadFileRaw(), kFullPrefs);
+    for (const auto& entry : fs::directory_iterator(m_Dir))
+        EXPECT_NE(entry.path().extension(), ".tmp") << "Leftover temporary file: " << entry.path();
+    const std::string expectedPath = GameEngine::PathToUtf8(m_File);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, expectedPath), 1u)
+        << "Expected one read-only warning naming the file";
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, "Make it writable"), 1u)
+        << "Expected one read-only warning stating how to fix it";
+}
+#endif
+
+// A save sweeps orphaned temporary siblings left behind by a stopped writer for this settings file,
+// without removing temporary files belonging to other files in the same folder.
+TEST_F(SettingsStoreTests, SaveRemovesOrphanedTemporaryFileFromStoppedProcess)
+{
+    WriteFile(kFullPrefs);
+
+    // 2147483600 is not a running process id (same sentinel as FileSystemTests).
+    const fs::path orphan = m_Dir / "Preferences.json.2147483600-77-0.tmp";
+    const fs::path otherTargetOrphan = m_Dir / "OtherSettings.json.2147483600-77-0.tmp";
+    {
+        std::ofstream(orphan, std::ios::binary) << "interrupted";
+        std::ofstream(otherTargetOrphan, std::ios::binary) << "other";
+    }
+    ASSERT_TRUE(fs::exists(orphan));
+    ASSERT_TRUE(fs::exists(otherTargetOrphan));
+
+    SettingsStore store(m_File);
+    ASSERT_TRUE(store.Load());
+    store.SetString("lastProjectPath", "/projects/new");
+    ASSERT_TRUE(store.Save());
+
+    EXPECT_FALSE(fs::exists(orphan)) << "Expected Save to sweep orphaned temporary file for this settings file";
+    EXPECT_TRUE(fs::exists(otherTargetOrphan)) << "Save must not remove temporary files belonging to another file";
+}
 
 } // namespace

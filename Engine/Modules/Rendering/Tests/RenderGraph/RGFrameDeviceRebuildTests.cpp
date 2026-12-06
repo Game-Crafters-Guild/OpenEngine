@@ -58,6 +58,7 @@ std::unique_ptr<IDevice> MakeHeadlessDevice()
     DeviceDesc dd{};
     dd.preferredAPI = GraphicsAPI::Vulkan;
     dd.enableDynamicRendering = true;
+    dd.allowFaultInjectionFromEnvironment = true;
 #if defined(RENDERING_HAS_VULKAN)
     std::unique_ptr<IDevice> dev = std::make_unique<WaitObservingDevice>();
 #else

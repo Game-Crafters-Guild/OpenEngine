@@ -15,6 +15,7 @@ endif()
 add_executable(TypesTests
     ByteBufferTests.cpp
     ColorTests.cpp
+    DeathTestChildTests.cpp
     DisjointSetsTests.cpp
     FalseSharingTests.cpp
     FlatMapTests.cpp
@@ -22,11 +23,17 @@ add_executable(TypesTests
     FormatNumberTests.cpp
     Fnv1aTests.cpp
     FunctionRefTests.cpp
+    GrowOnlyVectorTests.cpp
+    HandleTests.cpp
+    HierarchicalBitSetTests.cpp
     InlineVectorTests.cpp
+    LittleEndianReaderTests.cpp
+    LittleEndianWriterTests.cpp
     NearestNameTests.cpp
     ParseIntegerTests.cpp
     ParseStrictDecimalTests.cpp
     PathUtilsTests.cpp
+    StampedIdSetTests.cpp
     StringUtilsTests.cpp
 )
 

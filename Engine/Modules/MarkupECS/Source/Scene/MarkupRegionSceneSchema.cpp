@@ -101,8 +101,7 @@ class MarkupRegionSceneSchema final : public ISceneComponentSchema
                        std::string_view property, std::string_view value, std::string* outError) const override
     {
         MarkupRegion region{};
-        if (const auto* existing = world.GetComponent<MarkupRegion>(entity))
-            region = *existing;
+        CopyStoredComponent(region, world.GetComponent<MarkupRegion>(entity));
 
         if (property == "extrudeheight")
         {

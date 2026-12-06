@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ECS/ECS.h"
+#include "Types/Fnv1a.h"
 #include "Types/Types.h"
 
 #include <string_view>
@@ -64,8 +65,8 @@ inline constexpr std::string_view kComponentDisabledNameSuffix = ">";
 
 constexpr ComponentTypeId ComponentDisabledTypeId(std::string_view componentName)
 {
-    return Hash64(kComponentDisabledNameSuffix,
-                  Hash64(componentName, Hash64(kComponentDisabledNamePrefix)));
+    return Hashing::Fnv1a64(kComponentDisabledNameSuffix,
+                            Hashing::Fnv1a64(componentName, Hashing::Fnv1a64(kComponentDisabledNamePrefix)));
 }
 
 } // namespace ECS

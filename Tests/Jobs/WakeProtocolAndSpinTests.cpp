@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <random>
 #include <span>
 #include <string>
@@ -29,9 +30,6 @@
 #include "HeldWorkers.h"
 #include "LatencyBudget.h"
 #include "TestPlatform.h"
-#if !GE_TEST_HAS_WIN_TIMERS
-#include <sys/resource.h>
-#endif
 
 namespace GameEngine::Tests {
 
@@ -123,10 +121,14 @@ double MeasureForkUs(JobSystem::WorkStealingThreadPool& pool,
 constexpr uint32_t kRaisedBackstopUs = 60'000'000;
 constexpr std::chrono::milliseconds kWatchdog{2000};
 
-// The pool's wake state, for a watchdog message.
-std::string WakeState(const JobSystem::WorkStealingThreadPool& pool)
+// The pool's wake state, for a watchdog message. idleRead, when given, receives
+// the idle count the message prints, so a verdict can rest on that one read.
+std::string WakeState(const JobSystem::WorkStealingThreadPool& pool, uint32_t* idleRead = nullptr)
 {
-    std::string state = "idle bits " + std::to_string(pool.GetIdleCountForTests()) + ", spinning " +
+    const uint32_t idle = pool.GetIdleCountForTests();
+    if (idleRead)
+        *idleRead = idle;
+    std::string state = "idle bits " + std::to_string(idle) + ", spinning " +
                         std::to_string(pool.GetSpinningCountForTests()) + ", published " +
                         std::to_string(pool.GetPublishedJobCount());
 #if GE_DEBUG_INSTRUMENTATION
@@ -139,18 +141,80 @@ std::string WakeState(const JobSystem::WorkStealingThreadPool& pool)
 }
 
 // Polls the fork in flight (start time, 0 between forks). A fork older than
-// the watchdog is a stalled fork: the pool's wake state is kept for the failure.
+// the watchdog is a stalled fork: the pool's wake state is kept for the failure,
+// and stuckIdle gets the idle count that state prints.
 void WatchForks(const JobSystem::WorkStealingThreadPool& pool, const std::atomic<int64_t>& forkStartNs,
-                const std::atomic<bool>& stop, std::string& stuckState)
+                const std::atomic<bool>& stop, std::string& stuckState, uint32_t& stuckIdle)
 {
     constexpr int64_t kWatchdogNs = std::chrono::duration_cast<std::chrono::nanoseconds>(kWatchdog).count();
     while (!stop.load() && stuckState.empty())
     {
         const int64_t startNs = forkStartNs.load();
         if (startNs != 0 && SteadyNowNs() - startNs > kWatchdogNs)
-            stuckState = "a fork in flight for over " + std::to_string(kWatchdog.count()) + " ms; " + WakeState(pool);
+            stuckState = "a fork in flight for over " + std::to_string(kWatchdog.count()) + " ms; " +
+                         WakeState(pool, &stuckIdle);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+}
+
+// The lost-wakeup stress state, shared by the test and its forking thread. A
+// fork whose join never returns keeps the pool and this state alive on that thread.
+struct LostWakeupStressRun
+{
+    struct Outlier
+    {
+        double TotalUs;
+        double SubmitToRanUs;
+    };
+
+    explicit LostWakeupStressRun(uint32_t workers) : Pool(workers) {}
+
+    JobSystem::WorkStealingThreadPool Pool;
+    std::atomic<SteadyClock::time_point::rep> TaskRanAt{0};
+    std::function<void()> Tasks[2];
+    std::vector<Outlier> Outliers; // every sample >900µs, for scheduler-noise triage
+    int Over100ms = 0;
+    double WorstUs = 0.0;
+    std::atomic<int64_t> ForkStartNs{0};
+#if GE_DEBUG_INSTRUMENTATION
+    std::atomic<uint64_t> ParksAtForkStart{0};
+#endif
+    std::atomic<bool> Finished{false};
+    std::atomic<bool> Abandoned{false};
+};
+
+constexpr int kLostWakeupForks = 100000;
+
+// The forking thread of the lost-wakeup stress. It stops before its next fork
+// once the test gives it up.
+void RunLostWakeupForks(std::shared_ptr<LostWakeupStressRun> run)
+{
+    std::mt19937 rng(0x5EED);
+    std::uniform_int_distribution<int> gapUs(0, 200);
+    for (int i = 0; i < kLostWakeupForks && !run->Abandoned.load(); ++i)
+    {
+        const auto t0 = SteadyClock::now();
+#if GE_DEBUG_INSTRUMENTATION
+        run->ParksAtForkStart.store(JobSystem::WorkStealingThreadPool::GetClaimCallerParksForTests());
+#endif
+        run->ForkStartNs.store(SteadyNowNs());
+        JobSystem::ParallelFor(&run->Pool, 2, [&run](size_t task) { run->Tasks[task](); });
+        run->ForkStartNs.store(0);
+        const double us = ElapsedUs(t0, SteadyClock::now());
+        run->WorstUs = std::max(run->WorstUs, us);
+        if (us > 900.0)
+        {
+            const auto ranAt =
+                SteadyClock::time_point(SteadyClock::duration(run->TaskRanAt.load(std::memory_order_relaxed)));
+            run->Outliers.push_back({us, ElapsedUs(t0, ranAt)});
+            if (us > 100000.0)
+            {
+                ++run->Over100ms;
+            }
+        }
+        BusyWaitUs(gapUs(rng));
+    }
+    run->Finished.store(true);
 }
 
 // Shared body for the lost-wakeup stress: 100k single-offload forks with
@@ -159,72 +223,57 @@ void WatchForks(const JobSystem::WorkStealingThreadPool& pool, const std::atomic
 // the §7 Hazard-A window (producer-skip racing a retiring spinner).
 void RunLostWakeupStress(uint32_t spinWindowUs, uint32_t maxSpinners)
 {
-    JobSystem::WorkStealingThreadPool pool(4);
-    pool.SetSpinConfigForTest(spinWindowUs, maxSpinners);
+    constexpr uint32_t kWorkers = 4;
+    const auto run = std::make_shared<LostWakeupStressRun>(kWorkers);
+    run->Pool.SetSpinConfigForTest(spinWindowUs, maxSpinners);
 
     // The stress backstop takes the 1 ms rescue out of the fork times. The
-    // caller runs a unit that no helper claims, so a lost wake does not stall a fork.
-    pool.SetSleepBackstopForTest(kStressBackstopUs);
+    // caller runs a unit that no helper claims, so a lost worker wake does not stall a fork.
+    run->Pool.SetSleepBackstopForTest(kStressBackstopUs);
     const LatencyBudget budget = ReadLatencyBudget();
-
-    constexpr int kIterations = 100000;
-    std::mt19937 rng(0x5EED);
-    std::uniform_int_distribution<int> gapUs(0, 200);
 
     // The offloaded task records when it actually ran, splitting each outlier
     // into submit->task-ran (pool wake protocol) vs task-ran->caller-woke
     // (caller barrier / scheduler). A lost wakeup shows up as a submit->ran
     // gap quantized at the backstop boundary (~1-2ms at wPeriod=1); scheduler
     // preemption scatters continuously and hits both phases.
-    std::atomic<SteadyClock::time_point::rep> taskRanAt{0};
-    std::function<void()> tasks[2];
-    tasks[0] = [] {};
-    tasks[1] = [&taskRanAt] {
-        taskRanAt.store(SteadyClock::now().time_since_epoch().count(),
-                        std::memory_order_relaxed);
+    run->Tasks[0] = [] {};
+    run->Tasks[1] = [taskRanAt = &run->TaskRanAt] {
+        taskRanAt->store(SteadyClock::now().time_since_epoch().count(), std::memory_order_relaxed);
     };
 
-    struct Outlier
-    {
-        double TotalUs;
-        double SubmitToRanUs;
-    };
-    std::vector<Outlier> outliers; // every sample >900µs, for scheduler-noise triage
-    int over100ms = 0;
-    double worstUs = 0.0;
-    std::atomic<int64_t> forkStartNs{0};
-    std::atomic<bool> stopWatchdog{false};
+    // The forks run on a thread of their own, so a join that never returns fails
+    // the test below instead of hanging the run.
+    std::thread forker(RunLostWakeupForks, run);
+
+    // The test thread watches the forks. On a stalled fork it gives up the
+    // forking thread, which keeps the run, and fails with the pool's wake state.
     std::string stuckState;
-    std::thread watchdog(WatchForks, std::cref(pool), std::cref(forkStartNs), std::cref(stopWatchdog),
-                         std::ref(stuckState));
-    for (int i = 0; i < kIterations; ++i)
+    uint32_t stuckIdle = 0;
+    WatchForks(run->Pool, run->ForkStartNs, run->Finished, stuckState, stuckIdle);
+    if (!stuckState.empty())
     {
-        const auto t0 = SteadyClock::now();
-        forkStartNs.store(SteadyNowNs());
-        JobSystem::ParallelFor(&pool, 2, [&](size_t task) { tasks[task](); });
-        forkStartNs.store(0);
-        const double us = ElapsedUs(t0, SteadyClock::now());
-        worstUs = std::max(worstUs, us);
-        if (us > 900.0)
-        {
-            const auto ranAt = SteadyClock::time_point(
-                SteadyClock::duration(taskRanAt.load(std::memory_order_relaxed)));
-            outliers.push_back({us, ElapsedUs(t0, ranAt)});
-            if (us > 100000.0)
-            {
-                ++over100ms;
-            }
-        }
-        BusyWaitUs(gapUs(rng));
+#if GE_DEBUG_INSTRUMENTATION
+        const uint64_t parks =
+            JobSystem::WorkStealingThreadPool::GetClaimCallerParksForTests() - run->ParksAtForkStart.load();
+        stuckState += ", caller parks in the stalled fork " + std::to_string(parks);
+        // The verdict rests on the idle bits printed above, not on a second read.
+        if (parks == 1 && stuckIdle == kWorkers)
+            stuckState += ": the forking thread parked in its join and the idle bits show every worker idle, so a join "
+                          "wake was lost";
+#endif
+        run->Abandoned.store(true);
+        forker.detach();
+        ADD_FAILURE() << "a stalled fork: " << stuckState;
+        return;
     }
-    stopWatchdog.store(true);
-    watchdog.join();
-    EXPECT_TRUE(stuckState.empty()) << "a stalled fork: " << stuckState;
+    forker.join();
 
+    const double worstUs = run->WorstUs;
     std::printf("[LostWakeupStress spin=%uus maxSpinners=%u] iters=%d worst=%.1fus "
                 "over900us=%zu over100ms=%d\n",
-                spinWindowUs, maxSpinners, kIterations, worstUs, outliers.size(), over100ms);
-    for (const Outlier& o : outliers)
+                spinWindowUs, maxSpinners, kLostWakeupForks, worstUs, run->Outliers.size(), run->Over100ms);
+    for (const LostWakeupStressRun::Outlier& o : run->Outliers)
     {
         std::printf("[LostWakeupStress]   outlier: total=%.1fus submit->task-ran=%.1fus "
                     "task-ran->caller-woke=%.1fus\n",
@@ -736,75 +785,40 @@ TEST(WakeWindowTest, ForcedWindowsNeedDebugInstrumentation)
 }
 #endif
 
-// Pins the F2-amended skip rule (composed with F3 wake propagation): a
-// producer may skip the kernel notify only when armed spinners >= its
-// post-increment queued count. Four producers race a single long-lived
-// spinner; under the naive "any spinner armed -> skip" rule the spinner
-// absorbs all four producers' notifies while covering only one task, and any
-// straggler the F3 dequeue-chain cannot reach waits out the full backstop —
-// which this test raises to 500ms so a strand is unmissable.
-TEST(WakeProtocolTest, MultiProducerSkipNotify)
+// A spinner takes one task, so a batch beyond the one armed spinner wakes a parked worker. The dequeue chain
+// reaches every task that a skipped wake leaves, so a skip strands no task: the test counts the batch's wakes.
+TEST(WakeProtocolTest, ABatchBeyondTheArmedSpinnerWakesAParkedWorker)
 {
-    JobSystem::WorkStealingThreadPool pool(8);
-    pool.SetSpinConfigForTest(20000, 1); // one spinner, armed across whole bursts
-    pool.SetSleepBackstopForTest(kStressBackstopUs); // no rescue: a stranded task waits for a backstop
-    const LatencyBudget budget = ReadLatencyBudget();
+    constexpr uint32_t kWorkers = 4;
+    constexpr uint32_t kRounds = 100;
+    constexpr uint32_t kSpinWindowUs = 60'000'000;
+    constexpr size_t kBatch = WorkStealingThreadPool::kBulkPublishThreshold;
+    std::atomic<uint64_t> ran{0};
+    WorkStealingThreadPool pool(kWorkers);
+    pool.SetSpinConfigForTest(kSpinWindowUs, 1);
+    pool.SetSleepBackstopForTest(kRaisedBackstopUs);
+    // Every worker runs one task after the sets, so it spins or parks on the new values.
+    HeldWorkers(pool).Release();
 
-    constexpr int kThreads = 4;
-    constexpr int kRoundsPerThread = 2000;
-    std::atomic<int> over900{0};
-    std::atomic<int> over100ms{0};
-    std::atomic<double> worstUs{0.0};
-    std::atomic<int> started{0};
-
-    auto submitter = [&](int tid) {
-        std::mt19937 rng(1000 + static_cast<unsigned>(tid));
-        std::uniform_int_distribution<int> gapUs(0, 50);
-        std::function<void()> tasks[2];
-        tasks[0] = [] {};
-        tasks[1] = [] {};
-
-        started.fetch_add(1);
-        while (started.load() < kThreads)
-        {
-            std::this_thread::yield();
-        }
-
-        for (int i = 0; i < kRoundsPerThread; ++i)
-        {
-            const double us = MeasureForkUs(pool, tasks, 2);
-            if (us > 900.0)
-            {
-                over900.fetch_add(1);
-            }
-            if (us > 100000.0)
-            {
-                over100ms.fetch_add(1);
-            }
-            double prev = worstUs.load();
-            while (us > prev && !worstUs.compare_exchange_weak(prev, us))
-            {
-            }
-            BusyWaitUs(gapUs(rng));
-        }
-    };
-
-    std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-    for (int t = 0; t < kThreads; ++t)
+    uint64_t batchWakes = 0;
+    for (uint32_t round = 1; round <= kRounds; ++round)
     {
-        threads.emplace_back(submitter, t);
+        ASSERT_TRUE(WaitUntil([&pool] { return pool.GetSpinningCountForTests() == 1 &&
+                                               pool.GetIdleCountForTests() == kWorkers - 1; },
+                              kWatchdog))
+            << "no armed spinner beside parked workers before round " << round << ": " << WakeState(pool);
+        Tick batch[kBatch];
+        for (Tick& tick : batch)
+            tick.Ran = &ran;
+        const uint64_t wakesBefore = pool.GetBatchNotifyCountForTests();
+        pool.EnqueueWorkBatch(batch, kBatch);
+        batchWakes += pool.GetBatchNotifyCountForTests() - wakesBefore;
+        ASSERT_TRUE(WaitUntil([&ran, round] { return ran.load() == round * kBatch; }, kWatchdog))
+            << "a lost wake in round " << round << ": " << WakeState(pool);
     }
-    for (auto& t : threads)
-    {
-        t.join();
-    }
-
-    std::printf("[MultiProducerSkipNotify] rounds=%d worst=%.1fus over900us=%d over100ms=%d\n",
-                kThreads * kRoundsPerThread, worstUs.load(), over900.load(), over100ms.load());
-    EXPECT_LT(worstUs.load(), kLostWakeupLineUs)
-        << "straggler with the rescue disabled: a producer skipped a notify no spinner covered";
-    ExpectWithinBudget(worstUs.load(), kStressLatencyLineUs, budget, "MultiProducerSkipNotify worst round");
+    // A producer that is descheduled until its batch drains skips the wake by rule.
+    EXPECT_GT(batchWakes, kRounds / 2) << "a batch beyond the armed spinner skipped its wake in "
+                                       << kRounds - batchWakes << " of " << kRounds << " rounds";
 }
 
 // F2 pin: the sole spinner claims a task that blocks for one backstop. Its token retires before execution (Y),
@@ -818,9 +832,23 @@ TEST(WakeProtocolTest, BlockingCoverTaskDoesNotAbsorbSecondProducer)
     std::atomic<bool> blockerDone{false};
     std::atomic<bool> secondDone{false};
     JobSystem::WorkStealingThreadPool pool(4);
+    // Each worker may spin once at startup. A startup spinner that still holds a token when the cap below drops to 1
+    // makes the warm worker park without a token, so the setup waits until every worker is parked and none spins.
+    ASSERT_TRUE(WaitUntil([&pool] { return pool.GetIdleCountForTests() == 4 && pool.GetSpinningCountForTests() == 0; },
+                          std::chrono::seconds(2)))
+        << "the pool did not settle: idle=" << pool.GetIdleCountForTests()
+        << " spinning=" << pool.GetSpinningCountForTests() << " (expected 4 and 0)";
     // One spinner, effectively-infinite window, no timeout rescue.
     pool.SetSpinConfigForTest(60000000, 1);
     pool.SetSleepBackstopForTest(kStressBackstopUs);
+    // A worker already asleep keeps the backstop it parked with (1 ms by default) and would take the second task
+    // within it, so the setup waits until all 4 have woken on that backstop and parked again on the long one.
+    const uint64_t backstopsAtSet = pool.GetStatistics().BackstopTimeouts;
+    ASSERT_TRUE(WaitUntil(
+        [&pool, backstopsAtSet]
+        { return pool.GetStatistics().BackstopTimeouts >= backstopsAtSet + 4 && pool.GetIdleCountForTests() == 4; },
+        std::chrono::seconds(2)))
+        << "the workers did not park again on the long backstop: idle=" << pool.GetIdleCountForTests();
     const LatencyBudget budget = ReadLatencyBudget();
 
     // Warm one worker through an execution so it re-arms the (now long) spin
@@ -851,15 +879,8 @@ TEST(WakeProtocolTest, BlockingCoverTaskDoesNotAbsorbSecondProducer)
         std::this_thread::yield();
     }
     ASSERT_TRUE(blockerStarted.load()) << "spinner never claimed the blocking task";
-    // Retire-before-execute: while the blocker runs, no token may be armed
-    // (the other workers are parked and cannot re-arm without executing).
-    // The premise is Windows-shaped: a parked worker whose sleep BACKSTOP
-    // expires in the claim window observes the transient queued>0, wakes
-    // "with work", finds nothing, and legitimately arms a token via the spin
-    // poll — no execution involved. macOS's wait_for cadence fires that
-    // backstop orders of magnitude more often, so this intermediate check is
-    // Windows-only; the test's actual subject (the second producer is
-    // notified, not absorbed) asserts below on every platform.
+    // Retire-before-execute: no token is armed while the blocker runs. A parked worker whose backstop ends in the
+    // claim window can still arm one through the spin poll without an execution, so this check is not portable.
 #if defined(_WIN32)
     EXPECT_EQ(pool.GetSpinningCountForTests(), 0u);
 #endif
@@ -1153,17 +1174,17 @@ TEST(JobSystemBench, BENCHMARK_WarmStormFork)
 
     // 20µs is the Windows bench-box gate; macOS Release measures ~22µs on
     // the same protocol (REPORT row + catastrophic ceiling there).
-    if (budget.Verdict == LatencyBudgetVerdict::Skip)
-    {
-        GTEST_SKIP() << budget.Describe();
-    }
 #if defined(_WIN32)
-    EXPECT_LT(on.MedianUs, budget.Scale(20.0)) << budget.Describe();
+    ExpectWithinBudget(on.MedianUs, 20.0, budget, "WarmStormFork spin=on median us");
 #else
-    EXPECT_LT(on.MedianUs, budget.Scale(100.0))
-        << "warm-storm median regressed catastrophically; " << budget.Describe();
+    ExpectWithinBudget(on.MedianUs, 100.0, budget, "WarmStormFork spin=on median us (a catastrophic regression)");
 #endif
 }
+
+#if defined(_WIN32)
+// A fork sample over this line reached the backstop band of the Windows 1 ms timer.
+constexpr double kBackstopBandUs = 900.0;
+#endif
 
 // Wide-pool warm-storm fork (slice-4 F4 follow-up): >=16 workers with a
 // fan-out-16 fork, so the offloaded 15 chunks take EnqueueWorkBatch's BULK
@@ -1186,28 +1207,21 @@ TEST(JobSystemBench, BENCHMARK_WarmStormFork16Wide)
     const ForkBenchResult on = RunForkBench(pool, 3000, 16, 20, 50, /*sleepGaps=*/false);
     PrintBenchRow("warm-storm-16w spin=on", on);
 
+    // The gates hold on Windows only: macOS wake tails cross the band with no protocol defect
+    // (LostWakeupStress detects a strand). They are judged before the spin=off run, so the load
+    // over the run is the spin=on run's.
+#if defined(_WIN32)
+    ExpectWithinBudget(on.WorstUs, kBackstopBandUs, budget,
+                       "WarmStormFork16Wide spin=on worst us (a fork hit the backstop band)");
+    // About 3x the observed 44 to 52 us median: a catastrophic regression bound.
+    constexpr double kWarmStorm16MedianCeilingUs = 150.0;
+    ExpectWithinBudget(on.MedianUs, kWarmStorm16MedianCeilingUs, budget,
+                       "WarmStormFork16Wide spin=on median us (a catastrophic regression)");
+#endif
+
     pool.SetSpinConfigForTest(0, 0);
     const ForkBenchResult off = RunForkBench(pool, 3000, 16, 20, 50, /*sleepGaps=*/false);
     PrintBenchRow("warm-storm-16w spin=off", off);
-
-    // Gates are calibrated on the Windows bench box; macOS wake tails under
-    // whole-suite load cross the band without a protocol defect (the strand
-    // detector for these paths is LostWakeupStress). Other platforms keep the
-    // REPORT rows above until per-platform calibration lands.
-#if defined(_WIN32)
-    if (budget.Verdict == LatencyBudgetVerdict::Skip)
-    {
-        GTEST_SKIP() << budget.Describe();
-    }
-    EXPECT_LE(on.WorstUs, budget.Scale(900.0))
-        << "16-wide warm fork hit the backstop band (median=" << on.MedianUs << "us); " << budget.Describe();
-    // Loose median ceiling (slice-5 audit F4): the tight <20us gate lives on
-    // the 8-wide row; this row measures the multi-wake bulk regime (observed
-    // 44-52us). ~3x observed guards against catastrophic regression without
-    // gating on box noise.
-    EXPECT_LT(on.MedianUs, budget.Scale(150.0))
-        << "16-wide warm fork median regressed catastrophically; " << budget.Describe();
-#endif
 }
 
 // True-cold fork: 5ms gaps guarantee every worker timed out of its backstop
@@ -1227,29 +1241,28 @@ TEST(JobSystemBench, BENCHMARK_TrueColdFork)
 #endif
     const ForkBenchResult on = RunForkBench(pool, 2000, 8, 5000, 5000, /*sleepGaps=*/true);
     PrintBenchRow("true-cold spin=on", on);
+    std::printf("[bench] true-cold spec gate p99.9<300us: %s (measured %.1fus)\n",
+                on.P999Us < 300.0 ? "PASS" : "MISS", on.P999Us);
+
+    // The 900 us band comes from the Windows 1 ms timer backstop; macOS cold wakes tail at 2 to 3 ms
+    // with spin on or off, so the band holds on Windows only. It is judged before the spin=off run,
+    // so the load over the run is the spin=on run's.
+#if defined(_WIN32)
+    ExpectWithinBudget(on.P999Us, kBackstopBandUs, budget,
+                       "TrueColdFork spin=on p99.9 us (cold wakes reach the backstop band)");
+    ExpectWithinBudget(on.WorstUs, kBackstopBandUs, budget,
+                       "TrueColdFork spin=on worst us (a cold wake hit the backstop band)");
+#endif
 
     pool.SetSpinConfigForTest(0, 0);
     const ForkBenchResult off = RunForkBench(pool, 2000, 8, 5000, 5000, /*sleepGaps=*/true);
     PrintBenchRow("true-cold spin=off", off);
-
-    std::printf("[bench] true-cold spec gate p99.9<300us: %s (measured %.1fus)\n",
-                on.P999Us < 300.0 ? "PASS" : "MISS", on.P999Us);
-    // The 900µs band derives from the Windows 1ms timer backstop; macOS cold
-    // wakes tail at 2-3ms with spin on OR off (i.e. scheduler latency, not
-    // the wake path). REPORT-only off Windows until per-platform calibration.
-#if defined(_WIN32)
-    if (budget.Verdict == LatencyBudgetVerdict::Skip)
-    {
-        GTEST_SKIP() << budget.Describe();
-    }
-    EXPECT_LT(on.P999Us, budget.Scale(900.0)) << budget.Describe();
-    EXPECT_LE(on.WorstUs, budget.Scale(900.0)) << budget.Describe();
-#endif
 }
 
 namespace {
 
-double MeasureIdleCpuPercent(uint32_t spinWindowUs, uint32_t maxSpinners)
+// Empty when this process's CPU time cannot be read.
+std::optional<double> MeasureIdleCpuPercent(uint32_t spinWindowUs, uint32_t maxSpinners)
 {
     JobSystem::WorkStealingThreadPool pool(4);
     pool.SetSpinConfigForTest(spinWindowUs, maxSpinners);
@@ -1260,41 +1273,17 @@ double MeasureIdleCpuPercent(uint32_t spinWindowUs, uint32_t maxSpinners)
     JobSystem::ParallelFor(&pool, 4, [&](size_t task) { tasks[task](); });
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-#if GE_TEST_HAS_WIN_TIMERS
-    FILETIME creation{}, exitTime{}, kernel0{}, user0{}, kernel1{}, user1{};
-    GetProcessTimes(GetCurrentProcess(), &creation, &exitTime, &kernel0, &user0);
-    const auto w0 = SteadyClock::now();
-    std::this_thread::sleep_for(std::chrono::seconds(10));
-    GetProcessTimes(GetCurrentProcess(), &creation, &exitTime, &kernel1, &user1);
-    const double wallSec = std::chrono::duration<double>(SteadyClock::now() - w0).count();
-
-    auto deltaSec = [](const FILETIME& a, const FILETIME& b) {
-        ULARGE_INTEGER ua;
-        ua.LowPart = a.dwLowDateTime;
-        ua.HighPart = a.dwHighDateTime;
-        ULARGE_INTEGER ub;
-        ub.LowPart = b.dwLowDateTime;
-        ub.HighPart = b.dwHighDateTime;
-        return static_cast<double>(ub.QuadPart - ua.QuadPart) / 1e7;
-    };
-    const double cpuSec = deltaSec(kernel0, kernel1) + deltaSec(user0, user1);
-#else
-    auto processCpuSec = [] {
-        rusage usage{};
-        getrusage(RUSAGE_SELF, &usage);
-        auto toSec = [](const timeval& tv) {
-            return static_cast<double>(tv.tv_sec) + static_cast<double>(tv.tv_usec) / 1e6;
-        };
-        return toSec(usage.ru_utime) + toSec(usage.ru_stime);
-    };
-    const double cpu0 = processCpuSec();
+    const std::optional<double> cpu0 = ReadProcessCpuSeconds();
     const auto w0 = SteadyClock::now();
     std::this_thread::sleep_for(std::chrono::seconds(10));
     const double wallSec = std::chrono::duration<double>(SteadyClock::now() - w0).count();
-    const double cpuSec = processCpuSec() - cpu0;
-#endif
-    const double cores = static_cast<double>(std::max(1u, std::thread::hardware_concurrency()));
-    return 100.0 * cpuSec / (wallSec * cores);
+    const std::optional<double> cpu1 = ReadProcessCpuSeconds();
+    if (!cpu0.has_value() || !cpu1.has_value())
+    {
+        return std::nullopt;
+    }
+    const double cores = static_cast<double>(HardwareThreads());
+    return 100.0 * (*cpu1 - *cpu0) / (wallSec * cores);
 }
 
 } // namespace
@@ -1305,11 +1294,12 @@ double MeasureIdleCpuPercent(uint32_t spinWindowUs, uint32_t maxSpinners)
 // queue must NOT re-arm a spin window.)
 TEST(IdleCpuTest, BENCHMARK_SpinOnVsOffDelta)
 {
-    const double on = MeasureIdleCpuPercent(100, 2);
-    const double off = MeasureIdleCpuPercent(0, 0);
+    const std::optional<double> on = MeasureIdleCpuPercent(100, 2);
+    const std::optional<double> off = MeasureIdleCpuPercent(0, 0);
+    ASSERT_TRUE(on.has_value() && off.has_value()) << "this process's CPU time not read";
     std::printf("[idle-cpu] spin-on=%.4f%% spin-off=%.4f%% delta=%.4f%% (of whole machine)\n",
-                on, off, on - off);
-    EXPECT_LT(std::abs(on - off), 0.5);
+                *on, *off, *on - *off);
+    EXPECT_LT(std::abs(*on - *off), 0.5);
 }
 
 } // namespace GameEngine::Tests

@@ -7,6 +7,10 @@
 #include "Animation/OpStackNode.h"
 #include "Animation/RetargetMap.h"
 #include "AssetCore/Asset.h"
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
+#include "Core/Engine.h"
+#include "Types/PathUtils.h"
 
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
@@ -14,12 +18,12 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextArea.h"
 #include "UI/Controls/Toggle.h"
-#include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 
 #include <algorithm>
-#include <cstdint>
+#include <format>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -32,12 +36,19 @@ using InspectorUI::AddTextBlock;
 namespace
 {
 
-constexpr uint32_t kCanonicalOrderWarnLabel = 0xFFE0C840u; // amber
-constexpr uint32_t kBrokenBannerColor       = 0xFFFF4040u;
-
 std::string FormatGuid(const ::GameEngine::GUID& g)
 {
-    return g.IsNull() ? std::string("<null>") : g.ToString();
+    return g.IsNull() ? std::string("not set") : g.ToString();
+}
+
+// The model's asset name from the registry; nothing when the registry has no record of the model.
+std::optional<std::string> ModelName(const ::GameEngine::GUID& model)
+{
+    AssetMetadata record;
+    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    if (!model.IsNull() && assets && assets->GetRegistry().TryGetAssetMetadata(model, record))
+        return std::string(record.Name);
+    return std::nullopt;
 }
 
 void SaveMap(Animation::RetargetMap& map)
@@ -195,9 +206,7 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
     auto host = std::make_unique<UIElement>();
     host->AddClass("retarget-map-ops");
 
-    // Canonical-order check. Walk the op list and look for a name whose
-    // canonical order is *less* than a previous entry's — that indicates an
-    // out-of-order entry the runtime would log a warning about.
+    // Find a known op that comes before the known op above it in the canonical order.
     bool outOfOrder = false;
     int lastOrder = Animation::OpStackNode::kUnknownOpOrder;
     for (const auto& op : map->OpStack())
@@ -213,15 +222,10 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
         lastOrder = o;
     }
     if (outOfOrder)
-    {
-        auto warn = std::make_unique<Label>();
-        warn->AddClass("retarget-map-op-canonical-warning");
-        warn->SetText("WARNING: ops are out of canonical order "
-                      "(AttachmentPassthrough -> LookAt -> BodyIntersect -> FootLock). "
-                      "The runtime will reorder for evaluation but artifacts may surface.");
-        warn->Style().Set(Style::Color, kCanonicalOrderWarnLabel);
-        host->AddChild(std::move(warn));
-    }
+        InspectorUI::AddNotice(host.get(),
+                               "The ops are not in the expected order: AttachmentPassthrough, LookAt, "
+                               "BodyIntersect, FootLock. To put them in this order, use Up and Down.",
+                               EditorUI::InspectorNotice::Kind::Warning);
 
     if (map->OpStack().empty())
     {
@@ -296,9 +300,12 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
             });
         row->AddChild(std::move(removeBtn));
 
-        // Params editor — read-only TextArea showing the JSON dump for now.
-        // Phase 7c can wire a structured editor; this satisfies "expandable
-        // JSON editor" semantically and round-trips when the user reloads.
+        UIElement* rowElement = row.get();
+        host->AddChild(std::move(row));
+
+        // The op's params as editable JSON text. An op with no params (no "params" key in the file) shows no text.
+        if (ops[i].Params.is_null())
+            continue;
         auto paramsArea = std::make_unique<TextArea>();
         paramsArea->AddClass("retarget-map-op-params");
         paramsArea->SetReadOnly(false);
@@ -324,9 +331,7 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
                     // edit further.
                 }
             });
-        row->AddChild(std::move(paramsArea));
-
-        host->AddChild(std::move(row));
+        rowElement->AddChild(std::move(paramsArea));
     }
 
     // Add Op dropdown (canonical order list).
@@ -384,33 +389,22 @@ void BuildRetargetMapInspector(UIElement* root, Animation::RetargetMap* map)
         return;
 
     root->AddClass("retarget-map-inspector");
-    AddTextBlock(root, map->GetPath().string(), "inspector-asset-path");
+    AddTextBlock(root, PathToUtf8(map->GetPath()), "inspector-asset-path");
     AddTextBlock(root, "Type: RetargetMap", "inspector-asset-type-line");
 
     if (map->IsBroken())
-    {
-        auto banner = std::make_unique<Label>();
-        banner->AddClass("inspector-text");
-        banner->SetText("BROKEN: source or target rig reference is null.");
-        banner->Style().Set(Style::Color, kBrokenBannerColor);
-        root->AddChild(std::move(banner));
-    }
+        InspectorUI::AddNotice(root, "A source or target model is not set, so no character uses this map.",
+                               EditorUI::InspectorNotice::Kind::Error);
+    for (const auto& [role, model] : {std::pair{"source", map->SourceModelRef()}, std::pair{"target", map->TargetModelRef()}})
+        if (!model.IsNull() && !ModelName(model))
+            InspectorUI::AddNotice(root, std::format("The {} model {} is not in the project, so no character uses this map.",
+                                                     role, FormatGuid(model)), EditorUI::InspectorNotice::Kind::Error);
 
-    {
-        std::ostringstream oss;
-        oss << "Source rig: " << FormatGuid(map->SourceRigRef());
-        AddTextBlock(root, oss.str());
-    }
-    {
-        std::ostringstream oss;
-        oss << "Target rig: " << FormatGuid(map->TargetRigRef());
-        AddTextBlock(root, oss.str());
-    }
-    {
-        std::ostringstream oss;
-        oss << "Schema version: " << map->Version();
-        AddTextBlock(root, oss.str());
-    }
+    AddTextBlock(root, std::format("Source model: {}", ModelName(map->SourceModelRef()).value_or(FormatGuid(map->SourceModelRef()))))
+        ->SetTooltip(FormatGuid(map->SourceModelRef()));
+    AddTextBlock(root, std::format("Target model: {}", ModelName(map->TargetModelRef()).value_or(FormatGuid(map->TargetModelRef()))))
+        ->SetTooltip(FormatGuid(map->TargetModelRef()));
+    AddTextBlock(root, std::format("Schema version: {}", map->Version()));
 
     BuildChainEditorSection(root, map);
     BuildOpStackEditorSection(root, map);

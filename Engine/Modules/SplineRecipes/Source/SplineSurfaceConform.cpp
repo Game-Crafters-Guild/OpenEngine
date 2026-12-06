@@ -1,6 +1,7 @@
 #include "SplineRecipes/SplineSurfaceConform.h"
 
 #include "Assets/AssetManager.h"
+#include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/Spline/SplineExtrude.h"
@@ -15,7 +16,8 @@
 #include "Logger/Logger.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
-#include "Mathematics/Ray.h"
+#include "Mathematics/WorldPosition.h"
+#include "Mathematics/WorldRay.h"
 #include "Scene/SceneRaycast.h"
 #include "Scene/SceneTlas.h"
 #include "SplineECS/SplineService.h"
@@ -37,36 +39,25 @@ namespace GameEngine::SplineRecipes
 namespace
 {
 
-// One mesh's term of the scene conform digest: 0 when its bounds miss `runBounds` in XZ or it is
-// runtime-only, else a hash of its entity, model, transform version and bounds.
-uint64 SceneConformLeafHash(ECS::World& world, const Mathematics::AABB& runBounds, const Scene::TlasInstance& leaf)
+// One mesh's term of the scene conform digest: 0 when it is runtime-only, else a hash of its entity,
+// model, transform version and local bounds. The version and the local bounds change when its world
+// box changes.
+uint64 SceneConformLeafHash(ECS::World& world, const Scene::TlasInstance& leaf)
 {
-    const Mathematics::AABB& bounds = leaf.WorldBounds;
-    if (bounds.max.x < runBounds.min.x || bounds.min.x > runBounds.max.x || bounds.max.z < runBounds.min.z ||
-        bounds.min.z > runBounds.max.z || world.HasComponent<Components::RuntimeOnlyEntity>(leaf.Entity))
+    if (world.HasComponent<Components::RuntimeOnlyEntity>(leaf.Entity))
         return 0u;
     const auto* renderer = world.GetComponent<Components::MeshRenderer>(leaf.Entity);
     const auto* transform = world.GetComponent<Components::WorldTransform>(leaf.Entity);
+    const auto* localBounds = world.GetComponent<Components::LocalBounds>(leaf.Entity);
     uint8 model[GUID::kSize] = {};
     if (renderer)
         renderer->modelAssetGuid.ToGuid().WriteBytes(model);
     const uint32 version = transform ? transform->Version : 0u;
-    uint64 hash = Hashing::Fnv1a64(&leaf.Entity.id, sizeof(leaf.Entity.id));
+    const Mathematics::BoundingBox box = localBounds ? localBounds->Box : Mathematics::BoundingBox{};
+    uint64 hash = Hashing::Fnv1a64(&leaf.Entity, sizeof(leaf.Entity));
     hash = Hashing::Fnv1a64(model, sizeof(model), hash);
     hash = Hashing::Fnv1a64(&version, sizeof(version), hash);
-    return Hashing::Fnv1a64(&bounds, sizeof(bounds), hash);
-}
-
-// Conform rays start this far above the sample and probe straight down.
-constexpr float32 kConformRayLift = 100.0f;
-constexpr float32 kConformRayMaxDistance = 1000.0f;
-
-// Order-sensitive 64-bit fold. A change detector needs only "a different input
-// gives a different digest"; the query order that feeds it is stable within a
-// frame, which is all the ordering this relies on.
-void FoldRevision(uint64& digest, uint64 value)
-{
-    digest ^= value + 0x9E3779B97F4A7C15ull + (digest << 6) + (digest >> 2);
+    return Hashing::Fnv1a64(&box, sizeof(box), hash);
 }
 
 // A float's bits, so the fold detects a change: NaN equals itself here and +0 and -0 differ.
@@ -78,22 +69,33 @@ uint64 FloatBits(float32 value)
     return static_cast<uint64>(bits);
 }
 
+// A double's bits, as FloatBits: a move under a 32-bit step still changes them.
+uint64 DoubleBits(float64 value)
+{
+    uint64 bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 // Whether a terrain's footprint, widened by `marginMetres`, meets `run` in XZ. The footprint comes
 // from the transform and the size, so a terrain that is not loaded has one. A planet is centered on
-// the world origin and reaches HeightScale above PlanetRadius.
+// its entity's exact position and reaches HeightScale above PlanetRadius.
 bool TerrainNearRun(const Components::Terrain& terrain, const Components::WorldTransform& worldXf,
                     const Mathematics::AABB& run, float32 marginMetres)
 {
     if (terrain.Domain == Components::TerrainDomain::Spherical)
     {
-        const float32 nearestX = std::clamp(0.0f, run.min.x, run.max.x);
-        const float32 nearestY = std::clamp(0.0f, run.min.y, run.max.y);
-        const float32 nearestZ = std::clamp(0.0f, run.min.z, run.max.z);
-        const float32 reach = terrain.PlanetRadius + std::abs(terrain.HeightScale) + marginMetres;
+        // The run's nearest point to the planet's center, from the center, in double.
+        const Mathematics::WorldPosition center = worldXf.GetPosition();
+        const float64 nearestX = std::clamp(center.X, float64{run.min.x}, float64{run.max.x}) - center.X;
+        const float64 nearestY = std::clamp(center.Y, float64{run.min.y}, float64{run.max.y}) - center.Y;
+        const float64 nearestZ = std::clamp(center.Z, float64{run.min.z}, float64{run.max.z}) - center.Z;
+        const float64 reach = terrain.PlanetRadius + std::abs(terrain.HeightScale) + marginMetres;
         return nearestX * nearestX + nearestY * nearestY + nearestZ * nearestZ <= reach * reach;
     }
     const float32 halfX = terrain.SizeX * 0.5f + marginMetres;
     const float32 halfZ = terrain.SizeZ * 0.5f + marginMetres;
+    // The run is a 32-bit world box (WorldReachOf), so the center is a 32-bit world value too.
     const Mathematics::Vector3 center = worldXf.GetPosition() - Mathematics::WorldPosition{};
     const float32 centerX = center.x;
     const float32 centerZ = center.z;
@@ -109,29 +111,29 @@ enum class PageTerms : uint8
 };
 
 // Folds every input TerrainPicking turns into a world-space hit, besides the samples: the
-// translation, the size, the height scale and the domain, as bit patterns. A terrain without
+// exact translation, the size, the height scale and the domain, as bit patterns. A terrain without
 // modifiers never bakes, so its heightfield version stays the same when it moves.
 void FoldTerrainRevision(uint64& revision, TerrainECS::TerrainService& terrainService, uint64 appliedGroundRevision,
                          PageTerms pageTerms, ECS::EntityHandle entity, const Components::Terrain& terrain,
                          const Components::WorldTransform& worldXf)
 {
-    const Mathematics::Vector3 position = worldXf.GetPosition() - Mathematics::WorldPosition{};
-    FoldRevision(revision, FloatBits(position.x));
-    FoldRevision(revision, FloatBits(position.y));
-    FoldRevision(revision, FloatBits(position.z));
-    FoldRevision(revision, FloatBits(terrain.SizeX));
-    FoldRevision(revision, FloatBits(terrain.SizeZ));
-    FoldRevision(revision, FloatBits(terrain.HeightScale));
-    FoldRevision(revision, static_cast<uint64>(terrain.Domain));
+    const Mathematics::WorldPosition& position = worldXf.Position;
+    revision = Hashing::HashCombine(revision, DoubleBits(position.X));
+    revision = Hashing::HashCombine(revision, DoubleBits(position.Y));
+    revision = Hashing::HashCombine(revision, DoubleBits(position.Z));
+    revision = Hashing::HashCombine(revision, FloatBits(terrain.SizeX));
+    revision = Hashing::HashCombine(revision, FloatBits(terrain.SizeZ));
+    revision = Hashing::HashCombine(revision, FloatBits(terrain.HeightScale));
+    revision = Hashing::HashCombine(revision, static_cast<uint64>(terrain.Domain));
 
     // The identity too: a terrain made again starts its version at 0.
-    FoldRevision(revision, entity.id);
-    FoldRevision(revision, (static_cast<uint64>(terrain.TerrainDataGeneration) << 32) | terrain.TerrainDataHandle);
-    FoldRevision(revision, (static_cast<uint64>(terrain.TiledTerrainGeneration) << 32) | terrain.TiledTerrainHandle);
+    revision = Hashing::HashCombine(revision, entity.Bits());
+    revision = Hashing::HashCombine(revision, (static_cast<uint64>(terrain.TerrainDataGeneration) << 32) | terrain.TerrainDataHandle);
+    revision = Hashing::HashCombine(revision, (static_cast<uint64>(terrain.TiledTerrainGeneration) << 32) | terrain.TiledTerrainHandle);
 
     if (const auto* data = terrainService.GetTerrainData(
             TerrainECS::TerrainHandle{terrain.TerrainDataHandle, terrain.TerrainDataGeneration}))
-        FoldRevision(revision, data->HeightfieldVersion);
+        revision = Hashing::HashCombine(revision, data->HeightfieldVersion);
 
     const auto* tiled = terrainService.GetTiledTerrainData(
         TerrainECS::TiledTerrainHandle{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration});
@@ -139,15 +141,15 @@ void FoldTerrainRevision(uint64& revision, TerrainECS::TerrainService& terrainSe
         return;
     // A conform ray reads the height pages and the overlay, never the tiles. The applied ground
     // revision covers an edit that changes the composed ground.
-    FoldRevision(revision, appliedGroundRevision);
+    revision = Hashing::HashCombine(revision, appliedGroundRevision);
     const TerrainECS::SurfaceHeightQuery pages = terrainService.SurfaceQuery(terrain, worldXf);
-    FoldRevision(revision, pages.Edits().Source);
+    revision = Hashing::HashCombine(revision, pages.Edits().Source);
     if (pageTerms == PageTerms::SourceOnly)
         return;
-    FoldRevision(revision, pages.Edits().OverlayVersion);
+    revision = Hashing::HashCombine(revision, pages.Edits().OverlayVersion);
     const TerrainECS::SurfaceHeightPageStamp stamp = pages.PageStamp();
-    FoldRevision(revision, stamp.Epoch);
-    FoldRevision(revision, stamp.Change);
+    revision = Hashing::HashCombine(revision, stamp.Epoch);
+    revision = Hashing::HashCombine(revision, stamp.Change);
 }
 
 uint64 FoldGroundRevision(ECS::World& world, const TerrainECS::TerrainModifierSystem* modifierSystem,
@@ -160,7 +162,7 @@ uint64 FoldGroundRevision(ECS::World& world, const TerrainECS::TerrainModifierSy
     const uint64 appliedGroundRevision = modifierSystem ? modifierSystem->GetAppliedGroundRevisionIn(reach) : 0u;
 
     uint64 revision = 0u;
-    FoldRevision(revision, terrainService->PlanetLayerVersion());
+    revision = Hashing::HashCombine(revision, terrainService->PlanetLayerVersion());
 
     // The same query TerrainPicking marches, so the digest covers the terrains a conform ray in
     // the reach can hit: a terrain the pick ignores, or one away from the reach, must not be able
@@ -198,7 +200,7 @@ void AddPendingConformTarget(ECS::World& world, const AssetManager& assets, ECS:
     if (model.IsNull() || Engine::Renderer::PrimitiveGenerator::IsPrimitive(model) || assets.IsAssetLoaded(model) ||
         world.HasComponent<Components::RuntimeOnlyEntity>(entity))
         return;
-    targets.push_back({transform.GetPosition() - Mathematics::WorldPosition{}, model, assets.IsLoadSuppressed(model)});
+    targets.push_back({transform.GetPosition(), model, assets.IsLoadSuppressed(model)});
 }
 
 } // namespace
@@ -231,16 +233,17 @@ void ConformMissTally::Record(bool hit, bool bvhPending, const Mathematics::Vect
     ++Misses;
 }
 
-bool ConformRayDown(ECS::World& world, const Mathematics::Vector3& sample,
+bool ConformRayDown(ECS::World& world, const Mathematics::WorldPosition& anchor, const Mathematics::Vector3& sample,
                     std::span<const ECS::EntityHandle> ignore,
                     Mathematics::Vector3& outHit,
                     Mathematics::Vector3* outNormal,
                     ConformMissTally* tally,
                     Components::SplineConformTarget target)
 {
-    Mathematics::Ray3D ray;
-    ray.origin = Mathematics::Vector3(sample.x, sample.y + kConformRayLift, sample.z);
-    ray.direction = Mathematics::Vector3(0.0f, -1.0f, 0.0f);
+    // The sample adds to the anchor in double, and so does the lift: with the anchor 0 the ray starts at the
+    // widened sample, as it does for a 32-bit world point.
+    const Mathematics::WorldRay rayDown{anchor + sample + Mathematics::Vector3(0.0f, kConformRayLift, 0.0f),
+                                        Mathematics::Vector3(0.0f, -1.0f, 0.0f)};
 
     Scene::PickOptions options;
     options.MaxDistance = kConformRayMaxDistance;
@@ -253,7 +256,7 @@ bool ConformRayDown(ECS::World& world, const Mathematics::Vector3& sample,
         options.IncludeMeshes = false;
         options.IncludePrimitives = false;
     }
-    const Scene::PickResult result = Scene::RaycastScene(ray, world, options);
+    const Scene::PickResult result = Scene::RaycastScene(rayDown, world, options);
     if (tally)
     {
         tally->Record(result.Hit, result.MeshBvhPending, sample);
@@ -262,13 +265,14 @@ bool ConformRayDown(ECS::World& world, const Mathematics::Vector3& sample,
     }
     if (!result.Hit)
         return false;
-    outHit = result.Best.Point;
+    // The conformed point is in the build frame: the subtraction rounds the hit once.
+    outHit = result.Best.Point - anchor;
     if (outNormal)
         *outNormal = result.Best.WorldNormal;
     return true;
 }
 
-void ReportConformMisses(const ConformMissTally& tally, uint32 entityId,
+void ReportConformMisses(const ConformMissTally& tally, ECS::EntityHandle entity,
                          uint32& lastReportedMisses)
 {
     if (tally.Misses == lastReportedMisses)
@@ -283,12 +287,12 @@ void ReportConformMisses(const ConformMissTally& tally, uint32 entityId,
         "({:.2f}, {:.2f}, {:.2f}). Each ray starts {:.0f} m above its sample and probes {:.0f} m "
         "down: check the spline lies inside the terrain footprint and that the ground under it "
         "is within that reach.",
-        entityId, tally.Misses, tally.Probes,
+        entity.ToString(), tally.Misses, tally.Probes,
         tally.FirstMiss.x, tally.FirstMiss.y, tally.FirstMiss.z,
         kConformRayLift, kConformRayMaxDistance);
 }
 
-bool HoldForPendingBvh(const ConformMissTally& tally, uint32 entityId, ConformHold& hold)
+bool HoldForPendingBvh(const ConformMissTally& tally, ECS::EntityHandle entity, ConformHold& hold)
 {
     hold.Held = tally.PendingBvh > 0u;
     if (!hold.Held)
@@ -302,7 +306,7 @@ bool HoldForPendingBvh(const ConformMissTally& tally, uint32 entityId, ConformHo
         Logger::Log::Info(
             "SplineConform: entity {} held: waiting for the picking data of a mesh under {} of {} "
             "samples. The rebuild keeps the previous pieces and lands when the data is ready.",
-            entityId, tally.PendingBvh, tally.Probes);
+            entity.ToString(), tally.PendingBvh, tally.Probes);
     }
     return true;
 }
@@ -374,8 +378,8 @@ ConformSurfaceReadiness ConformSurfaceState(ECS::World& world, const Mathematics
                             : ConformSurfaceReadiness::Ready;
 }
 
-Mathematics::AABB RunWorldBounds(const SplineECS::SplineService& splineService, uint32 dataIndex,
-                                 uint32 dataGeneration, const Mathematics::Matrix4x4& worldMatrix)
+Mathematics::AABB RunFrameBounds(const SplineECS::SplineService& splineService, uint32 dataIndex,
+                                 uint32 dataGeneration, const Mathematics::Matrix4x4& frameMatrix)
 {
     Mathematics::AABB bounds = Mathematics::AABB::Empty();
     const Spline::SplineData* data =
@@ -383,19 +387,27 @@ Mathematics::AABB RunWorldBounds(const SplineECS::SplineService& splineService, 
     if (!data)
         return bounds;
     for (const Mathematics::AABB& segment : data->SegmentBounds)
-        bounds.Expand(Mathematics::BoundingBox::FromMinMax(segment.min, segment.max).TransformToAABB(worldMatrix.Data()));
+        bounds.Expand(Mathematics::BoundingBox::FromMinMax(segment.min, segment.max).TransformToAABB(frameMatrix.Data()));
     return bounds;
 }
 
-bool RefreshSceneConformDigest(ECS::World& world, Scene::SceneTlas& tlas, const Mathematics::AABB& runBounds,
-                               SceneConformDigest& digest)
+Mathematics::AABB WorldReachOf(const Mathematics::WorldPosition& anchor, const Mathematics::AABB& frameBox)
+{
+    if (frameBox.IsEmpty())
+        return frameBox;
+    return {(anchor + frameBox.min) - Mathematics::WorldPosition{}, (anchor + frameBox.max) - Mathematics::WorldPosition{}};
+}
+
+bool RefreshSceneConformDigest(ECS::World& world, Scene::SceneTlas& tlas, const Mathematics::WorldPosition& anchor,
+                               const Mathematics::AABB& runBounds, SceneConformDigest& digest)
 {
     if (tlas.CheckRequest(world) != Scene::SceneTlas::Readiness::Ready)
         return false;
     const uint64 tlasVersion = tlas.Version();
-    if (tlasVersion == digest.TlasVersion && runBounds == digest.RunBounds)
+    if (tlasVersion == digest.TlasVersion && anchor == digest.Anchor && runBounds == digest.RunBounds)
         return false;
     digest.TlasVersion = tlasVersion;
+    digest.Anchor = anchor;
     digest.RunBounds = runBounds;
     digest.Value = 0u;
     if (runBounds.IsEmpty())
@@ -409,10 +421,11 @@ bool RefreshSceneConformDigest(ECS::World& world, Scene::SceneTlas& tlas, const 
         {{0.0f, 0.0f, 1.0f}, -runBounds.min.z}, {{0.0f, 0.0f, -1.0f}, runBounds.max.z},
         {{0.0f, 1.0f, 0.0f}, -bottom},          {{0.0f, -1.0f, 0.0f}, top},
     };
-    // A sum of per-mesh hashes, so the traversal order does not change it.
+    // A sum of per-mesh hashes, so the traversal order does not change it. The run's box, and so the
+    // column, is in the build frame: its planes are relative to the anchor.
     uint64& value = digest.Value;
-    tlas.TraverseFrustum(column, {}, [&world, &runBounds, &value](const Scene::TlasInstance& leaf) {
-        value += SceneConformLeafHash(world, runBounds, leaf);
+    tlas.TraverseFrustum(anchor, column, {}, [&world, &value](const Scene::TlasInstance& leaf) {
+        value += SceneConformLeafHash(world, leaf);
     });
     return true;
 }
@@ -432,20 +445,26 @@ std::vector<PendingConformTarget> CollectPendingConformTargets(ECS::World& world
 namespace
 {
 
-bool InsideXZ(const Mathematics::Vector3& point, const Mathematics::AABB& bounds)
+// Whether `point` lies in `bounds` in XZ, with `bounds` in the build frame of `anchor`.
+bool InsideXZ(const Mathematics::WorldPosition& point, const Mathematics::WorldPosition& anchor,
+              const Mathematics::AABB& bounds)
 {
-    return point.x >= bounds.min.x && point.x <= bounds.max.x && point.z >= bounds.min.z && point.z <= bounds.max.z;
+    const Mathematics::Vector3 offset = point - anchor;
+    return offset.x >= bounds.min.x && offset.x <= bounds.max.x && offset.z >= bounds.min.z &&
+           offset.z <= bounds.max.z;
 }
 
 } // namespace
 
 std::vector<bool> HoldChunksForPendingModels(std::span<const SplineLayout::CenterSample> center,
                                              std::span<const std::pair<uint32, uint32>> chunkRanges,
-                                             std::span<const PendingConformTarget> targets, uint32 entityId,
+                                             std::span<const PendingConformTarget> targets,
+                                             const Mathematics::WorldPosition& anchor, ECS::EntityHandle entity,
                                              ChunkModelHold& hold)
 {
     std::vector<bool> waits(chunkRanges.size(), false);
     hold.Landed.resize(chunkRanges.size(), false);
+    hold.Anchor = anchor;
     hold.Bounds.clear();
     hold.WaitingModels = 0;
     const bool budgetSpent = hold.HeldSeconds >= kConformHoldBudgetSeconds;
@@ -462,7 +481,7 @@ std::vector<bool> HoldChunksForPendingModels(std::span<const SplineLayout::Cente
         bounds.Inflate(Mathematics::Vector3(kConformHoldMarginMetres, 0.0f, kConformHoldMarginMetres));
         for (const PendingConformTarget& target : targets)
         {
-            if (!InsideXZ(target.Position, bounds))
+            if (!InsideXZ(target.Position, anchor, bounds))
                 continue;
             if (target.LoadFailed || budgetSpent)
             {
@@ -498,7 +517,7 @@ std::vector<bool> HoldChunksForPendingModels(std::span<const SplineLayout::Cente
     {
         hold.FailedReason = std::format("A model near it did not {} ({}). It built without the model.",
                                         missedOnFailure ? "load" : "load in time", missedModel.ToString());
-        Logger::Log::Warning("Spline recipe: entity {}: {}", entityId, hold.FailedReason);
+        Logger::Log::Warning("Spline recipe: entity {}: {}", entity.ToString(), hold.FailedReason);
     }
     return waits;
 }
@@ -512,7 +531,7 @@ bool ChunkModelHoldReleases(const ChunkModelHold& hold, std::span<const PendingC
         bool waits = false;
         for (const PendingConformTarget& target : targets)
         {
-            if (!InsideXZ(target.Position, bounds))
+            if (!InsideXZ(target.Position, hold.Anchor, bounds))
                 continue;
             if (target.LoadFailed)
                 return true;
@@ -525,7 +544,7 @@ bool ChunkModelHoldReleases(const ChunkModelHold& hold, std::span<const PendingC
 }
 
 bool DeferFirstBuild(ConformSurfaceReadiness readiness, bool readsSurface, bool appliedOnce,
-                     bool surfaceSettled, float32 deltaSeconds, uint32 entityId,
+                     bool surfaceSettled, float32 deltaSeconds, ECS::EntityHandle entity,
                      float32& deferredSeconds, bool& warned)
 {
     // Nothing to wait for: already built once, reads no ground, or the scene
@@ -557,12 +576,12 @@ bool DeferFirstBuild(ConformSurfaceReadiness readiness, bool readsSurface, bool 
             "is placing against whatever lies under it now. Pieces there may stand on props, or "
             "hold their authored altitude where nothing does. Check that the terrain entity's "
             "asset reference resolves and that its tiles have finished streaming.",
-            entityId, deferredSeconds);
+            entity.ToString(), deferredSeconds);
     }
     return false;
 }
 
-void ReportTiltClamp(const SplineLayout::TiltClampReport& report, uint32 entityId, float32 maxTiltDegrees,
+void ReportTiltClamp(const SplineLayout::TiltClampReport& report, ECS::EntityHandle entity, float32 maxTiltDegrees,
                      uint32& lastReportedClamps)
 {
     if (report.ClampedStations == lastReportedClamps)
@@ -577,11 +596,11 @@ void ReportTiltClamp(const SplineLayout::TiltClampReport& report, uint32 entityI
         "pieces still conform in height but hold the ceiling, so they cut into the face instead "
         "of lying on it. Raise Max Tilt to follow the ground further, or route the spline around "
         "the steep section.",
-        entityId, report.ClampedStations, maxTiltDegrees, report.SteepestDegrees,
+        entity.ToString(), report.ClampedStations, maxTiltDegrees, report.SteepestDegrees,
         report.SteepestAt.x, report.SteepestAt.y, report.SteepestAt.z);
 }
 
-void ReportSpanRollBorrowed(uint32 borrowedSpans, uint32 entityId, uint32& lastReportedBorrows)
+void ReportSpanRollBorrowed(uint32 borrowedSpans, ECS::EntityHandle entity, uint32& lastReportedBorrows)
 {
     if (borrowedSpans == lastReportedBorrows)
         return;
@@ -594,7 +613,7 @@ void ReportSpanRollBorrowed(uint32 borrowedSpans, uint32 entityId, uint32& lastR
         "another — ground that steep leaves a span no roll of its own, so those spans hold their "
         "opening post's frame and stop reaching both posts. Add an authored point at the top and "
         "the bottom of the face, or route the run across it rather than straight up it.",
-        entityId, borrowedSpans);
+        entity.ToString(), borrowedSpans);
 }
 
 } // namespace GameEngine::SplineRecipes

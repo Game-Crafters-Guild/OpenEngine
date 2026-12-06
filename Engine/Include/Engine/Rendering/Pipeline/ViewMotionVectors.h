@@ -4,14 +4,17 @@
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Types/FlatMap.h"
 
+#include <array>
+#include <compare>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine::Rendering
 {
 struct GPUInstance;
+struct MeshGPUEntryBindings;
 }
 
 namespace GameEngine::Engine::Renderer::Pipeline
@@ -36,21 +39,24 @@ class ViewMotionVectors
     using IDevice = Rendering::IDevice;
   public:
     Rendering::RenderGraph::RGTexture Declare(ViewDeclare& d);
-    // How one frame mover's motion-vector draw must be issued.
+    // How one frame mover's motion-vector draw must be issued. The first three
+    // values index the vertex stages.
     enum class MoverMotionPath : uint8_t
     {
-        Rigid,   // no active palette: the instance transform is the whole motion
-        Skinned, // dual-skinned draw, current + previous palettes
-        Skip,    // palette-active but not exactly drawable this frame
+        Rigid,    // no active palette: the instance transform is the whole motion
+        Skinned,  // four influences, skinned with the current and previous palettes
+        Skinned8, // eight influences (SKINNED_8): both joint and weight sets
+        Skip,     // palette-active but not exactly drawable this frame
     };
 
     // `vertexFlags` is the mesh bucket's core vertex layout, `paletteActive`
-    // whether the instance has a live bone palette this frame, `hasSkinStreams`
-    // whether the joint/weight vertex buffers are bound, `skinnedShaderAvailable`
-    // whether the dual-skinned SPIR-V is staged.
+    // whether the instance has a live bone palette this frame, `bindings` the
+    // mesh's bound vertex streams. `skinnedStaged` and `skinned8Staged` tell
+    // whether the four- and eight-influence stages are loaded.
     static MoverMotionPath ClassifyMoverMotionPath(Rendering::VertexAttributeFlags vertexFlags,
-                                                   bool paletteActive, bool hasSkinStreams,
-                                                   bool skinnedShaderAvailable);
+                                                   bool paletteActive,
+                                                   const Rendering::MeshGPUEntryBindings& bindings,
+                                                   bool skinnedStaged, bool skinned8Staged);
 
     // Whether a view's motion vectors include the frame mover `instance`. An instance the
     // view's color passes leave out (shadows-only; in the Scene View, hidden by its eye:
@@ -67,38 +73,35 @@ class ViewMotionVectors
                               uint64_t worldId);
 
   private:
+    // One motion-vector vertex stage (rigid, skinned or skinned8): its SPIR-V,
+    // its reflection and its set-0 layout. Each stage has its own pipelines
+    // and descriptor set.
+    struct MoverStage
+    {
+        std::vector<uint8_t> VertexSpv;
+        std::unique_ptr<ShaderMeta> Meta;
+        DescriptorSetLayoutDesc Set0Layout{};
+        bool WarnedUnstaged = false;
+        bool WarnedBindingMismatch = false;
+    };
+    static constexpr size_t kMoverStageCount = 3;
+
     bool EnsureLoaded(IDevice* device);
-    GraphicsPipelineId GetOrCreateMVPipeline(IDevice* device, uint32_t strideBytes, bool skinned);
-    bool m_WarnedBindingMismatch = false;
-    bool m_WarnedSkinnedBindingMismatch = false;
-    // taa_motion_vectors — one graphics PSO per (core-vertex-stream stride,
-    // skinned) pair. The position-only vertex input differs across mesh
-    // buckets only by binding stride; the skinned variant adds the joint and
-    // weight streams and a second (previous-frame) palette binding, so it is a
-    // different shader and cannot share a PSO with the rigid one.
-    std::vector<uint8_t> m_MVVertexSpv;
+    void LoadSkinnedStage(IDevice* device, MoverMotionPath path);
+    GraphicsPipelineId GetOrCreateMVPipeline(IDevice* device, uint32_t strideBytes,
+                                             MoverMotionPath path);
+    MoverStage& Stage(MoverMotionPath path) { return m_Stages[static_cast<size_t>(path)]; }
     std::vector<uint8_t> m_MVFragmentSpv;
-    std::unique_ptr<ShaderMeta> m_MVMeta;
-    DescriptorSetLayoutDesc m_MVSet0Layout{};
-    std::vector<uint8_t> m_MVSkinnedVertexSpv;
-    std::unique_ptr<ShaderMeta> m_MVSkinnedMeta;
-    DescriptorSetLayoutDesc m_MVSkinnedSet0Layout{};
-    bool m_WarnedSkinnedMVUnstaged = false;
+    std::array<MoverStage, kMoverStageCount> m_Stages{}; // indexed by MoverMotionPath
     struct MVPipelineKey
     {
         uint32_t StrideBytes = 0;
-        bool Skinned = false;
+        MoverMotionPath Path = MoverMotionPath::Rigid;
 
-        bool operator==(const MVPipelineKey&) const = default;
+        auto operator<=>(const MVPipelineKey&) const = default;
     };
-    struct MVPipelineKeyHash
-    {
-        std::size_t operator()(const MVPipelineKey& k) const
-        {
-            return std::hash<uint32_t>{}(k.StrideBytes) ^ (k.Skinned ? 0x9E3779B9u : 0u);
-        }
-    };
-    std::unordered_map<MVPipelineKey, GraphicsPipelineId, MVPipelineKeyHash> m_MVPipelines;
-
+    // One graphics PSO per (core-vertex-stream stride, path) pair. The
+    // position-only vertex input differs across mesh buckets only by stride.
+    FlatMap<MVPipelineKey, GraphicsPipelineId> m_MVPipelines;
 };
 } // namespace GameEngine::Engine::Renderer::Pipeline

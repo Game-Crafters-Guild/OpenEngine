@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Types/Color.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +30,7 @@ enum class CubeLutPreviewSource : uint8_t
 struct CubeLutPreviewProbe
 {
     std::string_view Name;
-    std::array<float, 3> Color;
+    ColorLinear Color;
 };
 
 inline constexpr std::array<CubeLutPreviewProbe, 4> kCubeLutPreviewProbes{{
@@ -51,7 +53,7 @@ std::vector<float> MakeCubeLutPreviewSourceTexels(CubeLutPreviewSource source);
 
 /// A probe's scene-linear value at one of kCubeLutPreviewProbeStops: its color scaled to a
 /// luminance of 0.18 times 2^stop.
-std::array<float, 3> CubeLutPreviewProbeValue(size_t probe, size_t stop);
+ColorLinear CubeLutPreviewProbeValue(size_t probe, size_t stop);
 
 /// The probe source texel at the center of a probe's patch at one stop.
 uint32_t CubeLutPreviewProbePatchCenter(size_t probe, size_t stop);

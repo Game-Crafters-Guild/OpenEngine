@@ -56,6 +56,28 @@ TEST(SpatialGridSystemTests, APositionWrittenInAStepIsFoundInTheNextStep)
     EXPECT_EQ(stepNext.Sphere(newPlace, 1.0, SpatialGridFilter{~0u, mover}, out), 0u);
 }
 
+// A hit on a mover that died since the build names the dead handle, not the entity that reuses its slot.
+TEST(SpatialGridSystemTests, AHitOnAMoverThatDiedSinceTheBuildNamesNoLiveEntity)
+{
+    ECS::World world;
+    SpatialGridBuildSystem build;
+    const ECS::EntityHandle mover = world.Create(Components::SpatialGridMover{}).GetHandle();
+    const Mathematics::WorldPosition place{10.0, 0.0, 10.0};
+    world.GetComponentForWrite<Components::Transform>(mover)->Position = place;
+    build.Update(world, 0.0f);
+
+    world.DestroyEntityImmediate(mover);
+    ECS::EntityHandle reused = world.CreateEntity();
+    for (int attempt = 0; attempt < 4096 && reused.Index != mover.Index; ++attempt)
+        reused = world.CreateEntity();
+    ASSERT_EQ(reused.Index, mover.Index);
+
+    std::array<SpatialGridHit, 4> out{};
+    ASSERT_EQ(SpatialGridView(world).Sphere(place, 1.0, SpatialGridFilter{}, out), 1u);
+    EXPECT_EQ(out[0].Entity, mover);
+    EXPECT_FALSE(world.IsValid(out[0].Entity));
+}
+
 constexpr Mathematics::WorldPosition kStepPlace{90.0, 0.0, 10.0};
 
 // Each simulation step, counts the movers at kStepPlace, then writes the mover's local Transform there.

@@ -402,3 +402,34 @@ TEST(DefaultStylesheet, TheDefaultLosesToAThemeEvenWhenLoadedAfterIt)
     fixture.Settle();
     EXPECT_EQ(knob->GetResolvedStyle().Visual.BackgroundColor, 0xFF00FF00u);
 }
+
+// A checkbox inside a narrow row keeps its square box at full width while its label yields space.
+TEST(DefaultStylesheet, AConstrainedCheckboxKeepsItsBoxSquare)
+{
+    auto root = std::make_unique<UIElement>();
+    root->AddClass("narrow-checkbox-host");
+    auto owned = std::make_unique<Checkbox>();
+    Checkbox* checkbox = owned.get();
+    checkbox->AddClass("narrow-checkbox");
+    checkbox->SetText("Render/MeshDrawDiag/IndirectionBDAZero");
+    root->AddChild(std::move(owned));
+
+    BareManagerFixture fixture;
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << "no Vulkan device";
+
+    const StylesheetHandle hostSheet = ParseSheet(
+        ".narrow-checkbox-host { display: flex; flex-direction: row; width: 72px; }\n"
+        ".narrow-checkbox { display: flex; flex-direction: row; align-items: center; flex: 0 1 auto; min-width: 0; }\n"
+        ".checkbox-label { flex-shrink: 1; min-width: 0; white-space: nowrap; overflow: hidden; }\n");
+    fixture.Document->AddStylesheet(hostSheet);
+    fixture.Settle();
+
+    UIElement* box = FindByClass(checkbox, "checkbox-box");
+    ASSERT_NE(box, nullptr);
+    const std::optional<float> flexShrink = box->GetResolvedStyle().Layout.FlexShrink;
+    EXPECT_TRUE(flexShrink.has_value() && *flexShrink == 0.0f)
+        << "the default checkbox box lacks flex-shrink: 0";
+    EXPECT_NEAR(box->GetLayoutWidth(), 16.0f, 0.5f)
+        << "the checkbox box shrank when the label overflowed the row";
+}

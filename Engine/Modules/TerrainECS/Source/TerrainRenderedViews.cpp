@@ -1,6 +1,8 @@
 #include "TerrainECS/TerrainRenderedViews.h"
 
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ViewRegistry.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "TerrainECS/TerrainRenderFeature.h"
 #include "TerrainECS/TileStreamingManager.h"
@@ -11,45 +13,60 @@
 namespace GameEngine::TerrainECS
 {
 
-TerrainRenderedViews TerrainRenderedViews::Collect(const Engine::Renderer::ViewRegistry& views)
+namespace
 {
+// Whether `view` can draw the terrain of world `worldId`: its purpose draws the terrain, and it draws that world.
+bool ViewCanDrawTerrainOfWorld(const Rendering::ViewDesc& view, uint64 worldId)
+{
+    return TerrainRenderFeature::PurposeDrawsTerrain(view.purpose) && view.DrawsWorldId(worldId);
+}
+} // namespace
+
+void TerrainRenderedViews::Collect(const Engine::Renderer::ViewRegistry& views, uint64 worldId)
+{
+    // Every field starts at its default; the lists keep their storage, so a refill does not allocate.
     TerrainRenderedViews rendered;
+    rendered.CameraEyes = std::move(CameraEyes);
+    rendered.ViewIds = std::move(ViewIds);
+    rendered.PageCameras = std::move(PageCameras);
+    rendered.CameraEyes.clear();
+    rendered.ViewIds.clear();
+    rendered.PageCameras.clear();
     for (const auto& view : views.GetViews())
     {
-        if (!view.RenderedByPipeline())
+        if (!view.RenderedByPipeline() || !ViewCanDrawTerrainOfWorld(view, worldId))
             continue;
         const auto* camData = views.FindCameraData(view.cameraId);
         if (!camData)
             continue;
 
-        rendered.CameraPositions.push_back(ExtractCameraPosition(*camData));
-        rendered.PageFocalScale = std::max(rendered.PageFocalScale, std::abs(camData->proj[1][1]));
+        const float32 focalScale = std::abs(camData->proj[1][1]);
+        const Mathematics::WorldPosition eye = Engine::Renderer::CameraEye(*camData);
+        rendered.CameraEyes.push_back(eye);
+        rendered.ViewIds.push_back(focalScale > 0.0f ? view.id : Rendering::ViewId{0});
+        rendered.PageFocalScale = std::max(rendered.PageFocalScale, focalScale);
         // LH view: row 2 is forward; proj[0][0] is 1 / tan(horizontal half field).
         const Mathematics::Vector3 forward{camData->view[0][2], camData->view[1][2], camData->view[2][2]};
-        rendered.PageCameras.push_back(PageRequestCamera{rendered.CameraPositions.back(), forward,
+        const Mathematics::Vector3 roundedEye = eye - Mathematics::WorldPosition{};
+        rendered.PageCameras.push_back(PageRequestCamera{Mathematics::WorldPosition::FromVector3(roundedEye), forward,
                                                          std::atan(1.0f / std::abs(camData->proj[0][0])), true});
-        if (rendered.CameraPositions.size() == 1)
+        if (rendered.CameraEyes.size() == 1)
         {
             rendered.Direction = TilePriorityViewDirectionXZ(camData->view);
-            // ResolveCameraData, not camData: a stored camera without SetCameraEye has no sector
-            // until ResolveCameraData sets it.
-            const auto resolved = views.ResolveCameraData(view.id);
-            const int32* sector = resolved.renderOriginSector;
-            rendered.RenderOriginSector = Mathematics::Vector3Int(sector[0], sector[1], sector[2]);
+            rendered.RenderOriginSector = Engine::Renderer::CameraRenderOriginSector(*camData);
         }
 
-        // Far clip from a perspective projection (LH, ZO): proj[2][2] = zFar / (zFar - zNear) and
-        // proj[3][2] = -(zNear * zFar) / (zFar - zNear), so zFar = -proj[3][2] / (proj[2][2] - 1).
-        const float32 p10 = camData->proj[2][2];
-        const float32 p14 = camData->proj[3][2];
-        if (std::abs(p10 - 1.0f) > 1e-6f)
-        {
-            const float32 farClip = -p14 / (p10 - 1.0f);
-            if (farClip > 0.0f)
-                rendered.MaxFarClip = std::max(rendered.MaxFarClip, farClip);
-        }
+        // The far clip is the culling range the camera's owner set; zero when the owner set none.
+        rendered.MaxFarClip = std::max(rendered.MaxFarClip, views.FindCameraRanges(view.cameraId).CullingRange);
     }
-    return rendered;
+    *this = std::move(rendered);
+}
+
+float32 TerrainRenderedViews::TileStreamingRadius(float32 streamingRadius, float32 tileSize, bool publishesGpuPages) const
+{
+    if (publishesGpuPages)
+        return streamingRadius;
+    return std::max(streamingRadius, MaxFarClip + tileSize);
 }
 
 } // namespace GameEngine::TerrainECS

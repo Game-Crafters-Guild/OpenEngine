@@ -2,7 +2,7 @@
 
 #include "ECS/Entity.h"
 #include "MarkupECS/MarkupRegionDisplayCache.h"
-#include "Mathematics/Vector2.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <optional>
@@ -26,20 +26,17 @@ struct MarkupRegionFrameGround
 };
 
 // The scene's calm water height a region stands on where the ground is below it: the first enabled
-// OceanSurface's (Ocean::ResolveOceanSeaLevel), else a terrain's authored Terrain::SeaLevel, else
-// Components::kNoTerrainSeaLevel (no water). Spline water above sea level (a river, a mountain
-// lake) is not counted: a region over it stands on its bed.
+// OceanSurface's (Ocean::ResolveOceanSeaLevel) while the ocean draws (Ocean::HasOceanWater), else
+// a terrain's authored Terrain::SeaLevel, else Components::kNoTerrainSeaLevel (no water). Spline
+// water above sea level (a river, a mountain lake) is not counted: a region over it stands on its
+// bed.
 float32 ResolveMarkupSeaLevel(ECS::World& world);
 
 MarkupRegionFrameGround ReadMarkupRegionFrameGround(ECS::World& world);
 
-// The display of the region or path `region`, rebuilt in `cache` when its outline, placement, sea
-// level or ground changed: its outline sampled at the spline drape's spacing and a region's lid
-// points, each on the terrain under it (MarkupTerrainHeightAt's ray, the terrain only, so its walls
-// or line stand on the terrain under a house or a tree, not on its roof, and on a hill of any height
-// inside it), each height raised to the sea level. A path (no MarkupRegion) stands no height above
-// its ground. Null for an entity without a mark-up's spline (Markup, a SplineComponent with live
-// data, a WorldTransform). Main thread only.
+// The display of the region or path `region` in the frame of MarkupRegionGroundKey::Anchor, rebuilt
+// in `cache` when its key changed; each point stands on the terrain under it, raised to the sea
+// level. Null for an entity without a mark-up's spline. Main thread only.
 const MarkupECS::MarkupRegionDisplayCache::Entry* ResolveMarkupRegionDisplay(
     ECS::World& world, MarkupECS::MarkupRegionDisplayCache& cache, ECS::EntityHandle region,
     const MarkupRegionFrameGround& frameGround, uint64 frame);
@@ -51,9 +48,9 @@ const MarkupECS::MarkupRegionDisplayCache::Entry* ResolveMarkupDisplayNow(ECS::W
                                                                          const MarkupEditorBridge& bridge,
                                                                          ECS::EntityHandle entity);
 
-// The terrain's height under the world point (x, z), the terrain only, from any altitude (the ray
-// starts above any terrain); none off the terrain. Where a new region's label point stands, and
-// the ground a region's display stands on.
-std::optional<float32> MarkupTerrainHeightAt(ECS::World& world, const Mathematics::Vector2& xz);
+// The terrain's height under the world column (x, z) of `column`, its y ignored, the terrain only,
+// from any altitude (the ray starts above any terrain); none off the terrain. Where a new region's
+// label point and a new path's points stand.
+std::optional<float32> MarkupTerrainHeightAt(ECS::World& world, const Mathematics::WorldPosition& column);
 
 } // namespace GameEngine::Editor

@@ -6,9 +6,10 @@
 #include "DayCycle/DayCycleAxis.h"
 #include "DayCycle/DayCycleDescriptionField.h"
 #include "DayCycle/DayCycleShippedProfiles.h"
-#include "DayCycle/DayCycleSunNow.h"
 #include "DayCycle/DayCycleTrackRows.h"
+#include "Input/KeyCodes.h"
 #include "UI/Controls/CurveField.h"
+#include "UI/Controls/TextField.h"
 #include "UI/Controls/Toggle.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
@@ -235,7 +236,38 @@ TEST_F(DayCycleEditorTests, TheDescriptionCommitsWhenTheFocusLeaves)
     ASSERT_NE(profile, nullptr) << error;
     EXPECT_EQ(profile->GetData().Description, text);
     EXPECT_TRUE(profile->IsDirty());
-    EXPECT_STREQ(Undo.PeekUndoName(), "Edit the Day Cycle profile's description");
+    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Edit the Day Cycle profile's description");
+}
+
+// Escape in the Name field cancels the rename: the profile keeps its name and the history gains nothing.
+TEST_F(DayCycleEditorTests, EscapeInTheNameFieldKeepsTheName)
+{
+    UI::UiDispatcher dispatcher;
+    UI::UiContextScope scope{&dispatcher, nullptr};
+    DayCycleProfile asset = RegisteredAsset(WriteProjectProfile(kMarshProfile));
+    UIElement root;
+    BuildInspector(root, asset);
+    TextField* nameField = nullptr;
+    for (TextField* field : All<TextField>(root))
+        if (field->GetValue() == "Marsh")
+            nameField = field;
+    ASSERT_NE(nameField, nullptr);
+    const size_t undoCount = Undo.GetUndoCount();
+
+    nameField->OnFocusChanged(true);
+    nameField->OnKey(Input::kKeyCode_End, 0, nullptr);
+    for (const char letter : std::string(" Fen"))
+        nameField->OnChar(static_cast<unsigned int>(letter));
+    nameField->OnKey(Input::kKeyCode_Escape, 0, nullptr);
+    nameField->OnFocusChanged(false);
+    EXPECT_EQ(nameField->GetValue(), "Marsh");
+    dispatcher.Drain();
+
+    std::string error;
+    const std::shared_ptr<DayCycleWorkingCopy> profile = DayCycleWorkingCopy::Open(Assets, asset.GetPath(), error);
+    ASSERT_NE(profile, nullptr) << error;
+    EXPECT_EQ(profile->GetData().Name, "Marsh");
+    EXPECT_EQ(Undo.GetUndoCount(), undoCount);
 }
 
 // The scrub strip runs on the tracks' own axis: the same range and ticks, and a side column beside it

@@ -3,6 +3,7 @@
 
 #include "TerrainECS/Planet/PlanetChart.h"
 
+#include "Mathematics/Vector3F64.h"
 #include "PageStreaming/PageAddress.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 
@@ -27,10 +28,9 @@ constexpr uint32 kLargeFaceSamples = 14720u * PageStreaming::kPageOwnedSamples +
 
 constexpr float64 kChartCapMeters = 2048.0;
 constexpr float64 kChartCapAngle = 10.0 * std::numbers::pi / 180.0;
-// float32 frame vectors: unit length, orthogonality and determinant hold to this.
-constexpr float32 kFrameTolerance = 1.0e-5f;
-// The plane cover is computed through float32 frame vectors: a point lies inside a rectangle when it
-// is no further out than this, in meters.
+// The double frame vectors: unit length, orthogonality and determinant hold to this.
+constexpr float64 kFrameTolerance = 1.0e-12;
+// A point lies inside a chart's plane rectangle when it is no further out than this, in meters.
 constexpr float64 kCoverToleranceMeters = 1.0e-3;
 constexpr uint32 kBoundaryPoints = 33u;
 
@@ -41,7 +41,7 @@ float64 PageAngle(uint32 faceSamples)
 }
 
 // The direction of level-0 sample coordinate (sampleX, sampleZ) of `face`, between samples allowed.
-Mathematics::Vector3 DirectionAt(uint8 face, float64 sampleX, float64 sampleZ, uint32 faceSamples)
+Mathematics::Vector3F64 DirectionAt(uint8 face, float64 sampleX, float64 sampleZ, uint32 faceSamples)
 {
     const float64 last = static_cast<float64>(faceSamples - 1u);
     return PageStreaming::GnomonicFaceDirection(face, PageStreaming::GnomonicFaceCoordinate(2.0 * sampleX / last - 1.0),
@@ -59,11 +59,11 @@ PlanetChart ChartOfPoint(const PlanetChartLayout& layout, float64 radius, const 
 
 // How far direction `direction` projected onto `chart`'s plane lies outside the chart's rectangle, in
 // meters; zero or less inside.
-float64 DistanceOutsidePlane(const PlanetChart& chart, float64 radius, const Mathematics::Vector3& direction)
+float64 DistanceOutsidePlane(const PlanetChart& chart, float64 radius, const Mathematics::Vector3F64& direction)
 {
-    const float64 toPlane = radius / Mathematics::Vector3::Dot(direction, chart.Up);
-    const float64 x = toPlane * Mathematics::Vector3::Dot(direction, chart.TangentX);
-    const float64 z = toPlane * Mathematics::Vector3::Dot(direction, chart.TangentZ);
+    const float64 toPlane = radius / Mathematics::Vector3F64::Dot(direction, chart.Up);
+    const float64 x = toPlane * Mathematics::Vector3F64::Dot(direction, chart.TangentX);
+    const float64 z = toPlane * Mathematics::Vector3F64::Dot(direction, chart.TangentZ);
     return std::max({chart.PlaneMinX - x, x - (chart.PlaneMinX + chart.PlaneSizeX), chart.PlaneMinZ - z,
                      z - (chart.PlaneMinZ + chart.PlaneSizeZ)});
 }
@@ -123,22 +123,22 @@ void ExpectFramesAreRotationsUpAtTheChartCenter(const PlanetChartLayout& layout,
                     0.5 * (chart.FirstPageX * kOwned + std::min(last, (chart.FirstPageX + chart.PagesX) * kOwned));
                 const float64 centerZ =
                     0.5 * (chart.FirstPageZ * kOwned + std::min(last, (chart.FirstPageZ + chart.PagesZ) * kOwned));
-                const Mathematics::Vector3 center = DirectionAt(face, centerX, centerZ, layout.FaceSamples);
-                EXPECT_NEAR((chart.Up - center).Length(), 0.0f, kFrameTolerance);
-                EXPECT_NEAR(chart.TangentX.Length(), 1.0f, kFrameTolerance);
-                EXPECT_NEAR(chart.Up.Length(), 1.0f, kFrameTolerance);
-                EXPECT_NEAR(chart.TangentZ.Length(), 1.0f, kFrameTolerance);
-                EXPECT_NEAR(Mathematics::Vector3::Dot(chart.TangentX, chart.Up), 0.0f, kFrameTolerance);
-                EXPECT_NEAR(Mathematics::Vector3::Dot(chart.TangentZ, chart.Up), 0.0f, kFrameTolerance);
-                EXPECT_NEAR(Mathematics::Vector3::Dot(chart.TangentX, chart.TangentZ), 0.0f, kFrameTolerance);
+                const Mathematics::Vector3F64 center = DirectionAt(face, centerX, centerZ, layout.FaceSamples);
+                EXPECT_NEAR((chart.Up - center).Length(), 0.0, kFrameTolerance);
+                EXPECT_NEAR(chart.TangentX.Length(), 1.0, kFrameTolerance);
+                EXPECT_NEAR(chart.Up.Length(), 1.0, kFrameTolerance);
+                EXPECT_NEAR(chart.TangentZ.Length(), 1.0, kFrameTolerance);
+                EXPECT_NEAR(Mathematics::Vector3F64::Dot(chart.TangentX, chart.Up), 0.0, kFrameTolerance);
+                EXPECT_NEAR(Mathematics::Vector3F64::Dot(chart.TangentZ, chart.Up), 0.0, kFrameTolerance);
+                EXPECT_NEAR(Mathematics::Vector3F64::Dot(chart.TangentX, chart.TangentZ), 0.0, kFrameTolerance);
                 // det(TangentX, Up, TangentZ) = (TangentX x Up) . TangentZ.
-                const float32 determinant =
-                    Mathematics::Vector3::Dot(Mathematics::Vector3::Cross(chart.TangentX, chart.Up), chart.TangentZ);
-                EXPECT_NEAR(determinant, 1.0f, kFrameTolerance)
+                const float64 determinant =
+                    Mathematics::Vector3F64::Dot(Mathematics::Vector3F64::Cross(chart.TangentX, chart.Up), chart.TangentZ);
+                EXPECT_NEAR(determinant, 1.0, kFrameTolerance)
                     << "face " << int(face) << " chart " << chartX << "," << chartZ;
                 // TangentX runs along the face's sample X.
-                const Mathematics::Vector3 alongX = DirectionAt(face, centerX + 1.0, centerZ, layout.FaceSamples);
-                EXPECT_GT(Mathematics::Vector3::Dot(alongX - center, chart.TangentX), 0.0f);
+                const Mathematics::Vector3F64 alongX = DirectionAt(face, centerX + 1.0, centerZ, layout.FaceSamples);
+                EXPECT_GT(Mathematics::Vector3F64::Dot(alongX - center, chart.TangentX), 0.0);
             }
 }
 
@@ -150,7 +150,7 @@ void ExpectLineCoveredByBoth(float64 radius, const PlanetChart& first, const Pla
     for (uint32 point = 0; point < kBoundaryPoints; ++point)
     {
         const float64 t = static_cast<float64>(point) / static_cast<float64>(kBoundaryPoints - 1u);
-        const Mathematics::Vector3 direction =
+        const Mathematics::Vector3F64 direction =
             DirectionAt(face, lowX + t * (highX - lowX), lowZ + t * (highZ - lowZ), faceSamples);
         EXPECT_LE(DistanceOutsidePlane(first, radius, direction), kCoverToleranceMeters)
             << "face " << int(first.Face) << " chart " << first.X << "," << first.Z << " point " << point;
@@ -191,9 +191,9 @@ void ExpectNeighborChartsLeaveNoGap(const PlanetChartLayout& layout, float64 rad
         for (uint32 point = 0; point < kBoundaryPoints; ++point)
         {
             const float64 t = static_cast<float64>(point) / static_cast<float64>(kBoundaryPoints - 1u);
-            const Mathematics::Vector3 direction = DirectionAt(face, last, lowZ + t * (highZ - lowZ), layout.FaceSamples);
+            const Mathematics::Vector3F64 direction = DirectionAt(face, last, lowZ + t * (highZ - lowZ), layout.FaceSamples);
             // The edge point half a sample onto the face across, to find whether the chart across holds it.
-            const Mathematics::Vector3 nudged = DirectionAt(face, last + 0.5, lowZ + t * (highZ - lowZ), layout.FaceSamples);
+            const Mathematics::Vector3F64 nudged = DirectionAt(face, last + 0.5, lowZ + t * (highZ - lowZ), layout.FaceSamples);
             const PageStreaming::PageFacePoint onAcross = PageStreaming::EqualAngleFacePointOf(nudged, layout.FaceSamples);
             if (onAcross.Face != across.Face || onAcross.X < acrossLowX || onAcross.X > acrossHighX ||
                 onAcross.Z < acrossLowZ || onAcross.Z > acrossHighZ)
@@ -222,10 +222,10 @@ void ExpectBodyRectsHoldTheirPageCenters(const PlanetChartLayout& layout, float6
                 // The middle of the samples the page owns: the last page of a face owns fewer.
                 const float64 sampleX = 0.5 * (std::min(last, pageX * kOwned) + std::min(last, (pageX + 1u) * kOwned));
                 const float64 sampleZ = 0.5 * (std::min(last, pageZ * kOwned) + std::min(last, (pageZ + 1u) * kOwned));
-                const Mathematics::Vector3 direction = DirectionAt(face, sampleX, sampleZ, layout.FaceSamples);
-                const float64 toPlane = radius / Mathematics::Vector3::Dot(direction, chart.Up);
-                const float64 x = toPlane * Mathematics::Vector3::Dot(direction, chart.TangentX);
-                const float64 z = toPlane * Mathematics::Vector3::Dot(direction, chart.TangentZ);
+                const Mathematics::Vector3F64 direction = DirectionAt(face, sampleX, sampleZ, layout.FaceSamples);
+                const float64 toPlane = radius / Mathematics::Vector3F64::Dot(direction, chart.Up);
+                const float64 x = toPlane * Mathematics::Vector3F64::Dot(direction, chart.TangentX);
+                const float64 z = toPlane * Mathematics::Vector3F64::Dot(direction, chart.TangentZ);
                 EXPECT_TRUE(x > rect.MinX && x < rect.MinX + rect.SizeX && z > rect.MinZ && z < rect.MinZ + rect.SizeZ)
                     << "radius " << radius << " m, " << layout.PagesPerSide << " pages a side, face " << int(face)
                     << " page (" << pageX << ", " << pageZ << "): center (" << x << ", " << z
@@ -279,8 +279,10 @@ void ExpectWindowsHoldThePagesAPointReaches(const PlanetChartLayout& layout, flo
                         const float64 sampleX = lowX + fractionX * widthX;
                         const float64 sampleZ = lowZ + fractionZ * widthZ;
                         window.clear();
-                        AppendPlanetWindowPages(layout, DirectionAt(face, sampleX, sampleZ, layout.FaceSamples),
-                                                window);
+                        AppendPlanetWindowPages(
+                            layout,
+                            static_cast<Mathematics::Vector3>(DirectionAt(face, sampleX, sampleZ, layout.FaceSamples)),
+                            window);
                         ++points;
                         largestWindow = std::max(largestWindow, window.size());
                         for (int32 moveZ = -kWindowMoves; moveZ <= kWindowMoves; ++moveZ)
@@ -288,7 +290,7 @@ void ExpectWindowsHoldThePagesAPointReaches(const PlanetChartLayout& layout, flo
                             {
                                 const float64 reachX = kWindowReach * widthX * moveX / kWindowMoves;
                                 const float64 reachZ = kWindowReach * widthZ * moveZ / kWindowMoves;
-                                const Mathematics::Vector3 moved =
+                                const Mathematics::Vector3F64 moved =
                                     DirectionAt(face, sampleX + reachX, sampleZ + reachZ, layout.FaceSamples);
                                 const PageStreaming::PageAddress reached =
                                     PageOfPoint(layout, PageStreaming::EqualAngleFacePointOf(moved, layout.FaceSamples));
@@ -357,7 +359,8 @@ TEST(PlanetChart, TheWindowHoldsThePageUnderThePointAndItsNeighborsOnTheNearerSi
     constexpr uint8 kFace = 2u;
     constexpr float64 kSample = 3176.0;
     std::vector<PageStreaming::PageAddress> window;
-    AppendPlanetWindowPages(layout, DirectionAt(kFace, kSample, kSample, kSmallFaceSamples), window);
+    const Mathematics::Vector3 point = static_cast<Mathematics::Vector3>(DirectionAt(kFace, kSample, kSample, kSmallFaceSamples));
+    AppendPlanetWindowPages(layout, point, window);
     const std::vector<PageStreaming::PageAddress> expected{
         {kFace, 0, 24, 24}, {kFace, 0, 25, 24}, {kFace, 0, 24, 25}, {kFace, 0, 25, 25}};
     ASSERT_EQ(window.size(), expected.size());
@@ -365,6 +368,86 @@ TEST(PlanetChart, TheWindowHoldsThePageUnderThePointAndItsNeighborsOnTheNearerSi
     for (const PageStreaming::PageAddress& page : expected)
         EXPECT_NE(std::find(window.begin(), window.end(), page), window.end())
             << "page (" << page.X << ", " << page.Z << ") is not in the window";
+}
+
+namespace
+{
+
+// The face X of sample (x, z) of `face` read through its direction rounded to 32 bits.
+float64 FaceXThroughA32BitDirection(const PlanetChartLayout& layout, uint8 face, float64 x, float64 z)
+{
+    const Mathematics::Vector3 rounded = static_cast<Mathematics::Vector3>(DirectionAt(face, x, z, layout.FaceSamples));
+    return PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(rounded), layout.FaceSamples).X;
+}
+
+// A window point whose reach along X ends just past a page edge, and the page past that edge.
+struct WindowEdgeCase
+{
+    Mathematics::Vector3 Point;
+    PageStreaming::PageAddress PastEdge;
+    float64 ReachPastEdge = 0.0; ///< samples
+};
+
+// Finds a point on `face` whose window reaches past a page edge along X by under kJustPast samples
+// in double, where each of its three reach samples on that side, read through a 32-bit direction,
+// falls short of the edge. Points sit at eleven pages across the face and three rows of pages.
+bool FindAReachThat32BitDirectionsCutShort(const PlanetChartLayout& layout, uint8 face, WindowEdgeCase& out)
+{
+    constexpr float64 kOwned = PageStreaming::kPageOwnedSamples;
+    // The window reaches half of an inner page's owned samples from its point along each face axis.
+    constexpr float64 kReach = 0.5 * kOwned;
+    constexpr float64 kJustPast = 0.06;
+    constexpr int32 kCandidates = 2000;
+    constexpr float64 kCandidateStep = 0.001;
+    constexpr uint32 kColumns = 12u;
+    for (uint32 column = 1u; column < kColumns; ++column)
+        for (const float64 row : {0.2, 0.5, 0.8})
+        {
+            const uint32 page = layout.PagesPerSide * column / kColumns;
+            const float64 edge = (page + 1u) * kOwned;
+            // A quarter into its page on Z, so the reach on Z ends inside pages, away from their edges.
+            const float64 sampleZ = (std::floor(row * layout.PagesPerSide) + 0.25) * kOwned;
+            for (int32 candidate = 0; candidate < kCandidates; ++candidate)
+            {
+                const float64 sampleX = edge - kReach - 1.0 + candidate * kCandidateStep;
+                const Mathematics::Vector3 point =
+                    static_cast<Mathematics::Vector3>(DirectionAt(face, sampleX, sampleZ, layout.FaceSamples));
+                const PageStreaming::PageFacePoint onFace =
+                    PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(point), layout.FaceSamples);
+                const float64 reachX = onFace.X + kReach;
+                if (!(reachX > edge && reachX < edge + kJustPast))
+                    continue;
+                bool cutShort = true;
+                for (const float64 reachZ : {onFace.Z - kReach, onFace.Z, onFace.Z + kReach})
+                    cutShort = cutShort && FaceXThroughA32BitDirection(layout, face, reachX, reachZ) < edge;
+                if (!cutShort)
+                    continue;
+                out.Point = point;
+                out.PastEdge = PageStreaming::PageAddress{face, 0, page + 1u, static_cast<uint32>(onFace.Z / kOwned)};
+                out.ReachPastEdge = reachX - edge;
+                return true;
+            }
+        }
+    return false;
+}
+
+} // namespace
+
+// On a 600 km planet, a window whose reach ends a few hundredths of a sample past a page edge holds the
+// page past it: the window reads its sample directions in double. Through 32-bit directions the reach
+// at this point falls short of that edge, so the window would not hold that page.
+TEST(PlanetChart, AWindowWhoseReachEndsJustPastAPageEdgeHoldsThePagePastIt)
+{
+    const PlanetChartLayout layout = ComputePlanetChartLayout(kLargeRadius, kLargeFaceSamples);
+    constexpr uint8 kFace = 2u;
+    WindowEdgeCase found;
+    ASSERT_TRUE(FindAReachThat32BitDirectionsCutShort(layout, kFace, found))
+        << "no point on the face has a reach just past a page edge that 32-bit directions cut short";
+    std::vector<PageStreaming::PageAddress> window;
+    AppendPlanetWindowPages(layout, found.Point, window);
+    EXPECT_NE(std::find(window.begin(), window.end(), found.PastEdge), window.end())
+        << "the reach ends " << found.ReachPastEdge << " sample past the edge before page (" << found.PastEdge.X
+        << ", " << found.PastEdge.Z << ")";
 }
 
 TEST(PlanetChart, TheWindowHoldsThePagesAPointReachesByLessThanHalfAPageNearFaceEdgesAndCorners)

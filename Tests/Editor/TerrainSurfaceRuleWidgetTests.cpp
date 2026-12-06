@@ -32,7 +32,8 @@
 #include "Terrain/TerrainRule/TerrainRuleNotices.h"
 #include "Terrain/TerrainInteractiveModifierEdit.h"
 #include "Terrain/TerrainRule/TerrainRuleConditionVocabulary.h"
-#include "Terrain/TerrainRule/TerrainRulePresetPicker.h"
+#include "Terrain/TerrainRule/TerrainRuleAddPicker.h"
+#include "TerrainECS/TerrainDefaultSurfaceRules.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRulePresets.h"
 #include "UI/Controls/InspectorNotice.h"
@@ -197,19 +198,9 @@ TEST(TerrainRuleVocabulary, EveryKindHasALabelAndAnExplanation)
     }
 }
 
-// The Replace Rules list holds the presets of the terrain's domain and no prompt entry, and a
-// preset replaces the rows while the block's other fields stay.
-TEST(TerrainRulePresetPicker, ListsTheDomainsPresetsAndReplacesOnlyTheRows)
+// A rule set replaces the rows while the block's other fields stay.
+TEST(TerrainRuleAddPicker, ARuleSetReplacesOnlyTheRows)
 {
-    using GameEngine::Components::TerrainDomain;
-    const auto planet = GameEngine::TerrainRulePresetOptions(TerrainDomain::Spherical);
-    ASSERT_EQ(planet.size(), 4u);
-    EXPECT_EQ(planet[0].label, "Temperate");
-    EXPECT_EQ(planet[1].label, "Desert");
-    EXPECT_EQ(planet[2].label, "Ice Moon");
-    EXPECT_EQ(planet[3].label, "Barren");
-    EXPECT_EQ(GameEngine::TerrainRulePresetOptions(TerrainDomain::Planar).size(), 1u);
-
     GameEngine::Components::TerrainSurfaceRulesEffect effect{};
     effect.RespectClaims = true;
     effect.ProvisionedDefaults = true;
@@ -230,6 +221,18 @@ TEST(TerrainRuleVocabulary, OnlyAPlanetListsLatitude)
     EXPECT_EQ(std::count(flat.begin(), flat.end(), Kind::LatitudeDegrees), 0);
     EXPECT_EQ(std::count(planet.begin(), planet.end(), Kind::LatitudeDegrees), 1);
     EXPECT_EQ(planet.size(), flat.size() + 1);
+}
+
+// The ground measures come first and Noise last: Latitude sits above Noise.
+TEST(TerrainRuleVocabulary, LatitudeIsListedAboveNoise)
+{
+    const auto planet = Vocab::ConditionKinds(TerrainDomain::Spherical);
+    const auto latitude = std::find(planet.begin(), planet.end(), Kind::LatitudeDegrees);
+    const auto noise = std::find(planet.begin(), planet.end(), Kind::Noise);
+    ASSERT_NE(latitude, planet.end());
+    ASSERT_NE(noise, planet.end());
+    EXPECT_LT(latitude, noise);
+    EXPECT_EQ(planet.back(), Kind::Noise);
 }
 
 // Each terrain type reads its own sentence: a planet card never starts with the flat one.
@@ -272,6 +275,22 @@ TEST(TerrainRuleVocabulary, ARuleWithALatitudeBandToThePoleIsHeadedPolar)
     EXPECT_EQ(Vocab::RuleHeadingQualifier(height), "");
 }
 
+// A closed rule row says where the rule applies in words, each condition in its own unit.
+TEST(TerrainRuleVocabulary, ARuleRowSaysWhereTheRuleAppliesInWords)
+{
+    Components::TerrainSurfaceRule rule{};
+    EXPECT_EQ(Vocab::RuleBandWords(rule), "everywhere");
+
+    rule.ConditionCount = 2;
+    rule.Conditions[0].Kind = Kind::LatitudeDegrees;
+    rule.Conditions[0].Min = 70.0f;
+    rule.Conditions[0].Max = 90.0f;
+    rule.Conditions[1].Kind = Kind::HeightMeters;
+    rule.Conditions[1].Min = 900.0f;
+    rule.Conditions[1].Max = GameEngine::TerrainECS::kDefaultHeightDomainMaxMeters;
+    EXPECT_EQ(Vocab::RuleBandWords(rule), "latitude 70\xC2\xB0 to 90\xC2\xB0, height from 900 m");
+}
+
 // The slope pair differs only by unit, and picking the wrong one is silent. The
 // labels must therefore be distinct AND must each name a unit — a dropdown
 // showing "Slope" twice is the whole failure. Height has one unit, in meters.
@@ -286,6 +305,16 @@ TEST(TerrainRuleVocabulary, UnitPairsAreDistinguishableInAPicker)
     EXPECT_TRUE(Has(slopeDeg, "degrees")) << slopeDeg;
     EXPECT_TRUE(Has(slopeRaw, "0-1")) << slopeRaw;
     EXPECT_EQ(height, "height (meters)");
+}
+
+// A tooltip names the unit that its field shows: degrees beside a degree sign, meters beside " m".
+TEST(TerrainRuleVocabulary, EachUnitNameMatchesTheUnitItsValueShows)
+{
+    EXPECT_EQ(Vocab::ConditionUnitName(Kind::SlopeDegrees), "degrees");
+    EXPECT_EQ(Vocab::ConditionUnitName(Kind::LatitudeDegrees), "degrees");
+    EXPECT_EQ(Vocab::ConditionUnitName(Kind::HeightMeters), "meters");
+    EXPECT_TRUE(Vocab::ConditionUnitName(Kind::SlopeNormalized).empty());
+    EXPECT_TRUE(Vocab::ConditionUnitName(Kind::Noise).empty());
 }
 
 // The migration-exact kinds have to say why they are on the menu at all, or an
@@ -487,7 +516,7 @@ TEST(TerrainRuleNotice, AnEffectWithNoRulesSaysSoAndNamesTheButton)
     ASSERT_FALSE(text.empty());
     EXPECT_EQ(WarningCountIn(host), 1u);
     EXPECT_TRUE(Has(text, "add rule")) << text;
-    EXPECT_TRUE(Has(text, "replace rules list")) << text;
+    EXPECT_TRUE(Has(text, "start from a rule set")) << text;
 }
 
 TEST(TerrainRuleNotice, APlanetBlockSaysItsRulesDoNotPaintAndNamesTheEffectsThatDo)
@@ -678,6 +707,20 @@ TEST(TerrainRuleVocabulary, AFreshConditionSpansItsKindsWholeDomain)
     }
 }
 
+// A fresh condition has a soft edge once the author narrows it: a tenth of its kind's
+// domain, never the hard edge a Feather of 0 gives.
+TEST(TerrainRuleVocabulary, AFreshConditionStartsWithAFeatherOfATenthOfItsDomain)
+{
+    constexpr Vocab::ConditionDomain kHeightRange{0.0f, 512.0f};
+    for (const Kind kind : kAllKinds)
+    {
+        const auto condition = Vocab::MakeDefaultCondition(kind, kHeightRange);
+        const auto domain = Vocab::ConditionAuthoringDomain(kind, kHeightRange);
+        EXPECT_FLOAT_EQ(condition.Feather, 0.1f * (domain.Max - domain.Min)) << static_cast<int>(kind);
+    }
+    EXPECT_FLOAT_EQ(Vocab::MakeDefaultCondition(Kind::SlopeDegrees, kHeightRange).Feather, 9.0f);
+}
+
 // The specific regression: a degrees condition must not start life one degree
 // wide. Named separately from the sweep so a failure says which case broke.
 TEST(TerrainRuleVocabulary, AFreshDegreesConditionIsNotAOneDegreeSliver)
@@ -803,23 +846,17 @@ TEST(TerrainRuleVocabulary, AReducedRuleStrengthIsNamedInTheCaption)
     EXPECT_TRUE(Has(summary, "50%")) << summary;
 }
 
-// ---- The caption's closing sentence is MODE-aware -------------------------
-//
-// "Full weight" described the CONDITION honestly and the RESULT dishonestly. What
-// a full-weight row actually leaves on the ground is decided by Mode, and the two
-// answers are far apart: CompositeSplatTexel's blend arm adds the weight and
-// renormalizes, so a full-weight row against ground holding none of its material
-// ends up level with it — the ground keeps half. The replace arm lerps every
-// channel toward the pure material, so at full weight the ground is gone. A
-// caption that says the same thing for both promises the author an erasure they
-// will not get, or hides one they will.
+// ---- The caption's last sentence follows the Mode ----
+// Blend adds the weight: bare ground takes the material whole, and fully covered ground keeps half.
+// Replace moves every channel toward the material, so at full weight the ground is gone.
 
-TEST(TerrainRuleVocabulary, AFullStrengthBlendRuleSaysItSharesRatherThanTakesOver)
+TEST(TerrainRuleVocabulary, AFullStrengthBlendRuleSaysItCoversBareGroundAndSharesCoveredGround)
 {
     const auto condition = MakeCondition(Kind::SlopeDegrees, 34.0f, 90.0f, 8.0f);
     const std::string summary =
         Lower(Vocab::ConditionBandSummary(condition, MakeOwningRule(1.0f, /*replace=*/false)));
-    EXPECT_TRUE(Has(summary, "equal share with the ground beneath")) << summary;
+    EXPECT_TRUE(Has(summary, "at full weight, the rule covers bare ground fully")) << summary;
+    EXPECT_TRUE(Has(summary, "already fully covered, it takes an equal share")) << summary;
     EXPECT_FALSE(Has(summary, "replaces")) << summary;
 }
 
@@ -902,6 +939,7 @@ TEST(TerrainRuleVocabulary, TheSectionHelpWarnsThatARuleTakesGroundFromTheStackB
     // cannot be read as "a rule always erases" or as "a rule never does".
     EXPECT_TRUE(Has(help, "replace")) << help;
     EXPECT_TRUE(Has(help, "blend")) << help;
+    EXPECT_TRUE(Has(help, "covers bare ground fully")) << help;
 }
 
 // The two rules the section already carried survive the addition — a help line
@@ -910,8 +948,17 @@ TEST(TerrainRuleVocabulary, TheSectionHelpStillSaysHowRowsAndConditionsCombine)
 {
     const std::string help = Lower(std::string(Vocab::SurfaceRulesSectionHelp()));
     EXPECT_TRUE(Has(help, "top to bottom")) << help;
-    EXPECT_TRUE(Has(help, "and together")) << help;
-    EXPECT_TRUE(Has(help, "feathers multiply")) << help;
+    EXPECT_TRUE(Has(help, "all of its conditions hold")) << help;
+    EXPECT_TRUE(Has(help, "feathers of its conditions multiply")) << help;
+}
+
+// A border is about 2 m wide on the ground at Feather 0 too. The section help says so where it is always
+// visible, not only in the Feather tooltip, and names the tool for a narrower feature.
+TEST(TerrainRuleVocabulary, TheSectionHelpSaysABorderIsAboutTwoMetersWide)
+{
+    const std::string help = Lower(std::string(Vocab::SurfaceRulesSectionHelp()));
+    EXPECT_TRUE(Has(help, "about 2 m wide on the ground")) << help;
+    EXPECT_TRUE(Has(help, "paint anything narrower")) << help;
 }
 
 // ---- Cap reasons, and that both sites say the same thing (finding 12) ------

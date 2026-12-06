@@ -54,28 +54,4 @@ OceanTimeSample OceanTimelineTimeProvider::Sample(float32, float32 engineDeltaTi
 
 void OceanTimelineTimeProvider::Reset(float32) {}
 
-void OceanOriginShiftNotifier::AddListener(IOceanOriginShiftListener* listener)
-{
-    if (!listener || std::find(m_Listeners.begin(), m_Listeners.end(), listener) != m_Listeners.end())
-        return;
-    m_Listeners.push_back(listener);
-}
-
-void OceanOriginShiftNotifier::RemoveListener(IOceanOriginShiftListener* listener)
-{
-    m_Listeners.erase(std::remove(m_Listeners.begin(), m_Listeners.end(), listener),
-                      m_Listeners.end());
-}
-
-OceanOriginShiftEvent OceanOriginShiftNotifier::Notify(float32 shiftX, float32 shiftY,
-                                                       float32 shiftZ, bool teleport)
-{
-    OceanOriginShiftEvent event{shiftX, shiftY, shiftZ, teleport, ++m_Sequence};
-    const std::vector<IOceanOriginShiftListener*> listeners = m_Listeners;
-    for (IOceanOriginShiftListener* listener : listeners)
-        if (listener)
-            listener->OnOceanOriginShift(event);
-    return event;
-}
-
 } // namespace GameEngine::Ocean

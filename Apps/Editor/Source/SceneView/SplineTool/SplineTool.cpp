@@ -19,6 +19,7 @@
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/VectorOps.h"
+#include "Mathematics/WorldPosition.h"
 #include "Picking/ScenePick.h"
 #include "Spline/SplineData.h"
 #include "Spline/SplineEvaluator.h"
@@ -26,9 +27,11 @@
 #include "SplineECS/SplineService.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
 #include "Types/ColorUtils.h"
+#include "Types/FlatMap.h"
 #include "Editor/Entities/EntityDisplayName.h"
 #include "Core/Engine.h"
 #include "Input/KeyCodes.h"
+#include "SceneView/SceneViewProjection.h"
 #include "SceneView/SplineTool/SplineOwnerQuery.h"
 #include "SceneView/SplineTool/SplineStrokeCapture.h"
 #include "SceneView/TransformTool.h"
@@ -42,7 +45,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <unordered_map>
 
 namespace GameEngine::Editor::SceneTools
 {
@@ -54,7 +56,7 @@ namespace
 UndoRedoService::SnapshotTarget MakeSplinesEditableSnapshotTarget(
     SplineECS::SplineService* splineService,
     const std::vector<std::pair<ECS::EntityHandle, SplineECS::SplineHandle>>& splines,
-    ECS::World* world, Editor::EditorChangeNotifications* notifications, const std::string& label);
+    ECS::World* world, Editor::EditorChangeNotifications* notifications);
 
 // Same basis as SceneViewTransformTool translate gizmo (constant screen size).
 constexpr float kSplineScreenScaleRefAxisLength = 1.5f;
@@ -123,9 +125,9 @@ SplineSnapPreview& SplineInteractionState::SnapPreview()
 
 std::shared_ptr<SplineInteractionState> AcquireSplineInteractionState(ECS::World& world)
 {
-    static std::unordered_map<uint64, std::weak_ptr<SplineInteractionState>> states;
-    std::erase_if(states, [](const auto& entry) { return entry.second.expired(); });
-    auto& slot = states[world.GetWorldId()];
+    static FlatMap<uint64, std::weak_ptr<SplineInteractionState>> states;
+    states.EraseIf([](uint64, const std::weak_ptr<SplineInteractionState>& state) { return state.expired(); });
+    auto& slot = states.GetOrInsert(world.GetWorldId());
     if (auto state = slot.lock())
         return state;
     auto state = std::make_shared<SplineInteractionState>(world);
@@ -134,7 +136,7 @@ std::shared_ptr<SplineInteractionState> AcquireSplineInteractionState(ECS::World
 }
 
 float ComputeSplineScreenScale(const GizmoRenderContext& context,
-                               const Mathematics::Vector3& worldPos,
+                               const GizmoPoint& pos,
                                bool constantScreenSizeEnabled,
                                bool smartDistanceScalingEnabled)
 {
@@ -143,16 +145,15 @@ float ComputeSplineScreenScale(const GizmoRenderContext& context,
 
     const float dist = context.HasOrthoHeight()
         ? context.GetOrthoHeight() * kOrthoEffectiveDistanceFactor
-        : (*context.GetCameraWorldPosition() - worldPos).Length();
+        : (context.ToDrawFrame(*context.GetCameraWorldPosition()) - pos).Length();
     return ScreenScaleAtDistance(dist, smartDistanceScalingEnabled);
 }
 
-Mathematics::Vector3 SplineCirclePlaneNormal(const GizmoRenderContext& context,
-                                             const Mathematics::Vector3& worldPos)
+Mathematics::Vector3 SplineCirclePlaneNormal(const GizmoRenderContext& context, const GizmoPoint& pos)
 {
     if (context.IsEditor2DMode() && context.HasCameraWorldPosition())
     {
-        const Vector3 n = *context.GetCameraWorldPosition() - worldPos;
+        const Vector3 n = context.ToDrawFrame(*context.GetCameraWorldPosition()) - pos;
         const float lenSq = n.LengthSquared();
         if (lenSq > 1e-12f)
             return n * (1.0f / std::sqrt(lenSq));
@@ -161,13 +162,13 @@ Mathematics::Vector3 SplineCirclePlaneNormal(const GizmoRenderContext& context,
 }
 
 void DrawSplineControlMarker(GizmoRenderContext& context,
-                             const Mathematics::Vector3& pos,
+                             const GizmoPoint& pos,
                              float32 radius,
                              const Color& color,
                              float32 thickness,
                              bool constantScreen,
                              bool smartDistance,
-                             std::vector<Mathematics::Vector3>* ringBatch)
+                             std::vector<GizmoPoint>* ringBatch)
 {
     switch (Editor::SplineEditorSettings::Get().GetControlRenderShape())
     {
@@ -200,15 +201,16 @@ namespace
 
 constexpr float32 kControlPointPickRadius = 1.5f;  // World-space pick radius for control points
 
-bool RaycastPlaneY0(const GizmoRay& ray, Vector3& outHit)
+// The hit of `ray` on the horizontal plane at height `planeY`, both in one frame.
+bool RaycastHorizontalPlane(const GizmoRay& ray, float32 planeY, Vector3& outHit)
 {
     if (std::abs(ray.direction.y) < 1e-6f)
         return false;
-    const float32 t = -ray.origin.y / ray.direction.y;
+    const float32 t = (planeY - ray.origin.y) / ray.direction.y;
     if (t < 0.0f)
         return false;
     outHit = Vector3(ray.origin.x + ray.direction.x * t,
-                0.0f,
+                planeY,
                 ray.origin.z + ray.direction.z * t);
     return true;
 }
@@ -216,6 +218,15 @@ bool RaycastPlaneY0(const GizmoRay& ray, Vector3& outHit)
 } // anonymous namespace
 
 // ---- SplineGizmo ----
+
+void SplineGizmo::SetFrame(const Mathematics::WorldPosition& frame)
+{
+    const Vector3 shift = m_Frame - frame;
+    for (Vector3& point : m_Points)
+        point = point + shift;
+    m_Frame = frame;
+    m_Marquee.SetAnchor(frame);
+}
 
 void SplineGizmo::SetPoints(const std::vector<Vector3>& points, float32 radius)
 {
@@ -280,10 +291,13 @@ void SplineGizmo::Render(GizmoRenderContext& context)
     // uncommitted points.
     m_Marquee.Render(context);
 
+    // The stroke's points are 32-bit offsets from the gizmo's frame: they draw from it.
+    const GizmoPoint frameOrigin = context.ToDrawFrame(m_Frame);
+
     // Draw single point if only one exists.
     if (m_Points.size() == 1)
     {
-        const Vector3 p0 = m_Points[0];
+        const GizmoPoint p0 = frameOrigin + m_Points[0];
         const Vector3 up = SplineCirclePlaneNormal(context, p0);
         const float kr =
             knotRadius * ComputeSplineScreenScale(context, p0, constantScreen, smartDist);
@@ -304,7 +318,7 @@ void SplineGizmo::Render(GizmoRenderContext& context)
     {
         if (linear)
         {
-            DrawThickLine(context, m_Points[seg], m_Points[seg + 1],
+            DrawThickLine(context, frameOrigin + m_Points[seg], frameOrigin + m_Points[seg + 1],
                           lineColor, lineThickness, constantScreen, lineSmart);
             continue;
         }
@@ -339,7 +353,8 @@ void SplineGizmo::Render(GizmoRenderContext& context)
             Vector3 curr = bezier ? Math::CubicBezier(p0, p1, p2, p3, t)
                              : Math::CatmullRom(p0, p1, p2, p3, t);
 
-            DrawThickLine(context, prev, curr, lineColor, lineThickness, constantScreen, lineSmart);
+            DrawThickLine(context, frameOrigin + prev, frameOrigin + curr, lineColor, lineThickness, constantScreen,
+                          lineSmart);
             prev = curr;
         }
     }
@@ -350,10 +365,10 @@ void SplineGizmo::Render(GizmoRenderContext& context)
         for (uint32 i = 0; i < n; ++i)
         {
             const Vector3 t = CenteredDiffTangent(m_Points, i) * kAutoBezierTangentScale;
-            const Vector3 kp = m_Points[i];
+            const GizmoPoint kp = frameOrigin + m_Points[i];
             if (i > 0)
             {
-                const Vector3 hIn = kp - t;
+                const GizmoPoint hIn = frameOrigin + (m_Points[i] - t);
                 DrawThickLine(context, kp, hIn, handleColor, handleThickness, constantScreen, lineSmart);
                 const float hrIn =
                     handleRadius * ComputeSplineScreenScale(context, hIn, constantScreen, smartDist);
@@ -362,7 +377,7 @@ void SplineGizmo::Render(GizmoRenderContext& context)
             }
             if (i + 1 < n)
             {
-                const Vector3 hOut = kp + t;
+                const GizmoPoint hOut = frameOrigin + (m_Points[i] + t);
                 DrawThickLine(context, kp, hOut, handleColor, handleThickness, constantScreen, lineSmart);
                 const float hrOut =
                     handleRadius * ComputeSplineScreenScale(context, hOut, constantScreen, smartDist);
@@ -376,7 +391,7 @@ void SplineGizmo::Render(GizmoRenderContext& context)
     // — avoids overflowing the gizmo triangle VB with many control points).
     for (size_t i = 0; i < m_Points.size(); ++i)
     {
-        const Vector3 pos = m_Points[i];
+        const GizmoPoint pos = frameOrigin + m_Points[i];
         const Color& col = (static_cast<int32>(i) == m_SelectedIndex) ? selectedColor : knotColor;
         const float kr =
             knotRadius * 0.5f * ComputeSplineScreenScale(context, pos, constantScreen, smartDist);
@@ -400,18 +415,23 @@ void SplineGizmo::Render(GizmoRenderContext& context)
             const float32 t1 = static_cast<float32>(i + 1) / static_cast<float32>(kDashCount);
             const Vector3 a = last + (first - last) * t0;
             const Vector3 b = last + (first - last) * t1;
-            DrawThickLine(context, a, b, selectedColor, lineThickness * 1.25f, constantScreen, lineSmart);
+            DrawThickLine(context, frameOrigin + a, frameOrigin + b, selectedColor, lineThickness * 1.25f,
+                          constantScreen, lineSmart);
         }
+        const GizmoPoint firstPoint = frameOrigin + first;
         const float ringR =
-            knotRadius * 1.1f * ComputeSplineScreenScale(context, first, constantScreen, smartDist);
-        const Vector3 planeN = SplineCirclePlaneNormal(context, first);
-        DrawThickWireCircle(context, first, planeN, ringR, selectedColor,
+            knotRadius * 1.1f * ComputeSplineScreenScale(context, firstPoint, constantScreen, smartDist);
+        const Vector3 planeN = SplineCirclePlaneNormal(context, firstPoint);
+        DrawThickWireCircle(context, firstPoint, planeN, ringR, selectedColor,
                             knotWireThickness * 1.5f, constantScreen, lineSmart);
     }
 }
 
-GizmoHitResult SplineGizmo::HitTest(const GizmoRay& ray)
+GizmoHitResult SplineGizmo::HitTest(const ScenePointerEvent& event)
 {
+    // The control points are offsets from the gizmo's frame: the anchor ray moves into it by whole sectors.
+    GizmoRay ray = event.AnchorRay;
+    ray.origin = ray.origin + (event.Anchor - m_Frame);
     GizmoHitResult result{};
     if (!m_Active || m_Points.empty())
         return result;
@@ -476,18 +496,19 @@ void SplineTool::OnDeactivated()
 }
 
 
-bool SplineTool::RaycastScene(const GizmoRay& ray, Vector3& outHit, uint32* hitEntityId)
+bool SplineTool::RaycastScene(const GizmoRay& ray, Vector3& outHit, ECS::EntityHandle* hitEntity)
 {
-    if (hitEntityId)
-        *hitEntityId = 0;
+    if (hitEntity)
+        *hitEntity = {};
 
+    // The world's y = 0 plane in the tool's frame.
+    const float32 groundY = (Mathematics::WorldPosition{} - m_Frame).y;
     auto* world = &m_State->World();
     if (!world)
-        return RaycastPlaneY0(ray, outHit);
+        return RaycastHorizontalPlane(ray, groundY, outHit);
 
-    Mathematics::Ray3D mathRay;
-    mathRay.origin    = {ray.origin.x,    ray.origin.y,    ray.origin.z};
-    mathRay.direction = {ray.direction.x, ray.direction.y, ray.direction.z};
+    // The spline tool's ray is an offset from its frame: its origin widens exactly.
+    const Mathematics::WorldRay mathRay{m_Frame + ray.origin, ray.direction};
 
     const bool snapToMeshes = Editor::SplineEditorSettings::Get().GetSnapToMeshes();
 
@@ -506,54 +527,55 @@ bool SplineTool::RaycastScene(const GizmoRay& ray, Vector3& outHit, uint32* hitE
     const auto pick = Editor::Picking::PickScene(mathRay, *world, options);
     if (pick.Hit)
     {
-        outHit = pick.Best.Point;
-        if (hitEntityId)
+        // A tool point is a 32-bit offset from the frame: the subtraction rounds the hit point once.
+        outHit = pick.Best.Point - m_Frame;
+        if (hitEntity)
         {
             const bool canStickToHit =
                 (pick.Best.Kind == Scene::PickableKind::Mesh || pick.Best.Kind == Scene::PickableKind::Primitive) &&
                 pick.Best.Entity.IsValid();
-            *hitEntityId = canStickToHit ? pick.Best.Entity.id : 0u;
+            *hitEntity = canStickToHit ? pick.Best.Entity : ECS::EntityHandle{};
         }
         return true;
     }
 
-    return RaycastPlaneY0(ray, outHit);
+    return RaycastHorizontalPlane(ray, groundY, outHit);
 }
 
-bool SplineTool::RaycastEntityMesh(const GizmoRay& ray, uint32 entityId, Vector3& outHit)
+bool SplineTool::RaycastEntityMesh(const GizmoRay& ray, ECS::EntityHandle entity, Vector3& outHit)
 {
-    if (entityId == 0)
+    if (!entity.IsValid())
         return false;
 
     auto* world = &m_State->World();
     if (!world)
         return false;
 
-    Mathematics::Ray3D mathRay;
-    mathRay.origin    = {ray.origin.x,    ray.origin.y,    ray.origin.z};
-    mathRay.direction = {ray.direction.x, ray.direction.y, ray.direction.z};
+    // The spline tool's ray is an offset from its frame: its origin widens exactly.
+    const Mathematics::WorldRay mathRay{m_Frame + ray.origin, ray.direction};
 
     Scene::PickOptions options;
-    options.RestrictToEntity = ECS::EntityHandle(entityId);
+    options.RestrictToEntity = entity;
     options.IncludeBoundsFallback = true;
 
     const auto pick = Editor::Picking::PickScene(mathRay, *world, options);
     if (!pick.Hit)
         return false;
 
-    outHit = pick.Best.Point;
+    outHit = pick.Best.Point - m_Frame;
     return true;
 }
 
 bool SplineTool::RaycastEditingPlane(const GizmoRay& ray, Vector3& outHit)
 {
-    Vector3 origin{0.0f, 0.0f, 0.0f};
+    // The world origin in the tool's frame, and the world XY plane's normal.
+    Vector3 origin = Mathematics::WorldPosition{} - m_Frame;
     Vector3 normal{0.0f, 0.0f, 1.0f};
     const auto selected = m_SelectionQuery ? m_SelectionQuery() : ECS::EntityHandle{};
     if (const auto* transform = m_State->World().GetComponent<Components::WorldTransform>(selected))
     {
-        const auto matrix = transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{});
-        origin = matrix.TransformPoint(origin);
+        const auto matrix = transform->ToMatrix4x4(transform->GetPosition() - m_Frame);
+        origin = matrix.TransformPoint(Vector3{0.0f, 0.0f, 0.0f});
         const auto axisX = matrix.TransformPoint({1.0f, 0.0f, 0.0f}) - origin;
         const auto axisY = matrix.TransformPoint({0.0f, 1.0f, 0.0f}) - origin;
         normal = Vector3::Cross(axisX, axisY).NormalizeOrZero();
@@ -562,8 +584,30 @@ bool SplineTool::RaycastEditingPlane(const GizmoRay& ray, Vector3& outHit)
     return Mathematics::IntersectRayPlane(ray, origin, normal, distance, outHit) && distance >= 0.0f;
 }
 
+void SplineTool::AdoptFrame(const Mathematics::WorldPosition& anchor)
+{
+    if (anchor == m_Frame)
+        return;
+    const Vector3 shift = m_Frame - anchor;
+    for (std::vector<Vector3>* points : {&m_RawStrokePoints, &m_SimplifiedPoints, &m_ClickPoints})
+    {
+        for (Vector3& point : *points)
+            point = point + shift;
+    }
+    m_Frame = anchor;
+    m_Gizmo.SetFrame(anchor);
+}
+
+Vector3 SplineTool::FromNetworkPoint(const Mathematics::WorldPosition& networkPoint) const
+{
+    return networkPoint - m_Frame;
+}
+
 void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
 {
+    // The tool's points are 32-bit offsets from the event's anchor: the anchor ray meets them.
+    AdoptFrame(event.Anchor);
+    const GizmoRay eventRay = event.AnchorRay;
     if (event.phase == PointerPhase::Move && m_TransformTool)
     {
         SyncTransformGizmoTarget();
@@ -574,26 +618,26 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
 
     Vector3 hitPos;
     bool hit = false;
-    uint32 hitEntity = 0;
+    ECS::EntityHandle hitEntity;
 
     if (event.IsEditor2D)
     {
         // In 2D mode, the stroke lies in the selected entity's local XY plane, or in the
         // world XY plane when nothing is selected.
-        hit = RaycastEditingPlane(event.ray, hitPos);
+        hit = RaycastEditingPlane(eventRay, hitPos);
     }
-    else if (stickyEnabled && m_IsDrawingBrush && m_StickyEntityId != 0)
+    else if (stickyEnabled && m_IsDrawingBrush && m_StickyEntity.IsValid())
     {
         // A stroke that latched onto a mesh raycasts only that mesh, so the stroke stays on
         // the model when the cursor leaves its silhouette. A miss gives no sample and the
         // stroke pauses until the cursor is on the mesh again.
-        hit = RaycastEntityMesh(event.ray, m_StickyEntityId, hitPos);
+        hit = RaycastEntityMesh(eventRay, m_StickyEntity, hitPos);
         if (hit)
-            hitEntity = m_StickyEntityId;
+            hitEntity = m_StickyEntity;
     }
     else
     {
-        hit = RaycastScene(event.ray, hitPos, &hitEntity);
+        hit = RaycastScene(eventRay, hitPos, &hitEntity);
     }
 
     // Update hover highlight on any mouse move (regardless of button).
@@ -648,9 +692,9 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
         m_RawStrokePoints.clear();
         m_RawStrokePoints.push_back(hitPos);
         m_HasStroke = true;
-        // The rest of the stroke raycasts only the entity the first sample hit. hitEntity is 0
-        // for terrain, the plane and generator output: then the stroke sticks to nothing.
-        m_StickyEntityId = hitEntity;
+        // The rest of the stroke raycasts only the entity the first sample hit. hitEntity names no
+        // entity for terrain, the plane and generator output: then the stroke sticks to nothing.
+        m_StickyEntity = hitEntity;
 
         // Show existing points + the new start point.
         auto preview = m_ClickPoints;
@@ -681,7 +725,7 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
             if (Editor::SplineEditorSettings::Get().GetAutoCloseLoop())
             {
                 const Vector3 start = m_RawStrokePoints.front();
-                const float32 reach = SplineSnapReach(event.ray, start);
+                const float32 reach = SplineSnapReach(eventRay, start);
                 const float32 armDistance = kCloseLoopArmReachScale * reach;
                 const float32 distanceSquared = (hitPos - start).LengthSquared();
                 m_StrokeCloseLoopArmed = m_StrokeCloseLoopArmed || distanceSquared > armDistance * armDistance;
@@ -692,7 +736,7 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
             m_Gizmo.SetCloseLoopHint(willClose || m_StrokeCloseLoopLatched);
             // Where the stroke's last point lands on a rim or a band when it is released here.
             ShowNetworkSnap(willClose || m_StrokeCloseLoopLatched ? std::nullopt
-                                                                  : FindNetworkSnap(hitPos, event.ray, {}));
+                                                                  : FindNetworkSnap(hitPos, eventRay, {}));
         }
     }
     else if (event.phase == PointerPhase::Up && m_IsDrawingBrush)
@@ -727,7 +771,7 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
             if (s.GetConformToSurface())
                 SnapPointsToSurface(m_SimplifiedPoints);
             m_ClickPoints = m_SimplifiedPoints;
-            FinalizeSpline(event.ray);
+            FinalizeSpline(eventRay);
         }
         ShowNetworkSnap(std::nullopt);
 
@@ -739,21 +783,17 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
         m_RawStrokePoints.clear();
         m_StrokeCloseLoopLatched = false;
         m_StrokeCloseLoopArmed = false;
-        m_StickyEntityId = 0;
+        m_StickyEntity = {};
     }
 }
 
-void SplineTool::OnKeyEvent(const SceneKeyEvent& event)
+bool SplineTool::OnKeyEvent(const SceneKeyEvent& event)
 {
-    if (!event.pressed)
-        return;
-
-    // Escape: cancel current stroke mid-drag. The Scene View sends the input layer's key codes.
-    if (static_cast<int>(event.keyCode) == Input::kKeyCode_Escape)
-    {
-        CancelStroke();
-        return;
-    }
+    // Escape cancels the current stroke mid-drag. The Scene View sends the input layer's key codes.
+    if (!event.pressed || static_cast<int>(event.keyCode) != Input::kKeyCode_Escape)
+        return false;
+    CancelStroke();
+    return true;
 }
 
 void SplineTool::GatherGizmos(GizmoCollector& collector)
@@ -764,7 +804,7 @@ void SplineTool::GatherGizmos(GizmoCollector& collector)
     collector.AddGizmo(&m_Gizmo);
 }
 
-bool SplineTool::GetActiveControlWorldPosition(ECS::World& boundWorld, Vector3& outWorldPosition)
+bool SplineTool::GetActiveControlWorldPosition(ECS::World& boundWorld, Mathematics::WorldPosition& outWorldPosition)
 {
     const auto state = AcquireSplineInteractionState(boundWorld);
     const SplineSelection& sel = state->Selection();
@@ -800,12 +840,14 @@ bool SplineTool::GetActiveControlWorldPosition(ECS::World& boundWorld, Vector3& 
 
     if (const auto* xf = world->GetComponent<Components::WorldTransform>(active.Entity))
     {
-        const Mathematics::Matrix4x4 worldM = xf->ToMatrix4x4(xf->GetPosition() - Mathematics::WorldPosition{});
-        outWorldPosition = worldM.TransformPoint(local);
+        // The knot is placed in the sector of the entity, whose origin is the world origin in sector (0,0,0).
+        const Mathematics::WorldPosition frame = PointerAnchorOf(xf->GetPosition());
+        const Mathematics::Matrix4x4 frameM = xf->ToMatrix4x4(xf->GetPosition() - frame);
+        outWorldPosition = frame + frameM.TransformPoint(local);
     }
     else
     {
-        outWorldPosition = local;
+        outWorldPosition = Mathematics::WorldPosition::FromVector3(local);
     }
     return true;
 }
@@ -815,7 +857,7 @@ void SplineTool::SyncTransformGizmoTarget()
     if (!m_TransformTool)
         return;
 
-    Vector3 pos;
+    Mathematics::WorldPosition pos;
     if (!GetActiveControlWorldPosition(m_State->World(), pos))
     {
         m_TransformTool->ClearExternalPointTarget();
@@ -823,7 +865,7 @@ void SplineTool::SyncTransformGizmoTarget()
     }
 
     m_TransformTool->SetExternalPointTarget({
-        [this](Vector3& outWorldPosition) -> bool
+        [this](Mathematics::WorldPosition& outWorldPosition) -> bool
         {
             return GetActiveControlWorldPosition(m_State->World(), outWorldPosition);
         },
@@ -927,7 +969,7 @@ void SplineTool::BeginSelectedControlTransformEdit(const char* editName)
         dc.HasTransform = xf != nullptr;
         if (xf)
         {
-            dc.WorldMatrix = xf->ToMatrix4x4(xf->GetPosition() - Mathematics::WorldPosition{});
+            dc.WorldMatrix = xf->ToMatrix4x4(xf->GetPosition() - m_Frame);
             dc.InverseWorldMatrix = Mathematics::Inverse(dc.WorldMatrix);
         }
         dc.StartWorldPosition = dc.ToWorld(point.Position);
@@ -960,7 +1002,7 @@ void SplineTool::BeginSelectedControlTransformEdit(const char* editName)
         const char* label = (editName && *editName) ? editName : "Transform Spline Control";
         m_SplineDragUndo = m_UndoRedo->BeginInteractiveEdit(
             label,
-            MakeSplinesEditableSnapshotTarget(splineService, undoSplines, world, m_ChangeNotifications, label));
+            MakeSplinesEditableSnapshotTarget(splineService, undoSplines, world, m_ChangeNotifications));
     }
 }
 
@@ -1064,6 +1106,9 @@ void SplineTool::ClearSelectedControlTransformEdit()
 
 void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
 {
+    if (m_UndoRedo)
+        m_UndoRedo->CommitPendingEdit();
+
     const auto& points = m_ClickPoints;
     auto* world = &m_State->World();
     if (points.size() < 2 || !world)
@@ -1132,7 +1177,7 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
     if (!closed)
     {
         if (const auto snap = FindNetworkSnap(pointsCopy.back(), releaseRay, {}))
-            pointsCopy.back() = snap->Point;
+            pointsCopy.back() = FromNetworkPoint(snap->Point);
     }
 
     const bool undoNewSplineEntity = static_cast<bool>(m_UndoRedo) && world;
@@ -1183,7 +1228,7 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
 
     Components::Transform xf{};
     xf.SetIdentity();
-    xf.Position = Mathematics::WorldPosition::FromVector3(pointsCopy[0]);
+    xf.Position = m_Frame + pointsCopy[0];
     world->AddComponentImmediate(entity, xf);
 
     Components::Name nm{};
@@ -1197,15 +1242,6 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
     splineComp.DefaultRadius = defaultRadius;
     world->AddComponentImmediate(entity, splineComp);
 
-    // Notify the editor so the hierarchy panel refreshes.
-    if (m_ChangeNotifications)
-    {
-        Editor::EditorChangeNotifications::WorldStructureChangedEvent e{};
-        e.world = world;
-        e.kind = Editor::EditorChangeNotifications::ChangeKind::Commit;
-        m_ChangeNotifications->NotifyWorldStructureChanged(e);
-    }
-
     if (undoNewSplineEntity && m_UndoRedo)
     {
         std::vector<uint8_t> worldAfter = world->SerializeWorld();
@@ -1216,9 +1252,12 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
                 world,
                 m_ChangeNotifications,
                 std::move(worldUndoBefore),
-                std::move(worldAfter)));
+                std::move(worldAfter)),
+                Editor::WorldStructureNotifier(m_ChangeNotifications, world));
         }
     }
+    else
+        Editor::NotifyWorldStructure(m_ChangeNotifications, world);
 
     if (m_OnSplineCreated)
         m_OnSplineCreated(entity);
@@ -1236,7 +1275,7 @@ void SplineTool::CancelStroke()
     m_HasStroke = false;
     m_StrokeCloseLoopLatched = false;
     m_StrokeCloseLoopArmed = false;
-    m_StickyEntityId = 0;
+    m_StickyEntity = {};
     m_SelectedPointIndex = -1;
     m_Gizmo.SetPoints({});
     m_Gizmo.SetSelectedIndex(-1);
@@ -1281,7 +1320,8 @@ std::optional<SplineECS::SplineSnapTarget> SplineTool::FindNetworkSnap(const Vec
     SplineECS::SplineNetwork* network = SplineECS::SplineNetwork::TryGet();
     if (!network || !Editor::SplineEditorSettings::Get().GetAutoConnect())
         return std::nullopt;
-    return network->FindSnapTarget(m_State->World(), point, SplineSnapReach(ray, point), exclude);
+    // The tool's point is an offset from its frame: it widens exactly for the network's query.
+    return network->FindSnapTarget(m_State->World(), m_Frame + point, SplineSnapReach(ray, point), exclude);
 }
 
 void SplineTool::ShowNetworkSnap(const std::optional<SplineECS::SplineSnapTarget>& snap)
@@ -1398,6 +1438,8 @@ bool FindBestControlOnSpline(ECS::World* world,
                              bool smartDist,
                              SplineControlPick& best)
 {
+    // Spline points are 32-bit offsets from the event's anchor: the anchor ray meets them.
+    const GizmoRay eventRay = event.AnchorRay;
     if (!world || !splineService || !entity.IsValid() || !world->IsValid(entity))
         return false;
 
@@ -1414,7 +1456,7 @@ bool FindBestControlOnSpline(ECS::World* world,
     const auto* xf = world->GetComponent<Components::WorldTransform>(entity);
     Mathematics::Matrix4x4 worldM;
     if (xf)
-        worldM = xf->ToMatrix4x4(xf->GetPosition() - Mathematics::WorldPosition{});
+        worldM = xf->ToMatrix4x4(xf->GetPosition() - event.Anchor);
 
     const auto& pts = data->Points;
     const uint32 n = static_cast<uint32>(pts.size());
@@ -1423,8 +1465,8 @@ bool FindBestControlOnSpline(ECS::World* world,
     {
         float32 t = 0.0f;
         const Vector3 worldPt = xf ? worldM.TransformPoint(pts[i].Position) : pts[i].Position;
-        const float32 pickR = knotBase * PickScreenScale(event.ray, worldPt, constScreen, smartDist);
-        const float32 d = RayPointDistSq(event.ray, worldPt, t);
+        const float32 pickR = knotBase * PickScreenScale(eventRay, worldPt, constScreen, smartDist);
+        const float32 d = RayPointDistSq(eventRay, worldPt, t);
         if (d < pickR * pickR && t < best.RayT)
         {
             best = {entity, handle, 1, static_cast<int32>(i), d, t};
@@ -1440,8 +1482,8 @@ bool FindBestControlOnSpline(ECS::World* world,
             if (xf) hIn = worldM.TransformPoint(hIn);
             const float32 hPickR =
                 handleBase * kBezierHandlePickRadiusScale *
-                PickScreenScale(event.ray, hIn, constScreen, smartDist);
-            const float32 dh = RayPointDistSq(event.ray, hIn, t);
+                PickScreenScale(eventRay, hIn, constScreen, smartDist);
+            const float32 dh = RayPointDistSq(eventRay, hIn, t);
             if (dh < hPickR * hPickR && t < best.RayT)
             {
                 best = {entity, handle, 2, static_cast<int32>(i), dh, t};
@@ -1454,8 +1496,8 @@ bool FindBestControlOnSpline(ECS::World* world,
             if (xf) hOut = worldM.TransformPoint(hOut);
             const float32 hPickR =
                 handleBase * kBezierHandlePickRadiusScale *
-                PickScreenScale(event.ray, hOut, constScreen, smartDist);
-            const float32 dh = RayPointDistSq(event.ray, hOut, t);
+                PickScreenScale(eventRay, hOut, constScreen, smartDist);
+            const float32 dh = RayPointDistSq(eventRay, hOut, t);
             if (dh < hPickR * hPickR && t < best.RayT)
             {
                 best = {entity, handle, 3, static_cast<int32>(i), dh, t};
@@ -1503,98 +1545,105 @@ std::vector<ECS::EntityHandle> CollectEditableSplineEntities(
     return entities;
 }
 
+// What a multi-spline undo step keeps: the spline service and each spline with its entity.
+struct MultiSplineEditTarget
+{
+    SplineECS::SplineService* Service = nullptr;
+    std::vector<std::pair<ECS::EntityHandle, SplineECS::SplineHandle>> Splines;
+    ECS::World* World = nullptr;
+    Editor::EditorChangeNotifications* Notifications = nullptr;
+};
+
+bool CaptureMultiSplineEdit(const MultiSplineEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    out.clear();
+    const uint32_t count = static_cast<uint32_t>(target.Splines.size());
+    out.resize(4u);
+    std::memcpy(out.data(), &count, 4u);
+    for (const auto& entry : target.Splines)
+    {
+        UndoRedoService::SnapshotTarget::Snapshot one;
+        const auto currentHandle = Editor::SplineUndo::ResolveSplineUndoHandle(target.World, entry.first, entry.second);
+        const auto* data = target.Service ? target.Service->GetSplineData(currentHandle) : nullptr;
+        if (!Editor::SplineUndo::EncodeSplineConfig(data, one))
+            return false;
+        const uint32_t bytes = static_cast<uint32_t>(one.size());
+        const size_t oldSize = out.size();
+        out.resize(oldSize + 4u + one.size());
+        std::memcpy(out.data() + oldSize, &bytes, 4u);
+        std::memcpy(out.data() + oldSize + 4u, one.data(), one.size());
+    }
+    return true;
+}
+
+bool ApplyMultiSplineEdit(const MultiSplineEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& snap)
+{
+    if (snap.size() < 4u)
+        return false;
+    uint32_t count = 0;
+    std::memcpy(&count, snap.data(), 4u);
+    if (count != target.Splines.size())
+        return false;
+
+    size_t offset = 4u;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (offset + 4u > snap.size())
+            return false;
+        uint32_t bytes = 0;
+        std::memcpy(&bytes, snap.data() + offset, 4u);
+        offset += 4u;
+        if (offset + bytes > snap.size())
+            return false;
+
+        UndoRedoService::SnapshotTarget::Snapshot one(bytes);
+        if (bytes > 0u)
+            std::memcpy(one.data(), snap.data() + offset, bytes);
+        offset += bytes;
+
+        Spline::SplineData restored{};
+        if (!Editor::SplineUndo::DecodeSplineConfig(one, restored))
+            return false;
+        const auto currentHandle =
+            Editor::SplineUndo::ResolveSplineUndoHandle(target.World, target.Splines[i].first, target.Splines[i].second);
+        auto* data = target.Service ? target.Service->GetSplineData(currentHandle) : nullptr;
+        if (!data)
+            return false;
+        *data = std::move(restored);
+        data->MarkDirty();
+        target.Service->RebuildCache(currentHandle);
+    }
+    return offset == snap.size();
+}
+
+void NotifyMultiSplineEdit(const MultiSplineEditTarget& target, Editor::EditorChangeNotifications::ChangeKind kind)
+{
+    if (!target.Notifications)
+        return;
+    for (const auto& entry : target.Splines)
+        target.Notifications->NotifyComponentChange<Components::SplineComponent>(target.World, entry.first, kind);
+}
+
 UndoRedoService::SnapshotTarget MakeMultiSplineEditableSnapshotTarget(
     SplineECS::SplineService* splineService,
     const std::vector<std::pair<ECS::EntityHandle, SplineECS::SplineHandle>>& splines,
     ECS::World* world,
-    Editor::EditorChangeNotifications* notifications,
-    const std::string& label)
+    Editor::EditorChangeNotifications* notifications)
 {
-    UndoRedoService::SnapshotTarget target;
-    target.debugLabel = label;
-
-    target.Capture = [splineService, splines, world](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-    {
-        out.clear();
-        const uint32_t count = static_cast<uint32_t>(splines.size());
-        out.resize(4u);
-        std::memcpy(out.data(), &count, 4u);
-        for (const auto& entry : splines)
-        {
-            UndoRedoService::SnapshotTarget::Snapshot one;
-            const auto currentHandle = Editor::SplineUndo::ResolveSplineUndoHandle(world, entry.first, entry.second);
-            const auto* data = splineService ? splineService->GetSplineData(currentHandle) : nullptr;
-            if (!Editor::SplineUndo::EncodeSplineConfig(data, one))
-                return false;
-            const uint32_t bytes = static_cast<uint32_t>(one.size());
-            const size_t oldSize = out.size();
-            out.resize(oldSize + 4u + one.size());
-            std::memcpy(out.data() + oldSize, &bytes, 4u);
-            std::memcpy(out.data() + oldSize + 4u, one.data(), one.size());
-        }
-        return true;
-    };
-
-    target.Apply = [splineService, splines, world](const UndoRedoService::SnapshotTarget::Snapshot& snap) -> bool
-    {
-        if (snap.size() < 4u)
-            return false;
-        uint32_t count = 0;
-        std::memcpy(&count, snap.data(), 4u);
-        if (count != splines.size())
-            return false;
-
-        size_t offset = 4u;
-        for (uint32_t i = 0; i < count; ++i)
-        {
-            if (offset + 4u > snap.size())
-                return false;
-            uint32_t bytes = 0;
-            std::memcpy(&bytes, snap.data() + offset, 4u);
-            offset += 4u;
-            if (offset + bytes > snap.size())
-                return false;
-
-            UndoRedoService::SnapshotTarget::Snapshot one(bytes);
-            if (bytes > 0u)
-                std::memcpy(one.data(), snap.data() + offset, bytes);
-            offset += bytes;
-
-            Spline::SplineData restored{};
-            if (!Editor::SplineUndo::DecodeSplineConfig(one, restored))
-                return false;
-            const auto currentHandle = Editor::SplineUndo::ResolveSplineUndoHandle(world, splines[i].first, splines[i].second);
-            auto* data = splineService ? splineService->GetSplineData(currentHandle) : nullptr;
-            if (!data)
-                return false;
-            *data = std::move(restored);
-            data->MarkDirty();
-            splineService->RebuildCache(currentHandle);
-        }
-        return offset == snap.size();
-    };
-
-    target.Notify = [world, splines, notifications](Editor::EditorChangeNotifications::ChangeKind kind)
-    {
-        if (!notifications)
-            return;
-        for (const auto& entry : splines)
-            notifications->NotifyComponentChange<Components::SplineComponent>(world, entry.first, kind);
-    };
-
-    return target;
+    return UndoRedoService::SnapshotTarget(MultiSplineEditTarget{splineService, splines, world, notifications},
+                                           &CaptureMultiSplineEdit, &ApplyMultiSplineEdit, &NotifyMultiSplineEdit);
 }
 
 // The undo target of an edit over `splines`: one spline takes the single-spline target, more take the multi-spline one.
 UndoRedoService::SnapshotTarget MakeSplinesEditableSnapshotTarget(
     SplineECS::SplineService* splineService,
     const std::vector<std::pair<ECS::EntityHandle, SplineECS::SplineHandle>>& splines,
-    ECS::World* world, Editor::EditorChangeNotifications* notifications, const std::string& label)
+    ECS::World* world, Editor::EditorChangeNotifications* notifications)
 {
     if (splines.size() == 1u)
         return Editor::SplineUndo::MakeSplineEditableSnapshotTarget(splineService, splines.front().second, world,
-                                                                    splines.front().first, notifications, label);
-    return MakeMultiSplineEditableSnapshotTarget(splineService, splines, world, notifications, label);
+                                                                    splines.front().first, notifications);
+    return MakeMultiSplineEditableSnapshotTarget(splineService, splines, world, notifications);
 }
 
 } // namespace
@@ -1716,7 +1765,7 @@ bool SplineTool::DeleteSelectedControlPoints()
     {
         edit = m_UndoRedo->BeginInteractiveEdit(
             editName,
-            MakeSplinesEditableSnapshotTarget(splineService, undoSplines, world, m_ChangeNotifications, editName));
+            MakeSplinesEditableSnapshotTarget(splineService, undoSplines, world, m_ChangeNotifications));
     }
 
     ECS::EntityHandle survivorEntity{};
@@ -1825,6 +1874,8 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
                                   bool hit,
                                   const Vector3& hitPos)
 {
+    // Spline points are 32-bit offsets from the event's anchor: the anchor ray meets them.
+    const GizmoRay eventRay = event.AnchorRay;
     (void)hit;
     (void)hitPos;
     if (event.phase != PointerPhase::Down || event.button != PointerButton::Left)
@@ -1973,7 +2024,7 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
         dc.HasTransform = xf != nullptr;
         if (xf)
         {
-            dc.WorldMatrix = xf->ToMatrix4x4(xf->GetPosition() - Mathematics::WorldPosition{});
+            dc.WorldMatrix = xf->ToMatrix4x4(xf->GetPosition() - m_Frame);
             dc.InverseWorldMatrix = Mathematics::Inverse(dc.WorldMatrix);
         }
         dc.StartWorldPosition = dc.ToWorld(point.Position);
@@ -2005,17 +2056,17 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
     }
 
     m_EditDragPlaneOrigin = m_EditDragAnchorWorld;
-    m_EditDragPlaneNormal = event.cameraForward;
+    m_EditDragPlaneNormal = event.CameraForward;
     if (!NormalizeVector(m_EditDragPlaneNormal))
     {
-        m_EditDragPlaneNormal = Vector3(event.ray.direction.x, event.ray.direction.y, event.ray.direction.z);
+        m_EditDragPlaneNormal = Vector3(eventRay.direction.x, eventRay.direction.y, eventRay.direction.z);
         if (!NormalizeVector(m_EditDragPlaneNormal))
             m_EditDragPlaneNormal = Vector3(0.0f, 0.0f, 1.0f);
     }
     {
         float32 rayT = 0.0f;
         Vector3 planeHit;
-        if (Mathematics::IntersectRayPlane(event.ray, m_EditDragPlaneOrigin, m_EditDragPlaneNormal, rayT, planeHit) &&
+        if (Mathematics::IntersectRayPlane(eventRay, m_EditDragPlaneOrigin, m_EditDragPlaneNormal, rayT, planeHit) &&
             rayT >= 0.0f)
         {
             m_EditDragPointerOffsetWorld = m_EditDragAnchorWorld - planeHit;
@@ -2028,7 +2079,7 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
     {
         m_SplineDragUndo = m_UndoRedo->BeginInteractiveEdit(
             "Edit Spline",
-            MakeSplinesEditableSnapshotTarget(splineService, undoSplines, world, m_ChangeNotifications, "Edit Spline"));
+            MakeSplinesEditableSnapshotTarget(splineService, undoSplines, world, m_ChangeNotifications));
     }
     return true;
 }
@@ -2037,6 +2088,8 @@ bool SplineTool::UpdateEditDrag(const ScenePointerEvent& event,
                                 bool hit,
                                 const Vector3& hitPos)
 {
+    // Spline points are 32-bit offsets from the event's anchor: the anchor ray meets them.
+    const GizmoRay eventRay = event.AnchorRay;
     if (m_EditDragKind == 0)
         return false;
 
@@ -2063,7 +2116,7 @@ bool SplineTool::UpdateEditDrag(const ScenePointerEvent& event,
         {
             float32 rayT = 0.0f;
             Vector3 planeHit;
-            if (!Mathematics::IntersectRayPlane(event.ray, m_EditDragPlaneOrigin, m_EditDragPlaneNormal, rayT, planeHit) ||
+            if (!Mathematics::IntersectRayPlane(eventRay, m_EditDragPlaneOrigin, m_EditDragPlaneNormal, rayT, planeHit) ||
                 rayT < 0.0f)
             {
                 return true;
@@ -2089,15 +2142,15 @@ bool SplineTool::UpdateEditDrag(const ScenePointerEvent& event,
             if (activeIt == m_EditDragControls.end())
                 return true;
 
-            if (std::abs(event.ray.direction.y) > 1e-6f)
+            if (std::abs(eventRay.direction.y) > 1e-6f)
             {
-                const float32 t = (activeIt->StartWorldPosition.y - event.ray.origin.y) /
-                                  event.ray.direction.y;
+                const float32 t = (activeIt->StartWorldPosition.y - eventRay.origin.y) /
+                                  eventRay.direction.y;
                 if (t >= 0.0f)
                 {
-                    currentAnchor = Vector3(event.ray.origin.x + event.ray.direction.x * t,
+                    currentAnchor = Vector3(eventRay.origin.x + eventRay.direction.x * t,
                                        activeIt->StartWorldPosition.y,
-                                       event.ray.origin.z + event.ray.direction.z * t);
+                                       eventRay.origin.z + eventRay.direction.z * t);
                 }
                 else
                     return true;
@@ -2121,9 +2174,9 @@ bool SplineTool::UpdateEditDrag(const ScenePointerEvent& event,
         if (IsDraggingOneEndKnot())
         {
             const EditDragControl& end = m_EditDragControls.front();
-            const auto snap = FindNetworkSnap(end.StartWorldPosition + deltaWorld, event.ray, end.Entity);
+            const auto snap = FindNetworkSnap(end.StartWorldPosition + deltaWorld, eventRay, end.Entity);
             if (snap)
-                deltaWorld = snap->Point - end.StartWorldPosition;
+                deltaWorld = FromNetworkPoint(snap->Point) - end.StartWorldPosition;
             ShowNetworkSnap(snap);
         }
         std::vector<SplineECS::SplineHandle> rebuilt;
@@ -2204,7 +2257,7 @@ bool SplineTool::UpdateEditDrag(const ScenePointerEvent& event,
                 {
                     const uint32 other = (dragged == 0) ? last : 0;
                     const Vector3 otherWorld = dc.ToWorld(data->Points[other].Position);
-                    const float32 reach = SplineSnapReach(event.ray, otherWorld);
+                    const float32 reach = SplineSnapReach(eventRay, otherWorld);
                     if ((dc.ToWorld(data->Points[dragged].Position) - otherWorld).LengthSquared() <= reach * reach)
                     {
                         const uint32 countBefore = static_cast<uint32>(data->Points.size());
@@ -2300,7 +2353,7 @@ bool SplineTool::TryExtendExistingSpline(std::vector<Vector3> stroke, const Gizm
             bool hasTransform = false;
             if (const auto* xf = world->GetComponent<Components::WorldTransform>(e))
             {
-                worldM = xf->ToMatrix4x4(xf->GetPosition() - Mathematics::WorldPosition{});
+                worldM = xf->ToMatrix4x4(xf->GetPosition() - m_Frame);
                 inverseWorldM = Mathematics::Inverse(worldM);
                 hasTransform = true;
             }
@@ -2349,7 +2402,7 @@ bool SplineTool::TryExtendExistingSpline(std::vector<Vector3> stroke, const Gizm
     if (best.strokeSide == 0)
     {
         if (const auto snap = FindNetworkSnap(stroke.back(), ray, best.entity))
-            stroke.back() = snap->Point;
+            stroke.back() = FromNetworkPoint(snap->Point);
     }
 
     // Assemble the ordered list of points to append. If the matching stroke
@@ -2502,6 +2555,8 @@ bool SplineTool::BeginMarquee(const ScenePointerEvent& event,
                               bool hit,
                               const Vector3& hitPos)
 {
+    // Spline points are 32-bit offsets from the event's anchor: the anchor ray meets them.
+    const GizmoRay eventRay = event.AnchorRay;
     (void)hit;
     // Build a click plane through the cursor hit position (or ray origin +
     // some distance along the ray if no hit) that faces the camera. Knot
@@ -2513,12 +2568,12 @@ bool SplineTool::BeginMarquee(const ScenePointerEvent& event,
     }
     else
     {
-        const Vector3 rd(event.ray.direction.x, event.ray.direction.y, event.ray.direction.z);
-        const Vector3 ro(event.ray.origin.x,    event.ray.origin.y,    event.ray.origin.z);
+        const Vector3 rd(eventRay.direction.x, eventRay.direction.y, eventRay.direction.z);
+        const Vector3 ro(eventRay.origin.x,    eventRay.origin.y,    eventRay.origin.z);
         planePoint = ro + rd * 50.0f;
     }
 
-    const Vector3 rd(event.ray.direction.x, event.ray.direction.y, event.ray.direction.z);
+    const Vector3 rd(eventRay.direction.x, eventRay.direction.y, eventRay.direction.z);
     // Plane normal faces the camera (opposite of ray direction).
     Vector3 n = rd * -1.0f;
     const float nLenSq = n.LengthSquared();
@@ -2555,6 +2610,8 @@ void SplineTool::UpdateMarquee(const ScenePointerEvent& event,
                                bool hit,
                                const Vector3& hitPos)
 {
+    // Spline points are 32-bit offsets from the event's anchor: the anchor ray meets them.
+    const GizmoRay eventRay = event.AnchorRay;
     (void)hit;
     (void)hitPos;
     if (!m_MarqueeActive)
@@ -2562,7 +2619,7 @@ void SplineTool::UpdateMarquee(const ScenePointerEvent& event,
 
     float rayT = 0.0f;
     Vector3 cur;
-    if (!Mathematics::IntersectRayPlane(event.ray, m_MarqueeStart, m_MarqueePlaneNormal, rayT, cur) ||
+    if (!Mathematics::IntersectRayPlane(eventRay, m_MarqueeStart, m_MarqueePlaneNormal, rayT, cur) ||
         rayT < 0.0f)
         return;
     m_MarqueeCurrent = cur;

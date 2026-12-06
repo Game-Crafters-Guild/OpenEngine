@@ -17,6 +17,7 @@
 #ifdef PLATFORM_MACOS
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
+#include <sys/mount.h>
 #endif
 
 namespace GameEngine
@@ -24,9 +25,33 @@ namespace GameEngine
 
 namespace
 {
-// Longest single wait in either watch loop. Debounced events fire at this
-// granularity, and m_ShouldStop is rechecked at least this often.
-constexpr uint32 kWatchLoopSliceMs = 50;
+#ifdef PLATFORM_WINDOWS
+// An owed rescan walks only after this long with no change record, so that the
+// burst of changes that failed the last walk has landed.
+constexpr std::chrono::milliseconds kOwedRescanQuietSpan{50};
+
+// A Win32 wait timeout for the deadline, rounded up so that the rounding never ends the wait early.
+DWORD MillisecondsUntil(std::chrono::steady_clock::time_point deadline)
+{
+    if (deadline == std::chrono::steady_clock::time_point::max())
+        return INFINITE;
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero())
+        return 0;
+    const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+    return static_cast<DWORD>(std::min<long long>(milliseconds, INFINITE - 1));
+}
+
+// The default Win32 timer period, rounded up: a timed wait can end up to this long before its deadline.
+constexpr std::chrono::milliseconds kWin32TimerTick{16};
+
+// True when a timed wait ended before the deadline, but by no more than one timer tick.
+bool EndedWithinATimerTick(std::chrono::steady_clock::time_point deadline)
+{
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    return remaining > std::chrono::steady_clock::duration::zero() && remaining <= kWin32TimerTick;
+}
+#endif
 
 // Build artifacts that can appear next to watched assets: the editor's own .pdb
 // and .ilk, and the .tmp siblings of atomic saves. Compared without case, because
@@ -126,6 +151,15 @@ constexpr CFAbsoluteTime kChangeSignalLatencySeconds = 0.05;
 
 bool FileWatcher::StartChangeSignal()
 {
+    // FSEvents reports only this computer's own writes on a network volume.
+    struct statfs volume{};
+    if (statfs(m_WatchDirectory.c_str(), &volume) != 0 || (volume.f_flags & MNT_LOCAL) == 0)
+        return false;
+    std::error_code resolveError;
+    m_NoticeRoot = std::filesystem::canonical(m_WatchDirectory, resolveError);
+    if (resolveError)
+        m_NoticeRoot = m_WatchDirectory;
+
     CFStringRef path = CFStringCreateWithCString(nullptr, m_WatchDirectory.c_str(),
                                                  kCFStringEncodingUTF8);
     if (path == nullptr)
@@ -138,27 +172,14 @@ bool FileWatcher::StartChangeSignal()
 
     FSEventStreamContext context{};
     context.info = this;
-    // The callback is a wake, not a source of events: it deliberately ignores
-    // the reported paths and flags, because the rescan below it is what decides
-    // what actually changed (and applies the extension/exclusion filters). That
-    // covers a report of dropped events too (kFSEventStreamEventFlagMustScanSubDirs,
-    // UserDropped, KernelDropped): it arrives through this callback like any
-    // other, and the rescan it wakes walks the whole tree.
-    auto onEvent = [](ConstFSEventStreamRef, void* info, size_t, void*,
-                      const FSEventStreamEventFlags*, const FSEventStreamEventId*)
-    {
-        auto* self = static_cast<FileWatcher*>(info);
-        {
-            std::lock_guard<std::mutex> lock(self->m_WakeMutex);
-            self->m_WakeRequested = true;
-        }
-        self->m_WakeCv.notify_one();
-    };
+    auto onEvent = [](ConstFSEventStreamRef, void* info, size_t count, void* eventPaths,
+                      const FSEventStreamEventFlags* flags, const FSEventStreamEventId*)
+    { static_cast<FileWatcher*>(info)->QueueChangeSignal(count, static_cast<const char* const*>(eventPaths), flags); };
 
     FSEventStreamRef stream = FSEventStreamCreate(
         nullptr, onEvent, &context, paths, kFSEventStreamEventIdSinceNow,
         kChangeSignalLatencySeconds,
-        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagWatchRoot);
     CFRelease(paths);
     if (stream == nullptr)
         return false;
@@ -168,7 +189,7 @@ bool FileWatcher::StartChangeSignal()
     FSEventStreamSetDispatchQueue(stream, queue);
     if (!FSEventStreamStart(stream))
     {
-        FSEventStreamSetDispatchQueue(stream, nullptr);
+        FSEventStreamInvalidate(stream);
         FSEventStreamRelease(stream);
         dispatch_release(queue);
         return false;
@@ -185,11 +206,9 @@ void FileWatcher::StopChangeSignal()
     {
         auto stream = static_cast<FSEventStreamRef>(m_ChangeSignalStream);
         FSEventStreamStop(stream);
-        // Stop + unschedule + invalidate prevent NEW callback invocations from
-        // being enqueued, but FSEvents does not document that any of them waits
-        // for a callback that is already executing — the drain below is what
-        // guarantees that.
-        FSEventStreamSetDispatchQueue(stream, nullptr);
+        // Invalidate while the stream still has its queue: FSEvents refuses it otherwise (FSEvents.h,
+        // FSEventStreamSetDispatchQueue), and a later stream of this process can then deliver nothing.
+        // Stop and invalidate do not wait for a callback that runs now; the drain below does.
         FSEventStreamInvalidate(stream);
         FSEventStreamRelease(stream);
         m_ChangeSignalStream = nullptr;
@@ -197,13 +216,55 @@ void FileWatcher::StopChangeSignal()
     if (m_ChangeSignalQueue != nullptr)
     {
         auto queue = static_cast<dispatch_queue_t>(m_ChangeSignalQueue);
-        // Serial queue: an empty synchronous block cannot start until a callback
-        // already on the queue has returned. After this line no callback can be
-        // touching `this` (it captures the watcher), so releasing the queue and
-        // tearing the watcher down is safe.
+        // Serial queue: this empty block runs only after a callback already on the queue returns.
+        // After it, no callback uses the watcher (the stream's context pointer), so the queue and the
+        // watcher can go.
         dispatch_sync_f(queue, nullptr, [](void*) {});
         dispatch_release(queue);
         m_ChangeSignalQueue = nullptr;
+    }
+}
+
+void FileWatcher::QueueChangeSignal(size_t count, const char* const* paths, const uint32* flags)
+{
+    // These flags say that FSEvents did not report every change, or that the root itself moved.
+    constexpr FSEventStreamEventFlags kLostChanges = kFSEventStreamEventFlagUserDropped |
+                                                     kFSEventStreamEventFlagKernelDropped |
+                                                     kFSEventStreamEventFlagRootChanged |
+                                                     kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount;
+    constexpr FSEventStreamEventFlags kFolderContentsMoved =
+        kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed;
+    constexpr FSEventStreamEventFlags kFileItem = kFSEventStreamEventFlagItemIsFile |
+                                                  kFSEventStreamEventFlagItemIsSymlink |
+                                                  kFSEventStreamEventFlagItemIsHardlink;
+    for (size_t eventIndex = 0; eventIndex < count; ++eventIndex)
+    {
+        const FSEventStreamEventFlags flag = flags[eventIndex];
+        if ((flag & kLostChanges) != 0)
+        {
+            QueueLostChanges();
+            continue;
+        }
+        ChangeNotice notice;
+        notice.Path = paths[eventIndex];
+        if ((flag & kFSEventStreamEventFlagMustScanSubDirs) != 0)
+            notice.Scope = NoticeScope::Subtree;
+        else if ((flag & kFSEventStreamEventFlagItemIsDir) != 0)
+        {
+            // A change to a folder's own attributes changes no file in it.
+            if ((flag & kFolderContentsMoved) == 0)
+                continue;
+            notice.Scope = NoticeScope::Subtree;
+        }
+        else if ((flag & kFileItem) != 0)
+            notice.Scope = NoticeScope::FileFolder;
+        else
+        {
+            // A report with no item type can name a file or a folder: read the path and its parent folder.
+            QueueChangeNotice(ChangeNotice{notice.Path, NoticeScope::FileFolder});
+            notice.Scope = NoticeScope::Folder;
+        }
+        QueueChangeNotice(std::move(notice));
     }
 }
 #endif // PLATFORM_MACOS
@@ -220,6 +281,10 @@ FileWatcher::FileWatcher()
 FileWatcher::~FileWatcher()
 {
     StopWatching();
+#ifdef PLATFORM_WINDOWS
+    if (m_StopEvent != nullptr)
+        CloseHandle(static_cast<HANDLE>(m_StopEvent));
+#endif
 }
 
 bool FileWatcher::StartWatching(const std::filesystem::path& directory, bool recursive)
@@ -232,13 +297,24 @@ bool FileWatcher::StartWatching(const std::filesystem::path& directory, bool rec
 
     if (!std::filesystem::exists(directory))
     {
-        Logger::Log::Error("Directory does not exist: {}", directory.string());
+        Logger::Log::Error("Directory does not exist: {}", PathToUtf8(directory));
         return false;
     }
 
     m_WatchDirectory = directory;
     m_Recursive = recursive;
     m_ShouldStop = false;
+#ifdef PLATFORM_WINDOWS
+    // Manual reset: a stop stays signalled until the next start.
+    if (m_StopEvent == nullptr)
+        m_StopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (m_StopEvent == nullptr)
+    {
+        Logger::Log::Error("FileWatcher: cannot create the stop event (error {})", GetLastError());
+        return false;
+    }
+    ResetEvent(static_cast<HANDLE>(m_StopEvent));
+#endif
 
     // Pre-compute normalized absolute base path once (read-only after this point).
     std::error_code ec;
@@ -252,7 +328,7 @@ bool FileWatcher::StartWatching(const std::filesystem::path& directory, bool rec
     m_WatchThread = std::thread(&FileWatcher::WatchingThread, this);
 
     Logger::Log::Debug("Started watching directory: {} (recursive: {})",
-                       directory.string(), recursive);
+                       PathToUtf8(directory), recursive);
     return true;
 }
 
@@ -271,13 +347,8 @@ void FileWatcher::StopWatching()
 
     Logger::Log::Debug("Stopping file watcher");
 
-    // join() has no timeout because no wait in the watch loop outlasts
-    // kWatchLoopSliceMs: the polling loop waits on m_WakeCv, which RequestStop
-    // ends at once, and the Windows loop rechecks m_ShouldStop after each
-    // WaitForSingleObject slice, and a scan ends at its next entry. Stop returns
-    // within one slice plus any callback already running. A new blocking call in
-    // either loop must keep that bound (a timed slice, or a wake from
-    // RequestStop), or stop hangs.
+    // RequestStop ends every wait in the watch loops at once: the timed and notice loops wait on m_WakeCv,
+    // the Windows loop also on m_StopEvent. Stop returns after a running callback; a new wait must end on it too.
     RequestStop();
     m_WatchThread.join();
 
@@ -302,6 +373,10 @@ void FileWatcher::RequestStop()
         m_WakeRequested = true;
     }
     m_WakeCv.notify_all();
+#ifdef PLATFORM_WINDOWS
+    if (m_StopEvent != nullptr)
+        SetEvent(static_cast<HANDLE>(m_StopEvent));
+#endif
 }
 
 void FileWatcher::AddExtensionFilter(const String& extension)
@@ -319,7 +394,7 @@ void FileWatcher::ClearExtensionFilters()
 void FileWatcher::WatchingThread()
 {
     Platform::SetCurrentThreadName("File Watcher");
-    Logger::Log::Debug("FileWatcher thread started for directory: {}", m_WatchDirectory.string());
+    Logger::Log::Debug("FileWatcher thread started for directory: {}", PathToUtf8(m_WatchDirectory));
 
 #ifdef PLATFORM_WINDOWS
     WatchWindows();
@@ -327,13 +402,23 @@ void FileWatcher::WatchingThread()
 #ifdef PLATFORM_MACOS
     // Owned by this thread so the stream's lifetime is strictly inside the
     // loop that its callback wakes.
-    const bool signalled = StartChangeSignal();
-    Logger::Log::Info("FileWatcher: polling every {} ms, FSEvents wake {}", m_PollingInterval,
-                      signalled ? "active" : "unavailable (poll interval is the only latency)");
-#endif
-    WatchPolling();
-#ifdef PLATFORM_MACOS
+    if (StartChangeSignal())
+    {
+        Logger::Log::Debug("FileWatcher: '{}' is read where FSEvents reports a change", PathToUtf8(m_WatchDirectory));
+        WatchNotices();
+    }
+    else
+    {
+        Logger::Log::Info("FileWatcher: no FSEvents stream for '{}' (it did not start, or the volume is not local); "
+                          "walking it every {} ms",
+                          PathToUtf8(m_WatchDirectory), m_PollingInterval);
+        WatchPolling();
+    }
     StopChangeSignal();
+#else
+    Logger::Log::Info("FileWatcher: no change notices are read on this platform; walking '{}' every {} ms",
+                      PathToUtf8(m_WatchDirectory), m_PollingInterval);
+    WatchPolling();
 #endif
 #endif
 
@@ -342,7 +427,7 @@ void FileWatcher::WatchingThread()
 
 bool FileWatcher::ShouldWatchFile(const std::filesystem::path& path) const
 {
-    return IsWatchedFileName(path.filename().string()) && !ShouldExcludeDirectory(path);
+    return IsWatchedFileName(PathToUtf8(path.filename())) && !ShouldExcludeDirectory(path);
 }
 
 bool FileWatcher::IsWatchedFileName(std::string_view fileName) const
@@ -351,8 +436,9 @@ bool FileWatcher::IsWatchedFileName(std::string_view fileName) const
     if (fileName == "AssetDatabase.assetdb" || fileName == "AssetDatabase.assetdb.tmp")
         return false;
 
-    // Hidden files (.DS_Store, .gitkeep), as AssetRegistry ignores them.
-    if (!fileName.empty() && fileName.front() == '.')
+    // Hidden files (.DS_Store, .gitkeep), as AssetRegistry ignores them. An asset root's
+    // .assetignore is watched: the registry loads its rules again when it changes.
+    if (!fileName.empty() && fileName.front() == '.' && !EqualsIgnoreCase(fileName, ".assetignore"))
         return false;
 
     // A build-artifact intermediate that passes takes the identity of the asset it replaces.
@@ -387,8 +473,9 @@ bool FileWatcher::ShouldExcludeDirectory(const std::filesystem::path& path) cons
         abs = path;
     abs = abs.lexically_normal();
 
+    // UTF-8, not the code page: a conversion through the code page throws for a name it cannot hold.
     String scratch;
-    return IsExcludedRelativePath(abs.lexically_relative(base).generic_string(), scratch);
+    return IsExcludedRelativePath(PathToUtf8(abs.lexically_relative(base)), scratch);
 }
 
 void FileWatcher::NotifyFileChange(const FileChangeEvent& event)
@@ -401,6 +488,17 @@ void FileWatcher::NotifyFileChange(const FileChangeEvent& event)
 }
 
 #ifdef PLATFORM_WINDOWS
+namespace
+{
+// Open a watch root for ReadDirectoryChangesW. INVALID_HANDLE_VALUE on failure; GetLastError gives the reason.
+HANDLE OpenWatchRoot(const std::filesystem::path& directory)
+{
+    return CreateFileW(directory.wstring().c_str(), FILE_LIST_DIRECTORY,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+}
+} // namespace
+
 uint32 FileWatcher::IssueDirectoryRead(void* directory, OVERLAPPED& overlapped, std::vector<uint8>& buffer)
 {
     // Reset overlapped state (except for the event handle) before re-issuing.
@@ -447,20 +545,11 @@ uint32 FileWatcher::IssueDirectoryRead(void* directory, OVERLAPPED& overlapped, 
 
 void FileWatcher::WatchWindows()
 {
-    // Open directory handle
-    HANDLE hDir = CreateFileW(
-        m_WatchDirectory.wstring().c_str(),
-        FILE_LIST_DIRECTORY,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-        nullptr);
-
+    HANDLE hDir = OpenWatchRoot(m_WatchDirectory);
     if (hDir == INVALID_HANDLE_VALUE)
     {
         DWORD error = GetLastError();
-        Logger::Log::Error("❌ Failed to open directory for watching: {} (error: {})", m_WatchDirectory.string(), error);
+        Logger::Log::Error("❌ Failed to open directory for watching: {} (error: {})", PathToUtf8(m_WatchDirectory), error);
         return;
     }
 
@@ -478,7 +567,7 @@ void FileWatcher::WatchWindows()
         return;
     }
 
-    Logger::Log::Debug("FileWatcher: ReadDirectoryChangesW armed for {}", m_WatchDirectory.string());
+    Logger::Log::Debug("FileWatcher: ReadDirectoryChangesW armed for {}", PathToUtf8(m_WatchDirectory));
 
     // Issue the first async read; then only re-issue after we have processed a completion.
     if (IssueDirectoryRead(hDir, overlapped, buffer) != ERROR_SUCCESS)
@@ -501,22 +590,80 @@ void FileWatcher::WatchWindows()
     catch (const std::filesystem::filesystem_error& e)
     {
         // A rescan then reports the files this walk missed as created.
-        Logger::Log::Error("FileWatcher: initial scan of '{}' failed: {}", m_WatchDirectory.string(), e.what());
+        Logger::Log::Error("FileWatcher: initial scan of '{}' failed: {}", PathToUtf8(m_WatchDirectory), e.what());
     }
 
     bool hasPendingRead = true;
+    // A reopen that keeps failing while the root is there logs once, until a reopen succeeds.
+    bool reopenFailureLogged = false;
     while (!m_ShouldStop.load())
     {
-        // Wait one slice so debounced events fire on time and m_ShouldStop is
-        // rechecked; nothing signals this event on stop.
-        DWORD waitResult = WaitForSingleObject(overlapped.hEvent, kWatchLoopSliceMs);
+        if (hDir == INVALID_HANDLE_VALUE)
+        {
+            // No handle: open the root again. Look for it once per poll interval; held deletes still fire,
+            // and a stop ends the wait at once. Nothing is walked until a request is armed.
+            WaitForNextPoll();
+            // A file at the root's path is not the root: it counts as not there.
+            std::error_code typeError;
+            const bool notAFolder = std::filesystem::exists(m_WatchDirectory, typeError) &&
+                                    !std::filesystem::is_directory(m_WatchDirectory, typeError);
+            if (m_ShouldStop.load() || notAFolder || !CheckWatchRootPresent())
+                continue;
+            hDir = OpenWatchRoot(m_WatchDirectory);
+            if (hDir == INVALID_HANDLE_VALUE)
+            {
+                const DWORD openError = GetLastError();
+                if (!reopenFailureLogged && CheckWatchRootPresent())
+                {
+                    reopenFailureLogged = true;
+                    Logger::Log::Warning("FileWatcher: '{}' is back but cannot be opened (error: {}); trying again "
+                                         "each poll interval",
+                                         PathToUtf8(m_WatchDirectory), openError);
+                }
+                continue;
+            }
+            reopenFailureLogged = false;
+            if (IssueDirectoryRead(hDir, overlapped, buffer) != ERROR_SUCCESS)
+            {
+                CloseHandle(hDir);
+                hDir = INVALID_HANDLE_VALUE;
+                if (m_ShouldStop.load() || CheckWatchRootPresent())
+                    break;
+                continue;
+            }
+            hasPendingRead = true;
+            // The request is armed before the walk, so a change made during the walk is in the walk or
+            // in the request. The walk reports what changed while the root was gone.
+            RescanAfterLostEvents();
+            continue;
+        }
 
-        // Fire any debounced events whose deadline has elapsed
+        // Sleep until a change record, stop, or the earliest deadline: a pending
+        // debounce, or an owed rescan's next walk after a quiet span.
+        auto rescanAt = std::chrono::steady_clock::time_point::max();
+        if (m_LostEventsRescanOwed)
+        {
+            const auto rescanDue = m_LastOwedRescanWalk + std::chrono::milliseconds(m_PollingInterval);
+            rescanAt = std::max(rescanDue, std::chrono::steady_clock::now() + kOwedRescanQuietSpan);
+        }
+        const auto wakeAt = std::min(NextDebounceDeadline(), rescanAt);
+        const HANDLE waitHandles[] = {overlapped.hEvent, static_cast<HANDLE>(m_StopEvent)};
+        NoteWaitStarted();
+        DWORD waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, MillisecondsUntil(wakeAt));
+        // A timeout that ends up to one timer tick early waits out the rest of the same deadline. A wait that
+        // ends earlier than that is not absorbed, so the debug count still sees it.
+        while (waitResult == WAIT_TIMEOUT && EndedWithinATimerTick(wakeAt))
+            waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, MillisecondsUntil(wakeAt));
+        NoteWaitEnded(waitResult == WAIT_OBJECT_0 || waitResult == WAIT_OBJECT_0 + 1, rescanAt);
+
         ProcessReadyDebouncedEvents();
+
+        if (waitResult == WAIT_OBJECT_0 + 1)
+            break; // RequestStop
 
         if (waitResult == WAIT_TIMEOUT)
         {
-            // A quiet slice: the burst a failed rescan walk ran into has likely
+            // A quiet span: the burst a failed rescan walk ran into has likely
             // landed, so an owed rescan walks again, at most once per poll interval.
             RetryOwedLostEventsRescan();
             continue; // keep waiting on the same pending read
@@ -527,10 +674,10 @@ void FileWatcher::WatchWindows()
             DWORD error = GetLastError();
             if (error == ERROR_OPERATION_ABORTED || m_ShouldStop.load())
             {
-                Logger::Log::Debug("WaitForSingleObject operation aborted (shutdown)");
+                Logger::Log::Debug("WaitForMultipleObjects operation aborted (shutdown)");
                 break;
             }
-            Logger::Log::Error("WaitForSingleObject failed: {}", error);
+            Logger::Log::Error("WaitForMultipleObjects failed: {}", error);
             break;
         }
 
@@ -582,20 +729,25 @@ void FileWatcher::WatchWindows()
         }
         if (issueError != ERROR_SUCCESS)
         {
-            break;
+            // The folder of this handle cannot be watched, whatever is now at the path. Close the handle
+            // first, because a deletion is not complete while a handle to the root is open, then reopen.
+            CloseHandle(hDir);
+            hDir = INVALID_HANDLE_VALUE;
+            continue;
         }
         hasPendingRead = true;
     }
 
     // Cancel any pending overlapped operations before cleanup
-    if (hasPendingRead)
+    if (hasPendingRead && hDir != INVALID_HANDLE_VALUE)
     {
         CancelIoEx(hDir, &overlapped);
     }
 
     // Cleanup
     CloseHandle(overlapped.hEvent);
-    CloseHandle(hDir);
+    if (hDir != INVALID_HANDLE_VALUE)
+        CloseHandle(hDir);
     Logger::Log::Debug("Windows file watching stopped");
 }
 
@@ -650,7 +802,7 @@ void FileWatcher::ProcessWindowsFileChanges(uint8* buffer, uint32 bufferSize)
             auto emit = [this](FileChangeEvent& event)
             {
                 Logger::Log::Debug("Windows file change detected: {} ({})",
-                                   event.Path.string(), static_cast<int>(event.Type));
+                                   PathToUtf8(event.Path), static_cast<int>(event.Type));
                 NotifyReportedChange(event);
             };
 
@@ -766,6 +918,7 @@ bool FileWatcher::ForEachWatchedFile(
 {
     // A stop is checked at every entry: a walk of a large tree takes hundreds of
     // milliseconds, and StopWatching waits for the walk.
+    m_DirectoriesOpened.fetch_add(1, std::memory_order_relaxed);
     if (m_Recursive)
     {
         std::filesystem::recursive_directory_iterator iter(m_WatchDirectory);
@@ -775,10 +928,14 @@ bool FileWatcher::ForEachWatchedFile(
             if (m_ShouldStop.load(std::memory_order_relaxed))
                 return false;
             const auto& entry = *iter;
-            if (entry.is_directory() && ShouldExcludeDirectory(entry.path()))
+            if (entry.is_directory())
             {
-                iter.disable_recursion_pending();
-                continue;
+                if (ShouldExcludeDirectory(entry.path()))
+                {
+                    iter.disable_recursion_pending();
+                    continue;
+                }
+                m_DirectoriesOpened.fetch_add(1, std::memory_order_relaxed);
             }
             if (entry.is_regular_file() && ShouldWatchFile(entry.path()))
                 visit(entry.path(), entry.last_write_time());
@@ -799,11 +956,31 @@ bool FileWatcher::ForEachWatchedFile(
 bool FileWatcher::ForEachWatchedFile(
     FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
 {
+    return ForEachWatchedFileUnder({}, true, visit);
+}
+
+bool FileWatcher::ForEachWatchedFileUnder(
+    const std::filesystem::path& folder, bool wholeSubtree,
+    FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
+{
     // A stop is checked at every entry: a walk of a large tree takes hundreds of
     // milliseconds, and StopWatching waits for the walk.
     DirectoryTreeWalk& walk = *m_Walk;
     const CloseWalkOnExit closeWalk(walk);
-    walk.Begin(m_WatchDirectory);
+    const bool descend = m_Recursive && wholeSubtree;
+    m_DirectoriesOpened.fetch_add(1, std::memory_order_relaxed);
+    try
+    {
+        walk.Begin(m_WatchDirectory, folder.native());
+    }
+    catch (const std::filesystem::filesystem_error& e)
+    {
+        // A folder that a notice named can be gone already: its files are gone with it.
+        const bool gone = e.code() == std::errc::no_such_file_or_directory || e.code() == std::errc::not_a_directory;
+        if (folder.empty() || !gone)
+            throw;
+        return true;
+    }
     while (walk.Next())
     {
         if (m_ShouldStop.load(std::memory_order_relaxed))
@@ -812,8 +989,11 @@ bool FileWatcher::ForEachWatchedFile(
         const DirectoryTreeWalk::EntryType type = walk.CurrentType();
         if (type == DirectoryTreeWalk::EntryType::Directory)
         {
-            if (m_Recursive && !IsExcludedRelativePath(walk.CurrentRelativePath(), m_ExclusionScratch))
+            if (descend && !IsExcludedRelativePath(walk.CurrentRelativePath(), m_ExclusionScratch))
+            {
+                m_DirectoriesOpened.fetch_add(1, std::memory_order_relaxed);
                 walk.Descend();
+            }
             continue;
         }
 
@@ -836,6 +1016,9 @@ bool FileWatcher::ForEachWatchedFile(
             IsExcludedRelativePath(walk.CurrentRelativePath(), m_ExclusionScratch))
             continue;
         const std::filesystem::file_time_type lastWrite = std::filesystem::last_write_time(walk.CurrentPath(), error);
+        // A file removed after its folder was listed is gone, as a file that was not listed.
+        if (error == std::errc::no_such_file_or_directory)
+            continue;
         if (error)
             throw std::filesystem::filesystem_error("last_write_time", walk.CurrentPath(), error);
         visit(walk.CurrentPath(), lastWrite);
@@ -917,7 +1100,7 @@ void FileWatcher::EraseSnapshotEntriesUnder(const std::filesystem::path& directo
 void FileWatcher::RescanAfterLostEvents()
 {
     Logger::Log::Warning("FileWatcher: change events under '{}' were lost; rescanning to report what changed",
-                         m_WatchDirectory.string());
+                         PathToUtf8(m_WatchDirectory));
 #ifdef PLATFORM_WINDOWS
     // An old name still waiting for its new one may have lost it. The rescan
     // reports that rename, or the deletion, itself.
@@ -939,7 +1122,7 @@ void FileWatcher::RescanAfterLostEvents()
         m_LastOwedRescanWalk = std::chrono::steady_clock::now();
         Logger::Log::Warning("FileWatcher: rescan of '{}' failed ({}); while the watcher is idle it walks again "
                              "once per poll interval, until a walk succeeds",
-                             m_WatchDirectory.string(), e.what());
+                             PathToUtf8(m_WatchDirectory), e.what());
     }
 }
 
@@ -963,7 +1146,7 @@ void FileWatcher::RetryOwedLostEventsRescan()
     }
     m_LostEventsRescanOwed = false;
     Logger::Log::Info("FileWatcher: the rescan of '{}' owed since events were lost has reported what changed",
-                      m_WatchDirectory.string());
+                      PathToUtf8(m_WatchDirectory));
 }
 
 void FileWatcher::WatchPolling()
@@ -982,28 +1165,8 @@ void FileWatcher::WatchPolling()
 
     while (!m_ShouldStop.load())
     {
-        std::error_code ec;
-        const bool present = std::filesystem::exists(m_WatchDirectory, ec) && !ec;
-        if (!present)
+        if (CheckWatchRootPresent())
         {
-            // A missing root is a state, not an error: an asset mount can be
-            // deleted and re-staged as a unit. Pause the poll so the walk does
-            // not throw every tick, and keep m_PolledFiles so the tree is diffed
-            // against it when the root returns rather than replayed as new.
-            if (!m_WatchDirectoryMissing)
-            {
-                m_WatchDirectoryMissing = true;
-                Logger::Log::Warning("FileWatcher: '{}' is gone; watching pauses until it returns",
-                                     m_WatchDirectory.string());
-            }
-        }
-        else
-        {
-            if (m_WatchDirectoryMissing)
-            {
-                m_WatchDirectoryMissing = false;
-                Logger::Log::Info("FileWatcher: '{}' is back; watching resumes", m_WatchDirectory.string());
-            }
             try
             {
                 PollOnce();
@@ -1021,28 +1184,288 @@ void FileWatcher::WatchPolling()
     }
 }
 
-void FileWatcher::WaitForNextPoll()
+bool FileWatcher::CheckWatchRootPresent()
 {
-    // Wait in debounce-sized slices so pending debounced events still fire on
-    // time, and cut the wait short as soon as a platform change signal arrives.
-    // The poll interval stays the upper bound, so a platform with no signal —
-    // or one that drops an event — behaves exactly as it did before.
-    uint32 remainingMs = m_PollingInterval;
-    while (remainingMs > 0 && !m_ShouldStop.load())
+    std::error_code ec;
+    const bool present = std::filesystem::exists(m_WatchDirectory, ec) && !ec;
+    if (!present)
     {
-        const uint32 sliceMs = std::min(remainingMs, kWatchLoopSliceMs);
-        bool woken = false;
+        // A missing root is a state, not an error: an asset mount can be deleted
+        // and re-staged as a unit. Keep m_PolledFiles so the tree is diffed
+        // against it when the root returns rather than replayed as new.
+        if (!m_WatchDirectoryMissing)
+        {
+            m_WatchDirectoryMissing = true;
+            Logger::Log::Warning("FileWatcher: '{}' is gone; watching pauses until it returns",
+                                 PathToUtf8(m_WatchDirectory));
+        }
+        return false;
+    }
+    if (m_WatchDirectoryMissing)
+    {
+        m_WatchDirectoryMissing = false;
+        Logger::Log::Info("FileWatcher: '{}' is back; watching resumes", PathToUtf8(m_WatchDirectory));
+    }
+    return true;
+}
+
+#ifndef PLATFORM_WINDOWS
+void FileWatcher::QueueChangeNotice(ChangeNotice notice)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_WakeMutex);
+        m_QueuedNotices.push_back(std::move(notice));
+        m_WakeRequested = true;
+    }
+    m_WakeCv.notify_one();
+}
+
+void FileWatcher::QueueLostChanges()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_WakeMutex);
+        m_QueuedLostChanges = true;
+        m_WakeRequested = true;
+    }
+    m_WakeCv.notify_one();
+}
+
+void FileWatcher::WatchNotices()
+{
+    try
+    {
+        SnapshotWatchedFiles();
+    }
+    catch (const std::filesystem::filesystem_error& e)
+    {
+        Logger::Log::Error("Error during initial file scan: {}", e.what());
+        return;
+    }
+
+    while (WaitForNotice())
+    {
+        try
+        {
+            ScanNoticedChanges();
+        }
+        catch (const std::filesystem::filesystem_error& e)
+        {
+            // A folder that cannot be read: the whole tree is read again, as after lost notices.
+            Logger::Log::Warning("FileWatcher: a notice under '{}' could not be read ({})",
+                                 PathToUtf8(m_WatchDirectory), e.what());
+            QueueLostChanges();
+        }
+    }
+}
+
+bool FileWatcher::WaitForNotice()
+{
+    // A wake on time (a debounced event or an owed rescan) is not a notice: wait again.
+    bool woken = false;
+    while (!woken)
+    {
+        // An owed rescan walks again one poll interval after its last walk, as RetryOwedLostEventsRescan gates it.
+        auto rescanDue = std::chrono::steady_clock::time_point::max();
+        if (m_LostEventsRescanOwed)
+            rescanDue = m_LastOwedRescanWalk + std::chrono::milliseconds(m_PollingInterval);
+        const auto wakeAt = std::min(NextDebounceDeadline(), rescanDue);
         {
             std::unique_lock<std::mutex> lock(m_WakeMutex);
-            woken = m_WakeCv.wait_for(lock, std::chrono::milliseconds(sliceMs),
-                                      [this] { return m_WakeRequested; });
+            const auto requested = [this] { return m_WakeRequested || m_ShouldStop.load(); };
+            NoteWaitStarted();
+            // With no deadline, only a notice or a stop wakes.
+            if (wakeAt == std::chrono::steady_clock::time_point::max())
+            {
+                m_WakeCv.wait(lock, requested);
+                woken = true;
+            }
+            else
+            {
+                woken = m_WakeCv.wait_until(lock, wakeAt, requested);
+            }
             m_WakeRequested = false;
         }
+        NoteWaitEnded(woken, rescanDue);
+        if (m_ShouldStop.load())
+            return false;
         ProcessReadyDebouncedEvents();
-        if (woken)
-            return;
-        remainingMs -= sliceMs;
+        RetryOwedLostEventsRescan();
     }
+    return true;
+}
+
+void FileWatcher::ScanNoticedChanges()
+{
+    bool lostChanges = false;
+    {
+        std::lock_guard<std::mutex> lock(m_WakeMutex);
+        m_TakenNotices.swap(m_QueuedNotices);
+        m_QueuedNotices.clear();
+        lostChanges = m_QueuedLostChanges;
+        m_QueuedLostChanges = false;
+    }
+
+    m_ScanFolders.clear();
+    for (const ChangeNotice& notice : m_TakenNotices)
+    {
+        // A path that cannot be placed under the root could hide any change: read the whole tree.
+        if (!AddNoticedFolder(notice))
+            lostChanges = true;
+    }
+    m_TakenNotices.clear();
+
+    if (!lostChanges && m_ScanFolders.empty())
+        return;
+    const bool wasMissing = m_WatchDirectoryMissing;
+    if (!CheckWatchRootPresent())
+        return;
+    if (lostChanges || wasMissing)
+    {
+        RescanAfterLostEvents();
+        return;
+    }
+    MergeScanFolders();
+    ScanFolders();
+}
+
+bool FileWatcher::AddNoticedFolder(const ChangeNotice& notice)
+{
+    std::filesystem::path relative = RelativePathUnderRoot(notice.Path, m_WatchDirectory);
+    if (relative.empty() && !m_NoticeRoot.empty())
+        relative = RelativePathUnderRoot(notice.Path, m_NoticeRoot);
+    const bool isRoot = notice.Path == m_WatchDirectory || (!m_NoticeRoot.empty() && notice.Path == m_NoticeRoot);
+    if (relative.empty() && !isRoot)
+        return false;
+
+    ScanFolder folder;
+    folder.Relative = notice.Scope == NoticeScope::FileFolder ? relative.parent_path() : relative;
+    folder.WholeSubtree = notice.Scope == NoticeScope::Subtree;
+    if (!m_Recursive)
+    {
+        // A watcher without subfolders reads only the root's own files.
+        if (!folder.Relative.empty())
+            return true;
+        folder.WholeSubtree = false;
+    }
+    if (!folder.Relative.empty() && IsExcludedRelativePath(PathToUtf8(folder.Relative), m_ExclusionScratch))
+        return true;
+    folder.Absolute = folder.Relative.empty() ? m_WatchDirectory : m_WatchDirectory / folder.Relative;
+    m_ScanFolders.push_back(std::move(folder));
+    return true;
+}
+
+void FileWatcher::MergeScanFolders()
+{
+    // A Subtree folder sorts before its own path's plain entry and before every folder under it.
+    std::sort(m_ScanFolders.begin(), m_ScanFolders.end(), [](const ScanFolder& a, const ScanFolder& b)
+              { return a.Relative != b.Relative ? a.Relative < b.Relative : a.WholeSubtree > b.WholeSubtree; });
+    size_t kept = 0;
+    for (size_t candidateIndex = 0; candidateIndex < m_ScanFolders.size(); ++candidateIndex)
+    {
+        const ScanFolder& candidate = m_ScanFolders[candidateIndex];
+        const bool covered = std::any_of(m_ScanFolders.begin(), m_ScanFolders.begin() + kept,
+                                         [&candidate](const ScanFolder& keptFolder)
+                                         {
+                                             if (keptFolder.Relative == candidate.Relative)
+                                                 return true;
+                                             return keptFolder.WholeSubtree &&
+                                                    (keptFolder.Relative.empty() ||
+                                                     !RelativePathUnderRoot(candidate.Relative, keptFolder.Relative).empty());
+                                         });
+        if (covered)
+            continue;
+        // A self-move would empty the paths.
+        if (kept != candidateIndex)
+            m_ScanFolders[kept] = std::move(m_ScanFolders[candidateIndex]);
+        ++kept;
+    }
+    m_ScanFolders.resize(kept);
+}
+
+void FileWatcher::ScanFolders()
+{
+    // As PollOnce: nothing is reported until every folder is read.
+    ++m_ScanNumber;
+    m_ScanModified.clear();
+    m_ScanAppeared.clear();
+    m_ScanAppearedByIdentity.clear();
+    const auto record = [this](const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
+    { RecordScannedFile(path, lastWrite); };
+    for (const ScanFolder& folder : m_ScanFolders)
+    {
+        if (!ForEachWatchedFileUnder(folder.Relative, folder.WholeSubtree, record))
+            return;
+    }
+    ReportScanChanges(true);
+}
+
+bool FileWatcher::IsInScanFolders(const std::filesystem::path& path) const
+{
+    // The walk and m_WatchDirectory / Relative spell a folder the same way, so a text compare
+    // is exact. It runs once per snapshot file per scan, so it allocates nothing.
+    const std::string_view text = path.native();
+    for (const ScanFolder& folder : m_ScanFolders)
+    {
+        std::string_view base = folder.Absolute.native();
+        if (base.ends_with('/'))
+            base.remove_suffix(1);
+        if (text.size() <= base.size() + 1 || !text.starts_with(base) || text[base.size()] != '/')
+            continue;
+        if (folder.WholeSubtree || text.find('/', base.size() + 1) == std::string_view::npos)
+            return true;
+    }
+    return false;
+}
+#endif
+
+void FileWatcher::WaitForNextPoll()
+{
+    // Sleep until a wake request, stop, the earliest pending debounce deadline or
+    // the next poll. A stop request ends the wait at once.
+    const auto pollDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(m_PollingInterval);
+    while (!m_ShouldStop.load())
+    {
+        const auto wakeAt = std::min(pollDue, NextDebounceDeadline());
+        bool signalled = false;
+        {
+            std::unique_lock<std::mutex> lock(m_WakeMutex);
+            NoteWaitStarted();
+            signalled = m_WakeCv.wait_until(lock, wakeAt, [this] { return m_WakeRequested; });
+            m_WakeRequested = false;
+        }
+        NoteWaitEnded(signalled, pollDue);
+        ProcessReadyDebouncedEvents();
+        if (signalled || std::chrono::steady_clock::now() >= pollDue)
+            return;
+    }
+}
+
+std::chrono::steady_clock::time_point FileWatcher::NextDebounceDeadline() const
+{
+    auto earliest = std::chrono::steady_clock::time_point::max();
+    for (const auto& pending : m_PendingEvents)
+        earliest = std::min(earliest, pending.second);
+    for (const auto& held : m_PendingDeletedEvents)
+        earliest = std::min(earliest, held.second.Deadline);
+    return earliest;
+}
+
+void FileWatcher::NoteWaitStarted()
+{
+#if GE_DEBUG_INSTRUMENTATION
+    m_WaitsStarted.fetch_add(1, std::memory_order_relaxed);
+#endif
+}
+
+void FileWatcher::NoteWaitEnded([[maybe_unused]] bool signalled,
+                                [[maybe_unused]] std::chrono::steady_clock::time_point periodicDue)
+{
+#if GE_DEBUG_INSTRUMENTATION
+    // Compared with what is due, not with the wait's own deadline, so a wait that ends before its deadline counts too.
+    const auto now = std::chrono::steady_clock::now();
+    if (!signalled && !m_ShouldStop.load() && now < periodicDue && now < NextDebounceDeadline())
+        m_WakesWithNothingDue.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 
 void FileWatcher::PollOnce()
@@ -1059,7 +1482,7 @@ void FileWatcher::PollOnce()
         { RecordScannedFile(path, lastWrite); });
     if (!walked)
         return;
-    ReportScanChanges();
+    ReportScanChanges(false);
 }
 
 void FileWatcher::RecordScannedFile(const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
@@ -1081,8 +1504,21 @@ void FileWatcher::RecordScannedFile(const std::filesystem::path& path, std::file
     m_ScanModified.push_back(ModifiedFile{&*previous, PolledFile{lastWrite, ReadFileIdentity(path), m_ScanNumber}});
 }
 
-void FileWatcher::ReportScanChanges()
+void FileWatcher::ReportScanChanges(bool inScanFoldersOnly)
 {
+#ifndef PLATFORM_WINDOWS
+    // A file that the scan did not read keeps its entry: mark it as found, so the gone pass skips it.
+    if (inScanFoldersOnly)
+    {
+        for (auto& [path, polled] : m_PolledFiles)
+        {
+            if (polled.LastScan != m_ScanNumber && !IsInScanFolders(path))
+                polled.LastScan = m_ScanNumber;
+        }
+    }
+#else
+    (void)inScanFoldersOnly;
+#endif
     for (const ModifiedFile& modified : m_ScanModified)
     {
         modified.Entry->second = modified.Scanned;
@@ -1127,7 +1563,7 @@ void FileWatcher::ReportScanChanges()
             event.Timestamp = renamed.Scanned.LastWrite;
             m_ScanAppearedByIdentity.erase(renamedTo);
             Logger::Log::Debug("FileWatcher: '{}' -> '{}' paired as a rename by file identity",
-                               event.OldPath.string(), event.Path.string());
+                               PathToUtf8(event.OldPath), PathToUtf8(event.Path));
         }
         else
         {
@@ -1182,7 +1618,7 @@ void FileWatcher::NotifyFileChangeDebounced(const FileChangeEvent& event)
         {
             Logger::Log::Debug("FileWatcher: '{}' reappeared before its Deleted fired "
                                "(replace-rename); suppressing the delete",
-                               event.Path.string());
+                               PathToUtf8(event.Path));
         }
 
         // Drop any pending debounced Modified event for this path (and oldPath for rename)
@@ -1208,7 +1644,7 @@ void FileWatcher::NotifyFileChangeDebounced(const FileChangeEvent& event)
     {
         Logger::Log::Debug("FileWatcher: '{}' reappeared before its Deleted fired "
                            "(replace-rename); suppressing the delete",
-                           event.Path.string());
+                           PathToUtf8(event.Path));
     }
 
     // Debounce Modified events to prevent multiple triggers.
@@ -1227,14 +1663,14 @@ void FileWatcher::NotifyFileChangeDebounced(const FileChangeEvent& event)
 
     if (shouldSchedule)
     {
-        Logger::Log::Debug("Debouncing file change event for: {} (too soon)", event.Path.string());
+        Logger::Log::Debug("Debouncing file change event for: {} (too soon)", PathToUtf8(event.Path));
         m_PendingEvents[event.Path] = now + DEBOUNCE_DELAY;
         return;
     }
 
     if (shouldFireNow)
     {
-        Logger::Log::Debug("File change event passed debounce check: {}", event.Path.string());
+        Logger::Log::Debug("File change event passed debounce check: {}", PathToUtf8(event.Path));
         m_Callback(event);
     }
 }
@@ -1269,7 +1705,7 @@ void FileWatcher::ProcessReadyDebouncedEvents()
             event.Type = FileChangeType::Modified;
             event.Timestamp = std::filesystem::file_time_type::clock::now();
 
-            Logger::Log::Debug("Firing debounced file change event: {}", path.string());
+            Logger::Log::Debug("Firing debounced file change event: {}", PathToUtf8(path));
 
             m_LastEventTimes[path] = now;
             m_Callback(event);
@@ -1295,7 +1731,7 @@ void FileWatcher::ProcessReadyDebouncedEvents()
     {
         if (m_Callback && ShouldWatchFile(event.Path))
         {
-            Logger::Log::Debug("Firing held Deleted event: {}", event.Path.string());
+            Logger::Log::Debug("Firing held Deleted event: {}", PathToUtf8(event.Path));
             m_LastEventTimes[event.Path] = now;
             m_Callback(event);
         }

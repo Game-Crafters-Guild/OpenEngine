@@ -251,6 +251,7 @@ std::vector<MirrorSource> TerrainParamsMirrorSources()
         {"terrain_grass_place.comp", grass + "/terrain_grass_place.comp"},
         {"terrain_grass_plan.comp", grass + "/terrain_grass_plan.comp"},
         {"terrain_grass_classify.comp", grass + "/terrain_grass_classify.comp"},
+        {"terrain_grass_wind.comp", grass + "/terrain_grass_wind.comp"},
     };
 }
 
@@ -331,17 +332,72 @@ TEST(CBTLayout, StructSizesMatchStd430)
     EXPECT_EQ(offsetof(CBTVertexData, Meta), 48u);
     EXPECT_EQ(offsetof(CBTVertexData, Sector0), 64u);
     EXPECT_EQ(offsetof(CBTVertexData, DeepTag), 88u);
-    // The scalar vec4 block (mat4 + 13 vec4 = 256B, the water plane last) is followed by the page
-    // vec4, the draw's height-chain vec4, the six sphere dirty-face rects (6 vec4 = 96B) and the
-    // surface extent.
-    EXPECT_EQ(sizeof(CBTFrameParams), 400u); // mat4 + 13 vec4 + page + height chain + face rects + extent
+    // The 256 B scalar block, then the page, height-chain and corner-residual vec4s, the six face dirty rects, the
+    // surface extent, the cull-view table (3 mat4, 3 vec4, one uvec4) and the planet center pair.
+    EXPECT_EQ(sizeof(CBTFrameParams), 704u); // ... + extent + 3 mat4 + 3 vec4 + uvec4 + 2 vec4
     EXPECT_EQ(offsetof(CBTFrameParams, PriorityParams), 224u); // last field before the water plane
     EXPECT_EQ(offsetof(CBTFrameParams, WaterPlane), 240u);
     EXPECT_EQ(offsetof(CBTFrameParams, PageParams), 256u); // appended after the scalar block
     EXPECT_EQ(offsetof(CBTFrameParams, HeightChain), 272u); // the draw's level rule, for the cull
-    EXPECT_EQ(offsetof(CBTFrameParams, SphereDirty), 288u);
-    EXPECT_EQ(offsetof(CBTFrameParams, SurfaceExtent), 384u); // CBTFrameSlot's last vec4
+    EXPECT_EQ(offsetof(CBTFrameParams, TerrainCornerResidual), 288u); // the exact planar corner
+    EXPECT_EQ(offsetof(CBTFrameParams, SphereDirty), 304u);
+    EXPECT_EQ(offsetof(CBTFrameParams, SurfaceExtent), 400u);
+    EXPECT_EQ(offsetof(CBTFrameParams, CullViewProjRel), 416u); // std140 mat4 array stride 64
+    EXPECT_EQ(offsetof(CBTFrameParams, CullViewEye), 608u);
+    EXPECT_EQ(offsetof(CBTFrameParams, CullViewInfo), 656u);
+    EXPECT_EQ(offsetof(CBTFrameParams, PlanetCenter), 672u);
+    EXPECT_EQ(offsetof(CBTFrameParams, PlanetCenterResidual), 688u); // CBTFrameSlot's last vec4
     EXPECT_EQ(offsetof(CBTBisectorData, Indices), 20u);
+}
+
+namespace
+{
+// True when cell (x, z) of pyramid level `level` is marked. Each level's bits follow the finer levels', row by row.
+bool CellMarked(const HeightChangeCells& cells, uint32_t level, uint32_t x, uint32_t z)
+{
+    uint32_t bit = z * (kHeightChangeCellSide >> level) + x;
+    for (uint32_t finer = 0; finer < level; ++finer)
+        bit += (kHeightChangeCellSide >> finer) * (kHeightChangeCellSide >> finer);
+    return ((cells.Words()[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
+}
+} // namespace
+
+// A rect marks the cell that each of its edges lies on, at every pyramid level. Classify's rect test counts a box that
+// only touches an edge, so CBT_HeightCellsMeet must find a marked cell for that box too.
+TEST(CBTLayout, HeightChangeCellsMarkTheCellEachEdgeOfARectLiesOnAtEveryLevel)
+{
+    HeightChangeCells cells;
+    // edges on the low sides of cells 64 and 128
+    cells.Mark(GameEngine::Mathematics::Rect::FromEdges(0.25f, 0.25f, 0.5f, 0.5f));
+    for (uint32_t level = 0; level < kHeightChangeLevels; ++level)
+    {
+        EXPECT_TRUE(CellMarked(cells, level, 64u >> level, 64u >> level)) << "low edge, level " << level;
+        EXPECT_TRUE(CellMarked(cells, level, 128u >> level, 128u >> level)) << "high edge, level " << level;
+    }
+    EXPECT_FALSE(CellMarked(cells, 0u, 63u, 64u)) << "a cell outside the rect was marked";
+    EXPECT_FALSE(CellMarked(cells, 0u, 129u, 128u)) << "a cell outside the rect was marked";
+}
+
+// A zero-area rect marks the cell under it and counts as a change, but the bounds grow only by rects with area: alone it
+// re-evaluates nothing (HasArea), and beside a rect with area the bounds are that rect's.
+TEST(CBTLayout, HeightChangeCellsCountAZeroAreaMarkButKeepItOutOfTheBounds)
+{
+    HeightChangeCells cells;
+    cells.Mark(GameEngine::Mathematics::Rect{0.75f, 0.25f, 0.0f, 0.0f}); // the low corner of cell (192, 64)
+    EXPECT_TRUE(cells.AnyCellMarked());
+    EXPECT_FALSE(cells.HasArea());
+    EXPECT_TRUE(cells.Bounds().IsEmpty());
+    EXPECT_TRUE(CellMarked(cells, 0u, 192u, 64u)) << "the cell under the point";
+    EXPECT_FALSE(CellMarked(cells, 0u, 191u, 64u));
+    EXPECT_FALSE(CellMarked(cells, 0u, 192u, 63u));
+    HeightChangeCells united;
+    united.Unite(cells);
+    EXPECT_TRUE(united.AnyCellMarked()) << "a zero-area change survives a union";
+
+    const GameEngine::Mathematics::Rect area = GameEngine::Mathematics::Rect::FromEdges(0.125f, 0.125f, 0.25f, 0.25f);
+    cells.Mark(area);
+    EXPECT_EQ(cells.Bounds(), area) << "the zero-area rect stretched the bounds";
+    EXPECT_TRUE(CellMarked(cells, 0u, 192u, 64u)) << "the cell under the point stays marked";
 }
 
 // The surface-params buffer is CBT domain state only: the material palette that used to ride in it
@@ -351,8 +407,8 @@ TEST(CBTLayout, StructSizesMatchStd430)
 // GlslSurfaceStructsMatchCppStd430's job.
 TEST(CBTLayout, SurfaceParamsCarriesNoMaterialPalette)
 {
-    // No palette: the planet page tail follows the 96B scalar block directly.
-    EXPECT_EQ(sizeof(CBTSurfaceParams), 224u);
+    // No palette: the planet page tail and the planet's center follow the 96B scalar block directly.
+    EXPECT_EQ(sizeof(CBTSurfaceParams), 240u);
     EXPECT_EQ(offsetof(CBTSurfaceParams, PageAnchors), 96u);
     EXPECT_EQ(offsetof(CBTSurfaceParams, PageEye), 192u);
     EXPECT_LE(sizeof(CBTSurfaceParams), kCBTSurfaceParamsSlotStride); // still fits one ring slot
@@ -687,7 +743,7 @@ TEST(CBTLayout, PlanarMaterialsTapEveryMapOnceAtTheFootprintUV)
         << "the ground no longer clears the Planar bit on a sphere, where uv0 is a cube-face UV";
     // The frame the arm assumes: the footprint UV's x runs along world X and its y along world Z.
     EXPECT_TRUE(std::regex_search(
-        layout, std::regex(R"(vec2\s+CBT_TerrainToWorldXZ\(vec2\s+uv,\s*CBTFrameParams\s+fp\)\s*\{\s*return\s+fp\.terrainOrigin\.xy\s*\+\s*uv\s*\*\s*fp\.terrainSize\.xy\s*;)")))
+        layout, std::regex(R"(vec2\s+CBT_TerrainToWorldXZ\(vec2\s+uv,\s*CBTFrameParams\s+fp\)\s*\{\s*precise\s+vec2\s+world\s*=\s*fma\(\s*uv\s*,\s*fp\.terrainSize\.xy\s*,\s*fp\.terrainOrigin\.xy\s*\)\s*;)")))
         << "the footprint UV no longer maps (x, y) to world (X, Z) as written; re-derive the "
            "Planar normal arm's swizzle";
 
@@ -1125,6 +1181,7 @@ TEST(CBTLayout, GlslSurfaceStructsMatchCppStd430)
         {"PageAnchors", "ivec4", kCubeFaceCount6, offsetof(CBTSurfaceParams, PageAnchors)},
         {"PageEye", "vec4", 1, offsetof(CBTSurfaceParams, PageEye)},
         {"PageEyeRelative", "vec4", 1, offsetof(CBTSurfaceParams, PageEyeRelative)},
+        {"PlanetCenter", "vec4", 1, offsetof(CBTSurfaceParams, PlanetCenter)},
     };
     std::vector<GlslField> surfaceFields;
     ASSERT_TRUE(
@@ -1559,6 +1616,34 @@ TEST(CBTLayout, GlslSumTreeSharedDepthMatchesCpp)
 #endif
 }
 
+// Locks the text of the pool-pressure gate in Kernel_Reset, its one reader of pc.poolPressure and its place outside
+// every preprocessor arm, which CBTRenderFeature::ArmsPoolPressure restates for both heap arms. The CPU side that
+// fills the push constant is not locked here.
+TEST(CBTLayout, KernelPoolPressureGateMatchesArmsPoolPressure)
+{
+#if defined(CBT_SHADER_SOURCE_DIR)
+    const std::string src = StripLineComments(SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_kernels.comp"));
+    ASSERT_FALSE(src.empty()) << "cannot read cbt_kernels.comp";
+    const std::regex reader(R"(pc\.poolPressure\b)");
+    const auto readers = std::distance(std::sregex_iterator(src.begin(), src.end(), reader), std::sregex_iterator());
+    EXPECT_EQ(readers, 1) << "a second kernel reads pc.poolPressure: update CBTRenderFeature::ArmsPoolPressure";
+    const std::regex gate(R"(if\s*\(\s*pc\.poolPressure\s*!=\s*0u\s*&&\s*pc\.domainMode\s*!=\s*CBT_DOMAIN_SPHERICAL\s*&&)"
+                          R"(\s*pc\.classifyMode\s*==\s*CBT_CLASSIFY_SCREEN_SPACE\s*\))");
+    std::smatch gateMatch;
+    ASSERT_TRUE(std::regex_search(src, gateMatch, gate))
+        << "the pool-pressure gate of Kernel_Reset changed: update CBTRenderFeature::ArmsPoolPressure to match";
+    const size_t resetBegin = src.find("void Kernel_Reset()");
+    ASSERT_NE(resetBegin, std::string::npos) << "Kernel_Reset not found in cbt_kernels.comp";
+    const auto gateBegin = static_cast<size_t>(gateMatch.position(0));
+    ASSERT_LT(resetBegin, gateBegin) << "the pool-pressure gate is not inside Kernel_Reset";
+    const std::regex arm(R"((^|\n)\s*#\s*(if|ifdef|ifndef|elif|else)\b)");
+    EXPECT_FALSE(std::regex_search(src.substr(resetBegin, gateBegin - resetBegin), arm))
+        << "the pool-pressure gate sits in a preprocessor arm, so one heap arm can skip the controller";
+#else
+    GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
+#endif
+}
+
 // The decode-precision cap is single-sourced: kMaxDecodeSubdiv (CBTLayout.h) drives both host
 // clamp sites (TerrainProvisioning) and mirrors the shader guard CBT_MAX_NUM_SUBDIV in
 // cbt_layout.glsl (used by Kernel_VertexEval's `numSubdiv > CBT_MAX_NUM_SUBDIV` return). No
@@ -1786,6 +1871,12 @@ TEST(CBTLayout, GlslPressureConstantsMirrorCpp)
     lockUint("CBT_WQ_KEEP_FAILED_ADDED", kWQKeepFailedAdded);
     lockUint("CBT_KEEP_RETRY_MARGIN_DIVISOR", kKeepRetryMarginDivisor);
     EXPECT_LT(kWQKeepFailedAdded, kWQCounterSlots) << "the failed-probe memory sits outside the counter block";
+    lockUint("CBT_WQ_SPLIT_ADMIT_BINS", kWQSplitAdmitBins);
+    EXPECT_LT(kWQSplitAdmitBins, kWQCounterSlots) << "the admitted bin count sits outside the counter block";
+    lockUint("CBT_WQ_SPLIT_REFUSED_NEED", kWQSplitRefusedNeed);
+    EXPECT_LT(kWQSplitRefusedNeed, kWQCounterSlots) << "the refused split need sits outside the counter block";
+    lockUint("CBT_SPLIT_ADMIT_LEVELS", kSplitAdmitLevels);
+    lockUint("CBT_SPLIT_ADMIT_BUCKETS", kSplitAdmitBuckets);
 #else
     GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
 #endif
@@ -1832,6 +1923,37 @@ TEST(CBTLayout, GlslValidationCountersMatchCpp)
         EXPECT_NE(kernels.find(std::string("Validation[") + name + "] = 0u"), std::string::npos)
             << "Kernel_Reset must zero " << name << " every frame, or it accumulates across frames";
     }
+    // The work words and Validate's stamps: Kernel_Reset clears them in one loop, locked below with its bounds.
+    const std::pair<const char*, uint32_t> stamps[] = {
+        {"CBT_VALIDATION_WORK_WORDS_BEGIN", kValidationWorkWordsBegin},
+        {"CBT_VALIDATION_LIVE_DENOMINATOR", kValidationLiveDenominator},
+        {"CBT_VALIDATION_CURRENT_LINK_ERRORS", kValidationCurrentLinkErrors},
+        {"CBT_VALIDATION_RESET_PARITY", kValidationResetParity},
+        {"CBT_VALIDATION_TAIL_PARITY", kValidationTailParity},
+        {"CBT_VALIDATION_FIRST_FAILURE_DEPTHS", kValidationFirstFailureDepths},
+        {"CBT_VALIDATION_FAILURE_SAMPLES", kValidationFailureSamples},
+    };
+    for (const auto& [name, cppValue] : stamps)
+    {
+        std::smatch m;
+        const std::regex re(std::string("const\\s+uint\\s+") + name + R"(\s*=\s*([0-9]+)u?\s*;)");
+        ASSERT_TRUE(std::regex_search(layout, m, re)) << name << " not found in cbt_layout.glsl";
+        EXPECT_EQ(static_cast<uint32_t>(std::stoul(m[1].str())), cppValue)
+            << name << " drifted out of lockstep with its C++ mirror";
+        EXPECT_LT(cppValue, kValidationWords) << name << " sits outside the validation buffer";
+    }
+    std::smatch words;
+    ASSERT_TRUE(std::regex_search(layout, words, std::regex(R"(const\s+uint\s+CBT_VALIDATION_WORDS\s*=\s*([0-9]+)u?\s*;)")))
+        << "CBT_VALIDATION_WORDS not found in cbt_layout.glsl";
+    EXPECT_EQ(static_cast<uint32_t>(std::stoul(words[1].str())), kValidationWords)
+        << "CBT_VALIDATION_WORDS drifted out of lockstep with kValidationWords";
+    EXPECT_EQ(kValidationWorkWordsBegin, kValidationCompactCounter + 1u)
+        << "the work words must follow the four counters, or the clear loop skips a word";
+    const std::regex clearLoop(
+        R"(for\s*\(\s*uint\s+vw\s*=\s*CBT_VALIDATION_WORK_WORDS_BEGIN\s*;\s*vw\s*<\s*CBT_VALIDATION_WORDS\s*;)");
+    EXPECT_TRUE(std::regex_search(kernels, clearLoop))
+        << "Kernel_Reset must clear every word from CBT_VALIDATION_WORK_WORDS_BEGIN to CBT_VALIDATION_WORDS each "
+           "update, or a stamp carries over to the next";
 #else
     GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
 #endif
@@ -1896,14 +2018,14 @@ TEST(CBTLayout, GlslSectorConstantsMatchWorldSectorSize)
 {
 #if defined(CBT_SHADER_SOURCE_DIR) && defined(RENDERING_SHADER_INCLUDES_DIR)
     const std::string instanceSector = SlurpFile(std::string(RENDERING_SHADER_INCLUDES_DIR) + "/instance_sector.glsl");
-    const std::string layout = SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_layout.glsl");
+    const std::string worldFrame = SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_world_frame.glsl");
     const std::string deep = SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_deep_decode.glsl");
     std::smatch match;
     const std::regex geRe(R"(const\s+float\s+GE_SECTOR_SIZE\s*=\s*([0-9.]+)\s*;)");
     ASSERT_TRUE(std::regex_search(instanceSector, match, geRe)) << "GE_SECTOR_SIZE not found in instance_sector.glsl";
     EXPECT_EQ(std::stod(match[1].str()), GameEngine::Mathematics::kWorldSectorSize);
     const std::regex cbtRe(R"(const\s+float\s+CBT_SECTOR_SIZE\s*=\s*([0-9.]+)\s*;)");
-    ASSERT_TRUE(std::regex_search(layout, match, cbtRe)) << "CBT_SECTOR_SIZE not found in cbt_layout.glsl";
+    ASSERT_TRUE(std::regex_search(worldFrame, match, cbtRe)) << "CBT_SECTOR_SIZE not found in cbt_world_frame.glsl";
     EXPECT_EQ(std::stod(match[1].str()), GameEngine::Mathematics::kWorldSectorSize);
     const std::regex invRe(R"(const\s+float\s+CBT_DEEP_INV_SECTOR\s*=\s*1\.0\s*/\s*([0-9.]+)\s*;)");
     ASSERT_TRUE(std::regex_search(deep, match, invRe)) << "CBT_DEEP_INV_SECTOR not found in cbt_deep_decode.glsl";
@@ -1911,6 +2033,67 @@ TEST(CBTLayout, GlslSectorConstantsMatchWorldSectorSize)
 #else
     GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR or RENDERING_SHADER_INCLUDES_DIR not defined";
 #endif
+}
+
+// The GLSL near band of the planar store is the engine's near-origin frame (the C++ band is defined from it).
+TEST(CBTLayout, GlslPlanarNearBandMatchesNearOriginFrame)
+{
+#if defined(CBT_SHADER_SOURCE_DIR)
+    const std::string worldFrame = SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_world_frame.glsl");
+    std::smatch match;
+    const std::regex bandRe(R"(const\s+float\s+CBT_PLANAR_NEAR_BAND\s*=\s*([0-9.]+)\s*;)");
+    ASSERT_TRUE(std::regex_search(worldFrame, match, bandRe))
+        << "CBT_PLANAR_NEAR_BAND not found in cbt_world_frame.glsl";
+    EXPECT_EQ(std::stod(match[1].str()), GameEngine::Mathematics::kNearOriginFrameMeters);
+#else
+    GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
+#endif
+}
+
+// The corner of a planar terrain: a terrain whose lattice fits the near band keeps its 32-bit corner, so its record
+// stays bit for bit; another takes the exact corner, the 32-bit corner plus the residual SetPlanarTerrainCorner
+// stores. The exact corners here are not 32-bit values.
+TEST(CBTLayout, PlanarTerrainCornerIsExactOutsideTheNearBand)
+{
+    struct Case
+    {
+        double ExactX;
+        double ExactZ;
+        float Size;
+        bool InBand;
+    };
+    const Case cases[] = {{-500.3, 211.7, 1000.7f, true},
+                          {-600000.0123, -600000.4567, 1200000.0f, false},
+                          {299488.3125 + 0.0123, -150012.6875 - 0.0456, 1200000.0f, false},
+                          {9000001.5, 15.251, 1001.0f, false}};
+    for (const Case& c : cases)
+    {
+        CBTFrameParams params{};
+        params.TerrainSize[0] = c.Size;
+        params.TerrainSize[1] = c.Size;
+        params.TerrainSize[3] = 12.5f;
+        const float cornerX = static_cast<float>(c.ExactX);
+        const float cornerZ = static_cast<float>(c.ExactZ);
+        SetPlanarTerrainCorner(params, c.ExactX, c.ExactZ, cornerX, cornerZ);
+        EXPECT_EQ(params.TerrainOrigin[0], cornerX);
+        EXPECT_EQ(params.TerrainOrigin[1], cornerZ);
+        EXPECT_EQ(params.TerrainCornerResidual.x, static_cast<float>(c.ExactX - static_cast<double>(cornerX)));
+        EXPECT_EQ(params.TerrainCornerResidual.y, static_cast<float>(c.ExactZ - static_cast<double>(cornerZ)));
+        EXPECT_EQ(params.TerrainCornerResidual.z, 0.0f);
+        EXPECT_EQ(params.TerrainCornerResidual.w, 0.0f);
+        const GameEngine::Mathematics::WorldPosition corner = PlanarTerrainCorner(params);
+        EXPECT_EQ(corner.Y, 12.5);
+        if (c.InBand)
+        {
+            EXPECT_EQ(corner.X, static_cast<double>(cornerX)) << "a terrain in the band left its 32-bit corner";
+            EXPECT_EQ(corner.Z, static_cast<double>(cornerZ)) << "a terrain in the band left its 32-bit corner";
+            continue;
+        }
+        // The residual is rounded once to 32 bits: the corner is exact to a 32-bit step of the residual.
+        EXPECT_NEAR(corner.X, c.ExactX, 1.0e-7) << "corner X " << c.ExactX;
+        EXPECT_NEAR(corner.Z, c.ExactZ, 1.0e-7) << "corner Z " << c.ExactZ;
+        EXPECT_NE(corner.X, static_cast<double>(cornerX)) << "the case must have a residual";
+    }
 }
 
 TEST(CBTLayout, U32SumTreeDerivation)
@@ -1951,9 +2134,10 @@ TEST(CBTLayout, WorkQueuePayloadLanesAliasThreeLanes)
     EXPECT_NE(WQSplitQueueOffset(p), WQAllocateQueueOffset(p));
     EXPECT_NE(WQSimplifyClassQueueOffset(p), WQAllocateQueueOffset(p));
 
-    // The census follows the lanes.
+    // The census follows the lanes, and the split admission bins follow the census.
     EXPECT_EQ(WQCensusOffset(p), kWQCounterSlots + 3u * p);
-    EXPECT_EQ(WQElementCount(p), kWQCounterSlots + 3u * p + kCensusWords);
+    EXPECT_EQ(WQSplitNeedOffset(p), kWQCounterSlots + 3u * p + kCensusWords);
+    EXPECT_EQ(WQElementCount(p), kWQCounterSlots + 3u * p + kCensusWords + kSplitAdmitBinCount);
 }
 
 // The work-queue lane offsets are hand-mirrored between C++ (CBTLayout.h WQ*Offset) and GLSL
@@ -2024,21 +2208,25 @@ TEST(CBTLayout, GlslCensusMirrorsCpp)
 TEST(CBTLayout, IndirectStreamLayout)
 {
     EXPECT_EQ(kIndirectDispatchWords, 9u);   // uvec3 x3
-    EXPECT_EQ(kIndirectDrawWords, 15u);      // 5-word VkDrawIndexedIndirectCommand x3
+    EXPECT_EQ(kIndirectDrawWords, 30u);      // 5-word VkDrawIndexedIndirectCommand x6
     EXPECT_EQ(kDrawStreamStride, 5u);
     EXPECT_EQ(IndirectDispatchSlotByteOffset(1), 12u);
     EXPECT_EQ(DrawStreamWordOffset(kDrawStreamVisible), 5u);
 }
 
 // The draw-stream SET. BisectorIndexation atomicAdds into one indexCount per stream and
-// PrepareBisectorIndirect clamps all three, so both the count and the per-stream index are a
+// PrepareBisectorIndirect clamps every record, so both the count and the per-stream index are a
 // GPU-side contract: the ALL record drives the live-set dispatch width, VISIBLE is the record the
-// terrain draw consumes at its byte offset, MODIFIED feeds dispatch slot 2 and is the observable
-// CBTScreenSpaceTests asserts the MODIFIED flag through. Adding or dropping a stream renumbers
-// every record offset in the shared indirect-draw buffer, so it fails here first.
+// claiming view's draw consumes at its byte offset, MODIFIED feeds dispatch slot 2 and is the observable
+// CBTScreenSpaceTests asserts the MODIFIED flag through, and cull views 1 to 3 draw records 3 to 5.
+// Adding or dropping a stream renumbers every record offset in the shared indirect-draw buffer, so it
+// fails here first.
 TEST(CBTLayout, DrawStreamSet)
 {
-    EXPECT_EQ(kDrawStreamCount, 3u);
+    EXPECT_EQ(kDrawStreamCount, 6u);
+    EXPECT_EQ(kDrawStreamCullView1, 3u);
+    EXPECT_EQ(CBTCullViewDrawStream(0u), kDrawStreamVisible);
+    EXPECT_EQ(CBTCullViewDrawStream(kCBTMaxExtraCullViews), 5u);
     EXPECT_EQ(kDrawStreamAll, 0u);
     EXPECT_EQ(kDrawStreamVisible, 1u);
     EXPECT_EQ(kDrawStreamModified, 2u);
@@ -2190,6 +2378,23 @@ TEST(CBTLayout, GlslRootTwinTableMatchesCpp)
     for (uint32_t r = 0; r < kSphereRootCount; ++r)
         EXPECT_EQ(glsl[r], roots[r].Neighbors.Twin)
             << "CBT_ROOT_TWIN[" << r << "] diverged from BuildSphereRoots";
+#else
+    GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
+#endif
+}
+
+// The height-change grid's GLSL constants equal the C++ ones: the cells a side and the uvec4s the cells fill.
+TEST(CBTLayout, GlslHeightCellsMirrorCpp)
+{
+#if defined(CBT_SHADER_SOURCE_DIR)
+    const std::string src = StripLineComments(SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_layout.glsl"));
+    std::smatch m;
+    ASSERT_TRUE(std::regex_search(src, m, std::regex(R"(const\s+uint\s+CBT_HEIGHT_CELL_SIDE\s*=\s*([0-9]+)u?\s*;)")))
+        << "CBT_HEIGHT_CELL_SIDE not found in cbt_layout.glsl";
+    EXPECT_EQ(static_cast<uint32_t>(std::stoul(m[1].str())), kHeightChangeCellSide);
+    ASSERT_TRUE(std::regex_search(src, m, std::regex(R"(const\s+uint\s+CBT_HEIGHT_CELL_VEC4S\s*=\s*([0-9]+)u?\s*;)")))
+        << "CBT_HEIGHT_CELL_VEC4S not found in cbt_layout.glsl";
+    EXPECT_EQ(static_cast<uint32_t>(std::stoul(m[1].str())), kHeightChangeWords / 4u);
 #else
     GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
 #endif

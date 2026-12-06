@@ -1,7 +1,6 @@
 #include "Thumbnails/VideoThumbnailHandler.h"
 
 #include "Logger/Logger.h"
-#include "Core/Engine.h"
 #include "Image/Encode.h"
 #include "Image/Resample.h"
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -41,7 +40,10 @@ float AveragePixelBrightness(const std::vector<uint8_t>& rgba, int w, int h)
 
 } // namespace
 
-VideoThumbnailHandler::VideoThumbnailHandler() = default;
+VideoThumbnailHandler::VideoThumbnailHandler(JobSystem::WorkStealingThreadPool& jobs)
+    : m_Jobs(jobs)
+{
+}
 
 std::filesystem::path VideoThumbnailHandler::GetCachePath(const std::filesystem::path& assetPath) const
 {
@@ -82,19 +84,25 @@ std::string VideoThumbnailHandler::GetOrRequest(const std::filesystem::path& ass
         return rel;
     }
 
-    // Check if already generating.
+    // A request for a source being extracted waits for that extraction.
     const std::string key = assetPath.string();
     {
         std::lock_guard<std::mutex> lock(m_State->Mutex);
-        if (m_State->InFlight.count(key))
+        if (std::vector<ReadyCallback>* inFlight = m_State->InFlight.Find(key))
+        {
+            if (onReady)
+                inFlight->push_back(std::move(onReady));
             return {};
-        m_State->InFlight.insert(key);
+        }
+        std::vector<ReadyCallback>& waiting = m_State->InFlight.GetOrInsert(key);
+        if (onReady)
+            waiting.push_back(std::move(onReady));
     }
 
     // Dispatch to a background job for async frame extraction.
     auto assetsRoot = m_AssetsRoot;
 
-    EngineCore::GetInstance().GetJobSystem().EnqueueWork([state = m_State, assetPath, cachePath, assetsRoot, onReady, key]()
+    m_Jobs.EnqueueWork([state = m_State, assetPath, cachePath, assetsRoot, key]()
     {
         Video::VideoPlayer player;
         bool extracted = false;
@@ -157,29 +165,32 @@ std::string VideoThumbnailHandler::GetOrRequest(const std::filesystem::path& ass
             player.Unload();
         }
 
-        // Remove from in-flight set.
+        // Every request that waited for this extraction gets its answer, outside the lock.
+        std::vector<ReadyCallback> waiting;
         {
             std::lock_guard<std::mutex> lock(state->Mutex);
-            state->InFlight.erase(key);
+            if (std::vector<ReadyCallback>* inFlight = state->InFlight.Find(key))
+            {
+                waiting = std::move(*inFlight);
+                state->InFlight.Erase(key);
+            }
         }
 
-        if (onReady)
+        std::string rel;
+        if (extracted)
         {
-            std::string rel;
-            if (extracted)
+            std::error_code ec;
+            if (!assetsRoot.empty())
             {
-                std::error_code ec;
-                if (!assetsRoot.empty())
-                {
-                    auto r = std::filesystem::relative(cachePath, assetsRoot, ec);
-                    if (!ec && !r.empty())
-                        rel = r.generic_string();
-                }
-                if (rel.empty())
-                    rel = cachePath.generic_string();
+                auto r = std::filesystem::relative(cachePath, assetsRoot, ec);
+                if (!ec && !r.empty())
+                    rel = r.generic_string();
             }
-            onReady(rel);
+            if (rel.empty())
+                rel = cachePath.generic_string();
         }
+        for (const ReadyCallback& callback : waiting)
+            callback(rel);
     }, JobSystem::JobPriority::Background);
 
     return {};

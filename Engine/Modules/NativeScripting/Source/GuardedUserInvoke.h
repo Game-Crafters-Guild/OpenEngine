@@ -20,16 +20,16 @@ namespace GameEngine::NativeScripting
 // The __try scope must be free of C++ objects needing unwinding (C2712 under /EHsc), so the guard
 // is a tiny .cpp function whose only statement is an indirect call through this thunk. The actual
 // callable (with its destructors / try-catch) lives in the caller's frame, outside any __try.
-using GuardedThunk = void (*)(void* ctx);
-bool GuardedInvokeRaw(GuardedThunk thunk, void* ctx) noexcept;
+using GuardedThunk = void (*)(void* context);
+bool GuardedInvokeRaw(GuardedThunk thunk, void* context) noexcept;
 
-// Erase any callable to (thunk, ctx) and run it guarded. The closure stays in THIS frame; only its
+// Erase any callable to (thunk, context) and run it guarded. The closure stays in THIS frame; only its
 // address crosses into GuardedInvokeRaw.
 template <class Fn>
 bool GuardedUserInvoke(Fn&& fn) noexcept
 {
     using Callable = std::remove_reference_t<Fn>;
-    GuardedThunk thunk = [](void* ctx) { (*static_cast<Callable*>(ctx))(); };
+    GuardedThunk thunk = [](void* context) { (*static_cast<Callable*>(context))(); };
     return GuardedInvokeRaw(thunk, std::addressof(fn));
 }
 

@@ -13,7 +13,10 @@
 #include "Engine/Rendering/TextureMipUpload.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 #include "UI/StyleUtil.h"
 #include "UI/UITextureRegistry.h"
 #include "UI/UIStyle.h"
@@ -59,7 +62,7 @@ struct KeyHash
     size_t operator()(const Key& key) const
     {
         const uint64_t size = (static_cast<uint64_t>(key.Size.Width) << 32) | key.Size.Height;
-        return std::hash<GUID>{}(key.Guid) ^ (size * 0x9E3779B97F4A7C15ull);
+        return Hashing::HashCombine(std::hash<GUID>{}(key.Guid), size);
     }
 };
 
@@ -73,17 +76,61 @@ uint64_t Rgba8MipChainBytes(uint32_t width, uint32_t height, uint32_t mipLevels)
 }
 
 // Path -> GUID cache key. The source alias is part of it, so editor:Icons/foo.png
-// cannot collide with project Icons/foo.png.
-std::string MakePathKey(std::string_view path, std::string_view sourceAlias)
+// cannot collide with project Icons/foo.png. Transparent lookup avoids building
+// a temporary string on warm paint hits.
+struct PathKey
 {
-    if (sourceAlias.empty())
-        return std::string(path);
-    std::string key;
-    key.reserve(sourceAlias.size() + 1u + path.size());
-    key.append(sourceAlias);
-    key.push_back('|');
-    key.append(path);
-    return key;
+    std::string Path;
+    std::string SourceAlias;
+};
+
+struct PathKeyView
+{
+    std::string_view Path;
+    std::string_view SourceAlias;
+};
+
+struct PathKeyHash
+{
+    using is_transparent = void;
+    using is_avalanching = void;
+
+    uint64_t operator()(const PathKeyView& key) const noexcept
+    {
+        return Hashing::HashCombine(StringHash{}(key.Path), StringHash{}(key.SourceAlias));
+    }
+    uint64_t operator()(const PathKey& key) const noexcept
+    {
+        return (*this)(PathKeyView{key.Path, key.SourceAlias});
+    }
+};
+
+struct PathKeyEqual
+{
+    using is_transparent = void;
+
+    bool operator()(const PathKey& stored, const PathKey& wanted) const noexcept
+    {
+        return stored.Path == wanted.Path && stored.SourceAlias == wanted.SourceAlias;
+    }
+    bool operator()(const PathKey& stored, const PathKeyView& wanted) const noexcept
+    {
+        return stored.Path == wanted.Path && stored.SourceAlias == wanted.SourceAlias;
+    }
+    bool operator()(const PathKeyView& wanted, const PathKey& stored) const noexcept
+    {
+        return wanted.Path == stored.Path && wanted.SourceAlias == stored.SourceAlias;
+    }
+};
+
+using PathGuidMap = FastHashMap<PathKey, GUID, PathKeyHash, PathKeyEqual>;
+
+void StorePathGuid(PathGuidMap& map, std::string_view path, std::string_view sourceAlias, GUID guid)
+{
+    if (auto it = map.find(PathKeyView{path, sourceAlias}); it != map.end())
+        it->second = guid;
+    else
+        map.emplace(PathKey{std::string(path), std::string(sourceAlias)}, guid);
 }
 
 // The in-flight key size of an SVG source load: not a texture, so no raster
@@ -187,7 +234,7 @@ struct BackgroundImageCache::CachedTexture
 struct BackgroundImageCache::State
 {
     // Path -> GUID resolutions that succeeded.
-    std::unordered_map<std::string, GUID> PathToGuid;
+    PathGuidMap PathToGuid;
     std::unordered_map<GUID, CachedTexture> Entries;
     // Monotonic paint-frame counter the cache ages on, advanced by EndFrame.
     uint64_t Frame = 0;
@@ -260,9 +307,9 @@ GUID BackgroundImageCache::ResolvePath(const std::string& path, const std::strin
                                           : m_Assets->ResolveAssetGuid(norm, sourceAlias);
     if (!guid.IsNull())
     {
-        m_State->PathToGuid[MakePathKey(path, sourceAlias)] = guid;
+        StorePathGuid(m_State->PathToGuid, path, sourceAlias, guid);
         if (norm != path)
-            m_State->PathToGuid[MakePathKey(norm, sourceAlias)] = guid;
+            StorePathGuid(m_State->PathToGuid, norm, sourceAlias, guid);
     }
     return guid;
 }
@@ -275,18 +322,20 @@ void BackgroundImageCache::Evict(const std::string& path)
     const std::string norm = UIUtil::NormalizeCssUrlPath(path);
     GUID guid = GUID::Null();
     auto& pathToGuid = m_State->PathToGuid;
-    if (auto it = pathToGuid.find(path); it != pathToGuid.end())
-        guid = it->second;
-    else if (norm != path)
+    if (auto it = pathToGuid.find(PathKeyView{path, {}}); it != pathToGuid.end())
     {
-        if (auto it2 = pathToGuid.find(norm); it2 != pathToGuid.end())
-            guid = it2->second;
+        guid = it->second;
+        pathToGuid.erase(it);
     }
-
-    // Remove cached entries so the next load starts fresh.
-    pathToGuid.erase(path);
     if (norm != path)
-        pathToGuid.erase(norm);
+    {
+        if (auto it2 = pathToGuid.find(PathKeyView{norm, {}}); it2 != pathToGuid.end())
+        {
+            if (guid.IsNull())
+                guid = it2->second;
+            pathToGuid.erase(it2);
+        }
+    }
 
     if (!guid.IsNull())
         Evict(guid);
@@ -745,7 +794,7 @@ BackgroundImageCache::PaintBinding BackgroundImageCache::ResolveForPaint(const B
     GUID guid = source.Guid;
     if (source.Kind == BackgroundImageSource::SourceKind::Path && guid.IsNull())
     {
-        auto itGuid = m_State->PathToGuid.find(MakePathKey(source.Value, source.SourceAlias));
+        auto itGuid = m_State->PathToGuid.find(PathKeyView{source.Value, source.SourceAlias});
         guid = itGuid != m_State->PathToGuid.end() ? itGuid->second : ResolvePath(source.Value, source.SourceAlias);
     }
     if (guid.IsNull())

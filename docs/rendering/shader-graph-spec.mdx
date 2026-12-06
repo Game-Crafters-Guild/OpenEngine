@@ -62,7 +62,7 @@ Plain `.glsl` files without `@sg-graph` remain regular hand-authored surface sha
 // @sg-version   1
 // @sg-stage     surface
 //
-// @sg-property  uTiling     float     default=0.25       range=0,4
+// @sg-property  uTiling     float     default=0.25       range=0,4  public=true
 // @sg-texture   BaseTex     "7c1f..." hint=albedo
 //
 // @sg-node      n0   type=EngineInput          pos=(40,80)
@@ -84,7 +84,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     SurfaceOutput o = DefaultSurfaceOutput();
     vec3 _n1_weights = SG_TriplanarWeights(sIn.normalWS, 4.0);
     vec3 _n2_rgb;
-    SG_TriplanarSample(BaseTex, sIn.positionWS, _n1_weights, Mat.uTiling, _n2_rgb);
+    SG_TriplanarSample(BaseTex, sIn.positionWS, _n1_weights, Mat.uParams0.z, _n2_rgb);
     o.baseColor = _n2_rgb;
     return o;
 }
@@ -122,16 +122,35 @@ These tags carry the material's properties and textures inline. There is no sepa
 
 | Tag | Form | Purpose |
 |---|---|---|
-| `@sg-property` | `<name> <type> default=<value> [range=lo,hi] [hint=color\|normal]` | Per-material property. Becomes an entry in the material UBO / bindless data SSBO. The graph body references it as `Mat.<name>`. |
+| `@sg-property` | `<name> <type> default=<value> [range=lo,hi] [hint=color\|normal]` | Per-material property. An edge from the property reads the material lane of its binding, the same lane that a Parameter node of the property reads (see the rules below). |
 | `@sg-texture` | `<name> "<guid>" [hint=albedo\|normal\|orm\|height\|...]` | Per-material texture binding. The adapter wires `<name>` to a sampler descriptor (or a bindless texture index) at material build time. The graph body uses `<name>` as a sampler. |
 
 ```glsl title="Material data tags"
-// @sg-property  uTiling      float     default=0.25  range=0,4
-// @sg-property  uTint        vec3      default=(1,0.5,0.2)  hint=color
-// @sg-property  uMetallic    float     default=0     range=0,1
+// @sg-property  uTiling      float     default=0.25  range=0,4  public=true
+// @sg-property  uBaseColor   vec3      default=(1,0.5,0.2)  hint=color  public=true
+// @sg-property  uMetallic    float     default=0     range=0,1  public=true
 // @sg-texture   BaseTex      "7c1f-..."  hint=albedo
 // @sg-texture   NormalTex    "8d2e-..."  hint=normal
 ```
+
+An edge from a property reads one of the material's parameter lanes. The property's name and type select the lane:
+
+| Property | Lane that the edge reads |
+|---|---|
+| `uBaseColor`, a color | `Mat.uBaseColor.xyz` |
+| `uRimColor`, a color | `Mat.uParams2.xyz` |
+| `uMetallic` | `Mat.uParams0.x` |
+| `uRoughness` | `Mat.uParams0.y` |
+| any other `float` | `Mat.uParams0.z` |
+| any other `vec2` | `Mat.uParams0.zw` |
+
+Only a public property (`public=true`) writes its default into the material. A property that is not public sets nothing: its lane holds the material's own value for that lane.
+
+A float property feeds a vector port: the compiler repeats it in each component. The compiler refuses the graph, and names the property, in these cases:
+
+- The property has no lane: a `vec3` or `vec4` with a name that is not in the table, or a `bool` or an `int`. Rename it, or change its type.
+- Two properties read the same lane, for example two floats that are not `uMetallic` or `uRoughness`. One of them would show the value of the other. Edges can read one float property other than `uMetallic` and `uRoughness`, and no `vec2` property beside it. Give the other value as a pin default or a constant node.
+- The port cannot take the width of the lane, for example a color into a float port. Put a node between them.
 
 :::caution[Texture binding stays in the adapter]
 
@@ -313,12 +332,21 @@ A graph almost always needs world position, UV, normal, tangent, time, etc. The 
 | WorldNormal | `sIn.normalWS` | vec3 | normal | — |
 | WorldTangent | `sIn.tangentWS.xyz` | vec3 | normal | `HAS_TANGENT` |
 | ViewDirection | `sIn.viewDirWS` | vec3 | normal | — |
+| ViewVector | `sIn.viewVectorWS` | vec3 | — | — |
 | VertexColor | `sIn.vertexColor` | vec4 | color | `HAS_COLOR` |
 | TBN | `sIn.TBN` | mat3 | — | `HAS_TANGENT` |
 | ScreenUV | `sIn.screenUV` | vec2 | uv | — |
 | LinearDepth | `sIn.linearDepth` | float | — | — |
 | Time | `Light.uTimeParams.x` | float | — | — |
-| CameraPosition | `Cam.uCameraPos.xyz` | vec3 | position | — |
+| CameraPosition | `sIn.positionWS + sIn.viewVectorWS` | vec3 | position | — |
+
+For a distance or a direction to the camera, use **ViewVector**.
+
+**ViewVector** goes from the surface point to the camera, in meters, and is not normalized: its length is the distance to the camera, and `normalize(ViewVector)` is **ViewDirection**. It is exact at any distance from the world origin. **WorldPosition** and **CameraPosition** are in world meters as 32-bit values, so they lose precision far from the world origin: 300 km out they are on a grid of about 3 cm, and `CameraPosition - WorldPosition` is that coarse. In the fragment stage, CameraPosition is WorldPosition plus ViewVector, so it has the rounding of WorldPosition: far from the world origin, its value can change by a few centimeters from one pixel to the next. Use **WorldPosition** for a pattern fixed to the world (noise, a triplanar projection).
+
+ViewVector and CameraPosition are also available in the vertex stage, with the same meaning. There, ViewVector starts at the vertex before the graph's position offset, and CameraPosition is the camera's position in world space, built as the eye relative to the render origin plus the render origin. Far from the world origin, the vertex-stage CameraPosition has the precision of a 32-bit world position.
+
+A shadow pass runs the vertex stage from the light, so the two pins describe the shadow's camera there. For a spot, point or area light, CameraPosition is the light's position and ViewVector runs from the vertex to the light. A directional light's cascade has no position: CameraPosition is the render origin of the main view (the center of the 1024 m sector that holds its eye), and ViewVector runs from the vertex to that point. Neither is the main camera's eye, so a graph that offsets its vertices by either pin casts a shadow that does not match what the view draws.
 
 ### 6.2 Vertex-stage pins
 
@@ -333,6 +361,8 @@ A graph almost always needs world position, UV, normal, tangent, time, etc. The 
 | NormalMatrix | `inst.normalMatrix` | mat3 | — |
 | InstanceIndex | `inst.instanceIndex` | uint | — |
 | Time | vertex-stage UBO time | float | — |
+| CameraPosition | `GE_CameraEyeRel() + GE_RenderOriginWorld()` (world space) | vec3 | — |
+| ViewVector | `GE_CameraEyeRel()` minus the vertex | vec3 | — |
 
 :::note[Automatic variant key population]
 
@@ -386,7 +416,7 @@ This runs in **local space**, before the world transform: an offset written here
 
 Leaving the pin unwired emits no `ModifyVertex()`, no `HAS_VERTEX_MODIFIER` define, no extra cost. The material falls through to the standard adapter path.
 
-Motion vectors follow the moving vertices only for a hand-written `ModifyVertex` that returns a `vec3` position: TAA and screen-space reflections then track the sway exactly. A graph's vertex sink, the extended modifier form, grass, a letterboxed or multisampled view and the web profile get camera motion only, so a fast sway there can blur under TAA.
+A graph with the pin wired draws as a moving material, like a hand-written `ModifyVertex` that returns a `vec3` position: its depth prepass and its shadows run the offset, and motion vectors follow the moving vertices, so TAA and screen-space reflections track the sway exactly. A shader graph cannot declare a deformation envelope yet, so culling does not widen its bounds for the offset; the log and the material inspector say so. The extended modifier form, grass, a letterboxed or multisampled view and the web profile get camera motion only, so a fast sway there can blur under TAA.
 
 :::note[v1 has only PositionOffset, explicitly]
 
@@ -438,7 +468,7 @@ Each node invocation becomes a single GLSL statement that defines uniquely-named
 ```text title="Graph (conceptual)"
 UV0 ────► SampleTexture2D ──► Multiply ──► BaseColor
                   ▲              ▲
-              BaseTex      Tint(prop)
+              BaseTex  uBaseColor(prop)
 ```
 
 :::
@@ -452,7 +482,7 @@ SG_SampleTexture2D(BaseTex, sIn.uv0,
                    _n1_rgba, _n1_rgb,
                    _n1_r, _n1_g, _n1_b, _n1_a);
 
-vec3 _n2_result = SG_Multiply(_n1_rgb, Mat.uBaseTint);
+vec3 _n2_result = SG_Multiply(_n1_rgb, Mat.uBaseColor.xyz);
 
 o.baseColor = _n2_result;
 ```
@@ -588,10 +618,7 @@ void SG_WindSway(vec3 localPos, float time, vec3 direction,
 // @sg-stage     both
 // @sg-lighting  StandardPBR
 //
-// @sg-property  uTiling     float   default=0.25   range=0,4
-// @sg-property  uWindDir    vec3    default=(1,0,0)
-// @sg-property  uWindAmp    float   default=0.15   range=0,2
-// @sg-property  uWindFreq   float   default=2.5    range=0,16
+// @sg-property  uTiling     float   default=0.25   range=0,4   public=true
 // @sg-texture   BaseTex     "7c1f-..."   hint=albedo
 //
 // --- Surface stack ---
@@ -609,14 +636,11 @@ void SG_WindSway(vec3 localPos, float time, vec3 direction,
 //
 // --- Vertex stack ---
 // @sg-node      einV type=EngineInput          pos=(40,240)
-// @sg-node      n3   type=WindSway             pos=(280,240)
+// @sg-node      n3   type=WindSway             pos=(280,240)   direction=vec3(1.0,0.0,0.0) amplitude=0.15 frequency=2.5
 // @sg-node      vout type=VertexOutput         pos=(540,240)
 //
 // @sg-edge      einV.Position       -> n3.localPos
 // @sg-edge      einV.Time           -> n3.time
-// @sg-edge      uWindDir            -> n3.direction
-// @sg-edge      uWindAmp            -> n3.amplitude
-// @sg-edge      uWindFreq           -> n3.frequency
 // @sg-edge      n3.offset           -> vout.PositionOffset
 
 #include "GraphNodes/mapping/triplanar.glsl"
@@ -627,7 +651,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     SurfaceOutput o = DefaultSurfaceOutput();
     vec3 _n1_weights = SG_TriplanarWeights(sIn.normalWS, 4.0);
     vec3 _n2_rgb;
-    SG_TriplanarSample(BaseTex, sIn.positionWS, _n1_weights, Mat.uTiling, _n2_rgb);
+    SG_TriplanarSample(BaseTex, sIn.positionWS, _n1_weights, Mat.uParams0.z, _n2_rgb);
     o.baseColor = _n2_rgb;
     return o;
 }
@@ -635,8 +659,8 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 vec3 ModifyVertex(vec3 position, InstanceData inst)
 {
     vec3 _n3_offset;
-    SG_WindSway(position, Light.uTimeParams.x,
-                Mat.uWindDir, Mat.uWindAmp, Mat.uWindFreq,
+    SG_WindSway(position, inst.deformationTimeSeconds,
+                vec3(1.0,0.0,0.0), 0.15, 2.5,
                 _n3_offset);
     return position + _n3_offset;
 }

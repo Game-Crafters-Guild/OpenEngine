@@ -186,12 +186,12 @@ void GraphNodeRegistry::RegisterCategoryIcon(std::string_view kindId, std::strin
 std::string GraphNodeRegistry::CategoryIconStem(std::string_view kindId,
                                                 std::string_view category) const
 {
-    const auto kindIt = m_CategoryIconStems.find(std::string(kindId));
+    const auto kindIt = m_CategoryIconStems.find(kindId);
     if (kindIt == m_CategoryIconStems.end())
         return {};
     /* Menus fold nested categories to their first path segment. */
     const std::string_view head = category.substr(0, category.find('/'));
-    const auto it = kindIt->second.find(std::string(head));
+    const auto it = kindIt->second.find(head);
     return it == kindIt->second.end() ? std::string{} : it->second;
 }
 
@@ -211,7 +211,7 @@ void GraphNodeRegistry::Register(std::string_view kindId, NodeTypeMeta meta)
         return;
     // Whatever this kind adds to every type of its own -- the registry does not
     // know what, only that the kind was asked.
-    auto decorator = m_MetaDecorators.find(std::string(kindId));
+    auto decorator = m_MetaDecorators.find(kindId);
     if (decorator != m_MetaDecorators.end() && decorator->second)
         decorator->second(meta);
     m_ByKindId[std::string(kindId)][meta.TypeId] = std::move(meta);
@@ -235,7 +235,7 @@ const NodeTypeMeta* GraphNodeRegistry::FindNodeMeta(std::string_view kindId, con
 
     // A miss is the kind's to explain: it owns the vocabulary, so it is the one
     // that knows whether this id is an alias for a type it does store.
-    auto resolver = m_TypeAliasResolvers.find(std::string(kindId));
+    auto resolver = m_TypeAliasResolvers.find(kindId);
     if (resolver == m_TypeAliasResolvers.end() || !resolver->second)
         return nullptr;
     const std::string resolved = resolver->second(typeId);
@@ -323,12 +323,12 @@ std::vector<std::string> GraphNodeRegistry::GetCategories(std::string_view kindI
     auto itKind = m_ByKindId.find(std::string(kindId));
     if (itKind == m_ByKindId.end())
         return out;
-    std::unordered_map<std::string, bool> seen;
+    FastHashSet<std::string, StringHash, std::equal_to<>> seen;
     for (const auto& [typeId, meta] : itKind->second)
     {
         if (meta.Category.empty())
             continue;
-        if (seen.emplace(meta.Category, true).second)
+        if (seen.insert(meta.Category).second)
             out.push_back(meta.Category);
     }
     std::sort(out.begin(), out.end());

@@ -13,10 +13,10 @@
 
 namespace GameEngine::ECS
 {
-// gtest prints a handle as its index and version rather than through its bool conversion.
+// gtest prints a handle as its index and version rather than as raw bytes.
 void PrintTo(const EntityHandle& handle, std::ostream* os)
 {
-    *os << "{index " << handle.index << ", version " << handle.version << "}";
+    *os << "{index " << handle.Index << ", version " << handle.Version << "}";
 }
 } // namespace GameEngine::ECS
 
@@ -30,11 +30,11 @@ EntityHandle Handle(uint32_t index, uint32_t version)
     return EntityHandle(static_cast<EntityIndex>(index), static_cast<EntityVersion>(version));
 }
 
-// What the ordering must equal: the unique handles, by index then id.
+// What the ordering must equal: the unique handles, by index then version.
 std::vector<EntityHandle> Reference(std::vector<EntityHandle> handles)
 {
     std::sort(handles.begin(), handles.end(), [](EntityHandle a, EntityHandle b)
-              { return a.index != b.index ? a.index < b.index : a.id < b.id; });
+              { return a.Index != b.Index ? a.Index < b.Index : a.Version < b.Version; });
     handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
     return handles;
 }
@@ -58,7 +58,7 @@ TEST(OrderedHandleSet, ScatteredSnapshotOrdersWithoutAComparisonSort)
     set.OrderUnique(snapshot, kEntities);
     ASSERT_EQ(snapshot.size(), kEntities);
     for (uint32_t i = 0; i < kEntities; ++i)
-        ASSERT_EQ(snapshot[i].index, i) << "position " << i;
+        ASSERT_EQ(snapshot[i].Index, i) << "position " << i;
     EXPECT_EQ(set.GetComparisonSortedCountForTesting(), 0u);
 }
 

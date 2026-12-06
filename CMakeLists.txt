@@ -272,20 +272,23 @@ if(UNIX AND NOT APPLE)
     endif()
 endif()
 
-# Global feature toggles
-# Enforce Vulkan clip space depth range [0,1] across all targets using GLM
-add_compile_definitions(GLM_FORCE_DEPTH_ZERO_TO_ONE)
+# GE_SHARED_COMPILE_DEFINITIONS: the definitions that every translation unit that includes an
+# engine header shares with the Engine library. Engine headers branch on them, and the native
+# module toolchain fingerprint reads _DEBUG. The SDK manifests and GameEngineConfig.cmake write it.
+# Vulkan clip-space depth range [0,1] for GLM.
+set(GE_SHARED_COMPILE_DEFINITIONS GLM_FORCE_DEPTH_ZERO_TO_ONE)
 
 # Windows header hygiene to avoid winsock.h vs winsock2.h conflicts and min/max macro pollution
 if(WIN32)
-    add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX)
+    list(APPEND GE_SHARED_COMPILE_DEFINITIONS WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
 
-# Ensure _DEBUG is defined for Debug configuration on non-MSVC compilers
-# (MSVC defines _DEBUG automatically for Debug builds)
+# MSVC defines _DEBUG from the debug runtime (/MDd) on both sides of the module boundary.
+# Other compilers get it from this list, and a game from the same rule in GameEngineConfig.cmake.
 if(NOT MSVC)
-    add_compile_definitions($<$<CONFIG:Debug>:_DEBUG>)
+    list(APPEND GE_SHARED_COMPILE_DEFINITIONS $<$<CONFIG:Debug>:_DEBUG>)
 endif()
+add_compile_definitions(${GE_SHARED_COMPILE_DEFINITIONS})
 
 # GE_DEV_DIAG: opt-in developer diagnostics (extra logging, phase timings).
 # Active in Debug + DebugFast + RelWithDebInfo; compiled out of Release / MinSizeRel.
@@ -307,10 +310,11 @@ add_compile_definitions($<$<OR:$<CONFIG:Debug>,$<CONFIG:DebugFast>,$<CONFIG:RelW
 # disagrees with the engine it loaded.
 #
 # The set of configurations that carry the instrumentation is spelled here and
-# nowhere else: the NativeScripting SDK manifests reuse
-# GE_DEBUG_INSTRUMENTATION_VALUE instead of restating it.
+# nowhere else: the NativeScripting SDK manifests get it through
+# GE_SHARED_COMPILE_DEFINITIONS instead of restating it.
 set(GE_DEBUG_INSTRUMENTATION_VALUE "$<IF:$<OR:$<CONFIG:Debug>,$<CONFIG:DebugFast>>,1,0>")
 add_compile_definitions(GE_DEBUG_INSTRUMENTATION=${GE_DEBUG_INSTRUMENTATION_VALUE})
+list(APPEND GE_SHARED_COMPILE_DEFINITIONS GE_DEBUG_INSTRUMENTATION=${GE_DEBUG_INSTRUMENTATION_VALUE})
 
 # Standard-library precondition checks where GE_DEBUG_INSTRUMENTATION is 1; Release has none. The switches are
 # per translation unit and keep the ABI. libc++ runs every check in Debug and aborts through LibcxxVerboseAbort.cpp;
@@ -327,6 +331,9 @@ else()
         $<$<CONFIG:DebugFast>:_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST>
         $<${_ge_std_hardening}:_GLIBCXX_ASSERTIONS>
     )
+    # Xcode adds its own _LIBCPP_HARDENING_MODE from this setting (debug at -O0) before the definitions above.
+    # The empty value makes Xcode add none, so these definitions are the only mode in every configuration.
+    set(CMAKE_XCODE_ATTRIBUTE_CLANG_CXX_STANDARD_LIBRARY_HARDENING "")
 endif()
 
 # UISystem removed during redesign; keep permanently disabled
@@ -493,9 +500,6 @@ if(EMSCRIPTEN)
     # builds the engine with the managed integration compiled out.
     set(ENABLE_SCRIPTING OFF CACHE BOOL "" FORCE)
 endif()
-# Use mimalloc for the host process (Editor + native modules). Prefer mimalloc's
-# official override library when available; otherwise fall back to local overrides.
-option(ENABLE_MIMALLOC "Enable mimalloc allocator for the Editor/host process" OFF)
 # Optional components (OFF by default for faster builds of non-scripting extras)
 option(BUILD_EXAMPLES "Build example executables" OFF)
 option(BUILD_TOOLS "Build developer tools/CLIs" OFF)
@@ -591,11 +595,30 @@ if(BUILD_TESTING)
   enable_testing()
   # The environment every test ctest runs inherits (cmake/CTestEnvironment.cmake).
   set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${CMAKE_SOURCE_DIR}/cmake/CTestEnvironment.cmake")
+  # Each test program has a temp folder of its own and removes it at exit (Tests/TestTempRoot.cpp). Its initializer
+  # runs before the program's own, so it is the first source. The list of GoogleTest programs is for its test.
+  include(cmake/BuildsystemTargets.cmake)
+  cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_compile_into_test_executables
+    "${CMAKE_SOURCE_DIR}/Tests/TestTempRoot.cpp" FIRST)
+  cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_write_googletest_programs
+    "${CMAKE_SOURCE_DIR}/Tests/TestTempRoot.cpp" "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/Tests/GoogleTestPrograms.txt")
 endif()
 
 # The allocation counter's hook: every test executable, and the engine's images under
-# GE_DEBUG_INSTRUMENTATION. Also refuses ENABLE_MIMALLOC where the hook is compiled.
+# GE_DEBUG_INSTRUMENTATION.
 include(cmake/AllocationHook.cmake)
+
+# On Apple, a forked child of every test executable (a death-test child, or a program a test starts by fork and
+# exec) dies without a system crash report. The test process itself keeps its crash report.
+if(APPLE)
+	include(cmake/BuildsystemTargets.cmake)
+	cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_compile_into_test_executables "${CMAKE_SOURCE_DIR}/Tests/DeathTestChildCrashReports.cpp")
+endif()
+
+# On Windows, a test process that ends on an unhandled fault writes its stack to stderr and a dump.
+if(WIN32)
+	include(cmake/TestProcessFaultReport.cmake)
+endif()
 
 # ge_windows_export_all_symbols: the export step of the shared libraries that export every symbol.
 include(cmake/WindowsExportAllSymbols.cmake)
@@ -971,6 +994,9 @@ if(MSVC)
 	#  - /W4                        : high warning level
 	#  - /WX (Debug/DebugFast/RelWithDebInfo) : treat *compiler* warnings as errors in dev configs
 	#  - /MP                        : multi-processor compilation
+	#  - /utf-8                     : read every source as UTF-8 and store narrow literals as UTF-8 on
+	#                                 any system code page; a source that is not valid UTF-8 is
+	#                                 warning C4828, an error under /WX
 	#  - /analyze (Debug only)      : static analysis where iteration speed doesn't
 	#                                 matter; RelWithDebInfo is the perf-verification
 	#                                 config and analysis would roughly double its
@@ -986,6 +1012,7 @@ if(MSVC)
 		/Zc:preprocessor
 		/Zc:__cplusplus
 		/MP
+		/utf-8
 		$<$<CONFIG:Debug>:/WX>
 		$<$<CONFIG:DebugFast>:/WX>
 		$<$<CONFIG:RelWithDebInfo>:/WX>
@@ -1074,6 +1101,10 @@ if(ENABLE_ASAN)
 		# it into two list items and the compiler receives the literal '$<1:-fsanitize=address'.
 		add_compile_options("$<$<CONFIG:Debug>:-fsanitize=address;-fno-omit-frame-pointer>")
 		add_link_options("$<$<CONFIG:Debug>:-fsanitize=address>")
+		# Every test executable starts with the runtime options in Tests/AddressSanitizerOptions.cpp. libc++ has
+		# no build switch for the container marks of std::allocator, so the container-overflow check is off there.
+		include(cmake/BuildsystemTargets.cmake)
+		cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_compile_into_test_executables "${CMAKE_SOURCE_DIR}/Tests/AddressSanitizerOptions.cpp")
 	endif()
 
 	# Expose a compile-time define so code/tests can relax perf thresholds under ASan.
@@ -1090,10 +1121,28 @@ if(ENABLE_TSAN)
 		message(FATAL_ERROR "ENABLE_TSAN needs clang or gcc: MSVC has no ThreadSanitizer. Use a macOS or Linux tree.")
 	endif()
 	message(STATUS "ThreadSanitizer: ENABLED")
+	# On Apple, the compact unwind table of a Mach-O image holds at most three personality routines.
+	# A ThreadSanitizer libEngine already has three, and wgpu-native adds the Rust one, so the link fails.
+	if(APPLE)
+		set(RENDERING_BUILD_WEBGPU OFF)
+		message(STATUS "ThreadSanitizer: WebGPU backend OFF (wgpu-native adds a fourth personality routine, and the Apple linker cannot encode four in compact unwind)")
+	endif()
 	add_compile_options("$<$<CONFIG:Debug>:-fsanitize=thread;-fno-omit-frame-pointer>")
 	add_link_options("$<$<CONFIG:Debug>:-fsanitize=thread>")
+	# The runtime does not model an atomic_thread_fence, so the moodycamel slot reuse after a fence reads as a race.
+	# The ignore list turns off the checks of the plain accesses of the single enqueue, as the header does for enqueue_bulk. gcc has no ignore list.
+	add_compile_options("$<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:Clang,AppleClang>>:-fsanitize-ignorelist=${CMAKE_SOURCE_DIR}/cmake/ThreadSanitizerIgnorelist.txt>")
+	# Expose a compile-time define so code/tests can relax perf thresholds under TSan.
+	add_compile_definitions($<$<CONFIG:Debug>:GE_ENABLE_TSAN=1>)
 	# Every test executable starts with the runtime options in Tests/ThreadSanitizerOptions.cpp.
-	include(cmake/ThreadSanitizerOptions.cmake)
+	include(cmake/BuildsystemTargets.cmake)
+	cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_compile_into_test_executables "${CMAKE_SOURCE_DIR}/Tests/ThreadSanitizerOptions.cpp")
+endif()
+
+# A sanitizer test executable can take more than the 5 s limit to list its tests when the listing runs right
+# after its link, under a loaded build. Sanitizer trees list the tests when ctest runs instead.
+if(ENABLE_ASAN OR ENABLE_TSAN)
+	set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
 endif()
 
 # Clang-Tidy integration (runs during CMake builds if available)
@@ -1160,6 +1209,7 @@ if(EMSCRIPTEN)
     add_subdirectory(Engine/Modules/Serialization)
     add_subdirectory(Engine/Modules/Noise)
     add_subdirectory(Engine/Modules/Image)
+    add_subdirectory(Engine/Modules/BlockCompression)
     add_subdirectory(Engine/Modules/Memory)
     add_subdirectory(Engine/Modules/Animation)
     add_subdirectory(Engine/ECSModules/Components)
@@ -1212,6 +1262,8 @@ if(EMSCRIPTEN)
     add_subdirectory(Engine/Modules/AIECS)
     add_subdirectory(Engine/Modules/SpatialGrid)
     add_subdirectory(Engine/Modules/SpatialGridECS)
+    add_subdirectory(Engine/Modules/Wind)
+    add_subdirectory(Engine/Modules/WindECS)
     add_subdirectory(Engine/Modules/MeshPicking)
     # This list must cover every entry of Engine/CMakeLists.txt's
     # GE_ENGINE_MODULES: Engine splices each one's objects in, so a module
@@ -1256,6 +1308,8 @@ add_subdirectory(Engine/Modules/Serialization)
 add_subdirectory(Engine/Modules/Noise)
 # Image depends on Logger: the one CPU image decode, resample and encode (owns stb)
 add_subdirectory(Engine/Modules/Image)
+# BlockCompression depends on Types: the engine's own BC7 and BC4 block codecs (owns bc7e)
+add_subdirectory(Engine/Modules/BlockCompression)
 add_subdirectory(Engine/Modules/Animation)     # Animation pose, graph nodes, retargeting primitives
 
 # ECSModules/Components: shared ECS/authoring component headers
@@ -1301,6 +1355,10 @@ add_subdirectory(Engine/Modules/AIECS)
 # The gameplay spatial grid of moving entities
 add_subdirectory(Engine/Modules/SpatialGrid)
 add_subdirectory(Engine/Modules/SpatialGridECS)
+
+# The scene wind: one wind every reader samples
+add_subdirectory(Engine/Modules/Wind)
+add_subdirectory(Engine/Modules/WindECS)
 
 # CPU mesh picking primitives (BVH, ray-triangle). The scene raycast over them
 # (asset lookup, terrain raymarch, scene walk) is Engine/Source/Scene/SceneRaycast.cpp.
@@ -1396,11 +1454,25 @@ if(BUILD_TOOLS)
   add_subdirectory(Tools)
 elseif(TARGET Editor)
   # The Editor's desktop export runs MaterialVariantCook (BuildPipeline::CookMaterialVariants), so the
-  # Editor builds it whatever BUILD_TOOLS says, staged into bin/<config>/Tools beside ShaderReflect.
+  # Editor builds it whatever BUILD_TOOLS says, staged into bin/<config>/Tools beside ShaderReflect. Its web
+  # export packs the game through ContentArchiveTool, which it finds in the same folder.
   add_subdirectory(Tools/MaterialVariantCook)
+  add_subdirectory(Tools/ContentArchiveTool)
+endif()
+if(BUILD_TESTING AND NOT TARGET ContentArchiveTool)
+  # The test WebPackageBuild (Tests/Wasm) packs and checks through the tool and is given its path.
+  add_subdirectory(Tools/ContentArchiveTool)
 endif()
 if(TARGET Editor)
-  add_dependencies(Editor MaterialVariantCook)
+  add_dependencies(Editor MaterialVariantCook ContentArchiveTool)
+endif()
+if(TARGET ShipRulesExportTests AND TARGET MaterialVariantCook)
+  # The suite's exports run MaterialVariantCook from bin/<config>/Tools.
+  add_dependencies(ShipRulesExportTests MaterialVariantCook)
+endif()
+if(TARGET NativeScriptManagerTests AND TARGET MaterialVariantCook)
+  # The Web export test starts the export, which finds MaterialVariantCook in bin/<config>/Tools.
+  add_dependencies(NativeScriptManagerTests MaterialVariantCook)
 endif()
 if(ENABLE_SCRIPTING)
   # Convenience target to build only scripting-related artifacts
@@ -1496,10 +1568,10 @@ if(BUILD_TESTING)
     endif()
 endif()
 
-# The AI Assistant runs the MCP server staged beside the editor executable. Called
+# The AI Assistant runs the MCP server staged in the editor's content root. Called
 # here, in the directory that defines McpServer, once the Editor target exists.
 if(TARGET Editor)
-    ge_stage_mcp_server_beside(Editor)
+    ge_stage_mcp_server_for(Editor)
 endif()
 
 # The MCP server as the AI Assistant attaches it: GE_MCP_TOOLS serves exactly the
@@ -1583,6 +1655,35 @@ if(BUILD_TESTING)
         set_tests_properties(McpBatchStdin PROPERTIES TIMEOUT 600 LABELS "Editor")
     else()
         message(STATUS "node not found - McpBatchStdin test not registered")
+    endif()
+endif()
+
+# `shutdown_editor` separates a confirmed non-editor from an unknown process probe,
+# retries with a longer timeout, falls back to get_editor_state, and reports an
+# unverified holder distinctly. Fake editor; the first run may build mcp/dist.
+if(BUILD_TESTING)
+    find_program(GE_NODE_EXECUTABLE NAMES node node.exe)
+    if(GE_NODE_EXECUTABLE)
+        add_test(NAME McpShutdownEditorProbe
+            COMMAND ${GE_NODE_EXECUTABLE}
+                    ${CMAKE_SOURCE_DIR}/Tests/Mcp/shutdown-editor-probe-check.mjs)
+        set_tests_properties(McpShutdownEditorProbe PROPERTIES TIMEOUT 600 LABELS "Editor")
+    else()
+        message(STATUS "node not found - McpShutdownEditorProbe test not registered")
+    endif()
+endif()
+
+# build-sea.mjs keeps only this machine's slice of a universal node, so the nodejs.org
+# installer's node packages gameenginecli. macOS only: the check builds its fixture with lipo.
+if(BUILD_TESTING AND APPLE)
+    find_program(GE_NODE_EXECUTABLE NAMES node node.exe)
+    if(GE_NODE_EXECUTABLE)
+        add_test(NAME McpSeaNodeBinary
+            COMMAND ${GE_NODE_EXECUTABLE}
+                    ${CMAKE_SOURCE_DIR}/Tests/Mcp/sea-node-binary-check.mjs)
+        set_tests_properties(McpSeaNodeBinary PROPERTIES TIMEOUT 120)
+    else()
+        message(STATUS "node not found - McpSeaNodeBinary test not registered")
     endif()
 endif()
 

@@ -30,6 +30,7 @@ enum class DepEdgeKind : uint16_t
     SceneResource = 9,         // Scene [resource] header -> the asset an instance or #id uses
     UIStyleImport = 10,        // Style sheet -> the style sheet it @imports
     ShaderInclude = 11,        // Shader source -> the source it #includes
+    SceneInclude = 12,         // Scene or prefab [include] header -> the file it includes
 };
 
 const char* ToString(DepEdgeKind kind) noexcept;
@@ -48,8 +49,8 @@ const char* ToString(DepEdgeKind kind) noexcept;
 //     the user authored.
 //
 // Path form is canonical mount-relative — same form as AssetMetadata::Path. An edge that
-// its parser resolves by the runtime's rule (UIStyleImport, ShaderInclude) holds the
-// absolute path of the file that the runtime loads.
+// its parser resolves by the runtime's rule (UIStyleImport, ShaderInclude, SceneInclude)
+// holds the absolute path of the file that the runtime loads.
 struct DepEdge
 {
     GUID Referrer;            // Asset that has the dependency.

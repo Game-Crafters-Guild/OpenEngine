@@ -432,6 +432,16 @@ TEST(TerrainConfigTests, FromSamplesPerMeter_ClampsMinDensity)
     EXPECT_GE(config.LODLevels, 1u);
 }
 
+TEST(TerrainConfigTests, ClampSamplesPerMeterFloorsSubMinimumAndNonFiniteValues)
+{
+    EXPECT_FLOAT_EQ(ClampSamplesPerMeter(0.005f), kMinSamplesPerMeter);
+    EXPECT_FLOAT_EQ(ClampSamplesPerMeter(0.0f), kMinSamplesPerMeter);
+    EXPECT_FLOAT_EQ(ClampSamplesPerMeter(-4.0f), kMinSamplesPerMeter);
+    EXPECT_FLOAT_EQ(ClampSamplesPerMeter(std::numeric_limits<float32>::quiet_NaN()), kMinSamplesPerMeter);
+    EXPECT_FLOAT_EQ(ClampSamplesPerMeter(kMinSamplesPerMeter), kMinSamplesPerMeter);
+    EXPECT_FLOAT_EQ(ClampSamplesPerMeter(0.5f), 0.5f);
+}
+
 TEST(TerrainConfigTests, FromSamplesPerMeter_NonSquareTerrain)
 {
     // Non-square: 2048x512. Resolution is based on the larger axis (2048m).

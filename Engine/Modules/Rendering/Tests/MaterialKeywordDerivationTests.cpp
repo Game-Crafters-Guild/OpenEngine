@@ -13,6 +13,7 @@
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "TestTempDir.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -59,6 +60,14 @@ MaterialBuildContext ShippedRootsContext()
     return ctx;
 }
 
+// A material on the default surface that names `vertexModifierRef`.
+GameEngine::MaterialDocument ModifierDocument(const std::string& vertexModifierRef)
+{
+    GameEngine::MaterialDocument doc{};
+    doc.vertexModifier = vertexModifierRef;
+    return doc;
+}
+
 // The invariant the whole change exists to enforce.
 ::testing::AssertionResult HasExactlyOneModifierKeyword(const ShaderVariantKey& key)
 {
@@ -81,7 +90,7 @@ TEST(MaterialKeywordDerivation, ShippedGrassModifierDerivesExtendedFormAlone)
         << "fixture missing under " << GrassShaderRoot().string();
 
     ShaderVariantKey key{};
-    ApplyVertexModifierKeyword(key, "TerrainGrass/terrain_grass_vertex_modifier.glsl",
+    ApplyVertexModifierKeyword(key, ModifierDocument("TerrainGrass/terrain_grass_vertex_modifier.glsl"),
                                /*materialDir=*/{}, ShippedRootsContext());
 
     EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
@@ -97,7 +106,7 @@ TEST(MaterialKeywordDerivation, ShippedEZTreeWindModifierDerivesSimpleFormAlone)
         << "fixture missing under " << EZTREE_PACKAGE_SHADERS_DIR;
 
     ShaderVariantKey key{};
-    ApplyVertexModifierKeyword(key, "VertexModifiers/ez_tree_wind.glsl",
+    ApplyVertexModifierKeyword(key, ModifierDocument("VertexModifiers/ez_tree_wind.glsl"),
                                /*materialDir=*/{}, ShippedRootsContext());
 
     EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
@@ -111,7 +120,7 @@ TEST(MaterialKeywordDerivation, ClearsAStaleFormCarriedInByPipelineKeywords)
     ShaderVariantKey key{};
     key.materialKeywords = MaterialKeyword::ForwardPlus | MaterialKeyword::HasVertexMod;
 
-    ApplyVertexModifierKeyword(key, "TerrainGrass/terrain_grass_vertex_modifier.glsl",
+    ApplyVertexModifierKeyword(key, ModifierDocument("TerrainGrass/terrain_grass_vertex_modifier.glsl"),
                                /*materialDir=*/{}, ShippedRootsContext());
 
     EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
@@ -126,7 +135,7 @@ TEST(MaterialKeywordDerivation, EmptyReferenceClearsBothForms)
     ShaderVariantKey key{};
     key.materialKeywords = MaterialKeyword::AlphaTest | MaterialKeyword::HasVertexOutputMod;
 
-    ApplyVertexModifierKeyword(key, /*vertexModifierRef=*/"", /*materialDir=*/{},
+    ApplyVertexModifierKeyword(key, ModifierDocument(""), /*materialDir=*/{},
                                ShippedRootsContext());
 
     EXPECT_FALSE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexMod));
@@ -139,7 +148,7 @@ TEST(MaterialKeywordDerivation, EmptyReferenceClearsBothForms)
 TEST(MaterialKeywordDerivation, UnresolvableReferenceTakesTheSimpleForm)
 {
     ShaderVariantKey key{};
-    ApplyVertexModifierKeyword(key, "NoSuchDir/no_such_modifier.glsl", /*materialDir=*/{},
+    ApplyVertexModifierKeyword(key, ModifierDocument("NoSuchDir/no_such_modifier.glsl"), /*materialDir=*/{},
                                ShippedRootsContext());
 
     EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
@@ -154,11 +163,99 @@ TEST(MaterialKeywordDerivation, UnresolvableReferenceTakesTheSimpleForm)
 TEST(MaterialKeywordDerivation, EmptyBuildContextStillYieldsAModifierKeyword)
 {
     ShaderVariantKey key{};
-    ApplyVertexModifierKeyword(key, "TerrainGrass/terrain_grass_vertex_modifier.glsl",
+    ApplyVertexModifierKeyword(key, ModifierDocument("TerrainGrass/terrain_grass_vertex_modifier.glsl"),
                                /*materialDir=*/{}, MaterialBuildContext{});
 
     EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
     EXPECT_TRUE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexMod));
+}
+
+// ---- A shader graph surface with a vertex sink is its own simple-form modifier ----
+
+namespace
+{
+// An authoring graph with a vertex sink: the compiler emits ModifyVertex from its wired VertexOutput node.
+constexpr const char* kAuthoringGraphWithVertexSink = "// @sg-graph     Sway\n"
+                                                      "// @sg-stage     both\n"
+                                                      "// @sg-node      lift type=FloatConstant pos=(-200,200) value=0.25\n"
+                                                      "// @sg-node      surface type=SurfaceOutput pos=(0,0)\n"
+                                                      "// @sg-node      vertex type=VertexOutput pos=(0,200)\n"
+                                                      "// @sg-edge      lift.value -> vertex.PositionOffset\n";
+
+// A VertexOutput node with nothing wired into Position Offset moves no vertex.
+constexpr const char* kAuthoringGraphWithUnwiredVertexOutput = "// @sg-graph     Still\n"
+                                                               "// @sg-stage     both\n"
+                                                               "// @sg-node      surface type=SurfaceOutput pos=(0,0)\n"
+                                                               "// @sg-node      vertex type=VertexOutput pos=(0,200)\n";
+
+// The same graph after the compiler wrote it: no nodes, the define in its variant tags.
+constexpr const char* kMaterializedGraphWithVertexSink = "// @sg-graph     Sway\n"
+                                                         "// @sg-stage     both\n"
+                                                         "// @sg-materialized true\n"
+                                                         "// @sg-variant   HAS_VERTEX_MODIFIER\n";
+
+constexpr const char* kGraphWithoutVertexSink = "// @sg-graph     Flat\n"
+                                                "// @sg-stage     surface\n"
+                                                "// @sg-node      surface type=SurfaceOutput pos=(0,0)\n";
+
+// A material directory that holds `surface.glsl` with `tags`, unique per call.
+fs::path GraphMaterialDirectory(const char* tags)
+{
+    const fs::path dir = GameEngine::TestUtils::MakeUniqueTempDirectory("ge_graph_modifier");
+    std::ofstream(dir / "surface.glsl", std::ios::binary | std::ios::trunc)
+        << tags << "SurfaceOutput EvaluateSurface(SurfaceInput sIn) { return DefaultSurfaceOutput(); }\n";
+    return dir;
+}
+
+// The modifier keywords that `doc` derives with its surface in a directory that holds `tags`.
+ShaderVariantKey DeriveForGraphSurface(const char* tags, GameEngine::MaterialDocument doc)
+{
+    const fs::path dir = GraphMaterialDirectory(tags);
+    doc.surfaceShader = "surface.glsl";
+    ShaderVariantKey key{};
+    ApplyVertexModifierKeyword(key, doc, dir, ShippedRootsContext());
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    return key;
+}
+} // namespace
+
+TEST(MaterialKeywordDerivation, AnAuthoringGraphWithAVertexSinkDerivesTheSimpleForm)
+{
+    const ShaderVariantKey key = DeriveForGraphSurface(kAuthoringGraphWithVertexSink, ModifierDocument(""));
+    EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
+    EXPECT_TRUE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexMod));
+}
+
+TEST(MaterialKeywordDerivation, AMaterializedGraphWithAVertexSinkDerivesTheSimpleForm)
+{
+    const ShaderVariantKey key = DeriveForGraphSurface(kMaterializedGraphWithVertexSink, ModifierDocument(""));
+    EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
+    EXPECT_TRUE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexMod));
+}
+
+TEST(MaterialKeywordDerivation, AGraphWithoutAVertexSinkDerivesNoForm)
+{
+    const ShaderVariantKey key = DeriveForGraphSurface(kGraphWithoutVertexSink, ModifierDocument(""));
+    EXPECT_FALSE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexMod));
+    EXPECT_FALSE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexOutputMod));
+}
+
+TEST(MaterialKeywordDerivation, AnUnwiredVertexOutputNodeDerivesNoForm)
+{
+    const ShaderVariantKey key = DeriveForGraphSurface(kAuthoringGraphWithUnwiredVertexOutput, ModifierDocument(""));
+    EXPECT_FALSE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexMod));
+    EXPECT_FALSE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexOutputMod));
+}
+
+// The composer binds an authored modifier over the graph's own (ShaderComposer::Compose), so the key
+// takes the form of the authored file.
+TEST(MaterialKeywordDerivation, AnAuthoredModifierWinsOverAGraphVertexSink)
+{
+    const ShaderVariantKey key = DeriveForGraphSurface(
+        kAuthoringGraphWithVertexSink, ModifierDocument("TerrainGrass/terrain_grass_vertex_modifier.glsl"));
+    EXPECT_TRUE(HasExactlyOneModifierKeyword(key));
+    EXPECT_TRUE(HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexOutputMod));
 }
 
 // ---- Parallax: derived from a bound height map on a surface that declares one ----

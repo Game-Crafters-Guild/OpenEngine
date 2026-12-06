@@ -3,7 +3,6 @@
 // native binding.
 #include "ProbeSystem.h"
 
-#include <algorithm>
 #include <stdexcept>
 
 namespace GameEngine::Probe::Script
@@ -111,9 +110,7 @@ std::int32_t ListHits(ProbeSystem& probe, Mathematics::Vector3 origin, std::span
 {
     ++ProbeSystem::Calls();
     (void)origin;
-    const std::size_t written = std::min(probe.Hits.size(), hits.size());
-    std::copy_n(probe.Hits.begin(), written, hits.begin());
-    return static_cast<std::int32_t>(probe.Hits.size());
+    return WriteScriptResults(probe.Hits, hits, [](const Hit& hit) { return hit; });
 }
 
 ColorLinear SwapTint(ProbeSystem& probe, ColorLinear tint)
@@ -121,6 +118,14 @@ ColorLinear SwapTint(ProbeSystem& probe, ColorLinear tint)
     ++ProbeSystem::Calls();
     const ColorLinear previous = probe.Tint;
     probe.Tint = tint;
+    return previous;
+}
+
+GUID SwapAsset(ProbeSystem& probe, const GUID& asset)
+{
+    ++ProbeSystem::Calls();
+    const GUID previous = probe.Asset;
+    probe.Asset = asset;
     return previous;
 }
 

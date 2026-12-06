@@ -564,7 +564,7 @@ TEST(ArchetypeChunkTest, AppendAndSwapRemove) {
 
     // Remove the last row (index 1): no row moves
     EntityHandle movedLast = chunk.MoveLastRowTo(chunk, 1);
-    EXPECT_EQ(movedLast, EntityHandle::Invalid()); // was the last element
+    EXPECT_EQ(movedLast, EntityHandle{}); // was the last element
     EXPECT_EQ(chunk.GetCount(), 1u);
 }
 

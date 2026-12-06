@@ -37,7 +37,7 @@ constexpr uint32_t kDiskCachePngLongEdge = 256u;
 
 bool ModelThumbnailHandler::RetryEmptyCapture(const GUID& guid)
 {
-    if (!m_EmptyCaptureRetried.insert(guid).second)
+    if (!m_EmptyCaptureRetried.Insert(guid))
         return false;
     m_DiskCacheRequested.erase(guid);
     AssetMetadata meta;

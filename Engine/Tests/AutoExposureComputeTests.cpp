@@ -827,18 +827,16 @@ TEST_F(AutoExposureComputeTest, TheResolveRecordsTheCompensationItApplied)
     EXPECT_EQ(words[1], 1u);
 }
 
-// The resolve records the meter's reading before the clamps, for the night tint's gate: a full moon
-// (EV100 -4.3) held at a floor of -2 is recorded as -4.3, not as the floor.
-TEST_F(AutoExposureComputeTest, TheResolveRecordsTheReadingBeforeTheClamps)
+// The compensation state is the stops and the valid word (8 bytes): the resolve writes nothing past them.
+TEST_F(AutoExposureComputeTest, TheResolveWritesOnlyTheStopsAndTheValidWord)
 {
-    constexpr float kFullMoonEv = -4.3f;
     const auto settings = LightsMeterSettings(-2.0f, 20.0f);
-    const uint32_t zeros[4] = {0u, 0u, 0u, 0u};
-    WriteBuffer(Compensation, zeros, kStateBytes);
-    (void)RunNodeResolve(settings, LightsLogLuminance(kFullMoonEv), 0.0f);
+    constexpr uint32_t kUntouched = 12345u;
+    const uint32_t before[4] = {0u, 0u, kUntouched, kUntouched};
+    WriteBuffer(Compensation, before, kStateBytes);
+    (void)RunNodeResolve(settings, LightsLogLuminance(-4.3f), 0.0f);
     const auto words = ReadWords(Compensation, kStateBytes);
-    float reading = 0.0f;
-    std::memcpy(&reading, &words[2], sizeof(float));
-    EXPECT_NEAR(reading, LightsLogLuminance(kFullMoonEv), 1e-4f);
-    EXPECT_EQ(words[1], 1u);
+    EXPECT_EQ(words[1], 1u) << "the resolve did not write the state";
+    EXPECT_EQ(words[2], kUntouched);
+    EXPECT_EQ(words[3], kUntouched);
 }

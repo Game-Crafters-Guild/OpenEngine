@@ -1,3 +1,5 @@
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/RenderPipelineAsset.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -7,13 +9,17 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "EngineLogCapture.h"
+#include "ImportGate.h"
 #include "Rendering/Common/Utils.h"
 #include "Scripting/ScriptsConfig.h"
 #include "TestDeviceHelper.h"
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <thread>
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -23,6 +29,22 @@ namespace fs = std::filesystem;
 
 namespace
 {
+// The frames Build() runs at most until the pipeline assets stop changing state.
+constexpr int kSettleFrames = 4;
+// How long a test waits for an asset load to end, and how long one frame may wait for a held decode.
+constexpr std::chrono::seconds kLoadBound{30};
+// How often the gate's watchdog looks at the frame that runs.
+constexpr std::chrono::seconds kWatchdogPoll{1};
+
+// Where a pipeline asset is: no GUID, resident, refused by a failed load, or neither (it loads).
+enum class PipelineAssetState
+{
+    Unknown,
+    Resident,
+    Failed,
+    Loading
+};
+
 struct Counters
 {
     unsigned Constructed = 0;
@@ -59,6 +81,13 @@ class PipelineRegistrationTest : public testing::Test
     std::vector<std::string> messages;
     std::unique_ptr<TestLog::ScopedEngineLogCapture> capture;
     bool initialized = false;
+    // HoldPipelineDecodes: each render pipeline decode waits at the gate.
+    Testing::ImportGate gate;
+    std::thread gateWatchdog;
+    // The start of the Frame() call that runs now; the default time point while no frame runs.
+    std::atomic<std::chrono::steady_clock::time_point> frameStart{};
+    AssetTypeRegistration pipelineRegistration;
+    bool pipelineDecodesHeld = false;
 
     static fs::path ResolveShader(const fs::path& path)
     {
@@ -133,6 +162,17 @@ class PipelineRegistrationTest : public testing::Test
 
     void TearDown() override
     {
+        // A decode still held at the gate would stop the engine's shutdown.
+        gate.Release();
+        if (gateWatchdog.joinable())
+            gateWatchdog.join();
+        if (initialized)
+            DrainLoads();
+        if (pipelineDecodesHeld)
+        {
+            Types().UnregisterAssetType(AssetType::RenderPipeline);
+            EXPECT_TRUE(Types().RegisterAssetType(pipelineRegistration));
+        }
         ECS::ClearActiveRegistrationModule();
         // The spine borrows the frame. Reap it before destruction, including
         // ASSERT exits; node counter references remain alive through Shutdown.
@@ -164,8 +204,97 @@ class PipelineRegistrationTest : public testing::Test
         ASSERT_TRUE(out.good());
     }
 
+    static AssetTypeRegistry& Types() { return EngineCore::GetInstance().GetAssetManager().GetRegistry().GetTypeRegistry(); }
+
+    // Waits until no asset load runs; a load that does not end within kLoadBound fails the test.
+    static void DrainLoads()
+    {
+        const AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+        const auto deadline = std::chrono::steady_clock::now() + kLoadBound;
+        while (assets.GetInFlightLoadCount() != 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        EXPECT_EQ(assets.GetInFlightLoadCount(), 0u) << "an asset load did not end";
+    }
+
+    // Each render pipeline decode waits at `gate` and then runs the engine's own factory.
+    // The watchdog opens the gate only when one Frame() call has run for kLoadBound, so a frame that
+    // waits for the decode ends, and a slow test between frames keeps its held load.
+    void HoldPipelineDecodes()
+    {
+        ASSERT_TRUE(EngineCore::GetInstance().GetAssetManager().HasJobSystem())
+            << "without a job system a request decodes on the calling thread";
+        ASSERT_TRUE(Types().TryGetAssetTypeRegistration(AssetType::RenderPipeline, pipelineRegistration));
+        AssetTypeRegistration held = pipelineRegistration;
+        held.factory = [this](const AssetMetadata& metadata)
+        {
+            gate.Hold(AssetType::RenderPipeline);
+            return pipelineRegistration.factory(metadata);
+        };
+        Types().UnregisterAssetType(AssetType::RenderPipeline);
+        pipelineDecodesHeld = true;
+        ASSERT_TRUE(Types().RegisterAssetType(held));
+        gateWatchdog = std::thread([this] { WatchHeldFrames(); });
+    }
+
+    // Runs until the gate opens; opens it when the Frame() call that runs now started kLoadBound ago.
+    void WatchHeldFrames()
+    {
+        while (!gate.WaitForRelease(kWatchdogPoll))
+        {
+            const std::chrono::steady_clock::time_point start = frameStart.load();
+            if (start != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() - start >= kLoadBound)
+                gate.Release();
+        }
+    }
+
+    static PipelineAssetState StateOf(const AssetManager& assets, const GUID& guid)
+    {
+        if (guid.IsNull())
+            return PipelineAssetState::Unknown;
+        if (assets.GetAsset(guid))
+            return PipelineAssetState::Resident;
+        if (assets.IsLoadSuppressed(guid))
+            return PipelineAssetState::Failed;
+        return PipelineAssetState::Loading;
+    }
+
+    // The states of the requested pipeline's asset and of the stand-in's asset.
+    std::vector<PipelineAssetState> PipelineAssetStates() const
+    {
+        AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+        fs::path requested = services->Spine().GetActiveRenderPipelinePath();
+        if (requested.empty())
+            requested = "RenderPipelines/ForwardPlus.rendergraph";
+        return {StateOf(assets, assets.ResolveAssetGuid(requested)),
+                StateOf(assets, assets.ResolveAssetGuid("RenderPipelines/ForwardPlus.rendergraph", kAssetSourceAliasEditor))};
+    }
+
+    // A frame whose pipeline assets are loaded: the stand-in is loaded first, and a frame that
+    // only started the request's load runs again once that load ends.
     void Build()
     {
+        AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+        const GUID standIn = assets.ResolveAssetGuid("RenderPipelines/ForwardPlus.rendergraph", kAssetSourceAliasEditor);
+        if (!standIn.IsNull())
+            (void)assets.LoadAssetAsync(standIn).get();
+        for (int frames = 0; frames < kSettleFrames; ++frames)
+        {
+            const std::vector<PipelineAssetState> before = PipelineAssetStates();
+            const uint64_t applied = services->Spine().ActiveBlueprintGen();
+            const uint64_t reported = services->Spine().ActivePipelineStandIn().Generation;
+            Frame();
+            DrainLoads();
+            if (PipelineAssetStates() == before || services->Spine().ActiveBlueprintGen() != applied ||
+                services->Spine().ActivePipelineStandIn().Generation != reported)
+                return;
+        }
+        ADD_FAILURE() << "the pipeline assets still change state after " << kSettleFrames << " frames";
+    }
+
+    // One frame of the spine.
+    void Frame()
+    {
+        frameStart.store(std::chrono::steady_clock::now());
         frame->BeginFrame(frameIndex++);
         TextureDesc color{};
         color.width = color.height = 32;
@@ -181,6 +310,7 @@ class PipelineRegistrationTest : public testing::Test
         FrameOrchestrator::FrameGraphBuildParamsRG params{};
         params.ViewTargets = std::span<const ViewTargetsRG>(&targets, 1);
         services->Spine().BuildFrameGraph(*frame, params);
+        frameStart.store({});
         Logger::Log::Flush();
     }
 
@@ -230,6 +360,85 @@ class PipelineRegistrationTest : public testing::Test
         ASSERT_TRUE(out.good());
     }
 };
+
+// A frame does not wait for the load of a newly requested pipeline: the pipeline that draws keeps
+// drawing, with no stand-in and no failure line, and the new one applies once on a later frame.
+TEST_F(PipelineRegistrationTest, ALoadingRequestKeepsTheLastGoodPipelineDrawing)
+{
+    ASSERT_TRUE(Register("Ready"));
+    Write(R"({"id":"Ready","type":"Ready"})", "LastGood");
+    Build();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
+    ASSERT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "LastGood");
+    const uint64_t lastGood = services->Spine().ActiveBlueprintGen();
+
+    pipelineFile = root / "Assets/RenderPipelines/Replacement.rendergraph";
+    Write(R"({"id":"Ready","type":"Ready"})", "Replacement");
+    HoldPipelineDecodes();
+    services->Spine().SetActiveRenderPipelinePath("RenderPipelines/Replacement.rendergraph");
+    Frame();
+    EXPECT_FALSE(gate.IsReleased()) << "the frame waited for the pipeline's load";
+    ASSERT_TRUE(gate.WaitForEntered(1));
+    Frame();
+    EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "LastGood");
+    EXPECT_EQ(services->Spine().ActiveBlueprintGen(), lastGood) << "a frame applied a pipeline during the load";
+    EXPECT_FALSE(services->Spine().ActivePipelineStandIn().IsActive());
+    EXPECT_EQ(OrchestratorFailureLines(), 0u);
+    EXPECT_EQ(TestLog::CountLinesContaining(messages, "not yet available"), 0u);
+
+    gate.Release();
+    DrainLoads();
+    Frame();
+    EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "Replacement");
+    const uint64_t replaced = services->Spine().ActiveBlueprintGen();
+    Frame();
+    EXPECT_EQ(services->Spine().ActiveBlueprintGen(), replaced);
+    EXPECT_EQ(gate.Entered(), 1);
+}
+
+// Before any pipeline draws, the stand-in does not cover a request that loads: the frame does not
+// wait, and the request applies when its load ends, with no stand-in in between.
+TEST_F(PipelineRegistrationTest, AFirstRequestThatLoadsAppliesWithNoStandInBetween)
+{
+    ASSERT_TRUE(Register("Ready"));
+    Write(R"({"id":"Ready","type":"Ready"})", "FirstLoad");
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    const GUID standIn = assets.ResolveAssetGuid("RenderPipelines/ForwardPlus.rendergraph", kAssetSourceAliasEditor);
+    ASSERT_NE(assets.LoadAssetAsync(standIn).get(), nullptr);
+    HoldPipelineDecodes();
+    Frame();
+    EXPECT_FALSE(gate.IsReleased()) << "the frame waited for the pipeline's load";
+    EXPECT_EQ(services->Spine().ActiveBlueprint(), nullptr) << "the stand-in applied while the request loaded";
+
+    gate.Release();
+    DrainLoads();
+    Frame();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
+    EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "FirstLoad");
+    EXPECT_EQ(TestLog::CountLinesContaining(messages, "not yet available"), 0u);
+    EXPECT_EQ(OrchestratorFailureLines(), 0u);
+    EXPECT_EQ(gate.Entered(), 1);
+}
+
+// A frame does not wait for the load of the stand-in for a refused request, and reports no
+// stand-in failure while it loads; the stand-in applies on a later frame.
+TEST_F(PipelineRegistrationTest, ALoadingStandInIsNoFailureAndAppliesWhenLoaded)
+{
+    Write(R"({"id":"Missing","type":"Missing"})");
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    ASSERT_NE(assets.LoadAssetAsync(assets.ResolveAssetGuid(pipelineFile)).get(), nullptr);
+    HoldPipelineDecodes();
+    Frame();
+    EXPECT_FALSE(gate.IsReleased()) << "the frame waited for the stand-in's load";
+    EXPECT_EQ(TestLog::CountLinesContaining(messages, "cannot stand in for"), 0u);
+
+    gate.Release();
+    DrainLoads();
+    Frame();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
+    EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "EngineStandIn");
+    EXPECT_EQ(gate.Entered(), 1);
+}
 
 TEST_F(PipelineRegistrationTest, DefaultPathRecoversAfterFirstModuleRegistrationWithoutSourceEdit)
 {
@@ -542,6 +751,7 @@ TEST_F(PipelineRegistrationTest, AStandInForAMalformedPipelineNamesTheParseError
     ASSERT_TRUE(suppressed.IsActive());
     EXPECT_EQ(suppressed.Reason.rfind("Its last load failed (", 0), 0u) << suppressed.Reason;
     EXPECT_NE(suppressed.Reason.find("JSON parse failed"), std::string::npos) << suppressed.Reason;
+    EXPECT_EQ(OrchestratorFailureLines(), 1u) << "the failed load is logged once, not once per frame";
 }
 
 // While the project's scripts build, a pass whose type they register waits and the rest of the
@@ -708,6 +918,40 @@ TEST_F(PipelineRegistrationTest, AnOutputFromAWaitingPassKeepsTheLastVersionDraw
     EXPECT_TRUE(waiting.WaitingForModules);
     EXPECT_TRUE(waiting.LastVersionDraws) << "the note would say the rest of the pipeline draws";
     EXPECT_TRUE(waiting.StandInName.empty()) << waiting.StandInName;
+}
+
+// A project with native scripts whose module is not built: a startup resolve's unknown pass type says
+// that the project's script module is not loaded. After a load that finds no scripts, it does not.
+TEST_F(PipelineRegistrationTest, AnUnknownTypeAtStartupSaysThatTheProjectsScriptModuleIsNotLoaded)
+{
+    NativeScripting::NativeScriptManager* modules = EngineCore::GetInstance().GetNativeScriptManager();
+    ASSERT_NE(modules, nullptr);
+    const fs::path scripted = root / "ScriptedProject";
+    const fs::path unscripted = root / "UnscriptedProject";
+    fs::create_directories(scripted / "Assets/Scripts");
+    fs::create_directories(unscripted / "Assets");
+    {
+        std::ofstream out(scripted / "Assets/Scripts/FogPass.cpp", std::ios::binary | std::ios::trunc);
+        out << "int FogPass( { return 1; }\n";
+        ASSERT_TRUE(out.good());
+    }
+    ASSERT_TRUE(Register("Ready"));
+    Write(R"({"id":"Ready","type":"Ready"},{"id":"Fog","type":"ProjectLate"})");
+
+    EXPECT_FALSE(modules->LoadPrebuiltUserModule(scripted));
+    const PipelineResolveResult notLoaded =
+        services->Spine().ResolveActiveRenderPipelineNow("RenderPipelines/ForwardPlus.rendergraph");
+    EXPECT_FALSE(modules->LoadPrebuiltUserModule(unscripted));
+    const PipelineResolveResult noScripts =
+        services->Spine().ResolveActiveRenderPipelineNow("RenderPipelines/ForwardPlus.rendergraph");
+
+    EXPECT_EQ(notLoaded.Failure, PipelineResolveFailure::Rejected) << notLoaded.Message;
+    EXPECT_NE(notLoaded.Message.find("Unknown pass type 'ProjectLate' (node 'Fog'): the project has native scripts, "
+                                     "and its script module is not loaded"),
+              std::string::npos)
+        << notLoaded.Message;
+    EXPECT_EQ(noScripts.Failure, PipelineResolveFailure::Rejected) << noScripts.Message;
+    EXPECT_EQ(noScripts.Message.find("script module is not loaded"), std::string::npos) << noScripts.Message;
 }
 
 // After a script failed to build, an unknown pass type's fix is that build, in the Script Errors tab.

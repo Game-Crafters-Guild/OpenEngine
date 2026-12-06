@@ -1,19 +1,29 @@
 #include <gtest/gtest.h>
 
+#include "Editor/Hierarchy/HierarchyEmptyParent.h"
 #include "Inspectors/ComponentPresets.h"
 
+#include "AssetCore/GUID.h"
+#include "Components/Name.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/Particles.h"
 #include "Components/Spline/SplineComponent.h"
+#include "Components/Terrain/Terrain.h"
+#include "Components/Terrain/TerrainModifierEffects.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
 #include "ECS/ECS.h"
 #include "ECS/ECSTemplates.h" // World::HasComponent definition
 #include "ECS/World.h"
+#include "Terrain/TerrainBrush/TerrainBrushTool.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <vector>
 
 // The Add Component preset vocabulary, and specifically the contract that makes
 // a sixth canonical terrain effect a one-row change.
@@ -216,9 +226,10 @@ TEST(ComponentPresetApply, EveryRowAddsTheVolumeAndItsOwnEffect)
     {
         ECS::World world;
         const ECS::EntityHandle entity = world.CreateEntity();
+        std::vector<uint8_t> firstAdd;
 
         const Editor::TerrainAreaPresetAdditions added =
-            Editor::ApplyTerrainAreaPreset(world, entity, area);
+            Editor::ApplyTerrainAreaPreset(world, entity, area, firstAdd);
 
         EXPECT_TRUE(added.AddedVolume) << "row '" << area.Label << "' must create the region volume";
         EXPECT_EQ(added.AddedEffectTypeId, area.EffectTypeId);
@@ -238,9 +249,11 @@ TEST(ComponentPresetApply, ReapplyingTheSameRowAddsNothingForUndoToRemove)
         ECS::World world;
         const ECS::EntityHandle entity = world.CreateEntity();
 
-        Editor::ApplyTerrainAreaPreset(world, entity, area);
+        std::vector<uint8_t> firstAdd;
+        std::vector<uint8_t> secondAdd;
+        Editor::ApplyTerrainAreaPreset(world, entity, area, firstAdd);
         const Editor::TerrainAreaPresetAdditions again =
-            Editor::ApplyTerrainAreaPreset(world, entity, area);
+            Editor::ApplyTerrainAreaPreset(world, entity, area, secondAdd);
 
         EXPECT_FALSE(again.AddedVolume) << "row '" << area.Label << "' re-reported a volume it did not add";
         EXPECT_EQ(again.AddedEffectTypeId, 0u) << "row '" << area.Label << "' re-reported an effect it did not add";
@@ -255,15 +268,173 @@ TEST(ComponentPresetApply, ASecondRowStacksOnTheVolumeAlreadyThere)
     ECS::World world;
     const ECS::EntityHandle entity = world.CreateEntity();
 
+    std::vector<uint8_t> firstAdd;
+    std::vector<uint8_t> secondAdd;
     const Editor::TerrainAreaPresetAdditions first =
-        Editor::ApplyTerrainAreaPreset(world, entity, presets[0]);
+        Editor::ApplyTerrainAreaPreset(world, entity, presets[0], firstAdd);
     const Editor::TerrainAreaPresetAdditions second =
-        Editor::ApplyTerrainAreaPreset(world, entity, presets[1]);
+        Editor::ApplyTerrainAreaPreset(world, entity, presets[1], secondAdd);
 
     EXPECT_TRUE(first.AddedVolume);
     EXPECT_FALSE(second.AddedVolume) << "the region volume is shared; only the first row creates it";
     EXPECT_EQ(second.AddedEffectTypeId, presets[1].EffectTypeId);
     EXPECT_EQ(TerrainECS::NextEffectStackOrder(world, entity), 2);
+}
+
+// ---------------------------------------------------------------------------
+// The entity's name. The add command records what NameEntityForPreset returns and writes it
+// back on undo, so one undo step takes back the components and the name.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+ECS::EntityHandle CreateNamedEntity(ECS::World& world, std::string_view name)
+{
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Components::MakeName(name));
+    return entity;
+}
+
+std::string_view EntityName(const ECS::World& world, ECS::EntityHandle entity)
+{
+    return world.GetComponent<Components::Name>(entity)->View();
+}
+} // namespace
+
+TEST(ComponentPresetName, ATerrainPresetNamesAnEntityThatStillHasTheEmptyName)
+{
+    std::vector<ComponentPreset> terrainPresets{ComponentPreset::TerrainSplineFlatten};
+    for (const TerrainAreaPreset& area : Editor::TerrainAreaPresets())
+        terrainPresets.push_back(area.PresetId);
+
+    for (const ComponentPreset preset : terrainPresets)
+    {
+        ECS::World world;
+        const ECS::EntityHandle entity = CreateNamedEntity(world, Editor::kEmptyEntityName);
+
+        const std::optional<Components::Name> before = Editor::NameEntityForPreset(world, entity, preset);
+
+        const std::string label = Editor::PresetUndoDisplayName(preset);
+        ASSERT_TRUE(before.has_value()) << "'" << label << "' left the entity named \"Empty Entity\"";
+        EXPECT_EQ(before->View(), Editor::kEmptyEntityName) << "undo restores this name";
+        EXPECT_EQ(std::string(EntityName(world, entity)), label.substr(std::string("Terrain: ").size()));
+    }
+}
+
+TEST(ComponentPresetName, APresetKeepsANameTheUserTyped)
+{
+    ECS::World world;
+    const ECS::EntityHandle entity = CreateNamedEntity(world, "Village Square");
+
+    EXPECT_FALSE(Editor::NameEntityForPreset(world, entity, ComponentPreset::TerrainPaintArea).has_value());
+    EXPECT_EQ(EntityName(world, entity), "Village Square");
+}
+
+TEST(ComponentPresetName, APresetOutsideTheTerrainGroupNamesNothing)
+{
+    ECS::World world;
+    const ECS::EntityHandle entity = CreateNamedEntity(world, Editor::kEmptyEntityName);
+
+    EXPECT_FALSE(Editor::NameEntityForPreset(world, entity, ComponentPreset::Camera).has_value());
+    EXPECT_EQ(EntityName(world, entity), Editor::kEmptyEntityName);
+}
+
+// ---------------------------------------------------------------------------
+// Starting values: what a preset sets on its effect so the area changes the ground of a new
+// terrain at once. The component's own defaults, which a saved scene reads, stay as they are.
+// ---------------------------------------------------------------------------
+
+TEST(ComponentPresetStart, APaintAreaStartsAsAReplacementWithTheBrushMaterial)
+{
+    constexpr uint32 kBrushChannel = 2;
+    Editor::SceneTools::TerrainBrushTool::GetSettings().SetPaintLayer(kBrushChannel);
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+
+    std::vector<uint8_t> firstAdd;
+    Editor::ApplyTerrainAreaPreset(world, entity,
+                                   *Editor::FindTerrainAreaPreset(ComponentPreset::TerrainPaintArea), firstAdd);
+
+    const auto* paint = world.GetComponent<Components::TerrainPaintLayerEffect>(entity);
+    ASSERT_NE(paint, nullptr);
+    EXPECT_TRUE(paint->Replace);
+    EXPECT_EQ(paint->LayerIndex, kBrushChannel);
+    EXPECT_FALSE(Components::TerrainPaintLayerEffect{}.Replace) << "the component default stays";
+}
+
+TEST(ComponentPresetStart, AHeightOffsetAreaStartsThreeMetersUp)
+{
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+
+    std::vector<uint8_t> firstAdd;
+    Editor::ApplyTerrainAreaPreset(world, entity,
+                                   *Editor::FindTerrainAreaPreset(ComponentPreset::TerrainHeightOffsetArea), firstAdd);
+
+    const auto* offset = world.GetComponent<Components::TerrainHeightOffsetEffect>(entity);
+    ASSERT_NE(offset, nullptr);
+    EXPECT_FLOAT_EQ(offset->Offset, 3.0f);
+    EXPECT_FLOAT_EQ(Components::TerrainHeightOffsetEffect{}.Offset, 0.0f) << "the component default stays";
+}
+
+TEST(ComponentPresetStart, AGrassAreaStartsAtTheShortestHeightThatStillReadsAsGrass)
+{
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+
+    std::vector<uint8_t> firstAdd;
+    Editor::ApplyTerrainAreaPreset(world, entity,
+                                   *Editor::FindTerrainAreaPreset(ComponentPreset::TerrainGrassArea), firstAdd);
+
+    const auto* grass = world.GetComponent<Components::TerrainGrassEffect>(entity);
+    ASSERT_NE(grass, nullptr);
+    EXPECT_FLOAT_EQ(grass->HeightScale, Components::kTerrainGrassHeightReadableFloor);
+    EXPECT_FLOAT_EQ(Components::TerrainGrassEffect{}.HeightScale, 1.0f) << "the component default stays";
+}
+
+// The preset's redo applies the area again with the bytes of the first add: the brush of that moment does not count.
+TEST(ComponentPresetStart, AReappliedPaintAreaKeepsTheChannelOfTheFirstAdd)
+{
+    constexpr uint32 kBrushChannel = 2;
+    constexpr uint32 kLaterBrushChannel = 1;
+    Editor::SceneTools::TerrainBrushTool::GetSettings().SetPaintLayer(kBrushChannel);
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    const Editor::TerrainAreaPreset& area = *Editor::FindTerrainAreaPreset(ComponentPreset::TerrainPaintArea);
+    std::vector<uint8_t> firstAdd;
+    Editor::ApplyTerrainAreaPreset(world, entity, area, firstAdd);
+    world.RemoveComponentImmediate<Components::TerrainPaintLayerEffect>(entity);
+    Editor::SceneTools::TerrainBrushTool::GetSettings().SetPaintLayer(kLaterBrushChannel);
+
+    Editor::ApplyTerrainAreaPreset(world, entity, area, firstAdd);
+
+    const auto* paint = world.GetComponent<Components::TerrainPaintLayerEffect>(entity);
+    ASSERT_NE(paint, nullptr);
+    EXPECT_EQ(paint->LayerIndex, kBrushChannel);
+}
+
+// On a terrain whose four channels show one material, a replacement paints that material and
+// clears the grass, so a Paint Area keeps the component's defaults there.
+TEST(ComponentPresetStart, APaintAreaOnATerrainWithOneMaterialKeepsItsDefaults)
+{
+    constexpr uint32 kBrushChannel = 2;
+    Editor::SceneTools::TerrainBrushTool::GetSettings().SetPaintLayer(kBrushChannel);
+    ECS::World world;
+    Components::Terrain terrain{};
+    terrain.MaterialLibraryGuid.Set(GUID("8a1c2d3e-4f50-4617-8293-a4b5c6d7e8f9"));
+    for (std::uint8_t& slot : terrain.LayerRoleSlot)
+        slot = 0;
+    world.Create(terrain);
+    const ECS::EntityHandle entity = world.CreateEntity();
+
+    std::vector<uint8_t> firstAdd;
+    Editor::ApplyTerrainAreaPreset(world, entity,
+                                   *Editor::FindTerrainAreaPreset(ComponentPreset::TerrainPaintArea), firstAdd);
+
+    const auto* paint = world.GetComponent<Components::TerrainPaintLayerEffect>(entity);
+    ASSERT_NE(paint, nullptr);
+    EXPECT_FALSE(paint->Replace);
+    EXPECT_EQ(paint->LayerIndex, Components::TerrainPaintLayerEffect{}.LayerIndex);
 }
 
 // A directional light from Create > Directional Light or the Light preset is a sun, and a sun

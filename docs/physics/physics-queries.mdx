@@ -1,6 +1,6 @@
 ---
 title: Physics queries
-description: Ray casts and box overlaps against the physics world, and the filter that decides which bodies they see.
+description: Ray casts and box overlaps against the physics world, the filter that decides which bodies they see, and the call that wakes the bodies in a box.
 ---
 
 Gameplay code asks the physics world what lies along a ray or inside a box through `PhysicsWorld`: ground under a unit, line of sight to a target, what a click lands on, what a building footprint overlaps.
@@ -15,7 +15,7 @@ bool RayCastAll(const RayCastQuery& query, std::vector<RayCastResult>& outResult
 bool BoxOverlap(const BoxOverlapQuery& query, std::vector<OverlapResult>& outResults, uint32 maxResults = 64) const;
 ```
 
-A query takes its origin or its center as a `Mathematics::WorldPosition` (three doubles), and a hit returns its point as one. A query 300 km from the world origin is as exact as a query at the origin: its point is within 0.1 mm. `a - b` of two world positions is the `Vector3` offset from `b` to `a`, subtracted in double. `p + offset` moves a world position by a `Vector3`.
+A query takes its origin or its center as a `Mathematics::WorldPosition` (three doubles), and a hit returns its point as one. A query 300 km from the world origin is as exact as a query at the origin: its point is within 0.1 mm. `a - b` of two world positions is the `Vector3` offset from `b` to `a`, subtracted in double. `a.ExactOffsetFrom(b)` is the same offset as a `Vector3F64`, kept in double, for points far apart, such as a planet's center and a point on its surface. `p + offset` moves a world position by a `Vector3`.
 
 ## The filter
 
@@ -39,3 +39,25 @@ if (world.RayCast(query, ground))
 ## One hit or every hit
 
 `RayCast` returns the nearest body the filter sees. `RayCastAll` returns every such body along the ray, nearest first (bodies at the same distance always in the same order), each body once at its nearest hit (a mesh the ray crosses several times is one result), and at most `maxResults` of them: the nearest ones. A `maxResults` of 0 asks for nothing and returns false. Both return false, with an empty result, when the ray hits nothing the filter sees.
+
+## Wake the bodies in a box
+
+A sleeping body does not notice that a collider under it changed. The engine wakes the bodies itself after a terrain edit or a rebuild of a heightfield collider. After game code changes or removes another collider, wake the bodies around it with `ActivateBodiesInAABB`.
+
+```cpp title="Physics/PhysicsWorld.h"
+void ActivateBodiesInAABB(const WorldBox& worldBox);
+void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const;
+```
+
+A `WorldBox` is an axis-aligned box. Its `Center` is a `Mathematics::WorldPosition`, and its `HalfExtents` is the half size on each axis in meters. `ActivateBodiesInAABB` wakes every dynamic and kinematic body whose bounding box meets the box. `GetDynamicBodiesInAABB` gives the dynamic bodies among them, asleep or awake, each with its bounding box as a `WorldBox`. A bounding box that touches a face of the box meets it.
+
+The test is exact at any distance from the world origin. A body whose bounding box ends 5 mm outside the box stays asleep 300 km out, as it does at the origin.
+
+```cpp title="Wake the bodies within 10 m of a point"
+using namespace GameEngine::Physics;
+
+WorldBox box;
+box.Center = point;
+box.HalfExtents = {10.0f, 10.0f, 10.0f};
+world.ActivateBodiesInAABB(box);
+```

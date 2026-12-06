@@ -5,6 +5,7 @@
 #include "Engine/Build/NativeScriptStaging.h"
 #include "Logger/Logger.h"
 #include "NativeScripting/BuildCacheRecord.h"
+#include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/PrebuiltModuleBinaries.h"
 #include "NativeScripting/ToolchainFingerprint.h"
 
@@ -234,7 +235,7 @@ bool ValidatePackagedBuild(const AssetManifest& manifest,
             // entries; strip the mount prefix for the attribution.
             std::string rel = entry.outputPath.generic_string();
             const std::string prefix = "Packages/" + entry.sourceAlias + "/Assets/";
-            if (rel.rfind(prefix, 0) == 0)
+            if (rel.starts_with(prefix))
                 rel.erase(0, prefix.size());
             errors.push_back("Build references asset of DISABLED package '" +
                              it->second->Manifest.Name + "' (" + entry.sourceAlias + "/" + rel +
@@ -298,7 +299,7 @@ bool ValidatePackagedBuild(const AssetManifest& manifest,
         for (const std::string& dep : module.DependencyAssemblies)
         {
             const bool editorDep =
-                dep.size() > 7 && dep.compare(dep.size() - 7, 7, ".Editor") == 0;
+                dep.size() > 7 && dep.ends_with(".Editor");
             if (editorDep)
             {
                 errors.push_back("package '" + module.PackageName + "' runtime C# module '" +
@@ -412,7 +413,9 @@ bool StagePackageNativeModules(
             errors.push_back("package '" + package.Manifest.Name +
                              "' declares native module '" + cppModules.front()->AssemblyName +
                              "' but no built module was found under '" +
-                             (cppModules.front()->CacheDir / "NativeScripts").generic_string() +
+                             NativeScripting::NativeModuleCacheDir(cppModules.front()->CacheDir,
+                                                                   NativeScripting::EngineBuildConfiguration())
+                                 .generic_string() +
                              "' — open the project in the editor (which builds package native "
                              "modules) and package again");
             ok = false;

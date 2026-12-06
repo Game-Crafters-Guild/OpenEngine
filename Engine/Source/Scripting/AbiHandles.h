@@ -22,10 +22,10 @@ inline ECS::World* WorldFromHandle(GE_Handle worldHandle)
     return reinterpret_cast<ECS::World*>(static_cast<uintptr_t>(worldHandle));
 }
 
-// An entity id carries the packed EntityHandle::id (index and version) in its low 32 bits.
-inline ECS::EntityHandle EntityFromId(uint64_t entityId)
+// An entity id is the value of EntityHandle::Bits(): the index and the version of the entity.
+inline ECS::EntityHandle EntityFromId(GE_ECS_Entity entityId)
 {
-    return ECS::EntityHandle(static_cast<uint32_t>(entityId));
+    return ECS::EntityHandle::FromBits(entityId);
 }
 
 // ABI GUID parameters are 16-byte arrays that decay to pointers at the C boundary.

@@ -1,5 +1,7 @@
 #include "TerrainECS/TerrainZoneAuthoring.h"
 
+#include "ZoneChunkTableBuilder.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -94,15 +96,20 @@ TerrainZonePayload RegrowPayload(const TerrainZonePayload& old,
                                  const ZoneFootprint& newFootprint, uint32 newWidth,
                                  uint32 newHeight)
 {
+    ZoneChunkTableBuilder builder(old.Format(), newWidth, newHeight);
     TerrainZonePayload grown;
-    grown.Allocate(old.Format, newWidth, newHeight);
-
-    if (old.Width < 1 || old.Height < 1 || newWidth < 1 || newHeight < 1)
+    const ZoneTexelView oldTexels = old.TexelView();
+    const uint32 oldWidth = old.Width();
+    const uint32 oldHeight = old.Height();
+    if (!oldTexels.IsLoaded() || oldWidth < 1 || oldHeight < 1 || newWidth < 1 || newHeight < 1)
+    {
+        grown.Install(builder.Finish());
         return grown;
+    }
 
     // Each new texel reads the old texel nearest its world center, so no new texel inside the old
     // footprint is left unwritten. On the shared texel lattice the copy is exact.
-    const std::size_t texelBytes = ZonePayloadBytesPerTexel(old.Format);
+    const std::size_t texelBytes = ZonePayloadBytesPerTexel(old.Format());
     for (uint32 nz = 0; nz < newHeight; ++nz)
     {
         const float32 worldZ = TexelCenterToWorld(newFootprint.CenterZ, newFootprint.ExtentZ, nz, newHeight);
@@ -111,17 +118,17 @@ TerrainZonePayload RegrowPayload(const TerrainZonePayload& old,
             const float32 worldX = TexelCenterToWorld(newFootprint.CenterX, newFootprint.ExtentX, nx, newWidth);
 
             float32 tx = 0.0f, tz = 0.0f;
-            WorldToPayloadTexel(oldFootprint, old.Width, old.Height, worldX, worldZ, tx, tz);
+            WorldToPayloadTexel(oldFootprint, oldWidth, oldHeight, worldX, worldZ, tx, tz);
             const int32 ox = static_cast<int32>(std::lround(tx));
             const int32 oz = static_cast<int32>(std::lround(tz));
-            if (ox < 0 || oz < 0 || ox >= static_cast<int32>(old.Width) || oz >= static_cast<int32>(old.Height))
+            if (ox < 0 || oz < 0 || ox >= static_cast<int32>(oldWidth) || oz >= static_cast<int32>(oldHeight))
                 continue;
 
-            const std::size_t src = (static_cast<std::size_t>(oz) * old.Width + ox) * texelBytes;
-            const std::size_t dst = (static_cast<std::size_t>(nz) * newWidth + nx) * texelBytes;
-            std::memcpy(grown.MutableTexelBytes() + dst, old.TexelBytes() + src, texelBytes);
+            std::memcpy(builder.Texel(nx, nz), oldTexels.TexelAt(static_cast<uint32>(ox), static_cast<uint32>(oz)),
+                        texelBytes);
         }
     }
+    grown.Install(builder.Finish());
     return grown;
 }
 

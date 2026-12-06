@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/FlatMap.h"
 #include "Types/Types.h"
 
@@ -11,17 +11,18 @@ namespace GameEngine::AI
 {
 
 /// The memory records of one group: what its sensors saw, one record per subject, column by column.
-/// Every tick is an AI tick. A subject is the caller's 32-bit id (an entity handle's id in AIECS).
+/// Every tick is an AI tick. A subject is the caller's 64-bit id (an entity handle's id in AIECS).
 class RecordStore
 {
 public:
     /// One sensor report of a subject.
     struct Sighting
     {
-        uint32 Subject = 0;
-        uint32 Owner = 0;
+        uint64 Subject = 0;
+        uint64 Owner = 0;
         uint16 Kind = 0;
-        Mathematics::Vector3 Position;
+        /// Where the sensor saw the subject, in world meters, exact at any distance from the world origin.
+        Mathematics::WorldPosition Position;
         float32 Strength = 0.0f;
         float32 Value0 = 0.0f;
         float32 Value1 = 0.0f;
@@ -46,9 +47,10 @@ public:
 
     /// Writes a sighting: updates the subject's record, or adds one with FirstSeen = tick.
     void Observe(const Sighting& sighting, uint32 tick);
-    /// Removes the records with LastSeen before `tick` whose position is within `radius` of
+    /// Removes the records with LastSeen before `tick` whose position is within `radius` meters of
     /// `center`: the sensor sees the place and the subject is not there. Call it after Observe.
-    void ClearSeenArea(const Mathematics::Vector3& center, float32 radius, uint32 tick);
+    /// It measures the distance in double, so the edge of the area stays exact far from the origin.
+    void ClearSeenArea(const Mathematics::WorldPosition& center, float32 radius, uint32 tick);
     /// Replaces all records with `records`, in their order, and keeps their FirstSeen and LastSeen.
     /// For a load: a scene load calls it with the records a save wrote. A second record of a subject
     /// is ignored. Restore does not apply Capacity: pass at most Capacity records.
@@ -56,16 +58,16 @@ public:
     /// Removes the records not seen for more than ForgetTicks.
     void Forget(uint32 tick);
     /// The subject's record index, or kNoRecord.
-    uint32 Find(uint32 subject) const;
+    uint32 Find(uint64 subject) const;
 
     static constexpr uint32 kNoRecord = 0xFFFFFFFF;
 
     /// The number of records. Each column below holds one entry per record, at the record's index.
     uint32 GetCount() const { return static_cast<uint32>(m_Subjects.size()); }
-    std::span<const uint32> GetSubjects() const { return m_Subjects; }
-    std::span<const uint32> GetOwners() const { return m_Owners; }
+    std::span<const uint64> GetSubjects() const { return m_Subjects; }
+    std::span<const uint64> GetOwners() const { return m_Owners; }
     std::span<const uint16> GetKinds() const { return m_Kinds; }
-    std::span<const Mathematics::Vector3> GetPositions() const { return m_Positions; }
+    std::span<const Mathematics::WorldPosition> GetPositions() const { return m_Positions; }
     std::span<const float32> GetStrengths() const { return m_Strengths; }
     std::span<const float32> GetValues0() const { return m_Values0; }
     std::span<const float32> GetValues1() const { return m_Values1; }
@@ -80,11 +82,11 @@ private:
     // Moves the last record into `index` and drops the last slot.
     void Remove(uint32 index);
 
-    FlatMap<uint32, uint32> m_IndexBySubject;
-    std::vector<uint32> m_Subjects;
-    std::vector<uint32> m_Owners;
+    FlatMap<uint64, uint32> m_IndexBySubject;
+    std::vector<uint64> m_Subjects;
+    std::vector<uint64> m_Owners;
     std::vector<uint16> m_Kinds;
-    std::vector<Mathematics::Vector3> m_Positions;
+    std::vector<Mathematics::WorldPosition> m_Positions;
     std::vector<float32> m_Strengths;
     std::vector<float32> m_Values0;
     std::vector<float32> m_Values1;

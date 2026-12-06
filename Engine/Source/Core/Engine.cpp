@@ -1,10 +1,16 @@
 #include "EngineShaderPath.h"
 #include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
+#include "Engine/Build/PackagedGameLayout.h"
 #include "Engine/Loading/SceneLoader.h"
+#include "Engine/Settings/PlayerSettings.h"
+#include "FileSystem/FileReadQueue.h"
 #include "SceneLoadTracker/SceneLoadTracker.h"
 
 #include "EngineShaderHookState.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include <algorithm>
 #include <cctype>
@@ -44,9 +50,11 @@
 // Rendering utilities (shader loader indirection)
 #include "Rendering/Common/Utils.h"
 #include "Rendering/ShaderCache/MetalLibraryArchive.h"
+#include "Rendering/ShaderCache/ShaderCacheArchive.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/ShaderCache/ShaderStageRecord.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
+#include "Types/PathUtils.h"
 
 // Rendering hot-reload bridge (Engine side)
 #include "Engine/RenderingHotReloadBridge.h"
@@ -55,6 +63,7 @@
 #include "Scene/SceneTlas.h"
 // Optional engine-owned rendering loop
 #include "ECSModules/Rendering/RenderingLoop.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
 
 // Audio
 #include "Audio/AudioSystem.h"
@@ -81,11 +90,14 @@
 #include "PathfindingECS/NavigationService.h"
 #include "PathfindingECS/Systems/RegisterPathfindingSystems.h"
 #include "SpatialGridECS/Systems/SpatialGridBuildSystem.h"
+#include "WindECS/Systems/SceneWindSystem.h"
 #include "AIECS/AiGroupKnowledge.h"
 #include "AIECS/AiRegistry.h"
+#include "Engine/AI/AiProgramLoader.h"
 // ECS integration
 #include "Components/Components.h"
 #include "Components/Audio/AudioEmitter.h"
+#include "Engine/Rendering/FarRepresentation/FarRepresentationPlacement.h"
 #include "Components/Hierarchy.h" // Components::Parent — lifecycle-event subscription (hierarchy incremental sync)
 #include "ECS/Component/ComponentFieldRegistry.h" // C12 load-abort purge
 #include "ECS/Component/ComponentRegistry.h"
@@ -94,6 +106,7 @@
 #include "ECS/Entity.h"
 #include "ECS/SystemScheduling.h"
 #include "ECS/World.h"
+#include "Scene/DrivenFieldListerLedger.h" // C12 load-abort purge and unload ledger of the listers
 #include "Scene/PrefabLibrary.h"
 #include "Scene/SceneSchemaRegistry.h" // built-in schema registration, C12 load-abort purge
 #include "Engine/Rendering/FrameOrchestrator.h"
@@ -110,17 +123,6 @@ namespace GameEngine
 
 namespace
 {
-// Empty never matches: a drive root and a trailing separator both yield an empty
-// filename, and treating those as equal would report every such path as nested
-// inside itself.
-bool EqualsIgnoringCase(const std::string& a, const std::string& b)
-{
-    return !a.empty() && a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin(), [](unsigned char l, unsigned char r) {
-               return std::tolower(l) == std::tolower(r);
-           });
-}
-
 // The time the last frame's main thread waited for a free frame slot and for the next swapchain
 // image. Zero when the device does not report it.
 std::chrono::microseconds LastFrameGpuWait(const Engine::Renderer::RenderServices* services)
@@ -159,19 +161,19 @@ void DiagnoseAssetRootBeforeCreation(const std::filesystem::path& workspaceRoot,
     // The signature is the same nesting in both cases — the directory's own name
     // repeated by its parent — but only the appended form can read it off the
     // workspace root, since an absolute asset root has no relation to it.
-    const bool misNested =
-        appendedToWorkspaceRoot
-            ? EqualsIgnoringCase(workspaceRoot.filename().string(), assetDirName.string())
-            : EqualsIgnoringCase(resolvedAssetRoot.parent_path().filename().string(),
-                                 resolvedAssetRoot.filename().string());
+    const std::string parentName =
+        PathToUtf8(appendedToWorkspaceRoot ? workspaceRoot.filename() : resolvedAssetRoot.parent_path().filename());
+    const std::string ownName = PathToUtf8(appendedToWorkspaceRoot ? assetDirName : resolvedAssetRoot.filename());
+    // An empty name (a drive root, a trailing separator) never matches, or every such path reads as nested in itself.
+    const bool misNested = !parentName.empty() && EqualsIgnoreCase(parentName, ownName);
 
     if (misNested && appendedToWorkspaceRoot)
     {
         Logger::Log::Error("Project root '{}' is itself an asset directory: the engine appends '{}' to the "
                            "project root, so assets are being mounted at '{}', which will be created empty. "
                            "Every asset reference will fail to resolve. Did you mean to open '{}'?",
-                           workspaceRoot.string(), assetDirName.string(), resolvedAssetRoot.string(),
-                           workspaceRoot.parent_path().string());
+                           PathToUtf8(workspaceRoot), PathToUtf8(assetDirName), PathToUtf8(resolvedAssetRoot),
+                           PathToUtf8(workspaceRoot.parent_path()));
         return;
     }
 
@@ -179,13 +181,13 @@ void DiagnoseAssetRootBeforeCreation(const std::filesystem::path& workspaceRoot,
     {
         Logger::Log::Error("Asset root '{}' is nested inside a directory of the same name and will be created "
                            "empty. Every asset reference will fail to resolve. Did you mean '{}'?",
-                           resolvedAssetRoot.string(), resolvedAssetRoot.parent_path().string());
+                           PathToUtf8(resolvedAssetRoot), PathToUtf8(resolvedAssetRoot.parent_path()));
         return;
     }
 
     Logger::Log::Warning("No asset directory at '{}'; creating an empty one. "
                          "Asset references will not resolve until content is placed there.",
-                         resolvedAssetRoot.string());
+                         PathToUtf8(resolvedAssetRoot));
 }
 
 // Absolute, lexically normal workspace root. Empty means the executable directory; a
@@ -248,17 +250,47 @@ static std::string ShaderPackageRebuildAction(const std::string& packageName)
 // An export reads the stages it compiled offline from its bundled cache. A development run on a Mac records
 // the stage inputs it uses in its project, where the next export of that project reads them. Only a Mac
 // exports to Mac. A staging workspace or the executable's folder (a test's) is not a project.
-static void ApplyPrecompiledShaderFiles([[maybe_unused]] const std::filesystem::path& workspaceRoot,
+static void ApplyPrecompiledShaderFiles(const std::filesystem::path& bundleCache,
+                                        [[maybe_unused]] const std::filesystem::path& workspaceRoot,
                                         [[maybe_unused]] bool workspaceIsFallback)
 {
     Rendering::PrecompiledShaderFiles files;
-    if (const std::filesystem::path bundleCache = ApplicationPaths::GetBundledShaderCacheRoot(); !bundleCache.empty())
+    if (!bundleCache.empty())
         files.MetalLibraries = bundleCache / Rendering::kMetalLibraryArchiveFileName;
 #if defined(__APPLE__)
     else if (!workspaceIsFallback && workspaceRoot != ResolveWorkspaceRoot({}))
         files.StageRecord = Rendering::ShaderStageRecordFile(workspaceRoot);
 #endif
     Rendering::SetPrecompiledShaderFiles(std::move(files));
+}
+
+// Mounts the content root's archive when the root holds one: a shipped game (DetectPackagedGameLayout) reads the
+// archive only, a development run reads a loose file first. Returns the content root's shader cache folder, or the
+// bundled one when no archive is mounted.
+static std::filesystem::path MountGameContent()
+{
+    const std::filesystem::path contentRoot =
+        ApplicationPaths::InstallContentRootFor(ApplicationPaths::GetExecutableDirectory());
+    const std::filesystem::path archive = contentRoot / FileSystem::kContentArchiveFileName;
+    FileSystem::MountContent({});
+    std::error_code ec;
+    std::filesystem::path extendedArchive;
+    if (contentRoot.empty() ||
+        !std::filesystem::is_regular_file(FileSystem::SystemPathOf(archive, extendedArchive), ec))
+        return ApplicationPaths::GetBundledShaderCacheRoot();
+    const bool shipped = DetectPackagedGameLayout(contentRoot, {}, {}).IsPackaged;
+    FileSystem::ContentSources sources;
+    if (!shipped)
+        sources.AddFolder(contentRoot);
+    std::string error;
+    if (!sources.AddArchive(archive, contentRoot, error))
+    {
+        Logger::Log::Error("Game content: {}", error);
+        return ApplicationPaths::GetBundledShaderCacheRoot();
+    }
+    FileSystem::MountContent(std::move(sources));
+    Logger::Log::Info("Game content: reading '{}' ({} run)", PathToUtf8(archive), shipped ? "shipped" : "development");
+    return contentRoot / PathFromUtf8(Rendering::kShaderCacheEntryPrefix);
 }
 
 static std::vector<uint8_t> EngineShaderBytecodeLoaderFromAssets(const char* name)
@@ -393,6 +425,7 @@ class EngineCore::InitializeTransaction
             return;
         m_Engine.DiscardAudioInitAfterFailedInitialize();
         m_Engine.m_StartupChannel.reset();
+        m_Engine.m_FileReadQueue.reset();
         m_Engine.m_StartupJobsHook = nullptr;
         m_Engine.m_ShaderHookState.reset();
         // The manager this Initialize may have opened the gate on is never pumped.
@@ -468,6 +501,7 @@ EngineCore::EngineCore()
     s_Instance = this;
     m_SceneLoadTracker = MakeUnique<SceneLoadTracker>();
     m_SceneLoader = MakeUnique<SceneLoader>(*m_SceneLoadTracker);
+    m_PlayerSettings = MakeUnique<Settings::PlayerSettings>();
 }
 
 EngineCore::~EngineCore()
@@ -573,7 +607,7 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         if (ec)
         {
             Logger::Log::Warning("Failed to create workspace directory '{}': {}",
-                                 resolvedWorkspaceRoot.string(),
+                                 PathToUtf8(resolvedWorkspaceRoot),
                                  ec.message());
         }
     }
@@ -641,6 +675,7 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
 
     m_StartupChannel = MakeUnique<JobSystem::JobChannel>(
         *m_JobSystem, JobSystem::JobChannelDesc{.Name = "Engine startup", .MaxRunning = 2});
+    m_FileReadQueue = MakeUnique<FileSystem::FileReadQueue>(*m_JobSystem);
     if (m_StartupJobsHook)
     {
         const std::function<void(JobSystem::JobChannel&)> hook = std::move(m_StartupJobsHook);
@@ -664,8 +699,8 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         Logger::Log::Error("Exception registering core asset types: {}", e.what());
     }
 
-    // Initialize asset manager with job system
-    if (!m_AssetManager->Initialize(resolvedAssetRoot, m_JobSystem.get(), projectPaths.AssetDatabaseFile,
+    // Initialize the asset manager with the file read queue and its job system
+    if (!m_AssetManager->Initialize(resolvedAssetRoot, m_FileReadQueue.get(), projectPaths.AssetDatabaseFile,
                                     projectPaths.AssetDatabaseCacheRoot))
     {
         Logger::Log::Error("Failed to initialize asset manager");
@@ -673,6 +708,7 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
     }
     Logger::Log::Info("[Startup] AssetManager: {:.1f}ms", MsSince(tPhase));
     m_PrefabLibrary = MakeUnique<Scene::PrefabLibrary>(*m_AssetManager);
+    m_AiProgramLoader = MakeUnique<AIECS::AiProgramLoader>(AIECS::AiRegistry::Get(), *m_AssetManager);
 
     // Native C++ user-script manager (watches sources; build/load pipeline lands in C10+).
     // After AssetManager + FileWatchingService so its watch subscriptions are valid.
@@ -690,12 +726,13 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
     // unmapped. (Engine plugins + user systems are purged by the manager
     // directly; the schedule purge is belt-and-braces — the registration hold
     // keeps an aborted load from ever replaying systems into the model.)
-    m_NativeScriptManager->SetModuleRegistrationPurgeHandler(
+    m_ModulePurgeSubscription = m_NativeScriptManager->AddModuleRegistrationPurgeHandler(
         [this](std::string_view moduleId, uint64 generation)
         {
             ECS::ComponentRegistry::PurgeModuleComponents(moduleId, generation);
             ECS::ComponentFieldRegistry::PurgeModuleFieldTables(moduleId, generation);
             Scene::SceneSchemaRegistry::PurgeModuleSchemas(moduleId, generation);
+            Scene::PurgeModuleDrivenFieldListers(moduleId, generation);
             Particles::ParticleProcessorRegistry::PurgeModuleProcessors(moduleId, generation);
             AIECS::AiRegistry::Get().PurgeModuleRegistrations(moduleId, generation);
             TerrainECS::TerrainService::RevokeHeightFunctions(moduleId, generation, generation + 1u);
@@ -736,6 +773,8 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
                    "reflected field table(s)");
             append(Scene::SceneSchemaRegistry::CountSupersededModuleSchemas(moduleId, currentGeneration),
                    "scene schema(s)");
+            append(Scene::CountSupersededModuleDrivenFieldListers(moduleId, currentGeneration),
+                   "driven field lister(s)");
             append(Particles::ParticleProcessorRegistry::CountSupersededModuleProcessors(moduleId, currentGeneration),
                    "particle processor(s)");
             if (m_RenderServices)
@@ -823,11 +862,12 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         // The cooked cache a runtime ships is probed before the workspace's own, so a persisted
         // workspace cache never shadows it; a program it lacks compiles into the workspace.
         ShaderCacheRoots shaderCacheRoots;
-        if (const auto bundleCache = ApplicationPaths::GetBundledShaderCacheRoot(); !bundleCache.empty())
-            shaderCacheRoots.ReadOnly.push_back(bundleCache);
-        shaderCacheRoots.Writable = resolvedWorkspaceRoot / ".Cache" / "Shaders";
+        m_BundledShaderCacheRoot = MountGameContent();
+        if (!m_BundledShaderCacheRoot.empty())
+            shaderCacheRoots.ReadOnly.push_back(m_BundledShaderCacheRoot);
+        shaderCacheRoots.Writable = resolvedWorkspaceRoot / PathFromUtf8(Rendering::kShaderCacheEntryPrefix);
         ShaderProgramAsset::SetShaderCacheRoots(std::move(shaderCacheRoots));
-        ApplyPrecompiledShaderFiles(resolvedWorkspaceRoot, config.WorkspaceDirectoryIsFallback);
+        ApplyPrecompiledShaderFiles(m_BundledShaderCacheRoot, resolvedWorkspaceRoot, config.WorkspaceDirectoryIsFallback);
     }
 
     // Initialize script manager (only when scripting is enabled at build time).
@@ -856,14 +896,14 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
             }
             if (scriptsConfig.assembliesRoot.empty())
             {
-                scriptsConfig.assembliesRoot = scriptsConfig.workspaceRoot / "ScriptAssemblies";
+                scriptsConfig.assembliesRoot = ScriptingPaths::ProjectScriptAssembliesDirectory(scriptsConfig.workspaceRoot);
             }
         }
         else
         {
             scriptsConfig.workspaceRoot = workspaceRoot;
             scriptsConfig.scriptsRoot = resolvedAssetRoot;
-            scriptsConfig.assembliesRoot = workspaceRoot / "ScriptAssemblies";
+            scriptsConfig.assembliesRoot = ScriptingPaths::ProjectScriptAssembliesDirectory(workspaceRoot);
             scriptsConfig.disableClr = false;
             scriptsConfig.enableHotReload = true;
             scriptsConfig.enableAsyncHotReload = false;
@@ -907,8 +947,8 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         {
             m_ScriptManager->SetNativeLibraryPath(scriptsNativeDllPath);
             Logger::Log::Debug("Scripting native library set: workspace={} native={}",
-                               scriptsConfig.workspaceRoot.string(),
-                               scriptsNativeDllPath.string());
+                               PathToUtf8(scriptsConfig.workspaceRoot),
+                               PathToUtf8(scriptsNativeDllPath));
         }
 
         if (!m_ScriptManager->Initialize(scriptsConfig, *m_JobSystem))
@@ -1038,6 +1078,7 @@ GameEngine::ECS::World* GameEngine::EngineCore::EnsurePrimaryWorld()
         PhysicsECS::RegisterPhysicsWorldHooks(*m_PrimaryWorld);
         PathfindingECS::RegisterNavigationWorldHooks(*m_PrimaryWorld);
         AIECS::RegisterAiWorldHooks(*m_PrimaryWorld);
+        Plugins::EnginePluginRegistry::Get().RegisterWorldHooks(*m_PrimaryWorld);
 
         // Per-entity dirty feed (change-signaling §5 P2): subscribe the
         // engine-driven world to WorldTransform. Only worlds whose swap is
@@ -1064,6 +1105,8 @@ GameEngine::ECS::World* GameEngine::EngineCore::EnsurePrimaryWorld()
         // The type set is TerrainECS's to own, so it is folded out of the
         // canonical lists rather than restated here.
         TerrainECS::EnableTerrainModifierLifecycleEvents(*m_PrimaryWorld);
+        // Consumer: the far placement results. The type set is the far form placement's to own.
+        Engine::Renderer::EnableFarPlacementLifecycleEvents(*m_PrimaryWorld);
 
         Logger::Log::Info("Primary ECS world created");
     }
@@ -1166,6 +1209,7 @@ void EngineCore::Shutdown()
         // entities).
         GameEngine::Scene::ReleaseSceneTlas(*m_PrimaryWorld);
         m_PrimaryWorld.reset();
+        Engine::Renderer::SkeletonStore::Instance().ReclaimRetiredRuntimes();
         Logger::Log::Info("Primary ECS world destroyed");
     }
 
@@ -1189,6 +1233,7 @@ void EngineCore::Shutdown()
 
     // Native script manager: before AssetManager so its file-watch subscriptions
     // tear down while the watching service is still alive.
+    m_ModulePurgeSubscription.Reset();
     if (m_NativeScriptManager)
     {
         m_NativeScriptManager->Shutdown();
@@ -1211,6 +1256,7 @@ void EngineCore::Shutdown()
     }
 
     m_PrefabLibrary.reset();
+    m_AiProgramLoader.reset();
     if (m_AssetManager)
     {
         // If we registered the rendering hot-reload bridge, unregister it before tearing down assets
@@ -1252,6 +1298,8 @@ void EngineCore::Shutdown()
     // is a window where IsInitialized() still reads true with a dead pool; it is
     // unreachable because systems take pools from World::GetJobSystem() (never
     // EngineCore) and everything ticking worlds stopped at DisableRenderingLoop().
+    // The worlds and their page stores are destroyed above, so nothing submits a read to the queue here.
+    m_FileReadQueue.reset();
     if (m_JobSystem)
     {
         m_JobSystem.reset();
@@ -1290,7 +1338,7 @@ void EngineCore::SetWorkspaceRoot(const std::filesystem::path& newRoot)
     m_AssetDbCacheRoot = projectPaths.AssetDatabaseCacheRoot;
     // An editor on a Mac records the stage inputs of the project it opens, so the next export of it compiles them.
     if (m_ShaderHookState)
-        ApplyPrecompiledShaderFiles(m_WorkspaceRoot, m_WorkspaceRootIsFallback);
+        ApplyPrecompiledShaderFiles(m_BundledShaderCacheRoot, m_WorkspaceRoot, m_WorkspaceRootIsFallback);
 
     // Propagate to ScriptManager so it watches the new project's script directory.
     if (m_ScriptManager && m_ScriptManager->IsInitialized())
@@ -1298,12 +1346,12 @@ void EngineCore::SetWorkspaceRoot(const std::filesystem::path& newRoot)
         ScriptsConfig newScriptsConfig;
         newScriptsConfig.workspaceRoot = m_WorkspaceRoot;
         newScriptsConfig.scriptsRoot = m_ResolvedAssetRoot;
-        newScriptsConfig.assembliesRoot = m_WorkspaceRoot / "ScriptAssemblies";
+        newScriptsConfig.assembliesRoot = ScriptingPaths::ProjectScriptAssembliesDirectory(m_WorkspaceRoot);
         m_ScriptManager->RebindProjectScripts(newScriptsConfig);
     }
 
     ApplyTerrainPageStoreLocation();
-    Logger::Log::Info("Engine workspace root updated to: {}", m_WorkspaceRoot.string());
+    Logger::Log::Info("Engine workspace root updated to: {}", PathToUtf8(m_WorkspaceRoot));
 }
 
 void EngineCore::ApplyTerrainPageStoreLocation()
@@ -1338,6 +1386,8 @@ void EngineCore::Update(float64 deltaTime)
     if (m_AssetManager)
     {
         m_AssetManager->Update();
+        // Main thread, before the systems run: the binds write the AI registry that the AI jobs read.
+        m_AiProgramLoader->Update();
     }
     // The library's frame boundary, after the reloads the update completed.
     if (m_PrefabLibrary)
@@ -1474,6 +1524,36 @@ void EngineCore::DisableRenderingHotReload()
     }
 }
 
+void EngineCore::AddModuleSystemsToSchedule(ECS::SystemScheduleBuilder& schedule,
+                                            Engine::Renderer::RenderServices* renderServices,
+                                            Audio::AudioSystem* audioSystem)
+{
+    if (audioSystem)
+    {
+        Engine::Audio::AddAudioSystemsToSchedule(schedule, audioSystem);
+    }
+    PhysicsECS::AddPhysicsSystemsToSchedule(schedule);
+    TerrainECS::AddTerrainSystemsToSchedule(schedule, renderServices);
+    CBTTerrainECS::AddCBTSystemsToSchedule(schedule, renderServices);
+    Ocean::AddOceanSystemsToSchedule(schedule, renderServices);
+    // After the late hierarchy pass: a flare on a lamp under a moved body follows the lamp in the frame.
+    schedule.Add<Engine::Renderer::LensFlareExtractionSystem>(
+        "LensFlareExtraction", ECS::SystemPhase::Extraction, 7,
+        {"TransformHierarchyLate", "Camera"}, renderServices);
+    // After both extraction systems: VideoTexture writes material and texture binding state that the
+    // extraction workers read without a lock (MaterialRegistry is single-threaded by contract).
+    schedule.Add<Video::VideoTextureSystem>(
+        "VideoTexture", ECS::SystemPhase::Extraction, 8,
+        {"RenderExtraction", "TerrainExtraction"},
+        renderServices ? renderServices->GetDevice() : nullptr, renderServices);
+    SplineECS::AddSplineSystemsToSchedule(schedule);
+    SplineRecipes::AddSplineRecipeSystemsToSchedule(schedule, renderServices);
+    PathfindingECS::AddPathfindingSystemsToSchedule(schedule);
+    SpatialGridECS::AddSpatialGridSystemsToSchedule(schedule);
+    WindECS::AddWindSystemsToSchedule(schedule);
+    AIECS::AiRegistry::Get().AddSystemsToSchedule(schedule);
+}
+
 namespace
 {
 void AddOwnedPluginSystems(ECS::SystemScheduleBuilder& schedule,
@@ -1486,12 +1566,15 @@ void AddOwnedPluginSystems(ECS::SystemScheduleBuilder& schedule,
 }
 
 void RegisterLateRenderingPlugin(Engine::Renderer::RenderingLoop& renderingLoop,
+                                 ECS::World* primaryWorld,
                                  Plugins::IEnginePlugin& plugin,
                                  Plugins::EnginePluginContext& context)
 {
     const char* pluginIdentifier = plugin.GetDescriptor().Id;
     plugin.RegisterEngineComponents();
     plugin.RegisterSceneSchemas();
+    if (primaryWorld)
+        plugin.RegisterWorldHooks(*primaryWorld);
     plugin.RegisterRenderPipelineNodes(context);
     auto& schedule = renderingLoop.GetScheduleBuilder();
     const size_t registrationsBefore = schedule.GetRegistrationCount();
@@ -1531,7 +1614,10 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
             renderServices->Textures().ReportLoadingWork(*m_SceneLoadTracker);
         }
         m_RenderingLoopEnabled = true;
+        const bool createdPrimaryWorld = !m_PrimaryWorld;
         (void)EnsurePrimaryWorld();
+        if (!createdPrimaryWorld)
+            Plugins::EnginePluginRegistry::Get().RegisterWorldHooks(*m_PrimaryWorld);
 
         // Initialize world services and register module pipeline node types.
         InitializeWorldServices();
@@ -1561,32 +1647,7 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
         Plugins::EnginePluginRegistry::Get().RegisterRenderPipelineNodes(pluginContext);
 
         auto& schedule = m_RenderingLoop->GetScheduleBuilder();
-        if (m_AudioSystem)
-        {
-            Engine::Audio::AddAudioSystemsToSchedule(schedule, m_AudioSystem.get());
-        }
-        PhysicsECS::AddPhysicsSystemsToSchedule(schedule);
-        TerrainECS::AddTerrainSystemsToSchedule(schedule, renderServices);
-        CBTTerrainECS::AddCBTSystemsToSchedule(schedule, renderServices);
-        Ocean::AddOceanSystemsToSchedule(schedule, renderServices);
-        schedule.Add<Engine::Renderer::LensFlareExtractionSystem>(
-            "LensFlareExtraction", ECS::SystemPhase::Extraction, 7,
-            {"TransformHierarchy", "Camera"}, renderServices);
-        // Strictly after both extraction systems: VideoTexture
-        // writes material + TextureService binding state, which is
-        // not synchronized against the extraction-wave workers
-        // that read it (MaterialRegistry is single-threaded by
-        // contract). An empty dependency list would drop it into
-        // wave 0 alongside every other dependency-free system.
-        schedule.Add<Video::VideoTextureSystem>(
-            "VideoTexture", ECS::SystemPhase::Extraction, 8,
-            {"RenderExtraction", "TerrainExtraction"},
-            renderServices ? renderServices->GetDevice() : nullptr, renderServices);
-        SplineECS::AddSplineSystemsToSchedule(schedule);
-        SplineRecipes::AddSplineRecipeSystemsToSchedule(schedule, renderServices);
-        PathfindingECS::AddPathfindingSystemsToSchedule(schedule);
-        SpatialGridECS::AddSpatialGridSystemsToSchedule(schedule);
-        AIECS::AiRegistry::Get().AddSystemsToSchedule(schedule);
+        AddModuleSystemsToSchedule(schedule, renderServices, m_AudioSystem.get());
         // Associate contributions with their plugin so reload reconciliation
         // can replace or retire that plugin's systems.
         for (Plugins::IEnginePlugin* plugin :
@@ -1603,7 +1664,7 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
         Plugins::EnginePluginRegistry::Get().SetLateRegistrationHandler(
             [this, pluginContext](Plugins::IEnginePlugin& plugin) mutable
             {
-                RegisterLateRenderingPlugin(*m_RenderingLoop, plugin, pluginContext);
+                RegisterLateRenderingPlugin(*m_RenderingLoop, m_PrimaryWorld.get(), plugin, pluginContext);
             });
 
         Logger::Log::Info("Engine-managed rendering loop enabled");
@@ -1704,6 +1765,11 @@ bool EngineCore::AreNativeModulesPending() const
 bool EngineCore::HasFailedNativeModuleBuild() const
 {
     return m_NativeScriptManager && m_NativeScriptManager->AnyShippedModuleBuildFailed();
+}
+
+bool EngineCore::ProjectHasUnbuiltScripts() const
+{
+    return m_NativeScriptManager && m_NativeScriptManager->ProjectHasUnbuiltScripts();
 }
 
 } // namespace GameEngine

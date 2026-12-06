@@ -37,18 +37,17 @@ void EditorPluginRegistry::RegisterPlugin(IEditorPlugin& plugin)
                               "re-registration): the previous instance is no longer dispatched",
                               descriptor.Id);
         existing->Plugin = &plugin;
+        existing->PluginId = descriptor.Id;
         existing->Module = ECS::GetActiveRegistrationModule();
     }
     else
     {
-        m_Plugins.push_back(Entry{&plugin, ECS::GetActiveRegistrationModule()});
+        m_Plugins.push_back(Entry{&plugin, descriptor.Id, ECS::GetActiveRegistrationModule()});
     }
 
     // A (re-)registration may carry a different EnabledByDefault for this id,
     // and it changes the contributor set either way.
-    if (const auto cached = m_EnabledCache.find(std::string_view(descriptor.Id));
-        cached != m_EnabledCache.end())
-        m_EnabledCache.erase(cached);
+    m_EnabledCache.Erase(descriptor.Id);
     m_MaskContributorsDirty = true;
 
     // Editor-kind package modules register at project open — after the
@@ -79,6 +78,35 @@ std::vector<IEditorPlugin*> EditorPluginRegistry::GetEnabledPlugins() const
     return out;
 }
 
+std::size_t EditorPluginRegistry::PurgeModulePlugins(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+    std::size_t purged = 0;
+    for (auto entryIt = m_Plugins.begin(); entryIt != m_Plugins.end();)
+    {
+        if (entryIt->Module.Matches(moduleId, generation))
+        {
+            Logger::Log::Warning("[Plugins] Editor plugin '{}' purged: its module '{}' (generation {}) "
+                                 "failed to load and is being unmapped",
+                                 entryIt->PluginId, entryIt->Module.ModuleId, generation);
+            m_EnabledCache.Erase(entryIt->PluginId);
+            entryIt = m_Plugins.erase(entryIt);
+            ++purged;
+        }
+        else
+        {
+            ++entryIt;
+        }
+    }
+    if (purged > 0)
+    {
+        m_MaskContributors.clear();
+        m_MaskContributorsDirty = true;
+    }
+    return purged;
+}
+
 void EditorPluginRegistry::AppendModulePins(std::string_view moduleId,
                                             std::vector<std::string>& outPins) const
 {
@@ -99,7 +127,7 @@ void EditorPluginRegistry::SetEnabledResolver(EnabledResolver resolver)
 
 void EditorPluginRegistry::InvalidateEnabledCache()
 {
-    m_EnabledCache.clear();
+    m_EnabledCache.Clear();
     m_MaskContributorsDirty = true;
 }
 
@@ -118,10 +146,11 @@ bool EditorPluginRegistry::IsEnabled(std::string_view pluginId, bool defaultEnab
     // Memoized: the resolver reads the project settings file from disk, and
     // callers include per-entity editor paths. InvalidateEnabledCache is the
     // re-resolution point.
-    if (const auto it = m_EnabledCache.find(pluginId); it != m_EnabledCache.end())
-        return it->second;
+    const std::string key(pluginId);
+    if (const bool* cached = m_EnabledCache.Find(key))
+        return *cached;
     const bool enabled = m_EnabledResolver(pluginId, defaultEnabled);
-    m_EnabledCache.emplace(std::string(pluginId), enabled);
+    m_EnabledCache.InsertOrAssign(key, enabled);
     return enabled;
 }
 

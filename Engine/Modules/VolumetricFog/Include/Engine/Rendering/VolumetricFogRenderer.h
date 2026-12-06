@@ -3,16 +3,18 @@
 #include "Engine/Rendering/FogSunLightingResolver.h"
 #include "Engine/Rendering/IRenderFeature.h"
 #include "Engine/Rendering/VolumetricFogSettings.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector3Int.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
-
-#include <unordered_map>
+#include "Types/FlatMap.h"
+#include "Types/ScopedSubscription.h"
 
 namespace GameEngine::Engine::Renderer::Pipeline
 {
-struct PipelineBufferBindingRG;
 struct ViewDeclare;
 }
 
@@ -20,19 +22,30 @@ namespace GameEngine::Engine::Renderer
 {
 
 class RenderServices;
+class ViewRegistry;
+struct VolumetricFogDeviceHandlesTestAccess;
 
 class VolumetricFogRenderer final : public IRenderFeature
 {
   public:
+    // `views` is the registry whose released views lose their fog state. Construct on the render thread:
+    // ViewRegistry::RegisterViewReleased takes no lock.
+    explicit VolumetricFogRenderer(ViewRegistry& views);
     ~VolumetricFogRenderer() override;
 
     bool Initialize(::GameEngine::Rendering::IDevice* device);
     bool IsInitialized() const { return m_Initialized; }
-    // A failed Initialize is terminal for the session (the missing shaders or
-    // capabilities do not appear later); callers must not retry per frame.
+    // A failed Initialize is terminal until the next device rebuild (the missing
+    // shaders or capabilities do not appear later); callers must not retry per frame.
     bool InitializeFailed() const { return m_InitAttempted && !m_Initialized; }
 
+    // The rebuild freed every handle the renderer made: forget them and the init gates (never destroy them),
+    // and reset each view's history. The node's next Declare runs Initialize again.
+    void OnDeviceRebuilt(::GameEngine::Rendering::IDevice* device) override;
+
     void SetSettings(::GameEngine::Rendering::ViewId viewId, const VolumetricFogSettings& settings);
+    // The reference is valid until the next SetSettings or DeclareForView of a new view, or the
+    // release of any view: each one moves the entries of the map.
     const VolumetricFogSettings& GetSettings(::GameEngine::Rendering::ViewId viewId) const;
     void SetEnabled(::GameEngine::Rendering::ViewId viewId, bool enabled);
     bool IsEnabled(::GameEngine::Rendering::ViewId viewId) const;
@@ -48,11 +61,13 @@ class VolumetricFogRenderer final : public IRenderFeature
                         ::GameEngine::Rendering::RenderGraph::RGTexture depth);
 
   private:
+    // The device rebuild tests read the atlas handles and each view's history through
+    // VolumetricFogDeviceHandlesTestAccess.
+    friend struct VolumetricFogDeviceHandlesTestAccess;
+
     struct PerViewState
     {
         VolumetricFogSettings settings{};
-        ::GameEngine::Rendering::BufferHandle ubo[::GameEngine::Rendering::IDevice::kMaxSupportedFramesInFlight]{};
-        ::GameEngine::Rendering::BufferHandle localVolumeBuffer[::GameEngine::Rendering::IDevice::kMaxSupportedFramesInFlight]{};
         VolumetricFogGrid grid{};
         VolumetricFogGrid historyGrid{};
         float effectiveMaxDistance = 0.0f;
@@ -63,25 +78,23 @@ class VolumetricFogRenderer final : public IRenderFeature
         uint64_t frameCounter = 0;
         uint64_t historyFrame = 0;
         bool historyValid = false;
-        float previousViewProj[16]{};
-        float previousCameraPos[4]{};
+        // The previous frame's unjittered viewProjRel, the render origin sector it is relative to, and its eye.
+        Mathematics::Matrix4x4 previousViewProjRel{};
+        Mathematics::Vector3Int previousSector{};
+        Mathematics::WorldPosition previousEye{};
     };
 
     struct FogGpuParams;
 
+    // Erases the released view's state (ViewRegistry::RegisterViewReleased).
+    void ReleaseView(::GameEngine::Rendering::ViewId viewId);
     bool CreatePipelines();
     bool CreateJitterAtlasTexture();
     void DestroyResources();
-    ::GameEngine::Rendering::BufferHandle GetOrCreateUBO(PerViewState& state, uint32_t slot);
-    ::GameEngine::Rendering::BufferHandle GetOrCreateLocalVolumeBuffer(PerViewState& state, uint32_t slot);
     // Lazily-created zero-fallback buffers for the RenderGraph lighting bind (a missing
     // cluster/light ref binds these so the fog dispatch still runs).
     ::GameEngine::Rendering::BufferHandle GetZeroUniformBuffer(::GameEngine::Rendering::IDevice* dev);
     ::GameEngine::Rendering::BufferHandle GetZeroStorageBuffer(::GameEngine::Rendering::IDevice* dev);
-    // Writes the view's ViewParams at kViewParamsBinding, or zeros when the view published none.
-    void BindViewParams(::GameEngine::Rendering::IDevice& dev, ::GameEngine::Rendering::DescriptorSetHandle set,
-                        const Pipeline::PipelineBufferBindingRG& viewParams);
-    static constexpr uint32_t kViewParamsBinding = 21; // GE_VIEW_PARAMS_BINDING in the fog shaders
     bool CreateDensityNoiseAtlasTexture();
     void FillParams(RenderServices& services,
                     ::GameEngine::Rendering::ViewId viewId,
@@ -137,7 +150,11 @@ class VolumetricFogRenderer final : public IRenderFeature
     ::GameEngine::Rendering::BufferHandle m_ZeroStorageBuffer{};
 
     mutable VolumetricFogSettings m_DefaultSettings{};
-    std::unordered_map<::GameEngine::Rendering::ViewId, PerViewState> m_PerView;
+    // One entry per declared view: few, so a sorted flat map. An insert (SetSettings, DeclareForView)
+    // and an erase (ReleaseView) move entries, so no reference into it is held across either.
+    FlatMap<::GameEngine::Rendering::ViewId, PerViewState> m_PerView;
+    // Declared last: unregisters before the state it erases is destroyed.
+    ScopedSubscription m_ViewReleased;
 };
 
 } // namespace GameEngine::Engine::Renderer

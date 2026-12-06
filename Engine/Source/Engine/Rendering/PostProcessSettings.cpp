@@ -5,7 +5,10 @@
 #include "Engine/Rendering/VolumetricFogSettings.h"
 #include "Engine/Rendering/Exposure.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/Core/NamedPushConstantWriter.h"
+#include "Types/Color.h"
 
 #include <algorithm>
 #include <cassert>
@@ -357,10 +360,6 @@ bool PostProcessSettings::IsVolumetricCloudsActive(float32 epsilon) const
 #define PP_CORE_SHARED_FIELDS(X)                \
     X("exposure", Exposure)                     \
     X("look", Look)                             \
-    X("nightTintStrength", NightTintStrength)   \
-    X("nightTintR", NightTintR)                 \
-    X("nightTintG", NightTintG)                 \
-    X("nightTintB", NightTintB)                 \
     X("fogGlowIntensity", FogGlowIntensity)     \
     X("fogGlowQuality", FogGlowQuality)         \
     X("fogGlowThreshold", FogGlowThreshold)     \
@@ -623,10 +622,6 @@ constexpr EffectSettingsField kCoreBlendFields[]{
     // (one stop), not the arithmetic 2.5x.
     PP_CORE_BLEND(Exposure, Log2Lerp, Always),
     PP_CORE_BLEND(Look, Dominant, Always),
-    PP_CORE_BLEND(NightTintStrength, Lerp, Always),
-    PP_CORE_BLEND(NightTintR, Lerp, Always),
-    PP_CORE_BLEND(NightTintG, Lerp, Always),
-    PP_CORE_BLEND(NightTintB, Lerp, Always),
     PP_CORE_BLEND(AutoExposureMinEv, Lerp, Always),
     PP_CORE_BLEND(AutoExposureMaxEv, Lerp, Always),
     PP_CORE_BLEND(AutoExposureSpeedUp, Lerp, Always),
@@ -780,24 +775,6 @@ VolumetricFogSettings ToVolumetricFogSettings(const PostProcessSettings& setting
     VolumetricFogSettings fog{};
     fog.enabled = settings.IsVolumetricFogActive(0.0001f);
     fog.isGlobal = settings.VolumetricFogIsGlobal != 0;
-    fog.localVolumeValid = settings.VolumetricFogVolumeValid != 0;
-    fog.localVolumeShape = settings.VolumetricFogVolumeShape;
-    fog.localVolumeBlendDistance = std::max(settings.VolumetricFogVolumeBlendDistance, 0.0f);
-    fog.localVolumeCenter[0] = settings.VolumetricFogVolumeCenterX;
-    fog.localVolumeCenter[1] = settings.VolumetricFogVolumeCenterY;
-    fog.localVolumeCenter[2] = settings.VolumetricFogVolumeCenterZ;
-    fog.localVolumeAxisX[0] = settings.VolumetricFogVolumeAxisXX;
-    fog.localVolumeAxisX[1] = settings.VolumetricFogVolumeAxisXY;
-    fog.localVolumeAxisX[2] = settings.VolumetricFogVolumeAxisXZ;
-    fog.localVolumeAxisY[0] = settings.VolumetricFogVolumeAxisYX;
-    fog.localVolumeAxisY[1] = settings.VolumetricFogVolumeAxisYY;
-    fog.localVolumeAxisY[2] = settings.VolumetricFogVolumeAxisYZ;
-    fog.localVolumeAxisZ[0] = settings.VolumetricFogVolumeAxisZX;
-    fog.localVolumeAxisZ[1] = settings.VolumetricFogVolumeAxisZY;
-    fog.localVolumeAxisZ[2] = settings.VolumetricFogVolumeAxisZZ;
-    fog.localVolumeHalfExtents[0] = std::max(settings.VolumetricFogVolumeHalfExtentX, 0.001f);
-    fog.localVolumeHalfExtents[1] = std::max(settings.VolumetricFogVolumeHalfExtentY, 0.001f);
-    fog.localVolumeHalfExtents[2] = std::max(settings.VolumetricFogVolumeHalfExtentZ, 0.001f);
     fog.maxDistance = std::max(settings.VolumetricFogMaxDistance, 0.01f);
     fog.xyCellSizePixels = static_cast<uint32_t>(std::max(settings.VolumetricFogXYCellSizePixels, 1));
     fog.zSliceCount = static_cast<uint32_t>(std::max(settings.VolumetricFogZSliceCount, 1));
@@ -806,32 +783,31 @@ VolumetricFogSettings ToVolumetricFogSettings(const PostProcessSettings& setting
     fog.baseHeight = settings.VolumetricFogBaseHeight;
     fog.heightFalloff = std::max(settings.VolumetricFogHeightFalloff, 0.01f);
     fog.skyFade = Math::Clamp01(settings.VolumetricFogSkyFade);
-    fog.albedo[0] = std::clamp(settings.VolumetricFogAlbedoR, 0.0f, 8.0f);
-    fog.albedo[1] = std::clamp(settings.VolumetricFogAlbedoG, 0.0f, 8.0f);
-    fog.albedo[2] = std::clamp(settings.VolumetricFogAlbedoB, 0.0f, 8.0f);
-    fog.emission[0] = std::max(settings.VolumetricFogEmissionR, 0.0f);
-    fog.emission[1] = std::max(settings.VolumetricFogEmissionG, 0.0f);
-    fog.emission[2] = std::max(settings.VolumetricFogEmissionB, 0.0f);
+    fog.albedo = ColorLinear(std::clamp(settings.VolumetricFogAlbedoR, 0.0f, 8.0f),
+                             std::clamp(settings.VolumetricFogAlbedoG, 0.0f, 8.0f),
+                             std::clamp(settings.VolumetricFogAlbedoB, 0.0f, 8.0f));
+    fog.emission = ColorLinear(std::max(settings.VolumetricFogEmissionR, 0.0f),
+                               std::max(settings.VolumetricFogEmissionG, 0.0f),
+                               std::max(settings.VolumetricFogEmissionB, 0.0f));
     fog.anisotropy = std::clamp(settings.VolumetricFogAnisotropy, -0.95f, 0.95f);
     fog.trackDirectionalLight = settings.VolumetricFogTrackDirectionalLight != 0;
     fog.sunIntensityScale = std::max(settings.VolumetricFogSunIntensityScale, 0.0f);
-    fog.sunScatteringTint[0] = std::max(settings.VolumetricFogSunTintR, 0.0f);
-    fog.sunScatteringTint[1] = std::max(settings.VolumetricFogSunTintG, 0.0f);
-    fog.sunScatteringTint[2] = std::max(settings.VolumetricFogSunTintB, 0.0f);
-    fog.ambientScatteringTint[0] = std::max(settings.VolumetricFogAmbientTintR, 0.0f);
-    fog.ambientScatteringTint[1] = std::max(settings.VolumetricFogAmbientTintG, 0.0f);
-    fog.ambientScatteringTint[2] = std::max(settings.VolumetricFogAmbientTintB, 0.0f);
+    fog.sunScatteringTint = ColorLinear(std::max(settings.VolumetricFogSunTintR, 0.0f),
+                                        std::max(settings.VolumetricFogSunTintG, 0.0f),
+                                        std::max(settings.VolumetricFogSunTintB, 0.0f));
+    fog.ambientScatteringTint = ColorLinear(std::max(settings.VolumetricFogAmbientTintR, 0.0f),
+                                            std::max(settings.VolumetricFogAmbientTintG, 0.0f),
+                                            std::max(settings.VolumetricFogAmbientTintB, 0.0f));
     fog.noiseEnabled = settings.VolumetricFogNoiseEnabled != 0;
     fog.noiseScale = std::max(settings.VolumetricFogNoiseScale, 0.01f);
     fog.noiseStrength = Math::Clamp01(settings.VolumetricFogNoiseStrength);
-    fog.noiseVelocity[0] = settings.VolumetricFogNoiseVelocityX;
-    fog.noiseVelocity[1] = settings.VolumetricFogNoiseVelocityY;
-    fog.noiseVelocity[2] = settings.VolumetricFogNoiseVelocityZ;
+    fog.noiseVelocity = Mathematics::Vector3(
+        settings.VolumetricFogNoiseVelocityX, settings.VolumetricFogNoiseVelocityY, settings.VolumetricFogNoiseVelocityZ);
     fog.noiseContrast = std::max(settings.VolumetricFogNoiseContrast, 0.01f);
-    fog.noiseChannelWeights[0] = std::max(settings.VolumetricFogNoiseChannelWeightR, 0.0f);
-    fog.noiseChannelWeights[1] = std::max(settings.VolumetricFogNoiseChannelWeightG, 0.0f);
-    fog.noiseChannelWeights[2] = std::max(settings.VolumetricFogNoiseChannelWeightB, 0.0f);
-    fog.noiseChannelWeights[3] = std::max(settings.VolumetricFogNoiseChannelWeightA, 0.0f);
+    fog.noiseChannelWeights = Mathematics::Vector4(std::max(settings.VolumetricFogNoiseChannelWeightR, 0.0f),
+                                                   std::max(settings.VolumetricFogNoiseChannelWeightG, 0.0f),
+                                                   std::max(settings.VolumetricFogNoiseChannelWeightB, 0.0f),
+                                                   std::max(settings.VolumetricFogNoiseChannelWeightA, 0.0f));
     fog.densityThreshold = Math::Clamp01(settings.VolumetricFogDensityThreshold);
     fog.densityThresholdSoftness = std::max(settings.VolumetricFogDensityThresholdSoftness, 0.0001f);
     fog.temporalEnabled = settings.VolumetricFogTemporalEnabled != 0;

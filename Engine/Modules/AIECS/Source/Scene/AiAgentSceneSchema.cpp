@@ -1,17 +1,23 @@
 #include "AIECS/AiRegistry.h"
 #include "AIECS/Components/AiAgent.h"
+#include "AiProgramAccess.h"
+#include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
 #include "ECS/ECSTemplates.h"
 #include "Logger/Logger.h"
 #include "Scene/AiSceneText.h"
+#include "Scene/SceneIO.h"
+#include "Scene/SceneIOContext.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "Scene/SceneValue.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::AIECS
@@ -29,15 +35,6 @@ bool ReadInteger(std::string_view value, T& out, std::string* outError)
     return false;
 }
 
-bool ReadFloat(std::string_view value, float32& out, std::string* outError)
-{
-    if (Scene::ParseFloat(value, out))
-        return true;
-    if (outError)
-        *outError = "expected a number";
-    return false;
-}
-
 bool ReadBool(std::string_view value, bool& out, std::string* outError)
 {
     Scene::SceneValue parsed;
@@ -51,23 +48,48 @@ bool ReadBool(std::string_view value, bool& out, std::string* outError)
     return true;
 }
 
-// The program whose stable id the quoted GUID names.
-bool ReadProgram(std::string_view value, uint16& out, std::string* outError)
+// The program of either kind whose stable id the quoted GUID names, through the scene's asset resolver
+// (AiProgramAccess::FindOrReserveProgram).
+bool ReadProgram(const Scene::SceneReadContext& ctx, std::string_view value, uint16& out, std::string* outError)
 {
     std::string text;
     if (!Scene::ParseQuotedString(value, text) || !Scene::IsGuidText(text))
     {
         if (outError)
-            *outError = "expected the quoted GUID of an option-set asset";
+            *outError = "expected the quoted GUID of an AI program asset (.scribe or .aioptions)";
         return false;
     }
-    out = FindProgramByStableId(AiRegistry::Get(), GUID(text));
+    const Scene::ISceneAssetResolver* resolver = ctx.Resolver;
+    const auto currentGuid = [resolver](const GUID& guid) { return resolver ? resolver->ResolveGuid(guid) : guid; };
+    const auto findType = [resolver](const GUID& guid, AssetType& outType)
+    {
+        std::filesystem::path path;
+        return resolver && resolver->TryGetPathAndType(guid, path, outType);
+    };
+    std::string error;
+    out = AiProgramAccess::FindOrReserveProgram(AiRegistry::Get(), GUID(text), currentGuid, findType, error);
     if (out != Components::AiAgent::kNoProgram)
         return true;
     if (outError)
-        *outError = "no program has the stable id " + text +
-                    ". Compile the option set with AiRegistry::CompileProgram before the scene loads";
+        *outError = std::move(error);
     return false;
+}
+
+// The program of the saved active option. The AiStateTree lines keep the path of a state-tree program.
+bool ReadPathProgram(const Scene::SceneReadContext& ctx, std::string_view value, uint16& out, std::string* outError)
+{
+    uint16 program = Components::AiAgent::kNoProgram;
+    if (!ReadProgram(ctx, value, program, outError))
+        return false;
+    if ((program & Components::AiAgent::kStateTreeProgramBit) != 0)
+    {
+        if (outError)
+            *outError = "the line names a state-tree program, and this line keeps the active option of a utility "
+                        "program only. Delete the line: the AiStateTree lines keep the path of a state-tree program";
+        return false;
+    }
+    out = program;
+    return true;
 }
 
 bool ReadPath(std::string_view value, Components::AiAgent& agent, std::string* outError)
@@ -79,13 +101,14 @@ bool ReadPath(std::string_view value, Components::AiAgent& agent, std::string* o
     for (size_t level = 0; fits && level < list.Items.size(); ++level)
     {
         const Scene::SceneValue& item = list.Items[level];
-        if (item.Kind != Scene::SceneValueKind::Int || item.IntValue < 0 || item.IntValue >= Components::AiAgent::kNoState)
+        long long stateIndex = 0;
+        if (!Scene::TryReadIntValue(item, stateIndex) || stateIndex < 0 || stateIndex >= Components::AiAgent::kNoState)
         {
             if (outError)
                 *outError = "level " + std::to_string(level) + " of the active path is not a state index";
             return false;
         }
-        agent.ActivePath[level] = static_cast<uint16>(item.IntValue);
+        agent.ActivePath[level] = static_cast<uint16>(stateIndex);
     }
     if (!fits)
     {
@@ -99,15 +122,14 @@ bool ReadPath(std::string_view value, Components::AiAgent& agent, std::string* o
     return true;
 }
 
-// Empties an active path that names an option the path's program does not have, so the agent
-// chooses again at its next decision.
-void KeepPathInProgram(Components::AiAgent& agent)
+// The group entity of the quoted scene id. An id that is not in the load gives no group.
+bool ReadGroup(const Scene::SceneReadContext& ctx, std::string_view value, ECS::EntityHandle& out, std::string* outError)
 {
-    const AiProgram* program = AiRegistry::Get().FindProgram(agent.PathProgram);
-    if (program == nullptr || agent.PathDepth == 0 || agent.ActivePath[0] < program->Options.Options.size())
-        return;
-    agent.ActivePath[0] = Components::AiAgent::kNoState;
-    agent.PathDepth = 0;
+    if (Scene::TryResolveEntityReference(ctx, value, out))
+        return true;
+    if (outError)
+        *outError = "expected the quoted scene id of the group entity, or \"\" for no group";
+    return false;
 }
 
 std::string FormatPath(const Components::AiAgent& agent)
@@ -118,27 +140,27 @@ std::string FormatPath(const Components::AiAgent& agent)
     return text + "]";
 }
 
-// The scene schema of AiAgent. The program and the path's program save as their stable ids
-// (AiProgram::StableId), and the active path as option indices of the path's program. The absolute
-// ticks are correct after a load when the save keeps the simulation tick
-// (SceneWriteOptions::writeSimulationTick).
+// The scene schema of AiAgent. Each program saves as its stable id; the active option of a utility program saves here,
+// and the path of a state-tree program in the AiStateTree lines. The group saves as a reference to the group entity.
+// The ticks are correct after a load when the save keeps the simulation tick (SceneWriteOptions::writeSimulationTick).
 class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AiAgent"; }
 
-    void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext&,
+    void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
     {
         const Components::AiAgent* agent = world.GetComponent<Components::AiAgent>(entity);
         if (agent == nullptr)
             return;
-        const AiProgram* program = AiRegistry::Get().FindProgram(agent->Program);
-        if (program != nullptr && !program->StableId.IsNull())
-            outLines.push_back("AiAgent.program = " + Scene::FormatQuoted(program->StableId.ToString()));
-        else if (program != nullptr)
+        const AiRegistry& registry = AiRegistry::Get();
+        const GUID programId = registry.GetStableId(agent->Program);
+        if (!programId.IsNull())
+            outLines.push_back("AiAgent.program = " + Scene::FormatQuoted(programId.ToString()));
+        else if (registry.FindProgram(agent->Program) != nullptr || registry.FindStateTree(agent->Program) != nullptr)
             ReportProgramWithNoStableId(agent->Program);
-        const AiProgram* pathProgram = AiRegistry::Get().FindProgram(agent->PathProgram);
+        const AiProgram* pathProgram = registry.FindProgram(agent->PathProgram);
         if (pathProgram != nullptr && !pathProgram->StableId.IsNull())
             outLines.push_back("AiAgent.pathProgram = " + Scene::FormatQuoted(pathProgram->StableId.ToString()));
         outLines.push_back("AiAgent.cadence = " + std::to_string(agent->Cadence));
@@ -146,21 +168,26 @@ class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
         outLines.push_back("AiAgent.enteredTick = " + std::to_string(agent->EnteredTick));
         outLines.push_back("AiAgent.activeScore = " + Scene::FormatFloat(agent->ActiveScore));
         outLines.push_back("AiAgent.drawSeed = " + std::to_string(agent->DrawSeed));
-        outLines.push_back("AiAgent.activePath = " + FormatPath(*agent));
+        if (registry.FindStateTree(agent->PathProgram) == nullptr)
+            outLines.push_back("AiAgent.activePath = " + FormatPath(*agent));
         outLines.push_back(std::string("AiAgent.scheduled = ") + (agent->Scheduled ? "true" : "false"));
+        outLines.push_back(std::string("AiAgent.decideWithGroup = ") + (agent->DecideWithGroup ? "true" : "false"));
+        if (std::string group = Scene::FormatEntityReferenceForSave(ctx, agent->Group); !group.empty())
+            outLines.push_back("AiAgent.group = " + group);
+        else if (!agent->Group.IsValid() && ctx.WriteEveryField)
+            outLines.push_back("AiAgent.group = \"\"");
     }
 
     bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const Scene::SceneReadContext& ctx,
                        std::string_view property, std::string_view value, std::string* outError) const override
     {
-        Components::AiAgent agent;
-        if (const Components::AiAgent* existing = world.GetComponent<Components::AiAgent>(entity))
-            agent = *existing;
+        Components::AiAgent agent{};
+        Scene::CopyStoredComponent(agent, world.GetComponent<Components::AiAgent>(entity));
         bool read = true;
         if (property == "program")
-            read = ReadProgram(value, agent.Program, outError);
+            read = ReadProgram(ctx, value, agent.Program, outError);
         else if (property == "pathprogram")
-            read = ReadProgram(value, agent.PathProgram, outError);
+            read = ReadPathProgram(ctx, value, agent.PathProgram, outError);
         else if (property == "cadence")
             read = ReadInteger(value, agent.Cadence, outError);
         else if (property == "nexttick")
@@ -168,22 +195,30 @@ class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
         else if (property == "enteredtick")
             read = ReadInteger(value, agent.EnteredTick, outError);
         else if (property == "activescore")
-            read = ReadFloat(value, agent.ActiveScore, outError);
+            read = Scene::ParseFloat(value, agent.ActiveScore, outError);
         else if (property == "drawseed")
             read = ReadInteger(value, agent.DrawSeed, outError);
         else if (property == "activepath")
             read = ReadPath(value, agent, outError);
+        else if (property == "group")
+            read = ReadGroup(ctx, value, agent.Group, outError);
         else if (property == "scheduled")
         {
             bool scheduled = false;
             read = ReadBool(value, scheduled, outError);
             agent.Scheduled = scheduled;
         }
+        else if (property == "decidewithgroup")
+        {
+            bool decideWithGroup = false;
+            read = ReadBool(value, decideWithGroup, outError);
+            agent.DecideWithGroup = decideWithGroup;
+        }
         else
             return Scene::ReportUnknownField(ctx, GetComponentName(), property, outError);
         if (!read)
             return false;
-        KeepPathInProgram(agent);
+        AiProgramAccess::KeepPathInProgram(AiRegistry::Get(), entity, agent);
         if (Components::AiAgent* existing = world.GetComponentForWrite<Components::AiAgent>(entity))
             *existing = agent;
         else
@@ -213,8 +248,9 @@ class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
             return;
         m_ReportedPrograms.push_back(program);
         Logger::Log::Warning("AiAgent scene save: program {} has no stable id, so the save does not keep it, and its "
-                             "agents do not decide after a load. Compile the program from an option-set asset with "
-                             "AiRegistry::CompileProgram, or set AiProgram::StableId before AiRegistry::AddProgram.",
+                             "agents do not decide after a load. Compile the program from its asset (a .aioptions or "
+                             ".scribe file), or give a program that you build in code a fixed GUID in its StableId "
+                             "before you add it to the registry.",
                              program);
     }
 

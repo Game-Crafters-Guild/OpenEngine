@@ -14,6 +14,8 @@
 	height: 100%;
 	/* The tint of a component icon in a result row; a selected row draws it in its text color. */
 	--search-result-icon-tint: var(--ui_color_icon);
+	/* The color of a row's label: an action row reads as a link, a selected row as bright text. */
+	--search-result-label-color: var(--ui_color_text_bright);
 }
 
 .search-dialog.open {
@@ -239,9 +241,16 @@ button.search-dialog-result-view-toggle,
 	background-color: var(--ui_color_bg_item_hover);
 }
 
+/* A row that runs a step of the provider, such as "Show all images (34)". It comes before the
+   selected rule, which wins the equal-specificity tie and keeps the label readable on blue. */
+.search-result-row.search-result-action {
+	--search-result-label-color: var(--ui_color_accent_blue_hover);
+}
+
 .search-result-row.selected {
 	background-color: var(--ui_color_accent_pressed);
 	--search-result-icon-tint: var(--ui_color_text_bright);
+	--search-result-label-color: var(--ui_color_text_bright);
 }
 
 /* The selected row paints an accent-blue background, but only the LABEL had a
@@ -311,7 +320,7 @@ button.search-dialog-result-view-toggle,
 }
 
 .search-result-label {
-	color: var(--ui_color_text_bright);
+	color: var(--search-result-label-color);
 	font-size: var(--ui_font_size_list);
 	min-width: 0;
 	white-space: nowrap;

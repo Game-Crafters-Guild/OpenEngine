@@ -48,8 +48,8 @@ void CommitSkyEnvironmentEdit(ECS::World* w, ECS::EntityHandle primary, const st
 
     undo->BeginCompound(label);
     auto snapshot = extras.empty()
-        ? InspectorDrag::MakeComponentSnapshotTarget<Components::SkyEnvironment>(w, primary, n, label)
-        : InspectorDrag::MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(w, primary, extras, n, label);
+        ? InspectorDrag::MakeComponentSnapshotTarget<Components::SkyEnvironment>(w, primary, n)
+        : InspectorDrag::MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(w, primary, extras, n);
     auto interactive = undo->BeginInteractiveEdit(label, std::move(snapshot));
     for (const ECS::EntityHandle target : targets)
     {

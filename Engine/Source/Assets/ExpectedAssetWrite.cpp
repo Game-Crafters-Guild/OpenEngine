@@ -1,6 +1,7 @@
 #include "Assets/ExpectedAssetWrite.h"
 
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileSystem.h"
 
 namespace GameEngine
 {
@@ -17,7 +18,14 @@ ExpectedAssetWrite::~ExpectedAssetWrite()
 
 void ExpectedAssetWrite::Report(const std::filesystem::path& written)
 {
-    m_Assets.ReportExpectedWrite(written);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(written, ec))
+    {
+        m_Assets.ReportExpectedWrite(written);
+        return;
+    }
+    for (const std::filesystem::path& file : FileSystem::ListFilesUnder(written))
+        m_Assets.ReportExpectedWrite(file);
 }
 
 } // namespace GameEngine

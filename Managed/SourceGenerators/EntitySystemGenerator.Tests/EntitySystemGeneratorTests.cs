@@ -118,6 +118,7 @@ public class EntitySystemGeneratorTests
                 UInt8 = 6, UInt16 = 7, UInt32 = 8, UInt64 = 9, Float = 10, Double = 11,
                 Vec2 = 12, Vec3 = 13, Vec4 = 14, Quat = 15, Mat4 = 16, Color = 17,
                 AssetGuid = 18, EntityHandle = 19, String = 20, Bytes = 21, RenderLayerMask = 22,
+                WorldPosition = 23,
             }
 
             public readonly struct ComponentFieldDesc
@@ -152,23 +153,20 @@ public class EntitySystemGeneratorTests
                 public static ReadOnlySpan<T> GetChunkReadOnlySpan<T>(ulong queryHandle,
                     int archetypeIndex, int chunkIndex, ulong componentTypeId) where T : unmanaged
                     => ReadOnlySpan<T>.Empty;
-                public static ReadOnlySpan<uint> GetChunkEntityIds(ulong queryHandle,
+                public static ReadOnlySpan<Entity> GetChunkEntities(ulong queryHandle,
                     int archetypeIndex, int chunkIndex)
-                    => ReadOnlySpan<uint>.Empty;
+                    => ReadOnlySpan<Entity>.Empty;
                 public static bool ArchetypeHasComponent(ulong queryHandle,
                     int archetypeIndex, ulong componentTypeId) => false;
-                public static unsafe uint CreateEntityRaw(ulong worldHandle) => 0;
+                public static unsafe Entity CreateEntityRaw(ulong worldHandle) => default;
                 public static unsafe void DeferCommand(ulong worldHandle, uint commandType,
-                    uint entity, ulong componentTypeId, void* data, uint dataLen) { }
+                    Entity entity, ulong componentTypeId, void* data, uint dataLen) { }
                 public static Span<T> GetComponentSlice<T>(ulong queryHandle,
                     int archetypeIndex, ulong componentTypeId, int entityOffset) where T : unmanaged
                     => Span<T>.Empty;
                 public static ReadOnlySpan<T> GetComponentSliceReadOnly<T>(ulong queryHandle,
                     int archetypeIndex, ulong componentTypeId, int entityOffset) where T : unmanaged
                     => ReadOnlySpan<T>.Empty;
-                public static ReadOnlySpan<uint> GetEntityIdSlice(ulong queryHandle,
-                    int archetypeIndex, int entityOffset, int maxCount)
-                    => ReadOnlySpan<uint>.Empty;
             }
         }
 
@@ -180,17 +178,26 @@ public class EntitySystemGeneratorTests
             }
         }
 
+        namespace GameEngine
+        {
+            public readonly struct Entity
+            {
+                public Entity(uint id) { Id = id; }
+                public uint Id { get; }
+            }
+        }
+
         namespace GameEngine.Scripting
         {
             public unsafe struct EntityCommands
             {
                 internal ulong WorldHandle;
                 public EntityCommands(ulong worldHandle) { WorldHandle = worldHandle; }
-                public uint CreateEntity() => 0;
-                public void DestroyEntity(uint entityId) { }
-                public void AddComponent<T>(uint entityId, in T component) where T : unmanaged, IComponent { }
-                public void RemoveComponent<T>(uint entityId) where T : unmanaged, IComponent { }
-                public void SetComponent<T>(uint entityId, in T component) where T : unmanaged, IComponent { }
+                public Entity CreateEntity() => default;
+                public void DestroyEntity(Entity entity) { }
+                public void AddComponent<T>(Entity entity, in T component) where T : unmanaged, IComponent { }
+                public void RemoveComponent<T>(Entity entity) where T : unmanaged, IComponent { }
+                public void SetComponent<T>(Entity entity, in T component) where T : unmanaged, IComponent { }
             }
 
             [StructLayout(LayoutKind.Sequential, Size = 16)]
@@ -204,15 +211,115 @@ public class EntitySystemGeneratorTests
             {
                 public readonly AssetGuid Guid;
             }
+
+            public sealed class AiInputAttribute : Attribute
+            {
+                public AiInputAttribute(string name) { Name = name; }
+                public string Name { get; }
+                public string Caption { get; set; } = "";
+                public string Unit { get; set; } = "";
+            }
+
+            public sealed class AiConditionAttribute : Attribute
+            {
+                public AiConditionAttribute(string name) { Name = name; }
+                public string Name { get; }
+            }
+
+            public sealed class AiEventAttribute : Attribute
+            {
+                public AiEventAttribute(string name) { Name = name; }
+                public string Name { get; }
+            }
+
+            public sealed class AiTaskAttribute : Attribute
+            {
+                public AiTaskAttribute(string name) { Name = name; }
+                public string Name { get; }
+            }
+
+            public sealed class AiCommandAttribute : Attribute
+            {
+                public AiCommandAttribute(string name) { Name = name; }
+                public string Name { get; }
+            }
+
+            [AttributeUsage(AttributeTargets.Field, Inherited = false)]
+            public sealed class AiArgumentAttribute : Attribute
+            {
+                public AiArgumentAttribute(string name) { Name = name; }
+                public string Name { get; }
+                public string Caption { get; set; } = "";
+                public string Unit { get; set; } = "";
+                public object? Default { get; set; }
+            }
+
+            public enum AiTaskStatus : byte { Running, Succeeded, Failed }
+            public enum AiTaskExitReason : byte { Completed, Failed, Preempted, Reloaded }
+
+            public readonly ref struct AiTaskContext
+            {
+                public Entity Agent => default;
+                public uint Tick => 0;
+                public bool PostEvent(string eventName, Entity target, uint payload0 = 0, uint payload1 = 0) => false;
+            }
+
+            public readonly unsafe ref struct AiTaskCalls
+            {
+                private readonly uint* m_Memory;
+                public int Count => 0;
+                public ref TMemory Memory<TMemory>(int index) where TMemory : unmanaged => ref *(TMemory*)m_Memory;
+                public AiTaskContext Context(int index) => default;
+                public AiTaskExitReason Reason(int index) => default;
+                public void SetResult(int index, AiTaskStatus status) { }
+                public ref readonly TArguments Arguments<TArguments>(int index) where TArguments : unmanaged =>
+                    ref *(TArguments*)m_Memory;
+            }
+
+            public enum AiArgumentType : uint { Number, WholeNumber, Vector3, Asset, Entity }
+
+            public delegate void AiInputBatch(ReadOnlySpan<Entity> agents, Span<float> values);
+            public delegate void AiConditionBatch(ReadOnlySpan<Entity> agents, ReadOnlySpan<byte> arguments,
+                int argumentStride, Span<bool> holds);
+            public delegate void AiTaskBatch(AiTaskCalls calls);
+
+            public readonly unsafe ref struct AiCommandCalls
+            {
+                private readonly byte* m_Data;
+                public int Count => 0;
+                public Entity Agent(int index) => default;
+                public bool IsAgentAlive(int index) => false;
+                public ref readonly TData Data<TData>(int index) where TData : unmanaged => ref *(TData*)m_Data;
+            }
+
+            public delegate void AiCommandBatch(AiCommandCalls calls);
+
+            public static class AiScriptNames
+            {
+                public static void RegisterInput(Type owner, string name, string caption, string unit, AiInputBatch batch) { }
+                public static void RegisterCondition(Type owner, string name, AiArgumentType[] argumentTypes,
+                    AiArgumentAttribute[] arguments, int argumentBytes, AiConditionBatch batch) { }
+                public static void RegisterTask(Type owner, string name, int memoryBytes,
+                    AiArgumentType[] argumentTypes, AiArgumentAttribute[] arguments, int argumentBytes,
+                    AiTaskBatch enter, AiTaskBatch tick, AiTaskBatch exit) { }
+                public static void RegisterEvent(Type owner, string name) { }
+                public static void ReportException(Type owner, string kind, string name, Exception exception) { }
+                public static void ReportTaskException(Type owner, string name, string method, Exception exception) { }
+                public static void RegisterCommand(Type owner, string name, Type? dataType, int dataSize,
+                    AiCommandBatch batch) { }
+                public static void ReportCommandException(Type owner, string name, Exception exception) { }
+            }
         }
         """;
 
     /// <summary>
     /// Creates a Roslyn compilation of the supplied user source and the stub types. With
     /// <paramref name="stubsInOwnAssembly"/>, the stubs are a referenced assembly, as the engine is to a game,
-    /// so the generated code sees only their public members.
+    /// so the generated code sees only their public members. <paramref name="librarySource"/>, when given, is one more
+    /// referenced assembly, as a library of the game is.
     /// </summary>
-    private static CSharpCompilation CreateCompilation(string userSource, bool stubsInOwnAssembly = false)
+    private static CSharpCompilation CreateCompilation(string userSource, bool stubsInOwnAssembly = false,
+        string? librarySource = null)
     {
 
         // Gather the minimal set of runtime references needed for compilation.
@@ -240,18 +347,27 @@ public class EntitySystemGeneratorTests
         }
 
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true);
+        if (librarySource != null)
+            references.Add(EmitReference("GameLibrary", CSharpSyntaxTree.ParseText(librarySource), references, options));
         var stubTree = CSharpSyntaxTree.ParseText(StubSource, path: "Stubs.cs");
         var userTree = CSharpSyntaxTree.ParseText(userSource, path: "UserCode.cs");
         if (!stubsInOwnAssembly)
             return CSharpCompilation.Create("TestAssembly", new[] { stubTree, userTree }, references, options);
 
-        var stubs = CSharpCompilation.Create("GameEngine.Scripting.ABI", new[] { stubTree }, references, options);
-        using var image = new MemoryStream();
-        var emitted = stubs.Emit(image);
-        if (!emitted.Success)
-            throw new InvalidOperationException("The stubs do not compile: " + string.Join("; ", emitted.Diagnostics));
-        references.Add(MetadataReference.CreateFromImage(image.ToArray()));
+        references.Add(EmitReference("GameEngine.Scripting.ABI", stubTree, references, options));
         return CSharpCompilation.Create("TestAssembly", new[] { userTree }, references, options);
+    }
+
+    // The image of the assembly `name` that `tree` compiles to, as a reference.
+    private static MetadataReference EmitReference(string name, SyntaxTree tree, IEnumerable<MetadataReference> references,
+        CSharpCompilationOptions options)
+    {
+        var compilation = CSharpCompilation.Create(name, new[] { tree }, references, options);
+        using var image = new MemoryStream();
+        var emitted = compilation.Emit(image);
+        if (!emitted.Success)
+            throw new InvalidOperationException(name + " does not compile: " + string.Join("; ", emitted.Diagnostics));
+        return MetadataReference.CreateFromImage(image.ToArray());
     }
 
     /// <summary>
@@ -260,9 +376,9 @@ public class EntitySystemGeneratorTests
     /// </summary>
     private static (Compilation OutputCompilation, ImmutableArray<SyntaxTree> GeneratedTrees,
         ImmutableArray<Diagnostic> Diagnostics)
-        RunGenerator(string userSource, bool stubsInOwnAssembly = false)
+        RunGenerator(string userSource, bool stubsInOwnAssembly = false, string? librarySource = null)
     {
-        var compilation = CreateCompilation(userSource, stubsInOwnAssembly);
+        var compilation = CreateCompilation(userSource, stubsInOwnAssembly, librarySource);
         var generator = new EntitySystemGenerator();
         GeneratorDriver driver = CSharpGeneratorDriver.Create(generator);
         driver = driver.RunGeneratorsAndUpdateCompilation(
@@ -431,13 +547,14 @@ public class EntitySystemGeneratorTests
     }
 
     // ------------------------------------------------------------------
-    // 3. WithEntityId — includes GetEntityIdSlice in generated code
+    // 3. WithEntity — passes the chunk's entity at each row
     // ------------------------------------------------------------------
     [Fact]
-    public void WithEntityId_IncludesGetEntityIdSlice()
+    public void WithEntity_PassesTheChunkEntity()
     {
         const string source = """
             using System.Runtime.InteropServices;
+            using GameEngine;
             using GameEngine.Scripting;
 
             namespace TestGame
@@ -447,7 +564,7 @@ public class EntitySystemGeneratorTests
 
                 public partial struct EntityIdSystem : IEntitySystem
                 {
-                    public void Execute(ref Health health, uint entityId, float deltaTime)
+                    public void Execute(ref Health health, Entity entity, float deltaTime)
                     {
                     }
                 }
@@ -459,10 +576,11 @@ public class EntitySystemGeneratorTests
         Assert.Single(generatedTrees);
         var text = generatedTrees[0].GetText().ToString();
 
-        // Should call GetChunkEntityIds.
-        Assert.Contains("GetChunkEntityIds", text);
-        // Should pass __entityIds[__i] to the Execute call.
-        Assert.Contains("__entityIds[__i]", text);
+        // Should call GetChunkEntities.
+        Assert.Contains("GetChunkEntities", text);
+        // Should pass the chunk's entity at __i to the Execute call, as the chunk holds it.
+        Assert.Contains("__entities[__i]", text);
+        Assert.DoesNotContain("new global::GameEngine.Entity(", text);
 
         Assert.DoesNotContain(diagnostics,
             d => d.Severity == DiagnosticSeverity.Error && d.Id.StartsWith("GE"));
@@ -1655,6 +1773,7 @@ class Outer
     {
         const string source = """
             using System.Runtime.InteropServices;
+            using GameEngine;
             using GameEngine.Scripting;
 
             namespace TestGame
@@ -1667,7 +1786,7 @@ class Outer
 
                 public partial struct FullSystem : IEntitySystem
                 {
-                    public void Execute(ref Position pos, in Velocity vel, uint entityId,
+                    public void Execute(ref Position pos, in Velocity vel, Entity entity,
                         EntityCommands commands, float deltaTime)
                     {
                     }
@@ -1683,14 +1802,15 @@ class Outer
         // All param types present.
         Assert.Contains("GetChunkSpan<TestGame.Position>", text);
         Assert.Contains("GetChunkReadOnlySpan<TestGame.Velocity>", text);
-        Assert.Contains("GetChunkEntityIds", text);
+        Assert.Contains("GetChunkEntities", text);
         Assert.Contains("var __commands = new GameEngine.Scripting.EntityCommands", text);
         Assert.Contains("deltaTime", text);
 
         // Execute call includes all params.
         Assert.Contains("ref __span_TestGame_Position[__i]", text);
         Assert.Contains("in __span_TestGame_Velocity[__i]", text);
-        Assert.Contains("__entityIds[__i]", text);
+        Assert.Contains("__entities[__i]", text);
+        Assert.DoesNotContain("new global::GameEngine.Entity(", text);
         Assert.Contains("__commands", text);
 
         // No errors from the generator.
@@ -1767,6 +1887,35 @@ class Outer
         var (_, generatedTrees, diagnostics) = RunGenerator(source);
 
         AssertDiagnostic(diagnostics, "GE0004", DiagnosticSeverity.Error);
+        Assert.Empty(generatedTrees);
+    }
+
+    // ------------------------------------------------------------------
+    // DiagnosticGE0004 — a uint entity id is not an injected parameter; the message names Entity
+    // ------------------------------------------------------------------
+    [Fact]
+    public void DiagnosticGE0004_UintEntityIdNamesEntity()
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Health : IComponent { public float Value; }
+
+                public partial struct OldEntityIdSystem : IEntitySystem
+                {
+                    public void Execute(ref Health health, uint entityId) { }
+                }
+            }
+            """;
+
+        var (_, generatedTrees, diagnostics) = RunGenerator(source);
+
+        var diagnostic = Assert.Single(diagnostics, d => d.Id == "GE0004");
+        Assert.Contains("an Entity to get the current entity", diagnostic.GetMessage());
         Assert.Empty(generatedTrees);
     }
 
@@ -1992,6 +2141,7 @@ class Outer
     {
         const string source = """
             using System.Runtime.InteropServices;
+            using GameEngine;
             using GameEngine.Scripting;
 
             namespace TestGame
@@ -2020,7 +2170,7 @@ class Outer
                     public int Order => 5;
 
                     void Execute(ref Position pos, in Velocity vel, ReadOnlyOptional<Armor> armor,
-                                 uint entityId, EntityCommands commands, float deltaTime)
+                                 Entity entity, EntityCommands commands, float deltaTime)
                     {
                         pos.X += vel.X * deltaTime;
                     }
@@ -2048,8 +2198,8 @@ class Outer
         // ArchetypeHasComponent for optional Armor.
         Assert.Contains("ArchetypeHasComponent", allText);
 
-        // GetChunkEntityIds for entityId parameter.
-        Assert.Contains("GetChunkEntityIds", allText);
+        // GetChunkEntities for the Entity parameter.
+        Assert.Contains("GetChunkEntities", allText);
 
         // EntityCommands injection.
         Assert.Contains("var __commands = new GameEngine.Scripting.EntityCommands", allText);
@@ -2737,6 +2887,40 @@ class Outer
     }
 
     [Fact]
+    public void ComponentSchema_WorldPositionField_IsTheWorldPositionFieldType()
+    {
+        // A world position field registers as the native WorldPosition field type (23), three doubles, so the scene
+        // saves it exactly; an unmapped struct would be skipped instead.
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace GameEngine.Scripting
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct WorldPosition { public double X; public double Y; public double Z; }
+            }
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Beacon : IComponent
+                {
+                    public float Before;
+                    public WorldPosition Point;
+                }
+            }
+            """;
+
+        var (_, hubText, diagnostics) = RunGeneratorSchemaHub(source);
+        Assert.DoesNotContain(diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+
+        var f = ParseHubFields(hubText, "TestGame.Beacon");
+        Assert.Equal(2, f.Count);
+        AssertHubField(f, "Point", 8, 24, 23);
+    }
+
+    [Fact]
     public void ComponentSchema_PrefabRefField_IsAnAssetGuidThatNamesThePrefabCategory()
     {
         // A PrefabRef field registers as an AssetGuid field (18) of the prefab category (AssetType::Prefab, 42), so
@@ -2830,5 +3014,788 @@ class Outer
         Assert.Equal(2, f.Count);
         Assert.Equal(0u, f["Shown"].Offset);
         Assert.Equal(8u, f["AlsoShown"].Offset); // _hidden consumed 4 bytes at offset 4
+    }
+
+    // ------------------------------------------------------------------
+    // AI names: [AiInput], [AiCondition] and [AiEvent] classes
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Each attributed class gets a module initializer that registers its name, and an input or a condition a batch
+    /// that calls its method once for each entity; the output compiles with no error.
+    /// </summary>
+    [Fact]
+    public void AiNames_EachClassRegistersItsNameAtModuleLoad()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiInput("Threat", Caption = "Threat level", Unit = "m")]
+                public static class Threat
+                {
+                    public static float Read(Entity agent) => 1f;
+                }
+
+                [AiCondition("Sees enemy")]
+                internal static class SeesEnemy
+                {
+                    public static bool Test(Entity agent) => true;
+                }
+
+                [AiEvent("Alarm")]
+                public static class Alarm { }
+            }
+            """;
+
+        var (output, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string generated = string.Join("\n", trees.Select(t => t.GetText().ToString()));
+        Assert.Equal(3, Regex.Matches(generated, @"\[global::System\.Runtime\.CompilerServices\.ModuleInitializer\]").Count);
+        Assert.Contains("AiScriptNames.RegisterInput(typeof(global::TestGame.Threat), \"Threat\", \"Threat level\", \"m\",",
+            generated);
+        Assert.Contains("values[index] = global::TestGame.Threat.Read(agents[index]);", generated);
+        Assert.Contains("AiScriptNames.RegisterCondition(typeof(global::TestGame.SeesEnemy), \"Sees enemy\",", generated);
+        Assert.Contains("holds[index] = global::TestGame.SeesEnemy.Test(agents[index]);", generated);
+        Assert.Contains("AiScriptNames.RegisterEvent(typeof(global::TestGame.Alarm), \"Alarm\");", generated);
+    }
+
+    /// <summary>
+    /// A class whose method is missing, a class that the generated code cannot reach and an empty name are errors that
+    /// name the fix, and register nothing.
+    /// </summary>
+    [Fact]
+    public void AiNames_ClassWithoutItsMethodOrReachOrNameIsAnError()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiInput("Threat")]
+                public static class NoRead
+                {
+                    public static int Read(Entity agent) => 1;
+                }
+
+                public static class Outer
+                {
+                    [AiCondition("Hidden")]
+                    private static class Hidden
+                    {
+                        public static bool Test(Entity agent) => true;
+                    }
+                }
+
+                [AiEvent("")]
+                public static class Unnamed { }
+            }
+            """;
+
+        var (_, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        AssertDiagnostic(diagnostics, "GE0029", DiagnosticSeverity.Error);
+        Assert.Contains("public static float Read(Entity agent)",
+            diagnostics.First(d => d.Id == "GE0029").GetMessage());
+        AssertDiagnostic(diagnostics, "GE0030", DiagnosticSeverity.Error);
+        AssertDiagnostic(diagnostics, "GE0031", DiagnosticSeverity.Error);
+        Assert.DoesNotContain(trees, t => t.GetText().ToString().Contains("AiScriptNames."));
+    }
+
+    /// <summary>
+    /// A generic class, two classes that give one generated file name and two classes that give one name are errors
+    /// that name the fix; the first class of a clash keeps its registration.
+    /// </summary>
+    [Fact]
+    public void AiNames_GenericClassAndClashingClassesAreErrors()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiInput("Generic")]
+                public static class Generic<T>
+                {
+                    public static float Read(Entity agent) => 1f;
+                }
+
+                [AiInput("First")]
+                public static class A_B
+                {
+                    public static float Read(Entity agent) => 1f;
+                }
+
+                public static class A
+                {
+                    [AiInput("Second")]
+                    public static class B
+                    {
+                        public static float Read(Entity agent) => 1f;
+                    }
+                }
+
+                [AiEvent("Alarm")]
+                public static class Alarm { }
+
+                [AiEvent("Alarm")]
+                public static class AlarmAgain { }
+            }
+            """;
+
+        var (_, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        AssertDiagnostic(diagnostics, "GE0032", DiagnosticSeverity.Error);
+        AssertDiagnostic(diagnostics, "GE0033", DiagnosticSeverity.Error);
+        AssertDiagnostic(diagnostics, "GE0034", DiagnosticSeverity.Error);
+        Assert.Contains("give each class a name of its own", diagnostics.First(d => d.Id == "GE0034").GetMessage());
+        string generated = string.Join("\n", trees.Select(t => t.GetText().ToString()));
+        Assert.Contains("RegisterInput(typeof(global::TestGame.A_B), \"First\"", generated);
+        Assert.DoesNotContain("\"Second\"", generated);
+        Assert.Single(Regex.Matches(generated, @"RegisterEvent\("));
+    }
+
+    // ------------------------------------------------------------------
+    // AI tasks: [AiTask] classes
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// A class with [AiTask] gets a registration with the size of its memory struct and a batch for each method that it
+    /// has; a class with no Enter, no Exit and no memory registers a size of 0 and null for the missing methods. The
+    /// output compiles with no error.
+    /// </summary>
+    [Fact]
+    public void AiTask_ClassRegistersItsMemoryAndABatchForEachMethod()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiTask("Rest")]
+                public static class Rest
+                {
+                    public struct Memory { public uint EndTick; public float Weight; }
+
+                    public static void Enter(ref Memory memory, in AiTaskContext context) => memory.EndTick = context.Tick + 3;
+
+                    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context) =>
+                        context.Tick >= memory.EndTick ? AiTaskStatus.Succeeded : AiTaskStatus.Running;
+
+                    public static void Exit(ref Memory memory, in AiTaskContext context, AiTaskExitReason reason) { }
+                }
+
+                [AiTask("Idle")]
+                internal static class Idle
+                {
+                    public static AiTaskStatus Tick(in AiTaskContext context) => AiTaskStatus.Running;
+                }
+            }
+            """;
+
+        var (output, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string generated = string.Join("\n", trees.Select(t => t.GetText().ToString())).Replace("\r\n", "\n");
+        Assert.Contains("AiScriptNames.RegisterTask(typeof(global::TestGame.Rest), \"Rest\", " +
+                        "global::System.Runtime.CompilerServices.Unsafe.SizeOf<global::TestGame.Rest.Memory>(),",
+            generated);
+        Assert.Contains("global::TestGame.Rest.Enter(ref calls.Memory<global::TestGame.Rest.Memory>(index), " +
+                        "calls.Context(index));", generated);
+        Assert.Contains("calls.SetResult(index, global::TestGame.Rest.Tick(ref calls.Memory<global::TestGame.Rest.Memory>" +
+                        "(index), calls.Context(index)));", generated);
+        Assert.Contains("global::TestGame.Rest.Exit(ref calls.Memory<global::TestGame.Rest.Memory>(index), " +
+                        "calls.Context(index), calls.Reason(index));", generated);
+        Assert.Contains("ReportTaskException(typeof(global::TestGame.Rest), \"Rest\", \"Tick\", exception);", generated);
+        Assert.Contains("AiScriptNames.RegisterTask(typeof(global::TestGame.Idle), \"Idle\", 0,\n" +
+                        "                global::System.Array.Empty<global::GameEngine.Scripting.AiArgumentType>(),\n" +
+                        "                global::System.Array.Empty<global::GameEngine.Scripting.AiArgumentAttribute>(),\n" +
+                        "                0,\n                null,", generated);
+        Assert.Contains("calls.SetResult(index, global::TestGame.Idle.Tick(calls.Context(index)));", generated);
+    }
+
+    /// <summary>
+    /// A task class with no Tick, with a method of the wrong shape, with methods that name two memory types, or with a
+    /// memory struct that holds a reference, an Entity or more than 252 bytes is an error that names the fix, and
+    /// registers nothing.
+    /// </summary>
+    [Fact]
+    public void AiTask_WrongMethodsOrMemoryAreErrors()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiTask("NoTick")]
+                public static class NoTick
+                {
+                    public static void Enter(in AiTaskContext context) { }
+                }
+
+                [AiTask("WrongExit")]
+                public static class WrongExit
+                {
+                    public static AiTaskStatus Tick(in AiTaskContext context) => AiTaskStatus.Running;
+                    public static void Exit(in AiTaskContext context) { }
+                }
+
+                [AiTask("TwoMemories")]
+                public static class TwoMemories
+                {
+                    public struct First { public int Value; }
+                    public struct Second { public int Value; }
+                    public static void Enter(ref First memory, in AiTaskContext context) { }
+                    public static AiTaskStatus Tick(ref Second memory, in AiTaskContext context) => AiTaskStatus.Running;
+                }
+
+                [AiTask("Reference")]
+                public static class Reference
+                {
+                    public struct Memory { public string Name; }
+                    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context) => AiTaskStatus.Running;
+                }
+
+                [AiTask("Pointer")]
+                public static unsafe class Pointer
+                {
+                    public struct Memory { public uint Count; public int* Next; }
+                    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context) => AiTaskStatus.Running;
+                }
+
+                [AiTask("FunctionPointer")]
+                public static unsafe class FunctionPointer
+                {
+                    public struct Inner { public delegate*<void> Callback; }
+                    public struct Memory { public Inner Value; }
+                    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context) => AiTaskStatus.Running;
+                }
+
+                [AiTask("Holder")]
+                public static class Holder
+                {
+                    public struct Memory { public uint Count; public Entity Target; }
+                    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context) => AiTaskStatus.Running;
+                }
+
+                [AiTask("Big")]
+                public static unsafe class Big
+                {
+                    public struct Memory { public fixed uint Cells[64]; }
+                    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context) => AiTaskStatus.Running;
+                }
+            }
+            """;
+
+        var (_, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        string[] missing = diagnostics.Where(d => d.Id == "GE0029").Select(d => d.GetMessage()).ToArray();
+        Assert.Equal(2, missing.Length);
+        Assert.Contains(missing, message =>
+            message.Contains("public static AiTaskStatus Tick(ref TMemory memory, in AiTaskContext context)"));
+        Assert.Contains(missing, message => message.Contains(
+            "public static void Exit(ref TMemory memory, in AiTaskContext context, AiTaskExitReason reason)"));
+        AssertDiagnostic(diagnostics, "GE0035", DiagnosticSeverity.Error);
+        string twoMemories = diagnostics.First(d => d.Id == "GE0035").GetMessage();
+        Assert.Contains("TestGame.TwoMemories.First", twoMemories);
+        Assert.Contains("TestGame.TwoMemories.Second", twoMemories);
+        string[] notValues = diagnostics.Where(d => d.Id == "GE0036").Select(d => d.GetMessage()).ToArray();
+        Assert.Equal(3, notValues.Length);
+        Assert.Contains(notValues, message => message.Contains("TestGame.Pointer.Memory"));
+        Assert.Contains(notValues, message => message.Contains("TestGame.FunctionPointer.Memory"));
+        AssertDiagnostic(diagnostics, "GE0037", DiagnosticSeverity.Error);
+        AssertDiagnostic(diagnostics, "GE0038", DiagnosticSeverity.Error);
+        Assert.Contains("takes 256 bytes", diagnostics.First(d => d.Id == "GE0038").GetMessage());
+        Assert.DoesNotContain(trees, t => t.GetText().ToString().Contains("AiScriptNames."));
+    }
+
+    /// <summary>
+    /// A memory struct with a number of the size of a pointer (nint, nuint, IntPtr or UIntPtr) is an error whichever
+    /// assembly declares it: the rule reads the special type of the field, not the fields that the compile sees in it.
+    /// </summary>
+    [Theory]
+    [InlineData("nint")]
+    [InlineData("nuint")]
+    [InlineData("System.IntPtr")]
+    [InlineData("System.UIntPtr")]
+    public void AiTask_PointerSizeNumberInTheMemoryIsAnErrorInEachAssembly(string field)
+    {
+        string memory = "public struct PointerMemory { public uint Count; public " + field + " Handle; }";
+        string task = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiTask("Handle")]
+                public static class HandleTask
+                {
+                    public static AiTaskStatus Tick(ref MEMORY memory, in AiTaskContext context) => AiTaskStatus.Running;
+                }
+            }
+            """;
+        string inSource = task.Replace("MEMORY", "PointerMemory") + "\nnamespace TestGame { " + memory + " }";
+
+        var (_, _, sourceDiagnostics) = RunGenerator(inSource, stubsInOwnAssembly: true);
+        var (_, _, libraryDiagnostics) = RunGenerator(task.Replace("MEMORY", "GameLibrary.PointerMemory"),
+            stubsInOwnAssembly: true, librarySource: "namespace GameLibrary { " + memory + " }");
+
+        Assert.Contains("PointerMemory", sourceDiagnostics.Single(d => d.Id == "GE0036").GetMessage());
+        Assert.Contains("PointerMemory", libraryDiagnostics.Single(d => d.Id == "GE0036").GetMessage());
+    }
+
+    // ------------------------------------------------------------------
+    // AI commands: [AiCommand] classes
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// A class with [AiCommand] registers its name, the type and the size of its data and one batch, whose loop tests the
+    /// AI entity of each order before Apply; a class with no data registers null and 0. The output compiles with no
+    /// error.
+    /// </summary>
+    [Fact]
+    public void AiCommand_ClassRegistersItsDataAndABatchThatTestsTheAgent()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiCommand("Strike")]
+                public static class Strike
+                {
+                    public struct Data { public Entity Enemy; public float Damage; }
+
+                    public static void Apply(Entity agent, in Data data) { }
+                }
+
+                [AiCommand("Wave")]
+                internal static class Wave
+                {
+                    public static void Apply(Entity agent) { }
+                }
+            }
+            """;
+
+        var (output, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string generated = string.Join("\n", trees.Select(t => t.GetText().ToString())).Replace("\r\n", "\n");
+        Assert.Contains("AiScriptNames.RegisterCommand(typeof(global::TestGame.Strike), \"Strike\", " +
+                        "typeof(global::TestGame.Strike.Data), " +
+                        "global::System.Runtime.CompilerServices.Unsafe.SizeOf<global::TestGame.Strike.Data>(),",
+            generated);
+        Assert.Contains("if (!calls.IsAgentAlive(index))\n                            continue;\n" +
+                        "                        try\n                        {\n" +
+                        "                            global::TestGame.Strike.Apply(calls.Agent(index), " +
+                        "in calls.Data<global::TestGame.Strike.Data>(index));", generated);
+        Assert.Contains("ReportCommandException(typeof(global::TestGame.Strike), \"Strike\", exception);", generated);
+        Assert.Contains("AiScriptNames.RegisterCommand(typeof(global::TestGame.Wave), \"Wave\", null, 0,", generated);
+        Assert.Contains("global::TestGame.Wave.Apply(calls.Agent(index));", generated);
+    }
+
+    /// <summary>
+    /// A command class with no Apply, with an Apply of another shape, with data that is not a struct of values or that
+    /// is over 64 bytes, and two classes with one command name are errors that name the fix.
+    /// </summary>
+    [Fact]
+    public void AiCommand_WrongApplyOrDataOrNameAreErrors()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiCommand("NoApply")]
+                public static class NoApply
+                {
+                }
+
+                [AiCommand("WrongApply")]
+                public static class WrongApply
+                {
+                    public struct Data { public int Value; }
+                    public static void Apply(Entity agent, ref Data data) { }
+                }
+
+                [AiCommand("Reference")]
+                public static class Reference
+                {
+                    public struct Data { public string Name; }
+                    public static void Apply(Entity agent, in Data data) { }
+                }
+
+                [AiCommand("Handle")]
+                public static class Handle
+                {
+                    public struct Data { public nint Value; }
+                    public static void Apply(Entity agent, in Data data) { }
+                }
+
+                [AiCommand("Big")]
+                public static unsafe class Big
+                {
+                    public struct Data { public fixed uint Values[20]; }
+                    public static void Apply(Entity agent, in Data data) { }
+                }
+
+                [AiCommand("Strike")]
+                public static class StrikeCommand
+                {
+                    public static void Apply(Entity agent) { }
+                }
+
+                [AiCommand("Strike")]
+                public static class HitCommand
+                {
+                    public static void Apply(Entity agent) { }
+                }
+            }
+            """;
+
+        var (_, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        string[] missing = diagnostics.Where(d => d.Id == "GE0029").Select(d => d.GetMessage()).ToArray();
+        Assert.Equal(2, missing.Length);
+        Assert.All(missing, message =>
+            Assert.Contains("has [AiCommand] but no 'public static void Apply(Entity agent, in TData data)'", message));
+        string[] notValues = diagnostics.Where(d => d.Id == "GE0039").Select(d => d.GetMessage()).ToArray();
+        Assert.Equal(2, notValues.Length);
+        Assert.Contains(notValues, message => message.Contains("its data 'TestGame.Reference.Data' is not a struct of " +
+                                                               "value fields"));
+        Assert.Contains(notValues, message => message.Contains("TestGame.Handle.Data"));
+        Assert.Contains("its data 'TestGame.Big.Data' is 80 bytes; an order holds 64 bytes at most",
+            diagnostics.Single(d => d.Id == "GE0040").GetMessage());
+        Assert.Contains("'TestGame.HitCommand' and 'TestGame.StrikeCommand' both have [AiCommand(\"Strike\")]",
+            diagnostics.Single(d => d.Id == "GE0034").GetMessage());
+        string generated = string.Join("\n", trees.Select(t => t.GetText().ToString()));
+        Assert.Single(Regex.Matches(generated, @"RegisterCommand\("));
+    }
+
+    // ------------------------------------------------------------------
+    // AI arguments: [AiArgument] fields of a condition or a task
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// A condition and a task with an arguments struct register its fields in their order, with the type, the caption,
+    /// the unit and the default of each, and the size of the struct; the batch gives Test, and each task method that
+    /// takes the struct, the struct of its call, and a method that leaves it out still runs. The output compiles with no
+    /// error.
+    /// </summary>
+    [Fact]
+    public void AiArgument_ClassRegistersItsArgumentsInTheOrderOfTheFields()
+    {
+        const string source = """
+            using System.Numerics;
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiCondition("HealthBelow")]
+                public static class HealthBelow
+                {
+                    public struct Arguments
+                    {
+                        [AiArgument("fraction", Caption = "Health fraction", Default = 0.5f)]
+                        public float Fraction;
+                    }
+
+                    public static bool Test(Entity agent, in Arguments arguments) => arguments.Fraction > 0f;
+                }
+
+                [AiTask("GuardWait")]
+                public static class GuardWait
+                {
+                    public struct Arguments
+                    {
+                        [AiArgument("ticks", Caption = "Wait time", Unit = "ticks", Default = 40u)]
+                        public uint Ticks;
+
+                        [AiArgument("post", Caption = "Post")]
+                        public Entity Post;
+
+                        [AiArgument("offset", Unit = "m", Default = new[] { 0f, 0f, 1.5f })]
+                        public Vector3 Offset;
+                    }
+
+                    public struct Memory { public uint EndTick; }
+
+                    public static void Enter(ref Memory memory, in AiTaskContext context, in Arguments arguments) =>
+                        memory.EndTick = context.Tick + arguments.Ticks;
+
+                    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context) =>
+                        context.Tick < memory.EndTick ? AiTaskStatus.Running : AiTaskStatus.Succeeded;
+
+                    public static void Exit(ref Memory memory, in AiTaskContext context, AiTaskExitReason reason,
+                        in Arguments arguments) { }
+                }
+            }
+            """;
+
+        var (output, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string generated = string.Join("\n", trees.Select(t => t.GetText().ToString())).Replace("\r\n", "\n");
+        Assert.Contains("new global::GameEngine.Scripting.AiArgumentType[] { " +
+                        "global::GameEngine.Scripting.AiArgumentType.WholeNumber, " +
+                        "global::GameEngine.Scripting.AiArgumentType.Entity, " +
+                        "global::GameEngine.Scripting.AiArgumentType.Vector3 },", generated);
+        Assert.Contains("new global::GameEngine.Scripting.AiArgumentAttribute[] { " +
+                        "new global::GameEngine.Scripting.AiArgumentAttribute(\"ticks\") " +
+                        "{ Caption = \"Wait time\", Unit = \"ticks\", Default = 40u }, " +
+                        "new global::GameEngine.Scripting.AiArgumentAttribute(\"post\") { Caption = \"Post\" }, " +
+                        "new global::GameEngine.Scripting.AiArgumentAttribute(\"offset\") " +
+                        "{ Unit = \"m\", Default = new float[] { 0f, 0f, 1.5f } } },", generated);
+        Assert.Contains("global::System.Runtime.CompilerServices.Unsafe.SizeOf<global::TestGame.GuardWait.Arguments>(),",
+            generated);
+        Assert.Contains("global::TestGame.GuardWait.Enter(ref calls.Memory<global::TestGame.GuardWait.Memory>(index), " +
+                        "calls.Context(index), in calls.Arguments<global::TestGame.GuardWait.Arguments>(index));",
+            generated);
+        Assert.Contains("calls.SetResult(index, global::TestGame.GuardWait.Tick(ref calls.Memory<" +
+                        "global::TestGame.GuardWait.Memory>(index), calls.Context(index)));", generated);
+        Assert.Contains("calls.Context(index), calls.Reason(index), in calls.Arguments<" +
+                        "global::TestGame.GuardWait.Arguments>(index));", generated);
+        Assert.Contains("new global::GameEngine.Scripting.AiArgumentAttribute(\"fraction\") " +
+                        "{ Caption = \"Health fraction\", Default = 0.5f }", generated);
+        Assert.Contains("static (agents, arguments, argumentStride, holds) =>", generated);
+        Assert.Contains("holds[index] = global::TestGame.HealthBelow.Test(agents[index], in " +
+                        "global::System.Runtime.InteropServices.MemoryMarshal.AsRef<global::TestGame.HealthBelow.Arguments>" +
+                        "(arguments.Slice(index * argumentStride)));", generated);
+    }
+
+    /// <summary>
+    /// Each wrong declaration of arguments is an error that names the fix, and registers nothing: a field of another
+    /// type, a field with no [AiArgument], a default of another type, a default for an entity, two fields with one name,
+    /// two structs in one class, a struct over 64 bytes and a layout of its own.
+    /// </summary>
+    [Fact]
+    public void AiArgument_WrongDeclarationsAreErrors()
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiCondition("Loud")]
+                public static class Loud
+                {
+                    public struct Arguments { [AiArgument("loud")] public bool Value; }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+
+                [AiCondition("Bare")]
+                public static class Bare
+                {
+                    public struct Arguments { public uint Ticks; }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+
+                [AiCondition("Half")]
+                public static class Half
+                {
+                    public struct Arguments { [AiArgument("ticks", Default = 2.5f)] public uint Ticks; }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+
+                [AiCondition("Pinned")]
+                public static class Pinned
+                {
+                    public struct Arguments { [AiArgument("post", Default = 1u)] public Entity Post; }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+
+                [AiCondition("Twice")]
+                public static class Twice
+                {
+                    public struct Arguments
+                    {
+                        [AiArgument("ticks")] public uint First;
+                        [AiArgument("ticks")] public uint Second;
+                    }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+
+                [AiTask("TwoStructs")]
+                public static class TwoStructs
+                {
+                    public struct First { [AiArgument("a")] public uint A; }
+                    public struct Second { [AiArgument("b")] public uint B; }
+                    public static void Enter(in AiTaskContext context, in First arguments) { }
+                    public static AiTaskStatus Tick(in AiTaskContext context, in Second arguments) => AiTaskStatus.Running;
+                }
+
+                [AiCondition("Large")]
+                public static class Large
+                {
+                    public struct Arguments
+                    {
+                        [AiArgument("a")] public AssetGuid A;
+                        [AiArgument("b")] public AssetGuid B;
+                        [AiArgument("c")] public AssetGuid C;
+                        [AiArgument("d")] public AssetGuid D;
+                        [AiArgument("e")] public AssetGuid E;
+                    }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+
+                [AiCondition("Packed")]
+                public static class Packed
+                {
+                    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+                    public struct Arguments { [AiArgument("a")] public float A; }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+            }
+            """;
+
+        var (_, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Contains("'TestGame.Loud' has [AiCondition] but the field 'Value' of its arguments " +
+                        "'TestGame.Loud.Arguments' is a 'bool'; an argument is a float, a uint",
+            diagnostics.Single(d => d.Id == "GE0041").GetMessage());
+        Assert.Contains("the field 'Ticks' of its arguments 'TestGame.Bare.Arguments' has no [AiArgument]; give each " +
+                        "field [AiArgument(\"name\")]", diagnostics.Single(d => d.Id == "GE0042").GetMessage());
+        Assert.Contains("the default of its argument 'ticks' is not a whole number of 0 or more; give a default of the " +
+                        "type of the field, or no default", diagnostics.Single(d => d.Id == "GE0043").GetMessage());
+        Assert.Contains("the argument 'post' is an Entity and has a default; remove the default",
+            diagnostics.Single(d => d.Id == "GE0044").GetMessage());
+        Assert.Contains("two fields of its arguments 'TestGame.Twice.Arguments' have the name 'ticks'; give each " +
+                        "argument a name of its own", diagnostics.Single(d => d.Id == "GE0045").GetMessage());
+        Assert.Contains("its methods name the arguments 'TestGame.TwoStructs.Second' and 'TestGame.TwoStructs.First'",
+            diagnostics.Single(d => d.Id == "GE0046").GetMessage());
+        Assert.Contains("its arguments 'TestGame.Large.Arguments' is 80 bytes; the arguments of a task or a condition " +
+                        "take 64 bytes at most", diagnostics.Single(d => d.Id == "GE0047").GetMessage());
+        Assert.Contains("its arguments 'TestGame.Packed.Arguments' has a layout of its own; remove [StructLayout]",
+            diagnostics.Single(d => d.Id == "GE0048").GetMessage());
+        Assert.DoesNotContain(trees, t => t.GetText().ToString().Contains("AiScriptNames."));
+    }
+
+    /// <summary>
+    /// An arguments struct with no field is an error at compile time, with the fix: C# gives it one byte, which no
+    /// argument fills.
+    /// </summary>
+    [Fact]
+    public void AiArgument_StructWithNoFieldIsAnError()
+    {
+        const string source = """
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiCondition("Empty")]
+                public static class Empty
+                {
+                    public struct Arguments { }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+            }
+            """;
+
+        var (_, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Contains("'TestGame.Empty' has [AiCondition] but its arguments 'TestGame.Empty.Arguments' has no " +
+                        "field; give it one field with [AiArgument(\"name\")], or remove its 'in' parameter from the " +
+                        "methods", diagnostics.Single(d => d.Id == "GE0042").GetMessage());
+        Assert.DoesNotContain(trees, t => t.GetText().ToString().Contains("AiScriptNames."));
+    }
+
+    /// <summary>
+    /// An arguments struct with [InlineArray] is an error at compile time, with the fix: the engine writes the fields
+    /// in their order.
+    /// </summary>
+    [Fact]
+    public void AiArgument_StructWithAnInlineArrayIsAnError()
+    {
+        const string source = """
+            using System.Runtime.CompilerServices;
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiCondition("Repeated")]
+                public static class Repeated
+                {
+                    [InlineArray(4)]
+                    public struct Arguments { [AiArgument("value")] public float Value; }
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+            }
+            """;
+
+        var (_, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Contains("its arguments 'TestGame.Repeated.Arguments' has a layout of its own; remove [InlineArray]",
+            diagnostics.Single(d => d.Id == "GE0048").GetMessage());
+        Assert.DoesNotContain(trees, t => t.GetText().ToString().Contains("AiScriptNames."));
+    }
+
+    /// <summary>
+    /// The default of an argument compiles in each form that its type takes, a number, a whole number, an array of three
+    /// numbers for a vector and the text of a GUID for an asset, and the registration holds each as a constant of the
+    /// field's type.
+    /// </summary>
+    [Fact]
+    public void AiArgument_DefaultOfEachFormCompiles()
+    {
+        const string source = """
+            using System.Numerics;
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [AiCondition("Guard")]
+                public static class Guard
+                {
+                    public struct Arguments
+                    {
+                        [AiArgument("fraction", Caption = "Health fraction", Default = 0.5f)]
+                        public float Fraction;
+
+                        [AiArgument("ticks", Caption = "Wait time", Unit = "ticks", Default = 40u)]
+                        public uint Ticks;
+
+                        [AiArgument("offset", Unit = "m", Default = new[] { 0f, 0f, 1.5f })]
+                        public Vector3 Offset;
+
+                        [AiArgument("sound", Default = "00112233-4455-6677-8899-aabbccddeeff")]
+                        public AssetGuid Sound;
+
+                        [AiArgument("post", Caption = "Post")]
+                        public Entity Post;
+                    }
+
+                    public static bool Test(Entity agent, in Arguments arguments) => true;
+                }
+            }
+            """;
+
+        var (output, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(output.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string generated = string.Join("\n", trees.Select(t => t.GetText().ToString()));
+        Assert.Contains("Default = 0.5f", generated);
+        Assert.Contains("Default = 40u", generated);
+        Assert.Contains("Default = new float[] { 0f, 0f, 1.5f }", generated);
+        Assert.Contains("Default = \"00112233-4455-6677-8899-aabbccddeeff\"", generated);
     }
 }

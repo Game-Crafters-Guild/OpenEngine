@@ -1,0 +1,101 @@
+---
+title: Driven fields
+description: How a scene save leaves out a field that another component sets each frame, such as the rotation of a sun that a Sky Environment drives, and how a package's C++ declares the fields that its component drives.
+---
+
+A driven field is a field of a component that another component sets in each frame, in the editor and in a game. The first such component is the Sky Environment. While **Sky drives sun light** is on, the sky sets the rotation and the color of its linked **Sun Light** from the time of day, and its Intensity when the sky has a **Custom illuminance curve**.
+
+A scene file holds what you author. A driven field holds what its driver computes, and the driver writes it again in the next frame. So a scene save writes no line for a driven field. A save of a scene that you did not edit then gives the same file.
+
+## The fields that the sky drives
+
+The sky drives its linked light only when all of these are true: **Sky drives sun light** is on, the light is a directional light with a Transform and no parent, the sky is the first Sky Environment of the scene, and no Skybox has an HDRI.
+
+| The sky's state | Lines that a save leaves out of the light |
+|---|---|
+| **Custom illuminance curve** off (the default) | `Transform.rotation`, `Light.color` |
+| **Custom illuminance curve** on, **Sky sets the light's color** on | `Transform.rotation`, `Light.color`, `Light.intensity` |
+| **Custom illuminance curve** on, **Sky sets the light's color** off | `Transform.rotation`, `Light.intensity` |
+| The sky does not drive the light | None |
+
+The other lines of the light stay in the file, for example its position, its scale, its type and its shadow settings. A light with no rotation line loads with no rotation, and a light with no color line loads white. The sky writes both before the first frame that the renderer draws.
+
+A file can hold a line of a driven field. It loads, the sky overwrites the value in its first frame, and the next save leaves the line out. No file is refused.
+
+## A light that no sky drives in another scene
+
+The sky of a scene drives a light only in the world where that sky is the first sky. A file whose sun the sky drives can load into a world where it does not:
+
+- A scene that loads into another scene (an additive load or a subscene), when the other scene has its own sky or an HDRI skybox.
+- A prefab that holds a sky and its sun, placed in a scene that has a sky.
+
+There the light has no rotation and is white. It shines horizontally along the world's +Z axis, and it is a second sun beside the sun of the world. Do one of these:
+
+- Keep the sky and the sun in the scene that is loaded first, and give a scene that loads into it no sky and no sun of its own.
+- Put only the light in a prefab, and let the sky of the scene link it.
+- To light a scene of its own, turn off **Sky drives sun light** on its sky, set the light's rotation and color, and save.
+
+## Which lines a save left out
+
+The first save of a scene that leaves out a line writes one line in the editor's console for that scene in the editor session:
+
+```text title="The console after the first save of a scene with a driven sun"
+Saved "Main.scene" without 2 lines that Sky Environment "Sky" sets each frame: Light.color and Transform.rotation of "Sun".
+```
+
+The answer of the debug server's `save_scene` call holds the same lines in `linesLeftOut`: for each line, the scene id of the entity (`entity`), the key of the line (`key`), the scene id of the driver (`drivenBy`), and the driver's component (`driverComponent`).
+
+In C++, the result of `Scene::WriteSceneFile` names each line that the save left out, in `LinesLeftOut`.
+
+## Declare the fields that a component drives
+
+The C++ of a package declares the fields that its component drives with one function, a lister. The scene save calls the lister on the world that it saves, and leaves out each field that the lister names. Register the lister once, in `RegisterSceneSchemas` of your engine plugin, for the component that drives:
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Scene/DrivenFields.h"
+struct DrivenField
+{
+    ECS::EntityHandle Target;            // The entity that holds the property.
+    ECS::ComponentTypeId TargetType = 0; // The component that holds the property.
+    std::string_view Property;           // The scene schema's key, for example "rotation". A string literal.
+    ECS::EntityHandle Driver;            // The entity that holds the driving component.
+};
+
+using DrivenFieldLister = void (*)(ECS::World& world, std::vector<DrivenField>& out);
+
+void RegisterDrivenFieldLister(ECS::ComponentTypeId driverType, DrivenFieldLister lister);
+```
+
+::::
+::::tab[C#]
+
+:::caution[C# binding pending]
+No managed call: a C# system does not run while a scene is open for editing. Declare the fields in the C++ of the package with `Scene::RegisterDrivenFieldLister`.
+:::
+
+::::
+:::::
+
+```cpp title="A look-at component that sets the rotation of its target"
+void ListLookAtDrivenFields(ECS::World& world, std::vector<Scene::DrivenField>& out)
+{
+    world.Query<ECS::Read<LookAt>>().Each([&out](ECS::EntityHandle driver, const LookAt& lookAt) {
+        out.push_back({lookAt.Target, ECS::GetComponentTypeId<Components::Transform>(), "rotation", driver});
+    });
+}
+
+void MyPlugin::RegisterSceneSchemas()
+{
+    Scene::RegisterDrivenFieldLister(ECS::GetComponentTypeId<LookAt>(), &ListLookAtDrivenFields);
+}
+```
+
+The rules of a lister:
+
+- It names the fields that the component sets now, in the world that it gets. It reads the world and writes nothing.
+- The key is the key of the line in a saved scene, after the dot: `rotation` for `Transform.rotation`. The key of a reflected field is its name. A key that the component's scene schema does not write is an error in the log, once each time the editor or the game runs.
+- A lister that names a field which the component does not set removes an authored line from the file. Name a field only when your system writes it in the same conditions.
+- One component type has one lister. A second lister for the same type is an error in the log, and the first stays. A reload of your package replaces the lister of its earlier load, and a package that fails to load takes its listers with it.
+- Call it on the main thread.

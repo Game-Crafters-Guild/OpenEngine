@@ -93,12 +93,16 @@ constexpr Texel kOrange{200, 120, 40, 255};
 constexpr Texel kGreen{40, 200, 120, 255};
 
 // Counts command lists and submits, refuses the staging buffer request RefuseStagingAt (from 1),
-// and gives no command list while RefuseCommandLists is set.
+// gives no command list while RefuseCommandLists is set, and reports Hung while SimulateHung is set.
 class UploadCountingDevice final : public VulkanDevice
 {
   public:
     uint32_t CommandLists = 0, Submits = 0, StagingRequests = 0, RefuseStagingAt = 0;
-    bool RefuseCommandLists = false;
+    bool RefuseCommandLists = false, SimulateHung = false;
+    DeviceHealth GetDeviceHealth() const override
+    {
+        return SimulateHung ? DeviceHealth::Hung : VulkanDevice::GetDeviceHealth();
+    }
     BufferHandle CreateBuffer(const BufferDesc& desc) override
     {
         if (desc.memoryUsage == BufferMemoryUsage::Upload && ++StagingRequests == RefuseStagingAt)
@@ -269,6 +273,49 @@ TEST_F(TextureUploadBatch, AFlushCopiesEveryTextureWithOneCommandListAndOneSubmi
         EXPECT_EQ(m_Device.GetTrackedImageLayout(texture), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) << "texture " << i;
         EXPECT_EQ(ReadTexel(texture), expected[i]) << "texture " << i;
     }
+}
+
+// While Hung a new submit can block the render thread in the driver. A staged upload and its bind
+// stay queued through a Hung flush, and the first Healthy flush submits the upload.
+TEST_F(TextureUploadBatch, AStagedUploadAndItsBindWaitWhileHungForTheFirstHealthyFlush)
+{
+    const GUID texture = QueueDecodedUploads({Png(kOrangePng)}).front();
+    ASSERT_EQ(m_Textures.PendingMaterialTextureBindCount(), 1u);
+    m_Device.Submits = 0;
+    m_Device.SimulateHung = true;
+    m_Textures.FlushPendingUploads();
+    EXPECT_EQ(m_Device.Submits, 0u);
+    EXPECT_FALSE(Access::Cached(m_Textures, texture).IsValid());
+    EXPECT_EQ(m_Textures.PendingMaterialTextureBindCount(), 1u) << "the bind was dropped while Hung";
+
+    m_Device.SimulateHung = false;
+    m_Textures.FlushPendingUploads();
+    EXPECT_EQ(m_Device.Submits, 1u);
+    const TextureHandle uploaded = Access::Cached(m_Textures, texture);
+    ASSERT_TRUE(uploaded.IsValid()) << "the staged upload was dropped while Hung";
+    EXPECT_EQ(ReadTexel(uploaded), kOrange);
+}
+
+// A re-upload requested while Hung does not run on a Hung flush; the first Healthy flush runs it.
+TEST_F(TextureUploadBatch, AReuploadRequestedWhileHungRunsOnTheFirstHealthyFlush)
+{
+    const GUID texture = RegisterSvg();
+    m_Textures.GetOrUpload(texture);
+    const TextureHandle first = Access::Cached(m_Textures, texture);
+    ASSERT_TRUE(first.IsValid());
+    m_Device.Submits = 0;
+    m_Device.SimulateHung = true;
+    m_Textures.RequestReupload(texture);
+    m_Textures.FlushPendingUploads();
+    EXPECT_EQ(m_Device.Submits, 0u);
+    EXPECT_EQ(Access::Cached(m_Textures, texture), first);
+
+    m_Device.SimulateHung = false;
+    m_Textures.FlushPendingUploads();
+    EXPECT_GT(m_Device.Submits, 0u);
+    const TextureHandle second = Access::Cached(m_Textures, texture);
+    EXPECT_TRUE(second.IsValid());
+    EXPECT_NE(second, first) << "the re-upload was dropped while Hung";
 }
 
 // The refused texture is cached as failed, not published without its pixels, and its bind leaves

@@ -8,6 +8,7 @@
 #include "Engine/Rendering/DDGIEmitterAreas.h"
 #include "Engine/Rendering/DDGIEmitterMaterials.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
 #include "Engine/Rendering/DDGIGlossyAtlasLayout.h"
 #include "Engine/Rendering/IRenderFeature.h"
 #include "Engine/Rendering/SceneAccelerationStructureService.h"
@@ -60,6 +61,10 @@ struct DDGIVolumeDesc
     uint64_t WorldId = 0;  // whose RenderServices::GetWorldLights() feeds NEE
     Mathematics::Vector3 GridMinWS{0.0f, 0.0f, 0.0f};
     Mathematics::Vector3 GridSizeWS{1.0f, 1.0f, 1.0f};
+    // World cell of GridMinWS in probe spacings. Every shader derives probe
+    // storage slots from this integer, so a scroll of N cells moves it by
+    // exactly N (SnapToProbeGrid, ComputeGridMinCell).
+    Mathematics::Vector3Int GridMinCell{};
     // Adaptive (default) = uniform lattice topology plus the per-probe
     // relocation/classification pass. Grid = the bare lattice, no classify
     // pass, probes never relocate or deactivate. See Components::DDGIVolume.
@@ -382,12 +387,9 @@ class DDGIProbeFeature final : public IRenderFeature
     // declared placeholders where aliases are restricted; neither is a reflection.
     bool GlossyLobesActive() const { return m_Volume.EnableGlossy && m_C0Refl.GpuValid; }
 
-    // Per-axis probe counts a grid with world-space size `gridSizeWS` and
-    // `probesLongAxis` probes along its longest axis resolves to (longest
-    // axis gets probesLongAxis, the other two scale by aspect ratio, each
-    // clamped 2..32) — the same derivation EnsureCascadeGpuResources uses to
-    // size the GPU grid. Exposed statically so editor-side gizmos can
-    // preview the exact probe layout without a live feature instance.
+    // Per-axis probe counts of a grid of size `gridSizeWS`: probesLongAxis clamps to 2..32 and goes
+    // to the longest axis; the other axes scale by aspect ratio, each clamped to 2..32.
+    // EnsureCascadeGpuResources sizes the GPU grid with it; static so the editor gizmo can preview it.
     static void ComputeProbeGridLayout(const Mathematics::Vector3& gridSizeWS, int32_t probesLongAxis,
                                        int32_t outCounts[3]);
 
@@ -405,21 +407,29 @@ class DDGIProbeFeature final : public IRenderFeature
     // inverted grid.
     static Mathematics::Vector3 ComputeVolumeHalfExtents(const Mathematics::Matrix4x4& worldMatrix);
 
-    // Centre for a DDGIVolumeFit::FollowCamera volume: `cameraWS` quantised to
-    // whole probe cells of the grid `gridSizeWS`/`probesLongAxis` describes.
-    //
-    // Snapping is what makes a following grid affordable. An unsnapped centre
-    // moves every probe every frame, so no probe's history is ever valid and
-    // the field can never converge; snapped, sub-cell camera motion moves no
-    // probe at all and a cell-crossing moves them by exactly one cell, which
-    // is the step the scroll logic can carry history across.
-    //
-    // Exposed statically for the same reason as the two above: the editor
-    // gizmo must draw the box the feature actually samples, and a followed
-    // volume's box is not the one on the entity's transform.
-    static Mathematics::Vector3 SnapCentreToProbeGrid(const Mathematics::Vector3& cameraWS,
-                                                      const Mathematics::Vector3& gridSizeWS,
-                                                      int32_t probesLongAxis);
+    // Placement of a DDGIVolumeFit::FollowCamera grid, from one snap index per axis.
+    struct ProbeGridSnap
+    {
+        Mathematics::Vector3 CentreWS;    // the snap index times the probe spacing
+        Mathematics::Vector3Int MinCell;  // the snap index less half the probe count
+    };
+
+    // `cameraWS` snapped to whole probe cells, so a probe moves only by whole cells
+    // and keeps its history. The min cell comes from the same integer index: with an
+    // even probe count the min corner is midway between two cells, so never round it.
+    static ProbeGridSnap SnapToProbeGrid(const Mathematics::Vector3& cameraWS, const Mathematics::Vector3& gridSizeWS,
+                                         int32_t probesLongAxis);
+
+    // World cell of an authored min corner: `gridMinWS` in probe spacings,
+    // rounded to the nearest cell in double precision. For a Manual volume and
+    // the fine cascade, whose corners are not on a snap index.
+    static Mathematics::Vector3Int ComputeGridMinCell(const Mathematics::Vector3& gridMinWS,
+                                                      const Mathematics::Vector3& gridSizeWS, int32_t probesLongAxis);
+
+    // World-space size of a DDGIVolumeFit::FollowCamera grid: 2 * range on X and Z,
+    // 2 * range * heightFraction on Y; range >= 0.1 m, heightFraction in 0.05..4.
+    // The system and the editor gizmo share it, so the drawn box is the sampled box.
+    static Mathematics::Vector3 ComputeFollowGridSize(float followRange, float followHeightFraction);
 
   private:
     // Both cascade UBOs share the layout owned by this feature.
@@ -628,7 +638,8 @@ class DDGIProbeFeature final : public IRenderFeature
     // placement. A member function (not an anonymous-namespace free function
     // in the .cpp) because CascadeGrid is private.
     Rendering::BufferHandle UploadCascadeVolumeData(CascadeGrid& grid, const Mathematics::Vector3& gridMinWS,
-                                                     const Mathematics::Vector3& gridSizeWS, float normalBiasScale,
+                                                     const Mathematics::Vector3& gridSizeWS,
+                                                     const Mathematics::Vector3Int& gridMinCell, float normalBiasScale,
                                                      float intensity, bool convergedEnabled,
                                                      bool glossyEnabled, float reflectionIntensity,
                                                      const DDGIGlossyAtlasLayout& glossyLayout,
@@ -726,9 +737,9 @@ class DDGIProbeFeature final : public IRenderFeature
     };
 
     // Emits classify+trace+blend+upload for ONE cascade's grid, budget-
-    // windowed per M4's round-robin policy. `gridMinWS`/`gridSizeWS` are
-    // THIS cascade's placement (C0: the volume's own; C1: a smaller
-    // sub-region — see DeclareProbePasses). Declares whatever passes this
+    // windowed per M4's round-robin policy. `gridMinWS`/`gridSizeWS`/
+    // `gridMinCell` are THIS cascade's placement (C0: the volume's own; C1: a
+    // smaller sub-region — see DeclareProbePasses). Declares whatever passes this
     // cascade's tick needs, or none if `grid` isn't GPU-valid yet.
     // `outProbeBaseThisTick`/`outProbesThisTick` (both nullable) report the
     // round-robin window this tick actually used, so a caller needing to
@@ -738,7 +749,8 @@ class DDGIProbeFeature final : public IRenderFeature
     // already advanced.
     void DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame& frame, CascadeGrid& grid,
                                   const Mathematics::Vector3& gridMinWS, const Mathematics::Vector3& gridSizeWS,
-                                  const SharedTickInputs& shared, const CascadeDebugNames& names,
+                                  const Mathematics::Vector3Int& gridMinCell, const SharedTickInputs& shared,
+                                  const CascadeDebugNames& names,
                                   uint32_t* outProbeBaseThisTick = nullptr,
                                   uint32_t* outProbesThisTick = nullptr);
 

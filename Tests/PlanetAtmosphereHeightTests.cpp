@@ -86,6 +86,16 @@ TEST(PlanetAtmosphereHeight, TheAuthoredModesReadTheirOwnValue)
     EXPECT_FLOAT_EQ(TerrainECS::AtmosphereHeightMeters(meters, &relief), 60.0f);
 }
 
+// A planet of the sky's Earth radius with the default share has Earth's 100 km of air, as the
+// inspector's tooltip states.
+TEST(PlanetAtmosphereHeight, AnEarthSizedPlanetHasEarthsAtmosphereByDefault)
+{
+    const Components::Terrain earth =
+        Planet(Rendering::SkyPlanet::kEarthRadiusMeters, Components::TerrainAtmosphereMode::ShareOfRadius);
+    EXPECT_FLOAT_EQ(TerrainECS::AtmosphereHeightMeters(earth, nullptr),
+                    Rendering::SkyPlanet::kEarthAtmosphereHeightMeters);
+}
+
 // Height in Meters stops at the radius, as Auto and Share of Radius do.
 TEST(PlanetAtmosphereHeight, HeightInMetersIsAtMostTheRadius)
 {

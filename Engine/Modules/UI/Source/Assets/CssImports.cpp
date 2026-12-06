@@ -1,7 +1,7 @@
 #include "CssImportsInternal.h"
 
 #include "UI/StyleUtil.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Logger/Logger.h"
 #include "Types/StringUtils.h"

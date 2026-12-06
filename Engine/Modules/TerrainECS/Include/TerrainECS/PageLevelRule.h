@@ -2,10 +2,13 @@
 
 #include "PageStreaming/PageCache.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
+#include "TerrainECS/TerrainCorner.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
+#include <algorithm>
 #include <span>
 #include <vector>
 
@@ -64,15 +67,22 @@ float32 PageParentBlend(float32 level);
 /// A terrain's height pyramid as the level rule sees it, in world meters.
 struct PageRequestTerrain
 {
-    float32 OriginX = 0.0f;     ///< world position of level-0 sample (0, 0)
-    float32 OriginZ = 0.0f;
-    float32 Level0TexelX = 0.0f; ///< meters between level-0 samples along X
-    float32 Level0TexelZ = 0.0f;
+    TerrainCorner Corner;       ///< world position of level-0 sample (0, 0)
+    /// World meters from level-0 sample 0 to the last along X: the size the GPU multiplies a UV by.
+    float32 LatticeSizeX = 0.0f;
+    float32 LatticeSizeZ = 0.0f;
     uint32 SamplesX = 0;        ///< level-0 samples
     uint32 SamplesZ = 0;
     float32 MinHeight = 0.0f;   ///< world height range of the whole field
     float32 MaxHeight = 0.0f;
     uint32 CacheSlots = 0;      ///< the slots of the field's height cache (the profile's budget)
+
+    /// LatticeSizeX, or 0 on an axis of fewer than two samples, which has no texel and no footprint.
+    float32 LatticeExtentX() const { return SamplesX < 2u ? 0.0f : LatticeSizeX; }
+    float32 LatticeExtentZ() const { return SamplesZ < 2u ? 0.0f : LatticeSizeZ; }
+    /// Meters between level-0 samples along X; 0 on an axis of fewer than two samples.
+    float32 Level0TexelX() const { return LatticeExtentX() / static_cast<float32>(std::max(SamplesX, 2u) - 1u); }
+    float32 Level0TexelZ() const { return LatticeExtentZ() / static_cast<float32>(std::max(SamplesZ, 2u) - 1u); }
 };
 
 /// True when a requester configured with `a` asks for the same pages as one configured with `b`: the
@@ -88,7 +98,8 @@ uint32 FirstPinnedPageLevel(std::span<const PageStreaming::PageStoreLevel> level
 /// One view a terrain's pages are requested for.
 struct PageRequestCamera
 {
-    Mathematics::Vector3 Position;
+    /// The eye in world meters; a planet's requester takes it relative to the planet's center.
+    Mathematics::WorldPosition Position;
     Mathematics::Vector3 Forward;      ///< the view direction, unit length when HasDirection
     float32 HorizontalHalfFov = 0.0f;  ///< radians, half the horizontal field of view
     bool HasDirection = false;         ///< false: the view looks every way (a bake, a probe)
@@ -137,7 +148,7 @@ private:
     // A camera as the wedge test reads it, prepared once per Build.
     struct WedgeView
     {
-        Mathematics::Vector3 Position;
+        Mathematics::WorldPosition Position;
         float32 ForwardX = 0.0f; // the horizontal forward, unit length
         float32 ForwardZ = 0.0f;
         float32 CosReach = -1.0f; // the cosine of the half field plus kPageWedgeMarginRadians
@@ -151,9 +162,11 @@ private:
     };
 
     static Footprint FootprintOf(const PageRequestTerrain& terrain, const PageStreaming::PageAddress& address);
+    // The rectangle of `box` relative to `camera`, in meters.
+    static Footprint FootprintFrom(const Footprint& box, const Mathematics::WorldPosition& camera);
     // Distance from `camera` to the box of a page's footprint: its rectangle and the field's height range.
     static float32 DistanceToFootprint(const PageRequestTerrain& terrain, const Footprint& box,
-                                       const Mathematics::Vector3& camera);
+                                       const Mathematics::WorldPosition& camera);
     // True when `box` meets the wedge of `view` (PageRequestArea::Wedge).
     static bool InWedge(const Footprint& box, const WedgeView& view);
     void PrepareViews(std::span<const PageRequestCamera> cameras);

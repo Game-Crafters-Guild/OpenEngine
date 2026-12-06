@@ -17,6 +17,7 @@
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <functional>
 #include <format>
 #include <memory>
 #include <span>
@@ -107,6 +108,17 @@ void RevertOverrides(const OverrideMenuTarget& target, const std::vector<Scene::
                                    "Revert " + DescribeTarget(target));
 }
 
+// Announces the revert of `entity`'s fields while the edit is the step being recorded.
+void AnnounceRevert(ECS::World& world, ECS::EntityHandle entity, std::span<const Scene::PrefabOverrideTarget> targets,
+                    EditorChangeNotifications* notifications)
+{
+    // The description from before the revert would give the reverted fields their records back.
+    PrefabInstanceDescriptions::Get().Forget(world, entity);
+    if (notifications)
+        notifications->NotifyComponentChanged({&world, entity, ComponentTypeOfTargets(targets, entity),
+                                               EditorChangeNotifications::ChangeKind::Commit});
+}
+
 } // namespace
 
 std::vector<OverrideMenuEntry> QueryPrefabOverrideMenu(const OverrideMenuTarget& target)
@@ -144,23 +156,32 @@ void ApplyPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pre
                                    UndoRedoService* undo, EditorChangeNotifications* notifications,
                                    const std::string& undoName)
 {
+    if (undo)
+        undo->CommitPendingEdit();
     if (targets.empty())
         return;
     std::string error;
-    // An applied field keeps no record; the undo gives back the records the fields held.
-    const std::vector<Scene::PrefabOverrideTarget> dropped = Scene::ForgetPrefabOverrides(world, targets);
+    // An applied field keeps no record; the undo gives back the records the fields held, and the records of the other
+    // fields of a whole form that the apply wrote.
+    std::vector<Scene::PrefabOverrideTarget> dropped = Scene::ForgetPrefabOverrides(world, targets);
+    std::vector<Scene::PrefabOverrideTarget> forgotten;
     std::unique_ptr<ApplyPrefabOverrideCommand> command =
-        ApplyPrefabOverrideCommand::Create(world, notifications, targets, undoName, error);
+        ApplyPrefabOverrideCommand::Create(world, notifications, targets, undoName, forgotten, error);
+    dropped.insert(dropped.end(), forgotten.begin(), forgotten.end());
     if (!command)
         Scene::RecordPrefabOverrides(world, dropped);
     else if (undo)
     {
         undo->BeginCompound(undoName);
-        undo->CommitAlreadyApplied(std::move(command));
+        undo->CommitAlreadyApplied(std::move(command), Editor::WorldStructureNotifier(notifications, &world));
         if (!dropped.empty())
             undo->CommitAlreadyApplied(
                 std::make_unique<PrefabOverrideRecordsCommand>(world, notifications, kNoTargets, dropped, undoName));
         undo->EndCompound();
+    }
+    else
+    {
+        NotifyWorldStructure(notifications, &world);
     }
     if (!error.empty())
         ShowSceneViewNotice(std::move(error));
@@ -170,6 +191,8 @@ void RevertPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pr
                                     UndoRedoService* undo, EditorChangeNotifications* notifications,
                                     const std::string& undoName)
 {
+    if (undo)
+        undo->CommitPendingEdit();
     if (targets.empty())
         return;
     std::string error;
@@ -181,6 +204,7 @@ void RevertPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pr
     if (undo)
         undo->BeginCompound(undoName);
     std::vector<Scene::PrefabOverrideTarget> reverted;
+    std::vector<ECS::EntityHandle> unchanged;
     for (const ECS::EntityHandle entity : entities)
     {
         if (!world.IsValid(entity))
@@ -191,26 +215,38 @@ void RevertPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pr
             {
                 if (target.Entity != entity)
                     continue;
-                if (!Scene::RevertPrefabOverride(world, entity, target.Override, error))
+                // The records of the other fields of a whole form that the revert drops join the step too.
+                if (!Scene::RevertPrefabOverride(world, entity, target.Override, reverted, error))
                     return false;
                 reverted.push_back(target);
             }
             return true;
         };
-        CommitEntityComponentsEdit(world, entity, undo, notifications, undoName, revert);
-        // The description from before the revert would give the reverted fields their records back.
-        PrefabInstanceDescriptions::Get().Forget(world, entity);
-        if (notifications)
-            notifications->NotifyComponentChanged({&world, entity, ComponentTypeOfTargets(targets, entity),
-                                                   EditorChangeNotifications::ChangeKind::Commit});
+        bool announced = false;
+        const bool applied = CommitEntityComponentsEdit(world, entity, undo, notifications, undoName, revert,
+                                   [&world, entity, &targets, notifications, &announced]()
+                                   {
+                                       AnnounceRevert(world, entity, targets, notifications);
+                                       announced = true;
+                                   });
+        if (applied && !announced)
+            unchanged.push_back(entity);
     }
-    if (undo)
+    // An entity whose fields already held the prefab's values loses only its records: it is announced
+    // with the records command.
+    const auto announceUnchanged = [&world, &unchanged, &targets, notifications]()
     {
-        if (!reverted.empty())
-            undo->CommitAlreadyApplied(
-                std::make_unique<PrefabOverrideRecordsCommand>(world, notifications, kNoTargets, reverted, undoName));
+        for (const ECS::EntityHandle entity : unchanged)
+            AnnounceRevert(world, entity, targets, notifications);
+    };
+    if (undo && !reverted.empty())
+        undo->CommitAlreadyApplied(
+            std::make_unique<PrefabOverrideRecordsCommand>(world, notifications, kNoTargets, reverted, undoName),
+            announceUnchanged);
+    else
+        announceUnchanged();
+    if (undo)
         undo->EndCompound();
-    }
     if (!error.empty())
         ShowSceneViewNotice(std::move(error));
 }

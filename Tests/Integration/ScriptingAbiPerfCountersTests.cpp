@@ -14,7 +14,6 @@ static std::vector<uint8_t> ReadAll3(const std::filesystem::path& p) {
 
 static int GetTotalUnloads()
 {
-#ifndef NDEBUG
     uint64_t lastCompileMs = 0, lastSwapMs = 0; int32_t totalCompiles = 0, totalSwaps = 0, totalUnloads = 0;
     GE_Result mr = GE_GetHotReloadMetricsEx(&lastCompileMs, &lastSwapMs, &totalCompiles, &totalSwaps, &totalUnloads);
     if (mr == GE_Result_Ok) return totalUnloads;
@@ -23,18 +22,12 @@ static int GetTotalUnloads()
     GE_Result mr2 = GE_GetHotReloadMetrics(&lastCompileMs, &lastSwapMs, &totalCompiles, &totalSwaps);
     if (mr2 == GE_Result_Ok) return totalUnloads; // 0
     return -1;
-#else
-    return -1;
-#endif
 }
 
 TEST(ScriptingAbi_Perf, PerfCounters_AreNonZero_WhenDelegatesEnabled)
 {
-// Gated on _DEBUG (not NDEBUG): this test calls CoreCLRHost::DebugNoopAfterAccept(), declared under
-// #ifdef _DEBUG in CoreCLRHost.h. _DEBUG and NDEBUG are NOT complements — in the DebugFast config
-// both are undefined, so an #ifndef NDEBUG guard would compile this body while the _DEBUG-only method
-// is absent (a build break). Match the method's guard exactly. (The sibling unload-counter test below
-// only uses the !NDEBUG-available GE_* C ABI, so it stays #ifndef NDEBUG.)
+// The body compiles only with _DEBUG, the guard of CoreCLRHost::DebugNoopAfterAccept. DebugFast
+// defines neither _DEBUG nor NDEBUG, so a guard on NDEBUG compiles a call to a missing method.
 #ifdef _DEBUG
 
     // Load test assembly and exercise both QueryExport and InvokeByToken
@@ -81,7 +74,6 @@ TEST(ScriptingAbi_Perf, PerfCounters_AreNonZero_WhenDelegatesEnabled)
 
 TEST(ScriptingAbi_Perf, UnloadCounter_Increments_OnUnload)
 {
-#ifndef NDEBUG
     // Reset metrics to get a clean baseline
     (void)GE_ResetHotReloadMetrics();
 
@@ -98,11 +90,6 @@ TEST(ScriptingAbi_Perf, UnloadCounter_Increments_OnUnload)
     ASSERT_EQ(GE_ScriptsDomainUnload(dom), GE_Result_Ok);
     int after = GetTotalUnloads();
 
-    if (after < 0) {
-        GTEST_SKIP() << "HotReload metrics unavailable in this configuration; skipping.";
-    }
+    ASSERT_GE(after, 0) << "HotReload metrics did not answer: GE_GetHotReloadMetricsEx and GE_GetHotReloadMetrics both failed";
     EXPECT_GE(after, before + 1);
-#else
-    GTEST_SKIP() << "Unload counter test is Debug-only";
-#endif
 }

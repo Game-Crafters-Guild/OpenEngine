@@ -35,7 +35,7 @@ int RunShellCommand(const std::string& command, const std::function<void(const s
                     const std::function<bool()>& shouldStop)
 {
     CancellableShellProcess process;
-    return process.Run(command + " 2>&1", shouldStop, onLine).exitCode;
+    return process.Run(command + " 2>&1", {}, shouldStop, onLine).exitCode;
 }
 } // namespace
 

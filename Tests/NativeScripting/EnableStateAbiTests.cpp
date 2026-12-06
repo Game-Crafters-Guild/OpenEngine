@@ -40,15 +40,15 @@ GE_Handle HandleOf(World* world)
     return static_cast<GE_Handle>(reinterpret_cast<uintptr_t>(world));
 }
 
-const GE_ECS_Interface_v2* Interface()
+const GE_ECS_Interface_v4* Interface()
 {
     const void* table = nullptr;
     uint32_t sizeBytes = 0;
     if (GE_ECS_GetInterface(GE_ECS_ABI_VERSION_CURRENT, &table, &sizeBytes) != GE_Result_Ok)
         return nullptr;
-    if (sizeBytes < sizeof(GE_ECS_Interface_v2))
+    if (sizeBytes < sizeof(GE_ECS_Interface_v4))
         return nullptr;
-    return static_cast<const GE_ECS_Interface_v2*>(table);
+    return static_cast<const GE_ECS_Interface_v4*>(table);
 }
 
 std::size_t CountMatching(World& world, GameEngine::ECS::ComponentTypeId required)
@@ -86,7 +86,7 @@ void SwitchEntity(World& world, GE_ECS_Entity entity, bool on)
 
 TEST(EnableStateAbi, TheInterfaceResolvesTheSameTagAsTheTypedApi)
 {
-    const GE_ECS_Interface_v2* iface = Interface();
+    const GE_ECS_Interface_v4* iface = Interface();
     ASSERT_NE(iface, nullptr);
     ASSERT_NE(iface->GetComponentDisabledTypeId, nullptr);
     ASSERT_NE(iface->SetEntityEnabled, nullptr);
@@ -145,7 +145,7 @@ TEST(EnableStateAbi, AQueuedTagSwitchesABlobComponentOutOfQueriesAndBack)
     ASSERT_EQ(GE_ECSABI_SetComponentBytes(handle, entity, probeId, reinterpret_cast<const uint8_t*>(&value),
                                           sizeof(value)),
               GE_Result_Ok);
-    const GameEngine::ECS::EntityHandle entityHandle(static_cast<uint32_t>(entity));
+    const GameEngine::ECS::EntityHandle entityHandle = GameEngine::ECS::EntityHandle::FromBits(entity);
     ASSERT_EQ(CountMatching(world, probeId), 1u);
 
     QueueTag(world, entity, tag, true);
@@ -182,7 +182,7 @@ TEST(EnableStateAbi, AnEntitySwitchedBackOnAfterAnEarlyPassReturnsToQueries)
     ASSERT_EQ(GE_ECSABI_SetComponentBytes(handle, entity, probeId, reinterpret_cast<const uint8_t*>(&value),
                                           sizeof(value)),
               GE_Result_Ok);
-    const GameEngine::ECS::EntityHandle entityHandle(static_cast<uint32_t>(entity));
+    const GameEngine::ECS::EntityHandle entityHandle = GameEngine::ECS::EntityHandle::FromBits(entity);
     GameEngine::ECS::DisabledInHierarchySystem earlyPass;
 
     SwitchEntity(world, entity, false);

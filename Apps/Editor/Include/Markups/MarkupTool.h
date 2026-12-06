@@ -1,8 +1,10 @@
 #pragma once
 
 #include "InspectorRegistry.h"
+#include "Markups/MarkupRegion/MarkupRegionPort.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "SceneView/SceneViewGizmos.h"
 #include "SceneView/SceneViewTools.h"
 #include "UI/Interaction/ContextMenuManipulator.h"
@@ -23,7 +25,7 @@ class World;
 }
 namespace Mathematics
 {
-struct Ray3D;
+struct WorldRay;
 }
 } // namespace GameEngine
 
@@ -46,23 +48,23 @@ void SetMarkupToolShape(MarkupToolShape shape);
 // The tool strip entry's right-click menu: the three shapes, the chosen one checked.
 std::vector<ContextMenuManipulator::Item> BuildMarkupToolMenuItems(const OpenColorPickerWindowFn& openColorPicker);
 
-// The mark-up the tool places on `ground` (a box or a sphere as `shape`; status Requested, by the
-// user, one undo step), through markup_create's path: its result, or a refusal while the editor
-// plays.
+// The mark-up the tool places on `ground` (a box or a sphere as `shape`; titled "Mark-up <n>" by
+// FreeMarkupTitle, status Requested, by the user, one undo step), through markup_create's path:
+// its result, or a refusal while the editor plays.
 nlohmann::json PlaceMarkup(MarkupEditorBridge& bridge, ECS::World& world, UndoRedoService* undo,
-                           EditorChangeNotifications* notifications, const Mathematics::Vector3& ground,
+                           EditorChangeNotifications* notifications, const Mathematics::WorldPosition& ground,
                            MarkupToolShape shape = MarkupToolShape::Box);
-// The region the tool draws over `knots` (world x, z, in order around the area; titled "Region <n>"
+// The region the tool draws over `outline` (knots in order around the area; titled "Region <n>"
 // by FreeMarkupTitle, status Requested, by the user, one undo step), through markup_create's path:
 // its result, or a refusal.
 nlohmann::json PlaceRegion(MarkupEditorBridge& bridge, ECS::World& world, UndoRedoService* undo,
-                           EditorChangeNotifications* notifications, std::span<const Mathematics::Vector2> knots);
+                           EditorChangeNotifications* notifications, const RegionOutline& outline);
 
-// Where a Region-shape press, drag or click on `ray` lands: the terrain under the pointer (the
-// terrain only: a region's knots are ground, so a road, a house or a mesh whose picking is still
-// being prepared neither takes the click nor drops it), else the ground plane y = 0; nullopt for
-// a ray that meets neither (the sky).
-std::optional<Mathematics::Vector3> ResolveMarkupRegionGround(const Mathematics::Ray3D& ray, ECS::World& world);
+// Where a Region-shape press, drag or click on `ray` lands, as an offset from `frame`: the terrain under
+// the pointer (only the terrain: a region's knots are ground, so a mesh neither takes nor drops the click),
+// else the ground plane y = 0; nullopt for a ray that meets neither (the sky).
+std::optional<Mathematics::Vector3> ResolveMarkupRegionGround(const Mathematics::WorldRay& ray,
+                                                              const Mathematics::WorldPosition& frame, ECS::World& world);
 
 // A lasso stroke (the pointer's ground samples, at least 1 m apart: CaptureSplineStroke) as a
 // region's knots: the loop closed from its last sample back to its first, simplified by
@@ -83,25 +85,29 @@ public:
 
     const char* GetName() const override { return "Mark-up"; }
     void OnPointerEvent(const SceneTools::ScenePointerEvent& event) override;
-    void OnKeyEvent(const SceneTools::SceneKeyEvent& event) override;
+    bool OnKeyEvent(const SceneTools::SceneKeyEvent& event) override;
     void OnDeactivated() override { CancelRegion(); }
     void GatherGizmos(SceneTools::GizmoCollector& collector) override;
     // The outline being drawn: the lasso's samples, or the clicked knots and the pointer.
     void Render(SceneTools::GizmoRenderContext& context) override;
 
 private:
-    void PlaceAt(const Mathematics::Vector3& ground);
+    void PlaceAt(const Mathematics::WorldPosition& ground);
+    // Makes `anchor` the tool's frame; the held samples, knots and pointer move into it by whole sectors.
+    void AdoptFrame(const Mathematics::WorldPosition& anchor);
     // Region mode's pointer: a press starts a stroke, a drag paints it, a release ends it (a
     // lasso) or places a knot (a click).
     void DrawRegion(const SceneTools::ScenePointerEvent& event, const Mathematics::Vector3& ground);
     // Whether `point` is within a click of the first knot on screen.
     bool NearFirstKnot(const SceneTools::ScenePointerEvent& event, const Mathematics::Vector3& point) const;
-    // Makes the region over `knots`; a crossing outline is refused with a notice.
+    // Makes the region over `knots` (offsets from the frame); a crossing outline is refused with a notice.
     void FinishRegion(const std::vector<Mathematics::Vector2>& knots);
     void CancelRegion();
 
     SceneViewController& m_Owner;
     MarkupEditorBridge& m_Bridge;
+    // The frame of every 32-bit point the tool holds: the anchor of the latest pointer event.
+    Mathematics::WorldPosition m_Frame{};
     std::vector<Mathematics::Vector3> m_Stroke; // the lasso's samples while the button is down
     std::vector<Mathematics::Vector3> m_Knots;  // knots placed by clicks
     Mathematics::Vector3 m_Pointer{};           // the pointer on the ground, for the preview

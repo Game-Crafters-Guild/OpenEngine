@@ -9,20 +9,23 @@ namespace GameEngine::Components
 {
 
 // An entity that walks a NavigationSurface. Navigation::SetDestination orders it; NavigationMovementSystem
-// moves its Transform, so a physics body on it must be kinematic.
+// moves its Transform and turns it about +Y, so a physics body on it must be kinematic.
 struct NavigationAgent
 {
     // The entity whose NavigationSurface the agent walks. Empty: the only surface in the scene.
     // @ge-tooltip The entity whose Navigation Surface the agent walks. Empty: the only surface in the scene.
     ECS::EntityHandle Surface{};
 
-    // Configuration (set once, read by many systems)
+    // Configuration: a write reaches the agent within two steps, also mid-walk; SmoothPaths waits for the next path solve
     // @ge-tooltip Meters per second at full speed.
     // @ge-range 0
     float32 Speed = 3.5f;
-    // @ge-tooltip Meters per second squared: how fast the agent reaches its speed and turns.
+    // @ge-tooltip Meters per second squared: how fast the agent reaches its speed and changes its direction.
     // @ge-range 0
     float32 Acceleration = 8.0f;
+    // @ge-tooltip Degrees per second. How fast the agent turns about up to face the way it moves. 0: navigation does not turn it.
+    // @ge-range 0
+    float32 TurnSpeed = 360.0f;
     // @ge-tooltip Meters. The agent counts a corner of its path as reached this close to it.
     // @ge-range 0
     float32 StoppingDistance = 0.1f;

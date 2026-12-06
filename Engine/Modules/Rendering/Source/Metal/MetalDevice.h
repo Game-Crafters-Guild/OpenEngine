@@ -2,6 +2,7 @@
 
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/CommandList.h"
+#include "GenerationalVector/GenerationalVector.hpp"
 #include "Types/Types.h"
 
 #include "MetalArgumentBufferLayout.h"
@@ -13,20 +14,19 @@
 #include "Types/FlatMap.h"
 #include "Types/InlineVector.h"
 
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include <Metal/Metal.hpp>
 #include <QuartzCore/QuartzCore.hpp>
 
 #include <dispatch/dispatch.h>
-
-#include <array>
-#include <memory>
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
-#include <optional>
-#include <string>
-#include <unordered_map>
-#include <vector>
 
 namespace GameEngine
 {
@@ -47,9 +47,23 @@ struct MetalBuffer
     std::string debugName;
 };
 
+// A view of one sub-resource range of a texture, made for a render pass attachment.
+struct MetalAttachmentView
+{
+    MTL::Texture* view = nullptr; // owned (+1)
+    MTL::PixelFormat format = MTL::PixelFormatInvalid;
+    MTL::TextureType type = MTL::TextureType2D;
+    NS::UInteger baseMip = 0;
+    NS::UInteger levelCount = 0;
+    NS::UInteger baseLayer = 0;
+    NS::UInteger layerCount = 0;
+};
+
 struct MetalTexture
 {
     MTL::Texture* texture = nullptr; // owned (+1) unless swapchain slot
+    // Attachment views of this texture, released with it. A swapchain slot keeps none.
+    std::vector<MetalAttachmentView> attachmentViews;
     TextureFormat format = TextureFormat::Unknown;
     uint32_t width = 1;
     uint32_t height = 1;
@@ -90,6 +104,34 @@ struct MetalCompactResident
     bool Writable = false;
 };
 
+// What a pass that binds a descriptor set must do for one resident of the set.
+enum class MetalResidentFlags : uint8_t
+{
+    None = 0,
+    // The binding is writable, so the pass declares the resource with Write usage.
+    Writable = 1 << 0,
+    // A storage binding of a buffer created with BufferUsage::Indirect (draw records or counts), read-only or not.
+    IndirectArguments = 1 << 1,
+    // A storage binding of a buffer created with BufferUsage::ShaderDeviceAddress, read-only or not.
+    DeviceAddressStorage = 1 << 2,
+};
+
+inline constexpr MetalResidentFlags operator|(MetalResidentFlags a, MetalResidentFlags b)
+{
+    return static_cast<MetalResidentFlags>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+inline constexpr MetalResidentFlags& operator|=(MetalResidentFlags& a, MetalResidentFlags b)
+{
+    a = a | b;
+    return a;
+}
+
+inline constexpr bool HasFlag(MetalResidentFlags flags, MetalResidentFlags test)
+{
+    return (static_cast<uint8_t>(flags) & static_cast<uint8_t>(test)) == static_cast<uint8_t>(test);
+}
+
 // One descriptor set = one Metal 3 argument table (Tier2, raw 8-byte slots)
 // plus the residency list the command list passes to useResource.
 //
@@ -112,10 +154,7 @@ struct MetalDescriptorSet
     // Indexed by slot id; nullptr where nothing is bound (or for samplers,
     // which need no residency).
     InlineVector<MTL::Resource*, 8> residentResources;
-    InlineVector<uint8_t, 8> residentWritable; // parallel: needs Write usage
-    // Parallel: a storage binding of a buffer created with BufferUsage::Indirect
-    // (draw records or counts), read-only or not.
-    InlineVector<uint8_t, 8> residentIndirectArguments;
+    InlineVector<MetalResidentFlags, 8> residentFlags; // parallel to residentResources
     // Compacted residents rebuilt lazily after updates so binding a sparse
     // bindless array doesn't walk thousands of empty slots.
     InlineVector<MetalCompactResident, 8> compactResidents;
@@ -123,26 +162,48 @@ struct MetalDescriptorSet
     // pass that binds the set may rewrite draw records or counts. A read-only binding counts too, so a
     // layout that marks a written binding read-only does not make a later pass draw from stale counts.
     bool writesIndirectArguments = false;
+    // Rebuilt with compactResidents: a storage binding holds a device-address buffer, so a compute pass that binds the
+    // set may write memory that a later pass reads through its address. A read-only binding counts too, as above.
+    bool bindsDeviceAddressStorage = false;
     // Read-only residents that occupy no argument slot of their own: the BLAS
     // objects a bound TLAS instances. Metal makes neither the TLAS's children
     // nor anything else reachable-but-unbound resident implicitly.
     std::vector<MTL::Resource*> extraResidentReads;
+    // A stamp from the device's residents clock, taken at create and at each change of the residents.
+    // No two sets and no two states of one set share a stamp, so an encoder that walked this stamp skips the walk.
+    uint64_t residentsVersion = 0;
     bool residentsDirty = true;
     bool transient = false;
     std::string debugName;
+
+    // Sets the resource at a slot and what a pass that binds the set must do for it. A slot past the residents is ignored.
+    void SetResident(uint32_t slot, MTL::Resource* resource, MetalResidentFlags flags)
+    {
+        if (slot < residentResources.Size())
+        {
+            residentResources[slot] = resource;
+            residentFlags[slot] = flags;
+        }
+    }
 
     void RebuildCompactResidents()
     {
         compactResidents.Clear();
         writesIndirectArguments = false;
+        bindsDeviceAddressStorage = false;
         for (size_t slot = 0; slot < residentResources.Size(); ++slot)
         {
             if (residentResources[slot] != nullptr)
             {
-                compactResidents.PushBack({residentResources[slot], residentWritable[slot] != 0});
-                if (residentIndirectArguments[slot] != 0)
+                const MetalResidentFlags flags = residentFlags[slot];
+                compactResidents.PushBack({residentResources[slot], HasFlag(flags, MetalResidentFlags::Writable)});
+                if (HasFlag(flags, MetalResidentFlags::IndirectArguments))
                 {
                     writesIndirectArguments = true;
+                }
+                if (HasFlag(flags, MetalResidentFlags::DeviceAddressStorage))
+                {
+                    bindsDeviceAddressStorage = true;
                 }
             }
         }
@@ -159,14 +220,12 @@ struct MetalDescriptorSet
     {
         MetalDescriptorSet released;
         released.residentResources = std::move(residentResources);
-        released.residentWritable = std::move(residentWritable);
-        released.residentIndirectArguments = std::move(residentIndirectArguments);
+        released.residentFlags = std::move(residentFlags);
         released.compactResidents = std::move(compactResidents);
         released.extraResidentReads = std::move(extraResidentReads);
         released.debugName = std::move(debugName);
         released.residentResources.Clear();
-        released.residentWritable.Clear();
-        released.residentIndirectArguments.Clear();
+        released.residentFlags.Clear();
         released.compactResidents.Clear();
         released.extraResidentReads.clear();
         released.debugName.clear();
@@ -218,6 +277,9 @@ struct MetalPipeline
     // Debug builds only: the storage bindings that a stage can write. A set bound with this pipeline must
     // declare each one writable, because Metal does not track hazards for a write through a Read declaration.
     std::vector<MetalWrittenBinding> writtenStorage;
+    // Compute: the shader can read or write memory through a device address. True for a module that is not
+    // SPIR-V, because the backend cannot scan it.
+    bool usesDeviceAddresses = false;
 
     uint32_t pushConstantSize = 0;
     uint32_t pushConstantStagesMask = 0;
@@ -246,6 +308,11 @@ class MetalDevice : public IDevice
     void Shutdown() override;
     const RenderingDeviceCapabilities& GetCapabilities() const override { return m_Capabilities; }
     GraphicsAPI GetAPI() const override { return GraphicsAPI::Metal; }
+    uint64_t GetIdleDrainCount() const override { return m_IdleDrainCount; }
+    uint64_t GetSkippedIndirectDrawCount() const override
+    {
+        return m_SkippedIndirectDraws.load(std::memory_order_relaxed);
+    }
     std::string GetHardwareDescription() const override;
 
     // Shader stages taken from the shipped libraries, and stages compiled from MSL here, since start.
@@ -292,6 +359,7 @@ class MetalDevice : public IDevice
     size_t DebugGetTextureBytes() const override;
     size_t DebugGetBufferBytes() const override;
     void DebugEnumerateResources(const std::function<void(const DebugResourceInfo&)>& fn) const override;
+    bool DebugDescribeTexture(TextureHandle texture, DebugResourceInfo& out) const override;
     bool GetLastFrameSyncTimings(FrameSyncTimings& out) const override;
 
     // Registry-backed liveness (the base defaults only check handle.IsValid(),
@@ -322,6 +390,7 @@ class MetalDevice : public IDevice
                      const std::vector<std::pair<SemaphoreHandle, uint64_t>>& signalSemaphores) override;
     GpuSyncToken SubmitTextureUploads(const TextureUploadRequest* requests, uint32_t count) override;
     bool IsPreviousFrameGraphicsComplete() const override;
+    GpuSyncToken LastGraphicsSubmissionToken() const override;
 
     // Command lists & submission
     std::unique_ptr<CommandList> CreateCommandList(QueueType queue) override;
@@ -356,8 +425,7 @@ class MetalDevice : public IDevice
     TextureFormat GetSwapchainTextureFormat() const override;
     bool SwapchainSupportsReadback() const override { return true; }
 
-    // Managers (none yet for Metal)
-    ResourceManager* GetResourceManager() override { return nullptr; }
+    // GPU timestamp queries.
     IQueryPool* GetQueryPool() override;
 
     // Descriptor sets (milestone 3)
@@ -375,6 +443,8 @@ class MetalDevice : public IDevice
 
     // Internal accessors for the command list / swapchain
     MTL::Device* GetMTLDevice() const { return m_Device; }
+    // Test only: the next graphics submit that takes a timeline value does not signal it on the GPU.
+    void SkipNextGraphicsTimelineSignalForTesting() { m_GraphicsSubmitQueue.SkipNextTimelineSignalForTesting(); }
     MTL::CommandQueue* GetQueue(QueueType queue) const;
     MetalBuffer* GetMetalBuffer(BufferHandle handle);
     MetalTexture* GetMetalTexture(TextureHandle handle);
@@ -382,6 +452,16 @@ class MetalDevice : public IDevice
     MetalPipeline* GetMetalPipeline(PipelineHandle handle);
     const MetalPipeline* GetMetalPipeline(PipelineHandle handle) const;
     MetalDescriptorSet* GetMetalDescriptorSet(DescriptorSetHandle handle);
+    // The set and its residents stamp, read under the one lock of the lookup. The writers of the stamp hold the same lock.
+    MetalDescriptorSet* GetMetalDescriptorSetAndResidentsVersion(DescriptorSetHandle handle, uint64_t& residentsVersion);
+    // Lookups through the seven accessors above since creation. Each one takes m_ResourceMutex.
+    uint64_t DebugGetResourceLookupCount() const;
+    // The view of a sub-resource range for a render pass attachment. A texture keeps its views until
+    // DestroyTexture. A swapchain slot's texture changes at each acquire, so its view lives for one frame.
+    MTL::Texture* GetOrCreateAttachmentView(TextureHandle handle, MTL::PixelFormat format, MTL::TextureType type,
+                                            NS::Range levels, NS::Range layers);
+    // Views that GetOrCreateAttachmentView made since creation.
+    uint64_t DebugGetAttachmentViewCreateCount() const;
 
     // Lazily-built internal compute pipeline implementing the u32 FillBuffer
     // contract (Metal blit fills are byte-granular).
@@ -432,6 +512,9 @@ class MetalDevice : public IDevice
     // Shared with every command list and in-flight command buffer that holds
     // its arenas; nullptr before Initialize and after Shutdown.
     std::shared_ptr<MetalIndirectCountResources> GetIndirectCountResources() const { return m_IndirectCountResources; }
+    // Indirect-count draws a command list skipped in whole or in part, and the
+    // record slots that run nothing. Thread-safe; the frame end reports them.
+    void AddSkippedIndirectDraws(uint64_t draws, uint64_t recordSlots);
 
     // Queue an owned Metal object for release once the current frame slot's
     // GPU work has provably completed (kFramesInFlight frames later).
@@ -443,6 +526,8 @@ class MetalDevice : public IDevice
     // GPU-bound loop busy; each more adds one frame of input lag. Slots stay kFramesInFlight deep.
     static constexpr uint32_t kFramesQueuedOnGpu = 1;
 
+    static bool DescribeCountedTexture(TextureHandle handle, const MetalTexture& texture, DebugResourceInfo& out);
+
     // Null `resource` out of every live descriptor set's residency before its
     // deferred release. Descriptor sets hold residency as raw MTL::Resource*
     // (not retained); a long-lived set (the persistent bindless texture set, a
@@ -452,6 +537,9 @@ class MetalDevice : public IDevice
     // (never per-draw) and the set count is small, so this is cheaper than the
     // per-update bookkeeping a reverse resource->sets index would cost.
     void ScrubResidency(MTL::Resource* resource);
+    // Every change of a set's residents calls this: it marks the compact list stale and gives the set a new stamp.
+    // The caller holds m_ResourceMutex.
+    void MarkResidentsChangedLocked(MetalDescriptorSet& set);
 
     // The argument-buffer layout of `desc`. It is computed on the first call for a desc and kept
     // for the life of the device, so a set made from the same desc again allocates nothing for it.
@@ -460,6 +548,8 @@ class MetalDevice : public IDevice
 
     // Ends the frame: recycles the next slot, then moves the frame index to it.
     void SignalFrameCompletion();
+    // One Warning when indirect-count draws were skipped since the last report.
+    void ReportSkippedIndirectDraws();
     // Waits for the frame pacing and for every command buffer stamped with `slot`, then releases
     // the slot's deferred objects and transient sets. The main thread calls it at a frame's end.
     void RecycleFrameSlot(uint32_t slot);
@@ -513,11 +603,9 @@ class MetalDevice : public IDevice
     // activated (empty for an SDR launch and once applied).
     std::optional<MetalHdrOutputRequest> m_StartupHdrRequest;
     std::array<std::atomic<uint32_t>, kFramesInFlight> m_SlotInFlightCbs{};
-    // Tracked command buffers on m_GraphicsQueue that are enqueued and not yet
-    // completed, whatever their frame slot. Counted before a buffer can reach
-    // the GPU and uncounted by its completion handler, so zero means every
-    // tracked graphics buffer has completed. The untracked ones (the submit
-    // worker's signal-only buffer, WaitForIdle's marker) write no resource.
+    // Tracked buffers on m_GraphicsQueue of any frame slot, counted from their enqueue to their completion
+    // handler: zero means every tracked graphics buffer is complete. The untracked ones (the submit queue's
+    // signal buffer, the marker of WaitForIdle) write no resource.
     std::atomic<uint32_t> m_GraphicsCbsInFlight{0};
     std::mutex m_SlotCbMutex;
     std::condition_variable m_SlotCbCv;
@@ -559,13 +647,16 @@ class MetalDevice : public IDevice
     GenerationalVector<MetalSampler> m_Samplers;
     GenerationalVector<MetalPipeline> m_Pipelines;
     GenerationalVector<MetalSemaphore> m_Semaphores;
-    GenerationalVector<MetalDescriptorSet> m_DescriptorSets;
+    // 32-bit generation so transient descriptor sets reuse slots across long sessions.
+    ::GenerationalVector::GenerationalVector<MetalDescriptorSet> m_DescriptorSets;
     // Keyed by HashDescriptorSetLayoutDesc and never erased. Sets point at the layouts, so each
     // one has its own allocation and stays where it is when the map grows.
     FlatMap<uint64_t, std::unique_ptr<const MetalArgumentBufferLayout>> m_ArgumentBufferLayouts;
     // The storage of destroyed sets, keyed by slot count. CreateDescriptorSet takes it back, so the
     // transient sets of a warm frame allocate no residents and no name.
     FlatMap<uint32_t, std::vector<MetalDescriptorSet>> m_ReleasedDescriptorSets;
+    // The last stamp given to a set's residents. Written with m_ResourceMutex held.
+    uint64_t m_ResidentsVersionClock = 0;
 
     // Transient descriptor sets are recycled by the backend when their frame
     // slot's GPU work completes (the engine never destroys them explicitly),
@@ -576,12 +667,27 @@ class MetalDevice : public IDevice
     // Texture upload tracking: one internal timeline, monotonically bumped
     // per SubmitTextureUploads batch.
     SemaphoreHandle m_UploadSemaphore{};
+    // The graphics timeline: m_GraphicsSubmitQueue gives each submit the next value, and the GPU
+    // signals it when that submit and every earlier one on the graphics queue have completed.
+    SemaphoreHandle m_GraphicsTimeline{};
     uint64_t m_UploadCounter = 0;
+
+    // WaitForIdle calls since creation, for tests that pin a path at zero added drains.
+    uint64_t m_IdleDrainCount = 0;
+    // Written and read with m_ResourceMutex held.
+    mutable uint64_t m_ResourceLookupCount = 0;
+    uint64_t m_AttachmentViewCreateCount = 0;
+    // Added by command lists when they detach, on any thread that submits.
+    std::atomic<uint64_t> m_SkippedIndirectDraws{0};
+    std::atomic<uint64_t> m_SkippedIndirectRecordSlots{0};
+    // Main thread only: the totals the last frame report named.
+    uint64_t m_ReportedSkippedIndirectDraws = 0;
+    uint64_t m_ReportedSkippedIndirectRecordSlots = 0;
 
     MTL::ComputePipelineState* m_FillBufferPipeline = nullptr; // owned (+1)
     MTL::Library* m_MipBlitLibrary = nullptr;                  // owned (+1)
     MTL::SamplerState* m_MipBlitSampler = nullptr;             // owned (+1)
-    std::unordered_map<uint32_t, MTL::RenderPipelineState*> m_MipBlitPipelines; // keyed by MTL::PixelFormat, owned (+1)
+    FlatMap<uint32_t, MTL::RenderPipelineState*> m_MipBlitPipelines; // keyed by MTL::PixelFormat, owned (+1)
     MTL::DepthStencilState* m_DebugAlwaysDepthState = nullptr; // owned (+1)
     // Indexed by MTL::CompareFunction (0..7); owned (+1) entries.
     std::array<MTL::DepthStencilState*, 8> m_ReadOnlyDepthStates{};
@@ -598,7 +704,7 @@ class MetalDevice : public IDevice
     // useResources of the whole BDA registry with one queue-attached
     // MTLResidencySet (residency declared once per frame) plus an MTLFence for
     // the compute->draw hazard the residency set, being residency-only, no
-    // longer carries. Stays off by default until verified.
+    // longer carries. On where the OS has residency sets; GE_METAL_RESIDENCY_SET=0 turns it off.
     bool m_UseResidencySet = false;
     bool m_ResidencyDirty = false;
     MTL::ResidencySet* m_BdaResidencySet = nullptr; // owned (+1)

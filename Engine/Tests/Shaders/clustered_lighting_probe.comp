@@ -1,7 +1,7 @@
 #version 450
 // Test-only: GE_AccumulateClusteredLighting (clustered_lighting.glsl) for one sector-local sample per invocation,
-// every light in the one cluster; vPosRel and vPosWS are made as GE_ClipFromSectorLocal makes them.
-// results[2i] uses the relative inputs (ge_cameraPosRel, ge_viewRel, vPosRel), results[2i + 1] the absolute ones.
+// every light in the one cluster; vPosRel is made as GE_ClipFromSectorLocal makes it.
+// results[i] uses the relative inputs (ge_cameraPosRel, ge_viewRel, vPosRel).
 layout(local_size_x = 1) in;
 
 // The adapter's LightUBO. The test binds zeros: no directional light.
@@ -41,7 +41,6 @@ void main()
     ProbeSample s = samples[i];
     ivec3 originSector = ivec3(ge_renderOrigin.xyz);
     vec3 posRel = vec3(s.sector.xyz - originSector) * ge_renderOrigin.w + s.sectorLocal.xyz;
-    vec3 posWS = posRel + vec3(originSector) * ge_renderOrigin.w;
 
     SurfaceOutput so = DefaultSurfaceOutput();
     so.baseColor = vec3(0.8);
@@ -50,9 +49,5 @@ void main()
 
     vec3 viewRel = normalize(ge_cameraPosRel.xyz - posRel);
     float depthRel = (ge_viewRel * vec4(posRel, 1.0)).z;
-    results[2u * i] = vec4(GE_AccumulateClusteredLighting(so, viewRel, posWS, posRel, vec2(0.5), depthRel), 1.0);
-
-    vec3 viewAbs = normalize(ge_cameraPosWS.xyz - posWS);
-    float depthAbs = (ge_view * vec4(posWS, 1.0)).z;
-    results[2u * i + 1u] = vec4(GE_AccumulateClusteredLighting(so, viewAbs, posWS, posWS, vec2(0.5), depthAbs), 1.0);
+    results[i] = vec4(GE_AccumulateClusteredLighting(so, viewRel, posRel, vec2(0.5), depthRel), 1.0);
 }

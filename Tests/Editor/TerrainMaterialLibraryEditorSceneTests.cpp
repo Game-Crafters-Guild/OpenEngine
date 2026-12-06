@@ -17,6 +17,7 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/FileWatchingService.h"
 #include "Assets/TerrainMaterialLibraryAsset.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Transform.h"
@@ -38,8 +39,9 @@
 #include "Terrain/TerrainTypes.h"
 #include "UndoRedo/UndoRedoService.h"
 
+#include "SharedHeadlessDevice.h"
 #include "StagedTestPaths.h"
-#include "TestDeviceHelper.h"
+#include "WatchedFileEvents.h"
 
 #include <chrono>
 #include <cstring>
@@ -159,6 +161,9 @@ protected:
 
     void TearDown() override
     {
+        // Shutdown detaches the services from the shared device, after a failed assertion too.
+        if (m_RenderServices.GetDevice())
+            m_RenderServices.Shutdown();
         EngineCore& engine = EngineCore::GetInstance();
         if (engine.IsInitialized())
         {
@@ -177,6 +182,8 @@ protected:
     fs::path m_Dir;
     fs::path m_ScenePath;
     std::vector<GUID> m_Registered;
+    // The render services of a test that extracts terrain; TearDown shuts them down.
+    GameEngine::Engine::Renderer::RenderServices m_RenderServices;
 };
 
 // Releases the service-side terrain data the extraction ticks provisioned, so the process-wide
@@ -258,15 +265,14 @@ TEST_F(TerrainMaterialLibraryEditorScene, ExtractionCarriesTheLibrarysAuthoredGr
 {
     EngineCore& engine = EngineCore::GetInstance();
 
-    auto device = CreateVulkanDeviceFast();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
     {
-        GameEngine::Engine::Renderer::RenderServices rs;
-        ASSERT_TRUE(rs.Initialize(device.get()));
-        auto& feature = rs.EnsureFeature<TerrainECS::TerrainRenderFeature>();
-        ASSERT_TRUE(feature.Initialize(device.get()));
+        ASSERT_TRUE(m_RenderServices.Initialize(device));
+        auto& feature = m_RenderServices.EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        ASSERT_TRUE(feature.Initialize(device));
 
         // EngineCore stands these up only on the EnableRenderingLoop (editor) path; this
         // headless process initializes the same set the editor holds when it loads this scene.
@@ -305,18 +311,18 @@ TEST_F(TerrainMaterialLibraryEditorScene, ExtractionCarriesTheLibrarysAuthoredGr
 
         // The real systems, in the editor's order: world transforms, then terrain extraction.
         GameEngine::Engine::Renderer::TransformHierarchySystem transforms;
-        TerrainECS::TerrainExtractionSystem extraction(&rs);
+        TerrainECS::TerrainExtractionSystem extraction(&m_RenderServices);
 
         // Pump until the library cache resolves (the asset load it requests is asynchronous) and
         // the layer textures it binds have uploaded (each loads and cooks on a worker, and the
         // render thread's drain uploads it), then a few settle frames so the table was rebuilt
         // FROM the resolved library. Bounded: a chain that never resolves falls through with
         // resolved=false and the record assertions below say which half died.
-        const auto layersUploaded = [&rs]()
+        const auto layersUploaded = [this]()
         {
             for (const FixtureAsset& asset : kFixtureAssets)
                 if (asset.Type == GameEngine::AssetType::Texture &&
-                    !rs.Textures().GetOrUpload(GUID(asset.Guid)).IsValid())
+                    !m_RenderServices.Textures().GetOrUpload(GUID(asset.Guid)).IsValid())
                     return false;
             return true;
         };
@@ -327,7 +333,7 @@ TEST_F(TerrainMaterialLibraryEditorScene, ExtractionCarriesTheLibrarysAuthoredGr
             engine.GetAssetManager().Update();
             transforms.Update(world, 0.016f);
             extraction.Update(world, 0.016f);
-            rs.Textures().FlushPendingUploads();
+            m_RenderServices.Textures().FlushPendingUploads();
             if (!resolved && feature.MaterialLibraries().Get(GUID(kIslandLibraryGuid), {}) != nullptr)
                 resolved = true;
             if (resolved && layersUploaded() && ++settleFrames >= 5)
@@ -355,9 +361,7 @@ TEST_F(TerrainMaterialLibraryEditorScene, ExtractionCarriesTheLibrarysAuthoredGr
         EXPECT_FLOAT_EQ(grass.AlbedoB, kAuthoredGrassB);
 
         ReleaseProvisionedTerrains(world, feature, *service);
-        rs.Shutdown();
     }
-    device->Shutdown();
 }
 
 // The upstream half in isolation, against the same real fixture: scene file -> component ->
@@ -429,7 +433,7 @@ struct EditorFrame
 };
 
 // Ticks editor frames until the uploaded island grass tint is `r`, and returns the last record
-// read. Bounded well past the file watcher's debounce and the timestamp poll interval, so a miss
+// read. Bounded well past the file watcher's debounce, so a miss
 // is a chain that never delivers rather than a slow one.
 Terrain::TerrainMaterialRecord TickUntilIslandGrassR(const EditorFrame& frame, float r)
 {
@@ -493,7 +497,7 @@ void RebindIslandLibrary(const fs::path& scenePath, const char* replacement)
 // GUID. The asset manager resolves the redirect, and its reload event names the library by the
 // GUID it resolved to; a cache filed only under the terrain's GUID never matches that event and
 // serves the first parse for the rest of the session. Driven through the inspector's own write
-// (EditLibraryUndoable), the real reload path (file watcher and timestamp poll, drained by
+// (EditLibraryUndoable), the real reload path (the file watcher's notice, drained by
 // AssetManager::Update) and the real extraction; no event is raised by hand.
 TEST_F(TerrainMaterialLibraryEditorScene, AnEditAndItsUndoReachATerrainBoundThroughARedirectedGuid)
 {
@@ -507,15 +511,14 @@ TEST_F(TerrainMaterialLibraryEditorScene, AnEditAndItsUndoReachATerrainBoundThro
     ASSERT_EQ(assets.GetRegistry().ResolveGuid(GUID(kRedirectedIslandLibraryGuid)),
               GUID(kIslandLibraryGuid));
 
-    auto device = CreateVulkanDeviceFast();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
     {
-        GameEngine::Engine::Renderer::RenderServices rs;
-        ASSERT_TRUE(rs.Initialize(device.get()));
-        auto& feature = rs.EnsureFeature<TerrainECS::TerrainRenderFeature>();
-        ASSERT_TRUE(feature.Initialize(device.get()));
+        ASSERT_TRUE(m_RenderServices.Initialize(device));
+        auto& feature = m_RenderServices.EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        ASSERT_TRUE(feature.Initialize(device));
         if (!TerrainECS::TerrainService::IsInitialized())
             TerrainECS::TerrainService::Initialize();
         if (!GameEngine::SplineECS::SplineService::IsInitialized())
@@ -531,7 +534,7 @@ TEST_F(TerrainMaterialLibraryEditorScene, AnEditAndItsUndoReachATerrainBoundThro
             << readResult.Error->message;
 
         GameEngine::Engine::Renderer::TransformHierarchySystem transforms;
-        TerrainECS::TerrainExtractionSystem extraction(&rs);
+        TerrainECS::TerrainExtractionSystem extraction(&m_RenderServices);
         const EditorFrame frame{assets, world, transforms, extraction, *device, feature};
 
         ASSERT_TRUE(TickUntilLibraryResolves(frame, GUID(kRedirectedIslandLibraryGuid)))
@@ -544,6 +547,19 @@ TEST_F(TerrainMaterialLibraryEditorScene, AnEditAndItsUndoReachATerrainBoundThro
         auto asset = assets.GetAsset(GUID(kIslandLibraryGuid));
         auto* library = dynamic_cast<GameEngine::TerrainMaterialLibraryAsset*>(asset.get());
         ASSERT_NE(library, nullptr);
+
+        // The edit reaches the asset manager as the Editor's watcher notice of the library's
+        // save, so the watching service runs as it does in the Editor.
+        GameEngine::FileWatchingService& watching = GameEngine::FileWatchingService::GetInstance();
+        // StartWatching is false when any watched folder is gone, as the temporary folders of
+        // earlier tests in this process are; the arming below proves the library's watcher.
+        (void)watching.StartWatching();
+        struct StopWatchingAtExit
+        {
+            GameEngine::FileWatchingService& Service;
+            ~StopWatchingAtExit() { Service.StopWatching(); }
+        } stopWatching{watching};
+        ASSERT_TRUE(TestUtils::WaitUntilWatchingIsArmed(m_Dir)) << "no watcher reports the library's folder";
 
         // The inspector's tint edit on the grass material (slot 0).
         constexpr float kEditedR = 0.25f;
@@ -564,9 +580,7 @@ TEST_F(TerrainMaterialLibraryEditorScene, AnEditAndItsUndoReachATerrainBoundThro
             << "the undo restored the library but never the table the surface shades from";
 
         ReleaseProvisionedTerrains(world, feature, *service);
-        rs.Shutdown();
     }
-    device->Shutdown();
 }
 
 } // namespace

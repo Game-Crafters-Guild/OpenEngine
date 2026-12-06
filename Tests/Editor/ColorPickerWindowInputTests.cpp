@@ -37,34 +37,35 @@ namespace
 {
 struct PickerDialogFixture
 {
-    std::unique_ptr<Rendering::IDevice> device;
-    std::unique_ptr<UIManager> ui;
-    WindowInputRouterConfig config;
+    // First member: destroyed last, after the UIManager released its buffers.
+    SharedDeviceReleaseRetirement ReleaseRetirement;
+    std::unique_ptr<UIManager> Ui;
+    WindowInputRouterConfig Config;
 
     // What the dialog answers for its eyedropper, recorded so a row can tell a
     // cancel that ran from one that did not.
-    bool eyedropperActive = false;
-    int cancels = 0;
+    bool EyedropperActive = false;
+    int Cancels = 0;
     // What the dialog answers while a UI replay scenario is loaded.
-    bool uiReplayActive = false;
+    bool UiReplayActive = false;
 
     bool Init()
     {
-        device = MakeHeadlessDevice();
+        Rendering::IDevice* device = SharedHeadlessDevice();
         if (!device)
             return false;
-        ui = std::make_unique<UIManager>(device.get());
+        Ui = std::make_unique<UIManager>(device);
 
         ColorPickerWindowInputSources sources;
-        sources.getUi = [this]() { return ui.get(); };
-        sources.isEyedropperActive = [this]() { return eyedropperActive; };
+        sources.getUi = [this]() { return Ui.get(); };
+        sources.isEyedropperActive = [this]() { return EyedropperActive; };
         sources.cancelEyedropper = [this]()
         {
-            eyedropperActive = false;
-            ++cancels;
+            EyedropperActive = false;
+            ++Cancels;
         };
-        sources.isUiReplayActive = [this]() { return uiReplayActive; };
-        config = MakeColorPickerWindowInputConfig(/*window=*/nullptr, std::move(sources));
+        sources.isUiReplayActive = [this]() { return UiReplayActive; };
+        Config = MakeColorPickerWindowInputConfig(/*window=*/nullptr, std::move(sources));
         return true;
     }
 };
@@ -87,8 +88,8 @@ void AttachFocusedField(PickerDialogFixture& f, FieldProbe& probe)
     probe.field = fieldOwned.get();
     probe.field->SetId("hex");
     root->AddChild(std::move(fieldOwned));
-    f.ui->SetRoot(std::move(root));
-    f.ui->SetFocusById("hex");
+    f.Ui->SetRoot(std::move(root));
+    f.Ui->SetFocusById("hex");
 
     probe.field->RegisterEventHandler(kEventKeyDown, [&probe](UIEvent&) { ++probe.keys; });
     probe.field->RegisterEventHandler(kEventTextInput, [&probe](UIEvent&) { ++probe.text; });
@@ -110,7 +111,7 @@ bool AttachHoveredButton(PickerDialogFixture& f, ButtonProbe& probe, const char*
     probe.button = buttonOwned.get();
     probe.button->SetId("apply");
     root->AddChild(std::move(buttonOwned));
-    f.ui->SetRoot(std::move(root));
+    f.Ui->SetRoot(std::move(root));
 
     const TestUtils::ScopedTempDir cssDir{TestUtils::MakeUniqueTempDirectory("ColorPickerWindowInputTests")};
     const auto css = cssDir.Path() / cssName;
@@ -121,14 +122,14 @@ bool AttachHoveredButton(PickerDialogFixture& f, ButtonProbe& probe, const char*
 #apply { width: 100px; height: 20px; }
 )";
     }
-    if (!f.ui->AttachStyleFromFile(css.string()))
+    if (!f.Ui->AttachStyleFromFile(css.string()))
         return false;
 
     probe.button->RegisterEventHandler(kEventButtonClick, [&probe](UIEvent&) { ++probe.clicks; });
 
-    f.ui->Update(0.0f, /*interactive=*/false);
-    f.ui->OnMouseMove(probe.button->GetLayoutX() + 5.0f, probe.button->GetLayoutY() + 5.0f);
-    f.ui->Update(0.0f, /*interactive=*/true);
+    f.Ui->Update(0.0f, /*interactive=*/false);
+    f.Ui->OnMouseMove(probe.button->GetLayoutX() + 5.0f, probe.button->GetLayoutY() + 5.0f);
+    f.Ui->Update(0.0f, /*interactive=*/true);
     return probe.button->GetLayoutWidth() > 0.0f;
 }
 } // namespace
@@ -143,8 +144,8 @@ TEST(ColorPickerWindowInputTests, TypingReachesTheDialogsFocusedField)
     FieldProbe probe;
     AttachFocusedField(f, probe);
 
-    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_A, Input::kKeyActionPress, /*mods=*/0);
-    EXPECT_TRUE(WindowInputRouter::RouteChar(f.config, 'a')) << "the focused field turns the character into an edit";
+    WindowInputRouter::RouteKey(f.Config, Input::kKeyCode_A, Input::kKeyActionPress, /*mods=*/0);
+    EXPECT_TRUE(WindowInputRouter::RouteChar(f.Config, 'a')) << "the focused field turns the character into an edit";
 
     EXPECT_EQ(probe.keys, 1);
     EXPECT_EQ(probe.text, 1);
@@ -163,10 +164,10 @@ TEST(ColorPickerWindowInputTests, ModifiedDragsReachTheDialogWithTheirModifiers)
     // The mask a click carries is the only report of a modifier already held
     // when the dialog took focus, which is what a Shift- or Ctrl-modified drag on
     // the wheel and the sliders reads.
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/true, Input::kModShift);
-    EXPECT_EQ(f.ui->GetModifierKeys(), Input::kModShift);
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/true, Input::kModShift);
+    EXPECT_EQ(f.Ui->GetModifierKeys(), Input::kModShift);
 
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/false, Input::kModShift);
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/false, Input::kModShift);
     EXPECT_EQ(probe.clicks, 1);
 }
 
@@ -179,18 +180,18 @@ TEST(ColorPickerWindowInputTests, EscapeCancelsTheArmedEyedropperAndGoesNoFurthe
     }
     FieldProbe probe;
     AttachFocusedField(f, probe);
-    f.eyedropperActive = true;
+    f.EyedropperActive = true;
 
-    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_Escape, Input::kKeyActionPress, /*mods=*/0);
+    WindowInputRouter::RouteKey(f.Config, Input::kKeyCode_Escape, Input::kKeyActionPress, /*mods=*/0);
 
-    EXPECT_EQ(f.cancels, 1);
-    EXPECT_FALSE(f.eyedropperActive);
+    EXPECT_EQ(f.Cancels, 1);
+    EXPECT_FALSE(f.EyedropperActive);
     EXPECT_EQ(probe.keys, 0) << "the Escape that ended the grab is not also the field's";
 
     // With no grab to cancel the same Escape is nobody's but the UI's, which is
     // what keeps this row from passing on a chain that delivers nothing.
-    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_Escape, Input::kKeyActionPress, /*mods=*/0);
-    EXPECT_EQ(f.cancels, 1);
+    WindowInputRouter::RouteKey(f.Config, Input::kKeyCode_Escape, Input::kKeyActionPress, /*mods=*/0);
+    EXPECT_EQ(f.Cancels, 1);
     EXPECT_EQ(probe.keys, 1);
 }
 
@@ -204,16 +205,16 @@ TEST(ColorPickerWindowInputTests, AnArmedEyedropperKeepsThePointerFromTheDialog)
     ButtonProbe probe;
     ASSERT_TRUE(AttachHoveredButton(f, probe, "colorpicker_eyedropper_pointer.css"));
 
-    f.eyedropperActive = true;
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/true, /*mods=*/0);
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/false, /*mods=*/0);
+    f.EyedropperActive = true;
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/true, /*mods=*/0);
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/false, /*mods=*/0);
 
     EXPECT_EQ(probe.clicks, 0) << "the click that commits a sample must not also press the control under it";
 
     // Disarmed, the same press is an ordinary click again.
-    f.eyedropperActive = false;
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/true, /*mods=*/0);
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/false, /*mods=*/0);
+    f.EyedropperActive = false;
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/true, /*mods=*/0);
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/false, /*mods=*/0);
     EXPECT_EQ(probe.clicks, 1);
 }
 
@@ -227,19 +228,19 @@ TEST(ColorPickerWindowInputTests, ALoadedReplayScenarioKeepsRealInputFromTheDial
     ButtonProbe probe;
     ASSERT_TRUE(AttachHoveredButton(f, probe, "colorpicker_ui_replay.css"));
 
-    f.uiReplayActive = true;
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/true, Input::kModShift);
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/false, Input::kModShift);
+    f.UiReplayActive = true;
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/true, Input::kModShift);
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/false, Input::kModShift);
 
     EXPECT_EQ(probe.clicks, 0) << "a replay owns this manager's stream; real input must reach no stage";
-    EXPECT_EQ(f.ui->GetModifierKeys(), 0) << "a manager the router never received cannot have taken the mask";
+    EXPECT_EQ(f.Ui->GetModifierKeys(), 0) << "a manager the router never received cannot have taken the mask";
 
     // With no scenario loaded the same press is the dialog's again, which is what
     // keeps this row from passing on a chain that delivers nothing.
-    f.uiReplayActive = false;
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/true, Input::kModShift);
-    EXPECT_EQ(f.ui->GetModifierKeys(), Input::kModShift);
-    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/false, Input::kModShift);
+    f.UiReplayActive = false;
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/true, Input::kModShift);
+    EXPECT_EQ(f.Ui->GetModifierKeys(), Input::kModShift);
+    WindowInputRouter::RouteMouseButton(f.Config, /*button=*/0, /*pressed=*/false, Input::kModShift);
     EXPECT_EQ(probe.clicks, 1);
 }
 
@@ -251,13 +252,13 @@ TEST(ColorPickerWindowInputTests, LosingFocusClearsTheModifiersTheDialogWasHoldi
         GTEST_SKIP() << "Device init failed";
     }
 
-    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_LeftShift, Input::kKeyActionPress, Input::kModShift);
-    ASSERT_EQ(f.ui->GetModifierKeys(), Input::kModShift);
+    WindowInputRouter::RouteKey(f.Config, Input::kKeyCode_LeftShift, Input::kKeyActionPress, Input::kModShift);
+    ASSERT_EQ(f.Ui->GetModifierKeys(), Input::kModShift);
 
     // Alt-tabbing away mid-drag synthesizes no release for a modifier derived
     // from an event mask, so without this leg the dialog holds Shift down for
     // every drag after the switch.
-    WindowInputRouter::RouteFocusChange(f.config, /*focused=*/false);
+    WindowInputRouter::RouteFocusChange(f.Config, /*focused=*/false);
 
-    EXPECT_EQ(f.ui->GetModifierKeys(), 0);
+    EXPECT_EQ(f.Ui->GetModifierKeys(), 0);
 }

@@ -541,23 +541,18 @@ void AudioSystem::MiniaudioBackend::ApplySoundHandedness(ma_sound& sound)
     ma_sound_set_direction(&sound, 0.0f, 0.0f, defaultForwardZ);
 }
 
-void AudioSystem::MiniaudioBackend::SetListener([[maybe_unused]] AudioWorldId world,
-                                                [[maybe_unused]] std::uint32_t listenerIndex,
-                                                [[maybe_unused]] const ListenerState& state)
+void AudioSystem::MiniaudioBackend::SetListener(std::uint32_t listenerIndex,
+                                                const Mathematics::Vector3& offsetFromOrigin,
+                                                const ListenerState& state)
 {
     if (!m_EngineInitialized)
         return;
 
-    // MVP: world is ignored for now; listenerIndex is direct.
-    // Future: map (world, listenerIndex) into a global listener slot.
-    const ma_uint32 li = (ma_uint32)listenerIndex;
-
-    ma_engine_listener_set_position(&m_Engine, li, state.position[0], state.position[1], state.position[2]);
-    ma_engine_listener_set_direction(&m_Engine, li, state.forward[0], state.forward[1], state.forward[2]);
-    ma_engine_listener_set_world_up(&m_Engine, li, state.up[0], state.up[1], state.up[2]);
-    ma_engine_listener_set_velocity(&m_Engine, li, state.velocity[0], state.velocity[1], state.velocity[2]);
-
-    (void)world;
+    const ma_uint32 listener = static_cast<ma_uint32>(listenerIndex);
+    ma_engine_listener_set_position(&m_Engine, listener, offsetFromOrigin.x, offsetFromOrigin.y, offsetFromOrigin.z);
+    ma_engine_listener_set_direction(&m_Engine, listener, state.Forward.x, state.Forward.y, state.Forward.z);
+    ma_engine_listener_set_world_up(&m_Engine, listener, state.Up.x, state.Up.y, state.Up.z);
+    ma_engine_listener_set_velocity(&m_Engine, listener, state.Velocity.x, state.Velocity.y, state.Velocity.z);
 }
 
 ma_sound_group* AudioSystem::MiniaudioBackend::GetBusGroup(AudioBusId bus)

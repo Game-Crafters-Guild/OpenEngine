@@ -17,6 +17,7 @@
 // conclusion from what the pipeline did with it.
 
 #include "Assets/FileWatchingService.h"
+#include "Types/PathUtils.h"
 
 #include <atomic>
 #include <chrono>
@@ -29,22 +30,24 @@
 namespace TestUtils
 {
 
-/// Counts the change events the watching service dispatched for one file. Subscribes for
-/// the life of the object; safe to construct before the service is watching.
+/// Counts change events dispatched for one path or any path under it, for the life of the object
+/// (a directory change may arrive as per-file events). Safe to construct before watching starts;
+/// subscriptions run highest priority first, so a lower priority sees an event after subscribers handle it.
 class FileEventWitness
 {
   public:
-    FileEventWitness(const std::filesystem::path& directory, std::filesystem::path file)
-        : m_File(std::move(file))
+    FileEventWitness(const std::filesystem::path& directory, const std::filesystem::path& path, int priority = 0)
+        : m_Path(GameEngine::FoldPathCaseForCompare(GameEngine::NormalizeDirectory(path)))
     {
         GameEngine::FilePattern pattern(directory, ".*", {}, /*recursive=*/true);
         m_Subscription.emplace(GameEngine::FileWatchingService::GetInstance().Subscribe(
             pattern,
             [this](const GameEngine::FileChangeEvent& event)
             {
-                if (event.Path == m_File)
+                if (Matches(event.Path))
                     m_Count.fetch_add(1, std::memory_order_release);
-            }));
+            },
+            priority));
     }
 
     FileEventWitness(const FileEventWitness&) = delete;
@@ -53,7 +56,14 @@ class FileEventWitness
     int Count() const { return m_Count.load(std::memory_order_acquire); }
 
   private:
-    std::filesystem::path m_File;
+    bool Matches(const std::filesystem::path& eventPath) const
+    {
+        const std::filesystem::path normalized =
+            GameEngine::FoldPathCaseForCompare(GameEngine::NormalizeDirectory(eventPath));
+        return normalized == m_Path || !GameEngine::RelativePathUnderRoot(normalized, m_Path).empty();
+    }
+
+    std::filesystem::path m_Path;
     std::optional<GameEngine::FileWatchSubscription> m_Subscription;
     std::atomic<int> m_Count{0};
 };

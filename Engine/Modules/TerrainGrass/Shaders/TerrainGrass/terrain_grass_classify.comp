@@ -111,14 +111,22 @@ layout(std140, set = 0, binding = 6) uniform GrassPlaceParamsBuffer
     vec4 ViewRotCol1;
     vec4 ViewRotCol2;
     vec4 Summary;
-    ivec4 RenderOriginSector; // read only by the emit kernel (terrain_grass_place.comp)
+    ivec4 RenderOriginSector; // the eye, the planes, the window and the bounds are relative to it
     vec2 FloorThinning; // read by the plan kernel
     float BladeReach;   // meters: the farthest any blade vertex lies from its root; this kernel reads it
     float MaxBladeHeight; // meters: the tallest authored blade; this kernel reads it
+    uint CellsNearestFirst; // read by the plan kernel
 } Place;
 
 #include "TerrainGrass/grass_ground_height.glsl"
 #include "Includes/frustum_tests.glsl"
+
+// A point of the window in world meters, for the terrain lookups. The window is relative to the render origin, whose
+// offset is a whole number of cells, so a cell corner moves into world meters exactly.
+vec2 grassWorldXZ(vec2 relativeXZ)
+{
+    return relativeXZ + GrassRenderOriginWorld(Place.RenderOriginSector).xz;
+}
 
 // First terrain row whose XZ footprint OVERLAPS the cell. This only picks whose DENSITY curve the
 // cell spawns at; where each blade actually stands is resolved per candidate by the emit kernel.
@@ -140,8 +148,8 @@ int resolveTerrainForCell(vec2 cellMin, vec2 cellMax)
     return -1;
 }
 
-// The ground Y at worldXZ on terrains[row]. The world's lowest ground (Bounds.x) where no grass terrain
-// is there or its height is not readable (an atlas-backed terrain off its pages): h then reads high.
+// The ground Y at worldXZ on terrains[row], relative to the render origin. The lowest ground (Bounds.x) where no grass
+// terrain is there or its height is not readable (an atlas-backed terrain off its pages): h then reads high.
 float groundYAt(int row, vec2 worldXZ)
 {
     if (row < 0)
@@ -156,7 +164,8 @@ float groundYAt(int row, vec2 worldXZ)
     vec2 uv = clamp((worldXZ - vec2(tp.WorldOriginX, tp.WorldOriginZ))
                         / max(vec2(tp.WorldSizeX, tp.WorldSizeZ), vec2(0.0001)),
                     vec2(0.0), vec2(1.0));
-    return max(tp.WorldOriginY + GrassGroundHeight01(uint(row), tp, uv) * tp.HeightScale, Place.Bounds.x);
+    float worldY = tp.WorldOriginY + GrassGroundHeight01(uint(row), tp, uv) * tp.HeightScale;
+    return max(worldY - GrassRenderOriginWorld(Place.RenderOriginSector).y, Place.Bounds.x);
 }
 
 // True when terrains[row] covers the whole cell with readable heights, so its samples bound the ground.
@@ -195,10 +204,12 @@ bool cellBandOutsideFrustum(vec2 cellMin, vec2 cellMax)
 bool cellOutsideFrustum(int row, vec2 cellMin, vec2 cellMax, float centerY)
 {
     vec2 range = Place.Bounds.xy;
-    if (cellGroundSampled(row, cellMin, cellMax))
+    vec2 worldMin = grassWorldXZ(cellMin);
+    vec2 worldMax = grassWorldXZ(cellMax);
+    if (cellGroundSampled(row, worldMin, worldMax))
     {
-        range = GrassCellGroundRange(groundYAt(row, cellMin), groundYAt(row, vec2(cellMax.x, cellMin.y)),
-                                     groundYAt(row, vec2(cellMin.x, cellMax.y)), groundYAt(row, cellMax), centerY);
+        range = GrassCellGroundRange(groundYAt(row, worldMin), groundYAt(row, vec2(worldMax.x, worldMin.y)),
+                                     groundYAt(row, vec2(worldMin.x, worldMax.y)), groundYAt(row, worldMax), centerY);
     }
     return cellBoxOutsideFrustum(cellMin, cellMax, range);
 }
@@ -213,13 +224,16 @@ void main()
     int ix = int(cell % uint(span));
     int iz = int(cell / uint(span));
     int halfSpan = (span - 1) / 2;
+    // Relative to the render origin, as the eye and the planes are.
     vec2 cellMin = vec2(float(Place.CellWindow.x - halfSpan + ix),
                         float(Place.CellWindow.y - halfSpan + iz)) * kGrassCellSize;
     vec2 cellMax = cellMin + vec2(kGrassCellSize);
     float distanceToCamera = distance(cellMin + vec2(kGrassCellSize * 0.5), Place.CameraPos.xz);
 
     uint packed = 0u;
-    int terrainIdx = distanceToCamera <= Place.Bounds.w ? resolveTerrainForCell(cellMin, cellMax) : -1;
+    int terrainIdx = distanceToCamera <= Place.Bounds.w
+                         ? resolveTerrainForCell(grassWorldXZ(cellMin), grassWorldXZ(cellMax))
+                         : -1;
     // The count sets the field's range, so it takes the band box and the range does not depend on the
     // ground. The cull sets what is placed: a counted cell whose own box is outside gets no slots, so
     // the placed cells stay a subset of the counted cells and the plan's slot bound holds.
@@ -230,7 +244,7 @@ void main()
         uint ring = uint(clamp(floor(distanceToCamera / kGrassCellSize), 0.0,
                                float(kGrassMaxRings - 1u)));
         atomicAdd(CellPlan.RingCells[ring], 1u);
-        float centerY = groundYAt(terrainIdx, cellMin + vec2(kGrassCellSize * 0.5));
+        float centerY = groundYAt(terrainIdx, grassWorldXZ(cellMin + vec2(kGrassCellSize * 0.5)));
         if (!cellOutsideFrustum(terrainIdx, cellMin, cellMax, centerY))
         {
             packed = kGrassCellValidBit | uint(terrainIdx);
@@ -242,7 +256,7 @@ void main()
     // The window's center cell holds the camera.
     if (ix == halfSpan && iz == halfSpan)
     {
-        vec2 camera = Place.CameraPos.xz;
+        vec2 camera = grassWorldXZ(Place.CameraPos.xz);
         CellPlan.RingCells[kGrassCameraGroundWord] =
             floatBitsToUint(groundYAt(resolveTerrainForCell(camera, camera), camera));
     }

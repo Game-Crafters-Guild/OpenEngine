@@ -18,13 +18,9 @@ namespace GameEngine::Editor
 {
 class MarkupEditorBridge;
 
-// A thread comment's text as the editor shows it: plain words, web links and entity links.
-//
-// A web link is a run starting "http://" or "https://" up to the next space or line break,
-// less any trailing ".,;:!?)" (the sentence's punctuation, not the link's). An entity link is
-// the token "[[entity:N]]", N the entity's id as markup_list and get_scene_hierarchy give it:
-// the agent writes it to point at an entity, and the editor resolves it when it shows the
-// comment, so a renamed entity's link shows its new name and a deleted one's says so.
+// A piece of a thread comment's text: words, a web link or an entity link. A web link runs from
+// "http://" or "https://" to the next space or line break, less a trailing ".,;:!?)". An entity
+// link is "[[entity:5123:1]]", the entity's text as get_scene_hierarchy gives it.
 struct MarkupCommentPiece
 {
     enum class Kind : uint8
@@ -36,7 +32,7 @@ struct MarkupCommentPiece
 
     Kind Type = Kind::Text;
     std::string Text; // the text, the URL, or the entity token as written
-    uint32 EntityId = 0;
+    ECS::EntityHandle Entity;
 };
 
 // What an entity link's click does: selects `entity`, and frames it when `frame` (its frame glyph).

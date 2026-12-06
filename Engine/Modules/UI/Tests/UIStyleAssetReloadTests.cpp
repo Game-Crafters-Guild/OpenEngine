@@ -1,6 +1,7 @@
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/Parsers/CSSParser.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "../../../../Tests/WatchedFileEvents.h"
 
 #include <gtest/gtest.h>
@@ -302,8 +303,9 @@ TEST_F(UIStyleAssetReloadTests, FailedReloadPreservesImportDependenciesAndCascad
     const auto dependency = m_Root / "dependency.css";
     std::ofstream(dependency) << ".sample { width: 20px; }";
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(m_Root, &pool));
+    ASSERT_TRUE(assets.Initialize(m_Root, &readQueue));
     assets.WaitForStartupScan();
     AssetManager::ScopedThreadAssetManager context(&assets);
     const auto dependencyGuid = assets.GetRegistry().GetAssetGUID(dependency);
@@ -373,6 +375,7 @@ protected:
     }
 
     JobSystem::WorkStealingThreadPool m_Pool{2};
+    FileSystem::FileReadQueue m_ReadQueue{m_Pool};
     AssetManager m_Assets;
     std::filesystem::path m_Root;
 };
@@ -383,7 +386,7 @@ TEST_P(UIStyleAssetDirectoryReloadTests, DeletionPreservesLiveStyleAndRestoratio
     std::filesystem::create_directories(m_Root);
     const auto path = m_Root / "theme.css";
     std::ofstream(path) << ".sample { width: 40px; }";
-    ASSERT_TRUE(m_Assets.Initialize(&m_Pool));
+    ASSERT_TRUE(m_Assets.Initialize(&m_ReadQueue));
     AssetSourceDesc source;
     source.Alias = "editor";
     source.Root = m_Root;

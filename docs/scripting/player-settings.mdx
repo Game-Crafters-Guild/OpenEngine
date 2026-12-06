@@ -1,0 +1,195 @@
+---
+title: Player settings
+description: Read, change and apply the quality and display settings that a game's settings screen shows, and choose a quality preset.
+sidebar:
+  order: 16
+---
+
+The player settings are one object that a game's settings screen uses. The screen reads the current values, changes them, applies them, chooses a quality preset, or goes back to the game's own values. In C++, the engine owns the object and `EngineCore::GetPlayerSettings` returns it. In C#, call the static `PlayerSettings` class in `GameEngine.Scripting`. Use it on the main thread.
+
+The values are two flat records. `PlayerQualitySettings` holds anti-aliasing, the MSAA sample count, FXAA quality, the render resolution and the level of detail. `PlayerDisplaySettings` holds the window size, and `GetDisplay` reads it from the window, so it is current after the player drags the window. A change reaches the engine only when the game calls `Apply`, so a screen can keep a draft and an Apply button. `SetDisplay` asks for a window size, and `Apply` gives that size to the window also after a drag. Thus a screen calls `SetDisplay` only when the player changed a window row, and a drag while the screen is open stays.
+
+A camera that sets its own `AntiAliasing`, `MSAASamples` or `RenderScale` keeps that value: the player settings change only the values that cameras inherit.
+
+## A settings screen
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="A settings screen"
+#include "Core/Engine.h"
+#include "Engine/Settings/PlayerSettings.h"
+
+using namespace GameEngine::Settings;
+
+// The screen keeps a draft of both records, draws one control per row and applies on a button.
+void GraphicsScreen::Open(PlayerSettings& settings)
+{
+    for (const PlayerSettingRow& row : PlayerSettings::GetRows())
+        AddControl(row); // a list of row.Choices, or a slider from row.Min to row.Max by row.Step
+    Show(settings);
+}
+
+void GraphicsScreen::Show(const PlayerSettings& settings)
+{
+    m_Quality = settings.GetQuality();
+    m_Display = settings.GetDisplay(); // the window's size now, also after a drag
+    m_DisplayChanged = false;
+    for (const PlayerSettingRow& row : PlayerSettings::GetRows())
+    {
+        const bool inEffect = !row.InEffect || row.InEffect(m_Quality);
+        ShowValue(row, row.Read(m_Quality, m_Display), row.Unit, inEffect, settings.IsOverridden(row));
+    }
+    // For example "Medium, 2 overrides", or "Custom" when a row overrides the preset.
+    const auto rows = PlayerSettings::GetRows();
+    const auto overrides = std::count_if(rows.begin(), rows.end(), [&](const PlayerSettingRow& row)
+                                         { return settings.IsOverridden(row); });
+    ShowPreset(settings.GetPresets()[settings.GetChosenPresetIndex()].Name, overrides);
+}
+
+void GraphicsScreen::OnControlChanged(const PlayerSettingRow& row, double value)
+{
+    row.Write(m_Quality, m_Display, value); // the draft only
+    m_DisplayChanged = m_DisplayChanged || row.Record == PlayerSettingRecord::Display;
+}
+
+void GraphicsScreen::OnApplyPressed(PlayerSettings& settings)
+{
+    settings.SetQuality(m_Quality); // clamped by each setting's row
+    if (m_DisplayChanged)
+        settings.SetDisplay(m_Display); // only a size the player chose, so a drag stays
+    settings.Apply();               // only the changed steps run
+    Show(settings);                 // shows what was stored
+}
+
+void GraphicsScreen::OnPresetChosen(PlayerSettings& settings, std::size_t index)
+{
+    settings.ChoosePreset(index); // an index into GetPresets()
+    settings.Apply();
+    Show(settings);
+}
+
+void GraphicsScreen::OnResetPressed(PlayerSettings& settings)
+{
+    settings.ResetToDefaults(); // the default preset and the shipped window size
+    settings.Apply();
+    Show(settings);
+}
+```
+
+::::
+::::tab[C#]
+
+```csharp title="A settings screen"
+using System;
+using GameEngine.Scripting;
+
+// The screen keeps a draft of both records, draws one control per row, and applies on a button.
+public sealed class GraphicsScreen
+{
+    private PlayerSettingRowInfo[] m_Rows = Array.Empty<PlayerSettingRowInfo>();
+    private PlayerQualitySettings m_Quality;
+    private PlayerDisplaySettings m_Display;
+    private bool m_DisplayChanged;
+
+    public void Open()
+    {
+        int rowCount = PlayerSettings.GetRows(Span<PlayerSettingRowInfo>.Empty);
+        m_Rows = new PlayerSettingRowInfo[rowCount];
+        PlayerSettings.GetRows(m_Rows);
+        foreach (PlayerSettingRowInfo row in m_Rows)
+            AddControl(row); // choices from GetRowChoiceLabel/Value, or a slider from row.Min to row.Max by row.Step
+        Show();
+    }
+
+    public void Show()
+    {
+        m_Quality = PlayerSettings.GetQuality();
+        m_Display = PlayerSettings.GetDisplay(); // the window's size now, also after a drag
+        m_DisplayChanged = false;
+        int overrides = 0;
+        foreach (PlayerSettingRowInfo row in m_Rows)
+        {
+            bool inEffect = PlayerSettings.IsRowInEffect(row.Index, m_Quality);
+            bool overridden = PlayerSettings.IsRowOverridden(row.Index);
+            if (overridden)
+                overrides++;
+            double value = PlayerSettings.ReadRowValue(row.Index, m_Quality, m_Display);
+            ShowValue(row, value, row.Unit, inEffect, overridden);
+        }
+        // For example "Medium, 2 overrides", or "Custom" when a row overrides the preset.
+        string presetName = PlayerSettings.GetPresetName(PlayerSettings.GetChosenPresetIndex());
+        ShowPreset(presetName, overrides);
+    }
+
+    public void OnControlChanged(PlayerSettingRowInfo row, double value)
+    {
+        if (row.Record == PlayerSettingRecord.Quality)
+            m_Quality = PlayerSettings.WriteQualityRow(row.Index, m_Quality, value); // the draft only
+        else
+        {
+            m_Display = PlayerSettings.WriteDisplayRow(row.Index, m_Display, value); // the draft only
+            m_DisplayChanged = true;
+        }
+    }
+
+    public void OnApplyPressed()
+    {
+        PlayerSettings.SetQuality(m_Quality); // clamped by each setting's row
+        if (m_DisplayChanged)
+            PlayerSettings.SetDisplay(m_Display); // only a size the player chose, so a drag stays
+        PlayerSettings.Apply();               // only the changed steps run
+        Show();                               // shows what was stored
+    }
+
+    public void OnPresetChosen(int index)
+    {
+        PlayerSettings.ChoosePreset(index); // an index in 0 .. GetPresetCount() - 1
+        PlayerSettings.Apply();
+        Show();
+    }
+
+    public void OnResetPressed()
+    {
+        PlayerSettings.ResetToDefaults(); // the default preset and the shipped window size
+        PlayerSettings.Apply();
+        Show();
+    }
+}
+```
+
+::::
+:::::
+
+## The rows
+
+`PlayerSettings::GetRows` gives one row for each setting. A row has a key, a label and a description for the screen, the record that holds the setting, and either a list of choices or a range with a step and a unit. `Read` and `Write` give the setting's value as a number in the row's unit, so a screen can draw its controls from the rows. `InEffect` is false when the setting does nothing under the other values, for example the MSAA sample count when anti-aliasing is not MSAA.
+
+| Key | Label | Kind | Values |
+|---|---|---|---|
+| `antiAliasing` | Anti-aliasing | Choice | Off, MSAA, TAA, FXAA, SMAA, Temporal FXAA |
+| `msaaSamples` | MSAA samples | Choice | 1x, 2x, 4x, 8x |
+| `fxaaQuality` | FXAA quality | Choice | Fast, Quality |
+| `renderScaleMode` | Render resolution | Choice | Native, Fixed, Dynamic |
+| `renderScale` | Render scale | Range | 25 to 200 percent, step 1 |
+| `dynamicResolutionTargetFps` | Target frame rate | Range | 20 to 240 frames per second, step 1 |
+| `drawWorldAtFullDensity` | Full sharpness on high-density screens | Choice | Off, On; Off is the engine default and draws the world at one pixel per point on a high-density screen, times the render scale (50 percent on a 2x screen draws a quarter of the screen's width), and text and menus at every pixel (on an HDR output, only once the world's upscale runs). On Windows, and on Linux with X11, display scaling does not change how the world is drawn, and this setting has no effect |
+| `lodErrorBudgetPx` | Level of detail | Range | 0 to 100 pixels, step 0.5; a higher value shows less detail |
+| `windowWidth` | Window width | Range | 640 to 16384 screen coordinates, step 1 |
+| `windowHeight` | Window height | Range | 480 to 16384 screen coordinates, step 1 |
+
+The presets set the anti-aliasing, render scale, high-density and level-of-detail rows, and never the window size. The window size is in screen coordinates, which are pixels on a display that is not scaled.
+
+`SetQuality` and `SetDisplay` put a range value into its range and onto its step. A value that names no choice, or a value that is not a number, keeps the current value and logs a warning that names the key and the value. The row lists every MSAA sample count, and `SetQuality` lowers a count that the device cannot use. Read the values back to show what was stored. The window size applies only to a game in windowed mode.
+
+## Presets
+
+The engine presets are Low, Medium and High. High is the game's shipped values and the default preset. The shipped values are the project's render settings. The Anti-Aliasing and Render Scale page in Project Settings holds the shipped value of Full sharpness on high-density screens. Medium and Low draw with TAA in place of MSAA with 2 or more samples, at a fixed render scale of at most 85 and 67 percent, with the level-of-detail budget times 1.4 and 2 (at most 100 pixels), and draw the world at one pixel per point on a high-density screen. They never raise a cost above the shipped values: a game that ships another anti-aliasing mode, for example none, FXAA or MSAA at one sample, keeps it in every preset, a game that ships dynamic resolution keeps it, and a lower shipped render scale stays.
+
+The object keeps the preset the player chose last: `ChoosePreset` sets it, and `ResetToDefaults` and `SetPresets` set the default preset. `GetChosenPresetIndex` returns it. `IsOverridden` is true for a row whose value differs from the chosen preset's table, so a screen can show "Medium, 2 overrides", or its own "Custom" when any row overrides the preset. A setting that is not in effect is not an override.
+
+A game changes the presets in C++ with `SetPresets`, for example to add a preset for a handheld device. It gives the full list and the index of the default preset. Each table is clamped by the rows and the device's MSAA limit as `SetQuality` does. A reference from `GetPresets` is valid until the presets change. A table with a value that names no choice is refused: `SetPresets` returns false, keeps the presets, and logs a warning that names the preset, the key, and the value. To start new players on the new default table, call `ResetToDefaults` and `Apply` after it. In C#, scripts read the presets with `GetPresetCount`, `GetPresetName`, `TryGetPresetQuality`, `GetDefaultPresetIndex`, and `GetChosenPresetIndex`, and select one with `ChoosePreset`. `SetPresets` is a native C++ call only and is not on the C# `PlayerSettings` class.
+
+## What is not in the player settings yet
+
+The player settings are not saved between sessions yet, so a game starts each session on its default values. There is no player UI scale and no list of the monitor's window sizes yet. In the editor, the values and the presets go back to the project's values when Play stops. The editor has no game window, so it keeps the window size and does not apply it.

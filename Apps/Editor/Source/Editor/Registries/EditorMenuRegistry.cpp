@@ -158,18 +158,36 @@ std::vector<EditorDirectoryMenuItemSnapshot> EditorMenuRegistry::DirectoryMenuSn
     std::vector<EditorDirectoryMenuItemSnapshot> out;
     out.reserve(m_DirectoryItems.size());
     for (const DirectoryEntry& entry : m_DirectoryItems)
-        out.push_back(EditorDirectoryMenuItemSnapshot{entry.CommandId, entry.Descriptor.Path,
-                                                      entry.Descriptor.Priority, entry.Descriptor.Icon});
+    {
+        if (entry.Descriptor.Action)
+            out.push_back(EditorDirectoryMenuItemSnapshot{entry.CommandId, entry.Descriptor.Path,
+                                                          entry.Descriptor.Priority, entry.Descriptor.Icon});
+    }
     return out;
 }
 
-bool EditorMenuRegistry::TryInvokeDirectoryItem(uint32_t commandId, const std::filesystem::path& folder) const
+bool EditorMenuRegistry::TryInvokeDirectoryItem(
+    uint32_t commandId, const std::filesystem::path& folder,
+    const std::function<void(const std::filesystem::path& created)>& revealCreated,
+    const std::function<void(std::string_view itemPath, const std::filesystem::path& folder)>& reportCreateFailed) const
 {
     const auto it = std::find_if(m_DirectoryItems.begin(), m_DirectoryItems.end(),
                                  [&](const DirectoryEntry& e) { return e.CommandId == commandId; });
-    if (it == m_DirectoryItems.end())
+    if (it == m_DirectoryItems.end() || !it->Descriptor.Action)
         return false;
-    it->Descriptor.Action(folder);
+    // The Action can register items, which moves the entries: copy what is needed before it runs.
+    const std::string itemPath = it->Descriptor.Path;
+    const auto action = it->Descriptor.Action;
+    const EditorDirectoryItemOutcome outcome = action(folder);
+    if (outcome.IsCreateFailed())
+    {
+        if (reportCreateFailed)
+            reportCreateFailed(itemPath, folder);
+    }
+    else if (!outcome.GetCreatedFile().empty() && revealCreated)
+    {
+        revealCreated(outcome.GetCreatedFile());
+    }
     return true;
 }
 
@@ -217,6 +235,37 @@ EditorCommandResult EditorMenuRegistry::InvokeCommand(uint32_t commandId, std::s
 bool EditorMenuRegistry::ConsumeDirty()
 {
     return std::exchange(m_Dirty, false);
+}
+
+std::size_t EditorMenuRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+
+    std::size_t purged = 0;
+    for (Entry& entry : m_Items)
+    {
+        if (entry.Descriptor.Action && entry.Module.Matches(moduleId, generation))
+        {
+            entry.Descriptor.Action = nullptr;
+            entry.Module = {};
+            ++entry.Generation;
+            m_Dirty = true;
+            ++purged;
+        }
+    }
+    for (DirectoryEntry& entry : m_DirectoryItems)
+    {
+        if (entry.Descriptor.Action && entry.Module.Matches(moduleId, generation))
+        {
+            entry.Descriptor.Action = nullptr;
+            entry.Module = {};
+            ++purged;
+        }
+    }
+    purged += std::erase_if(m_Commands, [moduleId, generation](const CommandEntry& entry)
+                            { return entry.Module.Matches(moduleId, generation); });
+    return purged;
 }
 
 void EditorMenuRegistry::AppendModulePins(std::string_view moduleId,

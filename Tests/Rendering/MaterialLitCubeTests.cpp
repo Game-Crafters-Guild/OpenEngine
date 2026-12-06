@@ -294,10 +294,10 @@ TEST(MaterialShaders, MaterialV2_RendersLitCube)
     Upload(*dev, lightBuf, &light, sizeof(light));
 
     ViewParamsUBO viewParams{};
-    std::memcpy(viewParams.ge_view, V.Data(), sizeof(viewParams.ge_view));
+    // The eye is in sector (0,0,0): the relative frame holds the world values.
+    std::memcpy(viewParams.ge_viewRel, V.Data(), sizeof(viewParams.ge_viewRel));
     std::memcpy(viewParams.ge_proj, P.Data(), sizeof(viewParams.ge_proj));
-    std::memcpy(viewParams.ge_viewProj, VP.Data(), sizeof(viewParams.ge_viewProj));
-    std::memcpy(viewParams.ge_prevViewProj, VP.Data(), sizeof(viewParams.ge_prevViewProj));
+    std::memcpy(viewParams.ge_prevViewProjRel, VP.Data(), sizeof(viewParams.ge_prevViewProjRel));
     const auto depthTerms = GameEngine::Engine::Renderer::ProjectionDepthTerms::Of(P);
     viewParams.ge_depthTerms[0] = depthTerms.M22;
     viewParams.ge_depthTerms[1] = depthTerms.M32;
@@ -306,9 +306,9 @@ TEST(MaterialShaders, MaterialV2_RendersLitCube)
     viewParams.ge_viewRanges[0] = kNear;
     viewParams.ge_viewRanges[1] = kFar;
     viewParams.ge_viewRanges[2] = 1.0f / std::log(kFar / kNear);
-    viewParams.ge_cameraPosWS[0] = eye.x;
-    viewParams.ge_cameraPosWS[1] = eye.y;
-    viewParams.ge_cameraPosWS[2] = eye.z;
+    viewParams.ge_cameraPosRel[0] = eye.x;
+    viewParams.ge_cameraPosRel[1] = eye.y;
+    viewParams.ge_cameraPosRel[2] = eye.z;
     viewParams.ge_screenSize[0] = static_cast<float>(kW);
     viewParams.ge_screenSize[1] = static_cast<float>(kH);
     viewParams.ge_screenSize[2] = 1.0f / static_cast<float>(kW);
@@ -395,7 +395,7 @@ TEST(MaterialShaders, MaterialV2_RendersLitCube)
         size_t Bytes;
     };
     const NamedBlock namedBlocks[] = {
-        {"Cam", camBuf, sizeof(CameraData)},
+        {"Cam", camBuf, kCameraDataGpuBytes},
         {"LightUBO", lightBuf, sizeof(light)},
         {"Light", lightBuf, sizeof(light)},
         {"ViewParams", viewBuf, sizeof(viewParams)},
@@ -486,10 +486,10 @@ TEST(MaterialShaders, MaterialV2_RendersLitCube)
     rp.depthTarget = depth;
     rp.clearColor[0] = true;
     // Non-black clear so the readback itself is verified.
-    rp.clearColorValue[0][0] = 0.05f;
-    rp.clearColorValue[0][1] = 0.07f;
-    rp.clearColorValue[0][2] = 0.11f;
-    rp.clearColorValue[0][3] = 1.0f;
+    rp.clearColorValue[0].r = 0.05f;
+    rp.clearColorValue[0].g = 0.07f;
+    rp.clearColorValue[0].b = 0.11f;
+    rp.clearColorValue[0].a = 1.0f;
     rp.colorStoreOp[0] = RenderPassDesc::StoreOp::Store;
     rp.clearDepth = true;
     rp.clearDepthValue = ReverseZ::kClearFar;
@@ -530,9 +530,9 @@ TEST(MaterialShaders, MaterialV2_RendersLitCube)
     ASSERT_NE(px, nullptr);
 
     auto toByte = [](float v) { return static_cast<uint8_t>(std::lround(Math::Clamp01(v) * 255.0f)); };
-    const uint8_t clearR = toByte(rp.clearColorValue[0][0]);
-    const uint8_t clearG = toByte(rp.clearColorValue[0][1]);
-    const uint8_t clearB = toByte(rp.clearColorValue[0][2]);
+    const uint8_t clearR = toByte(rp.clearColorValue[0].r);
+    const uint8_t clearG = toByte(rp.clearColorValue[0].g);
+    const uint8_t clearB = toByte(rp.clearColorValue[0].b);
 
     // Corner pixel: outside the cube, holds the clear colour (readback works).
     EXPECT_EQ(px[0], clearR);

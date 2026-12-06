@@ -70,9 +70,9 @@ public partial struct ShadowProxySystem : IEntitySystem
 ```
 
 ```csharp title="Switch one entity from anywhere"
-MeshRenderer renderer = ComponentType<MeshRenderer>.Get(in world, proxyId);
+MeshRenderer renderer = ComponentType<MeshRenderer>.Get(in world, proxy);
 renderer.ShadowCasting = ShadowCasting.ShadowsOnly;
-ComponentType<MeshRenderer>.Set(in world, proxyId, in renderer);
+ComponentType<MeshRenderer>.Set(in world, proxy, in renderer);
 ```
 
 `ShadowProxy` is a component of the game's own. A value outside the three modes, such as `(ShadowCasting)7`, throws `ArgumentOutOfRangeException`.

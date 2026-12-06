@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "Engine/Rendering/SceneAccelerationStructureService.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector3.h"
 #include "Rendering/Core/AccelerationStructure.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -32,8 +34,8 @@ class RenderServices;
 
 // Ray-query shadow-mask prototype (DirectionalShadowMode::RayTraced, default
 // Cascades): a client of the shared SceneAccelerationStructureService,
-// holding its own TlasSlotHandle (a cast-shadow-only, sector-filtered
-// instance set) over the service's shared BLAS pool. Rebuilt per frame from
+// holding its own TlasSlotHandle (a cast-shadow-only instance set) over
+// the service's shared BLAS pool. Rebuilt per frame from
 // GPUScene's CPU instance mirror. While every world's mode is Cascades this
 // service is never created and no pass is declared — the shipping path is
 // untouched. It claims the shared pool (holds a TLAS channel) only on frames
@@ -48,8 +50,9 @@ class RenderServices;
 //    under the flag their sun shadow disappears — an enumerated A/B diff
 //  - CBT terrain absent from the TLAS by construction (procedural, never in
 //    GPUScene); its shadow comes from its clearance map (DeclareMaskPass)
-//  - instances in a nonzero render-origin sector are skipped (counted,
-//    warned once) until the mask pass picks its working space
+//  - instances keep 32-bit world matrices (ComposeWorldModelMatrix), in every
+//    sector; one with a value that is not finite or reaches 1e6 in its matrix
+//    or bounding radius is skipped and counted as a degenerate transform
 //  - TLAS instance array is CPU-written v0; the compute writer over the
 //    instance SSBO arrives with mover epochs (G2)
 //  - BLAS compaction not yet implemented (tracked follow-up)
@@ -70,7 +73,7 @@ class RTShadowMaskService
     // pass.
     //
     // Epoch gating (G1): `casterEpoch` is the combined
-    // RenderServices::ShadowCasterContentVersion signal — the same input the
+    // RenderServices::ReadShadowCasterContentVersion signal — the same input the
     // cascade static cache keys on. An unchanged epoch with no newly-ready
     // BLAS declares no pass at all (idle ASBuild -> 0). The signal
     // over-invalidates (any vertex-mod shadow caster bumps it every frame —
@@ -125,7 +128,7 @@ class RTShadowMaskService
     Rendering::RenderGraph::RGTexture DeclareMaskPass(
         Rendering::RenderGraph::RGFrame& frame, uint32_t viewId,
         Rendering::RenderGraph::RGTexture depth, const Rendering::CameraData& cam,
-        const float* lightDirTowardLightWS, float maxShadowDistance, float distanceFadeFraction,
+        const Mathematics::Vector3& lightDirTowardLightWS, float maxShadowDistance, float distanceFadeFraction,
         float lightAngularDiameterDegrees, bool accumulatesHistory,
         Components::RayTracedShadowQuality quality, const TerrainShadowMap* terrainShadow);
 
@@ -141,6 +144,13 @@ class RTShadowMaskService
     uint32_t GetLastTlasInstanceCount() const { return m_LastInstanceCount; }
 
   private:
+    friend struct RTShadowMaskServiceTestAccess;
+
+    // The matrix the mask pass rebuilds a pixel's world position and ray origin with: the rotation of the
+    // inverse view and the camera's stored eye rounded once to fp32, the 32-bit world frame of the TLAS instances
+    // (ComposeWorldModelMatrix).
+    static Mathematics::Matrix4x4 WorldFromView(const Rendering::CameraData& camera);
+
     void LoadMaskShader();
     void LoadDenoiseShader();
     // Declare the plane-aware spatial denoise over `rawMask`, returning the
@@ -210,7 +220,7 @@ class RTShadowMaskService
     std::unique_ptr<Rendering::ShaderMeta> m_MaskMeta;
     Rendering::DescriptorSetLayoutDesc m_MaskSet0Layout{};
     Rendering::SamplerHandle m_MaskSampler{};
-    // Bilinear reads of the terrain's clearance map and height texture.
+    // Bilinear reads of the terrain's clearance map, ground map and lit field.
     Rendering::SamplerHandle m_TerrainSampler{};
 
     // ── Denoise pass (soft-shadow completion) ──

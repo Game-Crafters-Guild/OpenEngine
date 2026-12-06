@@ -41,11 +41,15 @@
 	min-width: 0;
 }
 
+/* A row narrower than 360 px wraps the detail onto a line of its own below the mark and the name,
+   so the finding and the fix take the row's whole width (see .setup-step-detail). */
 .setup-step-row {
 	display: flex;
 	flex-direction: row;
+	flex-wrap: wrap;
 	align-items: flex-start;
 	column-gap: 10px;
+	row-gap: var(--ui_spacing_sm);
 	padding: 8px 10px;
 	min-width: 0;
 }
@@ -96,12 +100,14 @@
 	font-size: 13px;
 }
 
+/* 184 px is the narrowest detail column beside the name: with the 20 px padding, the 16 px mark, the
+   120 px name and two 10 px gaps, a row narrower than 360 px puts the detail on its own line. */
 .setup-step-detail {
 	display: flex;
 	flex-direction: column;
 	flex: 1 1 0px;
 	row-gap: 6px;
-	min-width: 0;
+	min-width: 184px;
 }
 
 /* A path breaks inside itself at the column's edge, as the inspector's source path does. */

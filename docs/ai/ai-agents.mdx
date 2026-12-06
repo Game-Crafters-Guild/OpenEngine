@@ -9,13 +9,34 @@ An **AI agent** is an entity with an `AiAgent` component. On each AI tick that i
 
 The AI ticks on the world's fixed-step simulation clock. One AI tick is a fixed number of simulation steps: the step rate divided by `AiClock::RateHz`, rounded. The rate is 20 ticks per second by default, so at 60 steps per second the AI ticks on every third step. Every count in an agent (`NextTick`, `EnteredTick`, `Cadence`) is in AI ticks.
 
-An agent decides every `Cadence` AI ticks. Its first decision comes at its entity index modulo `Cadence`, so many agents with one cadence spread their decisions over the ticks.
+In the editor, agents act only in Play: in edit mode no AI tick runs, no agent decides and no command runs. Press Play to see the agents act.
+
+An agent decides every `Cadence` AI ticks. Its first decision comes at its entity index modulo `Cadence`, so many agents with one cadence spread their decisions over the ticks. Agents that [decide with their group](#agents-that-decide-together) decide on the ticks of the group instead.
 
 To make an agent react now, wake it. A woken agent decides on the next AI tick, whatever its cadence, and then decides every `Cadence` ticks again. Call `Wake` on the main thread, for example in a command or in a game system:
 
 ```cpp
 world.GetComponentForWrite<Components::AiAgent>(guard)->Wake();
 ```
+
+### Agents that decide together
+
+The agents of one owner, for example the economy, army, and scout agents of one player, must read one state of the world when they decide, or their orders do not agree. Put them in one [group](#groups-and-memory-records) and set `DecideWithGroup` on each of them. Each one then decides on the AI ticks of its group: the ticks whose number modulo the agent's `Cadence` is the group's `AiGroup::TickKey` modulo `Cadence`.
+
+```cpp
+Components::AiAgent agent;
+agent.Program = economyProgram;
+agent.Cadence = 24;
+agent.Group = player;         // an entity with an AiGroup component
+agent.DecideWithGroup = true; // decide on the AI ticks of the player's group
+world.Create(agent);
+```
+
+- The agents of one group with one `Cadence` decide on the same AI ticks, so they read the same world, the same group knowledge, and the same events, and `AiApplySystem` carries out their commands after all of them decided. A `CallingThread` input reads only the AI components of its own agents too: the agents of another program of the group may have decided earlier in the same tick. When the cadences differ, make each a multiple of the smallest: an agent with `Cadence` 8 then decides on every second tick of an agent with `Cadence` 4.
+- The ticks come from the group, not from its agents. A new agent that joins the group decides on the group's ticks from its first decision, and an agent that leaves or is destroyed does not move them. The engine sets `TickKey` from the group entity at the first decision of such an agent, so the groups spread over the ticks; set `TickKey` yourself to put two groups on the same ticks. A copy of a group keeps `TickKey`: set it to 0 on the copy to give it its own ticks. A save keeps `TickKey`, so the group keeps its ticks after a load.
+- A woken agent decides on the next AI tick and then on the group's ticks again. An agent that decided before it joined decides once more on its own tick, then on the group's ticks. After a change of `Cadence`, the agent can decide once on a tick of its own before it is back on the group's ticks.
+- The cost: the agents that decide with one group decide on one tick, so their load is not spread over the ticks. Use it for the few agents of one owner that must agree. Leave it off for the many agents of a faction, a squad, or a herd that only share its knowledge: they keep the spread by entity index.
+- An agent with `DecideWithGroup` whose `Group` is not an entity with an `AiGroup` decides on ticks of its own, and `AiDecideSystem` logs one warning that names the fix.
 
 The engine runs four systems in the `Early` phase on the simulation cadence, in this order:
 
@@ -32,20 +53,20 @@ Each of the four systems runs alone: no other system runs at the same time. So a
 
 Game code registers its functions in `AiRegistry` once, on the main thread, before the world runs. Each registration returns the id a program uses. A registration with a null function, or a task with no `Tick`, logs an error and returns `AiRegistry::kNoId`; `AddProgram` and `IssueCommand` refuse that id.
 
-Give a task (`AiTaskDefinition::Name`) or an input (the third argument of `RegisterInput`) a name when an [option set](./ai-option-sets.mdx) file names it. A second registration of a name logs an error and returns `AiRegistry::kNoId`, except from a reload of the module that registered it. After the engine removes a name's entry, any module can register the name again, and the name keeps its id.
+Give a task (`AiTaskDefinition::Name`) or an input (the third argument of `RegisterInput`) a name when an [option set](./ai-option-sets.mdx) file names it. Give a command a name (the second argument of `RegisterCommand`) when a C# task gives it; an empty name keeps a command that only code with its id gives. A second registration of a name logs an error and returns `AiRegistry::kNoId`, except from a reload of the module that registered it. After the engine removes a name's entry, any module can register the name again, and the name keeps its id.
 
 A game module's registrations belong to the module. When the module reloads, a name that the new code registers again keeps its id, so programs and agents run the new code with no change. The engine removes the inputs, tasks, sensors, and commands that the new code does not register again before it unloads the old code. When a module load fails, the engine removes what that load registered and gives back the entries it replaced. An agent whose program uses a removed task or input does not decide, and `AiDecideSystem` logs one error that names the program. `AiApplySystem` skips a command whose type was removed and logs one error for that type.
 
 | Function | Signature | Runs |
 |---|---|---|
-| Input | `void(const ECS::World&, std::span<const ECS::EntityHandle> agents, std::span<float32> out)` | Each AI tick, for the due agents of a program. Fills `out[i]` for `agents[i]`. `AiInputThreading` sets the thread. |
-| Task | `AiTaskDefinition`: `Enter`, `Tick`, and `Exit` | On a job thread, for one agent. `Tick` returns `Running`, `Succeeded`, or `Failed`. |
+| Input | `void(const ECS::World&, std::span<const ECS::EntityHandle> agents, std::span<float32> out)` | Each AI tick, for the due agents of a program. Fills `out[i]` for `agents[i]`. `AiCallThreading` sets the thread. |
+| Task | `AiTaskDefinition`: `Enter`, `Tick`, `Exit`, and `Arguments` (see [Arguments](./ai-state-trees.mdx#arguments)) | On a job thread, for one agent. `Tick` returns `Running`, `Succeeded`, or `Failed`. |
 | Sensor | `void(ECS::World&, ECS::EntityHandle group, AI::RecordStore& records, uint32 tick)` | Once per group per AI tick, on the main thread, before the decisions. Writes what the group sees into its records. |
 | Command | `void(ECS::World&, ECS::EntityHandle agent, const AiCommand&)` | On the main thread, in entity order. |
 
-Register an input with `AiInputThreading::JobThreads` when it is safe on a job thread. Then each job calls it for its own agents, beside the scoring, and many jobs call it at the same time. Such an input only reads. It does not add or remove entities or components, and it keeps no state of its own. Every registration names its threading. An input registered with `AiInputThreading::CallingThread` runs once for all due agents of the program, on the thread that runs `AiDecideSystem`, before the jobs start.
+Register an input with `AiCallThreading::JobThreads` when it is safe on a job thread. Then each job calls it for its own agents, beside the scoring, and many jobs call it at the same time. Such an input only reads. It does not add or remove entities or components, and it keeps no state of its own. Every registration names its threading. An input registered with `AiCallThreading::CallingThread` runs once for all due agents of the program, on the thread that runs `AiDecideSystem`, before the jobs start.
 
-A task reads the world through `AiTaskContext::GetWorld` and changes nothing but its own agent. Of the AI components (`AiAgent`, `AiStateTree`, the cells and `AiPathTrace`), a task or a `JobThreads` input reads only those of its own agents: the jobs of the other agents write theirs at the same time. It acts through `AiTaskContext::IssueCommand`, at most four commands per decision. `IssueCommand` drops a command whose `Type` is not an id that `RegisterCommand` returned, and logs one error for each such type. `AiApplySystem` skips the remaining commands of an agent that an earlier command destroyed; a command checks that its own target still exists.
+A task reads the world through `AiTaskContext::GetWorld` and changes nothing but its own agent. Of the AI components (`AiAgent`, `AiStateTree`, the cells and `AiPathTrace`), a task or a `JobThreads` input reads only those of its own agents: the jobs of the other agents write theirs at the same time. It acts through `AiTaskContext::IssueCommand`, at most four commands per decision. `IssueCommand` drops a command whose `Type` is not an id that `RegisterCommand` returned, and logs one error for each such type. `AiApplySystem` skips the remaining commands of an agent that an earlier command destroyed; a command checks that its own target still exists. The C# commands of an AI tick run after its C++ commands, with the same rule for an agent that is gone ([A command](../scripting/ai-names-in-csharp.mdx#a-command)).
 
 :::::tabs
 ::::tab[C++]
@@ -84,11 +105,11 @@ void ApplyEat(ECS::World& world, ECS::EntityHandle, const AIECS::AiCommand& comm
 uint16 RegisterGatherer()
 {
     AIECS::AiRegistry& registry = AIECS::AiRegistry::Get();
-    g_EatCommand = registry.RegisterCommand(&ApplyEat);
+    g_EatCommand = registry.RegisterCommand(&ApplyEat, "Eat");
 
     AIECS::AiProgram program;
     // ReadHunger only reads a component, so it is safe on job threads.
-    program.ColumnInputs = {registry.RegisterInput(&ReadHunger, AIECS::AiInputThreading::JobThreads)};
+    program.ColumnInputs = {registry.RegisterInput(&ReadHunger, AIECS::AiCallThreading::JobThreads)};
     program.Options.Curves.push_back(AI::ResponseCurve::FromPreset(AI::CurvePreset::Linear, 1.0f, 0.5f));
     program.Options.Considerations.push_back({.Min = 0.0f, .Max = 1.0f, .Column = 0, .Curve = 0});
     program.Options.Options.push_back({.Weight = 1.0f,
@@ -109,8 +130,8 @@ world.Create(agent, Hunger{0.9f}, Meals{});
 ::::
 ::::tab[C#]
 
-:::caution[C# binding pending]
-No managed call yet. Register inputs, tasks, sensors, and commands from native C++.
+:::note
+A C# class provides the tasks of a state-tree program, inputs, conditions, events and commands ([AI tasks, inputs, conditions, events and commands in C#](../scripting/ai-names-in-csharp.mdx)). Register sensors and the tasks of an option set from native C++. A game module registers a command under its name with `GE_REGISTER_AI_COMMAND(kEatCommand, ApplyEat, "Eat")` from `GameSDK/AiNames.h`, so a C# task can give it.
 :::
 
 ::::
@@ -145,10 +166,10 @@ A world that runs the AI systems needs `AIECS::RegisterAiWorldHooks(world)` once
 
 A group has two parts:
 
-- **Memory records**: one record per subject that a sensor saw, with its owner, kind, position, strength, two game values, and the first and last AI tick it was seen. A sensor writes a sighting with `RecordStore::Observe`. When the store is full, a new subject replaces the record seen longest ago.
+- **Memory records**: one record per subject that a sensor saw, with its owner, kind, position, strength, two game values, and the first and last AI tick it was seen. A subject and an owner are 64-bit ids that the game chooses. For an entity, use the id of its handle. The position is a `Mathematics::WorldPosition`, exact at any distance from the world origin: set the sighting's `Position` from the subject's `WorldTransform::Position` as it is. A sensor writes a sighting with `RecordStore::Observe`. When the store is full, a new subject replaces the record seen longest ago.
 - **The plan**: 4-byte cells that the group's agents share, for example the gold that a build reserved, so two agents do not spend the same gold.
 
-On each AI tick, `AiKnowledgeSystem` runs every sensor for each group, in entity order, and then removes the records not seen for more than `ForgetTicks`. A sensor that sees an area can call `RecordStore::ClearSeenArea` after its sightings: the records in that area that no sighting renewed are removed, because the subject is not there now. Set `ClearOnSight` to false to keep them.
+On each AI tick, `AiKnowledgeSystem` runs every sensor for each group, in entity order, and then removes the records not seen for more than `ForgetTicks`. A sensor that sees an area can call `RecordStore::ClearSeenArea(center, radius, tick)` after its sightings, with the center as a `WorldPosition`: the records in that area that no sighting renewed are removed, because the subject is not there now. `ClearSeenArea` measures the distance to the center in double precision, so the edge of the area stays exact far from the world origin too. Set `ClearOnSight` to false to keep them.
 
 A sensor reads only what its group may know. For example, a faction's sensor reads the units that its own units can see, not every unit in the world.
 
@@ -162,7 +183,7 @@ An agent keeps its own memory in **cells**: 4-byte values that its tasks read an
 | `AiCellsMedium` | 20 | 80 | a unit with a target and a few timers |
 | `AiCellsLarge` | 64 | 256 | a commander or a first-person enemy |
 
-An agent has at most one of the three. An agent with none gets an empty span. A task writes the order it issued into a cell, so the next decision knows what it asked for without reading the component it asked to change. Store a `float32` with `std::bit_cast<uint32>` and an `ECS::EntityHandle` in one cell.
+An agent has at most one of the three. An agent with none gets an empty span. A task writes the order it issued into a cell, so the next decision knows what it asked for without reading the component it asked to change. Store a `float32` in one cell with `std::bit_cast<uint32>`. An `ECS::EntityHandle` takes two cells that follow each other: write it with `AIECS::WriteEntityCells` and read it with `AIECS::ReadEntityCells`, from `AIECS/Components/AiCells/AiCells.h`. To keep the entity through a scene save, add its first cell to the option set's `entityCells`.
 
 ## How an option is chosen
 
@@ -187,7 +208,7 @@ A response curve is baked to 64 samples, from a preset (`Linear`, `Polynomial`, 
 
 ## The task lifecycle
 
-When the chosen option changes, the task of the old option gets `Exit` with `Preempted`, and the task of the new option gets `Enter`. `Tick` then runs on each decision while the option is active. When `Tick` returns `Succeeded` or `Failed`, the task gets `Exit` with `Completed` or `Failed`, and the agent chooses again at its next decision. When `AiAgent::Program` changes, the next decision gives the active option's task `Exit` with `Preempted`, then chooses from the options of the new program. To make the agent choose again at its next decision, set `AiAgent::RestartRequested`: that decision gives the active option's task `Exit` with `Preempted`, chooses again and clears the request. The next decision can come up to `Cadence` AI ticks later; call `AiAgent::Wake` as well to make it come on the next AI tick. `AiAgent::PathProgram` records the program of the active option; the engine writes it, and a game never does.
+When the chosen option changes, the task of the old option gets `Exit` with `Preempted`, and the task of the new option gets `Enter`. `Tick` then runs on each decision while the option is active. When `Tick` returns `Succeeded` or `Failed`, the task gets `Exit` with `Completed` or `Failed`, and the agent chooses again at its next decision. When `AiAgent::Program` changes, the next decision gives the active option's task `Exit` with `Preempted`, then chooses from the options of the new program. When it changes to `AiAgent::kNoProgram`, the next AI tick gives the active option's task `Exit` with `Preempted`, and the agent then does not decide. To make the agent choose again at its next decision, set `AiAgent::RestartRequested`: that decision gives the active option's task `Exit` with `Preempted`, chooses again and clears the request. The next decision can come up to `Cadence` AI ticks later; call `AiAgent::Wake` as well to make it come on the next AI tick. `AiAgent::PathProgram` records the program of the active option; the engine writes it, and a game never does.
 
 ## The decision trace
 
@@ -202,15 +223,16 @@ Add `AiTrace` to an agent to keep its last 64 decisions. The trace works in ever
 
 The records have no padding, so two traces compare byte for byte. A determinism test runs a world twice with one seed and compares the traces.
 
-In the editor, the `get_ai_trace` tool reads the trace of an agent in the open scene: `node mcp/ge.mjs get_ai_trace --entity-id 42 --ticks 8`. `ticks` is the number of newest decisions to return, from 1 to 64 (64 when you omit it). The reply holds `entityId`, `recorded` (the decisions since `AiTrace` was added), and `records`, oldest first. Each record has `tick`, `enteredTick`, `program`, `previous` and `chosen` (option indices, `null` when there is none), `score`, `outcome` (`none`, `running`, `succeeded`, or `failed`), `commandCount`, and `commands` (the first two orders, each with `type`, `targetEntityId`, and `argument`). The trace keeps the chosen option's score only, so the reply does not hold the scores of the other options. The tool refuses an entity that has no `AiTrace` and tells you to add the component.
+In the editor, the `get_ai_trace` tool reads the trace of an agent in the open scene: `node mcp/ge.mjs get_ai_trace --entity-id 42:1 --ticks 8`, where `42:1` is the entity's text as `get_scene_hierarchy` returns it. `ticks` is the number of newest decisions to return, from 1 to 64 (64 when you omit it). The reply holds `entityId`, `recorded` (the decisions since `AiTrace` was added), and `records`, oldest first. Each record has `tick`, `enteredTick`, `program`, `previous` and `chosen` (option indices, `null` when there is none), `score`, `outcome` (`none`, `running`, `succeeded`, or `failed`), `commandCount`, and `commands` (the first two orders, each with `type`, `targetEntityId`, and `argument`). The trace keeps the chosen option's score only, so the reply does not hold the scores of the other options. The tool refuses an entity that has no `AiTrace` and tells you to add the component.
 
 ## Save and load
 
 A scene save keeps the AI state of each entity, and a load into a cleared world continues from it. A game keeps the save in a save slot ([Save files](../scripting/save-files.mdx)). The save keeps:
 
-- `AiAgent`: the program, `NextTick`, `EnteredTick`, `Cadence`, the active option with its score and its program (`PathProgram`), and the draw seed. The save does not keep `RestartRequested`. Each program saves as its `AiProgram::StableId`: the GUID of its option-set asset, so compile the option set with `AiRegistry::CompileProgram` before the scene loads. A program you build in code and add with `AddProgram` has no stable id unless you set `StableId` to a fixed GUID first; the save does not keep a program with no stable id, logs one warning for it, and its agents do not decide after the load. When the option set has fewer options than the saved active option needs, the agent chooses again at its next decision. A copy of an agent keeps its draw seed: set `DrawSeed` to 0 on the copy to give it its own.
-- The agent cells. The cells in the option set's `entityCells` save as entity references.
-- `AiGroup`: its settings, the plan cells, and the memory records in their order, with their first and last AI tick. Set `IdsAreEntities` on a group whose record subjects and owners are entity ids: they then save as entity references. Without it, a record's subject and owner save as numbers, and a load keeps the numbers as they are. A load keeps at most `RecordCapacity` records and logs a warning when the save has more.
+- `AiAgent`: the program, `NextTick`, `EnteredTick`, `Cadence`, the active option with its score and its program (`PathProgram`), and the draw seed. The save does not keep `RestartRequested`. Each program saves as its stable id (`AiProgram::StableId`): the GUID of its option-set asset, or of its `.scribe` asset for a state-tree program. The load uses the program that has that stable id when your game has added it. Else it loads the asset with that GUID and compiles it, with no game code. Until the asset loads, the agent keeps its saved active option and does not decide, and the log has one line for the program that says what it waits for. When the asset does not load or its program does not compile, the program stays pending, the log has the errors of the load or of the compile and then one error that names the asset, and the engine asks for the asset again after the next change to the AI registrations, or at the next start. A program you build in code and add with `AddProgram` has no stable id unless you set `StableId` to a fixed GUID first. The load then finds your program by that GUID, so add it before the scene loads. The save does not keep a program with no stable id, logs one warning for it, and its agents do not decide after the load. When the program has fewer options than the saved active option needs, the agent chooses again at its next decision, and the log has one warning that names the agent and the program. A copy of an agent keeps its draw seed: set `DrawSeed` to 0 on the copy to give it its own. The agent's `Group` saves as a reference to the group entity, with `DecideWithGroup`. A group entity that is not in the save loads as no group.
+- The agent cells. The two cells from each first cell in the program's `entityCells` (of the option set or of the [state-tree file](./ai-state-trees.mdx#save-and-load)) save as one entity reference.
+- `AiStateTree`: the active path of a state-tree agent, with the ticks and the task progress of each state ([Save and load](./ai-state-trees.mdx#save-and-load)).
+- `AiGroup`: its settings with `TickKey`, the plan cells, and the memory records in their order, with their first and last AI tick. Set `IdsAreEntities` on a group whose record subjects and owners are entity ids: they then save as entity references. Without it, a record's subject and owner save as numbers, and a load keeps the numbers as they are. The save writes a 64-bit id as the signed number with the same bits, so an id of 2^63 or more saves as a negative number and loads as the same id. A record's position saves as `(x, y, z)` in doubles, the form of `Transform.position`, and loads back as the same value. A load keeps at most `RecordCapacity` records and logs a warning when the save has more.
 
 Save with `SceneWriteOptions::writeSimulationTick`, so the AI ticks in the save stay correct after the load. A load into a world that is not cleared keeps the world's tick; an agent whose saved ticks are past it gets its ticks set to the current AI tick, with one warning, and decides within its cadence. Each cooldown of that agent ends at most `CooldownTicks` after the current AI tick. A cell or a record owner that refers to an entity that is not in the save loads as an invalid handle, and the load drops a record whose subject is not in the save. The save does not keep `AiClock`: set `Seed` and `RateHz` again after the load. With the same seed, a loaded agent makes the same decisions as the saved agent, also with a `NoiseMargin`.
 

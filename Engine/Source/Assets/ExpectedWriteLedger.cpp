@@ -35,7 +35,7 @@ namespace
 {
 bool KeyIsWithin(const std::string& key, const std::string& root)
 {
-    if (key.size() < root.size() || key.compare(0, root.size(), root) != 0)
+    if (!key.starts_with(root))
         return false;
     return key.size() == root.size() || key[root.size()] == '/';
 }

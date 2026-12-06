@@ -1,12 +1,6 @@
-// The height fog in front of what a screen pixel shows, from the view depth: the sky fill where the
-// depth is the cleared far plane, the fog at the surface's distance elsewhere. For the passes that
-// work on the resolved scene after the surfaces took their own fog (the cloud composites, which put
-// a cloud in front of what a pixel shows, and the fog glow), so they agree with the term each
-// surface evaluated. One depth per pixel (sample 0 of a multisampled depth).
-//
-// The includer declares, before this file: the ViewParams block (its core prefix) under the instance
-// name ViewParams, and what height_fog_term.glsl asks for (the HeightFogParams block and
-// GE_HEIGHT_FOG_BACKDROP).
+// The height fog in front of a screen pixel, from its depth, for the passes that work on the resolved scene (cloud
+// composites, fog glow), so they agree with the term each surface evaluated. Declare first the whole ViewParams block
+// as ViewParams (the relative frame is past the core prefix) and what height_fog_term.glsl asks for.
 #ifndef GE_HEIGHT_FOG_PIXEL_GLSL
 #define GE_HEIGHT_FOG_PIXEL_GLSL
 
@@ -22,12 +16,12 @@ void GE_HeightFogAtPixel(vec2 uv, float rawDepth, out vec3 scattering, out float
     vec2 ndc = vec2(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
     vec4 pV = ViewParams.ge_invProj * vec4(ndc, rawDepth, 1.0);
     pV.xyz /= max(pV.w, 1e-6);
-    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_view)) * normalize(pV.xyz));
-    vec3 originWS = ViewParams.ge_cameraPosWS.xyz;
+    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_viewRel)) * normalize(pV.xyz));
+    vec3 eyeRel = ViewParams.ge_cameraPosRel.xyz;
     if (sky)
-        GE_HeightFogSky(originWS, viewDirWS, ViewParams.ge_viewRanges.y, uv, scattering, transmittance);
+        GE_HeightFogSky(eyeRel, viewDirWS, ViewParams.ge_viewRanges.y, uv, scattering, transmittance);
     else
-        GE_HeightFogSurface(originWS, viewDirWS, length(pV.xyz), uv, scattering, transmittance);
+        GE_HeightFogSurface(eyeRel, viewDirWS, length(pV.xyz), uv, scattering, transmittance);
 }
 
 #endif // GE_HEIGHT_FOG_PIXEL_GLSL

@@ -1,11 +1,15 @@
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 
+#include "PageStreaming/Height/HeightmapMipChain.h"
+
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
 #include "Terrain/Heightfield.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <numbers>
 
 namespace GameEngine::PageStreaming
@@ -44,6 +48,39 @@ float64 PlanetGnomonic(int64 index, uint32 level, uint32 level0Samples)
 
 // The sample steps from a page's region to its farthest apron sample: one along each axis.
 constexpr float64 kApronSteps = 2.0;
+
+// The mip m + f that a level of `levelIntervals` over `latticeMeters` reads on a heightmap axis of `samples` over
+// `heightmapMeters`: m is the coarsest mip with no fewer intervals per meter than the level, f the level's place
+// toward m + 1 in log2 of their interval counts. f is 0 on the last mip and at an exact count, as in the store.
+float64 AxisMip(uint32 samples, float64 heightmapMeters, float64 levelIntervals, float64 latticeMeters)
+{
+    // Both sides of each comparison are products of the inputs, so a tie compares equal.
+    const float64 levelProduct = levelIntervals * heightmapMeters;
+    uint32 mip = 0;
+    uint32 mipSamples = samples;
+    while (mipSamples > 2u && static_cast<float64>(mipSamples / 2u) * latticeMeters >= levelProduct)
+    {
+        mipSamples = mipSamples / 2u + 1u;
+        ++mip;
+    }
+    if (mipSamples <= 2u)
+        return mip;
+    // Below 1, because mip m + 1 has fewer intervals per meter than the level. Below 0 only on mip 0 of a
+    // heightmap coarser than the level.
+    const float64 intervals = static_cast<float64>(mipSamples - 1u);
+    const float64 fraction = std::log2(intervals * latticeMeters / levelProduct) /
+                             std::log2(intervals / static_cast<float64>(mipSamples / 2u));
+    return static_cast<float64>(mip) + std::max(fraction, 0.0);
+}
+
+// The factor from a heightmap's UV to its mip `mip`'s UV along an axis of `samples` (the mip's
+// `mipSamples`), so the mip's sample j stays at the heightmap's sample j * 2^mip.
+float32 MipUvScale(uint32 samples, uint32 mipSamples, uint32 mip)
+{
+    if (mipSamples < 2u)
+        return 0.0f;
+    return static_cast<float32>(samples - 1u) / (static_cast<float32>(1u << mip) * static_cast<float32>(mipSamples - 1u));
+}
 
 } // namespace
 
@@ -138,7 +175,8 @@ bool GeneratedHeightPageProvider::FillPlanetWindow(const PageAddress& address, u
                                                           sample.Z << address.Level, level0Samples);
             }
             else
-                directions[i] = GnomonicFaceDirection(address.Face, columns[i], rows[row]);
+                directions[i] =
+                    static_cast<Mathematics::Vector3>(GnomonicFaceDirection(address.Face, columns[i], rows[row]));
         }
         m_Planet.HeightRow(directions, minResolvedArc, outSamples.subspan(rowStart, stride));
     }
@@ -147,12 +185,58 @@ bool GeneratedHeightPageProvider::FillPlanetWindow(const PageAddress& address, u
 
 GeneratedHeightPageProvider::GeneratedHeightPageProvider(const GeneratedHeightLattice& lattice)
     : m_Lattice(lattice)
+    , m_NoiseFrame(lattice.Noise, {lattice.NoiseAnchorX, lattice.NoiseAnchorZ})
 {
     if (lattice.TileSamples < 2 || lattice.TilesX == 0 || lattice.TilesZ == 0 || !(lattice.TileWorldSize > 0.0f))
         return;
     const uint32 interval = lattice.TileSamples - 1u;
     m_Levels = BuildPageStoreLevels(lattice.TilesX * interval + 1u, lattice.TilesZ * interval + 1u);
     m_Level0Spacing = lattice.TileWorldSize / static_cast<float32>(interval);
+    if (lattice.Source == GeneratedHeightSource::Heightmap && lattice.Heightmap &&
+        !lattice.Heightmap->Mip(0).IsEmpty() && lattice.AuthoredSizeX > 0.0f && lattice.AuthoredSizeZ > 0.0f)
+        BuildHeightmapReads();
+}
+
+GeneratedHeightPageProvider::HeightmapMipRead::HeightmapMipRead(const HeightmapMipChain& chain, uint32 mip)
+    : Mip(&chain.Mip(mip)),
+      ScaleU(MipUvScale(chain.Mip(0).GetWidth(), Mip->GetWidth(), mip)),
+      ScaleV(MipUvScale(chain.Mip(0).GetHeight(), Mip->GetHeight(), mip))
+{
+}
+
+float32 GeneratedHeightPageProvider::HeightmapMipRead::Sample(float32 u, float32 v) const
+{
+    return Mip->SampleBilinear(u * ScaleU, v * ScaleV);
+}
+
+void GeneratedHeightPageProvider::BuildHeightmapReads()
+{
+    const HeightmapMipChain& chain = *m_Lattice.Heightmap;
+    const uint32 width = chain.Mip(0).GetWidth();
+    const uint32 height = chain.Mip(0).GetHeight();
+    const uint32 lastMip = chain.MipCount() - 1u;
+    const uint32 interval = m_Lattice.TileSamples - 1u;
+    const float64 latticeX = static_cast<float64>(m_Lattice.TilesX) * m_Lattice.TileWorldSize;
+    const float64 latticeZ = static_cast<float64>(m_Lattice.TilesZ) * m_Lattice.TileWorldSize;
+
+    // Level 0 reads the heightmap itself (the tile fill's value). Level k reads between two mips by its spacing
+    // on the heightmap's finer axis: the coarser axis of a heightmap with unequal spacing blurs more.
+    m_HeightmapReads.resize(m_Levels.size(), HeightmapLevelRead{HeightmapMipRead(chain, 0)});
+    for (std::size_t level = 1; level < m_Levels.size(); ++level)
+    {
+        const float64 levelScale = static_cast<float64>(1u << level);
+        const float64 mip =
+            std::max(AxisMip(width, m_Lattice.AuthoredSizeX, m_Lattice.TilesX * interval / levelScale, latticeX),
+                     AxisMip(height, m_Lattice.AuthoredSizeZ, m_Lattice.TilesZ * interval / levelScale, latticeZ));
+        const uint32 finer = std::min(static_cast<uint32>(mip), lastMip);
+        HeightmapLevelRead& read = m_HeightmapReads[level];
+        read.Finer = HeightmapMipRead(chain, finer);
+        if (finer < lastMip && mip > static_cast<float64>(finer))
+        {
+            read.Coarser = HeightmapMipRead(chain, finer + 1u);
+            read.CoarserWeight = static_cast<float32>(mip - static_cast<float64>(finer));
+        }
+    }
 }
 
 float32 GeneratedHeightPageProvider::WorldX(uint32 level0Index) const
@@ -178,12 +262,10 @@ bool GeneratedHeightPageProvider::FillPage(const PageAddress& address, std::span
     if (m_Planet.HeightRow)
         return FillPlanetWindow(address, kPageApronSamples, outSamples, {});
 
-    const Terrain::HeightfieldData* heightmap = m_Lattice.Heightmap.get();
     const bool heightmapSource = m_Lattice.Source == GeneratedHeightSource::Heightmap;
     if (m_Lattice.Source == GeneratedHeightSource::Flat ||
         (m_Lattice.Source == GeneratedHeightSource::Function && !m_Lattice.FunctionRow) ||
-        (heightmapSource && (!heightmap || heightmap->IsEmpty() || !(m_Lattice.AuthoredSizeX > 0.0f) ||
-                             !(m_Lattice.AuthoredSizeZ > 0.0f))))
+        (heightmapSource && m_HeightmapReads.empty()))
     {
         std::fill(outSamples.begin(), outSamples.end(), 0.0f);
         return true;
@@ -224,14 +306,20 @@ bool GeneratedHeightPageProvider::FillPage(const PageAddress& address, std::span
         {
             // The tile fill's footprint UV (TerrainECS FillTiledBaseRegion): the offset from the
             // terrain's corner over the authored size, clamped where the tile grid overhangs it.
+            // Level 0's mip is the heightmap at a scale of 1, so its read is the tile fill's.
+            const HeightmapLevelRead& read = m_HeightmapReads[address.Level];
             const float32 v = Math::Clamp01((worldZ - m_Lattice.TerrainOriginZ) / m_Lattice.AuthoredSizeZ);
             for (uint32 i = 0; i < kPageStrideSamples; ++i)
-                out[i] = heightmap->SampleBilinear(
-                    Math::Clamp01((rowWorldX[i] - m_Lattice.TerrainOriginX) / m_Lattice.AuthoredSizeX), v);
+            {
+                const float32 u = Math::Clamp01((rowWorldX[i] - m_Lattice.TerrainOriginX) / m_Lattice.AuthoredSizeX);
+                const float32 finer = read.Finer.Sample(u, v);
+                out[i] = read.CoarserWeight > 0.0f ? Math::Lerp(finer, read.Coarser.Sample(u, v), read.CoarserWeight)
+                                                   : finer;
+            }
             continue;
         }
         for (uint32 i = 0; i < kPageStrideSamples; ++i)
-            out[i] = Terrain::SampleWorldSpaceNoise(rowWorldX[i], worldZ, m_Lattice.Noise, minResolvedCell);
+            out[i] = Terrain::SampleWorldSpaceNoise(m_NoiseFrame, {rowWorldX[i], worldZ}, minResolvedCell);
     }
     return true;
 }

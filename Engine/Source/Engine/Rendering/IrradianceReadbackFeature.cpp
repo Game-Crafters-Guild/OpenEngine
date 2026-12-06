@@ -3,7 +3,9 @@
 #include "Components/Rendering/LightPhotometry.h"
 #include "Engine/Rendering/IEnvironmentSource.h" // complete type for ImageBasedLightingFeature's unique_ptr
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
+#include "Mathematics/CubeFaces.h"
 #include "Mathematics/HalfFloat.h"
+#include "Mathematics/Vector3.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/PassPhase.h"
 #include "Types/ColorUtils.h"
@@ -62,6 +64,16 @@ void MeanTexelRgb(const uint8_t* slot, float outRgb[3])
     for (uint32_t c = 0; c < 3; ++c)
         outRgb[c] /= kTexelCount;
 }
+
+// The first texel, on one axis of a face `cubeSize` texels wide, of the block that straddles the face
+// coordinate `coordinate` (0 to 1). Near an edge the block stays inside the face, so its center is then
+// up to one texel from the coordinate; the irradiance changes little over one texel.
+uint32_t BlockOrigin(float coordinate, uint32_t cubeSize)
+{
+    const float center = std::round(coordinate * static_cast<float>(cubeSize));
+    const float origin = center - static_cast<float>(IrradianceReadbackFeature::kTexelSpan / 2u);
+    return static_cast<uint32_t>(std::clamp(origin, 0.0f, static_cast<float>(cubeSize - IrradianceReadbackFeature::kTexelSpan)));
+}
 } // namespace
 
 IrradianceReadbackFeature::IrradianceReadbackFeature() = default;
@@ -80,13 +92,15 @@ void IrradianceReadbackFeature::DeclareRestingCopy(Rendering::IDevice& device,
     const Rendering::RenderGraph::RGTexture restingCube = frame.ImportExternalTexture(
         "IBL_Irradiance", ibl.GetIrradianceCube(), Rendering::ResourceState::ShaderResource,
         Rendering::TextureFormat::R16G16B16A16_FLOAT, 1, ImageBasedLightingFeature::kNumCaptureFaces);
-    DeclareCopy(device, frame, restingCube, ImageBasedLightingFeature::kIrradianceSize, ibl.GetLastBakedDigest());
+    DeclareCopy(device, frame, restingCube, ImageBasedLightingFeature::kIrradianceSize, ibl.GetSkyBakeEyeUp(),
+                ibl.GetLastBakedDigest());
 }
 
 void IrradianceReadbackFeature::DeclareCopy(Rendering::IDevice& device,
                                                Rendering::RenderGraph::RGFrame& frame,
                                                Rendering::RenderGraph::RGTexture irradianceCube,
-                                               uint32_t cubeSize, uint64_t bakeDigest)
+                                               uint32_t cubeSize, const Mathematics::Vector3& up,
+                                               uint64_t bakeDigest)
 {
     namespace RG = Rendering::RenderGraph;
     m_Device = &device;
@@ -98,12 +112,16 @@ void IrradianceReadbackFeature::DeclareCopy(Rendering::IDevice& device,
         return;
     m_NeedsCopyWithoutBake = false;
 
-    // The block straddles the face centre, so its mean stands for the +Y normal to second order.
-    const uint32_t origin = (cubeSize - kTexelSpan) / 2u;
+    // The block straddles the up on the face that holds it, so its mean stands for the up to second
+    // order. On a flat planet the up is +Y: the center of the +Y face.
+    const Mathematics::CubeMapCoordinate at = Mathematics::CubeMapCoordinateOf(up);
+    const uint32_t face = at.Face;
+    const uint32_t originX = BlockOrigin(at.S, cubeSize);
+    const uint32_t originY = BlockOrigin(at.T, cubeSize);
     RG::RGRange upFace = RG::RGRange::All();
     upFace.BaseMip = 0;
     upFace.MipCount = 1;
-    upFace.BaseLayer = kUpFaceLayer;
+    upFace.BaseLayer = face;
     upFace.LayerCount = 1;
     frame.AddPass(
         "IBLGen.IrradianceReadback", Rendering::PassPhase::kEarlySetup,
@@ -112,13 +130,13 @@ void IrradianceReadbackFeature::DeclareCopy(Rendering::IDevice& device,
             p.Read(irradianceCube, RG::RGTextureRead::CopySrc, upFace);
             p.PreventCulling();
         },
-        [irradianceCube, slot, origin](RG::RGContext& ctx)
+        [irradianceCube, slot, face, originX, originY](RG::RGContext& ctx)
         {
             const Rendering::TextureHandle cube = ctx.GetTexture(irradianceCube);
             if (!cube.IsValid() || !ctx.Cmd)
                 return;
-            ctx.Cmd->CopyTextureSubresourceToBuffer(cube, 0, kUpFaceLayer, slot, kTexelSpan, kTexelSpan,
-                                                    origin, origin, 0, kRowPitchBytes);
+            ctx.Cmd->CopyTextureSubresourceToBuffer(cube, 0, face, slot, kTexelSpan, kTexelSpan, originX, originY, 0,
+                                                    kRowPitchBytes);
         });
     // The cube's importers claim ShaderResource at rest; the copy leaves it a transfer source.
     frame.MarkOutput(irradianceCube, RG::RGImageLayout::ShaderReadOnly);

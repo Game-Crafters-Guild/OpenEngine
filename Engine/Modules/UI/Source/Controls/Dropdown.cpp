@@ -3,14 +3,16 @@
 #include "../Layout/DropdownPopupPlacement.h"
 #include "Input/KeyCodes.h"
 #include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/ScrollView.h"
+#include "UI/Controls/Scrollbar.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstring>
 #include <sstream>
 
@@ -32,15 +34,22 @@ constexpr float kEstimatedPopupPadding = 4.0f;
 // The picture row's layout, pinned to the editor mount like the control's stylesheet so
 // a project file of the same name cannot replace it.
 constexpr const char* kPictureRowLayoutPath = "editor:UI/controls/DropdownPictureRow.uxml";
-
-static std::string TrimCopy(const std::string& s)
-{
-    size_t start = 0;
-    size_t end   = s.size();
-    while (start < end && std::isspace(static_cast<unsigned char>(s[start]))) ++start;
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) --end;
-    return s.substr(start, end - start);
-}
+// The text row with a line under its label, pinned like the picture row.
+constexpr const char* kDescriptionRowLayoutPath = "editor:UI/controls/DropdownDescriptionRow.uxml";
+// The class of a text row's description while its row is lit (controls/Dropdown.css).
+constexpr const char* kHoveredDescriptionClass = "dropdown-text-row-description-hovered";
+// The class of the one lit row of an open list: the keys and a moving pointer move it (controls/Dropdown.css).
+constexpr const char* kHighlightedRowClass = "dropdown-item-highlighted";
+// The class of every row of a Dropdown list: the lit row alone draws the hover look (controls/Dropdown.css).
+constexpr const char* kOptionRowClass = "dropdown-option-row";
+// The class of the popup's vertical ScrollView (defaults.css suppresses horizontal scrollbars on it).
+constexpr const char* kItemsScrollClass = "dropdown-items-scroll";
+// Rows stepped by PageUp/PageDown before the viewport has a measured height.
+constexpr int kFallbackPageStepRows = 5;
+// A row edge within this many layout pixels of the view's edge counts as inside the view.
+constexpr float kRowInViewTolerance = 0.5f;
+// Placement-settled passes that OnPostLayout waits for a shown vertical scrollbar to leave display none.
+constexpr int kMaxPendingScrollWaitPasses = 2;
 
 // Parse #rrggbb or #rgb to ARGB (0xAARRGGBB). Returns 0 and false on failure.
 static bool TryParseHexColor(const char* s, uint32_t& outArgb)
@@ -102,15 +111,23 @@ static UIElement* ChildWithClass(const UIElement& parent, const char* className)
     return nullptr;
 }
 
+static Label* TextRowDescriptionLabel(Label& row)
+{
+    UIElement* column = ChildWithClass(row, "dropdown-item-text");
+    if (!column)
+        return nullptr;
+    return dynamic_cast<Label*>(ChildWithClass(*column, "dropdown-text-row-description"));
+}
+
 static bool AnyOptionDeclares(const std::vector<Dropdown::Option>& options, std::string Dropdown::Option::*field)
 {
     return std::any_of(options.begin(), options.end(),
                        [field](const Dropdown::Option& option) { return !(option.*field).empty(); });
 }
 
-static void ApplyOptionColorToItemLabel(Label* raw, const Dropdown::Option& opt, bool isSelected)
+static void ApplyOptionColorToItemLabel(Label* raw, const Dropdown::Option& opt, bool isSelected, bool isHighlighted)
 {
-    if (isSelected)
+    if (isSelected || isHighlighted)
     {
         raw->Style().Reset(Style::Color);
         return;
@@ -161,6 +178,8 @@ void Dropdown::SetOptions(const std::vector<Option>& options, int selectedIndex)
     if (art != m_OptionArt)
         RemoveHeaderArt();
     m_OptionArt = art;
+    m_HighlightedIndex = -1;
+    m_ItemsStale = true;
     EnsureItemsContainer();
     UpdatePopupWidthClass();
     RebuildUiItems();
@@ -205,7 +224,7 @@ void Dropdown::SetOptionsFromString(const std::string& csv)
     std::string              item;
     while (std::getline(ss, item, ','))
     {
-        labels.push_back(TrimCopy(item));
+        labels.push_back(TrimWhitespace(std::move(item)));
     }
     SetOptionsFromLabels(labels);
 }
@@ -218,6 +237,14 @@ void Dropdown::SetNoSelectionText(std::string text)
     UpdateHeaderLabel();
 }
 
+void Dropdown::SetHeaderText(std::string text)
+{
+    if (m_HeaderText == text)
+        return;
+    m_HeaderText = std::move(text);
+    UpdateHeaderLabel();
+}
+
 const Dropdown::Option* Dropdown::SelectedOption() const
 {
     if (m_SelectedIndex < 0 || m_SelectedIndex >= static_cast<int>(m_Options.size()))
@@ -225,6 +252,26 @@ const Dropdown::Option* Dropdown::SelectedOption() const
         return nullptr;
     }
     return &m_Options[static_cast<size_t>(m_SelectedIndex)];
+}
+
+bool Dropdown::IsSelectable(int index) const
+{
+    return index >= 0 && index < static_cast<int>(m_Options.size()) && !m_Options[static_cast<size_t>(index)].action;
+}
+
+void Dropdown::ChooseRow(int index)
+{
+    if (index < 0 || index >= static_cast<int>(m_Options.size()))
+        return;
+    if (!m_Options[static_cast<size_t>(index)].action)
+    {
+        SetSelectedIndex(index);
+        return;
+    }
+    // The action may set new options, so it gets a copy of the value.
+    const std::string value = m_Options[static_cast<size_t>(index)].value;
+    if (m_OnAction)
+        m_OnAction(value);
 }
 
 const std::string& Dropdown::GetSelectedValue() const
@@ -266,9 +313,10 @@ float Dropdown::WidthForLabel(std::string_view label) const
 
 void Dropdown::SetSelectedValue(const std::string& value)
 {
+    // An action row's value names no selection: it leaves the selection as it is.
     for (size_t i = 0; i < m_Options.size(); ++i)
     {
-        if (m_Options[i].value == value)
+        if (m_Options[i].value == value && !m_Options[i].action)
         {
             SetSelectedIndex(static_cast<int>(i));
             return;
@@ -278,7 +326,7 @@ void Dropdown::SetSelectedValue(const std::string& value)
 
 void Dropdown::SetSelectedIndex(int index)
 {
-    if (index < 0 || index >= static_cast<int>(m_Options.size()))
+    if (!IsSelectable(index))
         index = -1;
 
     if (m_SelectedIndex == index)
@@ -312,7 +360,7 @@ void Dropdown::SetSelectedIndex(int index)
 
 void Dropdown::SetSelectedIndexWithoutNotify(int index)
 {
-    if (index < 0 || index >= static_cast<int>(m_Options.size()))
+    if (!IsSelectable(index))
         index = -1;
 
     if (m_SelectedIndex == index)
@@ -334,21 +382,172 @@ void Dropdown::SetSelectedIndexWithoutNotify(int index)
 
 void Dropdown::SyncItemSelectionClasses()
 {
-    if (!m_ItemsContainer)
-        return;
-    const auto& children = m_ItemsContainer->GetChildren();
-    for (size_t i = 0; i < children.size() && i < m_Options.size(); ++i)
+    for (size_t index = 0; index < m_ItemRows.size() && index < m_Options.size(); ++index)
     {
-        auto* raw = dynamic_cast<Label*>(children[i].get());
-        if (!raw)
-            continue;
-        const bool isSelected = (static_cast<int>(i) == m_SelectedIndex);
+        Label* raw = m_ItemRows[index];
+        const bool isSelected = (static_cast<int>(index) == m_SelectedIndex);
+        const bool isHighlighted = static_cast<int>(index) == m_HighlightedIndex;
         if (isSelected)
             raw->AddClass("selected");
         else
             raw->RemoveClass("selected");
-        ApplyOptionColorToItemLabel(ItemTextLabel(raw), m_Options[i], isSelected);
+
+        const bool wasHighlighted = raw->HasClass(kHighlightedRowClass);
+        if (isHighlighted != wasHighlighted)
+        {
+            if (isHighlighted)
+                raw->AddClass(kHighlightedRowClass);
+            else
+                raw->RemoveClass(kHighlightedRowClass);
+            if (Label* description = TextRowDescriptionLabel(*raw))
+            {
+                if (isHighlighted)
+                    description->AddClass(kHoveredDescriptionClass);
+                else
+                    description->RemoveClass(kHoveredDescriptionClass);
+            }
+        }
+        ApplyOptionColorToItemLabel(ItemTextLabel(raw), m_Options[index], isSelected, isHighlighted);
     }
+}
+
+void Dropdown::SetHighlightedIndex(int index, bool scrollIntoView)
+{
+    const int count = static_cast<int>(m_Options.size());
+    const int nextIndex = (index >= 0 && index < count) ? index : -1;
+    if (m_HighlightedIndex != nextIndex)
+    {
+        m_HighlightedIndex = nextIndex;
+        SyncItemSelectionClasses();
+    }
+    if (scrollIntoView && m_HighlightedIndex >= 0)
+    {
+        ClearPendingScrollToActive();
+        ScrollRowIntoView(m_HighlightedIndex);
+    }
+}
+
+void Dropdown::OnRowPointerMove(int index, const Mathematics::Vector2& pointer)
+{
+    // UIManager sends a pointer move to the hovered row on every frame, and a scroll moves rows under a still pointer.
+    if (m_LastRowPointer && *m_LastRowPointer == pointer)
+        return;
+    m_LastRowPointer = pointer;
+    SetHighlightedIndex(index, /*scrollIntoView=*/false);
+}
+
+void Dropdown::ClearPendingScrollToActive()
+{
+    m_PendingScrollToActive = false;
+    m_PendingScrollSettledPasses = 0;
+}
+
+void Dropdown::ScrollRowIntoView(int index)
+{
+    if (!m_ItemsScroll || index < 0 || static_cast<size_t>(index) >= m_ItemRows.size())
+        return;
+    const UIElement* content = m_ItemsScroll->GetViewport();
+    const float viewportHeight = m_ItemsScroll->GetViewportHeight();
+    if (!content || viewportHeight <= 0.0f)
+        return;
+
+    // First and last rows snap to the true scroll bounds so container padding stays intact and the thumb meets the track ends.
+    if (index == 0)
+    {
+        m_ItemsScroll->SetScrollY(0.0f);
+        return;
+    }
+    if (index == static_cast<int>(m_ItemRows.size()) - 1)
+    {
+        m_ItemsScroll->SetScrollY(m_ItemsScroll->GetContentHeight());
+        return;
+    }
+
+    const Label* row = m_ItemRows[static_cast<size_t>(index)];
+    const float rowHeight = row->GetLayoutHeight();
+    if (rowHeight <= 0.0f)
+        return;
+
+    const auto& rowLayout = row->GetResolvedStyle().Layout;
+    const float rowOffset = row->GetLayoutY() - content->GetLayoutY();
+    const float rowTop = std::max(0.0f, rowOffset - rowLayout.Margin.Top);
+    const float rowBottom = rowOffset + rowHeight + rowLayout.Margin.Bottom;
+    const float scrollY = m_ItemsScroll->GetScrollY();
+    if (rowTop < scrollY)
+        m_ItemsScroll->SetScrollY(rowTop);
+    else if (rowBottom > scrollY + viewportHeight)
+        m_ItemsScroll->SetScrollY(rowBottom - viewportHeight);
+}
+
+// The rows that the open list shows whole at its current scroll (layout pixels of the scroll content).
+int Dropdown::RowsInView() const
+{
+    const UIElement* content = m_ItemsScroll ? m_ItemsScroll->GetViewport() : nullptr;
+    if (!content)
+        return 0;
+    const float viewTop = m_ItemsScroll->GetScrollY() - kRowInViewTolerance;
+    const float viewBottom = m_ItemsScroll->GetScrollY() + m_ItemsScroll->GetViewportHeight() + kRowInViewTolerance;
+    const float contentTop = content->GetLayoutY();
+    return static_cast<int>(std::count_if(m_ItemRows.begin(), m_ItemRows.end(), [=](const Label* row) {
+        const float rowTop = row->GetLayoutY() - contentTop;
+        return row->GetLayoutHeight() > 0.0f && rowTop >= viewTop && rowTop + row->GetLayoutHeight() <= viewBottom;
+    }));
+}
+
+bool Dropdown::HandleOpenMenuKey(int key)
+{
+    if (key == Input::kKeyCode_Escape)
+    {
+        CloseMenuUi();
+        return true;
+    }
+
+    const int count = static_cast<int>(m_Options.size());
+    if (key == Input::kKeyCode_Enter || key == Input::kKeyCode_NumPadEnter || key == Input::kKeyCode_Space)
+    {
+        if (m_HighlightedIndex >= 0 && m_HighlightedIndex < count)
+            ChooseRow(m_HighlightedIndex);
+        CloseMenuUi();
+        return true;
+    }
+
+    if (count == 0)
+        return false;
+
+    int nextIndex = -1;
+    if (key == Input::kKeyCode_Down)
+    {
+        nextIndex = m_HighlightedIndex < 0 ? 0 : std::min(m_HighlightedIndex + 1, count - 1);
+    }
+    else if (key == Input::kKeyCode_Up)
+    {
+        nextIndex = m_HighlightedIndex < 0 ? count - 1 : std::max(m_HighlightedIndex - 1, 0);
+    }
+    else if (key == Input::kKeyCode_Home)
+    {
+        nextIndex = 0;
+    }
+    else if (key == Input::kKeyCode_End)
+    {
+        nextIndex = count - 1;
+    }
+    else if (key == Input::kKeyCode_PageDown || key == Input::kKeyCode_PageUp)
+    {
+        const int direction = (key == Input::kKeyCode_PageDown) ? 1 : -1;
+        // A page keeps one row of the view it leaves.
+        int pageRows = kFallbackPageStepRows;
+        if (m_ItemsScroll && m_ItemsScroll->GetViewportHeight() > 0.0f)
+            pageRows = std::max(1, RowsInView() - 1);
+        const int anchor = m_HighlightedIndex >= 0 ? m_HighlightedIndex : (direction > 0 ? 0 : count - 1);
+        nextIndex = std::clamp(anchor + direction * pageRows, 0, count - 1);
+    }
+    else
+    {
+        return false;
+    }
+
+    SetHighlightedIndex(nextIndex, /*scrollIntoView=*/true);
+    return true;
 }
 
 void Dropdown::SetNativeMenuInvoker(NativeMenuInvoker invoker)
@@ -379,7 +578,7 @@ void Dropdown::UpdatePopupWidthClass()
         m_ItemsContainer->AddClass("fit-content");
     else
         m_ItemsContainer->RemoveClass("fit-content");
-    for (const auto& row : m_ItemsContainer->GetChildren())
+    for (Label* row : m_ItemRows)
         UpdateTextRowClass(*row);
 }
 
@@ -393,27 +592,52 @@ void Dropdown::UpdateTextRowClass(UIElement& row) const
         row.RemoveClass("dropdown-item-fit-content");
 }
 
-// An open popup re-places itself after every layout pass: its own width is not
-// known until it has been measured, and both the flip and the clamp below need it.
+// An open popup re-places itself after every layout pass: its own width and height are not
+// known until laid out, and once placement settles it scrolls the active row into view.
 void Dropdown::OnPostLayout()
 {
-    if (IsMenuOpen())
-        UpdatePopupPlacement();
+    if (!IsMenuOpen())
+        return;
+    const bool boundChanged = UpdatePopupPlacement();
+    if (!m_PendingScrollToActive || !m_ItemsScroll || m_ItemsScroll->GetViewportHeight() <= 0.0f)
+        return;
+
+    const auto* verticalBar = dynamic_cast<const Scrollbar*>(m_ItemsScroll->GetVerticalScrollbar());
+    const bool scrollbarSettled =
+        !verticalBar || verticalBar->IsHidden() ||
+        verticalBar->GetResolvedStyle().Layout.DisplayMode != DisplayMode::None;
+    if (!boundChanged || m_ItemsScroll->GetContentHeight() > m_ItemsScroll->GetViewportHeight())
+    {
+        const int targetIndex = m_HighlightedIndex >= 0 ? m_HighlightedIndex : m_SelectedIndex;
+        if (targetIndex >= 0)
+            ScrollRowIntoView(targetIndex);
+        else
+            m_ItemsScroll->SetScrollY(0.0f);
+    }
+    if (boundChanged)
+    {
+        m_PendingScrollSettledPasses = 0;
+    }
+    else if (scrollbarSettled || ++m_PendingScrollSettledPasses >= kMaxPendingScrollWaitPasses)
+    {
+        ClearPendingScrollToActive();
+    }
 }
 
-// Where the popup sits against its header (UI::Layout::PlaceDropdownPopup). The placement runs again on
-// every converge pass, so each change is applied only when it differs: a class flipped off and on again
-// costs the whole tree another post-layout dispatch and solve.
-void Dropdown::UpdatePopupPlacement()
+// Places the popup against its header and caps the list to the available room (layout pixels).
+// Each change is applied only when it differs; returns true when the height bound changed.
+bool Dropdown::UpdatePopupPlacement()
 {
-    if (!m_ItemsContainer)
+    if (!m_ItemsContainer || !m_ItemsScroll)
     {
         RemoveClass("open-upward");
-        return;
+        return false;
     }
     const float rowHeight = m_OptionArt == OptionArt::Picture ? kEstimatedPictureRowHeight : kEstimatedRowHeight;
-    UI::Layout::PlaceDropdownPopup(*this, *m_ItemsContainer,
-                                   kEstimatedPopupPadding + static_cast<float>(m_Options.size()) * rowHeight);
+    const float estimatedHeight = kEstimatedPopupPadding + static_cast<float>(m_Options.size()) * rowHeight;
+    return UI::Layout::PlaceDropdownPopup(
+        *this, *m_ItemsContainer, *m_ItemsScroll,
+        {.TotalHeight = estimatedHeight, .FixedSiblingsHeight = 0.0f, .EstimatedRowHeight = rowHeight});
 }
 
 void Dropdown::EnsureHeader()
@@ -441,6 +665,8 @@ void Dropdown::EnsureHeader()
         if (!IsEnabled())
             return;
 
+        if (UIManager* manager = GetOwnerManager())
+            manager->FocusElement(this);
         if (m_Mode == Mode::Native)
             OpenMenuNative();
         else
@@ -530,7 +756,10 @@ void Dropdown::BuildPictureRow(Label& row, const Option& option)
     // owner, so a row built before then stays empty until it is shown.
     UIManager* ui = GetOwnerManager();
     if (!ui)
+    {
+        m_ItemsStale = true;
         return;
+    }
     if (!ui->InstantiateLayoutChildrenFromAssetPath(&row, kPictureRowLayoutPath))
     {
         Logger::Log::Error("Dropdown: {} did not instantiate, so the picture rows are empty. Check that it is "
@@ -557,6 +786,38 @@ void Dropdown::BuildPictureRow(Label& row, const Option& option)
         column->RemoveChild(description);
     else
         description->SetText(option.description);
+}
+
+void Dropdown::BuildDescriptionRow(Label& row, const Option& option)
+{
+    // With no owner yet the row shows its label alone; the popup rebuilds its rows when it opens.
+    UIManager* ui = GetOwnerManager();
+    if (!ui)
+    {
+        m_ItemsStale = true;
+        row.SetText(option.label);
+        return;
+    }
+    if (!ui->InstantiateLayoutChildrenFromAssetPath(&row, kDescriptionRowLayoutPath))
+    {
+        Logger::Log::Error("Dropdown: {} did not instantiate, so the row shows no description. Check that it is "
+                           "staged under the editor asset mount.",
+                           kDescriptionRowLayoutPath);
+        row.SetText(option.label);
+        return;
+    }
+    UIElement* column = ChildWithClass(row, "dropdown-item-text");
+    auto* name = column ? dynamic_cast<Label*>(ChildWithClass(*column, "dropdown-item-label")) : nullptr;
+    auto* description = column ? dynamic_cast<Label*>(ChildWithClass(*column, "dropdown-item-description")) : nullptr;
+    if (!name || !description)
+    {
+        Logger::Log::Error("Dropdown: {} is missing a part of the row.", kDescriptionRowLayoutPath);
+        return;
+    }
+    name->SetText(option.label);
+    description->SetText(option.description);
+    for (UIElement* part : {column, static_cast<UIElement*>(name), static_cast<UIElement*>(description)})
+        part->SetFocusProxy(this);
 }
 
 void Dropdown::EnsureItemsContainer()
@@ -586,6 +847,16 @@ void Dropdown::EnsureItemsContainer()
         e.Capture(this);
         e.Stop();
     });
+
+    auto scroll = std::make_unique<ScrollView>();
+    m_ItemsScroll = scroll.get();
+    m_ItemsScroll->AddClass(kItemsScrollClass);
+    m_ItemsScroll->SetFocusProxy(this);
+    m_ItemsScroll->RegisterEventHandler(kEventScroll, [this](UIEvent&) { ClearPendingScrollToActive(); });
+    if (UIElement* verticalBar = m_ItemsScroll->GetVerticalScrollbar())
+        verticalBar->RegisterEventHandler(kEventMouseDown, [this](UIEvent&) { ClearPendingScrollToActive(); });
+    m_ItemsContainer->AddChild(std::move(scroll));
+
     AddChild(std::move(container));
 }
 
@@ -602,52 +873,72 @@ void Dropdown::RebuildUiItems()
         return;
     }
 
-    if (!m_ItemsContainer)
+    if (!m_ItemsContainer || !m_ItemsScroll || !m_ItemsScroll->GetViewport())
         return;
 
-    // Clear any existing items.
-    m_ItemsContainer->RemoveAllChildren();
+    m_ItemsStale = false;
+    m_ItemRows.clear();
+    m_ItemsScroll->GetViewport()->RemoveAllChildren();
 
-    for (size_t i = 0; i < m_Options.size(); ++i)
+    for (size_t optionIndex = 0; optionIndex < m_Options.size(); ++optionIndex)
     {
-        auto  lbl = std::make_unique<Label>();
+        auto lbl = std::make_unique<Label>();
         Label* raw = lbl.get();
         raw->AddClass("dropdown-item");
+        raw->AddClass(kOptionRowClass);
+        if (m_Options[optionIndex].action)
+            raw->AddClass("dropdown-item-action");
+        // The row draws the rule above it (controls/Dropdown.css), so every child of the list is a row.
+        if (m_Options[optionIndex].separatorBefore)
+            raw->AddClass("dropdown-item-separated");
         UpdateTextRowClass(*raw);
         raw->SetFocusProxy(this);
-        const int index = static_cast<int>(i);
+        const int index = static_cast<int>(optionIndex);
         const bool isSelected = (m_SelectedIndex == index);
+        // SyncItemSelectionClasses puts the lit class on the row and on its description after the rows are built.
+        const bool isHighlighted = m_HighlightedIndex == index;
         if (isSelected)
             raw->AddClass("selected");
         switch (m_OptionArt)
         {
         case OptionArt::Icon:
-            BuildIconRow(*raw, m_Options[i]);
+            BuildIconRow(*raw, m_Options[optionIndex]);
             break;
         case OptionArt::Picture:
-            BuildPictureRow(*raw, m_Options[i]);
+            BuildPictureRow(*raw, m_Options[optionIndex]);
             break;
         case OptionArt::None:
-            raw->SetText(m_Options[i].label);
+            if (m_Options[optionIndex].description.empty())
+                raw->SetText(m_Options[optionIndex].label);
+            else
+                BuildDescriptionRow(*raw, m_Options[optionIndex]);
             break;
         }
-        ApplyOptionColorToItemLabel(ItemTextLabel(raw), m_Options[i], isSelected);
+        ApplyOptionColorToItemLabel(ItemTextLabel(raw), m_Options[optionIndex], isSelected, isHighlighted);
+
+        raw->RegisterEventHandler(kEventMouseMove, [this, index](UIEvent& e) {
+            if (IsMenuOpen())
+                OnRowPointerMove(index, Mathematics::Vector2(e.X, e.Y));
+        });
 
         raw->RegisterEventHandler(kEventMouseDown, [this, index](UIEvent& e) {
             if (e.Button != 0 && e.Button != 1)
                 return;
             e.Capture(this);
-            SetSelectedIndex(index);
-            // Close the popup list; mirror whatever OpenMenuUi() does so CSS
-            // rules can rely either on the root .dropdown or the items
-            // container carrying an "open" class.
-            RemoveClass("open");
-            if (m_ItemsContainer)
-                m_ItemsContainer->RemoveClass("open");
+            ChooseRow(index);
+            CloseMenuUi();
             e.Stop();
         });
 
-        m_ItemsContainer->AddChild(std::move(lbl));
+        m_ItemRows.push_back(raw);
+        m_ItemsScroll->AddContent(std::move(lbl));
+    }
+
+    if (IsMenuOpen())
+    {
+        SyncItemSelectionClasses();
+        m_PendingScrollToActive = true;
+        m_PendingScrollSettledPasses = 0;
     }
 }
 
@@ -662,7 +953,7 @@ void Dropdown::UpdateHeaderLabel()
     if (m_SelectedIndex >= 0 && m_SelectedIndex < static_cast<int>(m_Options.size()))
     {
         const Option& opt = m_Options[static_cast<size_t>(m_SelectedIndex)];
-        m_HeaderLabel->SetText(opt.label);
+        m_HeaderLabel->SetText(m_HeaderText.empty() ? opt.label : m_HeaderText);
         if (!opt.color.empty())
         {
             uint32_t argb = 0;
@@ -676,7 +967,7 @@ void Dropdown::UpdateHeaderLabel()
     }
     else
     {
-        m_HeaderLabel->SetText(m_NoSelectionText);
+        m_HeaderLabel->SetText(m_HeaderText.empty() ? m_NoSelectionText : m_HeaderText);
         m_HeaderLabel->Style().Reset(Style::Color);
     }
 }
@@ -705,34 +996,34 @@ void Dropdown::UpdateHeaderArt()
 void Dropdown::OpenMenuUi()
 {
     EnsureItemsContainer();
-    RebuildUiItems();
+    if (m_ItemsStale)
+        RebuildUiItems();
 
     // Toggle an "open" class on both the dropdown root and the items
-    // container. The Editor theme styles dropdowns primarily via the items
-    // container, so mirroring the state there makes it easy to use simple
-    // selectors like ".dropdown-items.open" in addition to descendant-based
-    // rules.
+    // container so selectors can target either element.
     const bool isOpen = m_ItemsContainer && m_ItemsContainer->HasClass("open");
     if (isOpen)
     {
-        RemoveClass("open");
-        if (m_ItemsContainer)
-            m_ItemsContainer->RemoveClass("open");
-        UpdateHeaderLabel();
+        CloseMenuUi();
+        return;
     }
-    else
-    {
-        UpdatePopupPlacement();
-        AddClass("open");
-        if (m_ItemsContainer)
-            m_ItemsContainer->AddClass("open");
-        if (m_HeaderLabel)
-            m_HeaderLabel->Style().Reset(Style::Color);
-    }
-    // Opening/closing the popup changes style/layout (display:none <-> flex). We rely on the
-    // dirty marks from AddClass/RemoveClass and UIManager's "late dirty" rebuild to reflect
-    // the change in the same frame (for both mouse and keyboard activation) without forcing
-    // a redundant YogaSolve-only pass.
+
+    // The list opens with its selected row lit. A pointer that rests where a row opens lights no row until it moves.
+    const int count = static_cast<int>(m_Options.size());
+    m_HighlightedIndex = (m_SelectedIndex >= 0 && m_SelectedIndex < count) ? m_SelectedIndex : -1;
+    const UIManager* manager = GetOwnerManager();
+    m_LastRowPointer.reset();
+    if (manager && manager->IsMousePositionKnown())
+        m_LastRowPointer = manager->GetMousePosition();
+    m_PendingScrollToActive = true;
+    m_PendingScrollSettledPasses = 0;
+    SyncItemSelectionClasses();
+    UpdatePopupPlacement();
+    AddClass("open");
+    if (m_ItemsContainer)
+        m_ItemsContainer->AddClass("open");
+    if (m_HeaderLabel)
+        m_HeaderLabel->Style().Reset(Style::Color);
 }
 
 void Dropdown::CloseMenuUi()
@@ -740,6 +1031,11 @@ void Dropdown::CloseMenuUi()
     RemoveClass("open");
     if (m_ItemsContainer)
         m_ItemsContainer->RemoveClass("open");
+    m_HighlightedIndex = -1;
+    ClearPendingScrollToActive();
+    if (m_ItemsScroll)
+        m_ItemsScroll->SetScrollY(0.0f);
+    SyncItemSelectionClasses();
     UpdateHeaderLabel();
 }
 
@@ -767,7 +1063,7 @@ void Dropdown::OpenMenuNative()
     auto       onSelected = [self](int index) {
         if (!self)
             return;
-        self->SetSelectedIndex(index);
+        self->ChooseRow(index);
     };
 
     m_NativeMenuInvoker(*this, labels, current, std::move(onSelected));
@@ -781,13 +1077,19 @@ void Dropdown::OnEvent(UIEvent& e)
         CloseMenuUi();
     }
 
-    // A disabled control never activates. Focus and the pointer already skip a
-    // disabled element and everything inside it; this gate is the control's own
-    // guarantee, so a key that arrives anyway cannot open the menu and show a
-    // picked value its owner refuses to store.
+    // A disabled control never activates, so keyboard events cannot open or navigate its list.
     if (e.Id == kEventKeyDown && IsEnabled())
     {
-        if (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter)
+        if (IsMenuOpen())
+        {
+            if (HandleOpenMenuKey(e.Key))
+            {
+                e.Stop();
+                return;
+            }
+        }
+        else if (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter ||
+                 e.Key == Input::kKeyCode_NumPadEnter)
         {
             if (m_Mode == Mode::Native)
                 OpenMenuNative();

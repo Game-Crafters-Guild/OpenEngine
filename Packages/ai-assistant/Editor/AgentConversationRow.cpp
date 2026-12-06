@@ -8,6 +8,7 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/MarkdownText.h"
 #include "UI/Controls/TextArea.h"
+#include "UI/Interaction/TextRunSelection.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIManager.h"
 #include "UI/UIStyle.h"
@@ -18,6 +19,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace GameEngine
 {
@@ -69,6 +71,15 @@ AgentConversationRow::AgentConversationRow(size_t index, std::function<void()> o
     SetFocusable(false);
 }
 
+AgentConversationRow::~AgentConversationRow() = default;
+
+void AgentConversationRow::OnPostLayout()
+{
+    UIElement::OnPostLayout();
+    if (m_StatusSelection)
+        m_StatusSelection->OnHostLayout();
+}
+
 bool AgentConversationRow::Build(UIManager& ui)
 {
     if (!ui.InstantiateLayoutChildrenFromAssetPath(this, kLayoutAssetPath))
@@ -90,17 +101,17 @@ bool AgentConversationRow::Build(UIManager& ui)
     m_Status = TakeElement<UIElement>(*this, "AgentRowStatus", m_Index);
     m_Actions = TakeElement<UIElement>(*this, "AgentRowActions", m_Index);
     m_MarkupChips = TakeElement<UIElement>(*this, "AgentRowMarkups", m_Index);
+    m_Files = TakeElement<Label>(*this, "AgentRowFiles", m_Index);
     m_SetupRefusalHost = TakeElement<UIElement>(*this, "AgentRowSetupRefusal", m_Index);
+    // The settings page's Setup row shows the same finding in the same control.
+    m_SetupRefusal = TakeElement<EditorUI::InspectorNotice>(*this, "AgentRowSetupRefusalNotice", m_Index);
     if (!m_Header || !m_Time || !m_Stop || !m_Retry || !m_UndoTurn || !m_Retried || !m_Text || !m_Reply || !m_Calls ||
-        !m_Status || !m_Actions || !m_MarkupChips || !m_SetupRefusalHost)
+        !m_Status || !m_Actions || !m_MarkupChips || !m_Files || !m_SetupRefusalHost || !m_SetupRefusal)
     {
         Logger::Log::Error("AI Assistant: {} is missing a row element.", kLayoutAssetPath);
         return false;
     }
-    // The settings page's Setup row shows the same finding in the same control.
-    auto refusal = std::make_unique<EditorUI::InspectorNotice>("", EditorUI::InspectorNotice::Kind::Error);
-    m_SetupRefusal = refusal.get();
-    m_SetupRefusalHost->AddChild(std::move(refusal));
+    m_StatusSelection = std::make_unique<UI::TextRunSelection>(*m_Status);
 
     m_Stop->SetTooltip("Stop this reply and every queued prompt (Esc)");
     m_Stop->SetOnClick([this](UIEvent&) { m_OnStop(); });
@@ -122,6 +133,11 @@ void AgentConversationRow::Show(const AgentConversationRowModel& model, const st
     }
     if (!shown || shown->MarkupChips != model.MarkupChips)
         BuildMarkupChips(model.MarkupChips);
+    if (!shown || shown->FilesLine != model.FilesLine)
+    {
+        m_Files->SetText(model.FilesLine);
+        SetClassIf(*m_Files, "hidden", model.FilesLine.empty());
+    }
     if (!shown || shown->Header != model.Header)
         m_Header->SetText(model.Header);
     if (!shown || shown->Text != model.Text || shown->FromUser != model.FromUser)
@@ -169,8 +185,12 @@ void AgentConversationRow::Show(const AgentConversationRowModel& model, const st
 void AgentConversationRow::ShowStatus(const AgentConversationRowModel& model)
 {
     constexpr std::string_view kSeparator = " · ";
+    // Copied, the parts read as the status was written: each part after the first starts with
+    // its separator's dot, and the space before the dot joins it to the part before.
+    constexpr std::string_view kCopiedSeparator = " ";
     m_Status->RemoveAllChildren();
     SetClassIf(*m_Status, "hidden", model.Status.empty());
+    std::vector<UI::TextRunSelection::Run> runs;
     const std::string_view status = model.Status;
     for (size_t start = 0; start < status.size();)
     {
@@ -184,9 +204,11 @@ void AgentConversationRow::ShowStatus(const AgentConversationRowModel& model)
         SetClassIf(*part, "agent-row-status-stopped", model.Stopped);
         part->SetText((start == 0 ? std::string() : std::string("· ")) +
                       std::string(status.substr(start, end - start)));
+        runs.push_back({part.get(), runs.empty() ? std::string_view() : kCopiedSeparator});
         m_Status->AddChild(std::move(part));
         start = last ? end : end + kSeparator.size();
     }
+    m_StatusSelection->SetRuns(runs);
 }
 
 void AgentConversationRow::ShowCalls(const std::vector<AgentCallRowModel>& calls)

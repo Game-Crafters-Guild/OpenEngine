@@ -3,7 +3,7 @@
 #include "ECS/ECS.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "UI/UIElement.h"
-#include "UI/ViewOverlay.h"
+#include "UI/ViewOverlay/ViewOverlay.h"
 
 #include <chrono>
 #include <cstdint>

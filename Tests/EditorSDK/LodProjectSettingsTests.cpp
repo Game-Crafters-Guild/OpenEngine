@@ -170,4 +170,42 @@ TEST_F(LodProjectSettingsWriterTest, DisablingAnOverrideErasesItsStoredKeys)
     EXPECT_FALSE(root["rendering"].contains("lodGameViewBudgetPercent"));
 }
 
+TEST_F(LodProjectSettingsWriterTest, BiasCasterDetailAndSizeCullRoundTripThroughTheWriter)
+{
+    gr::LodProjectSettings settings;
+    settings.GlobalBias = -1.25f;
+    settings.ShadowCasterDetail = 0.5f;
+    settings.SizeCullPx = 2.0f;
+    ASSERT_TRUE(ed::SaveLodProjectSettings(m_Root, settings));
+
+    const nlohmann::json root = ReadStoredJson();
+    ASSERT_TRUE(root.contains("rendering"));
+    const nlohmann::json& rendering = root["rendering"];
+    ASSERT_TRUE(rendering.contains("lodGlobalBias"));
+    ASSERT_TRUE(rendering.contains("shadowCasterDetail"));
+    ASSERT_TRUE(rendering.contains("lodSizeCullPx"));
+    EXPECT_FLOAT_EQ(rendering["lodGlobalBias"].get<float>(), -1.25f);
+    EXPECT_FLOAT_EQ(rendering["shadowCasterDetail"].get<float>(), 0.5f);
+    EXPECT_FLOAT_EQ(rendering["lodSizeCullPx"].get<float>(), 2.0f);
+
+    const gr::LodProjectSettings reloaded = gr::LodProjectSettings::Load(m_Root);
+    EXPECT_FLOAT_EQ(reloaded.EffectiveGlobalBias(), -1.25f);
+    EXPECT_FLOAT_EQ(reloaded.EffectiveShadowCasterDetail(), 0.5f);
+    EXPECT_FLOAT_EQ(reloaded.EffectiveSizeCullPx(), 2.0f);
+}
+
+// The page saves the impostor match as its token, and a saved project loads it back.
+TEST_F(LodProjectSettingsWriterTest, TheImpostorMatchPresetRoundTripsThroughTheWriter)
+{
+    gr::LodProjectSettings settings;
+    settings.FarMatch = GameEngine::Engine::Renderer::FarMatchPreset::Strict;
+    ASSERT_TRUE(ed::SaveLodProjectSettings(m_Root, settings));
+
+    const nlohmann::json root = ReadStoredJson();
+    ASSERT_TRUE(root.contains("rendering"));
+    EXPECT_EQ(root["rendering"].value("lodFarMatch", std::string()), "strict");
+    EXPECT_EQ(gr::LodProjectSettings::Load(m_Root).EffectiveFarMatch(),
+              GameEngine::Engine::Renderer::FarMatchPreset::Strict);
+}
+
 } // namespace

@@ -1,13 +1,15 @@
-/* Dropdown control — picture options and the disabled presentation.
-   The control's base layout, popup and resting/hover surface live in
-   theme/widgets.css with the rest of the .dropdown family; this file, attached
-   by Dropdown's constructor (RequestSubtreeStyleAssetPath), carries the picture
-   rows and the state the control refuses input in. It joins the cascade after
-   the theme, so a rule here wins a tie with a widgets.css rule.
+/* Dropdown control: the picture, description and action rows, the lit row, the focus ring and the disabled state. The
+   base layout, popup and resting look are in theme/widgets.css, and a host rule wins every tie with a rule here. A
+   disabled dropdown keeps its value legible and drops the affordances of a menu that does not open. */
 
-   A disabled dropdown is a value to READ. It keeps the value at normal reading
-   weight — dimming the text is what made a read-only panel unreadable — and
-   drops the affordances that promise a menu the control will not open. */
+/* Keyboard focus only, as for a button. The ring is on the header: the root paints before the header's plate, so a
+   ring on the root lies under the plate. The ring is inside the header, so a row or a scroll view does not cut it. */
+.dropdown:focus-visible > .dropdown-header {
+	outline-width: 2px;
+	outline-style: solid;
+	outline-color: var(--ui_color_accent_blue);
+	outline-offset: -2px;
+}
 
 /* Without its plate the value is text, so it starts where the row's other values start: no left
    padding and no left border inset. */
@@ -19,8 +21,10 @@
 	cursor: default;
 }
 
+/* A host whose other disabled values take one color (the inspector's disabled row) sets
+   --dropdown-disabled-text on an ancestor, so the dropdown's value matches them. */
 .dropdown:disabled .dropdown-header-label {
-	color: var(--ui_color_text_dim);
+	color: var(--dropdown-disabled-text, var(--ui_color_text_dim));
 }
 
 /* No chevron: a box with an arrow that never opens is a false affordance. */
@@ -69,6 +73,61 @@
 	white-space: nowrap;
 }
 
+/* A text row's name and the line under it (DropdownDescriptionRow.uxml) read as one pair: no gap between
+   them, and space above and below the pair, so the space between two rows is larger than the space inside one. */
+.dropdown-item-text.dropdown-text-row-text {
+	row-gap: 0px;
+	padding-top: 2px;
+	padding-bottom: 2px;
+}
+
+/* A text row's line under its name (DropdownDescriptionRow.uxml): it wraps in the popup's width, and it stays
+   muted and regular when its row is selected. */
+.dropdown-item-description.dropdown-text-row-description {
+	color: var(--ui_color_text_dim);
+	font-weight: 400;
+	opacity: 1;
+	white-space: normal;
+}
+
+/* On the lit row (the Dropdown sets the class) the line takes the row's bright text color, so it reads on the
+   accent plate at 4.5:1 or more. */
+.dropdown-text-row-description.dropdown-text-row-description-hovered {
+	color: var(--ui_color_text_bright, #FFFFFF);
+}
+
+/* An action row (Dropdown::Option::action) runs an action and is never the value: the accent text
+   tells it from the values above it. */
+.dropdown-item.dropdown-item-action {
+	color: var(--ui_color_accent_blue_hover);
+}
+
+/* One row of an open list is lit: the row that the keys or a moving pointer reached last. The theme's hover look is
+   taken off a Dropdown row (Dropdown sets dropdown-option-row), so a row under a still pointer keeps its own look. */
+.dropdown-item.dropdown-option-row:hover {
+	background-color: transparent;
+	color: var(--ui_color_dropdown_item_text);
+}
+
+.dropdown-option-row.selected:hover {
+	color: var(--ui_color_text_bright);
+}
+
+.dropdown-option-row.dropdown-item-action:hover {
+	color: var(--ui_color_accent_blue_hover);
+}
+
+/* A row with a rule above it (Dropdown::Option::separatorBefore): the row's own top border, square at its top
+   corners, with the gap of a separator above and below the rule. */
+.dropdown-item.dropdown-item-separated {
+	margin-top: 4px;
+	padding-top: 5px;
+	border-top-width: 1px;
+	border-color: var(--ui_color_border_subtle);
+	border-top-left-radius: 0px;
+	border-top-right-radius: 0px;
+}
+
 /* The selected option's picture in the closed header, sized to the header's
    text line so a picture list keeps the height of every other field. */
 .dropdown-header-picture {
@@ -80,4 +139,11 @@
 	background-repeat: no-repeat;
 	background-position: center;
 	pointer-events: none;
+}
+
+/* The lit row of an open list, on the accent plate. It has the weight of the rules above and comes after them, so it
+   wins over them on a row that the pointer is over. */
+.dropdown-item.dropdown-option-row.dropdown-item-highlighted {
+	background-color: var(--ui_color_accent_pressed);
+	color: var(--ui_color_text_bright);
 }

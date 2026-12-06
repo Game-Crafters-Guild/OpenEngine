@@ -9,10 +9,12 @@ using namespace GameEngine::Rendering;
 // Larger than 128 bytes to trigger enforcement (e.g., 144 bytes)
 struct LargePC { uint8_t bytes[144]; };
 
+// The push constant limit aborts through assert, so this test skips where NDEBUG is defined.
 TEST(TypedPushConstantsDeath, ExceedsEffectiveLimit) {
-#ifndef _DEBUG
-    GTEST_SKIP() << "Death test relies on debug assertions; skipping in non-debug builds";
-#endif
+#ifdef NDEBUG
+    GTEST_SKIP() << "a push constant write past the limit stops the process through an assert, which this "
+                    "configuration compiles out (here SetConstants drops the write and logs one error line for each pipeline); Debug and DebugFast check the stop";
+#else
     DeviceDesc dd{}; dd.preferredAPI = GraphicsAPI::Vulkan; dd.enableDynamicRendering = true;
     auto dev = DeviceFactory::CreateDevice(dd);
     ASSERT_TRUE(dev && dev->Initialize(dd));
@@ -43,5 +45,6 @@ TEST(TypedPushConstantsDeath, ExceedsEffectiveLimit) {
     GTEST_SKIP() << "Death tests not supported";
 #endif
     cl->End();
+#endif
 }
 

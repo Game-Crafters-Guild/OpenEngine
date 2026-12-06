@@ -178,7 +178,7 @@ TEST(SubmitWithDependencyTest, CancelCascadesToLambdaDependents)
     // The cascade fires on the cancelling thread before Cancel's caller
     // regains control (F10 event processing after unlock, same thread).
     EXPECT_TRUE(dependent.IsDone());
-    EXPECT_TRUE(dependent.HasFailed()); // Cancelled reads as failed
+    EXPECT_TRUE(dependent.IsCancelled());
     EXPECT_FALSE(dependent.IsCompleted());
 
     release.store(true);
@@ -249,7 +249,7 @@ TEST(SubmitWithDependencyTest, CancelOfParkedDependentIsInherited)
     dep.Wait();
     EXPECT_TRUE(dep.IsCompleted());
     EXPECT_TRUE(depRan.load());
-    EXPECT_TRUE(dependent.HasFailed());
+    EXPECT_TRUE(dependent.IsCancelled());
     EXPECT_FALSE(dependentRan.load());
     EXPECT_EQ(pool.GetGraphTaskCountForTests(), 0u);
 }

@@ -266,6 +266,27 @@ TEST_F(TextureServiceSamplerTest, ClampAnisotropicSamplerFiltersWithTheResolvedA
         << "x anisotropy";
 }
 
+// A material with the TrilinearIsotropic filter samples through LinearRepeatIsotropic: on a device that
+// filters the material sampler anisotropically, it reads the long axis's level as an isotropic sampler does.
+TEST_F(TextureServiceSamplerTest, IsotropicTrilinearSamplerReadsTheLongAxisLevel)
+{
+    const float anisotropy = profile.MaterialSamplerAnisotropy;
+    if (anisotropy < 2.0f)
+        GTEST_SKIP() << "The device allows no anisotropic filtering (maxSamplerAnisotropy "
+                     << device->GetCapabilities().maxSamplerAnisotropy
+                     << "), so the probe cannot tell the sampler from an anisotropic one";
+
+    const float materialLevel = SampledLevel(textures.GetSampler(SamplerPreset::LinearRepeat));
+    RecordProperty("MaterialLevel", std::to_string(materialLevel));
+    ASSERT_NEAR(materialLevel, ExpectedLevel(anisotropy), kLevelTolerance)
+        << "The material sampler did not filter anisotropically, so the probe cannot see the difference";
+
+    const float isotropicLevel = SampledLevel(textures.GetSampler(SamplerPreset::LinearRepeatIsotropic));
+    RecordProperty("LinearRepeatIsotropicLevel", std::to_string(isotropicLevel));
+    EXPECT_NEAR(isotropicLevel, ExpectedLevel(1.0f), kLevelTolerance)
+        << "GetSampler(LinearRepeatIsotropic) filtered anisotropically";
+}
+
 #if !defined(NDEBUG)
 TEST(TextureServiceSamplerDeathTest, AnisotropyAboveTheDeviceLimitStopsAtSamplerCreation)
 {

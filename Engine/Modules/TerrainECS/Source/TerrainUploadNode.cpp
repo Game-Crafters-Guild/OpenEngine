@@ -6,6 +6,8 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 
+#include <optional>
+
 namespace GameEngine::TerrainECS
 {
 
@@ -42,9 +44,11 @@ void TerrainUploadNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& 
 
     // The height pages published since the last frame: their staged slot uploads ride this pass,
     // and the page tables latched with them become readable once the pass is declared
-    // (TerrainPageFeature::CommitLatch).
+    // (TerrainPageFeature::CommitLatch). The page-table ring grows for the drawn terrain, the one terrain
+    // whose tables the CBT and the grass bind.
     auto& pages = rs.EnsureFeature<TerrainPageFeature>();
-    pages.Latch(*device, rgFrame);
+    const std::optional<TerrainInstanceInfo> drawn = feature.GetDrawnTerrain();
+    pages.Latch(*device, rgFrame, drawn ? std::optional<uint32>(drawn->Handle.Index) : std::nullopt);
     pages.DeclareTableReport(d.Frame);
 
     // Heightmap/splatmap/normalmap upload: ONCE per frame across views (feature-owned
@@ -62,10 +66,34 @@ void TerrainUploadNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& 
     if ((feature.HasPendingUploads() || feature.HasPendingBakes() || pages.HasStagedUploads()) &&
         feature.TryClaimHeightmapUploadFrameRG(rgFrame, &d.Frame))
     {
+        // The splat bake's scratch between its passes, transient to this frame.
+        const TerrainRenderFeature::SplatBakeScratch scratchBytes = feature.PendingSplatBakeScratchBytes();
+        RenderGraph::RGBuffer splatWeights;
+        RenderGraph::RGBuffer splatRowSums;
+        if (scratchBytes.WeightBytes > 0 && scratchBytes.RowSumBytes > 0)
+        {
+            Rendering::BufferDesc desc{};
+            desc.usage = static_cast<uint32>(Rendering::BufferUsage::Storage);
+            desc.memoryUsage = Rendering::BufferMemoryUsage::DeviceLocal;
+            desc.size = scratchBytes.WeightBytes;
+            desc.debugName = "TerrainSplatBake.Weights";
+            splatWeights = d.Frame.CreateBuffer("TerrainSplatBake.Weights", desc);
+            desc.size = scratchBytes.RowSumBytes;
+            desc.debugName = "TerrainSplatBake.RowSums";
+            splatRowSums = d.Frame.CreateBuffer("TerrainSplatBake.RowSums", desc);
+        }
         const RenderGraph::RGPass uploadPass = d.Frame.AddPass(
             "TerrainHeightmapUpload", Rendering::PassPhase::kEarlySetup,
-            [&](RenderGraph::RGPassBuilder& p) { p.PreventCulling(); },
-            [featurePtr = &feature, pagesPtr = &pages](RenderGraph::RGContext& ctx)
+            [&](RenderGraph::RGPassBuilder& p) {
+                p.PreventCulling();
+                if (splatWeights.IsValid())
+                {
+                    p.Write(splatWeights);
+                    p.Write(splatRowSums);
+                }
+            },
+            [featurePtr = &feature, pagesPtr = &pages, splatWeights, splatRowSums,
+             scratchBytes](RenderGraph::RGContext& ctx)
             {
                 if (!ctx.Cmd)
                     return;
@@ -73,8 +101,14 @@ void TerrainUploadNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& 
                 // imageStore into the same atlas — recorded sequentially in one command list so
                 // the clear/upload precede the bake, and the bake's post-barrier makes the height
                 // visible to the CBT update sampling binding 18.
+                TerrainRenderFeature::SplatBakeScratch scratch = scratchBytes;
+                if (splatWeights.IsValid())
+                {
+                    scratch.Weights = ctx.GetBuffer(splatWeights);
+                    scratch.RowSums = ctx.GetBuffer(splatRowSums);
+                }
                 featurePtr->FlushPendingUploads(ctx.Cmd);
-                featurePtr->FlushPendingBakes(ctx.Cmd);
+                featurePtr->FlushPendingBakes(ctx.Cmd, scratch);
                 pagesPtr->FlushUploads(*ctx.Cmd);
             });
 

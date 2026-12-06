@@ -54,6 +54,9 @@ class Services
     Result DeleteSlot(std::string_view slot);
     Result Commit(std::string_view slot);
 
+    // IOError from UnlockAchievement or SetAchievementProgress: the provider could not store the change.
+    // The next unlock or progress change, or Shutdown, stores it. Call again to store it now.
+    // IOError from any of the three: the stored achievements cannot be read, and nothing changed.
     Result UnlockAchievement(std::string_view id);
     Result SetAchievementProgress(std::string_view id, uint32_t current, uint32_t target);
     Result GetAchievementState(std::string_view id, AchievementState& outState) const;

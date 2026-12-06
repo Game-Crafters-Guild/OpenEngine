@@ -177,7 +177,7 @@ TEST(ObjectPoolUseDeathTest, TwoThreadsInsideNewAtOnceAssert)
             hold->Release();
             first.join();
         },
-        "two threads used this ObjectPool at once");
+        "two uses of this ObjectPool overlapped");
 }
 #endif
 

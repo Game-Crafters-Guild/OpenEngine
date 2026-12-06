@@ -1,0 +1,109 @@
+---
+title: The ray under the cursor
+description: Turn a point of the play surface, such as the mouse position, into a world-space ray for the active game camera, and pick what is under the cursor with it.
+---
+
+`GameCamera.ScreenPointToRay` gives the world-space ray through a point of the play surface for the active game camera. Give it the mouse position, and the ray goes through what the player sees under the cursor. Cast that ray to find what it hits: against the rendered scene with [Scene raycast](scene-raycast.mdx), or against the physics world with [Physics from scripts](physics-from-scripts.mdx#cast-a-ray).
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Rendering/GameCameraScriptApi.h"
+struct WorldRay
+{
+    Mathematics::WorldPosition origin;
+    Mathematics::Vector3 direction{0.0f, 0.0f, 1.0f};
+};
+
+bool ScreenPointToRay(ECS::World& world, Mathematics::Vector2 point, WorldRay& ray);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+public struct WorldRay
+{
+    public WorldPosition Origin;
+    public Vector3 Direction;
+}
+
+public static bool ScreenPointToRay(Vector2 point, out WorldRay ray);
+```
+
+::::
+:::::
+
+## The point
+
+Give the point in the units of `GetMousePosition` (see [Mouse position](../input/input-system.mdx#mouse-position)), from the top-left corner of the play surface, with +Y down. The play surface is the Game View in the editor and the whole window in the Player. Each host also tells the call the size of the surface in those same units and the pixels it draws per unit, so the call tests the point against the pixels the host draws, black bars included. The same pixel of the picture gives the same ray in the editor and in the Player, whatever the editor's UI scale and whatever the size of the Game View. `Input.GetPlaySurfaceSize` gives the same size to a script.
+
+## The ray
+
+- The ray starts on the camera's near plane, not at the camera, and goes away from the camera. A hit is never closer than the near plane, which is what the camera can show.
+- The direction has length 1, so a distance along the ray is in meters.
+- A perspective camera gives rays that spread from the camera. An orthographic camera gives parallel rays along its forward axis, each from its own point of the near plane.
+- The ray uses the camera as the renderer draws it: its field of view or orthographic size, its anamorphic squeeze, and its aspect ratio preset.
+- The active game camera is the one that the Game View and the Player draw: the first entity with an enabled `Camera` component.
+
+## No ray
+
+The call returns false, and the ray means nothing, when:
+
+- the world has no camera;
+- the camera has an aspect ratio preset and the point is in the black bars beside or above the picture;
+- the point is outside the play surface;
+- the play surface has no size: the host does not have it yet, or the Player's window is minimized;
+- the camera is orthographic and pixel-perfect: the editor shows its picture at a whole-number zoom that the Player does not apply, so the two hosts show different pictures.
+
+## Pick what is under the cursor
+
+On a click, cast the ray against the scene and select the entity it hits. The native scene raycast takes a `Mathematics::WorldRay` (see [The native call](scene-raycast.mdx#the-native-call)), so the native example copies the origin and the direction into one. `Rendering::Script::WorldRay` and `Mathematics::WorldRay` both hold the origin as a `Mathematics::WorldPosition`, so the copy keeps the origin exact.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Select the entity under the cursor on a left click"
+#include "Input/InputScriptApi.h"
+#include "Rendering/GameCameraScriptApi.h"
+#include "Scene/SceneRaycast.h"
+
+namespace Input = GameEngine::Input::Script;
+namespace Mathematics = GameEngine::Mathematics;
+
+if (!Input::WasMouseButtonPressed(input, GameEngine::Input::MouseButton::Left) || !Input::IsPointerInWindow(input))
+    return;
+
+GameEngine::Rendering::Script::WorldRay cursorRay;
+if (!GameEngine::Rendering::Script::ScreenPointToRay(world, Input::GetMousePosition(input), cursorRay))
+    return; // no camera, or the cursor is in a black bar
+
+const Mathematics::WorldRay ray{cursorRay.origin, cursorRay.direction};
+
+GameEngine::Scene::PickOptions options;
+options.IncludeBoundsFallback = true; // a mesh still preparing its picking data answers with its box
+const GameEngine::Scene::PickResult result = GameEngine::Scene::RaycastScene(ray, world, options);
+if (result.Hit)
+    selected = result.Best.Entity;
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Select the entity under the cursor on a left click"
+if (!Input.WasMouseButtonPressed(MouseButton.Left) || !Input.IsPointerInWindow())
+    return;
+if (!GameCamera.ScreenPointToRay(Input.GetMousePosition(), out WorldRay ray))
+    return; // no camera, or the cursor is in a black bar
+if (Scene.RayCast(ray.Origin, ray.Direction, out SceneHit hit))
+    selected = hit.Entity;
+```
+
+::::
+:::::
+
+The native example turns on `IncludeBoundsFallback`, so a mesh still preparing its picking data is selected by its box. The C# call makes the picking data of such a mesh on the first ray and hits its surface (see [The picking data of a mesh, and the cost](scene-raycast.mdx#the-picking-data-of-a-mesh-and-the-cost)). The entity it hits is the one that draws the surface, which in a model or a prefab is a child. To select bodies with a collider instead, cast the ray with `Physics.RayCast`.
+
+## Thread rule
+
+Call it on the main thread or from a system the engine runs. It reads the live world.

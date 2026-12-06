@@ -1,0 +1,31 @@
+---
+title: Value curves
+description: Animating one value of an entity over time with a Value Curve, when the curve plays, and what its Inspector shows before Play.
+sidebar:
+  order: 9
+---
+
+A Value Curve changes one number over time. Its shape goes from 0 to 1 and sets how the number moves from **Start Value** to **End Value** in **Duration (s)**. With **Apply To Target** on, the curve writes the number into its **Target**: the entity's position or scale on one axis, the intensity of the entity's Light, or the blend weight of the entity's Post Process Volume.
+
+## Animate a value
+
+:::steps
+
+1. Select the entity and add a Value Curve.
+2. Set **Duration (s)**, **Start Value**, and **End Value**. Shape the curve in the graph, or pick a shape under **Presets**.
+3. Turn on **Apply To Target** and pick a **Target**.
+4. Keep **Playing** on.
+
+:::
+
+## When a curve plays
+
+A curve plays in Play mode and in a built game. While a scene is open for editing, the editor does not run the `ValueCurve` system. The curve then does not write its target, **Playing** keeps the value that you set, and a save writes the values that you set.
+
+In Play mode, a curve with **Playing** on moves its time forward with the game time. At its end, a curve that does not loop stops and turns **Playing** off. Pause stops the curve's time, and Resume plays the curve on. Stop puts back the target and **Playing** as they were before Play.
+
+A save does not write the curve's time. When a scene opens, and when a built game starts, each curve starts at time 0.
+
+## Scrub a curve before Play
+
+While a scene is open for editing, drag in an empty part of the curve graph to scrub the curve. The playback marker, **Time (s)**, and **Output** follow the drag. You can also drag or type a value in **Time (s)** or **Output**. The target in the Scene View keeps the value that you set until you press Play.

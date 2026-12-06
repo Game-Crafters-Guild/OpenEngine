@@ -20,6 +20,7 @@ RenderingDeviceCapabilities DesktopCapabilities()
     caps.supportsBufferDeviceAddress = true;
     caps.supportsInterpolationFunctions = true;
     caps.supportsShaderClipDistance = true;
+    caps.supportsFragmentQuadOperations = true;
     return caps;
 }
 
@@ -68,6 +69,15 @@ TEST(RendererProfile, ForcedCompatibilityTakesNoInterpolationFunctions)
     EXPECT_FALSE(RendererProfile::FromCapabilities(caps).UseInterpolationFunctions);
 }
 
+TEST(RendererProfile, ForcedCompatibilityTakesNoShaderFloat64)
+{
+    RenderingDeviceCapabilities caps = DesktopCapabilities();
+    caps.supportsShaderFloat64 = true;
+    ScopedForceCompat forced;
+    ASSERT_TRUE(ApplyForceCompatOverride(caps));
+    EXPECT_FALSE(caps.supportsShaderFloat64) << "WGSL has no 64-bit float type";
+}
+
 TEST(RendererProfile, ClipDistanceFollowsShaderClipDistance)
 {
     RenderingDeviceCapabilities caps = DesktopCapabilities();
@@ -80,4 +90,19 @@ TEST(RendererProfile, ClipDistanceFollowsShaderClipDistance)
     ScopedForceCompat forced;
     ASSERT_TRUE(ApplyForceCompatOverride(caps));
     EXPECT_FALSE(RendererProfile::FromCapabilities(caps).UseClipDistance) << "WGSL takes no clip distance";
+}
+
+TEST(RendererProfile, FragmentQuadOperationsFollowTheDevice)
+{
+    RenderingDeviceCapabilities caps = DesktopCapabilities();
+    EXPECT_TRUE(RendererProfile::FromCapabilities(caps).UseFragmentQuadOperations);
+    caps.supportsFragmentQuadOperations = false;
+    EXPECT_FALSE(RendererProfile::FromCapabilities(caps).UseFragmentQuadOperations)
+        << "a device without fragment quad operations must not be handed the quad's shared shadow search";
+
+    caps = DesktopCapabilities();
+    ScopedForceCompat forced;
+    ASSERT_TRUE(ApplyForceCompatOverride(caps));
+    EXPECT_FALSE(RendererProfile::FromCapabilities(caps).UseFragmentQuadOperations)
+        << "the WebGPU device requests no subgroups";
 }

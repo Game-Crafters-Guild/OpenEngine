@@ -42,7 +42,9 @@ struct PerEntityLists
     std::vector<SubscriptionId> triggerExit;
 };
 
-static std::unordered_map<ECS::EntityHandle, PerEntityLists, ECS::EntityHandleHash> g_byEntity;
+// Flat: an insert or an erase moves the entries, so no reader keeps one across a callback.
+static FastHashMap<ECS::EntityHandle, PerEntityLists, ECS::EntityHandleHash> g_byEntity;
+// Node-based: a callback runs from inside its entry and may subscribe, which inserts here.
 static std::unordered_map<SubscriptionId, Entry> g_entries;
 static SubscriptionId g_nextId = 1;
 
@@ -60,8 +62,8 @@ static std::vector<SubscriptionId> g_endedDuringDelivery;
 
 static ECS::EntityHandle EntityRouterEntityFromUserData(uint64 ud)
 {
-    // Convention: PhysicsECS stores ECS entity id in userData.
-    return ECS::EntityHandle(static_cast<uint32>(ud));
+    // PhysicsECS stores the body's entity as its handle's Bits() in userData.
+    return ECS::EntityHandle::FromBits(ud);
 }
 
 static std::vector<SubscriptionId>& ListOf(PerEntityLists& lists, EntryKind kind)

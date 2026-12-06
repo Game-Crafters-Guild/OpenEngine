@@ -74,3 +74,26 @@ set_tests_properties(InlineModeTrampolineTests PROPERTIES
     TIMEOUT 60
     LABELS "JobSystem;Unit"
 )
+
+add_executable(CoalescedJobsTests
+    CoalescedJobsTests.cpp
+)
+
+target_link_libraries(CoalescedJobsTests
+    PRIVATE
+        JobSystem
+        Logger
+        Memory
+        GTest::gtest
+        GTest::gtest_main
+)
+
+ge_set_output_tests(CoalescedJobsTests)
+ge_stage_runtime_dependencies(CoalescedJobsTests)
+
+add_test(NAME CoalescedJobsTests COMMAND CoalescedJobsTests)
+
+set_tests_properties(CoalescedJobsTests PROPERTIES
+    TIMEOUT 60
+    LABELS "JobSystem;Unit"
+)

@@ -64,9 +64,9 @@ AgentModelPopover::AgentModelPopover(Button& button)
     : DismissablePopup(this)
     , m_Button(button)
 {
-    // Above the panel's neighbours too, as a dropdown's list is. No z-index of its own:
-    // hit testing compares z-indices across stacking contexts (issue #3541), so with
-    // one its model list, drawn on top, would lose the pointer to the popover.
+    // Above the panel's neighbors too, as a dropdown's list is: an overlay paints after
+    // the main tree and takes the pointer there. A z-index would order it only among its
+    // siblings.
     SetOverlayLayer(OverlayLayer::Dropdown);
     m_Button.SetTooltip(kButtonTooltip);
     m_Button.SetOnClick([this](UIEvent&) { Open(); });

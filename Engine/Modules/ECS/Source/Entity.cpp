@@ -3,9 +3,39 @@
 #include "ECS/Components.h"
 #include "ECS/ECSTemplates.h"  // For unified auto-registration template implementations
 #include "Logger/Logger.h"
+#include "Types/ParseNumber.h"
 
 namespace GameEngine {
 namespace ECS {
+
+namespace {
+
+// One part of the text form as ToString() writes it: decimal digits with no leading zero.
+std::optional<uint64> ParseHandlePart(std::string_view part) {
+    if (part.size() > 1 && part.front() == '0')
+        return std::nullopt;
+    return ParseUnsigned(part);
+}
+
+} // namespace
+
+std::string EntityHandle::ToString() const {
+    return std::to_string(Index) + ":" + std::to_string(Version);
+}
+
+std::optional<EntityHandle> EntityHandle::Parse(std::string_view text) {
+    const size_t colon = text.find(':');
+    if (colon == std::string_view::npos)
+        return std::nullopt;
+    const std::optional<uint64> parsedIndex = ParseHandlePart(text.substr(0, colon));
+    const std::optional<uint64> parsedVersion = ParseHandlePart(text.substr(colon + 1));
+    if (!parsedIndex || !parsedVersion || *parsedIndex >= kMaxEntities || *parsedVersion > kMaxEntityVersion)
+        return std::nullopt;
+    // Version 0 names no entity, and its one text is the text of EntityHandle{}.
+    if (*parsedVersion == 0 && *parsedIndex != 0)
+        return std::nullopt;
+    return EntityHandle(static_cast<EntityIndex>(*parsedIndex), static_cast<EntityVersion>(*parsedVersion));
+}
 
 // Entity implementation
 void Entity::Destroy() {

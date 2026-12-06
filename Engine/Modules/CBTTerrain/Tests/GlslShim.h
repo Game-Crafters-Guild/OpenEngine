@@ -11,7 +11,7 @@
 // A block written to be extracted is written component-wise instead.
 //
 // The semantics that have to match, or the host result stops standing for the shader's:
-//   * mat2 is COLUMN-major, exactly as in GLSL: mat2(a, b, c, d) has columns (a, b) and (c, d).
+//   * mat2 and mat4 are COLUMN-major, exactly as in GLSL: mat2(a, b, c, d) has columns (a, b) and (c, d).
 //   * every scalar is float32. The shared block suffixes its float literals `f` so neither
 //     compiler promotes an expression to double; an unsuffixed literal narrows and MSVC's C4244
 //     turns it into a build error here, which is the intended signal.
@@ -23,6 +23,7 @@
 #include "Mathematics/MulAdd.h"
 #include "Mathematics/Transcendental.h"
 
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -161,6 +162,42 @@ struct mat2
     friend vec2 operator*(const mat2& m, vec2 v) { return {m.c0.x * v.x + m.c1.x * v.y, m.c0.y * v.x + m.c1.y * v.y}; }
 };
 
+// COLUMN-major, as GLSL stores it: m[c] is column c and m[c][r] its row r, so a column-major float[16]
+// (Mathematics::Matrix4x4::Data()) gives the columns in order. The columns must stay adjacent for (&c0)[i].
+struct mat4
+{
+    vec4 c0;
+    vec4 c1;
+    vec4 c2;
+    vec4 c3;
+
+    mat4() = default;
+    mat4(const vec4& column0, const vec4& column1, const vec4& column2, const vec4& column3)
+        : c0(column0), c1(column1), c2(column2), c3(column3)
+    {
+    }
+
+    vec4& operator[](int column)
+    {
+        assert(column >= 0 && column < 4);
+        return (&c0)[column];
+    }
+    const vec4& operator[](int column) const
+    {
+        assert(column >= 0 && column < 4);
+        return (&c0)[column];
+    }
+
+    // GLSL mat4 * vec4: the columns weighted by the components, summed from column 0.
+    friend vec4 operator*(const mat4& matrix, const vec4& vector)
+    {
+        return {matrix.c0.x * vector.x + matrix.c1.x * vector.y + matrix.c2.x * vector.z + matrix.c3.x * vector.w,
+                matrix.c0.y * vector.x + matrix.c1.y * vector.y + matrix.c2.y * vector.z + matrix.c3.y * vector.w,
+                matrix.c0.z * vector.x + matrix.c1.z * vector.y + matrix.c2.z * vector.z + matrix.c3.z * vector.w,
+                matrix.c0.w * vector.x + matrix.c1.w * vector.y + matrix.c2.w * vector.z + matrix.c3.w * vector.w};
+    }
+};
+
 // GLSL fma() rounds once here, as the C++ code it mirrors does through Math::MulAdd.
 inline float fma(float a, float b, float c) { return Math::MulAdd(a, b, c); }
 inline float floor(float v) { return std::floor(v); }
@@ -183,6 +220,9 @@ inline int max(int a, int b) { return a < b ? b : a; }
 // AND on NaN — both pass it through — which is what lets an extracted block be compared bit for
 // bit against a std::clamp-based C++ mirror rather than approximately.
 inline float clamp(float v, float lo, float hi) { return min(max(v, lo), hi); }
+// GLSL clamp(vec2, vec2, vec2) clamps each component between its own bounds.
+inline vec2 clamp(vec2 v, vec2 lo, vec2 hi) { return {clamp(v.x, lo.x, hi.x), clamp(v.y, lo.y, hi.y)}; }
+inline int clamp(int v, int lo, int hi) { return min(max(v, lo), hi); }
 inline float sqrt(float v) { return std::sqrt(v); }
 inline float pow(float x, float y) { return std::pow(x, y); }
 inline float ceil(float v) { return std::ceil(v); }
@@ -210,5 +250,14 @@ inline float mod(float v, float m) { return v - m * std::floor(v / m); }
 inline float sin(float v) { return Math::Sin(v); }
 inline vec2 sin(vec2 v) { return {Math::Sin(v.x), Math::Sin(v.y)}; }
 inline float cos(float v) { return Math::Cos(v); }
+// GLSL floatBitsToUint: the bits of the float, unchanged.
+inline uint floatBitsToUint(float v) { return std::bit_cast<uint>(v); }
+// GLSL imulExtended: the 64-bit two's complement product of two ints, as its high and low words.
+inline void imulExtended(int x, int y, int& msb, int& lsb)
+{
+    const std::int64_t product = static_cast<std::int64_t>(x) * static_cast<std::int64_t>(y);
+    msb = static_cast<int>(product >> 32);
+    lsb = static_cast<int>(static_cast<std::uint32_t>(product));
+}
 
 } // namespace GameEngine::GlslShim

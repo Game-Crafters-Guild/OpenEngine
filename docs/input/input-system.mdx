@@ -88,13 +88,19 @@ bool firing = Input.IsMouseButtonDown(MouseButton.Left);
 
 ## Mouse position
 
-Where the last move placed the pointer: in the editor, in the Game View's pixels from its top-left corner; in the Player, in the window's. The position stands after the pointer leaves the window, so check `IsPointerInWindow` and `IsWindowFocused` before acting on it.
+Where the last move placed the pointer, from the top-left corner of the play surface with +Y down. The units depend on the host:
+
+- In the editor, the position is in the Game View's UI units: its pixels divided by the editor's UI scale, which is the display scale times the editor's own UI scale setting. At a UI scale of 150 %, a Game View 1500 pixels wide is 1000 units wide.
+- In the Player, the position is in the window's cursor units: pixels on Windows and on Linux with X11, points on a Mac with a Retina display (at two pixels per point, half its pixels).
+
+The two agree only at a UI scale of 100 % on Windows and on Linux with X11. `GetPlaySurfaceSize` gives the width and height of the play surface in the same units, so a position compares with it in either host: for example, scroll the map when the pointer is within 20 units of an edge. It is (0, 0) until the host has the surface and while the Player's window is minimized, so check it before you divide by it. It follows a resize of the Game View or the window. To find what is under the pointer, give the position to [The ray under the cursor](../scripting/screen-point-to-ray.mdx), which takes the position in the host's own units. The position stands after the pointer leaves the window, so check `IsPointerInWindow` and `IsWindowFocused` before acting on it.
 
 :::::tabs
 ::::tab[C++]
 
 ```cpp title="Input/InputSystem.h"
 Mathematics::Vector2 GetMousePosition() const;
+Mathematics::Vector2 GetPlaySurfaceSize() const;
 bool IsPointerInWindow() const;
 bool IsWindowFocused() const;
 ```
@@ -104,6 +110,7 @@ bool IsWindowFocused() const;
 
 ```csharp title="GameEngine.Scripting.Bindings.dll"
 public static Vector2 GetMousePosition();
+public static Vector2 GetPlaySurfaceSize();
 public static bool IsPointerInWindow();
 public static bool IsWindowFocused();
 ```
@@ -148,7 +155,7 @@ For mouse look, mouse steering, or anything else where the mouse moves the game 
 | State | Meaning |
 | --- | --- |
 | `Unlocked` | The game does not ask for the lock. |
-| `Pending` | The game asks and the host has not granted it yet: in the editor, play is paused, the Game View is not the active tab or its window has no focus, or <kbd>Esc</kbd> handed the pointer back; in the Player, the window has no focus; in the browser build, always. Show a prompt such as "click to play". |
+| `Pending` | The game asks and the host has not granted it yet: in the editor, play is paused, the Game View is not the active tab or its window has no focus, or <kbd>Esc</kbd> handed the pointer back, or the editor started with `--refuse-pointer-lock`; in the Player, the window has no focus; in the browser build, always. Show a prompt such as "click to play". |
 | `Locked` | The host holds the pointer locked for the game this frame. |
 
 :::::tabs
@@ -242,7 +249,44 @@ public class MouseLook : GameSystem
 
 ## Gamepads
 
-`IsGamepadConnected`, `GetGamepadAxis` and `IsGamepadButtonDown` read up to four pads in the Xbox layout (`GamepadCodes.h`). A pad that is connected when the game starts arrives a few frames later, as a pad plugged in during play does.
+`IsGamepadConnected`, `GetGamepadAxis`, and `IsGamepadButtonDown` read up to four pads (slots 0 to 3) in the Xbox layout (`GamepadCodes.h`). Out-of-range or disconnected slots return `false` or `0`. `IsGamepadButtonDown` reports whether a button is held; a press this frame comes from an action bound with `BindGamepadButton` and read through `ActionState.JustPressed`. A pad that is connected when the game starts arrives a few frames later, as a pad plugged in during play does.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Input/InputSystem.h"
+bool IsGamepadConnected(int gamepadIndex) const;
+float GetGamepadAxis(int gamepadIndex, GamepadAxis axis) const;
+bool IsGamepadButtonDown(int gamepadIndex, GamepadButton button) const;
+```
+
+```cpp title="Read player two's left stick and A button"
+if (input->IsGamepadConnected(1))
+{
+    const float moveX = input->GetGamepadAxis(1, Input::GamepadAxis::LeftX);
+    const bool jumpHeld = input->IsGamepadButtonDown(1, Input::GamepadButton::A);
+}
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings.dll"
+public static bool IsGamepadConnected(int gamepadIndex);
+public static float GetGamepadAxis(int gamepadIndex, GamepadAxis axis);
+public static bool IsGamepadButtonDown(int gamepadIndex, GamepadButton button);
+```
+
+```csharp title="Read player two's left stick and A button"
+if (Input.IsGamepadConnected(1))
+{
+    float moveX = Input.GetGamepadAxis(1, GamepadAxis.LeftX);
+    bool jumpHeld = Input.IsGamepadButtonDown(1, GamepadButton.A);
+}
+```
+
+::::
+:::::
 
 Each gamepad axis has the same range and sign on every platform:
 
@@ -297,9 +341,11 @@ On Linux, macOS, the Steam Deck and in the browser the state changes from `Start
 
 - The game's input is live while play runs and the Game View is the active tab of its window.
 - Entering play brings the Game View to the front of its tab group and gives it the keyboard focus, so the game's keys do not go to the panel you used last. A closed Game View stays closed.
-- A key goes first to the editor control that has the keyboard focus. If you click a text field or a panel during play, that control takes the keys it uses.
+- While the Game View has the keyboard focus, a key goes to the game first: to the game's UI, then to its input actions. The editor acts only on a key the game does not use. For example, <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> move the focus in the editor only when the game does not bind them. A click in the Game View gives it the keyboard focus again.
+- The editor keeps some keys in play: <kbd>Ctrl</kbd>+<kbd>P</kbd> (<kbd>Cmd</kbd>+<kbd>P</kbd> on macOS) stops play, <kbd>Esc</kbd> leaves fullscreen play, and the save, fullscreen, frame-all and search shortcuts reach the editor even when the game binds the same keys. The Undo, Redo and Close Tab shortcuts and <kbd>F11</kbd> also go to the editor before the game.
+- When an editor control has the keyboard focus, a key goes to that control first. If you click a text field or a panel during play, that control takes the keys it uses.
 - Stopping play brings back the tab that was in front of the Game View before play and gives the keyboard focus back to the control that had it. If you picked another tab or moved the focus during play, your choice stays.
-- The pointer is locked while play runs unpaused, the game asks, and the Game View's window has focus.
+- The pointer is locked while play runs unpaused, the game asks, and the Game View's window has focus. An editor started with `--refuse-pointer-lock` never locks it (see [Targeting your own editor](../getting-started/mcp-setup.mdx#targeting-your-own-editor-multi-session-machines)).
 - <kbd>Esc</kbd> hands the pointer back to the editor. The game still receives the key, and its request stands.
 - Leaving the window while locked (switching to another application) also hands the pointer back, so coming back with a click on another panel uses that panel.
 - A click on the Game View returns the pointer to the game.

@@ -14,49 +14,49 @@ extern "C" {
 // Graph param stamps are consumed by AnimationGraphSystem.
 
 GE_API GE_Result GE_CDECL GE_Animator_PlayStateOnEntity(GE_Handle worldHandle,
-                                                        uint64_t entityId,
+                                                        GE_ECS_Entity entityId,
                                                         const char* animationNameUtf8,
                                                         uint32_t animationNameLength);
 
 GE_API GE_Result GE_CDECL GE_Animator_PlayStateClipOnEntity(GE_Handle worldHandle,
-                                                            uint64_t entityId,
+                                                            GE_ECS_Entity entityId,
                                                             const uint8_t clipGuidBytes[16]);
 
 GE_API GE_Result GE_CDECL GE_Animator_CrossFadeSecondsOnEntity(GE_Handle worldHandle,
-                                                               uint64_t entityId,
+                                                               GE_ECS_Entity entityId,
                                                                const char* animationNameUtf8,
                                                                uint32_t animationNameLength,
                                                                float blendSeconds);
 
 GE_API GE_Result GE_CDECL GE_Animator_CrossFadeSecondsClipOnEntity(GE_Handle worldHandle,
-                                                                   uint64_t entityId,
+                                                                   GE_ECS_Entity entityId,
                                                                    const uint8_t clipGuidBytes[16],
                                                                    float blendSeconds);
 
-GE_API GE_Result GE_CDECL GE_Animator_PauseOnEntity(GE_Handle worldHandle, uint64_t entityId);
-GE_API GE_Result GE_CDECL GE_Animator_StopOnEntity(GE_Handle worldHandle, uint64_t entityId);
+GE_API GE_Result GE_CDECL GE_Animator_PauseOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId);
+GE_API GE_Result GE_CDECL GE_Animator_StopOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId);
 // A non-finite time is ignored and returns GE_Result_InvalidArg.
 // Each refused request logs the submitted value and entity id.
-GE_API GE_Result GE_CDECL GE_Animator_SeekOnEntity(GE_Handle worldHandle, uint64_t entityId, float timeSeconds);
+GE_API GE_Result GE_CDECL GE_Animator_SeekOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId, float timeSeconds);
 
 GE_API GE_Result GE_CDECL GE_Animator_PlayGraphOnEntity(GE_Handle worldHandle,
-                                                        uint64_t entityId,
+                                                        GE_ECS_Entity entityId,
                                                         const uint8_t graphGuidBytes[16]);
 
 GE_API GE_Result GE_CDECL GE_Animator_SetFloatOnEntity(GE_Handle worldHandle,
-                                                       uint64_t entityId,
+                                                       GE_ECS_Entity entityId,
                                                        const char* nameUtf8,
                                                        uint32_t nameLength,
                                                        float value);
 
 GE_API GE_Result GE_CDECL GE_Animator_SetBoolOnEntity(GE_Handle worldHandle,
-                                                      uint64_t entityId,
+                                                      GE_ECS_Entity entityId,
                                                       const char* nameUtf8,
                                                       uint32_t nameLength,
                                                       int32_t value);
 
 GE_API GE_Result GE_CDECL GE_Animator_SetTriggerOnEntity(GE_Handle worldHandle,
-                                                         uint64_t entityId,
+                                                         GE_ECS_Entity entityId,
                                                          const char* nameUtf8,
                                                          uint32_t nameLength);
 
@@ -92,7 +92,7 @@ typedef struct GE_AnimationEventRecord
 // when the entity is not alive or has no Animator; GE_Result_Fail also for an internal error. *outCount is 0
 // on every result but GE_Result_Ok.
 GE_API GE_Result GE_CDECL GE_Animator_PollEventsOnEntity(GE_Handle worldHandle,
-                                                         uint64_t entityId,
+                                                         GE_ECS_Entity entityId,
                                                          GE_AnimationEventRecord* records,
                                                          int32_t recordCapacity,
                                                          int32_t* outCount);

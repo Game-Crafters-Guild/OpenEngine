@@ -2,26 +2,15 @@
 
 #include "Includes/storage_access.glsl"
 
-// SCATTER_STATS gates the per-slice drawn-triangle counter (P0 shadow-arc
-// instrumentation, default OFF). When defined, each surviving invocation
-// contributes its LOD triangle count, the subgroup sums them, and one elected
-// lane does a single atomicAdd per subgroup — 64x less atomic traffic than one
-// atomic per instance (methodology F3). Even so, every subgroup of a slice
-// aims that atomicAdd at ONE address (pc.statsBase is dispatch-constant), and
-// the single-address serialisation was measured at ~68% of Scatter.World once
-// #447 coalesced the fetch (scatter-world-decomp2-2026-07). It feeds only the
-// bench/editor shadow-debug readout, never render correctness — so it compiles
-// out of the shipping default and is opted into via GE_SCATTER_STATS=1. The
-// tripwire atomics (tableMisses/overflows) stay unconditional: they fire only
-// on error paths and are load-bearing invariant guards. Arithmetic subgroup
-// ops are Vulkan 1.1 core and universally supported for compute on the desktop
-// GPUs this engine targets (VK_API_VERSION clamps to 1.3 in VulkanDevice).
+// SCATTER_STATS (GE_SCATTER_STATS=1, off by default) adds per-slice statistics: one atomicAdd per
+// subgroup, all at one address, so they cost scatter time and never change a record. Subgroup
+// arithmetic is core in Vulkan 1.1, so requiring the extensions below is safe.
 #ifdef SCATTER_STATS
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 
-// Single-pass scatter bucketer (R1.4).
+// Single-pass scatter bucketer.
 //
 // ONE dispatch per view-slice over all GPUScene instances. Each surviving
 // instance resolves its batch by binary search over the sorted batch table
@@ -34,14 +23,19 @@
 // consumers issue vkCmdDrawIndexedIndirectCount at CPU-computed byte offsets
 // while counts stay GPU-written. Capacity = the batch's snapshot instance count.
 // Culling and LOD selection only remove, so the head cursor cannot pass capacity
-// as long as the captured-snapshot invariant holds (see the design doc §3.2 —
-// the capacity check below is a tripwire for that invariant, not a normal path).
+// as long as the captured-snapshot invariant holds: the capacity check below is a
+// tripwire for that invariant, not a normal path.
 //
 // A crossfading slice additionally gets a TAIL region per row, in its own record
 // block with its own cursors: an instance mid-transition writes its record PAIR
-// there and NO head record. Only the colour pass draws tails, so the depth
-// prepass — which shares the head records with it — never sees a dithered
-// instance. Nothing else about the head region changes, in layout or in bytes.
+// there and NO head record. The depth prepass and the color pass both draw the
+// tails through the dither variant, so the prepass writes depth for exactly the
+// fragments the color pass keeps. Nothing about the head region changes, in
+// layout or in bytes.
+//
+// The level policy (projected size, size cull, level scan, density budget) is
+// Includes/lod_select.glsl; its C++ side, which fills the slice's level
+// record, is ViewLodPolicy.
 //
 // cursorBase/recordBase are ARENA-ABSOLUTE, assigned per schedule call:
 // multiple scatter passes in one device frame (SceneView + GameView +
@@ -57,8 +51,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define GE_LOD_FADE_PACKING 1
 #include "Includes/lod_crossfade.glsl"
 #include "Includes/instance_sector.glsl"
+#include "../Include/Rendering/Core/LodSelectConstants.h"
+#include "Includes/lod_select.glsl"
 
-const uint kMaxMeshLODs = 4u;
 const uint kBatchNotFound = 0xFFFFFFFFu;
 
 // 128-byte std430 layout; field order MUST match GPUScene.h::GPUMesh.
@@ -66,7 +61,8 @@ struct GPUMesh {
     vec3  boundingCenter;
     float boundingRadius;
     float lodCoverageScale;
-    uint  clusterCount;
+    // packHalf2x16(farDensityTerm, farMatchRadiusPx) of the row's far form; 0 is no far form.
+    uint  farTerms;
     uint  vertexOffset;
     uint  vertexCount;
     uint  indexOffset;
@@ -81,21 +77,12 @@ struct GPUMesh {
     // Per-LOD vertex offset RELATIVE to vertexOffset (authored LODs; 0 for
     // generated levels). Draw emits vertexOffset + lodVertexOffset[lod].
     uint  lodVertexOffset[kMaxMeshLODs];
-    // LOD selection flags: bits 0..3 = lodThreshold[k] is SSE-normalized
-    // (scale it by sseThresholdToCoverage to get its coverage-space switch
-    // point); bit 4 = tight class (skinned chain) takes the tighter per-view
-    // factor. MUST match GPUScene.h kGPUMeshLodSseSlotMask /
-    // kGPUMeshLodTightClassBit.
+    // LOD selection flags, bits as Rendering/Core/LodSelectConstants.h names them.
     uint  lodFlags;
     // Per-mesh ceiling on sseThresholdToCoverage (MeshLODThresholds.h::
     // LodSseScaleCeil). 0 = no ceiling.
     float lodSseScaleCeil;
 };
-
-const uint kLodTightClassBit = 16u; // GPUMesh.lodFlags bit 4
-// MUST match MeshLODThresholds.h.
-const float kLodThresholdCeil = 0.5;
-const float kLodThresholdDescendFactor = 0.5;
 
 // Binding-1 instance struct. Two ABI-locked variants, selected at compile time:
 //  - SCATTER_COMPACT: the coalesced 40 B scatter-hot mirror
@@ -172,25 +159,30 @@ layout(set = 0, binding = 6, std430) restrict GE_STORAGE_WRITEONLY buffer Indire
     uint indirection[];
 };
 
-// Per-slice scatter counters (P0 shadow-arc instrumentation). The first two
-// fields are the original tripwires (non-zero means the captured-snapshot
+// Per-slice scatter counters. The first two fields are the tripwires
+// (non-zero means the captured-snapshot
 // invariant broke or the table diverged from the registry). drawnTriangles is
 // the subgroup-reduced LOD triangle count for this slice. Indexed by the
 // arena-absolute per-slice statsBase push constant so each (view, cascade)
-// dispatch attributes to its own row; the CPU reads the array one-frame-stale
-// (see GPUDrawStreamBuilder::ScatterSliceStats). MUST match that struct's
-// 16-byte std430 layout.
+// dispatch attributes to its own row; the CPU reads each row from the newest
+// completed frame that wrote it (see GPUDrawStreamBuilder::ScatterSliceStats).
+// MUST match that struct's 16-byte std430 layout, and under SCATTER_STATS
+// GPUDrawStreamBuilder::ScatterSliceLevelStats after it.
 struct ScatterSliceStats {
     uint tableMisses;
     uint overflows;
     uint drawnTriangles;
     uint lodChanges;
+#ifdef SCATTER_STATS
+    uint sizeCulled;
+    uint instancesPerLevel[kMaxMeshLODs];
+#endif
 };
 layout(set = 0, binding = 7, std430) restrict coherent buffer ScatterStatsBuffer {
     ScatterSliceStats sliceStats[];
 } stats;
 
-// Per-materialIndex color class (P2). Indexed by instance.materialIndex; holds
+// Per-materialIndex color class. Indexed by instance.materialIndex; holds
 // either a downward-allocated colorClassId (opaque casters that share a PSO) or
 // the real materialIndex (blend/transmissive/material-dependent keep identity)
 // -- the exact CPU domain rule BuildColorBatchTable follows. Read only when
@@ -228,8 +220,9 @@ layout(set = 0, binding = 9, std430) restrict readonly buffer MeshPoolGroupBuffe
 // point, so even a hypothetical overlap could not ratchet a level.
 // kLodNoHistory means "no usable history" — first touch, a grown
 // range, or a slot recycled to a mesh with fewer levels — and falls back to the
-// stateless pick. Read AND written only when pc.lodHysteresisBand > 0; the
-// binding is valid on every dispatch regardless (the binding-8/9 precedent).
+// stateless pick. A row with far terms also stores its far or near code here.
+// Read AND written only when sliceLevel.lodHysteresisBand > 0; the binding is
+// valid on every dispatch regardless (the binding-8/9 precedent).
 layout(set = 0, binding = 10, std430) restrict buffer PrevLodBuffer {
     uint prevLod[];
 };
@@ -276,10 +269,11 @@ layout(set = 0, binding = 11, std430) restrict buffer LodFadeBuffer {
 // or recycled tenant, a payload change, a mesh reload behind a stable handle)
 // arrive as kLodNoHistory refills of the PREVIOUS buffer's slots ahead of the
 // dispatch, the same fill protocol prevLod/lodFade use for recycled slots.
-// Independent of pc.lodHysteresisBand: read AND written only when
+// Independent of sliceLevel.lodHysteresisBand: read AND written only when
 // pc.renderedHistoryEnabled != 0; both bindings are valid on every dispatch
 // (stand-ins otherwise), and the gate keeps the shader off them.
-//   bits 0..7   selected level (the incoming level while fading)
+//   bits 0..7   selected level (the incoming level while fading), or a far or
+//               near code (lod_select.glsl)
 //   bit  8      fading: this frame emitted the crossfade pair
 //   bit  9      continuous: the previous entry existed and its level and
 //               fading state equal this frame's
@@ -294,6 +288,30 @@ const uint kRenderedHistoryFadingBit     = 0x100u;
 const uint kRenderedHistoryContinuousBit = 0x200u;
 const uint kRenderedHistoryStateMask     = kRenderedHistoryLevelMask | kRenderedHistoryFadingBit;
 
+// The level inputs of this slice: one record per slice, bound at the slice's own offset, so no
+// index selects it. The fields are Includes/scatter_slice_level_fields.glsl (C++: ScatterSliceLevel.h).
+// The CPU zeroes lodHysteresisBand for every slice that binds the binding-10 stand-in.
+layout(set = 0, binding = 14, std430) restrict readonly buffer ScatterSliceLevelBuffer {
+#define GE_SLICE_LEVEL_FLOAT(name) float name;
+#define GE_SLICE_LEVEL_UINT(name) uint name;
+#include "Includes/scatter_slice_level_fields.glsl"
+#undef GE_SLICE_LEVEL_FLOAT
+#undef GE_SLICE_LEVEL_UINT
+} sliceLevel;
+
+// The far sphere and far bias of each instance row (five floats, 20 B std430; MUST match GPUScene.h::GPUFarSphere).
+// Only the far decision of a row whose mesh row carries far terms reads it. With no far form, binding 1's buffer.
+struct GPUFarSphere {
+    float centerX; // local to the sector in the instance's sectorPacked words
+    float centerY;
+    float centerZ;
+    float radius;  // meters
+    float lodBias; // log2 coverage steps
+};
+layout(set = 0, binding = 15, std430) restrict readonly buffer FarSphereBuffer {
+    GPUFarSphere farSpheres[];
+};
+
 layout(push_constant) uniform PushConstants {
     uint instanceCount;    // CALL-CAPTURED at snapshot time, never live-read
     uint batchCount;       // table entry count B (search bound) — never a draw bound
@@ -301,20 +319,18 @@ layout(push_constant) uniform PushConstants {
     uint recordBase;       // arena-absolute base into drawCommands[]/indirection[]
     uint disableVisCheck;  // !=0: no visibility slice for this view — pass all
     uint viewWorldKey;     // 16-bit world tag filter; 0 = no filter
-    // --- LOD selection (per view/slice) ---
+    // The LOD eye, relative to the origin of the origin sector below. The other
+    // level inputs are the slice's record (binding 14).
     float cameraPosX;
     float cameraPosY;
     float cameraPosZ;
-    float projScaleY;      // proj[1][1]; <= 0 forces LOD0 (ortho/shadow/thumb)
-    float lodBiasGlobal;   // log2; positive keeps more detail
-    uint  forceLod;        // 0xFFFFFFFF = auto-select
     // 3-way batch-search routing (kClassMode* below):
     //   Off    = key on instance.materialIndex (color/depth-prepass, merge off)
-    //   Shadow = R1.5 depth class via the flags bits (against the shadow table)
-    //   Color  = P2 color class: searchMat = materialColorClass[materialIndex]
+    //   Shadow = depth class via the flags bits (against the shadow table)
+    //   Color  = color class: searchMat = materialColorClass[materialIndex]
     uint  classMode;
     // Arena-absolute row this slice attributes its per-slice stats to (mirrors
-    // cursorBase/recordBase). P0 shadow-arc instrumentation only.
+    // cursorBase/recordBase).
     uint  statsBase;
     // Draw consolidation: != 0 routes the batch search's MESH axis through
     // meshPoolGroup[] (per-mesh ORDERED ranks — rows stay per-mesh, but one
@@ -324,22 +340,6 @@ layout(push_constant) uniform PushConstants {
     // sequence match the pre-consolidation path, but this PSO itself is not
     // that path's PSO — binding 9 and the dead mode-0 branch exist even off.
     uint  meshGroupMode;
-    // Small-object cull (PROTOTYPE, default off = 0): instances whose
-    // projected bounding-sphere coverage falls below this are dropped before
-    // claiming a record slot — exactly like a visibility cull. Camera slices
-    // only: the CPU passes 0 for shadow buckets (a culled caster's shadow can
-    // be far larger than the caster's own on-screen coverage) and projScaleY
-    // <= 0 skips ortho/thumb slices. Same bias folding as LOD selection, so a
-    // keep-detail bias also resists the cull.
-    float smallCullCoverage;
-    // SSE-budget LOD selection (MeshLODThresholds.h): 2*budgetPx / viewportH
-    // per view. Multiplying an SSE-normalized lodThreshold by this gives the
-    // coverage at which that slot switches — equality is "the next level's
-    // projected error spans budgetPx pixels". Tight = the skinned/character-
-    // class factor (smaller budget). <= 0 = slice never set it: SSE slots
-    // fail-safe to keep-detail (never coarsen through them).
-    float sseThresholdToCoverage;
-    float sseThresholdToCoverageTight;
     // Dithered LOD crossfade. Seconds-based so dynamic resolution and a stalled
     // frame leave the perceived duration unchanged.
     // nowSeconds shares the process-global animation clock the material path
@@ -356,16 +356,6 @@ layout(push_constant) uniform PushConstants {
     // region is [tailRecordBase + recordOffset, + capacity).
     uint  tailCursorBase;
     uint  tailRecordBase;
-    // LOD dwell band as a FRACTION of the switch coverage (0 = off, the
-    // stateless pick). Gaining detail requires coverage >= threshold*(1+band);
-    // keeping or losing it requires only coverage >= threshold. Same
-    // Enter/Exit convention as Hlod::MakeSwitchConfig. The CPU leaves this 0
-    // for exactly three slice shapes: cascadeIndex != none, projScaleY <= 0
-    // (which MakeViewLODParams zeroes only for EDITOR 2D ortho views, not for
-    // every orthographic camera), and a forced LOD. Every other slice gets the
-    // band — that includes thumbnail, planar-reflection and probe-face views,
-    // not just the main camera.
-    float lodHysteresisBand;
     // Rendered level and phase history (bindings 12/13). 0 = off: the shader
     // never touches either binding, which is what makes binding stand-ins
     // legal. The CPU sets it only for camera slices of a view that asked for
@@ -375,6 +365,12 @@ layout(push_constant) uniform PushConstants {
     int   originSectorX;
     int   originSectorY;
     int   originSectorZ;
+    // A slice that splits caster classes also writes each head record to the block of its class.
+    // kNoCasterClassBlock in staticCursorBase turns this off. The bases are arena-absolute.
+    uint  staticCursorBase;
+    uint  staticRecordBase;
+    uint  dynamicCursorBase;
+    uint  dynamicRecordBase;
 } pc;
 
 // The bounding center of an instance relative to the origin of the slice's origin sector, the frame
@@ -387,8 +383,19 @@ vec3 ge_InstanceCenterRelativeToOrigin(uint instanceIndex)
 #else
     vec3 local = instances[instanceIndex].boundingCenter;
 #endif
-    return ge_SectorRelativePoint(local, instances[instanceIndex].sectorPacked0,
-                                  instances[instanceIndex].sectorPacked1,
+    return ge_SectorRelativePoint(local,
+                                  ge_UnpackInstanceSector(instances[instanceIndex].sectorPacked0,
+                                                          instances[instanceIndex].sectorPacked1),
+                                  ivec3(pc.originSectorX, pc.originSectorY, pc.originSectorZ));
+}
+
+// The center of an instance's far sphere in the frame of cameraPos: stored local to the instance's sector.
+vec3 ge_FarSphereCenterRelativeToOrigin(uint instanceIndex)
+{
+    return ge_SectorRelativePoint(vec3(farSpheres[instanceIndex].centerX, farSpheres[instanceIndex].centerY,
+                                       farSpheres[instanceIndex].centerZ),
+                                  ge_UnpackInstanceSector(instances[instanceIndex].sectorPacked0,
+                                                          instances[instanceIndex].sectorPacked1),
                                   ivec3(pc.originSectorX, pc.originSectorY, pc.originSectorZ));
 }
 
@@ -402,6 +409,8 @@ const uint kClassModeColor  = 2u;
 const uint kDepthMaterialDependentBit = 4u;        // flags bit 2
 const uint kDepthDoubleSidedBit       = 8u;        // flags bit 3
 const uint kMirroredBit               = 16u;       // flags bit 4 (negative-det world transform)
+const uint kShadowDynamicBit          = 512u;      // flags bit 9 (drawn every frame, never kept)
+const uint kNoCasterClassBlock        = 0xFFFFFFFFu; // MUST match GPUDrawStreamBuilder::kNoCasterClassBlock
 const uint kSharedDepthSSSentinel     = 0xFFFFFFu; // single-sided class group
 const uint kSharedDepthDSSentinel     = 0xFFFFFEu; // double-sided class group
 
@@ -441,79 +450,53 @@ uint ge_FindBatch(uint materialIndex, uint meshIndex) {
     return kBatchNotFound;
 }
 
-// The stateless scan: the finest level whose EFFECTIVE switch threshold this
-// coverage clears. The threshold array is indexed in place rather than copied
-// (lever 2): materialising the full 128 B GPUMesh spikes VGPR pressure, cuts
-// resident warps, and leaves the uncoalesced fetch latency unhidden.
-//
-// Per-slot comparison space (lodFlags bits 0..3): an SSE slot's threshold
-// is boundingRadius/(error*maxExtent) and converts to this view's coverage
-// space by * sseToCoverage (= 2*budgetPx/viewportH); a coverage slot is
-// already there. The caller's bias fold is equivalent to dividing the budget
-// by exp2(bias). A slice that never set the factor (<= 0) keeps detail:
-// SSE slots resolve to 0 and match at any coverage.
-//
-// The scan is only sound when the EFFECTIVE thresholds descend, and the
-// two spaces have no registration-time ordering (sseToCoverage is
-// per-view), so the descend clamp runs HERE, after both are in one space.
-// Mirrors MeshLODThresholds.h::LodEffectiveThreshold; no-op on an
-// already-descending row, so authored/all-coverage rows are unchanged.
-// ge_SelectLOD's dwell band scales the COVERAGE input rather than any
-// threshold, so its two scans see one identical effective row and the band
-// cannot disturb the ordering this scan depends on.
-uint ge_ScanLOD(uint meshIndex, uint lodCount, float coverage) {
-    uint lodFlags = meshes[meshIndex].lodFlags;
-    float sseToCoverage = ((lodFlags & kLodTightClassBit) != 0u)
-        ? pc.sseThresholdToCoverageTight : pc.sseThresholdToCoverage;
-    // A viewport shorter than this mesh's break-even height would scale its SSE
-    // slots past the coverage mapping they replaced; the row's own ceiling pins
-    // them to that mapping instead (0 = no ceiling). Derived from the mesh's
-    // true shape factor, so this is min(SSE, coverage) exactly.
-    float sseScaleCeil = meshes[meshIndex].lodSseScaleCeil;
-    if (sseScaleCeil > 0.0 && sseScaleCeil < sseToCoverage)
-        sseToCoverage = sseScaleCeil;
-
-    uint lod = lodCount - 1u;
-    float prevEff = 3.402823e38; // FLT_MAX: no predecessor
-    for (uint k = 0u; k < lodCount; ++k) {
-        float eff = meshes[meshIndex].lodThreshold[k];
-        if ((lodFlags & (1u << k)) != 0u)
-            eff = min(eff * sseToCoverage, kLodThresholdCeil);
-        if (eff >= prevEff)
-            eff = prevEff * kLodThresholdDescendFactor;
-        prevEff = eff;
-        if (coverage >= eff) { lod = k; break; }
-    }
-    return lod;
+// The scan of lod_select.glsl reads one switch point at a time from the mesh
+// row in place: a copy of the whole 128 B row raises register pressure.
+float ge_LodSlotThreshold(uint meshIndex, uint level) {
+    return meshes[meshIndex].lodThreshold[level];
 }
 
-// Screen-coverage LOD pick. Reads only the mesh fields it needs directly from
-// the buffer by meshIndex; lodCount is hoisted (read 3x). With a dwell band
+// The indices one level draws. A level with no range draws LOD0's range (ge_WriteDrawRecord).
+uint ge_LodIndexCount(uint meshIndex, uint level) {
+    uint indexCount = meshes[meshIndex].lodIndexCount[level];
+    return indexCount != 0u ? indexCount : meshes[meshIndex].indexCount;
+}
+
+// The level scan with this slice's screen-space-error factors and this instance's density factor.
+uint ge_ScanSliceLOD(uint meshIndex, uint lodCount, float coverage, float densityToCoverage) {
+    return ge_ScanLOD(meshIndex, lodCount, meshes[meshIndex].lodFlags, meshes[meshIndex].lodSseScaleCeil,
+                      coverage, sliceLevel.sseThresholdToCoverage,
+                      sliceLevel.sseThresholdToCoverageTight, densityToCoverage);
+}
+
+// True when the slice pins every mesh to one level; GE_LOD_FORCE_FAR pins only the rows of far models.
+bool ge_SliceForcesLevel() {
+    return sliceLevel.forceLod != GE_LOD_AUTO_SELECT && sliceLevel.forceLod != GE_LOD_FORCE_FAR;
+}
+
+// Screen-coverage LOD pick from the instance's slice coverage. With a dwell band
 // active this is no longer a pure function of coverage — it also reads and
-// updates this (instance, view)'s previous level.
-// `center` is relative to the slice's origin sector, the frame of cameraPos.
-uint ge_SelectLOD(uint instanceIndex, uint meshIndex, vec3 center,
-                  float worldRadius, float instLodBias) {
+// updates this (instance, view)'s previous level. The band scales the COVERAGE
+// input rather than any threshold, so its two scans see one effective row.
+uint ge_SelectLOD(uint instanceIndex, uint meshIndex, float sliceCoverage, float instLodBias) {
     uint lodCount = meshes[meshIndex].lodCount;
     if (lodCount <= 1u) return 0u;
-    if (pc.forceLod != 0xFFFFFFFFu) return min(pc.forceLod, lodCount - 1u);
-    if (pc.projScaleY <= 0.0) return 0u;
+    if (ge_SliceForcesLevel()) return min(sliceLevel.forceLod, lodCount - 1u);
+    if (sliceLevel.projScaleY <= 0.0) return 0u;
 
-    vec3 camPos = vec3(pc.cameraPosX, pc.cameraPosY, pc.cameraPosZ);
-    float dist = max(distance(camPos, center), 1e-4);
-    float coverage = worldRadius * pc.projScaleY / dist;
-    // Culling encloses every admitted level; selection retains LOD0's metric.
-    coverage *= meshes[meshIndex].lodCoverageScale;
-    coverage *= exp2(instLodBias + pc.lodBiasGlobal);
+    float coverage = ge_LodCoverage(sliceCoverage, meshes[meshIndex].lodCoverageScale,
+                                    instLodBias + sliceLevel.lodBiasGlobal);
+    float density = ge_DensityToCoverage(sliceCoverage, instances[instanceIndex].boundingRadius,
+                                         sliceLevel.densityToCoverage, sliceLevel.densityToRadius);
 
-    uint lodLoose = ge_ScanLOD(meshIndex, lodCount, coverage);
+    uint lodLoose = ge_ScanSliceLOD(meshIndex, lodCount, coverage, density);
     // Do NOT fold this away as redundant arithmetic. With a band of 0 the code
     // below already returns lodLoose on every path (coverage/(1+0) is coverage,
     // so lodStrict == lodLoose) — but it would still READ prevLod, and a
     // band-less slice binds a small fixed-size stand-in at binding 10 rather
     // than a per-instance buffer. That read would run off the end of the
     // stand-in. This early return is what makes binding the stand-in legal.
-    if (pc.lodHysteresisBand <= 0.0) return lodLoose;
+    if (sliceLevel.lodHysteresisBand <= 0.0) return lodLoose;
 
     // Dwell band. The band is one-sided: losing detail is immediate, gaining it
     // costs an extra (1+band) of coverage, which is what stops a camera hovering
@@ -530,10 +513,49 @@ uint ge_SelectLOD(uint instanceIndex, uint meshIndex, vec3 center,
     // the idle-elision gate (which skips the dispatch once its inputs settle)
     // cannot freeze a half-converged level.
     uint prev = prevLod[instanceIndex];
-    if (prev >= lodCount) return lodLoose; // no usable history -> stateless pick
+    if (prev >= lodCount) return lodLoose; // no usable history, or a part back from far -> stateless pick
     if (prev <= lodLoose) return lodLoose; // holding or coarsening: no gate
-    uint lodStrict = ge_ScanLOD(meshIndex, lodCount, coverage / (1.0 + pc.lodHysteresisBand));
+    uint lodStrict = ge_ScanSliceLOD(meshIndex, lodCount, coverage / (1.0 + sliceLevel.lodHysteresisBand), density);
     return min(prev, lodStrict);
+}
+
+// A row with far terms: far gives a part kLodHistoryFar and the far quad level 0; near gives the part its mesh level
+// and the far quad kLodHistoryNear. The far decision reads binding 15. A forced level keeps the model near; a forced
+// far form needs a match unit, so a spot, area or point slice stays near. Binding 10 is read only under the dwell band.
+uint ge_SelectFarFormLevel(uint instanceIndex, uint meshIndex, uint farTerms, float sliceCoverage, float instLodBias) {
+    bool farQuad = (meshes[meshIndex].lodFlags & kLodFarQuadBit) != 0u;
+    bool far = false;
+    if (sliceLevel.forceLod == GE_LOD_FORCE_FAR) {
+        far = sliceLevel.projScaleY > 0.0 && (sliceLevel.pixelsToCoverage > 0.0 || sliceLevel.farTexelWorldSize > 0.0);
+    } else if (sliceLevel.forceLod == GE_LOD_AUTO_SELECT) {
+        bool prevFar = false;
+        if (sliceLevel.lodHysteresisBand > 0.0) {
+            uint prev = prevLod[instanceIndex];
+            prevFar = farQuad ? prev == 0u : prev == kLodHistoryFar;
+        }
+        vec2 terms = unpackHalf2x16(farTerms);
+        float farRadius = farSpheres[instanceIndex].radius;
+        float farCoverage = 0.0;
+        if (sliceLevel.projScaleY > 0.0)
+            farCoverage = ge_SliceCoverage(vec3(pc.cameraPosX, pc.cameraPosY, pc.cameraPosZ),
+                                           ge_FarSphereCenterRelativeToOrigin(instanceIndex), farRadius,
+                                           sliceLevel.projScaleY, sliceLevel.clipWPerDistance,
+                                           sliceLevel.clipWConstant);
+        float density = ge_DensityToCoverage(farCoverage, farRadius, sliceLevel.densityToCoverage,
+                                             sliceLevel.densityToRadius);
+        float matchUnit = ge_FarMatchUnitToCoverage(farCoverage, farRadius, sliceLevel.pixelsToCoverage,
+                                                    sliceLevel.farTexelWorldSize);
+        far = ge_FarDecision(sliceLevel.projScaleY, farCoverage,
+                             farSpheres[instanceIndex].lodBias + sliceLevel.lodBiasGlobal, density,
+                             terms.x, matchUnit, terms.y, prevFar, sliceLevel.lodHysteresisBand);
+    }
+    if (farQuad) return far ? 0u : kLodHistoryNear;
+    return far ? kLodHistoryFar : ge_SelectLOD(instanceIndex, meshIndex, sliceCoverage, instLodBias);
+}
+
+// False for kLodHistoryNear and kLodHistoryFar: the selection draws nothing.
+bool ge_LevelDraws(uint level) {
+    return level < kMaxMeshLODs;
 }
 
 // Per-(instance, view) crossfade state machine. Returns true when this instance
@@ -557,10 +579,10 @@ bool ge_UpdateLodFade(uint instanceIndex, uint selected, out uint outFromLod, ou
     // Camera slices only. The CPU passes crossfadeTailActive 0 for shadow buckets
     // (dithering a caster punches holes in its shadow map, which PCF averages
     // into a washed-out shadow — worse than the silhouette snap it would hide),
-    // and a slice that forces a level or has no perspective term has no
+    // and a slice that forces a level or the far form, or has projScaleY 0, has no
     // transitions to animate. This early return runs BEFORE the first lodFade[]
     // read, which is what makes binding a small stand-in at binding 11 legal.
-    if (pc.crossfadeTailActive == 0u || pc.projScaleY <= 0.0 || pc.forceLod != 0xFFFFFFFFu) {
+    if (pc.crossfadeTailActive == 0u || sliceLevel.projScaleY <= 0.0 || sliceLevel.forceLod != GE_LOD_AUTO_SELECT) {
         return false;
     }
 
@@ -634,7 +656,7 @@ uint ge_WriteDrawRecord(uint slot, uint meshIndex, uint lod, uint indirectionWor
     cmd.instanceCount = 1u;
     cmd.firstIndex    = lodIndexOffset;
     // Base (absolute, in vertices) + per-LOD relative block offset. Generated
-    // and LOD0 draws add 0, so their vertexOffset is unchanged from pre-C1.
+    // and LOD0 draws add 0.
     cmd.vertexOffset  = int(meshes[meshIndex].vertexOffset) + int(lodVertexOffset);
     // Arena-global slot: the VS indexes the SHARED indirection buffer with
     // gl_InstanceIndex == firstInstance, so the pushed indirection BDA is the
@@ -644,6 +666,23 @@ uint ge_WriteDrawRecord(uint slot, uint meshIndex, uint lod, uint indirectionWor
     drawCommands[slot] = cmd;
     indirection[slot]  = indirectionWord;
     return lodIndexCount;
+}
+
+// One record of a crossfade pair. A side that draws nothing (a far or near code) writes an empty record: no
+// index and no instance, written directly because ge_WriteDrawRecord maps an empty level to LOD0. The pair
+// keeps both of its slots, so the tail's written prefix stays even.
+uint ge_WritePairRecord(uint slot, uint meshIndex, uint level, uint indirectionWord) {
+    if (ge_LevelDraws(level))
+        return ge_WriteDrawRecord(slot, meshIndex, level, indirectionWord);
+    VkDrawIndexedIndirectCommand cmd;
+    cmd.indexCount    = 0u;
+    cmd.instanceCount = 0u;
+    cmd.firstIndex    = 0u;
+    cmd.vertexOffset  = 0;
+    cmd.firstInstance = slot;
+    drawCommands[slot] = cmd;
+    indirection[slot]  = indirectionWord;
+    return 0u;
 }
 
 void main() {
@@ -656,10 +695,9 @@ void main() {
         return;
     }
 
-    // World-key filter. LOAD-BEARING for the captured-snapshot invariant:
-    // mid-frame flushes from other worlds (thumbnail seam) mutate rows this
-    // slice's regions were not sized for; their different worldKey is what
-    // keeps them out (design §3.2).
+    // World-key filter: rows that another world flushed mid-frame (the thumbnail world) carry another key and
+    // stay out of this slice, whose regions were not sized for them. The read below is UnpackWorldKey16
+    // (GPUInstanceWorldKey.h): change both together.
     if (pc.viewWorldKey != 0u) {
         uint instWorldKey = (instances[instanceIndex].flags >> 16u) & 0xFFFFu;
         if (instWorldKey != pc.viewWorldKey) {
@@ -673,25 +711,40 @@ void main() {
         return;
     }
 
-    // Read only the fields the scatter needs, directly from the buffer (lever
-    // 2). The full 128 B GPUMesh is never materialised — the batch search below
+    // Read only the fields the scatter needs, directly from the buffer. The full
+    // 128 B GPUMesh is never materialised — the batch search below
     // uses the real meshIndex, LOD selection reads by meshIndex, and the record
     // pulls indexCount/indexOffset/vertexOffset one field at a time.
     if (meshes[meshIndex].indexCount == 0u) {
         return; // cleared / unregistered mesh row
     }
 
-    // Small-object cull (prototype, default off). Must run BEFORE the cursor
+    // The instance's projected size in this slice, computed once and only when a rule reads it:
+    // the size cull when it is on, and, with no forced level, the level scan of a mesh with several
+    // levels. The far decision measures the far sphere itself. A slice whose projScaleY is 0 reads neither.
+    uint farTerms = meshes[meshIndex].farTerms;
+    bool scansLevels = meshes[meshIndex].lodCount > 1u && !ge_SliceForcesLevel();
+    float sliceCoverage = 0.0;
+    if (sliceLevel.projScaleY > 0.0 && (sliceLevel.smallCullCoverage > 0.0 || scansLevels)) {
+        sliceCoverage = ge_SliceCoverage(vec3(pc.cameraPosX, pc.cameraPosY, pc.cameraPosZ),
+                                         ge_InstanceCenterRelativeToOrigin(instanceIndex),
+                                         instances[instanceIndex].boundingRadius, sliceLevel.projScaleY,
+                                         sliceLevel.clipWPerDistance, sliceLevel.clipWConstant);
+    }
+
+    // Size cull (0 = off, camera slices only). Must run BEFORE the cursor
     // claim below: a claimed slot is always written, so dropping an instance
     // any later would leave a stale record inside the drawn count.
-    if (pc.smallCullCoverage > 0.0 && pc.projScaleY > 0.0) {
-        vec3 camPos = vec3(pc.cameraPosX, pc.cameraPosY, pc.cameraPosZ);
-        float dist = max(distance(camPos, ge_InstanceCenterRelativeToOrigin(instanceIndex)), 1e-4);
-        float coverage = instances[instanceIndex].boundingRadius * pc.projScaleY / dist;
-        coverage *= exp2(instances[instanceIndex].lodBias + pc.lodBiasGlobal);
-        if (coverage < pc.smallCullCoverage) {
-            return;
+    if (sliceLevel.projScaleY > 0.0
+        && ge_SizeCulled(sliceCoverage, instances[instanceIndex].lodBias + sliceLevel.lodBiasGlobal,
+                         sliceLevel.smallCullCoverage)) {
+#ifdef SCATTER_STATS
+        uint sliceSizeCulled = subgroupAdd(1u);
+        if (subgroupElect()) {
+            atomicAdd(stats.sliceStats[pc.statsBase].sizeCulled, sliceSizeCulled);
         }
+#endif
+        return;
     }
 
     // Batch-search key routing:
@@ -720,7 +773,7 @@ void main() {
     // depth-only shadow pass, double-sided casters (cull None) render both faces
     // and route through the double-sided sentinel, which the CPU table build
     // never splits — so gate their parity off, or they would search a
-    // nonexistent row and their shadow would be silently dropped (must-fix #1).
+    // nonexistent row and their shadow would be silently dropped.
     // Color/prepass split every parity (the gl_FrontFacing shading nuance
     // applies to double-sided too), so no gate there. The mesh-table read above
     // used the REAL meshIndex; only this batch search sees the parity bit.
@@ -752,11 +805,10 @@ void main() {
     // how many record slots this instance needs, and the claim can only be made
     // once. Selection reads only the mesh/instance rows plus this instance's own
     // dwell-band history (written nowhere between here and the commit at the
-    // end), so moving it changes nothing it produces.
-    uint lod = ge_SelectLOD(instanceIndex, meshIndex,
-                            ge_InstanceCenterRelativeToOrigin(instanceIndex),
-                            instances[instanceIndex].boundingRadius,
-                            instances[instanceIndex].lodBias);
+    // end), so moving it changes nothing it produces. A row with no far terms takes today's pick.
+    uint lod = farTerms != 0u
+                   ? ge_SelectFarFormLevel(instanceIndex, meshIndex, farTerms, sliceCoverage, instances[instanceIndex].lodBias)
+                   : ge_SelectLOD(instanceIndex, meshIndex, sliceCoverage, instances[instanceIndex].lodBias);
 
     // Dithered crossfade: a transitioning instance emits TWO records — the
     // incoming and outgoing levels, carrying complementary dither phases — into
@@ -787,22 +839,23 @@ void main() {
         // min(cursor, capacity) rounded down to even.
         uint t = atomicAdd(cursors[pc.tailCursorBase + batchId], 2u);
         if (t + 1u < entry.capacity) {
-            // Both records carry the same weight and opposite phases, so the two
-            // dither tests partition the pixels exactly.
+            // Both records carry one weight and opposite phases, so the two dither tests partition the pixels.
+            // A far model's part and far quad row fade in their own batches; the side that draws nothing writes
+            // an empty record, so the two rows together draw one tree.
             uint tailSlot = pc.tailRecordBase + entry.recordOffset + t;
             uint word = (fadeWeight << kLodFadeWeightShift) | instanceIndex;
-            drawnIndices  = ge_WriteDrawRecord(tailSlot, meshIndex, lod, word);
-            drawnIndices += ge_WriteDrawRecord(tailSlot + 1u, meshIndex, fadeFromLod,
+            drawnIndices  = ge_WritePairRecord(tailSlot, meshIndex, lod, word);
+            drawnIndices += ge_WritePairRecord(tailSlot + 1u, meshIndex, fadeFromLod,
                                                word | kLodFadePhaseBit);
             wroteTail = true;
         }
-        // Tail exhausted: fall through to a single opaque head record — exactly
-        // today's pop, never a missing object and never a half-written pair.
-        // This is a quality degradation, not an invariant break, so it does NOT
-        // trip the overflow tripwire.
+        // Tail exhausted: a level falls through to one opaque head record (a pop); a far or near code draws
+        // nothing until the fade ends, so a far model can show a hole for one fade. Neither is an overflow:
+        // the pair is never half written.
     }
 
-    if (!wroteTail) {
+    // A far or near code claims no head record; its histories still commit below.
+    if (!wroteTail && ge_LevelDraws(lod)) {
         uint localSlot = atomicAdd(cursors[pc.cursorBase + batchId], 1u);
         if (localSlot >= entry.capacity) {
             atomicAdd(stats.sliceStats[pc.statsBase].overflows, 1u);
@@ -810,10 +863,19 @@ void main() {
         }
         drawnIndices = ge_WriteDrawRecord(pc.recordBase + entry.recordOffset + localSlot,
                                           meshIndex, lod, instanceIndex);
+        // A copy of the head record goes to the block of its caster class. Only a head claim reaches
+        // here and a class row has the head row's capacity, so this claim cannot overflow.
+        if (pc.staticCursorBase != kNoCasterClassBlock) {
+            bool dynamicCaster = (instFlags & kShadowDynamicBit) != 0u;
+            uint classCursor = dynamicCaster ? pc.dynamicCursorBase : pc.staticCursorBase;
+            uint classRecord = dynamicCaster ? pc.dynamicRecordBase : pc.staticRecordBase;
+            uint classSlot = atomicAdd(cursors[classCursor + batchId], 1u);
+            ge_WriteDrawRecord(classRecord + entry.recordOffset + classSlot, meshIndex, lod, instanceIndex);
+        }
     }
 
-    // Per-slice drawn-triangle accumulation (P0 shadow-arc instrumentation,
-    // SCATTER_STATS-gated — see the file header). drawnIndices covers every
+    // Per-slice drawn-triangle accumulation (SCATTER_STATS only, see the file
+    // header). drawnIndices covers every
     // record this invocation wrote, so a crossfading instance contributes both
     // of its levels; the subgroup sum over the active lanes is this subgroup's
     // contribution, and one elected lane commits it with a single atomicAdd.
@@ -824,15 +886,24 @@ void main() {
     if (subgroupElect()) {
         atomicAdd(stats.sliceStats[pc.statsBase].drawnTriangles, sliceTriangles);
     }
+    // Instances per level: one count per instance, at its incoming level, so
+    // the levels sum to the instances that claimed a record for a level. A far
+    // or near code counts at no level.
+    for (uint level = 0u; level < kMaxMeshLODs; ++level) {
+        uint atLevel = subgroupAdd((lod == level) ? 1u : 0u);
+        if (atLevel != 0u && subgroupElect()) {
+            atomicAdd(stats.sliceStats[pc.statsBase].instancesPerLevel[level], atLevel);
+        }
+    }
 #endif
 
     // Commit this frame's level as the next frame's history. Only instances that
-    // actually claimed a record get here, so a culled or table-missed instance
-    // keeps its last DRAWN level — which is the level a dwell band should resume
-    // from when it reappears. `lod` is the INCOMING level: a crossfading
-    // instance's history tracks where it is heading, so the fade's outgoing
-    // record never re-enters selection.
-    if (pc.lodHysteresisBand > 0.0) {
+    // actually claimed a record, or selected a far or near code, get here, so a
+    // culled or table-missed instance keeps its last DRAWN level — which is the
+    // level a dwell band should resume from when it reappears. `lod` is the
+    // INCOMING level: a crossfading instance's history tracks where it is
+    // heading, so the fade's outgoing record never re-enters selection.
+    if (sliceLevel.lodHysteresisBand > 0.0) {
 #ifdef SCATTER_STATS
         // Thrash instrument: how many instances changed level this frame. The
         // subgroup reduction costs one atomic per subgroup instead of one per
@@ -856,6 +927,8 @@ void main() {
     // compared against. The phase recorded is whether the crossfade PAIR was
     // emitted (wroteTail), not whether the state machine wanted to fade: a
     // tail-exhausted instance drew one opaque record and is recorded as such.
+    // A far or near code is recorded in the level bits like a level, so a row
+    // that stays at its code reads as continuous.
     if (pc.renderedHistoryEnabled != 0u) {
         uint state = (lod & kRenderedHistoryLevelMask) | (wroteTail ? kRenderedHistoryFadingBit : 0u);
         uint previous = prevRendered[instanceIndex];

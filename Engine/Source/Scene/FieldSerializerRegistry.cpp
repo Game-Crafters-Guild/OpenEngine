@@ -4,6 +4,7 @@
 #include "AssetCore/GUID.h"
 #include "ECS/Entity.h" // ECS::EntityHandle
 #include "ECS/FieldAccess.h"
+#include "Mathematics/WorldPosition.h"
 #include "Scene/SceneIO.h" // FormatAssetReferenceForSave, TryResolveAssetReference, entity-ref helpers
 #include "Scene/RenderLayerMaskText.h"
 #include "Scene/SceneIOContext.h"
@@ -15,8 +16,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace GameEngine::Scene
 {
@@ -45,15 +48,6 @@ double AsNumber(const SceneValue& v)
     if (v.Kind == SceneValueKind::Float) return v.FloatValue;
     if (v.Kind == SceneValueKind::Int) return static_cast<double>(v.IntValue);
     return 0.0;
-}
-
-std::string_view TrimSpace(std::string_view s)
-{
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
-        s.remove_prefix(1);
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-        s.remove_suffix(1);
-    return s;
 }
 
 // An enum field reflects as its underlying integer kind. A serializer holds only the field's own
@@ -119,19 +113,10 @@ struct IntSerializer final : IFieldSerializer
     {
         // Parse in the field's own domain: SceneValue::IntValue cannot represent UInt64's top bit.
         T value{};
-        switch (ParseIntegerToken(t, value))
-        {
-        case IntegerTokenResult::Ok:
-            WritePod<T>(f, value);
-            return true;
-        case IntegerTokenResult::OutOfRange:
-            if (e) *e = "integer out of range";
+        if (!ParseInteger(t, value, e))
             return false;
-        case IntegerTokenResult::Malformed:
-            break;
-        }
-        if (e) *e = "expected integer";
-        return false;
+        WritePod<T>(f, value);
+        return true;
     }
 };
 
@@ -346,6 +331,26 @@ struct RenderLayerMaskSerializer final : IFieldSerializer
     }
 };
 
+// World position: "(x, y, z)" in meters, each the shortest text that reads back as the same double.
+struct WorldPositionSerializer final : IFieldSerializer
+{
+    std::string Write(const std::byte* f, const FieldInfo&, const SceneWriteContext&) const override
+    {
+        return FormatWorldPosition(ReadPod<Mathematics::WorldPosition>(f));
+    }
+    bool Read(std::string_view t, std::byte* f, const FieldInfo&, const SceneReadContext&, std::string* e) const override
+    {
+        Mathematics::WorldPosition position;
+        if (!ParseWorldPosition(t, position))
+        {
+            if (e) *e = "expected (x, y, z)";
+            return false;
+        }
+        WritePod<Mathematics::WorldPosition>(f, position);
+        return true;
+    }
+};
+
 // Enum field codec: serializes the enumerator NAME from the field's own EnumNames table (bound by
 // the scanner — see FieldInfo::EnumNames), not a bare integer. Stateless — the table travels on the
 // FieldInfo passed to Write/Read, so one shared instance serves every enum field, no per-field state
@@ -363,7 +368,7 @@ struct EnumNameSerializer final : IFieldSerializer
     }
     bool Read(std::string_view t, std::byte* f, const FieldInfo& info, const SceneReadContext&, std::string* e) const override
     {
-        const std::string_view name = TrimSpace(t);
+        const std::string_view name = TrimSceneWhitespace(t);
         for (const ECS::EnumNameValue& entry : info.EnumNames)
             if (entry.Name == name)
             {
@@ -372,14 +377,15 @@ struct EnumNameSerializer final : IFieldSerializer
             }
         // Dual-read: a legacy (pre-name) or out-of-table integer value.
         SceneValue v;
-        if (ParseValue(t, v, nullptr) && v.Kind == SceneValueKind::Int)
+        long long intValue = 0;
+        if (ParseValue(t, v, nullptr) && TryReadIntValue(v, intValue))
         {
-            if (!EnumValueFitsField(info, v.IntValue))
+            if (!EnumValueFitsField(info, intValue))
             {
                 if (e) *e = "enum value out of range";
                 return false;
             }
-            WriteEnumValue(f, info, v.IntValue);
+            WriteEnumValue(f, info, intValue);
             return true;
         }
         if (e) *e = "unknown enum value '" + std::string(name) + "'";
@@ -408,6 +414,7 @@ const StringSerializer             kString;
 const AssetGuidSerializer          kAssetGuid;
 const EntityHandleSerializer       kEntityHandle;
 const RenderLayerMaskSerializer    kRenderLayerMask;
+const WorldPositionSerializer      kWorldPosition;
 const EnumNameSerializer           kEnumCodec;
 
 // Flat dispatch table indexed by FieldTypeId — replaces the old hash map + lazy seed + per-call
@@ -437,20 +444,102 @@ const IFieldSerializer* const kDefaults[] = {
     &kString,     // 20 String
     nullptr,      // 21 Bytes
     &kRenderLayerMask, // 22 RenderLayerMask
+    &kWorldPosition, // 23 WorldPosition
 };
-static_assert(sizeof(kDefaults) / sizeof(kDefaults[0]) == static_cast<std::size_t>(FieldTypeId::RenderLayerMask) + 1,
+static_assert(sizeof(kDefaults) / sizeof(kDefaults[0]) == static_cast<std::size_t>(FieldTypeId::WorldPosition) + 1,
               "kDefaults must have exactly one entry per FieldTypeId");
+
+// The codec of one element of the field: the enumerator name codec when the field names its
+// enumerators, else the flat default of its kind.
+const IFieldSerializer* ResolveElement(const FieldInfo& info)
+{
+    if (!info.EnumNames.empty())
+        return &kEnumCodec;
+    const auto idx = static_cast<std::size_t>(info.Type);
+    return idx < (sizeof(kDefaults) / sizeof(kDefaults[0])) ? kDefaults[idx] : nullptr;
+}
+
+// A C array whose elements one codec reads: more than one element, a whole number of them. A char
+// array is one String, an AssetGuid array writes one line per element (ReflectionSceneSchema), and a
+// struct array has its own element lines.
+bool IsValueList(const FieldInfo& info)
+{
+    if (info.Type == FieldTypeId::String || info.Type == FieldTypeId::AssetGuid || info.ElementStruct != 0)
+        return false;
+    const std::uint32_t element = ECS::FieldElementSize(info.Type);
+    return element != 0 && info.Size > element && info.Size % element == 0;
+}
+
+// The field as one list value "[e0, e1, ...]", each element in its kind's own form. A read takes
+// the list only when it holds exactly the field's element count, so it never writes past the field.
+struct ValueListSerializer final : IFieldSerializer
+{
+    std::string Write(const std::byte* f, const FieldInfo& info, const SceneWriteContext& ctx) const override
+    {
+        const IFieldSerializer* codec = ResolveElement(info);
+        const FieldInfo element = ElementOf(info);
+        std::string text = "[";
+        for (std::uint32_t i = 0; i < info.Size / element.Size; ++i)
+        {
+            if (i > 0)
+                text += ", ";
+            const std::string value = codec->Write(f + static_cast<std::size_t>(i) * element.Size, element, ctx);
+            // Only an entity element writes no text (no entity, or one outside the save); "" reads
+            // back as no entity, and the list keeps its count.
+            text += value.empty() ? FormatQuoted({}) : value;
+        }
+        text += ']';
+        return text;
+    }
+    bool Read(std::string_view t, std::byte* f, const FieldInfo& info, const SceneReadContext& ctx, std::string* e) const override
+    {
+        const IFieldSerializer* codec = ResolveElement(info);
+        const FieldInfo element = ElementOf(info);
+        const std::size_t count = info.Size / element.Size;
+        std::vector<std::string_view> items;
+        if (!SplitListItems(t, items))
+        {
+            if (e) *e = std::format("expected a list of {} values, [a, b, ...]", count);
+            return false;
+        }
+        if (items.size() != count)
+        {
+            if (e)
+                *e = std::format("the list holds {} {}, and the field holds {}: write {} values, or delete the line",
+                                 items.size(), items.size() == 1 ? "value" : "values", count, count);
+            return false;
+        }
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            std::string error;
+            if (!codec->Read(items[i], f + i * element.Size, element, ctx, &error))
+            {
+                if (e) *e = std::format("value {} of the list: {}", i + 1, error);
+                return false;
+            }
+        }
+        return true;
+    }
+
+  private:
+    // One element of the array, as its codec reads and writes it.
+    static FieldInfo ElementOf(const FieldInfo& info)
+    {
+        FieldInfo element = AtFieldStart(info);
+        element.Size = ECS::FieldElementSize(info.Type);
+        return element;
+    }
+};
+
+const ValueListSerializer kValueList;
 
 } // namespace
 
 const IFieldSerializer* FieldSerializerRegistry::Resolve(const FieldInfo& info)
 {
-    // Scanner-bound enum field: serialize the enumerator name (the table travels on the FieldInfo,
-    // so one shared stateless codec handles every enum field).
-    if (!info.EnumNames.empty())
-        return &kEnumCodec;
-    const auto idx = static_cast<std::size_t>(info.Type);
-    return idx < (sizeof(kDefaults) / sizeof(kDefaults[0])) ? kDefaults[idx] : nullptr;
+    if (IsValueList(info))
+        return ResolveElement(info) ? &kValueList : nullptr;
+    return ResolveElement(info);
 }
 
 } // namespace GameEngine::Scene

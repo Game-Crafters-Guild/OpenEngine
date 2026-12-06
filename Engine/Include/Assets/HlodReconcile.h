@@ -30,7 +30,7 @@ namespace Hlod {
 // §3.4).
 struct ReconciledCluster {
     uint32 ClusterId = 0xFFFFFFFFu; // index into the baked scene's Clusters
-    float  SphereCenter[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition SphereCenter; // exact: the anchor plus the frame center
     float  SphereRadius = 0.0f;
     std::vector<GameEngine::ECS::EntityHandle> Members;
     uint32 MissingMembers = 0;
@@ -43,14 +43,14 @@ struct ReconcileResult {
     uint32 StaleClusters = 0;
 };
 
-// The live-scene StableId -> EntityHandle map plus each entity's currently
-// resolved cluster source-hash inputs (material GUID, content hash, mesh handle
-// key, chosen LOD, transform) so a per-cluster staleness check can recompute the
-// cluster source hash from the LIVE scene and compare it against the baked one
+// The live-scene StableId -> EntityHandle map plus each entity's member as the
+// gather resolves it now (material GUID, content hash, mesh handle key, chosen
+// LOD, exact pose), so a per-cluster staleness check can rebuild the cluster
+// source hash in the baked cluster's frame and compare it against the baked one
 // (C3: a material/mesh reassignment or a transform edit perturbs the hash).
 struct LiveMemberState {
     GameEngine::ECS::EntityHandle Entity;
-    BakedMemberRef Resolved; // the C3 key inputs as they are in the live scene now
+    MemberInput Member; // the member as it is in the live scene now
 };
 
 using LiveMemberIndex = std::unordered_map<GUID, LiveMemberState>;

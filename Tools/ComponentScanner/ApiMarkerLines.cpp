@@ -36,7 +36,7 @@ bool LineMarkers::HasScriptMarker() const
 {
     return !Markers.empty() || DocMarker ||
            std::any_of(Unknown.begin(), Unknown.end(),
-                       [](const std::string& word) { return StartsWith(word, kScriptMarkerPrefix); });
+                       [](const std::string& word) { return word.starts_with(kScriptMarkerPrefix); });
 }
 
 namespace ApiMarkerLines
@@ -54,24 +54,24 @@ LineMarkers ReadLine(std::string_view line)
 {
     LineMarkers result;
     const std::size_t slash = line.find("//");
-    const std::string_view trimmed = TrimView(line);
+    const std::string_view trimmed = TrimAnyOfView(line, kWhiteSpace);
     if (slash == std::string_view::npos)
     {
         result.HasCode = !trimmed.empty();
         return result;
     }
-    result.HasCode = !TrimView(line.substr(0, slash)).empty();
+    result.HasCode = !TrimAnyOfView(line.substr(0, slash), kWhiteSpace).empty();
     result.CommentOnly = !result.HasCode;
     // A marker comment starts with its markers ("// @ge-script @ge-context"); prose that
     // mentions a marker further into a comment carries none. A /// line is documentation.
-    std::string_view comment = StartsWith(trimmed, "///") ? std::string_view() : TrimView(line.substr(slash + 2));
-    while (StartsWith(comment, "@ge-"))
+    std::string_view comment = trimmed.starts_with("///") ? std::string_view() : TrimAnyOfView(line.substr(slash + 2), kWhiteSpace);
+    while (comment.starts_with("@ge-"))
     {
         std::size_t end = 1;
         while (end < comment.size() && (IsAsciiLetter(comment[end]) || comment[end] == '-'))
             ++end;
         const std::string_view token = comment.substr(1, end - 1);
-        comment = TrimView(comment.substr(end));
+        comment = TrimAnyOfView(comment.substr(end), kWhiteSpace);
         const auto known = std::find_if(std::begin(kMarkers), std::end(kMarkers),
                                         [token](const auto& entry)
                                         { return entry.first == token; });
@@ -84,14 +84,14 @@ LineMarkers ReadLine(std::string_view line)
         if (known->second == Marker::Event && !comment.empty() && comment[0] != '@')
         {
             result.EventPayload = FirstToken(comment);
-            comment = TrimView(comment.substr(result.EventPayload->size()));
+            comment = TrimAnyOfView(comment.substr(result.EventPayload->size()), kWhiteSpace);
         }
     }
 
-    if (result.CommentOnly && StartsWith(trimmed, "///"))
+    if (result.CommentOnly && trimmed.starts_with("///"))
     {
         std::string_view text = trimmed.substr(3);
-        if (StartsWith(TrimView(text), "@ge-"))
+        if (TrimAnyOfView(text, kWhiteSpace).starts_with("@ge-"))
         {
             result.DocMarker = true;
             return result;
@@ -122,11 +122,11 @@ std::vector<LineCondition> ConditionsByLine(const std::vector<std::string>& line
     // that closes the first is the last directive of the header.
     std::vector<std::pair<std::size_t, std::string_view>> directives;
     for (std::size_t i = 0; i < lines.size(); ++i)
-        if (const std::string_view t = TrimView(lines[i]); StartsWith(t, "#"))
-            directives.emplace_back(i, TrimView(t.substr(1)));
+        if (const std::string_view t = TrimAnyOfView(lines[i], kWhiteSpace); t.starts_with("#"))
+            directives.emplace_back(i, TrimAnyOfView(t.substr(1), kWhiteSpace));
     std::size_t guardLine = lines.size();
     if (directives.size() >= 3 && FirstToken(directives[0].second) == "ifndef" && FirstToken(directives[1].second) == "define" &&
-        Trim(directives[0].second.substr(6)) == FirstToken(Trim(directives[1].second.substr(6))) &&
+        TrimAnyOfView(directives[0].second.substr(6), kWhiteSpace) == FirstToken(TrimAnyOfView(directives[1].second.substr(6), kWhiteSpace)) &&
         FirstToken(directives.back().second) == "endif")
     {
         int depth = 0;
@@ -160,13 +160,13 @@ std::vector<LineCondition> ConditionsByLine(const std::vector<std::string>& line
             }
         }
 
-        const std::string_view trimmed = TrimView(lines[i]);
-        if (!StartsWith(trimmed, "#"))
+        const std::string_view trimmed = TrimAnyOfView(lines[i], kWhiteSpace);
+        if (!trimmed.starts_with("#"))
             continue;
-        const std::string_view directive = TrimView(trimmed.substr(1));
+        const std::string_view directive = TrimAnyOfView(trimmed.substr(1), kWhiteSpace);
         const std::string word = FirstToken(directive);
         const std::string text = "#" + std::string(directive);
-        const std::string rest = Trim(directive.substr(word.size()));
+        const std::string rest(TrimAnyOfView(directive.substr(word.size()), kWhiteSpace));
         if (i == guardLine)
             stack.push_back(Group{State::Live, lineNumber, text});
         else if (word == "if")
@@ -242,14 +242,14 @@ std::string JoinDoc(const std::vector<std::string>& lines)
     bool paragraphBreak = false;
     for (const std::string& line : lines)
     {
-        if (TrimView(line).empty())
+        if (TrimAnyOfView(line, kWhiteSpace).empty())
         {
             paragraphBreak = !doc.empty();
             continue;
         }
         if (!doc.empty())
             doc += paragraphBreak ? "\n" : " ";
-        doc += Trim(line);
+        doc += TrimAnyOfView(line, kWhiteSpace);
         paragraphBreak = false;
     }
     return doc;

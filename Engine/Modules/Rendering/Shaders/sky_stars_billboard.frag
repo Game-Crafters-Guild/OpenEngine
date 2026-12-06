@@ -2,8 +2,7 @@
 
 // A star on screen (sky_star_model.glsl): its core (or the sparkle), its glare, its glow and its
 // spikes, at the radiance sky_stars_billboard.vert computed, added to scene colour at the frame's
-// pre-exposure, and its luminance added to the star light (SkyStarLight), which the tonemap's night
-// tint reads to keep the stars' colour. The sparkle's points are narrower than a pixel, so it is averaged over four taps of a
+// pre-exposure. The sparkle's points are narrower than a pixel, so it is averaged over four taps of a
 // rotated grid in the pixel; the round core is the pixel's mean in closed form and takes one evaluation.
 // A falling star (vStreak not zero) spreads its whole light along its streak (GE_MeteorRadianceAt),
 // weighted toward the head.
@@ -23,7 +22,6 @@ layout(location = 8) flat in float vShape;
 layout(location = 9) flat in vec2 vStreak;
 
 layout(location = 0) out vec4 oColor;
-layout(location = 1) out float oStarLight;
 
 layout(set = 0, binding = 1) uniform SkyUBO
 {
@@ -90,5 +88,4 @@ void main()
     float undo = uSky.starsUndoCompensation > 0.5 ? GE_ExposureCompensationUndo() : 1.0;
     vec3 stored = radiance * exp2(uSky.exposureEV) * GE_PreExposure() * undo;
     oColor = vec4(stored, 0.0);
-    oStarLight = dot(stored, vec3(0.2126, 0.7152, 0.0722));
 }

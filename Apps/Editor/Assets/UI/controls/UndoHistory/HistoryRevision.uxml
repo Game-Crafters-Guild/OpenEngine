@@ -1,0 +1,12 @@
+<Button class="history-revision">
+  <UIElement id="HistoryBranches" class="history-branches" />
+  <Label id="HistoryIndex" class="history-index" />
+  <UIElement id="HistoryContent" class="history-content">
+    <UIElement class="history-title-row">
+      <Label id="HistoryTitle" class="history-revision-label" />
+      <Label id="HistorySkipped" text="Skipped" class="history-skipped-tag" />
+    </UIElement>
+    <Label id="HistoryDetails" class="history-change-details" />
+  </UIElement>
+  <Label id="HistoryCurrent" text="Current" class="history-current-label" />
+</Button>

@@ -45,6 +45,8 @@ std::string_view ConditionKindLabel(Kind kind);
 
 // Unit shown after a value: "°", " m", or nothing for the [0, 1] kinds.
 std::string_view ConditionUnitSuffix(Kind kind);
+// The unit's name in a sentence: "degrees", "meters", or empty for the [0, 1] kinds.
+std::string_view ConditionUnitName(Kind kind);
 
 // The kinds the Measures list offers on a terrain of `domain`, in list order. Latitude
 // is a planet measure: a flat terrain reads 0, so its list leaves it out.
@@ -86,14 +88,12 @@ std::string HeightRangeNote(ConditionDomain heightRangeMeters, Components::Terra
 // The word a rule's heading puts before its material: "Polar " when a Latitude band runs
 // from 60 degrees or more to a pole, so two rows of one material read apart. Empty otherwise.
 std::string_view RuleHeadingQualifier(const Components::TerrainSurfaceRule& rule);
+// Where a rule applies, in the words its row heading shows: "latitude 70° to 90°", "height from 900 m",
+// "slope 0° to 16°, height 0 m to 200 m", or "everywhere" for a rule with no condition.
+std::string RuleBandWords(const Components::TerrainSurfaceRule& rule);
 
-// A freshly added condition of this kind, spanning its kind's WHOLE domain.
-//
-// Not the component's zero-initialized default: that is [0, 1], which for a
-// degrees band is [0 deg, 1 deg] — very nearly the empty band, and the one
-// almost-inert state with no notice attached, because the row is neither
-// rule-less nor condition-less. Adding a condition should be a no-op until the
-// author narrows it, so the band starts wide open.
+// An added condition of this kind spans the kind's whole domain, so it changes nothing until the author
+// narrows it. The zero default [0, 1] is an almost empty band for degrees. Its Feather is a tenth of the domain.
 Components::TerrainRuleCondition MakeDefaultCondition(Kind kind, ConditionDomain heightRangeMeters);
 
 // One sentence describing the band the way the evaluator reads it: where the

@@ -1,7 +1,10 @@
 #include "SceneView/LightGizmo.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <optional>
 
 #include "Core/Engine.h"
 #include "ECS/Components.h"
@@ -11,6 +14,7 @@
 #include "Components/Transform.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Types/Color.h"
 
@@ -20,6 +24,7 @@ namespace GameEngine::Editor::SceneTools
 using GameEngine::Components::Light;
 using GameEngine::Components::LightType;
 using GameEngine::Components::WorldTransform;
+using GameEngine::Mathematics::Vector2;
 using GameEngine::Mathematics::Vector3;
 
 namespace
@@ -29,10 +34,10 @@ constexpr float kPi      = 3.14159265358979323846f;
 constexpr float kTwoPi   = 6.28318530717958647693f;
 constexpr int   kRingSegments = 32;
 
-float ComputeIconScale(const Vector3& pos, const Vector3& camPos, const GizmoRenderContext& ctx)
+float ComputeIconScale(const GizmoPoint& pos, const GizmoPoint& camPos, const GizmoRenderContext& context)
 {
-    const float orthoH = (ctx.HasOrthoHeight() && ctx.GetOrthoHeight() > 0.0f) ? ctx.GetOrthoHeight() : 0.0f;
-    return ComputeGizmoIconWorldRadius(pos, camPos, orthoH);
+    const float orthoH = (context.HasOrthoHeight() && context.GetOrthoHeight() > 0.0f) ? context.GetOrthoHeight() : 0.0f;
+    return ComputeGizmoIconWorldRadius(pos - camPos, orthoH);
 }
 
 // Unit `side` and `perp` axes perpendicular to `dir`, seeded from world up
@@ -46,19 +51,46 @@ void BuildPerpendicularBasis(const Vector3& dir, Vector3& side, Vector3& perp)
     perp = Vector3::Cross(dir, side).NormalizeOrZero();
 }
 
+// A point of the point-light icon: `iconPoint` in icon units on the camera-facing plane at `position`, scaled by `radius`.
+GizmoPoint BulbPoint(const GizmoPoint& position, const Vector3& right, const Vector3& up, float radius, const Vector2& iconPoint)
+{
+    return position + right * iconPoint.x * radius + up * iconPoint.y * radius;
+}
+
+// One line of the point-light icon, from `from` to `to` in icon units.
+void AddBulbSegment(GizmoLineBatch& batch, const GizmoPoint& position, const Vector3& right, const Vector3& up, float radius,
+                    const Vector2& from, const Vector2& to)
+{
+    batch.AddLine(BulbPoint(position, right, up, radius, from), BulbPoint(position, right, up, radius, to));
+}
+
+// A point on the circle of `radius` around `center` in the (side, perpendicular) plane, at `angle` radians from `side`.
+GizmoPoint RimPoint(const GizmoPoint& center, const Vector3& side, const Vector3& perpendicular, float radius, float angle)
+{
+    const float cosine = std::cos(angle);
+    const float sine = std::sin(angle);
+    return center + side * cosine * radius + perpendicular * sine * radius;
+}
+
+// The point at `x` meters along `right` and `y` meters along `up` from `center`.
+GizmoPoint PlanePoint(const GizmoPoint& center, const Vector3& right, const Vector3& up, float x, float y)
+{
+    return center + right * x + up * y;
+}
+
 // Sun-style billboard icon: a center disc made of a small ring + 8 short
 // rays radiating outward. Drawn in the camera-facing (right, up) plane at
 // `pos` with overall radius `r`. ~32 lines total, all batched into a
 // single DrawColoredLines submission via GizmoLineBatch.
-void DrawDirectionalIcon(GizmoRenderContext& ctx,
-                         const Vector3& pos,
+void DrawDirectionalIcon(GizmoRenderContext& context,
+                         const GizmoPoint& pos,
                          const Vector3& right, const Vector3& up,
                          float r,
                          const Color& color,
                          float thickness)
 {
     constexpr int kRayCount = 8;
-    GizmoLineBatch batch(ctx, color, thickness);
+    GizmoLineBatch batch(context, color, thickness);
 
     DrawCircleInto(batch, pos, right, r * 0.45f, up, r * 0.45f, 24);
 
@@ -78,8 +110,8 @@ void DrawDirectionalIcon(GizmoRenderContext& ctx,
 // (round glass top tapering into a narrow neck) with zig-zag screw threads
 // and a base contact, drawn in the camera-facing plane. 21 lines total
 // batched via GizmoLineBatch into one DrawColoredLines submission.
-void DrawPointIcon(GizmoRenderContext& ctx,
-                   const Vector3& pos,
+void DrawPointIcon(GizmoRenderContext& context,
+                   const GizmoPoint& pos,
                    const Vector3& right, const Vector3& up,
                    float r,
                    const Color& color,
@@ -88,7 +120,7 @@ void DrawPointIcon(GizmoRenderContext& ctx,
     // Bulb + neck silhouette (clockwise from the top). Round glass top
     // (y~0.95..0.40) narrowing into a short neck (y~0.05..-0.45) so the
     // contour reads as a screw-base bulb rather than just a circle on a stick.
-    static const float kSilhouette[][2] = {
+    static const std::array<Vector2, 16> kSilhouette = {{
         {  0.00f,  0.95f },
         {  0.28f,  0.88f },
         {  0.46f,  0.66f },
@@ -105,57 +137,43 @@ void DrawPointIcon(GizmoRenderContext& ctx,
         { -0.46f,  0.66f },
         { -0.28f,  0.88f },
         {  0.00f,  0.95f }
-    };
-    constexpr int kSilhouetteCount = static_cast<int>(sizeof(kSilhouette) / sizeof(kSilhouette[0]));
+    }};
 
     // Screw threads: zig-zag down from the neck bottom.
-    static const float kThreads[][2] = {
+    static const std::array<Vector2, 5> kThreads = {{
         {  0.20f, -0.45f },
         { -0.20f, -0.55f },
         {  0.20f, -0.65f },
         { -0.20f, -0.75f },
         {  0.20f, -0.85f }
-    };
-    constexpr int kThreadCount = static_cast<int>(sizeof(kThreads) / sizeof(kThreads[0]));
-
-    GizmoLineBatch batch(ctx, color, thickness);
-
-    // Local point: project (xc, yc) into the camera-facing plane at `pos`.
-    auto pt = [&](float xc, float yc)
-    {
-        return pos + right * xc * r + up * yc * r;
-    };
-    auto seg = [&](float x0, float y0, float x1, float y1)
-    {
-        batch.AddLine(pt(x0, y0), pt(x1, y1));
-    };
-
-    for (int i = 0; i + 1 < kSilhouetteCount; ++i)
-    {
-        seg(kSilhouette[i][0],     kSilhouette[i][1],
-            kSilhouette[i + 1][0], kSilhouette[i + 1][1]);
-    }
+    }};
 
     // Inner highlight: a small filament-style horizontal stroke inside the
     // glass to differentiate from a plain ring at low icon sizes.
-    seg(-0.18f, 0.45f, 0.18f, 0.45f);
-
-    for (int i = 0; i + 1 < kThreadCount; ++i)
-    {
-        seg(kThreads[i][0],     kThreads[i][1],
-            kThreads[i + 1][0], kThreads[i + 1][1]);
-    }
+    static const std::array<Vector2, 2> kFilament = {{ { -0.18f, 0.45f }, { 0.18f, 0.45f } }};
 
     // Base contact stub at the bottom.
-    seg(-0.12f, -0.95f, 0.12f, -0.95f);
+    static const std::array<Vector2, 2> kBaseContact = {{ { -0.12f, -0.95f }, { 0.12f, -0.95f } }};
+
+    GizmoLineBatch batch(context, color, thickness);
+
+    for (std::size_t i = 0; i + 1 < kSilhouette.size(); ++i)
+        AddBulbSegment(batch, pos, right, up, r, kSilhouette[i], kSilhouette[i + 1]);
+
+    AddBulbSegment(batch, pos, right, up, r, kFilament[0], kFilament[1]);
+
+    for (std::size_t i = 0; i + 1 < kThreads.size(); ++i)
+        AddBulbSegment(batch, pos, right, up, r, kThreads[i], kThreads[i + 1]);
+
+    AddBulbSegment(batch, pos, right, up, r, kBaseContact[0], kBaseContact[1]);
 }
 
 // 3-D flashlight icon for spot lights. The flashlight body is oriented in
 // world space along `dir` so it instantly communicates the light's aim.
 // The lens disc sits at `pos` (the apex), and the body extends behind it.
 // The separate DrawWireConeOpen call in Render() shows the emission cone.
-void DrawSpotIcon3D(GizmoRenderContext& ctx,
-                    const Vector3& pos,
+void DrawSpotIcon3D(GizmoRenderContext& context,
+                    const GizmoPoint& pos,
                     const Vector3& dir,
                     float r,
                     const Color& color,
@@ -172,22 +190,14 @@ void DrawSpotIcon3D(GizmoRenderContext& ctx,
     const float kBodyLen    = r * 1.40f;
     const float kTaper      = r * 0.12f;
 
-    // Rim helper: point on a circle in the (side, perp) plane.
-    auto rimPt = [&](const Vector3& center, float radius, float angle)
-    {
-        const float ca = std::cos(angle);
-        const float sa = std::sin(angle);
-        return center + side * ca * radius + perp * sa * radius;
-    };
-
     // Ring centres at increasing distance behind pos (opposite to dir).
-    const Vector3 headBackCenter = pos - dir * kHeadLen;
-    const Vector3 taperEndCenter = pos - dir * (kHeadLen + kTaper);
-    const Vector3 bodyEndCenter  = pos - dir * (kHeadLen + kTaper + kBodyLen);
+    const GizmoPoint headBackCenter = pos - dir * kHeadLen;
+    const GizmoPoint taperEndCenter = pos - dir * (kHeadLen + kTaper);
+    const GizmoPoint bodyEndCenter  = pos - dir * (kHeadLen + kTaper + kBodyLen);
 
     // ~77 lines total (4 rings + 12 longitudinal + glint), all sharing color
     // and thickness — single batched submission.
-    GizmoLineBatch batch(ctx, color, thickness);
+    GizmoLineBatch batch(context, color, thickness);
 
     // Lens cap ring (at pos, facing along dir).
     DrawCircleInto(batch, pos,           side, kHeadRadius, perp, kHeadRadius, 16);
@@ -202,30 +212,30 @@ void DrawSpotIcon3D(GizmoRenderContext& ctx,
     for (int i = 0; i < 4; ++i)
     {
         const float a = (static_cast<float>(i) / 4.0f) * kTwoPi;
-        batch.AddLine(rimPt(pos, kHeadRadius, a), rimPt(headBackCenter, kHeadRadius, a));
+        batch.AddLine(RimPoint(pos, side, perp, kHeadRadius, a), RimPoint(headBackCenter, side, perp, kHeadRadius, a));
     }
 
     // Four taper lines from head bezel to body.
     for (int i = 0; i < 4; ++i)
     {
         const float a = (static_cast<float>(i) / 4.0f) * kTwoPi;
-        batch.AddLine(rimPt(headBackCenter, kHeadRadius, a), rimPt(taperEndCenter, kBodyRadius, a));
+        batch.AddLine(RimPoint(headBackCenter, side, perp, kHeadRadius, a), RimPoint(taperEndCenter, side, perp, kBodyRadius, a));
     }
 
     // Four longitudinal lines along the body cylinder.
     for (int i = 0; i < 4; ++i)
     {
         const float a = (static_cast<float>(i) / 4.0f) * kTwoPi;
-        batch.AddLine(rimPt(taperEndCenter, kBodyRadius, a), rimPt(bodyEndCenter, kBodyRadius, a));
+        batch.AddLine(RimPoint(taperEndCenter, side, perp, kBodyRadius, a), RimPoint(bodyEndCenter, side, perp, kBodyRadius, a));
     }
 
     // Glint line inside the lens face so it still reads as "light" when small.
-    batch.AddLine(rimPt(pos, kHeadRadius * 0.35f, kPi * 0.25f),
-                  rimPt(pos, kHeadRadius * 0.35f, -kPi * 0.75f));
+    batch.AddLine(RimPoint(pos, side, perp, kHeadRadius * 0.35f, kPi * 0.25f),
+                  RimPoint(pos, side, perp, kHeadRadius * 0.35f, -kPi * 0.75f));
 }
 
-void DrawDirectionArrow(GizmoRenderContext& ctx,
-                        const Vector3& origin,
+void DrawDirectionArrow(GizmoRenderContext& context,
+                        const GizmoPoint& origin,
                         const Vector3& dir,
                         float length,
                         const Vector3& right, const Vector3& up,
@@ -234,8 +244,8 @@ void DrawDirectionArrow(GizmoRenderContext& ctx,
 
 // Area emitter gizmo: a world-oriented rectangle in the light's local XY
 // plane, plus a center normal arrow along the emitted-light direction (+Z).
-void DrawAreaIcon3D(GizmoRenderContext& ctx,
-                    const Vector3& pos,
+void DrawAreaIcon3D(GizmoRenderContext& context,
+                    const GizmoPoint& pos,
                     const Vector3& dir,
                     const Vector3& planeRight,
                     const Vector3& planeUp,
@@ -252,17 +262,12 @@ void DrawAreaIcon3D(GizmoRenderContext& ctx,
     const float halfW = std::max(width, minSize) * 0.5f;
     const float halfH = std::max(height, minSize) * 0.5f;
 
-    auto corner = [&](float x, float y)
-    {
-        return pos + right * x + up * y;
-    };
+    const GizmoPoint c0 = PlanePoint(pos, right, up, -halfW, -halfH);
+    const GizmoPoint c1 = PlanePoint(pos, right, up,  halfW, -halfH);
+    const GizmoPoint c2 = PlanePoint(pos, right, up,  halfW,  halfH);
+    const GizmoPoint c3 = PlanePoint(pos, right, up, -halfW,  halfH);
 
-    const Vector3 c0 = corner(-halfW, -halfH);
-    const Vector3 c1 = corner( halfW, -halfH);
-    const Vector3 c2 = corner( halfW,  halfH);
-    const Vector3 c3 = corner(-halfW,  halfH);
-
-    GizmoLineBatch batch(ctx, color, thickness);
+    GizmoLineBatch batch(context, color, thickness);
     batch.AddLine(c0, c1);
     batch.AddLine(c1, c2);
     batch.AddLine(c2, c3);
@@ -271,22 +276,22 @@ void DrawAreaIcon3D(GizmoRenderContext& ctx,
     batch.AddLine(pos - right * halfW, pos + right * halfW);
     batch.AddLine(pos - up * halfH, pos + up * halfH);
 
-    const Vector3 tickCenter = pos + dir * fallbackRadius * 0.25f;
+    const GizmoPoint tickCenter = pos + dir * fallbackRadius * 0.25f;
     const Vector3 tickRight = right * fallbackRadius * 0.28f;
     const Vector3 tickUp = up * fallbackRadius * 0.28f;
     batch.AddLine(tickCenter - tickRight, tickCenter + tickRight);
     batch.AddLine(tickCenter - tickUp, tickCenter + tickUp);
     batch.Flush();
 
-    DrawDirectionArrow(ctx, pos, dir, fallbackRadius * 3.0f, right, up, color, thickness);
+    DrawDirectionArrow(context, pos, dir, fallbackRadius * 3.0f, right, up, color, thickness);
 }
 
 // Ambient indicator: a 3-D half-sun. Flat horizon ring in the world XZ
 // plane, four dome arcs rising to a crown, and rays fanning outward at 45°
 // above the ring plus one straight-up crown ray. Always upright in world
 // space (Y+ up), communicating "omnidirectional sky / hemisphere light".
-void DrawAmbientIcon(GizmoRenderContext& ctx,
-                     const Vector3& pos,
+void DrawAmbientIcon(GizmoRenderContext& context,
+                     const GizmoPoint& pos,
                      const Vector3& /*right*/, const Vector3& /*up*/,
                      float r,
                      const Color& color,
@@ -297,7 +302,7 @@ void DrawAmbientIcon(GizmoRenderContext& ctx,
     constexpr int kRayCount = 8;
 
     // ~108 lines: horizon (28) + 4 arcs (72) + 8 rays + crown ray = 109.
-    GizmoLineBatch batch(ctx, color, thickness);
+    GizmoLineBatch batch(context, color, thickness);
 
     // Horizon ring — full circle in the XZ plane.
     const Vector3 kAxisX(1.0f, 0.0f, 0.0f);
@@ -313,17 +318,15 @@ void DrawAmbientIcon(GizmoRenderContext& ctx,
         const float cp = std::cos(phi);
         const float sp = std::sin(phi);
         // Horizontal axis (cp, 0, sp) of this arc's great-circle plane.
-        Vector3 prev;
+        std::optional<GizmoPoint> prev;
         for (int s = 0; s <= kArcSegs; ++s)
         {
             const float t  = (static_cast<float>(s) / kArcSegs) * kPi;
             // cos(t): -1→0→1 sweeps across the diameter.
             // sin(t):  0→1→0 gives the arch height.
-            const Vector3 p(pos.x + cp * std::cos(t) * r,
-                            pos.y + std::sin(t) * r,
-                            pos.z + sp * std::cos(t) * r);
-            if (s > 0)
-                batch.AddLine(prev, p);
+            const GizmoPoint p = pos + Vector3(cp * std::cos(t) * r, std::sin(t) * r, sp * std::cos(t) * r);
+            if (prev)
+                batch.AddLine(*prev, p);
             prev = p;
         }
     }
@@ -343,27 +346,27 @@ void DrawAmbientIcon(GizmoRenderContext& ctx,
     }
 
     // Crown ray — straight up from the top of the dome.
-    batch.AddLine(Vector3(pos.x, pos.y + r, pos.z), Vector3(pos.x, pos.y + r * 1.40f, pos.z));
+    batch.AddLine(pos + Vector3(0.0f, r, 0.0f), pos + Vector3(0.0f, r * 1.40f, 0.0f));
 }
 
 // Arrow along `dir` of `length` world units, with a small chevron head built
 // from two short side lines in the camera-facing plane. 5 lines batched.
-void DrawDirectionArrow(GizmoRenderContext& ctx,
-                        const Vector3& origin,
+void DrawDirectionArrow(GizmoRenderContext& context,
+                        const GizmoPoint& origin,
                         const Vector3& dir,
                         float length,
                         const Vector3& right, const Vector3& up,
                         const Color& color,
                         float thickness)
 {
-    GizmoLineBatch batch(ctx, color, thickness);
+    GizmoLineBatch batch(context, color, thickness);
 
-    const Vector3 tip = origin + dir * length;
+    const GizmoPoint tip = origin + dir * length;
     batch.AddLine(origin, tip);
 
     const float headLen = length * 0.18f;
     const float headWidth = length * 0.08f;
-    const Vector3 back = tip - dir * headLen;
+    const GizmoPoint back = tip - dir * headLen;
     batch.AddLine(tip, back - right * headWidth);
     batch.AddLine(tip, back + right * headWidth);
     batch.AddLine(tip, back - up * headWidth);
@@ -373,8 +376,8 @@ void DrawDirectionArrow(GizmoRenderContext& ctx,
 // Wire cone with apex at `apex` opening along `dir` to a base circle of
 // radius `baseRadius` at distance `length`. Drawn as the base ring plus
 // 4 rim spokes from apex to the base.
-void DrawWireConeOpen(GizmoRenderContext& ctx,
-                      const Vector3& apex,
+void DrawWireConeOpen(GizmoRenderContext& context,
+                      const GizmoPoint& apex,
                       const Vector3& dir,
                       float length,
                       float baseRadius,
@@ -389,10 +392,10 @@ void DrawWireConeOpen(GizmoRenderContext& ctx,
     Vector3 other;
     BuildPerpendicularBasis(dir, side, other);
 
-    const Vector3 baseCenter = apex + dir * length;
+    const GizmoPoint baseCenter = apex + dir * length;
 
     constexpr int kSpokes = 4;
-    GizmoLineBatch batch(ctx, color, thickness);
+    GizmoLineBatch batch(context, color, thickness);
 
     DrawCircleInto(batch, baseCenter, side, baseRadius, other, baseRadius, kRingSegments);
 
@@ -441,10 +444,10 @@ void LightGizmo::Render(GizmoRenderContext& context)
     if (!world)
         return;
 
-    const Vector3* camPosPtr = context.GetCameraWorldPosition();
-    if (!camPosPtr)
+    const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition();
+    if (!eye)
         return;
-    const Vector3& camPos = *camPosPtr;
+    const GizmoPoint camPos = context.ToDrawFrame(*eye);
     const auto& sceneViewSettings = GameEngine::Editor::SceneViewSettings::Get();
     const bool directionalDetailsOnlyOnSelection = sceneViewSettings.GetDirectionalLightGizmoDetailsOnlyOnSelection();
     const bool pointDetailsOnlyOnSelection = sceneViewSettings.GetPointLightGizmoDetailsOnlyOnSelection();
@@ -463,14 +466,14 @@ void LightGizmo::Render(GizmoRenderContext& context)
                                           != m_SelectedEntities.end();
                   const bool emphasize = isSelected || isHovered;
 
-                  const Vector3 pos = xf.GetPosition() - Mathematics::WorldPosition{};
+                  const GizmoPoint pos = context.ToDrawFrame(xf.GetPosition());
 
                   // Shine along entity forward (+Z column).
                   const Vector3 dir = Vector3(xf.Basis[2]).NormalizeOrZero();
 
                   Vector3 right;
                   Vector3 up;
-                  BuildBillboardBasis(pos, camPos, right, up);
+                  BuildBillboardBasis(camPos - pos, right, up);
 
                   const float iconR = ComputeIconScale(pos, camPos, context);
 
@@ -551,7 +554,3 @@ void LightGizmo::Render(GizmoRenderContext& context)
 }
 
 } // namespace GameEngine::Editor::SceneTools
-
-namespace GameEngine::Editor::SceneTools
-{
-}

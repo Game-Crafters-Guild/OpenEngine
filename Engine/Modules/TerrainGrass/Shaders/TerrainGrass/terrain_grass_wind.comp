@@ -1,0 +1,204 @@
+#version 450
+
+#extension GL_EXT_nonuniform_qualifier : require
+
+// The wind of every drawn blade, once per frame: the wind volumes, the gust field, the resting lean and the
+// flutter at the blade's root. Every vertex of the blade reads the record (terrain_grass_vertex_modifier.glsl).
+// One invocation per slot of the two draw ranges (GrassWindCoveredSlot); an empty slot writes nothing.
+
+#include "grass_placement.glsl"
+#include "TerrainGrass/grass_clump.glsl"
+
+layout(local_size_x = kGrassWindWorkgroupSize, local_size_y = 1, local_size_z = 1) in;
+
+struct TerrainParamsEntry
+{
+    float WorldOriginX;
+    float WorldOriginZ;
+    float WorldSizeX;
+    float WorldSizeZ;
+    float HeightScale;
+    float InvHeightmapWidth;
+    float InvHeightmapHeight;
+    float TexelSize;
+    float WorldOriginY;
+    uint SplatmapBindless;
+    float MaterialTiling;
+    uint LayerCount;
+    uint LayerRole[4];
+    float GridDimHalf;
+    uint Flags;
+    uint NormalmapBindless;
+    uint HeightmapBindless;
+    uint GrassEnabled;
+    float GrassDensity;
+    float GrassBladeHeight;
+    float GrassBladeWidth;
+    float GrassMaskThreshold;
+    float GrassDensityFalloff;
+    float GrassRange;
+    float GrassWindStrength;
+    uint GrassLayerIndex;
+    float GrassBrightness;
+    float GrassGroundingStrength;
+    float GrassRandomScale;
+    float GrassRandomBrightness;
+    float GrassTranslucency;
+    uint GrassRootColor;
+    uint GrassTipColor;
+    uint GrassBacklightColor;
+    float GrassWindDirection;
+    float GrassWindGustSpeed;
+    float GrassWindGustScale;
+    float GrassWindRestingLean;
+    float GrassWindFlutterAmount;
+    float GrassWindFlutterSpeed;
+    float GrassWindSeed;
+    uint GrassBladeSegments;
+    uint GrassAlbedoBindless;
+    uint GrassAlphaBindless;
+    uint GrassNormalBindless;
+    uint GrassAtlasColumns;
+    uint GrassAtlasRows;
+    uint GrassAtlasTileCount;
+    float GrassAlphaCutoff;
+    float GrassNormalStrength;
+    float GrassTextureCardsPerSquareMeter;
+    float GrassTextureSize;
+    float GrassPlacementSeed;
+    float GrassBladeTilt;
+    float GrassBladeBend;
+    float GrassBladeTwist;
+    float GrassBladeTaperStart;
+    float GrassTuftFan;
+    float GrassClumpSize;
+    float GrassClumpHeightVariance;
+    float GrassClumpAlignment;
+    float GrassClumpTaper;
+    float GrassHueVariation;
+    float GrassCanopyOcclusion;
+    float GrassRootFadeStart;
+    float GrassRootFadeEnd;
+    uint GrassControlBindless;
+    uint ColorMapBindless;
+    float GrassGroundTintHeight;
+    float LatticeOverhangX;
+    float LatticeOverhangZ;
+};
+
+struct GrassBladeInstance
+{
+    float WorldX;
+    float WorldZ;
+    float RootY;
+    float BladeHeight;
+    float BladeWidth;
+    float Yaw;
+    uint RandAndCoverage; // grass_clump.glsl owns the layout (per-blade random, field coverage)
+    uint BladeShape; // grass_clump.glsl owns the bit layout (tilt, twist, tuft fan)
+    uint TerrainIndex;
+    // Terrain surface normal (world nx/nz; ny reconstructed), baked by the placement for a blade on surface pages
+    // (Flags kGrassFlagGroundFromPages). 0 otherwise: the vertex modifier samples the unified maps.
+    float NormalX;
+    float NormalZ;
+    uint Flags; // LOD index + clump colour code; grass_clump.glsl owns the bit layout
+    // The ground colour under the root (grass_root_ground_color.glsl), resolved here once per blade
+    // on the full profile; grass_clump.glsl owns the packing. 0 on compat, whose surface resolves
+    // the colour per fragment.
+    uint RootColor;
+};
+
+struct DrawIndexedIndirectCommand
+{
+    uint IndexCount;
+    uint InstanceCount;
+    uint FirstIndex;
+    int VertexOffset;
+    uint FirstInstance;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer TerrainParamsBuffer
+{
+    TerrainParamsEntry terrains[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer TerrainGrassInstances
+{
+    GrassBladeInstance grassInstances[];
+};
+
+// The draw records the plan kernel wrote, one per LOD; the counters after them are not read here.
+layout(std430, set = 0, binding = 2) readonly buffer TerrainGrassIndirectArgs
+{
+    DrawIndexedIndirectCommand drawArgs[kGrassLodCount];
+} Args;
+
+#include "TerrainGrass/grass_blade_wind.glsl"
+
+// WGSL has no write-only storage buffer.
+#if defined(GE_COMPAT_PROFILE)
+#define GE_WRITEONLY
+#else
+#define GE_WRITEONLY writeonly
+#endif
+
+layout(std430, set = 0, binding = 3) GE_WRITEONLY buffer TerrainGrassBladeWind
+{
+    GrassBladeWind bladeWinds[];
+};
+
+#define GRASS_WIND_VOLUMES_SET 0
+#define GRASS_WIND_VOLUMES_BINDING 4
+#include "TerrainGrass/grass_wind_volumes.glsl"
+#include "TerrainGrass/grass_wind.glsl"
+
+// The view's animation clock for this frame (ViewTemporalHistory::ResolveDeformationClock).
+layout(std140, set = 0, binding = 5) uniform GrassWindParamsBuffer
+{
+    float TimeSeconds;
+    float _Pad0;
+    float _Pad1;
+    float _Pad2;
+} WindParams;
+
+#if !defined(GE_COMPAT_PROFILE)
+#include "Includes/bindless_textures.glsl"
+#include "CBT/cbt_atlas.glsl"
+#endif
+
+// The root height the vertex stage draws the blade at. Off the surface pages, the full profile samples the
+// unified heightmap again. The compat profile has no bindless index (HeightmapBindless is 0), so it keeps
+// the placed root.
+float GrassBladeDrawnRootY(GrassBladeInstance blade, TerrainParamsEntry tp)
+{
+#if !defined(GE_COMPAT_PROFILE)
+    if ((blade.Flags & kGrassFlagGroundFromPages) == 0u && tp.HeightmapBindless != 0u)
+    {
+        vec2 terrainUV = clamp(vec2(
+            (blade.WorldX - tp.WorldOriginX) / max(tp.WorldSizeX, 0.0001),
+            (blade.WorldZ - tp.WorldOriginZ) / max(tp.WorldSizeZ, 0.0001)
+        ), vec2(0.0), vec2(1.0));
+        vec2 mapSize = vec2(textureSize(GE_BTEX(tp.HeightmapBindless, GE_TS_CLAMP), 0));
+        float height01 =
+            textureLod(GE_BTEX(tp.HeightmapBindless, GE_TS_CLAMP), CBT_LatticeTextureUV(terrainUV, mapSize), 0.0).r;
+        return tp.WorldOriginY + height01 * tp.HeightScale;
+    }
+#endif
+    return blade.RootY;
+}
+
+void main()
+{
+    uint slot = GrassWindCoveredSlot(gl_GlobalInvocationID.x, Args.drawArgs[0].FirstInstance,
+                                     Args.drawArgs[0].InstanceCount, Args.drawArgs[1].FirstInstance,
+                                     Args.drawArgs[1].InstanceCount);
+    if (slot == kGrassWindNoSlot)
+        return;
+    GrassBladeInstance blade = grassInstances[slot];
+    // The vertex stage leaves an empty slot before it reads the record.
+    if (blade.BladeHeight <= 0.0 && blade.BladeWidth <= 0.0)
+        return;
+    TerrainParamsEntry tp = terrains[blade.TerrainIndex];
+    bladeWinds[slot] = GrassResolveBladeWind(tp, vec2(blade.WorldX, blade.WorldZ), GrassBladeDrawnRootY(blade, tp),
+                                             WindParams.TimeSeconds);
+}

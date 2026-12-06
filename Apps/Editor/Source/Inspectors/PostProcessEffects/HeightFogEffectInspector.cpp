@@ -2,12 +2,12 @@
 
 #include "InspectorRegistry.h"
 #include "Mathematics/Interpolation.h"
-#include "Platform/SystemMetrics.h"
 
 #include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
 #include "Components/Rendering/PostProcessEffects/HeightFogEffectPresets.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 
+#include "Inspectors/InspectorComponent/InspectorFogColorRow.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
@@ -15,13 +15,11 @@
 #include "UI/StyleProperties.h"
 
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace GameEngine
 {
@@ -78,226 +76,6 @@ static constexpr EnumEntry<Components::FogGlowQuality> kFogGlowQualities[] = {
     {Components::FogGlowQuality::High, "High"},
     {Components::FogGlowQuality::Cinematic, "Cinematic"},
 };
-
-constexpr float kMaxFogColorPickerIntensity = 8.0f;
-constexpr float kSwatchSize = 20.0f;
-constexpr float kSwatchBorderRadius = 3.0f;
-constexpr uint32_t kSwatchBorderColor = 0xFF555555u;
-
-static void FogRgbToPickerState(const float* c, uint32_t& outArgb, float& outIntensity)
-{
-    auto clamp01 = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
-    const float m = std::max(std::max(c[0], c[1]), c[2]);
-    if (m <= 1e-6f)
-    {
-        outIntensity = 1.0f;
-        outArgb = 0xFF000000u;
-        return;
-    }
-
-    outIntensity = std::min(std::max(1.0f, m), kMaxFogColorPickerIntensity);
-    const float inv = 1.0f / outIntensity;
-    const uint8_t r = static_cast<uint8_t>(clamp01(c[0] * inv) * 255.0f + 0.5f);
-    const uint8_t g = static_cast<uint8_t>(clamp01(c[1] * inv) * 255.0f + 0.5f);
-    const uint8_t b = static_cast<uint8_t>(clamp01(c[2] * inv) * 255.0f + 0.5f);
-    outArgb = (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
-}
-
-static void PickerToFogRgb(uint32_t argb, float intensity, float* out)
-{
-    auto clamp01 = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
-    const float i = std::min(std::max(1.0f, intensity), kMaxFogColorPickerIntensity);
-    out[0] = clamp01(static_cast<float>((argb >> 16) & 0xFF) / 255.0f) * i;
-    out[1] = clamp01(static_cast<float>((argb >> 8) & 0xFF) / 255.0f) * i;
-    out[2] = clamp01(static_cast<float>(argb & 0xFF) / 255.0f) * i;
-}
-
-static std::string FormatFogRgb(const float* c)
-{
-    char buf[48];
-    std::snprintf(buf, sizeof(buf), "(%.2f, %.2f, %.2f)", c[0], c[1], c[2]);
-    return buf;
-}
-
-static void StyleFogSwatch(UIElement* swatch, uint32_t argb)
-{
-    if (!swatch)
-        return;
-    swatch->Style()
-        .Set(Style::Width, StyleLength::Px(kSwatchSize))
-        .Set(Style::Height, StyleLength::Px(kSwatchSize))
-        .Set(Style::MinWidth, StyleLength::Px(kSwatchSize))
-        .Set(Style::MinHeight, StyleLength::Px(kSwatchSize))
-        .Set(Style::BorderRadius, CornerRadiiTLTRBRBL{kSwatchBorderRadius, kSwatchBorderRadius, kSwatchBorderRadius, kSwatchBorderRadius})
-        .Set(Style::BorderWidth, Box4{1.0f, 1.0f, 1.0f, 1.0f})
-        .Set(Style::BorderColor, BorderColorsTRBL{kSwatchBorderColor, kSwatchBorderColor, kSwatchBorderColor, kSwatchBorderColor})
-        .Set(Style::BackgroundColor, argb)
-        .Set(Style::Cursor, CursorStyle::Pointer);
-}
-
-static void AddFogColorRow(
-    UIElement* parent,
-    const char* label,
-    const char* tooltip,
-    ECS::World* world,
-    ECS::EntityHandle entity,
-    Editor::EditorChangeNotifications* notifications,
-    Editor::UndoRedoService* undo,
-    OpenColorPickerWindowFn openPicker,
-    float (HF::*member)[3],
-    std::array<float, 3> defaultValue,
-    const char* changeLabel)
-{
-    if (!parent || !world || !entity.IsValid())
-        return;
-
-    auto* effect = world->GetComponent<HF>(entity);
-    if (!effect)
-        return;
-
-    UIElement* row = InspectorUI::AddRow(parent);
-    Label* colorLabel = InspectorUI::AddLabel(row, label, tooltip);
-    if (colorLabel)
-        colorLabel->AddClass("inspector-label-no-drag");
-    UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
-    fieldContainer->Style()
-        .Set(Style::FlexDir, FlexDirection::Row)
-        .Set(Style::AlignItems, AlignItems::Center)
-        .Set(Style::Gap, StyleLength::Px(6.0f));
-
-    uint32_t argb = 0;
-    float intensity = 1.0f;
-    FogRgbToPickerState(effect->*member, argb, intensity);
-
-    auto swatch = std::make_unique<UIElement>();
-    UIElement* swatchRaw = swatch.get();
-    StyleFogSwatch(swatchRaw, argb);
-    fieldContainer->AddChild(std::move(swatch));
-
-    auto rgbLabel = std::make_unique<Label>();
-    rgbLabel->AddClass("inspector-text");
-    rgbLabel->SetText(FormatFogRgb(effect->*member));
-    rgbLabel->Style().Set(Style::Cursor, CursorStyle::Pointer);
-    Label* rgbLabelRaw = rgbLabel.get();
-    fieldContainer->AddChild(std::move(rgbLabel));
-
-    // The picker's callbacks outlive an inspector rebuild: resolve the row through weak
-    // refs instead of holding the freed widgets.
-    auto updateUI = [world, entity, member, swatchRef = UIElement::MakeWeakRef(swatchRaw),
-                     rgbLabelRef = UIElement::MakeWeakRef(rgbLabelRaw)]() {
-        auto* c = world->GetComponent<HF>(entity);
-        UIElement* swatch = swatchRef.Get();
-        Label* rgbLabel = rgbLabelRef.Get();
-        if (!c || !swatch || !rgbLabel)
-            return;
-        uint32_t nextArgb = 0;
-        float nextIntensity = 1.0f;
-        FogRgbToPickerState(c->*member, nextArgb, nextIntensity);
-        StyleFogSwatch(swatch, nextArgb);
-        rgbLabel->SetText(FormatFogRgb(c->*member));
-    };
-
-    auto clickHandler = [world, entity, notifications, undo, openPicker, member, updateUI, changeLabel](UIEvent& ev) {
-        if (ev.Button != 0)
-            return;
-        ev.Stop();
-        if (!openPicker)
-            return;
-
-        auto* comp = world->GetComponent<HF>(entity);
-        if (!comp)
-            return;
-
-        uint32_t currentArgb = 0;
-        float currentIntensity = 1.0f;
-        FogRgbToPickerState(comp->*member, currentArgb, currentIntensity);
-
-        using Edit = Editor::UndoRedoService::InteractiveEdit;
-        auto edit = std::make_shared<Edit>();
-        if (undo)
-        {
-            auto target = MakeComponentSnapshotTarget<HF>(world, entity, notifications, changeLabel);
-            *edit = undo->BeginInteractiveEdit(changeLabel, std::move(target));
-        }
-
-        ColorPickerCallbacks cbs;
-        cbs.onValueChanging = [world, entity, notifications, edit, member, updateUI](uint32_t newArgb, float newIntensity) {
-            if (*edit)
-            {
-                edit->Preview([&] {
-                    auto* c = world->GetComponentForWrite<HF>(entity);
-                    if (c)
-                        PickerToFogRgb(newArgb, newIntensity, c->*member);
-                });
-            }
-            else
-            {
-                auto* c = world->GetComponent<HF>(entity);
-                if (!c)
-                    return;
-                HF updated = *c;
-                PickerToFogRgb(newArgb, newIntensity, updated.*member);
-                Editor::PreviewComponentUpdate(world, entity, notifications, updated);
-            }
-            updateUI();
-        };
-        cbs.onApply = [world, entity, notifications, edit, member, updateUI](uint32_t newArgb, float newIntensity) {
-            if (*edit)
-            {
-                edit->Preview([&] {
-                    auto* c = world->GetComponentForWrite<HF>(entity);
-                    if (c)
-                        PickerToFogRgb(newArgb, newIntensity, c->*member);
-                });
-                edit->Commit();
-            }
-            else
-            {
-                auto* c = world->GetComponent<HF>(entity);
-                if (!c)
-                    return;
-                HF updated = *c;
-                PickerToFogRgb(newArgb, newIntensity, updated.*member);
-                Editor::CommitComponentUpdate(world, entity, notifications, updated);
-            }
-            updateUI();
-        };
-        cbs.onCancel = [edit, updateUI]() {
-            if (*edit)
-                edit->Cancel();
-            updateUI();
-        };
-        openPicker(currentArgb, currentIntensity, std::move(cbs));
-    };
-
-    swatchRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
-    rgbLabelRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
-
-    if (colorLabel)
-    {
-        auto lastClickTime = std::make_shared<std::chrono::steady_clock::time_point>();
-        colorLabel->RegisterEventHandler(kEventMouseDown, [world, entity, notifications, undo, member, defaultValue, changeLabel, updateUI, lastClickTime](UIEvent& ev) {
-            if (ev.Button != 0)
-                return;
-            const auto now = std::chrono::steady_clock::now();
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - *lastClickTime);
-            if (elapsed > std::chrono::milliseconds::zero() && elapsed < GameEngine::Platform::GetDoubleClickInterval())
-            {
-                ev.Stop();
-                CommitComponentWithUndo<HF>(world, entity, notifications, undo, changeLabel,
-                    [member, defaultValue](HF& u) {
-                        (u.*member)[0] = defaultValue[0];
-                        (u.*member)[1] = defaultValue[1];
-                        (u.*member)[2] = defaultValue[2];
-                    });
-                *lastClickTime = std::chrono::steady_clock::time_point{};
-                updateUI();
-                return;
-            }
-            *lastClickTime = now;
-        });
-    }
-}
 
 template<typename MutateFn>
 void AddIndexedFloatRow(
@@ -362,7 +140,7 @@ void RegisterHeightFogEffectInspector()
                 CommitComponentWithUndo<HF>(w, e, n, undo, "Change Height Fog Time Of Day",
                     [v](HF& u) { u.UseTimeOfDay = v; });
             },
-            "Interpolate between Day and Night presets using SkyEnvironment time.");
+            "Blend the fog between its night, dawn, day and sunset looks at the hour the sky shows.");
 
         AddComponentFloatRowWithDrag<HF>(ctx.Parent, "Intensity", effect->Intensity, w, e, n,
             undo, "Change Height Fog Intensity",
@@ -497,8 +275,9 @@ void RegisterHeightFogEffectInspector()
         }
         else
         {
-            AddFogColorRow(ctx.Parent, "Emissive", "Base fog color", w, e, n, undo, ctx.OpenColorPickerWindow,
-                &HF::Emissive, {0.48f, 0.54f, 0.60f}, "Change Height Fog Emissive");
+            InspectorUI::InspectorFogColorRow<HF, &HF::Emissive>::Add(
+                ctx.Parent, "Emissive", "Base fog color", ctx,
+                {0.48f, 0.54f, 0.60f}, "Change Height Fog Emissive");
 
             auto* gradientField = InspectorUI::AddEnumRow(ctx.Parent, "Gradient Mode", kHeightFogGradientModes, effect->GradientMode,
                 "Dual-color fog gradient driver.");
@@ -513,11 +292,13 @@ void RegisterHeightFogEffectInspector()
                 0.05f, "Blend weight between low and high fog colors.",
                 {}, 0.0f, 1.0f);
 
-            AddFogColorRow(ctx.Parent, "Gradient Low", "Near / low fog tint", w, e, n, undo, ctx.OpenColorPickerWindow,
-                &HF::GradientLowColor, {0.48f, 0.54f, 0.60f}, "Change Height Fog Gradient Low");
+            InspectorUI::InspectorFogColorRow<HF, &HF::GradientLowColor>::Add(
+                ctx.Parent, "Gradient Low", "Near / low fog tint", ctx,
+                {0.48f, 0.54f, 0.60f}, "Change Height Fog Gradient Low");
 
-            AddFogColorRow(ctx.Parent, "Gradient High", "Far / high fog tint", w, e, n, undo, ctx.OpenColorPickerWindow,
-                &HF::GradientHighColor, {0.72f, 0.78f, 0.85f}, "Change Height Fog Gradient High");
+            InspectorUI::InspectorFogColorRow<HF, &HF::GradientHighColor>::Add(
+                ctx.Parent, "Gradient High", "Far / high fog tint", ctx,
+                {0.72f, 0.78f, 0.85f}, "Change Height Fog Gradient High");
 
             InspectorUI::AddTextBlock(ctx.Parent, "Directional Light", "inspector-section-subheader");
 
@@ -550,8 +331,9 @@ void RegisterHeightFogEffectInspector()
                     0.01f, "Manual sun direction.");
             }
 
-            AddFogColorRow(ctx.Parent, "Sun Color", "Sun in-scatter tint", w, e, n, undo, ctx.OpenColorPickerWindow,
-                &HF::SunColor, {1.0f, 0.82f, 0.58f}, "Change Height Fog Sun Color");
+            InspectorUI::InspectorFogColorRow<HF, &HF::SunColor>::Add(
+                ctx.Parent, "Sun Color", "Sun in-scatter tint", ctx,
+                {1.0f, 0.82f, 0.58f}, "Change Height Fog Sun Color");
 
             AddComponentFloatRowWithDrag<HF>(ctx.Parent, "Sun Intensity", effect->SunIntensity, w, e, n,
                 undo, "Change Height Fog Sun Intensity",
@@ -749,8 +531,9 @@ void RegisterHeightFogEffectInspector()
             [](HF& u, float v) { u.FogGlowFadeEnd = Math::Clamp01(v); u.Preset = HeightFogPreset::Custom; },
             0.8f, "Fog opacity where scattering reaches full strength", {}, 0.0f, 1.0f);
 
-        AddFogColorRow(glowControlsRaw, "Tint", "HDR tint for scattered fog", w, e, n, undo,
-            ctx.OpenColorPickerWindow, &HF::FogGlowTint, {1.0f, 1.0f, 1.0f}, "Change Height Fog Glow Tint");
+        InspectorUI::InspectorFogColorRow<HF, &HF::FogGlowTint>::Add(
+            glowControlsRaw, "Tint", "HDR tint for scattered fog", ctx,
+            {1.0f, 1.0f, 1.0f}, "Change Height Fog Glow Tint");
 
         AddToggleRow(glowControlsRaw, "Anti Flicker", effect->FogGlowAntiFlicker,
             [w, e, n, undo](bool v) {

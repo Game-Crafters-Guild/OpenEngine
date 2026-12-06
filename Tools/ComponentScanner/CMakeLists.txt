@@ -2,8 +2,9 @@
 # (ComponentReflection.gen.cpp) and the web library's component types (components.d.ts,
 # components.json), the script API description (Engine/Scripting/engine-api/), and the
 # tool the editor runs over native user scripts (see ComponentScanner.h). Standard library
-# only, plus the engine's header-only Types/Fnv1a.h and Types/ParseNumber.h: the Engine build
-# depends on its output, and a cross build (the wasm presets) runs it on the build host.
+# only, plus the engine's header-only Types/FlatMap.h, Types/FlatSet.h, Types/Fnv1a.h,
+# Types/ParseNumber.h, Types/PathUtils.h and Types/StringUtils.h: the Engine build depends on its output, and a
+# cross build (the wasm presets) runs it on the build host.
 #
 # Added from Engine/CMakeLists.txt; also configurable on its own (a host-tool build for a
 # cross-compiling tree, or a Linux check without the engine's dependencies).
@@ -48,10 +49,15 @@ add_library(ComponentScannerCore STATIC
     WebComponentModel.cpp)
 target_compile_features(ComponentScannerCore PUBLIC cxx_std_20)
 target_include_directories(ComponentScannerCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-# Types/Fnv1a.h, the engine's one FNV-1a (header-only, standard library only): the script API
-# description's module hash. Types/ParseNumber.h (header-only, standard and C library only):
-# the locale-independent conversion of floating-point literals.
-target_include_directories(ComponentScannerCore PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../Engine/Modules/Types/Include)
+# Types/FlatMap.h and Types/FlatSet.h (header-only, standard library only): the containers, which
+# the tool's headers name, so the directory is public. Types/Fnv1a.h, the engine's one FNV-1a
+# (header-only, standard library only): the script API description's module hash.
+# Types/ParseNumber.h (header-only, standard and C library only): the locale-independent
+# conversion of floating-point literals.
+# Types/StringUtils.h (header-only, standard library only): XML escape for C# doc comments, list
+# joining, case-insensitive comparison, ASCII lowering and the ASCII character classes.
+# Types/PathUtils.h (header-only, standard library only): the UTF-8 arguments of the Windows entry.
+target_include_directories(ComponentScannerCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../Engine/Modules/Types/Include)
 set_target_properties(ComponentScannerCore PROPERTIES FOLDER "Tools")
 
 add_executable(ComponentScanner main.cpp)
@@ -85,6 +91,7 @@ if(BUILD_TESTING)
         Tests/NumberFormatTests.cpp
         Tests/ReflectionEmitterTests.cpp
         Tests/ScanModeTests.cpp
+        Tests/ScopeLookupTests.cpp
         Tests/ScriptApiTests.cpp
         Tests/StructParserTests.cpp
         Tests/WebEmitterTests.cpp)

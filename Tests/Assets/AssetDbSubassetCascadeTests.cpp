@@ -20,6 +20,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,12 +31,12 @@ using namespace GameEngine::AssetDatabase;
 namespace
 {
 
-void WriteTextFile(const std::filesystem::path& p, const std::string& text)
+void WriteTextFile(const std::filesystem::path& path, const std::string& text)
 {
     std::error_code ec;
-    std::filesystem::create_directories(p.parent_path(), ec);
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(out.is_open()) << p.string();
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open()) << path.string();
     out << text;
 }
 
@@ -79,6 +80,18 @@ GUID FindGuidByStorePath(const AssetRegistry::SourceEntry& entry, const std::str
 // The container's subasset population under test: two embedded clips and one
 // bridge material — the two real derive schemes.
 const Vector<String> kTestKeys = {"embedded:0", "embedded:1", "material/0"};
+
+// What another load route works out for the same container: one key it shares in another
+// order, one key the first route lacks, and none of the first route's clips. The union is
+// stored sorted.
+const Vector<String> kSecondRouteKeys = {"material/0", "material/1"};
+const Vector<String> kUnionKeys = {"embedded:0", "embedded:1", "material/0", "material/1"};
+
+std::string ReadFileBytes(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
 
 } // namespace
 
@@ -131,6 +144,10 @@ TEST(AssetDbSubassetCascade, OfflineContainerRenameCascadesSubassetRedirects)
         EXPECT_EQ(row, JoinSubassetDeriveKeys(kTestKeys));
         EXPECT_TRUE(pinned->StoreDirty.load(std::memory_order_relaxed))
             << "a new derive-key row must dirty the store";
+        // A second load route works out another list: the row becomes the sorted union.
+        ASSERT_TRUE(reg.RegisterSubassetDeriveKeys(root / "sub" / "model.txt", kSecondRouteKeys));
+        ASSERT_TRUE(pinned->Store->TryGetKeyValue(oldGuid, kSubassetDeriveKeysKvKey, row));
+        EXPECT_EQ(row, JoinSubassetDeriveKeys(kUnionKeys)) << "a load route removed stored keys or left the row unsorted";
         ASSERT_TRUE(reg.SaveToFile({}));
     });
     // Session 2: cache + fingerprints + warm-start snapshot.
@@ -158,7 +175,7 @@ TEST(AssetDbSubassetCascade, OfflineContainerRenameCascadesSubassetRedirects)
         ASSERT_TRUE(containerTarget.has_value()) << "container heal did not emit its redirect";
         ASSERT_EQ(*containerTarget, newGuid);
 
-        for (const String& key : kTestKeys)
+        for (const String& key : kUnionKeys)
         {
             const GUID oldSub = GUID::Derive(oldGuid, key);
             const GUID newSub = GUID::Derive(newGuid, key);
@@ -173,10 +190,10 @@ TEST(AssetDbSubassetCascade, OfflineContainerRenameCascadesSubassetRedirects)
         // can find the cascade sources.
         std::string row;
         EXPECT_TRUE(pinned->Store->TryGetKeyValue(newGuid, kSubassetDeriveKeysKvKey, row));
-        EXPECT_EQ(row, JoinSubassetDeriveKeys(kTestKeys));
+        EXPECT_EQ(row, JoinSubassetDeriveKeys(kUnionKeys));
 
         // Exactly container + one per key; no bogus extras.
-        EXPECT_EQ(pinned->Store->EnumerateRedirects().size(), 1u + kTestKeys.size());
+        EXPECT_EQ(pinned->Store->EnumerateRedirects().size(), 1u + kUnionKeys.size());
     });
 
     // Session 4: journaled, not session state — and an idle session's sweep
@@ -184,9 +201,9 @@ TEST(AssetDbSubassetCascade, OfflineContainerRenameCascadesSubassetRedirects)
     RunDerivedSession(root, [&](AssetRegistry& reg) {
         auto pinned = reg.ProjectSourcePinned();
         ASSERT_TRUE(pinned && pinned->Store);
-        EXPECT_EQ(pinned->Store->EnumerateRedirects().size(), 1u + kTestKeys.size())
+        EXPECT_EQ(pinned->Store->EnumerateRedirects().size(), 1u + kUnionKeys.size())
             << "an idle session changed the redirect population";
-        for (const String& key : kTestKeys)
+        for (const String& key : kUnionKeys)
         {
             EXPECT_EQ(reg.ResolveGuid(GUID::Derive(oldGuid, key)), GUID::Derive(newGuid, key));
         }
@@ -529,9 +546,9 @@ TEST(AssetDbSubassetCascade, RegisterKeysClearsOwnStaleCascadesUnlessRedirected)
     fs::remove_all(root, ec);
 }
 
-// Re-registering identical keys is journal-free (value-equality no-op): the
-// warm path every model load takes must not dirty the store.
-TEST(AssetDbSubassetCascade, ReRegisteringUnchangedKeysDoesNotDirtyTheStore)
+// A load that finds no key the journal lacks writes nothing: not for the same list, not for
+// a shorter list in another order, and not for an empty list.
+TEST(AssetDbSubassetCascade, ALoadThatFindsNoNewKeyWritesNothing)
 {
     namespace fs = std::filesystem;
     const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_b2_cascade_noop");
@@ -553,12 +570,67 @@ TEST(AssetDbSubassetCascade, ReRegisteringUnchangedKeysDoesNotDirtyTheStore)
         ASSERT_TRUE(reg.SaveToFile({}));
         pinned->StoreDirty.store(false, std::memory_order_relaxed);
 
-        ASSERT_TRUE(reg.RegisterSubassetDeriveKeys(root / "sub" / "model.txt", kTestKeys));
-        EXPECT_FALSE(pinned->StoreDirty.load(std::memory_order_relaxed))
-            << "re-registering unchanged keys dirtied the store";
+        const std::filesystem::path dbFile = GetDefaultPathsForAssetRoot(root, {}, {}).authoritativeFile;
+        const std::string savedBefore = ReadFileBytes(dbFile);
+        ASSERT_FALSE(savedBefore.empty()) << dbFile.string();
+
+        const Vector<String> shorterInAnotherOrder = {"material/0", "embedded:0"};
+        for (const Vector<String>& found : {kTestKeys, shorterInAnotherOrder, Vector<String>{}})
+        {
+            ASSERT_TRUE(reg.RegisterSubassetDeriveKeys(root / "sub" / "model.txt", found));
+            EXPECT_FALSE(pinned->StoreDirty.load(std::memory_order_relaxed))
+                << "a load that found " << found.size() << " known keys dirtied the store";
+        }
+        ASSERT_TRUE(reg.SaveToFile({}));
+        EXPECT_EQ(ReadFileBytes(dbFile), savedBefore) << "a load that found no new key changed the saved store";
     });
 
     fs::remove_all(root, ec);
+}
+
+namespace
+{
+
+// The derive-key row a fresh project saves after the model's loads register `loads` in turn,
+// read back by a second session. Empty when a step fails (the step's assertion reports it).
+std::string SavedRowAfterLoads(const std::string& rootName, const Vector<Vector<String>>& loads)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory(rootName);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    WriteTextFile(root / "sub" / "model.txt", "container content");
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        for (const Vector<String>& found : loads)
+            ASSERT_TRUE(reg.RegisterSubassetDeriveKeys(root / "sub" / "model.txt", found));
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    std::string row;
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        const GUID guid = FindGuidByStorePath(*pinned, "sub/model.txt");
+        ASSERT_FALSE(guid.IsNull());
+        ASSERT_TRUE(pinned->Store->TryGetKeyValue(guid, kSubassetDeriveKeysKvKey, row));
+    });
+    fs::remove_all(root, ec);
+    return row;
+}
+
+} // namespace
+
+// Two copies of a project that met one set of keys in different orders save the same row: one
+// row grew from an older layout and then gained a key, the other was written from the full list.
+TEST(AssetDbSubassetCascade, TwoRegistrationOrdersOfOneKeySetSaveTheSameRow)
+{
+    const std::string grownRow =
+        SavedRowAfterLoads("ge_b2_cascade_grown", {{"embedded:0", "material/0"}, {"embedded:1"}});
+    const std::string wholeRow = SavedRowAfterLoads("ge_b2_cascade_whole", {{"material/0", "embedded:1", "embedded:0"}});
+
+    EXPECT_EQ(grownRow, wholeRow) << "the saved row depends on the order the keys arrived in";
+    EXPECT_EQ(grownRow, JoinSubassetDeriveKeys(kTestKeys));
 }
 
 // A derived subasset identity names no record of its own; the journal of its container's derive

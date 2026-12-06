@@ -90,7 +90,8 @@ protected:
 
     // One frame as the editor runs it: the navigation update, then the terrain's height pages
     // with one camera at `camera` (the reader windows the update asked for land at this Update).
-    void Frame(NavigationSurfaceSystem& system, const TE::PagedTerrainRequest& request, const Mathematics::Vector3& camera)
+    void Frame(NavigationSurfaceSystem& system, const TE::PagedTerrainRequest& request,
+               const Mathematics::WorldPosition& camera)
     {
         system.Update(*world, kDeltaSeconds);
         world->ProcessCommands();
@@ -133,7 +134,7 @@ TEST_F(NavigationSurfacePagedTerrainTest, ABakeAwayFromEveryCameraWaitsOnTheFine
     surface.Set(At(1500.0f, 0.0f, 300.0f));
     world->ProcessCommands();
 
-    const Mathematics::Vector3 camera{100.0f, 50.0f, 100.0f};
+    const Mathematics::WorldPosition camera{100.0f, 50.0f, 100.0f};
     TE::TerrainPages& pages = service.GetTerrainPages();
     pages.Request(request, {&camera, 1}, TE::PageLevelView{});
     pages.Update(++frame, kDeltaSeconds, false, 2); // the pages have their source from here on
@@ -144,8 +145,8 @@ TEST_F(NavigationSurfacePagedTerrainTest, ABakeAwayFromEveryCameraWaitsOnTheFine
     ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Waiting) << Navigation::FormatBakeStatus(SurfaceOf(surface));
     EXPECT_EQ(SurfaceOf(surface).BakeWait, Components::NavigationBakeWait::TerrainPage);
     // The wait names a world point in the grid's bounds (one cell of slack), not a page.
-    EXPECT_NEAR(SurfaceOf(surface).BlockingPoint.x, 1500.0f, 18.0f);
-    EXPECT_NEAR(SurfaceOf(surface).BlockingPoint.z, 300.0f, 18.0f);
+    EXPECT_NEAR(SurfaceOf(surface).BlockingPoint.X, 1500.0, 18.0);
+    EXPECT_NEAR(SurfaceOf(surface).BlockingPoint.Z, 300.0, 18.0);
 
     constexpr uint64 kFramesToSettle = 2000;
     for (uint64 attempt = 0; attempt < kFramesToSettle && SurfaceOf(surface).BakePhase != NavigationBakePhase::Baked &&

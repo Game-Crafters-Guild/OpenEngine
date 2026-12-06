@@ -6,6 +6,7 @@
 #include "Components/Name.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Types/Types.h"
 #include "UI/Interaction/Types.h"
 
 #include <algorithm>
@@ -13,7 +14,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine::Editor
@@ -89,7 +89,7 @@ class SceneViewDropUndoCommand final : public IEditorCommand
     static std::vector<ECS::EntityHandle> MergeDroppedSubtrees(ECS::World& world,
                                                                const std::vector<ECS::EntityHandle>& roots)
     {
-        std::unordered_set<std::uint32_t> seen;
+        FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> seen;
         std::vector<ECS::EntityHandle> out;
         seen.reserve(static_cast<size_t>(roots.size()) * 16u);
         out.reserve(static_cast<size_t>(roots.size()) * 16u);
@@ -107,15 +107,14 @@ class SceneViewDropUndoCommand final : public IEditorCommand
                 {
                     continue;
                 }
-                if (seen.insert(e.id).second)
+                if (seen.insert(e).second)
                 {
                     out.push_back(e);
                 }
             }
         }
 
-        std::sort(out.begin(), out.end(), [](const ECS::EntityHandle& a, const ECS::EntityHandle& b)
-                  { return a.id < b.id; });
+        std::sort(out.begin(), out.end());
         return out;
     }
 

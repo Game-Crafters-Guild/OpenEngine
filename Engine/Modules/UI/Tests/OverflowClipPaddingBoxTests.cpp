@@ -46,6 +46,7 @@
 #include "UI/UIManager.h"
 #include "UI/UIPrimitive.h"
 #include "UI/UITargetSpace.h"
+#include "UIManager/UIRenderCacheAccess.h"
 
 using GameEngine::UITesting::IsolatedUIFixture;
 using GameEngine::UITesting::PhysicalRect;
@@ -123,9 +124,9 @@ bool BuildOrSkip(IsolatedUIFixture& fx, float scale, std::string& why)
 const UI::UIClipRect* ClipSlotOf(const IsolatedUIFixture& fx, const std::string& id)
 {
     UIElement* el = fx.Element(id);
-    if (!el || el->m_ClipSlotIdx == UI::kNoClip)
+    if (!el || UIRenderCacheAccess::Cache(*el).ClipSlotIndex == UI::kNoClip)
         return nullptr;
-    return fx.Manager().PeekClipRectForTesting(el->m_ClipSlotIdx);
+    return fx.Manager().PeekClipRectForTesting(UIRenderCacheAccess::Cache(*el).ClipSlotIndex);
 }
 
 void ExpectRgbNear(const Rgb& got, int r, int g, int b, int tol, const char* what)

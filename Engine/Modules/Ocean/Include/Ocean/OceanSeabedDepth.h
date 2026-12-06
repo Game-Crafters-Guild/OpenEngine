@@ -9,8 +9,9 @@
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 
 #include <cstdint>
-#include <filesystem>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace GameEngine::Rendering
@@ -21,15 +22,6 @@ class CommandList;
 
 namespace GameEngine::Ocean
 {
-
-struct OceanSavedDepthCacheSource
-{
-    std::filesystem::path Path;
-    uint32 SourceRevision = 0u;
-    uint32 BakedRevision = 0u;
-    uint32 CacheRevision = 0u;
-    bool UseWhenStale = true;
-};
 
 // Sea-floor depth cascade. Each frame it bakes, per texel of a camera-snapped
 // R16F LOD cascade, the distance from the calm sea level down to the seabed.
@@ -60,10 +52,6 @@ public:
         m_HasSpline = active;
     }
 
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        m_Depth.RebaseOrigin(shiftX, shiftZ);
-    }
     bool Initialize(::GameEngine::Rendering::IDevice* device);
     // The dispatch's pipeline, interned by Initialize.
     ::GameEngine::Rendering::ComputePipelineId GetPipelineId() const { return m_Pipe; }
@@ -94,6 +82,8 @@ public:
     ::GameEngine::Rendering::TextureHandle GetDepthTexture() const { return m_Depth.GetTexture(); }
     ::GameEngine::Rendering::SamplerHandle GetDepthSampler() const { return m_Sampler; }
     const OceanCascadeLayoutGPU& GetLayout() const { return m_Depth.GetLayout(); }
+    // The layout moved into the frame of `anchor` (OceanCascadeArray::LayoutInAnchor).
+    OceanCascadeLayoutGPU LayoutInAnchor(const OceanAnchor& anchor) const { return m_Depth.LayoutInAnchor(anchor); }
     // RG import of the depth cascade at its resting state (see OceanCascadeArray::ImportRG).
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportRG(
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
@@ -105,7 +95,7 @@ public:
     // Snap the cascade to the camera (call once per frame at schedule time, before
     // the contributor binds the depth texture). Kept aligned with the foam cascade
     // by using the same base scale + resolution.
-    bool BeginFrame(float cameraX, float cameraZ);
+    bool BeginFrame(const OceanSnapEye& eye);
     bool NeedsDispatch() const;
 
     // Per-frame seabed list + dynamic analytic depth contributors + the calm sea
@@ -121,11 +111,13 @@ public:
     // saved cache or CPU-readable source.
     bool SampleDepth(float worldX, float worldZ, float& outDepth) const;
 
-    bool SetSavedDepthCache(const OceanDepthCacheAsset& cache);
-    bool SetSavedDepthCaches(const OceanDepthCacheAsset* caches, uint32 count);
-    bool LoadSavedDepthCaches(const OceanSavedDepthCacheSource* sources, uint32 count);
-    bool LoadSavedDepthCacheFromFile(const std::filesystem::path& path);
-    bool LoadSavedDepthCachesFromFiles(const std::filesystem::path* paths, uint32 count);
+    // The seabed holds the caches through the shared pointers and copies no depths.
+    bool SetSavedDepthCache(std::shared_ptr<const OceanDepthCacheAsset> cache);
+    bool SetSavedDepthCaches(std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches);
+    // Uses the loaded saved depth caches `caches`; null entries are skipped. A set of the same data as the
+    // last call keeps what that call did and uploads nothing. A reloaded asset publishes new data, so its
+    // set differs and is uploaded.
+    bool SetSavedDepthCacheSet(std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches);
     void ClearSavedDepthCache();
 
     // External dynamic water-depth capture. The texture must be sampleable and
@@ -157,7 +149,7 @@ private:
     static constexpr float kDepthBaseScale = 64.0f;
 
     bool UploadSavedDepthCacheTextureLocked(const OceanDepthCacheAsset& cache);
-    bool UploadSavedDepthCacheAtlasLocked(const OceanDepthCacheAsset* caches, uint32 count);
+    bool UploadSavedDepthCacheAtlasLocked(std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches);
     void ApplySavedDepthCacheParamsLocked();
     void ClearSavedDepthCacheLocked();
 
@@ -180,18 +172,11 @@ private:
     ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
 
     OceanSeabedDepthParamsGPU m_Params;
-    OceanDepthCacheAsset m_SavedDepthCache;
-    std::vector<OceanDepthCacheAsset> m_SavedDepthCaches;
-    std::vector<std::filesystem::path> m_SavedDepthCachePaths;
-    std::vector<std::filesystem::path> m_FailedSavedDepthCachePaths;
-    std::vector<std::filesystem::file_time_type> m_SavedDepthCacheWriteTimes;
-    std::vector<std::filesystem::file_time_type> m_FailedSavedDepthCacheWriteTimes;
-    std::vector<uint32> m_SavedDepthCacheSourceRevisions;
-    std::vector<uint32> m_SavedDepthCacheBakedRevisions;
-    std::vector<uint32> m_SavedDepthCacheRevisions;
-    std::vector<uint32> m_FailedSavedDepthCacheSourceRevisions;
-    std::vector<uint32> m_FailedSavedDepthCacheBakedRevisions;
-    std::vector<uint32> m_FailedSavedDepthCacheRevisions;
+    std::shared_ptr<const OceanDepthCacheAsset> m_SavedDepthCache;
+    std::vector<std::shared_ptr<const OceanDepthCacheAsset>> m_SavedDepthCaches;
+    // The data of the last SetSavedDepthCacheSet; held is false after any other change of the saved depth.
+    std::vector<std::shared_ptr<const OceanDepthCacheAsset>> m_SavedDepthCacheSet;
+    bool m_SavedDepthCacheSetHeld = false;
     bool m_HasSavedDepthCache = false;
     bool m_HasRasterDepthCapture = false;
     bool m_HasSpline = false;

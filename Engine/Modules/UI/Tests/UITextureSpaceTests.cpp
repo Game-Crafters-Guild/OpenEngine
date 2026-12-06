@@ -68,7 +68,7 @@ TEST(UITextureSpaceTests, WideFormatsHoldLinearContentButNotEncodedBytes)
 {
     for (TextureFormat f : {TextureFormat::R16G16B16A16_FLOAT, TextureFormat::R32G32B32A32_FLOAT,
                             TextureFormat::R11G11B10_FLOAT, TextureFormat::RGB10A2_UNORM,
-                            TextureFormat::R16G16B16A16_UNORM})
+                            TextureFormat::R16G16B16A16_UNORM, TextureFormat::R16_UNORM})
     {
         EXPECT_EQ(CheckTextureSpaceAgainstFormat(f, UITextureSpace::DisplayLinearSdr()),
                   UITextureSpaceCheck::Valid);

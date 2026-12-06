@@ -23,9 +23,10 @@ namespace GameEngine.Scripting
             /// <summary>
             /// The button was clicked — the control's OWN notion of a click, not a bare mouse-up
             /// over it. It fires when the press started on this button and the release is still
-            /// inside, or on Space/Enter while focused. A press the pointer stream abandons (the
-            /// cursor left the viewport still held down) is cancelled, not released, so it never
-            /// becomes a click.
+            /// inside, or on Space/Enter while focused. A press whose pointer stream ends (the Game
+            /// View is closed or hidden with the button held) is canceled, not released, so it never
+            /// becomes a click. A press that leaves the Game View or the window and comes back is
+            /// still a click when it is released over the button.
             /// <para>
             /// Subscribing here is additive: it can never displace a built-in control's click
             /// handler or another script's. The first <c>+=</c> creates one native subscription

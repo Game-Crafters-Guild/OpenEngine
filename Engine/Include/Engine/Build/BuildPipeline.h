@@ -4,6 +4,7 @@
 #include "Assets/Packages/PackageResolver.h"
 #include "Engine/Build/AssetCollector.h"
 #include "Engine/Build/CancellableShellProcess.h"
+#include "Engine/Build/FarFormExport.h"
 #include "Engine/Build/GameConfig.h"
 
 #include <atomic>
@@ -28,6 +29,7 @@ class NativeScriptManager;
 
 struct ShippedScriptSources;
 struct DesktopMaterialCookInputs;
+class ShipRules;
 
 struct BuildSettings
 {
@@ -54,6 +56,8 @@ struct BuildSettings
                                                 // extra Player link inputs (-DGAMEENGINE_VCPKG_INSTALLED);
                                                 // the Player links against the SDK alone without it
     std::string engineVersion;                  // engine version for SDK compatibility check (e.g. "2026.10.0-alpha.4")
+    // The far forms of the built scenes, baked by the editor before the build (ExportFarForms packs them).
+    std::vector<FarFormBuildInput> farForms;
 };
 
 struct BuildProgress
@@ -130,7 +134,7 @@ struct BuildStep
 /// 12. WriteGameConfig        — emit game.config JSON
 /// 13. StageAssetManifest     — the read-only .assetmanifest per mount (project beside
 ///     Assets/, one per staged package) + Packages/packages.index (Player mount list),
-///     then the texture and LOD cooks and every staged asset's parser cook
+///     then the texture and LOD cooks, the far forms (ExportFarForms) and every staged asset's parser cook
 /// 14. hooks: PrePackage
 /// 15. FinalizeOutput         — rename staging/ -> outputDir/ on success
 class BuildPipeline
@@ -196,6 +200,12 @@ public:
                                                               std::string_view engineConfig,
                                                               std::string_view nativeModules);
 
+    /// The native modules an export of `projectRoot` stages, named for a refusal: the project's
+    /// native C++ user scripts when the running configuration's cache has their record, and the
+    /// first native runtime module of `packageRuntimeModules`. Empty when there are none.
+    static std::string DescribeStagedNativeModules(const std::filesystem::path& projectRoot,
+                                                   const std::vector<PackageCodeModule>& packageRuntimeModules);
+
     /// The directories the packaged engine runtime stages from, in search order: the resolved
     /// `engineRuntimeDir` first, then the vcpkg runtime DLLs' source (`crossFlavorVcpkgBinDirs`
     /// when the player's CRT flavor differs from this editor's, else `editorDir`). Empty when
@@ -216,9 +226,11 @@ public:
     void RequestCancel();
     bool IsCancelled() const;
 
-    /// Runs a shell command with cancellation support. Used by editor-hosted build paths.
-    ShellProcessResult RunShellCommand(const std::string& command,
-                                       std::function<void(const std::string& line)> onLine = nullptr);
+    /// Starts `launch` with no shell and blocks until the tool exits or the build's cancel kills it. `output` and
+    /// `onLine` get the tool's stdout and stderr lines as one stream, in write order (ProcessLaunch::StderrJoinsStdout).
+    /// A tool that does not start gives exitCode -1 and a "Could not start" line.
+    ShellProcessResult RunProcess(const ProcessLaunch& launch,
+                                  std::function<void(const std::string& line)> onLine = nullptr);
 
     void RegisterStep(BuildStep step);
 
@@ -227,13 +239,10 @@ private:
 
     // Core phases
     bool PreparePlayerProject(const BuildSettings& s, const std::filesystem::path& stagingDir);
-    bool CompilePlayer(const BuildSettings& s);
+    bool CompilePlayer(const BuildSettings& settings);
     // Reads the configuration the player's configure linked and resolves the engine runtime
     // the package ships (ResolvePackagedEngineRuntime), refusing before the player compiles.
     bool ResolvePlayerEngineRuntime(const BuildSettings& s, const std::filesystem::path& playerBuildDir);
-    // The native modules this export stages, named for a refusal: the project's native C++
-    // user scripts and every package's native runtime module. Empty when there are none.
-    std::string DescribeStagedNativeModules(const BuildSettings& s) const;
     bool CompileScripts(const BuildSettings& s, const std::filesystem::path& stagingDir);
     // Regenerates the scripts csproj and resolves it and the dotnet that builds the
     // sources (DecideScriptCompile). True with `outNothingToCompile` when there is nothing
@@ -260,7 +269,16 @@ private:
     // recorded stages in the same folders.
     DesktopMaterialCookInputs MakeMaterialCookInputs(const std::filesystem::path& contentRoot,
                                                      const BuildSettings& s) const;
-    bool CookMaterialVariants(const std::filesystem::path& contentRoot, const BuildSettings& s);
+    bool CookMaterialVariants(const std::filesystem::path& contentRoot, const BuildSettings& s,
+                              const AssetManifest& manifest, const ShipRules& shipRules);
+    // Writes the (material, vertex layout) pairs the shipped meshes of `manifest` draw beyond the cook's fixed layouts,
+    // each material named as the cook of `inputs` names it, plus the union for each material `shipRules` ships always.
+    // The file it wrote; empty, and an old file removed, with no pair; empty with a warning when the write fails.
+    std::filesystem::path WriteExportMeshLayouts(const BuildSettings& s, const AssetManifest& manifest,
+                                                 const ShipRules& shipRules, const DesktopMaterialCookInputs& inputs);
+    // Writes the world passes that the graph and the staged scenes and prefabs of `manifest` reach, for the
+    // material cook. The file, or empty with a warning when the graph cannot be read.
+    std::filesystem::path WriteExportWorldPassReach(const BuildSettings& s, const AssetManifest& manifest);
     bool CompileMetalLibraries(const std::filesystem::path& contentRoot, const BuildSettings& s);
 #if defined(__APPLE__)
     // Runs the Metal compiler with @p flags for each job; false when the export was cancelled.
@@ -271,7 +289,8 @@ private:
     bool CopyRuntimeDependencies(const std::filesystem::path& stagingDir, const BuildSettings& s);
     bool WriteGameConfig(const std::filesystem::path& stagingDir, const BuildSettings& s);
     bool StageAssetManifest(const std::filesystem::path& contentRoot, const AssetManifest& manifest);
-    bool CookMeshLODs(const std::filesystem::path& contentRoot, const AssetManifest& manifest);
+    bool CookMeshLODs(const std::filesystem::path& contentRoot, const AssetManifest& manifest,
+                      std::vector<std::filesystem::path>& cookedFiles);
     bool RunCustomSteps(BuildStep::Phase phase, BuildContext& ctx);
     bool FinalizeOutput(const std::filesystem::path& stagingDir, const std::filesystem::path& outputDir);
 
@@ -295,8 +314,11 @@ private:
     // Progress reporting
     void ReportProgress(BuildProgress::Stage stage, float progress, const std::string& message);
     bool FailIfCancelled();
-    ShellProcessResult RunShellCommandImpl(const std::string& command,
-                                           std::function<void(const std::string& line)> onLine);
+    // Runs `command` through sh -c or cmd /S /C and cancels it with the build. A tool that takes project or user text
+    // (a path, a name) starts through RunProcess. Under sh, a step that needs the shell quotes each such part with
+    // ShellQuote; under cmd, double quotes keep & | < > ^ literal but not %, so a cmd step takes no project text.
+    ShellProcessResult RunShellCommand(const std::string& command,
+                                       std::function<void(const std::string& line)> onLine);
 
     std::vector<BuildStep> m_CustomSteps;
     ProgressCallback m_ProgressCb;

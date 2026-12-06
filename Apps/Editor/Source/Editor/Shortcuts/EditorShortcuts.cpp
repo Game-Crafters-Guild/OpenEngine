@@ -5,6 +5,7 @@
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Platform/Capabilities.h"
+#include "SceneView/SceneViewport/SceneViewCameraGesture.h"
 #include "UI/Interaction/ItemResizeGesture.h"
 
 #include <atomic>
@@ -254,6 +255,9 @@ const std::vector<ShortcutCatalogEntry>& GetShortcutCatalog()
         {"Scene View", "Duplicate",      0, 0, kKeyCode_D, kDefaultPrimaryShortcutModifier, false,
                                          kKeyCode_D,      kAlternatePrimaryShortcutModifier},
         {"Scene View", "Pan Hold (2D)",  0, 0, kKeyCode_Space,  0, false},
+        // Read only: SceneViewport's camera keys. The active tool sees a key first (the Terrain Brush takes [ and ]).
+        {"Scene View", "Previous Camera View", 0, 0, SceneViewCameraGesture::kPreviousViewKey, 0, true},
+        {"Scene View", "Next Camera View",     0, 0, SceneViewCameraGesture::kNextViewKey,     0, true},
         {kItemResizeGroupLabel, kItemResizeDisplayName, 0, 0, kShortcutKeyMouseScroll, kDefaultPrimaryShortcutModifier, false,
                                          kShortcutKeyMouseScroll, kAlternatePrimaryShortcutModifier, true},
 
@@ -264,6 +268,15 @@ const std::vector<ShortcutCatalogEntry>& GetShortcutCatalog()
         {"Transform Tool", "Scale Mode",         0, 0, kKeyCode_R, 0, false},
         {"Transform Tool", "Toggle World/Local", 0, 0, kKeyCode_X, 0, false},
 
+        // --- Terrain Brush (read only: TerrainBrushSettings' keys, while the brush is the active tool)
+        {"Terrain Brush", "Raise",          0, 0, kKeyCode_1,            0, true},
+        {"Terrain Brush", "Lower",          0, 0, kKeyCode_2,            0, true},
+        {"Terrain Brush", "Paint",          0, 0, kKeyCode_3,            0, true},
+        {"Terrain Brush", "Smaller Radius", 0, 0, kKeyCode_LeftBracket,  0, true},
+        {"Terrain Brush", "Larger Radius",  0, 0, kKeyCode_RightBracket, 0, true},
+        {"Terrain Brush", "Weaker",         0, 0, kKeyCode_Minus,        0, true},
+        {"Terrain Brush", "Stronger",       0, 0, kKeyCode_Equal,        0, true},
+
         // --- Hierarchy Panel (hardcoded) ----------------------------------
         {"Hierarchy", "Duplicate", 0, 0, kKeyCode_D,      kDefaultPrimaryShortcutModifier, false,
                                          kKeyCode_D,      kAlternatePrimaryShortcutModifier},
@@ -272,6 +285,9 @@ const std::vector<ShortcutCatalogEntry>& GetShortcutCatalog()
                                    kRenameAlternateKey, 0},
         {"Hierarchy", "Create Prefab", 0, 0, kKeyCode_P, kDefaultPrimaryShortcutModifier | kModShift, false,
                                        kKeyCode_P, kAlternatePrimaryShortcutModifier | kModShift},
+
+        // --- Scribe Panel (hardcoded; consumed by ScribePanel while its outline has the focus)
+        {"Scribe", "Remove State", 0, 0, kKeyCode_Delete, 0, false},
 
         // --- Assets Panel (hardcoded) -------------------------------------
         {"Assets", "Toggle Preview", 0, 0, kKeyCode_F, kModShift, false},

@@ -97,6 +97,45 @@ TEST(InputScriptApiTests, PointerLockFollowsTheRequestAndTheHostsGrant)
     EXPECT_EQ(Script::GetPointerLockState(input), PointerLockState::Unlocked);
 }
 
+TEST(InputScriptApiTests, GamepadPollQueriesReadEachSlotAndGuardOutOfRangeIndices)
+{
+    InputSystem input;
+
+    for (const std::int32_t slot : {-1, 0, 1, kMaxGamepads})
+    {
+        EXPECT_FALSE(Script::IsGamepadConnected(input, slot));
+        EXPECT_FLOAT_EQ(Script::GetGamepadAxis(input, slot, GamepadAxis::LeftX), 0.0f);
+        EXPECT_FALSE(Script::IsGamepadButtonDown(input, slot, GamepadButton::A));
+    }
+
+    const float restAxes[kGamepadAxisCount] = {};
+    float activeAxes[kGamepadAxisCount] = {};
+    activeAxes[static_cast<int>(GamepadAxis::LeftX)] = 0.75f;
+    activeAxes[static_cast<int>(GamepadAxis::RightTrigger)] = 0.5f;
+
+    input.OnGamepadState(0, restAxes, kGamepadAxisCount, /*connected=*/true);
+    input.OnGamepadState(1, activeAxes, kGamepadAxisCount, /*connected=*/true);
+    ASSERT_TRUE(input.OnGamepadButton(1, static_cast<int>(GamepadButton::A), /*down=*/true));
+
+    EXPECT_TRUE(Script::IsGamepadConnected(input, 0));
+    EXPECT_TRUE(Script::IsGamepadConnected(input, 1));
+    EXPECT_FALSE(Script::IsGamepadConnected(input, 2));
+    EXPECT_FLOAT_EQ(Script::GetGamepadAxis(input, 0, GamepadAxis::LeftX), 0.0f);
+    EXPECT_FLOAT_EQ(Script::GetGamepadAxis(input, 1, GamepadAxis::LeftX), 0.75f);
+    EXPECT_FLOAT_EQ(Script::GetGamepadAxis(input, 1, GamepadAxis::RightTrigger), 0.5f);
+    EXPECT_FALSE(Script::IsGamepadButtonDown(input, 0, GamepadButton::A));
+    EXPECT_TRUE(Script::IsGamepadButtonDown(input, 1, GamepadButton::A));
+    EXPECT_FALSE(Script::IsGamepadButtonDown(input, 1, GamepadButton::B));
+
+    EXPECT_FALSE(input.OnGamepadButton(1, static_cast<int>(GamepadButton::A), /*down=*/false));
+    EXPECT_FALSE(Script::IsGamepadButtonDown(input, 1, GamepadButton::A));
+
+    input.OnGamepadState(1, restAxes, kGamepadAxisCount, /*connected=*/false);
+    EXPECT_FALSE(Script::IsGamepadConnected(input, 1));
+    EXPECT_FLOAT_EQ(Script::GetGamepadAxis(input, 1, GamepadAxis::LeftX), 0.0f);
+    EXPECT_TRUE(Script::IsGamepadConnected(input, 0));
+}
+
 TEST(InputScriptApiTests, ActionAuthoringDrivesTheActionState)
 {
     InputSystem input;

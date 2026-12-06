@@ -16,13 +16,15 @@ set(ASSETCORE_SOURCES
     Source/PathNormalization.cpp
     Source/Result.cpp
     Source/DepEdge.cpp
-    Source/SharedFileRead.cpp
+    Source/SnapshotFingerprint.cpp
 )
 
 # Header files
 set(ASSETCORE_HEADERS
     Include/AssetCore/Asset.h
     Include/AssetCore/AssetIgnoreRules.h
+    Include/AssetCore/DataAsset.h
+    Include/AssetCore/DataAsset.inl
     Include/AssetCore/EditorOnlyAssetPath.h
     Include/AssetCore/AssetRegistry.h
     Include/AssetCore/GUID.h
@@ -33,7 +35,6 @@ set(ASSETCORE_HEADERS
     Include/AssetCore/Result.h
     Include/AssetCore/DepEdge.h
     Include/AssetCore/NineSlice.h
-    Include/AssetCore/SharedFileRead.h
     Include/AssetCore/SnapshotFingerprint.h
 )
 
@@ -46,14 +47,18 @@ target_compile_features(AssetCore PUBLIC cxx_std_20)
 # Include directories
 target_include_directories(AssetCore PUBLIC Include)
 target_include_directories(AssetCore PRIVATE Source)
-# Engine/Include for Platform/Thread.h: SharedFileRead waits between open retries with
-# Platform::SleepPrecise. PRIVATE: no AssetCore header includes it.
-target_include_directories(AssetCore PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Include)
 
 # Link to core Types module for StringId and shared aliases
 if(TARGET Types)
     target_link_libraries(AssetCore PUBLIC Types)
 endif()
+
+# FileSystemCore: Asset reloads read through ReadFileBytesShared. PUBLIC: modules that include
+# FileSystem/SharedFileRead.h through AssetCore keep its include directory.
+target_link_libraries(AssetCore PUBLIC FileSystemCore)
+
+# Logger: the DataAsset template in a public header reports a failed read or parse. PUBLIC: its users compile that call.
+target_link_libraries(AssetCore PUBLIC Logger)
 
 # utf8proc — Unicode normalization (NFC) and locale-independent case folding,
 # used by PathNormalization for cross-platform deterministic path-to-GUID

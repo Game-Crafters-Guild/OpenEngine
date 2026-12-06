@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -20,8 +21,10 @@ namespace GameEngine {
 
 class AssetManager;
 struct ModelAssetFbxTestAccess;
-namespace Animation { struct SkeletonData; class AnimationClip; }
-struct AssetDecodeInput;
+namespace Animation { struct SkeletonData; class AnimationClip; class HumanoidRig; }
+class AssetRegistry;
+struct AssetLoadState;
+struct AssetLoadStep;
 
 /**
  * @brief Model format types
@@ -430,6 +433,11 @@ public:
     bool LoadFromData(std::span<const uint8> data) override;
 
     /**
+     * @brief Why the last load failed, as the loader logged it; empty after a load that succeeded or gave no reason.
+     */
+    const std::string& GetLoadFailure() const { return m_LoadFailure; }
+
+    /**
      * @brief Unload model from memory
      */
     void Unload() override;
@@ -442,6 +450,8 @@ public:
      * its BVH bake here so it fires on both initial load and hot-reload.
      */
     void PostLoad() override;
+    /// The humanoid rig's derived GUID while the model has a rig; else none.
+    Vector<GUID> GetPublishedAssetGuids() const override;
 
     /**
      * @brief Hot-reload through the async pipeline: parse + LOD/PostLoad work
@@ -461,10 +471,12 @@ public:
     /** DetermineFormat on `path`'s extension (case-insensitive). */
     static ModelFormat FormatFromPath(const std::filesystem::path& path);
 
-    /** The files a decode of `bytes`, the model at `path`, reads besides them: a glTF's external buffers, each up to
-     * its largest declared byteLength, and the external images it copies (the AssetDatabase's own are referenced
-     * instead). Empty otherwise. Runs on an asset reader thread; the AssetIOService reads the files next to the model. */
-    static Vector<AssetDecodeInput> ResolveDecodeInputs(std::span<const uint8> bytes, const std::filesystem::path& path);
+    /** The next batch of reads of a model load (AssetParser::NextLoadStep): the payload, then the files a glTF's
+     * decode reads besides it: its external buffers, each up to its largest declared byteLength, and the external
+     * images it copies (the AssetDatabase's own are referenced instead). Reads no file: a file whose project bound
+     * only the disk can tell names nothing, and the decode then reads its files from the disk. */
+    static AssetLoadStep NextLoadStep(const AssetMetadata& metadata, AssetLoadState& state,
+                                      const AssetRegistry& registry);
 
     /** FBX / glTF / GLB / Blend consume bake + engine-axis mirrors. */
     static bool UsesAxisImportOptions(ModelFormat format);
@@ -547,15 +559,9 @@ public:
     uint32 GenerateLODs(const struct MeshLODConfig& config, bool generateSkinned);
 
     /**
-     * @brief Cook this loaded model's LODs to a .gelod for packaging (Phase B).
-     *
-     * Generates LODs via meshopt (honouring the skinned policy) then writes the
-     * cooked cache to outFile with the key baked into the header so a packaged
-     * Player can validate and consume it without recomputing a source
-     * fingerprint. Reuses the same GenerateLODs + key composition the runtime
-     * PostLoad path uses, so the cooked bytes and key match what the Player
-     * would regenerate. Returns bytes written, or 0 when no submesh produced any
-     * LOD (no file is written) or the write failed. Model must be Loaded.
+     * @brief Cooks this loaded model's LODs into `outFile` with the GenerateLODs and key of the run-time path, so a
+     * shipped run reads them without a source fingerprint. A model with no LOD gets a file with no levels.
+     * Returns the bytes written, or 0 when the write failed. The model must be Loaded.
      */
     uint64 CookLODCache(const struct MeshLODConfig& config, bool generateSkinned,
                         const std::filesystem::path& outFile);
@@ -613,6 +619,12 @@ public:
     uint64 GetSourceContentHash() const { return m_SourceContentHash; }
 
     /**
+     * @brief The hash of the format's parse options (FBX, glTF, Blend loader options; 0 for a format with
+     * none), as the cooked-LOD config folds it. A derived cache whose bytes follow the parse folds it too.
+     */
+    uint64 GetParseOptionsHash() const { return m_ParseOptionsHash; }
+
+    /**
      * @brief Test hook: set the source content hash without a file load, so
      * fixtures can synthesize distinct-geometry models (the HLOD benefit
      * heuristic keys "distinct meshes" off this). Mirrors SetMeshesForTest.
@@ -649,6 +661,19 @@ public:
     /// range and the asset is loaded; for not-yet-loaded models it derives the
     /// GUID without a bounds check.
     static GUID DeriveEmbeddedClipGuid(const GUID& modelGuid, uint32 animationIndex);
+
+    /// The model's humanoid rig: worked out at load, or the edited rig that the key assets.model.humanoidRig
+    /// names. Null if the model has none. PostLoad writes it on a loading thread, PublishHumanoidRig on its
+    /// caller's thread: read it after the model's load completes.
+    const std::shared_ptr<const Animation::HumanoidRig>& GetHumanoidRig() const { return m_HumanoidRig; }
+    static GUID DeriveHumanoidRigGuid(const GUID& modelGuid);
+    /// The rig that the model with this GUID publishes, when the registry holds it. Null otherwise: the caller
+    /// decides whether to load the model.
+    static std::shared_ptr<const Animation::HumanoidRig> FindPublishedHumanoidRig(AssetManager& assetManager,
+                                                                                  const GUID& modelGuid);
+    /// Publishes the rig that the model's settings give under DeriveHumanoidRigGuid, or retires it when there is
+    /// none. Call it on the main thread, or in a system wave while the main thread waits.
+    void PublishHumanoidRig(AssetManager& assetManager);
 
 protected:
     /**
@@ -723,8 +748,9 @@ private:
     /**
      * @brief Journal this container's subasset derive keys (minted clip keys
      * plus the index-dense bridge-material scheme) via
-     * AssetRegistry::RegisterSubassetDeriveKeys, so a container rename can
-     * cascade redirects for the derived identities. No-op in a bare loader
+     * AssetRegistry::RegisterSubassetDeriveKeys, which adds the keys the journal
+     * lacks, so a container rename can cascade redirects for the derived
+     * identities. No-op in a bare loader
      * harness without an engine asset manager.
      */
     void PersistSubassetDeriveKeys();
@@ -769,6 +795,10 @@ private:
      */
     void DemoteInferredMaskMaterials();
 
+    // The model's humanoid rig under rigGuid: the edited rig that the settings name, else the automatic rig.
+    // Null when the model has none.
+    std::shared_ptr<Animation::HumanoidRig> WorkOutHumanoidRig(AssetManager& assetManager, const GUID& rigGuid) const;
+
 private:
     ModelFormat m_Format;
     Vector<Mesh> m_Meshes;
@@ -796,6 +826,8 @@ private:
     // model's source bytes, so it must extend the cooked-LOD cache key or a slot
     // edit / removal would leave a stale cook (C1 sibling-file carry-forward).
     uint64 m_AuthoredSlotSourceHash = 0;
+    // Why the last load failed (GetLoadFailure); each load clears it.
+    std::string m_LoadFailure;
 
     bool m_HasAnimations;
     Vector<String> m_AnimationNames;
@@ -806,6 +838,7 @@ private:
     // journaled by PersistSubassetDeriveKeys so container renames can cascade
     // redirects for the derived GUIDs (see AssetCore/SubassetDeriveKeys.h).
     Vector<String> m_SubassetDeriveKeys;
+    std::shared_ptr<const Animation::HumanoidRig> m_HumanoidRig;
 
     // Model bounding box
     float m_MinBounds[3];

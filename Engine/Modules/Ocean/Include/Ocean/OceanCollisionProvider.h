@@ -68,7 +68,8 @@ struct OceanCollisionQueryDesc
 {
     OceanCollisionOwnerId Owner = 0;
     float32 MinimumSpatialLength = 0.0f;
-    const OceanSurfaceQueryPoint* Points = nullptr;
+    // The query reads the X and Z of each point.
+    const Mathematics::WorldPosition* Points = nullptr;
     uint32 Count = 0;
     OceanQueryField Fields = OceanQueryField::AllSurface;
 };
@@ -118,6 +119,13 @@ public:
     void SetFallbackPolicy(bool allowGPUQueries, bool allowBakedFFT,
                            bool allowGerstnerFallback,
                            float32 defaultMinimumSpatialLength = 0.0f);
+    /// Ocean seconds per world second this frame (the ocean time scale). The water velocity is
+    /// in meters per world second, so a slower ocean gives slower water. Default 1; a negative
+    /// or non-finite rate is stored as 0.
+    void SetTimeRate(float32 oceanSecondsPerWorldSecond);
+    /// With no ocean, Submit also runs Update, which gives ProviderUnavailable. A first submit queues a GPU request.
+    /// A later one queues only when the larger of its last two submit intervals reaches the round trip that the GPU
+    /// queue predicts. With no new GPU result, Auto reads the fallback; GPU Queries copies the last one with NotReady.
     OceanCollisionQueryHandle Submit(const OceanCollisionQueryDesc& query) override;
     OceanQueryStatus GetStatus(OceanCollisionQueryHandle handle) const override;
     bool CopyResults(OceanCollisionQueryHandle handle,

@@ -8,6 +8,7 @@
 # - GE_RUNTIME_DEPS_DEST_DIR  : destination directory to copy dependencies into
 # - GE_RUNTIME_DEPS_SEARCH_DIRS (optional): additional search directories (CMake list)
 # - GE_RUNTIME_DEPS_VERBOSE (optional): ON/OFF
+# - GE_RUNTIME_DEPS_LOCK_DIR  : build-folder directory that holds the per-destination lock files
 
 if(NOT DEFINED GE_RUNTIME_DEPS_EXECUTABLE OR GE_RUNTIME_DEPS_EXECUTABLE STREQUAL "")
   message(FATAL_ERROR "StageRuntimeDependencies: GE_RUNTIME_DEPS_EXECUTABLE must be set")
@@ -22,6 +23,22 @@ if(NOT DEFINED GE_RUNTIME_DEPS_DEST_DIR OR GE_RUNTIME_DEPS_DEST_DIR STREQUAL "")
 endif()
 
 file(MAKE_DIRECTORY "${GE_RUNTIME_DEPS_DEST_DIR}")
+
+# Only one step stages into a destination at a time, from before the scan to the last copy: a copy removes
+# the staged file before it writes the new one, so a parallel step can find it missing or half written.
+# The lock file is in the build folder, not in the destination; the lock is released when its process exits.
+if(NOT DEFINED GE_RUNTIME_DEPS_LOCK_DIR OR GE_RUNTIME_DEPS_LOCK_DIR STREQUAL "")
+  message(FATAL_ERROR "StageRuntimeDependencies: GE_RUNTIME_DEPS_LOCK_DIR must be set")
+endif()
+file(REAL_PATH "${GE_RUNTIME_DEPS_DEST_DIR}" _ge_lock_dest_real)
+string(SHA1 _ge_lock_key "${_ge_lock_dest_real}")
+set(_ge_lock_file "${GE_RUNTIME_DEPS_LOCK_DIR}/ge_stage_runtime_deps_${_ge_lock_key}.lock")
+file(LOCK "${_ge_lock_file}" GUARD PROCESS RESULT_VARIABLE _ge_lock_rc)
+if(NOT _ge_lock_rc EQUAL 0)
+  message(FATAL_ERROR
+      "StageRuntimeDependencies: cannot lock '${_ge_lock_file}' to stage into "
+      "'${GE_RUNTIME_DEPS_DEST_DIR}' (${_ge_lock_rc}).")
+endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/GeStagedCopy.cmake")
 ge_staged_copy_cleanup("${GE_RUNTIME_DEPS_DEST_DIR}")
@@ -78,7 +95,14 @@ file(GLOB _ge_pre_refresh_staged
     "${GE_RUNTIME_DEPS_DEST_DIR}/*.dll"
     "${GE_RUNTIME_DEPS_DEST_DIR}/*.dylib"
     "${GE_RUNTIME_DEPS_DEST_DIR}/*.so")
+# The module that this step scans is its own fresh link, not a staged copy.
+# A file of the same name in a search dir is not that link and never replaces it.
+file(REAL_PATH "${GE_RUNTIME_DEPS_EXECUTABLE}" _ge_pre_refresh_self_real)
 foreach(_ge_pre_staged IN LISTS _ge_pre_refresh_staged)
+  file(REAL_PATH "${_ge_pre_staged}" _ge_pre_staged_real)
+  if(_ge_pre_staged_real STREQUAL _ge_pre_refresh_self_real)
+    continue()
+  endif()
   get_filename_component(_ge_pre_name "${_ge_pre_staged}" NAME)
   foreach(_ge_pre_dir IN LISTS _ge_search_dirs)
     if(NOT EXISTS "${_ge_pre_dir}/${_ge_pre_name}")

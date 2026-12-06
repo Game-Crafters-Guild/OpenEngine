@@ -3,13 +3,12 @@
 #include "VCSIntegration/IVCSIntegration.h"
 #include "VCSIntegration/VCSStatusPoller.h"
 #include "VCSIntegration/VCSFileStatus.h"
+#include "Types/Types.h"
 #include <filesystem>
 #include <string>
 #include <vector>
 #include <functional>
-#include <unordered_map>
 #include <mutex>
-#include <thread>
 #include <chrono>
 #include <atomic>
 
@@ -99,7 +98,7 @@ private:
     std::string m_Identity;
 
     mutable std::mutex m_StatusCacheMutex;
-    std::unordered_map<std::string, VCSFileStatus> m_StatusCache;
+    FastHashMap<std::string, VCSFileStatus> m_StatusCache;
     std::string m_BranchLabel; // guarded by m_StatusCacheMutex
     std::chrono::steady_clock::time_point m_LastStatusUpdate;
 

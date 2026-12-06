@@ -41,6 +41,9 @@ public:
     /// API cannot be reached. No field and no log line holds the key's value.
     SetupStatus CheckSetup(const CancelToken& cancel, SetupSurface surface, const SetupStepSink& onStep) const override;
     std::vector<SetupStep> SetupPlan() const override;
+    /// The API key step when it fails: no key saved and none in the environment. Sends nothing.
+    std::optional<SetupStep> FindSetupProblemWithoutRunning(
+        std::span<const std::filesystem::path> pathFolders) const override;
 
     /// Reads the key once: refuses with the API key step's finding and fix when there is
     /// none; otherwise streams the turn from kEndpoint (ClaudeApiStream) with it.

@@ -413,7 +413,7 @@ class PhysicsArm
 {
 public:
     explicit PhysicsArm(const Scene& scene)
-        : m_World(MakeSettings())
+        : m_World(MakeSettings(), nullptr)
     {
         for (const GridMover& mover : scene.Movers)
         {

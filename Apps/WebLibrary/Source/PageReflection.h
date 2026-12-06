@@ -31,9 +31,6 @@ const PageComponent* FindPageComponent(std::uint64_t typeId);
 /// Every page component, sorted by name.
 std::vector<PageComponent> ListPageComponents();
 
-/// The FieldTypeId name (ECS/Reflection.h), as abi.ts's FieldKind spells it.
-std::string_view KindName(ECS::FieldTypeId type);
-
 /// The page components as abi.ts's ReflectionJson document.
 std::string BuildReflectionJson();
 

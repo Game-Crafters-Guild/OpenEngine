@@ -359,6 +359,41 @@ TEST(ShaderVariantKeyTest, ClipDistance_ReachesOnlyCustomVertexDesktopKeys)
     SetClipDistancesAvailable(previousAvailable);
 }
 
+// The device's fragment quad operations reach only the programs that shade with shadows (a pixel quad shares the
+// soft shadow search), never a program without shadows, a depth-only program or the compat arm.
+TEST(ShaderVariantKeyTest, FragmentQuadOperations_ReachOnlyShadowedDesktopKeys)
+{
+    const bool previousAvailable = AreFragmentQuadOperationsAvailable();
+    const bool previousCompat = IsCompatShaderProfile();
+    ShaderVariantKey shadowed{};
+    shadowed.vertexFlags = VertexAttributeFlags::StandardMesh;
+    shadowed.materialKeywords = MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows;
+    shadowed.lightingModel = LightingModel::kStandardPBR;
+    ShaderVariantKey unshadowed = shadowed;
+    unshadowed.materialKeywords = MaterialKeyword::ForwardPlus;
+    ShaderVariantKey depthOnly = shadowed;
+    depthOnly.materialKeywords = shadowed.materialKeywords | MaterialKeyword::DepthOnlyFragment;
+    const auto sharesSearch = [](const ShaderVariantKey& key)
+    {
+        const std::vector<std::string> defs = GenerateDefines(key, "StandardPBR");
+        return std::find(defs.begin(), defs.end(), "GE_FRAGMENT_QUAD_OPERATIONS") != defs.end();
+    };
+
+    SetCompatShaderProfile(false);
+    SetFragmentQuadOperationsAvailable(true);
+    EXPECT_TRUE(sharesSearch(shadowed));
+    EXPECT_FALSE(sharesSearch(unshadowed)) << "a program without shadows keeps its defines on every device";
+    EXPECT_FALSE(sharesSearch(depthOnly)) << "a depth-only program samples no shadow";
+    SetFragmentQuadOperationsAvailable(false);
+    EXPECT_FALSE(sharesSearch(shadowed));
+    SetFragmentQuadOperationsAvailable(true);
+    SetCompatShaderProfile(true);
+    EXPECT_FALSE(sharesSearch(shadowed));
+
+    SetCompatShaderProfile(previousCompat);
+    SetFragmentQuadOperationsAvailable(previousAvailable);
+}
+
 // ---- Forward+ tests ----
 
 TEST(ShaderVariantKeyTest, ForwardPlus_GeneratesDefine)
@@ -409,7 +444,7 @@ TEST(ShaderVariantKeyTest, DiffuseTransmission_GeneratesDefineAndReservesIt)
     key.materialKeywords = MaterialKeyword::DiffuseTransmission;
     EXPECT_TRUE(has(GenerateDefines(key, "StandardPBR"), "GE_DIFFUSE_TRANSMISSION_ENABLED"));
     // A user keyword cannot take the engine's name.
-    EXPECT_EQ(ReservedEngineDefines().count("GE_DIFFUSE_TRANSMISSION_ENABLED"), 1u);
+    EXPECT_TRUE(ReservedEngineDefines().Contains("GE_DIFFUSE_TRANSMISSION_ENABLED"));
 }
 
 TEST(ShaderVariantKeyTest, SurfaceInputsAtPixelCenter_GeneratesDefineAndReservesIt)
@@ -426,7 +461,7 @@ TEST(ShaderVariantKeyTest, SurfaceInputsAtPixelCenter_GeneratesDefineAndReserves
     key.materialKeywords = MaterialKeyword::SurfaceInputsAtPixelCenter;
     EXPECT_TRUE(has(GenerateDefines(key, "StandardPBR"), "GE_SURFACE_INPUTS_AT_PIXEL_CENTER"));
     // A user keyword cannot take the engine's name.
-    EXPECT_EQ(ReservedEngineDefines().count("GE_SURFACE_INPUTS_AT_PIXEL_CENTER"), 1u);
+    EXPECT_TRUE(ReservedEngineDefines().Contains("GE_SURFACE_INPUTS_AT_PIXEL_CENTER"));
 }
 
 TEST(ShaderVariantKeyTest, UV1Crossfade_GeneratesDefineAndReservesIt)
@@ -439,7 +474,160 @@ TEST(ShaderVariantKeyTest, UV1Crossfade_GeneratesDefineAndReservesIt)
     EXPECT_FALSE(has(GenerateDefines(key, "StandardPBR")));
     key.materialKeywords = MaterialKeyword::UV1Crossfade;
     EXPECT_TRUE(has(GenerateDefines(key, "StandardPBR")));
-    EXPECT_EQ(ReservedEngineDefines().count("GE_UV1_CROSSFADE"), 1u);
+    EXPECT_TRUE(ReservedEngineDefines().Contains("GE_UV1_CROSSFADE"));
+}
+
+// Sets the device-wide shader inputs for one scope and puts the former values back at its end.
+class DeviceShaderInputsScope
+{
+  public:
+    DeviceShaderInputsScope(bool compat, bool interpolationFunctions, bool clipDistances, bool fragmentQuadOperations)
+        : m_Compat(IsCompatShaderProfile()), m_InterpolationFunctions(AreInterpolationFunctionsAvailable()),
+          m_ClipDistances(AreClipDistancesAvailable()), m_FragmentQuadOperations(AreFragmentQuadOperationsAvailable())
+    {
+        SetCompatShaderProfile(compat);
+        SetInterpolationFunctionsAvailable(interpolationFunctions);
+        SetClipDistancesAvailable(clipDistances);
+        SetFragmentQuadOperationsAvailable(fragmentQuadOperations);
+    }
+    ~DeviceShaderInputsScope()
+    {
+        SetCompatShaderProfile(m_Compat);
+        SetInterpolationFunctionsAvailable(m_InterpolationFunctions);
+        SetClipDistancesAvailable(m_ClipDistances);
+        SetFragmentQuadOperationsAvailable(m_FragmentQuadOperations);
+    }
+    DeviceShaderInputsScope(const DeviceShaderInputsScope&) = delete;
+    DeviceShaderInputsScope& operator=(const DeviceShaderInputsScope&) = delete;
+
+  private:
+    bool m_Compat;
+    bool m_InterpolationFunctions;
+    bool m_ClipDistances;
+    bool m_FragmentQuadOperations;
+};
+
+// Every define GenerateDefines can emit: each keyword bit alone over every vertex attribute, and each lighting
+// model, on a desktop device with every optional capability and on the compatibility profile.
+static std::vector<std::string> CollectEveryGeneratedDefine()
+{
+    std::vector<std::string> names;
+    for (const bool compat : {false, true})
+    {
+        const DeviceShaderInputsScope device(compat, true, true, true);
+        for (int bit = 0; bit < 64; ++bit)
+        {
+            ShaderVariantKey key{};
+            key.vertexFlags = static_cast<VertexAttributeFlags>(~0u);
+            key.materialKeywords = static_cast<MaterialKeyword>(1ull << bit);
+            const std::vector<std::string> defines = GenerateDefines(key, "StandardPBR");
+            names.insert(names.end(), defines.begin(), defines.end());
+        }
+        for (const std::string_view model : LightingModel::kNames)
+        {
+            const std::vector<std::string> defines = GenerateDefines(ShaderVariantKey{}, std::string(model));
+            names.insert(names.end(), defines.begin(), defines.end());
+        }
+    }
+    return names;
+}
+
+TEST(ShaderVariantKeyTest, EveryGeneratedDefineIsReservedFromUserKeywords)
+{
+    for (const std::string& name : CollectEveryGeneratedDefine())
+        EXPECT_FALSE(SanitizeUserKeyword(name).has_value())
+            << name << " is a define GenerateDefines emits, but a user keyword can take the name";
+}
+
+// The program index keys an entry by DeviceDefines (ProgramIndexInputKey). A device define that GenerateDefines emits
+// another way is missing from that key, so a device without the input would be served the program that takes it.
+TEST(ShaderVariantKeyTest, GenerateDefinesTakesEveryDeviceDefineFromDeviceDefines)
+{
+    for (const bool compat : {false, true})
+    {
+        const DeviceShaderInputsScope device(compat, true, true, true);
+        for (int bit = 0; bit < 64; ++bit)
+        {
+            ShaderVariantKey key{};
+            key.vertexFlags = static_cast<VertexAttributeFlags>(~0u);
+            key.materialKeywords = static_cast<MaterialKeyword>(1ull << bit);
+            std::vector<std::string_view> emitted;
+            for (const std::string& define : GenerateDefines(key, "StandardPBR"))
+            {
+                const auto it = std::find(kDeviceDefines.begin(), kDeviceDefines.end(), define);
+                if (it != kDeviceDefines.end())
+                    emitted.push_back(*it);
+            }
+            EXPECT_EQ(emitted, DeviceDefines(key)) << "keyword bit " << bit << (compat ? ", compat profile" : "");
+        }
+    }
+}
+
+// The composed preamble is the define list in order, and the shader caches key on its text: a reordered table row
+// turns every cache over. Each key has every vertex flag and every keyword but the ones named. The shading and the
+// depth-only lists hold for every key without the surface-capture bit.
+TEST(ShaderVariantKeyTest, GenerateDefinesEmitsEveryRowInTableOrder)
+{
+    const DeviceShaderInputsScope device(false, true, true, true);
+    ShaderVariantKey key{};
+    key.vertexFlags = static_cast<VertexAttributeFlags>(~0u);
+    key.materialKeywords = static_cast<MaterialKeyword>(~0ull) &
+                           ~(MaterialKeyword::DepthOnlyFragment | MaterialKeyword::MotionVectors |
+                             MaterialKeyword::SurfaceCapture);
+    const MaterialKeyword shadingKeywords = key.materialKeywords;
+    const std::vector<std::string> shading = {
+        "HAS_POSITION", "HAS_NORMAL", "HAS_UV0", "HAS_TANGENT", "HAS_UV1", "HAS_UV2", "HAS_UV3", "HAS_UV4", "HAS_UV5",
+        "HAS_UV6", "HAS_UV7", "HAS_COLOR", "SKINNED", "SKINNED_8", "ALPHA_TEST", "GE_ALPHA_BLEND", "GE_INSTANCED",
+        "HAS_VERTEX_MODIFIER", "HAS_VERTEX_OUTPUT_MODIFIER", "HAS_NORMAL", "GE_PROCEDURAL_VERTEX_OUTPUT",
+        "FORWARD_PLUS", "HAS_SHADOWS", "GE_IBL_ENABLED", "GE_CLEARCOAT_ENABLED", "GE_SHEEN_ENABLED",
+        "GE_ANISOTROPY_ENABLED", "GE_SUBSURFACE_ENABLED", "GE_DIFFUSE_TRANSMISSION_ENABLED",
+        "GE_SURFACE_INPUTS_AT_PIXEL_CENTER", "GE_SURFACE_SHADES_ALONG_RAY", "GE_DIRECTIONAL_CASCADE",
+        "GE_TRANSMISSION_ENABLED", "GE_SCENECOLOR_GRAB", "GE_TRANSMISSION_THICK",
+        "GE_GLASS_SHADOW_COLOR", "GE_GTAO_ENABLED", "GE_RT_SHADOW_MASK_ENABLED", "GE_SCREEN_SPACE_SHADOWS_ENABLED",
+        "GE_SSSR_NORMAL_ROUGHNESS", "GE_IRIDESCENCE_ENABLED", "GE_FUZZ_ENABLED", "GE_COAT_NORMAL_ENABLED",
+        "GE_UV1_CROSSFADE", "CUSTOM_VERTEX_SHADER", "GE_LOD_CROSSFADE", "GE_DDGI_ENABLED", "GE_PARALLAX_ENABLED",
+        "GE_PARALLAX_STEPS_VIEW_ENABLED", "GE_PARALLAX_DEPTH_OFFSET", "GE_PARALLAX_DEPTH_FROM_PREPASS",
+        "GE_PARALLAX_PREPASS_DEPTH_MULTISAMPLE", "GE_PARALLAX_DEPTH_TOLERANCE", "GE_HEIGHT_FOG",
+        "GE_VOLUMETRIC_FOG_FORWARD", "GE_CLOUDS_IN_FRONT", "GE_SKY_LIGHT_SPHERE", "GE_SKY_LIGHT_FLAT_HEIGHT",
+        "GE_BLEND_PREMULTIPLIED", "GE_BLEND_ADDITIVE", "GE_BLEND_MULTIPLY", "GE_BLEND_UNFOGGED",
+        "LIGHTING_MODEL_STANDARD_PBR", "GE_CLIP_DISTANCE", "GE_FRAGMENT_QUAD_OPERATIONS"};
+    EXPECT_EQ(GenerateDefines(key, "StandardPBR"), shading);
+
+    // A depth-only key adds its own define and drops the shading-only rows.
+    key.materialKeywords = key.materialKeywords | MaterialKeyword::DepthOnlyFragment;
+    const std::vector<std::string> depthOnly = {
+        "HAS_POSITION", "HAS_NORMAL", "HAS_UV0", "HAS_TANGENT", "HAS_UV1", "HAS_UV2", "HAS_UV3", "HAS_UV4", "HAS_UV5",
+        "HAS_UV6", "HAS_UV7", "HAS_COLOR", "SKINNED", "SKINNED_8", "ALPHA_TEST", "GE_ALPHA_BLEND", "GE_INSTANCED",
+        "HAS_VERTEX_MODIFIER", "HAS_VERTEX_OUTPUT_MODIFIER", "HAS_NORMAL", "GE_PROCEDURAL_VERTEX_OUTPUT",
+        "FORWARD_PLUS", "HAS_SHADOWS", "GE_IBL_ENABLED", "GE_CLEARCOAT_ENABLED", "GE_SHEEN_ENABLED",
+        "GE_ANISOTROPY_ENABLED", "GE_SUBSURFACE_ENABLED", "GE_DIFFUSE_TRANSMISSION_ENABLED",
+        "GE_SURFACE_INPUTS_AT_PIXEL_CENTER", "GE_SURFACE_SHADES_ALONG_RAY", "GE_DIRECTIONAL_CASCADE",
+        "GE_DEPTH_ONLY_FRAGMENT", "GE_TRANSMISSION_ENABLED", "GE_SCENECOLOR_GRAB",
+        "GE_TRANSMISSION_THICK", "GE_GLASS_SHADOW_COLOR", "GE_GTAO_ENABLED", "GE_RT_SHADOW_MASK_ENABLED",
+        "GE_SCREEN_SPACE_SHADOWS_ENABLED", "GE_IRIDESCENCE_ENABLED", "GE_FUZZ_ENABLED", "GE_COAT_NORMAL_ENABLED",
+        "GE_UV1_CROSSFADE", "CUSTOM_VERTEX_SHADER", "GE_LOD_CROSSFADE", "GE_DDGI_ENABLED", "GE_PARALLAX_ENABLED",
+        "GE_PARALLAX_STEPS_VIEW_ENABLED", "GE_PARALLAX_DEPTH_OFFSET", "GE_PARALLAX_DEPTH_FROM_PREPASS",
+        "GE_PARALLAX_PREPASS_DEPTH_MULTISAMPLE", "GE_PARALLAX_DEPTH_TOLERANCE", "GE_BLEND_PREMULTIPLIED",
+        "GE_BLEND_ADDITIVE", "GE_BLEND_MULTIPLY", "GE_BLEND_UNFOGGED", "LIGHTING_MODEL_STANDARD_PBR",
+        "GE_CLIP_DISTANCE"};
+    EXPECT_EQ(GenerateDefines(key, "StandardPBR"), depthOnly);
+
+    // A surface-capture key adds its own define and drops the shading-only rows and the lighting inputs.
+    key.materialKeywords = shadingKeywords | MaterialKeyword::SurfaceCapture;
+    const std::vector<std::string> capture = {
+        "HAS_POSITION", "HAS_NORMAL", "HAS_UV0", "HAS_TANGENT", "HAS_UV1", "HAS_UV2", "HAS_UV3", "HAS_UV4", "HAS_UV5",
+        "HAS_UV6", "HAS_UV7", "HAS_COLOR", "SKINNED", "SKINNED_8", "ALPHA_TEST", "GE_ALPHA_BLEND", "GE_INSTANCED",
+        "HAS_VERTEX_MODIFIER", "HAS_VERTEX_OUTPUT_MODIFIER", "HAS_NORMAL", "GE_PROCEDURAL_VERTEX_OUTPUT",
+        "GE_CLEARCOAT_ENABLED", "GE_SHEEN_ENABLED", "GE_ANISOTROPY_ENABLED", "GE_SUBSURFACE_ENABLED",
+        "GE_DIFFUSE_TRANSMISSION_ENABLED", "GE_SURFACE_INPUTS_AT_PIXEL_CENTER", "GE_SURFACE_SHADES_ALONG_RAY", "GE_DIRECTIONAL_CASCADE",
+        "GE_TRANSMISSION_ENABLED",
+        "GE_SCENECOLOR_GRAB", "GE_TRANSMISSION_THICK", "GE_GLASS_SHADOW_COLOR", "GE_IRIDESCENCE_ENABLED",
+        "GE_FUZZ_ENABLED", "GE_COAT_NORMAL_ENABLED", "GE_UV1_CROSSFADE", "CUSTOM_VERTEX_SHADER", "GE_LOD_CROSSFADE",
+        "GE_SURFACE_CAPTURE", "GE_PARALLAX_ENABLED", "GE_PARALLAX_STEPS_VIEW_ENABLED", "GE_PARALLAX_DEPTH_OFFSET",
+        "GE_PARALLAX_DEPTH_FROM_PREPASS", "GE_PARALLAX_PREPASS_DEPTH_MULTISAMPLE", "GE_PARALLAX_DEPTH_TOLERANCE",
+        "GE_BLEND_PREMULTIPLIED", "GE_BLEND_ADDITIVE", "GE_BLEND_MULTIPLY", "GE_BLEND_UNFOGGED",
+        "LIGHTING_MODEL_STANDARD_PBR", "GE_CLIP_DISTANCE"};
+    EXPECT_EQ(GenerateDefines(key, "StandardPBR"), capture);
 }
 
 TEST(ShaderComposerTest, Compose_ForwardPlus_InjectsDefine)
@@ -652,3 +840,4 @@ TEST(UserKeywordHash, VariantKeyEqualityAndHashIncludeTheLane)
     EXPECT_TRUE(b == c);
     EXPECT_EQ(b.Hash(), c.Hash());
 }
+

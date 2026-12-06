@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Mathematics/Vector2.h"
 #include "Types/Types.h"
 
@@ -37,8 +38,8 @@ struct PavingCapUV
 // A road's strip mapping laid over a paved region it enters, so the lid continues the road's grid.
 struct PavingRoadUV
 {
-    // The road's entity id.
-    uint32 Entity = 0;
+    // The road.
+    ECS::EntityHandle Entity{};
     // In rising arc length: the centerline on the ground plane (x, z), the road's arc length at each
     // point in world meters, and the top's half-widths left and right of rising travel.
     std::vector<Mathematics::Vector2> Points;
@@ -75,10 +76,10 @@ std::vector<PavingRoadUV> RegionRoadUVs(const PavingPlan& plan, uint32 region,
 PavingRoadPoint LocateOnRoad(const PavingRoadUV& road, const Mathematics::Vector2& xz);
 
 // The cap UV of the strip of `recipe` where its top spans `topHalfLeft` and `topHalfRight` world meters,
-// swept under `worldMatrix`, `roadLoopMeters` long when closed (0 when open). None for a water fill.
+// swept under `placerFrame`, `roadLoopMeters` long when closed (0 when open). None for a water fill.
 // SplineExtrudeController.cpp defines it beside the sweep whose UV it repeats.
 std::optional<PavingCapUV> StripCapUV(const Components::SplineExtrude& recipe,
-                                      const Mathematics::Matrix4x4& worldMatrix, float32 topHalfLeft,
+                                      const Mathematics::Matrix4x4& placerFrame, float32 topHalfLeft,
                                       float32 topHalfRight, float32 roadLoopMeters);
 
 } // namespace GameEngine::SplineRecipes

@@ -11,6 +11,7 @@
 #include "Core/Engine.h"
 #include "Engine/Build/BuildPipeline.h"
 #include "NativeScripting/BuildCacheRecord.h"
+#include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "NativeScripting/SdkManifest.h"
@@ -138,6 +139,9 @@ class MacPackageCodeExportTest : public testing::Test
         fs::copy_file(GE_MAC_BUNDLE_FIXTURE_DYLIB, Sdk / "lib/libEngine.dylib", fs::copy_options::overwrite_existing);
 
         // Opaque mandatory dependencies of every export.
+        // The export ships the project's assets, so the package code is the only thing the tests vary.
+        WriteFile(Project / "AssetDatabase.assetdb", "{\"format\":\"assetdb\",\"version\":2}\n"
+                                                     "{\"folder_rule\":\"\",\"ship\":\"always\"}\n");
         WriteFile(Assets / "Fonts/Roboto-Regular.ttf", "TTFDATA");
         WriteFile(Assets / kRuntimeHumanoidProfilePath, "{}");
 
@@ -155,14 +159,15 @@ class MacPackageCodeExportTest : public testing::Test
         for (const PackageCodeModule& module : CollectPackageCodeModules(resolution, /*editorContext=*/false))
         {
             ASSERT_EQ(module.AssemblyName, kRuntimeModule) << "only the runtime module ships";
-            WriteEditorBuild(module.CacheDir / "NativeScripts/build",
-                             module.CacheDir / "NativeScripts/active/libProbePack_1a2b3c4d.dylib",
+            const fs::path moduleCache = ns::NativeModuleCacheDir(module.CacheDir, ns::EngineBuildConfiguration());
+            WriteEditorBuild(moduleCache / "build", moduleCache / "active/libProbePack_1a2b3c4d.dylib",
                              EngineAbiDigest(Sdk, module.Defines));
             runtimeModuleFound = true;
         }
         ASSERT_TRUE(runtimeModuleFound);
-        WriteEditorBuild(Package / ".Cache/NativeScripts/build-editor",
-                         Package / ".Cache/NativeScripts/active-editor/libProbePack.Editor_5e6f7a8b.dylib",
+        const fs::path packageCache = ns::NativeModuleCacheDir(Package / ".Cache", ns::EngineBuildConfiguration());
+        WriteEditorBuild(packageCache / "build-editor",
+                         packageCache / "active-editor/libProbePack.Editor_5e6f7a8b.dylib",
                          EngineAbiDigest(Sdk, CollectAllPackageDefines(resolution)));
         WriteProjectScriptsBuild(GE_MAC_BUNDLE_FIXTURE_DYLIB);
 
@@ -184,8 +189,8 @@ class MacPackageCodeExportTest : public testing::Test
     // The editor's build of the project's native scripts, a copy of `image`.
     void WriteProjectScriptsBuild(const fs::path& image)
     {
-        WriteEditorBuild(Project / ".Cache/NativeScripts/build",
-                         Project / ".Cache/NativeScripts/active/libUserScripts_0c0d0e0f.dylib",
+        const fs::path projectCache = ns::NativeModuleCacheDir(Project / ".Cache", ns::EngineBuildConfiguration());
+        WriteEditorBuild(projectCache / "build", projectCache / "active/libUserScripts_0c0d0e0f.dylib",
                          EngineAbiDigest(Sdk, CollectAllPackageDefines(PackageResolver::Resolve(Project))), image);
     }
 

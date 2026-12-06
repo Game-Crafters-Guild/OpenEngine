@@ -6,7 +6,7 @@
 #include "Assets/TextureAsset.h"
 #include "Assets/TextureCook.h"
 #include "Assets/TextureCookActivity.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Core/Engine.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "EditorContextMenu/UIContextMenu.h"
@@ -14,7 +14,7 @@
 #include "InspectorRegistry.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
-#include "Inspectors/Texture/TextureCoveragePolicyNotice.h"
+#include "Inspectors/Texture/TextureCoveragePolicyRows.h"
 #include "Inspectors/Texture/TextureLoadingSuffix.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -76,7 +77,7 @@ ColorSpaceChoice ReadCurrentChoice(const std::filesystem::path& assetPath)
     auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
     std::string value;
     TextureColorSpace cs = TextureColorSpace::Unknown;
-    if (registry.TryGetMetaValue(assetPath, kTextureColorSpaceMetaKey, value) &&
+    if (registry.TryGetSessionOrStoredMetaValue(assetPath, kTextureColorSpaceMetaKey, value) &&
         ParseTextureColorSpaceMeta(value, cs))
     {
         return cs == TextureColorSpace::SRGB ? ColorSpaceChoice::SRGB : ColorSpaceChoice::Linear;
@@ -187,7 +188,7 @@ TextureCookUsage ReadCurrentUsage(const std::filesystem::path& assetPath)
     auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
     std::string value;
     TextureCookUsage u = TextureCookUsage::Auto;
-    if (registry.TryGetMetaValue(assetPath, kTextureUsageMetaKey, value))
+    if (registry.TryGetSessionOrStoredMetaValue(assetPath, kTextureUsageMetaKey, value))
         ParseTextureCookUsageMeta(value, u);
     return u;
 }
@@ -452,6 +453,26 @@ void CommitTextureMeta(const MetaWriteContext& writes, const std::filesystem::pa
         [key, write](const std::filesystem::path& path, const std::string& v)
         { write(path, key, v); },
         writes.RequestRefresh));
+}
+
+void CommitCoverageCutoff(const MetaWriteContext& writes, const std::filesystem::path& assetPath, float value)
+{
+    if (!writes.Writable)
+        return;
+    std::string enabled;
+    EngineCore::GetInstance().GetAssetManager().GetRegistry().TryGetSessionOrStoredMetaValue(
+        assetPath, kTextureAlphaCoverageMetaKey, enabled);
+    Editor::CommitTextureCoverageCutoff(writes.Undo, enabled, value,
+        [&writes, &assetPath](const char* key, std::string meta) {
+            CommitTextureMeta(writes, assetPath, key, std::move(meta), &WriteTextureCookMeta);
+        });
+}
+
+// The Compression and Usage lists mark the choices the policy refuses only while a person chose
+// the policy: the default never refuses a texture, so it leaves the lists plain.
+bool MarksCoverageRefusals(const Editor::TextureCoveragePolicyState& state)
+{
+    return state.Enabled && !state.IsDefault;
 }
 
 bool IsSvgTexturePath(const std::filesystem::path& assetPath)
@@ -1156,8 +1177,8 @@ void BuildTextureInspector(const InspectorContext& ctx, TextureAsset* tex)
         auto readCoverageInputs = [assetPath, extension]() {
             auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
             Editor::TextureCoveragePolicyInputs inputs;
-            registry.TryGetMetaValue(assetPath, kTextureAlphaCoverageMetaKey, inputs.Enabled);
-            registry.TryGetMetaValue(assetPath, kTextureAlphaCutoffMetaKey, inputs.Cutoff);
+            registry.TryGetSessionOrStoredMetaValue(assetPath, kTextureAlphaCoverageMetaKey, inputs.Enabled);
+            registry.TryGetSessionOrStoredMetaValue(assetPath, kTextureAlphaCutoffMetaKey, inputs.Cutoff);
             inputs.Compression = ReadCurrentCompression(assetPath);
             inputs.Usage = ReadCurrentUsage(assetPath);
             inputs.SourceIsHighDynamicRange = extension == ".hdr";
@@ -1170,12 +1191,7 @@ void BuildTextureInspector(const InspectorContext& ctx, TextureAsset* tex)
                     CommitTextureMeta(writes, assetPath, kTextureAlphaCoverageMetaKey,
                                       on ? "1" : "0", &WriteTextureCookMeta);
                 },
-                [assetPath, writes](float value) {
-                    std::string canonical = TextureAlphaCutoffMetaValue(value);
-                    if (!canonical.empty())
-                        CommitTextureMeta(writes, assetPath, kTextureAlphaCutoffMetaKey,
-                                          std::move(canonical), &WriteTextureCookMeta);
-                }));
+                [assetPath, writes](float value) { CommitCoverageCutoff(writes, assetPath, value); }));
 
         // Re-label the OTHER list, never the one that just fired: SetEntries rebuilds the
         // dropdown's options, and doing that from inside its own value-changed callback would
@@ -1184,14 +1200,14 @@ void BuildTextureInspector(const InspectorContext& ctx, TextureAsset* tex)
                                     loadedState, currentCompression]() {
             const TextureCookCompression current =
                 loadedState ? currentCompression : ReadCurrentCompression(assetPath);
-            if (Editor::ReadTextureCoveragePolicy(readCoverageInputs()).Enabled)
+            if (MarksCoverageRefusals(Editor::ReadTextureCoveragePolicy(readCoverageInputs())))
                 compressionField->SetEntries(kCompressionChoicesWithAlphaCoverage, current);
             else
                 compressionField->SetEntries(kCompressionChoices, current);
         };
         auto markUsageList = [assetPath, usageField, readCoverageInputs, usageUnauthored]() {
             const TextureCookUsage current = ReadCurrentUsage(assetPath);
-            if (Editor::ReadTextureCoveragePolicy(readCoverageInputs()).Enabled)
+            if (MarksCoverageRefusals(Editor::ReadTextureCoveragePolicy(readCoverageInputs())))
                 usageField->SetEntries(kUsageChoicesWithAlphaCoverage, current);
             else if (usageUnauthored)
                 usageField->SetEntries(kUsageChoicesUnauthored, current);

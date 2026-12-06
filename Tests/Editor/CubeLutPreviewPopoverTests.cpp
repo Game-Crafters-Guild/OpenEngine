@@ -173,3 +173,23 @@ TEST(CubeLutPreviewPopover, TheBandsStretchTheirStripsOverTheirBoxes)
         EXPECT_FLOAT_EQ(band->GetLayoutHeight(), band->HasClass("cube-lut-band-ramp") ? 12.0f : 14.0f);
     }
 }
+
+// Each probe band's tooltip lists the probes and their stops as a sentence does, then names what the
+// band runs them through.
+TEST(CubeLutPreviewPopover, TheProbeBandsTooltipsListTheProbesAndTheirStops)
+{
+    auto root = std::make_unique<UIElement>();
+    CubeLutStripRequest request{};
+    request.Lut = GUID("33333333-3333-3333-3333-333333333333");
+    request.Owner = 5;
+    const std::shared_ptr<CubeLutPreview> preview =
+        CubeLutPreview::Build(root.get(), request, true, CubeLutPreviewSize::Inspector, nullptr);
+    ASSERT_NE(preview, nullptr);
+
+    std::vector<UIElement*> bands;
+    CollectByClass(root.get(), "cube-lut-band-probes", bands);
+    ASSERT_EQ(bands.size(), 2u);
+    EXPECT_EQ(bands[0]->GetTooltip(), "Ember, sky, skin and foliage at -2, 0 and +1 stops, through the look alone");
+    EXPECT_EQ(bands[1]->GetTooltip(),
+              "Ember, sky, skin and foliage at -2, 0 and +1 stops, through the look and this LUT");
+}

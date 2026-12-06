@@ -18,7 +18,7 @@ namespace
 
 bool Contains(std::span<const ECS::EntityHandle> entities, ECS::EntityHandle entity)
 {
-    return std::any_of(entities.begin(), entities.end(), [entity](const ECS::EntityHandle& e) { return e.id == entity.id; });
+    return std::any_of(entities.begin(), entities.end(), [entity](const ECS::EntityHandle& e) { return e == entity; });
 }
 
 std::vector<HierarchyEntityState> CaptureStates(ECS::World& world,
@@ -55,7 +55,7 @@ bool IsDescendantOf(ECS::World& world, ECS::EntityHandle node, ECS::EntityHandle
     ECS::EntityHandle cur = node;
     while (cur.IsValid() && world.IsValid(cur))
     {
-        if (cur.id == possibleAncestor.id)
+        if (cur == possibleAncestor)
             return true;
         cur = GetEffectiveParent(world, cur);
     }
@@ -84,6 +84,20 @@ HierarchyEntityState CaptureReparentState(ECS::World& world, ECS::EntityHandle e
     return s;
 }
 
+std::size_t InsertIndexBesideSibling(ECS::World& world, ECS::EntityHandle destParent, ECS::EntityHandle target,
+                                     bool afterTarget, std::span<const ECS::EntityHandle> moved)
+{
+    std::size_t staying = 0;
+    for (const ECS::EntityHandle sibling : ChildrenInHierarchyOrder(world, destParent))
+    {
+        if (sibling == target)
+            return afterTarget && !Contains(moved, target) ? staying + 1 : staying;
+        if (!Contains(moved, sibling))
+            ++staying;
+    }
+    return kInsertAtEnd;
+}
+
 HierarchyMoveStates MoveEntitiesKeepingWorldPose(ECS::World& world,
                                                  std::span<const ECS::EntityHandle> moved,
                                                  ECS::EntityHandle destParent,
@@ -96,8 +110,8 @@ HierarchyMoveStates MoveEntitiesKeepingWorldPose(ECS::World& world,
 
     // The renumbered siblings include every moved entity.
     std::vector<ECS::EntityHandle> affected = siblings;
-    std::sort(affected.begin(), affected.end(), [](const ECS::EntityHandle& a, const ECS::EntityHandle& b) { return a.id < b.id; });
-    affected.erase(std::unique(affected.begin(), affected.end(), [](const ECS::EntityHandle& a, const ECS::EntityHandle& b) { return a.id == b.id; }),
+    std::sort(affected.begin(), affected.end());
+    affected.erase(std::unique(affected.begin(), affected.end()),
                    affected.end());
 
     HierarchyMoveStates states;

@@ -3,12 +3,15 @@
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/ScrollView.h"
+#include "UI/Interaction/TextRunSelection.h"
 #include "../Parsers/Markdown/MarkdownParser.h"
+#include "../Parsers/Markdown/MarkdownSyntax.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 #include "UI/UIPlatform.h"
 
 #include "Platform/Shell.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -33,9 +36,6 @@ namespace
 
 // UIEvent::Button for the left mouse button.
 constexpr int kLeftButton = 0;
-
-// U+00A0: gives a bullet marker a line box and a baseline to sit on, without drawing anything.
-constexpr const char* kNoBreakSpace = "\xC2\xA0";
 
 constexpr const char* kCopyLabel = "Copy";
 constexpr const char* kCopiedLabel = "Copied";
@@ -201,13 +201,14 @@ private:
 
     static bool IsBreakAfter(char c)
     {
-        constexpr std::string_view kSeparators = "/\\_-.?&=#:,;";
+        // Periods stay attached so file extensions (.navsurface) and version tokens (v2.1) stay whole.
+        constexpr std::string_view kSeparators = "/\\_-?&=#:,;";
         return kSeparators.find(c) != std::string_view::npos;
     }
 
-    // Cuts a word after each separator (never after its last letter), keeping each piece's
-    // look; the spaces after the word stay with its last part. Separators are ASCII, so a cut
-    // never splits a UTF-8 sequence.
+    // Cuts a word after each separator (never after its last letter, and never at a thousands comma
+    // between two digits), keeping each piece's look; the spaces after the word stay with its last
+    // part. Separators are ASCII, so a cut never splits a UTF-8 sequence.
     static std::vector<std::vector<WordPiece>> SplitAtBreakPoints(const std::vector<WordPiece>& word)
     {
         const size_t total = Letters(word);
@@ -220,7 +221,9 @@ private:
             for (size_t at = 0; at < letters; ++at)
             {
                 ++seen;
-                if (!IsBreakAfter(piece.Text[at]) || seen == total)
+                const bool thousandsComma = piece.Text[at] == ',' && at > 0 && at + 1 < letters &&
+                                            IsAsciiDigit(piece.Text[at - 1]) && IsAsciiDigit(piece.Text[at + 1]);
+                if (!IsBreakAfter(piece.Text[at]) || thousandsComma || seen == total)
                     continue;
                 parts.back().push_back({piece.Text.substr(from, at + 1 - from), piece.Span, false});
                 parts.emplace_back();
@@ -266,7 +269,7 @@ private:
         if (span.Strong)
             label->AddClass("markdown-strong");
         if (span.Emphasis)
-            label->AddClass("markdown-emphasis");
+            label->AddClass(MarkdownText::kEmphasisClass);
         if (span.Code)
             label->AddClass("markdown-code");
         // The parser gives only a web address a URL (UIParsing::IsWebAddress).
@@ -329,6 +332,7 @@ std::unique_ptr<Label> MakeListMarker(const MarkdownBlock& block)
         marker->SetText(std::to_string(block.Number) + ".");
         return marker;
     }
+    // A no-break space gives the bullet a line box and a baseline to sit on, without drawing anything.
     marker->SetText(kNoBreakSpace);
     marker->AddChild(MakeElement(block.ListDepth > 0 ? "markdown-bullet-nested" : "markdown-bullet"));
     return marker;
@@ -446,14 +450,89 @@ const char* SpacingClass(const MarkdownBlock* previous, const MarkdownBlock& blo
     return nullptr;
 }
 
+// The text that joins a block to the block before it in copied text: items of one list, and an
+// item and the items nested under it, are lines; any other two blocks are paragraphs.
+std::string_view BlockSeparator(const MarkdownBlock* previous, const MarkdownBlock& block)
+{
+    if (!previous)
+        return {};
+    if (previous->Kind == MarkdownBlockKind::ListItem && block.Kind == MarkdownBlockKind::ListItem &&
+        (previous->Ordered == block.Ordered || previous->ListDepth != block.ListDepth))
+        return "\n";
+    return "\n\n";
+}
+
+// Whether `label` shows text a reader copies: a word, a line of code or a list item's number. A
+// bullet (a drawn dot on a no-break space) and a code block's language name are not text.
+bool IsCopiedText(const Label& label)
+{
+    if (label.HasClass("markdown-word") || label.HasClass("markdown-code-text"))
+        return true;
+    return label.HasClass("markdown-list-marker") && label.GetText() != kNoBreakSpace;
+}
+
+// Collects a block's labels into a selection run in reading order, with the text that joins each
+// to the one before: a line break where the text breaks its line, a tab between table cells and a
+// line between table rows, a space after a list item's number.
+class SelectionRunCollector
+{
+public:
+    explicit SelectionRunCollector(std::vector<UI::TextRunSelection::Run>& runs) : m_Runs(runs) {}
+
+    void AddBlock(UIElement& block, std::string_view separator)
+    {
+        m_Pending = separator;
+        Add(block, false);
+    }
+
+private:
+    void Add(UIElement& element, bool laterSibling)
+    {
+        if (element.HasClass("markdown-break"))
+        {
+            m_Pending = "\n";
+            return;
+        }
+        if (laterSibling && element.HasClass("markdown-table-cell"))
+            m_Pending = "\t";
+        if (laterSibling && (element.HasClass("markdown-table-row") || element.HasClass("markdown-table-header")))
+            m_Pending = "\n";
+        if (auto* label = dynamic_cast<Label*>(&element))
+        {
+            if (!IsCopiedText(*label))
+                return;
+            m_Runs.push_back({label, m_Pending});
+            m_Pending = label->HasClass("markdown-list-marker") ? " " : "";
+            return;
+        }
+        bool later = false;
+        for (const auto& child : element.GetChildren())
+        {
+            if (child)
+                Add(*child, later);
+            later = true;
+        }
+    }
+
+    std::vector<UI::TextRunSelection::Run>& m_Runs;
+    std::string_view m_Pending;
+};
+
 } // namespace
 
 MarkdownText::MarkdownText()
 {
     AddClass("markdown-text");
+    m_Selection = std::make_unique<UI::TextRunSelection>(*this);
 }
 
 MarkdownText::~MarkdownText() = default;
+
+void MarkdownText::OnPostLayout()
+{
+    UIElement::OnPostLayout();
+    m_Selection->OnHostLayout();
+}
 
 void MarkdownText::SetMarkdown(std::string_view markdown)
 {
@@ -479,6 +558,39 @@ void MarkdownText::SetMarkdown(std::string_view markdown)
         AddChild(std::move(element));
     }
     m_Blocks = std::move(document.Blocks);
+
+    std::vector<UI::TextRunSelection::Run> runs;
+    SelectionRunCollector collector(runs);
+    for (size_t index = 0; index < m_BlockElements.size(); ++index)
+        collector.AddBlock(*m_BlockElements[index],
+                           BlockSeparator(index > 0 ? &m_Blocks[index - 1] : nullptr, m_Blocks[index]));
+    m_Selection->SetRuns(runs);
+}
+
+std::string EscapeMarkdownInline(std::string_view text)
+{
+    std::string escaped;
+    escaped.reserve(text.size());
+    for (size_t index = 0; index < text.size(); ++index)
+    {
+        const char character = text[index];
+        if (character == '\r' || character == '\n')
+        {
+            if (character == '\r' && index + 1 < text.size() && text[index + 1] == '\n')
+                ++index;
+            escaped.push_back(' ');
+            continue;
+        }
+        // Share the parser's inline syntax starter table; ':' neutralizes bare http:// / https://
+        // autolinks started by 'h', and '|' keeps literal pipes from splitting table cells.
+        const bool startsSyntax = UIParsing::kStartsInlineSyntax[static_cast<unsigned char>(character)];
+        const bool needsEscape =
+            (startsSyntax && UIParsing::IsAsciiPunctuation(character)) || character == ':' || character == '|';
+        if (needsEscape)
+            escaped.push_back('\\');
+        escaped.push_back(character);
+    }
+    return escaped;
 }
 
 } // namespace GameEngine

@@ -475,8 +475,7 @@ class MarkupSceneSchema final : public ISceneComponentSchema
             return false;
         }
         Markup markup{};
-        if (const auto* existing = world.GetComponent<Markup>(entity))
-            markup = *existing;
+        CopyStoredComponent(markup, world.GetComponent<Markup>(entity));
 
         bool applied = false;
         if (!ApplyComponentField(markup, property, value, applied, outError))

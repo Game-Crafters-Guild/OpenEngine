@@ -132,26 +132,24 @@ public static unsafe partial class CoreBridge
 
 
 
-    // Appends to corebridge-debug.txt in the working and base directories.
-    // Opt-in with GE_VERBOSE=1: the file lands wherever the host runs (repo root,
-    // app bundle), so a default run must never write it.
+    // The trace file beside the executable, as the native host's trace is; never in the working directory.
+    // Empty when the process path is unknown.
+    private static string DebugTracePath()
+    {
+        string? executableDirectory = System.IO.Path.GetDirectoryName(Environment.ProcessPath);
+        return string.IsNullOrEmpty(executableDirectory) ? string.Empty : System.IO.Path.Combine(executableDirectory, "corebridge-debug.txt");
+    }
+
+    // Appends to the trace file. Opt-in with GE_VERBOSE=1, so a default run never writes it.
     private static void DebugWrite(string msg)
     {
         if (!s_verbose)
             return;
         try
         {
-            string stamp = DateTime.Now.ToString("HH:mm:ss.fff ") + msg + Environment.NewLine;
-            // Write to current directory
-            try {
-                var p = System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), "corebridge-debug.txt");
-                System.IO.File.AppendAllText(p, stamp);
-            } catch { }
-            // Also write to AppContext.BaseDirectory
-            try {
-                var p2 = System.IO.Path.Combine(AppContext.BaseDirectory ?? "", "corebridge-debug.txt");
-                System.IO.File.AppendAllText(p2, stamp);
-            } catch { }
+            string path = DebugTracePath();
+            if (path.Length > 0)
+                System.IO.File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss.fff ") + msg + Environment.NewLine);
         }
         catch { }
     }
@@ -601,6 +599,40 @@ public static unsafe partial class CoreBridge
         }
 
 
+    // The folders GameEngine.HotReload.dll is staged in, beside CoreBridge: CoreBridge's own folder and the
+    // runtime's base directory, without duplicates. The working directory is never one of them.
+    private static string[] StagedHotReloadFolders()
+    {
+        var folders = new System.Collections.Generic.List<string>(2);
+        foreach (string? folder in new[] { System.IO.Path.GetDirectoryName(typeof(CoreBridge).Assembly.Location), AppContext.BaseDirectory })
+        {
+            if (string.IsNullOrEmpty(folder))
+                continue;
+            string trimmed = System.IO.Path.TrimEndingDirectorySeparator(folder);
+            if (!folders.Contains(trimmed))
+                folders.Add(trimmed);
+        }
+        return folders.ToArray();
+    }
+
+    private static bool s_hrmMissingReported;
+
+    // Names the searched folders and the fix, once per process.
+    private static void ReportHotReloadAssemblyMissing()
+    {
+        if (s_hrmMissingReported)
+            return;
+        s_hrmMissingReported = true;
+        var searched = new System.Collections.Generic.List<string>(StagedHotReloadFolders());
+        if (!string.IsNullOrEmpty(s_hrmDirOverride))
+            searched.Insert(0, s_hrmDirOverride!);
+        try
+        {
+            Console.Error.WriteLine($"[CoreBridge] GameEngine.HotReload.dll is not in '{string.Join("', '", searched)}'. Build the Editor or Player target again; it stages the managed assemblies there. The working directory is not searched.");
+        }
+        catch { }
+    }
+
     private static bool EnsureHotReloadTypeLoaded()
     {
         // The host's fault injection: behave as if HotReloadManager were absent.
@@ -651,55 +683,29 @@ public static unsafe partial class CoreBridge
             catch { }
         }
 
-        // 3) Try to load from the CoreBridge assembly directory (via AssemblyDependencyResolver-backed ALC)
+        // 3) The staged folders: CoreBridge's own folder, then the runtime's base directory.
         if (s_hotReloadType == null)
         {
-            try
+            foreach (string folder in StagedHotReloadFolders())
             {
-                var asmPath = typeof(CoreBridge).Assembly.Location;
-                var dir = System.IO.Path.GetDirectoryName(asmPath)!;
-                var candidate = System.IO.Path.Combine(dir, "GameEngine.HotReload.dll");
-                DebugWrite($"Probe CoreBridge dir: '{candidate}', exists={System.IO.File.Exists(candidate)}");
-                if (TryLoadHrmAt(candidate)) goto HRM_READY;
-            }
-            catch { }
-        }
-
-        // 3) Try AppContext.BaseDirectory using resolver-backed ALC
-        if (s_hotReloadType == null)
-        {
-            try
-            {
-                var baseDir = AppContext.BaseDirectory ?? string.Empty;
-                if (!string.IsNullOrEmpty(baseDir))
+                try
                 {
-                    var candidate = System.IO.Path.Combine(baseDir, "GameEngine.HotReload.dll");
-                    if (s_verbose) { try { DebugWrite($"Probe BaseDirectory candidate='{candidate}' exists={System.IO.File.Exists(candidate)}"); } catch { } }
+                    var candidate = System.IO.Path.Combine(folder, "GameEngine.HotReload.dll");
+                    if (s_verbose) { try { DebugWrite($"Probe staged folder candidate='{candidate}' exists={System.IO.File.Exists(candidate)}"); } catch { } }
                     if (TryLoadHrmAt(candidate)) goto HRM_READY;
                 }
+                catch { }
             }
-            catch { }
         }
 
-        // 3b) Try current working directory (native tests copy HRM here)
+        // 4) Failure. Only the native host's folder, the environment hints and the staged folders are
+        // searched: never the working directory and never a parent folder.
         if (s_hotReloadType == null)
         {
-            try
-            {
-                var cwd = System.IO.Directory.GetCurrentDirectory();
-                var candidate = System.IO.Path.Combine(cwd, "GameEngine.HotReload.dll");
-                if (s_verbose) { try { DebugWrite($"Probe CWD candidate='{candidate}' exists={System.IO.File.Exists(candidate)}"); } catch { } }
-                if (TryLoadHrmAt(candidate)) goto HRM_READY;
-            }
-            catch { }
+            try { DebugWrite("EnsureHotReloadTypeLoaded: failure"); } catch { }
+            ReportHotReloadAssemblyMissing();
+            return false;
         }
-
-        // 4) final failure — resolution is exe-dir-anchored only (override dir, env
-        // hints, CoreBridge assembly dir, AppContext.BaseDirectory, CWD). Walking up
-        // to an engine repo root is a shipped-editor bug: it works on a dev machine
-        // and breaks the moment the build is relocated (PathResolver is the native
-        // precedent; anything the runtime needs is STAGED next to the executable).
-        if (s_hotReloadType == null) { try { DebugWrite("EnsureHotReloadTypeLoaded: failure"); } catch { } return false; }
 
 HRM_READY:
         // If we have the type but capability bindings are missing, (re)bind from the existing type without reloading

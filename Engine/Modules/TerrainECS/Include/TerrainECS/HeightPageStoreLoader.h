@@ -1,6 +1,8 @@
 #pragma once
 
 #include "AssetCore/GUID.h"
+#include "JobSystem/TaskHandle.h"
+#include "Types/FlatMap.h"
 #include "Types/Types.h"
 
 #include <atomic>
@@ -9,9 +11,12 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <unordered_map>
 #include <vector>
+
+namespace JobSystem
+{
+class JobChannel;
+}
 
 namespace GameEngine::PageStreaming
 {
@@ -34,10 +39,10 @@ struct HeightPageStoreLocation
 };
 
 /// The open height store of each heightmap a paged terrain asks for. In the editor a missing store
-/// is cooked on a background thread (logged at its start and its end with the size and the time);
-/// until it is open, Store answers null and the terrain keeps its texture. In the Player the
-/// packaged container is opened once; a heightmap without one keeps its texture for the session.
-/// Main thread, except the cook threads, which hand their store over under a lock.
+/// is cooked by a job on the engine pool's blocking threads (logged at its start and its end with the
+/// size and the time); until it is open, Store answers null and the terrain keeps its texture. In the
+/// Player the packaged container is opened once; a heightmap without one pages its decoded samples for
+/// the session. Main thread, except the cook jobs, which hand their store over under a lock.
 class HeightPageStoreLoader
 {
 public:
@@ -58,7 +63,7 @@ public:
                                                                 std::string_view terrain);
 
     /// True when heightmap `asset`, asked for through Store, opens no store this session: a format the
-    /// loader does not cook (a PNG keeps its texture), no packaged container, or no location.
+    /// loader does not cook (a PNG), no packaged container, or no location. Its terrain then pages its decoded samples.
     bool NeverOpensStore(const GUID& asset) const;
 
     /// A cook in progress: the terrain that asked for it and the share of its source rows read
@@ -72,7 +77,7 @@ public:
     /// The cooks in progress into `out` (cleared first), by terrain name. Empty in the Player.
     void CookStatuses(std::vector<CookStatus>& out) const;
 
-    /// A store a cook thread opened, handed to the main thread.
+    /// A store a cook job opened, handed to the main thread.
     struct Cooked
     {
         GUID Asset;
@@ -85,26 +90,29 @@ private:
     {
         uint64 ContentVersion = 0;
         std::string Terrain; ///< the terrain that asked first, for CookStatuses
-        // What the cook thread reports: its rows, and that it has ended (whatever the outcome).
+        // The rows the cook job has read.
         std::shared_ptr<PageStreaming::HeightCookProgress> Progress;
-        std::shared_ptr<std::atomic<bool>> CookFinished;
         std::shared_ptr<const PageStreaming::PageStoreReader> Reader;
         std::shared_ptr<std::atomic<bool>> Cancel = std::make_shared<std::atomic<bool>>(false);
-        // A thread of its own, not a job: HeightStoreCache::Ensure blocks until the cook is done and
-        // fans its work onto the engine's job pool, so on a pool worker it would wait on its own pool.
-        std::thread Cook;
+        // The cook job; done when it ends, whatever the outcome, or when it was cancelled before it started.
+        JobSystem::TaskHandle Cook;
         bool Failed = false;
     };
 
     void StartCook(const GUID& asset, Entry& entry);
+    // Cancels the cook of `entry` and waits until it has ended. Main thread only.
+    static void StopCook(Entry& entry);
     void OpenPackaged(const GUID& asset, Entry& entry) const;
     void StopCooks();
     void AdoptCooked();
 
     HeightPageStoreLocation m_Location;
-    std::unordered_map<GUID, Entry> m_Entries;
+    FlatMap<GUID, Entry> m_Entries;
+    // HeightStoreCache::Ensure blocks until its cook is done and waits on the jobs it fans onto the pool,
+    // so a cook runs on the pool's blocking threads, never on a compute worker. Made at the first cook.
+    std::unique_ptr<JobSystem::JobChannel> m_CookChannel;
 
-    // Handed over by the cook threads.
+    // Handed over by the cook jobs.
     std::shared_ptr<std::mutex> m_CookedMutex = std::make_shared<std::mutex>();
     std::shared_ptr<std::vector<Cooked>> m_Cooked = std::make_shared<std::vector<Cooked>>();
 };

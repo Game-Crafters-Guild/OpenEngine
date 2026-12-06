@@ -65,7 +65,7 @@ void RecipeBuildStates::BeginUpdate(const ECS::World& world)
 
 void RecipeBuildStates::Set(ECS::EntityHandle recipe, BuildState state, std::string_view reason)
 {
-    Entry& entry = m_Entries.GetOrInsert(recipe.id);
+    Entry& entry = m_Entries.GetOrInsert(recipe);
     entry.State = state;
     entry.Reason.assign(reason);
     entry.VisitStamp = m_VisitStamp;
@@ -78,14 +78,12 @@ void RecipeBuildStates::FailEveryRecipe(ECS::World& world, std::string_view reas
 
 void RecipeBuildStates::EndUpdate(ECS::World& world)
 {
-    m_Entries.EraseIf([this](uint32, const Entry& entry) { return entry.VisitStamp != m_VisitStamp; });
+    m_Entries.EraseIf([this](ECS::EntityHandle, const Entry& entry) { return entry.VisitStamp != m_VisitStamp; });
     m_Failures.clear();
-    for (const auto& [id, entry] : m_Entries)
+    for (const auto& [recipe, entry] : m_Entries)
     {
         if (entry.State != BuildState::Failed)
             continue;
-        ECS::EntityHandle recipe;
-        recipe.id = id;
         m_Failures.push_back({recipe, BuildState::Failed});
     }
     m_SettledAtLastUpdate = IsSceneSettled(world);
@@ -96,7 +94,7 @@ const RecipeBuildStates::Entry* RecipeBuildStates::Find(const ECS::World& world,
 {
     if (m_World != &world || m_WorldResetGeneration != world.GetLifecycleResetGeneration())
         return nullptr;
-    return m_Entries.Find(recipe.id);
+    return m_Entries.Find(recipe);
 }
 
 RecipeStatus RecipeBuildStates::StateOf(ECS::World& world, ECS::EntityHandle recipe) const

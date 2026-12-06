@@ -2,25 +2,28 @@
 
 namespace GameEngine
 {
+class ScrollView;
 class UIElement;
 }
 
 namespace GameEngine::UI::Layout
 {
 
-// The room a dropdown-style popup was given, on the side it opens.
-struct DropdownPopupRoom
+// Pre-layout vertical height estimates (layout pixels) for a Dropdown or MaskField popup.
+struct DropdownPopupEstimates
 {
-    // Window pixels between the header and the edge of the visible area on that side.
-    float Height = 0.0f;
-    // Window pixels per layout pixel of the header on the vertical axis: a CSS transform scales the popup
-    // with its header.
-    float WindowPerLayoutY = 1.0f;
+    // The whole popup with its vertical padding and border.
+    float TotalHeight = 0.0f;
+    // The popup rows outside the scrolling list (such as MaskField's action rows).
+    float FixedSiblingsHeight = 0.0f;
+    // Height of one row, also used as the minimum vertical list cap in a tight viewport.
+    float EstimatedRowHeight = 0.0f;
 };
 
-// Places a Dropdown or MaskField popup against its header: below it, or above it ("open-upward") when the room
-// below is short and the room above is larger; across, it hangs from the header inside the window. `estimatedHeight`
-// (layout pixels) stands for the popup's height before its first layout. Each change is applied only when it differs.
-DropdownPopupRoom PlaceDropdownPopup(UIElement& header, UIElement& popup, float estimatedHeight);
+// Places a Dropdown or MaskField popup against its header and caps `list` to the available room when rows overflow.
+// `estimates` (layout pixels) stand in for heights before first layout.
+// Each change is applied only when it differs; returns true when a popup or list size bound changed.
+bool PlaceDropdownPopup(UIElement& header, UIElement& popup, ScrollView& list,
+                        const DropdownPopupEstimates& estimates);
 
 } // namespace GameEngine::UI::Layout

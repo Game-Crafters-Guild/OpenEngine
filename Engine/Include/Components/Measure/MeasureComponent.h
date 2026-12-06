@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ECS/ECS.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <type_traits>
@@ -13,8 +14,9 @@ namespace GameEngine::Components
 // @ge-editor-only
 struct MeasureComponent
 {
-    float32 Start[3] = {0.0f, 0.0f, 0.0f};
-    float32 End[3] = {0.0f, 0.0f, 0.0f};
+    // The exact world positions of the two ends: the saved form of the measure.
+    Mathematics::WorldPosition Start{};
+    Mathematics::WorldPosition End{};
     ECS::EntityHandle StartEntity{};
     ECS::EntityHandle EndEntity{};
     float32 Color[4] = {1.0f, 0.78f, 0.22f, 1.0f};

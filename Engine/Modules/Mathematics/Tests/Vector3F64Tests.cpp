@@ -20,6 +20,14 @@ TEST(Vector3F64Tests, ConstructsInAConstantExpression)
     EXPECT_EQ(v.Z, 3.0);
 }
 
+TEST(Vector3F64Tests, IndexReadsTheComponentOfEachAxis)
+{
+    const Vector3F64 v(1.0, -2.0, 3.0);
+    EXPECT_EQ(v[0], 1.0);
+    EXPECT_EQ(v[1], -2.0);
+    EXPECT_EQ(v[2], 3.0);
+}
+
 TEST(Vector3F64Tests, LengthSquaredIsTheDotWithItself)
 {
     const Vector3F64 v(1.0, -2.0, 3.0);

@@ -177,8 +177,10 @@ layout(std430, set = 0, binding = 3) GE_COHERENT buffer TerrainGrassIndirectArgs
     // readback measure against the same number.
     uint Capacity;
     uint CellsPlaced;
-    uint _CounterPad1;
-    uint _CounterPad2;
+    // The wind's indirect dispatch command, which the plan kernel writes.
+    uint WindGroupCountX;
+    uint WindGroupCountY;
+    uint WindGroupCountZ;
 } Args;
 
 // The per-cell plan terrain_grass_plan.comp produced for this dispatch. Not `readonly` even though
@@ -228,13 +230,13 @@ vec2 grassRegionControls(TerrainParamsEntry tp, vec2 uv)
 // two mechanisms costs more than the load.
 layout(std140, set = 0, binding = 6) uniform GrassPlaceParamsBuffer
 {
-    vec4 FrustumPlanes[6]; // xyz = normal, w = d; inside when dot(n, p) + d >= 0
-    vec4 CameraPos;        // xyz = camera world position, w = range scale from the budget fit
-    ivec4 CellWindow;      // xy = camera cell, z = cells per side, w = terrain params count
-    vec4 Bounds;           // x = world min Y, y = world max Y, z = LOD1 start distance, w = max range
+    vec4 FrustumPlanes[6]; // xyz = normal, w = d, for p relative to the render origin; inside when dot(n, p) + d >= 0
+    vec4 CameraPos;        // xyz = eye relative to the render origin, w = range scale from the budget fit
+    ivec4 CellWindow;      // xy = eye's cell counted from the render origin's cell, z = cells per side, w = terrain count
+    vec4 Bounds;           // x, y = lowest and highest root relative to the origin, z = LOD1 start, w = max range
     // The three COLUMNS of the upper-left 3x3 of this view's view matrix, plus the projection's Y
-    // scale. Only the rotation is carried: positions are taken relative to the camera below, so the
-    // view translation never enters and no world-scale absolute coordinate is ever formed.
+    // scale. Only the rotation is carried: positions are taken relative to the eye below, so the
+    // view translation never enters.
     // ViewRotCol0.w carries this view's viewport height in pixels, after render scale: per-VIEW
     // data like the rest of this block, and consumed in the same expression as ViewRotCol2.w. 0
     // means the view has not published a world pass yet, which the reader below treats as "size
@@ -247,16 +249,31 @@ layout(std140, set = 0, binding = 6) uniform GrassPlaceParamsBuffer
     // fit; declared here because both kernels bind this same block.
     vec4 Summary;
     // This view's render origin (Cam.uRenderOriginSector): xyz = sector, w = sector size in metres.
-    // The root colour's projection UVs are anchored to it, as the ground's are.
+    // The planes, the eye, the window and the bounds are relative to it, and the root colour's projection UVs
+    // are anchored to it, as the ground's are.
     ivec4 RenderOriginSector;
     vec2 FloorThinning; // x = widest blade, y = far-thinning dial; read by the plan kernel
     float BladeReach;   // read by the classify kernel
     float MaxBladeHeight; // read by the classify kernel
+    uint CellsNearestFirst; // read by the plan kernel
 } Place;
 
 // Divide guard for the perspective term below, in view-space metres. Not the near plane: it exists
 // only so a blade at or behind the eye cannot divide by zero.
 const float kGrassMinProjectionDepth = 0.001;
+
+// This view's render origin in world metres (GE_RenderOriginWorld in the draw's stages).
+vec3 grassRenderOriginWorld()
+{
+    return GrassRenderOriginWorld(Place.RenderOriginSector);
+}
+
+// A world position relative to the eye. The position moves into the render origin's frame first, so the
+// subtraction of the eye is of two small values at any distance from the world origin.
+vec3 grassFromEye(vec3 posWS)
+{
+    return (posWS - grassRenderOriginWorld()) - Place.CameraPos.xyz;
+}
 
 // Screen pixels covered by a one-world-unit step along `dirWS` at `posWS`, to first order.
 //
@@ -264,10 +281,9 @@ const float kGrassMinProjectionDepth = 0.001;
 // horizontal term wants the viewport WIDTH and uP[0][0], and since uP[0][0] = uP[1][1] / aspect
 // while width = height * aspect, the aspect cancels.
 //
-// The position is taken RELATIVE TO THE CAMERA and rotated by the view rotation rather than
-// transformed by the full view matrix. The two agree exactly — the camera is the origin of view
-// space — but the relative form never builds a large absolute coordinate, so it holds at world
-// scale and needs no render-origin rebase.
+// The position is taken relative to the eye (grassFromEye) and rotated by the view rotation rather
+// than transformed by the full view matrix. The two agree, because the eye is the origin of view
+// space, and the relative form holds at any distance from the world origin.
 //
 // PERSPECTIVE ONLY: this divides by view z, which is clip.w only under a perspective projection.
 // An orthographic projection carries w = 1, so the same expression under-reads pixels-per-unit by a
@@ -277,7 +293,7 @@ const float kGrassMinProjectionDepth = 0.001;
 float grassProjectedPixelsPerUnit(vec3 posWS, vec3 dirWS)
 {
     mat3 viewRot = mat3(Place.ViewRotCol0.xyz, Place.ViewRotCol1.xyz, Place.ViewRotCol2.xyz);
-    vec3 posVS = viewRot * (posWS - Place.CameraPos.xyz);
+    vec3 posVS = viewRot * grassFromEye(posWS);
     vec3 dirVS = viewRot * dirWS;
     // Behind or at the eye the derivative below is meaningless; the clamp drives the result large,
     // which asks for no widening at all — the safe answer for a blade that is not on screen.
@@ -312,14 +328,6 @@ float grassMinWidthScale(vec3 rootWS, float bladeHeight, float bladeWidth, float
         return kGrassMaxWidthExpansion;
     return (kGrassMinPixelWidth / pixelsPerUnit) / bladeWidth;
 }
-
-#if !defined(GE_COMPAT_PROFILE)
-// This view's render origin in world metres (GE_RenderOriginWorld in the draw's stages).
-vec3 grassRenderOriginWorld()
-{
-    return vec3(Place.RenderOriginSector.xyz) * float(Place.RenderOriginSector.w);
-}
-#endif
 
 vec3 sampleTerrainNormalWS(TerrainParamsEntry tp, vec2 uv)
 {
@@ -372,7 +380,7 @@ float grassGroundPixelFootprint(TerrainParamsEntry tp, vec2 uv, vec3 posWS)
                      GrassSurface_PagedHeight01(uv + vec2(0.0f, step.y)) - h);
     vec4 faceSlopes = rise * tp.HeightScale / vec4(spacing.x, spacing.x, spacing.y, spacing.y);
     mat3 viewRot = mat3(Place.ViewRotCol0.xyz, Place.ViewRotCol1.xyz, Place.ViewRotCol2.xyz);
-    return GrassSurface_GroundPixelFootprintAcrossFaces(viewRot * (posWS - Place.CameraPos.xyz),
+    return GrassSurface_GroundPixelFootprintAcrossFaces(viewRot * grassFromEye(posWS),
                                                         Place.ViewRotCol0.xyz, Place.ViewRotCol1.xyz,
                                                         Place.ViewRotCol2.xyz, faceSlopes, Place.ViewRotCol2.w,
                                                         Place.ViewRotCol1.w);
@@ -483,8 +491,10 @@ uint emitCellSlots()
     int ix = int(cellIndex % uint(span));
     int iz = int(cellIndex / uint(span));
     int halfSpan = (span - 1) / 2;
-    int cellX = Place.CellWindow.x - halfSpan + ix;
-    int cellZ = Place.CellWindow.y - halfSpan + iz;
+    // The lattice and the terrains are in world cells; the window counts from the render origin's cell.
+    ivec2 originCell = GrassRenderOriginCell(Place.RenderOriginSector);
+    int cellX = originCell.x + Place.CellWindow.x - halfSpan + ix;
+    int cellZ = originCell.y + Place.CellWindow.y - halfSpan + iz;
 
     vec2 cellMin = vec2(float(cellX), float(cellZ)) * kGrassCellSize;
 

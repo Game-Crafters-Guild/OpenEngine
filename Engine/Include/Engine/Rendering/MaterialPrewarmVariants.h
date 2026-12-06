@@ -8,16 +8,19 @@
 #include "Types/Types.h"
 
 #include <algorithm>
+#include <span>
 
 namespace GameEngine::Engine::Renderer
 {
 // Shader-only warm-up keys, shared by demand registration and project preload.
 // Preserve the entire base key, especially authored keyword hashes.
 //
-// Colour: the pass keywords over the standard, tangent and skinned layouts, the
-// asset preview pass's keywords over the same layouts, the transmissive pass's
-// scene-colour-grab variants, and the LOD-crossfade tails of both passes (their
-// keywords plus LodCrossfade). Depth: whatever the depth recorder
+// Colour: the pass keywords over `layouts` (the mesh layouts to warm; by default
+// kPrewarmMeshLayouts: static or skinned, each with or without tangents), the
+// keywords of each pass drawn without a prepass (`passesWithoutPrepass`; by default
+// kPrewarmPassesWithoutPrepass, the asset preview alone) over the same layouts, the
+// transmissive pass's scene-color-grab variants, and the LOD-crossfade tails of
+// these passes (their keywords plus LodCrossfade). Depth: whatever the depth recorder
 // draws the material with (FilterDepthPassMaterial, ChooseDepthHeadPipeline,
 // ChooseDepthSegmentPipeline) in the camera prepass, the shadow passes and the
 // glass tint pass, on the layout the recorder draws each head with
@@ -47,8 +50,8 @@ namespace GameEngine::Engine::Renderer
 // pipelines draw it, after the camera prepass: it reads the prepass's relief depth,
 // multisampled and single-sampled (ParallaxDepthFromPrepass), or, in a view whose
 // forward contributors (CBT terrain, terrain grass) keep the depth writable, marches
-// and tests with a tolerance (ParallaxDepthTolerance). A pipeline without a prepass
-// compiles its variant on first draw.
+// and tests with a tolerance (ParallaxDepthTolerance). A pass without a prepass that
+// `passesWithoutPrepass` does not list compiles its variant on first draw.
 
 // The editor's asset preview pass (ModelThumbnailHandler, the material and model
 // previews and thumbnails) draws its world pass with Instanced alone: no
@@ -57,9 +60,20 @@ namespace GameEngine::Engine::Renderer
 // inline in that pass (previewKeywords); keep this in step with it.
 inline constexpr Rendering::MaterialKeyword kAssetPreviewPassKeywords = Rendering::MaterialKeyword::Instanced;
 
+// The pass keywords of the world passes warmed as drawn without a camera prepass: the asset preview's.
+inline constexpr Rendering::MaterialKeyword kPrewarmPassesWithoutPrepass[] = {kAssetPreviewPassKeywords};
+
+// The mesh layouts every material warms: static or skinned, each with or without tangents. A mesh drawn on
+// another layout compiles its program on first draw unless the export names that (material, layout) pair.
+inline constexpr Rendering::VertexAttributeFlags kPrewarmMeshLayouts[] = {
+    Rendering::VertexAttributeFlags::StandardMesh, Rendering::VertexAttributeFlags::StandardMeshWithTangent,
+    Rendering::VertexAttributeFlags::SkinnedMesh, Rendering::VertexAttributeFlags::SkinnedMeshWithTangent};
+
 inline Vector<Rendering::ShaderVariantKey> MaterialPrewarmVariantKeys(
     const Rendering::ShaderVariantKey& base, Rendering::MaterialKeyword worldPass,
-    bool customVertexShader, MaterialAlphaMode alphaMode, bool ignoresVertexColor = false)
+    bool customVertexShader, MaterialAlphaMode alphaMode, bool ignoresVertexColor = false,
+    std::span<const Rendering::VertexAttributeFlags> layouts = kPrewarmMeshLayouts,
+    std::span<const Rendering::MaterialKeyword> passesWithoutPrepass = kPrewarmPassesWithoutPrepass)
 {
     using Rendering::MaterialKeyword;
     using Rendering::VertexAttributeFlags;
@@ -74,45 +88,47 @@ inline Vector<Rendering::ShaderVariantKey> MaterialPrewarmVariantKeys(
             keys.push_back(key);
     };
     const bool transmission = Rendering::HasKeyword(base.materialKeywords, MaterialKeyword::Transmission);
-    // A parallax material's colour pass carries the relief's depth: read from the camera prepass the
-    // world pass runs, written in the asset preview, which runs no prepass.
-    const MaterialKeyword colorPass =
-        worldPass | WorldPassReliefDepthKeywords(base.materialKeywords, alphaMode,
-                                                 ReliefDepthSource::PrepassReadableMultisample);
-    const MaterialKeyword colorPassSingleSample =
-        worldPass |
-        WorldPassReliefDepthKeywords(base.materialKeywords, alphaMode, ReliefDepthSource::PrepassReadable);
-    const MaterialKeyword colorPassTolerant =
-        worldPass |
-        WorldPassReliefDepthKeywords(base.materialKeywords, alphaMode, ReliefDepthSource::PrepassUnreadable);
-    const MaterialKeyword previewPass =
-        kAssetPreviewPassKeywords |
+    const MaterialKeyword reliefWithoutPrepass =
         WorldPassReliefDepthKeywords(base.materialKeywords, alphaMode, ReliefDepthSource::NoPrepass);
     add(base.vertexFlags, MaterialKeyword::None);
-    constexpr VertexAttributeFlags standard =
-        VertexAttributeFlags::HasPosition | VertexAttributeFlags::HasNormal | VertexAttributeFlags::HasUV0;
-    constexpr VertexAttributeFlags layouts[] = {
-        standard, standard | VertexAttributeFlags::HasTangent, standard | VertexAttributeFlags::Skinned,
-        standard | VertexAttributeFlags::HasTangent | VertexAttributeFlags::Skinned};
-    for (const VertexAttributeFlags layout : layouts)
+    // A spherical planet's views draw with SkyLightSphere or without it (ImageBasedLightingFeature::
+    // DecideSkyLightPassKeyword), so a world pass with it warms both.
+    const bool sphereSkyLight = Rendering::HasKeyword(worldPass, MaterialKeyword::SkyLightSphere);
+    const MaterialKeyword worldPasses[] = {worldPass, worldPass & ~MaterialKeyword::SkyLightSphere};
+    for (const MaterialKeyword world : std::span(worldPasses, sphereSkyLight ? 2u : 1u))
     {
-        add(layout, colorPass);
-        add(layout, colorPassSingleSample);
-        add(layout, colorPassTolerant);
-        add(layout, previewPass);
-        if (transmission)
-            add(layout, colorPass | MaterialKeyword::SceneColorGrab);
-        if (customVertexShader)
-            continue;
-        add(layout, colorPass | MaterialKeyword::LodCrossfade);
-        add(layout, colorPassSingleSample | MaterialKeyword::LodCrossfade);
-        add(layout, colorPassTolerant | MaterialKeyword::LodCrossfade);
-        add(layout, previewPass | MaterialKeyword::LodCrossfade);
-        if (transmission)
-            add(layout, colorPass | MaterialKeyword::SceneColorGrab | MaterialKeyword::LodCrossfade);
+        for (const VertexAttributeFlags layout : layouts)
+        {
+            // A parallax material's colour pass carries the relief's depth: read from the camera prepass the
+            // world pass runs, written in the asset preview, which runs no prepass.
+            const MaterialKeyword colorPass =
+                world | WorldPassReliefDepthKeywords(base.materialKeywords, alphaMode,
+                                                     ReliefDepthSource::PrepassReadableMultisample);
+            const MaterialKeyword colorPassSingleSample =
+                world | WorldPassReliefDepthKeywords(base.materialKeywords, alphaMode, ReliefDepthSource::PrepassReadable);
+            const MaterialKeyword colorPassTolerant =
+                world |
+                WorldPassReliefDepthKeywords(base.materialKeywords, alphaMode, ReliefDepthSource::PrepassUnreadable);
+            add(layout, colorPass);
+            add(layout, colorPassSingleSample);
+            add(layout, colorPassTolerant);
+            for (const MaterialKeyword passWithoutPrepass : passesWithoutPrepass)
+                add(layout, passWithoutPrepass | reliefWithoutPrepass);
+            if (transmission)
+                add(layout, colorPass | MaterialKeyword::SceneColorGrab);
+            if (customVertexShader)
+                continue;
+            add(layout, colorPass | MaterialKeyword::LodCrossfade);
+            add(layout, colorPassSingleSample | MaterialKeyword::LodCrossfade);
+            add(layout, colorPassTolerant | MaterialKeyword::LodCrossfade);
+            for (const MaterialKeyword passWithoutPrepass : passesWithoutPrepass)
+                add(layout, passWithoutPrepass | reliefWithoutPrepass | MaterialKeyword::LodCrossfade);
+            if (transmission)
+                add(layout, colorPass | MaterialKeyword::SceneColorGrab | MaterialKeyword::LodCrossfade);
+        }
     }
 
-    const MaterialKeyword depthPassKeywords = worldPass & MaterialKeyword::Instanced;
+    const MaterialKeyword depthPassKeywords = kEntityDepthPassKeywords;
     const bool alphaTest = alphaMode == MaterialAlphaMode::Mask;
     const bool writesReliefDepth = WritesReliefDepth(base.materialKeywords);
     // The procedural clamp gives a fully-procedural material the extended modifier form.
@@ -123,7 +139,7 @@ inline Vector<Rendering::ShaderVariantKey> MaterialPrewarmVariantKeys(
                                              DepthPassType::TransmittanceCascade};
     // The colour layouts a depth head is drawn beside; the material's own layout too when its modifier may
     // read a stream the fixed layouts lack (a vertex-modified material draws its depth heads with it).
-    Vector<VertexAttributeFlags> depthColorLayouts(std::begin(layouts), std::end(layouts));
+    Vector<VertexAttributeFlags> depthColorLayouts(layouts.begin(), layouts.end());
     if (vertexModified && std::find(depthColorLayouts.begin(), depthColorLayouts.end(), base.vertexFlags) ==
                               depthColorLayouts.end())
         depthColorLayouts.push_back(base.vertexFlags);
@@ -131,33 +147,33 @@ inline Vector<Rendering::ShaderVariantKey> MaterialPrewarmVariantKeys(
     {
         if (FilterDepthPassMaterial(pass, alphaMode, transmission) != DepthPassMaterialFilter::Draws)
             continue;
-        const bool sharedDepthOffered = pass != DepthPassType::Prepass || PrepassSharedDepthEnabled();
-        const DepthSegmentPipelineChoice head =
-            ChooseDepthHeadPipeline(depthPassKeywords, pass, alphaTest, vertexModified, sharedDepthOffered,
-                                    writesReliefDepth);
         const bool coverageReadsVertexColor = DepthPassReadsVertexColor(pass, alphaMode);
         // The heads that keep the colour stream of a colour layout that has one: a vertex-modified
         // material's heads draw with the colour layout itself instead, and are not warmed on it.
         const bool warmsVertexColorHeads = coverageReadsVertexColor && !ignoresVertexColor && !vertexModified;
         const bool drawsTails = !customVertexShader && DepthPassDrawsCrossfadeTails(pass);
-        const MaterialKeyword tailKeywords =
-            drawsTails
-                ? ChooseDepthSegmentPipeline(head.Keywords, head.UseSharedDepth, head.ComposesFragment, true).Keywords
-                : MaterialKeyword::None;
-        const auto addHead = [&](VertexAttributeFlags colorLayout) {
-            const VertexAttributeFlags drawn = DepthHeadVertexFlags(
-                StrippedDepthVertexFlags(colorLayout), colorLayout, vertexModified, coverageReadsVertexColor,
-                head.Keywords);
-            if (!head.UseSharedDepth)
-                add(drawn, head.Keywords);
-            if (drawsTails)
-                add(drawn, tailKeywords);
-        };
         for (const VertexAttributeFlags colorLayout : depthColorLayouts)
         {
-            addHead(colorLayout);
-            if (warmsVertexColorHeads)
-                addHead(colorLayout | VertexAttributeFlags::HasColor);
+            const VertexAttributeFlags headColorLayouts[] = {colorLayout, colorLayout | VertexAttributeFlags::HasColor};
+            for (const VertexAttributeFlags headColorLayout :
+                 std::span(headColorLayouts, warmsVertexColorHeads ? 2u : 1u))
+            {
+                // The heads of the GPU-driven stream: the CPU draw stream offers no shared depth, and its heads
+                // are not warmed here.
+                const VertexAttributeFlags depthLayout = StrippedDepthVertexFlags(headColorLayout);
+                const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
+                    depthPassKeywords, pass, alphaTest, vertexModified,
+                    DepthPassOffersSharedDepth(pass, depthLayout, false), writesReliefDepth,
+                    Rendering::HasKeyword(base.materialKeywords, MaterialKeyword::SurfaceShadesAlongRay));
+                const VertexAttributeFlags drawn = DepthHeadVertexFlags(depthLayout, headColorLayout, vertexModified,
+                                                                        coverageReadsVertexColor, head.Keywords);
+                if (!head.UseSharedDepth)
+                    add(drawn, head.Keywords);
+                if (drawsTails)
+                    add(drawn,
+                        ChooseDepthSegmentPipeline(head.Keywords, head.UseSharedDepth, head.ComposesFragment, true)
+                            .Keywords);
+            }
         }
     }
     return keys;

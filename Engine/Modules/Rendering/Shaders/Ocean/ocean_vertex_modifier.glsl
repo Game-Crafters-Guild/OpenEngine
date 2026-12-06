@@ -3,10 +3,12 @@
 // HAS_VERTEX_OUTPUT_MODIFIER is defined.
 //
 // Declares its own packed clipmap-ring vertex input, follows/snaps the rings to
-// the camera, and displaces them from the FFT cascade stack.
+// the camera, and displaces them from the FFT cascade stack. Every XZ here is
+// relative to the origin of the view's sector; every Y is a world Y.
 
 #include "Ocean/ocean_common.glsl"
 #include "Ocean/ocean_ring_layout.glsl"
+#include "Ocean/ocean_vertex_sector.glsl"
 
 // xy = clipmap-local XZ position in base-tile units, z = LOD ring index,
 // w = cell-footprint multiplier (the pushed outer horizon skirt is larger).
@@ -17,11 +19,11 @@ const float GE_OCEAN_GEOMETRY_MIN_HORIZONTAL_WAVE_SIZE = 8.0;
 
 void ModifyVertex(inout VertexOutput v, InstanceData inst)
 {
-    vec3 camPos = Cam.uCameraPos.xyz;
+    vec3 camPos = vec3(uRingEyeX, uRingEyeY, uRingEyeZ);
 
-    OceanRingVertex ring = OceanPlaceRingVertex(aGridData, camPos, uSeaLevel,
+    OceanRingVertex ring = OceanPlaceRingVertex(aGridData, camPos, uRingSnapPhase, uSeaLevel,
                                                 uPatchExtent, uRingCellsPerTile);
-    vec2 worldXZ = ring.worldXZ;
+    vec2 pointXZ = ring.pointXZ;
     float vertexFootprint = ring.footprint;
 
     float minVerticalWaveSize = max(GE_OCEAN_GEOMETRY_MIN_VERTICAL_WAVE_SIZE,
@@ -36,14 +38,14 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
         // FFT path: sum the displacement cascades for the position only. The
         // fragment stage builds the FFT normal per pixel (ocean_surface.glsl,
         // macroN) and reads the vertex normal only on the Gerstner path.
-        vec3 d0 = OceanShapeDisplacementFilteredAniso(worldXZ, minHorizontalWaveSize, minVerticalWaveSize);
-        pos = vec3(worldXZ.x + d0.x, uSeaLevel + d0.y, worldXZ.y + d0.z);
+        vec3 d0 = OceanShapeDisplacementFilteredAniso(pointXZ, minHorizontalWaveSize, minVerticalWaveSize);
+        pos = vec3(pointXZ.x + d0.x, uSeaLevel + d0.y, pointXZ.y + d0.z);
         nrm = vec3(0.0, 1.0, 0.0);
     }
     else
     {
         float foam;
-        EvaluateGerstner(worldXZ, pos, nrm, foam);
+        EvaluateGerstner(pointXZ, pos, nrm, foam);
     }
 
     // Dynamic waves: add the ripple height and move XZ along its slope (central
@@ -51,16 +53,16 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // inactive. The fragment stage tilts its normal by the same slope on both paths.
     if (uDynamicWavesAvailable != 0u)
     {
-        float dynScale = OceanSampleWaveMask(worldXZ).x;
-        float dynH = clamp(OceanSampleDynWaveHeight(worldXZ) * uDynWavesAmplitude * dynScale,
+        float dynScale = OceanSampleWaveMask(pointXZ).x;
+        float dynH = clamp(OceanSampleDynWaveHeight(pointXZ) * uDynWavesAmplitude * dynScale,
                            -uDynWavesDisplacementClamp, uDynWavesDisplacementClamp);
         pos.y += dynH;
 
         float de = 0.5; // world-space slope step (meters)
-        float hL = OceanSampleDynWaveHeight(worldXZ - vec2(de, 0.0)) * uDynWavesAmplitude * dynScale;
-        float hR = OceanSampleDynWaveHeight(worldXZ + vec2(de, 0.0)) * uDynWavesAmplitude * dynScale;
-        float hD = OceanSampleDynWaveHeight(worldXZ - vec2(0.0, de)) * uDynWavesAmplitude * dynScale;
-        float hU = OceanSampleDynWaveHeight(worldXZ + vec2(0.0, de)) * uDynWavesAmplitude * dynScale;
+        float hL = OceanSampleDynWaveHeight(pointXZ - vec2(de, 0.0)) * uDynWavesAmplitude * dynScale;
+        float hR = OceanSampleDynWaveHeight(pointXZ + vec2(de, 0.0)) * uDynWavesAmplitude * dynScale;
+        float hD = OceanSampleDynWaveHeight(pointXZ - vec2(0.0, de)) * uDynWavesAmplitude * dynScale;
+        float hU = OceanSampleDynWaveHeight(pointXZ + vec2(0.0, de)) * uDynWavesAmplitude * dynScale;
         vec2 dynGradient = vec2(hR - hL, hU - hD) / (2.0 * de);
         pos.xz -= dynGradient * uDynWavesHorizontalDisplacement;
         vec3 dynN = normalize(vec3(hL - hR, 2.0 * de, hD - hU));
@@ -69,9 +71,8 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
         nrm = normalize(nrm + vec3(dynN.x, 0.0, dynN.z));
     }
 
-    // Vertex output modifiers produce WORLD-space position and normal directly.
-    v.position = pos;
+    OceanWriteVertexSectorPath(v, pos);
     v.normal   = nrm;
-    v.uv0      = worldXZ;                       // world XZ (meters) for detail UVs
+    v.uv0      = pointXZ;                       // XZ relative to the view's sector, for every pattern read
     v.custom0  = vec4(1.0);                     // reserved (flat-interpolated)
 }

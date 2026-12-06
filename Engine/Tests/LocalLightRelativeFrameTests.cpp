@@ -16,6 +16,7 @@
 #include "Mathematics/Vector3Int.h"
 #include "Mathematics/Vector4.h"
 #include "Mathematics/WorldPosition.h"
+#include "Rendering/Camera/CameraDerivation.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -197,8 +198,8 @@ const PipelineBufferBindingRG* FindViewBuffer(const PipelineFrameResources* reso
 struct ProbeRun
 {
     ViewParamsUBO ViewParams{};
-    // Per sample: [0] with the relative inputs, [1] with the absolute inputs.
-    std::vector<std::array<Mathematics::Vector4, 2>> Results;
+    // One result per sample, from the relative inputs.
+    std::vector<Mathematics::Vector4> Results;
 };
 
 // Dispatches the probe `shader` over `samples` with the view parameters and the light buffer the production
@@ -272,7 +273,7 @@ std::optional<ProbeRun> RunProbe(IDevice& device, const char* shader, const Came
                 indices[i] = i;
             const std::array<uint32_t, 4> clusterParams{kOneTile, kOneTile, 1u, kLightsPerCluster};
             const std::array<float, kLightUboFloats> noDirectionalLight{};
-            std::vector<Mathematics::Vector4> zeros(samples.size() * 2);
+            std::vector<Mathematics::Vector4> zeros(samples.size());
 
             DescriptorSetLayoutDesc layout{};
             for (uint32_t binding : {0u, 1u, 4u, 10u, 11u})
@@ -323,7 +324,7 @@ std::optional<ProbeRun> RunProbe(IDevice& device, const char* shader, const Came
             device.UnmapBuffer(viewParams->Buffer);
             const auto* mapped = static_cast<const Mathematics::Vector4*>(device.MapBuffer(resultBuffer));
             for (size_t i = 0; i < samples.size(); ++i)
-                run->Results.push_back({mapped[2 * i], mapped[2 * i + 1]});
+                run->Results.push_back(mapped[i]);
             device.UnmapBuffer(resultBuffer);
         }
         frame.Execute();
@@ -347,10 +348,10 @@ double LargestRelativeDifference(const ProbeRun& nearRun, const ProbeRun& farRun
 {
     float brightest = 0.0f;
     for (const auto& lit : nearRun.Results)
-        brightest = std::max(brightest, Luminance(lit[0]));
+        brightest = std::max(brightest, Luminance(lit));
     double largest = 0.0;
     for (size_t i = 0; i < nearRun.Results.size(); ++i)
-        largest = std::max(largest, static_cast<double>(std::abs(Luminance(farRun.Results[i][0]) - Luminance(nearRun.Results[i][0]))));
+        largest = std::max(largest, static_cast<double>(std::abs(Luminance(farRun.Results[i]) - Luminance(nearRun.Results[i]))));
     return brightest > 0.0f ? largest / brightest : 1.0;
 }
 
@@ -425,7 +426,7 @@ Vector3 SpotShadowCoordinates(const float viewProjection[16], const Vector3& pos
 Mathematics::Vector3F64 ExactShadowCoordinates(const SpotShadowFrameInfo& info, const WorldPosition& light,
                                                const WorldPosition& point)
 {
-    const Mathematics::Vector3F64 offset{point.X - light.X, point.Y - light.Y, point.Z - light.Z};
+    const Mathematics::Vector3F64 offset = point.ExactOffsetFrom(light);
     double view[4] = {0.0, 0.0, 0.0, 1.0};
     for (int row = 0; row < 3; ++row)
         view[row] = static_cast<double>(info.lightView[0][row]) * offset.X +
@@ -468,30 +469,11 @@ TEST(LocalLightRelativeFrame, LightsAtAFarSectorLightAWallAsNearTheOrigin)
 
     float brightest = 0.0f;
     for (const auto& lit : nearRun->Results)
-        brightest = std::max(brightest, Luminance(lit[0]));
+        brightest = std::max(brightest, Luminance(lit));
     ASSERT_GT(brightest, 0.0f) << "the lights reach the near wall";
     const double difference = LargestRelativeDifference(*nearRun, *farRun);
     RecordProperty("largestRelativeLuminanceDifference", std::to_string(difference));
     EXPECT_LT(difference, 1e-3) << "the far wall is lit differently from the near wall";
-}
-
-// In sector (0,0,0) a lit fragment computes the same bits from the relative inputs (vPosRel,
-// ge_cameraPosRel, ge_viewRel) as from the absolute ones (vPosWS, ge_cameraPosWS, ge_view), and the
-// light buffer holds each position rounded to fp32.
-TEST(LocalLightRelativeFrame, InSectorZeroTheRelativeAndAbsoluteInputsLightTheSameBits)
-{
-    IDevice* device = SharedHeadlessDevice();
-    if (!device)
-        GTEST_SKIP() << "No Vulkan device available";
-    const CameraData camera = CameraAt(kNearBase + kEye);
-    const auto run = RunProbe(*device, kLightingProbe, camera, camera, SceneLights(kNearBase, 0),
-                              ProbeSamples(WallPoints(kNearBase)));
-    ASSERT_TRUE(run.has_value());
-    ASSERT_EQ(run->ViewParams.ge_renderOrigin[0], 0.0f);
-    size_t differing = 0;
-    for (const auto& lit : run->Results)
-        differing += std::memcmp(&lit[0], &lit[1], sizeof(Mathematics::Vector4)) != 0 ? 1 : 0;
-    EXPECT_EQ(differing, 0u) << "samples whose relative and absolute lighting differ";
 }
 
 // A spot shadow receiver 141 km from the origin lands where the light's view and projection, in double on the
@@ -545,15 +527,12 @@ TEST(LocalLightRelativeFrame, AShadowPassInAnotherSectorReadsTheReceiverViewDept
     ASSERT_TRUE(run.has_value());
 
     double largest = 0.0;
-    double largestWorldPosition = 0.0;
     for (size_t i = 0; i < points.size(); ++i)
     {
         const double exact = Tests::ExactViewDepth(view, points[i]);
-        largest = std::max(largest, std::abs(run->Results[i][0][0] - exact));
-        largestWorldPosition = std::max(largestWorldPosition, std::abs(run->Results[i][1][0] - exact));
+        largest = std::max(largest, std::abs(run->Results[i][0] - exact));
     }
     RecordProperty("largestDepthDifference", std::to_string(largest));
-    RecordProperty("worldPositionLargestDepthDifference", std::to_string(largestWorldPosition));
     // A millimeter: the fp32 rounding of a position a sector from its origin is 0.12 mm.
     EXPECT_LT(largest, 1e-3) << "the shadow pass reads another view depth than the receiver view's";
 }
@@ -593,5 +572,135 @@ TEST(LocalLightRelativeFrame, TheShadowFrameInfosHoldTheLightPositionsAtFullPrec
         EXPECT_LT(spotError, 1e-4) << "spot light at x = " << base.X;
         EXPECT_LT(areaError, 1e-4) << "area light at x = " << base.X;
         EXPECT_LT(pointError, 1e-4) << "point light at x = " << base.X;
+    }
+}
+
+namespace
+{
+// A spot light 300 km out, 15 mm off the fp32 grid on x and z (31.25 mm there), and the same light near the origin.
+const WorldPosition kNearShadowBase{200.0, 0.0, 200.0};
+const WorldPosition kThreeHundredKmBase{300000.015, 0.0, 300000.015};
+
+// True when a caster point lies inside the slice's planes, composed against the slice's sector as the
+// cull kernel composes an instance center (ge_SectorRelativePoint).
+bool SliceKeepsPoint(const ViewCullingContext& slice, const WorldPosition& point)
+{
+    Mathematics::Vector3Int sector;
+    Vector3 local;
+    point.ToSector(sector, local);
+    uint32_t p0 = 0;
+    uint32_t p1 = 0;
+    PackSector(sector.x, sector.y, sector.z, p0, p1);
+    const Vector3 center = SectorLocalPointRelativeTo(local, p0, p1, slice.OriginSector);
+    for (const Mathematics::Vector4& plane : slice.FrustumPlanes)
+    {
+        if (plane.x * center.x + plane.y * center.y + plane.z * center.z + plane.w < 0.0f)
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+// A spot light's shadow slice 300 km out keeps a caster 5 mm inside its far plane and culls one 5 mm outside,
+// as near the origin. Near the origin the slice's matrices and planes are the world ones, bit for bit.
+TEST(LocalLightRelativeFrame, AFarSpotShadowSliceCullsAtItsFarPlaneAsNearTheOrigin)
+{
+    for (const WorldPosition& base : {kNearShadowBase, kThreeHundredKmBase})
+    {
+        const std::vector<ExtractedLight> lights = SceneLights(base, 1);
+        const SpotShadowFrameInfo info = BuildSpotShadowFrameInfo(lights);
+        ASSERT_TRUE(info.valid);
+        const ShadowSliceFrustum frustum{kSpotShadowCullingIndex, info.lightView, info.lightProj, info.lightVP,
+                                         info.position, info.direction, info.nearPlane, info.farPlane};
+        const ViewCullingContext slice = MakeShadowSliceCullingContext(ViewCullingContext{}, frustum);
+
+        const WorldPosition light = lights[1].positionWS;
+        const Vector3 axis = info.direction;
+        const auto alongAxis = [&light, &axis](double distance)
+        {
+            return WorldPosition{light.X + axis.x * distance, light.Y + axis.y * distance, light.Z + axis.z * distance};
+        };
+        EXPECT_TRUE(SliceKeepsPoint(slice, alongAxis(info.farPlane - 0.005))) << "light at x = " << light.X;
+        EXPECT_FALSE(SliceKeepsPoint(slice, alongAxis(info.farPlane + 0.005))) << "light at x = " << light.X;
+
+        if (base.X == kNearShadowBase.X)
+        {
+            EXPECT_EQ(slice.OriginSector.x, 0);
+            EXPECT_EQ(slice.OriginSector.y, 0);
+            EXPECT_EQ(slice.OriginSector.z, 0);
+            EXPECT_EQ(std::memcmp(slice.ViewMatrix.Data(), info.lightView.Data(), sizeof(float) * 16), 0);
+            EXPECT_EQ(std::memcmp(slice.ViewProjMatrix.Data(), info.lightVP.Data(), sizeof(float) * 16), 0);
+            Mathematics::Vector4 worldPlanes[6];
+            ExtractFrustumPlanes(info.lightVP, worldPlanes);
+            EXPECT_EQ(std::memcmp(slice.FrustumPlanes, worldPlanes, sizeof(worldPlanes)), 0);
+        }
+    }
+}
+
+// The point light face cull 300 km out places the camera within 1 mm of its exact eye. Near the origin the cull
+// inputs are the world inputs, bit for bit.
+TEST(LocalLightRelativeFrame, APointShadowCameraCullHoldsTheExactEye)
+{
+    const CameraRanges ranges{kNear, kRange};
+    for (const WorldPosition& base : {kNearShadowBase, kThreeHundredKmBase})
+    {
+        const WorldPosition eye = base + kEye;
+        const CameraData camera = CameraAt(eye);
+        const std::optional<PointShadowCameraCull> cull = MakePointShadowCullInputs(camera, ranges);
+        ASSERT_TRUE(cull.has_value());
+        const WorldPosition cullEye = WorldPosition::FromSector(cull->OriginSector, cull->CameraPosition);
+        const double error = std::max({std::abs(cullEye.X - eye.X), std::abs(cullEye.Y - eye.Y),
+                                       std::abs(cullEye.Z - eye.Z)});
+        RecordProperty(base.X == kNearShadowBase.X ? "nearEyeError" : "farEyeError", std::to_string(error));
+        EXPECT_LT(error, 1e-3) << "camera at x = " << eye.X;
+
+        if (base.X == kNearShadowBase.X)
+        {
+            const CameraDerivedData world = DeriveCameraData(camera, ranges);
+            Mathematics::Vector4 worldPlanes[6];
+            ExtractFrustumPlanes(world.ViewProjMatrix, worldPlanes);
+            EXPECT_EQ(cull->OriginSector.x, 0);
+            EXPECT_EQ(cull->CameraPosition.x, camera.cameraPos.x);
+            EXPECT_EQ(cull->CameraPosition.y, camera.cameraPos.y);
+            EXPECT_EQ(cull->CameraPosition.z, camera.cameraPos.z);
+            EXPECT_EQ(std::memcmp(cull->FrustumPlanes.data(), worldPlanes, sizeof(worldPlanes)), 0);
+        }
+    }
+}
+
+// A point light 300 km out, right of the camera's frustum with its range reaching into it, keeps the face mask and
+// the screen coverage of the same layout near the origin. Its +X face points away from the frustum and is culled.
+TEST(LocalLightRelativeFrame, AFarPointShadowCullsItsFacesAndMeasuresItsCoverageAsNearTheOrigin)
+{
+    const CameraRanges ranges{kNear, kRange};
+    // At 300 km this x rounds to fp32 in the other direction from the eye's x: an fp32 world position moves the coverage.
+    const Vector3 sideLight{3.51f, 1.7f, 2.0f};
+    constexpr float kSideLightRange = 2.5f;
+    constexpr uint8_t kPositiveXFace = 1u << 0;
+    uint8_t nearMask = 0;
+    float nearCoverage = 0.0f;
+    for (const WorldPosition& base : {kNearShadowBase, kThreeHundredKmBase})
+    {
+        const CameraData camera = CameraAt(base + kEye);
+        const std::optional<PointShadowCameraCull> cull = MakePointShadowCullInputs(camera, ranges);
+        ASSERT_TRUE(cull.has_value());
+        const WorldPosition light = base + sideLight;
+        PointShadowFrameInfo info{};
+        PopulatePointShadowGeometry(info, light, kSideLightRange, kPunctualShadowTierInherit, 0, &*cull);
+        const float coverage = PointShadowScreenCoverageRadiusPx(camera, light, kSideLightRange);
+        ASSERT_TRUE(info.valid) << "light at x = " << light.X;
+
+        if (base.X == kNearShadowBase.X)
+        {
+            nearMask = info.faceMask;
+            nearCoverage = coverage;
+            EXPECT_EQ(nearMask & kPositiveXFace, 0u);
+            EXPECT_NE(nearMask, 0u);
+            continue;
+        }
+        RecordProperty("farFaceMask", std::to_string(info.faceMask));
+        RecordProperty("farCoverageRelativeError", std::to_string(std::abs(coverage - nearCoverage) / nearCoverage));
+        EXPECT_EQ(info.faceMask, nearMask);
+        EXPECT_NEAR(coverage, nearCoverage, 1e-3f * nearCoverage);
     }
 }

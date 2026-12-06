@@ -1,6 +1,8 @@
+#include "PromptFiles/PromptFiles.h"
 #include "Providers/CancelToken.h"
 #include "Providers/ClaudeApiProvider.h"
 #include "Providers/ClaudeApiStream.h"
+#include "Providers/ClaudeUserContent.h"
 #include "FakeApiKeyStore.h"
 #include "RecordingTurnEvents.h"
 #include "ScopedEnvironmentVariable.h"
@@ -447,6 +449,28 @@ TEST(ClaudeApiProviderTests, KeyAcceptedFailsOnlyOn401AndWarnsWhenTheApiCannotSa
         << unreachable.Steps[1].Found;
 }
 
+// The fix of a key the API could not check names the action of the place it shows in.
+TEST(ClaudeApiProviderTests, TheKeyNotCheckedFixNamesTheCheckOfThePlaceItShowsIn)
+{
+    const ScopedEnvironmentVariable noKey("ANTHROPIC_API_KEY", nullptr);
+    FakeApiKeyStore keys;
+    keys.Data->Saved = "fixture-saved-key";
+    LoopbackServer busy([](LoopbackServer&, SocketHandle client) {
+        LoopbackServer::Send(client, "HTTP/1.1 529 Overloaded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+
+    const SetupStatus page = Provider(keys, busy.Url()).CheckSetup({}, SetupSurface::SettingsPage, {});
+    const SetupStatus notice = Provider(keys, busy.Url()).CheckSetup({}, SetupSurface::PanelNotice, {});
+    const SetupStatus reply = Provider(keys, busy.Url()).CheckSetup({}, SetupSurface::Panel, {});
+
+    ASSERT_EQ(page.Steps.size(), 2u);
+    ASSERT_EQ(notice.Steps.size(), 2u);
+    ASSERT_EQ(reply.Steps.size(), 2u);
+    EXPECT_EQ(page.Steps[1].Fix, "Check the network, then click Check again.");
+    EXPECT_EQ(notice.Steps[1].Fix, "Check the network, then click Check.");
+    EXPECT_EQ(reply.Steps[1].Fix, "Check the network, then send the prompt again.");
+}
+
 TEST(ClaudeApiProviderTests, TheStoreSavesRemovesAndRefusesAnEmptyKey)
 {
     const ScopedEnvironmentVariable noKey("ANTHROPIC_API_KEY", nullptr);
@@ -580,5 +604,113 @@ TEST(ClaudeApiProviderTests, TextBlocksOfOneReplyAreSeparatedByAParagraphBreak)
     const std::vector<std::string> expected = {"delta:Creating the lantern.", "delta:\n\nIt is lit.",
                                                "finished:Creating the lantern.\n\nIt is lit."};
     EXPECT_EQ(events.Log, expected);
+}
+
+namespace
+{
+// The content of the turn's new user message in the request body.
+nlohmann::json NewUserContent(const AgentTurnRequest& request)
+{
+    const nlohmann::json body = nlohmann::json::parse(ClaudeApiProvider::BuildRequestBody(request));
+    return body["messages"].back()["content"];
+}
+} // namespace
+
+// The image's bytes as base64 text: the base64 of "PNG!". A text block just before the image
+// names it, so that the model can tell which file it sees.
+TEST(ClaudeApiProviderTests, ATurnWithAnImageNamesItInATextBlockBeforeTheImageThenSendsTheText)
+{
+    // An image of the project goes as bytes too: the API cannot read the user's disk.
+    std::vector<PromptFile> images = {PromptImage("map.png", "Maps/map.png", "PNG!")};
+    images[0].InProject = true;
+    AgentTurnRequest request;
+    request.UserText = "What is on this map?";
+    request.Images = images;
+
+    const nlohmann::json content = NewUserContent(request);
+    ASSERT_TRUE(content.is_array());
+    ASSERT_EQ(content.size(), 3u);
+    EXPECT_EQ(content[0]["type"], "text");
+    EXPECT_EQ(content[0]["text"], "<image name=\"map.png\" path=\"Maps/map.png\" />");
+    EXPECT_EQ(content[1]["type"], "image");
+    EXPECT_EQ(content[1]["source"]["type"], "base64");
+    EXPECT_EQ(content[1]["source"]["media_type"], "image/png");
+    EXPECT_EQ(content[1]["source"]["data"], "UE5HIQ==");
+    EXPECT_EQ(content[2]["type"], "text");
+    EXPECT_EQ(content[2]["text"], "What is on this map?");
+    const ProviderCapabilities capabilities = Provider(FakeApiKeyStore{}).Capabilities();
+    EXPECT_TRUE(capabilities.SendsImages);
+    EXPECT_FALSE(capabilities.OpensProjectImages);
+}
+
+// Each image follows its own name, in the order of the prompt's files.
+TEST(ClaudeApiProviderTests, ATurnWithTwoImagesNamesEachJustBeforeItInOrder)
+{
+    const std::vector<PromptFile> images = {PromptImage("north.png", "Maps/north.png", "N"),
+                                            PromptImage("south.png", "south.png", "S")};
+    AgentTurnRequest request;
+    request.UserText = "Compare them.";
+    request.Images = images;
+
+    const nlohmann::json content = NewUserContent(request);
+    ASSERT_EQ(content.size(), 5u);
+    EXPECT_EQ(content[0]["text"], "<image name=\"north.png\" path=\"Maps/north.png\" />");
+    EXPECT_EQ(content[1]["source"]["data"], "Tg==");
+    EXPECT_EQ(content[2]["text"], "<image name=\"south.png\" path=\"south.png\" />");
+    EXPECT_EQ(content[3]["source"]["data"], "Uw==");
+    EXPECT_EQ(content[4]["text"], "Compare them.");
+}
+
+// A text file travels in its `<file>` block in the prompt's text; the image beside it is named
+// by its own tag, so the model has both names.
+TEST(ClaudeApiProviderTests, ATurnWithAnImageAndATextFileNamesBoth)
+{
+    PromptFile notes;
+    notes.Name = "notes.md";
+    notes.BlockPath = "Docs/notes.md";
+    notes.Kind = PromptFileKind::Text;
+    notes.Bytes = "north road";
+    const std::vector<PromptFile> textFiles = {notes};
+    const std::vector<PromptFile> images = {PromptImage("shot.png", "Shots/shot.png", "PNG!")};
+    AgentTurnRequest request;
+    request.UserText = "What is in both files?\n\n" + PromptFiles::Blocks(textFiles);
+    request.Images = images;
+
+    const nlohmann::json content = NewUserContent(request);
+    ASSERT_EQ(content.size(), 3u);
+    EXPECT_EQ(content[0]["text"], "<image name=\"shot.png\" path=\"Shots/shot.png\" />");
+    EXPECT_EQ(content[1]["type"], "image");
+    EXPECT_EQ(content[2]["text"], "What is in both files?\n\n<file name=\"notes.md\" path=\"Docs/notes.md\">\n"
+                                  "north road\n</file>");
+}
+
+// The Claude API's request limit, at its edge; the fix names what the connection can do instead.
+TEST(ClaudeApiProviderTests, ARequestOverTheApisRequestLimitIsRefusedWithTheFix)
+{
+    const ProviderCapabilities api = Provider(FakeApiKeyStore{}).Capabilities();
+    EXPECT_TRUE(ClaudeRequestRefusal(kMaxClaudeRequestBytes, api).empty());
+    EXPECT_EQ(ClaudeRequestRefusal(kMaxClaudeRequestBytes + 1, api),
+              "This prompt is 128 MB once encoded; the Claude API takes at most 128 MB in one request. Remove an "
+              "image, then send it again.");
+    const ProviderCapabilities session = {.SendsImages = true, .OpensProjectImages = true};
+    EXPECT_NE(ClaudeRequestRefusal(kMaxClaudeRequestBytes + 1, session)
+                  .find("or save the images in the project, where Claude (Subscription) opens them itself"),
+              std::string::npos);
+}
+
+// The base64 size of the images that go as bytes, known before the request is built, so a prompt
+// whose images alone pass the request limit is refused without building it.
+TEST(ClaudeApiProviderTests, TheEncodedSizeOfTheByteImagesIsKnownBeforeTheRequestIsBuilt)
+{
+    std::vector<PromptFile> images = {PromptImage("map.png", "Maps/map.png", "PNG!"),
+                                      PromptImage("dot.png", "dot.png", "N")};
+    images[0].InProject = true;
+    AgentTurnRequest request;
+    request.Images = images;
+
+    const ProviderCapabilities api = Provider(FakeApiKeyStore{}).Capabilities();
+    EXPECT_EQ(ClaudeEncodedImageBytes(request, api), 8u + 4u) << "each group of up to three bytes takes four";
+    const ProviderCapabilities session = {.SendsImages = true, .OpensProjectImages = true};
+    EXPECT_EQ(ClaudeEncodedImageBytes(request, session), 4u) << "the project image goes by its path";
 }
 } // namespace GameEngine

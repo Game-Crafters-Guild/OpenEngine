@@ -25,6 +25,11 @@ Mathematics::Vector2 GetMousePosition(InputSystem& input)
     return input.GetMousePosition();
 }
 
+Mathematics::Vector2 GetPlaySurfaceSize(InputSystem& input)
+{
+    return input.GetPlaySurfaceSize();
+}
+
 bool IsPointerInWindow(InputSystem& input)
 {
     return input.IsPointerInWindow();
@@ -68,6 +73,21 @@ void UnlockPointer(InputSystem& input)
 PointerLockState GetPointerLockState(InputSystem& input)
 {
     return input.GetPointerLockState();
+}
+
+bool IsGamepadConnected(InputSystem& input, std::int32_t gamepadIndex)
+{
+    return input.IsGamepadConnected(gamepadIndex);
+}
+
+float GetGamepadAxis(InputSystem& input, std::int32_t gamepadIndex, GamepadAxis axis)
+{
+    return input.GetGamepadAxis(gamepadIndex, axis);
+}
+
+bool IsGamepadButtonDown(InputSystem& input, std::int32_t gamepadIndex, GamepadButton button)
+{
+    return input.IsGamepadButtonDown(gamepadIndex, button);
 }
 
 GamepadRuntimeState GetGamepadRuntimeState(InputSystem& input)

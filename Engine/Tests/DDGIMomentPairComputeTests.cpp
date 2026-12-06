@@ -38,6 +38,7 @@ struct VolumeData
     Vec4 Params1{1, 1, 1, 1};  // enabled, intensity, reflections enabled, reflection intensity
     std::array<int32_t, 4> Params2{0, 0, 0, 0};  // no glossy atlas
     std::array<int32_t, 4> Params3{0, 6, 0, 0};  // depth moments at the shared tile resolution
+    std::array<int32_t, 4> GridMinCell{0, 0, 0, 0};
 };
 
 // Mirrors MomentCase in Tests/Shaders/ddgi_moment_pairs_test.comp.

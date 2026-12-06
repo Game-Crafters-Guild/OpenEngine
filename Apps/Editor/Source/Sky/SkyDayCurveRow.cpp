@@ -1,7 +1,9 @@
 #include "Sky/SkyDayCurveRow.h"
 
 #include "Components/Rendering/SkyEnvironment.h"
+#include "Core/Engine.h"
 #include "ECS/World.h"
+#include "ECSModules/Rendering/Systems/SkyEnvironmentSystem.h"
 #include "EditorContextMenu/UIContextMenu.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
@@ -198,6 +200,14 @@ float WrapSkyTimeOfDayHours(float rawHours)
     return std::fmod(clamped, kDayHours);
 }
 
+// The hour a day curve's playhead stands at: the hour the sky reads its keys at now, which is the
+// followed light's hour while the sky follows a light (SkyEnvironmentSystem::KeyHoursNow).
+static float PlayheadHours(ECS::World& world, const Components::SkyEnvironment& env)
+{
+    return WrapSkyTimeOfDayHours(
+        Engine::Renderer::SkyEnvironmentSystem::KeyHoursNow(world, env, EngineCore::GetInstance().GetRenderServices()));
+}
+
 CurveField* AddSkyDayCurveRow(
     UIElement* parent,
     const std::string& label,
@@ -326,14 +336,14 @@ CurveField* AddSkyDayCurveRow(
                                                       logarithmicFloor, 24.0f);
         return Components::EvaluateSkyDayCurve(env.*member, hours);
     };
-    auto setTimelineIndicator = [graphRaw, bezierRaw, evaluateAtTimeOfDay](const Components::SkyEnvironment& env) {
-        const float hours = WrapSkyTimeOfDayHours(env.TimeOfDayHours);
+    auto setTimelineIndicator = [graphRaw, bezierRaw, evaluateAtTimeOfDay](const Components::SkyEnvironment& env,
+                                                                          float hours) {
         const float value = evaluateAtTimeOfDay(env, hours);
         graphRaw->SetPlaybackIndicator(hours, value, true);
         if (bezierRaw)
             bezierRaw->SetPlaybackIndicator(hours, value, true);
     };
-    setTimelineIndicator(*sky);
+    setTimelineIndicator(*sky, PlayheadHours(*w, *sky));
 
     // Write a whole key set into the curve selected by `member`, clamping each value.
     auto applyKeys = [member, modeMember, clampValue](Components::SkyEnvironment& u, const std::vector<Math::CurveKey>& keys) {
@@ -382,14 +392,14 @@ CurveField* AddSkyDayCurveRow(
         if (!editPtr->has_value() && undo)
         {
             auto target = extrasShared->empty()
-                ? InspectorDrag::MakeComponentSnapshotTarget<Components::SkyEnvironment>(w, e, n, changeName)
-                : InspectorDrag::MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(w, e, *extrasShared, n, changeName);
+                ? InspectorDrag::MakeComponentSnapshotTarget<Components::SkyEnvironment>(w, e, n)
+                : InspectorDrag::MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(w, e, *extrasShared, n);
             editPtr->emplace(undo->BeginInteractiveEdit(changeName, std::move(target)));
         }
 
         Components::SkyEnvironment updated = *comp;
         apply(updated);
-        setTimelineIndicator(updated);
+        setTimelineIndicator(updated, PlayheadHours(*w, updated));
 
         if (editPtr->has_value() && editPtr->value())
         {
@@ -435,7 +445,7 @@ CurveField* AddSkyDayCurveRow(
 
         Components::SkyEnvironment updated = *comp;
         apply(updated);
-        setTimelineIndicator(updated);
+        setTimelineIndicator(updated, PlayheadHours(*w, updated));
 
         if (editPtr->has_value() && editPtr->value())
         {
@@ -563,15 +573,14 @@ CurveField* AddSkyDayCurveRow(
     *syncReadoutFn = syncReadout;
 
     auto syncTimelineReadout = [evaluateAtTimeOfDay, timeField, valueField, graphRaw, bezierModeActive](
-                                   const Components::SkyEnvironment& env) {
+                                   const Components::SkyEnvironment& env, float hours) {
         if (bezierModeActive && !*bezierModeActive && graphRaw->GetSelectedKey() >= 0)
             return;
         SetKeyFieldsEditable(timeField, valueField, false);
-        const float hours = WrapSkyTimeOfDayHours(env.TimeOfDayHours);
         timeField->SetValueWithoutNotify(hours);
         valueField->SetValueWithoutNotify(evaluateAtTimeOfDay(env, hours));
     };
-    syncTimelineReadout(*sky);
+    syncTimelineReadout(*sky, PlayheadHours(*w, *sky));
 
     // Drive the active timeline indicator and readout fields from the live time of day each
     // frame. While a curve is actively scrubbing time, the edited curve updates itself directly;
@@ -584,8 +593,9 @@ CurveField* AddSkyDayCurveRow(
             return;
         if (const auto* s = w->GetComponent<Components::SkyEnvironment>(e))
         {
-            setTimelineIndicator(*s);
-            syncTimelineReadout(*s);
+            const float hours = PlayheadHours(*w, *s);
+            setTimelineIndicator(*s, hours);
+            syncTimelineReadout(*s, hours);
         }
     };
     if (frameRefresh)
@@ -610,8 +620,9 @@ CurveField* AddSkyDayCurveRow(
         const float hours = WrapSkyTimeOfDayHours(rawHours);
         Components::SkyEnvironment updated = *comp;
         updated.TimeOfDayHours = hours;
-        setTimelineIndicator(updated);
-        syncTimelineReadout(updated);
+        const float playheadHours = PlayheadHours(*w, updated);
+        setTimelineIndicator(updated, playheadHours);
+        syncTimelineReadout(updated, playheadHours);
         Editor::PreviewComponentUpdate(w, e, n, updated);
 
         for (auto& ex : *extrasShared)

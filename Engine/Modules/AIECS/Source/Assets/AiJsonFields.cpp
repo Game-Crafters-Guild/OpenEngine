@@ -1,5 +1,7 @@
 #include "AiJsonFields.h"
 
+#include "AIECS/AiProgram.h"
+#include "AIECS/Components/AiCells/AiCellsLarge.h"
 #include "Types/FormatNumber.h"
 #include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
@@ -177,5 +179,57 @@ OrderedJson WriteConsideration(const AI::OptionSet::Consideration& consideration
     return written;
 }
 
+bool ReadEntityCellList(const Json& root, std::vector<uint16>& out, std::string& outError)
+{
+    const auto list = root.find("entityCells");
+    if (list == root.end())
+        return true;
+    if (!list->is_array())
+    {
+        outError = "entityCells: the value is not a list. Write it as [ 2, 4 ].";
+        return false;
+    }
+    for (const Json& cell : *list)
+    {
+        if (!cell.is_number_unsigned() || cell.get<uint64>() > std::numeric_limits<uint16>::max())
+        {
+            outError = "entityCells: item " + cell.dump() + " is not a whole number from 0 to 65535. Write the first "
+                       "cell of each entity, as [ 2, 4 ].";
+            return false;
+        }
+        out.push_back(static_cast<uint16>(cell.get<uint64>()));
+    }
+    return true;
+}
+
+std::string FindEntityCellConflict(std::span<const uint16> entityCells, uint16 cooldownCell, size_t optionCount)
+{
+    constexpr size_t kCellCount = Components::AiCellsLarge::kCount;
+    const bool hasCooldownCells = cooldownCell != AiProgram::kNoCell && optionCount > 0;
+    const size_t cooldownEnd = size_t{cooldownCell} + optionCount;
+    for (size_t index = 0; index < entityCells.size(); ++index)
+    {
+        const size_t cell = entityCells[index];
+        if (cell + 1 >= kCellCount)
+            return "entity cell " + std::to_string(cell) +
+                   " and the cell after it are not both in the cells of the largest cell class (AiCellsLarge), "
+                   "which holds " + std::to_string(kCellCount) + ". An entity takes two cells: use a whole number "
+                   "below " + std::to_string(kCellCount - 1) + ".";
+        for (size_t earlier = 0; earlier < index; ++earlier)
+        {
+            const size_t other = entityCells[earlier];
+            if (cell + 1 < other || other + 1 < cell)
+                continue;
+            return "entity cell " + std::to_string(cell) + " and entity cell " + std::to_string(other) +
+                   " share a cell. An entity takes two cells: put the first cells of two entities 2 or more apart.";
+        }
+        if (hasCooldownCells && cell + 1 >= cooldownCell && cell < cooldownEnd)
+            return "entity cell " + std::to_string(cell) + " and the cell after it share a cell with the cooldown "
+                   "cells " + std::to_string(cooldownCell) + " to " + std::to_string(cooldownEnd - 1) +
+                   " (one for each option). An entity takes two cells: move the entity's first cell or the first "
+                   "cooldown cell ('cooldownCell' in the file, AiProgram::CooldownCell in code).";
+    }
+    return {};
+}
 
 } // namespace GameEngine::AIECS

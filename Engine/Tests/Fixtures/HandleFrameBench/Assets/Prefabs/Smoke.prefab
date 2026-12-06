@@ -1,0 +1,10 @@
+[prefab version=1]
+
+[entity id="root"]
+Name.value = "Smoke"
+ParticleEmitter3D.enabled = true
+ParticleEmitter3D.Amount = 32
+ParticleEmitter3D.TicksPerSecond = 30
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)

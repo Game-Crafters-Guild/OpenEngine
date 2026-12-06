@@ -5,12 +5,16 @@
 // (l0 = R*dot(dir, E1)) — so the ring the gizmo draws is the true set of surface
 // directions the modifier stack weights, not an approximation.
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "Mathematics/Quaternion.h"
+#include "Mathematics/WorldPosition.h"
 #include "Terrain/TerrainModifier/TerrainModifierGizmoGeometry.h"
+#include "TerrainECS/Planet/PlanetModifierFrame.h"
 
 namespace Geo = GameEngine::Editor::SceneTools::ModifierGizmoGeometry;
 
@@ -19,10 +23,24 @@ namespace
 constexpr float kEps = 1e-4f;
 
 using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::WorldPosition;
+using GameEngine::TerrainECS::PlanetModifierFrame;
 
 float Dist(const Vector3& a, const Vector3& b)
 {
     return (a - b).Length();
+}
+
+// The sphere bake's frame of a modifier at `pos` on a planet centered at `center`.
+PlanetModifierFrame MakeFrame(const Vector3& center, const Vector3& pos)
+{
+    return PlanetModifierFrame(WorldPosition::FromVector3(pos),
+                               WorldPosition::FromVector3(center));
+}
+
+Vector3 Narrow(const GameEngine::Mathematics::Vector3F64& v)
+{
+    return static_cast<Vector3>(v);
 }
 } // namespace
 
@@ -70,6 +88,30 @@ TEST(TerrainModifierGizmoGeometry, PlanarRectFourCornersHonorYaw)
     }
 }
 
+// The rect outline at a yaw of 30 degrees has its corners where the entity's corners are: a
+// quaternion about +Y by the same yaw sends each local corner (±hx, ±hz) to one of them.
+TEST(TerrainModifierGizmoGeometry, PlanarRectCornersLieOnTheEntitysTurnedAxes)
+{
+    const float cx = 20.0f, cz = -10.0f, hx = 40.0f, hz = 6.0f;
+    const float yaw = 0.52359877559829887f; // 30 degrees
+    std::vector<Vector3> pts;
+    Geo::ComputePlanarRingPoints(pts, Geo::FootprintShape::Rect, cx, 0.0f, cz, 0.0f, hx, hz, yaw, 48u);
+    ASSERT_EQ(pts.size(), 4u);
+
+    const GameEngine::Mathematics::Quaternion turn =
+        GameEngine::Mathematics::Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), yaw);
+    for (const float sx : {-1.0f, 1.0f})
+        for (const float sz : {-1.0f, 1.0f})
+        {
+            const Vector3 corner = Vector3(cx, 0.0f, cz) + turn.Rotate(Vector3(sx * hx, 0.0f, sz * hz));
+            float nearest = 1e30f;
+            for (const Vector3& p : pts)
+                nearest = std::min(nearest, Dist(p, corner));
+            EXPECT_LT(nearest, 1e-3f) << "no outline corner at the entity's corner (" << corner.x << ", "
+                                      << corner.z << "): the outline turns against the entity";
+        }
+}
+
 TEST(TerrainModifierGizmoGeometry, ClosedLoopSegmentsWrapBackToStart)
 {
     std::vector<Vector3> pts = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 1.0f}};
@@ -97,28 +139,28 @@ TEST(TerrainModifierGizmoGeometry, SphereFrameIsOrthonormalAndRadial)
 {
     const Vector3 center = {0, 0, 0};
     const Vector3 pos = {100.0f, 250.0f, -70.0f};
-    const Geo::SphereFrame f = Geo::MakeSphereFrame(center, pos);
-    ASSERT_TRUE(f.Valid);
+    const PlanetModifierFrame frame = MakeFrame(center, pos);
+    ASSERT_TRUE(frame.Valid);
 
-    EXPECT_NEAR(f.N.Length(), 1.0f, kEps);
-    EXPECT_NEAR(f.E1.Length(), 1.0f, kEps);
-    EXPECT_NEAR(f.E2.Length(), 1.0f, kEps);
-    EXPECT_NEAR(Vector3::Dot(f.N, f.E1), 0.0f, kEps);
-    EXPECT_NEAR(Vector3::Dot(f.N, f.E2), 0.0f, kEps);
-    EXPECT_NEAR(Vector3::Dot(f.E1, f.E2), 0.0f, kEps);
+    EXPECT_NEAR(Narrow(frame.Direction).Length(), 1.0f, kEps);
+    EXPECT_NEAR(Narrow(frame.TangentX).Length(), 1.0f, kEps);
+    EXPECT_NEAR(Narrow(frame.TangentZ).Length(), 1.0f, kEps);
+    EXPECT_NEAR(Vector3::Dot(Narrow(frame.Direction), Narrow(frame.TangentX)), 0.0f, kEps);
+    EXPECT_NEAR(Vector3::Dot(Narrow(frame.Direction), Narrow(frame.TangentZ)), 0.0f, kEps);
+    EXPECT_NEAR(Vector3::Dot(Narrow(frame.TangentX), Narrow(frame.TangentZ)), 0.0f, kEps);
 
     // N is the unit radial direction from the centre.
     const float len = pos.Length();
-    EXPECT_NEAR(f.N.x, pos.x / len, kEps);
-    EXPECT_NEAR(f.N.y, pos.y / len, kEps);
-    EXPECT_NEAR(f.N.z, pos.z / len, kEps);
+    EXPECT_NEAR(Narrow(frame.Direction).x, pos.x / len, kEps);
+    EXPECT_NEAR(Narrow(frame.Direction).y, pos.y / len, kEps);
+    EXPECT_NEAR(Narrow(frame.Direction).z, pos.z / len, kEps);
 }
 
 TEST(TerrainModifierGizmoGeometry, SphereFrameDegenerateAtCentreIsInvalid)
 {
     const Vector3 center = {5, 6, 7};
-    const Geo::SphereFrame f = Geo::MakeSphereFrame(center, center);
-    EXPECT_FALSE(f.Valid);
+    const PlanetModifierFrame frame = MakeFrame(center, center);
+    EXPECT_FALSE(frame.Valid);
 }
 
 TEST(TerrainModifierGizmoGeometry, TangentOffsetInvertsBakeLocalCoords)
@@ -129,17 +171,17 @@ TEST(TerrainModifierGizmoGeometry, TangentOffsetInvertsBakeLocalCoords)
     const Vector3 center = {0, 0, 0};
     const Vector3 pos = {0.0f, 2000.0f, 0.0f};
     const float R = 2000.0f;
-    const Geo::SphereFrame f = Geo::MakeSphereFrame(center, pos);
-    ASSERT_TRUE(f.Valid);
+    const PlanetModifierFrame frame = MakeFrame(center, pos);
+    ASSERT_TRUE(frame.Valid);
 
     for (float l0 : {-300.0f, -50.0f, 0.0f, 80.0f, 500.0f})
     {
         for (float l1 : {-200.0f, 0.0f, 120.0f, 400.0f})
         {
-            const Vector3 dir = Geo::TangentOffsetToDirection(f, R, l0, l1);
+            const Vector3 dir = Geo::TangentOffsetToDirection(frame, R, l0, l1);
             EXPECT_NEAR(dir.Length(), 1.0f, 1e-4f);
-            EXPECT_NEAR(R * Vector3::Dot(dir, f.E1), l0, 0.2f);
-            EXPECT_NEAR(R * Vector3::Dot(dir, f.E2), l1, 0.2f);
+            EXPECT_NEAR(R * Vector3::Dot(dir, Narrow(frame.TangentX)), l0, 0.2f);
+            EXPECT_NEAR(R * Vector3::Dot(dir, Narrow(frame.TangentZ)), l1, 0.2f);
         }
     }
 }
@@ -149,11 +191,11 @@ TEST(TerrainModifierGizmoGeometry, SphereProjectionLandsOnBaseSphere)
     const Vector3 center = {0, 0, 0};
     const Vector3 pos = {0.0f, 3000.0f, 0.0f};
     const float R = 3000.0f;
-    const Geo::SphereFrame f = Geo::MakeSphereFrame(center, pos);
-    ASSERT_TRUE(f.Valid);
+    const PlanetModifierFrame frame = MakeFrame(center, pos);
+    ASSERT_TRUE(frame.Valid);
 
     std::vector<Vector3> ring;
-    Geo::ComputeSphereProjectedRingPoints(ring, center, f, R, Geo::FootprintShape::Disc, 200.0f,
+    Geo::ComputeSphereProjectedRingPoints(ring, center, frame, R, Geo::FootprintShape::Disc, 200.0f,
                                           0.0f, 0.0f, 0.0f, 48u,
                                           [](float, float, float) { return 0.0f; });
     ASSERT_EQ(ring.size(), 48u);
@@ -167,10 +209,10 @@ TEST(TerrainModifierGizmoGeometry, SphereProjectionHeightLiftsRadius)
     const Vector3 pos = {1000.0f, 0.0f, 0.0f};
     const float R = 1000.0f;
     const float lift = 37.5f;
-    const Geo::SphereFrame f = Geo::MakeSphereFrame(center, pos);
+    const PlanetModifierFrame frame = MakeFrame(center, pos);
 
     std::vector<Vector3> ring;
-    Geo::ComputeSphereProjectedRingPoints(ring, center, f, R, Geo::FootprintShape::Disc, 90.0f,
+    Geo::ComputeSphereProjectedRingPoints(ring, center, frame, R, Geo::FootprintShape::Disc, 90.0f,
                                           0.0f, 0.0f, 0.0f, 24u,
                                           [lift](float, float, float) { return lift; });
     ASSERT_EQ(ring.size(), 24u);
@@ -184,10 +226,10 @@ TEST(TerrainModifierGizmoGeometry, SphereDiscAngularRadiusMatchesFootprint)
     const Vector3 pos = {0.0f, 5000.0f, 0.0f};
     const float R = 5000.0f;
     const float r = 400.0f;
-    const Geo::SphereFrame f = Geo::MakeSphereFrame(center, pos);
+    const PlanetModifierFrame frame = MakeFrame(center, pos);
 
     std::vector<Vector3> ring;
-    Geo::ComputeSphereProjectedRingPoints(ring, center, f, R, Geo::FootprintShape::Disc, r, 0.0f,
+    Geo::ComputeSphereProjectedRingPoints(ring, center, frame, R, Geo::FootprintShape::Disc, r, 0.0f,
                                           0.0f, 0.0f, 48u,
                                           [](float, float, float) { return 0.0f; });
     ASSERT_EQ(ring.size(), 48u);
@@ -196,7 +238,7 @@ TEST(TerrainModifierGizmoGeometry, SphereDiscAngularRadiusMatchesFootprint)
     for (const auto& p : ring)
     {
         const Vector3 dir = p / R;
-        const float ang = std::acos(std::clamp(Vector3::Dot(dir, f.N), -1.0f, 1.0f));
+        const float ang = std::acos(std::clamp(Vector3::Dot(dir, Narrow(frame.Direction)), -1.0f, 1.0f));
         EXPECT_NEAR(ang, expected, 1e-3f);
     }
 }
@@ -208,10 +250,10 @@ TEST(TerrainModifierGizmoGeometry, SphereOverWideFootprintStaysOnSphere)
     const Vector3 center = {0, 0, 0};
     const Vector3 pos = {0.0f, 100.0f, 0.0f};
     const float R = 100.0f;
-    const Geo::SphereFrame f = Geo::MakeSphereFrame(center, pos);
+    const PlanetModifierFrame frame = MakeFrame(center, pos);
 
     std::vector<Vector3> ring;
-    Geo::ComputeSphereProjectedRingPoints(ring, center, f, R, Geo::FootprintShape::Disc, 500.0f,
+    Geo::ComputeSphereProjectedRingPoints(ring, center, frame, R, Geo::FootprintShape::Disc, 500.0f,
                                           0.0f, 0.0f, 0.0f, 32u,
                                           [](float, float, float) { return 0.0f; });
     ASSERT_EQ(ring.size(), 32u);
@@ -222,10 +264,44 @@ TEST(TerrainModifierGizmoGeometry, SphereOverWideFootprintStaysOnSphere)
 TEST(TerrainModifierGizmoGeometry, InvalidSphereFrameEmitsNothing)
 {
     const Vector3 center = {0, 0, 0};
-    Geo::SphereFrame invalid{}; // Valid == false by default
+    PlanetModifierFrame invalid{}; // Valid == false by default
     std::vector<Vector3> ring;
     Geo::ComputeSphereProjectedRingPoints(ring, center, invalid, 1000.0f, Geo::FootprintShape::Disc,
                                           50.0f, 0.0f, 0.0f, 0.0f, 48u,
                                           [](float, float, float) { return 0.0f; });
     EXPECT_TRUE(ring.empty());
+}
+
+// The rect outline on a planet at the north pole, at a yaw of 30 degrees: a quaternion about the
+// pole's up by the same yaw sends each tangent-plane corner (±hx along E1, ±hz along E2) to an
+// outline corner, as the sphere bake turns the rectangle.
+TEST(TerrainModifierGizmoGeometry, SphereRectCornersLieOnTheEntitysTurnedAxes)
+{
+    const Vector3 center = {0, 0, 0};
+    const float R = 3000.0f, hx = 200.0f, hz = 20.0f;
+    const float yaw = 0.52359877559829887f; // 30 degrees
+    const PlanetModifierFrame frame = MakeFrame(center, {0.0f, R, 0.0f});
+    ASSERT_TRUE(frame.Valid);
+    std::vector<Vector3> ring;
+    Geo::ComputeSphereProjectedRingPoints(ring, center, frame, R, Geo::FootprintShape::Rect, 0.0f, hx, hz, yaw,
+                                          48u, [](float, float, float) { return 0.0f; });
+    ASSERT_EQ(ring.size(), 4u);
+
+    const GameEngine::Mathematics::Quaternion turn =
+        GameEngine::Mathematics::Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), yaw);
+    for (const float sx : {-1.0f, 1.0f})
+        for (const float sz : {-1.0f, 1.0f})
+        {
+            const Vector3 corner = turn.Rotate(Narrow(frame.TangentX) * (sx * hx) + Narrow(frame.TangentZ) * (sz * hz));
+            float nearest = 1e30f;
+            for (const Vector3& p : ring)
+            {
+                // The point's tangent-plane offset in meters: the part of R * dir off the up axis.
+                const Vector3 dir = p / R;
+                const Vector3 offset = (dir - Narrow(frame.Direction) * Vector3::Dot(dir, Narrow(frame.Direction))) * R;
+                nearest = std::min(nearest, Dist(offset, corner));
+            }
+            EXPECT_LT(nearest, 1e-2f) << "no outline corner at the entity's corner (" << corner.x << ", "
+                                      << corner.z << "): the outline turns against the entity";
+        }
 }

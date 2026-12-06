@@ -2,7 +2,7 @@
 // and concrete pipeline objects.
 
 #include "MetalAccelerationStructures.h"
-#include "Rendering/Core/TextureFormatSupportGate.h"
+#include "Core/TextureCreateGates.h"
 #include "MetalDevice.h"
 #include "MetalMappings.h"
 #include "MetalShaderTranslator.h"
@@ -13,13 +13,13 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/ShaderCache/ShaderStageRecord.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 
 #include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstring>
 #include <functional>
-#include <thread>
 
 namespace GameEngine
 {
@@ -32,10 +32,7 @@ namespace
 // newLibrary / PSO) for attributing first-frame creation hitches.
 bool DumpPipelineTiming()
 {
-    static const bool kEnabled = []() {
-        const char* env = std::getenv("GE_METAL_DUMP_PIPELINE_TIMING");
-        return env != nullptr && env[0] != '0';
-    }();
+    static const bool kEnabled = Platform::EnvironmentSwitchEnabled("GE_METAL_DUMP_PIPELINE_TIMING", false);
     return kEnabled;
 }
 
@@ -72,10 +69,7 @@ void DumpFailedMsl(const std::string& msl, const std::string& debugName)
 
 bool ShouldDumpAllMsl()
 {
-    static const bool kDump = []() {
-        const char* env = std::getenv("GE_METAL_DUMP_MSL");
-        return env != nullptr && env[0] != '0';
-    }();
+    static const bool kDump = Platform::EnvironmentSwitchEnabled("GE_METAL_DUMP_MSL", false);
     return kDump;
 }
 
@@ -118,12 +112,9 @@ BufferHandle MetalDevice::CreateBuffer(const BufferDesc& desc)
     {
         return INVALID_BUFFER_HANDLE;
     }
-    // Apple Silicon is UMA; shared storage covers upload, readback and
-    // device-local uses for the bring-up milestone. desc.memoryUsage is
-    // therefore not read at all, which is also the right answer for
-    // UploadDeviceLocalPreferred: on unified memory shared storage already IS
-    // device-local and host-writable, so the preference is satisfied rather
-    // than ignored, and the caller keeps its mapping either way.
+    // Apple silicon has unified memory: shared storage serves upload, readback and device-local use, so
+    // desc.memoryUsage is not read. Shared storage is device-local and host-writable, so it satisfies
+    // UploadDeviceLocalPreferred and the caller keeps its mapping.
     MTL::Buffer* buffer = m_Device->newBuffer(desc.size, MTL::ResourceStorageModeShared);
     if (buffer == nullptr)
     {
@@ -137,6 +128,8 @@ BufferHandle MetalDevice::CreateBuffer(const BufferDesc& desc)
     wrapper.usage = static_cast<BufferUsage>(desc.usage);
     if (desc.debugName != nullptr)
     {
+        // The label string is autoreleased. This pool releases it also outside a frame.
+        const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         wrapper.debugName = desc.debugName;
         buffer->setLabel(MakeNSString(wrapper.debugName));
     }
@@ -211,7 +204,7 @@ void MetalDevice::UpdateBuffer(BufferHandle handle, size_t offset, size_t size, 
         return;
     }
     // Reject writes that would run past the allocation — loudly, matching the
-    // Vulkan/D3D12 backends, so a caller bug surfaces as a diagnostic instead
+    // Vulkan backend, so a caller bug surfaces as a diagnostic instead
     // of a silently stale buffer. (Overflow-safe form: offset + size can wrap.)
     if (size > buf->size || offset > buf->size - size)
     {
@@ -311,14 +304,14 @@ TextureHandle MetalDevice::CreateTexture(const TextureDesc& desc)
                            ToString(format), desc.format);
         return INVALID_TEXTURE_HANDLE;
     }
-    if (TextureFormatSupportGateRefuses(*this, desc))
+    if (TextureFormatSupportGateRefuses(*this, desc) || TextureSizeGateRefuses(*this, desc))
     {
         return INVALID_TEXTURE_HANDLE;
     }
 
     MTL::TextureDescriptor* td = MTL::TextureDescriptor::alloc()->init();
     const bool isCube = (desc.flags & TextureCreateFlags::CubeCompatible) != TextureCreateFlags::None;
-    if (desc.depth > 1)
+    if (IsVolumeTexture(desc))
     {
         td->setTextureType(MTL::TextureType3D);
     }
@@ -333,11 +326,8 @@ TextureHandle MetalDevice::CreateTexture(const TextureDesc& desc)
     else if (desc.arrayLayers > 1 ||
              (desc.flags & TextureCreateFlags::ForceArrayView) != TextureCreateFlags::None)
     {
-        // ForceArrayView keeps a one-layer array texture ARRAY-typed. Shaders
-        // bind such a texture as texture2d_array/image2DArray whatever its
-        // current depth, and Metal silently drops array-typed writes to a
-        // plain TextureType2D — the dispatch encodes and stores nothing.
-        // Vulkan applies the same flag to its view type (VulkanDevice.cpp).
+        // ForceArrayView keeps a one-layer array texture array-typed: shaders bind it as texture2d_array, and
+        // Metal drops array-typed writes to a plain TextureType2D with no error. Vulkan sets the flag on its view.
         td->setTextureType(MTL::TextureType2DArray);
     }
     else
@@ -356,7 +346,7 @@ TextureHandle MetalDevice::CreateTexture(const TextureDesc& desc)
     }
     else
     {
-        td->setArrayLength(desc.depth > 1 ? 1 : desc.arrayLayers);
+        td->setArrayLength(IsVolumeTexture(desc) ? 1 : desc.arrayLayers);
     }
 
     const TextureUsage usage = static_cast<TextureUsage>(desc.usage);
@@ -375,10 +365,8 @@ TextureHandle MetalDevice::CreateTexture(const TextureDesc& desc)
     }
     td->setUsage(mtlUsage);
 
-    // Private storage for everything: shared-storage textures forfeit lossless
-    // bandwidth compression and GPU-optimal layouts on Apple Silicon, which
-    // multiplies sampling bandwidth per pixel (measured ~6x frame cost at
-    // native res). CPU transfers go through staging buffers + blits anyway.
+    // Private storage for every texture: shared storage loses lossless compression and GPU-optimal layouts on
+    // Apple silicon (about 6x frame cost at native resolution). CPU transfers use staging buffers and blits.
     td->setStorageMode(MTL::StorageModePrivate);
 
     MTL::Texture* texture = m_Device->newTexture(td);
@@ -401,6 +389,8 @@ TextureHandle MetalDevice::CreateTexture(const TextureDesc& desc)
     wrapper.usage = usage;
     if (desc.debugName != nullptr)
     {
+        // See CreateBuffer.
+        const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         wrapper.debugName = desc.debugName;
         texture->setLabel(MakeNSString(wrapper.debugName));
     }
@@ -418,6 +408,11 @@ void MetalDevice::DestroyTexture(TextureHandle handle)
     {
         return;
     }
+    for (const MetalAttachmentView& kept : tex->attachmentViews)
+    {
+        DeferRelease(kept.view);
+    }
+    tex->attachmentViews.clear();
     if (!tex->isSwapchainSlot && tex->texture != nullptr)
     {
         ScrubResidency(tex->texture);
@@ -425,6 +420,44 @@ void MetalDevice::DestroyTexture(TextureHandle handle)
     }
     tex->texture = nullptr;
     m_Textures.Destroy(ToGeneric(handle));
+}
+
+MTL::Texture* MetalDevice::GetOrCreateAttachmentView(TextureHandle handle, MTL::PixelFormat format, MTL::TextureType type,
+                                                     NS::Range levels, NS::Range layers)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    MetalTexture* tex = m_Textures.Get(ToGeneric(handle));
+    if (tex == nullptr || tex->texture == nullptr)
+    {
+        return nullptr;
+    }
+    for (const MetalAttachmentView& kept : tex->attachmentViews)
+    {
+        if (kept.format == format && kept.type == type && kept.baseMip == levels.location &&
+            kept.levelCount == levels.length && kept.baseLayer == layers.location && kept.layerCount == layers.length)
+        {
+            return kept.view;
+        }
+    }
+    MTL::Texture* view = tex->texture->newTextureView(format, type, levels, layers);
+    if (view == nullptr)
+    {
+        return nullptr;
+    }
+    ++m_AttachmentViewCreateCount;
+    if (tex->isSwapchainSlot)
+    {
+        DeferRelease(view);
+        return view;
+    }
+    tex->attachmentViews.push_back({view, format, type, levels.location, levels.length, layers.location, layers.length});
+    return view;
+}
+
+uint64_t MetalDevice::DebugGetAttachmentViewCreateCount() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    return m_AttachmentViewCreateCount;
 }
 
 size_t MetalDevice::DebugGetBufferRegistryCount() const
@@ -461,13 +494,19 @@ size_t MetalDevice::DebugGetBufferBytes() const
     return total;
 }
 
+// The one rule for which textures the total, the list and the per-handle read count.
+static bool CountsAsTexture(const MetalTexture& texture)
+{
+    return !texture.isSwapchainSlot && texture.texture != nullptr;
+}
+
 size_t MetalDevice::DebugGetTextureBytes() const
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
     size_t total = 0;
-    m_Textures.ForEach([&](auto, const MetalTexture& t) {
-        if (!t.isSwapchainSlot && t.texture != nullptr)
-            total += static_cast<size_t>(t.texture->allocatedSize());
+    m_Textures.ForEach([&](auto, const MetalTexture& texture) {
+        if (CountsAsTexture(texture))
+            total += static_cast<size_t>(texture.texture->allocatedSize());
     });
     return total;
 }
@@ -492,18 +531,37 @@ void MetalDevice::DebugEnumerateResources(
         info.Bytes = static_cast<uint64_t>(b.buffer->allocatedSize());
         fn(info);
     });
-    m_Textures.ForEach([&](auto, const MetalTexture& t) {
-        if (t.isSwapchainSlot || t.texture == nullptr)
-            return;
+    m_Textures.ForEach([&](Handle handle, const MetalTexture& texture) {
         DebugResourceInfo info;
-        info.Type = DebugResourceInfo::Kind::Texture;
-        info.Name = t.debugName.empty() ? "(unnamed texture)" : t.debugName;
-        info.Bytes = static_cast<uint64_t>(t.texture->allocatedSize());
-        info.Width = t.width;
-        info.Height = t.height;
-        info.Format = t.format;
-        fn(info);
+        if (DescribeCountedTexture(FromGeneric<TextureTag>(handle), texture, info))
+            fn(info);
     });
+}
+
+bool MetalDevice::DebugDescribeTexture(TextureHandle texture, DebugResourceInfo& out) const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    const MetalTexture* tex = m_Textures.Get(ToGeneric(texture));
+    return tex != nullptr && DescribeCountedTexture(texture, *tex, out);
+}
+
+// The list's row for one texture. False for a texture that DebugGetTextureBytes does not count.
+bool MetalDevice::DescribeCountedTexture(TextureHandle handle, const MetalTexture& texture, DebugResourceInfo& out)
+{
+    if (!CountsAsTexture(texture))
+        return false;
+    out.Type = DebugResourceInfo::Kind::Texture;
+    out.Texture = handle;
+    out.Name = texture.debugName.empty() ? "(unnamed texture)" : texture.debugName;
+    out.Bytes = static_cast<uint64_t>(texture.texture->allocatedSize());
+    out.Width = texture.width;
+    out.Height = texture.height;
+    out.Format = texture.format;
+    out.MipLevels = texture.mipLevels;
+    out.ArrayLayers = texture.arrayLayers;
+    out.SampleCount = texture.sampleCount;
+    out.Usage = texture.usage;
+    return true;
 }
 
 bool MetalDevice::IsTextureAlive(TextureHandle texture) const
@@ -610,6 +668,8 @@ TextureViewHandle MetalDevice::CreateTextureView(TextureHandle texture, const Te
     wrapper.format = format;
     if (desc.debugName != nullptr)
     {
+        // See CreateBuffer.
+        const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         wrapper.debugName = desc.debugName;
         view->setLabel(MakeNSString(wrapper.debugName));
     }
@@ -701,6 +761,8 @@ SamplerHandle MetalDevice::CreateSampler(const SamplerDesc& desc)
     }
     if (desc.debugName != nullptr)
     {
+        // See CreateBuffer.
+        const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
         sd->setLabel(MakeNSString(desc.debugName));
     }
 
@@ -1189,10 +1251,9 @@ PipelineHandle MetalDevice::CreateConcreteComputePipeline(const ComputePipelineD
         const auto ms = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
         const auto now = std::chrono::steady_clock::now();
         Logger::Log::Warning("MetalPipelineTiming: compute '{}' total={:.1f}ms translate={:.1f}ms library={:.1f}ms "
-                             "pso={:.1f}ms shipped={} thread={}",
+                             "pso={:.1f}ms shipped={}",
                              cd.DebugName, ms(creationStart, now), timing.TranslateMs, timing.LibraryMs,
-                             ms(psoStart, now), timing.ShippedStages,
-                             std::hash<std::thread::id>{}(std::this_thread::get_id()));
+                             ms(psoStart, now), timing.ShippedStages);
     }
     if (pso == nullptr)
     {
@@ -1206,6 +1267,7 @@ PipelineHandle MetalDevice::CreateConcreteComputePipeline(const ComputePipelineD
     wrapper.type = PipelineType::Compute;
     wrapper.setLayouts.reserve(layoutValues.size());
     wrapper.writtenStorage = std::move(writtenStorage);
+    wrapper.usesDeviceAddresses = !IsSpirvModule(*cd.ComputeShader) || SpirvUsesDeviceAddresses(*cd.ComputeShader);
     wrapper.localSizeX = localSizeX;
     wrapper.localSizeY = localSizeY;
     wrapper.localSizeZ = localSizeZ;
@@ -1270,6 +1332,25 @@ void AttachArgumentTable(MetalDescriptorSet& set, uint8_t* data, uint64_t gpuAdd
     set.sizeConstants = reinterpret_cast<uint32_t*>(data + entryBytes);
     set.entries[set.layout->SizeConstantsSlot] = gpuAddress + entryBytes;
 }
+
+// The flags that a buffer of `usage` adds to its resident. Only a storage binding adds flags.
+MetalResidentFlags StorageResidentFlags(DescriptorType type, BufferUsage usage)
+{
+    MetalResidentFlags flags = MetalResidentFlags::None;
+    if (type != DescriptorType::StorageBuffer)
+    {
+        return flags;
+    }
+    if ((usage & BufferUsage::Indirect) != BufferUsage::None)
+    {
+        flags |= MetalResidentFlags::IndirectArguments;
+    }
+    if ((usage & BufferUsage::ShaderDeviceAddress) != BufferUsage::None)
+    {
+        flags |= MetalResidentFlags::DeviceAddressStorage;
+    }
+    return flags;
+}
 } // namespace
 
 const MetalArgumentBufferLayout& MetalDevice::ArgumentBufferLayoutForLocked(const DescriptorSetLayoutDesc& desc)
@@ -1303,6 +1384,8 @@ DescriptorSetHandle MetalDevice::CreateDescriptorSet(const DescriptorSetDesc& de
         }
         if (desc.debugName != nullptr)
         {
+            // See CreateBuffer.
+            const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
             persistentBuffer->setLabel(NS::String::string(desc.debugName, NS::UTF8StringEncoding));
         }
         std::memset(persistentBuffer->contents(), 0, tableBytes);
@@ -1319,13 +1402,13 @@ DescriptorSetHandle MetalDevice::CreateDescriptorSet(const DescriptorSetDesc& de
         set = std::move(released.back());
         released.pop_back();
         // Released storage is empty, so a slot or a name that this set does not write stays empty.
-        assert(set.residentResources.Empty() && set.residentWritable.Empty() && set.residentIndirectArguments.Empty() &&
-               set.extraResidentReads.empty() && set.debugName.empty());
+        assert(set.residentResources.Empty() && set.residentFlags.Empty() && set.extraResidentReads.empty() &&
+               set.debugName.empty());
     }
     set.transient = desc.transient;
+    MarkResidentsChangedLocked(set);
     set.residentResources.Resize(slotCount, nullptr);
-    set.residentWritable.Resize(slotCount, 0);
-    set.residentIndirectArguments.Resize(slotCount, 0);
+    set.residentFlags.Resize(slotCount, MetalResidentFlags::None);
     if (desc.debugName != nullptr)
     {
         set.debugName = desc.debugName;
@@ -1349,7 +1432,7 @@ DescriptorSetHandle MetalDevice::CreateDescriptorSet(const DescriptorSetDesc& de
         set.argumentBuffer = persistentBuffer;
         set.ownsArgumentBuffer = true;
         AttachArgumentTable(set, static_cast<uint8_t*>(persistentBuffer->contents()), persistentBuffer->gpuAddress());
-        return FromGeneric<DescriptorSetTag>(m_DescriptorSets.Create(std::move(set)));
+        return ToStrongHandle<DescriptorSetTag>(m_DescriptorSets.Create(std::move(set)));
     }
 
     const uint32_t frameSlot = m_FrameIndex.load(std::memory_order_relaxed);
@@ -1362,7 +1445,7 @@ DescriptorSetHandle MetalDevice::CreateDescriptorSet(const DescriptorSetDesc& de
     set.argumentBuffer = table.Buffer;
     set.argumentOffset = table.Offset;
     AttachArgumentTable(set, table.Data, table.GpuAddress);
-    const DescriptorSetHandle handle = FromGeneric<DescriptorSetTag>(m_DescriptorSets.Create(std::move(set)));
+    const DescriptorSetHandle handle = ToStrongHandle<DescriptorSetTag>(m_DescriptorSets.Create(std::move(set)));
     m_TransientDescriptorSets[frameSlot].push_back(handle);
     return handle;
 }
@@ -1370,7 +1453,7 @@ DescriptorSetHandle MetalDevice::CreateDescriptorSet(const DescriptorSetDesc& de
 void MetalDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const DescriptorSetUpdate& update)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    MetalDescriptorSet* set = m_DescriptorSets.Get(ToGeneric(descriptorSet));
+    MetalDescriptorSet* set = m_DescriptorSets.Get(ToGenerationalHandle<::GenerationalVector::Handle>(descriptorSet));
     if (set == nullptr || set->entries == nullptr)
     {
         return;
@@ -1382,17 +1465,9 @@ void MetalDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const D
         return;
     }
     uint64_t* entries = set->entries;
-    set->residentsDirty = true;
+    MarkResidentsChangedLocked(*set);
 
-    auto setResident = [&](uint32_t slotId, MTL::Resource* resource, bool writable, bool indirectArguments) {
-        if (slotId < set->residentResources.Size())
-        {
-            set->residentResources[slotId] = resource;
-            set->residentWritable[slotId] = writable ? 1 : 0;
-            set->residentIndirectArguments[slotId] = indirectArguments ? 1 : 0;
-        }
-    };
-
+    const MetalResidentFlags slotFlags = slot->Writable ? MetalResidentFlags::Writable : MetalResidentFlags::None;
     uint32_t* sizeConstants = set->sizeConstants;
     const size_t bufferCount = update.buffers.size();
     for (size_t i = 0; i < bufferCount && slot->BufferId != MetalArgumentSlot::kUnused; ++i)
@@ -1412,9 +1487,7 @@ void MetalDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const D
         {
             sizeConstants[slotId] = static_cast<uint32_t>(range);
         }
-        setResident(slotId, buf->buffer, slot->Writable,
-                    update.type == DescriptorType::StorageBuffer &&
-                        (buf->usage & BufferUsage::Indirect) != BufferUsage::None);
+        set->SetResident(slotId, buf->buffer, slotFlags | StorageResidentFlags(update.type, buf->usage));
     }
 
     const bool useViews = !update.textureViews.empty();
@@ -1438,7 +1511,7 @@ void MetalDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const D
         }
         const uint32_t slotId = slot->TextureId + update.arrayElement + static_cast<uint32_t>(i);
         entries[slotId] = texture->gpuResourceID()._impl;
-        setResident(slotId, texture, slot->Writable, /*indirectArguments=*/false);
+        set->SetResident(slotId, texture, slotFlags);
     }
 
     if (slot->AccelerationStructureId != MetalArgumentSlot::kUnused &&
@@ -1492,7 +1565,8 @@ void MetalDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const D
 void MetalDevice::DestroyDescriptorSet(DescriptorSetHandle descriptorSet)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    MetalDescriptorSet* set = m_DescriptorSets.Get(ToGeneric(descriptorSet));
+    const ::GenerationalVector::Handle raw = ToGenerationalHandle<::GenerationalVector::Handle>(descriptorSet);
+    MetalDescriptorSet* set = m_DescriptorSets.Get(raw);
     if (set == nullptr)
     {
         return;
@@ -1505,7 +1579,7 @@ void MetalDevice::DestroyDescriptorSet(DescriptorSetHandle descriptorSet)
     set->entries = nullptr;
     set->sizeConstants = nullptr;
     m_ReleasedDescriptorSets.GetOrInsert(set->layout->TotalSlotCount).push_back(set->ReleaseStorage());
-    m_DescriptorSets.Destroy(ToGeneric(descriptorSet));
+    m_DescriptorSets.Destroy(raw);
 }
 
 } // namespace Rendering

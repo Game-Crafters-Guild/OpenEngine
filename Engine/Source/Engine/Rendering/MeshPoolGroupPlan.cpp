@@ -90,13 +90,13 @@ void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTa
         });
 
     // Live census: distinct groups actually referenced by the map this refresh.
-    std::vector<bool> seen(m_KeyToGroup.size(), false);
+    m_SeenGroups.assign(m_KeyToGroup.size(), false);
     uint32_t live = 0;
     for (uint32_t g : m_MeshToGroup)
     {
-        if (g != kAbsentGroup && g < seen.size() && !seen[g])
+        if (g != kAbsentGroup && g < m_SeenGroups.size() && !m_SeenGroups[g])
         {
-            seen[g] = true;
+            m_SeenGroups[g] = true;
             ++live;
         }
     }
@@ -107,14 +107,14 @@ void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTa
     // range. Recomputed from scratch every Refresh — ranks are per-snapshot
     // data (each schedule call uploads the span it keyed its tables on), so
     // they carry none of the group ids' append-only burden.
-    std::vector<std::pair<uint32_t, uint32_t>> liveMeshes; // (groupId, gpuMeshIndex)
-    liveMeshes.reserve(m_MeshToGroup.size());
+    m_LiveMeshes.clear();
+    m_LiveMeshes.reserve(m_MeshToGroup.size());
     for (uint32_t meshIndex = 0; meshIndex < m_MeshToGroup.size(); ++meshIndex)
     {
         if (m_MeshToGroup[meshIndex] != kAbsentGroup)
-            liveMeshes.emplace_back(m_MeshToGroup[meshIndex], meshIndex);
+            m_LiveMeshes.emplace_back(m_MeshToGroup[meshIndex], meshIndex);
     }
-    if (liveMeshes.empty())
+    if (m_LiveMeshes.empty())
     {
         // Both-or-neither at the source: with ZERO live registry entries (a
         // scene-load streaming transient before the first mesh upload, or a
@@ -129,14 +129,14 @@ void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTa
         m_OrderedToGroup.clear();
         return;
     }
-    std::sort(liveMeshes.begin(), liveMeshes.end());
-    assert(liveMeshes.size() < kAbsentGroup && "ordered mesh axis domain exhausted (2^24 ranks)");
+    std::sort(m_LiveMeshes.begin(), m_LiveMeshes.end());
+    assert(m_LiveMeshes.size() < kAbsentGroup && "ordered mesh axis domain exhausted (2^24 ranks)");
     m_MeshToOrdered.assign(meshTableCount, kAbsentGroup);
-    m_OrderedToGroup.resize(liveMeshes.size());
-    for (uint32_t rank = 0; rank < liveMeshes.size(); ++rank)
+    m_OrderedToGroup.resize(m_LiveMeshes.size());
+    for (uint32_t rank = 0; rank < m_LiveMeshes.size(); ++rank)
     {
-        m_MeshToOrdered[liveMeshes[rank].second] = rank;
-        m_OrderedToGroup[rank]                   = liveMeshes[rank].first;
+        m_MeshToOrdered[m_LiveMeshes[rank].second] = rank;
+        m_OrderedToGroup[rank]                     = m_LiveMeshes[rank].first;
     }
 }
 

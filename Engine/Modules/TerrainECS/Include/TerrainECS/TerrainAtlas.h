@@ -25,6 +25,12 @@ namespace GameEngine::TerrainECS
 // (design §3.1 / Risk 3 correction: slotStride = tileRes + 2, not tileRes).
 inline constexpr uint32 kAtlasApron = 1u;
 
+// The texels per side of an atlas slot of `tileRes` interior samples per axis: the samples and the apron on both sides.
+inline constexpr uint32 AtlasSlotStride(uint32 tileRes)
+{
+    return tileRes + 2u * kAtlasApron;
+}
+
 // The per-terrain coarse height/normal/splat field (design §8 Risk 3) an out-of-window (slot-less)
 // tile resolves through, so the fallback is height-continuous with resident relief at the window edge
 // instead of a flat cliff / sky-gap. A fixed low-res square grid (a downsample of the whole terrain);
@@ -111,7 +117,7 @@ inline constexpr float32 kAtlasUpgradeFadeSeconds = 0.4f;
 struct AtlasGeometry
 {
     uint32 TileRes = 0;         // interior samples per tile axis (e.g. 1025)
-    uint32 SlotStride = 0;      // TileRes + 2*kAtlasApron
+    uint32 SlotStride = 0;      // AtlasSlotStride(TileRes)
     uint32 SlotsPerRow = 0;     // ceil(sqrt(SlotCount))
     uint32 SlotCount = 0;
     uint32 AtlasDim = 0;        // SlotsPerRow * SlotStride (square)

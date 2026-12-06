@@ -32,10 +32,10 @@ class MarkupEditorBridge;
 // Mark-ups tab: a row per mark-up, newest change first, with its status pill, title,
 // author, last change and a dot when the agent changed it since the viewer's last look; the
 // rows of the selected mark-ups show as selected; hover outlines it in the Scene View, a click
-// selects it, a double-click frames it,
-// the eye hides or shows it (a view state, not a scene edit).
+// selects it, a double-click frames it, the eye hides or shows it (a view state, not a scene
+// edit), and Show All and Hide All in the header act on every eye.
 // Activity tab: every thread entry of every mark-up, newest first; a click selects and
-// frames the mark-up.
+// frames the mark-up. Its rows have no eye, so the header hides Show All and Hide All.
 class MarkupsPanel final : public AssetBoundDockPanel
 {
 public:

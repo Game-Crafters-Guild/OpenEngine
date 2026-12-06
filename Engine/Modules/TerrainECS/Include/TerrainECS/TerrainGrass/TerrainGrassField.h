@@ -44,8 +44,13 @@ struct ResolvedModifier;
 // With `jobs`, a rectangle as large as the parallel ground bake's threshold is
 // composed in row bands across the pool, the ground bake's banding (legal from a
 // pool worker); the bytes are those of the serial walk.
+//
+// `exactX` and `exactZ` hold the exact world position of each column and row (FillExactGridAxes, or the
+// page lattice's). A sample past the near band evaluates each region in its own frame from them. They are
+// empty only for a lattice inside the near band, where every sample evaluates at its frame value.
 void ComposeTerrainGrassField(TerrainGrassField& field, uint32 width, uint32 height,
                               float32 sizeX, float32 sizeZ, float32 originX, float32 originZ,
+                              std::span<const float64> exactX, std::span<const float64> exactZ,
                               std::span<const ResolvedModifier> modifiers,
                               int32 minX = 0, int32 minZ = 0, int32 maxX = -1, int32 maxZ = -1,
                               JobSystem::WorkStealingThreadPool* jobs = nullptr);

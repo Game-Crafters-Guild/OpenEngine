@@ -3,13 +3,13 @@
 #include "Animation/AnimationClip.h"
 #include "Animation/Skeleton/SkeletonData.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/FlatMap.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_map>
 
 namespace GameEngine
 {
@@ -92,7 +92,10 @@ void ForceRetargetPoseToIdentity(HumanoidRig& rig)
 {
     auto& bm = rig.BoneMapMutable();
     for (auto& m : bm)
+    {
         m.RetargetPoseRotation = Mathematics::Quaternion::Identity();
+        m.HandTurnSource = HandTurn::AsWritten;
+    }
 }
 
 void CaptureRetargetPoseFromPreview(HumanoidRig& rig,
@@ -110,7 +113,33 @@ void CaptureRetargetPoseFromPreview(HumanoidRig& rig,
             bm[i].RetargetPoseRotation = Mathematics::Quaternion::Identity();
         else
             bm[i].RetargetPoseRotation = localRotations[i];
+        bm[i].HandTurnSource = HandTurn::AsWritten;
     }
+}
+
+bool SourceNameRepeats(const HumanoidRig& rig, const HumanoidBoneMapping& mapping)
+{
+    if (mapping.SourceBoneOccurrence != 0)
+        return true;
+    for (const auto& m : rig.BoneMap())
+        if (m.Canonical != mapping.Canonical && m.SourceBoneName == mapping.SourceBoneName)
+            return true;
+    return false;
+}
+
+bool SetSourceBoneOccurrence(HumanoidRig& rig, HumanBone canonical, uint32 occurrence)
+{
+    for (auto& m : rig.BoneMapMutable())
+    {
+        if (m.Canonical != canonical)
+            continue;
+        if (m.SourceBoneOccurrence == occurrence)
+            return false;
+        m.SourceBoneOccurrence = occurrence;
+        m.CachedSourceIndex = ~0u;
+        return true;
+    }
+    return false;
 }
 
 int BakeRetargetPoseFromClipFrame(HumanoidRig& rig,
@@ -125,15 +154,14 @@ int BakeRetargetPoseFromClipFrame(HumanoidRig& rig,
 
     // Index the clip's rotation channels by target name once. The clip is
     // small (typ. < 200 channels) and this saves an O(N*M) string-compare in
-    // the per-mapping loop below.
-    std::unordered_map<std::string, const AnimChannel*> rotByName;
-    rotByName.reserve(clip.GetChannels().size());
+    // the per-mapping loop below. A repeated name keeps every channel.
+    FlatMap<std::string, std::vector<const AnimChannel*>> rotByName;
     for (const auto& ch : clip.GetChannels())
     {
         if (ch.path != AnimPath::Rotation)
             continue;
         if (!ch.targetName.empty())
-            rotByName.emplace(ch.targetName, &ch);
+            rotByName.GetOrInsert(ch.targetName).push_back(&ch);
     }
 
     int updated = 0;
@@ -141,22 +169,26 @@ int BakeRetargetPoseFromClipFrame(HumanoidRig& rig,
     {
         if (m.SourceBoneName.empty())
             continue;
-        auto it = rotByName.find(m.SourceBoneName);
-        if (it == rotByName.end())
+        const std::vector<const AnimChannel*>* channels = rotByName.Find(m.SourceBoneName);
+        if (!channels)
             continue;
 
-        const glm::quat sampled = SampleRotationChannel(*it->second, timeSeconds);
+        // The channel of the row's own bone (its boneIndex is a skeleton
+        // index), else the first channel of the name.
+        const uint32 bone = rig.ResolveSourceBone(m, skel);
+        const AnimChannel* channel = channels->front();
+        for (const AnimChannel* candidate : *channels)
+            if (candidate->boneIndex == bone)
+                channel = candidate;
+
+        const glm::quat sampled = SampleRotationChannel(*channel, timeSeconds);
         if (IsWithinIdentity(sampled, epsilonDeg))
             m.RetargetPoseRotation = Mathematics::Quaternion::Identity();
         else
             m.RetargetPoseRotation = Mathematics::Quaternion(sampled.w, sampled.x, sampled.y, sampled.z);
+        m.HandTurnSource = HandTurn::AsWritten;
         ++updated;
     }
-
-    // skel is reserved for future per-bone-index resolution; keep the
-    // parameter so the inspector can pass it through in case the clip's
-    // channels are bound by index rather than name (older importers).
-    (void)skel;
     return updated;
 }
 

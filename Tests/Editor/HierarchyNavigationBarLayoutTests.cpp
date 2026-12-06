@@ -102,7 +102,8 @@ struct HierarchyParts
 // them, so a measurement here is the editor's layout and look and not the test's own CSS.
 struct NavigationBarFixture
 {
-    std::unique_ptr<GameEngine::Rendering::IDevice> Device;
+    // First member: destroyed last, after the UIManager released its buffers.
+    SharedDeviceReleaseRetirement ReleaseRetirement;
     std::unique_ptr<UIManager> Ui;
     std::string Diagnostic;
     HierarchyParts Parts;
@@ -126,13 +127,13 @@ struct NavigationBarFixture
         }
         panel->AddChild(std::move(bar));
         Parts.Panel = panel.get();
-        Device = MakeHeadlessDevice();
-        if (!Device)
+        GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+        if (!device)
         {
             Diagnostic = "no Vulkan device";
             return false;
         }
-        Ui = std::make_unique<UIManager>(Device.get());
+        Ui = std::make_unique<UIManager>(device);
         Ui->SetLayoutSizeOverride(kViewportW, kViewportH);
         // An editor sheet that does not read or parse fails the test; only a missing device skips.
         for (const char* sheetPath : kSheets)
@@ -328,6 +329,20 @@ TEST(HierarchyNavigationBarLayout, ASavedBottomSearchSitsAboveTheSizeBar)
     EXPECT_NEAR(Bottom(*parts.Panel) - Bottom(*parts.Bar), kBarInsetPx, kLayoutTolerancePx);
     EXPECT_NEAR(parts.Bar->GetLayoutY() - Bottom(*parts.Search), kSearchAboveBarPx, kLayoutTolerancePx);
     EXPECT_NEAR(parts.Bar->GetLayoutHeight(), kBarHeightPx, kLayoutTolerancePx);
+}
+
+// A placement change after a registered search is destroyed reaches no destroyed search.
+TEST(SearchBarRegistry, APlacementChangeAfterTheSearchIsDestroyedReadsNoDestroyedSearch)
+{
+    const ScopedUserDataRoot userData;
+    EditorSearchBars::LoadFromPreferences();
+    auto search = std::make_unique<UIElement>();
+    EditorSearchBars::Register(search.get());
+    search.reset();
+
+    const bool atTop = EditorSearchBars::GetAtTop();
+    EditorSearchBars::SetAtTop(!atTop);
+    EditorSearchBars::SetAtTop(atTop);
 }
 
 // At rest, with no focus and no query, the search reads as a field: a fill and a border that

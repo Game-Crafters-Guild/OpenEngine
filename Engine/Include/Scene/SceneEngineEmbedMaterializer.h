@@ -16,7 +16,7 @@ class SceneEngineEmbedMaterializer final : public ISceneEmbedMaterializer
   public:
     explicit SceneEngineEmbedMaterializer(AssetManager& assets);
 
-    bool Materialize(const std::filesystem::path& owningSceneFile,
+    bool Materialize(const SceneReadContext& ctx,
                      const GUID& embedGuid,
                      std::string_view embedId,
                      AssetType assetType,

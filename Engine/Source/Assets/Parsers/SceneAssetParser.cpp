@@ -1,15 +1,20 @@
 #include "Assets/Parsers/SceneAssetParser.h"
 #include "Assets/Parsers/ParserExtractionHelpers.h"
+#include "../../Scene/SceneSectionHeader.h"
 
 #include "AssetCore/DepEdge.h"
 #include "AssetCore/GUID.h"
 #include "Logger/Logger.h"
+#include "Types/FlatMap.h"
+#include "Types/ParseNumber.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstdint>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,51 +28,12 @@ namespace
 
 constexpr std::string_view kNullGuid = "00000000-0000-0000-0000-000000000000";
 
-std::string_view Trim(std::string_view s) noexcept
-{
-    size_t b = 0;
-    size_t e = s.size();
-    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r'))
-        ++b;
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r'))
-        --e;
-    return s.substr(b, e - b);
-}
-
 // Strip surrounding double-quotes, if any.
 std::string_view UnquoteIfPresent(std::string_view s) noexcept
 {
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
         return s.substr(1, s.size() - 2);
     return s;
-}
-
-// Match `[entity id="..."]`. On success, returns the inner id; on failure,
-// returns empty string_view.
-std::string_view TryParseEntityHeader(std::string_view line)
-{
-    const std::string_view trimmed = Trim(line);
-    if (trimmed.size() < 4 || trimmed.front() != '[' || trimmed.back() != ']')
-        return {};
-    constexpr std::string_view kPrefix = "entity";
-    const std::string_view body = Trim(trimmed.substr(1, trimmed.size() - 2));
-    if (body.size() < kPrefix.size() ||
-        body.substr(0, kPrefix.size()) != kPrefix)
-    {
-        return {};
-    }
-    // Find id="..." attribute.
-    const auto idEq = body.find("id=");
-    if (idEq == std::string_view::npos)
-        return {};
-    std::string_view rest = body.substr(idEq + 3);
-    if (rest.empty() || rest.front() != '"')
-        return {};
-    rest.remove_prefix(1);
-    const auto closeQuote = rest.find('"');
-    if (closeQuote == std::string_view::npos)
-        return {};
-    return rest.substr(0, closeQuote);
 }
 
 // Attribute lookup inside a bracketed AssetRef body: `key="value"`. Returns an
@@ -99,21 +65,19 @@ std::string_view FindBracketAttr(std::string_view body, std::string_view key)
     return {};
 }
 
-// Match `[resource id="..." path="..." guid="..."]`. On success, returns the
-// header body between the brackets; on failure, returns empty string_view.
-std::string_view TryParseResourceHeader(std::string_view line)
+// The value of `key` in a section header that the scene reader read, empty when the header has no such key.
+std::string_view HeaderValue(const Scene::SectionAttributes& attributes, std::string_view key)
 {
-    const std::string_view trimmed = Trim(line);
-    if (trimmed.size() < 2 || trimmed.front() != '[' || trimmed.back() != ']')
-        return {};
-    constexpr std::string_view kPrefix = "resource";
-    const std::string_view body = Trim(trimmed.substr(1, trimmed.size() - 2));
-    if (body.size() <= kPrefix.size() || body.substr(0, kPrefix.size()) != kPrefix ||
-        (body[kPrefix.size()] != ' ' && body[kPrefix.size()] != '\t'))
-    {
-        return {};
-    }
-    return body;
+    return Scene::FindAttribute(attributes, key).value_or(std::string_view{});
+}
+
+// A [resource] path as an edge target: empty for a bare value that is not UTF-8 text, as for an include. The
+// scene reader holds a header value as a view of the line, and only a quoted value has a quote before it.
+std::string_view ResourcePathTarget(std::string_view path)
+{
+    if (path.empty() || *(path.data() - 1) == '"' || IsValidUtf8(path))
+        return path;
+    return {};
 }
 
 // The edges of one asset reference that carries a GUID, a path, or both, resolved as the
@@ -144,47 +108,48 @@ void EmitAssetRefEdges(const DepEdge& base, std::string_view guidStr, std::strin
     }
 }
 
-// The section a body line belongs to, for its field locator: "entities[<id>]" under an
-// `[entity id=...]` header, "prefabs[<id>]" under a `[prefab id=... source=...]`
-// instance header, whose lines override the spawned prefab's root. Empty under any
-// other header ([scene], [resource], [subscene], ...), whose lines are not component
-// fields. A section header is a trimmed line in brackets, as the scene reader reads it.
-bool TryParseSectionLocator(std::string_view line, std::string& outLocator)
+// The section a body line belongs to, for its field locator, from the line's header as the scene reader read
+// it: "entities[<id>]" under an [entity] with an id, "prefabs[<id>]" under a [prefab] instance with an id and a
+// source. Any other trimmed line in brackets ends the section with an empty locator. False for a body line.
+bool ReadSectionLocator(std::string_view line, bool sectionHeader, std::string_view headerType,
+                        const Scene::SectionAttributes& headerAttributes, std::string& outLocator)
 {
-    const std::string_view trimmed = Trim(line);
+    const std::string_view trimmed = Scene::TrimLineSpace(line);
     if (trimmed.size() < 2 || trimmed.front() != '[' || trimmed.back() != ']')
         return false;
     outLocator.clear();
-    if (const std::string_view entityId = TryParseEntityHeader(line); !entityId.empty())
-    {
-        outLocator = "entities[" + std::string(entityId) + "]";
+    if (!sectionHeader)
         return true;
-    }
-    constexpr std::string_view kPrefab = "prefab";
-    const std::string_view body = Trim(trimmed.substr(1, trimmed.size() - 2));
-    if (body.size() > kPrefab.size() && body.substr(0, kPrefab.size()) == kPrefab &&
-        (body[kPrefab.size()] == ' ' || body[kPrefab.size()] == '\t'))
-    {
-        const std::string_view id = FindBracketAttr(body, "id");
-        if (!id.empty() && !FindBracketAttr(body, "source").empty())
-            outLocator = "prefabs[" + std::string(id) + "]";
-    }
+    const std::optional<std::string_view> id = Scene::FindAttribute(headerAttributes, "id");
+    if (id && headerType == "entity")
+        outLocator = "entities[" + std::string(*id) + "]";
+    else if (id && headerType == "prefab" && Scene::FindAttribute(headerAttributes, "source"))
+        outLocator = "prefabs[" + std::string(*id) + "]";
     return true;
+}
+
+// ReadSectionLocator for a line that the caller has not read as a header yet.
+bool TryParseSectionLocator(std::string_view line, std::string& outLocator)
+{
+    std::string headerType;
+    Scene::SectionAttributes headerAttributes;
+    const bool sectionHeader = Scene::ParseSectionHeader(line, headerType, headerAttributes);
+    return ReadSectionLocator(line, sectionHeader, headerType, headerAttributes, outLocator);
 }
 
 // Match `Component.field = value` (allows whitespace around `=`). Returns
 // (locatorPart, valuePart) or empty pair if not a field-assignment line.
 std::pair<std::string_view, std::string_view> TryParseFieldAssignment(std::string_view line)
 {
-    const std::string_view trimmed = Trim(line);
+    const std::string_view trimmed = Scene::TrimLineSpace(line);
     // Skip section headers, comments, empty lines.
     if (trimmed.empty() || trimmed.front() == ';' || trimmed.front() == '[')
         return {};
     const auto eq = trimmed.find('=');
     if (eq == std::string_view::npos)
         return {};
-    const std::string_view lhs = Trim(trimmed.substr(0, eq));
-    std::string_view rhs = Trim(trimmed.substr(eq + 1));
+    const std::string_view lhs = Scene::TrimLineSpace(trimmed.substr(0, eq));
+    std::string_view rhs = Scene::TrimLineSpace(trimmed.substr(eq + 1));
 
     // Strip a trailing `; ...` inline comment, but only if the `;` is OUTSIDE
     // a quoted value. INI-style comments are well-defined as starting at
@@ -198,7 +163,7 @@ std::pair<std::string_view, std::string_view> TryParseFieldAssignment(std::strin
             inQuotes = !inQuotes;
         else if (c == ';' && !inQuotes)
         {
-            rhs = Trim(rhs.substr(0, i));
+            rhs = Scene::TrimLineSpace(rhs.substr(0, i));
             break;
         }
     }
@@ -221,7 +186,7 @@ constexpr std::array<std::string_view, 2> kMarkupOwnedComponents = {"Name", "Spl
 std::string_view WithoutOverrideAddress(std::string_view text)
 {
     const size_t slash = text.find('/');
-    return slash == std::string_view::npos ? text : Trim(text.substr(slash + 1));
+    return slash == std::string_view::npos ? text : Scene::TrimLineSpace(text.substr(slash + 1));
 }
 
 // The component a section line belongs to, as the scene reader reads it: `Component` of
@@ -230,12 +195,12 @@ std::string_view WithoutOverrideAddress(std::string_view text)
 // Empty for a header, a comment, a blank line, a `-entity address` removal, or anything else.
 std::string_view LineComponent(std::string_view line)
 {
-    std::string_view trimmed = Trim(line);
+    std::string_view trimmed = Scene::TrimLineSpace(line);
     if (trimmed.empty() || trimmed.front() == ';' || trimmed.front() == '[')
         return {};
     if (trimmed.front() == '-' || trimmed.front() == '+')
     {
-        const std::string_view rest = Trim(trimmed.substr(1));
+        const std::string_view rest = Scene::TrimLineSpace(trimmed.substr(1));
         constexpr std::string_view kRemovedEntityWord = "entity";
         if (trimmed.front() == '-' && rest.size() > kRemovedEntityWord.size() &&
             rest.substr(0, kRemovedEntityWord.size()) == kRemovedEntityWord &&
@@ -287,6 +252,29 @@ void AppendExportedSection(const std::vector<std::string_view>& lines, size_t fi
     }
 }
 
+// The reference of `guid` and `path` attributes, without a null GUID, the path with '/' separators.
+SceneAssetParser::AssetReferenceText MakeReference(std::string_view guid, std::string_view path)
+{
+    return {guid == kNullGuid ? std::string() : std::string(guid), ParserExtraction::NormalizeAuthoredPath(path)};
+}
+
+// The reference a field value names: a GUID, the canonical `[path="..." guid="..."]` form
+// (FormatAssetReferenceForSave; an empty `[]` is a cleared slot), or a path with a separator. Plain identifiers
+// (primitive names, enum strings, numbers, tuples) name no asset.
+SceneAssetParser::AssetReferenceText ReadReferenceValue(std::string_view value)
+{
+    if (ParserExtraction::LooksLikeGuid(value))
+        return MakeReference(value, {});
+    if (value.size() >= 2 && value.front() == '[' && value.back() == ']')
+    {
+        const std::string_view refBody = value.substr(1, value.size() - 2);
+        return MakeReference(FindBracketAttr(refBody, "guid"), FindBracketAttr(refBody, "path"));
+    }
+    if (value.find('/') != std::string_view::npos || value.find('\\') != std::string_view::npos)
+        return MakeReference({}, value);
+    return {};
+}
+
 } // namespace
 
 bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
@@ -299,6 +287,7 @@ bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
 
     std::string currentSection; // "" outside [entity ...] and [prefab ...] instance sections
     uint32_t ordinal = 0;
+    uint32_t includeIndex = 0;
 
     std::string_view view(body);
     size_t lineStart = 0;
@@ -310,23 +299,51 @@ bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
             (lineEnd == std::string_view::npos ? view.size() : lineEnd) - lineStart);
         lineStart = (lineEnd == std::string_view::npos) ? view.size() + 1 : lineEnd + 1;
 
+        std::string headerType;
+        Scene::SectionAttributes headerAttributes;
+        const bool sectionHeader = Scene::ParseSectionHeader(line, headerType, headerAttributes);
+
+        // The load reads an included file next to the file that includes it (SceneIO's ExpandIncludes), so the
+        // edge holds that file's absolute path: the registry resolves a relative one under the asset root first.
+        if (sectionHeader && headerType == "include")
+        {
+            currentSection.clear();
+            // A path that is not UTF-8 text names no file: the scene reader refuses it.
+            const std::string_view authored = HeaderValue(headerAttributes, "path");
+            std::filesystem::path included = PathFromUtf8IfValid(authored).value_or(std::filesystem::path{});
+            if (included.is_relative() && !included.empty())
+                included = metadata.Path.parent_path() / included;
+            if (included.is_absolute())
+            {
+                DepEdge edge;
+                edge.Referrer = referrer;
+                edge.Kind = DepEdgeKind::SceneInclude;
+                edge.FieldLocator = "includes[" + std::to_string(includeIndex) + "]";
+                edge.TargetPath = PathToUtf8(included.lexically_normal());
+                edge.Ordinal = ordinal++;
+                sink.Emit(std::move(edge));
+            }
+            ++includeIndex;
+            continue;
+        }
+
         // Resource headers are section headers, so the field walk below never sees them.
-        if (const std::string_view resourceHeader = TryParseResourceHeader(line); !resourceHeader.empty())
+        if (sectionHeader && headerType == "resource")
         {
             currentSection.clear();
             DepEdge edge;
             edge.Referrer = referrer;
             edge.Kind = m_Type == AssetType::Prefab ? DepEdgeKind::PrefabComponent : DepEdgeKind::SceneResource;
-            edge.FieldLocator = "resources[" + std::string(FindBracketAttr(resourceHeader, "id")) + "]";
-            EmitAssetRefEdges(edge, FindBracketAttr(resourceHeader, "guid"),
-                              FindBracketAttr(resourceHeader, "path"), ordinal, sink);
+            edge.FieldLocator = "resources[" + std::string(HeaderValue(headerAttributes, "id")) + "]";
+            EmitAssetRefEdges(edge, HeaderValue(headerAttributes, "guid"),
+                              ResourcePathTarget(HeaderValue(headerAttributes, "path")), ordinal, sink);
             continue;
         }
 
         // Every section header ends the section before it. Field assignments only
         // matter inside [entity ...] and [prefab ...] instance sections; the
         // [scene ...] header block and the other sections are skipped.
-        if (TryParseSectionLocator(line, currentSection))
+        if (ReadSectionLocator(line, sectionHeader, headerType, headerAttributes, currentSection))
             continue;
         if (currentSection.empty())
             continue;
@@ -335,57 +352,12 @@ bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
         if (lhs.empty())
             continue;
 
-        const std::string_view rawValue = UnquoteIfPresent(rhs);
-        if (rawValue.empty())
-            continue;
-
         DepEdge edge;
         edge.Referrer = referrer;
         edge.Kind = m_Type == AssetType::Prefab ? DepEdgeKind::PrefabComponent : DepEdgeKind::SceneEntityComponent;
         edge.FieldLocator = currentSection + "." + std::string(lhs);
-
-        if (ParserExtraction::LooksLikeGuid(rawValue))
-        {
-            // Drop null-GUID placeholders (very common in template scenes —
-            // "00000000-0000-..." means "field is empty").
-            if (rawValue == kNullGuid)
-                continue;
-            edge.Target = GUID(std::string(rawValue).c_str());
-        }
-        else if (rawValue.front() == '[' && rawValue.back() == ']')
-        {
-            // Canonical AssetRef form FormatAssetReferenceForSave writes:
-            // `[path="Materials/foo.material" guid="..."]` (either attribute
-            // may be absent). The GUID is the authoritative, rename-safe
-            // reference; the path is what the load falls back to when the
-            // GUID is unknown (EmitAssetRefEdges). Without this branch the
-            // whole bracketed blob used to land as a garbage TargetPath and
-            // the scene shipped with zero dependency edges. An empty AssetRef
-            // `[]` is a cleared slot.
-            const std::string_view refBody = rawValue.substr(1, rawValue.size() - 2);
-            EmitAssetRefEdges(edge, FindBracketAttr(refBody, "guid"), FindBracketAttr(refBody, "path"), ordinal,
-                              sink);
-            continue;
-        }
-        else
-        {
-            // Heuristic: treat as a path only if it contains a path separator
-            // or a known asset extension. Plain identifiers like primitive
-            // names ("Plane", "Cube"), enum strings, numeric literals, vec
-            // tuples, etc. are not asset refs and would generate noise.
-            const bool hasSlash = rawValue.find('/') != std::string_view::npos ||
-                                  rawValue.find('\\') != std::string_view::npos;
-            if (!hasSlash)
-                continue;
-            // Normalize backslashes.
-            std::string normalized(rawValue);
-            std::replace(normalized.begin(), normalized.end(), '\\', '/');
-            edge.TargetPath = std::move(normalized);
-        }
-
-        edge.Ordinal = ordinal++;
-        if (IsValidDepEdge(edge))
-            sink.Emit(std::move(edge));
+        const AssetReferenceText reference = ReadReferenceValue(UnquoteIfPresent(rhs));
+        EmitAssetRefEdges(edge, reference.Guid, reference.Path, ordinal, sink);
     }
 
     return true;
@@ -408,6 +380,93 @@ void SceneAssetParser::CollectComponentNames(std::string_view body, std::unorder
         if (!lhs.empty())
             outNames.emplace(lhs.substr(0, lhs.find('.')));
     }
+}
+
+namespace
+{
+// The [resource] headers of a scene body: each id with the reference its header names.
+using ResourceHeaders = FlatMap<std::string_view, SceneAssetParser::AssetReferenceText>;
+
+// The reference a field value names (ReadReferenceValue); a `#id` value names its [resource] header's reference.
+SceneAssetParser::AssetReferenceText ReadAssetReference(std::string_view value, const ResourceHeaders& resources)
+{
+    value = UnquoteIfPresent(value);
+    if (value.size() > 1 && value.front() == '#')
+    {
+        if (const SceneAssetParser::AssetReferenceText* reference = resources.Find(value.substr(1)))
+            return *reference;
+        return {};
+    }
+    return ReadReferenceValue(value);
+}
+} // namespace
+
+std::vector<SceneAssetParser::MeshRendererRecord> SceneAssetParser::ReadMeshRendererRecords(std::string_view body)
+{
+    const std::vector<std::string_view> lines = Split(body, '\n');
+    // A repeated id keeps its first header.
+    ResourceHeaders resources;
+    for (const std::string_view line : lines)
+    {
+        std::string headerType;
+        Scene::SectionAttributes headerAttributes;
+        if (!Scene::ParseSectionHeader(line, headerType, headerAttributes) || headerType != "resource")
+            continue;
+        const std::string_view id = HeaderValue(headerAttributes, "id");
+        if (!resources.Contains(id))
+            resources.InsertOrAssign(id, MakeReference(HeaderValue(headerAttributes, "guid"),
+                                                       ResourcePathTarget(HeaderValue(headerAttributes, "path"))));
+    }
+
+    constexpr std::string_view kMeshRenderer = "MeshRenderer.";
+    std::vector<MeshRendererRecord> records;
+    // The override address of each record; a section's records are contiguous from `sectionStart`.
+    std::vector<std::string_view> recordAddresses;
+    size_t sectionStart = 0;
+    std::string currentSection;
+    for (const std::string_view line : lines)
+    {
+        if (TryParseSectionLocator(line, currentSection))
+        {
+            sectionStart = records.size();
+            continue;
+        }
+        if (currentSection.empty())
+            continue;
+        const auto [lhs, rhs] = TryParseFieldAssignment(line);
+        const std::string_view field = WithoutOverrideAddress(lhs);
+        if (!field.starts_with(kMeshRenderer))
+            continue;
+        // An override line addresses an entity of the spawned prefab: each address is a record of its own.
+        const std::string_view address = lhs.substr(0, lhs.size() - field.size());
+        const auto sectionAddresses = recordAddresses.begin() + static_cast<std::ptrdiff_t>(sectionStart);
+        const size_t recordIndex = static_cast<size_t>(
+            std::find(sectionAddresses, recordAddresses.end(), address) - recordAddresses.begin());
+        if (recordIndex == recordAddresses.size())
+        {
+            recordAddresses.push_back(address);
+            records.emplace_back();
+        }
+        MeshRendererRecord& record = records[recordIndex];
+        const std::string_view name = field.substr(kMeshRenderer.size());
+        if (name == "meshAsset")
+            record.Model = ReadAssetReference(rhs, resources);
+        else if (name == "material")
+            record.Material = ReadAssetReference(rhs, resources);
+        else if (name == "meshId")
+            record.MeshId = static_cast<uint32_t>(ParseUnsigned(rhs).value_or(0));
+        else if (name == "meshName")
+            record.MeshName = std::string(UnquoteIfPresent(rhs));
+        else if (name == "meshNameHash")
+            record.MeshNameHash = ParseUnsigned(rhs).value_or(0);
+        else if (name == "meshPrimitive")
+            record.Primitive = std::string(UnquoteIfPresent(rhs));
+    }
+    std::erase_if(records, [](const MeshRendererRecord& record) {
+        return record.Model.Guid.empty() && record.Model.Path.empty() && record.Material.Guid.empty() &&
+               record.Material.Path.empty();
+    });
+    return records;
 }
 
 std::string SceneAssetParser::StripEditorOnlyComponents(std::string_view body,

@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,6 +17,8 @@
 
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
+#include "Types/Color.h"
+#include "Types/ScopedSubscription.h"
 #include <functional>
 
 namespace GameEngine
@@ -27,7 +31,6 @@ class CommandList;
 class IAccelerationStructureBackend;
 
 class SpecializationConstants;
-class ResourceManager;
 class MemoryAllocator;
 class IQueryPool;
 class PipelineCache;
@@ -60,7 +63,6 @@ struct BufferUpdateRange
 enum class GraphicsAPI
 {
     Vulkan,
-    DirectX12,
     Metal,
     WebGPU, // wgpu-native on desktop, the browser's WebGPU under Emscripten
     Auto    // Automatically select best available
@@ -370,18 +372,19 @@ struct DeviceDesc
     GraphicsAPI preferredAPI = GraphicsAPI::Auto;
     bool enableDebugLayer = false;
     // Validate descriptor updates against the declared set layout (type, array
-    // bounds, binding existence). Assert-enabled builds (Debug/DebugFast) always
-    // validate regardless of this flag — unchecked misuse on the descriptor-buffer
-    // path corrupts adjacent sets' descriptor bytes. Setting this false takes
-    // effect in Release only, where it removes all tracking and per-update lookups.
-    bool enableDescriptorValidation = true;
+    // bounds, binding existence). Debug and DebugFast always validate. Release
+    // validates only when this is true, and otherwise records and checks nothing.
+    bool enableDescriptorValidation = false;
     // When true, the device will create and manage a presentation swapchain if supported by the active backend.
     bool enableSwapchain = true;
-    // Seed the backend pipeline cache from the user's on-disk cache at creation and
-    // write it back at destruction. Off by default: the cost is a read and a write of a
-    // machine-global file that reaches tens of MB, which only an application's
-    // long-lived device earns; a device that lives for a test keeps its cache in memory.
-    bool persistPipelineCache = false;
+    /// The folder of the persistent pipeline cache. Empty (the default): the cache stays in memory.
+    /// Else the device seeds the cache from a file there at creation and writes it back at destruction;
+    /// the file reaches tens of MB. A folder that cannot be created keeps the cache in memory.
+    std::filesystem::path pipelineCacheDirectory;
+    /// Allows the device to read its fault injection (the GE_VK_FORCE_* variables) from the
+    /// environment at Initialize. Off by default: the editor and the tests set it, an exported
+    /// game never does, so a game ignores the variables.
+    bool allowFaultInjectionFromEnvironment = false;
     std::string applicationName = "GameEngine Application";
     uint32_t applicationVersion = 1;
     // Policy & features
@@ -504,7 +507,9 @@ enum class TextureFormat : uint32_t
     // BC1 sRGB view, single-channel BC4, and HDR BC6H (unsigned half).
     BC1_SRGB,
     BC4_UNORM,
-    BC6H_UF16
+    BC6H_UF16,
+    // One 16-bit normalized channel (a step of 1/65535), appended: TextureDesc.format carries raw enum values.
+    R16_UNORM
 };
 
 // Texture usage flags
@@ -645,6 +650,7 @@ inline uint32_t BytesPerPixel(TextureFormat fmt)
         return 4;
     // 16-bit float/integer
     case TextureFormat::R16_FLOAT:
+    case TextureFormat::R16_UNORM:
     case TextureFormat::R16_UINT:
     case TextureFormat::R16_SINT:
         return 2;
@@ -875,7 +881,7 @@ struct RenderingDeviceCapabilities
     bool supportsWorkGraphs = false;
     bool supportsVariableRateShading = false;
     bool supportsBindlessResources = false;
-    // True when the backend advertises a descriptor-buffer extension (or a D3D12 equivalent)
+    // True when the backend advertises a descriptor-buffer extension
     // and the device reports the feature bit. Used to gate the descriptor-buffer code
     // paths added during the descriptor-buffer migration.
     bool supportsDescriptorBuffer = false;
@@ -888,18 +894,19 @@ struct RenderingDeviceCapabilities
     // (Vulkan 1.2 drawIndirectCount; Metal through an indirect command buffer
     // run over a GPU-written execution range). False when the backend emulates
     // it by iterating all maxDrawCount records (Vulkan without drawIndirectCount,
-    // WebGPU; D3D12 stub) — under emulation, producers must zero-fill unused
+    // WebGPU) — under emulation, producers must zero-fill unused
     // trailing records so stale commands aren't replayed as ghost draws. Metal
     // without MTLResidencySet (macOS before 15) also reports false, but it
     // refuses the call and draws nothing rather than emulating it.
     bool supportsDrawIndirectCountNative = false;
-    // True when the device supports 64-bit integers in shaders (Vulkan
-    // shaderInt64). The engine enables it whenever supported — buffer_reference /
-    // instanced shaders declare uint64_t scalars, and CBT terrain stores its
-    // per-bisector HeapID as a plain u64. This is NON-ATOMIC u64 support only;
-    // int64 *atomics* (shaderBufferInt64Atomics) are deliberately not required
-    // (CBT uses a u32-word bitfield so it stays portable to Metal/MoltenVK).
+    /// True when signed and unsigned 64-bit integer shader arithmetic is enabled.
+    /// Vulkan enables shaderInt64 whenever supported, including device-creation fallbacks.
+    /// Integer atomics require separate features and are not implied by this flag.
     bool supportsShaderInt64 = false;
+    /// True when shaders can use 64-bit floats: Vulkan turns on shaderFloat64 whenever the GPU has it.
+    /// Metal, WebGPU and the compatibility profile report false. Where it is false, a Vulkan
+    /// device refuses a pipeline whose shader uses 64-bit floats.
+    bool supportsShaderFloat64 = false;
     // True when the device supports BC (DXT/BPTC) block-compressed sampled
     // textures (Vulkan textureCompressionBC, enabled at device creation when
     // available). Gates BC1/3/5/7 texture creation; loaders fall back to
@@ -926,6 +933,14 @@ struct RenderingDeviceCapabilities
     // Vulkan with shaderClipDistance enabled (support == enabled), Metal always ([[clip_distance]]).
     // RendererProfile maps it to UseClipDistance.
     bool supportsShaderClipDistance = false;
+    // True when fragment shaders can run subgroup quad swaps and ballots, and the quad's lanes run together again after
+    // a loop: Vulkan with the fragment stage, the basic, ballot and quad operations and shaderMaximalReconvergence
+    // enabled; Metal with SIMD-group functions. RendererProfile maps it to UseFragmentQuadOperations.
+    bool supportsFragmentQuadOperations = false;
+    // True when a compute group that loads a texel neighborhood once into shared memory runs faster than one
+    // whose invocations fetch the texels themselves: Metal on an Apple GPU. Vulkan does not set it.
+    // TemporalAANode reads it to choose the TAA upscaling resolve (TemporalAANode::UpscaleResolvePackage).
+    bool prefersSharedMemoryNeighborhoods = false;
 
     uint32_t maxBindlessTextures = 0;
     uint32_t maxBindlessBuffers = 0;
@@ -946,6 +961,18 @@ struct RenderingDeviceCapabilities
     // maxComputeSharedMemorySize). 0 = the backend did not report it; callers
     // gating LDS-heavy dispatches must treat 0 as unsupported (fail safe).
     uint32_t maxComputeSharedMemorySize = 0;
+    // Largest width and height of a 2D texture (Vulkan maxImageDimension2D, WebGPU maxTextureDimension2D, Metal
+    // by GPU family, Direct3D 12 by feature level). A device-wide upper bound: a format's own limit can be lower.
+    // CreateTexture refuses a texture over it. Every backend fills it; the default is WebGPU's core floor.
+    uint32_t maxTextureDimension2D = 8192;
+    // Most layers of a 1D or 2D texture array; a cube face is one layer (Vulkan maxImageArrayLayers, WebGPU
+    // maxTextureArrayLayers). A device-wide upper bound: a format's own limit can be lower. CreateTexture refuses
+    // more. Every backend fills it; the default is WebGPU's core floor.
+    uint32_t maxTextureArrayLayers = 256;
+    // Largest width, height and depth of a 3D texture (Vulkan maxImageDimension3D, WebGPU maxTextureDimension3D).
+    // A device-wide upper bound: a format's own limit can be lower. CreateTexture refuses a texture over it. Every
+    // backend fills it; the default is WebGPU's core floor.
+    uint32_t maxTextureDimension3D = 2048;
     // Largest MSAA sample count supported for color+depth render targets.
     // Engine MSAA settings clamp to this (Apple GPUs cap at 4; requesting 8
     // there fails texture creation outright).
@@ -985,17 +1012,18 @@ struct RenderingDeviceCapabilities
     // every sampler downstream reads nothing rather than reading something
     // wrong. Callers that bake into rg16float widen the format instead.
     bool supportsRG16FloatStorage = true;
-    // Whether storage images may use narrow (sub-RGBA, non-32-bit) formats such
-    // as r8unorm, rg8unorm or r16float. Vulkan and Metal allow them. WebGPU's
-    // storage-capable list is RGBA-or-32-bit only, so a sim that bakes into an
-    // r8unorm cascade has no legal translation and its textures are refused at
-    // creation. Features built on them decline instead of emitting a frame of
-    // invalid resources, which would invalidate the whole command buffer.
+    // Whether r8unorm, rg8unorm, r16float and r16unorm may be storage images.
+    // Vulkan asks the device for each format at creation; WebGPU has none.
+    // A feature that writes one declines when this is false.
     bool supportsNarrowStorageFormats = true;
     // Whether multiple writable storage bindings may refer to the same
     // texture when the shader leaves the duplicate bindings unused. WebGPU
     // rejects this aliasing at dispatch even when control flow skips writes.
     bool supportsAliasedStorageTextureBindings = true;
+    // Whether CommandList::CopyTextureLayer copies one array layer of a texture into a layer of another.
+    // Vulkan and Metal do; WebGPU's body has no readback test. A caller asks this first: on Direct3D 12 the
+    // call logs an error and asserts.
+    bool supportsTextureLayerCopy = false;
     // Whether 32-bit float color formats sample as filterable floats (linear
     // filtering). Native backends on desktop GPUs support it; WebGPU gates it
     // behind the float32-filterable feature. When absent, consumers that
@@ -1022,7 +1050,13 @@ struct RenderingDeviceCapabilities
     // pools clamp their ceilings to this. 0 = the backend did not report it,
     // which callers treat as "no ceiling beyond their own budget".
     size_t maxStorageBufferBindingSize = 0;
-    // True when 16-bit UNORM color texture formats (R16G16B16A16_UNORM) are
+    // Most workgroups one compute dispatch takes in its first dimension (Vulkan
+    // maxComputeWorkGroupCount[0]). The default states no limit, for a backend that does not report it.
+    uint32_t maxComputeWorkGroupCountX = std::numeric_limits<uint32_t>::max();
+    // Most draws one multi-draw indirect call takes (Vulkan maxDrawIndirectCount). The default
+    // states no limit, for a backend that does not report it or that draws one record per call.
+    uint32_t maxDrawIndirectCount = std::numeric_limits<uint32_t>::max();
+    // True when 16-bit UNORM color formats (R16_UNORM, R16G16B16A16_UNORM) are
     // creatable. Core WebGPU has none (texture-formats-tier1 feature);
     // consumers fall back to the FLOAT16 variants.
     bool supportsUnorm16TextureFormats = true;
@@ -1092,7 +1126,7 @@ enum class ResourceState : uint32_t
     IndirectArgs // Buffer read as an indirect draw/dispatch argument source (DRAW_INDIRECT stage)
 };
 
-// Legacy compatibility: keep MemoryType for older modules (VulkanResources/D3D12Resources)
+// Memory classification kept for VulkanResources compatibility
 enum class MemoryType : uint32_t
 {
     DeviceLocal,
@@ -1118,6 +1152,9 @@ enum class TextureCreateFlags : uint32_t
     None = 0,
     CubeCompatible = 1 << 0,
     ForceArrayView = 1 << 1,
+    // A 3D image at any depth: a depth of 1 alone makes a 2D image. A volume has one layer and
+    // one sample, and no cube or depth-stencil use.
+    Volume = 1 << 2,
 };
 
 // Texture description
@@ -1156,6 +1193,13 @@ inline bool NeedsArrayView(const TextureDesc& desc)
 {
     return desc.arrayLayers > 1u ||
            (desc.flags & TextureCreateFlags::ForceArrayView) != TextureCreateFlags::None;
+}
+
+// Whether the backend makes a 3D image with 3D views. Two ways in: a depth above 1, or
+// the Volume flag, so a shader that declares a 3D image can bind a 1x1x1 stand-in.
+inline bool IsVolumeTexture(const TextureDesc& desc)
+{
+    return desc.depth > 1u || (desc.flags & TextureCreateFlags::Volume) != TextureCreateFlags::None;
 }
 
 // Texture view swizzle and aspect enums
@@ -1255,6 +1299,9 @@ enum class SamplerPreset
     // surface once (a terrain's Planar basemap or orthophoto). LinearClamp stays isotropic, because
     // heightmaps, atlases and LUTs read it as data.
     LinearClampAnisotropic,
+    // Trilinear repeat with no anisotropy: an atlas whose surface keeps each read inside one tile (the
+    // frames of a far form), where an anisotropic footprint reaches past the tile's edge.
+    LinearRepeatIsotropic,
     kCount           // Must be last — used to size the sampler cache array
 };
 
@@ -1317,7 +1364,7 @@ struct DescriptorBinding
     const char* debugName = nullptr;
     uint32_t flags = 0;        // Descriptor binding flags (kDescriptorBinding* constants)
     // Image-binding shape from shader reflection (WebGPU layouts declare view
-    // dimension and storage texel format explicitly; Vulkan/Metal/D3D12
+    // dimension and storage texel format explicitly; Vulkan and Metal
     // ignore these). imageDim: SPIR-V convention (1/2/3 = 1D/2D/3D, 4 = cube).
     uint32_t imageDim = 2;
     bool imageArrayed = false;
@@ -1328,7 +1375,7 @@ struct DescriptorBinding
     // Integer-sampled image (GLSL utexture2D / WGSL texture_2d<u32>), read with
     // texelFetch. A WebGPU layout that leaves this a filterable float rejects
     // the bind outright ("None of the supported sample types (Uint) of
-    // [Texture]"); Vulkan/Metal/D3D12 carry the type on the view and ignore it.
+    // [Texture]"); Vulkan and Metal carry the type on the view and ignore it.
     bool imageIsUnsignedInteger = false;
     // Engine TextureFormat for StorageImage bindings; 0 (Unknown) when the
     // shader declared no format (or reflection was unavailable).
@@ -1352,7 +1399,7 @@ struct DescriptorBinding
     // texelFetch and never with a sampler. WebGPU bakes this into the bind group layout: a layout
     // that leaves it false rejects both the MSAA texture at bind time ("Sample count (4) ...
     // doesn't match expectation (multisampled: 0)") and the shader module itself, whose entry
-    // point declares the multisampled type. Vulkan/Metal/D3D12 carry it on the view and ignore it.
+    // point declares the multisampled type. Vulkan and Metal carry it on the view and ignore it.
     bool imageMultisample = false;
 };
 
@@ -1617,7 +1664,8 @@ struct ColorBlendState
     // hard 0.5 alpha cutoff, so single-sample paths should not enable it.
     bool alphaToCoverageEnable = false;
     std::vector<ColorBlendAttachmentState> attachments;
-    float blendConstants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // All four channels are 0. The default alpha of ColorLinear is 1, so the initializer names it.
+    ColorLinear blendConstants{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct DynamicStateInfo
@@ -1646,10 +1694,12 @@ struct PipelineDesc
     ColorBlendState colorBlendState;
     DynamicStateInfo dynamicState;
 
-    // Optional push constant declaration for pipeline layout caching/dedup
-    // 0 means: use backend policy (Vulkan defaults to 128 bytes if reflection is not present)
+    // Optional push constant declaration; 0 means, on Vulkan: a compute layout takes its shader's block (no block, no
+    // range); a graphics layout holds the push policy size rounded down to 4 bytes (no range when that is 0), and
+    // records the shaders' block if it reflects them (no set layouts given); a mesh layout takes the push policy size.
     uint32_t pushConstantSize = 0;
-    // Stage mask is backend-agnostic numeric; 0 means: use backend policy (Vulkan defaults to ALL stages)
+    // Stage mask is backend-agnostic numeric; 0 means, on Vulkan: the compute stage for compute, all stages for mesh.
+    // Graphics always uses the vertex and fragment stages, whatever the mask.
     uint32_t pushConstantStagesMask = 0;
 
     // Optional: multiple named push constant ranges (packed with 4-byte alignment). If empty, backends use single range from pushConstantSize/mask
@@ -1727,7 +1777,7 @@ struct PipelineDesc
 /**
  * @brief Abstract graphics device interface
  *
- * Provides unified interface for Vulkan and DirectX 12 backends.
+ * Provides a unified interface for Vulkan, Metal, and WebGPU backends.
  * Supports modern GPU-driven rendering with bindless resources.
  *
  * WSI usage (GLFW): When using GLFW for window system integration,
@@ -1783,11 +1833,18 @@ struct DebugResourceInfo
         Texture
     };
     Kind Type = Kind::Buffer;
+    // The texture this row describes. Invalid for buffers and where the backend does not report it.
+    TextureHandle Texture;
     std::string Name;
     uint64_t Bytes = 0;
     uint32_t Width = 0;
     uint32_t Height = 0;
     TextureFormat Format = TextureFormat::Unknown;
+    // 0 and None where the backend does not report them.
+    uint32_t MipLevels = 0;
+    uint32_t ArrayLayers = 0;
+    uint32_t SampleCount = 0;
+    TextureUsage Usage = TextureUsage::None;
 };
 
 // One tracked validation-layer VUID: exact count plus first-occurrence context.
@@ -1825,6 +1882,10 @@ struct ValidationStats
 // profiling or validation layer sitting between the engine and the driver.
 struct AttachedGraphicsTool
 {
+    /// The PurposeBits bit of a validation layer. PurposeBits holds the runtime's own tool purpose flags unchanged;
+    /// on Vulkan this bit is the runtime's validation purpose bit.
+    static constexpr uint32_t kValidationPurposeBit = 0x1u;
+
     std::string Name;
     std::string Version;
     uint32_t    PurposeBits = 0; ///< Raw purpose flags, testable; Purposes is its rendering.
@@ -1915,19 +1976,10 @@ class IDevice
     // handling default to nothing.
     virtual void TickDeviceRecovery() {}
 
-    // Re-provision seam (slice 3a consumes this; slice 2 only defines it). After a
-    // rebuild the device is functional but the upper layers hold dead handles, so
-    // the health sits at AwaitingReprovision and rendering stays suppressed.
-    // Callbacks registered here fire (in registration order) at the end of a
-    // successful RebuildDevice, AFTER the health has moved to AwaitingReprovision
-    // so the device reports IsDeviceUsable() during the callback — a consumer can
-    // create buffers / upload textures to recreate its GPU resources, and (once it
-    // has restored a renderable picture) call NotifyReprovisionComplete() to return
-    // the device to Healthy. Registration is idempotent per `id`, and the callbacks
-    // are kept rather than consumed, so a second rebuild in the same session fires
-    // them again. RegisterPerDeviceCacheCleanup is the opposite-timing counterpart:
-    // it fires BEFORE the GPU objects die, to drop handles rather than recreate them.
-    void RegisterDeviceRebuiltCallback(const char* id, std::function<void(IDevice*)> callback);
+    /// Calls `callback` at the end of each successful RebuildDevice, in registration order; every live registration runs before
+    /// RebuildDevice returns, also after an earlier one moved the device to Healthy. The handle owns the registration; one made
+    /// during a rebuild first runs at the next. Use the render thread: after a reset from another thread returns, its callback can run once.
+    [[nodiscard]] ScopedSubscription RegisterDeviceRebuiltCallback(std::function<void(IDevice*)> callback);
 
     // Signals that the upper-layer re-provision pass has completed: moves the
     // health from AwaitingReprovision back to Healthy so rendering resumes. No-op
@@ -1940,6 +1992,11 @@ class IDevice
     // init. Default base-class impl returns false so non-Vulkan backends don't
     // need to override.
     virtual bool IsDescriptorBufferEnabled() const { return false; }
+
+    /// True when a write to a binding created without update-after-bind is not valid while submitted work still
+    /// uses the set (Vulkan descriptor pools). A caller that rewrites such a set each frame keeps one copy per
+    /// frame slot, or waits for the set's users first.
+    virtual bool DescriptorWriteNeedsRetiredSet() const { return false; }
 
     // Human-readable capability report (no-op by default; backends may override)
     virtual void PrintCapabilityReport() const {}
@@ -1999,11 +2056,21 @@ class IDevice
     // avoid the translation hop.
     PipelineHandle CreatePipeline(const PipelineDesc& desc);
 
-    // Resource destruction
+    /**
+     * @name Resource destruction
+     * A caller may destroy a resource while submitted work still names it. The backend keeps
+     * the GPU object until that work completes and then releases it; teardown and device
+     * rebuild release at once. The handle must not be used after the call. The Vulkan, Metal
+     * and WebGPU backends meet this rule; the Direct3D 12 backend releases at once.
+     */
+    ///@{
     virtual void DestroyBuffer(BufferHandle handle) = 0;
     virtual void DestroyTexture(TextureHandle handle) = 0;
     virtual void DestroySampler(SamplerHandle handle) = 0;
+    /// On Vulkan, Metal and WebGPU the handle reads as dead on return (`IsPipelineAlive` is false)
+    /// and the pipeline object retires later.
     virtual void DestroyPipeline(PipelineHandle handle) = 0;
+    ///@}
     virtual bool IsTextureHandleLive(TextureHandle texture) const
     {
         return texture.IsValid();
@@ -2048,7 +2115,7 @@ class IDevice
     // the bytes are written, as long as the writes complete before the submit
     // that consumes them. Safe to call concurrently from several threads.
     //
-    // Backends whose mapping IS the GPU allocation (Vulkan, Metal, D3D12,
+    // Backends whose mapping IS the GPU allocation (Vulkan, Metal,
     // coherent host-visible memory) have nothing to do — the write already
     // landed, and this is a no-op. WebGPU cannot map GPU memory into the page:
     // MapBuffer hands out a CPU shadow and only declared ranges are copied to
@@ -2086,12 +2153,47 @@ class IDevice
         bool deviceLocal = false;
         bool hostVisible = false;
         bool hostCoherent = false;
+        bool hostCached = false;
         // Index and size of the heap the allocation landed in. Size is what
         // makes the index meaningful across devices.
         uint32_t heapIndex = 0;
         uint64_t heapSizeBytes = 0;
+        // The backend's memory type that holds the allocation.
+        uint32_t memoryTypeIndex = 0;
+        // True when UpdateBuffer copies through a staging buffer; false when it
+        // writes through a host mapping.
+        bool writesStaged = false;
     };
     virtual BufferMemoryResidency GetBufferMemoryResidency(BufferHandle /*handle*/) const { return {}; }
+
+    // One memory heap and the allocator's estimate of this process's use of it.
+    struct MemoryHeapUse
+    {
+        uint64_t sizeBytes = 0;
+        bool deviceLocal = false;
+        uint64_t usageBytes = 0;
+        uint64_t budgetBytes = 0;
+    };
+    // Live buffers with one debug name that share one landing.
+    struct BufferResidencyGroup
+    {
+        std::string name;
+        uint32_t count = 0;
+        uint64_t totalBytes = 0;
+        BufferMemoryResidency residency;
+    };
+    // Where the device's memory goes: per heap, and per group of live buffers,
+    // sorted by name. Built on request; it walks every live buffer.
+    struct MemoryResidencyReport
+    {
+        std::vector<MemoryHeapUse> heaps;
+        std::vector<BufferResidencyGroup> buffers;
+        // Buffers that missed their first-choice memory type since device creation.
+        uint64_t bufferSpillCount = 0;
+    };
+    // Empty when the backend cannot answer. Call it on the device's creating thread: it walks
+    // buffers that only that thread destroys.
+    virtual MemoryResidencyReport GetMemoryResidencyReport() const { return {}; }
 
     // Acceleration-structure backend for the ray-query shadow-mask lane.
     // Null whenever RenderingDeviceCapabilities::supportsRayQuery is false
@@ -2138,7 +2240,6 @@ class IDevice
     //
     // NOTE:
     // - For Vulkan: backed by vkGetSemaphoreCounterValue / vkWaitSemaphores (timeline).
-    // - For D3D12: can be backed by ID3D12Fence GetCompletedValue / SetEventOnCompletion.
     //
     // These helpers are intentionally general-purpose so they can be reused for:
     // - texture/buffer readbacks (UI replays, camera bookmarks, thumbnails)
@@ -2251,6 +2352,11 @@ class IDevice
     // therefore prove the counter moves (drain once, assert +1) before trusting a zero delta.
     virtual uint64_t GetIdleDrainCount() const { return 0; }
 
+    /// Monotonic count of DrawIndexedIndirectCount calls that ran none or only part of their records
+    /// because the backend refused memory for their translated commands or has no indirect-count
+    /// resources. Backends that cannot lose draws that way report 0; WebGPU's walk-limit drops are not counted.
+    virtual uint64_t GetSkippedIndirectDrawCount() const { return 0; }
+
     // Frame management
     virtual bool BeginFrame() = 0;
     virtual void Present() = 0;
@@ -2337,7 +2443,7 @@ class IDevice
         // work, with the GPU parked at its lowest power state the whole time.
         // Read beginFrameWaitMs to tell a stalled frame from a busy one before
         // attributing any of this period to the GPU.
-        // 0 until enough frames have elapsed to compute a delta.
+        // 0 until two frame ends are read, and 0 for a read that is not newer than the last read.
         double frameGpuPeriodMs = 0.0;
     };
     virtual bool GetLastFrameSyncTimings(FrameSyncTimings& /*out*/) const { return false; }
@@ -2431,8 +2537,7 @@ class IDevice
     virtual uint32_t GetSwapchainImageCount() const = 0;
     virtual TextureHandle GetSwapchainImage(uint32_t index) const = 0;
 
-    // Resource management
-    virtual ResourceManager* GetResourceManager() = 0;
+    // GPU queries
     virtual IQueryPool* GetQueryPool() = 0;
 
     // Swapchain integration
@@ -2465,94 +2570,75 @@ class IDevice
     // Write `writes` into `set` as one batch update. Thread-safe for different sets.
     void WriteDescriptorSet(DescriptorSetHandle set, std::span<const DescriptorWrite> writes);
 
-    // Convenience descriptor helpers
+    // Convenience descriptor helpers. Each one writes one resource through UpdateDescriptorSet in an
+    // update that the calling thread uses again, so a steady caller requests no memory.
     void UpdateBufferBinding(DescriptorSetHandle set, uint32_t binding, BufferHandle buffer, size_t offset, size_t size)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.type = DescriptorType::UniformBuffer;
-        upd.buffers = {buffer};
-        upd.bufferOffsets = {offset};
-        upd.bufferRanges = {size};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, 0, DescriptorType::UniformBuffer);
+        upd.buffers.push_back(buffer);
+        upd.bufferOffsets.push_back(offset);
+        upd.bufferRanges.push_back(size);
         UpdateDescriptorSet(set, upd);
     }
-    // Pass size = 0 to bind the whole buffer from `offset` (the backend substitutes the
-    // buffer's actual size). Any non-zero value is used verbatim as the binding range;
-    // range = 0 is illegal per the Vulkan spec (a descriptor's buffer range must be non-zero).
+    // Pass size = 0 to bind the buffer from `offset` to its end. Keep `offset + size` inside the
+    // buffer: the Vulkan backend clamps a larger size to the end, and Metal and WebGPU use it as given.
     void UpdateStorageBufferBinding(DescriptorSetHandle set, uint32_t binding, BufferHandle buffer, size_t offset, size_t size)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.type = DescriptorType::StorageBuffer;
-        upd.buffers = {buffer};
-        upd.bufferOffsets = {offset};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, 0, DescriptorType::StorageBuffer);
+        upd.buffers.push_back(buffer);
+        upd.bufferOffsets.push_back(offset);
         if (size > 0)
-            upd.bufferRanges = {size};
+            upd.bufferRanges.push_back(size);
         UpdateDescriptorSet(set, upd);
     }
     void UpdateImageBinding(DescriptorSetHandle set, uint32_t binding, TextureHandle texture, uint32_t arrayElement = 0)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.arrayElement = arrayElement;
-        upd.type = DescriptorType::Texture;
-        upd.textures = {texture};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, arrayElement, DescriptorType::Texture);
+        upd.textures.push_back(texture);
         UpdateDescriptorSet(set, upd);
     }
     void UpdateImageBinding(DescriptorSetHandle set, uint32_t binding, TextureViewHandle view, uint32_t arrayElement = 0)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.arrayElement = arrayElement;
-        upd.type = DescriptorType::Texture;
-        upd.textureViews = {view};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, arrayElement, DescriptorType::Texture);
+        upd.textureViews.push_back(view);
         UpdateDescriptorSet(set, upd);
     }
     void UpdateStorageImageBinding(DescriptorSetHandle set, uint32_t binding, TextureHandle texture, uint32_t arrayElement = 0)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.arrayElement = arrayElement;
-        upd.type = DescriptorType::StorageImage;
-        upd.textures = {texture};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, arrayElement, DescriptorType::StorageImage);
+        upd.textures.push_back(texture);
         UpdateDescriptorSet(set, upd);
     }
     void UpdateStorageImageBinding(DescriptorSetHandle set, uint32_t binding, TextureViewHandle view, uint32_t arrayElement = 0)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.arrayElement = arrayElement;
-        upd.type = DescriptorType::StorageImage;
-        upd.textureViews = {view};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, arrayElement, DescriptorType::StorageImage);
+        upd.textureViews.push_back(view);
         UpdateDescriptorSet(set, upd);
     }
     void UpdateSamplerBinding(DescriptorSetHandle set, uint32_t binding, SamplerHandle sampler, uint32_t arrayElement = 0)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.arrayElement = arrayElement;
-        upd.type = DescriptorType::Sampler;
-        upd.samplers = {sampler};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, arrayElement, DescriptorType::Sampler);
+        upd.samplers.push_back(sampler);
         UpdateDescriptorSet(set, upd);
     }
     void UpdateCombinedImageSamplerBinding(DescriptorSetHandle set, uint32_t binding, TextureHandle texture, SamplerHandle sampler, uint32_t arrayElement = 0)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.arrayElement = arrayElement;
-        upd.type = DescriptorType::CombinedImageSampler;
-        upd.textures = {texture};
-        upd.samplers = {sampler};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, arrayElement, DescriptorType::CombinedImageSampler);
+        upd.textures.push_back(texture);
+        upd.samplers.push_back(sampler);
         UpdateDescriptorSet(set, upd);
     }
     void UpdateCombinedImageSamplerBinding(DescriptorSetHandle set, uint32_t binding, TextureViewHandle view, SamplerHandle sampler, uint32_t arrayElement = 0)
     {
-        DescriptorSetUpdate upd{};
-        upd.binding = binding;
-        upd.arrayElement = arrayElement;
-        upd.type = DescriptorType::CombinedImageSampler;
-        upd.textureViews = {view};
-        upd.samplers = {sampler};
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, arrayElement, DescriptorType::CombinedImageSampler);
+        upd.textureViews.push_back(view);
+        upd.samplers.push_back(sampler);
+        UpdateDescriptorSet(set, upd);
+    }
+    void UpdateAccelerationStructureBinding(DescriptorSetHandle set, uint32_t binding, TlasSlotHandle tlas)
+    {
+        DescriptorSetUpdate& upd = ReusedBindingUpdate(binding, 0, DescriptorType::AccelerationStructure);
+        upd.accelerationStructures.push_back(tlas);
         UpdateDescriptorSet(set, upd);
     }
     // Array convenience helpers
@@ -2746,6 +2832,9 @@ class IDevice
     // the result is Warm or Failed on return. Thread-safe.
     PipelineBuildState RequestGraphicsPipeline(GraphicsPipelineId id, const PipelineFormatKey& fk);
     PipelineBuildState RequestComputePipeline(ComputePipelineId id);
+    // True when Request*Pipeline hands a build to the pipeline build dispatcher, false when it
+    // builds on the calling thread. An owner that asks ahead of a pipeline's use asks only when true.
+    bool BuildsPipelineRequestsOffCallingThread() const;
 
     // Counts the lookups that found their pipeline still building: Request*Pipeline answers of Pending, and
     // TryGetWarm* misses while the build is queued or running. A caller that draws skips the draw or binds an
@@ -2810,9 +2899,8 @@ class IDevice
     }
     virtual void DebugResetBindCounters() {}
 
-    // Validation-layer telemetry mirroring the DebugBindCounters pattern: exact
-    // per-VUID counts plus first-occurrence context. Empty (Enabled=false) for
-    // backends without a validation layer.
+    // Validation-layer telemetry of this device: exact per-VUID counts of the messages its own
+    // instance reported, plus first-occurrence context. Empty (Enabled=false) without a validation layer.
     virtual ValidationStats GetValidationStats() const
     {
         return {};
@@ -2856,6 +2944,16 @@ class IDevice
         (void)fn;
     }
 
+    // Debug: the list's row for one texture, with the same bytes and skip rule as the
+    // list. Returns false when the handle is not a live texture, or the backend does not
+    // implement it (only Metal does).
+    virtual bool DebugDescribeTexture(TextureHandle texture, DebugResourceInfo& out) const
+    {
+        (void)texture;
+        (void)out;
+        return false;
+    }
+
     // Debug: VRAM bytes attributable to image (texture / render-target) and
     // buffer (vertex/index/uniform/storage) allocations. Returns 0 for
     // backends without per-category tracking. Sum may differ from
@@ -2895,6 +2993,7 @@ class IDevice
         uint64_t DescriptorSetHandle = 0;
         uint32_t SetIndex = 0;
         std::vector<DebugDescriptorBinding> Bindings;
+        std::string BindingsUnavailableReason; // the fix, when the backend recorded no layout for this set; Bindings is then empty
     };
     virtual void DebugSetDescriptorCaptureEnabled(bool enabled, const std::string& passFilter) { (void)enabled; (void)passFilter; }
     virtual bool DebugIsDescriptorCaptureEnabled() const { return false; }
@@ -2920,6 +3019,7 @@ class IDevice
         size_t deferredTextures = 0;
         size_t deferredTextureViews = 0;
         size_t deferredSamplers = 0;
+        size_t deferredPipelines = 0;
         // Upload staging buffers awaiting their transfer-timeline value. Counted
         // apart from deferredBuffers because they retire on a different signal:
         // the transfer timeline, not the per-queue destroy tags. A climb here and
@@ -3050,7 +3150,7 @@ class IDevice
     // TextureDesc::usage)? Every backend answers for itself; there is no
     // permissive default, because a default of "supported" is how a missing
     // override reads as a capability. CreateTexture consults it through
-    // TextureFormatSupportGate, so a backend that answers NO must also refuse
+    // TextureFormatSupportGateRefuses, so a backend that answers NO must also refuse
     // the create.
     virtual bool IsTextureFormatSupported(TextureFormat format, uint32_t usageFlags) const = 0;
 
@@ -3109,7 +3209,7 @@ class IDevice
     void InvokePerDeviceCacheCleanups();
     // Advance the descriptor-set cache one frame and destroy the sets not used for more than
     // kFramesKeptAfterLastUse frames. Backends call this once a frame, when the slot's previous frame is done: Metal
-    // at a frame's end and WebGPU in BeginFrame, after the transient-set recycle; Vulkan after the slot fence; D3D12 (no fences) first.
+    // at a frame's end, WebGPU in BeginFrame after transient-set recycle, and Vulkan after the slot fence.
     void AgeCachedDescriptorSets();
     // Stop returning the cached sets that bind this resource. Backends call these first in
     // each Destroy* of a resource that a set can bind.
@@ -3125,6 +3225,12 @@ class IDevice
     void SetLastGraphicsPipelineFailure(std::string message) const;
 
   private:
+    // DescriptorWriter sends its single writes through ReusedBindingUpdate too.
+    friend class DescriptorWriter;
+    // The calling thread's update for one write of a helper or of DescriptorWriter: its fields set, its lists
+    // empty with their storage kept. Valid until the thread's next such write; a backend reads it only during the call.
+    static DescriptorSetUpdate& ReusedBindingUpdate(uint32_t binding, uint32_t arrayElement, DescriptorType type);
+
     // One build of a pipeline-cache key: what it builds, the build-table ticket
     // it runs under, and the cache's invalidation epoch when it was asked for
     // (an invalidation after that refuses its publish).
@@ -3176,14 +3282,26 @@ class IDevice
     mutable std::atomic<uint64_t> m_BuildingPipelineLookups{0};
     mutable std::mutex m_PipelineBuildDispatcherMutex;
     std::shared_ptr<const PipelineBuildDispatcher> m_PipelineBuildDispatcher;
+    // True while m_PipelineBuildDispatcher is set. Written under its mutex; read without a lock.
+    std::atomic<bool> m_HasPipelineBuildDispatcher{false};
 
     // (id, cleanup) pairs; linear scan — registrations are few and one-time.
     std::mutex m_PerDeviceCacheCleanupMutex;
     std::vector<std::pair<std::string, std::function<void(IDevice*)>>> m_PerDeviceCacheCleanups;
-    // (id, callback) pairs fired on each successful device rebuild. Kept across
-    // rebuilds (a session may lose the device more than once); linear scan.
-    std::mutex m_DeviceRebuiltCallbackMutex;
-    std::vector<std::pair<std::string, std::function<void(IDevice*)>>> m_DeviceRebuiltCallbacks;
+    // The device-rebuilt callbacks in registration order, kept across rebuilds. Shared-owned so a
+    // subscription's late unregister touches only this block, never a destroyed device (ScopedSubscription).
+    struct DeviceRebuiltCallbacks
+    {
+        struct Entry
+        {
+            uint64_t Handle = 0;
+            std::function<void(IDevice*)> Callback;
+        };
+        std::mutex Mutex;
+        std::vector<Entry> Entries;
+        uint64_t NextHandle = 1;
+    };
+    std::shared_ptr<DeviceRebuiltCallbacks> m_DeviceRebuiltCallbacks = std::make_shared<DeviceRebuiltCallbacks>();
     mutable std::mutex m_GraphicsPipelineFailureMutex;
     mutable std::string m_LastGraphicsPipelineFailure;
     // The sets GetOrCreateDescriptorSet built, by content (Source/Core/DescriptorSetCache.h).

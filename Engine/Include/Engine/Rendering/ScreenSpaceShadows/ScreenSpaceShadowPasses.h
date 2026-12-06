@@ -36,7 +36,8 @@ class ScreenSpaceShadowPasses
     // Forgets it without destroying it; the next pass recreates it.
     void OnDeviceRebuilt() { m_Sampler = {}; }
     // Asks the device (IDevice::RequestComputePipeline) for the four pipelines that DeclareMaskPass
-    // uses. A paused view calls it, so the mask of its first live frame builds no pipeline.
+    // uses. The world node's hook calls it for a paused view and for a live view whose passes changed;
+    // DeclareMaskPass asks for them itself.
     void RequestPipelines();
     Rendering::RenderGraph::RGTexture DeclareMaskPass(
         Rendering::RenderGraph::RGFrame& frame, uint32_t viewId,
@@ -55,7 +56,10 @@ class ScreenSpaceShadowPasses
     Rendering::ComputePipelineId m_MatchPipeline{};
     std::unique_ptr<Rendering::ShaderMeta> m_MatchMeta;
     Rendering::DescriptorSetLayoutDesc m_MatchLayout{};
-    bool LoadShader();
+    // Interns the four pass pipelines and asks the device for them; builds none on the calling thread.
+    // The passes take them at record, after the build in flight if it has not landed. False when a
+    // pipeline cannot be interned or its build failed: the view then takes no mask.
+    bool RequestPassPipelines();
     // Interns the four pass pipelines once. Builds no backend pipeline.
     bool InternPipelines();
     bool InternPassPipeline(const char* path, Rendering::ComputePipelineId& pipeline,

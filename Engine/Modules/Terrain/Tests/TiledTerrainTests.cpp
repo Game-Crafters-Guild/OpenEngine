@@ -96,14 +96,10 @@ TEST_F(TiledTerrainFixture, LoadTile_CreatesHeightfield)
     ASSERT_NE(tile, nullptr);
     EXPECT_TRUE(TerrainService::Get().IsTileLoaded(handle, coord));
 
-    EXPECT_FALSE(tile->Heightfield.IsEmpty());
+    EXPECT_FALSE(tile->Heightfield().IsEmpty());
     EXPECT_TRUE(tile->HeightfieldDirty);
     EXPECT_GT(tile->SplatmapWidth, 0u);
     EXPECT_FALSE(tile->Splatmap.empty());
-
-    // Tile world origin should match its grid position.
-    EXPECT_FLOAT_EQ(tile->WorldOriginX, data->WorldOriginX);
-    EXPECT_FLOAT_EQ(tile->WorldOriginZ, data->WorldOriginZ);
 
     TerrainService::Get().DestroyTiledTerrain(handle);
 }
@@ -135,32 +131,6 @@ TEST_F(TiledTerrainFixture, RevisionTracksTileMutations)
 
     TerrainService::Get().UnloadTile(handle, {0, 0});
     EXPECT_GT(data->Revision, afterHeightfield);
-
-    TerrainService::Get().DestroyTiledTerrain(handle);
-}
-
-TEST_F(TiledTerrainFixture, LoadTile_DifferentCoords_DifferentOrigins)
-{
-    TiledTerrainConfig config{};
-    config.WorldSizeX = 8192.0f;
-    config.WorldSizeZ = 8192.0f;
-    config.HeightScale = 128.0f;
-    config.SamplesPerMeter = 2.0f;
-    config.PatchGridSize = 32;
-
-    auto handle = TerrainService::Get().CreateTiledTerrain(config);
-    auto* data = TerrainService::Get().GetTiledTerrainData(handle);
-    ASSERT_NE(data, nullptr);
-    ASSERT_GE(data->Config.TilesPerAxisX, 2u);
-
-    auto* tile00 = TerrainService::Get().LoadTile(handle, {0, 0});
-    auto* tile10 = TerrainService::Get().LoadTile(handle, {1, 0});
-    ASSERT_NE(tile00, nullptr);
-    ASSERT_NE(tile10, nullptr);
-
-    // Tile (1,0) should be offset by one tile world size in X.
-    EXPECT_FLOAT_EQ(tile10->WorldOriginX, tile00->WorldOriginX + data->Config.TileWorldSize);
-    EXPECT_FLOAT_EQ(tile10->WorldOriginZ, tile00->WorldOriginZ);
 
     TerrainService::Get().DestroyTiledTerrain(handle);
 }
@@ -243,15 +213,15 @@ TEST_F(TiledTerrainFixture, AdjacentTiles_HeightfieldBoundaryMatch)
     ASSERT_NE(tile00, nullptr);
     ASSERT_NE(tile10, nullptr);
 
-    const uint32 w = tile00->Heightfield.GetWidth();
-    const uint32 h = tile00->Heightfield.GetHeight();
+    const uint32 w = tile00->Heightfield().GetWidth();
+    const uint32 h = tile00->Heightfield().GetHeight();
 
     // Right edge of tile(0,0) == left edge of tile(1,0)
     uint32 mismatches = 0;
     for (uint32 z = 0; z < h; ++z)
     {
-        const float32 a = tile00->Heightfield.GetSample(w - 1, z);
-        const float32 b = tile10->Heightfield.GetSample(0, z);
+        const float32 a = tile00->Heightfield().GetSample(w - 1, z);
+        const float32 b = tile10->Heightfield().GetSample(0, z);
         if (std::abs(a - b) > 1e-6f)
         {
             ++mismatches;
@@ -285,15 +255,15 @@ TEST_F(TiledTerrainFixture, AdjacentTiles_HeightfieldBoundaryMatch_Z)
     ASSERT_NE(tile00, nullptr);
     ASSERT_NE(tile01, nullptr);
 
-    const uint32 w = tile00->Heightfield.GetWidth();
-    const uint32 h = tile00->Heightfield.GetHeight();
+    const uint32 w = tile00->Heightfield().GetWidth();
+    const uint32 h = tile00->Heightfield().GetHeight();
 
     // Bottom edge of tile(0,0) == top edge of tile(0,1)
     uint32 mismatches = 0;
     for (uint32 x = 0; x < w; ++x)
     {
-        const float32 a = tile00->Heightfield.GetSample(x, h - 1);
-        const float32 b = tile01->Heightfield.GetSample(x, 0);
+        const float32 a = tile00->Heightfield().GetSample(x, h - 1);
+        const float32 b = tile01->Heightfield().GetSample(x, 0);
         if (std::abs(a - b) > 1e-6f)
             ++mismatches;
     }
@@ -316,13 +286,13 @@ TEST_F(TiledTerrainFixture, LoadTile_DeterministicNoise)
 
     auto* tile1 = TerrainService::Get().LoadTile(handle, {0, 0});
     ASSERT_NE(tile1, nullptr);
-    float32 sample1 = tile1->Heightfield.GetSample(10, 10);
+    float32 sample1 = tile1->Heightfield().GetSample(10, 10);
 
     // Unload and reload — should get the same noise.
     TerrainService::Get().UnloadTile(handle, {0, 0});
     auto* tile2 = TerrainService::Get().LoadTile(handle, {0, 0});
     ASSERT_NE(tile2, nullptr);
-    float32 sample2 = tile2->Heightfield.GetSample(10, 10);
+    float32 sample2 = tile2->Heightfield().GetSample(10, 10);
 
     EXPECT_FLOAT_EQ(sample1, sample2) << "Noise should be deterministic per tile coord";
 

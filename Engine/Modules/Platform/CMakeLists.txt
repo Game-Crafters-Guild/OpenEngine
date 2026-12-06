@@ -16,7 +16,7 @@ if(NOT EMSCRIPTEN)
 	list(APPEND PLATFORM_SOURCES
 		Source/Window.cpp
 		Source/Display/Display.cpp
-		Source/Clipboard.cpp
+		Source/Clipboard/Clipboard.cpp
 		Source/Shell.cpp
 		Source/HttpClient.cpp
 	)
@@ -28,7 +28,7 @@ list(APPEND PLATFORM_SOURCES Source/ContextMenu/ContextMenuBuilder.cpp)
 # The request-header rule both HttpClient backends apply.
 list(APPEND PLATFORM_SOURCES Source/HttpHeaderRules.cpp)
 
-# A child process's environment, built from this process's: every platform.
+# A child process's environment, built from this process's, and the program search: every platform.
 list(APPEND PLATFORM_SOURCES Source/Process.cpp)
 
 # The secret store (Platform/SecretStore.h): the name and value rules on every platform; the
@@ -44,6 +44,14 @@ if(APPLE)
 	set_source_files_properties(Source/SpeechInput_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
 	list(APPEND PLATFORM_SOURCES Source/SpeechInput_Stub.cpp)
+endif()
+
+# Images on the clipboard (Platform/Clipboard.h, ReadClipboardImage): read on Windows, a stub that
+# reports them not supported everywhere else.
+if(WIN32)
+	list(APPEND PLATFORM_SOURCES Source/Clipboard/ClipboardImage_Win32.cpp Source/Clipboard/ClipboardBitmap.cpp)
+else()
+	list(APPEND PLATFORM_SOURCES Source/Clipboard/ClipboardImage_Stub.cpp)
 endif()
 
 # Platform-specific sources
@@ -71,7 +79,7 @@ if(EMSCRIPTEN)
 		Source/SystemFonts/SystemFonts_Web.cpp
 		Source/Toolbar/Toolbar_Stub.cpp
 		Source/ContextMenu/ContextMenu_Stub.cpp
-		Source/Clipboard_Web.cpp
+		Source/Clipboard/Clipboard_Web.cpp
 		Source/Shell_Web.cpp
 		Source/WebView/WebView_Web.cpp
 		Source/WebEnvironment_Web.cpp
@@ -86,6 +94,7 @@ elseif (WIN32)
 		Source/Toolbar/WindowFrame_Win32.cpp
 		Source/ContextMenu/ContextMenu_Win32.cpp
 		Source/MenuIconBitmap_Win32.cpp
+		Source/ProgramLaunch_Win32.cpp
 		Source/Theme_Win32.cpp
         Source/SystemFonts/SystemFonts_Win32.cpp
         Source/SystemMetrics/SystemMetrics_Win32.cpp
@@ -94,6 +103,7 @@ elseif (WIN32)
 		Source/WebView/WebViewState.cpp
 		Source/WebView/WebViewEnvironment_Win32.cpp
 		Source/SecretStore/SecretStore_Win32.cpp
+		Source/FileDrag/FileDropTarget_Win32.cpp
 	)
 elseif(APPLE)
 	list(APPEND PLATFORM_SOURCES
@@ -104,6 +114,7 @@ elseif(APPLE)
         Source/SystemMetrics/SystemMetrics_mac.mm
         Source/Shell_mac.mm
         Source/ScreenColor_mac.mm
+        Source/Window_mac.mm
         Source/Display/Display_mac.mm
         Source/Display/DisplayChangeListener_mac.mm
 		Source/WebView/WebView_mac.mm
@@ -301,6 +312,17 @@ if(BUILD_TESTING)
     add_test(NAME PlatformClientToolbarTests COMMAND PlatformClientToolbarTests)
     set_tests_properties(PlatformClientToolbarTests PROPERTIES RUN_SERIAL TRUE)
 
+    # WindowDesc::FocusOnShow: a window that a tool starts shows without the focus.
+    add_executable(PlatformWindowFocusTests Tests/WindowFocusOnShowTests.cpp)
+    target_link_libraries(PlatformWindowFocusTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+    if(NOT EMSCRIPTEN)
+        target_link_libraries(PlatformWindowFocusTests PRIVATE glfw)
+    endif()
+    ge_set_output_tests(PlatformWindowFocusTests)
+    ge_stage_runtime_dependencies(PlatformWindowFocusTests)
+    add_test(NAME PlatformWindowFocusTests COMMAND PlatformWindowFocusTests)
+    set_tests_properties(PlatformWindowFocusTests PROPERTIES RUN_SERIAL TRUE)
+
     if(APPLE)
         add_executable(PlatformToolbarMacTests Tests/ToolbarMacTests.mm)
         set_target_properties(PlatformToolbarMacTests PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
@@ -309,6 +331,15 @@ if(BUILD_TESTING)
         ge_stage_runtime_dependencies(PlatformToolbarMacTests)
         add_test(NAME PlatformToolbarMacTests COMMAND PlatformToolbarMacTests)
         set_tests_properties(PlatformToolbarMacTests PROPERTIES RUN_SERIAL TRUE)
+
+        # Window::Initialize on macOS registers ApplePersistenceIgnoreState = YES before AppKit starts.
+        add_executable(PlatformWindowMacTests Tests/WindowMacTests.mm)
+        set_target_properties(PlatformWindowMacTests PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
+        target_link_libraries(PlatformWindowMacTests PRIVATE Engine GTest::gtest GTest::gtest_main "-framework Cocoa")
+        ge_set_output_tests(PlatformWindowMacTests)
+        ge_stage_runtime_dependencies(PlatformWindowMacTests)
+        add_test(NAME PlatformWindowMacTests COMMAND PlatformWindowMacTests)
+        set_tests_properties(PlatformWindowMacTests PROPERTIES RUN_SERIAL TRUE)
     endif()
 
     if (WIN32)
@@ -321,6 +352,15 @@ if(BUILD_TESTING)
         set_tests_properties(PlatformTitleBarTests PROPERTIES RUN_SERIAL TRUE)
 
         target_sources(PlatformContextMenuTests PRIVATE Tests/MenuIconBitmapTests.cpp)
+
+        # The clipboard's bitmap made a BMP file (Source/Clipboard/ClipboardBitmap.h) and decoded by the Image
+        # module, from bytes the test builds: the system clipboard is never read or written.
+        add_executable(PlatformClipboardTests Tests/ClipboardBitmapTests.cpp)
+        target_include_directories(PlatformClipboardTests PRIVATE Source)
+        target_link_libraries(PlatformClipboardTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+        ge_set_output_tests(PlatformClipboardTests)
+        ge_stage_runtime_dependencies(PlatformClipboardTests)
+        add_test(NAME PlatformClipboardTests COMMAND PlatformClipboardTests)
 
         # A PNG with partial alpha and one SVG of the editor's artwork, staged at
         # the same relative path the editor mount uses, so the test resolves
@@ -394,8 +434,8 @@ if(BUILD_TESTING)
     add_test(NAME PlatformCapabilitiesTests COMMAND PlatformCapabilitiesTests)
 
     # The loopback HTTP server (TestSupport/LoopbackServer.h) every suite that
-    # drives HttpClient end to end serves its replies from. INTERFACE = include
-    # dir and the socket library only.
+    # drives HttpClient end to end serves its replies from, and the open-descriptor
+    # count (TestSupport/OpenDescriptors.h). INTERFACE = include dir and the socket library only.
     add_library(PlatformTestSupport INTERFACE)
     target_include_directories(PlatformTestSupport INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/TestSupport)
     if (WIN32)
@@ -422,8 +462,11 @@ if(BUILD_TESTING)
     ge_stage_runtime_dependencies(PlatformHttpClientTests)
     add_test(NAME PlatformHttpClientTests COMMAND PlatformHttpClientTests)
 
+    # The environment switches, and the program search over folders the tests build (never PATH's).
     add_executable(PlatformEnvironmentTests
         Tests/EnvironmentTests.cpp
+        Tests/ProgramSearchTests.cpp
+        Tests/ProgramLaunchTests.cpp
     )
 
     target_link_libraries(PlatformEnvironmentTests
@@ -432,6 +475,7 @@ if(BUILD_TESTING)
             GTest::gtest
             GTest::gtest_main
     )
+    target_include_directories(PlatformEnvironmentTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests Source) # CaseSensitiveVolume.h, ProgramLaunch_Win32.h
 
     ge_set_output_tests(PlatformEnvironmentTests)
     ge_stage_runtime_dependencies(PlatformEnvironmentTests)
@@ -538,6 +582,16 @@ if(BUILD_TESTING)
         ge_stage_runtime_dependencies(PlatformWindowButtonTests)
         add_test(NAME PlatformWindowButtonTests COMMAND PlatformWindowButtonTests)
         set_tests_properties(PlatformWindowButtonTests PROPERTIES RUN_SERIAL TRUE)
+
+        # The system drop target: a window registers it in place of GLFW's drop message, and a
+        # fake data object drives its callbacks. No test starts a real system drag.
+        add_executable(PlatformFileDropTests Tests/FileDropTargetTests.cpp)
+        target_include_directories(PlatformFileDropTests PRIVATE Source)
+        target_link_libraries(PlatformFileDropTests PRIVATE Engine glfw User32 ole32 GTest::gtest GTest::gtest_main)
+        ge_set_output_tests(PlatformFileDropTests)
+        ge_stage_runtime_dependencies(PlatformFileDropTests)
+        add_test(NAME PlatformFileDropTests COMMAND PlatformFileDropTests)
+        set_tests_properties(PlatformFileDropTests PROPERTIES RUN_SERIAL TRUE)
     endif()
 endif()
 

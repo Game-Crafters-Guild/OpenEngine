@@ -1,8 +1,12 @@
 #pragma once
 
+#include "Rendering/Core/Device.h"
+#include "Types/ParseNumber.h"
+
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -23,6 +27,7 @@ namespace Rendering
 //                                        on frame #N — exercises the Hung path on
 //                                        any platform, including Windows where the
 //                                        real fence wait is infinite (test-only).
+//   GE_VK_FORCE_BEGINFRAME_TIMEOUT=<N>:<K>   with K > 0, K consecutive timeouts from frame #N
 //   GE_VK_FORCE_GPU_HANG=<N>             submit a genuinely non-terminating compute
 //                                        dispatch on frame #N — a REAL Windows TDR
 //                                        (adapter reset -> genuine VK_ERROR_DEVICE_LOST),
@@ -37,11 +42,18 @@ namespace Rendering
 //   GE_VK_FORCE_ACQUIRE_SUBOPTIMAL=<N>:acquire  same, but the present reports the
 //                                        driver's own result (a driver that flags only
 //                                        the acquire).
+//   GE_VK_FORCE_ACQUIRE_TIMEOUT=<N>      the Nth swapchain acquire returns VK_TIMEOUT
+//                                        without the driver call, so BeginFrame skips
+//                                        that one frame as after a real timeout.
+//   GE_VK_FORCE_IMAGE_VIEW_FAILURE=<name>  fail the image view create of every
+//                                        texture whose debug name is <name>.
+//   GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE=<N>  with N > 0, fail every swapchain create, in the
+//                                        job and on the calling thread, without the driver call.
 //
-// Zero cost unless configured: each injecting site is gated on a cached field,
-// and the frame/submit/acquire counters advance only while their hook is set.
-// The config is parsed once at device Initialize and cached; no env read on any
-// hot path.
+// The device reads the variables once at Initialize, and only when its host sets
+// DeviceDesc::allowFaultInjectionFromEnvironment; an exported game never sets it.
+// Each injecting site reads the cached config; no env read on any hot path.
+// The frame, submit and acquire counters advance only while their hook is set.
 // Frame and submit ordinals are 1-based (first BeginFrame / first graphics
 // submit is #1), so a target of 0 (unset / malformed) never fires.
 struct VulkanFaultInjection
@@ -72,10 +84,17 @@ struct VulkanFaultInjection
     uint64_t acquireSuboptimalEvery = 0;
     // False for the ":acquire" form: the forced acquire's present is left untouched.
     bool acquireSuboptimalAlsoPresent = true;
+    // GE_VK_FORCE_ACQUIRE_TIMEOUT: 0 = off; otherwise the 1-based acquire ordinal that times out.
+    uint64_t acquireTimeoutAt = 0;
+    // GE_VK_FORCE_IMAGE_VIEW_FAILURE: empty = off.
+    std::string imageViewFailureName;
+    // GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE: false = off.
+    bool swapchainCreateFailure = false;
 
     bool Active() const noexcept
     {
-        return lostMode != LostMode::None || timeoutEnabled || hangEnabled || acquireSuboptimalEvery > 0;
+        return lostMode != LostMode::None || timeoutEnabled || hangEnabled || acquireSuboptimalEvery > 0 ||
+               acquireTimeoutAt > 0 || !imageViewFailureName.empty() || swapchainCreateFailure;
     }
 
     // Frame mode fires on the first graphics submit at or after the target frame
@@ -106,6 +125,15 @@ struct VulkanFaultInjection
     {
         return acquireSuboptimalEvery > 0 && acquireOrdinal % acquireSuboptimalEvery == 0;
     }
+    // acquireOrdinal counts every acquire call, 1-based.
+    bool ShouldForceAcquireTimeout(uint64_t acquireOrdinal) const noexcept
+    {
+        return acquireTimeoutAt > 0 && acquireOrdinal == acquireTimeoutAt;
+    }
+    bool ShouldForceImageViewFailure(const std::string& textureName) const noexcept
+    {
+        return !imageViewFailureName.empty() && textureName == imageViewFailureName;
+    }
     // Consume the fired AtFrame/AtSubmit target: arm the next queued frame target if
     // any (repeat-loss), else disarm. Called once per fired loss.
     void ConsumeLostTarget() noexcept
@@ -122,20 +150,31 @@ struct VulkanFaultInjection
     }
 };
 
+// One ordinal of an entry: the whole text is a decimal number (ParseUnsigned). Any other
+// text gives 0, and an ordinal of 0 leaves its entry off.
+inline uint64_t ParseFaultOrdinal(std::string_view text)
+{
+    return ParseUnsigned(text).value_or(0);
+}
+
 // Pure parse (unit-testable). The arguments are the raw env strings (nullptr when
-// unset). A parsed ordinal of 0 disables that hook.
+// unset). Each entry is split at its separators first; an entry with a part that is
+// not an ordinal above 0 stays off.
 inline VulkanFaultInjection ParseFaultInjection(const char* forceLost, const char* forceTimeout,
                                                 const char* forceHang = nullptr,
-                                                const char* forceAcquireSuboptimal = nullptr)
+                                                const char* forceAcquireSuboptimal = nullptr,
+                                                const char* forceImageViewFailure = nullptr,
+                                                const char* forceSwapchainCreateFailure = nullptr,
+                                                const char* forceAcquireTimeout = nullptr)
 {
     VulkanFaultInjection cfg;
     if (forceLost != nullptr && forceLost[0] != '\0')
     {
-        static const char* kSubmitPrefix = "submit:";
-        const size_t prefixLen = std::strlen(kSubmitPrefix);
-        if (std::strncmp(forceLost, kSubmitPrefix, prefixLen) == 0)
+        const std::string_view text = forceLost;
+        constexpr std::string_view kSubmitPrefix = "submit:";
+        if (text.substr(0, kSubmitPrefix.size()) == kSubmitPrefix)
         {
-            const uint64_t n = std::strtoull(forceLost + prefixLen, nullptr, 10);
+            const uint64_t n = ParseFaultOrdinal(text.substr(kSubmitPrefix.size()));
             if (n > 0)
             {
                 cfg.lostMode = VulkanFaultInjection::LostMode::AtSubmit;
@@ -144,81 +183,84 @@ inline VulkanFaultInjection ParseFaultInjection(const char* forceLost, const cha
         }
         else
         {
-            // Comma-separated frame targets (N1,N2,...): first arms the loss, the rest
-            // queue for repeat-loss (re-entry) testing. Non-positive / malformed entries
-            // are skipped; a strictly-increasing sequence is expected.
-            const char* p = forceLost;
-            char* end = nullptr;
-            bool first = true;
-            for (;;)
+            // Comma-separated frame targets (N1,N2,...): the first arms the loss, the rest
+            // queue for repeat-loss (re-entry) testing. A strictly-increasing sequence is expected.
+            std::vector<uint64_t> targets;
+            for (const std::string_view part : Split(text, ','))
             {
-                const uint64_t n = std::strtoull(p, &end, 10);
-                if (end != p && n > 0)
+                const uint64_t n = ParseFaultOrdinal(part);
+                if (n == 0)
                 {
-                    if (first)
-                    {
-                        cfg.lostMode = VulkanFaultInjection::LostMode::AtFrame;
-                        cfg.lostTarget = n;
-                        first = false;
-                    }
-                    else
-                    {
-                        cfg.lostExtraTargets.push_back(n);
-                    }
-                }
-                if (end == nullptr || *end == '\0')
+                    targets.clear();
                     break;
-                p = end + 1; // skip the comma (or any single separator)
+                }
+                targets.push_back(n);
+            }
+            if (!targets.empty())
+            {
+                cfg.lostMode = VulkanFaultInjection::LostMode::AtFrame;
+                cfg.lostTarget = targets.front();
+                cfg.lostExtraTargets.assign(targets.begin() + 1, targets.end());
             }
         }
     }
     if (forceTimeout != nullptr && forceTimeout[0] != '\0')
     {
         // "N" or "N:K" — K consecutive frames of forced timeout (sustained Hung).
-        char* end = nullptr;
-        const uint64_t n = std::strtoull(forceTimeout, &end, 10);
-        if (n > 0)
+        const std::string_view text = forceTimeout;
+        const size_t colon = text.find(':');
+        const uint64_t n = ParseFaultOrdinal(text.substr(0, colon));
+        const uint64_t k = colon == std::string_view::npos ? 1 : ParseFaultOrdinal(text.substr(colon + 1));
+        if (n > 0 && k > 0)
         {
             cfg.timeoutEnabled = true;
             cfg.timeoutFrame = n;
-            if (end != nullptr && *end == ':')
-            {
-                const uint64_t k = std::strtoull(end + 1, nullptr, 10);
-                if (k > 0)
-                    cfg.timeoutFrames = k;
-            }
+            cfg.timeoutFrames = k;
         }
     }
-    if (forceHang != nullptr && forceHang[0] != '\0')
+    if (forceHang != nullptr)
     {
-        const uint64_t n = std::strtoull(forceHang, nullptr, 10);
+        const uint64_t n = ParseFaultOrdinal(forceHang);
         if (n > 0)
         {
             cfg.hangEnabled = true;
             cfg.hangFrame = n;
         }
     }
-    if (forceAcquireSuboptimal != nullptr && forceAcquireSuboptimal[0] != '\0')
+    if (forceAcquireSuboptimal != nullptr)
     {
-        // Exactly "N" or "N:acquire"; any other suffix leaves the hook off.
-        char* end = nullptr;
-        const uint64_t n = std::strtoull(forceAcquireSuboptimal, &end, 10);
-        const bool acquireOnly = std::strcmp(end, ":acquire") == 0;
-        if (n > 0 && (*end == '\0' || acquireOnly))
+        // Exactly "N" or "N:acquire"; any other text leaves the hook off.
+        const std::string_view text = forceAcquireSuboptimal;
+        const size_t colon = text.find(':');
+        const uint64_t n = ParseFaultOrdinal(text.substr(0, colon));
+        const bool acquireOnly = colon != std::string_view::npos && text.substr(colon + 1) == "acquire";
+        if (n > 0 && (colon == std::string_view::npos || acquireOnly))
         {
             cfg.acquireSuboptimalEvery = n;
             cfg.acquireSuboptimalAlsoPresent = !acquireOnly;
         }
     }
+    if (forceImageViewFailure != nullptr)
+        cfg.imageViewFailureName = forceImageViewFailure;
+    if (forceSwapchainCreateFailure != nullptr)
+        cfg.swapchainCreateFailure = ParseFaultOrdinal(forceSwapchainCreateFailure) > 0;
+    if (forceAcquireTimeout != nullptr)
+        cfg.acquireTimeoutAt = ParseFaultOrdinal(forceAcquireTimeout);
     return cfg;
 }
 
-inline VulkanFaultInjection FaultInjectionFromEnv()
+// The config a device runs with: the environment's when its host allows it, else none.
+inline VulkanFaultInjection FaultInjectionFromEnv(const DeviceDesc& desc)
 {
+    if (!desc.allowFaultInjectionFromEnvironment)
+        return {};
     return ParseFaultInjection(std::getenv("GE_VK_FORCE_DEVICE_LOST"),
                                std::getenv("GE_VK_FORCE_BEGINFRAME_TIMEOUT"),
                                std::getenv("GE_VK_FORCE_GPU_HANG"),
-                               std::getenv("GE_VK_FORCE_ACQUIRE_SUBOPTIMAL"));
+                               std::getenv("GE_VK_FORCE_ACQUIRE_SUBOPTIMAL"),
+                               std::getenv("GE_VK_FORCE_IMAGE_VIEW_FAILURE"),
+                               std::getenv("GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE"),
+                               std::getenv("GE_VK_FORCE_ACQUIRE_TIMEOUT"));
 }
 
 } // namespace Rendering

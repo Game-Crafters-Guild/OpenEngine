@@ -165,7 +165,6 @@ struct TimeCompositeModel
 // JSON serialization for the .timeline asset format. Schema is intentionally
 // flat and human-readable — referenced clips are stored by GUID string so the
 // timeline asset round-trips through the AssetCore registry like any other.
-class TimelineAsset;
 const char* CompositeTrackTypeToString(CompositeTrackType type);
 const char* CompositeTrackTypeDisplayName(CompositeTrackType type);
 CompositeTrackType CompositeTrackTypeFromString(const std::string& type);

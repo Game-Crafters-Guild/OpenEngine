@@ -7,11 +7,6 @@
 #include <string_view>
 #include <vector>
 
-namespace GameEngine
-{
-class GUID;
-} // namespace GameEngine
-
 namespace GameEngine::Scene
 {
 struct SceneReadContext;
@@ -21,24 +16,21 @@ struct SceneWriteContext;
 
 namespace GameEngine::AIECS
 {
-class AiRegistry;
 
-/// The newest program whose AiProgram::StableId is `stableId`, or AiAgent::kNoProgram. A null id
-/// finds no program.
-uint16 FindProgramByStableId(const AiRegistry& registry, const GUID& stableId);
+/// The scene text of a record subject or owner: an entity reference when `isEntity`, else the number.
+std::string FormatAiValue(const Scene::SceneWriteContext& ctx, uint64 value, bool isEntity);
 
-/// The scene text of a cell or a record subject: an entity reference when `isEntity`, else the number.
-std::string FormatAiValue(const Scene::SceneWriteContext& ctx, uint32 value, bool isEntity);
-
-/// The scene text "[a, b, ...]" of `values`; the values at `entityIndices` are entity references.
+/// The scene text "[a, b, ...]" of `values`. The two cells from each of `entityCells` save as one entity
+/// reference (WriteEntityCells); the other cells save as numbers.
 std::string FormatAiValues(const Scene::SceneWriteContext& ctx, std::span<const uint32> values,
-                           std::span<const uint16> entityIndices);
+                           std::span<const uint16> entityCells);
 
 /// Reads one item that FormatAiValue wrote. An entity reference gives the id of the loaded entity,
-/// or the id of an invalid handle when the entity is not in the load.
-bool ReadAiValue(const Scene::SceneReadContext& ctx, const Scene::SceneValue& item, uint32& out);
+/// or 0 when the entity is not in the load.
+bool ReadAiValue(const Scene::SceneReadContext& ctx, const Scene::SceneValue& item, uint64& out);
 
-/// Reads the list that FormatAiValues wrote, with at most `maxCount` values.
+/// Reads the list that FormatAiValues wrote into at most `maxCount` cells. A number fills one cell, and
+/// an entity reference fills two.
 bool ReadAiValues(const Scene::SceneReadContext& ctx, std::string_view text, size_t maxCount, std::vector<uint32>& out,
                   std::string* outError);
 

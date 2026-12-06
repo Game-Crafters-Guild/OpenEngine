@@ -19,11 +19,9 @@ namespace
 // True when `a` and `b` ask a requester for the same pages: every member equal.
 bool SameCamera(const PageRequestCamera& a, const PageRequestCamera& b)
 {
-    const Mathematics::Vector3& p = a.Position;
     const Mathematics::Vector3& f = a.Forward;
-    return p.x == b.Position.x && p.y == b.Position.y && p.z == b.Position.z && f.x == b.Forward.x &&
-           f.y == b.Forward.y && f.z == b.Forward.z && a.HorizontalHalfFov == b.HorizontalHalfFov &&
-           a.HasDirection == b.HasDirection;
+    return a.Position == b.Position && f.x == b.Forward.x && f.y == b.Forward.y && f.z == b.Forward.z &&
+           a.HorizontalHalfFov == b.HorizontalHalfFov && a.HasDirection == b.HasDirection;
 }
 
 constexpr float32 kReferenceRows = static_cast<float32>(kPageLevelReferenceRows);
@@ -60,8 +58,8 @@ float32 PageParentBlend(float32 level)
 
 bool SamePagePlacement(const PageRequestTerrain& a, const PageRequestTerrain& b)
 {
-    return a.OriginX == b.OriginX && a.OriginZ == b.OriginZ && a.Level0TexelX == b.Level0TexelX &&
-           a.Level0TexelZ == b.Level0TexelZ && a.SamplesX == b.SamplesX && a.SamplesZ == b.SamplesZ &&
+    return a.Corner == b.Corner && a.LatticeSizeX == b.LatticeSizeX &&
+           a.LatticeSizeZ == b.LatticeSizeZ && a.SamplesX == b.SamplesX && a.SamplesZ == b.SamplesZ &&
            a.MinHeight == b.MinHeight && a.MaxHeight == b.MaxHeight;
 }
 
@@ -140,7 +138,7 @@ void PageRequester::Configure(const PageRequestTerrain& terrain, PageRequestArea
     m_Terrain = terrain;
     m_Area = area;
     m_Levels = PageStreaming::BuildPageStoreLevels(terrain.SamplesX, terrain.SamplesZ);
-    m_FirstPinned = FirstPinnedPageLevel(m_Levels, 1u, std::max(terrain.Level0TexelX, terrain.Level0TexelZ),
+    m_FirstPinned = FirstPinnedPageLevel(m_Levels, 1u, std::max(terrain.Level0TexelX(), terrain.Level0TexelZ()),
                                          terrain.CacheSlots);
     m_Built = false;
 }
@@ -150,19 +148,28 @@ PageRequester::Footprint PageRequester::FootprintOf(const PageRequestTerrain& te
 {
     const float32 span = static_cast<float32>(PageStreaming::kPageOwnedSamples << address.Level);
     Footprint box;
-    box.MinX = terrain.OriginX + static_cast<float32>(address.X) * span * terrain.Level0TexelX;
-    box.MinZ = terrain.OriginZ + static_cast<float32>(address.Z) * span * terrain.Level0TexelZ;
-    box.MaxX = box.MinX + span * terrain.Level0TexelX;
-    box.MaxZ = box.MinZ + span * terrain.Level0TexelZ;
+    box.MinX = terrain.Corner.Float32X() + static_cast<float32>(address.X) * span * terrain.Level0TexelX();
+    box.MinZ = terrain.Corner.Float32Z() + static_cast<float32>(address.Z) * span * terrain.Level0TexelZ();
+    box.MaxX = box.MinX + span * terrain.Level0TexelX();
+    box.MaxZ = box.MinZ + span * terrain.Level0TexelZ();
     return box;
 }
 
-float32 PageRequester::DistanceToFootprint(const PageRequestTerrain& terrain, const Footprint& box,
-                                           const Mathematics::Vector3& camera)
+PageRequester::Footprint PageRequester::FootprintFrom(const Footprint& box, const Mathematics::WorldPosition& camera)
 {
-    const float32 dx = std::max({box.MinX - camera.x, 0.0f, camera.x - box.MaxX});
-    const float32 dz = std::max({box.MinZ - camera.z, 0.0f, camera.z - box.MaxZ});
-    const float32 dy = std::max({terrain.MinHeight - camera.y, 0.0f, camera.y - terrain.MaxHeight});
+    // Each edge is subtracted in double and rounded once: from a 32-bit camera it is the 32-bit difference.
+    return Footprint{static_cast<float32>(box.MinX - camera.X), static_cast<float32>(box.MinZ - camera.Z),
+                     static_cast<float32>(box.MaxX - camera.X), static_cast<float32>(box.MaxZ - camera.Z)};
+}
+
+float32 PageRequester::DistanceToFootprint(const PageRequestTerrain& terrain, const Footprint& box,
+                                           const Mathematics::WorldPosition& camera)
+{
+    const Footprint offset = FootprintFrom(box, camera);
+    const float32 dx = std::max({offset.MinX, 0.0f, -offset.MaxX});
+    const float32 dz = std::max({offset.MinZ, 0.0f, -offset.MaxZ});
+    const float32 dy =
+        static_cast<float32>(std::max({terrain.MinHeight - camera.Y, 0.0, camera.Y - terrain.MaxHeight}));
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
@@ -170,16 +177,15 @@ bool PageRequester::InWedge(const Footprint& box, const WedgeView& view)
 {
     if (view.EveryBearing)
         return true;
-    const float32 dx = std::max({box.MinX - view.Position.x, 0.0f, view.Position.x - box.MaxX});
-    const float32 dz = std::max({box.MinZ - view.Position.z, 0.0f, view.Position.z - box.MaxZ});
+    const Footprint offset = FootprintFrom(box, view.Position);
+    const float32 dx = std::max({offset.MinX, 0.0f, -offset.MaxX});
+    const float32 dz = std::max({offset.MinZ, 0.0f, -offset.MaxZ});
     const float32 pageWidth = std::max(box.MaxX - box.MinX, box.MaxZ - box.MinZ);
     if (std::sqrt(dx * dx + dz * dz) <= kPageWedgeFootPages * pageWidth)
         return true;
     const std::array<Mathematics::Vector2, 4> corners = {
-        Mathematics::Vector2(box.MinX - view.Position.x, box.MinZ - view.Position.z),
-        Mathematics::Vector2(box.MaxX - view.Position.x, box.MinZ - view.Position.z),
-        Mathematics::Vector2(box.MinX - view.Position.x, box.MaxZ - view.Position.z),
-        Mathematics::Vector2(box.MaxX - view.Position.x, box.MaxZ - view.Position.z)};
+        Mathematics::Vector2(offset.MinX, offset.MinZ), Mathematics::Vector2(offset.MaxX, offset.MinZ),
+        Mathematics::Vector2(offset.MinX, offset.MaxZ), Mathematics::Vector2(offset.MaxX, offset.MaxZ)};
     return FootprintMeetsWedge(corners, Mathematics::Vector2(view.ForwardX, view.ForwardZ), view.CosReach);
 }
 
@@ -229,7 +235,7 @@ bool PageRequester::Build(std::span<const PageRequestCamera> cameras, const Page
     if (m_Levels.empty() || cameras.empty())
         return true;
     PrepareViews(cameras);
-    const float32 texel = std::max(m_Terrain.Level0TexelX, m_Terrain.Level0TexelZ);
+    const float32 texel = std::max(m_Terrain.Level0TexelX(), m_Terrain.Level0TexelZ());
 
     // Every page of the pinned levels, coarsest first; the walk below descends from the finest
     // pinned level, and a page enters the list only after its parent (closed under parents).

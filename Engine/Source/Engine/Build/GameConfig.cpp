@@ -1,6 +1,7 @@
 #include "Engine/Build/GameConfig.h"
 #include "Engine/GameUI/UIScaleProjectSettings.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -74,6 +75,46 @@ static Rendering::HdrSwapchainBitDepth ParseHdrSwapchainBitDepth(const json& val
     return Rendering::HdrSwapchainBitDepth::Bit10;
 }
 
+// A missing key or a value that is not a number keeps `out`.
+static void ReadHdrMetadataFloat(const json& metadata, const char* key, float& out)
+{
+    if (const auto it = metadata.find(key); it != metadata.end() && it->is_number())
+        out = it->get<float>();
+}
+
+// The HDR output keys, one form in a game.config's "hdr" and in a project's "rendering.hdr".
+static void ReadHdrOutput(const json& hdr, GameConfig& cfg)
+{
+    if (hdr.contains("enabled") && hdr["enabled"].is_boolean())
+        cfg.hdrEnabled = hdr["enabled"].get<bool>();
+    if (hdr.contains("mode") && hdr["mode"].is_string())
+        cfg.hdrMode = Rendering::HdrOutputModeFromString(hdr["mode"].get<std::string>());
+    if (hdr.contains("swapchainBitDepth"))
+        cfg.hdrSwapchainBitDepth = ParseHdrSwapchainBitDepth(hdr["swapchainBitDepth"]);
+    if (hdr.contains("targetDisplay") && hdr["targetDisplay"].is_number_integer())
+        cfg.hdrTargetDisplay = hdr["targetDisplay"].get<int>();
+    if (hdr.contains("metadata") && hdr["metadata"].is_object())
+    {
+        const auto& metadata = hdr["metadata"];
+        ReadHdrMetadataFloat(metadata, "maxMasteringLuminance", cfg.hdrStaticMetadata.maxMasteringLuminance);
+        ReadHdrMetadataFloat(metadata, "minMasteringLuminance", cfg.hdrStaticMetadata.minMasteringLuminance);
+        ReadHdrMetadataFloat(metadata, "maxContentLightLevel", cfg.hdrStaticMetadata.maxContentLightLevel);
+        ReadHdrMetadataFloat(metadata, "maxFrameAverageLightLevel", cfg.hdrStaticMetadata.maxFrameAverageLightLevel);
+        ReadHdrMetadataFloat(metadata, "paperWhiteNits", cfg.hdrStaticMetadata.paperWhiteNits);
+    }
+}
+
+// The Player opens no window side outside the exported window bound. A size it changes is named in one warning with
+// the size it uses.
+static void ClampWindowExtent(const char* key, const std::filesystem::path& path, uint32_t& extent)
+{
+    const uint32_t used = std::clamp(extent, kMinExportedWindowExtent, kMaxExportedWindowExtent);
+    if (used != extent)
+        Logger::Log::Warning("GameConfig: {} is {} in '{}', not a whole number of pixels from {} to {}; the Player uses {}",
+                             key, extent, PathToUtf8(path), kMinExportedWindowExtent, kMaxExportedWindowExtent, used);
+    extent = used;
+}
+
 GameConfig LoadGameConfig(const std::filesystem::path& path)
 {
     GameConfig cfg;
@@ -81,7 +122,7 @@ GameConfig LoadGameConfig(const std::filesystem::path& path)
     std::ifstream file(path);
     if (!file.is_open())
     {
-        Logger::Log::Warning("GameConfig: Could not open '{}', using defaults", path.string());
+        Logger::Log::Warning("GameConfig: Could not open '{}', using defaults", PathToUtf8(path));
         return cfg;
     }
 
@@ -92,7 +133,7 @@ GameConfig LoadGameConfig(const std::filesystem::path& path)
     }
     catch (const json::parse_error& e)
     {
-        Logger::Log::Error("GameConfig: Parse error in '{}': {}", path.string(), e.what());
+        Logger::Log::Error("GameConfig: Parse error in '{}': {}", PathToUtf8(path), e.what());
         return cfg;
     }
 
@@ -134,30 +175,7 @@ GameConfig LoadGameConfig(const std::filesystem::path& path)
     }
 
     if (doc.contains("hdr") && doc["hdr"].is_object())
-    {
-        const auto& h = doc["hdr"];
-        if (h.contains("enabled") && h["enabled"].is_boolean())
-            cfg.hdrEnabled = h["enabled"].get<bool>();
-        if (h.contains("mode") && h["mode"].is_string())
-            cfg.hdrMode = Rendering::HdrOutputModeFromString(h["mode"].get<std::string>());
-        if (h.contains("swapchainBitDepth"))
-            cfg.hdrSwapchainBitDepth = ParseHdrSwapchainBitDepth(h["swapchainBitDepth"]);
-        if (h.contains("targetDisplay") && h["targetDisplay"].is_number_integer())
-            cfg.hdrTargetDisplay = h["targetDisplay"].get<int>();
-        if (h.contains("metadata") && h["metadata"].is_object())
-        {
-            const auto& m = h["metadata"];
-            auto readFloat = [&m](const char* key, float& out) {
-                if (m.contains(key) && m[key].is_number())
-                    out = m[key].get<float>();
-            };
-            readFloat("maxMasteringLuminance", cfg.hdrStaticMetadata.maxMasteringLuminance);
-            readFloat("minMasteringLuminance", cfg.hdrStaticMetadata.minMasteringLuminance);
-            readFloat("maxContentLightLevel", cfg.hdrStaticMetadata.maxContentLightLevel);
-            readFloat("maxFrameAverageLightLevel", cfg.hdrStaticMetadata.maxFrameAverageLightLevel);
-            readFloat("paperWhiteNits", cfg.hdrStaticMetadata.paperWhiteNits);
-        }
-    }
+        ReadHdrOutput(doc["hdr"], cfg);
 
     if (doc.contains("lod") && doc["lod"].is_object())
     {
@@ -189,19 +207,16 @@ GameConfig LoadGameConfig(const std::filesystem::path& path)
     // Rendering::LodProjectSettings owns both ends, so the two cannot drift.
     if (doc.contains("rendering"))
     {
-        cfg.lodSelection = Rendering::LodProjectSettings::ReadFrom(doc["rendering"]);
+        cfg.lodSelection = Rendering::LodProjectSettings::ReadFrom(doc["rendering"], path);
         cfg.renderQuality = Rendering::AntiAliasingProjectSettings::ReadFrom(doc["rendering"]);
         cfg.renderLayerNames = Rendering::RenderLayerNames::ReadFrom(doc["rendering"]);
     }
 
-    // Clamp window dimensions to reasonable bounds.
-    constexpr uint32_t kMinWindowSize = 320;
-    constexpr uint32_t kMaxWindowSize = 7680; // 8K
-    cfg.windowWidth = std::clamp(cfg.windowWidth, kMinWindowSize, kMaxWindowSize);
-    cfg.windowHeight = std::clamp(cfg.windowHeight, kMinWindowSize, kMaxWindowSize);
+    ClampWindowExtent("window.width", path, cfg.windowWidth);
+    ClampWindowExtent("window.height", path, cfg.windowHeight);
 
     Logger::Log::Info("GameConfig: Loaded '{}' (game='{}', scene='{}', pipeline='{}')",
-                      path.string(), cfg.gameName, cfg.startupScene, cfg.renderPipeline);
+                      PathToUtf8(path), cfg.gameName, cfg.startupScene, cfg.renderPipeline);
     return cfg;
 }
 
@@ -259,12 +274,97 @@ bool SaveGameConfig(const std::filesystem::path& path, const GameConfig& cfg)
     std::ofstream file(path);
     if (!file.is_open())
     {
-        Logger::Log::Error("GameConfig: Could not write '{}'", path.string());
+        Logger::Log::Error("GameConfig: Could not write '{}'", PathToUtf8(path));
         return false;
     }
 
     file << doc.dump(4) << '\n';
     return file.good();
+}
+
+uint32_t ExportedWindowExtent(int64_t stored, uint32_t defaultValue)
+{
+    if (stored < 1)
+        return defaultValue;
+    return static_cast<uint32_t>(std::clamp<int64_t>(stored, kMinExportedWindowExtent, kMaxExportedWindowExtent));
+}
+
+// The settings store writes integers as signed JSON numbers. A stored value that the export does not use as written
+// is named in a warning with the value the export uses.
+static void ReadProjectWindowExtent(const json& doc, const char* key, const std::filesystem::path& path, uint32_t& out)
+{
+    const auto it = doc.find(key);
+    if (it == doc.end())
+        return;
+    const bool whole = it->is_number_integer();
+    const uint32_t used = whole ? ExportedWindowExtent(it->get<int64_t>(), out) : out;
+    if (!whole || static_cast<int64_t>(used) != it->get<int64_t>())
+        Logger::Log::Warning("GameConfig: {} is {} in '{}', not a whole number of pixels from {} to {}; the export uses {}",
+                             key, it->dump(), PathToUtf8(path), kMinExportedWindowExtent, kMaxExportedWindowExtent,
+                             used);
+    out = used;
+}
+
+static void ReadProjectBool(const json& doc, const char* key, bool& out)
+{
+    if (const auto it = doc.find(key); it != doc.end() && it->is_boolean())
+        out = it->get<bool>();
+}
+
+// A missing key or a value that is not a string reads as an empty string.
+static std::string ReadProjectString(const json& doc, const char* key)
+{
+    const auto it = doc.find(key);
+    return it != doc.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+GameConfig LoadProjectGameConfig(const std::filesystem::path& projectRoot)
+{
+    GameConfig cfg;
+    if (projectRoot.empty())
+        return cfg;
+
+    const std::filesystem::path path = ProjectSettingsFilePath(projectRoot);
+    json doc = json::object();
+    if (std::ifstream file(path); file.is_open())
+    {
+        doc = json::parse(file, nullptr, /*allow_exceptions=*/false);
+        if (!doc.is_object())
+        {
+            Logger::Log::Warning("GameConfig: '{}' is not a JSON object, so the export uses the default settings; fix the "
+                                 "file or delete it", PathToUtf8(path));
+            doc = json::object();
+        }
+    }
+
+    if (std::string name = ReadProjectString(doc, kProjectGameNameKey); !name.empty())
+        cfg.gameName = std::move(name);
+    else if (!projectRoot.filename().empty())
+        cfg.gameName = PathToUtf8(projectRoot.filename());
+
+    if (WindowMode mode = WindowMode::Windowed; TryParseWindowMode(ReadProjectString(doc, kProjectWindowModeKey), mode))
+        cfg.windowMode = mode;
+    ReadProjectWindowExtent(doc, kProjectWindowWidthKey, path, cfg.windowWidth);
+    ReadProjectWindowExtent(doc, kProjectWindowHeightKey, path, cfg.windowHeight);
+    ReadProjectBool(doc, kProjectWindowVsyncKey, cfg.vsync);
+    ReadProjectBool(doc, kProjectAutoGenerateLodsKey, cfg.lod.autoGenerate);
+
+    if (const auto rendering = doc.find("rendering"); rendering != doc.end() && rendering->is_object())
+    {
+        if (const auto hdr = rendering->find("hdr"); hdr != rendering->end() && hdr->is_object())
+            ReadHdrOutput(*hdr, cfg);
+        cfg.lodSelection = Rendering::LodProjectSettings::ReadFrom(*rendering, path);
+        cfg.renderQuality = Rendering::AntiAliasingProjectSettings::ReadFrom(*rendering);
+        cfg.renderLayerNames = Rendering::RenderLayerNames::ReadFrom(*rendering);
+    }
+    if (const auto uiScale = doc.find(UIScaleProjectSettings::kUIScaleKey); uiScale != doc.end())
+        cfg.uiScale = UIScaleProjectSettings::ReadFrom(*uiScale);
+    return cfg;
+}
+
+std::filesystem::path ProjectSettingsFilePath(const std::filesystem::path& projectRoot)
+{
+    return (projectRoot / ".Editor" / "ProjectSettings.json").lexically_normal();
 }
 
 } // namespace GameEngine

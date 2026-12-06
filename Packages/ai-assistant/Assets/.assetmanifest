@@ -10,8 +10,14 @@
 {"guid":"f03c834b-339c-4c39-99c8-908a26a96a54","path":"editor/ui/controls/agentmodelpopover.uxml","type":"UILayout"}
 {"guid":"566637fb-5af5-41dd-96e5-d4b794585f9a","path":"editor/ui/controls/aiassistantsetup/aiassistantapikeyrow.css","type":"UIStyle"}
 {"guid":"110537a4-0f34-4248-ab24-88b7566f3946","path":"editor/ui/controls/aiassistantsetup/aiassistantapikeyrow.uxml","type":"UILayout"}
+{"guid":"3f0c6a2e-5b8d-4e71-9a4c-2d7e1b6f8c05","path":"editor/ui/controls/aiassistantsetup/aiassistantprogramlist.css","type":"UIStyle"}
+{"guid":"a91d4e37-0c2b-4f85-b6e3-7f5a9c1d2e48","path":"editor/ui/controls/aiassistantsetup/aiassistantprogramlist.uxml","type":"UILayout"}
+{"guid":"5c7b2f19-e46a-4d03-8b91-0a3e6d5f7c22","path":"editor/ui/controls/aiassistantsetup/aiassistantprogramrow.uxml","type":"UILayout"}
 {"guid":"9bea96a6-f9b1-444f-b2b8-709d392f3298","path":"editor/ui/controls/aiassistantsetup/aiassistantsetuppage.css","type":"UIStyle"}
 {"guid":"bd8364ef-1b8b-440f-bae8-a2c29c694aaa","path":"editor/ui/controls/aiassistantsetup/aiassistantsetuppage.uxml","type":"UILayout"}
+{"guid":"7eb04268-1d7f-41c8-bbd6-8d591da8a138","path":"editor/ui/controls/promptfiles/promptfileitem.css","type":"UIStyle"}
+{"guid":"07cdbbd8-70e4-4f7c-9d8e-b6e6726076ee","path":"editor/ui/controls/promptfiles/promptfileitem.uxml","type":"UILayout"}
+{"guid":"e07c9f0b-c8a7-4ec6-936b-a1e843ffb5fd","path":"editor/ui/controls/promptfiles/promptfiletooltip.uxml","type":"UILayout"}
 {"guid":"68f7706d-7f46-4150-a1ea-0b554ee39e18","path":"editor/ui/promptpanelchrome.css","type":"UIStyle"}
 {"guid":"72728eff-00db-4347-a444-c747040e35f0","path":"editor/ui/panels/promptpanel.css","type":"UIStyle"}
 {"guid":"d6ed612a-b969-46cc-ad4a-3be9340bc4da","path":"editor/ui/panels/promptpanel.uxml","type":"UILayout"}

@@ -88,8 +88,8 @@ class UIHotReload final
     // Announce a layout this manager reloaded itself so every other UI manager
     // adopts it; this manager applies it directly and drops its own copy.
     void PublishLayoutReload(const GUID& layoutGuid);
-    // Drop subtree bindings whose target was destroyed, releasing the stylesheet
-    // snapshots they retained.
+    // Drop layout and subtree style bindings whose target was destroyed, releasing
+    // retained root attributes and stylesheet snapshots.
     void ReleaseDestroyedSubtreeBindings();
     void ApplyStyleReload(const GUID& styleGuid);
 
@@ -117,8 +117,9 @@ class UIHotReload final
     struct LayoutBinding
     {
         GUID layoutGuid;
-        UIElement* target = nullptr;      // not owned; owned by UI tree
-        uint64 targetInstanceId = 0;      // for debugging/sanity
+        // Detached dock/pool panels keep their binding while alive; destruction expires the target.
+        UIElement::WeakRef<> target;
+        uint64 targetInstanceId = 0;      // Finds the live target on a layout reload.
         uint64 bindingId = 0;             // stamped onto template-owned nodes
         LayoutBindMode mode = LayoutBindMode::ReconcileSelf;
         // ReconcileChildren only: the asset-root classes this binding applied to the
@@ -168,6 +169,10 @@ class UIHotReload final
 
     // Best-effort dedupe for LoadAssetAsync requests (UI thread only; guarded by Pump()).
     std::unordered_set<GUID> m_StyleLoadInFlight;
+    // Last UIManager tree-structure generation swept for destroyed subtree bindings.
+    uint64 m_LastSweptTreeGeneration = 0;
+
+    friend struct UIHotReloadTestAccess;
 };
 
 } // namespace GameEngine

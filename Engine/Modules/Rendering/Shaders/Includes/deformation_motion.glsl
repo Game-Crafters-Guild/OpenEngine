@@ -9,7 +9,7 @@
 // that endpoint projects through — plus what the fragment stage needs to turn
 // its own rasterized position into the current endpoint.
 //
-// uMotionPrevViewProj is UNJITTERED. Cam.uVP carries this frame's temporal
+// uMotionPrevViewProj is UNJITTERED. Cam.uVPRel carries this frame's temporal
 // jitter, and a delta taken through two jittered matrices carries
 // jitter(n) - jitter(n-1) on top of the real motion, which is precisely the term
 // the temporal resolve must not reproject by. The current endpoint is the
@@ -28,7 +28,8 @@
 
 layout(set = 0, binding = 45, std140) uniform DeformationMotionParams
 {
-    mat4 uMotionPrevViewProj;   // unjittered view-proj of the frame this view last rendered
+    mat4 uMotionPrevViewProj;   // unjittered relative view-proj of the frame this view last rendered,
+                                // moved into Cam's render origin sector
     // x = previous animation lane, y = previous scroll lane. zw unused; the
     // block stays vec4-aligned so a std140 mirror needs no tail padding rule.
     vec4 uMotionPrevTimeParams;

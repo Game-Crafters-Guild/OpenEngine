@@ -10,6 +10,7 @@
 #include "EditorChangeNotifications.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "SceneView/SelectionTool.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "SceneViewTools.h"
@@ -73,9 +74,9 @@ class TransformTranslateGizmo : public IGizmo
   public:
     TransformTranslateGizmo() = default;
 
-    void SetPivot(const Mathematics::Vector3& position);
+    void SetPivot(const Mathematics::WorldPosition& position);
     void SetAxisLength(float length);
-    const Mathematics::Vector3& GetPivot() const { return m_Pivot; }
+    const Mathematics::WorldPosition& GetPivot() const { return m_Pivot; }
 
     void SetOwner(TransformTool* owner) { m_Owner = owner; }
 
@@ -83,7 +84,7 @@ class TransformTranslateGizmo : public IGizmo
     // state; the owning TransformTool is responsible for updating the pivot
     // and drag state during the update phase.
     void Render(GizmoRenderContext& context) override;
-    GizmoHitResult HitTest(const GizmoRay& ray) override;
+    GizmoHitResult HitTest(const ScenePointerEvent& event) override;
     bool HandlePointerEvent(const ScenePointerEvent& event,
                             const GizmoHit& hit) override;
     // Update hover state used purely for visual highlighting. Hover does not
@@ -93,10 +94,10 @@ class TransformTranslateGizmo : public IGizmo
 
   private:
     TransformTool* m_Owner = nullptr; // non-owning
-    Mathematics::Vector3 m_Pivot{0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition m_Pivot{};
     float m_AxisLength = 1.0f;
 
-    // Drag state (shared for axis & plane drags).
+    // Drag state (shared for axis & plane drags). Points are offsets from the anchor of the press.
     bool m_IsDragging = false;
     GizmoHitKind m_DragKind = GizmoHitKind::None;
 
@@ -126,12 +127,12 @@ class TransformRotateGizmo : public IGizmo
   public:
     TransformRotateGizmo() = default;
 
-    void SetPivot(const Mathematics::Vector3& position);
+    void SetPivot(const Mathematics::WorldPosition& position);
     void SetRadius(float radius);
     void SetOwner(TransformTool* owner) { m_Owner = owner; }
 
     void Render(GizmoRenderContext& context) override;
-    GizmoHitResult HitTest(const GizmoRay& ray) override;
+    GizmoHitResult HitTest(const ScenePointerEvent& event) override;
     bool HandlePointerEvent(const ScenePointerEvent& event,
                             const GizmoHit& hit) override;
     void SetHover(const GizmoHit& hit);
@@ -142,7 +143,7 @@ class TransformRotateGizmo : public IGizmo
     static constexpr std::uint32_t kViewPlaneHandle = 3u;
 
     TransformTool* m_Owner = nullptr; // non-owning
-    Mathematics::Vector3 m_Pivot{0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition m_Pivot{};
     float m_Radius = 1.5f;
 
     bool m_IsDragging = false;
@@ -182,19 +183,19 @@ class TransformScaleGizmo : public IGizmo
   public:
     TransformScaleGizmo() = default;
 
-    void SetPivot(const Mathematics::Vector3& position);
+    void SetPivot(const Mathematics::WorldPosition& position);
     void SetAxisLength(float length);
     void SetOwner(TransformTool* owner) { m_Owner = owner; }
 
     void Render(GizmoRenderContext& context) override;
-    GizmoHitResult HitTest(const GizmoRay& ray) override;
+    GizmoHitResult HitTest(const ScenePointerEvent& event) override;
     bool HandlePointerEvent(const ScenePointerEvent& event,
                             const GizmoHit& hit) override;
     void SetHover(const GizmoHit& hit);
 
   private:
     TransformTool* m_Owner = nullptr; // non-owning
-    Mathematics::Vector3 m_Pivot{0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition m_Pivot{};
     float m_AxisLength = 1.0f;
 
     bool m_IsDragging = false;
@@ -231,7 +232,7 @@ class TransformTool : public ISceneTool
     void OnDeactivated() override;
 
     void OnPointerEvent(const ScenePointerEvent& event) override;
-    void OnKeyEvent(const SceneKeyEvent& event) override;
+    bool OnKeyEvent(const SceneKeyEvent& event) override;
 
     void GatherGizmos(GizmoCollector& collector) override;
 
@@ -259,8 +260,13 @@ class TransformTool : public ISceneTool
     // Allow callers to explicitly set the pivot position for the transform
     // gizmos. SceneViewController wires this to the shared selection model so
     // the tool automatically tracks the active selection.
-    void SetPivot(const Mathematics::Vector3& position);
+    void SetPivot(const Mathematics::WorldPosition& position);
     void ClearPivot();
+
+    // The anchor of the tool's frame outside a pointer event (a selection change, a refresh after an edit):
+    // the Scene View gives its pointer anchor. With no source the frame is the world origin's sector.
+    using PointerAnchorSource = std::function<Mathematics::WorldPosition()>;
+    void SetPointerAnchorSource(PointerAnchorSource source) { m_PointerAnchorSource = std::move(source); }
 
     void SetTargetEntity(GameEngine::ECS::EntityHandle entity);
     GameEngine::ECS::EntityHandle GetTargetEntity() const { return m_TargetEntity; }
@@ -268,7 +274,7 @@ class TransformTool : public ISceneTool
 
     struct ExternalPointTarget
     {
-        std::function<bool(Mathematics::Vector3& outWorldPosition)> GetWorldPosition;
+        std::function<bool(Mathematics::WorldPosition& outWorldPosition)> GetWorldPosition;
         std::function<void(const char* editName)> BeginEdit;
         std::function<void(const Mathematics::Vector3& deltaWorld)> ApplyTranslationDelta;
         std::function<void()> CommitEdit;
@@ -302,8 +308,8 @@ class TransformTool : public ISceneTool
     void ApplyRotationDeltaWorldAxis(const Mathematics::Vector3& worldAxis, float deltaRadians);
 
     // Apply an incremental scale delta, specified as multiplicative scale
-    // factors per axis in local space. Values are multiplied into the
-    // current local Scale component.
+    // factors per axis in local space. Values multiply the factors of the drag
+    // so far, which scale the local basis columns at the start of the drag.
     void ApplyScaleDelta(const Mathematics::Vector3& deltaScale);
 
     // Grid snapping: when enabled, translation snaps positions to the given grid size.
@@ -389,7 +395,7 @@ class TransformTool : public ISceneTool
     bool GetRotateGizmoEnhanced() const { return m_RotateEnhanced; }
 
     // Update gizmo sizes based on camera distance (call each frame when constant size is enabled)
-    void UpdateGizmoSizeForCamera(const Mathematics::Vector3& cameraPos, float baseSizeMultiplier = 0.15f);
+    void UpdateGizmoSizeForCamera(const Mathematics::WorldPosition& cameraPos, float baseSizeMultiplier = 0.15f);
 
     // Orthographic view height in world units. Set by SceneViewController each
     // frame when the scene camera is orthographic. Transform gizmos use this
@@ -413,6 +419,9 @@ class TransformTool : public ISceneTool
     // valid target is available or axis space is World, the canonical world axes
     // are used.
     bool GetAxisDirections(GizmoAxisDirections& outAxisDirs) const;
+
+    // The anchor that the pivot and the measure center are computed in (SetPointerAnchorSource).
+    Mathematics::WorldPosition PointerAnchor() const;
 
     void PerformEntityPick(const ScenePointerEvent& event);
     void BeginDirectEntityDragArm(const ScenePointerEvent& event);
@@ -439,6 +448,12 @@ class TransformTool : public ISceneTool
     std::vector<GameEngine::ECS::EntityHandle> GetTransformEditTargets(GameEngine::ECS::World* world) const;
     void ClearTransformDragBaselines();
     void EnsureTransformDragBaselines(GameEngine::ECS::World* world);
+    // One step of a move, rotate or scale drag: each writes every target from its drag baseline. The public Apply
+    // function runs the step in the Preview of the active edit, or directly when no edit is active. `axis` is a unit
+    // world axis.
+    void ApplyTranslationStep(GameEngine::ECS::World* world, const Mathematics::Vector3& deltaWorld);
+    void ApplyRotationStep(GameEngine::ECS::World* world, const Mathematics::Vector3& axis, float deltaRadians);
+    void ApplyScaleStep(GameEngine::ECS::World* world, const Mathematics::Vector3& deltaScale);
 
     TransformMode m_Mode = TransformMode::Translate;
     TransformAxisSpace m_AxisSpace = TransformAxisSpace::World;
@@ -468,6 +483,8 @@ class TransformTool : public ISceneTool
     float m_OrthoHeight = 0.0f;
     bool  m_HasOrthoHeight = false;
 
+    PointerAnchorSource m_PointerAnchorSource;
+
     // Delegate for integrated entity picking.
     ScenePickDelegate           m_ScenePick;
     OnEntitiesMarqueeCallback   m_OnEntitiesMarqueeCallback;
@@ -480,6 +497,7 @@ class TransformTool : public ISceneTool
     int   m_MarqueeShape  = 0;           // 0 = rectangle, 1 = lasso
     float m_MarqueeDownViewX = 0.0f;
     float m_MarqueeDownViewY = 0.0f;
+    // The click plane's points are offsets from the anchor of the press (m_MarqueeDownEvent.Anchor).
     Mathematics::Vector3 m_MarqueeStart{0.0f, 0.0f, 0.0f};
     Mathematics::Vector3 m_MarqueeCurrent{0.0f, 0.0f, 0.0f};
     Mathematics::Vector3 m_MarqueePlaneU{1.0f, 0.0f, 0.0f};
@@ -499,7 +517,8 @@ class TransformTool : public ISceneTool
 
     // Click-drag transform state. When the pointer goes down over an entity,
     // the entity is selected immediately; if the same press moves past the
-    // small drag threshold, it becomes a view-plane translate drag.
+    // small drag threshold, it becomes a view-plane translate drag. The plane
+    // origin and the last point are offsets from the anchor of the press.
     bool  m_DirectDragArmed = false;
     bool  m_DirectDragActive = false;
     float m_DirectDragDownViewX = 0.0f;
@@ -520,40 +539,30 @@ class TransformTool : public ISceneTool
     OnModeChangedCallback m_OnModeChanged;
     OnAxisSpaceChangedCallback m_OnAxisSpaceChanged;
 
-    // Cached state for high-frequency gizmo drags. We cache world position and the
-    // parent world TRS once per drag to avoid repeatedly walking ECS hierarchy
-    // and calling GetComponent() every mouse-move step.
+    // State of a translate drag: the sum of the world deltas and the gizmo pivot at the start of the drag.
     struct TranslateDragCache
     {
         bool valid = false;
         Mathematics::Vector3 accumulatedWorldDelta{};
-        Mathematics::Vector3 worldPos{};
-        Mathematics::Vector3 startPivotWorld{};
-        // World rotation at the start of a translate drag. Translation preserves
-        // orientation, so this lets us update physics bodies without re-reading
-        // ECS state on every mouse move.
-        Mathematics::Quaternion worldRot{};
-        Mathematics::Vector3 parentPos{};
-        Mathematics::Quaternion parentRot{};
-        Mathematics::Vector3 parentScale{1.0f, 1.0f, 1.0f};
-        Mathematics::Quaternion localRot{};
-        Mathematics::Vector3 localScale{1.0f, 1.0f, 1.0f};
+        Mathematics::WorldPosition startPivotWorld{};
     } m_TranslateCache{};
 
     struct TransformDragBaseline
     {
         GameEngine::ECS::EntityHandle entity{};
-        Mathematics::Vector3 localPos{};
-        Mathematics::Quaternion localRot{};
-        Mathematics::Vector3 localScale{1.0f, 1.0f, 1.0f};
-        Mathematics::Vector3 worldPos{};
+        // The local Transform at the start of the drag. Each step writes from its basis, so a shear or a mirror stays.
+        Components::Transform localTransform{};
+        // Composed in double from the Transforms, at the start of the drag.
+        Components::WorldTransform worldPose{};
+        // The product of the local rotations up the Parent chain, at the start of the drag.
         Mathematics::Quaternion worldRot{};
-        Mathematics::Vector3 worldScale{1.0f, 1.0f, 1.0f};
-        Mathematics::Vector3 parentPos{};
-        Mathematics::Quaternion parentRot{};
-        Mathematics::Vector3 parentScale{1.0f, 1.0f, 1.0f};
+        Components::WorldTransform parentPose{};
     };
     std::vector<TransformDragBaseline> m_TransformDragBaselines;
+    // The world turn and the per-axis scale factors of the drag so far. A rotate or scale step applies them to the
+    // start basis of each baseline; they reset with the baselines.
+    Mathematics::Quaternion m_DragTurn{};
+    Mathematics::Vector3 m_DragScaleFactors{1.0f, 1.0f, 1.0f};
 
     // Gizmo thickness settings (in pixels) - used when constant screen size is OFF
     float m_TranslateThickness = 1.5f;

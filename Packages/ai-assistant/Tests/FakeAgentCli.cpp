@@ -1,10 +1,15 @@
 // Stands in for the `claude` and `codex` executables in the CLI session provider
 // tests. The test picks the behavior through FAKE_AGENT_CLI_MODE, which the provider
-// passes through (it removes only the key variables):
+// passes through (it removes only the key variables), or through a file named
+// fake-agent-cli.mode beside the program, which wins: Find it's tests copy the program into
+// folders of their own, one mode each. With FAKE_AGENT_CLI_MARKER set, each start adds a line
+// to that file, so a test can show that nothing started the program.
 //
 //   any command        in mode silent: prints nothing and exits 0
 //   `--version`        "2.1.290 (Claude Code)", or "<x> (Claude Code)" in mode `version <x>`;
-//                      in mode slow-version a 60 s sleep first
+//                      in mode slow-version a 60 s sleep first; in mode endless-version the
+//                      version line again and again until the program is stopped; in mode
+//                      endless-line one line with no end
 //   `auth status`      Claude's login JSON (with an email and organization the row must not
 //                      show); authMethod "api_key" when ANTHROPIC_API_KEY is set; in mode
 //                      logged-out {"loggedIn":false}, exit 1
@@ -27,12 +32,15 @@
 //     exit-early       a Claude stream's init and first delta, "fixture failure" on stderr,
 //                      then exit code 3 without a result
 //     overlong         a Claude init, a stdout line of 1 MiB + 1 bytes, then a successful result
+//     overlong-unfinished
+//                      the same without the result
 //     unknown-thread   what codex 0.162.0-alpha.2 does for `exec resume <unknown id>`: nothing on
 //                      stdout, "no rollout found" on stderr, exit code 1
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -53,8 +61,14 @@ constexpr std::size_t kOverlongLineBytes = 1024u * 1024u + 1u;
 constexpr const char* kInit =
     R"({"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000002"})";
 
+// The program's own path, from argv[0].
+std::filesystem::path s_ProgramPath;
+
 std::string Mode()
 {
+    std::ifstream file(s_ProgramPath.parent_path() / "fake-agent-cli.mode", std::ios::binary);
+    if (std::string mode; file && std::getline(file, mode))
+        return mode;
     const char* mode = std::getenv("FAKE_AGENT_CLI_MODE");
     return mode ? mode : "";
 }
@@ -183,11 +197,12 @@ int Turn(const std::string& stdinText, const std::string& arguments)
                    stderr);
         return 1;
     }
-    if (mode == "overlong")
+    if (mode == "overlong" || mode == "overlong-unfinished")
     {
         PrintLine(kInit);
         PrintLine(std::string(kOverlongLineBytes, 'x'));
-        PrintLine(ResultLine());
+        if (mode == "overlong")
+            PrintLine(ResultLine());
         return 0;
     }
     std::fputs("fake: unknown mode\n", stderr);
@@ -201,6 +216,9 @@ int main(int argc, char** argv)
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+    s_ProgramPath = argc > 0 ? std::filesystem::path(argv[0]) : std::filesystem::path();
+    if (const char* marker = std::getenv("FAKE_AGENT_CLI_MARKER"))
+        std::ofstream(marker, std::ios::app) << (argc > 1 ? argv[1] : "") << '\n';
     const std::string first = argc > 1 ? argv[1] : "";
     const std::string second = argc > 2 ? argv[2] : "";
     const bool loggedOut = Mode() == "logged-out";
@@ -212,6 +230,12 @@ int main(int argc, char** argv)
     {
         if (Mode() == "slow-version")
             std::this_thread::sleep_for(std::chrono::seconds(60));
+        if (Mode() == "endless-version")
+            for (;;)
+                PrintLine("2.1.290 (Claude Code)");
+        if (Mode() == "endless-line")
+            for (const std::string chunk(4096, 'x');;)
+                std::fwrite(chunk.data(), 1, chunk.size(), stdout);
         constexpr std::string_view kVersionMode = "version ";
         const std::string mode = Mode();
         const std::string version = mode.starts_with(kVersionMode) ? mode.substr(kVersionMode.size()) : "2.1.290";

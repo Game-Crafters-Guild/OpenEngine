@@ -1,6 +1,5 @@
 #pragma once
 
-#include "Types/Color.h"
 #include "Types/Types.h"
 #include "Rendering/RenderLayerMask.h"
 #include "Components/Rendering/Look.h"
@@ -77,20 +76,6 @@ struct PostProcessVolume {
     // The display transform. Dominant across volumes: a local volume's look applies wherever it
     // dominates and never crossfades.
     Components::Look Look {Components::Look::Neutral};
-
-    // Artistic: the night tint, the film convention of a blue night. A hue given to the dark field of a
-    // night image on the display, after the look, so the field shows exactly this hue. It follows the
-    // exposure's adaptation: in full when the exposure adapts below 0.005 cd/m2, gone above 3 cd/m2, so
-    // a day image is untouched. It spares what is bright on screen (above 0.08 display luminance: the
-    // moon, lit windows) and the stars with their glow: a pixel 1.1 times the darkest of four neighbours
-    // a star glow away (about 3 % of the image height) is partly spared, 1.5 times fully
-    // (Includes/night_tint.glsl). The default strength 1 is the Vivid look's, an artistic choice.
-    // NightTintStrength: 0 is physical, 1 gives the dark field exactly the color's hue.
-    // NightTintColor: the hue the dark field takes, linear Rec.709, each channel 0 to 1 (what a color
-    // picker shows); its brightness is not used, the renderer keeps the image's luminance.
-    float32 NightTintStrength {1.0f};
-    ColorLinear NightTintColor{0.155f, 0.249f, 1.0f};
-
 };
 
 } // namespace Components

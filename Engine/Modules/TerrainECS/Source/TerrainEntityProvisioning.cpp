@@ -152,6 +152,7 @@ uint32 PlaceProvisionedSurfaceRules(ECS::World& world)
         return 0;
 
     bool anyPlanar = false;
+    bool firstRangePending = false;
     const std::optional<GeneratedNoiseRelief> generatedNoise = ResolveGeneratedNoiseRelief(world);
     TerrainHeightRangeMeters joined{std::numeric_limits<float32>::max(), std::numeric_limits<float32>::lowest()};
     world.Query<ECS::Read<Components::Terrain>>().Each([&](const Components::Terrain& terrain) {
@@ -161,8 +162,10 @@ uint32 PlaceProvisionedSurfaceRules(ECS::World& world)
         joined.Min = std::min(joined.Min, range.Min);
         joined.Max = std::max(joined.Max, range.Max);
         anyPlanar = true;
+        firstRangePending = firstRangePending || range.Pending;
     });
-    if (!anyPlanar)
+    // A tiled set with no composed range yet: the modifier system places the rows when it evaluates the first one.
+    if (!anyPlanar || firstRangePending)
         return 0;
 
     const Components::TerrainSurfaceRulesEffect placed = MakeDefaultTerrainSurfaceRules(joined.Min, joined.Max);

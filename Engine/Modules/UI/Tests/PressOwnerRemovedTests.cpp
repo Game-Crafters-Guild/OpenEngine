@@ -6,6 +6,8 @@
 #include "IsolatedUIFixture.h"
 
 #include "UI/Controls/Dropdown.h"
+#include "UI/Controls/Label.h"
+#include "UI/Internal/DropdownAccess.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
@@ -65,7 +67,7 @@ TEST(PressOwnerRemoved, ReleaseOfAPressWhoseCapturerWasRebuiltAwayReachesNothing
     dropdown->OpenMenuUi();
     fixture.Settle();
 
-    const UIElement* second = dropdown->GetItemsContainer()->GetChildren()[1].get();
+    const UIElement* second = DropdownAccess::ItemRows(*dropdown)[1];
     const float x = second->GetLayoutX() + second->GetLayoutWidth() * 0.5f;
     const float y = second->GetLayoutY() + second->GetLayoutHeight() * 0.5f;
     ASSERT_GT(y, field->GetLayoutY()) << "the item lies over the field";

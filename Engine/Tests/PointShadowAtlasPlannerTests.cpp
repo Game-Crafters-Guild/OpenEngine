@@ -9,11 +9,22 @@
 //   3. Tile-local sampling math — the pure tile→atlas UV helpers that mirror the
 //      receiver GLSL (resolution/scale/clamp), so the §4.5 math is pinned here.
 
+#include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/PointShadowAtlasPlanner.h"
+#include "Engine/Rendering/ShadowCasterChangeStage.h"
+#include "JobSystem/JobCounter.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "Mathematics/MatrixOps.h"
+#include "Rendering/Core/GPUInstanceDepthClass.h"
+#include "Rendering/Core/GPUScene.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
+#include <initializer_list>
+#include <memory>
+#include <span>
 #include <vector>
 
 namespace
@@ -38,13 +49,13 @@ constexpr uint32_t kTierLow = 1u;
 constexpr uint32_t kTierMedium = 2u;
 constexpr uint32_t kTierHigh = 3u;
 
-Candidate MakeCandidate(uint32_t sortId, float coveragePx, uint32_t explicitTier = 0u,
+Candidate MakeCandidate(uint64_t sortId, float coveragePx, uint32_t explicitTier = 0u,
                         uint32_t inheritRes = 1024u, uint32_t clusterIndex = 0u,
                         uint64_t contentHash = 0u)
 {
     Candidate c{};
     c.SortId = sortId;
-    c.ClusterIndex = clusterIndex == 0u ? sortId : clusterIndex;
+    c.ClusterIndex = clusterIndex == 0u ? static_cast<uint32_t>(sortId) : clusterIndex;
     c.CoverageRadiusPx = coveragePx;
     c.ExplicitTier = explicitTier;
     c.InheritResolution = inheritRes;
@@ -93,7 +104,7 @@ CacheInputs CacheLod(uint64_t epoch, PointShadowLodKey lod)
 }
 
 // The committed slot for a light, or nullptr if unadmitted.
-const SlotAssignment* AssignOf(const PlanResult& r, uint32_t sortId)
+const SlotAssignment* AssignOf(const PlanResult& r, uint64_t sortId)
 {
     for (uint32_t s = 0; s < r.SlotCount; ++s)
         if (r.Slots[s].TileResolution != 0u && r.Slots[s].SortId == sortId)
@@ -102,7 +113,7 @@ const SlotAssignment* AssignOf(const PlanResult& r, uint32_t sortId)
 }
 
 // Find the slot holding `sortId`, or -1.
-int SlotOf(const PointShadowAtlasPlanner::PlanResult& r, uint32_t sortId)
+int SlotOf(const PointShadowAtlasPlanner::PlanResult& r, uint64_t sortId)
 {
     for (uint32_t s = 0; s < r.SlotCount; ++s)
         if (r.Slots[s].TileResolution != 0u && r.Slots[s].SortId == sortId)
@@ -457,6 +468,24 @@ TEST(PointShadowAtlasPlannerL1a, SlotReTenantReRenders)
     EXPECT_EQ(AssignOf(r2, 2)->DirtyCause, PointShadowDirtyCause::SlotReTenant);
 }
 
+// A SortId is the light entity's 64-bit Bits(): two lights of one slot index differ only in the
+// version, the high 32 bits. Each keeps a state and a slot of its own.
+TEST(PointShadowAtlasPlanner, TwoLightsWhoseSortIdsDifferOnlyInTheHighWordHoldTwoSlots)
+{
+    PointShadowAtlasPlanner planner;
+    constexpr uint64_t kOlder = (uint64_t{1} << 32) | 7u;
+    constexpr uint64_t kNewer = (uint64_t{2} << 32) | 7u;
+    const std::vector<Candidate> c = {MakeCandidate(kOlder, 300.0f, 0u, 1024u, 1u, 0xAA),
+                                      MakeCandidate(kNewer, 290.0f, 0u, 1024u, 2u, 0xBB)};
+
+    const auto r = planner.Plan(c, 4u, 0u, 0u, Cache(5));
+
+    EXPECT_EQ(OccupiedCount(r), 2u);
+    ASSERT_NE(SlotOf(r, kOlder), -1);
+    ASSERT_NE(SlotOf(r, kNewer), -1);
+    EXPECT_NE(SlotOf(r, kOlder), SlotOf(r, kNewer));
+}
+
 TEST(PointShadowAtlasPlannerL1a, LodBiasChangeReRendersThenReCaches)
 {
     // A retained slot holds depth rasterized at the LOD levels the knobs in
@@ -711,10 +740,7 @@ Candidate CandidateAt(uint32_t sortId, float x, float y, float z, float range,
                       uint64_t contentHash)
 {
     Candidate c = MakeCandidate(sortId, 300.0f, 0u, 1024u, 0u, contentHash);
-    c.InfluenceSphere[0] = x;
-    c.InfluenceSphere[1] = y;
-    c.InfluenceSphere[2] = z;
-    c.InfluenceSphere[3] = range;
+    c.Influence = {{x, y, z}, range};
     return c;
 }
 
@@ -745,7 +771,7 @@ TEST(PointShadowAtlasPlannerL1b, FarCasterChangeKeepsUnaffectedLightCached)
     planner.Plan(c, 4u, 0u, frame++, Cache(5)); // FirstRender both
     planner.Plan(c, 4u, 0u, frame++, Cache(5)); // cached both
 
-    const ShadowCasterChangeSphere nearA{2.0f, 0.0f, 0.0f, 1.0f}; // intersects A only
+    const ShadowCasterChangeSphere nearA{{2.0f, 0.0f, 0.0f}, 1.0f}; // intersects A only
     auto r = planner.Plan(c, 4u, 0u, frame++, CacheAttributed(6, {&nearA, 1}));
     ASSERT_NE(AssignOf(r, 1), nullptr);
     ASSERT_NE(AssignOf(r, 2), nullptr);
@@ -767,12 +793,12 @@ TEST(PointShadowAtlasPlannerL1b, CasterEnteringRangeDirtiesLight)
     planner.Plan(c, 4u, 0u, frame++, Cache(5));
 
     // Approaching but still outside B's range (dist 10 > 5 + 1): B stays cached.
-    const ShadowCasterChangeSphere outside{90.0f, 0.0f, 0.0f, 1.0f};
+    const ShadowCasterChangeSphere outside{{90.0f, 0.0f, 0.0f}, 1.0f};
     auto r1 = planner.Plan(c, 4u, 0u, frame++, CacheAttributed(6, {&outside, 1}));
     EXPECT_FALSE(AssignOf(r1, 2)->NeedsRender);
 
     // Crosses into range (dist 3 < 5 + 1): B re-renders to pick up the new shadow.
-    const ShadowCasterChangeSphere inside{103.0f, 0.0f, 0.0f, 1.0f};
+    const ShadowCasterChangeSphere inside{{103.0f, 0.0f, 0.0f}, 1.0f};
     auto r2 = planner.Plan(c, 4u, 0u, frame++, CacheAttributed(7, {&inside, 1}));
     EXPECT_TRUE(AssignOf(r2, 2)->NeedsRender);
     EXPECT_EQ(AssignOf(r2, 2)->DirtyCause, PointShadowDirtyCause::CasterMoved);
@@ -791,16 +817,403 @@ TEST(PointShadowAtlasPlannerL1b, CasterLeavingRangeTriggersOneFinalRenderThenCac
 
     // Exit frame: old pose (103,0,0) inside, new (110,0,0) outside — enclosing
     // sphere center (106.5, 0, 0), radius 3.5 + 1. Intersects B (dist 6.5 <= 5+4.5).
-    const ShadowCasterChangeSphere exitCrossing{106.5f, 0.0f, 0.0f, 4.5f};
+    const ShadowCasterChangeSphere exitCrossing{{106.5f, 0.0f, 0.0f}, 4.5f};
     auto r1 = planner.Plan(c, 4u, 0u, frame++, CacheAttributed(6, {&exitCrossing, 1}));
     EXPECT_TRUE(AssignOf(r1, 2)->NeedsRender) << "exit crossing must remove the stale shadow";
     EXPECT_EQ(AssignOf(r1, 2)->DirtyCause, PointShadowDirtyCause::CasterMoved);
 
     // Fully outside now (dist 15 > 5 + 1): B stays cached.
-    const ShadowCasterChangeSphere farAway{115.0f, 0.0f, 0.0f, 1.0f};
+    const ShadowCasterChangeSphere farAway{{115.0f, 0.0f, 0.0f}, 1.0f};
     auto r2 = planner.Plan(c, 4u, 0u, frame++, CacheAttributed(7, {&farAway, 1}));
     EXPECT_FALSE(AssignOf(r2, 2)->NeedsRender);
 }
+
+TEST(PointShadowAtlasPlannerL1b, AnimatingCharacterKeepsALightOutOfItsReachCached)
+{
+    // A pose change the extraction named dirties only the light whose range
+    // the character's bounds touch, as EnsurePointShadowAssignment feeds it.
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr uint64_t kWorld = 3;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    rs.NotifyShadowCasterContentChanged(kWorld, {},
+                                        GameEngine::Engine::Renderer::ShadowCasterChangeScope::Unbounded);
+    CacheInputs cache = Cache(0);
+    cache.TakeCasterChanges(rs.ReadShadowCasterChanges(kWorld));
+    planner.Plan(c, 4u, 0u, frame++, cache); // FirstRender both
+    planner.Plan(c, 4u, 0u, frame++, cache); // cached both
+
+    rs.NotifySkinPaletteContentChanged(kWorld);
+    const ShadowCasterChangeSphere posed{{103.0f, 0.0f, 0.0f}, 1.0f};
+    rs.AttributeSkinPoseChange(kWorld, {&posed, 1});
+    cache.TakeCasterChanges(rs.ReadShadowCasterChanges(kWorld));
+    auto r = planner.Plan(c, 4u, 0u, frame++, cache);
+    EXPECT_FALSE(AssignOf(r, 1)->NeedsRender) << "light A is out of the character's reach";
+    EXPECT_TRUE(AssignOf(r, 2)->NeedsRender);
+}
+
+namespace
+{
+// Frames of sway each test checks after the first render.
+constexpr int kSwayFrames = 3;
+
+// A frame of a world whose only change is the sway of a deforming caster, read
+// the way EnsurePointShadowAssignment reads it.
+// What a sway frame holds beside the sway.
+struct SwayFrameState
+{
+    uint64_t DeformingCasterSet = 1u;
+    uint64_t DeformationMarginRevision = 0u;
+    // Casters a producer moved this frame, posted as a bounded change.
+    std::span<const ShadowCasterChangeSphere> Moved{};
+};
+
+PlanResult PlanSwayFrame(GameEngine::Engine::Renderer::RenderServices& rs, GameEngine::uint64 worldId,
+                         PointShadowAtlasPlanner& planner, std::span<const Candidate> lights,
+                         uint64_t frame, const SwayFrameState& state = {})
+{
+    using GameEngine::Engine::Renderer::ShadowCasterChangeScope;
+    if (!state.Moved.empty())
+        rs.NotifyShadowCasterContentChanged(worldId, state.Moved, ShadowCasterChangeScope::Bounded);
+    rs.NotifyShadowCasterContentChanged(worldId, {}, ShadowCasterChangeScope::VertexDeformation);
+    CacheInputs cache = Cache(0);
+    cache.TakeCasterChanges(rs.ReadShadowCasterChanges(worldId));
+    cache.DeformingCasterSet = state.DeformingCasterSet;
+    cache.DeformationMarginRevision = state.DeformationMarginRevision;
+    return planner.Plan(lights, 4u, 0u, frame, cache);
+}
+
+// The slot mask for the given lights of a plan.
+uint32_t SlotMaskOf(const PlanResult& r, std::initializer_list<uint32_t> sortIds)
+{
+    uint32_t mask = 0;
+    for (const uint32_t sortId : sortIds)
+        if (const int slot = SlotOf(r, sortId); slot >= 0)
+            mask |= 1u << static_cast<uint32_t>(slot);
+    return mask;
+}
+} // namespace
+
+TEST(PointShadowAtlasPlannerL1b, SwayOutOfALightsReachKeepsItCached)
+{
+    // A swaying tree near light B: light A, which no deforming caster reaches,
+    // keeps its cached map on every frame of the sway.
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr GameEngine::uint64 kWorld = 4;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    const PlanResult first = PlanSwayFrame(rs, kWorld, planner, c, frame++); // FirstRender both
+    planner.RecordDeformingCasterReach(SlotMaskOf(first, {2}));
+
+    for (int swayFrame = 0; swayFrame < kSwayFrames; ++swayFrame)
+    {
+        const PlanResult r = PlanSwayFrame(rs, kWorld, planner, c, frame++);
+        planner.RecordDeformingCasterReach(SlotMaskOf(r, {2}));
+        ASSERT_NE(AssignOf(r, 1), nullptr);
+        EXPECT_FALSE(AssignOf(r, 1)->NeedsRender) << "a sway out of light A's reach re-rendered it";
+    }
+}
+
+TEST(PointShadowAtlasPlannerL1b, SwayInALightsReachRefreshesItEveryFrame)
+{
+    // The swaying tree moves the shadow of the light that reaches it on every
+    // frame, so that light renders on every frame of the sway.
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr GameEngine::uint64 kWorld = 4;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    const PlanResult first = PlanSwayFrame(rs, kWorld, planner, c, frame++);
+    planner.RecordDeformingCasterReach(SlotMaskOf(first, {2}));
+
+    for (int swayFrame = 0; swayFrame < kSwayFrames; ++swayFrame)
+    {
+        const PlanResult r = PlanSwayFrame(rs, kWorld, planner, c, frame++);
+        planner.RecordDeformingCasterReach(SlotMaskOf(r, {2}));
+        ASSERT_NE(AssignOf(r, 2), nullptr);
+        EXPECT_TRUE(AssignOf(r, 2)->NeedsRender) << "light B froze the shadow of a swaying tree";
+        EXPECT_EQ(AssignOf(r, 2)->DirtyCause, PointShadowDirtyCause::CasterMoved);
+    }
+}
+
+TEST(PointShadowAtlasPlannerL1b, ANewDeformingCasterSetRefreshesEveryLightOnce)
+{
+    // A producer can add a swaying tree and post no caster change: the changed
+    // set of the view's deforming casters makes every light test its reach again.
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr GameEngine::uint64 kWorld = 4;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    const PlanResult first = PlanSwayFrame(rs, kWorld, planner, c, frame++, {.DeformingCasterSet = 1u});
+    planner.RecordDeformingCasterReach(SlotMaskOf(first, {2}));
+    ASSERT_FALSE(AssignOf(PlanSwayFrame(rs, kWorld, planner, c, frame++, {.DeformingCasterSet = 1u}), 1)
+                     ->NeedsRender);
+
+    const PlanResult joined = PlanSwayFrame(rs, kWorld, planner, c, frame++, {.DeformingCasterSet = 2u});
+    planner.RecordDeformingCasterReach(SlotMaskOf(joined, {1, 2}));
+    EXPECT_TRUE(AssignOf(joined, 1)->NeedsRender) << "a tree that joined near light A left its map stale";
+
+    const PlanResult after = PlanSwayFrame(rs, kWorld, planner, c, frame++, {.DeformingCasterSet = 2u});
+    EXPECT_TRUE(AssignOf(after, 1)->NeedsRender) << "light A froze the shadow of the tree that joined";
+}
+
+TEST(PointShadowAtlasPlannerL1b, ALargerDeformationMarginMakesEveryLightTestItsReachAgain)
+{
+    // A wider sway can bring a tree's tips into a light's range with no caster
+    // change: a new margin revision counts every slot as holding a deforming caster.
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr GameEngine::uint64 kWorld = 4;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    const PlanResult first = PlanSwayFrame(rs, kWorld, planner, c, frame++);
+    planner.RecordDeformingCasterReach(SlotMaskOf(first, {2}));
+    ASSERT_FALSE(AssignOf(PlanSwayFrame(rs, kWorld, planner, c, frame++), 1)->NeedsRender);
+
+    const PlanResult wider = PlanSwayFrame(rs, kWorld, planner, c, frame++, {.DeformationMarginRevision = 1u});
+    EXPECT_TRUE(AssignOf(wider, 1)->NeedsRender) << "a wider sway left light A's map without the tips";
+}
+
+TEST(PointShadowAtlasPlannerL1b, AMovedSwayingTreeRefreshesALightItReachesOnEverySwayFrame)
+{
+    // A producer posts the sphere of a tree it moves into light A's range. Light A
+    // renders, records the tree, and then refreshes on every frame of the sway.
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr GameEngine::uint64 kWorld = 4;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    const PlanResult first = PlanSwayFrame(rs, kWorld, planner, c, frame++);
+    planner.RecordDeformingCasterReach(SlotMaskOf(first, {2}));
+    ASSERT_FALSE(AssignOf(PlanSwayFrame(rs, kWorld, planner, c, frame++), 1)->NeedsRender);
+
+    const ShadowCasterChangeSphere moved{{25.0f, 0.0f, 0.0f}, 22.0f}; // from x=48 to x=2
+    const PlanResult arrival =
+        PlanSwayFrame(rs, kWorld, planner, c, frame++, {.Moved = std::span(&moved, 1u)});
+    planner.RecordDeformingCasterReach(SlotMaskOf(arrival, {1, 2}));
+    EXPECT_TRUE(AssignOf(arrival, 1)->NeedsRender) << "the tree moved into light A's range";
+
+    for (int swayFrame = 0; swayFrame < kSwayFrames; ++swayFrame)
+    {
+        const PlanResult r = PlanSwayFrame(rs, kWorld, planner, c, frame++);
+        planner.RecordDeformingCasterReach(SlotMaskOf(r, {1, 2}));
+        EXPECT_TRUE(AssignOf(r, 1)->NeedsRender) << "light A froze the shadow of the tree that moved in";
+    }
+}
+
+TEST(PointShadowAtlasPlannerL1b, SwayRefreshesALightWhoseReachWasNotRecorded)
+{
+    // A render that records no reach counts as reaching a deforming caster, also
+    // after an earlier record said no caster reached the light.
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr GameEngine::uint64 kWorld = 4;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    PlanSwayFrame(rs, kWorld, planner, c, frame++);
+
+    const PlanResult r = PlanSwayFrame(rs, kWorld, planner, c, frame++);
+    EXPECT_TRUE(AssignOf(r, 1)->NeedsRender);
+    EXPECT_TRUE(AssignOf(r, 2)->NeedsRender);
+
+    // Light A records no reach, then renders for its own move and records nothing.
+    planner.RecordDeformingCasterReach(0u);
+    ASSERT_FALSE(AssignOf(PlanSwayFrame(rs, kWorld, planner, c, frame++), 1)->NeedsRender);
+    std::vector<Candidate> movedA = c;
+    movedA[0] = CandidateAt(1, 1.0f, 0.0f, 0.0f, 5.0f, 0xA3);
+    ASSERT_TRUE(AssignOf(PlanSwayFrame(rs, kWorld, planner, movedA, frame++), 1)->NeedsRender);
+    EXPECT_TRUE(AssignOf(PlanSwayFrame(rs, kWorld, planner, movedA, frame++), 1)->NeedsRender)
+        << "a render without a record must count as holding a deforming caster";
+}
+
+TEST(PointShadowAtlasPlannerL1b, DeformingCasterReachesALightThroughItsDeformationMargin)
+{
+    using GameEngine::Engine::Renderer::FindSlotsReachedByDeformingCasters;
+    using GameEngine::Engine::Renderer::PointShadowLightReach;
+    // A tree of bounds radius 1 at x=8, scaled 2x, whose wind moves a vertex by
+    // up to 0.5 local meters: it reaches 1 + 0.5 x 2 = 2 m from its center.
+    GameEngine::Rendering::GPUInstance tree{};
+    tree.transform = GameEngine::Mathematics::MakeScale({2.0f, 2.0f, 2.0f});
+    tree.boundingCenter = {8.0f, 0.0f, 0.0f};
+    tree.boundingRadius = 1.0f;
+    tree.materialIndex = 1u;
+    const std::vector<GameEngine::Rendering::GPUInstance> instances{GameEngine::Rendering::GPUInstance{}, tree};
+    const std::vector<uint32_t> casters{1u};
+    const std::vector<float> margins{0.0f, 0.5f};
+
+    // Light slot 2 at the origin with range 6.5 meets the widened tree only
+    // (8 - 2 = 6 < 6.5 < 8 - 1 = 7); light slot 5 at x=-10 meets nothing.
+    const std::vector<PointShadowLightReach> lights{{2u, {{0.0f, 0.0f, 0.0f}, 6.5f}},
+                                                    {5u, {{-10.0f, 0.0f, 0.0f}, 6.5f}}};
+    EXPECT_EQ(FindSlotsReachedByDeformingCasters(casters, instances, margins, lights), 1u << 2u);
+    EXPECT_EQ(FindSlotsReachedByDeformingCasters(casters, instances, std::vector<float>{0.0f, 0.0f}, lights), 0u)
+        << "without the margin the tree's bounds stop at 7 m";
+    EXPECT_EQ(FindSlotsReachedByDeformingCasters({}, instances, margins, lights), 0u);
+}
+
+TEST(PointShadowAtlasPlannerL1b, AProducerRowWriteNamesTheCasterItMoved)
+{
+    // A producer outside the extraction (the tree generator) rewrites its rows on
+    // every frame: only a row with other bounds is a change, and its sphere holds
+    // the old place, the new place and the sway.
+    using GameEngine::Engine::Renderer::AppendCasterRowChange;
+    GameEngine::Rendering::GPUInstance rest{};
+    rest.transform = GameEngine::Mathematics::Matrix4x4::Identity();
+    rest.boundingCenter = {48.0f, 0.0f, 0.0f};
+    rest.boundingRadius = 1.0f;
+    rest.materialIndex = 1u;
+    rest.flags = GameEngine::Rendering::kInstanceFlagCastsShadows;
+    const std::vector<float> margins{0.0f, 0.5f};
+
+    std::vector<ShadowCasterChangeSphere> changes;
+    AppendCasterRowChange(&rest, rest, margins, changes);
+    EXPECT_TRUE(changes.empty()) << "a row written again unchanged is no caster change";
+
+    GameEngine::Rendering::GPUInstance moved = rest;
+    moved.boundingCenter = {2.0f, 0.0f, 0.0f};
+    AppendCasterRowChange(&rest, moved, margins, changes);
+    ASSERT_EQ(changes.size(), 1u);
+    EXPECT_DOUBLE_EQ(changes[0].Center.X, 25.0);
+    EXPECT_FLOAT_EQ(changes[0].Radius, 23.0f + 1.5f) << "half the move plus the swaying radius";
+
+    AppendCasterRowChange(nullptr, moved, margins, changes);
+    ASSERT_EQ(changes.size(), 2u) << "a new row is a caster change";
+    EXPECT_FLOAT_EQ(changes[1].Radius, 1.5f);
+
+    GameEngine::Rendering::GPUInstance hidden = moved;
+    hidden.flags = 0u;
+    GameEngine::Rendering::GPUInstance hiddenMoved = hidden;
+    hiddenMoved.boundingCenter = {9.0f, 0.0f, 0.0f};
+    AppendCasterRowChange(&hidden, hiddenMoved, margins, changes);
+    EXPECT_EQ(changes.size(), 2u) << "a row that casts no shadow changes no shadow";
+}
+
+namespace
+{
+using GameEngine::Engine::Renderer::ShadowCasterChanges;
+using GameEngine::Engine::Renderer::ShadowCasterChangeStage;
+
+constexpr GameEngine::uint64 kStagedWorld = 4;
+constexpr int kSpheresPerProducer = 60; // two producers stay under the 128-sphere cap
+
+// Posts the spheres of producer `producer` one at a time, so two producers interleave.
+void PostProducerSpheres(ShadowCasterChangeStage& stage, int producer)
+{
+    for (int index = 0; index < kSpheresPerProducer; ++index)
+    {
+        const ShadowCasterChangeSphere sphere{{static_cast<float>(producer * 1000 + index), 0.0f, 0.0f}, 1.0f};
+        stage.Post(kStagedWorld, std::span(&sphere, 1u));
+    }
+}
+} // namespace
+
+TEST(PointShadowAtlasPlannerL1b, TwoProducersPostingFromTwoWorkersJoinEveryChangeInOneOrder)
+{
+    // The render extraction and the tree generator post from one extraction wave on two
+    // workers. Each owns its stage, and the join takes the stages in creation order, so
+    // every change arrives and the joined list is the same on every frame.
+    constexpr int kFrames = 300;
+    JobSystem::WorkStealingThreadPool pool(2);
+    ShadowCasterChanges changes;
+    const std::shared_ptr<ShadowCasterChangeStage> first = changes.CreateStage();
+    const std::shared_ptr<ShadowCasterChangeStage> second = changes.CreateStage();
+    for (int frame = 0; frame < kFrames; ++frame)
+    {
+        JobSystem::JobCounter posts;
+        pool.Run([&second] { PostProducerSpheres(*second, 2); }, posts);
+        pool.Run([&first] { PostProducerSpheres(*first, 1); }, posts);
+        pool.Wait(posts);
+        changes.JoinStages();
+        const auto joined = changes.ReadChanges(kStagedWorld);
+        ASSERT_FALSE(joined.Unbounded) << "frame " << frame;
+        ASSERT_EQ(joined.Spheres.size(), static_cast<size_t>(2 * kSpheresPerProducer)) << "frame " << frame;
+        for (int index = 0; index < 2 * kSpheresPerProducer; ++index)
+        {
+            const int producer = index < kSpheresPerProducer ? 1 : 2;
+            const float expected = static_cast<float>(producer * 1000 + index % kSpheresPerProducer);
+            ASSERT_EQ(joined.Spheres[static_cast<size_t>(index)].Center.X, expected)
+                << "frame " << frame << " sphere " << index;
+        }
+        changes.CloseAll();
+    }
+}
+
+TEST(PointShadowAtlasPlannerL1b, CloseAllJoinsAChangeThatNoBatchKeyBuildJoined)
+{
+    // A frame without a batch-key build (no device) joins nothing; the next frame's
+    // CloseAll joins the staged change before any read.
+    ShadowCasterChanges changes;
+    const std::shared_ptr<ShadowCasterChangeStage> stage = changes.CreateStage();
+    PostProducerSpheres(*stage, 1);
+    changes.CloseAll();
+    const auto joined = changes.ReadChanges(kStagedWorld);
+    ASSERT_EQ(joined.Spheres.size(), static_cast<size_t>(kSpheresPerProducer));
+    EXPECT_EQ(joined.Spheres[0].Center.X, 1000.0f);
+}
+
+TEST(PointShadowAtlasPlannerL1b, AReleasedStagesChangeIsDroppedAtTheJoinWhileALiveStagesChangeJoins)
+{
+    // A producer constructed and destroyed again and again (a schedule rebuild, a play
+    // session): a change it staged before its release is dropped at the next join, while
+    // a live producer's change still joins.
+    constexpr int kProducerLifetimes = 100;
+    ShadowCasterChanges changes;
+    const std::shared_ptr<ShadowCasterChangeStage> live = changes.CreateStage();
+    for (int lifetime = 0; lifetime < kProducerLifetimes; ++lifetime)
+    {
+        const std::shared_ptr<ShadowCasterChangeStage> released = changes.CreateStage();
+        PostProducerSpheres(*released, 2);
+    }
+    PostProducerSpheres(*live, 1);
+    changes.JoinStages();
+    const auto joined = changes.ReadChanges(kStagedWorld);
+    ASSERT_EQ(joined.Spheres.size(), static_cast<size_t>(kSpheresPerProducer))
+        << "a released producer's stage still joined its changes";
+    EXPECT_EQ(joined.Spheres[0].Center.X, 1000.0f);
+}
+
+TEST(PointShadowAtlasPlannerL1b, StagesJoinInTheOrderTheyWereMadeAfterOneIsReleased)
+{
+    // One frame's input gives one order, whatever producers came and went: after the
+    // first stage is released, the second stage's changes still join before the third's.
+    ShadowCasterChanges changes;
+    std::shared_ptr<ShadowCasterChangeStage> first = changes.CreateStage();
+    const std::shared_ptr<ShadowCasterChangeStage> second = changes.CreateStage();
+    const std::shared_ptr<ShadowCasterChangeStage> third = changes.CreateStage();
+    first.reset();
+    PostProducerSpheres(*second, 2);
+    PostProducerSpheres(*third, 3);
+    changes.JoinStages();
+    const auto joined = changes.ReadChanges(kStagedWorld);
+    ASSERT_EQ(joined.Spheres.size(), static_cast<size_t>(2 * kSpheresPerProducer));
+    EXPECT_EQ(joined.Spheres[0].Center.X, 2000.0f) << "the third stage joined before the second";
+    EXPECT_EQ(joined.Spheres[kSpheresPerProducer].Center.X, 3000.0f);
+}
+
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+namespace
+{
+// Reads a world while its producer's staged change still waits for the join.
+void ReadBeforeTheJoin()
+{
+    ShadowCasterChanges changes;
+    const ShadowCasterChangeSphere sphere{{1.0f, 0.0f, 0.0f}, 1.0f};
+    const std::shared_ptr<ShadowCasterChangeStage> stage = changes.CreateStage();
+    stage->Post(kStagedWorld, std::span(&sphere, 1u));
+    changes.ReadChanges(kStagedWorld);
+}
+} // namespace
+
+TEST(PointShadowAtlasPlannerL1bDeathTest, AReadWhileAStagedChangeWaitsAsserts)
+{
+    // A read before the join would hand out an advance without the staged change.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(ReadBeforeTheJoin(), "join the staged caster changes");
+}
+#endif
 
 TEST(PointShadowAtlasPlannerL1b, UnattributedChangeDirtiesEveryLight)
 {
@@ -825,7 +1238,7 @@ TEST(PointShadowAtlasPlannerL1b, EpochJumpGlobalizesDespiteAttribution)
     const auto c = TwoFarLights();
     planner.Plan(c, 4u, 0u, frame++, Cache(5));
 
-    const ShadowCasterChangeSphere farFromBoth{50.0f, 0.0f, 0.0f, 1.0f};
+    const ShadowCasterChangeSphere farFromBoth{{50.0f, 0.0f, 0.0f}, 1.0f};
     auto r = planner.Plan(c, 4u, 0u, frame++, CacheAttributed(7, {&farFromBoth, 1}));
     EXPECT_TRUE(AssignOf(r, 1)->NeedsRender);
     EXPECT_TRUE(AssignOf(r, 2)->NeedsRender);
@@ -876,7 +1289,7 @@ TEST(PointShadowAtlasPlannerL1b, ReturningLightReRendersWhenEpochAdvancedWhileAb
     // B drops out of candidacy for a frame during which the epoch advances,
     // attributed to a change inside B's range (which B never saw).
     const std::vector<Candidate> onlyA{both[0]};
-    const ShadowCasterChangeSphere nearB{102.0f, 0.0f, 0.0f, 1.0f};
+    const ShadowCasterChangeSphere nearB{{102.0f, 0.0f, 0.0f}, 1.0f};
     planner.Plan(onlyA, 4u, 0u, frame++, CacheAttributed(6, {&nearB, 1}));
 
     // B returns: whatever the surfaced cause, it must NOT serve the stale map.
@@ -903,4 +1316,95 @@ TEST(PointShadowAtlasPlannerL1b, ReturningLightStaysCachedWhenNothingChangedWhil
     ASSERT_NE(AssignOf(r, 2), nullptr);
     EXPECT_FALSE(AssignOf(r, 2)->NeedsRender)
         << "unchanged world: a light re-admitted to its old slot should reuse its cached map";
+}
+
+// ───────────────────── far from the origin ─────────────────────
+
+namespace
+{
+using GameEngine::Engine::Renderer::EnclosingCasterSphere;
+using GameEngine::Engine::Renderer::HashPointShadowContent;
+using GameEngine::Mathematics::WorldPosition;
+
+// A shadow-casting row at an exact world position: its sector and its fp32 offset in it.
+GameEngine::Rendering::GPUInstance CasterRowAt(const WorldPosition& center, float radius)
+{
+    GameEngine::Mathematics::Vector3Int sector;
+    GameEngine::Mathematics::Vector3 local;
+    center.ToSector(sector, local);
+    GameEngine::Rendering::GPUInstance row{};
+    row.transform = GameEngine::Mathematics::Matrix4x4::Identity();
+    row.boundingCenter = local;
+    row.boundingRadius = radius;
+    row.flags = GameEngine::Rendering::kInstanceFlagCastsShadows;
+    GameEngine::Rendering::PackSector(sector.x, sector.y, sector.z, row.sectorPacked[0], row.sectorPacked[1]);
+    return row;
+}
+
+// The layout of the far tests near the origin (sector (0,0,0)) and 300 km out (sector (293, 0, 293)).
+// At 300 km fp32 steps by 31.25 mm, and the offsets below are off that grid.
+const WorldPosition kNearBase{100.0, 2.0, 100.0};
+const WorldPosition kFarBase{300000.0, 2.0, 300000.0};
+} // namespace
+
+// A caster moves 5 mm into a point light's reach 300 km out, and the light re-renders, as near the origin.
+// Light x = 300000.015 (fp32: 300000.0), reach 4 m + 0.51 m; the caster moves from x = 300004.516 to 300004.521
+// (both fp32: 300004.53125). Exact, the change sphere meets the reach by 9 mm.
+TEST(PointShadowAtlasPlannerFarFromOrigin, ACasterThatMovesIntoReachRendersTheLight)
+{
+    constexpr float kRange = 4.0f;
+    constexpr float kCasterRadius = 0.51f;
+    for (const WorldPosition& base : {kNearBase, kFarBase})
+    {
+        PointShadowAtlasPlanner planner;
+        uint64_t frame = 0;
+        Candidate light = MakeCandidate(1, 300.0f, 0u, 1024u, 0u, 0xA1);
+        light.Influence = {WorldPosition{base.X + 0.015, base.Y, base.Z}, kRange};
+        const std::vector<Candidate> lights{light};
+        planner.Plan(lights, 4u, 0u, frame++, Cache(5));
+        planner.Plan(lights, 4u, 0u, frame++, Cache(5));
+
+        const auto previous = CasterRowAt(WorldPosition{base.X + 4.516, base.Y, base.Z}, kCasterRadius);
+        const auto current = CasterRowAt(WorldPosition{base.X + 4.521, base.Y, base.Z}, kCasterRadius);
+        const ShadowCasterChangeSphere sphere = EnclosingCasterSphere(previous, current, 1.0f, {});
+        const auto r = planner.Plan(lights, 4u, 0u, frame++, CacheAttributed(6, {&sphere, 1}));
+        ASSERT_NE(AssignOf(r, 1), nullptr);
+        EXPECT_TRUE(AssignOf(r, 1)->NeedsRender) << "light at x = " << base.X + 0.015;
+        EXPECT_EQ(AssignOf(r, 1)->DirtyCause, PointShadowDirtyCause::CasterMoved);
+    }
+}
+
+// The change sphere of a caster 300 km out lies at the exact midpoint of its two poses, within 0.1 mm.
+TEST(PointShadowAtlasPlannerFarFromOrigin, TheChangeSphereHoldsTheExactMidpoint)
+{
+    for (const WorldPosition& base : {kNearBase, kFarBase})
+    {
+        const auto previous = CasterRowAt(WorldPosition{base.X + 4.516, base.Y, base.Z + 0.007}, 0.5f);
+        const auto current = CasterRowAt(WorldPosition{base.X + 4.521, base.Y, base.Z + 0.011}, 0.5f);
+        const ShadowCasterChangeSphere sphere = EnclosingCasterSphere(previous, current, 1.0f, {});
+        EXPECT_NEAR(sphere.Center.X, base.X + 4.5185, 1e-4) << "caster at x = " << base.X;
+        EXPECT_NEAR(sphere.Center.Y, base.Y, 1e-4) << "caster at x = " << base.X;
+        EXPECT_NEAR(sphere.Center.Z, base.Z + 0.009, 1e-4) << "caster at x = " << base.X;
+        EXPECT_NEAR(sphere.Radius, 0.5 + 0.5 * std::sqrt(0.005 * 0.005 + 0.004 * 0.004), 1e-4);
+    }
+}
+
+// A point light that moves by 5 mm 300 km out changes its cache key, so its tile renders again, as near the
+// origin. A light that does not move keeps its key. At 300 km both x = 300000.002 and 300000.007 round to
+// the fp32 300000.0.
+TEST(PointShadowAtlasPlannerFarFromOrigin, ALightThatMovesFiveMillimetersChangesItsKey)
+{
+    constexpr float kRange = 4.0f;
+    constexpr uint8_t kFaces = 0x3Fu;
+    constexpr uint32_t kLayers = 1u;
+    for (const WorldPosition& base : {kNearBase, kFarBase})
+    {
+        const WorldPosition light{base.X + 0.002, base.Y, base.Z};
+        const WorldPosition moved{base.X + 0.007, base.Y, base.Z};
+        EXPECT_EQ(HashPointShadowContent(light, kRange, kFaces, kLayers),
+                  HashPointShadowContent(light, kRange, kFaces, kLayers));
+        EXPECT_NE(HashPointShadowContent(light, kRange, kFaces, kLayers),
+                  HashPointShadowContent(moved, kRange, kFaces, kLayers))
+            << "light at x = " << light.X;
+    }
 }

@@ -6,7 +6,10 @@
 #include "ECS/Component/ComponentFlags.h"
 #include "ECS/Component/ComponentHook.h"
 #include "ECS/Components.h"
+#include "Types/FlatMap.h"
+#include "Types/GrowOnlyVector.h"
 #include "Types/ScopedSubscription.h"
+#include "Types/Types.h"
 #include "ECS/Component/ComponentDirtyFeed.h"
 #include "ECS/LifecycleEvents.h"
 #include "ECS/AutoRegistration.h"
@@ -31,11 +34,13 @@ class ArchetypeMatchCache;      // ECS/Archetype/ArchetypeMatchCache.h
 class ArchetypeMatchList;       // ECS/Archetype/ArchetypeMatchList.h
 class UnresolvedComponentStore; // ECS/UnresolvedComponentStore.h
 class ClonePlan;                // ECS/ClonePlan.h
+enum class CloneResult : std::uint8_t; // ECS/ClonePlan.h
 class EntityRemap;              // ECS/EntityRemap.h
 struct ScriptWritableRange;     // ECS/Component/ComponentFieldRegistry.h
 struct ComponentLayoutChange;   // ECS/Component/ComponentMigration.h
 struct FieldByteMove;           // ECS/Component/ComponentMigration.h
 struct ComponentHookSubscriptionState;
+struct WorldTestAccess;
 
 template<QualifiedComponent... Ts> class Query;
 
@@ -44,9 +49,9 @@ template<QualifiedComponent... Ts> class Query;
 // Dynamic component bundle for runtime entity creation
 class ComponentBundle {
 private:
-    ComponentSignature signature;
-    std::unordered_map<ComponentTypeId, std::unique_ptr<uint8_t[]>> componentData;
-    std::unordered_map<ComponentTypeId, size_t> componentSizes;
+    ComponentSignature m_Signature;
+    FlatMap<ComponentTypeId, std::unique_ptr<uint8_t[]>> m_ComponentData;
+    FlatMap<ComponentTypeId, size_t> m_ComponentSizes;
 
 public:
     ComponentBundle() = default;
@@ -58,53 +63,46 @@ public:
         AutoComponentRegistrar<T>::EnsureRegistered();
 
         ComponentTypeId typeId = GetComponentTypeId<T>();
-        signature.Add(typeId);
+        m_Signature.Add(typeId);
 
         // Store component data
         auto data = std::make_unique<uint8_t[]>(sizeof(T));
         std::memcpy(data.get(), &component, sizeof(T));
-        componentData[typeId] = std::move(data);
-        componentSizes[typeId] = sizeof(T);
+        m_ComponentData.InsertOrAssign(typeId, std::move(data));
+        m_ComponentSizes.InsertOrAssign(typeId, sizeof(T));
 
         return *this;
     }
 
     // Get the component signature
-    const ComponentSignature& GetSignature() const { return signature; }
+    const ComponentSignature& GetSignature() const { return m_Signature; }
 
     // Get component data (for internal use by World)
     const void* GetComponentData(ComponentTypeId typeId) const {
-        auto it = componentData.find(typeId);
-        return (it != componentData.end()) ? it->second.get() : nullptr;
+        const std::unique_ptr<uint8_t[]>* data = m_ComponentData.Find(typeId);
+        return data ? data->get() : nullptr;
     }
 
     // Get component size
     size_t GetComponentSize(ComponentTypeId typeId) const {
-        auto it = componentSizes.find(typeId);
-        return (it != componentSizes.end()) ? it->second : 0;
+        const size_t* size = m_ComponentSizes.Find(typeId);
+        return size ? *size : 0;
     }
 
     // Check if bundle has component
     template<Component T>
     bool Has() const {
-        return signature.Contains(GetComponentTypeId<T>());
-    }
-
-    // Clear the bundle
-    void Clear() {
-        signature.Clear();
-        componentData.clear();
-        componentSizes.clear();
+        return m_Signature.Contains(GetComponentTypeId<T>());
     }
 };
 
 // Configuration for World initialization
 struct WorldConfig {
-    size_t ExpectedEntityCount = 65'536;           // Pre-allocate for this many entities (grows on demand)
+    // Slots reserved at construction. The slot table reserves whole blocks; 65,520 fills blocks 0 to 11 exactly.
+    size_t ExpectedEntityCount = 65'520;
     size_t CommandBufferSize = 32768;              // Command buffer size per thread
     bool EnableDebugLogging = false;               // Enable detailed ECS debug logging
     bool EnableBulkOperations = true;              // Enable direct bulk operations mode
-    float ArchetypeGrowthFactor = 1.5f;            // Growth factor for archetype storage
 
     // Archetype management
     bool EnableArchetypePruning = false;           // Enable automatic pruning of empty archetypes
@@ -113,7 +111,7 @@ struct WorldConfig {
 
 // SPSC (single-producer, single-consumer) lock-free command ring buffer.
 // Each thread gets its own buffer via GetCommandBuffer() thread-local assignment.
-// Only one thread pushes; ProcessCommands on the main thread pops all buffers.
+// Only one thread pushes; the one thread that calls ProcessCommands and Clear pops all buffers.
 class CommandBuffer {
 private:
     size_t m_Mask; // capacity - 1; capacity is always a power of two
@@ -142,7 +140,7 @@ public:
         return true;
     }
 
-    // Single-consumer pop (only called from ProcessCommands on main thread).
+    // Single-consumer pop: only World::ProcessCommands and World::Clear call it, on one thread.
     bool TryPop(Command& cmd) {
         size_t currentRead = m_ReadPos.load(std::memory_order_relaxed);
 
@@ -183,7 +181,9 @@ public:
     template<Component T>
     Entity& Set(const T& component);
 
-    // Remove component
+    /// Queues removal of T through World::RemoveComponent.
+    /// If another component on the entity requires T, ECS refuses removal,
+    /// keeps T attached, and logs an error. Remove every requirer first.
     template<Component T>
     Entity& Remove();
 
@@ -238,6 +238,8 @@ private:
     // metadata (chunkIndex) consistent. World owns the metadata; Archetype updates
     // it via UpdateEntityLocationUnsafe under World's lock.
     friend class Archetype;
+    // The tests read a slot record's address, the free list and the command buffer count through WorldTestAccess.
+    friend struct WorldTestAccess;
 
     // Stable identifier for this World instance. Useful for associating
     // renderer views/cameras and other subsystems with a specific ECS world.
@@ -245,28 +247,25 @@ private:
 
     SimulationClock m_SimulationClock;
 
-    // Entity storage. freeIndices is strictly LIFO (push_back/pop_back), so a
-    // vector beats a deque: no per-block heap allocations during destroy
-    // bursts, no double-indirection per access.
-    std::vector<EntityMetadata> entityMetadata;
+    // The slot table, by entity index. A growth adds a block and copies no record, so a record
+    // and the block table never move. freeIndices is strictly LIFO, so a vector serves it.
+    GrowOnlyVector<EntityMetadata> entityMetadata;
     std::vector<EntityIndex> freeIndices;
     std::atomic<std::size_t> entityCount{0};
 
     // Archetype storage (sorted-vector signatures, hash-keyed for O(1) lookup)
-    std::unordered_map<ComponentSignature, std::unique_ptr<Archetype>, ComponentSignatureHash> archetypes;
+    FastHashMap<ComponentSignature, std::unique_ptr<Archetype>, ComponentSignatureHash> archetypes;
     // The archetypes each query filter matches, kept current at every insert into and erase
     // from `archetypes` (all under worldMutex held exclusively). Read through MatchArchetypes.
     // Created with the World and never null.
     std::unique_ptr<ArchetypeMatchCache> m_ArchetypeMatches;
-    std::unordered_map<ComponentTypeId, std::size_t> componentSizes;
+    FastHashMap<ComponentTypeId, std::size_t> componentSizes;
 
-    // Thread-local command buffers: per-thread map keyed by monotonic WorldId.
-    // Keying on uint64 WorldId (not raw World*) avoids the ABA hazard where a
-    // destroyed World's address is reused by a new World — other threads would
-    // otherwise retain a stale CommandBuffer* under the recycled pointer key.
-    // Mirrors the same pattern used by CreateHandle's thread_local cache.
+    // Each thread's command buffer, keyed by the WorldId, never by the address: a WorldId is never reused.
+    // A buffer and every thread's entry for it live as long as the World; Clear drains the buffers and
+    // keeps the entries. The list only grows, under worldMutex held exclusively.
     struct ThreadLocalBuffers {
-        std::unordered_map<uint64, CommandBuffer*> PerWorldBuffer;
+        FlatMap<uint64, CommandBuffer*> PerWorldBuffer;
     };
     static thread_local ThreadLocalBuffers tlBuffers;
 
@@ -281,16 +280,13 @@ private:
     // Query scheduling policy (configurable)
     QueryPolicy queryPolicy{};
 
-    // Component type registry (no longer needs factory map — ArchetypeTable columns handle storage)
-
     // Singleton component storage: one value per component type, accessed by type.
-    // Type-erased: stores {data, size, destructor} per singleton.
+    // Type-erased: stores {data, size} per singleton.
     struct SingletonEntry {
         std::unique_ptr<std::byte[]> Data;
         std::size_t Size = 0;
-        void (*Destructor)(void*) = nullptr; // optional typed destructor
     };
-    std::unordered_map<ComponentTypeId, SingletonEntry> m_Singletons;
+    FlatMap<ComponentTypeId, SingletonEntry> m_Singletons;
 
     // Per-component-type lifecycle hooks (type-erased).
     // OnRemove: invoked before component data is destroyed (entity destruction, component removal, world clear).
@@ -307,9 +303,9 @@ private:
         std::size_t ComponentSize;            // sizeof(T), for batch iteration stride
         uint64 RegistrationId = 0;
     };
-    std::unordered_map<ComponentTypeId, ComponentHook> m_OnRemoveHooks;
-    std::unordered_map<ComponentTypeId, ComponentHook> m_OnAddHooks;
-    std::unordered_map<ComponentTypeId, ComponentHook> m_OnSetHooks;
+    FlatMap<ComponentTypeId, ComponentHook> m_OnRemoveHooks;
+    FlatMap<ComponentTypeId, ComponentHook> m_OnAddHooks;
+    FlatMap<ComponentTypeId, ComponentHook> m_OnSetHooks;
     uint64 m_NextComponentHookId = 1; // Never reset by Clear(). Zero retires an exhausted counter.
     std::shared_ptr<ComponentHookSubscriptionState> m_HookSubscriptionState;
 
@@ -334,14 +330,9 @@ private:
     // Relaxed ordering: consumers order through wave joins, not this counter.
     std::atomic<uint64> m_GlobalSystemVersion{1};
 
-    // Per-entity dirty feed (ECS/Component/ComponentDirtyFeed.h, change-signaling §5
-    // as amended): one subscribed component type per World, set once at
-    // world bootstrap before systems run and immutable afterwards (the
-    // m_SetHookSignature shape; P3's lifecycle events reuse the pattern).
-    // 0 = disabled — ComponentTypeId is the consteval Hash64 of a type
-    // name, so no real component ever hashes to it (Command::componentType
-    // relies on the same convention). World member for the same dual-image
-    // reason as m_GlobalSystemVersion above.
+    // Per-entity dirty feed (ECS/Component/ComponentDirtyFeed.h): one component type per World, set
+    // at bootstrap before systems run. 0 = disabled: no real component's FNV-1a type id is 0. A World
+    // member for the same dual-image reason as m_GlobalSystemVersion above.
     ComponentDirtyFeed m_DirtyFeed;
     ComponentTypeId m_DirtyFeedTypeId = 0;
 
@@ -372,6 +363,16 @@ private:
     // restore brought back an older entity in a slot that had issued newer handles since.
     // Empty unless a restore needed it; Clear empties it.
     std::vector<EntityVersion> m_IssuedVersionFloor;
+    // The dead slots that issued their last version (ECS.h, kMaxEntityVersion). A create never
+    // takes one again; a revive of the slot's last handle takes it back.
+    std::size_t m_RetiredSlotCount = 0;
+    // The most entities this world holds: kMaxEntities. The tests set a lower limit through WorldTestAccess.
+    std::size_t m_EntityLimit = kMaxEntities;
+    // Set by the first create that the entity limit refuses; Clear resets it, so a world logs the
+    // refusal once per scene it holds.
+    bool m_EntityLimitReported = false;
+    // Set by the first create that memory refuses; Clear resets it, as m_EntityLimitReported.
+    bool m_OutOfMemoryReported = false;
 
     // Bulk operations mode
     bool bulkOperationMode = false;
@@ -404,6 +405,10 @@ public:
     /// or nullopt when no such world exists in this process. Main thread: the epoch is read
     /// without the world's lock.
     static std::optional<uint64> FindLiveEntityHandleEpoch(uint64 worldId);
+    /// True when the world of `run` exists in this process and still has `run.Epoch`. Stops being
+    /// live after World::Clear, world destruction, or restoring a snapshot from an earlier run; an
+    /// in-place snapshot restore keeps the run. Main thread, matching FindLiveEntityHandleEpoch.
+    static bool IsEntityHandleRunLive(EntityHandleRun run);
 
     // Side-table of scene components whose type was not registered at load time (e.g. a user
     // native module still compiling). Preserved verbatim so a save round-trips them, and the
@@ -530,6 +535,11 @@ public:
         return CreateComponentHookSubscription(RegisterOnRemove<T>(callback));
     }
 
+    template<Component T>
+    [[nodiscard]] ScopedSubscription SubscribeOnRemove(void(*callback)(const World&, EntityHandle, T&)) {
+        return CreateComponentHookSubscription(RegisterOnRemove<T>(callback));
+    }
+
     // Register a per-component addition callback. Fires after a component is
     // first added to an entity (not on update/set of existing). Only one hook
     // per component type; last registration wins.
@@ -558,7 +568,7 @@ public:
 
     // Check whether any OnRemove hook is registered for a given type.
     bool HasOnRemoveHook(ComponentTypeId typeId) const {
-        return m_OnRemoveHooks.find(typeId) != m_OnRemoveHooks.end();
+        return m_OnRemoveHooks.Contains(typeId);
     }
 
     // Access the hook signature (used by Archetype::RefreshRemoveHooks).
@@ -568,23 +578,20 @@ public:
     // Caller must ensure ptr points to a valid T instance for the given typeId
     // and that `entity` is the owner.
     void InvokeRemoveHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const {
-        auto it = m_OnRemoveHooks.find(typeId);
-        if (it != m_OnRemoveHooks.end()) {
-            it->second.Invoke(*this, entity, ptr, it->second.UserData);
+        if (const ComponentHook* hook = m_OnRemoveHooks.Find(typeId)) {
+            hook->Invoke(*this, entity, ptr, hook->UserData);
         }
     }
 
     void InvokeAddHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const {
-        auto it = m_OnAddHooks.find(typeId);
-        if (it != m_OnAddHooks.end()) {
-            it->second.Invoke(*this, entity, ptr, it->second.UserData);
+        if (const ComponentHook* hook = m_OnAddHooks.Find(typeId)) {
+            hook->Invoke(*this, entity, ptr, hook->UserData);
         }
     }
 
     void InvokeSetHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const {
-        auto it = m_OnSetHooks.find(typeId);
-        if (it != m_OnSetHooks.end()) {
-            it->second.Invoke(*this, entity, ptr, it->second.UserData);
+        if (const ComponentHook* hook = m_OnSetHooks.Find(typeId)) {
+            hook->Invoke(*this, entity, ptr, hook->UserData);
         }
     }
 
@@ -726,10 +733,21 @@ public:
      * CreateBatchFromBundle. Entities are created in plan order.
      *
      * `source` must be another world and must not be written during the call.
-     * Returns false and creates nothing when `source` is not the plan's world,
-     * or a planned entity is no longer alive or has changed archetype.
+     * Returns CloneResult::Created, or the cause of a refusal (see
+     * CloneResult). A refused call leaves no entity of the clone alive, `remap`
+     * empty, and the entity count and the rows as before. The slot versions it
+     * issued stay raised; a slot at its last version retires (one less room).
      */
-    [[nodiscard]] bool CreateBatchFromWorld(const World& source, const ClonePlan& plan, EntityRemap& remap);
+    [[nodiscard]] CloneResult CreateBatchFromWorld(const World& source, const ClonePlan& plan, EntityRemap& remap);
+
+    /**
+     * Sets to the invalid handle each reflected EntityHandle field of `holders`,
+     * and each entity that a kept component or kept field of `holders` names,
+     * when it names an entity of `targets`. The parent relation is not changed.
+     * A component that changes is written once, as SetComponentBytesImmediate
+     * writes it. Runs immediately; no other thread may use the world meanwhile.
+     */
+    void ClearEntityReferences(std::span<const EntityHandle> holders, std::span<const EntityHandle> targets);
 
     // Component operations (thread-safe, deferred by default) -
     // implementations in WorldTemplateImplementations.inl
@@ -739,9 +757,15 @@ public:
     template<Component T>
     void AddComponentImmediate(EntityHandle entity, const T& component);
 
+    /// Queues removal of T for ProcessCommands (runs immediately when the buffer is full).
+    /// If another component on the entity requires T (RequiredComponents.h), ECS refuses
+    /// removal, keeps T attached, and logs an error. Remove every requirer first.
     template<Component T>
     void RemoveComponent(EntityHandle entity);
 
+    /// Removes T immediately under an exclusive world lock.
+    /// If another component on the entity requires T (RequiredComponents.h), ECS refuses
+    /// removal, keeps T attached, and logs an error. Remove every requirer first.
     template<Component T>
     void RemoveComponentImmediate(EntityHandle entity);
 
@@ -821,34 +845,33 @@ public:
         CheckRemovalReentry();
         std::unique_lock lock(worldMutex);
 
-        auto it = m_Singletons.find(typeId);
-        if (it != m_Singletons.end()) {
-            std::memcpy(it->second.Data.get(), &value, sizeof(T));
+        if (SingletonEntry* existing = m_Singletons.Find(typeId)) {
+            std::memcpy(existing->Data.get(), &value, sizeof(T));
         } else {
             SingletonEntry entry;
             entry.Data = std::make_unique<std::byte[]>(sizeof(T));
             entry.Size = sizeof(T);
             std::memcpy(entry.Data.get(), &value, sizeof(T));
-            m_Singletons.emplace(typeId, std::move(entry));
+            m_Singletons.InsertOrAssign(typeId, std::move(entry));
         }
     }
 
-    // Get a singleton value. Returns nullptr if not set.
-    // Uses shared_lock to be safe against concurrent SetSingleton (which may rehash the map).
+    // Get a singleton value. Returns nullptr if not set. The value lives in its own block, so the
+    // pointer stays valid when the map grows. Uses shared_lock against a concurrent SetSingleton.
     template<Component T>
     T* GetSingleton() {
         ComponentTypeId typeId = GetComponentTypeId<T>();
         std::shared_lock lock(worldMutex);
-        auto it = m_Singletons.find(typeId);
-        return (it != m_Singletons.end()) ? reinterpret_cast<T*>(it->second.Data.get()) : nullptr;
+        const SingletonEntry* entry = m_Singletons.Find(typeId);
+        return entry ? reinterpret_cast<T*>(entry->Data.get()) : nullptr;
     }
 
     template<Component T>
     const T* GetSingleton() const {
         ComponentTypeId typeId = GetComponentTypeId<T>();
         std::shared_lock lock(worldMutex);
-        auto it = m_Singletons.find(typeId);
-        return (it != m_Singletons.end()) ? reinterpret_cast<const T*>(it->second.Data.get()) : nullptr;
+        const SingletonEntry* entry = m_Singletons.Find(typeId);
+        return entry ? reinterpret_cast<const T*>(entry->Data.get()) : nullptr;
     }
 
     // Check if a singleton exists.
@@ -856,7 +879,7 @@ public:
     bool HasSingleton() const {
         ComponentTypeId typeId = GetComponentTypeId<T>();
         std::shared_lock lock(worldMutex);
-        return m_Singletons.contains(typeId);
+        return m_Singletons.Contains(typeId);
     }
 
     // Remove a singleton.
@@ -865,7 +888,7 @@ public:
         ComponentTypeId typeId = GetComponentTypeId<T>();
         CheckRemovalReentry();
         std::unique_lock lock(worldMutex);
-        m_Singletons.erase(typeId);
+        m_Singletons.Erase(typeId);
     }
 
 
@@ -880,6 +903,23 @@ public:
 	    static constexpr std::size_t kMaxCommandsPerBatch = 100'000;
 	    void ProcessCommands();
 	    std::size_t GetEntityCount() const { return entityCount.load(); }
+	    /// The slots that issued their last handle version and hold no entity. A create never takes
+	    /// one of these slots again; each one shrinks the world's room by one entity until Clear.
+	    std::size_t GetRetiredSlotCount() const;
+	    /// The most entities this world holds (kMaxEntities).
+	    std::size_t GetEntityLimit() const { return m_EntityLimit; }
+	    /// The entities that a create can still add before the world's entity limit: the free indices plus the
+	    /// indices the world has not issued yet. A retired slot, and a slot that keeps a destroyed handle
+	    /// for undo, count as used.
+	    std::size_t GetEntityRoom() const;
+	    /// True when `count` more entities fit under this world's entity limit. When they do not, logs the
+	    /// refusal once until Clear.
+	    bool CheckEntityRoom(std::uint64_t count);
+	    /// The sentence that reports a create that the world's entity limit refused: the limit, grouped, and what to do.
+	    std::string DescribeEntityLimit() const;
+	    /// DescribeEntityLimit when the world has no room, else the sentence that the process has no memory for
+	    /// more entities, and what to do. Exact for one refused CreateEntity, read before the world changes.
+	    std::string DescribeCreateRefusal() const;
 	    // Exclusive upper bound on live entity INDEXES (entityMetadata size —
 	    // grows monotonically as handles are minted; recycled indexes stay
 	    // under it). Consumers sizing index-keyed scratch (e.g. the SceneTlas
@@ -887,7 +927,7 @@ public:
 	    std::size_t GetEntityIndexBound() const
 	    {
 	        std::shared_lock lock(worldMutex);
-	        return entityMetadata.size();
+	        return entityMetadata.Size();
 	    }
 	    std::size_t GetArchetypeCount() const;
 	    std::vector<Archetype*> GetAllArchetypes() const;
@@ -969,6 +1009,9 @@ public:
                                                       const void* data,
                                                       std::size_t sizeBytes,
                                                       std::span<const ScriptWritableRange> writable);
+            /// Removes `typeId` immediately and returns true on removal. Returns false when the
+            /// entity is invalid, the component is absent, or another component requires it.
+            /// Refused removals keep the component attached and log an error. Remove every requirer first.
             bool RemoveComponentByTypeIdImmediate(EntityHandle entity, ComponentTypeId typeId);
 
             // Migrate a component whose byte layout changed across a hot-reload: resize the
@@ -994,17 +1037,14 @@ public:
     // Prune empty archetypes (optional optimization)
     size_t PruneEmptyArchetypes();
 
-    // Free the spare chunks of all archetypes: chunks that removals emptied, kept for reuse by
-    // later adds. No entity moves. Returns total chunks freed. Call it after a large drop in
-    // entity count (for example a level unload), never during iteration.
-    size_t CompactAllChunks();
+    // Free the spare chunks of all archetypes: chunks that removals emptied and chunks that Reserve made
+    // ahead, kept for later adds. No entity moves. Returns the chunks freed. Call it when a large drop in
+    // entity count is over (for example a battle ends), never in a steady frame or during iteration.
+    size_t FreeSpareChunks();
 
     // Configure archetype pruning
     void SetArchetypePruningEnabled(bool enabled) { config.EnableArchetypePruning = enabled; }
     void SetArchetypePruningThreshold(size_t threshold) { config.ArchetypePruningThreshold = threshold; }
-
-    // Access component size registry (public for ArchetypeTable initialization).
-    const std::unordered_map<ComponentTypeId, std::size_t>& GetComponentSizes() const { return componentSizes; }
 
     // Query cache invalidation tracking (public for scripting ABI utilities)
     std::size_t GetStructuralChangeVersion() const { return structuralChangeVersion.load(std::memory_order_relaxed); }
@@ -1283,6 +1323,10 @@ public:
     // world by entity handle stays valid while this is unchanged, including through the
     // in-place restore of a snapshot, which still moves GetLifecycleResetGeneration.
     uint64 GetEntityHandleEpoch() const { return m_EntityHandleEpoch; }
+    /// This world's current entity handle run (`WorldId` and handle `Epoch`). Stays live across an
+    /// in-place snapshot restore; stops being live after World::Clear, world destruction, or restoring
+    /// a snapshot from an earlier run. Main thread, matching FindLiveEntityHandleEpoch.
+    EntityHandleRun GetEntityHandleRun() const { return {m_WorldId, m_EntityHandleEpoch}; }
 
     // Swap generation — the consumer-cadence guard (F1 pattern). Increments
     // once per SwapLifecycleEvents(). A consumer caches the generation it
@@ -1311,7 +1355,8 @@ public:
     /// The byte span must match the registered component type and size.
     void AddComponentImpl(EntityHandle entity, ComponentTypeId typeId,
                           const void* data, std::size_t sizeBytes);
-    /// Removing an absent C++ component still advances the structural version.
+    /// Removes a component immediately. An absent component still advances the structural version.
+    /// Refused when another component requires it (keeps it attached, logs an error, keeps version).
     void RemoveComponentImpl(EntityHandle entity, ComponentTypeId typeId);
 
     template<typename T>
@@ -1321,11 +1366,13 @@ public:
     void RemoveComponentImpl(EntityHandle entity);
 
     // Get or create archetype. Public so WorldBuilder (and tests) can pre-reserve
-    // archetypes during setup. Used to be the public face of GetOrCreateArchetypeDense
-    // before Phase 1b consolidated the signature types.
+    // archetypes during setup.
     Archetype* GetOrCreateArchetype(const ComponentSignature& signature);
 
 private:
+    // Component size registry, read by the friend Archetype to build its table.
+    const FastHashMap<ComponentTypeId, std::size_t>& GetComponentSizes() const { return componentSizes; }
+
     // A query's snapshot of the archetypes its filter matches, read under one hold of
     // worldMutex: the World's list for the filter, the archetypes the list held, and the
     // structural version they are current for.
@@ -1394,11 +1441,9 @@ private:
     bool AddOrSetComponentBytesInternal(EntityHandle entity, ComponentTypeId typeId,
                                         const void* data, std::size_t sizeBytes);
 
-    // Shared removal behind C++ operations and runtime blob removal. The tri-state
-    // result lets C++ operations invalidate queries even when the component is
-    // absent, while blob removal reports absence without a structural change.
-    // RequiredByAnother: the entity holds a component that requires this one
-    // (RequiredComponents.h); remove that one first. Logged with both names.
+    // Shared removal behind typed and type-erased calls. ComponentAbsent still lets
+    // typed calls bump structuralChangeVersion; RequiredByAnother leaves the component
+    // attached and logs both component names (remove every requirer first).
     enum class RemoveComponentResult { Removed, ComponentAbsent, InvalidEntity, RequiredByAnother };
     RemoveComponentResult RemoveComponentInternal(EntityHandle entity, ComponentTypeId typeId);
 
@@ -1444,16 +1489,78 @@ private:
                                    const ComponentLayoutChange& change,
                                    const std::vector<FieldByteMove>& remap);
 
-    // Create entity without acquiring mutex (for internal use when mutex is already held)
+    // Returns the live slot record for `entity`, or nullptr when dead or out of range.
+    // A caller holds worldMutex to read or modify the record returned.
+    EntityMetadata* FindLiveMetadata(EntityHandle entity)
+    {
+        EntityMetadata* metadata = entityMetadata.At(entity.Index);
+        return (metadata != nullptr && metadata->Holds(entity)) ? metadata : nullptr;
+    }
+    const EntityMetadata* FindLiveMetadata(EntityHandle entity) const
+    {
+        const EntityMetadata* metadata = entityMetadata.At(entity.Index);
+        return (metadata != nullptr && metadata->Holds(entity)) ? metadata : nullptr;
+    }
+
+    // Create entity without acquiring mutex (for internal use when mutex is already held).
+    // Returns an invalid handle when the world holds kMaxEntities entities or memory ends.
     EntityHandle CreateEntityUnsafe();
+    // Takes a free index, or a new one under kMaxEntities, marks it off the free list,
+    // and returns its slot record. Returns nullptr and logs the refusal when the world is
+    // full or the slot table cannot grow. Caller holds worldMutex.
+    EntityMetadata* TryTakeEntitySlot(EntityIndex& index);
+    // Allocates the slot-table blocks that `count` creates need beyond the free list. Returns
+    // false and logs the refusal when memory ends. Caller holds worldMutex.
+    bool ReserveSlotsForCreates(std::size_t count);
+    // Allocates the chunks that `count` more rows of `archetype` need. Returns false and logs
+    // the refusal when memory ends. Caller holds worldMutex.
+    bool ReserveRowsForCreates(Archetype& archetype, std::size_t count);
+    // Allocates what one more row of `archetype` needs, so that a create can add it after it
+    // takes a slot. Returns false and logs the refusal when memory ends. Caller holds worldMutex.
+    bool ReserveRowForCreate(Archetype& archetype);
+    // Allocates the Added records that `count` creates of `signature` append. Returns false and
+    // logs the refusal when memory ends. Caller holds worldMutex.
+    bool ReserveAddedForCreates(const ComponentSignature& signature, std::size_t count);
+    // ReserveAddedForCreates for every group of `plan`: each subscribed type gets room for the
+    // entities of all groups that hold it. Caller holds worldMutex.
+    bool ReserveAddedForClone(const ClonePlan& plan);
+    // Logs a create that memory refused, once until Clear. It never throws; a line that fails to write
+    // does not count. Caller holds worldMutex.
+    void ReportOutOfMemory();
+    enum class EntityRoomRefusal : std::uint8_t
+    {
+        Create,
+        RoomCheck,
+    };
+    // True when `count` more entities fit under kMaxEntities; logs the refusal when they do
+    // not. Caller holds worldMutex.
+    bool HasRoomForEntities(std::uint64_t count, EntityRoomRefusal refusal = EntityRoomRefusal::Create);
+    // GetEntityRoom's count. Caller holds worldMutex.
+    std::size_t EntityRoomLocked() const;
+    // Logs the entity limit once until Clear. Caller holds worldMutex.
+    void ReportEntityLimit(std::uint64_t requestedCount = 0,
+                           EntityRoomRefusal refusal = EntityRoomRefusal::Create);
     // CreateBatchFromWorld's row copy, with worldMutex held: puts the entities of plan group
     // `group` in `target` as runs of consecutive rows, and copies with one memcpy per column
     // each part of a run whose source rows are consecutive in one source chunk.
     void CopyGroupRows(const World& source, const ClonePlan& plan, uint32 group, Archetype& target,
                        const EntityRemap& remap);
+    // Undoes CreateBatchFromWorld after it took the slots of `remap`'s targets: erases their entries in
+    // `store`, removes their rows and gives back their slots, then empties `remap`. Allocates nothing when
+    // the free list has room for every target. Caller holds worldMutex.
+    void UndoCloneTargets(EntityRemap& remap, UnresolvedComponentStore& store);
     // The version the next entity in `index` takes: one past the highest the slot issued in
     // this run of handles. Caller holds worldMutex.
-    EntityVersion NextIssuedVersion(EntityIndex index) const;
+    EntityVersion NextIssuedVersion(EntityIndex index, const EntityMetadata& metadata) const;
+    // The highest version `index` issued in this run of handles, reading the already-resolved slot.
+    // Caller holds worldMutex.
+    EntityVersion LastIssuedVersion(EntityIndex index, const EntityMetadata& metadata) const;
+    // The highest version `index` issued in this run of handles, resolving the slot by index.
+    // Caller holds worldMutex.
+    EntityVersion LastIssuedVersion(EntityIndex index) const;
+    // For a slot whose entity just died: true, and the slot counts as retired, when it issued its
+    // last version. The caller then keeps the slot off the free list. Caller holds worldMutex.
+    bool RetireSlotIfSpent(EntityIndex index);
 
     // Get thread-local command buffer
     CommandBuffer& GetCommandBuffer();
@@ -1531,7 +1638,7 @@ private:
     ScopedSubscription CreateComponentHookSubscription(ComponentHookToken token);
     static void UnregisterLiveComponentHook(ComponentHookToken token);
     struct ComponentHookStorage {
-        std::unordered_map<ComponentTypeId, ComponentHook>& Hooks;
+        FlatMap<ComponentTypeId, ComponentHook>& Hooks;
         DenseSignature& Signature;
     };
     ComponentHookStorage GetComponentHookStorage(ComponentHookKind kind);

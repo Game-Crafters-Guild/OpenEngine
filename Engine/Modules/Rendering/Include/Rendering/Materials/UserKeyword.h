@@ -7,10 +7,14 @@
 // sanitize rule + reserved set, shared by the parser, the variant-key hash, and
 // the composer emission.
 
+#include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "Types/FlatSet.h"
+
+#include <array>
 #include <cctype>
 #include <optional>
 #include <string>
-#include <unordered_set>
+#include <string_view>
 
 namespace GameEngine
 {
@@ -21,33 +25,44 @@ namespace Rendering
 // forbids an accidental wide multi_compile surface; extras are truncated at parse.
 inline constexpr int kMaxUserKeywords = 8;
 
-// Unprefixed engine defines a sanitized keyword must never become. GE_USER_
-// namespacing already makes real collision impossible; this is belt-and-braces
-// so an author writing `ALPHA_TEST` as a keyword is rejected loudly rather than
-// shadowed. Mirrors the emissions in ShaderVariantKey.h GenerateDefines plus the
-// path-based surface defines in ShaderComposer.
-inline const std::unordered_set<std::string>& ReservedEngineDefines()
+// The unprefixed defines the shader composer adds beside GenerateDefines (ShaderComposer.cpp uses these constants).
+inline constexpr std::string_view kTwoSidedKeepNormalDefine = "GE_TWO_SIDED_KEEP_NORMAL";
+inline constexpr std::string_view kVertexDeformationDefine = "GE_VERTEX_DEFORMATION";
+inline constexpr std::string_view kSeedDeclaredSurfaceOutputDefine = "GE_SEED_DECLARED_SURFACE_OUTPUT";
+inline constexpr std::string_view kStageVertexDefine = "GE_STAGE_VERTEX";
+inline constexpr std::string_view kStageFragmentDefine = "GE_STAGE_FRAGMENT";
+// The composer's defines, and TEXTURE: GE_USER_TEXTURE(name) is the slot accessor macro of the adapters, so the
+// GE_USER_ namespace cannot keep that name apart.
+inline constexpr auto kComposerReservedDefines = std::to_array<std::string_view>({kTwoSidedKeepNormalDefine,
+    kVertexDeformationDefine, kSeedDeclaredSurfaceOutputDefine, kStageVertexDefine, kStageFragmentDefine, "TEXTURE"});
+
+// Every name of the define tables in ShaderVariantKey.h, the device defines and the composer's own names.
+inline FlatSet<std::string_view> BuildReservedEngineDefines()
 {
-    static const std::unordered_set<std::string> kReserved = {
-        "HAS_POSITION", "HAS_NORMAL", "HAS_UV0", "HAS_TANGENT", "HAS_UV1", "HAS_UV2",
-        "HAS_UV3", "HAS_UV4", "HAS_UV5", "HAS_UV6", "HAS_UV7", "HAS_COLOR", "SKINNED",
-        "SKINNED_8", "ALPHA_TEST", "GE_ALPHA_BLEND", "GE_INSTANCED", "HAS_VERTEX_MODIFIER",
-        "HAS_VERTEX_OUTPUT_MODIFIER", "GE_PROCEDURAL_VERTEX_OUTPUT", "FORWARD_PLUS",
-        "HAS_SHADOWS", "GE_IBL_ENABLED", "GE_CLEARCOAT_ENABLED", "GE_SHEEN_ENABLED",
-        "GE_ANISOTROPY_ENABLED", "GE_SUBSURFACE_ENABLED", "GE_DIFFUSE_TRANSMISSION_ENABLED",
-        "GE_SURFACE_INPUTS_AT_PIXEL_CENTER",
-        "GE_DEPTH_ONLY_FRAGMENT",
-        "GE_TRANSMISSION_ENABLED", "GE_SCENECOLOR_GRAB", "GE_TRANSMISSION_THICK",
-        "GE_GLASS_SHADOW_COLOR", "GE_GTAO_ENABLED", "GE_RT_SHADOW_MASK_ENABLED", "GE_SCREEN_SPACE_SHADOWS_ENABLED",
-        "GE_IRIDESCENCE_ENABLED",
-        "GE_FUZZ_ENABLED", "GE_COAT_NORMAL_ENABLED", "GE_UV1_CROSSFADE", "CUSTOM_VERTEX_SHADER",
-        "GE_TWO_SIDED_KEEP_NORMAL", "GE_LOD_CROSSFADE",
-        "GE_VERTEX_DEFORMATION", "GE_MOTION_VECTORS",
-        // Names whose GE_USER_-prefixed form collides with a function-like
-        // engine macro in the adapters (GE_USER_TEXTURE(name) — slice K's
-        // named-slot accessor). The namespace alone can't catch these.
-        "TEXTURE"};
+    FlatSet<std::string_view> names;
+    for (const VertexAttributeDefine& entry : kVertexAttributeDefines)
+        names.Insert(entry.Name);
+    for (const MaterialKeywordDefine& entry : kMaterialKeywordDefines)
+        names.Insert(entry.Name);
+    for (const std::string_view name : kDeviceDefines)
+        names.Insert(name);
+    for (const std::string_view name : kComposerReservedDefines)
+        names.Insert(name);
+    return names;
+}
+
+// Unprefixed engine defines a sanitized keyword must never become. GE_USER_ namespacing already makes a collision
+// impossible; this rejects an author's `ALPHA_TEST` keyword loudly instead of shadowing it.
+inline const FlatSet<std::string_view>& ReservedEngineDefines()
+{
+    static const FlatSet<std::string_view> kReserved = BuildReservedEngineDefines();
     return kReserved;
+}
+
+// Whether a name is an engine define: a reserved name, or a lighting model's define (any name with its prefix).
+inline bool IsReservedEngineDefine(std::string_view name)
+{
+    return name.starts_with(kLightingModelDefinePrefix) || ReservedEngineDefines().Contains(name);
 }
 
 // Sanitize a raw authored keyword to a valid, uppercase C identifier. Returns
@@ -71,7 +86,7 @@ inline std::optional<std::string> SanitizeUserKeyword(const std::string& raw)
     }
     if (std::isdigit(static_cast<unsigned char>(out[0])))
         return std::nullopt; // an identifier cannot start with a digit
-    if (ReservedEngineDefines().count(out) != 0)
+    if (IsReservedEngineDefine(out))
         return std::nullopt;
     return out;
 }

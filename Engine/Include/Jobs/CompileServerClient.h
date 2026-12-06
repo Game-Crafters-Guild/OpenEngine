@@ -35,6 +35,12 @@ struct CompileServerResponse {
 // <temp>/GE_CompileServer before it first launches a host.
 void PruneStaleCompileServerPidFiles(const std::filesystem::path& pidDir);
 
+/// Returns <root>/Managed/CompileServerHost/bin/<configuration>/net10.0/GameEngine.CompileServerHost.dll, where
+/// <root> is executableDirectory or, on macOS, the bundle's Resources folder. Searches no other folder. When
+/// executableDirectory is not absolute or the host is not there, returns an empty path and logs an error that
+/// names the folder and the fix.
+std::filesystem::path FindStagedCompileServerHost(const std::filesystem::path& executableDirectory);
+
 class CompileServerClient {
 public:
     explicit CompileServerClient(std::unique_ptr<IHotReloadTransport> transport, std::string pipeNameUtf8);
@@ -52,7 +58,7 @@ public:
     // Stops every CompileServerHost this process launched to serve a compile:
     // terminates it, waits at most 2 s per host for the exit and removes its
     // pid file. Needs no reply from the host, so a hung host cannot hold the
-    // caller. Logs each host's process id and the outcome. Hosts started
+    // caller. The next compile on the pipe launches a new host. Hosts started
     // through StartServerForPipe are not stopped. Called by ScriptManager::Shutdown.
     static void StopStartedServers();
 
@@ -89,7 +95,6 @@ public:
 
 private:
     bool StartServerIfNeeded();
-    static bool FindHostPath(std::string& outPath);
     static std::wstring WidenAscii(const std::string& s);
     bool ParseResponse(const std::string& json, CompileServerResponse& outResponse);
 

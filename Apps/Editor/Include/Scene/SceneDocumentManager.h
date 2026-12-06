@@ -1,7 +1,9 @@
 #pragma once
 
+#include "DrivenFields/DrivenLinesLeftOutLog.h"
 #include "EditorChangeNotifications.h"
 #include "Engine/Rendering/SceneBuildPump.h"
+#include "Events/Event.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneLoadFailure.h"
 #include "Terrain/TerrainZonePayloadSaver.h"
@@ -13,6 +15,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -28,6 +31,9 @@ class RenderServices;
 
 namespace Editor
 {
+class UndoRedoService;
+struct SceneWorldSnapshot;
+enum class SceneBackupWrite : std::uint8_t;
 
 // Refusal text shared by every manual-save entry point that declines while play
 // mode is active. It has to read correctly in all four non-Edit states, so it
@@ -59,14 +65,14 @@ struct SceneEditorCameraFromFile
 // This tracks:
 // - which .scene file (if any) backs the current world
 // - whether the world has unsaved changes
-// - a baseline ECS snapshot at last save/load (used for fast dirty checking if needed)
 class SceneDocumentManager
 {
   public:
-    SceneDocumentManager() = default;
+    SceneDocumentManager();
     ~SceneDocumentManager();
 
     void SetWorld(ECS::World* world);
+    void SetUndoRedoService(UndoRedoService* history);
     void SetChangeNotifications(EditorChangeNotifications* notifications);
 
     ECS::World* GetWorld() const { return m_World; }
@@ -129,8 +135,13 @@ class SceneDocumentManager
     bool WouldRefuseDegradedOverwrite(const std::filesystem::path& targetPath,
                                       DegradedSavePolicy policy) const;
 
-    bool IsDirty() const { return m_Dirty; }
+    // A scene opened from its backup is dirty from the open on: its build can run for many frames
+    // before FinishSceneBuild sets the flag, and the backup is the only copy of that state.
+    bool IsDirty() const { return m_Dirty || (m_BuildActive && m_BuildOpenAsDirty); }
+    /// Changes outside the attached history remain dirty until MarkClean.
     void MarkDirty();
+    /// Accept the current scene as the clean baseline. A recovered open's state then counts as
+    /// saved, also when its build is still running.
     void MarkClean();
 
     // Replace the world contents with the given scene.
@@ -155,9 +166,9 @@ class SceneDocumentManager
     void SetPlayModeProbe(std::function<bool()> isNotEditing);
     bool IsSaveBlockedByPlayMode() const;
 
-    // Why a write to `targetPath` would be refused, or empty when it may proceed.
-    // Play mode is asked FIRST and is NOT overridable: DegradedSavePolicy::SaveAnyway
-    // confirms a degraded overwrite, never a write of a simulated world.
+    // Why a write to `targetPath` would be refused, or empty when it may proceed. Play mode and a name
+    // that is not a scene file name (IsSceneFilePath) are refused for every policy;
+    // DegradedSavePolicy::SaveAnyway overrides only a degraded overwrite.
     std::string DescribeSaveRefusal(const std::filesystem::path& targetPath,
                                     DegradedSavePolicy policy) const;
 
@@ -176,14 +187,30 @@ class SceneDocumentManager
     // runtime snapshot under a new name would still steal the document identity.
     bool SaveAs(const std::filesystem::path& scenePath,
                 DegradedSavePolicy degradedPolicy = DegradedSavePolicy::Refuse);
+    // Why the last Save, SaveAs or SaveBackupCopy stopped before its file was written, in words for
+    // the user: the step and its reason. Empty when that save went through or was refused.
+    const std::optional<std::string>& GetLastSaveFailure() const { return m_LastSaveFailure; }
+    // A blocking warning of the last Save or SaveAs, in Markdown: as shown after the save, and as shown
+    // when an action (a quit, a scene change) goes on after the warning closes.
+    struct SaveWarning
+    {
+        std::string Markdown;
+        std::string BeforeActionMarkdown;
+    };
+    // Blocking warnings from parts of the last Save or SaveAs that could not write optional sidecar
+    // data (for example, a failed baked navigation data write).
+    const std::vector<SaveWarning>& GetLastSaveWarnings() const { return m_LastSaveWarnings; }
+    // Non-blocking notice from the last Save or SaveAs when optional sidecar data was skipped
+    // without a write failure (for example, a navigation bake in progress). Plain text.
+    const std::optional<std::string>& GetLastSaveNotice() const { return m_LastSaveNotice; }
+    // The lines that the last Save or SaveAs that wrote its file left out, because another component sets their
+    // fields each frame (Scene/DrivenFields.h).
+    const std::vector<Scene::DrivenLineLeftOut>& GetLastSaveLinesLeftOut() const { return m_LastSaveLinesLeftOut; }
 
-    // Autosave tick: stage dirty terrain zone payloads to `.tzone.backup` siblings
-    // and, when there is unsaved work, save the world to `<stem>.backup<ext>`
-    // beside the active scene file. Never touches the live scene or .tzone files
-    // (explicit Save owns those) and does not change the document path or
-    // dirty/clean state. Returns true when anything was written; false when there
-    // is nothing to back up, no active scene path, or the save fails.
-    bool SaveBackupCopy();
+    // Autosave tick: stage dirty payloads and, when there is unsaved work, write the backup scene in the scene's
+    // backup folder (SceneBackupRecovery.h). It writes no live file, no file that is not the scene's backup, and
+    // does not change the document path or dirty state. The result says what the tick did.
+    SceneBackupWrite SaveBackupCopy();
 
     // Editor hierarchy foldout/selection snapshot for the next save (embedded as [hierarchy_ui]).
     void SetHierarchyUiCaptureForSave(std::function<Scene::SceneHierarchyUi()> capture);
@@ -202,9 +229,11 @@ class SceneDocumentManager
     // stale handle aliases an entity of the incoming scene (SceneSwapOrderingTests).
     void SetSceneScopedGeneratorRelease(std::function<void()> release);
 
-    // Internal ECS snapshot support (Undo/Redo, play mode clone/restore).
-    std::vector<uint8_t> CaptureWorldSnapshot() const;
-    bool ApplyWorldSnapshot(const std::vector<uint8_t>& snapshot) const;
+    // The world snapshot that Play takes at entry and puts back at Stop. The apply also puts back the
+    // mark of changes outside the history, so a mark made in Play ends with the Play world.
+    // Without a world, the capture returns a snapshot with an empty World.
+    SceneWorldSnapshot CaptureWorldSnapshot() const;
+    bool ApplyWorldSnapshot(const SceneWorldSnapshot& snapshot);
 
     // Q6 slice 3b: an in-place device rebuild frees the baked HLOD proxy submeshes
     // this scene registered (runtime-generated, so slice 4's asset re-upload does
@@ -228,6 +257,10 @@ class SceneDocumentManager
     // active, and (like the pump) a no-op while the device is not Healthy.
     void DrainSceneBuild();
 
+    // Drop an in-flight scene build without finishing it, releasing assets held by
+    // the resolve pump. Call before World::Clear on a scene swap and at quit.
+    void CancelSceneBuild();
+
     // True while a deferred scene build is resolving (open began, pump not yet
     // drained). Consumers gate interactions that a half-built world would break
     // (play-mode enter, autosave, undoable edits).
@@ -240,6 +273,8 @@ class SceneDocumentManager
   private:
     void Unsubscribe();
     void Subscribe();
+    // A structure change of the world marks the scene, except a refresh and the two ends of Play.
+    void OnWorldStructureChanged(const EditorChangeNotifications::WorldStructureChangedEvent& event);
 
     // Shared open path: load `contentPath` into the world, adopt `documentPath`
     // as the document identity (recovery loads backup content under the real
@@ -253,10 +288,6 @@ class SceneDocumentManager
     // reconcile (skipped when `renderServices` is null — headless), structure
     // notify, and MarkClean (+ MarkDirty for a recovery open). Clears build state.
     void FinishSceneBuild(Engine::Renderer::RenderServices* renderServices);
-
-    // Drop an in-flight build without finishing it. A replace-open cancels the
-    // previous scene's build before World::Clear invalidates its pending handles.
-    void CancelSceneBuild();
 
     // Release everything scoped to the OUTGOING scene, immediately before the
     // world is swapped: the in-flight resolve build, this scene's HLOD proxy
@@ -286,6 +317,8 @@ class SceneDocumentManager
     EditorChangeNotifications::SubscriptionToken m_SubComponent{};
     EditorChangeNotifications::SubscriptionToken m_SubStructure{};
 
+    void RecordAdditiveLoad(const std::vector<uint8_t>& before);
+
     // Announce and record `error`; `contentPath` names the file when the error names none. When the
     // world was already cleared, drop the document identity: nothing may report a scene not in the world.
     void RecordLoadFailure(const std::filesystem::path& documentPath,
@@ -304,16 +337,50 @@ class SceneDocumentManager
     // The one refusal both write paths take: logs whichever reason applies and returns true.
     bool RefuseSaveWrite(const std::filesystem::path& targetPath, DegradedSavePolicy policy) const;
 
+    // Makes the backup folder of `scenePath` this document's (ClaimSceneBackupFolder). False: write nothing there.
+    bool ClaimBackupFolder(const std::filesystem::path& scenePath) const;
+
     // Re-derives the display name from the scene path, decorating it while a degraded record stands.
     void RefreshDisplayNameForDegradation();
 
+    // The step a save is in, so that a step that throws is named in the error. SceneWritten is
+    // true once the scene's bytes are on disk.
+    struct SaveProgress
+    {
+        std::string_view Step;
+        bool SceneWritten = false;
+    };
+    // The bodies of Save, SaveAs and SaveBackupCopy. Their public callers contain a throw.
+    bool SaveSteps(DegradedSavePolicy degradedPolicy, SaveProgress& progress);
+    bool SaveAsSteps(const std::filesystem::path& scenePath, DegradedSavePolicy degradedPolicy,
+                     SaveProgress& progress);
+    SceneBackupWrite SaveBackupCopySteps(SaveProgress& progress);
+    // Called only from inside a catch block: logs the step that threw and why, and records it in
+    // m_LastSaveFailure when the scene was not written. Returns whether the scene was written.
+    bool ReportThrownSaveStep(const std::filesystem::path& scenePath, const SaveProgress& progress);
+
     std::optional<std::filesystem::path> m_ScenePath;
+    // The owner id in the manifest of each backup folder this document writes. A new scene or an open makes a
+    // new one.
+    std::string m_BackupOwnerId;
+    // The scene file the last completed open read. Its backup folder is this document's, whoever wrote it.
+    std::optional<std::filesystem::path> m_PathOpenedFromDisk;
+    std::optional<std::string> m_LastSaveFailure;
+    std::vector<SaveWarning> m_LastSaveWarnings;
+    std::optional<std::string> m_LastSaveNotice;
+    std::vector<Scene::DrivenLineLeftOut> m_LastSaveLinesLeftOut;
+    DrivenLinesLeftOutLog m_LinesLeftOutLog;
     std::optional<std::string> m_DisplaySceneName;
     std::optional<SceneLoadFailure> m_LastLoadFailure;
     std::optional<std::filesystem::path> m_PartialLoadDocument;
     std::optional<SceneLoadDegraded> m_LastLoadDegraded;
+    UndoRedoService* m_History = nullptr;
+    EventSubscription m_HistoryChanged;
+    void RefreshDirtyState();
+    void OnHistoryChanged();
     bool m_Dirty = false;
-    std::vector<uint8_t> m_BaselineSnapshot;
+    bool m_UntrackedDirty = false;
+    bool m_DirtyRefreshPending = false;
 
     std::optional<SceneHierarchyUiFromFile> m_PendingHierarchyUiFromLoad;
     std::function<Scene::SceneHierarchyUi()> m_HierarchyUiCaptureForSave;

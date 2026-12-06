@@ -7,7 +7,9 @@
 #include "EngineLogCapture.h"
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Platform/Window.h"
 #include "Rendering/Core/Device.h"
+#include "../Modules/Rendering/Tests/ScopedEnvVar.h"
 
 #include <algorithm>
 #include <string>
@@ -32,13 +34,18 @@ DeviceDesc MakeHeadlessDesc()
     return desc;
 }
 
-// A backend this build does not include, so the device factory refuses it.
-constexpr GraphicsAPI kBackendNotInThisBuild =
-#if defined(__APPLE__)
-    GraphicsAPI::DirectX12;
-#else
-    GraphicsAPI::Metal;
-#endif
+// Returns a graphics API value that this build's DeviceFactory refuses.
+// When every named backend is compiled in, falls back to an out-of-range
+// enum value so the factory's default arm returns null.
+GraphicsAPI BackendNotInThisBuild()
+{
+    for (const GraphicsAPI candidate : {GraphicsAPI::Metal, GraphicsAPI::WebGPU, GraphicsAPI::Vulkan})
+    {
+        if (!DeviceFactory::IsAPISupported(candidate))
+            return candidate;
+    }
+    return static_cast<GraphicsAPI>(-1);
+}
 
 const Logger::LogMessage* FindRecord(const std::vector<Logger::LogMessage>& records, std::string_view text)
 {
@@ -87,13 +94,37 @@ TEST(RenderDeviceContextCreation, TheThreadThatInitializesOwnsADeviceCreatedOnAJ
         << "The device was created on the thread that called Initialize, not on the job";
 }
 
+TEST(RenderDeviceContextCreation, ADeviceJobWithASwapchainFindsTheWindowSystemStarted)
+{
+    // A window system that an earlier test started would hide a job that runs before the start.
+    GameEngine::Platform::Window::Terminate();
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount, kPoolBlockingThreadBudget);
+    JobSystem::JobChannel channel(pool, JobSystem::JobChannelDesc{.Name = "Test device creation", .MaxRunning = 1});
+    DeviceDesc desc = MakeHeadlessDesc();
+    desc.enableSwapchain = true;
+
+    std::vector<Logger::LogMessage> records;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Info);
+        RenderDeviceContext context;
+        context.BeginDeviceCreation(channel, desc);
+        // No window handle: Initialize joins the job, then refuses the swapchain.
+        EXPECT_FALSE(context.Initialize(RenderDeviceContext::InitParams{}));
+        Logger::Log::Flush();
+    }
+    if (FindRecord(records, "[Startup]   Device create+init") == nullptr)
+        GTEST_SKIP() << "No Vulkan device available";
+    EXPECT_EQ(FindRecord(records, "GLFW did not report"), nullptr)
+        << "The device job asked the window system for its extensions before the window system started";
+}
+
 TEST(RenderDeviceContextCreation, AFailedCreationOnAJobReportsTheFixWhereInitializeJoinsIt)
 {
     constexpr std::string_view kCallingThreadMarker = "RenderDeviceContextCreation: the joining thread";
     JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount, kPoolBlockingThreadBudget);
     JobSystem::JobChannel channel(pool, JobSystem::JobChannelDesc{.Name = "Test device creation", .MaxRunning = 1});
     DeviceDesc desc = MakeHeadlessDesc();
-    desc.preferredAPI = kBackendNotInThisBuild;
+    desc.preferredAPI = BackendNotInThisBuild();
 
     std::vector<Logger::LogMessage> records;
     {
@@ -122,7 +153,7 @@ TEST(RenderDeviceContextCreation, InitializeAfterAFailedCreationUsesItsOwnDevice
     JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount, kPoolBlockingThreadBudget);
     JobSystem::JobChannel channel(pool, JobSystem::JobChannelDesc{.Name = "Test device creation", .MaxRunning = 1});
     DeviceDesc failingDesc = MakeHeadlessDesc();
-    failingDesc.preferredAPI = kBackendNotInThisBuild;
+    failingDesc.preferredAPI = BackendNotInThisBuild();
 
     RenderDeviceContext context;
     context.BeginDeviceCreation(channel, failingDesc);
@@ -154,4 +185,37 @@ TEST(RenderDeviceContextCreation, AContextDestroyedBeforeInitializeWaitsForItsDe
     // The job writes into the context, so the destructor waits for it; GetDevice asserts if it does not.
     RenderDeviceContext context;
     context.BeginDeviceCreation(channel, MakeHeadlessDesc());
+}
+
+TEST(RenderDeviceContextCreation, UnknownGraphicsApiOverrideLogsWarningAndAutoOrEmptyIsSilent)
+{
+    DeviceDesc desc = MakeHeadlessDesc();
+    desc.preferredAPI = BackendNotInThisBuild();
+
+    {
+        const GameEngine::Rendering::Tests::ScopedEnvVar overrideApi("GE_GFX_API", "dx12");
+        std::vector<Logger::LogMessage> records;
+        {
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+            EXPECT_EQ(DeviceFactory::CreateDevice(desc), nullptr);
+            Logger::Log::Flush();
+        }
+        const Logger::LogMessage* warning =
+            FindRecord(records, "is unknown (expected auto, vulkan, metal, webgpu, or wgpu)");
+        ASSERT_NE(warning, nullptr) << "Unrecognized GE_GFX_API did not log a warning";
+        EXPECT_EQ(warning->Level, Logger::LogLevel::Warning);
+    }
+
+    for (const char* silentValue : {"auto", "AUTO", ""})
+    {
+        const GameEngine::Rendering::Tests::ScopedEnvVar overrideApi("GE_GFX_API", silentValue);
+        std::vector<Logger::LogMessage> records;
+        {
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+            EXPECT_EQ(DeviceFactory::CreateDevice(desc), nullptr);
+            Logger::Log::Flush();
+        }
+        EXPECT_EQ(FindRecord(records, "is unknown"), nullptr)
+            << "GE_GFX_API='" << silentValue << "' logged an unknown-value warning";
+    }
 }

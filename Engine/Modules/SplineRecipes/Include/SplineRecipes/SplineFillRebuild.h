@@ -1,6 +1,8 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/WorldPosition.h"
 #include "SplineGeometry/SplineFillField.h"
 #include "SplineGeometry/SplineFillMesher.h"
 #include "SplineGeometry/SplineStation.h"
@@ -81,9 +83,12 @@ struct WaterFillRun
 
 // Flood the water region for one run and mesh it.
 //
-// `worldStations` are the draped, offset-applied centreline stations in WORLD
-// space, because the terrain lattice exists in no other space; the meshes come
-// back in the placer's local space via `placerWorldMatrix`.
+// `frameStations` are the draped, offset-applied centreline stations in the
+// build frame of `anchor` (WorldPosition::FrameAnchor): world axes, the anchor
+// as origin. The grid is the terrain lattice in that frame, and each height is
+// read at the lattice point in world meters (exact on an axis whose anchor is
+// not 0). The meshes come back in the placer's local space via
+// `placerFrameMatrix`, the placer's matrix relative to the anchor.
 //
 // This is the editor's half of the split: it owns the terrain query, the region
 // of interest and the ground sampling. The geometry itself — the field, the
@@ -98,13 +103,13 @@ struct WaterFillRun
 // (untiled) terrain is always wholly resident and does not use it; null is legal
 // only for that case.
 [[nodiscard]] WaterFillRun BuildWaterFillRun(
-    ECS::World& world, std::span<const SplineGeometry::SplineStripStation> worldStations,
-    const Components::SplineExtrude& recipe, const Mathematics::Matrix4x4& placerWorldMatrix,
-    const TerrainECS::TerrainModifierSystem* modifierSystem);
+    ECS::World& world, const Mathematics::WorldPosition& anchor,
+    std::span<const SplineGeometry::SplineStripStation> frameStations, const Components::SplineExtrude& recipe,
+    const Mathematics::Matrix4x4& placerFrameMatrix, const TerrainECS::TerrainModifierSystem* modifierSystem);
 
 // Log a run's diagnostics once per change, in the shape ReportConformMisses
 // uses: silent while nothing moved, loud with the fix when it does.
-void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
+void ReportWaterFillDiagnostics(const WaterFillRun& run, ECS::EntityHandle entity,
                                 SplineGeometry::SplineFillDiagnostics& lastReported,
                                 WaterFillOutcome& lastOutcome);
 

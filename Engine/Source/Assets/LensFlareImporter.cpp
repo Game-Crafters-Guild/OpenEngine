@@ -1,5 +1,5 @@
 #include "Assets/LensFlareImporter.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Assets/LensFlareTypes.h"
 
 #include <nlohmann/json.hpp>

@@ -3,6 +3,7 @@
 #include "Lexical.h"
 #include "NumberFormat.h"
 #include "ReflectedModel.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <charconv>
@@ -21,7 +22,7 @@ constexpr std::string_view kDefaultFix = "literal defaults, or a constant in thi
 // shortest float or double (NumberFormat).
 NumberFormat::CanonicalNumber CanonicalLiteral(std::string_view text, ApiKind kind)
 {
-    const std::string value = Trim(text);
+    const std::string value(TrimAnyOfView(text, kWhiteSpace));
     if (kind == ApiKind::Bool)
         return value == "true" || value == "false" ? NumberFormat::CanonicalNumber{NumberFormat::LiteralStatus::Ok, value}
                                                    : NumberFormat::CanonicalNumber{};
@@ -36,21 +37,7 @@ NumberFormat::CanonicalNumber CanonicalLiteral(std::string_view text, ApiKind ki
 
 bool IsQualifiedIdentifier(std::string_view text)
 {
-    std::string_view t = TrimView(text);
-    if (StartsWith(t, "::"))
-        t.remove_prefix(2);
-    if (t.empty())
-        return false;
-    std::size_t start = 0;
-    while (true)
-    {
-        const std::size_t sep = t.find("::", start);
-        if (!IsIdentifier(t.substr(start, sep == std::string_view::npos ? std::string_view::npos : sep - start)))
-            return false;
-        if (sep == std::string_view::npos)
-            return true;
-        start = sep + 2;
-    }
+    return std::ranges::all_of(ScopeSegments(TrimAnyOfView(text, kWhiteSpace)), IsAsciiIdentifier);
 }
 
 // The memory a default-constructed value of a Mathematics or color kind holds, component by
@@ -86,11 +73,11 @@ bool IsScalarKind(ApiKind kind)
 // The type text without a leading `const` and a trailing `&`.
 std::string BareType(std::string_view text)
 {
-    std::string t = Trim(text);
+    std::string t(TrimAnyOfView(text, kWhiteSpace));
     while (!t.empty() && t.back() == '&')
-        t = Trim(std::string_view(t).substr(0, t.size() - 1));
-    if (StartsWith(t, "const "))
-        t = Trim(std::string_view(t).substr(6));
+        t = std::string(TrimAnyOfView(std::string_view(t).substr(0, t.size() - 1), kWhiteSpace));
+    if (t.starts_with("const "))
+        t = std::string(TrimAnyOfView(std::string_view(t).substr(6), kWhiteSpace));
     return t;
 }
 
@@ -102,7 +89,7 @@ std::vector<std::string> BraceItems(std::string_view inner)
     while (true)
     {
         const std::size_t comma = inner.find(',', start);
-        items.push_back(Trim(inner.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start)));
+        items.push_back(std::string(TrimAnyOfView(inner.substr(start, comma == std::string_view::npos ? std::string_view::npos : comma - start), kWhiteSpace)));
         if (comma == std::string_view::npos)
             return items;
         start = comma + 1;
@@ -174,11 +161,11 @@ ApiLookup ApiResolver::LookupFrom(std::string_view scope) const
 
 std::optional<ApiEnum> ApiResolver::ResolveEnum(const std::string& id)
 {
-    if (const auto it = m_Enums.find(id); it != m_Enums.end())
-        return it->second;
+    if (const std::optional<ApiEnum>* resolved = m_Enums.Find(id))
+        return *resolved;
     const auto [module, draft] = FindNamed(id);
     std::optional<ApiEnum> result = ReadEnum(*module, *draft);
-    m_Enums[id] = result;
+    m_Enums.InsertOrAssign(id, result);
     return result;
 }
 
@@ -233,17 +220,17 @@ std::optional<ApiEnum> ApiResolver::ReadEnum(const ModuleDraft& module, const Dr
 
 std::optional<ApiRecord> ApiResolver::ResolveRecord(const std::string& id)
 {
-    if (const auto it = m_Records.find(id); it != m_Records.end())
-        return it->second;
+    if (const std::optional<ApiRecord>* resolved = m_Records.Find(id))
+        return *resolved;
     const auto [module, draft] = FindNamed(id);
-    if (!m_Resolving.insert(id).second)
+    if (!m_Resolving.Insert(id))
     {
         Refuse(HeaderOf(*module, *draft).File, draft->Line, "the record `" + draft->Name + "` contains itself", "remove the field that holds it");
         return std::nullopt;
     }
     std::optional<ApiRecord> result = ReadRecord(*module, *draft);
-    m_Resolving.erase(id);
-    m_Records[id] = result;
+    m_Resolving.Erase(id);
+    m_Records.InsertOrAssign(id, result);
     return result;
 }
 
@@ -272,7 +259,7 @@ std::optional<ApiRecord> ApiResolver::ReadRecord(const ModuleDraft& module, cons
 {
     const HeaderSource& header = HeaderOf(module, draft);
     const ParsedStruct& parsed = header.Structs[draft.StructIndex];
-    if (!TrimView(parsed.Bases).empty())
+    if (!TrimAnyOfView(parsed.Bases, kWhiteSpace).empty())
     {
         Refuse(header.File, draft.Line, "a record has no base class", "copy the base's fields into the record");
         return std::nullopt;
@@ -363,9 +350,9 @@ bool ApiResolver::ReadFieldDefault(const ModuleDraft& module, const Draft& recor
 {
     const HeaderSource& header = HeaderOf(module, record);
     const ApiKind kind = result.Type.Kind;
-    const std::string initializer = field.Initializer ? Trim(*field.Initializer) : std::string();
-    const bool braced = StartsWith(initializer, "{") && EndsWith(initializer, "}");
-    const std::string inner = braced ? Trim(std::string_view(initializer).substr(1, initializer.size() - 2)) : initializer;
+    const std::string initializer = field.Initializer ? std::string(TrimAnyOfView(*field.Initializer, kWhiteSpace)) : std::string();
+    const bool braced = initializer.starts_with("{") && initializer.ends_with("}");
+    const std::string inner = braced ? std::string(TrimAnyOfView(std::string_view(initializer).substr(1, initializer.size() - 2), kWhiteSpace)) : initializer;
 
     if (const std::vector<std::string> defaults = DefaultComponents(kind); !defaults.empty())
     {
@@ -439,7 +426,7 @@ bool ApiResolver::ReadFieldDefault(const ModuleDraft& module, const Draft& recor
 std::optional<ApiDefault> ApiResolver::ReadScalarDefault(const ModuleDraft& module, const HeaderSource& header, std::string_view text,
                                                          const ApiType& type, DeclarationProblem& outProblem)
 {
-    const std::string value = Trim(text);
+    const std::string value(TrimAnyOfView(text, kWhiteSpace));
     const ApiKind kind = type.Kind;
     NumberFormat::CanonicalNumber literal = CanonicalLiteral(value, kind);
     if (literal.Status == NumberFormat::LiteralStatus::Ok)
@@ -485,8 +472,8 @@ std::optional<ApiDefault> ApiResolver::ReadScalarDefault(const ModuleDraft& modu
             if (resolved.Status != NumberFormat::LiteralStatus::Ok)
                 break;
             const std::string id = module.Name + "." + constant.Name;
-            m_ReferencedConstants[module.Name][id] =
-                ApiConstant{constant.Name, qualified, SourceOf(header, constant.Line), *constantType, constantValue.Text};
+            m_ReferencedConstants.GetOrInsert(module.Name)
+                .InsertOrAssign(id, ApiConstant{constant.Name, qualified, SourceOf(header, constant.Line), *constantType, constantValue.Text});
             return ApiDefault{resolved.Text, id};
         }
     }
@@ -579,14 +566,14 @@ bool ApiResolver::ReadContext(const HeaderSource& header, const Draft& draft, st
 {
     if (!draft.Context)
         return true;
-    const std::string type = params.empty() ? std::string() : Trim(params.front().Type);
-    if (type.empty() || type.back() != '&' || StartsWith(type, "const ") || EndsWith(type, "&&"))
+    const std::string type = params.empty() ? std::string() : std::string(TrimAnyOfView(params.front().Type, kWhiteSpace));
+    if (type.empty() || type.back() != '&' || type.starts_with("const ") || type.ends_with("&&"))
     {
         Refuse(header.File, draft.Line, "@ge-context needs the system the function reaches as its first parameter, as `System&`",
                "make the first parameter a non-const reference to the system, or remove the marker");
         return false;
     }
-    outContext = Trim(std::string_view(type).substr(0, type.size() - 1));
+    outContext = std::string(TrimAnyOfView(std::string_view(type).substr(0, type.size() - 1), kWhiteSpace));
     params.erase(params.begin());
     return true;
 }
@@ -612,7 +599,7 @@ std::optional<ApiParam> ApiResolver::ReadParam(const ModuleDraft& module, const 
         Refuse(header.File, draft.Line, "the out parameter `" + param.Name + "` has a default", "remove the default");
         return std::nullopt;
     }
-    const std::string value = Trim(*param.Default);
+    const std::string value(TrimAnyOfView(*param.Default, kWhiteSpace));
     if (result.Type.Kind == ApiKind::Record)
     {
         if (value != "{}")
@@ -645,7 +632,7 @@ std::optional<ApiHandle> ApiResolver::ReadHandle(const ModuleDraft& module, cons
     const HeaderSource& header = HeaderOf(module, draft);
     const std::string& target = draft.Alias.Target;
     const std::size_t angle = target.find('<');
-    const std::string base = Trim(angle == std::string::npos ? std::string_view(target) : std::string_view(target).substr(0, angle));
+    const std::string base(TrimAnyOfView(angle == std::string::npos ? std::string_view(target) : std::string_view(target).substr(0, angle), kWhiteSpace));
     const bool strong = angle != std::string::npos && LastScopeSegment(base) == "StrongHandle";
     const bool generational = angle == std::string::npos && ApiKindResolver::NamesQualified(base, "GenerationalVector::Handle") &&
                               base.find("GenerationalVector") != std::string::npos;
@@ -665,7 +652,7 @@ std::optional<std::string> ApiResolver::CallbackPayload(std::string_view typeTex
     const std::size_t open = bare.find('<');
     const std::size_t close = bare.rfind('>');
     if (open == std::string::npos || close == std::string::npos || close < open ||
-        LastScopeSegment(Trim(std::string_view(bare).substr(0, open))) != "ScriptCallback")
+        LastScopeSegment(TrimAnyOfView(std::string_view(bare).substr(0, open), kWhiteSpace)) != "ScriptCallback")
         return std::nullopt;
     DeclarationProblem ignored;
     const std::optional<ApiType> payload =
@@ -677,7 +664,7 @@ std::optional<std::string> ApiResolver::CallbackPayload(std::string_view typeTex
 
 void ApiResolver::ReadEvents(const ModuleDraft& module, std::vector<ApiEvent>& outEvents)
 {
-    std::map<std::string, const Draft*> unsubscribes;
+    FlatMap<std::string, const Draft*> unsubscribes;
     for (const Draft& draft : module.Drafts)
         if (draft.Kind == DraftKind::Unsubscribe)
         {
@@ -693,10 +680,10 @@ void ApiResolver::ReadEvents(const ModuleDraft& module, std::vector<ApiEvent>& o
                        "declare `void " + draft.Name + "(SubscriptionId subscription)`");
                 continue;
             }
-            unsubscribes[draft.Name.substr(11)] = &draft;
+            unsubscribes.InsertOrAssign(draft.Name.substr(11), &draft);
         }
 
-    std::set<std::string> paired;
+    FlatSet<std::string> paired;
     for (const Draft& draft : module.Drafts)
     {
         if (draft.Kind != DraftKind::Subscribe)
@@ -727,19 +714,19 @@ void ApiResolver::ReadEvents(const ModuleDraft& module, std::vector<ApiEvent>& o
         }
         event.Scope = scope->Type;
         event.PayloadId = *payload;
-        const auto partner = unsubscribes.find(name);
-        if (partner == unsubscribes.end())
+        const Draft* const* partner = unsubscribes.Find(name);
+        if (partner == nullptr)
         {
             Refuse(header.File, draft.Line, "the event `" + name + "` has no Unsubscribe" + name,
                    "declare `void Unsubscribe" + name + "(SubscriptionId subscription)` marked // @ge-script-event");
             continue;
         }
-        event.UnsubscribeCpp = partner->second->CppName;
-        paired.insert(name);
+        event.UnsubscribeCpp = (*partner)->CppName;
+        paired.Insert(name);
         outEvents.push_back(std::move(event));
     }
     for (const auto& [name, draft] : unsubscribes)
-        if (paired.count(name) == 0 &&
+        if (!paired.Contains(name) &&
             std::none_of(module.Drafts.begin(), module.Drafts.end(),
                          [&](const Draft& d)
                          { return d.Kind == DraftKind::Subscribe && d.Name.substr(9) == name; }))
@@ -752,21 +739,22 @@ std::optional<ApiModule> ApiResolver::ResolveModule(const ModuleDraft& module)
     ApiModule result;
     result.Name = module.Name;
     // The first declaration of each marked function, by its full name: a second is an overload.
-    std::map<std::string, const Draft*> callables;
+    FlatMap<std::string, const Draft*> callables;
     for (const Draft& draft : module.Drafts)
     {
         if (draft.Kind == DraftKind::Function || draft.Kind == DraftKind::Subscribe || draft.Kind == DraftKind::Unsubscribe)
         {
-            if (const auto [it, inserted] = callables.emplace(draft.CppName, &draft); !inserted)
+            if (const Draft* const* firstDraft = callables.Find(draft.CppName))
             {
-                const HeaderSource& first = HeaderOf(module, *it->second);
+                const HeaderSource& first = HeaderOf(module, **firstDraft);
                 const HeaderSource& header = HeaderOf(module, draft);
                 Refuse(header.File, draft.Line,
                        "`" + draft.Name + "` overloads the marked function of " + (first.File == header.File ? "" : first.Include + " ") +
-                           "line " + std::to_string(it->second->Line),
+                           "line " + std::to_string((*firstDraft)->Line),
                        "give each function its own name");
                 continue;
             }
+            callables.InsertOrAssign(draft.CppName, &draft);
         }
         const std::string id = module.Name + "." + draft.Name;
         switch (draft.Kind)
@@ -793,7 +781,7 @@ std::optional<ApiModule> ApiResolver::ResolveModule(const ModuleDraft& module)
         }
     }
     ReadEvents(module, result.Events);
-    for (auto& [id, constant] : m_ReferencedConstants[module.Name])
+    for (auto& [id, constant] : m_ReferencedConstants.GetOrInsert(module.Name))
         result.Constants.push_back(constant);
 
     const auto byName = [](const auto& a, const auto& b)

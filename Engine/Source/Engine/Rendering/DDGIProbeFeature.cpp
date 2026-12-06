@@ -2,10 +2,12 @@
 #include "Engine/Rendering/DDGIProbeWindow.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -68,10 +70,52 @@ constexpr int32_t kMinProbesPerAxis = 2;
 constexpr int32_t kMaxProbesPerAxis = 32;
 constexpr float kMaxSaneWorldUnits = 1.0e6f;
 
+// Metres between neighbouring probes on one axis: a row of N probes has N-1
+// gaps. GLSL mirror: GE_DDGIProbeMaxDistance's spacing.
+float ProbeSpacing(float gridSize, int32_t probeCount)
+{
+    constexpr float kMinSpacing = 1.0e-4f;
+    return std::max(gridSize / static_cast<float>(std::max(probeCount - 1, 1)), kMinSpacing);
+}
+
+// The shaders read a cell as a 32-bit integer. The cell records hold it as a float, which is
+// exact to 2^24 cells only: 1,677 km at 0.1 m spacing, 48,800 km at the default spacing.
+int32_t NarrowCell(int64_t cell)
+{
+    assert(cell >= std::numeric_limits<int32_t>::min() && cell <= std::numeric_limits<int32_t>::max());
+    return static_cast<int32_t>(cell);
+}
+
+// Min cell of a followed grid on one axis. The grid spans count-1 cells, so its
+// min corner is (count-1)/2 cells below the snap index; count/2 rounds that up.
+int32_t FollowMinCell(float snapIndex, int32_t probeCount)
+{
+    return NarrowCell(static_cast<int64_t>(snapIndex) - probeCount / 2);
+}
+
+// `position` in whole cells of `spacing`, to the nearest cell, in double precision.
+int32_t NearestCell(float position, float spacing)
+{
+    const double cells = static_cast<double>(position) / static_cast<double>(spacing);
+    return NarrowCell(static_cast<int64_t>(std::floor(cells + 0.5)));
+}
+
+// A record's ivec4 GridMinCell field (GE_DDGIGridInfo.minCell); w is unused.
+void WriteGridMinCell(const Mathematics::Vector3Int& cell, int32_t (&out)[4])
+{
+    out[0] = cell.x;
+    out[1] = cell.y;
+    out[2] = cell.z;
+    out[3] = 0;
+}
+
 // Smallest maximum 2D texture dimension the targets this engine ships to all
 // guarantee. Only the glossy atlas can realistically approach it (18x18 tiles
 // — see DDGIGlossyAtlasLayout.h), but it is the bound to check against.
 constexpr int32_t kMaxAtlasDimension = 8192;
+
+// Shared format of every DDGI probe atlas (irradiance, depth, rough, glossy).
+constexpr Rendering::TextureFormat kProbeAtlasFormat = Rendering::TextureFormat::R16G16B16A16_FLOAT;
 
 constexpr uint64_t kMaxGlossyHistoryBytes = 256ull * 1024ull * 1024ull;
 
@@ -338,8 +382,7 @@ void DDGIProbeFeature::SetActiveVolume(const DDGIVolumeDesc& desc)
         ComputeProbeGridLayout(clamped.GridSizeWS, clamped.ProbesLongAxis, probeCount);
         for (int axis = 0; axis < 3 && !outranTheGrid; ++axis)
         {
-            const float spans = static_cast<float>(std::max(probeCount[axis] - 1, 1));
-            const float spacing = std::max(clamped.GridSizeWS[axis] / spans, 1.0e-4f);
+            const float spacing = ProbeSpacing(clamped.GridSizeWS[axis], probeCount[axis]);
             const float movedCells =
                 std::abs(clamped.GridMinWS[axis] - m_Volume.GridMinWS[axis]) / spacing;
             outranTheGrid = movedCells >= static_cast<float>(probeCount[axis]);
@@ -445,23 +488,47 @@ Mathematics::Vector3 DDGIProbeFeature::ComputeVolumeHalfExtents(const Mathematic
     return halfExtents;
 }
 
-Mathematics::Vector3 DDGIProbeFeature::SnapCentreToProbeGrid(const Mathematics::Vector3& cameraWS,
+DDGIProbeFeature::ProbeGridSnap DDGIProbeFeature::SnapToProbeGrid(const Mathematics::Vector3& cameraWS,
+                                                                   const Mathematics::Vector3& gridSizeWS,
+                                                                   int32_t probesLongAxis)
+{
+    int32_t probeCount[3];
+    ComputeProbeGridLayout(gridSizeWS, probesLongAxis, probeCount);
+    Mathematics::Vector3 snapIndex;
+    ProbeGridSnap snap;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const float spacing = ProbeSpacing(gridSizeWS[axis], probeCount[axis]);
+        snapIndex[axis] = std::round(cameraWS[axis] / spacing);
+        snap.CentreWS[axis] = snapIndex[axis] * spacing;
+    }
+    snap.MinCell = Mathematics::Vector3Int(FollowMinCell(snapIndex.x, probeCount[0]),
+                                           FollowMinCell(snapIndex.y, probeCount[1]),
+                                           FollowMinCell(snapIndex.z, probeCount[2]));
+    return snap;
+}
+
+Mathematics::Vector3Int DDGIProbeFeature::ComputeGridMinCell(const Mathematics::Vector3& gridMinWS,
                                                              const Mathematics::Vector3& gridSizeWS,
                                                              int32_t probesLongAxis)
 {
     int32_t probeCount[3];
     ComputeProbeGridLayout(gridSizeWS, probesLongAxis, probeCount);
-    Mathematics::Vector3 snapped;
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        // Cell spacing is over the SPANS between probes, not the probes
-        // themselves: a row of N probes across a box of size S has N-1 gaps.
-        // Using N here would drift the lattice off the box by one gap.
-        const float spans = static_cast<float>(std::max(probeCount[axis] - 1, 1));
-        const float spacing = std::max(gridSizeWS[axis] / spans, 1.0e-4f);
-        snapped[axis] = std::round(cameraWS[axis] / spacing) * spacing;
-    }
-    return snapped;
+    return Mathematics::Vector3Int(NearestCell(gridMinWS.x, ProbeSpacing(gridSizeWS.x, probeCount[0])),
+                                   NearestCell(gridMinWS.y, ProbeSpacing(gridSizeWS.y, probeCount[1])),
+                                   NearestCell(gridMinWS.z, ProbeSpacing(gridSizeWS.z, probeCount[2])));
+}
+
+Mathematics::Vector3 DDGIProbeFeature::ComputeFollowGridSize(float followRange, float followHeightFraction)
+{
+    // Metres. The smallest range a followed grid keeps, so the grid never collapses.
+    constexpr float kMinFollowRange = 0.1f;
+    // Flat and tall bounds of the vertical reach, as a fraction of the range.
+    constexpr float kMinHeightFraction = 0.05f;
+    constexpr float kMaxHeightFraction = 4.0f;
+    const float range = std::max(followRange, kMinFollowRange);
+    const float heightFraction = std::clamp(followHeightFraction, kMinHeightFraction, kMaxHeightFraction);
+    return Mathematics::Vector3(range * 2.0f, range * 2.0f * heightFraction, range * 2.0f);
 }
 
 void DDGIProbeFeature::ComputeProbeGridLayout(const Mathematics::Vector3& gridSizeWS, int32_t probesLongAxis,
@@ -473,9 +540,11 @@ void DDGIProbeFeature::ComputeProbeGridLayout(const Mathematics::Vector3& gridSi
     const float sy = std::max(gridSizeWS[1], 1e-3f);
     const float sz = std::max(gridSizeWS[2], 1e-3f);
     const float longest = std::max({sx, sy, sz});
+    // SetActiveVolume clamps the same way, so every caller gets the counts the feature allocates.
+    const int32_t longAxis = std::clamp(probesLongAxis, kMinProbesPerAxis, kMaxProbesPerAxis);
     auto axisCount = [&](float size)
     {
-        return std::clamp(static_cast<int32_t>(std::round(probesLongAxis * (size / longest))),
+        return std::clamp(static_cast<int32_t>(std::round(longAxis * (size / longest))),
                           kMinProbesPerAxis, kMaxProbesPerAxis);
     };
     outCounts[0] = axisCount(sx);
@@ -490,7 +559,7 @@ namespace
 // DeclareProbePasses (to size/place C1's dispatch) and UploadVolumeDataFine
 // (to fill the consumer's DDGIVolumeData UBO) so the two never drift apart.
 void ComputeFineCascadeBounds(const DDGIVolumeDesc& volume, Mathematics::Vector3& outMinWS,
-                              Mathematics::Vector3& outSizeWS)
+                              Mathematics::Vector3& outSizeWS, Mathematics::Vector3Int& outMinCell)
 {
     for (int i = 0; i < 3; ++i)
     {
@@ -499,6 +568,7 @@ void ComputeFineCascadeBounds(const DDGIVolumeDesc& volume, Mathematics::Vector3
         outSizeWS[i] = size;
         outMinWS[i] = center - size * 0.5f;
     }
+    outMinCell = DDGIProbeFeature::ComputeGridMinCell(outMinWS, outSizeWS, volume.ProbesLongAxis);
 }
 
 }  // namespace
@@ -620,7 +690,7 @@ bool DDGIProbeFeature::EnsureCascadeGpuResources(CascadeGrid& grid, const Mathem
     atlasDesc.mipLevels = 1;
     atlasDesc.arrayLayers = 1;
     atlasDesc.sampleCount = 1;
-    atlasDesc.format = static_cast<uint32_t>(Rendering::TextureFormat::R16G16B16A16_FLOAT);
+    atlasDesc.format = static_cast<uint32_t>(kProbeAtlasFormat);
     atlasDesc.usage = static_cast<uint32_t>(Rendering::TextureUsage::UnorderedAccess |
                                             Rendering::TextureUsage::ShaderResource);
     // Upload storage-writes these atlases and the trace SAMPLES them, so their
@@ -792,8 +862,9 @@ struct VolumeDataUBO
     float Params1[4];       // x=enabled, y=intensity, z=glossyEnabled, w=reflectionIntensity
     int32_t Params2[4];     // x=glossyTilesX, yz=glossy atlas size (texels)
     int32_t Params3[4];     // x=DDGIDebugView (diagnostic overlay; 0 = off)
+    int32_t GridMinCell[4];
 };
-static_assert(sizeof(VolumeDataUBO) == 112, "must match Includes/ddgi_probes.glsl's DDGIVolumeData");
+static_assert(sizeof(VolumeDataUBO) == 128, "must match Includes/ddgi_probes.glsl's DDGIVolumeData");
 }  // namespace
 
 size_t DDGIProbeFeature::GetVolumeDataSize()
@@ -804,6 +875,7 @@ size_t DDGIProbeFeature::GetVolumeDataSize()
 Rendering::BufferHandle DDGIProbeFeature::UploadCascadeVolumeData(CascadeGrid& grid,
                                                                    const Mathematics::Vector3& gridMinWS,
                                                                    const Mathematics::Vector3& gridSizeWS,
+                                                                   const Mathematics::Vector3Int& gridMinCell,
                                                                    float normalBiasScale, float intensity,
                                                                    bool convergedEnabled, bool glossyEnabled,
                                                                    float reflectionIntensity,
@@ -875,14 +947,15 @@ Rendering::BufferHandle DDGIProbeFeature::UploadCascadeVolumeData(CascadeGrid& g
     // Written for both cascades; the consumer reads only C0's uParams2.w
     // (Includes/ddgi_probes.glsl).
     ubo.Params2[3] = GlossyResolveConsumeActive() ? 1 : 0;
+    WriteGridMinCell(gridMinCell, ubo.GridMinCell);
     std::memcpy(mapped, &ubo, sizeof(ubo));
     return slot;
 }
 
 Rendering::BufferHandle DDGIProbeFeature::UploadVolumeData(Rendering::IDevice* /*device*/)
 {
-    return UploadCascadeVolumeData(m_C0, m_Volume.GridMinWS, m_Volume.GridSizeWS, m_Volume.NormalBiasScale,
-                                   m_Volume.Intensity, HasConvergedVolume(),
+    return UploadCascadeVolumeData(m_C0, m_Volume.GridMinWS, m_Volume.GridSizeWS, m_Volume.GridMinCell,
+                                   m_Volume.NormalBiasScale, m_Volume.Intensity, HasConvergedVolume(),
                                    m_Volume.EnableGlossy && m_C0Refl.GpuValid, m_Volume.ReflectionIntensity,
                                    m_C0Refl.GlossyLayout, "DDGI.C0.VolumeData");
 }
@@ -947,15 +1020,18 @@ Rendering::BufferHandle DDGIProbeFeature::UploadVolumeDataFine(Rendering::IDevic
 {
     Mathematics::Vector3 fineMinWS;
     Mathematics::Vector3 fineSizeWS;
-    ComputeFineCascadeBounds(m_Volume, fineMinWS, fineSizeWS);
-    return UploadCascadeVolumeData(m_C1, fineMinWS, fineSizeWS, m_Volume.NormalBiasScale, m_Volume.Intensity,
-                                   HasConvergedFineCascade(), m_Volume.EnableGlossy && m_C1Refl.GpuValid,
+    Mathematics::Vector3Int fineMinCell;
+    ComputeFineCascadeBounds(m_Volume, fineMinWS, fineSizeWS, fineMinCell);
+    return UploadCascadeVolumeData(m_C1, fineMinWS, fineSizeWS, fineMinCell, m_Volume.NormalBiasScale,
+                                   m_Volume.Intensity, HasConvergedFineCascade(),
+                                   m_Volume.EnableGlossy && m_C1Refl.GpuValid,
                                    m_Volume.ReflectionIntensity, m_C1Refl.GlossyLayout, "DDGI.C1.VolumeData");
 }
 
 void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame& frame, CascadeGrid& grid,
                                                 const Mathematics::Vector3& gridMinWS,
                                                 const Mathematics::Vector3& gridSizeWS,
+                                                const Mathematics::Vector3Int& gridMinCell,
                                                 const SharedTickInputs& shared, const CascadeDebugNames& names,
                                                 uint32_t* outProbeBaseThisTick, uint32_t* outProbesThisTick)
 {
@@ -976,9 +1052,8 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         frame.ImportExternalBuffer(names.ProbeCell, grid.ProbeCellBuffer, CascadeProbeStateBytes(grid));
     const Rendering::BufferHandle probeCellBuf = grid.ProbeCellBuffer;
     const uint64_t probeCellBytes = CascadeProbeStateBytes(grid);
-    // The two per-texel state buffers likewise: the atlases they feed are not
-    // readable through capture_resource (no linear texel size), so this is
-    // the only way to see what the blend actually wrote for a probe.
+    // Track the per-texel fp32 state buffers so blend writes order before upload
+    // and debug readbacks can inspect pre-upload probe state with exact sizes.
     const uint64_t texelStateBytes =
         static_cast<uint64_t>(grid.ProbeTotal) * uint64_t(kTile * kTile) * sizeof(float) * 4;
     const uint64_t depthStateBytes = DepthStateBytes(grid.ProbeTotal, grid.DepthTile);
@@ -1076,8 +1151,9 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         int32_t ProbeCount[4];
         float Params0[4];
         uint32_t Dispatch0[4];
+        int32_t GridMinCell[4];
     };
-    static_assert(sizeof(ClassifyParamsUBO) == 80, "must match ddgi_classify.comp's DDGIClassifyParams");
+    static_assert(sizeof(ClassifyParamsUBO) == 96, "must match ddgi_classify.comp's DDGIClassifyParams");
     // The software kernel's DDGIClassifyParams is that SAME layout plus one
     // trailing uvec4 (uSwScene) — the identical relationship TraceSwParamsUBO
     // has to TraceParamsUBO below. Embedding rather than duplicating keeps
@@ -1088,7 +1164,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         ClassifyParamsUBO Base;
         uint32_t SwScene[4];  // x=tlasNodeCount, y=instanceBase, z=tlasBase, w=unused
     };
-    static_assert(sizeof(ClassifySwParamsUBO) == 96,
+    static_assert(sizeof(ClassifySwParamsUBO) == 112,
                   "must match ddgi_classify_sw.comp's DDGIClassifyParams");
 
     // A classify kernel that failed to load degrades placement to Grid for
@@ -1120,6 +1196,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         cp.Dispatch0[0] = probeBaseThisTick;
         cp.Dispatch0[1] = probesThisTick;
         cp.Dispatch0[2] = static_cast<uint32_t>(shared.RayEpoch);  // ray-set rotation (M4)
+        WriteGridMinCell(gridMinCell, cp.GridMinCell);
 
         const Rendering::BufferHandle probeStateBuf = grid.ProbeStateBuffer;
         const uint64_t probeStateBytes = CascadeProbeStateBytes(grid);
@@ -1277,20 +1354,21 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         float Params0[4];
         uint32_t Dispatch0[4];
         float Params1[4];  // x=radianceClamp, y=chebyshevStrength, z=skyScale, w=classifyStrength
+        int32_t GridMinCell[4];
     };
-    static_assert(sizeof(TraceParamsUBO) == 96,
+    static_assert(sizeof(TraceParamsUBO) == 112,
                   "must match ddgi_trace_hw.comp's DDGIVolumeParams");
     // M7: the software kernel's DDGIVolumeParams is this SAME layout plus one
     // trailing uvec4 (uSwScene) — see ddgi_trace_sw.comp's doc. Embedding
     // TraceParamsUBO as the first member keeps every existing offset
-    // identical (both kernels' std140 layouts agree up to Dispatch0) without
+    // identical (both kernels' std140 layouts agree up to GridMinCell) without
     // duplicating the field-fill logic below into two structs.
     struct TraceSwParamsUBO
     {
         TraceParamsUBO Base;
         uint32_t SwScene[4];  // x=tlasNodeCount, y=instanceBase, z=tlasBase, w=unused
     };
-    static_assert(sizeof(TraceSwParamsUBO) == 112,
+    static_assert(sizeof(TraceSwParamsUBO) == 128,
                   "must match ddgi_trace_sw.comp's DDGIVolumeParams");
 
     TraceParamsUBO tp{};
@@ -1334,6 +1412,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
     // origin applies the same relocation offset the gather does.
     tp.Params1[2] = shared.SkyIntensityScale;
     tp.Params1[3] = m_Volume.ClassifyStrength;
+    WriteGridMinCell(gridMinCell, tp.GridMinCell);
 
     const Rendering::BufferHandle rayBuf = grid.RayBuffer;
     const Rendering::TextureHandle atlasTex = grid.IrradianceAtlas;
@@ -1605,7 +1684,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
     // Blend: cosine-gather rayBuffer -> irradianceState.
     struct BlendParamsUBO
     {
-        float GridMinWS[4];
+        int32_t GridMinCell[4];
         float GridSizeWS[4];
         int32_t ProbeCount[4];
         float Params0[4];
@@ -1618,9 +1697,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
     if (!blendUb.Valid())
         return;
     BlendParamsUBO bp{};
-    bp.GridMinWS[0] = tp.GridMinWS[0];
-    bp.GridMinWS[1] = tp.GridMinWS[1];
-    bp.GridMinWS[2] = tp.GridMinWS[2];
+    WriteGridMinCell(gridMinCell, bp.GridMinCell);
     bp.GridSizeWS[0] = tp.GridSizeWS[0];
     bp.GridSizeWS[1] = tp.GridSizeWS[1];
     bp.GridSizeWS[2] = tp.GridSizeWS[2];
@@ -1765,21 +1842,19 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
     const uint32_t uploadCount = fullUpload ? static_cast<uint32_t>(grid.ProbeTotal) : probesThisTick;
     struct UploadParamsUBO
     {
-        float GridMinWS[4];
-        float GridSizeWS[4];
+        int32_t GridMinCell[4];
         int32_t ProbeCount[4];
         uint32_t Dispatch0[4];
         float Params0[4];
     };
-    static_assert(sizeof(UploadParamsUBO) == 80, "must match ddgi_upload.comp's DDGIUploadParams");
+    static_assert(sizeof(UploadParamsUBO) == 64, "must match ddgi_upload.comp's DDGIUploadParams");
     auto uploadUb = frame.AllocUpload<UploadParamsUBO>();
     if (!uploadUb.Valid())
         return;
     UploadParamsUBO up{};
-    // Placement for the cell record compare (a scrolled, unvisited slot
-    // uploads as black — see ddgi_upload.comp).
-    std::memcpy(up.GridMinWS, tp.GridMinWS, sizeof(up.GridMinWS));
-    std::memcpy(up.GridSizeWS, tp.GridSizeWS, sizeof(up.GridSizeWS));
+    // For the cell record compare (a scrolled, unvisited slot uploads as
+    // black — see ddgi_upload.comp).
+    WriteGridMinCell(gridMinCell, up.GridMinCell);
     up.ProbeCount[0] = tp.ProbeCount[0];
     up.ProbeCount[1] = tp.ProbeCount[1];
     up.ProbeCount[2] = tp.ProbeCount[2];
@@ -1849,19 +1924,17 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
     {
         struct DepthUploadParamsUBO
         {
-            float GridMinWS[4];
-            float GridSizeWS[4];
+            int32_t GridMinCell[4];
             int32_t ProbeCount[4];
             uint32_t Dispatch0[4];
         };
-        static_assert(sizeof(DepthUploadParamsUBO) == 64,
+        static_assert(sizeof(DepthUploadParamsUBO) == 48,
                       "must match ddgi_depth_upload.comp's DDGIDepthUploadParams");
         auto depthUploadUb = frame.AllocUpload<DepthUploadParamsUBO>();
         if (!depthUploadUb.Valid())
             return;
         DepthUploadParamsUBO dup{};
-        std::memcpy(dup.GridMinWS, tp.GridMinWS, sizeof(dup.GridMinWS));
-        std::memcpy(dup.GridSizeWS, tp.GridSizeWS, sizeof(dup.GridSizeWS));
+        WriteGridMinCell(gridMinCell, dup.GridMinCell);
         dup.ProbeCount[0] = tp.ProbeCount[0];
         dup.ProbeCount[1] = tp.ProbeCount[1];
         dup.ProbeCount[2] = tp.ProbeCount[2];
@@ -2029,7 +2102,7 @@ bool DDGIProbeFeature::AllocateReflectionCascade(const CascadeGrid& grid, Reflec
     atlasDesc.mipLevels = 1;
     atlasDesc.arrayLayers = 1;
     atlasDesc.sampleCount = 1;
-    atlasDesc.format = static_cast<uint32_t>(Rendering::TextureFormat::R16G16B16A16_FLOAT);
+    atlasDesc.format = static_cast<uint32_t>(kProbeAtlasFormat);
     atlasDesc.usage = static_cast<uint32_t>(Rendering::TextureUsage::UnorderedAccess |
                                             Rendering::TextureUsage::ShaderResource);
     atlasDesc.width = static_cast<uint32_t>(grid.AtlasWidth);
@@ -3099,9 +3172,10 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
                               depthTile, deltaTimeSeconds, kC0DebugNames);
     Mathematics::Vector3 fineMinWS(0.0f, 0.0f, 0.0f);
     Mathematics::Vector3 fineSizeWS(1.0f, 1.0f, 1.0f);
+    Mathematics::Vector3Int fineMinCell;
     if (m_Volume.EnableFineCascade)
     {
-        ComputeFineCascadeBounds(m_Volume, fineMinWS, fineSizeWS);
+        ComputeFineCascadeBounds(m_Volume, fineMinWS, fineSizeWS, fineMinCell);
         EnsureCascadeGpuResources(m_C1, fineSizeWS, m_Volume.ProbesLongAxis, m_Volume.RaysPerProbe,
                                   depthTile, deltaTimeSeconds, kC1DebugNames);
     }
@@ -3456,13 +3530,13 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
 
     uint32_t c0ProbeBase = 0;
     uint32_t c0ProbesThisTick = 0;
-    DeclareCascadeGridPasses(frame, m_C0, m_Volume.GridMinWS, m_Volume.GridSizeWS, shared, kC0DebugNames,
-                             &c0ProbeBase, &c0ProbesThisTick);
+    DeclareCascadeGridPasses(frame, m_C0, m_Volume.GridMinWS, m_Volume.GridSizeWS, m_Volume.GridMinCell, shared,
+                             kC0DebugNames, &c0ProbeBase, &c0ProbesThisTick);
     uint32_t c1ProbeBase = 0;
     uint32_t c1ProbesThisTick = 0;
     if (m_Volume.EnableFineCascade && m_C1.GpuGridValid)
-        DeclareCascadeGridPasses(frame, m_C1, fineMinWS, fineSizeWS, shared, kC1DebugNames, &c1ProbeBase,
-                                 &c1ProbesThisTick);
+        DeclareCascadeGridPasses(frame, m_C1, fineMinWS, fineSizeWS, fineMinCell, shared, kC1DebugNames,
+                                 &c1ProbeBase, &c1ProbesThisTick);
 
     // Convergence reduction: one slot per tick, both cascades' partial sums
     // side by side, declared after each cascade's blend so it sees this

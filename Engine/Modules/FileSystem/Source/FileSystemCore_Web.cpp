@@ -1,7 +1,9 @@
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/NoFileIoScope.h"
 
 #include "Logger/Logger.h"
 
+#include <cassert>
 #include <fstream>
 
 // Copying and publishing bytes, with no thread pool and no platform layer
@@ -63,6 +65,7 @@ bool StreamFile(const std::filesystem::path& from, const std::filesystem::path& 
 
 bool CopyFileContents(const std::filesystem::path& from, const std::filesystem::path& to)
 {
+    assert(!NoFileIoScope::IsOn() && "CopyFileContents copies a file inside a NoFileIoScope mark");
     if (from.empty() || to.empty())
         return false;
     return StreamFile(from, to);
@@ -70,6 +73,7 @@ bool CopyFileContents(const std::filesystem::path& from, const std::filesystem::
 
 bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to)
 {
+    assert(!NoFileIoScope::IsOn() && "CopyTree copies a tree inside a NoFileIoScope mark");
     if (from.empty() || to.empty())
         return false;
 
@@ -112,6 +116,7 @@ bool CopyTree(const std::filesystem::path& from, const std::filesystem::path& to
 // touches one directory lock at a time, which every other WASMFS call does too.
 bool PublishFile(const std::filesystem::path& temp, const std::filesystem::path& target)
 {
+    assert(!NoFileIoScope::IsOn() && "PublishFile writes a file inside a NoFileIoScope mark");
     std::error_code sameFileError;
     if (std::filesystem::equivalent(temp, target, sameFileError))
         return true; // A no-op publication must never remove its destination.

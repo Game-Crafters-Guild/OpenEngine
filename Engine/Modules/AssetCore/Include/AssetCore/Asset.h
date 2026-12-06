@@ -138,10 +138,9 @@ public:
      * in progress, whether or not this type would accept an empty file on an
      * initial load. Anything else goes through ReloadFromData().
      *
-     * Bytes that were read count as seen whether or not they loaded, so
-     * NeedsReload() stops offering a file the asset has already rejected until
-     * that file changes again. The writing half of a truncate-then-write is
-     * such a change, so the finished file still reloads.
+     * A rejected or empty file is not read again until a watcher or a writer
+     * reports the next change to it. The writing half of a truncate-then-write
+     * is such a change, so the finished file still reloads.
      *
      * @return Reloaded once the asset holds the file's bytes, Deferred when
      *         the read came back empty, Failed when the file could not be
@@ -191,10 +190,10 @@ public:
     virtual void PostLoad() {}
 
     /**
-     * @brief Check if asset needs reloading (file changed)
-     * @return true if the asset file has been modified since last load
+     * @brief The GUIDs of the assets that this asset's PostLoad registered beside it, as its own data. When the
+     * asset manager takes this asset out of the registry, it takes these out too and does not unload them.
      */
-    bool NeedsReload() const;
+    virtual Vector<GUID> GetPublishedAssetGuids() const { return {}; }
 
     /**
      * @brief Get memory usage of this asset in bytes
@@ -275,7 +274,6 @@ private:
     // Relaxed atomic: a script reads IsLoaded from any thread while a loader thread sets it.
     // It orders nothing; what a loaded asset holds is published by its own synchronization.
     std::atomic<AssetState> m_State;                               ///< Loading state
-    mutable std::filesystem::file_time_type m_LastChecked;        ///< Last time we checked for modifications
     mutable std::filesystem::file_time_type m_LastModified;       ///< Last modification time of the file
 
     DISALLOW_COPY_AND_ASSIGN(Asset);

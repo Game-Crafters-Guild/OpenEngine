@@ -388,6 +388,12 @@ class Query
         return *this;
     }
 
+    /// @brief True when a `Changed<Cs...>(gate)` visit of this query would reach a chunk: a `Cs` column version
+    /// above `gate.LastRunVersion` (an equal version is unchanged). Takes no stamp and ignores this query's own
+    /// `Changed<>`. It never writes the gate: write the entry sample back (`ChangeGate`), or later calls stay true.
+    template <Component... Cs>
+    bool ColumnChangedSince(const ChangeGate& gate) const;
+
     // Include components beyond Ts..., matching only archetypes that have all
     // of them. One call per query: it replaces the include filter rather than
     // adding to it, so name every included type in the same call. Naming the
@@ -734,7 +740,7 @@ void Query<Ts...>::BatchEach(Func&& func)
 // - Optional<T> components pass nullptr when the archetype lacks the column. Callbacks
 //   MUST check for null before dereferencing optional pointers.
 // - Callers must ensure no structural changes (entity create/destroy, add/remove component,
-//   CompactAllChunks, PruneEmptyArchetypes) run on the same World during iteration.
+//   FreeSpareChunks, PruneEmptyArchetypes) run on the same World during iteration.
 template <QualifiedComponent... Ts>
 template <typename Func>
 void Query<Ts...>::ParallelBatchEach(Func&& func, [[maybe_unused]] std::size_t minBatchSize)
@@ -1271,6 +1277,53 @@ std::size_t Query<Ts...>::Count() const
         total += archetype->GetEntityCount();
     }
     return total;
+}
+
+// The archetype, column and chunk skips are BatchEach's, so the answer equals "a gated BatchEach visits a chunk".
+template <QualifiedComponent... Ts>
+template <Component... Cs>
+bool Query<Ts...>::ColumnChangedSince(const ChangeGate& gate) const
+{
+    static_assert(sizeof...(Cs) >= 1, "ColumnChangedSince<> requires at least one component type");
+    static_assert(((SlotOf<Cs>() >= 0) && ...),
+                  "ECS Query: ColumnChangedSince<T> requires T to be one of the query's component types");
+    constexpr std::array<int, sizeof...(Cs)> kSlots = {SlotOf<Cs>()...};
+    const uint32_t disabledOptionalMask = DisabledOptionalMask();
+
+    for (Archetype* archetype : MatchingArchetypes())
+    {
+        if (archetype->GetEntityCount() == 0 || !archetype->HasTable())
+            continue;
+
+        const ArchetypeTable& table = archetype->GetTable();
+        const auto& layout = table.GetLayout();
+
+        std::array<int, sizeof...(Ts)> colIdx = {
+            layout.FindColumnIndex(GetComponentTypeId<U<Ts>>())...};
+        ApplyDisabledOptionalRule(layout, colIdx, disabledOptionalMask);
+
+        {
+            int ci = 0;
+            bool valid = true;
+            ((IsOptional<Ts>::value ? (++ci, void()) : void(valid = valid && colIdx[ci++] >= 0)), ...);
+            if (!valid)
+                continue;
+        }
+
+        std::array<int, sizeof...(Cs)> changedCols{};
+        for (std::size_t k = 0; k < kSlots.size(); ++k)
+            changedCols[k] = colIdx[static_cast<std::size_t>(kSlots[k])];
+
+        const auto chunks = table.GetChunks();
+        for (std::size_t chunkIdx = 0; chunkIdx < chunks.size(); ++chunkIdx)
+        {
+            if (chunks[chunkIdx].GetCount() == 0)
+                continue;
+            if (table.AnyColumnChangedSince(chunkIdx, changedCols, gate.LastRunVersion))
+                return true;
+        }
+    }
+    return false;
 }
 
 // Adaptive parallelization with default thresholds

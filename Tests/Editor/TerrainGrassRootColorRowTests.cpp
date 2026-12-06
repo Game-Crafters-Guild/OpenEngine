@@ -24,6 +24,7 @@
 #include "UI/Controls/Toggle.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UIElementSearch.h"
 
 #include <cstdint>
 #include <optional>
@@ -52,15 +53,7 @@ Label* FindCaption(UIElement& element, const std::string& text)
     return nullptr;
 }
 
-Toggle* FindToggle(UIElement& element)
-{
-    if (auto* toggle = dynamic_cast<Toggle*>(&element))
-        return toggle;
-    for (const auto& child : element.GetChildren())
-        if (Toggle* found = FindToggle(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 // The toggle on the inspector row whose label reads `text`.
 Toggle* FindRowToggle(UIElement& element, const std::string& text)
@@ -68,7 +61,7 @@ Toggle* FindRowToggle(UIElement& element, const std::string& text)
     if (auto* label = dynamic_cast<Label*>(&element); label && label->GetText() == text)
     {
         UIElement* row = label->GetParent() ? label->GetParent()->GetParent() : nullptr;
-        return row ? FindToggle(*row) : nullptr;
+        return row ? FindFirst<Toggle>(*row) : nullptr;
     }
     for (const auto& child : element.GetChildren())
         if (Toggle* found = FindRowToggle(*child, text))

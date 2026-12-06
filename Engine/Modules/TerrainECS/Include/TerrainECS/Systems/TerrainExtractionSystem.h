@@ -4,8 +4,10 @@
 #include "TerrainECS/CoarseTileStandIn.h" // the coarse-patch scratch
 #include "Engine/Rendering/SunGlareRenderFeature.h" // ViewSkyline (per-frame scratch)
 #include "TerrainECS/GrassWindVolumeExtractor.h"
+#include "TerrainECS/StreamingConfig.h"
 #include "Terrain/Heightfield.h" // HeightfieldData scratch for atlas normal regen
 #include "TerrainECS/TerrainAtlas.h" // kAtlasUpgradeFadeSeconds (device-free, pure)
+#include "TerrainECS/TerrainRenderedViews.h"
 #include "TerrainECS/TerrainReprovisionDebounce.h" // coalesce SamplesPerMeter/size drags
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
@@ -25,6 +27,7 @@ class RenderServices;
 namespace GameEngine::Terrain
 {
 struct TerrainGPUParams;
+struct TerrainMaterialRecord;
 } // namespace GameEngine::Terrain
 
 namespace GameEngine::TerrainECS
@@ -34,7 +37,11 @@ class TileStreamingManager;
 class AtlasResidencyController;
 class TerrainService;
 class TerrainFieldUploader;
+class GroundPoints;
+class CameraTeleportWindow;
 class TerrainSkyline;
+class TerrainRenderFeature;
+struct AtlasNormalEdgeStrip;
 struct TerrainTileData;
 struct TerrainInstanceInfo;
 
@@ -70,7 +77,8 @@ public:
     // Tile streaming and atlas fades follow the view while the game is paused.
     static constexpr ECS::SystemTime Time = ECS::SystemTime::Real;
 
-    explicit TerrainExtractionSystem(Engine::Renderer::RenderServices* renderServices);
+    explicit TerrainExtractionSystem(Engine::Renderer::RenderServices* renderServices,
+                                     const StreamingConfig& streamingConfig = {});
     ~TerrainExtractionSystem() override;
 
     const char* GetName() const override { return "TerrainExtractionSystem"; }
@@ -113,8 +121,23 @@ private:
                                     std::vector<Terrain::TerrainGPUParams>& params);
     ECS::EntityHandle m_LoggedDrawnTerrain{};
     size_t m_LoggedActiveTerrainCount = 0;
+    // PublishInDrawnTerrainOrder's lists: the position of each terrain in draw order, and the rows in that order
+    // before they go back into the update's lists. Kept between updates, so a steady update asks for no memory.
+    struct DrawOrderScratch
+    {
+        std::vector<uint32> Positions;
+        std::vector<ECS::EntityHandle> Entities;
+        std::vector<TerrainInstanceInfo> Infos;
+        std::vector<Terrain::TerrainGPUParams> Params;
+    };
+    DrawOrderScratch m_DrawOrderScratch;
+    // Every terrain's four role materials of this update, concatenated, refilled by each update. Kept between
+    // updates, so a steady update asks for no memory.
+    std::vector<Terrain::TerrainMaterialRecord> m_MaterialTable;
     // Reused across frames so the per-frame refill does not allocate.
     std::vector<Engine::Renderer::SunGlareRenderFeature::ViewSkyline> m_SkylineScratch;
+    // The views that draw the terrain this frame, refilled each frame in place so the refill does not allocate.
+    TerrainRenderedViews m_RenderedViews;
     // Each view's skyline, kept across frames, and the publish that last saw the view.
     struct ViewSkylineState
     {
@@ -144,10 +167,22 @@ private:
     const CoarseTileStandIn& ResolveCoarseStandIn(const TerrainTileData& tile, uint32 tileRes, float32 tileWorldSize,
                                                   float32 heightScale);
 
+    // Region-uploads each regenerated edge strip of a neighbor's persistent normal to the neighbor's
+    // atlas slot. `arrival` is the tile whose Full heights caused the strips; `logStrips` logs one
+    // `src=edge-normal` line per strip.
+    void UploadAtlasNormalEdgeStrips(TerrainRenderFeature& feature, TerrainHandle handle, const AtlasGeometry& geometry,
+                                     std::span<const AtlasNormalEdgeStrip> strips, TileCoord arrival, bool logStrips);
+
     Engine::Renderer::RenderServices* m_RenderServices = nullptr;
+    // Shared streaming and camera-cut configuration passed to both CameraTeleportWindow and TileStreamingManager.
+    StreamingConfig m_StreamingConfig;
     std::unique_ptr<TileStreamingManager> m_StreamingManager;
     std::unique_ptr<TerrainFieldUploader> m_GrassFieldUploader;
     std::unique_ptr<TerrainFieldUploader> m_ColorMapUploader;
+    // The points whose CPU height windows the page requests keep, gathered once a frame.
+    std::unique_ptr<GroundPoints> m_GroundPoints;
+    // Tracks rendered view camera cuts so tile streaming and page residency share one teleport state.
+    std::unique_ptr<CameraTeleportWindow> m_CameraTeleport;
 
     // This system's cursor into each terrain's HeightfieldDirtyLog: the
     // HeightfieldVersion whose data was last uploaded to the GPU. Keyed by

@@ -22,6 +22,8 @@
 #include "Components/Rendering/ExposureCompensationCurve.h"
 #include "Engine/Rendering/PostProcessSettings.h" // PostProcessSettings
 #include "Engine/Rendering/VolumetricFogTypes.h"  // VolumetricFogLocalVolume
+#include "Types/FlatMap.h"
+#include "Types/ScopedSubscription.h"
 #include "Types/Types.h"
 
 #include <array>
@@ -30,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -168,6 +171,8 @@ public:
         bool NonOccludingPrepassDeclared = false;
 
         ViewLetterbox Letterbox{}; // .active == false => no letterboxing
+        // True after SetViewLetterbox logged a refused box, until it stores a box with an area or an inactive box.
+        bool EmptyLetterboxLogged = false;
         // World-pass winding flip (planar reflections). false = normal.
         bool WorldPassFlipY = false;
         // The Parallax steps debug view: the world pass draws height-mapped materials as the number
@@ -195,11 +200,8 @@ public:
         // grass placement treats 0 as "size unknown" and applies no width floor.
         uint32_t WorldViewportHeight = 0;
 
-        // Sample count of the world pass's color attachment, snapshotted at the
-        // same point as WorldViewportHeight (and one frame stale across an MSAA
-        // toggle the same way). Grass reads it at the earlier forward-emit point
-        // to pick alpha-to-coverage vs screen-door dither. 0 = no world pass yet
-        // (readers treat that as single-sample).
+        // Sample count of the world pass's color attachment; 0 until the view's first world pass.
+        // RecordPausedViewWarmKeys reads it as "the view drew".
         uint32_t WorldColorSampleCount = 0;
 
         // The deforming-motion state this view last logged, as the value of the
@@ -207,6 +209,11 @@ public:
         // before the first line. The producer logs only when it changes.
         static constexpr uint8_t kDeformationMotionNotLogged = 0xFFu;
         uint8_t DeformationMotionLogged = kDeformationMotionNotLogged;
+
+        // Clustered lights dropped in this view's latest LightUploadNode upload, and the episode
+        // latch that keeps the overflow warning to one line until an upload fits the limit.
+        uint32_t DroppedClusteredLights = 0;
+        bool ClusteredLightOverflowWarned = false;
 
         // Attachment formats of the view's camera prepass (its depth target's format and sample
         // count), snapshotted when the prepass is declared and one frame stale the same way. A
@@ -262,6 +269,7 @@ public:
     };
 
     // — camera registry —
+    /// The registry copies `debugName` (may be null); the caller's string can change or go after the call.
     Rendering::CameraId AllocateCamera(const char* debugName);
     bool ReleaseCamera(Rendering::CameraId id); // refuses while a view references it
     /// The camera's matrices and its near distance and culling range, set together by the camera's owner.
@@ -292,6 +300,7 @@ public:
     const CameraExposure* FindCameraExposure(Rendering::CameraId id) const;
 
     // — view registry (names unchanged from RenderServices) —
+    /// The registry copies `debugName` (may be null); the caller's string can change or go after the call.
     Rendering::ViewId AllocateView(const char* debugName, Rendering::CameraId cameraId,
                                    Rendering::ViewPurpose purpose = Rendering::ViewPurpose::Game,
                                    Rendering::ViewParticipation participation =
@@ -305,12 +314,50 @@ public:
     // is stale only when extraction ran without it (activation raced past this
     // frame's extraction), never merely because the frame is quiet.
     bool IsViewExtractionCurrent(Rendering::ViewId id) const;
-    // Unit-destroys PerViewResources (GPU+CPU) + erases forcedLOD/pp/fog/warned
-    // (A1), THEN fires the view-released callback — once per successful release.
+    // Destroys the view's per-view GPU and CPU state and erases its per-view settings, then calls each
+    // view-released handler. Returns false, and calls no handler, for an unknown or released id.
     bool ReleaseView(Rendering::ViewId id);
     const Rendering::ViewDesc* FindViewDesc(Rendering::ViewId id) const;
     const std::vector<Rendering::ViewDesc>& GetViews() const { return m_Views; }
     Rendering::CameraData ResolveCameraData(Rendering::ViewId viewId) const;
+
+    // — view release —
+    /// Frees its owner's state for the released view: CPU state at once, GPU objects only through
+    /// IDevice::DestroyBuffer and DestroyTexture, which defer the free past the frames in flight.
+    using ViewReleasedHandler = std::function<void(Rendering::ViewId)>;
+    /// ReleaseView calls each handler once per successful release, in registration order, after its own teardown of the
+    /// view. Render thread only, no lock: register, drop and release there; a release can run inside a pipeline Declare.
+    /// A handler may drop any subscription; a handler registered during a release is called from the next release.
+    [[nodiscard]] ScopedSubscription RegisterViewReleased(ViewReleasedHandler handler);
+
+    // — culling strategy selection —
+    /// Receives each strategy that a view selects, so that the owner of its pipelines asks for them before
+    /// the view's first culled frame.
+    using CullingStrategySelectedHandler = std::function<void(const Rendering::ICullingStrategy&)>;
+    /// SetViewCullingStrategy calls each handler once for a non-null strategy set on a known view that
+    /// held no strategy or one of another type, in registration order. Render thread only, no lock. The
+    /// subscription unregisters when destroyed.
+    [[nodiscard]] ScopedSubscription RegisterCullingStrategySelected(CullingStrategySelectedHandler handler);
+
+    // — derived cull views —
+    /// A view whose camera is a function of another view's camera in the same frame (an ocean planar
+    /// mirror of a pipeline view), and the camera its owner sets for it this frame.
+    struct DerivedCullView
+    {
+        Rendering::ViewId View = 0;
+        Rendering::CameraData Camera{};
+    };
+    /// Appends to `out` the views its module derives from `source` this frame, whose camera is `sourceCamera`.
+    using DerivedCullViewProvider = std::function<void(
+        const Rendering::ViewDesc& source, const Rendering::CameraData& sourceCamera, std::vector<DerivedCullView>& out)>;
+    /// Registers the module that owns derived views (the ocean registers its planar mirrors); a feature that
+    /// culls once per frame for every view (the CBT terrain) collects them, and neither names the other.
+    /// Render thread only (pipeline Declare). The subscription unregisters when destroyed, also after the registry.
+    [[nodiscard]] ScopedSubscription RegisterDerivedCullViews(DerivedCullViewProvider provider);
+    /// Appends to `out` the views every registered provider derives from `source` this frame, each with the
+    /// camera its owner sets for it (`sourceCamera` is the camera of `source`). Render thread only (pipeline Declare).
+    void CollectDerivedCullViews(const Rendering::ViewDesc& source, const Rendering::CameraData& sourceCamera,
+                                 std::vector<DerivedCullView>& out) const;
 
     // — per-view anti-aliasing (two-domain rule) —
     // Registered for the modes that need per-view AA state: the jittered ones
@@ -384,6 +431,10 @@ public:
     void SetViewCamera(Rendering::ViewId id, Rendering::CameraId cameraId);
     void SetViewRenderLayerMask(Rendering::ViewId id, Rendering::RenderLayerMask layers);
     void SetViewActiveRenderPipeline(Rendering::ViewId id, bool enabled);
+    /// Declares that the view's owner schedules the view's color scatter itself through
+    /// RenderServices::ScheduleBucketerDispatchesForView (ViewDesc::schedulesOwnScatter). Call it
+    /// where the view is allocated: the frame's world scatter then skips the view's color slice.
+    void SetViewSchedulesOwnScatter(Rendering::ViewId id);
     /// Pauses or resumes the world drawing of a view (ViewDesc::worldPaused). A paused view
     /// clears its output to its clear colour and keeps presenting the UI over it.
     void SetViewWorldPaused(Rendering::ViewId id, bool paused);
@@ -393,6 +444,10 @@ public:
     /// Pauses or resumes the world drawing of each view of `worldId` whose pause follows its
     /// world's active camera.
     void SetActiveCameraViewsWorldPaused(uint64 worldId, bool paused);
+    /// Hides or shows the drawn world of each view of `worldId` whose pause follows its world's
+    /// active camera (ViewDesc::worldHidden), whatever camera is active. A view that starts to
+    /// follow the world while it is hidden is hidden too.
+    void SetActiveCameraViewsWorldHidden(uint64 worldId, bool hidden);
 
     void SetViewWorldId(Rendering::ViewId id, uint64 worldId);
     void SetViewCullingStrategy(Rendering::ViewId id,
@@ -404,6 +459,9 @@ public:
     void SetViewClearConfig(Rendering::ViewId id, Rendering::ViewClearConfig clear);
     void ClearViewTargets(Rendering::ViewId id);
 
+    /// The world passes use an active letterbox as their viewport and scissor. An active letterbox with a
+    /// width or a height of 0 is refused: the view keeps no letterbox, and one error is logged for the view until
+    /// it gets a letterbox with an area or an inactive one.
     void SetViewLetterbox(Rendering::ViewId id, ViewLetterbox letterbox);
     ViewLetterbox GetViewLetterbox(Rendering::ViewId id) const;
     void SetViewWorldPassFlipY(Rendering::ViewId id, bool enabled);
@@ -426,6 +484,8 @@ public:
     // first world pass). Callers converting a world size to a screen size need this paired with
     // the projection's Y scale; 0 means "not known yet" and must not be divided by.
     uint32 GetViewWorldViewportHeight(Rendering::ViewId id) const;
+    /// Clustered lights dropped in the view's latest LightUploadNode upload (0 when none dropped).
+    uint32 GetViewDroppedClusteredLights(Rendering::ViewId id) const;
     void SetViewPixelPerfect(Rendering::ViewId id, const PixelPerfectViewState& state);
     PixelPerfectViewState GetViewPixelPerfect(Rendering::ViewId id) const;
     // Per-view internal render scale. Pass std::nullopt to follow the engine
@@ -442,36 +502,30 @@ public:
                                              std::vector<VolumetricFogLocalVolume> volumes);
     void ClearViewVolumetricFogVolumesOverride(Rendering::ViewId viewId);
 
-    // Signal that a pipeline pass has already cleared/written a view's color target.
-    // The world pass will use LoadOp::Load instead of Clear for that view.
-    void MarkViewColorInitialized(Rendering::ViewId viewId)
-    {
-        if (viewId != 0)
-            m_PipelineViewsWithColorInit.insert(viewId);
-    }
-    bool IsViewColorInitialized(Rendering::ViewId viewId) const
-    {
-        return m_PipelineViewsWithColorInit.find(viewId) != m_PipelineViewsWithColorInit.end();
-    }
     // Pipeline sky pass will draw the backdrop for this view before the world pass.
     void MarkViewSkyBackdropScheduled(Rendering::ViewId viewId)
     {
         if (viewId != 0)
-            m_PipelineViewsWithSkyBackdrop.insert(viewId);
+            m_SkyBackdropScheduledFrame.InsertOrAssign(viewId, m_FrameSerial);
     }
     bool IsViewSkyBackdropScheduled(Rendering::ViewId viewId) const
     {
-        return m_PipelineViewsWithSkyBackdrop.find(viewId) != m_PipelineViewsWithSkyBackdrop.end();
+        const uint64_t* scheduledFrame = m_SkyBackdropScheduledFrame.Find(viewId);
+        return scheduledFrame != nullptr && *scheduledFrame == m_FrameSerial;
     }
 
     void SetViewShadowSampler(Rendering::ViewId viewId, Rendering::SamplerHandle shadowSampler)
     {
-        m_ViewShadowResources[viewId] = {shadowSampler};
+        std::unique_ptr<ViewShadowEntry>& entry = m_ViewShadowResources.GetOrInsert(viewId);
+        if (!entry)
+            entry = std::make_unique<ViewShadowEntry>();
+        *entry = {{shadowSampler}, m_FrameSerial};
     }
+    // The view's shadow resources set in this frame, or null. The pointer stays valid until the view is released.
     const ViewShadowResources* GetViewShadowResources(Rendering::ViewId viewId) const
     {
-        const auto it = m_ViewShadowResources.find(viewId);
-        return it != m_ViewShadowResources.end() ? &it->second : nullptr;
+        const std::unique_ptr<ViewShadowEntry>* entry = m_ViewShadowResources.Find(viewId);
+        return entry && (*entry)->SetInFrame == m_FrameSerial ? &(*entry)->Resources : nullptr;
     }
 
     /// The forced LOD level that returns a view to automatic LOD selection.
@@ -567,12 +621,13 @@ public:
     /// handle from a dead device still reads valid. The per-view draw streams are
     /// emptied too: their recorded draws name the dead device's buffers and sets.
     void ForgetPerViewGpuResourcesAfterDeviceRebuild();
-    void SetViewReleasedCallback(std::function<void(Rendering::ViewId)> fn)
-    {
-        m_OnViewReleased = std::move(fn);
-    }
 
 private:
+    friend struct ViewRegistryTestAccess;
+
+    // Sets the view's worldHidden: it follows its world's active camera and its world is hidden.
+    void ApplyWorldHidden(Rendering::ViewDesc& view) const;
+
     // Logical camera registry (shared across ECS and editor callers).
     std::vector<Rendering::CameraInfo> m_Cameras;
     Rendering::CameraId m_NextCameraId{1};
@@ -584,6 +639,13 @@ private:
     // order) drives the per-view node loop and therefore pass declaration order.
     std::vector<Rendering::ViewDesc> m_Views;
     Rendering::ViewId m_NextViewId{1};
+    // Each name lives in its own heap string, so the debugName of a ViewDesc or a CameraInfo stays
+    // valid until the view or the camera is released.
+    // Not a KeptViewNames: the caller gives the text at registration, the id is the whole key, and a camera is no view.
+    FlatMap<Rendering::ViewId, std::unique_ptr<std::string>> m_ViewNames;
+    FlatMap<Rendering::CameraId, std::unique_ptr<std::string>> m_CameraNames;
+    // The worlds whose drawn world SetActiveCameraViewsWorldHidden hides.
+    std::vector<uint64> m_HiddenWorlds;
     std::unordered_map<Rendering::ViewId, uint64> m_ViewExtractionFrames;
     std::unordered_map<uint64, uint64> m_WorldExtractionFrames;
 
@@ -593,8 +655,14 @@ private:
     std::unordered_map<Rendering::CameraId, CameraExposure> m_CameraExposures;
 
     std::unordered_map<Rendering::ViewId, PerViewResources> m_PerView;
-    // Per-view shadow resources (set by ShadowMapNode, cleared per frame).
-    std::unordered_map<Rendering::ViewId, ViewShadowResources> m_ViewShadowResources;
+    // Per-view shadow resources (set by ShadowMapNode) and the frame that set them. An entry of an earlier frame
+    // reads as absent, so the entries are kept across frames; ReleaseView erases a view's entry.
+    struct ViewShadowEntry
+    {
+        ViewShadowResources Resources;
+        uint64_t SetInFrame = 0;
+    };
+    FlatMap<Rendering::ViewId, std::unique_ptr<ViewShadowEntry>> m_ViewShadowResources;
     // Per-view force overrides (absent => use the global). Erased on ReleaseView.
     std::unordered_map<Rendering::ViewId, uint32_t> m_ViewForcedLOD;
     // Per-view override halves (world-fallback halves + the GetEffective* blenders
@@ -605,14 +673,40 @@ private:
     // Per-view temporal-AA jitter + reprojection snapshots. Entry present only
     // while TAA is enabled for the view. Erased on ReleaseView.
     std::unordered_map<Rendering::ViewId, ViewAntiAliasing> m_ViewAntiAliasing;
-    // Per-view per-frame flags; frame-cleared in BeginFrame, so no release-erase.
-    std::unordered_set<Rendering::ViewId> m_PipelineViewsWithColorInit;
-    std::unordered_set<Rendering::ViewId> m_PipelineViewsWithSkyBackdrop;
+    // The frame in which each view last scheduled the pipeline's sky backdrop; the view scheduled it this frame when
+    // its entry holds m_FrameSerial. Kept across frames; ReleaseView erases a view's entry.
+    FlatMap<Rendering::ViewId, uint64_t> m_SkyBackdropScheduledFrame;
+    // The count of BeginFrame calls; a per-frame mark above holds the count of the frame that set it.
+    uint64_t m_FrameSerial = 0;
     // One-shot per-view diagnostic set. Erased on ReleaseView.
     std::unordered_set<Rendering::ViewId> m_WarnedWorldlessViews;
 
     Rendering::IDevice* m_Device = nullptr; // never touched by the destructor (A2)
-    std::function<void(Rendering::ViewId)> m_OnViewReleased;
+
+    // The view-released handlers in registration order. Shared-owned so a subscription's late unregister
+    // touches only this block, never a destroyed registry (ScopedSubscription).
+    struct ViewReleasedHandlers
+    {
+        std::vector<std::pair<uint64, ViewReleasedHandler>> Entries;
+        uint64 NextHandle = 1;
+    };
+    std::shared_ptr<ViewReleasedHandlers> m_ViewReleasedHandlers = std::make_shared<ViewReleasedHandlers>();
+    struct CullingStrategySelectedHandlers
+    {
+        std::vector<std::pair<uint64, CullingStrategySelectedHandler>> Entries;
+        uint64 NextHandle = 1;
+    };
+    std::shared_ptr<CullingStrategySelectedHandlers> m_CullingStrategySelectedHandlers =
+        std::make_shared<CullingStrategySelectedHandlers>();
+
+    // The derived-cull-view providers. Shared-owned so a subscription's late unregister touches only
+    // this block, never a destroyed registry (ScopedSubscription).
+    struct DerivedCullViewProviders
+    {
+        std::vector<std::pair<uint64, DerivedCullViewProvider>> Entries;
+        uint64 NextHandle = 1;
+    };
+    std::shared_ptr<DerivedCullViewProviders> m_DerivedCullViews = std::make_shared<DerivedCullViewProviders>();
 };
 
 } // namespace GameEngine::Engine::Renderer

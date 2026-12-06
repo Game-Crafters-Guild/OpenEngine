@@ -191,6 +191,10 @@ static_assert(std::is_standard_layout_v<TerrainHeightOffsetEffect>);
 // path's kMaxReliefOctaves.
 inline constexpr uint32 kMaxNoiseOctaves = 8u;
 
+// Lower bound on a Displace noise's Feature Size, in meters. The bake divides by the Feature Size,
+// so scene text of 0, a negative value or NaN bakes at this size instead.
+inline constexpr float32 kMinNoiseFeatureSizeMeters = 0.1f;
+
 // What a TerrainNoiseEffect evaluates. Values are serialized: append, never reorder.
 enum class TerrainNoiseMode : uint8
 {
@@ -219,8 +223,10 @@ struct TerrainNoiseEffect
     TerrainNoiseMode Mode = TerrainNoiseMode::Displace;
     TerrainNoisePreset Preset = TerrainNoisePreset::Rolling; // Generated only
     uint8 _BlendPad[1] = {};
-    float32 Frequency = 8.0f;       // Noise frequency (higher = more detail)
-    float32 Amplitude = 5.0f;       // Height displacement in world units
+    // The width of the largest bumps, in meters, the same on every terrain and on a planet. Clamped
+    // to kMinNoiseFeatureSizeMeters.
+    float32 FeatureSize = 64.0f;
+    float32 Amplitude = 5.0f;       // The height of the largest bumps, in meters
     uint32 Octaves = 4;             // fBM octave count, clamped to kMaxNoiseOctaves
     uint32 Seed = 0;                // Noise seed (0 = a fixed default seed)
     float32 Lacunarity = 2.0f;      // Frequency multiplier per octave
@@ -237,7 +243,7 @@ struct TerrainNoiseEffect
     // which deliberately carries none of its own.
     float32 ErosionStrength = 0.0f;      // 0 = off
     uint32 ErosionOctaves = 4;           // Gully octaves, clamped to kMaxNoiseOctaves
-    float32 ErosionFrequency = 2.0f;     // Multiplier on Frequency
+    float32 ErosionFrequency = 2.0f;     // The largest gullies are FeatureSize / ErosionFrequency wide
     float32 ErosionDetail = 0.5f;        // How far fine gullies keep to steep ground
     float32 ErosionGullyWeight = 0.5f;   // How strongly gullies branch off each other
     float32 ErosionEdgeRounding = 0.35f; // 0 = crisp branching, 1 = rounded
@@ -262,7 +268,7 @@ struct TerrainStampEffect
     TerrainModifierBlend Blend = TerrainModifierBlend::Add;
     uint8 _BlendPad[3] = {};
     float32 HeightScale = 10.0f;    // Scale applied to the stamp texture values
-    float32 Rotation = 0.0f;        // Rotation in degrees around Y axis
+    float32 Rotation = 0.0f;        // Turns the picture in degrees, in the same sense as the entity's yaw
 
     // Stamp texture asset reference (GUID); masks are Texture assets by
     // contract. When zero, uses a flat white texture (a flat raise/lower).
@@ -311,8 +317,8 @@ struct TerrainPaintLayerEffect
 static_assert(std::is_trivially_copyable_v<TerrainPaintLayerEffect>);
 static_assert(std::is_standard_layout_v<TerrainPaintLayerEffect>);
 
-// Assigns materials by authored rule rows. These rows are the ONLY thing that
-// places material on a terrain.
+// Assigns materials by authored rule rows. The Paint Layer effect and the
+// TerrainPaintZone also place material on a terrain.
 // Common use: the whole-terrain surface (grass low, rock steep, snow high), and
 // shaped overrides that re-rule one region.
 //
@@ -346,7 +352,7 @@ struct TerrainSurfaceRulesEffect
 
     // True while the rows are the untouched set terrain creation provisioned. While it is
     // true, the rows are placed again from the terrains' height range when that range
-    // changes (a new heightmap or source). Any edit of a row sets it to false.
+    // changes (a new base or Height Scale, or a height modifier edit). Any edit of a row sets it to false.
     bool ProvisionedDefaults = false;
     uint8 _ProvisionedPad[3] = {};
 

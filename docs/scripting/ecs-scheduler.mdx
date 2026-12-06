@@ -5,7 +5,7 @@ sidebar:
   order: 9
 ---
 
-This guide explains the query iteration calls (`Each`, `Parallel`, `ForEachChunk`, `ParallelChunks`), the `Scheduler` helpers and the fluent `SystemJob` builder, and when to use which. The parallel modes and their rules are in [ECS parallel queries](./ecs-parallel-queries.mdx).
+This guide explains the query iteration calls (`Each`, `Parallel`, `ParallelBatchEach`, `ForEachChunk`, `ParallelChunks`), the `Scheduler` helpers and the fluent `SystemJob` builder, and when to use which. The parallel modes and their rules are in [ECS parallel queries](./ecs-parallel-queries.mdx).
 
 ## Iteration calls on a query
 
@@ -15,12 +15,16 @@ This guide explains the query iteration calls (`Each`, `Parallel`, `ForEachChunk
 - `Parallel(fn, minBatchSize = 1000)`:
   - The same callback as `Each`. It uses the world's job system when there is one, and groups work per chunk with the adaptive batching of `QueryPolicy`.
   - Good for medium data sizes: it keeps the per-task overhead low while running in parallel.
+- `ParallelBatchEach(fn, minBatchSize = 0)`:
+  - The callback is `fn(T*..., size_t count)`, or `fn(const EntityHandle*, T*..., size_t count)` when it needs the handles. It is called once for each chunk.
+  - One job runs several chunks: chunks are added to a job until it holds `minBatchSize` entities or the archetype has no more chunks. `0` takes `QueryPolicy::MinBatchSizeDefaultBatch`, which is 10000 by default.
+  - Best for large populations with light work per entity, such as a tight loop over columns.
 - `ForEachChunk(fn)`:
   - The callback is `fn(T*..., size_t count)`. An `Optional<T>` column may be `nullptr`.
   - Best for high-performance code with tight inner loops and SIMD-friendly processing.
 - `ParallelChunks(fn)`:
-  - Like `ForEachChunk`, but submits one task per chunk to the job system.
-  - Use it when data sets are very large and chunk-level work outweighs the overhead.
+  - Like `ForEachChunk`, but forks one job for each chunk.
+  - Use it when the work is naturally per chunk and heavy enough to pay for a job of its own. For a large population with light work per entity, use `ParallelBatchEach`.
 
 ## Scheduler helpers and SystemJob
 
@@ -43,9 +47,10 @@ Every helper copies the read and write sets from the query (`GetReadSet`, `GetWr
 - `Each` or `Parallel`:
   - Use `Each` for small counts or when there is no job system.
   - Use `Parallel` for medium counts, and let `QueryPolicy` choose the batch sizes (`World::SetQueryPolicy`).
-- `ForEachChunk` or `ParallelChunks`:
+- `ForEachChunk`, `ParallelBatchEach`, or `ParallelChunks`:
   - Use `ForEachChunk` for single-threaded, cache-efficient processing, and when you want explicit control over the loops.
-  - Use `ParallelChunks` for very large data with naturally chunkable work. Mind the per-chunk overhead.
+  - Use `ParallelBatchEach` for large populations with light work per entity. One job runs several chunks, so the cost of a job is paid once for each batch and not once for each chunk.
+  - Use `ParallelChunks` only for work that is naturally per chunk and heavy enough to pay for one job for each chunk.
 - The scheduler or direct query calls:
   - Direct calls are simplest for a few independent operations.
   - Use the scheduler for several jobs with possible conflicts, so the runtime runs them in parallel safely.
@@ -56,7 +61,8 @@ Every helper copies the read and write sets from the query (`GetReadSet`, `GetWr
 | `Each` | simple, single-threaded |
 | `Parallel` | batched parallelism through `QueryPolicy`; the same callback as `Each` |
 | `ForEachChunk` | chunk pointer access, the most control and speed; single-threaded |
-| `ParallelChunks` | one task per chunk, for very large data sets |
+| `ParallelBatchEach` | chunk pointer access in parallel, several chunks for each job; for large populations with light work per entity |
+| `ParallelChunks` | one job for each chunk; for heavy work that is naturally per chunk |
 | `Scheduler` with the helpers or `SystemJob` | several jobs together, without conflicts, with optional dependencies |
 
 ## Policy configuration

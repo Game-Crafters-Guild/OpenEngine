@@ -1,6 +1,6 @@
 // LightContributionSortTests.cpp
 // Covers RenderServices::FinalizeWorldLights — the CPU-side contribution sort
-// that makes light-list truncation (the 1024-light global cap and the
+// that makes light-list truncation (the kMaxClusteredLights global cap and the
 // per-cluster cap) deterministic and least-visible. The sort is the single
 // source of truth for light order; both the LightBuffer upload packing and the
 // shadow-index builders walk the finalized list, so a stable strongest-first
@@ -9,6 +9,10 @@
 #include <gtest/gtest.h>
 
 #include "Engine/Rendering/RenderServices.h"
+#include "Mathematics/Vector3.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Types/Color.h"
 
 #include <algorithm>
 #include <chrono>
@@ -77,30 +81,56 @@ const ExtractedLight* FinalizeAndSelect(RenderServices& rs, const std::vector<Ex
     return GameEngine::Engine::Renderer::SelectPrimaryDirectional(rs.GetWorldLights(0u));
 }
 
-// Submit a list in the given order, finalize, and return the finalized SortId
-// sequence.
-std::vector<uint32_t> FinalizeAndReadIds(const std::vector<ExtractedLight>& lightsInOrder)
+// The finalized SortId sequence of world 0.
+std::vector<uint64_t> ReadFinalizedIds(const RenderServices& rs)
 {
-    RenderServices rs;
-    for (const auto& l : lightsInOrder)
-        rs.SubmitLight(0u, l);
-    rs.FinalizeWorldLights(0u);
     const auto sorted = rs.GetWorldLights(0u);
-    std::vector<uint32_t> ids;
+    std::vector<uint64_t> ids;
     ids.reserve(sorted.size());
     for (const auto& l : sorted)
         ids.push_back(l.SortId);
     return ids;
 }
+
+// Submit a list in the given order, finalize, and return the finalized SortId
+// sequence.
+std::vector<uint64_t> FinalizeAndReadIds(const std::vector<ExtractedLight>& lightsInOrder)
+{
+    RenderServices rs;
+    for (const auto& l : lightsInOrder)
+        rs.SubmitLight(0u, l);
+    rs.FinalizeWorldLights(0u);
+    return ReadFinalizedIds(rs);
+}
+
+// One frame of world 0 as the extraction runs it: the frame reset, a submit for each light, the sort.
+void RunLightFrame(RenderServices& rs, const std::vector<ExtractedLight>& lightsInOrder)
+{
+    rs.ResetWorldLights(0u);
+    for (const auto& l : lightsInOrder)
+        rs.SubmitLight(0u, l);
+    rs.FinalizeWorldLights(0u);
+}
+
+// The heap requests of the third frame of world 0 with `lights`. The first two frames size the kept storage.
+uint64_t CountWarmLightFrameRequests(const std::vector<ExtractedLight>& lights)
+{
+    RenderServices rs;
+    RunLightFrame(rs, lights);
+    RunLightFrame(rs, lights);
+    const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+    RunLightFrame(rs, lights);
+    return scope.Count();
+}
 } // namespace
 
 // The finalized order is strictly non-increasing in contribution, so a first-N
-// truncation (both the 1024 global cap and the per-cluster cap walk the list in
+// truncation (both the kMaxClusteredLights global cap and the per-cluster cap walk the list in
 // order) keeps exactly the top-N contributors.
 TEST(LightContributionSort, TruncationKeepsTopContributionSet)
 {
-    constexpr int kCount = 1500;      // > the 1024 global cap
-    constexpr int kCap = 1024;
+    constexpr int kCount = 1500;
+    constexpr int kCap = static_cast<int>(GameEngine::Engine::Renderer::kMaxClusteredLights);
 
     std::vector<ExtractedLight> lights;
     lights.reserve(kCount);
@@ -115,7 +145,7 @@ TEST(LightContributionSort, TruncationKeepsTopContributionSet)
     std::mt19937 rng(1234);
     std::shuffle(lights.begin(), lights.end(), rng);
 
-    const std::vector<uint32_t> ids = FinalizeAndReadIds(lights);
+    const std::vector<uint64_t> ids = FinalizeAndReadIds(lights);
     ASSERT_EQ(ids.size(), size_t(kCount));
 
     // Strictly strongest-first: higher id = higher intensity = higher contribution.
@@ -123,7 +153,7 @@ TEST(LightContributionSort, TruncationKeepsTopContributionSet)
         EXPECT_GT(ids[i - 1], ids[i]) << "not strongest-first at position " << i;
 
     // Kept set (first kCap) == the kCap highest ids, as a set.
-    std::vector<uint32_t> kept(ids.begin(), ids.begin() + kCap);
+    std::vector<uint64_t> kept(ids.begin(), ids.begin() + kCap);
     std::sort(kept.begin(), kept.end());
     for (int i = 0; i < kCap; ++i)
         EXPECT_EQ(kept[i], uint32_t(kCount - kCap + i)) << "kept set differs from top-N at " << i;
@@ -144,8 +174,8 @@ TEST(LightContributionSort, StableAcrossSubmissionOrders)
     std::shuffle(a.begin(), a.end(), rngA);
     std::shuffle(b.begin(), b.end(), rngB);
 
-    const std::vector<uint32_t> idsA = FinalizeAndReadIds(a);
-    const std::vector<uint32_t> idsB = FinalizeAndReadIds(b);
+    const std::vector<uint64_t> idsA = FinalizeAndReadIds(a);
+    const std::vector<uint64_t> idsB = FinalizeAndReadIds(b);
     EXPECT_EQ(idsA, idsB) << "finalized order must be independent of submission order";
 }
 
@@ -158,8 +188,8 @@ TEST(LightContributionSort, DeterministicTieBreakBySortId)
     for (uint32_t id : {40u, 10u, 30u, 20u, 50u})
         lights.push_back(MakePoint(id, /*intensity=*/7.0f, /*range=*/3.0f));
 
-    const std::vector<uint32_t> ids = FinalizeAndReadIds(lights);
-    const std::vector<uint32_t> expected{10u, 20u, 30u, 40u, 50u};
+    const std::vector<uint64_t> ids = FinalizeAndReadIds(lights);
+    const std::vector<uint64_t> expected{10u, 20u, 30u, 40u, 50u};
     EXPECT_EQ(ids, expected);
 }
 
@@ -173,14 +203,40 @@ TEST(LightContributionSort, NonEmittingSinksBelowEmitting)
     lights.push_back(MakePoint(2u, /*intensity=*/1.0f, /*range=*/1.0f));                                 // tiny but lit
     lights.push_back(MakePoint(3u, /*intensity=*/2.0f, /*range=*/1.0f));
 
-    const std::vector<uint32_t> ids = FinalizeAndReadIds(lights);
+    const std::vector<uint64_t> ids = FinalizeAndReadIds(lights);
     ASSERT_EQ(ids.size(), 3u);
     EXPECT_EQ(ids.back(), 1u) << "non-emitting light must sort last";
     EXPECT_GT(Contribution(lights[2]), 0.0);
 }
 
-// Perf gate: the sort is per-frame CPU work on the light array. Confirm it is
-// cheap at 1024+ lights (well under a frame). Prints the measured cost.
+// A warm frame keeps the world's light list and sorts it in scratch memory, so it asks the heap for
+// nothing: with one light, which is not sorted, and with three.
+TEST(LightContributionSort, AWarmFrameAsksForNoMemory)
+{
+    const uint64_t oneLight = CountWarmLightFrameRequests({MakePoint(1u, 2.0f, 5.0f)});
+    const uint64_t threeLights = CountWarmLightFrameRequests(
+        {MakePoint(1u, 2.0f, 5.0f), MakePoint(2u, 8.0f, 5.0f), MakePoint(3u, 4.0f, 5.0f)});
+    RecordProperty("OneLightRequests", static_cast<int>(oneLight));
+    RecordProperty("ThreeLightRequests", static_cast<int>(threeLights));
+    if (!GameEngine::Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << GameEngine::Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(oneLight, 0u);
+    EXPECT_EQ(threeLights, 0u);
+}
+
+// The world's light list keeps its storage from frame to frame. A frame with fewer lights than the
+// frame before it publishes only its own lights, strongest first.
+TEST(LightContributionSort, AFrameWithFewerLightsPublishesOnlyItsOwnLights)
+{
+    RenderServices rs;
+    RunLightFrame(rs, {MakePoint(1u, 1.0f, 5.0f), MakePoint(2u, 8.0f, 5.0f), MakePoint(3u, 4.0f, 5.0f)});
+    RunLightFrame(rs, {MakePoint(4u, 2.0f, 5.0f), MakePoint(5u, 3.0f, 5.0f)});
+    EXPECT_EQ(ReadFinalizedIds(rs), (std::vector<uint64_t>{5u, 4u}));
+}
+
+// One FinalizeWorldLights call on 2048 point lights takes less than 5 ms, and
+// the list is strongest first after it. The test records the measured time in
+// microseconds as the property SortMicroseconds.
 TEST(LightContributionSort, SortCostIsCheapAt2048Lights)
 {
     constexpr int kCount = 2048;
@@ -205,7 +261,7 @@ TEST(LightContributionSort, SortCostIsCheapAt2048Lights)
     for (size_t i = 1; i < sorted.size(); ++i)
         EXPECT_GE(Contribution(sorted[i - 1]) + 1e-6, Contribution(sorted[i]));
 
-    std::cout << "[perf] FinalizeWorldLights(" << kCount << " lights) = " << micros << " us\n";
+    RecordProperty("SortMicroseconds", micros);
     EXPECT_LT(micros, 5000.0) << "sort cost regressed far past expected microseconds";
 }
 
@@ -272,20 +328,22 @@ TEST(SelectPrimaryDirectional, NoDirectionalReturnsNull)
 
 namespace
 {
+using GameEngine::ColorLinear;
 using GameEngine::Engine::Renderer::ForwardLightUBO;
 using GameEngine::Engine::Renderer::PackForwardLightDirectionals;
 using GameEngine::Engine::Renderer::kMaxSecondaryDirectionals;
+using GameEngine::Mathematics::Vector3;
 
 ExtractedLight MakeColoredDirectional(uint32_t sortId, float intensity, uint32_t castsShadows,
-                                      const float (&color)[3], const float (&dir)[3])
+                                      const ColorLinear& color, const Vector3& direction)
 {
     ExtractedLight l = MakeDirectional(sortId, intensity, castsShadows);
-    l.color[0] = color[0];
-    l.color[1] = color[1];
-    l.color[2] = color[2];
-    l.directionWS[0] = dir[0];
-    l.directionWS[1] = dir[1];
-    l.directionWS[2] = dir[2];
+    l.color[0] = color.r;
+    l.color[1] = color.g;
+    l.color[2] = color.b;
+    l.directionWS[0] = direction.x;
+    l.directionWS[1] = direction.y;
+    l.directionWS[2] = direction.z;
     return l;
 }
 
@@ -307,37 +365,37 @@ ForwardLightUBO FinalizeAndPack(const std::vector<ExtractedLight>& lightsInOrder
 // independent of submission order, with points interleaved.
 TEST(PackForwardLightDirectionals, PrimaryAndSecondariesPackStrongestFirst)
 {
-    const float white[3]{1.0f, 1.0f, 1.0f};
-    const float tint[3]{0.5f, 0.25f, 1.0f};
-    const float dSun[3]{0.0f, -1.0f, 0.2f};
-    const float dFill[3]{0.6f, -0.4f, -0.3f};
-    const float dRim[3]{-0.7f, -0.1f, 0.5f};
+    const ColorLinear white{1.0f, 1.0f, 1.0f};
+    const ColorLinear tint{0.5f, 0.25f, 1.0f};
+    const Vector3 sunDirection{0.0f, -1.0f, 0.2f};
+    const Vector3 fillDirection{0.6f, -0.4f, -0.3f};
+    const Vector3 rimDirection{-0.7f, -0.1f, 0.5f};
 
     const ForwardLightUBO ubo = FinalizeAndPack({
-        MakeColoredDirectional(3u, /*intensity=*/500.0f, /*castsShadows=*/0u, tint, dRim),
+        MakeColoredDirectional(3u, /*intensity=*/500.0f, /*castsShadows=*/0u, tint, rimDirection),
         MakePoint(9u, /*intensity=*/50000.0f, /*range=*/3.0f), // stronger than every directional
-        MakeColoredDirectional(1u, /*intensity=*/3000.0f, /*castsShadows=*/1u, white, dSun),
-        MakeColoredDirectional(2u, /*intensity=*/900.0f, /*castsShadows=*/0u, tint, dFill),
+        MakeColoredDirectional(1u, /*intensity=*/3000.0f, /*castsShadows=*/1u, white, sunDirection),
+        MakeColoredDirectional(2u, /*intensity=*/900.0f, /*castsShadows=*/0u, tint, fillDirection),
     });
 
     // Primary = strongest directional, direction + raw color + intensity + caster gate.
-    EXPECT_FLOAT_EQ(ubo.uLightDirWorld[0], dSun[0]);
-    EXPECT_FLOAT_EQ(ubo.uLightDirWorld[1], dSun[1]);
-    EXPECT_FLOAT_EQ(ubo.uLightDirWorld[2], dSun[2]);
+    EXPECT_FLOAT_EQ(ubo.uLightDirWorld[0], sunDirection.x);
+    EXPECT_FLOAT_EQ(ubo.uLightDirWorld[1], sunDirection.y);
+    EXPECT_FLOAT_EQ(ubo.uLightDirWorld[2], sunDirection.z);
     EXPECT_FLOAT_EQ(ubo.uLightDirWorld[3], 3000.0f);
     EXPECT_FLOAT_EQ(ubo.uLightColorWorld[3], 1.0f) << "caster gate must ride the primary";
 
     // Secondaries strongest-first: fill (900) then rim (500), colors premultiplied.
     ASSERT_FLOAT_EQ(ubo.uSecondaryCount[0], 2.0f);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[0][0], dFill[0]);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[0][1], dFill[1]);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[0][2], dFill[2]);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[0][0], tint[0] * 900.0f);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[0][1], tint[1] * 900.0f);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[0][2], tint[2] * 900.0f);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[1][0], dRim[0]);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[1][0], tint[0] * 500.0f);
-    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[1][2], tint[2] * 500.0f);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[0][0], fillDirection.x);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[0][1], fillDirection.y);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[0][2], fillDirection.z);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[0][0], tint.r * 900.0f);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[0][1], tint.g * 900.0f);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[0][2], tint.b * 900.0f);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryDirs[1][0], rimDirection.x);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[1][0], tint.r * 500.0f);
+    EXPECT_FLOAT_EQ(ubo.uSecondaryColors[1][2], tint.b * 500.0f);
 }
 
 // More directionals than the cap: exactly kMaxSecondaryDirectionals pack, the
@@ -378,8 +436,8 @@ TEST(PackForwardLightDirectionals, NonEmittingAndZeroIntensityNeverPack)
 // colour, not its intensity, and no per-pixel BRDF may be spent on it.
 TEST(DirectionalGates, ABlackSunSkipsTheDirectionalTerms)
 {
-    const float black[3]{0.0f, 0.0f, 0.0f};
-    const float down[3]{0.0f, -1.0f, 0.0f};
+    const ColorLinear black{0.0f, 0.0f, 0.0f};
+    const Vector3 down{0.0f, -1.0f, 0.0f};
     const ForwardLightUBO ubo = FinalizeAndPack({
         MakeDirectional(1u, /*intensity=*/1000.0f, /*castsShadows=*/1u),
         MakeColoredDirectional(2u, /*intensity=*/492.6f, /*castsShadows=*/0u, black, down),

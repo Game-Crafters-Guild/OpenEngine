@@ -91,19 +91,27 @@ struct QueueTimelineProgress
     uint64_t computeSubmitted = 0;
     uint64_t transferSubmitted = 0;
 
-    /// True once every queue has either reached the entry's tag or completed everything ever
-    /// submitted to it.
+    /// True once every queue has reached the entry's tag, or has completed every submit this sample
+    /// counts with no uncounted submit before the entry.
     bool Retires(const QueueRetireTags& tags) const
     {
-        // Per queue: either the GPU has reached the tag, or the queue has completed everything
-        // ever submitted to it. The second case is what frees an entry tagged for a submit that
-        // never came, so tagging forward cannot strand it.
+        // Per queue: the GPU reached the tag, or the queue completed every submit this sample counts and
+        // no uncounted submit came before the entry (tag <= submitted + 1). The second case frees an
+        // entry tagged for a submit that never came.
         auto passed = [](uint64_t tag, uint64_t completed, uint64_t submitted)
-        { return completed >= tag || completed >= submitted; };
+        { return completed >= tag || (completed >= submitted && tag <= submitted + 1); };
 
         return passed(tags.graphics, graphicsCompleted, graphicsSubmitted) &&
                passed(tags.compute, computeCompleted, computeSubmitted) &&
                passed(tags.transfer, transferCompleted, transferSubmitted);
+    }
+
+    /// True when a queue reports completed work more than one past its submitted value. One past
+    /// is legal: a submit on another thread whose value is not published yet. More is a device loss.
+    bool CompletedIsImpossible() const
+    {
+        return graphicsCompleted > graphicsSubmitted + 1 || computeCompleted > computeSubmitted + 1 ||
+               transferCompleted > transferSubmitted + 1;
     }
 };
 

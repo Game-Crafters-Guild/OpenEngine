@@ -21,6 +21,7 @@ uint16_t EditorDebugPort();
 // Set by the editor when its debug server starts (its port) and stops (0).
 void SetEditorDebugPort(uint16_t port);
 
+class EditorModuleRegistries;
 class UndoRedoService;
 
 // The debug-server request a gate is asked about. A field joins with the first gate that
@@ -105,8 +106,10 @@ struct DebugRequestGate
 // is the last call a request that ran is sure to make, and a gate holds no per-request
 // state that only After would release. Registration and consultation are main-thread
 // only, like the other editor registries; registering a GateId again replaces the earlier
-// gate in place. A registration while a request is being gated (a RequestScope is open)
-// is refused.
+// gate in place. A registration while a request is being gated (a RequestScope is open,
+// for example a module that loads inside a request's handler) is held, and takes effect in
+// arrival order when the last open RequestScope closes: Handled runs on the gates that Admit
+// asked, and After goes to the gates that are registered when the response is sent.
 class DebugRequestGateRegistry
 {
   public:
@@ -139,11 +142,12 @@ class DebugRequestGateRegistry
     // One request's pass through the gates (one offer, for a parked request). Admit asks
     // each gate's Before in registration order and stops at the first Refuse or Park; the
     // destructor runs Handled, in reverse order, on every gate whose Before returned, the
-    // refusing or parking gate included.
+    // refusing or parking gate included, and then, when it is the last open scope, applies
+    // the registrations held while the scopes were open.
     class RequestScope
     {
       public:
-        RequestScope(const DebugRequestGateRegistry& registry, const DebugRequestGateContext& context);
+        RequestScope(DebugRequestGateRegistry& registry, const DebugRequestGateContext& context);
         ~RequestScope();
         RequestScope(const RequestScope&) = delete;
         RequestScope& operator=(const RequestScope&) = delete;
@@ -152,12 +156,19 @@ class DebugRequestGateRegistry
         DebugRequestVerdict Admit();
 
       private:
-        const DebugRequestGateRegistry& m_Registry;
+        DebugRequestGateRegistry& m_Registry;
         const DebugRequestGateContext& m_Context;
         size_t m_Asked = 0; // gates whose Before returned, from the first
     };
 
   private:
+    friend class EditorModuleRegistries;
+
+    /// Drops every gate stamped with {moduleId, generation} before an aborted module image is unmapped.
+    /// A gate that registers while a RequestScope is open waits in the held list, so the gates of one
+    /// load are always in the list that this call empties.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
+
     // A gate and the module stamp active when it was registered.
     struct Entry
     {
@@ -165,9 +176,14 @@ class DebugRequestGateRegistry
         ECS::ModuleRegistrationStamp Module;
     };
 
+    // Adds `entry`, or replaces the gate with its GateId in place.
+    void AddOrReplace(Entry entry);
+
     std::vector<Entry> m_Gates; // registration order
-    // RequestScopes alive over this registry; Register refuses while any is.
-    mutable uint32_t m_OpenScopes = 0;
+    // Registrations that arrived while a RequestScope was open, in arrival order.
+    std::vector<Entry> m_Held;
+    // RequestScopes alive over this registry; Register holds its gate while any is.
+    uint32_t m_OpenScopes = 0;
 };
 
 } // namespace GameEngine::Editor

@@ -1,10 +1,10 @@
 // The IBL irradiance on an up-facing surface, read back from the irradiance cube after each bake
 // (IrradianceReadbackFeature). Two halves:
 //
-//   * On the device: a copy of the cube's +Y centre texels lands, after its frame's submission,
+//   * On the device: a copy of the cube's +Y center texels lands, after its frame's submission,
 //     as pi x luminance x 203 lux (the cube stores E / pi in the scene-linear unit), carries the
 //     digest of the bake it was read from, holds between copies and moves with the next one; the
-//     rest of the face holds another value, so only the centre gives the expected reading.
+//     rest of the face holds another value, so only the center gives the expected reading.
 //   * At declaration, against the production SkyEnvironmentSource and
 //     SceneReflectionProbeEnvironmentSource, which bake into the same cube: the copy is declared in
 //     the bake frame, after the diffuse convolve and reading the cube it writes; a steady
@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "Components/Rendering/LightPhotometry.h"
+#include "Components/Rendering/SkyEnvironment.h" // Components::SkyMode
 #include "EngineLogCapture.h"
 #include "Engine/Rendering/IEnvironmentSource.h" // complete type for ImageBasedLightingFeature's unique_ptr
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
@@ -25,6 +26,7 @@
 #include "Engine/Rendering/SkyEnvironmentSource.h"
 #include "Engine/Rendering/IrradianceReadbackFeature.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
+#include "Mathematics/HalfFloat.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -32,9 +34,12 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Sky/SkySettings.h"
 #include "Rendering/Sky/SkySystem.h"
+#include "Rendering/Sky/SkyViewLutDigestState.h"
 #include "TestDeviceHelper.h"
 #include "Types/ColorUtils.h"
+#include "TextureUsagePolicy.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -67,10 +72,9 @@ struct FramePools
     explicit FramePools(IDevice* d) : Persistent(d), Transient(d), Ring(d, 2, 262144) {}
 };
 
-float ExpectedLux(const float linearRgb[3])
+float ExpectedLux(const ColorLinear& linear)
 {
-    return std::numbers::pi_v<float> * ColorUtils::LinearRec709Luminance({linearRgb[0], linearRgb[1], linearRgb[2]}) *
-           Components::kReferenceWhiteNits;
+    return std::numbers::pi_v<float> * ColorUtils::LinearRec709Luminance(linear) * Components::kReferenceWhiteNits;
 }
 
 // The value a float takes after a round trip through RGBA16F.
@@ -126,30 +130,30 @@ class IrradianceReadbackTest : public ::testing::Test
 
     ImageBasedLightingFeature& Ibl() { return *m_Services->GetFeature<ImageBasedLightingFeature>(); }
 
-    // Fill the cube's +Y face with `face` and the 2x2 block at its centre with `centre` (RGBA16F
-    // bit patterns), leaving it at rest (ShaderResource). Two values, so a copy taken anywhere but
-    // the centre of the face reads the wrong one.
-    void FillUpFace(const float face[4], const uint16_t centre[4])
+    // Fill every face of the cube with `background` and the 2x2 block at (originX, originY) of face `face`
+    // with `block` (RGBA16F bit patterns), leaving it at rest (ShaderResource). Two values, so a copy taken
+    // anywhere but that block reads the wrong one.
+    void FillCube(const ColorLinear& background, uint32_t face, uint32_t originX, uint32_t originY, const uint16_t block[4])
     {
         constexpr uint32_t kSpan = IrradianceReadbackFeature::kTexelSpan;
         constexpr uint32_t kPitch = IrradianceReadbackFeature::kRowPitchBytes;
-        std::vector<uint8_t> block(static_cast<size_t>(kPitch) * kSpan, 0);
+        std::vector<uint8_t> texels(static_cast<size_t>(kPitch) * kSpan, 0);
         for (uint32_t y = 0; y < kSpan; ++y)
             for (uint32_t x = 0; x < kSpan; ++x)
-                std::memcpy(block.data() + y * kPitch + x * 4 * sizeof(uint16_t), centre, 4 * sizeof(uint16_t));
-        const BufferHandle upload = m_Device->CreateUploadBuffer(block.size(), "IrradianceReadbackTest.Centre");
+                std::memcpy(texels.data() + y * kPitch + x * 4 * sizeof(uint16_t), block, 4 * sizeof(uint16_t));
+        const BufferHandle upload = m_Device->CreateUploadBuffer(texels.size(), "IrradianceReadbackTest.Block");
         ASSERT_TRUE(upload.IsValid());
-        m_Device->UpdateBuffer(upload, 0, block.size(), block.data());
+        m_Device->UpdateBuffer(upload, 0, texels.size(), texels.data());
 
         const TextureHandle cube = Ibl().GetIrradianceCube();
-        const uint32_t origin = (ImageBasedLightingFeature::kIrradianceSize - kSpan) / 2u;
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
-        cl->ClearColorImageSubresource(cube, 0, IrradianceReadbackFeature::kUpFaceLayer, face);
-        cl->CopyBufferToTextureSubresource(upload, cube, 0, IrradianceReadbackFeature::kUpFaceLayer, kSpan, kSpan, 0,
-                                           kPitch, 1, 0, origin, origin, ResourceState::CopyDest);
+        for (uint32_t layer = 0; layer < ImageBasedLightingFeature::kNumCaptureFaces; ++layer)
+            cl->ClearColorImageSubresource(cube, 0, layer, background);
+        cl->CopyBufferToTextureSubresource(upload, cube, 0, face, kSpan, kSpan, 0, kPitch, 1, 0, originX, originY,
+                                           ResourceState::CopyDest);
         cl->Barrier(ResourceBarrier::CreateTextureBarrier(cube, ResourceState::CopyDest, ResourceState::ShaderResource,
-                                                          0, 1, IrradianceReadbackFeature::kUpFaceLayer, 1));
+                                                          0, 1, 0, ImageBasedLightingFeature::kNumCaptureFaces));
         cl->End();
         m_Device->ExecuteCommandLists({cl.get()});
         m_Device->WaitForIdle();
@@ -157,17 +161,50 @@ class IrradianceReadbackTest : public ::testing::Test
     }
 
     // One frame that copies the cube as it rests, submitted and completed.
-    void CopyRestingCube(IrradianceReadbackFeature& readback, uint64_t frameIndex, uint64_t bakeDigest)
+    void CopyRestingCube(IrradianceReadbackFeature& readback, uint64_t frameIndex, uint64_t bakeDigest,
+                         const Vector3& up = Vector3(0.0f, 1.0f, 0.0f))
     {
         RenderGraph::RGFrame& frame = *m_Frame;
         frame.BeginFrame(frameIndex);
         const RenderGraph::RGTexture cube = frame.ImportExternalTexture(
             "IBL_Irradiance", Ibl().GetIrradianceCube(), ResourceState::ShaderResource,
             TextureFormat::R16G16B16A16_FLOAT, 1, ImageBasedLightingFeature::kNumCaptureFaces);
-        readback.DeclareCopy(*m_Device, frame, cube, ImageBasedLightingFeature::kIrradianceSize, bakeDigest);
+        readback.DeclareCopy(*m_Device, frame, cube, ImageBasedLightingFeature::kIrradianceSize, up, bakeDigest);
         frame.Execute();
         readback.OnFrameSubmittedRG(frame, frame.SubmissionToken());
         m_Device->WaitForIdle();
+    }
+
+    // The RGB of texel (x, y) of layer `face`, mip 0, of the environment capture cube (RGBA16F, at rest).
+    Vector3 ReadEnvCaptureTexel(uint32_t face, uint32_t x, uint32_t y)
+    {
+        BufferDesc desc{};
+        desc.size = IrradianceReadbackFeature::kRowPitchBytes;
+        desc.usage = static_cast<uint32_t>(BufferUsage::TransferDst);
+        desc.memoryUsage = BufferMemoryUsage::Readback;
+        desc.debugName = "IrradianceReadbackTest.EnvTexel";
+        const BufferHandle readback = m_Device->CreateBuffer(desc);
+        const TextureHandle cube = Ibl().GetEnvCaptureTex();
+        auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(cube, ResourceState::ShaderResource, ResourceState::CopySource,
+                                                          0, 1, face, 1));
+        cl->CopyTextureSubresourceToBuffer(cube, 0, face, readback, 1, 1, x, y, 0,
+                                           IrradianceReadbackFeature::kRowPitchBytes);
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(cube, ResourceState::CopySource, ResourceState::ShaderResource,
+                                                          0, 1, face, 1));
+        cl->End();
+        m_Device->ExecuteCommandLists({cl.get()});
+        m_Device->WaitForIdle();
+        uint16_t texel[4] = {};
+        if (const void* mapped = m_Device->MapBuffer(readback))
+        {
+            std::memcpy(texel, mapped, sizeof(texel));
+            m_Device->UnmapBuffer(readback);
+        }
+        m_Device->DestroyBuffer(readback);
+        return Vector3(Mathematics::HalfToFloat(texel[0]), Mathematics::HalfToFloat(texel[1]),
+                       Mathematics::HalfToFloat(texel[2]));
     }
 
     // Schedules and executes one frame of the sky's bake (the schedule ticks the frames since the
@@ -210,7 +247,7 @@ TEST_F(IrradianceReadbackTest, ACopyLandsInLuxAndMovesWithTheNextBake)
 
     CopyRestingCube(readback, 0, 7);
     ASSERT_TRUE(readback.TryGetUpIrradianceLux(lux, &digest));
-    const float seed[3] = {AsHalf(kSeedAmbient), AsHalf(kSeedAmbient), AsHalf(kSeedAmbient)};
+    const ColorLinear seed(AsHalf(kSeedAmbient), AsHalf(kSeedAmbient), AsHalf(kSeedAmbient));
     EXPECT_NEAR(lux, ExpectedLux(seed), 1e-3f) << "pi x the texel luminance x 203";
     EXPECT_EQ(digest, 7u) << "the reading carries the digest of the bake it was copied from";
 
@@ -221,17 +258,107 @@ TEST_F(IrradianceReadbackTest, ACopyLandsInLuxAndMovesWithTheNextBake)
     EXPECT_EQ(held, lux);
     EXPECT_EQ(heldDigest, 7u);
 
-    // The face around the centre holds another value, so only the centre texels give this reading.
-    const float face[4] = {2.0f, 1.0f, 0.5f, 1.0f};
-    const uint16_t centreHalves[4] = {0x3C00u, 0x3800u, 0x3400u, 0x3C00u}; // 1, 0.5, 0.25, 1
-    const float centre[3] = {1.0f, 0.5f, 0.25f};
-    FillUpFace(face, centreHalves);
+    // The face around the center holds another value, so only the center texels give this reading.
+    const ColorLinear face(2.0f, 1.0f, 0.5f, 1.0f);
+    const uint16_t centerHalves[4] = {0x3C00u, 0x3800u, 0x3400u, 0x3C00u}; // 1, 0.5, 0.25, 1
+    const ColorLinear center(1.0f, 0.5f, 0.25f);
+    constexpr uint32_t kUpFace = 2; // +Y
+    const uint32_t centerOrigin = (ImageBasedLightingFeature::kIrradianceSize - IrradianceReadbackFeature::kTexelSpan) / 2u;
+    FillCube(face, kUpFace, centerOrigin, centerOrigin, centerHalves);
     CopyRestingCube(readback, 1, 8);
     ASSERT_TRUE(readback.TryGetUpIrradianceLux(lux, &digest));
-    EXPECT_NEAR(lux, ExpectedLux(centre), 1e-2f)
-        << "the reading is the face's centre, read by its luminance (the rest of the face reads "
+    EXPECT_NEAR(lux, ExpectedLux(center), 1e-2f)
+        << "the reading is the face's center, read by its luminance (the rest of the face reads "
         << ExpectedLux(face) << " lx)";
     EXPECT_EQ(digest, 8u);
+}
+
+// The readback copies from the cube, so the cube must declare TransferSrc. WebGPU rejects a copy from a
+// texture without it; Vulkan adds the bit itself unless GE_STRICT_TEXTURE_USAGE is set, so the audit shows it.
+TEST_F(IrradianceReadbackTest, TheCubeDeclaresTheCopySourceItsReadbackNeeds)
+{
+    if (!TextureUsagePolicy::IsAuditEnabled())
+        GTEST_SKIP() << "The texture usage audit is off in this build; GE_TEXTURE_USAGE_AUDIT=1 turns it on";
+    IrradianceReadbackFeature readback;
+    const TextureUsageSnapshot beforeCopy = TextureUsagePolicy::Snapshot();
+    CopyRestingCube(readback, 0, 7);
+    const TextureUsageSnapshot afterCopy = TextureUsagePolicy::Snapshot();
+    EXPECT_GT(afterCopy.ObservedUses, beforeCopy.ObservedUses) << "the readback copy must reach the usage audit";
+    EXPECT_EQ(afterCopy.UnresolvedUses, beforeCopy.UnresolvedUses) << "the audit must resolve the copied cube";
+    EXPECT_EQ(std::count(afterCopy.ViolationKeys.begin(), afterCopy.ViolationKeys.end(), "IBL_Irradiance#TransferSrc"), 0)
+        << "the irradiance cube must declare the transfer-source use its readback needs";
+}
+
+// The cube is on world axes, so the reading is at the bake eye's up, on whichever face holds it. For an up
+// on each face, the cube holds the reading's block where a cube map lookup reads that up (the Vulkan face
+// selection, worked by hand for a 64-texel face) and another value everywhere else.
+TEST_F(IrradianceReadbackTest, TheReadingIsAtTheUpOnTheFaceThatHoldsIt)
+{
+    ASSERT_EQ(ImageBasedLightingFeature::kIrradianceSize, 64u) << "the texels below are worked for 64";
+    struct Case
+    {
+        Vector3 Up;
+        uint32_t Face;
+        uint32_t OriginX;
+        uint32_t OriginY;
+        const char* Name;
+    };
+    const Case cases[] = {
+        {Vector3(1.0f, 0.25f, 0.5f), 0u, 15u, 23u, "+X: s = (1 - z / x) / 2, t = (1 - y / x) / 2"},
+        {Vector3(-1.0f, 0.25f, 0.5f), 1u, 47u, 23u, "-X: s = (1 + z / |x|) / 2, t = (1 - y / |x|) / 2"},
+        {Vector3(0.5f, 1.0f, 0.25f), 2u, 47u, 39u, "+Y: s = (1 + x / y) / 2, t = (1 + z / y) / 2"},
+        {Vector3(0.5f, -1.0f, 0.25f), 3u, 47u, 23u, "-Y: s = (1 + x / |y|) / 2, t = (1 - z / |y|) / 2"},
+        {Vector3(0.5f, 0.25f, 1.0f), 4u, 47u, 23u, "+Z: s = (1 + x / z) / 2, t = (1 - y / z) / 2"},
+        {Vector3(0.5f, 0.25f, -1.0f), 5u, 15u, 23u, "-Z: s = (1 - x / |z|) / 2, t = (1 - y / |z|) / 2"},
+        // t = 0.9995 puts the up in the last texel row: the block stays inside the face, one row higher.
+        {Vector3(1.0f, -0.999f, 0.0f), 0u, 31u, 62u, "+X at the bottom edge"},
+    };
+    const ColorLinear background(2.0f, 1.0f, 0.5f, 1.0f);
+    const uint16_t blockHalves[4] = {0x3C00u, 0x3800u, 0x3400u, 0x3C00u}; // 1, 0.5, 0.25, 1
+    const ColorLinear block(1.0f, 0.5f, 0.25f);
+    IrradianceReadbackFeature readback;
+    uint64_t frameIndex = 0;
+    for (const Case& c : cases)
+    {
+        FillCube(background, c.Face, c.OriginX, c.OriginY, blockHalves);
+        CopyRestingCube(readback, frameIndex, frameIndex + 1, c.Up.NormalizeOr(Vector3(0.0f, 1.0f, 0.0f)));
+        ++frameIndex;
+        float lux = -1.0f;
+        ASSERT_TRUE(readback.TryGetUpIrradianceLux(lux)) << c.Name;
+        EXPECT_NEAR(lux, ExpectedLux(block), 1e-2f)
+            << c.Name << ": the reading is not the block at the up (elsewhere the cube reads " << ExpectedLux(background)
+            << " lx)";
+    }
+}
+
+// A gradient sky is fixed to the world: on a spherical planet, with the bake eye 45 degrees from the pole,
+// the cubes still hold it by the world direction, as the dome draws it. The world zenith reads the top color.
+TEST_F(IrradianceReadbackTest, TheCaptureBakesAGradientSkyByTheWorldDirectionOnASphere)
+{
+    auto& sky = m_Services->EnsureFeature<SkyRenderFeature>();
+    ASSERT_TRUE(sky.Initialize(m_Device.get()));
+    SkySettings settings{};
+    settings.skyMode = static_cast<uint32_t>(Components::SkyMode::Gradient);
+    settings.planet.Spherical = true;
+    settings.gradientSkyTopColor = ColorLinear(1.0f, 0.0f, 0.0f);
+    settings.gradientSkyHorizonColor = ColorLinear(0.0f, 1.0f, 0.0f);
+    settings.gradientSkyBottomColor = ColorLinear(0.0f, 0.0f, 1.0f);
+    sky.SetSettings(settings, SkySunState{});
+    const Vector3 eyeUp(0.70710678f, 0.70710678f, 0.0f);
+    sky.GetRenderer().SkyViewLutState(SkyViewLut::Camera).MarkComputed(1u, eyeUp, 0.0f);
+    ASSERT_EQ(sky.GetRenderer().LightingBakeEyeUp().x, eyeUp.x) << "the bake eye is not tilted; the check is void";
+
+    SkyEnvironmentSource source(*m_Services);
+    ASSERT_TRUE(RunSkyBakeFrame(source, 0)) << "the first frame with a sky must bake; the check is void";
+    constexpr uint32_t kUpFace = 2; // +Y
+    const uint32_t center = Ibl().GetEnvCaptureSize() / 2u;
+    const Vector3 zenith = ReadEnvCaptureTexel(kUpFace, center, center);
+    ASSERT_GT(zenith.x, 0.0f) << "the capture wrote no top color at the world zenith";
+    EXPECT_LT(zenith.y, 0.01f * zenith.x) << "the world zenith reads the horizon color: the gradient is baked turned";
+    EXPECT_LT(zenith.z, 0.01f * zenith.x) << "the world zenith reads the bottom color";
+    const Vector3& bakedUp = Ibl().GetSkyBakeEyeUp();
+    EXPECT_TRUE(bakedUp.x == 0.0f && bakedUp.y == 1.0f && bakedUp.z == 0.0f)
+        << "a world-fixed sky's cubes carry the held LUT eye's up; the fog, the meter and the darkening read a stale axis";
 }
 
 TEST_F(IrradianceReadbackTest, TheSkyDeclaresTheCopyOnlyWithItsBake)
@@ -467,8 +594,8 @@ TEST_F(IrradianceReadbackTest, AReflectionProbeHandsEachBoxVectorToItsOwnLocalRe
 
     const Engine::Renderer::EnvironmentLocalReflectionData local = probe.LocalReflectionData();
     ASSERT_TRUE(local.BoxProjection);
-    ExpectSameVector(local.ProbePositionWS, Vector3(1.0f, 2.0f, 3.0f), "ProbePositionWS");
-    ExpectSameVector(local.BoxCenterWS, Vector3(4.0f, 5.0f, 6.0f), "BoxCenterWS");
+    EXPECT_EQ(local.ProbePosition, desc.Position);
+    EXPECT_EQ(local.BoxCenter, desc.BoxCenter);
     ExpectSameVector(local.BoxHalfExtentsWS, desc.BoxHalfExtents, "BoxHalfExtentsWS");
     ExpectSameVector(local.BoxAxisXWS, desc.BoxAxisX, "BoxAxisXWS");
     ExpectSameVector(local.BoxAxisYWS, desc.BoxAxisY, "BoxAxisYWS");

@@ -29,19 +29,19 @@ GameEngine.Scripting.BuiltInComponentAttribute — binds a mirror to a native co
 GameEngine.Scripting.WithoutAttribute    — excludes component types from a query
 ```
 
-All user-facing types live in `Managed/Scripting.ABI/` (the public API surface). Internal runtime plumbing lives in `Managed/ECS.ABI/` and `Managed/Scripting.Runtime/`.
+Most user-facing types live in `Managed/Scripting.ABI/` (the public API surface). `Managed/ECS.ABI/` holds `Entity` and the ECS plumbing, and `Managed/Scripting.Runtime/` holds the runtime plumbing.
 
 ### Assembly layout
 
 ```text title="The managed assemblies"
 Managed/Scripting.ABI/         — Public types: IEntitySystem, GameSystem, IComponent, WithoutAttribute
                                  (user-facing API, referenced by user scripts)
-Managed/ECS.ABI/               — Internal ECS plumbing: ChunkQuery, P/Invoke wrappers
-                                 (not user-facing, referenced by Scripting.Runtime)
+Managed/ECS.ABI/               — Entity, and the ECS plumbing: ChunkQuery, P/Invoke wrappers
+                                 (referenced by user scripts and by Scripting.Runtime)
 Managed/Scripting.Runtime/     — GameSystemRunner, system discovery, tick dispatch,
                                  [UnmanagedCallersOnly] exports for native bridge
                                  (ships in BOTH editor and standalone builds)
-Managed/Editor.Managed/        — PlayModeDriver hard-wires calls to Scripting.Runtime
+Managed/Editor.Managed/        — PlayModeDriver starts and stops the runner in Play
                                  (editor-only, NOT shipped in builds)
 Managed/SourceGenerators/      — Roslyn IIncrementalGenerator for IEntitySystem
                                  (compile-time only, .NET Standard 2.0)
@@ -101,8 +101,8 @@ public partial struct MovementSystem : IEntitySystem
 |---|---|
 | `ref T` | Read-write access to component T (required) |
 | `in T` | Read-only access to component T (required) |
-| `float deltaTime` | Injected frame delta time |
-| `uint entityId` | Injected entity ID for current entity |
+| `float deltaTime` | Injected gameplay frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused |
+| `Entity` (any name) | Injected: the current entity |
 
 All component types must be `unmanaged` structs implementing `IComponent`.
 
@@ -170,6 +170,11 @@ public abstract class GameSystem
 
     public virtual void OnCreate() { }
     public virtual void OnEnable() { }
+    /// <summary>
+    /// Called once every frame while enabled, after the engine's systems of the frame. deltaTime is the gameplay
+    /// frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused, in the
+    /// editor's Play as in a built game.
+    /// </summary>
     public virtual void OnUpdate(float deltaTime) { }
     public virtual void OnDisable() { }
     public virtual void OnDestroy() { }
@@ -181,9 +186,11 @@ public abstract class GameSystem
 A `GameSystem` creates entities in two ways:
 
 - `Commands` holds the same `EntityCommands` that an entity system gets in `Execute`. `Commands.Spawn` creates a [prefab](prefabs.mdx) instance at once and returns its root. `Commands.CreateEntity` returns a new entity at once. `AddComponent`, `SetComponent`, `RemoveComponent` and `DestroyEntity` run after all systems complete, so a system does not change the chunks that another system iterates.
-- `World.CreateEmptyEntity` and `World.CreatePrimitive` create a named entity with its components at once.
+- `World.CreateEmptyEntity` and `World.CreatePrimitive` create a named entity with its components at once and return it. Every call of `World` that acts on an entity takes the `Entity` ([the Entity type](entity.mdx) says what a script can do with one).
 
 Use `Commands` to spawn a prefab or to change entities during `OnUpdate`. Use `World` for a single named entity or primitive.
+
+A world holds at most 4,294,967,295 entities (see [the entity limit](ecs-immediate-deferred-reserve.mdx#the-entity-limit)), and memory usually ends first. Past it, `Commands.CreateEntity`, `World.CreateEmptyEntity` and `World.CreatePrimitive` throw `InvalidOperationException`, `Commands.Spawn` returns `Entity.None`, and the log holds one error that names the limit. The same exception and `Entity.None` come when the process has no memory for more entities, and the log error then names memory.
 
 ### Examples
 
@@ -214,7 +221,7 @@ public class WaveSpawner : GameSystem
             waveCount++;
             for (int i = 0; i < waveCount * 3; i++)
             {
-                uint entity = World.CreatePrimitive(PrimitiveType.Sphere, $"Enemy_{i}");
+                Entity entity = World.CreatePrimitive(PrimitiveType.Sphere, $"Enemy_{i}");
                 // Set components...
             }
         }
@@ -269,9 +276,14 @@ public struct Health : IComponent
 
 ### Execution flow
 
-The editor's `PlayModeDriver` and the standalone `ManagedSystemBridge` dispatch to
-`GameSystemRunner` in `Managed/Scripting.Runtime/`. The runner owns initialization,
-ordered execution, and shutdown of both system kinds.
+The native `ManagedSystemBridge` dispatches to `GameSystemRunner` in
+`Managed/Scripting.Runtime/`, in the Player and in the editor's Play. The bridge is an
+ECS system that runs after the engine's systems of the frame, on the main thread, with
+the gameplay delta. The renderer reads transforms and cameras earlier in the same pass,
+so a change that a C# system makes to them shows in the next frame. The runner owns initialization, ordered execution, and shutdown of
+both system kinds. In the Player, the bridge starts and stops the runner. In the editor,
+`PlayModeDriver` starts the runner when Play starts and stops it when Play stops. The
+editor's Pause turns the bridge off.
 
 ### Unified ordering
 
@@ -283,8 +295,8 @@ also participate in sorting. See `GameSystemRunner.cs` for cycle handling.
 
 `GameSystemRunner.Tick()` enables deferred structural changes before executing
 systems. Its `finally` block flushes deferred commands and clears the deferral
-flag, so a system exception does not leave deferral enabled. The standalone bridge
-also fences its managed dispatch.
+flag, so a system exception does not leave deferral enabled. This is the only fence
+around the managed dispatch.
 
 Keep component spans within the generated iteration. Entity creation, destruction,
 and component changes can invalidate native storage after commands are processed.
@@ -299,7 +311,7 @@ their own ABI cost.
 ### GameSystemRunner (internal)
 
 The implementation is in `Managed/Scripting.Runtime/GameSystemRunner.cs`.
-`GameSystemRunnerExports.cs` provides the standalone native entry points. Keep
+`GameSystemRunnerExports.cs` provides the native entry points of the bridge. Keep
 user logic in `GameSystem` callbacks or `IEntitySystem.Execute`. These runtime
 entry points are infrastructure.
 
@@ -420,7 +432,8 @@ structural changes. They must be destroyed when their owning system shuts down.
 ### C++ side
 
 Use the declarations in `Engine/Include/Scripting/ECSABI.h`. Component type IDs use
-`GE_ECS_ComponentTypeId` (`uint64_t`). Entity IDs remain 32-bit. The cached-query
+`GE_ECS_ComponentTypeId` (`uint64_t`). An entity is `GE_ECS_Entity` (`uint64_t`), the value of
+`ECS::EntityHandle::Bits()`, and 0 names no entity. The cached-query
 functions include `CachedQueryCreate`, `CachedQueryReset`, `CachedQueryGetArchetypeInfo`,
 `CachedQueryGetChunkData`, and `CachedQueryDestroy`, all with the `GE_ECSABI_` prefix.
 
@@ -431,9 +444,11 @@ to live engine objects. An arbitrary nonzero integer is not a valid query handle
 
 `Managed/ECS.ABI/Internal/ChunkQueryNative.cs` exposes the wrappers used by generated
 code. Required and excluded component lists use `ReadOnlySpan<ulong>`. Component
-arguments are `ulong`. The wrappers return typed spans over the current native
-chunk. User systems should normally use generated `Execute` parameters instead
-of managing these query handles directly.
+arguments are `ulong`. Entity arguments and results are `Entity`. The wrappers
+return typed spans over the current native chunk, and the entities of a chunk as a
+`ReadOnlySpan<Entity>` over the query's own copy, which the next call for entities on
+the same query replaces. User systems should normally use generated `Execute` parameters
+instead of managing these query handles directly.
 
 ## Source generator architecture
 
@@ -552,8 +567,7 @@ internal static class PlayModeDriver
 
     public static int Tick(float deltaSeconds)
     {
-        GameSystemRunner.Tick(deltaSeconds);
-        // ... invoke [PlayModeTick] hooks ...
+        // ... invoke [PlayModeTick] hooks; the bridge ticks the systems ...
     }
 
     public static int OnExit()
@@ -564,9 +578,10 @@ internal static class PlayModeDriver
 }
 ```
 
-For standalone builds, the engine calls `GameSystemRunnerExports.NativeInitialize/NativeTick/
-NativeShutdown` directly from the native `ManagedSystemBridge` C++ ISystem via the
-`[UnmanagedCallersOnly]` exports in `Scripting.Runtime`.
+`PlayModeDriver.Tick` runs before the frame's system pass. The native `ManagedSystemBridge`
+ECS system calls `GameSystemRunnerExports.NativeTick` in the pass, through the
+`[UnmanagedCallersOnly]` exports in `Scripting.Runtime`. In the Player, the bridge also calls
+`NativeInitialize` and `NativeShutdown`.
 
 ## Performance characteristics
 

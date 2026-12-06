@@ -1,18 +1,24 @@
 #include <gtest/gtest.h>
 
+#include "Components/Hierarchy.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/SystemScheduling.h"
+#include "ECS/Systems.h"
 #include "ECS/World.h"
+#include "ECSModules/Rendering/Systems/RegisterRenderingSystems.h"
 #include "Mathematics/Angle.h"
 #include "Physics/PhysicsWorld.h"
 #include "PhysicsECS/Components/CharacterController.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/PhysicsEntityEventCallbacks.h"
+#include "PhysicsECS/PhysicsScriptApi.h"
 #include "PhysicsECS/PhysicsWorldService.h"
 #include "PhysicsECS/Systems/CharacterControllerSystem.h"
 #include "PhysicsECS/Systems/CharacterControllerWritebackSystem.h"
 #include "PhysicsECS/Systems/PhysicsStepSystem.h"
 #include "PhysicsECS/Systems/PhysicsWorldHooks.h"
+#include "PhysicsECS/Systems/RegisterPhysicsSystems.h"
 
 #include <cmath>
 #include <limits>
@@ -44,7 +50,7 @@ struct ScopedPhysicsWorldService
         if (PhysicsWorldService::IsInitialized())
             PhysicsWorldService::Shutdown();
         PhysicsEntityEventCallbacks::ClearAll();
-        PhysicsWorldService::Initialize(settings);
+        PhysicsWorldService::Initialize(settings, nullptr);
         PhysicsEntityEventCallbacks::NotifyWorldStateChanged();
     }
 
@@ -114,6 +120,14 @@ static void StepWalking(PhysicsWorld& world, CharacterHandle character, float32 
     }
 }
 
+// One frame as the engine runs it: the deferred commands, the lifecycle swap, then the schedule.
+static void RunScheduledFrame(GameEngine::ECS::World& world, GameEngine::ECS::SystemManager& manager, float32 frameDelta)
+{
+    world.ProcessCommands();
+    world.SwapLifecycleEvents();
+    manager.Update(world, frameDelta);
+}
+
 static void StepSeconds(PhysicsWorld& world, float32 seconds)
 {
     constexpr float32 dt = 1.0f / 60.0f;
@@ -126,7 +140,7 @@ static void StepSeconds(PhysicsWorld& world, float32 seconds)
 
 TEST(CharacterController, KinematicLandsOnPlaneAndReportsGrounded)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(AddGroundPlane(world).IsValid());
 
     const CharacterHandle ch = world.CreateCharacter(StandingCapsule(Vector3(0.0f, 3.0f, 0.0f)));
@@ -142,7 +156,7 @@ TEST(CharacterController, KinematicLandsOnPlaneAndReportsGrounded)
 
 TEST(CharacterController, KinematicLandsOnHeightField)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
 
     const uint32 N = 8;
     std::vector<float> samples(N * N, 10.0f);
@@ -173,7 +187,7 @@ TEST(CharacterController, KinematicLandsOnHeightField)
 
 TEST(CharacterController, SteepSlopeIsNotGrounded)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
 
     const uint32 N = 8;
     std::vector<float> samples(N * N);
@@ -206,7 +220,7 @@ TEST(CharacterController, SteepSlopeIsNotGrounded)
 
 TEST(CharacterController, StepsUpOntoBox)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(AddGroundPlane(world).IsValid());
 
     BoxShapeDef box{};
@@ -246,7 +260,7 @@ TEST(CharacterController, StepsUpOntoBox)
 // Returns how far a grounded kinematic character moves in 5 s on a slope with no input.
 static double StandStillDrift(float32 slopeDegrees)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     EXPECT_TRUE(AddSlopePlane(world, slopeDegrees).IsValid());
     const CharacterHandle ch = world.CreateCharacter(StandingCapsule(Vector3(0.0f, 0.1f, 0.0f)));
     EXPECT_TRUE(ch.IsValid());
@@ -276,7 +290,7 @@ TEST(CharacterController, KinematicStandsStillOnTheSteepestWalkableSlope)
 
 TEST(CharacterController, KinematicJumpsFromAGentleSlope)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(AddSlopePlane(world, 3.0f).IsValid());
     const CharacterHandle ch = world.CreateCharacter(StandingCapsule(Vector3(0.0f, 0.1f, 0.0f)));
     ASSERT_TRUE(ch.IsValid());
@@ -293,7 +307,7 @@ TEST(CharacterController, KinematicJumpsFromAGentleSlope)
 
 TEST(CharacterController, KinematicInTheAirFallsWithGravity)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(AddSlopePlane(world, 3.0f).IsValid());
     const CharacterHandle ch = world.CreateCharacter(StandingCapsule(Vector3(0.0f, 10.0f, 0.0f)));
     ASSERT_TRUE(ch.IsValid());
@@ -307,7 +321,7 @@ TEST(CharacterController, KinematicInTheAirFallsWithGravity)
 
 TEST(CharacterController, KinematicWalksUpAGentleSlope)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(AddSlopePlane(world, 3.0f).IsValid());
     const CharacterHandle ch = world.CreateCharacter(StandingCapsule(Vector3(0.0f, 0.1f, 0.0f)));
     ASSERT_TRUE(ch.IsValid());
@@ -326,7 +340,7 @@ TEST(CharacterController, KinematicWalksUpAGentleSlope)
 
 TEST(CharacterController, KinematicWalksDownASlopeWithoutStepHeight)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(AddSlopePlane(world, 20.0f).IsValid());
     CharacterSettings desc = StandingCapsule(Vector3(0.0f, 0.1f, 0.0f));
     desc.maxStepHeight = 0.0f;
@@ -347,7 +361,7 @@ TEST(CharacterController, KinematicWalksDownASlopeWithoutStepHeight)
 
 TEST(CharacterController, ModeSwitchRecreates)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(AddGroundPlane(world).IsValid());
 
     CharacterHandle ch = world.CreateCharacter(StandingCapsule(Vector3(0.0f, 2.0f, 0.0f), CharacterMotor::Kinematic));
@@ -368,7 +382,7 @@ TEST(CharacterController, ModeSwitchRecreates)
 
 TEST(CharacterController, InvalidCapsuleRejected)
 {
-    PhysicsWorld world(SmallDeterministicSettings());
+    PhysicsWorld world(SmallDeterministicSettings(), nullptr);
     ASSERT_TRUE(world.CreateCharacter(StandingCapsule(Vector3(0.0f, 1.0f, 0.0f))).IsValid())
         << "a legal capsule must create, or this test cannot distinguish reject from a stub";
 
@@ -551,6 +565,67 @@ TEST(CharacterController, WritebackSkipsARestingCharacterAndSnapsAnEditedTransfo
     EXPECT_EQ(PhysicsWorldService::GetLastCharactersComposed(), 0u);
 }
 
+// An item that a walking character holds is a child with an offset in the character's space. After a frame of
+// the physics schedule with the transform hierarchy, the item is at the character's world pose of that frame
+// times its offset: extraction reads both poses after the writeback.
+TEST(CharacterController, AHeldItemIsAtTheCharactersPoseOfTheSameFrame)
+{
+    using GameEngine::Components::CharacterController;
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = GameEngine::PhysicsECS::PhysicsWorldService::Get();
+    ASSERT_TRUE(AddGroundPlane(pw).IsValid());
+
+    GameEngine::ECS::World world;
+    GameEngine::PhysicsECS::RegisterPhysicsWorldHooks(world);
+    const Transform pose = Transform::FromTRS(WorldPosition{0.0, 0.05, 0.0}, GameEngine::Mathematics::Quaternion::Identity(),
+                                              GameEngine::Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    WorldTransform wt{};
+    wt.Position = pose.Position;
+    wt.Basis = pose.Basis;
+    // 5 m/s along +X moves the character 1/12 m in each frame of 1/60 s.
+    constexpr float32 kSpeed = 5.0f;
+    CharacterController cc{};
+    cc.desiredVelocityX = kSpeed;
+    auto character = world.CreateEntity();
+    world.AddComponentImmediate<Transform>(character, pose);
+    world.AddComponentImmediate<WorldTransform>(character, wt);
+    world.AddComponentImmediate<CharacterController>(character, cc);
+    const Transform offset = Transform::FromTRS(WorldPosition{0.3, 1.2, 0.4}, GameEngine::Mathematics::Quaternion::Identity(),
+                                                GameEngine::Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    auto item = world.CreateEntity();
+    world.AddComponentImmediate<Transform>(item, offset);
+    world.AddComponentImmediate<WorldTransform>(item, WorldTransform{});
+    world.AddComponentImmediate(item, GameEngine::Components::Parent{character});
+
+    GameEngine::ECS::SystemScheduleBuilder builder;
+    GameEngine::Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+    GameEngine::PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    GameEngine::ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager);
+    constexpr float32 kFrame = 1.0f / 60.0f;
+    for (int frame = 0; frame < 30; ++frame)
+        RunScheduledFrame(world, manager, kFrame);
+    ASSERT_TRUE(world.GetComponent<CharacterController>(character)->grounded) << "the character is not on the ground";
+
+    const WorldPosition before = world.GetComponent<WorldTransform>(character)->Position;
+    RunScheduledFrame(world, manager, kFrame);
+    const WorldTransform* characterWorld = world.GetComponent<WorldTransform>(character);
+    ASSERT_NEAR(characterWorld->Position.X - before.X, kSpeed * kFrame, 1.0e-2)
+        << "the character did not walk in the frame";
+
+    WorldTransform expected;
+    GameEngine::Components::ComposeWorldPose(*characterWorld, offset, expected);
+    const WorldPosition held = world.GetComponent<WorldTransform>(item)->Position;
+    constexpr double kMicrometer = 1.0e-6;
+    EXPECT_NEAR(held.X, expected.Position.X, kMicrometer)
+        << "the item is " << expected.Position.X - held.X << " m behind the character along X";
+    EXPECT_NEAR(held.Y, expected.Position.Y, kMicrometer);
+    EXPECT_NEAR(held.Z, expected.Position.Z, kMicrometer);
+}
+
 // A character controller switched off — its own tag or its entity — destroys its backend character
 // on the next frame (GetDisabled<CharacterController>); switched back on, it is created again like a
 // new one.
@@ -594,6 +669,82 @@ TEST(CharacterController, SwitchedOffControllerDestroysItsCharacterAndIsRecreate
     world.SwapLifecycleEvents();
     system.Update(world, dt);
     EXPECT_FALSE(pw.IsCharacterValid(recreated)) << "an inactive entity's character must leave the simulation";
+}
+
+// The character's body carries its entity's handle as user data, so a script ray cast names the entity.
+TEST(CharacterController, ARayCastThatHitsACharacterNamesItsEntity)
+{
+    using GameEngine::Components::CharacterController;
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = GameEngine::PhysicsECS::PhysicsWorldService::Get();
+    ASSERT_TRUE(AddGroundPlane(pw).IsValid());
+
+    GameEngine::ECS::World world;
+    GameEngine::PhysicsECS::RegisterPhysicsWorldHooks(world);
+    world.DestroyEntityImmediate(world.CreateEntity());
+    const Transform pose = Transform::FromTRS(GameEngine::Mathematics::WorldPosition{2.0, 1.0, 0.0},
+                                              GameEngine::Mathematics::Quaternion::Identity(),
+                                              GameEngine::Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    WorldTransform wt{};
+    wt.Position = pose.Position;
+    wt.Basis = pose.Basis;
+    CharacterController controller{};
+    controller.motor = CharacterMotor::Dynamic;
+    auto e = world.CreateEntity();
+    world.AddComponentImmediate<Transform>(e, pose);
+    world.AddComponentImmediate<WorldTransform>(e, wt);
+    world.AddComponentImmediate<CharacterController>(e, controller);
+
+    GameEngine::PhysicsECS::CharacterControllerSystem system;
+    world.SwapLifecycleEvents();
+    system.Update(world, 1.0f / 60.0f);
+    ASSERT_TRUE(world.GetComponent<CharacterController>(e)->initialized);
+
+    GameEngine::PhysicsECS::Script::RayHit hit;
+    ASSERT_TRUE(GameEngine::PhysicsECS::Script::RayCast(pw, GameEngine::Mathematics::WorldPosition{2.0, 10.0, 0.0},
+                                                        GameEngine::Mathematics::Vector3(0.0f, -1.0f, 0.0f), hit));
+    EXPECT_EQ(hit.entity, e);
+    EXPECT_GT(hit.point.Y, 0.5) << "the ray stopped at the ground, not at the character";
+}
+
+// A script ray cast refuses a direction too short to normalize, a NaN origin and an infinite reach: false
+// with the hit at its defaults, and RayCastAll gives 0. The same ray with valid inputs hits the ground.
+TEST(CharacterController, AScriptRayCastRefusesATinyDirectionANanOriginAndAnInfiniteReach)
+{
+    namespace Script = GameEngine::PhysicsECS::Script;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = GameEngine::PhysicsECS::PhysicsWorldService::Get();
+    ASSERT_TRUE(AddGroundPlane(pw).IsValid());
+    const WorldPosition above{2.0, 10.0, 0.0};
+    const Vector3 down(0.0f, -1.0f, 0.0f);
+    Script::RayHit hit;
+    ASSERT_TRUE(Script::RayCast(pw, above, down, hit)) << "the valid ray";
+
+    struct Refused
+    {
+        WorldPosition Origin;
+        Vector3 Direction;
+        float MaxDistance;
+        const char* What;
+    };
+    const Refused cases[] = {
+        {above, Vector3(0.0f, -1.0e-20f, 0.0f), 1000.0f, "a direction of length 1e-20"},
+        {WorldPosition{2.0, std::numeric_limits<double>::quiet_NaN(), 0.0}, down, 1000.0f, "a NaN origin"},
+        {above, down, std::numeric_limits<float>::infinity(), "an infinite reach"},
+    };
+    for (const Refused& refused : cases)
+    {
+        Script::RayHit refusedHit = hit;
+        refusedHit.entity = GameEngine::ECS::EntityHandle::FromBits(0x0000000700000003ull);
+        EXPECT_FALSE(Script::RayCast(pw, refused.Origin, refused.Direction, refusedHit, refused.MaxDistance)) << refused.What;
+        EXPECT_EQ(refusedHit.entity, GameEngine::ECS::EntityHandle{}) << refused.What;
+        EXPECT_EQ(refusedHit.distance, 0.0f) << refused.What;
+        Script::RayHit hits[2];
+        EXPECT_EQ(Script::RayCastAll(pw, refused.Origin, refused.Direction, hits, refused.MaxDistance), 0) << refused.What;
+    }
 }
 
 TEST(CharacterController, AnimationDisplacementOverridesWishVelocity)

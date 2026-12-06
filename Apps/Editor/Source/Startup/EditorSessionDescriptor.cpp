@@ -1,5 +1,7 @@
 #include "Startup/EditorSessionDescriptor.h"
 
+#include "NativeScripting/EngineBuildIdentity.h"
+
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -93,9 +95,7 @@ EditorSessionDescriptor DeriveEditorSessionDescriptor(const fs::path& exeDir,
     if (sessionLabel.has_value() && !sessionLabel->empty())
         out.SessionLabel = std::move(sessionLabel);
 
-#ifdef GE_BUILD_CONFIG
-    out.BuildConfig = std::string(GE_BUILD_CONFIG);
-#endif
+    out.BuildConfig = std::string(NativeScripting::EngineBuildConfiguration());
 
     // Walking up out of the staged output is legal here because this reports provenance
     // rather than resolving a runtime asset: nothing is loaded from what is found, and

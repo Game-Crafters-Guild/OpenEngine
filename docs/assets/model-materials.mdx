@@ -1,0 +1,47 @@
+---
+title: Model materials
+description: Which material each part of a placed model draws, and how a part keeps a material of its own.
+---
+
+A model file has one material slot for each material it holds. Each submesh of the model draws one slot. A placed part draws the material of its slot, unless the part has a material of its own.
+
+## The material a part draws
+
+The engine selects the material of a part in this order:
+
+1. The part's own material: the `material` field of its Mesh Renderer, when it is set.
+2. Else the material asset that the model's import setting `assets.model.materialSlots` assigns to the part's slot.
+3. Else the material that the engine makes from the slot's material in the model file.
+
+A part with no material of its own follows its model and saves no material line.
+
+A submesh whose material is not in the model file draws nothing until it gets a material. Set a material on the part.
+
+## What an editor drop gives a part
+
+When you drop a model into a scene in the editor, the editor writes a `.material` file for each slot into a `Materials` folder beside the model. Each placed part gets the file of its slot as its own material, so you can edit the file and every part that uses it shows the change.
+
+## Give a part a material of its own
+
+Set the part's `material` field in the Inspector, or drop a material on the part. Clear the field to make the part follow its model again.
+
+A scene or a prefab saves a part's own material as one line. A part that follows its model saves no material line:
+
+```ini title="Scenes/Forest.scene"
+[entity id="oak_trunk"]
+MeshRenderer.meshAsset = [path="Models/Oak.glb" guid="..."]
+MeshRenderer.meshId = 0
+
+[entity id="oak_crown"]
+MeshRenderer.meshAsset = [path="Models/Oak.glb" guid="..."]
+MeshRenderer.meshId = 1
+MeshRenderer.material = [path="Materials/AutumnLeaves.material" guid="..."]
+```
+
+In this scene, `oak_trunk` follows the model and `oak_crown` draws its own material.
+
+A cleared material does not hide a part. To hide a part, disable its Mesh Renderer.
+
+## What a script reads
+
+A script reads the part's own material in `MeshRenderer.MaterialAssetGuid`. For a part that follows its model, the value is null, also for a model that a script spawns at run time.

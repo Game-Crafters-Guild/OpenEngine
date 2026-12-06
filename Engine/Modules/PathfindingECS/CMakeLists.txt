@@ -15,6 +15,9 @@ add_library(PathfindingECS OBJECT
     Source/Systems/NavigationSurfaceSystem.cpp
     Source/Systems/NavigationPathfindingSystem.cpp
     Source/Systems/NavigationMovementSystem.cpp
+    Source/Systems/Navigation/NavigationMakeWay.cpp
+    Source/Systems/Navigation/NavigationPoseBlendSystem.cpp
+    Source/Systems/Navigation/NavigationStepPosition.cpp
     Source/Systems/NavigationDebugSystem.cpp
     Source/Systems/RegisterPathfindingSystems.cpp
     Source/Systems/NavigationWorldHooks.cpp
@@ -57,6 +60,8 @@ target_link_libraries(PathfindingECS
         # The surface bake reads the terrain's height (SurfaceHeightQuery).
         TerrainECS
         JobSystem
+        # A tile's copy of the static geometry remaps in the job thread's scratch (Memory/ScratchScope.h).
+        Memory
 )
 
 # Tests
@@ -64,6 +69,7 @@ if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     add_executable(PathfindingECSTests
         Tests/NavigationAgentTests.cpp
+        Tests/NavigationAgentStepTests.cpp
         Tests/NavigationServiceTests.cpp
         Tests/NavSystemIntegrationTests.cpp
         Tests/NavigationComprehensiveTests.cpp
@@ -77,10 +83,12 @@ if(BUILD_TESTING)
         Tests/NavigationSurfaceGatingTests.cpp
         Tests/NavigationSurfaceOwnershipTests.cpp
         Tests/NavigationSurfaceTests.cpp
+        Tests/NavigationTileGeometryTests.cpp
         Tests/NavigationSurfacePagedTerrainTests.cpp
         Tests/NavigationSurfaceBakedDataTests.cpp
         Tests/NavigationSurfaceDirtyTileTests.cpp
         Tests/NavigationGridJobTests.cpp
+        Tests/NavigationTerrainLatticeTests.cpp
         ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
     )
     # Test files each declare anonymous-namespace constants (kDeltaTime,

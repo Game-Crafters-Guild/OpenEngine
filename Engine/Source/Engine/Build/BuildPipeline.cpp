@@ -1,4 +1,5 @@
 #include "Engine/Build/BuildPipeline.h"
+#include "ShippedMeshLayoutPairs.h"
 #include "ShippedScriptSources.h"
 #include "Engine/Build/AppIconGenerator.h"
 #include "Engine/Build/BuildHost.h"
@@ -22,7 +23,7 @@
 #include "Engine/Build/StagedAssetCook.h"
 #include "Scripting/ScriptTargetFramework.h"
 #include "Engine/Build/CancellableShellProcess.h"
-#include "Engine/GameUI/UIScaleProjectSettings.h"
+#include "Platform/Process.h"
 #include "Rendering/ShaderCache/MetalLibraryArchive.h"
 #include "Rendering/ShaderCache/MetalLibraryBake.h"
 #include "Rendering/ShaderCache/ShaderStageRecord.h"
@@ -32,23 +33,38 @@
 #include "Scripting/ScriptManager.h"
 #include "Scripting/ScriptPackageRestore.h"
 #include "NativeScripting/BuildCacheRecord.h" // ComputeEngineAbiDigest
+#include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h" // MsvcToolchain env for dotnet publish
 #include "NativeScripting/SdkManifest.h"
 #include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/FbxLoaderOptions.h"
+#include "Assets/Parsers/ParserExtractionHelpers.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include "Assets/LodAssetSettings.h"
 #include "Assets/RuntimeAssetMetadata.h"
 #include "Assets/MeshLODCache.h"
 #include "Assets/ShaderProgramAsset.h"
 #include "Assets/MeshLODGenerator.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/MaterialAsset.h"
+#include "Assets/MeshLODGeometry.h"
+#include "Assets/Parsers/SceneAssetParser.h"
+#include "Components/Rendering/MeshRenderer.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/ModelMaterialBridge.h"
+#include "Engine/Rendering/ModelRenderSetup.h"
+#include "Rendering/Materials/MaterialBuildContext.h"
 #include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
 #include "Logger/Logger.h"
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "AssetDatabase/AssetRecord.h"
 #include "AssetCore/PathNormalization.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <nlohmann/json.hpp>
@@ -70,10 +86,10 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
-#include <unordered_map>
-#include <map>
+#include <memory>
 #include <sstream>
 #include <thread>
 #include <unordered_set>
@@ -179,6 +195,16 @@ static EngineAbiDigestSet ComputeEngineAbiDigestSet(const BuildSettings& s,
     return digests;
 }
 
+// True when the running configuration's cache holds a native build record for the project,
+// as StageNativeUserScriptsForPackage reads it.
+static bool HasNativeUserScriptRecord(const fs::path& projectRoot)
+{
+    fs::path buildDir;
+    return NativeScripting::FindNativeModuleBuildRecord(projectRoot, NativeScripting::EngineBuildConfiguration(),
+                                                        buildDir)
+        .has_value();
+}
+
 // True when `dir` holds the engine runtime the packaged game loads beside its executable: every
 // library of EngineRuntimeLibrarySet under this platform's shared-library name.
 static bool HoldsEngineRuntime(const fs::path& dir)
@@ -205,14 +231,12 @@ static bool HoldsEngineRuntime(const fs::path& dir)
 // "Engine and GameEngine.Native": the engine runtime libraries, for a refusal that names them.
 static std::string EngineRuntimeLibraryNames()
 {
-    std::string names;
-    for (const RuntimeDependency& library : EngineRuntimeLibrarySet())
-    {
-        if (!names.empty())
-            names += " and ";
-        names += library.Candidates;
-    }
-    return names;
+    const std::span<const RuntimeDependency> libraries = EngineRuntimeLibrarySet();
+    std::vector<std::string_view> names;
+    names.reserve(libraries.size());
+    for (const RuntimeDependency& library : libraries)
+        names.push_back(library.Candidates);
+    return Join(names, ", ", " and ");
 }
 
 BuildPipeline::PackagedEngineRuntime BuildPipeline::ResolvePackagedEngineRuntime(const BuildSettings& settings,
@@ -245,7 +269,7 @@ BuildPipeline::PackagedEngineRuntime BuildPipeline::ResolvePackagedEngineRuntime
     const fs::path dir =
         linkConfig == engineConfig ? settings.runtimeDepsPath : settings.editorSDKPath / "lib" / linked;
     if (!HoldsEngineRuntime(dir))
-        return {{}, requested + " links the SDK's '" + linked + "' engine, but " + dir.generic_string() +
+        return {{}, requested + " links the SDK's '" + linked + "' engine, but " + PathToUtf8(dir) +
                         " holds no engine runtime (" + EngineRuntimeLibraryNames() + "). Build the engine in '" + linked +
                         "' and rebuild this editor so its SDK stages that runtime."};
     return {dir, {}};
@@ -265,22 +289,20 @@ std::vector<fs::path> BuildPipeline::EngineRuntimeSearchDirs(const fs::path& eng
     return dirs;
 }
 
-std::string BuildPipeline::DescribeStagedNativeModules(const BuildSettings& s) const
+std::string BuildPipeline::DescribeStagedNativeModules(const fs::path& projectRoot,
+                                                       const std::vector<PackageCodeModule>& packageRuntimeModules)
 {
-    std::string modules;
-    std::error_code ec;
-    if (fs::exists(s.projectRoot / ".Cache" / "NativeScripts" / "build" / "last_build.txt", ec) ||
-        fs::exists(s.projectRoot / "NativeScripts" / "build" / "last_build.txt", ec))
-        modules = "the project's native C++ user scripts";
-    for (const PackageCodeModule& module : m_PackageRuntimeModules)
+    std::vector<std::string> modules;
+    if (HasNativeUserScriptRecord(projectRoot))
+        modules.emplace_back("the project's native C++ user scripts");
+    for (const PackageCodeModule& module : packageRuntimeModules)
     {
         if (module.Lang != PackageModuleRecord::ModuleLang::Cpp)
             continue;
-        const std::string moduleName = "package '" + module.PackageName + "' (native runtime module)";
-        modules = modules.empty() ? moduleName : (modules + " and " + moduleName);
+        modules.push_back("package '" + module.PackageName + "' (native runtime module)");
         break;
     }
-    return modules;
+    return Join(modules, ", ", " and ");
 }
 
 bool BuildPipeline::ResolvePlayerEngineRuntime(const BuildSettings& s, const fs::path& playerBuildDir)
@@ -288,7 +310,8 @@ bool BuildPipeline::ResolvePlayerEngineRuntime(const BuildSettings& s, const fs:
     std::string linkConfig;
     std::ifstream(playerBuildDir / kLinkConfigFileName) >> linkConfig;
     const PackagedEngineRuntime runtime =
-        ResolvePackagedEngineRuntime(s, linkConfig, GE_ENGINE_BUILD_CONFIG, DescribeStagedNativeModules(s));
+        ResolvePackagedEngineRuntime(s, linkConfig, GE_ENGINE_BUILD_CONFIG,
+                                     DescribeStagedNativeModules(s.projectRoot, m_PackageRuntimeModules));
     if (!runtime.Refusal.empty())
     {
         m_Progress.errors.push_back(runtime.Refusal);
@@ -298,7 +321,7 @@ bool BuildPipeline::ResolvePlayerEngineRuntime(const BuildSettings& s, const fs:
     if (linkConfig != GE_ENGINE_BUILD_CONFIG)
         Logger::Log::Info("Build: the player links the SDK's '{}' engine; its runtime ships from '{}' "
                           "(staged when that config was last built; rebuild it if stale)",
-                          linkConfig, m_EngineRuntimeDir.string());
+                          linkConfig, PathToUtf8(m_EngineRuntimeDir));
     return true;
 }
 
@@ -412,18 +435,48 @@ bool BuildPipeline::FailIfCancelled()
 }
 
 ShellProcessResult BuildPipeline::RunShellCommand(const std::string& command,
-                                                  std::function<void(const std::string& line)> onLine)
-{
-    return RunShellCommandImpl(command, std::move(onLine));
-}
-
-ShellProcessResult BuildPipeline::RunShellCommandImpl(const std::string& command,
-                                                     std::function<void(const std::string& line)> onLine)
+                                                 std::function<void(const std::string& line)> onLine)
 {
     return m_ActiveShellProcess.Run(
-        command,
+        command, {},
         [this]() { return m_CancelRequested.load(); },
         std::move(onLine));
+}
+
+// The launch's command for the build log (ShellUtil.h).
+static std::string CommandForLog(const ProcessLaunch& launch)
+{
+    return CommandForLog(launch.Executable, launch.Arguments);
+}
+
+// Adds one line of a tool's output to `output` and hands it to `onLine`.
+static void AddOutputLine(std::string& output, const std::function<void(const std::string& line)>& onLine,
+                          const std::string& line)
+{
+    output += line;
+    output += '\n';
+    if (onLine)
+        onLine(line);
+}
+
+ShellProcessResult BuildPipeline::RunProcess(const ProcessLaunch& launch,
+                                             std::function<void(const std::string& line)> onLine)
+{
+    // A failed tool writes its error text to stderr: one stream keeps that text in its place among the stdout lines.
+    ProcessLaunch merged = launch;
+    merged.StderrJoinsStdout = true;
+    std::string output;
+    ShellProcessResult result = m_ActiveShellProcess.Run(
+        merged,
+        [this]() { return m_CancelRequested.load(); },
+        [&output, &onLine](const std::string& line) { AddOutputLine(output, onLine, line); });
+    if (result.exitCode == ShellProcessResult::kNotStarted && !result.cancelled)
+        AddOutputLine(output, onLine,
+                      result.startError.empty()
+                          ? "Could not start '" + launch.Executable + "'. Check that it is installed."
+                          : result.startError);
+    result.output = std::move(output);
+    return result;
 }
 
 bool BuildPipeline::RunCustomSteps(BuildStep::Phase phase, BuildContext& ctx)
@@ -546,8 +599,7 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         (HasAuthoredCSharpSources(settings.projectRoot / "Assets") ||
          !settings.userCppSources.empty() ||
          !m_PackageRuntimeModules.empty() ||
-         fs::exists(settings.projectRoot / ".Cache" / "NativeScripts" / "build" / "last_build.txt") ||
-         fs::exists(settings.projectRoot / "NativeScripts" / "build" / "last_build.txt")))
+         HasNativeUserScriptRecord(settings.projectRoot)))
     {
         m_Progress.errors.push_back(
             "This Linux export contains gameplay code. Build it with the Linux x64 editor/SDK "
@@ -565,7 +617,7 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         return false;
     }
 
-    const fs::path stagingDir = fs::path(settings.outputDirectory.string() + ".staging");
+    const fs::path stagingDir = fs::path(settings.outputDirectory).concat(".staging");
 
     // Clean previous staging directory.
     std::error_code ec;
@@ -578,16 +630,13 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
     // refuse it here instead, naming what is buildable.
     if (!IsSupportedPlayerBuildConfig(settings.buildConfiguration))
     {
-        std::string supported;
+        std::vector<std::string_view> supported;
+        supported.reserve(std::size(kPlayerBuildConfigs));
         for (const PlayerBuildConfigInfo& info : kPlayerBuildConfigs)
-        {
-            if (!supported.empty())
-                supported += ", ";
-            supported += std::string(info.Name);
-        }
+            supported.push_back(info.Name);
         m_Progress.errors.push_back(
             "Build configuration '" + settings.buildConfiguration +
-            "' is not one the packaged Player can be built in (" + supported +
+            "' is not one the packaged Player can be built in (" + Join(supported, ", ") +
             "). The engine's own 'DebugFast' is an editor configuration and does not exist in the "
             "generated Player project. Set build.platform." + settings.platformName +
             ".buildConfig to one of those configurations, or clear it to use the default (" +
@@ -624,7 +673,8 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
             const std::vector<fs::path> vcpkgBinDirs =
                 FindVcpkgRuntimeBinDirsForFlavor(settings.vcpkgInstalledDir, playerDebugCrt);
 
-            const std::string nativeModuleBlocker = DescribeStagedNativeModules(settings);
+            const std::string nativeModuleBlocker =
+                DescribeStagedNativeModules(settings.projectRoot, m_PackageRuntimeModules);
 
             std::string refusal;
             if (vcpkgBinDirs.empty())
@@ -632,7 +682,7 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
                 refusal = std::string("the vcpkg installed tree has no ") +
                           (playerDebugCrt ? "<triplet>/debug/bin" : "<triplet>/bin") +
                           " runtime DLLs for that flavor (build.vcpkgInstalledDir = '" +
-                          settings.vcpkgInstalledDir.string() +
+                          PathToUtf8(settings.vcpkgInstalledDir) +
                           "'; set it in the project's .Editor/ProjectSettings.json to the engine build's "
                           "vcpkg_installed directory)";
             }
@@ -657,14 +707,11 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
             }
 
             m_CrossFlavorVcpkgBinDirs = vcpkgBinDirs;
-            std::string vcpkgDirList;
+            std::vector<std::string> vcpkgDirs;
+            vcpkgDirs.reserve(vcpkgBinDirs.size());
             for (const fs::path& dir : vcpkgBinDirs)
-            {
-                if (!vcpkgDirList.empty())
-                    vcpkgDirList += "', '";
-                vcpkgDirList += dir.string();
-            }
-            Logger::Log::Info("Build: cross-flavor package — vcpkg runtime from '{}'", vcpkgDirList);
+                vcpkgDirs.push_back(PathToUtf8(dir));
+            Logger::Log::Info("Build: cross-flavor package — vcpkg runtime from '{}'", Join(vcpkgDirs, "', '"));
         }
     }
 #endif
@@ -691,11 +738,6 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
     const fs::path contentRoot =
         macBundle ? ApplicationPaths::InstallContentRootFor(bundlePath / "Contents" / "MacOS") : stagingDir;
 
-    // Helper: check for cancellation between phases.
-    auto checkCancel = [this]() -> bool {
-        return FailIfCancelled();
-    };
-
     // Build a placeholder manifest for early hook phases.
     AssetManifest manifest;
     BuildContext ctx{settings, stagingDir, manifest};
@@ -710,7 +752,7 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         // exact same hooks, GUID manifests and package index as native builds.
         const bool includeSymbols = PlayerBuildConfigIncludesDebugSymbols(settings.buildConfiguration);
         if (!CopyDirectoryKeepingLinks(settings.prebuiltPlayerDirectory, stagingDir, ec,
-            checkCancel, [includeSymbols](const fs::path& relative) {
+            [this]() { return FailIfCancelled(); }, [includeSymbols](const fs::path& relative) {
                 return IsRuntimeTemplateGamePayload(*relative.begin()) ||
                     (!includeSymbols && IsRuntimeTemplateDebugSymbol(relative));
             }))
@@ -746,26 +788,23 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         return false;
     }
 
-    if (checkCancel()) return false;
+    if (FailIfCancelled()) return false;
 
     // 3. Compile player (skipped for macOS — the prebuilt template IS the player binary).
     if (!macBundle && !prebuiltLinux)
     {
-        ReportProgress(BuildProgress::Stage::CompilingPlayer, 0.15f, "Compiling player...");
+        ReportProgress(BuildProgress::Stage::CompilingPlayer, 0.15f, "Compiling the Player...");
         if (!CompilePlayer(settings))
         {
             if (m_Progress.cancelled)
                 return false;
-            ReportProgress(BuildProgress::Stage::Failed, 0.0f, "Failed to compile player");
+            ReportProgress(BuildProgress::Stage::Failed, 0.0f, "Failed to compile the Player");
             return false;
         }
     }
 
     // 4. Compile scripts. A project with no C# returns true (quiet skip); an
-    // attempted compile that FAILS is a build failure in every configuration —
-    // Debug used to continue on a warning and ship a silently broken package
-    // (no Managed/GameEngine.Scripts.dll, scriptAssemblyPath "", '[100] Build
-    // complete!').
+    // attempted compile that fails fails the build in every configuration, so no package ships without its C#.
     if (settings.compileScripts && !crossHostTemplate)
     {
         ReportProgress(BuildProgress::Stage::CompilingScripts, 0.35f, "Compiling scripts...");
@@ -781,15 +820,12 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
 #else
             if (!m_PackageResolution.Disabled.empty())
             {
-                std::string disabledNames;
+                std::vector<std::string_view> disabledNames;
+                disabledNames.reserve(m_PackageResolution.Disabled.size());
                 for (const ResolvedPackage& package : m_PackageResolution.Disabled)
-                {
-                    if (!disabledNames.empty())
-                        disabledNames += ", ";
-                    disabledNames += package.Manifest.Name;
-                }
+                    disabledNames.push_back(package.Manifest.Name);
                 m_Progress.errors.push_back(
-                    "Note: package(s) [" + disabledNames + "] are disabled in "
+                    "Note: package(s) [" + Join(disabledNames, ", ") + "] are disabled in "
                     "Packages/manifest.json — if the compile errors reference their types or "
                     "#if defines, enable the package(s) or remove the references");
             }
@@ -808,11 +844,11 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         return false;
     }
 
-    if (checkCancel()) return false;
+    if (FailIfCancelled()) return false;
 
     // 6. Collect assets
     ReportProgress(BuildProgress::Stage::CollectingAssets, 0.45f, "Collecting assets...");
-    if (checkCancel()) return false;
+    if (FailIfCancelled()) return false;
     ShipRules shipRules;
     {
         AssetCollector collector(EngineCore::GetInstance().GetAssetManager());
@@ -878,10 +914,9 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         m_Progress.warnings.push_back("Engine shader copy failed or skipped");
     }
 
-    // 9a. Cook the material variants into the content root's read-only shader cache. A missing
-    // tool or a package that cannot be staged fails the build; a variant that does not cook is a
-    // warning.
-    if (!CookMaterialVariants(contentRoot, settings))
+    // 9a. Cook the material variants into the content root's shader cache (13f packs it). A missing tool or a
+    // package that cannot be staged fails the build; a variant that does not cook is a warning.
+    if (!CookMaterialVariants(contentRoot, settings, manifest, shipRules))
     {
         if (!m_Progress.cancelled)
             ReportProgress(BuildProgress::Stage::Failed, 0.0f, "Failed to cook material shaders");
@@ -905,7 +940,7 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         return false;
     }
 
-    if (checkCancel()) return false;
+    if (FailIfCancelled()) return false;
 
     // 11. Assemble runtime: copy flat deps (Windows/Linux) OR inject into the .app (macOS).
     ReportProgress(BuildProgress::Stage::Assembling, 0.70f, "Assembling runtime...");
@@ -1021,10 +1056,29 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
         Logger::Log::Warning("Build: Texture fallback summary: {} unclassified, {} without registered identity",
                              textureStats.UnclassifiedTextures, textureStats.SkippedTextures);
 
-    // 13d. Cook per-model LOD caches (.gelod) beside the manifest so the packaged
-    // Player consumes them without a runtime meshopt dependency (Phase B). A
-    // cook failure is non-fatal: the Player falls back to runtime generation.
-    CookMeshLODs(contentRoot, manifest);
+    // 13d. Cook a LOD cache (.gelod) for every LOD-enabled model, also one with no levels: a shipped run reads
+    // its models' LODs from the caches only and never generates them.
+    std::vector<fs::path> lodCaches;
+    if (!CookMeshLODs(contentRoot, manifest, lodCaches))
+    {
+        ReportProgress(BuildProgress::Stage::Failed, 0.0f, "Failed to cook LOD caches");
+        return false;
+    }
+
+    // 13d2. Pack the far forms that the editor baked for the built scenes, and the list of built combinations that
+    // the Player reads. A far form whose bake failed fails the build: the game would draw that model's mesh levels.
+    {
+        const FarFormExportResult farForms = ExportFarForms(contentRoot, settings.farForms, &m_CancelRequested);
+        if (FailIfCancelled())
+            return false;
+        m_Progress.warnings.insert(m_Progress.warnings.end(), farForms.Warnings.begin(), farForms.Warnings.end());
+        if (!farForms.Errors.empty())
+        {
+            m_Progress.errors.insert(m_Progress.errors.end(), farForms.Errors.begin(), farForms.Errors.end());
+            ReportProgress(BuildProgress::Stage::Failed, 0.0f, "Failed to pack the impostors");
+            return false;
+        }
+    }
 
     // 13e. Pack each shipped terrain heightmap's cooked pages into its terrain container
     // (Assets/Cooked/Terrain/<guid>.geterrain), cooking it in the project cache first when it changed.
@@ -1035,6 +1089,14 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
             &m_CancelRequested);
         for (const std::string& warning : pages.Warnings)
             m_Progress.warnings.push_back(warning);
+    }
+
+    // 13f. Pack the cooked shader cache and LOD caches into Content.gepak, after every cook that writes them.
+    if (std::string packError; !PackStagedContent(contentRoot, lodCaches, packError))
+    {
+        m_Progress.errors.push_back(packError);
+        ReportProgress(BuildProgress::Stage::Failed, 0.0f, "Failed to pack the game content");
+        return false;
     }
 
     // 14. PrePackage hooks (platform-specific bundling)
@@ -1071,7 +1133,7 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
             return false;
         }
         fs::remove_all(stagingDir, fec);
-        Logger::Log::Info("Build: macOS app finalized at '{}'", finalApp.string());
+        Logger::Log::Info("Build: macOS app finalized at '{}'", PathToUtf8(finalApp));
     }
     else if (!FinalizeOutput(stagingDir, settings.outputDirectory))
     {
@@ -1087,6 +1149,102 @@ bool BuildPipeline::ExecuteImpl(const BuildSettings& settings)
 // ---------------------------------------------------------------------------
 // PreparePlayerProject
 // ---------------------------------------------------------------------------
+
+namespace
+{
+// The text in `path` that an item of a CMake target's list cannot carry as written, or empty: ';' splits the item,
+// a '[' or ']' without its pair joins the items after it, "$<" is evaluated, and off Windows '\' is an escape.
+std::string_view CMakeListBreakingText(std::string_view path)
+{
+    if (path.find(';') != std::string_view::npos)
+        return ";";
+#if !defined(_WIN32)
+    if (path.find('\\') != std::string_view::npos)
+        return "\\";
+#endif
+    if (path.find("$<") != std::string_view::npos)
+        return "$<";
+    const auto opens = std::ranges::count(path, '[');
+    const auto closes = std::ranges::count(path, ']');
+    if (opens > closes)
+        return "[";
+    if (closes > opens)
+        return "]";
+    return {};
+}
+} // namespace
+
+PlayerCMakeListsGenerationResult GeneratePlayerCMakeLists(std::string_view templateText, std::string_view gameName,
+                                                          const fs::path& sdkCMakeDir,
+                                                          const std::vector<fs::path>& sources,
+                                                          std::string_view appIconSection)
+{
+    PlayerCMakeListsGenerationResult result;
+    // One quoted argument per source, and per folder that holds a header.
+    std::string sourcesList;
+    std::string includeDirsList;
+    FlatSet<std::string> includeDirs;
+    for (const fs::path& source : sources)
+    {
+        const std::string path = PathToUtf8(source);
+        const bool header = source.extension() == ".h";
+        const std::string folder = header ? PathToUtf8(source.parent_path()) : std::string();
+        std::string_view refused = CMakeListBreakingText(path);
+        if (refused.empty())
+            refused = CMakeListBreakingText(folder);
+        if (!refused.empty())
+        {
+            result.Error = "CMake cannot build the Player source '" + path + "': '" + std::string(refused) +
+                           "' in a path does not reach a target's list as written. Rename the file or folder.";
+            return result;
+        }
+        if (!HasExactUtf8Form(source))
+        {
+            result.Error = "CMake cannot build the Player source '" + path +
+                           "': a name in its path holds half of a UTF-16 surrogate pair (shown as U+FFFD), which has no UTF-8 form. "
+                           "Rename the file or folder.";
+            return result;
+        }
+        sourcesList += "    " + QuoteCMakeArgument(path) + "\n";
+        if (!header)
+            continue;
+        std::string quotedFolder = QuoteCMakeArgument(folder);
+        if (includeDirs.Insert(quotedFolder))
+            includeDirsList += "    " + quotedFolder + "\n";
+    }
+
+    // The template writes the quotes around the game name and the SDK folder. The Visual Studio generator names the
+    // solution file after project(), so project() takes the game name made safe as a file name.
+    const std::pair<std::string_view, std::string> placeholders[] = {
+        {"@GE_FILE_SAFE_GAME_NAME@", EscapeCMakeText(ApplicationPaths::SanitizeForFolderName(gameName))},
+        {"@GE_GAME_NAME@", EscapeCMakeText(gameName)},
+        {"@GE_SDK_CMAKE_DIR@", EscapeCMakeText(PathToUtf8(sdkCMakeDir))},
+        {"@GE_DISCOVERED_SOURCES@", std::move(sourcesList)},
+        {"@GE_USER_INCLUDE_DIRS@", std::move(includeDirsList)},
+        {"@GE_APP_ICON_SECTION@", std::string(appIconSection)},
+    };
+    std::size_t at = 0;
+    while (at < templateText.size())
+    {
+        const std::size_t marker = std::min(templateText.find('@', at), templateText.size());
+        result.Text.append(templateText.substr(at, marker - at));
+        at = marker;
+        if (at == templateText.size())
+            break;
+        const std::string_view rest = templateText.substr(at);
+        const auto placeholder = std::ranges::find_if(
+            placeholders, [rest](const auto& entry) { return rest.starts_with(entry.first); });
+        if (placeholder == std::end(placeholders))
+        {
+            result.Text += '@';
+            ++at;
+            continue;
+        }
+        result.Text += placeholder->second;
+        at += placeholder->first.size();
+    }
+    return result;
+}
 
 bool BuildPipeline::PreparePlayerProject(const BuildSettings& s, const fs::path& /*stagingDir*/)
 {
@@ -1106,47 +1264,18 @@ bool BuildPipeline::PreparePlayerProject(const BuildSettings& s, const fs::path&
     const fs::path templateFile = s.editorSDKPath / "templates" / "Player" / "GeneratedCMakeLists.txt.in";
     if (!fs::exists(templateFile))
     {
-        m_Progress.errors.push_back("CMakeLists template not found: " + templateFile.string());
+        m_Progress.errors.push_back("CMakeLists template not found: " + PathToUtf8(templateFile));
         return false;
     }
 
     std::ifstream templateIn(templateFile);
     if (!templateIn.is_open())
     {
-        m_Progress.errors.push_back("Failed to read CMakeLists template: " + templateFile.string());
+        m_Progress.errors.push_back("Failed to read CMakeLists template: " + PathToUtf8(templateFile));
         return false;
     }
     std::string templateContent((std::istreambuf_iterator<char>(templateIn)),
                                  std::istreambuf_iterator<char>());
-
-    std::string sourcesList;
-    for (const auto& src : allSources)
-        sourcesList += "    \"" + src.generic_string() + "\"\n";
-
-    // Build include dirs (unique parent directories of .h files).
-    std::unordered_set<std::string> includeDirSet;
-    std::string includeDirsList;
-    for (const auto& src : allSources)
-    {
-        if (src.extension() == ".h")
-        {
-            std::string dir = "\"" + src.parent_path().generic_string() + "\"";
-            if (includeDirSet.insert(dir).second)
-                includeDirsList += "    " + dir + "\n";
-        }
-    }
-
-    // Substitute the template variables. The game name goes into cmake project(), so the characters
-    // that break cmake syntax become '_'.
-    std::string safeName = s.playerConfig.gameName;
-    for (char& c : safeName)
-        if (c == '"' || c == '\\' || c == ';')
-            c = '_';
-    templateContent = ReplaceAll(std::move(templateContent), "@GE_GAME_NAME@", safeName);
-    templateContent = ReplaceAll(std::move(templateContent), "@GE_SDK_CMAKE_DIR@",
-                                 (s.editorSDKPath / "cmake").generic_string());
-    templateContent = ReplaceAll(std::move(templateContent), "@GE_DISCOVERED_SOURCES@", sourcesList);
-    templateContent = ReplaceAll(std::move(templateContent), "@GE_USER_INCLUDE_DIRS@", includeDirsList);
 
     std::string iconCmakeSection = "# No application icon configured\n";
     const AppIconGenerationResult iconResult = GenerateApplicationIcons(s, buildDir);
@@ -1156,19 +1285,26 @@ bool BuildPipeline::PreparePlayerProject(const BuildSettings& s, const fs::path&
         iconCmakeSection = iconResult.cmakeIconSection;
     for (const std::string& warning : iconResult.warnings)
         m_Progress.warnings.push_back("Application icon: " + warning);
-    templateContent = ReplaceAll(std::move(templateContent), "@GE_APP_ICON_SECTION@", iconCmakeSection);
+
+    PlayerCMakeListsGenerationResult lists = GeneratePlayerCMakeLists(
+        templateContent, s.playerConfig.gameName, s.editorSDKPath / "cmake", allSources, iconCmakeSection);
+    if (!lists.Error.empty())
+    {
+        m_Progress.errors.push_back(std::move(lists.Error));
+        return false;
+    }
 
     const fs::path outputCMake = buildDir / "CMakeLists.txt";
     std::ofstream out(outputCMake);
     if (!out.is_open())
     {
-        m_Progress.errors.push_back("Failed to write " + outputCMake.string());
+        m_Progress.errors.push_back("Failed to write " + PathToUtf8(outputCMake));
         return false;
     }
-    out << templateContent;
+    out << lists.Text;
     if (!out.good())
     {
-        m_Progress.errors.push_back("Failed to write " + outputCMake.string());
+        m_Progress.errors.push_back("Failed to write " + PathToUtf8(outputCMake));
         return false;
     }
     out.close();
@@ -1181,42 +1317,33 @@ bool BuildPipeline::PreparePlayerProject(const BuildSettings& s, const fs::path&
 // CompilePlayer
 // ---------------------------------------------------------------------------
 
-static std::string FindCmakeExecutable()
+bool BuildPipeline::CompilePlayer(const BuildSettings& settings)
 {
-    // Try common cmake locations on Windows.
-    const char* candidates[] = {
-        "cmake",
-        "C:\\Program Files\\CMake\\bin\\cmake.exe",
-        "C:\\Program Files (x86)\\CMake\\bin\\cmake.exe",
-    };
-    for (const char* c : candidates)
-    {
-        const ShellProcessResult probe = RunProcessCaptured(c, {"--version"});
-        if (probe.exitCode == 0)
-            return c;
-    }
-    return "cmake"; // hope it's in PATH
-}
-
-bool BuildPipeline::CompilePlayer(const BuildSettings& s)
-{
-    const fs::path sourceDir = s.projectRoot / ".Build" / "Player";
+    const fs::path sourceDir = settings.projectRoot / ".Build" / "Player";
     const fs::path buildDir = sourceDir / "build";
 
-    static std::string cmakeExe = FindCmakeExecutable();
+    const std::string cmakeExe = PathToUtf8(NativeScripting::ResolveCMakeExecutable({}));
+    if (cmakeExe.empty())
+    {
+        m_Progress.errors.push_back(
+            "CMake was not found, so the Player cannot compile: no PATH folder holds the cmake program, and CMake is "
+            "not in its default install folder. Install CMake, or add the folder that holds the cmake program to PATH, "
+            "then export again.");
+        return false;
+    }
 
     // Configure
-    std::string configureCmd = "\"" + cmakeExe + "\" -S \"" + sourceDir.generic_string() +
-                               "\" -B \"" + buildDir.generic_string() + "\"";
-    if (!s.cmakeGenerator.empty())
-        configureCmd += " -G \"" + s.cmakeGenerator + "\"";
-    if (!s.vcpkgToolchainFile.empty())
-        configureCmd += " -DCMAKE_TOOLCHAIN_FILE=\"" + s.vcpkgToolchainFile.generic_string() + "\"";
+    ProcessLaunch configure{.Executable = cmakeExe,
+                            .Arguments = {"-S", PathToUtf8(sourceDir), "-B", PathToUtf8(buildDir)}};
+    if (!settings.cmakeGenerator.empty())
+        configure.Arguments.insert(configure.Arguments.end(), {"-G", settings.cmakeGenerator});
+    if (!settings.vcpkgToolchainFile.empty())
+        configure.Arguments.push_back("-DCMAKE_TOOLCHAIN_FILE=" + PathToUtf8(settings.vcpkgToolchainFile));
     // Optional: the Player links against the SDK alone. A vcpkg tree, when one is known,
     // adds its libraries for game C++ that calls a vcpkg library the engine does not
     // export; the SDK's config carries no baked machine path, so it travels per configure.
-    if (!s.vcpkgInstalledDir.empty())
-        configureCmd += " -DGAMEENGINE_VCPKG_INSTALLED=\"" + s.vcpkgInstalledDir.generic_string() + "\"";
+    if (!settings.vcpkgInstalledDir.empty())
+        configure.Arguments.push_back("-DGAMEENGINE_VCPKG_INSTALLED=" + PathToUtf8(settings.vcpkgInstalledDir));
     else
         Logger::Log::Info("Build: the Player links against the engine SDK only. If game C++ in the Player "
                           "calls a vcpkg library directly and the link fails, set build.vcpkgInstalledDir "
@@ -1227,18 +1354,18 @@ bool BuildPipeline::CompilePlayer(const BuildSettings& s)
     // editor keeps pinning that editor's SDK (stale libs → LNK2038 CRT
     // mismatch). Pass the current SDK explicitly — the -D overwrites the cache
     // on every configure.
-    configureCmd += " -DGameEngine_DIR=\"" + (s.editorSDKPath / "cmake").generic_string() + "\"";
+    configure.Arguments.push_back("-DGameEngine_DIR=" + PathToUtf8(settings.editorSDKPath / "cmake"));
     // Multi-config generators pick the SDK lib flavor at configure time with no
     // CMAKE_BUILD_TYPE; name the config this build will actually compile so the
     // SDK config matches lib/<config> instead of defaulting to lib/Debug.
-    if (!s.buildConfiguration.empty())
-        configureCmd += " -DGAMEENGINE_BUILD_CONFIG=" + s.buildConfiguration;
+    if (!settings.buildConfiguration.empty())
+        configure.Arguments.push_back("-DGAMEENGINE_BUILD_CONFIG=" + settings.buildConfiguration);
 
     // A record a previous configure left must not stand in for this one's.
     std::error_code removeEc;
     fs::remove(buildDir / kLinkConfigFileName, removeEc);
-    Logger::Log::Info("Build: cmake configure: {}", configureCmd);
-    ShellProcessResult configureResult = RunShellCommandImpl(configureCmd + " 2>&1", nullptr);
+    Logger::Log::Info("Build: cmake configure: {}", CommandForLog(configure));
+    ShellProcessResult configureResult = RunProcess(configure);
     if (configureResult.cancelled)
         return FailIfCancelled(), false;
     if (configureResult.exitCode != 0)
@@ -1251,14 +1378,14 @@ bool BuildPipeline::CompilePlayer(const BuildSettings& s)
 
     // The configure recorded the engine configuration the player links; refuse a package
     // whose engine runtime cannot match it before compiling anything.
-    if (!ResolvePlayerEngineRuntime(s, buildDir))
+    if (!ResolvePlayerEngineRuntime(settings, buildDir))
         return false;
 
     // Build
-    std::string buildCmd = "\"" + cmakeExe + "\" --build \"" + buildDir.generic_string() +
-                           "\" --config " + s.buildConfiguration;
-    Logger::Log::Info("Build: cmake build: {}", buildCmd);
-    ShellProcessResult buildResult = RunShellCommandImpl(buildCmd + " 2>&1", nullptr);
+    const ProcessLaunch build{.Executable = cmakeExe,
+                              .Arguments = {"--build", PathToUtf8(buildDir), "--config", settings.buildConfiguration}};
+    Logger::Log::Info("Build: cmake build: {}", CommandForLog(build));
+    ShellProcessResult buildResult = RunProcess(build);
     if (buildResult.cancelled)
         return FailIfCancelled(), false;
     if (buildResult.exitCode != 0)
@@ -1302,7 +1429,7 @@ std::string BuildPipeline::DescribeMissingDotnet(const fs::path& editorSdkPath)
     return "dotnet SDK not found — the packaged game's C# scripts cannot compile. Install the .NET 10 SDK "
            "(https://dotnet.microsoft.com/download), set DOTNET_ROOT, or add 'dotnet' to PATH. Searched: "
            "the staged SDK manifest's recorded path (" +
-           (editorSdkPath / "nativescripting" / "manifest.txt").generic_string() +
+           PathToUtf8(editorSdkPath / "nativescripting" / "manifest.txt") +
            "), DOTNET_ROOT, PATH, and the platform's common install locations.";
 }
 
@@ -1368,7 +1495,7 @@ bool BuildPipeline::CompileScripts(const BuildSettings& s, [[maybe_unused]] cons
 bool BuildPipeline::RestoreScriptPackagesForExport(const fs::path& scriptsProj,
                                                    std::vector<fs::path>& outPackageAssemblies)
 {
-    std::string engineBinDir = ScriptingPaths::ResolveEngineManagedDirectory().generic_string();
+    std::string engineBinDir = PathToUtf8(ScriptingPaths::ResolveEngineManagedDirectory());
     if (!engineBinDir.empty() && engineBinDir.back() != '/')
         engineBinDir += '/';
     const fs::path dependencies = EngineCore::GetInstance().GetScriptManager().GetAssembliesDirectory() /
@@ -1417,19 +1544,16 @@ bool BuildPipeline::PrepareScriptProject(const BuildSettings& s, const ShippedSc
         // Shipping a game without its C# is a build failure, never a silent skip.
         m_Progress.errors.push_back(
             "Project has C# (its scripts or a package's runtime C# module) but no script project at '" +
-            scriptsProj.generic_string() +
+            PathToUtf8(scriptsProj) +
             "' - open the project in the editor so the script project is generated, then package again");
-        Logger::Log::Error("Build: C# present but script project missing at '{}'", scriptsProj.string());
+        Logger::Log::Error("Build: C# present but script project missing at '{}'", PathToUtf8(scriptsProj));
         return false;
     case ScriptCompileStep::Compile:
         break;
     }
 
-    // The project HAS C# to compile past this point — refuse up front, naming
-    // the fix, when no dotnet SDK resolves. Both packaged-C# paths (managed
-    // build below, NativeAOT publish for ship-optimized configs) spawn dotnet;
-    // a bare "dotnet" invocation is PATH-luck and used to fail deep inside the
-    // build with an unactionable shell error.
+    // The project has C# to compile past this point. Refuse here, and name the fix, when no dotnet SDK resolves:
+    // the managed build and the NativeAOT publish both start dotnet, and a bare "dotnet" depends on the PATH.
     std::string dotnetErr;
     const fs::path dotnetExe = ResolveDotnetForPackaging(s.editorSDKPath, dotnetErr);
     if (dotnetExe.empty())
@@ -1454,14 +1578,13 @@ bool BuildPipeline::BuildManagedScripts(const BuildSettings& s, const fs::path& 
     // Pass the live engine bin dir so a project whose csproj bakes a stale
     // EngineBinDir (issue #333) still resolves engine references against this
     // Editor install. Trailing separator: HintPaths concatenate the property.
-    std::string engineBinDir = ScriptingPaths::ResolveEngineManagedDirectory().generic_string();
+    std::string engineBinDir = PathToUtf8(ScriptingPaths::ResolveEngineManagedDirectory());
     if (!engineBinDir.empty() && engineBinDir.back() != '/')
         engineBinDir += '/';
 
-    std::string cmd = "\"" + dotnetExe.generic_string() + "\" build \"" + scriptsProj.generic_string() +
-                      "\" --configuration " + s.buildConfiguration +
-                      " -o \"" + managedOut.generic_string() + "\"" +
-                      " -p:EngineBinDir=\"" + engineBinDir + "\"";
+    ProcessLaunch build{.Executable = PathToUtf8(dotnetExe),
+                        .Arguments = {"build", PathToUtf8(scriptsProj), "--configuration", s.buildConfiguration, "-o",
+                                      PathToUtf8(managedOut), "-p:EngineBinDir=" + engineBinDir}};
 
     // Package `defines` union, exactly what the editor's compile-server request
     // carries (P1 CollectAllPackageDefines) — the generated csproj appends
@@ -1474,10 +1597,10 @@ bool BuildPipeline::BuildManagedScripts(const BuildSettings& s, const fs::path& 
         packageDefines += define;
     }
     if (!packageDefines.empty())
-        cmd += " -p:GamePackageDefines=\"" + packageDefines + "\"";
+        build.Arguments.push_back("-p:GamePackageDefines=" + packageDefines);
 
-    Logger::Log::Info("Build: dotnet build: {}", cmd);
-    ShellProcessResult buildResult = RunShellCommandImpl(cmd + " 2>&1", nullptr);
+    Logger::Log::Info("Build: dotnet build: {}", CommandForLog(build));
+    ShellProcessResult buildResult = RunProcess(build);
     if (buildResult.cancelled)
         return FailIfCancelled(), false;
     if (buildResult.exitCode != 0)
@@ -1511,10 +1634,10 @@ bool BuildPipeline::BuildManagedScripts(const BuildSettings& s, const fs::path& 
     if (!fs::exists(stagedScripts, ec))
     {
         m_Progress.errors.push_back("dotnet build reported success but staged no '" +
-                                    stagedScripts.generic_string() +
+                                    PathToUtf8(stagedScripts) +
                                     "' — the packaged game would ship without its C# gameplay");
         Logger::Log::Error("Build: scripts compile staged no assembly at '{}'",
-                           stagedScripts.string());
+                           PathToUtf8(stagedScripts));
         return false;
     }
 
@@ -1552,9 +1675,9 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
     {
         if (!fs::exists(dll, ec))
         {
-            m_Progress.errors.push_back("SDK managed scripting assembly not staged: " + dll.string() +
+            m_Progress.errors.push_back("SDK managed scripting assembly not staged: " + PathToUtf8(dll) +
                                         " (rebuild the Editor with scripting enabled)");
-            Logger::Log::Error("Build: SDK managed scripting assembly not staged at '{}'", dll.string());
+            Logger::Log::Error("Build: SDK managed scripting assembly not staged at '{}'", PathToUtf8(dll));
             return false;
         }
     }
@@ -1568,7 +1691,7 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
         std::ofstream f(aotCsproj);
         if (!f.is_open())
         {
-            m_Progress.errors.push_back("Failed to create AOT .csproj at " + aotCsproj.string());
+            m_Progress.errors.push_back("Failed to create AOT .csproj at " + PathToUtf8(aotCsproj));
             return false;
         }
 
@@ -1586,35 +1709,23 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
         f << GenerateNativeAotCsprojXml(project);
     }
 
-    Logger::Log::Info("Build: Generated AOT .csproj at '{}'", aotCsproj.string());
+    Logger::Log::Info("Build: Generated AOT .csproj at '{}'", PathToUtf8(aotCsproj));
 
     const fs::path publishDir = aotDir / "publish";
-    std::string cmd = "\"" + dotnetExe.generic_string() + "\" publish \"" + aotCsproj.generic_string() + "\""
-                      " -r " + std::string(kNativeAotRuntimeIdentifier) +
-                      " -c Release"
-                      " /p:NativeLib=Shared"
-                      " -o \"" + publishDir.generic_string() + "\"";
+    // The captured MSVC environment, on Windows only: none leaves the publish this process's environment.
+    std::optional<std::vector<Platform::EnvironmentEdit>> compilerEnvironment;
 
 #if defined(_WIN32)
     // ILC's native link step needs link.exe (plus LIB/INCLUDE); an editor
     // launched outside a VS dev prompt fails the publish with "Platform linker
     // not found". NativeScripting's MsvcToolchain already captures that
-    // environment once for user-DLL builds — prepend the cached batch here.
+    // environment once for user-DLL builds: the publish starts with its edits.
     if (auto* nativeScripts = EngineCore::GetInstance().GetNativeScriptManager())
     {
         const NativeScripting::MsvcToolchain& toolchain = nativeScripts->Toolchain();
         toolchain.WaitUntilReady(std::chrono::seconds(30));
-        const fs::path envBatch = toolchain.EnvBatch();
-        if (!envBatch.empty())
-        {
-            // The captured environment carries link.exe on PATH plus LIB/
-            // INCLUDE. IlcUseEnvironmentalTools makes ILC's native link step
-            // use exactly that (CppLinker defaults to 'link') instead of
-            // shelling out to vswhere/findvcvarsall, which needs the VS
-            // Installer directory and fails on a clean process environment.
-            cmd += " /p:IlcUseEnvironmentalTools=true";
-            cmd = "call \"" + envBatch.string() + "\" && " + cmd;
-        }
+        if (!toolchain.EnvBatch().empty())
+            compilerEnvironment = toolchain.CompilerEnvironment();
         else
             Logger::Log::Warning(
                 "Build: no captured MSVC environment — the NativeAOT publish "
@@ -1623,9 +1734,10 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
     }
 #endif
 
-    Logger::Log::Info("Build: dotnet publish (NativeAOT): {}", cmd);
+    const ProcessLaunch publish = NativeAotPublishLaunch(dotnetExe, aotCsproj, publishDir, std::move(compilerEnvironment));
+    Logger::Log::Info("Build: dotnet publish (NativeAOT): {}", CommandForLog(publish));
 
-    ShellProcessResult publishResult = RunShellCommandImpl(cmd + " 2>&1", nullptr);
+    ShellProcessResult publishResult = RunProcess(publish);
     if (publishResult.cancelled)
         return FailIfCancelled(), false;
     if (publishResult.exitCode != 0)
@@ -1643,8 +1755,8 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
 
     if (!fs::exists(aotLib, ec))
     {
-        m_Progress.errors.push_back("NativeAOT output not found: " + aotLib.string());
-        Logger::Log::Error("Build: NativeAOT output not found at '{}'", aotLib.string());
+        m_Progress.errors.push_back("NativeAOT output not found: " + PathToUtf8(aotLib));
+        Logger::Log::Error("Build: NativeAOT output not found at '{}'", PathToUtf8(aotLib));
         return false;
     }
 
@@ -1659,16 +1771,14 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
         std::string missingExports;
         if (probe)
         {
+            std::vector<std::string_view> missing;
             for (const char* entry : {"ge_scripts_initialize", "ge_scripts_tick", "ge_scripts_shutdown"})
             {
                 if (!::GetProcAddress(probe, entry))
-                {
-                    if (!missingExports.empty())
-                        missingExports += ", ";
-                    missingExports += entry;
-                }
+                    missing.push_back(entry);
             }
             ::FreeLibrary(probe);
+            missingExports = Join(missing, ", ");
         }
         else
         {
@@ -1682,7 +1792,7 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
                 "GameEngine.Scripting.Runtime must stay listed as an "
                 "UnmanagedEntryPointsAssembly in the generated AOT project.");
             Logger::Log::Error("Build: NativeAOT library at '{}' is missing exports: {}",
-                               aotLib.string(), missingExports);
+                               PathToUtf8(aotLib), missingExports);
             return false;
         }
     }
@@ -1706,7 +1816,7 @@ bool BuildPipeline::CompileScriptsNativeAOT(const BuildSettings& s,
         m_Progress.warnings.push_back("Could not remove NativeAOT scratch from the staged game: " +
                                       scratchEc.message());
 
-    Logger::Log::Info("Build: NativeAOT scripts compiled -> '{}'", stagedLib.string());
+    Logger::Log::Info("Build: NativeAOT scripts compiled -> '{}'", PathToUtf8(stagedLib));
     return true;
 }
 
@@ -1746,10 +1856,11 @@ namespace
 // 'EZTree', 'Water' for messages.
 std::string QuoteModuleNames(const std::vector<std::string>& moduleNames)
 {
-    std::string names;
+    std::vector<std::string> quoted;
+    quoted.reserve(moduleNames.size());
     for (const std::string& name : moduleNames)
-        names += (names.empty() ? "'" : ", '") + name + "'";
-    return names;
+        quoted.push_back("'" + name + "'");
+    return Join(quoted, ", ");
 }
 
 // "Waiting for native module 'EZTree' to finish building..." for the progress line.
@@ -1897,7 +2008,7 @@ bool BuildPipeline::CopyAssets(const fs::path& stagingDir, const AssetManifest& 
 
         if (!fs::exists(src, ec))
         {
-            m_Progress.warnings.push_back("Asset not found: " + src.string());
+            m_Progress.warnings.push_back("Asset not found: " + PathToUtf8(src));
             continue;
         }
 
@@ -1906,7 +2017,7 @@ bool BuildPipeline::CopyAssets(const fs::path& stagingDir, const AssetManifest& 
         fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
         if (ec)
         {
-            m_Progress.warnings.push_back("Failed to copy: " + src.string() + " -> " + dst.string());
+            m_Progress.warnings.push_back("Failed to copy: " + PathToUtf8(src) + " -> " + PathToUtf8(dst));
         }
         else
         {
@@ -1937,7 +2048,7 @@ bool BuildPipeline::CopyEngineShaders(const fs::path& stagingDir)
     const fs::path dst = stagingDir / "Assets" / "Shaders";
     if (!CopyDirectoryRecursive(shaderSrc, dst, [this]() { return m_CancelRequested.load(); }))
         return FailIfCancelled(), false;
-    Logger::Log::Info("Build: Copied engine shaders from '{}'", shaderSrc.string());
+    Logger::Log::Info("Build: Copied engine shaders from '{}'", PathToUtf8(shaderSrc));
     return true;
 }
 
@@ -2000,7 +2111,264 @@ DesktopMaterialCookInputs BuildPipeline::MakeMaterialCookInputs(const fs::path& 
     return inputs;
 }
 
-bool BuildPipeline::CookMaterialVariants(const fs::path& contentRoot, const BuildSettings& s)
+fs::path BuildPipeline::WriteExportWorldPassReach(const BuildSettings& s, const AssetManifest& manifest)
+{
+    if (s.renderPipelinePath.empty())
+        return {};
+    const fs::path graph = EngineCore::GetInstance().GetAssetManager().ResolveAssetPath(s.renderPipelinePath);
+    const std::vector<Rendering::WorldPassViewReach> reaches = ReadWorldPassViewReach(
+        ParserExtraction::ReadFileBody(graph), AssetCollector::CollectComponentNames(manifest));
+    if (reaches.empty())
+    {
+        m_Progress.warnings.push_back("Some materials can compile their shaders while the game runs: the export "
+                                      "found no enabled world render pass in '" +
+                                      PathToUtf8(graph) +
+                                      "'. Open that render pipeline in the editor, check that it loads and holds an "
+                                      "enabled WorldRender pass, then export again.");
+        return {};
+    }
+    const fs::path file = s.projectRoot / ".Build" / "world-pass-reach.txt";
+    std::string error;
+    if (!WriteWorldPassViewReach(file, reaches, error))
+    {
+        m_Progress.warnings.push_back(error);
+        return {};
+    }
+    return file;
+}
+
+namespace
+{
+// The asset a scene reference names, resolved as the scene load resolves it: the GUID when the registry knows it,
+// else the path.
+GUID ResolveSceneReference(const AssetRegistry& registry, const SceneAssetParser::AssetReferenceText& reference)
+{
+    if (!reference.Guid.empty())
+    {
+        const GUID guid(reference.Guid.c_str());
+        AssetMetadata metadata;
+        if (registry.TryGetAssetMetadata(guid, metadata))
+            return guid;
+    }
+    if (reference.Path.empty())
+        return GUID::Null();
+    return registry.ResolvePathTarget(ParserExtraction::NormalizeAuthoredPath(reference.Path));
+}
+
+// A MeshRenderer that draws its own material on a submesh of a model.
+struct OwnMaterialRecord
+{
+    uint32 MeshId = 0;
+    std::string MeshName;
+    uint64 MeshNameHash = 0;
+    GUID Material;
+};
+
+// Names the shipped materials as the material cook names them, and reads whether each ignores vertex colour.
+// Each material asset is read once.
+struct ShippedMaterialNamer
+{
+    const fs::path& ContentRoot;
+    Rendering::MaterialBuildContext CookRoots;
+    FlatMap<GUID, const AssetManifestEntry*> Entries;
+    FlatMap<GUID, std::optional<MeshLayoutMaterial>> Named;
+    std::vector<std::string> Warnings;
+};
+
+// `guid` as the cook names it: empty when it is no shipped material file the cook reads. A material the cook scans
+// in the staged content has its staged path; one of a package, its package's path.
+std::optional<MeshLayoutMaterial> NameShippedMaterial(ShippedMaterialNamer& namer, const GUID& guid)
+{
+    if (const std::optional<MeshLayoutMaterial>* named = namer.Named.Find(guid))
+        return *named;
+    std::optional<MeshLayoutMaterial> result;
+    const AssetManifestEntry* const* entry = namer.Entries.Find(guid);
+    if (entry && (*entry)->type == AssetType::Material)
+    {
+        MaterialAsset material(guid, (*entry)->sourcePath);
+        std::string key = Rendering::MaterialSourceIdentityKey(namer.ContentRoot / (*entry)->outputPath, namer.CookRoots);
+        if (key.empty())
+            key = Rendering::MaterialSourceIdentityKey((*entry)->sourcePath, namer.CookRoots);
+        if (!key.empty() && material.Load())
+            result = MeshLayoutMaterial{std::move(key), material.GetDocument().ignoreVertexColor};
+        else
+            namer.Warnings.push_back("Mesh layout walk: " +
+                                     std::string(key.empty() ? "no cook root holds " : "failed to load ") +
+                                     PathToUtf8((*entry)->sourcePath) +
+                                     "; its programs on extra mesh layouts can compile while the game runs.");
+    }
+    namer.Named.InsertOrAssign(guid, result);
+    return result;
+}
+
+// The material slot `slotIndex` of `model` draws: an embedded one by the stand-in of its alpha mode.
+std::optional<MeshLayoutMaterial> NameSlotMaterial(ShippedMaterialNamer& namer, const GUID& modelGuid,
+                                                   const ModelAsset& model, const std::vector<GUID>& slots,
+                                                   uint32 slotIndex)
+{
+    if (slotIndex >= slots.size())
+        return std::nullopt;
+    if (slots[slotIndex] != Engine::Renderer::ModelMaterialBridge::DeriveMaterialGuid(modelGuid, slotIndex))
+        return NameShippedMaterial(namer, slots[slotIndex]);
+    const MaterialDocument document =
+        Engine::Renderer::ModelMaterialBridge::Convert(modelGuid, slotIndex, model.GetMaterials()[slotIndex]).document;
+    return MeshLayoutMaterial{ImportedMeshMaterialName(document.alphaMode), document.ignoreVertexColor};
+}
+
+// The layout of the GPU entry the registry makes for `mesh`: None when it makes none.
+Rendering::VertexAttributeFlags RegisteredMeshLayout(const Mesh& mesh)
+{
+    return Rendering::MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh));
+}
+
+// The number of distinct values `select` gives over `pairs`.
+template <typename Select>
+size_t CountDistinct(const std::vector<MeshLayoutPair>& pairs, Select select)
+{
+    std::vector<decltype(select(pairs.front()))> values;
+    for (const MeshLayoutPair& pair : pairs)
+        values.push_back(select(pair));
+    std::ranges::sort(values);
+    return static_cast<size_t>(std::unique(values.begin(), values.end()) - values.begin());
+}
+} // namespace
+
+fs::path BuildPipeline::WriteExportMeshLayouts(const BuildSettings& s, const AssetManifest& manifest,
+                                               const ShipRules& shipRules, const DesktopMaterialCookInputs& inputs)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const AssetRegistry& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
+    const fs::path assetRoot = EngineCore::GetInstance().GetResolvedAssetRoot();
+    const fs::path contentRoot = inputs.ProjectAssets.parent_path();
+    ShippedMaterialNamer namer{contentRoot, {}, {}, {}, {}};
+    // The cook's own roots: the staged assets as the project, then each package it scans.
+    namer.CookRoots.AssetSourceRoots = MaterialCookAssetSourceRoots(inputs.ProjectAssets, inputs.ScanRoots);
+    for (const AssetManifestEntry& entry : manifest.entries)
+        namer.Entries.InsertOrAssign(entry.guid, &entry);
+
+    // The shipped scenes' and prefabs' own materials, by model. An override that names a material but not its
+    // model can draw it on any shipped mesh, so that material takes the union. A primitive draws a layout of
+    // kPrewarmMeshLayouts (PrimitiveGenerator gives position, normal, UV0 and tangents): its material needs no pair.
+    FlatMap<GUID, std::vector<OwnMaterialRecord>> ownMaterials;
+    std::vector<GUID> overrideMaterials;
+    for (const AssetManifestEntry& entry : manifest.entries)
+    {
+        if (entry.type != AssetType::Scene && entry.type != AssetType::Prefab)
+            continue;
+        for (const SceneAssetParser::MeshRendererRecord& record :
+             SceneAssetParser::ReadMeshRendererRecords(ParserExtraction::ReadFileBody(entry.sourcePath)))
+        {
+            const GUID material = ResolveSceneReference(registry, record.Material);
+            if (material.IsNull())
+                continue;
+            const GUID model = ResolveSceneReference(registry, record.Model);
+            if (model.IsNull() && record.Primitive.empty())
+                overrideMaterials.push_back(material);
+            else if (!model.IsNull())
+                ownMaterials.GetOrInsert(model).push_back(
+                    {record.MeshId, record.MeshName, record.MeshNameHash, material});
+        }
+    }
+
+    // Each shipped model, loaded once: every submesh with its slot material and with each record's own material.
+    std::vector<ShippedMeshDraw> draws;
+    uint32 modelsLoaded = 0;
+    for (const AssetManifestEntry& entry : manifest.entries)
+    {
+        if (entry.type != AssetType::Model || entry.sourcePath.empty())
+            continue;
+        const fs::path source = entry.sourcePath.is_relative() ? assetRoot / entry.sourcePath : entry.sourcePath;
+        ModelAsset model(entry.guid, source);
+        if (!model.Load())
+        {
+            m_Progress.warnings.push_back("Mesh layout walk: failed to load " + PathToUtf8(source) +
+                                          "; its materials can compile their shaders while the game runs.");
+            continue;
+        }
+        ++modelsLoaded;
+        const std::vector<GUID> slots = Engine::Renderer::ResolveModelSlotMaterials(entry.guid, model);
+        for (uint32 meshIndex = 0; meshIndex < model.GetMeshCount(); ++meshIndex)
+        {
+            const Mesh& mesh = model.GetMesh(meshIndex);
+            if (const std::optional<MeshLayoutMaterial> slot =
+                    NameSlotMaterial(namer, entry.guid, model, slots, mesh.MaterialIndex))
+                draws.push_back({*slot, RegisteredMeshLayout(mesh)});
+        }
+        const std::vector<OwnMaterialRecord>* records = ownMaterials.Find(entry.guid);
+        if (!records)
+            continue;
+        for (const OwnMaterialRecord& record : *records)
+        {
+            Components::MeshRenderer renderer{};
+            renderer.meshId = record.MeshId;
+            renderer.MeshNameId =
+                record.MeshName.empty() ? record.MeshNameHash : Components::HashMeshName(record.MeshName);
+            const uint32 meshIndex = Engine::Renderer::ResolveSubmeshIndex(entry.guid, model, renderer);
+            const std::optional<MeshLayoutMaterial> material = NameShippedMaterial(namer, record.Material);
+            if (material && meshIndex < model.GetMeshCount())
+                draws.push_back({*material, RegisteredMeshLayout(model.GetMesh(meshIndex))});
+        }
+    }
+
+    std::vector<MeshLayoutMaterial> unionMaterials;
+    size_t alwaysShipped = 0;
+    const size_t drawnPairs = ShippedMeshLayoutPairs(draws, {}).size();
+    for (const AssetManifestEntry& entry : manifest.entries)
+    {
+        std::string relative;
+        if (entry.type != AssetType::Material ||
+            !(entry.sourceAlias.empty() || entry.sourceAlias == kAssetSourceAliasProject) ||
+            !AssetPaths::TryMakeCanonicalRelativePath(assetRoot, entry.sourcePath, relative) ||
+            shipRules.Resolve(relative).Rule != ShipRule::Always)
+            continue;
+        if (const std::optional<MeshLayoutMaterial> material = NameShippedMaterial(namer, entry.guid))
+        {
+            unionMaterials.push_back(*material);
+            ++alwaysShipped;
+        }
+    }
+    for (const GUID& guid : overrideMaterials)
+    {
+        if (const std::optional<MeshLayoutMaterial> material = NameShippedMaterial(namer, guid))
+            unionMaterials.push_back(*material);
+    }
+
+    const std::vector<MeshLayoutPair> pairs = ShippedMeshLayoutPairs(draws, unionMaterials);
+    std::vector<std::string> unionNames;
+    for (const MeshLayoutMaterial& material : unionMaterials)
+        unionNames.push_back(material.Material);
+    std::ranges::sort(unionNames);
+    const auto distinctUnion = std::ranges::unique(unionNames);
+    unionNames.erase(distinctUnion.begin(), distinctUnion.end());
+    for (std::string& warning : namer.Warnings)
+        m_Progress.warnings.push_back(std::move(warning));
+    Logger::Log::Info("Build: Mesh layouts: {} pairs on {} layouts for {} materials; the union of {} materials "
+                      "({} always-ship, the rest of prefab overrides without their model) on {} layouts adds {} "
+                      "pairs; {} models loaded in {:.2f} s",
+                      pairs.size(), CountDistinct(pairs, [](const MeshLayoutPair& pair) { return pair.Layout; }),
+                      CountDistinct(pairs, [](const MeshLayoutPair& pair) { return pair.Material; }),
+                      unionNames.size(), alwaysShipped, ShippedExtraMeshLayouts(draws).size(),
+                      pairs.size() - drawnPairs, modelsLoaded,
+                      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+
+    const fs::path file = s.projectRoot / ".Build" / "mesh-layouts.txt";
+    std::error_code ec;
+    if (pairs.empty())
+    {
+        fs::remove(file, ec);
+        return {};
+    }
+    std::string error;
+    if (!WriteMeshLayoutPairs(file, pairs, error))
+    {
+        m_Progress.warnings.push_back(error);
+        return {};
+    }
+    return file;
+}
+
+bool BuildPipeline::CookMaterialVariants(const fs::path& contentRoot, const BuildSettings& s,
+                                         const AssetManifest& manifest, const ShipRules& shipRules)
 {
     const fs::path tool = FindMaterialVariantCook();
     if (tool.empty())
@@ -2010,19 +2378,19 @@ bool BuildPipeline::CookMaterialVariants(const fs::path& contentRoot, const Buil
             "build stages it there. Build the Editor target again, then export.");
         return false;
     }
-    const DesktopMaterialCookInputs inputs = MakeMaterialCookInputs(contentRoot, s);
+    DesktopMaterialCookInputs inputs = MakeMaterialCookInputs(contentRoot, s);
     if (!fs::is_directory(inputs.EngineShaders))
     {
         m_Progress.warnings.push_back("Material variant cook skipped: the export staged no engine shaders.");
         return true;
     }
+    inputs.WorldPassReach = WriteExportWorldPassReach(s, manifest);
+    inputs.MeshLayouts = WriteExportMeshLayouts(s, manifest, shipRules, inputs);
 
-    std::string command = "\"" + tool.generic_string() + "\"";
-    for (const std::string& argument : DesktopMaterialCookArguments(inputs))
-        command += " \"" + argument + "\"";
-    Logger::Log::Info("Build: material variant cook: {}", command);
+    const ProcessLaunch launch{.Executable = PathToUtf8(tool), .Arguments = DesktopMaterialCookArguments(inputs)};
+    Logger::Log::Info("Build: material variant cook: {}", CommandForLog(launch));
     RemoveMaterialCookOutputs(inputs.Cache);
-    const ShellProcessResult result = RunShellCommandImpl(command + " 2>&1", nullptr);
+    const ShellProcessResult result = RunProcess(launch);
     if (result.cancelled)
         return FailIfCancelled(), false;
     // A material that does not cook is reported, not fatal: the game compiles it on first use and
@@ -2048,7 +2416,7 @@ bool BuildPipeline::CookMaterialVariants(const fs::path& contentRoot, const Buil
         return false;
     }
     Logger::Log::Info("Build: staged {} cooked shader package(s) into '{}'", packages.size(),
-                      (contentRoot / ".Cache" / "Shaders").string());
+                      PathToUtf8(contentRoot / ".Cache" / "Shaders"));
     return true;
 }
 
@@ -2085,13 +2453,13 @@ bool BuildPipeline::CompileMetalLibraries([[maybe_unused]] const fs::path& conte
     if (!fs::is_regular_file(record))
     {
         Logger::Log::Info("Build: no Metal libraries: a development run of the game records its shader stages to '{}'",
-                          record.string());
+                          PathToUtf8(record));
         return true;
     }
     bool checkCancelled = false;
     const bool toolchainInstalled =
         IsExportRequirementInstalled(MetalToolchainRequirement(), [&](const std::string& command) {
-            const ShellProcessResult result = RunShellCommandImpl(command + " 2>&1", nullptr);
+            const ShellProcessResult result = RunShellCommand(command + " 2>&1", nullptr);
             checkCancelled |= result.cancelled;
             return result.exitCode;
         });
@@ -2128,11 +2496,21 @@ bool BuildPipeline::CompileMetalLibraries([[maybe_unused]] const fs::path& conte
         out.write(reinterpret_cast<const char*>(bake.Archive.data()), static_cast<std::streamsize>(bake.Archive.size()));
         if (!out)
             m_Progress.warnings.push_back("Metal libraries were compiled but could not be written to '" +
-                                          bundleCache.string() + "'");
+                                          PathToUtf8(bundleCache) + "'");
     }
-    Logger::Log::Info("Build: Metal libraries: {} recorded stages, {} found in shader files, {} compiled, {} bytes, "
-                      "{:.1f} s",
-                      bake.RecordedStages, bake.ResolvedStages, bake.CompiledStages, bake.Archive.size(),
+    // The device tries a stage that has no library again at run time, so the export goes on and names it.
+    for (const std::string& failed : bake.FailedStages)
+    {
+        const std::string message =
+            "Metal stage left out of the shipped libraries; it is compiled again at run time and can fail there too: " +
+            failed;
+        Logger::Log::Warning("Build: {}", message);
+        m_Progress.warnings.push_back(message);
+    }
+    Logger::Log::Info("Build: Metal libraries: {} recorded stages, {} found in shader files, {} compiled, {} left out, {} "
+                      "bytes, {:.1f} s",
+                      bake.RecordedStages, bake.ResolvedStages, bake.CompiledStages, bake.FailedStages.size(),
+                      bake.Archive.size(),
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 #endif
     return true;
@@ -2147,11 +2525,11 @@ bool BuildPipeline::RunMetalCompileJobs(std::span<const Rendering::MetalLibraryC
         for (const Rendering::MetalLibraryCompileJob& job : jobs)
             out << job.Source.string() << '\0' << job.Library.string() << '\0';
     }
-    const ShellProcessResult result = RunShellCommandImpl(MetalCompileCommand(jobList, flags), nullptr);
+    const ShellProcessResult result = RunShellCommand(MetalCompileCommand(jobList, flags), nullptr);
     if (result.cancelled)
         return false;
     if (result.exitCode != 0)
-        m_Progress.warnings.push_back("Some Metal libraries did not compile; those stages compile at run time:\n" +
+        m_Progress.warnings.push_back("Some Metal libraries did not compile; those stages are tried again at run time:\n" +
                                       OutputTail(result.output, 25));
     return true;
 }
@@ -2183,7 +2561,7 @@ bool BuildPipeline::CopyThirdPartyNotices(const fs::path& contentRoot, const Bui
         return false;
     }
 
-    Logger::Log::Info("Build: Copied third-party notices from '{}'", src.string());
+    Logger::Log::Info("Build: Copied third-party notices from '{}'", PathToUtf8(src));
     return true;
 }
 
@@ -2217,7 +2595,7 @@ bool BuildPipeline::CopyRuntimeDependencies(const fs::path& stagingDir, const Bu
     if (playerExe.empty())
     {
         m_Progress.errors.push_back(playerFiles.Executable + " not found in the " + s.platformName +
-                                    " Player build output " + playerBuildDir.generic_string() +
+                                    " Player build output " + PathToUtf8(playerBuildDir) +
                                     ": the Player build passed but left no executable there. Delete that folder, "
                                     "then build again.");
         return false;
@@ -2225,7 +2603,7 @@ bool BuildPipeline::CopyRuntimeDependencies(const fs::path& stagingDir, const Bu
 
     // The packaged executable takes the game name.
     const ExecutableFiles gameFiles = TargetExecutableFiles(s.platformName, s.playerConfig.gameName);
-    fs::copy_file(playerExe, stagingDir / gameFiles.Executable, fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(playerExe, stagingDir / PathFromUtf8(gameFiles.Executable), fs::copy_options::overwrite_existing, ec);
     if (ec)
     {
         m_Progress.errors.push_back("Failed to copy " + playerFiles.Executable + ": " + ec.message());
@@ -2238,14 +2616,15 @@ bool BuildPipeline::CopyRuntimeDependencies(const fs::path& stagingDir, const Bu
     if (!playerFiles.Symbols.empty() && PlayerBuildConfigIncludesDebugSymbols(s.buildConfiguration) &&
         fs::exists(playerSymbols, ec))
     {
-        fs::copy_file(playerSymbols, stagingDir / gameFiles.Symbols, fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(playerSymbols, stagingDir / PathFromUtf8(gameFiles.Symbols), fs::copy_options::overwrite_existing,
+                      ec);
         if (ec)
             Logger::Log::Warning("Build: Failed to copy {}: {}", playerFiles.Symbols, ec.message());
     }
 
     if (!fs::is_directory(s.runtimeDepsPath, ec))
     {
-        m_Progress.errors.push_back("Runtime deps directory not found: " + s.runtimeDepsPath.string());
+        m_Progress.errors.push_back("Runtime deps directory not found: " + PathToUtf8(s.runtimeDepsPath));
         return false;
     }
 
@@ -2314,51 +2693,19 @@ bool BuildPipeline::WriteGameConfig(const fs::path& stagingDir, const BuildSetti
 {
     const fs::path configPath = stagingDir / "game.config";
 
-    // Seed the shipped LOD default tier from the engine's live import settings
-    // (the editor seeds these from the open project's SettingsStore). The Player
-    // reads them back at boot; per-asset overrides ship in the manifest kv.
+    // The caller's config holds the project's authored settings (LoadProjectGameConfig), never the
+    // session's live engine state: a tweak left standing in the Editor must not bake into the game.
     GameConfig cfg = s.playerConfig;
 
     // scriptAssemblyPath must name what THIS build actually staged — the Player
-    // loads exactly this file and never compiles. The default ("Managed/
-    // UserScripts.dll") predates the pipeline and matches nothing; leaving it
-    // (or any stale value) makes the packaged Player error at boot or, worse
-    // historically, fall into the dev compile path.
+    // loads exactly this file and never compiles. A stale value from the
+    // project's player config makes the packaged Player error at boot.
     std::error_code scriptsEc;
     const std::string scriptsFileName(ScriptingPaths::kScriptsAssemblyFileName);
     if (fs::exists(stagingDir / "Managed" / scriptsFileName, scriptsEc))
         cfg.scriptAssemblyPath = "Managed/" + scriptsFileName;
     else
         cfg.scriptAssemblyPath.clear(); // no managed scripts staged (none, or NativeAOT)
-
-    const LODImportSettings& lod = GetLODImportSettings();
-    cfg.lod.autoGenerate = lod.AutoGenerateOnImport;
-    cfg.lod.count = lod.Config.LodCount;
-    cfg.lod.borderRule = static_cast<uint32_t>(lod.Config.BorderRule);
-    for (uint32_t i = 0; i < 4u; ++i)
-    {
-        cfg.lod.ratios[i] = lod.Config.TargetRatios[i];
-        cfg.lod.errors[i] = lod.Config.TargetError[i];
-    }
-
-    // Runtime LOD selection ships from the project's AUTHORED settings, not
-    // from live engine state the way the import defaults above do: the settings
-    // page and the debug server both poke RenderServices directly, so a
-    // diagnostic tweak left standing in the session would otherwise bake into
-    // the game.
-    cfg.lodSelection = Rendering::LodProjectSettings::Load(s.projectRoot);
-
-    // Engine-wide AA + render scale ship from the AUTHORED settings for the
-    // same reason as the LOD selection above: the settings page and the debug
-    // server poke RenderServices directly, so a diagnostic tweak left standing
-    // in the session would otherwise bake into the game.
-    cfg.renderQuality = Rendering::AntiAliasingProjectSettings::Load(s.projectRoot);
-
-    // The render layer names a game's RenderLayers.Find answers with.
-    cfg.renderLayerNames = Rendering::RenderLayerNames::Load(s.projectRoot);
-
-    // The game UI scale policy authored in the project settings.
-    cfg.uiScale = UIScaleProjectSettings::Load(s.projectRoot);
 
     if (!SaveGameConfig(configPath, cfg))
     {
@@ -2375,6 +2722,21 @@ bool BuildPipeline::WriteGameConfig(const fs::path& stagingDir, const BuildSetti
 // StageAssetManifest
 // ---------------------------------------------------------------------------
 
+namespace
+{
+using ManifestStores = FlatMap<std::string, std::unique_ptr<AssetDatabase::AssetStore_TextJsonl>>;
+
+// The manifest store of one output root ("" is the project), made on first use. It is written and
+// never loaded, so it has no parse pool.
+AssetDatabase::AssetStore_TextJsonl& ManifestStoreFor(ManifestStores& stores, const std::string& alias)
+{
+    std::unique_ptr<AssetDatabase::AssetStore_TextJsonl>& store = stores.GetOrInsert(alias);
+    if (!store)
+        store = std::make_unique<AssetDatabase::AssetStore_TextJsonl>(nullptr);
+    return *store;
+}
+} // namespace
+
 bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetManifest& manifest)
 {
     // Ship the authoritative GUID<->path identity as flat, read-only JSONL
@@ -2389,13 +2751,13 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
     // preserved exactly.
     //
     // Store per output root: "" = the project manifest.
-    std::map<std::string, AssetDatabase::AssetStore_TextJsonl> stores;
+    ManifestStores stores;
     const std::string assetsPrefix = "Assets/";
 
     // Copy runtime settings from the same catalog the asset readers use.
     const auto& assetManager = EngineCore::GetInstance().GetAssetManager();
     const AssetRegistry& registry = assetManager.GetRegistry();
-    const auto textureUsages = CollectPackagedTextureUsages(contentRoot, manifest, assetManager);
+    const auto textureBindings = CollectPackagedTextureBindings(contentRoot, manifest, assetManager);
     uint32_t metadataAssets = 0;
     uint32_t fbxKvAssets = 0;
 
@@ -2413,16 +2775,15 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
         {
             const std::string packagePrefix =
                 "Packages/" + entry.sourceAlias + "/" + assetsPrefix;
-            if (rel.rfind(packagePrefix, 0) == 0)
+            if (rel.starts_with(packagePrefix))
                 rel.erase(0, packagePrefix.size());
         }
-        else if (rel.rfind(assetsPrefix, 0) == 0)
+        else if (rel.starts_with(assetsPrefix))
         {
             rel.erase(0, assetsPrefix.size());
         }
-        // Written here and never loaded, so no parse pool.
         AssetDatabase::AssetStore_TextJsonl& store =
-            stores.try_emplace(isPackageEntry ? entry.sourceAlias : std::string(), nullptr).first->second;
+            ManifestStoreFor(stores, isPackageEntry ? entry.sourceAlias : std::string());
 
         // Store the path FIELD case-preserved (NormalizeCanonicalPath:
         // forward-slash + lexically-normal, real on-disk case) — the packaged
@@ -2450,9 +2811,8 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
         // cook below and the Player resolve their inputs from these same bytes.
         if (entry.type == AssetType::Texture)
         {
-            const auto usage = textureUsages.find(entry.guid);
-            StageTextureImportMetadata(registry, entry,
-                usage == textureUsages.end() ? TextureCookUsage::Auto : usage->second, record);
+            const PackagedTextureBinding* binding = textureBindings.Find(entry.guid);
+            StageTextureImportMetadata(registry, entry, binding ? *binding : PackagedTextureBinding{}, record);
         }
 
         // Model geometry depends on loader options resolved from
@@ -2467,12 +2827,11 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
         {
             const FbxLoaderOptions resolved = ResolveFbxLoaderOptions(entry.sourcePath);
             const FbxLoaderOptions defaults{};
-            float bakeDeg[3];
-            resolved.Axis.EffectiveBakeRotationDeg(bakeDeg);
+            const Mathematics::Vector3 bakeDeg = resolved.Axis.EffectiveBakeRotationDeg();
             const bool bakeNonZero =
-                std::fabs(bakeDeg[0]) > 1.0e-5f ||
-                std::fabs(bakeDeg[1]) > 1.0e-5f ||
-                std::fabs(bakeDeg[2]) > 1.0e-5f;
+                std::fabs(bakeDeg.x) > 1.0e-5f ||
+                std::fabs(bakeDeg.y) > 1.0e-5f ||
+                std::fabs(bakeDeg.z) > 1.0e-5f;
             const bool bakeOn = resolved.Axis.AnyBakeRotationEnabled() || bakeNonZero;
             const bool mirrorsNonDefault =
                 resolved.Axis.MirrorAxis[0] != defaults.Axis.MirrorAxis[0] ||
@@ -2504,21 +2863,16 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
                                   static_cast<double>(resolved.Axis.BakeRotationDeg[1]),
                                   static_cast<double>(resolved.Axis.BakeRotationDeg[2]));
                     record.kv[FbxLoaderOptions::kBakeRotationKey] = bake;
-                    char axes[8];
-                    std::snprintf(axes, sizeof(axes), "%d,%d,%d",
-                                  resolved.Axis.BakeRotationAxisEnabled[0] ? 1 : 0,
-                                  resolved.Axis.BakeRotationAxisEnabled[1] ? 1 : 0,
-                                  resolved.Axis.BakeRotationAxisEnabled[2] ? 1 : 0);
-                    record.kv[FbxLoaderOptions::kBakeRotationAxesKey] = axes;
+                    record.kv[FbxLoaderOptions::kBakeRotationAxesKey] =
+                        std::format("{},{},{}", resolved.Axis.BakeRotationAxisEnabled[0] ? 1 : 0,
+                                    resolved.Axis.BakeRotationAxisEnabled[1] ? 1 : 0,
+                                    resolved.Axis.BakeRotationAxisEnabled[2] ? 1 : 0);
                 }
                 if (mirrorsNonDefault)
                 {
-                    char mirrors[8];
-                    std::snprintf(mirrors, sizeof(mirrors), "%d,%d,%d",
-                                  resolved.Axis.MirrorAxis[0] ? 1 : 0,
-                                  resolved.Axis.MirrorAxis[1] ? 1 : 0,
-                                  resolved.Axis.MirrorAxis[2] ? 1 : 0);
-                    record.kv[FbxLoaderOptions::kMirrorAxesKey] = mirrors;
+                    record.kv[FbxLoaderOptions::kMirrorAxesKey] =
+                        std::format("{},{},{}", resolved.Axis.MirrorAxis[0] ? 1 : 0, resolved.Axis.MirrorAxis[1] ? 1 : 0,
+                                    resolved.Axis.MirrorAxis[2] ? 1 : 0);
                 }
                 ++fbxKvAssets;
             }
@@ -2532,9 +2886,9 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
     // The project manifest always ships (even empty — the Player's packaged
     // mount detection keys off its presence); package manifests only where a
     // package staged assets.
-    stores.try_emplace(std::string(), nullptr);
+    ManifestStoreFor(stores, std::string());
 
-    for (auto& [alias, store] : stores)
+    for (const auto& [alias, store] : stores)
     {
         std::error_code ec;
         const fs::path assetsRoot = alias.empty()
@@ -2544,18 +2898,18 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
         const fs::path manifestPath = assetsRoot / ".assetmanifest";
 
         std::string err;
-        if (!store.SaveToFile(manifestPath, &err))
+        if (!store->SaveToFile(manifestPath, &err))
         {
             m_Progress.errors.push_back("Failed to write .assetmanifest: " + err);
             Logger::Log::Error("Build: Failed to write .assetmanifest '{}': {}",
-                               manifestPath.generic_string(), err);
+                               PathToUtf8(manifestPath), err);
             return false;
         }
     }
 
     Logger::Log::Info(
         "Build: Wrote .assetmanifest x{} ({} entries total, {} with runtime settings, {} with resolved FBX options)",
-        stores.size(), manifest.entries.size(), metadataAssets, fbxKvAssets);
+        stores.Size(), manifest.entries.size(), metadataAssets, fbxKvAssets);
     return true;
 }
 
@@ -2563,24 +2917,59 @@ bool BuildPipeline::StageAssetManifest(const fs::path& contentRoot, const AssetM
 // CookMeshLODs
 // ---------------------------------------------------------------------------
 
-bool BuildPipeline::CookMeshLODs(const fs::path& contentRoot, const AssetManifest& manifest)
+namespace
 {
-    // Bake a .gelod per LOD-enabled model into <content>/Assets/.lod/<guid>.gelod
-    // — the sibling tree ModelAsset::PlayerLodCacheFile addresses at runtime. The
-    // Player validates the header key + geometry bounds and consumes the cooked
-    // indices with meshopt compiled out; a missing/invalid file degrades to
-    // runtime generation (Phase-A behaviour). All work is at build time.
-    if (!IsMeshLODGenerationAvailable())
-    {
-        Logger::Log::Info("Build: LOD cook skipped — meshoptimizer not compiled in");
-        return true;
-    }
 
+// `file` as the export's messages show it: relative to the asset root in its spelling on disk, else the full path.
+std::string ShownAssetPath(const fs::path& assetRoot, const fs::path& file)
+{
+    const fs::path absolute = file.is_relative() ? assetRoot / file : file;
+    const std::string relative = ShipRules::SpelledRelativePath(assetRoot, absolute);
+    return relative.empty() ? PathToUtf8(absolute) : relative;
+}
+
+// The error of a shipped model that does not load: the model, the loader's reason when it gives one, and the
+// shipped assets that use it.
+std::string DescribeUnloadableModel(const AssetManifestEntry& model, std::string_view loadFailure,
+                                    const AssetManifest& manifest)
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    const fs::path& assetRoot = engine.GetResolvedAssetRoot();
+    // The users come from each shipped entry's file, as the asset collection reads them: the dependency index is
+    // lazy, and a caller that must be right re-extracts (AssetRegistry::RefreshDependencies).
+    AssetRegistry& registry = engine.GetAssetManager().GetRegistry();
+    std::vector<std::string> users;
+    for (const AssetManifestEntry& entry : manifest.entries)
+    {
+        const Vector<GUID> targets = registry.RefreshDependencies(entry.guid);
+        if (std::ranges::find(targets, model.guid) != targets.end())
+            users.push_back(ShownAssetPath(assetRoot, entry.sourcePath));
+    }
+    std::ranges::sort(users);
+    std::string sentence = ShownAssetPath(assetRoot, model.sourcePath) + " does not load, so the export cannot cook its LODs";
+    if (loadFailure.empty())
+        sentence += ". The log names the cause.";
+    else
+        sentence += ": " + std::string(loadFailure) + (loadFailure.ends_with('.') ? "" : ".");
+    if (users.empty())
+        return sentence + " Fix or replace the file.";
+    return sentence + " " + Join(users, ", ", " and ") + (users.size() == 1 ? " uses" : " use") +
+           " it. Fix or replace the file, or remove the reference.";
+}
+
+} // namespace
+
+bool BuildPipeline::CookMeshLODs(const fs::path& contentRoot, const AssetManifest& manifest,
+                                 std::vector<fs::path>& cookedFiles)
+{
+    // Bake a .gelod per LOD-enabled model into <content>/Assets/.lod/<guid>.gelod, the file
+    // ModelAsset::PlayerLodCacheFile names. The Player validates the header key and geometry bounds and
+    // consumes the cooked indices with meshopt compiled out. All work is at build time.
     AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
     const fs::path lodDir = contentRoot / "Assets" / ".lod";
 
-    uint32_t cooked = 0;
-    uint32_t skippedNoLods = 0;
+    uint32_t withLevels = 0;
+    uint32_t withoutLevels = 0;
     uint64_t totalBytes = 0;
     for (const auto& entry : manifest.entries)
     {
@@ -2597,29 +2986,41 @@ bool BuildPipeline::CookMeshLODs(const fs::path& contentRoot, const AssetManifes
         fs::path srcAbs = entry.sourcePath;
         if (srcAbs.is_relative())
             srcAbs = EngineCore::GetInstance().GetResolvedAssetRoot() / srcAbs;
+        if (!IsMeshLODGenerationAvailable())
+        {
+            m_Progress.errors.push_back("Cannot cook the LODs of '" + PathToUtf8(srcAbs) +
+                                        "': this Editor is built without meshoptimizer. Use an Editor built with "
+                                        "it, or turn LOD generation off for the model.");
+            return false;
+        }
 
+        // Every manifest entry ships, so a model that does not load here would not load in the shipped game either.
         ModelAsset model(entry.guid, srcAbs);
         if (!model.Load())
         {
-            m_Progress.warnings.push_back("LOD cook: failed to load " + srcAbs.string());
-            continue;
+            m_Progress.errors.push_back(DescribeUnloadableModel(entry, model.GetLoadFailure(), manifest));
+            return false;
         }
 
         const fs::path outFile = lodDir / (entry.guid.ToString() + ".gelod");
         const uint64_t bytes = model.CookLODCache(lod.Config, lod.GenerateSkinned, outFile);
-        if (bytes > 0)
+        if (bytes == 0)
         {
-            ++cooked;
-            totalBytes += bytes;
+            m_Progress.errors.push_back("Cannot write the LOD cache '" + PathToUtf8(outFile) + "' of '" +
+                                        PathToUtf8(srcAbs) + "'. Free disk space or make the export folder "
+                                        "writable, then export again.");
+            return false;
         }
+        cookedFiles.push_back(outFile);
+        totalBytes += bytes;
+        if (std::ranges::any_of(model.GetMeshes(), [](const Mesh& mesh) { return !mesh.ExtraLODs.empty(); }))
+            ++withLevels;
         else
-        {
-            ++skippedNoLods;
-        }
+            ++withoutLevels;
     }
 
-    Logger::Log::Info("Build: Cooked LOD cache for {} models ({} skipped, no LODs), {} bytes -> '{}'",
-                      cooked, skippedNoLods, totalBytes, lodDir.generic_string());
+    Logger::Log::Info("Build: Cooked LOD caches for {} models ({} with no levels), {} bytes -> '{}'",
+                      withLevels + withoutLevels, withoutLevels, totalBytes, PathToUtf8(lodDir));
     return true;
 }
 
@@ -2635,7 +3036,7 @@ bool BuildPipeline::FinalizeOutput(const fs::path& stagingDir, const fs::path& o
         FailIfCancelled();
         return false;
     }
-    Logger::Log::Info("Build: Output finalized at '{}'", outputDir.string());
+    Logger::Log::Info("Build: Output finalized at '{}'", PathToUtf8(outputDir));
     return true;
 }
 

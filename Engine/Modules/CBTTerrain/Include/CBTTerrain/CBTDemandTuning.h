@@ -52,9 +52,9 @@ inline constexpr uint32_t kOffFrustumKeepStepsPerOctave = 2u;
 // the keep step only for the ground wholly behind the eye (CBTClassifyDesc::BehindEye).
 inline constexpr uint32_t kOffFrustumKeepSteps = 24u;
 // Steps per update while occupancy is also at or above kCBTSaturatedOccupancy (0.98, where splits are
-// rolled back and in-view refinement waits), so a view that does not fit spends fewer updates full:
+// refused and in-view refinement waits), so a view that does not fit spends fewer updates full:
 // measured from roots, 10 full updates became 5 (20 m, 89 degrees down). A stride of 4 overshot: the
-// same view settled three steps deeper with 2.3 times the rollbacks. One step per update below 0.98.
+// same view settled three steps deeper with 2.3 times the refused splits. One step per update below 0.98.
 inline constexpr uint32_t kOffFrustumKeepSaturatedStride = 2u;
 
 // DemandTuning.z = kEdgeRescueTpeMul * Screen.z: the flat-disc edge rescue's projected-edge

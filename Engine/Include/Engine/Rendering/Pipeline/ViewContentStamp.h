@@ -26,10 +26,8 @@ struct ViewContentStamp
     /// The stamp of `worldId` for this frame. A world id of 0 gives a stamp that certifies nothing.
     static ViewContentStamp Capture(const RenderServices& rs, uint64_t worldId);
 
-    /// True when the view renders the same scene as the frame of `previous`: a known world with
-    /// the same content, captured on the next app frame, the same unjittered view-projection, and
-    /// nothing in view that moves (`viewHasMovers` is ViewMotionVectors::ViewHasMovers for the view
-    /// on this frame).
+    /// True for a known world with the same content on the next app frame, the same render origin sector
+    /// and unjittered viewProjRel, and nothing in view that moves (ViewMotionVectors::ViewHasMovers).
     static bool ViewIsStill(const ViewContentStamp& previous, const ViewContentStamp& current,
                             const Rendering::CameraData& previousCamera,
                             const Rendering::CameraData& currentCamera, bool viewHasMovers);

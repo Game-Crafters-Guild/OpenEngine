@@ -81,9 +81,7 @@ ConvertedModelMaterial ModelMaterialBridge::Convert(const GUID& modelGuid,
 
     MaterialDocument& doc = result.document;
     doc.schemaVersion = 3;
-    doc.materialName = material.Name.empty()
-                           ? ("EmbeddedMaterial_" + std::to_string(materialIndex))
-                           : std::string(material.Name.c_str());
+    doc.materialName = SlotName(material, materialIndex);
 
     // Lighting model: glTF materials are PBR by default.
     doc.lightingModel = "StandardPBR";
@@ -172,6 +170,12 @@ ConvertedModelMaterial ModelMaterialBridge::Convert(const GUID& modelGuid,
     }
 
     return result;
+}
+
+std::string ModelMaterialBridge::SlotName(const ImportedMaterialData& material, uint32_t materialIndex)
+{
+    return material.Name.empty() ? "EmbeddedMaterial_" + std::to_string(materialIndex)
+                                 : std::string(material.Name.c_str());
 }
 
 std::string_view ModelMaterialBridge::SurfaceShaderOf(const ImportedMaterialData& material)

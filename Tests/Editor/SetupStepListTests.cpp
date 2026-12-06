@@ -1,16 +1,21 @@
 // The setup step list: the summary head, one row per step from its row layout, the step's mark,
-// name and finding, the fix in an error or warning notice only for a failed or warning step, and no
-// row of an earlier check after SetSteps.
+// name and finding, the fix in an error or warning notice only for a failed or warning step, no
+// row of an earlier check after SetSteps, and a narrow list that puts the detail below the name.
 
 #include <gtest/gtest.h>
 
+#include "InspectorLayoutFixture.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/SetupStepList.h"
+#include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -132,4 +137,61 @@ TEST(SetupStepList, TheHeadShowsTheSummaryAndCheckAgainCallsBack)
     ASSERT_NE(checkAgain, nullptr);
     checkAgain->TriggerClick();
     EXPECT_EQ(clicks, 1);
+}
+
+namespace
+{
+
+// Layout rounds to a fraction of a pixel; edges are compared to this tolerance.
+constexpr float kLayoutTolerance = 0.5f;
+// The step list in the Settings column at its default width.
+constexpr uint32_t kSettingsColumnW = 268;
+// A step list wide enough for the name and the detail side by side.
+constexpr uint32_t kWideListW = 600;
+
+// The failed row's name and detail column, laid out in a list `width` wide with the editor's sheets;
+// false with the fixture's reason when it did not build.
+bool LayOutFailedRow(InspectorLayoutTesting::InspectorLayoutFixture& fixture, uint32_t width, const UIElement*& name,
+                     const UIElement*& detail)
+{
+    auto root = std::make_unique<UIElement>();
+    root->Style().Set(Style::Width, StyleLength::Px(static_cast<float>(width)));
+    auto list = std::make_unique<SetupStepList>();
+    list->SetSteps(FailedProgram());
+    const SetupStepList* shown = list.get();
+    root->AddChild(std::move(list));
+    fixture.ExtraSheets = {"Assets/UI/controls/SetupStepList/SetupStepList.css",
+                           "Assets/UI/controls/InspectorNotice/InspectorNotice.css"};
+    if (!fixture.Build(std::move(root)))
+        return false;
+    const auto& rows = RowsOf(*shown);
+    if (rows.empty())
+        return false;
+    name = FindWithClass(*rows[0], "setup-step-name");
+    detail = FindWithClass(*rows[0], "setup-step-detail");
+    return name && detail;
+}
+
+} // namespace
+
+// Issue #6462: in the Settings column (268 px) a step's finding and fix take the row's whole width
+// below its name, so a fix reads in lines of several words; in a wide list they sit beside the name.
+TEST(SetupStepListLayout, InANarrowListTheDetailSitsBelowTheNameAcrossTheRow)
+{
+    InspectorLayoutTesting::InspectorLayoutFixture narrow;
+    const UIElement* name = nullptr;
+    const UIElement* detail = nullptr;
+    if (!LayOutFailedRow(narrow, kSettingsColumnW, name, detail))
+        GTEST_SKIP() << narrow.Diagnostic;
+    ASSERT_GT(name->GetLayoutHeight(), 0.0f) << "no text measured";
+    EXPECT_GE(detail->GetLayoutY(), name->GetLayoutY() + name->GetLayoutHeight() - kLayoutTolerance)
+        << "the detail sits below the name";
+    EXPECT_GT(detail->GetLayoutWidth(), 0.8f * static_cast<float>(kSettingsColumnW))
+        << "the detail takes the row's width, not a column beside the name";
+
+    InspectorLayoutTesting::InspectorLayoutFixture wide;
+    if (!LayOutFailedRow(wide, kWideListW, name, detail))
+        GTEST_SKIP() << wide.Diagnostic;
+    EXPECT_NEAR(detail->GetLayoutY(), name->GetLayoutY(), kLayoutTolerance) << "the detail sits beside the name";
+    EXPECT_GE(detail->GetLayoutX(), name->GetLayoutX() + name->GetLayoutWidth() - kLayoutTolerance);
 }

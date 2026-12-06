@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "Editor/EditorTreeTitleIconVars.h"
+#include "Editor/Entities/EditorComponentTraits.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityIcon.h"
 #include "Editor/Registries/EditorPluginRegistry.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
@@ -12,16 +13,22 @@
 #include "Picking/PickRootResolver.h"
 #include "EditorChangeNotifications.h"
 #include "Prefabs/PrefabHierarchyRows.h"
+#include "Prefabs/PrefabService.h"
 
 #include "AssetCore/GUID.h"
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Components/AssetRef.h"
 #include "Components/Hierarchy.h"
+#include "Components/Name.h"
 #include "Components/PrefabInstance.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Memory/AllocationCountScope.h"
 #include "Types/StringUtils.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIElement.h"
@@ -29,6 +36,7 @@
 #include "UI/UIStyle.h"
 #include "UIRgTestHarness.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -143,6 +151,30 @@ bool ShowsMemberBadge(const GameEngine::UIElement& title)
     return image.HasImage && image.Source.Value.ends_with("prefab-member-badge.svg") && image.Tint == kPrefabTeal;
 }
 
+GameEngine::Editor::EditorChangeNotifications& HierarchyNotifications()
+{
+    static GameEngine::Editor::EditorChangeNotifications s_Notifications;
+    return s_Notifications;
+}
+
+void DecorateEntityRow(World& world, EntityHandle entity, GameEngine::UIElement& row)
+{
+    GameEngine::Editor::HierarchyRowParts parts{row, nullptr};
+    GameEngine::Editor::ApplyHierarchyRowDecorations(world, entity, parts);
+}
+
+EntityHandle FirstChildOfParent(World& world, EntityHandle parent)
+{
+    EntityHandle child;
+    world.Query<GameEngine::ECS::Read<Parent>>().IncludeDisabled().Each(
+        [&child, parent](EntityHandle entity, const Parent& link)
+        {
+            if (link.Entity == parent && !child.IsValid())
+                child = entity;
+        });
+    return child;
+}
+
 class PrefabHierarchyTests : public ::testing::Test
 {
   protected:
@@ -158,8 +190,77 @@ class PrefabHierarchyTests : public ::testing::Test
             config.EnableEditor = true;
             ASSERT_TRUE(engine.Initialize(config));
         }
-        static GameEngine::Editor::EditorChangeNotifications s_Notifications;
-        GameEngine::Editor::RegisterPrefabEditor(s_Notifications, nullptr, nullptr, {}, {});
+        GameEngine::Editor::RegisterPrefabEditor(HierarchyNotifications(), nullptr, nullptr, {}, {});
+        m_AssetFolder = engine.GetAssetManager().GetAssetRoot() /
+                        ("ge_prefab_hierarchy_" +
+                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    }
+
+    void TearDown() override
+    {
+        std::error_code error;
+        std::filesystem::remove_all(m_AssetFolder, error);
+    }
+
+    std::filesystem::path WriteAsset(const std::string& relativePath, std::string_view text)
+    {
+        const std::filesystem::path path = (m_AssetFolder / relativePath).lexically_normal();
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream(path, std::ios::binary) << text;
+        EXPECT_TRUE(GameEngine::EngineCore::GetInstance().GetAssetManager().GetRegistry().RegisterAssetByPath(path).IsOk());
+        return path;
+    }
+
+    EntityHandle PlacePrefabAtOrigin(World& world, const std::filesystem::path& file)
+    {
+        GameEngine::Components::Transform transform{};
+        transform.SetIdentity();
+        return GameEngine::Editor::PrefabService(GameEngine::EngineCore::GetInstance().GetAssetManager())
+            .Place(world, file, transform, {});
+    }
+
+    std::uint64_t MeasureDecorateAllocations(const std::filesystem::path& prefabFile, std::size_t instanceCount,
+                                             std::size_t unrelatedParentPairs)
+    {
+        World world;
+        std::vector<EntityHandle> roots;
+        std::vector<EntityHandle> lids;
+        roots.reserve(instanceCount);
+        lids.reserve(instanceCount);
+        for (std::size_t instanceIndex = 0; instanceIndex < instanceCount; ++instanceIndex)
+        {
+            const EntityHandle root = PlacePrefabAtOrigin(world, prefabFile);
+            EXPECT_TRUE(root.IsValid());
+            const EntityHandle lid = FirstChildOfParent(world, root);
+            EXPECT_TRUE(lid.IsValid());
+            roots.push_back(root);
+            lids.push_back(lid);
+        }
+        for (std::size_t pairIndex = 0; pairIndex < unrelatedParentPairs; ++pairIndex)
+        {
+            const EntityHandle parent = world.CreateEntity();
+            const EntityHandle child = world.CreateEntity();
+            world.AddComponentImmediate(child, Parent{parent});
+        }
+
+        GameEngine::UIElement row;
+        DecorateEntityRow(world, roots.front(), row);
+        EXPECT_TRUE(row.HasClass("hierarchy-prefab-root"));
+
+        GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        for (std::size_t instanceIndex = 1; instanceIndex < roots.size(); ++instanceIndex)
+        {
+            DecorateEntityRow(world, roots[instanceIndex], row);
+            EXPECT_TRUE(row.HasClass("hierarchy-prefab-root"));
+            EXPECT_FALSE(row.HasClass("hierarchy-prefab-overridden"));
+            EXPECT_FALSE(row.HasClass("hierarchy-prefab-added"));
+
+            DecorateEntityRow(world, lids[instanceIndex], row);
+            EXPECT_TRUE(row.HasClass("hierarchy-prefab-member"));
+            EXPECT_FALSE(row.HasClass("hierarchy-prefab-overridden"));
+            EXPECT_FALSE(row.HasClass("hierarchy-prefab-added"));
+        }
+        return scope.Count();
     }
 
     // An entity that renders `model`, under `parent` when it is valid.
@@ -182,6 +283,7 @@ class PrefabHierarchyTests : public ::testing::Test
     }
 
     World m_World;
+    std::filesystem::path m_AssetFolder;
 };
 
 TEST_F(PrefabHierarchyTests, APickInsideAnInstanceClimbsToItsRoot)
@@ -226,10 +328,10 @@ TEST_F(PrefabHierarchyTests, AnInstanceRootRowShowsThePrefabGlyphOverItsModel)
 
 TEST(PrefabHierarchyGlyphTint, TheRowClassTintsTheInstanceGlyph)
 {
-    std::unique_ptr<GameEngine::Rendering::IDevice> device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    GameEngine::UIManager ui(device.get());
+    GameEngine::UIManager ui(device);
     AddThemeSheets(ui);
     if (HasFatalFailure())
         return;
@@ -242,10 +344,10 @@ TEST(PrefabHierarchyGlyphTint, TheRowClassTintsTheInstanceGlyph)
 // A member rests in the full teal with the badge on its glyph, also when selected; the root has no badge.
 TEST(PrefabHierarchyGlyphTint, AMemberRowShowsAFullTealNameAndABadgeOnItsGlyph)
 {
-    std::unique_ptr<GameEngine::Rendering::IDevice> device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    GameEngine::UIManager ui(device.get());
+    GameEngine::UIManager ui(device);
     AddThemeSheets(ui);
     if (HasFatalFailure())
         return;
@@ -288,10 +390,10 @@ TEST(PrefabHierarchyGlyphTint, AMemberRowShowsAFullTealNameAndABadgeOnItsGlyph)
 // glyph, and leaves the name where a row without the badge puts it.
 TEST(PrefabHierarchyGlyphTint, TheMemberBadgeFollowsTheGlyphAtEveryIconSize)
 {
-    std::unique_ptr<GameEngine::Rendering::IDevice> device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    GameEngine::UIManager ui(device.get());
+    GameEngine::UIManager ui(device);
     AddThemeSheets(ui);
     if (HasFatalFailure())
         return;
@@ -330,10 +432,10 @@ TEST(PrefabHierarchyGlyphTint, TheMemberBadgeFollowsTheGlyphAtEveryIconSize)
 // dot, so it is not drawn: the teal name alone marks the member, and the name stays where it is.
 TEST(PrefabHierarchyGlyphTint, UnderTwentyPixelsAMemberRowShowsNoBadge)
 {
-    std::unique_ptr<GameEngine::Rendering::IDevice> device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    GameEngine::UIManager ui(device.get());
+    GameEngine::UIManager ui(device);
     AddThemeSheets(ui);
     if (HasFatalFailure())
         return;
@@ -398,4 +500,120 @@ TEST_F(PrefabHierarchyTests, TheMenuOnAnInstanceListsCreatePrefabAndNoUnimplemen
     EditorTesting::RecordingContextMenu memberMenu;
     memberBuilder.Build(&memberMenu);
     EXPECT_FALSE(memberMenu.IsEnabled("Unpack")) << "a member is no instance root";
+}
+
+// Binding prefab rows costs each instance's subtree after the parent index warms once: unrelated
+// parented entities in the world add no allocations to decorating the remaining bound rows.
+TEST_F(PrefabHierarchyTests, DecoratingPrefabRowsCostDoesNotGrowWithUnrelatedParentedEntities)
+{
+    constexpr std::size_t kInstanceCount = 10;
+    constexpr std::size_t kUnrelatedParentPairs = 400;
+    constexpr std::string_view kCrateText = "[prefab version=1]\n"
+                                            "[entity id=\"root\"]\n"
+                                            "[entity id=\"lid\" parent=\"root\"]\n"
+                                            "Name.value = \"Lid\"\n";
+    const std::filesystem::path crateFile = WriteAsset("Props/Crate.prefab", kCrateText);
+
+    // Warm the description cache capacity before comparing a small world with a bystander-heavy world.
+    (void)MeasureDecorateAllocations(crateFile, kInstanceCount, 0);
+
+    const std::uint64_t allocationsAlone = MeasureDecorateAllocations(crateFile, kInstanceCount, 0);
+    const std::uint64_t allocationsWithBystanders =
+        MeasureDecorateAllocations(crateFile, kInstanceCount, kUnrelatedParentPairs);
+    EXPECT_EQ(allocationsWithBystanders, allocationsAlone)
+        << "unrelated parented entities added allocations to DecoratePrefabRow";
+}
+
+// Nested prefabs, added entities, reparenting, member destruction, overrides and world switches all
+// decorate with current parent lists and no stale markers.
+TEST_F(PrefabHierarchyTests, DecoratingPrefabRowsReflectsParentEditsNestedPrefabsAndWorldSwitches)
+{
+    WriteAsset("Props/Wheel.prefab", "[prefab version=1]\n"
+                                     "[entity id=\"root\"]\n"
+                                     "[entity id=\"hub\" parent=\"root\"]\n"
+                                     "Name.value = \"Hub\"\n");
+    const std::string wheelPath = m_AssetFolder.filename().generic_string() + "/Props/Wheel.prefab";
+    const std::filesystem::path cartFile =
+        WriteAsset("Props/Cart.prefab", "[prefab version=1]\n"
+                                        "[resource id=\"wheel\" path=\"" +
+                                            wheelPath +
+                                            "\"]\n"
+                                            "[entity id=\"root\"]\n"
+                                            "[prefab id=\"wheel\" source=\"wheel\" parent=\"root\"]\n");
+
+    World world;
+    const EntityHandle plain = world.CreateEntity();
+    const EntityHandle cart = PlacePrefabAtOrigin(world, cartFile);
+    ASSERT_TRUE(cart.IsValid());
+    const EntityHandle wheel = FirstChildOfParent(world, cart);
+    ASSERT_TRUE(wheel.IsValid());
+    const EntityHandle hub = FirstChildOfParent(world, wheel);
+    ASSERT_TRUE(hub.IsValid());
+
+    GameEngine::UIElement row;
+    DecorateEntityRow(world, plain, row);
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-root"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-member"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-overridden"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-added"));
+
+    DecorateEntityRow(world, cart, row);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-root"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-member"));
+
+    DecorateEntityRow(world, wheel, row);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-root"));
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-member"));
+
+    DecorateEntityRow(world, hub, row);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-member"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-overridden"));
+
+    // Add a child and grandchild under the nested member, then notify structure change.
+    const EntityHandle added = world.CreateEntity();
+    world.AddComponentImmediate(added, Parent{hub});
+    const EntityHandle underAdded = world.CreateEntity();
+    world.AddComponentImmediate(underAdded, Parent{added});
+    GameEngine::Editor::EditorChangeNotifications::WorldStructureChangedEvent structureChange{};
+    structureChange.world = &world;
+    HierarchyNotifications().NotifyWorldStructureChanged(structureChange);
+
+    DecorateEntityRow(world, added, row);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-added"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-member"));
+    DecorateEntityRow(world, underAdded, row);
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-added"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-member"));
+
+    // Reparent the added child out of the prefab via a Parent write grant.
+    world.GetComponentForWrite<Parent>(added)->Entity = plain;
+    HierarchyNotifications().NotifyWorldStructureChanged(structureChange);
+    DecorateEntityRow(world, added, row);
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-added"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-member"));
+
+    // Override a field on the nested member, then destroy it so its parent marks RemovedChild.
+    GameEngine::Components::Name* hubName = world.GetComponentForWrite<GameEngine::Components::Name>(hub);
+    ASSERT_NE(hubName, nullptr);
+    *hubName = GameEngine::Components::Name{};
+    std::string_view("Axle").copy(hubName->value, sizeof(hubName->value) - 1);
+    HierarchyNotifications().NotifyComponentCommit<GameEngine::Components::Name>(&world, hub);
+    DecorateEntityRow(world, hub, row);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-overridden"));
+
+    world.DestroyEntityImmediate(hub);
+    HierarchyNotifications().NotifyWorldStructureChanged(structureChange);
+    DecorateEntityRow(world, wheel, row);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-overridden"));
+
+    // Switch to another world with a clean instance: no stale markers from the first world.
+    World otherWorld;
+    const EntityHandle otherCart = PlacePrefabAtOrigin(otherWorld, cartFile);
+    ASSERT_TRUE(otherCart.IsValid());
+    const EntityHandle otherWheel = FirstChildOfParent(otherWorld, otherCart);
+    ASSERT_TRUE(otherWheel.IsValid());
+    DecorateEntityRow(otherWorld, otherWheel, row);
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-root"));
+    EXPECT_TRUE(row.HasClass("hierarchy-prefab-member"));
+    EXPECT_FALSE(row.HasClass("hierarchy-prefab-overridden"));
 }

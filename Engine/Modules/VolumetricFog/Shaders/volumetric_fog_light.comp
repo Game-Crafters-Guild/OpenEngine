@@ -31,12 +31,6 @@ struct FogLocalLightPacked
 #include "Includes/light_packed_fields.glsl"
 };
 
-// The view parameters at binding 21: the light buffer and the sun's cascade matrices take positions relative to
-// the view's render origin, and the fog works in world space (view_origin.glsl).
-#define GE_VIEW_PARAMS_BINDING 21
-#include "Includes/view_params.glsl"
-#include "Includes/view_origin.glsl"
-
 #include "volumetric_fog_local_shadows.glsl"
 
 // Shadow visibility is averaged over the froxel's ray segment. One lookup per
@@ -118,11 +112,11 @@ vec3 FogSafeAreaRight(vec3 normal, vec3 right)
 // fog medium: distance attenuation + Henyey-Greenstein phase, with optional
 // one-sided emission. Mirrors the surface GE_EvaluateAreaLightSample so lit fog
 // and lit surfaces agree.
-vec3 FogEvaluateAreaSample(vec3 samplePos, vec3 emitterNormal, bool oneSided, vec3 worldPos,
+vec3 FogEvaluateAreaSample(vec3 samplePos, vec3 emitterNormal, bool oneSided, vec3 positionRel,
                            vec3 viewRay, float range, float decay, vec3 lightColor, float weight,
                            float anisotropy)
 {
-    vec3 lightToFog = worldPos - samplePos;
+    vec3 lightToFog = positionRel - samplePos;
     float dist = length(lightToFog);
     if (dist > range)
         return vec3(0.0);
@@ -139,9 +133,9 @@ vec3 FogEvaluateAreaSample(vec3 samplePos, vec3 emitterNormal, bool oneSided, ve
     return lightColor * (attenuation * phase * facing * weight);
 }
 
-vec3 FogEvaluateAreaLight(FogLocalLightPacked light, vec3 worldPos, vec3 viewRay, float froxelFootprint)
+vec3 FogEvaluateAreaLight(FogLocalLightPacked light, vec3 positionRel, vec3 viewRay, float froxelFootprint)
 {
-    vec3 center = GE_ViewAbsolutePoint(light.posRange.xyz);
+    vec3 center = light.posRange.xyz;
     float range = max(light.posRange.w, 0.001);
     vec3 normal = normalize(light.dirIntensity.xyz);
     vec3 right = FogSafeAreaRight(normal, light.areaRight.xyz);
@@ -163,19 +157,19 @@ vec3 FogEvaluateAreaLight(FogLocalLightPacked light, vec3 worldPos, vec3 viewRay
         float hx = 0.5 * width;
         float hy = 0.5 * height;
         const float q = 0.57735026919;
-        total += FogEvaluateAreaSample(center + right * (-hx * q) + up * (-hy * q), normal, true, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
-        total += FogEvaluateAreaSample(center + right * ( hx * q) + up * (-hy * q), normal, true, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
-        total += FogEvaluateAreaSample(center + right * (-hx * q) + up * ( hy * q), normal, true, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
-        total += FogEvaluateAreaSample(center + right * ( hx * q) + up * ( hy * q), normal, true, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center + right * (-hx * q) + up * (-hy * q), normal, true, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center + right * ( hx * q) + up * (-hy * q), normal, true, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center + right * (-hx * q) + up * ( hy * q), normal, true, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center + right * ( hx * q) + up * ( hy * q), normal, true, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
     }
     else if (shape == 1u)
     {
         float r = radius * 0.70710678118;
-        total += FogEvaluateAreaSample(center, normal, true, worldPos, viewRay, range, decay, color, 0.20, anisotropy);
-        total += FogEvaluateAreaSample(center + right * r, normal, true, worldPos, viewRay, range, decay, color, 0.20, anisotropy);
-        total += FogEvaluateAreaSample(center - right * r, normal, true, worldPos, viewRay, range, decay, color, 0.20, anisotropy);
-        total += FogEvaluateAreaSample(center + up * r, normal, true, worldPos, viewRay, range, decay, color, 0.20, anisotropy);
-        total += FogEvaluateAreaSample(center - up * r, normal, true, worldPos, viewRay, range, decay, color, 0.20, anisotropy);
+        total += FogEvaluateAreaSample(center, normal, true, positionRel, viewRay, range, decay, color, 0.20, anisotropy);
+        total += FogEvaluateAreaSample(center + right * r, normal, true, positionRel, viewRay, range, decay, color, 0.20, anisotropy);
+        total += FogEvaluateAreaSample(center - right * r, normal, true, positionRel, viewRay, range, decay, color, 0.20, anisotropy);
+        total += FogEvaluateAreaSample(center + up * r, normal, true, positionRel, viewRay, range, decay, color, 0.20, anisotropy);
+        total += FogEvaluateAreaSample(center - up * r, normal, true, positionRel, viewRay, range, decay, color, 0.20, anisotropy);
     }
     else if (shape == 2u)
     {
@@ -183,40 +177,40 @@ vec3 FogEvaluateAreaLight(FogLocalLightPacked light, vec3 worldPos, vec3 viewRay
         vec3 sideB = up * radius;
         vec3 sideC = normal * radius;
         const float w6 = 1.0 / 6.0;
-        total += FogEvaluateAreaSample(center + sideA, normal, false, worldPos, viewRay, range, decay, color, w6, anisotropy);
-        total += FogEvaluateAreaSample(center - sideA, normal, false, worldPos, viewRay, range, decay, color, w6, anisotropy);
-        total += FogEvaluateAreaSample(center + sideB, normal, false, worldPos, viewRay, range, decay, color, w6, anisotropy);
-        total += FogEvaluateAreaSample(center - sideB, normal, false, worldPos, viewRay, range, decay, color, w6, anisotropy);
-        total += FogEvaluateAreaSample(center + sideC, normal, false, worldPos, viewRay, range, decay, color, w6, anisotropy);
-        total += FogEvaluateAreaSample(center - sideC, normal, false, worldPos, viewRay, range, decay, color, w6, anisotropy);
+        total += FogEvaluateAreaSample(center + sideA, normal, false, positionRel, viewRay, range, decay, color, w6, anisotropy);
+        total += FogEvaluateAreaSample(center - sideA, normal, false, positionRel, viewRay, range, decay, color, w6, anisotropy);
+        total += FogEvaluateAreaSample(center + sideB, normal, false, positionRel, viewRay, range, decay, color, w6, anisotropy);
+        total += FogEvaluateAreaSample(center - sideB, normal, false, positionRel, viewRay, range, decay, color, w6, anisotropy);
+        total += FogEvaluateAreaSample(center + sideC, normal, false, positionRel, viewRay, range, decay, color, w6, anisotropy);
+        total += FogEvaluateAreaSample(center - sideC, normal, false, positionRel, viewRay, range, decay, color, w6, anisotropy);
     }
     else
     {
         float halfH = 0.5 * height;
-        total += FogEvaluateAreaSample(center + right * radius + up * (-halfH), normal, false, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
-        total += FogEvaluateAreaSample(center - right * radius + up * (-halfH), normal, false, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
-        total += FogEvaluateAreaSample(center + right * radius + up * ( halfH), normal, false, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
-        total += FogEvaluateAreaSample(center - right * radius + up * ( halfH), normal, false, worldPos, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center + right * radius + up * (-halfH), normal, false, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center - right * radius + up * (-halfH), normal, false, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center + right * radius + up * ( halfH), normal, false, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
+        total += FogEvaluateAreaSample(center - right * radius + up * ( halfH), normal, false, positionRel, viewRay, range, decay, color, 0.25, anisotropy);
     }
 
     float originFadeRadius = light.spotParams.w * range;
     if (originFadeRadius > 1.0e-4)
-        total *= smoothstep(0.0, originFadeRadius, length(worldPos - center));
+        total *= smoothstep(0.0, originFadeRadius, length(positionRel - center));
     return total;
 }
 
-vec3 FogEvaluateLocalLight(FogLocalLightPacked light, uint lightIndex, vec3 worldPos,
+vec3 FogEvaluateLocalLight(FogLocalLightPacked light, uint lightIndex, vec3 positionRel,
                            vec3 viewRay, float froxelFootprint, vec3 shadowStart, vec3 shadowStep)
 {
     uint lightType = light.meta.x;
     if (light.meta.w == 0u)
         return vec3(0.0);
     if (lightType == 4u)
-        return FogEvaluateAreaLight(light, worldPos, viewRay, froxelFootprint);
+        return FogEvaluateAreaLight(light, positionRel, viewRay, froxelFootprint);
     if (lightType != 1u && lightType != 2u)
         return vec3(0.0);
 
-    vec3 lightToFog = worldPos - GE_ViewAbsolutePoint(light.posRange.xyz);
+    vec3 lightToFog = positionRel - light.posRange.xyz;
     float dist = length(lightToFog);
     float range = max(light.posRange.w, 0.001);
     if (dist > range)
@@ -252,7 +246,7 @@ vec3 FogEvaluateLocalLight(FogLocalLightPacked light, uint lightIndex, vec3 worl
     return light.colorAreaWidth.rgb * light.dirIntensity.w * fogContribution * attenuation * phase * (1.0 + fogDensityBoost);
 }
 
-vec3 FogEvaluateLocalLights(vec3 worldPos, vec3 viewRay, ivec3 gid, float froxelFootprint,
+vec3 FogEvaluateLocalLights(vec3 positionRel, vec3 viewRay, ivec3 gid, float froxelFootprint,
                             vec3 shadowStart, vec3 shadowStep)
 {
     uint lightCount = fog_lightHeader.x;
@@ -281,19 +275,19 @@ vec3 FogEvaluateLocalLights(vec3 worldPos, vec3 viewRay, ivec3 gid, float froxel
     {
         uint index = fullScan ? i : fog_lightIndices[first + i];
         if (index < lightCount)
-            radiance += FogEvaluateLocalLight(fog_lights[index], index, worldPos, viewRay,
+            radiance += FogEvaluateLocalLight(fog_lights[index], index, positionRel, viewRay,
                                               froxelFootprint, shadowStart, shadowStep);
     }
     return radiance;
 }
 
-float FogSampleShadow(vec3 worldPos, vec3 lightDir)
+float FogSampleShadow(vec3 positionRel, vec3 lightDir)
 {
     int numCascades = int(ge_shadowParams.z + 0.5);
     if (numCascades <= 0)
         return 1.0;
 
-    vec4 viewPos = fog.uView * vec4(worldPos, 1.0);
+    vec4 viewPos = fog.uView * vec4(positionRel, 1.0);
     float linearDepth = abs(viewPos.z);
     if (linearDepth > ge_shadowParams.w)
         return 1.0;
@@ -309,9 +303,8 @@ float FogSampleShadow(vec3 worldPos, vec3 lightDir)
     }
 
     vec3 normalBiasDir = -lightDir;
-    vec3 biasedPos = worldPos + normalBiasDir * (ge_shadowParams.y * 0.15 + fog.uFogExtraParams.y);
-    // The cascade matrices take positions relative to the view's render origin.
-    vec4 shadowClip = ge_shadowVP[cascadeIdx] * vec4(biasedPos - GE_ViewOrigin(), 1.0);
+    vec3 biasedPos = positionRel + normalBiasDir * (ge_shadowParams.y * 0.15 + fog.uFogExtraParams.y);
+    vec4 shadowClip = ge_shadowVP[cascadeIdx] * vec4(biasedPos, 1.0);
     vec3 shadowNDC = shadowClip.xyz / max(shadowClip.w, 1.0e-6);
     vec2 shadowUV = shadowNDC.xy * 0.5 + 0.5;
     shadowUV.y = 1.0 - shadowUV.y;
@@ -346,7 +339,7 @@ void main()
     float slice01 = FogSliceCoord(gid.z, FogFrameJitter(gid));
     float distanceToCamera = FogSliceDistance(slice01);
     vec3 viewRay = FogWorldRayFromUv(uv);
-    vec3 worldPos = FogWorldFromUvDistance(uv, distanceToCamera);
+    vec3 positionRel = FogRelativePositionFromUvDistance(uv, distanceToCamera);
     vec2 uvStep = 1.0 / max(fog.uGridParams.xy, vec2(1.0));
     vec3 viewRayDx = FogWorldRayFromUv(clamp(uv + vec2(uvStep.x, 0.0), vec2(0.0), vec2(1.0)));
     vec3 viewRayDy = FogWorldRayFromUv(clamp(uv + vec2(0.0, uvStep.y), vec2(0.0), vec2(1.0)));
@@ -375,7 +368,7 @@ void main()
         shadowVisibility /= float(kFogShadowSamples);
         direct = fog.uSunColor.rgb * phase * shadowVisibility;
     }
-    direct += FogEvaluateLocalLights(worldPos, viewRay, gid, froxelFootprint, shadowStart, shadowStep);
+    direct += FogEvaluateLocalLights(positionRel, viewRay, gid, froxelFootprint, shadowStart, shadowStep);
 
     // Indirect in-scatter. With IBL available (uDensityParams.w), sample the
     // baked irradiance cube ground->zenith across the froxel height so fog in
@@ -386,9 +379,10 @@ void main()
     vec3 ambient;
     if (fog.uDensityParams.w > 0.5)
     {
-        vec3 skyIrr = texture(uFogIrradianceCube, vec3(0.0, 1.0, 0.0)).rgb;
-        vec3 groundIrr = texture(uFogIrradianceCube, vec3(0.0, -1.0, 0.0)).rgb;
-        float heightT = clamp((worldPos.y - fog.uHeightParams.x) / max(fog.uHeightParams.y, 0.001), 0.0, 1.0);
+        // The cube is on world axes: sky and ground are along the bake eye's up (+Y on a flat planet).
+        vec3 skyIrr = texture(uFogIrradianceCube, fog.uIblUp.xyz).rgb;
+        vec3 groundIrr = texture(uFogIrradianceCube, -fog.uIblUp.xyz).rgb;
+        float heightT = clamp((positionRel.y - fog.uHeightParams.x) / max(fog.uHeightParams.y, 0.001), 0.0, 1.0);
         ambient = mix(groundIrr, skyIrr, heightT) * fog.uAmbientColor.rgb;
     }
     else

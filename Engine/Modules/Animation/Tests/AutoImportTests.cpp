@@ -15,6 +15,7 @@
 #include <cmath>
 #include <filesystem>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace GameEngine;
@@ -100,6 +101,32 @@ SkeletonData BuildSyntyAPoseSkeleton()
     EmplaceBone(s, "Foot_R",      17, {0.0f, -0.45f, 0.05f});
     s.BuildBoneNameLookup();
     return s;
+}
+
+constexpr uint32 kSyntyHandL = 8;
+constexpr uint32 kSyntyHandR = 12;
+
+// The Synty skeleton with a thumb and a middle finger under each hand. Each
+// hand's digit names end with that hand's suffix.
+SkeletonData BuildSyntySkeletonWithDigits(const std::string& leftSuffix, const std::string& rightSuffix)
+{
+    SkeletonData s = BuildSyntyAPoseSkeleton();
+    for (const auto& [hand, suffix, side] : {std::tuple{kSyntyHandL, leftSuffix, 1.0f}, std::tuple{kSyntyHandR, rightSuffix, -1.0f}})
+    {
+        EmplaceBone(s, "Thumb_01" + suffix, static_cast<int32>(hand), {0.03f * side, -0.02f, 0.04f});
+        EmplaceBone(s, "Finger_01" + suffix, static_cast<int32>(hand), {0.08f * side, -0.08f, 0.0f});
+    }
+    s.BuildBoneNameLookup();
+    return s;
+}
+
+// The parent of the bone a rig row names in memory, or -1 when the row is missing.
+int32 ParentOfRow(const SkeletonData& skel, const HumanoidRig& rig, HumanBone canonical)
+{
+    for (const auto& m : rig.BoneMap())
+        if (m.Canonical == canonical && m.CachedSourceIndex < skel.BoneCount)
+            return skel.Parent[m.CachedSourceIndex];
+    return -1;
 }
 
 // MetaHuman-like T-pose: arms slightly drooped (within 5 deg tolerance band).
@@ -208,6 +235,14 @@ void PopulateTPoseReferenceProfile(SkeletonProfile& profile)
     profile.SetNameForTest("HumanoidStandard");
 }
 
+// Matches skel with its hierarchy against the reference profile above.
+HumanoidNameMatcher::Result MatchWithReferenceProfile(const HumanoidNameMatcher& matcher, const SkeletonData& skel)
+{
+    SkeletonProfile profile(GUID(), std::filesystem::path("test://HumanoidStandard.profile.json"));
+    PopulateTPoseReferenceProfile(profile);
+    return matcher.MatchSkeleton(skel.BoneNames, skel.Parent, profile);
+}
+
 // Same as PopulateTPoseReferenceProfile but with the upper-arm rest rotations
 // rotated +22.5 deg about world Z. An A-pose source skeleton (rest rotations
 // default to identity) will then produce a non-identity quaternion at the
@@ -243,7 +278,7 @@ TEST(AutoImportTest, DetectAPoseFlagsSyntyRig)
 {
     auto skel = BuildSyntyAPoseSkeleton();
     HumanoidNameMatcher matcher;
-    auto mapping = matcher.MatchSkeleton(skel.BoneNames);
+    auto mapping = MatchWithReferenceProfile(matcher, skel);
 
     APoseDetectionResult ap = DetectAPose(skel, mapping);
     EXPECT_TRUE(ap.LeftSidePresent);
@@ -262,7 +297,7 @@ TEST(AutoImportTest, DetectAPoseSkipsMixamoTPose)
 {
     auto skel = BuildMixamoTPoseSkeleton();
     HumanoidNameMatcher matcher;
-    auto mapping = matcher.MatchSkeleton(skel.BoneNames);
+    auto mapping = MatchWithReferenceProfile(matcher, skel);
 
     APoseDetectionResult ap = DetectAPose(skel, mapping);
     EXPECT_TRUE(ap.LeftSidePresent);
@@ -276,7 +311,7 @@ TEST(AutoImportTest, DetectAPoseSkipsMetaHumanDroop)
 {
     auto skel = BuildMetaHumanTPoseSkeleton();
     HumanoidNameMatcher matcher;
-    auto mapping = matcher.MatchSkeleton(skel.BoneNames);
+    auto mapping = MatchWithReferenceProfile(matcher, skel);
 
     APoseDetectionResult ap = DetectAPose(skel, mapping);
     EXPECT_FALSE(ap.IsAPose);
@@ -408,13 +443,29 @@ TEST(AutoImportTest, FourLeggedRestPoseFailsStanceGate)
 {
     auto skel = BuildFourLeggedRestSkeleton();
     HumanoidNameMatcher matcher;
-    const auto match = matcher.MatchSkeleton(skel.BoneNames);
+    const auto match = MatchWithReferenceProfile(matcher, skel);
     EXPECT_GE(match.Coverage, kAutoImportCoverageThreshold);
 
     SkeletonProfile profile(GUID(), std::filesystem::path("test://HumanoidStandard.profile.json"));
     PopulateTPoseReferenceProfile(profile);
     HumanoidRig rig(GUID(), std::filesystem::path("test://fourleg.humanoidrig.json"));
     EXPECT_FALSE(AutoImportHumanoidRig(skel, profile, rig));
+}
+
+// Known answer: a digit takes the side of the hand it hangs under. The right
+// hand's digits carry the `_1` suffix that a file importer adds to a repeated name.
+TEST(AutoImportTest, KnownAnswer_DigitSideFromItsHand)
+{
+    const SkeletonData skel = BuildSyntySkeletonWithDigits("", "_1");
+    SkeletonProfile profile(GUID(), std::filesystem::path("test://HumanoidStandard.profile.json"));
+    PopulateTPoseReferenceProfile(profile);
+    HumanoidRig rig(GUID(), std::filesystem::path("test://synty-digits.humanoidrig.json"));
+    ASSERT_TRUE(AutoImportHumanoidRig(skel, profile, rig));
+
+    EXPECT_EQ(ParentOfRow(skel, rig, HumanBone::LeftThumbProximal), static_cast<int32>(kSyntyHandL));
+    EXPECT_EQ(ParentOfRow(skel, rig, HumanBone::LeftMiddleProximal), static_cast<int32>(kSyntyHandL));
+    EXPECT_EQ(ParentOfRow(skel, rig, HumanBone::RightThumbProximal), static_cast<int32>(kSyntyHandR));
+    EXPECT_EQ(ParentOfRow(skel, rig, HumanBone::RightMiddleProximal), static_cast<int32>(kSyntyHandR));
 }
 
 TEST(AutoImportTest, BipedTPoseWithSameNamesStillPasses)

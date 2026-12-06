@@ -187,10 +187,8 @@ TEST(SliderTests, DiscreteStepSnapsToNearestIncrement)
 
 TEST(SliderTests, StepSnapLandsOnExactDecimalGridValues)
 {
-    // Float accumulation (lo + n*step) off a -5..5 / 0.1 grid used to store
-    // -0.099999905 for the -0.1 detent — visible the moment a value display
-    // is round-trip honest. The snap must land on the float nearest the
-    // DECIMAL the step describes, i.e. exactly what parsing "-0.1" yields.
+    // On a -5..5 grid with step 0.1, float accumulation (lo + n*step) gives -0.099999905 for the -0.1 detent.
+    // The snap must land on the float nearest the decimal the step describes: what parsing "-0.1" yields.
     TestableSlider slider;
     slider.SetMin(-5.0f);
     slider.SetMax(5.0f);
@@ -228,6 +226,39 @@ TEST(SliderTests, RangeModeMaintainsOrdering)
     slider.SimulatePointerDrag(95.0f, elementX, elementY, elementW, elementH);
 
     EXPECT_LE(slider.GetRangeStart(), slider.GetValue());
+}
+
+TEST(SliderTests, SetRangeValuesWithoutNotifyOrdersAndClampsAndCallsNoHandler)
+{
+    TestableSlider slider;
+    slider.SetMin(0.0f);
+    slider.SetMax(100.0f);
+    int calls = 0;
+    slider.SetOnValueChanging([&calls](const float&) { ++calls; });
+    slider.SetOnValueChanged([&calls](const float&) { ++calls; });
+    slider.RegisterEventHandler(kEventValueChanging, [&calls](UIEvent&) { ++calls; });
+    slider.RegisterEventHandler(kEventValueChanged, [&calls](UIEvent&) { ++calls; });
+
+    slider.SetRangeValuesWithoutNotify(150.0f, 30.0f);
+
+    EXPECT_TRUE(slider.IsRangeMode());
+    EXPECT_EQ(slider.GetRangeStart(), 30.0f);
+    EXPECT_EQ(slider.GetValue(), 100.0f);
+    EXPECT_EQ(calls, 0);
+}
+
+TEST(SliderTests, NotifyCancelledRunsTheCancelCallbackOnceAndSaysWhetherOneTookIt)
+{
+    Slider slider;
+    int changes = 0;
+    slider.SetOnValueChanged([&changes](const float&) { ++changes; });
+    EXPECT_FALSE(slider.NotifyCancelled()) << "no callback takes the cancel";
+
+    int cancels = 0;
+    slider.SetOnCancel([&cancels] { ++cancels; });
+    EXPECT_TRUE(slider.NotifyCancelled());
+    EXPECT_EQ(cancels, 1);
+    EXPECT_EQ(changes, 0) << "the cancel sends no ValueChanged";
 }
 
 TEST(SliderTests, RangeClickNearLowThumbSelectsLow)

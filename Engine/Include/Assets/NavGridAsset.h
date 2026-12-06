@@ -2,6 +2,7 @@
 
 #include "AssetCore/Asset.h"
 #include "Pathfinding/PathfindingTypes.h"
+#include <string>
 #include <vector>
 
 namespace GameEngine {
@@ -21,11 +22,12 @@ public:
     const std::vector<float32>& GetCosts() const;
     const std::vector<uint8>& GetBlocked() const;
 
-    // Write asset to file (used by brush tool save)
+    /// Writes the grid to `path` and makes its folders. On false, `reason` holds why; the caller logs the error
+    /// line, so this function logs no error.
     static bool SaveToFile(const std::filesystem::path& path,
                            const Pathfinding::GridSettings& settings,
                            const float32* costs, const uint8* blocked,
-                           uint32 cellCount);
+                           uint32 cellCount, std::string& reason);
 
 private:
     bool ParseBinary(const uint8* data, size_t size);

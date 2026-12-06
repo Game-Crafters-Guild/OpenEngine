@@ -64,6 +64,9 @@ struct AgentConversationRowModel
     std::vector<std::string> ReplyActions;
     /// On a user message: the mark-ups its tokens name, one chip each, in order.
     std::vector<MarkupChip> MarkupChips;
+    /// On a user message: the line that names the files sent with it ("Files: notes.md, map.png");
+    /// empty when it had none.
+    std::string FilesLine;
     /// The reply failed: the status reads as an error, and the row offers Retry (its
     /// prompt sent again as a new turn) where a finished reply offers its actions.
     bool Failed = false;

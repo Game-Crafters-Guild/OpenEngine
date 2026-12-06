@@ -8,10 +8,10 @@ using namespace GameEngine;
 
 // The decision loop reads every due agent's row, so the row stays inside the AI design's 48 bytes:
 // ticks, score and seed (16), program and cadence (4), the path (16), the depth and one flag byte (2),
-// and the path's program (2): 40 bytes.
+// the path's program (2), and the group (8): 48 bytes.
 TEST(AiAgentLayoutTests, AgentFitsItsByteBudget)
 {
-    EXPECT_EQ(sizeof(Components::AiAgent), 40u);
+    EXPECT_EQ(sizeof(Components::AiAgent), 48u);
     EXPECT_LE(sizeof(Components::AiAgent), 48u);
     EXPECT_EQ(alignof(Components::AiAgent), 4u);
     EXPECT_EQ(offsetof(Components::AiAgent, ActivePath), 20u);

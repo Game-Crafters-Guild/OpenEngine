@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ECS/ECS.h"
+#include "Types/Types.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/UiCoalescedPost.h"
 #include "VCSIntegration/IVCSIntegration.h"
@@ -27,42 +28,6 @@ class UIElement;
 
 namespace Editor
 {
-
-// A ghost row stands in for an entity that is in the version control baseline
-// but no longer in the working scene, so a deletion is visible and revertable
-// where it happened rather than only in a file diff.
-//
-// The low 32 bits are saturated on purpose: HierarchyDataProvider::Decode reads
-// them as an entity index and version, and 0xFFFFFFFF is neither a live index
-// nor a live version. Every seam that decodes a row id already rejects handles
-// the world does not know, so they all decline ghost rows without needing to
-// learn what one is. The identifying index lives above bit 32.
-// Mirrors HierarchyDataProvider's root sentinel; a static_assert in the panel
-// keeps the two from drifting.
-inline constexpr TreeId kHierarchyRootTreeId = ~TreeId{0};
-
-inline constexpr TreeId kGhostTreeIdFlag = TreeId{1} << 62;
-inline constexpr TreeId kGhostTreeIdEntityBits = 0xFFFFFFFFull;
-
-// kHierarchyRootTreeId (all bits set) also matches this flag; every consumer
-// checks the root sentinel before the ghost test, and the root is never bound
-// to a row, so the alias is unreachable — keep that ordering when adding
-// consumers.
-constexpr bool IsGhostTreeId(TreeId id)
-{
-    return (id & kGhostTreeIdFlag) != 0;
-}
-
-constexpr TreeId MakeGhostTreeId(uint32_t ghostIndex)
-{
-    return kGhostTreeIdFlag | (static_cast<TreeId>(ghostIndex) << 32) |
-           kGhostTreeIdEntityBits;
-}
-
-constexpr uint32_t GhostTreeIdIndex(TreeId id)
-{
-    return static_cast<uint32_t>((id >> 32) & 0x3FFFFFFFull);
-}
 
 // Owns provider-neutral scene diff and VCS lock presentation for HierarchyPanel.
 // The panel delegates row decoration and lock interactions here so its core
@@ -129,7 +94,7 @@ class HierarchyVcsController final
     std::string m_SceneLockProviderName;
     bool m_LockStateQueried = false;
     std::unordered_map<std::string, SceneObjectDiff> m_SceneDiffByStableKey;
-    std::unordered_map<uint32_t, std::array<uint32_t, 3>> m_DescendantDiffCounts;
+    FastHashMap<ECS::EntityHandle, std::array<uint32_t, 3>, ECS::EntityHandleHash> m_DescendantDiffCounts;
     std::string m_SceneDiffProviderName;
     // Stable keys of baseline-only entities, indexed by ghost row id.
     std::vector<std::string> m_GhostStableKeys;

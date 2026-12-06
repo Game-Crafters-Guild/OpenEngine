@@ -59,4 +59,14 @@ class ScopedAllocationFault
     std::uint32_t m_DeniedCount = 0;
 };
 
+/// Makes the address of `block` part of what the program observes, so the optimizer keeps its allocation.
+/// Call it between the allocate and the free of a block that a test makes only to meet an armed fault.
+/// It does not free or hold the block.
+inline void ObserveAllocation(const void* block) noexcept
+{
+    // An assignment to a volatile object is observable behavior, so the address must exist.
+    [[maybe_unused]] const void* volatile observed = nullptr;
+    observed = block;
+}
+
 } // namespace GameEngine::Memory::Testing

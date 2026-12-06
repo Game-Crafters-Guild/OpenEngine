@@ -23,7 +23,6 @@
 #include <type_traits>
 #include <typeinfo>
 
-#include "Types/Fnv1a.h"
 #include "Types/StringId.h"
 #include "Types/StringUtils.h"
 #include "UI/UIEvents.h"
@@ -201,7 +200,15 @@ public:
         // cascade/override/measure/insert work on clean subtrees. Cleared at the
         // end of BuildYogaRecursive once a subtree has been verified clean.
         // VisualDirty does not set SubtreeDirty (paint-only, no layout impact).
-        SubtreeDirty  = 1u << 4
+        SubtreeDirty  = 1u << 4,
+        // Set when something wrote this element's ResolvedStyle after the last
+        // UIManager::ResolveStyles walk: any MarkDirty, and the cascade sites. The walk
+        // then visits this element and every child. Cleared by the walk.
+        StyleResolveDirty = 1u << 5,
+        // Summary bit for StyleResolveDirty on this element or a descendant. Propagated
+        // up the DFS parent chain with early-stop. ResolveStyles enters only subtrees
+        // that carry it. Cleared by the walk.
+        SubtreeStyleResolveDirty = 1u << 6
     };
 
     // Constructors and destructor are out-of-line so that the implicit
@@ -397,8 +404,8 @@ public:
             // the old manager and the element would render ghost primitives
             // in the old buffer.
             if (m_OwnerManager &&
-                (m_PrimitiveRangeCap > 0 || m_ClipSlotIdx != 0xFFFFu ||
-                 m_TransformSlotIdx != 0 || m_DrawOrderIdx != 0xFFFFFFFFu))
+                (m_RenderCache.PrimitiveRangeCap > 0 || m_RenderCache.ClipSlotIndex != 0xFFFFu ||
+                 m_RenderCache.TransformSlotIndex != 0 || m_RenderCache.DrawOrderIndex != 0xFFFFFFFFu))
             {
                 UIManagerFreeRenderSlots(m_OwnerManager, this);
             }
@@ -409,10 +416,10 @@ public:
             // leave dangling references in the old manager — which the
             // next RebuildFocusWithinChain or drain would dereference.
             // RemoveFromDirtyQueues early-outs the queue scan when
-            // m_InQueueFlags == 0, so the only added cost is one chain
+            // m_RenderCache.InQueueFlags == 0, so the only added cost is one chain
             // map probe (skipped via the InFocusChain bit guard inside
             // RemoveFromDirtyQueues).
-            if (m_OwnerManager && m_InQueueFlags != 0)
+            if (m_OwnerManager && m_RenderCache.InQueueFlags != 0)
             {
                 UIManagerRemoveFromDirtyQueues(m_OwnerManager, this);
             }
@@ -453,7 +460,7 @@ public:
             // Stage 2: same wraparound concern for the PrimitiveGen frame
             // counter — reset to 0 so a stale value from a previous owner
             // can't accidentally match the new owner's counter.
-            m_LastPrimitiveGenFrame = 0;
+            m_RenderCache.LastPrimitiveGenFrame = 0;
             UIManagerNotifyElementOwnerChanged(owner, this);
             // ...and register with the NEW manager so this element's local sheets
             // seed the new owner's style analysis each frame.
@@ -580,7 +587,7 @@ public:
     //
     // Thread contract (parallel drain): the drain may invoke this on a
     // JobSystem worker until the element has been OBSERVED emitting custom
-    // primitives (m_CustomEmitObserved — set only after a call returns), so
+    // primitives (RenderCache::CustomEmitObserved — set only after a call returns), so
     // zero-emit calls AND the first-ever emitting call can land off-thread.
     // Every override must therefore start with the escalation preamble:
     //
@@ -638,6 +645,9 @@ public:
     ITextMeasurable* GetTextMeasurable() const { return m_TextMeasurable; }
 
   protected:
+    // A text control calls this once in its constructor, with itself.
+    void SetTextMeasurable(ITextMeasurable* measurable) { m_TextMeasurable = measurable; }
+
     friend struct UIAttributeAccess;
     friend struct UILayoutAccess;
     // The attach/detach settle's window onto the three members it owns
@@ -652,6 +662,10 @@ public:
     // marks its root through it. Off the public API because a value that disagrees with
     // the tree makes a root lookup return the wrong element.
     friend struct UIAttachedRootAccess;
+    // The render path's window onto m_RenderCache (UIManager's primitive walk, drain,
+    // slot frees and dirty queues). Off the public API because a slot index that
+    // disagrees with the manager's buffers draws or frees another element's slots.
+    friend struct UIRenderCacheAccess;
     // Grants UITests the handler-vector census DispatchToHandlers' compaction is defined
     // in terms of. The public API reports only whether a handler fires, so a dead
     // entry that is never swept is invisible from outside; this friend keeps that
@@ -722,7 +736,7 @@ public:
     // changes inside a mount target propagate to the host Mount via
     // MountRegistry::NotifyTargetOverlayBitChanged.
     //
-    // Consumed by UIManager::HitTestTree to gate subtree culling: when an
+    // Consumed by UIManager::FindPointerTargetAt to gate subtree culling: when an
     // ancestor's effective clip excludes the cursor, the walk normally
     // prunes the subtree. Pruning is unsafe if a descendant is on a
     // non-None overlay layer, because overlay elements clear their
@@ -1206,13 +1220,15 @@ public:
 	    void SetTabIndex(int idx) { m_TabIndex = idx; }
 	    int GetTabIndex() const { return m_TabIndex; }
 
-	    // Enabled/Disabled state (UI-level enable; does not force style changes)
+	    // Enabled/Disabled state. A change restyles the subtree and the trees mounted in it in the next update.
     void SetEnabled(bool enabled)
     {
         if (m_Enabled == enabled)
             return;
         m_Enabled = enabled;
         MarkDirtySubtree(StyleDirty | LayoutDirty | VisualDirty);
+        // :disabled crosses the Mount edge (GetDfsParent), but MarkDirtySubtree walks m_Children only.
+        MarkMountTargetSubtreesDirty(StyleDirty | LayoutDirty | VisualDirty);
     }
     bool IsEnabled() const { return m_Enabled; }
     // False when this element or any ancestor is disabled. Disabling a container
@@ -1228,6 +1244,14 @@ public:
                 return false;
         return true;
     }
+    // The rule IsEnabledInHierarchy states, as :disabled and :enabled match it. The cascade
+    // resolves a parent before its children and records on each element whether an ancestor is
+    // disabled, so this reads the parent's record and does not walk every ancestor.
+    bool MatchesDisabledPseudo() const
+    {
+        const UIElement* parent = GetDfsParent();
+        return !m_Enabled || (parent && (!parent->m_Enabled || parent->m_DisabledAncestorForStyle));
+    }
 
     // Per-element focus pseudo-class predicates, read by the CSS matcher for
     // NON-target (ancestor / sibling) compounds — the focus counterparts to
@@ -1239,9 +1263,12 @@ public:
     //   :focus-visible-> the focused leaf when focus arrived via keyboard
     // The target compound still evaluates these from the passed ElementState, so
     // ComputeStyleFor callers that set state.Focus/... directly are unaffected.
-    bool IsInFocusChain() const { return (m_InQueueFlags & InFocusChain) != 0; }
-    bool IsPseudoFocused() const { return (m_InQueueFlags & InFocusLeaf) != 0; }
-    bool IsPseudoFocusVisible() const { return (m_InQueueFlags & InFocusVisibleLeaf) != 0; }
+    bool IsInFocusChain() const { return (m_RenderCache.InQueueFlags & RenderCache::InFocusChain) != 0; }
+    bool IsPseudoFocused() const { return (m_RenderCache.InQueueFlags & RenderCache::InFocusLeaf) != 0; }
+    bool IsPseudoFocusVisible() const
+    {
+        return (m_RenderCache.InQueueFlags & RenderCache::InFocusVisibleLeaf) != 0;
+    }
 
 	    // Request an immediate relayout for the owning UIManager (if attached).
 	    // Used by controls that mutate layout-critical properties during input
@@ -1304,6 +1331,7 @@ public:
 	        // layout-affecting dirty. Early-stop: hitting an ancestor that already
 	        // has SubtreeDirty means all further ancestors have it too (invariant).
 	        PropagateSubtreeDirtyIfNeeded(flags);
+	        MarkStyleResolveDirty();
 	        if (m_OwnerManager)
 	        {
 	            UIManagerNotifyElementDirty(m_OwnerManager, this, flags);
@@ -1369,6 +1397,22 @@ public:
                 p->m_DirtyFlags |= SubtreeDirty;
                 p = p->GetDfsParent();
             }
+        }
+        MarkStyleResolveDirty();
+    }
+
+  protected:
+    // Tells the next UIManager::ResolveStyles walk that this element's ResolvedStyle
+    // was written. Sets the summary bit on the DFS ancestors, and stops at the first
+    // ancestor that already has it. UIManager calls it through UILayoutAccess.
+    void MarkStyleResolveDirty()
+    {
+        m_DirtyFlags |= StyleResolveDirty | SubtreeStyleResolveDirty;
+        UIElement* p = GetDfsParent();
+        while (p && (p->m_DirtyFlags & SubtreeStyleResolveDirty) == 0)
+        {
+            p->m_DirtyFlags |= SubtreeStyleResolveDirty;
+            p = p->GetDfsParent();
         }
     }
 
@@ -1458,7 +1502,7 @@ public:
     // walk after this returns.
     void MarkDirtySubtreeFlagsOnlyInternal(unsigned flags)
     {
-        m_DirtyFlags |= flags;
+        m_DirtyFlags |= flags | StyleResolveDirty | SubtreeStyleResolveDirty;
         if (m_OwnerManager)
         {
             UIManagerNotifyElementDirty(m_OwnerManager, this, flags);
@@ -1467,6 +1511,21 @@ public:
         {
             if (ch)
                 ch->MarkDirtySubtreeFlagsOnlyInternal(flags);
+        }
+    }
+
+    // Marks the whole subtree of each Mount target under this element, nested Mounts included.
+    void MarkMountTargetSubtreesDirty(unsigned flags)
+    {
+        if (UIElement* target = GetMountTarget())
+        {
+            target->MarkDirtySubtree(flags);
+            target->MarkMountTargetSubtreesDirty(flags);
+        }
+        for (auto& ch : m_Children)
+        {
+            if (ch)
+                ch->MarkMountTargetSubtreesDirty(flags);
         }
     }
 
@@ -1482,8 +1541,8 @@ public:
     //
     // Virtualized controls can set this to keep geometry generation even when the element is fully
     // clipped in the current frame; the draw will still be suppressed by a 0x0 scissor.
-    void SetDisableClipCulling(bool v) { m_DisableClipCulling = v; }
-    bool IsClipCullingDisabled() const { return m_DisableClipCulling; }
+    void SetDisableClipCulling(bool v) { m_RenderCache.DisableClipCulling = v; }
+    bool IsClipCullingDisabled() const { return m_RenderCache.DisableClipCulling; }
 
 private:
     // Routes every write to Style() through MarkDirty, which sets SubtreeDirty on the ancestors.
@@ -1532,16 +1591,8 @@ protected:
 
         size_t operator()(std::string_view value) const noexcept
         {
-            // Case-insensitive ASCII FNV-1a (matches attribute name normalization).
-            uint64_t hash = Hashing::kFnv1a64OffsetBasis;
-            for (char character : value)
-            {
-                if (character >= 'A' && character <= 'Z')
-                    character = static_cast<char>(character - 'A' + 'a');
-                hash ^= static_cast<unsigned char>(character);
-                hash *= Hashing::kFnv1a64Prime;
-            }
-            return static_cast<size_t>(hash);
+            // Folds ASCII case as AttributeKeyEqual does, so every spelling of a name finds its lower-case key.
+            return static_cast<size_t>(Hashing::Fnv1a64IgnoreCase(value));
         }
 
         size_t operator()(const std::string& value) const noexcept { return operator()(std::string_view(value)); }
@@ -1561,6 +1612,7 @@ protected:
 
     using AttributeMap = std::unordered_map<std::string, std::string, AttributeKeyHash, AttributeKeyEqual>;
 
+  private:
 	    // The rectangle of the last layout.
 	    float m_LastX = 0.0f;
 	    float m_LastY = 0.0f;
@@ -1596,7 +1648,6 @@ protected:
     // is what makes a detach-and-reattach inside one frame dispatch nothing.
     bool m_AttachStateDispatched = false;
 
-  private:
     // Set while a UIManager holds this element as its root (UIManager::AdoptRoot).
     bool m_IsManagerRoot = false;
     // The manager root this element's DFS-parent chain (GetDfsParent) ends at, or nullptr
@@ -1612,7 +1663,6 @@ protected:
     void NoteDfsParentChanged();
     void AssignAttachedRootInSubtree(const UIElement* root);
 
-  protected:
     ITextMeasurable* m_TextMeasurable = nullptr;
 
     std::string m_Id;
@@ -1637,6 +1687,8 @@ protected:
     // of them). Both stamp it at creation. Empty means "ask the registry", which is right for
     // every ordinary control, where the C++ type does identify the tag.
     std::string m_TagName;
+
+  protected:
     // The tooltip's text, template and anchor, allocated only for an element that has one of them.
     struct TooltipData
     {
@@ -1646,6 +1698,8 @@ protected:
     };
     // Frees m_TooltipData when it holds no text, no template and no anchor.
     void ReleaseEmptyTooltipData();
+
+  private:
     std::unique_ptr<TooltipData> m_TooltipData;
     TooltipPlacement m_TooltipPlacement = TooltipPlacement::Auto;
     std::vector<std::string> m_ClassNames;
@@ -1679,10 +1733,9 @@ public:
     // (m_YogaNode etc.); the field is read and written from
     // UIManager_Layout.cpp, UIManager_Update.cpp, etc.
     std::unique_ptr<RetainedYogaNode> m_YogaState;
-protected:
+private:
     std::vector<std::unique_ptr<UIElement>> m_Children;
     unsigned m_DirtyFlags = 0;
-    bool m_DisableClipCulling = false;
 
     // Stylesheets attached directly to this element.
     std::vector<StylesheetHandle> m_Stylesheets;
@@ -1692,20 +1745,19 @@ protected:
     // The authored `style` attribute text, as last parsed into m_InlineStyle.
     std::string m_InlineStyleText;
 
-  private:
     // Style(): what code declares. InlineStyle(): the parsed `style` attribute. Subclasses
-    // reach them through those accessors. Declared here, between the protected members, so
-    // the element's layout is the one its size pin states.
+    // reach them through those accessors. Declared here so the element's layout is the one
+    // its size pin states.
     StyleDeclaration m_CodeStyle;
     StyleDeclaration m_InlineStyle;
 
-  protected:
     ResolvedStyle m_ResolvedStyle;
     OverlayLayer m_OverlayLayer = OverlayLayer::None;
 
     // Overlay-subtree bit. See HasOverlayInSubtree() for semantics.
     bool m_HasOverlayInSubtree = false;
 
+  protected:
     // Recompute m_HasOverlayInSubtree from m_OverlayLayer + child bits
     // and walk up the parent chain if the value changed. O(depth) per
     // mutation; called from SetOverlayLayer + AddChild / InsertChild /
@@ -1727,6 +1779,8 @@ protected:
         bool active;
         std::uint64_t ownerCodeAddr;
     };
+
+  private:
     // BOTH CONTAINERS ARE NODE-BASED ON PURPOSE, for two different reasons, and
     // both are load-bearing.
     //
@@ -1776,8 +1830,11 @@ protected:
     // only job is to expire every outstanding WeakRef. Null until the first MakeWeakRef;
     // released first thing in ~UIElement.
     std::shared_ptr<UIElement> m_WeakRefBlock;
+
+  protected:
     std::weak_ptr<UIElement> WeakRefBlock();
 
+  private:
     // How many stamped callables this element holds: entries above carrying a
     // non-zero ownerCodeAddr, plus any stamped member slots (below). The
     // process-wide index holds this element exactly while this is non-zero, so
@@ -1792,6 +1849,7 @@ protected:
     // Conservative by construction — see the maintenance rule in UIEvents.h.
     std::uint32_t m_HandlerBits = 0;
 
+  protected:
     static std::uint64_t ResolveHandlerOwner(const EventHandler& h) {
         return h ? UI::AttributeCallableOwner(h.target_type()) : 0;
     }
@@ -1876,6 +1934,8 @@ protected:
     // DrainInactiveHandlers, to avoid erasing an entry a live frame is standing on.
     // Intrusive and stack-allocated: dispatch is a hot path and must not allocate.
     struct ExecutingHandler { std::uint64_t Key; ExecutingHandler* Prev; };
+
+  private:
     ExecutingHandler* m_ExecutingHandlers = nullptr;
 
     // Entries deactivated but not yet erased, across EVERY id of this element.
@@ -1893,6 +1953,7 @@ protected:
     // dropping.
     bool m_SweepingHandlers = false;
 
+  protected:
     // Deactivating is the ONLY way an entry becomes erasable, so it is the only
     // place the pending count moves. Idempotent: revocation deactivates entries an
     // unregister may already have.
@@ -2053,6 +2114,7 @@ protected:
         return false;
     }
 
+  private:
     // Monotonic per-element key source for EventHandlerToken. Keep this a MEMBER, never a
     // process/module static: RegisterEventHandler is header-inline and runs in every consuming
     // image (Editor.exe, Engine.dll, GameEngine.Native.dll, user-script DLLs), so a
@@ -2081,106 +2143,77 @@ protected:
     int  m_TabIndex = 0;
 	    UIElement* m_FocusProxy = nullptr;
 
-  public:
-    // Event-driven UI rewrite, Stage 1 (additive, currently unused at
-    // runtime): per-element render handle into the manager's persistent
-    // SSBO mirrors. Stage 2+ wires actual allocations through these.
-    //
-    // m_PrimitiveRangeStart : start in m_PersistentPrimitives (kInvalidSlot
-    //                         when no primitives are owned — pure-layout
-    //                         containers, display:none, visibility:hidden).
-    // m_PrimitiveRangeCount : logical count of slots in active use.
-    // m_PrimitiveRangeCap   : allocated capacity (>= count). Lets small
-    //                         text edits absorb without relocation.
-    // m_ClipSlotIdx         : index in m_PersistentClipRects (0xFFFF when
-    //                         this element does not own a clip slot).
-    // m_AmbientClipIdx      : clip-stack top at this element's last
-    //                         full-DFS self-emission (0xFFFF = unclipped).
-    //                         Overlay and Mount subtrees don't follow tree
-    //                         ancestry, so the drain reads this recorded
-    //                         emit-time ambient instead of inferring it
-    //                         from baked primitives or a parent walk.
-    // m_DrawOrderIdx        : start in m_DrawOrder for this element's
-    //                         slice (size mirrors m_PrimitiveRangeCount).
-    // m_TransformSlotIdx    : index in m_PersistentTransforms while the
-    //                         element has a CSS transform (0 = none; slot 0
-    //                         is the shared identity, never owned).
-    // m_AmbientTransformIdx : the transform slot in effect at this element's
-    //                         last full-DFS visit (its nearest transformed
-    //                         ancestor's), recorded for the same reason as
-    //                         m_AmbientClipIdx.
-    //
-    // Sentinels match SlotAllocator::kInvalidSlot and UI::kNoClip; not
-    // typed as those constants here to keep the headers light.
-    uint32_t m_PrimitiveRangeStart = 0xFFFFFFFFu;
-    uint16_t m_PrimitiveRangeCount = 0;
-    uint16_t m_PrimitiveRangeCap   = 0;
-    uint16_t m_ClipSlotIdx         = 0xFFFFu;
-    uint16_t m_AmbientClipIdx      = 0xFFFFu;
-    uint32_t m_DrawOrderIdx        = 0xFFFFFFFFu;
-    uint32_t m_TransformSlotIdx    = 0;
-    uint32_t m_AmbientTransformIdx = 0;
-
-    // Ancestor-chain opacity product at the last primitive emit, EXCLUDING
-    // this element's own opacity. The drain seeds emission from this instead
-    // of the baked primitive opacity (which already includes self — reusing
-    // it would multiply self in twice per drain). Stored rather than derived
-    // because the emit-time chain is not the parent chain: deferred overlays
-    // reset the accumulator and Mount hops route through the host.
-    float m_PrimitiveAncestorOpacity = 1.0f;
-
-    // Stage 2: re-entrancy detector for the per-element finalize path in
-    // PrimitiveGen. Each PrimitiveGen frame bumps UIManager::m_PrimitiveGenFrame
-    // and writes that value here when the element is visited. If the visit
-    // enters with this already equal to the current frame counter, an event
-    // handler or control extension has caused a synchronous re-entry — that
-    // would silently overwrite the element's freshly-written slot range with
-    // a second pass of (possibly different) primitive data. Asserts in Debug.
-    //
-    // Wraparound: the counter skips 0 on wrap (UIManager bumps past it), so a
-    // freshly-attached element with default-initialized 0 here can't collide
-    // with an in-flight current frame value.
-    uint32_t m_LastPrimitiveGenFrame = 0;
-
-    // PrimitiveGen frame counter of the last FULL DFS that actually processed
-    // this element (stamped after the viewport/clip cull, full mode only).
-    // The E1 drain compares this against the manager's last-full-DFS counter:
-    // a mismatch means the element was clip-culled out of (or created after)
-    // the last full walk, so its slot range / DrawOrder bookkeeping is stale
-    // and must not be used for in-place slice surgery.
-    uint32_t m_LastFullDfsFrame = 0;
-
-    // Sticky marker: this element's OnGeneratePrimitives override has emitted
-    // at least one primitive. Custom control emission may touch shared
-    // text/measure state, so the parallel drain re-emits flagged elements on
-    // the UI thread. The flag is set AFTER a call returns, so it does NOT
-    // cover zero-emit calls or the first-ever emitting call — those rely on
-    // the override's OffThread escalation preamble (see the thread-contract
-    // note on OnGeneratePrimitives) plus the manager's assert backstop.
-    bool m_CustomEmitObserved = false;
-
-    // Membership bits for UIManager-side containers holding raw pointers to
-    // this element. ~UIElement gates RemoveFromDirtyQueues on
-    // m_InQueueFlags != 0 so destruction pays the cleanup only when the
-    // element is actually referenced.
-    enum InQueueFlag : uint8_t
+  private:
+    // The render path's cache on the element: its slots in the manager's persistent
+    // buffers and what the last primitive walk recorded. UIManager reads and writes it
+    // through UIRenderCacheAccess (Source/UIManager/UIRenderCacheAccess.h).
+    struct RenderCache
     {
-        // Enqueued in UIManager::m_PrimitiveDataDirty (render-side drain).
-        // PushPrimitiveDataDirty consults this to avoid duplicate entries;
-        // the drain clears it on dequeue.
-        InPrimitiveDataDirty = 1u << 0,
-        // Member of UIManager::m_FocusWithinChain (the focused element and all
-        // its ancestors) — the :focus-within predicate for this element.
-        InFocusChain         = 1u << 1,
-        // The focused leaf itself (:focus). Always a subset of InFocusChain, so
-        // it never changes the ~UIElement `m_InQueueFlags != 0` cleanup gate.
-        InFocusLeaf          = 1u << 2,
-        // The focused leaf when focus arrived via the keyboard (:focus-visible).
-        // Subset of InFocusLeaf.
-        InFocusVisibleLeaf   = 1u << 3,
-    };
-    uint8_t m_InQueueFlags = 0;
+        // Membership bits for the UIManager containers that hold raw pointers to this element;
+        // ~UIElement calls RemoveFromDirtyQueues only when InQueueFlags != 0.
+        enum InQueueFlag : uint8_t
+        {
+            // Enqueued in UIManager::m_PrimitiveDataDirty (render-side drain).
+            // PushPrimitiveDataDirty consults this to avoid duplicate entries;
+            // the drain clears it on dequeue.
+            InPrimitiveDataDirty = 1u << 0,
+            // Member of UIManager::m_FocusWithinChain (the focused element and all
+            // its ancestors) — the :focus-within predicate for this element.
+            InFocusChain         = 1u << 1,
+            // The focused leaf itself (:focus). Always a subset of InFocusChain, so
+            // it never changes the ~UIElement `InQueueFlags != 0` cleanup gate.
+            InFocusLeaf          = 1u << 2,
+            // The focused leaf when focus arrived via the keyboard (:focus-visible).
+            // Subset of InFocusLeaf.
+            InFocusVisibleLeaf   = 1u << 3,
+        };
 
+        // The element's slots in UIManager's persistent primitive, clip, draw-order and transform
+        // buffers. All ones means none owned (SlotAllocator::kInvalidSlot, UI::kNoClip); transform
+        // slot 0 is the shared identity. The capacity is at least the count.
+        uint32_t PrimitiveRangeStart = 0xFFFFFFFFu;
+        uint16_t PrimitiveRangeCount = 0;
+        uint16_t PrimitiveRangeCap   = 0;
+        uint16_t ClipSlotIndex       = 0xFFFFu;
+        // The clip and transform slots in effect at the element's last full walk: overlay and
+        // Mount subtrees do not follow tree ancestry, so the drain reads these, not a parent walk.
+        uint16_t AmbientClipIndex      = 0xFFFFu;
+        uint32_t DrawOrderIndex        = 0xFFFFFFFFu;
+        uint32_t TransformSlotIndex    = 0;
+        uint32_t AmbientTransformIndex = 0;
+
+        // Ancestor-chain opacity at the last emit, without this element's own: the drain seeds
+        // emission from it (the baked opacity already holds self), and the emit-time chain is not
+        // the parent chain (deferred overlays reset it, Mount hops route through the host).
+        float PrimitiveAncestorOpacity = 1.0f;
+
+        // The PrimitiveGen frame that last visited this element. A visit that finds the current
+        // frame here is a synchronous re-entry and asserts in Debug; the counter skips 0, so a new
+        // element's 0 never matches.
+        uint32_t LastPrimitiveGenFrame = 0;
+
+        // The frame of the last full walk that processed this element (after the cull). The drain
+        // edits the element's slots in place only when this is the manager's last full walk;
+        // otherwise its slot range and draw-order slice are stale.
+        uint32_t LastFullDfsFrame = 0;
+
+        // Set once this element's OnGeneratePrimitives override has emitted a primitive; the
+        // parallel drain re-emits such elements on the UI thread. Zero-emit and first calls rely on
+        // the override's OffThread escalation and the manager's assert.
+        bool CustomEmitObserved = false;
+
+        // InQueueFlag bits: the UIManager queues and focus chain that hold this element.
+        uint8_t InQueueFlags = 0;
+
+        // Set by SetDisableClipCulling: the primitive walk keeps this element's
+        // geometry when the element is fully clipped.
+        bool DisableClipCulling = false;
+    };
+    // 40 bytes at an 8-byte boundary, so the next member starts with no gap. Keep the
+    // struct at a multiple of 8 bytes, or sizeof(UIElement) grows.
+    RenderCache m_RenderCache;
+
+  public:
     // Stage 5 Block B: per-element predicate for "do any matched style
     // rules reference this pseudo-state?" Computed as a side output of
     // ComputeStyleInto each time the cascade resolves this element.
@@ -2201,7 +2234,6 @@ protected:
         CheckedRules      = 1u << 7,
         CustomStateRules  = 1u << 8,
     };
-    uint16_t m_MatchedPseudoStates = 0;
 
     // Cascade-matcher memoization (Phase 1, additive — readers wired in
     // Phases 3+).
@@ -2233,6 +2265,17 @@ protected:
     // stylesheet content.
     mutable std::vector<CachedMatchedRule> m_CachedMatchedRules;
     mutable bool m_RuleCacheValid = false;
+
+private:
+    // An ancestor is disabled. The cascade writes it through UILayoutAccess when it resolves
+    // this element; the children's MatchesDisabledPseudo reads it.
+    bool m_DisabledAncestorForStyle = false;
+
+public:
+    // MatchedPseudoFlag bits; declared here so it fills the 2-byte gap before
+    // m_RuleCacheEpoch.
+    uint16_t m_MatchedPseudoStates = 0;
+
     // Manager rule-cache epoch at build time; a mismatch means stylesheet
     // content changed while this element was outside the invalidation
     // walk's reach (detached subtree) — the cached CSSRule pointers may

@@ -23,7 +23,10 @@ namespace GameEngine.ManagedBindingTests
 
         [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_TestScene_AddBox(float x, float y, float z, float halfX, float halfY, float halfZ,
-                                                      BoxKind kind, out uint entity);
+                                                      BoxKind kind, out ulong entity);
+
+        [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_TestScene_RetireEntitySlots(uint count);
 
         [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_TestScene_Step(int steps);
@@ -74,8 +77,8 @@ namespace GameEngine.ManagedBindingTests
         private static Entity AddBox(Vector3 position, Vector3 halfExtents, BoxKind kind)
         {
             Assert.That(GE_TestScene_AddBox(position.X, position.Y, position.Z, halfExtents.X, halfExtents.Y, halfExtents.Z,
-                                            kind, out uint id), Is.EqualTo(0));
-            return new Entity(id);
+                                            kind, out ulong id), Is.EqualTo(0));
+            return Entity.FromBits(id);
         }
 
         private static Entity AddGround() => AddBox(new Vector3(0f, -0.5f, 0f), new Vector3(10f, 0.5f, 10f), BoxKind.Static);
@@ -160,7 +163,10 @@ namespace GameEngine.ManagedBindingTests
             Entity right = AddBox(new Vector3(1f, 0f, 0f), new Vector3(0.5f, 0.5f, 0.5f), BoxKind.Static);
             AddBox(new Vector3(10f, 0f, 0f), new Vector3(0.5f, 0.5f, 0.5f), BoxKind.Static);
 
-            Assert.That(Unsafe.SizeOf<Entity>(), Is.EqualTo(4), "a Span<Entity> crosses as packed 32-bit entity ids");
+            Assert.That(Unsafe.SizeOf<Entity>(), Is.EqualTo(8), "a Span<Entity> crosses as the engine's 8-byte handles");
+            Entity layout = Entity.FromBits((3UL << 32) | 7UL);
+            ReadOnlySpan<uint> words = MemoryMarshal.Cast<Entity, uint>(MemoryMarshal.CreateReadOnlySpan(ref layout, 1));
+            Assert.That(words.ToArray(), Is.EqualTo(new[] { 7u, 3u }), "the index in the first 4 bytes, then the version");
             Span<Entity> bodies = stackalloc Entity[4];
             Assert.That(Physics.BoxOverlap(new WorldPosition(), new Vector3(3f, 1f, 1f), Quaternion.Identity, bodies), Is.EqualTo(2));
             Assert.That(new[] { bodies[0], bodies[1] }, Is.EquivalentTo(new[] { left, right }));
@@ -169,6 +175,28 @@ namespace GameEngine.ManagedBindingTests
             Assert.That(Physics.BoxOverlap(new WorldPosition(), new Vector3(3f, 1f, 1f), Quaternion.Identity, one), Is.EqualTo(2),
                         "the full count, never a silent truncation");
             Assert.That(one[0] == left || one[0] == right, Is.True);
+        }
+
+        /// <summary>
+        /// An entity past index 1,048,575, in a slot the world gave out before, crosses the generated binding whole: the
+        /// out value of its creation, a ray hit's record field, a span of results and a call on its view.
+        /// </summary>
+        [Test]
+        public void AnEntityPastIndex1048575CrossesTheBindingWhole()
+        {
+            const uint kRetired = 1_048_577;
+            Assert.That(GE_TestScene_RetireEntitySlots(kRetired), Is.EqualTo(0));
+            Entity box = AddBox(new Vector3(0f, 0f, 10f), Vector3.One, BoxKind.Dynamic);
+            Assert.That((uint)box.Bits, Is.GreaterThan(1_048_575u), "the box takes the last retired slot");
+            Assert.That((uint)(box.Bits >> 32), Is.GreaterThan(1u), "a slot used before has a later version");
+
+            Assert.That(Physics.RayCast(new WorldPosition(), Vector3.UnitZ, out RayHit hit), Is.True);
+            Assert.That(hit.Entity, Is.EqualTo(box));
+            Span<Entity> bodies = stackalloc Entity[2];
+            Assert.That(Physics.BoxOverlap(new WorldPosition { Z = 10.0 }, Vector3.One, Quaternion.Identity, bodies), Is.EqualTo(1));
+            Assert.That(bodies[0], Is.EqualTo(box));
+            box.Physics.SetLinearVelocity(new Vector3(0f, 0f, 3f));
+            Assert.That(box.Physics.GetLinearVelocity(), Is.EqualTo(new Vector3(0f, 0f, 3f)));
         }
 
         /// <summary>
@@ -382,7 +410,7 @@ namespace GameEngine.ManagedBindingTests
             var context = new AssemblyLoadContext("PhysicsBindingTests.Scripts", isCollectible: true);
             Assembly scripts = context.LoadFromAssemblyPath(typeof(PhysicsBindingTests).Assembly.Location);
             Type subscriber = scripts.GetType(typeof(CollectibleSubscriber).FullName!, throwOnError: true)!;
-            subscriber.GetMethod(nameof(CollectibleSubscriber.Subscribe))!.Invoke(null, new object[] { box.Id });
+            subscriber.GetMethod(nameof(CollectibleSubscriber.Subscribe))!.Invoke(null, new object[] { box.Bits });
             subscribed = ScriptSubscriptionRegistry.Count;
             context.Unload();
             return new WeakReference(context);
@@ -393,7 +421,7 @@ namespace GameEngine.ManagedBindingTests
     public static class CollectibleSubscriber
     {
         /// <summary>Subscribes a handler of this assembly to the entity's ContactBegin.</summary>
-        public static void Subscribe(uint entity) => new Entity(entity).Physics.ContactBegin += OnContact;
+        public static void Subscribe(ulong entity) => Entity.FromBits(entity).Physics.ContactBegin += OnContact;
 
         private static void OnContact(in ContactEvent e)
         {

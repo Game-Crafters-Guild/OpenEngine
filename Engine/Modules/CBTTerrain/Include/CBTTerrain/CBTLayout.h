@@ -9,10 +9,16 @@
 // Reference implementation this layout is ported from:
 //   github.com/AnisB/large_cbt (Benyoub & Dupuy 2024)
 
+#include "CBTTerrain/HeightChangeCells.h"
+#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector4.h"
+#include "Mathematics/WorldPosition.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace GameEngine::CBTTerrain
 {
@@ -112,9 +118,17 @@ inline constexpr uint32_t kStateBisect = 1u;
 inline constexpr uint32_t kStateSimplify = 2u;
 inline constexpr uint32_t kStateMerged = 3u;
 
-// Draw-stream binning flags (BisectorData.Flags).
+// Draw-stream binning flags (BisectorData.Flags). kFlagVisible is cull view 0, the view that claims the
+// update; cull view k > 0 has bit kFlagCullView1 << (k - 1). Mirrors CBT_FLAG_* in cbt_layout.glsl.
 inline constexpr uint32_t kFlagVisible = 0x1u;
 inline constexpr uint32_t kFlagModified = 0x2u;
+inline constexpr uint32_t kFlagCullView1 = 0x4u;
+
+// The views one Classify culls the tree for: the claiming view and up to three more (a planar mirror, a
+// second pipeline view). Each view draws its own stream. A drawing view not in the table draws the ALL stream.
+// kCBTMaxExtraCullViews mirrors CBT_MAX_EXTRA_CULL_VIEWS in cbt_layout.glsl.
+inline constexpr uint32_t kCBTMaxCullViews = 4u;
+inline constexpr uint32_t kCBTMaxExtraCullViews = kCBTMaxCullViews - 1u;
 
 // Classify metric selector (CBTPushConstants::ClassifyMode). DepthTarget is the
 // deterministic C2/C3 depth-band metric (no camera) kept for the unit tests and
@@ -193,13 +207,6 @@ static_assert((kCBTFrameParamsRing & (kCBTFrameParamsRing - 1u)) == 0u,
               "kCBTFrameParamsRing must be a power of two for CBTFrameRingSlot to survive "
               "the frame counter's 2^32 wrap");
 
-// The same reduction for the TEXTURE bindings, which do not always ring (CBTTextureRingFor):
-// a collapsed ring has one element and every frame rewrites it.
-inline constexpr uint32_t CBTTextureRingSlot(uint32_t frameCounter, uint32_t textureRing)
-{
-    return frameCounter % textureRing;
-}
-
 // ---------------------------------------------------------------------------
 // SoA GPU structs (std430)
 // ---------------------------------------------------------------------------
@@ -242,9 +249,10 @@ struct CBTBisectorData
 // pinned. The cure appends a per-corner integer SECTOR anchor on the engine's
 // 1024 m world-sector grid (the same representation instanced meshes use —
 // camera_relative.glsl GE_ClipFromSectorLocal):
-//   DeepTag[0] == 0 (planar, and the sphere on the narrow arm): Corner*.xyz is the
-//     fp32 WORLD position; the sector tail is written zero and never read.
-//   DeepTag[0] == 1 (the sphere on the wide arm): Corner*.xyz is the fp32
+//   DeepTag[0] == 0 (a planar slot whose corners keep the world store, every slot on the narrow arm):
+//     Corner*.xyz is the fp32 WORLD position; the sector tail is written zero and never read.
+//   DeepTag[0] == 1 (the sphere on the wide arm, and a planar slot on the wide arm with a corner
+//     that does not keep the world store, its height in sector 0): Corner*.xyz is the fp32
 //     SECTOR-LOCAL offset (|component| <= 512 + relief spill, ULP ~6e-5 m at any
 //     radius) and Sector<k> packs corner k's ivec3 sector as 3 x 16-bit
 //     two's-complement lanes (range +/-32767 sectors ~ +/-3.36e7 m — 5x Earth
@@ -281,11 +289,9 @@ inline constexpr uint32_t kCubeFaceCount6 = 6u; // 6 cube faces (matches CBTSphe
 // A surface extent past every terrain uv (planar and face-local uv lie in [0, 1]): nothing is clipped.
 inline constexpr float kCBTSurfaceUnclipped = 2.0f;
 
-// Per-frame camera + terrain params consumed by Classify (screen-space error) and
-// VertexEval (world-space height displacement). std140 mirror of CBTFrameParams in
-// cbt_layout.glsl — mat4 + 12 vec4 + the page vec4 + the height-chain vec4 = 288 bytes, then
-// the face dirty rects and the surface extent (the CBTFrameSlot), ring-buffered on the GPU. All floats
-// (GPU-upload-ready, column-major matrix).
+// Per-frame camera and terrain params of Classify and VertexEval, the std140 mirror of CBTFrameParams in
+// cbt_layout.glsl: the 304 B frame, then the CBTFrameSlot siblings (face dirty rects, surface extent, cull views,
+// planet center). Ring-buffered on the GPU; all floats, column-major matrix.
 struct CBTFrameParams
 {
     // Rebased (render-origin-relative) world -> clip (reverse-Z LH). Classify's frustum
@@ -296,7 +302,7 @@ struct CBTFrameParams
     // from CameraData::viewProjRel, the SAME source the CameraUBO draw path reads, so
     // terrain and meshes agree on where the camera is (cross-pass agreement).
     float ViewProjRel[16] = {};
-    float CameraPos[4] = {}; // xyz = camera world position (PLANET-CENTER space — the horizon cull needs true radii, NOT rebased)
+    float CameraPos[4] = {}; // xyz = camera world position, fp32, not rebased: the horizon cull subtracts PlanetCenter
     float Screen[4] = {};    // x=width px, y=height px, z=split threshold px, w=merge threshold px
     float TerrainSize[4] = {}; // x=sizeX, y=sizeZ, z=heightScale, w=originY
     float TerrainOrigin[4] = {}; // x=originX, y=originZ, z=maxDepth (float), w=normalmap bindless index
@@ -373,15 +379,18 @@ struct CBTFrameParams
     //       once its parent's projects below half (cbt_kernels.comp). 0 = off.
     float WaterPlane[4] = {};
     // The paged height resolve (mirror cbt_layout.glsl pageParams): x = the first word of this
-    // frame's page-table ring slot (kCBTPageRingBaseLane, wide arm, an integer as float, exact under
-    // 2^24; written by CBTResources::UploadFrameParams, not by the caller); yzw = 0.
-    float PageParams[4] = {};
+    // frame's page-table ring slot (kCBTPageRingBaseLane, wide arm; written by
+    // CBTResources::UploadFrameParams, not by the caller); yzw = 0.
+    uint32_t PageParams[4] = {};
     // The draw's prefiltered height chain, as Classify's frustum cull needs it (planar, wide arm).
     // x = the level scale t / (f x s0) of the draw's level rule lambda = log2(distance x scale)
     // (TerrainECS PageLevelRule: t the split threshold px, f the focal length px, s0 the level-0
     // texel m); 0 = the draw keeps the cached corners and the cull tests them alone. y = the chain's
     // top level (an integer as float). zw = 0.
     Mathematics::Vector4 HeightChain;
+    // The exact planar terrain corner (mirror cbt_layout.glsl terrainCornerResidual): x, y = the exact corner less
+    // TerrainOrigin x, y (m), rounded once; zw = 0. Zero when the 32-bit corner is the exact corner.
+    Mathematics::Vector4 TerrainCornerResidual;
     // The sphere's dirty rect of each cube face in face-local UV: (minU, minV, maxU, maxV), empty
     // when maxU <= minU. Classify reclassifies the bisectors of every face with a rect. A sibling of
     // the frame struct on the GLSL side (CBTFrameSlot): CBT_Frame() copies the params by value per
@@ -390,7 +399,72 @@ struct CBTFrameParams
     // xy = the terrain's authored size in terrain uv; zw = 0. Planar Classify drops a triangle wholly
     // past it from the VISIBLE stream. kCBTSurfaceUnclipped keeps every triangle. A CBTFrameSlot sibling.
     Mathematics::Vector4 SurfaceExtent{kCBTSurfaceUnclipped, kCBTSurfaceUnclipped, 0.0f, 0.0f};
+    // Cull views 1 to CullViewInfo[0] (CBTFrameSlot siblings). Each matrix takes a point relative to this
+    // frame's render origin (RenderOriginSector), as ViewProjRel does. Each eye is the view's world eye, fp32,
+    // for that view's horizon cull, which subtracts PlanetCenter. The kernels read no entry past CullViewInfo[0].
+    Mathematics::Matrix4x4 CullViewProjRel[kCBTMaxExtraCullViews]{};
+    Mathematics::Vector4 CullViewEye[kCBTMaxExtraCullViews]{};
+    uint32_t CullViewInfo[4] = {}; // x = extra cull views (0 to kCBTMaxExtraCullViews); yzw = 0
+    // The planet's center in world meters (CBTFrameSlot siblings, set by SetPlanetCenter): PlanetCenter.xyz is the
+    // center rounded to fp32, PlanetCenterResidual.xyz the rest, w = 0. The wide arm adds both in df64; the narrow
+    // arm and the horizon cull read PlanetCenter.
+    Mathematics::Vector4 PlanetCenter;
+    Mathematics::Vector4 PlanetCenterResidual;
 };
+
+// The near band (mirror CBT_PLANAR_NEAR_BAND): a planar corner inside it keeps the 32-bit world store, within 0.5 mm
+// of the 32-bit corner plus its offset, when its terrain lies inside the band or has a corner residual of zero.
+inline constexpr float kCBTPlanarNearBandMeters = static_cast<float>(Mathematics::kNearOriginFrameMeters);
+
+/// Sets the corner of a planar terrain (lattice sample (0, 0)) in `params`: TerrainOrigin x, y to the 32-bit corner
+/// (cornerX, cornerZ), and TerrainCornerResidual x, y to the exact corner (exactX, exactZ) less it, rounded once.
+/// All values in world meters.
+inline void SetPlanarTerrainCorner(CBTFrameParams& params, double exactX, double exactZ, float cornerX, float cornerZ)
+{
+    params.TerrainOrigin[0] = cornerX;
+    params.TerrainOrigin[1] = cornerZ;
+    params.TerrainCornerResidual = Mathematics::Vector4(static_cast<float>(exactX - static_cast<double>(cornerX)),
+                                                        static_cast<float>(exactZ - static_cast<double>(cornerZ)), 0.0f,
+                                                        0.0f);
+}
+
+/// The largest residual (m) that TerrainECS::TerrainCorner leaves on an axis of 32-bit corner `corner` and lattice
+/// size `size`: one 32-bit step at the larger of |corner| and |corner + size|. The 32-bit corner rounds the center,
+/// which lies between the two, then the subtraction: half a step each.
+inline float PlanarCornerResidualBound(float corner, float size)
+{
+    const float reach = std::max(std::abs(corner), std::abs(corner + size));
+    return std::nextafter(reach, std::numeric_limits<float>::infinity()) - reach;
+}
+
+/// The world position of the corner of a planar terrain (lattice sample (0, 0)) at its base height: the corner of the
+/// classify box (cbt_kernels.comp CBT_PlanarTerrainCornerRel). A terrain whose lattice lies inside the near band
+/// keeps its 32-bit corner TerrainOrigin; another takes TerrainOrigin plus TerrainCornerResidual.
+inline Mathematics::WorldPosition PlanarTerrainCorner(const CBTFrameParams& params)
+{
+    bool nearBand = true;
+    for (uint32_t axis = 0; axis < 2u; ++axis)
+    {
+        const float farEdge = params.TerrainOrigin[axis] + params.TerrainSize[axis];
+        nearBand = nearBand && std::abs(params.TerrainOrigin[axis]) < kCBTPlanarNearBandMeters &&
+                   std::abs(farEdge) < kCBTPlanarNearBandMeters;
+    }
+    const double residualX = nearBand ? 0.0 : static_cast<double>(params.TerrainCornerResidual.x);
+    const double residualZ = nearBand ? 0.0 : static_cast<double>(params.TerrainCornerResidual.y);
+    return Mathematics::WorldPosition{static_cast<double>(params.TerrainOrigin[0]) + residualX,
+                                      static_cast<double>(params.TerrainSize[3]),
+                                      static_cast<double>(params.TerrainOrigin[1]) + residualZ};
+}
+
+/// Sets the center of a planet in `params`: PlanetCenter xyz to `center` rounded to fp32, and PlanetCenterResidual
+/// xyz to `center` less it, rounded once. World meters. A center of 0 writes two zero vectors.
+inline void SetPlanetCenter(CBTFrameParams& params, const Mathematics::WorldPosition& center)
+{
+    const Mathematics::Vector3 high = center - Mathematics::WorldPosition{};
+    const Mathematics::Vector3 low = center - Mathematics::WorldPosition::FromVector3(high);
+    params.PlanetCenter = Mathematics::Vector4(high.x, high.y, high.z, 0.0f);
+    params.PlanetCenterResidual = Mathematics::Vector4(low.x, low.y, low.z, 0.0f);
+}
 
 // ---------------------------------------------------------------------------
 // Work-queue SSBO (single buffer, positional offset constants)
@@ -408,7 +482,8 @@ inline constexpr uint32_t kWQAllocateCounter = 4u;         // allocations enqueu
 inline constexpr uint32_t kWQPropagateBisectCounter = 5u;  // bisect-propagate work enqueued by Bisect
 inline constexpr uint32_t kWQPropagateSimplifyCounter = 6u; // simplify-propagate work enqueued by Simplify
 inline constexpr uint32_t kWQSimplifyCounter = 7u;         // dense simplify queue built by PrepareSimplify
-inline constexpr uint32_t kWQOverflowCounter = 8u;         // telemetry: Split reserve rollbacks (pool exhaustion)
+// Telemetry: the splits that took more slots than the free count held. Split admission keeps it at 0.
+inline constexpr uint32_t kWQOverflowCounter = 8u;
 // Per-pattern fan-out telemetry (which double/triple variants the frame exercised).
 inline constexpr uint32_t kWQRightDoubleCounter = 9u;      // RIGHT_DOUBLE allocations
 inline constexpr uint32_t kWQLeftDoubleCounter = 10u;      // LEFT_DOUBLE allocations
@@ -461,7 +536,12 @@ inline constexpr uint32_t kWQKeepProbeBase = 20u;
 inline constexpr uint32_t kWQKeepFailedStep = 21u;
 inline constexpr uint32_t kWQKeepFailedAdded = 22u;
 inline constexpr uint32_t kKeepRetryMarginDivisor = 64u;
-inline constexpr uint32_t kWQCounterSlots = 23u;
+// The split admission bins admitted for this update (cbt_layout.glsl CBT_WQ_SPLIT_ADMIT_BINS).
+inline constexpr uint32_t kWQSplitAdmitBins = 23u;
+// The slots the refused split bins needed in the last update (cbt_layout.glsl CBT_WQ_SPLIT_REFUSED_NEED). Above 0 in
+// an update that served no split, the pool cannot hold what the view asks for.
+inline constexpr uint32_t kWQSplitRefusedNeed = 24u;
+inline constexpr uint32_t kWQCounterSlots = 25u;
 
 // Payload lanes — 3 ALIASED physical lanes over the 6 logical queues (slot-diet r2).
 // The six work queues never all hold live data at once: each is written by one kernel
@@ -515,7 +595,13 @@ inline constexpr uint32_t kCensusLevels = 64u;
 inline constexpr uint32_t kCensusClassCount = 6u;
 inline constexpr uint32_t kCensusWords = 2u * kCensusLevels + kCensusClassCount;
 constexpr uint32_t WQCensusOffset(uint32_t p) { return kWQCounterSlots + kWQLaneCount * p; }
-constexpr uint32_t WQElementCount(uint32_t p) { return WQCensusOffset(p) + kCensusWords; }
+// The split admission bins after the census (cbt_layout.glsl CBT_WQ_SPLIT_NEED_BASE): per depth level, then per low
+// heap-id bits, the slots the split candidates need. Kernel_PrepareIndirect clears them after each read.
+inline constexpr uint32_t kSplitAdmitLevels = 64u;
+inline constexpr uint32_t kSplitAdmitBuckets = 16u;
+inline constexpr uint32_t kSplitAdmitBinCount = kSplitAdmitLevels * kSplitAdmitBuckets;
+constexpr uint32_t WQSplitNeedOffset(uint32_t p) { return WQCensusOffset(p) + kCensusWords; }
+constexpr uint32_t WQElementCount(uint32_t p) { return WQSplitNeedOffset(p) + kSplitAdmitBinCount; }
 
 // ---------------------------------------------------------------------------
 // OCBT bitfield + sum tree — u32 leaf-word re-derivation (plan §6)
@@ -585,16 +671,22 @@ inline constexpr uint32_t kDispatchSlotModified = 2u;
 inline constexpr uint32_t kIndirectDispatchWords = kIndirectDispatchSlotCount * 3u; // 9 u32
 constexpr uint32_t IndirectDispatchSlotByteOffset(uint32_t slot) { return slot * 3u * 4u; }
 
-// Indirect-draw: three 5-word VkDrawIndexedIndirectCommand records (all /
-// visible / modified). Layout per record: {indexCount, instanceCount,
+// Indirect-draw: six 5-word VkDrawIndexedIndirectCommand records (all / visible / modified, then cull
+// views 1 to 3). Layout per record: {indexCount, instanceCount,
 // firstIndex, vertexOffset, firstInstance}. BisectorIndexation atomicAdds 3 to
 // indexCount per live bisector (3 indices/triangle); Reset seeds instanceCount=1.
-inline constexpr uint32_t kDrawStreamCount = 3u;
 inline constexpr uint32_t kDrawStreamStride = 5u; // u32 per VkDrawIndexedIndirectCommand
 inline constexpr uint32_t kDrawStreamAll = 0u;
 inline constexpr uint32_t kDrawStreamVisible = 1u;
 inline constexpr uint32_t kDrawStreamModified = 2u;
-inline constexpr uint32_t kIndirectDrawWords = kDrawStreamCount * kDrawStreamStride; // 15 u32
+inline constexpr uint32_t kDrawStreamCullView1 = 3u; // cull view k > 0 draws record kDrawStreamCullView1 + k - 1
+inline constexpr uint32_t kDrawStreamCount = kDrawStreamCullView1 + kCBTMaxExtraCullViews;
+inline constexpr uint32_t kIndirectDrawWords = kDrawStreamCount * kDrawStreamStride; // 30 u32
+// The record cull view `view` draws (0 = the claiming view, which draws VISIBLE).
+constexpr uint32_t CBTCullViewDrawStream(uint32_t view)
+{
+    return view == 0u ? kDrawStreamVisible : kDrawStreamCullView1 + view - 1u;
+}
 inline constexpr uint32_t kDrawIndexCountField = 0u;   // offset within a record
 inline constexpr uint32_t kDrawInstanceCountField = 1u;
 constexpr uint32_t DrawStreamWordOffset(uint32_t stream) { return stream * kDrawStreamStride; }
@@ -618,7 +710,16 @@ inline constexpr uint32_t kValidationErrorCounter = 0u;  // neighbor link non-re
 inline constexpr uint32_t kValidationBudgetCounter = 1u; // FreeCount went negative
 inline constexpr uint32_t kValidationZombieCounter = 2u; // bitfield bit set XOR HeapID != 0
 inline constexpr uint32_t kValidationCompactCounter = 3u; // IndicesAll[0..liveCount) != the live set
-inline constexpr uint32_t kValidationWords = 16u;
+// Six work-queue counters at the update tail: split, alloc, propBisect, propSimplify, simplify, simplifyClass.
+inline constexpr uint32_t kValidationWorkWordsBegin = 4u;
+// Validate's stamps, written on both heap arms. Kernel_Reset clears them and writes the reset parity.
+inline constexpr uint32_t kValidationLiveDenominator = 10u;   // live count at the update tail, per link error
+inline constexpr uint32_t kValidationCurrentLinkErrors = 11u; // the link test against CURRENT (instrument self-check)
+inline constexpr uint32_t kValidationResetParity = 12u;       // 1 + neighbor read parity at Kernel_Reset
+inline constexpr uint32_t kValidationTailParity = 13u;        // 1 + neighbor read parity at Kernel_Validate
+inline constexpr uint32_t kValidationFirstFailureDepths = 14u; // first link failure: (own depth << 16) | neighbor depth
+inline constexpr uint32_t kValidationFailureSamples = 15u;    // link failures counted for the sample
+inline constexpr uint32_t kValidationWords = 16u; // Kernel_Reset clears [kValidationWorkWordsBegin, kValidationWords)
 
 // ---------------------------------------------------------------------------
 // Descriptor bindings (compute set 0)
@@ -635,7 +736,7 @@ enum class CBTBinding : uint32_t
     IndirectDispatch = 7, // uint[9] uvec3 x3 dispatch args
     IndirectDraw = 8,    // uint[15] VkDrawIndexedIndirectCommand x3
     IndicesAll = 9,      // uint[P] all-bisector index stream
-    IndicesVisible = 10, // uint[P] visible-only index stream
+    IndicesVisible = 10, // uint[P] per cull view, view k at word k * P (CBTResources::ProvisionCullViewStreams)
     IndicesModified = 11, // uint[P] modified-only index stream
     CurrentVertex = 12,  // CBTVertexData[P]
     Validation = 13,     // uint[16]
@@ -1049,11 +1150,14 @@ struct CBTSurfaceParams
     CBTPlanetPageAnchor PageAnchors[kCubeFaceCount6] = {};
     Mathematics::Vector4 PageEye;
     Mathematics::Vector4 PageEyeRelative;
+    // xyz = the planet's center in world meters, rounded to fp32: the frame of the fragment's world position. The
+    // fragment subtracts it to get a planet-local point. w = 0. Zero on a planar terrain.
+    Mathematics::Vector4 PlanetCenter;
 };
-static_assert(sizeof(CBTSurfaceParams) == 224,
-              "CBTSurfaceParams must be 224B (24 scalars + the planet page tail, std140 mirror)");
+static_assert(sizeof(CBTSurfaceParams) == 240,
+              "CBTSurfaceParams must be 240B (24 scalars + the planet page tail + the center, std140 mirror)");
 static_assert(offsetof(CBTSurfaceParams, PageAnchors) == 96 && offsetof(CBTSurfaceParams, PageEye) == 192 &&
-                  offsetof(CBTSurfaceParams, PageEyeRelative) == 208,
+                  offsetof(CBTSurfaceParams, PageEyeRelative) == 208 && offsetof(CBTSurfaceParams, PlanetCenter) == 224,
               "the planet page tail follows the 96B scalar block (vec4-aligned, std140)");
 
 // Per-slot stride, padded well past sizeof so slot * stride satisfies every device's
@@ -1089,14 +1193,9 @@ static_assert(kCBTDrawLevelParamsSlotStride % 256u == 0u && kCBTDrawLevelParamsS
 // ---------------------------------------------------------------------------
 // Push constants (<= 128 bytes, single shared block across all kernels)
 // ---------------------------------------------------------------------------
-// Small per-dispatch state shared by every kernel. Camera + terrain params live in
-// the CBTFrameParams UBO instead (a mat4 alone is 64 B and would blow the 128-byte
-// push-constant budget); the push block only carries per-dispatch selectors.
-// ClassifyMode picks the metric: kClassifyScreenSpace (C4 production — projected
-// edge length vs a target pixel error, camera from the UBO) or kClassifyDepthTarget
-// (the deterministic depth-band metric used by the unit tests / bring-up, where
-// FocusRoot's subtree is driven to TargetDepth and the rest toward BaseDepth). Under
-// screen-space, TargetDepth is reused as the max-subdivision cap. 56 B, under 128.
+// Per-dispatch selectors shared by every kernel, 92 B of the 128-byte budget; the camera and the terrain
+// parameters live in CBTFrameParams. ClassifyMode picks the metric, and under kClassifyScreenSpace
+// TargetDepth is the subdivision cap. The GLSL block `pc` in cbt_layout.glsl mirrors this struct.
 struct CBTPushConstants
 {
     uint32_t PassIndex = 0u;         // selects which counter PrepareIndirect promotes
@@ -1109,14 +1208,9 @@ struct CBTPushConstants
     uint32_t FrameIndex = 0u;
     uint32_t ClassifyMode = kClassifyDepthTarget; // kClassify* — depth-target (tests) or screen-space (C4)
     uint32_t DomainMode = kDomainPlanar; // kDomain* — planar (default) or spherical cube-sphere (C7)
-    // C5 region-dirty reclassification (plan §8 C5): this frame's edited terrain
-    // footprint in UV [0,1] (the region-dirty log, mapped from texels). Classify
-    // flags any bisector whose UV AABB overlaps it MODIFIED and re-evaluates it
-    // without the hysteresis dead-band, so an edit reaches the right density the
-    // update it lands instead of waiting for camera motion. Empty (DirtyMaxU <=
-    // DirtyMinU) => no edit this frame => Classify's dirty branch is skipped and
-    // work quiescence holds. Only Classify reads these; the other kernels ignore
-    // them (one shared push-constant block).
+    // The bounds of this frame's height changes in terrain UV (CBTClassifyDesc::TexelCells united with PageCells);
+    // the cells are CBTFrameSlot.heightCells. Classify flags MODIFIED a planar bisector whose UV box meets both.
+    // Bounds without area skip the branch. Only Classify reads these; the other kernels share the push-constant block.
     float DirtyMinU = 0.0f;
     float DirtyMinV = 0.0f;
     float DirtyMaxU = 0.0f;
@@ -1184,16 +1278,29 @@ static_assert(sizeof(CBTVertexData) == 96,
 static_assert(offsetof(CBTVertexData, Meta) == 48, "corner/meta offsets must not move");
 static_assert(offsetof(CBTVertexData, Sector0) == 64 && offsetof(CBTVertexData, DeepTag) == 88,
               "sector tail is appended after the legacy 64B block (uvec2-aligned)");
-static_assert(sizeof(CBTFrameParams) == 400,
-              "CBTFrameParams must be mat4 + 12 vec4 + the page vec4 + the height-chain vec4 + "
-              "6 face dirty rects + the surface extent (400B std140, one CBTFrameSlot)");
+static_assert(sizeof(CBTFrameParams) == 704,
+              "CBTFrameParams must be mat4 + 12 vec4 + the page uvec4, the height-chain and corner-residual vec4 + "
+              "6 face dirty rects + the surface extent + the cull-view table + the planet center pair (704B "
+              "std140, one CBTFrameSlot)");
+static_assert(offsetof(CBTFrameParams, CullViewProjRel) == 416 && offsetof(CBTFrameParams, CullViewInfo) == 656,
+              "the cull-view table follows the surface extent (mat4 array stride 64, std140)");
+static_assert(offsetof(CBTFrameParams, PlanetCenter) == 672 && offsetof(CBTFrameParams, PlanetCenterResidual) == 688,
+              "the planet center pair follows the cull-view table (vec4-aligned, std140)");
 static_assert(offsetof(CBTFrameParams, WaterPlane) == 240 && offsetof(CBTFrameParams, PageParams) == 256,
-              "the page vec4 follows the 256B scalar block (vec4-aligned, std140)");
+              "the page uvec4 follows the 256B scalar block (vec4-aligned, std140)");
 static_assert(offsetof(CBTFrameParams, HeightChain) == 272,
-              "the height-chain vec4 follows the page vec4 (vec4-aligned, std140)");
-static_assert(offsetof(CBTFrameParams, SphereDirty) == 288,
-              "the face dirty rects follow the 288B frame block (vec4-aligned, std140)");
-static_assert(offsetof(CBTFrameParams, SurfaceExtent) == 384, "the surface extent follows the face dirty rects");
+              "the height-chain vec4 follows the page uvec4 (vec4-aligned, std140)");
+static_assert(offsetof(CBTFrameParams, TerrainCornerResidual) == 288,
+              "the corner-residual vec4 follows the height-chain vec4 (vec4-aligned, std140)");
+static_assert(offsetof(CBTFrameParams, SphereDirty) == 304,
+              "the face dirty rects follow the 304B frame block (vec4-aligned, std140)");
+static_assert(offsetof(CBTFrameParams, SurfaceExtent) == 400, "the surface extent follows the face dirty rects");
+
+// One CBTFrameSlot: the frame params, then the height-change cells (CBTFrameSlot.heightCells, std140 uvec4s).
+inline constexpr size_t kCBTFrameSlotBytes = sizeof(CBTFrameParams) + kHeightChangeWords * sizeof(uint32_t);
+static_assert(kCBTFrameSlotBytes == 11632u && kCBTFrameSlotBytes % 16u == 0u,
+              "704B params + 683 uvec4 of cells (CBT_HEIGHT_CELL_VEC4S) = the std140 slot stride");
+static_assert(kCBTFrameParamsRing * kCBTFrameSlotBytes <= 65536u, "the ring fits WebGPU's 64 KiB uniform binding");
 
 static_assert((kDefaultBisectorPoolSize & (kDefaultBisectorPoolSize - 1u)) == 0u,
               "pool size must be a power of two");

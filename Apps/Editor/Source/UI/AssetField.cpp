@@ -26,17 +26,6 @@ constexpr const char* kMissingAssetText = "Missing asset";
 // The model thumbnail's requested edge, in pixels.
 constexpr int kModelThumbnailSize = 64;
 
-// Display name for a GUID that names an engine built-in rather than a registry
-// asset. Meshes first, then materials — the two families are separate lookups
-// because IsPrimitive() means "primitive mesh".
-std::string_view BuiltInAssetName(const GUID& guid)
-{
-    using Engine::Renderer::PrimitiveGenerator;
-    if (const std::string_view mesh = PrimitiveGenerator::NameFromGuid(guid); !mesh.empty())
-        return mesh;
-    return PrimitiveGenerator::MaterialNameFromGuid(guid);
-}
-
 // The name's tooltip for a registry asset: its file name as spelled on disk, then its GUID.
 // The registry path is a lookup key, case-folded on a case-insensitive volume: do not show it.
 std::string ResolvedAssetTooltip(const AssetMetadata& meta)
@@ -61,6 +50,18 @@ void AssetField::SetAcceptedTypes(std::vector<AssetType> types)
 void AssetField::SetMetadataFilter(std::function<bool(const AssetIndexRecord&)> filter)
 {
     m_MetadataFilter = std::move(filter);
+}
+
+void AssetField::SetCandidateText(CandidateText text)
+{
+    m_CandidateText = std::move(text);
+}
+
+void AssetField::SetListPreference(AssetSearchProvider::ListPreference preference,
+                                   JobSystem::WorkStealingThreadPool& jobs)
+{
+    m_ListPreference = std::move(preference);
+    m_ListJobs = &jobs;
 }
 
 void AssetField::SetAssetRegistry(AssetRegistry* registry)
@@ -182,7 +183,8 @@ void AssetField::UpdateDisplay()
     // Engine built-ins — the default scene's primitive meshes and materials — are
     // deliberately not registry assets, so the metadata lookup above misses them
     // by design. Name them anyway: built-ins are what a fresh scene is made of.
-    if (const std::string_view builtIn = BuiltInAssetName(m_Value); !builtIn.empty())
+    if (const std::string_view builtIn = Engine::Renderer::PrimitiveGenerator::BuiltInAssetName(m_Value);
+        !builtIn.empty())
     {
         ShowNamed(std::string(builtIn), std::format("Engine built-in\nGUID {}", m_Value.ToString()));
         return;
@@ -237,6 +239,11 @@ std::unique_ptr<ISearchProvider> AssetField::CreateProvider()
         provider->SetTypeFilter(m_AcceptedTypes);
     if (m_MetadataFilter)
         provider->SetMetadataFilter(m_MetadataFilter);
+    provider->SetPlaceholderText(m_CandidateText.Placeholder);
+    provider->SetNoCandidatesText(m_CandidateText.NoCandidates);
+    if (m_ListPreference)
+        provider->SetListPreference(m_ListPreference, {m_CandidateText.ListedName, m_CandidateText.AllName},
+                                    *m_ListJobs);
     provider->SetShowFullPath(true);
     if (m_Thumbnails)
         provider->SetThumbnailProvider(m_Thumbnails);
@@ -275,6 +282,11 @@ bool AssetField::IsAcceptedExtension(const std::string& ext) const
     return false;
 }
 
+std::string AssetField::RefusalReason(std::string fallback) const
+{
+    return m_CandidateText.Refusal.empty() ? std::move(fallback) : m_CandidateText.Refusal;
+}
+
 // -- IDropTarget implementation ------------------------------------------------
 
 bool AssetField::AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const
@@ -305,14 +317,14 @@ UI::Interaction::DropFeedback AssetField::CanDrop(const UI::Interaction::DropReq
                 typeNames += "/";
             typeNames += AssetTypeToString(type);
         }
-        return {false, "Expected " + typeNames + " asset"};
+        return {false, RefusalReason("Expected " + typeNames + " asset")};
     }
     if (m_MetadataFilter && m_Registry)
     {
         AssetMetadata meta{};
         if (!m_Registry->TryGetAssetMetadata(p, meta) ||
             !m_MetadataFilter(ToAssetIndexRecord(meta)))
-            return {false, "Asset is not valid for this slot"};
+            return {false, RefusalReason("Asset is not valid for this slot")};
     }
 
     return {true, {}};

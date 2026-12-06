@@ -119,15 +119,13 @@ bool TaskHandle::IsRunning() const {
 }
 
 bool TaskHandle::HasFailed() const {
-    if (!IsValid()) return true; // Invalid handles are considered failed
-
     auto data = GetTaskData();
-    if (data) {
-        TaskStatus status = data->Status.load();
-        return status == TaskStatus::Failed || status == TaskStatus::Cancelled;
-    }
+    return data && data->Status.load() == TaskStatus::Failed;
+}
 
-    return true;
+bool TaskHandle::IsCancelled() const {
+    auto data = GetTaskData();
+    return data && data->Status.load() == TaskStatus::Cancelled;
 }
 
 String TaskHandle::GetErrorMessage() const {

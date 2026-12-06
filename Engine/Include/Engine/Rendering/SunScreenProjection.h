@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 
 #include <optional>
@@ -15,10 +16,11 @@ namespace GameEngine::Engine::Renderer
 // Kept in one place because the two callers must agree — a glare that fades on a silhouette
 // the flare thinks it is clear of is a bug nothing would catch.
 
-// Project a world position through the camera's column-major view-projection matrix to NDC
-// (x, y, depth). Empty when the point is at or behind the camera (w at or below 1e-5).
+// Project an exact world position to NDC (x, y, depth): the point relative to the camera's render
+// origin through viewProjRel, the projection the vertex stage uses, so it holds at any distance.
+// Empty when the point is at or behind the camera (w at or below 1e-5).
 std::optional<Mathematics::Vector3> ProjectToNdc(const ::GameEngine::Rendering::CameraData& camera,
-                                                 const Mathematics::Vector3& position);
+                                                 const Mathematics::WorldPosition& position);
 
 // Project an infinite directional source. Perspective views can transform the direction
 // directly with homogeneous w = 0, avoiding camera-position precision loss in large worlds.

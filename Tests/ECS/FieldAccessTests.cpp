@@ -67,8 +67,7 @@ TEST(FieldAccess, EachElementKindRoundTripsAtItsElement)
     for (std::size_t i = 0; i < guidBytes.size(); ++i)
         guidBytes[i] = static_cast<std::uint8_t>(i + 1);
     ExpectRoundTrip(FieldTypeId::AssetGuid, GUID(guidBytes));
-    EntityHandle handle{};
-    handle.id = 0x01020304u;
+    const EntityHandle handle(0x20304, 0x10); // Bits() 0x01020304: four distinct bytes.
     ExpectRoundTrip(FieldTypeId::EntityHandle, handle);
 }
 

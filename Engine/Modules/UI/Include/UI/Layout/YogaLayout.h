@@ -75,8 +75,7 @@ struct YogaAdapter
 // keeps the compute stage Yoga-free so it stays a pure, side-effect-free
 // element-local cascade (collect / compute / apply separation) — this catches a
 // regression the moment it is introduced. thread_local so the state is
-// per-thread. Compiles to a no-op outside true Debug builds (matches
-// UIManager::AssertUiThread's _DEBUG gating).
+// per-thread. Compiles to a no-op outside Debug builds.
 void SetCascadeComputeActive(bool active);
 bool CascadeComputeActive();
 

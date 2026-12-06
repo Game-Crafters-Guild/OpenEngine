@@ -5,20 +5,24 @@
 #include "Assets/AudioAsset.h"
 #include "AssetCore/AssetTypes.h"
 #include "Logger/Logger.h"
+#include "Types/FlatMap.h"
+#include "Types/StringUtils.h"
 
+#include "AudioSlotVersion.h"
 #include "MiniaudioBackend.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <limits>
 #include <optional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <typeinfo>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine::Audio
@@ -26,12 +30,24 @@ namespace GameEngine::Audio
 
 namespace
 {
-static std::uint8_t NextGeneration(std::uint8_t g)
+constexpr const char* kAudioOutputEnvVar = "GE_AUDIO_OUTPUT";
+
+// Resolves the output for AudioSystem::Initialize. GE_AUDIO_OUTPUT=silent forces
+// Silent; device or unset keeps configured. Any other value logs a warning.
+AudioOutput ResolveAudioOutput(AudioOutput configured, const char* environmentValue)
 {
-    g = static_cast<std::uint8_t>(g + 1u);
-    if (g == 0)
-        g = 1;
-    return g;
+    if (!environmentValue || environmentValue[0] == '\0')
+        return configured;
+    const std::string_view trimmed = TrimWhitespaceView(environmentValue);
+    if (EqualsIgnoreCase(trimmed, "silent"))
+        return AudioOutput::Silent;
+    if (EqualsIgnoreCase(trimmed, "device"))
+        return configured;
+    Logger::Log::Warning(
+        "Audio: {}='{}' is not an audio output; ignoring it and keeping the configured output. "
+        "Recognized values: silent, device.",
+        kAudioOutputEnvVar, environmentValue);
+    return configured;
 }
 
 ma_attenuation_model ToMiniaudioModel(AudioAttenuationModel model)
@@ -90,7 +106,7 @@ void ApplyFalloff(ma_sound& sound, const AudioFalloff& falloff)
 
 // A non-finite volume, pitch or pan makes every sample of the mix non-finite, not only the
 // voice's. False, with a warning naming the voice, for such a value.
-bool IsFiniteVoiceValue(float value, const char* what, std::uint64_t voiceIndex)
+bool IsFiniteVoiceValue(float value, const char* what, std::uint32_t voiceIndex)
 {
     if (std::isfinite(value))
         return true;
@@ -101,7 +117,7 @@ bool IsFiniteVoiceValue(float value, const char* what, std::uint64_t voiceIndex)
 // A falloff's minimum distance must be finite and above 0: full volume holds inside it, and
 // at 0 the voice is silent from the first unit out (Inverse and Exponential divide by it).
 // False, with a warning naming the voice, otherwise.
-bool IsUsableMinDistance(float minDistance, std::uint64_t voiceIndex)
+bool IsUsableMinDistance(float minDistance, std::uint32_t voiceIndex)
 {
     if (std::isfinite(minDistance) && minDistance > 0.0f)
         return true;
@@ -112,7 +128,7 @@ bool IsUsableMinDistance(float minDistance, std::uint64_t voiceIndex)
 
 // PlayOptions as a voice keeps them: a non-finite volume, pitch or pan, or (on a spatialized
 // voice) an unusable falloff minimum distance, takes its default.
-PlayOptions SanitizePlayOptions(const PlayOptions& opts, bool spatialized, std::uint64_t voiceIndex)
+PlayOptions SanitizePlayOptions(const PlayOptions& opts, bool spatialized, std::uint32_t voiceIndex)
 {
     const PlayOptions defaults{};
     PlayOptions out = opts;
@@ -141,7 +157,7 @@ struct AudioSystem::Impl
 
     struct ClipSlot
     {
-        std::uint8_t generation = 1;
+        std::uint32_t version = 1;
         bool alive = false;
         GUID guid{};
         ClipState state = ClipState::Empty;
@@ -218,18 +234,18 @@ struct AudioSystem::Impl
 
     struct VoiceSlot
     {
-        std::uint8_t generation = 1;
+        std::uint32_t version = 1;
         bool alive = false;
         VoiceState state = VoiceState::Empty;
         bool paused = false; // Pause(): a pending voice does not start, a playing one is stopped in place
         std::uint64_t startSeq = 0; // monotonically increasing when a voice begins playing (for simple priority/stealing)
 
-        AudioClipHandle clip = INVALID_AUDIO_CLIP_HANDLE;
+        AudioClipHandle clip{};
         PlayOptions opts{};
         bool is3D = false;
         AudioWorldId world = 0;
-        Mathematics::Vector3 pos{};
-        Mathematics::Vector3 vel{};
+        Mathematics::WorldPosition position;
+        Mathematics::Vector3 velocity;
 
         SourceType sourceType = SourceType::None;
 
@@ -250,7 +266,7 @@ struct AudioSystem::Impl
         if (!emitter.IsValid() || emitter.Index() >= voices.size())
             return nullptr;
         VoiceSlot& v = voices[emitter.Index()];
-        return (v.alive && v.generation == emitter.Generation()) ? &v : nullptr;
+        return (v.alive && v.version == emitter.Version()) ? &v : nullptr;
     }
 
     const VoiceSlot* FindVoice(AudioEmitterHandle emitter) const
@@ -258,8 +274,40 @@ struct AudioSystem::Impl
         return const_cast<Impl*>(this)->FindVoice(emitter);
     }
 
+    // The live voice that started first, or none. A pending voice (startSeq 0) counts as the oldest.
+    std::optional<std::uint32_t> FindOldestVoice(bool allowLooping) const
+    {
+        std::optional<std::uint32_t> oldest;
+        std::uint64_t oldestStartSeq = std::numeric_limits<std::uint64_t>::max();
+        for (std::uint32_t slot = 0; slot < voices.size(); ++slot)
+        {
+            const VoiceSlot& voice = voices[slot];
+            if (!voice.alive || (!allowLooping && voice.opts.loop) || voice.startSeq >= oldestStartSeq)
+                continue;
+            oldestStartSeq = voice.startSeq;
+            oldest = slot;
+        }
+        return oldest;
+    }
+
     // Matches the MA_SOUND_FLAG_NO_SPATIALIZATION choice made when the sound starts.
     static bool IsSpatialized(const VoiceSlot& v) { return v.is3D || v.opts.spatialized; }
+
+    // Hands a voice's place to the mixer: its offset from the audio origin, subtracted in 64-bit
+    // and rounded once. The voice's sound must be initialized.
+    void HandVoicePosition(VoiceSlot& voice)
+    {
+        const Mathematics::Vector3 offset = voice.position - audioOrigin;
+        ma_sound_set_position(&voice.sound, offset.x, offset.y, offset.z);
+    }
+
+    // The listener whose position is the audio origin. The mixer hears every sound from it.
+    static constexpr std::uint32_t kAudioOriginListener = 0;
+    // The mixer's space is the world moved by this point, so the values it gets stay small near
+    // the listener. Equal to the position of listener kAudioOriginListener.
+    Mathematics::WorldPosition audioOrigin;
+    // The last state of each listener, so that each can be handed again when the origin moves.
+    std::vector<ListenerState> listeners;
 
     // Asset hot-reload integration (queue-only callback)
     std::mutex assetEventMutex;
@@ -267,12 +315,11 @@ struct AudioSystem::Impl
     std::vector<GUID> pendingAudioDestroys;
     uint32 assetCallbackHandle = 0;
 
-    std::unordered_map<GUID, AudioClipHandle> guidToClip;
+    FlatMap<GUID, AudioClipHandle> guidToClip;
     std::vector<ClipSlot> clips;
-    std::vector<std::uint64_t> freeClips;
 
     std::vector<VoiceSlot> voices;
-    std::vector<std::uint64_t> freeVoices;
+    std::vector<std::uint32_t> freeVoices;
     std::uint64_t nextVoiceStartSeq = 1;
 };
 
@@ -295,9 +342,10 @@ bool AudioSystem::Initialize(const AudioSystemConfig& config)
     }
 
     m_Config = config;
+    m_Config.output = ResolveAudioOutput(config.output, std::getenv(kAudioOutputEnvVar));
 
     m_Backend = std::make_unique<MiniaudioBackend>();
-    if (!m_Backend->Initialize(config))
+    if (!m_Backend->Initialize(m_Config))
     {
         Logger::Log::Warning("AudioSystem: backend init failed; audio disabled");
         m_Backend.reset();
@@ -312,6 +360,8 @@ bool AudioSystem::Initialize(const AudioSystemConfig& config)
         m_Impl->clips.reserve(256);
         m_Impl->voices.reserve(config.maxVoices);
         m_Impl->freeVoices.reserve(config.maxVoices);
+        m_Impl->audioOrigin = Mathematics::WorldPosition{};
+        m_Impl->listeners.assign(ma_engine_get_listener_count(m_Backend->GetEngine()), ListenerState{});
     }
 
     // Install asset event callback (queue-only; may be called from non-main threads).
@@ -391,11 +441,11 @@ void AudioSystem::Shutdown()
             m_Impl->assetCallbackHandle = 0;
         }
 
-        m_Impl->guidToClip.clear();
+        m_Impl->guidToClip.Clear();
         m_Impl->clips.clear();
-        m_Impl->freeClips.clear();
         m_Impl->voices.clear();
         m_Impl->freeVoices.clear();
+        m_Impl->listeners.clear();
     }
 
     m_Initialized = false;
@@ -435,36 +485,20 @@ void AudioSystem::Update(float dt)
         dedupe(reloads);
         dedupe(destroys);
 
-        auto stopVoicesForClip = [&](AudioClipHandle clip)
-        {
-            if (!clip.IsValid())
-                return;
-            for (std::uint64_t i = 0; i < m_Impl->voices.size(); ++i)
-            {
-                auto& v = m_Impl->voices[i];
-                if (!v.alive)
-                    continue;
-                if (v.clip != clip)
-                    continue;
-                const AudioEmitterHandle h(i, v.generation);
-                Stop(h);
-            }
-        };
-
         for (const GUID& g : destroys)
         {
-            auto it = m_Impl->guidToClip.find(g);
-            if (it == m_Impl->guidToClip.end())
+            const AudioClipHandle* known = m_Impl->guidToClip.Find(g);
+            if (!known)
                 continue;
 
-            const AudioClipHandle clip = it->second;
-            const std::uint64_t idx = clip.Index();
-            if (idx >= m_Impl->clips.size())
+            const AudioClipHandle clip = *known;
+            const std::uint32_t slotIndex = clip.Index();
+            if (slotIndex >= m_Impl->clips.size())
                 continue;
 
-            stopVoicesForClip(clip);
+            StopVoicesForClip(clip);
 
-            auto& c = m_Impl->clips[idx];
+            auto& c = m_Impl->clips[slotIndex];
             c.future.reset();
             c.pcmF32.clear();
             c.encodedBytes.clear();
@@ -478,18 +512,18 @@ void AudioSystem::Update(float dt)
 
         for (const GUID& g : reloads)
         {
-            auto it = m_Impl->guidToClip.find(g);
-            if (it == m_Impl->guidToClip.end())
+            const AudioClipHandle* known = m_Impl->guidToClip.Find(g);
+            if (!known)
                 continue;
 
-            const AudioClipHandle clip = it->second;
-            const std::uint64_t idx = clip.Index();
-            if (idx >= m_Impl->clips.size())
+            const AudioClipHandle clip = *known;
+            const std::uint32_t slotIndex = clip.Index();
+            if (slotIndex >= m_Impl->clips.size())
                 continue;
 
-            stopVoicesForClip(clip);
+            StopVoicesForClip(clip);
 
-            auto& c = m_Impl->clips[idx];
+            auto& c = m_Impl->clips[slotIndex];
             c.future.reset();
 
             SharedPtr<Asset> base = m_Assets ? m_Assets->GetAsset(g) : nullptr;
@@ -607,13 +641,13 @@ void AudioSystem::Update(float dt)
     }
 
     // 2) Start any pending voices whose clips are ready.
-    for (std::uint64_t i = 0; i < m_Impl->voices.size(); ++i)
+    for (std::uint32_t slot = 0; slot < m_Impl->voices.size(); ++slot)
     {
-        auto& v = m_Impl->voices[i];
+        auto& v = m_Impl->voices[slot];
         if (!v.alive || v.state != Impl::VoiceState::Pending || v.paused)
             continue;
 
-        const AudioEmitterHandle vh(i, v.generation);
+        const AudioEmitterHandle vh(slot, v.version);
 
         if (!v.clip.IsValid())
         {
@@ -621,7 +655,7 @@ void AudioSystem::Update(float dt)
             continue;
         }
 
-        const std::uint64_t clipIdx = v.clip.Index();
+        const std::uint32_t clipIdx = v.clip.Index();
         if (clipIdx >= m_Impl->clips.size())
         {
             Stop(vh);
@@ -629,7 +663,7 @@ void AudioSystem::Update(float dt)
         }
 
         auto& c = m_Impl->clips[clipIdx];
-        if (!c.alive || c.generation != v.clip.Generation())
+        if (!c.alive || c.version != v.clip.Version())
         {
             Stop(vh);
             continue;
@@ -715,8 +749,8 @@ void AudioSystem::Update(float dt)
 
         if (v.is3D || v.opts.spatialized)
         {
-            ma_sound_set_position(&v.sound, v.pos.x, v.pos.y, v.pos.z);
-            ma_sound_set_velocity(&v.sound, v.vel.x, v.vel.y, v.vel.z);
+            m_Impl->HandVoicePosition(v);
+            ma_sound_set_velocity(&v.sound, v.velocity.x, v.velocity.y, v.velocity.z);
             ApplyFalloff(v.sound, v.opts.falloff);
         }
 
@@ -747,7 +781,7 @@ void AudioSystem::Update(float dt)
         }
         else
         {
-            Logger::Log::Debug("Audio: Sound started successfully (clip={}, volume={:.2f}, loop={})", (uint64)v.clip.Index(), v.opts.volume, v.opts.loop);
+            Logger::Log::Debug("Audio: Sound started successfully (clip={}, volume={:.2f}, loop={})", v.clip.Index(), v.opts.volume, v.opts.loop);
             m_Backend->PeakBusMeter(v.opts.bus, v.opts.volume);
         }
         v.state = Impl::VoiceState::Playing;
@@ -755,9 +789,9 @@ void AudioSystem::Update(float dt)
     }
 
     // 3) Reap finished voices (non-looping).
-    for (std::uint64_t i = 0; i < m_Impl->voices.size(); ++i)
+    for (std::uint32_t slot = 0; slot < m_Impl->voices.size(); ++slot)
     {
-        auto& v = m_Impl->voices[i];
+        auto& v = m_Impl->voices[slot];
         if (!v.alive || v.state != Impl::VoiceState::Playing || !v.soundInit || v.paused)
             continue;
 
@@ -782,9 +816,9 @@ void AudioSystem::Update(float dt)
             v.state = Impl::VoiceState::Empty;
             v.startSeq = 0;
             v.sourceType = Impl::SourceType::None;
-            v.clip = INVALID_AUDIO_CLIP_HANDLE;
-            v.generation = NextGeneration(v.generation);
-            m_Impl->freeVoices.push_back(i);
+            v.clip = AudioClipHandle{};
+            v.version = NextSlotVersion(v.version);
+            m_Impl->freeVoices.push_back(slot);
         }
     }
 
@@ -794,29 +828,17 @@ void AudioSystem::Update(float dt)
 AudioClipHandle AudioSystem::ResolveClip(const GUID& guid)
 {
     if (!m_Impl)
-        return INVALID_AUDIO_CLIP_HANDLE;
+        return AudioClipHandle{};
 
     // Fast path: already known.
-    auto it = m_Impl->guidToClip.find(guid);
-    if (it != m_Impl->guidToClip.end())
-    {
-        return it->second;
-    }
+    if (const AudioClipHandle* known = m_Impl->guidToClip.Find(guid))
+        return *known;
 
-    // Allocate slot.
-    std::uint64_t idx = 0;
-    if (!m_Impl->freeClips.empty())
-    {
-        idx = m_Impl->freeClips.back();
-        m_Impl->freeClips.pop_back();
-    }
-    else
-    {
-        idx = static_cast<std::uint64_t>(m_Impl->clips.size());
-        m_Impl->clips.emplace_back();
-    }
+    // A new slot: a clip slot keeps its GUID until Shutdown, so clip slots are never reused.
+    const std::uint32_t slotIndex = static_cast<std::uint32_t>(m_Impl->clips.size());
+    m_Impl->clips.emplace_back();
 
-    auto& slot = m_Impl->clips[idx];
+    auto& slot = m_Impl->clips[slotIndex];
     slot.alive = true;
     slot.guid = guid;
     slot.state = Impl::ClipState::Loading;
@@ -829,8 +851,8 @@ AudioClipHandle AudioSystem::ResolveClip(const GUID& guid)
     slot.pcmF32.clear();
     slot.encodedBytes.clear();
 
-    const AudioClipHandle handle(idx, slot.generation);
-    m_Impl->guidToClip[guid] = handle;
+    const AudioClipHandle handle(slotIndex, slot.version);
+    m_Impl->guidToClip.InsertOrAssign(guid, handle);
 
     // If already loaded, populate immediately; otherwise kick async load.
     if (!m_Assets)
@@ -929,12 +951,12 @@ AudioClipHandle AudioSystem::ResolveClip(const GameEngine::AudioAsset& asset)
     if (!m_Impl || !h.IsValid())
         return h;
 
-    const std::uint64_t idx = h.Index();
-    if (idx >= m_Impl->clips.size())
+    const std::uint32_t slotIndex = h.Index();
+    if (slotIndex >= m_Impl->clips.size())
         return h;
 
-    auto& slot = m_Impl->clips[idx];
-    if (!slot.alive || slot.generation != h.Generation())
+    auto& slot = m_Impl->clips[slotIndex];
+    if (!slot.alive || slot.version != h.Version())
         return h;
 
     if (asset.IsLoaded())
@@ -952,7 +974,7 @@ AudioEmitterHandle AudioSystem::Play2D(const GUID& guid, const PlayOptions& opts
     {
         Logger::Log::Warning("Audio: Play2D failed - AudioSystem not initialized (initialized={}, backend={}, impl={})", 
             m_Initialized, (m_Backend != nullptr), (m_Impl != nullptr));
-        return INVALID_AUDIO_EMITTER_HANDLE;
+        return AudioEmitterHandle{};
     }
     
     Logger::Log::Debug("Audio: Play2D requested for GUID={}", guid.ToString());
@@ -960,7 +982,7 @@ AudioEmitterHandle AudioSystem::Play2D(const GUID& guid, const PlayOptions& opts
     if (!clip.IsValid())
     {
         Logger::Log::Warning("Audio: Play2D failed - ResolveClip returned invalid handle for GUID={}", guid.ToString());
-        return INVALID_AUDIO_EMITTER_HANDLE;
+        return AudioEmitterHandle{};
     }
     
     return Play2D(clip, opts);
@@ -976,110 +998,47 @@ AudioEmitterHandle AudioSystem::Play2D(AudioClipHandle clip, const PlayOptions& 
     if (!m_Initialized || !m_Backend || !m_Impl)
     {
         Logger::Log::Warning("Audio: Play2D failed - AudioSystem not initialized");
-        return INVALID_AUDIO_EMITTER_HANDLE;
+        return AudioEmitterHandle{};
     }
     if (!clip.IsValid())
     {
         Logger::Log::Warning("Audio: Play2D failed - invalid clip handle");
-        return INVALID_AUDIO_EMITTER_HANDLE;
+        return AudioEmitterHandle{};
     }
     
     // Check clip state
-    const std::uint64_t clipIdx = clip.Index();
+    const std::uint32_t clipIdx = clip.Index();
     if (clipIdx < m_Impl->clips.size())
     {
         const auto& c = m_Impl->clips[clipIdx];
-        if (c.alive && c.generation == clip.Generation())
+        if (c.alive && c.version == clip.Version())
         {
             Logger::Log::Debug("Audio: Play2D - clip state={}, error='{}'", 
                 (int)c.state, c.error.empty() ? "none" : c.error);
         }
     }
 
-    // Allocate voice slot.
-    std::uint64_t idx = 0;
-    if (!m_Impl->freeVoices.empty())
-    {
-        idx = m_Impl->freeVoices.back();
-        m_Impl->freeVoices.pop_back();
-    }
-    else
-    {
-        if (m_Impl->voices.size() >= m_Config.maxVoices)
-        {
-            // Minimal virtualization: steal the oldest voice.
-            auto pickVictim = [&](bool allowLooping) -> std::optional<std::uint64_t>
-            {
-                std::uint64_t bestIdx = std::numeric_limits<std::uint64_t>::max();
-                std::uint64_t bestSeq = std::numeric_limits<std::uint64_t>::max();
+    const std::optional<std::uint32_t> slotIndex = TakeVoiceSlot();
+    if (!slotIndex)
+        return AudioEmitterHandle{};
 
-                for (std::uint64_t i = 0; i < m_Impl->voices.size(); ++i)
-                {
-                    const auto& v = m_Impl->voices[i];
-                    if (!v.alive)
-                        continue;
-                    if (!allowLooping && v.opts.loop)
-                        continue;
-
-                    // startSeq==0 means "pending/not-started" -> prefer to steal first.
-                    const std::uint64_t seq = v.startSeq;
-                    if (seq < bestSeq)
-                    {
-                        bestSeq = seq;
-                        bestIdx = i;
-                    }
-                }
-
-                if (bestIdx == std::numeric_limits<std::uint64_t>::max())
-                    return std::nullopt;
-                return bestIdx;
-            };
-
-            auto victimIdx = pickVictim(false);
-            if (!victimIdx.has_value())
-            {
-                victimIdx = pickVictim(true);
-            }
-            if (!victimIdx.has_value())
-            {
-                return INVALID_AUDIO_EMITTER_HANDLE;
-            }
-
-            const auto& victim = m_Impl->voices[*victimIdx];
-            const AudioEmitterHandle victimHandle(*victimIdx, victim.generation);
-            Stop(victimHandle);
-
-            if (m_Impl->freeVoices.empty())
-            {
-                return INVALID_AUDIO_EMITTER_HANDLE;
-            }
-            idx = m_Impl->freeVoices.back();
-            m_Impl->freeVoices.pop_back();
-        }
-        else
-        {
-            idx = static_cast<std::uint64_t>(m_Impl->voices.size());
-            m_Impl->voices.emplace_back();
-        }
-    }
-
-    auto& v = m_Impl->voices[idx];
+    auto& v = m_Impl->voices[*slotIndex];
     v.alive = true;
     v.state = Impl::VoiceState::Pending;
     v.paused = false;
     v.startSeq = 0;
     v.clip = clip;
-    v.opts = SanitizePlayOptions(opts, opts.spatialized, idx);
+    v.opts = SanitizePlayOptions(opts, opts.spatialized, *slotIndex);
     v.is3D = false;
     v.world = 0;
-    v.pos = Mathematics::Vector3{};
-    v.vel = Mathematics::Vector3{};
+    v.position = Mathematics::WorldPosition{};
+    v.velocity = Mathematics::Vector3{};
     v.sourceType = Impl::SourceType::None;
     v.soundInit = false;
     v.bufferRefInit = false;
     v.decoderInit = false;
 
-    const AudioEmitterHandle handle(idx, v.generation);
+    const AudioEmitterHandle handle(*slotIndex, v.version);
 
     // Start immediately if possible to avoid 1-frame latency for callers like the Inspector.
     Update(0.0f);
@@ -1087,159 +1046,157 @@ AudioEmitterHandle AudioSystem::Play2D(AudioClipHandle clip, const PlayOptions& 
     return handle;
 }
 
+std::optional<std::uint32_t> AudioSystem::TakeVoiceSlot()
+{
+    if (m_Impl->freeVoices.empty() && m_Impl->voices.size() < m_Config.maxVoices)
+    {
+        m_Impl->voices.emplace_back();
+        return static_cast<std::uint32_t>(m_Impl->voices.size() - 1);
+    }
+
+    if (m_Impl->freeVoices.empty())
+    {
+        std::optional<std::uint32_t> victim = m_Impl->FindOldestVoice(/*allowLooping*/ false);
+        if (!victim)
+            victim = m_Impl->FindOldestVoice(/*allowLooping*/ true);
+        if (!victim)
+            return std::nullopt;
+        Stop(AudioEmitterHandle(*victim, m_Impl->voices[*victim].version));
+        if (m_Impl->freeVoices.empty())
+            return std::nullopt;
+    }
+
+    const std::uint32_t slotIndex = m_Impl->freeVoices.back();
+    m_Impl->freeVoices.pop_back();
+    return slotIndex;
+}
+
+void AudioSystem::StopVoicesForClip(AudioClipHandle clip)
+{
+    if (!clip.IsValid())
+        return;
+    for (std::uint32_t slot = 0; slot < m_Impl->voices.size(); ++slot)
+    {
+        const Impl::VoiceSlot& voice = m_Impl->voices[slot];
+        if (!voice.alive || voice.clip != clip)
+            continue;
+        Stop(AudioEmitterHandle(slot, voice.version));
+    }
+}
+
 AudioEmitterHandle AudioSystem::Play3D(const GameEngine::AudioAsset& asset,
                                        AudioWorldId world,
-                                       const Mathematics::Vector3& pos,
-                                       const Mathematics::Vector3& vel,
+                                       const Mathematics::WorldPosition& position,
+                                       const Mathematics::Vector3& velocity,
                                        const PlayOptions& opts)
 {
-    return Play3D(asset.GetGUID(), world, pos, vel, opts);
+    return Play3D(asset.GetGUID(), world, position, velocity, opts);
 }
 
 AudioEmitterHandle AudioSystem::Play3D(const GUID& guid,
                                        AudioWorldId world,
-                                       const Mathematics::Vector3& pos,
-                                       const Mathematics::Vector3& vel,
+                                       const Mathematics::WorldPosition& position,
+                                       const Mathematics::Vector3& velocity,
                                        const PlayOptions& opts)
 {
     if (!m_Initialized || !m_Backend || !m_Impl)
-        return INVALID_AUDIO_EMITTER_HANDLE;
-    return Play3D(ResolveClip(guid), world, pos, vel, opts);
+        return AudioEmitterHandle{};
+    return Play3D(ResolveClip(guid), world, position, velocity, opts);
 }
 
 AudioEmitterHandle AudioSystem::Play3D(AudioClipHandle clip,
                                        AudioWorldId world,
-                                       const Mathematics::Vector3& pos,
-                                       const Mathematics::Vector3& vel,
+                                       const Mathematics::WorldPosition& position,
+                                       const Mathematics::Vector3& velocity,
                                        const PlayOptions& opts)
 {
     if (!m_Initialized || !m_Backend || !m_Impl)
-        return INVALID_AUDIO_EMITTER_HANDLE;
+        return AudioEmitterHandle{};
     if (!clip.IsValid())
-        return INVALID_AUDIO_EMITTER_HANDLE;
+        return AudioEmitterHandle{};
 
-    std::uint64_t idx = 0;
-    if (!m_Impl->freeVoices.empty())
-    {
-        idx = m_Impl->freeVoices.back();
-        m_Impl->freeVoices.pop_back();
-    }
-    else
-    {
-        if (m_Impl->voices.size() >= m_Config.maxVoices)
-        {
-            // Minimal virtualization: steal the oldest voice.
-            auto pickVictim = [&](bool allowLooping) -> std::optional<std::uint64_t>
-            {
-                std::uint64_t bestIdx = std::numeric_limits<std::uint64_t>::max();
-                std::uint64_t bestSeq = std::numeric_limits<std::uint64_t>::max();
+    const std::optional<std::uint32_t> slotIndex = TakeVoiceSlot();
+    if (!slotIndex)
+        return AudioEmitterHandle{};
 
-                for (std::uint64_t i = 0; i < m_Impl->voices.size(); ++i)
-                {
-                    const auto& v = m_Impl->voices[i];
-                    if (!v.alive)
-                        continue;
-                    if (!allowLooping && v.opts.loop)
-                        continue;
-
-                    // startSeq==0 means "pending/not-started" -> prefer to steal first.
-                    const std::uint64_t seq = v.startSeq;
-                    if (seq < bestSeq)
-                    {
-                        bestSeq = seq;
-                        bestIdx = i;
-                    }
-                }
-
-                if (bestIdx == std::numeric_limits<std::uint64_t>::max())
-                    return std::nullopt;
-                return bestIdx;
-            };
-
-            auto victimIdx = pickVictim(false);
-            if (!victimIdx.has_value())
-            {
-                victimIdx = pickVictim(true);
-            }
-            if (!victimIdx.has_value())
-            {
-                return INVALID_AUDIO_EMITTER_HANDLE;
-            }
-
-            const auto& victim = m_Impl->voices[*victimIdx];
-            const AudioEmitterHandle victimHandle(*victimIdx, victim.generation);
-            Stop(victimHandle);
-
-            if (m_Impl->freeVoices.empty())
-            {
-                return INVALID_AUDIO_EMITTER_HANDLE;
-            }
-            idx = m_Impl->freeVoices.back();
-            m_Impl->freeVoices.pop_back();
-        }
-        else
-        {
-            idx = static_cast<std::uint64_t>(m_Impl->voices.size());
-            m_Impl->voices.emplace_back();
-        }
-    }
-
-    auto& v = m_Impl->voices[idx];
+    auto& v = m_Impl->voices[*slotIndex];
     v.alive = true;
     v.state = Impl::VoiceState::Pending;
     v.paused = false;
     v.startSeq = 0;
     v.clip = clip;
-    v.opts = SanitizePlayOptions(opts, /*spatialized*/ true, idx);
+    v.opts = SanitizePlayOptions(opts, /*spatialized*/ true, *slotIndex);
     v.is3D = true;
     v.world = world;
-    v.pos = pos;
-    v.vel = vel;
+    v.position = position;
+    v.velocity = velocity;
     v.sourceType = Impl::SourceType::None;
     v.soundInit = false;
     v.bufferRefInit = false;
     v.decoderInit = false;
 
-    const AudioEmitterHandle handle(idx, v.generation);
+    const AudioEmitterHandle handle(*slotIndex, v.version);
 
     Update(0.0f);
     return handle;
 }
 
-void AudioSystem::SetListener(AudioWorldId world, std::uint32_t listenerIndex, const ListenerState& state)
+void AudioSystem::SetListener(AudioWorldId /*world*/, std::uint32_t listenerIndex, const ListenerState& state)
 {
-    if (!m_Initialized || !m_Backend)
+    if (!m_Initialized || !m_Backend || listenerIndex >= m_Impl->listeners.size())
         return;
-    m_Backend->SetListener(world, listenerIndex, state);
+
+    m_Impl->listeners[listenerIndex] = state;
+    if (listenerIndex == Impl::kAudioOriginListener && state.Position != m_Impl->audioOrigin)
+    {
+        MoveAudioOrigin(state.Position);
+        return;
+    }
+    m_Backend->SetListener(listenerIndex, state.Position - m_Impl->audioOrigin, state);
+}
+
+void AudioSystem::MoveAudioOrigin(const Mathematics::WorldPosition& origin)
+{
+    m_Impl->audioOrigin = origin;
+    for (std::uint32_t listener = 0; listener < m_Impl->listeners.size(); ++listener)
+    {
+        const ListenerState& state = m_Impl->listeners[listener];
+        m_Backend->SetListener(listener, state.Position - origin, state);
+    }
+    for (Impl::VoiceSlot& voice : m_Impl->voices)
+    {
+        if (voice.alive && voice.soundInit && Impl::IsSpatialized(voice))
+            m_Impl->HandVoicePosition(voice);
+    }
 }
 
 void AudioSystem::SetEmitter3D(AudioEmitterHandle emitter,
                                AudioWorldId world,
-                               const Mathematics::Vector3& pos,
-                               const Mathematics::Vector3& vel)
+                               const Mathematics::WorldPosition& position,
+                               const Mathematics::Vector3& velocity)
 {
     if (!m_Initialized || !m_Impl)
         return;
     if (!emitter.IsValid())
         return;
 
-    const std::uint64_t idx = emitter.Index();
-    if (idx >= m_Impl->voices.size())
+    const std::uint32_t slotIndex = emitter.Index();
+    if (slotIndex >= m_Impl->voices.size())
         return;
 
-    auto& v = m_Impl->voices[idx];
-    if (!v.alive || v.generation != emitter.Generation())
+    auto& v = m_Impl->voices[slotIndex];
+    if (!v.alive || v.version != emitter.Version())
         return;
 
     v.is3D = true;
     v.world = world;
-    v.pos = pos;
-    v.vel = vel;
+    v.position = position;
+    v.velocity = velocity;
 
     if (v.soundInit)
     {
-        ma_sound_set_position(&v.sound, v.pos.x, v.pos.y, v.pos.z);
-        ma_sound_set_velocity(&v.sound, v.vel.x, v.vel.y, v.vel.z);
+        m_Impl->HandVoicePosition(v);
+        ma_sound_set_velocity(&v.sound, v.velocity.x, v.velocity.y, v.velocity.z);
     }
 }
 
@@ -1250,12 +1207,12 @@ void AudioSystem::Stop(AudioEmitterHandle emitter)
     if (!emitter.IsValid())
         return;
 
-    const std::uint64_t idx = emitter.Index();
-    if (idx >= m_Impl->voices.size())
+    const std::uint32_t slotIndex = emitter.Index();
+    if (slotIndex >= m_Impl->voices.size())
         return;
 
-    auto& v = m_Impl->voices[idx];
-    if (!v.alive || v.generation != emitter.Generation())
+    auto& v = m_Impl->voices[slotIndex];
+    if (!v.alive || v.version != emitter.Version())
         return;
 
     if (v.soundInit)
@@ -1279,10 +1236,10 @@ void AudioSystem::Stop(AudioEmitterHandle emitter)
     v.state = Impl::VoiceState::Empty;
     v.startSeq = 0;
     v.sourceType = Impl::SourceType::None;
-    v.clip = INVALID_AUDIO_CLIP_HANDLE;
+    v.clip = AudioClipHandle{};
 
-    v.generation = NextGeneration(v.generation);
-    m_Impl->freeVoices.push_back(idx);
+    v.version = NextSlotVersion(v.version);
+    m_Impl->freeVoices.push_back(slotIndex);
 }
 
 void AudioSystem::StopAllVoices()
@@ -1290,13 +1247,13 @@ void AudioSystem::StopAllVoices()
     if (!m_Impl)
         return;
 
-    // Iterate directly to avoid free-list churn; Stop() will update generation/free list.
-    for (std::uint64_t i = 0; i < m_Impl->voices.size(); ++i)
+    // Walk the slots, not the free list: Stop() raises each slot's version and frees the slot.
+    for (std::uint32_t slot = 0; slot < m_Impl->voices.size(); ++slot)
     {
-        auto& v = m_Impl->voices[i];
+        auto& v = m_Impl->voices[slot];
         if (!v.alive)
             continue;
-        AudioEmitterHandle h(i, v.generation);
+        AudioEmitterHandle h(slot, v.version);
         Stop(h);
     }
 }
@@ -1308,12 +1265,12 @@ bool AudioSystem::IsAlive(AudioEmitterHandle emitter) const
     if (!emitter.IsValid())
         return false;
 
-    const std::uint64_t idx = emitter.Index();
-    if (idx >= m_Impl->voices.size())
+    const std::uint32_t slotIndex = emitter.Index();
+    if (slotIndex >= m_Impl->voices.size())
         return false;
 
-    const auto& v = m_Impl->voices[idx];
-    return v.alive && v.generation == emitter.Generation();
+    const auto& v = m_Impl->voices[slotIndex];
+    return v.alive && v.version == emitter.Version();
 }
 
 bool AudioSystem::IsPlaying(AudioEmitterHandle emitter) const
@@ -1321,8 +1278,8 @@ bool AudioSystem::IsPlaying(AudioEmitterHandle emitter) const
     if (!IsAlive(emitter))
         return false;
 
-    const std::uint64_t idx = emitter.Index();
-    const auto& v = m_Impl->voices[idx];
+    const std::uint32_t slotIndex = emitter.Index();
+    const auto& v = m_Impl->voices[slotIndex];
     if (!v.soundInit)
         return false;
 

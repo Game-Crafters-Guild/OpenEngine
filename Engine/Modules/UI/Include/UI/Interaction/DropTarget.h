@@ -3,6 +3,13 @@
 #include "UI/Interaction/Payload.h"
 #include "UI/Interaction/Types.h"
 
+#include <chrono>
+
+namespace GameEngine::Mathematics
+{
+struct Vector2;
+}
+
 namespace GameEngine::UI::Interaction
 {
 struct DropRequest
@@ -40,13 +47,15 @@ struct IDropTarget
     virtual void SetDropPreview(const DropPreviewState& state) = 0;
 };
 
-// Optional capability for drop targets hosted inside a ScrollView:
-// while a drag is active and the pointer is near the top/bottom edges,
-// the target may request smooth auto-scroll.
+/// Optional capability of a drop target that holds a ScrollView: while a drag is held near its top or
+/// bottom edge, the target scrolls toward it (ScrollView::ScrollTowardPointerNearEdge).
 struct IDragAutoScrollTarget
 {
     virtual ~IDragAutoScrollTarget() = default;
-    virtual void AutoScrollDuringDrag(float mouseX, float mouseY) = 0;
+    /// One step of the scroll, on each frame of a drag over the target.
+    /// @param pointer The pointer in absolute logical pixels.
+    /// @param elapsed The time since the previous step over this target; zero on the first step.
+    virtual void AutoScrollDuringDrag(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed) = 0;
 };
 } // namespace GameEngine::UI::Interaction
 

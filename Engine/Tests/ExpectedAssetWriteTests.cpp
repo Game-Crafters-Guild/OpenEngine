@@ -21,6 +21,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h" // AssetSourceDesc
 #include "Assets/FileWatchingService.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "WatchedFileEvents.h"
 
@@ -92,9 +93,10 @@ struct WriteFixture
         : Watched(watched),
           Directory(MakeUniqueTempDir()),
           Pool(std::make_unique<JobSystem::WorkStealingThreadPool>(kPoolWorkers)),
+          ReadQueue(std::make_unique<FileSystem::FileReadQueue>(*Pool)),
           Assets(std::make_unique<AssetManager>())
     {
-        EXPECT_TRUE(Assets->Initialize(Pool.get()));
+        EXPECT_TRUE(Assets->Initialize(ReadQueue.get()));
 
         AssetSourceDesc source;
         source.Alias = kSourceAlias;
@@ -117,6 +119,7 @@ struct WriteFixture
         if (Watched)
             FileWatchingService::GetInstance().StopWatching();
         Assets.reset();
+        ReadQueue.reset();
         Pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(Directory, ec);
@@ -128,6 +131,7 @@ struct WriteFixture
     bool ArmedForWatching = false;
     std::filesystem::path Directory;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> ReadQueue;
     std::unique_ptr<AssetManager> Assets;
 };
 
@@ -286,4 +290,25 @@ TEST(ExpectedAssetWrite, ReportingAMissingFileRegistersNothing)
 
     EXPECT_EQ(fixture.Assets->GetRegistry().GetAssetCount(), countBefore);
     EXPECT_TRUE(fixture.Assets->GetRegistry().GetAssetGUID(assetPath).IsNull());
+}
+
+// A folder put in place as one write (a copy, a restore) reports each file under it,
+// nested files included.
+TEST(ExpectedAssetWrite, AReportedFolderRegistersEachFileUnderIt)
+{
+    WriteFixture fixture(/*watched=*/false);
+    const std::filesystem::path folder = fixture.Directory / "Placed";
+    const std::filesystem::path top = folder / "top.bin";
+    const std::filesystem::path nested = folder / "Nested" / "deep.bin";
+
+    {
+        auto write = fixture.Assets->ExpectWritesUnder(folder);
+        std::filesystem::create_directories(nested.parent_path());
+        WriteFile(top, "top");
+        WriteFile(nested, "deep");
+        write.Report(folder);
+    }
+
+    EXPECT_FALSE(fixture.Assets->GetRegistry().GetAssetGUID(top).IsNull());
+    EXPECT_FALSE(fixture.Assets->GetRegistry().GetAssetGUID(nested).IsNull());
 }

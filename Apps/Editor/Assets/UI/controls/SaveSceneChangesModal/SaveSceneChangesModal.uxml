@@ -1,13 +1,16 @@
 <!-- SaveSceneChangesModal (Apps/Editor/Include/Panels/SaveSceneChangesModal.h): Don't Save, Cancel and Save
      for a scene with unsaved changes. The ids are the contract with SaveSceneChangesModal.cpp. -->
 <UIElement class="modal-backdrop">
-  <UIElement class="modal-window modal-window-shadow modal-window-520">
+  <UIElement id="save-changes-window" class="modal-window modal-window-shadow modal-window-bounded modal-window-520">
     <UIElement class="modal-header">
       <Label id="save-changes-title" class="modal-title" text="Save changes?" />
     </UIElement>
-    <UIElement class="modal-content">
-      <Label id="save-changes-message" class="modal-message" text="The scene has unsaved changes." />
-    </UIElement>
+    <ScrollView id="save-changes-scroll" class="modal-content-scroll">
+      <UIElement id="save-changes-content" class="modal-content">
+        <Label id="save-changes-message" class="modal-message modal-message-breakable" text="The scene has unsaved changes." />
+        <MarkdownText id="save-changes-markdown" class="modal-message hidden" />
+      </UIElement>
+    </ScrollView>
     <UIElement class="modal-footer">
       <Button id="save-changes-dont-save" class="secondary" text="Don't Save" />
       <Button id="save-changes-cancel" class="secondary" text="Cancel" />

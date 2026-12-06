@@ -1,5 +1,6 @@
 #include "Editor/Application/BuildConfigStatus.h"
 
+#include "NativeScripting/EngineBuildIdentity.h"
 #include "Platform/Shell.h"
 
 #include <chrono>
@@ -40,6 +41,6 @@ namespace
 
 std::string BuildConfigStatusText()
 {
-    return GE_BUILD_CONFIG " Build" + BuildTimestampSuffix();
+    return std::string(NativeScripting::EngineBuildConfiguration()) + " Build" + BuildTimestampSuffix();
 }
 } // namespace GameEngine::Editor

@@ -1,8 +1,11 @@
 #include "ModelAssetLoadGltf.h"
+#include "AssetSourceScope.h"
 #include "Assets/ModelAsset.h"
 #include "Assets/AnimationClip.h"
 #include "Assets/AssetDecodeInputFiles.h"
+#include "Assets/AssetLoadStep.h"
 #include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/AuthoredLodImport.h"
 #include "Assets/FbxLoaderOptions.h"
 #include "Assets/ModelExtras.h"
@@ -11,11 +14,15 @@
 #include "GltfAccessorUnpack.h"
 #include "GltfAllocationBudget.h"
 #include "GltfAxisConversion.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include "ModelAxisConversion.h"
+#include "ModelImageReference.h"
 #include "SparseMorphTarget.h"
 #include "SubmeshElementLimits.h"
+#include "Types/FlatMap.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include "ECSModules/Rendering/SkeletonStore.h"
@@ -24,6 +31,7 @@
 #include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -37,7 +45,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #if defined(GE_HAVE_CGLTF)
@@ -46,17 +53,7 @@
 
 namespace GameEngine {
 
-// A material texture reference for image `idx`: the registered asset's GUID
-// when the image is one, else the "__embedded:<index>" form the texture
-// service decodes from the model's own bytes.
-static std::string ImageTextureRef(const Vector<EmbeddedImage>& images, int idx)
-{
-    if (idx < 0)
-        return {};
-    if (static_cast<size_t>(idx) < images.size() && !images[idx].AssetGuid.IsNull())
-        return images[idx].AssetGuid.ToString();
-    return kEmbeddedTexturePrefix + std::to_string(idx);
-}
+using ModelImport::ImageTextureRef;
 
 static void AssignEmbeddedTextureRefs(ImportedMaterialData& mat, const Vector<EmbeddedImage>& images,
                                        int albedoIdx, int normalIdx, int metalRoughIdx, int emissiveIdx,
@@ -131,25 +128,19 @@ void MergeStaticPrimitivesByMaterial(Vector<Mesh>& meshes, std::string_view mode
     }
 
     // Group by MaterialIndex. Bail if the win is small (>2x reduction required).
-    std::unordered_map<uint32, Vector<size_t>> byMat;
+    FlatMap<uint32, Vector<size_t>> byMat;
     for (size_t i = 0; i < staticMeshes.size(); ++i)
-        byMat[staticMeshes[i].MaterialIndex].push_back(i);
+        byMat.GetOrInsert(staticMeshes[i].MaterialIndex).push_back(i);
 
-    if (staticMeshes.size() <= kMergeMinReductionFactor * byMat.size())
+    if (staticMeshes.size() <= kMergeMinReductionFactor * byMat.Size())
     {
         for (auto& m : skinned)       meshes.push_back(std::move(m));
         for (auto& m : staticMeshes)  meshes.push_back(std::move(m));
         return;
     }
 
-    // Stable output order: by ascending MaterialIndex.
-    Vector<uint32> matKeys;
-    matKeys.reserve(byMat.size());
-    for (auto& kv : byMat) matKeys.push_back(kv.first);
-    std::sort(matKeys.begin(), matKeys.end());
-
     Vector<Mesh> merged;
-    merged.reserve(matKeys.size() + skinned.size());
+    merged.reserve(byMat.Size() + skinned.size());
 
     size_t totalSrcVerts = 0;
     size_t totalSrcIndices = 0;
@@ -159,9 +150,9 @@ void MergeStaticPrimitivesByMaterial(Vector<Mesh>& meshes, std::string_view mode
         totalSrcIndices += m.Indices.size();
     }
 
-    for (uint32 matIdx : matKeys)
+    // FlatMap iterates by ascending MaterialIndex: a stable output order.
+    for (const auto& [matIdx, group] : byMat)
     {
-        const auto& group = byMat[matIdx];
         if (group.empty())
             continue;
 
@@ -385,32 +376,46 @@ void MergeStaticPrimitivesByMaterial(Vector<Mesh>& meshes, std::string_view mode
 }
 
 #if defined(GE_HAVE_CGLTF)
-namespace {
-std::filesystem::path ExternalBufferKey(const std::filesystem::path& path)
+std::string ExternalGltfBufferPath(const cgltf_buffer& buffer, const std::string& fullPath)
 {
-    std::error_code error;
-    auto resolved = std::filesystem::weakly_canonical(path, error);
-    return error ? path.lexically_normal() : resolved;
+    if (fullPath.empty() || !buffer.uri || IsDataUri(buffer.uri) || std::strstr(buffer.uri, "://"))
+        return {};
+    const size_t lastSeparator = fullPath.find_last_of("/\\");
+    const std::string directory = lastSeparator == std::string::npos ? "" : fullPath.substr(0, lastSeparator + 1);
+    std::string decoded(buffer.uri);
+    decoded.resize(cgltf_decode_uri(decoded.data()));
+    // cgltf concatenates the URI onto the directory, including a URI with a leading slash.
+    return directory + decoded;
 }
 
-using ExternalBufferSizes = std::unordered_map<std::filesystem::path, cgltf_size>;
+namespace {
+// The key of the buffer file at the UTF-8 path `utf8`, as the file system spells it.
+std::filesystem::path ExternalBufferKey(std::string_view utf8)
+{
+    return FileSystem::PathAsOnDisk(PathFromUtf8(utf8)).lexically_normal();
+}
+} // namespace
+
+// The path by which a load's step names the buffer file at the UTF-8 path `utf8` (ModelAsset::NextLoadStep), and
+// by which its decode finds the bytes: the spelling, made lexically normal, so the step reads no file.
+std::filesystem::path NamedBufferPath(std::string_view utf8)
+{
+    return PathFromUtf8(utf8).lexically_normal();
+}
+
+namespace {
+
+using ExternalBufferSizes = FlatMap<std::filesystem::path, cgltf_size>;
 
 ExternalBufferSizes DeclaredExternalBufferSizes(const cgltf_data& document, const std::string& fullPath)
 {
     ExternalBufferSizes sizes;
-    if (fullPath.empty())
-        return sizes;
-
-    const size_t lastSeparator = fullPath.find_last_of("/\\");
-    const std::string directory = lastSeparator == std::string::npos ? "" : fullPath.substr(0, lastSeparator + 1);
     for (cgltf_size index = 0; index < document.buffers_count; ++index) {
         const auto& buffer = document.buffers[index];
-        if (!buffer.uri || std::strncmp(buffer.uri, "data:", 5) == 0 || std::strstr(buffer.uri, "://"))
+        const std::string file = ExternalGltfBufferPath(buffer, fullPath);
+        if (file.empty())
             continue;
-        std::string decoded(buffer.uri);
-        decoded.resize(cgltf_decode_uri(decoded.data()));
-        // cgltf concatenates the URI onto the directory, including a URI with a leading slash.
-        auto& size = sizes[ExternalBufferKey(directory + decoded)];
+        auto& size = sizes.GetOrInsert(ExternalBufferKey(file));
         size = std::max(size, buffer.size);
     }
     return sizes;
@@ -423,8 +428,8 @@ struct GltfBufferReadContext
 };
 
 // Gives cgltf each external buffer at its declared byteLength, from the largest declared prefix of its file, the only
-// part read. Inside an asset decode the document views the reader's bytes in place: every document the decode opens
-// closes before it returns. Elsewhere the prefix is read through the shared-open path (AssetCore/SharedFileRead.h).
+// part read. Inside an asset decode the document views the bytes its load's steps read in place: every document the
+// decode opens closes before it returns. Elsewhere the prefix is read through the shared-open path (FileSystem/SharedFileRead.h).
 cgltf_result CgltfReadFileShared(const cgltf_memory_options* /*memoryOptions*/,
                                  const cgltf_file_options* fileOptions,
                                  const char* path, cgltf_size* size, void** data)
@@ -439,14 +444,14 @@ cgltf_result CgltfReadFileShared(const cgltf_memory_options* /*memoryOptions*/,
         if (const auto owned = context.Backing.find(key); owned != context.Backing.end()) {
             file = &owned->second;
         } else {
-            const auto declared = context.Sizes.find(key);
-            if (declared == context.Sizes.end())
+            const cgltf_size* declared = context.Sizes.Find(key);
+            if (!declared)
                 return cgltf_result_file_not_found;
             ByteBuffer storage;
-            file = ReadAssetDecodeInputFile({key, declared->second}, storage);
+            file = ReadAssetDecodeInputFile({NamedBufferPath(path), *declared}, storage);
             if (!file)
                 return cgltf_result_file_not_found;
-            if (file->Size() < declared->second)
+            if (file->Size() < *declared)
                 return cgltf_result_data_too_short;
             if (file == &storage)
                 file = &context.Backing.emplace(key, std::move(storage)).first->second;
@@ -462,15 +467,17 @@ cgltf_result CgltfReadFileShared(const cgltf_memory_options* /*memoryOptions*/,
     }
 }
 
-// A glTF image the AssetDatabase tracks is referenced as that asset, not copied into the model: its
-// import settings (mips, compression, color space, filtering) then apply, and one GPU texture
-// serves every model that shares it. ModelAsset::LoadGLTF and ModelAsset::ResolveDecodeInputs share
-// the rule, so the decode finds every image it copies already read.
-GUID FindTrackedGltfImage(const std::filesystem::path& imagePath)
+} // namespace
+
+// ModelImport::FindTrackedImage for a load step: the GUID that the engine's registry holds at the path as spelled. An image
+// the decode registers was read for it too, and the decode does not use those bytes.
+GUID FindTrackedGltfImageWithoutDisk(const std::filesystem::path& imagePath)
 {
     AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
-    return assetManager ? assetManager->ResolveAssetGuid(imagePath) : GUID::Null();
+    return assetManager ? assetManager->GetRegistry().FindRegisteredGuid(imagePath) : GUID::Null();
 }
+
+namespace {
 
 // The bytes of the external image file at `imagePath` for the next image LoadGLTF adds to
 // `images`. The first image that names a file takes its bytes (TakeAssetDecodeInputFile), so a
@@ -479,7 +486,7 @@ GUID FindTrackedGltfImage(const std::filesystem::path& imagePath)
 bool TakeExternalGltfImage(const std::filesystem::path& imagePath, const Vector<EmbeddedImage>& images,
                            FastHashMap<String, size_t>& firstImageOfFile, ByteBuffer& bytes)
 {
-    String file = imagePath.generic_string();
+    String file = PathToUtf8(imagePath);
     if (const auto first = firstImageOfFile.find(file); first != firstImageOfFile.end()) {
         bytes = ByteBuffer::CopyOf(images[first->second].Data);
         return true;
@@ -550,7 +557,7 @@ void ReportIgnoredGltfExtensions(const cgltf_data& document, const std::filesyst
     const std::string ignored = UnimplementedExtensions(document.extensions_used, document.extensions_used_count);
     if (!ignored.empty())
         Logger::Log::Info("glTF '{}' uses extensions this engine ignores: {}; it loads without what they add.",
-                          path.string(), ignored);
+                          PathToUtf8(path), ignored);
 }
 
 // glTF bounds a buffer view's byteStride to 4 to 252 bytes in steps of 4.
@@ -721,10 +728,13 @@ std::string NodeDeeperThanItsLimit(const cgltf_data& document)
     return {};
 }
 
-// Every refusal of a glTF file is logged here, once, with the file and the reason.
-void RefuseGltfFile(const std::filesystem::path& path, std::string_view reason)
+// Every refusal of a glTF file is logged here, once, with the file and the reason; `refusal`, when set, keeps the
+// reason for the caller.
+void RefuseGltfFile(std::string* refusal, const std::filesystem::path& path, std::string_view reason)
 {
-    Logger::Log::Error("glTF '{}' is not loaded: {}", path.string(), reason);
+    Logger::Log::Error("glTF '{}' is not loaded: {}", PathToUtf8(path), reason);
+    if (refusal)
+        *refusal = reason;
 }
 
 // Reads one VEC3 morph target attribute (POSITION, NORMAL or TANGENT deltas) into `deltas`, three
@@ -1048,7 +1058,7 @@ void RetainObjectExtras(ModelExtras& extras, ExtrasNotKept& notKept, ModelObject
     case ModelExtras::RetainResult::OverObjectBound:
         Logger::Log::Warning("glTF '{}': the extras of {} are not kept: they hold {} bytes, and an object keeps "
                              "at most {} bytes ({} KiB) of extras; the model loads without them.",
-                             path.string(), ObjectInExtrasWarning(kind, index, name), text.size(),
+                             PathToUtf8(path), ObjectInExtrasWarning(kind, index, name), text.size(),
                              ModelExtras::kObjectBoundBytes, ModelExtras::kObjectBoundBytes / kBytesPerKibibyte);
         return;
     case ModelExtras::RetainResult::OverModelBound:
@@ -1097,13 +1107,13 @@ ModelExtras RetainGltfExtras(const cgltf_data& document, const std::filesystem::
         Logger::Log::Warning("glTF '{}': the extras of {} ({} bytes with its name){} are not kept: a model keeps at "
                              "most {} bytes ({} KiB) of extras and their objects' names, taken from its scenes, "
                              "nodes, meshes, materials and animations in that order; the model loads without them.",
-                             path.string(), notKept.FirstPastModelBound, notKept.FirstPastModelBoundBytes,
+                             PathToUtf8(path), notKept.FirstPastModelBound, notKept.FirstPastModelBoundBytes,
                              AndOfLaterObjects(notKept.PastModelBoundCount - 1), ModelExtras::kModelBoundBytes,
                              ModelExtras::kModelBoundBytes / kBytesPerKibibyte);
     if (notKept.NameTakenCount > 0)
         Logger::Log::Warning("glTF '{}': the extras of {}{} are not readable: an earlier object of the same kind has "
                              "the same name, and a name reads the first; rename them to read their extras.",
-                             path.string(), notKept.FirstNameTaken, AndOfLaterObjects(notKept.NameTakenCount - 1));
+                             PathToUtf8(path), notKept.FirstNameTaken, AndOfLaterObjects(notKept.NameTakenCount - 1));
     return extras;
 }
 // cgltf's base64 decoder writes into the image's own byte buffer: one owned allocation per image.
@@ -1198,7 +1208,7 @@ void GltfDocumentRelease::operator()(cgltf_data* document)
     ExternalBuffers.reset();
 }
 
-GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesystem::path& path)
+GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesystem::path& path, std::string* refusal)
 {
     cgltf_options options{};
     options.file.read = &CgltfReadFileShared;
@@ -1207,7 +1217,7 @@ GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesyste
     const cgltf_result parseResult = cgltf_parse(&options, bytes.data(), bytes.size(), &parsed);
     GltfDocument document(parsed);
     if (parseResult != cgltf_result_success || !document) {
-        RefuseGltfFile(path, "it does not parse (cgltf_parse: " + std::string(CgltfResultName(parseResult)) +
+        RefuseGltfFile(refusal, path, "it does not parse (cgltf_parse: " + std::string(CgltfResultName(parseResult)) +
                                  "); re-export it as glTF 2.0.");
         return {};
     }
@@ -1215,7 +1225,7 @@ GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesyste
     const std::string unimplemented =
         UnimplementedExtensions(document->extensions_required, document->extensions_required_count);
     if (!unimplemented.empty()) {
-        RefuseGltfFile(path, "it requires " + unimplemented +
+        RefuseGltfFile(refusal, path, "it requires " + unimplemented +
                                  ", which this engine does not implement; export it without these extensions, "
                                  "or with them optional (in extensionsUsed only).");
         return {};
@@ -1223,21 +1233,33 @@ GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesyste
 
     const std::string pastItsPayload = DataUriBufferPastItsPayload(*document);
     if (!pastItsPayload.empty()) {
-        RefuseGltfFile(path, pastItsPayload + "; re-export it.");
+        RefuseGltfFile(refusal, path, pastItsPayload + "; re-export it.");
         return {};
     }
 
     // External buffer URIs resolve relative to the full file path.
-    const std::string fullPath = path.string();
+    const std::string fullPath = PathToUtf8(path);
+    ExternalBufferSizes bufferSizes = DeclaredExternalBufferSizes(*document, fullPath);
+    // A model reads no buffer outside the project: each such file gives one warning, and the model does not load.
+    const AssetSourceScope scope;
+    bool bufferOutsideTheProject = false;
+    for (const auto& [file, size] : bufferSizes) {
+        if (scope.Contains(file))
+            continue;
+        scope.WarnFileOutside(path, file);
+        bufferOutsideTheProject = true;
+    }
+    if (bufferOutsideTheProject)
+        return {};
     auto& backing = document.get_deleter().ExternalBuffers;
     backing = std::make_unique<GltfExternalBufferStorage>();
-    GltfBufferReadContext reads{*backing, DeclaredExternalBufferSizes(*document, fullPath)};
+    GltfBufferReadContext reads{*backing, std::move(bufferSizes)};
     // Only this synchronous load uses the context; the document copied file options at parse time.
     options.file.user_data = &reads;
     const cgltf_result loadResult =
         cgltf_load_buffers(&options, document.get(), fullPath.empty() ? nullptr : fullPath.c_str());
     if (loadResult != cgltf_result_success) {
-        RefuseGltfFile(path, "its buffers do not load (cgltf_load_buffers: " +
+        RefuseGltfFile(refusal, path, "its buffers do not load (cgltf_load_buffers: " +
                                  std::string(CgltfResultName(loadResult)) +
                                  "); check that every buffer file sits beside it at its declared byteLength.");
         return {};
@@ -1245,25 +1267,25 @@ GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesyste
 
     const std::string outOfRange = StrideOrExtentOutOfRange(*document);
     if (!outOfRange.empty()) {
-        RefuseGltfFile(path, outOfRange + "; re-export it.");
+        RefuseGltfFile(refusal, path, outOfRange + "; re-export it.");
         return {};
     }
 
     const std::string pastItsLimit = AccessorWithoutABufferViewPastItsLimit(*document);
     if (!pastItsLimit.empty()) {
-        RefuseGltfFile(path, pastItsLimit + "; re-export it.");
+        RefuseGltfFile(refusal, path, pastItsLimit + "; re-export it.");
         return {};
     }
 
     const std::string tooDeep = NodeDeeperThanItsLimit(*document);
     if (!tooDeep.empty()) {
-        RefuseGltfFile(path, tooDeep + "; flatten its node hierarchy and re-export it.");
+        RefuseGltfFile(refusal, path, tooDeep + "; flatten its node hierarchy and re-export it.");
         return {};
     }
 
     const cgltf_result validateResult = cgltf_validate(document.get());
     if (validateResult != cgltf_result_success) {
-        RefuseGltfFile(path, "it fails validation (cgltf_validate: " + std::string(CgltfResultName(validateResult)) +
+        RefuseGltfFile(refusal, path, "it fails validation (cgltf_validate: " + std::string(CgltfResultName(validateResult)) +
                                  "): an accessor, buffer view, sparse index, index or animation sampler "
                                  "does not fit the data the file holds; re-export it.");
         return {};
@@ -1271,13 +1293,13 @@ GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesyste
 
     const std::string shortSkin = SkinShortOfInverseBindMatrices(*document);
     if (!shortSkin.empty()) {
-        RefuseGltfFile(path, shortSkin + "; re-export it with one inverse bind matrix per joint.");
+        RefuseGltfFile(refusal, path, shortSkin + "; re-export it with one inverse bind matrix per joint.");
         return {};
     }
 
     const std::string projectiveNode = NodeMatrixNotAffine(*document);
     if (!projectiveNode.empty()) {
-        RefuseGltfFile(path, projectiveNode + "; re-export it with the node's translation, rotation and scale.");
+        RefuseGltfFile(refusal, path, projectiveNode + "; re-export it with the node's translation, rotation and scale.");
         return {};
     }
     return document;
@@ -1300,46 +1322,48 @@ std::string ChargeAnimationKeys(const cgltf_data& document, size_t animationInde
     return {};
 }
 
-Vector<AssetDecodeInput> ModelAsset::ResolveDecodeInputs(std::span<const uint8> bytes, const std::filesystem::path& path)
+Vector<std::filesystem::path> ExternalGltfBufferFiles(std::span<const uint8> bytes, const std::filesystem::path& path)
 {
-    const ModelFormat format = FormatFromPath(path);
+    const ModelFormat format = ModelAsset::FormatFromPath(path);
     if (format != ModelFormat::GLTF && format != ModelFormat::GLB)
-        return {};
-    // Only a document that names a URI reads a file besides its own; a .glb rarely names one.
-    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    if (text.find("\"uri\"") == std::string_view::npos)
         return {};
     cgltf_options options{};
     cgltf_data* parsed = nullptr;
-    // A document that does not parse reads nothing; OpenGltfDocument refuses it in the decode.
     if (cgltf_parse(&options, bytes.data(), bytes.size(), &parsed) != cgltf_result_success || !parsed)
         return {};
     const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> document(parsed, &cgltf_free);
 
-    Vector<AssetDecodeInput> inputs;
-    FastHashSet<String> named;
-    for (const auto& [file, size] : DeclaredExternalBufferSizes(*document, path.string())) {
-        named.insert(file.generic_string());
-        inputs.push_back({file, static_cast<uint64>(size)});
-    }
-    const auto modelDir = path.parent_path();
-    for (cgltf_size index = 0; index < document->images_count; ++index) {
-        const cgltf_image& image = document->images[index];
-        if (image.buffer_view || !image.uri || image.uri[0] == '\0' || std::string_view(image.uri).starts_with("data:"))
+    const std::string fullPath = PathToUtf8(path);
+    Vector<std::filesystem::path> files;
+    for (cgltf_size index = 0; index < document->buffers_count; ++index) {
+        const std::string file = ExternalGltfBufferPath(document->buffers[index], fullPath);
+        if (file.empty())
             continue;
-        auto imagePath = modelDir / image.uri;
-        if (FindTrackedGltfImage(imagePath).IsNull() && named.insert(imagePath.generic_string()).second)
-            inputs.push_back({std::move(imagePath), std::nullopt});
+        std::filesystem::path normal = PathFromUtf8(file).lexically_normal();
+        if (std::find(files.begin(), files.end(), normal) == files.end())
+            files.push_back(std::move(normal));
     }
-    return inputs;
+    std::sort(files.begin(), files.end());
+    return files;
 }
 
 #else
-Vector<AssetDecodeInput> ModelAsset::ResolveDecodeInputs(std::span<const uint8>, const std::filesystem::path&)
+Vector<std::filesystem::path> ExternalGltfBufferFiles(std::span<const uint8>, const std::filesystem::path&)
 {
     return {};
 }
 #endif // GE_HAVE_CGLTF
+
+std::filesystem::path ExternalGltfImageFile(const std::filesystem::path& modelPath, std::string_view uri)
+{
+    // A URL or a path with a root names no file beside the model: the load and an export refuse it.
+    if (uri.empty() || IsDataUri(uri) || uri.find("://") != std::string_view::npos)
+        return {};
+    const std::filesystem::path relative = PathFromUtf8(uri);
+    if (relative.has_root_path())
+        return {};
+    return modelPath.parent_path() / relative;
+}
 
 bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& loaderOptions) {
 #if defined(GE_HAVE_CGLTF)
@@ -1360,12 +1384,17 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
         out[3] = q.w;
     };
 
-    const GltfDocument gltf = OpenGltfDocument(data, GetPath());
+    // A step that could not tell without the disk whether a file is in the project named no file
+    // (ModelAsset::NextLoadStep): this decode reads them from the disk.
+    std::optional<ScopedAssetDecodeInputFiles> readsTheDisk;
+    if (std::any_cast<GltfDecodeReadsTheDisk>(CurrentAssetDecodePlan()))
+        readsTheDisk.emplace(nullptr);
+    const GltfDocument gltf = OpenGltfDocument(data, GetPath(), &m_LoadFailure);
     if (!gltf)
         return false;
     const std::string pastTheBudget = ModelArraysPastTheBudget(*gltf, GetPath());
     if (!pastTheBudget.empty()) {
-        RefuseGltfFile(GetPath(), pastTheBudget);
+        RefuseGltfFile(&m_LoadFailure, GetPath(), pastTheBudget);
         return false;
     }
     ReportIgnoredGltfExtensions(*gltf, GetPath());
@@ -1527,7 +1556,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
             if (AccessorHasData(p.indices)) {
                 const std::string problem = UnpackAccessorIntegers(*p.indices, mesh.Indices, sparseScratch);
                 if (!problem.empty()) {
-                    RefuseGltfFile(GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, "indices") + problem);
+                    RefuseGltfFile(&m_LoadFailure, GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, "indices") + problem);
                     m_Meshes.clear();
                     return false;
                 }
@@ -1554,8 +1583,8 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                 if (readType == cgltf_type_invalid) {
                     if (a.type == cgltf_attribute_type_color && !reportedExtraColorSet) {
                         reportedExtraColorSet = true;
-                        Logger::Log::Info("glTF '{}' has vertex colour set {} on {}; only COLOR_0 is read.",
-                                          GetPath().string(), a.name ? a.name : "COLOR_n", MeshInRefusal(mi, m.name));
+                        Logger::Log::Info("glTF '{}' has vertex color set {} on {}; only COLOR_0 is read.",
+                                          PathToUtf8(GetPath()), a.name ? a.name : "COLOR_n", MeshInRefusal(mi, m.name));
                     }
                     continue;
                 }
@@ -1565,7 +1594,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                     !(acc->component_type == cgltf_component_type_r_32f ||
                       (acc->normalized && (acc->component_type == cgltf_component_type_r_8u ||
                                            acc->component_type == cgltf_component_type_r_16u)))) {
-                    RefuseGltfFile(GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, a.name) +
+                    RefuseGltfFile(&m_LoadFailure, GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, a.name) +
                                                   "that is not FLOAT, normalized UNSIGNED_BYTE or normalized "
                                                   "UNSIGNED_SHORT; re-export it.");
                     m_Meshes.clear();
@@ -1575,7 +1604,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                     const std::string expected = a.type == cgltf_attribute_type_color
                                                      ? std::string("VEC3 or VEC4")
                                                      : "VEC" + std::to_string(cgltf_num_components(readType));
-                    RefuseGltfFile(GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, a.name) + "that is not " +
+                    RefuseGltfFile(&m_LoadFailure, GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, a.name) + "that is not " +
                                                   expected + "; re-export it.");
                     m_Meshes.clear();
                     return false;
@@ -1584,7 +1613,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                                                 ? UnpackAccessorIntegers(*acc, attributeIntegers, sparseScratch)
                                                 : UnpackAccessorFloats(*acc, attributeFloats, sparseScratch);
                 if (!problem.empty()) {
-                    RefuseGltfFile(GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, a.name) + problem);
+                    RefuseGltfFile(&m_LoadFailure, GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, a.name) + problem);
                     m_Meshes.clear();
                     return false;
                 }
@@ -1657,7 +1686,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
 
             const std::string indexPastTheVertices = IndexPastTheVertices(mesh.Indices, mesh.Vertices.size());
             if (!indexPastTheVertices.empty()) {
-                RefuseGltfFile(GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, "indices") + indexPastTheVertices);
+                RefuseGltfFile(&m_LoadFailure, GetPath(), PrimitiveAccessorRefusal(pi, mi, m.name, "indices") + indexPastTheVertices);
                 m_Meshes.clear();
                 return false;
             }
@@ -1689,7 +1718,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                         continue;
 
                     if (attribute.data->type != cgltf_type_vec3) {
-                        RefuseGltfFile(GetPath(),
+                        RefuseGltfFile(&m_LoadFailure, GetPath(),
                                        MorphAttributeRefusal(targetIndex, targetName, mi, m.name, attribute.name) +
                                            "of " + std::to_string(cgltf_num_components(attribute.data->type)) +
                                            " components; morph target attributes are VEC3, re-export it with "
@@ -1700,7 +1729,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                     const std::string problem =
                         UnpackMorphDeltas(*attribute.data, axisConversion, *deltas, sparseScratch);
                     if (!problem.empty()) {
-                        RefuseGltfFile(GetPath(),
+                        RefuseGltfFile(&m_LoadFailure, GetPath(),
                                        MorphAttributeRefusal(targetIndex, targetName, mi, m.name, attribute.name) +
                                            problem);
                         m_Meshes.clear();
@@ -1913,7 +1942,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                 if (skin.skeleton) {
                     const int skeletonRootIndex = nodeIndexOf(skin.skeleton);
                     if (skeletonRootIndex >= 0)
-                        storeColumnMajor(restWorld[static_cast<size_t>(skeletonRootIndex)], skeleton->SkeletonRootWorld);
+                        skeleton->SkeletonRootWorld = Mathematics::Matrix4x4(restWorld[static_cast<size_t>(skeletonRootIndex)]);
                 }
 
                 int meshRoot = -1;
@@ -1926,7 +1955,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                 }
                 skeleton->MeshRootNode = meshRoot;
                 if (meshRoot >= 0)
-                    storeColumnMajor(restWorld[static_cast<size_t>(meshRoot)], skeleton->MeshRootWorld);
+                    skeleton->MeshRootWorld = Mathematics::Matrix4x4(restWorld[static_cast<size_t>(meshRoot)]);
 
                 // Per-world runtime state (CompactSkinMatrices, atlas offset) is
                 // lazily initialized by SkeletonData::GetOrCreateRuntime().
@@ -1952,7 +1981,8 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
 
                     auto clip = std::make_shared<AnimationClip>(clipGuid, GetPath());
                     clip->SetSelectedAnimationIndex(static_cast<uint32>(ai));
-                    clip->SetSourceInfo(GetPath(), static_cast<uint32>(ai));
+                    clip->SetSource(AssetReference(GetGUID(), AssetType::Model, PathToUtf8(GetPath())),
+                                    static_cast<uint32>(ai));
                     // Parse from the bytes this load already holds (see LoadFBX).
                     if (!clip->LoadFromData(data))
                     {
@@ -1982,6 +2012,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
         const auto modelDir = GetPath().parent_path();
         m_EmbeddedImages.reserve(gltf->images_count);
         FastHashMap<String, size_t> firstImageOfFile;
+        const AssetSourceScope scope;
         for (size_t imageIndex = 0; imageIndex < gltf->images_count; ++imageIndex) {
             const cgltf_image& image = gltf->images[imageIndex];
             EmbeddedImage embeddedImage{};
@@ -1996,17 +2027,30 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
             }
             else if (image.uri && image.uri[0] != '\0') {
                 const std::string_view uriView(image.uri);
-                if (uriView.substr(0, 5) == "data:") {
+                if (IsDataUri(uriView)) {
                     if (!DecodeDataUriImage(uriView, embeddedImage))
                         Logger::Log::Warning("glTF '{}': image {} has a data URI that is not standard base64 "
                                              "(data:<type>;base64,<payload>), so it imports without its bytes; "
                                              "re-export the file with base64-embedded or external images.",
-                                             GetPath().generic_string(), imageIndex);
+                                             PathToUtf8(GetPath()), imageIndex);
                 }
                 else {
                     // External file URI — resolve relative to the .gltf file directory
-                    const auto imagePath = modelDir / image.uri;
-                    const GUID assetGuid = FindTrackedGltfImage(imagePath);
+                    const auto imagePath = ExternalGltfImageFile(GetPath(), image.uri);
+                    if (imagePath.empty()) {
+                        Logger::Log::Warning("LoadGLTF: '{}' names image {} by a URL or an absolute path ('{}'), "
+                                             "which the load does not read; the model loads without it. Put the file "
+                                             "in the project and name it by its path relative to the model.",
+                                             PathToUtf8(GetPath()), imageIndex, image.uri);
+                        m_EmbeddedImages.push_back(std::move(embeddedImage));
+                        continue;
+                    }
+                    if (!scope.Contains(imagePath)) {
+                        scope.WarnFileOutside(GetPath(), imagePath.lexically_normal());
+                        m_EmbeddedImages.push_back(std::move(embeddedImage));
+                        continue;
+                    }
+                    const GUID assetGuid = ModelImport::FindTrackedImage(imagePath);
                     if (!assetGuid.IsNull()) {
                         embeddedImage.AssetGuid = assetGuid;
                         m_EmbeddedImages.push_back(std::move(embeddedImage));
@@ -2014,12 +2058,12 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
                     }
                     if (TakeExternalGltfImage(imagePath, m_EmbeddedImages, firstImageOfFile, embeddedImage.Data)) {
                         if (embeddedImage.Data.Size() != 0)
-                            Logger::Log::Debug("LoadGLTF: loaded external texture '{}' ({} bytes)", imagePath.string(), embeddedImage.Data.Size());
+                            Logger::Log::Debug("LoadGLTF: loaded external texture '{}' ({} bytes)", PathToUtf8(imagePath), embeddedImage.Data.Size());
                         if (embeddedImage.MimeType.empty())
                             embeddedImage.MimeType = MimeFromTextureExtension(imagePath);
                     }
                     else {
-                        Logger::Log::Warning("LoadGLTF: external texture not found: '{}' (modelDir='{}')", imagePath.string(), modelDir.string());
+                        Logger::Log::Warning("LoadGLTF: external texture not found: '{}' (modelDir='{}')", PathToUtf8(imagePath), PathToUtf8(modelDir));
                     }
                 }
             }
@@ -2080,7 +2124,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
             if (m.occlusion_texture.texture && m.occlusion_texture.scale != 1.0f)
                 Logger::Log::Info("glTF '{}': material '{}' sets occlusion strength {}, which this engine ignores; "
                                   "its occlusion map applies at full strength.",
-                                  GetPath().string(), mat.Name, m.occlusion_texture.scale);
+                                  PathToUtf8(GetPath()), mat.Name, m.occlusion_texture.scale);
 
             m_Materials.push_back(std::move(mat));
         }
@@ -2142,7 +2186,7 @@ bool ModelAsset::LoadGLTF(std::span<const uint8> data, const FbxLoaderOptions& l
     // ModelEntityFactory. Merging those drops the SourceNodeIndex link
     // and silently breaks any animator hot-attached later.
     if (gltf->animations_count == 0 && gltf->skins_count == 0)
-        MergeStaticPrimitivesByMaterial(m_Meshes, GetPath().string(), kMaxMergedGltfVertices);
+        MergeStaticPrimitivesByMaterial(m_Meshes, PathToUtf8(GetPath()), kMaxMergedGltfVertices);
 
     return !m_Meshes.empty();
 #else

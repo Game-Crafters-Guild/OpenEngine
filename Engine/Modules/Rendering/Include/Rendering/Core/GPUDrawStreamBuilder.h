@@ -16,6 +16,9 @@
 #include "Rendering/Core/BatchRegistry.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/IndirectSlotStats.h"
+#include "Rendering/Core/LodProjection.h"
+#include "Rendering/Core/LodSelectConstants.h"
 #include "Rendering/Core/PrevVisibleResetTracker.h"
 #include "Rendering/Core/RecomputeElision.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -26,12 +29,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -42,6 +45,7 @@ namespace Rendering
 
 class IDevice;
 class GPUScene;
+class ScatterStatsReadback;
 
 class GPUDrawStreamBuilder
 {
@@ -72,6 +76,11 @@ class GPUDrawStreamBuilder
     /// recycled slot) and re-create the up-front sentinel, so the arenas, ring, and
     /// scatter pipeline all rebuild lazily on the next schedule.
     void ReprovisionAfterDeviceRebuild();
+
+    /// Asks the device now, and again after each device rebuild, for the scatter pipeline and, when
+    /// `groupCompact`, the group compaction, so that the first scattered frame does not wait on their
+    /// builds. Asks nothing on a device that builds a request on the calling thread.
+    void RequestPipelinesAhead(bool groupCompact);
 
     /// Sentinel value for `cascadeIndex` meaning "this stream is not a shadow
     /// cascade — main view, depth prepass, color, etc.". Real cascades use
@@ -149,20 +158,18 @@ class GPUDrawStreamBuilder
     /// pass); consumers do NOT emit barriers for these buffers themselves.
     BufferHandle GetSentinelBuffer() const { return m_SentinelBuffer; }
 
-    // Per-view/slice LOD selection parameters. The scatter selects a LOD per
-    // instance from screen-space coverage. Defaults force LOD0
-    // (projScaleY <= 0), so slices that don't set this (shadow-only,
-    // thumbnails, ortho previews) render full-res. The owning view fills
-    // these from its camera before RegisterSlice.
+    // The level inputs of one slice: the scatter picks each instance's level by its coverage.
+    // The defaults force LOD0 (projection.ScaleY <= 0). The owning view fills them from its
+    // camera (ViewLodPolicy) before RegisterSlice.
     struct ViewLODParams
     {
         // The LOD eye, relative to the origin of originSector. The scatter composes each
         // instance center against originSector. Sector (0,0,0) makes cameraPos a world position.
         Mathematics::Vector3 cameraPos{0.0f, 0.0f, 0.0f};
         Mathematics::Vector3Int originSector{0, 0, 0};
-        float    projScaleY   = 0.0f;          // proj[1][1]; <= 0 forces LOD0
+        LodProjection projection{};            // the coverage terms; ScaleY <= 0 forces LOD0
         float    lodBiasGlobal = 0.0f;         // log2 bias; positive keeps detail
-        uint32_t forceLod     = 0xFFFFFFFFu;   // 0xFFFFFFFF = auto-select
+        uint32_t forceLod     = GE_LOD_AUTO_SELECT; // the level to force, or auto-select
         // Small-object cull threshold (PROTOTYPE, default 0 = off): instances
         // whose projected coverage falls below this are dropped by the scatter
         // like a visibility cull. Camera slices only — the caller must leave
@@ -177,6 +184,19 @@ class GPUDrawStreamBuilder
         // select exactly as before the SSE change.
         float    sseThresholdToCoverage = 0.0f;
         float    sseThresholdToCoverageTight = 0.0f;
+        // Density budget (ViewLodPolicy): a level draws only while its triangles per covered
+        // pixel, or per shadow texel, stay under the budget. densityToCoverage is the camera's
+        // pixel factor, densityToRadius a far cascade's texel factor; 0 turns each off.
+        float    densityToCoverage = 0.0f;
+        float    densityToRadius = 0.0f;
+        // The coverage of a radius of 1 px in this slice's raster (2 / viewportH in a camera slice). The far
+        // decision measures a far form's match size with it; 0 (the default, and every shadow slice) keeps
+        // every model at its mesh levels.
+        float    pixelsToCoverage = 0.0f;
+        // A directional cascade's texel in meters: there a model is far where the density budget picks its far form
+        // and its far sphere's radius is at most its match radius in these texels. 0 (the default, and every camera,
+        // spot, area and point slice) reads none.
+        float    farTexelWorldSize = 0.0f;
         // Dithered LOD crossfade duration in seconds (0 = off; the engine
         // default is Rendering::LodProjectSettings::kDefaultCrossfadeDuration,
         // but this struct is slice-level input and defaults to off so tests and
@@ -187,19 +207,9 @@ class GPUDrawStreamBuilder
         // leave it 0 for shadow buckets — a dithered caster punches holes in its
         // shadow map, which PCF averages into a washed-out shadow.
         float    crossfadeDuration = 0.0f;
-        // LOD dwell band as a fraction of the switch coverage (0 = off, the
-        // stateless pick). Gaining detail needs coverage >= threshold*(1+band);
-        // holding or losing it needs only threshold. Callers set this ONLY for
-        // camera slices (Color table, cascadeIndex == kCascadeIndexNone): a positive band
-        // makes the slice's view allocate persistent per-instance history, and
-        // shadow buckets have no measured thrash to justify it. "Camera slice"
-        // is a structural test, not a purpose test — ScheduleWorldBucketerCommon
-        // registers a cascade-None slice for EVERY registered view, so a
-        // positive band here also reaches thumbnail, planar-reflection and
-        // probe-face views. The scheduler's own gate additionally excludes only
-        // projScaleY <= 0 (which MakeViewLODParams zeroes for EDITOR 2D ortho
-        // views specifically, not for every orthographic camera) and slices
-        // carrying a forced LOD.
+        // Dwell band, a fraction of the switch coverage (0 = off): gaining detail needs coverage >= threshold * (1 + band).
+        // The scatter applies it only to a Color slice at kCascadeIndexNone with ScaleY > 0 and no forced level, and then
+        // keeps per-instance history for the view. Every registered view has such a slice: set the band on camera slices only.
         float    lodHysteresisBand = 0.0f;
         // Ask this view's scatter to keep a rendered level and phase history
         // (bindings 12/13): the previous rendered frame's pair for every
@@ -246,6 +256,18 @@ class GPUDrawStreamBuilder
     /// Sentinel in a slice's tail-block index: this slice reserves no tail.
     static constexpr uint32_t kNoTailBlock = 0xFFFFFFFFu;
 
+    /// Sentinel in a slice's class-block index, and in ScatterPushConstants::staticCursorBase:
+    /// this slice does not split its casters by class. MUST match draw_command_scatter.comp.
+    static constexpr uint32_t kNoCasterClassBlock = 0xFFFFFFFFu;
+
+    /// The caster class of a record in a slice that splits them, by the instance's
+    /// kInstanceFlagShadowDynamic bit. The value is the block's order after the head.
+    enum class CasterClass : uint8_t
+    {
+        Static  = 0,
+        Dynamic = 1,
+    };
+
     /// Fixed row count for the per-slice stats array (m_SharedStats). Slices
     /// beyond this (many-view editor peaks) fall back to a shared scratch row and
     /// lose per-slice attribution. Public because it is a correctness boundary,
@@ -253,18 +275,6 @@ class GPUDrawStreamBuilder
     /// hole in the crossfade census, and the reduce turns that into an invalid
     /// reading rather than a false zero.
     static constexpr uint32_t kStatsSliceCapacity = 256u;
-
-    /// Cursor-block base of every slice in one scatter call, in elements
-    /// relative to the call's claim, plus the claim total. A TAIL-CAPABLE slice
-    /// (tailIndex != kNoTailBlock) owns two half-blocks — head half then tail
-    /// half, so a tail claim never contends with a head claim — and every other
-    /// slice owns one. Non-aliasing is the prefix sum, NOT a uniform stride: only
-    /// camera slices crossfade, so a uniform stride would make each shadow bucket
-    /// of a crossfading call reserve a dead tail half. Every cursor base in the
-    /// call must come from this table.
-    static std::vector<uint32_t> BuildSliceCursorOffsets(std::span<const uint32_t> tailIndex,
-                                                         uint32_t halfStride,
-                                                         uint32_t* totalOut);
 
     /// Bit layout of the LOD-crossfade channel the scatter packs into the
     /// indirection word. MUST match Shaders/Includes/lod_crossfade.glsl — the
@@ -461,7 +471,8 @@ class GPUDrawStreamBuilder
     PipelineHandle CreateScatterPipelineForVariant(bool compact, bool stats);
 
     /// Push constants for draw_command_scatter.comp. Field order MUST match
-    /// the shader's PushConstants block (112 B).
+    /// the shader's PushConstants block (100 B). The slice's other level inputs
+    /// are its ScatterSliceLevel record at binding 14.
     struct ScatterPushConstants
     {
         uint32_t instanceCount;   // call-captured at snapshot time
@@ -473,9 +484,6 @@ class GPUDrawStreamBuilder
         float    cameraPosX;
         float    cameraPosY;
         float    cameraPosZ;
-        float    projScaleY;
-        float    lodBiasGlobal;
-        uint32_t forceLod;
         // 3-way batch-search routing (kClassMode* above):
         //   Off    = key on instance.materialIndex (color/depth-prepass, merge off)
         //   Shadow = R1.5 depth class via the flags bits (sentinel for eligible,
@@ -489,12 +497,6 @@ class GPUDrawStreamBuilder
         // Draw consolidation: != 0 routes the batch search's mesh axis through
         // the binding-9 pool-group map (grouped tables). 0 = per-mesh tables.
         uint32_t meshGroupMode;
-        // Small-object cull threshold (prototype; see ViewLODParams). 0 = off.
-        float    smallCullCoverage;
-        // Per-view SSE coverage scales (see ViewLODParams). <= 0 = SSE slots
-        // fail-safe to keep-detail.
-        float    sseThresholdToCoverage;
-        float    sseThresholdToCoverageTight;
         // Dithered LOD crossfade (see ViewLODParams). nowSeconds is the
         // process-global animation clock; invFadeDuration is 1/duration.
         float    nowSeconds;
@@ -510,9 +512,6 @@ class GPUDrawStreamBuilder
         // [tailRecordBase + recordOffset, + capacity).
         uint32_t tailCursorBase;
         uint32_t tailRecordBase;
-        // LOD dwell band (see ViewLODParams). 0 = off; the scatter then takes
-        // the stateless path and never touches the binding-10 history buffer.
-        float    lodHysteresisBand;
         // Rendered level and phase history (bindings 12/13). 0 = off: the shader
         // reads neither binding, which is what makes binding a stand-in at both
         // legal. Non-zero only where a real per-view pair is bound, and no view
@@ -522,12 +521,20 @@ class GPUDrawStreamBuilder
         int32_t  originSectorX;
         int32_t  originSectorY;
         int32_t  originSectorZ;
+        // Caster class blocks of a slice that splits them (SliceRegistration::splitsCasterClasses).
+        // kNoCasterClassBlock in staticCursorBase (the default) turns the split off.
+        uint32_t staticCursorBase = kNoCasterClassBlock;
+        uint32_t staticRecordBase;
+        uint32_t dynamicCursorBase;
+        uint32_t dynamicRecordBase;
     };
+    static_assert(sizeof(ScatterPushConstants) <= 128,
+                  "128 bytes is Vulkan's guaranteed maxPushConstantsSize: a new field needs a device limit check");
 
-    /// Descriptor set layout for the scatter pipeline (14 storage buffers:
+    /// Descriptor set layout for the scatter pipeline (15 storage buffers:
     /// visibility, instances, meshes, batch table, records, cursors,
     /// indirection, stats, materialColorClass, meshPoolGroup, prevLod,
-    /// lodFade, prevRendered, currentRendered). Exposed so tests and the P3
+    /// lodFade, prevRendered, currentRendered, sliceLevel). Exposed so tests and the P3
     /// schedule path share one definition.
     static DescriptorSetLayoutDesc MakeScatterDescriptorSetLayout();
 
@@ -597,9 +604,14 @@ class GPUDrawStreamBuilder
         bool     disableVisibilityCheck = false;
         uint32_t viewWorldKey         = 0;
         ViewLODParams lod{};
+        // A shadow slice that also writes each head record to a static or a dynamic block, by the
+        // instance's kInstanceFlagShadowDynamic bit. A kept cascade draws one block or the other.
+        bool     splitsCasterClasses  = false;
     };
 
     void BeginArenaFrame();
+    /// Render thread, after each frame's submission: the stats slot that frame wrote takes its token.
+    void OnFrameSubmitted(const RenderGraph::RGFrame& frame, const IDevice::GpuSyncToken& token);
     void RegisterSlice(const SliceRegistration& slice);
     size_t GetPendingSliceCount() const { return m_FrameSlices.size(); }
 
@@ -625,6 +637,9 @@ class GPUDrawStreamBuilder
     // the compact fetch is active AND this buffer is valid, the scatter binds it
     // at binding 1 in place of `instances`; otherwise `instances` (240 B) is
     // bound, exactly as before. Callers pass both; the builder picks.
+    // `farSpheres` is GPUScene's far sphere per row (GPUFarSphere), bound at binding 15 and read only by the far
+    // decision of a row whose mesh row carries far terms. Invalid in a scene that draws no far form: binding 15 then
+    // takes binding 1's buffer, which no row reads there.
     // `meshPoolOrdered` + `orderedToGroup` (MeshPoolGroupPlan's ordered mesh
     // axis and its rank->group inverse) are the draw-consolidation switch:
     // non-empty keys BOTH tables' mesh axis on the per-mesh ORDERED ranks
@@ -640,6 +655,7 @@ class GPUDrawStreamBuilder
                                                  RenderGraph::RGBuffer visibility,
                                                  RenderGraph::RGBuffer instances,
                                                  RenderGraph::RGBuffer scatterHot,
+                                                 RenderGraph::RGBuffer farSpheres,
                                                  RenderGraph::RGBuffer meshes,
                                                  const BatchRegistry& registry,
                                                  std::span<const uint8_t> materialDepthClass,
@@ -694,6 +710,12 @@ class GPUDrawStreamBuilder
         // exists for this batch (the uncommon case).
         BatchDrawSegment mirrored{};
         BatchDrawSegment mirroredTail{};
+        // The head records again, split by caster class (flags bit 9), per parity. Present only on a
+        // slice that splits caster classes; Segments() never yields them.
+        BatchDrawSegment evenStatic{};
+        BatchDrawSegment evenDynamic{};
+        BatchDrawSegment mirroredStatic{};
+        BatchDrawSegment mirroredDynamic{};
         // A batch may be all-mirrored (only the parity-1 row exists), so IsValid
         // accepts either parity. A row always has a head segment when it exists
         // at all — capacity is its snapshot live count — so the tails need no
@@ -781,6 +803,21 @@ class GPUDrawStreamBuilder
                 out.items[out.count++] = {mirroredTail, /*mirrored=*/true, /*crossfading=*/true};
             return out;
         }
+
+        /// The head records of one caster class, per parity: what a kept cascade draws for that
+        /// class. Empty on a slice that does not split caster classes. Never a crossfade tail.
+        SegmentDraws ClassSegments(CasterClass casterClass) const
+        {
+            const bool dynamicClass = casterClass == CasterClass::Dynamic;
+            const BatchDrawSegment& evenClass = dynamicClass ? evenDynamic : evenStatic;
+            const BatchDrawSegment& mirroredClass = dynamicClass ? mirroredDynamic : mirroredStatic;
+            SegmentDraws out;
+            if (evenClass.IsPresent())
+                out.items[out.count++] = {evenClass, /*mirrored=*/false, /*crossfading=*/false};
+            if (mirroredClass.IsPresent())
+                out.items[out.count++] = {mirroredClass, /*mirrored=*/true, /*crossfading=*/false};
+            return out;
+        }
     };
 
     /// Range published by this app frame's schedule calls. An invalid result
@@ -852,9 +889,11 @@ class GPUDrawStreamBuilder
     /// Per-slice scatter counters (P0 shadow-arc instrumentation). 16-byte
     /// std430; MUST match draw_command_scatter.comp's ScatterSliceStats. The
     /// scatter atomic-accumulates one row per (view, cascade) slice, indexed by
-    /// the arena-absolute statsBase push constant; the CPU reads the array
-    /// one-frame-stale. drawnTriangles is the subgroup-reduced LOD triangle
-    /// count (passed-casters are derived separately from the cursor buffer).
+    /// the arena-absolute statsBase push constant; the CPU reads each row from
+    /// the newest completed frame that wrote it. drawnTriangles is the
+    /// subgroup-reduced LOD triangle count (passed-casters are derived
+    /// separately from the cursor buffer). In the SCATTER_STATS variant a
+    /// ScatterSliceLevelStats follows in the same row.
     struct ScatterSliceStats
     {
         uint32_t tableMisses    = 0;
@@ -864,20 +903,33 @@ class GPUDrawStreamBuilder
         // dwell band's thrash instrument. SCATTER_STATS-gated and zero unless
         // lodHysteresisBand > 0. The first frame after the band is enabled
         // counts every instance (empty history), so measurements must discard
-        // it. It is also an EVENT counter read through the single unfenced
-        // readback mirror, which holds whichever frame's copy last completed:
-        // under sustained churn a reduce can count one frame twice or skip one
-        // entirely, so oscillation measurements need a LEVEL readout
-        // (drawnTriangles) rather than this counter.
+        // it. It is also an EVENT counter of the one frame the reading names, so
+        // a reader that samples less often than once per frame skips frames;
+        // oscillation measurements need a LEVEL readout (drawnTriangles).
         uint32_t lodChanges     = 0;
     };
 
-    /// Per-slice shadow-arc instrumentation result, reduced once per app frame
-    /// in BeginArenaFrame from the previous frame's scatter output (one-frame-
-    /// stale MapBuffer read; valid only at steady state — the bench warmup
-    /// protocol guarantees it). `passedCasters` is Σ of this slice's cursor
-    /// entries (the DrawIndexedIndirectCount counts — no extra GPU atomic);
-    /// `drawnTriangles` is the subgroup-reduced per-slice triangle count.
+    /// Level-of-detail slots counted per slice; equal to kMaxMeshLODs (GPUScene.h).
+    static constexpr uint32_t kStatsLevelCount = 4u;
+
+    /// The rest of a stats row in the SCATTER_STATS variant, directly after its
+    /// ScatterSliceStats. MUST match the SCATTER_STATS members of
+    /// draw_command_scatter.comp's ScatterSliceStats.
+    struct ScatterSliceLevelStats
+    {
+        // Instances the small-object cull dropped (pc.smallCullCoverage).
+        uint32_t sizeCulled = 0;
+        // Instances that claimed a record, by the level they draw. A crossfading
+        // instance counts once, at its incoming level.
+        std::array<uint32_t, kStatsLevelCount> instancesPerLevel{};
+    };
+
+    /// Per-slice shadow-arc instrumentation result, reduced in BeginArenaFrame
+    /// from the newest app frame whose scatter output the GPU has completed.
+    /// `frame` is that frame's BeginArenaFrame count. `passedCasters` is Σ of
+    /// this slice's cursor entries (the DrawIndexedIndirectCount counts — no
+    /// extra GPU atomic); `drawnTriangles` is the subgroup-reduced per-slice
+    /// triangle count.
     struct ShadowArcSliceStat
     {
         uint32_t viewId         = 0;
@@ -893,10 +945,16 @@ class GPUDrawStreamBuilder
         // Instances that changed LOD this frame (dwell-band thrash instrument).
         // SCATTER_STATS-gated, and zero unless the slice carries a band.
         uint32_t lodChanges     = 0;
+        // SCATTER_STATS-gated (zero otherwise); see ScatterSliceLevelStats.
+        uint32_t sizeCulled     = 0;
+        std::array<uint32_t, kStatsLevelCount> instancesPerLevel{};
+        // The BeginArenaFrame count of the frame these counts describe.
+        uint64_t frame          = 0;
     };
-    /// Per-slice counts from the most recently completed app frame's scatter.
-    /// Refreshed in BeginArenaFrame; empty until the first frame reduces.
-    const std::vector<ShadowArcSliceStat>& GetShadowArcStats() const { return m_ShadowArcStats; }
+    /// Per-slice counts from the newest app frame whose scatter the GPU has
+    /// completed. A newer completed frame replaces the reading in
+    /// BeginArenaFrame; nothing else does. Empty until the first frame completes.
+    const std::vector<ShadowArcSliceStat>& GetShadowArcStats() const;
 
     /// Sentinel for PreviousFrameShadowSurvivors: no per-slice stat exists for
     /// the queried (view, cascade, phase) — the slice wasn't scheduled last
@@ -906,12 +964,11 @@ class GPUDrawStreamBuilder
 
     /// A prior frame's passed-caster (survivor) count for one shadow depth slice
     /// (view, cascade/face, phase), from the cursor readback reduced in
-    /// BeginArenaFrame — no GPU->CPU stall on the frame path. The reduction is
-    /// fence-gated (IsPreviousFrameGraphicsComplete): the stats reflect the most
-    /// recent COMPLETED frame's scatter, and are empty on frames whose graphics
-    /// work is still in flight (the readback would otherwise be up to
-    /// frames-in-flight stale under a DIFFERENT arena layout). Returns
-    /// kShadowSurvivorsUnknown when the slice has no stat. This is the M2a
+    /// BeginArenaFrame — no GPU->CPU stall on the frame path. Only a reading of
+    /// the PREVIOUS app frame counts: an older reading describes a different
+    /// frame's slices, so while the previous frame's GPU work is still in flight
+    /// every slice is unknown. Returns kShadowSurvivorsUnknown when the slice
+    /// has no stat. This is the M2a
     /// batch-walk early-out signal: a zero here means the GPU cull emptied the
     /// slice, so its depth pass can skip the whole PSO/descriptor/draw walk.
     uint32_t PreviousFrameShadowSurvivors(uint32_t viewId, uint8_t cascadeIndex,
@@ -923,21 +980,23 @@ class GPUDrawStreamBuilder
     static uint32_t LookupShadowSurvivors(const std::vector<ShadowArcSliceStat>& stats,
                                           uint32_t viewId, uint8_t cascadeIndex, SlicePhase phase);
 
-    /// Reject-rate instrumentation for the ReduceShadowArcStats fence gate: how
-    /// many BeginArenaFrame reductions ran (Attempts) vs. how many left the stats
-    /// empty because the prior frame's graphics work had not completed
+    /// The command slots each pass's indirect-count draws reserve per app frame. Off until a reader asks.
+    IndirectSlotStats&       IndirectSlots() { return m_IndirectSlots; }
+    const IndirectSlotStats& IndirectSlots() const { return m_IndirectSlots; }
+
+    /// Reject-rate instrumentation for the M2a early-out: how many
+    /// BeginArenaFrame reductions ran (Attempts) vs. how many found the previous
+    /// frame's scatter output not yet completed, so the early-out had no data
     /// (StaleRejects). A reject ratio near 1.0 means the frame pacing keeps the
     /// readback in flight so the early-out almost never has data — i.e. the whole
-    /// M2a slice has degenerated to a no-op and the gate needs rethinking.
+    /// M2a slice has degenerated to a no-op. GetShadowArcStats still returns
+    /// the newest completed reading in that case.
     uint64_t GetShadowArcReduceAttempts() const { return m_ShadowArcReduceAttempts; }
     uint64_t GetShadowArcStaleRejects() const { return m_ShadowArcStaleRejects; }
 
-    /// Whole-frame crossfade tail census from the same reduce, for the elision
-    /// suppression rule (Engine/Rendering/LodCrossfadeLiveness.h). Read the three
-    /// fields together: a count without its recompute stamp cannot be judged
-    /// fresh. A reading survives a reduce that merely could not run (its stamp still
-    /// matches the live recompute count); `valid` false means no reading exists or
-    /// the last one was structurally invalidated.
+    /// Whole-frame crossfade tail census for the elision suppression rule (Engine/Rendering/LodCrossfadeLiveness.h).
+    /// Read the three fields together. The stamp is the recompute count after the frame that the newest reading
+    /// describes; `valid` false means no usable reading.
     struct LiveTailObservation
     {
         bool     valid          = false;
@@ -1078,6 +1137,16 @@ class GPUDrawStreamBuilder
     // CURRENT frame has been recorded against those buffers: BeginArenaFrame,
     // and a schedule call that trips the guard before claiming anything.
     void RetireOutgrownArenaBuffers();
+    // True when this frame's arena cannot take a call's records, cursors or table bytes.
+    bool ArenaExhausted(uint32_t neededRecords, uint32_t neededCursors, size_t tableBytes) const;
+    // The most records the arena holds: what one storage binding of the record buffer covers, and 32-bit indices.
+    uint64_t MaxArenaRecords() const;
+    // Logs the first call of an episode whose records pass MaxArenaRecords: the rows, the slices and the bytes.
+    void ReportArenaPastBindingRange(uint32_t rows, uint32_t slices, uint64_t requiredBytes, uint64_t byteLimit,
+                                     const char* passNameSuffix);
+    // Copies `bytes` into the mapped table ring at the next `align` boundary and returns the offset.
+    // A null `mapped` (an elided call) copies nothing and returns 0.
+    uint32_t UploadToTableRing(void* mapped, size_t align, const void* src, size_t bytes);
 
     // Zero every buffer/pipeline handle + arena cursor + cached tracking WITHOUT
     // touching the device. Shared by Shutdown (which destroys the buffers first)
@@ -1090,18 +1159,11 @@ class GPUDrawStreamBuilder
     BufferHandle m_SharedRecords{};      // indexed indirect draw commands, Indirect
     BufferHandle m_SharedCursors{};      // uint[], Indirect (the count buffer)
     BufferHandle m_SharedIndirection{};  // uint[], BDA
-    BufferHandle m_SharedStats{};        // ScatterSliceStats[], host-visible readback
+    BufferHandle m_SharedStats{};        // stats rows (StatsRowBytes each), host-visible
     BufferHandle m_TableRing{};          // BatchTableEntry[], host-visible ring
-    // Host-CACHED mirrors of the cursor arena + per-slice stats. The scatter
-    // copies each call's written range into these at the end of the pass, so
-    // BeginArenaFrame reads them one-frame-stale. A GPU-device-write followed by
-    // a device→host COPY into host-cached (Readback) memory is the reliable
-    // GPU→CPU path; a direct CPU read of the host-visible (write-combined Upload)
-    // scatter buffers does NOT reflect device writes on all GPUs. Cursors give
-    // passed-casters WITHOUT a GPU atomic (they ARE the DrawIndexedIndirectCount
-    // counts, methodology F1); stats give the subgroup-reduced triangle counts.
-    BufferHandle m_SharedCursorReadback{};
-    BufferHandle m_SharedStatsReadback{};
+    // Stats rows and cursors on their way to the CPU; cursors give passed-casters
+    // without a GPU atomic.
+    std::unique_ptr<ScatterStatsReadback> m_StatsReadback;
 
     // ---- LOD dwell-band history (binding 10) ----
     // One persistent GPU-only buffer per camera view, indexed by the GLOBAL
@@ -1118,7 +1180,7 @@ class GPUDrawStreamBuilder
         // m_PrevVisible pattern keeps its name alive for the same reason).
         std::string  debugName;
     };
-    std::unordered_map<uint32_t, PrevLodView> m_PrevLod;
+    FlatMap<uint32_t, PrevLodView> m_PrevLod;
     // Per-view pending reset sets, fed by OnInstanceSlotsRecycled — the
     // lodFade tracker's twin for the dwell-band history. Separate instances
     // because each Ensure* call TAKES its view's pending set: sharing one
@@ -1179,7 +1241,7 @@ class GPUDrawStreamBuilder
         // Owned so the handles' debug labels outlive CreateBuffer.
         std::string  debugNames[2];
     };
-    std::unordered_map<uint32_t, RenderedHistoryView> m_RenderedHistory;
+    FlatMap<uint32_t, RenderedHistoryView> m_RenderedHistory;
     // Per-view pending reset sets for the PREVIOUS buffer, fed by
     // OnInstanceContinuityBroken. Its own tracker instance for the same reason
     // the dwell band has one: each Ensure* call TAKES its view's pending set.
@@ -1188,8 +1250,8 @@ class GPUDrawStreamBuilder
     std::vector<std::pair<uint32_t, uint32_t>> m_RenderedHistoryResetRuns;
     // Introspection mirrors of the map above and of the rotations performed,
     // summed over views. Atomic because the render path writes them while the
-    // debug server reads them through IntrospectScatter, and a std::unordered_map
-    // cannot be sized concurrently with an insert. A reader may see a value from
+    // debug server reads them through IntrospectScatter, and the map cannot be
+    // sized while an insert runs. A reader may see a value from
     // the frame in flight; this is instrumentation, not a gate.
     std::atomic<uint32_t> m_RenderedHistoryViewCount{0};
     std::atomic<uint64_t> m_RenderedHistoryRotations{0};
@@ -1222,6 +1284,9 @@ class GPUDrawStreamBuilder
     // GE_LOD_HYSTERESIS=0 forces every slice's band to 0, restoring stateless
     // selection for A/B measurement. Read once in Initialize.
     bool m_LodHysteresisEnabled = true;
+    // Set by RequestPipelinesAhead; ReprovisionAfterDeviceRebuild asks again.
+    bool m_RequestsPipelinesAhead = false;
+    bool m_RequestsGroupCompact = false;
     uint64_t     m_SharedIndirectionAddress = 0;
     uint32_t     m_RecordCapacity   = 0;  // records
     uint32_t     m_CursorCapacity   = 0;  // uints
@@ -1230,16 +1295,10 @@ class GPUDrawStreamBuilder
     uint32_t     m_ArenaCursorCursor = 0;
     uint32_t     m_ArenaStatsCursor  = 0; // per-slice stats rows claimed this frame
     uint32_t     m_TableRingCursor   = 0; // bytes; monotonic, wraps at capacity
-    uint32_t     m_TableRingFrameBytes = 0; // this frame's ring consumption (n6 headroom guard)
-    // materialColorClass upload (rides the table ring). The map is NOT
-    // frame-invariant: mid-frame material registration (scene-load pump,
-    // thumbnail extraction) bumps MaterialSSBOGeneration, so a later schedule
-    // call in the same frame rebuilds its color table from a newer span. When
-    // m_ColorMapPerCall is set (default) the map is re-uploaded per call so the
-    // (map, table) pair a slice binds always comes from one snapshot; the
-    // cached offset/bytes hold the CURRENT call's upload. The kill-switch
-    // (GE_SCATTER_COLORMAP_PERCALL=0) restores the old once-per-frame upload
-    // (m_ClassMapUploaded latch) to A/B-reproduce the tableMiss tripwire.
+    uint32_t     m_TableRingFrameBytes = 0; // this frame's ring bytes, for the headroom check
+    // The materialColorClass map in the table ring, as the current call uploaded it. With
+    // m_ColorMapPerCall off (GE_SCATTER_COLORMAP_PERCALL=0) only the frame's first call uploads it,
+    // and m_ClassMapUploaded latches that upload.
     uint32_t     m_ClassMapRingOffset = 0;
     uint32_t     m_ClassMapBytes      = 0;
     bool         m_ClassMapUploaded   = false;
@@ -1255,6 +1314,10 @@ class GPUDrawStreamBuilder
     // host-visible Upload memory, so growth is low-risk.
     uint32_t     m_PendingTableRingBytes = 0;
     bool         m_ArenaSkipLogged       = false;
+    // True after a call's records passed what one binding covers, until a frame in which no call did:
+    // one error line per episode. The frame stamp of the last such call; none at start.
+    bool         m_ArenaPastBindingReported = false;
+    uint64_t     m_ArenaPastBindingFrame    = std::numeric_limits<uint64_t>::max();
 
     std::vector<SliceRegistration> m_FrameSlices;
     // Keyed by MakeStreamKey(viewId, cascadeIndex, materialIndex, meshIndex, phase).
@@ -1269,6 +1332,7 @@ class GPUDrawStreamBuilder
     // slice go after those of the slices before it. A member, so a warm frame reuses its storage.
     std::vector<uint32_t> m_SlicePublishOrder;
     size_t                m_RangeInsertsBeforeEnd = 0;
+    IndirectSlotStats     m_IndirectSlots;
 
     // ── Idle recompute elision state ──
     // Settle mirrors GPUCullingPipeline::kElisionSettleFrames: two are the
@@ -1279,71 +1343,43 @@ class GPUDrawStreamBuilder
     {
         RecomputeElisionGate Gate;
         bool LogState = false; // transition-edge logging latch
+        // The input record of each call. Evaluate copies it and does not take it, so it keeps its storage.
+        ElisionInputBlob Inputs;
     };
-    std::unordered_map<std::string, SuffixElisionGate> m_ElisionGates;
+    // Keyed by Fnv1a64 of the pass-name suffix. An insert moves the gates, so take a gate after the call's lookup.
+    FlatMap<uint64_t, SuffixElisionGate> m_ElisionGates;
     ElisionFrameContext m_ElisionCtx{};
     uint64_t m_ArenaFrameStamp = 0; // ticks per BeginArenaFrame (the gates' stamp)
+    // Rising-edge latch for the late scatter pass's error: the first late pass logs, an on-time pass re-arms it.
+    // Atomic, because each scatter pass sets it from the thread that records its graph.
+    std::atomic<bool> m_LateScatterLatched{false};
     float    m_FrameTimeSeconds = 0.0f; // see SetFrameTimeSeconds
 
     // ---- P0 shadow-arc per-slice instrumentation ----
-    // One entry per registered scatter slice this frame, enough to reduce the
-    // per-slice counts on the next BeginArenaFrame: which stats row it wrote and
-    // which cursor entries hold its passed-caster counts.
-    struct SliceStatsBinding
-    {
-        uint32_t viewId       = 0;
-        uint8_t  cascadeIndex = kCascadeIndexNone;
-        uint8_t  phase        = 0;
-        uint32_t statsIndex   = 0; // row in the per-slice stats array
-        uint32_t cursorBase   = 0; // element offset into cursors[] for this slice
-        uint32_t batchCount   = 0; // cursor entries to sum for passed-casters
-        // Element offset of this slice's TAIL row cursors; 0 = no tail region.
-        // Summed alongside the head so passed-casters keeps counting every
-        // record the slice emitted, fading pairs included.
-        uint32_t tailCursorBase = 0;
-    };
-    std::vector<SliceStatsBinding>  m_SliceStatsBindings;
-    // Tail-capable slices this frame that got no binding because their stats row
-    // fell past kStatsSliceCapacity. Their tail cursors are unreadable, so the
-    // census cannot distinguish "no fade" from "a fade nobody counted" — the
-    // reduce reports the whole reading invalid rather than a silent zero, which
-    // is the difference between suppressing elision and freezing a record pair.
-    // Same lifetime as m_SliceStatsBindings: filled while scheduling, consumed by
-    // the next reduce, cleared by the per-frame reset after it.
-    uint32_t                        m_UnobservableTailSlices = 0;
-    std::vector<ShadowArcSliceStat> m_ShadowArcStats;
-    // Fence-gate reject-rate counters (surfaced by Get*). Attempts counts every
-    // ReduceShadowArcStats call; StaleRejects counts the ones that left the stats
-    // empty because the prior frame's graphics work was still in flight.
+    // The readback (m_StatsReadback) holds the frame's slice bindings and the
+    // reading; the builder keeps the early-out and census policy over it.
+    // Early-out reject-rate counters (surfaced by Get*). Attempts counts every
+    // ReduceShadowArcStats call; StaleRejects counts the ones that did not reach
+    // the previous frame because its scatter output was still in flight.
     uint64_t                        m_ShadowArcReduceAttempts = 0;
     uint64_t                        m_ShadowArcStaleRejects   = 0;
     // Σ tail rows over the reduced slices, stamped with the recompute count the
-    // reading covers. Cleared to invalid on every reduce that produces no rows.
+    // reading covers. Cleared to invalid on every reduce of the previous frame
+    // that produces no rows.
     LiveTailObservation             m_LiveTail{};
-    // Tripwire counters summed over the previous frame's real slices, cached by
-    // ReduceShadowArcStats. ReadScatterStats returns this (no per-call remap).
-    ScatterStats                    m_LastTripwire{};
     bool                            m_StatsSliceOverflowLogged = false;
-    // Per-slice attribution for the tripwire log: which (view, cascade, phase)
-    // slice actually recorded a miss/overflow. Populated by ReduceShadowArcStats
-    // only for slices with a non-zero counter, consumed by the BeginArenaFrame
-    // tripwire log so a fire names the offending slice instead of a bare sum.
-    struct TripwireSliceHit
-    {
-        uint32_t viewId       = 0;
-        uint8_t  cascadeIndex = kCascadeIndexNone;
-        uint8_t  phase        = 0;
-        uint32_t tableMisses  = 0;
-        uint32_t overflows    = 0;
-    };
-    std::vector<TripwireSliceHit>   m_LastTripwireSlices;
     // Rising-edge latch for the tripwire log: log fully the frame the counters
     // go non-zero, suppress while they stay non-zero, re-arm when they clear.
     // Stops per-frame ERROR spam during a multi-frame transient.
     bool                            m_TripwireLatched = false;
-    // Reduce the just-completed frame's per-slice stats + cursor mirror into
-    // m_ShadowArcStats and refresh m_LastTripwire; returns the tripwire.
+    // Reduce the newest completed frame into the reading and update the census.
+    // Returns the reading's tripwire; a frame with no newer completed frame
+    // returns the same reading's tripwire again.
     ScatterStats ReduceShadowArcStats();
+    // Byte stride of one stats row in the active scatter variant.
+    uint32_t StatsRowBytes() const;
+    // Size of the stats-row region at the start of the stats buffer.
+    size_t StatsRegionBytes() const;
 
     // ---- LOD crossfade state (binding 11) ----
     // Persistent per-camera-view transition state (GPU-only, N x 8 B, indexed by
@@ -1357,7 +1393,7 @@ class GPUDrawStreamBuilder
         BufferHandle buffer{};
         size_t       bytes = 0;
     };
-    std::unordered_map<uint32_t, LodFadeView> m_LodFade;
+    FlatMap<uint32_t, LodFadeView> m_LodFade;
     // Per-view pending reset sets, fed by OnInstanceSlotsRecycled. A view idle
     // for a frame still applies the resets it missed when it returns, which is
     // why the pending set is per view rather than a single global list.
@@ -1379,6 +1415,41 @@ class GPUDrawStreamBuilder
         std::vector<std::pair<uint32_t, uint32_t>> resetRuns; // element runs
     };
     LodFadeBinding EnsureLodFadeBuffer(uint32_t viewId, uint32_t instanceCount);
+
+    // Draw consolidation: the first row and the capacity of one run (see FillTableRuns).
+    struct TableRun
+    {
+        uint32_t startRow;
+        uint32_t capacity; // the sum of the member rows' capacities, which is the range's maxDrawCount
+    };
+    struct TableRunLayout
+    {
+        std::vector<TableRun>                runs;
+        std::vector<std::array<uint32_t, 2>> rowRun; // per row: {runStart, runIndex}
+    };
+    // A run is consecutive table rows with one material, parity and pool group, and one published range.
+    // `rowRun` drives the GPU compact pass. Both stay empty when `groupActive` is false.
+    static void FillTableRuns(std::span<const BatchTableEntry> table, std::span<const uint32_t> orderedToGroup,
+                              bool groupActive, TableRunLayout& out);
+
+    // The per-slice lists and the table run layouts of one ScheduleUnifiedScatter call. Its pass reads the
+    // lists by reference, so a slot is given again only after the next BeginArenaFrame, and a warm frame
+    // reuses its storage.
+    struct ScatterCallLists
+    {
+        TableRunLayout                      colorRuns;  // empty when draw consolidation is off
+        TableRunLayout                      shadowRuns; // empty when draw consolidation is off
+        std::vector<SliceRegistration>      slices;
+        std::vector<uint32_t>               tailIndex;
+        std::vector<uint32_t>               classIndex;
+        std::vector<uint32_t>               cursorOffset;
+        std::vector<LodFadeBinding>         fade;
+        std::vector<PrevLodBinding>         prevLod;
+        std::vector<float>                  band;
+        std::vector<RenderedHistoryBinding> renderedHistory;
+    };
+    std::vector<std::unique_ptr<ScatterCallLists>> m_ScatterCallLists; // unique_ptr: passes keep the address
+    size_t m_ScatterCallListsTaken = 0; // slots given since BeginArenaFrame
 
     struct RetiredBuffer
     {

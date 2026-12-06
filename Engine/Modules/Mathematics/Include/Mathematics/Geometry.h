@@ -11,6 +11,7 @@
 
 #include "Mathematics/Types.h"
 #include "Mathematics/Ray.h"
+#include "Mathematics/WorldPosition.h"
 
 namespace GameEngine {
 namespace Mathematics {
@@ -471,6 +472,13 @@ inline float GroundDistance(const Vector3& a, const Vector3& b)
 	return (GroundPoint(a) - GroundPoint(b)).Length();
 }
 
+// The ground-plane distance between two exact world positions: the offset subtracts in double and
+// rounds once, so for two 32-bit values it has the bits of the Vector3 form.
+inline float GroundDistance(const WorldPosition& a, const WorldPosition& b)
+{
+	return GroundPoint(a - b).Length();
+}
+
 // The convex hull of `points` (Andrew's monotone chain), counter-clockwise with +y up, without
 // collinear points; fewer than three distinct points come back as they are, deduplicated.
 inline std::vector<Vector2> ConvexHull(std::span<const Vector2> points)
@@ -503,6 +511,37 @@ inline std::vector<Vector2> ConvexHull(std::span<const Vector2> points)
 	}
 	hull.resize(count - 1); // the last point repeats the first
 	return hull;
+}
+
+// The point of the octahedral map's [0, 1]^2 square for a unit direction, by the same steps as the
+// shaders' GE_OctEncode (Shaders/Includes/octahedral_normal.glsl).
+inline Vector2 OctahedralEncode(const Vector3& direction)
+{
+	const float l1 = std::fabs(direction.x) + std::fabs(direction.y) + std::fabs(direction.z);
+	float x = direction.x / l1;
+	float y = direction.y / l1;
+	if (direction.z < 0.0f)
+	{
+		const float foldedX = (1.0f - std::fabs(y)) * (x >= 0.0f ? 1.0f : -1.0f);
+		const float foldedY = (1.0f - std::fabs(x)) * (y >= 0.0f ? 1.0f : -1.0f);
+		x = foldedX;
+		y = foldedY;
+	}
+	return Vector2(x * 0.5f + 0.5f, y * 0.5f + 0.5f);
+}
+
+// The unit direction of a point of the octahedral map's [0, 1]^2 square, by the same steps as the
+// shaders' GE_OctDecode (Shaders/Includes/octahedral_normal.glsl). The square's center is +Z and its
+// four corners are -Z.
+inline Vector3 OctahedralDecode(const Vector2& encoded)
+{
+	float x = encoded.x * 2.0f - 1.0f;
+	float y = encoded.y * 2.0f - 1.0f;
+	const float z = 1.0f - std::fabs(x) - std::fabs(y);
+	const float fold = std::max(-z, 0.0f);
+	x += x >= 0.0f ? -fold : fold;
+	y += y >= 0.0f ? -fold : fold;
+	return Vector3(x, y, z).Normalize();
 }
 
 } // namespace Mathematics

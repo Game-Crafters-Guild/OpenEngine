@@ -11,7 +11,7 @@
 #include "UI/Controls/WeightedPane.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "Types/StringId.h"
-#include "../Source/UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>

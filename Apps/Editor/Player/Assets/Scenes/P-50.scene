@@ -1,6 +1,6 @@
 [scene name="P-50" version=1]
 ; P-50: a 50 km planet (radius 50000 m), its relief 1300 m of amplitude (up to
-; 1950 m either way), 2 samples a meter. The planet's center is the world origin.
+; 1950 m either way), 2 samples a meter. The planet's entity, its center, is at the world origin.
 ; The recorded poses: the camera's position and rotation (x, y, z, w), the scene view's yaw and
 ; pitch in degrees (world +Y up), and the relief height under an eye pose:
 ;   landing eye: position (0, 49805.991, 0), rotation (0, 0, 0, 1); yaw 0, pitch -5; relief -195.71 m

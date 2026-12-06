@@ -19,12 +19,8 @@ class ModelAssetParser final : public AssetParser
             ".obj",
             ".gltf",
             ".glb",
-#if defined(GE_HAVE_UFBX)
             ".fbx",
-#endif
-#if defined(GE_HAVE_FBTBLEND)
             ".blend",
-#endif
         };
     }
 
@@ -45,20 +41,16 @@ class ModelAssetParser final : public AssetParser
 
     int GetPriority() const override { return 100; }
 
-    // Walk a glTF / .glb model and emit MaterialTexture edges for each
-    // external image URI in the model's images[] array. Data URIs and
-    // empty entries are skipped. Other model formats (.obj, .fbx, .blend)
-    // return true with no edges — they're binary, the syntactic fallback
-    // can't run on them safely, and dep extraction for those formats is
-    // a separate workstream (image refs live inside the binary chunks).
+    // Emit an edge for each file a model's load reads: the external images and buffer files of a glTF or .glb, and
+    // one edge per material map of an .fbx that names a texture file. Data URIs are skipped. Other formats (.obj,
+    // .blend) return true with no edges, because the syntactic fallback cannot run on binary content.
     bool ExtractDependencies(const GUID& referrer,
                              const AssetMetadata& metadata,
                              DepEdgeSink& sink) const override;
 
-    // A glTF's external buffers and the external images it copies (ModelAsset::ResolveDecodeInputs);
-    // none for the other formats.
-    AssetDecodeInputs ResolveDecodeInputs(const AssetMetadata& metadata, std::span<const uint8> bytes,
-                                          AssetManager& assetManager) const override;
+    // The payload, then a glTF's external buffers and the external images it copies (ModelAsset::NextLoadStep).
+    AssetLoadStep NextLoadStep(const AssetMetadata& metadata, AssetLoadState& state,
+                               const AssetRegistry& registry) const override;
 };
 
 } // namespace GameEngine

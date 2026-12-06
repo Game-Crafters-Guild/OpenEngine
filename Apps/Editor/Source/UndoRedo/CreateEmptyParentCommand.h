@@ -35,11 +35,15 @@ class CreateEmptyParentCommand final : public IEditorCommand
         , m_Notifications(notifications)
         , m_NewParent(newParent)
         , m_ParentName(parentName)
-        , m_Moves(std::move(name), world, notifications, std::move(before), std::move(after))
+        , m_Moves(std::move(name), world, notifications, {}, std::move(before), std::move(after))
     {
     }
 
     const char* GetName() const override { return m_Name.c_str(); }
+    std::string GetTitle() const override
+    {
+        return m_ParentName.View().empty() ? m_Name : "Created: " + std::string(m_ParentName.View());
+    }
     void Do() override { Redo(); }
 
     void Undo() override

@@ -2,10 +2,13 @@
 
 #include "Assets/AnimationClip.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Assets/ModelAsset.h"
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
+#include "Components/Animation/ClipPlaybackState.h"
 #include "Components/Animation/SkeletonRef.h"
+#include "Components/Hierarchy.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/SceneEntityTag.h"
 #include "ECS/ECSTemplates.h"
@@ -13,6 +16,7 @@
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "Engine/Rendering/AnimationSampling.h"
+#include "Animation/Skeleton/ClipChannelBones.h"
 #include "Engine/Rendering/AnimatorScenePlayback.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
@@ -21,6 +25,9 @@
 #include "Assets/AssetRegistry.h"
 #include "EngineLogCapture.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Types/PathUtils.h"
 #if defined(EMBEDDED_ANIMATION_EDITOR_TESTS)
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -34,6 +41,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <filesystem>
 #include <fstream>
@@ -71,6 +79,7 @@ class EmbeddedAnimationPersistence : public testing::Test, public Scene::ISceneA
         std::filesystem::remove_all(Root, ignored);
     }
     std::filesystem::path GetAssetRoot() const override { return Root; }
+    std::vector<std::filesystem::path> GetSourceRoots() const override { return {Root}; }
     // One mount in this fixture: Root is both the project mount and the asset root, so
     // a miss still names the Root candidate — the answer AssetManager gives.
     std::filesystem::path ResolveAssetPath(const std::filesystem::path& authoredPath) const override
@@ -131,7 +140,7 @@ class EmbeddedAnimationPersistence : public testing::Test, public Scene::ISceneA
     void PublishClip()
     {
         auto clip = MakeShared<AnimationClip>(ClipGuid, ModelPath);
-        clip->SetSourceInfo(ModelPath, 0);
+        clip->SetSource(AssetReference(GUID::Null(), AssetType::Model, PathToUtf8(ModelPath)), 0);
         clip->SetChannelsAndDurationForTest({}, 2.0f);
         ClipStore::Instance().RegisterRuntimeClip(ClipGuid, clip);
     }
@@ -493,13 +502,19 @@ TEST_F(EmbeddedAnimationPersistence, PartialAndContradictorySourcesAreRejected)
 {
     const auto model = "Animator.clipSourceModelGuid = [guid=\"" + ModelGuid.ToString() + "\"]\n";
     const std::string index = "Animator.clipSourceAnimationIndex = 0\n";
-    for (const std::string& props : {model, index, model + index + "Animator.clipGuid = [guid=\"" + ModelGuid.ToString() + "\"]\n"})
+    const std::string clip = "Animator.clipGuid = [guid=\"" + ModelGuid.ToString() + "\"]\n";
+    const std::string active = "Animator.active = true\n";
+    // One row for each line that does not apply alone. A line beside a refused half applies and gets no row.
+    const std::pair<std::string, std::size_t> blocks[] = {
+        {model, 1u}, {index, 1u}, {model + index + clip, 2u}, {model + active, 1u}};
+    for (const auto& [props, rows] : blocks)
     {
         Degradation = {};
         Write("[scene name=\"x\" version=1]\n[entity id=\"a\"]\n" + props);
         ECS::World world;
         Load(world);
         EXPECT_TRUE(Degradation.IsDegraded());
+        EXPECT_EQ(Degradation.skips.size(), rows) << props;
     }
     auto partial = SourceAnimator();
     partial.clipSourceAnimationIndex = UINT32_MAX;
@@ -509,13 +524,15 @@ TEST_F(EmbeddedAnimationPersistence, PartialAndContradictorySourcesAreRejected)
     Degradation = {};
     Load(world);
     EXPECT_TRUE(Degradation.IsDegraded());
+    // The model half, and the index that is reserved for no source.
+    EXPECT_EQ(Degradation.skips.size(), 2u);
 }
 
 TEST_F(EmbeddedAnimationPersistence, DirectStandaloneAssignmentReplacesStaleEmbeddedSource)
 {
     StandaloneGuid = GUID::Generate();
     auto clip = MakeShared<AnimationClip>(StandaloneGuid, Root / "standalone.anim");
-    clip->SetSourceInfo(ModelPath, 0); // Imported .anim may retain origin info.
+    clip->SetSource(AssetReference(GUID::Null(), AssetType::Model, PathToUtf8(ModelPath)), 0); // Imported .anim may retain origin info.
     clip->SetChannelsAndDurationForTest({}, 2.0f);
     ASSERT_TRUE(clip->SaveToPath(Root / "standalone.anim"));
     const auto index = ClipStore::Instance().RegisterRuntimeClip(StandaloneGuid, clip);
@@ -613,6 +630,41 @@ TEST_F(EmbeddedAnimationPersistence, PendingSourceRetriesThroughExistingCommandO
     world.AddComponentImmediate(h, replay);
     ProcessClipAnimatorCommands(world, assets);
     EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(h)->Time, 0.0f);
+}
+
+// A clip command waits while its source loads. With a kept parent index and list, the waiting frame asks no
+// memory, also with a child and other parented entities in the World.
+TEST_F(EmbeddedAnimationPersistence, AWaitingClipCommandAsksNoMemoryWithAKeptIndex)
+{
+    ModelPath = WriteModel("source");
+    AssetManager assets;
+    auto model = MakeShared<PendingModel>(ModelGuid, ModelPath);
+    model->MarkPending();
+    assets.RegisterLoadedAsset(ModelGuid, model);
+    ECS::World world;
+    const auto h = PlaybackEntity(world, SourceAnimator(), GUID::Generate());
+    world.AddComponentImmediate(world.CreateEntity(), Parent{h});
+    for (int pair = 0; pair < 16; ++pair)
+        world.AddComponentImmediate(world.CreateEntity(), Parent{world.CreateEntity()});
+    BootstrapSceneAnimators(world, assets);
+    ASSERT_EQ(world.GetComponent<Animator>(h)->pendingCommand, AnimatorPlaybackCommand::Autoplay);
+
+    Components::ParentRelationIndex parentIndex;
+    std::vector<ECS::EntityHandle> subtree;
+    ProcessClipAnimatorCommands(world, assets, parentIndex, subtree);
+    std::uint64_t requests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        ProcessClipAnimatorCommands(world, assets, parentIndex, subtree);
+        requests = scope.Count();
+    }
+    RecordProperty("requests", std::to_string(requests));
+    EXPECT_EQ(world.GetComponent<Animator>(h)->pendingCommand, AnimatorPlaybackCommand::Autoplay);
+    ASSERT_FALSE(subtree.empty());
+    EXPECT_EQ(subtree.front(), h);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u);
 }
 
 // A scene authored before the source pair existed carries only the derived
@@ -797,8 +849,9 @@ TEST_F(EmbeddedAnimationPersistence, RuntimeLibraryClipOfAJournaledModelLoadsItA
     std::filesystem::rename(Root / "animation.bin", assetsRoot / "animation.bin");
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetsRoot, &pool, Root / "AssetDatabase.assetdb", Root / ".Cache" / "AssetDatabase"));
+    ASSERT_TRUE(assets.Initialize(assetsRoot, &readQueue, Root / "AssetDatabase.assetdb", Root / ".Cache" / "AssetDatabase"));
     assets.GetRegistry().WaitForStartupScan();
     const GUID clipsModel = assets.ResolveAssetGuid("clips.gltf");
     ASSERT_FALSE(clipsModel.IsNull());
@@ -835,8 +888,9 @@ TEST_F(EmbeddedAnimationPersistence, RuntimeLibraryClipOfAFailedContainerWarnsOn
     std::filesystem::rename(Root / "animation.bin", assetsRoot / "animation.bin");
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetsRoot, &pool, Root / "AssetDatabase.assetdb", Root / ".Cache" / "AssetDatabase"));
+    ASSERT_TRUE(assets.Initialize(assetsRoot, &readQueue, Root / "AssetDatabase.assetdb", Root / ".Cache" / "AssetDatabase"));
     assets.GetRegistry().WaitForStartupScan();
     const GUID goneModel = assets.ResolveAssetGuid("gone.gltf");
     ASSERT_FALSE(goneModel.IsNull());
@@ -921,7 +975,8 @@ TEST_F(EmbeddedAnimationPersistence, PoseClipOfLengthZeroPlaysAndHoldsItsKey)
     skeleton->JointNodes = {0};
     std::vector<float> skinMatrices;
     PoseSampleWorkspace workspace;
-    SampleAnimationPose(*skeleton, clip.get(), animatorRef.Time, nullptr, &skinMatrices, workspace);
+    SampleAnimationPose(*skeleton, clip.get(), GameEngine::Animation::BindClipChannels(*skeleton, *clip).Bones,
+                        animatorRef.Time, nullptr, &skinMatrices, workspace);
     ASSERT_GE(skinMatrices.size(), 16u);
     EXPECT_FLOAT_EQ(skinMatrices[13], 0.5f) << "the sample at time " << animatorRef.Time << " lost the key";
 }
@@ -1069,6 +1124,44 @@ TEST_F(EmbeddedAnimationPersistence, EditorPreviewSpeedHoldsThroughTheAnimationT
     EngineCore::GetInstance().Shutdown();
 }
 
+// A preview of a model that is not loaded waits. The first tick after the model lands starts the preview, once: a
+// later tick does not start it again.
+TEST_F(EmbeddedAnimationPersistence, EditorPreviewOfALoadingModelStartsOnceWhenTheModelLands)
+{
+    using GameEngine::Editor::AnimationPreviewManager;
+    ModelPath = WriteModel("source");
+    // The preview reads the engine's AssetManager.
+    ApplicationConfig config{};
+    config.AssetDirectory = Root.string();
+    ScriptsConfig scriptsConfig{};
+    scriptsConfig.disableClr = true;
+    EngineCore::GetInstance().SetScriptsConfig(scriptsConfig);
+    ASSERT_TRUE(EngineCore::GetInstance().Initialize(config));
+    ECS::World world;
+    const auto h = PlaybackEntity(world, SourceAnimator(), ModelGuid);
+
+    ASSERT_TRUE(AnimationPreviewManager::EnablePreview(world, h, ClipGuid)) << "the preview of a loading model failed";
+    AnimationPreviewManager::TickPending(world);
+    EXPECT_FALSE(AnimationPreviewManager::IsPreviewActive(h)) << "the preview started before its model landed";
+
+    auto model = MakeShared<ModelAsset>(ModelGuid, ModelPath);
+    ASSERT_TRUE(model->Load());
+    EngineCore::GetInstance().GetAssetManager().RegisterLoadedAsset(ModelGuid, model);
+    AnimationPreviewManager::TickPending(world);
+    ASSERT_TRUE(AnimationPreviewManager::IsPreviewActive(h)) << "the preview did not start when its model landed";
+    const uint32 clipIndex = ClipStore::Instance().GetIndexIfPresent(ClipGuid);
+    ASSERT_NE(clipIndex, 0u);
+    EXPECT_EQ(world.GetComponent<AnimatorRef>(h)->ClipIndex, clipIndex);
+
+    constexpr float32 kPlayedSeconds = 0.6f;
+    world.GetComponentForWrite<AnimatorRef>(h)->Time = kPlayedSeconds;
+    AnimationPreviewManager::TickPending(world);
+    EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(h)->Time, kPlayedSeconds) << "a later tick started the preview again";
+
+    AnimationPreviewManager::DisablePreview(world, h);
+    EngineCore::GetInstance().Shutdown();
+}
+
 TEST_F(EmbeddedAnimationPersistence, EditorSpeedScaleSetAfterEnterPlayAppliesOnTheFirstTick)
 {
     ModelPath = WriteModel("source");
@@ -1084,7 +1177,76 @@ TEST_F(EmbeddedAnimationPersistence, EditorSpeedScaleSetAfterEnterPlayAppliesOnT
     ASSERT_NE(world.GetComponent<AnimatorRef>(h)->ClipIndex, 0u);
 
     world.GetComponentForWrite<Animator>(h)->speedScale = 2.0f;
-    ApplyClipAnimatorSpeeds(world);
+    Components::ParentRelationIndex parentIndex;
+    ClipSpeedScratch scratch;
+    ApplyClipAnimatorSpeeds(world, parentIndex, scratch);
     EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(h)->Speed, 2.0f);
 }
 #endif
+
+namespace
+{
+ECS::EntityHandle AddPosedChild(ECS::World& world, ECS::EntityHandle parent)
+{
+    const ECS::EntityHandle child = world.CreateEntity();
+    world.AddComponentImmediate(child, Parent{parent});
+    world.AddComponentImmediate(child, AnimatorRef{});
+    world.AddComponentImmediate(child, SkeletonRef{});
+    return child;
+}
+} // namespace
+
+TEST(ClipAnimatorSpeed, SpeedChangeFindsTheSubtreeWithoutAskingMemory)
+{
+    ECS::World world;
+    const ECS::EntityHandle root = world.CreateEntity();
+    world.AddComponentImmediate(root, Animator{});
+    world.AddComponentImmediate(root, ClipPlaybackState{});
+    const ECS::EntityHandle child = AddPosedChild(world, root);
+    const ECS::EntityHandle sibling = AddPosedChild(world, root);
+    const ECS::EntityHandle grandchild = AddPosedChild(world, child);
+    const ECS::EntityHandle outsider = AddPosedChild(world, AddPosedChild(world, world.CreateEntity()));
+
+    Components::ParentRelationIndex parentIndex;
+    ClipSpeedScratch scratch;
+    world.GetComponentForWrite<Animator>(root)->speedScale = 2.0f;
+    ApplyClipAnimatorSpeeds(world, parentIndex, scratch);
+
+    std::uint64_t unchangedRequests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        ApplyClipAnimatorSpeeds(world, parentIndex, scratch);
+        unchangedRequests = scope.Count();
+    }
+    world.GetComponentForWrite<Animator>(root)->speedScale = 3.0f;
+    std::uint64_t changeRequests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        ApplyClipAnimatorSpeeds(world, parentIndex, scratch);
+        changeRequests = scope.Count();
+    }
+    for (const ECS::EntityHandle entity : {child, sibling, grandchild})
+        EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(entity)->Speed, 3.0f);
+    EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(outsider)->Speed, AnimatorRef{}.Speed);
+
+    // A child added and a child moved out after the last change are seen at the next change.
+    const ECS::EntityHandle added = AddPosedChild(world, grandchild);
+    world.AddComponentImmediate(sibling, Parent{world.GetComponent<Parent>(outsider)->Entity});
+    world.GetComponentForWrite<Animator>(root)->speedScale = 4.0f;
+    ApplyClipAnimatorSpeeds(world, parentIndex, scratch);
+    EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(added)->Speed, 4.0f);
+    EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(grandchild)->Speed, 4.0f);
+    EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(sibling)->Speed, 3.0f);
+
+    // A Parent cycle through the root ends the walk: the walk does not meet the root again.
+    world.AddComponentImmediate(root, Parent{grandchild});
+    world.GetComponentForWrite<Animator>(root)->speedScale = 5.0f;
+    ApplyClipAnimatorSpeeds(world, parentIndex, scratch);
+    EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(added)->Speed, 5.0f);
+    EXPECT_FLOAT_EQ(world.GetComponent<AnimatorRef>(child)->Speed, 5.0f);
+
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(unchangedRequests, 0u);
+    EXPECT_EQ(changeRequests, 0u);
+}

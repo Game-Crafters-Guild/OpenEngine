@@ -2,13 +2,18 @@
 // every component its components require, in one placement, on every structural
 // add and creation path; each column it did not supply starts at its type's
 // default value, and a required component it already holds keeps its value.
-#include <gtest/gtest.h>
+#include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "LogCapture.h"
 
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 using namespace GameEngine::ECS;
@@ -33,6 +38,10 @@ struct Unrelated
 {
     int Value = 1;
 };
+struct AlsoNeedsLeaf
+{
+    int Value = 5;
+};
 } // namespace
 
 namespace GameEngine::ECS::Detail
@@ -47,10 +56,39 @@ struct RequiredComponents<::NeedsChain>
 {
     using type = TypeList<::PlacementMiddle>;
 };
+template <>
+struct RequiredComponents<::AlsoNeedsLeaf>
+{
+    using type = TypeList<::PlacementLeaf>;
+};
 } // namespace GameEngine::ECS::Detail
 
 namespace
 {
+std::size_t s_MiddleRemoveHookCount = 0;
+
+void CountPlacementMiddleRemoval(PlacementMiddle&)
+{
+    ++s_MiddleRemoveHookCount;
+}
+
+std::size_t CountRefusalLines(const std::vector<std::string>& lines,
+                              std::string_view removedName,
+                              std::string_view requirerName)
+{
+    std::size_t matches = 0;
+    for (const std::string& line : lines)
+    {
+        if (line.find("Cannot remove") != std::string::npos &&
+            line.find(removedName) != std::string::npos &&
+            line.find(requirerName) != std::string::npos)
+        {
+            ++matches;
+        }
+    }
+    return matches;
+}
+
 void ExpectChainDefaults(World& world, EntityHandle entity)
 {
     const auto* middle = world.GetComponent<PlacementMiddle>(entity);
@@ -182,4 +220,129 @@ TEST(RequiredComponentPlacement, ClosurePlacementEqualsSequentialAdds)
                           world.GetComponent<PlacementMiddle>(sequential), sizeof(PlacementMiddle)), 0);
     EXPECT_EQ(std::memcmp(world.GetComponent<NeedsChain>(closure),
                           world.GetComponent<NeedsChain>(sequential), sizeof(NeedsChain)), 0);
+}
+
+// A refused removal does not touch component bytes, hooks, lifecycle events, or
+// structuralChangeVersion, and logs an error naming both components on every path.
+TEST(RequiredComponentPlacement, RefusedRemovalLogsBothNamesAndPreservesValueAndSideEffects)
+{
+    constexpr int kCustomMiddleValue = 123;
+    World world;
+    world.EnableLifecycleEvents<PlacementMiddle>();
+    const EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, NeedsChain{9});
+    world.GetComponentForWrite<PlacementMiddle>(entity)->Value = kCustomMiddleValue;
+    world.SwapLifecycleEvents();
+
+    s_MiddleRemoveHookCount = 0;
+    const ScopedSubscription removeHook = world.SubscribeOnRemove<PlacementMiddle>(&CountPlacementMiddleRemoval);
+    const std::size_t versionBefore = world.GetStructuralChangeVersion();
+
+    std::vector<std::string> lines;
+    TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Error);
+
+    world.RemoveComponentImmediate<PlacementMiddle>(entity);
+    EXPECT_FALSE(world.RemoveComponentByTypeIdImmediate(entity, GetComponentTypeId<PlacementMiddle>()));
+    Entity(&world, entity).Remove<PlacementMiddle>();
+    world.ProcessCommands();
+    Logger::Log::Flush();
+
+    ASSERT_NE(world.GetComponent<PlacementMiddle>(entity), nullptr);
+    EXPECT_EQ(world.GetComponent<PlacementMiddle>(entity)->Value, kCustomMiddleValue)
+        << "refused removal must keep existing bytes rather than removing and re-adding";
+    EXPECT_EQ(s_MiddleRemoveHookCount, 0u);
+    world.SwapLifecycleEvents();
+    EXPECT_TRUE(world.GetRemoved<PlacementMiddle>().empty());
+    EXPECT_EQ(world.GetStructuralChangeVersion(), versionBefore);
+    EXPECT_EQ(CountRefusalLines(lines, "PlacementMiddle", "NeedsChain"), 3u);
+}
+
+// Disabling a requirer or the entity keeps the requirement enforced; with two
+// requirers on one entity, removing one leaves the requirement protected.
+TEST(RequiredComponentPlacement, RefusalHoldsWhileRequirerIsDisabledAndWhileAnotherRequirerStays)
+{
+    World world;
+    const EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, PlacementMiddle{});
+    world.AddComponentImmediate(entity, AlsoNeedsLeaf{});
+
+    Entity handle(&world, entity);
+    handle.SetEnabled<PlacementMiddle>(false);
+    handle.SetEnabled<AlsoNeedsLeaf>(false);
+    handle.SetEnabled(false);
+
+    world.RemoveComponentImmediate<PlacementLeaf>(entity);
+    EXPECT_FALSE(world.RemoveComponentByTypeIdImmediate(entity, GetComponentTypeId<PlacementLeaf>()));
+    EXPECT_NE(world.GetComponent<PlacementLeaf>(entity), nullptr);
+
+    handle.SetEnabled(true);
+    world.RemoveComponentImmediate<PlacementMiddle>(entity);
+    world.RemoveComponentImmediate<PlacementLeaf>(entity);
+    EXPECT_NE(world.GetComponent<PlacementLeaf>(entity), nullptr) << "AlsoNeedsLeaf still requires it";
+
+    world.RemoveComponentImmediate<AlsoNeedsLeaf>(entity);
+    EXPECT_TRUE(world.RemoveComponentByTypeIdImmediate(entity, GetComponentTypeId<PlacementLeaf>()));
+    EXPECT_EQ(world.GetComponent<PlacementLeaf>(entity), nullptr);
+}
+
+// Deferred removals run in FIFO order inside ProcessCommands: removing the requirer
+// first frees the required component in the same flush; the reverse order refuses it.
+TEST(RequiredComponentPlacement, DeferredRemovalOrderInOneFlushDeterminesWhetherRequirementIsRemoved)
+{
+    World world;
+    const EntityHandle requirerFirst = world.CreateEntity();
+    world.AddComponentImmediate(requirerFirst, NeedsChain{});
+    world.RemoveComponent<NeedsChain>(requirerFirst);
+    world.RemoveComponent<PlacementMiddle>(requirerFirst);
+
+    const EntityHandle requirementFirst = world.CreateEntity();
+    world.AddComponentImmediate(requirementFirst, NeedsChain{});
+    world.RemoveComponent<PlacementMiddle>(requirementFirst);
+    world.RemoveComponent<NeedsChain>(requirementFirst);
+
+    world.ProcessCommands();
+
+    EXPECT_EQ(world.GetComponent<NeedsChain>(requirerFirst), nullptr);
+    EXPECT_EQ(world.GetComponent<PlacementMiddle>(requirerFirst), nullptr);
+    EXPECT_NE(world.GetComponent<PlacementLeaf>(requirerFirst), nullptr);
+
+    EXPECT_EQ(world.GetComponent<NeedsChain>(requirementFirst), nullptr);
+    EXPECT_NE(world.GetComponent<PlacementMiddle>(requirementFirst), nullptr)
+        << "PlacementMiddle removal ran before NeedsChain was removed";
+}
+
+// Transform declares RequiredComponents<Transform> = WorldTransform: removing
+// WorldTransform while Transform stays is refused across every removal entry point
+// with its bytes preserved, and succeeds once Transform is removed first.
+TEST(RequiredComponentPlacement, WorldTransformCannotBeRemovedWhileTransformStays)
+{
+    const Mathematics::WorldPosition kExpectedPosition(12.0, 34.0, 56.0);
+    World world;
+    const EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Components::Transform{});
+    ASSERT_NE(world.GetComponent<Components::WorldTransform>(entity), nullptr);
+    world.GetComponentForWrite<Components::WorldTransform>(entity)->Position = kExpectedPosition;
+
+    std::vector<std::string> lines;
+    TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Error);
+
+    world.RemoveComponentImmediate<Components::WorldTransform>(entity);
+    EXPECT_FALSE(world.RemoveComponentByTypeIdImmediate(entity, GetComponentTypeId<Components::WorldTransform>()));
+    Entity(&world, entity).Remove<Components::WorldTransform>();
+    world.ProcessCommands();
+    Logger::Log::Flush();
+
+    const auto* worldTransform = world.GetComponent<Components::WorldTransform>(entity);
+    ASSERT_NE(worldTransform, nullptr);
+    EXPECT_DOUBLE_EQ(worldTransform->Position.X, kExpectedPosition.X);
+    EXPECT_DOUBLE_EQ(worldTransform->Position.Y, kExpectedPosition.Y);
+    EXPECT_DOUBLE_EQ(worldTransform->Position.Z, kExpectedPosition.Z);
+    const std::string requirerClause =
+        "its " + std::string(ComponentTypeName<Components::Transform>()) + " requires";
+    EXPECT_EQ(CountRefusalLines(lines, "WorldTransform", requirerClause), 3u);
+
+    world.RemoveComponentImmediate<Components::Transform>(entity);
+    world.RemoveComponentImmediate<Components::WorldTransform>(entity);
+    EXPECT_EQ(world.GetComponent<Components::Transform>(entity), nullptr);
+    EXPECT_EQ(world.GetComponent<Components::WorldTransform>(entity), nullptr);
 }

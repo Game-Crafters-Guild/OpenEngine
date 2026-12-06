@@ -10,4 +10,8 @@ class EditorDebugServer;
 // input instead of pixel by pixel.
 void RegisterSkyDebugHandlers(EditorDebugServer& server);
 
+// The sun glare's report (`get_sun_glare`): for each view, the gate at which the glare node returned,
+// the push constants of its pass, and the values that its shipped vertex stage derives.
+void RegisterSunGlareDebugHandlers(EditorDebugServer& server);
+
 } // namespace GameEngine

@@ -41,5 +41,7 @@ target_link_libraries(PhysicsECS
         Types
         Mathematics
         Logger
+    PRIVATE
+        JobSystem
 )
 

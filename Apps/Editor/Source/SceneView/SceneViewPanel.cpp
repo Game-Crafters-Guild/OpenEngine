@@ -1,7 +1,7 @@
 #include "SceneView/SceneViewPanel.h"
-#include "Prefabs/PrefabService.h"
 #include "Panels/SceneCameraSettingsPopup.h"
 #include "SceneView/SceneViewController.h"
+#include "SceneView/SceneViewDropPlacement.h"
 #include "SceneView/SceneViewEvents.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
@@ -14,15 +14,11 @@
 #include "Core/Engine.h"
 #include "Core/Application.h"
 #include "Core/CpuProfiler.h"
-#include "Assets/AssetCreation.h"
 #include "Assets/AssetManager.h"
-#include "Assets/AssetRegistry.h"
 #include "AssetCore/AssetTypes.h"
 
 #include "EditorContext.h"
 #include "Editor/Entities/EntityDuplicate.h"
-#include "Editor/Hierarchy/HierarchyOrdering.h"
-#include "Editor/Settings/FbxImportSettings.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
@@ -44,31 +40,17 @@
 #include "UndoRedo/DeleteEntitiesCommand.h"
 #include "UndoRedo/DeleteEntitiesSelectionCommand.h"
 #include "UndoRedo/DuplicateEntitiesCommand.h"
-#include "UndoRedo/MaterialDropOnMeshCommand.h"
-#include "UndoRedo/TextureDropOnMeshCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "SceneView/SceneViewport/SceneViewport.h"
 #include "SceneView/SceneViewport/SceneViewportEdits.h"
 #include "EditorChangeNotifications.h"
 
-#include "Components/Rendering/MeshRenderer.h"
-#include "Components/Rendering/LensFlareSource.h"
 #include "Components/Rendering/PostProcessVolume.h"
-#include "Editor/DragDropPayloads.h"
-#include "Editor/Assets/AsyncAssetHelpers.h"
-#include "Editor/Entities/EntityMaterialTextureAssign.h"
-#include "Editor/Entities/SpriteEntityFactory.h"
-#include "SceneView/SceneViewDropPlacement.h"
-#include "SceneView/SceneViewNoticeOverlay.h"
 #include "SceneView/SceneViewToolStrip.h"
 #include "SceneView/SceneViewToolStripRegistry.h"
 #include "Assets/DownloadPillOverlay.h"
-#include "UI/ViewOverlayHost.h"
-#include "Editor/Entities/SkyboxEntityFactory.h"
-#include "Assets/ModelAsset.h"
+#include "UI/ViewOverlay/ViewOverlayHost.h"
 #include "Assets/Polyhaven/PolyhavenDownloadManager.h"
-#include "Assets/Polyhaven/PolyhavenPlaceholderFactory.h"
-#include "Assets/Polyhaven/PolyhavenService.h"
 #include "AssetCore/AssetTypes.h"
 #include "Components/Hierarchy.h"
 #include "Components/Measure/MeasureComponent.h"
@@ -80,25 +62,19 @@
 #include "ECS/Entity.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
-#include "Engine/Rendering/ModelEntityFactory.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Rendering/Core/Device.h"
 #include "Mathematics/Rect.h"
 #include "Mathematics/Types.h"
-#include "UI/Interaction/DragDrop/DragDropManager.h"
-#include "UI/Interaction/Payload.h"
-#include "UI/Interaction/Types.h"
+#include "Types/FormatNumber.h"
 
 #include <algorithm>
 #include <cmath>
 #include <sstream>
 #include "Logger/Logger.h"
 
-#include <chrono>
 #include <cctype>
-#include <cstdio>
-#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -194,45 +170,6 @@ constexpr uint32_t kCmdSceneToolbarToggleBase = 0x5301;
 constexpr uint32_t kCmdSceneToolbarFpsToggle  = 0x5401;
 constexpr uint32_t kCmdSceneFpsToggleVsync    = 0x5402;
 
-void ApplyRootWorldPosition(ECS::World& world, ECS::EntityHandle root, const Mathematics::Vector3& worldPos)
-{
-    using namespace Components;
-    if (auto* xf = world.GetComponentForWrite<Transform>(root))
-        xf->Position = Mathematics::WorldPosition::FromVector3(worldPos);
-}
-
-// Collects every entity belonging to the active drag-drop preview (root,
-// submeshes, billboard) so the picking ray can skip them and avoid the
-// preview self-intersecting and walking toward the camera each frame.
-std::vector<ECS::EntityHandle> GatherDropPreviewEntities(
-    const std::optional<Engine::Renderer::ModelEntityResult>& previewModel,
-    ECS::EntityHandle previewBillboard)
-{
-    std::vector<ECS::EntityHandle> ignore;
-    if (previewModel.has_value())
-    {
-        ignore.reserve(previewModel->submeshEntities.size() + 1);
-        if (previewModel->rootEntity.IsValid())
-            ignore.push_back(previewModel->rootEntity);
-        for (ECS::EntityHandle h : previewModel->submeshEntities)
-            ignore.push_back(h);
-    }
-    if (previewBillboard.IsValid())
-        ignore.push_back(previewBillboard);
-    return ignore;
-}
-
-void DestroyModelHierarchy(ECS::World& world, const Engine::Renderer::ModelEntityResult& r)
-{
-    if (!r.IsValid())
-        return;
-    // Submeshes first, then the root. A single-submesh model's root is one of
-    // its submeshes; the set destroy ignores the duplicate.
-    std::vector<ECS::EntityHandle> doomed = r.submeshEntities;
-    doomed.push_back(r.rootEntity);
-    world.DestroyEntitiesImmediate(doomed);
-}
-
 } // namespace
 
 void SceneViewPanel::OnDockTabActivationArmed(float /*contentWidth*/, float /*contentHeight*/)
@@ -275,8 +212,12 @@ SceneViewPanel::~SceneViewPanel()
         m_ThemeStyleLoadHandle->Cancel();
     if (m_PanelStyleLoadHandle)
         m_PanelStyleLoadHandle->Cancel();
-
-    ClearDropPreviewModel();
+    // The panes outlive this body: unbind them while the drop services they read are alive.
+    for (SceneViewport* pane : m_Viewports)
+    {
+        if (pane)
+            pane->Bind(SceneViewportBinding{});
+    }
 }
 
 void SceneViewPanel::SetChangeNotifications(Editor::EditorChangeNotifications* notifications)
@@ -393,6 +334,8 @@ bool SceneViewPanel::HandleSceneViewCommandShortcut(SceneViewController* control
             // Copy: `selected` aliases the controller's live selection, which the
             // post-duplicate re-select below replaces.
             const std::vector<ECS::EntityHandle> selectionBefore = selected;
+            if (m_Context && m_Context->UndoRedo)
+                m_Context->UndoRedo->CommitPendingEdit();
             const Editor::EntityDuplicateResult duplicate = Editor::DuplicateEntitySubtreeRoots(*world, selectionBefore);
             const std::vector<ECS::EntityHandle>& newRoots = duplicate.NewRoots;
 
@@ -434,7 +377,7 @@ bool SceneViewPanel::HandleSceneViewCommandShortcut(SceneViewController* control
 
                 const std::string undoName = (newRoots.size() > 1) ? "Duplicate Entities" : "Duplicate Entity";
                 undo->CommitAlreadyApplied(std::make_unique<Editor::DuplicateEntitiesCommand>(
-                    undoName, world, binding.Notifications, std::move(clones),
+                    undoName, Editor::NewEntitiesKind::Duplicated, world, binding.Notifications, std::move(clones),
                     std::move(onClonesRestored), std::move(onClonesRemoved)));
             }
 
@@ -463,20 +406,8 @@ void SceneViewPanel::SetContext(const EditorContext* ctx)
 {
     m_Context = ctx;
     m_Window = ctx ? ctx->MainWindow : nullptr;
-}
-
-Engine::Renderer::RenderServices* SceneViewPanel::ResolveRenderServices() const
-{
-    if (m_RenderServices)
-        return m_RenderServices;
-    if (m_Controller)
-    {
-        if (Engine::Renderer::RenderServices* rs = m_Controller->GetRenderServices())
-            return rs;
-    }
-    if (m_Context && m_Context->RenderServices)
-        return m_Context->RenderServices;
-    return EngineCore::GetInstance().GetRenderServices();
+    m_DropServices.Context = ctx;
+    m_DropServices.Pills = GetDownloadPillOverlay();
 }
 
 const SceneViewCameraGesture* SceneViewPanel::ActiveCameraGesture() const
@@ -1195,6 +1126,7 @@ SceneViewportBinding SceneViewPanel::MakeViewportBinding(SceneViewController* co
             m_Context->OnSceneDirty();
     };
     binding.Host = this;
+    binding.Drop = &m_DropServices;
     return binding;
 }
 
@@ -1209,8 +1141,9 @@ void SceneViewPanel::BindViewport(ViewportSlot slot)
     Editor::UndoRedoService* undo = controller && m_Context ? m_Context->UndoRedo : nullptr;
     Editor::EditorChangeNotifications* notifications = controller ? m_ChangeNotifications : nullptr;
     SceneViewportHost* host = controller ? this : nullptr;
+    const SceneViewportDropServices* drop = controller ? &m_DropServices : nullptr;
     if (bound.Controller != controller || bound.Undo != undo || bound.Notifications != notifications ||
-        bound.Host != host)
+        bound.Host != host || bound.Drop != drop)
         viewport->Bind(controller ? MakeViewportBinding(controller) : SceneViewportBinding{});
 }
 
@@ -1244,24 +1177,6 @@ SceneViewport* SceneViewPanel::BoundViewportFor(const SceneViewController* contr
             return BoundViewport(slot);
     }
     return BoundViewport(m_ActiveViewportSlot);
-}
-
-ECS::World* SceneViewPanel::BoundViewportWorld() const
-{
-    SceneViewport* pane = BoundViewportFor(m_Controller);
-    return pane ? pane->GetWorld() : nullptr;
-}
-
-void SceneViewPanel::CompleteSceneAssetDrop(ECS::World& world,
-                                            const std::vector<ECS::EntityHandle>& roots,
-                                            const std::vector<UI::Interaction::ItemId>& selectionBefore,
-                                            UI::Interaction::ItemId anchorBefore)
-{
-    SceneViewport* pane = BoundViewportFor(m_Controller);
-    if (!pane)
-        return;
-    SceneViewportEdits edits(world, pane->GetBinding());
-    m_OnSceneAssetDropComplete(edits, roots, selectionBefore, anchorBefore);
 }
 
 std::optional<SceneViewPanel::ViewportSlot> SceneViewPanel::FindViewportSlot(const SceneViewport& pane) const
@@ -2061,7 +1976,7 @@ void SceneViewPanel::ShowFpsContextMenu(float windowX, float windowY)
             return;
     }
 
-    auto* renderServices = ResolveRenderServices();
+    auto* renderServices = Editor::ResolveSceneViewRenderServices(m_Controller, m_Context);
     auto* device = renderServices ? renderServices->GetDevice() : nullptr;
     if (!device)
         return;
@@ -2070,7 +1985,7 @@ void SceneViewPanel::ShowFpsContextMenu(float windowX, float windowY)
         if (cmd != kCmdSceneFpsToggleVsync)
             return;
 
-        auto* rs = ResolveRenderServices();
+        auto* rs = Editor::ResolveSceneViewRenderServices(m_Controller, m_Context);
         auto* dev = rs ? rs->GetDevice() : nullptr;
         if (!dev)
             return;
@@ -2453,19 +2368,13 @@ void SceneViewPanel::UpdateFPS(float deltaTime)
         m_CurrentFPS = 1.0f / deltaTime;
     }
 
-    char buf[32];
-    // Display "60.0" when FPS is close to 60 (between 59.5 and 60.5).
-    // No field-width padding — the fixed-size, centered container handles
-    // layout stability without needing leading-space padding in the string.
-    if (m_CurrentFPS >= 59.5f && m_CurrentFPS <= 60.5f)
-    {
-        std::snprintf(buf, sizeof(buf), "FPS: %.1f", 60.0f);
-    }
-    else
-    {
-        std::snprintf(buf, sizeof(buf), "FPS: %.1f", m_CurrentFPS);
-    }
-    m_FpsLabel->SetText(buf);
+    // A rate between 59.5 and 60.5 reads "60.0". The fixed-size, centered container keeps the layout stable,
+    // so the text has no padding.
+    constexpr float kSixtyHzLow = 59.5f;
+    constexpr float kSixtyHzHigh = 60.5f;
+    constexpr float kSixtyHz = 60.0f;
+    const bool nearSixty = m_CurrentFPS >= kSixtyHzLow && m_CurrentFPS <= kSixtyHzHigh;
+    m_FpsLabel->SetText("FPS: " + FormatFixedPlaces(nearSixty ? kSixtyHz : m_CurrentFPS, 1));
 }
 
 void SceneViewPanel::SetAssetPreview(const std::filesystem::path& path, bool enabled)
@@ -2591,925 +2500,6 @@ void SceneViewPanel::ApplyAssetPreviewBackground(const std::string& relOrEngine)
     UI::Layout::SetBackgroundPath(*m_AssetPreviewImage, relOrEngine);
 }
 
-bool SceneViewPanel::AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const
-{
-    return typeId == UI::Interaction::GetPayloadTypeId<Editor::AssetPathsDragPayload>() ||
-           typeId == UI::Interaction::GetPayloadTypeId<Editor::BookmarkDragPayload>() ||
-           typeId == UI::Interaction::GetPayloadTypeId<Editor::OnlineAssetDragPayload>();
-}
-
-bool SceneViewPanel::HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out) const
-{
-    UIElement* viewport = GetActiveViewportElement();
-    if (!viewport || !viewport->ContainsPoint(x, y))
-        return false;
-    out.TargetId = 0;
-    out.Location = UI::Interaction::DropLocation::OnEmptySpace;
-    out.IndentDepth = 0;
-    return true;
-}
-
-UI::Interaction::DropFeedback SceneViewPanel::CanDrop(const UI::Interaction::DropRequest& request) const
-{
-    if (!m_Context || !m_Context->Assets)
-        return {false, "No editor context"};
-    ECS::World* world = BoundViewportWorld();
-    if (!world)
-        return {false, "No world"};
-    if (!m_Controller || !GetActiveViewportElement())
-        return {false, "Scene view not ready"};
-
-    // Bookmark drag: resolve to asset path and check if it's a model.
-    if (const auto* bpl = request.payload.TryGet<Editor::BookmarkDragPayload>())
-    {
-        if (bpl->bookmark.Type != BookmarkType::Asset || bpl->bookmark.Reference.empty())
-            return {false, "Not an asset bookmark"};
-        // Online asset bookmark — accept like OnlineAssetDragPayload.
-        if (bpl->bookmark.Reference.rfind("polyhaven:", 0) == 0)
-        {
-            if (!ResolveRenderServices())
-                return {false, "No render services"};
-            return {true, {}};
-        }
-        GUID guid(bpl->bookmark.Reference);
-        if (guid.IsNull())
-            return {false, "Invalid GUID"};
-        AssetMetadata metadata;
-        if (!EngineCore::GetInstance().GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, metadata))
-            return {false, "Asset not found"};
-        if (metadata.Path.empty())
-            return {false, "No asset path"};
-        std::filesystem::path absPath = metadata.Path;
-        if (!absPath.is_absolute() && !m_Context->AssetsRoot.empty())
-            absPath = m_Context->AssetsRoot / absPath;
-        const bool isModel = Editor::IsPlacedModelFile(absPath);
-        if (isModel && !ResolveRenderServices())
-            return {false, "No render services"};
-        return {true, {}, isModel};
-    }
-
-    // Online asset (Polyhaven): always accept models (create placeholder if not downloaded).
-    if (const auto* onlinePl = request.payload.TryGet<Editor::OnlineAssetDragPayload>())
-    {
-        if (onlinePl->slug.empty())
-            return {false, "No slug"};
-        if (!ResolveRenderServices())
-            return {false, "No render services"};
-        return {true, {}};
-    }
-
-    const auto* pl = request.payload.TryGet<Editor::AssetPathsDragPayload>();
-    if (!pl || pl->paths.empty())
-        return {false, "Empty payload"};
-    if (std::string refusal = Editor::DescribeRefusedDrop(pl->paths); !refusal.empty())
-        return {false, std::move(refusal)};
-    bool needsModelPipeline = false;
-    for (const auto& p : pl->paths)
-    {
-        if (p.empty())
-            continue;
-        if (Editor::IsPlacedModelFile(p))
-        {
-            needsModelPipeline = true;
-            break;
-        }
-    }
-    if (needsModelPipeline && !ResolveRenderServices())
-        return {false, "No render services"};
-    // Textures show the ghost thumbnail + target-mesh highlight; models show
-    // an in-world 3D preview so the ghost would be redundant.
-    const bool suppressGhost = needsModelPipeline;
-    return {true, {}, suppressGhost};
-}
-
-void SceneViewPanel::PerformDrop(const UI::Interaction::DropRequest& request)
-{
-    UIElement* viewport = GetActiveViewportElement();
-    SceneViewport* pane = BoundViewportFor(m_Controller);
-    if (!m_Context || !m_Context->Assets || !m_Controller || !viewport || !pane)
-        return;
-    const SceneViewportBinding& binding = pane->GetBinding();
-
-    // Online asset (Polyhaven): create placeholder or load if already downloaded.
-    if (const auto* onlinePayload = request.payload.TryGet<Editor::OnlineAssetDragPayload>())
-    {
-        ECS::World* world = pane->GetWorld();
-        Engine::Renderer::RenderServices* rs = ResolveRenderServices();
-        if (!world || !rs || onlinePayload->slug.empty())
-            return;
-
-        ClearDropPreviewModel();
-
-        if (onlinePayload->type == "hdris")
-        {
-            std::vector<UI::Interaction::ItemId> selectionBeforeIds;
-            UI::Interaction::ItemId selectionBeforeAnchor = 0;
-            if (m_CaptureHierarchySelectionForDrop)
-            {
-                const auto captured = m_CaptureHierarchySelectionForDrop();
-                selectionBeforeIds = std::move(captured.first);
-                selectionBeforeAnchor = captured.second;
-            }
-
-            const ECS::EntityHandle skyEntity =
-                Editor::CreateSkyboxEntityFromPolyhavenHdri(*world, *m_Context, onlinePayload->slug,
-                                                            onlinePayload->name, binding.Notifications);
-            if (skyEntity.IsValid() && m_OnSceneAssetDropComplete)
-            {
-                std::vector<ECS::EntityHandle> roots{skyEntity};
-                CompleteSceneAssetDrop(*world, roots, selectionBeforeIds, selectionBeforeAnchor);
-            }
-            return;
-        }
-
-        UIManager* ui = GetOwnerManager();
-        if (!ui) return;
-        UI::Interaction::DragDropManager* ddm = ui->GetDragDropManager();
-        if (!ddm) return;
-
-        const float mx = ddm->GetLastHoverMouseX();
-        const float my = ddm->GetLastHoverMouseY();
-        const float localX = mx - viewport->GetLayoutX();
-        const float localY = my - viewport->GetLayoutY();
-        const float viewW = viewport->GetLayoutWidth();
-        const float viewH = viewport->GetLayoutHeight();
-
-        const Editor::SceneViewDropPoint dropPoint = Editor::ResolveSceneViewDropPoint(
-            m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-            GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard));
-        Mathematics::Vector3 worldPos = dropPoint.Position;
-
-        std::vector<UI::Interaction::ItemId> selectionBeforeIds;
-        UI::Interaction::ItemId selectionBeforeAnchor = 0;
-        if (m_CaptureHierarchySelectionForDrop)
-        {
-            const auto captured = m_CaptureHierarchySelectionForDrop();
-            selectionBeforeIds = std::move(captured.first);
-            selectionBeforeAnchor = captured.second;
-        }
-
-        // Build entries list.
-        std::vector<Editor::OnlineAssetEntry> items;
-        if (!onlinePayload->entries.empty())
-            items = onlinePayload->entries;
-        else
-            items.push_back({onlinePayload->slug, onlinePayload->name});
-
-        auto& am = *m_Context->Assets;
-        // New entities only. The drop's undo command deletes these roots and their subtrees,
-        // so an existing mesh that received textures must never be listed here.
-        std::vector<ECS::EntityHandle> droppedRoots;
-        bool texturedExistingMesh = false;
-
-        // Texture drop: check if dropping on mesh and assign to material slot.
-        const bool isTextureDrop = (onlinePayload->type == "textures");
-        const auto _previewIgnore = GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard);
-        const Editor::SceneViewDropMesh dropMesh = isTextureDrop
-            ? Editor::PickSceneViewDropMesh(m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-                                            _previewIgnore)
-            : Editor::SceneViewDropMesh{};
-        if (isTextureDrop ? dropMesh.Pending : dropPoint.OnPendingMesh)
-        {
-            Editor::ShowSceneViewNotice(Editor::kDropOnPendingMeshNotice);
-            return;
-        }
-        const ECS::EntityHandle hitEntity = dropMesh.Entity;
-        const bool onMesh = hitEntity.IsValid();
-
-        for (const auto& item : items)
-        {
-            if (item.slug.empty())
-            {
-                Logger::Log::Warning("SceneViewPanel::PerformDrop: skipping entry with empty slug");
-                continue;
-            }
-
-            // Check project assets first, then temp cache for completed early downloads.
-            std::filesystem::path mainFilePath = PolyhavenService::FindDownloadedFile(item.slug, m_Context->AssetsRoot);
-            if (mainFilePath.empty())
-            {
-                std::filesystem::path cachedFile = PolyhavenService::FindCachedDownloadFile(item.slug);
-                if (!cachedFile.empty())
-                {
-                    std::filesystem::path projectDir = m_Context->AssetsRoot / "Polyhaven" / item.slug;
-                    mainFilePath = PolyhavenService::MoveDownloadToProject(cachedFile, cachedFile.parent_path(), projectDir);
-                    if (mainFilePath.empty())
-                        Logger::Log::Warning("SceneViewPanel: MoveDownloadToProject failed for '{}'", item.slug);
-                }
-            }
-            if (!mainFilePath.empty())
-            {
-                GUID assetGuid = am.ResolveAssetGuid(mainFilePath);
-                if (!assetGuid.IsNull())
-                {
-                    using Clock = std::chrono::high_resolution_clock;
-                    auto msElapsed = [](Clock::time_point t) {
-                        return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
-                    };
-                    const auto tDrop = Clock::now();
-
-                    const auto tLoad = Clock::now();
-                    SharedPtr<Asset> asset = am.GetAsset(assetGuid);
-                    if (!asset)
-                    {
-                        // Not loaded yet: the model appears, and the drop is recorded, once it
-                        // lands; the drop never waits for the import.
-                        ECS::World* worldPtr = world;
-                        Editor::RunWhenAssetLoaded(am, assetGuid, AssetLoadPriority::High, this, worldPtr,
-                            [this, rs, worldPtr, assetGuid, mainFilePath, name = item.name, worldPos,
-                             selectionBeforeIds, selectionBeforeAnchor]()
-                            {
-                                SpawnDeferredModelDrop(worldPtr, rs, assetGuid, mainFilePath, name, worldPos,
-                                                       selectionBeforeIds, selectionBeforeAnchor);
-                            },
-                            mainFilePath.filename().string());
-                        continue;
-                    }
-                    const double loadMs = msElapsed(tLoad);
-
-                    auto* modelAsset = dynamic_cast<ModelAsset*>(asset.get());
-                    if (modelAsset && modelAsset->IsLoaded())
-                    {
-                        // Only create the model entity if all textures are loaded.
-                        bool texturesReady = true;
-                        for (const auto& img : modelAsset->GetEmbeddedImages())
-                        {
-                            if (!img.HasContent())
-                            {
-                                texturesReady = false;
-                                break;
-                            }
-                        }
-                        if (texturesReady)
-                        {
-                            const auto tCreate = Clock::now();
-                            auto result = Engine::Renderer::ModelEntityFactory::CreateFromModel(
-                                *rs, *world, *modelAsset, assetGuid, item.name, Editor::GetFbxModelEntityFactoryOptions(mainFilePath));
-                            const double createMs = msElapsed(tCreate);
-
-                            if (result.IsValid())
-                            {
-                                const auto tExport = Clock::now();
-                                Editor::ExportModelMaterials(mainFilePath, assetGuid, result.submeshEntities, *world, am);
-                                const double exportMs = msElapsed(tExport);
-
-                                Logger::Log::Info(
-                                    "[ModelLoad] SceneDrop(Polyhaven) '{}': TOTAL {:.1f}ms | assetLoad {:.1f}ms | create {:.1f}ms | exportMats {:.1f}ms",
-                                    item.slug, msElapsed(tDrop), loadMs, createMs, exportMs);
-                                ApplyRootWorldPosition(*world, result.rootEntity, worldPos);
-                                Editor::AppendUnorderedRootsToHierarchyEnd(
-                                    *world, std::span(&result.rootEntity, 1));
-                                droppedRoots.push_back(result.rootEntity);
-                                continue;
-                            }
-                            Logger::Log::Warning("SceneViewPanel: CreateFromModel failed for '{}'", item.slug);
-                        }
-                        else
-                        {
-                            Logger::Log::Info("SceneViewPanel: textures not ready for '{}', creating placeholder", item.slug);
-                        }
-                    }
-                    else
-                    {
-                        Logger::Log::Warning("SceneViewPanel: model load failed for '{}' (asset={}, cast={}, loaded={})",
-                            item.slug, asset ? "yes" : "null",
-                            modelAsset ? "yes" : "fail",
-                            modelAsset ? (modelAsset->IsLoaded() ? "yes" : "no") : "n/a");
-                    }
-                }
-                else
-                {
-                    Logger::Log::Warning("SceneViewPanel: ResolveAssetGuid returned null for '{}' (path={})",
-                        item.slug, mainFilePath.string());
-                }
-                // Model loading failed — fall through to placeholder creation.
-            }
-
-            // Texture drop on mesh: assign to material slot if already downloaded,
-            // or start download and assign on completion if not yet downloaded.
-            if (isTextureDrop && onMesh && hitEntity.IsValid())
-            {
-                if (!mainFilePath.empty())
-                {
-                    // Already downloaded — assign all PBR texture maps from the directory.
-                    std::filesystem::path texDir = mainFilePath.parent_path();
-                    int assignedCount = 0;
-
-                    struct MapSlotMapping { const char* suffix; const char* slot; };
-                    static const MapSlotMapping kMappings[] = {
-                        {"_diffuse_", "albedoMap"},
-                        {"_nor_gl_", "normalMap"},
-                        {"_rough_", "roughnessMap"},      // Separate roughness (shader combines)
-                        {"_metallic_", "metallicMap"},      // Separate metallic (shader combines)
-                        {"_ao_", "aoMap"},
-                        {"_arm_", "aoMap"}, // AO/Roughness/Metallic combined - use as AO
-                    };
-
-                    std::error_code ec;
-                    for (const auto& entry : std::filesystem::directory_iterator(texDir, ec))
-                    {
-                        if (!entry.is_regular_file(ec)) continue;
-                        std::string fname = entry.path().filename().string();
-                        for (const auto& mapping : kMappings)
-                        {
-                            if (fname.find(mapping.suffix) != std::string::npos)
-                            {
-                                GUID texGuid = am.ResolveAssetGuid(entry.path());
-                                if (!texGuid.IsNull())
-                                {
-                                    auto cmd = std::make_unique<Editor::TextureDropOnMeshCommand>(
-                                        "Assign PBR Texture", world, hitEntity, texGuid, mapping.slot,
-                                        std::string(),
-                                        binding.OnDirty,
-                                        binding.Notifications);
-                                    if (auto* undo = binding.Undo)
-                                        undo->Execute(std::move(cmd));
-                                    else
-                                        cmd->Do();
-                                    assignedCount++;
-                                }
-                                break;
-                            }
-                        }
-                    }
-
-                    if (assignedCount > 0)
-                    {
-                        Logger::Log::Info("SceneViewPanel: assigned {} PBR texture maps for '{}' to mesh entity {}",
-                            assignedCount, item.slug, static_cast<uint32_t>(hitEntity.index));
-
-                        if (binding.OnDirty)
-                            binding.OnDirty();
-
-                        texturedExistingMesh = true;
-                        continue;
-                    }
-                }
-                else
-                {
-                    // Not downloaded yet — start download and assign on completion.
-                    Logger::Log::Info("SceneViewPanel: Polyhaven texture '{}' not downloaded, starting download for mesh assignment",
-                        item.slug);
-
-                    if (m_Context->DownloadManager)
-                    {
-                        // Download all PBR texture maps (normal, roughness, metallic, AO, etc.)
-                        std::filesystem::path destDir = m_Context->AssetsRoot / "Polyhaven" / item.slug;
-                        m_Context->DownloadManager->DownloadAllTextureMaps(
-                            item.slug, destDir, *world, hitEntity, binding.Undo, binding.Notifications);
-                    }
-
-                    // The texture is assigned to the existing mesh when the download completes.
-                    texturedExistingMesh = true;
-                    continue;
-                }
-            }
-
-            // Not downloaded or model load failed — create a placeholder billboard entity.
-            auto camPose = m_Controller->GetCameraPose();
-            Mathematics::Vector3 camPos{camPose.Pos[0], camPose.Pos[1], camPose.Pos[2]};
-            std::filesystem::path thumbPath = PolyhavenService::GetThumbnailPath(item.slug);
-            auto placeholderResult = PolyhavenPlaceholderFactory::Create(
-                *world, *rs, m_Context->Assets, item.slug, onlinePayload->type,
-                worldPos, camPos, thumbPath);
-
-            if (placeholderResult.entity.IsValid())
-            {
-                Logger::Log::Info("SceneViewPanel: created placeholder for '{}' at ({:.1f}, {:.1f}, {:.1f})",
-                    item.slug, worldPos.x, worldPos.y, worldPos.z);
-                droppedRoots.push_back(placeholderResult.entity);
-
-                if (m_Context->DownloadManager)
-                {
-                    // If an early download is already running, attach the placeholder to it.
-                    // Otherwise start a fresh download to project assets.
-                    if (m_Context->DownloadManager->IsDownloadingOrCompleted(item.slug))
-                        m_Context->DownloadManager->AssignPlaceholder(item.slug, placeholderResult.entity, world);
-                    else
-                        m_Context->DownloadManager->StartDownloadForPlaceholder(
-                            item.slug, onlinePayload->type, m_Context->AssetsRoot,
-                            placeholderResult.entity, world);
-
-                    // Hide the placeholder billboard; the download manager's pill overlay
-                    // shows this download until the model lands, under the name recorded here.
-                    if (world->HasComponent<Components::MeshRenderer>(placeholderResult.entity))
-                        ECS::Entity(world, placeholderResult.entity).SetEnabled<Components::MeshRenderer>(false);
-                    if (DownloadPillOverlay* pills = GetDownloadPillOverlay())
-                        pills->SetDisplayName(item.slug, item.name.empty() ? item.slug : item.name);
-                }
-            }
-            else
-            {
-                Logger::Log::Warning("SceneViewPanel: placeholder creation failed for '{}'", item.slug);
-            }
-        }
-
-        SceneViewportEdits(*world, binding).MarkStructureChanged();
-
-        // Invalidate download cache so the asset browser shows blue text for newly downloaded items.
-        if (m_Context->DownloadManager)
-            if (auto cb = m_Context->DownloadManager->GetOnDownloadFinished())
-                cb();
-
-        if (droppedRoots.empty() && !texturedExistingMesh)
-            Logger::Log::Warning("SceneViewPanel: PerformDrop produced no entities for '{}' ({} items)",
-                onlinePayload->slug, items.size());
-
-        if (!droppedRoots.empty() && m_OnSceneAssetDropComplete)
-        {
-            CompleteSceneAssetDrop(*world, droppedRoots,
-                                       selectionBeforeIds, selectionBeforeAnchor);
-        }
-        return;
-    }
-
-    // Bookmark drag: resolve to asset path and treat as an asset drop.
-    // Online asset bookmarks (polyhaven:slug) are re-dispatched as OnlineAssetDragPayload.
-    Editor::AssetPathsDragPayload bookmarkAsPaths;
-    const auto* payload = request.payload.TryGet<Editor::AssetPathsDragPayload>();
-    if (!payload)
-    {
-        if (const auto* bpl = request.payload.TryGet<Editor::BookmarkDragPayload>())
-        {
-            if (bpl->bookmark.Type == BookmarkType::Asset && !bpl->bookmark.Reference.empty())
-            {
-                if (bpl->bookmark.Reference.rfind("polyhaven:", 0) == 0)
-                {
-                    const std::string slug = bpl->bookmark.Reference.substr(10);
-                    Editor::OnlineAssetDragPayload syntheticOnline;
-                    syntheticOnline.slug = slug;
-                    syntheticOnline.name = bpl->bookmark.Name;
-                    syntheticOnline.type = "models";
-                    syntheticOnline.entries.push_back({slug, bpl->bookmark.Name});
-
-                    UI::Interaction::DropRequest syntheticReq = request;
-                    syntheticReq.payload = UI::Interaction::DragPayload::Create(std::move(syntheticOnline));
-                    PerformDrop(syntheticReq);
-                    return;
-                }
-
-                GUID guid(bpl->bookmark.Reference);
-                if (!guid.IsNull())
-                {
-                    AssetMetadata metadata;
-                    if (EngineCore::GetInstance().GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, metadata) &&
-                        !metadata.Path.empty())
-                    {
-                        std::filesystem::path absPath = metadata.Path;
-                        if (!absPath.is_absolute() && !m_Context->AssetsRoot.empty())
-                            absPath = m_Context->AssetsRoot / absPath;
-                        bookmarkAsPaths.paths.push_back(std::move(absPath));
-                        payload = &bookmarkAsPaths;
-                    }
-                }
-            }
-        }
-    }
-    if (!payload)
-        return;
-
-    ECS::World* world = pane->GetWorld();
-    if (!world)
-        return;
-
-    ClearDropPreviewModel();
-
-    UIManager* ui = GetOwnerManager();
-    if (!ui)
-        return;
-    UI::Interaction::DragDropManager* ddm = ui->GetDragDropManager();
-    if (!ddm)
-        return;
-
-    const float mx = ddm->GetLastHoverMouseX();
-    const float my = ddm->GetLastHoverMouseY();
-    const float localX = mx - viewport->GetLayoutX();
-    const float localY = my - viewport->GetLayoutY();
-    const float viewW = viewport->GetLayoutWidth();
-    const float viewH = viewport->GetLayoutHeight();
-
-    const Editor::SceneViewDropPoint dropPoint = Editor::ResolveSceneViewDropPoint(
-        m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-        GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard));
-    Mathematics::Vector3 worldPos = dropPoint.Position;
-
-    auto& am = *m_Context->Assets;
-
-    // Single texture drop: assign to the mesh under the cursor (fast path) or
-    // spawn a textured plane "sprite" at the drop position with the texture's
-    // aspect ratio when the drop lands on empty space.
-    if (payload->paths.size() == 1 && !payload->paths[0].empty())
-    {
-        const std::filesystem::path& texPath = payload->paths[0];
-        if (Editor::IsHdriPath(texPath))
-        {
-            std::vector<UI::Interaction::ItemId> selectionBeforeIds;
-            UI::Interaction::ItemId selectionBeforeAnchor = 0;
-            if (m_CaptureHierarchySelectionForDrop)
-            {
-                const auto captured = m_CaptureHierarchySelectionForDrop();
-                selectionBeforeIds = std::move(captured.first);
-                selectionBeforeAnchor = captured.second;
-            }
-
-            ECS::EntityHandle skyEntity = Editor::CreateSkyboxEntityFromHdri(
-                *world, am, texPath, binding.Notifications,
-                binding.OnDirty);
-
-            if (skyEntity.IsValid() && m_OnSceneAssetDropComplete)
-            {
-                std::vector<ECS::EntityHandle> roots{skyEntity};
-                CompleteSceneAssetDrop(*world, roots, selectionBeforeIds, selectionBeforeAnchor);
-            }
-            return;
-        }
-
-        const AssetType assetType = GetAssetTypeFromExtension(texPath.extension().string());
-        if (assetType == AssetType::Material)
-        {
-            const Editor::SceneViewDropMesh dropMesh = Editor::PickSceneViewDropMesh(
-                m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-                GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard));
-            if (dropMesh.Pending)
-            {
-                Editor::ShowSceneViewNotice(Editor::kDropOnPendingMeshNotice);
-                return;
-            }
-            const ECS::EntityHandle hitEntity = dropMesh.Entity;
-            const bool onMesh = hitEntity.IsValid();
-            if (onMesh)
-            {
-                const GUID matGuid = am.ResolveAssetGuid(texPath);
-                if (!matGuid.IsNull())
-                {
-                    if (!am.GetAsset(matGuid))
-                        am.LoadAsset(matGuid, AssetLoadResultCallback{});
-
-                    auto cmd = std::make_unique<Editor::MaterialDropOnMeshCommand>(
-                        "Assign Material", world, hitEntity, matGuid,
-                        binding.OnDirty,
-                        binding.Notifications);
-                    if (auto* undo = binding.Undo)
-                        undo->Execute(std::move(cmd));
-                    else
-                        cmd->Do();
-                }
-            }
-            return;
-        }
-
-        if (assetType == AssetType::Texture)
-        {
-            const Editor::SceneViewDropMesh dropMesh = Editor::PickSceneViewDropMesh(
-                m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-                GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard));
-            if (dropMesh.Pending)
-            {
-                Editor::ShowSceneViewNotice(Editor::kDropOnPendingMeshNotice);
-                return;
-            }
-            const ECS::EntityHandle hitEntity = dropMesh.Entity;
-            const bool onMesh = hitEntity.IsValid();
-
-            if (onMesh)
-            {
-                const GUID texGuid = am.ResolveAssetGuid(texPath);
-                if (!texGuid.IsNull())
-                {
-                    auto cmd = std::make_unique<Editor::TextureDropOnMeshCommand>(
-                        "Assign Texture", world, hitEntity, texGuid, "albedoMap", std::string(),
-                        binding.OnDirty,
-                        binding.Notifications);
-                    if (auto* undo = binding.Undo)
-                        undo->Execute(std::move(cmd));
-                    else
-                        cmd->Do();
-                    return;
-                }
-            }
-            else if (Engine::Renderer::RenderServices* rs = ResolveRenderServices())
-            {
-                const bool is2D = m_Controller && m_Controller->Is2DMode();
-                const GUID texGuid = am.ResolveAssetGuid(texPath);
-                if (!texGuid.IsNull() && !am.IsAssetLoaded(texGuid))
-                {
-                    // The sprite is sized from the texture: a texture not loaded yet becomes its
-                    // sprite, and the drop is recorded, once the load lands; never waited for here.
-                    std::vector<UI::Interaction::ItemId> selectionBeforeIds;
-                    UI::Interaction::ItemId selectionBeforeAnchor = 0;
-                    if (m_CaptureHierarchySelectionForDrop)
-                    {
-                        const auto captured = m_CaptureHierarchySelectionForDrop();
-                        selectionBeforeIds = std::move(captured.first);
-                        selectionBeforeAnchor = captured.second;
-                    }
-                    ECS::World* worldPtr = world;
-                    Editor::RunWhenAssetLoaded(am, texGuid, AssetLoadPriority::High, this, worldPtr,
-                        [this, rs, worldPtr, texPath, worldPos, is2D, selectionBeforeIds, selectionBeforeAnchor]()
-                        {
-                            const ECS::EntityHandle sprite = Editor::CreateSpriteEntityFromTexture(
-                                *worldPtr, *rs, EngineCore::GetInstance().GetAssetManager(), texPath, worldPos, is2D);
-                            if (sprite.IsValid())
-                                CompleteDeferredDrop(*worldPtr, sprite, selectionBeforeIds, selectionBeforeAnchor);
-                        },
-                        texPath.filename().string());
-                    return;
-                }
-                ECS::EntityHandle sprite = Editor::CreateSpriteEntityFromTexture(
-                    *world, *rs, am, texPath, worldPos, is2D);
-                if (sprite.IsValid())
-                {
-                    std::vector<UI::Interaction::ItemId> selectionBeforeIds;
-                    UI::Interaction::ItemId selectionBeforeAnchor = 0;
-                    if (m_CaptureHierarchySelectionForDrop)
-                    {
-                        const auto captured = m_CaptureHierarchySelectionForDrop();
-                        selectionBeforeIds = std::move(captured.first);
-                        selectionBeforeAnchor = captured.second;
-                    }
-
-                    SceneViewportEdits(*world, binding).MarkStructureChanged();
-
-                    if (m_OnSceneAssetDropComplete && viewport)
-                    {
-                        std::vector<ECS::EntityHandle> roots{sprite};
-                        CompleteSceneAssetDrop(*world, roots,
-                                                   selectionBeforeIds, selectionBeforeAnchor);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    // Models, prefabs and lens flares are placed at the drop point: not on a stand-in for a mesh.
-    if (dropPoint.OnPendingMesh)
-    {
-        Editor::ShowSceneViewNotice(Editor::kDropOnPendingMeshNotice);
-        return;
-    }
-
-    std::vector<UI::Interaction::ItemId> selectionBeforeIds;
-    UI::Interaction::ItemId selectionBeforeAnchor = 0;
-    if (m_CaptureHierarchySelectionForDrop)
-    {
-        const auto captured = m_CaptureHierarchySelectionForDrop();
-        selectionBeforeIds = std::move(captured.first);
-        selectionBeforeAnchor = captured.second;
-    }
-
-    std::vector<ECS::EntityHandle> droppedRoots;
-    droppedRoots.reserve(payload->paths.size());
-
-    for (const auto& absPath : payload->paths)
-    {
-        if (absPath.empty())
-            continue;
-
-        const std::string ext = absPath.extension().string();
-        const AssetType assetType = GetAssetTypeFromExtension(ext);
-        if (assetType == AssetType::LensFlareDefinition)
-        {
-            const GUID flareGuid = am.ResolveAssetGuid(absPath);
-            if (flareGuid.IsNull())
-                continue;
-
-            ECS::EntityHandle flareEntity = world->CreateEntity();
-            if (!flareEntity.IsValid())
-                continue;
-
-            Components::Name name{};
-            const std::string stem = absPath.stem().string();
-            std::strncpy(name.value, stem.c_str(), sizeof(name.value) - 1);
-            world->AddComponentImmediate(flareEntity, name);
-
-            Components::Transform transform{};
-            transform.Position = Mathematics::WorldPosition::FromVector3(worldPos);
-            world->AddComponentImmediate(flareEntity, transform);
-
-            Components::LensFlareSource source{};
-            source.Flare.Set(flareGuid);
-            world->AddComponentImmediate(flareEntity, source);
-            Editor::AppendUnorderedRootsToHierarchyEnd(*world, std::span(&flareEntity, 1));
-            droppedRoots.push_back(flareEntity);
-            continue;
-        }
-
-        const bool isModel = Editor::IsPlacedModelFile(absPath);
-
-        if (isModel)
-        {
-            Engine::Renderer::RenderServices* rs = ResolveRenderServices();
-            if (!rs)
-                continue;
-
-            const GUID assetGuid = am.ResolveAssetGuid(absPath);
-            if (assetGuid.IsNull())
-                continue;
-
-            // A loaded model joins this drop. One not loaded yet is spawned, and
-            // recorded as its own drop (selection, one undo step), when its load
-            // lands, so the drop never blocks the editor on a first import. The
-            // panel is the post target: the continuation is dropped with it.
-            if (am.IsAssetLoaded(assetGuid))
-            {
-                const ECS::EntityHandle root =
-                    SpawnDroppedModel(*world, *rs, assetGuid, absPath, absPath.stem().string(), worldPos);
-                if (root.IsValid())
-                    droppedRoots.push_back(root);
-                continue;
-            }
-            ECS::World* worldPtr = world;
-            Editor::RunWhenAssetLoaded(am, assetGuid, AssetLoadPriority::High, this, worldPtr,
-                [this, rs, worldPtr, assetGuid, absPath, worldPos, selectionBeforeIds, selectionBeforeAnchor]()
-                {
-                    SpawnDeferredModelDrop(worldPtr, rs, assetGuid, absPath, absPath.stem().string(), worldPos,
-                                           selectionBeforeIds, selectionBeforeAnchor);
-                },
-                absPath.filename().string());
-            continue;
-        }
-
-        if (assetType == AssetType::Prefab)
-        {
-            Components::Transform at{};
-            at.SetIdentity();
-            at.Translate(worldPos.x, worldPos.y, worldPos.z);
-            const ECS::EntityHandle root = Editor::PrefabService(am).Place(*world, absPath, at, {});
-            if (root.IsValid())
-                droppedRoots.push_back(root);
-            continue;
-        }
-
-        Editor::ShowSceneViewNotice(Editor::DescribeUnplaceableFile(absPath));
-    }
-
-    SceneViewportEdits(*world, binding).MarkStructureChanged();
-
-    // Run immediately (not PostAction). Deferring pushed the drop's undo step after later edits
-    // (e.g. hierarchy selection), so Undo would remove the drop before the selection change.
-    if (!droppedRoots.empty() && m_OnSceneAssetDropComplete && viewport)
-    {
-        ECS::World* worldPtr = world;
-        std::vector<ECS::EntityHandle> rootsCopy = std::move(droppedRoots);
-        std::vector<UI::Interaction::ItemId> beforeIds = std::move(selectionBeforeIds);
-        const UI::Interaction::ItemId beforeAnchor = selectionBeforeAnchor;
-        CompleteSceneAssetDrop(*worldPtr, rootsCopy, beforeIds, beforeAnchor);
-    }
-}
-
-void SceneViewPanel::SpawnDeferredModelDrop(ECS::World* world, Engine::Renderer::RenderServices* renderServices,
-                                            const GUID& modelGuid, const std::filesystem::path& modelPath,
-                                            const std::string& name, const Mathematics::Vector3& worldPos,
-                                            const std::vector<UI::Interaction::ItemId>& selectionBefore,
-                                            UI::Interaction::ItemId anchorBefore)
-{
-    if (!world || !renderServices)
-        return;
-    const ECS::EntityHandle root = SpawnDroppedModel(*world, *renderServices, modelGuid, modelPath, name, worldPos);
-    if (root.IsValid())
-        CompleteDeferredDrop(*world, root, selectionBefore, anchorBefore);
-}
-
-ECS::EntityHandle SceneViewPanel::SpawnDroppedModel(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                                    const GUID& modelGuid, const std::filesystem::path& modelPath,
-                                                    const std::string& name, const Mathematics::Vector3& worldPos)
-{
-    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
-    SharedPtr<Asset> asset = assets.GetAsset(modelGuid);
-    auto* modelAsset = dynamic_cast<ModelAsset*>(asset.get());
-    if (!modelAsset || !modelAsset->IsLoaded())
-    {
-        Logger::Log::Warning("SceneViewPanel: dropped model '{}' did not load; nothing was added",
-                             modelPath.string());
-        return {};
-    }
-    auto result = Engine::Renderer::ModelEntityFactory::CreateFromModel(
-        renderServices, world, *modelAsset, modelGuid, name, Editor::GetFbxModelEntityFactoryOptions(modelPath));
-    if (!result.IsValid())
-        return {};
-    Editor::ExportModelMaterials(modelPath, modelGuid, result.submeshEntities, world, assets);
-    ApplyRootWorldPosition(world, result.rootEntity, worldPos);
-    Editor::AppendUnorderedRootsToHierarchyEnd(world, std::span(&result.rootEntity, 1));
-    return result.rootEntity;
-}
-
-void SceneViewPanel::CompleteDeferredDrop(ECS::World& world, ECS::EntityHandle root,
-                                          const std::vector<UI::Interaction::ItemId>& selectionBefore,
-                                          UI::Interaction::ItemId anchorBefore)
-{
-    if (SceneViewport* pane = BoundViewportFor(m_Controller))
-        SceneViewportEdits(world, pane->GetBinding()).MarkStructureChanged();
-    if (m_OnSceneAssetDropComplete)
-    {
-        const std::vector<ECS::EntityHandle> roots{root};
-        CompleteSceneAssetDrop(world, roots, selectionBefore, anchorBefore);
-    }
-}
-
-bool SceneViewPanel::PollDragPreviewDownload()
-{
-    // Nothing to do if no billboard preview is active.
-    if (!m_DropPreviewBillboard.IsValid() || m_DropPreviewOnlineSlug.empty())
-        return false;
-    if (!m_Context || !m_Context->Assets)
-        return false;
-
-    // Check project assets first, then temp cache.
-    bool movedFromCache = false;
-    std::filesystem::path mainFile = PolyhavenService::FindDownloadedFile(m_DropPreviewOnlineSlug, m_Context->AssetsRoot);
-    if (mainFile.empty())
-    {
-        std::filesystem::path cachedFile = PolyhavenService::FindCachedDownloadFile(m_DropPreviewOnlineSlug);
-        if (!cachedFile.empty())
-        {
-            std::filesystem::path projectDir = m_Context->AssetsRoot / "Polyhaven" / m_DropPreviewOnlineSlug;
-            mainFile = PolyhavenService::MoveDownloadToProject(cachedFile, cachedFile.parent_path(), projectDir);
-            movedFromCache = !mainFile.empty();
-        }
-    }
-    if (mainFile.empty())
-        return false;
-
-    Engine::Renderer::RenderServices* rs = ResolveRenderServices();
-    ECS::World* world = BoundViewportWorld();
-    if (!rs || !world)
-        return movedFromCache;
-
-    auto& am = *m_Context->Assets;
-    GUID assetGuid = am.ResolveAssetGuid(mainFile);
-    if (assetGuid.IsNull())
-        return movedFromCache;
-
-    // Read position and slug from current billboard before attempting model load.
-    Mathematics::Vector3 worldPos{};
-    if (auto* xf = world->GetComponent<Components::Transform>(m_DropPreviewBillboard))
-    {
-        worldPos = xf->GetPosition() - Mathematics::WorldPosition{};
-    }
-    const std::string savedSlug = m_DropPreviewOnlineSlug;
-
-    // Load the model BEFORE destroying the billboard, so we don't leave a
-    // gap if the model fails to load. A model not loaded yet is requested
-    // and picked up by a later poll; the poll never waits for the import.
-    SharedPtr<Asset> asset = am.GetAsset(assetGuid);
-    if (!asset)
-    {
-        (void)am.LoadAssetAsync(assetGuid, AssetLoadPriority::High);
-        return movedFromCache;
-    }
-    auto* modelAsset = dynamic_cast<ModelAsset*>(asset.get());
-    if (!modelAsset || !modelAsset->IsLoaded())
-        return movedFromCache;
-
-    // Don't show 3D preview until all textures are loaded — keep billboard.
-    // Unload the asset so the next poll reloads from disk (textures may have
-    // just been written by the download thread).
-    for (const auto& img : modelAsset->GetEmbeddedImages())
-    {
-        if (!img.HasContent())
-        {
-            am.UnloadAssetAsync(assetGuid).wait();
-            return movedFromCache;
-        }
-    }
-
-    const std::string name = std::string("(Preview) ") + savedSlug;
-    auto created = Engine::Renderer::ModelEntityFactory::CreateFromModel(
-        *rs, *world, *modelAsset, assetGuid, name, Editor::GetFbxModelEntityFactoryOptions(mainFile));
-    if (!created.IsValid())
-        return movedFromCache;
-
-    // Model created successfully — now destroy the old billboard.
-    ClearDropPreviewModel();
-
-    m_DropPreviewModel = std::move(created);
-    m_DropPreviewAssetGuid = assetGuid;
-    ApplyRootWorldPosition(*world, m_DropPreviewModel->rootEntity, worldPos);
-    return movedFromCache;
-}
-
-void SceneViewPanel::ClearDropPreviewModel()
-{
-    ECS::World* world = BoundViewportWorld();
-    if (m_DropPreviewModel.has_value() && world)
-        DestroyModelHierarchy(*world, *m_DropPreviewModel);
-    m_DropPreviewModel.reset();
-    m_DropPreviewAssetGuid = {};
-
-    if (m_DropPreviewBillboard.IsValid() && world)
-        world->DestroyEntityImmediate(m_DropPreviewBillboard);
-    m_DropPreviewBillboard = {};
-    m_DropPreviewOnlineSlug.clear();
-    // The drag pill lives exactly as long as the online-asset preview anchor.
-    if (DownloadPillOverlay* pills = GetDownloadPillOverlay())
-        pills->HideDragPill();
-
-    if (m_DropTargetHighlight.IsValid() && m_Controller)
-        m_Controller->SetHoverEntity({});
-    m_DropTargetHighlight = {};
-}
-
 void SceneViewPanel::PublishOverlayLayer(UIElement& viewport)
 {
     // The overlays project with the camera of the pane this viewport is, read when they ask:
@@ -3521,9 +2511,13 @@ void SceneViewPanel::PublishOverlayLayer(UIElement& viewport)
             return element ? GetSceneControllerForViewport(*element) : nullptr;
         });
     m_PublishedOverlayViewport = MakeWeakRef(&viewport);
-    // The download pills stack under the overlay layer's column.
+    // The pills follow the drag across the panes, so their host is the element that holds every pane: a pane clips
+    // its children to its own box. The post-drop pills stack under the overlay layer's column.
+    UIElement* paneHolder = FindById("SceneViewViewportHost"_sid);
+    UIElement* pillHost = paneHolder ? paneHolder : &viewport;
+    m_DropServices.PillHost = MakeWeakRef(pillHost);
     if (DownloadPillOverlay* pills = GetDownloadPillOverlay())
-        pills->SetHost(&viewport, layer);
+        pills->SetHost(pillHost, layer);
 }
 
 DownloadPillOverlay* SceneViewPanel::GetDownloadPillOverlay() const
@@ -3531,404 +2525,6 @@ DownloadPillOverlay* SceneViewPanel::GetDownloadPillOverlay() const
     if (!m_Context || !m_Context->DownloadManager)
         return nullptr;
     return &m_Context->DownloadManager->PillOverlay();
-}
-
-void SceneViewPanel::SetDropPreview(const UI::Interaction::DropPreviewState& state)
-{
-    if (!state.Visible || !state.Allowed)
-    {
-        // Also retires the drag pill. A dropped download is shown by the download
-        // manager's pill overlay until the model replaces the placeholder.
-        ClearDropPreviewModel();
-        return;
-    }
-    UIElement* viewport = GetActiveViewportElement();
-    if (!m_Controller || !viewport || !m_Context || !m_Context->Assets)
-    {
-        ClearDropPreviewModel();
-        return;
-    }
-
-    UIManager* ui = GetOwnerManager();
-    if (!ui)
-    {
-        ClearDropPreviewModel();
-        return;
-    }
-    UI::Interaction::DragDropManager* ddm = ui->GetDragDropManager();
-    if (!ddm || !ddm->IsDragging())
-    {
-        ClearDropPreviewModel();
-        return;
-    }
-
-    const auto& payload = ddm->GetPayload();
-
-    // Online asset (Polyhaven): show 3D model if downloaded, billboard if not.
-    if (const auto* onlinePl = payload.TryGet<Editor::OnlineAssetDragPayload>())
-    {
-        if (onlinePl->slug.empty())
-        {
-            ClearDropPreviewModel();
-            return;
-        }
-
-        if (onlinePl->type == "hdris")
-        {
-            ClearDropPreviewModel();
-            if (m_Context->DownloadManager)
-            {
-                m_Context->DownloadManager->StartHDRIDownload(onlinePl->slug, "1k", m_Context->AssetsRoot);
-                const std::string preferred = PolyhavenService::GetPreferredHDRIResolution();
-                if (preferred != "1k")
-                    m_Context->DownloadManager->StartHDRIDownload(onlinePl->slug, preferred, m_Context->AssetsRoot);
-            }
-            ddm->SetDisplayLabel((onlinePl->name.empty() ? onlinePl->slug : onlinePl->name) + " (HDRI skybox)");
-            return;
-        }
-
-        Engine::Renderer::RenderServices* rs = ResolveRenderServices();
-        ECS::World* world = BoundViewportWorld();
-        if (!rs || !world)
-        {
-            ClearDropPreviewModel();
-            return;
-        }
-
-        const float mx = ddm->GetLastHoverMouseX();
-        const float my = ddm->GetLastHoverMouseY();
-        const float localX = mx - viewport->GetLayoutX();
-        const float localY = my - viewport->GetLayoutY();
-        const float viewW = viewport->GetLayoutWidth();
-        const float viewH = viewport->GetLayoutHeight();
-
-        const Editor::SceneViewDropPoint dropPoint = Editor::ResolveSceneViewDropPoint(
-            m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-            GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard));
-        Mathematics::Vector3 worldPos = dropPoint.Position;
-
-        // Polyhaven texture: highlight the mesh under cursor as drop target.
-        // Polyhaven model: show outline on hover target.
-        // A mesh still being prepared for picking highlights by its bounds; the drop refuses it.
-        const ECS::EntityHandle hoverEntity =
-            Editor::PickSceneViewDropMesh(m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-                                          GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard))
-                .Entity;
-        const bool hasHoverTarget = hoverEntity.IsValid();
-        
-        if (hasHoverTarget)
-        {
-            // Highlight/outline the target entity.
-            if (hoverEntity != m_DropTargetHighlight)
-            {
-                m_DropTargetHighlight = hoverEntity;
-                m_Controller->SetHoverEntity(hoverEntity);
-            }
-        }
-        else
-        {
-            // Not hovering over a mesh — clear highlight.
-            if (m_DropTargetHighlight.IsValid())
-            {
-                m_DropTargetHighlight = {};
-                m_Controller->SetHoverEntity({});
-            }
-        }
-
-        // Check project assets first, then temp cache for completed early downloads.
-        std::filesystem::path mainFile = PolyhavenService::FindDownloadedFile(onlinePl->slug, m_Context->AssetsRoot);
-        if (mainFile.empty())
-        {
-            // Early download may have completed to temp cache — move to project assets.
-            std::filesystem::path cachedFile = PolyhavenService::FindCachedDownloadFile(onlinePl->slug);
-            if (!cachedFile.empty())
-            {
-                std::filesystem::path projectDir = m_Context->AssetsRoot / "Polyhaven" / onlinePl->slug;
-                mainFile = PolyhavenService::MoveDownloadToProject(cachedFile, cachedFile.parent_path(), projectDir);
-            }
-        }
-
-        if (!mainFile.empty())
-        {
-            auto& am = *m_Context->Assets;
-            GUID assetGuid = am.ResolveAssetGuid(mainFile);
-            if (!assetGuid.IsNull())
-            {
-                if (!m_DropPreviewModel.has_value() || m_DropPreviewAssetGuid != assetGuid)
-                {
-                    ClearDropPreviewModel();
-
-                    // A model not loaded yet is requested; the preview appears on a
-                    // later hover update once it has loaded, without waiting here.
-                    SharedPtr<Asset> asset = am.GetAsset(assetGuid);
-                    if (!asset)
-                    {
-                        (void)am.LoadAssetAsync(assetGuid, AssetLoadPriority::High);
-                        return;
-                    }
-                    auto* modelAsset = dynamic_cast<ModelAsset*>(asset.get());
-                    if (!modelAsset || !modelAsset->IsLoaded())
-                        return;
-
-                    // Don't show 3D preview until all textures are loaded.
-                    for (const auto& img : modelAsset->GetEmbeddedImages())
-                    {
-                        if (!img.HasContent())
-                            return; // textures not ready — keep billboard
-                    }
-
-                    const std::string name = std::string("(Preview) ") + onlinePl->slug;
-                    auto created = Engine::Renderer::ModelEntityFactory::CreateFromModel(
-                        *rs, *world, *modelAsset, assetGuid, name, Editor::GetFbxModelEntityFactoryOptions(mainFile));
-                    if (!created.IsValid())
-                        return;
-                    m_DropPreviewModel = std::move(created);
-                    m_DropPreviewAssetGuid = assetGuid;
-
-                    // Update ghost label to show the asset is ready.
-                    ddm->SetDisplayLabel(onlinePl->name.empty() ? onlinePl->slug : onlinePl->name);
-                }
-
-                if (m_DropPreviewModel.has_value() && m_DropPreviewModel->IsValid())
-                    ApplyRootWorldPosition(*world, m_DropPreviewModel->rootEntity, worldPos);
-            }
-            else
-            {
-                ClearDropPreviewModel();
-            }
-            return;
-        }
-
-        // Update ghost label to show downloading state.
-        // The screen-space download pill (below) is the sole download indicator;
-        // clear the drag ghost label so the two do not duplicate each other.
-        ddm->SetDisplayLabel("");
-
-        // Start downloading early (to temp cache) so it's ready by the time the user drops.
-        if (m_Context->DownloadManager)
-            m_Context->DownloadManager->StartEarlyDownload(onlinePl->slug, onlinePl->type, m_Context->AssetsRoot);
-
-        // Not downloaded: show billboard placeholder at drop position.
-        if (!m_DropPreviewBillboard.IsValid() || m_DropPreviewOnlineSlug != onlinePl->slug)
-        {
-            ClearDropPreviewModel();
-
-            auto camPose = m_Controller->GetCameraPose();
-            Mathematics::Vector3 camPos{camPose.Pos[0], camPose.Pos[1], camPose.Pos[2]};
-            std::filesystem::path thumbPath = PolyhavenService::GetThumbnailPath(onlinePl->slug);
-            auto previewResult = PolyhavenPlaceholderFactory::Create(
-                *world, *rs, m_Context->Assets, onlinePl->slug, "models",
-                worldPos, camPos, thumbPath, {}, false);
-            m_DropPreviewBillboard = previewResult.entity;
-            m_DropPreviewOnlineSlug = onlinePl->slug;
-            // Hide the world-space plane; the screen-space pill is the visual now.
-            if (world->HasComponent<Components::MeshRenderer>(m_DropPreviewBillboard))
-                ECS::Entity(world, m_DropPreviewBillboard).SetEnabled<Components::MeshRenderer>(false);
-        }
-        else
-        {
-            // Keep the invisible anchor tracking the drop position.
-            ApplyRootWorldPosition(*world, m_DropPreviewBillboard, worldPos);
-        }
-
-        // Screen-space download progress pill at the cursor (replaces the plane).
-        if (DownloadPillOverlay* pills = GetDownloadPillOverlay())
-            pills->ShowDragPill(onlinePl->slug, onlinePl->name.empty() ? onlinePl->slug : onlinePl->name,
-                                localX, localY);
-        return;
-    }
-
-    const auto* pathsPayload = payload.TryGet<Editor::AssetPathsDragPayload>();
-
-    // Resolve bookmark drag to an asset path for preview.
-    // Online asset bookmarks show a billboard placeholder (same as OnlineAssetDragPayload hover).
-    Editor::AssetPathsDragPayload bookmarkPaths;
-    std::string bookmarkOnlineSlug;
-    std::string bookmarkOnlineName;
-    if (!pathsPayload)
-    {
-        if (const auto* bpl = payload.TryGet<Editor::BookmarkDragPayload>())
-        {
-            if (bpl->bookmark.Type == BookmarkType::Asset && !bpl->bookmark.Reference.empty())
-            {
-                if (bpl->bookmark.Reference.rfind("polyhaven:", 0) == 0)
-                {
-                    bookmarkOnlineSlug = bpl->bookmark.Reference.substr(10);
-                    bookmarkOnlineName = bpl->bookmark.Name;
-                }
-                else
-                {
-                    GUID guid(bpl->bookmark.Reference);
-                    if (!guid.IsNull())
-                    {
-                        AssetMetadata metadata;
-                        if (EngineCore::GetInstance().GetAssetManager().GetRegistry().TryGetAssetMetadata(guid, metadata) &&
-                            !metadata.Path.empty())
-                        {
-                            std::filesystem::path absPath = metadata.Path;
-                            if (!absPath.is_absolute() && m_Context && !m_Context->AssetsRoot.empty())
-                                absPath = m_Context->AssetsRoot / absPath;
-                            bookmarkPaths.paths.push_back(std::move(absPath));
-                            pathsPayload = &bookmarkPaths;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Online asset bookmark: show billboard placeholder at drop position.
-    if (!bookmarkOnlineSlug.empty())
-    {
-        Engine::Renderer::RenderServices* rs = ResolveRenderServices();
-        ECS::World* world = BoundViewportWorld();
-        if (!rs || !world) { ClearDropPreviewModel(); return; }
-
-        const float mx = ddm->GetLastHoverMouseX();
-        const float my = ddm->GetLastHoverMouseY();
-        const float localX = mx - viewport->GetLayoutX();
-        const float localY = my - viewport->GetLayoutY();
-        const float viewW = viewport->GetLayoutWidth();
-        const float viewH = viewport->GetLayoutHeight();
-        const Editor::SceneViewDropPoint dropPoint = Editor::ResolveSceneViewDropPoint(
-            m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-            GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard));
-        Mathematics::Vector3 worldPos = dropPoint.Position;
-
-        if (m_Context->DownloadManager)
-            m_Context->DownloadManager->StartEarlyDownload(bookmarkOnlineSlug, "models", m_Context->AssetsRoot);
-
-        ddm->SetDisplayLabel("");
-
-        if (!m_DropPreviewBillboard.IsValid() || m_DropPreviewOnlineSlug != bookmarkOnlineSlug)
-        {
-            ClearDropPreviewModel();
-            auto camPose = m_Controller->GetCameraPose();
-            Mathematics::Vector3 camPos{camPose.Pos[0], camPose.Pos[1], camPose.Pos[2]};
-            std::filesystem::path thumbPath = PolyhavenService::GetThumbnailPath(bookmarkOnlineSlug);
-            auto previewResult = PolyhavenPlaceholderFactory::Create(
-                *world, *rs, m_Context->Assets, bookmarkOnlineSlug, "models",
-                worldPos, camPos, thumbPath, {}, false);
-            m_DropPreviewBillboard = previewResult.entity;
-            m_DropPreviewOnlineSlug = bookmarkOnlineSlug;
-            if (world->HasComponent<Components::MeshRenderer>(m_DropPreviewBillboard))
-                ECS::Entity(world, m_DropPreviewBillboard).SetEnabled<Components::MeshRenderer>(false);
-        }
-        else
-        {
-            ApplyRootWorldPosition(*world, m_DropPreviewBillboard, worldPos);
-        }
-
-        if (DownloadPillOverlay* pills = GetDownloadPillOverlay())
-            pills->ShowDragPill(bookmarkOnlineSlug,
-                                bookmarkOnlineName.empty() ? bookmarkOnlineSlug : bookmarkOnlineName,
-                                localX, localY);
-        return;
-    }
-    if (!pathsPayload || pathsPayload->paths.empty())
-    {
-        ClearDropPreviewModel();
-        return;
-    }
-
-    const std::filesystem::path& first = pathsPayload->paths[0];
-
-    // Single-texture or single-material drag: highlight the mesh under the
-    // cursor as the drop target.
-    if (pathsPayload->paths.size() == 1 && !first.empty())
-    {
-        const AssetType dragType = GetAssetTypeFromExtension(first.extension().string());
-        if (dragType == AssetType::Texture || dragType == AssetType::Material)
-        {
-            ECS::World* world = BoundViewportWorld();
-            if (!world)
-            {
-                ClearDropPreviewModel();
-                return;
-            }
-
-            const float mx = ddm->GetLastHoverMouseX();
-            const float my = ddm->GetLastHoverMouseY();
-            const float localX = mx - m_Viewport->GetLayoutX();
-            const float localY = my - m_Viewport->GetLayoutY();
-            const float viewW = m_Viewport->GetLayoutWidth();
-            const float viewH = m_Viewport->GetLayoutHeight();
-
-            const ECS::EntityHandle hitEntity =
-                Editor::PickSceneViewDropMesh(m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-                                              GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard))
-                    .Entity;
-
-            if (hitEntity != m_DropTargetHighlight)
-            {
-                m_Controller->SetHoverEntity(hitEntity);
-                m_DropTargetHighlight = hitEntity;
-            }
-            return;
-        }
-    }
-
-    if (first.empty() || !Editor::IsPlacedModelFile(first))
-    {
-        ClearDropPreviewModel();
-        return;
-    }
-
-    Engine::Renderer::RenderServices* rs = ResolveRenderServices();
-    ECS::World* world = BoundViewportWorld();
-    if (!rs || !world)
-    {
-        ClearDropPreviewModel();
-        return;
-    }
-
-    auto& am = *m_Context->Assets;
-    const GUID assetGuid = am.ResolveAssetGuid(first);
-    if (assetGuid.IsNull())
-    {
-        ClearDropPreviewModel();
-        return;
-    }
-
-    const float mx = ddm->GetLastHoverMouseX();
-    const float my = ddm->GetLastHoverMouseY();
-    const float localX = mx - viewport->GetLayoutX();
-    const float localY = my - viewport->GetLayoutY();
-    const float viewW = viewport->GetLayoutWidth();
-    const float viewH = viewport->GetLayoutHeight();
-
-    const Editor::SceneViewDropPoint dropPoint = Editor::ResolveSceneViewDropPoint(
-        m_Controller->MakeGizmoRay(localX, localY, viewW, viewH), *world,
-        GatherDropPreviewEntities(m_DropPreviewModel, m_DropPreviewBillboard));
-    Mathematics::Vector3 worldPos = dropPoint.Position;
-
-    if (!m_DropPreviewModel.has_value() || m_DropPreviewAssetGuid != assetGuid)
-    {
-        ClearDropPreviewModel();
-
-        // A model not loaded yet is requested; the preview appears on a later
-        // hover update once it has loaded, without waiting here.
-        SharedPtr<Asset> asset = am.GetAsset(assetGuid);
-        if (!asset)
-        {
-            (void)am.LoadAssetAsync(assetGuid, AssetLoadPriority::High);
-            return;
-        }
-        auto* modelAsset = dynamic_cast<ModelAsset*>(asset.get());
-        if (!modelAsset || !modelAsset->IsLoaded())
-            return;
-
-        const std::string name = std::string("(Preview) ") + first.stem().string();
-        Engine::Renderer::ModelEntityResult created = Engine::Renderer::ModelEntityFactory::CreateFromModel(
-            *rs, *world, *modelAsset, assetGuid, name, Editor::GetFbxModelEntityFactoryOptions(first));
-        if (!created.IsValid())
-            return;
-        m_DropPreviewModel = std::move(created);
-        m_DropPreviewAssetGuid = assetGuid;
-    }
-
-    if (m_DropPreviewModel.has_value() && m_DropPreviewModel->IsValid())
-        ApplyRootWorldPosition(*world, m_DropPreviewModel->rootEntity, worldPos);
 }
 
 } // namespace GameEngine

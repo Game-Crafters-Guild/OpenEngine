@@ -3,7 +3,9 @@ title: Planet sculpt
 description: How the brush sculpts a planet, where the sculpt is saved, why a saved sculpt can fail to show, and how high the planet's atmosphere reaches.
 ---
 
-The terrain brush raises and lowers the ground of a planet (a Terrain with **Domain** set to Spherical). Each dab adds a smooth cone to the planet's sculpt: its height at the center is the brush **Strength** in meters, and its width is the brush **Radius**. The planet brush does not paint.
+The [terrain brush](terrain-brush.mdx) raises and lowers the ground of a planet (a Terrain with **Domain** set to Spherical). While you hold the brush, it adds a smooth cone to the planet's sculpt: the cone's center rises by the brush **Strength** in meters a second, and its width is the brush **Radius**. The planet brush does not paint.
+
+A planet's center is the position of its entity: move the entity, and the planet's ground, its sculpt, its collision and its sky move with it. A terrain modifier on a planet acts in the direction of the modifier's entity from that center. The entity's rotation and scale do not turn or scale the planet.
 
 ## Where the sculpt is saved
 
@@ -26,6 +28,36 @@ The **Atmosphere Height** row chooses how the height of the planet's atmosphere 
 When you change to Share of Radius or Height in Meters, the new mode starts from the current height, so the sky does not change. When you change to Auto, the engine sets the height from the relief again, and the sky can change.
 
 The sky uses Earth's air, scaled to this height: a planet of any radius with the same share has the same sky. Keep the top of the atmosphere well above the terrain's highest point: near the top the air is thin, and a hilltop there stands in a dark sky. Auto keeps the relief's highest point in thick air. A sculpt that raises the ground above the relief can need a larger height.
+
+The sky light on surfaces (the ambient light and the reflections of the sky) comes from the sky over the ground under the camera, at any camera height. A camera high above the planet, or above the atmosphere, sees the land and the sea lit by the sky that lights them on the ground, not by the dark sky around the camera. The engine captures that sky at the height of the ground under the camera, in steps of 16 m, and never below sea level: over ground below sea level it captures the sky at sea level.
+
+In a flat scene, the Sky Environment's **IBL by height** setting (`SkyEnvironment.IblHeightCorrection`) sets whether each surface receives the sky light of its own height above sea level (y = 0):
+
+| Setting | Default | What you see | Cost |
+|---|---|---|---|
+| Off | Yes | Every surface receives the sky captured at the ground under the camera. | None. |
+| On | No | A surface far above or below the ground under the camera receives the sky light of its own height: a high slope seen from a valley gets less sky light, a valley seen from a high camera gets more. Use it for high cameras (flight, strategy) and tall relief. | A small cost on every lit pixel and on water. The lit materials draw with their own shader variants for it, which compile when you turn it on unless the project's shader cache holds them. |
+
+Near the ground under the camera both settings look the same. A spherical planet has no such setting: a view takes in the sky light of each point's own height while its camera climbs from 125 m to 250 m above the ground under it, as the next paragraph describes.
+
+**The sky light of each point.** On a spherical planet the sun stands at a different height over each point of the ground. The brightness and the color of the sky light at each point come from how much light the sky gives at that sun height: full light where the sun is high, red and dim light near the sunset line, and no sky light on the night side. Terrain above sea level receives the sky light of its own height, so a high slope gets less sky light than a valley. The engine captures the sky over the ground under the main camera and scales it for each point, so the light of each point also carries the small errors of that capture, and these change a little as the camera moves (most near the sunset line).
+
+**The camera's height.** A camera near the ground does not pay for this light: while a view's camera is less than 125 m above the ground under it, its surfaces receive the captured sky as it is, which costs less. From 125 m to 250 m the view mixes the light of each point in, more of it the higher the camera, and above 250 m it uses the light of each point alone. Each view mixes by its own camera.
+
+**When the ground under the camera changes.** A cliff under a level flight, or finer terrain that loads under the camera, changes the light gradually, not in one frame. The mix follows the camera's height within half a second (one second at 8 frames a second). The captured sky follows the ground at 90 m a second: after a 125 m cliff the light settles in about 1.5 s. While the ground keeps changing faster than 90 m a second (a fast low flight over steep terrain), the captured sky trails it and catches up once the ground slows. Below 30 frames a second the captured sky moves at most 24 m for each new capture, so it is slower: at 8 frames a second a 125 m cliff takes about 6 s, in small steps. These speeds and times are for a planet with 100 km of atmosphere. A thinner atmosphere makes them slower and longer by the same ratio: with 10 km of air, a 125 m cliff settles in about 14 s. A camera that hovers keeps one picture once the light has settled.
+
+**Camera cuts.** A camera cut takes the light of its new place at once: a move of more than 250 m in one frame, the first frame of a view, a view that was not drawn for a second, another scene, or another planet (a change of its center, its radius or its atmosphere's height, or terrain turned off or on).
+
+**The night side.** Where the sun is under a point's horizon, the sky gives that point almost no light. On the night side of a planet with no other light, the ground and the water are black. For a night that players can see, add an Ambient Light or lights of your own.
+
+The authored ambient light (the Ambient Light component) is not scaled: it lights the night side as it lights the day side. The sky light has these limits:
+
+- Its direction comes from the sky over the ground under the camera, turned to each point's own up. Near the sunset line, the glow toward the sun keeps the side it has under the camera.
+- With the camera on the night side, the sky light has no direction: each point gets the same light from all of its sky.
+- The moon's light is not part of it. On the night side, the sky light from the moon is not added.
+- On the night side, and in deep twilight just before it, the light of each point does not come from the captured sky, so the ground under the main camera can change its brightness a little while a view climbs from 125 m to 250 m.
+- The air below an object at height does not dim the light it receives from below, and a face that looks down receives the ground's sky capture, not the planet as seen from that height.
+- Particles, volumetric fog and the global illumination's sky use the sky over the ground under the camera without the change per point, so on the night side they keep that sky's light.
 
 The scene file stores the mode and the value of that mode on the planet's terrain. A planet without a mode line uses Auto. The scene reader refuses a mode other than 0, 1 or 2 and a value out of range, with a message that states the range. Scripts read and write `Terrain.AtmosphereMode`, `Terrain.AtmosphereShare` and `Terrain.AtmosphereHeight`.
 

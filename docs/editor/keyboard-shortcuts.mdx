@@ -60,6 +60,45 @@ distance that frames it. The Far Clip setting keeps its value.
 | **Ctrl + W** (PC/Linux) | Close Tab/Window | Close active tab or floating window |
 | **F11** | Toggle Debug Zones | Show/hide dock debug overlay |
 
+### Undo and history branches
+
+Use **Ctrl + Z** on Windows or Linux, or **Cmd + Z** on macOS, to undo. Use
+**Ctrl + Shift + Z** or **Cmd + Shift + Z** to redo.
+
+Value edits preview immediately. Each drag, each typed field value, and each selection change in
+the Hierarchy, Assets or Animation panel is one step, recorded when the drag ends or the value is
+committed. Undo restores the value from before that step, and Redo restores its final value. A
+canceled drag, or a drag that ends at its starting value, adds no step.
+
+Open the **Undo History** panel from **Window > Undo History**. It lists every step with the object
+it changed and its values on one line; the row's tooltip has every value. A step that creates,
+duplicates, deletes, renames, reparents or reorders an entity names the entity, for example
+**Created: Lamp**. The **Undo** and **Redo** items of the **Edit** menu show the same titles. Steps are numbered in the
+order you made them, and a number does not change. The current step is highlighted, and a drag that
+is still held shows as a pending row after it, with the number it will get. Select a step to go to
+the state after it.
+
+Editing after Undo starts a new branch and keeps the old one. The step where branches part has a
+square mark, and each later branch is drawn in its own column with a line from that step. Redo
+follows the branch you visited last. The steps that Redo applies, one by one, have blue marks and a
+blue line, and the next one shows **Redo**. The steps after it have a title a little fainter than
+the title of an applied step. Applied steps have filled marks. Steps that only a click on their row
+reaches have a fainter title still.
+
+When the object a step changed no longer exists (an entity was deleted outside the history, or a
+graph panel was closed), Undo and Redo move past that step without changing anything. The panel
+shows **Skipped** beside the step's title and a ring in the warning color as its mark. Its tooltip
+says that the object no longer exists, and the log records one warning.
+
+**Clear** removes every step of every branch. It asks first when the history has more than one
+step, and it cannot be undone. Clear is not available when the history has no step. History belongs
+to the current editor session.
+
+The history keeps at most 1024 steps, and at most 256 MiB of the state that its steps keep, such as
+the rows that terrain brush strokes wrote into. Past either limit, the oldest steps leave the history,
+the steps of other branches first, with no message. Undo then stops at the oldest step that is left.
+The step you made last always stays, also when it alone keeps more than 256 MiB.
+
 ### Diagnostics
 
 | Key | Action | Description |
@@ -95,6 +134,16 @@ a name that can be used and cancels one that cannot.
 Two entities can have the same name. The context menus of both panels list Rename and Delete as well,
 with their keys. In both panels, a slow second click on the name of the selected item also starts a
 rename.
+
+---
+
+## Scribe panel
+
+This key acts on the outline of the Scribe panel. Click a row first to give the outline keyboard focus.
+
+| Key | Action | Description |
+|-----|--------|-------------|
+| **Delete** | Remove State | Remove the selected state and the states under it. The root state stays. |
 
 ---
 

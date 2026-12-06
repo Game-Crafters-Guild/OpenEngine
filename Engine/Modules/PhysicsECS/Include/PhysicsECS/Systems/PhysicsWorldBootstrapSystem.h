@@ -9,6 +9,8 @@ namespace GameEngine::PhysicsECS
 class PhysicsWorldBootstrapSystem : public ECS::ISystem
 {
 public:
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+
     const char* GetName() const override { return "PhysicsWorldBootstrap"; }
     void Update(ECS::World& world, float32 deltaTime) override;
 };

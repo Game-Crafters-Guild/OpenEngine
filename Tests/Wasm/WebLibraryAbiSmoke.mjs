@@ -21,7 +21,13 @@ import { adaptModule } from '../../Apps/WebLibrary/opengine-core-binding.js';
 
 const kOk = 0;
 const kFailed = -1;
-const kInvalidEntity = 0xffffffff;
+// An entity id is the handle's 64-bit value (index low, version high), a bigint here.
+const kInvalidEntity = 0n;
+
+// The text the engine names an entity by, "index:version" (EntityHandle::ToString).
+function entityText(id) {
+    return `${id & 0xffffffffn}:${id >> 32n}`;
+}
 const AssetStatus = { Loading: 0, Ready: 1, Failed: 2 };
 // One triangle whose buffer names a file the server does not have beside it.
 const kGltfWithoutItsBuffer = JSON.stringify({
@@ -196,7 +202,7 @@ test('a call during a suspended ge_create is refused with the message, and ge_cr
     try {
         await sleep(10);
         const value = core._malloc(4);
-        assert.equal(abi.ge_field_set(1, 1n, 0, value), kFailed);
+        assert.equal(abi.ge_field_set(1n, 1n, 0, value), kFailed);
         assert.match(lastError(), /^ge_field_set was called while ge_create is suspended: no engine call may run until ge_create returns/);
         assert.equal(abi.ge_entity_create(), kInvalidEntity);
         assert.match(lastError(), /^ge_entity_create was called while ge_create is suspended/);
@@ -262,7 +268,8 @@ test('ge_reflection_json lists what the scanner emits for the same build', () =>
         kind: field.kind,
         count: typeof field.count === 'string' ? (symbolicCounts.push(`${field.name}[${field.count}]`), liveField?.count) : field.count ?? 1,
         readOnly: field.readonly === true,
-        enum: field.enum ? enums.get(field.enum) : undefined,
+        // The document gives each enumerator its name and value; a label is the editor's words.
+        enum: field.enum ? enums.get(field.enum).map(({ name, value }) => ({ name, value })) : undefined,
     });
     const projectLive = (field) => ({
         name: field.name,
@@ -324,9 +331,9 @@ test('entities: create, parent, refuse a cycle, destroy with descendants, and th
     core._free(bounds);
 
     // Direct children only; a buffer too small still gets the count.
-    const ids = core._malloc(8);
+    const ids = core._malloc(16);
     assert.equal(abi.ge_entity_children(root, ids, 2), 1);
-    assert.equal(new DataView(core.HEAPU8.buffer, ids, 4).getUint32(0, true), child);
+    assert.equal(new DataView(core.HEAPU8.buffer, ids, 8).getBigUint64(0, true), child);
     assert.equal(abi.ge_entity_children(child, ids, 0), 1);
     assert.equal(abi.ge_entity_children(grandchild, ids, 2), 0);
     core._free(ids);
@@ -339,15 +346,116 @@ test('entities: create, parent, refuse a cycle, destroy with descendants, and th
 
     assert.equal(abi.ge_entity_destroy(root), kOk);
     withString('plane', (name) => assert.equal(abi.ge_entity_set_mesh(root, name), kFailed));
-    assert.match(lastError(), /^ge_entity_set_mesh: entity \d+ does not exist/);
+    assert.match(lastError(), /^ge_entity_set_mesh: entity \d+:\d+ does not exist/);
     for (const e of [root, child, grandchild]) {
-        assert.equal(abi.ge_component_has(e, transform.typeId), kFailed, `entity ${e} outlived its root`);
-        assert.match(lastError(), new RegExp(`entity ${e} does not exist`));
+        assert.equal(abi.ge_component_has(e, transform.typeId), kFailed, `entity ${entityText(e)} outlived its root`);
+        assert.match(lastError(), new RegExp(`entity ${entityText(e)} does not exist`));
     }
     assert.equal(abi.ge_entity_destroy(root), kFailed);
-    assert.match(lastError(), /^ge_entity_destroy: entity \d+ does not exist/);
+    assert.match(lastError(), /^ge_entity_destroy: entity \d+:\d+ does not exist/);
     assert.equal(abi.ge_entity_children(root, 0, 0), kFailed);
-    assert.match(lastError(), /^ge_entity_children: entity \d+ does not exist/);
+    assert.match(lastError(), /^ge_entity_children: entity \d+:\d+ does not exist/);
+});
+
+test('entities: an id that is not a bigint from 0 to 2^64 - 1 throws a TypeError that names the export, and reaches no entity', () => {
+    boot();
+    const transform = componentNamed(reflection(), 'Transform');
+    const e = abi.ge_entity_create();
+    assert.notEqual(e, kInvalidEntity, lastError());
+    // A number is refused by the wasm boundary too, but with a text that names no export; the
+    // other two are reduced modulo 2^64 there, and the last one to the live id.
+    for (const [value, shown] of [[Number(e), `${Number(e)} (number)`], [-1n, '-1n (bigint)'], [(1n << 64n) + e, `${(1n << 64n) + e}n (bigint)`]]) {
+        assert.throws(() => abi.ge_entity_destroy(value), {
+            name: 'TypeError',
+            message: `ge_entity_destroy: an entity id is a bigint from 0n to 2n ** 64n - 1n, as ge_entity_create returns it; got ${shown}.`,
+        });
+    }
+    assert.equal(abi.ge_component_has(e, transform.typeId), 1, `entity ${entityText(e)} did not survive the refused calls`);
+    assert.equal(abi.ge_entity_destroy(e), kOk);
+});
+
+// The first EntityHandle field that a fresh entity can take, other than Parent's, written with
+// `entity` and read back; returns the field's name and the 8 bytes read.
+function roundTripEntityField(document, entity) {
+    for (const component of document.components) {
+        const field = component.fields.find((f) => f.kind === 'EntityHandle' && !f.readOnly);
+        if (!field || component.name === 'Parent') continue;
+        const typeId = BigInt(component.typeId);
+        const e = abi.ge_entity_create();
+        if (abi.ge_component_add(e, typeId) !== kOk) {
+            abi.ge_entity_destroy(e);
+            continue;
+        }
+        const fieldId = component.fields.indexOf(field);
+        const written = new Uint8Array(field.size);
+        new DataView(written.buffer).setBigUint64(0, entity, true);
+        assert.equal(withBytes(written, (ptr) => abi.ge_field_set(e, typeId, fieldId, ptr)), kOk, lastError());
+        const { code, bytes } = readField(e, typeId, fieldId, field.size);
+        assert.equal(code, kOk, lastError());
+        abi.ge_entity_destroy(e);
+        return { name: `${component.name}.${field.name}`, value: new DataView(bytes.buffer).getBigUint64(0, true) };
+    }
+    assert.fail('no component with a writable EntityHandle field could be added to an entity');
+}
+
+test('entities: an id whose version is past 53 bits crosses create, parent, children, queries and a handle field whole', () => {
+    boot();
+    const document = reflection();
+    const parentComponent = componentNamed(document, 'Parent');
+    const transform = componentNamed(document, 'Transform');
+    const parentField = parentComponent.fields.findIndex((f) => f.kind === 'EntityHandle');
+    assert.notEqual(parentField, -1, 'Parent reflects no EntityHandle field');
+
+    // The next create in a freed slot issues version kVersion + 1, so the id is past 2^62. A double
+    // keeps 53 bits, so it loses the index of such an id unless the index is a multiple of 1024.
+    const kVersion = 0x40000000;
+    const held = [];
+    let freed = abi.ge_entity_create();
+    while ((freed & 0x3ffn) === 0n) {
+        held.push(freed);
+        freed = abi.ge_entity_create();
+    }
+    for (const e of held) assert.equal(abi.ge_entity_destroy(e), kOk);
+    assert.equal(abi.ge_entity_destroy(freed), kOk);
+    assert.equal(core._smoke_set_dead_slot_version(freed, kVersion), 0, lastError());
+    const high = abi.ge_entity_create();
+    assert.equal(typeof high, 'bigint');
+    assert.equal(high & 0xffffffffn, freed & 0xffffffffn, 'the create did not reuse the freed slot');
+    assert.equal(high >> 32n, BigInt(kVersion + 1));
+    assert.notEqual(BigInt(Number(high)), high, 'a double holds this id, so a cut to 53 bits would not show');
+
+    const parent = abi.ge_entity_create();
+    const child = abi.ge_entity_create();
+    const ids = core._malloc(8);
+    try {
+        // As a parent: the child's Parent field and the children list hold the whole id.
+        assert.equal(abi.ge_entity_parent(child, high), kOk, lastError());
+        const { code, bytes } = readField(child, parentComponent.typeId, parentField, 8);
+        assert.equal(code, kOk, lastError());
+        assert.equal(new DataView(bytes.buffer).getBigUint64(0, true), high);
+        assert.equal(abi.ge_entity_children(high, ids, 1), 1, lastError());
+        assert.equal(new DataView(core.HEAPU8.buffer, ids, 8).getBigUint64(0, true), child);
+        // As a child.
+        assert.equal(abi.ge_entity_parent(high, parent), kOk, lastError());
+        assert.equal(abi.ge_entity_children(parent, ids, 1), 1, lastError());
+        assert.equal(new DataView(core.HEAPU8.buffer, ids, 8).getBigUint64(0, true), high);
+    } finally {
+        core._free(ids);
+    }
+
+    let visits = 0;
+    runQuery([transform.typeId], [], (chunkIds) => { visits += chunkIds.filter((id) => id === high).length; });
+    assert.equal(visits, 1, 'the query\'s id column did not carry the id whole');
+
+    const field = roundTripEntityField(document, high);
+    report.entityFieldRoundTrip = field.name;
+    assert.equal(field.value, high, `${field.name} did not keep the id whole`);
+
+    // Destroying the parent destroys its descendants; the error names the whole id.
+    assert.equal(abi.ge_entity_destroy(parent), kOk);
+    assert.equal(abi.ge_component_has(high, transform.typeId), kFailed);
+    assert.match(lastError(), new RegExp(`entity ${entityText(high)} does not exist`));
+    assert.equal(abi.ge_component_has(child, transform.typeId), kFailed);
 });
 
 // ---- components -------------------------------------------------------------------------
@@ -360,11 +468,11 @@ test('components: add with defaults, has, remove, and the errors', () => {
     assert.equal(abi.ge_component_add(e, light.typeId), kOk);
     assert.equal(abi.ge_component_has(e, light.typeId), 1);
     assert.equal(abi.ge_component_add(e, light.typeId), kFailed);
-    assert.match(lastError(), new RegExp(`^ge_component_add: entity ${e} already has a Light`));
+    assert.match(lastError(), new RegExp(`^ge_component_add: entity ${entityText(e)} already has a Light`));
     assert.equal(abi.ge_component_remove(e, light.typeId), kOk);
     assert.equal(abi.ge_component_has(e, light.typeId), 0);
     assert.equal(abi.ge_component_remove(e, light.typeId), kFailed);
-    assert.match(lastError(), new RegExp(`^ge_component_remove: entity ${e} has no Light`));
+    assert.match(lastError(), new RegExp(`^ge_component_remove: entity ${entityText(e)} has no Light`));
     assert.equal(abi.ge_component_add(e, 12345n), kFailed);
     assert.match(lastError(), /^ge_component_add: 12345 is not a component this engine reflects/);
     assert.equal(abi.ge_entity_destroy(e), kOk);
@@ -378,14 +486,14 @@ test('animation: an entity that is not an animated model is refused with the mes
     boot();
     const e = abi.ge_entity_create();
     assert.equal(abi.ge_animation_clips(e), 0);
-    assert.match(lastError(), new RegExp(`^ge_animation_clips: entity ${e} is not an animated model; call it on the entity scene.load returned`));
+    assert.match(lastError(), new RegExp(`^ge_animation_clips: entity ${entityText(e)} is not an animated model; call it on the entity scene.load returned`));
     assert.equal(withString('Run', (clip) => abi.ge_animation_play(e, clip, 1)), kFailed);
-    assert.match(lastError(), new RegExp(`^ge_animation_play: entity ${e} is not an animated model`));
+    assert.match(lastError(), new RegExp(`^ge_animation_play: entity ${entityText(e)} is not an animated model`));
     assert.equal(abi.ge_animation_pause(e), kFailed);
-    assert.match(lastError(), new RegExp(`^ge_animation_pause: entity ${e} is not an animated model`));
+    assert.match(lastError(), new RegExp(`^ge_animation_pause: entity ${entityText(e)} is not an animated model`));
     assert.equal(abi.ge_entity_destroy(e), kOk);
     assert.equal(abi.ge_animation_pause(e), kFailed);
-    assert.match(lastError(), new RegExp(`^ge_animation_pause: entity ${e} does not exist`));
+    assert.match(lastError(), new RegExp(`^ge_animation_pause: entity ${entityText(e)} does not exist`));
 
     const gate = deferred();
     core.smokeGate = gate.promise;
@@ -414,7 +522,7 @@ function sampleBytes(field, otherEntity) {
                 for (let k = 0; k < elementSize / 4; ++k) view.setFloat32(at + 4 * k, 0.25 + i + k * 1.5, true);
                 break;
             case 'Double': view.setFloat64(at, 2.5 + i, true); break;
-            case 'EntityHandle': view.setUint32(at, otherEntity, true); break;
+            case 'EntityHandle': view.setBigUint64(at, otherEntity, true); break;
             case 'String': break;
             default:
                 for (let k = 0; k < elementSize; ++k) bytes[at + k] = (17 * (i + k) + 3) & 0x7f;
@@ -459,11 +567,11 @@ test('fields: the bytes of every field kind the registry reflects round-trip, an
         }
     }
     report.fieldKinds = covered;
-    // Vec3 appears only in ParticleCollisionEvent, an array element struct no entity holds, so
-    // no component on an entity carries one. Pinned, so a Vec3 field on a component turns this red.
+    // Every kind the scanner emits is held by a component an entity can carry. Pinned: a kind
+    // that only a struct with no entity carries turns this red.
     const noEntityComponent = kinds.filter((kind) => tried[kind].length === 0);
     report.fieldKindsOnNoEntityComponent = noEntityComponent;
-    assert.deepEqual(noEntityComponent, ['Vec3']);
+    assert.deepEqual(noEntityComponent, []);
     for (const kind of kinds.filter((k) => tried[k].length > 0)) {
         assert.ok(covered[kind], `no ${kind} field round-tripped (tried ${tried[kind].join(', ')})`);
     }
@@ -476,7 +584,7 @@ test('fields: the bytes of every field kind the registry reflects round-trip, an
     assert.match(lastError(), new RegExp(`^ge_field_get: Light has ${light.fields.length} fields; field ${light.fields.length} does not exist`));
     const name = componentNamed(document, 'Name');
     assert.equal(abi.ge_field_get(e, name.typeId, 0, out), kFailed);
-    assert.match(lastError(), new RegExp(`^ge_field_get: entity ${e} has no Name`));
+    assert.match(lastError(), new RegExp(`^ge_field_get: entity ${entityText(e)} has no Name`));
     core._free(out);
     assert.equal(abi.ge_component_add(e, name.typeId), kOk);
     const unterminated = new Uint8Array(name.fields[0].size).fill(0x41);
@@ -489,21 +597,28 @@ test('fields: the bytes of every field kind the registry reflects round-trip, an
 test('a frame\'s field reads and writes allocate nothing once the component has been touched', () => {
     boot();
     const transform = componentNamed(reflection(), 'Transform');
-    // The field the facade reads and writes every frame (ts/src/entity.ts).
-    const matrix = transform.fields.findIndex((f) => f.tsName === 'matrix');
-    assert.notEqual(matrix, -1, 'Transform reflects no matrix');
-    const size = transform.fields[matrix].size;
+    // The fields the facade reads and writes every frame (ts/src/entity.ts).
+    const fields = ['position', 'basis'].map((name) => {
+        const index = transform.fields.findIndex((f) => f.tsName === name);
+        assert.notEqual(index, -1, `Transform reflects no ${name}`);
+        return index;
+    });
+    const size = Math.max(...fields.map((index) => transform.fields[index].size));
     const e = abi.ge_entity_create();
     const ptr = core._malloc(size);
     try {
-        assert.equal(abi.ge_field_get(e, transform.typeId, matrix, ptr), kOk, lastError());
-        assert.equal(abi.ge_field_set(e, transform.typeId, matrix, ptr), kOk, lastError());
+        for (const field of fields) {
+            assert.equal(abi.ge_field_get(e, transform.typeId, field, ptr), kOk, lastError());
+            assert.equal(abi.ge_field_set(e, transform.typeId, field, ptr), kOk, lastError());
+        }
         const before = core._smoke_main_thread_mallocs();
         for (let frame = 0; frame < 100; ++frame) {
-            assert.equal(abi.ge_field_get(e, transform.typeId, matrix, ptr), kOk);
-            assert.equal(abi.ge_field_set(e, transform.typeId, matrix, ptr), kOk);
+            for (const field of fields) {
+                assert.equal(abi.ge_field_get(e, transform.typeId, field, ptr), kOk);
+                assert.equal(abi.ge_field_set(e, transform.typeId, field, ptr), kOk);
+            }
         }
-        assert.equal(core._smoke_main_thread_mallocs() - before, 0, 'mallocs over 100 get/set pairs');
+        assert.equal(core._smoke_main_thread_mallocs() - before, 0, 'mallocs over 100 frames of get/set pairs');
     } finally {
         core._free(ptr);
         abi.ge_entity_destroy(e);
@@ -539,7 +654,7 @@ function runQuery(read, write, visit) {
         if (more === 0) break;
         const n = new Uint32Array(core.HEAPU8.buffer, count, 1)[0];
         const addresses = Array.from(new Uint32Array(core.HEAPU8.buffer, columns, 1 + read.length + write.length));
-        visit(Array.from(new Uint32Array(core.HEAPU8.buffer, addresses[0], n)), addresses.slice(1), n);
+        visit(Array.from(new BigUint64Array(core.HEAPU8.buffer, addresses[0], n)), addresses.slice(1), n);
     }
     return strideValues;
 }
@@ -549,7 +664,8 @@ test('queries: every entity once across the chunks, writes land, and only a writ
     const document = reflection();
     const transform = componentNamed(document, 'Transform');
     const light = componentNamed(document, 'Light');
-    const matrix = transform.fields.find((f) => f.tsName === 'matrix');
+    const position = transform.fields.find((f) => f.tsName === 'position');
+    assert.ok(position && position.kind === 'WorldPosition' && position.count === 1, 'Transform reflects no WorldPosition position');
     // More entities than one chunk holds, so the walk crosses chunks.
     const entities = Array.from({ length: 600 }, () => {
         const e = abi.ge_entity_create();
@@ -564,28 +680,32 @@ test('queries: every entity once across the chunks, writes land, and only a writ
         for (const id of ids) seen.set(id, (seen.get(id) ?? 0) + 1);
     });
     assert.ok(chunks > 1, `600 entities fit one chunk (${chunks})`);
-    for (const e of entities) assert.equal(seen.get(e), 1, `entity ${e} visited ${seen.get(e) ?? 0} times`);
+    for (const e of entities) assert.equal(seen.get(e), 1, `entity ${entityText(e)} visited ${seen.get(e) ?? 0} times`);
     assert.equal(seen.size, entities.length, 'the query visited entities without a Light');
-    assert.ok(lightStride > 0 && transformStride >= matrix.offset + matrix.size, `strides ${lightStride}, ${transformStride}`);
+    assert.ok(lightStride > 0 && transformStride >= position.offset + position.size, `strides ${lightStride}, ${transformStride}`);
     assert.deepEqual(entities.map((e) => core._smoke_column_version(e, transform.typeId)), versionsBefore,
         'a read-only query stamped Transform');
 
-    // A write column: every entity's matrix translation set through the chunk's memory.
+    // A write column: every entity's position x set through the chunk's memory, as doubles
+    // (1e9 + 0.25 has no float32 form, so a narrowed write would not land). A 64-bit id is not
+    // a number, so each entity's x is 1e9 + 0.25 plus its position in `entities`.
+    const positions = new Map(entities.map((e, i) => [e, i]));
     runQuery([light.typeId], [transform.typeId], (ids, [, transformColumn]) => {
-        const floats = new Float32Array(core.HEAPU8.buffer, transformColumn, (ids.length * transformStride) / 4);
-        ids.forEach((id, i) => { floats[(i * transformStride + matrix.offset) / 4 + 12] = id; });
+        assert.equal(transformColumn % 8, 0, `the Transform column at ${transformColumn} is not on a double boundary`);
+        const doubles = new Float64Array(core.HEAPU8.buffer, transformColumn, (ids.length * transformStride) / 8);
+        ids.forEach((id, i) => { doubles[(i * transformStride + position.offset) / 8] = 1e9 + 0.25 + positions.get(id); });
     });
-    const out = core._malloc(matrix.size);
+    const out = core._malloc(position.size);
     try {
-        for (const e of entities) {
-            assert.equal(abi.ge_field_get(e, transform.typeId, transform.fields.indexOf(matrix), out), kOk, lastError());
-            assert.equal(new Float32Array(core.HEAPU8.buffer, out, 16)[12], e, `entity ${e}'s write did not land`);
+        for (const [e, index] of positions) {
+            assert.equal(abi.ge_field_get(e, transform.typeId, transform.fields.indexOf(position), out), kOk, lastError());
+            assert.equal(new Float64Array(core.HEAPU8.buffer, out, 3)[0], 1e9 + 0.25 + index, `entity ${entityText(e)}'s write did not land`);
         }
     } finally {
         core._free(out);
     }
     entities.forEach((e, i) => assert.ok(core._smoke_column_version(e, transform.typeId) > versionsBefore[i],
-        `entity ${e}'s Transform column was not stamped by the write query`));
+        `entity ${entityText(e)}'s Transform column was not stamped by the write query`));
     for (const e of entities) abi.ge_entity_destroy(e);
 });
 
@@ -858,4 +978,63 @@ test('the facade over the module: a second scene.load waits for the first to set
     const instantiate = calls.indexOf('ge_instantiate_model');
     assert.equal(loads.length, 2);
     assert.ok(instantiate > loads[0] && instantiate < loads[1], 'the second ge_load_asset ran before the first load settled');
+});
+
+function near3(actual, expected, tolerance, what) {
+    actual.forEach((value, i) => assert.ok(Math.abs(value - expected[i]) <= tolerance, `${what}: [${actual}] is not [${expected}]`));
+}
+
+test('the facade over the module: a position keeps its doubles, the basis is in the engine\'s order, and bounds compose both', async () => {
+    boot();
+    const facade = path.join(repoRoot, 'Apps', 'WebLibrary', 'ts', 'dist');
+    const { createEngine } = await import(pathToFileURL(path.join(facade, 'src', 'engine.js')).href);
+    const { FakeHost, fakeCanvas } = await import(pathToFileURL(path.join(facade, 'test', 'harness.js')).href);
+    const facadeAbi = { get HEAPU8() { return core.HEAPU8; }, _malloc: abi._malloc, _free: abi._free, ge_create: async () => kOk, ge_resize: () => kOk };
+    for (const name of ['ge_tick', 'ge_update_assets', 'ge_shutdown', 'ge_entity_create', 'ge_entity_bounds', 'ge_entity_destroy',
+        'ge_entity_parent', 'ge_entity_children', 'ge_component_add', 'ge_component_remove', 'ge_component_has', 'ge_field_get',
+        'ge_field_set', 'ge_reflection_json', 'ge_last_error']) {
+        facadeAbi[name] = abi[name];
+    }
+    const engine = await createEngine({ canvas: fakeCanvas() }, new FakeHost(), async () => facadeAbi, { version: '0.0.0', fingerprint: null });
+    // 1e9 + 0.25 has no float32 form: a position or a bounds box narrowed anywhere loses the quarter.
+    const anchor = 1e9 + 0.25;
+    const out = core._malloc(24);
+    // Where the engine itself puts the entity's local point (x, y, z).
+    const enginePoint = (entity, x, y, z) => {
+        assert.equal(core._smoke_transform_point(entity.engineId, x, y, z, out), 0);
+        return [...new Float64Array(core.HEAPU8.buffer, out, 3)];
+    };
+    try {
+        const box = engine.scene.create('box');
+        box.transform.position.set(anchor, 0, 0);
+        assert.equal(box.transform.position.x, anchor);
+        assert.deepEqual(enginePoint(box, 0, 0, 0), [anchor, 0, 0], 'the engine reads another position');
+
+        // The facade's turn, judged by the engine: rotateY(90) turns local +Z onto +X.
+        box.transform.rotateY(90);
+        near3(enginePoint(box, 0, 0, 1), [anchor + 1, 0, 0], 1e-6, 'local +Z');
+        near3(enginePoint(box, 1, 0, 0), [anchor, 0, -1], 1e-6, 'local +X');
+
+        // A turn about an oblique axis with an uneven scale, written by the engine: every element
+        // of the basis differs from its transposed partner, so the facade reads the scale only in the engine's order.
+        assert.equal(core._smoke_set_rotation_scale(box.engineId, 1, 2, 3, 40, 1, 2, 3), 0);
+        const { scale, rotation } = box.transform;
+        near3([scale.x, scale.y, scale.z], [1, 2, 3], 1e-5, 'the scale the engine wrote');
+        const axes = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+        const before = axes.map((axis) => enginePoint(box, ...axis));
+        rotation.set(rotation.x, rotation.y, rotation.z);
+        axes.forEach((axis, i) => near3(enginePoint(box, ...axis), before[i], 1e-5, `axis ${i} after the facade wrote its own rotation back`));
+
+        // Bounds: a box the engine holds (set here as a mesh would) at center (1, 0, 0), half (1, 2, 3).
+        const lamp = engine.scene.create('lamp');
+        lamp.transform.position.set(anchor, 0, 0);
+        lamp.transform.rotateY(90);
+        assert.equal(core._smoke_set_local_bounds(lamp.engineId, 1, 0, 0, 1, 2, 3), 0);
+        const bounds = lamp.bounds;
+        near3([bounds.center.x, bounds.center.y, bounds.center.z], enginePoint(lamp, 1, 0, 0), 1e-6, 'the bounds center');
+        near3([bounds.center.x, bounds.center.y, bounds.center.z], [anchor, 0, -1], 1e-6, 'the bounds center');
+        near3([bounds.size.x, bounds.size.y, bounds.size.z], [6, 4, 2], 1e-5, 'the bounds size');
+    } finally {
+        core._free(out);
+    }
 });

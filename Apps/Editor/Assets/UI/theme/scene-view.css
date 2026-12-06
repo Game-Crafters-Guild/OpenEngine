@@ -134,20 +134,7 @@
     box-shadow: inset 0 0 0 1px rgba(98, 183, 255, 0.55);
 }
 
-/* ======================================
-   Toolbar & it's widgets
-   ====================================== */
-.sceneview-toolbar {
-    display: flex;
-    align-items: center;
-    padding: 0 8px;
-    height: 36px;
-    min-height: 32px;
-    background-color: #252525; /* same as panel: ui_color_bg_panel */
-    flex-shrink: 0;
-    gap: 8px; /* space between toolboxes */
-    position: relative;
-}
+/* .sceneview-toolbar lives in panels/SceneViewPanel.css. */
 
 /* ======================================
    Camera Bookmarks Widget
@@ -156,6 +143,10 @@
     display: flex;
     flex-direction: row;
     align-items: center;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 100%;
+    margin-right: auto;
     gap: 4px;
     padding-right: 8px;
 }
@@ -163,7 +154,10 @@
 .camera-bookmarks-row {
     display: flex;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
+    min-width: 0;
+    max-width: 100%;
     gap: 4px;
 
     --camera-bookmark-idle-opacity: 0.24;

@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -17,6 +19,7 @@
 #include "ECS/Query.h"
 #include "ECS/ChangeFilter.h"
 #include "ECS/ECSTemplates.h"
+#include "ECSModules/Rendering/Systems/TransformHierarchyLateSystem.h"
 #include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Mathematics/MatrixOps.h"
@@ -124,6 +127,20 @@ TEST(TransformMathTests, FromMatrix4x4_RefusesAProjectiveBottomRow)
     EXPECT_EQ(affine.Position, WorldPosition{});
 }
 
+// The assert reads only the bottom row. Engine callers pass poses that no check makes finite, so a NaN above the
+// bottom row is copied as it is, and the process does not stop.
+TEST(TransformMathTests, FromMatrix4x4_CopiesAValueThatIsNotFiniteAboveTheBottomRow)
+{
+    Mathematics::Matrix4x4 poisoned = Mathematics::Matrix4x4::Identity();
+    poisoned[3][0] = std::numeric_limits<float>::quiet_NaN();
+    poisoned[1][1] = std::numeric_limits<float>::infinity();
+    const Transform copied = Transform::FromMatrix4x4(poisoned);
+    EXPECT_TRUE(std::isnan(copied.Position.X));
+    EXPECT_EQ(copied.Position.Y, 0.0);
+    EXPECT_TRUE(std::isinf(copied.Basis[1].y));
+    EXPECT_EQ(copied.Basis[0].x, 1.0f);
+}
+
 TEST(TransformMathTests, FromTRS_GetRotationMatchesInput)
 {
     const float kHalfPi = 1.57079632679f;
@@ -163,9 +180,9 @@ TEST(TransformMathTests, FromTRS_GetRotationRoundTripsCompoundRotations)
     }
 }
 
-// The Basic3D template ships this literal; it must be the engine's own
-// Euler-to-quaternion output, unit-norm. A hand-derived value with a dropped
-// component denormalizes the rotation basis FromTRS builds from it.
+// The rotation line of the default sun, which the bench generator writes, is the
+// engine's own Euler-to-quaternion output and unit-norm. A hand-derived value
+// with a dropped component denormalizes the basis that FromTRS builds from it.
 TEST(TransformMathTests, DefaultSunSceneLiteralMatchesEulerComposition)
 {
     const Quaternion q = QuaternionFromEulerXYZDegrees(
@@ -571,6 +588,20 @@ TEST(TransformMathTests, Hierarchy_FirstResolveMarksEveryPoseResolved)
     for (ECS::Entity* entity : {&root, &parent, &child})
         EXPECT_EQ(world.GetComponent<WorldTransform>(entity->GetHandle())->Version, 1u)
             << "an identity pose stayed unresolved, or a still frame bumped it again";
+}
+
+// Version 0 beside a Transform holds no pose; Version 0 with no Transform is the entity's pose, and
+// a resolved Version holds the pose either way.
+TEST(TransformMathTests, WorldTransform_HoldsPoseUnlessUnresolvedBesideATransform)
+{
+    WorldTransform unresolved{};
+    EXPECT_FALSE(unresolved.HoldsPose(true));
+    EXPECT_TRUE(unresolved.HoldsPose(false));
+
+    WorldTransform resolved{};
+    resolved.Version = 1u;
+    EXPECT_TRUE(resolved.HoldsPose(true));
+    EXPECT_TRUE(resolved.HoldsPose(false));
 }
 
 // A grandchild of a root at 300 km resolves to the exact sum of the three local
@@ -1341,6 +1372,184 @@ TEST(TransformMathTests, Hierarchy_GrandchildFollowsRootAfterDirectWorldWrite)
     hierarchy.Update(world, 0.0f);
     EXPECT_DOUBLE_EQ(child.Get<WorldTransform>()->Position.Y, 9.0);
     EXPECT_DOUBLE_EQ(grandchild.Get<WorldTransform>()->Position.Y, 11.0);
+}
+
+namespace
+{
+    // A root at the origin with a child 1 m up and a grandchild 2 m above the child, resolved once by
+    // `hierarchy`.
+    struct LatePassChain
+    {
+        LatePassChain(ECS::World& world, Engine::Renderer::TransformHierarchySystem& hierarchy)
+            : root(world.Create(Transform{})),
+              child(world.Create(Transform::FromTRS({0.0, 1.0, 0.0}, Quaternion{}, {1, 1, 1}), Parent{root.GetHandle()})),
+              grandchild(world.Create(Transform::FromTRS({0.0, 2.0, 0.0}, Quaternion{}, {1, 1, 1}),
+                                      Parent{child.GetHandle()}))
+        {
+            hierarchy.Update(world, 0.0f);
+        }
+
+        // Moves the root to height `y` as a direct writer does after the hierarchy.
+        void MoveRootDirectly(ECS::World& world, double y)
+        {
+            root.GetForWrite<Transform>()->Position.Y = y;
+            auto* composed = root.GetForWrite<WorldTransform>();
+            composed->Position.Y = y;
+            BumpWorldTransform(world, root.GetHandle(), *composed);
+        }
+
+        ECS::Entity root;
+        ECS::Entity child;
+        ECS::Entity grandchild;
+    };
+}
+
+// A plain world has no dirty feed, as every world but the engine's primary one. The late pass reads the
+// cached composed Version, so it moves the subtree of a root that a writer moved after the hierarchy, in
+// the same frame, and the next update has nothing left to walk.
+TEST(TransformMathTests, Hierarchy_LatePassComposesChildrenOfARootMovedAfterTheUpdate)
+{
+    ECS::World world;
+    ASSERT_FALSE(world.IsComponentDirtyFeedEnabledFor(ECS::GetComponentTypeId<WorldTransform>()));
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(world, hierarchy);
+    ASSERT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 3.0);
+
+    chain.MoveRootDirectly(world, 8.0);
+    late.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 9.0);
+    EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 11.0);
+
+    hierarchy.Update(world, 0.0f);
+    EXPECT_EQ(hierarchy.GetLastPropagatedNodeCount(), 0u) << "the next update walked the subtree again";
+}
+
+// In a frame where no root moved after the hierarchy, the late pass bumps no Version and stamps no chunk.
+TEST(TransformMathTests, Hierarchy_LatePassWritesNothingWhenNoRootMoved)
+{
+    ECS::World world;
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(world, hierarchy);
+    chain.root.GetForWrite<Transform>()->Position.Y = 5.0;
+    hierarchy.Update(world, 0.0f);
+    ASSERT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 6.0);
+
+    const uint32 childVersion = chain.child.Get<WorldTransform>()->Version;
+    const uint32 grandchildVersion = chain.grandchild.Get<WorldTransform>()->Version;
+    const uint64 gate = world.GetGlobalSystemVersion();
+    late.Update(world, 0.0f);
+    EXPECT_EQ(chain.child.Get<WorldTransform>()->Version, childVersion);
+    EXPECT_EQ(chain.grandchild.Get<WorldTransform>()->Version, grandchildVersion);
+    EXPECT_TRUE(EntitiesStampedSince(world, gate).empty()) << "the late pass stamped a WorldTransform chunk";
+}
+
+// A root that moved only before the update: the flat pass's own stamps do not open the late pass, so it reads no
+// row. With the change filter off it reads every root by design, and only the pose is checked.
+TEST(TransformMathTests, Hierarchy_LatePassReadsNoRowWhenARootMovedOnlyBeforeTheUpdate)
+{
+    ECS::World world;
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(world, hierarchy);
+    chain.root.GetForWrite<Transform>()->Position.Y = 5.0;
+    hierarchy.Update(world, 0.0f);
+    late.Update(world, 0.0f);
+
+    if (ECS::ChangeFilter::Enabled())
+        EXPECT_EQ(hierarchy.GetLastLateReadCount(), 0u) << "the flat pass's stamps opened the late pass";
+    EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 8.0);
+}
+
+// With the change filter off the late pass trusts no gate: it reads every root, and it composes the children of a
+// root that moved after the update.
+TEST(TransformMathTests, Hierarchy_LatePassReadsEveryRootWithTheChangeFilterOff)
+{
+    if (ECS::ChangeFilter::Enabled())
+        GTEST_SKIP() << "Runs with GE_ECS_CHANGE_FILTER=0, in the ctest entry TransformMathTests_ChangeFilterOff.";
+    ECS::World world;
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(world, hierarchy);
+    hierarchy.Update(world, 0.0f);
+    late.Update(world, 0.0f);
+    EXPECT_EQ(hierarchy.GetLastLateReadCount(), 1u) << "the late pass trusted its gate with the change filter off";
+
+    chain.MoveRootDirectly(world, 8.0);
+    late.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 9.0);
+    EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 11.0);
+}
+
+// A Parent edit after the update leaves the cached topology stale, so the late pass leaves the moved
+// root's old subtree to the next update, which rebuilds it.
+TEST(TransformMathTests, Hierarchy_LatePassLeavesAParentEditToTheNextUpdate)
+{
+    ECS::World world;
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(world, hierarchy);
+    auto other = world.Create(Transform::FromTRS({0.0, 20.0, 0.0}, Quaternion{}, {1, 1, 1}));
+    hierarchy.Update(world, 0.0f);
+
+    chain.MoveRootDirectly(world, 8.0);
+    chain.grandchild.GetForWrite<Parent>()->Entity = other.GetHandle();
+    late.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 1.0) << "the late pass walked a stale topology";
+
+    hierarchy.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 9.0);
+    EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 22.0);
+}
+
+// A destroy after the update moves the root's row in its chunk, and a new entity with another pose and Version
+// takes the row the root left. The cached root pointer reads that entity, so the late pass leaves the subtree
+// to the next update.
+TEST(TransformMathTests, Hierarchy_LatePassLeavesAMovedRowToTheNextUpdate)
+{
+    ECS::World world;
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    auto rowBeforeRoot = world.Create(Transform{});
+    LatePassChain chain(world, hierarchy);
+
+    world.DestroyEntityImmediate(rowBeforeRoot.GetHandle());
+    WorldTransform placed{};
+    placed.Position.Y = 50.0;
+    placed.Version = 7u;
+    world.Create(Transform::FromTRS({0.0, 50.0, 0.0}, Quaternion{}, {1, 1, 1}), placed);
+    chain.MoveRootDirectly(world, 8.0);
+    late.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 1.0) << "the late pass read a row the root left";
+
+    hierarchy.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 9.0);
+}
+
+// One hierarchy can serve two worlds in turn. The late pass for the second world leaves the cache of the first
+// alone, also when both worlds were built the same way.
+TEST(TransformMathTests, Hierarchy_LatePassLeavesTheCacheOfAnotherWorld)
+{
+    ECS::World resolved;
+    ECS::World other;
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(resolved, hierarchy);
+    auto otherRoot = other.Create(Transform{});
+    auto otherChild = other.Create(Transform::FromTRS({0.0, 1.0, 0.0}, Quaternion{}, {1, 1, 1}), Parent{otherRoot.GetHandle()});
+    other.Create(Transform::FromTRS({0.0, 2.0, 0.0}, Quaternion{}, {1, 1, 1}), Parent{otherChild.GetHandle()});
+
+    chain.MoveRootDirectly(resolved, 8.0);
+    late.Update(other, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 1.0) << "the late pass walked another world's cache";
 }
 
 // A spawned Parent-holder rebuilds the topology, and the rebuild resets the flat pass's gate, so both passes

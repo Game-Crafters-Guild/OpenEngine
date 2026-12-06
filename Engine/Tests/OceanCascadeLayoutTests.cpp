@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include "Engine/Rendering/RenderOrigin.h"
+#include "Mathematics/WorldPosition.h"
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanClipSim.h"
 #include "Ocean/OceanRenderFeature.h"
 #include "Ocean/OceanSplineRaster.h"
@@ -13,10 +16,13 @@
 #include "Rendering/Materials/Shader/ShaderReflection.h"
 #include "StagedTestPaths.h"
 #include "TestDeviceHelper.h"
+#include "OceanPatternFrame.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 using namespace GameEngine;
@@ -205,7 +211,7 @@ class OceanCascadeLayoutTest : public ::testing::Test
         float bounds[4] = {};
         EXPECT_TRUE(raster.ClipBoundsXZ(bounds[0], bounds[1], bounds[2], bounds[3]));
         clip.SetSplineBounds(true, bounds[0], bounds[1], bounds[2], bounds[3]);
-        EXPECT_TRUE(clip.BeginFrame(cameraX, 0.0f));
+        EXPECT_TRUE(clip.BeginFrame(OceanSnapEye{OceanAnchor{}, cameraX, 0.0f}));
 
         RenderGraph::RGResourcePool persistent(m_Device.get());
         RenderGraph::RGTransientPool transient(m_Device.get());
@@ -282,6 +288,34 @@ class OceanCascadeLayoutTest : public ::testing::Test
     TextureViewHandle m_View{};
     SamplerHandle m_Sampler{};
 };
+
+// Expects every origin of `moved`, a layout of `stored` taken from `anchor` into `view`, composed with the view's
+// sector origin, to be the world origin of `stored` within half a unit in the last place; texels and scales keep
+// their bits.
+void ExpectSameWorldOrigins(const OceanCascadeLayoutGPU& stored, const OceanAnchor& anchor,
+                            const OceanCascadeLayoutGPU& moved, const OceanAnchor& view)
+{
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(anchor);
+    const Mathematics::WorldPosition viewOrigin = OceanAnchorOrigin(view);
+    ASSERT_GT(stored.LodCount, 2u);
+    ASSERT_EQ(moved.LodCount, stored.LodCount);
+    for (uint32_t lod = 0; lod < stored.LodCount; ++lod)
+    {
+        const Mathematics::Vector4& from = stored.CascadeOriginScale[lod];
+        const Mathematics::Vector4& to = moved.CascadeOriginScale[lod];
+        for (uint32_t axis = 0; axis < 2u; ++axis)
+        {
+            const double fromOrigin = axis == 0u ? anchorOrigin.X : anchorOrigin.Z;
+            const double toOrigin = axis == 0u ? viewOrigin.X : viewOrigin.Z;
+            const float magnitude = std::abs(to[axis]);
+            const double halfUlp = 0.5 * static_cast<double>(std::nextafter(magnitude, INFINITY) - magnitude);
+            EXPECT_LE(std::abs((toOrigin + to[axis]) - (fromOrigin + from[axis])), halfUlp) << "lod " << lod;
+        }
+        EXPECT_EQ(to[2], from[2]);
+        EXPECT_EQ(to[3], from[3]);
+    }
+}
+
 } // namespace
 
 // The clip cascade and the foam cascade snap to the camera on different frames,
@@ -491,13 +525,13 @@ TEST_F(OceanCascadeLayoutTest, SampledCascadeLayoutsTakesEachSimsOwnLayout)
     ASSERT_TRUE(feature.GetClip().Initialize(device));
     ASSERT_TRUE(feature.GetAlbedo().Initialize(device));
     // Each sim snapped to a different camera, as when they snap on different frames.
-    feature.GetFoamSim().BeginFrame(-1000.0f, 0.0f);
-    feature.GetSeabedDepth().BeginFrame(-600.0f, 0.0f);
-    feature.GetFlow().BeginFrame(-200.0f, 0.0f);
-    feature.GetDynWaves().BeginFrame(200.0f, 0.0f);
-    feature.GetWaveMask().BeginFrame(600.0f, 0.0f);
-    feature.GetClip().BeginFrame(1000.0f, 0.0f);
-    feature.GetAlbedo().BeginFrame(1400.0f, 0.0f);
+    feature.GetFoamSim().BeginFrame(OceanSnapEye{OceanAnchor{}, -1000.0f, 0.0f});
+    feature.GetSeabedDepth().BeginFrame(OceanSnapEye{OceanAnchor{}, -600.0f, 0.0f});
+    feature.GetFlow().BeginFrame(OceanSnapEye{OceanAnchor{}, -200.0f, 0.0f});
+    feature.GetDynWaves().BeginFrame(OceanSnapEye{OceanAnchor{}, 200.0f, 0.0f});
+    feature.GetWaveMask().BeginFrame(OceanSnapEye{OceanAnchor{}, 600.0f, 0.0f});
+    feature.GetClip().BeginFrame(OceanSnapEye{OceanAnchor{}, 1000.0f, 0.0f});
+    feature.GetAlbedo().BeginFrame(OceanSnapEye{OceanAnchor{}, 1400.0f, 0.0f});
     const std::array<const OceanCascadeLayoutGPU*, kSampledCascades> own{
         &feature.GetFoamSim().GetFoamLayout(), &feature.GetSeabedDepth().GetLayout(),
         &feature.GetFlow().GetLayout(),        &feature.GetDynWaves().GetLayout(),
@@ -507,7 +541,7 @@ TEST_F(OceanCascadeLayoutTest, SampledCascadeLayoutsTakesEachSimsOwnLayout)
     OceanRenderFeature::SampledCascadeAvailability available{};
     for (uint32_t index = 0; index < kSampledCascades; ++index)
         available.Available[index] = true;
-    const OceanSampledCascadeLayoutsGPU all = feature.SampledCascadeLayouts(available);
+    const OceanSampledCascadeLayoutsGPU all = feature.SampledCascadeLayouts(available, OceanAnchor{});
     for (uint32_t index = 0; index < kSampledCascades; ++index)
     {
         SCOPED_TRACE(::testing::Message() << "cascade " << index);
@@ -519,7 +553,7 @@ TEST_F(OceanCascadeLayoutTest, SampledCascadeLayoutsTakesEachSimsOwnLayout)
 
     available[OceanSampledCascade::Albedo] = false;
     feature.SetLodCountLimit(2);
-    const OceanSampledCascadeLayoutsGPU limited = feature.SampledCascadeLayouts(available);
+    const OceanSampledCascadeLayoutsGPU limited = feature.SampledCascadeLayouts(available, OceanAnchor{});
     EXPECT_EQ(limited[OceanSampledCascade::Albedo].LodCount, 0u);
     for (uint32_t index = 0; index < kSampledCascades; ++index)
     {
@@ -531,6 +565,113 @@ TEST_F(OceanCascadeLayoutTest, SampledCascadeLayoutsTakesEachSimsOwnLayout)
         EXPECT_EQ(std::memcmp(limited.Layouts[index].CascadeOriginScale, own[index]->CascadeOriginScale,
                               sizeof(own[index]->CascadeOriginScale)),
                   0);
+    }
+}
+
+// A view in another sector reads every camera-snapped layout, the combined layout and the water-material
+// footprints in its own frame. Each moves from the anchor it was written in by the exact sector step, rounded
+// once, so its origin composed with the view's sector origin is its world origin within half a unit in the last
+// place. In the frame of its anchor each upload is the stored one, byte for byte (guard (a) at sector (0,0)).
+TEST_F(OceanCascadeLayoutTest, AViewInAnotherSectorReadsEveryLayoutAndFootprintInItsOwnFrame)
+{
+    OceanRenderFeature feature;
+    IDevice* device = m_Device.get();
+    ASSERT_TRUE(feature.GetFoamSim().Initialize(device));
+    ASSERT_TRUE(feature.GetSeabedDepth().Initialize(device));
+    ASSERT_TRUE(feature.GetFlow().Initialize(device));
+    ASSERT_TRUE(feature.GetDynWaves().Initialize(device));
+    ASSERT_TRUE(feature.GetWaveMask().Initialize(device));
+    ASSERT_TRUE(feature.GetClip().Initialize(device));
+    ASSERT_TRUE(feature.GetAlbedo().Initialize(device));
+    ASSERT_TRUE(feature.GetCombineSim().Initialize(device));
+    // Each array keeps the anchor of its own last snap: two of them snapped before a sector crossing.
+    constexpr OceanAnchor kAnchor{293, -294};
+    constexpr OceanAnchor kBefore{292, -294};
+    constexpr OceanAnchor kView{294, -293};
+    const OceanAnchor written[kSampledCascades] = {kAnchor, kBefore, kAnchor, kAnchor, kBefore, kAnchor, kAnchor};
+    feature.GetFoamSim().BeginFrame(OceanSnapEye{written[0], 12.37f, -19.83f});
+    feature.GetSeabedDepth().BeginFrame(OceanSnapEye{written[1], 1036.37f, -19.83f});
+    feature.GetFlow().BeginFrame(OceanSnapEye{written[2], 12.37f, -19.83f});
+    feature.GetDynWaves().BeginFrame(OceanSnapEye{written[3], 12.37f, -19.83f});
+    feature.GetWaveMask().BeginFrame(OceanSnapEye{written[4], 1036.37f, -19.83f});
+    feature.GetClip().BeginFrame(OceanSnapEye{written[5], 12.37f, -19.83f});
+    feature.GetAlbedo().BeginFrame(OceanSnapEye{written[6], 12.37f, -19.83f});
+    feature.GetCombineSim().BeginFrame(OceanSnapEye{kAnchor, 12.37f, -19.83f});
+    const std::array<const OceanCascadeLayoutGPU*, kSampledCascades> own{
+        &feature.GetFoamSim().GetFoamLayout(), &feature.GetSeabedDepth().GetLayout(),
+        &feature.GetFlow().GetLayout(),        &feature.GetDynWaves().GetLayout(),
+        &feature.GetWaveMask().GetLayout(),    &feature.GetClip().GetLayout(),
+        &feature.GetAlbedo().GetLayout()};
+
+    OceanRenderFeature::SampledCascadeAvailability available{};
+    for (uint32_t index = 0; index < kSampledCascades; ++index)
+        available.Available[index] = true;
+    const OceanSampledCascadeLayoutsGPU folded = feature.SampledCascadeLayouts(available, kView);
+    for (uint32_t index = 0; index < kSampledCascades; ++index)
+    {
+        SCOPED_TRACE(::testing::Message() << "cascade " << index);
+        ExpectSameWorldOrigins(*own[index], written[index], folded.Layouts[index], kView);
+    }
+    {
+        SCOPED_TRACE("combine");
+        ExpectSameWorldOrigins(feature.GetCombineSim().GetLayout(), kAnchor,
+                               feature.GetCombineSim().LayoutInAnchor(kView), kView);
+    }
+    const OceanCascadeLayoutGPU combineInItsAnchor = feature.GetCombineSim().LayoutInAnchor(kAnchor);
+    EXPECT_EQ(std::memcmp(&combineInItsAnchor, &feature.GetCombineSim().GetLayout(), sizeof(OceanCascadeLayoutGPU)),
+              0);
+
+    OceanWaterMaterialGPU material{};
+    material.Bounds = Mathematics::Vector4(-40.25f, 10.5f, 60.75f, 90.125f);
+    material.Points[0] = Mathematics::Vector4(-40.25f, 10.5f, 0.0f, 0.0f);
+    material.Points[1] = Mathematics::Vector4(60.75f, 10.5f, 0.0f, 0.0f);
+    material.Points[2] = Mathematics::Vector4(10.0f, 90.125f, 0.0f, 0.0f);
+    material.PointCount = 3.0f;
+    material.Priority = 7;
+    feature.SetAnchor(kAnchor);
+    feature.SetWaterMaterials({material});
+    RenderGraph::RGResourcePool persistent(device);
+    RenderGraph::RGTransientPool transient(device);
+    RenderGraph::RGUploadRing ring(device, 2, 262144);
+    RenderGraph::RGFrame frame(device, &persistent, &transient, &ring);
+    frame.BeginFrame(0);
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(kAnchor);
+    const Mathematics::WorldPosition viewOrigin = OceanAnchorOrigin(kView);
+    for (const OceanAnchor& viewFrame : {kAnchor, kView})
+    {
+        SCOPED_TRACE(::testing::Message() << "materials in frame x " << viewFrame.SectorX);
+        uint64 bytes = 0;
+        const auto upload = feature.UploadWaterMaterials(frame, viewFrame, bytes);
+        ASSERT_TRUE(upload.Valid());
+        ASSERT_EQ(bytes, 16u + sizeof(OceanWaterMaterialGPU));
+        EXPECT_EQ(static_cast<const uint32*>(upload.Ptr)[0], 1u);
+        OceanWaterMaterialGPU uploaded{};
+        std::memcpy(&uploaded, static_cast<const uint8*>(upload.Ptr) + 16u, sizeof(uploaded));
+        const OceanScalePatternFrameGPU ownFrame =
+            ComputeOceanScalePatternFrame(viewFrame, material.Surface[1], material.FoamDetail[1]);
+        EXPECT_EQ(std::memcmp(&uploaded.PatternFrame, &ownFrame, sizeof(ownFrame)), 0)
+            << "the record carries the view's pattern frame at the material's own scales";
+        if (viewFrame == kAnchor)
+        {
+            EXPECT_EQ(std::memcmp(&uploaded, &material, offsetof(OceanWaterMaterialGPU, PatternFrame)), 0);
+            continue;
+        }
+        // The test footprint holds values that move by whole sectors without rounding.
+        for (uint32_t corner = 0; corner < 2u; ++corner)
+        {
+            EXPECT_EQ(viewOrigin.X + uploaded.Bounds[2 * corner], anchorOrigin.X + material.Bounds[2 * corner]);
+            EXPECT_EQ(viewOrigin.Z + uploaded.Bounds[2 * corner + 1],
+                      anchorOrigin.Z + material.Bounds[2 * corner + 1]);
+        }
+        for (uint32_t point = 0; point < 3u; ++point)
+        {
+            EXPECT_EQ(viewOrigin.X + uploaded.Points[point][0], anchorOrigin.X + material.Points[point][0]);
+            EXPECT_EQ(viewOrigin.Z + uploaded.Points[point][1], anchorOrigin.Z + material.Points[point][1]);
+        }
+        EXPECT_EQ(std::memcmp(&uploaded.PointCount, &material.PointCount,
+                              offsetof(OceanWaterMaterialGPU, PatternFrame) - offsetof(OceanWaterMaterialGPU, PointCount)),
+                  0)
+            << "only the footprint and the pattern frame change";
     }
 }
 
@@ -566,4 +707,98 @@ TEST_F(OceanCascadeLayoutTest, DistantWaterDoesNotCoarsenTheCameraLayers)
     EXPECT_FLOAT_EQ(read[1], kWater) << "on the river, 200 m from the camera";
     EXPECT_FLOAT_EQ(read[2], kClipped) << "beside the river";
     EXPECT_FLOAT_EQ(read[3], kClipped) << "at the camera, no water authored";
+}
+
+// The uniform block at set 0, binding 0 of a staged compute shader; empty when the shader does not
+// load, reflect or hold that block.
+std::optional<BlockLayout> ReflectComputeParamsBlock(const char* fileName)
+{
+    const auto bytes = LoadProbe(fileName);
+    if (bytes.empty() || bytes.size() % sizeof(uint32_t) != 0u)
+        return std::nullopt;
+    std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    StageReflectionResult stage{};
+    ReflectionOptions options{};
+    std::string error;
+    if (!ReflectSpirv(ShaderStageKind::Compute, words.data(), words.size(), options, stage, &error))
+        return std::nullopt;
+    const auto meta = MergeStages({stage});
+    for (const auto& set : meta.Sets)
+    {
+        if (set.Set != 0u)
+            continue;
+        for (const auto& binding : set.Bindings)
+            if (binding.Binding == 0u && binding.Block)
+                return *binding.Block;
+    }
+    return std::nullopt;
+}
+
+// The combine block is one packed mirror of OceanCombineParamsGPU: every member starts where the
+// previous one ended, the embedded cascade layout starts at the CPU struct's Cascade offset, and
+// the block ends where the CPU struct ends.
+TEST(OceanCombineParamsBlock, ReflectedBlockMatchesTheUploadedStruct)
+{
+    const std::optional<BlockLayout> reflected = ReflectComputeParamsBlock("ocean_combine.comp.spv");
+    ASSERT_TRUE(reflected.has_value());
+    const BlockLayout* block = &*reflected;
+    EXPECT_EQ(block->Size, sizeof(OceanCombineParamsGPU));
+    uint32_t cursor = 0;
+    for (const auto& member : block->Members)
+    {
+        EXPECT_EQ(member.Offset, cursor) << member.Name;
+        if (member.Name == "uCascadeOriginScale")
+            EXPECT_EQ(member.Offset, offsetof(OceanCombineParamsGPU, Cascade));
+        if (member.Name == "uPatternOffsetX")
+            EXPECT_EQ(member.Offset, offsetof(OceanCombineParamsGPU, PatternOffsetX));
+        cursor += member.Size;
+    }
+    EXPECT_EQ(cursor, sizeof(OceanCombineParamsGPU));
+}
+
+// The wave-mask block ends with the local waves' anchor phases, where the CPU struct holds them.
+TEST(OceanWaveMaskParamsBlock, ReflectedBlockMatchesTheUploadedStruct)
+{
+    const std::optional<BlockLayout> block = ReflectComputeParamsBlock("ocean_wavemask_sim.comp.spv");
+    ASSERT_TRUE(block.has_value());
+    EXPECT_EQ(block->Size, sizeof(OceanWaveMaskParamsGPU));
+    bool foundSourcePhases = false;
+    bool foundPolygonPhases = false;
+    for (const auto& member : block->Members)
+    {
+        if (member.Name == "uSourceWavePhases")
+        {
+            foundSourcePhases = true;
+            EXPECT_EQ(member.Offset, offsetof(OceanWaveMaskParamsGPU, SourceWavePhases));
+        }
+        if (member.Name == "uPolygonWavePhases")
+        {
+            foundPolygonPhases = true;
+            EXPECT_EQ(member.Offset, offsetof(OceanWaveMaskParamsGPU, PolygonWavePhases));
+        }
+    }
+    EXPECT_TRUE(foundSourcePhases);
+    EXPECT_TRUE(foundPolygonPhases);
+}
+
+// The underwater pass and the light shafts read the wave mask at positions in the view's ocean frame: the layout
+// they get for a camera 300 km out is the mask's layout moved into the camera's sector, not the world frame's.
+TEST_F(OceanCascadeLayoutTest, TheWaveMaskLayoutOfAViewIsInTheViewsSector)
+{
+    OceanRenderFeature feature;
+    ASSERT_TRUE(feature.GetWaveMask().Initialize(m_Device.get()));
+    constexpr OceanAnchor kAnchor{293, -294};
+    constexpr OceanAnchor kView{294, -294};
+    feature.GetWaveMask().BeginFrame(OceanSnapEye{kAnchor, 1036.37f, -19.83f});
+    const Mathematics::WorldPosition viewOrigin = OceanAnchorOrigin(kView);
+    CameraData camera{};
+    Engine::Renderer::SetCameraEye(camera, {viewOrigin.X + 12.37, 6.21, viewOrigin.Z - 19.83});
+    ASSERT_EQ(OceanCameraSector(camera), kView);
+
+    const OceanCascadeLayoutGPU inView = feature.GetWaveMask().LayoutInAnchor(kView);
+    const OceanCascadeLayoutGPU inWorld = feature.GetWaveMask().LayoutInAnchor(OceanAnchor{});
+    ASSERT_NE(std::memcmp(&inView, &inWorld, sizeof(OceanCascadeLayoutGPU)), 0);
+    const OceanCascadeLayoutGPU got = feature.GetWaveMaskLayoutForView(camera);
+    EXPECT_EQ(std::memcmp(&got, &inView, sizeof(OceanCascadeLayoutGPU)), 0);
 }

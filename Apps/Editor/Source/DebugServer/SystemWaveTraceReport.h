@@ -32,4 +32,10 @@ struct SystemWaveTraceContext
 nlohmann::json BuildSystemWaveTraceReport(std::span<const ECS::SystemWaveTrace::Frame> frames,
                                           const SystemWaveTraceContext& context);
 
+// The get_ecs_wave_trace request on `trace`. `enabled` true arms the trace and clears its ring, also
+// when it is armed already; false disarms it; left out, the trace stays as it is. The reply covers
+// the newest `window` frames and describes the newest `frames` of them one by one.
+nlohmann::json RunSystemWaveTraceRequest(ECS::SystemWaveTrace& trace, const nlohmann::json& params,
+                                         std::span<const std::string> systemNames);
+
 } // namespace GameEngine::Editor

@@ -1,5 +1,6 @@
 #include "LoreCommandExecutor.h"
 #include "VCSIntegration/VCSCommandExecutor.h"
+#include "Platform/Process.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -8,10 +9,6 @@
 #include <iterator>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace GameEngine
 {
@@ -41,7 +38,8 @@ LoreCommandExecutor::Result Run(const std::filesystem::path& loreExecutable,
     {
         LoreCommandExecutor::Result result;
         result.success = false;
-        result.error = "Lore executable not found";
+        result.error = "Lore was not found in a PATH folder or in its install folder. Install Lore, put the folder of "
+                       "lore.exe on PATH, or set the full path of lore.exe in the version control settings.";
         return result;
     }
 
@@ -84,10 +82,9 @@ std::filesystem::path LoreCommandExecutor::FindLoreExecutable()
     // The fallbacks are those scripts' defaults (~/.local/bin, %USERPROFILE%\bin)
     // and the documented from-source destinations (/usr/local/bin, ~/bin).
 #ifdef _WIN32
-    wchar_t lorePath[MAX_PATH];
-    const DWORD found = SearchPathW(nullptr, L"lore.exe", nullptr, MAX_PATH, lorePath, nullptr);
-    if (found > 0 && found < MAX_PATH)
-        return std::filesystem::path(lorePath);
+    // A PATH folder, never the current folder (the project root).
+    if (std::filesystem::path found = Platform::FindNativeProgramOnPath("lore"); !found.empty())
+        return found;
 
     const char* userProfile = std::getenv("USERPROFILE");
     std::vector<std::filesystem::path> candidates;

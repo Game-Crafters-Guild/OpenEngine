@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <filesystem>
 #include <string>
@@ -15,6 +17,7 @@
 #include "ECS/ModuleRegistration.h"
 #include "AssetCore/AssetTypes.h"
 #include "Audio/AudioHandles.h"
+#include "Types/FlatMap.h"
 
 namespace GameEngine {
 
@@ -25,7 +28,7 @@ struct EditorContext;
 
 namespace Platform { class Window; }
 namespace ECS { class World; struct EntityHandle; }
-namespace Editor { class UndoRedoService; class EditorChangeNotifications; class ColorPickerScope; }
+namespace Editor { class UndoRedoService; class EditorChangeNotifications; class ColorPickerScope; class EditorModuleRegistries; }
 
 // Callbacks for an inspector-initiated color picker.
 // argb is the clamped 0-255 color; intensity is the HDR multiplier from the picker (>= 1).
@@ -210,10 +213,9 @@ public:
     template<typename T>
     void RegisterComponentInspector(InspectorFn fn) {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        m_ComponentInspectors[std::type_index(typeid(T))] = fn;
-        const ECS::ComponentTypeId id = ECS::GetComponentTypeId<T>();
-        m_ComponentInspectorsById[id] = std::move(fn);
-        m_ModuleOwners[id] = ECS::GetActiveRegistrationModule();
+        const ECS::ModuleRegistrationStamp stamp = ECS::GetActiveRegistrationModule();
+        m_ComponentInspectors[std::type_index(typeid(T))] = InspectorEntry{fn, stamp};
+        m_ComponentInspectorsById[ECS::GetComponentTypeId<T>()] = InspectorEntry{std::move(fn), stamp};
     }
 
     // Register an inspector for a ComponentTypeId without a concrete ECS component type
@@ -221,8 +223,7 @@ public:
     void RegisterComponentInspectorByTypeId(ECS::ComponentTypeId id, InspectorFn fn)
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        m_ComponentInspectorsById[id] = std::move(fn);
-        m_ModuleOwners[id] = ECS::GetActiveRegistrationModule();
+        m_ComponentInspectorsById[id] = InspectorEntry{std::move(fn), ECS::GetActiveRegistrationModule()};
     }
 
     // C12 editor-kind unload refusal diagnostics: append a description of
@@ -240,11 +241,11 @@ public:
     template<typename T>
     InspectorFn* TryGetComponentInspector() {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        auto it = m_ComponentInspectors.find(std::type_index(typeid(T)));
-        if (it == m_ComponentInspectors.end()) {
+        auto entryIt = m_ComponentInspectors.find(std::type_index(typeid(T)));
+        if (entryIt == m_ComponentInspectors.end()) {
             return nullptr;
         }
-        return &it->second;
+        return &entryIt->second.Fn;
     }
 
     // Try to get a registered inspector for a component type id. Returns nullptr if none.
@@ -256,7 +257,7 @@ public:
         {
             return nullptr;
         }
-        return &it->second;
+        return &it->second.Fn;
     }
 
     // Register the banner `key` that the Inspector adds at `placement` on an entity; a second
@@ -265,16 +266,18 @@ public:
     void RegisterEntityBanner(std::string_view key, EntityBannerPlacement placement, InspectorFn fn)
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
+        const ECS::ModuleRegistrationStamp stamp = ECS::GetActiveRegistrationModule();
         for (EntityBanner& banner : m_EntityBanners)
         {
             if (banner.Key == key)
             {
                 banner.Placement = placement;
                 banner.Fn = std::move(fn);
+                banner.Module = stamp;
                 return;
             }
         }
-        m_EntityBanners.push_back({std::string(key), placement, std::move(fn)});
+        m_EntityBanners.push_back({std::string(key), placement, std::move(fn), stamp});
     }
     // The registered entity banners at `placement`, in registration order.
     std::vector<InspectorFn> GetEntityBanners(EntityBannerPlacement placement) const
@@ -292,15 +295,17 @@ public:
     void RegisterAssetSelectionRow(std::string_view key, InspectorFn fn)
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
+        const ECS::ModuleRegistrationStamp stamp = ECS::GetActiveRegistrationModule();
         for (AssetSelectionRow& row : m_AssetSelectionRows)
         {
             if (row.Key == key)
             {
                 row.Fn = std::move(fn);
+                row.Module = stamp;
                 return;
             }
         }
-        m_AssetSelectionRows.push_back({std::string(key), std::move(fn)});
+        m_AssetSelectionRows.push_back({std::string(key), std::move(fn), stamp});
     }
     // The registered asset selection rows, in registration order.
     std::vector<InspectorFn> GetAssetSelectionRows() const
@@ -318,6 +323,8 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
         m_ComponentOverrides = std::move(fn);
+        m_ComponentOverridesOwner = m_ComponentOverrides ? ECS::GetActiveRegistrationModule()
+                                                         : ECS::ModuleRegistrationStamp{};
     }
     // How `typeId` on `entity` differs from the entity's source; empty when no answerer is set.
     ComponentOverrides QueryComponentOverrides(ECS::World& world, ECS::EntityHandle entity,
@@ -336,6 +343,8 @@ public:
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
         m_OverrideMenu = std::move(fn);
+        m_OverrideMenuOwner = m_OverrideMenu ? ECS::GetActiveRegistrationModule()
+                                             : ECS::ModuleRegistrationStamp{};
     }
     // The override entries for `target`; empty when no answerer is set or the target has no difference.
     std::vector<OverrideMenuEntry> QueryOverrideMenu(const OverrideMenuTarget& target) const
@@ -351,9 +360,7 @@ public:
     void RegisterAssetInspector(AssetType type, InspectorFn fn)
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        const int key = static_cast<int>(type);
-        m_AssetInspectors[key] = std::move(fn);
-        m_AssetInspectorOwners[key] = ECS::GetActiveRegistrationModule();
+        m_AssetInspectors[static_cast<int>(type)] = InspectorEntry{std::move(fn), ECS::GetActiveRegistrationModule()};
     }
 
     // Register the pending-load header suffix for an asset type, beside its asset inspector and
@@ -361,7 +368,8 @@ public:
     void RegisterAssetLoadingSuffix(AssetType type, AssetLoadingSuffixFn fn)
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        m_AssetLoadingSuffixes[static_cast<int>(type)] = std::move(fn);
+        m_AssetLoadingSuffixes.InsertOrAssign(
+            static_cast<int>(type), AssetLoadingSuffixEntry{std::move(fn), ECS::GetActiveRegistrationModule()});
     }
 
     // The registered pending-load header suffix for an asset of `type`, or empty when none is
@@ -371,10 +379,10 @@ public:
         AssetLoadingSuffixFn fn;
         {
             std::lock_guard<std::mutex> lock(m_Mutex);
-            auto it = m_AssetLoadingSuffixes.find(static_cast<int>(type));
-            if (it == m_AssetLoadingSuffixes.end())
+            const AssetLoadingSuffixEntry* entry = m_AssetLoadingSuffixes.Find(static_cast<int>(type));
+            if (!entry)
                 return {};
-            fn = it->second;
+            fn = entry->Fn;
         }
         return fn(guid);
     }
@@ -388,35 +396,54 @@ public:
         {
             return nullptr;
         }
-        return &it->second;
+        return &it->second.Fn;
     }
 
 private:
+    friend class ::GameEngine::Editor::EditorModuleRegistries;
+
     InspectorRegistry() = default;
 
-    std::unordered_map<std::type_index, InspectorFn> m_ComponentInspectors;
-    std::unordered_map<ECS::ComponentTypeId, InspectorFn> m_ComponentInspectorsById;
-    std::unordered_map<int, InspectorFn> m_AssetInspectors;
+    /// Drops every inspector, banner, asset row, override answerer and loading suffix stamped with
+    /// `{moduleId, generation}` before an aborted module image is unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
+
+    struct InspectorEntry
+    {
+        InspectorFn Fn;
+        ECS::ModuleRegistrationStamp Module;
+    };
+    struct AssetLoadingSuffixEntry
+    {
+        AssetLoadingSuffixFn Fn;
+        ECS::ModuleRegistrationStamp Module;
+    };
+
+    // Node-based maps: TryGetComponentInspector and TryGetAssetInspector return raw InspectorFn*
+    // pointers into entries after m_Mutex is released, so inserts must not move existing entries.
+    std::unordered_map<std::type_index, InspectorEntry> m_ComponentInspectors;
+    std::unordered_map<ECS::ComponentTypeId, InspectorEntry> m_ComponentInspectorsById;
+    std::unordered_map<int, InspectorEntry> m_AssetInspectors;
     struct EntityBanner
     {
         std::string Key;
         EntityBannerPlacement Placement = EntityBannerPlacement::BeforeComponents;
         InspectorFn Fn;
+        ECS::ModuleRegistrationStamp Module;
     };
     std::vector<EntityBanner> m_EntityBanners;
     struct AssetSelectionRow
     {
         std::string Key;
         InspectorFn Fn;
+        ECS::ModuleRegistrationStamp Module;
     };
     std::vector<AssetSelectionRow> m_AssetSelectionRows;
     ComponentOverridesFn m_ComponentOverrides;
+    ECS::ModuleRegistrationStamp m_ComponentOverridesOwner;
     OverrideMenuFn m_OverrideMenu;
-    std::unordered_map<int, AssetLoadingSuffixFn> m_AssetLoadingSuffixes;
-    // Module stamp per component-inspector registration (C12 attribution;
-    // registry bookkeeping — see ECS/ModuleRegistration.h).
-    std::unordered_map<ECS::ComponentTypeId, ECS::ModuleRegistrationStamp> m_ModuleOwners;
-    std::unordered_map<int, ECS::ModuleRegistrationStamp> m_AssetInspectorOwners;
+    ECS::ModuleRegistrationStamp m_OverrideMenuOwner;
+    FlatMap<int, AssetLoadingSuffixEntry> m_AssetLoadingSuffixes;
     mutable std::mutex m_Mutex;
 };
 

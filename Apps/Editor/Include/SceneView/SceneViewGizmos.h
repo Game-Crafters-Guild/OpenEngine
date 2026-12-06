@@ -3,17 +3,21 @@
 #include <array>
 #include <cstdint>
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "SceneView/GizmoFrame.h"
+#include "SceneView/GizmoPoint.h"
 #include "SceneViewEvents.h"
 #include "Types/Color.h"
 
-namespace GameEngine::ECS { class World; }
+namespace GameEngine::ECS { class World; struct EntityHandle; }
 
 namespace GameEngine {
 namespace Editor {
@@ -81,29 +85,23 @@ inline constexpr std::array<GizmoDepthMode, 3> kGizmoDepthModeDrawOrder = {
 // (the mark-up glow) dim their occluded part by the same fraction.
 inline constexpr float kGizmoOccludedAlphaScale = 0.5f;
 
+/// The drawing interface of the Scene View gizmo pass for one view and frame. Every point it draws is an exact
+/// world position narrowed once into the view's render-origin frame (`ToDrawFrame`); the pass projects the
+/// vertices through the relative view-projection. Directions, sizes and radii stay `Vector3` and `float`.
 class GizmoRenderContext
 {
 public:
+    /// @param camera The view's camera block, filled by `SetCameraEye`. Its render-origin sector is the frame of
+    ///        every drawn vertex.
+    /// @param cameraWorldPos The exact eye, or null for a context that only draws geometry.
+    /// @param cameraUp The view's up vector, or null.
+    /// @param world The world the view shows, or null for a context that only draws geometry.
     GizmoRenderContext(Rendering::ViewId viewId,
                        Rendering::CameraId cameraId,
-                       const Mathematics::Vector3* cameraWorldPos = nullptr,
+                       const Rendering::CameraData& camera,
+                       const Mathematics::WorldPosition* cameraWorldPos = nullptr,
                        const Mathematics::Vector3* cameraUp = nullptr,
-                       ECS::World* world = nullptr)
-        : m_ViewId(viewId)
-        , m_CameraId(cameraId)
-        , m_World(world)
-	    {
-            if (cameraWorldPos)
-            {
-                m_CameraWorldPos = *cameraWorldPos;
-                m_HasCameraWorldPos = true;
-            }
-            if (cameraUp)
-            {
-                m_CameraUp = *cameraUp;
-                m_HasCameraUp = true;
-            }
-	    }
+                       ECS::World* world = nullptr);
 
     // Geometry-only drawing contexts have no world; Scene View supplies its bound world.
     ECS::World* GetWorld() const { return m_World; }
@@ -111,10 +109,17 @@ public:
     Rendering::ViewId GetViewId() const { return m_ViewId; }
     Rendering::CameraId GetCameraId() const { return m_CameraId; }
 
-    // Optional camera position provided by the host (SceneViewController). Gizmos
-    // should prefer this over reaching into global state.
+    /// An exact world position in the drawn frame: narrowed once, through `ViewRelativePoint`, to the view's
+    /// render origin. In sector (0,0,0) it is the position rounded to 32 bits, bit for bit.
+    GizmoPoint ToDrawFrame(const Mathematics::WorldPosition& position) const;
+
+    /// A model matrix into the drawn frame: `relativeToBase` with `base` narrowed and added to its translation.
+    /// For the matrix of a transform, pass its position as `base` and `ToMatrix4x4(Vector3{})` as the matrix.
+    GizmoFrame ToDrawFrame(const Mathematics::WorldPosition& base, const Mathematics::Matrix4x4& relativeToBase) const;
+
+    /// The exact eye that the host supplied, or null. Narrow it with `ToDrawFrame` to draw from it.
     bool HasCameraWorldPosition() const { return m_HasCameraWorldPos; }
-    const Mathematics::Vector3* GetCameraWorldPosition() const
+    const Mathematics::WorldPosition* GetCameraWorldPosition() const
     {
         return m_HasCameraWorldPos ? &m_CameraWorldPos : nullptr;
     }
@@ -140,132 +145,115 @@ public:
     void SetEditor2DMode(bool is2D) { m_Editor2DMode = is2D; }
     bool IsEditor2DMode() const { return m_Editor2DMode; }
 
-	    // Configure which logical triangle layer subsequent DrawTriangles / solid
-	    // primitive calls should use. Layers are consumed by the Scene View
-	    // overlay pass to order opaque vs transparent gizmo meshes without
-	    // relying purely on submission order. Layer 0 is the default.
-	    void SetTriangleLayer(std::int32_t layer) { m_TriangleLayer = layer; }
+    // Configure which logical triangle layer subsequent DrawTriangles / solid
+    // primitive calls should use. Layers are consumed by the Scene View
+    // overlay pass to order opaque vs transparent gizmo meshes without
+    // relying purely on submission order. Layer 0 is the default.
+    void SetTriangleLayer(std::int32_t layer) { m_TriangleLayer = layer; }
 
-	    // Depth mode applied to subsequent line and triangle draws. Opt-in: a
-	    // gizmo that says nothing gets SceneDepth, so new gizmos depth-test like
-	    // the rest without having to know this exists. Prefer GizmoDepthModeScope
-	    // over calling this directly — the mode is sticky context state shared by
-	    // every gizmo in the frame.
-	    void SetDepthMode(GizmoDepthMode mode) { m_DepthMode = mode; }
-	    GizmoDepthMode GetDepthMode() const { return m_DepthMode; }
+    // Depth mode applied to subsequent line and triangle draws. Opt-in: a
+    // gizmo that says nothing gets SceneDepth, so new gizmos depth-test like
+    // the rest without having to know this exists. Prefer GizmoDepthModeScope
+    // over calling this directly — the mode is sticky context state shared by
+    // every gizmo in the frame.
+    void SetDepthMode(GizmoDepthMode mode) { m_DepthMode = mode; }
+    GizmoDepthMode GetDepthMode() const { return m_DepthMode; }
 
-	    // Drawing API implemented against the Scene View gizmo overlay pass.
-	    // Thickness is specified in world units; concrete implementations may map
-	    // this to screen-space line width as appropriate for the renderer.
-	    //
-	    // Draw a line with an explicit RGBA color. Alpha is reserved for future
-	    // use (e.g., translucency in a more advanced gizmo pipeline).
-	    void DrawColoredLine(const Mathematics::Vector3& from,
-	                        const Mathematics::Vector3& to,
-	                        const Color& color,
-	                        float thickness = 1.0f);
+    /// Draw a line from `from` to `to`. `thickness` is the line group's width, which the overlay pass maps to
+    /// pixels. The color's alpha is the line's blend weight.
+    void DrawColoredLine(const GizmoPoint& from, const GizmoPoint& to, const Color& color, float thickness = 1.0f);
 
-	    // Bulk line append for precomputed line lists. vertices holds
-	    // lineCount consecutive endpoint pairs: from0, to0, from1, to1, ...
-	    void DrawColoredLines(const Mathematics::Vector3* vertices,
-	                         std::size_t lineCount,
-	                         const Color& color,
-	                         float thickness = 1.0f);
+    /// Bulk line append: `vertices` holds `lineCount` endpoint pairs (from0, to0, from1, to1, ...).
+    void DrawColoredLines(const GizmoPoint* vertices, std::size_t lineCount, const Color& color,
+                          float thickness = 1.0f);
 
-	    	// --- Mesh / solid primitive helpers ---------------------------------------
-	    	// Low-level helper: append a triangle list to the per-view gizmo mesh
-            // groups. vertices holds vertexCount positions (a multiple of 3).
-            void DrawTriangles(const Mathematics::Vector3* vertices,
-	    	                   std::size_t vertexCount,
-                               const Color& color);
+    /// Append a triangle list to the per-view gizmo mesh groups: `vertexCount` points, a multiple of 3.
+    void DrawTriangles(const GizmoPoint* vertices, std::size_t vertexCount, const Color& color);
 
-    	// Solid primitives, expressed directly in world space.
-        void DrawSolidBox(const Mathematics::Vector3& center,
-                          const Mathematics::Vector3& halfExtents,
-                          const Color& color);
-        // Oriented box: axes[i] is the box's local axis i in world space.
-        void DrawSolidOrientedBox(const Mathematics::Vector3& center,
-                                  const Mathematics::Vector3& halfExtents,
-                                  const std::array<Mathematics::Vector3, 3>& axes,
-                                  const Color& color);
-            void DrawSolidSphere(const Mathematics::Vector3& center,
-	    	                     float radius,
-                                 const Color& color);
-            void DrawSolidCylinder(const Mathematics::Vector3& start,
-                                  const Mathematics::Vector3& end,
-	    	                      float radius,
-                                  const Color& color);
-            void DrawSolidCone(const Mathematics::Vector3& apex,
-                              const Mathematics::Vector3& baseCenter,
-	    	                  float baseRadius,
+    /// Bulk line append from one base: endpoint i is `base + offsets[i]`, added in 32 bits. Data that holds
+    /// 32-bit world points passes `ToDrawFrame(WorldPosition{})` as the base, which names the world origin.
+    void DrawColoredLines(const GizmoPoint& base, const Mathematics::Vector3* offsets, std::size_t lineCount,
+                          const Color& color, float thickness = 1.0f);
+
+    /// Triangle list from one base: vertex i is `base + offsets[i]`, added in 32 bits.
+    void DrawTriangles(const GizmoPoint& base, const Mathematics::Vector3* offsets, std::size_t vertexCount,
+                       const Color& color);
+
+    /// Solid axis-aligned box.
+    void DrawSolidBox(const GizmoPoint& center, const Mathematics::Vector3& halfExtents, const Color& color);
+    /// Solid oriented box: axes[i] is the box's local axis i in world space.
+    void DrawSolidOrientedBox(const GizmoPoint& center,
+                              const Mathematics::Vector3& halfExtents,
+                              const std::array<Mathematics::Vector3, 3>& axes,
                               const Color& color);
-            void DrawSolidDisc(const Mathematics::Vector3& center,
-                              const Mathematics::Vector3& normal,
-	    	                  float radius,
-                              const Color& color);
+    /// Solid sphere.
+    void DrawSolidSphere(const GizmoPoint& center, float radius, const Color& color);
+    /// Solid cylinder from `start` to `end`.
+    void DrawSolidCylinder(const GizmoPoint& start, const GizmoPoint& end, float radius, const Color& color);
+    /// Solid cone from `apex` to the base disc at `baseCenter`.
+    void DrawSolidCone(const GizmoPoint& apex, const GizmoPoint& baseCenter, float baseRadius, const Color& color);
+    /// Solid disc in the plane of `normal`.
+    void DrawSolidDisc(const GizmoPoint& center, const Mathematics::Vector3& normal, float radius, const Color& color);
 
-	    	// Wireframe helpers built on top of the line API. These are useful for
-	    	// selection outlines and non-solid debug visuals.
-            void DrawWireBox(const Mathematics::Vector3& center,
-                             const Mathematics::Vector3& halfExtents,
-                             const Color& color,
-	    	                 float thickness = 1.0f);
-            void DrawWireSphere(const Mathematics::Vector3& center,
-	    	                    float radius,
+    /// Wire axis-aligned box, built on the line API.
+    void DrawWireBox(const GizmoPoint& center,
+                     const Mathematics::Vector3& halfExtents,
+                     const Color& color,
+                     float thickness = 1.0f);
+    /// Wire sphere as three world-axis rings.
+    void DrawWireSphere(const GizmoPoint& center, float radius, const Color& color, float thickness = 1.0f);
+    /// Wire circle in the plane of `normal`.
+    void DrawWireCircle(const GizmoPoint& center,
+                        const Mathematics::Vector3& normal,
+                        float radius,
+                        const Color& color,
+                        float thickness = 1.0f);
+
+    /// Draw an ellipse from two world-space radius vectors, including skewed bases.
+    void DrawWireEllipse(const GizmoPoint& center,
+                         const Mathematics::Vector3& radiusA,
+                         const Mathematics::Vector3& radiusB,
+                         const Color& color,
+                         float thickness = 1.0f);
+
+    /// Solid torus (thick ring) for rotation handles: `majorRadius` is the ring's radius, `tubeRadius` the tube's.
+    /// When `cullTowardCameraPos` is non-null, only the half of the ring that faces that point is emitted, so the
+    /// near side reads clearly and the hidden back arc cannot be grabbed. Pass null to draw the full ring.
+    void DrawSolidTorus(const GizmoPoint& center,
+                        const Mathematics::Vector3& normal,
+                        float majorRadius,
+                        float tubeRadius,
+                        const Color& color,
+                        int ringSegments = 32,
+                        int tubeSegments = 8,
+                        const GizmoPoint* cullTowardCameraPos = nullptr);
+
+    /// Wire box with the corners `localMin` and `localMax` in the local space of `frame`.
+    void DrawTransformedWireBox(const GizmoFrame& frame,
+                                const Mathematics::Vector3& localMin,
+                                const Mathematics::Vector3& localMax,
                                 const Color& color,
-	    	                    float thickness = 1.0f);
-            void DrawWireCircle(const Mathematics::Vector3& center,
-                               const Mathematics::Vector3& normal,
-	    	                   float radius,
-                               const Color& color,
-	    	                   float thickness = 1.0f);
-
-        /// Draw an ellipse from two world-space radius vectors, including skewed bases.
-        void DrawWireEllipse(const Mathematics::Vector3& center,
-                             const Mathematics::Vector3& radiusA,
-                             const Mathematics::Vector3& radiusB,
-                             const Color& color, float thickness = 1.0f);
-
-	    	// Solid torus (thick ring) for gizmo rotation handles. majorRadius is
-	    	// the ring radius, tubeRadius is the thickness of the tube. ringSegments
-	    	// controls smoothness around the ring, tubeSegments controls tube cross-section.
-	    	//
-	    	// When cullTowardCameraPos is non-null, only the half of the ring that
-	    	// faces that camera position is emitted (front-facing arc). This matches
-	    	// the DCC convention of hiding the occluded back arc of rotation rings so
-	    	// the near side reads clearly and can't be mis-grabbed. Pass null to draw
-	    	// the full ring.
-            void DrawSolidTorus(const Mathematics::Vector3& center,
-                                const Mathematics::Vector3& normal,
-	    	                    float majorRadius,
-	    	                    float tubeRadius,
-                                const Color& color,
-	    	                    int ringSegments = 32,
-	    	                    int tubeSegments = 8,
-                                const Mathematics::Vector3* cullTowardCameraPos = nullptr);
-
-	    	// Draw a wireframe box transformed by a 4x4 matrix. The box corners are
-	    	// defined by localMin/localMax in local space, then transformed by the
-	    	// provided matrix before drawing.
-            void DrawTransformedWireBox(const Mathematics::Vector3& localMin,
-                                        const Mathematics::Vector3& localMax,
-                                        const Mathematics::Matrix4x4& transform,
-                                        const Color& color,
-	    	                            float thickness = 1.0f);
+                                float thickness = 1.0f);
 
 private:
-	    Rendering::ViewId   m_ViewId        { 0 };
-	    Rendering::CameraId m_CameraId      { 0 };
-	    ECS::World* const   m_World;
-        Mathematics::Vector3 m_CameraWorldPos {0.0f, 0.0f, 0.0f};
-        bool               m_HasCameraWorldPos {false};
-        Mathematics::Vector3 m_CameraUp {0.0f, 1.0f, 0.0f};
-        bool               m_HasCameraUp {false};
-        float              m_OrthoHeight   { 0.0f };
-        bool               m_HasOrthoHeight { false };
-        bool               m_Editor2DMode  { false };
-	    std::int32_t        m_TriangleLayer { 0 };
-	    GizmoDepthMode      m_DepthMode     { GizmoDepthMode::SceneDepth };
+    // The groups store offsets from the render origin; these append them.
+    void AppendLineVertices(const Mathematics::Vector3* vertices, std::size_t lineCount, const Color& color,
+                            float thickness);
+    void AppendTriangleVertices(const Mathematics::Vector3* vertices, std::size_t vertexCount, const Color& color);
+
+    Rendering::ViewId          m_ViewId{0};
+    Rendering::CameraId        m_CameraId{0};
+    ECS::World* const          m_World;
+    Rendering::CameraData      m_Camera;
+    Mathematics::WorldPosition m_CameraWorldPos{};
+    bool                       m_HasCameraWorldPos{false};
+    Mathematics::Vector3       m_CameraUp{0.0f, 1.0f, 0.0f};
+    bool                       m_HasCameraUp{false};
+    float                      m_OrthoHeight{0.0f};
+    bool                       m_HasOrthoHeight{false};
+    bool                       m_Editor2DMode{false};
+    std::int32_t               m_TriangleLayer{0};
+    GizmoDepthMode             m_DepthMode{GizmoDepthMode::SceneDepth};
 };
 
 // Scoped depth-mode override. The mode is sticky state on a context shared by
@@ -315,7 +303,7 @@ private:
 //     {
 //         GizmoLineBatch batch(ctx, color, thickness);
 //         DrawCircleInto(batch, center, axisA, rA, axisB, rB, segments);
-//         batch.AddLine(p0, p1);
+//         batch.AddLine(p0, p1); // two GizmoPoint ends
 //         // ...
 //     } // dtor flushes via DrawColoredLines.
 //
@@ -342,7 +330,7 @@ public:
 
     // Append a single line a -> b. Streams via Flush() if the inline buffer
     // fills.
-    void AddLine(const Mathematics::Vector3& a, const Mathematics::Vector3& b)
+    void AddLine(const GizmoPoint& a, const GizmoPoint& b)
     {
         if (m_Count >= kInlineLineCap)
             Flush();
@@ -370,7 +358,7 @@ private:
     Color               m_Color;
     float               m_Thickness;
     std::size_t         m_Count {0};
-    Mathematics::Vector3 m_Buffer[kInlineLineCap * 2];
+    GizmoPoint          m_Buffer[kInlineLineCap * 2];
 };
 
 // Orthographic views have no camera distance that sets the projected scale, so
@@ -381,7 +369,7 @@ inline constexpr float kOrthoEffectiveDistanceFactor = 1.2071f;
 // Emit `segments` lines tracing an ellipse at `center` in the plane of (axisA,
 // axisB), with semi-axes rA along axisA and rB along axisB.
 void DrawCircleInto(GizmoLineBatch& batch,
-                    const Mathematics::Vector3& center,
+                    const GizmoPoint& center,
                     const Mathematics::Vector3& axisA, float rA,
                     const Mathematics::Vector3& axisB, float rB,
                     int segments = 32);
@@ -391,7 +379,7 @@ void DrawCircleInto(GizmoLineBatch& batch,
 // radii.z along the matching axes. Pass unit axes; equal radii draw a sphere, as
 // GizmoRenderContext::DrawWireSphere does with the world axes.
 void DrawWireEllipsoid(GizmoRenderContext& context,
-                       const Mathematics::Vector3& center,
+                       const GizmoPoint& center,
                        const Mathematics::Vector3& axisX,
                        const Mathematics::Vector3& axisY,
                        const Mathematics::Vector3& axisZ,
@@ -400,22 +388,19 @@ void DrawWireEllipsoid(GizmoRenderContext& context,
                        float thickness,
                        int segments = 32);
 
-// Orthonormal camera-facing (right, up) basis at `pos`, for billboarded icons.
-// World-X stands in for world-up when the view is near-vertical, so the basis
-// stays well-conditioned above and below the point.
-void BuildBillboardBasis(const Mathematics::Vector3& pos,
-                         const Mathematics::Vector3& camPos,
+// Orthonormal camera-facing (right, up) basis for a billboarded icon, from the
+// offset from the icon to the camera. World-X stands in for world-up when the view
+// is near-vertical, so the basis stays well-conditioned above and below the point.
+void BuildBillboardBasis(const Mathematics::Vector3& cameraFromIcon,
                          Mathematics::Vector3& right,
                          Mathematics::Vector3& up);
 
 // World-space radius of a camera-facing gizmo icon (light, reflection probe, DDGI
-// volume) at `worldPos`. With `orthoHeight > 0` the radius is a fixed fraction of the
-// visible height, so the icon keeps its on-screen size at every zoom. Otherwise it
-// scales with camera distance, clamped so far icons do not vanish and near ones do not
-// balloon. Picking ray-tests against the same radius.
-float ComputeGizmoIconWorldRadius(const Mathematics::Vector3& worldPos,
-                                  const Mathematics::Vector3& camPos,
-                                  float orthoHeight);
+// volume) at the offset `iconFromCamera` from the camera. With `orthoHeight > 0` the
+// radius is a fixed fraction of the visible height, so the icon keeps its on-screen
+// size at every zoom. Otherwise it scales with camera distance, clamped so far icons
+// do not vanish and near ones do not balloon. Picking ray-tests against the same radius.
+float ComputeGizmoIconWorldRadius(const Mathematics::Vector3& iconFromCamera, float orthoHeight);
 
 // A camera-facing gizmo icon as picking sees it: a sphere around the icon centre
 // whose radius is the icon's world radius padded so its outer details stay
@@ -432,6 +417,13 @@ struct GizmoIconPickSphere
 // the earlier icon.
 std::optional<std::size_t> PickNearestGizmoIcon(const GizmoRay& ray,
                                                 std::span<const GizmoIconPickSphere> icons);
+
+// The light or reflection probe whose camera-facing icon the pointer of `event` meets first; probe icons go
+// before light icons, their draw order. Invalid when it meets none. The icons are tested as offsets from the
+// event's anchor, against its AnchorRay. `orthoHeight` is the orthographic view height, 0 for perspective.
+// `revealHidden` includes disabled entities and skips `isPickable`; otherwise `isPickable` filters each entity.
+ECS::EntityHandle PickLightOrProbeIcon(ECS::World& world, const ScenePointerEvent& event, float orthoHeight,
+                                       bool revealHidden, const std::function<bool(ECS::EntityHandle)>& isPickable);
 
 // Unit tangent and bitangent spanning the plane whose normal is `unitNormal`:
 // tangent = seed x normal, bitangent = normal x tangent. The seed is world up, or
@@ -460,24 +452,22 @@ inline constexpr float kThinLineThickness = 1.05f;
 inline constexpr float kGizmoSmartDistanceReference = 6.0f;
 
 // Camera-facing quad covering a -> b at `thickness`: two triangles as a
-// six-vertex triangle list in outVertices. Returns false and writes nothing
-// when the context has no camera position or the segment is degenerate or seen
-// end-on.
-bool BuildThickLineQuad(const GizmoRenderContext& context,
-                        const Mathematics::Vector3& a,
-                        const Mathematics::Vector3& b,
-                        float thickness,
-                        bool constantScreenSpaceWidth,
-                        bool smartDistanceScaling,
-                        std::array<Mathematics::Vector3, 6>& outVertices);
+// six-vertex triangle list. Empty when the context has no camera position or
+// the segment is degenerate or seen end-on.
+std::optional<std::array<GizmoPoint, 6>> BuildThickLineQuad(const GizmoRenderContext& context,
+                                                            const GizmoPoint& a,
+                                                            const GizmoPoint& b,
+                                                            float thickness,
+                                                            bool constantScreenSpaceWidth,
+                                                            bool smartDistanceScaling);
 
 // Line a -> b at `thickness`: a quad from BuildThickLineQuad above
 // kThinLineThickness, otherwise a plain line. Above kThinLineThickness a
 // degenerate segment draws nothing, and a segment with no quad (no camera
 // position, seen end-on) falls back to a plain line.
 void DrawThickLine(GizmoRenderContext& context,
-                   const Mathematics::Vector3& a,
-                   const Mathematics::Vector3& b,
+                   const GizmoPoint& a,
+                   const GizmoPoint& b,
                    const Color& color,
                    float thickness,
                    bool constantScreenSpaceWidth = true,
@@ -487,18 +477,18 @@ void DrawThickLine(GizmoRenderContext& context,
 // that submit many thick lines of one colour in one DrawTriangles call. Appends
 // nothing at or below kThinLineThickness or when no quad can be built.
 void AppendThickLineTriangles(const GizmoRenderContext& context,
-                              const Mathematics::Vector3& a,
-                              const Mathematics::Vector3& b,
+                              const GizmoPoint& a,
+                              const GizmoPoint& b,
                               float thickness,
                               bool constantScreenSpaceWidth,
                               bool smartDistanceScaling,
-                              std::vector<Mathematics::Vector3>& outVertices);
+                              std::vector<GizmoPoint>& outVertices);
 
 // Wire circle of `segments` DrawThickLine segments in the plane of `normal`.
 // Draws nothing for a non-positive radius, fewer than 3 segments or a
 // degenerate normal.
 void DrawThickWireCircle(GizmoRenderContext& context,
-                         const Mathematics::Vector3& center,
+                         const GizmoPoint& center,
                          const Mathematics::Vector3& normal,
                          float radius,
                          const Color& color,
@@ -509,17 +499,18 @@ void DrawThickWireCircle(GizmoRenderContext& context,
 
 // The DrawThickWireCircle segments as AppendThickLineTriangles triangles.
 void AppendThickWireCircleTriangles(const GizmoRenderContext& context,
-                                    const Mathematics::Vector3& center,
+                                    const GizmoPoint& center,
                                     const Mathematics::Vector3& normal,
                                     float radius,
                                     float thickness,
                                     bool constantScreenSpaceLineWidth,
                                     bool smartDistanceScaling,
-                                    std::vector<Mathematics::Vector3>& outVertices,
+                                    std::vector<GizmoPoint>& outVertices,
                                     int segments = 32);
 
 		// Internal representation of a batch of gizmo lines that share the same
-		// color and thickness. Vertices are stored as tightly packed xyz triplets.
+		// color and thickness. Vertices are stored as tightly packed xyz triplets,
+		// in meters from the view's render origin.
 		struct GizmoLineGroup
 		{
 		    Color color       {1.0f, 1.0f, 1.0f, 1.0f};
@@ -530,7 +521,7 @@ void AppendThickWireCircleTriangles(const GizmoRenderContext& context,
 		
 		// Internal representation of a batch of gizmo triangles that share the same
 		// color. Vertices are stored as tightly packed xyz triplets forming a
-		// triangle list.
+		// triangle list, in meters from the view's render origin.
 		struct GizmoTriangleGroup
 		{
 			    Color       color    {1.0f, 1.0f, 1.0f, 1.0f};
@@ -570,9 +561,9 @@ public:
 
     virtual void Render(GizmoRenderContext& context) = 0;
 
-    virtual GizmoHitResult HitTest(const GizmoRay& ray)
+    // Hit-tests the pointer of `event`: its AnchorRay against points taken as offsets from its Anchor.
+    virtual GizmoHitResult HitTest(const ScenePointerEvent& /*event*/)
     {
-        (void)ray;
         return {};
     }
 

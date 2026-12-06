@@ -3,7 +3,8 @@
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "MockHotReloadDependencies.h"
-#include <gtest/gtest.h>
+#include "EngineLogCapture.h" // Engine/Tests
+#include "TestTempDir.h"
 #include <filesystem>
 #include <fstream>
 #include <chrono>
@@ -11,9 +12,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-// TODO: HotReload tests currently rely on a .NET runtimeconfig.json (e.g., ScriptAssemblies/<Config>/net10.0/GameEngine.Scripts.runtimeconfig.json).
-// Tests may cancel with "Pipeline execution cancelled" if this file is missing. We should add a proper fixture
-// or configure the pipeline to accept an injected runtime path. This is outside the PascalCase Task/TaskHandle migration scope.
+#include <gtest/gtest.h>
 
 namespace GameEngine::Tests {
 
@@ -22,9 +21,8 @@ protected:
     void SetUp() override {
         Logger::Log::SetLogLevel(Logger::LogLevel::Debug);
 
-        // Create test directory structure
-        testDir = std::filesystem::temp_directory_path() / "hot_reload_test";
-        std::filesystem::create_directories(testDir);
+        // A directory of its own per test: TearDown removes it whole.
+        testDir = TestUtils::MakeUniqueTempDirectory("GE_HotReloadPipelineTest");
 
         // Create mock assembly file
         testAssemblyPath = testDir / "TestAssembly.dll";
@@ -35,7 +33,7 @@ protected:
         compileChannel = std::make_unique<JobSystem::JobChannel>(*threadPool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
         pipeline = std::make_unique<HotReloadPipeline>(*threadPool, *compileChannel);
         // Use mock compiler in pipeline to avoid real dotnet/build and make tests deterministic
-        pipeline->SetCompilerFactory([&]() { return std::make_unique<Tests::MockCompiler>(true, 5); });
+        pipeline->SetCompilerFactory([]() { return std::make_unique<Tests::MockCompiler>(true, 5); });
     }
 
     void TearDown() override {
@@ -135,29 +133,27 @@ TEST_F(HotReloadPipelineTest, CompletePipelineExecution) {
                 stats.totalDuration.count());
 }
 
-/**
- * @brief Test pipeline cancellation
- */
-TEST_F(HotReloadPipelineTest, PipelineCancellation) {
-    GTEST_SKIP() << "Cancellation is currently disabled in HotReloadPipeline (monitor loop), skipping test";
-}
+// A run whose preparation cannot read the assembly ends as failed, with the
+// preparation's reason in the result and in the log. It never reaches the swap.
+TEST_F(HotReloadPipelineTest, FailedPreparationFailsTheRunWithItsReason) {
+    const std::string nonExistentPath = (testDir / "NonExistent.dll").string();
 
-/**
- * @brief Test pipeline with non-existent file
- */
-TEST_F(HotReloadPipelineTest, PipelineWithNonExistentFile) {
-    std::string nonExistentPath = (testDir / "NonExistent.dll").string();
+    std::vector<std::string> log;
+    HotReloadPipeline::PipelineStats stats;
+    {
+        TestLog::ScopedEngineLogCapture capture(&log, Logger::LogLevel::Error);
+        auto future = pipeline->ExecuteAsync(nonExistentPath);
+        ASSERT_EQ(future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        stats = future.get();
+        Logger::Log::Flush();
+    }
 
-    auto future = pipeline->ExecuteAsync(nonExistentPath);
-
-    auto status = future.wait_for(std::chrono::seconds(10));
-    ASSERT_EQ(status, std::future_status::ready);
-
-    auto stats = future.get();
-
-    // In test mode, pipeline uses fallback to load bytes directly; treat as success
-    EXPECT_TRUE(stats.success);
-    EXPECT_EQ(stats.result, HotReloadResult::Success);
+    EXPECT_FALSE(stats.success) << "a failed preparation must fail the run";
+    EXPECT_EQ(stats.result, HotReloadResult::AssemblyPrepFailed) << stats.errorMessage;
+    const std::string expectedMessage =
+        "The edited scripts compiled but did not load: the assembly could not be read. Save a script again to retry.";
+    EXPECT_EQ(stats.errorMessage, expectedMessage);
+    EXPECT_EQ(TestLog::CountLinesContaining(log, "Hot-reload pipeline failed: " + expectedMessage), 1u);
 }
 
 /**
@@ -204,14 +200,14 @@ TEST_F(HotReloadPipelineTest, ConcurrentExecutions) {
     // Start first execution
     auto future1 = pipeline->ExecuteAsync(testAssemblyPath.string());
 
-    // Start second execution; with cancellation disabled in pipeline monitor, the first may complete instead of cancelling
+    // Start second execution; it supersedes the first unless the first has already completed
     auto future2 = pipeline->ExecuteAsync(testAssemblyPath.string());
 
     // Wait for both to complete
     auto stats1 = future1.get();
     auto stats2 = future2.get();
 
-    // Second should succeed; first may either succeed (if it finished quickly) or be cancelled by the lock handover path
+    // Second should succeed; first may either succeed (if it finished quickly) or be superseded by the second
     EXPECT_TRUE(stats2.success);
     EXPECT_EQ(stats2.result, HotReloadResult::Success);
 }

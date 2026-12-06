@@ -56,6 +56,8 @@ struct SceneLoadState
     bool ReadyToShow = false;
     // In WaitingForReadyFramesAfterResume: the tracker-ready frames in a row since the resume.
     int ReadyFramesInARow = 0;
+    // The loader tick that resumed the world of a PauseWorldDrawing load, hidden until Revealed.
+    std::chrono::steady_clock::time_point Resumed{};
     // Set by SceneLoadOperation::Reveal(). The loader reads it only while the load is current.
     bool RevealRequested = false;
 

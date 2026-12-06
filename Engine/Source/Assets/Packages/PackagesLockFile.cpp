@@ -1,6 +1,6 @@
 #include "Assets/Packages/PackagesLockFile.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
 

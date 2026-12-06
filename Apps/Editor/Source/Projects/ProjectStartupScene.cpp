@@ -3,6 +3,7 @@
 #include "Editor/Settings/SettingsStore.h"
 #include "Engine/Build/GameConfig.h"
 #include "Logger/Logger.h"
+#include "Scene/SceneBackupRecovery.h"
 #include "Types/PathUtils.h"
 
 #include <format>
@@ -16,22 +17,12 @@ namespace fs = std::filesystem;
 namespace
 {
 
-constexpr const char* kSceneExtension = ".scene";
-// Autosave staging beside a scene; never a scene a project opens on.
-constexpr const char* kBackupSceneSuffix = ".backup.scene";
-
 // Spelled with the casing on disk, so two spellings of one file compare equal.
 fs::path CanonicalPath(const fs::path& path)
 {
     std::error_code ec;
     const fs::path canonical = fs::weakly_canonical(path, ec);
     return (ec ? path : canonical).lexically_normal();
-}
-
-bool IsSceneFile(const fs::path& path)
-{
-    const std::string name = path.filename().string();
-    return name.ends_with(kSceneExtension) && !name.ends_with(kBackupSceneSuffix);
 }
 
 } // namespace
@@ -67,7 +58,7 @@ std::optional<fs::path> ResolveNamedScene(const fs::path& assetsRoot, const std:
     const fs::path absolute = CanonicalPath(canonicalAssetsRoot / named);
     std::error_code ec;
     if (named.is_absolute() || RelativePathUnderRoot(absolute, canonicalAssetsRoot).empty() ||
-        !IsSceneFile(absolute) || !fs::is_regular_file(absolute, ec))
+        !IsSceneFilePath(absolute) || !fs::is_regular_file(absolute, ec))
     {
         Logger::Log::Warning("Editor: the project's {} '{}' is not a scene file under '{}'; skipping it",
                              source, assetRelative, canonicalAssetsRoot.string());
@@ -94,7 +85,7 @@ std::optional<fs::path> ResolveProjectStartupScene(const fs::path& projectRoot,
     {
         const fs::path absolute = CanonicalPath(recent);
         std::error_code ec;
-        if (!RelativePathUnderRoot(absolute, assetsRoot).empty() && IsSceneFile(absolute) &&
+        if (!RelativePathUnderRoot(absolute, assetsRoot).empty() && IsSceneFilePath(absolute) &&
             fs::is_regular_file(absolute, ec))
             return absolute;
     }
@@ -117,7 +108,7 @@ std::string FindNewProjectStartupScene(const fs::path& projectRoot)
     fs::path onlyScene;
     for (fs::recursive_directory_iterator it(assetsRoot, ec), end; !ec && it != end; it.increment(ec))
     {
-        if (!it->is_regular_file(ec) || !IsSceneFile(it->path()))
+        if (!it->is_regular_file(ec) || !IsSceneFilePath(it->path()))
             continue;
         if (!onlyScene.empty())
             return {};

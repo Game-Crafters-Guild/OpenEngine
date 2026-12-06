@@ -55,5 +55,23 @@ void SetActiveRegistrationModule(std::string_view moduleId, std::uint64_t genera
 void ClearActiveRegistrationModule();
 const ModuleRegistrationStamp& GetActiveRegistrationModule();
 
+// Stamps the registrations made while it lives with {moduleId, generation},
+// and puts back the stamp that was active before it. Main thread only.
+class ActiveRegistrationModuleScope
+{
+public:
+    ActiveRegistrationModuleScope(std::string_view moduleId, std::uint64_t generation);
+    ~ActiveRegistrationModuleScope();
+    ActiveRegistrationModuleScope(const ActiveRegistrationModuleScope&) = delete;
+    ActiveRegistrationModuleScope& operator=(const ActiveRegistrationModuleScope&) = delete;
+
+private:
+    ModuleRegistrationStamp m_Enclosing;
+};
+
+// The module id that the managed (C#) side's component registrations carry. No native module has
+// this id, so no native purge, reconcile or unload count selects them.
+inline constexpr std::string_view kManagedModuleId = "<managed>";
+
 } // namespace ECS
 } // namespace GameEngine

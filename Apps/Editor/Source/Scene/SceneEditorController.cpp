@@ -5,41 +5,45 @@
 #include "Editor/Settings/BuildSettingsStore.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
+#include "Navigation/NavigationBakedDataSave.h"
 #include "Panels/ConfirmActionModal.h"
 #include "Panels/RestoreSceneBackupModal.h"
 #include "Panels/SaveSceneAsModal.h"
 #include "Panels/SaveSceneChangesModal.h"
 #include "Projects/ProjectStartupScene.h"
+#include "Scene/SceneAutoSaveSettings.h"
 #include "Scene/SceneBackupRecovery.h"
 #include "Scene/SceneDocumentManager.h"
-#include "Scene/WorldSnapshotCommand.h"
+#include "Scene/SceneWorldSnapshot.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "Assets/AssetManager.h"
+#include "Components/Navigation/NavigationSurface.h"
 #include "Core/Engine.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
+#include "ECS/Query.h"
+#include "ECS/World.h"
 #include "Input/InputSystem.h"
 #include "Logger/Logger.h"
 #include "Platform/Shell.h"
 #include "TerrainECS/TerrainService.h"
 #include "Types/PathUtils.h"
+#include "Types/StringHash.h"
 #include "Types/StringUtils.h"
+#include "Types/Types.h"
 #include "UI/UIElement.h"
 
 #include <algorithm>
 #include <chrono>
 #include <memory>
 #include <system_error>
-#include <unordered_set>
 
 namespace GameEngine::Editor
 {
 namespace
 {
-constexpr float kAutoSavePrefsPollSeconds = 1.0f;
-constexpr double kAutoSaveIntervalMinSec = 30.0;
-constexpr double kAutoSaveIntervalMaxSec = 300.0;
-constexpr double kAutoSaveIntervalDefaultSec = 120.0;
 constexpr size_t kMaxRecentScenes = 10;
 constexpr const char* kRecentScenesPrefsKey = "recentScenes";
 
@@ -75,17 +79,11 @@ std::filesystem::path NormalizeRecentScenePath(const std::filesystem::path& path
 
 std::string NormalizeRecentSceneKey(const std::filesystem::path& path)
 {
-    std::string key = NormalizeRecentScenePath(path).string();
+    std::string key = PathToUtf8(NormalizeRecentScenePath(path));
 #if defined(_WIN32)
     key = ToLowerAscii(key);
 #endif
     return key;
-}
-
-bool IsSceneFilePath(const std::filesystem::path& path)
-{
-    const std::string ext = LowerCaseExtension(path);
-    return ext == ".scene";
 }
 
 // "Assets/Scenes/dupes.scene:6": the file relative to the open project, which
@@ -95,10 +93,46 @@ std::string DescribeLoadFailureLocation(const std::filesystem::path& file, int l
 {
     const std::filesystem::path relative =
         RelativePathUnderRoot(file, EngineCore::GetInstance().GetWorkspaceRoot());
-    std::string location = (relative.empty() ? file : relative).generic_string();
+    std::string location = PathToUtf8(relative.empty() ? file : relative);
     if (line > 0)
         location += ":" + std::to_string(line);
     return location;
+}
+
+// Why a Save As failed. Only the name and degradation refusals offer a remedy: a disk error on a
+// healthy document gets none, so it does not point the caller at a guard that did not stop it.
+std::string DescribeSaveAsFailure(const std::filesystem::path& scenePath, bool refusedAsDegraded)
+{
+    if (!IsSceneFilePath(scenePath))
+        return SceneFileNameRefusal(scenePath);
+    if (refusedAsDegraded)
+        return "scene save-as refused: this document did not fully load, and this is the file it was read "
+               "from — save to a different path, or pass force=true to overwrite it anyway";
+    return "scene save-as failed";
+}
+
+struct SaveBeforeActionPrompt
+{
+    std::string Message;
+    SaveSceneChangesModalLabels Labels;
+    SaveSceneChangesModal::MessageFormat Format = SaveSceneChangesModal::MessageFormat::Plain;
+};
+
+// Appends an active navigation-bake warning and updates the Save button label when a mesh surface
+// has an unfinished bake, so the user chooses before the scene closes or switches.
+SaveBeforeActionPrompt BuildSaveBeforeActionPrompt(std::string baseMessage, ECS::World* world)
+{
+    SaveBeforeActionPrompt prompt{std::move(baseMessage), {}, SaveSceneChangesModal::MessageFormat::Plain};
+    if (!world)
+        return prompt;
+    std::string bakingPrompt = FormatBakingNavigationPromptMarkdown(*world, prompt.Message);
+    if (bakingPrompt.empty())
+        return prompt;
+
+    prompt.Message = std::move(bakingPrompt);
+    prompt.Labels.Save = "Save Without Baked Navigation Data";
+    prompt.Format = SaveSceneChangesModal::MessageFormat::Markdown;
+    return prompt;
 }
 } // namespace
 
@@ -106,10 +140,10 @@ SceneEditorController::SceneEditorController() = default;
 
 SceneEditorController::~SceneEditorController()
 {
-    // Normal teardown is a clean close: any unsaved work was saved or explicitly
-    // discarded through the quit prompt, so the autosave staging is stale. Only
-    // a crash skips this — exactly the case recovery staging exists for.
-    CleanupBackupsForCleanClose();
+    // Call ShutdownForQuit while the engine is alive so backups resolve and in-flight build assets
+    // release before EngineCore::Shutdown. This destructor does no engine work.
+    if (m_NoticeModal)
+        Editor::SetSceneViewNoticeDialog({});
 }
 
 void SceneEditorController::AttachToRoot(UIElement& root,
@@ -124,6 +158,7 @@ void SceneEditorController::AttachToRoot(UIElement& root,
     // UI modals
     {
         auto saveChanges = std::make_unique<SaveSceneChangesModal>("scene");
+        saveChanges->SetWindowWidthClass("modal-window-560");
         m_SaveChangesModal = saveChanges.get();
         root.AddChild(std::move(saveChanges));
 
@@ -135,9 +170,12 @@ void SceneEditorController::AttachToRoot(UIElement& root,
         m_RecoveryModal = recovery.get();
         root.AddChild(std::move(recovery));
 
-        auto loadFailed = std::make_unique<ConfirmActionModal>();
-        m_LoadFailedModal = loadFailed.get();
-        root.AddChild(std::move(loadFailed));
+        auto notice = std::make_unique<ConfirmActionModal>();
+        notice->SetWindowWidthClass("modal-window-560");
+        m_NoticeModal = notice.get();
+        root.AddChild(std::move(notice));
+        Editor::SetSceneViewNoticeDialog(
+            [this](const std::string& title, const std::string& text) { ShowNoticeDialog(title, text); });
 
         auto revertConfirm = std::make_unique<ConfirmActionModal>();
         m_RevertConfirmModal = revertConfirm.get();
@@ -169,6 +207,7 @@ void SceneEditorController::AttachToRoot(UIElement& root,
     // Document manager
     m_Doc = std::make_unique<SceneDocumentManager>();
     m_Doc->SetWorld(m_World);
+    m_Doc->SetUndoRedoService(m_UndoRedo);
     m_Doc->SetChangeNotifications(m_Notifications);
     m_Doc->MarkClean();
     // Supplied before this point: the owner wires it at service-construction
@@ -206,29 +245,41 @@ void SceneEditorController::AttachToRoot(UIElement& root,
                                                  AddRecentScenePath(path);
                                                  if (m_OnAfterSave)
                                                      m_OnAfterSave(path);
+                                                 ShowSaveWarnings();
                                              }
+                                             else
+                                                 ShowSaveFailure();
                                              m_UntitledSavePromptShownForEpisode = false;
                                              return;
                                          }
                                      }
                                      if (!m_Doc->SaveAs(path))
+                                     {
+                                         ShowSaveFailure();
                                          return;
+                                     }
                                      AddRecentScenePath(path);
                                      if (m_OnAfterSave)
                                          m_OnAfterSave(path);
-                                     if (m_AfterPrompt.has_value())
+                                     // Inside a save-before-action flow, Save As shows no passive notice (the dialog
+                                     // offered the choice); a failed write opens the failure window before the action goes on.
+                                     const bool closesSceneAfterSave =
+                                         m_AfterPrompt.has_value() || static_cast<bool>(m_DeferredProceedAfterSave);
+                                     if (!closesSceneAfterSave)
                                      {
-                                         m_Pending = *m_AfterPrompt;
-                                         m_AfterPrompt.reset();
+                                         ShowSaveWarnings();
+                                         return;
                                      }
+                                     std::optional<PendingAction> nextAction = std::move(m_AfterPrompt);
+                                     m_AfterPrompt.reset();
                                      m_DeferredCancelAfterSave = {};
-                                     if (m_DeferredProceedAfterSave)
-                                     {
-                                         auto proceed = std::move(m_DeferredProceedAfterSave);
-                                         m_DeferredProceedAfterSave = {};
-                                         if (proceed)
-                                             proceed();
-                                     }
+                                     auto proceed = std::move(m_DeferredProceedAfterSave);
+                                     m_DeferredProceedAfterSave = {};
+                                     auto continueAfterSaveAs =
+                                         [this, nextAction = std::move(nextAction), proceed = std::move(proceed)]()
+                                     { RunActionHeldBySaveAs(nextAction, proceed); };
+                                     if (!ShowSaveFailureWarnings(continueAfterSaveAs))
+                                         continueAfterSaveAs();
                                  });
         m_SaveAsModal->SetOnCancel([this]() {
             m_AfterPrompt.reset();
@@ -248,7 +299,7 @@ void SceneEditorController::AttachToRoot(UIElement& root,
         });
     }
 
-    PollAutoSavePreferences();
+    LoadAutoSavePreferences();
 
     auto& menus = EditorMenuRegistry::Get();
     m_MenuItems.clear();
@@ -313,6 +364,7 @@ void SceneEditorController::Update(Input::InputSystem* inputSystem)
     if (m_Doc)
         m_Doc->PumpSceneBuild(kSceneBuildFrameBudget);
 
+    RefreshSaveBeforeActionPrompt();
     MaybePromptSaveUntitledScene();
 }
 
@@ -340,7 +392,7 @@ bool SceneEditorController::HandleAssetOpen(const std::filesystem::path& path)
     if (ext != ".scene")
         return false;
 
-    Logger::Log::Info("SceneEditor: request open scene '{}'", path.string());
+    Logger::Log::Info("SceneEditor: request open scene '{}'", PathToUtf8(path));
     RequestOpenScene(path, /*additive*/ false);
     return true;
 }
@@ -350,6 +402,15 @@ void SceneEditorController::RequestOpenScene(const std::filesystem::path& path, 
 {
     if (path.empty())
         return;
+    // Before anything runs for the open: the outgoing scene's clean close would discard its backups,
+    // and the scan would take the staging of the scene that shares the stem.
+    if (!IsSceneFilePath(path))
+    {
+        const std::string refusal = SceneFileNameRefusal(path);
+        Logger::Log::Error("SceneEditor: {}", refusal);
+        ShowNoticeDialog("Scene could not be opened", refusal);
+        return;
+    }
     // Relative paths (IPC/scripted opens) resolve through the same implicit
     // source priority every other project-file reference uses — project mount
     // first, then registered sources such as 'editor' — never the process CWD.
@@ -366,14 +427,14 @@ void SceneEditorController::RequestOpenScene(const std::filesystem::path& path, 
     m_Pending = a;
 }
 
-std::vector<std::uint8_t> SceneEditorController::CaptureWorldSnapshot() const
+SceneWorldSnapshot SceneEditorController::CaptureWorldSnapshot() const
 {
     if (!m_Doc)
         return {};
     return m_Doc->CaptureWorldSnapshot();
 }
 
-bool SceneEditorController::ApplyWorldSnapshot(const std::vector<std::uint8_t>& snapshot) const
+bool SceneEditorController::ApplyWorldSnapshot(const SceneWorldSnapshot& snapshot)
 {
     if (!m_Doc)
         return false;
@@ -424,14 +485,14 @@ std::vector<std::filesystem::path> SceneEditorController::GetRecentScenePaths() 
     if (it == root.end() || !it->is_array())
         return scenes;
 
-    std::unordered_set<std::string> seen;
+    FastHashSet<std::string, StringHash, std::equal_to<>> seen;
     for (const auto& item : *it)
     {
         if (!item.is_string())
             continue;
 
         const std::filesystem::path normalized = NormalizeRecentScenePath(
-            std::filesystem::path(item.get<std::string>()));
+            PathFromUtf8(item.get<std::string>()));
         if (normalized.empty() || !IsSceneFilePath(normalized))
             continue;
 
@@ -478,7 +539,7 @@ bool SceneEditorController::IsAnyModalOpen() const
         || (m_SaveChangesModal && m_SaveChangesModal->IsVisible())
         || (m_RecoveryModal && m_RecoveryModal->IsVisible())
         || (m_RevertConfirmModal && m_RevertConfirmModal->IsVisible())
-        || (m_LoadFailedModal && m_LoadFailedModal->IsVisible());
+        || (m_NoticeModal && m_NoticeModal->IsVisible());
 }
 
 std::string SceneEditorController::GetActiveModalKind() const
@@ -491,8 +552,8 @@ std::string SceneEditorController::GetActiveModalKind() const
         return "saveAs";
     if (m_RevertConfirmModal && m_RevertConfirmModal->IsVisible())
         return "revertScene";
-    if (m_LoadFailedModal && m_LoadFailedModal->IsVisible())
-        return "loadFailed";
+    if (m_NoticeModal && m_NoticeModal->IsVisible())
+        return m_NoticeIsLoadFailure ? "loadFailed" : "notice";
     return {};
 }
 
@@ -545,11 +606,11 @@ bool SceneEditorController::RespondToActiveModal(const std::string& choice, std:
             return fail("revertScene modal accepts: confirm, cancel");
         return true;
     }
-    if (m_LoadFailedModal && m_LoadFailedModal->IsVisible())
+    if (m_NoticeModal && m_NoticeModal->IsVisible())
     {
         if (choice != "ok")
-            return fail("loadFailed modal accepts: ok");
-        m_LoadFailedModal->ChooseConfirm();
+            return fail(GetActiveModalKind() + " modal accepts: ok");
+        m_NoticeModal->ChooseConfirm();
         return true;
     }
     return fail("No scene modal is visible");
@@ -620,21 +681,21 @@ SceneEditorController::OutgoingWorld SceneEditorController::CaptureOutgoingWorld
     if (!m_Doc)
         return outgoing;
     if (const auto path = m_Doc->GetScenePath())
-        outgoing.SceneName = path->filename().string();
+        outgoing.SceneName = PathToUtf8(path->filename());
     else if (const auto& partial = m_Doc->GetPartialLoadDocument())
-        outgoing.PartialLoadOf = partial->filename().string();
+        outgoing.PartialLoadOf = PathToUtf8(partial->filename());
     return outgoing;
 }
 
 void SceneEditorController::ShowLoadFailure(LoadFailureKind kind, const OutgoingWorld& outgoing)
 {
-    if (!m_LoadFailedModal || !m_Doc)
+    if (!m_NoticeModal || !m_Doc)
         return;
     const auto& failure = m_Doc->GetLastLoadFailure();
     if (!failure)
         return;
 
-    const std::string name = failure->DocumentPath.filename().string();
+    const std::string name = PathToUtf8(failure->DocumentPath.filename());
     const std::string entities = FormatCount(failure->EntitiesInWorld, "entity", "entities");
     // The world before the open, as the subject of a sentence: the document's
     // file, the partial load a previous failed open left, or an untitled scene.
@@ -684,18 +745,176 @@ void SceneEditorController::ShowLoadFailure(LoadFailureKind kind, const Outgoing
     notice.Message = failure->Message.empty() ? "The loader reported no reason." : failure->Message;
     notice.Detail = DescribeLoadFailureLocation(failure->ErrorFile, failure->ErrorLine);
     notice.DismissLabel = "OK";
-    m_LoadFailedModal->ShowNotice(notice);
+    m_NoticeIsLoadFailure = true;
+    m_NoticeModal->SetOnConfirm({});
+    m_NoticeModal->SetOnCancel({});
+    m_NoticeModal->ShowNotice(notice);
+}
+
+void SceneEditorController::ShowNoticeDialog(const std::string& title, const std::string& text)
+{
+    if (!m_NoticeModal)
+        return;
+    ConfirmActionModal::Notice notice{};
+    notice.Title = title;
+    notice.Message = text;
+    notice.DismissLabel = "OK";
+    m_NoticeIsLoadFailure = false;
+    m_NoticeModal->SetOnConfirm({});
+    m_NoticeModal->SetOnCancel({});
+    m_NoticeModal->ShowNotice(notice);
+}
+
+void SceneEditorController::ShowSaveFailure()
+{
+    if (const std::optional<std::string>& failure = m_Doc->GetLastSaveFailure())
+        ShowNoticeDialog("Scene was not saved", *failure);
+}
+
+bool SceneEditorController::ShowSaveFailureWarnings(std::function<void()> onDismiss)
+{
+    if (!m_Doc || !m_NoticeModal)
+        return false;
+    const std::vector<SceneDocumentManager::SaveWarning>& warnings = m_Doc->GetLastSaveWarnings();
+    if (warnings.empty())
+        return false;
+    // A held action goes on when the notice closes, so the notice takes the text for that case.
+    const bool actionFollows = static_cast<bool>(onDismiss);
+    std::vector<std::string> texts;
+    texts.reserve(warnings.size());
+    for (const SceneDocumentManager::SaveWarning& warning : warnings)
+        texts.push_back(actionFollows ? warning.BeforeActionMarkdown : warning.Markdown);
+    if (onDismiss)
+    {
+        auto dismissHeld = std::make_shared<std::function<void()>>(std::move(onDismiss));
+        auto runOnce = [dismissHeld]()
+        {
+            if (!dismissHeld || !*dismissHeld)
+                return;
+            std::function<void()> fn = std::move(*dismissHeld);
+            *dismissHeld = nullptr;
+            if (fn)
+                fn();
+        };
+        m_NoticeModal->SetOnConfirm(runOnce);
+        m_NoticeModal->SetOnCancel(runOnce);
+    }
+    else
+    {
+        m_NoticeModal->SetOnConfirm({});
+        m_NoticeModal->SetOnCancel({});
+    }
+    ConfirmActionModal::Notice notice{};
+    notice.Title = "Baked navigation data could not be written";
+    notice.MessageMarkdown = Join(texts, "\n\n");
+    notice.DismissLabel = "OK";
+    m_NoticeIsLoadFailure = false;
+    m_NoticeModal->ShowNotice(notice);
+    return true;
+}
+
+void SceneEditorController::RunActionHeldBySaveAs(const std::optional<PendingAction>& nextAction,
+                                                  const std::function<void()>& proceed)
+{
+    if (nextAction.has_value())
+        m_Pending = *nextAction;
+    if (proceed)
+        proceed();
+}
+
+void SceneEditorController::ShowSaveWarnings()
+{
+    if (!m_Doc)
+        return;
+    if (ShowSaveFailureWarnings())
+        return;
+    if (const std::optional<std::string>& passiveNotice = m_Doc->GetLastSaveNotice();
+        passiveNotice.has_value() && !passiveNotice->empty())
+    {
+        Editor::ShowSceneViewNoticeOrDialog("Navigation surfaces are still baking", *passiveNotice);
+    }
+}
+
+void SceneEditorController::ShowSaveBeforeActionPrompt(const std::string& title, std::string baseMessage)
+{
+    // Entry-sample before reading world state (ChangeGate contract): any write during the build
+    // compares greater on the next frame.
+    const uint64_t entryVersion = m_World ? m_World->GetGlobalSystemVersion() : 0;
+    const std::size_t surfaceCount =
+        m_World ? m_World->Query<ECS::Read<Components::NavigationSurface>>().Count() : 0;
+    const uint64_t bakeStateDigest =
+        (m_World && surfaceCount > 0) ? ComputeNavigationBakeStateDigest(*m_World, surfaceCount) : 0;
+    const SaveBeforeActionPrompt prompt =
+        BuildSaveBeforeActionPrompt(baseMessage, surfaceCount > 0 ? m_World : nullptr);
+    m_ActiveSavePrompt = ActiveSavePrompt{std::move(baseMessage),
+                                          prompt.Message,
+                                          prompt.Labels.Save,
+                                          ECS::ChangeGate{entryVersion},
+                                          surfaceCount,
+                                          bakeStateDigest};
+    m_SaveChangesModal->Show(title, prompt.Message, prompt.Labels, prompt.Format);
+}
+
+void SceneEditorController::RefreshSaveBeforeActionPrompt()
+{
+    if (!m_ActiveSavePrompt.has_value())
+        return;
+    if (!m_SaveChangesModal || !m_SaveChangesModal->IsVisible())
+    {
+        m_ActiveSavePrompt.reset();
+        return;
+    }
+    if (!m_World)
+        return;
+
+    const uint64_t entryVersion = m_World->GetGlobalSystemVersion();
+    const auto surfaceQuery = m_World->Query<ECS::Read<Components::NavigationSurface>>();
+    const std::size_t surfaceCount = surfaceQuery.Count();
+    if (surfaceCount == 0 && m_ActiveSavePrompt->NavigationSurfaceCount == 0)
+    {
+        m_ActiveSavePrompt->NavigationSurfaceGate.LastRunVersion = entryVersion;
+        return;
+    }
+
+    const bool surfaceCountChanged = surfaceCount != m_ActiveSavePrompt->NavigationSurfaceCount;
+    const bool columnChanged =
+        !ECS::ChangeFilter::Enabled() ||
+        surfaceQuery.ColumnChangedSince<Components::NavigationSurface>(m_ActiveSavePrompt->NavigationSurfaceGate);
+    if (!surfaceCountChanged && !columnChanged)
+    {
+        m_ActiveSavePrompt->NavigationSurfaceGate.LastRunVersion = entryVersion;
+        return;
+    }
+
+    // NavigationSurfaceSystem visits surfaces with a write query every frame, so also gate the
+    // rebuild on a zero-allocation digest of the mesh surfaces' bake state.
+    const uint64_t bakeStateDigest = surfaceCount > 0 ? ComputeNavigationBakeStateDigest(*m_World, surfaceCount) : 0;
+    m_ActiveSavePrompt->NavigationSurfaceGate.LastRunVersion = entryVersion;
+    if (!surfaceCountChanged && bakeStateDigest == m_ActiveSavePrompt->NavigationBakeStateDigest)
+        return;
+
+    m_ActiveSavePrompt->NavigationSurfaceCount = surfaceCount;
+    m_ActiveSavePrompt->NavigationBakeStateDigest = bakeStateDigest;
+    const SaveBeforeActionPrompt prompt =
+        BuildSaveBeforeActionPrompt(m_ActiveSavePrompt->BaseMessage, surfaceCount > 0 ? m_World : nullptr);
+    if (prompt.Message == m_ActiveSavePrompt->RenderedMessage && prompt.Labels.Save == m_ActiveSavePrompt->SaveLabel)
+        return;
+    m_SaveChangesModal->UpdatePrompt(prompt.Message, prompt.Labels, prompt.Format);
+    m_ActiveSavePrompt->RenderedMessage = prompt.Message;
+    m_ActiveSavePrompt->SaveLabel = prompt.Labels.Save;
 }
 
 void SceneEditorController::Execute(const PendingAction& a)
 {
+    if (m_UndoRedo)
+        m_UndoRedo->CommitPendingEdit();
     if (!m_Doc)
         return;
 
     // Every action here replaces or adds to the world, so a failure notice still
     // on screen from an earlier open no longer describes it.
-    if (m_LoadFailedModal)
-        m_LoadFailedModal->Hide();
+    if (m_NoticeModal)
+        m_NoticeModal->Hide();
 
     switch (a.kind)
     {
@@ -720,10 +939,14 @@ void SceneEditorController::Execute(const PendingAction& a)
         {
             if (a.restorePolicy != OpenRestorePolicy::Prompt)
             {
-                const bool restore = a.restorePolicy == OpenRestorePolicy::Restore;
-                const SceneRecoveryResolution r = ResolveRecoveryDecision(scan, restore);
+                const SceneBackupChoice choice = a.restorePolicy == OpenRestorePolicy::Restore
+                                                     ? SceneBackupChoice::Restore
+                                                     : SceneBackupChoice::Discard;
+                const SceneRecoveryResolution r = ResolveRecoveryDecision(scan, choice);
                 PendingAction next{};
                 next.path = r.DocumentPath;
+                next.unpromotedPayloads = r.UnpromotedPayloads;
+                next.offersOrphanBackups = false;
                 if (r.OpenedFromBackup)
                 {
                     next.kind = PendingAction::Kind::OpenRecovered;
@@ -739,7 +962,7 @@ void SceneEditorController::Execute(const PendingAction& a)
             }
             if (m_RecoveryModal)
             {
-                BeginRecoveryPrompt(a.path);
+                BeginRecoveryPrompt(a.path, a.unpromotedPayloads);
                 return;
             }
         }
@@ -753,6 +976,9 @@ void SceneEditorController::Execute(const PendingAction& a)
             // scene's snapshot over the half-built new one. NewScene clears above.
             if (m_UndoRedo)
                 m_UndoRedo->Clear();
+            // The orphan prompt comes after the open, so it never replaces the prompts of the scene that opens.
+            if (a.restorePolicy == OpenRestorePolicy::Prompt && a.offersOrphanBackups)
+                BeginOrphanBackupPrompt();
         }
         else
         {
@@ -780,7 +1006,7 @@ void SceneEditorController::Execute(const PendingAction& a)
             // has already announced it at Error with the entity count.
             Logger::Log::Warning("SceneEditor: recovery open of '{}' failed, so '{}' was not opened "
                                  "and its backup file was left in place",
-                                 backup.string(), a.path.string());
+                                 PathToUtf8(backup), PathToUtf8(a.path));
             ShowLoadFailure(LoadFailureKind::Recovered, outgoing);
         }
         return;
@@ -803,21 +1029,11 @@ void SceneEditorController::Execute(const PendingAction& a)
             m_Doc->DrainSceneBuild();
 
         const OutgoingWorld outgoing = CaptureOutgoingWorld();
-        const auto before = m_World->SerializeWorld();
+        const auto before = m_World->GetEntityCount();
         const bool loaded = m_Doc->LoadSceneAdditive(a.path);
-        const auto after = m_World->SerializeWorld();
+        const auto after = m_World->GetEntityCount();
         if (loaded)
             AddRecentScenePath(a.path);
-        if (m_UndoRedo && before != after)
-        {
-            auto cmd = std::make_unique<WorldSnapshotCommand>(
-                "Open Scene Additive",
-                m_World,
-                m_Notifications,
-                before,
-                after);
-            m_UndoRedo->CommitAlreadyApplied(std::move(cmd));
-        }
         if (!loaded)
             ShowLoadFailure(before != after ? LoadFailureKind::AdditivePartial : LoadFailureKind::Additive,
                             outgoing);
@@ -828,7 +1044,8 @@ void SceneEditorController::Execute(const PendingAction& a)
     }
 }
 
-void SceneEditorController::BeginRecoveryPrompt(const std::filesystem::path& scenePath)
+void SceneEditorController::BeginRecoveryPrompt(const std::filesystem::path& scenePath,
+                                                const std::vector<std::filesystem::path>& unpromotedPayloads)
 {
     if (!m_RecoveryModal)
         return;
@@ -839,9 +1056,10 @@ void SceneEditorController::BeginRecoveryPrompt(const std::filesystem::path& sce
     m_RecoveryModal->SetOnRestore([this, scenePath]()
     {
         const SceneRecoveryResolution r =
-            ResolveRecoveryDecision(ScanForSceneRecovery(scenePath), /*restore*/ true);
+            ResolveRecoveryDecision(ScanForSceneRecovery(scenePath), SceneBackupChoice::Restore);
         PendingAction a{};
         a.path = r.DocumentPath;
+        a.unpromotedPayloads = r.UnpromotedPayloads;
         if (r.OpenedFromBackup)
         {
             a.kind = PendingAction::Kind::OpenRecovered;
@@ -849,8 +1067,8 @@ void SceneEditorController::BeginRecoveryPrompt(const std::filesystem::path& sce
         }
         else
         {
-            // Payload-only recovery: the staged payloads were promoted over the
-            // live .tzone files; the scene structure itself had no newer backup.
+            // Payload-only recovery: no newer backup scene. The plain open scans again, so a
+            // staged payload that was not promoted asks again, and the prompt counts it.
             a.kind = PendingAction::Kind::OpenReplace;
         }
         m_IgnoreDirtyForNextPending = true;
@@ -859,7 +1077,7 @@ void SceneEditorController::BeginRecoveryPrompt(const std::filesystem::path& sce
     m_RecoveryModal->SetOnDiscard([this, scenePath]()
     {
         const SceneRecoveryResolution r =
-            ResolveRecoveryDecision(ScanForSceneRecovery(scenePath), /*restore*/ false);
+            ResolveRecoveryDecision(ScanForSceneRecovery(scenePath), SceneBackupChoice::Discard);
         PendingAction a{};
         a.kind = PendingAction::Kind::OpenReplace;
         a.path = r.DocumentPath;
@@ -867,20 +1085,70 @@ void SceneEditorController::BeginRecoveryPrompt(const std::filesystem::path& sce
         m_Pending = a;
     });
 
-    m_RecoveryModal->Show("Restore unsaved changes?",
-                          "\"" + scenePath.filename().string()
-                              + "\" has autosaved changes from a session that did not close cleanly.\n"
-                                "Restore them, or discard them and open the last saved version?");
+    m_RecoveryModal->Show("Restore unsaved changes?", SceneRecoveryPromptText(scenePath, unpromotedPayloads));
+}
+
+void SceneEditorController::BeginOrphanBackupPrompt()
+{
+    if (!m_RecoveryModal || IsAnyModalOpen())
+        return;
+    for (const OrphanSceneBackup& orphan : ScanForOrphanSceneBackups())
+    {
+        if (std::ranges::find(m_OfferedOrphanBackups, orphan.Scan.Folder) != m_OfferedOrphanBackups.end())
+            continue;
+        m_OfferedOrphanBackups.push_back(orphan.Scan.Folder);
+        m_RecoveryModal->SetOnRestore([this, orphan]() { ResolveOfferedOrphanBackup(orphan, SceneBackupChoice::Restore); });
+        m_RecoveryModal->SetOnDiscard([this, orphan]() { ResolveOfferedOrphanBackup(orphan, SceneBackupChoice::Discard); });
+        m_RecoveryModal->Show("Restore unsaved changes?", OrphanSceneBackupPromptText(orphan));
+        return;
+    }
+}
+
+void SceneEditorController::ResolveOfferedOrphanBackup(const OrphanSceneBackup& orphan, SceneBackupChoice choice)
+{
+    const OrphanSceneBackupRestore result = ResolveOrphanSceneBackup(orphan, choice);
+    if (!result.NotRestored.empty())
+    {
+        std::erase(m_OfferedOrphanBackups, orphan.Scan.Folder);
+        ShowNoticeDialog("Changes not restored", OrphanSceneBackupNotRestoredText(orphan));
+        return;
+    }
+    if (!result.ScenePath.empty())
+        ShowNoticeDialog("Changes restored", OrphanSceneBackupRestoredText(orphan, result.ScenePath));
 }
 
 void SceneEditorController::CleanupBackupsForCleanClose()
 {
+    // The next scene that opens reports its own autosave refusal.
+    m_AutoSaveRefusalReportedFor.clear();
+    m_AutoSaveFailureReportedFor.clear();
     if (!m_Doc)
         return;
     const auto& scenePath = m_Doc->GetScenePath();
     if (!scenePath.has_value() || scenePath->empty())
         return;
     DiscardSceneBackups(ScanForSceneRecovery(*scenePath));
+}
+
+void SceneEditorController::ShutdownForQuit(bool unsavedChangesDiscarded)
+{
+    // Resolve backups before cancelling the build: CancelSceneBuild clears the recovery dirty flag.
+    CleanupBackupsForQuit(unsavedChangesDiscarded);
+    if (m_Doc)
+        m_Doc->CancelSceneBuild();
+}
+
+void SceneEditorController::CleanupBackupsForQuit(bool unsavedChangesDiscarded)
+{
+    if (IsSceneDirty() && !unsavedChangesDiscarded)
+    {
+        if (m_Doc && m_Doc->HasScenePath())
+            Logger::Log::Info("SceneEditor: quit with unsaved changes that were not saved or discarded; kept the "
+                              "autosave backups of '{}'",
+                              PathToUtf8(*m_Doc->GetScenePath()));
+        return;
+    }
+    CleanupBackupsForCleanClose();
 }
 
 void SceneEditorController::PromptIfDirtyThen(PendingAction next)
@@ -890,12 +1158,14 @@ void SceneEditorController::PromptIfDirtyThen(PendingAction next)
 
     m_AfterPrompt = next;
 
-    const std::string msg = m_Doc->HasScenePath()
-                                ? "The current scene has unsaved changes. Save before changing scenes?"
-                                : "The current scene has unsaved changes and has not been saved yet. Save before changing scenes?";
+    const std::string baseMessage = m_Doc->HasScenePath()
+                                        ? "The current scene has unsaved changes. Save before changing scenes?"
+                                        : "The current scene has unsaved changes and has not been saved yet. Save "
+                                          "before changing scenes?";
 
     m_SaveChangesModal->SetOnSave([this]()
                                  {
+                                     m_ActiveSavePrompt.reset();
                                      if (!m_Doc)
                                          return;
                                      // The document would refuse this write anyway; asking here is
@@ -914,18 +1184,25 @@ void SceneEditorController::PromptIfDirtyThen(PendingAction next)
                                                  if (auto scenePath = m_Doc->GetScenePath())
                                                      m_OnAfterSave(*scenePath);
                                              }
-                                             if (m_AfterPrompt.has_value())
+                                             std::optional<PendingAction> nextAction = std::move(m_AfterPrompt);
+                                             m_AfterPrompt.reset();
+                                             auto continuePending = [this, nextAction = std::move(nextAction)]()
                                              {
-                                                 m_Pending = *m_AfterPrompt;
-                                                 m_AfterPrompt.reset();
-                                             }
+                                                 if (nextAction.has_value())
+                                                     m_Pending = *nextAction;
+                                             };
+                                             if (!ShowSaveFailureWarnings(continuePending))
+                                                 continuePending();
                                          }
+                                         else
+                                             ShowSaveFailure();
                                          return;
                                      }
                                      DoSaveAsFlow();
                                  });
     m_SaveChangesModal->SetOnDontSave([this]()
                                      {
+                                         m_ActiveSavePrompt.reset();
                                          if (m_AfterPrompt.has_value())
                                          {
                                              // Mark that we should execute the next pending action even though the
@@ -937,11 +1214,12 @@ void SceneEditorController::PromptIfDirtyThen(PendingAction next)
                                      });
     m_SaveChangesModal->SetOnCancel([this]()
                                     {
+                                        m_ActiveSavePrompt.reset();
                                         m_AfterPrompt.reset();
                                         m_IgnoreDirtyForNextPending = false;
                                     });
 
-    m_SaveChangesModal->Show("Save changes?", msg);
+    ShowSaveBeforeActionPrompt("Save changes?", baseMessage);
 }
 
 void SceneEditorController::PromptSaveBefore(const std::string& action,
@@ -962,7 +1240,7 @@ void SceneEditorController::PromptSaveBefore(const std::string& action,
         return;
     }
 
-    const std::string msg =
+    const std::string baseMessage =
         m_Doc->HasScenePath()
             ? "Save changes to the scene before " + action + "?"
             : "The scene has unsaved changes and has not been saved yet. Save before " + action + "?";
@@ -978,6 +1256,7 @@ void SceneEditorController::PromptSaveBefore(const std::string& action,
     };
 
     m_SaveChangesModal->SetOnSave([this, finish, canceled]() {
+        m_ActiveSavePrompt.reset();
         if (!m_Doc)
             return;
         // Refused during play, and the action does NOT proceed: finish stays unrun, because
@@ -996,16 +1275,24 @@ void SceneEditorController::PromptSaveBefore(const std::string& action,
                     if (auto scenePath = m_Doc->GetScenePath())
                         m_OnAfterSave(*scenePath);
                 }
-                finish(false);
+                auto continueAction = [finish]() { finish(false); };
+                if (!ShowSaveFailureWarnings(continueAction))
+                    continueAction();
             }
+            else
+                ShowSaveFailure();
             return;
         }
         m_DeferredProceedAfterSave = [finish]() { finish(false); };
         m_DeferredCancelAfterSave = canceled;
         DoSaveAsFlow();
     });
-    m_SaveChangesModal->SetOnDontSave([finish]() { finish(true); });
+    m_SaveChangesModal->SetOnDontSave([this, finish]() {
+        m_ActiveSavePrompt.reset();
+        finish(true);
+    });
     m_SaveChangesModal->SetOnCancel([this, proceedHeld, canceled]() {
+        m_ActiveSavePrompt.reset();
         m_DeferredProceedAfterSave = {};
         m_DeferredCancelAfterSave = {};
         if (proceedHeld)
@@ -1014,7 +1301,7 @@ void SceneEditorController::PromptSaveBefore(const std::string& action,
             canceled();
     });
 
-    m_SaveChangesModal->Show("Save scene?", msg);
+    ShowSaveBeforeActionPrompt("Save scene?", baseMessage);
 }
 
 void SceneEditorController::SetPlayModeProbe(std::function<bool()> isNotEditing)
@@ -1061,7 +1348,10 @@ void SceneEditorController::DoSaveConfirmed(DegradedSavePolicy degradedPolicy)
     if (m_Doc->HasScenePath())
     {
         if (!m_Doc->Save(degradedPolicy))
+        {
+            ShowSaveFailure();
             return;
+        }
         const auto path = m_Doc->GetScenePath();
         if (path)
             AddRecentScenePath(*path);
@@ -1070,6 +1360,7 @@ void SceneEditorController::DoSaveConfirmed(DegradedSavePolicy degradedPolicy)
             if (path)
                 m_OnAfterSave(*path);
         }
+        ShowSaveWarnings();
         return;
     }
     DoSaveAsFlow();
@@ -1140,7 +1431,7 @@ void SceneEditorController::OpenProjectStartupScene(const std::filesystem::path&
     }
     else
     {
-        Logger::Log::Info("Editor: '{}' names no startup scene; opening a default scene", projectRoot.string());
+        Logger::Log::Info("Editor: '{}' names no startup scene; opening a default scene", PathToUtf8(projectRoot));
         RequestNewScene();
     }
     if (queuesAction && m_Pending)
@@ -1206,8 +1497,8 @@ void SceneEditorController::RequestRevertScene()
     const std::string message = untitled
         ? "This scene has not been saved. Discard all changes?"
         : (IsSceneDirty()
-               ? "Discard unsaved changes and reload \"" + path->filename().string() + "\" from disk?"
-               : "Reload \"" + path->filename().string() + "\" from disk?");
+               ? "Discard unsaved changes and reload \"" + PathToUtf8(path->filename()) + "\" from disk?"
+               : "Reload \"" + PathToUtf8(path->filename()) + "\" from disk?");
     m_RevertConfirmModal->Show("Revert Scene?", message, "Revert");
 }
 
@@ -1230,7 +1521,7 @@ void SceneEditorController::PromptDegradedThenSave()
     if (dropped > 0)
     {
         msg += " Saving removes " + std::to_string(dropped) + " of them from ";
-        msg += degraded->DocumentPath.filename().string() + ".";
+        msg += PathToUtf8(degraded->DocumentPath.filename()) + ".";
     }
     else
     {
@@ -1240,6 +1531,7 @@ void SceneEditorController::PromptDegradedThenSave()
         msg += " The other " + std::to_string(preserved) + " are written back unchanged.";
     msg += " The Log panel lists each line and how to fix it.";
 
+    m_ActiveSavePrompt.reset();
     m_SaveChangesModal->SetOnSave([this]() { DoSaveConfirmed(DegradedSavePolicy::SaveAnyway); });
     m_SaveChangesModal->SetOnDontSave([this]() { DoSaveAsFlow(); });
     m_SaveChangesModal->SetOnCancel([]() {});
@@ -1311,18 +1603,11 @@ bool SceneEditorController::SaveActiveSceneAs(const std::filesystem::path& scene
             *outError = "empty scene path";
         return false;
     }
-    // The degradation refusal is the only failure here with a remedy to offer. A disk error on a
-    // perfectly healthy document reaches this same branch, and sending that user after force=true
-    // points them at a guard that is not what stopped them.
     const bool refusedAsDegraded = m_Doc->WouldRefuseDegradedOverwrite(scenePath, degradedPolicy);
     if (!m_Doc->SaveAs(scenePath, degradedPolicy))
     {
         if (outError)
-            *outError = refusedAsDegraded
-                            ? "scene save-as refused: this document did not fully load, and this is "
-                              "the file it was read from — save to a different path, or pass "
-                              "force=true to overwrite it anyway"
-                            : "scene save-as failed";
+            *outError = DescribeSaveAsFailure(scenePath, refusedAsDegraded);
         return false;
     }
     AddRecentScenePath(scenePath);
@@ -1356,23 +1641,26 @@ void SceneEditorController::AddRecentScenePath(const std::filesystem::path& path
 
     nlohmann::json recentArray = nlohmann::json::array();
     for (const auto& scenePath : scenes)
-        recentArray.push_back(scenePath.string());
+        recentArray.push_back(PathToUtf8(scenePath));
     prefs.SetJson(kRecentScenesPrefsKey, recentArray);
     (void)prefs.Save(&err);
 }
 
-void SceneEditorController::PollAutoSavePreferences()
+void SceneEditorController::LoadAutoSavePreferences()
 {
-    SettingsStore prefs = OpenEditorPreferences();
-    std::string err;
-    (void)prefs.Load(&err);
-    prefs.TryGetBool("editor.autoSaveEnabled", m_AutoSaveEnabledCached);
-    double interval = kAutoSaveIntervalDefaultSec;
-    if (prefs.TryGetDouble("editor.autoSaveIntervalSeconds", interval))
-    {
-        interval = std::clamp(interval, kAutoSaveIntervalMinSec, kAutoSaveIntervalMaxSec);
-    }
-    m_AutoSaveIntervalCachedSec = static_cast<float>(interval);
+    const SceneAutoSavePreferences preferences = ReadSceneAutoSavePreferences();
+    m_AutoSaveEnabledCached = preferences.Enabled;
+    m_AutoSaveIntervalCachedSec = preferences.IntervalSeconds;
+}
+
+void SceneEditorController::SetAutoSaveEnabled(bool enabled)
+{
+    m_AutoSaveEnabledCached = enabled;
+}
+
+void SceneEditorController::SetAutoSaveIntervalSeconds(double seconds)
+{
+    m_AutoSaveIntervalCachedSec = ClampSceneAutoSaveIntervalSeconds(seconds);
 }
 
 void SceneEditorController::TickAutoSave(float deltaSeconds, bool inhibitWhileNotEditing)
@@ -1392,13 +1680,6 @@ void SceneEditorController::TickAutoSave(float deltaSeconds, bool inhibitWhileNo
         return;
     }
 
-    m_AutoSavePrefsPollAccum += deltaSeconds;
-    if (m_AutoSavePrefsPollAccum >= kAutoSavePrefsPollSeconds)
-    {
-        m_AutoSavePrefsPollAccum = 0.0f;
-        PollAutoSavePreferences();
-    }
-
     if (!m_AutoSaveEnabledCached || !m_Doc->HasScenePath())
     {
         m_AutoSaveAccumSeconds = 0.0f;
@@ -1411,10 +1692,37 @@ void SceneEditorController::TickAutoSave(float deltaSeconds, bool inhibitWhileNo
 
     m_AutoSaveAccumSeconds = 0.0f;
 
-    if (m_Doc->SaveBackupCopy())
+    const SceneBackupWrite result = m_Doc->SaveBackupCopy();
+    const auto scenePath = m_Doc->GetScenePath();
+    if (result == SceneBackupWrite::RefusedNameTaken && scenePath)
     {
-        Logger::Log::Debug("SceneEditor: auto-saved backup scene");
+        ReportAutoSaveProblem(m_AutoSaveRefusalReportedFor, *scenePath, "Autosave is off for this scene",
+                              SceneBackupNameTakenText(*scenePath));
+        return;
     }
+    if (result == SceneBackupWrite::Failed && scenePath)
+    {
+        ReportAutoSaveProblem(m_AutoSaveFailureReportedFor, *scenePath, "Autosave could not back up this scene",
+                              SceneBackupWriteFailedText(*scenePath));
+        return;
+    }
+    if (result == SceneBackupWrite::Written)
+    {
+        m_AutoSaveRefusalReportedFor.clear();
+        m_AutoSaveFailureReportedFor.clear();
+        Logger::Log::Debug("SceneEditor: autosaved backup scene");
+    }
+}
+
+void SceneEditorController::ReportAutoSaveProblem(std::filesystem::path& reportedFor,
+                                                  const std::filesystem::path& scenePath, const std::string& title,
+                                                  const std::string& text)
+{
+    if (scenePath == reportedFor || IsAnyModalOpen())
+        return;
+    reportedFor = scenePath;
+    Logger::Log::Warning("SceneEditor: {}", text);
+    ShowNoticeDialog(title, text);
 }
 
 } // namespace GameEngine::Editor

@@ -42,7 +42,7 @@ enum class HumanoidRetargetLOD : uint8_t
 // playback time / loop / pause flags; SkeletonRef supplies the *target*
 // skeleton (the one the mesh skins to). HumanoidRetargetSystem reads the
 // source clip directly from ClipStore and samples it onto the source rig's
-// skeleton (resolved via the RetargetMap's SourceRigRef -> HumanoidRig).
+// skeleton (the rig of the RetargetMap's SourceModelRef).
 // @ge-no-add  added by AnimationSystem when an animator plays a clip authored on another rig
 // [DoNotSerialize] — runtime playback state (clip index, skeleton id, clip time) the
 // animation system rebuilds every session.

@@ -9,9 +9,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -722,6 +724,128 @@ TEST_F(LoggerAsyncTest, CallbackSinkThatFlushes_NoDeadlock)
 
     EXPECT_GE(flushCallCount->load(), 1);
     EXPECT_GE(m_Spy->GetCount(), 1u);
+}
+
+// A sink calls Log::Flush and logs a Critical record from inside its Write, on the drain thread and on a thread that
+// logs Critical. Each inner record is written once, right after its cause, and no call waits for itself.
+TEST_F(LoggerAsyncTest, CriticalLoggedInsideASinkWriteIsWrittenOnce)
+{
+    auto written = std::make_shared<std::vector<std::string>>();
+    auto sink = std::make_unique<CallbackSink>();
+    sink->RegisterCallback([written](const LogMessage& message)
+    {
+        written->push_back(message.Message);
+        if (message.Message.starts_with("log a critical"))
+        {
+            Log::Flush();
+            Log::Critical(std::string_view("inside: " + message.Message));
+        }
+    });
+    Log::AddSink(std::move(sink));
+
+    auto returned = std::make_shared<std::promise<void>>();
+    std::future<void> done = returned->get_future();
+    std::thread caller([returned]
+    {
+        Log::Info("log a critical from the drain thread");
+        Log::Flush();
+        Log::Critical("log a critical from the calling thread");
+        returned->set_value();
+    });
+    if (done.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+    {
+        // The stuck thread holds the sink write lock, so TearDown would hang too.
+        ADD_FAILURE() << "a Critical record logged inside a sink's Write did not return within 5 s";
+        std::_Exit(EXIT_FAILURE);
+    }
+    caller.join();
+
+    const std::vector<std::string> expected{"log a critical from the drain thread",
+                                            "inside: log a critical from the drain thread",
+                                            "log a critical from the calling thread",
+                                            "inside: log a critical from the calling thread"};
+    EXPECT_EQ(*written, expected);
+}
+
+// A sink whose Flush logs one Info and one Critical record.
+class SinkThatLogsFromFlush : public LogSink
+{
+  public:
+    explicit SinkThatLogsFromFlush(std::shared_ptr<std::atomic<int>> flushCount) : m_FlushCount(std::move(flushCount)) {}
+
+    void Write(const LogMessage&) override {}
+    void Flush() override
+    {
+        m_FlushCount->fetch_add(1);
+        Log::Info("info from a sink's Flush");
+        Log::Critical("critical from a sink's Flush");
+    }
+    bool ShouldLog(LogLevel) const override { return true; }
+    std::string GetName() const override { return "SinkThatLogsFromFlush"; }
+
+  private:
+    std::shared_ptr<std::atomic<int>> m_FlushCount;
+};
+
+// Shutdown flushes the removed sinks while it holds the sink write lock. The records that a sink logs from that Flush
+// reach no sink, and Shutdown does not wait for itself.
+TEST_F(LoggerAsyncTest, ShutdownReturnsWhenASinkLogsFromFlush)
+{
+    auto flushCount = std::make_shared<std::atomic<int>>(0);
+    Log::AddSink(std::make_unique<SinkThatLogsFromFlush>(flushCount));
+
+    auto returned = std::make_shared<std::promise<void>>();
+    std::future<void> done = returned->get_future();
+    std::thread caller([returned]
+    {
+        Log::Shutdown();
+        returned->set_value();
+    });
+    if (done.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+    {
+        // The stuck thread holds the sink write lock, so TearDown would hang too.
+        ADD_FAILURE() << "Shutdown did not return within 5 s when a sink logged from its Flush";
+        std::_Exit(EXIT_FAILURE);
+    }
+    caller.join();
+    EXPECT_GE(flushCount->load(), 1);
+}
+
+// Numbers a sink's calls in one sequence and keeps the number of the last Write and of the last Flush.
+class CallSequenceSink : public LogSink
+{
+  public:
+    struct Calls
+    {
+        std::atomic<int> Count{0};
+        std::atomic<int> LastWrite{0};
+        std::atomic<int> LastFlush{0};
+    };
+
+    explicit CallSequenceSink(std::shared_ptr<Calls> calls) : m_Calls(std::move(calls)) {}
+
+    void Write(const LogMessage&) override { m_Calls->LastWrite.store(++m_Calls->Count); }
+    void Flush() override { m_Calls->LastFlush.store(++m_Calls->Count); }
+    bool ShouldLog(LogLevel) const override { return true; }
+    std::string GetName() const override { return "CallSequenceSink"; }
+
+  private:
+    std::shared_ptr<Calls> m_Calls;
+};
+
+// The drain thread flushes the sinks after the records that a Critical writer writes, as it flushes its own records.
+TEST_F(LoggerAsyncTest, CriticalRecordIsFlushedWithoutAnExplicitFlush)
+{
+    auto calls = std::make_shared<CallSequenceSink::Calls>();
+    Log::AddSink(std::make_unique<CallSequenceSink>(calls));
+
+    Log::Critical("critical record");
+    ASSERT_GT(calls->LastWrite.load(), 0);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (calls->LastFlush.load() < calls->LastWrite.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_GT(calls->LastFlush.load(), calls->LastWrite.load());
 }
 
 // ==========================================================================

@@ -33,6 +33,14 @@ inline float HorizontalInsetPx(const UIElement& element)
     return layout.Padding.Left + layout.Padding.Right + layout.BorderWidth.Left + layout.BorderWidth.Right;
 }
 
+/// The element's resolved vertical padding and border, in logical px: what a control is
+/// taller than its content box.
+inline float VerticalInsetPx(const UIElement& element)
+{
+    const auto& layout = element.GetResolvedStyle().Layout;
+    return layout.Padding.Top + layout.Padding.Bottom + layout.BorderWidth.Top + layout.BorderWidth.Bottom;
+}
+
 inline bool TryGetAbsolutePosition(const UIElement& element, Mathematics::Rect& outRect)
 {
     const std::optional<PositionType> position = element.Style().Get(Style::Position);

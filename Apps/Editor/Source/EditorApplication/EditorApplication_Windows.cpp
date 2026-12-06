@@ -73,6 +73,17 @@ void EditorApplication::QueueUndockPanel(std::string panelId)
                                          { this->UndockToFloatingWindow(panelId); });
 }
 
+bool EditorApplication::MayAskForForeground() const
+{
+    const bool editorWindowFocused = std::any_of(m_Windows.begin(), m_Windows.end(),
+                                                 [](const std::unique_ptr<EditorWindowContext>& windowContext)
+                                                 {
+                                                     return windowContext && windowContext->window &&
+                                                            windowContext->window->IsFocused();
+                                                 });
+    return m_ForegroundRule.MayAskForForeground(editorWindowFocused);
+}
+
 void EditorApplication::QueueNativeToolWindow(std::unique_ptr<EditorWindowContext> ctx)
 {
     if (!ctx)
@@ -310,7 +321,11 @@ void EditorApplication::UndockToFloatingWindow(const std::string& panelId)
         toolX = std::clamp(toolX, ownerMonitor.workX, ownerMonitor.workX + std::max(0, ownerMonitor.workWidth - desiredWinW));
         toolY = std::clamp(toolY, ownerMonitor.workY, ownerMonitor.workY + std::max(0, ownerMonitor.workHeight - desiredWinH));
     }
-    if (!ctx->window->Create({.Title = ctx->title, .Width = desiredWinW, .Height = desiredWinH, .ToolWindow = true}))
+    if (!ctx->window->Create({.Title = ctx->title,
+                              .Width = desiredWinW,
+                              .Height = desiredWinH,
+                              .ToolWindow = true,
+                              .FocusOnShow = MayAskForForeground()}))
     {
         Logger::Log::Error("Editor: Failed to create floating window for '{}'; panel stays docked",
                            panelId);
@@ -340,7 +355,6 @@ void EditorApplication::UndockToFloatingWindow(const std::string& panelId)
     DeviceDesc desc{};
     desc.preferredAPI = LoadPreferredGraphicsApi();
     desc.enableSwapchain = true;
-    desc.persistPipelineCache = true;
     desc.applicationName = GetConfig().Name;
     if (Engine::Renderer::ShouldEnableVkValidation())
     {
@@ -670,8 +684,8 @@ void EditorApplication::UndockToFloatingWindow(const std::string& panelId)
                                            { this->OnFramebufferResized(ctxRaw, width, height); });
     ctx->window->SetMonitorChangedHandler([this, ctxRaw](int monitorIndex)
                                           { m_HdrOutput->OnWindowMonitorChanged(ctxRaw, monitorIndex); });
-    ctx->window->SetFileDropHandler([this, ctxRaw](const std::vector<std::filesystem::path>& paths)
-                                    { this->OnFilesDropped(ctxRaw, paths); });
+    ctx->window->SetFileDragHandler([this, ctxRaw](const Platform::FileDragEvent& event)
+                                    { return this->OnFileDrag(ctxRaw, event); });
     ctx->window->GetContentScale(ctxRaw->lastNativeContentScaleX,
                                  ctxRaw->lastNativeContentScaleY);
 

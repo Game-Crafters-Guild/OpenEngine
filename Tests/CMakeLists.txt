@@ -29,15 +29,17 @@ endif()
 #   Engine/Tests/Fixtures/             authored-LOD glTF/FBX fixtures
 #   Engine/Modules/Rendering/Shaders/  real-GLSL material compile tests
 #   Tests/Projects/Biggles/Assets/Scenes/  SceneIO real-scene fixture
-#   Tests/Projects/WASDDemo/Assets/, Tests/Projects/Biggles/Assets/Scripts/,
-#   Tests/EditorHarness/game-ui-hud-csharp/Assets/Scripts/
+#   Tests/Projects/WASDDemo/Assets/, Tests/Projects/Biggles/Assets/Scripts/
 #                                      committed C# the script-project gate compiles
+#   Tests/EditorHarness/               the Editor harness fixtures: their C# and
+#                                      native scripts the script suites build
 #   Tools/Web/smoke-project/Assets/Scenes/ web seed-project scenes
 #   Tools/Web/smoke-project/Assets/Particles/ the particle stack they reference
 #   Tests/Assets/TestData/BigglesCaseShadow.assetdb  frozen pre-migration journal
 #   Apps/Editor/ProjectTemplates/      shipped picker scenes and their assets
-#   Ocean, Includes, TerrainGrass, CBT shader folders -> bin/<Config>/Tests/Assets/Shaders/,
-#                                      the exe-anchored root every test executable shares
+#   Ocean, Water, Includes, Adapters, Surfaces, TerrainGrass, CBT shader folders
+#                                      -> bin/<Config>/Tests/Assets/Shaders/, the
+#                                      exe-anchored root every test executable shares
 if(EXISTS ${CMAKE_SOURCE_DIR}/Engine/Assets)
   # Each mirror is copy + orphan prune: copy_directory_if_different never
   # deletes, so without the prune a staged mirror keeps files whose sources
@@ -80,9 +82,9 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/Engine/Assets)
             -DSRC=${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders
             -DDST=${CMAKE_BINARY_DIR}/Engine/Modules/Rendering/Shaders
             -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
-    # Shaders that tests compile at runtime from the exe-anchored Assets/Shaders:
-    # the ocean simulations (Ocean, Includes) and the grass-placement oracles
-    # (TerrainGrass, CBT).
+    # Shaders that tests compile at runtime from the exe-anchored Assets/Shaders: the ocean
+    # simulations (Ocean, Water, Includes), the grass-placement oracles (TerrainGrass, CBT) and the
+    # material templates of a runtime host's 'editor' mount (Adapters, Surfaces, Includes).
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
             ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Ocean
             ${_ge_test_shaders_dir}/Ocean
@@ -91,11 +93,32 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/Engine/Assets)
             -DDST=${_ge_test_shaders_dir}/Ocean
             -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Water
+            ${_ge_test_shaders_dir}/Water
+    COMMAND ${CMAKE_COMMAND}
+            -DSRC=${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Water
+            -DDST=${_ge_test_shaders_dir}/Water
+            -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
             ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes
             ${_ge_test_shaders_dir}/Includes
     COMMAND ${CMAKE_COMMAND}
             -DSRC=${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes
             -DDST=${_ge_test_shaders_dir}/Includes
+            -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Adapters
+            ${_ge_test_shaders_dir}/Adapters
+    COMMAND ${CMAKE_COMMAND}
+            -DSRC=${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Adapters
+            -DDST=${_ge_test_shaders_dir}/Adapters
+            -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Surfaces
+            ${_ge_test_shaders_dir}/Surfaces
+    COMMAND ${CMAKE_COMMAND}
+            -DSRC=${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Surfaces
+            -DDST=${_ge_test_shaders_dir}/Surfaces
             -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
             ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainGrass/Shaders/TerrainGrass
@@ -141,12 +164,15 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/Engine/Assets)
             -DSRC=${CMAKE_SOURCE_DIR}/Tests/Projects/Biggles/Assets/Scripts
             -DDST=${CMAKE_BINARY_DIR}/Tests/Projects/Biggles/Assets/Scripts
             -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
+    # The Editor harness fixtures, whole: ProjectScriptsOnOpenTests compiles the
+    # C# of game-ui-hud-csharp, and UserModuleBuildLoadTest builds the native
+    # scripts of every fixture that holds them.
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            ${CMAKE_SOURCE_DIR}/Tests/EditorHarness/game-ui-hud-csharp/Assets/Scripts
-            ${CMAKE_BINARY_DIR}/Tests/EditorHarness/game-ui-hud-csharp/Assets/Scripts
+            ${CMAKE_SOURCE_DIR}/Tests/EditorHarness
+            ${CMAKE_BINARY_DIR}/Tests/EditorHarness
     COMMAND ${CMAKE_COMMAND}
-            -DSRC=${CMAKE_SOURCE_DIR}/Tests/EditorHarness/game-ui-hud-csharp/Assets/Scripts
-            -DDST=${CMAKE_BINARY_DIR}/Tests/EditorHarness/game-ui-hud-csharp/Assets/Scripts
+            -DSRC=${CMAKE_SOURCE_DIR}/Tests/EditorHarness
+            -DDST=${CMAKE_BINARY_DIR}/Tests/EditorHarness
             -P ${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake
     # The web seed project's scenes: ShippedSceneExposureTests reads the
     # shipped bytes, and only the scenes — the rest of the seed project is
@@ -207,6 +233,8 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/Engine/Assets)
       EngineTextureTests
       EngineRenderServicesTests
       EngineWorldDrawTests
+      RenderServicesRGPassTests
+      FarRepresentationGpuTests
       RenderPipelineDeclareTests
       MaterialGraphCompilerTests
       BlendSmokeParseTests
@@ -214,11 +242,14 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/Engine/Assets)
       BlendActionExtractTests
       BlenderToFbxRetargetTest
       ModelAssetHumanoidPostLoadTests
-      HumanoidRetargetRealAssetTests
+      HumanoidRetargetCrossRigTests
       FbxAxisConversionTests
       GltfImportTests
       EditorSkinnedSpawnTests
-      ShaderVariantKeyTests)
+      ShaderVariantKeyTests
+      RuntimeHostTests
+      EZTreeNativeTests
+      ParticleCompatibilityTests)
     if(TARGET ${_ge_fixture_test})
       add_dependencies(${_ge_fixture_test} StageTestAssets)
     endif()
@@ -254,6 +285,25 @@ add_test(NAME StagePackages.RemovedPackageLeavesTheStagedTree
           -DWORK=${CMAKE_BINARY_DIR}/Tests/StagePackagesScratch
           -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StagePackagesTest.cmake)
 
+# The runtime staging of a module keeps the module's fresh link when an output folder holds an older
+# file of the same name. The fixture scans a copy of cmake.exe as the module, so it runs on Windows.
+if(WIN32)
+  add_test(NAME StageRuntimeDependencies.KeepsTheModuleItStages
+    COMMAND ${CMAKE_COMMAND}
+            -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/StageRuntimeDependencies.cmake
+            -DWORK=${CMAKE_BINARY_DIR}/Tests/StageRuntimeDependenciesScratch
+            -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StageRuntimeDependenciesTest.cmake)
+endif()
+
+# Test directory mirrors prune removed files on rebuild without relinking.
+add_test(NAME StageTestDirectory.PrunesRemovedFilesOnRebuild
+  COMMAND ${CMAKE_COMMAND}
+          -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/OutputLayout.cmake
+          -DWORK=${CMAKE_BINARY_DIR}/Tests/StageTestDirectoryScratch
+          "-DGENERATOR=${CMAKE_GENERATOR}"
+          "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+          -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StageTestDirectoryTest.cmake)
+
 # Shader staging must recover a failed copy or fail the build, for both formats.
 foreach(_ge_shader_extension IN ITEMS shaderpkg spv)
   add_test(NAME StageShaderPkgs.CopyFailures_${_ge_shader_extension}
@@ -263,6 +313,17 @@ foreach(_ge_shader_extension IN ITEMS shaderpkg spv)
             -DEXTENSION=${_ge_shader_extension}
             -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StageShaderPkgsTest.cmake)
 endforeach()
+
+# Emscripten configures compile no SPIR-V and have no spirv-reflect port; desktop
+# cross-compiles with glslc and a host ShaderReflect keep packaging and all variants.
+add_test(NAME WebRenderingConfigure.EmscriptenAndPackagingGuards
+  COMMAND ${CMAKE_COMMAND}
+          -DREPO_ROOT=${CMAKE_SOURCE_DIR}
+          -DWORK=${CMAKE_BINARY_DIR}/Tests/WebRenderingConfigureScratch
+          "-DGENERATOR=${CMAKE_GENERATOR}"
+          "-DGENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+          "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+          -P ${CMAKE_SOURCE_DIR}/cmake/Tests/WebRenderingConfigureTest.cmake)
 # Deleted and renamed SDK headers leave all three mirrors on an ordinary rebuild.
 add_test(NAME EngineSdk.HeaderMirrorsPruneRemovedFiles
   COMMAND ${CMAKE_COMMAND}
@@ -307,6 +368,21 @@ add_test(NAME StageManagedNotices.CompleteTexts
           -DWORK=${CMAKE_BINARY_DIR}/Tests/StageManagedNoticesScratch
           -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StageManagedNoticesTest.cmake)
 
+# A tree that Visual Studio configures stages notices with the CMake it bundles, which can be
+# a later release than this tree's (4.3 returns a REGEX MATCH result as a list). When that CMake
+# is another executable, both notice tests also run under it; other generators register neither.
+set(_ge_bundled_cmake "${CMAKE_GENERATOR_INSTANCE}/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe")
+if(CMAKE_GENERATOR_INSTANCE AND EXISTS "${_ge_bundled_cmake}" AND NOT _ge_bundled_cmake STREQUAL CMAKE_COMMAND)
+  foreach(_ge_notices_test IN ITEMS StageThirdPartyNotices StageManagedNotices)
+    add_test(NAME ${_ge_notices_test}.CompleteTextsUnderBundledCMake
+      COMMAND ${_ge_bundled_cmake}
+              -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/StageThirdPartyNotices.cmake
+              -DSOURCE=${CMAKE_SOURCE_DIR}
+              -DWORK=${CMAKE_BINARY_DIR}/Tests/${_ge_notices_test}BundledCMakeScratch
+              -P ${CMAKE_SOURCE_DIR}/cmake/Tests/${_ge_notices_test}Test.cmake)
+  endforeach()
+endif()
+
 # The prebuilt overlay copies module binaries onto the staged packages; a file
 # outside a fingerprint directory never replaces the package's authored file.
 add_test(NAME OverlayEnginePackagePrebuilts.OnlyFingerprintDirectoriesOverlay
@@ -314,6 +390,19 @@ add_test(NAME OverlayEnginePackagePrebuilts.OnlyFingerprintDirectoriesOverlay
           -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/OverlayEnginePackagePrebuilts.cmake
           -DWORK=${CMAKE_BINARY_DIR}/Tests/OverlayEnginePackagePrebuiltsScratch
           -P ${CMAKE_SOURCE_DIR}/cmake/Tests/OverlayEnginePackagePrebuiltsTest.cmake)
+
+# A build of the Player or the Editor alone builds the package modules it stages
+# and no others. Reads the Ninja build graph, so only a Ninja tree registers it.
+get_property(_ge_prebuilt_modules_file GLOBAL PROPERTY GE_ENGINE_PACKAGE_MARKERS_MODULES_FILE)
+if(CMAKE_GENERATOR MATCHES "Ninja" AND TARGET Player AND TARGET Editor AND _ge_prebuilt_modules_file)
+  add_test(NAME EnginePackagePrebuilts.HostsBuildTheModulesTheyStage
+    COMMAND ${CMAKE_COMMAND}
+            -DNINJA=${CMAKE_MAKE_PROGRAM}
+            -DBUILD_DIR=${CMAKE_BINARY_DIR}
+            -DMODULES_FILE=${_ge_prebuilt_modules_file}
+            -DEDITOR_SDK_FILE=$<TARGET_FILE_NAME:EditorSDK>
+            -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StagingTargetsBuildPackagePrebuiltsTest.cmake)
+endif()
 
 # The prebuilt staging names the module file with the loader's rule, whatever
 # name this platform's CMake gives a MODULE library. Exercised against a scratch
@@ -327,6 +416,24 @@ if(TARGET GePrebuiltStamp)
             -DMODULE_PREFIX=${CMAKE_SHARED_MODULE_PREFIX}
             -DMODULE_SUFFIX=${CMAKE_SHARED_MODULE_SUFFIX}
             -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StageEnginePackagePrebuiltTest.cmake)
+endif()
+
+# The final signing step of a macOS app refuses content staged in Contents/MacOS and
+# signs the same content staged in Contents/Resources. Scratch bundles, no build.
+if(APPLE)
+  add_test(NAME CodesignMacAppBundle.RefusesContentInContentsMacOS
+    COMMAND ${CMAKE_COMMAND}
+            -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/CodesignMacAppBundle.cmake
+            -DWORK=${CMAKE_BINARY_DIR}/Tests/CodesignMacAppBundleScratch
+            -P ${CMAKE_SOURCE_DIR}/cmake/Tests/CodesignMacAppBundleLayoutTest.cmake)
+
+  # MoltenVK bundle staging pairs the chosen dylib with its own driver manifest across
+  # Homebrew, SDK and override layouts, and refuses an orphan library without a manifest.
+  add_test(NAME StageMoltenVkAppBundle.PairsLibraryWithMatchingManifest
+    COMMAND ${CMAKE_COMMAND}
+            -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/StageMoltenVkAppBundle.cmake
+            -DWORK=${CMAKE_BINARY_DIR}/Tests/StageMoltenVkAppBundleScratch
+            -P ${CMAKE_SOURCE_DIR}/cmake/Tests/StageMoltenVkAppBundleTest.cmake)
 endif()
 
 # The engine_abi markers beside the Editor's prebuilt engine-package modules
@@ -456,6 +563,17 @@ if(MSVC)
             -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/GenerateEngineExportsDef.cmake
             -DWORK=${CMAKE_BINARY_DIR}/Tests/GenerateEngineExportsDefScratch
             -P ${CMAKE_SOURCE_DIR}/cmake/Tests/GenerateEngineExportsDefTest.cmake)
+
+  # The symbol filters decide which exports Engine.dll keeps; this compiles a fixture
+  # object with a symbol for each filter rule it can reach and checks the exact kept set,
+  # without a build.
+  add_test(NAME GenerateEngineExportsDef.KeepsOnlyEngineExports
+    COMMAND ${CMAKE_COMMAND}
+            -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/GenerateEngineExportsDef.cmake
+            -DFIXTURE=${CMAKE_SOURCE_DIR}/cmake/Tests/GenerateEngineExportsDefFixture.cpp
+            -DCOMPILER=${CMAKE_CXX_COMPILER}
+            -DWORK=${CMAKE_BINARY_DIR}/Tests/GenerateEngineExportsDefFilterScratch
+            -P ${CMAKE_SOURCE_DIR}/cmake/Tests/GenerateEngineExportsDefFilterTest.cmake)
 endif()
 
 # The export-all step of the shared libraries that export every symbol writes exports.def again
@@ -476,8 +594,24 @@ if(TARGET Editor AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     COMMAND ${CMAKE_COMMAND}
             -DSDK=$<TARGET_FILE_DIR:Editor>/SDK
             "-DGENERATOR=${CMAKE_GENERATOR}"
+            "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+            -DCONFIG=$<CONFIG>
             -DWORK=${CMAKE_BINARY_DIR}/Tests/EngineSdkPlayerLinkScratch
             -P ${CMAKE_SOURCE_DIR}/cmake/Tests/EngineSdkPlayerLinkTest.cmake)
+endif()
+
+# Runs EngineSdkPlayerLinkTest.cmake against stub SDKs that hold a stale sibling configuration;
+# needs no Editor build.
+if(TARGET Editor)
+  add_test(NAME EngineSdk.PlayerLinkSelectsRequestedConfig
+    COMMAND ${CMAKE_COMMAND}
+            -DSCRIPT=${CMAKE_SOURCE_DIR}/cmake/Tests/EngineSdkPlayerLinkTest.cmake
+            -DSDK_CONFIG=${CMAKE_BINARY_DIR}/cmake/GameEngineConfig.cmake
+            -DPLAYER_TEMPLATE=${CMAKE_SOURCE_DIR}/Apps/Player/GeneratedCMakeLists.txt.in
+            "-DGENERATOR=${CMAKE_GENERATOR}"
+            "-DMAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+            -DWORK=${CMAKE_BINARY_DIR}/Tests/EngineSdkPlayerLinkConfigScratch
+            -P ${CMAKE_SOURCE_DIR}/cmake/Tests/EngineSdkPlayerLinkConfigTest.cmake)
 endif()
 
 # The SDK ships to other machines, and a build depfile in it names the build tree's paths.
@@ -512,8 +646,8 @@ if(Python3_Interpreter_FOUND)
             --root ${CMAKE_SOURCE_DIR})
   set_tests_properties(CleanupGateTests PROPERTIES TIMEOUT 300)
   add_test(NAME CleanupGateRuleTests
-    COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s ${CMAKE_SOURCE_DIR}/Tools/CleanupGate -p "test_rule_*.py")
-  set_tests_properties(CleanupGateRuleTests PROPERTIES TIMEOUT 60)
+    COMMAND ${Python3_EXECUTABLE} -I -m unittest discover -s ${CMAKE_SOURCE_DIR}/Tools/CleanupGate -p "test_*.py")
+  set_tests_properties(CleanupGateRuleTests PROPERTIES TIMEOUT 240)
 else()
   message(STATUS "Python 3 not found - CleanupGateTests and CleanupGateRuleTests not registered")
 endif()
@@ -572,15 +706,8 @@ endif()
 # unlocks BlendSmokeParseTests, BlendModelLoadTests, BlendActionExtractTests
 # and the .blend half of BlenderToFbxRetargetTest.
 #
-# Store-licensed FBX test files (NOT redistributable — kept LOCAL, no
-# hosted archive exists). License holders configure their own copy:
-#   -DGE_FBXTEST_URL=file:///C:/path/to/fbxtest-fixtures-v1.zip
-#   cmake --build --preset <preset> --target FetchFbxTestFixtures
-# (or just place the five .fbx files in Engine/Assets/Models/FBXTest/). Unlocks
-# ModelAssetHumanoidPostLoadTests, HumanoidRetargetRealAssetTests,
-# EditorSkinnedSpawnTests and the .fbx half of BlenderToFbxRetargetTest;
-# without them those suites skip gracefully. Two optional creatures in the same
-# folder, Sheep.fbx and Wolf.fbx, unlock the four-legged cases of
+# Two optional creatures placed by hand in Engine/Assets/Models/FBXTest/,
+# Sheep.fbx and Wolf.fbx, unlock the four-legged cases of
 # FbxAxisConversionTests and ModelAssetHumanoidPostLoadTests.
 add_custom_target(FetchBlendTestSamples
   COMMAND ${CMAKE_COMMAND}
@@ -592,24 +719,6 @@ add_custom_target(FetchBlendTestSamples
   COMMENT "Fetching Blender-sample test fixtures (~94 MB on first run)"
   VERBATIM)
 set_target_properties(FetchBlendTestSamples PROPERTIES FOLDER "Tests/Fixtures")
-
-set(_ge_fbxtest_overrides "")
-if(GE_FBXTEST_URL)
-  list(APPEND _ge_fbxtest_overrides -DFBXTEST_URL=${GE_FBXTEST_URL})
-endif()
-if(GE_FBXTEST_SHA256)
-  list(APPEND _ge_fbxtest_overrides -DFBXTEST_SHA256=${GE_FBXTEST_SHA256})
-endif()
-add_custom_target(FetchFbxTestFixtures
-  COMMAND ${CMAKE_COMMAND}
-          -DFBXTEST_ROOT=${CMAKE_SOURCE_DIR}/Engine/Assets/Models/FBXTest
-          -DSTAGED_ROOT=${CMAKE_BINARY_DIR}/Assets/Models/FBXTest
-          -DDOWNLOAD_DIR=${CMAKE_BINARY_DIR}/_fixture_downloads
-          ${_ge_fbxtest_overrides}
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchFbxTestFixtures.cmake
-  COMMENT "Fetching store-licensed FBX test files (local archive, ~0.7 MB)"
-  VERBATIM)
-set_target_properties(FetchFbxTestFixtures PROPERTIES FOLDER "Tests/Fixtures")
 
 # Gate scripting-related tests behind ENABLE_SCRIPTING
 if(ENABLE_SCRIPTING)
@@ -753,6 +862,7 @@ add_executable(ScriptingAbiIntegrationTests
     ScriptingAbi/HotReloadRobustnessTests.cpp
     ScriptingAbi/ReloadPipelineStressTests.cpp
     ScriptingAbi/NegativeCallbackTests.cpp
+    ScriptingAbi/ScriptingAbiCapabilitiesMaskTests.cpp
     Integration/ScriptingAbiNativeHotReloadFlowTests.cpp
     Integration/ScriptingAbiHotReloadMetricsTests.cpp
     Integration/ScriptingAbiAbiHandshakeTests.cpp
@@ -766,6 +876,7 @@ add_executable(ScriptingAbiIntegrationTests
     Integration/ScriptingAbiInputActionTests.cpp
     Integration/ScriptingAbiPathMaskTests.cpp
     Integration/ScriptingAbiPrefabSpawnTests.cpp
+    Integration/ScriptingAbiResultParityTests.cpp
     # Opening a project loads its C# scripts and applies the kept components (#4050).
     Integration/ProjectScriptsOnOpenTests.cpp
     # The unity-import package's converter assembly on the engine's CoreCLR,
@@ -788,17 +899,16 @@ if(MSVC)
     target_compile_options(ScriptingAbiIntegrationTests PRIVATE /wd4100 /wd4505)
 endif()
 target_include_directories(ScriptingAbiIntegrationTests PRIVATE ${CMAKE_SOURCE_DIR}/Apps/Editor/Include)
-# The converter assembly the unity-import package vendors, staged where the
-# package keeps it.
-add_custom_command(TARGET ScriptingAbiIntegrationTests POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    ${CMAKE_SOURCE_DIR}/Packages/unity-import/Tools/UnityConverter.dll
-    $<TARGET_FILE_DIR:ScriptingAbiIntegrationTests>/TestData/Packages/unity-import/Tools/UnityConverter.dll
-  COMMENT "Staging the unity-import converter assembly for ScriptingAbiIntegrationTests")
+target_compile_definitions(ScriptingAbiIntegrationTests PRIVATE GE_REPO_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # ProjectScriptsOnOpenTests compile C# components through the compile server.
 ge_stage_entity_system_generator(ScriptingAbiIntegrationTests)
 ge_managed_fixture_paths(ScriptingAbiIntegrationTests)
 ge_set_output_tests(ScriptingAbiIntegrationTests)
+# The converter assembly the unity-import package vendors lives in the shared
+# pruned TestData/Packages mirror.
+ge_stage_test_directory(ScriptingAbiIntegrationTests
+  "${CMAKE_SOURCE_DIR}/Packages"
+  "TestData/Packages")
 # ProjectScriptsOnOpenTests compile through the compile server staged beside this suite.
 if(TARGET StageTestCompileServerHost)
   add_dependencies(ScriptingAbiIntegrationTests StageTestCompileServerHost)
@@ -1126,9 +1236,27 @@ set_tests_properties(BuildOutputPromotionTests PROPERTIES
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
 )
 
+if(WIN32)
+  # The fault report of a test process (TestProcessFaultReport_Win32.cpp, cmake/TestProcessFaultReport.cmake).
+  add_executable(TestProcessFaultReportTests TestProcessFaultReportTests.cpp)
+  target_link_libraries(TestProcessFaultReportTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+  ge_set_output_tests(TestProcessFaultReportTests)
+  ge_stage_runtime_dependencies(TestProcessFaultReportTests)
+  add_test(NAME TestProcessFaultReportTests COMMAND $<TARGET_FILE:TestProcessFaultReportTests>)
+
+  # The child that TestProcessFaultReportTests starts: each of its tests ends the process on a fault, so it is never
+  # registered as a test. It links Logger and no engine library, the smallest closure that gets the report.
+  add_executable(FaultReportProbe FaultReportProbe.cpp)
+  target_link_libraries(FaultReportProbe PRIVATE Logger GTest::gtest GTest::gtest_main)
+  ge_set_output_tests(FaultReportProbe)
+  add_dependencies(TestProcessFaultReportTests FaultReportProbe)
+endif()
+
 # Physics smoke tests (Jolt backend): validates basic gravity + collisions.
 add_executable(PhysicsSmokeTests
   PhysicsSmokeTests.cpp
+  PhysicsOnEnginePoolTests.cpp
+  ProcessThreadCount.cpp
 )
 # Modules are OBJECT libs aggregated into Engine.dll; link Engine to resolve
 # module symbols via the import lib. See GenerationalVector/Tests for the same
@@ -1141,6 +1269,7 @@ target_include_directories(PhysicsSmokeTests PRIVATE
   ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainECS/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/PhysicsECS/Source # ProceduralMeshCollidersInternal.h
+  ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainECS/Source # Ground/GroundPoints.h
 )
 # The removal hooks must never resolve a sibling component off the dying entity
 # (self-deadlock on worldMutex); that shape is asserted against the sources.
@@ -1195,7 +1324,7 @@ set_tests_properties(CharacterControllerTests PROPERTIES
 set(_GE_SURFACE_RULES_GLSL
   ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Shaders/CBT/terrain_surface_rules.glsl)
 set(_GE_EXTRACT_SHADER_BLOCK
-  ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Tests/ExtractShaderBlock.cmake)
+  ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake)
 set(_GE_SURFACE_RULE_MARKERS TYPES MATH ROWS)
 set(_GE_SURFACE_RULE_NAMES   Types Math Rows)
 set(_GE_SURFACE_RULE_HEADERS "")
@@ -1225,11 +1354,19 @@ endforeach()
 add_executable(TerrainRegionBakeTests
   ${_GE_SURFACE_RULE_HEADERS}
   TerrainRegionBakeTests.cpp
-  # Helpers the target's terrain test files share: the planet layer oracle.
+  # A build check: the bake inputs' header keeps the modifier system's header out.
+  ModifierBakeInputsHeaderTests.cpp
+  # Helpers the target's terrain test files share: the planet layer oracle and the profiler frame read.
   TerrainTestHelpers.h
   TerrainTestHelpers.cpp
   # The modifier bake output pins: an output change bumps the bake version.
   TerrainBakeOutputPinTests.cpp
+  # Terrain modifiers and the colour map far from the origin: a scene moved by whole sectors bakes the same bytes.
+  TerrainModifierFarFromOriginTests.cpp
+  # A large plane centered on the origin: a modifier near its far edge bakes within 1 mm of its entity.
+  TerrainLargePlaneBakeTests.cpp
+  # A terrain modifier on a planet: its frame from the exact position and center, a move under one 32-bit step.
+  TerrainModifierPlanetFrameTests.cpp
   # The terrain colour map: the compose of its writers, the grass's ground write, the colour zones.
   TerrainColorMapTests.cpp
   # Raw .r16/.r32 heightmaps: the grid their import settings declare, and the refusal that
@@ -1239,10 +1376,13 @@ add_executable(TerrainRegionBakeTests
   # Spline-driven modifiers: Shape::Spline resolution + bounds, the spline
   # extraction -> modifier gather schedule edge, and the spline-scene change gate.
   TerrainSplineModifierTests.cpp
-  # Modifier volumes (design §2a): the migration-parity contract against the
-  # pre-volume components, effect stack ordering, spline path-vs-area, the
+  # Modifier volumes (design §2a): effect stack ordering, spline path-vs-area, the
   # inward feather / master weight, and the sphere guards.
   TerrainModifierVolumeTests.cpp
+  # A terrain's modifier stack (CollectTerrainModifierStack) against the bake's own order and reach.
+  TerrainModifierStackTests.cpp
+  # A Displace noise's Feature Size in meters: one wavelength at any Samples Per Meter, size and tile size.
+  TerrainNoiseFeatureSizeTests.cpp
   # A flatten on a closed spline area: the harmonic fill of its rim, each road's grade at its opening.
   TerrainAreaFlattenSurfaceTests.cpp
   # Pooled flattens: the per-station route heights a SplinePath volume feeds a
@@ -1283,6 +1423,8 @@ add_executable(TerrainRegionBakeTests
   # cap, a domain switch).
   CBTTreeSeedTests.cpp
 )
+# The header check compiles alone: in a unity batch, TerrainRegionBakeTests.cpp completes ModifierStack before it.
+set_source_files_properties(ModifierBakeInputsHeaderTests.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 target_link_libraries(TerrainRegionBakeTests PRIVATE Engine Noise GTest::gtest GTest::gtest_main)
 target_include_directories(TerrainRegionBakeTests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1398,6 +1540,60 @@ add_custom_command(
   COMMENT "Compiling the paged height resolve probe: TerrainPageResolveProbe.comp"
   VERBATIM)
 
+# The page read cost passes (PageReadCost.glsl): a full-screen triangle, and one fragment per form of the read
+# (PAGE_READ_FORM 0 to 4, in this order).
+set(_GE_PAGE_READ_COST_SRC ${CMAKE_CURRENT_SOURCE_DIR}/PageReadCost.glsl)
+set(_GE_PAGE_READ_COST_SPVS "")
+set(_ge_page_read_form 0)
+foreach(_variant floor direct table_buffer table_texture table_texture_header_buffer)
+  set(_spv ${CMAKE_BINARY_DIR}/Shaders/page_read_cost_${_variant}.spv)
+  add_custom_command(
+    OUTPUT ${_spv}
+    COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 -fshader-stage=frag -DPAGE_READ_FORM=${_ge_page_read_form}
+            -I ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Shaders/CBT ${_GE_PAGE_READ_COST_SRC} -o ${_spv}
+    DEPENDS ${_GE_PAGE_READ_COST_SRC} ${_GE_PAGE_RESOLVE_GLSL}
+    COMMENT "Compiling the page read cost pass: ${_variant}"
+    VERBATIM)
+  list(APPEND _GE_PAGE_READ_COST_SPVS ${_spv})
+  math(EXPR _ge_page_read_form "${_ge_page_read_form} + 1")
+endforeach()
+set(_spv ${CMAKE_BINARY_DIR}/Shaders/page_read_cost_vertex.spv)
+add_custom_command(
+  OUTPUT ${_spv}
+  COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 -fshader-stage=vert -DPAGE_READ_VERTEX ${_GE_PAGE_READ_COST_SRC}
+          -o ${_spv}
+  DEPENDS ${_GE_PAGE_READ_COST_SRC}
+  COMMENT "Compiling the page read cost pass: vertex"
+  VERBATIM)
+list(APPEND _GE_PAGE_READ_COST_SPVS ${_spv})
+
+# The fragment store cost passes (FragmentStoreCost.glsl): layers in one instanced draw, and one fragment per shader
+# (FRAGMENT_STORE_SHADER 0 to 2, in this order).
+set(_GE_FRAGMENT_STORE_COST_SRC ${CMAKE_CURRENT_SOURCE_DIR}/FragmentStoreCost.glsl)
+set(_GE_FRAGMENT_STORE_COST_SPVS "")
+set(_ge_fragment_store_shader 0)
+foreach(_variant base store store_early_tests)
+  set(_spv ${CMAKE_BINARY_DIR}/Shaders/fragment_store_cost_${_variant}.spv)
+  add_custom_command(
+    OUTPUT ${_spv}
+    COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 -fshader-stage=frag
+            -DFRAGMENT_STORE_SHADER=${_ge_fragment_store_shader} ${_GE_FRAGMENT_STORE_COST_SRC} -o ${_spv}
+    DEPENDS ${_GE_FRAGMENT_STORE_COST_SRC}
+    COMMENT "Compiling the fragment store cost pass: ${_variant}"
+    VERBATIM)
+  list(APPEND _GE_FRAGMENT_STORE_COST_SPVS ${_spv})
+  math(EXPR _ge_fragment_store_shader "${_ge_fragment_store_shader} + 1")
+endforeach()
+set(_spv ${CMAKE_BINARY_DIR}/Shaders/fragment_store_cost_vertex.spv)
+add_custom_command(
+  OUTPUT ${_spv}
+  COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.3 -fshader-stage=vert -DFRAGMENT_STORE_VERTEX
+          ${_GE_FRAGMENT_STORE_COST_SRC} -o ${_spv}
+  DEPENDS ${_GE_FRAGMENT_STORE_COST_SRC}
+  COMMENT "Compiling the fragment store cost pass: vertex"
+  VERBATIM)
+list(APPEND _GE_FRAGMENT_STORE_COST_SPVS ${_spv})
+
 add_executable(TerrainAtlasTests
   TerrainAtlasTests.cpp
   # The atlas tile resample of the color map and the grass control field, byte for byte.
@@ -1409,6 +1605,10 @@ add_executable(TerrainAtlasTests
   # The collider charts of a planet: the page-to-chart map, the cap, the frame and the plane cover.
   TerrainPlanetChartTests.cpp
   TerrainPageResolveGpuTests.cpp
+  # What one page read costs a fragment against a direct read, per form and pattern, on Metal and on Vulkan.
+  PageReadCostGpuTests.cpp
+  # What a fragment that can store to a buffer costs against one that only reads, on Metal and on Vulkan.
+  FragmentStoreCostGpuTests.cpp
   # The GLSL equal-angle map against the page store's CPU map.
   TerrainEqualAngleMapTests.cpp
   # The planet fragment's height gradient from its pages against the provider's central difference.
@@ -1417,19 +1617,28 @@ add_executable(TerrainAtlasTests
   TerrainHeightPagesTests.cpp
   # The CPU height pages and the query the CPU readers sample them through.
   TerrainCpuHeightPagesTests.cpp
+  # The per-frame counts of the atlas patch, from the extraction on a device of each graphics interface.
+  TerrainAtlasPatchCountsTests.cpp
   ${_GE_PAGE_RESOLVE_HEADERS}
   ${_GE_PAGE_RESOLVE_PROBE_SPV}
+  ${_GE_PAGE_READ_COST_SPVS}
+  ${_GE_FRAGMENT_STORE_COST_SPVS}
 )
 target_compile_definitions(TerrainAtlasTests PRIVATE
-  TERRAIN_PAGE_PROBE_SPV="${_GE_PAGE_RESOLVE_PROBE_SPV}")
+  TERRAIN_PAGE_PROBE_SPV="${_GE_PAGE_RESOLVE_PROBE_SPV}"
+  PAGE_READ_COST_SPV_DIR="${CMAKE_BINARY_DIR}/Shaders"
+  FRAGMENT_STORE_COST_SPV_DIR="${CMAKE_BINARY_DIR}/Shaders"
+  GE_BUILD_CONFIG="$<CONFIG>")
 if(MSVC)
   # Silence C6326 (/analyze) "constant compared with constant" noise from GTest
   # EXPECT_EQ/EXPECT_FLOAT_EQ on literal expectations (as CBTTerrainTests does).
   target_compile_options(TerrainAtlasTests PRIVATE /wd6326)
 endif()
-target_link_libraries(TerrainAtlasTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+target_link_libraries(TerrainAtlasTests PRIVATE Engine SharedHeadlessDeviceTestSupport GTest::gtest GTest::gtest_main)
 target_include_directories(TerrainAtlasTests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
+  # EngineLogCapture.h: the lines the engine library logs.
+  ${CMAKE_SOURCE_DIR}/Engine/Tests
   ${CMAKE_SOURCE_DIR}/Engine/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainECS/Include
   # TerrainSkyline.h, private to TerrainECS.
@@ -1439,6 +1648,8 @@ target_include_directories(TerrainAtlasTests PRIVATE
   ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainGrass/Source
   ${CMAKE_SOURCE_DIR}/Engine/Modules/Terrain/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Include
+  # The SPIR-V reader (Source/Materials/Shader/SpirvInstructions.h, private to Rendering) by module path.
+  ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering
   ${CMAKE_SOURCE_DIR}/Engine/Modules/Types/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/Mathematics/Include
   # TileStreamingManager.h (TileStreamingPriority ordering oracle) pulls JobSystem/TaskHandle.h.
@@ -1446,6 +1657,8 @@ target_include_directories(TerrainAtlasTests PRIVATE
   # GlslShim.h, and the extracted cbt_page.glsl blocks.
   ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Tests
   ${CMAKE_CURRENT_BINARY_DIR}/generated
+  # The planet page params, private to CBTTerrainECS.
+  ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrainECS/Source
 )
 ge_set_output_tests(TerrainAtlasTests)
 ge_stage_runtime_dependencies(TerrainAtlasTests)
@@ -1454,12 +1667,9 @@ set_tests_properties(TerrainAtlasTests PROPERTIES
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
 )
 
-# PageStoreTests: the terrain page store (Engine/Modules/PageStreaming) as pure oracles: the
-# .gepage round trip, the apron's bit-equality under the per-level height step, the sparse
-# resolve, the incremental re-cook, the lattice-preserving tent, the generated provider's level 0
-# against the terrain's tile fill (FillTiledBaseRegion), the cook key, the terrain container, the
-# PNG decoder limit, the asynchronous page loader, and the surface kinds' codecs and filters.
-# Links Engine for the tile fill and the asset reader threads.
+# PageStoreTests: the terrain page store (Engine/Modules/PageStreaming) against oracles: the .gepage
+# format, the height cook and its re-cook, the terrain container, the page loader, and the surface codecs.
+# Links Engine for the terrain's tile fill (FillTiledBaseRegion).
 add_executable(PageStoreTests
   PageStoreTests.cpp
 )
@@ -1470,6 +1680,8 @@ target_link_libraries(PageStoreTests PRIVATE Engine GTest::gtest GTest::gtest_ma
 target_include_directories(PageStoreTests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_SOURCE_DIR}/Engine/Include
+  # EngineLogCapture.h: the capture of a warning that the store writer logs.
+  ${CMAKE_SOURCE_DIR}/Engine/Tests
   ${CMAKE_SOURCE_DIR}/Engine/Modules/PageStreaming/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainECS/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/Terrain/Include
@@ -1542,6 +1754,8 @@ target_include_directories(TerrainUsabilityTests PRIVATE
   ${CMAKE_SOURCE_DIR}/Engine/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrainECS/Include
   ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Include
+  # The planet page anchor, private to CBTTerrainECS.
+  ${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrainECS/Source
 )
 ge_set_output_tests(TerrainUsabilityTests)
 ge_stage_runtime_dependencies(TerrainUsabilityTests)
@@ -1575,10 +1789,18 @@ set_tests_properties(TerrainMaterialTableTests PROPERTIES
 # auto-grow authoring math.
 add_executable(TerrainZoneTests
   TerrainZoneTests.cpp
+  # A payload replaced whole after the last bake read it: the repair covers the whole footprint.
+  TerrainZonePayloadRepairTests.cpp
+  # Zone texels in shared tables of 16-row chunks: the view, the holder rule, the .tzone bytes, the surface key.
+  TerrainZoneChunkTableTests.cpp
+  # The sampler gate's timed bake under the largest zones: disabled, run in a timing window.
+  TerrainZoneSamplerGateTests.cpp
+  TerrainZoneTiledFixture.h
 )
 target_link_libraries(TerrainZoneTests PRIVATE Engine GTest::gtest GTest::gtest_main)
 target_include_directories(TerrainZoneTests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainECS/Source
   ${CMAKE_SOURCE_DIR}/Engine/Include
 )
 ge_set_output_tests(TerrainZoneTests)
@@ -1670,6 +1892,7 @@ if(ENABLE_SCRIPTING)
   set(GE_MANAGED_TEST_CFG "$<IF:$<OR:$<CONFIG:Debug>,$<CONFIG:DebugFast>>,Debug,Release>")
   add_subdirectory(NativeShim)
   add_subdirectory(ManagedInterop)
+  add_subdirectory(ScriptBindings)
 endif()
 
 # Add async hot-reload job system tests

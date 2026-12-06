@@ -18,6 +18,11 @@
 
 namespace GameEngine
 {
+namespace Platform
+{
+struct FoundProgram;
+}
+
 /// A local CLI session (Claude Code, Codex) that keeps its own transcript: each turn
 /// spawns the user's own executable with the prompt on stdin and reads one JSON
 /// record per stdout line. The child inherits the editor's environment minus every
@@ -41,6 +46,8 @@ public:
 
     /// The Editor tools step's name (ToolsStep).
     static constexpr std::string_view kEditorToolsStep = "Editor tools";
+    /// The login step's name (CheckLogin).
+    static constexpr std::string_view kLoggedInStep = "Logged in";
 
     /// Runs CheckSetup() until it passes once, then spawns the turn; a failed setup ends
     /// the turn Failed and NotReady with the first failed step's finding and the panel's fix. A turn that
@@ -57,6 +64,10 @@ public:
     SetupStatus CheckSetup(const CancelToken& cancel, SetupSurface surface, const SetupStepSink& onStep) const final;
     /// The program step and the login step, as CheckSetup() runs them.
     std::vector<SetupStep> SetupPlan() const final;
+    /// The program step when the executable is not set, is a command script, or names no file:
+    /// a path is looked at, a bare name is looked up in `pathFolders`. Starts nothing.
+    std::optional<SetupStep> FindSetupProblemWithoutRunning(
+        std::span<const std::filesystem::path> pathFolders) const final;
     /// A CheckSetup() passed since the executable was set: a turn starts without a check.
     bool SetupChecked() const { return m_Ready.load(std::memory_order_acquire); }
     /// The Editor tools step for `node`: Passed when `refusal` is empty, else a Warning with
@@ -77,6 +88,42 @@ public:
     /// executable is from `surface`). Blocks for as long as the checks take (seconds) or
     /// until `cancel` fires: call it off the UI thread.
     std::string ToolsRefusal(const std::string& node, uint16_t port, SetupSurface surface, const CancelToken& cancel);
+
+    /// Where Find it looks for the CLI's program (FindCandidates): PATH's folders and the user's
+    /// folders that installers write programs to. A test builds them under a folder of its own, so
+    /// it never reaches the real PATH or the user's folders.
+    struct SearchRoots
+    {
+        std::vector<std::filesystem::path> PathFolders;
+        /// The user's home folder (USERPROFILE on Windows, HOME elsewhere); empty when unset.
+        std::filesystem::path Home;
+        /// Windows: the roaming application data folder (APPDATA), where npm keeps its command
+        /// scripts; empty elsewhere.
+        std::filesystem::path AppData;
+        /// The package-manager folders that a launch from the desktop can leave off PATH (macOS:
+        /// /opt/homebrew/bin and /usr/local/bin); empty elsewhere.
+        std::vector<std::filesystem::path> SystemFolders;
+
+        /// This process's roots: Platform::PathFolders() and the environment's folders.
+        static SearchRoots FromProcess();
+    };
+
+    /// The most stdout bytes a version or login check keeps in whole lines; more stops the program.
+    /// One line longer than kMaxProcessStdoutLineBytes also fails the check, at its time limit at the latest.
+    static constexpr std::size_t kMaxCommandOutputBytes = 64 * 1024;
+
+    /// The CLI's programs on `roots`' PATH, then in its install folders, each once and asked for its
+    /// version; a script, an app alias or another app is refused unstarted. The ones that fit come
+    /// first. Blocks while the programs answer or until `cancel` fires: call it off the UI thread.
+    std::vector<ProgramCandidate> FindCandidates(const SearchRoots& roots, const CancelToken& cancel) const;
+    /// What Find it says when it finds no program: where it looked and where the program comes from.
+    std::string NoCandidateText() const;
+    /// What Find it says when it finds no program while the configured one passes: a note, no fix.
+    std::string NoOtherCandidateText() const;
+    /// The program step's fix while Find it shows that it found nothing: install, or pick the file.
+    std::string NothingFoundFix() const;
+    /// Where the program comes from and what to do after the install, as one sentence.
+    std::string InstallText() const;
 
     /// The executable this provider runs.
     const std::string& Executable() const { return m_Executable; }
@@ -105,6 +152,10 @@ protected:
         std::string Failure;
         /// The command did not answer within the check's time limit (Failure says so).
         bool TimedOut = false;
+        /// The command printed more than kMaxCommandOutputBytes and was stopped (Failure says so).
+        bool TooLong = false;
+        /// The executable is a path that names no file, so it did not start (Failure says so).
+        bool NotThere = false;
         /// The exit code; -1 when the executable could not be started.
         int ExitCode = -1;
         /// Every stdout line, each followed by '\n'.
@@ -118,8 +169,31 @@ protected:
 
     /// The CLI's name in messages ("Claude Code").
     virtual std::string_view DisplayName() const = 0;
+    /// The program's file name without an extension ("claude"), as FindCandidates() looks for it.
+    virtual std::string_view ProgramName() const = 0;
+    /// The folders that the CLI's installers write the program to, read from `roots`, in the
+    /// order Find it searches them after PATH.
+    virtual std::vector<std::filesystem::path> InstallFolders(const SearchRoots& roots) const = 0;
+    /// Empty when `output`, a candidate's answer to `--version` with a first line, names a version
+    /// a turn can use; otherwise why the candidate does not fit, with the fix when there is one.
+    virtual std::string VersionRefusal(const CommandOutput& output) const = 0;
+    /// The version Find it shows for a candidate that answered `output`: its first line, without
+    /// control characters, unless the CLI names its versions in a form of its own.
+    virtual std::string CandidateVersion(const CommandOutput& output) const;
+    /// Why the program at `path` is another app than the CLI, read from the path alone, so Find
+    /// it never starts it; empty when the path tells nothing.
+    virtual std::string OtherAppAt(std::string_view path) const;
     /// The arguments of one turn; the prompt itself goes on stdin.
     virtual std::vector<std::string> TurnArguments(const AgentTurnRequest& request) const = 0;
+    /// What one turn writes to the CLI's stdin: the prompt's text, unless the CLI takes the
+    /// turn's images there too.
+    virtual std::string TurnInput(const AgentTurnRequest& request) const { return request.UserText; }
+    /// Why the turn of `request`, with `input` from TurnInput on stdin, cannot start, with the fix;
+    /// empty when it can. Checked on the turn's thread before the program starts.
+    virtual std::string TurnRefusal(const AgentTurnRequest& /*request*/, std::string_view /*input*/) const
+    {
+        return {};
+    }
     /// Reads one stdout line of the turn and reports through `turn.Events`.
     virtual void ReadLine(std::string_view line, TurnState& turn) const = 0;
     /// The program step: `<executable> --version` ran and printed the CLI's version.
@@ -131,6 +205,8 @@ protected:
     virtual std::string ProgramToPick() const = 0;
     /// Where the program comes from ("install it from claude.com/claude-code").
     virtual std::string InstallSource() const = 0;
+    /// The install as a sentence that names the program ("Install Claude Code from claude.com/claude-code").
+    virtual std::string InstallProgramText() const = 0;
     /// A sentence that tells the CLI from a desktop app of the same name, or empty: for a
     /// program that printed nothing (`printedNothing`) or one that sits under a known
     /// desktop-app folder. A hint, never the finding.
@@ -158,11 +234,13 @@ protected:
     /// The refusal for an executable that could not be started.
     std::string NotStartedMessage() const;
     /// The sentence that fixes a wrong or missing executable on `surface`: on the settings
-    /// page, Browse; in the panel, where the executable field is, first.
+    /// page, Find it and Browse; in the panel, which has neither, where the executable field is.
     std::string ProgramFix(SetupSurface surface) const;
-    /// The fix of a failed login: run `command` in a terminal, then check again the way
-    /// `surface` offers (Check again on the page, the next prompt in the panel).
-    static std::string LoginFix(std::string_view command, SetupSurface surface);
+    /// The fix that runs `command` in a terminal (a login, an update), then checks again the way
+    /// `surface` offers (Check again on the page, Check in the panel's notice, else the next prompt).
+    static std::string TerminalFix(std::string_view command, SetupSurface surface);
+    /// The program's file name on this platform ("claude.exe" on Windows, "claude" elsewhere).
+    std::string ProgramFile() const;
     /// The program step for `output` of `<executable> <command>` when it did not run to
     /// its end (Failure set) or printed nothing; nullopt when it printed something.
     std::optional<SetupStep> FailedProgramStep(const CommandOutput& output, std::string_view command,
@@ -176,6 +254,9 @@ protected:
     static std::filesystem::path DataDirectory(const char* variable, const char* folder);
 
 private:
+    /// One program FindPrograms found, refused by its kind or path, or asked for its version.
+    ProgramCandidate CheckCandidate(const Platform::FoundProgram& found, const CancelToken& cancel) const;
+
     std::string m_Executable;
     std::filesystem::path m_WorkingDirectory;
     std::mutex m_ReadinessMutex;

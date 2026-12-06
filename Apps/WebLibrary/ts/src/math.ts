@@ -6,6 +6,23 @@ export type Vec3 = [number, number, number];
 export interface Quat { x: number; y: number; z: number; w: number }
 /** 16 numbers, column-major; translation in elements 12 to 14. */
 export type Mat4 = number[];
+/** 9 numbers, column-major: the Transform's basis (rotation times scale) as the engine stores it. */
+export type Mat3 = number[];
+
+/** The affine matrix of a position and a basis, in double: the position is not narrowed. */
+export function matrixFromPositionBasis(position: Vec3, basis: Mat3): Mat4 {
+    return [
+        basis[0], basis[1], basis[2], 0,
+        basis[3], basis[4], basis[5], 0,
+        basis[6], basis[7], basis[8], 0,
+        position[0], position[1], position[2], 1,
+    ];
+}
+
+/** The linear (3x3) part of an affine matrix, column-major. */
+export function basisOf(m: Mat4): Mat3 {
+    return [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+}
 
 const kDegToRad = Math.PI / 180;
 

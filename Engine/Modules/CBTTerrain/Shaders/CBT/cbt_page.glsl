@@ -132,7 +132,7 @@ const uint CBT_PAGE_STRIDE = 130u;
 // Mirror PageStrideTexels of a block format: its owned samples and one 4-texel block on each side.
 const uint CBT_PAGE_BLOCK_STRIDE = 136u;
 const uint CBT_PAGE_BLOCK_APRON = 4u;
-// Mirror kNoPageBlock, kPageTableTierWords in TerrainECS PageTable.cpp.
+// Mirror kNoPageBlock, kPageTableTierWords in TerrainECS PageTable.h.
 const uint CBT_PAGE_NO_BLOCK = 0xFFFFFFFFu;
 const uint CBT_PAGE_TIER_WORDS = 4u;
 

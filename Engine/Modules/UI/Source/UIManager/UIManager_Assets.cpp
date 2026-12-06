@@ -26,7 +26,7 @@
 #include "UI/UIElement.h"
 #include "UI/UITemplateNode.h"
 #include "UI/UiContext.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "../Assets/CssImportsInternal.h"
 
 #include <algorithm>
@@ -1453,7 +1453,7 @@ void UIManager::ClearHoverForSubtree(UIElement* subtreeRoot)
     }
 }
 
-bool UIManager::AcceptTextureSpaceForFormat(const std::string& name,
+bool UIManager::AcceptTextureSpaceForFormat(std::string_view name,
                                             Rendering::TextureFormat format,
                                             UI::UITextureSpace space)
 {
@@ -1476,12 +1476,13 @@ bool UIManager::AcceptTextureSpaceForFormat(const std::string& name,
 #if defined(GE_DEV_DIAG)
     // Once per name: these registrations repeat every frame, and a per-frame
     // line would drown the log the diagnostic is meant to be visible in.
-    if (m_TextureSpaceMismatchReported.insert(name).second)
+    if (m_TextureSpaceMismatchReported.find(name) == m_TextureSpaceMismatchReported.end())
     {
+        m_TextureSpaceMismatchReported.emplace(name);
         if (check == UI::UITextureSpaceCheck::FormatNotClassifiable)
         {
             Logger::Log::Warning(
-                "[UI TextureSpace] '{}' stamped {} on format {}, which carries no colour-space "
+                "[UI TextureSpace] '{}' stamped {} on format {}, which carries no color-space "
                 "meaning — the stamp cannot be cross-checked",
                 name, UI::ToString(space), static_cast<uint32_t>(format));
         }
@@ -1505,7 +1506,7 @@ bool UIManager::AcceptTextureSpaceForFormat(const std::string& name,
     return !refuse;
 }
 
-void UIManager::SetExternalTexture(const std::string& name, Rendering::TextureHandle handle,
+void UIManager::SetExternalTexture(std::string_view name, Rendering::TextureHandle handle,
                                    Rendering::SamplerHandle sampler,
                                    uint32_t width, uint32_t height,
                                    UI::UITextureSpace space)
@@ -1542,26 +1543,30 @@ void UIManager::SetExternalTexture(const std::string& name, Rendering::TextureHa
     }
     else
     {
-        m_ExternalDeviceTextures.insert_or_assign(
-            name, ExternalDeviceTexture{handle, sampler, width, height, space});
+        m_ExternalDeviceTextures.emplace(
+            std::string(name), ExternalDeviceTexture{handle, sampler, width, height, space});
     }
     // Remove from the RenderGraph map if present (device texture takes precedence).
-    if (m_ExternalRGRegistrations.erase(name) > 0)
-        m_ExternalRGPublished.erase(name);
+    if (auto itRg = m_ExternalRGRegistrations.find(name); itRg != m_ExternalRGRegistrations.end())
+    {
+        m_ExternalRGRegistrations.erase(itRg);
+        if (auto itPub = m_ExternalRGPublished.find(name); itPub != m_ExternalRGPublished.end())
+            m_ExternalRGPublished.erase(itPub);
+    }
 
     // Elements that referenced this key before it resolved have cached
     // primitives with no texture slot; force a regen so they pick it up.
     MarkPrimitivesNeedRegen(PrimitiveRegenCause::TextureSlots);
 }
 
-void UIManager::SetExternalTexture(const std::string& name, Rendering::TextureHandle handle,
+void UIManager::SetExternalTexture(std::string_view name, Rendering::TextureHandle handle,
                                    uint32_t width, uint32_t height,
                                    UI::UITextureSpace space)
 {
     SetExternalTexture(name, handle, Rendering::SamplerHandle{}, width, height, space);
 }
 
-void UIManager::SetExternalTextureRG(const std::string& name, uint32_t width, uint32_t height,
+void UIManager::SetExternalTextureRG(std::string_view name, uint32_t width, uint32_t height,
                                       UI::UITextureSpace space, Rendering::TextureFormat format)
 {
     if (!AcceptTextureSpaceForFormat(name, format, space))
@@ -1583,26 +1588,31 @@ void UIManager::SetExternalTextureRG(const std::string& name, uint32_t width, ui
         it->second.Width == width && it->second.Height == height && it->second.Space == space)
         return; // no change
 
-    m_ExternalRGRegistrations.insert_or_assign(name, ExternalRGRegistration{width, height, space});
+    if (it != m_ExternalRGRegistrations.end())
+        it->second = ExternalRGRegistration{width, height, space};
+    else
+        m_ExternalRGRegistrations.emplace(std::string(name), ExternalRGRegistration{width, height, space});
     MarkPrimitivesNeedRegen(PrimitiveRegenCause::TextureSlots);
 }
 
-void UIManager::PublishExternalTextureRG(const std::string& name,
+void UIManager::PublishExternalTextureRG(std::string_view name,
                                           Rendering::RenderGraph::RGFrame& frame,
                                           Rendering::RenderGraph::RGTexture tex)
 {
     // Per-frame value: overwritten every frame the producer declares, and
     // validity-stamped so RenderRG ignores anything from another frame or a
     // stale incarnation of this one. Main-thread only (declaration scope).
-    auto& pub = m_ExternalRGPublished[name];
-    pub.TexId = tex.Id;
-    pub.For.Stamp(frame);
+    auto it = m_ExternalRGPublished.find(name);
+    if (it == m_ExternalRGPublished.end())
+        it = m_ExternalRGPublished.emplace(std::string(name), PublishedRGTexture{}).first;
+    it->second.TexId = tex.Id;
+    it->second.For.Stamp(frame);
 }
 
-void UIManager::NoteUnresolvedExternalTextureRequest(const std::string& name)
+void UIManager::NoteUnresolvedExternalTextureRequest(std::string_view name)
 {
-    if (!name.empty())
-        m_UnresolvedExternalTextureRequests.insert(name);
+    if (!name.empty() && m_UnresolvedExternalTextureRequests.find(name) == m_UnresolvedExternalTextureRequests.end())
+        m_UnresolvedExternalTextureRequests.emplace(name);
 }
 
 std::vector<std::string> UIManager::ConsumeUnresolvedExternalTextureRequests()
@@ -1613,7 +1623,7 @@ std::vector<std::string> UIManager::ConsumeUnresolvedExternalTextureRequests()
     return out;
 }
 
-void UIManager::RemoveExternalTexture(const std::string& name)
+void UIManager::RemoveExternalTexture(std::string_view name)
 {
     bool removed = false;
     auto it2 = m_ExternalDeviceTextures.find(name);
@@ -1624,9 +1634,13 @@ void UIManager::RemoveExternalTexture(const std::string& name)
         m_ExternalDeviceTextures.erase(it2);
         removed = true;
     }
-    if (m_ExternalRGRegistrations.erase(name) > 0)
+    if (auto itRg = m_ExternalRGRegistrations.find(name); itRg != m_ExternalRGRegistrations.end())
+    {
+        m_ExternalRGRegistrations.erase(itRg);
         removed = true;
-    m_ExternalRGPublished.erase(name);
+    }
+    if (auto itPub = m_ExternalRGPublished.find(name); itPub != m_ExternalRGPublished.end())
+        m_ExternalRGPublished.erase(itPub);
     if (removed)
         MarkPrimitivesNeedRegen(PrimitiveRegenCause::TextureSlots);
     static const bool s_Log = []() -> bool
@@ -1726,7 +1740,7 @@ void UIManager::ReleaseBackgroundImageSlot(Rendering::TextureHandle handle)
 }
 
 std::optional<UIManager::ResolvedExternalTexture>
-UIManager::ResolveExternalTexture(const std::string& name) const
+UIManager::ResolveExternalTexture(std::string_view name) const
 {
     // GE_UI_REBIND_DIAG=1: trace which registry a thumbnail name resolves
     // through (device / RenderGraph registration) — the discriminator for "element

@@ -4,6 +4,7 @@
 #include "ECS/ECS.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <array>
@@ -25,6 +26,11 @@ class UIElement;
 namespace GameEngine::MarkupECS
 {
 struct MarkupEntry;
+}
+
+namespace GameEngine::Components
+{
+struct WorldTransform;
 }
 
 namespace GameEngine::Editor
@@ -86,24 +92,31 @@ std::unique_ptr<UIElement> BuildMarkupEntryMarker(const MarkupECS::MarkupEntry& 
 // style; null for any other entry and for a recolor back to the status color.
 std::unique_ptr<UIElement> BuildMarkupEntryColorSwatch(const MarkupECS::MarkupEntry& entry);
 
-// A volume mark-up's shape in the world. The entity's WorldTransform scales, rotates and
-// places the unit shape: a box's scale is its full extents, a sphere's scale.x its diameter.
+// A volume mark-up's shape in the world, in meters from Anchor. The entity's WorldTransform scales,
+// rotates and places the unit shape: a box's scale is its full extents, a sphere's scale.x its diameter.
 struct MarkupWorldVolume
 {
     Components::MarkupVolumeShape Shape = Components::MarkupVolumeShape::Box;
-    Mathematics::Vector3 Center{};
+    // The frame's origin (WorldPosition::FrameAnchor of the shape's place): 0 within 16,384 m of
+    // the origin, where FrameCenter and FrameTopY are 32-bit world values.
+    Mathematics::WorldPosition Anchor{};
+    Mathematics::Vector3 FrameCenter{};
     std::array<Mathematics::Vector3, 3> Axes{}; // the shape's unit axes in the world
     Mathematics::Vector3 HalfExtents{};          // along Axes; a sphere's are all its radius
     float BoundingRadius = 0.0f;                 // of the sphere around the shape
-    float TopY = 0.0f;                           // the highest world Y the shape reaches
+    float FrameTopY = 0.0f;                      // the highest Y the shape reaches, from Anchor
 };
-// The shape the world matrix `matrix` places; none for a zero scale.
+// The shape that `frameMatrix`, relative to `anchor`, places; none for a zero scale.
 std::optional<MarkupWorldVolume> MarkupWorldVolumeFromMatrix(Components::MarkupVolumeShape shape,
-                                                             const Mathematics::Matrix4x4& matrix);
+                                                             const Mathematics::WorldPosition& anchor,
+                                                             const Mathematics::Matrix4x4& frameMatrix);
+// The shape that `transform` places, in the frame of its position's anchor; none for a zero scale.
+std::optional<MarkupWorldVolume> MarkupWorldVolumeOf(Components::MarkupVolumeShape shape,
+                                                     const Components::WorldTransform& transform);
 // The mark-up's shape in the world; none without a MarkupVolume and a WorldTransform.
 std::optional<MarkupWorldVolume> ReadMarkupWorldVolume(const ECS::World& world, ECS::EntityHandle entity);
-// Whether `point` lies inside `volume` or on its surface.
-bool MarkupVolumeContains(const MarkupWorldVolume& volume, const Mathematics::Vector3& point);
+// Whether the world point `point` lies inside `volume` or on its surface.
+bool MarkupVolumeContains(const MarkupWorldVolume& volume, const Mathematics::WorldPosition& point);
 // The tangent of the Scene View's default half vertical field of view (60 degrees), what a
 // frame assumes before the view has drawn.
 inline constexpr float kMarkupDefaultTanHalfFov = 0.57735027f;

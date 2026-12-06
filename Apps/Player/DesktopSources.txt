@@ -2,6 +2,8 @@
 main.cpp
 PlayerApplication.cpp
 PlayerApplication.h
+PlayerFileOpenList.cpp
+PlayerFileOpenList.h
 PlayerHdrOptions.cpp
 PlayerHdrOptions.h
 PlayerLog.cpp
@@ -10,3 +12,7 @@ PlayerRunOptions.cpp
 PlayerRunOptions.h
 PlayerStartupReadiness.cpp
 PlayerStartupReadiness.h
+PlayerTextureList.cpp
+PlayerTextureList.h
+PlayerTextureListSettle.cpp
+PlayerTextureListSettle.h

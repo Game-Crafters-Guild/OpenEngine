@@ -78,6 +78,8 @@
 #ifndef GE_TERRAIN_MATERIAL_ALBEDO_DECLARED
 #define GE_TERRAIN_MATERIAL_ALBEDO_DECLARED
 
+#include "integer_hash.glsl"
+
 // One terrain material (std430 mirror of TerrainMaterialRecord in TerrainMaterialRecord.h —
 // 20 x 4B). Declared ONCE, here, because both surfaces read the same table off the same buffer: a
 // mirror that drifts reinterprets every record the other consumer wrote.
@@ -206,7 +208,7 @@ CBTTriplanarCtx CBT_BuildTriplanarCtx(vec3 posRel, vec3 normalWS, vec2 terrainUV
 // at ~3x the layer's tap cost.
 //
 // The block between the two markers below is compiled TWICE: as GLSL here, and as C++ by
-// CBTHexTilingTests, which extracts it verbatim (Tests/ExtractShaderBlock.cmake) and measures it
+// CBTHexTilingTests, which extracts it verbatim (cmake/ExtractShaderBlock.cmake) and measures it
 // against an independent CPU oracle. Two rules keep the two compilations meaning the same thing:
 // the block stays pure lattice math — no samplers, no bindless arrays, no globals — and its float
 // literals carry the `f` suffix, so neither compiler promotes an expression to double.
@@ -379,25 +381,27 @@ vec3 CBT_ProjTap(uint slot, uint tex, float hexRot, vec2 uv, vec2 ddx, vec2 ddy)
 // --- Untextured variation ----------------------------------------------------------------------
 // Cheap 3D value noise (hash lattice, trilinear) for the untextured fallback variation. This is NOT
 // the relief fBM (that is analytic + gradient-exact and drives geometry); it only breaks up colour.
-float CBT_Hash31(vec3 p)
+// The value at one lattice corner, in [0, 1). The key is the integer corner, so the eight cells that
+// share a corner read the same value. A negative axis hashes its two's-complement bits.
+float CBT_Hash31(ivec3 corner)
 {
-    p = fract(p * 0.1031);
-    p += dot(p, p.zyx + 31.32);
-    return fract((p.x + p.y) * p.z);
+    return GE_HashUnit(uint(corner.z) + GE_HashU32(uint(corner.y) + GE_HashU32(uint(corner.x))));
 }
+// The cell index is exact while each axis of p is inside +/-2^31; past 2^23 the cell has no fraction left.
 float CBT_ValueNoise(vec3 p)
 {
-    vec3 i = floor(p);
-    vec3 f = fract(p);
+    vec3 cell = floor(p);
+    ivec3 i = ivec3(cell);
+    vec3 f = p - cell;
     f = f * f * (3.0 - 2.0 * f);
-    float n000 = CBT_Hash31(i + vec3(0.0, 0.0, 0.0));
-    float n100 = CBT_Hash31(i + vec3(1.0, 0.0, 0.0));
-    float n010 = CBT_Hash31(i + vec3(0.0, 1.0, 0.0));
-    float n110 = CBT_Hash31(i + vec3(1.0, 1.0, 0.0));
-    float n001 = CBT_Hash31(i + vec3(0.0, 0.0, 1.0));
-    float n101 = CBT_Hash31(i + vec3(1.0, 0.0, 1.0));
-    float n011 = CBT_Hash31(i + vec3(0.0, 1.0, 1.0));
-    float n111 = CBT_Hash31(i + vec3(1.0, 1.0, 1.0));
+    float n000 = CBT_Hash31(i + ivec3(0, 0, 0));
+    float n100 = CBT_Hash31(i + ivec3(1, 0, 0));
+    float n010 = CBT_Hash31(i + ivec3(0, 1, 0));
+    float n110 = CBT_Hash31(i + ivec3(1, 1, 0));
+    float n001 = CBT_Hash31(i + ivec3(0, 0, 1));
+    float n101 = CBT_Hash31(i + ivec3(1, 0, 1));
+    float n011 = CBT_Hash31(i + ivec3(0, 1, 1));
+    float n111 = CBT_Hash31(i + ivec3(1, 1, 1));
     return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
                mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
 }
@@ -418,12 +422,10 @@ const mat3 kVariationRot = mat3(
     -0.57400, +0.72972, +0.37152,
     +0.49979, -0.04719, +0.86486);
 
-// Hue-preserving value-noise variation (brightness + saturation jitter) that breaks up the flat tint
-// without shifting hue. The old term added three INDEPENDENT noises to R/G/B, which pushed grass
-// toward magenta/purple (round-8e "purple grass"); jittering SATURATION along the texel's own hue
-// (mix against its luminance) instead keeps green grass green and grey rock grey. footprintWS is the
-// world-space pixel footprint (m) used for the Nyquist fade above. strength/hue 0 => flat tint.
-vec3 CBT_ApplyMaterialVariation(vec3 base, vec3 posWS, TerrainMaterialRecordData mat, float footprintWS)
+// Value-noise jitter of brightness and of saturation along the texel's own hue, so green stays green and grey
+// stays grey. pos is the point the noise is keyed on (m); footprintWS is the pixel footprint (m) of the Nyquist
+// fade above. Strength and hue 0 give the flat tint.
+vec3 CBT_ApplyMaterialVariation(vec3 base, vec3 pos, TerrainMaterialRecordData mat, float footprintWS)
 {
     if (mat.VariationScale <= 0.0 || (mat.VariationStrength <= 0.0 && mat.VariationHue <= 0.0))
         return base;
@@ -433,7 +435,7 @@ vec3 CBT_ApplyMaterialVariation(vec3 base, vec3 posWS, TerrainMaterialRecordData
     float fade = 1.0 - smoothstep(kVariationFadeLo, kVariationFadeHi, cellsPerPixel);
     if (fade <= 0.0)
         return base;
-    vec3 p = kVariationRot * (posWS * mat.VariationScale);
+    vec3 p = kVariationRot * (pos * mat.VariationScale);
     // Three-octave fBM (normalized to [0,1]) rather than a single dominant frequency. A lone low
     // octave reads as coherent tonal BANDS on a wall (round-8e terracing); stacking a fractal of
     // octaves breaks that into organic mottle with no dominant band. Brightness is a uniform multiply,
@@ -534,19 +536,15 @@ float CBT_MaterialUVTiling(float materialTiling)
     return 1.0 / (materialTiling > 0.0 ? materialTiling : 10.0);
 }
 
-// A material's albedo: its bound texture (slope-sharpened, weight-floored triplanar, or one tap at
-// the footprint UV for a Planar material) multiplied by the authored tint, else the tint with
-// procedural variation. AlbedoTex == 0 is the bindless
-// sentinel, so "textured or not" needs no variant. A library entry's tint is the live multiplier
-// (white = the texture unmodified); the legacy per-layer path authors white for textured layers,
-// so both meet this expression correctly. posWS anchors the untextured value-noise variation
-// only; the texture path derives every UV from the precision-safe context.
+// A material's albedo: its bound texture (triplanar, or one tap at the footprint UV for a Planar material) times
+// the tint, else the tint with the variation keyed on variationPos (AlbedoTex 0 is the bindless sentinel). The
+// ground passes the point from its planet's center, which is the world position on a planar terrain.
 vec3 CBT_MaterialAlbedo(uint layerOrd, TerrainMaterialRecordData mat, CBTTriplanarCtx tc,
-                        CBTMaterialUV uv, vec3 posWS, float footprintWS)
+                        CBTMaterialUV uv, vec3 variationPos, float footprintWS)
 {
     vec3 tint = vec3(mat.AlbedoR, mat.AlbedoG, mat.AlbedoB);
     if (!CBT_MAT_HAS_ALBEDO(mat))
-        return CBT_ApplyMaterialVariation(tint, posWS, mat, footprintWS);
+        return CBT_ApplyMaterialVariation(tint, variationPos, mat, footprintWS);
 
     const uint slot = CBT_LAYER_SLOT(layerOrd, 0u); // 0 == albedo
     // Planar keeps the layer's hex opt-in as authored: hex tiling shuffles the image, which is what

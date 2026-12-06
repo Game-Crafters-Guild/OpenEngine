@@ -1,10 +1,6 @@
 #ifndef GE_PARTICLE_BILLBOARD_GLSL
 #define GE_PARTICLE_BILLBOARD_GLSL
-vec3 ParticleSafeUnit(vec3 v, vec3 fallback)
-{
-    float length2 = dot(v, v);
-    return length2 > 1e-10 ? v * inversesqrt(length2) : fallback;
-}
+#include "eye_facing_basis.glsl"
 
 // Camera columns are right, up, and toward the viewer. This is a left-handed
 // sprite basis in the engine's left-handed view convention.
@@ -15,19 +11,20 @@ mat3 GE_ParticleBillboardBasis(mat3 axes, mat3 camera, vec3 toEye, vec3 velocity
     bool worldOriented = alignment == 0u && geometry != 2u;
     if (worldOriented)
     {
-        right = ParticleSafeUnit(axes[0], vec3(1,0,0));
-        up = ParticleSafeUnit(axes[1], vec3(0,1,0));
+        right = GE_SafeUnit(axes[0], vec3(1,0,0));
+        up = GE_SafeUnit(axes[1], vec3(0,1,0));
     }
     if (alignment == 4u)
     {
-        up = ParticleSafeUnit(axes[1], camera[1]);
-        right = ParticleSafeUnit(cross(towardCamera, up), camera[0]);
+        up = GE_SafeUnit(axes[1], camera[1]);
+        right = GE_SafeUnit(cross(towardCamera, up), camera[0]);
     }
     if (alignment == 5u)
     {
-        towardCamera = ParticleSafeUnit(toEye, camera[2]);
-        right = ParticleSafeUnit(cross(towardCamera, camera[1]), camera[0]);
-        up = ParticleSafeUnit(cross(right, towardCamera), camera[1]);
+        mat3 facing = GE_EyeFacingBasis(toEye, camera);
+        right = facing[0];
+        up = facing[1];
+        towardCamera = facing[2];
     }
     if (alignment == 6u)
     {
@@ -37,25 +34,25 @@ mat3 GE_ParticleBillboardBasis(mat3 axes, mat3 camera, vec3 toEye, vec3 velocity
     }
     if (alignment == 7u)
     {
-        towardCamera = ParticleSafeUnit(velocity, ParticleSafeUnit(axes[2], vec3(0,0,1)));
+        towardCamera = GE_SafeUnit(velocity, GE_SafeUnit(axes[2], vec3(0,0,1)));
         vec3 referenceUp = abs(towardCamera.y) < 0.999 ? vec3(0,1,0) : vec3(1,0,0);
-        right = ParticleSafeUnit(cross(referenceUp, towardCamera), vec3(1,0,0));
-        up = ParticleSafeUnit(cross(towardCamera, right), referenceUp);
+        right = GE_SafeUnit(cross(referenceUp, towardCamera), vec3(1,0,0));
+        up = GE_SafeUnit(cross(towardCamera, right), referenceUp);
         worldOriented = true;
     }
     if (alignment == 2u || alignment == 3u || geometry == 2u)
     {
-        up = ParticleSafeUnit(velocity, camera[1]);
-        right = ParticleSafeUnit(cross(towardCamera, up), camera[0]);
+        up = GE_SafeUnit(velocity, camera[1]);
+        right = GE_SafeUnit(cross(towardCamera, up), camera[0]);
         if (alignment == 3u && geometry != 2u)
-            up = ParticleSafeUnit(cross(right, towardCamera), camera[1]);
+            up = GE_SafeUnit(cross(right, towardCamera), camera[1]);
     }
     vec3 rotatedRight = right * cos(angle) + up * sin(angle);
     vec3 rotatedUp = up * cos(angle) - right * sin(angle);
     // World-oriented sprites keep their signed lighting axes when viewed
     // from behind; camera-facing modes retain their viewer-facing normal.
-    vec3 normal = ParticleSafeUnit(cross(rotatedRight, rotatedUp),
-                                  worldOriented ? vec3(0,0,1) : towardCamera);
+    vec3 normal = GE_SafeUnit(cross(rotatedRight, rotatedUp),
+                              worldOriented ? vec3(0,0,1) : towardCamera);
     if (!worldOriented && dot(normal, towardCamera) < 0.0) normal = -normal;
     return mat3(rotatedRight, rotatedUp, normal);
 }

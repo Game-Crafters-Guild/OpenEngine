@@ -5,8 +5,11 @@
 #include "Components/Rendering/MeshGPUData.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "Engine/Rendering/HlodRuntime.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/GPUScene.h"
 
@@ -135,17 +138,16 @@ void HLODSelectSystem::Update(ECS::World& world, float32 /*deltaTime*/) {
     if (!scene)
         return;
 
-    // Main-view LOD inputs (mirrors MakeViewLODParams): the primary viewpoint
-    // camera. projScaleY <= 0 (ortho / 2D editor / no camera) forces members.
+    // Main-view LOD inputs (mirrors ViewLodPolicy::CameraSlice): the primary viewpoint
+    // camera, the one selection for every view. Projection.ScaleY <= 0 (2D editor view / no camera)
+    // forces members.
     Hlod::ViewLod view;
     const Rendering::CameraId camId = m_RenderServices->Views().GetViewpointCamera();
     if (const Rendering::CameraData* cam = m_RenderServices->Views().FindCameraData(camId)) {
-        view.CameraPos[0] = cam->cameraPos.x;
-        view.CameraPos[1] = cam->cameraPos.y;
-        view.CameraPos[2] = cam->cameraPos.z;
-        view.ProjScaleY = (cam->cameraPos.w == 1.0f) ? 0.0f : std::abs(cam->proj[1][1]);
+        view.Eye = CameraEye(*cam);
+        view.Projection = ViewLodPolicy::Projection(*cam);
     }
-    view.LodBiasGlobal = m_RenderServices->GetLODGlobalBias();
+    view.LodBiasGlobal = m_RenderServices->GetViewLodPolicy().GetGlobalBias();
 
     // Switch thresholds from the first enabled HLODVolume (v1: one applies
     // globally); default when none is present.
@@ -171,10 +173,7 @@ void HLODSelectSystem::Update(ECS::World& world, float32 /*deltaTime*/) {
         m_StructuralVersion = structuralVersion;
         auto probe = [&](auto tag, ECS::ChangeGate& gate) {
             using C = decltype(tag);
-            auto q = world.Query<ECS::Read<C>>();
-            q.template Changed<C>(gate);
-            bool fired = false;
-            q.BatchEach([&](const C*, std::size_t) { fired = true; });
+            const bool fired = world.Query<ECS::Read<C>>().template ColumnChangedSince<C>(gate);
             gate.LastRunVersion = probeVersion;
             return fired;
         };
@@ -182,14 +181,14 @@ void HLODSelectSystem::Update(ECS::World& world, float32 /*deltaTime*/) {
         anyEdit |= probe(Components::MeshRenderer{}, m_MeshRendererEditGate);
     }
 
+    GE_CPU_PROFILE_SCOPE("HLOD.Select");
     bool anyFlip = false;
     for (Hlod::RuntimeCluster& cluster : runtime.GetClusters()) {
         const bool stale = anyEdit ? RefreshStaleness(world, *scene, cluster) : cluster.Stale;
         if (stale)
             continue; // members-only forever until rebake + reload
 
-        const float coverage =
-            Hlod::ClusterCoverage(view, cluster.SphereCenter, cluster.SphereRadius);
+        const float coverage = Hlod::ClusterCoverage(view, cluster.SphereCenter, cluster.SphereRadius);
         const bool wantProxy = Hlod::UpdateProxyActive(cluster.ProxyActive, coverage, switchConfig);
         if (wantProxy == cluster.ProxyActive)
             continue;

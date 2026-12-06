@@ -11,9 +11,11 @@
 #include "Components/Terrain/Terrain.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Terrain/TerrainMaterialLibraryMint.h"
 #include "Terrain/TerrainMaterialRecord.h"
+#include "Types/PathUtils.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "../TestTempDir.h"
@@ -59,9 +61,10 @@ protected:
         std::filesystem::create_directories(m_OutsideRoot, ec);
 
         m_Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_Pool);
         m_Assets = std::make_unique<AssetManager>();
         // Initialize takes the asset root itself, not the project directory above it.
-        ASSERT_TRUE(m_Assets->Initialize(m_AssetsRoot, m_Pool.get()));
+        ASSERT_TRUE(m_Assets->Initialize(m_AssetsRoot, m_ReadQueue.get()));
 
         // Instrument check: the refusal under test is "outside THIS root", so a fixture whose
         // asset root resolved somewhere else would make every refusal assertion pass for the
@@ -83,6 +86,7 @@ protected:
             m_Assets->Shutdown();
             m_Assets.reset();
         }
+        m_ReadQueue.reset();
         m_Pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(m_Root, ec);
@@ -99,6 +103,7 @@ protected:
     std::filesystem::path m_AssetsRoot;
     std::filesystem::path m_OutsideRoot;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Assets;
     ECS::World m_World;
     ECS::EntityHandle m_Terrain;
@@ -223,6 +228,16 @@ TEST_F(TerrainMaterialLibraryMintTest, MintMissingRefusesASceneOutsideTheAssetRo
 
     EXPECT_EQ(CountLibraryFiles(m_OutsideRoot), 0u);
     EXPECT_TRUE(LiveTerrain().MaterialLibraryGuid.IsNull());
+}
+
+// The library of a scene named with a non-ASCII letter is named after it. On Windows a path's string()
+// is in the active code page, and the stem is read as UTF-8. Only Windows can fail this test.
+TEST_F(TerrainMaterialLibraryMintTest, MintMissingNamesTheLibraryAfterANonAsciiScene)
+{
+    const std::filesystem::path scenePath = m_AssetsRoot / PathFromUtf8("F\xC3\xBC" "chsin.scene");
+    (void)Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets);
+
+    EXPECT_TRUE(std::filesystem::exists(m_AssetsRoot / PathFromUtf8("F\xC3\xBC" "chsin Materials.terrainmatlib")));
 }
 
 } // namespace

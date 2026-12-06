@@ -46,10 +46,6 @@ public:
         m_HasSpline = active;
     }
 
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        m_Flow.RebaseOrigin(shiftX, shiftZ);
-    }
     bool Initialize(::GameEngine::Rendering::IDevice* device);
     // The dispatch's pipeline, interned by Initialize.
     ::GameEngine::Rendering::ComputePipelineId GetPipelineId() const { return m_Pipe; }
@@ -77,6 +73,8 @@ public:
     ::GameEngine::Rendering::TextureHandle GetFlowTexture() const { return m_Flow.GetTexture(); }
     ::GameEngine::Rendering::SamplerHandle GetFlowSampler() const { return m_Sampler; }
     const OceanCascadeLayoutGPU& GetLayout() const { return m_Flow.GetLayout(); }
+    // The layout moved into the frame of `anchor` (OceanCascadeArray::LayoutInAnchor).
+    OceanCascadeLayoutGPU LayoutInAnchor(const OceanAnchor& anchor) const { return m_Flow.LayoutInAnchor(anchor); }
     // RG import of the flow cascade at its resting state (see OceanCascadeArray::ImportRG).
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportRG(
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
@@ -92,7 +90,7 @@ public:
     // Snap the cascade to the camera (call once per frame at schedule time, before
     // the contributor binds the flow texture). Kept aligned with the foam cascade
     // by using the same base scale + resolution.
-    bool BeginFrame(float cameraX, float cameraZ);
+    bool BeginFrame(const OceanSnapEye& eye);
     bool NeedsDispatch() const { return m_DispatchDirty; }
 
     // Per-frame flow-source list. Replaces the prior frame's set.

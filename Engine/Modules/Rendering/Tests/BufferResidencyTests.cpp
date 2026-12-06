@@ -12,11 +12,16 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
+#include "Logger/CallbackSink.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
 
 using namespace GameEngine::Rendering;
@@ -53,7 +58,7 @@ std::optional<DeviceMemoryTopology> MakeTopology(bool unified,
     return topology;
 }
 
-// A backend that does not walk its heaps (D3D12 today). Must never be read as
+// A backend that does not walk its heaps (WebGPU today). Must never be read as
 // a device whose numbers happen to compare equal at zero.
 const std::optional<DeviceMemoryTopology> kNoTopology = std::nullopt;
 // Resizable BAR: the host-visible device-local type is backed by the VRAM heap
@@ -142,6 +147,80 @@ std::unique_ptr<IDevice> CreateHeadlessDevice()
         return nullptr;
     return device;
 }
+
+// A policy arm's VMA preferences on a discrete GPU with a classic BAR.
+MemoryTypePreferences PreferencesOnClassicBar(BufferMemoryUsage memoryUsage, uint32_t engineUsage,
+                                              VkBufferUsageFlags vkUsage)
+{
+    return ResolveMemoryTypePreferences(
+        ResolveBufferResidencyPolicy(memoryUsage, engineUsage, kDiscrete, kClassicBar), vkUsage);
+}
+
+// The report's group with this debug name, or null.
+const IDevice::BufferResidencyGroup* FindResidencyGroup(const IDevice::MemoryResidencyReport& report,
+                                                        const std::string& name)
+{
+    for (const IDevice::BufferResidencyGroup& group : report.buffers)
+    {
+        if (group.name == name)
+            return &group;
+    }
+    return nullptr;
+}
+
+// Log lines that contain a marker, from construction until destruction. The
+// destructor puts the console back: a binary left with no sink is silent.
+class CapturedLogLines
+{
+  public:
+    explicit CapturedLogLines(std::string marker)
+        : m_State(std::make_shared<State>())
+    {
+        m_State->Marker = std::move(marker);
+        Logger::Log::Initialize({Logger::LogLevel::Info});
+        auto sink = std::make_unique<Logger::CallbackSink>();
+        sink->RegisterCallback(
+            [state = m_State](const Logger::LogMessage& message)
+            {
+                if (message.Message.find(state->Marker) == std::string::npos)
+                    return;
+                std::lock_guard<std::mutex> lock(state->Mutex);
+                state->Lines.push_back({message.Level, message.Message});
+            });
+        Logger::Log::AddSink(std::move(sink));
+    }
+
+    ~CapturedLogLines()
+    {
+        Logger::Log::ClearSinks();
+        Logger::Log::Initialize({Logger::LogLevel::Info});
+    }
+
+    CapturedLogLines(const CapturedLogLines&) = delete;
+    CapturedLogLines& operator=(const CapturedLogLines&) = delete;
+
+    struct Line
+    {
+        Logger::LogLevel Level;
+        std::string Text;
+    };
+
+    std::vector<Line> Take()
+    {
+        Logger::Log::Flush();
+        std::lock_guard<std::mutex> lock(m_State->Mutex);
+        return m_State->Lines;
+    }
+
+  private:
+    struct State
+    {
+        std::string Marker;
+        std::mutex Mutex;
+        std::vector<Line> Lines;
+    };
+    std::shared_ptr<State> m_State;
+};
 
 } // namespace
 
@@ -670,4 +749,419 @@ TEST(BufferResidency, ReportsResolvedUploadResidency)
     EXPECT_NE(resolved & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0u);
 
     device->DestroyBuffer(buffer);
+}
+
+// The preferences VMA derives from each policy arm (vk_mem_alloc.h,
+// FindMemoryPreferences). The spill line compares the received type against them.
+TEST(BufferResidency, MemoryTypePreferencesMirrorVmaForEveryPolicyArm)
+{
+    constexpr VkBufferUsageFlags kTransfer = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    constexpr VkBufferUsageFlags kGpuRead = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | kTransfer;
+    constexpr VkMemoryPropertyFlags kHostVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr VkMemoryPropertyFlags kDeviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr VkMemoryPropertyFlags kHostCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    constexpr VkMemoryPropertyFlags kUncachedAmd = VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    const MemoryTypePreferences upload = PreferencesOnClassicBar(BufferMemoryUsage::Upload, kStorage, kGpuRead);
+    EXPECT_EQ(upload.Required, kHostVisible);
+    EXPECT_EQ(upload.Preferred, kDeviceLocal);
+    EXPECT_EQ(upload.NotPreferred, kHostCached | kUncachedAmd);
+
+    // Staging turns DEVICE_LOCAL away with or without the device-address bit
+    // that the descriptor-buffer path adds to every buffer.
+    for (const VkBufferUsageFlags vkUsage : {kTransfer, kTransfer | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT})
+    {
+        const MemoryTypePreferences staging = PreferencesOnClassicBar(BufferMemoryUsage::Upload, kTransferSrc, vkUsage);
+        EXPECT_EQ(staging.Required, kHostVisible) << "vkUsage " << vkUsage;
+        EXPECT_EQ(staging.Preferred, 0u) << "vkUsage " << vkUsage;
+        EXPECT_EQ(staging.NotPreferred, kDeviceLocal | kHostCached | kUncachedAmd) << "vkUsage " << vkUsage;
+    }
+
+    const MemoryTypePreferences readback = PreferencesOnClassicBar(BufferMemoryUsage::Readback, kStorage, kGpuRead);
+    EXPECT_EQ(readback.Required, kHostVisible);
+    EXPECT_EQ(readback.Preferred, kHostCached);
+    EXPECT_EQ(readback.NotPreferred, kUncachedAmd);
+
+    const MemoryTypePreferences deviceLocal = PreferencesOnClassicBar(BufferMemoryUsage::DeviceLocal, kStorage, kGpuRead);
+    EXPECT_EQ(deviceLocal.Required, 0u);
+    EXPECT_EQ(deviceLocal.Preferred, kDeviceLocal);
+    EXPECT_EQ(deviceLocal.NotPreferred, kUncachedAmd);
+}
+
+// A buffer the allocator cannot place is refused with one Error line that names
+// it, its size and the result, and states the fix.
+TEST(BufferResidency, FailedBufferCreationLogsTheBufferAndTheFix)
+{
+    auto device = CreateHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    CapturedLogLines lines("ResidencyTest_TooLarge");
+    BufferDesc desc{};
+    desc.size = 1ull << 50; // 1 PiB: larger than any heap
+    desc.usage = kStorage;
+    desc.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    desc.debugName = "ResidencyTest_TooLarge";
+    const BufferHandle buffer = device->CreateBuffer(desc);
+    EXPECT_FALSE(buffer.IsValid());
+
+    const std::vector<CapturedLogLines::Line> captured = lines.Take();
+    ASSERT_EQ(captured.size(), 1u) << "one line per failed creation";
+    EXPECT_EQ(captured[0].Level, Logger::LogLevel::Error);
+    EXPECT_NE(captured[0].Text.find("1125899906842624 B, DeviceLocal"), std::string::npos) << captured[0].Text;
+    EXPECT_NE(captured[0].Text.find("vmaCreateBuffer returned VK_ERROR_"), std::string::npos) << captured[0].Text;
+    EXPECT_NE(captured[0].Text.find("Lower the capacity"), std::string::npos) << captured[0].Text;
+}
+
+// The memory report groups live buffers by debug name and landing, and states
+// for each group how UpdateBuffer writes it.
+TEST(BufferResidency, MemoryReportGroupsLiveBuffersByNameAndLanding)
+{
+    auto device = CreateHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    BufferDesc upload{};
+    upload.size = 64 * 1024;
+    upload.usage = kStorage;
+    upload.memoryUsage = BufferMemoryUsage::Upload;
+    upload.debugName = "ResidencyTest_ReportUpload";
+    const BufferHandle first = device->CreateBuffer(upload);
+    upload.size = 32 * 1024;
+    const BufferHandle second = device->CreateBuffer(upload);
+    BufferDesc deviceLocal = upload;
+    deviceLocal.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    deviceLocal.debugName = "ResidencyTest_ReportDeviceLocal";
+    const BufferHandle third = device->CreateBuffer(deviceLocal);
+    ASSERT_TRUE(first.IsValid() && second.IsValid() && third.IsValid());
+
+    const IDevice::MemoryResidencyReport report = device->GetMemoryResidencyReport();
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(static_cast<VulkanDevice*>(device.get())->GetVkPhysicalDevice(), &memProps);
+    ASSERT_EQ(report.heaps.size(), memProps.memoryHeapCount);
+    for (uint32_t heap = 0; heap < memProps.memoryHeapCount; ++heap)
+        EXPECT_EQ(report.heaps[heap].sizeBytes, memProps.memoryHeaps[heap].size) << "heap " << heap;
+
+    const IDevice::BufferResidencyGroup* uploads = FindResidencyGroup(report, "ResidencyTest_ReportUpload");
+    ASSERT_NE(uploads, nullptr);
+    EXPECT_EQ(uploads->count, 2u) << "two buffers of one name and one landing are one group";
+    EXPECT_EQ(uploads->totalBytes, 96u * 1024u);
+    EXPECT_TRUE(uploads->residency.hostVisible);
+    EXPECT_FALSE(uploads->residency.writesStaged);
+    EXPECT_EQ(uploads->residency.memoryTypeIndex, device->GetBufferMemoryResidency(first).memoryTypeIndex);
+
+    const IDevice::BufferResidencyGroup* deviceLocals = FindResidencyGroup(report, "ResidencyTest_ReportDeviceLocal");
+    ASSERT_NE(deviceLocals, nullptr);
+    EXPECT_EQ(deviceLocals->count, 1u);
+    EXPECT_TRUE(deviceLocals->residency.writesStaged);
+
+    device->DestroyBuffer(first);
+    device->DestroyBuffer(second);
+    device->DestroyBuffer(third);
+}
+
+
+// For each policy arm on the running device, the type that the spill check takes as
+// VMA's first choice is the type that VMA itself picks for the same request.
+TEST(BufferResidency, FirstChoiceMatchesTheAllocatorOnThisDevice)
+{
+    auto device = CreateHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    auto* vk = static_cast<VulkanDevice*>(device.get());
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(vk->GetVkPhysicalDevice(), &memProps);
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(vk->GetVkPhysicalDevice(), &props);
+    const bool integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    const std::optional<DeviceMemoryTopology>& topology = device->GetCapabilities().memoryTopology;
+
+    constexpr VkBufferUsageFlags kTransfer = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    struct Arm
+    {
+        const char* Name;
+        BufferMemoryUsage MemoryUsage;
+        uint32_t EngineUsage;
+        VkBufferUsageFlags VkUsage;
+    };
+    std::vector<Arm> arms = {
+        {"GPU-read Upload", BufferMemoryUsage::Upload, kStorage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | kTransfer},
+        {"staging Upload", BufferMemoryUsage::Upload, kTransferSrc, kTransfer},
+        {"Readback", BufferMemoryUsage::Readback, kStorage | kTransferDst, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | kTransfer},
+        {"DeviceLocal", BufferMemoryUsage::DeviceLocal, kStorage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | kTransfer},
+        {"mesh pool", BufferMemoryUsage::UploadDeviceLocalPreferred, kVertex, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | kTransfer},
+    };
+    if (device->GetCapabilities().supportsBufferDeviceAddress)
+        arms.push_back({"staging Upload with device address", BufferMemoryUsage::Upload, kTransferSrc,
+                        kTransfer | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT});
+
+    for (const Arm& arm : arms)
+    {
+        const BufferResidencyPolicy policy =
+            ResolveBufferResidencyPolicy(arm.MemoryUsage, arm.EngineUsage, integrated, topology);
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.size = 64 * 1024;
+        bufferInfo.usage = arm.VkUsage;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo createInfo{};
+        createInfo.usage = policy.Usage;
+        createInfo.flags = policy.Flags;
+        uint32_t vmaType = UINT32_MAX;
+        ASSERT_EQ(vmaFindMemoryTypeIndexForBufferInfo(vk->GetVmaAllocator(), &bufferInfo, &createInfo, &vmaType),
+                  VK_SUCCESS)
+            << arm.Name;
+
+        VkBuffer probe = VK_NULL_HANDLE;
+        ASSERT_EQ(vkCreateBuffer(vk->GetVkDevice(), &bufferInfo, nullptr, &probe), VK_SUCCESS) << arm.Name;
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(vk->GetVkDevice(), probe, &requirements);
+        vkDestroyBuffer(vk->GetVkDevice(), probe, nullptr);
+
+        const BufferPlacement placement = ClassifyBufferPlacement(
+            memProps, requirements.memoryTypeBits, ResolveMemoryTypePreferences(policy, arm.VkUsage), vmaType);
+        EXPECT_EQ(placement.FirstChoiceType, vmaType) << arm.Name;
+        EXPECT_FALSE(placement.Spilled) << arm.Name;
+    }
+}
+
+namespace
+{
+// A headless device created with GE_VK_HOST_WINDOW set to `value`; the variable is unset again after.
+std::unique_ptr<IDevice> CreateHeadlessDeviceWithHostWindow(const char* value)
+{
+#if defined(_WIN32)
+    _putenv_s("GE_VK_HOST_WINDOW", value);
+#else
+    setenv("GE_VK_HOST_WINDOW", value, 1);
+#endif
+    std::unique_ptr<IDevice> device = CreateHeadlessDevice();
+#if defined(_WIN32)
+    _putenv_s("GE_VK_HOST_WINDOW", "");
+#else
+    unsetenv("GE_VK_HOST_WINDOW");
+#endif
+    return device;
+}
+
+// The largest heap that a DEVICE_LOCAL and HOST_VISIBLE type uses, or 0.
+uint64_t LargestWindowHeapBytes(const VkPhysicalDeviceMemoryProperties& memProps)
+{
+    const uint32_t windowBits = HostWindowMemoryTypeBits(memProps);
+    uint64_t largest = 0;
+    for (uint32_t type = 0; type < memProps.memoryTypeCount; ++type)
+    {
+        if ((windowBits & (1u << type)) != 0)
+            largest = std::max<uint64_t>(largest, memProps.memoryHeaps[memProps.memoryTypes[type].heapIndex].size);
+    }
+    return largest;
+}
+
+// Bytes of the report's live buffers in DEVICE_LOCAL and HOST_VISIBLE memory: what the device counts.
+uint64_t WindowBytesInReport(const IDevice::MemoryResidencyReport& report)
+{
+    uint64_t bytes = 0;
+    for (const IDevice::BufferResidencyGroup& group : report.buffers)
+    {
+        if (group.residency.deviceLocal && group.residency.hostVisible)
+            bytes += group.totalBytes;
+    }
+    return bytes;
+}
+} // namespace
+
+// GE_VK_HOST_WINDOW takes "device" (or nothing), "none" or a window size in MiB.
+// Anything else is refused, and the device then runs as "device".
+TEST(BufferResidencyHostWindow, TheSwitchTakesDeviceNoneOrASizeAndRefusesTheRest)
+{
+    using Kind = HostWindowEmulation::Kind;
+    EXPECT_EQ(ParseHostWindowEmulation(nullptr)->EmulationKind, Kind::Device);
+    EXPECT_EQ(ParseHostWindowEmulation("")->EmulationKind, Kind::Device);
+    EXPECT_EQ(ParseHostWindowEmulation("device")->EmulationKind, Kind::Device);
+    EXPECT_EQ(ParseHostWindowEmulation("none")->EmulationKind, Kind::None);
+    const std::optional<HostWindowEmulation> sized = ParseHostWindowEmulation("214");
+    ASSERT_TRUE(sized.has_value());
+    EXPECT_EQ(sized->EmulationKind, Kind::Size);
+    EXPECT_EQ(sized->WindowBytes, 214 * kMiB);
+    EXPECT_EQ(DescribeHostWindowEmulation(*sized), "214 MiB");
+    EXPECT_TRUE(ParseHostWindowEmulation("1048576").has_value());
+    for (const char* refused : {"0", "1048577", "-214", "214MiB", " 214", "small", "NONE"})
+        EXPECT_FALSE(ParseHostWindowEmulation(refused).has_value()) << refused;
+}
+
+// With the switch unset, every policy input and the memory-type mask are what
+// they are without the switch, on every device class: no allocation changes.
+TEST(BufferResidencyHostWindow, DeviceLeavesEveryRequestAsItIs)
+{
+    const HostWindowEmulation device{};
+    for (const auto& topology : {kResizableBar, kClassicBar, kUnifiedTopology})
+    {
+        const DeviceMemoryTopology emulated = EmulateHostWindow(*topology, device);
+        EXPECT_EQ(emulated.largestHostVisibleDeviceLocalHeapBytes, topology->largestHostVisibleDeviceLocalHeapBytes);
+        EXPECT_EQ(emulated.deviceLocalHeapBytesTotal, topology->deviceLocalHeapBytesTotal);
+        EXPECT_EQ(emulated.isUnifiedMemory, topology->isUnifiedMemory);
+        for (const BufferMemoryUsage memoryUsage :
+             {BufferMemoryUsage::Auto, BufferMemoryUsage::DeviceLocal, BufferMemoryUsage::Upload,
+              BufferMemoryUsage::Readback, BufferMemoryUsage::UploadDeviceLocalPreferred})
+        {
+            for (const uint32_t usage : {kStorage, kVertex, kIndex, kTransferSrc, 0u})
+            {
+                for (const bool integrated : {kDiscrete, kIntegrated})
+                {
+                    const BufferResidencyPolicy before =
+                        ResolveBufferResidencyPolicy(memoryUsage, usage, integrated, topology);
+                    const BufferResidencyPolicy after = ResolveBufferResidencyPolicy(
+                        memoryUsage, usage, integrated, std::optional<DeviceMemoryTopology>(emulated));
+                    EXPECT_EQ(before.Usage, after.Usage);
+                    EXPECT_EQ(before.Flags, after.Flags);
+                }
+            }
+        }
+    }
+    // 0 is VMA's "every memory type", the value a default VmaAllocationCreateInfo holds.
+    for (const uint64_t inUse : {0ull, 1ull << 30, 1ull << 40})
+        EXPECT_EQ(EmulatedMemoryTypeBits(device, 0b1000u, inUse, 1ull << 30), 0u);
+}
+
+// A sized window makes a full-window device read as a classic BAR, so the mesh
+// pools take the host arm; "none" leaves no window at all.
+TEST(BufferResidencyHostWindow, ASizeAndNoneClassifyTheDeviceAsASeparateWindow)
+{
+    const HostWindowEmulation sized{HostWindowEmulation::Kind::Size, 214 * kMiB};
+    const DeviceMemoryTopology small = EmulateHostWindow(*kResizableBar, sized);
+    EXPECT_EQ(small.largestHostVisibleDeviceLocalHeapBytes, 214 * kMiB);
+    EXPECT_FALSE(DeviceLocalMemoryIsFullyHostWritable(small));
+    EXPECT_EQ(ResolveBufferResidencyPolicy(BufferMemoryUsage::UploadDeviceLocalPreferred, kVertex, kDiscrete, small)
+                  .Usage,
+              VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
+
+    const DeviceMemoryTopology none =
+        EmulateHostWindow(*kResizableBar, HostWindowEmulation{HostWindowEmulation::Kind::None, 0});
+    EXPECT_EQ(none.largestHostVisibleDeviceLocalHeapBytes, 0u);
+    EXPECT_FALSE(DeviceLocalMemoryIsFullyHostWritable(none));
+
+    // A device whose window is already smaller keeps it.
+    const DeviceMemoryTopology tiny = EmulateHostWindow(*MakeTopology(false, 128 * kMiB, 8192 * kMiB), sized);
+    EXPECT_EQ(tiny.largestHostVisibleDeviceLocalHeapBytes, 128 * kMiB);
+}
+
+// A sized window refuses the window's memory types only past its size; "none" always.
+TEST(BufferResidencyHostWindow, ASizedWindowRefusesTheWindowOnlyPastItsSize)
+{
+    constexpr uint32_t kWindowBits = 0b1000u;
+    const HostWindowEmulation sized{HostWindowEmulation::Kind::Size, 256 * kMiB};
+    EXPECT_EQ(EmulatedMemoryTypeBits(sized, kWindowBits, 0, 256 * kMiB), 0u);
+    EXPECT_EQ(EmulatedMemoryTypeBits(sized, kWindowBits, 200 * kMiB, 56 * kMiB), 0u);
+    EXPECT_EQ(EmulatedMemoryTypeBits(sized, kWindowBits, 200 * kMiB, 57 * kMiB), ~kWindowBits);
+    EXPECT_EQ(EmulatedMemoryTypeBits(HostWindowEmulation{HostWindowEmulation::Kind::None, 0}, kWindowBits, 0, 1),
+              ~kWindowBits);
+
+    VkPhysicalDeviceMemoryProperties properties{};
+    properties.memoryTypeCount = 4;
+    properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    properties.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    properties.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    properties.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    EXPECT_EQ(HostWindowMemoryTypeBits(properties), kWindowBits);
+}
+
+// The emulation needs host-visible memory outside the window to spill to. Unified
+// memory, or a device whose host-visible types are all in the window, has none,
+// and the device then runs as "device".
+TEST(BufferResidencyHostWindow, TheSwitchHasNoEffectWithoutHostMemoryOutsideTheWindow)
+{
+    VkPhysicalDeviceMemoryProperties discrete{};
+    discrete.memoryTypeCount = 3;
+    discrete.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    discrete.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    discrete.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    EXPECT_TRUE(HostWindowCanBeEmulated(*kResizableBar, discrete));
+    EXPECT_FALSE(HostWindowCanBeEmulated(*kUnifiedTopology, discrete)) << "unified memory";
+
+    VkPhysicalDeviceMemoryProperties allInWindow{};
+    allInWindow.memoryTypeCount = 2;
+    allInWindow.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    allInWindow.memoryTypes[1].propertyFlags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    EXPECT_FALSE(HostWindowCanBeEmulated(*kResizableBar, allInWindow)) << "every host-visible type in the window";
+}
+
+// Under "none", a GPU-read Upload buffer on a device with a window spills to
+// host memory, and the device says so in one line and one count.
+TEST(BufferResidencyHostWindow, NoneSpillsAnUploadBufferAndLogsIt)
+{
+    auto device = CreateHeadlessDeviceWithHostWindow("none");
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(static_cast<VulkanDevice*>(device.get())->GetVkPhysicalDevice(), &memProps);
+    const auto& topology = device->GetCapabilities().memoryTopology;
+    if (!topology.has_value() || !HostWindowCanBeEmulated(*topology, memProps))
+        GTEST_SKIP() << "The device has no host-visible memory outside its device-local window";
+    if (HostWindowMemoryTypeBits(memProps) == 0)
+        GTEST_SKIP() << "The device has no host-visible device-local memory type to refuse";
+
+    CapturedLogLines lines("ResidencyTest_NoWindow");
+    const uint64_t spillsBefore = device->GetMemoryResidencyReport().bufferSpillCount;
+    BufferDesc desc{};
+    desc.size = 64 * 1024;
+    desc.usage = kStorage;
+    desc.memoryUsage = BufferMemoryUsage::Upload;
+    desc.debugName = "ResidencyTest_NoWindow";
+    const BufferHandle buffer = device->CreateBuffer(desc);
+    ASSERT_TRUE(buffer.IsValid());
+
+    const IDevice::BufferMemoryResidency residency = device->GetBufferMemoryResidency(buffer);
+    EXPECT_TRUE(residency.hostVisible);
+    EXPECT_FALSE(residency.deviceLocal) << "the window's types are refused";
+    EXPECT_EQ(device->GetMemoryResidencyReport().bufferSpillCount, spillsBefore + 1);
+    const std::vector<CapturedLogLines::Line> captured = lines.Take();
+    ASSERT_EQ(captured.size(), 1u);
+    EXPECT_EQ(captured[0].Level, Logger::LogLevel::Info);
+    EXPECT_NE(captured[0].Text.find("preferred DEVICE_LOCAL not met"), std::string::npos) << captured[0].Text;
+
+    device->DestroyBuffer(buffer);
+}
+
+// Under a sized window, GPU-read Upload buffers fill the window, and the one that
+// would take it past its size spills: the device counts the window's live bytes.
+TEST(BufferResidencyHostWindow, ASizedWindowFillsThenSpills)
+{
+    constexpr uint64_t kWindowMebibytes = 100;
+    auto device = CreateHeadlessDeviceWithHostWindow("100");
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(static_cast<VulkanDevice*>(device.get())->GetVkPhysicalDevice(), &memProps);
+    const auto& topology = device->GetCapabilities().memoryTopology;
+    if (!topology.has_value() || !HostWindowCanBeEmulated(*topology, memProps))
+        GTEST_SKIP() << "The device has no host-visible memory outside its device-local window";
+    if (LargestWindowHeapBytes(memProps) < 2 * kWindowMebibytes * kMiB)
+        GTEST_SKIP() << "The device's own window is too small to hold the emulated one";
+
+    const uint64_t inUse = WindowBytesInReport(device->GetMemoryResidencyReport());
+    ASSERT_LT(inUse, kWindowMebibytes * kMiB / 2) << "the device starts with the window half full";
+    const uint64_t halfOfTheRest = (kWindowMebibytes * kMiB - inUse) / 2;
+
+    CapturedLogLines lines("ResidencyTest_SizedWindow");
+    const uint64_t spillsBefore = device->GetMemoryResidencyReport().bufferSpillCount;
+    BufferDesc desc{};
+    desc.usage = kStorage;
+    desc.memoryUsage = BufferMemoryUsage::Upload;
+    desc.debugName = "ResidencyTest_SizedWindow";
+    desc.size = halfOfTheRest;
+    const BufferHandle first = device->CreateBuffer(desc);
+    const BufferHandle second = device->CreateBuffer(desc);
+    desc.size = kMiB;
+    const BufferHandle third = device->CreateBuffer(desc);
+    ASSERT_TRUE(first.IsValid() && second.IsValid() && third.IsValid());
+
+    EXPECT_TRUE(device->GetBufferMemoryResidency(first).deviceLocal) << "the first buffer fits";
+    EXPECT_TRUE(device->GetBufferMemoryResidency(second).deviceLocal) << "the second buffer fills the window";
+    EXPECT_FALSE(device->GetBufferMemoryResidency(third).deviceLocal) << "the third buffer is past the window";
+    EXPECT_EQ(device->GetMemoryResidencyReport().bufferSpillCount, spillsBefore + 1);
+    EXPECT_EQ(lines.Take().size(), 1u) << "one spill line, for the third buffer";
+
+    device->DestroyBuffer(first);
+    device->DestroyBuffer(second);
+    device->DestroyBuffer(third);
 }

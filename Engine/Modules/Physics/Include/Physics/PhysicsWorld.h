@@ -10,6 +10,11 @@
 #include <span>
 #include <vector>
 
+namespace JobSystem
+{
+class WorkStealingThreadPool;
+}
+
 namespace GameEngine::Physics
 {
 class IPhysicsBackend;
@@ -21,7 +26,9 @@ class PhysicsWorld
 public:
     using ListenerId = uint64;
 
-    explicit PhysicsWorld(const PhysicsWorldSettings& settings = {});
+    // A step runs its jobs on `pool` (see PhysicsWorldSettings::numThreads). With a null pool, a step
+    // runs on the stepping thread only. The pool must outlive the world.
+    PhysicsWorld(const PhysicsWorldSettings& settings, JobSystem::WorkStealingThreadPool* pool);
     ~PhysicsWorld();
 
     PhysicsWorld(const PhysicsWorld&) = delete;
@@ -53,15 +60,15 @@ public:
                                  uint32 x, uint32 z,
                                  uint32 sizeX, uint32 sizeZ);
 
-    // Wake all dynamic bodies whose broadphase AABB intersects the box.
-    // Required after any heightfield geometry change so sleeping bodies
-    // notice the ground moving.
-    void ActivateBodiesInAABB(const AABB& worldBox);
+    /// Wakes every dynamic and kinematic body whose bounding box meets `worldBox`, faces included. The test
+    /// is exact at any distance from the world origin. Call it after a heightfield's geometry changes: a
+    /// sleeping body does not notice that the ground moved.
+    void ActivateBodiesInAABB(const WorldBox& worldBox);
 
-    /// The dynamic bodies, asleep or awake, whose broadphase box meets `worldBox` (the bodies
-    /// ActivateBodiesInAABB wakes, without the kinematic ones), each with its world-space bounds.
+    /// The dynamic bodies, asleep or awake, whose bounding box meets `worldBox` (the bodies
+    /// ActivateBodiesInAABB wakes, without the kinematic ones), each with its exact world-space bounds.
     /// Clears `outBodies` first.
-    void GetDynamicBodiesInAABB(const AABB& worldBox, std::vector<BodyBounds>& outBodies) const;
+    void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const;
 
     /// The distance in meters at which two bodies start a contact. A body placed this far above a
     /// surface comes to rest on it.
@@ -83,6 +90,10 @@ public:
 
     Vector3 GetLinearVelocity(BodyHandle body) const;
     void SetLinearVelocity(BodyHandle body, const Vector3& velocity);
+    /// The linear velocities of `bodies` in meters a second, one entry per body: GetLinearVelocity for a
+    /// reader of many bodies, in one read that locks each body mutex once, not each body. A handle that
+    /// names no body reads zero. `outVelocities` has the size of `bodies`.
+    void GetLinearVelocities(std::span<const BodyHandle> bodies, std::span<Vector3> outVelocities) const;
 
     Vector3 GetAngularVelocity(BodyHandle body) const;
     void SetAngularVelocity(BodyHandle body, const Vector3& velocity);

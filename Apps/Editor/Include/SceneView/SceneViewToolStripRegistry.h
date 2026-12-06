@@ -1,7 +1,7 @@
 #pragma once
 
 #include "InspectorRegistry.h"
-#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "UI/Interaction/ContextMenuManipulator.h"
 
 #include <cstddef>
@@ -62,9 +62,9 @@ struct SceneViewToolStripEntry
     // primary entity.
     std::function<bool(ECS::World& world, ECS::EntityHandle primary, const std::vector<ECS::EntityHandle>& selection)>
         ActivatesForSelection;
-    // Optional: the point Frame Selected centres on while the entry holds a selection
+    // Optional: the exact point Frame Selected centers on while the entry holds a selection
     // finer than an entity (a spline knot); false when it holds none.
-    std::function<bool(ECS::World& world, Mathematics::Vector3& outWorldPosition)> FrameTarget;
+    std::function<bool(ECS::World& world, Mathematics::WorldPosition& outWorldPosition)> FrameTarget;
     // Optional: the count the button's badge shows; 0 hides the badge. Read once per
     // frame while the visible strip shows, so it must be cheap (cache it between changes).
     std::function<std::size_t()> BadgeCount;

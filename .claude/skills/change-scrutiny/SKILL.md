@@ -69,7 +69,7 @@ Read the diff against every section of the style guide, not from memory. The one
 - **Templates and copies.** A public template constrained by a concept or a `requires` clause; a large template body in an `.inl`; move operations for a heavy type, copy semantics deleted or defined on purpose.
 - **Logging and comments.** Nothing verbose on a hot path, warnings and errors only, no enter and exit lines; Doxygen on public APIs; a comment states the invariant, the unit, the convention or the trap as it is now, never history, never what a value used to be, never a word to a reviewer, no author or date stamp; no commented-out code, no vague TODO. Every comment the diff adds or touches is one to three lines of Simplified Technical English (the `writing-simplified-technical-english` skill) and says what the code is, not what changed: a comment that narrates a change, a former value, a removed path or the review that asked for it is deleted; a comment over three lines is cut to its invariant.
 - **Tests.** A test name states the behavior; the file sized like its neighbors; scratch checks not committed.
-- **Migrate on contact.** Old-style code in a function the change edits is brought to these rules in the same change; an untouched neighbor is left alone (that is a sweep, asked for separately).
+- **Migrate on contact.** Old-style code in a function the change edits is brought to these rules in the same change. Elsewhere in a touched file, a small item is a contact fix (`AGENTS.md`, Land); a larger one is left alone (that is a sweep, asked for separately).
 
 Before the line is written, run these over the diff's touched files and paste the result into the pass (the line is a claim; three pull requests in one day carried a false one):
 
@@ -102,7 +102,7 @@ Fix what the pass finds before the pull request opens. The "Reuse and surface" s
 
 ## 7. Duplicates and the gate
 
-- A second implementation of anything the engine has is a defect, in this change or found beside it: the change uses the one piece, or extends it, or says in the table why it could not (the piece is wrong) and files the issue.
+- A second implementation of anything the engine has is a defect, in this change or found beside it: the change uses the one piece, or extends it, or says in the table why it could not (the piece is wrong) and reports the piece as a line of the group issue of its subsystem, or as an issue of its own when the defect is verified (`AGENTS.md`, Land).
 - Where the cleanup gate test exists (`CleanupGateTests`, `Tools/CleanupGate/`), run it; a count above the baseline is this change's to fix before the pull request opens.
 
 ## 8. The table in the pull request body

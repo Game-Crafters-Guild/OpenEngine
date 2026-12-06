@@ -36,7 +36,7 @@ struct TestSubject
 void SeeOwnId(ECS::World&, ECS::EntityHandle group, AI::RecordStore& records, uint32 tick)
 {
     AI::RecordStore::Sighting sighting;
-    sighting.Subject = group.id;
+    sighting.Subject = group.Bits();
     records.Observe(sighting, tick);
 }
 
@@ -91,7 +91,7 @@ AIECS::AiTaskStatus TickReadGroup(AIECS::AiTaskContext& context)
         g_JobThreadReads.fetch_add(1);
     else
         WaitForAJobThreadRead();
-    if (records != nullptr && records->GetCount() == 1 && records->GetSubjects()[0] == group.id)
+    if (records != nullptr && records->GetCount() == 1 && records->GetSubjects()[0] == group.Bits())
         context.IssueCommand({context.GetAgent(), 1, g_SawCommand});
     return AIECS::AiTaskStatus::Running;
 }
@@ -121,8 +121,8 @@ TEST(AiKnowledgeTests, SensorsWriteIntoTheRecordsOfEachGroup)
     ASSERT_NE(secondRecords, nullptr);
     ASSERT_EQ(firstRecords->GetCount(), 1u);
     ASSERT_EQ(secondRecords->GetCount(), 1u);
-    EXPECT_EQ(firstRecords->GetSubjects()[0], first.id);
-    EXPECT_EQ(secondRecords->GetSubjects()[0], second.id);
+    EXPECT_EQ(firstRecords->GetSubjects()[0], first.Bits());
+    EXPECT_EQ(secondRecords->GetSubjects()[0], second.Bits());
     EXPECT_EQ(firstRecords->GetFirstSeen()[0], 1u);
 }
 
@@ -196,8 +196,8 @@ TEST(AiKnowledgeTests, CopiedGroupGetsItsOwnKnowledge)
     ASSERT_EQ(test.CountGroupKnowledge(), 2u);
     ASSERT_EQ(AIECS::FindGroupRecords(world, original)->GetCount(), 1u);
     ASSERT_EQ(AIECS::FindGroupRecords(world, copy)->GetCount(), 1u);
-    EXPECT_EQ(AIECS::FindGroupRecords(world, original)->GetSubjects()[0], original.id);
-    EXPECT_EQ(AIECS::FindGroupRecords(world, copy)->GetSubjects()[0], copy.id);
+    EXPECT_EQ(AIECS::FindGroupRecords(world, original)->GetSubjects()[0], original.Bits());
+    EXPECT_EQ(AIECS::FindGroupRecords(world, copy)->GetSubjects()[0], copy.Bits());
 
     world.DestroyEntityImmediate(copy);
     EXPECT_EQ(test.CountGroupKnowledge(), 1u);
@@ -254,7 +254,7 @@ TEST(AiKnowledgeTests, TasksReadTheirGroupsRecordsOnJobThreads)
     constexpr uint32 kTicks = 2;
     AIECS::AiRegistry registry;
     registry.RegisterSensor(&SeeOwnId);
-    g_SawCommand = registry.RegisterCommand(&ApplySaw);
+    g_SawCommand = registry.RegisterCommand(&ApplySaw, {});
     AIECS::AiProgram program;
     program.Options.Options.push_back({.Action = registry.RegisterTask({nullptr, &TickReadGroup, nullptr})});
     Components::AiAgent agent;
@@ -274,5 +274,5 @@ TEST(AiKnowledgeTests, TasksReadTheirGroupsRecordsOnJobThreads)
 
     EXPECT_GT(g_JobThreadReads.load(), 0u);
     for (const ECS::EntityHandle member : agents)
-        EXPECT_EQ(world.GetComponent<TestSaw>(member)->Count, kTicks) << member.index;
+        EXPECT_EQ(world.GetComponent<TestSaw>(member)->Count, kTicks) << member.Index;
 }

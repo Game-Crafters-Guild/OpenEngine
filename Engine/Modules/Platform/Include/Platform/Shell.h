@@ -22,8 +22,9 @@ bool OpenPath(const std::filesystem::path& path);
 // itself.
 bool ShowInFileManager(const std::filesystem::path& path);
 
-// Launch an executable with arguments and return immediately.
-// Arguments are passed without shell interpretation.
+// Starts `executable` with `arguments` and returns at once; no shell reads the arguments. On Windows a name without
+// a folder starts the first native program in a PATH folder, a full path starts the native program that it names,
+// and a relative path, a command script or any other file starts nothing.
 bool LaunchDetached(const std::filesystem::path& executable,
                     const std::vector<std::string>& arguments = {},
                     const std::filesystem::path& workingDirectory = {});

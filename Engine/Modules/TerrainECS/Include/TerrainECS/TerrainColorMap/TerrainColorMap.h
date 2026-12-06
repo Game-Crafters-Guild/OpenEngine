@@ -80,6 +80,11 @@ struct TerrainColorComposeInputs
     float32 OriginZ = 0.0f;
     float32 SizeX = 0.0f;
     float32 SizeZ = 0.0f;
+    // The exact world position of each column and row (FillExactGridAxes, or the page lattice's): a sample past the
+    // near band evaluates each zone in its own frame from them. Empty only for a lattice inside the near band, where
+    // every sample evaluates at its frame value.
+    std::span<const float64> ExactX;
+    std::span<const float64> ExactZ;
     TerrainColorSplatSource Splat;
     TerrainColorGrassSource Grass;
     TerrainColorGroundWrite Write;

@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/FileReadQueue.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Assets/AssetManager.h"
+#include "Assets/BinaryAsset.h"
 #include "Assets/Parsers/ParserExtractionHelpers.h"
 #include "FileWatcher/FileWatcher.h"
 #include "Assets/FileWatchingService.h"
@@ -16,12 +18,17 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
 #ifdef PLATFORM_WINDOWS
+#include "SharedFileReadInternal.h"
+
+#include <cstdlib>
 #include <share.h>
+#include <winerror.h>
 
 // Declared directly instead of via <windows.h>: that header's global GUID
 // typedef is ambiguous against GameEngine::GUID under the using-directive
@@ -46,6 +53,20 @@ void WriteBinaryFile(const std::filesystem::path& p, const std::string& content)
     ASSERT_TRUE(f.is_open()) << "Failed to open: " << p.string();
     f << content;
 }
+
+#ifdef PLATFORM_WINDOWS
+// The system error of a C runtime open of `path` for reading; 0 when the open succeeds.
+unsigned long OpenErrorOf(const std::filesystem::path& path)
+{
+    FILE* file = _wfsopen(path.wstring().c_str(), L"rb", _SH_DENYNO);
+    if (file)
+    {
+        fclose(file);
+        return 0;
+    }
+    return _doserrno;
+}
+#endif
 
 // The default deadline is generous relative to the mechanism, not tuned to it:
 // a watcher-driven registration owes FileWatcher::DEBOUNCE_DELAY (100ms), plus
@@ -103,8 +124,9 @@ protected:
         std::filesystem::create_directories(root);
 
         jobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        readQueue = std::make_unique<FileSystem::FileReadQueue>(*jobSystem);
         assetManager = std::make_unique<AssetManager>();
-        ASSERT_TRUE(assetManager->Initialize(root, jobSystem.get()));
+        ASSERT_TRUE(assetManager->Initialize(root, readQueue.get()));
     }
 
     void TearDown() override
@@ -114,12 +136,14 @@ protected:
             assetManager->Shutdown();
             assetManager.reset();
         }
+        readQueue.reset();
         jobSystem.reset();
         std::filesystem::remove_all(root);
     }
 
     std::filesystem::path root;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> jobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> readQueue;
     std::unique_ptr<AssetManager> assetManager;
 };
 
@@ -238,8 +262,9 @@ protected:
         std::filesystem::create_directories(root);
 
         jobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        readQueue = std::make_unique<FileSystem::FileReadQueue>(*jobSystem);
         assetManager = std::make_unique<AssetManager>();
-        ASSERT_TRUE(assetManager->Initialize(root, jobSystem.get(),
+        ASSERT_TRUE(assetManager->Initialize(root, readQueue.get(),
                                              root / "AssetDatabase.assetdb", root / ".Cache"));
     }
 
@@ -250,12 +275,14 @@ protected:
             assetManager->Shutdown();
             assetManager.reset();
         }
+        readQueue.reset();
         jobSystem.reset();
         std::filesystem::remove_all(root);
     }
 
     std::filesystem::path root;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> jobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> readQueue;
     std::unique_ptr<AssetManager> assetManager;
 };
 
@@ -515,8 +542,12 @@ protected:
         std::filesystem::create_directories(root);
 
         jobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        readQueue = std::make_unique<FileSystem::FileReadQueue>(*jobSystem);
         assetManager = std::make_unique<AssetManager>();
-        ASSERT_TRUE(assetManager->Initialize(root, jobSystem.get()));
+        ASSERT_TRUE(assetManager->Initialize(root, readQueue.get()));
+        // The startup scan also registers files. It must end before the probe,
+        // so that only the watcher can register the probe.
+        assetManager->WaitForStartupScan();
 
         FileWatchingService::GetInstance().StartWatching();
         ArmWatcher();
@@ -566,12 +597,14 @@ protected:
             assetManager.reset();
         }
         FileWatchingService::GetInstance().StopWatching();
+        readQueue.reset();
         jobSystem.reset();
         std::filesystem::remove_all(root);
     }
 
     std::filesystem::path root;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> jobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> readQueue;
     std::unique_ptr<AssetManager> assetManager;
 };
 
@@ -695,22 +728,36 @@ TEST(SharedFileReadTest, AReadThatMeetsAShortExclusiveHoldWaitsForIt)
 }
 
 // Windows reports a directory opened as a file as access denied, the same error a
-// replace in progress gives; waiting cannot make a directory readable, so the
-// read fails before the first retry delay (2 ms).
-TEST(SharedFileReadTest, AReadOfADirectoryFailsBeforeTheFirstRetry)
+// replace in progress gives. Waiting cannot make a directory or a missing file
+// readable, so the retry decision is false for both and true for a held file.
+TEST(SharedFileReadTest, TheRetryDecisionIsTrueForAHeldFileAndFalseForADirectoryOrAMissingFile)
 {
     const auto dir = TestUtils::MakeUniqueTempDirectory("shared_file_read_directory_test");
     std::filesystem::create_directories(dir);
 
     std::string text;
-    const auto start = std::chrono::steady_clock::now();
-    const bool read = ReadFileTextShared(dir, text);
-    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_FALSE(ReadFileTextShared(dir, text));
+#ifdef PLATFORM_WINDOWS
+    const unsigned long directoryError = OpenErrorOf(dir);
+    EXPECT_EQ(directoryError, static_cast<unsigned long>(ERROR_ACCESS_DENIED));
+    EXPECT_FALSE(IsSharedOpenFailureTransient(dir, directoryError))
+        << "the decision retries a directory";
 
-    EXPECT_FALSE(read);
-    EXPECT_LT(elapsed, std::chrono::milliseconds(2))
-        << "a directory read waited "
-        << std::chrono::duration<double, std::milli>(elapsed).count() << " ms";
+    const auto missing = dir / "missing.glsl";
+    EXPECT_EQ(OpenErrorOf(missing), static_cast<unsigned long>(ERROR_FILE_NOT_FOUND));
+    EXPECT_FALSE(IsSharedOpenFailureTransient(missing, ERROR_FILE_NOT_FOUND))
+        << "the decision retries a missing file";
+
+    const auto held = dir / "held.glsl";
+    WriteBinaryFile(held, "held bytes");
+    FILE* exclusive = _wfsopen(held.wstring().c_str(), L"rb", _SH_DENYRW);
+    ASSERT_NE(exclusive, nullptr);
+    const unsigned long heldError = OpenErrorOf(held);
+    fclose(exclusive);
+    EXPECT_EQ(heldError, static_cast<unsigned long>(ERROR_SHARING_VIOLATION));
+    EXPECT_TRUE(IsSharedOpenFailureTransient(held, heldError))
+        << "the decision gives up on a file that a writer holds for a moment";
+#endif
     std::filesystem::remove_all(dir);
 }
 
@@ -823,4 +870,47 @@ TEST_F(SafeSaveRenameWatcherTest, AnAnnouncedSafeSaveKeepsTargetGuidStable)
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     EXPECT_EQ(reg.GetAssetGUID(target), targetGuid);
     EXPECT_TRUE(reg.GetAssetGUID(temp).IsNull()) << "the safe-save temp was registered";
+}
+
+// A file deleted outside the editor leaves the registry, and its resident asset is not
+// reloaded from a file that is gone.
+TEST_F(SafeSaveRenameWatcherTest, AnExternalDeleteDoesNotReloadTheResidentAsset)
+{
+    auto& reg = assetManager->GetRegistry();
+    assetManager->SetHotReloadEnabled(true);
+
+    const auto target = root / "resident.png";
+    WriteBinaryFile(target, "v0");
+    ASSERT_TRUE(WaitFor([&reg, &target]() { return !reg.GetAssetGUID(target).IsNull(); }))
+        << "target was never registered by the watcher";
+    const GUID guid = reg.GetAssetGUID(target);
+    auto resident = std::make_shared<BinaryAsset>(guid, target, AssetType::Unknown);
+    ASSERT_TRUE(resident->Load());
+    assetManager->RegisterLoadedAsset(guid, resident);
+
+    std::atomic<int> loadFailed{0};
+    const uint32 handle = assetManager->GetEventDispatcher().AddCallback(
+        [&loadFailed, guid](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetLoadFailed && event.AssetGuid == guid)
+                loadFailed.fetch_add(1);
+        });
+    bool reloadPassTookIt = false;
+    const EventSubscription filesChanged = assetManager->FilesChanged.Subscribe(
+        [&reloadPassTookIt, guid](std::span<const GUID> changed)
+        { reloadPassTookIt = reloadPassTookIt || std::ranges::find(changed, guid) != changed.end(); });
+
+    std::filesystem::remove(target);
+    ASSERT_TRUE(WaitFor([&reg, &target]() { return reg.GetAssetGUID(target).IsNull(); }))
+        << "the watcher never reported the deletion";
+    ASSERT_TRUE(WaitFor(
+        [this, &reloadPassTookIt]()
+        {
+            assetManager->Update();
+            return reloadPassTookIt;
+        }))
+        << "the reload pass never took the deletion, so this run cannot show that it reloads nothing";
+
+    EXPECT_EQ(loadFailed.load(), 0);
+    assetManager->GetEventDispatcher().RemoveCallback(handle);
 }

@@ -11,19 +11,29 @@
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialSsboLayout.h"
 #include "Engine/Rendering/PerFrameWritePool.h"
+#include "Engine/Rendering/PointShadowAtlasPlanner.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DrawProducerRegistry.h"
+#include "Rendering/Core/GPUCulling.h"
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/GPUInstanceWorldKey.h"
+#include "Rendering/Core/HzbCullingStrategy.h"
+#include "Rendering/Core/NoneCullingStrategy.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "AssetCore/GUID.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "TestCameraEye.h"
 #include "Types/StringId.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,6 +42,8 @@ using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
 
 #include "PerFrameWritePoolRotation.h"
+#include "RenderServicesTestAccess.h"
+#include "ShadowMapRenderFeatureTestAccess.h"
 #include "TestDeviceHelper.h"
 
 // Slice-3 pins for the RenderGraph pass arms (AddWorldPassForView /
@@ -567,14 +579,14 @@ TEST(RenderServicesRGPassTests, WorldAttachmentClearLoadAndReadOnlyDepth)
         EXPECT_EQ(depthRec->Ops.Load, RenderGraph::RGLoadOp::Clear) << "no prepass => world clears depth";
         EXPECT_FALSE(depthRec->ReadOnly) << "no prepass => world writes depth";
 
-        // Frame 1: a sky backdrop / earlier pass initialized the color ->
+        // Frame 1: the sky backdrop initialized the color ->
         // Load; a declared prepass flips depth to read-only.
         frame.BeginFrame(1);
         color = frame.ImportPersistentTexture("RGT3.Color", ColorTargetDesc());
         depth = frame.ImportPersistentTexture("RGT3.Depth", DepthTargetDesc());
         f.Rs.BeginWorldDrawFrame();
         f.Rs.BuildWorldBatchKeys();
-        f.Rs.Views().MarkViewColorInitialized(f.View);
+        f.Rs.Views().MarkViewSkyBackdropScheduled(f.View);
 
         const RenderGraph::RGPass prepass = f.Rs.AddWorldDepthPrepassForView(frame, f.View, depth, 0.0f);
         ASSERT_TRUE(prepass.IsValid());
@@ -813,6 +825,745 @@ TEST(RenderServicesRGPassTests, ShadowCascadesShareOnePoolImportWithTheWorldPass
     f.Down();
 }
 
+// The glass tint layer clears to white with alpha 0: full transmission, and no glass present to gate
+// the caustic.
+TEST(RenderServicesRGPassTests, GlassTintClearsToFullTransmissionWithNoGlass)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 1;
+        cfg.Resolution = 256;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+        CascadeFrameData fd{};
+        fd.NumCascades = 1;
+        feature.CacheFrameData(f.View, fd);
+
+        FeatureDeclareContext ctx =
+            f.Rs.MakeFeatureDeclareContext(frame, f.View, cfg.NumCascades, cfg.Resolution, nullptr, {});
+        ctx.ViewNeedsCascades = true;
+        ctx.HasTransmissiveCaster = true;
+        ASSERT_TRUE(feature.DeclareCascadePass(frame, f.Rs, ctx, 0, "Cascade0").IsValid());
+        const RenderGraph::RGPass tint = feature.DeclareTransmittancePass(
+            frame, f.Rs, ctx, 0, Mathematics::Vector3(0.0f, -1.0f, 0.0f), "GlassTint0");
+        ASSERT_TRUE(tint.IsValid());
+
+        const RenderGraph::RGAttachmentRec* tintColor = nullptr;
+        for (const RenderGraph::RGAttachmentRec& rec : frame.Attachments())
+        {
+            if (rec.Pass == tint.Id && !rec.IsDepth)
+                tintColor = &rec;
+        }
+        ASSERT_NE(tintColor, nullptr);
+        EXPECT_EQ(tintColor->Ops.Load, RenderGraph::RGLoadOp::Clear);
+        EXPECT_EQ(tintColor->Ops.Clear.Color, ColorLinear(1.0f, 1.0f, 1.0f, 0.0f));
+
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+#if !defined(NDEBUG)
+// PassName on a context built without the node's view declaration stops at an assert that names the fix.
+TEST(RenderServicesRGPassTests, PassNameWithoutAViewDeclareAssertsWithTheFix)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        const FeatureDeclareContext ctx = f.Rs.MakeFeatureDeclareContext(frame, f.View, 1u, 256u, nullptr, nullptr);
+        ASSERT_FALSE(ctx.HasPassNames());
+        EXPECT_DEATH(ctx.PassName("Cascade0"), "call it only when HasPassNames");
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+#endif
+
+namespace
+{
+
+// Every 256-byte slice of the upload ring between two probes, read as a camera. RGFrame::AllocUpload<T> aligns each
+// slice to 256 bytes and hands them out in order, so each camera that a declare uploads between the probes is one of
+// them. A slice that holds another record reads as a camera too: a caller matches its cameras by a matrix it set.
+template <typename Probe>
+std::vector<CameraData> RingCamerasBetween(const Probe& firstProbe, const Probe& lastProbe)
+{
+    constexpr uint64_t kUploadAlignmentBytes = 256;
+    std::vector<CameraData> cameras;
+    const auto* ringBase = reinterpret_cast<const std::byte*>(firstProbe.Ptr);
+    for (uint64_t offset = firstProbe.Offset + kUploadAlignmentBytes; offset + sizeof(CameraData) <= lastProbe.Offset;
+         offset += kUploadAlignmentBytes)
+    {
+        CameraData camera;
+        std::memcpy(&camera, ringBase + (offset - firstProbe.Offset), sizeof(CameraData));
+        cameras.push_back(camera);
+    }
+    return cameras;
+}
+
+bool SameMatrix(const Mathematics::Matrix4x4& a, const Mathematics::Matrix4x4& b)
+{
+    return std::memcmp(a.Data(), b.Data(), sizeof(float) * 16) == 0;
+}
+
+// A matrix that no other upload of the frame holds: the identity with `mark` in its first element.
+Mathematics::Matrix4x4 MarkedMatrix(float mark)
+{
+    Mathematics::Matrix4x4 matrix = Mathematics::Matrix4x4::Identity();
+    matrix[0][0] = mark;
+    return matrix;
+}
+
+} // namespace
+
+// Declare gives the glass tint camera the directional light's world direction in ShadowPass.xyz, in x, y, z order.
+TEST(RenderServicesRGPassTests, GlassTintCameraCarriesTheLightDirectionThatDeclareReceives)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 1;
+        cfg.Resolution = 256;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+        CascadeFrameData fd{};
+        fd.NumCascades = 1;
+        feature.CacheFrameData(f.View, fd);
+
+        const Mathematics::Vector3 lightDirection(0.25f, -0.5f, 0.75f);
+        FeatureDeclareContext ctx =
+            f.Rs.MakeFeatureDeclareContext(frame, f.View, cfg.NumCascades, cfg.Resolution, lightDirection.v, {});
+        ctx.ViewNeedsCascades = true;
+        ctx.HasTransmissiveCaster = true;
+
+        // The upload ring gives 256-aligned slices in order, so every camera that Declare uploads lies between
+        // the two probes. Only the glass tint camera writes ShadowPass.xyz.
+        const auto firstProbe = frame.AllocUpload<uint32_t>();
+        feature.Declare(frame, f.Rs, ctx);
+        const auto lastProbe = frame.AllocUpload<uint32_t>();
+        ASSERT_NE(PassIdByName(frame.Graph(), "GlassTint0"), RenderGraph::kInvalidId);
+        ASSERT_TRUE(firstProbe.Valid() && lastProbe.Valid());
+        ASSERT_EQ(firstProbe.Buffer, lastProbe.Buffer) << "precondition: both probes are in one ring block";
+
+        uint32_t camerasWithTheDirection = 0;
+        for (const CameraData& camera : RingCamerasBetween(firstProbe, lastProbe))
+        {
+            if (camera.ShadowPass.x == lightDirection.x && camera.ShadowPass.y == lightDirection.y &&
+                camera.ShadowPass.z == lightDirection.z)
+                ++camerasWithTheDirection;
+        }
+        EXPECT_EQ(camerasWithTheDirection, 1u) << "the glass tint camera holds the light direction in x, y, z order";
+
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+// The cascade depth and glass tint cameras have no eye (no SetCameraEye), so their builders fill viewRel. The vertex
+// stage takes the camera axes from viewRel's rotation (the billboard node, the particle quad) and the eye from its
+// translation (zero for a cascade); viewRel is view.
+TEST(RenderServicesRGPassTests, TheCascadeCamerasGiveTheirViewRotationInViewRel)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 1;
+        cfg.Resolution = 256;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+        CascadeFrameData fd{};
+        fd.NumCascades = 1;
+        fd.LightVP[0] = MarkedMatrix(3.0f);
+        fd.LightVPRel[0] = MarkedMatrix(5.0f);
+        feature.CacheFrameData(f.View, fd);
+
+        FeatureDeclareContext declareContext =
+            f.Rs.MakeFeatureDeclareContext(frame, f.View, cfg.NumCascades, cfg.Resolution, nullptr, {});
+        declareContext.ViewNeedsCascades = true;
+        declareContext.HasTransmissiveCaster = true;
+        const auto firstProbe = frame.AllocUpload<uint32_t>();
+        ASSERT_TRUE(feature.DeclareCascadePass(frame, f.Rs, declareContext, 0, "Cascade0").IsValid());
+        const Mathematics::Vector3 lightDirection(0.0f, -1.0f, 0.0f);
+        ASSERT_TRUE(
+            feature.DeclareTransmittancePass(frame, f.Rs, declareContext, 0, lightDirection, "GlassTint0").IsValid());
+        const auto lastProbe = frame.AllocUpload<uint32_t>();
+        ASSERT_TRUE(firstProbe.Valid() && lastProbe.Valid());
+        ASSERT_EQ(firstProbe.Buffer, lastProbe.Buffer) << "precondition: both probes are in one ring block";
+
+        uint32_t cascadeCameras = 0;
+        for (const CameraData& camera : RingCamerasBetween(firstProbe, lastProbe))
+        {
+            if (!SameMatrix(camera.viewProjRel, fd.LightVPRel[0]))
+                continue;
+            ++cascadeCameras;
+            EXPECT_TRUE(SameMatrix(camera.viewRel, camera.view)) << "viewRel is view: the rotation, and no translation";
+        }
+        EXPECT_EQ(cascadeCameras, 2u) << "the cascade depth camera and the glass tint camera";
+
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+// The area shadow camera marks its distance depth with ShadowPass.w = -far plane (camera_relative.glsl takes the
+// distance-depth branch for w < 0). The spot and point cameras leave w at 0 and take the projection.
+TEST(RenderServicesRGPassTests, OnlyTheAreaShadowCameraMarksItsDistanceDepth)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 1;
+        cfg.Resolution = 256;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+
+        FeatureDeclareContext declareContext =
+            f.Rs.MakeFeatureDeclareContext(frame, f.View, cfg.NumCascades, 128, nullptr, {});
+        AreaShadowFrameInfo area{};
+        area.valid = true;
+        area.lightView = MarkedMatrix(2.0f);
+        area.lightProj = Mathematics::Matrix4x4::Identity();
+        area.lightVP = MarkedMatrix(7.0f);
+        area.position = Mathematics::WorldPosition{1.0, 4.0, 2.0};
+        area.farPlane = 12.5f;
+        declareContext.AreaShadow = area;
+        SpotShadowFrameInfo spot{};
+        spot.valid = true;
+        spot.lightView = MarkedMatrix(2.0f);
+        spot.lightProj = Mathematics::Matrix4x4::Identity();
+        spot.lightVP = MarkedMatrix(9.0f);
+        spot.position = Mathematics::WorldPosition{-3.0, 5.0, 1.0};
+        spot.farPlane = 20.0f;
+        declareContext.SpotShadow = spot;
+        PointShadowFrameInfo point{};
+        point.valid = true;
+        point.lightProj = Mathematics::Matrix4x4::Identity();
+        for (uint32_t face = 0; face < kPointShadowFaceCount; ++face)
+        {
+            point.lightView[face] = MarkedMatrix(2.0f);
+            point.lightVP[face] = MarkedMatrix(11.0f + static_cast<float>(face));
+        }
+        point.position = Mathematics::WorldPosition{0.0, 3.0, -4.0};
+        point.farPlane = 15.0f;
+        point.shadowSlot = 0;
+        point.tileResolution = kPointAtlasTileResolution;
+        declareContext.PointShadows = {point};
+        declareContext.PointShadowBudget = 1;
+
+        const auto firstProbe = frame.AllocUpload<uint32_t>();
+        ASSERT_TRUE(feature.DeclareAreaPass(frame, f.Rs, declareContext).IsValid());
+        ASSERT_TRUE(feature.DeclareSpotPass(frame, f.Rs, declareContext).IsValid());
+        feature.DeclarePointPasses(frame, f.Rs, declareContext);
+        const auto lastProbe = frame.AllocUpload<uint32_t>();
+        ASSERT_TRUE(firstProbe.Valid() && lastProbe.Valid());
+        ASSERT_EQ(firstProbe.Buffer, lastProbe.Buffer) << "precondition: both probes are in one ring block";
+
+        uint32_t areaCameras = 0;
+        uint32_t spotCameras = 0;
+        uint32_t pointCameras = 0;
+        for (const CameraData& camera : RingCamerasBetween(firstProbe, lastProbe))
+        {
+            if (SameMatrix(camera.viewProj, area.lightVP))
+            {
+                ++areaCameras;
+                EXPECT_EQ(camera.ShadowPass.w, -area.farPlane) << "the area camera marks its distance depth";
+            }
+            else if (SameMatrix(camera.viewProj, spot.lightVP))
+            {
+                ++spotCameras;
+                EXPECT_EQ(camera.ShadowPass.w, 0.0f) << "the spot camera takes the projection";
+            }
+            else
+            {
+                for (uint32_t face = 0; face < kPointShadowFaceCount; ++face)
+                {
+                    if (!SameMatrix(camera.viewProj, point.lightVP[face]))
+                        continue;
+                    ++pointCameras;
+                    EXPECT_EQ(camera.ShadowPass.w, 0.0f) << "point face " << face << " takes the projection";
+                }
+            }
+        }
+        EXPECT_EQ(areaCameras, 1u);
+        EXPECT_EQ(spotCameras, 1u);
+        EXPECT_EQ(pointCameras, kPointShadowFaceCount);
+
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+namespace
+{
+// The physicals one frame gives a view: its shadow array and, when the view keeps one, its static layer.
+struct ShadowPhysicals
+{
+    TextureHandle Array;
+    TextureHandle StaticLayer;
+};
+
+// Declares the two cascades of `view` and copies the last cascade's layer out, as a static layer capture does.
+ShadowPhysicals DeclareCascadesAndCopyTheLastLayer(RsFixture& f, ShadowMapRenderFeature& feature,
+                                                   RenderGraph::RGFrame& frame, ViewId view,
+                                                   const CascadedShadowConfig& cfg, const char* targetName)
+{
+    FeatureDeclareContext ctx =
+        f.Rs.MakeFeatureDeclareContext(frame, view, cfg.NumCascades, cfg.Resolution, nullptr, {});
+    ctx.ViewNeedsCascades = true;
+    for (uint32_t c = 0; c < cfg.NumCascades; ++c)
+        EXPECT_TRUE(feature.DeclareCascadePass(frame, f.Rs, ctx, c, c == 0 ? "Cascade0" : "Cascade1").IsValid());
+    const RenderGraph::RGTexture array = f.Rs.GetShadowMapArrayRG(frame, view);
+    TextureDesc targetDesc = DepthTargetDesc();
+    targetDesc.width = cfg.Resolution;
+    targetDesc.height = cfg.Resolution;
+    targetDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::TransferDst);
+    const RenderGraph::RGTexture target = frame.CreateTexture(targetName, targetDesc);
+    const uint32_t lastLayer = cfg.NumCascades - 1;
+    frame.AddPass(
+        "KeptLayerTest.Copy", 0,
+        [&](RenderGraph::RGPassBuilder& p)
+        {
+            p.Read(array, RenderGraph::RGTextureRead::CopySrc,
+                   RenderGraph::RGRange{.BaseLayer = lastLayer, .LayerCount = 1});
+            p.Write(target, RenderGraph::RGTextureWrite::CopyDst);
+            p.PreventCulling();
+        },
+        [array, target, lastLayer](RenderGraph::RGContext& c)
+        { c.Cmd->CopyTextureLayer(c.GetTexture(array), lastLayer, c.GetTexture(target), 0); });
+    const RenderGraph::RGTexture staticLayer =
+        ShadowMapRenderFeatureTestAccess::StaticCasterLayer(feature, frame, view).Texture;
+    return {frame.PhysicalTexture(array),
+            staticLayer.IsValid() ? frame.PhysicalTexture(staticLayer) : TextureHandle{}};
+}
+} // namespace
+
+// A view that keeps a static layer gets it from its kept cascade's declare, and the array states the transfer usage
+// the layer copies need, so a copy frame does not widen (reallocate) it. A second game view in one frame gets its
+// own layer, the same physical on each frame. A probe view gets neither.
+TEST(RenderServicesRGPassTests, AViewThatKeepsAStaticLayerGetsItAndATransferArray)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 128;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+        const CameraId probeCam = f.Rs.Views().AllocateCamera("KeptLayerProbeCam");
+        const ViewId probe = f.Rs.Views().AllocateView("KeptLayerProbe", probeCam, ViewPurpose::UtilityCapture);
+        const CameraId splitCam = f.Rs.Views().AllocateCamera("KeptLayerSplitCam");
+        const ViewId split = f.Rs.Views().AllocateView("KeptLayerSplit", splitCam);
+
+        ShadowPhysicals kept[2]{};
+        ShadowPhysicals splits[2]{};
+        ShadowPhysicals probes[2]{};
+        for (uint64_t n = 0; n < 2; ++n)
+        {
+            frame.BeginFrame(n);
+            f.Rs.BeginWorldDrawFrame();
+            f.Rs.BuildWorldBatchKeys();
+            CascadeFrameData fd{};
+            fd.NumCascades = cfg.NumCascades;
+            feature.CacheFrameData(f.View, fd);
+            feature.CacheFrameData(split, fd);
+            feature.CacheFrameData(probe, fd);
+            kept[n] = DeclareCascadesAndCopyTheLastLayer(f, feature, frame, f.View, cfg, "KeptLayerTest.Kept");
+            splits[n] = DeclareCascadesAndCopyTheLastLayer(f, feature, frame, split, cfg, "KeptLayerTest.Split");
+            probes[n] = DeclareCascadesAndCopyTheLastLayer(f, feature, frame, probe, cfg, "KeptLayerTest.Probe");
+            if (n == 0)
+            {
+                const ShadowMapRenderFeature::StaticCasterLayerRG layer =
+                    ShadowMapRenderFeatureTestAccess::StaticCasterLayer(feature, frame, f.View);
+                ASSERT_TRUE(layer.Texture.IsValid());
+                EXPECT_TRUE(layer.Fresh);
+                const RenderGraph::RGResourceDesc& desc = frame.Graph().ResourceDesc(layer.Texture.Id);
+                EXPECT_EQ(desc.Width, cfg.Resolution);
+                EXPECT_EQ(desc.Height, cfg.Resolution);
+                EXPECT_EQ(desc.ArrayLayers, cfg.NumCascades) << "one static layer per cascade";
+                EXPECT_EQ(desc.Format, static_cast<uint32_t>(TextureFormat::D32_FLOAT));
+            }
+            frame.Execute();
+            f.Device->WaitForIdle();
+        }
+        EXPECT_TRUE(kept[0].StaticLayer.IsValid());
+        EXPECT_EQ(kept[1].StaticLayer, kept[0].StaticLayer);
+        EXPECT_EQ(kept[1].Array, kept[0].Array) << "the kept view's array states its transfer usage";
+        EXPECT_TRUE(splits[0].StaticLayer.IsValid());
+        EXPECT_NE(splits[0].StaticLayer, kept[0].StaticLayer) << "each kept view imports its own static layer";
+        EXPECT_EQ(splits[1].StaticLayer, splits[0].StaticLayer);
+        EXPECT_FALSE(probes[0].StaticLayer.IsValid());
+        EXPECT_FALSE(probes[1].StaticLayer.IsValid());
+        EXPECT_NE(probes[1].Array, probes[0].Array) << "the probe's array gains transfer usage only from a copy";
+    }
+    f.Down();
+}
+
+namespace
+{
+// The scheduled passes whose name starts with `prefix`, in schedule order. A depth pass names its load op.
+std::vector<std::string> ScheduledPassesNamed(RenderGraph::RGFrame& frame, const std::string& prefix)
+{
+    std::vector<std::string> names;
+    for (const RenderGraph::RGPassId pass : frame.Graph().ScheduledOrder())
+    {
+        std::string name = frame.Graph().PassName(pass);
+        if (name.rfind(prefix, 0) != 0)
+            continue;
+        for (const RenderGraph::RGAttachmentRec& rec : frame.Attachments())
+            if (rec.Pass == pass && rec.IsDepth)
+                name += rec.Ops.Load == RenderGraph::RGLoadOp::Clear ? " clear" : " load";
+        names.push_back(std::move(name));
+    }
+    return names;
+}
+
+// Cascade 1's and cascade 0's scheduled passes in each mode of a kept cascade.
+const std::vector<std::string> kKeptFull{"Cascade1 clear"};
+const std::vector<std::string> kKeptCapture{"Cascade1 clear", "Cascade1.StaticCapture", "Cascade1.Dynamic load"};
+const std::vector<std::string> kKeptRestore{"Cascade1.StaticRestore", "Cascade1.Dynamic load"};
+const std::vector<std::string> kNearFull{"Cascade0 clear"};
+const std::vector<std::string> kNearCapture{"Cascade0 clear", "Cascade0.StaticCapture", "Cascade0.Dynamic load"};
+const std::vector<std::string> kNearRestore{"Cascade0.StaticRestore", "Cascade0.Dynamic load"};
+
+// One frame of the fixture view's two cascades under `change`. `keepBeforeDeclare` sets the keep switch after the
+// frame began, before the cascades declare. Returns cascade 1's scheduled passes; `otherCascade` gets cascade 0's.
+std::vector<std::string> RunKeptCascadeFrame(RsFixture& f, ShadowMapRenderFeature& feature, RenderGraph::RGFrame& frame,
+                                             const CascadedShadowConfig& cfg, uint64_t n,
+                                             ShadowCasterChangeScope change, std::vector<std::string>& otherCascade,
+                                             std::optional<bool> keepBeforeDeclare = std::nullopt)
+{
+    frame.BeginFrame(n);
+    f.Rs.NotifyShadowCasterContentChanged(f.Rs.Views().FindViewDesc(f.View)->worldId, {}, change);
+    f.Rs.BeginWorldDrawFrame();
+    f.Rs.BuildWorldBatchKeys();
+    CascadeFrameData fd{};
+    fd.NumCascades = cfg.NumCascades;
+    feature.CacheFrameData(f.View, fd);
+    if (keepBeforeDeclare)
+        ShadowMapRenderFeatureTestAccess::SetKeepStaticCasterLayers(feature, *keepBeforeDeclare);
+    FeatureDeclareContext ctx =
+        f.Rs.MakeFeatureDeclareContext(frame, f.View, cfg.NumCascades, cfg.Resolution, nullptr, {});
+    ctx.ViewNeedsCascades = true;
+    EXPECT_TRUE(feature.DeclareCascadePass(frame, f.Rs, ctx, 0, "Cascade0").IsValid());
+    EXPECT_TRUE(feature.DeclareCascadePass(frame, f.Rs, ctx, 1, "Cascade1").IsValid());
+    frame.Execute();
+    f.Device->WaitForIdle();
+    otherCascade = ScheduledPassesNamed(frame, "Cascade0");
+    return ScheduledPassesNamed(frame, "Cascade1");
+}
+
+// The bytes of the pool's texture `name`, or 0 when the pool holds no such texture.
+uint64_t PoolTextureBytes(const RenderGraph::RGResourcePool& pool, const std::string& name)
+{
+    uint64_t bytes = 0;
+    pool.ForEachEntry(
+        [&](const RenderGraph::RGResourcePool::EntryInfo& entry)
+        {
+            if (entry.IsTexture && name == entry.Name)
+                bytes = entry.Bytes;
+        });
+    return bytes;
+}
+} // namespace
+
+// Every cascade draws in full until its static key holds, then captures (static casters, the copy out, the dynamic
+// casters) on a frame of its own, then restores (the copy in, the dynamic casters). A static caster change returns
+// every cascade to full.
+TEST(RenderServicesRGPassTests, EveryCascadeCapturesOnAFrameOfItsOwnThenRestoresItsStaticLayer)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 128;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+
+        // Only dynamic casters move: the static keys hold from frame 1, and a delay of 1 lets both capture from frame
+        // 2. One capture per view per frame: cascade 0 declares first and captures on frame 2, cascade 1 on frame 3.
+        using Names = std::vector<std::string>;
+        const std::pair<Names, Names> expected[] = {{kNearFull, kKeptFull},
+                                                    {kNearFull, kKeptFull},
+                                                    {kNearCapture, kKeptFull},
+                                                    {kNearRestore, kKeptCapture},
+                                                    {kNearRestore, kKeptRestore}};
+        Names otherCascade;
+        for (uint64_t n = 0; n < std::size(expected); ++n)
+        {
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, ShadowCasterChangeScope::DynamicUnbounded,
+                                          otherCascade),
+                      expected[n].second)
+                << "frame " << n;
+            EXPECT_EQ(otherCascade, expected[n].first) << "frame " << n;
+        }
+        EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, std::size(expected), ShadowCasterChangeScope::Unbounded,
+                                      otherCascade),
+                  kKeptFull)
+            << "a static caster change drops every static layer";
+        EXPECT_EQ(otherCascade, kNearFull);
+    }
+    f.Down();
+}
+
+// The keep switch can change inside a frame, after the frame began and before the cascades declare. A frame with
+// the switch off draws in full. After the switch is on again, no layer kept before the change is restored: the
+// cascade draws in full on that frame, captures on the next one, then restores.
+TEST(RenderServicesRGPassTests, AKeepSwitchChangeInsideAFrameRestoresNoEarlierLayer)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 128;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+
+        struct KeptFrame
+        {
+            std::optional<bool> KeepBeforeDeclare;
+            const std::vector<std::string>& Expected;
+        };
+        // Cascade 0 declares first and takes each frame on which both may capture (frames 2 and 7).
+        const KeptFrame frames[] = {{std::nullopt, kKeptFull},    {std::nullopt, kKeptFull},
+                                    {std::nullopt, kKeptFull},    {std::nullopt, kKeptCapture},
+                                    {false, kKeptFull},           {false, kKeptFull},
+                                    {true, kKeptFull},            {std::nullopt, kKeptFull},
+                                    {std::nullopt, kKeptCapture}, {std::nullopt, kKeptRestore}};
+        std::vector<std::string> otherCascade;
+        for (uint64_t n = 0; n < std::size(frames); ++n)
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, ShadowCasterChangeScope::DynamicUnbounded,
+                                          otherCascade, frames[n].KeepBeforeDeclare),
+                      frames[n].Expected)
+                << "frame " << n;
+    }
+    f.Down();
+}
+
+// After a long pause the pool frees the view's array and static layer. The resumed cascade draws in full until its
+// key holds on the new layer, then captures: the capture delay starts over at 1, without the freed layer's backoff.
+TEST(RenderServicesRGPassTests, AKeptLayerThePoolFreesStartsTheCaptureDelayOver)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 128;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+
+        // Cascade 0 captures on frame 2. Frame 3's static change drops its layer before any restore: its delay
+        // doubles to 2, so it captures again on frame 5. Cascade 1 had no layer to drop and captures on frame 4.
+        using Names = std::vector<std::string>;
+        constexpr ShadowCasterChangeScope kDynamic = ShadowCasterChangeScope::DynamicUnbounded;
+        struct KeptFrame
+        {
+            ShadowCasterChangeScope Change;
+            const Names& Near;
+            const Names& Kept;
+        };
+        const KeptFrame before[] = {{kDynamic, kNearFull, kKeptFull},
+                                    {kDynamic, kNearFull, kKeptFull},
+                                    {kDynamic, kNearCapture, kKeptFull},
+                                    {ShadowCasterChangeScope::Unbounded, kNearFull, kKeptFull},
+                                    {kDynamic, kNearFull, kKeptCapture},
+                                    {kDynamic, kNearCapture, kKeptRestore}};
+        Names otherCascade;
+        uint64_t n = 0;
+        for (; n < std::size(before); ++n)
+        {
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, before[n].Change, otherCascade), before[n].Kept)
+                << "frame " << n;
+            EXPECT_EQ(otherCascade, before[n].Near) << "frame " << n;
+        }
+        const TextureHandle firstArray = feature.GetShadowMapTexture(f.View, frame);
+
+        // A frame without shadows past the idle limit frees the array and the layer.
+        n += RenderGraph::RGFrame::kPersistentMaxIdleFrames;
+        frame.BeginFrame(n);
+        RenderGraph::RGTexture color = frame.ImportPersistentTexture("KeptAgeOut.Color", ColorTargetDesc());
+        frame.AddPass("Anchor", 0,
+                      [&](RenderGraph::RGPassBuilder& p)
+                      { p.AttachColor(0, color, {.Load = RenderGraph::RGLoadOp::Clear}); },
+                      [](RenderGraph::RGContext&) {});
+        frame.MarkOutput(color);
+        frame.Execute();
+        f.Device->WaitForIdle();
+
+        // Without the freed layer's backoff, cascade 0 captures on the first frame its key held for one frame.
+        const KeptFrame resumed[] = {{kDynamic, kNearFull, kKeptFull},
+                                     {kDynamic, kNearFull, kKeptFull},
+                                     {kDynamic, kNearCapture, kKeptFull},
+                                     {kDynamic, kNearRestore, kKeptCapture}};
+        for (size_t i = 0; i < std::size(resumed); ++i)
+        {
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, ++n, kDynamic, otherCascade), resumed[i].Kept)
+                << "resumed frame " << i;
+            EXPECT_EQ(otherCascade, resumed[i].Near) << "resumed frame " << i;
+            if (i == 0)
+            {
+                ASSERT_NE(feature.GetShadowMapTexture(f.View, frame), firstArray)
+                    << "precondition: the import after the pause makes a new array";
+            }
+        }
+    }
+    f.Down();
+}
+
+// A released view's static caster layers, one layer per cascade, stay in the pool until its idle limit. No frame
+// imports them again (view ids are not reused), so the pool frees the whole array.
+TEST(RenderServicesRGPassTests, AReleasedViewsStaticLayersAreFreedByThePool)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 128;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+
+        const std::string layersName = "ShadowStaticLayers.View" + std::to_string(static_cast<uint32_t>(f.View));
+
+        // Cascade 0 captures on frame 2, so the view's layers are in the pool.
+        std::vector<std::string> otherCascade;
+        uint64_t n = 0;
+        for (; n < 3; ++n)
+            RunKeptCascadeFrame(f, feature, frame, cfg, n, ShadowCasterChangeScope::DynamicUnbounded, otherCascade);
+        ASSERT_EQ(PoolTextureBytes(pools.Persistent, layersName),
+                  uint64_t{cfg.NumCascades} * cfg.Resolution * cfg.Resolution * 4u)
+            << "precondition: the kept view holds one D32 layer per cascade";
+
+        ASSERT_TRUE(f.Rs.Views().ReleaseView(f.View));
+        // A frame of other work past the idle limit.
+        n += RenderGraph::RGFrame::kPersistentMaxIdleFrames;
+        frame.BeginFrame(n);
+        RenderGraph::RGTexture color = frame.ImportPersistentTexture("ReleasedLayers.Color", ColorTargetDesc());
+        frame.AddPass("Anchor", 0,
+                      [&](RenderGraph::RGPassBuilder& p)
+                      { p.AttachColor(0, color, {.Load = RenderGraph::RGLoadOp::Clear}); },
+                      [](RenderGraph::RGContext&) {});
+        frame.MarkOutput(color);
+        frame.Execute();
+        f.Device->WaitForIdle();
+        EXPECT_EQ(PoolTextureBytes(pools.Persistent, layersName), 0u) << "the pool freed the released view's layers";
+    }
+    f.Down();
+}
+
+// The kinds that never keep a static layer: a probe or on-demand view, a resolution above 4096, the keep switch
+// off, and a device without the layer copy (supportsTextureLayerCopy) or the GPU-driven path (the compatibility
+// profile, WebGPU).
+TEST(RenderServicesRGPassTests, OnlyAGpuDrivenDeviceWithTheLayerCopyKeepsAStaticLayerUpTo4096)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    CascadedShadowConfig cfg{};
+    cfg.NumCascades = 4;
+    cfg.Resolution = ShadowMapRenderFeature::kMaxStaticCasterLayerResolution;
+    {
+        ShadowMapRenderFeature feature;
+        ASSERT_TRUE(feature.Initialize(device.get(), cfg));
+        EXPECT_TRUE(device->GetCapabilities().supportsTextureLayerCopy) << "Vulkan and Metal copy one layer";
+        const ViewDesc game{};
+        ViewDesc probe{};
+        probe.purpose = ViewPurpose::UtilityCapture;
+        ViewDesc onDemand{};
+        onDemand.participation = ViewParticipation::OnDemand;
+        EXPECT_TRUE(feature.ViewKeepsStaticCasterLayer(game)) << "the keep switch is on by default";
+        ShadowMapRenderFeatureTestAccess::SetKeepStaticCasterLayers(feature, false);
+        EXPECT_FALSE(feature.ViewKeepsStaticCasterLayer(game)) << "the keep switch is off";
+        ShadowMapRenderFeatureTestAccess::SetKeepStaticCasterLayers(feature, true);
+        EXPECT_TRUE(feature.ViewKeepsStaticCasterLayer(game));
+        EXPECT_FALSE(feature.ViewKeepsStaticCasterLayer(probe));
+        EXPECT_FALSE(feature.ViewKeepsStaticCasterLayer(onDemand));
+        feature.SetResolution(2 * ShadowMapRenderFeature::kMaxStaticCasterLayerResolution);
+        EXPECT_FALSE(feature.ViewKeepsStaticCasterLayer(game));
+    }
+
+    const auto keepsOn = [&cfg](Rendering::IDevice& other)
+    {
+        ShadowMapRenderFeature otherFeature;
+        return otherFeature.Initialize(&other, cfg) && otherFeature.ViewKeepsStaticCasterLayer(ViewDesc{});
+    };
+#ifdef _WIN32
+    _putenv_s("GE_FORCE_COMPAT", "1");
+    auto compat = CreateVulkanDeviceFast();
+    _putenv_s("GE_FORCE_COMPAT", "");
+#else
+    setenv("GE_FORCE_COMPAT", "1", 1);
+    auto compat = CreateVulkanDeviceFast();
+    unsetenv("GE_FORCE_COMPAT");
+#endif
+    ASSERT_TRUE(compat);
+    EXPECT_FALSE(keepsOn(*compat)) << "the compatibility profile";
+    compat->Shutdown();
+
+    DeviceDesc webGpuDesc{};
+    webGpuDesc.preferredAPI = GraphicsAPI::WebGPU;
+    webGpuDesc.enableSwapchain = false;
+    auto webGpu = DeviceFactory::CreateDevice(webGpuDesc);
+    if (webGpu && webGpu->Initialize(webGpuDesc) && webGpu->GetAPI() == GraphicsAPI::WebGPU)
+    {
+        EXPECT_FALSE(keepsOn(*webGpu)) << "WebGPU";
+        webGpu->Shutdown();
+    }
+    device->Shutdown();
+}
+
 // A pooled-physical change on a later frame (a first adopt has nothing to drop).
 // The node caches the frame's cascade fit before the arm imports and adopts, and
 // the adopt keeps that fit, so every cascade renders into the new physical then.
@@ -925,7 +1676,7 @@ TEST(RenderServicesRGPassTests, CascadesRenderOnTheFrameAfterThePoolFreesAnIdleA
             uint32_t CascadesOnArray = 0;
             float PublishedCascades = 0.0f;
         };
-        const float lightDir[3] = {0.0f, -1.0f, 0.0f};
+        const Mathematics::Vector3 lightDirection(0.0f, -1.0f, 0.0f);
         // A frame with shadows runs ShadowMapNode's order: fit cached, Declare, ShadowData.
         auto runFrame = [&](uint64_t n, bool shadows)
         {
@@ -939,7 +1690,7 @@ TEST(RenderServicesRGPassTests, CascadesRenderOnTheFrameAfterThePoolFreesAnIdleA
                 fd.NumCascades = cfg.NumCascades;
                 feature.CacheFrameData(f.View, fd);
                 const FeatureDeclareContext ctx = f.Rs.MakeFeatureDeclareContext(
-                    frame, f.View, cfg.NumCascades, cfg.Resolution, lightDir, {});
+                    frame, f.View, cfg.NumCascades, cfg.Resolution, lightDirection.v, {});
                 feature.Declare(frame, f.Rs, ctx);
                 ShadowDataGPU data{};
                 feature.BuildShadowDataGPU(fd, f.View, f.Rs, frame, static_cast<uint32_t>(n), data);
@@ -1805,6 +2556,276 @@ TEST(RenderServicesRGPassTests, WorldScatterRegistersSlicesOnlyForParticipatingV
     f.Down();
 }
 
+// An armed OnDemand view whose owner detached its camera (the bookmark preview after its freeze,
+// on the last frame of its arm) has no frustum. The culling loop skips it, so the world scatter
+// gives it no slice and builds no point shadow assignment for it, also with a shadow caster submitted.
+TEST(RenderServicesRGPassTests, WorldScatterRegistersNoSliceForAViewWithoutACamera)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto* builder = f.Rs.GetDrawStreamBuilder();
+        ASSERT_NE(builder, nullptr);
+        if (!builder->GetOrCreateScatterPipeline().IsValid())
+            GTEST_SKIP() << "draw_command_scatter.shaderpkg unavailable";
+
+        Rendering::GPUInstance instance{};
+        f.Rs.GetGPUScene()->AddInstance(instance);
+
+        const CameraId camId = f.Rs.Views().AllocateCamera("DetachedTestCam");
+        const ViewId detached = f.Rs.Views().AllocateView("DetachedTestView", camId,
+                                                          ViewPurpose::EditorPreview,
+                                                          ViewParticipation::OnDemand);
+        f.Rs.Views().SetViewRenderLayerMask(detached, GameEngine::Rendering::RenderLayerMask::Default());
+        f.Rs.Views().RequestViewFrame(detached);
+        f.Rs.Views().SetViewCamera(detached, 0);
+
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        f.Rs.BeginWorldDrawFrame();
+        ASSERT_NE(f.Rs.Views().FindViewDesc(detached)->ActiveRenderLayerMask().Bits, 0u)
+            << "the view is still armed on this frame";
+
+        WorldSubmissionRecord caster{};
+        caster.viewId = detached;
+        caster.flags = kSubmissionFlagCastShadows;
+        f.Rs.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&caster, 1u));
+        f.Rs.BuildWorldBatchKeys();
+        f.Rs.ScheduleGpuSkinningAndRetarget(frame);
+        f.Rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+        f.Rs.ScheduleWorldBucketerDispatches(frame);
+
+        using Phase = GPUDrawStreamBuilder::SlicePhase;
+        EXPECT_TRUE(builder->HasPublishedRangesForPhase(
+            static_cast<uint32_t>(f.View), GPUDrawStreamBuilder::kCascadeIndexNone, Phase::A))
+            << "the view with a camera gets its slice";
+        EXPECT_FALSE(builder->HasPublishedRangesForPhase(
+            static_cast<uint32_t>(detached), GPUDrawStreamBuilder::kCascadeIndexNone, Phase::A))
+            << "a view without a camera gets no slice";
+
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+namespace
+{
+// One drawable mesh row and one instance of it in `worldId`.
+uint32_t AddWorldInstance(GPUScene& scene, uint32_t meshIndex, uint64_t worldId)
+{
+    Rendering::GPUInstance instance{};
+    instance.meshIndex      = meshIndex;
+    instance.boundingRadius = 1.0f;
+    instance.flags          = Rendering::PackWorldKey16(worldId) << 16u;
+    return scene.AddInstance(instance);
+}
+
+uint32_t AddTriangleMesh(GPUScene& scene)
+{
+    Rendering::GPUMesh mesh{};
+    mesh.indexCount       = 3u;
+    mesh.vertexCount      = 3u;
+    mesh.lodCount         = 1u;
+    mesh.boundingRadius   = 1.0f;
+    mesh.lodIndexCount[0] = 3u;
+    return scene.AddMesh(mesh);
+}
+
+// A view whose owner scatters it itself, the way a thumbnail or a reflection capture does.
+ViewId AllocateOwnScatterView(RsFixture& f, uint64_t worldId)
+{
+    const ViewId view =
+        f.Rs.Views().AllocateView("OwnScatterTestView", f.Rs.Views().FindViewDesc(f.View)->cameraId);
+    f.Rs.Views().SetViewWorldId(view, worldId);
+    f.Rs.Views().SetViewCullingStrategy(view, std::make_shared<Rendering::NoneCullingStrategy>());
+    f.Rs.Views().SetViewSchedulesOwnScatter(view);
+    return view;
+}
+} // namespace
+
+// The owner's own call is the only color slice a view that scatters itself draws from, so the world
+// scatter gives it no color slice and no rendered history, but keeps its cascade slice for its shadow
+// casters. A view without the property keeps its color slice and its history.
+TEST(RenderServicesRGPassTests, AViewThatSchedulesItsOwnScatterGetsNoWorldScatterSlice)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto* builder = f.Rs.GetDrawStreamBuilder();
+        ASSERT_NE(builder, nullptr);
+        if (!builder->GetOrCreateScatterPipeline().IsValid())
+            GTEST_SKIP() << "draw_command_scatter.shaderpkg unavailable";
+
+        Rendering::GPUInstance instance{};
+        f.Rs.GetGPUScene()->AddInstance(instance);
+        const ViewId own = AllocateOwnScatterView(f, 0u);
+
+        // A perspective camera, a shadow-casting sun and a synthetic caster give the view a cascade fit.
+        const Mathematics::Vector3 eye{0.0f, 10.0f, -40.0f};
+        CameraData camera{};
+        camera.view = Mathematics::MakeLookAtLH(eye, Mathematics::Vector3{0.0f, 0.0f, 0.0f},
+                                                Mathematics::Vector3{0.0f, 1.0f, 0.0f});
+        camera.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(0.9f, 16.0f / 9.0f, 0.5f, 400.0f);
+        camera.viewProj = camera.proj * camera.view;
+        camera.cameraPos.x = eye.x;
+        camera.cameraPos.y = eye.y;
+        camera.cameraPos.z = eye.z;
+        camera = ::GameEngine::Tests::TestCameraWithEye(camera);
+        const CameraId shadowCamera = f.Rs.Views().AllocateCamera("OwnScatterShadowCam");
+        f.Rs.Views().SetCameraData(shadowCamera, camera, {0.5f, 400.0f});
+        f.Rs.Views().SetViewCamera(own, shadowCamera);
+
+        auto& shadows = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 256;
+        ASSERT_TRUE(shadows.Initialize(f.Device.get(), cfg));
+        auto caster = f.Rs.RegisterDepthEmit(
+            [own](DepthEmitContext& ctx, DepthPassType passType)
+            {
+                if (ctx.ViewId == own && passType == DepthPassType::ShadowCascade)
+                    ctx.Services->EmitDepthCommand(ctx.ViewId, passType, DrawCommand{});
+            });
+
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        f.Rs.BeginWorldDrawFrame();
+        ExtractedLight sun{};
+        sun.type = GameEngine::Components::LightType::Directional;
+        sun.castsShadows = 1;
+        sun.castsLight = 1;
+        sun.directionWS[0] = 0.48f;
+        sun.directionWS[1] = -0.6f;
+        sun.directionWS[2] = 0.64f;
+        f.Rs.SubmitLight(0u, sun);
+        f.Rs.BuildWorldBatchKeys();
+        // The fit the ShadowMap node authors; the caster cull of this frame refits from it.
+        ASSERT_GT(shadows.FitViewCascades(f.Rs, own, 0u, camera, sun,
+                                          ShadowMapRenderFeature::DirectionalShadowSettings{})
+                      .NumCascades,
+                  0u);
+        f.Rs.ScheduleGpuSkinningAndRetarget(frame);
+        f.Rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+        f.Rs.ScheduleWorldBucketerDispatches(frame);
+
+        using Phase = GPUDrawStreamBuilder::SlicePhase;
+        EXPECT_FALSE(builder->HasPublishedRangesForPhase(
+            static_cast<uint32_t>(own), GPUDrawStreamBuilder::kCascadeIndexNone, Phase::A))
+            << "the world scatter must leave the color slice to the view's owner";
+        EXPECT_TRUE(builder->HasPublishedRangesForPhase(static_cast<uint32_t>(own), 0u, Phase::A))
+            << "the world scatter keeps the shadow slice of a view that scatters its own color";
+        EXPECT_FALSE(builder->GetRenderedHistoryForRead(static_cast<uint32_t>(own)).IsValid())
+            << "no slice of the world scatter asks for the history of a view that scatters itself";
+        EXPECT_TRUE(builder->HasPublishedRangesForPhase(
+            static_cast<uint32_t>(f.View), GPUDrawStreamBuilder::kCascadeIndexNone, Phase::A))
+            << "a view without the property keeps its slice";
+        EXPECT_TRUE(builder->GetRenderedHistoryForRead(static_cast<uint32_t>(f.View)).IsValid())
+            << "a view without the property keeps its history";
+
+        frame.Execute();
+        f.Device->WaitForIdle();
+        caster.Reset();
+    }
+    f.Down();
+}
+
+// An owner changes a row of its own world after the world scatter took its table, and the frame
+// flushes the change. No slice of the world scatter reads that row: it has no slice for the view.
+TEST(RenderServicesRGPassTests, AnOwnersWorldChangeAfterTheWorldScatterMissesNoRow)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto* builder = f.Rs.GetDrawStreamBuilder();
+        ASSERT_NE(builder, nullptr);
+        if (!builder->GetOrCreateScatterPipeline().IsValid())
+            GTEST_SKIP() << "draw_command_scatter.shaderpkg unavailable";
+
+        constexpr uint64_t kMainWorld  = 3u;
+        constexpr uint64_t kOwnerWorld = 9u;
+        GPUScene& scene = *f.Rs.GetGPUScene();
+        const uint32_t mesh = AddTriangleMesh(scene);
+        AddWorldInstance(scene, mesh, kMainWorld);
+        const uint32_t ownerRow = AddWorldInstance(scene, mesh, kOwnerWorld);
+        f.Rs.Views().SetViewWorldId(f.View, kMainWorld);
+        AllocateOwnScatterView(f, kOwnerWorld);
+
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        f.Rs.BeginWorldDrawFrame();
+        f.Rs.BuildWorldBatchKeys();
+        f.Rs.ScheduleGpuSkinningAndRetarget(frame);
+        f.Rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+        f.Rs.ScheduleWorldBucketerDispatches(frame);
+
+        // The owner swaps its model's material: a (material, mesh) key no table of the world
+        // scatter has. The instance buffer holds one content per frame, the last flush's.
+        Rendering::GPUInstance changed = scene.GetInstances()[ownerRow];
+        changed.materialIndex = 5u;
+        scene.UpdateInstance(ownerRow, changed);
+        scene.FlushGPUBuffers();
+
+        frame.Execute();
+        f.Rs.Spine().OnFrameSubmittedRG(frame, frame.SubmissionToken());
+        f.Device->WaitForIdle();
+        builder->BeginArenaFrame(); // reduces the frame that just completed
+        ASSERT_FALSE(builder->GetShadowArcStats().empty()) << "no reading: the check below proves nothing";
+        EXPECT_EQ(builder->ReadScatterStats().tableMisses, 0u)
+            << "a slice of the world scatter read the owner's changed row against its older table";
+    }
+    f.Down();
+}
+
+// The spine hands each submission to GPU culling too: the occlusion statistics slot that phase B
+// opened takes the frame's token, so the reading arrives once the frame completes.
+TEST(RenderServicesRGPassTests, TheSpineStampsTheOcclusionStatsSlotOfItsFrame)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        GPUCullingPipeline* culling = f.Rs.GetGPUCullingPipeline();
+        ASSERT_NE(culling, nullptr);
+        constexpr uint64_t kWorld = 3u;
+        GPUScene& scene = *f.Rs.GetGPUScene();
+        AddWorldInstance(scene, AddTriangleMesh(scene), kWorld);
+        f.Rs.Views().SetViewWorldId(f.View, kWorld);
+        f.Rs.Views().SetViewCullingStrategy(f.View, std::make_shared<HzbCullingStrategy>());
+        TextureDesc hzbDesc = ColorTargetDesc();
+        hzbDesc.width = hzbDesc.height = 1u;
+        hzbDesc.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
+        hzbDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
+        const TextureHandle hzbTex = f.Device->CreateTexture(hzbDesc);
+        ASSERT_TRUE(hzbTex.IsValid());
+        EXPECT_FALSE(culling->ReadOcclusionStats().valid) << "the first read starts the copies";
+
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        f.Rs.BeginWorldDrawFrame();
+        f.Rs.BuildWorldBatchKeys();
+        f.Rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+        const RenderGraph::RGTexture hzb = frame.ImportExternalTexture(
+            "Test.HZB", hzbTex, ResourceState::Common, TextureFormat::R32_FLOAT, 1u, 1u);
+        culling->ScheduleOcclusionCullPass(frame, &scene, f.View, hzb, /*hzbMipCount=*/1u);
+
+        frame.Execute();
+        f.Rs.Spine().OnFrameSubmittedRG(frame, frame.SubmissionToken());
+        f.Device->WaitForIdle();
+        EXPECT_TRUE(culling->ReadOcclusionStats().valid)
+            << "the frame completed, so its occlusion statistics slot must be readable";
+        f.Device->DestroyTexture(hzbTex);
+    }
+    f.Down();
+}
+
 // The deforming-motion producer reads per-instance validity from the view's
 // rendered level and phase history, so every camera view keeps it without a
 // switch: a TAA or reflections view with wind in it gets exact motion by
@@ -1879,6 +2900,28 @@ TEST(RenderServicesRGPassTests, AReleasedViewDropsItsRenderedHistory)
             frame.Execute();
             f.Device->WaitForIdle();
         }
+    }
+    f.Down();
+}
+
+// A released view frees its temporal history: a view that reuses the id finds no previous frame.
+TEST(RenderServicesRGPassTests, AReleasedViewDropsItsTemporalHistory)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        ViewTemporalHistory& history = f.Rs.TemporalHistory();
+        const ViewTemporalSample sample{};
+        bool previousValid = false;
+        // A frame's submitted count moves past the previous frame once that frame reached submission.
+        history.Advance(f.View, 1u, sample, 0u);
+        history.Advance(f.View, 2u, sample, 1u, &previousValid);
+        ASSERT_TRUE(previousValid) << "the live view pairs with its previous frame";
+
+        ASSERT_TRUE(f.Rs.Views().ReleaseView(f.View));
+        history.Advance(f.View, 3u, sample, 2u, &previousValid);
+        EXPECT_FALSE(previousValid) << "the release dropped the view's history";
     }
     f.Down();
 }
@@ -2609,5 +3652,304 @@ TEST(RenderServicesRGPassTests, GlossyResolveDeclaresTheLobeTargetsItBindsWithLo
 
         f.Device->DestroyBuffer(viewParams);
     }
+    f.Down();
+}
+
+namespace
+{
+
+// Declares a view's depth prepass, MSAA world pass with its color resolve, and depth recover pass, and returns the
+// names of the four passes in that order.
+std::vector<std::string> DeclareWorldPassNames(RsFixture& f, RenderGraph::RGFrame& frame, ViewId viewId)
+{
+    constexpr uint32_t kSamples = 4;
+    const std::string prefix = "KeptNames.View" + std::to_string(static_cast<uint32_t>(viewId));
+    TextureDesc colorDesc = ColorTargetDesc(kSamples);
+    colorDesc.usage |= static_cast<uint32_t>(TextureUsage::ShaderResource);
+    TextureDesc depthDesc = DepthTargetDesc();
+    depthDesc.sampleCount = kSamples;
+    const RenderGraph::RGTexture color = frame.ImportPersistentTexture((prefix + ".Color").c_str(), colorDesc);
+    const RenderGraph::RGTexture resolve =
+        frame.ImportPersistentTexture((prefix + ".Resolve").c_str(), ColorTargetDesc());
+    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture((prefix + ".Depth").c_str(), depthDesc);
+    const RenderGraph::RGPass prepass = f.Rs.AddWorldDepthPrepassForView(frame, viewId, depth, 0.0f);
+    RenderServices::WorldPassTargetsRG targets{};
+    targets.Color = color;
+    targets.Resolve = resolve;
+    targets.Depth = depth;
+    const RenderServices::WorldPassRG world = f.Rs.AddWorldPassForView(frame, viewId, targets);
+    const RenderGraph::RGPass recover = f.Rs.AddWorldDepthRecoverPassForView(frame, viewId, depth);
+    frame.MarkOutput(world.EffectiveColor);
+    RenderGraph::RGPass resolvePass{};
+    for (const RenderGraph::RGAttachmentRec& rec : frame.Attachments())
+        if (rec.Tex == resolve.Id)
+            resolvePass.Id = rec.Pass;
+    std::vector<std::string> names;
+    for (const RenderGraph::RGPass pass : {prepass, world.Pass, resolvePass, recover})
+        names.emplace_back(pass.IsValid() ? frame.Graph().PassName(pass.Id) : "(no pass)");
+    return names;
+}
+
+// Allocates "RGPassTestViewB" on the fixture view's camera, with the default layers and cleared targets.
+ViewId AllocateViewB(RsFixture& f)
+{
+    CameraId cameraId{};
+    for (const ViewDesc& v : f.Rs.Views().GetViews())
+        if (v.id == f.View)
+            cameraId = v.cameraId;
+    const ViewId viewB = f.Rs.Views().AllocateView("RGPassTestViewB", cameraId);
+    f.Rs.Views().SetViewRenderLayerMask(viewB, GameEngine::Rendering::RenderLayerMask::Default());
+    Rendering::ViewClearConfig clear{};
+    clear.clearColor = true;
+    clear.clearDepth = true;
+    f.Rs.Views().SetViewTargets(viewB, 0, 0, 0, clear);
+    return viewB;
+}
+
+} // namespace
+
+// Each view's depth prepass, world pass, color resolve and depth recover pass take that view's names, in the first
+// frame and in the next frame, where RenderServices reads the names it kept.
+TEST(RenderServicesRGPassTests, WorldAndDepthPassesTakeTheirViewsKeptNamesInEachFrame)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    const ViewId viewB = AllocateViewB(f);
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        for (uint64_t frameIndex = 0; frameIndex < 2; ++frameIndex)
+        {
+            frame.BeginFrame(frameIndex);
+            f.Rs.BeginWorldDrawFrame();
+            f.Rs.BuildWorldBatchKeys();
+            for (const auto& [viewId, viewName] :
+                 {std::pair{f.View, "RGPassTestView"}, std::pair{viewB, "RGPassTestViewB"}})
+            {
+                const std::string tag = std::string(viewName) + "#" + std::to_string(static_cast<uint32_t>(viewId)) + "]";
+                EXPECT_EQ(DeclareWorldPassNames(f, frame, viewId),
+                          (std::vector<std::string>{"DepthPrepass[" + tag, "RenderEntities[" + tag,
+                                                    "RenderEntities[" + tag + ".ColorResolve",
+                                                    "DepthPrepass[" + tag + "B"}))
+                    << "frame " << frameIndex;
+            }
+            frame.Execute();
+            f.Device->WaitForIdle();
+        }
+    }
+    f.Down();
+}
+
+// A view's sky backdrop mark, shadow sampler and frame graph values hold for the frame that set them and read as
+// unset in the next frame. A released view's entries are erased, and another view's stay.
+TEST(RenderServicesRGPassTests, AViewsPerFrameMarksHoldForTheirFrameAndAReleasedViewsAreErased)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    const ViewId viewB = AllocateViewB(f);
+    auto& views = f.Rs.Views();
+    FramePools pools(f.Device.get());
+    for (uint64_t frameIndex = 0; frameIndex < 2; ++frameIndex)
+    {
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(frameIndex);
+        f.Rs.BeginWorldDrawFrame();
+        EXPECT_FALSE(views.IsViewSkyBackdropScheduled(f.View)) << "frame " << frameIndex << ": an earlier mark holds";
+        EXPECT_EQ(views.GetViewShadowResources(f.View), nullptr) << "frame " << frameIndex;
+        EXPECT_FALSE(RenderServicesTestAccess::HasViewFrameRGFor(f.Rs, frame, f.View)) << "frame " << frameIndex;
+        for (const ViewId viewId : {f.View, viewB})
+        {
+            views.MarkViewSkyBackdropScheduled(viewId);
+            views.SetViewShadowSampler(viewId, Rendering::SamplerHandle{});
+            RenderServicesTestAccess::TouchViewFrameRG(f.Rs, frame, viewId);
+        }
+        EXPECT_TRUE(views.IsViewSkyBackdropScheduled(f.View)) << "frame " << frameIndex;
+        EXPECT_NE(views.GetViewShadowResources(f.View), nullptr) << "frame " << frameIndex;
+        EXPECT_TRUE(RenderServicesTestAccess::HasViewFrameRGFor(f.Rs, frame, f.View)) << "frame " << frameIndex;
+        if (frameIndex == 1)
+        {
+            ASSERT_TRUE(views.ReleaseView(f.View));
+            EXPECT_FALSE(views.IsViewSkyBackdropScheduled(f.View)) << "the release left the view's sky backdrop mark";
+            EXPECT_EQ(views.GetViewShadowResources(f.View), nullptr) << "the release left the view's shadow sampler";
+            EXPECT_FALSE(RenderServicesTestAccess::KeepsViewFrameRGOf(f.Rs, f.View))
+                << "the release left the view's frame graph values";
+            EXPECT_TRUE(views.IsViewSkyBackdropScheduled(viewB)) << "the release of one view erased another's mark";
+            EXPECT_NE(views.GetViewShadowResources(viewB), nullptr);
+            EXPECT_TRUE(RenderServicesTestAccess::KeepsViewFrameRGOf(f.Rs, viewB));
+        }
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+// A view's frame graph values hold only in the app frame that wrote them. A frame made later at a freed frame's
+// address and begun at the same index reads none of them, and a frame that is not begun again reads none of them in
+// the next app frame.
+TEST(RenderServicesRGPassTests, AViewsFrameGraphValuesHoldOnlyInTheAppFrameThatWroteThem)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    FramePools pools(f.Device.get());
+    std::optional<RenderGraph::RGFrame> slot;
+    const RenderGraph::RGFrame* firstFrame = nullptr;
+    for (int appFrame = 0; appFrame < 2; ++appFrame)
+    {
+        RenderGraph::RGFrame& frame = slot.emplace(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        if (appFrame == 0)
+            firstFrame = &frame;
+        ASSERT_EQ(&frame, firstFrame) << "precondition: both frames have one address";
+        frame.BeginFrame(0);
+        f.Rs.BeginWorldDrawFrame();
+        EXPECT_FALSE(RenderServicesTestAccess::HasViewFrameRGFor(f.Rs, frame, f.View))
+            << "app frame " << appFrame << ": the values of a freed frame at this address and index read as live";
+        RenderServicesTestAccess::TouchViewFrameRG(f.Rs, frame, f.View);
+        EXPECT_TRUE(RenderServicesTestAccess::HasViewFrameRGFor(f.Rs, frame, f.View)) << "app frame " << appFrame;
+        frame.Execute();
+        f.Device->WaitForIdle();
+        slot.reset();
+    }
+    RenderGraph::RGFrame& frame = slot.emplace(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(1);
+    f.Rs.BeginWorldDrawFrame();
+    RenderServicesTestAccess::TouchViewFrameRG(f.Rs, frame, f.View);
+    frame.Execute();
+    f.Device->WaitForIdle();
+    f.Rs.BeginWorldDrawFrame();
+    EXPECT_FALSE(RenderServicesTestAccess::HasViewFrameRGFor(f.Rs, frame, f.View))
+        << "a frame that is not begun again reads the values of an earlier app frame";
+    slot.reset();
+    f.Down();
+}
+
+// A released view's kept world pass names are erased with the view, and another view's names stay.
+TEST(RenderServicesRGPassTests, AReleasedViewsKeptWorldPassNamesAreErased)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    const ViewId viewB = AllocateViewB(f);
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        f.Rs.BeginWorldDrawFrame();
+        f.Rs.BuildWorldBatchKeys();
+        DeclareWorldPassNames(f, frame, f.View);
+        DeclareWorldPassNames(f, frame, viewB);
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    ASSERT_TRUE(RenderServicesTestAccess::KeepsWorldPassNamesOf(f.Rs, f.View)) << "precondition: the names are kept";
+    ASSERT_TRUE(f.Rs.Views().ReleaseView(f.View));
+    EXPECT_FALSE(RenderServicesTestAccess::KeepsWorldPassNamesOf(f.Rs, f.View))
+        << "the view-released handler left the view's world pass names in the table";
+    EXPECT_TRUE(RenderServicesTestAccess::KeepsWorldPassNamesOf(f.Rs, viewB))
+        << "the release of one view erased the world pass names of another view";
+    f.Down();
+}
+
+// The slices of one view (the cascades of a shadow view) keep one world pass name each.
+TEST(RenderServicesRGPassTests, TwoSlicesOfOneViewKeepTwoWorldPassNames)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    const ViewDesc* view = nullptr;
+    for (const ViewDesc& v : f.Rs.Views().GetViews())
+        if (v.id == f.View)
+            view = &v;
+    ASSERT_NE(view, nullptr);
+    const std::string tag = "RenderEntities[RGPassTestView#" + std::to_string(static_cast<uint32_t>(f.View)) + "]";
+    EXPECT_EQ(RenderServicesTestAccess::WorldPassNameOfSlice(f.Rs, *view, 0), tag + ".Slice0");
+    EXPECT_EQ(RenderServicesTestAccess::WorldPassNameOfSlice(f.Rs, *view, 1), tag + ".Slice1")
+        << "the second slice of the view took the name of the first slice";
+    f.Down();
+}
+
+namespace
+{
+
+struct ForwardPassDeclare
+{
+    std::string PassName;
+    std::string ColorResolveName;
+    uint64_t Allocations = 0;
+};
+
+// Declares a forward command pass `passName` of one command on its own MSAA color with a resolve, and returns the names
+// of the pass and its color resolve pass, with the allocations of the declare call alone.
+ForwardPassDeclare DeclareForwardPass(RsFixture& f, RenderGraph::RGFrame& frame, ViewId viewId, const char* passName)
+{
+    constexpr uint32_t kSamples = 4;
+    const std::string prefix = "ForwardNames." + std::string(passName) + ".View" +
+                               std::to_string(static_cast<uint32_t>(viewId));
+    TextureDesc depthDesc = DepthTargetDesc();
+    depthDesc.sampleCount = kSamples;
+    RenderServices::WorldPassTargetsRG targets{};
+    targets.Color = frame.ImportPersistentTexture((prefix + ".Color").c_str(), ColorTargetDesc(kSamples));
+    targets.Resolve = frame.ImportPersistentTexture((prefix + ".Resolve").c_str(), ColorTargetDesc());
+    targets.Depth = frame.ImportPersistentTexture((prefix + ".Depth").c_str(), depthDesc);
+    const DrawCommand command{};
+
+    ForwardPassDeclare out;
+    const Memory::AllocationCountScope declare(Memory::CountWindow::ThisThread);
+    const RenderGraph::RGPass pass = f.Rs.AddForwardCommandPassForView(
+        frame, viewId, targets, MaterialKeyword::None, std::span<const DrawCommand>(&command, 1), {}, passName);
+    out.Allocations = declare.Count();
+
+    RenderGraph::RGPass resolvePass{};
+    for (const RenderGraph::RGAttachmentRec& rec : frame.Attachments())
+        if (rec.Tex == targets.Resolve.Id)
+            resolvePass.Id = rec.Pass;
+    out.PassName = pass.IsValid() ? frame.Graph().PassName(pass.Id) : "(no pass)";
+    out.ColorResolveName = resolvePass.IsValid() ? frame.Graph().PassName(resolvePass.Id) : "(no pass)";
+    return out;
+}
+
+} // namespace
+
+// A forward command pass and its color resolve take the names that RenderServices keeps for the view and the caller's
+// pass name: a warm declare requests no memory for a name, so a long pass name costs what a short one costs.
+TEST(RenderServicesRGPassTests, AForwardCommandPassAndItsColorResolveTakeTheirKeptNames)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    const ViewId viewB = AllocateViewB(f);
+    const std::string tag = "[RGPassTestView#" + std::to_string(static_cast<uint32_t>(f.View)) + "]";
+    constexpr const char* kShortName = "F";
+    constexpr const char* kLongName = "ForwardCommandNamesProbe";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        for (uint64_t frameIndex = 0; frameIndex < 2; ++frameIndex)
+        {
+            frame.BeginFrame(frameIndex);
+            f.Rs.BeginWorldDrawFrame();
+            f.Rs.BuildWorldBatchKeys();
+            DeclareForwardPass(f, frame, viewB, "Warm"); // the view's first declare in the frame
+            DeclareForwardPass(f, frame, f.View, "Warm");
+            const ForwardPassDeclare shortName = DeclareForwardPass(f, frame, f.View, kShortName);
+            const ForwardPassDeclare longName = DeclareForwardPass(f, frame, f.View, kLongName);
+            EXPECT_EQ(shortName.PassName, kShortName + tag) << "frame " << frameIndex;
+            EXPECT_EQ(shortName.ColorResolveName, kShortName + tag + ".ColorResolve") << "frame " << frameIndex;
+            EXPECT_EQ(longName.PassName, kLongName + tag) << "frame " << frameIndex;
+            EXPECT_EQ(longName.ColorResolveName, kLongName + tag + ".ColorResolve") << "frame " << frameIndex;
+            if (frameIndex == 1 && Memory::Testing::kEngineAllocationsCounted)
+                EXPECT_EQ(longName.Allocations, shortName.Allocations)
+                    << "a warm declare builds the forward pass's names again";
+        }
+        f.Device->WaitForIdle();
+    }
+    ASSERT_TRUE(RenderServicesTestAccess::KeepsForwardPassNamesOf(f.Rs, f.View)) << "precondition: the names are kept";
+    ASSERT_TRUE(f.Rs.Views().ReleaseView(f.View));
+    EXPECT_FALSE(RenderServicesTestAccess::KeepsForwardPassNamesOf(f.Rs, f.View))
+        << "the view-released handler left the view's forward pass names in the table";
+    EXPECT_TRUE(RenderServicesTestAccess::KeepsForwardPassNamesOf(f.Rs, viewB))
+        << "the release of one view erased the forward pass names of another view";
     f.Down();
 }

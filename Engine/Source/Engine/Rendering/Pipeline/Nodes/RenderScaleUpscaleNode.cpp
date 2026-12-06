@@ -83,11 +83,13 @@ bool RenderScaleUpscaleNode::LoadShaders(IDevice* device)
     DynamicStateInfo dyn{};
     dyn.states = {DynamicState::Viewport, DynamicState::Scissor};
     gd.DynamicState = dyn;
-    m_UpscaleSet0Layout = DescriptorSetLayoutDesc{};
+    m_UpscaleSet0Desc = DescriptorSetDesc{};
+    m_UpscaleSet0Desc.transient = true;
+    m_UpscaleSet0Desc.debugName = "SpatialUpscale.Set0";
     auto patchLayout = [this](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
     {
         if (setIndex == 0)
-            m_UpscaleSet0Layout = dsl;
+            m_UpscaleSet0Desc.layout = dsl;
     };
     std::string err;
     MaterialHelper::ApplyShaderMetaToGraphicsDesc(*device, *m_UpscaleMeta, gd,
@@ -199,11 +201,7 @@ void RenderScaleUpscaleNode::DeclareForView(ViewDeclare& d)
             cl->SetViewport(0.0f, 0.0f, static_cast<float>(outW), static_cast<float>(outH));
             cl->SetScissor(0, 0, outW, outH);
 
-            DescriptorSetDesc dsDesc{};
-            dsDesc.layout = m_UpscaleSet0Layout;
-            dsDesc.transient = true;
-            dsDesc.debugName = "SpatialUpscale.Set0";
-            auto ds = dev->CreateDescriptorSet(dsDesc);
+            auto ds = dev->CreateDescriptorSet(m_UpscaleSet0Desc);
             {
                 NamedDescriptorWriter wd(dev, ds, *m_UpscaleMeta, 0);
                 if (!wd.TryAddCombinedImageSampler("uSource", srcTex, m_LinearClampSampler))

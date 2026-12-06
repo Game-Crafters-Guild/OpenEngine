@@ -46,6 +46,11 @@ struct DropHit
     ItemId TargetId = 0; // 0 => empty space / root
     DropLocation Location = DropLocation::OnItem;
     int IndentDepth = 0; // useful for tree insertion guides
+    /// The vertical span of the item under the pointer, in absolute logical pixels, when the target
+    /// knows it (HasItemSpan). The drag overlay keeps the ghost and the refusal reason clear of it.
+    float ItemTop = 0.0f;
+    float ItemBottom = 0.0f;
+    bool HasItemSpan = false;
 };
 
 struct DropFeedback
@@ -74,6 +79,10 @@ struct DragSessionContext
     // Lets the drag SOURCE clear transient drag state (e.g. a drag-source row highlight) regardless
     // of where the drop landed — the source otherwise gets no end-of-drag signal.
     std::function<void()> OnDragEnded;
+
+    // True when another program's drag drives the session: the operating system reports its moves and
+    // its end to the window, so nothing that follows the window's own pointer may move, commit or end it.
+    bool DrivenBySystemDrag = false;
 };
 } // namespace GameEngine::UI::Interaction
 

@@ -64,6 +64,7 @@
 #include "ECS/Query.h"
 #include "ECS/WorldTemplateImplementations.inl"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Components/UI/UIDocument.h"
 #include "AssetCore/AssetEvents.h" // AssetEvent/AssetEventType for the hot-reload drive
 #include "AssetCore/GUID.h"
@@ -123,7 +124,7 @@ struct HudFixture
     {
         std::error_code ec;
         std::filesystem::remove_all(Root, ec);
-        if (!Assets.Initialize(Root, &Pool))
+        if (!Assets.Initialize(Root, &ReadQueue))
             return;
 
         // Root classes land on the per-entity container (the layout root merges into it),
@@ -152,7 +153,7 @@ struct HudFixture
         Components::UIDocument doc;
         doc.Layout.Set(LayoutGuid);
         doc.Style.Set(StyleGuid);
-        Entity = World->Create<Components::UIDocument>(doc).GetHandle().id;
+        Entity = World->Create<Components::UIDocument>(doc).GetHandle().Bits();
         World->ProcessCommands();
         Sync();
         Ok = true;
@@ -214,6 +215,7 @@ struct HudFixture
     std::filesystem::path UxmlPath;
     std::filesystem::path CssPath;
     JobSystem::WorkStealingThreadPool Pool;
+    FileSystem::FileReadQueue ReadQueue{Pool};
     AssetManager Assets;
     UiRgHarness Rg;
     GUID LayoutGuid;
@@ -1000,11 +1002,12 @@ TEST(GameUIElementHandleTests, InstanceIdStaysValidWhileOverlayIsSuppressed)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_handle_arm7";
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
 
     const auto pathHud = WriteUxml(root, "overlay.uxml", "<uielement id='ov-root'><uielement id='ov-leaf' /></uielement>\n");
     const auto pathMenu = WriteUxml(root, "fullscreen.uxml", "<uielement id='fs-root'><uielement id='fs-leaf' /></uielement>\n");
@@ -1042,7 +1045,7 @@ TEST(GameUIElementHandleTests, InstanceIdStaysValidWhileOverlayIsSuppressed)
     const uint64_t instanceId = leaf->GetInstanceId();
     ASSERT_TRUE(GameUIHostTestAccess::AnyReadyFullscreenSubtree(host))
         << "fixture precondition: the Fullscreen document must be ready";
-    UIElement* hudRoot = host.FindDocumentRoot(hudE.GetHandle().id);
+    UIElement* hudRoot = host.FindDocumentRoot(hudE.GetHandle().Bits());
     ASSERT_NE(hudRoot, nullptr);
     ASSERT_EQ(hudRoot->Style().Get(Style::Display), std::optional<DisplayMode>(DisplayMode::None))
         << "fixture precondition: the Overlay must actually be suppressed";
@@ -1290,7 +1293,7 @@ TEST(GameUIElementHandleTests, FindElementWithAnEntitySearchesOnlyThatDocument)
     hud.Assets.LoadAssetAsync(secondGuid, AssetLoadPriority::Normal).get();
     Components::UIDocument secondDoc;
     secondDoc.Layout.Set(secondGuid);
-    const uint64_t second = hud.World->Create<Components::UIDocument>(secondDoc).GetHandle().id;
+    const uint64_t second = hud.World->Create<Components::UIDocument>(secondDoc).GetHandle().Bits();
     hud.World->ProcessCommands();
     hud.Sync();
 
@@ -1465,4 +1468,67 @@ TEST(GameUIElementHandleTests, OnlyTheElementHoldingThePointerCanReleaseIt)
 
     EXPECT_EQ(GE_UIElement_ReleasePointer(holder->GetInstanceId()), GE_Result_Ok);
     EXPECT_FALSE(ui->IsMouseCaptured());
+}
+
+// A point query answers by the hover's rule, for a point that is not the pointer: a layer with
+// pointer-events: none over the button lets the button take the point, and a point over nothing
+// that takes the pointer finds nothing. The pointer never moves in this test.
+TEST(GameUIElementHandleTests, APointQueryFindsTheElementThatTakesThePointerThere)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+
+    constexpr const char* kCoveredHud =
+        "<uielement class='hud-root'><button id='take-damage' class='btn' />"
+        "<uielement id='glass' class='btn' style='pointer-events: none' /></uielement>\n";
+    HudFixture hud(dev.get(), "gameui_handle_point_query", kCoveredHud);
+    ASSERT_TRUE(hud.Ok);
+    UIElement* button = hud.Find("take-damage"_sid);
+    ASSERT_NE(button, nullptr);
+    ASSERT_NE(hud.Find("glass"_sid), nullptr);
+
+    const auto rect = button->GetWindowRect();
+    // The button is wider than it is high: this point is on it, and the point with x and y swapped is not.
+    const Mathematics::Vector2 inside(rect.X + rect.Width * 0.9f, rect.Y + rect.Height * 0.25f);
+    EXPECT_EQ(GameUI::FindPointerTargetAt(inside), button);
+    EXPECT_EQ(GameUI::FindPointerTargetAt(Mathematics::Vector2(rect.X - 1.0f, rect.Y - 1.0f)),
+              button->GetParent())
+        << "beside the button the point lands on the HUD's own box";
+
+    uint64_t instanceId = 7;
+    ASSERT_EQ(GE_GameUI_FindPointerTargetAt(inside.x, inside.y, &instanceId), GE_Result_Ok);
+    EXPECT_EQ(instanceId, button->GetInstanceId());
+    instanceId = 7;
+    EXPECT_EQ(GE_GameUI_FindPointerTargetAt(1000.0f, 1000.0f, &instanceId), GE_Result_NotFound);
+    EXPECT_EQ(instanceId, 0u) << "a miss zeroes the out-parameter";
+    EXPECT_EQ(hud.Host->GetUIManager()->GetHoveredElement(), nullptr) << "the query does not move the hover";
+}
+
+// A point inside the window but outside every document finds nothing: the host's own root is not
+// an element of the game's UI. A point on the document's own box finds that box.
+TEST(GameUIElementHandleTests, APointQueryOverOpenScreenFindsNothing)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+
+    // The document's box is the 80x40 `btn` box at (40, 40) of the 200x200 window.
+    constexpr const char* kSmallHud = "<uielement class='btn'><uielement id='badge' /></uielement>\n";
+    HudFixture hud(dev.get(), "gameui_handle_point_query_open_screen", kSmallHud);
+    ASSERT_TRUE(hud.Ok);
+    UIElement* document = hud.Host->FindDocumentRoot(hud.Entity);
+    ASSERT_NE(document, nullptr);
+    const auto rect = document->GetWindowRect();
+    ASSERT_FLOAT_EQ(rect.Width, 80.0f) << "fixture precondition: the document is smaller than the window";
+
+    const Mathematics::Vector2 openScreen(rect.X * 0.5f, rect.Y * 0.5f);
+    EXPECT_EQ(GameUI::FindPointerTargetAt(openScreen), nullptr);
+    uint64_t instanceId = 7;
+    EXPECT_EQ(GE_GameUI_FindPointerTargetAt(openScreen.x, openScreen.y, &instanceId), GE_Result_NotFound);
+    EXPECT_EQ(instanceId, 0u);
+
+    EXPECT_EQ(GameUI::FindPointerTargetAt(Mathematics::Vector2(rect.Right() - 1.0f, rect.Bottom() - 1.0f)), document);
 }

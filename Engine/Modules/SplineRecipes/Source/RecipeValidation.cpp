@@ -6,7 +6,7 @@ namespace GameEngine::SplineRecipes
 {
 
 bool ReportRecipeValidation(const std::vector<std::string>& validation,
-                            std::string_view entityName, uint32 entityId,
+                            std::string_view entityName, ECS::EntityHandle entity,
                             std::vector<std::string>& loggedValidation)
 {
     if (validation == loggedValidation)
@@ -15,9 +15,9 @@ bool ReportRecipeValidation(const std::vector<std::string>& validation,
     for (const std::string& message : validation)
     {
         if (entityName.empty())
-            Logger::Log::Warning("{} (entity {})", message, entityId);
+            Logger::Log::Warning("{} (entity {})", message, entity.ToString());
         else
-            Logger::Log::Warning("{} ('{}', entity {})", message, entityName, entityId);
+            Logger::Log::Warning("{} ('{}', entity {})", message, entityName, entity.ToString());
     }
     return !validation.empty();
 }

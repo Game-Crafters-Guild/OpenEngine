@@ -27,6 +27,9 @@ struct CBTPoolHealth
 {
     CBTPoolState State = CBTPoolState::Healthy;
     double Occupancy = 0.0;
+    // The pool cannot hold the view: it is at the full mark, or it refuses every split for want of slots below
+    // it. Split admission refuses whole bins, so a pool that cannot hold the view can rest up to one bin under
+    // the mark. A refill that serves some splits while it refuses others is not saturated.
     bool Saturated = false;
     bool NearCapacity = false;
     bool MergeStalled = false;
@@ -42,7 +45,7 @@ struct CBTPoolHealth
     bool Inert = false;
 };
 
-// The pool is effectively full: splits are rolled back for want of slots.
+// The pool is effectively full: splits are refused for want of slots.
 inline constexpr double kCBTSaturatedOccupancy = 0.98;
 // Where the near-field gate holds occupancy under load.
 inline constexpr double kCBTNearCapacityOccupancy = 0.85;
@@ -65,11 +68,11 @@ inline CBTPoolHealth DiagnoseCBTPool(const CBTTessellationStats& st, bool reache
 {
     CBTPoolHealth h;
     h.Occupancy = st.PoolSize ? static_cast<double>(st.LiveCount) / st.PoolSize : 0.0;
-    h.Saturated = h.Occupancy >= kCBTSaturatedOccupancy;
     h.NearCapacity = h.Occupancy >= kCBTNearCapacityOccupancy;
 
     const bool mergeUnserved = st.MergeDemand > 0 && st.MergeServed == 0;
     const bool splitsUnserved = st.SplitDemand > 0 && st.SplitServed == 0;
+    h.Saturated = h.Occupancy >= kCBTSaturatedOccupancy || (st.RefusedSplitNeed > 0 && splitsUnserved);
     h.MergeStalled = mergeUnserved && splitsUnserved && h.NearCapacity;
     h.SplitsStarved = splitsUnserved && !h.NearCapacity;
     // A tree at (or below) its root count has never refined. RootCount == 0 means the caller did
@@ -100,8 +103,9 @@ inline const char* CBTPoolStateDescription(CBTPoolState state)
     switch (state)
     {
     case CBTPoolState::SaturatedSplitsBlocked:
-        return "SATURATED, SPLITS BLOCKED: the bisector pool is full, splits are being rolled back "
-               "for want of slots, and the merge is freeing none — the topology is frozen. A "
+        return "SATURATED, SPLITS BLOCKED: the bisector pool cannot hold the view. Splits are being "
+               "refused for want of slots (refusedSplitNeed is the slots they need; the pool can stop "
+               "a few percent short of full), and the merge is freeing none — the topology is frozen. A "
                "static-camera edit or TargetPixelError change cannot re-tessellate until the "
                "camera moves. On a planar terrain the pool-pressure scale should have engaged "
                "(pressureScale > 1; check GE_CBT_POOL_PRESSURE); on a planet raise "

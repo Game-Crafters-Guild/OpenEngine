@@ -116,10 +116,10 @@ TEST(MetalTriangleSmoke, ClearAndTriangle_ReadbackMatches)
         pass.colorTargets[0] = backbuffer;
         pass.colorTargetCount = 1;
         pass.clearColor[0] = true;
-        pass.clearColorValue[0][0] = 1.0f; // red clear
-        pass.clearColorValue[0][1] = 0.0f;
-        pass.clearColorValue[0][2] = 0.0f;
-        pass.clearColorValue[0][3] = 1.0f;
+        pass.clearColorValue[0].r = 1.0f; // red clear
+        pass.clearColorValue[0].g = 0.0f;
+        pass.clearColorValue[0].b = 0.0f;
+        pass.clearColorValue[0].a = 1.0f;
         pass.depthTarget = INVALID_TEXTURE_HANDLE;
         pass.clearDepth = false;
 

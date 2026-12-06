@@ -1,8 +1,11 @@
 #include "SourceRangeReader.h"
 
-#include "AssetCore/Asset.h"
-#include "Assets/AssetIOService.h"
+#include "FileSystem/FileReadQueue.h"
+#include "JobSystem/TaskTypes.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "Types/PathUtils.h"
 
+#include <cassert>
 #include <memory>
 
 namespace GameEngine::PageStreaming
@@ -10,79 +13,91 @@ namespace GameEngine::PageStreaming
 namespace
 {
 
-using RangeResult = std::optional<ByteBuffer>;
-
-// The read's two outcomes resolve one promise once: the bytes from the decode continuation (a
-// Background job, which only hands them over), or none from the failure callback.
-struct RangePromise
+// One range on the read queue. The path, the read and its result stay here until the continuation
+// runs, also when the reader is destroyed first. The promise is resolved once: with the read's result,
+// or with a failed result when the queue drops the continuation.
+struct QueuedRange
 {
-    std::promise<RangeResult> Promise;
-    std::atomic<bool> Resolved{false};
+    std::filesystem::path File;
+    FileSystem::FileRead Read;
+    FileSystem::FileReadResult Result;
+    std::promise<FileSystem::FileReadResult> Promise;
+    bool Resolved = false; // not atomic: the destructor runs after Finish, when the last owner lets go
 
-    void Resolve(RangeResult result)
+    void Resolve(FileSystem::FileReadResult result)
     {
-        if (!Resolved.exchange(true))
-            Promise.set_value(std::move(result));
+        if (Resolved)
+            return;
+        Resolved = true;
+        Promise.set_value(std::move(result));
     }
 
-    ~RangePromise() { Resolve(std::nullopt); }
-};
+    // The queue's continuation: the read's bytes, or its status and reason.
+    void Finish() { Resolve(std::move(Result)); }
 
-SharedPtr<Asset> HandOverBytes(RangePromise& promise, ByteBuffer bytes)
-{
-    promise.Resolve(std::move(bytes));
-    return nullptr;
-}
+    ~QueuedRange() { Resolve({}); }
+};
 
 } // namespace
 
-SourceRangeReader::SourceRangeReader(const std::filesystem::path& file, AssetIOService* io)
+SourceRangeReader::SourceRangeReader(const std::filesystem::path& file, FileSystem::FileReadQueue* reads)
     : m_File(file)
-    , m_Io(io)
+    , m_Reads(reads)
+    , m_Pool(reads ? &reads->Pool() : nullptr)
 {
-    if (!m_Io)
+    if (!m_Reads)
         m_Reader.Open(file);
 }
 
 bool SourceRangeReader::IsOpen() const
 {
-    return m_Io || m_Reader.IsOpen();
+    return m_Reads || m_Reader.IsOpen();
 }
 
 void SourceRangeReader::Request(uint64 offset, uint64 bytes)
 {
-    if (!m_Io)
+    if (!m_Reads)
     {
-        std::promise<RangeResult> ready;
+        std::promise<FileSystem::FileReadResult> ready;
         m_Pending = ready.get_future();
-        ByteBuffer data(static_cast<std::size_t>(bytes));
-        const bool read = m_Reader.SeekTo(offset) && m_Reader.Read(data.Data(), bytes) == static_cast<int64>(bytes);
-        ready.set_value(read ? RangeResult(std::move(data)) : std::nullopt);
+        FileSystem::FileReadResult result;
+        result.Bytes = ByteBuffer(static_cast<std::size_t>(bytes));
+        if (m_Reader.SeekTo(offset) && m_Reader.Read(result.Bytes.Data(), bytes) == static_cast<int64>(bytes))
+            result.Status = FileSystem::FileReadStatus::Complete;
+        ready.set_value(std::move(result));
         return;
     }
 
-    auto promise = std::make_shared<RangePromise>();
-    m_Pending = promise->Promise.get_future();
-    AssetIOService::ReadRequest read;
-    read.Metadata.Path = m_File;
-    read.Priority = AssetLoadPriority::Low;
-    read.RangeOffset = offset;
-    read.RangeBytes = bytes;
-    read.ProcessData = [promise](ByteBuffer data) { return HandOverBytes(*promise, std::move(data)); };
-    read.OnFailure = [promise](const String&) { promise->Resolve(std::nullopt); };
-    m_Io->SubmitRead(std::move(read));
+    auto range = std::make_shared<QueuedRange>();
+    range->File = m_File;
+    range->Read = FileSystem::FileRead{&range->File, offset, bytes};
+    m_Pending = range->Promise.get_future();
+    // Background, as the page reads: a cook is not on a frame path.
+    m_Reads->Submit({&range->Read, 1}, {&range->Result, 1}, JobSystem::JobPriority::Background, nullptr,
+                    [range]() { range->Finish(); });
 }
 
 bool SourceRangeReader::Take(ByteBuffer& out)
 {
+    assert(!JobSystem::WorkStealingThreadPool::IsComputeWorkerOf(m_Pool) &&
+           "Take on a compute worker of the read queue's pool can wait for a continuation that never runs");
     if (!m_Pending)
         return false;
-    RangeResult result = m_Pending->get();
+    FileSystem::FileReadResult result = m_Pending->get();
     m_Pending.reset();
-    if (!result)
+    if (result.Status != FileSystem::FileReadStatus::Complete)
+    {
+        m_LastError = result.Error.empty() ? "the read of " + PathToUtf8(m_File) + " ended without its bytes"
+                                           : std::move(result.Error);
         return false;
-    out = std::move(*result);
+    }
+    out = std::move(result.Bytes);
     return true;
+}
+
+const std::string& SourceRangeReader::LastError() const
+{
+    return m_LastError;
 }
 
 } // namespace GameEngine::PageStreaming

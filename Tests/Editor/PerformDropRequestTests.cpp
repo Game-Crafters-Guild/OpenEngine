@@ -101,10 +101,10 @@ std::filesystem::path WriteFile(const std::filesystem::path& path)
 
 TEST(PerformDropRequestTests, ThePayloadReachesTheTargetUnderThePointOnly)
 {
-    auto device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    UIManager ui(device.get());
+    UIManager ui(device);
     RecordingDropTarget* target = MountTarget(ui);
     const ScopedTempDir dir(MakeUniqueTempDirectory("ge_perform_drop"));
     const std::filesystem::path assets = dir.Path() / "project" / "Assets";
@@ -125,10 +125,10 @@ TEST(PerformDropRequestTests, ThePayloadReachesTheTargetUnderThePointOnly)
 
 TEST(PerformDropRequestTests, AFileOutsideTheAssetSourcesIsRefusedAndStaysWhereItIs)
 {
-    auto device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    UIManager ui(device.get());
+    UIManager ui(device);
     RecordingDropTarget* target = MountTarget(ui);
     const ScopedTempDir dir(MakeUniqueTempDirectory("ge_perform_drop_outside"));
     const std::filesystem::path assets = dir.Path() / "project" / "Assets";
@@ -146,10 +146,10 @@ TEST(PerformDropRequestTests, AFileOutsideTheAssetSourcesIsRefusedAndStaysWhereI
 
 TEST(PerformDropRequestTests, AMissingFileIsRefusedBeforeTheDrop)
 {
-    auto device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    UIManager ui(device.get());
+    UIManager ui(device);
     RecordingDropTarget* target = MountTarget(ui);
     const ScopedTempDir dir(MakeUniqueTempDirectory("ge_perform_drop_missing"));
     const std::filesystem::path assets = dir.Path() / "project" / "Assets";
@@ -164,10 +164,10 @@ TEST(PerformDropRequestTests, AMissingFileIsRefusedBeforeTheDrop)
 
 TEST(PerformDropRequestTests, ADragInProgressIsNotReplaced)
 {
-    auto device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    UIManager ui(device.get());
+    UIManager ui(device);
     RecordingDropTarget* target = MountTarget(ui);
     const ScopedTempDir dir(MakeUniqueTempDirectory("ge_perform_drop_dragging"));
     const std::filesystem::path assets = dir.Path() / "project" / "Assets";
@@ -184,10 +184,10 @@ TEST(PerformDropRequestTests, ADragInProgressIsNotReplaced)
 
 TEST(PerformDropRequestTests, AFileReachedThroughAJunctionThatLeavesTheAssetSourcesIsRefused)
 {
-    auto device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    UIManager ui(device.get());
+    UIManager ui(device);
     RecordingDropTarget* target = MountTarget(ui);
     const ScopedTempDir dir(MakeUniqueTempDirectory("ge_perform_drop_junction"));
     const std::filesystem::path assets = dir.Path() / "project" / "Assets";
@@ -211,10 +211,10 @@ TEST(PerformDropRequestTests, AFileReachedThroughAJunctionThatLeavesTheAssetSour
 
 TEST(PerformDropRequestTests, AnEmptyPathListIsRefused)
 {
-    auto device = MakeHeadlessDevice();
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device";
-    UIManager ui(device.get());
+    UIManager ui(device);
     RecordingDropTarget* target = MountTarget(ui);
 
     const auto outcome = GameEngine::Editor::PerformAssetFileDrop(ui, {}, {"C:/project/Assets"}, 50.0f, 50.0f);

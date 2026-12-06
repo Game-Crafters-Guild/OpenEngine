@@ -45,3 +45,38 @@ TEST(TypedPushConstants, ComputeStageMaskRespected) {
     SUCCEED();
 }
 
+// A compute pipeline made with no declared push size records the push-constant block its shader declares: the size of
+// the block when it has one, and nothing when it has none. The pipeline layout holds the same range, so a push of the
+// recorded size is one the layout accepts.
+TEST(TypedPushConstants, ComputeRecordedSizeIsTheShaderBlock) {
+    DeviceDesc dd{}; dd.preferredAPI = GraphicsAPI::Vulkan; dd.enableDynamicRendering = true;
+    auto dev = DeviceFactory::CreateDevice(dd);
+    if (!dev || !dev->Initialize(dd)) { GTEST_SKIP() << "Device init failed"; }
+
+    std::vector<uint8_t> withBlock;
+    ASSERT_TRUE(Tests::ReadSpirvBytes("pc_compute.comp.spv", withBlock));
+    PipelineDesc blockDesc{}; blockDesc.type = PipelineType::Compute; blockDesc.debugName = "PCComputeRecordedSize";
+    blockDesc.computeShader = withBlock;
+    PipelineHandle blockPipeline = dev->CreatePipeline(blockDesc);
+    ASSERT_TRUE(blockPipeline.IsValid());
+    PipelinePushConstantInfo blockInfo{};
+    ASSERT_TRUE(dev->GetPipelinePushConstantInfo(blockPipeline, blockInfo));
+    EXPECT_EQ(blockInfo.size, static_cast<uint32_t>(sizeof(PCCompute)));
+
+    std::vector<uint8_t> noBlock;
+    ASSERT_TRUE(Tests::ReadSpirvBytes("minimal_test.comp.spv", noBlock));
+    PipelineDesc noBlockDesc{}; noBlockDesc.type = PipelineType::Compute; noBlockDesc.debugName = "NoBlockRecordedSize";
+    noBlockDesc.computeShader = noBlock;
+    DescriptorSetLayoutDesc setLayout{};
+    DescriptorBinding output{};
+    output.binding = 0; output.type = DescriptorType::StorageBuffer; output.count = 1;
+    output.shaderStages = kShaderStageCompute;
+    setLayout.bindings.push_back(output);
+    noBlockDesc.descriptorSetLayouts.push_back(setLayout);
+    PipelineHandle noBlockPipeline = dev->CreatePipeline(noBlockDesc);
+    ASSERT_TRUE(noBlockPipeline.IsValid());
+    PipelinePushConstantInfo noBlockInfo{};
+    ASSERT_TRUE(dev->GetPipelinePushConstantInfo(noBlockPipeline, noBlockInfo));
+    EXPECT_EQ(noBlockInfo.size, 0u);
+}
+

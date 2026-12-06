@@ -19,13 +19,25 @@
 namespace Logger
 {
 
-// One logger: the sinks, the channel levels and the queue the drain thread empties. Tests hold its Mutex to
-// keep the drain thread from dispatching.
+// One logger: the sinks, the channel levels and the queue the drain thread empties. Tests hold its
+// SinkWriteMutex to keep the drain thread from dispatching.
 struct Log::LoggerState
 {
+    using SinkList = std::vector<std::shared_ptr<LogSink>>;
+
     Config m_Config;
-    std::vector<std::unique_ptr<LogSink>> Sinks;
-    std::mutex Mutex;
+    /// Never null. Initialize, AddSink, ClearSinks and Shutdown replace the list; a writer's copy of the pointer
+    /// keeps its list alive.
+    std::shared_ptr<const SinkList> Sinks = std::make_shared<SinkList>();
+    /// Guards Sinks and m_Config only. It is held to copy or replace the list, never across a call into a sink.
+    std::mutex SinkListMutex;
+    /// Lets one writer at a time call Write or Flush on the sinks. QueueMutex and SinkListMutex nest inside it.
+    /// Records leave Queue only under this lock and are written before it is released, so a Critical writer that
+    /// writes Queue first keeps the order of one thread's records.
+    std::mutex SinkWriteMutex;
+    /// The thread that holds SinkWriteMutex through the logger's own lock, or none. A sink that logs or flushes from
+    /// its Write or Flush runs on this thread, and the logger does not lock SinkWriteMutex again for it.
+    std::atomic<std::thread::id> SinkWriteMutexHolder{};
     /// Lets one thread at a time write its line to std::cout while Initialized is false; Initialized changes only
     /// under this lock. No other lock is taken while a thread holds it.
     std::mutex FallbackMutex;
@@ -40,7 +52,6 @@ struct Log::LoggerState
     std::thread DrainThread;
     std::atomic<bool> DrainRunning{false};
     std::atomic<bool> DrainThreadWaiting{false};
-    std::thread::id DrainThreadId{};
     std::vector<std::promise<void>> FlushPromises;
 
     ~LoggerState()

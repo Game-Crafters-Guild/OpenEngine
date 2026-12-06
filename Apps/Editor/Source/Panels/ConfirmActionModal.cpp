@@ -4,6 +4,9 @@
 #include "UI/ControlLayoutLoader.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/MarkdownText.h"
+#include "UI/Controls/ScrollView.h"
+#include "UI/StyleUtil.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 
@@ -18,9 +21,13 @@ namespace
 {
 constexpr const char* kLayoutAssetPath = "UI/controls/ConfirmActionModal/ConfirmActionModal.uxml";
 // The ids the constructor looks up. A layout that lacks one does not load.
-constexpr std::array<std::string_view, 6> kRequiredIds = {
+constexpr std::array<std::string_view, 10> kRequiredIds = {
+    "confirm-action-window",
     "confirm-action-title",
+    "confirm-action-scroll",
+    "confirm-action-content",
     "confirm-action-message",
+    "confirm-action-markdown",
     "confirm-action-detail",
     "confirm-action-closing",
     "confirm-action-cancel",
@@ -40,6 +47,8 @@ constexpr const char* kBreakableMessageClass = "modal-message-breakable";
 // Modal.css: the secondary line of a notice (a location, a detail), in
 // --ui_color_text_dim, which is darker than the message text.
 constexpr const char* kDetailMessageClass = "modal-message-detail";
+// Modal.css: the window's width step, "modal-window-<px>".
+constexpr std::string_view kWindowWidthClassPrefix = "modal-window-";
 
 // Shows `text` in `block`, or takes the block out of layout when there is none.
 void SetOptionalText(UIElement* block, const std::string& text)
@@ -65,8 +74,13 @@ ConfirmActionModal::ConfirmActionModal()
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Window = m_Backdrop->FindById("confirm-action-window"_sid);
     m_Title = m_Backdrop->FindById("confirm-action-title"_sid);
+    m_ScrollView = dynamic_cast<ScrollView*>(m_Backdrop->FindById("confirm-action-scroll"_sid));
+    if (UIElement* content = m_Backdrop->FindById("confirm-action-content"_sid); m_ScrollView && content)
+        m_ScrollView->AddContent(m_ScrollView->TakeChild(content));
     m_Message = m_Backdrop->FindById("confirm-action-message"_sid);
+    m_Markdown = dynamic_cast<MarkdownText*>(m_Backdrop->FindById("confirm-action-markdown"_sid));
     m_Detail = m_Backdrop->FindById("confirm-action-detail"_sid);
     m_Closing = m_Backdrop->FindById("confirm-action-closing"_sid);
     m_CancelBtn = dynamic_cast<Button*>(m_Backdrop->FindById("confirm-action-cancel"_sid));
@@ -102,8 +116,14 @@ void ConfirmActionModal::Show(const std::string& title, const std::string& messa
 {
     if (m_CancelBtn)
         m_CancelBtn->RemoveClass(kHiddenClass);
+    if (m_Markdown)
+    {
+        m_Markdown->SetMarkdown({});
+        m_Markdown->AddClass(kHiddenClass);
+    }
     if (m_Message)
     {
+        m_Message->RemoveClass(kHiddenClass);
         m_Message->RemoveClass(kBreakableMessageClass);
         m_Message->AddClass(kPreformattedMessageClass);
     }
@@ -116,14 +136,32 @@ void ConfirmActionModal::ShowNotice(const Notice& notice)
 {
     if (m_CancelBtn)
         m_CancelBtn->AddClass(kHiddenClass);
+    const bool useMarkdown = !notice.MessageMarkdown.empty() && m_Markdown != nullptr;
+    if (m_Markdown)
+    {
+        if (useMarkdown)
+        {
+            m_Markdown->SetMarkdown(notice.MessageMarkdown);
+            m_Markdown->RemoveClass(kHiddenClass);
+        }
+        else
+        {
+            m_Markdown->SetMarkdown({});
+            m_Markdown->AddClass(kHiddenClass);
+        }
+    }
     if (m_Message)
     {
         m_Message->RemoveClass(kPreformattedMessageClass);
         m_Message->AddClass(kBreakableMessageClass);
+        if (useMarkdown)
+            m_Message->AddClass(kHiddenClass);
+        else
+            m_Message->RemoveClass(kHiddenClass);
     }
     SetOptionalText(m_Detail, notice.Detail);
     SetOptionalText(m_Closing, notice.Closing);
-    Present(notice.Title, notice.Message, notice.DismissLabel, m_ConfirmBtn);
+    Present(notice.Title, useMarkdown ? std::string() : notice.Message, notice.DismissLabel, m_ConfirmBtn);
 }
 
 void ConfirmActionModal::Present(const std::string& title, const std::string& message,
@@ -132,12 +170,14 @@ void ConfirmActionModal::Present(const std::string& title, const std::string& me
     if (!m_Backdrop)
         return;
     m_Visible = true;
-    if (auto* lbl = dynamic_cast<Label*>(m_Title))
-        lbl->SetText(title);
-    if (auto* lbl = dynamic_cast<Label*>(m_Message))
-        lbl->SetText(message);
+    if (auto* titleLabel = dynamic_cast<Label*>(m_Title))
+        titleLabel->SetText(title);
+    if (auto* messageLabel = dynamic_cast<Label*>(m_Message))
+        messageLabel->SetText(message);
     if (m_ConfirmBtn)
         m_ConfirmBtn->SetText(confirmLabel);
+    if (m_ScrollView)
+        m_ScrollView->SetScrollY(0.0f);
     AddClass("visible");
     if (GetOwnerManager() && focusTarget)
     {
@@ -153,6 +193,12 @@ void ConfirmActionModal::Hide()
 {
     m_Visible = false;
     RemoveClass("visible");
+}
+
+void ConfirmActionModal::SetWindowWidthClass(std::string_view widthClass)
+{
+    if (m_Window && !widthClass.empty())
+        UIUtil::ReplaceNumberedClass(*m_Window, kWindowWidthClassPrefix, std::string(widthClass));
 }
 
 void ConfirmActionModal::OnConfirmClicked()

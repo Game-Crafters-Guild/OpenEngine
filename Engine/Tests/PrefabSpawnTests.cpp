@@ -109,7 +109,7 @@ std::vector<std::string> NamesInCreationOrder(ECS::World& world)
     std::vector<std::pair<std::uint32_t, std::string>> named;
     world.Query<ECS::Read<Components::Name>>().Each(
         [&named](ECS::EntityHandle entity, const Components::Name& name)
-        { named.emplace_back(static_cast<std::uint32_t>(entity.index), std::string(name.View())); });
+        { named.emplace_back(static_cast<std::uint32_t>(entity.Index), std::string(name.View())); });
     std::sort(named.begin(), named.end());
     std::vector<std::string> names;
     for (auto& [index, name] : named)
@@ -182,7 +182,7 @@ TEST_F(PrefabSpawnTests, ASubsceneUnloadDestroysItsInstancesAndNothingElse)
     world.ProcessCommands();
 
     for (const ECS::EntityHandle member : members)
-        EXPECT_FALSE(world.IsValid(member)) << "entity " << member.id << " outlived its subscene";
+        EXPECT_FALSE(world.IsValid(member)) << "entity " << member.ToString() << " outlived its subscene";
     EXPECT_EQ(NamesInCreationOrder(world), (std::vector<std::string>{"Sun"}));
     EXPECT_EQ(world.GetEntityCount(), 1u);
 }

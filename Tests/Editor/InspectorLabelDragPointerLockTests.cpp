@@ -12,6 +12,7 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Registration/ElementRegistration.h"
+#include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 #include "UIRgTestHarness.h"
 
@@ -19,6 +20,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -225,4 +227,97 @@ TEST_F(InspectorLabelDragPointerLockTests, ARightPressPutsBackTheStartValueWithO
     }
     ExpectStartValues();
     EXPECT_EQ(m_LockEvents, (std::vector<bool>{true, false, true, false, true, false}));
+}
+
+// A float row with a range and a None value: the None value stands outside the clamp, and a label
+// drag from it starts at the nearest end of the range.
+namespace
+{
+
+constexpr float kRowMax = 100.0f;
+constexpr float kRowNone = 100000.0f;
+
+// A row from 0 to kRowMax whose field shows kRowNone as "No limit". `committed` gets each commit.
+FloatField* AddRowWithNone(UIElement& parent, float initial, float& committed)
+{
+    FloatField* field = InspectorDrag::AddFloatRowWithDrag(
+        &parent, "Max", initial, [](float) {}, [&committed](float value) { committed = value; },
+        std::numeric_limits<float>::quiet_NaN(), nullptr, 0.0f, kRowMax);
+    field->SetNoneValue(kRowNone, "No limit");
+    return field;
+}
+
+Label* FirstLabelIn(const UIElement& element)
+{
+    for (const auto& child : element.GetChildren())
+    {
+        if (auto* label = dynamic_cast<Label*>(child.get()))
+            return label;
+        if (Label* nested = FirstLabelIn(*child))
+            return nested;
+    }
+    return nullptr;
+}
+
+// The label of the row that holds `field`.
+Label* RowLabelOf(const FloatField& field)
+{
+    return FirstLabelIn(*field.GetParent()->GetParent());
+}
+
+void SendPointer(Label& label, EventId id, float x)
+{
+    UIEvent event;
+    event.Id = id;
+    event.X = x;
+    event.Button = 0;
+    label.DispatchEvent(event);
+}
+
+} // namespace
+
+TEST(InspectorFloatRowNoneValueTests, ATypedNoneValueIsNotClamped)
+{
+    UIElement parent{"div"};
+    float committed = 0.0f;
+    FloatField* field = AddRowWithNone(parent, 40.0f, committed);
+    field->SetValue(kRowNone);
+    field->NotifyValueChanged();
+    EXPECT_EQ(committed, kRowNone);
+    field->SetValue(150.0f);
+    field->NotifyValueChanged();
+    EXPECT_EQ(committed, kRowMax);
+}
+
+TEST(InspectorFloatRowNoneValueTests, ALabelDragFromTheNoneValueStartsAtTheNearestEnd)
+{
+    UIElement parent{"div"};
+    float committed = 0.0f;
+    FloatField* field = AddRowWithNone(parent, kRowNone, committed);
+    Label* label = RowLabelOf(*field);
+    ASSERT_NE(label, nullptr);
+    SendPointer(*label, kEventMouseDown, 0.0f);
+    SendPointer(*label, kEventMouseMove, -100.0f);
+    SendPointer(*label, kEventMouseUp, -100.0f);
+    EXPECT_LT(committed, kRowMax);
+    EXPECT_GT(committed, kRowMax - 10.0f);
+    InspectorDrag::ClearLabelDragState();
+}
+
+TEST(InspectorFloatRowNoneValueTests, ADoubleClickOnTheLabelResetsToANoneDefault)
+{
+    UIElement parent{"div"};
+    float committed = 0.0f;
+    FloatField* field = AddRowWithNone(parent, kRowNone, committed);
+    field->SetValue(40.0f);
+    field->NotifyValueChanged();
+    Label* label = RowLabelOf(*field);
+    ASSERT_NE(label, nullptr);
+    for (int click = 0; click < 2; ++click)
+    {
+        SendPointer(*label, kEventMouseDown, 0.0f);
+        SendPointer(*label, kEventMouseUp, 0.0f);
+    }
+    EXPECT_EQ(committed, kRowNone);
+    InspectorDrag::ClearLabelDragState();
 }

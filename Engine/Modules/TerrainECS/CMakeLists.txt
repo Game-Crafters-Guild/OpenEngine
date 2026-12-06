@@ -13,6 +13,7 @@ add_library(TerrainECS OBJECT
     Source/PlanarHeightfieldEditCursor.cpp
     Source/TerrainHandleHygiene.cpp
     Source/TerrainGpuBake.cpp
+    Source/GpuSplatBakePasses.cpp
     Source/TerrainEntityProvisioning.cpp
     Source/TerrainRenderFeature.cpp
     Source/GrassWindVolumeRing.cpp
@@ -22,6 +23,7 @@ add_library(TerrainECS OBJECT
     Source/TerrainUploadNode.cpp
     Source/Planet/PlanetChart.cpp
     Source/Planet/PlanetLayerCap.cpp
+    Source/Planet/PlanetModifierFrame.cpp
     Source/Planet/PlanetPageBodyFill.cpp
     Source/TerrainAtlas.cpp
     Source/AtlasTileNormal.cpp
@@ -39,9 +41,12 @@ add_library(TerrainECS OBJECT
     Source/TerrainSkyline.cpp
     Source/TerrainHeightSource.cpp
     Source/TerrainPages.cpp
+    Source/Ground/GroundPoints.cpp
     Source/TerrainPageFeature.cpp
     Source/TerrainPageTableRing.cpp
     Source/TerrainHeightPageDriver.cpp
+    Source/CameraTeleportWindow.cpp
+    Source/TeleportHold.cpp
     Source/TerrainRenderedViews.cpp
     Source/HeightPageStoreLoader.cpp
     Source/Systems/TerrainExtractionSystem.cpp
@@ -51,6 +56,8 @@ add_library(TerrainECS OBJECT
     Source/Systems/TerrainModifierSystem.cpp
     Source/Systems/TerrainModifierPageOverlay.cpp
     Source/Systems/TerrainModifierSurfacePages.cpp
+    Source/TerrainSurface/TerrainRuleRowWeights/TerrainRuleRowWeights.cpp
+    Source/TerrainSurface/TerrainRuleRowWeights/TerrainRuleRowWeightsByThread.cpp
     Source/TerrainSurface/TerrainSurfaceBakeQueue.cpp
     Source/TerrainSurface/TerrainSurfacePageBaker.cpp
     Source/TerrainSurface/TerrainSurfacePageDriver.cpp
@@ -59,7 +66,12 @@ add_library(TerrainECS OBJECT
     Source/TerrainSurface/TerrainSurfaceRuleRow.cpp
     Source/TerrainSurface/TerrainSurfaceStore.cpp
     Source/TileStreamingManager.cpp
+    Source/TileStreamDebug.cpp
     Source/TerrainModifierComponents.cpp
+    Source/ModifierStack/TerrainModifierBakeOrder.cpp
+    Source/ModifierStack/TerrainModifierFootprint.cpp
+    Source/ModifierStack/TerrainModifierStack/TerrainModifierStack.cpp
+    Source/ModifierStack/TerrainModifierStack/TerrainModifierStackFrames.cpp
     Source/TerrainColorMap/TerrainColorMap.cpp
     Source/TerrainColorMap/TerrainColorMapBaker.cpp
     Source/TerrainGrass/TerrainGrassField.cpp

@@ -1,0 +1,209 @@
+{
+  "format": 1,
+  "name": "SimulationClock",
+  "hash": "0x77110ca845656ed4",
+  "constants": [],
+  "enums": [],
+  "events": [],
+  "functions": [
+    {
+      "id": "SimulationClock.GetAlpha",
+      "name": "GetAlpha",
+      "cpp": "GameEngine::ECS::Script::GetAlpha",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 32,
+      "doc": "The part of a step that the clock holds and this frame does not run, from 0 to 1. Draw a moving object between its pose of the previous step and of the current step by this value.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Float"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.GetFixedDeltaSeconds",
+      "name": "GetFixedDeltaSeconds",
+      "cpp": "GameEngine::ECS::Script::GetFixedDeltaSeconds",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 36,
+      "doc": "The length of one step, in seconds.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Double"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.GetMaxStepsPerFrame",
+      "name": "GetMaxStepsPerFrame",
+      "cpp": "GameEngine::ECS::Script::GetMaxStepsPerFrame",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 40,
+      "doc": "The most steps one frame runs. A longer frame drops the steps over this cap.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "UInt32"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.GetStepInFrame",
+      "name": "GetStepInFrame",
+      "cpp": "GameEngine::ECS::Script::GetStepInFrame",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 27,
+      "doc": "The number of the current step in this frame, from 1; 0 before the first step.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "UInt32"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.GetStepsThisFrame",
+      "name": "GetStepsThisFrame",
+      "cpp": "GameEngine::ECS::Script::GetStepsThisFrame",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 23,
+      "doc": "The steps this frame runs.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "UInt32"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.GetTick",
+      "name": "GetTick",
+      "cpp": "GameEngine::ECS::Script::GetTick",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 19,
+      "doc": "The steps the clock began since it started. During a step, the number of that step.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "UInt64"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.GetTimeScale",
+      "name": "GetTimeScale",
+      "cpp": "GameEngine::ECS::Script::GetTimeScale",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 44,
+      "doc": "The speed of simulated time against the frame time: 1 is real time.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Double"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.IsPaused",
+      "name": "IsPaused",
+      "cpp": "GameEngine::ECS::Script::IsPaused",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 49,
+      "doc": "True while the game or the editor's Pause button pauses the clock: no step runs and gameplay time stops.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.Pause",
+      "name": "Pause",
+      "cpp": "GameEngine::ECS::Script::Pause",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 73,
+      "doc": "Pauses the clock for the game: no step runs and gameplay time stops. The time scale stays. The pause starts when the clock next advances, at the start of the system pass: the next frame from a C# system, the same frame from code before the pass. One Resume ends any number of Pause calls.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.Resume",
+      "name": "Resume",
+      "cpp": "GameEngine::ECS::Script::Resume",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 79,
+      "doc": "Removes the game's pause, however many times Pause was called. The clock runs again when it next advances, at the start of the system pass: the next frame from a C# system, the same frame from code before the pass. The clock stays paused while the editor's Pause button pauses it.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": []
+    },
+    {
+      "id": "SimulationClock.SetFixedDeltaSeconds",
+      "name": "SetFixedDeltaSeconds",
+      "cpp": "GameEngine::ECS::Script::SetFixedDeltaSeconds",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 55,
+      "doc": "Sets the length of one step, in seconds. The clock uses it when it next advances, at the start of the system pass: the next frame from a C# system, the same frame from code before the pass. Returns false and keeps the step for a value of 0 or less, or infinite.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "seconds",
+          "kind": "Double"
+        }
+      ]
+    },
+    {
+      "id": "SimulationClock.SetMaxStepsPerFrame",
+      "name": "SetMaxStepsPerFrame",
+      "cpp": "GameEngine::ECS::Script::SetMaxStepsPerFrame",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 61,
+      "doc": "Sets the most steps one frame runs. A longer frame drops the steps over the cap. The clock uses it when it next advances, at the start of the system pass: the next frame from a C# system, the same frame from code before the pass. Returns false and keeps the cap for 0.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "steps",
+          "kind": "UInt32"
+        }
+      ]
+    },
+    {
+      "id": "SimulationClock.SetTimeScale",
+      "name": "SetTimeScale",
+      "cpp": "GameEngine::ECS::Script::SetTimeScale",
+      "header": "ECS/SimulationClockScriptApi.h",
+      "line": 67,
+      "doc": "Sets the speed of simulated time: 1 is real time, 0.5 is slow motion, 0 stops it. The clock uses it when it next advances, at the start of the system pass: the next frame from a C# system, the same frame from code before the pass. Returns false and keeps the scale for a negative or infinite value.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "scale",
+          "kind": "Double"
+        }
+      ]
+    }
+  ],
+  "handles": [],
+  "records": []
+}

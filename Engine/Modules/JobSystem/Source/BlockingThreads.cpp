@@ -151,7 +151,9 @@ void BlockingThreads::SpawnReservedThread()
 
 void BlockingThreads::ThreadLoop(size_t index)
 {
-    m_Pool.BindBlockingThread(index);
+    // The thread's producers in the global lanes, made before its first job and unbound before they go.
+    WorkStealingThreadPool::LaneProducerTokens laneProducers(m_Pool);
+    m_Pool.BindBlockingThread(index, laneProducers);
 
     char threadName[32];
     std::snprintf(threadName, sizeof(threadName), "Job Blocking #%zu", index);
@@ -167,6 +169,7 @@ void BlockingThreads::ThreadLoop(size_t index)
         // finishes the job it already holds.
         if (m_Pool.IsShuttingDown())
         {
+            m_Pool.UnbindBlockingThread();
             return;
         }
         ChannelJob job = std::move(m_Queue.front());

@@ -23,6 +23,7 @@
 #include "ECS/ECS.h"
 #include "Scripting/ScriptsConfig.h"
 #include "TestTempDir.h"
+#include "Types/Fnv1a.h"
 
 #include <gtest/gtest.h>
 
@@ -108,7 +109,7 @@ TEST_F(EngineComponentRegistrationTests, EveryRegisteredComponentIsKeyedByItsCan
     {
         const ECS::ComponentRegistry::ComponentInfo* info = ECS::ComponentRegistry::GetComponentInfo(name);
         ASSERT_NE(info, nullptr) << name;
-        EXPECT_EQ(info->TypeId, ECS::Hash64(name))
+        EXPECT_EQ(info->TypeId, Hashing::Fnv1a64(name))
             << "'" << name << "' is registered under a spelling other than its canonical type name";
     }
 }

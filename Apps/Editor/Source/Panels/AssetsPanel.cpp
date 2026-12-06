@@ -47,12 +47,24 @@
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/Settings/AxisLayoutSerializer.h"
 #include "EditorContextMenu/EditorContextMenu.h"
+#include "UndoRedo/History/HistoryValueFormatter.h"
+#include "UndoRedo/SelectionStepCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
 namespace GameEngine {
 
 namespace {
 constexpr const char* kListColumnWidthsKey = "ui.assets.list.columnWidths";
+
+// The selected assets as the history row names them: "Rock.material", or "Rock.material and 2 more".
+std::string SelectedAssetNames(const std::vector<std::filesystem::path>& paths)
+{
+    std::vector<std::string> names;
+    names.reserve(paths.size());
+    for (const std::filesystem::path& path : paths)
+        names.push_back(path.filename().string());
+    return Editor::HistoryValueFormatter::ObjectList(names);
+}
 
 // Per-column visibility preference keys for the Assets list view.
 // Name column is always visible; other columns can be toggled.
@@ -1336,58 +1348,11 @@ void AssetsPanel::HandleSelectionChanged(const std::vector<std::filesystem::path
         const std::vector<std::filesystem::path> before = m_LastSelectionPaths;
         const std::vector<std::filesystem::path> after = paths;
 
+        // The selection that the reveal of a created file makes joins the create's step; no other selection does.
         if (before != after)
-        {
-            class AssetsSelectionCommand final : public Editor::IEditorCommand
-            {
-              public:
-                AssetsSelectionCommand(AssetsPanel* panel,
-                                       std::vector<std::filesystem::path> beforePaths,
-                                       std::vector<std::filesystem::path> afterPaths,
-                                       bool* suppressFlag)
-                    : m_Panel(panel)
-                    , m_BeforePaths(std::move(beforePaths))
-                    , m_AfterPaths(std::move(afterPaths))
-                    , m_SuppressFlag(suppressFlag)
-                {
-                }
-
-                const char* GetName() const override { return "Assets Selection"; }
-
-                void Do() override { Redo(); }
-
-                void Undo() override
-                {
-                    if (!m_Panel || !m_SuppressFlag)
-                        return;
-                    *m_SuppressFlag = true;
-                    m_Panel->ApplySelectionFromUndo(m_BeforePaths);
-                    *m_SuppressFlag = false;
-                }
-
-                void Redo() override
-                {
-                    if (!m_Panel || !m_SuppressFlag)
-                        return;
-                    *m_SuppressFlag = true;
-                    m_Panel->ApplySelectionFromUndo(m_AfterPaths);
-                    *m_SuppressFlag = false;
-                }
-
-              private:
-                AssetsPanel* m_Panel = nullptr; // not owned
-                std::vector<std::filesystem::path> m_BeforePaths;
-                std::vector<std::filesystem::path> m_AfterPaths;
-                bool* m_SuppressFlag = nullptr; // not owned
-            };
-
-            auto cmd = std::make_unique<AssetsSelectionCommand>(
-                this,
-                before,
-                after,
-                &m_SuppressSelectionUndo);
-            m_Undo->CommitAlreadyApplied(std::move(cmd));
-        }
+            Editor::CommitSelectionStep<AssetsPanel, std::vector<std::filesystem::path>>(
+                *m_Undo, "Assets Selection", *this, &ApplySelectionStep, before, after, SelectedAssetNames(after),
+                m_Controller ? m_Controller->TakeSelectionJoin(after) : 0);
     }
 
     m_LastSelectionPaths = paths;
@@ -1407,6 +1372,13 @@ void AssetsPanel::SilentlyClearSelection()
     if (m_Controller)
         m_Controller->SetSelectionFromPaths({});
     UpdateAssetPreview();
+}
+
+void AssetsPanel::ApplySelectionStep(AssetsPanel& panel, const std::vector<std::filesystem::path>& paths)
+{
+    panel.m_SuppressSelectionUndo = true;
+    panel.ApplySelectionFromUndo(paths);
+    panel.m_SuppressSelectionUndo = false;
 }
 
 void AssetsPanel::ApplySelectionFromUndo(const std::vector<std::filesystem::path>& paths)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Thumbnails/AssetThumbnailHandler.h"
+#include "Types/FlatMap.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -10,7 +11,6 @@
 #include <functional>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace JobSystem
@@ -28,8 +28,8 @@ namespace GameEngine
 // direct panel requests and for the asset browser's deferred request pump — and
 // does no more there than two filesystem timestamp reads. Decode, downscale and PNG
 // encode run as JobSystem background jobs, at most kMaxDecodesInFlight at a
-// time, and `onReady` is invoked from the job (same contract as
-// VideoThumbnailHandler). The handler owns no threads.
+// time. `onReady` runs on the job, or at once on the calling thread for a current
+// cached copy or a source declined before. The handler owns no threads.
 class TextureThumbnailHandler : public AssetThumbnailHandler
 {
 public:
@@ -93,19 +93,24 @@ public:
     static bool IsDecodableSourceExtension(const std::filesystem::path& assetPath);
 
     // Number of full source decodes begun since process start. A cache hit, a
-    // coalesced request, a declined extension, an oversized source and a
-    // sub-thumbnail-size source all leave it unchanged; it is the cheapest
-    // signal that this handler is not decoding work it already did.
+    // coalesced request, a declined extension, an oversized source and a repeated
+    // request for a declined source leave it unchanged. A small source is decoded
+    // once to verify its pixels before allowing raw-source fallback.
     static uint64_t GetDecodeAttemptCount();
 
     // Whether ThumbnailService may hand this source's RAW path to a small tile
     // request when no cache PNG exists (yet). The raw path means the UI decodes
     // and GPU-uploads the source at FULL resolution for a <=128 px tile, and
     // that texture is retained — so it is only acceptable when the source is
-    // known small: a decode declined for being thumbnail-sized already.
+    // known small and verified decodable.
     // Unsupported formats and pending decodes answer
     // false; the tile keeps its type icon until the PNG callback fires.
     bool AllowsRawSourceFallback(const std::filesystem::path& assetPath) const;
+
+    // True when the current on-disk revision of `assetPath` failed to decode.
+    // Callers at any requested size check this so a known-undecodable image does
+    // not fall back to binding its raw source path.
+    bool IsUndecodable(const std::filesystem::path& assetPath) const;
 
 private:
     using ReadyCallback = std::function<void(const std::string& relPath)>;
@@ -115,19 +120,20 @@ private:
     enum class Outcome
     {
         Written,   // cache file is present and current
-        Declined,  // a property of this source revision: undecodable, too many
-                   // pixels, or already no larger than a thumbnail
-        Retry      // transient: the read raced a writer, or the rename lost and
-                   // left no file. Must not be remembered.
+        Declined,  // this source revision will not be cached: undecodable, too large,
+                   // already thumbnail-sized, or an existing cache file is read-only
+        Retry      // transient: the read raced a writer, or a publish failure left
+                   // no file or a file that is only busy. Must not be remembered.
     };
 
-    // Which property of the source produced a Declined outcome. SmallSource is
-    // the one decline whose raw path is a safe tile stand-in.
+    // Why a source revision was declined. SmallSource is the one decline whose
+    // raw path is a safe tile stand-in.
     enum class DeclineReason
     {
         SmallSource,
         TooLarge,
         Undecodable,
+        CacheUnwritable,
     };
 
     struct DeclineEntry
@@ -146,11 +152,11 @@ private:
         std::vector<ReadyCallback> Callbacks;
     };
 
-    // The cached copy of `assetPath` at `longEdge` (GetOrRequest's tile image or the inline
-    // image): its path when current, else a decode job queued or joined (`*outPending`
-    // true, `onReady` called when it ends) or nothing to do (`*outPending` false).
+    // The cached copy of `assetPath` at `longEdge` (the tile or the inline image): its path when current.
+    // Else `onReady` runs when a decode job ends, or at once with empty for a source declined before.
+    // `*outAnswers` is true when `onReady` runs, now or later; false when there is nothing to do.
     std::string RequestCachedImage(const std::filesystem::path& assetPath, int longEdge,
-                                   ReadyCallback onReady, bool* outPending);
+                                   ReadyCallback onReady, bool* outAnswers);
     // The key of a source's job and decline verdict at `longEdge`.
     static std::string MakeJobKey(const std::filesystem::path& assetPath, int longEdge);
     // The source was declined at `longEdge` for being no larger than it.
@@ -160,6 +166,7 @@ private:
     // PNG. On Declined, `outDeclineReason` (never null) reports why.
     static Outcome GenerateThumbnail(const std::filesystem::path& sourcePath,
                                      const std::filesystem::path& cachePath,
+                                     FileTime sourceTime,
                                      int longEdge,
                                      DeclineReason* outDeclineReason);
 
@@ -180,13 +187,13 @@ private:
     mutable std::mutex m_Mutex;
     std::filesystem::path m_CacheRoot;
     std::deque<std::string> m_Queue;            // keys awaiting a decode, FIFO
-    std::unordered_map<std::string, Job> m_Jobs; // key -> queued or running job
+    FlatMap<std::string, Job> m_Jobs; // key -> queued or running job
     // Sources this handler has decided not to thumbnail, against the source
     // timestamp that produced the decision. Without it a corrupt or oversized
     // file would be re-read on every navigation, since a decline writes no cache
     // file to short-circuit the next request; with the timestamp, editing the
     // source reopens the decision instead of freezing it for the session.
-    std::unordered_map<std::string, DeclineEntry> m_Declined;
+    FlatMap<std::string, DeclineEntry> m_Declined;
     // Decode jobs published and not yet returned, bounded by
     // kMaxDecodesInFlight. Counted under m_Mutex together with the queue, so a
     // source pushed while a job is deciding whether to exit is never stranded.

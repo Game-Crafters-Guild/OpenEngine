@@ -11,6 +11,7 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 
 #include <cmath>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace GameEngine::Engine::Renderer

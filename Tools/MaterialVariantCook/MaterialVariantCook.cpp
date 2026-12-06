@@ -12,7 +12,8 @@
 //                         [--scan <dir> [--scan-alias <alias>]]... [--verify]
 //                         [--web --shadercook <shadercook.py>]
 //                         [--particle-row <variant>] [--jobs <count>]
-//                         [--reuse-cache <dir>]
+//                         [--reuse-cache <dir>] [--world-pass-reach <file>]
+//                         [--mesh-layouts <file>]
 //
 // The cache root defaults to <project>/.Cache/Shaders — the location the
 // runtime probes — so the cooked tree ships by copying the project.
@@ -94,9 +95,12 @@
 #include "TerrainGrass/GrassComputePrograms.h"
 #include "TerrainGrass/GrassDrawMode.h"
 #include "TerrainGrass/GrassMaterialKeywords.h"
+#include "Ocean/OceanPlanarReflection.h"
 #include "Ocean/OceanSurfaceMaterial.h"
 #include "Platform/Process.h"
 #include "Types/PathUtils.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/StringUtils.h"
 #include "CookWorkers.h"
 #include "WebWgslCook.h"
@@ -112,9 +116,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -129,6 +134,9 @@ namespace
 using GameEngine::Tools::MaterialCook::VariantRequest;
 using GameEngine::Tools::MaterialCook::ImportedMeshMaterialTarget;
 using GameEngine::Tools::MaterialCook::kDepthMaskRows;
+// The table cannot include the engine's headers, so the cook pins its depth rows to the recorder's keywords here.
+static_assert(GameEngine::Tools::MaterialCook::kDepth == GameEngine::Engine::Renderer::kEntityDepthPassKeywords,
+              "the cook's depth rows must key the heads the entity depth recorder asks for");
 using GameEngine::Tools::MaterialCook::kImportedMeshMaterialTargets;
 using GameEngine::Tools::MaterialCook::kForwardColor;
 using GameEngine::Tools::MaterialCook::kForwardColorIbl;
@@ -158,6 +166,15 @@ struct Options
     size_t Jobs = 0;
     // The one particle request-set row each particle shape cooks under --particle-row.
     std::optional<VariantRequest> ParticleRow;
+    // The world passes the project's content reaches (--world-pass-reach), cooked beside the mesh table's rows.
+    std::vector<WorldPassViewReach> WorldPassReach;
+    // The file WorldPassReach was read from; the cook record names it.
+    fs::path WorldPassReachFile;
+    // The (material, vertex layout) pairs the shipped meshes draw (--mesh-layouts): the prewarm warms each pair's
+    // material on the pair's layout too. A web cook makes no prewarm rows and so uses none.
+    std::vector<MeshLayoutPair> MeshLayoutPairs;
+    // The file MeshLayoutPairs was read from; the cook record names it.
+    fs::path MeshLayoutsFile;
     // A shader cache whose programs the cook takes instead of compiling them again.
     std::optional<fs::path> ReuseCache;
 };
@@ -218,6 +235,33 @@ std::vector<MaterialKeyword> PrewarmedWorldPasses(const std::vector<VariantReque
     return worldPasses;
 }
 
+// The world passes the prewarm draws without a camera prepass: the asset preview's, and the planar mirror's of each
+// reached state of a world pass whose views can hold an ocean (Ocean::PlanarReflectionWorldPassKeywords). The mirror
+// keeps the sky light of the view it reflects, so each sky light twin of the state gives one (SkyLightTwinKeywords).
+std::vector<MaterialKeyword> PrewarmedPassesWithoutPrepass(std::span<const WorldPassViewReach> reaches)
+{
+    std::vector<MaterialKeyword> passes(std::begin(Engine::Renderer::kPrewarmPassesWithoutPrepass),
+                                        std::end(Engine::Renderer::kPrewarmPassesWithoutPrepass));
+    for (const WorldPassViewReach& reach : reaches)
+    {
+        if (!reach.PlanarReflectionPass)
+            continue;
+        for (const WorldPassViewState& state : ReachedWorldPassViewStates(reach))
+        {
+            const MaterialKeyword declaring = ComposeWorldPassViewKeywords(reach.PassKeywords, state);
+            for (const MaterialKeyword declaringWithSkyLight :
+                 GameEngine::Tools::MaterialCook::SkyLightTwinKeywords(declaring))
+            {
+                const MaterialKeyword mirror = Ocean::PlanarReflectionWorldPassKeywords(
+                    declaringWithSkyLight, declaring & MaterialKeyword::HeightFog);
+                if (std::find(passes.begin(), passes.end(), mirror) == passes.end())
+                    passes.push_back(mirror);
+            }
+        }
+    }
+    return passes;
+}
+
 // The registration key the runtime prewarms `target` from (MaterialSystem::DeriveRegistrationVariantKey):
 // the document's own keywords and the vertex modifier's form, on the standard mesh layout. Registration
 // gives a graph surface that reads tangents the tangent layout; the build composes the tangent layout
@@ -229,7 +273,7 @@ ShaderVariantKey PrewarmBaseKey(const CookTarget& target, const MaterialBuildCon
     const MaterialDocument& document = target.Builder.GetDocument();
     ShaderVariantKey key = Engine::Renderer::DeriveBaseVariantKey(document);
     key.vertexFlags = VertexAttributeFlags::StandardMesh;
-    ApplyVertexModifierKeyword(key, document.vertexModifier, target.MaterialPath.parent_path(), context);
+    ApplyVertexModifierKeyword(key, document, target.MaterialPath.parent_path(), context);
     const auto heightMap = document.textures.find(kParallaxHeightMapSlot);
     if (heightMap != document.textures.end() && !heightMap->second.empty())
         key.materialKeywords |= MaterialKeyword::Parallax;
@@ -238,46 +282,94 @@ ShaderVariantKey PrewarmBaseKey(const CookTarget& target, const MaterialBuildCon
     return key;
 }
 
-// Adds every key the runtime's prewarm of `target` asks for (MaterialPrewarmVariantKeys) under each
-// of `worldPasses` (PrewarmedWorldPasses) that `rows` lacks: the LOD-crossfade tails of the colour,
-// asset preview and camera-prepass draws, the depth heads, and the registration's own layout. The
-// rule stays in MaterialPrewarmVariantKeys; the table declares the per-view world passes it is applied
-// under. A world pass with a per-view keyword the transmissive pass draws without gets no
-// scene-colour-grab key (kPerViewKeywordsWithoutSceneColorGrab).
+// Adds each key that the runtime's prewarm of `target` (MaterialPrewarmVariantKeys) asks for under each of
+// `worldPasses`, with `passesWithoutPrepass` as its passes drawn without a prepass, that `rows` lacks. A world pass
+// with a per-view keyword the transmissive pass draws without gets no scene-color-grab key.
 void AddPrewarmVariants(std::vector<VariantRequest>& rows, const CookTarget& target,
-                        const MaterialBuildContext& context, const std::vector<MaterialKeyword>& worldPasses)
+                        const MaterialBuildContext& context, const std::vector<MaterialKeyword>& worldPasses,
+                        std::span<const MaterialKeyword> passesWithoutPrepass,
+                        std::span<const VertexAttributeFlags> meshLayouts)
 {
     const MaterialDocument& document = target.Builder.GetDocument();
-    const ShaderVariantKey base = PrewarmBaseKey(target, context);
-    for (const MaterialKeyword worldPass : worldPasses)
+    // The fixed layouts and the shipped meshes' own. A mesh registers the material on its own layout, so each of
+    // those layouts also takes the registration key.
+    std::vector<VertexAttributeFlags> layouts(std::begin(Engine::Renderer::kPrewarmMeshLayouts),
+                                              std::end(Engine::Renderer::kPrewarmMeshLayouts));
+    layouts.insert(layouts.end(), meshLayouts.begin(), meshLayouts.end());
+    std::vector<ShaderVariantKey> bases = {PrewarmBaseKey(target, context)};
+    for (const VertexAttributeFlags layout : meshLayouts)
     {
-        const bool drawnWithoutTheGrab =
-            (worldPass & kPerViewKeywordsWithoutSceneColorGrab) != MaterialKeyword::None;
-        for (const ShaderVariantKey& key : Engine::Renderer::MaterialPrewarmVariantKeys(
-                 base, worldPass, document.customVertexShader, Engine::Renderer::DeriveRenderedAlphaMode(document),
-                 document.ignoreVertexColor))
+        bases.push_back(bases.front());
+        bases.back().vertexFlags = layout;
+    }
+    for (const ShaderVariantKey& base : bases)
+    {
+        for (const MaterialKeyword worldPass : worldPasses)
         {
-            if (drawnWithoutTheGrab && HasKeyword(key.materialKeywords, MaterialKeyword::SceneColorGrab))
-                continue;
-            if (std::any_of(rows.begin(), rows.end(), [&](const VariantRequest& row)
-                            { return row.PassKeywords == key.materialKeywords && row.VertexFlags == key.vertexFlags; }))
-                continue;
-            char name[64];
-            std::snprintf(name, sizeof(name), "prewarm-0x%llx+layout-0x%x",
-                          static_cast<unsigned long long>(key.materialKeywords),
-                          static_cast<unsigned>(key.vertexFlags));
-            rows.push_back({name, key.materialKeywords, key.vertexFlags});
+            const bool drawnWithoutTheGrab =
+                (worldPass & kPerViewKeywordsWithoutSceneColorGrab) != MaterialKeyword::None;
+            for (const ShaderVariantKey& key : Engine::Renderer::MaterialPrewarmVariantKeys(
+                     base, worldPass, document.customVertexShader, Engine::Renderer::DeriveRenderedAlphaMode(document),
+                     document.ignoreVertexColor, layouts, passesWithoutPrepass))
+            {
+                if (drawnWithoutTheGrab && HasKeyword(key.materialKeywords, MaterialKeyword::SceneColorGrab))
+                    continue;
+                if (std::any_of(rows.begin(), rows.end(), [&](const VariantRequest& row)
+                                { return row.PassKeywords == key.materialKeywords && row.VertexFlags == key.vertexFlags; }))
+                    continue;
+                char name[32];
+                std::snprintf(name, sizeof(name), "prewarm-0x%llx",
+                              static_cast<unsigned long long>(key.materialKeywords));
+                rows.push_back({name + GameEngine::Tools::MaterialCook::MeshLayoutSuffix(key.vertexFlags),
+                                key.materialKeywords, key.vertexFlags});
+            }
         }
     }
 }
 
-std::vector<VariantRequest> VariantsFor(const CookTarget& target, const MaterialBuildContext& context, bool web)
+// The material name the export's mesh layout pairs give `target` (MeshLayoutPair::Material): a project material's
+// identity key, or ImportedMeshMaterialName for the stand-in of an alpha mode. Empty for any other target.
+std::string MeshLayoutMaterialName(const CookTarget& target, const MaterialBuildContext& context)
+{
+    if (target.ImportedMeshMaterial)
+        return ImportedMeshMaterialName(target.Builder.GetDocument().alphaMode);
+    if (target.Prewarmed)
+        return MaterialSourceIdentityKey(target.MaterialPath, context);
+    return {};
+}
+
+// The layouts `pairs` name for `target`, sorted, each once.
+std::vector<VertexAttributeFlags> TargetMeshLayouts(const CookTarget& target, const MaterialBuildContext& context,
+                                                    std::span<const MeshLayoutPair> pairs)
+{
+    const std::string name = MeshLayoutMaterialName(target, context);
+    std::vector<VertexAttributeFlags> layouts;
+    if (name.empty())
+        return layouts;
+    for (const MeshLayoutPair& pair : pairs)
+        if (pair.Material == name && std::find(layouts.begin(), layouts.end(), pair.Layout) == layouts.end())
+            layouts.push_back(pair.Layout);
+    std::sort(layouts.begin(), layouts.end());
+    return layouts;
+}
+
+// `meshLayouts` are the layouts beyond the table's four that shipped meshes draw `target` with (TargetMeshLayouts):
+// the prewarm makes the target's keys on them too, by the run time's own rule. `passesWithoutPrepass` is
+// PrewarmedPassesWithoutPrepass of `worldPassReach`.
+std::vector<VariantRequest> VariantsFor(const CookTarget& target, const MaterialBuildContext& context, bool web,
+                                        std::span<const WorldPassViewReach> worldPassReach,
+                                        std::span<const MaterialKeyword> passesWithoutPrepass,
+                                        std::span<const VertexAttributeFlags> meshLayouts)
 {
     const MaterialDocument& document = target.Builder.GetDocument();
     auto rows = GameEngine::Tools::MaterialCook::SelectVariantRequests(
         kMeshVariants, target.Variants, kDepthMaskRows, document.alphaMode);
+    // A target with its own rows draws only those; a mesh material draws in every world pass the project reaches.
+    if (target.Variants.empty())
+        GameEngine::Tools::MaterialCook::AddReachedWorldPassVariants(rows, worldPassReach);
     if (target.ExpandsOptionalPasses)
         GameEngine::Tools::MaterialCook::ExpandOptionalPassVariants(rows);
+    GameEngine::Tools::MaterialCook::ExpandSkyLightVariants(rows);
     const std::vector<MaterialKeyword> worldPasses = PrewarmedWorldPasses(rows);
     const auto heightMap = document.textures.find(kParallaxHeightMapSlot);
     const bool bindsHeightMap =
@@ -289,7 +381,7 @@ std::vector<VariantRequest> VariantsFor(const CookTarget& target, const Material
     GameEngine::Tools::MaterialCook::AddMaterialKeywords(rows, materialKeywords);
     // A web cook keeps its declared rows: a browser's cook translates every row to WGSL.
     if (!web && target.Prewarmed)
-        AddPrewarmVariants(rows, target, context, worldPasses);
+        AddPrewarmVariants(rows, target, context, worldPasses, passesWithoutPrepass, meshLayouts);
     // Last, so every colour row gets its vertex-colour twin: the declared rows, the grab and relief rows,
     // and the prewarm's crossfade tails, which a mesh with a COLOR_0 stream draws with it too.
     GameEngine::Tools::MaterialCook::ExpandVertexColorVariants(
@@ -327,7 +419,7 @@ bool ResolveScanAlias(ScanRoot& scan, std::string& error)
     const std::string alias = scan.GivenAlias ? *scan.GivenAlias : ManifestAlias(scan.Path);
     if (!scan.GivenAlias && alias.empty())
     {
-        error = "--scan " + scan.Path.string() +
+        error = "--scan " + PathToUtf8(scan.Path) +
                 ": no package manifest names this folder as its package's assets folder, so the "
                 "alias the runtime mounts it under is unknown; pass --scan-alias <alias>";
         return false;
@@ -335,7 +427,7 @@ bool ResolveScanAlias(ScanRoot& scan, std::string& error)
     scan.Alias = AssetPathSyntax::NormalizeAssetSourceAlias(alias);
     if (!AssetPathSyntax::IsValidAssetSourceAlias(scan.Alias))
     {
-        error = "--scan " + scan.Path.string() + ": the alias '" + alias +
+        error = "--scan " + PathToUtf8(scan.Path) + ": the alias '" + alias +
                 "' is not a valid source alias; an alias is lower-cased and must be non-empty "
                 "and use only letters, digits, '-' and '_'";
         return false;
@@ -343,18 +435,66 @@ bool ResolveScanAlias(ScanRoot& scan, std::string& error)
     return true;
 }
 
-bool ParseOptions(int argc, char** argv, Options& out, std::string& error)
+// True when the material build can take `path`. The build hands source and package paths on as path::string()
+// text, which on Windows is in the system code page and throws for a name that the code page cannot spell.
+bool MaterialBuildCanCarry(const fs::path& path)
 {
-    for (int i = 1; i < argc; ++i)
+    try
     {
-        const std::string arg = argv[i];
-        auto value = [&](auto& dst) {
-            if (i + 1 >= argc)
+        static_cast<void>(path.string());
+        return true;
+    }
+    catch (const std::system_error&)
+    {
+        return false;
+    }
+}
+
+// False, with `error` set, for the first option whose path the material build cannot take. The reach file and
+// the mesh layouts file are not among them: the tool reads them itself.
+bool CheckMaterialBuildCanCarry(const Options& options, std::string& error)
+{
+    std::vector<std::pair<std::string_view, const fs::path*>> paths{
+        {"--project", &options.Project}, {"--engine-shaders", &options.EngineShaders}, {"--cache", &options.Cache}};
+    for (const fs::path& directory : options.PackageShaders)
+        paths.emplace_back("--package-shaders", &directory);
+    for (const ScanRoot& scan : options.ScanRoots)
+        paths.emplace_back("--scan", &scan.Path);
+    if (options.ReuseCache)
+        paths.emplace_back("--reuse-cache", &*options.ReuseCache);
+    for (const auto& [option, path] : paths)
+    {
+        // A relative path is checked, and named, as the absolute path that the material build is given.
+        std::error_code ec;
+        const fs::path absolute = fs::absolute(*path, ec);
+        const fs::path& checked = ec ? *path : absolute;
+        if (MaterialBuildCanCarry(checked))
+            continue;
+        error = std::string(option) + " " + PathToUtf8(checked) +
+                ": the material build cannot read a path with a name that the system code page cannot spell; "
+                "move it to a folder whose names use only characters of the code page";
+        return false;
+    }
+    return true;
+}
+
+// `args` are UTF-8 on every platform, without the program name, so a path option is read with PathFromUtf8.
+bool ParseOptions(const std::vector<std::string>& args, Options& out, std::string& error)
+{
+    for (std::size_t i = 0; i < args.size(); ++i)
+    {
+        const std::string& arg = args[i];
+        auto value = [&i, &args, &arg, &error](auto& dst) {
+            if (i + 1 >= args.size())
             {
                 error = arg + " needs a value";
                 return false;
             }
-            dst = argv[++i];
+            const std::string& text = args[++i];
+            if constexpr (std::is_same_v<std::decay_t<decltype(dst)>, fs::path>)
+                dst = PathFromUtf8(text);
+            else
+                dst = text;
             return true;
         };
         if (arg == "--project")
@@ -432,7 +572,7 @@ bool ParseOptions(int argc, char** argv, Options& out, std::string& error)
             if (!value(name)) return false;
             const auto rows = Particles::ParticleRenderVariants();
             const auto row = std::find_if(rows.begin(), rows.end(),
-                                          [&](const Particles::ParticleRenderVariant& r) { return r.Name == name; });
+                                          [&name](const Particles::ParticleRenderVariant& r) { return r.Name == name; });
             if (row == rows.end())
             {
                 error = "--particle-row " + name +
@@ -441,6 +581,30 @@ bool ParseOptions(int argc, char** argv, Options& out, std::string& error)
                 return false;
             }
             out.ParticleRow = VariantRequest{row->Name, row->PassKeywords, row->VertexFlags};
+        }
+        else if (arg == "--world-pass-reach")
+        {
+            fs::path file;
+            if (!value(file)) return false;
+            out.WorldPassReach = ReadWorldPassViewReachFile(file, error);
+            out.WorldPassReachFile = file;
+            if (!error.empty())
+            {
+                error = "--world-pass-reach: " + error;
+                return false;
+            }
+        }
+        else if (arg == "--mesh-layouts")
+        {
+            fs::path file;
+            if (!value(file)) return false;
+            out.MeshLayoutPairs = ReadMeshLayoutPairsFile(file, error);
+            out.MeshLayoutsFile = file;
+            if (!error.empty())
+            {
+                error = "--mesh-layouts: " + error;
+                return false;
+            }
         }
         else
         {
@@ -456,22 +620,23 @@ bool ParseOptions(int argc, char** argv, Options& out, std::string& error)
     }
     if (!fs::is_directory(out.Project))
     {
-        error = "not a directory: " + out.Project.string();
+        error = "not a directory: " + PathToUtf8(out.Project);
         return false;
     }
-    std::unordered_set<std::string> aliases{std::string(kAssetSourceAliasProject)};
+    FlatSet<std::string> aliases;
+    aliases.Insert(std::string(kAssetSourceAliasProject));
     for (ScanRoot& scan : out.ScanRoots)
     {
         if (!fs::is_directory(scan.Path))
         {
-            error = "not a directory: " + scan.Path.string();
+            error = "not a directory: " + PathToUtf8(scan.Path);
             return false;
         }
         if (!ResolveScanAlias(scan, error))
             return false;
-        if (!aliases.insert(scan.Alias).second)
+        if (!aliases.Insert(scan.Alias))
         {
-            error = "--scan " + scan.Path.string() + ": the alias '" + scan.Alias +
+            error = "--scan " + PathToUtf8(scan.Path) + ": the alias '" + scan.Alias +
                     "' is already taken (the --project root is 'project'); name this root "
                     "with --scan-alias <alias>, the alias the runtime mounts it under";
             return false;
@@ -479,7 +644,7 @@ bool ParseOptions(int argc, char** argv, Options& out, std::string& error)
     }
     if (!fs::is_directory(out.EngineShaders))
     {
-        error = "not a directory: " + out.EngineShaders.string();
+        error = "not a directory: " + PathToUtf8(out.EngineShaders);
         return false;
     }
     if (out.Web && out.ShaderCookScript.empty())
@@ -489,12 +654,12 @@ bool ParseOptions(int argc, char** argv, Options& out, std::string& error)
     }
     if (!out.ShaderCookScript.empty() && !fs::is_regular_file(out.ShaderCookScript))
     {
-        error = "not a file: " + out.ShaderCookScript.string();
+        error = "not a file: " + PathToUtf8(out.ShaderCookScript);
         return false;
     }
     if (out.ReuseCache && !fs::is_directory(*out.ReuseCache))
     {
-        error = "not a directory: " + out.ReuseCache->string();
+        error = "not a directory: " + PathToUtf8(*out.ReuseCache);
         return false;
     }
     if (out.Cache.empty())
@@ -502,7 +667,7 @@ bool ParseOptions(int argc, char** argv, Options& out, std::string& error)
     if (out.ReuseCache &&
         AssetPaths::NormalizeMountRoot(*out.ReuseCache) == AssetPaths::NormalizeMountRoot(out.Cache))
     {
-        error = "--reuse-cache " + out.ReuseCache->string() +
+        error = "--reuse-cache " + PathToUtf8(*out.ReuseCache) +
                 ": this is the cook's own cache; name the cache the editor compiled into";
         return false;
     }
@@ -559,14 +724,20 @@ std::vector<fs::path> MaterialsToCook(const Options& options)
 // Ocean::kOceanSurfacePassKeywords: "ocean-forward" plus a suffix per keyword it carries.
 std::string OceanForwardVariantLabel(MaterialKeyword passKeywords)
 {
-    static_assert(Ocean::kOceanSurfacePassKeywords ==
-                      (MaterialKeyword::HeightFog | MaterialKeyword::SSSRNormalRoughness),
+    static_assert(Ocean::kOceanSurfacePassKeywords == (MaterialKeyword::HeightFog |
+                                                       MaterialKeyword::SSSRNormalRoughness |
+                                                       MaterialKeyword::SkyLightSphere |
+                                                       MaterialKeyword::SkyLightFlatHeight),
                   "name every ocean surface pass keyword in its cook label");
     std::string label = "ocean-forward";
     if (HasKeyword(passKeywords, MaterialKeyword::HeightFog))
         label += "-fog";
     if (HasKeyword(passKeywords, MaterialKeyword::SSSRNormalRoughness))
         label += "-reflections";
+    if (HasKeyword(passKeywords, MaterialKeyword::SkyLightSphere))
+        label += "-sphere";
+    if (HasKeyword(passKeywords, MaterialKeyword::SkyLightFlatHeight))
+        label += "-flat-height";
     return label;
 }
 
@@ -602,7 +773,8 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
     {
         MaterialDocument document = MaterialDocument::CreateDefaultPBR(imported.DocumentName);
         document.alphaMode = imported.AlphaMode;
-        targets.push_back({imported.Name, cacheRoot / "Synthetic" / imported.File, std::move(document),
+        targets.push_back({ImportedMeshMaterialName(imported.AlphaMode), cacheRoot / "Synthetic" / imported.File,
+                           std::move(document),
                            std::vector<VariantRequest>(imported.Rows.begin(), imported.Rows.end()), true, true,
                            true});
     }
@@ -652,6 +824,10 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
         for (std::size_t index = 0u; index < setCount; ++index)
         {
             const MaterialKeyword passKeywords = Ocean::OceanSurfacePassKeywordSet(index);
+            // A pass takes at most one sky light keyword (ImageBasedLightingFeature::DecideSkyLightPassKeyword).
+            if (HasKeyword(passKeywords, MaterialKeyword::SkyLightSphere) &&
+                HasKeyword(passKeywords, MaterialKeyword::SkyLightFlatHeight))
+                continue;
             ocean.Variants.push_back(
                 {OceanForwardVariantLabel(passKeywords), base | passKeywords, VertexAttributeFlags::None});
         }
@@ -701,9 +877,14 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
                                     base | MaterialKeyword::DDGI | MaterialKeyword::GTAO |
                                         MaterialKeyword::SSSRNormalRoughness,
                                     VertexAttributeFlags::None});
-        // The height fog re-keys the colour pass the same way, in the shipped templates on its own.
+        // The height fog re-keys the colour pass the same way: on its own, and with an AO volume
+        // (kAmbientOcclusionAndHeightFogView).
         terrain.Variants.push_back({"cbt-forward-fog", base | MaterialKeyword::HeightFog,
                                     VertexAttributeFlags::None});
+        terrain.Variants.push_back(
+            {"cbt-forward-gtao-fog",
+             Rendering::ComposeWorldPassViewKeywords(base, GameEngine::Tools::MaterialCook::kAmbientOcclusionAndHeightFogView),
+             VertexAttributeFlags::None});
         targets.push_back(std::move(terrain));
     }
 
@@ -932,6 +1113,8 @@ struct RowBuild
     std::string PackagePath;
     // The key the program index addresses this row's program by (MaterialBuildResult::programIndexKey).
     uint64_t ProgramIndexKey = 0;
+    // The device shader inputs this row's program reads (MaterialBuildResult::programIndexDeviceInputs).
+    DeviceShaderInputMask ProgramIndexDeviceInputs = 0;
     // The files the build read (MaterialBuildResult::includeClosurePaths): the index records them.
     std::vector<std::string> SourcePaths;
     std::string VertexSource;
@@ -940,14 +1123,63 @@ struct RowBuild
     std::vector<fs::path> IncludeRoots;
 };
 
+// `pairVariants` gets the count of rows that `meshLayoutPairs` add: each paired target's rows less its rows
+// without its layouts.
 std::vector<CookRow> CookRows(const std::vector<CookTarget>& targets, const MaterialBuildContext& context,
-                              bool web)
+                              bool web, std::span<const WorldPassViewReach> worldPassReach,
+                              std::span<const MeshLayoutPair> meshLayoutPairs, size_t& pairVariants)
 {
     std::vector<CookRow> rows;
+    pairVariants = 0;
+    const std::vector<MaterialKeyword> passesWithoutPrepass = PrewarmedPassesWithoutPrepass(worldPassReach);
     for (const CookTarget& target : targets)
-        for (VariantRequest& variant : VariantsFor(target, context, web))
+    {
+        const std::vector<VertexAttributeFlags> layouts = TargetMeshLayouts(target, context, meshLayoutPairs);
+        std::vector<VariantRequest> variants =
+            VariantsFor(target, context, web, worldPassReach, passesWithoutPrepass, layouts);
+        if (!layouts.empty())
+            pairVariants +=
+                variants.size() - VariantsFor(target, context, web, worldPassReach, passesWithoutPrepass, {}).size();
+        for (VariantRequest& variant : variants)
             rows.push_back({&target, std::move(variant)});
+    }
     return rows;
+}
+
+// The materials of `pairs` that no target has (MeshLayoutMaterialName), sorted, each once. The export and the cook
+// name such a material differently, so its draws on those layouts compile at run time.
+std::vector<std::string> UnmatchedMeshLayoutMaterials(const std::vector<CookTarget>& targets,
+                                                      const MaterialBuildContext& context,
+                                                      std::span<const MeshLayoutPair> pairs)
+{
+    std::vector<std::string> names;
+    for (const CookTarget& target : targets)
+        names.push_back(MeshLayoutMaterialName(target, context));
+    std::ranges::sort(names);
+    std::vector<std::string> unmatched;
+    for (const MeshLayoutPair& pair : pairs)
+        if (!std::ranges::binary_search(names, pair.Material))
+            unmatched.push_back(pair.Material);
+    std::ranges::sort(unmatched);
+    unmatched.erase(std::unique(unmatched.begin(), unmatched.end()), unmatched.end());
+    return unmatched;
+}
+
+// One warning for the pairs whose material no target has: their count and the first names.
+void WarnUnmatchedMeshLayoutMaterials(const std::vector<std::string>& unmatched)
+{
+    if (unmatched.empty())
+        return;
+    constexpr size_t kNamesShown = 3;
+    std::string names;
+    for (size_t i = 0; i < std::min(unmatched.size(), kNamesShown); ++i)
+        names += (i == 0 ? "" : ", ") + unmatched[i];
+    if (unmatched.size() > kNamesShown)
+        names += ", ...";
+    std::cerr << "MaterialVariantCook: warning: " << unmatched.size()
+              << " material(s) of the mesh layout pairs match no material of this cook, so their draws on those "
+                 "layouts compile at run time: "
+              << names << "\n";
 }
 
 RowBuild BuildRow(const CookRow& row, bool web)
@@ -955,7 +1187,7 @@ RowBuild BuildRow(const CookRow& row, bool web)
     MaterialBuildResult result = row.Target->Builder.Build(
         ShaderSourceKind::SpirV, row.Variant.PassKeywords, row.Variant.VertexFlags);
     RowBuild build{result.success, std::move(result.errors), std::move(result.generatedShaderPkgPath),
-                   result.programIndexKey, std::move(result.includeClosurePaths)};
+                   result.programIndexKey, result.programIndexDeviceInputs, std::move(result.includeClosurePaths)};
     if (web)
     {
         build.VertexSource = std::move(result.composedVertexSource);
@@ -1017,7 +1249,34 @@ std::optional<ShaderProgramIndex::Entry> ProgramIndexEntry(const RowBuild& build
         return std::nullopt;
     const fs::path relative =
         AssetPaths::NormalizeMountRoot(packagePath).lexically_relative(AssetPaths::NormalizeMountRoot(cache));
-    return ShaderProgramIndex::Entry{build.ProgramIndexKey, relative.generic_string()};
+    return ShaderProgramIndex::Entry{build.ProgramIndexKey, relative.generic_string(), build.ProgramIndexDeviceInputs};
+}
+
+// The summary of the devices the program index serves: those that compile for its compile inputs and have the device
+// shader inputs the cook's device had. A device without one of those inputs compiles the variants that read it at
+// first use: the line counts them for each input.
+std::string ProgramIndexServedDevicesLine(const std::vector<ShaderProgramIndex::Entry>& entries)
+{
+    const DeviceShaderInputMask cooked = AvailableDeviceShaderInputs();
+    std::string line =
+        "the program index serves devices that compile for '" + ShaderProgramIndex::CurrentCompileInputs() + "'";
+    if (cooked == 0)
+        return line;
+    line += " with " + DeviceShaderInputNames(cooked) +
+            "; a device without one of them compiles the variants that read it at first use, once on each machine:";
+    std::string separator = " ";
+    for (const DeviceShaderInput& input : kDeviceShaderInputs)
+    {
+        if ((cooked & input.Bit) == 0)
+            continue;
+        size_t reading = 0;
+        for (const ShaderProgramIndex::Entry& entry : entries)
+            reading += (entry.DeviceInputs & input.Bit) != 0 ? 1 : 0;
+        line += separator + std::string(input.Capability) + " " + std::to_string(reading) + " of " +
+                std::to_string(entries.size());
+        separator = ", ";
+    }
+    return line;
 }
 
 // Checks the written index the way the runtime reads it: loaded for this cook's compile inputs,
@@ -1045,7 +1304,12 @@ void PrintUsage(std::ostream& out)
            "                           [--scan <dir> [--scan-alias <alias>]]...\n"
            "                           [--verify] [--web --shadercook <path>]\n"
            "                           [--particle-row <variant>] [--jobs <count>]\n"
-           "                           [--reuse-cache <dir>]\n"
+           "                           [--reuse-cache <dir>] [--world-pass-reach <file>]\n"
+           "                           [--mesh-layouts <file>]\n"
+           "--world-pass-reach names the export's list of the world passes the\n"
+           "project reaches; each mesh material also cooks the rows of those passes.\n"
+           "--mesh-layouts names the export's list of (material, vertex layout) pairs\n"
+           "the shipped meshes draw; a desktop cook warms each material on its layouts.\n"
            "--jobs bounds how many variants compile, and under --web how many WGSL\n"
            "translations run, at once (default: one per hardware thread).\n"
            "--scan-alias names the --scan root before it in generated graph surface\n"
@@ -1056,25 +1320,31 @@ void PrintUsage(std::ostream& out)
            "is 'project'.\n";
 }
 
-} // namespace
-
-int main(int argc, char** argv)
+// `args` are UTF-8, without the program name.
+int RunCook(const std::vector<std::string>& args)
 {
     Logger::Log::Initialize(Logger::Log::Config{});
 
     Options options{};
     std::string error;
-    if (argc == 2 && std::string_view(argv[1]) == "--help")
+    if (args.size() == 1 && args[0] == "--help")
     {
         Logger::Log::Shutdown();
         PrintUsage(std::cout);
         return 0;
     }
-    if (!ParseOptions(argc, argv, options, error))
+    if (!ParseOptions(args, options, error))
     {
         Logger::Log::Shutdown();
         std::cerr << "MaterialVariantCook: " << error << "\n";
         PrintUsage(std::cerr);
+        return 2;
+    }
+    // The arguments are well formed, so the refusal is the last line, with no usage text after it.
+    if (!CheckMaterialBuildCanCarry(options, error))
+    {
+        Logger::Log::Shutdown();
+        std::cerr << "MaterialVariantCook: " << error << "\n";
         return 2;
     }
     if (!ShaderCompileService::IsCompilerAvailable())
@@ -1088,10 +1358,10 @@ int main(int argc, char** argv)
     MaterialBuildContext context{};
     context.AdapterShaderDir = fs::absolute(options.EngineShaders);
     context.ProjectRoots = {fs::absolute(options.Project)};
-    context.AssetSourceRoots.push_back(
-        {std::string(kAssetSourceAliasProject), AssetPaths::NormalizeMountRoot(options.Project)});
+    std::vector<MaterialCookScanRoot> scanRoots;
     for (const ScanRoot& scan : options.ScanRoots)
-        context.AssetSourceRoots.push_back({scan.Alias, AssetPaths::NormalizeMountRoot(scan.Path)});
+        scanRoots.push_back({scan.Path, scan.Alias});
+    context.AssetSourceRoots = MaterialCookAssetSourceRoots(options.Project, scanRoots);
     context.PackageShaderDirs = options.PackageShaders;
     // A project's own Shaders/ dir is a package shader root like any other.
     const fs::path projectShaders = fs::absolute(options.Project) / "Shaders";
@@ -1102,14 +1372,14 @@ int main(int argc, char** argv)
     if (options.ReuseCache)
         context.ReadOnlyCacheRoots = {fs::absolute(*options.ReuseCache)};
 
-    // The compile inputs of the served device class, from the runtime's own FromCapabilities: a desktop has
-    // bindless resources, the interpolation functions and clip distances, a browser has none of them (naga refuses
-    // bindless constructs, WGSL has no interpolateAtOffset, and the web device does not request clip distances).
-    // The runtime refuses a program index cooked with other inputs.
+    // The served device class's compile inputs, from the runtime's FromCapabilities: a desktop has bindless resources,
+    // the interpolation functions, clip distances and fragment quad operations (a Vulkan device without maximal
+    // reconvergence lacks the last, and compiles the programs that read it at first use); a browser has none of them.
     Rendering::RenderingDeviceCapabilities servedDevice{};
     servedDevice.supportsBindlessResources = !options.Web;
     servedDevice.supportsInterpolationFunctions = !options.Web;
     servedDevice.supportsShaderClipDistance = !options.Web;
+    servedDevice.supportsFragmentQuadOperations = !options.Web;
     Rendering::ApplyShaderCompileProfile(Rendering::RendererProfile::FromCapabilities(servedDevice));
     // The SPIR-V target is a compile input too, and a device publishes its own at init
     // (ShaderCompileService::SetMaxSupportedSpirv): 1.6 on Metal and on a Vulkan 1.3 device, which a
@@ -1120,6 +1390,8 @@ int main(int argc, char** argv)
 
     size_t failed = 0;
     MaterialCookRecord record;
+    record.WorldPassReach = options.WorldPassReachFile;
+    record.MeshLayouts = options.MeshLayoutsFile;
     const std::vector<CookTarget> targets =
         CollectTargets(MaterialsToCook(options), context, options.Web,
                        options.ParticleRow, record.Failures);
@@ -1147,12 +1419,15 @@ int main(int argc, char** argv)
     // earlier cook never ships beside programs it does not describe.
     const fs::path programIndexPath = context.CacheRoot / kShaderProgramIndexFileName;
     RemoveMaterialCookOutputs(context.CacheRoot);
-    const std::vector<CookRow> rows = CookRows(targets, context, options.Web);
+    WarnUnmatchedMeshLayoutMaterials(UnmatchedMeshLayoutMaterials(targets, context, options.MeshLayoutPairs));
+    size_t pairVariants = 0;
+    const std::vector<CookRow> rows =
+        CookRows(targets, context, options.Web, options.WorldPassReach, options.MeshLayoutPairs, pairVariants);
     const std::vector<RowBuild> builds = BuildRows(rows, jobs, options.Web);
     size_t reused = 0;
     std::vector<VariantOutcome> outcomes;
     std::vector<Tools::WebWgslCookRequest> wgslRequests;
-    std::unordered_map<std::string, size_t> wgslRequestByPackage;
+    FlatMap<std::string, size_t> wgslRequestByPackage;
     for (size_t index = 0; index < rows.size(); ++index)
     {
         const CookTarget& target = *rows[index].Target;
@@ -1184,10 +1459,9 @@ int main(int argc, char** argv)
         // BuildMaterialToShaderPackage has validated this content key and its
         // include dependencies, so variants that share a package share its
         // translation: it runs once in this run and is never taken from a prior one.
-        if (const auto it = wgslRequestByPackage.find(outcome.PackagePath);
-            it != wgslRequestByPackage.end())
+        if (const size_t* shared = wgslRequestByPackage.Find(outcome.PackagePath))
         {
-            outcome.WgslRequest = it->second;
+            outcome.WgslRequest = *shared;
             outcome.SharesTranslation = true;
             continue;
         }
@@ -1201,7 +1475,7 @@ int main(int argc, char** argv)
         wgsl.Defines = result.Defines;
         wgsl.IncludeRoots = result.IncludeRoots;
         wgsl.DebugName = target.Name + "_" + variant.Name;
-        wgslRequestByPackage.emplace(outcome.PackagePath, outcome.WgslRequest);
+        wgslRequestByPackage.InsertOrAssign(outcome.PackagePath, outcome.WgslRequest);
     }
 
     // No result line prints until the batch ends, so say what is running.
@@ -1214,7 +1488,7 @@ int main(int argc, char** argv)
     size_t cooked = 0;
     size_t webTranslationsReused = 0;
     std::vector<ShaderProgramIndex::Entry> programIndexEntries;
-    std::unordered_set<std::string> programIndexSourceSet;
+    FlatSet<std::string> programIndexSourceSet;
     for (size_t index = 0; index < outcomes.size(); ++index)
     {
         const VariantOutcome& outcome = outcomes[index];
@@ -1241,7 +1515,8 @@ int main(int argc, char** argv)
                 ProgramIndexEntry(builds[index], outcome.PackagePath, context.CacheRoot))
         {
             programIndexEntries.push_back(std::move(*entry));
-            programIndexSourceSet.insert(builds[index].SourcePaths.begin(), builds[index].SourcePaths.end());
+            for (const std::string& source : builds[index].SourcePaths)
+                programIndexSourceSet.Insert(source);
         }
         record.Packages.emplace_back(outcome.PackagePath);
         std::cout << ResultLines("  ok   " + outcome.Label + " -> " + outcome.PackagePath, {});
@@ -1354,6 +1629,10 @@ int main(int argc, char** argv)
     }
     if (verify)
         std::cout << "verify: every cooked variant resolves with no compiler\n";
+    std::cout << "MaterialVariantCook: " << ProgramIndexServedDevicesLine(programIndexEntries) << "\n";
+    if (!options.MeshLayoutPairs.empty())
+        std::cout << "MaterialVariantCook: " << pairVariants << " variant(s) added by "
+                  << options.MeshLayoutPairs.size() << " mesh layout pair(s)\n";
     std::cout << "MaterialVariantCook: " << cooked << " variant(s) cooked from " << targets.size()
               << " material(s) into " << context.CacheRoot << "\n";
     if (options.ReuseCache)
@@ -1369,3 +1648,19 @@ int main(int argc, char** argv)
     }
     return 0;
 }
+
+} // namespace
+
+// RunCook takes the arguments as UTF-8. Windows hands a narrow main its arguments in the ANSI code
+// page, which cannot spell every path, so the wide arguments are converted instead.
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** argv)
+{
+    return RunCook(GameEngine::Utf8Arguments(argc, argv));
+}
+#else
+int main(int argc, char** argv)
+{
+    return RunCook(std::vector<std::string>(argv + 1, argv + argc));
+}
+#endif

@@ -1,16 +1,17 @@
-// The cook usage a material bind writes onto a texture asset (assets.texture.usage), which the
-// import cook compresses by. A material document's textures are an unordered map, so the tag
-// must not depend on which slot binds first. TextureService::DeclareTextureClassification runs
-// the same tag write as a slot bind (BindMaterialTextureRef and UpdateMaterialTextures hand it
-// TextureCookUsageForMaterialSlot); it is the entry point used here because it needs no GPU
-// device and starts no texture load of its own.
+// The cook usage a texture is cooked with (assets.texture.usage), whatever slot binds first. The
+// entry point is DeclareTextureClassification: it widens by a slot bind's rule, needs no GPU device
+// and stores the tag. A material bind records it for the session only.
 
+#include "../Source/Assets/AssetMetaReadCounts.h"
+#include "../Source/Assets/TextureAssetLoadPlan.h"
+#include "Assets/AssetLoadStep.h"
 #include "Assets/AssetManager.h"
 #include "Assets/TextureAsset.h"
 #include "Assets/TextureCook.h"
 #include "Assets/TextureCookActivity.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "Engine/Build/TexturePackageCook.h"
 #include "Engine/Rendering/TextureService.h"
 #include "EngineLogCapture.h"
 #include "Logger/LogSink.h"
@@ -22,6 +23,8 @@
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -136,10 +139,19 @@ class TextureCookUsageTag : public testing::Test
             usage);
     }
 
-    static std::string StoredUsage(const fs::path& path)
+    // The value of `key` that the cook and the upload apply: recorded for the session or stored.
+    static std::string Applied(const fs::path& path, const char* key = kTextureUsageMetaKey)
     {
         std::string value;
-        Assets().GetRegistry().TryGetMetaValue(path, kTextureUsageMetaKey, value);
+        Assets().GetRegistry().TryGetSessionOrStoredMetaValue(path, key, value);
+        return value;
+    }
+
+    // The value of `key` in the project's asset database.
+    static std::string Stored(const fs::path& path, const char* key)
+    {
+        std::string value;
+        Assets().GetRegistry().TryGetMetaValue(path, key, value);
         return value;
     }
 
@@ -150,7 +162,7 @@ class TextureCookUsageTag : public testing::Test
         TextureCookInputs inputs;
         std::string error;
         EXPECT_TRUE(ResolveTextureCookInputs(".tga", [&](const char* key, std::string& value) {
-            return Assets().GetRegistry().TryGetMetaValue(path, key, value);
+            return Assets().GetRegistry().TryGetSessionOrStoredMetaValue(path, key, value);
         }, inputs, error)) << error;
         return ResolveTextureCookOutput(inputs.Settings, false, true, true);
     }
@@ -173,6 +185,40 @@ class TextureCookUsageTag : public testing::Test
         }
         return true;
     }
+
+    // The cook plan a load's steps (TextureAsset::NextLoadStep) hand the texture's decode, with each read they
+    // name done here: the payload from the disk and every other file absent, so the steps take the source's
+    // bytes and key the plan by them. Nullopt when the steps leave the plan to the decode.
+    static std::optional<ResolvedTextureCookPlan> PlanTheStepsHandTheDecode(const GUID& texture)
+    {
+        AssetMetadata metadata;
+        if (!Assets().GetRegistry().TryGetAssetMetadata(texture, metadata))
+        {
+            ADD_FAILURE() << "the texture is not registered";
+            return std::nullopt;
+        }
+        AssetLoadState state;
+        for (size_t batch = 0; batch <= kMaxBatchesPerLoad; ++batch)
+        {
+            const AssetLoadStep step = TextureAsset::NextLoadStep(metadata, state, Assets().GetRegistry());
+            if (!step.NamesReads())
+            {
+                const auto* plan = std::any_cast<ResolvedTextureCookPlan>(&state.Plan);
+                return plan ? std::optional<ResolvedTextureCookPlan>(*plan) : std::nullopt;
+            }
+            if (step.ReadAsset)
+            {
+                std::ifstream file(metadata.Path, std::ios::binary);
+                const std::vector<uint8> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+                state.AssetBytes = ByteBuffer::CopyOf(bytes);
+            }
+            state.Files.clear();
+            for (size_t i = 0; i < step.Files.size(); ++i)
+                state.Files.push_back({.Status = FileSystem::FileReadStatus::Absent});
+        }
+        ADD_FAILURE() << "the steps named more batches than a load reads";
+        return std::nullopt;
+    }
 };
 
 // The game's defect: an occlusion-roughness-metallic map bound to aoMap and metallicRoughnessMap
@@ -188,9 +234,161 @@ TEST_F(TextureCookUsageTag, OneTextureOnOcclusionAndMetallicRoughnessSlotsCooksP
         ASSERT_FALSE(texture.IsNull());
         Bind(texture, order[0]);
         Bind(texture, order[1]);
-        EXPECT_EQ(StoredUsage(path), "packed");
+        EXPECT_EQ(Applied(path), "packed");
         EXPECT_EQ(CookOutput(path), TextureCookOutput::BC7);
     }
+}
+
+// What the export stages for a texture that no exported material binds, such as a terrain
+// library or ocean texture: it reads only the stored settings.
+static AssetDatabase::AssetRecord StagedForExport(const GUID& texture, const fs::path& path)
+{
+    AssetManifestEntry entry;
+    entry.guid = texture;
+    entry.type = AssetType::Texture;
+    entry.sourcePath = path;
+    AssetDatabase::AssetRecord record;
+    StageTextureImportMetadata(EngineCore::GetInstance().GetAssetManager().GetRegistry(), entry,
+                               PackagedTextureBinding{}, record);
+    return record;
+}
+
+// A declaration (terrain library, ocean) is the only source of these textures' classification,
+// and the export reads no declaration: the declaration stores it, and the export stages it.
+TEST_F(TextureCookUsageTag, ADeclaredClassificationIsStoredAndReachesTheExport)
+{
+    GUID texture;
+    const fs::path path = WriteTexture(texture);
+    ASSERT_FALSE(texture.IsNull());
+    ASSERT_EQ(Stored(path, kTextureUsageMetaKey), "");
+    m_Textures.DeclareTextureClassification(texture, TextureColorSpace::Linear, TextureCookUsage::Normal);
+    EXPECT_EQ(Stored(path, kTextureUsageMetaKey), "normal");
+    EXPECT_EQ(Stored(path, kTextureColorSpaceMetaKey), "linear");
+    const AssetDatabase::AssetRecord staged = StagedForExport(texture, path);
+    EXPECT_EQ(staged.kv.contains(kTextureUsageMetaKey) ? staged.kv.at(kTextureUsageMetaKey) : "", "normal");
+    EXPECT_EQ(staged.kv.contains(kTextureColorSpaceMetaKey) ? staged.kv.at(kTextureColorSpaceMetaKey) : "",
+              "linear");
+}
+
+// A system can declare its textures on every frame. When the stored tags serve the declaration,
+// a repeat reads only those two tags and takes no session lock, also while the session holds values.
+TEST_F(TextureCookUsageTag, ARepeatedDeclarationReadsOnlyTheTwoStoredTags)
+{
+#if GE_DEBUG_INSTRUMENTATION
+    GUID texture;
+    const fs::path path = WriteTexture(texture);
+    GUID boundTexture;
+    WriteTexture(boundTexture);
+    ASSERT_FALSE(texture.IsNull());
+    ASSERT_FALSE(boundTexture.IsNull());
+    auto& registry = Assets().GetRegistry();
+    registry.SetSessionMetaValue(boundTexture, kTextureUsageMetaKey, "packed");
+    m_Textures.DeclareTextureClassification(texture, TextureColorSpace::Linear, TextureCookUsage::Normal);
+    ASSERT_EQ(Stored(path, kTextureUsageMetaKey), "normal");
+    for (const int repeat : {2, 3})
+    {
+        SCOPED_TRACE("declaration " + std::to_string(repeat));
+        AssetMetaReadCounts counts;
+        SetAssetMetaReadCountsForTest(&counts);
+        m_Textures.DeclareTextureClassification(texture, TextureColorSpace::Linear, TextureCookUsage::Normal);
+        SetAssetMetaReadCountsForTest(nullptr);
+        EXPECT_EQ(counts.StoredLookups, 2u);
+        EXPECT_EQ(counts.PathLookups, 0u);
+        EXPECT_EQ(counts.SessionLockTakes, 0u);
+    }
+#else
+    GTEST_SKIP() << "The asset registry counts its meta-value reads only when GE_DEBUG_INSTRUMENTATION is 1 "
+                    "(Debug, DebugFast).";
+#endif
+}
+
+// A texture that a material bind and a declaration both classify. A declaration that writes stores
+// the value that applies, so the bind's wider usage is not lost. A repeat that the stored tags
+// serve writes nothing, and the bind's value still applies for the session.
+TEST_F(TextureCookUsageTag, ADeclarationThatWritesStoresTheUsageThatApplies)
+{
+    for (const bool bindFirst : {true, false})
+    {
+        SCOPED_TRACE(bindFirst ? "bind first" : "declaration first");
+        GUID texture;
+        const fs::path path = WriteTexture(texture);
+        ASSERT_FALSE(texture.IsNull());
+        auto& registry = Assets().GetRegistry();
+        if (bindFirst)
+        {
+            registry.SetSessionMetaValue(texture, kTextureUsageMetaKey, "packed");
+            registry.SetSessionMetaValue(texture, kTextureColorSpaceMetaKey, "linear");
+        }
+        m_Textures.DeclareTextureClassification(texture, TextureColorSpace::Linear, TextureCookUsage::Mask);
+        if (!bindFirst)
+        {
+            EXPECT_EQ(Stored(path, kTextureUsageMetaKey), "mask");
+            registry.SetSessionMetaValue(texture, kTextureUsageMetaKey, "packed");
+            m_Textures.DeclareTextureClassification(texture, TextureColorSpace::Linear, TextureCookUsage::Mask);
+        }
+        EXPECT_EQ(Applied(path), "packed");
+        EXPECT_EQ(Stored(path, kTextureUsageMetaKey), bindFirst ? "packed" : "mask");
+        EXPECT_EQ(Stored(path, kTextureColorSpaceMetaKey), "linear");
+    }
+}
+
+// A person's choice stored after a bind replaces the value the bind recorded at once, and the
+// next declaration starts from that choice.
+TEST_F(TextureCookUsageTag, AChoiceStoredAfterABindWinsOverTheBindsValue)
+{
+    GUID texture;
+    const fs::path path = WriteTexture(texture);
+    ASSERT_FALSE(texture.IsNull());
+    Assets().GetRegistry().SetSessionMetaValue(texture, kTextureUsageMetaKey, "mask");
+    Assets().GetRegistry().SetSessionMetaValue(texture, kTextureColorSpaceMetaKey, "linear");
+    ASSERT_EQ(Applied(path), "mask");
+    ASSERT_EQ(Applied(path, kTextureColorSpaceMetaKey), "linear");
+    ASSERT_EQ(Stored(path, kTextureUsageMetaKey), "");
+    ASSERT_TRUE(Assets().GetRegistry().SetMetaValue(path, kTextureUsageMetaKey, "color"));
+    ASSERT_TRUE(Assets().GetRegistry().SetMetaValue(path, kTextureColorSpaceMetaKey, "srgb"));
+    EXPECT_EQ(Applied(path), "color");
+    EXPECT_EQ(Applied(path, kTextureColorSpaceMetaKey), "srgb");
+    Bind(texture, "aoMap");
+    EXPECT_EQ(Applied(path), "color");
+    EXPECT_EQ(Applied(path, kTextureColorSpaceMetaKey), "srgb");
+}
+
+// A load's steps resolve the cook plan without the disk, from the value the load applies: a value a bind recorded
+// for the session wins over the stored one, as it does for the decode and the load's caller.
+TEST_F(TextureCookUsageTag, ALoadsStepsPlanTheCookWithTheSessionValueOverTheStoredOne)
+{
+    GUID texture;
+    const fs::path path = WriteTexture(texture, 8);
+    ASSERT_FALSE(texture.IsNull());
+    auto& registry = Assets().GetRegistry();
+    ASSERT_TRUE(registry.SetMetaValue(path, kTextureUsageMetaKey, "mask"));
+    registry.SetSessionMetaValue(texture, kTextureUsageMetaKey, "packed");
+    ASSERT_EQ(Stored(path, kTextureUsageMetaKey), "mask");
+    ASSERT_EQ(Applied(path), "packed");
+
+    const std::optional<ResolvedTextureCookPlan> plan = PlanTheStepsHandTheDecode(texture);
+    ASSERT_TRUE(plan.has_value()) << "the steps left the plan to the decode";
+    EXPECT_EQ(plan->Plan.Inputs.Settings.Usage, TextureCookUsage::Packed)
+        << "usage " << static_cast<int>(plan->Plan.Inputs.Settings.Usage);
+}
+
+// While the session holds values, a path the registry holds no GUID for may name a value only its links on the
+// disk can give. A load step's lookup does not reach the disk: it reports the value unknown, and the step leaves
+// the plan to the decode (FirstTextureLoadStep).
+TEST_F(TextureCookUsageTag, AStepsLookupOfAPathWithNoGuidIsUnknownWhileTheSessionHoldsValues)
+{
+    GUID texture;
+    WriteTexture(texture);
+    ASSERT_FALSE(texture.IsNull());
+    auto& registry = Assets().GetRegistry();
+    registry.SetSessionMetaValue(texture, kTextureUsageMetaKey, "packed");
+    const fs::path unregistered = s_Workspace / "Assets" / (GUID::Generate().ToString() + ".tga");
+    ASSERT_TRUE(registry.GetAssetGUID(unregistered).IsNull());
+
+    const TextureMetaLookup step{registry, /*WithoutDisk=*/true};
+    std::string value;
+    EXPECT_FALSE(step.Read(unregistered, kTextureUsageMetaKey, value));
+    EXPECT_TRUE(step.Unknown);
 }
 
 // A widened tag changes the cook key, so the texture already loaded under the narrow tag has to
@@ -202,7 +400,7 @@ TEST_F(TextureCookUsageTag, WideningATagReloadsTheLoadedTexture)
     const fs::path path = WriteTexture(texture);
     ASSERT_FALSE(texture.IsNull());
     Bind(texture, "aoMap");
-    ASSERT_EQ(StoredUsage(path), "mask");
+    ASSERT_EQ(Applied(path), "mask");
     const AssetLoadHandle load = Assets().LoadAsset(texture, [](Result<SharedPtr<Asset>, AssetError>) {});
     ASSERT_TRUE(PumpUntil([&] { return load.IsComplete(); }));
     const SharedPtr<Asset> loaded = load.GetResult();
@@ -210,7 +408,7 @@ TEST_F(TextureCookUsageTag, WideningATagReloadsTheLoadedTexture)
     ASSERT_FALSE(Assets().IsReloadInFlight(texture));
 
     Bind(texture, "metallicRoughnessMap");
-    EXPECT_EQ(StoredUsage(path), "packed");
+    EXPECT_EQ(Applied(path), "packed");
     EXPECT_TRUE(Assets().IsReloadInFlight(texture));
 }
 
@@ -274,7 +472,7 @@ TEST_F(TextureCookUsageTag, ColourTagAndDataSlotKeepTheTagAndWarnOnce)
         Logger::Log::Flush();
     }
     ASSERT_EQ(TestLog::CountLinesContaining(lines, "log-capture self test"), 1u);
-    EXPECT_EQ(StoredUsage(path), "color");
+    EXPECT_EQ(Applied(path), "color");
     EXPECT_EQ(TestLog::CountLinesContaining(lines, path.filename().string()), 1u);
     const std::string warning = TestLog::FirstLineContaining(lines, path.filename().string());
     EXPECT_NE(warning.find("'color'"), std::string::npos) << warning;
@@ -295,7 +493,7 @@ TEST_F(TextureCookUsageTag, ATagWrittenWhileTheFirstLoadCooksReachesTheLoadedTex
     GUID texture;
     const fs::path path = WriteTexture(texture, 2048);
     ASSERT_FALSE(texture.IsNull());
-    ASSERT_EQ(StoredUsage(path), "");
+    ASSERT_EQ(Applied(path), "");
 
     AssetLoadHandle load;
     {
@@ -314,13 +512,13 @@ TEST_F(TextureCookUsageTag, ATagWrittenWhileTheFirstLoadCooksReachesTheLoadedTex
         ASSERT_TRUE(cookStarted.load()) << "the first load's cook start was never logged";
         ASSERT_FALSE(load.IsComplete()) << "the first load finished before the bind; the window was missed";
         Bind(texture, "aoMap");
-        ASSERT_EQ(StoredUsage(path), "mask");
+        ASSERT_EQ(Applied(path), "mask");
     }
     ASSERT_TRUE(PumpUntil([&] { return load.IsComplete(); }));
     const SharedPtr<Asset> loaded = load.GetResult();
     ASSERT_NE(loaded, nullptr);
     EXPECT_TRUE(PumpUntil([&] { return ResidentFormat(loaded) == TextureFormat::BC4; }))
-        << "resident format " << static_cast<int>(ResidentFormat(loaded)) << ", stored usage " << StoredUsage(path);
+        << "resident format " << static_cast<int>(ResidentFormat(loaded)) << ", usage " << Applied(path);
 }
 
 // A first load's cook on a miss is reported while it runs, by texture, and not once the cooked

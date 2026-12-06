@@ -1,16 +1,22 @@
 #include "Assets/MeshLODCache.h"
+
 #include "AssetCore/GUID.h"
 #include "Assets/MeshLODGenerator.h"
 #include "Assets/MeshLODGeometry.h"
 #include "Assets/ModelAsset.h"
-
-#include <gtest/gtest.h>
+#include "EngineLogCapture.h"
+#include "FileSystem/FileSystem.h"
+#include "Platform/Process.h"
+#include "PublishTemporaryNameCapture.h"
 
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 namespace fs = std::filesystem;
@@ -511,13 +517,14 @@ TEST_F(MeshLODCacheTest, ModelCookWritesConsumableSidecar) {
     ASSERT_GT(bytes, 0u);
     ASSERT_TRUE(fs::exists(outFile));
 
-    // Cooked bytes match a fresh regenerate, and the Player consumption path
-    // (null key — trusts the baked header + bounds) reads it as a hit.
-    Mesh fresh = MakeGridPlane(64);
-    ASSERT_GT(GenerateMeshLODsInto(fresh, cfg), 1u);
+    // Cooked bytes match a fresh regenerate in the order the import ships, and the
+    // Player consumption path (null key — trusts the baked header + bounds) reads it as a hit.
+    Vector<Mesh> fresh{MakeGridPlane(64)};
+    ASSERT_GT(GenerateMeshLODsInto(fresh[0], cfg), 1u);
+    OrderShippedLevelsForVertexCache(fresh, {});
     Vector<Mesh> dest{MakeGridPlane(64)};
     ASSERT_EQ(ReadLodCacheInto(outFile, nullptr, dest), LodCacheStatus::Hit);
-    EXPECT_TRUE(LodsEqual(fresh, dest[0]));
+    EXPECT_TRUE(LodsEqual(fresh[0], dest[0]));
 
     // The cook's key agrees with what a runtime resolve would compute (source
     // hash 0 here — no LoadFromData — plus the resolved config hash).
@@ -526,12 +533,13 @@ TEST_F(MeshLODCacheTest, ModelCookWritesConsumableSidecar) {
     EXPECT_EQ(ReadLodCacheInto(outFile, &expected, dest2), LodCacheStatus::Hit);
 }
 
-TEST_F(MeshLODCacheTest, ModelCookWithNoLodsWritesNoFile) {
+TEST_F(MeshLODCacheTest, ModelCookWithNoLodsWritesACacheWithNoLevels) {
     if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
     const MeshLODConfig cfg;
 
-    // A skinned-only model with skinned generation off produces no LODs, so the
-    // cook writes nothing and the Player stays LOD0-only for it.
+    // A skinned-only model with skinned generation off produces no LODs. The cook
+    // still writes its cache, with no levels, so a shipped run tells "cooked,
+    // none" from a lost file; the run reads it as a hit that adds no level.
     Mesh skinned = MakeGridPlane(32);
     skinned.Skinned = true;
     const size_t verts = skinned.Vertices.size();
@@ -546,8 +554,10 @@ TEST_F(MeshLODCacheTest, ModelCookWithNoLodsWritesNoFile) {
     model.SetMeshesForTest(meshes);
 
     const fs::path outFile = File("skinned.gelod");
-    EXPECT_EQ(model.CookLODCache(cfg, /*generateSkinned*/ false, outFile), 0u);
-    EXPECT_FALSE(fs::exists(outFile));
+    EXPECT_GT(model.CookLODCache(cfg, /*generateSkinned*/ false, outFile), 0u);
+    Vector<Mesh> dest{skinned};
+    ASSERT_EQ(ReadLodCacheInto(outFile, nullptr, dest), LodCacheStatus::Hit);
+    EXPECT_TRUE(dest[0].ExtraLODs.empty());
 }
 
 // --- Phase C1: authored submeshes bypass the cook -------------------------
@@ -723,4 +733,48 @@ TEST_F(MeshLODCacheTest, TruncatedShellVertexBlockIsCorrupt) {
     Vector<Mesh> dest;
     dest.push_back(MakeVertsOnly(8));
     EXPECT_EQ(ReadLodCacheInto(cut, &kKey, dest), LodCacheStatus::Corrupt);
+}
+
+// A failed publish onto a directory reports the temporary sibling name, pinning
+// MakeTemporarySiblingPath and the sweep shape. On Windows, rename onto a
+// directory retries access errors in PublishFile (~1.6 s for two calls).
+TEST_F(MeshLODCacheTest, StagedTemporaryMatchesOrphanedTemporarySweepShape) {
+    Vector<Mesh> meshes;
+    meshes.push_back(MakeMeshWithLods(8, {{0, 1, 2}}, {0.02f}, {0u}));
+    const fs::path blockedTarget = File("blocked.gelod");
+    ASSERT_TRUE(fs::create_directories(blockedTarget));
+
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        EXPECT_FALSE(WriteLodCache(blockedTarget, kKey, ComputeGeneratedLodHash(meshes), meshes));
+        EXPECT_FALSE(WriteLodCache(blockedTarget, kKey, ComputeGeneratedLodHash(meshes), meshes));
+        Logger::Log::Flush();
+    }
+
+    const std::vector<std::string> stagedNames = TestLog::ExtractFailedPublishTemporaryNames(warnings);
+    ASSERT_EQ(stagedNames.size(), 2u);
+    EXPECT_NE(stagedNames[0], stagedNames[1]);
+
+    const std::string expectedPrefix =
+        "blocked.gelod." + std::to_string(Platform::GetCurrentProcessId()) + "-";
+    for (const std::string& stagedName : stagedNames) {
+        EXPECT_FALSE(fs::exists(m_Dir / stagedName)) << "failed publish left temporary behind: " << stagedName;
+        ASSERT_TRUE(FileSystem::IsTemporarySiblingName(stagedName)) << "staged=" << stagedName;
+        EXPECT_EQ(FileSystem::TemporarySiblingTarget(stagedName), "blocked.gelod");
+        ASSERT_TRUE(stagedName.starts_with(expectedPrefix)) << "staged=" << stagedName;
+    }
+
+    // Recreate a live-process temporary and a dead-process temporary using the
+    // exact name shape emitted by WriteLodCache; the sweep removes only the orphan.
+    const std::string liveName = stagedNames[0];
+    const std::string deadName = "blocked.gelod.2147483600-" + liveName.substr(expectedPrefix.size());
+    const fs::path liveFile = m_Dir / liveName;
+    const fs::path deadFile = m_Dir / deadName;
+    { std::ofstream(liveFile, std::ios::binary) << "live"; }
+    { std::ofstream(deadFile, std::ios::binary) << "dead"; }
+
+    EXPECT_EQ(FileSystem::RemoveOrphanedTemporaryFiles(m_Dir, ".gelod"), 1u);
+    EXPECT_FALSE(fs::exists(deadFile));
+    EXPECT_TRUE(fs::exists(liveFile));
 }

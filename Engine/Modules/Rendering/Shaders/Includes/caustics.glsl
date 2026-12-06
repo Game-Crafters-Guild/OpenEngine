@@ -99,7 +99,7 @@ void GE_LightPlaneBasis(vec3 dir, out vec3 t, out vec3 bt)
 // screen-quad's footprint area there vs where it started. srcArea/landArea > 1 = the lens is
 // converging the light here (bright caustic core); < 1 = diverging (dim). Returns ~1 for flat
 // glass (parity with the un-focused Phase-2 dapple). Fragment-only (uses derivatives).
-float GE_GlassFocus(vec3 posWS, vec3 normalWS, vec3 lightTravelDir, float ior)
+float GE_GlassFocus(vec3 positionRel, vec3 normalWS, vec3 lightTravelDir, float ior)
 {
     if (dot(lightTravelDir, lightTravelDir) < 1e-8)
         return 1.0; // no light direction supplied -> flat (neutral)
@@ -113,9 +113,9 @@ float GE_GlassFocus(vec3 posWS, vec3 normalWS, vec3 lightTravelDir, float ior)
     // incident ray; the screen-quad area ratio between them is the lens convergence.
     vec3 t, bt;
     GE_LightPlaneBasis(I, t, bt);
-    vec3 landing = posWS + R * kCausticFocusPlaneDist;
+    vec3 landing = positionRel + R * kCausticFocusPlaneDist;
     vec2 lp = vec2(dot(landing, t), dot(landing, bt));
-    vec2 sp = vec2(dot(posWS, t),   dot(posWS, bt));
+    vec2 sp = vec2(dot(positionRel, t), dot(positionRel, bt));
     float landArea = abs(GE_DFDX(lp).x * GE_DFDY(lp).y - GE_DFDX(lp).y * GE_DFDY(lp).x);
     float srcArea  = abs(GE_DFDX(sp).x * GE_DFDY(sp).y - GE_DFDX(sp).y * GE_DFDY(sp).x);
     // Floor at 1.0: convergence brightens the web; divergence stays at the baseline dapple
@@ -123,20 +123,10 @@ float GE_GlassFocus(vec3 posWS, vec3 normalWS, vec3 lightTravelDir, float ior)
     return clamp(srcArea / (landArea + 1e-8), 1.0, kGlassCausticFocusMax);
 }
 
-// The full glass-caustic light contribution at a receiver fragment. Projects the world
-// position onto the plane perpendicular to the light (so the web registers with the glass
-// and doesn't streak on vertical/sloped receivers), gates on glass presence + NdotL (no
-// caustic on back-facing or grazing surfaces), tints by the glass colour, and scales by the
-// directional light and shadow factor. Additive on top of the Phase 1 tinted base (energy
-// not conserved — this is the faked C2).
-//
-// `diffuseAlbedo` is the receiver's own diffuse reflectance. The dapple is EXTRA IRRADIANCE
-// the lens concentrates onto the receiver, so it is returned through that receiver's Lambert
-// response (albedo/pi * NdotL) exactly like any other light — never as raw radiance. A dapple
-// that skips the BRDF is a multiple of the light's full intensity: on a sun-lit surface a
-// filament then outruns the surface's own direct diffuse by ~50x and clips to white, and a
-// black floor gets the same white web as a white wall.
-vec3 GE_GlassCaustic(vec3 worldPos, vec3 normalWS, vec3 lightDir, float presence,
+// The added glass-caustic light at a receiver: the web on the plane perpendicular to the light, at positionRel (relative
+// to the view's render origin), gated by glass presence and NdotL. It goes through the receiver's Lambert response
+// (diffuseAlbedo / pi * NdotL), never as raw radiance, which clips to white on a sunlit surface.
+vec3 GE_GlassCaustic(vec3 positionRel, vec3 normalWS, vec3 lightDir, float presence,
                      vec3 tint, vec3 diffuseAlbedo, vec3 lightCol, float intensity, float atten)
 {
 #ifdef GE_TRANSMISSION_ENABLED
@@ -156,10 +146,10 @@ vec3 GE_GlassCaustic(vec3 worldPos, vec3 normalWS, vec3 lightDir, float presence
     // transmittance alpha; 0 = no glass). Decode to the focus multiplier — 1 for flat glass,
     // up to kGlassCausticFocusMax where the lens converges light into a bright core.
     float focus = presence * kGlassCausticFocusMax;
-    // Plane perpendicular to the light; project worldPos onto it (world units).
+    // Plane perpendicular to the light; project the position, relative to the view's render origin, onto it.
     vec3 t, bt;
     GE_LightPlaneBasis(lightDir, t, bt);
-    vec2 planePos = vec2(dot(worldPos, t), dot(worldPos, bt));
+    vec2 planePos = vec2(dot(positionRel, t), dot(positionRel, bt));
     return GE_CausticWeb(planePos, kGlassCausticScale) * focus * kGlassCausticStrength
          * ndotl * diffuseAlbedo * kGlassCausticInvPi * tint * lightCol * intensity * atten;
 #endif

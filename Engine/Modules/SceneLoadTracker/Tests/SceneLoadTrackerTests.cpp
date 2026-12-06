@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,7 +33,56 @@ SceneLoadTracker::GateReport WaitingFor(std::size_t pending)
         return {};
     return {.State = SceneLoadTracker::GateState::Waiting, .Reason = "models still loading", .Pending = pending};
 }
+
+// Ticks `tracker` at each of `seconds` after `start` and returns the stall lines it logs.
+std::vector<Logger::LogMessage> StallLinesAt(SceneLoadTracker& tracker, Clock::time_point start,
+                                             std::initializer_list<int> seconds)
+{
+    std::vector<Logger::LogMessage> lines;
+    {
+        TestLog::ScopedLogCapture capture(&lines);
+        for (const int second : seconds)
+            SceneLoadTrackerTestAccess::Tick(tracker, start + std::chrono::seconds(second));
+    }
+    std::erase_if(lines, [](const Logger::LogMessage& line)
+                  { return line.Message.find("SceneLoadTracker: no progress for") == std::string::npos; });
+    return lines;
+}
+
+// Ticks `tracker` from 0 s to 13 s, past the stall window, and returns the stall lines it logs.
+std::vector<Logger::LogMessage> StallLinesPastTheWindow(SceneLoadTracker& tracker)
+{
+    return StallLinesAt(tracker, Clock::now(), {0, 11, 12, 13});
+}
 } // namespace
+
+// The running work of a warned stall can end while its item still waits. The step after it gets
+// one more stall window; when nothing runs for that window, the same stall logs one error.
+TEST(SceneLoadTracker, AStallWhoseRunningWorkEndsLogsTheErrorOneWindowLater)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category textures = tracker.RegisterCategory({.Id = "render.texture-upload"});
+    std::size_t running = 1;
+    SceneLoadTracker::Gate gate = textures.RegisterGate(
+        [&running]
+        {
+            return SceneLoadTracker::GateReport{.State = SceneLoadTracker::GateState::Waiting,
+                                                .Reason = "material texture binds pending",
+                                                .Pending = 1,
+                                                .Running = running};
+        });
+    const Clock::time_point start = Clock::now();
+    const std::vector<Logger::LogMessage> warned = StallLinesAt(tracker, start, {0, 11});
+    ASSERT_EQ(warned.size(), 1u);
+    EXPECT_EQ(warned[0].Level, Logger::LogLevel::Warning) << warned[0].Message;
+    SCOPED_TRACE(warned[0].Message);
+    running = 0;
+    EXPECT_TRUE(StallLinesAt(tracker, start, {12, 21}).empty());
+    const std::vector<Logger::LogMessage> lost = StallLinesAt(tracker, start, {22, 30});
+    EXPECT_TRUE(tracker.GetStatus().Stalled);
+    ASSERT_EQ(lost.size(), 1u);
+    EXPECT_EQ(lost[0].Level, Logger::LogLevel::Error) << lost[0].Message;
+}
 
 TEST(SceneLoadTracker, ATrackerWithNoWorkIsReadyToShow)
 {
@@ -201,6 +251,47 @@ TEST(SceneLoadTracker, AReporterThatNeverCompletesIsNamedInTheStallDetail)
     EXPECT_NE(detail.find("'Materials/Water.material'"), std::string::npos) << detail;
     EXPECT_NE(detail.find("render.texture-upload"), std::string::npos) << detail;
     EXPECT_NE(detail.find("waiting: 1 models still loading"), std::string::npos) << detail;
+}
+
+// Work that runs past the stall window is slow, not lost: the load stalls, and its line is one
+// warning. A gate's running item and a started ticket both count as running.
+TEST(SceneLoadTracker, WorkThatRunsPastTheStallWindowLogsAWarningAndNoError)
+{
+    SceneLoadTracker gated;
+    SceneLoadTracker::Category textures = gated.RegisterCategory({.Id = "render.texture-upload"});
+    SceneLoadTracker::Gate gate = textures.RegisterGate(
+        []
+        {
+            return SceneLoadTracker::GateReport{.State = SceneLoadTracker::GateState::Waiting,
+                                                .Reason = "material texture binds pending",
+                                                .Pending = 1,
+                                                .Running = 1};
+        });
+    const std::vector<Logger::LogMessage> gateLines = StallLinesPastTheWindow(gated);
+    EXPECT_TRUE(gated.GetStatus().Stalled);
+    ASSERT_EQ(gateLines.size(), 1u);
+    EXPECT_EQ(gateLines[0].Level, Logger::LogLevel::Warning) << gateLines[0].Message;
+
+    SceneLoadTracker ticketed;
+    SceneLoadTracker::Category compiles = ticketed.RegisterCategory({.Id = "shader.base-compile"});
+    SceneLoadTracker::WorkTicket compile = compiles.BeginWork(ticketed.Intern("Materials/Water.material"), 1.0);
+    compile.Start();
+    const std::vector<Logger::LogMessage> ticketLines = StallLinesPastTheWindow(ticketed);
+    EXPECT_TRUE(ticketed.GetStatus().Stalled);
+    ASSERT_EQ(ticketLines.size(), 1u);
+    EXPECT_EQ(ticketLines[0].Level, Logger::LogLevel::Warning) << ticketLines[0].Message;
+}
+
+// Work that waits while nothing runs is lost: the load stalls, and its line is one error.
+TEST(SceneLoadTracker, WorkThatWaitsWhileNothingRunsLogsTheErrorOnce)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category textures = tracker.RegisterCategory({.Id = "render.texture-upload"});
+    SceneLoadTracker::Gate gate = textures.RegisterGate([] { return WaitingFor(1); });
+    const std::vector<Logger::LogMessage> lines = StallLinesPastTheWindow(tracker);
+    EXPECT_TRUE(tracker.GetStatus().Stalled);
+    ASSERT_EQ(lines.size(), 1u);
+    EXPECT_EQ(lines[0].Level, Logger::LogLevel::Error) << lines[0].Message;
 }
 
 // A tracked task holds under its name until it returns. A task dropped unrun fails and stops holding.

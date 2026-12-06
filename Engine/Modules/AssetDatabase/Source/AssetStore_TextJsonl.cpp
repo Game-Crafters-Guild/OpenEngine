@@ -1,12 +1,14 @@
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "AssetCore/PathNormalization.h"
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/ScopedFileLock.h"
 #include "JobSystem/ParallelAlgorithms.h"
 #include "Logger/Logger.h"
+#include "Types/InlineVector.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -15,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -27,6 +30,10 @@ namespace GameEngine::AssetDatabase
 namespace
 {
 using ordered_json = nlohmann::ordered_json;
+
+// GUIDs that VisitRedirectSourcesTo keeps waiting in place before it allocates: the redirects of
+// a rename or two per asset fit.
+constexpr std::size_t kRedirectWalkInlineDepth = 16;
 
 static ordered_json MakeAssetJsonCanonical(const AssetRecord& r)
 {
@@ -92,6 +99,15 @@ static ordered_json MakeRedirectDeleteJson(const GUID& from)
     return j;
 }
 
+// An empty `ship` is the clear shape of a folder ship rule.
+static ordered_json MakeFolderShipRuleJson(const std::string& folder, const std::string& ship)
+{
+    ordered_json j;
+    j["folder_rule"] = folder;
+    j["ship"] = ship;
+    return j;
+}
+
 // Header line for v2. First non-comment line of a v2 file.
 static ordered_json MakeFormatHeaderJson()
 {
@@ -122,7 +138,7 @@ struct LineField
 // It has the type of AssetRecord::kv, so it moves into the record.
 struct LineFields
 {
-    LineField format, version, redirectFrom, redirectTo, guid, deleted, path, type, missing, kv;
+    LineField format, version, redirectFrom, redirectTo, folderRule, ship, guid, deleted, path, type, missing, kv;
     decltype(AssetRecord::kv) kvEntries;
 };
 
@@ -201,6 +217,7 @@ class LineReader
         static constexpr std::pair<std::string_view, LineField LineFields::*> kKeys[] = {
             {"format", &LineFields::format}, {"version", &LineFields::version},
             {"redirect_from", &LineFields::redirectFrom}, {"redirect_to", &LineFields::redirectTo},
+            {"folder_rule", &LineFields::folderRule}, {"ship", &LineFields::ship},
             {"guid", &LineFields::guid}, {"deleted", &LineFields::deleted}, {"path", &LineFields::path},
             {"type", &LineFields::type}, {"missing", &LineFields::missing}, {"kv", &LineFields::kv},
         };
@@ -328,12 +345,17 @@ struct ParsedLine
         AssetDelete,
         RedirectUpsert,
         RedirectDelete,
+        FolderShipRuleSet,
+        FolderShipRuleClear,
+        FolderShipRuleUnreadable,
     };
     Kind kind = Kind::Skipped;
     int formatVersion = 0;        // FormatHeader only
     AssetRecord asset;            // AssetUpsert / AssetDelete (Delete uses guid only)
     GUID redirectFrom;            // Redirect*
     GUID redirectTo;              // RedirectUpsert
+    FolderShipRuleRecord folderShipRule; // FolderShipRule* (Clear uses folder only)
+    std::string unreadableText;   // FolderShipRuleUnreadable: the trimmed line
     size_t lineNo = 0;
     std::string parseError;       // populated when JSON parse threw
 };
@@ -350,6 +372,28 @@ static std::string_view TrimLineForParse(std::string_view line)
     return line.substr(i);
 }
 
+// A folder ship rule names a folder under the asset root: not rooted, no ".." segment.
+static bool IsFolderUnderRoot(std::string_view canonicalFolder)
+{
+    if (AssetPaths::IsAbsoluteStorePath(canonicalFolder))
+        return false;
+    for (const auto segment : std::views::split(canonicalFolder, '/'))
+    {
+        if (std::string_view(segment.begin(), segment.end()) == "..")
+            return false;
+    }
+    return true;
+}
+
+// A line that names a folder ship rule but holds no valid one stays as text, so a snapshot keeps it
+// and the export can name it. A load conflict would make every save rewrite the file.
+static void MarkUnreadableFolderShipRule(ParsedLine& out, std::string_view trimmed)
+{
+    out.kind = ParsedLine::Kind::FolderShipRuleUnreadable;
+    out.unreadableText = std::string(trimmed);
+    out.parseError.clear();
+}
+
 // Parse one JSONL line into a ParsedLine. Pure function — no shared
 // state, safe to call concurrently from multiple threads.
 static ParsedLine ParseJsonlLine(std::string_view rawLine, size_t lineNo)
@@ -360,6 +404,7 @@ static ParsedLine ParseJsonlLine(std::string_view rawLine, size_t lineNo)
     const std::string_view trimmed = TrimLineForParse(rawLine);
     if (trimmed.empty() || trimmed.front() == '#')
         return out;  // Skipped
+    const bool namesFolderShipRule = trimmed.find("\"folder_rule\"") != std::string_view::npos;
 
     try
     {
@@ -367,6 +412,8 @@ static ParsedLine ParseJsonlLine(std::string_view rawLine, size_t lineNo)
         if (!ordered_json::sax_parse(trimmed.begin(), trimmed.end(), &reader))
         {
             out.parseError = std::move(reader.parseError);
+            if (namesFolderShipRule)
+                MarkUnreadableFolderShipRule(out, trimmed);
             return out;
         }
         LineFields& fields = reader.fields;
@@ -376,6 +423,27 @@ static ParsedLine ParseJsonlLine(std::string_view rawLine, size_t lineNo)
         {
             out.kind = ParsedLine::Kind::FormatHeader;
             out.formatVersion = v;
+            return out;
+        }
+
+        // Folder ship rule (set, or clear via an empty "ship"). The root folder is "".
+        if (fields.folderRule.Present() || fields.ship.Present())
+        {
+            if (fields.folderRule.kind != ordered_json::value_t::string ||
+                fields.ship.kind != ordered_json::value_t::string)
+            {
+                MarkUnreadableFolderShipRule(out, trimmed);
+                return out;
+            }
+            out.folderShipRule.folder = AssetPaths::CanonicalizeStorePath(std::move(fields.folderRule.text));
+            if (!IsFolderUnderRoot(out.folderShipRule.folder))
+            {
+                MarkUnreadableFolderShipRule(out, trimmed);
+                return out;
+            }
+            out.folderShipRule.ship = std::move(fields.ship.text);
+            out.kind = out.folderShipRule.ship.empty() ? ParsedLine::Kind::FolderShipRuleClear
+                                                       : ParsedLine::Kind::FolderShipRuleSet;
             return out;
         }
 
@@ -436,6 +504,8 @@ static ParsedLine ParseJsonlLine(std::string_view rawLine, size_t lineNo)
     catch (const std::exception& e)
     {
         out.parseError = e.what();
+        if (namesFolderShipRule)
+            MarkUnreadableFolderShipRule(out, trimmed);
         return out;
     }
 }
@@ -463,11 +533,13 @@ static ParsedLine ParseJsonlLine(std::string_view rawLine, size_t lineNo)
 // owes it a redirect.
 static void ApplyParsedLine(
     ParsedLine& pl,
-    std::unordered_map<GUID, AssetRecord>& assets,
-    std::unordered_map<std::string, GUID>& pathToGuid,
-    std::unordered_map<GUID, GUID>& redirects,
-    std::unordered_map<GUID, AssetRecord>& quarantined,
-    std::unordered_map<GUID, AssetRecord>& displaced,
+    FastHashMap<GUID, AssetRecord>& assets,
+    FastHashMap<std::string, GUID>& pathToGuid,
+    FastHashMap<GUID, GUID>& redirects,
+    FlatMap<std::string, FolderShipRuleRecord>& folderShipRules,
+    std::vector<std::string>& unreadableFolderShipRules,
+    FastHashMap<GUID, AssetRecord>& quarantined,
+    FastHashMap<GUID, AssetRecord>& displaced,
     std::vector<std::string>& loadConflicts,
     int& detectedVersion,
     const std::filesystem::path& filePath)
@@ -475,7 +547,7 @@ static void ApplyParsedLine(
     if (!pl.parseError.empty())
     {
         Logger::Log::Warning("AssetStore_TextJsonl: failed to parse line {} in '{}': {}",
-                             pl.lineNo, filePath.string(), pl.parseError);
+                             pl.lineNo, PathToUtf8(filePath), pl.parseError);
         loadConflicts.push_back("Parse error at line " + std::to_string(pl.lineNo) + ": " + pl.parseError);
         return;
     }
@@ -491,6 +563,21 @@ static void ApplyParsedLine(
 
     case ParsedLine::Kind::RedirectDelete:
         redirects.erase(pl.redirectFrom);
+        return;
+
+    case ParsedLine::Kind::FolderShipRuleSet:
+    {
+        const std::string key = AssetPaths::FoldStorePathKey(pl.folderShipRule.folder);
+        folderShipRules.InsertOrAssign(key, std::move(pl.folderShipRule));
+        return;
+    }
+
+    case ParsedLine::Kind::FolderShipRuleClear:
+        folderShipRules.Erase(AssetPaths::FoldStorePathKey(pl.folderShipRule.folder));
+        return;
+
+    case ParsedLine::Kind::FolderShipRuleUnreadable:
+        unreadableFolderShipRules.push_back(std::move(pl.unreadableText));
         return;
 
     case ParsedLine::Kind::RedirectUpsert:
@@ -666,6 +753,9 @@ bool AssetStore_TextJsonl::LoadFromFile(const std::filesystem::path& filePath, s
     m_DisplacedRecords.clear();
     m_DirtyAssets.clear();
     m_DirtyRedirects.clear();
+    m_FolderShipRules.Clear();
+    m_DirtyFolderShipRules.Clear();
+    m_UnreadableFolderShipRules.clear();
     m_LastWrittenFormatVersion = 0;
     m_LastReadOrWrittenFile = filePath;
     m_LastReadFileHasLoadConflicts = false;
@@ -686,7 +776,7 @@ bool AssetStore_TextJsonl::LoadFromFile(const std::filesystem::path& filePath, s
     if (!ReadFileTextShared(filePath, buffer))
     {
         if (outError)
-            *outError = "Failed to open asset database: " + filePath.string();
+            *outError = "Failed to open asset database: " + PathToUtf8(filePath);
         return false;
     }
 
@@ -718,12 +808,12 @@ bool AssetStore_TextJsonl::LoadFromFile(const std::filesystem::path& filePath, s
 
     // GUID-keyed during replay so last-write-wins holds across the
     // quarantine boundary; drained into m_LoadQuarantined below.
-    std::unordered_map<GUID, AssetRecord> quarantined;
+    FastHashMap<GUID, AssetRecord> quarantined;
 
     // Records evicted by a later line claiming their path key. GUID-keyed for
     // the same reason: a record that is displaced and then rewritten later in
     // the journal is not a casualty. Drained into m_DisplacedRecords below.
-    std::unordered_map<GUID, AssetRecord> displaced;
+    FastHashMap<GUID, AssetRecord> displaced;
 
     // Journal debt already on disk. Replayed record lines minus the live state
     // they collapse to is what compaction would reclaim, and the threshold has
@@ -741,7 +831,7 @@ bool AssetStore_TextJsonl::LoadFromFile(const std::filesystem::path& filePath, s
             ParsedLine pl = ParseJsonlLine(raw, idx + 1);
             if (pl.kind != ParsedLine::Kind::Skipped && pl.kind != ParsedLine::Kind::FormatHeader)
                 ++journalRecordLines;
-            ApplyParsedLine(pl, m_Assets, m_PathToGuid, m_Redirects,
+            ApplyParsedLine(pl, m_Assets, m_PathToGuid, m_Redirects, m_FolderShipRules, m_UnreadableFolderShipRules,
                             quarantined, displaced, m_LoadConflicts, detectedVersion, filePath);
         }
     }
@@ -764,7 +854,7 @@ bool AssetStore_TextJsonl::LoadFromFile(const std::filesystem::path& filePath, s
         {
             if (pl.kind != ParsedLine::Kind::Skipped && pl.kind != ParsedLine::Kind::FormatHeader)
                 ++journalRecordLines;
-            ApplyParsedLine(pl, m_Assets, m_PathToGuid, m_Redirects,
+            ApplyParsedLine(pl, m_Assets, m_PathToGuid, m_Redirects, m_FolderShipRules, m_UnreadableFolderShipRules,
                             quarantined, displaced, m_LoadConflicts, detectedVersion, filePath);
         }
     }
@@ -786,7 +876,8 @@ bool AssetStore_TextJsonl::LoadFromFile(const std::filesystem::path& filePath, s
     // Debt is what a compaction would reclaim: replayed lines beyond the live
     // state they collapse to. A freshly compacted snapshot replays one line per
     // live record and so carries none.
-    const size_t liveRecords = m_Assets.size() + m_Redirects.size();
+    const size_t liveRecords =
+        m_Assets.size() + m_Redirects.size() + m_FolderShipRules.Size() + m_UnreadableFolderShipRules.size();
     m_AppendsSinceCompaction =
         journalRecordLines > liveRecords ? journalRecordLines - liveRecords : 0;
     // Arm the wall-clock trigger from the load. It is guarded on a non-zero
@@ -855,9 +946,10 @@ namespace
 class DrainedDirtySets
 {
   public:
-    DrainedDirtySets(std::mutex& storeMutex, std::unordered_set<GUID>& storeAssets,
-                     std::unordered_set<GUID>& storeRedirects)
-        : m_StoreMutex(storeMutex), m_StoreAssets(storeAssets), m_StoreRedirects(storeRedirects)
+    DrainedDirtySets(std::mutex& storeMutex, FastHashSet<GUID>& storeAssets,
+                     FastHashSet<GUID>& storeRedirects, FlatSet<std::string>& storeFolderShipRules)
+        : m_StoreMutex(storeMutex), m_StoreAssets(storeAssets), m_StoreRedirects(storeRedirects),
+          m_StoreFolderShipRules(storeFolderShipRules)
     {
     }
     DrainedDirtySets(const DrainedDirtySets&) = delete;
@@ -868,26 +960,32 @@ class DrainedDirtySets
         if (m_Written)
             return;
         std::lock_guard<std::mutex> lk(m_StoreMutex);
-        m_StoreAssets.merge(Assets);
-        m_StoreRedirects.merge(Redirects);
+        m_StoreAssets.insert(Assets.begin(), Assets.end());
+        m_StoreRedirects.insert(Redirects.begin(), Redirects.end());
+        for (const std::string& key : FolderShipRules)
+            m_StoreFolderShipRules.Insert(key);
     }
 
-    // Moves the store's sets in. The caller holds the store mutex.
+    // Moves the store's sets in. The caller holds the store mutex. A change made after the drain
+    // marks the store's set again, so the next save writes it.
     void Drain()
     {
         Assets.swap(m_StoreAssets);
         Redirects.swap(m_StoreRedirects);
+        std::swap(FolderShipRules, m_StoreFolderShipRules);
     }
 
     void MarkWritten() { m_Written = true; }
 
-    std::unordered_set<GUID> Assets;
-    std::unordered_set<GUID> Redirects;
+    FastHashSet<GUID> Assets;
+    FastHashSet<GUID> Redirects;
+    FlatSet<std::string> FolderShipRules;
 
   private:
     std::mutex& m_StoreMutex;
-    std::unordered_set<GUID>& m_StoreAssets;
-    std::unordered_set<GUID>& m_StoreRedirects;
+    FastHashSet<GUID>& m_StoreAssets;
+    FastHashSet<GUID>& m_StoreRedirects;
+    FlatSet<std::string>& m_StoreFolderShipRules;
     bool m_Written = false;
 };
 } // namespace
@@ -914,7 +1012,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         if (!crossProcessLock->IsLocked())
         {
             if (outError)
-                *outError = "Another process is writing the asset database: " + filePath.string() + " (" +
+                *outError = "Another process is writing the asset database: " + PathToUtf8(filePath) + " (" +
                             crossProcessLock->FailureReason() + ")";
             return false;
         }
@@ -958,7 +1056,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
             {
                 if (outError)
                     *outError = "The asset database re-read under its write lock with no "
-                                "records and is damaged: " + filePath.string();
+                                "records and is damaged: " + PathToUtf8(filePath);
                 return false;
             }
         }
@@ -1007,7 +1105,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
     std::vector<GUID>        redirectDeleteDeltas;
     // What the drain took. Declared before the drain's lock so a throw inside
     // it unlocks first; restored on every exit that does not mark it written.
-    DrainedDirtySets drained(m_Mutex, m_DirtyAssets, m_DirtyRedirects);
+    DrainedDirtySets drained(m_Mutex, m_DirtyAssets, m_DirtyRedirects, m_DirtyFolderShipRules);
     {
         std::lock_guard<std::mutex> lk(m_Mutex);
 
@@ -1058,13 +1156,17 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         {
             Logger::Log::Warning("[AssetStore] '{}' was removed, emptied or replaced after this store "
                                  "last wrote it; rewriting it whole from the {} records held in memory",
-                                 filePath.string(), m_Assets.size());
+                                 PathToUtf8(filePath), m_Assets.size());
         }
         canAppend = (fileVersion >= 2)
                     && (deltaCount > 0)
                     && (projectedAppends < threshold)
                     && !ageExceeded;
     }
+
+    // Only a snapshot writes folder ship rules, so they stay sorted in the file.
+    deltaCount += drained.FolderShipRules.Size();
+    canAppend = canAppend && drained.FolderShipRules.Empty();
 
     // Nothing to write: the file this store last read or wrote already holds
     // every row it has. The registry marks its store dirty on paths that change
@@ -1134,7 +1236,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         if (!out.is_open())
         {
             if (outError)
-                *outError = "Failed to open asset database for append: " + filePath.string();
+                *outError = "Failed to open asset database for append: " + PathToUtf8(filePath);
             return false;
         }
         out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
@@ -1142,7 +1244,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         if (!out.good())
         {
             if (outError)
-                *outError = "Failed while appending to asset database: " + filePath.string();
+                *outError = "Failed while appending to asset database: " + PathToUtf8(filePath);
             return false;
         }
         out.close();
@@ -1161,7 +1263,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         {
             Logger::Log::Debug(
                 "[AssetStore] SaveToFile (append) '{}' {} deltas: {:.1f}ms",
-                filePath.filename().string(), nDeltas, appendMs);
+                PathToUtf8(filePath.filename()), nDeltas, appendMs);
         }
         return true;
     }
@@ -1202,6 +1304,35 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         for (const auto& kv : m_Redirects)
             redirects.emplace_back(kv.first, kv.second);
     }
+    std::vector<FolderShipRuleRecord> folderShipRules;
+    std::vector<std::string> unreadableFolderShipRules;
+    if (onDisk)
+    {
+        // The rules this process changed win over the file's; the file keeps the others.
+        std::vector<std::pair<std::string, std::optional<FolderShipRuleRecord>>> changed;
+        {
+            std::lock_guard<std::mutex> lk(m_Mutex);
+            for (const std::string& key : drained.FolderShipRules)
+            {
+                const FolderShipRuleRecord* rule = m_FolderShipRules.Find(key);
+                changed.emplace_back(key, rule ? std::optional(*rule) : std::nullopt);
+            }
+        }
+        for (const auto& [key, rule] : changed)
+        {
+            if (rule)
+                onDisk->SetFolderShipRule(rule->folder, rule->ship, nullptr);
+            else
+                onDisk->ClearFolderShipRule(key);
+        }
+        folderShipRules = onDisk->ListFolderShipRules();
+        unreadableFolderShipRules = onDisk->m_UnreadableFolderShipRules;
+    }
+    else
+    {
+        folderShipRules = ListFolderShipRules();
+        unreadableFolderShipRules = ListUnreadableFolderShipRules();
+    }
     const double snapshotMs = msElapsed(tSnapshot);
 
     // Ensure directory exists.
@@ -1209,13 +1340,13 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
     std::filesystem::create_directories(filePath.parent_path(), ec);
 
     // Write to temp then replace for atomic-ish updates.
-    const std::filesystem::path tmpPath = filePath.string() + ".tmp";
+    const std::filesystem::path tempFile = std::filesystem::path(filePath) += ".tmp";
 
-    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+    std::ofstream out(tempFile, std::ios::binary | std::ios::trunc);
     if (!out.is_open())
     {
         if (outError)
-            *outError = "Failed to open temp asset database for write: " + tmpPath.string() + " (" +
+            *outError = "Failed to open temp asset database for write: " + PathToUtf8(tempFile) + " (" +
                         std::generic_category().message(errno) + ")";
         return false;
     }
@@ -1258,12 +1389,17 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         ordered_json j = MakeRedirectJsonCanonical(rr.first, rr.second);
         out << j.dump() << "\n";
     }
+    std::ranges::sort(folderShipRules, {}, &FolderShipRuleRecord::folder);
+    for (const FolderShipRuleRecord& rule : folderShipRules)
+        out << MakeFolderShipRuleJson(rule.folder, rule.ship).dump() << "\n";
+    for (const std::string& line : unreadableFolderShipRules)
+        out << line << "\n";
 
     out.flush();
     if (!out.good())
     {
         if (outError)
-            *outError = "Failed while writing asset database: " + tmpPath.string();
+            *outError = "Failed while writing asset database: " + PathToUtf8(tempFile);
         return false;
     }
     out.close();
@@ -1271,13 +1407,13 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
 
     // Phase 4: put the rewritten database in place.
     const auto tPublish = Clock::now();
-    const bool published = FileSystem::PublishFile(tmpPath, filePath);
+    const bool published = FileSystem::PublishFile(tempFile, filePath);
     const double publishMs = msElapsed(tPublish);
 
     if (!published)
     {
         if (outError)
-            *outError = "Failed to replace asset database '" + filePath.string() + "'";
+            *outError = "Failed to replace asset database '" + PathToUtf8(filePath) + "'";
         return false;
     }
 
@@ -1288,6 +1424,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
         m_LastWrittenFormatVersion = 2;
         m_LastReadOrWrittenFile = filePath;
         m_LastReadFileHasLoadConflicts = false;
+        m_UnreadableFolderShipRules = std::move(unreadableFolderShipRules);
         m_AppendsSinceCompaction = 0;
         m_LastCompactionTime = std::chrono::steady_clock::now();
     }
@@ -1297,7 +1434,7 @@ bool AssetStore_TextJsonl::SaveToFile(const std::filesystem::path& filePath, std
     {
         Logger::Log::Info(
             "[AssetStore] SaveToFile (compact) '{}' {} records: {:.1f}ms (snapshot {:.1f}ms, sort {:.1f}ms, write {:.1f}ms, publish {:.1f}ms)",
-            filePath.filename().string(), records.size(),
+            PathToUtf8(filePath.filename()), records.size(),
             totalMs, snapshotMs, sortMs, writeMs, publishMs);
     }
 
@@ -1639,14 +1776,13 @@ std::vector<RedirectRecord> AssetStore_TextJsonl::EnumerateRedirects() const
     return out;
 }
 
-std::vector<GUID> AssetStore_TextJsonl::FindRedirectSourcesTo(const GUID& target) const
+bool AssetStore_TextJsonl::VisitRedirectSourcesTo(const GUID& target, FunctionRef<bool(const GUID&)> visit) const
 {
-    std::vector<GUID> sources;
     if (target.IsNull())
-        return sources;
+        return false;
     std::lock_guard<std::mutex> lk(m_Mutex);
     if (m_Redirects.empty())
-        return sources;
+        return false;
 
     if (m_RedirectIndexStale)
     {
@@ -1655,28 +1791,78 @@ std::vector<GUID> AssetStore_TextJsonl::FindRedirectSourcesTo(const GUID& target
             m_RedirectSourcesByTarget[to].push_back(from);
         m_RedirectIndexStale = false;
     }
-
-    // Breadth-first over the reverse edges: the GUIDs redirected straight to `target`, then the
-    // ones redirected to those, which is every chain head ResolveRedirect chasing would bring to
-    // `target`. The visited set ends a cycle and keeps `target` itself out of the result.
-    std::unordered_set<GUID> visited{target};
-    std::vector<GUID> frontier{target};
-    while (!frontier.empty())
+    // Depth-first over the reverse edges: every chain head ResolveRedirect chasing would bring to
+    // `target`. Each GUID has one redirect, so only `target` can come round again: skipping it
+    // ends a cycle. GetAsset asks this: up to kRedirectWalkInlineDepth pending GUIDs, no allocation.
+    InlineVector<GUID, kRedirectWalkInlineDepth> pending;
+    GUID current = target;
+    while (true)
     {
-        const GUID current = frontier.back();
-        frontier.pop_back();
-        const auto it = m_RedirectSourcesByTarget.find(current);
-        if (it == m_RedirectSourcesByTarget.end())
-            continue;
-        for (const GUID& source : it->second)
+        if (const auto it = m_RedirectSourcesByTarget.find(current); it != m_RedirectSourcesByTarget.end())
         {
-            if (!visited.insert(source).second)
-                continue;
-            sources.push_back(source);
-            frontier.push_back(source);
+            for (const GUID& source : it->second)
+            {
+                if (source == target)
+                    continue;
+                if (visit(source))
+                    return true;
+                pending.PushBack(source);
+            }
         }
+        if (pending.Empty())
+            return false;
+        current = pending[pending.Size() - 1];
+        pending.Resize(pending.Size() - 1, current);
     }
-    return sources;
+}
+
+bool AssetStore_TextJsonl::SetFolderShipRule(const std::string& folder, const std::string& ship, std::string* outError)
+{
+    if (ship.empty())
+    {
+        if (outError)
+            *outError = "A folder ship rule needs a rule text; clear the rule instead.";
+        return false;
+    }
+    FolderShipRuleRecord record{AssetPaths::CanonicalizeStorePath(folder), ship};
+    if (!IsFolderUnderRoot(record.folder))
+    {
+        if (outError)
+            *outError = "A folder ship rule needs a folder under the asset root; '" + record.folder + "' is not.";
+        return false;
+    }
+    std::string key = AssetPaths::FoldStorePathKey(record.folder);
+    std::lock_guard<std::mutex> lk(m_Mutex);
+    const FolderShipRuleRecord* stored = m_FolderShipRules.Find(key);
+    if (stored && stored->folder == record.folder && stored->ship == ship)
+        return true;
+    m_DirtyFolderShipRules.Insert(key);
+    m_FolderShipRules.InsertOrAssign(key, std::move(record));
+    return true;
+}
+
+void AssetStore_TextJsonl::ClearFolderShipRule(const std::string& folder)
+{
+    const std::string key = AssetPaths::FoldStorePathKey(AssetPaths::CanonicalizeStorePath(folder));
+    std::lock_guard<std::mutex> lk(m_Mutex);
+    if (m_FolderShipRules.Erase(key))
+        m_DirtyFolderShipRules.Insert(key);
+}
+
+std::vector<FolderShipRuleRecord> AssetStore_TextJsonl::ListFolderShipRules() const
+{
+    std::lock_guard<std::mutex> lk(m_Mutex);
+    std::vector<FolderShipRuleRecord> out;
+    out.reserve(m_FolderShipRules.Size());
+    for (const auto& [key, rule] : m_FolderShipRules)
+        out.push_back(rule);
+    return out;
+}
+
+std::vector<std::string> AssetStore_TextJsonl::ListUnreadableFolderShipRules() const
+{
+    std::lock_guard<std::mutex> lk(m_Mutex);
+    return m_UnreadableFolderShipRules;
 }
 
 // Test seams (Phase 3.5 step 3) — let tests exercise the compaction path

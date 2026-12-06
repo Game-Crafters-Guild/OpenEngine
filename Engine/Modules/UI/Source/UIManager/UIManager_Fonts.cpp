@@ -3,9 +3,11 @@
 #include "UIManager_Internal.h"
 
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Platform/SystemFonts.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Text/FontAtlas.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Mount.h"
 #include "UI/UiDispatcher.h"
 #include "UI/UIElement.h"
@@ -16,6 +18,7 @@
 #include <cctype>
 #include <chrono>
 #include <filesystem>
+#include <string_view>
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -49,6 +52,25 @@ struct FontStackMatch
     FontVariant Variant = FontVariant::Normal;
     bool UsesInstalledKey = false;
 };
+
+// Reads the font file at `path` into `fontBytes`; `debugName` takes the path when the file has bytes.
+void ReadFontFile(const std::string& path, std::vector<uint8_t>& fontBytes, std::string& debugName)
+{
+    fontBytes = Utils::ReadFile(path);
+    if (!fontBytes.empty())
+        debugName = path;
+}
+
+#if !defined(__APPLE__)
+Platform::SystemFontStyle ToSystemFontStyle(FontStyle style)
+{
+    if (style == FontStyle::Italic)
+        return Platform::SystemFontStyle::Italic;
+    if (style == FontStyle::Oblique)
+        return Platform::SystemFontStyle::Oblique;
+    return Platform::SystemFontStyle::Normal;
+}
+#endif
 } // namespace
 
 std::chrono::milliseconds ComputeFontRequestBackoff(uint32_t failCount)
@@ -88,69 +110,32 @@ void UIManager::ScheduleFontRetryRestyle(std::chrono::milliseconds backoff)
 
 std::string UIManager::NormalizeFontFamilyKey(const std::string& family)
 {
-    auto isSpace = [](unsigned char c)
+    const std::string_view name = UnquotedTextView(family);
+    std::string key;
+    key.reserve(name.size());
+    for (const char character : name)
     {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
-    };
-
-    size_t b = 0;
-    size_t e = family.size();
-    while (b < e && isSpace((unsigned char)family[b]))
-        ++b;
-    while (e > b && isSpace((unsigned char)family[e - 1]))
-        --e;
-    if (e <= b)
-        return {};
-
-    if ((e - b) >= 2)
-    {
-        const char c0 = family[b];
-        const char c1 = family[e - 1];
-        if ((c0 == '"' && c1 == '"') || (c0 == '\'' && c1 == '\''))
+        const unsigned char byte = static_cast<unsigned char>(character);
+        if (std::isspace(byte))
         {
-            ++b;
-            --e;
-            while (b < e && isSpace((unsigned char)family[b]))
-                ++b;
-            while (e > b && isSpace((unsigned char)family[e - 1]))
-                --e;
-            if (e <= b)
-                return {};
-        }
-    }
-
-    std::string out;
-    out.reserve(e - b);
-
-    bool prevSpace = false;
-    for (size_t i = b; i < e; ++i)
-    {
-        const unsigned char c = (unsigned char)family[i];
-        if (isSpace(c))
-        {
-            if (!out.empty() && !prevSpace)
-            {
-                out.push_back(' ');
-                prevSpace = true;
-            }
+            if (!key.empty() && key.back() != ' ')
+                key.push_back(' ');
             continue;
         }
-        out.push_back((char)std::tolower(c));
-        prevSpace = false;
+        key.push_back(static_cast<char>(std::tolower(byte)));
     }
-    if (!out.empty() && out.back() == ' ')
-        out.pop_back();
-    return out;
+    return key;
 }
 
 void UIManager::OnFontResolved(const std::string& fontKey, FontResolveResult&& result, uint64_t resolverGeneration)
 {
-    m_FontFamilyInFlight.erase(fontKey);
-
+    // A completion from a replaced resolver changes no request state: the current
+    // resolver can have a request in flight for the same key.
     if (resolverGeneration != m_FontResolverGeneration)
     {
         return;
     }
+    m_FontFamilyInFlight.erase(fontKey);
 
     const auto now = std::chrono::steady_clock::now();
 
@@ -182,9 +167,9 @@ void UIManager::OnFontResolved(const std::string& fontKey, FontResolveResult&& r
         return;
     }
 
-    auto fa = std::make_unique<FontAtlas>();
-    ConfigureUiFontAtlas(*fa);
-    if (!fa->LoadFontBytes(result.Bytes.data(), result.Bytes.size(), kUiFontAtlasPx))
+    auto atlas = std::make_unique<FontAtlas>();
+    ConfigureUiFontAtlas(*atlas);
+    if (!atlas->LoadFontBytes(result.Bytes.data(), result.Bytes.size(), kUiFontAtlasPx))
     {
         const uint32_t fails = ++m_FontFamilyFailCount[fontKey];
         const auto backoff = ComputeFontRequestBackoff(fails);
@@ -202,12 +187,12 @@ void UIManager::OnFontResolved(const std::string& fontKey, FontResolveResult&& r
     m_FontFamilyFailCount.erase(fontKey);
     m_FontFamilyRetryAfter.erase(fontKey);
 
-    FontAtlas* faPtr = fa.get();
+    FontAtlas* installedAtlas = atlas.get();
 
     Rendering::Text::FontAtlas* alias = nullptr;
     std::string aliasOwningKey; // Empty if alias is the default m_FontAtlas or no alias.
     bool aliasIsDefaultAtlas = false;
-    const uint32_t newAtlasId = fa->GetAtlasId();
+    const uint32_t newAtlasId = atlas->GetAtlasId();
     if (newAtlasId != 0)
     {
         if (m_FontAtlas && m_FontAtlas->GetAtlasId() == newAtlasId)
@@ -217,12 +202,12 @@ void UIManager::OnFontResolved(const std::string& fontKey, FontResolveResult&& r
         }
         else
         {
-            for (auto& kv : m_FontAtlases)
+            for (auto& entry : m_FontAtlases)
             {
-                if (kv.second && kv.second->GetAtlasId() == newAtlasId)
+                if (entry.second && entry.second->GetAtlasId() == newAtlasId)
                 {
-                    alias = kv.second.get();
-                    aliasOwningKey = kv.first;
+                    alias = entry.second.get();
+                    aliasOwningKey = entry.first;
                     break;
                 }
             }
@@ -232,23 +217,16 @@ void UIManager::OnFontResolved(const std::string& fontKey, FontResolveResult&& r
     if (alias)
     {
         m_FontAtlasAliases[fontKey] = alias;
-        faPtr = alias;
+        installedAtlas = alias;
     }
     else
     {
-        m_FontAtlases[fontKey] = std::move(fa);
+        m_FontAtlases[fontKey] = std::move(atlas);
     }
 
-    // Track (font GUID -> atlas keys) so AssetReloaded(Font) events can evict
-    // the matching atlas instance. Resolvers that don't identify a GUID
-    // (system fonts, etc.) leave assetGuid null and we skip the mapping —
-    // those fonts simply don't participate in hot reload.
-    //
-    // When the new request resolves to an existing atlas via aliasing, we
-    // also record the *owning* key in the GUID's key list so the reload
-    // handler erases the actual m_FontAtlases entry, not just the alias
-    // entry which would leave the underlying atlas alive with stale bytes.
-    // The default m_FontAtlas (no key) is tracked via m_DefaultFontAtlasGuid.
+    // A font reload finds the atlases of its GUID through this key list. For an alias, the list
+    // also holds the key that owns the shared atlas, so the reload removes that atlas. A result
+    // with no GUID (a system font) does not reload; m_DefaultFontAtlasGuid tracks the default atlas.
     if (!result.AssetGuid.IsNull())
     {
         m_AtlasKeyToFontGuid[fontKey] = result.AssetGuid;
@@ -264,19 +242,14 @@ void UIManager::OnFontResolved(const std::string& fontKey, FontResolveResult&& r
             m_DefaultFontAtlasGuid = result.AssetGuid;
     }
 
-    static const bool s_LogFonts = []()
-    {
-        if (const char* e = std::getenv("GE_UI_FONT_DEBUG"))
-            return (e && e[0] == '1');
-        return false;
-    }();
-    if (s_LogFonts && faPtr)
+    static const bool s_LogFonts = Platform::EnvironmentSwitchEnabled("GE_UI_FONT_DEBUG", false);
+    if (s_LogFonts && installedAtlas)
     {
         Logger::Log::Info("[UI Font] Installed key='{}' bytes={} debug='{}'",
                           fontKey,
                           result.Bytes.size(),
                           result.DebugName.empty() ? "<none>" : result.DebugName.c_str());
-        if (auto info = faPtr->GetFaceDebugInfo())
+        if (auto info = installedAtlas->GetFaceDebugInfo())
         {
             Logger::Log::Info("[UI Font] Face family='{}' style='{}' ps='{}' glyphs={} em={} asc={} desc={} height={}",
                               info->family.empty() ? "<none>" : info->family.c_str(),
@@ -378,76 +351,55 @@ FontAtlas* UIManager::GetOrRequestFontFamilyInternal(const std::string& family,
                                                      FontStyle style,
                                                      FontVariant variant)
 {
-    const std::string famKey = NormalizeFontFamilyKey(family);
-    if (famKey.empty())
+    const std::string familyKey = NormalizeFontFamilyKey(family);
+    if (familyKey.empty())
         return nullptr;
 
-    const std::string key = BuildFontKey(famKey, weight, style, variant);
+    const std::string key = BuildFontKey(familyKey, weight, style, variant);
 
-    auto itAlias = m_FontAtlasAliases.find(key);
-    if (itAlias != m_FontAtlasAliases.end())
-        return itAlias->second;
+    auto alias = m_FontAtlasAliases.find(key);
+    if (alias != m_FontAtlasAliases.end())
+        return alias->second;
 
-    auto itLoaded = m_FontAtlases.find(key);
-    if (itLoaded != m_FontAtlases.end())
-        return itLoaded->second.get();
+    auto loaded = m_FontAtlases.find(key);
+    if (loaded != m_FontAtlases.end())
+        return loaded->second.get();
 
     const auto now = std::chrono::steady_clock::now();
-    auto itRetry = m_FontFamilyRetryAfter.find(key);
-    if (itRetry != m_FontFamilyRetryAfter.end() && now < itRetry->second)
+    auto retryAfter = m_FontFamilyRetryAfter.find(key);
+    if (retryAfter != m_FontFamilyRetryAfter.end() && now < retryAfter->second)
         return nullptr;
     if (m_FontFamilyInFlight.find(key) != m_FontFamilyInFlight.end())
         return nullptr;
-    // Legacy fallback: if no resolver is installed, attempt to load a best-effort family font
-    // from disk. This keeps UI usable in tests/tools that do not integrate with the engine/editor
-    // font pipeline.
+    // With no resolver, the face loads at once from the staged fonts and, except on Apple
+    // platforms, from the system fonts. Tests, tools and windows with no resolver use this path.
     if (!m_FontResolver)
     {
         std::vector<uint8_t> fontBytes;
         std::string debugName;
-        auto tryLoad = [&](const char* p)
-        {
-            if (!fontBytes.empty())
-                return;
-            fontBytes = Utils::ReadFile(p);
-            if (!fontBytes.empty())
-                debugName = p;
-        };
-        static const bool s_LogFonts = []()
-        {
-            if (const char* e = std::getenv("GE_UI_FONT_DEBUG"))
-                return (e && e[0] == '1');
-            return false;
-        }();
-
-        const std::string& famLower = famKey; // already lowercased
+        static const bool s_LogFonts = Platform::EnvironmentSwitchEnabled("GE_UI_FONT_DEBUG", false);
 
         // A shipped Roboto face, picked by the same CSS weight matching the editor's font
         // resolver uses.
         const bool wantItalic = (style == FontStyle::Italic || style == FontStyle::Oblique);
-        const char* shippedFace = GameEngine::UI::PickShippedFontFile(famLower, weight, wantItalic);
+        const char* shippedFace = GameEngine::UI::PickShippedFontFile(familyKey, weight, wantItalic);
         if (shippedFace)
         {
             const std::string stagedFace = (ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / shippedFace).string();
-            tryLoad(stagedFace.c_str());
+            ReadFontFile(stagedFace, fontBytes, debugName);
         }
         if (fontBytes.empty())
         {
             const std::string stagedFamily =
                 (ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / (family + ".ttf")).string();
-            tryLoad(stagedFamily.c_str());
+            ReadFontFile(stagedFamily, fontBytes, debugName);
         }
 #if !defined(__APPLE__)
         if (fontBytes.empty())
         {
-            auto toSysStyle = [](FontStyle s) -> Platform::SystemFontStyle {
-                if (s == FontStyle::Italic)  return Platform::SystemFontStyle::Italic;
-                if (s == FontStyle::Oblique) return Platform::SystemFontStyle::Oblique;
-                return Platform::SystemFontStyle::Normal;
-            };
-            Platform::SystemFontFile sf;
-            if (Platform::TryResolveSystemFontFile(family, weight, toSysStyle(style), sf))
-                tryLoad(sf.path.string().c_str());
+            Platform::SystemFontFile systemFont;
+            if (Platform::TryResolveSystemFontFile(family, weight, ToSystemFontStyle(style), systemFont))
+                ReadFontFile(systemFont.path.string(), fontBytes, debugName);
         }
 #endif
 
@@ -458,9 +410,9 @@ FontAtlas* UIManager::GetOrRequestFontFamilyInternal(const std::string& family,
             return nullptr;
         }
 
-        auto fa = std::make_unique<FontAtlas>();
-        ConfigureUiFontAtlas(*fa);
-        if (!fa->LoadFontBytes(fontBytes.data(), fontBytes.size(), kUiFontAtlasPx))
+        auto atlas = std::make_unique<FontAtlas>();
+        ConfigureUiFontAtlas(*atlas);
+        if (!atlas->LoadFontBytes(fontBytes.data(), fontBytes.size(), kUiFontAtlasPx))
         {
             const uint32_t fails = ++m_FontFamilyFailCount[key];
             m_FontFamilyRetryAfter[key] = now + ComputeFontRequestBackoff(fails);
@@ -476,7 +428,7 @@ FontAtlas* UIManager::GetOrRequestFontFamilyInternal(const std::string& family,
                               key,
                               fontBytes.size(),
                               debugName.empty() ? "<none>" : debugName.c_str());
-            if (auto info = fa->GetFaceDebugInfo())
+            if (auto info = atlas->GetFaceDebugInfo())
             {
                 Logger::Log::Info("[UI Font] Face family='{}' style='{}' ps='{}' glyphs={} em={} asc={} desc={} height={}",
                                   info->family.empty() ? "<none>" : info->family.c_str(),
@@ -490,9 +442,9 @@ FontAtlas* UIManager::GetOrRequestFontFamilyInternal(const std::string& family,
             }
         }
 
-        auto* ret = fa.get();
-        m_FontAtlases[key] = std::move(fa);
-        return ret;
+        auto* installedAtlas = atlas.get();
+        m_FontAtlases[key] = std::move(atlas);
+        return installedAtlas;
     }
 
     // Host resolver path (async-capable).
@@ -502,19 +454,19 @@ FontAtlas* UIManager::GetOrRequestFontFamilyInternal(const std::string& family,
     // into a closed dispatcher, which refuses it. Posted work runs only from this manager's drains.
     std::shared_ptr<UI::UiDispatcher> dispatcher = m_Dispatcher;
     FontResolverFn resolver = m_FontResolver;
-    const uint64_t gen = m_FontResolverGeneration;
+    const uint64_t generation = m_FontResolverGeneration;
     const std::string familyCopy = family;
     const int weightCopy = std::clamp(weight, kMinFontWeight, kMaxFontWeight);
     const FontStyle styleCopy = style;
     const FontVariant variantCopy = variant;
 
-    auto complete = [this, key, gen, dispatcher](FontResolveResult res) mutable
+    auto complete = [this, key, generation, dispatcher](FontResolveResult result) mutable
     {
-        dispatcher->Post([this, key, gen, res = std::move(res)]() mutable
+        dispatcher->Post([this, key, generation, result = std::move(result)]() mutable
                          {
                              if (!m_AppliesAsyncResults)
                                  return;
-                             OnFontResolved(key, std::move(res), gen); });
+                             OnFontResolved(key, std::move(result), generation); });
     };
 
     try

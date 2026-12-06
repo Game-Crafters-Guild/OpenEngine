@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 #include <filesystem>
@@ -16,8 +17,9 @@ protected:
         std::filesystem::remove_all(testDir);
         std::filesystem::create_directories(testDir);
         jobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        readQueue = std::make_unique<FileSystem::FileReadQueue>(*jobSystem);
         assetManager = std::make_unique<AssetManager>();
-        ASSERT_TRUE(assetManager->Initialize(testDir, jobSystem.get())) << "Failed to initialize AssetManager";
+        ASSERT_TRUE(assetManager->Initialize(testDir, readQueue.get())) << "Failed to initialize AssetManager";
     }
 
     void TearDown() override {
@@ -25,6 +27,7 @@ protected:
             assetManager->Shutdown();
             assetManager.reset();
         }
+        readQueue.reset();
         jobSystem.reset();
         std::error_code ec;
         std::filesystem::remove_all(testDir, ec);
@@ -39,6 +42,7 @@ protected:
 
     std::filesystem::path testDir;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> jobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> readQueue;
     std::unique_ptr<AssetManager> assetManager;
 };
 

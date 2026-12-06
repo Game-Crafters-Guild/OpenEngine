@@ -26,6 +26,7 @@ layout(location = 4) flat in float vGrassCoverage;
 #include "Includes/srgb_transfer.glsl"
 #include "Includes/terrain_grass_canopy.glsl"
 #include "Includes/terrain_color_map.glsl"
+#include "Includes/view_origin.glsl" // GE_ViewOrigin: the origin of positionRelWS in the view's own passes
 #include "TerrainGrass/grass_clump.glsl"
 
 #if defined(GE_COMPAT_PROFILE)
@@ -262,13 +263,18 @@ vec3 grassTerrainNormalWS(TerrainParamsEntry tp, vec2 uv)
 //
 // Evaluated HERE, in uniform control flow: EvaluateSurface calls this before any discard, and
 // fwidth() inside the per-material loop below would be undefined where that loop diverges.
+//
+// posRelWS is relative to the render origin. The 32-bit terrain corner moves into that frame by one subtract of the
+// sector origin, the same for every fragment, so the ground UV does not step with the 32-bit world position. posWS
+// keys the material variation only: the ground and the grass root key it on the same world position.
 vec3 sampleTerrainBaseColor(TerrainParamsEntry tp, vec3 posWS, vec3 posRelWS)
 {
-    float footprintWS = length(fwidth(posWS));
+    float footprintWS = length(fwidth(posRelWS));
 
+    vec3 originWS = GE_ViewOrigin();
     vec2 uv = clamp(vec2(
-        (posWS.x - tp.WorldOriginX) / max(tp.WorldSizeX, 0.0001),
-        (posWS.z - tp.WorldOriginZ) / max(tp.WorldSizeZ, 0.0001)
+        (posRelWS.x - (tp.WorldOriginX - originWS.x)) / max(tp.WorldSizeX, 0.0001),
+        (posRelWS.z - (tp.WorldOriginZ - originWS.z)) / max(tp.WorldSizeZ, 0.0001)
     ), vec2(0.0), vec2(1.0));
 
     // The blade's ground weights, through the shared resolve the placement mask reads: the unified
@@ -347,15 +353,8 @@ float grassHash11(float p)
 }
 
 #if defined(GE_USER_GRASS_DITHER) || defined(GE_USER_GRASS_A2C)
-// Jimenez interleaved gradient noise: an even per-pixel threshold distribution with
-// no lattice structure at screen-door scales. Deliberately static (no temporal
-// term): without TAA a rotating pattern reads as crawling noise, and rotating it
-// only under TAA needs a per-view TAA signal the pinned grass pipeline does not
-// receive today.
-float grassDitherThreshold(vec2 pixel)
-{
-    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
-}
+// The per-pixel coverage threshold at phase 0: a pixel keeps its threshold in every pass and frame, also under TAA.
+#include "Includes/interleaved_gradient_noise.glsl"
 #endif
 
 #if defined(GE_USER_GRASS_A2C)
@@ -855,7 +854,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 #if defined(GE_USER_GRASS_DITHER)
     // Screen-door: the soft alpha becomes a per-pixel coverage test, so surviving
     // fragments are fully opaque and the pipeline's depth write stays valid.
-    if (opacity < grassDitherThreshold(gl_FragCoord.xy))
+    if (opacity < GE_CoverageThreshold(gl_FragCoord.xy, 0.0))
         discard;
     o.opacity = 1.0;
 #elif defined(GE_USER_GRASS_A2C)
@@ -864,7 +863,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     // samples out of solid blade interiors as speckle.
     o.opacity = (opacity >= 1.0 || opacity <= 0.0)
         ? opacity
-        : clamp(opacity + (grassDitherThreshold(gl_FragCoord.xy) - 0.5) * kGrassCoverageDitherAmp,
+        : clamp(opacity + (GE_CoverageThreshold(gl_FragCoord.xy, 0.0) - 0.5) * kGrassCoverageDitherAmp,
                 0.0, 1.0);
 #else
     o.opacity = opacity;

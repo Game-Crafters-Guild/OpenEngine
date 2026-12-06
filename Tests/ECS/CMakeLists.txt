@@ -53,6 +53,7 @@ set(ECS_CORE_TEST_SOURCES
     OversizedChunkAllocationTest.cpp
     ChunkAllocationCounterTest.cpp
     ChunkReuseTest.cpp
+    ChunkLimitTest.cpp
     RegisterComponentsTest.cpp
     QueryInvalidationAndOverflowTest.cpp
     ArchetypeMatchCacheTest.cpp
@@ -82,15 +83,23 @@ set(ECS_CORE_TEST_SOURCES
     FieldAccessTests.cpp
     ComponentMigrationTest.cpp
     ComponentLayoutReloadMigratorTests.cpp
+    ComponentFactoryCreateTests.cpp
     WorldClearStateTest.cpp
+    WorldCreateRefusalTest.cpp
+    WorldEntityLimitTest.cpp
     WorldSnapshotIdentityTest.cpp
+    WorldSlotRecordTest.cpp
+    WorldSlotTableTest.cpp
+    WorldSlotVersionTest.cpp
     SystemPlanTrailingWaveTest.cpp
     SimulationClockTests.cpp
+    SystemRunsInTests.cpp
     SystemPerformanceMaximaTest.cpp
     SystemWaveThreadPinningTest.cpp
     SystemWaveTraceTest.cpp
     SystemSchedulePhaseInsertionTest.cpp
     OrderedHandleSetTest.cpp
+    EntityHandleTest.cpp
     ModuleReloadScheduleTests.cpp
 )
 
@@ -129,6 +138,9 @@ target_compile_features(ECSCoreTests PUBLIC cxx_std_20)
 target_include_directories(ECSCoreTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/Engine/Include
+    # LogCapture.h (ScopedLogCapture; Logger only): WorldEntityLimitTest and WorldCreateRefusalTest read
+    # the refusal's log line.
+    ${CMAKE_SOURCE_DIR}/Engine/Tests
     # Rendering/RenderLayerMask.h (header-only, Types only): the component headers and the
     # render layer field trait include it.
     ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Include
@@ -148,6 +160,8 @@ target_link_libraries(ECSCoreTests PRIVATE
     Mathematics
     # FieldAccessTests round-trips a GUID element; ECS itself names GUID by declaration only.
     AssetCore
+    # AssetCore calls SharedFileRead, whose objects FileSystemObjects carries.
+    FileSystemObjects
 )
 
 ge_set_output_tests(ECSCoreTests)

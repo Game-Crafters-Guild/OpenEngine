@@ -8,7 +8,7 @@ The engine's documentation, published on [openengine.dev/docs](https://openengin
 - [`rendering/`](rendering/): the renderer, its effects, materials, and render pipelines
 - [`terrain/`](terrain/): terrain detail, shadows, heightmaps, and grass
 - [`input/`](input/): the input system
-- [`physics/`](physics/): physics events
+- [`physics/`](physics/): how a body moves, physics events and queries, mesh colliders, and floating bodies
 - [`animation/`](animation/): retargeting, clip events, the glTF clip schema, and animation sources
 - [`assets/`](assets/): model extras, Unity import, texture compression, alpha coverage, and smart folders
 - [`navigation/`](navigation/): the navigation surface and the agents that walk it

@@ -62,7 +62,7 @@ class StagingViewportTest : public ::testing::Test
         m_Fixture.ExtraSheets = {"Assets/UI/controls/StagingViewport/StagingViewport.css"};
         if (!m_Fixture.Build(std::move(panel)))
             GTEST_SKIP() << m_Fixture.Diagnostic;
-        ASSERT_TRUE(m_Services.Initialize(m_Fixture.Device.get()));
+        ASSERT_TRUE(m_Services.Initialize(m_Fixture.Device));
         m_Pool = std::make_unique<Engine::Renderer::StagingViewPool>(m_Services);
 
         auto left = std::make_unique<StagingViewport>(*m_Pool, m_Ticks, StagingViewDesc{64, 64, "Staging.Left"});
@@ -82,8 +82,10 @@ class StagingViewportTest : public ::testing::Test
             m_Ticks.ReleaseAll();
             m_Fixture.Ui.reset();
             m_Pool.reset();
-            m_Services.Shutdown();
         }
+        // Shutdown detaches the services from the shared device, after a failed Initialize too.
+        if (m_Services.GetDevice())
+            m_Services.Shutdown();
     }
 
     static std::string ImageTexture(const StagingViewport& viewport)
@@ -151,7 +153,7 @@ TEST_F(StagingViewportTest, EachViewportShowsItsOwnViewsTexture)
 TEST_F(StagingViewportTest, AHeldOutputShowsOnlyAfterTheViewWritesANewFrame)
 {
     StagingViewport* viewport = m_Left;
-    UiRgHarness harness(m_Fixture.Device.get());
+    UiRgHarness harness(m_Fixture.Device);
     const Rendering::Utils::ShaderPathResolverFunc previousResolver = Rendering::Utils::GetShaderPathResolver();
     Rendering::Utils::SetShaderPathResolver(&StagedShaderPath);
 
@@ -189,7 +191,7 @@ TEST_F(StagingViewportTest, TheViewTakesTheLastLaidOutSizeAndKeepsItWhileTheRect
 TEST_F(StagingViewportTest, AShownOutputKeepsTheLastFrameUntilTheViewWritesANewOne)
 {
     StagingViewport* viewport = m_Left;
-    UiRgHarness harness(m_Fixture.Device.get());
+    UiRgHarness harness(m_Fixture.Device);
     const Rendering::Utils::ShaderPathResolverFunc previousResolver = Rendering::Utils::GetShaderPathResolver();
     Rendering::Utils::SetShaderPathResolver(&StagedShaderPath);
     Tick(harness, *viewport, /*writeFrame=*/true);
@@ -211,7 +213,7 @@ TEST_F(StagingViewportTest, AShownOutputKeepsTheLastFrameUntilTheViewWritesANewO
 TEST_F(StagingViewportTest, AHiddenHostHoldsNoViewAndAShownHostShowsOnlyTheNewViewsFrame)
 {
     StagingViewport* viewport = m_Left;
-    UiRgHarness harness(m_Fixture.Device.get());
+    UiRgHarness harness(m_Fixture.Device);
     const Rendering::Utils::ShaderPathResolverFunc previousResolver = Rendering::Utils::GetShaderPathResolver();
     Rendering::Utils::SetShaderPathResolver(&StagedShaderPath);
     Tick(harness, *viewport, /*writeFrame=*/true);

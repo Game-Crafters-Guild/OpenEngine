@@ -10,11 +10,14 @@
 #include "Components/Animation/SkeletonRef.h"
 #include "Core/Engine.h"
 #include "ECSModules/Rendering/ClipStore.h"
+#include "ECSModules/Rendering/RenderingLoop.h"
+#include "ECSModules/Rendering/Systems/AnimationSystem.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Logger/Logger.h"
+#include "Types/FlatMap.h"
 
-#include <unordered_map>
+#include <vector>
 
 namespace GameEngine::Editor
 {
@@ -22,10 +25,10 @@ namespace GameEngine::Editor
 namespace
 {
 
-using PreviewMap = std::unordered_map<uint32_t, AnimationPreviewManager::PreviewState>;
+using PreviewMap = FlatMap<ECS::EntityHandle, AnimationPreviewManager::PreviewState>;
 
-// entity-id -> originally-requested clip GUID (may be null = "use embedded default").
-using PendingMap = std::unordered_map<uint32_t, GUID>;
+// entity -> originally-requested clip GUID (may be null = "use embedded default").
+using PendingMap = FlatMap<ECS::EntityHandle, GUID>;
 
 PreviewMap& GetActivePreviews()
 {
@@ -39,8 +42,6 @@ PendingMap& GetPendingPreviews()
     return s_Pending;
 }
 
-uint32_t PackEntity(ECS::EntityHandle e) { return e.id; }
-
 // The model GUID backing this entity's subtree, or null if none is referenced.
 GUID SubtreeModelGuid(ECS::World& world, ECS::EntityHandle rootEntity)
 {
@@ -49,10 +50,13 @@ GUID SubtreeModelGuid(ECS::World& world, ECS::EntityHandle rootEntity)
     return FindFirstModelGuidInSubtree(world, subtree);
 }
 
-void UpdateAnimationSystemEnabled()
+// The Animation system runs only in Play; a preview that runs lets it run in edit mode too.
+void UpdateAnimationEditModeAllowance()
 {
-    bool anyActive = !GetActivePreviews().empty();
-    EngineCore::GetInstance().SetRenderingSystemEnabled("Animation", anyActive);
+    auto* loop = EngineCore::GetInstance().GetRenderingLoop();
+    ECS::SystemManager* systems = loop ? loop->GetSystemManager() : nullptr;
+    if (systems)
+        systems->SetAllowedInEditMode<Engine::Renderer::AnimationSystem>(!GetActivePreviews().Empty());
 }
 
 } // namespace
@@ -86,12 +90,12 @@ AnimationPreviewManager::EnableResult AnimationPreviewManager::TryResolveAndEnab
             ApplyAnimatorPlayState(world, entry.subtree, clipIndex, 0.0f, entry.speed, loop);
             const size_t subtreeSize = entry.subtree.size();
             const float durationCopy = entry.duration;
-            GetActivePreviews()[PackEntity(rootEntity)] = std::move(entry);
+            GetActivePreviews().InsertOrAssign(rootEntity, std::move(entry));
 
-            UpdateAnimationSystemEnabled();
+            UpdateAnimationEditModeAllowance();
             Logger::Log::Info(
                 "AnimationPreview: enabled for entity {} clipIdx={} duration={:.2f}s subtree={}",
-                rootEntity.id, clipIndex, durationCopy, subtreeSize);
+                rootEntity.ToString(), clipIndex, durationCopy, subtreeSize);
             return EnableResult::Enabled;
         }
     }
@@ -106,10 +110,10 @@ AnimationPreviewManager::EnableResult AnimationPreviewManager::TryResolveAndEnab
     if (logOnFailure)
     {
         if (clipGuid.IsNull())
-            Logger::Log::Warning("AnimationPreview: no clip assigned for entity {}", rootEntity.id);
+            Logger::Log::Warning("AnimationPreview: no clip assigned for entity {}", rootEntity.ToString());
         else
             Logger::Log::Warning("AnimationPreview: could not resolve clip {} (entity {})",
-                                 clipGuid.ToCompactString(), rootEntity.id);
+                                 clipGuid.ToCompactString(), rootEntity.ToString());
     }
     return EnableResult::Failed;
 }
@@ -118,10 +122,9 @@ bool AnimationPreviewManager::EnablePreview(ECS::World& world, ECS::EntityHandle
                                             const GUID& clipGuid)
 {
     auto& previews = GetActivePreviews();
-    uint32_t key = PackEntity(rootEntity);
 
     // Already active — switch clip instead
-    if (previews.count(key))
+    if (previews.Contains(rootEntity))
         return SwitchClip(world, rootEntity, clipGuid);
 
     // First attempt: suppress the failure warning so a still-loading model
@@ -129,10 +132,10 @@ bool AnimationPreviewManager::EnablePreview(ECS::World& world, ECS::EntityHandle
     switch (TryResolveAndEnable(world, rootEntity, clipGuid, /*logOnFailure*/ false))
     {
         case EnableResult::Enabled:
-            GetPendingPreviews().erase(key);
+            GetPendingPreviews().Erase(rootEntity);
             return true;
         case EnableResult::Pending:
-            GetPendingPreviews()[key] = clipGuid;
+            GetPendingPreviews().InsertOrAssign(rootEntity, clipGuid);
             return true; // pending, not a hard failure
         case EnableResult::Failed:
             // Re-run once with logging to emit the genuine warning.
@@ -145,83 +148,71 @@ bool AnimationPreviewManager::EnablePreview(ECS::World& world, ECS::EntityHandle
 void AnimationPreviewManager::TickPending(ECS::World& world)
 {
     auto& pending = GetPendingPreviews();
-    if (pending.empty())
+    if (pending.Empty())
         return;
 
     auto& am = EngineCore::GetInstance().GetAssetManager();
 
-    for (auto it = pending.begin(); it != pending.end();)
+    // TryResolveAndEnable writes only the active previews, so the pending map stays as it is in the loop.
+    std::vector<ECS::EntityHandle> finished;
+    for (const auto& [root, clipGuid] : pending)
     {
-        const ECS::EntityHandle root{it->first};
-        const GUID clipGuid = it->second;
-
         if (!world.IsValid(root))
         {
-            it = pending.erase(it);
+            finished.push_back(root);
             continue;
         }
 
         // Still loading? Keep waiting.
         const GUID modelGuid = SubtreeModelGuid(world, root);
         if (!modelGuid.IsNull() && !am.GetAsset(modelGuid))
-        {
-            ++it;
             continue;
-        }
 
         // Model is resident (or none referenced). Resolve once, logging a
         // genuine no-clip failure since the model is no longer the holdup.
-        switch (TryResolveAndEnable(world, root, clipGuid, /*logOnFailure*/ true))
-        {
-            case EnableResult::Pending:
-                // Model load was re-kicked between the check and resolve; keep waiting.
-                ++it;
-                break;
-            case EnableResult::Enabled:
-            case EnableResult::Failed:
-                it = pending.erase(it);
-                break;
-        }
+        // A Pending result means the model load was kicked again between the check and resolve; keep waiting.
+        if (TryResolveAndEnable(world, root, clipGuid, /*logOnFailure*/ true) != EnableResult::Pending)
+            finished.push_back(root);
     }
+    for (const ECS::EntityHandle root : finished)
+        pending.Erase(root);
 }
 
 void AnimationPreviewManager::DisablePreview(ECS::World& world, ECS::EntityHandle rootEntity)
 {
     auto& previews = GetActivePreviews();
-    uint32_t key = PackEntity(rootEntity);
 
     // A deselect/clear should also cancel a not-yet-resolved pending retry.
-    GetPendingPreviews().erase(key);
+    GetPendingPreviews().Erase(rootEntity);
 
-    auto it = previews.find(key);
-    if (it == previews.end())
+    PreviewState* preview = previews.Find(rootEntity);
+    if (!preview)
         return;
 
-    ApplyAnimatorRestState(world, it->second.subtree);
-    previews.erase(it);
+    ApplyAnimatorRestState(world, preview->subtree);
+    previews.Erase(rootEntity);
 
-    UpdateAnimationSystemEnabled();
+    UpdateAnimationEditModeAllowance();
 }
 
 bool AnimationPreviewManager::SwitchClip(ECS::World& world, ECS::EntityHandle rootEntity,
                                          const GUID& clipGuid)
 {
     auto& previews = GetActivePreviews();
-    uint32_t key = PackEntity(rootEntity);
 
     // If this entity's preview is still pending (model loading), just retarget
     // the requested clip — it'll resolve on the next TickPending.
-    if (auto pendingIt = GetPendingPreviews().find(key); pendingIt != GetPendingPreviews().end())
+    if (GUID* pendingClip = GetPendingPreviews().Find(rootEntity))
     {
-        pendingIt->second = clipGuid;
+        *pendingClip = clipGuid;
         return true;
     }
 
-    auto it = previews.find(key);
-    if (it == previews.end())
+    PreviewState* preview = previews.Find(rootEntity);
+    if (!preview)
         return false;
 
-    auto& entry = it->second;
+    PreviewState& entry = *preview;
     auto& am = EngineCore::GetInstance().GetAssetManager();
 
     uint32_t clipIndex = ResolveClipIndexForEntity(world, rootEntity, clipGuid, am);
@@ -253,11 +244,11 @@ bool AnimationPreviewManager::SwitchClip(ECS::World& world, ECS::EntityHandle ro
 void AnimationPreviewManager::SetPaused(ECS::World& world, ECS::EntityHandle rootEntity, bool paused)
 {
     auto& previews = GetActivePreviews();
-    auto it = previews.find(PackEntity(rootEntity));
-    if (it == previews.end())
+    PreviewState* preview = previews.Find(rootEntity);
+    if (!preview)
         return;
 
-    for (ECS::EntityHandle e : it->second.subtree)
+    for (ECS::EntityHandle e : preview->subtree)
     {
         auto* anim = world.GetComponent<Components::AnimatorRef>(e);
         auto* skel = world.GetComponent<Components::SkeletonRef>(e);
@@ -276,13 +267,13 @@ void AnimationPreviewManager::SetPaused(ECS::World& world, ECS::EntityHandle roo
 void AnimationPreviewManager::SetSpeed(ECS::World& world, ECS::EntityHandle rootEntity, float speed)
 {
     auto& previews = GetActivePreviews();
-    auto it = previews.find(PackEntity(rootEntity));
-    if (it == previews.end())
+    PreviewState* preview = previews.Find(rootEntity);
+    if (!preview)
         return;
 
-    it->second.speed = speed;
+    preview->speed = speed;
 
-    for (ECS::EntityHandle e : it->second.subtree)
+    for (ECS::EntityHandle e : preview->subtree)
     {
         auto* anim = world.GetComponent<Components::AnimatorRef>(e);
         auto* skel = world.GetComponent<Components::SkeletonRef>(e);
@@ -298,11 +289,11 @@ void AnimationPreviewManager::SetSpeed(ECS::World& world, ECS::EntityHandle root
 void AnimationPreviewManager::SetTime(ECS::World& world, ECS::EntityHandle rootEntity, float time)
 {
     auto& previews = GetActivePreviews();
-    auto it = previews.find(PackEntity(rootEntity));
-    if (it == previews.end())
+    PreviewState* preview = previews.Find(rootEntity);
+    if (!preview)
         return;
 
-    for (ECS::EntityHandle e : it->second.subtree)
+    for (ECS::EntityHandle e : preview->subtree)
     {
         auto* anim = world.GetComponent<Components::AnimatorRef>(e);
         auto* skel = world.GetComponent<Components::SkeletonRef>(e);
@@ -317,16 +308,16 @@ void AnimationPreviewManager::SetTime(ECS::World& world, ECS::EntityHandle rootE
 
 bool AnimationPreviewManager::IsPreviewActive(ECS::EntityHandle rootEntity)
 {
-    return GetActivePreviews().count(PackEntity(rootEntity)) > 0;
+    return GetActivePreviews().Contains(rootEntity);
 }
 
 const AnimationPreviewManager::PreviewState* AnimationPreviewManager::GetState(ECS::EntityHandle rootEntity)
 {
     auto& previews = GetActivePreviews();
-    auto it = previews.find(PackEntity(rootEntity));
-    if (it == previews.end())
+    PreviewState* preview = previews.Find(rootEntity);
+    if (!preview)
         return nullptr;
-    return &it->second;
+    return preview;
 }
 
 void AnimationPreviewManager::DisableAllPreviews(ECS::World& world)
@@ -335,14 +326,9 @@ void AnimationPreviewManager::DisableAllPreviews(ECS::World& world)
     for (auto& [key, entry] : previews)
         ApplyAnimatorRestState(world, entry.subtree);
 
-    previews.clear();
-    GetPendingPreviews().clear();
-    UpdateAnimationSystemEnabled();
-}
-
-bool AnimationPreviewManager::AnyPreviewActive()
-{
-    return !GetActivePreviews().empty();
+    previews.Clear();
+    GetPendingPreviews().Clear();
+    UpdateAnimationEditModeAllowance();
 }
 
 } // namespace GameEngine::Editor

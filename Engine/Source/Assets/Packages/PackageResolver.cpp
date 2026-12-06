@@ -7,10 +7,12 @@
 #include "AssetCore/PathNormalization.h"
 #include "Core/ApplicationPaths.h"
 #include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <ranges>
 #include <set>
 #include <string>
 
@@ -54,7 +56,7 @@ bool TryResolvePackageDir(const std::string& name,
         outKind = PackageSourceKind::Embedded;
         return true;
     }
-    if (spec.rfind(kFileSpecPrefix, 0) == 0)
+    if (spec.starts_with(kFileSpecPrefix))
     {
         const std::filesystem::path raw(spec.substr(kFileSpecPrefix.size()));
         if (raw.empty())
@@ -598,14 +600,8 @@ PackageResolution PackageResolver::Resolve(const std::filesystem::path& projectR
             }
         }
         walk.push_back(current); // closes the loop
-        std::string cycleText;
         const auto cycleStart = std::find(walk.begin(), walk.end(), current);
-        for (auto it = cycleStart; it != walk.end(); ++it)
-        {
-            if (!cycleText.empty())
-                cycleText += " -> ";
-            cycleText += *it;
-        }
+        const std::string cycleText = Join(std::ranges::subrange(cycleStart, walk.end()), " -> ");
         std::string skippedText;
         for (const auto& name : leftover)
         {

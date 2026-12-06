@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +24,11 @@ struct AgentReplyAction;
 namespace EditorUI
 {
 class InspectorNotice;
+}
+
+namespace UI
+{
+class TextRunSelection;
 }
 
 /// Sets `element`'s height override to `heightPx`. Returns true when the override
@@ -50,6 +56,9 @@ public:
     AgentConversationRow(size_t index, std::function<void()> onStop, std::function<void()> onRetry,
                          ReplyActionHandler onReplyAction, AgentCallRow::AnswerHandler onAnswer,
                          std::function<void()> onUndoTurn, MarkupChipHandler onFrameMarkup);
+    ~AgentConversationRow() override;
+
+    void OnPostLayout() override;
 
     /// Instantiates the row layout through `ui`. False (and logged) when the layout
     /// is not staged or is missing an element.
@@ -101,10 +110,13 @@ private:
     /// One label per part of the status ("5 undo steps", "1 failed"), so the footer wraps
     /// between parts and never inside one.
     UIElement* m_Status = nullptr;
+    /// Selects and copies the status (a failure's error text included) across its parts.
+    std::unique_ptr<UI::TextRunSelection> m_StatusSelection;
     UIElement* m_Actions = nullptr;
     bool m_ReplyActionsBuilt = false;
     /// The chips of the mark-ups a user message names; hidden without any.
     UIElement* m_MarkupChips = nullptr;
+    Label* m_Files = nullptr;
     /// Holds m_SetupRefusal; hidden unless the setup check refused the reply.
     UIElement* m_SetupRefusalHost = nullptr;
     EditorUI::InspectorNotice* m_SetupRefusal = nullptr;

@@ -3,14 +3,15 @@
 #include "Mathematics/Curve.h"
 #include "Mathematics/WorldPosition.h"
 #include "Types/FormatNumber.h"
+#include "Types/InlineVector.h"
+#include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -18,45 +19,37 @@ namespace GameEngine::Scene
 {
 namespace
 {
-// Scene whitespace around a value token. LF belongs here as much as CR does: a value read from a
-// CRLF file, or the last one before the terminator, arrives with its line ending attached.
-static std::string_view Trim(std::string_view s)
-{
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
-        s.remove_prefix(1);
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-        s.remove_suffix(1);
-    return s;
-}
+// The parts of a tuple or list value, as views into its text. A tuple of up to four parts stays
+// inside the vector; a longer one, such as a Transform basis, takes one heap block.
+using ValueParts = InlineVector<std::string_view, 4>;
 
-static bool SplitCsvTuple(std::string_view inner, std::vector<std::string_view>& outParts)
+static bool SplitCsvTuple(std::string_view inner, ValueParts& outParts)
 {
-    outParts.clear();
+    outParts.Clear();
     std::string_view s = inner;
     while (true)
     {
         const size_t comma = s.find(',');
         if (comma == std::string_view::npos)
         {
-            outParts.push_back(Trim(s));
+            outParts.PushBack(TrimSceneWhitespace(s));
             break;
         }
-        outParts.push_back(Trim(s.substr(0, comma)));
+        outParts.PushBack(TrimSceneWhitespace(s.substr(0, comma)));
         s = s.substr(comma + 1);
     }
-    return !outParts.empty();
+    return !outParts.Empty();
 }
 
 static bool IsIdentChar(char c)
 {
-    const unsigned char u = static_cast<unsigned char>(c);
-    return std::isalnum(u) || c == '_' || c == '-' || c == '.';
+    return IsAsciiAlphanumeric(c) || c == '_' || c == '-' || c == '.';
 }
 
-static bool SplitTopLevelList(std::string_view inner, std::vector<std::string_view>& outParts)
+static bool SplitTopLevelList(std::string_view inner, ValueParts& outParts)
 {
-    outParts.clear();
-    inner = Trim(inner);
+    outParts.Clear();
+    inner = TrimSceneWhitespace(inner);
     if (inner.empty())
         return true;
 
@@ -82,11 +75,11 @@ static bool SplitTopLevelList(std::string_view inner, std::vector<std::string_vi
 
         if (c == ',' && depthParen == 0 && depthBracket == 0)
         {
-            outParts.push_back(Trim(inner.substr(start, i - start)));
+            outParts.PushBack(TrimSceneWhitespace(inner.substr(start, i - start)));
             start = i + 1;
         }
     }
-    outParts.push_back(Trim(inner.substr(start)));
+    outParts.PushBack(TrimSceneWhitespace(inner.substr(start)));
     return true;
 }
 } // namespace
@@ -112,89 +105,118 @@ bool IsGuidText(std::string_view s)
     return true;
 }
 
-template <class T>
-IntegerTokenResult ParseIntegerToken(std::string_view text, T& value)
+bool TryReadIntValue(const SceneValue& value, long long& out)
 {
-    text = Trim(text);
-    // from_chars leaves '+' out of its grammar; scene decimal integers have always accepted one.
-    if (!text.empty() && text.front() == '+')
+    if (value.Kind == SceneValueKind::Int)
     {
-        text.remove_prefix(1);
-        // One sign only — from_chars would read the remainder of "+-1" as -1.
-        if (!text.empty() && (text.front() == '+' || text.front() == '-'))
-            return IntegerTokenResult::Malformed;
+        out = value.IntValue;
+        return true;
     }
-    if (text.empty())
-        return IntegerTokenResult::Malformed;
-
-    T parsed{};
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed, 10);
-    if (error == std::errc::result_out_of_range)
-        return IntegerTokenResult::OutOfRange;
-    if (error != std::errc{} || end != text.data() + text.size())
-        return IntegerTokenResult::Malformed;
-    value = parsed;
-    return IntegerTokenResult::Ok;
+    if (value.Kind == SceneValueKind::Float && value.FloatValue == 0.0 && std::signbit(value.FloatValue))
+    {
+        out = 0;
+        return true;
+    }
+    return false;
 }
-
-template IntegerTokenResult ParseIntegerToken<std::int8_t>(std::string_view, std::int8_t&);
-template IntegerTokenResult ParseIntegerToken<std::int16_t>(std::string_view, std::int16_t&);
-template IntegerTokenResult ParseIntegerToken<std::int32_t>(std::string_view, std::int32_t&);
-template IntegerTokenResult ParseIntegerToken<std::int64_t>(std::string_view, std::int64_t&);
-template IntegerTokenResult ParseIntegerToken<std::uint8_t>(std::string_view, std::uint8_t&);
-template IntegerTokenResult ParseIntegerToken<std::uint16_t>(std::string_view, std::uint16_t&);
-template IntegerTokenResult ParseIntegerToken<std::uint32_t>(std::string_view, std::uint32_t&);
-template IntegerTokenResult ParseIntegerToken<std::uint64_t>(std::string_view, std::uint64_t&);
 
 bool ParseQuotedString(std::string_view s, std::string& out)
 {
-    s = Trim(s);
+    s = TrimSceneWhitespace(s);
     if (s.size() < 2 || s.front() != '"' || s.back() != '"')
         return false;
     out.assign(s.substr(1, s.size() - 2));
     return true;
 }
 
-bool ParseFloat(std::string_view s, float& out)
+// The whole token is the number, read the same way on every platform and in every locale. The words the writer
+// gives a value that is not finite (ParseNonFiniteWord) read too, so every tuple the engine writes loads.
+bool ParseFloat(std::string_view s, float& out, std::string* outError)
 {
-    s = Trim(s);
-    if (s.empty())
+    const std::string_view token = TrimSceneWhitespace(s);
+    double nonFinite = 0.0;
+    if (ParseNonFiniteWord(token, nonFinite))
+    {
+        out = static_cast<float>(nonFinite);
+        return true;
+    }
+    if (ParseStrictDecimalFloat(token, out))
+        return true;
+    if (outError)
+        *outError = "Expected a numeric value";
+    return false;
+}
+
+bool ClampFiniteFloat(float value, float& out, float minValue, float maxValue, std::string* outError)
+{
+    if (!std::isfinite(value))
+    {
+        if (outError)
+            *outError = "Expected a finite number";
         return false;
-    std::string tmp(s);
-    char* end = nullptr;
-    out = std::strtof(tmp.c_str(), &end);
-    return end && end != tmp.c_str();
+    }
+    out = std::clamp(value, minValue, maxValue);
+    return true;
+}
+
+bool ParseClampedFloat(std::string_view s, float& out, float minValue, float maxValue, std::string* outError)
+{
+    float parsed = 0.0f;
+    if (!ParseFloat(s, parsed, outError))
+        return false;
+    return ClampFiniteFloat(parsed, out, minValue, maxValue, outError);
+}
+
+bool ParseFiniteFloat(std::string_view s, float& out, std::string* outError)
+{
+    return ParseClampedFloat(s, out, std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), outError);
 }
 
 bool ParseFloat3(std::string_view s, Float3& out)
 {
-    s = Trim(s);
+    s = TrimSceneWhitespace(s);
     if (s.size() < 5 || s.front() != '(' || s.back() != ')')
         return false;
     const std::string_view inner = s.substr(1, s.size() - 2);
-    std::vector<std::string_view> parts;
+    ValueParts parts;
     SplitCsvTuple(inner, parts);
-    if (parts.size() != 3)
+    if (parts.Size() != 3)
         return false;
     return ParseFloat(parts[0], out.X) && ParseFloat(parts[1], out.Y) && ParseFloat(parts[2], out.Z);
 }
 
 bool ParseFloat4(std::string_view s, Float4& out)
 {
-    s = Trim(s);
+    s = TrimSceneWhitespace(s);
     if (s.size() < 7 || s.front() != '(' || s.back() != ')')
         return false;
     const std::string_view inner = s.substr(1, s.size() - 2);
-    std::vector<std::string_view> parts;
+    ValueParts parts;
     SplitCsvTuple(inner, parts);
-    if (parts.size() != 4)
+    if (parts.Size() != 4)
         return false;
     return ParseFloat(parts[0], out.X) && ParseFloat(parts[1], out.Y) && ParseFloat(parts[2], out.Z) && ParseFloat(parts[3], out.W);
 }
 
-bool ParseIdentifier(std::string_view s, std::string& out)
+bool ParseFloatTuple(std::string_view s, std::span<float> out)
 {
-    s = Trim(s);
+    s = TrimSceneWhitespace(s);
+    if (s.size() < 2 || s.front() != '(' || s.back() != ')')
+        return false;
+    ValueParts parts;
+    SplitCsvTuple(s.substr(1, s.size() - 2), parts);
+    if (parts.Size() != out.size())
+        return false;
+    for (std::size_t index = 0; index < out.size(); ++index)
+    {
+        if (!ParseFloat(parts[index], out[index]))
+            return false;
+    }
+    return true;
+}
+
+bool IsIdentifier(std::string_view s)
+{
     if (s.empty())
         return false;
     for (char c : s)
@@ -202,6 +224,14 @@ bool ParseIdentifier(std::string_view s, std::string& out)
         if (!IsIdentChar(c))
             return false;
     }
+    return true;
+}
+
+bool ParseIdentifier(std::string_view s, std::string& out)
+{
+    s = TrimSceneWhitespace(s);
+    if (!IsIdentifier(s))
+        return false;
     out.assign(s);
     return true;
 }
@@ -215,35 +245,52 @@ static bool ParseInt64(std::string_view s, long long& out)
     return true;
 }
 
+// The whole token is the number: "0.25,1.4" is a list, not 0.25. Read as ParseFloat reads.
 static bool ParseDouble(std::string_view s, double& out)
 {
-    s = Trim(s);
-    if (s.empty())
-        return false;
-    std::string tmp(s);
-    char* end = nullptr;
-    const double v = std::strtod(tmp.c_str(), &end);
-    if (!end || end == tmp.c_str())
-        return false;
-    out = v;
-    return true;
+    const std::string_view token = TrimSceneWhitespace(s);
+    return ParseNonFiniteWord(token, out) || ParseStrictDecimal(token, out);
 }
 
 bool ParseWorldPosition(std::string_view s, Mathematics::WorldPosition& out)
 {
-    s = Trim(s);
+    s = TrimSceneWhitespace(s);
     if (s.size() < 5 || s.front() != '(' || s.back() != ')')
         return false;
-    std::vector<std::string_view> parts;
+    ValueParts parts;
     SplitCsvTuple(s.substr(1, s.size() - 2), parts);
-    if (parts.size() != 3)
+    if (parts.Size() != 3)
         return false;
     return ParseDouble(parts[0], out.X) && ParseDouble(parts[1], out.Y) && ParseDouble(parts[2], out.Z);
 }
 
+// The value of an Int or a Float item; false for another kind or a value that is not finite.
+static bool ReadFiniteNumber(const SceneValue& item, double& out)
+{
+    if (item.Kind == SceneValueKind::Int)
+        out = static_cast<double>(item.IntValue);
+    else if (item.Kind == SceneValueKind::Float)
+        out = item.FloatValue;
+    else
+        return false;
+    return std::isfinite(out);
+}
+
+bool ReadWorldPosition(const SceneValue& tuple, Mathematics::WorldPosition& out)
+{
+    if (tuple.Kind != SceneValueKind::Tuple || tuple.Items.size() != 3)
+        return false;
+    Mathematics::WorldPosition read;
+    if (!ReadFiniteNumber(tuple.Items[0], read.X) || !ReadFiniteNumber(tuple.Items[1], read.Y) ||
+        !ReadFiniteNumber(tuple.Items[2], read.Z))
+        return false;
+    out = read;
+    return true;
+}
+
 bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
 {
-    s = Trim(s);
+    s = TrimSceneWhitespace(s);
     if (s.empty())
     {
         if (outError)
@@ -347,12 +394,12 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
     {
         out.Kind = SceneValueKind::Tuple;
         out.Items.clear();
-        std::vector<std::string_view> parts;
+        ValueParts parts;
         SplitTopLevelList(s.substr(1, s.size() - 2), parts);
-        out.Items.reserve(parts.size());
+        out.Items.reserve(parts.Size());
         for (auto part : parts)
         {
-            if (Trim(part).empty())
+            if (TrimSceneWhitespace(part).empty())
                 continue;
             SceneValue elem{};
             std::string err;
@@ -373,7 +420,7 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
     // Tell them apart by looking for `=` before any unquoted top-level `,`.
     if (s.size() >= 2 && s.front() == '[' && s.back() == ']')
     {
-        const std::string_view inner = Trim(s.substr(1, s.size() - 2));
+        const std::string_view inner = TrimSceneWhitespace(s.substr(1, s.size() - 2));
 
         bool inString = false;
         bool sawAssign = false;
@@ -484,12 +531,12 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
         // Array: [a, b, ...]
         out.Kind = SceneValueKind::Array;
         out.Items.clear();
-        std::vector<std::string_view> parts;
+        ValueParts parts;
         SplitTopLevelList(s.substr(1, s.size() - 2), parts);
-        out.Items.reserve(parts.size());
+        out.Items.reserve(parts.Size());
         for (auto part : parts)
         {
-            if (Trim(part).empty())
+            if (TrimSceneWhitespace(part).empty())
                 continue;
             SceneValue elem{};
             std::string err;
@@ -506,6 +553,14 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
 
     // Number (int/float)
     {
+        double nonFinite = 0.0;
+        if (ParseNonFiniteWord(s, nonFinite))
+        {
+            out.Kind = SceneValueKind::Float;
+            out.FloatValue = nonFinite;
+            return true;
+        }
+
         bool hasDotOrExp = false;
         for (char c : s)
         {
@@ -517,21 +572,28 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
         }
         if (hasDotOrExp)
         {
-            double v = 0.0;
-            if (ParseDouble(s, v))
+            double parsedFloat = 0.0;
+            if (ParseDouble(s, parsedFloat))
             {
                 out.Kind = SceneValueKind::Float;
-                out.FloatValue = v;
+                out.FloatValue = parsedFloat;
                 return true;
             }
         }
         else
         {
-            long long v = 0;
-            if (ParseInt64(s, v))
+            long long parsedInt = 0;
+            if (ParseInt64(s, parsedInt))
             {
+                // Keep the negative sign of -0 so float fields do not reload it as +0.
+                if (parsedInt == 0 && s.front() == '-')
+                {
+                    out.Kind = SceneValueKind::Float;
+                    out.FloatValue = -0.0;
+                    return true;
+                }
                 out.Kind = SceneValueKind::Int;
-                out.IntValue = v;
+                out.IntValue = parsedInt;
                 return true;
             }
         }
@@ -551,6 +613,18 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
     if (outError)
         *outError = "Unrecognized value syntax";
     return false;
+}
+
+bool SplitListItems(std::string_view s, std::vector<std::string_view>& outItems)
+{
+    outItems.clear();
+    s = TrimSceneWhitespace(s);
+    if (s.size() < 2 || s.front() != '[' || s.back() != ']')
+        return false;
+    ValueParts parts;
+    SplitTopLevelList(s.substr(1, s.size() - 2), parts);
+    outItems.assign(parts.begin(), parts.end());
+    return true;
 }
 
 std::string FormatQuoted(std::string_view s)
@@ -605,6 +679,15 @@ std::string FormatFloat4(float x, float y, float z, float w)
     AppendFloat(out, w);
     out.push_back(')');
     return out;
+}
+
+std::string FormatFloatTuple(std::span<const float> values)
+{
+    std::vector<std::string> parts;
+    parts.reserve(values.size());
+    for (const float value : values)
+        parts.push_back(FormatFloat(value));
+    return "(" + Join(parts, ", ") + ")";
 }
 
 std::string FormatWorldPosition(const Mathematics::WorldPosition& position)
@@ -687,8 +770,14 @@ Math::Curve ParseCurveKeys(std::string_view value)
             key.Value = fields[1];
             key.InTangent = fields[2];
             key.OutTangent = fields[3];
-            key.Interp = static_cast<Math::CurveInterp>(std::clamp(static_cast<int>(fields[4]), 0, 2));
-            key.TangentMode = static_cast<Math::CurveTangentMode>(std::clamp(static_cast<int>(fields[5]), 0, 4));
+            constexpr float kMaxCurveInterp = static_cast<float>(Math::CurveInterp::Step);
+            constexpr float kMaxTangentMode = static_cast<float>(Math::CurveTangentMode::Mirrored);
+            const int interpIndex =
+                std::isfinite(fields[4]) ? static_cast<int>(std::clamp(fields[4], 0.0f, kMaxCurveInterp)) : 0;
+            const int tangentModeIndex =
+                std::isfinite(fields[5]) ? static_cast<int>(std::clamp(fields[5], 0.0f, kMaxTangentMode)) : 0;
+            key.Interp = static_cast<Math::CurveInterp>(interpIndex);
+            key.TangentMode = static_cast<Math::CurveTangentMode>(tangentModeIndex);
             curve.TryInsert(key);
         }
         if (segEnd == std::string_view::npos)

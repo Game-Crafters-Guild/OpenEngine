@@ -6,10 +6,23 @@
 
 #include "MarkdownDocument.h"
 
+#include <array>
 #include <cstddef>
 #include <string_view>
 
 namespace GameEngine { namespace UIParsing {
+
+// Characters that may start inline syntax; shared by the inline parser and EscapeMarkdownInline.
+inline constexpr std::string_view kInlineSyntaxStartChars = "\\`*_[!]<\nh";
+
+constexpr std::array<bool, 256> MakeInlineSyntaxTable()
+{
+    std::array<bool, 256> table{};
+    for (const char character : kInlineSyntaxStartChars)
+        table[static_cast<unsigned char>(character)] = true;
+    return table;
+}
+inline constexpr std::array<bool, 256> kStartsInlineSyntax = MakeInlineSyntaxTable();
 
 inline bool IsSpaceOrTab(char c)
 {

@@ -1,8 +1,12 @@
 #pragma once
 
+#include <string_view>
+#include <vector>
+
 namespace GameEngine::Engine::Renderer
 {
 struct PostProcessSettings;
+struct VolumetricFogLocalVolume;
 }
 
 namespace GameEngine::Editor
@@ -19,14 +23,21 @@ struct SceneViewPostProcessSwitches
     bool ColorFilter = true;
     bool ContrastAdaptiveSharpening = true;
     bool Crt = true;
+    // Height fog and volumetric fog, of global and of local volumes.
+    bool Fog = true;
 };
 
-/// Applies the switches to the view's blended settings. "Tonemapping off" depends on
-/// the display: with `hdrOutputActive` the view shows no look (the exposed linear image
-/// rolled into the headroom); on SDR, where no look would hard-clip highlights, the
-/// Neutral look.
+/// Applies the switches to the view's blended settings and to its local volumetric fog
+/// volumes: with fog off, the list is empty. "Tonemapping off" depends on the display:
+/// with `hdrOutputActive` the view shows no look (the exposed linear image rolled into
+/// the headroom); on SDR, where no look would hard-clip highlights, the Neutral look.
 void ApplySceneViewPostProcessSwitches(const SceneViewPostProcessSwitches& switches,
                                        bool hdrOutputActive,
-                                       Engine::Renderer::PostProcessSettings& settings);
+                                       Engine::Renderer::PostProcessSettings& settings,
+                                       std::vector<Engine::Renderer::VolumetricFogLocalVolume>& localFogVolumes);
+
+/// True for the display name of a post effect that the Fog switch turns off. The menu shows
+/// the Fog row while an enabled volume of the scene has one of these effects.
+bool IsSceneViewFogEffect(std::string_view effectDisplayName);
 
 } // namespace GameEngine::Editor

@@ -29,8 +29,9 @@
 #include "Assets/Parsers/XmlAssetParser.h"
 #include "Core/ApplicationPaths.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 #include <algorithm>
-#include <cctype>
 #include <cstdlib>
 
 #ifdef PLATFORM_WINDOWS
@@ -45,11 +46,7 @@ namespace GameEngine
 // AssetParser base class implementation
 bool AssetParser::CanParse(const std::filesystem::path& filePath) const
 {
-    std::string extension = filePath.extension().string();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](char c)
-                   { return static_cast<char>(std::tolower(c)); });
-
+    const std::string extension = LowerCaseExtension(filePath);
     auto supportedExtensions = GetSupportedExtensions();
     return std::find(supportedExtensions.begin(), supportedExtensions.end(), extension) != supportedExtensions.end();
 }
@@ -134,7 +131,7 @@ static std::vector<std::filesystem::path> SplitPluginDirs(const std::string& s)
 
 static bool IsPluginLibraryFile(const std::filesystem::path& p)
 {
-    const std::string ext = p.extension().string();
+    const std::string ext = PathToUtf8(p.extension());
 #ifdef PLATFORM_WINDOWS
     return ext == ".dll" || ext == ".DLL";
 #elif defined(__APPLE__)
@@ -195,14 +192,14 @@ bool ParserRegistry::LoadPluginsFromDirectory(const std::filesystem::path& direc
         void* lib = LoadNativeLibrary(p);
         if (!lib)
         {
-            Logger::Log::Warning("ParserRegistry: failed to load parser plugin '{}'", p.string());
+            Logger::Log::Warning("ParserRegistry: failed to load parser plugin '{}'", PathToUtf8(p));
             continue;
         }
 
         void* sym = GetExport(lib, "GE_RegisterAssetParsers");
         if (!sym)
         {
-            Logger::Log::Warning("ParserRegistry: '{}' does not export GE_RegisterAssetParsers; skipping", p.string());
+            Logger::Log::Warning("ParserRegistry: '{}' does not export GE_RegisterAssetParsers; skipping", PathToUtf8(p));
 #ifdef PLATFORM_WINDOWS
             FreeLibrary((HMODULE)lib);
 #else
@@ -217,11 +214,11 @@ bool ParserRegistry::LoadPluginsFromDirectory(const std::filesystem::path& direc
             fn(this);
             m_PluginHandles.push_back(lib);
             ++loaded;
-            Logger::Log::Info("ParserRegistry: loaded parser plugin '{}'", p.filename().string());
+            Logger::Log::Info("ParserRegistry: loaded parser plugin '{}'", PathToUtf8(p.filename()));
         }
         catch (...)
         {
-            Logger::Log::Warning("ParserRegistry: exception while registering parsers from '{}'", p.string());
+            Logger::Log::Warning("ParserRegistry: exception while registering parsers from '{}'", PathToUtf8(p));
 #ifdef PLATFORM_WINDOWS
             FreeLibrary((HMODULE)lib);
 #else
@@ -232,7 +229,7 @@ bool ParserRegistry::LoadPluginsFromDirectory(const std::filesystem::path& direc
 
     if (loaded > 0)
     {
-        Logger::Log::Info("ParserRegistry: loaded {} parser plugin(s) from '{}'", loaded, directory.string());
+        Logger::Log::Info("ParserRegistry: loaded {} parser plugin(s) from '{}'", loaded, PathToUtf8(directory));
     }
     return true;
 }
@@ -345,7 +342,7 @@ AssetType ParserRegistry::GetAssetTypeFromExtension(const std::string& extension
 
 std::shared_ptr<AssetParser> ParserRegistry::FindParser(const std::filesystem::path& filePath) const
 {
-    std::string extension = NormalizeExtension(filePath.extension().string());
+    std::string extension = NormalizeExtension(PathToUtf8(filePath.extension()));
 
     auto it = m_ExtensionParsers.find(extension);
     if (it != m_ExtensionParsers.end() && !it->second.empty())
@@ -367,20 +364,6 @@ std::filesystem::path ParserRegistry::ResolveReadPath(const AssetMetadata& metad
 {
     const auto parser = FindParser(metadata.Path);
     return parser ? parser->ResolveReadPath(metadata, assetManager) : metadata.Path;
-}
-
-AssetDecodeInputs ParserRegistry::ResolveDecodeInputs(const AssetMetadata& metadata, std::span<const uint8> bytes,
-                                                      AssetManager& assetManager) const
-{
-    const auto parser = FindParser(metadata.Path);
-    return parser ? parser->ResolveDecodeInputs(metadata, bytes, assetManager) : AssetDecodeInputs{};
-}
-
-AssetDecodeInputs ParserRegistry::ResolveDecodeInputsWithoutBytes(const AssetMetadata& metadata,
-                                                                  AssetManager& assetManager) const
-{
-    const auto parser = FindParser(metadata.Path);
-    return parser ? parser->ResolveDecodeInputsWithoutBytes(metadata, assetManager) : AssetDecodeInputs{};
 }
 
 std::vector<std::shared_ptr<AssetParser>> ParserRegistry::FindParsers(const std::string& extension) const
@@ -405,12 +388,12 @@ std::vector<std::shared_ptr<AssetParser>> ParserRegistry::FindParsers(const std:
 AssetParseResult ParserRegistry::ParseAsset(const AssetMetadata& metadata, AssetManager& assetManager) const
 {
     const std::filesystem::path filePath = metadata.Path;
-    const std::string extension = NormalizeExtension(filePath.extension().string());
+    const std::string extension = NormalizeExtension(PathToUtf8(filePath.extension()));
 
     auto it = m_ExtensionParsers.find(extension);
     if (it == m_ExtensionParsers.end() || it->second.empty())
     {
-        return AssetParseResult(false, "No parser found for file: " + filePath.string());
+        return AssetParseResult(false, "No parser found for file: " + PathToUtf8(filePath));
     }
 
     // Try parsers registered for this extension in priority order.
@@ -458,7 +441,7 @@ AssetParseResult ParserRegistry::ParseAsset(const AssetMetadata& metadata, Asset
     }
 
     // All parsers either failed probe (sniffing) or returned NotForMe.
-    AssetParseResult out(false, "No parser could handle file: " + filePath.string());
+    AssetParseResult out(false, "No parser could handle file: " + PathToUtf8(filePath));
     out.Status = AssetParseStatus::Error;
     return out;
 }
@@ -550,12 +533,7 @@ void ParserRegistry::RegisterDefaultParsers()
 
 std::string ParserRegistry::NormalizeExtension(const std::string& extension) const
 {
-    std::string normalized = extension;
-
-    // Convert to lowercase
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](char c)
-                   { return static_cast<char>(std::tolower(c)); });
+    std::string normalized = ToLowerAscii(extension);
 
     // Ensure it starts with '.'
     if (!normalized.empty() && normalized[0] != '.')

@@ -164,7 +164,7 @@ namespace GameEngine.Scripting
         /// </summary>
         public void FromMatrix4x4(Matrix4x4 m)
         {
-            // A matrix read from a file carries rounding. C++ Transform::FromMatrix4x4 uses the same value.
+            // A matrix read from a file carries rounding. C++ Mathematics::HasAffineBottomRow uses the same value.
             const float kAffineTolerance = 1e-5f;
             if (MathF.Abs(m.M14) > kAffineTolerance || MathF.Abs(m.M24) > kAffineTolerance ||
                 MathF.Abs(m.M34) > kAffineTolerance || MathF.Abs(m.M44 - 1f) > kAffineTolerance)

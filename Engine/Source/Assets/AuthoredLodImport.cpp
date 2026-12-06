@@ -5,16 +5,16 @@
 #include "Assets/MeshLODGenerator.h" // MeshLODConfig::kMaxLODs
 #include "Assets/ModelAsset.h"
 #include "Components/Rendering/MeshRenderer.h" // HashMeshName / FoldMeshLodSuffix
+#include "Engine/Rendering/MeshLODThresholds.h"
 #include "Logger/Logger.h"
 #include "Scene/SceneValue.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <numbers>
 #include <numeric>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -35,25 +35,15 @@ struct LodSuffix {
 
 LodSuffix ParseLodSuffix(std::string_view name)
 {
-    const auto lower = [](char c) {
-        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    };
-    size_t digitsBegin = name.size();
-    while (digitsBegin > 0 && name[digitsBegin - 1] >= '0' && name[digitsBegin - 1] <= '9')
-        --digitsBegin;
-    // Need at least one digit and a preceding "_LOD".
-    if (digitsBegin < name.size() && digitsBegin >= 4 &&
-        name[digitsBegin - 4] == '_' &&
-        lower(name[digitsBegin - 3]) == 'l' &&
-        lower(name[digitsBegin - 2]) == 'o' &&
-        lower(name[digitsBegin - 1]) == 'd')
-    {
-        uint32 level = 0;
-        for (size_t i = digitsBegin; i < name.size(); ++i)
-            level = level * 10u + static_cast<uint32>(name[i] - '0');
-        return {name.substr(0, digitsBegin - 4), level, true};
-    }
-    return {name, 0u, false};
+    constexpr std::string_view kLodToken = "_LOD";
+    const std::string_view base = Components::FoldMeshLodSuffix(name);
+    if (base.size() == name.size())
+        return {name, 0u, false};
+    // The level keeps the low 32 bits of the digits' value.
+    uint32 level = 0;
+    for (size_t i = base.size() + kLodToken.size(); i < name.size(); ++i)
+        level = level * 10u + static_cast<uint32>(name[i] - '0');
+    return {base, level, true};
 }
 
 // RGBA is supported per owned level. Other optional streams still lack an
@@ -93,11 +83,11 @@ uint32 ConsumeLodSuffixFamilies(Vector<Mesh>& meshes)
     // assembled model keeps a stable submesh layout.
     struct Family {
         std::optional<size_t> Base;                  // index of LOD0 (suffixless or _LOD0)
-        std::unordered_map<uint32, size_t> Siblings; // level (>=1) -> mesh index
+        FastHashMap<uint32, size_t> Siblings;        // level (>=1) -> mesh index
         bool SawDuplicateBase = false;
         std::string BaseName;                        // for the orphan-warn message
     };
-    std::unordered_map<StringId, Family> families;
+    FastHashMap<StringId, Family> families;
     std::vector<StringId> order;
 
     for (size_t i = 0; i < meshes.size(); ++i)
@@ -211,7 +201,7 @@ uint32 ConsumeLodSuffixFamilies(Vector<Mesh>& meshes)
         }
         SetAuthoredDefaultThresholds(base);
 
-        // Strip a trailing "_LOD0" (or "_LOD") off the exposed base name so a
+        // Strip a trailing "_LOD0" off the exposed base name so a
         // MeshRenderer authored to the bare base name resolves to this submesh.
         const LodSuffix baseSuffix = ParseLodSuffix(base.Name);
         if (baseSuffix.HasSuffix)
@@ -349,15 +339,7 @@ uint32 AppendSlotLevelByName(Vector<Mesh>& target, const Vector<Mesh>& slotMeshe
 
 uint64 FoldLodSlotSource(uint64 running, const GUID& slotGuid, uint64 slotContentHash)
 {
-    constexpr uint64 kFnvPrime = 1099511628211ull;
-    const auto mix = [&](uint64 v) {
-        const auto* b = reinterpret_cast<const uint8*>(&v);
-        for (int i = 0; i < 8; ++i) { running ^= b[i]; running *= kFnvPrime; }
-    };
-    const std::string guidText = slotGuid.ToString();
-    for (char c : guidText) { running ^= static_cast<uint8>(c); running *= kFnvPrime; }
-    mix(slotContentHash);
-    return running;
+    return Hashing::Fnv1a64Value(Hashing::Fnv1a64(slotGuid.ToString(), running), slotContentHash);
 }
 
 namespace {
@@ -711,13 +693,11 @@ float FbxLodSwitchCoverage(float switchDistance, bool relative, float worldRadiu
     }
     // World distance: mirror the runtime metric coverage = worldRadius * projScaleY /
     // dist. worldRadius is already in engine units; the FBX distance is not, so scale
-    // it. projScaleY = 1/tan(fovY/2) at the reference FOV.
+    // it. projScaleY is the LOD reference view's.
     const float engineDistance = switchDistance * unitScale;
     if (engineDistance <= 0.0f || worldRadius <= 0.0f)
         return kInvalid;
-    constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
-    const float projScaleY = 1.0f / std::tan(kLodRefVerticalFovDegrees * 0.5f * kDegToRad);
-    return worldRadius * projScaleY / engineDistance;
+    return worldRadius * Rendering::LodRefProjScaleY() / engineDistance;
 }
 
 namespace {
@@ -735,6 +715,13 @@ float MeshBoundRadius(const Mesh& mesh)
     return 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// True when no two of `values` compare equal.
+bool AreAllDistinct(Vector<float> values)
+{
+    std::sort(values.begin(), values.end());
+    return std::adjacent_find(values.begin(), values.end()) == values.end();
+}
+
 } // namespace
 
 FbxLodGroupOrder ResolveFbxLodGroupOrder(const Vector<FbxLodGroupChild>& children,
@@ -746,11 +733,6 @@ FbxLodGroupOrder ResolveFbxLodGroupOrder(const Vector<FbxLodGroupChild>& childre
     if (count < 2u)
         return result;
 
-    const auto allDistinct = [](Vector<float> values) {
-        std::sort(values.begin(), values.end());
-        return std::adjacent_find(values.begin(), values.end()) == values.end();
-    };
-
     Vector<float> distances;
     distances.reserve(count);
     bool finiteDistances = true;
@@ -760,7 +742,7 @@ FbxLodGroupOrder ResolveFbxLodGroupOrder(const Vector<FbxLodGroupChild>& childre
         distances.push_back(child.SwitchDistance);
     }
     Vector<uint32> byDistance;
-    if (finiteDistances && allDistinct(distances))
+    if (finiteDistances && AreAllDistinct(distances))
     {
         byDistance.resize(count);
         std::iota(byDistance.begin(), byDistance.end(), 0u);
@@ -780,7 +762,7 @@ FbxLodGroupOrder ResolveFbxLodGroupOrder(const Vector<FbxLodGroupChild>& childre
         levels.push_back(static_cast<float>(suffix.Level));
     }
     Vector<uint32> byName;
-    if (numberedNames && allDistinct(levels))
+    if (numberedNames && AreAllDistinct(levels))
     {
         byName.resize(count);
         std::iota(byName.begin(), byName.end(), 0u);

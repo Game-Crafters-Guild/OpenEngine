@@ -1,8 +1,9 @@
 #include "AssetDatabase/AssetSourceSnapshot.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "JobSystem/ParallelAlgorithms.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -191,7 +192,7 @@ bool AssetSourceSnapshot::Save(const std::filesystem::path& snapshotFile,
     // means another process is mid-write; back off so the two writers don't
     // step on each other's temp files / rename. A stale lock is treated as
     // a crashed prior writer and we take over.
-    const std::filesystem::path lockFile = snapshotFile.string() + kLockSuffix;
+    const std::filesystem::path lockFile = std::filesystem::path(snapshotFile) += kLockSuffix;
     {
         std::error_code lockEc;
         if (std::filesystem::exists(lockFile, lockEc))
@@ -215,7 +216,7 @@ bool AssetSourceSnapshot::Save(const std::filesystem::path& snapshotFile,
     if (!WriteLockFile(lockFile))
     {
         if (outError)
-            *outError = "Failed to acquire snapshot lock file: " + lockFile.string();
+            *outError = "Failed to acquire snapshot lock file: " + PathToUtf8(lockFile);
         return false;
     }
     LockReleaseGuard releaseLock{lockFile};
@@ -229,14 +230,14 @@ bool AssetSourceSnapshot::Save(const std::filesystem::path& snapshotFile,
         std::filesystem::create_directories(snapshotFile.parent_path(), ec);
         ec.clear();
     }
-    const std::filesystem::path tmp = snapshotFile.string() + ".tmp";
+    const std::filesystem::path tempFile = std::filesystem::path(snapshotFile) += ".tmp";
 
     {
-        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream os(tempFile, std::ios::binary | std::ios::trunc);
         if (!os)
         {
             if (outError)
-                *outError = "Failed to open snapshot temp file for writing: " + tmp.string();
+                *outError = "Failed to open snapshot temp file for writing: " + PathToUtf8(tempFile);
             return false;
         }
 
@@ -289,16 +290,27 @@ bool AssetSourceSnapshot::Save(const std::filesystem::path& snapshotFile,
             WriteScalar<int64_t>(os, d->Mtime);
         }
 
+        const auto wholeFileHashCount = static_cast<uint64_t>(std::ranges::count_if(
+            valid, [](const AssetSourceSnapshotRecord* r) { return r->WholeFileHash.has_value(); }));
+        WriteScalar<uint64_t>(os, wholeFileHashCount);
+        for (uint64_t index = 0; index < valid.size(); ++index)
+        {
+            if (!valid[index]->WholeFileHash)
+                continue;
+            WriteScalar<uint64_t>(os, index);
+            WriteScalar<uint64_t>(os, *valid[index]->WholeFileHash);
+        }
+
         if (!os)
         {
             if (outError)
                 *outError = "I/O error while writing snapshot temp file";
-            std::filesystem::remove(tmp, ec);
+            std::filesystem::remove(tempFile, ec);
             return false;
         }
     }
 
-    if (!FileSystem::PublishFile(tmp, snapshotFile))
+    if (!FileSystem::PublishFile(tempFile, snapshotFile))
     {
         if (outError)
             *outError = "Failed to put the temp snapshot in place";
@@ -326,7 +338,7 @@ bool AssetSourceSnapshot::Load(const std::filesystem::path& snapshotFile,
     if (!ReadFileTextShared(snapshotFile, buffer))
     {
         if (outError)
-            *outError = "Snapshot file not found or unreadable: " + snapshotFile.string();
+            *outError = "Snapshot file not found or unreadable: " + PathToUtf8(snapshotFile);
         return false;
     }
 
@@ -367,8 +379,7 @@ bool AssetSourceSnapshot::Load(const std::filesystem::path& snapshotFile,
             *outError = "Snapshot mount path truncated";
         return false;
     }
-    outMountRoot = std::filesystem::path(reinterpret_cast<const char8_t*>(mountStr.data()),
-                                          reinterpret_cast<const char8_t*>(mountStr.data()) + mountStr.size());
+    outMountRoot = PathFromUtf8(mountStr);
 
     if (HashMountRoot(outMountRoot) != mountPathHash)
     {
@@ -489,6 +500,31 @@ bool AssetSourceSnapshot::Load(const std::filesystem::path& snapshotFile,
             return false;
         }
         outDirectories.push_back(std::move(d));
+    }
+
+    uint64_t wholeFileHashCount = 0;
+    if (!ReadScalarFromBuffer(data, size, cursor, wholeFileHashCount))
+    {
+        if (outError)
+            *outError = "Snapshot whole-file hash count truncated";
+        outRecords.clear();
+        outDirectories.clear();
+        return false;
+    }
+    for (uint64_t i = 0; i < wholeFileHashCount; ++i)
+    {
+        uint64_t recordIndex = 0;
+        uint64_t wholeFileHash = 0;
+        if (!ReadScalarFromBuffer(data, size, cursor, recordIndex) ||
+            !ReadScalarFromBuffer(data, size, cursor, wholeFileHash) || recordIndex >= outRecords.size())
+        {
+            if (outError)
+                *outError = "Snapshot whole-file hash " + std::to_string(i) + " truncated or out of range";
+            outRecords.clear();
+            outDirectories.clear();
+            return false;
+        }
+        outRecords[static_cast<size_t>(recordIndex)].WholeFileHash = wholeFileHash;
     }
 
     return true;

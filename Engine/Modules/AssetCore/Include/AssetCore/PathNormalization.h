@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -47,6 +48,21 @@ inline std::string NormalizeForRegistryKey(const char* s)
 {
     return NormalizeForRegistryKey(std::string_view(s ? s : ""));
 }
+
+/// `path` in the form that the asset registry keys its path maps by: lexically normal where the platform's default
+/// volume keeps letter case (kDefaultVolumeLetterCase), else the folded key of NormalizeForRegistryKey. Purely
+/// lexical: a relative path stays relative and the file system is not asked.
+std::filesystem::path NormalizeForRegistryMap(const std::filesystem::path& path);
+
+/// The registry's map key form (NormalizeForRegistryMap) of `path` made absolute: an absolute `path` asks the file
+/// system nothing, one that cannot be made absolute is used as given, and an empty one stays empty. GUID::Derive
+/// call sites fold with NormalizeForRegistryKey themselves.
+std::filesystem::path NormalizePathForMap(const std::filesystem::path& path);
+
+// Write the key of an absolute, ASCII, lexically normal path into `buffer` with no memory request: NormalizeForRegistryKey(path)
+// when `foldCase` is true, else path.generic_u8string(). Return a view into `buffer`, valid while `buffer` lives. Return an
+// empty view for every other path, for a path longer than `buffer`, and on macOS and Linux for a path with a backslash.
+std::string_view TryWriteNormalPathKey(const std::filesystem::path& path, bool foldCase, std::span<char> buffer);
 
 // Convenience: case-fold + NFC normalize a single UTF-8 segment without
 // applying path-separator or lexical_normal logic. Useful for normalizing

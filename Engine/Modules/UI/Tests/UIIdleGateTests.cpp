@@ -3,16 +3,21 @@
 // and that the work it skips (style resolve, layout, transitions) still lands
 // correctly the moment anything changes.
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 
+#include "Core/CpuProfiler.h"
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Rendering/Core/Device.h"
+#include "TestTempDir.h"
 #include "UI/Parsers/XMLParser.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/UIManager.h"
@@ -58,6 +63,41 @@ void ConvergeToIdlePassive(UIManager& ui, int frames = 6)
 {
     for (int i = 0; i < frames; ++i)
         ui.Update(0.016f, /*interactive=*/false);
+}
+
+// One interactive Update with the CPU profiler on: the main-thread call tree of that frame.
+std::vector<Profiling::CpuProfiler::TreeRow> ProfiledUpdate(UIManager& ui)
+{
+    Profiling::CpuProfiler& profiler = Profiling::CpuProfiler::Get();
+    profiler.SetEnabled(true);
+    profiler.BeginFrame();
+    ui.Update(0.016f, /*interactive=*/true);
+    profiler.BeginFrame();
+    std::vector<Profiling::CpuProfiler::TreeRow> rows;
+    profiler.CopyFrameTree(rows);
+    profiler.SetEnabled(false);
+    return rows;
+}
+
+// The name of the row's parent in a preorder tree, or empty for a missing row or a root row.
+std::string ParentOfRow(const std::vector<Profiling::CpuProfiler::TreeRow>& rows, std::string_view name)
+{
+    for (size_t index = 0; index < rows.size(); ++index)
+    {
+        if (rows[index].name != name)
+            continue;
+        for (size_t parent = index; parent-- > 0;)
+            if (rows[parent].depth == rows[index].depth - 1)
+                return rows[parent].name;
+        return {};
+    }
+    return {};
+}
+
+bool HasRow(const std::vector<Profiling::CpuProfiler::TreeRow>& rows, std::string_view name)
+{
+    return std::any_of(rows.begin(), rows.end(),
+                       [name](const Profiling::CpuProfiler::TreeRow& row) { return row.name == name; });
 }
 
 } // namespace
@@ -147,6 +187,47 @@ TEST(UIIdleGateTests, AKeystrokeDeclinesTheIdleGateSoTheFrameIsStillServiced)
     // The flag is retired by the pass that acted on it, so the tree settles.
     ui.Update(0.016f, /*interactive=*/true);
     EXPECT_TRUE(LastFrameWasIdle(ui)) << "and the gate re-engages once serviced";
+}
+
+TEST(UIIdleGateTests, TheHitTestHasAProfileScopeInAPointerFrameAndNoneInAnIdleFrame)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+
+    const std::string xml = R"(<uielement id='root'>
+        <uielement id='a' />
+    </uielement>)";
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
+
+    UIManager ui(dev.get());
+    ui.SetRoot(std::move(root));
+
+    const TestUtils::ScopedTempDir cssDirectory(TestUtils::MakeUniqueTempDirectory("ui_idle_hit_scope"));
+    const std::filesystem::path cssPath = cssDirectory.Path() / "style.css";
+    {
+        std::ofstream f(cssPath);
+        f << R"(
+#root { display: flex; width: 300px; height: 40px; }
+#a { width: 100px; height: 40px; }
+)";
+    }
+    ASSERT_TRUE(ui.AttachStyleFromFile(cssPath.string()));
+
+    ui.SetUpdateProfilingEnabled(true);
+    ConvergeToIdle(ui);
+
+    const std::vector<Profiling::CpuProfiler::TreeRow> idleRows = ProfiledUpdate(ui);
+    ASSERT_TRUE(LastFrameWasIdle(ui)) << "precondition: converged to idle";
+    EXPECT_FALSE(HasRow(idleRows, "UIManager.HitTestTree")) << "an idle frame runs no hit test";
+
+    // A bare move over the clean tree is served by the pointer-only frame, and its hit test nests there.
+    ui.OnMouseMove(50.0f, 20.0f);
+    const std::vector<Profiling::CpuProfiler::TreeRow> moveRows = ProfiledUpdate(ui);
+    EXPECT_FALSE(LastFrameWasIdle(ui));
+    EXPECT_EQ(ParentOfRow(moveRows, "UIManager.HitTestTree"), "UIManager.Update.PointerOnlyFrame");
 }
 
 TEST(UIIdleGateTests, DirtyMarkDeclinesGateAndChangeApplies)

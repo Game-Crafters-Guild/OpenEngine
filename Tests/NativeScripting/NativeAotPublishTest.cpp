@@ -5,8 +5,10 @@
 
 #include "Engine/Build/BuildPipeline.h"
 #include "Engine/Build/CancellableShellProcess.h"
+#include "Engine/Build/NativeAotProject.h"
 #include "Engine/Build/NativeAotPublish.h"
 
+#include "../TestEnvVar.h"
 #include "../TestTempDir.h"
 
 #include <gtest/gtest.h>
@@ -14,6 +16,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -61,6 +64,18 @@ std::string ListDirectory(const fs::path& directory)
     return listing.empty() ? "  (empty or missing)\n" : listing;
 }
 
+// Publishes `project` into `publishDir` as the pipeline does when it has no captured MSVC environment.
+GameEngine::ShellProcessResult Publish(const fs::path& dotnet, const fs::path& project, const fs::path& publishDir)
+{
+    // With NoDefaultCurrentDirectoryInExePath set, a child command shell does not search its current folder for a
+    // bare program name, and the Visual Studio scripts that the native link step calls need that search. The publish
+    // gets the default search of a user's shell: the guard removes the variable and restores it on return.
+    const GameEngine::Testing::ScopedEnvVar searchCurrentFolder("NoDefaultCurrentDirectoryInExePath", "");
+    const GameEngine::ProcessLaunch publish =
+        GameEngine::NativeAotPublishLaunch(dotnet, project, publishDir, std::nullopt);
+    return GameEngine::RunProcessCaptured(publish.Executable, publish.Arguments, kPublishTimeout);
+}
+
 } // namespace
 
 TEST(NativeAotPublish, PublishWritesTheLibraryTheBuildPipelineCopies)
@@ -77,11 +92,7 @@ TEST(NativeAotPublish, PublishWritesTheLibraryTheBuildPipelineCopies)
     WriteTextFile(project, kProjectXml);
     WriteTextFile(root / "NativeAotPublishProbe.cs", kExportSource);
 
-    const GameEngine::ShellProcessResult result = GameEngine::RunProcessCaptured(
-        dotnet.string(),
-        {"publish", project.string(), "-r", std::string(GameEngine::kNativeAotRuntimeIdentifier), "-c", "Release",
-         "/p:NativeLib=Shared", "-o", publishDir.string()},
-        kPublishTimeout);
+    const GameEngine::ShellProcessResult result = Publish(dotnet, project, publishDir);
     ASSERT_EQ(result.exitCode, 0) << result.output;
 
     EXPECT_TRUE(fs::is_regular_file(publishDir / GameEngine::kNativeAotPublishedLibraryName))

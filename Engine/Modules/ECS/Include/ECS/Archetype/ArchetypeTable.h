@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ECS/ECS.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -10,7 +11,6 @@
 #include <new>
 #include <span>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine::ECS
@@ -165,7 +165,7 @@ inline ColumnLayout BuildColumnLayout(std::span<const ComponentMeta> componentMe
 // the two can never derive a different stride for the same archetype.
 inline std::vector<ComponentMeta> BuildSortedComponentMetas(
     std::span<const ComponentTypeId> componentIds,
-    const std::unordered_map<ComponentTypeId, std::size_t>& sizes)
+    const FastHashMap<ComponentTypeId, std::size_t>& sizes)
 {
     std::vector<ComponentMeta> metas;
     metas.reserve(componentIds.size());
@@ -294,7 +294,7 @@ class ArchetypeChunk
     EntityHandle MoveLastRowTo(ArchetypeChunk& target, uint32_t targetIndex)
     {
         const uint32_t last = m_Count - 1;
-        EntityHandle movedEntity = EntityHandle::Invalid();
+        EntityHandle movedEntity{};
 
         if (&target != this || targetIndex != last)
         {
@@ -394,6 +394,8 @@ class ArchetypeChunk
 // ArchetypeTable — manages all chunks for a single archetype.
 // ============================================================================
 
+struct ArchetypeTableTestAccess;
+
 class ArchetypeTable
 {
   public:
@@ -417,7 +419,8 @@ class ArchetypeTable
           m_Chunks(std::move(other.m_Chunks)), // preserves m_Count in each chunk
           m_ColumnVersions(std::move(other.m_ColumnVersions)),
           m_StampCount(other.m_StampCount),
-          m_EntityCount(other.m_EntityCount)
+          m_EntityCount(other.m_EntityCount),
+          m_ChunkLimit(other.m_ChunkLimit)
     {
         other.m_EntityCount = 0;
         // Patch layout pointers: chunks still reference the moved-from object's m_Layout address.
@@ -438,6 +441,7 @@ class ArchetypeTable
             m_ColumnVersions = std::move(other.m_ColumnVersions);
             m_StampCount = other.m_StampCount;
             m_EntityCount = other.m_EntityCount;
+            m_ChunkLimit = other.m_ChunkLimit;
             other.m_EntityCount = 0;
 
             for (auto& chunk : m_Chunks)
@@ -589,13 +593,25 @@ class ArchetypeTable
             return;
         const std::size_t chunksNeeded =
             (std::size_t{entityCount} + m_Layout.Capacity - 1) / m_Layout.Capacity;
-        if (m_ChunkMemory.size() >= chunksNeeded)
-            return;
+        // A spare chunk can exist without room for it in the chunk list and the version rows.
         m_Chunks.reserve(chunksNeeded);
         m_ColumnVersions.reserve(chunksNeeded * GetColumnCount());
+        if (m_ChunkMemory.size() >= chunksNeeded)
+            return;
         m_ChunkMemory.reserve(chunksNeeded);
         while (m_ChunkMemory.size() < chunksNeeded)
             m_ChunkMemory.push_back(AllocateChunkMemory());
+    }
+
+    // Allocate what the next AddEntity needs, so that it allocates nothing. Adds no row: when the last
+    // chunk is full, a new chunk is appended and goes back to the spares. Throws as AddEntity does.
+    void ReserveNextRow()
+    {
+        if (!m_Chunks.empty() && !m_Chunks.back().IsFull())
+            return;
+        AppendChunk();
+        m_Chunks.pop_back();
+        PopColumnVersionRow();
     }
 
     // Free the spare chunks: chunks that removals emptied and chunks that Reserve
@@ -636,10 +652,13 @@ class ArchetypeTable
     }
 
     // Append an empty chunk to the chunk list. It uses the first spare, and
-    // allocates only when there is no spare.
+    // allocates only when there is no spare. At the chunk limit it changes
+    // nothing and throws std::length_error.
     void AppendChunk()
     {
         const std::size_t index = m_Chunks.size();
+        if (index >= m_ChunkLimit) [[unlikely]]
+            ThrowChunkLimitReached();
         if (index == m_ChunkMemory.size())
         {
             std::byte* allocated = AllocateChunkMemory();
@@ -683,6 +702,16 @@ class ArchetypeTable
         m_ColumnVersions.resize(m_ColumnVersions.size() - GetColumnCount());
     }
 
+    // Throws std::length_error that names the archetype's components and the chunk limit.
+    [[noreturn]] void ThrowChunkLimitReached() const;
+
+    // EntityMetadata stores an entity's chunk index in kChunkIndexBits bits, so a table holds at most
+    // 524,288 chunks.
+    static constexpr uint32_t kChunkLimit = uint32_t{1} << kChunkIndexBits;
+
+    // The tests set a lower limit through ArchetypeTableTestAccess.
+    friend struct ArchetypeTableTestAccess;
+
     ColumnLayout m_Layout;
     // Owns all chunk memory. Entry i backs m_Chunks[i]; the entries past
     // m_Chunks.size() are spares, which hold no rows.
@@ -693,6 +722,7 @@ class ArchetypeTable
     // Stamp telemetry — see GetStampCount(). Accessed via atomic_ref.
     uint64_t m_StampCount = 0;
     uint32_t m_EntityCount = 0;
+    uint32_t m_ChunkLimit = kChunkLimit;
 };
 
 } // namespace GameEngine::ECS

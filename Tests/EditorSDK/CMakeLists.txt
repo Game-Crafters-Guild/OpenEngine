@@ -28,6 +28,8 @@ add_executable(EditorSdkRegistryTests
     DebugRequestGateRegistryTests.cpp
     DirectionalShadowSettingsPageTests.cpp
     ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/DirectionalShadowSettingsPage.cpp
+    SteamDeckToolLaunchesTests.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/BuildExporters/SteamDeck/SteamDeckToolLaunches.cpp
     # Project LOD settings: the editor-side WRITE into ProjectSettings.json.
     # Engine owns the shape and the read side (Engine/Tests). The writer lives in
     # the Editor target, so the cpp compiles in here directly, like the VCS
@@ -82,6 +84,9 @@ add_executable(EditorSdkRegistryTests
     # arrangement.
     RenderProjectSettingsTests.cpp
     ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/Render/RenderProjectSettings.cpp
+    # The anti-aliasing and render-scale page: its rows, and the rows that each mode shows.
+    AntiAliasingSettingsPageTests.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/Render/AntiAliasingSettingsPage.cpp
     # The guard that keeps an unchanged HDR re-apply (project open, settings
     # page edit) from recreating the swapchain. A pure predicate over
     # HdrOutputState, so it compiles in here without a device.
@@ -89,12 +94,14 @@ add_executable(EditorSdkRegistryTests
     ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Display/HdrOutputMatch.cpp
     EditorSdkVcsRegistryTests.cpp
     # Material inspector row rules (visibility / control selection / order), and what
-    # assigning an emissive map does to the rest of the document.
+    # assigning an emissive map does to the rest of the document, and the Blend row's modes.
     EditorSdkMaterialRowsTests.cpp
     EditorSdkEmissiveMapAssignmentTests.cpp
-    EditorSdkMaterialUndoSnapshotTests.cpp
-    # C12 editor-kind unload refusal: module-stamped registry pins.
+    EditorSdkMaterialBlendModeTests.cpp
+    # C12 editor-kind unload refusal: module-stamped registry pins and aborted-load purge.
     EditorSdkModulePinTests.cpp
+    EditorModuleAbortPurgeTests.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Registries/EditorModuleRegistries.cpp
     EditorVcsFirstDetectGateTests.cpp
     # Status-subscription lifetime: outliving the service, and surviving the
     # Shutdown() that every project switch runs.
@@ -103,8 +110,9 @@ add_executable(EditorSdkRegistryTests
 set_target_properties(EditorSdkRegistryTests PROPERTIES UNITY_BUILD OFF)
 target_include_directories(EditorSdkRegistryTests PRIVATE
     ${CMAKE_SOURCE_DIR}/Apps/Editor/Include
-    # LodSettingsPage.h is a Source-local header (only the Editor target and this
-    # test include it), unlike LodProjectSettings.h which is public in Include/.
+    # LodSettingsPage.h and SteamDeckToolLaunches.h are Source-local headers (only the
+    # Editor target and this test include them), unlike LodProjectSettings.h which is
+    # public in Include/.
     ${CMAKE_SOURCE_DIR}/Apps/Editor/Source)
 target_link_libraries(EditorSdkRegistryTests PRIVATE
     Engine EditorSDK GTest::gtest GTest::gtest_main)
@@ -138,15 +146,21 @@ set_tests_properties(EditorSdkRegistryTests PROPERTIES
 # late-plugin inspector replay). Heavyweight — longer ctest timeout, own
 # scratch build dir (mirrors UserModuleBuildLoadTest).
 # ---------------------------------------------------------------------------
-add_executable(EditorModuleBuildLoadTest EditorModuleBuildLoadTest.cpp)
+add_executable(EditorModuleBuildLoadTest
+    EditorModuleBuildLoadTest.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Registries/EditorModuleRegistries.cpp)
 set_target_properties(EditorModuleBuildLoadTest PROPERTIES UNITY_BUILD OFF)
 target_link_libraries(EditorModuleBuildLoadTest PRIVATE
     Engine EditorSDK Types GTest::gtest GTest::gtest_main)
 target_include_directories(EditorModuleBuildLoadTest PRIVATE
-    ${CMAKE_SOURCE_DIR}/Engine/Include)
+    ${CMAKE_SOURCE_DIR}/Engine/Include
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source
+    ${CMAKE_SOURCE_DIR}/Engine/Tests)  # EngineLogCapture.h
 
 ge_set_output_tests(EditorModuleBuildLoadTest)
 ge_stage_runtime_dependencies(EditorModuleBuildLoadTest)
+# A Ninja build of a module runs through the build lock tool.
+add_dependencies(EditorModuleBuildLoadTest NativeBuildLock)
 
 # The engine + editor build interface, via generator expressions — the same
 # shape the c10 test uses, extended with the EditorSDK import lib and the
@@ -157,6 +171,7 @@ if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET AND
    IS_DIRECTORY "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
     set(_ge_editorsdk_vcpkg_include ";${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
 endif()
+ge_engine_interface_compile_options_text(_ge_editorsdk_options)
 file(GENERATE
     OUTPUT "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/editorsdk_config.txt"
     CONTENT
@@ -167,66 +182,22 @@ editorimportlib=$<TARGET_LINKER_FILE:EditorSDK>
 editorbinary=$<TARGET_FILE:EditorSDK>
 config=$<CONFIG>
 sdkentry=${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Source/UserModuleEntry.cpp
+stampscript=${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/CMake/StampNativeModule.cmake
+buildlock=$<TARGET_FILE:NativeBuildLock>
 sdkinc=${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Include
 workdir=${CMAKE_BINARY_DIR}/Tests/EditorSDK/editorsdk_work
 includes=$<TARGET_PROPERTY:Engine,INTERFACE_INCLUDE_DIRECTORIES>
 editorincludes=$<TARGET_PROPERTY:EditorSDK,INTERFACE_INCLUDE_DIRECTORIES>${_ge_editorsdk_vcpkg_include}
 defs=$<TARGET_PROPERTY:Engine,INTERFACE_COMPILE_DEFINITIONS>
-globaldefs=GLM_FORCE_DEPTH_ZERO_TO_ONE;NOMINMAX;WIN32_LEAN_AND_MEAN;GE_DEBUG_INSTRUMENTATION=${GE_DEBUG_INSTRUMENTATION_VALUE}
+globaldefs=${GE_SHARED_COMPILE_DEFINITIONS}
+options=${_ge_editorsdk_options}
 ")
 
-# The real customer: the eztree package's Editor/ module builds and loads in
-# the same test (acceptance proof for the EZTreeEditor migration). Tests never
-# reach into the source tree at runtime — stage a package copy beside the exe.
-# Sources + manifest only: the module build never reads Assets/, and the
-# texture payload would otherwise duplicate per config.
-add_custom_command(TARGET EditorModuleBuildLoadTest POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/eztree/Editor"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/eztree/Editor"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/eztree/Native"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/eztree/Native"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/eztree/package.json"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/eztree/package.json"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/git-vcs/Editor"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/git-vcs/Editor"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/git-vcs/package.json"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/git-vcs/package.json"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/lore-vcs/Editor"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/lore-vcs/Editor"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/lore-vcs/package.json"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/lore-vcs/package.json"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/svn-vcs/Editor"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/svn-vcs/Editor"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/svn-vcs/package.json"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/svn-vcs/package.json"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/diversion-vcs/Editor"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/diversion-vcs/Editor"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/diversion-vcs/package.json"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/diversion-vcs/package.json"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/unity-import/Editor"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/unity-import/Editor"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/unity-import/package.json"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/unity-import/package.json"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/ai-assistant/Editor"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/Packages/ai-assistant/package.json"
-            "$<TARGET_FILE_DIR:EditorModuleBuildLoadTest>/TestData/Packages/ai-assistant/package.json"
-    COMMENT "Staging engine package sources for EditorModuleBuildLoadTest")
+# Package Editor/ modules build from the shared pruned TestData/Packages mirror
+# beside the test executable rather than the source tree.
+ge_stage_test_directory(EditorModuleBuildLoadTest
+    "${CMAKE_SOURCE_DIR}/Packages"
+    "TestData/Packages")
 
 add_test(NAME EditorModuleBuildLoadTest COMMAND $<TARGET_FILE:EditorModuleBuildLoadTest>)
 set_tests_properties(EditorModuleBuildLoadTest PROPERTIES

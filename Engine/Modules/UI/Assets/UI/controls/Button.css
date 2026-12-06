@@ -481,6 +481,23 @@ button.large,
 	color: var(--ui_color_text);
 }
 
+/* The accent modifier: a selected segment in the active tool's fill, for a choice of mode that changes what the
+   pointer does, as the active tool of a tool strip. The hover and pressed looks keep the fill. */
+.segmented-button-accent.segmented-button-selected {
+	background-color: var(--ui_color_segmented_button_accent);
+	color: var(--ui_color_text_bright);
+}
+
+.segmented-button-accent.segmented-button-selected:hover {
+	background-color: var(--ui_color_segmented_button_accent);
+	color: var(--ui_color_text_bright);
+}
+
+.segmented-button-accent.segmented-button-selected:active {
+	background-color: var(--ui_color_segmented_button_accent);
+	color: var(--ui_color_text_bright);
+}
+
 /* Two to a row in a row that wraps. */
 .segmented-button-pair {
 	flex: 1 0 40%;

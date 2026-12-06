@@ -114,7 +114,7 @@ inline std::string PortDisplayLabel(const Graph::Port& port)
    vector parameters. Arbitrary text with digits stays text. */
 inline int VecTextComponentCount(const std::string& text)
 {
-    if (text.size() < 6 || text.compare(0, 3, "vec") != 0)
+    if (text.size() < 6 || !text.starts_with("vec"))
         return 0;
     const char n = text[3];
     if (n < '2' || n > '4' || text[4] != '(' || text.back() != ')')

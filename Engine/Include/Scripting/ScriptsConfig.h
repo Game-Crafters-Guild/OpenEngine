@@ -19,11 +19,9 @@ struct ScriptsConfig
     std::filesystem::path assembliesRoot;       // Where compiled script assemblies are written
     std::filesystem::path generatedProjectRoot; // Where auto-generated .csproj is placed; empty = workspaceRoot
 
-    // Packaged-game mode: absolute path to the STAGED script assembly
-    // (game.config scriptAssemblyPath resolved against the game content root).
-    // When set, ScriptManager loads exactly this assembly and NEVER attempts a
-    // runtime compile — no project generation, no dotnet probe, no build. A
-    // shipped game has no sources and no toolchain; compiling there is a bug.
+    // The Player's script assembly: game.config's scriptAssemblyPath resolved against the content root,
+    // or the project's editor-built assembly in a development run. When set, ScriptManager loads
+    // exactly this assembly and never compiles: no project generation, no dotnet probe, no build.
     std::filesystem::path prebuiltAssemblyPath;
 
     // POSITIVE packaged-game signal, detected from the shipped layout

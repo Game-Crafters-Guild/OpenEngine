@@ -31,7 +31,8 @@ namespace Detail
  * read or write the queued-task counters, the idle mask, the spinner count or
  * the census. Each one is a pool thread (s_CurrentPool is the pool) that is
  * no compute worker (s_CurrentWorkerId is SIZE_MAX): a job on it publishes to
- * the global lanes like any thread outside the pool, and TaskHandle::Wait's
+ * the global lanes through the thread's own producer tokens, made at the
+ * thread's start, and TaskHandle::Wait's
  * worker assert does not fire there. Each runs its jobs as bodies of their
  * channel and writes its own occupancy slot.
  */

@@ -2,6 +2,7 @@
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 
 #include "Engine/Rendering/Pipeline/ExpressionEvaluator.h"
+#include "Engine/Rendering/Pipeline/Nodes/DepthResolveNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
 #include "Engine/Rendering/Pipeline/PipelineEnumTables.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
@@ -13,8 +14,12 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Common/Utils.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
+#include "Rendering/Passes/MsaaColorResolvePass.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/Fnv1a.h"
 #include "Types/NearestName.h"
 #include "Types/StringUtils.h"
 
@@ -27,7 +32,6 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace GameEngine::Engine::Renderer { using namespace ::GameEngine::Rendering; }
@@ -38,23 +42,23 @@ using namespace ::GameEngine::Rendering;
 
 namespace
 {
-static uint64_t Fnv1a64(const void* data, size_t size)
-{
-    constexpr uint64_t kOffset = 1469598103934665603ull;
-    constexpr uint64_t kPrime = 1099511628211ull;
-    uint64_t h = kOffset;
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < size; ++i)
-    {
-        h ^= (uint64_t)p[i];
-        h *= kPrime;
-    }
-    return h;
-}
+// The second word of a kept pass name's key when the name has no suffix: the StringId of the empty text.
+constexpr StringId kNoSuffixId = HashStringId(std::string_view{});
 
-static uint64_t HashString(const std::string& s)
+// Builds "Pipeline.<pipeline>.<part>.View<id>", and ".<suffix>" after it when the suffix is not empty.
+void BuildPipelinePassName(std::string& name, std::string_view pipeline, std::string_view part, Rendering::ViewId view,
+                           std::string_view suffix)
 {
-    return Fnv1a64(s.data(), s.size());
+    name = "Pipeline.";
+    name += pipeline;
+    name += '.';
+    name += part;
+    name += ".View";
+    name += std::to_string(static_cast<uint32_t>(view));
+    if (suffix.empty())
+        return;
+    name += '.';
+    name += suffix;
 }
 
 static bool JsonTryGetString(const nlohmann::json& j, const char* key, std::string& out)
@@ -79,26 +83,30 @@ static bool JsonTryGetBool(const nlohmann::json& j, const char* key, bool& out)
     return true;
 }
 
-int32_t ParsePassPhase(const std::string& str)
+FlatMap<std::string, int32_t> PassPhasesByName()
 {
-    static const std::unordered_map<std::string, int32_t> kMap = {
-        {"EarlySetup",  Rendering::PassPhase::kEarlySetup},
-        {"SkyRender",   Rendering::PassPhase::kSkyRender},
-        {"WorldRender", Rendering::PassPhase::kWorldRender},
-        {"PostProcess", Rendering::PassPhase::kPostProcess},
-        {"Overlay",     Rendering::PassPhase::kOverlay},
-        {"UI",          Rendering::PassPhase::kUI},
-        {"Finalize",    Rendering::PassPhase::kFinalize},
-        {"Present",     Rendering::PassPhase::kPresent},
-    };
-    auto it = kMap.find(str);
-    if (it != kMap.end())
-        return it->second;
+    FlatMap<std::string, int32_t> phases;
+    phases.InsertOrAssign("EarlySetup", Rendering::PassPhase::kEarlySetup);
+    phases.InsertOrAssign("SkyRender", Rendering::PassPhase::kSkyRender);
+    phases.InsertOrAssign("WorldRender", Rendering::PassPhase::kWorldRender);
+    phases.InsertOrAssign("PostProcess", Rendering::PassPhase::kPostProcess);
+    phases.InsertOrAssign("Overlay", Rendering::PassPhase::kOverlay);
+    phases.InsertOrAssign("UI", Rendering::PassPhase::kUI);
+    phases.InsertOrAssign("Finalize", Rendering::PassPhase::kFinalize);
+    phases.InsertOrAssign("Present", Rendering::PassPhase::kPresent);
+    return phases;
+}
+
+int32_t ParsePassPhase(const std::string& phaseName)
+{
+    static const FlatMap<std::string, int32_t> kPhases = PassPhasesByName();
+    if (const int32_t* phase = kPhases.Find(phaseName))
+        return *phase;
     char* end = nullptr;
-    long val = std::strtol(str.c_str(), &end, 10);
-    if (end != str.c_str() && *end == '\0')
-        return static_cast<int32_t>(val);
-    Logger::Log::Warning("[RenderPipeline] Unknown phase '{}', defaulting to WorldRender", str);
+    const long number = std::strtol(phaseName.c_str(), &end, 10);
+    if (end != phaseName.c_str() && *end == '\0')
+        return static_cast<int32_t>(number);
+    Logger::Log::Warning("[RenderPipeline] Unknown phase '{}', defaulting to WorldRender", phaseName);
     return Rendering::PassPhase::kDefault;
 }
 
@@ -114,6 +122,29 @@ std::string PoolResourceName(const std::string& pipelineName, bool perView, Rend
     return poolName;
 }
 
+// The formats and sample counts of a view's targets: the inputs of its passes' format keys. The extent
+// is not an input: a node whose pipelines depend on the extent declares another count of passes.
+uint64_t ViewTargetsSignature(const Rendering::RenderGraph::RGFrame& frame, const ViewTargetsRG& vt)
+{
+    uint64_t signature = Hashing::kFnv1a64OffsetBasis;
+    for (const Rendering::RenderGraph::RGTexture target : {vt.Color, vt.Depth, vt.Resolve})
+    {
+        if (!target.IsValid())
+            continue;
+        const Rendering::RenderGraph::RGResourceDesc& desc = frame.Graph().ResourceDesc(target.Id);
+        signature = Hashing::Fnv1a64Value(signature, (static_cast<uint64_t>(desc.Format) << 32) | desc.SampleCount);
+    }
+    return signature;
+}
+
+// True when the device hands a request to its pipeline build dispatcher. When false, the device builds
+// a request inline, so a request ahead only moves a build of the record to the declare.
+bool BuildsRequestedPipelinesOffThread(const Engine::Renderer::RenderServices& rs)
+{
+    const IDevice* device = rs.GetDevice();
+    return device && device->BuildsPipelineRequestsOffCallingThread();
+}
+
 } // namespace
 
 bool RenderPipelineNodeRegistry::Register(const std::string& type, RenderPipelineNodeFactory factory, bool perView,
@@ -122,18 +153,18 @@ bool RenderPipelineNodeRegistry::Register(const std::string& type, RenderPipelin
     if (type.empty() || !factory)
         return false;
     const ECS::ModuleRegistrationStamp& active = ECS::GetActiveRegistrationModule();
-    if (auto it = m_Types.find(type); it != m_Types.end())
+    if (RenderPipelineNodeTypeInfo* existing = m_Types.Find(type))
     {
         // Reload replacement (C12): the same module's newer load re-registers
         // the type — swap the factory so instantiation dispatches into the
         // newest mapped image. Anything else keeps first-wins.
-        if (!active.Supersedes(it->second.Module))
+        if (!active.Supersedes(existing->Module))
             return false;
-        it->second.factory = std::move(factory);
-        it->second.perView = perView;
-        it->second.ResourceFields = std::move(resourceFields);
-        it->second.FeedsDepthPrepass = feedsDepthPrepass;
-        it->second.Module = active;
+        existing->factory = std::move(factory);
+        existing->perView = perView;
+        existing->ResourceFields = std::move(resourceFields);
+        existing->FeedsDepthPrepass = feedsDepthPrepass;
+        existing->Module = active;
         Logger::Log::Info("[RenderPipeline] Node type '{}' re-registered by module '{}' generation {} "
                           "(reload) — factory replaced in place",
                           type, active.ModuleId, active.Generation);
@@ -146,7 +177,7 @@ bool RenderPipelineNodeRegistry::Register(const std::string& type, RenderPipelin
     info.ResourceFields = std::move(resourceFields);
     info.FeedsDepthPrepass = feedsDepthPrepass;
     info.Module = active;
-    m_Types[type] = std::move(info);
+    m_Types.InsertOrAssign(type, std::move(info));
     return true;
 }
 
@@ -155,47 +186,33 @@ std::size_t RenderPipelineNodeRegistry::RetireSupersededModuleNodes(std::string_
 {
     if (moduleId.empty())
         return 0;
-    std::size_t retired = 0;
-    for (auto it = m_Types.begin(); it != m_Types.end();)
-    {
-        const ECS::ModuleRegistrationStamp& stamp = it->second.Module;
-        if (stamp.ModuleId == moduleId && stamp.Generation < currentGeneration)
+    return m_Types.EraseIf(
+        [moduleId, currentGeneration](const std::string& type, const RenderPipelineNodeTypeInfo& info)
         {
+            const ECS::ModuleRegistrationStamp& stamp = info.Module;
+            if (stamp.ModuleId != moduleId || stamp.Generation >= currentGeneration)
+                return false;
             Logger::Log::Info("[RenderPipeline] Node type '{}' no longer registered by module '{}' "
                               "(generation {} -> {}) — retired",
-                              it->first, stamp.ModuleId, stamp.Generation, currentGeneration);
-            it = m_Types.erase(it);
-            ++retired;
-        }
-        else
-        {
-            ++it;
-        }
-    }
-    return retired;
+                              type, stamp.ModuleId, stamp.Generation, currentGeneration);
+            return true;
+        });
 }
 
 std::size_t RenderPipelineNodeRegistry::PurgeModuleNodes(std::string_view moduleId, std::uint64_t generation)
 {
     if (moduleId.empty())
         return 0;
-    std::size_t purged = 0;
-    for (auto it = m_Types.begin(); it != m_Types.end();)
-    {
-        if (it->second.Module.Matches(moduleId, generation))
+    return m_Types.EraseIf(
+        [moduleId, generation](const std::string& type, const RenderPipelineNodeTypeInfo& info)
         {
+            if (!info.Module.Matches(moduleId, generation))
+                return false;
             Logger::Log::Warning("[RenderPipeline] Node type '{}' purged: its module '{}' (generation {}) "
                                  "failed to load and is being unmapped",
-                                 it->first, moduleId, generation);
-            it = m_Types.erase(it);
-            ++purged;
-        }
-        else
-        {
-            ++it;
-        }
-    }
-    return purged;
+                                 type, moduleId, generation);
+            return true;
+        });
 }
 
 std::size_t RenderPipelineNodeRegistry::CountSupersededModuleNodes(std::string_view moduleId,
@@ -231,17 +248,15 @@ bool RenderPipelineNodeRegistry::HasModuleNodes(std::string_view moduleId) const
 
 const RenderPipelineNodeTypeInfo* RenderPipelineNodeRegistry::Find(const std::string& type) const
 {
-    auto it = m_Types.find(type);
-    return it != m_Types.end() ? &it->second : nullptr;
+    return m_Types.Find(type);
 }
 
 std::vector<std::string> RenderPipelineNodeRegistry::GetRegisteredTypes() const
 {
     std::vector<std::string> out;
-    out.reserve(m_Types.size());
+    out.reserve(m_Types.Size());
     for (const auto& kv : m_Types)
         out.push_back(kv.first);
-    std::sort(out.begin(), out.end());
     return out;
 }
 
@@ -310,6 +325,8 @@ const RenderPipelineNodeResourceFields& ResourceFieldsForType(const RenderPipeli
 }
 
 // The view resources the spine seeds every frame: a pass left out never leaves them unwritten.
+// View.DepthResolved is seeded only at one sample; at more, only a DepthResolve node publishes it, and the
+// first pass that reads it before then warns (ViewDeclare::ResolveTexture).
 // Other view names (View.GTAO, View.HZB, ...) are published by passes and count like any resource.
 bool IsSpineSeeded(const std::string& name)
 {
@@ -317,13 +334,13 @@ bool IsSpineSeeded(const std::string& name)
            name == Names::View::DepthResolved;
 }
 
-// Every string value in a pass's JSON other than its id and type: for a pass whose type is not
-// registered, every resource it may write.
-void CollectNamedResources(const nlohmann::json& value, bool topLevel, std::unordered_set<std::string>& out)
+// Calls `name` with every string value in a pass's JSON other than its id and type.
+template <typename NameFn>
+void ForEachNamedResource(const nlohmann::json& value, bool topLevel, NameFn& name)
 {
     if (value.is_string())
     {
-        out.insert(value.get<std::string>());
+        name(value.get<std::string>());
         return;
     }
     if (!value.is_object() && !value.is_array())
@@ -332,15 +349,67 @@ void CollectNamedResources(const nlohmann::json& value, bool topLevel, std::unor
     {
         if (topLevel && value.is_object() && (it.key() == "id" || it.key() == "type"))
             continue;
-        CollectNamedResources(*it, false, out);
+        ForEachNamedResource(*it, false, name);
     }
 }
 
+// True when a node type registers no resource fields: what its passes read and write is unknown.
+bool RegistersNoResourceFields(const RenderPipelineNodeResourceFields& fields)
+{
+    return fields.RefKeys.empty() && fields.RefMapKeys.empty() && fields.InputKey.empty() &&
+           fields.PublishKeys.empty() && fields.StaticPublishNames.empty() && fields.WriteAccessKeys.empty();
+}
+
+// How the node declares binding `binding` of the reference map that `keys` names. The node reads only
+// the first access map the pass holds; a usage string goes through ParsePipelineBindingAccess, and an
+// object (a fill) writes. A ReadWrite that the node declares as a read is Read.
+PipelineBindingAccess DeclaredAccess(const RenderPipelineWriteAccessKeys& keys, const nlohmann::json& pass,
+                                     const std::string& binding)
+{
+    for (const auto& accessKey : keys.AccessMapKeys)
+    {
+        const auto access = pass.find(accessKey);
+        if (access == pass.end() || !access->is_object())
+            continue;
+        const auto mark = access->find(binding);
+        if (mark == access->end())
+            return PipelineBindingAccess::Read;
+        if (mark->is_object())
+            return PipelineBindingAccess::Write;
+        if (!mark->is_string())
+            return PipelineBindingAccess::Read;
+        const PipelineBindingAccess parsed = ParsePipelineBindingAccess(mark->get_ref<const std::string&>());
+        return parsed == PipelineBindingAccess::ReadWrite && !keys.ReadWriteWrites ? PipelineBindingAccess::Read
+                                                                                   : parsed;
+    }
+    return PipelineBindingAccess::Read;
+}
+
+// True when the node writes binding `binding` of reference map `mapKey` and does not read it.
+bool WritesWithoutReading(const RenderPipelineNodeResourceFields& fields, const nlohmann::json& pass,
+                          const std::string& mapKey, const std::string& binding)
+{
+    for (const auto& keys : fields.WriteAccessKeys)
+        if (keys.RefMapKey == mapKey && DeclaredAccess(keys, pass, binding) == PipelineBindingAccess::Write)
+            return true;
+    return false;
+}
+
 // Calls `write` with each resource a registered pass writes: its publish keys (or their defaults),
-// its static publishes and the scene color it resolves into.
+// its static publishes, the reference-map entries its access maps mark as written and the scene
+// color it resolves into.
 template <typename WriteFn>
 void ForEachWrite(const RenderPipelineNodeResourceFields& fields, const nlohmann::json& pass, WriteFn&& write)
 {
+    for (const auto& keys : fields.WriteAccessKeys)
+    {
+        const auto map = pass.find(keys.RefMapKey);
+        if (map == pass.end() || !map->is_object())
+            continue;
+        for (auto entry = map->begin(); entry != map->end(); ++entry)
+            if (entry.value().is_string() && DeclaredAccess(keys, pass, entry.key()) != PipelineBindingAccess::Read)
+                write(entry.value().get<std::string>());
+    }
     for (const auto& [key, defaultName] : fields.PublishKeys)
     {
         std::string value;
@@ -355,14 +424,28 @@ void ForEachWrite(const RenderPipelineNodeResourceFields& fields, const nlohmann
         write(target);
 }
 
-void CollectWrites(const RenderPipelineNodeResourceFields& fields, const nlohmann::json& pass,
-                   std::unordered_set<std::string>& out)
+// Calls `write` with each resource a pass of `type` writes. A type that registers no resource fields,
+// or is not registered yet, may write any resource its JSON names (a name it only reads counts too);
+// ForEachWrite gives the writes of every other type.
+template <typename WriteFn>
+void ForEachPassWrite(const RenderPipelineNodeRegistry& registry, const std::string& type, const nlohmann::json& pass,
+                      WriteFn&& write)
 {
-    ForEachWrite(fields, pass, [&out](const std::string& name) { out.insert(name); });
+    const RenderPipelineNodeResourceFields& fields = ResourceFieldsForType(registry, type);
+    if (RegistersNoResourceFields(fields))
+        ForEachNamedResource(pass, true, write);
+    else
+        ForEachWrite(fields, pass, write);
+}
+
+void CollectWrites(const RenderPipelineNodeRegistry& registry, const std::string& type, const nlohmann::json& pass,
+                   FlatSet<std::string>& out)
+{
+    ForEachPassWrite(registry, type, pass, [&out](const std::string& name) { out.Insert(name); });
 }
 
 // The resources a registered pass reads: its reference keys that it does not publish, and the
-// values of its reference maps.
+// values of its reference maps that it does not only write.
 std::vector<std::string> CollectReads(const RenderPipelineNodeResourceFields& fields, const nlohmann::json& pass)
 {
     std::vector<std::string> reads;
@@ -380,43 +463,58 @@ std::vector<std::string> CollectReads(const RenderPipelineNodeResourceFields& fi
         if (it == pass.end() || !it->is_object())
             continue;
         for (auto entry = it->begin(); entry != it->end(); ++entry)
-            if (entry.value().is_string())
+            if (entry.value().is_string() && !WritesWithoutReading(fields, pass, key, entry.key()))
                 reads.push_back(entry.value().get<std::string>());
     }
     return reads;
 }
 
-// The resources each waiting pass may write, mapped to that pass. A pass of an unregistered type
-// may write any resource its JSON names (its fields are unknown, so a name it only reads counts
-// too: the rule errs toward waiting); a registered pass writes what its fields publish. The view
-// resources the spine seeds are never left unwritten.
-std::unordered_map<std::string, std::string> WaitingPassWrites(
-    const std::vector<std::pair<std::string, nlohmann::json>>& waiting, const RenderPipelineNodeRegistry& registry)
+// The declared resources whose contents are undefined until a pass writes them, each mapped to true
+// for a buffer: every declared name but a buffer that starts at zero (zeroOnCreate, perFrameCopies), a
+// history whose zeros read as "not written yet". Only buffer materialization zeroes memory.
+FlatMap<std::string, bool> DeclaredWithUndefinedContents(const RenderPipelineBlueprint& bp)
 {
-    std::unordered_map<std::string, std::string> writer;
-    for (const auto& [id, json] : waiting)
+    FlatMap<std::string, bool> names;
+    for (const auto& resource : bp.resources)
     {
-        std::unordered_set<std::string> names;
-        const auto type = json.value("type", std::string());
-        if (registry.Find(type))
-            CollectWrites(ResourceFieldsForType(registry, type), json, names);
-        else
-            CollectNamedResources(json, true, names);
+        const nlohmann::json json = nlohmann::json::parse(resource.resourceJson, nullptr, false);
+        std::string kind;
+        bool zeroOnCreate = false;
+        bool perFrameCopies = false;
+        (void)JsonTryGetString(json, "kind", kind);
+        (void)JsonTryGetBool(json, "zeroOnCreate", zeroOnCreate);
+        (void)JsonTryGetBool(json, "perFrameCopies", perFrameCopies);
+        const bool isBuffer = EqualsIgnoreCase(kind, "Buffer");
+        if (!isBuffer || (!zeroOnCreate && !perFrameCopies))
+            names.InsertOrAssign(resource.name, isBuffer);
+    }
+    return names;
+}
+
+// The resources each waiting pass may write (ForEachPassWrite), mapped to the first waiting pass that
+// names it. The view resources the spine seeds are never left unwritten.
+FlatMap<std::string, std::string> WaitingPassWrites(const std::vector<std::pair<std::string, nlohmann::json>>& waiting,
+                                                    const RenderPipelineNodeRegistry& registry)
+{
+    FlatMap<std::string, std::string> writer;
+    for (const auto& waitingPass : waiting)
+    {
+        FlatSet<std::string> names;
+        CollectWrites(registry, waitingPass.second.value("type", std::string()), waitingPass.second, names);
         for (const auto& name : names)
-            if (!IsSpineSeeded(name))
-                writer.emplace(name, id);
+            if (!IsSpineSeeded(name) && !writer.Contains(name))
+                writer.InsertOrAssign(name, waitingPass.first);
     }
     return writer;
 }
 
 // The resources the kept passes before `end`, in pass order, write this frame.
-std::unordered_set<std::string> KeptWritesBefore(const RenderPipelineBlueprint& bp,
-                                                 const std::vector<nlohmann::json>& keptJson,
-                                                 const RenderPipelineNodeRegistry& registry, size_t end)
+FlatSet<std::string> KeptWritesBefore(const RenderPipelineBlueprint& bp, const std::vector<nlohmann::json>& keptJson,
+                                      const RenderPipelineNodeRegistry& registry, size_t end)
 {
-    std::unordered_set<std::string> writes;
+    FlatSet<std::string> writes;
     for (size_t i = 0; i < end; ++i)
-        CollectWrites(ResourceFieldsForType(registry, bp.passes[i].type), keptJson[i], writes);
+        CollectWrites(registry, bp.passes[i].type, keptJson[i], writes);
     return writes;
 }
 
@@ -442,15 +540,15 @@ void LeaveOutPassesThatReadWaitingOnes(RenderPipelineBlueprint& bp, const Render
             const auto keptBefore = KeptWritesBefore(bp, keptJson, registry, i);
             for (const auto& read : CollectReads(ResourceFieldsForType(registry, bp.passes[i].type), keptJson[i]))
             {
-                const auto source = writer.find(read);
-                if (source == writer.end() || keptBefore.count(read) != 0)
+                const std::string* source = writer.Find(read);
+                if (source == nullptr || keptBefore.Contains(read))
                     continue;
                 PipelineIssue iss{};
                 iss.severity = PipelineIssueSeverity::Info;
                 iss.code = PipelineIssueCode::PendingScriptReader;
                 iss.nodeId = bp.passes[i].id;
                 iss.message = "RenderPipelineCompiler: pass '" + bp.passes[i].id + "' reads '" + read +
-                              "', which waiting pass '" + source->second +
+                              "', which waiting pass '" + *source +
                               "' may write; it waits with that pass until the project's scripts are built.";
                 bp.issues.push_back(std::move(iss));
                 waiting.emplace_back(bp.passes[i].id, keptJson[i]);
@@ -468,14 +566,14 @@ void LeaveOutPassesThatReadWaitingOnes(RenderPipelineBlueprint& bp, const Render
     for (const auto& output : bp.outputs)
         if (output.name == Names::Output::FinalColor)
             finalColor = output.resourceRef;
-    if (const auto source = writer.find(finalColor); source != writer.end() && keptWrites.count(finalColor) == 0)
+    if (const std::string* source = writer.Find(finalColor); source != nullptr && !keptWrites.Contains(finalColor))
     {
         PipelineIssue iss{};
         iss.severity = PipelineIssueSeverity::Info;
         iss.code = PipelineIssueCode::PendingScriptOutput;
-        iss.nodeId = source->second;
+        iss.nodeId = *source;
         iss.message = "RenderPipelineCompiler: the pipeline's output '" + finalColor + "' comes from waiting pass '" +
-                      source->second + "', so nothing of it draws until the project's scripts are built.";
+                      *source + "', so nothing of it draws until the project's scripts are built.";
         bp.issues.push_back(std::move(iss));
     }
 }
@@ -560,6 +658,77 @@ const char* ShaderSourceKey(ShaderSourceKind sourceKind)
     return sourceKind == ShaderSourceKind::Wgsl ? "wgsl" : "spirv";
 }
 
+// The names several enabled passes may publish with no duplicate-publish warning: the shared
+// per-view targets listed here and the names the blueprint declares in "resources".
+FlatSet<std::string> SharedPublishTargets(const RenderPipelineBlueprint& bp)
+{
+    FlatSet<std::string> targets;
+    for (const char* name : {Names::View::Color, Names::View::Depth, Names::View::Resolve, Names::View::DepthResolved,
+                             Names::View::GTAO, Names::View::HZB, Names::View::EffectiveColor,
+                             Names::View::DepthResolvedPostOcean, Names::View::NormalRoughness})
+        targets.Insert(name);
+    for (const auto& r : bp.resources)
+        targets.Insert(r.name);
+    return targets;
+}
+
+// An enabled occlusion HZBBuild pass (default "reduce": "farthest") builds a pyramid that only
+// OcclusionCullP2 reads. Warn when no enabled OcclusionCullP2 pass after it reads that pyramid.
+void WarnUnreadOcclusionHzbBuilds(RenderPipelineBlueprint& bp, const std::vector<nlohmann::json>& passJson)
+{
+    for (size_t buildIndex = 0; buildIndex < bp.passes.size(); ++buildIndex)
+    {
+        const auto& pass = bp.passes[buildIndex];
+        if (!pass.enabled || pass.type != "HZBBuild")
+            continue;
+        std::string reduce;
+        if (JsonTryGetString(passJson[buildIndex], "reduce", reduce) && reduce == "nearest")
+            continue;
+        std::string output = Names::View::HZB;
+        if (std::string authoredOutput;
+            JsonTryGetString(passJson[buildIndex], "output", authoredOutput) && !authoredOutput.empty())
+            output = std::move(authoredOutput);
+
+        bool readAfter = false;
+        std::string readerBeforeId;
+        for (size_t otherIndex = 0; otherIndex < bp.passes.size(); ++otherIndex)
+        {
+            const auto& other = bp.passes[otherIndex];
+            if (!other.enabled || other.type != "OcclusionCullP2")
+                continue;
+            std::string input = Names::View::HZB;
+            if (std::string authoredInput;
+                JsonTryGetString(passJson[otherIndex], "input", authoredInput) && !authoredInput.empty())
+                input = std::move(authoredInput);
+            if (input != output)
+                continue;
+            if (otherIndex > buildIndex)
+            {
+                readAfter = true;
+                break;
+            }
+            if (readerBeforeId.empty())
+                readerBeforeId = other.id;
+        }
+        if (readAfter)
+            continue;
+
+        PipelineIssue issue{};
+        issue.severity = PipelineIssueSeverity::Warning;
+        issue.nodeId = pass.id;
+        if (!readerBeforeId.empty())
+            issue.message = "pass '" + pass.id + "' builds the occlusion pyramid '" + output +
+                            "' after OcclusionCullP2 '" + readerBeforeId + "', which cannot read it; move '" +
+                            pass.id + "' above '" + readerBeforeId + "'";
+        else
+            issue.message = "pass '" + pass.id + "' builds the occlusion pyramid '" + output +
+                            "' with no enabled OcclusionCullP2 pass after it to read it; add an OcclusionCullP2 pass "
+                            "after '" +
+                            pass.id + "' or remove '" + pass.id + "'";
+        bp.issues.push_back(std::move(issue));
+    }
+}
+
 void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegistry& registry,
                        const ShaderMetaLookup& preloadedMeta)
 {
@@ -587,27 +756,30 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
     }
 
     // ── Valid-target set: builtins ∪ declared resources ∪ scan-derived publishes ──
-    // NormalRoughness is engine-published (ReflectionsProvider creates it when a
-    // blueprint predates the SSR targets), so it is valid without a declaration.
-    std::unordered_set<std::string> validSet = {Names::View::Color, Names::View::Depth,
-                                                Names::View::Resolve, Names::View::DepthResolved,
-                                                Names::View::NormalRoughness, Names::View::BloomSampleDelta};
+    // The builtins exist without a writer pass, so they count as written; a name a node writes is its publish.
+    // The view has the sample count, so a multisampled view without a DepthResolve node is found only at
+    // the first read of View.DepthResolved, which warns.
+    FlatSet<std::string> engineWritten;
+    for (const char* name : {Names::View::Color, Names::View::Depth, Names::View::Resolve, Names::View::DepthResolved,
+                             Names::View::BloomSampleDelta})
+        engineWritten.Insert(name);
+    FlatSet<std::string> validSet = engineWritten;
     for (const auto& r : bp.resources)
-        validSet.insert(r.name);
+        validSet.Insert(r.name);
     for (size_t i = 0; i < bp.passes.size(); ++i)
     {
         const RenderPipelineNodeResourceFields& fields = ResourceFieldsForType(registry, bp.passes[i].type);
         const auto& pj = passJson[i];
         for (const auto& [key, defaultName] : fields.PublishKeys)
         {
-            std::string val;
-            if (JsonTryGetString(pj, key.c_str(), val) && !val.empty())
-                validSet.insert(val);
+            std::string published;
+            if (JsonTryGetString(pj, key.c_str(), published) && !published.empty())
+                validSet.Insert(published);
             else if (!defaultName.empty())
-                validSet.insert(defaultName);
+                validSet.Insert(defaultName);
         }
-        for (const auto& s : fields.StaticPublishNames)
-            validSet.insert(s);
+        for (const auto& name : fields.StaticPublishNames)
+            validSet.Insert(name);
     }
     const std::vector<std::string> validList(validSet.begin(), validSet.end());
 
@@ -629,7 +801,7 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
     // ── Resource-ref resolution (Error) ──
     auto checkRef = [&](const std::string& value, const std::string& field, const std::string& nodeId)
     {
-        if (value.empty() || validSet.count(value))
+        if (value.empty() || validSet.Contains(value))
             return;
         addIssue(PipelineIssueSeverity::Error,
                  "unresolvable resource reference '" + value + "' in field '" + field + "'" +
@@ -686,7 +858,33 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
     for (const auto& o : bp.outputs)
         checkRef(o.resourceRef, "outputs." + o.name, std::string());
 
+    // ── Reads of a declared resource that no pass writes (Error) ──
+    // A declared resource is a pool import that only a pass writes, and pool memory is never zeroed.
+    // A disabled pass counts as a writer; the names the engine seeds count as written.
+    {
+        FlatSet<std::string> written = engineWritten;
+        for (size_t i = 0; i < bp.passes.size(); ++i)
+            CollectWrites(registry, bp.passes[i].type, passJson[i], written);
+        const FlatMap<std::string, bool> startUndefined = DeclaredWithUndefinedContents(bp);
+        for (size_t i = 0; i < bp.passes.size(); ++i)
+            for (const auto& read : CollectReads(ResourceFieldsForType(registry, bp.passes[i].type), passJson[i]))
+            {
+                const bool* isBuffer = startUndefined.Find(read);
+                if (isBuffer == nullptr || written.Contains(read))
+                    continue;
+                addIssue(PipelineIssueSeverity::Error,
+                         "pass '" + bp.passes[i].id + "' reads '" + read +
+                             "', which the pipeline declares but no pass writes. Add the pass that writes '" + read +
+                             "' or correct the name it writes, or remove the read" +
+                             (*isBuffer ? ". For a history buffer that starts empty, add \"zeroOnCreate\": true to "
+                                          "its declaration"
+                                        : ""),
+                         bp.passes[i].id);
+            }
+    }
+
     // ── Resource blob schema (Error): kind/scope/format/usage/memoryUsage/size ──
+    bool warnedResolveWithoutTarget = false;
     for (const auto& r : bp.resources)
     {
         nlohmann::json jr;
@@ -725,13 +923,45 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
                          "' (expected Texture or Buffer).");
 
         std::string scope;
-        if (JsonTryGetString(jr, "scope", scope) && !scope.empty())
+        const bool hasScope = JsonTryGetString(jr, "scope", scope) && !scope.empty();
+        const std::string scopeLower = ToLowerAscii(scope);
+        if (hasScope && scopeLower != "frame" && scopeLower != "perview" && scopeLower != "view")
+            addIssue(PipelineIssueSeverity::Error,
+                     "resource '" + r.name + "': unknown scope '" + scope + "' (expected Frame or PerView).");
+
+        std::string basis;
+        const bool hasBasis =
+            jr.contains("extent") && jr["extent"].is_object() && JsonTryGetString(jr["extent"], "basis", basis);
+        const std::string basisLower = ToLowerAscii(basis);
+        if (hasBasis && basisLower != "render" && basisLower != "output" && basisLower != "resolve")
+            addIssue(PipelineIssueSeverity::Error,
+                     "resource '" + r.name + "': unknown extent basis '" + basis +
+                         "' (expected render, output or resolve).");
+        if (basisLower == "resolve")
         {
-            const std::string s = ToLowerAscii(scope);
-            if (s != "frame" && s != "perview" && s != "view")
+            // With no colorResolveTarget, View.Resolve is the display target from the first pass on.
+            if (bp.worldColorResolveTargetRef.empty() && !warnedResolveWithoutTarget)
+            {
+                warnedResolveWithoutTarget = true;
+                addIssue(PipelineIssueSeverity::Warning,
+                         "pipeline '" + bp.pipelineName +
+                             "': extent basis \"resolve\" needs a colorResolveTarget. With none, View.Resolve is the "
+                             "display target from the start, so '" + r.name +
+                             "' takes the display extent before the upscale too. Name the scene color as the "
+                             "world pass's colorResolveTarget.");
+            }
+
+            if (scopeLower != "perview" && scopeLower != "view")
                 addIssue(PipelineIssueSeverity::Error,
-                         "resource '" + r.name + "': unknown scope '" + scope +
-                             "' (expected Frame or PerView).");
+                         "resource '" + r.name +
+                             "': extent basis \"resolve\" needs scope PerView: it follows one view's color.");
+            for (size_t i = 0; i < bp.passes.size(); ++i)
+                if (bp.passes[i].type == "RenderScaleUpscale" && passJson[i].value("output", "") == r.name)
+                    addIssue(PipelineIssueSeverity::Error,
+                             "resource '" + r.name + "': extent basis \"resolve\" cannot size the output of '" +
+                                 bp.passes[i].id +
+                                 "': the pass sizes its output before it upscales. Declare it \"output\".",
+                             bp.passes[i].id);
         }
 
         if (isTexture)
@@ -773,10 +1003,9 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
                 std::string expr;
                 if (JsonTryGetString(sz, "expression", expr) && !expr.empty())
                 {
-                    // Constants + reserved extent identifiers are in scope at
-                    // materialize time; seed constants first, then dummy positive
-                    // extents, so the expression is checked for parse/identifier
-                    // validity (not for a specific result). Mirrors MaterializeBuffer.
+                    // Seed the constants, then dummy positive extents, as MaterializeBuffer does: the check
+                    // finds parse and name errors, not a value. The map is a std::unordered_map, the type
+                    // that Expr::BuildVariables and Expr::EvalExpression take.
                     std::unordered_map<std::string, double> vars;
                     for (const auto& kv : bp.constants)
                         vars[kv.first] = kv.second;
@@ -836,20 +1065,26 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
         }
 
         std::vector<std::string> pcMembers;
+        FlatSet<std::string> pcSet;
         for (const auto& pc : meta->PushConstants)
             for (const auto& mem : pc.Block.Members)
+            {
                 pcMembers.push_back(mem.Name);
+                pcSet.Insert(mem.Name);
+            }
         std::vector<std::string> set0;
+        FlatSet<std::string> bindSet;
         for (const auto& setMeta : meta->Sets)
             if (setMeta.Set == 0)
                 for (const auto& b : setMeta.Bindings)
+                {
                     set0.push_back(b.Name);
-        const std::unordered_set<std::string> pcSet(pcMembers.begin(), pcMembers.end());
-        const std::unordered_set<std::string> bindSet(set0.begin(), set0.end());
+                    bindSet.Insert(b.Name);
+                }
 
         if (auto it = pj.find("pushConstants"); it != pj.end() && it->is_object())
             for (auto e = it->begin(); e != it->end(); ++e)
-                if (!pcSet.count(e.key()))
+                if (!pcSet.Contains(e.key()))
                     addIssue(PipelineIssueSeverity::Warning,
                              "pushConstant '" + e.key() + "' is not a push-constant member of "
                              "shaderpkg '" + pkg + "'" + NearestNameSuffix(e.key(), pcMembers),
@@ -858,7 +1093,7 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
         for (const char* refKey : {"inputs", "buffers"})
             if (auto it = pj.find(refKey); it != pj.end() && it->is_object())
                 for (auto e = it->begin(); e != it->end(); ++e)
-                    if (!bindSet.count(e.key()))
+                    if (!bindSet.Contains(e.key()))
                         addIssue(PipelineIssueSeverity::Warning,
                                  std::string(refKey) + " binding '" + e.key() +
                                      "' has no set-0 binding in shaderpkg '" + pkg + "'" +
@@ -870,10 +1105,11 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
     // pass's inputs and the settings gates (Warning) ──
     using ::GameEngine::Engine::Renderer::PostProcessSettings;
     const std::vector<std::string>& readable = PostProcessSettings::ReadableFieldNames();
-    const std::unordered_set<std::string> readableSet(readable.begin(), readable.end());
+    FlatSet<std::string> readableSet;
     std::vector<std::string> gateNames;
     for (const std::string& name : readable)
     {
+        readableSet.Insert(name);
         if (PostProcessSettings::IsGateName(name))
             gateNames.push_back(name);
     }
@@ -882,7 +1118,7 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
         const auto& pj = passJson[i];
         if (auto it = pj.find("skipWhen"); it != pj.end() && it->is_object())
             for (auto e = it->begin(); e != it->end(); ++e)
-                if (!readableSet.count(e.key()))
+                if (!readableSet.Contains(e.key()))
                     addIssue(PipelineIssueSeverity::Warning,
                              "skipWhen field '" + e.key() +
                                  "' is not a readable PostProcessSettings field" +
@@ -904,29 +1140,12 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
                      "legacy node type key 'CascadedShadowMap' — rename to 'ShadowMap'", pass.id);
 
     // ── Duplicate published output names (Warning) ──
-    // Re-publishing a blackboard name is a first-class pattern here (the frame
-    // resources are last-writer-wins), so this catches only the genuine mistake:
-    // two passes inventing the SAME name that has no backing target, silently
-    // clobbering each other. Two narrowings keep it from flagging by-design work:
-    //   - Only ENABLED passes publish at runtime; a disabled pass (e.g. an
-    //     off-by-default debug overlay) declares nothing and cannot collide.
-    //   - A per-view builtin or a name the blueprint DECLARES in "resources" is a
-    //     sanctioned shared target that post-FX chains write from several passes
-    //     on purpose: bloom-pyramid ping-pong, in-place fog/flare composites, the
-    //     final-resolve chain. The declaration is the author's intent — not a bug.
-    const std::unordered_set<std::string> sanctionedTargets = [&]
-    {
-        std::unordered_set<std::string> s = {
-            Names::View::Color,          Names::View::Depth, Names::View::Resolve,
-            Names::View::DepthResolved,  Names::View::GTAO,  Names::View::HZB,
-            Names::View::EffectiveColor, Names::View::DepthResolvedPostOcean,
-            Names::View::NormalRoughness};
-        for (const auto& r : bp.resources)
-            s.insert(r.name);
-        return s;
-    }();
+    // Frame resources are last-writer-wins. Warn when two enabled passes publish one name that is not
+    // a shared target. A static publish counts once per node type: the passes of one type publish the same names.
+    const FlatSet<std::string> sanctionedTargets = SharedPublishTargets(bp);
 
-    std::unordered_map<std::string, int> pubCounts;
+    FlatMap<std::string, int> pubCounts;
+    FlatSet<std::pair<std::string, std::string>> staticPublishes; // (name, node type)
     for (size_t i = 0; i < bp.passes.size(); ++i)
     {
         if (!bp.passes[i].enabled)
@@ -935,25 +1154,29 @@ void ValidateBlueprint(RenderPipelineBlueprint& bp, const RenderPipelineNodeRegi
         const auto& pj = passJson[i];
         for (const auto& [key, defaultName] : fields.PublishKeys)
         {
-            std::string val;
-            if (JsonTryGetString(pj, key.c_str(), val) && !val.empty())
-                pubCounts[val]++;
+            std::string published;
+            if (JsonTryGetString(pj, key.c_str(), published) && !published.empty())
+                ++pubCounts.GetOrInsert(published);
         }
-        for (const auto& s : fields.StaticPublishNames)
-            pubCounts[s]++;
+        for (const auto& name : fields.StaticPublishNames)
+            staticPublishes.Insert({name, bp.passes[i].type});
     }
+    for (const auto& nameAndType : staticPublishes)
+        ++pubCounts.GetOrInsert(nameAndType.first);
     for (const auto& kv : pubCounts)
-        if (kv.second > 1 && !sanctionedTargets.count(kv.first))
+        if (kv.second > 1 && !sanctionedTargets.Contains(kv.first))
             addIssue(PipelineIssueSeverity::Warning,
                      "output name '" + kv.first + "' is published by " +
                          std::to_string(kv.second) + " enabled passes with no declared target.");
+
+    WarnUnreadOcclusionHzbBuilds(bp, passJson);
 }
 
-// One raster target of the internal-resolution split: a caller target's format at the internal extent
-// and the view's sample count. Pool-persistent, so the HZB, AO and fog consumers bind a physical at
+// One raster target of the internal-resolution split, named `name`: a caller target's format at the internal
+// extent and the view's sample count. Pool-persistent, so the HZB, AO and fog consumers bind a physical at
 // declaration.
 Rendering::RenderGraph::RGTexture ImportRenderScaleSplitTarget(Rendering::RenderGraph::RGFrame& frame,
-                                                               Rendering::ViewId viewId, const char* suffix,
+                                                               const std::string& name,
                                                                const Rendering::RenderGraph::RGResourceDesc& caller,
                                                                uint32_t usage, uint32_t samples, uint32_t width,
                                                                uint32_t height)
@@ -967,8 +1190,6 @@ Rendering::RenderGraph::RGTexture ImportRenderScaleSplitTarget(Rendering::Render
     textureDesc.sampleCount = samples;
     textureDesc.format = caller.Format;
     textureDesc.usage = usage;
-    const std::string name =
-        "Pipeline.RenderScaleSplit.View" + std::to_string(static_cast<uint32_t>(viewId)) + "." + suffix;
     textureDesc.debugName = name.c_str();
     return frame.ImportPersistentTexture(name.c_str(), textureDesc);
 }
@@ -1002,7 +1223,7 @@ RenderPipelineBlueprint RenderPipelineCompiler::Compile(const GameEngine::Render
     bp.pipelineName = asset.GetDocument().pipelineName;
     bp.sourcePath = asset.GetPath().string();
     const char* sourceKey = ShaderSourceKey(sourceKind);
-    bp.contentHash = HashString(asset.GetDocument().jsonText + sourceKey);
+    bp.contentHash = Hashing::Fnv1a64(asset.GetDocument().jsonText + sourceKey);
 
     // Carry forward any asset-loader errors as pipeline issues.
     for (const auto& e : asset.GetErrors())
@@ -1171,7 +1392,7 @@ RenderPipelineBlueprint RenderPipelineCompiler::Compile(const GameEngine::Render
         return bp;
     }
 
-    std::unordered_set<std::string> ids;
+    FlatSet<std::string> ids;
     const auto& passes = root["passes"];
     // Passes left out for the project's scripts, with their JSON, for the readers that wait on them.
     std::vector<std::pair<std::string, nlohmann::json>> waitingPasses;
@@ -1219,7 +1440,7 @@ RenderPipelineBlueprint RenderPipelineCompiler::Compile(const GameEngine::Render
             continue;
         }
 
-        if (!ids.insert(id).second)
+        if (!ids.Insert(id))
         {
             PipelineIssue iss{};
             iss.severity = PipelineIssueSeverity::Error;
@@ -1320,7 +1541,7 @@ RenderPipelineBlueprint RenderPipelineCompiler::Compile(const GameEngine::Render
             pendingIds += issue.nodeId + '\n';
     }
     if (!pendingIds.empty())
-        bp.contentHash ^= HashString("pending script passes\n" + pendingIds);
+        bp.contentHash ^= Hashing::Fnv1a64("pending script passes\n" + pendingIds);
 
     return bp;
 }
@@ -1348,6 +1569,26 @@ std::vector<std::string> RenderPipelineCompiler::ShaderPackagesOf(const GameEngi
     return packages;
 }
 
+// The evaluated description of a blueprint buffer in one scope (PipelineFrameResources::Key), kept
+// across frames. A size of 0 means that the buffer does not materialize. An expression size is
+// evaluated again when the render extent changes.
+struct RenderPipelineInstance::KeptBufferDescription
+{
+    Rendering::BufferDesc Desc{};
+    bool ZeroOnCreate = false;
+    bool PerFrameCopies = false;
+    bool SizeFollowsRenderSize = false;
+    uint32_t RenderWidth = 0;
+    uint32_t RenderHeight = 0;
+    std::string PoolName;
+
+    // True when the description is valid at this render extent.
+    bool IsCurrentFor(uint32_t renderWidth, uint32_t renderHeight) const
+    {
+        return !SizeFollowsRenderSize || (RenderWidth == renderWidth && RenderHeight == renderHeight);
+    }
+};
+
 struct RenderPipelineInstance::ResourceDescription
 {
     enum class Kind
@@ -1362,7 +1603,15 @@ struct RenderPipelineInstance::ResourceDescription
     // (pre_exposure_snapshot.comp); a reader of absolute values divides by P.
     bool PreExposed = false;
     bool AbsoluteExtent = false;
-    bool OutputExtent = false;
+    // What a relative extent scales: the render extent, the display extent, or the extent of the
+    // view's colour (View.Resolve) when the resource is first imported in the frame.
+    enum class ExtentBasis
+    {
+        Render,
+        Output,
+        Resolve
+    };
+    ExtentBasis Basis = ExtentBasis::Render;
     float ScaleX = 1.0f;
     float ScaleY = 1.0f;
     Rendering::TextureDesc Texture{};
@@ -1477,17 +1726,17 @@ struct RenderPipelineInstance::ResourceDescription
                 if (ex["scale"][1].is_number())
                     sy = ex["scale"][1].get<float>();
             }
-            // Relative-extent basis: "render" (default — the internal raster
-            // extent) or "output" (the display extent). Resources after the
-            // crossing point declare "output" so a reduced internal resolution
-            // never re-softens the upscaled image. Where that boundary sits IS the
-            // set of resources declaring each basis: the crossing node belongs
-            // between the last "render" and the first "output" resource.
-            // Identical extents when the split is inactive — inert at scale 1.0.
+            // Relative-extent basis: "render" (default, the internal raster extent), "output"
+            // (the display extent) or "resolve" (the view's colour where the resource is first
+            // used: internal before the crossing, display after it). All equal at scale 1.0.
             std::string basis;
-            if (JsonTryGetString(ex, "basis", basis) && ToLowerAscii(basis) == "output")
+            if (JsonTryGetString(ex, "basis", basis))
             {
-                OutputExtent = true;
+                basis = ToLowerAscii(basis);
+                if (basis == "output")
+                    Basis = ExtentBasis::Output;
+                else if (basis == "resolve")
+                    Basis = ExtentBasis::Resolve;
             }
         }
         AbsoluteExtent = useAbs;
@@ -1506,7 +1755,8 @@ struct RenderPipelineInstance::ResourceDescription
 
 RenderPipelineInstance::RenderPipelineInstance(Engine::Renderer::RenderServices& rs,
                                                const RenderPipelineNodeRegistry& registry)
-    : m_Rs(rs), m_Registry(registry)
+    : m_Rs(rs), m_Registry(registry),
+      m_ViewReleased(rs.Views().RegisterViewReleased([this](Rendering::ViewId viewId) { ReleaseView(viewId); }))
 {
 }
 
@@ -1516,6 +1766,9 @@ void RenderPipelineInstance::SetBlueprint(RenderPipelineBlueprint blueprint)
 {
     m_Blueprint = std::move(blueprint);
     m_BlueprintDirty = true;
+    m_BufferDescriptions.clear();
+    m_TexturePoolNames.Clear();
+    m_ViewNames.Clear();
     m_ResourceDescriptions.clear();
     m_ResourceDescriptions.reserve(m_Blueprint.resources.size());
     for (const auto& resource : m_Blueprint.resources)
@@ -1536,11 +1789,11 @@ void RenderPipelineInstance::EnsureNodeInstances()
     // EnsureBuilt branch minus everything old-graph-coupled: no Disable(rg)
     // (this instance owns no old-graph passes), no resource-cache clears
     // (the blackboard is rebuilt every frame anyway).
-    m_Outputs.clear();
+    m_Outputs.Clear();
     for (const auto& o : m_Blueprint.outputs)
-        m_Outputs[o.name] = o.resourceRef;
+        m_Outputs.InsertOrAssign(o.name, o.resourceRef);
 
-    m_Nodes.clear();
+    m_Nodes.Clear();
     for (const auto& nb : m_Blueprint.passes)
     {
         const auto* typeInfo = m_Registry.Find(nb.type);
@@ -1561,13 +1814,14 @@ void RenderPipelineInstance::EnsureNodeInstances()
                                nb.id, nb.type, err);
             continue;
         }
-        m_Nodes.emplace(nb.id, std::move(node));
+        if (!m_Nodes.Contains(nb.id))
+            m_Nodes.InsertOrAssign(nb.id, std::move(node));
     }
     for (const auto& nb : m_Blueprint.passes)
     {
         if (!nb.enabled)
             continue;
-        if (m_Nodes.find(nb.id) == m_Nodes.end())
+        if (!m_Nodes.Contains(nb.id))
         {
             Logger::Log::Warning(
                 "RenderPipeline: enabled pass '{}' (type '{}') has no node instance; it will "
@@ -1581,7 +1835,7 @@ void RenderPipelineInstance::EnsureNodeInstances()
     bool depthPrepassSeen = false;
     for (const auto& nb : m_Blueprint.passes)
     {
-        if (!nb.enabled || m_Nodes.find(nb.id) == m_Nodes.end())
+        if (!nb.enabled || !m_Nodes.Contains(nb.id))
             continue;
         if (nb.type == "WorldRender")
         {
@@ -1596,7 +1850,8 @@ void RenderPipelineInstance::EnsureNodeInstances()
                      { heightFogParamsWritten = heightFogParamsWritten || name == Names::Res::HeightFogParams; });
     }
 
-    m_PassNameCache.clear(); // names rebuilt lazily by DeclarePassName
+    m_PassNames.Clear(); // names rebuilt lazily by DeclarePassName
+    m_RequestedPassSets.Clear(); // the new nodes ask for their pipelines again
     m_BlueprintDirty = false;
 }
 
@@ -1643,19 +1898,12 @@ const std::string& RenderPipelineInstance::DeclarePassName(uint32_t nodeIdx,
                                                            Rendering::ViewId viewId,
                                                            const char* suffix)
 {
-    const uint64_t baseKey = MakePassNameKey(nodeIdx, static_cast<uint32_t>(viewId));
-    auto it = m_PassNameCache.find(baseKey);
-    if (it == m_PassNameCache.end())
-    {
-        it = m_PassNameCache
-                 .emplace(baseKey, "Pipeline." + m_Blueprint.pipelineName + "." +
-                                       m_Blueprint.passes[nodeIdx].id + ".View" +
-                                       std::to_string(static_cast<uint32_t>(viewId)))
-                 .first;
-    }
-    if (!suffix || !suffix[0])
-        return it->second;
-    return ResolveSuffixedPassName(nodeIdx, static_cast<uint32_t>(viewId), it->second, suffix);
+    const std::string_view suffixText = suffix ? suffix : "";
+    const std::string& name = m_PassNames.GetOrBuild(
+        viewId, {nodeIdx, HashStringId(suffixText)}, [this, nodeIdx, viewId, suffixText](std::string& built)
+        { BuildPipelinePassName(built, m_Blueprint.pipelineName, m_Blueprint.passes[nodeIdx].id, viewId, suffixText); });
+    assert(name.ends_with(suffixText) && "two suffixes of one node have one StringId, so they share a pass name");
+    return name;
 }
 
 void RenderPipelineInstance::TickDynamicResolution(Rendering::RenderGraph::RGFrame& frame,
@@ -1680,15 +1928,15 @@ void RenderPipelineInstance::TickDynamicResolution(Rendering::RenderGraph::RGFra
         }
     }
 
-    // Resolve stats arrive FramesInFlight frames late and can legitimately come
-    // back partial (query-pool cap, a slot whose fence has not returned). A
-    // partial frame is not a cheap frame, so anything short of a clean resolve
-    // is reported as "no sample" and the controller holds.
+    // Stats arrive FramesInFlight frames late. A partial resolve (query-pool cap, a slot whose fence
+    // has not returned) or a frame already taken (an empty slot keeps the last stats) is "no sample",
+    // and the controller holds.
     const auto stats = frame.LastResolveStats();
     DynamicResolutionSample sample{};
     if (stats.ResolvedPasses > 0 && stats.InvalidQueryIndices == 0 && stats.ReadFailures == 0 &&
-        stats.NonMonotonic == 0)
+        stats.NonMonotonic == 0 && m_DrsSampledFrame != stats.Frame)
     {
+        m_DrsSampledFrame = stats.Frame;
         // Σ of the frame's distinct GPU measurements — an upper bound on GPU
         // busy time, and on backends that can only time whole command encoders
         // (TimestampSemantics::EncoderSpan) a loose one, because those spans
@@ -1720,11 +1968,19 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
                                      std::span<const Rendering::ViewDesc> views,
                                      float deltaTimeSeconds)
 {
+    const uint64_t rebuildGeneration = frame.Device() ? frame.Device()->GetDeviceRebuildGeneration() : 0;
+    if (rebuildGeneration != m_DeviceRebuildGeneration)
+    {
+        m_DeviceRebuildGeneration = rebuildGeneration;
+        m_BlueprintDirty = true;
+    }
     if (m_BlueprintDirty)
         EnsureNodeInstances();
 
     m_FrameResources.BeginFrame(frame);
     m_DeferredDeclares.clear(); // stale late declares die with their epoch
+    m_DeclaredViews.clear();
+    m_DeclaredPassSets.assign(targets.size(), 0u);
 
     TickDynamicResolution(frame, deltaTimeSeconds);
     m_DrsAnyViewEligible = false; // recomputed by the per-view pre-pass below
@@ -1755,8 +2011,12 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
             DeclarePausedView(frame, *v, vt);
             continue;
         }
+        m_DeclaredViews.push_back(v->id);
 
         const ViewRasterExtent extent = FindViewRasterExtent(frame, *v, vt, splitNodes);
+        // The pass signature starts from the formats and sample counts of the view's targets; the node
+        // loop adds the passes.
+        m_DeclaredPassSets[static_cast<size_t>(&vt - targets.data())] = ViewTargetsSignature(frame, vt);
         const uint32_t samples = extent.Samples;
         uint32_t width = extent.Width;
         uint32_t height = extent.Height;
@@ -1782,13 +2042,15 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
             // The RG desc carries no usage: the caller's depth is DepthStencil|ShaderResource
             // everywhere the pipeline runs, and a multisampled color is resolved by a shader.
             splitInternalDepth = ImportRenderScaleSplitTarget(
-                frame, v->id, "Depth", frame.Graph().ResourceDesc(vt.Depth.Id),
+                frame, KeptViewName(v->id, "Pipeline.RenderScaleSplit.View", ".Depth"),
+                frame.Graph().ResourceDesc(vt.Depth.Id),
                 static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil) |
                     static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource),
                 samples, extent.SplitWidth, extent.SplitHeight);
             if (multisampled && splitInternalDepth.IsValid())
                 splitInternalColor = ImportRenderScaleSplitTarget(
-                    frame, v->id, "ColorMsaa", frame.Graph().ResourceDesc(vt.Color.Id),
+                    frame, KeptViewName(v->id, "Pipeline.RenderScaleSplit.View", ".ColorMsaa"),
+                    frame.Graph().ResourceDesc(vt.Color.Id),
                     static_cast<uint32_t>(Rendering::TextureUsage::RenderTarget) |
                         static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource),
                     samples, extent.SplitWidth, extent.SplitHeight);
@@ -1837,9 +2099,12 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
             m_FrameResources.PreExposedTextures[color.Id] = v->id;
         m_FrameResources.Textures[{v->id, Names::View::Depth}] = rasterDepth;
         m_FrameResources.Textures[{v->id, Names::View::Resolve}] = resolve;
-        if (samples > 1 && m_Rs.GetEffectivePostProcessSettings(v->id, v->worldId).IsBloomActive())
+        if (DeclaresBloomSampleDelta(*v, samples))
             DeclareBloomSampleDelta(frame, v->id, resolve);
-        m_FrameResources.Textures[{v->id, Names::View::DepthResolved}] = rasterDepth;
+        // Readers sample View.DepthResolved as one sample: a multisampled raster depth is left for a
+        // DepthResolve node to publish its single-sample copy, and until one does, its readers skip.
+        if (!rasterDepth.IsValid() || frame.Graph().ResourceDesc(rasterDepth.Id).SampleCount <= 1)
+            m_FrameResources.Textures[{v->id, Names::View::DepthResolved}] = rasterDepth;
         if (splitActive)
         {
             // The caller's display-res targets, for the crossing node's upscale
@@ -1868,7 +2133,7 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
                 static_cast<float>(width) / static_cast<float>(outputWidth);
     }
 
-    PipelineDeclareContext ctx{m_Rs, frame, views, deltaTimeSeconds};
+    PipelineDeclareContext declareContext{m_Rs, frame, views, deltaTimeSeconds};
 
     // Whether this pipeline draws transmissive glass in a dedicated pass. If not, the world pass
     // must NOT peel glass (it would vanish). Cheap scan of the node table (a handful of nodes).
@@ -1891,6 +2156,25 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
             break;
         }
 
+    // The last node of the opaque colour pass (the world pass and its phase-B recover), and the DepthResolve
+    // declared before it that publishes View.DepthResolved. That node retakes the copy after the colour pass
+    // when the colour pass wrote depth of its own, so every later node reads the depth the colour shows.
+    uint32_t lastColourPassNode = UINT32_MAX;
+    Nodes::DepthResolveNode* sceneDepthResolve = nullptr;
+    for (uint32_t nodeIdx = 0; nodeIdx < static_cast<uint32_t>(m_Blueprint.passes.size()); ++nodeIdx)
+    {
+        const auto& nb = m_Blueprint.passes[nodeIdx];
+        const auto* node = m_Nodes.Find(nb.id);
+        if (!nb.enabled || !nb.perView || !node || !*node)
+            continue;
+        const char* type = (*node)->GetTypeName();
+        if (std::strcmp(type, "WorldRender") == 0 || std::strcmp(type, "ScatterB") == 0)
+            lastColourPassNode = nodeIdx;
+        else if (!sceneDepthResolve && lastColourPassNode == UINT32_MAX && std::strcmp(type, "DepthResolve") == 0 &&
+                 static_cast<Nodes::DepthResolveNode*>(node->get())->PublishesSceneDepth())
+            sceneDepthResolve = static_cast<Nodes::DepthResolveNode*>(node->get());
+    }
+
     // Node loop: blueprint array order IS the declaration order IS the
     // ordering (per-cell hazard tracking derives the edges; phase is only the
     // tiebreak a node forwards to AddPass). No tags, no RunAfterTag, no
@@ -1901,18 +2185,18 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
         const auto& nb = m_Blueprint.passes[nodeIdx];
         if (!nb.enabled)
             continue;
-        auto it = m_Nodes.find(nb.id);
-        if (it == m_Nodes.end() || !it->second)
+        const auto* node = m_Nodes.Find(nb.id);
+        if (!node || !*node)
             continue;
 
-        it->second->Declare(*this, ctx);
+        (*node)->Declare(*this, declareContext);
 
         if (!nb.perView)
             continue;
         for (const auto& vt : targets)
         {
             const Rendering::ViewDesc* v = findView(vt.View);
-            if (!v || !v->RenderedByPipeline() || (v->worldPaused && !it->second->DeclaresForPausedView()))
+            if (!v || !v->RenderedByPipeline() || (v->worldPaused && !(*node)->DeclaresForPausedView()))
                 continue;
             ViewDeclare d(frame, *v, m_Rs, nb.id.c_str());
             d.m_Instance = this;
@@ -1937,9 +2221,19 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
                 d.OutputWidth = vi->second.OutputWidth;
                 d.OutputHeight = vi->second.OutputHeight;
             }
-            it->second->DeclareForView(d);
+            const size_t passesBefore = frame.Graph().PassCount();
+            (*node)->DeclareForView(d);
+            if (nodeIdx == lastColourPassNode && sceneDepthResolve)
+                sceneDepthResolve->RetakeAfterColourPass(d);
+            const size_t passesAdded = frame.Graph().PassCount() - passesBefore;
+            if (passesAdded != 0 && !v->worldPaused)
+            {
+                uint64_t& passSet = m_DeclaredPassSets[static_cast<size_t>(&vt - targets.data())];
+                passSet = Hashing::Fnv1a64Value(Hashing::Fnv1a64Value(passSet, nodeIdx), static_cast<uint64_t>(passesAdded));
+            }
         }
     }
+    RequestPipelinesOfNewPassSets(frame, targets, views);
 
     // Drain late declares (terminal overlays): every node has declared and
     // the blackboard holds the chain's final outputs; the spine's MarkOutput
@@ -1947,7 +2241,35 @@ void RenderPipelineInstance::Declare(Rendering::RenderGraph::RGFrame& frame,
     // again (the vector can grow mid-drain; range-for would be UB).
     for (size_t i = 0; i < m_DeferredDeclares.size(); ++i)
         m_DeferredDeclares[i](frame, *this);
+    // A hidden view has declared its whole world chain; only now its outputs name the cleared target.
+    for (const ViewTargetsRG& viewTargets : targets)
+    {
+        const Rendering::ViewDesc* view = findView(viewTargets.View);
+        if (view && view->RenderedByPipeline() && view->worldHidden && !view->worldPaused)
+            DeclareHiddenView(frame, *view);
+    }
     m_DeferredDeclares.clear();
+}
+
+void RenderPipelineInstance::ReleaseView(Rendering::ViewId viewId)
+{
+    std::erase_if(m_BufferDescriptions, [viewId](const auto& entry) { return entry.first.ViewId == viewId; });
+    m_TexturePoolNames.EraseView(viewId);
+    m_ViewNames.EraseView(viewId);
+    m_PassNames.EraseView(viewId);
+    m_BufferCopies.EraseIf([viewId](const std::string&, const BufferCopiesState& state) { return state.ViewId == viewId; });
+}
+
+const std::string& RenderPipelineInstance::KeptViewName(Rendering::ViewId viewId, std::string_view prefix,
+                                                        std::string_view suffix)
+{
+    return m_ViewNames.GetOrBuild(viewId, {HashStringId(prefix), HashStringId(suffix)},
+                                  [viewId, prefix, suffix](std::string& name)
+                                  {
+                                      name = prefix;
+                                      name += std::to_string(static_cast<uint32_t>(viewId));
+                                      name += suffix;
+                                  });
 }
 
 const RenderPipelineInstance::ResourceDescription*
@@ -1955,6 +2277,11 @@ RenderPipelineInstance::FindResourceDescription(std::string_view name) const
 {
     const auto found = m_ResourceDescriptions.find(name);
     return found == m_ResourceDescriptions.end() ? nullptr : found->second.get();
+}
+
+bool RenderPipelineInstance::DeclaresBloomSampleDelta(const Rendering::ViewDesc& view, uint32_t samples) const
+{
+    return samples > 1 && m_Rs.GetEffectivePostProcessSettings(view.id, view.worldId).IsBloomActive();
 }
 
 void RenderPipelineInstance::DeclareBloomSampleDelta(Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
@@ -2001,10 +2328,21 @@ Rendering::RenderGraph::RGTexture RenderPipelineInstance::MaterializeTexture(
         it != m_FrameResources.Textures.end())
         return it->second;
 
-    if (resource->OutputExtent && outputW > 0 && outputH > 0)
+    if (resource->Basis == ResourceDescription::ExtentBasis::Output && outputW > 0 && outputH > 0)
     {
         renderW = outputW;
         renderH = outputH;
+    }
+    else if (resource->Basis == ResourceDescription::ExtentBasis::Resolve)
+    {
+        // Before the view's table holds View.Resolve (the pre-pass probe), the render extent stands.
+        if (const Rendering::RenderGraph::RGTexture resolve = TableTexture(viewId, Names::View::Resolve);
+            resolve.IsValid())
+        {
+            const auto& desc = frame.Graph().ResourceDesc(resolve.Id);
+            renderW = desc.Width;
+            renderH = desc.Height;
+        }
     }
     if (!resource->AbsoluteExtent && (renderW == 0 || renderH == 0))
         return {}; // relative extent needs the current view's dimensions
@@ -2016,7 +2354,10 @@ Rendering::RenderGraph::RGTexture RenderPipelineInstance::MaterializeTexture(
         td.height = std::max<uint32_t>(1u, (uint32_t)std::floor((float)renderH * resource->ScaleY));
     }
 
-    const std::string poolName = PoolResourceName(m_Blueprint.pipelineName, perView, viewId, name);
+    const std::string& poolName =
+        m_TexturePoolNames.GetOrBuild(scopeView, {HashStringId(name), 0},
+                                      [this, perView, viewId, name](std::string& built)
+                                      { built = PoolResourceName(m_Blueprint.pipelineName, perView, viewId, name); });
     td.debugName = poolName.c_str();
 
     const Rendering::RenderGraph::RGTexture t = frame.ImportPersistentTexture(poolName.c_str(), td);
@@ -2029,22 +2370,14 @@ Rendering::RenderGraph::RGTexture RenderPipelineInstance::MaterializeTexture(
     return t;
 }
 
-PipelineBufferBindingRG RenderPipelineInstance::MaterializeBuffer(Rendering::RenderGraph::RGFrame& frame,
-                                                                  Rendering::ViewId viewId,
-                                                                  std::string_view name,
-                                                                  uint32_t renderW,
-                                                                  uint32_t renderH)
+RenderPipelineInstance::KeptBufferDescription
+RenderPipelineInstance::DescribeBuffer(const ResourceDescription& resource, Rendering::ViewId viewId,
+                                       std::string_view name, uint32_t renderWidth, uint32_t renderHeight) const
 {
-    const auto* resource = FindResourceDescription(name);
-    if (!resource || resource->Type != ResourceDescription::Kind::Buffer)
-        return {};
-    const auto& jr = resource->Buffer;
-    const bool perView = resource->PerView;
-    const Rendering::ViewId scopeView = perView ? viewId : 0;
-
-    if (auto it = m_FrameResources.Buffers.find({scopeView, name});
-        it != m_FrameResources.Buffers.end())
-        return it->second;
+    const auto& jr = resource.Buffer;
+    KeptBufferDescription description{};
+    description.RenderWidth = renderWidth;
+    description.RenderHeight = renderHeight;
 
     // Memory class first: Upload buffers dissolve into AllocUpload at their
     // owning node — a resolve miss here means the owner hasn't declared
@@ -2057,7 +2390,7 @@ PipelineBufferBindingRG RenderPipelineInstance::MaterializeBuffer(Rendering::Ren
             if (auto m = BufferMemoryUsageTable().Lookup(memStr))
             {
                 if (*m == Rendering::BufferMemoryUsage::Upload)
-                    return {};
+                    return description;
                 if (*m == Rendering::BufferMemoryUsage::Readback)
                     mem = Rendering::BufferMemoryUsage::Readback;
                 // Auto / DeviceLocal keep the DeviceLocal default (unchanged).
@@ -2084,7 +2417,7 @@ PipelineBufferBindingRG RenderPipelineInstance::MaterializeBuffer(Rendering::Ren
                 }
             }
             if (cbOnly)
-                return {};
+                return description;
         }
     }
 
@@ -2109,16 +2442,17 @@ PipelineBufferBindingRG RenderPipelineInstance::MaterializeBuffer(Rendering::Ren
             std::string expr;
             if (JsonTryGetString(sz, "expression", expr) && !expr.empty())
             {
-                if (renderW == 0 || renderH == 0)
-                    return {};
-                // Blueprint constants first, then this view's extent, then the
-                // resource-local variables (which may reference either and, on a
-                // name clash, shadow the constant).
+                description.SizeFollowsRenderSize = true;
+                if (renderWidth == 0 || renderHeight == 0)
+                    return description;
+                // Blueprint constants first, then this view's extent, then the resource-local variables,
+                // which can read both and replace a constant of the same name. The map is a
+                // std::unordered_map, the type that Expr::BuildVariables and Expr::EvalExpression take.
                 std::unordered_map<std::string, double> vars;
                 for (const auto& kv : m_Blueprint.constants)
                     vars[kv.first] = kv.second;
-                vars["renderWidth"] = (double)renderW;
-                vars["renderHeight"] = (double)renderH;
+                vars["renderWidth"] = (double)renderWidth;
+                vars["renderHeight"] = (double)renderHeight;
                 std::string err;
                 if (sz.contains("variables"))
                     (void)Expr::BuildVariables(sz["variables"], vars, &err);
@@ -2129,7 +2463,7 @@ PipelineBufferBindingRG RenderPipelineInstance::MaterializeBuffer(Rendering::Ren
         }
     }
     if (sizeBytes == 0)
-        return {};
+        return description;
 
     uint32_t usage = static_cast<uint32_t>(Rendering::BufferUsage::Storage);
     if (jr.contains("usage") && jr["usage"].is_array())
@@ -2156,41 +2490,70 @@ PipelineBufferBindingRG RenderPipelineInstance::MaterializeBuffer(Rendering::Ren
     if (zeroOnCreate)
         usage |= static_cast<uint32_t>(Rendering::BufferUsage::TransferDst);
 
-    Rendering::BufferDesc bd{};
-    bd.size = sizeBytes;
-    bd.usage = usage;
-    bd.memoryUsage = mem;
+    description.Desc.size = sizeBytes;
+    description.Desc.usage = usage;
+    description.Desc.memoryUsage = mem;
+    description.ZeroOnCreate = zeroOnCreate;
+    description.PerFrameCopies =
+        jr.contains("perFrameCopies") && jr["perFrameCopies"].is_boolean() && jr["perFrameCopies"].get<bool>();
+    description.PoolName = PoolResourceName(m_Blueprint.pipelineName, resource.PerView, viewId, name);
+    return description;
+}
 
-    const std::string poolName = PoolResourceName(m_Blueprint.pipelineName, perView, viewId, name);
+PipelineBufferBindingRG RenderPipelineInstance::MaterializeBuffer(Rendering::RenderGraph::RGFrame& frame,
+                                                                  Rendering::ViewId viewId,
+                                                                  std::string_view name,
+                                                                  uint32_t renderWidth,
+                                                                  uint32_t renderHeight)
+{
+    const auto* resource = FindResourceDescription(name);
+    if (!resource || resource->Type != ResourceDescription::Kind::Buffer)
+        return {};
+    const Rendering::ViewId scopeView = resource->PerView ? viewId : 0;
+    const PipelineFrameResources::Key key{scopeView, name};
+
+    if (auto it = m_FrameResources.Buffers.find(key); it != m_FrameResources.Buffers.end())
+        return it->second;
+
+    auto kept = m_BufferDescriptions.find(key);
+    if (kept == m_BufferDescriptions.end() || !kept->second.IsCurrentFor(renderWidth, renderHeight))
+        kept = m_BufferDescriptions.insert_or_assign(key, DescribeBuffer(*resource, viewId, name, renderWidth, renderHeight)).first;
+    const KeptBufferDescription& description = kept->second;
+    if (description.Desc.size == 0)
+        return {};
+
+    Rendering::BufferDesc bufferDesc = description.Desc;
+    const std::string& poolName = description.PoolName;
 
     // perFrameCopies: a small history buffer one queue writes and another reads, kept as one copy
     // per frame in flight, so a frame's write never waits for an earlier frame's reads.
-    if (jr.contains("perFrameCopies") && jr["perFrameCopies"].is_boolean() && jr["perFrameCopies"].get<bool>())
+    if (description.PerFrameCopies)
     {
-        const PipelineBufferBindingRG binding = MaterializeBufferCopies(frame, name, poolName, bd);
+        const PipelineBufferBindingRG binding = MaterializeBufferCopies(frame, scopeView, name, poolName, bufferDesc);
         if (binding.IsValid())
-            m_FrameResources.Buffers[{scopeView, name}] = binding;
+            m_FrameResources.Buffers[key] = binding;
         return binding;
     }
 
-    bd.debugName = poolName.c_str();
+    bufferDesc.debugName = poolName.c_str();
     bool needsZeroInit = false;
     const Rendering::RenderGraph::RGBuffer b =
-        frame.ImportPersistentBuffer(poolName.c_str(), bd, &needsZeroInit);
+        frame.ImportPersistentBuffer(poolName.c_str(), bufferDesc, &needsZeroInit);
     if (!b.IsValid())
         return {};
-    if (zeroOnCreate && needsZeroInit)
+    if (description.ZeroOnCreate && needsZeroInit)
         frame.AddBufferZeroInit(b, std::string("ZeroInit.").append(name).c_str());
     PipelineBufferBindingRG binding{};
     binding.Buffer = frame.PhysicalBuffer(b);
     binding.Offset = 0;
-    binding.Size = sizeBytes;
+    binding.Size = bufferDesc.size;
     binding.Graph = b;
-    m_FrameResources.Buffers[{scopeView, name}] = binding;
+    m_FrameResources.Buffers[key] = binding;
     return binding;
 }
 
 PipelineBufferBindingRG RenderPipelineInstance::MaterializeBufferCopies(Rendering::RenderGraph::RGFrame& frame,
+                                                                        Rendering::ViewId scopeView,
                                                                         std::string_view name,
                                                                         const std::string& poolName,
                                                                         Rendering::BufferDesc desc)
@@ -2201,6 +2564,7 @@ PipelineBufferBindingRG RenderPipelineInstance::MaterializeBufferCopies(Renderin
     BufferCopiesState& state = m_BufferCopies.GetOrInsert(poolName);
     if (state.CarryPassName.empty())
     {
+        state.ViewId = scopeView;
         state.CopyCount = frame.Device()->GetFrameRingDepth();
         for (uint32_t copy = 0; copy < state.CopyCount; ++copy)
             state.CopyNames[copy] = poolName + ".Copy" + std::to_string(copy);
@@ -2281,9 +2645,88 @@ void RenderPipelineInstance::DeclareBufferCarry(Rendering::RenderGraph::RGFrame&
 Rendering::RenderGraph::RGTexture RenderPipelineInstance::GetOutputRG(Rendering::ViewId viewId,
                                                               const std::string& outputName) const
 {
-    auto it = m_Outputs.find(outputName);
-    const std::string_view ref = (it != m_Outputs.end()) ? std::string_view(it->second) : Names::View::Resolve;
+    const std::string* output = m_Outputs.Find(outputName);
+    const std::string_view ref = output ? std::string_view(*output) : Names::View::Resolve;
     return TableTexture(viewId, ref);
+}
+
+const char* RenderPipelineInstance::ViewClearPassState(ViewClearPass pass)
+{
+    switch (pass)
+    {
+    case ViewClearPass::Hidden:
+        return "WorldHidden";
+    case ViewClearPass::Paused:
+        return "WorldPaused";
+    }
+    return "?";
+}
+
+uint64_t RenderPipelineInstance::ViewClearPassKey(ViewClearPass pass)
+{
+    constexpr uint64_t kAboveEveryNodeIndex = uint64_t{1} << 32;
+    return kAboveEveryNodeIndex | static_cast<uint32_t>(pass);
+}
+
+const std::string& RenderPipelineInstance::ViewClearPassName(ViewClearPass pass, Rendering::ViewId viewId)
+{
+    return m_PassNames.GetOrBuild(viewId, {ViewClearPassKey(pass), kNoSuffixId},
+                                  [this, viewId, pass](std::string& name)
+                                  {
+                                      BuildPipelinePassName(name, m_Blueprint.pipelineName, ViewClearPassState(pass),
+                                                            viewId, {});
+                                  });
+}
+
+void RenderPipelineInstance::AddViewClearPass(Rendering::RenderGraph::RGFrame& frame, const std::string& name,
+                                              Rendering::RenderGraph::RGTexture target, const ColorLinear& clear)
+{
+    frame.AddPass(name.c_str(), Rendering::PassPhase::kDefault,
+        [&](Rendering::RenderGraph::RGPassBuilder& p)
+        {
+            Rendering::RenderGraph::RGAttachmentOps ops{};
+            ops.Load = Rendering::RenderGraph::RGLoadOp::Clear;
+            ops.Store = Rendering::RenderGraph::RGStoreOp::Store;
+            ops.Clear.Color = clear;
+            p.AttachColor(0, target, ops);
+        }, [](Rendering::RenderGraph::RGContext&) {});
+}
+
+void RenderPipelineInstance::DeclareHiddenView(Rendering::RenderGraph::RGFrame& frame, const Rendering::ViewDesc& view)
+{
+    const Rendering::RenderGraph::RGTexture shown = GetOutputRG(view.id, "FinalColor");
+    // With no valid FinalColor the host presents no pipeline output either. The engine's hosts give a
+    // view their own targets, never the backbuffer.
+    if (!shown.IsValid() || frame.IsBackbuffer(shown))
+        return;
+    // The world chain is kept as on a shown frame (FrameOrchestrator marks FinalColor the same way), so
+    // its work and its pipeline requests run, and Reveal changes nothing for that texture.
+    frame.MarkOutput(shown, Rendering::RenderGraph::RGImageLayout::ShaderReadOnly);
+    frame.RequireTransferUsage(shown, Rendering::TextureUsage::TransferSrc);
+
+    const std::string& name = ViewClearPassName(ViewClearPass::Hidden, view.id);
+    // The presented target has the format and size of the FinalColor that the host composites on.
+    const Rendering::RenderGraph::RGResourceDesc& shownDesc = frame.Graph().ResourceDesc(shown.Id);
+    Rendering::TextureDesc td{};
+    td.width = shownDesc.Width;
+    td.height = shownDesc.Height;
+    td.depth = 1;
+    td.mipLevels = 1;
+    td.arrayLayers = 1;
+    td.sampleCount = 1;
+    td.format = shownDesc.Format;
+    td.usage = static_cast<uint32_t>(Rendering::TextureUsage::RenderTarget) |
+               static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource) |
+               static_cast<uint32_t>(Rendering::TextureUsage::TransferSrc);
+    td.debugName = name.c_str();
+    const Rendering::RenderGraph::RGTexture hidden = frame.ImportPersistentTexture(name.c_str(), td);
+    if (!hidden.IsValid())
+        return;
+    AddViewClearPass(frame, name, hidden, view.targets.clearColorValue);
+    for (const auto& [output, ref] : m_Outputs)
+        m_FrameResources.Textures[{view.id, ref}] = hidden;
+    if (!m_Outputs.Find("FinalColor"))
+        m_FrameResources.Textures[{view.id, Names::View::Resolve}] = hidden;
 }
 
 void RenderPipelineInstance::DeclarePausedView(Rendering::RenderGraph::RGFrame& frame,
@@ -2292,44 +2735,58 @@ void RenderPipelineInstance::DeclarePausedView(Rendering::RenderGraph::RGFrame& 
     const Rendering::RenderGraph::RGTexture target = vt.Resolve.IsValid() ? vt.Resolve : vt.Color;
     if (!target.IsValid())
         return;
-    constexpr uint32_t kPausedViewNameSlot = 0xFFFFu; // no blueprint pass has this index
-    auto [name, inserted] = m_PassNameCache.try_emplace(MakePassNameKey(kPausedViewNameSlot, view.id));
-    if (inserted)
-        name->second = "Pipeline." + m_Blueprint.pipelineName + ".WorldPaused.View" + std::to_string(view.id);
-    const ColorLinear clear = view.targets.clearColorValue;
-    frame.AddPass(name->second.c_str(), Rendering::PassPhase::kDefault,
-        [&](Rendering::RenderGraph::RGPassBuilder& p)
-        {
-            Rendering::RenderGraph::RGAttachmentOps ops{};
-            ops.Load = Rendering::RenderGraph::RGLoadOp::Clear;
-            ops.Store = Rendering::RenderGraph::RGStoreOp::Store;
-            ops.Clear.Color[0] = clear.r;
-            ops.Clear.Color[1] = clear.g;
-            ops.Clear.Color[2] = clear.b;
-            ops.Clear.Color[3] = clear.a;
-            p.AttachColor(0, target, ops);
-        }, [](Rendering::RenderGraph::RGContext&) {});
+    AddViewClearPass(frame, ViewClearPassName(ViewClearPass::Paused, view.id), target, view.targets.clearColorValue);
     m_FrameResources.Textures[{view.id, Names::View::Color}] = target;
     m_FrameResources.Textures[{view.id, Names::View::Resolve}] = target;
     for (const auto& [output, ref] : m_Outputs)
         m_FrameResources.Textures[{view.id, ref}] = target;
     RecordPausedViewWarmKeys(frame, view, vt);
-    RequestPausedViewPipelines(frame, view, vt);
+    if (BuildsRequestedPipelinesOffThread(m_Rs))
+        RequestPipelinesAhead(frame, view, vt);
 }
 
-void RenderPipelineInstance::RequestPausedViewPipelines(const Rendering::RenderGraph::RGFrame& frame,
-                                                        const Rendering::ViewDesc& view, const ViewTargetsRG& vt)
+void RenderPipelineInstance::RequestPipelinesAhead(const Rendering::RenderGraph::RGFrame& frame,
+                                                   const Rendering::ViewDesc& view, const ViewTargetsRG& vt)
 {
     // The live frame renders at the split extent when the split's target imports succeed.
     const ViewRasterExtent extent = FindViewRasterExtent(frame, view, vt, FindRenderScaleSplitNodes());
-    const PausedViewPrewarm prewarm(m_Rs, view, extent.SplitWidth, extent.SplitHeight, frame, vt, *this);
+    const ViewPipelinesAhead ahead(m_Rs, view, extent.SplitWidth, extent.SplitHeight, frame, vt, *this);
     for (const auto& nb : m_Blueprint.passes)
     {
         if (!nb.enabled || !nb.perView)
             continue;
-        const auto it = m_Nodes.find(nb.id);
-        if (it != m_Nodes.end() && it->second)
-            it->second->RequestPausedViewPipelines(prewarm);
+        const auto* node = m_Nodes.Find(nb.id);
+        if (node && *node)
+            (*node)->RequestPipelinesAhead(ahead);
+    }
+}
+
+void RenderPipelineInstance::RequestPipelinesOfNewPassSets(const Rendering::RenderGraph::RGFrame& frame,
+                                                           std::span<const ViewTargetsRG> targets,
+                                                           std::span<const Rendering::ViewDesc> views)
+{
+    // A few sets per view cover passes that alternate between frames; one more starts the list again.
+    constexpr size_t kRequestedPassSetLimit = 8;
+    // A Declare may name only some views, so only a view that left the registry is dropped. Each
+    // Declare drops every such view, also when another view came in the same frame.
+    m_RequestedPassSets.EraseIf(
+        [views](Rendering::ViewId id, const std::vector<uint64_t>&)
+        { return std::ranges::find(views, id, &Rendering::ViewDesc::id) == views.end(); });
+    if (!BuildsRequestedPipelinesOffThread(m_Rs))
+        return;
+    for (size_t index = 0; index < targets.size(); ++index)
+    {
+        const ViewTargetsRG& vt = targets[index];
+        const auto view = std::ranges::find(views, vt.View, &Rendering::ViewDesc::id);
+        if (view == views.end() || view->worldPaused || !view->RenderedByPipeline())
+            continue;
+        std::vector<uint64_t>& requested = m_RequestedPassSets.GetOrInsert(vt.View);
+        if (std::ranges::find(requested, m_DeclaredPassSets[index]) != requested.end())
+            continue;
+        if (requested.size() == kRequestedPassSetLimit)
+            requested.clear();
+        requested.push_back(m_DeclaredPassSets[index]);
+        RequestPipelinesAhead(frame, *view, vt);
     }
 }
 
@@ -2341,10 +2798,10 @@ RenderPipelineInstance::RenderScaleSplitNodes RenderPipelineInstance::FindRender
     {
         if (!pass.enabled)
             continue;
-        const auto nodeIt = m_Nodes.find(pass.id);
-        if (nodeIt == m_Nodes.end() || !nodeIt->second)
+        const auto* node = m_Nodes.Find(pass.id);
+        if (!node || !*node)
             continue;
-        const char* typeName = nodeIt->second->GetTypeName();
+        const char* typeName = (*node)->GetTypeName();
         nodes.HasRenderScaleUpscale = nodes.HasRenderScaleUpscale || std::strcmp(typeName, "RenderScaleUpscale") == 0;
         nodes.HasDepthResolve = nodes.HasDepthResolve || std::strcmp(typeName, "DepthResolve") == 0;
     }
@@ -2434,7 +2891,7 @@ RenderPipelineInstance::DescribedColorInput(const ResourceDescription* descripti
             std::max(description->Texture.sampleCount, 1u)};
 }
 
-std::optional<Rendering::PipelineFormatKey> PausedViewPrewarm::SingleColorTargetKey(std::string_view ref) const
+std::optional<Rendering::PipelineFormatKey> ViewPipelinesAhead::SingleColorTargetKey(std::string_view ref) const
 {
     const Rendering::RenderGraph::RGAttachmentKeyInput input = m_Instance.LiveColorTargetInput(m_Frame, m_Targets, ref);
     if (input.Format == Rendering::TextureFormat{})
@@ -2444,12 +2901,47 @@ std::optional<Rendering::PipelineFormatKey> PausedViewPrewarm::SingleColorTarget
                                                                       : Rendering::TextureFormat{});
 }
 
-std::optional<Rendering::PipelineFormatKey> PausedViewPrewarm::WorldColorTargetsKey() const
+std::optional<Rendering::PipelineFormatKey> ViewPipelinesAhead::WorldColorTargetsKey() const
 {
     return m_Instance.WorldColorTargetsFormatKey(m_Frame, m_Targets);
 }
 
-bool PausedViewPrewarm::ReservesOcclusionSliceOnceUnpaused() const
+uint32_t ViewPipelinesAhead::DepthSampleCount() const
+{
+    // The view's own depth target, which a paused view also has. The live View.Depth is that target or
+    // the split depth at the colour's sample count.
+    return m_Targets.Depth.IsValid() ? std::max(m_Frame.Graph().ResourceDesc(m_Targets.Depth.Id).SampleCount, 1u)
+                                     : 1u;
+}
+
+bool ViewPipelinesAhead::PublishesBuffer(std::string_view name) const
+{
+    return m_Instance.TableBuffer(View.id, name).IsValid();
+}
+
+bool ViewPipelinesAhead::PublishesTexture(std::string_view name) const
+{
+    return m_Instance.TableTexture(View.id, name).IsValid();
+}
+
+void ViewPipelinesAhead::RequestMsaaColorResolvePipeline() const
+{
+    IDevice* device = Services.GetDevice();
+    if (!device || !m_Targets.Color.IsValid())
+        return;
+    // The resolve's gate in the world pass and the fullscreen node, on View.Resolve as the live frame
+    // declares it.
+    const Rendering::RenderGraph::RGResourceDesc& color = m_Frame.Graph().ResourceDesc(m_Targets.Color.Id);
+    const Rendering::RenderGraph::RGAttachmentKeyInput resolve =
+        m_Instance.LiveColorTargetInput(m_Frame, m_Targets, Names::View::Resolve);
+    if (!Rendering::Passes::CanResolveMsaaColor(static_cast<Rendering::TextureFormat>(color.Format), color.SampleCount,
+                                                resolve.Format, resolve.SampleCount))
+        return;
+    Rendering::Passes::RequestMsaaColorResolvePipeline(*device, resolve.Format,
+                                                       m_Instance.DeclaresBloomSampleDelta(View, color.SampleCount));
+}
+
+bool ViewPipelinesAhead::ReservesOcclusionSliceOnceUnpaused() const
 {
     // The terms of RenderServices::ScheduleViewCullingDispatches and of the slice layout in
     // GPUCullingPipeline::EndFrameRG, with the layers the view has once unpaused.
@@ -2496,15 +2988,20 @@ void RenderPipelineInstance::RecordPausedViewWarmKeys(Rendering::RenderGraph::RG
 {
     if (!m_WorldRenderPassKeywords || !vt.Color.IsValid())
         return;
-    // A view that drew keeps its format key and the keywords that its world pass added (reflection,
-    // ray-traced and screen-space shadow). The keywords of the view's state follow its settings.
+    // A view that drew keeps its format key, its reflection slices and the shadow keywords that its world
+    // pass added (ray-traced and screen-space). The other keywords of the view's state follow its settings.
     if (m_Rs.Views().GetViewWorldColorSampleCount(view.id) != 0)
     {
         auto* drawn = m_Rs.Views().FindPerView(view.id);
         if (drawn && drawn->DeclaredWorldPassKeywords)
-            drawn->DeclaredWorldPassKeywords = Nodes::WorldPassViewKeywords(
-                m_Rs, view, *drawn->DeclaredWorldPassKeywords & ~Nodes::kWorldPassViewStateKeywords,
-                m_HeightFogParamsBeforeWorldRender);
+        {
+            const Rendering::MaterialKeyword declared = *drawn->DeclaredWorldPassKeywords;
+            const Rendering::MaterialKeyword pass = declared & ~Rendering::kWorldPassViewStateKeywords;
+            Rendering::WorldPassViewState state =
+                Nodes::ReadWorldPassViewState(m_Rs, view, pass, m_HeightFogParamsBeforeWorldRender);
+            state.Reflections = HasKeyword(declared, Rendering::MaterialKeyword::SSSRNormalRoughness);
+            drawn->DeclaredWorldPassKeywords = Rendering::ComposeWorldPassViewKeywords(pass, state);
+        }
         return;
     }
     const std::optional<Rendering::PipelineFormatKey> formats = WorldColorTargetsFormatKey(frame, vt);
@@ -2515,8 +3012,9 @@ void RenderPipelineInstance::RecordPausedViewWarmKeys(Rendering::RenderGraph::RG
     // prepass depth, so it follows the shadow settings when a DepthPrepass runs ahead of the world pass.
     auto& perView = m_Rs.Views().PerView(view.id);
     perView.WorldColorFormatKey = *formats;
-    Rendering::MaterialKeyword keywords = Nodes::WorldPassViewKeywords(m_Rs, view, *m_WorldRenderPassKeywords,
-                                                                       m_HeightFogParamsBeforeWorldRender);
+    Rendering::MaterialKeyword keywords = Rendering::ComposeWorldPassViewKeywords(
+        *m_WorldRenderPassKeywords, Nodes::ReadWorldPassViewState(m_Rs, view, *m_WorldRenderPassKeywords,
+                                                                   m_HeightFogParamsBeforeWorldRender));
     if (m_DepthPrepassBeforeWorldRender &&
         TakesScreenSpaceShadowMask(m_Rs, view.worldId, m_Rs.GetWorldShadowSettings(view.worldId), false, keywords))
         keywords = keywords | Rendering::MaterialKeyword::ScreenSpaceShadows;
@@ -2535,6 +3033,22 @@ RenderPipelineInstance::FrameResourcesFor(const Rendering::RenderGraph::RGFrame*
                : nullptr;
 }
 
+void RenderPipelineInstance::WarnOnceOfAnUnresolvedDepthRead(Rendering::RenderGraph::RGFrame& frame,
+                                                             const Rendering::ViewDesc& view,
+                                                             Rendering::RenderGraph::RGTexture viewDepth,
+                                                             const char* reader)
+{
+    if (m_WarnedMsaaWithoutDepthResolve || !viewDepth.IsValid())
+        return;
+    const uint32_t samples = frame.Graph().ResourceDesc(viewDepth.Id).SampleCount;
+    if (samples <= 1u)
+        return;
+    m_WarnedMsaaWithoutDepthResolve = true;
+    Logger::Log::Warning("RenderPipeline '{}': view {} draws at {}x MSAA and has no View.DepthResolved when '{}' "
+                         "reads it. Add an enabled DepthResolve node that publishes View.DepthResolved before '{}'.",
+                         m_Blueprint.pipelineName, static_cast<uint32_t>(view.id), samples, reader, reader);
+}
+
 Rendering::RenderGraph::RGTexture ViewDeclare::ResolveTexture(std::string_view ref) const
 {
     if (ref == Names::View::Color)
@@ -2544,7 +3058,11 @@ Rendering::RenderGraph::RGTexture ViewDeclare::ResolveTexture(std::string_view r
     if (ref == Names::View::Resolve)
         return ViewResolve;
     if (ref == Names::View::DepthResolved)
+    {
+        if (!ViewDepthResolved.IsValid() && m_Instance)
+            m_Instance->WarnOnceOfAnUnresolvedDepthRead(Frame, View, ViewDepth, NodeId);
         return ViewDepthResolved;
+    }
     if (!m_Instance)
         return {};
     if (auto t = m_Instance->TableTexture(View.id, ref); t.IsValid())
@@ -2582,10 +3100,16 @@ bool ViewDeclare::IsPreExposed(Rendering::RenderGraph::RGTexture t) const
     return it != m_Instance->m_FrameResources.PreExposedTextures.end() && it->second == View.id;
 }
 
-void ViewDeclare::PublishBuffer(std::string_view name, const PipelineBufferBindingRG& b)
+void ViewDeclare::PublishBufferForView(Rendering::ViewId viewId, std::string_view name,
+                                       const PipelineBufferBindingRG& b)
 {
     if (m_Instance)
-        m_Instance->m_FrameResources.Buffers[{View.id, name}] = b;
+        m_Instance->m_FrameResources.Buffers[{viewId, name}] = b;
+}
+
+void ViewDeclare::PublishBuffer(std::string_view name, const PipelineBufferBindingRG& b)
+{
+    PublishBufferForView(View.id, name, b);
 }
 
 void ViewDeclare::DeferDeclare(
@@ -2593,6 +3117,13 @@ void ViewDeclare::DeferDeclare(
 {
     if (m_Instance)
         m_Instance->DeferDeclare(std::move(fn));
+}
+
+std::span<const Rendering::ViewId> ViewDeclare::DeclaredViews() const
+{
+    if (!m_Instance)
+        return {};
+    return m_Instance->m_DeclaredViews;
 }
 
 const std::string& ViewDeclare::PassName(const char* suffix) const
@@ -2603,27 +3134,10 @@ const std::string& ViewDeclare::PassName(const char* suffix) const
     return m_Instance->DeclarePassName(m_NodeIdx, View.id, suffix);
 }
 
-uint64_t RenderPipelineInstance::MakePassNameKey(uint32_t nodeIdx, uint32_t viewId, uint16_t suffixHash)
+const std::string& ViewDeclare::ViewName(std::string_view prefix, std::string_view suffix) const
 {
-    assert(nodeIdx < (1u << 16) && "Node index exceeds 16-bit key field");
-    return (static_cast<uint64_t>(nodeIdx) << 48)
-         | (static_cast<uint64_t>(suffixHash) << 32)
-         | viewId;
-}
-
-const std::string& RenderPipelineInstance::ResolveSuffixedPassName(
-    uint32_t nodeIdx, uint32_t viewId, const std::string& baseName, const char* suffix)
-{
-    // Hash the suffix to a 16-bit key. Known suffixes are compile-time literals
-    // (e.g. "Upload", "Cascade0"), so collision risk is negligible.
-    const size_t len = std::strlen(suffix);
-    const uint16_t suffixHash = static_cast<uint16_t>(Fnv1a64(suffix, len) & 0xFFFF);
-    const uint64_t key = MakePassNameKey(nodeIdx, viewId, suffixHash);
-
-    auto [it, inserted] = m_PassNameCache.try_emplace(key);
-    if (inserted)
-        it->second = baseName + "." + suffix;
-    return it->second;
+    assert(m_Instance && "ViewName needs a declare that a RenderPipelineInstance made");
+    return m_Instance->KeptViewName(View.id, prefix, suffix);
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline

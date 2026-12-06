@@ -5,6 +5,7 @@
 
 #include "ECS/Entity.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -21,6 +22,13 @@ class World;
 namespace Editor
 {
 class EditorChangeNotifications;
+
+/// What a step of new entities did, as its title says it: "Created: Lamp" or "Duplicated: Lamp".
+enum class NewEntitiesKind : std::uint8_t
+{
+    Created,
+    Duplicated,
+};
 
 // One undo step for an entity duplication. The duplication itself
 // (DuplicateEntitySubtreeRoots) runs at the call site before this command is
@@ -41,12 +49,14 @@ class DuplicateEntitiesCommand final : public IEditorCommand
 {
   public:
     DuplicateEntitiesCommand(std::string name,
+                             NewEntitiesKind kind,
                              ECS::World* world,
                              EditorChangeNotifications* notifications,
                              std::vector<ECS::EntityHandle> clonedEntities,
                              std::function<void()> onClonesRestored,
                              std::function<void()> onClonesRemoved)
         : m_Name(std::move(name)),
+          m_Kind(kind),
           m_OnClonesRestored(std::move(onClonesRestored)),
           m_OnClonesRemoved(std::move(onClonesRemoved))
     {
@@ -54,6 +64,13 @@ class DuplicateEntitiesCommand final : public IEditorCommand
     }
 
     const char* GetName() const override { return m_Name.c_str(); }
+    std::string GetTitle() const override
+    {
+        const std::string& objects = m_Inverse->GetObjectNames();
+        if (objects.empty())
+            return m_Name;
+        return (m_Kind == NewEntitiesKind::Created ? "Created: " : "Duplicated: ") + objects;
+    }
     const char* GetTypeName() const override { return "DuplicateEntitiesCommand"; }
 
     // Not used by the CommitAlreadyApplied path; routed to Redo so an
@@ -78,6 +95,7 @@ class DuplicateEntitiesCommand final : public IEditorCommand
 
   private:
     std::string m_Name;
+    NewEntitiesKind m_Kind;
     std::unique_ptr<DeleteEntitiesCommand> m_Inverse;
     std::function<void()> m_OnClonesRestored;
     std::function<void()> m_OnClonesRemoved;

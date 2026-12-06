@@ -37,11 +37,6 @@ namespace GameEngine::Ocean
 class OceanDynWaves
 {
 public:
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        m_State[0].RebaseOrigin(shiftX, shiftZ);
-        m_State[1].RebaseOrigin(shiftX, shiftZ);
-    }
     bool Initialize(::GameEngine::Rendering::IDevice* device);
     bool IsReady() const { return m_Ready; }
 
@@ -64,6 +59,8 @@ public:
     ::GameEngine::Rendering::TextureHandle GetTexture() const;
     ::GameEngine::Rendering::SamplerHandle GetSampler() const { return m_Sampler; }
     const OceanCascadeLayoutGPU& GetLayout() const;
+    // The layout moved into the frame of `anchor` (OceanCascadeArray::LayoutInAnchor).
+    OceanCascadeLayoutGPU LayoutInAnchor(const OceanAnchor& anchor) const;
 
     // RG imports of the ping-pong pair at their resting state (call after
     // BeginFrame flipped the index). Write = this frame's target (the texture
@@ -83,8 +80,8 @@ public:
     // read target keeps the layout it was written with so history can be sampled by
     // world position. RecordDispatch (which runs at graph-execution time) must not
     // mutate the index — only this does.
-    void BeginFrame(float cameraX, float cameraZ);
-    uint32 BeginSubstep(float cameraX, float cameraZ);
+    void BeginFrame(const OceanSnapEye& eye);
+    uint32 BeginSubstep(const OceanSnapEye& eye);
 
     // Per-frame impulse list + the sim scalars + dt. Replaces the prior frame's
     // impulse set (impulses are additive each frame they are present).
@@ -101,11 +98,6 @@ public:
                                bool available);
     uint32 GetPendingSubstepCount() const { return m_PendingSubsteps; }
     void FinishSubsteps();
-    void InvalidateHistory()
-    {
-        m_ResetHistory = true;
-        m_TimeAccumulator = 0.0f;
-    }
 
     // True once the sim has advanced impulse-free for enough SIMULATED time that
     // the damped field is imperceptibly flat. Wall/render frames do not count:
@@ -163,7 +155,6 @@ private:
     float32 m_SubstepDelta = 0.0f;
     uint32 m_PendingSubsteps = 0u;
     uint32 m_PendingImpulseCount = 0u;
-    bool m_ResetHistory = false;
 
     ::GameEngine::Rendering::SamplerHandle m_Sampler; // linear/clamp for sim + surface read
 

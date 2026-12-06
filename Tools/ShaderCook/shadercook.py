@@ -4,6 +4,8 @@
 Pipeline (each stage's constraint is load-bearing, see the web platform plan):
   glslc  --target-env=vulkan1.1   naga rejects SPIR-V 1.4+ (OpCopyLogical),
                                   and a 1.3 pack panics wgpu-native.
+  spirv-val --target-env vulkan1.1  after the cook's SPIR-V passes: naga and
+                                  tint accept some invalid modules.
   naga   --keep-coordinate-space  without it naga bakes a clip-space Y flip
                                   the SPIR-V path does not have.
   tint                            Chrome/Dawn conformance oracle; errors on
@@ -340,6 +342,196 @@ def StripStorageBufferNonReadable(spv: bytes) -> bytes:
     return bytes(out)
 
 
+# naga reads the value operand of an atomic without the local it gives every other operand
+# defined in an earlier block, and refuses the module. glslc -O makes such an operand: a sum a
+# loop carries is a phi of the loop header, and an atomic after the loop reads that phi.
+kOpCopyObject = 83
+kOpCopyObjectWordCount = 4
+# Atomic opcode -> word offsets of its value operands. Each has the atomic's result type.
+kAtomicValueOperands = {
+    229: (6,),    # OpAtomicExchange
+    230: (7, 8),  # OpAtomicCompareExchange: value, comparator
+    231: (7, 8),  # OpAtomicCompareExchangeWeak
+    234: (6,),    # OpAtomicIAdd
+    235: (6,),    # OpAtomicISub
+    236: (6,),    # OpAtomicSMin
+    237: (6,),    # OpAtomicUMin
+    238: (6,),    # OpAtomicSMax
+    239: (6,),    # OpAtomicUMax
+    240: (6,),    # OpAtomicAnd
+    241: (6,),    # OpAtomicOr
+    242: (6,),    # OpAtomicXor
+}
+# OpUndef and the constant and spec-constant opcodes: result id at word 2.
+kConstantOpcodes = frozenset({1, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52})
+
+
+def CopyAtomicOperandsIntoTheirBlock(spv: bytes) -> bytes:
+    """Put an OpCopyObject of each non-constant atomic value operand directly before the atomic.
+
+    naga reads the operand of a copy through its local, so the atomic gets a value of its own
+    block. A copy of a value that the block already holds does not change the WGSL.
+    """
+    words = memoryview(spv).cast("I")
+    instructions = SpirvInstructions(words)
+    if instructions is None:
+        return spv
+
+    constants = {words[start + 2] for start, count, opcode in instructions
+                 if opcode in kConstantOpcodes and count >= 3}
+    bound = words[3]
+    out = bytearray(spv[:5 * 4])
+    for start, count, opcode in instructions:
+        instruction = bytearray(spv[start * 4:(start + count) * 4])
+        for offset in kAtomicValueOperands.get(opcode, ()):
+            if offset >= count or words[start + offset] in constants:
+                continue
+            value = words[start + offset]
+            for word in ((kOpCopyObjectWordCount << 16) | kOpCopyObject, words[start + 1], bound, value):
+                out += word.to_bytes(4, "little")
+            instruction[offset * 4:(offset + 1) * 4] = bound.to_bytes(4, "little")
+            bound += 1
+        out += instruction
+    if bound == words[3]:
+        return spv
+    out[3 * 4:4 * 4] = bound.to_bytes(4, "little")
+    return bytes(out)
+
+
+# naga gives a bit count its operand's type, as WGSL's countOneBits does, and not the result type
+# SPIR-V declares. GLSL's bitCount of a uint is an int, so glslc writes OpBitCount %int of a %uint;
+# once -O drops the int(uint(...)) round trip, an int atomic or sum reads naga's u32 and naga
+# refuses the module ("Atomic operand type ... Uint" for the CBT terrain's Allocate kernel).
+kOpTypeInt = 21
+kOpTypeVector = 23
+kOpBitcast = 124
+kOpBitcastWordCount = 4
+kOpBitCount = 205
+kOpBitCountWordCount = 4
+
+
+def CountBitsInTheOperandsType(spv: bytes) -> bytes:
+    """Count each OpBitCount in its operand's type and bitcast the count to the result type.
+
+    The count is the same number in either type, so the module computes what it declared.
+    """
+    words = memoryview(spv).cast("I")
+    instructions = SpirvInstructions(words)
+    if instructions is None:
+        return spv
+
+    # Integer scalar and vector type id -> (component width in bits, component count).
+    integer_types: dict[int, tuple[int, int]] = {}
+    for start, count, opcode in instructions:
+        if opcode == kOpTypeInt and count >= 3:
+            integer_types[words[start + 1]] = (words[start + 2], 1)
+        elif opcode == kOpTypeVector and count >= 4 and words[start + 2] in integer_types:
+            integer_types[words[start + 1]] = (integer_types[words[start + 2]][0], words[start + 3])
+    # In a function body an instruction's first word names its result type when it is a type;
+    # the ones without a result (stores, branches, merges, line markers) start with a value, a
+    # label or a string. Outside the bodies only the constants are read: a decoration's first
+    # word is a type id too, followed by no result.
+    type_of: dict[int, int] = {}
+    in_function = False
+    for start, count, opcode in instructions:
+        in_function = in_function or opcode == kOpFunction
+        if (count >= 3 and words[start + 1] in integer_types
+                and (in_function or opcode in kConstantOpcodes)):
+            type_of[words[start + 2]] = words[start + 1]
+
+    bound = words[3]
+    out = bytearray(spv[:5 * 4])
+    for start, count, opcode in instructions:
+        if opcode == kOpBitCount and count == kOpBitCountWordCount:
+            result_type, result, operand = words[start + 1], words[start + 2], words[start + 3]
+            operand_type = type_of.get(operand)
+            # OpBitcast needs the same total bit width, so only types of one width and count change.
+            if (operand_type is not None and operand_type != result_type
+                    and integer_types[operand_type] == integer_types.get(result_type)):
+                for word in ((kOpBitCountWordCount << 16) | kOpBitCount, operand_type, bound, operand,
+                             (kOpBitcastWordCount << 16) | kOpBitcast, result_type, result, bound):
+                    out += word.to_bytes(4, "little")
+                bound += 1
+                continue
+        out += spv[start * 4:(start + count) * 4]
+    if bound == words[3]:
+        return spv
+    out[3 * 4:4 * 4] = bound.to_bytes(4, "little")
+    return bytes(out)
+
+
+# The split makes each OpSampledImage where glslc loaded the combined sampler. A texture call loads
+# its sampler before its coordinate argument, so a coordinate with a loop or a branch puts the sample
+# in a later block. An OpSampledImage read in another block is invalid SPIR-V.
+kOpSampledImage = 86
+kOpSampledImageWordCount = 5
+kOpLabel = 248
+# The image instructions whose third word after the opcode is the sampled image they read:
+# the sample, gather and sparse forms, OpImage and OpImageQueryLod.
+kSampledImageReaders = frozenset({87, 88, 89, 90, 91, 92, 93, 94, 96, 97, 100, 105,
+                                  305, 306, 307, 308, 309, 310, 311, 312, 314, 315})
+
+
+def MakeSampledImagesInTheirReadersBlock(spv: bytes) -> bytes:
+    """Make an OpSampledImage again in each other block that reads it, from the same image and sampler.
+
+    The block of the original dominates every block that reads it, so its image and sampler are in
+    scope there. The original goes when nothing else refers to it.
+    """
+    words = memoryview(spv).cast("I")
+    instructions = SpirvInstructions(words)
+    if instructions is None:
+        return spv
+
+    def ReadsInOtherBlocks():
+        """Yield (instruction start, sampled image) of each read in a block other than its maker's."""
+        maker_block: dict[int, int] = {}
+        block = 0
+        for start, count, opcode in instructions:
+            if opcode == kOpLabel:
+                block = words[start + 1]
+            elif opcode == kOpSampledImage and count == kOpSampledImageWordCount:
+                maker_block[words[start + 2]] = block
+            elif (opcode in kSampledImageReaders and count >= 4
+                  and maker_block.get(words[start + 3], block) != block):
+                yield start, block, words[start + 3]
+
+    moved_reads: dict[int, int] = {}
+    for _, _, sampled in ReadsInOtherBlocks():
+        moved_reads[sampled] = moved_reads.get(sampled, 0) + 1
+    if not moved_reads:
+        return spv
+    # A word equal to the id that is not a moved read keeps the original (its own result is one).
+    references = {sampled: 0 for sampled in moved_reads}
+    for word in words[5:]:
+        if word in references:
+            references[word] += 1
+    removed = {sampled for sampled, reads in moved_reads.items() if references[sampled] == reads + 1}
+
+    makers = {words[start + 2]: (words[start + 1], words[start + 3], words[start + 4])
+              for start, count, opcode in instructions
+              if opcode == kOpSampledImage and count == kOpSampledImageWordCount}
+    reads = {start: (block, sampled) for start, block, sampled in ReadsInOtherBlocks()}
+    remade: dict[tuple[int, int], int] = {}  # (block, original) -> the id made in that block
+    bound = words[3]
+    out = bytearray(spv[:5 * 4])
+    for start, count, opcode in instructions:
+        if opcode == kOpSampledImage and count == kOpSampledImageWordCount and words[start + 2] in removed:
+            continue
+        instruction = bytearray(spv[start * 4:(start + count) * 4])
+        if start in reads:
+            if reads[start] not in remade:
+                remade[reads[start]] = bound
+                result_type, image, sampler = makers[reads[start][1]]
+                for word in ((kOpSampledImageWordCount << 16) | kOpSampledImage, result_type, bound, image, sampler):
+                    out += word.to_bytes(4, "little")
+                bound += 1
+            instruction[3 * 4:4 * 4] = remade[reads[start]].to_bytes(4, "little")
+        out += instruction
+    out[3 * 4:4 * 4] = bound.to_bytes(4, "little")
+    return bytes(out)
+
+
 class CookError(RuntimeError):
     pass
 
@@ -401,14 +593,30 @@ def CookFile(source: Path, stage: str, glslc: Path, naga: Path, tint: Path | Non
     if spirv_opt is None:
         raise CookError("spirv-opt not found (Vulkan SDK) - required for the "
                         "combined-image-sampler split")
-    result = Run([spirv_opt, "--split-combined-image-sampler", spv, "-o", split])
+    result = Run([spirv_opt, "--target-env=vulkan1.1", "--split-combined-image-sampler", spv,
+                  "-o", split])
     if result.returncode != 0:
         raise CookError(f"spirv-opt split failed for {source}:\n{result.stderr}")
 
-    patched, remap = RenumberSamplerBindings(
-        StripStorageBufferNonReadable(
-            HoistForwardReferencedPointers(HoistSamplerTypes(split.read_bytes()))))
+    patched, remap = RenumberSamplerBindings(MakeSampledImagesInTheirReadersBlock(
+        CopyAtomicOperandsIntoTheirBlock(CountBitsInTheOperandsType(StripStorageBufferNonReadable(
+            HoistForwardReferencedPointers(HoistSamplerTypes(split.read_bytes())))))))
     split.write_bytes(patched)
+    # spirv-opt validates the compiler's module before the split, in the environment the check below
+    # uses (vulkan1.1), so a module that fails here was made invalid by the split or a pass: a defect
+    # of the cook. naga and tint accept some invalid modules, so this check comes first.
+    spirv_val = FindTool("spirv-val", None)
+    if spirv_val is None:
+        raise CookError("spirv-val not found - put the Vulkan SDK's bin folder on PATH (spirv-opt "
+                        "comes from the same folder); the cook validates the module that its "
+                        "SPIR-V passes write")
+    result = Run([spirv_val, "--target-env", "vulkan1.1", split])
+    if result.returncode != 0:
+        raise CookError(f"spirv-val rejected the module that the cook's sampler split and SPIR-V "
+                        f"passes wrote for {source} - the compiler's module was valid in the same "
+                        f"environment (vulkan1.1), so this is a defect of the cook, not of the "
+                        f"shader, and no option skips this check. Report it with this shader's "
+                        f"source and this text:\n{result.stderr or result.stdout}")
     if remap:
         (out_wgsl.with_suffix(".remap.json")).write_text(
             __import__("json").dumps({"samplerBindingOffset": kSamplerBindingOffset,

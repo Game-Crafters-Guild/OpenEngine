@@ -12,6 +12,8 @@
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Handle.h"
+#include "Types/FlatSet.h"
+#include "Types/Types.h"
 #include "UI/UITextureSpace.h"
 
 #include <array>
@@ -27,7 +29,6 @@
 #include <vector>
 #include <cstdint>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace GameEngine { namespace Animation { class AnimationClip; } }
 namespace GameEngine { namespace Rendering { namespace RenderGraph {
@@ -425,7 +426,7 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
             }
         };
         std::deque<PendingThumbRequest> pending;
-        std::unordered_set<PendingKey, PendingKeyHash> pendingSet;
+        FastHashSet<PendingKey, PendingKeyHash> pendingSet;
 
         std::array<RenderLane, kRenderLaneCount> lanes;
 
@@ -538,7 +539,7 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     // shader prewarm has already been kicked this frame so the three-or-so
     // GetOrRequest calls per click (grid cell + inspector header + Asset
     // View preview) don't each enqueue an identical JobSystem task.
-    static inline std::unordered_set<GUID> s_MaterialPrewarmedThisFrame;
+    static inline FlatSet<GUID> s_MaterialPrewarmedThisFrame;
     // Variant publishes arrive from PipelineVariantCache's VariantPublished
     // event (fired by the serial publish apply); buffered here and drained on
     // the main thread in BeginFrame. A set, not a vector: one material publishes a variant per
@@ -549,7 +550,7 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     // the producer is an occasional compile completion, not a per-frame path,
     // and the critical section is a single insert.
     static inline std::mutex s_PublishedVariantGuidsMutex;
-    static inline std::unordered_set<GUID> s_PublishedVariantGuids;
+    static inline FlatSet<GUID> s_PublishedVariantGuids;
     // Materials whose asset load completed on a worker and whose base shader is
     // still to be prewarmed. The load callback only records the GUID here: the
     // prewarm reads MaterialSystem's build context, which is serial-thread state,
@@ -558,7 +559,7 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     // nothing freed. A set: the same material can complete once per requesting
     // window between drains.
     static inline std::mutex s_PrewarmReadyMaterialsMutex;
-    static inline std::unordered_set<GUID> s_PrewarmReadyMaterials;
+    static inline FlatSet<GUID> s_PrewarmReadyMaterials;
     // Detaches on destruction, so a publish arriving after this handler dies
     // cannot reach a freed static.
     EventSubscription m_VariantPublishedSub;
@@ -601,6 +602,9 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     void TeardownSpawnedModel(RenderLane& lane);
     // Drops the lane's spawn, in-flight render and draw lists; the world stays.
     void ResetLane(RenderLane& lane);
+    // After the primary world's scene is replaced, releases the lane rows above the live row
+    // count, so that they do not keep the GPU scene's scan bound at the old scene's size.
+    void ReleaseLaneRowsAfterSceneReplace();
     void BindPreviewStagingView(uint64_t windowId, Engine::Renderer::StagingView* view);
     // The world pass of one slot render: the preview lane into its staging view,
     // a queue lane into its own targets at the slot size.
@@ -729,7 +733,7 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     // The first time, this queues another settled render of its tiles and
     // returns true (the capture is dropped).
     bool RetryEmptyCapture(const GUID& guid);
-    std::unordered_set<GUID> m_EmptyCaptureRetried;
+    FlatSet<GUID> m_EmptyCaptureRetried;
     // Notes that the slot re-queued for a still-loading asset, and reports the
     // asset once it has waited kLoadWaitWarnAfter.
     void NoteLoadWait(Slot& slot, const class Asset& asset, const char* reason);
@@ -824,10 +828,12 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     std::optional<PendingDiskCache> m_PendingDiskCache;
     std::filesystem::path m_DiskCacheRoot;
     bool m_StaleCacheSweepPending = false;
+    // The primary world's lifecycle reset generation at the last ReleaseLaneRowsAfterSceneReplace.
+    uint64_t m_PrimaryWorldResetSeen = 0;
     // Materials we've already requested a readback for (success or pending).
     // Prevents repeatedly re-firing on stale-cache misses while a readback is
     // being processed (or PNG is being encoded on the worker thread).
-    std::unordered_set<GUID> m_DiskCacheRequested;
+    FastHashSet<GUID> m_DiskCacheRequested;
 
     // Tile PNGs decoded by worker jobs for showsBakedImage, drained on the main
     // thread. Shared with the jobs, which can outlive the handler.
@@ -862,7 +868,7 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     // Folder bakes not started yet (QueueBakes), shared by every window, and
     // the outcome of the batch the log reports once the queue drains.
     std::deque<BakeItem> m_BakeQueue;
-    std::unordered_set<GUID> m_BakeQueued;
+    FastHashSet<GUID> m_BakeQueued;
     struct BakeBatch
     {
         size_t queued = 0;

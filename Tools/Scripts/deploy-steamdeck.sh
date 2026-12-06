@@ -96,6 +96,35 @@ if [[ "$host" == *@* ]]; then
   host="${host#*@}"
 fi
 
+# A host can be a name, an IPv4 address or an IPv6 address, with or without brackets and a zone
+# ('%en0'). ssh takes an IPv6 address only without brackets.
+if [[ "$host" == \[*\] ]]; then
+  host="${host#\[}"
+  host="${host%\]}"
+fi
+
+# ssh reads a user or host that starts with '-' as an option, and rsync's remote shell parses
+# the install folder: refuse these words before anything connects.
+user_pattern='^[A-Za-z0-9._][A-Za-z0-9._-]*$'
+host_pattern='^[A-Za-z0-9._:%][A-Za-z0-9._:%-]*$'
+remote_dir_pattern='^(~/)?[A-Za-z0-9._/+][A-Za-z0-9._/+-]*$'
+if [[ ! "$user" =~ $user_pattern ]]; then
+  echo "ERROR: Steam Deck SSH user must hold only letters, digits, '.', '_' and '-', and must not start with '-': $user" >&2
+  exit 2
+fi
+if [[ ! "$host" =~ $host_pattern ]]; then
+  echo "ERROR: Steam Deck host must be a host name or an IP address, and must not start with '-': $host" >&2
+  exit 2
+fi
+if [[ "$remote_dir" == *[[:space:]]* ]]; then
+  echo "ERROR: Steam Deck install folder must not hold a space: rsync gives the folder to the Deck's shell, which splits it at the space: $remote_dir" >&2
+  exit 2
+fi
+if [[ ! "$remote_dir" =~ $remote_dir_pattern ]]; then
+  echo "ERROR: Steam Deck install folder must hold only letters, digits, '.', '_', '/', '+' and '-' (a leading '~/' is the Deck user's home): $remote_dir" >&2
+  exit 2
+fi
+
 if [[ -z "$source_dir" || ! -d "$source_dir" ]]; then
   echo "ERROR: Deploy source folder not found: $source_dir" >&2
   exit 1
@@ -142,11 +171,15 @@ if [[ -n "$ssh_key" ]]; then
 fi
 
 ssh_target="$user@$host"
-rsync_remote_shell="ssh"
-for arg in "${ssh_args[@]}"; do
-  escaped="${arg//\'/\'\\\'\'}"
-  rsync_remote_shell+=" '$escaped'"
-done
+# rsync splits its -e command by rules of its own, with no backslash escape, and reads a host only
+# up to its first ':', so no IPv6 form reaches it whole. rsync gets a placeholder host instead, and
+# starts ssh through a wrapper that holds the ssh options and the real target as a bash array.
+rsync_host=ge-steam-deck
+ssh_wrapper_dir="$(mktemp -d /tmp/ge-deck-deploy.XXXXXX)"
+trap 'rm -rf "$ssh_wrapper_dir"' EXIT
+printf '#!/usr/bin/env bash\nif [[ "$1" != %s ]]; then echo "ssh-for-rsync: rsync asked for host $1" >&2; exit 2; fi\nshift\nexec ssh %s"$@"\n' \
+  "$rsync_host" "$(printf '%q ' "${ssh_args[@]}" "$ssh_target")" > "$ssh_wrapper_dir/ssh-for-rsync"
+chmod +x "$ssh_wrapper_dir/ssh-for-rsync"
 
 echo "== GameEngine Steam Deck deploy =="
 echo "Source:    $source_dir"
@@ -162,59 +195,154 @@ if ! command -v rsync >/dev/null 2>&1; then
   exit 1
 fi
 
-ssh "${ssh_args[@]}" "$ssh_target" "mkdir -p '$remote_dir'"
-rsync -az --delete --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r --exclude='.DS_Store' \
-  -e "$rsync_remote_shell" \
-  "$source_dir"/ "$ssh_target:$remote_dir"/
+# Quotes one word for the Deck user's shell: the word goes between single quotes, and each
+# single quote in it is written as '\''.
+remote_quote() {
+  local rest="$1" quote="'" quoted=""
+  while [[ "$rest" == *$quote* ]]; do
+    quoted+=${rest%%$quote*}$quote\\$quote$quote
+    rest=${rest#*$quote}
+  done
+  printf "'%s'" "$quoted$rest"
+}
 
-ssh "${ssh_args[@]}" "$ssh_target" "chmod +x '$remote_dir/Player' '$remote_dir/launch.sh' 2>/dev/null || true; if [[ ! -x '$remote_dir/$app_name' ]]; then printf '%s\\n' '#!/usr/bin/env bash' 'exec \"\$(dirname \"\$0\")/launch.sh\" \"\$@\"' > '$remote_dir/$app_name' && chmod +x '$remote_dir/$app_name'; fi"
+# Every remote command starts with these assignments and reads the words only as "$remote_dir"
+# and "$app_name", so no word is parsed as shell text on the Deck.
+remote_dir_word="$(remote_quote "$remote_dir")"
+if [[ "$remote_dir" == "~/"* ]]; then
+  remote_dir_word="~/$(remote_quote "${remote_dir#\~/}")"
+fi
+remote_words="remote_dir=$remote_dir_word
+app_name=$(remote_quote "$app_name")
+"
+
+ssh "${ssh_args[@]}" "$ssh_target" "$remote_words"'mkdir -p "$remote_dir"'
+rsync -az --delete --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r --exclude='.DS_Store' \
+  -e "$ssh_wrapper_dir/ssh-for-rsync" \
+  "$source_dir"/ "$rsync_host:$remote_dir"/
+
+IFS= read -r -d '' make_launcher_cmd <<'REMOTE' || true
+chmod +x "$remote_dir/Player" "$remote_dir/launch.sh" 2>/dev/null || true
+launcher="$remote_dir/$app_name"
+if [[ ! -x "$launcher" ]]; then
+  printf '%s\n' '#!/usr/bin/env bash' 'exec "$(dirname "$0")/launch.sh" "$@"' > "$launcher" && chmod +x "$launcher"
+fi
+REMOTE
+ssh "${ssh_args[@]}" "$ssh_target" "$remote_words$make_launcher_cmd"
 
 # In the desktop entries below, Version= is the Desktop Entry Specification version the file
 # follows, not the game's or the engine's version.
-install_desktop_cmd=$(cat <<EOF
+IFS= read -r -d '' install_desktop_cmd <<'REMOTE' || true
 set -euo pipefail
-remote_dir='$remote_dir'
-app_name='$app_name'
-desktop_src="\$remote_dir/gameengine-player.desktop"
-desktop_dst="\$HOME/.local/share/applications/gameengine-player.desktop"
-mkdir -p "\$HOME/.local/share/applications"
-if [[ -f "\$desktop_src" ]]; then
-  sed "s|__INSTALL_DIR__|\$remote_dir|g; s|__APP_NAME__|\$app_name|g" "\$desktop_src" > "\$desktop_dst"
-elif [[ -f "\$remote_dir/icon.png" ]]; then
-  cat > "\$desktop_dst" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Version=1.0
-Name=\$app_name
-Comment=Open Engine Player
-Exec="\$remote_dir/\$app_name"
-Path=\$remote_dir
-Icon=\$remote_dir/icon.png
-Terminal=false
-Categories=Game;
-StartupWMClass=Player
-DESKTOP
+# The Desktop Entry Specification writes a backslash, a newline, a tab and a carriage return in a
+# string value as \\, \n, \t and \r, and a leading space as \s. A quoted Exec argument also puts a
+# backslash before ", `, $ and \, and writes a literal % as %%.
+desktop_string() {
+  local i c
+  escaped=""
+  for (( i = 0; i < ${#1}; i++ )); do
+    c="${1:i:1}"
+    case "$c" in
+      '\') escaped+='\\' ;;
+      $'\n') escaped+='\n' ;;
+      $'\t') escaped+='\t' ;;
+      $'\r') escaped+='\r' ;;
+      ' ') if (( i == 0 )); then escaped+='\s'; else escaped+=' '; fi ;;
+      *) escaped+="$c" ;;
+    esac
+  done
+}
+desktop_exec_argument() {
+  local i c
+  escaped=""
+  for (( i = 0; i < ${#1}; i++ )); do
+    c="${1:i:1}"
+    case "$c" in
+      '"'|'`'|'$') escaped+='\\'"$c" ;;
+      '\') escaped+='\\\\' ;;
+      $'\n') escaped+='\n' ;;
+      $'\t') escaped+='\t' ;;
+      $'\r') escaped+='\r' ;;
+      '%') escaped+='%%' ;;
+      *) escaped+="$c" ;;
+    esac
+  done
+}
+# Fills the placeholders of one line from left to right in one pass, so that a value which holds
+# a placeholder's text is written as given. On an Exec= line the program path is one argument.
+fill_placeholders() {
+  local rest="$1" out=""
+  while [[ "$rest" == *__* ]]; do
+    out+=${rest%%__*}
+    rest=__${rest#*__}
+    if [[ "$1" == Exec=* && "$rest" == "__INSTALL_DIR__/__APP_NAME__"* ]]; then
+      out+=$exec_value; rest=${rest#"__INSTALL_DIR__/__APP_NAME__"}
+    elif [[ "$rest" == "__INSTALL_DIR__"* ]]; then
+      out+=$dir_value; rest=${rest#"__INSTALL_DIR__"}
+    elif [[ "$rest" == "__APP_NAME__"* ]]; then
+      out+=$name_value; rest=${rest#"__APP_NAME__"}
+    else
+      out+=_; rest=${rest#_}
+    fi
+  done
+  filled="$out$rest"
+}
+desktop_string "$remote_dir"; dir_value="$escaped"
+desktop_string "$app_name"; name_value="$escaped"
+desktop_exec_argument "$remote_dir/$app_name"; exec_value="$escaped"
+desktop_src="$remote_dir/gameengine-player.desktop"
+desktop_dst="$HOME/.local/share/applications/gameengine-player.desktop"
+mkdir -p "$HOME/.local/share/applications"
+if [[ -f "$desktop_src" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    fill_placeholders "$line"
+    printf '%s\n' "$filled"
+  done < "$desktop_src" > "$desktop_dst"
+elif [[ -f "$remote_dir/icon.png" ]]; then
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Version=1.0' "Name=$name_value" \
+    'Comment=Open Engine Player' "Exec=\"$exec_value\"" "Path=$dir_value" "Icon=$dir_value/icon.png" \
+    'Terminal=false' 'Categories=Game;' 'StartupWMClass=Player' > "$desktop_dst"
 else
   echo 'No icon.png in package; skipping .desktop install.'
   exit 0
 fi
-chmod 644 "\$desktop_dst"
+chmod 644 "$desktop_dst"
 if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database "\$HOME/.local/share/applications" || true
+  update-desktop-database "$HOME/.local/share/applications" || true
 fi
-echo "Installed desktop entry: \$desktop_dst"
-EOF
-)
-ssh "${ssh_args[@]}" "$ssh_target" "$install_desktop_cmd"
+echo "Installed desktop entry: $desktop_dst"
+REMOTE
+ssh "${ssh_args[@]}" "$ssh_target" "$remote_words$install_desktop_cmd"
 
 if [[ "$register_shortcut" -eq 1 ]]; then
-  shortcut_cmd="launcher='$remote_dir/$app_name'; if command -v steam-client-create-shortcut >/dev/null 2>&1; then steam-client-create-shortcut --name '$app_name' --directory '$remote_dir' --command \"\$launcher\" --icon '$remote_dir/icon.png' 2>/dev/null || steam-client-create-shortcut --name '$app_name' --directory '$remote_dir' --command \"\$launcher\" || echo 'Steam shortcut registration failed; continuing.'; elif [[ -x \"\$HOME/devkit-utils/steam-client-create-shortcut\" ]]; then \"\$HOME/devkit-utils/steam-client-create-shortcut\" --name '$app_name' --directory '$remote_dir' --command \"\$launcher\" --icon '$remote_dir/icon.png' 2>/dev/null || \"\$HOME/devkit-utils/steam-client-create-shortcut\" --name '$app_name' --directory '$remote_dir' --command \"\$launcher\" || echo 'Steam shortcut registration failed; continuing.'; else echo 'Steam shortcut tool not found. In Steam: remove the launch.sh entry, then Add Non-Steam Game and pick \"$app_name\" (not launch.sh).'; fi"
-  ssh "${ssh_args[@]}" "$ssh_target" "$shortcut_cmd"
+  IFS= read -r -d '' shortcut_cmd <<'REMOTE' || true
+launcher="$remote_dir/$app_name"
+if command -v steam-client-create-shortcut >/dev/null 2>&1; then
+  create_shortcut=steam-client-create-shortcut
+elif [[ -x "$HOME/devkit-utils/steam-client-create-shortcut" ]]; then
+  create_shortcut="$HOME/devkit-utils/steam-client-create-shortcut"
+else
+  echo "Steam shortcut tool not found. In Steam: remove the launch.sh entry, then Add Non-Steam Game and pick \"$app_name\" (not launch.sh)."
+  exit 0
+fi
+"$create_shortcut" --name "$app_name" --directory "$remote_dir" --command "$launcher" --icon "$remote_dir/icon.png" 2>/dev/null ||
+  "$create_shortcut" --name "$app_name" --directory "$remote_dir" --command "$launcher" ||
+  echo 'Steam shortcut registration failed; continuing.'
+REMOTE
+  ssh "${ssh_args[@]}" "$ssh_target" "$remote_words$shortcut_cmd"
 fi
 
 if [[ "$launch_after" -eq 1 ]]; then
-  launch_cmd="if command -v steam-client-launch >/dev/null 2>&1; then steam-client-launch '$app_name' || nohup '$remote_dir/launch.sh' >/tmp/gameengine-player.log 2>&1 & elif [[ -x \"\$HOME/devkit-utils/steam-client-launch\" ]]; then \"\$HOME/devkit-utils/steam-client-launch\" '$app_name' || nohup '$remote_dir/launch.sh' >/tmp/gameengine-player.log 2>&1 & else nohup '$remote_dir/launch.sh' >/tmp/gameengine-player.log 2>&1 & fi"
-  ssh "${ssh_args[@]}" "$ssh_target" "$launch_cmd"
+  IFS= read -r -d '' launch_cmd <<'REMOTE' || true
+if command -v steam-client-launch >/dev/null 2>&1; then
+  steam-client-launch "$app_name" || nohup "$remote_dir/launch.sh" >/tmp/gameengine-player.log 2>&1 &
+elif [[ -x "$HOME/devkit-utils/steam-client-launch" ]]; then
+  "$HOME/devkit-utils/steam-client-launch" "$app_name" || nohup "$remote_dir/launch.sh" >/tmp/gameengine-player.log 2>&1 &
+else
+  nohup "$remote_dir/launch.sh" >/tmp/gameengine-player.log 2>&1 &
+fi
+REMOTE
+  ssh "${ssh_args[@]}" "$ssh_target" "$remote_words$launch_cmd"
 fi
 
 echo "Deploy complete."

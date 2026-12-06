@@ -1,5 +1,7 @@
 #include "ECS/ModuleRegistration.h"
 
+#include <utility>
+
 namespace GameEngine {
 namespace ECS {
 
@@ -30,6 +32,17 @@ void ClearActiveRegistrationModule()
 const ModuleRegistrationStamp& GetActiveRegistrationModule()
 {
     return ActiveStamp();
+}
+
+ActiveRegistrationModuleScope::ActiveRegistrationModuleScope(std::string_view moduleId, std::uint64_t generation)
+    : m_Enclosing(ActiveStamp())
+{
+    SetActiveRegistrationModule(moduleId, generation);
+}
+
+ActiveRegistrationModuleScope::~ActiveRegistrationModuleScope()
+{
+    ActiveStamp() = std::move(m_Enclosing);
 }
 
 } // namespace ECS

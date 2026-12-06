@@ -65,15 +65,15 @@ protected:
         agent.StoppingDistance = 0.3f;
         agent.Radius = radius;
         agent.ReplanInterval = 0.0f; // disable replan by default in tests
-        agent.AgentId = entity.GetHandle().id;
+        agent.AgentId = static_cast<uint32>(entity.GetHandle().Bits());
         entity.Set(agent);
 
         Components::NavigationAgentState state{};
         state.NavMapIndex = mapIndex;
         state.NavMapGeneration = mapGeneration;
-        state.DestinationX = destX;
-        state.DestinationY = 0.0f;
-        state.DestinationZ = destZ;
+        state.Destination.X = destX;
+        state.Destination.Y = 0.0f;
+        state.Destination.Z = destZ;
         state.HasDestination = true;
         state.PathDirty = true;
         state.ReplanTimer = 0.0f;
@@ -110,9 +110,8 @@ protected:
 
     void GetAgentPosition(ECS::Entity& entity, float32& x, float32& z)
     {
-        auto* wt = entity.Get<Components::WorldTransform>();
-        ASSERT_NE(wt, nullptr);
-        const Mathematics::Vector3 position = wt->GetPosition() - Mathematics::WorldPosition{};
+        ASSERT_NE(entity.Get<Components::WorldTransform>(), nullptr);
+        const Mathematics::Vector3 position = Testing::SimulatedPosition(entity) - Mathematics::WorldPosition{};
         x = position.x;
         z = position.z;
     }
@@ -265,9 +264,10 @@ TEST_F(NavigationComprehensiveTest, PathGoesAroundBlockedCells)
 
     for (uint32 i = 0; i < pointCount; ++i)
     {
-        Pathfinding::PathPoint pt = pathBuffer.GetPoint(pathHandle, i);
+        Mathematics::WorldPosition pt = pathBuffer.GetPoint(pathHandle, i);
         uint32 cellX = 0, cellZ = 0;
-        if (gridMap->WorldToCell(pt.X, pt.Z, cellX, cellZ))
+        const Mathematics::Vector3 local = gridMap->GetSettings().ToLocal(pt);
+        if (gridMap->LocalToCell(local, cellX, cellZ))
         {
             EXPECT_FALSE(gridMap->IsCellBlocked(cellX, cellZ))
                 << "Path point " << i << " at cell (" << cellX << ", " << cellZ << ") is blocked";
@@ -372,7 +372,7 @@ TEST_F(NavigationComprehensiveTest, AgentNavigatesUphillWithinSlopeLimit)
     // Set incrementally increasing heights (small slope)
     for (uint32 x = 0; x < 10; ++x)
     {
-        gridMap->SetCellHeight(x, 0, static_cast<float32>(x) * 0.1f);
+        gridMap->SetCellLocalHeight(x, 0, static_cast<float32>(x) * 0.1f);
     }
 
     auto agentEntity = CreateAgent(0.5f, 0.5f, 9.5f, 0.5f,
@@ -393,7 +393,7 @@ TEST_F(NavigationComprehensiveTest, SteepSlopeBlocksPath)
 
     // MaxSlope defaults to 45 degrees. tan(45) = 1.0, so height diff > cellSize blocks.
     // Set middle cell very high to create a steep slope
-    gridMap->SetCellHeight(1, 0, 5.0f);
+    gridMap->SetCellLocalHeight(1, 0, 5.0f);
 
     // Need to re-run the A* which checks height constraints
     auto agentEntity = CreateAgent(0.5f, 0.5f, 2.5f, 0.5f,
@@ -412,8 +412,8 @@ TEST_F(NavigationComprehensiveTest, StepHeightBlocksCliff)
     auto* gridMap = GetGridMap(gridEntity);
     ASSERT_NE(gridMap, nullptr);
 
-    // MaxStepHeight is 0.4f. Place a cliff of 2.0f in the middle
-    gridMap->SetCellHeight(1, 0, 2.0f);
+    // MaxStepHeight is 0.4f. Place a cliff 2.0f above the ground in the middle
+    gridMap->SetCellLocalHeight(1, 0, gridMap->GetCellLocalHeight(0, 0) + 2.0f);
 
     auto agentEntity = CreateAgent(0.5f, 0.5f, 2.5f, 0.5f,
                                    src.NavMapIndex, src.NavMapGeneration);
@@ -503,9 +503,9 @@ TEST_F(NavigationComprehensiveTest, AgentStopsAtDestination)
 
     auto agentState = GetAgentState(agentEntity);
     EXPECT_FALSE(agentState.HasDestination);
-    EXPECT_FLOAT_EQ(agentState.VelocityX, 0.0f);
-    EXPECT_FLOAT_EQ(agentState.VelocityY, 0.0f);
-    EXPECT_FLOAT_EQ(agentState.VelocityZ, 0.0f);
+    EXPECT_FLOAT_EQ(agentState.Velocity.x, 0.0f);
+    EXPECT_FLOAT_EQ(agentState.Velocity.y, 0.0f);
+    EXPECT_FLOAT_EQ(agentState.Velocity.z, 0.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -566,7 +566,7 @@ TEST_F(NavigationComprehensiveTest, IdleAgentKeepsBodyStampAfterCancel)
     GetAgentPosition(agentEntity, px, pz);
     uint32 hereX = 0;
     uint32 hereZ = 0;
-    ASSERT_TRUE(gridMap->WorldToCell(px, pz, hereX, hereZ));
+    ASSERT_TRUE(gridMap->LocalToCell({px, 0.0f, pz}, hereX, hereZ));
     EXPECT_EQ(gridMap->GetCellReservation(hereX, hereZ).AgentId, GetAgent(agentEntity).AgentId)
         << "Idle agents keep a body stamp so others cannot walk through them";
     EXPECT_NE(gridMap->GetCellReservation(hereX, hereZ).Occupancy, 0u);

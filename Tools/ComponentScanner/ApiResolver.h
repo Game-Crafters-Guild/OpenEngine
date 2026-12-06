@@ -3,9 +3,10 @@
 #include "ApiDraft.h"
 #include "ApiKindResolver.h"
 
-#include <map>
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -31,10 +32,10 @@ class ApiResolver
     std::vector<ApiRefusal> m_Refusals;
 
     // Resolved records and enums by id, and the ids being resolved (a record that holds itself).
-    std::map<std::string, std::optional<ApiRecord>> m_Records;
-    std::map<std::string, std::optional<ApiEnum>> m_Enums;
-    std::set<std::string> m_Resolving;
-    std::map<std::string, std::map<std::string, ApiConstant>> m_ReferencedConstants;
+    FlatMap<std::string, std::optional<ApiRecord>> m_Records;
+    FlatMap<std::string, std::optional<ApiEnum>> m_Enums;
+    FlatSet<std::string> m_Resolving;
+    FlatMap<std::string, FlatMap<std::string, ApiConstant>> m_ReferencedConstants;
 
     void Refuse(const std::string& file, int line, std::string problem, std::string fix);
     void CollectNamedTypes();

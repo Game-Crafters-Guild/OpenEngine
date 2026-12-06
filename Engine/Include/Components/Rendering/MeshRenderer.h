@@ -5,6 +5,7 @@
 #include "ECS/RequiredComponents.h"
 #include "Rendering/RenderLayerMask.h"
 #include "Types/StringId.h"
+#include "Types/StringUtils.h"
 #include "Types/Types.h"
 #include <string_view>
 #include <utility>
@@ -56,8 +57,8 @@ struct MeshRenderer
     // when non-zero; zero means "not bound yet" (scene deserialize, spawn).
     // @ge-hidden the engine's GPU handle: not script data, not saved in scenes
     uint64 meshGpuHandleId = 0;
-    // Asset-backed material reference.
-    // The extraction system resolves this via MaterialRegistry::Find.
+    // The part's own material. Null on a model's part: the part draws its model's slot
+    // material for its submesh (MeshGPUEntry::FollowMaterial). Never written by the model bind.
     Components::MaterialRef materialAssetGuid;
     // Asset-backed model reference. Extraction bind uses this when the
     // handle is still zero (Ensure model GPU resources, then cache the handle).
@@ -82,20 +83,13 @@ static_assert(sizeof(MeshRenderer) == 64,
 // HashMeshName — doing so would collapse distinct siblings to one id.
 inline std::string_view FoldMeshLodSuffix(std::string_view name)
 {
-    const auto lower = [](char c) {
-        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    };
+    constexpr std::string_view kLodToken = "_lod";
     size_t digitsBegin = name.size();
-    while (digitsBegin > 0 && name[digitsBegin - 1] >= '0' && name[digitsBegin - 1] <= '9')
+    while (digitsBegin > 0 && IsAsciiDigit(name[digitsBegin - 1]))
         --digitsBegin;
-    if (digitsBegin < name.size() && digitsBegin >= 4 &&
-        name[digitsBegin - 4] == '_' &&
-        lower(name[digitsBegin - 3]) == 'l' &&
-        lower(name[digitsBegin - 2]) == 'o' &&
-        lower(name[digitsBegin - 1]) == 'd')
-    {
-        return name.substr(0, digitsBegin - 4);
-    }
+    const std::string_view stem = name.substr(0, digitsBegin);
+    if (digitsBegin < name.size() && EndsWithIgnoreCase(stem, kLodToken))
+        return stem.substr(0, stem.size() - kLodToken.size());
     return name;
 }
 
@@ -111,7 +105,7 @@ inline std::string_view FoldMeshLodSuffix(std::string_view name)
 inline std::pair<std::string_view, std::string_view> SplitMeshLodToken(std::string_view name)
 {
     size_t partBegin = name.size();
-    while (partBegin > 0 && name[partBegin - 1] >= '0' && name[partBegin - 1] <= '9')
+    while (partBegin > 0 && IsAsciiDigit(name[partBegin - 1]))
         --partBegin;
     if (partBegin == name.size() || partBegin == 0 || name[partBegin - 1] != '_')
         return {name, {}};
@@ -133,20 +127,8 @@ inline std::pair<std::string_view, std::string_view> SplitMeshLodToken(std::stri
 // lives next to the component that owns the field.
 inline StringId HashMeshName(std::string_view name)
 {
-    constexpr StringId kFnvOffsetBasis = 14695981039346656037ull;
-    constexpr StringId kFnvPrime = 1099511628211ull;
     const auto [head, tail] = SplitMeshLodToken(name);
-    StringId hash = kFnvOffsetBasis;
-    for (std::string_view part : {head, tail})
-    {
-        for (char c : part)
-        {
-            const char folded = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-            hash ^= static_cast<unsigned char>(folded);
-            hash *= kFnvPrime;
-        }
-    }
-    return hash;
+    return Hashing::Fnv1a64IgnoreCase(tail, Hashing::Fnv1a64IgnoreCase(head));
 }
 
 } // namespace Components

@@ -8,6 +8,8 @@
 // GPU mesh LOD are commensurate at the boundary) and the hysteresis state
 // machine are unit-tested directly.
 
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Core/LodProjection.h"
 #include "Types/Types.h"
 
 #include <cstdint>
@@ -15,13 +17,13 @@
 namespace GameEngine {
 namespace Hlod {
 
-// Main-view LOD inputs, mirroring GPUDrawStreamBuilder::ViewLODParams /
-// MakeViewLODParams. ProjScaleY is |proj[1][1]|; a value <= 0 (ortho / shadow /
-// 2D editor view) means LOD selection is disabled and the cluster must stay on
-// its members (matching ge_SelectLOD returning LOD0).
+// Main-view LOD inputs, as ViewLodPolicy::CameraSlice fills them. Projection is
+// ViewLodPolicy::Projection of the camera; a ScaleY <= 0 (no camera, 2D editor view) keeps the
+// cluster on its members, as ge_SelectLOD keeps LOD0. Eye is the exact eye the view draws
+// from (CameraEye).
 struct ViewLod {
-    float CameraPos[3] = {0.0f, 0.0f, 0.0f};
-    float ProjScaleY = 0.0f;
+    Mathematics::WorldPosition Eye;
+    Rendering::LodProjection Projection;
     float LodBiasGlobal = 0.0f;
 };
 
@@ -37,10 +39,11 @@ struct SwitchConfig {
 SwitchConfig MakeSwitchConfig(float switchCoverage, float switchHysteresis);
 
 // Screen-space coverage of a cluster bounding sphere for the given view — the
-// ge_SelectLOD metric: worldRadius * projScaleY / distance, scaled by
-// exp2(lodBiasGlobal). Returns a large value (kAlwaysMembersCoverage) when LOD
-// is disabled (ProjScaleY <= 0) so the caller keeps members.
-float ClusterCoverage(const ViewLod& view, const float sphereCenter[3], float sphereRadius);
+// ge_SelectLOD metric, Rendering::LodProjection::Coverage, scaled by
+// exp2(lodBiasGlobal). The distance subtracts the exact center from the exact eye
+// in double and rounds once. Returns a large value (kAlwaysMembersCoverage) when
+// LOD is disabled (Projection.ScaleY <= 0) so the caller keeps members.
+float ClusterCoverage(const ViewLod& view, const Mathematics::WorldPosition& sphereCenter, float sphereRadius);
 
 // Coverage returned when LOD is disabled — above any EnterCoverage, so the
 // cluster stays on members.

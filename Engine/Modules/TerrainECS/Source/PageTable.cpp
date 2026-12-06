@@ -16,10 +16,6 @@ namespace
 
 /// The levels one block holds.
 constexpr uint32 kPageTableBlockLevels = 6u;
-/// The words of one tier's descriptor.
-constexpr uint32 kPageTableTierWords = 4u;
-/// A directory word with no block.
-constexpr uint32 kNoPageBlock = 0xFFFFFFFFu;
 /// The fraction of the budget a tiered table's dense top tier fits: a quarter.
 constexpr uint64 kDenseTopTierBudgetFraction = 4u;
 /// The writes a table records between two ClearChanges; past them every word counts as changed.

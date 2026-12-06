@@ -9,6 +9,8 @@
 
 #include "Components/Terrain/TerrainModifierEffects.h"
 #include "UI/Controls/FloatField.h"
+#include "UI/Controls/TextField.h"
+#include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 
@@ -27,12 +29,13 @@ constexpr uint32_t kDefaultInspectorWidth = 383;
 // The suffix slot's left margin (UI/controls/FieldSuffix/FieldSuffix.css), plus a pixel of rounding.
 constexpr float kMaxValueToSuffixGap = 5.0f;
 
-// Lays out one percent row showing `initial` over the real editor stylesheets; returns the row's
-// value field, or null with the fixture's diagnostic when the fixture cannot build.
-FloatField* LayOutPercentRow(InspectorLayoutFixture& fixture, float initial)
+// Lays out one percent row showing `initial` over the real editor stylesheets, `offsetPx` from the panel's left
+// edge; returns the row's value field, or null with the fixture's diagnostic when the fixture cannot build.
+FloatField* LayOutPercentRow(InspectorLayoutFixture& fixture, float initial, float offsetPx = 0.0f)
 {
     auto panel = std::make_unique<UIElement>();
     panel->AddClass("inspector-panel");
+    panel->Style().Set(Style::PaddingLeft, StyleLength::Px(offsetPx));
     // Nothing edits the row, so it needs no world.
     const InspectorDrag::SliderWithFloatValueRow row =
         InspectorDrag::AddComponentMultiplierPercentRow<Components::TerrainGrassEffect>(
@@ -87,3 +90,25 @@ TEST(InspectorPercentRowLayout, ThePercentFollowsTheNumber)
     EXPECT_LE(gap, kMaxValueToSuffixGap) << "the \"%\" sits " << gap << " px after \"50\"";
 }
 
+
+// A value box sized by its text keeps no clearance: its room ends at its content box, and its text, as wide as its
+// advance, holds there at every x. The snap of the mask to whole pixels never turns "100" into the cut mark, which
+// would then shrink the box to its own width.
+TEST(InspectorPercentRowLayout, AtEveryFractionalOffsetTheBoxShowsOneHundred)
+{
+    // Every sixteenth of a pixel, so that the snap of the mask takes from 0 to half a pixel from the room.
+    constexpr int kOffsets = 16;
+    for (int step = 0; step < kOffsets; ++step)
+    {
+        const float offset = static_cast<float>(step) / static_cast<float>(kOffsets);
+        SCOPED_TRACE(offset);
+        InspectorLayoutFixture fixture;
+        FloatField* field = LayOutPercentRow(fixture, 1.0f, offset);
+        if (!field)
+            GTEST_SKIP() << fixture.Diagnostic;
+        auto* editor = dynamic_cast<TextInput*>(FindByClass(field, "float-field-input"));
+        ASSERT_NE(editor, nullptr);
+        EXPECT_EQ(editor->GetValue(), "100")
+            << "box " << editor->GetLayoutWidth() << " px at x " << editor->GetLayoutX();
+    }
+}

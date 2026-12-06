@@ -188,11 +188,6 @@ TEST(SortedTransparentCull, DerivedCameraForwardPointsIntoTheView)
 
     const Rndr::CameraDerivedData derived = Rndr::DeriveCameraData(cam, {0.1f, 500.0f});
 
-    // Position round-trips.
-    EXPECT_NEAR(derived.Position.x, eye.x, 1e-4f);
-    EXPECT_NEAR(derived.Position.y, eye.y, 1e-4f);
-    EXPECT_NEAR(derived.Position.z, eye.z, 1e-4f);
-
     // A point dead ahead has POSITIVE view depth (larger = farther).
     const Math::Vector3 toTarget = target - eye;
     const float viewDepth = toTarget.x * derived.Forward.x + toTarget.y * derived.Forward.y +

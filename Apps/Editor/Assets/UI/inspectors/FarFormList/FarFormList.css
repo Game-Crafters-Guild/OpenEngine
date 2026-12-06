@@ -1,0 +1,71 @@
+/* The model inspector's far forms: one row per far form; the selected row shows its state and atlas below. */
+
+.far-form-list-body {
+    flex-direction: column;
+}
+
+.far-form-list-notices {
+    flex-direction: column;
+}
+
+.far-form-list {
+    flex-direction: column;
+    margin-top: 4px;
+    margin-bottom: 4px;
+}
+
+/* A column, so the selected far form's rows take the full width as the component inspector's do. */
+.far-form-list-view {
+    flex-direction: column;
+}
+
+/* A row of the LOD tab's lists: the same plate, padding and pitch as its "LODs per submesh" rows. Only the
+   materials share their width with the pill; the lines under them take the full width. */
+.far-form-row {
+    flex-direction: column;
+    margin-top: 2px;
+    padding: 4px 8px;
+    background-color: var(--ui_color_list_row_background);
+}
+
+.far-form-row-head {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 6px;
+}
+
+/* The pill sits at the top right, beside the first line of the materials: the shared pill rule centers it. */
+.far-form-row-head .inspector-state-pill {
+    align-self: flex-start;
+}
+
+/* The materials in full, on the first lines: a narrow panel wraps them, and a long name breaks inside, so two
+   rows never read the same. The row's tooltip names each material by its submesh. */
+.far-form-row-materials {
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: break-word;
+}
+
+/* The placements and the size, and under them the size on screen below which the impostor is used, at the lists'
+   detail size. A narrow panel wraps them. */
+.far-form-row-detail {
+    font-size: 12px;
+    color: var(--ui_color_text_dim);
+}
+
+/* A row that states no size on screen hides that line. */
+.far-form-row-switch-empty {
+    display: none;
+}
+
+/* The selected row: the accent highlight, as a selection reads elsewhere in the editor. */
+.far-form-row-selected {
+    background-color: var(--ui_color_accent_highlight);
+}
+
+/* On the highlight the dim detail color falls under 4.5:1, so the lines of a selected row take the text color. */
+.far-form-row-detail-selected {
+    color: var(--ui_color_text);
+}

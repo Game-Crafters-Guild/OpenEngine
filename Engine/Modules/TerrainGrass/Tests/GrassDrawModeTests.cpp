@@ -78,6 +78,34 @@ TEST(GrassDrawModeTests, UnpublishedSampleCountIsNotTreatedAsMultisampled)
     EXPECT_EQ(ResolveGrassDrawMode(false, true, 0u), GrassDrawMode::Dither);
 }
 
+// --- The prepass head: where opaque grass writes its depth ------------------------------------
+
+constexpr GrassOpaqueDepthPass kEveryOpaqueDepthPass[] = {GrassOpaqueDepthPass::Prepass,
+                                                          GrassOpaqueDepthPass::ColorPass};
+
+// A new feature starts in the colour pass on every device: opaque grass draws no head, so no non-occluding prepass
+// and no second depth copy. The prepass switch gives the depth-only head.
+TEST(GrassDrawModeTests, OpaqueGrassDrawsNoHeadByDefaultAndAHeadInThePrepassMode)
+{
+    EXPECT_EQ(DefaultGrassOpaqueDepthPass(), GrassOpaqueDepthPass::ColorPass);
+    EXPECT_EQ(ResolveGrassPrepassHead(GrassDrawMode::Opaque, DefaultGrassOpaqueDepthPass()), GrassPrepassHead::None);
+    EXPECT_EQ(ResolveGrassPrepassHead(GrassDrawMode::Opaque, GrassOpaqueDepthPass::Prepass),
+              GrassPrepassHead::DepthOnly);
+}
+
+// The pass is for opaque grass only: the dithered modes keep their heads and Blend has none, in both passes.
+TEST(GrassDrawModeTests, TheOtherModesIgnoreTheOpaqueDepthPass)
+{
+    for (const GrassOpaqueDepthPass pass : kEveryOpaqueDepthPass)
+    {
+        const uint32 setting = static_cast<uint32>(pass);
+        EXPECT_EQ(ResolveGrassPrepassHead(GrassDrawMode::Dither, pass), GrassPrepassHead::Discard) << "pass " << setting;
+        EXPECT_EQ(ResolveGrassPrepassHead(GrassDrawMode::DitherA2C, pass), GrassPrepassHead::AlphaToCoverage)
+            << "pass " << setting;
+        EXPECT_EQ(ResolveGrassPrepassHead(GrassDrawMode::Blend, pass), GrassPrepassHead::None) << "pass " << setting;
+    }
+}
+
 // --- Ordering contract ------------------------------------------------------------------------
 
 // TerrainGrassRenderFeature indexes its kModes / m_Materials / m_PipelineIds arrays by the raw

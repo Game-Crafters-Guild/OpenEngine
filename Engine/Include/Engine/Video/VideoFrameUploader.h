@@ -38,9 +38,9 @@ namespace GameEngine::Video
 //     is refused until that value is reached. This is the precise answer.
 //   - A backend that publishes no graphics timeline hands back an INVALID token,
 //     which IDevice::QueryGpuSyncToken reports as Unknown — it cannot separate
-//     "never armed" from "already retired". Only VulkanDevice overrides
-//     LastGraphicsSubmissionToken(); D3D12Device and MetalDevice inherit IDevice's
-//     `return {}`. On Unknown the slot falls back to what ring rotation alone
+//     "never armed" from "already retired". VulkanDevice and MetalDevice override
+//     LastGraphicsSubmissionToken(); WebGpuDevice inherits IDevice's `return {}`.
+//     On Unknown the slot falls back to what ring rotation alone
 //     guarantees: the allocator advances one slot per device frame over
 //     framesInFlight+1 slots, so a slot last written in an EARLIER device frame has
 //     been retired by the device's own frame pacing, and one written in THIS device
@@ -90,11 +90,8 @@ class VideoFrameUploader
     uint64_t GetUploadCount() const { return m_UploadCount; }
 
   private:
-    // Vulkan requires a copy's buffer offset to be a multiple of the texel block
-    // size; D3D12 requires 512-byte subresource placement. 512 satisfies both.
+    // Copy buffer offset alignment in bytes; satisfies every backend's placement rule.
     static constexpr size_t kCopyOffsetAlignment = 512;
-    // Matches D3D12_TEXTURE_DATA_PITCH_ALIGNMENT.
-    static constexpr size_t kD3D12RowPitchAlignment = 256;
     static constexpr size_t kMinStagingSlotBytes = 1u << 20;   // 1 MiB
     static constexpr size_t kMaxStagingSlotBytes = 256u << 20; // 256 MiB
 
@@ -111,7 +108,6 @@ class VideoFrameUploader
     // Lazily create the ring on the first frame that needs it, so a scene with no
     // video entity never allocates staging memory at all.
     bool EnsureStaging(size_t frameBytes);
-    size_t UploadRowPitch(size_t tightRowPitch) const;
     // Whether this slot's previous submit is known to have retired on the GPU. See
     // the STAGING REUSE note above for why absence of a token is not evidence of it.
     bool SlotRetired(uint32_t slot) const;

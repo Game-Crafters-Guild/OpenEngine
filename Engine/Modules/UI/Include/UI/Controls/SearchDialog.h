@@ -68,6 +68,9 @@ struct SearchResultItem
     std::string  TypeKey;  // Optional grouping key
     SearchIcon   Icon;     // Optional icon (CSS class and/or texture)
     std::any     UserData; // Opaque payload (e.g., GUID, command action)
+    // An action row runs a step of its provider (ISearchProvider::RunAction) instead of picking a
+    // result: the dialog stays open and searches again.
+    bool         IsAction = false;
 };
 
 /// Pluggable data source for SearchDialog. Supports both synchronous and
@@ -100,6 +103,10 @@ struct ISearchProvider
         return results.empty() ? "No results found"
                                : std::to_string(results.size()) + (results.size() == 1 ? " result" : " results");
     }
+
+    /// Runs the step of an action row (SearchResultItem::IsAction) the user activated, such as
+    /// "Show all images (34)". The dialog then runs the current query again.
+    virtual void RunAction(const SearchResultItem& /*action*/) {}
 };
 
 /// Horizontal placement of the panel relative to `SetAnchorPosition` x.
@@ -228,6 +235,9 @@ private:
     void OnItemActivated(uint64_t id);
     void SetResultIconSize(float size);
     void SetGridMode(bool enabled);
+    // Picks a result, or runs an action row and searches again.
+    void ActivateResult(const SearchResultItem& item);
+    void RunAction(SearchResultItem action);
     void UpdateResultViewToggleButton();
 
     ISearchProvider* m_Provider = nullptr;

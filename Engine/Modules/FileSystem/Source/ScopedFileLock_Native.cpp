@@ -1,9 +1,15 @@
 #include "FileSystem/ScopedFileLock.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/NoFileIoScope.h"
 
+#include <cassert>
 #include <cerrno>
 #include <system_error>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <type_traits>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -12,10 +18,16 @@
 namespace GameEngine::FileSystem
 {
 
+#if defined(_WIN32)
+static_assert(std::is_same_v<HANDLE, void*>, "ScopedFileLock stores the Win32 HANDLE as void*");
+#endif
+
 ScopedFileLock::ScopedFileLock(const std::filesystem::path& lockFile, Mode mode, bool wait)
 {
+    assert(!NoFileIoScope::IsOn() && "ScopedFileLock opens a lock file inside a NoFileIoScope mark");
 #if defined(_WIN32)
-    m_Handle = ::CreateFileW(lockFile.c_str(), GENERIC_READ | GENERIC_WRITE,
+    std::filesystem::path extendedLockFile;
+    m_Handle = ::CreateFileW(SystemPathOf(lockFile, extendedLockFile).c_str(), GENERIC_READ | GENERIC_WRITE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                              OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (m_Handle == INVALID_HANDLE_VALUE)

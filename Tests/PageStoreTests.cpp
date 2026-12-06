@@ -2,11 +2,11 @@
 // round trip, the apron's bit-equality under the per-level step (a 32-bit page beside a 16-bit one
 // included), the present-page index against the dense lookup, the sparse resolve, the incremental
 // re-cook, the lattice-preserving tent, the generated provider's level 0 against the terrain's own
-// tile fill, the cook key, the step rule, the terrain container, the PNG limit, the
-// asynchronous loader, and the surface kinds' codecs and filters. HeightPageCodec.h,
-// HeightStepPlanner.h, PagePyramidBuilder.h and PageStoreSerialization.h are the module's private
-// headers: the height encoding, the step rule, the builder the surface stores are made with, and
-// the byte layout a refusal test patches.
+// tile fill and a decoded heightmap's coarser levels against its cooked store, the cook key, the
+// step rule, the terrain container, the PNG limit, the asynchronous loader, and the surface kinds'
+// codecs and filters. HeightPageCodec.h, HeightStepPlanner.h, PagePyramidBuilder.h and
+// PageStoreSerialization.h are the module's private headers: the height encoding, the step rule,
+// the builder the surface stores are made with, and the byte layout a refusal test patches.
 
 #include "PageStreaming/CpuPage/CpuPageDirectory.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
@@ -17,6 +17,7 @@
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/Height/HeightStoreCache.h"
 #include "PageStreaming/Height/HeightStoreKey.h"
+#include "PageStreaming/Height/HeightmapMipChain.h"
 #include "PageStreaming/PageLoader.h"
 #include "PageStreaming/PageResidency.h"
 #include "PageStreaming/PageStore/PageStoreAccess.h"
@@ -27,32 +28,43 @@
 #include "PageStreaming/PageTableEntry.h"
 #include "PageStreaming/TerrainPageContainer.h"
 
+#include "Height/HeightCookBands.h"
 #include "Height/HeightLayerAuthoredPages.h"
 #include "Height/HeightPageCodec.h"
 #include "Height/HeightStepPlanner.h"
 #include "PageCodec.h"
 #include "PagePyramidBuilder.h"
 #include "PageStore/PageStoreSerialization.h"
+#include "SourceRangeReader.h"
 
-#include "Assets/AssetIOService.h"
 #include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/CBTPlanetShading.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
 #include "Components/Terrain/TerrainPlanetRelief.h"
+#include "Components/Transform.h"
+#include "EngineLogCapture.h"
+#include "FileSystem/FileReadQueue.h"
+#include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Mathematics/CubeFaces.h"
 #include "Mathematics/VectorOps.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Terrain/Heightfield.h"
+#include "Terrain/TerrainNoiseFrame.h"
 #include "TerrainECS/PageLevelRule.h"
 #include "TerrainECS/Planet/PlanetSculptDab.h"
+#include "TerrainECS/TerrainHeightPageDriver.h"
 #include "TerrainECS/TerrainService.h"
 #include "PageResidency/UploadedPages.h"
+#include "ScopedCurrentPath.h"
 #include "TestTempDir.h"
 #include "Types/ByteBuffer.h"
 #include "Types/Color.h"
+#include "Types/FlatMap.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -60,19 +72,23 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <future>
 #include <limits>
-#include <map>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -125,7 +141,7 @@ float32 Relief(uint32 x, uint32 z)
 
 std::vector<uint8> FileBytes(const std::filesystem::path& file)
 {
-    std::ifstream in(file, std::ios::binary);
+    std::ifstream in(FileSystem::ExtendedLengthPath(file), std::ios::binary);
     return std::vector<uint8>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
@@ -133,6 +149,38 @@ uint32 ClampSample(int64 index, uint32 count)
 {
     return static_cast<uint32>(std::clamp<int64>(index, 0, static_cast<int64>(count) - 1));
 }
+
+// A folder under `root` whose path is exactly `length` characters: one shorter folder, then folders of 200 characters.
+std::filesystem::path FolderOfLongNames(const std::filesystem::path& root, std::size_t length)
+{
+    constexpr std::size_t kNameCharacters = 200;
+    const std::size_t below = length - root.native().size();
+    const std::size_t names = (below - 2) / (kNameCharacters + 1);
+    std::filesystem::path folder = root / std::string(below - 1 - names * (kNameCharacters + 1), 'p');
+    for (std::size_t name = 0; name < names; ++name)
+        folder /= std::string(kNameCharacters, 'f');
+    return folder;
+}
+
+// The end of a store's failure text when the path of `role` has `measured` characters in the form that the system
+// gets, past the longest path that the system opens.
+std::string LengthSentence(std::string_view role, std::size_t measured)
+{
+#ifdef _WIN32
+    constexpr std::size_t kLongestOpenedPath = 32766;
+#else
+    constexpr std::size_t kLongestOpenedPath = PATH_MAX - 1;
+#endif
+    return "; the path of " + std::string(role) + " is " + std::to_string(measured) + " characters, more than the " +
+           std::to_string(kLongestOpenedPath) +
+           " characters that the file system opens: shorten the path of the folder that holds the store";
+}
+
+#ifdef _WIN32
+constexpr std::size_t kExtendedPrefixLength = 4; // `\\?\` before a path that starts with a drive letter
+#else
+constexpr std::size_t kExtendedPrefixLength = 0;
+#endif
 
 class PageStoreTest : public ::testing::Test
 {
@@ -146,23 +194,23 @@ protected:
     void TearDown() override
     {
         std::error_code ec;
-        std::filesystem::remove_all(m_Dir, ec);
+        std::filesystem::remove_all(FileSystem::ExtendedLengthPath(m_Dir), ec);
     }
 
     // Scans and cooks `source` into `output`, patching `previous` when it can.
     HeightCookResult Cook(const std::filesystem::path& source, uint32 width, uint32 height,
                           const std::filesystem::path& output, const std::filesystem::path& previous = {},
-                          JobSystem::WorkStealingThreadPool* pool = nullptr, AssetIOService* io = nullptr)
+                          JobSystem::WorkStealingThreadPool* pool = nullptr, FileSystem::FileReadQueue* reads = nullptr)
     {
         HeightCookRequest request;
         EXPECT_EQ(ResolveHeightCookSource(source, width, height, request.Source), "");
-        EXPECT_EQ(ScanHeightSource(request.Source, io, request.Identity), "");
+        EXPECT_EQ(ScanHeightSource(request.Source, reads, request.Identity), "");
         request.Key = ComputeHeightStoreKey(
             {request.Identity.ContentHash, request.Source.Format, request.Source.SamplesX, request.Source.SamplesZ});
         request.Output = output;
         request.Previous = previous;
         request.Pool = pool;
-        request.Io = io;
+        request.Reads = reads;
         return CookHeightPageStore(request);
     }
 
@@ -347,10 +395,26 @@ std::array<uint8, 4> ReferenceWeightsTent(const std::vector<uint8>& grid, uint32
 
 TEST(PageStoreFormatTest, EntryBitPackKeepsSlotAndLevelApartFromTheSentinel)
 {
-    const uint32 entry = PackPageEntry(0x00ABCDEFu, 7u);
-    EXPECT_EQ(PageEntrySlot(entry), 0x00ABCDEFu);
-    EXPECT_EQ(PageEntryLevel(entry), 7u);
-    EXPECT_NE(PackPageEntry(kPageSlotMask, 254u), kNoPage);
+    // An entry's word: the slot in the low 24 bits, the level in the top byte. The rows hold each field's extremes.
+    struct Recorded
+    {
+        uint32 Slot;
+        uint32 Level;
+        uint32 Word;
+    };
+    constexpr std::array<Recorded, 5> kRecorded{{{0u, 0u, 0x00000000u},
+                                                  {0x00FFFFFFu, 0u, 0x00FFFFFFu},
+                                                  {0u, 254u, 0xFE000000u},
+                                                  {0x00FFFFFFu, 254u, 0xFEFFFFFFu},
+                                                  {0x00ABCDEFu, 7u, 0x07ABCDEFu}}};
+    for (const Recorded& recorded : kRecorded)
+    {
+        const uint32 entry = PackPageEntry(recorded.Slot, recorded.Level);
+        EXPECT_EQ(entry, recorded.Word) << "slot " << recorded.Slot << ", level " << recorded.Level;
+        EXPECT_EQ(PageEntrySlot(entry), recorded.Slot);
+        EXPECT_EQ(PageEntryLevel(entry), recorded.Level);
+        EXPECT_NE(entry, kNoPage);
+    }
 }
 
 TEST(PageStoreFormatTest, PyramidOfTheSixtyByFifteenKilometerDemHasTheNotesPageCounts)
@@ -591,7 +655,9 @@ TEST(PageStoreFormatTest, AddedPresentPagesGiveTheLayoutOfTheWholePresentSetAndK
                     EXPECT_EQ(entry->Hash, before->Hash);
                 }
                 else if (entry)
+                {
                     EXPECT_EQ(entry->Offset, 0u);
+                }
             }
 
     const PageAddress outside{0, 0, levels[0].PagesX, 0};
@@ -762,6 +828,156 @@ TEST_F(PageStoreTest, TruncatedOrForeignFilesAreRefusedWithAReason)
     }
     const std::string coarseRefusal = reader.Open(coarse, PageFieldKind::Height);
     EXPECT_NE(coarseRefusal.find("height step is past 2^100"), std::string::npos) << coarseRefusal;
+}
+
+TEST_F(PageStoreTest, AStoreThatCannotBeCreatedStatesItsPathAndTheSystemsReason)
+{
+    PageStoreHeader header;
+    header.SamplesX = 200;
+    header.SamplesZ = 200;
+    header.StepPerLevel.fill(1.0f);
+    // A file in the place of the store's folder.
+    const std::filesystem::path notAFolder = m_Dir / "not-a-folder";
+    std::ofstream(notAFolder) << "a file";
+    PageStoreWriter writer;
+    const std::string error = writer.Create(notAFolder / "store.gepage", MakePageStoreLayout(header));
+
+#ifdef _WIN32
+    constexpr int kAlreadyExists = 183; // ERROR_ALREADY_EXISTS: the folder cannot be made in the place of the file
+    const std::string reason = std::system_category().message(kAlreadyExists);
+#elif defined(_LIBCPP_VERSION)
+    const std::string reason = std::generic_category().message(EEXIST); // libc++: a file is in the folder's place
+#else
+    const std::string reason = std::generic_category().message(ENOTDIR);
+#endif
+    EXPECT_NE(error.find(PathToUtf8(notAFolder / "store.gepage")), std::string::npos) << error;
+    EXPECT_TRUE(error.ends_with(": " + reason)) << error;
+}
+
+TEST_F(PageStoreTest, AStoreWhosePathHasNoFolderIsCreatedInTheCurrentFolder)
+{
+    PageStoreHeader header;
+    header.SamplesX = 200;
+    header.SamplesZ = 200;
+    header.StepPerLevel.fill(1.0f);
+    const TestUtils::ScopedCurrentPath current(m_Dir);
+    ASSERT_TRUE(current.IsActive());
+    PageStoreWriter writer;
+
+    EXPECT_EQ(writer.Create("store.gepage", MakePageStoreLayout(header)), "");
+    EXPECT_FALSE(std::filesystem::is_empty(m_Dir)) << "the store's temporary file is not in the current folder";
+}
+
+TEST_F(PageStoreTest, AStoreWhoseAbsolutePathIsLongerThanTheSystemOpensStatesItsLengthTheLimitAndTheFix)
+{
+    PageStoreHeader header;
+    header.SamplesX = 200;
+    header.SamplesZ = 200;
+    header.StepPerLevel.fill(1.0f);
+    // Folders past the 32766 characters of the longest path that the system opens. On Windows the system's reason
+    // changes with the length: for these three it is "path not found", "name too long", then "path not found".
+    for (const std::size_t folderLength : {std::size_t{33000}, std::size_t{33016}, std::size_t{33100}})
+    {
+        SCOPED_TRACE(testing::Message() << "a folder of " << folderLength << " characters");
+        const std::filesystem::path folder = FolderOfLongNames(m_Dir, folderLength);
+        PageStoreWriter writer;
+        const std::string error = writer.Create(folder / "store.gepage", MakePageStoreLayout(header));
+
+        constexpr std::size_t kTailCharacters = 300;
+        const std::string tail = error.substr(error.size() > kTailCharacters ? error.size() - kTailCharacters : 0);
+        const std::size_t measured = FileSystem::ExtendedLengthPath(folder).native().size();
+        EXPECT_TRUE(error.ends_with(LengthSentence("its folder", measured))) << tail;
+    }
+
+    // A plain path within the limit whose extended-length form is past it: the length counts the prefix.
+    constexpr std::size_t kPlainLength = 32764;
+    const std::filesystem::path folder = FolderOfLongNames(m_Dir, kPlainLength);
+    PageStoreWriter writer;
+    const std::string error = writer.Create(folder / "store.gepage", MakePageStoreLayout(header));
+    constexpr std::size_t kTailCharacters = 300;
+    const std::string tail = error.substr(error.size() > kTailCharacters ? error.size() - kTailCharacters : 0);
+    EXPECT_TRUE(error.ends_with(LengthSentence("its folder", kExtendedPrefixLength + kPlainLength))) << tail;
+}
+
+TEST_F(PageStoreTest, AStoreWhoseRelativePathIsLongerThanTheSystemOpensStatesTheLengthUnderTheCurrentFolder)
+{
+    PageStoreHeader header;
+    header.SamplesX = 200;
+    header.SamplesZ = 200;
+    header.StepPerLevel.fill(1.0f);
+    const TestUtils::ScopedCurrentPath current(m_Dir);
+    ASSERT_TRUE(current.IsActive());
+    // The relative folder resolves under the current folder to a plain path within the limit. On Windows the system
+    // resolves it, so the length counts the current folder and the `\\?\` prefix and is past the limit.
+    constexpr std::size_t kResolvedLength = 32764;
+    const std::size_t folderLength = kResolvedLength - std::filesystem::current_path().native().size() - 1;
+    const std::filesystem::path folder = TestUtils::LongRelativeFolder(folderLength);
+    PageStoreWriter writer;
+    const std::string error = writer.Create(folder / "store.gepage", MakePageStoreLayout(header));
+
+#ifdef _WIN32
+    const std::size_t measured = kExtendedPrefixLength + kResolvedLength;
+#else
+    const std::size_t measured = folderLength;
+#endif
+    constexpr std::size_t kTailCharacters = 300;
+    const std::string tail = error.substr(error.size() > kTailCharacters ? error.size() - kTailCharacters : 0);
+    EXPECT_TRUE(error.ends_with(LengthSentence("its folder", measured))) << tail;
+}
+
+#ifdef _WIN32
+TEST_F(PageStoreTest, AStoreWhoseTemporaryFileIsLongerThanTheSystemOpensStatesTheLengthOfThatFile)
+{
+    PageStoreHeader header;
+    header.SamplesX = 200;
+    header.SamplesZ = 200;
+    header.StepPerLevel.fill(1.0f);
+    // The store's path fits in the 32766 characters that the system opens; its temporary sibling's path does not.
+    constexpr std::size_t kStorePathLength = 32760;
+    constexpr std::string_view kStoreName = "store.gepage";
+    const std::filesystem::path folder = TestUtils::FolderOfLength(m_Dir, kStorePathLength - kStoreName.size() - 1);
+    ASSERT_TRUE(std::filesystem::create_directories(FileSystem::ExtendedLengthPath(folder)));
+    const std::filesystem::path store = folder / kStoreName;
+    PageStoreWriter writer;
+    const std::string error = writer.Create(store, MakePageStoreLayout(header));
+
+    constexpr std::size_t kTailCharacters = 300;
+    const std::string tail = error.substr(error.size() > kTailCharacters ? error.size() - kTailCharacters : 0);
+    constexpr std::string_view kLengthLead = "; the path of its temporary file is ";
+    const std::size_t lengthAt = error.find(kLengthLead);
+    ASSERT_NE(lengthAt, std::string::npos) << tail;
+    EXPECT_GT(std::stoul(error.substr(lengthAt + kLengthLead.size())), store.native().size()) << tail;
+}
+#endif
+
+TEST_F(PageStoreTest, AStoreIsCreatedInAFolderWhosePathIsLongerThan260Characters)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 270u;
+    const std::filesystem::path file = TestUtils::FolderOfLength(m_Dir, 300) / "splat.gepage";
+    BuildSurfaceStore(file, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kWidth, kHeight,
+                      SplatWeights(kWidth, kHeight));
+    ASSERT_FALSE(HasFatalFailure());
+
+    PageStoreReader reader;
+    EXPECT_EQ(reader.Open(file, PageFieldKind::Splat), "");
+}
+
+TEST_F(PageStoreTest, AStoreAbandonedInAFolderWhosePathIsLongerThan260CharactersLeavesNoTemporaryFile)
+{
+    PageStoreHeader header;
+    header.SamplesX = 200;
+    header.SamplesZ = 200;
+    header.StepPerLevel.fill(1.0f);
+    const std::filesystem::path folder = TestUtils::FolderOfLength(m_Dir, 300);
+    ASSERT_TRUE(std::filesystem::create_directories(FileSystem::ExtendedLengthPath(folder)));
+    {
+        PageStoreWriter writer;
+        ASSERT_EQ(writer.Create(folder / "store.gepage", MakePageStoreLayout(header)), "");
+    }
+
+    EXPECT_TRUE(std::filesystem::is_empty(FileSystem::ExtendedLengthPath(folder)))
+        << "the abandoned store leaves its temporary file";
 }
 
 TEST_F(PageStoreTest, AbsentPagesResolveToTheirNearestPresentAncestor)
@@ -1305,18 +1521,20 @@ TEST_F(PageStoreTest, TheWeightsTentKeepsEveryTexelsWeightsSummingTo255)
 namespace
 {
 
-// The level-0 pages of `layout` whose stored samples hold a sample of `rect`.
+// The level-0 pages of `layout` whose stored samples (the owned samples and the format's apron) hold a
+// sample of `rect`.
 std::vector<PageAddress> Level0PagesHolding(const PageStoreLayout& layout, const PageSampleRect& rect)
 {
     std::vector<PageAddress> pages;
     const PageStoreLevel& shape = layout.Levels.front();
+    const uint32 stride = PageStrideTexels(layout.Header.Format);
+    const int64 apron = (stride - kPageOwnedSamples) / 2u;
     for (uint32 pz = 0; pz < shape.PagesZ; ++pz)
         for (uint32 px = 0; px < shape.PagesX; ++px)
         {
-            const int64 firstX = static_cast<int64>(px) * kPageOwnedSamples - 1;
-            const int64 firstZ = static_cast<int64>(pz) * kPageOwnedSamples - 1;
-            if (firstX <= rect.MaxX && firstX + kPageStrideSamples > rect.MinX && firstZ <= rect.MaxZ &&
-                firstZ + kPageStrideSamples > rect.MinZ)
+            const int64 firstX = static_cast<int64>(px) * kPageOwnedSamples - apron;
+            const int64 firstZ = static_cast<int64>(pz) * kPageOwnedSamples - apron;
+            if (firstX <= rect.MaxX && firstX + stride > rect.MinX && firstZ <= rect.MaxZ && firstZ + stride > rect.MinZ)
                 pages.push_back(PageAddress{0, 0, px, pz});
         }
     return pages;
@@ -1336,16 +1554,17 @@ void ExpectSameSurfacePages(const PageStoreReader& actual, const PageStoreReader
     }
 }
 
-// `weights` with the texels of `rect` turned: each texel's four weights in reverse order.
-std::vector<uint8> TurnedWeights(std::vector<uint8> weights, uint32 width, const PageSampleRect& rect)
+// `texels` (row-major, `texelBytes` bytes each) with the texels of `rect` turned: the bytes of each
+// texel in reverse order.
+std::vector<uint8> TurnedTexels(std::vector<uint8> texels, uint32 width, uint32 texelBytes, const PageSampleRect& rect)
 {
     for (uint32 z = rect.MinZ; z <= rect.MaxZ; ++z)
         for (uint32 x = rect.MinX; x <= rect.MaxX; ++x)
         {
-            uint8* texel = &weights[(static_cast<std::size_t>(z) * width + x) * 4u];
-            std::reverse(texel, texel + 4);
+            uint8* texel = &texels[(static_cast<std::size_t>(z) * width + x) * texelBytes];
+            std::reverse(texel, texel + texelBytes);
         }
-    return weights;
+    return texels;
 }
 
 // The stride samples of level-0 page `address` of a row-major grid of `format` texels, the apron
@@ -1406,7 +1625,7 @@ void WriteBc5Stores(const std::filesystem::path& dir, const std::string& name, c
             owned.MaxX = std::max(owned.MaxX, std::min((address.X + 1u) * kPageOwnedSamples, header.SamplesX) - 1u);
             owned.MaxZ = std::max(owned.MaxZ, std::min((address.Z + 1u) * kPageOwnedSamples, header.SamplesZ) - 1u);
         }
-        ASSERT_TRUE(patcher.RefilterAncestors(owned));
+        ASSERT_TRUE(patcher.RefilterAncestors(std::array{owned}));
     }
     ASSERT_EQ(writer.Finish(), "");
     ASSERT_EQ(unencoded.Finish(), "");
@@ -1417,6 +1636,90 @@ std::pair<uint32, uint32> TapPageSpan(int64 sample, uint32 finerSamples)
 {
     return {ClampSample(2 * sample - 1, finerSamples) / kPageOwnedSamples,
             ClampSample(2 * sample + 1, finerSamples) / kPageOwnedSamples};
+}
+
+// Sets in `changed` each index whose page differs between the stores at `before` and `after`, of one layout.
+void MarkChangedPages(const std::filesystem::path& before, const std::filesystem::path& after, PageFieldKind kind,
+                      std::vector<uint8>& changed)
+{
+    PageStoreReader original;
+    PageStoreReader rebuilt;
+    ASSERT_EQ(original.Open(before, kind), "");
+    ASSERT_EQ(rebuilt.Open(after, kind), "");
+    ASSERT_EQ(original.Layout().Entries.size(), rebuilt.Layout().Entries.size());
+    changed.resize(original.Layout().Entries.size(), 0u);
+    for (std::size_t i = 0; i < changed.size(); ++i)
+        if (original.Layout().Entries[i].Hash != rebuilt.Layout().Entries[i].Hash)
+            changed[i] = 1u;
+}
+
+// A 600 x 600 field of `format`, `filter` and `kind` from `before`, settled by the patcher, then changed in three
+// rects (two far apart, one at the field's edge) and refiltered in one call: the store is the full build of the
+// changed field, and the call writes exactly the pages that differ between the two full builds. A Bc5 field is
+// patched with its Rg8 samples beside it, and a page counts as changed when its blocks or its samples differ.
+void ExpectThreeDistantRectsRefilterToTheFullBuild(const std::filesystem::path& dir, PageFieldFormat format,
+                                                   PageFieldFilter filter, PageFieldKind kind,
+                                                   const std::vector<uint8>& before)
+{
+    constexpr uint32 kSide = 600u;
+    const std::array changedRects{PageSampleRect{140u, 150u, 200u, 210u}, PageSampleRect{420u, 400u, 470u, 460u},
+                                  PageSampleRect{560u, 10u, kSide - 1u, 60u}};
+    const uint32 texelBytes = PageTexelBytes(format);
+    std::vector<uint8> after = before;
+    for (const PageSampleRect& rect : changedRects)
+        after = TurnedTexels(std::move(after), kSide, texelBytes, rect);
+    const bool bc5 = format == PageFieldFormat::Bc5;
+    BuildSurfaceStore(dir / "before.gepage", format, filter, kSide, kSide, before);
+    BuildSurfaceStore(dir / "after.gepage", format, filter, kSide, kSide, after);
+    std::vector<uint8> changedPages;
+    MarkChangedPages(dir / "before.gepage", dir / "after.gepage", kind, changedPages);
+    if (bc5)
+    {
+        BuildSurfaceStore(dir / "before-samples.gepage", PageFieldFormat::Rg8, filter, kSide, kSide, before);
+        BuildSurfaceStore(dir / "after-samples.gepage", PageFieldFormat::Rg8, filter, kSide, kSide, after);
+        MarkChangedPages(dir / "before-samples.gepage", dir / "after-samples.gepage", PageFieldKind::NormalSamples,
+                         changedPages);
+    }
+    const uint64 changedCount = static_cast<uint64>(std::ranges::count(changedPages, 1u));
+    PageStoreReader expected;
+    ASSERT_EQ(expected.Open(dir / "after.gepage", kind), "");
+    const PageStoreLayout& layout = expected.Layout();
+    ASSERT_GT(changedCount, 3u);
+    ASSERT_LT(changedCount, layout.Entries.size());
+
+    PageStoreHeader samplesHeader = layout.Header;
+    samplesHeader.Format = PageFieldFormat::Rg8;
+    PageStoreWriter writer;
+    PageStoreWriter unencoded;
+    ASSERT_EQ(writer.Create(dir / "patched.gepage", MakePageStoreLayout(layout.Header)), "");
+    if (bc5)
+        ASSERT_EQ(unencoded.Create(dir / "patched-samples.gepage", MakePageStoreLayout(samplesHeader)), "");
+    JobSystem::WorkStealingThreadPool pool(4);
+    std::optional<PageStorePatcher> patcher;
+    if (bc5)
+        patcher.emplace(writer, unencoded, &pool);
+    else
+        patcher.emplace(writer, &pool);
+    const PageStoreLevel& level0 = layout.Levels.front();
+    for (uint32 pz = 0; pz < level0.PagesZ; ++pz)
+        for (uint32 px = 0; px < level0.PagesX; ++px)
+            ASSERT_TRUE(patcher->WritePage(PageAddress{0, 0, px, pz},
+                                           GridPageSamples(before, kSide, kSide, format, PageAddress{0, 0, px, pz})));
+    ASSERT_TRUE(patcher->RefilterAncestors(std::array{PageSampleRect{0u, 0u, kSide - 1u, kSide - 1u}}));
+    const uint64 settled = patcher->PagesWritten();
+
+    for (const PageSampleRect& rect : changedRects)
+        for (const PageAddress& address : Level0PagesHolding(layout, rect))
+            ASSERT_TRUE(patcher->WritePage(address, GridPageSamples(after, kSide, kSide, format, address)));
+    ASSERT_TRUE(patcher->RefilterAncestors(changedRects));
+    EXPECT_EQ(patcher->PagesWritten() - settled, changedCount);
+    ASSERT_EQ(writer.Finish(), "");
+    if (bc5)
+        ASSERT_EQ(unencoded.Finish(), "");
+
+    PageStoreReader actual;
+    ASSERT_EQ(actual.Open(dir / "patched.gepage", kind), "");
+    ExpectSameSurfacePages(actual, expected);
 }
 
 } // namespace
@@ -1464,7 +1767,200 @@ TEST_F(PageStoreTest, APatchedPageIsWrittenAtItsAddressAndTheBytesTheStoreHoldsA
     PageStorePatcher normalPatcher(normals, nullptr);
     const std::vector<uint8> samples(static_cast<std::size_t>(136u) * 136u * 2u, 128u);
     EXPECT_FALSE(normalPatcher.WritePage(PageAddress{0, 0, 0, 0}, samples));
-    EXPECT_FALSE(normalPatcher.RefilterAncestors(PageSampleRect{0, 0, 10, 10}));
+    EXPECT_FALSE(normalPatcher.RefilterAncestors(std::array{PageSampleRect{0, 0, 10, 10}}));
+}
+
+TEST_F(PageStoreTest, APatchWhoseOpenFailsAfterTheStoreIsMovedAsideKeepsTheStore)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 270u;
+    const std::filesystem::path file = m_Dir / "splat.gepage";
+    BuildSurfaceStore(file, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kWidth, kHeight,
+                      SplatWeights(kWidth, kHeight));
+    const std::vector<uint8> before = FileBytes(file);
+    PageStoreLayout layout;
+    {
+        PageStoreReader reader;
+        ASSERT_EQ(reader.Open(file, PageFieldKind::Splat), "");
+        layout = reader.Layout();
+    }
+    // The move aside succeeds and the open for writing fails: the store's file is read-only.
+    std::error_code ec;
+    constexpr std::filesystem::perms kWrite =
+        std::filesystem::perms::owner_write | std::filesystem::perms::group_write | std::filesystem::perms::others_write;
+    std::filesystem::permissions(file, kWrite, std::filesystem::perm_options::remove, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    PageStoreAccess access(PageFieldKind::Splat, layout.Header);
+    const std::string error = access.OpenForPatch(file, layout);
+    std::filesystem::permissions(file, std::filesystem::perms::owner_write, std::filesystem::perm_options::add, ec);
+
+    EXPECT_NE(error.find(" at " + PathToUtf8(file) + ": "), std::string::npos)
+        << "the text names another file than the store: " << error;
+    EXPECT_EQ(FileBytes(file), before) << "the store that the patch moved aside is back, byte for byte";
+    EXPECT_NE(access.Fetch(PageAddress{0, 0, 1, 1}).Bytes, nullptr) << "the access reads the store it kept";
+}
+
+TEST_F(PageStoreTest, APatchRefusedAfterTheStoreIsMovedAsideKeepsTheStore)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 270u;
+    const std::filesystem::path file = m_Dir / "splat.gepage";
+    BuildSurfaceStore(file, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kWidth, kHeight,
+                      SplatWeights(kWidth, kHeight));
+    const std::vector<uint8> before = FileBytes(file);
+    PageStoreLayout layout;
+    {
+        PageStoreReader reader;
+        ASSERT_EQ(reader.Open(file, PageFieldKind::Splat), "");
+        layout = reader.Layout();
+    }
+    PageStoreWriter writer;
+    ASSERT_EQ(writer.OpenForPatch(file, file, layout), "");
+    // A page to add outside the store's levels drops the patch after the move aside.
+    const std::array outside{PageAddress{0, 0, 1000u, 1000u}};
+    EXPECT_NE(writer.AddPresentPages(outside), "");
+
+    EXPECT_EQ(FileBytes(file), before) << "the store that the patch moved aside is back, byte for byte";
+}
+
+TEST_F(PageStoreTest, APatchRefusedInAFolderWhosePathIsLongerThan260CharactersPutsTheStoreBack)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 270u;
+    const std::filesystem::path folder = TestUtils::FolderOfLength(m_Dir, 300);
+    ASSERT_TRUE(std::filesystem::create_directories(FileSystem::ExtendedLengthPath(folder)));
+    const std::filesystem::path file = folder / "splat.gepage";
+    BuildSurfaceStore(file, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kWidth, kHeight,
+                      SplatWeights(kWidth, kHeight));
+    ASSERT_FALSE(HasFatalFailure());
+    const std::vector<uint8> before = FileBytes(file);
+    ASSERT_FALSE(before.empty());
+    PageStoreLayout layout;
+    {
+        PageStoreReader reader;
+        ASSERT_EQ(reader.Open(file, PageFieldKind::Splat), "");
+        layout = reader.Layout();
+    }
+    PageStoreWriter writer;
+    ASSERT_EQ(writer.OpenForPatch(file, file, layout), "");
+    const std::array outside{PageAddress{0, 0, 1000u, 1000u}};
+    EXPECT_NE(writer.AddPresentPages(outside), "");
+
+    EXPECT_EQ(FileBytes(file), before) << "the store that the patch moved aside is back, byte for byte";
+    std::error_code ec;
+    std::filesystem::remove(FileSystem::ExtendedLengthPath(file), ec);
+    EXPECT_TRUE(std::filesystem::is_empty(FileSystem::ExtendedLengthPath(folder)))
+        << "the refused patch leaves its temporary file";
+}
+
+// A patch that only appended (a longer index moves pages to the end, a new page follows them) and is
+// then abandoned cuts what it appended: the store goes back byte for byte.
+TEST_F(PageStoreTest, APatchAbandonedAfterItOnlyAppendedPutsTheStoreBackByteForByte)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 270u;
+    const std::filesystem::path built = m_Dir / "built.gepage";
+    BuildSurfaceStore(built, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kWidth, kHeight,
+                      SplatWeights(kWidth, kHeight));
+    PageStoreReader expected;
+    ASSERT_EQ(expected.Open(built, PageFieldKind::Splat), "");
+    const std::vector<PageStoreLevel>& levels = expected.Layout().Levels;
+    const PageAddress absent{0, 0, 1, 1};
+    std::vector<uint8> present(static_cast<std::size_t>(DensePageCount(levels)), 1u);
+    present[levels[0].FirstEntry + static_cast<std::size_t>(absent.Z) * levels[0].PagesX + absent.X] = 0u;
+    const std::filesystem::path file = m_Dir / "splat.gepage";
+    {
+        PageStoreWriter writer;
+        ASSERT_EQ(writer.Create(file, MakePageStoreLayout(expected.Layout().Header, present)), "");
+        PageStorePatcher patcher(writer, nullptr);
+        for (uint8 level = 0; level < levels.size(); ++level)
+            for (uint32 pz = 0; pz < levels[level].PagesZ; ++pz)
+                for (uint32 px = 0; px < levels[level].PagesX; ++px)
+                    if (const PageAddress page{0, level, px, pz}; !(page == absent))
+                        ASSERT_TRUE(patcher.WritePage(page, SurfacePage(expected, page)));
+        ASSERT_EQ(writer.Finish(), "");
+    }
+    const std::vector<uint8> before = FileBytes(file);
+    PageStoreLayout layout;
+    {
+        PageStoreReader reader;
+        ASSERT_EQ(reader.Open(file, PageFieldKind::Splat), "");
+        layout = reader.Layout();
+    }
+
+    PageStoreWriter writer;
+    ASSERT_EQ(writer.OpenForPatch(file, file, layout), "");
+    ASSERT_EQ(writer.AddPresentPages(std::array{absent}), "");
+    {
+        PageStorePatcher patcher(writer, nullptr);
+        ASSERT_TRUE(patcher.WritePage(absent, SurfacePage(expected, absent)));
+    }
+    writer.Abandon();
+
+    EXPECT_EQ(FileBytes(file), before) << "the bytes that the patch appended are still at the end of the store";
+}
+
+// A kept store that cannot be put back is named in one warning, and its temporary file does not stay.
+TEST_F(PageStoreTest, AKeptStoreThatCannotBePutBackIsNamedInAWarning)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 270u;
+    const std::filesystem::path file = m_Dir / "splat.gepage";
+    BuildSurfaceStore(file, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kWidth, kHeight,
+                      SplatWeights(kWidth, kHeight));
+    PageStoreLayout layout;
+    {
+        PageStoreReader reader;
+        ASSERT_EQ(reader.Open(file, PageFieldKind::Splat), "");
+        layout = reader.Layout();
+    }
+    PageStoreWriter writer;
+    ASSERT_EQ(writer.OpenForPatch(file, file, layout), "");
+    // A folder at the store's path makes the rename back fail.
+    ASSERT_TRUE(std::filesystem::create_directory(file));
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        writer.Abandon();
+        Logger::Log::Flush();
+    }
+
+    const auto namesTheStore = [&file](const std::string& line) {
+        return line.find("could not be put back") != std::string::npos &&
+               line.find(file.filename().string()) != std::string::npos;
+    };
+    EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(), namesTheStore), 1);
+    std::filesystem::remove(file);
+    EXPECT_TRUE(std::filesystem::is_empty(m_Dir)) << "the abandoned patch leaves a temporary file";
+}
+
+// A patch that wrote over a page of the store discards the store: its old index would name the new page.
+TEST_F(PageStoreTest, APatchAbandonedAfterItWritesOverAPageLeavesNoStore)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 270u;
+    const std::filesystem::path file = m_Dir / "splat.gepage";
+    BuildSurfaceStore(file, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kWidth, kHeight,
+                      SplatWeights(kWidth, kHeight));
+    const PageAddress address{0, 0, 1, 1};
+    std::vector<uint8> page;
+    PageStoreLayout layout;
+    {
+        PageStoreReader reader;
+        ASSERT_EQ(reader.Open(file, PageFieldKind::Splat), "");
+        page = SurfacePage(reader, address);
+        layout = reader.Layout();
+    }
+    std::reverse(page.begin(), page.end());
+
+    PageStoreWriter writer;
+    ASSERT_EQ(writer.OpenForPatch(file, file, layout), "");
+    PageStorePatcher patcher(writer, nullptr);
+    ASSERT_TRUE(patcher.WritePage(address, page));
+    writer.Abandon();
+
+    EXPECT_FALSE(std::filesystem::exists(file)) << "a store with a page written over is never put back";
+    EXPECT_TRUE(std::filesystem::is_empty(m_Dir)) << "the abandoned patch leaves no temporary file";
 }
 
 TEST_F(PageStoreTest, RefilteringTheAncestorsOfAPatchedRectGivesTheFullBuildAndRewritesOnlyThePagesThatChanged)
@@ -1474,7 +1970,7 @@ TEST_F(PageStoreTest, RefilteringTheAncestorsOfAPatchedRectGivesTheFullBuildAndR
     constexpr uint32 kSide = 600u;
     const PageSampleRect rect{200u, 140u, 330u, 260u};
     const std::vector<uint8> before = SplatWeights(kSide, kSide);
-    const std::vector<uint8> after = TurnedWeights(before, kSide, rect);
+    const std::vector<uint8> after = TurnedTexels(before, kSide, PageTexelBytes(PageFieldFormat::Rgba8), rect);
     const std::filesystem::path patched = m_Dir / "patched.gepage";
     const std::filesystem::path built = m_Dir / "built.gepage";
     BuildSurfaceStore(patched, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, kSide, kSide, before);
@@ -1500,13 +1996,47 @@ TEST_F(PageStoreTest, RefilteringTheAncestorsOfAPatchedRectGivesTheFullBuildAndR
     PageStorePatcher patcher(writer, &pool);
     for (const PageAddress& address : Level0PagesHolding(layout, rect))
         ASSERT_TRUE(patcher.WritePage(address, SurfacePage(expected, address)));
-    ASSERT_TRUE(patcher.RefilterAncestors(rect));
+    ASSERT_TRUE(patcher.RefilterAncestors(std::array{rect}));
     EXPECT_EQ(patcher.PagesWritten(), changedPages);
     ASSERT_EQ(writer.Finish(), "");
 
     PageStoreReader actual;
     ASSERT_EQ(actual.Open(patched, PageFieldKind::Splat), "");
     ExpectSameSurfacePages(actual, expected);
+}
+
+TEST_F(PageStoreTest, OneRefilterOfThreeDistantChangedRectsGivesTheFullBuildAndWritesOnlyThePagesThatChanged)
+{
+    // PageStorePatcher::CanPatch refuses the height format. The splat, the Bc5 normal pair and the Rg8 grass
+    // control are three of the formats it patches.
+    constexpr uint32 kSide = 600u;
+    std::vector<uint8> normals(static_cast<std::size_t>(kSide) * kSide * 2u);
+    for (std::size_t i = 0; i < normals.size(); ++i)
+        normals[i] = static_cast<uint8>(64u + ((static_cast<uint32>(i) * 2654435761u) >> 25));
+    std::vector<uint8> grass(normals.size());
+    for (std::size_t i = 0; i < grass.size(); ++i)
+        grass[i] = static_cast<uint8>((static_cast<uint32>(i + 7919u) * 2246822519u) >> 24);
+    const std::filesystem::path splatDir = m_Dir / "splat";
+    const std::filesystem::path normalDir = m_Dir / "normal";
+    const std::filesystem::path grassDir = m_Dir / "grass";
+    std::filesystem::create_directories(splatDir);
+    std::filesystem::create_directories(normalDir);
+    std::filesystem::create_directories(grassDir);
+    {
+        SCOPED_TRACE("splat");
+        ExpectThreeDistantRectsRefilterToTheFullBuild(splatDir, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent,
+                                                      PageFieldKind::Splat, SplatWeights(kSide, kSide));
+    }
+    {
+        SCOPED_TRACE("Bc5 normal");
+        ExpectThreeDistantRectsRefilterToTheFullBuild(normalDir, PageFieldFormat::Bc5, PageFieldFilter::NormalTent,
+                                                      PageFieldKind::Normal, normals);
+    }
+    {
+        SCOPED_TRACE("Rg8 grass control");
+        ExpectThreeDistantRectsRefilterToTheFullBuild(grassDir, PageFieldFormat::Rg8, PageFieldFilter::Tent,
+                                                      PageFieldKind::GrassControl, grass);
+    }
 }
 
 TEST_F(PageStoreTest, ABc5StorePatchedAPageAtATimeIsTheFullBuildFilteredFromItsUnencodedSamples)
@@ -1538,9 +2068,9 @@ TEST_F(PageStoreTest, ABc5StorePatchedAPageAtATimeIsTheFullBuildFilteredFromItsU
         {
             const PageAddress address{0, 0, px, pz};
             ASSERT_TRUE(patcher.WritePage(address, GridPageSamples(normals, kSide, kSide, header.Format, address)));
-            ASSERT_TRUE(patcher.RefilterAncestors(PageSampleRect{px * kPageOwnedSamples, pz * kPageOwnedSamples,
-                                                                 px * kPageOwnedSamples + kPageOwnedSamples - 1u,
-                                                                 pz * kPageOwnedSamples + kPageOwnedSamples - 1u}));
+            ASSERT_TRUE(patcher.RefilterAncestors(std::array{
+                PageSampleRect{px * kPageOwnedSamples, pz * kPageOwnedSamples, px * kPageOwnedSamples + kPageOwnedSamples - 1u,
+                               pz * kPageOwnedSamples + kPageOwnedSamples - 1u}}));
         }
     ASSERT_EQ(writer.Finish(), "");
     ASSERT_EQ(unencoded.Finish(), "");
@@ -1579,7 +2109,7 @@ TEST_F(PageStoreTest, ACoarseLevelWrittenFirstIsReplacedByTheFilterOfLevelZeroAs
     // samples with every tap in that page become the filter.
     const uint64 coarsePages = patcher.PagesWritten();
     ASSERT_TRUE(patcher.WritePage(PageAddress{0, 0, 0, 0}, SurfacePage(expected, PageAddress{0, 0, 0, 0})));
-    ASSERT_TRUE(patcher.RefilterAncestors(PageSampleRect{0, 0, 127, 127}));
+    ASSERT_TRUE(patcher.RefilterAncestors(std::array{PageSampleRect{0, 0, 127, 127}}));
     EXPECT_EQ(patcher.PagesWritten(), coarsePages + levels.size());
 
     // The rest land from the far corner back, each followed by its refilter.
@@ -1588,9 +2118,9 @@ TEST_F(PageStoreTest, ACoarseLevelWrittenFirstIsReplacedByTheFilterOfLevelZeroAs
         {
             const PageAddress address{0, 0, px, pz};
             ASSERT_TRUE(patcher.WritePage(address, SurfacePage(expected, address)));
-            ASSERT_TRUE(patcher.RefilterAncestors(PageSampleRect{px * kPageOwnedSamples, pz * kPageOwnedSamples,
-                                                                 px * kPageOwnedSamples + kPageOwnedSamples - 1u,
-                                                                 pz * kPageOwnedSamples + kPageOwnedSamples - 1u}));
+            ASSERT_TRUE(patcher.RefilterAncestors(std::array{
+                PageSampleRect{px * kPageOwnedSamples, pz * kPageOwnedSamples, px * kPageOwnedSamples + kPageOwnedSamples - 1u,
+                               pz * kPageOwnedSamples + kPageOwnedSamples - 1u}}));
         }
     ASSERT_EQ(writer.Finish(), "");
     PageStoreReader actual;
@@ -1630,7 +2160,8 @@ TEST_F(PageStoreTest, ACoarsePageOverHalfItsFinerPagesFiltersTheSamplesWhoseTaps
     for (uint32 pz = 0; pz < levels[0].PagesZ; ++pz)
         for (uint32 px = 0; px < kLandedColumns; ++px)
             ASSERT_TRUE(patcher.WritePage(PageAddress{0, 0, px, pz}, SurfacePage(expected, PageAddress{0, 0, px, pz})));
-    ASSERT_TRUE(patcher.RefilterAncestors(PageSampleRect{0, 0, kLandedColumns * kPageOwnedSamples - 1u, kSide - 1u}));
+    ASSERT_TRUE(
+        patcher.RefilterAncestors(std::array{PageSampleRect{0, 0, kLandedColumns * kPageOwnedSamples - 1u, kSide - 1u}}));
     ASSERT_EQ(writer.Finish(), "");
 
     PageStoreReader actual;
@@ -1863,7 +2394,7 @@ TEST_F(PageStoreTest, ACoarsePageWrittenByWritePageIsANewInputToTheLevelAbove)
                 const PageAddress address{0, level, px, pz};
                 ASSERT_TRUE(patcher.WritePage(address, level >= 2u ? flat : SurfacePage(expected, address)));
             }
-    ASSERT_TRUE(patcher.RefilterAncestors(PageSampleRect{0, 0, kSide - 1u, kSide - 1u}));
+    ASSERT_TRUE(patcher.RefilterAncestors(std::array{PageSampleRect{0, 0, kSide - 1u, kSide - 1u}}));
     ASSERT_EQ(writer.Finish(), "");
     PageStoreReader actual;
     ASSERT_EQ(actual.Open(baked, PageFieldKind::Splat), "");
@@ -2331,23 +2862,258 @@ TEST_F(PageStoreTest, SixteenBitSourcesCookLosslesslyAsNormalizedHeights)
         ASSERT_EQ(std::bit_cast<uint32>(grid[i]), std::bit_cast<uint32>(today.GetRawSamples()[i])) << i;
 }
 
-TEST_F(PageStoreTest, CookRunsTheSameOnThePoolAsOnOneThread)
+// The pooled cook reads its scan chunk and its bands on the read queue (its hook counts them), not on
+// the cook's thread, and writes the same store as a cook on one thread. The source fits one scan chunk,
+// so the scan is the one read of the whole file; a band after the first starts past offset 0.
+TEST_F(PageStoreTest, APooledCookReadsItsChunksOnTheReadQueue)
 {
     constexpr uint32 kWidth = 700;
     constexpr uint32 kHeight = 300;
     const std::filesystem::path source = m_Dir / "pool.r32";
     WriteR32(source, kWidth, kHeight, Relief);
     JobSystem::WorkStealingThreadPool pool(4);
-    AssetIOService io;
-    io.Start(pool, 1);
-    // The pooled cook reads its scan chunks and bands through the reader threads.
+    std::atomic<uint32> wholeFileReads{0};
+    std::atomic<uint32> laterBandReads{0};
     const std::filesystem::path pooled = m_Dir / "pooled.gepage";
-    ASSERT_EQ(Cook(source, kWidth, kHeight, pooled, {}, &pool, &io).Error, "");
-    io.Stop();
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests(
+            [&](const FileSystem::FileRead& read)
+            {
+                EXPECT_EQ(*read.Path, source);
+                wholeFileReads.fetch_add(read.Offset == 0 && read.Bytes == 4ull * kWidth * kHeight ? 1u : 0u);
+                laterBandReads.fetch_add(read.Offset > 0 ? 1u : 0u);
+            });
+        ASSERT_EQ(Cook(source, kWidth, kHeight, pooled, {}, &pool, &reads).Error, "");
+    }
     pool.Shutdown();
+    EXPECT_EQ(wholeFileReads.load(), 1u);
+    EXPECT_EQ(laterBandReads.load(), (kHeight - 1) / kCookBandRows);
     const std::filesystem::path serial = m_Dir / "serial.gepage";
     ASSERT_EQ(Cook(source, kWidth, kHeight, serial).Error, "");
     EXPECT_EQ(FileBytes(pooled), FileBytes(serial));
+}
+
+namespace
+{
+
+// Counts the read in `held` and holds it until `release` is set. A bounded wait: a failed test must not
+// hang the job system's shutdown.
+void HoldRead(std::atomic<uint32>& held, const std::atomic<bool>& release)
+{
+    held.fetch_add(1);
+    const auto deadline = std::chrono::steady_clock::now() + kLoadTimeout;
+    while (!release.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+} // namespace
+
+// A cancelled cook returns while the band it read ahead is still on the queue: it does not wait for it.
+TEST_F(PageStoreTest, ACancelledCookDoesNotWaitForTheBandItReadAhead)
+{
+    constexpr uint32 kWidth = 700;
+    constexpr uint32 kHeight = 300;
+    const std::filesystem::path source = m_Dir / "cancel.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    JobSystem::WorkStealingThreadPool pool(4);
+    std::atomic<uint32> held{0};
+    std::atomic<bool> release{false};
+    {
+        FileSystem::FileReadQueue reads(pool);
+        HeightCookRequest request;
+        ASSERT_EQ(ResolveHeightCookSource(source, kWidth, kHeight, request.Source), "");
+        ASSERT_EQ(ScanHeightSource(request.Source, &reads, request.Identity), "");
+        request.Output = m_Dir / "cancel.gepage";
+        request.Pool = &pool;
+        request.Reads = &reads;
+        const std::atomic<bool> cancel{true};
+        request.Cancel = &cancel;
+        reads.SetBeforeReadHookForTests(
+            [&](const FileSystem::FileRead& read)
+            {
+                if (read.Offset > 0)
+                    HoldRead(held, release);
+            });
+        std::future<HeightCookResult> cook = std::async(std::launch::async, CookHeightPageStore, std::cref(request));
+        const std::future_status returned = cook.wait_for(std::chrono::seconds(5));
+        release.store(true);
+        EXPECT_EQ(returned, std::future_status::ready);
+        EXPECT_EQ(cook.get().Error, "the cook was cancelled");
+    }
+    pool.Shutdown();
+}
+
+// The reader takes nothing from a queued range past the end of the file.
+TEST_F(PageStoreTest, AQueuedRangePastTheEndIsRefusedAndTakesNothing)
+{
+    const std::filesystem::path source = m_Dir / "short.r32";
+    WriteR32(source, 4, 4, Relief);
+    JobSystem::WorkStealingThreadPool pool(2);
+    {
+        FileSystem::FileReadQueue reads(pool);
+        SourceRangeReader reader(source, &reads);
+        reader.Request(1, ~0ull - 1u);
+        ByteBuffer bytes;
+        EXPECT_FALSE(reader.Take(bytes));
+        EXPECT_EQ(bytes.Size(), 0u);
+    }
+    pool.Shutdown();
+}
+
+// A queued range whose read throws ends Failed on the queue: Take returns false with the exception's text.
+TEST_F(PageStoreTest, AQueuedRangeWhoseReadThrowsTakesNothingAndGivesItsReason)
+{
+    const std::filesystem::path source = m_Dir / "throws.r32";
+    WriteR32(source, 4, 4, Relief);
+    JobSystem::WorkStealingThreadPool pool(2);
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests([](const FileSystem::FileRead&)
+                                        { throw std::runtime_error("the device went away"); });
+        SourceRangeReader reader(source, &reads);
+        reader.Request(0, 4);
+        ByteBuffer bytes;
+        EXPECT_FALSE(reader.Take(bytes));
+        EXPECT_EQ(bytes.Size(), 0u);
+        EXPECT_NE(reader.LastError().find("the device went away"), std::string::npos) << reader.LastError();
+    }
+    pool.Shutdown();
+}
+
+namespace
+{
+
+// Takes a queued range in a job on a compute worker of the queue's pool and returns what Take returned.
+bool TakeOnAComputeWorker(const std::filesystem::path& source)
+{
+    JobSystem::WorkStealingThreadPool pool(2);
+    std::promise<bool> taken;
+    std::future<bool> done = taken.get_future();
+    {
+        FileSystem::FileReadQueue reads(pool);
+        SourceRangeReader reader(source, &reads);
+        reader.Request(0, 4);
+        pool.EnqueueWork([&] { ByteBuffer bytes; taken.set_value(reader.Take(bytes)); });
+        done.wait();
+    }
+    pool.Shutdown();
+    return done.get();
+}
+
+} // namespace
+
+// Take blocks on a continuation that runs on a compute worker of the queue's pool, so it asserts on one.
+TEST_F(PageStoreTest, AQueuedTakeOnAComputeWorkerOfTheQueuesPoolAsserts)
+{
+    const std::filesystem::path source = m_Dir / "worker.r32";
+    WriteR32(source, 4, 4, Relief);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEBUG_DEATH(TakeOnAComputeWorker(source), "compute worker of the read queue's pool");
+}
+
+// A range still queued when the read queue is destroyed is not read: Take returns false, in bounded time.
+TEST_F(PageStoreTest, ARangeQueuedWhenTheQueueIsDestroyedTakesNothing)
+{
+    const std::filesystem::path source = m_Dir / "closed.r32";
+    WriteR32(source, 4, 4, Relief);
+    std::atomic<uint32> held{0};
+    std::atomic<bool> release{false};
+    JobSystem::WorkStealingThreadPool pool(2);
+    {
+        auto reads = std::make_unique<FileSystem::FileReadQueue>(pool);
+        // The two reads at offset 4 hold both read slots, so the range at offset 0 stays queued.
+        reads->SetBeforeReadHookForTests(
+            [&](const FileSystem::FileRead& read)
+            {
+                if (read.Offset > 0)
+                    HoldRead(held, release);
+            });
+        SourceRangeReader first(source, reads.get());
+        SourceRangeReader second(source, reads.get());
+        first.Request(4, 4);
+        second.Request(4, 4);
+        const auto deadline = std::chrono::steady_clock::now() + kLoadTimeout;
+        while (held.load() < 2 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_EQ(held.load(), 2u);
+        SourceRangeReader reader(source, reads.get());
+        reader.Request(0, 4);
+        reads.reset();
+        release.store(true);
+        ByteBuffer bytes;
+        std::future<bool> taken = std::async(std::launch::async, [&] { return reader.Take(bytes); });
+        ASSERT_EQ(taken.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_FALSE(taken.get());
+        EXPECT_EQ(bytes.Size(), 0u);
+    }
+    pool.Shutdown();
+}
+
+// A queued read that fails gives its reason to the cook's error, which names the file once: for a band and for the scan.
+TEST_F(PageStoreTest, AFailedQueuedReadGivesItsReasonToTheCookError)
+{
+    constexpr uint32 kWidth = 700;
+    constexpr uint32 kHeight = 300;
+    const std::filesystem::path source = m_Dir / "gone.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    JobSystem::WorkStealingThreadPool pool(4);
+    {
+        FileSystem::FileReadQueue reads(pool);
+        HeightCookRequest request;
+        ASSERT_EQ(ResolveHeightCookSource(source, kWidth, kHeight, request.Source), "");
+        ASSERT_EQ(ScanHeightSource(request.Source, &reads, request.Identity), "");
+        request.Output = m_Dir / "gone.gepage";
+        request.Pool = &pool;
+        request.Reads = &reads;
+        reads.SetBeforeReadHookForTests(
+            [&source](const FileSystem::FileRead& read)
+            {
+                if (read.Offset > 0)
+                    std::filesystem::remove(source);
+            });
+        const std::string bandError = CookHeightPageStore(request).Error;
+        EXPECT_NE(bandError.find("no file is at"), std::string::npos) << bandError;
+        EXPECT_EQ(bandError.find("gone.r32"), bandError.rfind("gone.r32")) << bandError;
+
+        WriteR32(source, kWidth, kHeight, Relief);
+        reads.SetBeforeReadHookForTests([&source](const FileSystem::FileRead&) { std::filesystem::remove(source); });
+        HeightSourceIdentity identity;
+        const std::string scanError = ScanHeightSource(request.Source, &reads, identity);
+        EXPECT_NE(scanError.find("no file is at"), std::string::npos) << scanError;
+        EXPECT_EQ(scanError.find("gone.r32"), scanError.rfind("gone.r32")) << scanError;
+    }
+    pool.Shutdown();
+}
+
+// The cache hands its read queue to the identity scan and to the cook: the scan's one read of the whole
+// file and the bands past the first are read on the queue.
+TEST_F(PageStoreTest, TheCacheCooksOnTheReadQueueItIsGiven)
+{
+    constexpr uint32 kWidth = 700;
+    constexpr uint32 kHeight = 300;
+    const std::filesystem::path source = m_Dir / "cached.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    JobSystem::WorkStealingThreadPool pool(4);
+    std::atomic<uint32> wholeFileReads{0};
+    std::atomic<uint32> laterBandReads{0};
+    HeightStoreCache::Result store;
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests(
+            [&](const FileSystem::FileRead& read)
+            {
+                wholeFileReads.fetch_add(read.Offset == 0 && read.Bytes == 4ull * kWidth * kHeight ? 1u : 0u);
+                laterBandReads.fetch_add(read.Offset > 0 ? 1u : 0u);
+            });
+        const HeightStoreCache cache(m_Dir / "TerrainPages");
+        store = cache.Ensure(GUID::Generate(), source, kWidth, kHeight, &pool, &reads);
+    }
+    pool.Shutdown();
+    ASSERT_EQ(store.Error, "");
+    EXPECT_TRUE(store.Cooked);
+    EXPECT_EQ(wholeFileReads.load(), 1u);
+    EXPECT_EQ(laterBandReads.load(), (kHeight - 1) / kCookBandRows);
 }
 
 // ---- Sources and keys ------------------------------------------------------------------------------
@@ -2583,7 +3349,7 @@ void ExpectLevelZeroIsTheTileFill(const GeneratedHeightLattice& lattice,
     if (lattice.Source == GeneratedHeightSource::Heightmap)
     {
         config.Base.Source = Components::TerrainBaseSource::HeightmapAsset;
-        config.Base.Heightmap = lattice.Heightmap;
+        config.Base.Heightmap = std::make_shared<const Terrain::HeightfieldData>(lattice.Heightmap->Mip(0));
         config.WorldSizeX = lattice.AuthoredSizeX;
         config.WorldSizeZ = lattice.AuthoredSizeZ;
     }
@@ -2604,7 +3370,8 @@ void ExpectLevelZeroIsTheTileFill(const GeneratedHeightLattice& lattice,
             const float32 tileOriginX = lattice.TerrainOriginX + coord.X * lattice.TileWorldSize;
             const float32 tileOriginZ = lattice.TerrainOriginZ + coord.Z * lattice.TileWorldSize;
             Terrain::HeightfieldData tile(lattice.TileSamples, lattice.TileSamples, 0.0f);
-            TerrainECS::FillTiledBaseRegion(tile, config, lattice.TerrainOriginX, lattice.TerrainOriginZ, tileOriginX,
+            TerrainECS::FillTiledBaseRegion(tile, config, lattice.TerrainOriginX, lattice.TerrainOriginZ,
+                                            lattice.NoiseAnchorX, lattice.NoiseAnchorZ, tileOriginX,
                                             tileOriginZ, lattice.TileWorldSize, lattice.TileWorldSize, 0, 0,
                                             static_cast<int32>(interval), static_cast<int32>(interval), 0.0f);
             // A tile owns its samples but the last row and column, unless it is the grid's last.
@@ -2640,6 +3407,38 @@ TEST(GeneratedHeightPageProviderTest, LevelZeroIsByteIdenticalToTheTileNoiseFill
     // Three samples per meter: a tile size and spacing with no short binary form, so a sample's
     // position from one global spacing rounds differently from the tile's corner plus its offset.
     ExpectLevelZeroIsTheTileFill(NoiseLattice(1000.1f, -77.7f, 1024.0f / 3.0f, 3, 1));
+}
+
+// A terrain 300 km out gives the lattice of its bake frame: the frame's corner and anchor. Its level 0 is the tile
+// fill that reads the noise at the anchor plus the frame position.
+TEST(GeneratedHeightPageProviderTest, AFarTerrainsLevelZeroIsTheTileNoiseFillAtItsAnchor)
+{
+    if (TerrainECS::TerrainService::IsInitialized())
+        TerrainECS::TerrainService::Shutdown();
+    TerrainECS::TerrainService::Initialize();
+    TerrainECS::TiledTerrainConfig config{};
+    config.Base.Noise = Terrain::TerrainNoiseStack{};
+    config.WorldSizeX = 2048.0f;
+    config.WorldSizeZ = 1024.0f;
+    config.HeightScale = 64.0f;
+    config.SamplesPerMeter = 0.25f;
+    const TerrainECS::TiledTerrainHandle handle = TerrainECS::TerrainService::Get().CreateTiledTerrain(config);
+    TerrainECS::TiledTerrainData& tiled = *TerrainECS::TerrainService::Get().GetTiledTerrainData(handle);
+    Components::Terrain terrain{};
+    terrain.SizeX = config.WorldSizeX;
+    terrain.SizeZ = config.WorldSizeZ;
+    Components::WorldTransform transform{};
+    constexpr float64 kFarMeters = 292.0 * Mathematics::kWorldSectorSize;
+    transform.Position = Mathematics::WorldPosition{kFarMeters + 13.37, 0.0, kFarMeters - 7.7};
+    tiled.SetCorner(terrain, transform);
+
+    const GeneratedHeightLattice lattice = TerrainECS::MakeGeneratedHeightLattice(tiled);
+    EXPECT_EQ(lattice.NoiseAnchorX, static_cast<float32>(kFarMeters));
+    EXPECT_EQ(lattice.NoiseAnchorZ, static_cast<float32>(kFarMeters));
+    EXPECT_EQ(lattice.TerrainOriginX, tiled.BakeFrame().CornerX());
+    EXPECT_EQ(lattice.TerrainOriginZ, tiled.BakeFrame().CornerZ());
+    ExpectLevelZeroIsTheTileFill(lattice);
+    TerrainECS::TerrainService::Shutdown();
 }
 
 namespace
@@ -2758,7 +3557,7 @@ TEST(GeneratedHeightPageProviderTest, HeightmapLevelZeroIsByteIdenticalToTheTile
 
     GeneratedHeightLattice lattice = NoiseLattice(-120.5f, 40.25f, 300.0f, 2, 1);
     lattice.Source = GeneratedHeightSource::Heightmap;
-    lattice.Heightmap = heightmap;
+    lattice.Heightmap = std::make_shared<const HeightmapMipChain>(heightmap);
     lattice.AuthoredSizeX = 576.0f;
     lattice.AuthoredSizeZ = 300.0f;
     ExpectLevelZeroIsTheTileFill(lattice);
@@ -2766,6 +3565,246 @@ TEST(GeneratedHeightPageProviderTest, HeightmapLevelZeroIsByteIdenticalToTheTile
     std::swap(lattice.TilesX, lattice.TilesZ);
     std::swap(lattice.AuthoredSizeX, lattice.AuthoredSizeZ);
     ExpectLevelZeroIsTheTileFill(lattice);
+}
+
+namespace
+{
+
+// Every level-N sample of a generated provider, as one row-major grid of the level (owned samples only).
+std::vector<float32> GeneratedLevelGrid(const GeneratedHeightPageProvider& provider, uint8 level)
+{
+    const PageStoreLevel& shape = provider.Levels()[level];
+    std::vector<float32> grid(static_cast<std::size_t>(shape.SamplesX) * shape.SamplesZ);
+    std::vector<float32> page(kPageSampleCount);
+    for (uint32 pz = 0; pz < shape.PagesZ; ++pz)
+        for (uint32 px = 0; px < shape.PagesX; ++px)
+        {
+            EXPECT_TRUE(provider.FillPage(PageAddress{0, level, px, pz}, page));
+            for (uint32 r = 0; r < kPageOwnedSamples && pz * kPageOwnedSamples + r < shape.SamplesZ; ++r)
+                for (uint32 c = 0; c < kPageOwnedSamples && px * kPageOwnedSamples + c < shape.SamplesX; ++c)
+                    grid[static_cast<std::size_t>(pz * kPageOwnedSamples + r) * shape.SamplesX + px * kPageOwnedSamples + c] =
+                        page[static_cast<std::size_t>(r + 1u) * kPageStrideSamples + c + 1u];
+        }
+    return grid;
+}
+
+// A heightmap of `width` x `height` samples over a square terrain of two by two tiles of `tileSamples`
+// samples and `tileMeters` a side. The heightmap spans the tile grid.
+GeneratedHeightLattice HeightmapLattice(uint32 width, uint32 height, uint32 tileSamples, float32 tileMeters,
+                                        const HeightFunction& heightAt)
+{
+    auto heightmap = std::make_shared<Terrain::HeightfieldData>(width, height, 0.0f);
+    for (uint32 z = 0; z < height; ++z)
+        for (uint32 x = 0; x < width; ++x)
+            heightmap->SetSample(x, z, heightAt(x, z));
+    GeneratedHeightLattice lattice;
+    lattice.Source = GeneratedHeightSource::Heightmap;
+    lattice.TileWorldSize = tileMeters;
+    lattice.TileSamples = tileSamples;
+    lattice.TilesX = 2;
+    lattice.TilesZ = 2;
+    lattice.Heightmap = std::make_shared<const HeightmapMipChain>(heightmap);
+    lattice.AuthoredSizeX = 2.0f * tileMeters;
+    lattice.AuthoredSizeZ = 2.0f * tileMeters;
+    return lattice;
+}
+
+// A heightmap lattice of two tiles of 129 samples a side over 256 m: the heightmap's own 257 x 257 grid.
+GeneratedHeightLattice HeightmapGridLattice(const HeightFunction& heightAt)
+{
+    return HeightmapLattice(257, 257, 129, 128.0f, heightAt);
+}
+
+// The largest level-`level` sample of `provider`.
+float32 LevelMaximum(const GeneratedHeightPageProvider& provider, uint8 level)
+{
+    const std::vector<float32> grid = GeneratedLevelGrid(provider, level);
+    return *std::max_element(grid.begin(), grid.end());
+}
+
+constexpr uint32 kSpikeSample = 128; // on the lattice of every level of a 257-sample field
+constexpr float32 kSpikeMeters = 200.0f;
+
+float32 SpikedRelief(uint32 x, uint32 z)
+{
+    return Relief(x, z) + (x == kSpikeSample && z == kSpikeSample ? kSpikeMeters : 0.0f);
+}
+
+} // namespace
+
+// #6202: the coarser levels of a decoded heightmap are the tent pyramid that a cooked store of the
+// same heightmap holds, so a feature narrower than a level's spacing does not alias into the level.
+TEST_F(PageStoreTest, DecodedHeightmapCoarserLevelsAreTheCookedStoresTent)
+{
+    constexpr uint32 kSide = 257;
+    const std::filesystem::path source = m_Dir / "spike.r32";
+    WriteR32(source, kSide, kSide, SpikedRelief);
+    const std::filesystem::path store = m_Dir / "spike.gepage";
+    ASSERT_EQ(Cook(source, kSide, kSide, store).Error, "");
+    PageStoreReader reader;
+    ASSERT_EQ(reader.Open(store, PageFieldKind::Height), "");
+
+    const GeneratedHeightPageProvider spiked(HeightmapGridLattice(SpikedRelief));
+    const GeneratedHeightPageProvider plain(HeightmapGridLattice(Relief));
+    ASSERT_EQ(spiked.Levels().size(), reader.Layout().Levels.size());
+    ASSERT_GE(spiked.Levels().size(), 3u);
+    // The store quantizes each level before the next one filters it: its error grows by half a step a level.
+    float32 tolerance = 0.0f;
+    for (uint8 level = 0; level < spiked.Levels().size(); ++level)
+    {
+        tolerance += 0.5f * reader.Layout().Header.StepPerLevel[level];
+        const PageStoreLevel& shape = spiked.Levels()[level];
+        const std::vector<float32> cooked = LevelGrid(reader, level);
+        const std::vector<float32> paged = GeneratedLevelGrid(spiked, level);
+        for (uint32 z = 0; z < shape.SamplesZ; ++z)
+            for (uint32 x = 0; x < shape.SamplesX; ++x)
+            {
+                const std::size_t i = static_cast<std::size_t>(z) * shape.SamplesX + x;
+                ASSERT_NEAR(paged[i], cooked[i], tolerance) << "level " << int(level) << " sample " << x << "," << z;
+            }
+        if (level == 0)
+            continue;
+        // The tent keeps at most a quarter of a one-sample spike at level 1, less at each coarser level.
+        const uint32 spikeSample = kSpikeSample >> level;
+        const std::size_t at = static_cast<std::size_t>(spikeSample) * shape.SamplesX + spikeSample;
+        EXPECT_LE(paged[at] - GeneratedLevelGrid(plain, level)[at], 0.25f * kSpikeMeters) << "level " << int(level);
+    }
+}
+
+// A 1024-sample heightmap on a 1025-sample lattice has a spacing a hair over the lattice's: level 1 still
+// reads the tent mip 1, so a one-sample spike keeps about a quarter of its height: not all of it (mip 0)
+// and not a sixteenth (mip 2).
+TEST(GeneratedHeightPageProviderTest, PowerOfTwoHeightmapCoarserLevelsAreTheTentOnTheTileLattice)
+{
+    const auto spiked = [](uint32 x, uint32 z) { return x == 2u && z == 2u ? kSpikeMeters : 0.0f; };
+    const GeneratedHeightPageProvider provider(HeightmapLattice(1024, 1024, 513, 512.0f, spiked));
+    ASSERT_GE(provider.Levels().size(), 2u);
+    const float32 level1 = LevelMaximum(provider, 1);
+    EXPECT_LE(level1, 0.25f * kSpikeMeters);
+    EXPECT_GE(level1, 0.125f * kSpikeMeters);
+}
+
+// A ramp h = x + 2z stays the ramp under the tent, so every coarse level reads the ramp at its sample's
+// position, away from the clamped edges. The heightmap's spacing differs per axis and from the lattice's.
+TEST(GeneratedHeightPageProviderTest, CoarserLevelsOfAHeightmapReadItsMipsAtTheirPositions)
+{
+    constexpr uint32 kWidth = 1024;
+    constexpr uint32 kHeight = 512;
+    constexpr float32 kMeters = 256.0f;
+    constexpr uint32 kEdgeSamples = 3; // the clamped tent and the coarser axis's mip reach this far in
+    const auto ramp = [](uint32 x, uint32 z)
+    {
+        return static_cast<float32>(x) * kMeters / static_cast<float32>(kWidth - 1u) +
+               2.0f * static_cast<float32>(z) * kMeters / static_cast<float32>(kHeight - 1u);
+    };
+    const GeneratedHeightPageProvider provider(HeightmapLattice(kWidth, kHeight, 129, kMeters / 2.0f, ramp));
+    uint32 checked = 0;
+    for (uint8 level = 0; level < provider.Levels().size(); ++level)
+    {
+        const PageStoreLevel& shape = provider.Levels()[level];
+        const float32 spacing = static_cast<float32>(1u << level); // level 0 is one meter
+        const std::vector<float32> grid = GeneratedLevelGrid(provider, level);
+        for (uint32 z = kEdgeSamples; z + kEdgeSamples < shape.SamplesZ; ++z)
+            for (uint32 x = kEdgeSamples; x + kEdgeSamples < shape.SamplesX; ++x, ++checked)
+                ASSERT_NEAR(grid[static_cast<std::size_t>(z) * shape.SamplesX + x],
+                            spacing * (static_cast<float32>(x) + 2.0f * static_cast<float32>(z)), 0.01f)
+                    << "level " << int(level) << " sample " << x << "," << z;
+    }
+    EXPECT_GT(checked, 0u);
+}
+
+// The heightmap's X samples are twice as fine as its Z samples. Level 1 reads the mip that its spacing
+// allows on the finer axis, so a one-sample spike keeps 1/64 of its height there: not the 1/16 of a mip
+// chosen by the coarser axis, and not the 1/256 of the next coarser mip.
+TEST(GeneratedHeightPageProviderTest, AHeightmapLevelReadsTheMipOfItsFinerAxis)
+{
+    const auto spiked = [](uint32 x, uint32 z) { return x == 512u && z == 256u ? kSpikeMeters : 0.0f; };
+    const GeneratedHeightPageProvider provider(HeightmapLattice(1025, 513, 129, 128.0f, spiked));
+    ASSERT_GE(provider.Levels().size(), 2u);
+    const float32 level1 = LevelMaximum(provider, 1);
+    EXPECT_LE(level1, kSpikeMeters / 32.0f);
+    EXPECT_GE(level1, kSpikeMeters / 128.0f);
+}
+
+namespace
+{
+
+// The heightmap sample on the grid of `stride` nearest to a sample of a level whose samples lie `spacing`
+// heightmap samples apart. The search covers the middle half of the level's `levelSamples`.
+uint32 SpikeUnderALevelSample(uint32 levelSamples, float64 spacing, uint32 stride)
+{
+    uint32 nearest = 0;
+    float64 nearestDistance = std::numeric_limits<float64>::max();
+    for (uint32 j = levelSamples / 4u; j < 3u * levelSamples / 4u; ++j)
+    {
+        const float64 position = static_cast<float64>(j) * spacing;
+        const float64 onGrid = std::round(position / stride) * stride;
+        if (std::abs(position - onGrid) < nearestDistance)
+        {
+            nearestDistance = std::abs(position - onGrid);
+            nearest = static_cast<uint32>(onGrid);
+        }
+    }
+    return nearest;
+}
+
+} // namespace
+
+// The rows of the coarse-level rule that the tests above do not hold, each heightmap on two by two tiles. A spike
+// under a level sample keeps at most 1.3 times the 2-D tent peak at the level's spacing (1.264 from the blend, the
+// rest from the rounding of the counts), and at least the peak where the level blends. A ramp stays exact.
+TEST(GeneratedHeightPageProviderTest, EveryCoarseLevelOfAHeightmapKeepsAtMostTheTentPeakOfItsSpacing)
+{
+    struct Row
+    {
+        uint32 Samples;
+        uint32 TileSamples;
+        bool Blends; // every level reads between two mips
+    };
+    // 1024 on 513, 1025 on 513, 257 on 1025, 1025 on 769, 1000 on 1025, and 901 on 1025 (the ratio of 3601 on 4097).
+    constexpr Row kRows[] = {{1024, 257, false}, {1025, 257, false}, {257, 513, false},
+                             {1025, 385, true},  {1000, 513, true},  {901, 513, true}};
+    constexpr float32 kTileMeters = 128.0f;
+    constexpr float32 kPeakFactor = 1.3f;
+    constexpr uint32 kEdgeSamples = 3; // the clamped tent of the coarser mip reaches this far in
+    for (const Row& row : kRows)
+    {
+        const float64 heightmapIntervals = static_cast<float64>(row.Samples - 1u);
+        const float64 latticeIntervals = 2.0 * static_cast<float64>(row.TileSamples - 1u);
+        const float32 heightmapSpacing = 2.0f * kTileMeters / static_cast<float32>(row.Samples - 1u);
+        const auto ramp = [heightmapSpacing](uint32 x, uint32 z)
+        { return heightmapSpacing * (static_cast<float32>(x) + 2.0f * static_cast<float32>(z)); };
+        const GeneratedHeightPageProvider smooth(
+            HeightmapLattice(row.Samples, row.Samples, row.TileSamples, kTileMeters, ramp));
+        ASSERT_GE(smooth.Levels().size(), 3u);
+        for (uint8 level = 1; level < smooth.Levels().size(); ++level)
+        {
+            SCOPED_TRACE(testing::Message() << row.Samples << " on " << latticeIntervals + 1.0 << ", level "
+                                            << int(level));
+            const PageStoreLevel& shape = smooth.Levels()[level];
+            const float32 levelSpacing =
+                static_cast<float32>(std::ldexp(2.0 * kTileMeters / latticeIntervals, level));
+            const std::vector<float32> grid = GeneratedLevelGrid(smooth, level);
+            for (uint32 z = kEdgeSamples; z + kEdgeSamples < shape.SamplesZ; ++z)
+                for (uint32 x = kEdgeSamples; x + kEdgeSamples < shape.SamplesX; ++x)
+                    ASSERT_NEAR(grid[static_cast<std::size_t>(z) * shape.SamplesX + x],
+                                levelSpacing * (static_cast<float32>(x) + 2.0f * static_cast<float32>(z)), 0.01f)
+                        << "sample " << x << "," << z;
+
+            // The level's spacing in heightmap samples; the spike sits on the grids of both mips around it.
+            const float64 spacing = std::ldexp(heightmapIntervals / latticeIntervals, level);
+            const uint32 stride = 2u * std::max(1u, std::bit_floor(static_cast<uint32>(spacing)));
+            const uint32 at = SpikeUnderALevelSample(shape.SamplesX, spacing, stride);
+            const auto spiked = [at](uint32 x, uint32 z) { return x == at && z == at ? kSpikeMeters : 0.0f; };
+            const GeneratedHeightPageProvider provider(
+                HeightmapLattice(row.Samples, row.Samples, row.TileSamples, kTileMeters, spiked));
+            const float32 kept = LevelMaximum(provider, level);
+            const float64 tentPeak = 1.0 / (std::max(1.0, spacing) * std::max(1.0, spacing));
+            EXPECT_LE(kept, kPeakFactor * tentPeak * kSpikeMeters) << "spike at " << at;
+            if (row.Blends)
+                EXPECT_GE(kept, tentPeak * kSpikeMeters) << "spike at " << at;
+        }
+    }
 }
 
 TEST(GeneratedHeightPageProviderTest, CoarserLevelsSitOnTheLevelZeroLatticeAndKeepItsMean)
@@ -2851,8 +3890,9 @@ TEST(GeneratedHeightPageProviderTest, NoiseStackGrowsWithTheTerrainAndKeepsSmall
                                   {137.25f, -411.5f, 0x3f2157a6u},
                                   {-999.0f, 512.75f, 0x3f5f6d4eu},
                                   {333.3f, 777.7f, 0x3f023942u}};
+    const Terrain::TerrainNoiseFrame smoothFrame(smooth, {0.0f, 0.0f});
     for (const Golden& golden : kGolden)
-        EXPECT_EQ(std::bit_cast<uint32>(Terrain::SampleWorldSpaceNoise(golden.X, golden.Z, smooth)), golden.Bits)
+        EXPECT_EQ(std::bit_cast<uint32>(Terrain::SampleWorldSpaceNoise(smoothFrame, {golden.X, golden.Z})), golden.Bits)
             << golden.X << ", " << golden.Z;
 
     terrain.SizeX = 250000.0f;
@@ -2885,12 +3925,12 @@ TEST(GeneratedHeightPageProviderTest, LargeOctavesGrowWithTheirWavelength)
     constexpr double kTopOctaveSpan = 5.137;
     float32 low = std::numeric_limits<float32>::max();
     float32 high = std::numeric_limits<float32>::lowest();
+    const Terrain::TerrainNoiseFrame frame(stack, {0.0f, 0.0f});
     for (int32 z = -4; z < 4; ++z)
         for (int32 x = -4; x < 4; ++x)
         {
-            const float32 value = Terrain::SampleWorldSpaceNoise(static_cast<float32>(x) * kTopCell,
-                                                                 static_cast<float32>(z) * kTopCell, stack,
-                                                                 kOnlyTopOctave);
+            const float32 value = Terrain::SampleWorldSpaceNoise(
+                frame, {static_cast<float32>(x) * kTopCell, static_cast<float32>(z) * kTopCell}, kOnlyTopOctave);
             low = std::min(low, value);
             high = std::max(high, value);
         }
@@ -2920,11 +3960,13 @@ TEST(GeneratedHeightPageProviderTest, RealizedTopIsTheHighestPointAtEveryTerrain
               Components::TerrainNoisePreset::Rugged})
         {
             const Terrain::TerrainNoiseStack stack = TerrainECS::GeneratedNoiseStackOf(terrain, {preset});
+            const Terrain::TerrainNoiseFrame frame(stack, {0.0f, 0.0f});
             float32 high = std::numeric_limits<float32>::lowest();
             for (int32 z = -kHalfSamples; z <= kHalfSamples; ++z)
                 for (int32 x = -kHalfSamples; x <= kHalfSamples; ++x)
-                    high = std::max(high, Terrain::SampleWorldSpaceNoise(static_cast<float32>(x) * spacing,
-                                                                         static_cast<float32>(z) * spacing, stack));
+                    high = std::max(high, Terrain::SampleWorldSpaceNoise(
+                                              frame,
+                                              {static_cast<float32>(x) * spacing, static_cast<float32>(z) * spacing}));
             ::testing::Test::RecordProperty("share_" + std::to_string(static_cast<int64>(size)) + "_" +
                                                 std::to_string(static_cast<int32>(preset)),
                                             std::to_string(high / stack.BandTop()));
@@ -3027,66 +4069,17 @@ PageFetchOutcome WaitForFetch(PageFetcher& fetcher)
 
 } // namespace
 
-TEST_F(PageStoreTest, PagesLoadThroughTheAssetReaderThreadsAndDecodeOffThem)
+TEST_F(PageStoreTest, APageFetchWhoseJobNeverRunsStillEndsOnce)
 {
-    const std::filesystem::path source = m_Dir / "load.r32";
-    WriteR32(source, 400, 300, Relief);
-    const std::filesystem::path store = m_Dir / "load.gepage";
-    ASSERT_EQ(Cook(source, 400, 300, store).Error, "");
-    auto reader = std::make_shared<PageStoreReader>();
-    ASSERT_EQ(reader->Open(store, PageFieldKind::Height), "");
+    // A generated page: its fetch is a job of the pool. A store page is read on the queue's channel instead.
+    auto planes = std::make_shared<GeneratedPagePlanes>();
+    planes->Levels = BuildPageStoreLevels(kPageOwnedSamples + 1u, kPageOwnedSamples + 1u);
+    planes->FaceCount = 1;
+    planes->Formats = {PageFieldFormat::Rgba8};
+    planes->Fill = [](const PageAddress&, std::span<const std::span<uint8>>) { return true; };
 
-    JobSystem::WorkStealingThreadPool pool(2);
-    AssetIOService io;
-    io.Start(pool, 1);
-
-    PageFetcher fetcher(&pool, &io, 1);
-    const auto load = [&](const PageAddress& address, std::shared_ptr<std::atomic<bool>> cancel) {
-        fetcher.Fetch(PageSource{reader, nullptr}, address, std::move(cancel), PageFetchTag{});
-        return WaitForFetch(fetcher);
-    };
-
-    for (const PageAddress address : {PageAddress{0, 0, 0, 0}, PageAddress{0, 0, 3, 2}, PageAddress{0, 1, 1, 1}})
-    {
-        const PageFetchOutcome loaded = load(address, std::make_shared<std::atomic<bool>>(false));
-        ASSERT_NE(loaded.Bytes, nullptr) << loaded.Error;
-        EXPECT_EQ(loaded.Address, address);
-        EXPECT_EQ(Heights(*loaded.Bytes), PageSamples(*reader, address));
-    }
-
-    const PageFetchOutcome absent = load(PageAddress{0, 0, 9, 9}, nullptr);
-    EXPECT_TRUE(absent.Absent);
-    EXPECT_NE(absent.Error.find("not in the store"), std::string::npos);
-
-    const PageFetchOutcome cancelled = load(PageAddress{0, 0, 1, 1}, std::make_shared<std::atomic<bool>>(true));
-    EXPECT_EQ(cancelled.Bytes, nullptr);
-    EXPECT_FALSE(cancelled.Absent);
-    EXPECT_FALSE(cancelled.Error.empty());
-
-    // Reuse keeps out a buffer that another owner holds: the next page does not decode into it.
-    const PageFetchOutcome held = load(PageAddress{0, 0, 0, 0}, nullptr);
-    ASSERT_NE(held.Bytes, nullptr) << held.Error;
-    fetcher.Reuse(held.Bytes);
-    const PageFetchOutcome next = load(PageAddress{0, 0, 3, 2}, nullptr);
-    ASSERT_NE(next.Bytes, nullptr) << next.Error;
-    EXPECT_NE(next.Bytes.get(), held.Bytes.get()) << "the decode wrote into bytes another owner holds";
-    EXPECT_EQ(Heights(*held.Bytes), PageSamples(*reader, PageAddress{0, 0, 0, 0}));
-
-    io.Stop();
-    pool.Shutdown();
-}
-
-TEST_F(PageStoreTest, APageLoadWhoseDecodeNeverRunsStillResolvesOnce)
-{
-    const std::filesystem::path source = m_Dir / "shutdown.r32";
-    WriteR32(source, 200, 200, Relief);
-    const std::filesystem::path store = m_Dir / "shutdown.gepage";
-    ASSERT_EQ(Cook(source, 200, 200, store).Error, "");
-    auto reader = std::make_shared<PageStoreReader>();
-    ASSERT_EQ(reader->Open(store, PageFieldKind::Height), "");
-
-    // One worker, held by a job until the pool shuts down: the page's read completes and its
-    // decode is queued behind that job, so the shutdown cancels the decode without running it.
+    // One worker, held by a job until the pool shuts down: the page's fetch job is queued behind
+    // that job, so the shutdown drops the fetch job without running it.
     // Declared before the pool: the held job can still read it after the release.
     std::atomic<bool> release{false};
     JobSystem::WorkStealingThreadPool pool(1);
@@ -3094,16 +4087,10 @@ TEST_F(PageStoreTest, APageLoadWhoseDecodeNeverRunsStillResolvesOnce)
         while (!release.load())
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
     });
-    AssetIOService io;
-    io.Start(pool, 1);
 
-    PageFetcher fetcher(&pool, &io, 1);
-    fetcher.Fetch(PageSource{reader, nullptr}, PageAddress{0, 0, 0, 0}, nullptr, PageFetchTag{});
-
-    const auto deadline = std::chrono::steady_clock::now() + kLoadTimeout;
-    while (io.GetQueuedReadCount() != 0 && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    io.Stop(); // joins the reader, which has read the page and queued its decode
+    FileSystem::FileReadQueue reads(pool);
+    PageFetcher fetcher(&reads, 1);
+    fetcher.Fetch(PageSource{nullptr, nullptr, {}, planes}, PageAddress{0, 0, 0, 0}, nullptr, PageFetchTag{});
     std::thread releaser([&release]() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         release.store(true);
@@ -3120,9 +4107,253 @@ TEST_F(PageStoreTest, APageLoadWhoseDecodeNeverRunsStillResolvesOnce)
     EXPECT_TRUE(finished.empty());
 }
 
+// A fetch whose cancel is set before its job runs ends with an error and no bytes, also for a page
+// that is in the store.
+TEST_F(PageStoreTest, AFetchCancelledBeforeItsJobRunsEndsWithAnErrorAndNoBytes)
+{
+    const std::filesystem::path source = m_Dir / "cancel.r32";
+    WriteR32(source, 200, 200, Relief);
+    const std::filesystem::path store = m_Dir / "cancel.gepage";
+    ASSERT_EQ(Cook(source, 200, 200, store).Error, "");
+    auto reader = std::make_shared<PageStoreReader>();
+    ASSERT_EQ(reader->Open(store, PageFieldKind::Height), "");
+    ASSERT_NE(reader->Layout().FindPresent(PageAddress{0, 0, 0, 0}), nullptr);
+
+    JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue reads(pool);
+    PageFetcher fetcher(&reads, 1);
+    fetcher.Fetch(PageSource{reader, nullptr}, PageAddress{0, 0, 0, 0}, std::make_shared<std::atomic<bool>>(true),
+                  PageFetchTag{});
+    const PageFetchOutcome outcome = WaitForFetch(fetcher);
+    EXPECT_EQ(outcome.Bytes, nullptr);
+    EXPECT_FALSE(outcome.Absent);
+    EXPECT_FALSE(outcome.Error.empty());
+    pool.Shutdown();
+}
+
+// A page that is not in a store, fetched by a fetcher with a read queue, is made on a job of the queue's pool,
+// not inline on the thread that asks for it.
+TEST_F(PageStoreTest, AGeneratedPageWithAReadQueueIsMadeOnAJobNotOnTheCallingThread)
+{
+    std::thread::id filledOn;
+    auto planes = std::make_shared<GeneratedPagePlanes>();
+    planes->Levels = BuildPageStoreLevels(kPageOwnedSamples + 1u, kPageOwnedSamples + 1u);
+    planes->FaceCount = 1;
+    planes->Formats = {PageFieldFormat::Rgba8};
+    planes->Fill = [&filledOn](const PageAddress&, std::span<const std::span<uint8>> filled) {
+        filledOn = std::this_thread::get_id();
+        std::ranges::fill(filled[0], uint8{1});
+        return true;
+    };
+
+    JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue reads(pool);
+    PageFetcher fetcher(&reads, 1);
+    fetcher.Fetch(PageSource{nullptr, nullptr, {}, planes}, PageAddress{0, 0, 0, 0}, nullptr, PageFetchTag{});
+    const PageFetchOutcome outcome = WaitForFetch(fetcher);
+    ASSERT_NE(outcome.Bytes, nullptr) << "the generated page did not load: " << outcome.Error;
+    EXPECT_NE(filledOn, std::this_thread::get_id());
+    pool.Shutdown();
+}
+
+// A cooked game opens its height store as a field of a terrain container, at an offset in the file. A page
+// fetched from that field through the read queue has the same bytes as from the loose store.
+TEST_F(PageStoreTest, AContainerFieldsPageReadThroughTheQueueHasTheLooseStoresBytes)
+{
+    const std::filesystem::path source = m_Dir / "q.r32";
+    WriteR32(source, 260, 200, Relief);
+    const std::filesystem::path store = m_Dir / "q.gepage";
+    ASSERT_EQ(Cook(source, 260, 200, store).Error, "");
+    const std::filesystem::path container = m_Dir / "q.geterrain";
+    const TerrainContainerField field{PageFieldKind::Height, store};
+    ASSERT_EQ(WriteTerrainContainer(container, {&field, 1}), "");
+    auto loose = std::make_shared<PageStoreReader>();
+    ASSERT_EQ(loose->Open(store, PageFieldKind::Height), "");
+    auto packed = std::make_shared<PageStoreReader>();
+    ASSERT_EQ(OpenTerrainContainerField(container, PageFieldKind::Height, *packed), "");
+    ASSERT_GT(packed->BaseOffset(), 0u);
+
+    JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue reads(pool);
+    PageFetcher fetcher(&reads, 1);
+    uint32 compared = 0;
+    for (uint8 level = 0; level < loose->Layout().Levels.size(); ++level)
+        for (uint32 pz = 0; pz < loose->Layout().Levels[level].PagesZ; ++pz)
+            for (uint32 px = 0; px < loose->Layout().Levels[level].PagesX; ++px)
+            {
+                const PageAddress address{0, level, px, pz};
+                if (!loose->Layout().FindPresent(address))
+                    continue;
+                fetcher.Fetch(PageSource{packed, nullptr}, address, nullptr, PageFetchTag{});
+                const PageFetchOutcome fromField = WaitForFetch(fetcher);
+                fetcher.Fetch(PageSource{loose, nullptr}, address, nullptr, PageFetchTag{});
+                const PageFetchOutcome fromLoose = WaitForFetch(fetcher);
+                ASSERT_NE(fromField.Bytes, nullptr) << fromField.Error;
+                ASSERT_NE(fromLoose.Bytes, nullptr) << fromLoose.Error;
+                EXPECT_EQ(*fromField.Bytes, *fromLoose.Bytes);
+                ++compared;
+            }
+    EXPECT_GT(compared, 0u);
+    pool.Shutdown();
+}
+
+namespace
+{
+
+// Waits for `count` fetches of `fetcher` to end and returns them; fewer when they do not end in time.
+std::vector<FinishedPageFetch> WaitForFetches(PageFetcher& fetcher, std::size_t count)
+{
+    std::vector<FinishedPageFetch> ended;
+    std::vector<FinishedPageFetch> finished;
+    const auto deadline = std::chrono::steady_clock::now() + kLoadTimeout;
+    while (ended.size() < count && std::chrono::steady_clock::now() < deadline)
+    {
+        fetcher.Finished(finished);
+        for (FinishedPageFetch& fetch : finished)
+            ended.push_back(std::move(fetch));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return ended;
+}
+
+} // namespace
+
+// A store with a read queue reads each present page once on the queue, never on a compute worker, and
+// loads the bytes the store holds.
+TEST_F(PageStoreTest, AStorePageWithAReadQueueIsReadOnceOffTheComputeWorkers)
+{
+    const std::filesystem::path source = m_Dir / "queued.r32";
+    WriteR32(source, 300, 300, Relief);
+    const std::filesystem::path store = m_Dir / "queued.gepage";
+    ASSERT_EQ(Cook(source, 300, 300, store).Error, "");
+    auto reader = std::make_shared<PageStoreReader>();
+    ASSERT_EQ(reader->Open(store, PageFieldKind::Height), "");
+    const std::vector<PageAddress> pages{{0, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}, {0, 0, 1, 1}};
+    for (const PageAddress& page : pages)
+        ASSERT_NE(reader->Layout().FindPresent(page), nullptr);
+    const PageAddress absent{0, 0, 9, 9};
+    ASSERT_EQ(reader->Layout().FindPresent(absent), nullptr);
+
+    std::atomic<uint32> reads{0};
+    std::atomic<bool> onAComputeWorker{false};
+    JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue queue(pool);
+    queue.SetBeforeReadHookForTests(
+        [&](const FileSystem::FileRead&)
+        {
+            reads.fetch_add(1);
+            if (JobSystem::WorkStealingThreadPool::IsComputeWorkerOf(&pool))
+                onAComputeWorker = true;
+        });
+    const PageSource pageSource{reader, nullptr};
+    const auto absentTag = static_cast<uint32>(pages.size());
+    PageFetcher fetcher(&queue, absentTag + 1u);
+    for (uint32 i = 0; i < pages.size(); ++i)
+        fetcher.Fetch(pageSource, pages[i], nullptr, PageFetchTag{i});
+    fetcher.Fetch(pageSource, absent, nullptr, PageFetchTag{absentTag});
+
+    const std::vector<FinishedPageFetch> finished = WaitForFetches(fetcher, pages.size() + 1u);
+    ASSERT_EQ(finished.size(), pages.size() + 1u);
+    for (const FinishedPageFetch& fetch : finished)
+    {
+        if (fetch.Tag.Stream == absentTag)
+        {
+            EXPECT_TRUE(fetch.Outcome.Absent);
+            EXPECT_EQ(fetch.Outcome.Bytes, nullptr);
+            EXPECT_EQ(fetch.Outcome.Error, "");
+            continue;
+        }
+        ASSERT_NE(fetch.Outcome.Bytes, nullptr) << fetch.Outcome.Error;
+        const PageFetchOutcome direct = FetchPage(pageSource, pages[fetch.Tag.Stream]);
+        ASSERT_NE(direct.Bytes, nullptr) << direct.Error;
+        EXPECT_EQ(*fetch.Outcome.Bytes, *direct.Bytes);
+    }
+    EXPECT_EQ(reads.load(), pages.size());
+    EXPECT_FALSE(onAComputeWorker.load());
+}
+
+// A store page fetch whose cancel is set before its read ends once, as restarted, with no bytes and
+// without a read.
+TEST_F(PageStoreTest, ACancelledStorePageFetchEndsOnceAsRestartedWithoutARead)
+{
+    const std::filesystem::path source = m_Dir / "cancelqueued.r32";
+    WriteR32(source, 200, 200, Relief);
+    const std::filesystem::path store = m_Dir / "cancelqueued.gepage";
+    ASSERT_EQ(Cook(source, 200, 200, store).Error, "");
+    auto reader = std::make_shared<PageStoreReader>();
+    ASSERT_EQ(reader->Open(store, PageFieldKind::Height), "");
+    ASSERT_NE(reader->Layout().FindPresent(PageAddress{0, 0, 0, 0}), nullptr);
+
+    std::atomic<uint32> reads{0};
+    JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue queue(pool);
+    queue.SetBeforeReadHookForTests([&reads](const FileSystem::FileRead&) { reads.fetch_add(1); });
+    PageFetcher fetcher(&queue, 1);
+    fetcher.Fetch(PageSource{reader, nullptr}, PageAddress{0, 0, 0, 0}, std::make_shared<std::atomic<bool>>(true),
+                  PageFetchTag{});
+
+    const PageFetchOutcome outcome = WaitForFetch(fetcher);
+    EXPECT_EQ(outcome.Error, "the stream was restarted");
+    EXPECT_EQ(outcome.Bytes, nullptr);
+    EXPECT_FALSE(outcome.Absent);
+    EXPECT_EQ(reads.load(), 0u);
+    std::vector<FinishedPageFetch> finished;
+    fetcher.Finished(finished);
+    EXPECT_TRUE(finished.empty()) << "the fetch ends once";
+}
+
+// A store page whose read still waits in the queue when the job system shuts down ends once, as
+// cancelled, with no bytes; the reads that ran before end with their bytes.
+TEST_F(PageStoreTest, AStorePageReadDroppedAtShutdownEndsOnceAsCancelled)
+{
+    const std::filesystem::path source = m_Dir / "dropped.r32";
+    WriteR32(source, 300, 300, Relief);
+    const std::filesystem::path store = m_Dir / "dropped.gepage";
+    ASSERT_EQ(Cook(source, 300, 300, store).Error, "");
+    auto reader = std::make_shared<PageStoreReader>();
+    ASSERT_EQ(reader->Open(store, PageFieldKind::Height), "");
+    const PageAddress pages[] = {{0, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+
+    std::atomic<uint32> held{0};
+    std::atomic<bool> release{false};
+    JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue queue(pool);
+    queue.SetBeforeReadHookForTests([&](const FileSystem::FileRead&) { HoldRead(held, release); });
+    PageFetcher fetcher(&queue, 3);
+    // Both reads at once are held, so the third page's read waits in the queue.
+    for (uint32 i = 0; i < 3; ++i)
+        fetcher.Fetch(PageSource{reader, nullptr}, pages[i], nullptr, PageFetchTag{i});
+    const auto deadline = std::chrono::steady_clock::now() + kLoadTimeout;
+    while (held.load() < 2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_EQ(held.load(), 2u);
+
+    std::thread shutdown([&pool] { pool.Shutdown(); });
+    while (!pool.IsShuttingDown() && std::chrono::steady_clock::now() < deadline + kLoadTimeout)
+        std::this_thread::yield();
+    release = true;
+    shutdown.join();
+
+    const std::vector<FinishedPageFetch> finished = WaitForFetches(fetcher, 3);
+    ASSERT_EQ(finished.size(), 3u);
+    for (const FinishedPageFetch& fetch : finished)
+    {
+        if (fetch.Tag.Stream == 2u)
+        {
+            EXPECT_EQ(fetch.Outcome.Bytes, nullptr);
+            EXPECT_EQ(fetch.Outcome.Error, "the page fetch was cancelled");
+        }
+        else
+            EXPECT_NE(fetch.Outcome.Bytes, nullptr) << fetch.Outcome.Error;
+    }
+    std::vector<FinishedPageFetch> again;
+    fetcher.Finished(again);
+    EXPECT_TRUE(again.empty()) << "each fetch ends once";
+}
+
 // A page of any field loads through the one loader at the bytes its format holds: a splat page its
 // decoded RGBA8 samples (130^2 x 4 = 67,600 B), a BC5 normal page its blocks as stored (34^2 blocks
-// x 16 = 18,496 B), which the GPU samples as they are. Through the reader threads and inline alike.
+// x 16 = 18,496 B), which the GPU samples as they are. On a job and inline alike.
 TEST_F(PageStoreTest, APageOfEveryFormatLoadsAtTheBytesItsFormatHolds)
 {
     constexpr uint32 kSide = 300u;
@@ -3140,8 +4371,7 @@ TEST_F(PageStoreTest, APageOfEveryFormatLoadsAtTheBytesItsFormatHolds)
     ASSERT_EQ(normal->Open(normalFile, PageFieldKind::Normal), "");
 
     JobSystem::WorkStealingThreadPool pool(2);
-    AssetIOService io;
-    io.Start(pool, 1);
+    FileSystem::FileReadQueue reads(pool);
     const PageAddress address{0, 0, 1, 1};
     ByteBuffer stored;
     ASSERT_TRUE(normal->ReadPageBytes(address, stored));
@@ -3156,7 +4386,7 @@ TEST_F(PageStoreTest, APageOfEveryFormatLoadsAtTheBytesItsFormatHolds)
     {
         const PageSource source{page.Reader, nullptr};
         EXPECT_EQ(source.PayloadBytes(), page.Bytes);
-        PageFetcher fetcher(&pool, &io, 1);
+        PageFetcher fetcher(&reads, 1);
         fetcher.Fetch(source, address, nullptr, PageFetchTag{});
         const PageFetchOutcome outcome = WaitForFetch(fetcher);
         ASSERT_NE(outcome.Bytes, nullptr) << outcome.Error;
@@ -3166,7 +4396,6 @@ TEST_F(PageStoreTest, APageOfEveryFormatLoadsAtTheBytesItsFormatHolds)
         ASSERT_NE(fetched.Bytes, nullptr) << fetched.Error;
         EXPECT_EQ(*fetched.Bytes, page.Payload);
     }
-    io.Stop();
     pool.Shutdown();
 }
 
@@ -3225,6 +4454,9 @@ TEST_F(PageStoreTest, ACookReportsEverySourceRowReadTwice)
 namespace
 {
 
+// The Updates of 1/60 s that kPageReleaseHold lasts.
+constexpr uint32 kHoldFramesAt60 = static_cast<uint32>(kPageReleaseHold * 60 / std::chrono::seconds(1));
+
 // Every page of a generated lattice, as a level rule closed under parents would want them.
 std::vector<PageWant> EveryPage(std::span<const PageStoreLevel> levels)
 {
@@ -3244,7 +4476,7 @@ std::vector<PageWant> EveryPage(const GeneratedHeightPageProvider& provider)
 // A camera at `position` that looks every way.
 std::array<TerrainECS::PageRequestCamera, 1> DiscCamera(const Mathematics::Vector3& position)
 {
-    return {TerrainECS::PageRequestCamera{position, {}, 0.0f, false}};
+    return {TerrainECS::PageRequestCamera{Mathematics::WorldPosition::FromVector3(position), {}, 0.0f, false}};
 }
 
 // Frames until `done` holds (loads land between frames on the pool), at most a few seconds.
@@ -3260,12 +4492,98 @@ uint64 RunFramesUntil(PageResidencyManager& residency, uint64 frame, Done done)
     return frame;
 }
 
+// Each frame's resident pages of field 1 in stream and address order, when streams 10 and 11 of the field want the
+// same pages and `first` is configured before the other. Two loads in flight, so the pages arrive over many frames.
+std::vector<std::vector<CachedPage>> ResidentPagesByFrame(const std::shared_ptr<GeneratedHeightPageProvider>& provider,
+                                                          std::span<const PageWant> wanted, uint32 first, uint32 slots)
+{
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 2;
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, slots, 2, 0.0f);
+    residency.Configure(first, 1, PageSource{nullptr, provider});
+    residency.Configure(first == 10u ? 11u : 10u, 1, PageSource{nullptr, provider});
+    std::vector<std::vector<CachedPage>> frames;
+    for (uint64 frame = 1; frame <= slots; ++frame) // two loads a frame: every slot fills by half of these frames
+    {
+        residency.Request(10, wanted);
+        residency.Request(11, wanted);
+        residency.Update(frame, 1.0f / 60.0f, false);
+        std::vector<CachedPage> resident = residency.FieldCache(1).Resident();
+        std::ranges::sort(resident);
+        frames.push_back(std::move(resident));
+    }
+    return frames;
+}
+
+// Stream `stream`'s pyramid of one top page and four level-0 pages, every level-0 page at one distance.
+std::vector<PageWant> TiedPyramidWants(uint32 stream)
+{
+    std::vector<PageWant> wants = {PageWant{PageAddress{0, 1, 0, 0}, 0.0f, false, stream, true}};
+    for (uint32 z = 0; z < 2; ++z)
+        for (uint32 x = 0; x < 2; ++x)
+            wants.push_back(PageWant{PageAddress{0, 0, x, z}, 5.0f, false, stream, false});
+    return wants;
+}
+
+// The pages of streams 10 and 11 (`first` configured first) still on the CPU after both stop wanting their top two
+// levels in the same frame and the trim drops three of the ten, every one last wanted at the same frame.
+std::vector<CachedPage> PagesKeptByTheTrim(const std::shared_ptr<GeneratedHeightPageProvider>& provider, uint32 first)
+{
+    PageResidencyBudget budget;
+    budget.CpuBytes = 7u * kPageSampleCount * sizeof(float32);
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.Configure(first, 1, PageSource{nullptr, provider});
+    residency.Configure(first == 10u ? 11u : 10u, 1, PageSource{nullptr, provider});
+    const std::vector<PageWant> wanted = EveryPage(*provider);
+    const std::vector<PageWant> few(wanted.end() - 5, wanted.end()); // the top two levels, closed under parents
+    uint64 frame = 0;
+    while (frame < 40)
+    {
+        residency.Request(10, few);
+        residency.Request(11, few);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    }
+    residency.Request(10, {});
+    residency.Request(11, {});
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    std::vector<CachedPage> kept;
+    for (uint32 stream : {10u, 11u})
+        for (const PageWant& want : few)
+            if (residency.Bytes(stream, want.Address) != nullptr)
+                kept.push_back(CachedPage{stream, want.Address});
+    return kept;
+}
+
+// Which of streams 10 and 11 (`first` configured first) holds its one CPU window page after two frames, when the CPU
+// pages may hold one load in flight: one stream's page loads before the other's.
+std::array<bool, 2> StreamsHoldingTheirCpuWindowPage(const std::shared_ptr<GeneratedHeightPageProvider>& provider,
+                                                     uint32 first)
+{
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 4; // a quarter of them for the CPU pages: one
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.Configure(first, 1, PageSource{nullptr, provider});
+    residency.Configure(first == 10u ? 11u : 10u, 1, PageSource{nullptr, provider});
+    const uint32 noPinnedLevel = static_cast<uint32>(provider->Levels().size());
+    const std::array<PageAddress, 1> window{PageAddress{0, 0, 0, 0}};
+    for (uint64 frame = 1; frame <= 2; ++frame)
+    {
+        residency.RequestCpu(10, noPinnedLevel, window);
+        residency.RequestCpu(11, noPinnedLevel, window);
+        residency.Update(frame, 1.0f / 60.0f, false);
+    }
+    return {residency.Bytes(10, window[0]) != nullptr, residency.Bytes(11, window[0]) != nullptr};
+}
+
 } // namespace
 
 // A camera that pans between two halves of a store streams the level-0 pages of each half in and out
-// through the asset reader threads. Once each half streamed twice, a page that streams in again
-// allocates only in its asset read: its fetch, its decode and its landing reuse what the first pages left.
-TEST_F(PageStoreTest, AStorePageThatStreamsInAgainAllocatesOnlyInItsAssetRead)
+// on Background jobs. Once each half streamed twice, a page that streams in again allocates only its
+// job and its bytes: its fetch state and its landing reuse what the first pages left.
+TEST_F(PageStoreTest, AStorePageThatStreamsInAgainAllocatesOnlyItsJobAndItsBytes)
 {
     const std::filesystem::path source = m_Dir / "steady.r32";
     WriteR32(source, 1024, 512, Relief);
@@ -3288,12 +4606,11 @@ TEST_F(PageStoreTest, AStorePageThatStreamsInAgainAllocatesOnlyInItsAssetRead)
     ASSERT_EQ(halves[0].size(), halves[1].size());
 
     JobSystem::WorkStealingThreadPool pool(2);
-    AssetIOService io;
-    io.Start(pool, 1);
+    FileSystem::FileReadQueue reads(pool);
     PageResidencyBudget budget;
     budget.CpuBytes = uint64(halves[0].size()) * PagePayloadBytes(PageFieldFormat::HeightSteps); // one half
     budget.UploadsPerFrame = 1024;
-    PageResidencyManager residency(&pool, &io, budget);
+    PageResidencyManager residency(&reads, budget);
     residency.ConfigureField(1, static_cast<uint32>(halves[0].size()), 2, 0.0f);
     residency.Configure(1, 1, PageSource{reader, nullptr});
 
@@ -3333,19 +4650,21 @@ TEST_F(PageStoreTest, AStorePageThatStreamsInAgainAllocatesOnlyInItsAssetRead)
         allocations = std::min(allocations, scope.Count());
         ASSERT_EQ(loads, uint32(levels[0].PagesX * levels[0].PagesZ)) << "each level-0 page streams in once";
     }
-    // The asset read's four a page: the file path that ReadStorePage copies, the ReadFileRange buffer,
-    // the read job and the job's task data. Below Debug level, the read's Debug log line formats nothing.
-    // The count is process-wide, so a slack of 8 lets another thread allocate: far below one a page (32).
-    EXPECT_LE(allocations, 4u * loads + 8) << "over " << loads << " pages";
-    io.Stop();
     pool.Shutdown();
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    // Four a page: the job's task data (its envelope comes from the job system's slab pool), the
+    // payload's shared holder and its buffer, and the stored bytes read from the file. The count is
+    // process-wide, so a slack of 8 lets another thread allocate: far below one a page (32).
+    EXPECT_LE(allocations, 4u * loads + 8) << "over " << loads << " pages";
 }
 
 TEST(PageResidencyTest, WantedPagesLoadAssignAndThenAParkedCameraDoesNoWork)
 {
     JobSystem::WorkStealingThreadPool pool(2);
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(7, 128, 2, 0.4f);
     residency.Configure(7, 7, PageSource{nullptr, provider});
     const std::vector<PageWant> wanted = EveryPage(*provider);
@@ -3391,12 +4710,13 @@ TEST(PageResidencyTest, WantedPagesLoadAssignAndThenAParkedCameraDoesNoWork)
 }
 
 // A parked frame repeats no per-page pass: each pass runs only when its input changed. Pages no
-// longer wanted are still released after the hysteresis while the frames are otherwise quiet.
+// longer wanted are still released after the hold while the frames are otherwise quiet.
 TEST(PageResidencyTest, AParkedFrameAfterASettledSetVisitsNoPage)
 {
     JobSystem::WorkStealingThreadPool pool(2);
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(7, 128, 2, 0.4f);
     residency.Configure(7, 7, PageSource{nullptr, provider});
     const std::vector<PageWant> wanted = EveryPage(*provider);
@@ -3413,9 +4733,9 @@ TEST(PageResidencyTest, AParkedFrameAfterASettledSetVisitsNoPage)
         EXPECT_EQ(residency.PageVisitsThisFrame(), 0u) << "parked frame " << i;
     }
 
-    // The top two levels only: the others go after the hysteresis, then the frames are quiet again.
+    // The top two levels only: the others go after the hold, then the frames are quiet again.
     const std::vector<PageWant> few(wanted.end() - 5, wanted.end());
-    for (uint32 i = 0; i <= kPageReleaseHysteresisFrames + 4u; ++i)
+    for (uint32 i = 0; i <= kHoldFramesAt60 + 4u; ++i)
     {
         residency.Request(7, few);
         residency.Update(++frame, 1.0f / 60.0f, false);
@@ -3434,7 +4754,8 @@ TEST(PageResidencyTest, EveryStreamSharesOneUploadCapAndOneCpuBudget)
     PageResidencyBudget budget;
     budget.UploadsPerFrame = 3;
     budget.CpuBytes = 7u * kPageSampleCount * sizeof(float32); // 7 pages, fewer than both streams want
-    PageResidencyManager residency(&pool, nullptr, budget);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
     residency.ConfigureField(1, 128, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     residency.ConfigureField(2, 128, 2, 0.0f);
@@ -3462,6 +4783,46 @@ TEST(PageResidencyTest, EveryStreamSharesOneUploadCapAndOneCpuBudget)
     pool.Shutdown();
 }
 
+// Passing teleport = true to PageResidencyManager::Update raises the shared upload cap across fields from
+// UploadsPerFrame to UploadsPerFrameTeleport, and passing false restores UploadsPerFrame.
+TEST(PageResidencyTest, TeleportRaisesTheSharedUploadCapAcrossFields)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    PageResidencyBudget budget;
+    budget.UploadsPerFrame = 2;
+    budget.UploadsPerFrameTeleport = 5;
+    PageResidencyManager residency(nullptr, budget);
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.ConfigureField(2, 128, 2, 0.0f);
+    residency.Configure(2, 2, PageSource{nullptr, provider});
+    const std::vector<PageWant> wanted = EveryPage(*provider);
+    // Keep the top two levels (5 pages, closed under parents) in each field: 10 pages total.
+    ASSERT_GE(wanted.size(), 5u);
+    const std::vector<PageWant> topFive(wanted.end() - 5, wanted.end());
+    residency.Request(1, topFive);
+    residency.Request(2, topFive);
+
+    // Inline loads complete during the first Update, and AssignLoaded runs on the loaded pages at the next Update.
+    uint64 frame = 1;
+    residency.Update(frame, 1.0f / 60.0f, false);
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    const uint32 walkAssigns = residency.FieldCache(1).AssignsThisFrame() + residency.FieldCache(2).AssignsThisFrame();
+    EXPECT_EQ(walkAssigns, budget.UploadsPerFrame);
+
+    // Raising teleport to true assigns up to UploadsPerFrameTeleport across both fields in one Update.
+    residency.Update(++frame, 1.0f / 60.0f, true);
+    const uint32 teleportAssigns =
+        residency.FieldCache(1).AssignsThisFrame() + residency.FieldCache(2).AssignsThisFrame();
+    EXPECT_EQ(teleportAssigns, budget.UploadsPerFrameTeleport);
+
+    // Returning teleport to false caps the remaining loaded pages back at UploadsPerFrame.
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    const uint32 postTeleportAssigns =
+        residency.FieldCache(1).AssignsThisFrame() + residency.FieldCache(2).AssignsThisFrame();
+    EXPECT_EQ(postTeleportAssigns, budget.UploadsPerFrame);
+}
+
 // The CPU budget counts each page by the bytes it holds: a height page 67,600 B, a BC5 normal page
 // 18,496 B, so a field of small pages keeps more of them under the same budget.
 TEST(PageResidencyTest, TheCpuBudgetCountsEachPageByTheBytesItHolds)
@@ -3480,7 +4841,8 @@ TEST(PageResidencyTest, TheCpuBudgetCountsEachPageByTheBytesItHolds)
     JobSystem::WorkStealingThreadPool pool(2);
     PageResidencyBudget budget;
     budget.CpuBytes = 5u * kHeightPage + 4u * kNormalPage; // the height pages and 4 of the 14 normal pages
-    PageResidencyManager residency(&pool, nullptr, budget);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
     residency.ConfigureField(1, 128, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     residency.ConfigureField(2, 128, 2, 0.0f);
@@ -3548,7 +4910,8 @@ TEST(PageResidencyTest, TheTrimDropsTheLeastRecentlyWantedPageFirst)
     JobSystem::WorkStealingThreadPool pool(2);
     PageResidencyBudget budget;
     budget.CpuBytes = 5u * kHeightPage + 13u * kNormalPage;
-    PageResidencyManager residency(&pool, nullptr, budget);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
     residency.ConfigureField(1, 128, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     residency.ConfigureField(2, 128, 2, 0.0f);
@@ -3607,7 +4970,7 @@ TEST(PageResidencyTest, AnUploadedPageStaysOnTheCpuAndIsPlacedAgainWithNoNewLoad
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
     const std::vector<PageWant> wanted = EveryPage(*provider);
     const std::vector<PageWant> few(wanted.end() - 5, wanted.end()); // the top two levels, closed under parents
-    PageResidencyManager residency(nullptr, nullptr, PageResidencyBudget{}); // inline loads, drained a frame later
+    PageResidencyManager residency(nullptr, PageResidencyBudget{}); // inline loads, drained a frame later
     residency.ConfigureField(1, 6, 2, 0.0f); // one stream's pages and the other's top page, which stays
     residency.Configure(1, 1, PageSource{nullptr, provider});
     residency.Configure(2, 1, PageSource{nullptr, provider});
@@ -3643,7 +5006,7 @@ TEST(PageResidencyTest, TwoTerrainsOfAFieldShareItsSlotsNearestFirst)
     constexpr uint32 kFieldSlots = 12;
     ASSERT_GT(nearTerrain.size(), kFieldSlots);
 
-    PageResidencyManager residency(nullptr, nullptr, PageResidencyBudget{}); // inline loads, drained a frame later
+    PageResidencyManager residency(nullptr, PageResidencyBudget{}); // inline loads, drained a frame later
     residency.ConfigureField(1, kFieldSlots, 2, 0.0f);
     residency.Configure(10, 1, PageSource{nullptr, provider});
     residency.Configure(11, 1, PageSource{nullptr, provider});
@@ -3673,7 +5036,117 @@ TEST(PageResidencyTest, TwoTerrainsOfAFieldShareItsSlotsNearestFirst)
         EXPECT_EQ(page.Stream, 10u);
 }
 
-// ---- Review fold (PR #3072): one priority across streams, bounded loads, retries, restarts --------------
+TEST(PageResidencyTest, EqualWantsLoadTheSamePagesInTheSameOrderWhateverOrderTheStreamsWereConfiguredIn)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> wanted = EveryPage(*provider); // ties on distance and level, within and across streams
+    // An odd count of slots, fewer than the two streams want: a tie at the last slot decides which stream gets it.
+    const uint32 slots = static_cast<uint32>(wanted.size()) + 1u;
+    const std::vector<std::vector<CachedPage>> tenFirst = ResidentPagesByFrame(provider, wanted, 10, slots);
+    const std::vector<std::vector<CachedPage>> elevenFirst = ResidentPagesByFrame(provider, wanted, 11, slots);
+    ASSERT_EQ(tenFirst.back().size(), slots);
+    for (std::size_t frame = 0; frame < tenFirst.size(); ++frame)
+        EXPECT_EQ(tenFirst[frame], elevenFirst[frame]) << "frame " << frame + 1 << " holds other pages";
+}
+
+TEST(PageResidencyTest, AFullCacheGivesTiedWantsOfTwoStreamsTheSameSlotsInAnyListOrder)
+{
+    std::array<std::vector<PageWant>, 3> lists;
+    lists[0] = TiedPyramidWants(10);
+    const std::vector<PageWant> eleven = TiedPyramidWants(11);
+    lists[0].insert(lists[0].end(), eleven.begin(), eleven.end());
+    lists[1] = eleven;
+    const std::vector<PageWant> ten = TiedPyramidWants(10);
+    lists[1].insert(lists[1].end(), ten.begin(), ten.end());
+    lists[2].assign(lists[1].rbegin(), lists[1].rend()); // the tied pages of each stream in reverse order too
+    std::array<std::vector<CachedPage>, 3> resident;
+    for (std::size_t order = 0; order < resident.size(); ++order)
+    {
+        PageCache cache;
+        cache.Configure(5, 2, 0.0f); // the two top pages and three of the eight level-0 pages
+        for (uint64 frame = 1; frame <= 4; ++frame)
+            cache.Update(frame, 1.0f / 60.0f, lists[order], 64);
+        resident[order] = cache.Resident();
+        std::ranges::sort(resident[order]);
+    }
+    ASSERT_EQ(resident[0].size(), 5u);
+    EXPECT_EQ(resident[0], resident[1]) << "the order of the streams in the list chose the pages that got a slot";
+    EXPECT_EQ(resident[0], resident[2]) << "the order of a stream's pages in the list chose the pages that got a slot";
+}
+
+namespace
+{
+// How long a cache holds a page no longer wanted. Two top pages are wanted for twice the hold, then only the first.
+// The first Update without the second steps `firstStep` s (`firstClockStep` on the clock), each later one `step`.
+// Returns the clock's seconds at the Update that released the page and at the Update before it.
+std::pair<float64, float64> HoldUntilRelease(float32 firstStep, float64 firstClockStep, float32 step)
+{
+    PageCache cache;
+    cache.Configure(2, 2, 0.0f);
+    const PageWant kept{PageAddress{}, 0.0f, false, 1, true};
+    const PageWant dropped{PageAddress{}, 0.0f, false, 2, true};
+    const std::array both{kept, dropped};
+    uint64 frame = 0;
+    for (uint32 i = 0; i < 2u * kHoldFramesAt60; ++i)
+        cache.Update(++frame, 1.0f / 60.0f, both, 64);
+    EXPECT_NE(cache.SlotOf(dropped.Page()), kNoResidentSlot);
+    float64 seconds = 0.0;
+    float64 before = 0.0;
+    for (uint32 i = 0; i < 10000 && cache.SlotOf(dropped.Page()) != kNoResidentSlot; ++i)
+    {
+        before = seconds;
+        seconds += i == 0 ? firstClockStep : float64(step);
+        cache.Update(++frame, i == 0 ? firstStep : step, std::span(&kept, 1), 64);
+    }
+    EXPECT_EQ(cache.SlotOf(dropped.Page()), kNoResidentSlot) << "the page was never released";
+    return {seconds, before};
+}
+} // namespace
+
+// A page no longer wanted stays half a second at 30, 120 and 3,000 frames a second: released at the first Update
+// past kPageReleaseHold, within the clock's 1 us of the sum of the steps.
+TEST(PageCacheTest, APageNoLongerWantedStaysHalfASecondAtAnyFrameRate)
+{
+    const float64 hold = std::chrono::duration<float64>(kPageReleaseHold).count();
+    for (const float32 framesPerSecond : {30.0f, 120.0f, 3000.0f})
+    {
+        const float32 step = 1.0f / framesPerSecond;
+        const auto [released, before] = HoldUntilRelease(step, step, step);
+        EXPECT_GT(released, hold) << framesPerSecond << " frames a second: released " << released << " s after";
+        EXPECT_LE(before, hold + 1e-6) << framesPerSecond << " frames a second: still held " << before << " s after";
+    }
+}
+
+// A stall: a step of 5 s moves the hold clock by kPageHoldClockMaxStep only, so the pages held when the
+// stall began do not all go at once.
+TEST(PageCacheTest, AStallMovesTheHoldClockByItsLongestStepOnly)
+{
+    const float64 hold = std::chrono::duration<float64>(kPageReleaseHold).count();
+    const float32 step = 1.0f / 60.0f;
+    const float64 longestStep = std::chrono::duration<float64>(kPageHoldClockMaxStep).count();
+    const auto [released, before] = HoldUntilRelease(5.0f, longestStep, step);
+    EXPECT_GT(released, hold) << "released " << released << " s of the hold clock after";
+    EXPECT_LE(before, hold + 1e-6) << "still held " << before << " s of the hold clock after";
+}
+
+TEST(PageResidencyTest, TheTrimDropsTheSamePagesOfEquallyRecentStreamsWhateverOrderTheyWereConfiguredIn)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<CachedPage> tenFirst = PagesKeptByTheTrim(provider, 10);
+    ASSERT_EQ(tenFirst.size(), 7u);
+    EXPECT_EQ(tenFirst, PagesKeptByTheTrim(provider, 11)) << "the configure order chose the pages that the trim kept";
+}
+
+TEST(PageResidencyTest, TheSameStreamsCpuWindowPageLoadsFirstWhateverOrderTheStreamsWereConfiguredIn)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::array<bool, 2> tenFirst = StreamsHoldingTheirCpuWindowPage(provider, 10);
+    ASSERT_NE(tenFirst[0], tenFirst[1]) << "one stream's window page loads a frame before the other's";
+    EXPECT_EQ(tenFirst, StreamsHoldingTheirCpuWindowPage(provider, 11))
+        << "the configure order chose the stream whose CPU window page loaded first";
+}
+
+// ---- One priority across streams, bounded loads, retries, restarts ----------------------------------------
 
 TEST(PageResidencyTest, APinnedPageOfOneStreamLoadsBeforeAnotherStreamsFinePages)
 {
@@ -3684,7 +5157,7 @@ TEST(PageResidencyTest, APinnedPageOfOneStreamLoadsBeforeAnotherStreamsFinePages
     {
         PageResidencyBudget budget;
         budget.LoadsInFlight = 2;
-        PageResidencyManager residency(nullptr, nullptr, budget); // inline loads, drained a frame later
+        PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
         residency.ConfigureField(1, 128, 2, 0.0f);
         residency.Configure(1, 1, PageSource{nullptr, provider});
         residency.ConfigureField(2, 128, 2, 0.0f);
@@ -3707,7 +5180,7 @@ TEST(PageResidencyTest, AStreamDoesNotLoadAndKeepMorePagesThanItsCacheCanHold)
     const std::vector<PageWant> every = EveryPage(*provider);
     PageResidencyBudget budget;
     budget.CpuBytes = 4u * kPageSampleCount * sizeof(float32);
-    PageResidencyManager residency(nullptr, nullptr, budget);
+    PageResidencyManager residency(nullptr, budget);
     residency.ConfigureField(1, 4, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     residency.Request(1, every);
@@ -3717,6 +5190,1124 @@ TEST(PageResidencyTest, AStreamDoesNotLoadAndKeepMorePagesThanItsCacheCanHold)
     EXPECT_LE(residency.CpuBytes(), budget.CpuBytes)
         << "pages on the CPU: " << residency.CpuBytes() / (kPageSampleCount * sizeof(float32)) << " of "
         << every.size() << " wanted, for a cache of 4 slots and a budget of 4 pages";
+}
+
+namespace
+{
+
+// One Rgba8 plane of `pagesPerSide` level-0 pages a side: a plane stream drops a page's bytes after its upload,
+// so each refresh of a resident page loads it again.
+std::shared_ptr<GeneratedPagePlanes> FilledPlanes(uint32 pagesPerSide)
+{
+    auto planes = std::make_shared<GeneratedPagePlanes>();
+    const uint32 samples = pagesPerSide * kPageOwnedSamples + 1u;
+    planes->Levels = BuildPageStoreLevels(samples, samples);
+    planes->FaceCount = 1;
+    planes->Formats = {PageFieldFormat::Rgba8};
+    planes->Fill = [](const PageAddress&, std::span<const std::span<uint8>> filled) {
+        std::ranges::fill(filled[0], uint8{1});
+        return true;
+    };
+    return planes;
+}
+
+// Updates until field `field` holds `wanted` of stream `stream` in its slots.
+uint64 SettleField(PageResidencyManager& residency, uint32 field, uint32 stream, const std::vector<PageWant>& wanted)
+{
+    uint64 frame = 0;
+    while (frame < 100 && residency.FieldCache(field).ResidentCount() < wanted.size())
+    {
+        residency.Request(stream, wanted);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    }
+    return frame;
+}
+
+// Two height streams, each in a field of its own.
+void ConfigureTwoHeightFields(PageResidencyManager& residency, const std::shared_ptr<GeneratedHeightPageProvider>& provider)
+{
+    for (const uint32 field : {1u, 2u})
+    {
+        residency.ConfigureField(field, 128, 2, 0.0f);
+        residency.Configure(field, field, PageSource{nullptr, provider});
+    }
+}
+
+// Which of streams 10 and 11 (`first` configured first) over the same planes ends its refresh first, when both refresh
+// the same samples and one load is in flight at a time: the streams' reloads take turns in some order.
+std::array<bool, 2> StreamsRefreshedFirst(const std::shared_ptr<GeneratedPagePlanes>& planes, uint32 first)
+{
+    const std::vector<PageWant> every = EveryPage(planes->Levels);
+    const std::vector<PageWant> coarse(every.end() - 5, every.end()); // the top two levels, closed under parents
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 1;
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, 64, 2, 0.0f);
+    residency.Configure(first, 1, PageSource{nullptr, nullptr, {}, planes});
+    residency.Configure(first == 10u ? 11u : 10u, 1, PageSource{nullptr, nullptr, {}, planes});
+    uint64 frame = 0;
+    while (frame < 100 && residency.FieldCache(1).ResidentCount() < 2u * coarse.size())
+    {
+        residency.Request(10, coarse);
+        residency.Request(11, coarse);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    }
+    residency.Refresh(10, 0, PageSampleRect{0u, 0u, 1u, 1u}); // a corner that the coarse pages over it read
+    residency.Refresh(11, 0, PageSampleRect{0u, 0u, 1u, 1u});
+    for (uint64 last = frame + 20; frame < last && residency.Refreshing(10) && residency.Refreshing(11);)
+    {
+        residency.Request(10, coarse);
+        residency.Request(11, coarse);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    }
+    return {!residency.Refreshing(10), !residency.Refreshing(11)};
+}
+
+// Which of streams 10 and 11 (`first` configured first) holds its one CPU window page after one frame that may fetch
+// one page in the frame. The clock stands still, so the fetch deadline never ends the fetch.
+std::array<bool, 2> StreamsFetchedInTheFrame(const std::shared_ptr<GeneratedHeightPageProvider>& provider, uint32 first)
+{
+    PageResidencyBudget budget;
+    budget.CpuSyncFetchPages = 1;
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    PageResidencyManager residency(nullptr, budget, [now] { return now; }); // inline loads, drained a frame later
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.Configure(first, 1, PageSource{nullptr, provider});
+    residency.Configure(first == 10u ? 11u : 10u, 1, PageSource{nullptr, provider});
+    const uint32 noPinnedLevel = static_cast<uint32>(provider->Levels().size());
+    const std::array<PageAddress, 1> window{PageAddress{0, 0, 0, 0}};
+    residency.RequestCpu(10, noPinnedLevel, window);
+    residency.RequestCpu(11, noPinnedLevel, window);
+    residency.Update(1, 1.0f / 60.0f, false);
+    return {residency.Bytes(10, window[0]) != nullptr, residency.Bytes(11, window[0]) != nullptr};
+}
+
+} // namespace
+
+TEST(PageResidencyTest, TheSameStreamEndsItsRefreshFirstWhateverOrderTheStreamsWereConfiguredIn)
+{
+    const std::shared_ptr<GeneratedPagePlanes> planes = FilledPlanes(4);
+    const std::array<bool, 2> tenFirst = StreamsRefreshedFirst(planes, 10);
+    ASSERT_NE(tenFirst[0], tenFirst[1]) << "one stream's reloads end before the other's";
+    EXPECT_EQ(tenFirst, StreamsRefreshedFirst(planes, 11))
+        << "the configure order chose the stream whose refreshed pages reloaded first";
+}
+
+TEST(PageResidencyTest, TheSameStreamsCpuWindowPageIsFetchedInTheFrameWhateverOrderTheStreamsWereConfiguredIn)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::array<bool, 2> tenFirst = StreamsFetchedInTheFrame(provider, 10);
+    ASSERT_NE(tenFirst[0], tenFirst[1]) << "the frame fetches one page of the two";
+    EXPECT_TRUE(tenFirst[0]) << "stream 11's CPU window page was fetched first: the streams take turns in stream id order";
+    EXPECT_EQ(tenFirst, StreamsFetchedInTheFrame(provider, 11))
+        << "the configure order chose the stream whose CPU window page was fetched in the frame";
+}
+
+// The refreshed resident pages of one field, more than the whole budget, reload in every Update. The wanted pages of
+// another field still start, its share (half the budget) each Update; the refreshed pages keep theirs and take the
+// rest: no load idles, each refreshed page reloads once the refreshes stop, and a field with no stream has no share.
+TEST(PageResidencyTest, AnotherFieldsRefreshedPagesDoNotTakeAFieldsShareOfTheLoads)
+{
+    const std::shared_ptr<GeneratedPagePlanes> planes = FilledPlanes(4);
+    const std::vector<PageWant> surface = EveryPage(planes->Levels);
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 2, 2));
+    const std::vector<PageWant> heights = EveryPage(*provider);
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 8;
+    const uint32 share = budget.LoadsInFlight / 2u; // two fields want loads
+    ASSERT_GT(surface.size(), 2u * budget.LoadsInFlight) << "the refreshed pages do not fill the budget each Update";
+    ASSERT_GT(heights.size(), share);
+
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, 64, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, nullptr, {}, planes});
+    residency.ConfigureField(2, static_cast<uint32>(heights.size()), 2, 0.0f); // every height page is placeable
+    residency.Configure(2, 2, PageSource{nullptr, provider});
+    residency.ConfigureField(3, 1, 2, 0.0f); // wants no loads
+    uint64 frame = SettleField(residency, 1, 1, surface);
+    ASSERT_EQ(residency.FieldCache(1).ResidentCount(), surface.size());
+
+    const PageStoreLevel& level0 = planes->Levels.front();
+    const PageSampleRect whole{0u, 0u, level0.SamplesX - 1u, level0.SamplesZ - 1u};
+    const auto heightsLoaded = [&] {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            heights, [&](const PageWant& want) { return residency.Bytes(2, want.Address) != nullptr; }));
+    };
+    // The rule's bound: `share` loads start each Update, and each lands at the next.
+    const uint32 bound = static_cast<uint32>((heights.size() + share - 1u) / share) + 1u;
+    const uint64 reloadsBefore = residency.PagesProduced(1);
+    uint32 updates = 0;
+    while (updates < 4u * bound && heightsLoaded() < heights.size())
+    {
+        residency.Refresh(1, 0, whole);
+        residency.Request(1, surface);
+        residency.Request(2, heights);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        ++updates;
+        EXPECT_EQ(residency.LoadsStartedThisFrame(), budget.LoadsInFlight) << "a load idled at Update " << updates;
+    }
+    EXPECT_EQ(heightsLoaded(), heights.size());
+    EXPECT_LE(updates, bound) << "the height field's pages waited behind the surface field's refreshed pages";
+    EXPECT_GE(residency.PagesProduced(1) - reloadsBefore, uint64{share} * (updates - 1u))
+        << "the refreshed pages waited behind the height field's wanted pages";
+
+    for (uint32 i = 0; i < bound + 2u * surface.size() / budget.LoadsInFlight && residency.Refreshing(1); ++i)
+    {
+        residency.Request(1, surface);
+        residency.Request(2, heights);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    }
+    EXPECT_FALSE(residency.Refreshing(1)) << "a refreshed page was not reloaded";
+}
+
+// A load that ends without bytes counts out of its field's loads in flight: a field's first loads come back absent
+// from its source while another field's refreshed pages fill the budget, and its other pages still start at its share.
+TEST(PageResidencyTest, AFieldsLoadsThatComeBackAbsentLeaveItsShareOfTheLoads)
+{
+    const std::shared_ptr<GeneratedPagePlanes> planes = FilledPlanes(4);
+    const std::vector<PageWant> surface = EveryPage(planes->Levels);
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 8;
+    const uint32 share = budget.LoadsInFlight / 2u; // two fields want loads
+    const std::shared_ptr<GeneratedPagePlanes> sparse = FilledPlanes(4);
+    const std::vector<PageWant> wanted = EveryPage(sparse->Levels);
+    auto fills = std::make_shared<uint32>(0u);
+    sparse->Fill = [fills, share](const PageAddress&, std::span<const std::span<uint8>> filled) {
+        if ((*fills)++ < share)
+            return false; // absent from the source
+        std::ranges::fill(filled[0], uint8{2});
+        return true;
+    };
+    ASSERT_GT(surface.size(), 2u * budget.LoadsInFlight) << "the refreshed pages do not fill the budget each Update";
+
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, 64, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, nullptr, {}, planes});
+    residency.ConfigureField(2, 64, 2, 0.0f);
+    residency.Configure(2, 2, PageSource{nullptr, nullptr, {}, sparse});
+    uint64 frame = SettleField(residency, 1, 1, surface);
+    ASSERT_EQ(residency.FieldCache(1).ResidentCount(), surface.size());
+
+    const PageStoreLevel& level0 = planes->Levels.front();
+    const PageSampleRect whole{0u, 0u, level0.SamplesX - 1u, level0.SamplesZ - 1u};
+    const uint64 present = wanted.size() - share;
+    // The first Update's `share` loads come back absent; then `share` start each Update, and each lands at the next.
+    const uint32 bound = static_cast<uint32>((present + share - 1u) / share) + 2u;
+    uint32 updates = 0;
+    while (updates < 4u * bound && residency.PagesProduced(2) < present)
+    {
+        residency.Refresh(1, 0, whole);
+        residency.Request(1, surface);
+        residency.Request(2, wanted);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        ++updates;
+    }
+    EXPECT_EQ(*fills, wanted.size()) << "a page loaded twice or never";
+    EXPECT_EQ(residency.PagesProduced(2), present);
+    EXPECT_LE(updates, bound) << "the absent loads kept field 2's share";
+}
+
+// A field alone keeps the whole budget, spent as before: its refreshed pages reload before its wanted pages load.
+TEST(PageResidencyTest, AFieldAloneSpendsTheWholeBudgetOnItsRefreshedPagesFirst)
+{
+    const std::shared_ptr<GeneratedPagePlanes> planes = FilledPlanes(4);
+    const std::vector<PageWant> every = EveryPage(planes->Levels);
+    const std::vector<PageWant> coarse(every.end() - 5, every.end()); // the top two levels, closed under parents
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 8;
+    ASSERT_GT(every.size() - coarse.size(), budget.LoadsInFlight);
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, 64, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, nullptr, {}, planes});
+    uint64 frame = SettleField(residency, 1, 1, coarse);
+    ASSERT_EQ(residency.FieldCache(1).ResidentCount(), coarse.size());
+
+    residency.Refresh(1, 0, PageSampleRect{0u, 0u, 1u, 1u}); // a corner that the coarse pages over it read
+    residency.Request(1, every);
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(residency.LoadsStartedThisFrame(), budget.LoadsInFlight);
+    residency.Request(1, every);
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    const PageCache& cache = residency.FieldCache(1);
+    EXPECT_GT(cache.Rewrites().size(), 0u) << "the refreshed pages waited behind the wanted pages";
+    EXPECT_EQ(cache.Rewrites().size() + cache.AssignsThisFrame(), budget.LoadsInFlight);
+}
+
+// With fewer loads than fields that want them, no field has a share: the loads go in the one order, nearest first.
+TEST(PageResidencyTest, FewerLoadsThanWaitingFieldsGoInTheOneOrder)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> nearer = EveryPage(*provider);
+    std::vector<PageWant> farther = nearer;
+    for (PageWant& want : farther)
+        want.Distance += 1000.0f;
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 1;
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    ConfigureTwoHeightFields(residency, provider);
+    residency.Request(1, farther);
+    residency.Request(2, nearer);
+    residency.Update(1, 1.0f / 60.0f, false);
+    residency.Update(2, 1.0f / 60.0f, false);
+    EXPECT_NE(residency.Bytes(2, nearer.back().Address), nullptr) << "the nearest page did not take the one load";
+    for (const PageWant& want : farther)
+        EXPECT_EQ(residency.Bytes(1, want.Address), nullptr) << "a farther page took the one load";
+}
+
+// A field that wants fewer loads than its share leaves the rest to the other field in the same Update.
+TEST(PageResidencyTest, AShareAFieldLeavesGoesToTheOtherFieldInTheSameUpdate)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 2, 2));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 8;
+    ASSERT_GT(every.size(), budget.LoadsInFlight);
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    ConfigureTwoHeightFields(residency, provider);
+    residency.Request(1, std::vector<PageWant>{every.back()}); // one page: less than its share of 4
+    residency.Request(2, every);
+    residency.Update(1, 1.0f / 60.0f, false);
+    EXPECT_EQ(residency.LoadsStartedThisFrame(), budget.LoadsInFlight) << "the share field 1 left idled";
+}
+
+// A field whose refreshed pages need no load (a height page keeps its bytes and is rewritten from them) wants no
+// loads: the two fields whose wanted pages wait share the budget, half each.
+TEST(PageResidencyTest, AFieldWhoseRefreshedPagesNeedNoLoadTakesNoShare)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 2, 2));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    std::vector<PageWant> farther = every;
+    for (PageWant& want : farther)
+        want.Distance += 1000.0f;
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 8;
+    const uint32 share = budget.LoadsInFlight / 2u; // fields 1 and 2
+    ASSERT_GT(every.size(), budget.LoadsInFlight);
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    ConfigureTwoHeightFields(residency, provider);
+    residency.ConfigureField(3, static_cast<uint32>(every.size()), 2, 0.0f); // every page of field 3 is placeable
+    residency.Configure(3, 3, PageSource{nullptr, provider});
+    uint64 frame = SettleField(residency, 3, 3, every);
+    ASSERT_EQ(residency.FieldCache(3).ResidentCount(), every.size());
+
+    residency.Refresh(3, 0, PageSampleRect{0u, 0u, 1u, 1u}); // resident pages with their bytes loaded
+    ASSERT_TRUE(residency.Refreshing(3));
+    for (int i = 0; i < 2; ++i) // the first Update's loads land at the second
+    {
+        residency.Request(1, every);
+        residency.Request(2, farther);
+        residency.Request(3, every);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    }
+    const auto farLoaded = static_cast<uint32>(std::ranges::count_if(
+        farther, [&](const PageWant& want) { return residency.Bytes(2, want.Address) != nullptr; }));
+    EXPECT_EQ(farLoaded, share) << "the refreshed pages that need no load took a share";
+}
+
+// A field whose wanted pages need no load wants no loads, also when it is the only field with wanted pages: two fields
+// that want only reloads (their refreshed pages no longer wanted) keep half the loads in flight each, not a third.
+TEST(PageResidencyTest, TwoFieldsOfRefreshedPagesKeepHalfTheLoadsEachBesideAFieldThatNeedsNone)
+{
+    const std::shared_ptr<GeneratedPagePlanes> planes = FilledPlanes(4);
+    const std::vector<PageWant> surface = EveryPage(planes->Levels);
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 2, 2));
+    const std::vector<PageWant> heights = EveryPage(*provider);
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 8;
+    const uint32 share = budget.LoadsInFlight / 2u; // fields 1 and 2
+    ASSERT_GT(surface.size(), budget.LoadsInFlight);
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    for (const uint32 field : {1u, 2u})
+    {
+        residency.ConfigureField(field, 64, 2, 0.0f);
+        residency.Configure(field, field, PageSource{nullptr, nullptr, {}, FilledPlanes(4)});
+    }
+    residency.ConfigureField(3, static_cast<uint32>(heights.size()), 2, 0.0f); // every height page is placeable
+    residency.Configure(3, 3, PageSource{nullptr, provider});
+    const auto settled = [&] {
+        return residency.FieldCache(1).ResidentCount() == surface.size() &&
+               residency.FieldCache(2).ResidentCount() == surface.size() &&
+               residency.FieldCache(3).ResidentCount() == heights.size();
+    };
+    uint64 frame = 0;
+    while (frame < 100 && !settled())
+    {
+        residency.Request(1, surface);
+        residency.Request(2, surface);
+        residency.Request(3, heights);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    }
+    ASSERT_TRUE(settled());
+
+    const PageStoreLevel& level0 = planes->Levels.front();
+    const PageSampleRect whole{0u, 0u, level0.SamplesX - 1u, level0.SamplesZ - 1u};
+    residency.Refresh(1, 0, whole);
+    residency.Refresh(2, 0, whole);
+    const uint64 reloadsBefore1 = residency.PagesProduced(1);
+    const uint64 reloadsBefore2 = residency.PagesProduced(2);
+    for (int i = 0; i < 2; ++i) // the first Update's loads land at the second
+    {
+        residency.Request(1, {}); // resident, no longer wanted: only their refreshed pages load
+        residency.Request(2, {});
+        residency.Request(3, heights);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        if (i == 0)
+        {
+            EXPECT_EQ(residency.LoadsStartedThisFrame(), budget.LoadsInFlight);
+        }
+    }
+    EXPECT_EQ(residency.PagesProduced(1) - reloadsBefore1, share) << "field 1's refreshed pages lost their share";
+    EXPECT_EQ(residency.PagesProduced(2) - reloadsBefore2, share) << "field 2's refreshed pages lost their share";
+}
+
+// With two fields that may want loads, no candidate is visited to find which fields wait: a field that needs no load
+// leaves its share to the second pass of the same Update (here field 1's wanted pages are resident).
+TEST(PageResidencyTest, TwoFieldsThatMayWantLoadsWalkNoCandidateToFindWhichWait)
+{
+    const std::shared_ptr<GeneratedPagePlanes> planes = FilledPlanes(4);
+    const std::vector<PageWant> surface = EveryPage(planes->Levels);
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 1; // shares of 0: one reload fills the budget before a wanted page is visited
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    for (const uint32 field : {1u, 2u})
+    {
+        residency.ConfigureField(field, 64, 2, 0.0f);
+        residency.Configure(field, field, PageSource{nullptr, nullptr, {}, FilledPlanes(4)});
+        residency.Request(field, surface);
+    }
+    uint64 frame = RunFramesUntil(residency, 0, [&] {
+        return residency.FieldCache(1).ResidentCount() == surface.size() &&
+               residency.FieldCache(2).ResidentCount() == surface.size();
+    });
+    ASSERT_EQ(residency.FieldCache(1).ResidentCount(), surface.size());
+    ASSERT_EQ(residency.FieldCache(2).ResidentCount(), surface.size());
+    residency.Request(2, {}); // resident until their release: field 2 has refreshed pages but no candidates
+    for (int i = 0; i < 4; ++i)
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    const uint32 quiet = residency.PageVisitsThisFrame(); // field 2's cache checks its unwanted pages for release
+    ASSERT_EQ(residency.LoadsStartedThisFrame(), 0u);
+
+    const PageStoreLevel& level0 = planes->Levels.front();
+    residency.Refresh(2, 0, PageSampleRect{0u, 0u, level0.SamplesX - 1u, level0.SamplesZ - 1u});
+    residency.ChangeGeneratedPlanes(2, PageSource{nullptr, nullptr, {}, FilledPlanes(4)}); // the candidates may load
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(residency.LoadsStartedThisFrame(), 1u);
+    EXPECT_EQ(residency.PageVisitsThisFrame(), quiet) << "the candidates were walked to find the fields that wait";
+}
+
+// A pinned page goes first inside its own field's share, not before another field's share: a field with more pinned
+// pages waiting than its share starts its share of them, and the other field starts its own share.
+TEST(PageResidencyTest, APinnedPageGoesFirstInsideItsFieldsShareOnly)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 2, 2));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    std::vector<PageWant> withPinned = every;
+    const std::size_t pinnedCount = 5;
+    for (std::size_t i = withPinned.size() - pinnedCount; i < withPinned.size(); ++i)
+    {
+        withPinned[i].Pinned = true;
+        withPinned[i].Distance += 1000.0f; // pinned pages first whatever their distance
+    }
+    std::vector<PageWant> farther = every;
+    for (PageWant& want : farther)
+        want.Distance += 500.0f;
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 8;
+    const uint32 share = budget.LoadsInFlight / 2u;
+    ASSERT_GT(pinnedCount, share);
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    ConfigureTwoHeightFields(residency, provider);
+    for (uint64 frame = 1; frame <= 2; ++frame) // the first Update's loads land at the second
+    {
+        residency.Request(1, farther);
+        residency.Request(2, withPinned);
+        residency.Update(frame, 1.0f / 60.0f, false);
+    }
+    const auto loaded = [&](uint32 stream, std::span<const PageWant> wanted) {
+        return static_cast<uint32>(std::ranges::count_if(
+            wanted, [&](const PageWant& want) { return residency.Bytes(stream, want.Address) != nullptr; }));
+    };
+    const std::span<const PageWant> pinned = std::span(withPinned).last(pinnedCount);
+    EXPECT_EQ(loaded(2, pinned), share) << "field 2's pinned pages did not start first inside its share";
+    EXPECT_EQ(loaded(2, withPinned), share);
+    EXPECT_EQ(loaded(1, farther), share) << "field 2's pinned pages took field 1's share";
+}
+
+namespace
+{
+
+// The sum of a pool's wanted pages that went without this frame, every cause.
+uint32 WentWithoutThisFrame(const PagePoolCounts& counts)
+{
+    uint32 sum = 0;
+    for (const uint32 pages : counts.WentWithout)
+        sum += pages;
+    return sum;
+}
+
+} // namespace
+
+// A wanted page whose load could not start, the loads in flight spent, goes without for the load budget; a page whose
+// load is in flight goes without as not loaded. With one load and two fields, the nearer field takes it each Update
+// until its pages have all started, then the farther field: whose counts move in that Update, with nothing landed.
+TEST(PageResidencyTest, AWantedPageWithNoLoadStartedGoesWithoutForTheLoadBudget)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> nearer = EveryPage(*provider);
+    std::vector<PageWant> farther = nearer;
+    for (PageWant& want : farther)
+        want.Distance += 1000.0f;
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 1;
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    ConfigureTwoHeightFields(residency, provider);
+    const std::array<const std::vector<PageWant>*, 2> wants{&farther, &nearer}; // fields 1 and 2
+    const uint64 frames = 2u * nearer.size() + 1u;
+    for (uint64 frame = 1; frame <= frames; ++frame)
+    {
+        residency.Request(1, farther);
+        residency.Request(2, nearer);
+        residency.Update(frame, 1.0f / 60.0f, false);
+        uint32 notLoaded = 0;
+        for (uint32 field = 1; field <= 2u; ++field)
+        {
+            const std::vector<PageWant>& wanted = *wants[field - 1u];
+            const auto waiting = static_cast<uint32>(std::ranges::count_if(
+                wanted, [&](const PageWant& want) { return residency.Bytes(field, want.Address) == nullptr; }));
+            const PagePoolCounts& counts = residency.FieldCache(field).Counts();
+            EXPECT_EQ(counts.WentWithoutThisFrame(PageWentWithout::NotLoaded) +
+                          counts.WentWithoutThisFrame(PageWentWithout::LoadBudget),
+                      waiting)
+                << "field " << field << ", frame " << frame;
+            EXPECT_EQ(counts.Wanted, counts.Held + WentWithoutThisFrame(counts));
+            notLoaded += counts.WentWithoutThisFrame(PageWentWithout::NotLoaded);
+        }
+        EXPECT_EQ(notLoaded, residency.LoadsStartedThisFrame()) << "frame " << frame << ": the loads in flight";
+    }
+    EXPECT_EQ(residency.FieldCache(1).Counts().WentWithoutThisFrame(PageWentWithout::LoadBudget), 0u);
+    EXPECT_GT(residency.FieldCache(1).Counts().WentWithoutInTotal(PageWentWithout::LoadBudget), 0u);
+}
+
+// A wanted page whose source has no page goes without as not loaded, never for the load budget: its load started and
+// came back absent, and the budget has room.
+TEST(PageResidencyTest, AnAbsentPageGoesWithoutAsNotLoadedNotForTheLoadBudget)
+{
+    const std::shared_ptr<GeneratedPagePlanes> sparse = FilledPlanes(4);
+    std::vector<PageWant> wanted = EveryPage(sparse->Levels);
+    sparse->Fill = [](const PageAddress& address, std::span<const std::span<uint8>> filled) {
+        if (address.Level == 0 && address.X == 0)
+            return false; // absent from the source
+        std::ranges::fill(filled[0], uint8{2});
+        return true;
+    };
+    PageResidencyManager residency(nullptr, PageResidencyBudget{}); // inline loads, drained a frame later
+    residency.ConfigureField(1, 64, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, nullptr, {}, sparse});
+    uint64 frame = SettleField(residency, 1, 1, wanted);
+    for (PageWant& want : wanted)
+        want.Distance += 1.0f; // a new order: the field counts its withheld pages again
+    residency.Request(1, wanted);
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    const PagePoolCounts& counts = residency.FieldCache(1).Counts();
+    EXPECT_GT(counts.WentWithoutThisFrame(PageWentWithout::NotLoaded), 0u) << "no wanted page was absent";
+    EXPECT_EQ(counts.WentWithoutThisFrame(PageWentWithout::LoadBudget), 0u)
+        << "an absent page went without for the load budget";
+}
+
+// A pool with fewer slots than its stream wants holds what it can, and counts the rest as over-asked in every frame.
+TEST(PageResidencyTest, APoolTooSmallCountsTheWantedPagesPastItsSlotsAsOverAsked)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 4, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, every);
+    for (uint64 frame = 1; frame <= 20; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+
+    const PagePoolCounts& counts = residency.FieldCache(1).Counts();
+    const uint32 overAsked = static_cast<uint32>(every.size()) - 4u;
+    EXPECT_EQ(counts.Slots, 4u);
+    EXPECT_EQ(counts.Wanted, every.size());
+    EXPECT_EQ(counts.Held, 4u);
+    EXPECT_EQ(counts.WentWithoutThisFrame(PageWentWithout::OverAsked), overAsked);
+    EXPECT_EQ(WentWithoutThisFrame(counts), overAsked) << "no other cause once the pool holds its four pages";
+    EXPECT_EQ(counts.Frames, 20u);
+    EXPECT_EQ(counts.WentWithoutInTotal(PageWentWithout::OverAsked), 20u * overAsked);
+}
+
+// A field has no pool before ConfigureField: a reader that can run first (the editor's stats) finds none.
+TEST(PageResidencyTest, AFieldHasNoPoolToCountBeforeItIsConfigured)
+{
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    EXPECT_EQ(residency.FindFieldCache(1), nullptr);
+    residency.ConfigureField(1, 4, 2, 0.0f);
+    const PageCache* cache = residency.FindFieldCache(1);
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->Counts().Slots, 4u);
+    EXPECT_EQ(residency.FindFieldCache(2), nullptr);
+}
+
+// An upload budget of one page a frame places one loaded page a frame; the other loaded pages wait for it.
+TEST(PageResidencyTest, TheUploadBudgetDefersLoadedPagesAndCountsThem)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end()); // the top two levels, closed under parents
+    PageResidencyBudget budget;
+    budget.UploadsPerFrame = 1;
+    PageResidencyManager residency(nullptr, budget);
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    for (uint64 frame = 1; frame <= 20; ++frame)
+    {
+        residency.Update(frame, 1.0f / 60.0f, false);
+        const PagePoolCounts& counts = residency.FieldCache(1).Counts();
+        EXPECT_LE(counts.Placed, 1u);
+        EXPECT_EQ(counts.Wanted, few.size());
+        EXPECT_EQ(counts.Held + WentWithoutThisFrame(counts), counts.Wanted)
+            << "each wanted page is held or goes without for one cause, frame " << frame;
+    }
+    const PagePoolCounts& counts = residency.FieldCache(1).Counts();
+    EXPECT_EQ(counts.Held, few.size());
+    EXPECT_EQ(counts.PlacedTotal, few.size());
+    // All five load together, then four wait one frame, three two frames, and so on.
+    EXPECT_EQ(counts.WentWithoutInTotal(PageWentWithout::UploadBudget), 4u + 3u + 2u + 1u);
+    EXPECT_EQ(counts.WentWithoutInTotal(PageWentWithout::NoFreeSlot), 0u);
+    EXPECT_EQ(counts.WentWithoutInTotal(PageWentWithout::ParentNotPlaced), 0u);
+    EXPECT_GT(counts.WentWithoutInTotal(PageWentWithout::NotLoaded), 0u) << "the first frame starts the loads";
+
+    // The camera moves: only the top page is wanted. The four others wait out their release hold and are not held.
+    const std::vector<PageWant> top(every.end() - 1, every.end());
+    residency.Request(1, top);
+    for (uint64 frame = 21; frame <= 22 + kHoldFramesAt60; ++frame)
+    {
+        residency.Update(frame, 1.0f / 60.0f, false);
+        EXPECT_EQ(counts.Wanted, top.size());
+        EXPECT_EQ(counts.Held + WentWithoutThisFrame(counts), counts.Wanted)
+            << "each wanted page is held or goes without for one cause, frame " << frame;
+        EXPECT_EQ(counts.Held + counts.Releasing, residency.FieldCache(1).ResidentCount()) << "frame " << frame;
+    }
+    EXPECT_EQ(counts.Releasing, 0u) << "the release hold is over";
+}
+
+// A moved camera asks for a new set of pages: the pool counts the new set as wanted, not the old and new sets together.
+TEST(PageResidencyTest, AMovedCameraCountsOnlyTheNewWantedPages)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end()); // the top two levels, closed under parents
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 4, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, every);
+    residency.Update(1, 1.0f / 60.0f, false);
+    residency.Request(1, few);
+    residency.Update(2, 1.0f / 60.0f, false);
+
+    const PagePoolCounts& counts = residency.FieldCache(1).Counts();
+    EXPECT_EQ(counts.Wanted, few.size());
+    EXPECT_EQ(counts.WentWithoutThisFrame(PageWentWithout::OverAsked), few.size() - 4u);
+}
+
+// Once a parked camera's pages are resident and settled, a frame places, releases and leaves out no page, visits no
+// page, and the totals of the pages gone without stop growing.
+TEST(PageResidencyTest, AParkedCameraCountsNoPageGoingWithout)
+{
+    JobSystem::WorkStealingThreadPool pool(2);
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
+    residency.ConfigureField(7, 128, 2, 0.4f);
+    residency.RecordWaits(true);
+    residency.Configure(7, 7, PageSource{nullptr, provider});
+    const std::vector<PageWant> wanted = EveryPage(*provider);
+    residency.Request(7, wanted);
+    uint64 frame = RunFramesUntil(residency, 0, [&] { return residency.FieldCache(7).ResidentCount() == wanted.size(); });
+    for (int parkedFrame = 0; parkedFrame < 40; ++parkedFrame) // past the arrival fades
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    const PagePoolCounts settled = residency.FieldCache(7).Counts();
+    for (int parkedFrame = 0; parkedFrame < 5; ++parkedFrame)
+    {
+        residency.Request(7, wanted);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        const PagePoolCounts& counts = residency.FieldCache(7).Counts();
+        EXPECT_EQ(counts.Wanted, wanted.size());
+        EXPECT_EQ(counts.Held, wanted.size());
+        EXPECT_EQ(counts.Placed, 0u);
+        EXPECT_EQ(counts.Released, 0u);
+        EXPECT_EQ(WentWithoutThisFrame(counts), 0u) << "parked frame " << parkedFrame;
+        EXPECT_EQ(residency.PageVisitsThisFrame(), 0u) << "parked frame " << parkedFrame;
+    }
+    const PagePoolCounts& counts = residency.FieldCache(7).Counts();
+    EXPECT_EQ(counts.Frames, settled.Frames + 5u);
+    EXPECT_EQ(counts.WentWithoutTotal, settled.WentWithoutTotal);
+    EXPECT_EQ(counts.PlacedTotal, settled.PlacedTotal);
+    EXPECT_EQ(residency.FieldCache(7).Arrivals().Total(), wanted.size())
+        << "each wanted page arrives once, and a parked frame adds no arrival";
+    pool.Shutdown();
+}
+
+// Pages wanted at frame 3 that get a slot one a frame from frame 4 report the frames and the clock time between.
+TEST(PageResidencyTest, APageReportsTheFramesAndTheTimeFromWantedToItsSlot)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end()); // the top two levels, closed under parents
+    PageResidencyBudget budget;
+    budget.UploadsPerFrame = 1;
+    std::chrono::steady_clock::time_point now{};
+    PageResidencyManager residency(nullptr, budget, [&now] { return now; });
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    for (uint64 frame = 1; frame <= 8; ++frame)
+    {
+        if (frame == 3)
+            residency.Request(1, few);
+        now += std::chrono::milliseconds(25); // the clock, not the 1/60 s step each Update is given
+        residency.Update(frame, 1.0f / 60.0f, false);
+    }
+    // All five load at frame 4 and take one slot a frame: they waited 1, 2, 3, 4 and 5 frames of 25 ms.
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    const PageArrivalSummary summary = arrivals.Summary();
+    EXPECT_EQ(arrivals.Total(), few.size());
+    EXPECT_EQ(summary.Pages, few.size());
+    EXPECT_EQ(summary.Median.Frames, 3u);
+    EXPECT_EQ(summary.Percentile95.Frames, 5u);
+    EXPECT_EQ(summary.Worst.Frames, 5u);
+    EXPECT_EQ(summary.Median.Microseconds, 75'000u);
+    EXPECT_EQ(summary.Worst.Microseconds, 125'000u);
+}
+
+// A page dropped before it gets a slot stops waiting; wanted again, it waits from the new want.
+TEST(PageResidencyTest, APageWantedAgainAfterADropWaitsFromTheNewWant)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    const std::vector<PageWant> top(every.end() - 1, every.end());
+    PageResidencyBudget budget;
+    budget.UploadsPerFrame = 1;
+    PageResidencyManager residency(nullptr, budget);
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    residency.Update(1, 1.0f / 60.0f, false);
+    residency.Update(2, 1.0f / 60.0f, false); // the top page gets the one slot of the frame
+    residency.Request(1, top);
+    for (uint64 frame = 3; frame <= 10; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    EXPECT_EQ(arrivals.Total(), 1u) << "the four dropped pages got no slot";
+    EXPECT_EQ(arrivals.Dropped(), 4u) << "the four pages were dropped while they waited";
+
+    residency.Request(1, few);
+    for (uint64 frame = 11; frame <= 16; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(arrivals.Total(), few.size());
+    EXPECT_LE(arrivals.Summary().Worst.Frames, 4u) << "the four pages waited from frame 11, not from frame 1";
+}
+
+// A wanted page that a full pool evicts for a nearer one waits again from the eviction, and reports that wait when it
+// gets a slot again.
+TEST(PageResidencyTest, AWantedPageThatLosesItsSlotWaitsAgainFromThatFrame)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    PageWant topPage = every.back();
+    topPage.Distance = 0.0f;
+    PageWant closer = every[every.size() - 5];
+    closer.Distance = 1.0f; // nearer than the closest page: never a page the full pool gives up for it
+    PageWant farther = every[every.size() - 4];
+    farther.Distance = 20.0f;
+    PageWant closest = every[every.size() - 3];
+    closest.Distance = 5.0f;
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 3, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, std::vector<PageWant>{topPage, closer, farther});
+    residency.Update(1, 1.0f / 60.0f, false);
+    residency.Update(2, 1.0f / 60.0f, false);
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    ASSERT_EQ(arrivals.Total(), 3u);
+
+    // Three slots for four pages: the farther page is left out and gives its slot to the closest at frame 4.
+    residency.Request(1, std::vector<PageWant>{topPage, closer, farther, closest});
+    for (uint64 frame = 3; frame <= 19; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    const CachedPage fartherInPool{1, farther.Address}; // the residency stamps the stream on its copy of a want
+    ASSERT_EQ(residency.FieldCache(1).SlotOf(fartherInPool), kNoResidentSlot);
+    // The closest page leaves; the farther page gets a slot again.
+    residency.Request(1, std::vector<PageWant>{topPage, closer, farther});
+    for (uint64 frame = 20; frame <= 40; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    EXPECT_NE(residency.FieldCache(1).SlotOf(fartherInPool), kNoResidentSlot);
+    EXPECT_EQ(arrivals.Total(), 5u);
+    EXPECT_GE(arrivals.Summary().Worst.Frames, 16u) << "the farther page waited from its eviction, not from frame 20";
+}
+
+// A page wanted again while it still holds its slot (in its release hold) waited for nothing: it adds no arrival.
+TEST(PageResidencyTest, APageThatHoldsItsSlotWhenWantedAddsNoArrival)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    const std::vector<PageWant> top(every.end() - 1, every.end());
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    for (uint64 frame = 1; frame <= 3; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    ASSERT_EQ(arrivals.Total(), few.size());
+    residency.Request(1, top);
+    residency.Update(4, 1.0f / 60.0f, false);
+    residency.Request(1, few);
+    for (uint64 frame = 5; frame <= 8; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(residency.FieldCache(1).ResidentCount(), few.size());
+    EXPECT_EQ(arrivals.Total(), few.size());
+    EXPECT_EQ(residency.OpenWaits(1).Pages, 0u) << "a page wanted again in its hold has a slot: it does not wait";
+}
+
+// Each pool counts the arrivals of its own streams only.
+TEST(PageResidencyTest, EachPoolCountsOnlyTheArrivalsOfItsOwnStreams)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    const std::vector<PageWant> top(every.end() - 1, every.end());
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.ConfigureField(2, 128, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Configure(2, 2, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    residency.Request(2, top);
+    for (uint64 frame = 1; frame <= 4; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(residency.FieldCache(1).Arrivals().Total(), few.size());
+    EXPECT_EQ(residency.FieldCache(2).Arrivals().Total(), top.size());
+}
+
+// The window keeps the latest kWindow arrivals: older, slower ones leave it, and the total goes on counting.
+// Three slots for five pages: the two left out never arrive. They show as waiting, with an oldest wait that grows each
+// frame, while the median of the three arrivals stays as it was.
+TEST(PageResidencyTest, PagesThatNeverArriveShowAsWaitingWithAGrowingOldestWait)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    std::chrono::steady_clock::time_point now{};
+    PageResidencyManager residency(nullptr, PageResidencyBudget{}, [&now] { return now; });
+    residency.ConfigureField(1, 3, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    uint64 frame = 1;
+    for (; frame <= 10; ++frame)
+    {
+        now += std::chrono::milliseconds(10);
+        residency.Update(frame, 1.0f / 60.0f, false);
+    }
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    ASSERT_EQ(arrivals.Total(), 3u);
+    const uint32 median = arrivals.Summary().Median.Frames;
+    const PageOpenWaits atFrame10 = residency.OpenWaits(1);
+    EXPECT_EQ(atFrame10.Pages, 2u);
+    EXPECT_EQ(atFrame10.Oldest.Frames, 9u) << "wanted at frame 1";
+    EXPECT_EQ(atFrame10.Oldest.Microseconds, 90'000u);
+    for (; frame <= 40; ++frame)
+    {
+        now += std::chrono::milliseconds(10);
+        residency.Update(frame, 1.0f / 60.0f, false);
+    }
+    const PageOpenWaits atFrame40 = residency.OpenWaits(1);
+    EXPECT_EQ(atFrame40.Pages, 2u);
+    EXPECT_EQ(atFrame40.Oldest.Frames, 39u);
+    EXPECT_EQ(atFrame40.Oldest.Microseconds, 390'000u);
+    EXPECT_EQ(arrivals.Total(), 3u);
+    EXPECT_EQ(arrivals.Summary().Median.Frames, median) << "the median counts only the pages that arrived";
+}
+
+// A full pool releases an over-asked page by its hold on a frame when nothing else changes (the Tick path). The page
+// waits again from that release, and its arrival counts from there when it gets a slot again.
+TEST(PageResidencyTest, AnOverAskedPageReleasedByItsHoldWaitsFromTheRelease)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    PageWant topPage = every.back();
+    topPage.Distance = 0.0f;
+    PageWant closer = every[every.size() - 5];
+    closer.Distance = 1.0f;
+    PageWant farther = every[every.size() - 4];
+    farther.Distance = 20.0f;
+    PageWant missing = farther;
+    missing.Address = PageAddress{0, 0, 1000, 1000}; // past the lattice: it never loads
+    missing.Distance = 5.0f;
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 3, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, std::vector<PageWant>{topPage, closer, farther});
+    residency.Update(1, 1.0f / 60.0f, false);
+    residency.Update(2, 1.0f / 60.0f, false);
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    ASSERT_EQ(arrivals.Total(), 3u);
+
+    // The nearer page that never loads puts the farther one past the pool's slots: its hold releases it.
+    residency.Request(1, std::vector<PageWant>{topPage, closer, farther, missing});
+    for (uint64 frame = 3; frame <= 60; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    const CachedPage fartherInPool{1, farther.Address};
+    ASSERT_EQ(residency.FieldCache(1).SlotOf(fartherInPool), kNoResidentSlot);
+    EXPECT_EQ(residency.OpenWaits(1).Pages, 2u) << "the farther page and the page that never loads";
+    residency.Request(1, std::vector<PageWant>{topPage, closer, farther});
+    for (uint64 frame = 61; frame <= 70; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    EXPECT_NE(residency.FieldCache(1).SlotOf(fartherInPool), kNoResidentSlot);
+    EXPECT_EQ(arrivals.Total(), 4u);
+    EXPECT_GE(arrivals.Summary().Worst.Frames, 20u) << "the farther page waited from its release, not from frame 61";
+}
+
+// A pool reset empties the pool and its window: each page its streams want waits again from the first Update after
+// the reset, and only those waits are in the new window.
+TEST(PageResidencyTest, APoolResetClearsItsWindowAndRestartsEachWait)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 3, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    for (uint64 frame = 1; frame <= 30; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    ASSERT_EQ(arrivals.Total(), 3u);
+    ASSERT_EQ(residency.OpenWaits(1).Pages, 2u);
+    residency.ConfigureField(1, 8, 2, 0.0f);
+    EXPECT_EQ(arrivals.Total(), 0u) << "a reset clears the window";
+    for (uint64 frame = 31; frame <= 40; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(arrivals.Total(), few.size()) << "each page waited again and arrived in the new pool";
+    EXPECT_LE(arrivals.Summary().Worst.Frames, 9u) << "each wait began at the reset, not at frame 1";
+    EXPECT_EQ(residency.OpenWaits(1).Pages, 0u);
+}
+
+// Off by default: a residency records no wait, no arrival and no dropped wait, and allocates nothing for waits.
+TEST(PageResidencyTest, AResidencyRecordsNoWaitUntilAskedTo)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    const std::vector<PageWant> top(every.end() - 1, every.end());
+    PageResidencyManager quiet(nullptr, PageResidencyBudget{});
+    PageResidencyManager recording(nullptr, PageResidencyBudget{});
+    recording.RecordWaits(true);
+    uint64 allocations[2] = {};
+    std::size_t arm = 0;
+    for (PageResidencyManager* manager : {&quiet, &recording})
+    {
+        manager->ConfigureField(1, 3, 2, 0.0f);
+        manager->Configure(1, 1, PageSource{nullptr, provider});
+        manager->Request(1, few);
+        Memory::AllocationCountScope scope(Memory::CountWindow::Process);
+        manager->Update(1, 1.0f / 60.0f, false);
+        allocations[arm++] = static_cast<uint64>(scope.Count());
+        for (uint64 frame = 2; frame <= 10; ++frame)
+            manager->Update(frame, 1.0f / 60.0f, false);
+        manager->Request(1, top); // the two pages with no slot stop being wanted
+        manager->Update(11, 1.0f / 60.0f, false);
+    }
+    EXPECT_FALSE(quiet.RecordsWaits());
+    EXPECT_FALSE(quiet.WaitsRecordedSince().has_value());
+    EXPECT_EQ(quiet.FieldCache(1).Arrivals().Total(), 0u);
+    EXPECT_EQ(quiet.FieldCache(1).Arrivals().Dropped(), 0u);
+    EXPECT_EQ(quiet.OpenWaits(1).Pages, 0u);
+    EXPECT_EQ(recording.FieldCache(1).Arrivals().Total(), 3u) << "the same frames, recorded";
+    EXPECT_EQ(recording.FieldCache(1).Arrivals().Dropped(), 2u);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_LT(allocations[0], allocations[1]) << "an Update that records no wait allocates nothing for waits";
+}
+
+// A page wanted before recording starts waits from the first Update after the switch: the oldest wait is a lower bound.
+TEST(PageResidencyTest, APageWantedBeforeRecordingWaitsFromTheFirstUpdateAfterIt)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    std::chrono::steady_clock::time_point now{};
+    PageResidencyManager residency(nullptr, PageResidencyBudget{}, [&now] { return now; });
+    residency.ConfigureField(1, 3, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    uint64 frame = 1;
+    for (; frame <= 10; ++frame)
+    {
+        now += std::chrono::milliseconds(25);
+        residency.Update(frame, 1.0f / 60.0f, false);
+    }
+    EXPECT_EQ(residency.OpenWaits(1).Pages, 0u) << "off: no wait";
+    residency.RecordWaits(true);
+    EXPECT_TRUE(residency.RecordsWaits());
+    EXPECT_FALSE(residency.WaitsRecordedSince().has_value()) << "no Update has recorded yet";
+    for (; frame <= 20; ++frame) // a parked camera: no request changes
+    {
+        now += std::chrono::milliseconds(25);
+        residency.Update(frame, 1.0f / 60.0f, false);
+    }
+    EXPECT_EQ(residency.WaitsRecordedSince(), std::optional<uint64>{11});
+    const PageOpenWaits open = residency.OpenWaits(1);
+    EXPECT_EQ(open.Pages, 2u) << "the two pages past the pool's slots, wanted since frame 1";
+    EXPECT_EQ(open.Oldest.Frames, 9u) << "they wait from frame 11, not from frame 1";
+    EXPECT_EQ(open.Oldest.Microseconds, 225'000u);
+    EXPECT_EQ(residency.FieldCache(1).Arrivals().Total(), 0u) << "a page placed before the switch adds no arrival";
+}
+
+// Switching off drops the open waits and records nothing more; the window stays until recording starts again, which
+// empties it.
+TEST(PageResidencyTest, SwitchingRecordingOffDropsTheWaitsAndOnEmptiesTheWindow)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    const std::vector<PageWant> top(every.end() - 1, every.end());
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    residency.ConfigureField(1, 3, 2, 0.0f);
+    residency.RecordWaits(true);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, few);
+    for (uint64 frame = 1; frame <= 10; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    const PageArrivalTimes& arrivals = residency.FieldCache(1).Arrivals();
+    ASSERT_EQ(arrivals.Total(), 3u);
+    ASSERT_EQ(residency.OpenWaits(1).Pages, 2u);
+    residency.RecordWaits(false);
+    EXPECT_EQ(residency.OpenWaits(1).Pages, 0u) << "switching off drops the open waits";
+    EXPECT_FALSE(residency.WaitsRecordedSince().has_value());
+    residency.Request(1, top); // the two pages with no slot stop being wanted, while off
+    for (uint64 frame = 11; frame <= 15; ++frame)
+        residency.Update(frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(arrivals.Total(), 3u) << "the window stays while off";
+    EXPECT_EQ(arrivals.Dropped(), 0u) << "nothing is recorded while off";
+    EXPECT_EQ(residency.OpenWaits(1).Pages, 0u);
+    residency.RecordWaits(true);
+    EXPECT_EQ(arrivals.Total(), 0u) << "switching on empties the window";
+    EXPECT_EQ(arrivals.Summary().Pages, 0u);
+}
+
+// Switching recording on and off changes no load, slot or release: the same requests place the same pages in the same
+// slots on every frame as in a residency that never records.
+TEST(PageResidencyTest, RecordingWaitsChangesNoPagePlacement)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> every = EveryPage(*provider);
+    const std::vector<PageWant> few(every.end() - 5, every.end());
+    const std::vector<PageWant> top(every.end() - 1, every.end());
+    PageResidencyBudget budget;
+    budget.UploadsPerFrame = 1;
+    PageResidencyManager plain(nullptr, budget);
+    PageResidencyManager recorded(nullptr, budget);
+    for (PageResidencyManager* manager : {&plain, &recorded})
+    {
+        manager->ConfigureField(1, 3, 2, 0.0f);
+        manager->Configure(1, 1, PageSource{nullptr, provider});
+    }
+    const auto placements = [](const PageResidencyManager& manager) {
+        std::vector<std::pair<PageAddress, uint32>> pages;
+        const PageCache& cache = manager.FieldCache(1);
+        for (const CachedPage& page : cache.Transitions())
+            pages.emplace_back(page.Address, cache.SlotOf(page));
+        return pages;
+    };
+    std::size_t transitions = 0;
+    for (uint64 frame = 1; frame <= 40; ++frame)
+    {
+        for (PageResidencyManager* manager : {&plain, &recorded})
+            if (frame == 1 || frame == 8 || frame == 30)
+                manager->Request(1, few);
+            else if (frame == 4 || frame == 26)
+                manager->Request(1, top);
+        if (frame == 12 || frame == 22) // a parked camera
+            recorded.RecordWaits(true);
+        if (frame == 20)
+            recorded.RecordWaits(false);
+        plain.Update(frame, 1.0f / 60.0f, false);
+        recorded.Update(frame, 1.0f / 60.0f, false);
+        const auto expected = placements(plain);
+        EXPECT_EQ(placements(recorded), expected) << "frame " << frame;
+        transitions += expected.size();
+        for (const PageWant& want : few)
+            EXPECT_EQ(recorded.Bytes(1, want.Address) != nullptr, plain.Bytes(1, want.Address) != nullptr)
+                << "frame " << frame;
+    }
+    EXPECT_GT(transitions, 0u);
+    EXPECT_EQ(recorded.WaitsRecordedSince(), std::optional<uint64>{22});
+}
+
+TEST(PageArrivalTimesTest, TheWindowForgetsArrivalsOlderThanItsLength)
+{
+    PageArrivalTimes arrivals;
+    EXPECT_EQ(arrivals.Summary().Pages, 0u);
+    for (uint32 i = 0; i < PageArrivalTimes::kWindow; ++i)
+        arrivals.Add(PageArrival{100, 1'000'000});
+    for (uint32 i = 0; i < PageArrivalTimes::kWindow; ++i)
+        arrivals.Add(PageArrival{1 + i % 4, 10'000});
+    const PageArrivalSummary summary = arrivals.Summary();
+    EXPECT_EQ(arrivals.Total(), 2u * PageArrivalTimes::kWindow);
+    EXPECT_EQ(summary.Pages, PageArrivalTimes::kWindow);
+    EXPECT_EQ(summary.Median.Frames, 2u); // 1, 2, 3 and 4 a quarter each: rank 128 of 256
+    EXPECT_EQ(summary.Percentile95.Frames, 4u);
+    EXPECT_EQ(summary.Worst.Frames, 4u);
+    EXPECT_EQ(summary.Worst.Microseconds, 10'000u);
+}
+
+// A Release bench, run by hand (--gtest_also_run_disabled_tests): one stream whose request moves by one page a frame
+// and loads nothing, so each Update is the rebuild and its bookkeeping. Records the median, fastest, 90th percentile and
+// first Update of 128 frames in nanoseconds, for 2,000 and 4,000 wanted pages, with recording off and on.
+TEST(PageResidencyTest, DISABLED_BenchAnUpdateOnAMovingCamera)
+{
+    constexpr std::size_t kFrames = 128;
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 16, 16));
+    std::vector<PageWant> every = EveryPage(*provider);
+    std::shuffle(every.begin(), every.end(), std::mt19937(7)); // a request is in its view's order, not address order
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 0;
+    for (const auto& [record, count] : {std::pair{false, std::size_t{2000}}, std::pair{false, std::size_t{4000}},
+                                        std::pair{true, std::size_t{2000}}, std::pair{true, std::size_t{4000}}})
+    {
+        ASSERT_GE(every.size(), count + kFrames);
+        PageResidencyManager residency(nullptr, budget);
+        residency.ConfigureField(1, 4096, 2, 0.0f);
+        residency.RecordWaits(record);
+        residency.Configure(1, 1, PageSource{nullptr, provider});
+        std::vector<int64> nanoseconds;
+        for (std::size_t frame = 1; frame <= kFrames; ++frame)
+        {
+            residency.Request(1, std::span<const PageWant>(every.data() + frame, count));
+            const auto start = std::chrono::steady_clock::now();
+            residency.Update(frame, 1.0f / 60.0f, false);
+            nanoseconds.push_back(static_cast<int64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()));
+        }
+        const int64 firstFrame = nanoseconds.front();
+        std::sort(nanoseconds.begin(), nanoseconds.end());
+        RecordProperty(std::string(record ? "recording" : "off") + "_update_wanted" + std::to_string(count),
+                       "median_ns " + std::to_string(nanoseconds[kFrames / 2]) + " min_ns "
+                           + std::to_string(nanoseconds.front()) + " p90_ns "
+                           + std::to_string(nanoseconds[kFrames * 9 / 10]) + " first_ns " + std::to_string(firstFrame));
+    }
 }
 
 TEST_F(PageStoreTest, ATransientReadFailureIsRetried)
@@ -3734,7 +6325,7 @@ TEST_F(PageStoreTest, ATransientReadFailureIsRetried)
         bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
     const PageAddress top{0, uint8(reader->Layout().Levels.size() - 1u), 0, 0};
-    PageResidencyManager residency(nullptr, nullptr, PageResidencyBudget{});
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
     residency.ConfigureField(1, 16, 2, 0.0f);
     residency.Configure(1, 1, PageSource{reader, nullptr});
 
@@ -3806,6 +6397,7 @@ StorePages EveryStorePage(const PageStoreReader& reader)
 struct LiveReadTally
 {
     std::atomic<uint64> Reads{0};
+    std::atomic<uint64> Sweeps{0};  // full passes over every page of the store
     std::atomic<uint64> Wrong{0};   // bytes that are not the page's
     std::atomic<uint64> Missing{0}; // a coarse page, written before the reads began, read as absent
     std::atomic<uint64> Failed{0};  // a read error
@@ -3815,18 +6407,35 @@ struct LiveReadTally
 void ReadUntilStopped(const PageStoreAccess& access, const StorePages& expected, const std::atomic<bool>& stop,
                       LiveReadTally& tally)
 {
-    while (!stop.load())
+    while (!stop.load(std::memory_order_acquire))
+    {
         for (std::size_t page = 0; page < expected.Addresses.size(); ++page)
         {
             const PageFetchOutcome outcome = access.Fetch(expected.Addresses[page]);
-            ++tally.Reads;
+            tally.Reads.fetch_add(1u, std::memory_order_relaxed);
             if (outcome.Bytes && *outcome.Bytes != expected.Payloads[page])
-                ++tally.Wrong;
+                tally.Wrong.fetch_add(1u, std::memory_order_relaxed);
             if (outcome.Absent && expected.Addresses[page].Level > 0)
-                ++tally.Missing;
+                tally.Missing.fetch_add(1u, std::memory_order_relaxed);
             if (!outcome.Bytes && !outcome.Absent)
-                ++tally.Failed;
+                tally.Failed.fetch_add(1u, std::memory_order_relaxed);
         }
+        tally.Sweeps.fetch_add(1u, std::memory_order_release);
+    }
+}
+
+// Waits up to `timeout` for `tally` to complete at least `targetSweeps` full passes over the store.
+bool WaitForSweeps(const LiveReadTally& tally, uint64 targetSweeps,
+                   std::chrono::milliseconds timeout = std::chrono::seconds(10))
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (tally.Sweeps.load(std::memory_order_acquire) < targetSweeps)
+    {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 // The level-0 pages of the rows [firstRow, endRow) of `levels`.
@@ -3837,13 +6446,6 @@ std::vector<PageAddress> Level0Rows(std::span<const PageStoreLevel> levels, uint
         for (uint32 x = 0; x < levels[0].PagesX; ++x)
             rows.push_back(PageAddress{0, 0, x, z});
     return rows;
-}
-
-// The level-0 samples that the level-0 page rows [firstRow, endRow) own.
-PageSampleRect Level0RowsRect(std::span<const PageStoreLevel> levels, uint32 firstRow, uint32 endRow)
-{
-    return PageSampleRect{0u, firstRow * kPageOwnedSamples, levels[0].SamplesX - 1u,
-                          std::min(endRow * kPageOwnedSamples, levels[0].SamplesZ) - 1u};
 }
 
 // Writes the level-0 rows [firstRow, endRow) of `expected` into the store `access` writes.
@@ -3879,9 +6481,10 @@ std::string CreateCoarseStore(PageStoreAccess& access, const std::filesystem::pa
 }
 
 // One patch run of the store at `file`: grows the index by the level-0 rows [firstRow, endRow),
-// which moves the pages under it, writes them, and publishes the store.
+// which moves the pages under it, writes them, and publishes the store. Every reader in `readers`
+// completes a full sweep while the patch is open, so the reads overlap the bake.
 std::string PatchRun(PageStoreAccess& access, const std::filesystem::path& file, const PageStoreReader& expected,
-                     uint32 firstRow, uint32 endRow)
+                     uint32 firstRow, uint32 endRow, std::span<const LiveReadTally> readers)
 {
     PageStoreLayout layout;
     {
@@ -3895,20 +6498,29 @@ std::string PatchRun(PageStoreAccess& access, const std::filesystem::path& file,
     if (std::string error = access.AddPresentPages(Level0Rows(expected.Layout().Levels, firstRow, endRow));
         !error.empty())
         return error;
+    // Two sweeps past the snapshot guarantee one whole sweep starts and ends while the patch is open.
+    constexpr uint64 kMidPatchSweeps = 2u;
+    std::vector<uint64> sweepsBeforeWrite;
+    sweepsBeforeWrite.reserve(readers.size());
+    for (const LiveReadTally& reader : readers)
+        sweepsBeforeWrite.push_back(reader.Sweeps.load(std::memory_order_acquire));
     if (std::string error = WriteLevel0Rows(access, expected, firstRow, endRow); !error.empty())
         return error;
-    access.Commit(Level0RowsRect(expected.Layout().Levels, firstRow, endRow), 0u);
+    for (std::size_t reader = 0; reader < readers.size(); ++reader)
+        if (!WaitForSweeps(readers[reader], sweepsBeforeWrite[reader] + kMidPatchSweeps))
+            return "reader " + std::to_string(reader) + " made no full sweep while the patch was open";
+    access.Commit();
     return access.Finish();
 }
 
 // Bakes level 0 of `expected` into the store at `file` in two patch runs, one for each half of its rows.
 std::string BakeLevel0InTwoRuns(PageStoreAccess& access, const std::filesystem::path& file,
-                                const PageStoreReader& expected)
+                                const PageStoreReader& expected, std::span<const LiveReadTally> readers)
 {
     const uint32 rows = expected.Layout().Levels[0].PagesZ;
-    if (std::string error = PatchRun(access, file, expected, 0u, rows / 2u); !error.empty())
+    if (std::string error = PatchRun(access, file, expected, 0u, rows / 2u, readers); !error.empty())
         return error;
-    return PatchRun(access, file, expected, rows / 2u, rows);
+    return PatchRun(access, file, expected, rows / 2u, rows, readers);
 }
 
 // True when stream `stream` of `residency` holds every page of `wanted` of `level` in rows [firstRow, endRow).
@@ -3952,26 +6564,50 @@ TEST_F(PageStoreTest, AStoreAccessReadsEveryPageByteExactWhileItsBakeWritesGrows
     ASSERT_EQ(CreateCoarseStore(access, live, expected), "");
     const uint64 published = access.Version();
 
-    // Declared before the pool: a reader can still read it after the stop.
+    constexpr std::size_t kReaderCount = 2u;
+    // Declared before the pool: a reader can still read them until its Wait returns.
     std::atomic<bool> stop{false};
-    JobSystem::WorkStealingThreadPool readers(2);
-    LiveReadTally tally;
+    std::array<LiveReadTally, kReaderCount> tallies;
+    JobSystem::WorkStealingThreadPool readers(kReaderCount);
     std::vector<JobSystem::TaskHandle> reads;
-    for (std::size_t worker = 0; worker < readers.GetWorkerCount(); ++worker)
-        reads.push_back(readers.Submit([&] { ReadUntilStopped(access, pages, stop, tally); }));
-    while (tally.Reads.load() < pages.Addresses.size())
-        std::this_thread::yield();
-    const std::string baked = BakeLevel0InTwoRuns(access, live, expected);
-    const uint64 readsWhileBaking = tally.Reads.load();
-    stop.store(true);
+    reads.reserve(kReaderCount);
+    for (std::size_t worker = 0; worker < kReaderCount; ++worker)
+        reads.push_back(readers.Submit([&access, &pages, &stop, &tally = tallies[worker]] {
+            ReadUntilStopped(access, pages, stop, tally);
+        }));
+    std::array<uint64, kReaderCount> readsBeforeBake{};
+    bool allReadersStarted = true;
+    std::size_t stalledReader = 0u;
+    for (std::size_t worker = 0; worker < kReaderCount; ++worker)
+    {
+        if (!WaitForSweeps(tallies[worker], 1u))
+        {
+            allReadersStarted = false;
+            stalledReader = worker;
+            break;
+        }
+        readsBeforeBake[worker] = tallies[worker].Reads.load(std::memory_order_acquire);
+    }
+    const std::string baked = allReadersStarted ? BakeLevel0InTwoRuns(access, live, expected, tallies) : std::string{};
+    std::array<uint64, kReaderCount> readsAfterBake{};
+    for (std::size_t worker = 0; worker < kReaderCount; ++worker)
+        readsAfterBake[worker] = tallies[worker].Reads.load(std::memory_order_acquire);
+    stop.store(true, std::memory_order_release);
     for (JobSystem::TaskHandle& read : reads)
         read.Wait();
+    readers.Shutdown();
 
+    ASSERT_TRUE(allReadersStarted) << "reader " << stalledReader << " never finished a sweep";
     ASSERT_EQ(baked, "");
-    EXPECT_GT(readsWhileBaking, 2u * pages.Addresses.size()) << "the reads did not overlap the bake";
-    EXPECT_EQ(tally.Wrong.load(), 0u) << "a read got bytes that are not its page's";
-    EXPECT_EQ(tally.Missing.load(), 0u) << "a coarse page read as absent while the store was baked";
-    EXPECT_EQ(tally.Failed.load(), 0u) << "a read of the store failed while it was baked";
+    for (std::size_t worker = 0; worker < kReaderCount; ++worker)
+    {
+        // Guard the mid-patch sweep wait.
+        EXPECT_GT(readsAfterBake[worker] - readsBeforeBake[worker], pages.Addresses.size())
+            << "reader " << worker << " did not overlap the bake";
+        EXPECT_EQ(tallies[worker].Wrong.load(), 0u) << "a read got bytes that are not its page's";
+        EXPECT_EQ(tallies[worker].Missing.load(), 0u) << "a coarse page read as absent while the store was baked";
+        EXPECT_EQ(tallies[worker].Failed.load(), 0u) << "a read of the store failed while it was baked";
+    }
     EXPECT_GT(access.Version(), published) << "the runs made no new page readable";
     for (std::size_t page = 0; page < pages.Addresses.size(); ++page)
     {
@@ -3979,7 +6615,6 @@ TEST_F(PageStoreTest, AStoreAccessReadsEveryPageByteExactWhileItsBakeWritesGrows
         ASSERT_NE(outcome.Bytes, nullptr) << "page " << page << " is not readable after the runs";
         EXPECT_EQ(*outcome.Bytes, pages.Payloads[page]) << "page " << page;
     }
-    readers.Shutdown();
 }
 
 // Two stores, each baked on its own worker, read by two other workers at once.
@@ -3989,36 +6624,65 @@ TEST_F(PageStoreTest, TwoStoreAccessesBakeAndReadAtOnce)
     ASSERT_EQ(expected.Open(BuildLiveReadSource(m_Dir), PageFieldKind::Splat), "");
     const StorePages pages = EveryStorePage(expected);
 
-    const std::array<std::filesystem::path, 2> files = {m_Dir / "first.gepage", m_Dir / "second.gepage"};
+    constexpr std::size_t kStoreCount = 2u;
+    const std::array<std::filesystem::path, kStoreCount> files = {m_Dir / "first.gepage", m_Dir / "second.gepage"};
     PageStoreAccess first(PageFieldKind::Splat, expected.Layout().Header);
     PageStoreAccess second(PageFieldKind::Splat, expected.Layout().Header);
-    const std::array<PageStoreAccess*, 2> accesses = {&first, &second};
-    for (std::size_t store = 0; store < 2u; ++store)
+    const std::array<PageStoreAccess*, kStoreCount> accesses = {&first, &second};
+    for (std::size_t store = 0; store < kStoreCount; ++store)
         ASSERT_EQ(CreateCoarseStore(*accesses[store], files[store], expected), "") << "store " << store;
 
-    // Declared before the pool: a reader can still read it after the stop.
+    // Declared before the pool: a reader can still read them until its Wait returns.
     std::atomic<bool> stop{false};
-    JobSystem::WorkStealingThreadPool workers(4);
-    std::array<LiveReadTally, 2> tallies;
-    std::array<std::string, 2> baked;
+    std::array<LiveReadTally, kStoreCount> tallies;
+    std::array<std::string, kStoreCount> baked;
+    JobSystem::WorkStealingThreadPool workers(kStoreCount * 2u);
     std::vector<JobSystem::TaskHandle> reads;
-    for (std::size_t store = 0; store < 2u; ++store)
-        reads.push_back(
-            workers.Submit([&, store] { ReadUntilStopped(*accesses[store], pages, stop, tallies[store]); }));
+    reads.reserve(kStoreCount);
+    for (std::size_t store = 0; store < kStoreCount; ++store)
+        reads.push_back(workers.Submit([access = accesses[store], &pages, &stop, &tally = tallies[store]] {
+            ReadUntilStopped(*access, pages, stop, tally);
+        }));
+    // Wait for both readers to finish a sweep so they occupy two of the four pool workers before bakes submit.
+    std::array<uint64, kStoreCount> readsBeforeBake{};
+    bool allReadersStarted = true;
+    std::size_t stalledReader = 0u;
+    for (std::size_t store = 0; store < kStoreCount; ++store)
+    {
+        if (!WaitForSweeps(tallies[store], 1u))
+        {
+            allReadersStarted = false;
+            stalledReader = store;
+            break;
+        }
+        readsBeforeBake[store] = tallies[store].Reads.load(std::memory_order_acquire);
+    }
     std::vector<JobSystem::TaskHandle> bakes;
-    for (std::size_t store = 0; store < 2u; ++store)
-        bakes.push_back(workers.Submit(
-            [&, store] { baked[store] = BakeLevel0InTwoRuns(*accesses[store], files[store], expected); }));
-    for (JobSystem::TaskHandle& bake : bakes)
-        bake.Wait();
-    stop.store(true);
+    if (allReadersStarted)
+    {
+        bakes.reserve(kStoreCount);
+        for (std::size_t store = 0; store < kStoreCount; ++store)
+            bakes.push_back(workers.Submit([&result = baked[store], access = accesses[store], &file = files[store],
+                                            &expected, &tally = tallies[store]] {
+                result = BakeLevel0InTwoRuns(*access, file, expected, std::span<const LiveReadTally>(&tally, 1u));
+            }));
+        for (JobSystem::TaskHandle& bake : bakes)
+            bake.Wait();
+    }
+    std::array<uint64, kStoreCount> readsAfterBake{};
+    for (std::size_t store = 0; store < kStoreCount; ++store)
+        readsAfterBake[store] = tallies[store].Reads.load(std::memory_order_acquire);
+    stop.store(true, std::memory_order_release);
     for (JobSystem::TaskHandle& read : reads)
         read.Wait();
+    workers.Shutdown();
 
-    for (std::size_t store = 0; store < 2u; ++store)
+    ASSERT_TRUE(allReadersStarted) << "reader " << stalledReader << " never finished a sweep";
+    for (std::size_t store = 0; store < kStoreCount; ++store)
     {
         ASSERT_EQ(baked[store], "") << "store " << store;
-        EXPECT_GT(tallies[store].Reads.load(), 0u) << "store " << store;
+        // Guard the mid-patch sweep wait.
+        EXPECT_GT(readsAfterBake[store] - readsBeforeBake[store], pages.Addresses.size()) << "store " << store;
         EXPECT_EQ(tallies[store].Wrong.load(), 0u) << "store " << store;
         EXPECT_EQ(tallies[store].Missing.load(), 0u) << "store " << store;
         EXPECT_EQ(tallies[store].Failed.load(), 0u) << "store " << store;
@@ -4026,7 +6690,6 @@ TEST_F(PageStoreTest, TwoStoreAccessesBakeAndReadAtOnce)
         ASSERT_EQ(published.Open(files[store], PageFieldKind::Splat), "");
         ExpectSameSurfacePages(published, expected);
     }
-    workers.Shutdown();
 }
 
 // A stream over a store access loads a level-0 page as soon as the run that bakes it commits it.
@@ -4044,7 +6707,8 @@ TEST_F(PageStoreTest, AStreamOverAStoreAccessLoadsAPageBakedMidRunAndAStreamOpen
     JobSystem::WorkStealingThreadPool pool(2);
     PageResidencyBudget budget;
     budget.UploadsPerFrame = 1024;
-    PageResidencyManager residency(&pool, nullptr, budget);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
     const std::vector<PageWant> wanted = EveryPage(levels);
     residency.ConfigureField(3, 2u * static_cast<uint32>(wanted.size()), 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
@@ -4068,7 +6732,7 @@ TEST_F(PageStoreTest, AStreamOverAStoreAccessLoadsAPageBakedMidRunAndAStreamOpen
     ASSERT_EQ(access->OpenForPatch(live, std::move(layout)), "");
     ASSERT_EQ(access->AddPresentPages(Level0Rows(levels, 0u, levels[0].PagesZ)), "");
     ASSERT_EQ(WriteLevel0Rows(*access, expected, 0u, half), "");
-    access->Commit(Level0RowsRect(levels, 0u, half), 0u);
+    access->Commit();
     frame = RunFramesUploading(residency, frame, uploaded,
                                [&] { return AllUploaded(uploaded, 3, wanted, 0, 0u, half); });
     EXPECT_TRUE(AllUploaded(uploaded, 3, wanted, 0, 0u, half))
@@ -4122,7 +6786,8 @@ TEST_F(PageStoreTest, APageReadAbsentBeforeItsCommitAndLandedAfterItIsReadAgain)
     ASSERT_EQ(access->AddPresentPages(Level0Rows(levels, 0u, 1u)), "");
 
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
     const PageAddress page{0, 0, 0, 0};
@@ -4130,7 +6795,7 @@ TEST_F(PageStoreTest, APageReadAbsentBeforeItsCommitAndLandedAfterItIsReadAgain)
     residency.Update(1, 1.0f / 60.0f, false); // the read starts and finds the page absent
     pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
     ASSERT_EQ(WriteLevel0Rows(*access, expected, 0u, 1u), "");
-    access->Commit(Level0RowsRect(levels, 0u, 1u), 0u);
+    access->Commit();
     RunFramesUntil(residency, 1, [&] { return residency.Bytes(3, page) != nullptr; });
     const std::vector<uint8>* bytes = residency.Bytes(3, page);
     ASSERT_NE(bytes, nullptr) << "the read before the commit marked the page absent";
@@ -4158,9 +6823,9 @@ uint64 LoadsOverFrames(PageResidencyManager& residency, uint64& frame, uint32 fr
 
 } // namespace
 
-// A commit makes a stream read again only its absent pages that read the commit's rect. The other
-// absent pages are not read again.
-TEST_F(PageStoreTest, ACommitReadsAgainOnlyTheAbsentPagesThatReadItsRect)
+// A commit makes a stream read again only its absent pages that were written since the last commit.
+// Other absent pages, neighboring rows included, are not read again.
+TEST_F(PageStoreTest, ACommitReadsAgainOnlyTheAbsentPagesThatItWrote)
 {
     PageStoreReader expected;
     ASSERT_EQ(expected.Open(BuildLiveReadSource(m_Dir), PageFieldKind::Splat), "");
@@ -4179,7 +6844,8 @@ TEST_F(PageStoreTest, ACommitReadsAgainOnlyTheAbsentPagesThatReadItsRect)
     ASSERT_EQ(access->AddPresentPages(Level0Rows(levels, 0u, levels[0].PagesZ)), "");
 
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     std::vector<PageWant> wanted;
     for (uint32 pz = 0; pz < levels[0].PagesZ; ++pz)
         for (uint32 px = 0; px < levels[0].PagesX; ++px)
@@ -4191,12 +6857,9 @@ TEST_F(PageStoreTest, ACommitReadsAgainOnlyTheAbsentPagesThatReadItsRect)
     ASSERT_EQ(LoadsOverFrames(residency, frame, 100), wanted.size()) << "each page is read once and found absent";
 
     ASSERT_EQ(WriteLevel0Rows(*access, expected, 0u, 1u), "");
-    const PageSampleRect rect = Level0RowsRect(levels, 0u, 1u);
-    access->Commit(rect, 0u);
-    const std::size_t reading = static_cast<std::size_t>(std::ranges::count_if(
-        wanted, [&rect](const PageWant& want) { return PageReadsLevel0Rect(want.Address, rect, kPageApronSamples); }));
-    ASSERT_LT(reading, wanted.size());
-    EXPECT_EQ(LoadsOverFrames(residency, frame, 100), reading) << "the commit read again a page outside its rect";
+    access->Commit();
+    ASSERT_LT(levels[0].PagesX, wanted.size());
+    EXPECT_EQ(LoadsOverFrames(residency, frame, 100), levels[0].PagesX) << "the commit read again an unwritten absent page";
     residency.Forget(3);
     pool.Shutdown();
     access->Close();
@@ -4226,10 +6889,11 @@ TEST_F(PageStoreTest, AStreamOverTwoPlanesLoadsAPageOnlyWithEveryPlaneAndHoldsTh
         ASSERT_EQ(planes[plane]->AddPresentPages(Level0Rows(levels, 0u, 1u)), "");
     }
     ASSERT_EQ(WriteLevel0Rows(*first, expected, 0u, 1u), "");
-    first->Commit(Level0RowsRect(levels, 0u, 1u), 0u);
+    first->Commit();
 
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {first, second}});
     const PageAddress page{0, 0, 0, 0};
@@ -4243,7 +6907,7 @@ TEST_F(PageStoreTest, AStreamOverTwoPlanesLoadsAPageOnlyWithEveryPlaneAndHoldsTh
     EXPECT_EQ(residency.Bytes(3, page), nullptr) << "a page loaded before its second plane held it";
 
     ASSERT_EQ(WriteLevel0Rows(*second, expected, 0u, 1u), "");
-    second->Commit(Level0RowsRect(levels, 0u, 1u), 0u);
+    second->Commit();
     RunFramesUntil(residency, frame, [&] { return residency.Bytes(3, page) != nullptr; });
     const std::vector<uint8>* bytes = residency.Bytes(3, page);
     ASSERT_NE(bytes, nullptr) << "the page did not load once every plane held it";
@@ -4275,10 +6939,11 @@ TEST_F(PageStoreTest, AStoreAccessItsOwnerLetsGoMidRunServesTheStreamUntilTheStr
     ASSERT_EQ(owner->OpenForPatch(live, std::move(layout)), "");
     ASSERT_EQ(owner->AddPresentPages(Level0Rows(levels, 0u, levels[0].PagesZ)), "");
     ASSERT_EQ(WriteLevel0Rows(*owner, expected, 0u, levels[0].PagesZ), "");
-    owner->Commit(Level0RowsRect(levels, 0u, levels[0].PagesZ), 0u);
+    owner->Commit();
 
     JobSystem::WorkStealingThreadPool pool(2);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     const std::vector<PageWant> wanted = EveryPage(levels);
     residency.ConfigureField(3, static_cast<uint32>(wanted.size()), 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {owner}});
@@ -4355,7 +7020,7 @@ TEST_F(PageStoreTest, RequestCpuOnAStreamOverAStoreAccessIsRefused)
     const std::vector<PageStoreLevel>& levels = expected.Layout().Levels;
     auto access = std::make_shared<PageStoreAccess>(PageFieldKind::Splat, expected.Layout().Header);
     ASSERT_EQ(CreateCoarseStore(*access, m_Dir / "live.gepage", expected), "");
-    PageResidencyManager residency(nullptr, nullptr, PageResidencyBudget{});
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
     EXPECT_DEBUG_DEATH(residency.RequestCpu(3, static_cast<uint32>(levels.size()) - 1u, {}), "PageStoreAccess");
@@ -4382,7 +7047,8 @@ TEST(GeneratedPagePlanesTest, AGeneratedSurfacePageReachesTheStreamAsAStoredPage
     ASSERT_EQ(source.PayloadBytes(), PagePayloadBytes(PageFieldFormat::Rgba8) + PagePayloadBytes(PageFieldFormat::Bc5));
 
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, source);
     const PageAddress page{4, 0, 1, 0};
@@ -4442,6 +7108,47 @@ std::shared_ptr<GeneratedPagePlanes> MakeGatedPlanes(uint8 value, FillGate& gate
 
 } // namespace
 
+// With every load in flight taken, an Update starts no load and walks no candidate, also after a change that lets a
+// candidate load (a stream's new source): the candidate pass waits for a load to end, as before the shares.
+TEST(PageResidencyTest, AFullLoadBudgetStartsNoLoadAndWalksNoCandidate)
+{
+    FillGate held;
+    FillGate next;
+    JobSystem::WorkStealingThreadPool pool(2);
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 1;
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    const std::vector<PageWant> heights = EveryPage(*provider);
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.Configure(1, 1, PageSource{nullptr, provider});
+    residency.Request(1, heights);
+    uint64 frame = RunFramesUntil(residency, 0, [&] { return residency.FieldCache(1).ResidentCount() == heights.size(); });
+    ASSERT_EQ(residency.FieldCache(1).ResidentCount(), heights.size());
+    residency.ConfigureField(2, 4, 2, 0.0f);
+    residency.Configure(2, 2, PageSource{nullptr, nullptr, {}, MakeGatedPlanes(1u, held)});
+    const PageAddress page{0, 0, 0, 0};
+    residency.Request(2, std::vector<PageWant>{PageWant{page, 0.0f, true}});
+    frame = RunFramesUntil(residency, frame, [&] { return held.Started.load(); });
+    ASSERT_TRUE(held.Started) << "the gated load never started";
+    for (int i = 0; i < 40; ++i) // past the arrival fades
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    ASSERT_EQ(residency.PageVisitsThisFrame(), 0u) << "the frames before the change are not quiet";
+
+    residency.ChangeGeneratedPlanes(2, PageSource{nullptr, nullptr, {}, MakeGatedPlanes(2u, next)});
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    EXPECT_EQ(residency.LoadsStartedThisFrame(), 0u);
+    EXPECT_EQ(residency.PageVisitsThisFrame(), 0u) << "a full budget walked the candidates";
+
+    held.Released = true;
+    next.Released = true;
+    RunFramesUntil(residency, frame, [&] { return residency.Bytes(2, page) != nullptr; });
+    EXPECT_NE(residency.Bytes(2, page), nullptr) << "the new source's page never arrived";
+    residency.Forget(2);
+    pool.Shutdown();
+}
+
 // A stream over generated planes changes its source while a page of the old source fills: the old
 // fill ends while the new one is in flight and never lands, and the page arrives with the new bytes.
 TEST(GeneratedPagePlanesTest, AFillOfTheOldSourceNeverLandsAfterTheGeneratedPlanesChange)
@@ -4449,7 +7156,8 @@ TEST(GeneratedPagePlanesTest, AFillOfTheOldSourceNeverLandsAfterTheGeneratedPlan
     FillGate oldFill;
     FillGate newFill;
     JobSystem::WorkStealingThreadPool pool(2);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {}, MakeGatedPlanes(1u, oldFill)});
     const PageAddress page{0, 0, 0, 0};
@@ -4486,7 +7194,8 @@ TEST(GeneratedPagePlanesTest, PagesProducedCountsEveryFinishedFillLandedOrDroppe
     FillGate oldFill;
     FillGate newFill;
     JobSystem::WorkStealingThreadPool pool(2);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {}, MakeGatedPlanes(1u, oldFill)});
     EXPECT_EQ(residency.PagesProduced(3), 0u) << "a stream with no finished fill";
@@ -4523,7 +7232,8 @@ TEST_F(PageStoreTest, AStreamOverPlanesDropsAPagesBytesAfterItsUploadAndDoesNotF
     auto access = std::make_shared<PageStoreAccess>(PageFieldKind::Splat, expected.Layout().Header);
     ASSERT_EQ(CreateCoarseStore(*access, m_Dir / "live.gepage", expected), "");
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
     const PageAddress top{0, static_cast<uint8>(levels.size() - 1u), 0, 0};
@@ -4572,7 +7282,8 @@ TEST_F(PageStoreTest, AResidentPageOfAStreamOverPlanesThatABakeWritesAgainIsRewr
     ASSERT_EQ(access->OpenForPatch(live, std::move(layout)), "");
 
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
     const PageAddress page{0, static_cast<uint8>(levels.size() - 1u), 0, 0};
@@ -4593,7 +7304,7 @@ TEST_F(PageStoreTest, AResidentPageOfAStreamOverPlanesThatABakeWritesAgainIsRewr
         PageStorePatcher patcher(access->Writer(), nullptr);
         ASSERT_TRUE(patcher.WritePage(page, texels));
     }
-    access->Commit(Level0RowsRect(levels, 0u, 1u), 0u);
+    access->Commit();
     const auto rewritten = [&] {
         for (const PageUploadRequest& upload : residency.FieldCache(3).Uploads())
             if (upload.Page == cached)
@@ -4613,15 +7324,39 @@ TEST_F(PageStoreTest, AResidentPageOfAStreamOverPlanesThatABakeWritesAgainIsRewr
     access->Close();
 }
 
-// A bake writes the resident pages of levels 1 to 3 over a rect again and commits level 2: the
-// pages of level 2 and coarser are rewritten in their slots, and the level-1 page waits for a
-// commit of its own level.
-TEST_F(PageStoreTest, ACommitOfALevelRewritesTheResidentPagesOfThatLevelAndCoarserAndNoFinerPage)
+namespace
+{
+
+// Writes inverted texels of `address` from `expected` into `access`.
+void WriteInvertedPage(PageStoreAccess& access, const PageStoreReader& expected, const PageAddress& address)
+{
+    PageStorePatcher patcher(access.Writer(), nullptr);
+    std::vector<uint8> texels = SurfacePage(expected, address);
+    for (uint8& texel : texels)
+        texel = static_cast<uint8>(255u - texel);
+    ASSERT_TRUE(patcher.WritePage(address, texels));
+}
+
+// Waits for pending background reads on `pool` and appends field `field`'s uploaded pages to `out`.
+void CollectFieldUploads(JobSystem::WorkStealingThreadPool& pool, const PageResidencyManager& residency, uint32 field,
+                         std::vector<PageAddress>& out)
+{
+    pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
+    for (const PageUploadRequest& upload : residency.FieldCache(field).Uploads())
+        out.push_back(upload.Page.Address);
+}
+
+} // namespace
+
+// A commit rewrites only the resident pages written with changed bytes since the previous commit:
+// unchanged writes, unwritten finer pages, unwritten coarser ancestors and unwritten neighbors do not reload.
+TEST_F(PageStoreTest, ACommitRewritesOnlyTheResidentPagesWrittenWithChangedBytes)
 {
     PageStoreReader expected;
     ASSERT_EQ(expected.Open(BuildLiveReadSource(m_Dir), PageFieldKind::Splat), "");
     const std::vector<PageStoreLevel>& levels = expected.Layout().Levels;
     ASSERT_EQ(levels.size(), 4u);
+    ASSERT_GE(levels[1].PagesX, 2u);
     const std::filesystem::path live = m_Dir / "live.gepage";
     auto access = std::make_shared<PageStoreAccess>(PageFieldKind::Splat, expected.Layout().Header);
     ASSERT_EQ(CreateCoarseStore(*access, live, expected), "");
@@ -4634,58 +7369,218 @@ TEST_F(PageStoreTest, ACommitOfALevelRewritesTheResidentPagesOfThatLevelAndCoars
     ASSERT_EQ(access->OpenForPatch(live, std::move(layout)), "");
 
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
-    residency.ConfigureField(3, 8, 2, 0.0f);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
+    residency.ConfigureField(3, 16, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
-    std::vector<PageWant> wanted;
-    for (uint8 level = 1; level < levels.size(); ++level)
-        wanted.push_back(PageWant{PageAddress{0, level, 0, 0}, 0.0f, true});
+    const PageAddress level1{0, 1, 0, 0};
+    const PageAddress level1Neighbor{0, 1, 1, 0};
+    const PageAddress level2{0, 2, 0, 0};
+    const PageAddress level3{0, 3, 0, 0};
+    const std::vector<PageWant> wanted{PageWant{level3, 0.0f, true}, PageWant{level2, 0.0f, true},
+                                       PageWant{level1, 0.0f, true}, PageWant{level1Neighbor, 0.0f, true}};
     residency.Request(3, wanted);
-    const auto allResident = [&] {
-        return std::ranges::all_of(wanted, [&](const PageWant& want) {
+    uint64 frame = RunFramesUntil(residency, 0, [&residency, &wanted] {
+        return std::ranges::all_of(wanted, [&residency](const PageWant& want) {
             return residency.FieldCache(3).SlotOf(CachedPage{3, want.Address}) != kNoResidentSlot;
         });
-    };
-    uint64 frame = RunFramesUntil(residency, 0, allResident);
-    ASSERT_TRUE(allResident()) << "the pages never arrived";
+    });
+    ASSERT_EQ(residency.FieldCache(3).ResidentCount(), wanted.size()) << "the pages never arrived";
     residency.Update(++frame, 1.0f / 60.0f, false);
     ASSERT_TRUE(residency.FieldCache(3).Uploads().empty());
 
+    // Writing a resident page with identical bytes (via the patcher or directly through the writer) makes
+    // Commit a no-op with zero reloads.
+    const uint64 versionBefore = access->Version();
     {
         PageStorePatcher patcher(access->Writer(), nullptr);
-        for (const PageWant& want : wanted)
-        {
-            std::vector<uint8> texels = SurfacePage(expected, want.Address);
-            for (uint8& texel : texels)
-                texel = static_cast<uint8>(255u - texel);
-            ASSERT_TRUE(patcher.WritePage(want.Address, texels));
-        }
+        ASSERT_TRUE(patcher.WritePage(level2, SurfacePage(expected, level2)));
     }
+    {
+        EncodedPage identical;
+        MakePageCodec(expected.Layout().Header)
+            ->Encode(level2.Level, SurfacePage(expected, level2), PageFootprint{}, identical);
+        ASSERT_TRUE(access->Writer().WritePage(level2, identical));
+    }
+    access->Commit();
+    EXPECT_EQ(access->Version(), versionBefore) << "an unchanged write bumped the access version";
+    EXPECT_EQ(LoadsOverFrames(residency, frame, 8), 0u) << "an unchanged write reloaded a resident page";
+
+    // Writing levels 2 and 3 rewrites only levels 2 and 3, not the finer level-1 pages under them.
+    WriteInvertedPage(*access, expected, level2);
+    WriteInvertedPage(*access, expected, level3);
+    access->Commit();
     std::vector<PageAddress> rewritten;
-    const auto rewrittenLevels = [&](uint32 firstLevel) {
-        pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
-        for (const PageUploadRequest& upload : residency.FieldCache(3).Uploads())
-            if (std::ranges::find(rewritten, upload.Page.Address) == rewritten.end())
-                rewritten.push_back(upload.Page.Address);
-        return std::ranges::count_if(rewritten, [&](const PageAddress& a) { return a.Level >= firstLevel; }) ==
-               static_cast<std::ptrdiff_t>(levels.size() - firstLevel);
-    };
-    access->Commit(Level0RowsRect(levels, 0u, 1u), 2u);
-    frame = RunFramesUntil(residency, frame, [&] { return rewrittenLevels(2u); });
-    ASSERT_TRUE(rewrittenLevels(2u)) << "a page of the committed level or coarser was not rewritten";
+    frame = RunFramesUntil(residency, frame, [&pool, &residency, &rewritten] {
+        CollectFieldUploads(pool, residency, 3u, rewritten);
+        return rewritten.size() >= 2u;
+    });
     for (uint32 i = 0; i < 8u; ++i)
     {
         residency.Update(++frame, 1.0f / 60.0f, false);
-        rewrittenLevels(2u);
+        CollectFieldUploads(pool, residency, 3u, rewritten);
     }
-    EXPECT_EQ(std::ranges::find(rewritten, PageAddress{0, 1, 0, 0}), rewritten.end())
-        << "a commit of level 2 rewrote the level-1 page under it";
+    std::ranges::sort(rewritten);
+    EXPECT_EQ(rewritten, (std::vector<PageAddress>{level2, level3}));
 
-    access->Commit(Level0RowsRect(levels, 0u, 1u), 1u);
-    RunFramesUntil(residency, frame, [&] { return rewrittenLevels(1u); });
-    EXPECT_TRUE(rewrittenLevels(1u)) << "a commit of level 1 did not rewrite the level-1 page";
+    // Writing level-1 (0, 0) rewrites only level-1 (0, 0): not its neighbor and not its coarser ancestors.
+    rewritten.clear();
+    WriteInvertedPage(*access, expected, level1);
+    access->Commit();
+    frame = RunFramesUntil(residency, frame, [&pool, &residency, &rewritten] {
+        CollectFieldUploads(pool, residency, 3u, rewritten);
+        return !rewritten.empty();
+    });
+    for (uint32 i = 0; i < 8u; ++i)
+    {
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        CollectFieldUploads(pool, residency, 3u, rewritten);
+    }
+    EXPECT_EQ(rewritten, (std::vector<PageAddress>{level1}))
+        << "writing one level-1 page reloaded its neighbor or coarser ancestors";
     residency.Forget(3);
     pool.Shutdown();
+    access->Close();
+}
+
+// Finish commits the changed pages that no Commit took, so a resident page rewrites its slot with the new bytes.
+TEST_F(PageStoreTest, FinishCommitsUncommittedChangedPagesAndRewritesResidentSlot)
+{
+    PageStoreReader expected;
+    ASSERT_EQ(expected.Open(BuildLiveReadSource(m_Dir), PageFieldKind::Splat), "");
+    const std::filesystem::path live = m_Dir / "live-finish-commit.gepage";
+    auto access = std::make_shared<PageStoreAccess>(PageFieldKind::Splat, expected.Layout().Header);
+    ASSERT_EQ(CreateCoarseStore(*access, live, expected), "");
+    PageStoreLayout layout;
+    {
+        PageStoreReader before;
+        ASSERT_EQ(before.Open(live, PageFieldKind::Splat), "");
+        layout = before.Layout();
+    }
+    ASSERT_EQ(access->OpenForPatch(live, std::move(layout)), "");
+
+    JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
+    residency.ConfigureField(3, 16, 2, 0.0f);
+    residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
+    const PageAddress level1{0, 1, 0, 0};
+    const PageAddress level2{0, 2, 0, 0};
+    const PageAddress level3{0, 3, 0, 0};
+    const std::vector<PageWant> wanted{PageWant{level3, 0.0f, true}, PageWant{level2, 0.0f, true},
+                                       PageWant{level1, 0.0f, true}};
+    residency.Request(3, wanted);
+    uint64 frame = RunFramesUntil(residency, 0, [&residency, &wanted] {
+        return std::ranges::all_of(wanted, [&residency](const PageWant& want) {
+            return residency.FieldCache(3).SlotOf(CachedPage{3, want.Address}) != kNoResidentSlot;
+        });
+    });
+    ASSERT_EQ(residency.FieldCache(3).ResidentCount(), wanted.size()) << "the pages never arrived";
+    residency.Update(++frame, 1.0f / 60.0f, false);
+    ASSERT_TRUE(residency.FieldCache(3).Uploads().empty());
+
+    WriteInvertedPage(*access, expected, level2);
+    ASSERT_EQ(access->Finish(), "");
+
+    std::vector<PageAddress> rewritten;
+    frame = RunFramesUntil(residency, frame, [&pool, &residency, &rewritten] {
+        CollectFieldUploads(pool, residency, 3u, rewritten);
+        return !rewritten.empty();
+    });
+    for (uint32 i = 0; i < 8u; ++i)
+    {
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        CollectFieldUploads(pool, residency, 3u, rewritten);
+    }
+    EXPECT_EQ(rewritten, (std::vector<PageAddress>{level2}))
+        << "Finish without Commit failed to rewrite the changed resident page in its slot";
+    residency.Forget(3);
+    pool.Shutdown();
+    access->Close();
+}
+
+// Adding and refiltering new level-0 pages reloads only the resident coarser ancestors whose stored bytes
+// changed: resident ancestors over unchanged regions stay untouched, while ancestors whose bytes changed reload.
+TEST_F(PageStoreTest, ACommitAfterRefilterReloadsOnlyResidentAncestorsWhoseBytesChanged)
+{
+    PageStoreReader expected;
+    ASSERT_EQ(expected.Open(BuildLiveReadSource(m_Dir), PageFieldKind::Splat), "");
+    const std::vector<PageStoreLevel>& levels = expected.Layout().Levels;
+    ASSERT_GE(levels.size(), 4u);
+    const std::filesystem::path live = m_Dir / "live.gepage";
+    auto access = std::make_shared<PageStoreAccess>(PageFieldKind::Splat, expected.Layout().Header);
+    ASSERT_EQ(CreateCoarseStore(*access, live, expected), "");
+    PageStoreLayout layout;
+    {
+        PageStoreReader before;
+        ASSERT_EQ(before.Open(live, PageFieldKind::Splat), "");
+        layout = before.Layout();
+    }
+    ASSERT_EQ(access->OpenForPatch(live, std::move(layout)), "");
+
+    // All coarse pages are resident and already hold the filtered bytes of `expected`.
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
+    std::vector<PageWant> coarse;
+    for (uint8 level = 1; level < levels.size(); ++level)
+        for (uint32 pz = 0; pz < levels[level].PagesZ; ++pz)
+            for (uint32 px = 0; px < levels[level].PagesX; ++px)
+                coarse.push_back(PageWant{PageAddress{0, level, px, pz}, 0.0f, true});
+    residency.ConfigureField(3, static_cast<uint32>(coarse.size()) + 16u, 2, 0.0f);
+    residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
+    residency.Request(3, coarse);
+    uint64 frame = 0;
+    for (uint32 i = 0; i < 8u; ++i)
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    ASSERT_EQ(residency.FieldCache(3).ResidentCount(), coarse.size());
+    ASSERT_TRUE(residency.FieldCache(3).Uploads().empty());
+
+    // Baking level-0 row 0 with the exact bytes that coarse levels already match produces zero coarse reloads.
+    ASSERT_EQ(access->AddPresentPages(Level0Rows(levels, 0u, 1u)), "");
+    {
+        PageStorePatcher patcher(access->Writer(), nullptr);
+        std::vector<PageSampleRect> writtenRects;
+        for (uint32 px = 0; px < levels[0].PagesX; ++px)
+        {
+            const PageAddress page{0, 0, px, 0};
+            ASSERT_TRUE(patcher.WritePage(page, SurfacePage(expected, page)));
+            writtenRects.push_back(PageSampleRect{px * kPageOwnedSamples, 0u,
+                                                  std::min((px + 1u) * kPageOwnedSamples, levels[0].SamplesX) - 1u,
+                                                  std::min(kPageOwnedSamples, levels[0].SamplesZ) - 1u});
+        }
+        ASSERT_TRUE(patcher.RefilterAncestors(writtenRects));
+    }
+    access->Commit();
+    uint32 reloads = 0;
+    for (uint32 i = 0; i < 8u; ++i)
+    {
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        reloads += static_cast<uint32>(residency.FieldCache(3).Rewrites().size());
+    }
+    EXPECT_EQ(reloads, 0u) << "unchanged resident coarse ancestors reloaded after refiltering identical level-0 pages";
+
+    // Positive control: editing level-0 (0, 0) with different bytes changes its coarse ancestors, which must reload.
+    {
+        PageStorePatcher patcher(access->Writer(), nullptr);
+        const PageAddress edited{0, 0, 0, 0};
+        std::vector<uint8> texels = SurfacePage(expected, edited);
+        for (uint8& texel : texels)
+            texel = static_cast<uint8>(255u - texel);
+        ASSERT_TRUE(patcher.WritePage(edited, texels));
+        ASSERT_TRUE(patcher.RefilterAncestors(std::array{PageSampleRect{0u, 0u, kPageOwnedSamples - 1u, kPageOwnedSamples - 1u}}));
+    }
+    access->Commit();
+    std::vector<PageAddress> reloadedAncestors;
+    for (uint32 i = 0; i < 8u; ++i)
+    {
+        residency.Update(++frame, 1.0f / 60.0f, false);
+        for (const PageRewrite& rewrite : residency.FieldCache(3).Rewrites())
+            reloadedAncestors.push_back(rewrite.Page.Address);
+    }
+    EXPECT_NE(std::ranges::find(reloadedAncestors, PageAddress{0, 1, 0, 0}), reloadedAncestors.end())
+        << "positive control: the modified level-1 ancestor did not reload";
+    EXPECT_LT(reloadedAncestors.size(), coarse.size())
+        << "an edit of one corner page reloaded every resident coarse page";
+    residency.Forget(3);
     access->Close();
 }
 
@@ -4702,7 +7597,8 @@ TEST_F(PageStoreTest, AStreamThatChangesItsPlanesRewritesItsResidentPagesInTheir
     ASSERT_EQ(CreateCoarseStore(*second, m_Dir / "second.gepage", expected), "");
 
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {first}});
     const PageAddress page{0, static_cast<uint8>(levels.size() - 1u), 0, 0};
@@ -4759,7 +7655,8 @@ TEST_F(PageStoreTest, ALoadThatReadBeforeACommitOverItsPageIsFetchedAgain)
     }
     ASSERT_EQ(access->OpenForPatch(live, std::move(layout)), "");
     JobSystem::WorkStealingThreadPool pool(1);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
     const PageAddress page{0, static_cast<uint8>(levels.size() - 1u), 0, 0};
@@ -4775,7 +7672,7 @@ TEST_F(PageStoreTest, ALoadThatReadBeforeACommitOverItsPageIsFetchedAgain)
         PageStorePatcher patcher(access->Writer(), nullptr);
         ASSERT_TRUE(patcher.WritePage(page, texels));
     }
-    access->Commit(Level0RowsRect(levels, 0u, 1u), 0u);
+    access->Commit();
     std::vector<uint8> lastUploaded;
     for (uint32 i = 0; i < 60; ++i)
     {
@@ -4786,7 +7683,7 @@ TEST_F(PageStoreTest, ALoadThatReadBeforeACommitOverItsPageIsFetchedAgain)
         pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
     }
     ASSERT_FALSE(lastUploaded.empty()) << "the page never uploaded";
-    PageResidencyManager fresh(&pool, nullptr, PageResidencyBudget{});
+    PageResidencyManager fresh(&reads, PageResidencyBudget{});
     fresh.ConfigureField(3, 4, 2, 0.0f);
     fresh.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
     fresh.Request(3, std::vector<PageWant>{PageWant{page, 0.0f, true}});
@@ -4819,7 +7716,8 @@ TEST_F(PageStoreTest, ALoadedPageThatWaitsForASlotIsFetchedAgainAfterACommitOver
     JobSystem::WorkStealingThreadPool pool(1);
     PageResidencyBudget budget;
     budget.UploadsPerFrame = 0; // the page loads and is never placed
-    PageResidencyManager residency(&pool, nullptr, budget);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
     residency.ConfigureField(3, 4, 2, 0.0f);
     residency.Configure(3, 3, PageSource{nullptr, nullptr, {access}});
     const PageAddress page{0, static_cast<uint8>(levels.size() - 1u), 0, 0};
@@ -4838,7 +7736,7 @@ TEST_F(PageStoreTest, ALoadedPageThatWaitsForASlotIsFetchedAgainAfterACommitOver
         PageStorePatcher patcher(access->Writer(), nullptr);
         ASSERT_TRUE(patcher.WritePage(page, texels));
     }
-    access->Commit(Level0RowsRect(levels, 0u, 1u), 0u);
+    access->Commit();
     RunFramesUntil(residency, frame, [&] {
         pool.Submit([] {}, JobSystem::JobPriority::Background).Wait();
         const std::vector<uint8>* bytes = residency.Bytes(3, page);
@@ -4864,7 +7762,8 @@ TEST(PageResidencyTest, ALoadOfARestartedStreamsOldSourceNeverLands)
     const auto newSource = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
     const PageWant top = EveryPage(*newSource).back();
 
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(1, 16, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, oldSource});
     residency.Request(1, std::vector<PageWant>{top});
@@ -4900,14 +7799,15 @@ TEST(PageResidencyTest, ASmallPyramidUnderItsCapStaysWhollyResidentWithNoFurther
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
     TerrainECS::PageRequestTerrain terrain;
     terrain.SamplesX = terrain.SamplesZ = 1025;
-    terrain.Level0TexelX = terrain.Level0TexelZ = 1.0f;
+    terrain.LatticeSizeX = terrain.LatticeSizeZ = 1024.0f;
     terrain.MaxHeight = 1.0f;
     terrain.CacheSlots = 512; // the desktop height cache: a pyramid of up to 128 pages is pinned whole
     TerrainECS::PageRequester requester;
     requester.Configure(terrain, TerrainECS::PageRequestArea::Disc);
     ASSERT_EQ(requester.FirstPinnedLevel(), 0u);
 
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(1, terrain.CacheSlots, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     const Mathematics::Vector3 far{1.0e6f, 1.0e6f, 1.0e6f}; // nowhere near: only pinning keeps pages
@@ -4932,13 +7832,13 @@ TEST(PageResidencyTest, ASmallPyramidUnderItsCapStaysWhollyResidentWithNoFurther
     pool.Shutdown();
 }
 
-// ---- Review fold 2 (PR #3072) -------------------------------------------------------------------------
+// ---- Streams forgotten or restarted while loads and cooks are in flight ------------------------------------
 
 TEST(PageResidencyTest, ForgettingAStreamWhileAnotherIsParkedIsSafe)
 {
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
     const std::vector<PageWant> every = EveryPage(*provider);
-    PageResidencyManager residency(nullptr, nullptr, PageResidencyBudget{});
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
     residency.ConfigureField(1, 128, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     residency.ConfigureField(2, 128, 2, 0.0f);
@@ -4969,7 +7869,7 @@ TEST(PageResidencyTest, AnOldSourcesFinishedLoadNeverLandsInARestartedStream)
     const auto oldSource = std::make_shared<GeneratedHeightPageProvider>(flatLattice);
     const auto newSource = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
     const PageWant top = EveryPage(*newSource).back();
-    PageResidencyManager residency(nullptr, nullptr, PageResidencyBudget{});
+    PageResidencyManager residency(nullptr, PageResidencyBudget{});
     residency.ConfigureField(1, 16, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, oldSource});
     residency.Request(1, std::vector<PageWant>{top});
@@ -5764,7 +8664,8 @@ TEST(PlanetSculptDabTest, ALevelZeroSampleHoldsTheComposedPagesAndBlendsBetweenT
     std::vector<PageFaceRect> changed;
     TerrainECS::PlanetSculptDab({0.1f, 1.0f, -0.05f}, 0.5f, 3.0f).AddTo(layer, changed);
     TerrainECS::PlanetSculptDab({0.2f, 1.0f, 0.1f}, 0.03f, 2.0f).AddTo(layer, changed);
-    const PageFacePoint center = EqualAngleFacePointOf(Mathematics::Vector3(0.2f, 1.0f, 0.1f).Normalize(), kFaceSamples);
+    const PageFacePoint center =
+        EqualAngleFacePointOf(Mathematics::Vector3F64(Mathematics::Vector3(0.2f, 1.0f, 0.1f).Normalize()), kFaceSamples);
     const uint32 pageX = static_cast<uint32>(center.X) / kPageOwnedSamples;
     const uint32 pageZ = static_cast<uint32>(center.Z) / kPageOwnedSamples;
     std::vector<float32> samples(kPageSampleCount, 0.0f);
@@ -5791,7 +8692,8 @@ TEST(PageResidencyTest, ARefreshedResidentPageIsRewrittenInItsSlotWithTheRectsRe
 {
     JobSystem::WorkStealingThreadPool pool(2);
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(7, 128, 2, 0.4f);
     residency.Configure(7, 7, PageSource{nullptr, provider});
     const std::vector<PageWant> wanted = EveryPage(*provider);
@@ -5846,7 +8748,8 @@ TEST(PageResidencyTest, ARefreshedResidentPageIsRewrittenFromItsKeptBytesWithout
     JobSystem::WorkStealingThreadPool pool(2);
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
     const PageSource source{nullptr, provider};
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(7, 128, 2, 0.4f);
     residency.Configure(7, 7, source);
     const std::vector<PageWant> wanted = EveryPage(*provider);
@@ -5882,7 +8785,7 @@ TEST(PageResidencyTest, ARefreshedResidentPageIsRewrittenFromItsKeptBytesWithout
 }
 
 // A resident, unwanted page whose bytes the trim dropped is fetched again for each refresh, and only until
-// the cache releases it, kPageReleaseHysteresisFrames after its last want.
+// the cache releases it, kPageReleaseHold after its last want.
 TEST(PageResidencyTest, ARefreshedPageNoLongerWantedIsFetchedOnlyUntilItsRelease)
 {
     JobSystem::WorkStealingThreadPool pool(2);
@@ -5890,7 +8793,8 @@ TEST(PageResidencyTest, ARefreshedPageNoLongerWantedIsFetchedOnlyUntilItsRelease
     constexpr uint64 kHeightPage = 67600u;
     PageResidencyBudget budget;
     budget.CpuBytes = 5u * kHeightPage;
-    PageResidencyManager residency(&pool, nullptr, budget);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
     residency.ConfigureField(1, 128, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     const std::vector<PageWant> heights = EveryPage(*provider);
@@ -5909,7 +8813,7 @@ TEST(PageResidencyTest, ARefreshedPageNoLongerWantedIsFetchedOnlyUntilItsRelease
     const PageSampleRect edit{10, 10, 20, 20};
     uint32 fetches = 0;
     uint32 framesResident = 0;
-    for (uint32 i = 0; i < 2u * kPageReleaseHysteresisFrames; ++i)
+    for (uint32 i = 0; i < 2u * kHoldFramesAt60; ++i)
     {
         const bool resident = residency.FieldCache(1).SlotOf(dropped) != kNoResidentSlot;
         framesResident += resident ? 1u : 0u;
@@ -5924,7 +8828,7 @@ TEST(PageResidencyTest, ARefreshedPageNoLongerWantedIsFetchedOnlyUntilItsRelease
     }
     EXPECT_GT(fetches, 0u) << "a refresh rewrites the resident page from a fetch";
     EXPECT_EQ(residency.FieldCache(1).SlotOf(dropped), kNoResidentSlot);
-    EXPECT_LE(framesResident, kPageReleaseHysteresisFrames + 1u) << "the page stayed past its release";
+    EXPECT_LE(framesResident, kHoldFramesAt60 + 1u) << "the page stayed past its release";
     pool.Shutdown();
 }
 
@@ -5941,7 +8845,8 @@ TEST(PageResidencyTest, ARefreshRewritesThePagesOfItsFaceOnly)
     };
     lattice.HeightRange = [](const Mathematics::Vector3&, float32, float32) { return PageHeightRange{}; };
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(lattice);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(7, 128, 2, 0.4f);
     residency.Configure(7, 7, PageSource{nullptr, provider});
     std::vector<PageWant> wanted;
@@ -5995,13 +8900,14 @@ float32 DefaultPlanetHeight(uint8, uint32, uint32, const Mathematics::Vector3& d
 Mathematics::Vector3 LatticeDirection(uint8 face, uint32 x, uint32 z, uint32 samples)
 {
     const Mathematics::CubeFaceAxes& axes = Mathematics::kCubeFaceAxes[face];
-    std::array<float64, 3> cube{};
-    cube[axes.NormalAxis] = axes.NormalSign;
-    cube[axes.XAxis] = GnomonicFaceCoordinate(EqualAngleSampleCoordinate(x, samples));
-    cube[axes.ZAxis] = GnomonicFaceCoordinate(EqualAngleSampleCoordinate(z, samples));
-    const float64 length = std::sqrt(cube[0] * cube[0] + cube[1] * cube[1] + cube[2] * cube[2]);
-    return Mathematics::Vector3(static_cast<float32>(cube[0] / length), static_cast<float32>(cube[1] / length),
-                                static_cast<float32>(cube[2] / length));
+    const auto onCube = [&axes, x, z, samples](uint8 axis) -> float64 {
+        if (axis == axes.NormalAxis)
+            return axes.NormalSign;
+        return GnomonicFaceCoordinate(EqualAngleSampleCoordinate(axis == axes.XAxis ? x : z, samples));
+    };
+    const Mathematics::Vector3F64 cube(onCube(0), onCube(1), onCube(2));
+    const float64 length = std::sqrt(cube.X * cube.X + cube.Y * cube.Y + cube.Z * cube.Z);
+    return static_cast<Mathematics::Vector3>(cube / length);
 }
 
 // The 2 km planet at 257 samples a face side (about 12 m): three levels of 3 x 3, 2 x 2 and one page a
@@ -6032,12 +8938,12 @@ public:
         const uint32 pageX = static_cast<uint32>(std::clamp<int64>(x, 0, m_Last)) / kPageOwnedSamples;
         const uint32 pageZ = static_cast<uint32>(std::clamp<int64>(z, 0, m_Last)) / kPageOwnedSamples;
         const PageAddress address{m_Face, m_Level, pageX, pageZ};
-        auto [page, inserted] = m_Pages.try_emplace(address);
-        if (inserted)
-            page->second = PageSamples(m_Reader, address);
+        std::vector<float32>& page = m_Pages.GetOrInsert(address);
+        if (page.empty())
+            page = PageSamples(m_Reader, address);
         const int64 column = x - static_cast<int64>(pageX) * kPageOwnedSamples + kPageApronSamples;
         const int64 row = z - static_cast<int64>(pageZ) * kPageOwnedSamples + kPageApronSamples;
-        return page->second[static_cast<std::size_t>(row * kPageStrideSamples + column)];
+        return page[static_cast<std::size_t>(row * kPageStrideSamples + column)];
     }
 
     // The sample `depth` in from `side` (-1 is the apron past it) at `along`.
@@ -6059,7 +8965,7 @@ private:
     uint8 m_Face;
     uint8 m_Level;
     uint32 m_Last;
-    std::map<PageAddress, std::vector<float32>> m_Pages;
+    FlatMap<PageAddress, std::vector<float32>> m_Pages;
 };
 
 // The point (x, z) of the cube face `axes`, each of x and z -1 or +1: a corner of the face.
@@ -6094,6 +9000,26 @@ TEST(PageStoreFormatTest, TheEqualAngleCoordinateIsOddExactAtTheEdgesAndNewtonIn
     }
     for (uint32 index = 0; index < 257u; ++index)
         EXPECT_EQ(EqualAngleSampleCoordinate(256u - index, 257u), -EqualAngleSampleCoordinate(index, 257u));
+}
+
+// A world-length direction at an Earth radius finds its face point within a millionth of a sample: the
+// direction is read in double, so the 0.25 m to 0.5 m steps of a 32-bit coordinate there do not move it.
+TEST(PageStoreFormatTest, AWorldLengthDirectionAtAnEarthRadiusFindsItsFacePointInDouble)
+{
+    constexpr float64 kEarthRadius = 6371000.0;
+    // About 2 m a sample at an Earth radius.
+    constexpr uint32 kSamples = 5000001u;
+    constexpr float64 kHalfSpan = 0.5 * (kSamples - 1u);
+    constexpr uint8 kFace = 0;
+    for (const auto& [alongX, alongZ] : {std::pair{0.6, 0.5}, std::pair{-0.3, 0.7}, std::pair{0.123456, -0.654321}})
+    {
+        const Mathematics::Vector3F64 ground =
+            GnomonicFaceDirection(kFace, GnomonicFaceCoordinate(alongX), GnomonicFaceCoordinate(alongZ)) * kEarthRadius;
+        const PageFacePoint point = EqualAngleFacePointOf(ground, kSamples);
+        EXPECT_EQ(point.Face, kFace);
+        EXPECT_NEAR(point.X, (alongX + 1.0) * kHalfSpan, 1e-6) << "along X " << alongX;
+        EXPECT_NEAR(point.Z, (alongZ + 1.0) * kHalfSpan, 1e-6) << "along Z " << alongZ;
+    }
 }
 
 TEST(PageStoreFormatTest, TheEqualAngleCoordinateAndItsInverseKeepTheirRecordedBits)
@@ -6250,9 +9176,8 @@ TEST_F(PageStoreTest, APlanetStoresPagesLandOnTheirOwnFaceAndAStreamWithNoCpuRea
     ASSERT_EQ(reader->Open(request.Output, PageFieldKind::Height), "");
 
     JobSystem::WorkStealingThreadPool pool(2);
-    AssetIOService io;
-    io.Start(pool, 1);
-    PageResidencyManager residency(&pool, &io, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(1, 128, 2, 0.4f);
     residency.Configure(1, 1, PageSource{reader, nullptr});
 
@@ -6281,7 +9206,6 @@ TEST_F(PageStoreTest, APlanetStoresPagesLandOnTheirOwnFaceAndAStreamWithNoCpuRea
     }
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_DEBUG_DEATH(EXPECT_TRUE(residency.CpuPages(1).Empty()), "first RequestCpu");
-    io.Stop();
     pool.Shutdown();
 }
 
@@ -6293,9 +9217,8 @@ TEST_F(PageStoreTest, APlanetStreamKeepsItsCpuWindowPagesOnEveryFaceInADirectory
     ASSERT_EQ(reader->Open(request.Output, PageFieldKind::Height), "");
 
     JobSystem::WorkStealingThreadPool pool(2);
-    AssetIOService io;
-    io.Start(pool, 1);
-    PageResidencyManager residency(&pool, &io, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(1, 128, 2, 0.4f);
     residency.Configure(1, 1, PageSource{reader, nullptr});
 
@@ -6331,7 +9254,6 @@ TEST_F(PageStoreTest, APlanetStreamKeepsItsCpuWindowPagesOnEveryFaceInADirectory
                 for (uint32 x = 0; x < layout.Levels[level].PagesX; ++x)
                     entries += directory.Page(PageAddress{face, static_cast<uint8>(level), x, z}) != CpuPageEntry::Missing;
     EXPECT_EQ(entries, window.size());
-    io.Stop();
     pool.Shutdown();
 }
 
@@ -6345,11 +9267,10 @@ TEST_F(PageStoreTest, APlanetStreamLoadsItsCpuWindowPagesOnWorkersWithASyncFetch
     ASSERT_EQ(reader->Open(request.Output, PageFieldKind::Height), "");
 
     JobSystem::WorkStealingThreadPool pool(2);
-    AssetIOService io;
-    io.Start(pool, 1);
     PageResidencyBudget budget;
     budget.CpuSyncFetchPages = 8;
-    PageResidencyManager residency(&pool, &io, budget);
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, budget);
     residency.ConfigureField(1, 128, 2, 0.4f);
     residency.Configure(1, 1, PageSource{reader, nullptr});
 
@@ -6370,7 +9291,6 @@ TEST_F(PageStoreTest, APlanetStreamLoadsItsCpuWindowPagesOnWorkersWithASyncFetch
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_TRUE(kept);
-    io.Stop();
     pool.Shutdown();
 }
 
@@ -6420,7 +9340,7 @@ GeneratedHeightPageProvider SmallGeneratedPlanet()
 // stores them: an owned sample, or the apron one past a side. Pages are filled once.
 float32 GeneratedSample(const GeneratedHeightPageProvider& provider, uint8 face, uint8 level, int64 x, int64 z)
 {
-    static std::map<PageAddress, std::vector<float32>> pages;
+    static FlatMap<PageAddress, std::vector<float32>> pages;
     const int64 samples = provider.Levels()[level].SamplesX;
     const auto pageOf = [samples](int64 index) {
         return static_cast<uint32>(std::clamp<int64>(index, 0, samples - 1) / kPageOwnedSamples);
@@ -6428,7 +9348,7 @@ float32 GeneratedSample(const GeneratedHeightPageProvider& provider, uint8 face,
     const uint32 pageX = pageOf(x);
     const uint32 pageZ = pageOf(z);
     const PageAddress address{face, level, pageX, pageZ};
-    std::vector<float32>& page = pages[address];
+    std::vector<float32>& page = pages.GetOrInsert(address);
     if (page.empty())
     {
         page.resize(kPageSampleCount);
@@ -6756,12 +9676,12 @@ PageSampleRect SideBand(PageFaceSide side, uint32 alongMin, uint32 alongMax, uin
 }
 
 // Sample (x, z) of `face` at `level` as ApplyToPage adds it to a zero page; `pages` keeps each page it applies.
-float32 AppliedPageSample(const HeightPageLayer& layer, std::map<PageAddress, std::vector<float32>>& pages, uint8 face,
+float32 AppliedPageSample(const HeightPageLayer& layer, FlatMap<PageAddress, std::vector<float32>>& pages, uint8 face,
                           uint8 level, int64 x, int64 z)
 {
     const PageAddress address{face, level, static_cast<uint32>(x) / kPageOwnedSamples,
                               static_cast<uint32>(z) / kPageOwnedSamples};
-    std::vector<float32>& page = pages[address];
+    std::vector<float32>& page = pages.GetOrInsert(address);
     if (page.empty())
     {
         page.assign(kPageSampleCount, 0.0f);
@@ -6782,7 +9702,7 @@ TEST(HeightPageLayerTest, AWindowAddsThePageAndPastAFaceSideTheNeighborsDeltasAt
     layer.WriteLevel0(0, rect, RectDelta(rect, 0.5f));
     const PageSampleRect coarse{0, 40, 3, 60};
     layer.AddAtLevel(0, 1, coarse, RectDelta(coarse, 1.5f));
-    std::map<PageAddress, std::vector<float32>> pages;
+    FlatMap<PageAddress, std::vector<float32>> pages;
     constexpr uint32 kMargin = kPageSurfaceWindowMarginSamples;
     constexpr uint32 kStride = kPageOwnedSamples + 2u * kMargin;
     std::vector<float32> window(static_cast<std::size_t>(kStride) * kStride);
@@ -6960,7 +9880,7 @@ TEST(HeightPageLayerTest, AWindowAddsTheDeltasPastEachSideOfAFaceAtLevelsZeroAnd
     std::vector<float32> window(static_cast<std::size_t>(kStride) * kStride);
     for (const HeightPageLayer* layer : {&written, &prolonged, &margin})
     {
-        std::map<PageAddress, std::vector<float32>> pages;
+        FlatMap<PageAddress, std::vector<float32>> pages;
         for (uint8 level : {uint8{0}, uint8{1}})
         {
             const int64 last = static_cast<int64>(levels[level].SamplesX) - 1;
@@ -7000,7 +9920,9 @@ TEST(HeightPageLayerTest, AWindowAddsTheDeltasPastEachSideOfAFaceAtLevelsZeroAnd
                         }
                 }
             if (layer != &margin)
+            {
                 EXPECT_EQ(heldPages, 0u) << "level " << int{level} << ": face 0's own pages reach the writes";
+            }
             EXPECT_EQ(appliedMismatches, 0u) << "level " << int{level};
             for (std::size_t side = 0; side < kSides.size(); ++side)
             {
@@ -7064,7 +9986,8 @@ TEST(PageResidencyDeathTest, TheCpuDirectoryIsBuiltByTheFirstCpuRequestAndAReadB
 {
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
     JobSystem::WorkStealingThreadPool pool(2);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(1, 128, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     const std::vector<PageWant> wanted = EveryPage(*provider);
@@ -7241,7 +10164,8 @@ TEST(PageResidencyTest, AnEarthFaceStoreBuildsACpuDirectoryOfThePagesTheCpuLoade
     const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 512.0f, kTiles, kTiles));
     ASSERT_EQ(provider->Levels().front().SamplesX, 20185089u);
     JobSystem::WorkStealingThreadPool pool(2);
-    PageResidencyManager residency(&pool, nullptr, PageResidencyBudget{});
+    FileSystem::FileReadQueue reads(pool);
+    PageResidencyManager residency(&reads, PageResidencyBudget{});
     residency.ConfigureField(1, 128, 2, 0.0f);
     residency.Configure(1, 1, PageSource{nullptr, provider});
     const uint32 top = static_cast<uint32>(provider->Levels().size()) - 1u;
@@ -7269,4 +10193,55 @@ TEST(PageResidencyTest, AnEarthFaceStoreBuildsACpuDirectoryOfThePagesTheCpuLoade
     EXPECT_EQ(directory.Page(PageAddress{0, 0, 0, 0}), CpuPageEntry::Missing);
     ASSERT_FALSE(directory.Empty());
     pool.Shutdown();
+}
+
+namespace
+{
+
+// Two channels a sample of one Bc5 page; the case of each block and channel cycles through the
+// blocks the exact-endpoint encode treats apart: one value, 0 and 255 alone, both extremes, a full
+// ramp, a narrow ramp, two values one step apart, and seeded noise.
+std::vector<uint8> Bc5RecordedSamples()
+{
+    const uint32 stride = PageStrideTexels(PageFieldFormat::Bc5);
+    const uint32 blocks = stride / kPageBlockTexels;
+    constexpr uint32 kCases = 8u;
+    std::vector<uint8> samples(static_cast<std::size_t>(stride) * stride * 2u);
+    uint32 state = 0x9E3779B9u;
+    for (uint32 by = 0; by < blocks; ++by)
+        for (uint32 bx = 0; bx < blocks; ++bx)
+            for (uint32 channel = 0; channel < 2u; ++channel)
+                for (uint32 i = 0; i < kPageBlockTexels * kPageBlockTexels; ++i)
+                {
+                    state = state * 1664525u + 1013904223u;
+                    const uint32 row = by * kPageBlockTexels + i / kPageBlockTexels;
+                    const uint32 column = bx * kPageBlockTexels + i % kPageBlockTexels;
+                    uint8 value = static_cast<uint8>(state >> 24);
+                    switch ((by * blocks + bx + channel * 3u) % kCases)
+                    {
+                    case 0: value = static_cast<uint8>(77u + by % 3u); break;
+                    case 1: value = 0u; break;
+                    case 2: value = 255u; break;
+                    case 3: value = (i % 3u) == 0u ? 255u : 0u; break;
+                    case 4: value = static_cast<uint8>(i * 17u); break;
+                    case 5: value = static_cast<uint8>(100u + i + bx % 5u); break;
+                    case 6: value = static_cast<uint8>(i < 8u ? 140u : 141u); break;
+                    default: break;
+                    }
+                    samples[(static_cast<std::size_t>(row) * stride + column) * 2u + channel] = value;
+                }
+    return samples;
+}
+
+} // namespace
+
+TEST_F(PageStoreTest, ABc5PageEncodesToTheRecordedBytes)
+{
+    const std::vector<uint8> samples = Bc5RecordedSamples();
+    PageStoreHeader header;
+    header.Format = PageFieldFormat::Bc5;
+    EncodedPage encoded;
+    MakePageCodec(header)->Encode(0, samples, PageFootprint{}, encoded);
+    // The exact-endpoint encode is integer code, so these bytes are the same on every host.
+    EXPECT_EQ(Hashing::Fnv1a64(encoded.Bytes.data(), encoded.Bytes.size()), 0x5b29dd37829bbd3cull);
 }

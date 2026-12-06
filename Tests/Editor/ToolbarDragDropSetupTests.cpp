@@ -15,21 +15,28 @@
 // drag ghost and insertion indicator under the ghost root once the pointer passes the drag
 // threshold, and creates nothing at all for a button it never armed on.
 
-#include <gtest/gtest.h>
-
+#include "UI/ToolbarDragDrop.h"
 #include "UI/Controls/Button.h"
 #include "UI/Internal/LayoutAccess.h"
+#include "UI/Parsers/CSSParser.h"
+#include "UI/ResolvedStyle.h"
 #include "UI/StyleProperties.h"
-#include "UI/ToolbarDragDrop.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UI/UIStyle.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
 
+#include <array>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using GameEngine::Button;
 using GameEngine::DisplayMode;
@@ -126,6 +133,11 @@ TEST(ToolbarDragDropSetupTests, ButtonInRegisteredContainerArmsTheDrag)
 
     EXPECT_GT(tree.GhostRootChildCount(), before)
         << "a button in a registered container never armed the drag — container matching is broken";
+
+    UIElement* ghost = tree.Root->FindById("toolbar-drag-ghost"_sid);
+    ASSERT_NE(ghost, nullptr);
+    EXPECT_TRUE(ghost->HasClass("drag-ghost"));
+    EXPECT_TRUE(ghost->HasClass("toolbar-drag-ghost"));
 }
 
 // The negative control for the same matching rule. Without this, an arm that matched
@@ -510,4 +522,294 @@ TEST(ToolbarDragDropSetupTests, ResetReturnsTheAuthoredOrderOfAReplacementContai
 
     EXPECT_EQ(ChildIds(replacement), (std::vector<std::string>{"B", "A"}))
         << "Reset returned to the authored order of the container the reload replaced";
+}
+
+// When flex-wrap splits a toolbar into two rows whose buttons share X ranges, a drop picks
+// the row by pointer Y first (including row-gap and container edge padding) and resolves the
+// slot and insertion indicator inside that row alone.
+namespace
+{
+struct IndicatorBox
+{
+    DisplayMode Display = DisplayMode::None;
+    float Left = -1.0f;
+    float Top = -1.0f;
+    float Height = -1.0f;
+};
+
+IndicatorBox ReadIndicatorBox(UIElement* root)
+{
+    IndicatorBox box;
+    UIElement* indicator = root->FindById("toolbar-insertion-indicator"_sid);
+    if (!indicator)
+        return box;
+    EXPECT_TRUE(indicator->HasClass("toolbar-insertion-indicator"));
+    box.Display = indicator->Style().Get(GameEngine::Style::Display).value_or(DisplayMode::None);
+    if (const auto left = indicator->Style().Get(GameEngine::Style::PositionLeft); left.has_value())
+        box.Left = left->Value;
+    if (const auto top = indicator->Style().Get(GameEngine::Style::PositionTop); top.has_value())
+        box.Top = top->Value;
+    if (const auto height = indicator->Style().Get(GameEngine::Style::Height); height.has_value())
+        box.Height = height->Value;
+    return box;
+}
+
+// Two wrapped right-aligned rows with 4 px row-gap and overlapping X columns:
+//   Row 1 (y 40..64): Btn0 [100..124], Btn1 [130..154], Btn2 [160..184], Btn3 [190..214]
+//   Row 2 (y 68..92):                  Btn4 [130..154], Btn5 [160..184], Btn6 [190..214]
+struct WrappedTwoRowTree
+{
+    static constexpr float kRow1TopPx = 40.0f;
+    static constexpr float kRow2TopPx = 68.0f;
+    static constexpr float kButtonSizePx = 24.0f;
+
+    GameEngine::UI::UiDispatcher Dispatcher;
+    GameEngine::UI::UiContextScope Scope{&Dispatcher, nullptr};
+    std::unique_ptr<UIElement> Root = std::make_unique<UIElement>();
+    UIElement* Container = nullptr;
+    std::array<Button*, 7> Buttons{};
+    ToolbarDragDrop DragDrop;
+
+    WrappedTwoRowTree()
+    {
+        auto container = std::make_unique<UIElement>();
+        container->AddClass(kRegisteredContainerClass);
+        Container = container.get();
+        UILayoutAccess::SetLastLayoutRect(*Container, 100.0f, kRow1TopPx, 114.0f, 52.0f);
+
+        struct ButtonSpec
+        {
+            const char* Id;
+            float X;
+            float Y;
+        };
+        const std::array<ButtonSpec, 7> specs = {{
+            {"Btn0", 100.0f, kRow1TopPx},
+            {"Btn1", 130.0f, kRow1TopPx},
+            {"Btn2", 160.0f, kRow1TopPx},
+            {"Btn3", 190.0f, kRow1TopPx},
+            {"Btn4", 130.0f, kRow2TopPx},
+            {"Btn5", 160.0f, kRow2TopPx},
+            {"Btn6", 190.0f, kRow2TopPx},
+        }};
+
+        for (size_t buttonIndex = 0; buttonIndex < specs.size(); ++buttonIndex)
+        {
+            auto button = std::make_unique<Button>();
+            button->SetId(specs[buttonIndex].Id);
+            Buttons[buttonIndex] = button.get();
+            UILayoutAccess::SetLastLayoutRect(*Buttons[buttonIndex], specs[buttonIndex].X,
+                                              specs[buttonIndex].Y, kButtonSizePx, kButtonSizePx);
+            Container->AddChild(std::move(button));
+        }
+
+        Root->AddChild(std::move(container));
+
+        // Empty settings key keeps SaveButtonOrder a no-op so the test never writes Preferences.json.
+        const std::vector<ToolbarDragDrop::ContainerConfig> config = {
+            {kRegisteredContainerClass, ""},
+        };
+        DragDrop.Setup(Root.get(), config, Root.get());
+    }
+
+    IndicatorBox DragAndDrop(Button* dragged, float targetX, float targetY)
+    {
+        UIEvent down{};
+        down.Id = GameEngine::kEventMouseDown;
+        down.Button = 0;
+        down.X = dragged->GetLayoutX() + dragged->GetLayoutWidth() * 0.5f;
+        down.Y = dragged->GetLayoutY() + dragged->GetLayoutHeight() * 0.5f;
+        down.Target = dragged;
+        down.CurrentTarget = dragged;
+        dragged->DispatchEvent(down);
+
+        UIEvent move{};
+        move.Id = GameEngine::kEventMouseMove;
+        move.Button = 0;
+        move.X = targetX;
+        move.Y = targetY;
+        move.Target = dragged;
+        move.CurrentTarget = dragged;
+        dragged->DispatchEvent(move);
+
+        const IndicatorBox indicator = ReadIndicatorBox(Root.get());
+        Release(dragged);
+        Dispatcher.Drain();
+        return indicator;
+    }
+};
+} // namespace
+
+TEST(ToolbarDragDropSetupTests, WrappedTwoRowDropPicksRowByYBeforeSlotByX)
+{
+    // Before row 2's first button (under row 1's empty left margin).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[0], 115.0f, 80.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 130.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow2TopPx);
+        EXPECT_FLOAT_EQ(indicator.Height, WrappedTwoRowTree::kButtonSizePx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn1", "Btn2", "Btn3", "Btn0", "Btn4", "Btn5", "Btn6"}));
+    }
+
+    // Between row 2's Btn4 and Btn5 (exact same X range as row 1's Btn1 and Btn2).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[0], 156.0f, 80.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 160.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow2TopPx);
+        EXPECT_FLOAT_EQ(indicator.Height, WrappedTwoRowTree::kButtonSizePx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn1", "Btn2", "Btn3", "Btn4", "Btn0", "Btn5", "Btn6"}));
+    }
+
+    // After row 2's last button Btn6 (exact same X range as row 1's Btn3).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[0], 212.0f, 80.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 214.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow2TopPx);
+        EXPECT_FLOAT_EQ(indicator.Height, WrappedTwoRowTree::kButtonSizePx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn1", "Btn2", "Btn3", "Btn4", "Btn5", "Btn6", "Btn0"}));
+    }
+
+    // Row 2 button dragged to the end of row 1 (after Btn3, before row 2's Btn4).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[6], 212.0f, 52.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 214.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow1TopPx);
+        EXPECT_FLOAT_EQ(indicator.Height, WrappedTwoRowTree::kButtonSizePx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn0", "Btn1", "Btn2", "Btn3", "Btn6", "Btn4", "Btn5"}));
+    }
+
+    // Row 2 button reordered before Btn4 within row 2.
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[6], 135.0f, 80.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 130.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow2TopPx);
+        EXPECT_FLOAT_EQ(indicator.Height, WrappedTwoRowTree::kButtonSizePx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn0", "Btn1", "Btn2", "Btn3", "Btn6", "Btn4", "Btn5"}));
+    }
+}
+
+TEST(ToolbarDragDropSetupTests, WrappedTwoRowDropInRowGapAndEdgePaddingPicksNearestRow)
+{
+    // Inside the 4 px row-gap [64, 68], closer to row 2 (y = 67).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[0], 156.0f, 67.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 160.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow2TopPx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn1", "Btn2", "Btn3", "Btn4", "Btn0", "Btn5", "Btn6"}));
+    }
+
+    // Inside the 4 px row-gap [64, 68], closer to row 1 (y = 65).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[0], 156.0f, 65.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 160.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow1TopPx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn1", "Btn0", "Btn2", "Btn3", "Btn4", "Btn5", "Btn6"}));
+    }
+
+    // Above row 1 inside the container hit padding (y = 38).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[0], 156.0f, 38.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 160.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow1TopPx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn1", "Btn0", "Btn2", "Btn3", "Btn4", "Btn5", "Btn6"}));
+    }
+
+    // Below row 2 inside the container hit padding (y = 94).
+    {
+        WrappedTwoRowTree tree;
+        const IndicatorBox indicator = tree.DragAndDrop(tree.Buttons[0], 156.0f, 94.0f);
+        EXPECT_EQ(indicator.Display, DisplayMode::Block);
+        EXPECT_FLOAT_EQ(indicator.Left, 160.0f);
+        EXPECT_FLOAT_EQ(indicator.Top, WrappedTwoRowTree::kRow2TopPx);
+        EXPECT_EQ(ChildIds(tree.Container),
+                  (std::vector<std::string>{"Btn1", "Btn2", "Btn3", "Btn4", "Btn0", "Btn5", "Btn6"}));
+    }
+}
+
+TEST(ToolbarDragDropSetupTests, DragGhostAndIndicatorResolveStaticStylesFromCoreStylesheet)
+{
+    const std::filesystem::path coreCssPath =
+        std::filesystem::path(GE_EDITOR_SOURCE_DIR) / "Assets/UI/theme/core.css";
+    std::ifstream in(coreCssPath, std::ios::binary);
+    ASSERT_TRUE(in) << "failed to open " << coreCssPath.string();
+    const std::string cssText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    GameEngine::Stylesheet coreSheet;
+    ASSERT_TRUE(GameEngine::UIParsing::CSSParser::ParseStylesFromString(cssText, coreSheet));
+    coreSheet.Origin = GameEngine::StyleOrigin::Author;
+
+    ToolbarTree tree;
+    tree.RegisteredButton->AddClass("icon-button");
+    ToolbarDragDrop dragDrop;
+    dragDrop.Setup(tree.Root.get(), Containers(), tree.Root.get());
+
+    PressAndDrag(tree.RegisteredButton);
+
+    UIElement* ghost = tree.Root->FindById("toolbar-drag-ghost"_sid);
+    ASSERT_NE(ghost, nullptr);
+    EXPECT_TRUE(ghost->HasClass("icon-button"));
+    EXPECT_TRUE(ghost->HasClass("drag-ghost"));
+    EXPECT_TRUE(ghost->HasClass("toolbar-drag-ghost"));
+    EXPECT_FALSE(ghost->Style().Get(GameEngine::Style::Position).has_value());
+    EXPECT_FALSE(ghost->Style().Get(GameEngine::Style::ZIndex).has_value());
+    EXPECT_FALSE(ghost->Style().Get(GameEngine::Style::PointerEvents).has_value());
+
+    UIElement* indicator = tree.Root->FindById("toolbar-insertion-indicator"_sid);
+    ASSERT_NE(indicator, nullptr);
+    EXPECT_TRUE(indicator->HasClass("toolbar-insertion-indicator"));
+    EXPECT_FALSE(indicator->Style().Get(GameEngine::Style::Position).has_value());
+    EXPECT_FALSE(indicator->Style().Get(GameEngine::Style::Width).has_value());
+    EXPECT_FALSE(indicator->Style().Get(GameEngine::Style::ZIndex).has_value());
+    EXPECT_FALSE(indicator->Style().Get(GameEngine::Style::PointerEvents).has_value());
+    EXPECT_FALSE(indicator->Style().Get(GameEngine::Style::BackgroundColor).has_value());
+
+    const GameEngine::UIParsing::ElementState state{};
+    const GameEngine::ResolvedStyle ghostStyle =
+        GameEngine::UIParsing::CSSParser::ComputeStyleFor(*ghost, coreSheet, state);
+    EXPECT_EQ(ghostStyle.Layout.PositionType, GameEngine::PositionType::Absolute);
+    EXPECT_EQ(ghostStyle.Layout.ZIndex, 10000);
+    EXPECT_FALSE(ghostStyle.Visual.PointerEvents);
+    EXPECT_FLOAT_EQ(ghostStyle.Visual.Opacity, 0.9f);
+
+    const GameEngine::ResolvedStyle indicatorStyle =
+        GameEngine::UIParsing::CSSParser::ComputeStyleFor(*indicator, coreSheet, state);
+    EXPECT_EQ(indicatorStyle.Layout.PositionType, GameEngine::PositionType::Absolute);
+    EXPECT_FLOAT_EQ(indicatorStyle.Layout.Width.Value, 3.0f);
+    EXPECT_EQ(indicatorStyle.Layout.ZIndex, 9999);
+    EXPECT_FALSE(indicatorStyle.Visual.PointerEvents);
+    EXPECT_FLOAT_EQ(indicatorStyle.Visual.Opacity, 0.8f);
+
+    // DragDropOverlay shares .drag-ghost without .toolbar-drag-ghost and must keep its own positioning.
+    UIElement overlayGhost;
+    overlayGhost.AddClass("drag-ghost");
+    const GameEngine::ResolvedStyle overlayStyle =
+        GameEngine::UIParsing::CSSParser::ComputeStyleFor(overlayGhost, coreSheet, state);
+    EXPECT_NE(overlayStyle.Layout.PositionType, GameEngine::PositionType::Absolute);
+    EXPECT_EQ(overlayStyle.Layout.ZIndex, 0);
+    EXPECT_FALSE(overlayStyle.Visual.PointerEvents);
+    EXPECT_FLOAT_EQ(overlayStyle.Visual.Opacity, 0.9f);
 }

@@ -1,10 +1,13 @@
 #include "UI/Layout/EditorDockConfigParser.h"
 
+#include "Editor/Registries/EditorPanelRegistry.h"
+#include "Logger/Logger.h"
+#include "Types/FlatSet.h"
 #include "UI/UIElement.h"
 #include "UI/Layout/DockConfigElements.h"
 
 #include <algorithm>
-#include <unordered_set>
+#include <string>
 
 namespace GameEngine
 {
@@ -51,31 +54,47 @@ static const UIElement* FindChildByClassAndId(const UIElement& parent, const cha
     return nullptr;
 }
 
-static bool ParseLeaf(const UIElement& el, const std::unordered_set<std::string>& declaredPanels, std::unique_ptr<DockNode>& out)
+// A tab names a panel that the inventory declares or a panel that is in EditorPanelRegistry when the parse runs.
+// A panel that registers after the parse fails the parse.
+static bool IsKnownPanel(const FlatSet<std::string>& declaredPanels, const std::string& panelId)
 {
-    const auto* leafEl = dynamic_cast<const DockLeafNodeElement*>(&el);
-    if (!leafEl)
+    if (declaredPanels.Contains(panelId))
+        return true;
+    Editor::EditorPanelDescriptor registered;
+    return Editor::EditorPanelRegistry::Get().TryGetPanel(panelId, registered);
+}
+
+static bool ParseLeaf(const UIElement& element, const FlatSet<std::string>& declaredPanels, std::unique_ptr<DockNode>& out)
+{
+    const auto* leafElement = dynamic_cast<const DockLeafNodeElement*>(&element);
+    if (!leafElement)
         return false;
     auto leaf = DockNode::MakeLeaf();
 
     // Collect tabs in authored order.
-    for (const auto& c : el.GetChildren())
+    for (const auto& child : element.GetChildren())
     {
-        if (!c)
+        if (!child)
             continue;
-        const auto* tabEl = dynamic_cast<const DockTabNodeElement*>(c.get());
-        if (!tabEl)
+        const auto* tabElement = dynamic_cast<const DockTabNodeElement*>(child.get());
+        if (!tabElement)
             continue;
-        const std::string& panelId = tabEl->GetPanelId();
+        const std::string& panelId = tabElement->GetPanelId();
         if (panelId.empty())
             return false;
-        if (!declaredPanels.empty() && declaredPanels.find(panelId) == declaredPanels.end())
+        if (!declaredPanels.Empty() && !IsKnownPanel(declaredPanels, panelId))
+        {
+            Logger::Log::Warning("Editor: the dock layout names the panel '{}', which its <DockPanels> list does not "
+                                 "declare and no feature registered before the parse. Declare the panel in <DockPanels>, "
+                                 "or register it in EditorPanelRegistry before the editor parses the layout.",
+                                 panelId);
             return false;
+        }
         leaf->AddTab(panelId);
     }
 
     // Optional active="PanelId"
-    const std::string& active = leafEl->GetActiveTab();
+    const std::string& active = leafElement->GetActiveTab();
     if (!active.empty())
     {
         (void)leaf->ActivateTab(active);
@@ -85,33 +104,33 @@ static bool ParseLeaf(const UIElement& el, const std::unordered_set<std::string>
     return true;
 }
 
-static bool ParseNodeRecursive(const UIElement& el,
-                               const std::unordered_set<std::string>& declaredPanels,
+static bool ParseNodeRecursive(const UIElement& element,
+                               const FlatSet<std::string>& declaredPanels,
                                std::unique_ptr<DockNode>& out)
 {
-    if (HasClass(el, "dock-leaf"))
+    if (HasClass(element, "dock-leaf"))
     {
-        return ParseLeaf(el, declaredPanels, out);
+        return ParseLeaf(element, declaredPanels, out);
     }
 
-    if (HasClass(el, "dock-split"))
+    if (HasClass(element, "dock-split"))
     {
-        const auto* splitEl = dynamic_cast<const DockSplitElement*>(&el);
-        if (!splitEl)
+        const auto* splitElement = dynamic_cast<const DockSplitElement*>(&element);
+        if (!splitElement)
             return false;
-        const DockPosition dir = splitEl->GetDirection();
-        const float ratio = splitEl->GetRatio();
+        const DockPosition direction = splitElement->GetDirection();
+        const float ratio = splitElement->GetRatio();
 
         // Expect exactly two logical children for a split; ignore any non-node metadata.
         std::vector<const UIElement*> nodeChildren;
         nodeChildren.reserve(2);
-        for (const auto& c : el.GetChildren())
+        for (const auto& child : element.GetChildren())
         {
-            if (!c)
+            if (!child)
                 continue;
-            if (HasClass(*c, "dock-leaf") || HasClass(*c, "dock-split"))
+            if (HasClass(*child, "dock-leaf") || HasClass(*child, "dock-split"))
             {
-                nodeChildren.push_back(c.get());
+                nodeChildren.push_back(child.get());
             }
         }
         if (nodeChildren.size() != 2)
@@ -125,7 +144,7 @@ static bool ParseNodeRecursive(const UIElement& el,
             return false;
 
         auto split = std::make_unique<DockNode>();
-        split->SetSplit(dir, ratio, std::move(first), std::move(second));
+        split->SetSplit(direction, ratio, std::move(first), std::move(second));
         out = std::move(split);
         return true;
     }
@@ -142,88 +161,88 @@ bool TryParseEditorDockConfigFromDockspace(UIElement* dockspace, EditorDockConfi
         return false;
 
     // Find dock-config root under dockspace.
-    const UIElement* cfg = FindChildByClassAndId(*dockspace, "dock-config", "dock-config");
-    if (!cfg)
-        cfg = FindChildByClass(*dockspace, "dock-config");
-    if (!cfg)
+    const UIElement* config = FindChildByClassAndId(*dockspace, "dock-config", "dock-config");
+    if (!config)
+        config = FindChildByClass(*dockspace, "dock-config");
+    if (!config)
         return false;
 
     // Parse panel inventory.
     // Supports either:
     // - direct children of DockConfig, or
     // - a DockPanels container (recommended) containing DockablePanel children.
-    std::unordered_set<std::string> panelIds;
+    FlatSet<std::string> panelIds;
     std::vector<const UIElement*> panelNodes;
     panelNodes.reserve(16);
 
-    for (const auto& c : cfg->GetChildren())
+    for (const auto& child : config->GetChildren())
     {
-        if (!c)
+        if (!child)
             continue;
-        if (HasClass(*c, "dock-panel"))
+        if (HasClass(*child, "dock-panel"))
         {
-            panelNodes.push_back(c.get());
+            panelNodes.push_back(child.get());
             continue;
         }
-        if (HasClass(*c, "dock-panels"))
+        if (HasClass(*child, "dock-panels"))
         {
-            for (const auto& pc : c->GetChildren())
+            for (const auto& grandchild : child->GetChildren())
             {
-                if (!pc)
+                if (!grandchild)
                     continue;
-                if (HasClass(*pc, "dock-panel"))
+                if (HasClass(*grandchild, "dock-panel"))
                 {
-                    panelNodes.push_back(pc.get());
+                    panelNodes.push_back(grandchild.get());
                 }
             }
         }
     }
 
-    for (const UIElement* n : panelNodes)
+    for (const UIElement* panelNode : panelNodes)
     {
-        if (!n)
+        if (!panelNode)
             continue;
 
-        EditorDockPanelDef def{};
-        def.id = n->GetId();
-        const auto* panelEl = dynamic_cast<const DockablePanelElement*>(n);
-        if (!panelEl)
+        EditorDockPanelDef definition{};
+        definition.id = panelNode->GetId();
+        const auto* panelElement = dynamic_cast<const DockablePanelElement*>(panelNode);
+        if (!panelElement)
             return false;
-        def.type = panelEl->GetPanelType();
-        def.title = panelEl->GetPanelTitle();
-        def.layout = panelEl->GetLayoutPath();
-        def.style = panelEl->GetStylePath();
-        def.icon = panelEl->GetTabIcon();
-        def.showInMenu = panelEl->GetShowInMenu();
+        definition.type = panelElement->GetPanelType();
+        definition.title = panelElement->GetPanelTitle();
+        definition.layout = panelElement->GetLayoutPath();
+        definition.style = panelElement->GetStylePath();
+        definition.icon = panelElement->GetTabIcon();
+        definition.showInMenu = panelElement->GetShowInMenu();
 
-        if (def.id.empty() || def.type.empty())
+        if (definition.id.empty() || definition.type.empty())
             return false;
-        if (!panelIds.insert(def.id).second)
+        if (!panelIds.Insert(definition.id))
             return false;
 
-        out.panels.push_back(std::move(def));
+        out.panels.push_back(std::move(definition));
     }
     if (out.panels.empty())
         return false;
 
     // Find the default layout node.
-    const UIElement* layout = FindChildByClassAndId(*cfg, "dock-layout", "default");
+    const UIElement* layout = FindChildByClassAndId(*config, "dock-layout", "default");
     if (!layout)
-        layout = FindChildByClass(*cfg, "dock-layout");
+        layout = FindChildByClass(*config, "dock-layout");
     if (!layout)
         return false;
 
     // A dock-layout should contain exactly one root node (leaf or split).
     const UIElement* layoutRoot = nullptr;
-    for (const auto& c : layout->GetChildren())
+    for (const auto& child : layout->GetChildren())
     {
-        if (!c)
+        if (!child)
             continue;
-        if (HasClass(*c, "dock-leaf") || HasClass(*c, "dock-split"))
+        if (HasClass(*child, "dock-leaf") || HasClass(*child, "dock-split"))
         {
             if (layoutRoot)
                 return false;
-            layoutRoot = c.get();
+            layoutRoot = child.get();
         }
     }
     if (!layoutRoot)

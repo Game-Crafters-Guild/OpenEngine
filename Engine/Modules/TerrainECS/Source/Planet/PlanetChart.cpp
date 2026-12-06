@@ -1,6 +1,7 @@
 #include "TerrainECS/Planet/PlanetChart.h"
 
 #include "Mathematics/CubeFaces.h"
+#include "Mathematics/Vector3F64.h"
 #include "PageStreaming/PageAddress.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 
@@ -35,7 +36,7 @@ constexpr float64 kWindowEdgeOffsetSamples = 1.0;
 
 // The direction of level-0 sample coordinate (sampleX, sampleZ) of `face`, the coordinates possibly
 // between samples.
-Mathematics::Vector3 SampleDirection(uint8 face, float64 sampleX, float64 sampleZ, uint32 faceSamples)
+Mathematics::Vector3F64 SampleDirection(uint8 face, float64 sampleX, float64 sampleZ, uint32 faceSamples)
 {
     const float64 last = static_cast<float64>(faceSamples - 1u);
     const float64 equalAngleX = 2.0 * sampleX / last - 1.0;
@@ -45,12 +46,12 @@ Mathematics::Vector3 SampleDirection(uint8 face, float64 sampleX, float64 sample
 }
 
 // The face's X axis: the world axis its sample X runs along.
-Mathematics::Vector3 FaceAxisX(uint8 face)
+Mathematics::Vector3F64 FaceAxisX(uint8 face)
 {
     const Mathematics::CubeFaceAxes& axes = Mathematics::kCubeFaceAxes[face];
     Mathematics::Vector3 axis;
     axis[axes.XAxis] = static_cast<float32>(axes.XSign);
-    return axis;
+    return Mathematics::Vector3F64(axis);
 }
 
 // The samples page `page` owns along an axis of a face of `faceSamples` samples a side: from its first
@@ -102,10 +103,10 @@ PlanetPageBodyRect ProjectedSampleRect(const PlanetChartLayout& layout, float64 
         for (const auto& [sampleX, sampleZ] : {std::pair{sideX, range.LowZ}, std::pair{sideX, range.HighZ},
                                                std::pair{range.LowX, sideZ}, std::pair{range.HighX, sideZ}})
         {
-            const Mathematics::Vector3 direction = SampleDirection(chart.Face, sampleX, sampleZ, layout.FaceSamples);
-            const float64 toPlane = referenceRadius / Mathematics::Vector3::Dot(direction, chart.Up);
-            const float64 x = toPlane * Mathematics::Vector3::Dot(direction, chart.TangentX);
-            const float64 z = toPlane * Mathematics::Vector3::Dot(direction, chart.TangentZ);
+            const Mathematics::Vector3F64 direction = SampleDirection(chart.Face, sampleX, sampleZ, layout.FaceSamples);
+            const float64 toPlane = referenceRadius / Mathematics::Vector3F64::Dot(direction, chart.Up);
+            const float64 x = toPlane * Mathematics::Vector3F64::Dot(direction, chart.TangentX);
+            const float64 z = toPlane * Mathematics::Vector3F64::Dot(direction, chart.TangentZ);
             minX = std::min(minX, x);
             maxX = std::max(maxX, x);
             minZ = std::min(minZ, z);
@@ -128,7 +129,7 @@ PageStreaming::PageAddress PageOfFacePoint(const PlanetChartLayout& layout, cons
 }
 
 // The level-0 page under planet-local direction `direction` (any length).
-PageStreaming::PageAddress PageUnder(const PlanetChartLayout& layout, const Mathematics::Vector3& direction)
+PageStreaming::PageAddress PageUnder(const PlanetChartLayout& layout, const Mathematics::Vector3F64& direction)
 {
     return PageOfFacePoint(layout, PageStreaming::EqualAngleFacePointOf(direction, layout.FaceSamples));
 }
@@ -180,10 +181,9 @@ void AppendOnce(const PageStreaming::PageAddress& page, std::vector<PageStreamin
 }
 
 // The planet-local point of plane point (x, z) of `chart` on a planet of radius `referenceRadius`.
-Mathematics::Vector3 PlanePoint(const PlanetChart& chart, float64 referenceRadius, float64 x, float64 z)
+Mathematics::Vector3F64 PlanePoint(const PlanetChart& chart, float64 referenceRadius, float64 x, float64 z)
 {
-    return chart.Up * static_cast<float32>(referenceRadius) + chart.TangentX * static_cast<float32>(x) +
-           chart.TangentZ * static_cast<float32>(z);
+    return chart.Up * referenceRadius + chart.TangentX * x + chart.TangentZ * z;
 }
 
 } // namespace
@@ -218,9 +218,9 @@ PlanetChart MakePlanetChartOfPage(const PlanetChartLayout& layout, float64 refer
     const SampleRange range = ChartSampleRange(layout, chart);
     chart.Up = SampleDirection(face, 0.5 * (range.LowX + range.HighX), 0.5 * (range.LowZ + range.HighZ),
                                layout.FaceSamples);
-    const Mathematics::Vector3 axisX = FaceAxisX(face);
-    chart.TangentX = (axisX - chart.Up * Mathematics::Vector3::Dot(axisX, chart.Up)).Normalize();
-    chart.TangentZ = Mathematics::Vector3::Cross(chart.TangentX, chart.Up);
+    const Mathematics::Vector3F64 axisX = FaceAxisX(face);
+    chart.TangentX = (axisX - chart.Up * Mathematics::Vector3F64::Dot(axisX, chart.Up)).Normalize();
+    chart.TangentZ = Mathematics::Vector3F64::Cross(chart.TangentX, chart.Up);
 
     const PlanetPageBodyRect rect = ProjectedSampleRect(layout, referenceRadius, chart, range);
     chart.PlaneMinX = rect.MinX;
@@ -244,7 +244,8 @@ void AppendPlanetWindowPages(const PlanetChartLayout& layout, const Mathematics:
 {
     if (!(Mathematics::Vector3::Dot(point, point) > 0.0f))
         return;
-    const PageStreaming::PageFacePoint facePoint = PageStreaming::EqualAngleFacePointOf(point, layout.FaceSamples);
+    const PageStreaming::PageFacePoint facePoint =
+        PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(point), layout.FaceSamples);
     const PageStreaming::PageAddress own = PageOfFacePoint(layout, facePoint);
     float64 low = 0.0;
     float64 high = 0.0;
@@ -262,10 +263,9 @@ void AppendPlanetWindowPages(const PlanetChartLayout& layout, const Mathematics:
     for (uint32 indexZ = 0; indexZ < axisZ.Count; ++indexZ)
         for (uint32 indexX = 0; indexX < axisX.Count; ++indexX)
         {
-            const Mathematics::Vector3 direction =
+            const Mathematics::Vector3F64 direction =
                 SampleDirection(own.Face, axisX.Samples[indexX], axisZ.Samples[indexZ], layout.FaceSamples);
-            const PageStreaming::PageFacePoint reached =
-                PageStreaming::EqualAngleFacePointOf(direction, layout.FaceSamples);
+            const PageStreaming::PageFacePoint reached = PageStreaming::EqualAngleFacePointOf(direction, layout.FaceSamples);
             boxes[reached.Face].Add(reached.X, reached.Z);
         }
     AppendOnce(own, out);

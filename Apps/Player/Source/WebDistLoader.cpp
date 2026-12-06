@@ -1,7 +1,6 @@
 #include "WebDistLoader.h"
 
-#include "WebPackReader.h"
-
+#include "FileSystem/Content/ContentArchive.h"
 #include "Logger/Logger.h"
 #include "Types/Fnv1a.h"
 
@@ -12,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace GameEngine::WebPlayer
@@ -88,21 +88,21 @@ bool LoadPack(const nlohmann::json& pack, const std::filesystem::path& root, std
         return false;
     }
 
-    const PackUnpackResult unpacked = UnpackWebPack({data.get(), size}, root);
-    if (!unpacked.Success)
+    const std::optional<std::size_t> fileCount = FileSystem::ContentArchive::UnpackImage(
+        {data.get(), size}, [&data] { data.reset(); }, std::filesystem::temp_directory_path() / file, root, outError);
+    if (!fileCount)
     {
-        outError = file + ": " + unpacked.Error;
+        outError = file + ": " + outError;
         return false;
     }
-    if (unpacked.FileCount != declaredEntries)
+    if (*fileCount != declaredEntries)
     {
-        outError = file + ": unpacked " + std::to_string(unpacked.FileCount) + " files but the " +
+        outError = file + ": unpacked " + std::to_string(*fileCount) + " files but the " +
                    "manifest declares " + std::to_string(declaredEntries);
         return false;
     }
 
-    Logger::Log::Info("WebDist: {} pack '{}' -> {} files ({} bytes)", role, file,
-                      unpacked.FileCount, size);
+    Logger::Log::Info("WebDist: {} pack '{}' -> {} files ({} bytes)", role, file, *fileCount, size);
     return true;
 }
 

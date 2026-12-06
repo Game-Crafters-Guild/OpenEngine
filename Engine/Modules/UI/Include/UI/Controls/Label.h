@@ -7,7 +7,7 @@ namespace GameEngine {
 
 class Label : public UIElement, public ITextMeasurable {
 public:
-    Label() { m_TextMeasurable = this; }
+    Label() { SetTextMeasurable(this); }
 
     // Text API specific to Label
     const std::string& GetText() const { return m_Text; }

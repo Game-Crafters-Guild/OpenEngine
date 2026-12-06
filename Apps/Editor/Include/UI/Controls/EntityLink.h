@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace GameEngine
 {
@@ -51,5 +52,11 @@ std::unique_ptr<UIElement> MakeEntityLink(ECS::EntityHandle entity, const ECS::W
 // that does nothing) where no editor set them.
 const EntityLinkActions& EditorEntityLinkActions();
 void SetEditorEntityLinkActions(EntityLinkActions actions);
+
+// The entities the editor selected, in the Scene View's selection order (the last one selected last), for a surface
+// that follows the editor's selection (a panel). Set by the editor at startup beside the entity-link actions; empty
+// where no editor set it.
+std::vector<ECS::EntityHandle> EditorSelectedEntities();
+void SetEditorSelectedEntities(std::function<std::vector<ECS::EntityHandle>()> selection);
 
 } // namespace GameEngine::EditorUI

@@ -90,8 +90,7 @@ class NavigationObstacleSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::NavigationObstacle c{};
-        if (auto* existing = world.GetComponent<Components::NavigationObstacle>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::NavigationObstacle>(entity));
 
         if (property == "radius")
         {
@@ -165,8 +164,7 @@ class NavigationDebugSettingsSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::NavigationDebugSettings c{};
-        if (auto* existing = world.GetComponent<Components::NavigationDebugSettings>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::NavigationDebugSettings>(entity));
 
         if (property == "showgrid")
         {

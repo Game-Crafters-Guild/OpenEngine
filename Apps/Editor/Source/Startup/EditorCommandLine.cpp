@@ -110,7 +110,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         }
 
         // --project=<path>
-        if (arg.rfind("--project=", 0) == 0)
+        if (arg.starts_with("--project="))
         {
             std::string_view value = arg.substr(std::string_view("--project=").size());
             if (!value.empty())
@@ -131,7 +131,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         }
 
         // -logfile=<path>
-        if (arg.rfind("-logfile=", 0) == 0)
+        if (arg.starts_with("-logfile="))
         {
             std::string_view value = arg.substr(std::string_view("-logfile=").size());
             if (!value.empty())
@@ -152,7 +152,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         }
 
         // --ui-replay=<path>
-        if (arg.rfind("--ui-replay=", 0) == 0)
+        if (arg.starts_with("--ui-replay="))
         {
             std::string_view value = arg.substr(std::string_view("--ui-replay=").size());
             if (!value.empty())
@@ -173,7 +173,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         }
 
         // --ui-replay-log=<path>
-        if (arg.rfind("--ui-replay-log=", 0) == 0)
+        if (arg.starts_with("--ui-replay-log="))
         {
             std::string_view value = arg.substr(std::string_view("--ui-replay-log=").size());
             if (!value.empty())
@@ -194,7 +194,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         }
 
         // --bench-rg-csv=<path>
-        if (arg.rfind("--bench-rg-csv=", 0) == 0)
+        if (arg.starts_with("--bench-rg-csv="))
         {
             std::string_view value = arg.substr(std::string_view("--bench-rg-csv=").size());
             if (!value.empty())
@@ -221,7 +221,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         }
 
         // --exit-after-frames=<N>
-        if (arg.rfind("--exit-after-frames=", 0) == 0)
+        if (arg.starts_with("--exit-after-frames="))
         {
             std::string_view value = arg.substr(std::string_view("--exit-after-frames=").size());
             if (!value.empty())
@@ -257,7 +257,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             continue;
         }
 
-        if (arg.rfind("--session-label=", 0) == 0)
+        if (arg.starts_with("--session-label="))
         {
             // Verbatim, including any leading '-': the value is a human label, not a flag.
             std::string_view value = arg.substr(std::string_view("--session-label=").size());
@@ -295,7 +295,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             continue;
         }
 
-        if (arg.rfind("--debug-port=", 0) == 0)
+        if (arg.starts_with("--debug-port="))
         {
             const std::string value(arg.substr(std::string_view("--debug-port=").size()));
             if (const std::optional<std::uint16_t> parsed = ParsePort(value.c_str()))
@@ -334,6 +334,18 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
                 continue;
             }
             out.refusedArgs.push_back(WindowRefusal(value));
+            continue;
+        }
+
+        if (arg == "--start-unfocused")
+        {
+            out.startUnfocused = true;
+            continue;
+        }
+
+        if (arg == "--refuse-pointer-lock")
+        {
+            out.refusePointerLock = true;
             continue;
         }
 

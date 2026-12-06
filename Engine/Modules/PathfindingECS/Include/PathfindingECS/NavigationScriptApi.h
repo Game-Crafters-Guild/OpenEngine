@@ -5,7 +5,7 @@
 // script calls the same functions. Points and boxes are in world meters; +Y is up.
 
 #include "ECS/ECS.h"
-#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 
 #include <cstdint>
 
@@ -46,8 +46,8 @@ enum class StatusReason : std::uint8_t
     /// The agent's Surface names an entity with no NavigationSurface, or Surface is empty and the
     /// scene has no surface or several. The order waits, and goes on once the agent has a surface.
     NoSurface = 1,
-    /// The surface has no baked tiles yet. The order waits, and PendingTiles counts the tiles still
-    /// to bake.
+    /// The surface has no baked tiles yet. The order waits, and PendingTiles counts the tiles still to bake:
+    /// 0 while the bake does not know its tile count yet (it waits for data, or measures fitted bounds).
     SurfaceNotBaked = 2,
     /// The destination has no walkable ground within 5 m above or below it and twice the agent's
     /// Radius across.
@@ -72,18 +72,20 @@ struct AgentStatus
     StatusReason Reason = StatusReason::None;
     /// The path ends at the reachable point nearest the destination, not at the destination.
     bool PartialPath = false;
-    /// The surface tiles left to bake while the order waits with SurfaceNotBaked; 0 otherwise.
+    /// The surface tiles left to bake while the order waits with SurfaceNotBaked; 0 otherwise, and 0 while
+    /// the bake does not know its tile count yet (it waits for data, or measures fitted bounds).
     std::uint32_t PendingTiles = 0;
 };
 
-/// Orders the entity's NavigationAgent to walk to `worldPoint`, in place of any order it has. The
-/// agent walks on the surface its Surface names, or on the only surface in the scene when Surface is
-/// empty. The order is always stored: GetStatus says, on this frame and later ones, whether it waits,
-/// walks, arrived or failed, and why. The destination moves onto the walkable ground under or beside
-/// it; when there is none within 5 m above or below and twice the agent's Radius across, the order
-/// fails with DestinationOffSurface. Returns false only when the entity has no NavigationAgent.
+/// Orders the entity's NavigationAgent to walk to `worldPoint` (an exact world position), in place of
+/// any order it has. The agent walks on the surface its Surface names, or on the only surface in the
+/// scene when Surface is empty. The order is always stored: GetStatus says, on this frame and later
+/// ones, whether it waits, walks, arrived or failed, and why. The destination moves onto the walkable
+/// ground under or beside it; when there is none within 5 m above or below and twice the agent's
+/// Radius across, the order fails with DestinationOffSurface. Returns false only when the entity has
+/// no NavigationAgent.
 // @ge-script @ge-context
-bool SetDestination(ECS::World& world, ECS::EntityHandle agent, Mathematics::Vector3 worldPoint);
+bool SetDestination(ECS::World& world, ECS::EntityHandle agent, Mathematics::WorldPosition worldPoint);
 
 /// Stops the entity's NavigationAgent where it stands and drops its order: the agent is Idle.
 // @ge-script @ge-context
@@ -102,14 +104,11 @@ AgentStatus GetStatus(ECS::World& world, ECS::EntityHandle agent);
 // @ge-script @ge-context
 bool RequestBake(ECS::World& world, ECS::EntityHandle surface);
 
-/// Rebakes the tiles of the entity's mesh NavigationSurface under the box from `min` to `max` (X
-/// and Z; a tile spans every height, so Y is not read), for a change the surface does not watch:
-/// geometry a game placed or moved that is not a carving obstacle. The surface watches the terrain
-/// and its carving obstacles itself. The tiles join the surface's dirty queue, also while it bakes
-/// or loads; a few a frame, each whose content changed is rebuilt and replaces the old one, which
-/// serves until then, and agents whose path crosses a replaced tile replan. Returns false when the
-/// entity has no NavigationSurface in Mesh mode: a grid surface rebakes through RequestBake only.
+/// Rebakes the tiles under the box from `min` to `max` (exact world positions, any corner order; X and Z only)
+/// for geometry that a game placed or moved. Terrain and carving obstacles need no call. A few tiles rebake
+/// each frame; the old tiles serve until then. Returns false unless the entity has a Mesh-mode NavigationSurface.
 // @ge-script @ge-context
-bool MarkDirty(ECS::World& world, ECS::EntityHandle surface, Mathematics::Vector3 min, Mathematics::Vector3 max);
+bool MarkDirty(ECS::World& world, ECS::EntityHandle surface, Mathematics::WorldPosition min,
+               Mathematics::WorldPosition max);
 
 } // namespace GameEngine::Navigation

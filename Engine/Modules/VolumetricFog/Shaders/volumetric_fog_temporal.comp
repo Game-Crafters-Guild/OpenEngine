@@ -37,9 +37,9 @@ void main()
 
     vec2 uv = coord.xy;
     float distanceToCamera = FogSliceDistance(coord.z);
-    vec3 worldPos = FogWorldFromUvDistance(uv, distanceToCamera);
+    vec3 positionRel = FogRelativePositionFromUvDistance(uv, distanceToCamera);
 
-    vec4 prevClip = fog.uPrevViewProj * vec4(worldPos, 1.0);
+    vec4 prevClip = fog.uPrevViewProj * vec4(positionRel, 1.0);
     if (prevClip.w <= 1.0e-6)
     {
         imageStore(uOutHistory, gid, current);
@@ -49,8 +49,8 @@ void main()
     vec3 prevNdc = prevClip.xyz / prevClip.w;
     vec2 prevUv = FogNdcToUv(prevNdc.xy);
     float prevDistance = fog.uDensityParams.z > 0.5
-        ? FogViewDistanceFromWorld(prevUv, worldPos)
-        : length(worldPos - fog.uPrevCameraPos.xyz);
+        ? FogViewDistanceFromRelativePosition(prevUv, positionRel)
+        : length(positionRel - fog.uPrevCameraPos.xyz);
     float prevSlice = FogDistanceToSlice01(prevDistance);
 
     bool inside = prevUv.x >= 0.0 && prevUv.x <= 1.0 &&

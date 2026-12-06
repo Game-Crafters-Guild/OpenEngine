@@ -1,9 +1,8 @@
 #include "Engine/Build/RuntimeDependencyStaging.h"
 
 #include "Scripting/PathResolver.h"
+#include "Types/StringUtils.h"
 
-#include <algorithm>
-#include <cctype>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -27,6 +26,8 @@ constexpr RuntimeDependency kEngineRuntimeLibraries[] = {
 };
 
 // What the engine libraries import, and the platform loader set.
+// A debug name comes first: debug staging also searches the release bin as a
+// fallback directory, so candidate order picks the flavor.
 constexpr RuntimeDependency kEngineLibraryDependencies[] = {
     // The loader is a driver/runtime-installed system component (System32);
     // modern LunarG SDKs ship no redistributable vulkan-1.dll, so no build
@@ -83,12 +84,6 @@ constexpr RuntimeDependency kEngineLibraryDependencies[] = {
     // present; static-shaderc builds ship none. Same file name in both vcpkg
     // flavors: source-dir order picks the flavor.
     {"shaderc", "shaderc_shared", false},
-    // Present only in presets that build the engine with the mimalloc override —
-    // then the redirect MUST sit beside the executable, so ship when present.
-    // Debug name first: cross-flavor debug staging searches the release bin as
-    // a fallback dir, so candidate order is what picks the flavor.
-    {"mimalloc", "mimalloc-debug;mimalloc", false},
-    {"mimalloc redirect", "mimalloc-redirect", false},
 #if defined(__linux__) && defined(NETHOST_AVAILABLE)
     // Windows delay-loads nethost. On Linux, libEngine.so and the Player load it at start, so every game ships it.
     {".NET nethost", "nethost", true},
@@ -147,9 +142,8 @@ bool ReadDepsJsonRuntimeAssemblies(const fs::path& depsJson, std::vector<std::st
 // so the tables stay platform-neutral (Engine.dll vs libEngine.so).
 std::string NormalizedDependencyStem(std::string stem)
 {
-    std::transform(stem.begin(), stem.end(), stem.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (stem.rfind("lib", 0) == 0 && stem.size() > 3)
+    stem = ToLowerAscii(stem);
+    if (stem.starts_with("lib") && stem.size() > 3)
         stem.erase(0, 3);
     return stem;
 }
@@ -239,7 +233,7 @@ bool StageCuratedDependencySet(const std::vector<fs::path>& sourceDirs, const fs
             candidate = NormalizedDependencyStem(std::move(candidate));
             for (const SharedLibrary& lib : libraries)
             {
-                const bool matches = prefix ? lib.Stem.rfind(candidate, 0) == 0 : lib.Stem == candidate;
+                const bool matches = prefix ? lib.Stem.starts_with(candidate) : lib.Stem == candidate;
                 if (!matches)
                     continue;
                 std::error_code copyEc;

@@ -8,13 +8,12 @@
 
 #include "ECS/World.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Ray.h"
 #include "Physics/PhysicsWorld.h"
+#include "Types/FlatSet.h"
 
-#include <algorithm>
-#include <cmath>
 #include <limits>
 #include <mutex>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine::PhysicsECS::Script
@@ -47,32 +46,31 @@ bool IgnoresScriptVelocity(const ECS::World& world, ECS::EntityHandle entity)
     if (!world.HasComponent<Components::KinematicBody>(entity))
         return false;
     static std::mutex s_WarnedMutex;
-    static std::unordered_set<std::uint32_t> s_Warned;
+    static FlatSet<ECS::EntityHandle> s_Warned;
     static std::uint64_t s_WarnedGeneration = 0;
     std::lock_guard<std::mutex> lock(s_WarnedMutex);
     const std::uint64_t generation = PhysicsWorldService::GetWorldGeneration();
     if (generation != s_WarnedGeneration)
     {
-        s_Warned.clear();
+        s_Warned.Clear();
         s_WarnedGeneration = generation;
     }
-    if (s_Warned.insert(entity.id).second)
+    if (s_Warned.Insert(entity))
         Logger::Log::Warning("[PhysicsECS] Entity {} has a kinematic body, which follows its Transform, so the "
                              "script velocity is ignored. Move the Transform instead.",
-                             entity.id);
+                             entity.ToString());
     return true;
 }
 
-// The query of a ray from origin along direction, or false for a zero direction or a maxDistance that is not
-// above 0.
+// The query of a ray from origin along direction, or false for the inputs TryNormalizeRayCast refuses.
 bool MakeRayQuery(Mathematics::WorldPosition origin, Mathematics::Vector3 direction, float maxDistance,
                   std::uint32_t layerMask, bool ignoreTriggers, Physics::RayCastQuery& outQuery)
 {
-    const float length = std::sqrt(direction.x * direction.x + direction.y * direction.y + direction.z * direction.z);
-    if (!(length > 0.0f) || !(maxDistance > 0.0f))
+    Mathematics::Vector3 unitDirection;
+    if (!Mathematics::TryNormalizeRayCast(origin, direction, maxDistance, unitDirection))
         return false;
     outQuery.origin = origin;
-    outQuery.direction = direction / length;
+    outQuery.direction = unitDirection;
     outQuery.maxDistance = maxDistance;
     outQuery.filter.layerMask = layerMask;
     outQuery.filter.ignoreSensors = ignoreTriggers;
@@ -82,32 +80,18 @@ bool MakeRayQuery(Mathematics::WorldPosition origin, Mathematics::Vector3 direct
 RayHit ToScript(const Physics::RayCastResult& result)
 {
     RayHit hit;
-    // PhysicsECS stores the body's entity id as its user data.
-    hit.entity = ECS::EntityHandle(static_cast<std::uint32_t>(result.userData));
+    // PhysicsECS stores the body's entity as its handle's Bits() in user data.
+    hit.entity = ECS::EntityHandle::FromBits(result.userData);
     hit.point = result.hitPoint;
     hit.normal = result.hitNormal;
     hit.distance = result.distance;
     return hit;
 }
 
-// The number of results a function that writes a span reports.
-std::int32_t ResultCount(std::size_t count)
+// The entity of an overlapping body: PhysicsECS stores the body's entity as its handle's Bits() in user data.
+ECS::EntityHandle ToScript(const Physics::OverlapResult& result)
 {
-    return static_cast<std::int32_t>(std::min<std::size_t>(count, std::numeric_limits<std::int32_t>::max()));
-}
-
-// The lists the queries fill, kept per thread so a query allocates only when it finds more results than any
-// query before it on that thread.
-std::vector<Physics::RayCastResult>& RayCastResults()
-{
-    thread_local std::vector<Physics::RayCastResult> s_Results;
-    return s_Results;
-}
-
-std::vector<Physics::OverlapResult>& OverlapResults()
-{
-    thread_local std::vector<Physics::OverlapResult> s_Results;
-    return s_Results;
+    return ECS::EntityHandle::FromBits(result.userData);
 }
 
 ContactEvent ToScript(const EntityContactEvent& e)
@@ -155,6 +139,7 @@ PhysicsEntityEventCallbacks::EndedCallback EndedRelay(ScriptCallback<Payload> ca
 bool RayCast(Physics::PhysicsWorld& physics, Mathematics::WorldPosition origin, Mathematics::Vector3 direction,
              RayHit& hit, float maxDistance, std::uint32_t layerMask, bool ignoreTriggers)
 {
+    hit = RayHit{};
     Physics::RayCastQuery query;
     if (!MakeRayQuery(origin, direction, maxDistance, layerMask, ignoreTriggers, query))
         return false;
@@ -171,12 +156,9 @@ std::int32_t RayCastAll(Physics::PhysicsWorld& physics, Mathematics::WorldPositi
     Physics::RayCastQuery query;
     if (!MakeRayQuery(origin, direction, maxDistance, layerMask, ignoreTriggers, query))
         return 0;
-    std::vector<Physics::RayCastResult>& results = RayCastResults();
+    std::vector<Physics::RayCastResult>& results = ScriptResultScratch<Physics::RayCastResult>();
     physics.RayCastAll(query, results, std::numeric_limits<std::uint32_t>::max());
-    const std::size_t written = std::min(results.size(), hits.size());
-    for (std::size_t i = 0; i < written; ++i)
-        hits[i] = ToScript(results[i]);
-    return ResultCount(results.size());
+    return WriteScriptResults(results, hits, [](const Physics::RayCastResult& result) { return ToScript(result); });
 }
 
 std::int32_t BoxOverlap(Physics::PhysicsWorld& physics, Mathematics::WorldPosition center,
@@ -189,13 +171,9 @@ std::int32_t BoxOverlap(Physics::PhysicsWorld& physics, Mathematics::WorldPositi
     query.rotation = rotation;
     query.filter.layerMask = layerMask;
     query.filter.ignoreSensors = ignoreTriggers;
-    std::vector<Physics::OverlapResult>& results = OverlapResults();
+    std::vector<Physics::OverlapResult>& results = ScriptResultScratch<Physics::OverlapResult>();
     physics.BoxOverlap(query, results, std::numeric_limits<std::uint32_t>::max());
-    const std::size_t written = std::min(results.size(), bodies.size());
-    // PhysicsECS stores the body's entity id as its user data.
-    for (std::size_t i = 0; i < written; ++i)
-        bodies[i] = ECS::EntityHandle(static_cast<std::uint32_t>(results[i].userData));
-    return ResultCount(results.size());
+    return WriteScriptResults(results, bodies, [](const Physics::OverlapResult& result) { return ToScript(result); });
 }
 
 Mathematics::Vector3 GetLinearVelocity(ECS::World& world, ECS::EntityHandle entity)

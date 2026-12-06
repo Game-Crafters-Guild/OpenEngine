@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Types/Types.h"
 
 #include <type_traits>
@@ -14,10 +15,8 @@ namespace GameEngine::Components
 // collider is torn down. Not authored, not serialized: a runtime provisioning link.
 struct TerrainPlanetPageCollider
 {
-    // The planet's terrain entity (index and version as raw values, so the component stays standard
-    // layout).
-    uint32 TerrainEntityIndex = 0;
-    uint32 TerrainEntityVersion = 0;
+    // The planet's terrain entity.
+    ECS::EntityHandle TerrainEntity;
     // The level-0 page: cube face (0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z) and page coordinates.
     uint32 Face = 0;
     uint32 PageX = 0;

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "ScenePointerTestRay.h"
+
 #include "Components/Name.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Spline/SplineNetworkMember.h"
@@ -24,6 +26,7 @@
 #include "SplineRecipes/Paving/PavingSources.h"
 
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -104,27 +107,29 @@ class SplineJunctionMarkerTests : public ::testing::Test
     {
         for (const SplineNode& node : SplineNetwork::Get().GetNodes(*m_World))
         {
-            if (std::abs(node.Position.x - x) < 0.01f && std::abs(node.Position.z - z) < 0.01f)
+            if (std::abs(node.Position.X - x) < 0.01 && std::abs(node.Position.Z - z) < 0.01)
                 return &node;
         }
         return nullptr;
     }
 
-    // A pointer straight down from 10 m above `ground`, no button held.
-    static ScenePointerEvent HoverAbove(const Vector3& ground)
+    // A pointer straight down from `height` meters above `ground`, no button held. `ground` is an
+    // offset from `anchor`, the event's anchor.
+    static ScenePointerEvent HoverAbove(const Vector3& ground, float height = 10.0f,
+                                        const Mathematics::WorldPosition& anchor = {})
     {
         ScenePointerEvent event{};
         event.phase = PointerPhase::Move;
         event.button = PointerButton::None;
         event.viewW = 800.0f;
         event.viewH = 600.0f;
-        event.ray.origin = ground + Vector3(0.0f, 10.0f, 0.0f);
-        event.ray.direction = Vector3(0.0f, -1.0f, 0.0f);
-        event.cameraPos = event.ray.origin;
-        event.cameraForward = Vector3(0.0f, -1.0f, 0.0f);
-        event.cameraUp = Vector3(0.0f, 0.0f, 1.0f);
-        event.cameraRight = Vector3(1.0f, 0.0f, 0.0f);
-        event.tanHalfFovY = 0.5f;
+        GameEngine::Editor::TestStubs::SetTestPointerRay(event, ground + Vector3(0.0f, height, 0.0f),
+                                                         Vector3(0.0f, -1.0f, 0.0f), anchor);
+        event.CameraOffset = event.AnchorRay.origin;
+        event.CameraForward = Vector3(0.0f, -1.0f, 0.0f);
+        event.CameraUp = Vector3(0.0f, 0.0f, 1.0f);
+        event.CameraRight = Vector3(1.0f, 0.0f, 0.0f);
+        event.TanHalfFovY = 0.5f;
         return event;
     }
 
@@ -227,20 +232,49 @@ TEST_F(SplineJunctionMarkerTests, ThePointerOverAMarkerShowsItsTooltip)
 
     // The overlay that draws the markers with every tool; no spline tool exists here.
     SplineSceneGizmo gizmo(*m_World);
-    gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}).ray);
+    gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}));
     EXPECT_EQ(gizmo.GetMarkerHoverText(), SplineJunctionMarkers::Tooltip(*m_World, *crossing));
-    gizmo.UpdateMarkerHover(HoverAbove({20.0f, 0.0f, -20.0f}).ray);
+    gizmo.UpdateMarkerHover(HoverAbove({20.0f, 0.0f, -20.0f}));
     EXPECT_TRUE(gizmo.GetMarkerHoverText().empty());
 
     // The spline tool hovers the road's end knot on the entry; the marker's text still shows.
     SplineTool tool(*m_World);
     tool.SetSelectionListQuery([road] { return std::vector<ECS::EntityHandle>{road}; });
-    const ScenePointerEvent overEnd = HoverAbove(entry->Position);
+    const ScenePointerEvent overEnd = HoverAbove(entry->Position - Mathematics::WorldPosition{});
     tool.OnPointerEvent(overEnd);
     EXPECT_EQ(Editor::SceneTools::AcquireSplineInteractionState(*m_World)->Hover().Kind, 1);
-    gizmo.UpdateMarkerHover(overEnd.ray);
+    gizmo.UpdateMarkerHover(overEnd);
     EXPECT_EQ(gizmo.GetMarkerHoverText(), SplineJunctionMarkers::Tooltip(*m_World, *entry));
     EXPECT_TRUE(tool.GetHoverText().empty());
+}
+
+// 300 km out, a pointer 180.7 mm beside a node picks its marker, whose pick radius is 187.5 mm at 8 m
+// with or without constant screen size. Narrowed to the 31.25 mm grid of 32-bit world values there,
+// the two points would be 190.1 mm apart.
+TEST_F(SplineJunctionMarkerTests, ThePointerOverAMarkerFarFromTheOriginShowsItsTooltip)
+{
+    const ECS::EntityHandle high =
+        AddMember("High Street", {{-40.0f, 0.0f, 0.0f}, {40.0f, 0.0f, 0.0f}}, false, SplineNetworkMemberKind::Road);
+    const ECS::EntityHandle ford =
+        AddMember("Ford Road", {{0.0f, 0.0f, -40.0f}, {0.0f, 0.0f, 40.0f}}, false, SplineNetworkMemberKind::Road);
+    // At the origin, the pick radius at 8 m is between 180.7 mm and 190.1 mm: the far check needs that.
+    SplineNetwork::Get().Update(*m_World);
+    SplineSceneGizmo gizmo(*m_World);
+    gizmo.UpdateMarkerHover(HoverAbove({0.016f, 0.0f, 0.180f}, 8.0f));
+    ASSERT_FALSE(gizmo.GetMarkerHoverText().empty());
+    gizmo.UpdateMarkerHover(HoverAbove({0.0f, 0.0f, 0.1901f}, 8.0f));
+    ASSERT_TRUE(gizmo.GetMarkerHoverText().empty());
+    const Mathematics::WorldPosition far{300000.0155, 0.0, 300000.0155};
+    for (const ECS::EntityHandle road : {high, ford})
+        m_World->GetComponentForWrite<Components::WorldTransform>(road)->Position = far;
+    SplineNetwork::Get().Update(*m_World);
+    const std::span<const SplineNode> nodes = SplineNetwork::Get().GetNodes(*m_World);
+    ASSERT_EQ(nodes.size(), 1u);
+
+    const Mathematics::WorldPosition pointer = nodes[0].Position + Vector3(0.016f, 0.0f, 0.180f);
+    const Mathematics::WorldPosition anchor = pointer.FrameAnchor();
+    gizmo.UpdateMarkerHover(HoverAbove(pointer - anchor, 8.0f, anchor));
+    EXPECT_EQ(gizmo.GetMarkerHoverText(), SplineJunctionMarkers::Tooltip(*m_World, nodes[0]));
 }
 
 // A marker under a still pointer keeps its hover text: the text is built again only when the
@@ -259,7 +293,7 @@ TEST_F(SplineJunctionMarkerTests, AHoveredMarkerBuildsItsTextOnlyWhenItChanges)
     ASSERT_NE(NodeNear(0.0f, 0.0f), nullptr);
     const SplineNode* entry = NodeNear(20.0f, 30.0f);
     ASSERT_NE(entry, nullptr);
-    const Vector3 entryPosition = entry->Position;
+    const Vector3 entryPosition = entry->Position - Mathematics::WorldPosition{};
 
     SplineSceneGizmo gizmo(*m_World);
     Profiling::CpuProfiler& profiler = Profiling::CpuProfiler::Get();
@@ -267,13 +301,13 @@ TEST_F(SplineJunctionMarkerTests, AHoveredMarkerBuildsItsTextOnlyWhenItChanges)
     profiler.BeginFrame();
     // Ten frames under a still pointer on the crossing, then a rename of one of its roads.
     for (int frame = 0; frame < 10; ++frame)
-        gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}).ray);
+        gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}));
     Components::Name renamed{};
     std::strncpy(renamed.value, "Ford Lane", sizeof(renamed.value) - 1);
     ECS::Entity(m_World, ford).Set(renamed);
     m_World->ProcessCommands();
     for (int frame = 0; frame < 10; ++frame)
-        gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}).ray);
+        gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}));
     const std::string crossingText = gizmo.GetMarkerHoverText();
     // Then a rule that keeps the two roads apart: the state words change.
     Components::SplineNetworkOverrides overrides{};
@@ -281,12 +315,12 @@ TEST_F(SplineJunctionMarkerTests, AHoveredMarkerBuildsItsTextOnlyWhenItChanges)
     m_World->AddComponentImmediate(high, overrides);
     SplineNetwork::Get().Update(*m_World);
     for (int frame = 0; frame < 10; ++frame)
-        gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}).ray);
+        gizmo.UpdateMarkerHover(HoverAbove({0.1f, 0.0f, 0.1f}));
     const std::string keptApartText = gizmo.GetMarkerHoverText();
     // Then the entry, and away from every marker.
     for (int frame = 0; frame < 10; ++frame)
-        gizmo.UpdateMarkerHover(HoverAbove(entryPosition).ray);
-    gizmo.UpdateMarkerHover(HoverAbove({20.0f, 0.0f, -20.0f}).ray);
+        gizmo.UpdateMarkerHover(HoverAbove(entryPosition));
+    gizmo.UpdateMarkerHover(HoverAbove({20.0f, 0.0f, -20.0f}));
     profiler.BeginFrame();
     std::vector<Profiling::CpuProfiler::TreeRow> rows;
     profiler.CopyFrameTree(rows);
@@ -328,7 +362,7 @@ TEST_F(SplineJunctionMarkerTests, ASnappedDragShowsTheRingAndSaysWhereTheEndAtta
     EXPECT_EQ(tool.GetHoverText(), "Snap to Market Square");
     const auto& preview = Editor::SceneTools::AcquireSplineInteractionState(*m_World)->SnapPreview();
     EXPECT_TRUE(preview.Target.IsValid());
-    EXPECT_NEAR(preview.Point.z, 20.0f, 1.0e-3f);
+    EXPECT_NEAR(preview.Point.Z, 20.0, 1.0e-3);
 
     ScenePointerEvent up = move;
     up.phase = PointerPhase::Up;

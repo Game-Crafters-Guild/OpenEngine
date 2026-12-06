@@ -2,6 +2,7 @@
 
 #include "CBTTerrain/CBTLayout.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
+#include "Terrain/CDLODSelection.h"
 #include "TerrainECS/PageLevelRule.h"
 #include "TerrainECS/TerrainAtlas.h"
 #include "TerrainECS/TerrainPages.h"
@@ -20,9 +21,6 @@ namespace GameEngine::TerrainECS
 namespace
 {
 
-// The sparsest density a terrain is derived at: below it the tile's world size runs away.
-constexpr float32 kMinSamplesPerMeter = 0.01f;
-
 // The most lattice intervals a planar side may hold: two CBT levels halve an edge, so the depth
 // cap of kMaxDecodeSubdiv subdivisions resolves 2^(kMaxDecodeSubdiv / 2) intervals.
 constexpr uint32 kMaxPlanarLatticeIntervals = 1u << (CBTTerrain::kMaxDecodeSubdiv / 2u);
@@ -36,7 +34,7 @@ static_assert(kMaxPlanarLatticeIntervals / (Terrain::kMaxTileResolution - 1) <= 
 
 float32 MaxTerrainExtentMetres(float32 samplesPerMeter)
 {
-    return static_cast<float32>(kMaxPlanarLatticeIntervals) / std::max(samplesPerMeter, kMinSamplesPerMeter);
+    return static_cast<float32>(kMaxPlanarLatticeIntervals) / Terrain::ClampSamplesPerMeter(samplesPerMeter);
 }
 
 float32 MaxTerrainSamplesPerMeter(float32 sizeX, float32 sizeZ)
@@ -51,7 +49,7 @@ std::string PlanarTerrainSizeError(float32 sizeX, float32 sizeZ, float32 samples
     if (std::isnan(sizeX) || std::isnan(sizeZ))
         return "The terrain's size is not a number. Enter a size in meters.";
     // In doubles so the bound is exact.
-    const double density = std::max(static_cast<double>(samplesPerMeter), static_cast<double>(kMinSamplesPerMeter));
+    const double density = static_cast<double>(Terrain::ClampSamplesPerMeter(samplesPerMeter));
     const double longer = std::max(static_cast<double>(sizeX), static_cast<double>(sizeZ));
     if (sizeX > 0.0f && sizeZ > 0.0f && longer * density <= static_cast<double>(kMaxPlanarLatticeIntervals))
         return {};
@@ -70,7 +68,7 @@ TerrainSizingPlan DeriveTerrainSizingPlan(float32 worldSizeX, float32 worldSizeZ
     if (worldSizeX <= 0.0f || worldSizeZ <= 0.0f)
         return plan;
 
-    samplesPerMeter = std::max(samplesPerMeter, kMinSamplesPerMeter);
+    samplesPerMeter = Terrain::ClampSamplesPerMeter(samplesPerMeter);
     patchGridSize = std::clamp(patchGridSize, Terrain::kMinPatchSize, Terrain::kMaxPatchSize);
 
     // The grid TerrainService::CreateTiledTerrain builds: square tiles, capped at the per-tile
@@ -118,6 +116,9 @@ TerrainSizingPlan DeriveTerrainSizingPlan(float32 worldSizeX, float32 worldSizeZ
         FirstPinnedPageLevel(levels, 1u, plan.MetresPerTexelNear, PlatformHeightPageProfile().Slots);
     for (std::size_t level = firstPinned; level < levels.size(); ++level)
         plan.PinnedHeightPages += static_cast<uint64>(levels[level].PagesX) * levels[level].PagesZ;
+    // Each level doubles the texel along both axes: the pyramid halves each side on its own.
+    plan.MetresPerTexelFar = std::ldexp(plan.MetresPerTexelNear, static_cast<int>(firstPinned));
+    plan.PinnedHeightBytes = plan.PinnedHeightPages * PageStreaming::kPageSampleCount * sizeof(float32);
 
     if (plan.UnifiedWidth <= kMaxUnifiedTiledResolution &&
         plan.UnifiedHeight <= kMaxUnifiedTiledResolution)
@@ -125,7 +126,6 @@ TerrainSizingPlan DeriveTerrainSizingPlan(float32 worldSizeX, float32 worldSizeZ
         plan.Source = TerrainHeightSource::Unified;
         plan.ResidentSlots = plan.TotalTiles; // the whole terrain is one texture: all of it is live
         plan.ResidentWindowMetres = std::max(worldSizeX, worldSizeZ);
-        plan.MetresPerTexelFar = plan.MetresPerTexelNear;
         plan.PredictedVramBytes = static_cast<uint64>(plan.UnifiedWidth) * plan.UnifiedHeight *
                                   kAtlasSlotBytesPerTexel;
         return plan;
@@ -144,10 +144,8 @@ TerrainSizingPlan DeriveTerrainSizingPlan(float32 worldSizeX, float32 worldSizeZ
     const uint32 windowTiles = static_cast<uint32>(
         std::floor(std::sqrt(static_cast<double>(plan.ResidentSlots))));
     plan.ResidentWindowMetres = static_cast<float32>(windowTiles) * tileWorld;
-    plan.MetresPerTexelFar = std::max(worldSizeX, worldSizeZ) /
-                             static_cast<float32>(kAtlasCoarseFieldDim - 1u);
 
-    const uint64 slotStride = plan.TileResolution + 2ull * kAtlasApron;
+    const uint64 slotStride = AtlasSlotStride(plan.TileResolution);
     const uint32 slotsPerRow = static_cast<uint32>(
         std::ceil(std::sqrt(static_cast<double>(std::max(1u, plan.ResidentSlots)))));
     const uint64 atlasDim = static_cast<uint64>(slotsPerRow) * slotStride;
@@ -155,6 +153,31 @@ TerrainSizingPlan DeriveTerrainSizingPlan(float32 worldSizeX, float32 worldSizeZ
         atlasDim * atlasDim * kAtlasSlotBytesPerTexel +
         static_cast<uint64>(kAtlasCoarseFieldDim) * kAtlasCoarseFieldDim * kAtlasSlotBytesPerTexel;
     return plan;
+}
+
+float32 ResolveTiledStreamingRadius(float32 worldSizeX, float32 worldSizeZ,
+                                    float32 heightScale, uint32 patchGridSize,
+                                    float32 lodRangeScale, float32 requestedRadius)
+{
+    if (std::isfinite(requestedRadius) && requestedRadius > 0.0f)
+        return requestedRadius;
+
+    // Anchor the auto window to a 1 sample/m reference tile so the streaming radius stays in world
+    // meters and does not move when texel density changes.
+    constexpr float32 kReferenceSamplesPerMeter = 1.0f;
+    constexpr float32 kStreamingRadiusMargin = 1.5f; // 50% beyond coarsest LOD
+    const float32 referenceTileWorld = std::min(
+        {worldSizeX, worldSizeZ,
+         static_cast<float32>(Terrain::kMaxTileResolution - 1) / kReferenceSamplesPerMeter});
+    const Terrain::TerrainConfig referenceTile = Terrain::TerrainConfig::FromSamplesPerMeter(
+        referenceTileWorld, referenceTileWorld, heightScale,
+        kReferenceSamplesPerMeter, patchGridSize, lodRangeScale);
+    const uint32 finestNodes = 1u << (referenceTile.LODLevels - 1);
+    const float32 patchSize = referenceTileWorld / static_cast<float32>(finestNodes);
+    const float32 baseRange = patchSize * lodRangeScale;
+    const float32 maxRange =
+        Terrain::CDLODSelection::ComputeLODRange(referenceTile.LODLevels - 1, baseRange, lodRangeScale);
+    return maxRange * kStreamingRadiusMargin;
 }
 
 } // namespace GameEngine::TerrainECS

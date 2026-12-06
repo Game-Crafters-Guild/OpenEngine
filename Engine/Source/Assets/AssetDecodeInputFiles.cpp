@@ -1,6 +1,6 @@
 #include "Assets/AssetDecodeInputFiles.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <algorithm>
 #include <utility>
@@ -12,6 +12,31 @@ namespace
     // Single definition in Engine.dll, as the decode cancel flag: every host shares the one
     // Engine module, so the files are visible to the whole decode call tree on this thread.
     thread_local AssetDecodeInputFiles* t_DecodeInputFiles = nullptr;
+
+    // Reads `input` from the disk through the shared-open path (FileSystem/SharedFileRead.h): the whole file, or at
+    // most its first PrefixBytes. Returns false when the file cannot be opened or read.
+    bool ReadAssetDecodeInputFromDisk(const AssetDecodeInput& input, ByteBuffer& bytes)
+    {
+        if (!input.PrefixBytes)
+            return ReadFileBytesShared(input.Path, bytes);
+
+        bytes = ByteBuffer();
+        SharedFileReader file(input.Path);
+        if (!file.IsOpen())
+            return false;
+        const int64 size = file.Size();
+        if (size < 0)
+            return false;
+        bytes = ByteBuffer(static_cast<size_t>(std::min(*input.PrefixBytes, static_cast<uint64>(size))));
+        const int64 read = file.Read(bytes.Data(), bytes.Size());
+        if (read < 0)
+        {
+            bytes = ByteBuffer();
+            return false;
+        }
+        bytes.Truncate(static_cast<size_t>(read));
+        return true;
+    }
 } // namespace
 
 ScopedAssetDecodeInputFiles::ScopedAssetDecodeInputFiles(AssetDecodeInputFiles* files)
@@ -23,29 +48,6 @@ ScopedAssetDecodeInputFiles::ScopedAssetDecodeInputFiles(AssetDecodeInputFiles* 
 ScopedAssetDecodeInputFiles::~ScopedAssetDecodeInputFiles()
 {
     t_DecodeInputFiles = m_Prev;
-}
-
-bool ReadAssetDecodeInputFromDisk(const AssetDecodeInput& input, ByteBuffer& bytes)
-{
-    if (!input.PrefixBytes)
-        return ReadFileBytesShared(input.Path, bytes);
-
-    bytes = ByteBuffer();
-    SharedFileReader file(input.Path);
-    if (!file.IsOpen())
-        return false;
-    const int64 size = file.Size();
-    if (size < 0)
-        return false;
-    bytes = ByteBuffer(static_cast<size_t>(std::min(*input.PrefixBytes, static_cast<uint64>(size))));
-    const int64 read = file.Read(bytes.Data(), bytes.Size());
-    if (read < 0)
-    {
-        bytes = ByteBuffer();
-        return false;
-    }
-    bytes.Truncate(static_cast<size_t>(read));
-    return true;
 }
 
 const ByteBuffer* ReadAssetDecodeInputFile(const AssetDecodeInput& input, ByteBuffer& storage)

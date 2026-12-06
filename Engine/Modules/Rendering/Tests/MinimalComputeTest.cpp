@@ -5,7 +5,6 @@
 #include <fstream>
 
 #include "Vulkan/VulkanDevice/VulkanDevice.h"
-using GameEngine::Rendering::VulkanDevice;
 
 #include <Rendering/Core/Device.h>
 #include <Rendering/Core/CommandList.h>
@@ -166,8 +165,11 @@ public:
         // Bind descriptor set 0 using typed API
         commandList->BindDescriptorSet(0, dsh, pipeline);
 
-        // Dispatch compute shader then copy results to readback buffer in the same submission
+        // Dispatch compute shader then copy results to readback buffer in the same submission.
+        // The first barrier matches the state that the upload leaves. The second makes the shader write visible to the copy.
+        commandList->Barrier(ResourceBarrier::CreateBufferBarrier(gpuBuffer, ResourceState::CopyDest, ResourceState::UnorderedAccess));
         commandList->Dispatch(1, 1, 1);
+        commandList->Barrier(ResourceBarrier::CreateBufferBarrier(gpuBuffer, ResourceState::UnorderedAccess, ResourceState::CopySource));
         commandList->CopyBuffer(gpuBuffer, readbackBuffer, bufferSize, 0, 0);
         commandList->End();
         std::cout << "✅ Recorded compute + copy commands" << std::endl;
@@ -180,14 +182,15 @@ public:
 
         // 📖 Read buffer to verify compute shader executed
         std::cout << "\n📖 Reading buffer contents (after compute execution)..." << std::endl;
+        bool computeWorked = false;
         mappedData = m_Device->MapBuffer(readbackBuffer);
         if (!mappedData) {
-            std::cerr << "❌ Failed to map buffer for result reading - skipping validation but treating dispatch as smoke-pass" << std::endl;
+            std::cerr << "❌ Failed to map buffer for result reading" << std::endl;
         } else {
             uint32_t* readData = static_cast<uint32_t*>(mappedData);
             std::cout << "📖 Buffer contents (after compute):" << std::endl;
 
-            bool computeWorked = true;
+            computeWorked = true;
             for (size_t i = 0; i < 10; ++i) {
                 uint32_t expected = static_cast<uint32_t>(i + 42);
                 std::cout << "  [" << i << "] = " << readData[i] << " (expected: " << expected << ")";
@@ -207,19 +210,15 @@ public:
             } else {
                 std::cout << "\n❌ FAILURE: Compute shader did not execute correctly" << std::endl;
                 std::cout << "📝 Expected values: 42, 43, 44, 45, 46, 47, 48, 49, 50, 51" << std::endl;
-                std::cout << "📝 But descriptor set binding and dispatch path were tested!" << std::endl;
             }
         }
 
         // Scoped cleanup to avoid leaks/assertions
-        auto* vkDev = reinterpret_cast<VulkanDevice*>(m_Device.get());
         m_Device->DestroyBuffer(readbackBuffer);
         m_Device->DestroyBuffer(gpuBuffer);
         m_Device->DestroyPipeline(pipeline);
-        vkDev = nullptr;
 
-        std::cout << "✅ Minimal compute test completed - DISPATCH PATH VERIFIED!" << std::endl;
-        return true;
+        return computeWorked;
     }
 
     void Shutdown() {

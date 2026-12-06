@@ -4,13 +4,15 @@
 #include "AI/StateTree/StateTreeProgram.h"
 #include "AIECS/AiRegistry.h"
 #include "AIECS/Assets/AiStateTree/AiStateTreeData.h"
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Core/Engine.h"
+#include "Editor/Shortcuts/EditorShortcuts.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Panels/Scribe/ScribeEditCommand.h"
 #include "Types/FlatMap.h"
 #include "Types/FormatNumber.h"
+#include "Types/StringUtils.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
@@ -25,6 +27,22 @@ namespace
 {
 using Row = ScribeOutlineRow;
 
+// The text of a transition row whose target is not in the program. The file does not keep the name of a removed
+// state, so the row cannot name it.
+constexpr const char* kMissingTargetText = "a missing state";
+
+// The shortcut catalog entry of the editor's Undo (EditorShortcuts.cpp).
+constexpr const char* kUndoShortcutGroup = "Global";
+constexpr const char* kUndoShortcut = "Undo";
+
+// The refusal of such a row after the row's path, with the binding of Undo when it has one.
+std::string MissingTargetCause()
+{
+    return "this transition goes to a state that is not in the program. If you removed the state, undo the removal" +
+           ScribeDocument::UndoBindingInParentheses() +
+           ". If not, set the transition's target to a state of this program in the program file (.scribe).";
+}
+
 std::string NameAt(const std::vector<std::string>& names, uint16 index)
 {
     return index < names.size() ? names[index] : std::string("(none)");
@@ -38,7 +56,7 @@ const char* PolicyText(AI::StateTreePolicy policy)
     case AI::StateTreePolicy::First: return "picks the first child";
     case AI::StateTreePolicy::Sequence: return "runs children in order";
     case AI::StateTreePolicy::Random: return "picks a random child";
-    case AI::StateTreePolicy::Utility: return "picks the child by utility";
+    case AI::StateTreePolicy::Utility: return "picks the child with the best score";
     }
     return "picks the first child";
 }
@@ -69,7 +87,10 @@ std::string TriggerText(const AIECS::AiStateTreeSource& source, const AI::StateT
     case AI::StateTreeTrigger::Condition: return "when " + NameAt(source.ConditionNames, transition.Condition);
     case AI::StateTreeTrigger::Completion: return CompletionText(transition.On);
     case AI::StateTreeTrigger::Timeout: return "after " + std::to_string(transition.TimeoutTicks) + " ticks";
-    case AI::StateTreeTrigger::Event: return "on event " + NameAt(source.EventNames, transition.Event);
+    case AI::StateTreeTrigger::Event:
+        if (const GUID signal = AIECS::EventSignal(source, transition.Event); !signal.IsNull())
+            return "on signal " + signal.ToString();
+        return "on event " + NameAt(source.EventNames, transition.Event);
     }
     return {};
 }
@@ -115,7 +136,30 @@ std::string OptionText(const AI::OptionSet::Option& option)
     return "rank " + std::to_string(option.Rank) + ", weight " + FormatFloat(option.Weight);
 }
 
-void AddConsiderationRows(const AIECS::AiStateTreeSource& source, uint16 state, uint8 depth, std::vector<Row>& rows)
+using NamedInput = AIECS::AiRegistry::NamedInput;
+
+// The registered input with the name `name`; null when no loaded code registers it.
+const NamedInput* FindNamedInput(const std::vector<NamedInput>& inputs, std::string_view name)
+{
+    const auto found =
+        std::find_if(inputs.begin(), inputs.end(), [name](const NamedInput& input) { return input.Name == name; });
+    return found == inputs.end() ? nullptr : &*found;
+}
+
+// The words of an input row: the caption that the game registers, or the name when the game gives no caption.
+std::string InputCaption(const NamedInput* input, const std::string& name)
+{
+    return input && !input->Caption.empty() ? input->Caption : name;
+}
+
+// The unit that the game registers for an input; empty for an input with no unit or no registration.
+std::string InputUnit(const NamedInput* input)
+{
+    return input ? input->Unit : std::string();
+}
+
+void AddConsiderationRows(const AIECS::AiStateTreeSource& source, const std::vector<NamedInput>& inputs, uint16 state,
+                          uint8 depth, std::vector<Row>& rows)
 {
     uint16 parent = Row::kNoState;
     uint16 option = 0;
@@ -128,17 +172,21 @@ void AddConsiderationRows(const AIECS::AiStateTreeSource& source, uint16 state, 
         const uint32 at = scored.FirstConsideration + index;
         const AI::OptionSet::Consideration& consideration = options.Considerations[at];
         const AIECS::AiStateTreeSource::Curve& curve = source.States[parent].Curves[at];
+        const std::string name = NameAt(source.InputNames, consideration.Column);
+        const NamedInput* input = FindNamedInput(inputs, name);
+        const std::string unit = InputUnit(input);
         // A Minimum above the Maximum is a valid range: the curve starts at the higher input value.
         const char* to = consideration.Min > consideration.Max ? " down to " : " to ";
-        rows.push_back({Row::Kind::Consideration, state, index, depth, NameAt(source.InputNames, consideration.Column),
-                        FormatFloat(consideration.Min) + to + FormatFloat(consideration.Max) + ", " +
-                            ScribeDocument::CurveWord(curve.Preset),
-                        {}});
+        rows.push_back({Row::Kind::Consideration, state, index, depth, InputCaption(input, name),
+                        FormatFloat(consideration.Min) + to + FormatFloat(consideration.Max) +
+                            (unit.empty() ? "" : " " + unit) + ", " + ScribeDocument::CurveWord(curve.Preset),
+                        name});
     }
 }
 
-void AddStateRows(const AIECS::AiStateTreeSource& source, const FlatMap<uint32, uint16>& indexOfId,
-                  std::vector<uint8>& depths, uint16 state, std::vector<Row>& rows)
+void AddStateRows(const AIECS::AiStateTreeSource& source, const std::vector<NamedInput>& inputs,
+                  const FlatMap<uint32, uint16>& indexOfId, std::vector<uint8>& depths, uint16 state,
+                  std::vector<Row>& rows)
 {
     const AI::StateTreeDefinition::State& definition = source.Definition.States[state];
     const uint16* parent = indexOfId.Find(definition.ParentId);
@@ -156,7 +204,7 @@ void AddStateRows(const AIECS::AiStateTreeSource& source, const FlatMap<uint32, 
     if (definition.EnterCondition != AI::kStateTreeNone)
         rows.push_back({Row::Kind::EnterCondition, state, 0, static_cast<uint8>(depth + 1),
                         NameAt(source.ConditionNames, definition.EnterCondition), {}, {}});
-    AddConsiderationRows(source, state, static_cast<uint8>(depth + 1), rows);
+    AddConsiderationRows(source, inputs, state, static_cast<uint8>(depth + 1), rows);
     for (uint16 task = 0; task < definition.Tasks.size(); ++task)
         rows.push_back({Row::Kind::Task, state, task, static_cast<uint8>(depth + 1),
                         NameAt(source.TaskNames, definition.Tasks[task]), {}, {}});
@@ -165,16 +213,40 @@ void AddStateRows(const AIECS::AiStateTreeSource& source, const FlatMap<uint32, 
         const AI::StateTreeDefinition::Transition& transition = definition.Transitions[index];
         const uint16* target = indexOfId.Find(transition.TargetId);
         rows.push_back({Row::Kind::Transition, state, index, static_cast<uint8>(depth + 1),
-                        target ? AIECS::StateTitle(source, *target) : "state " + std::to_string(transition.TargetId),
+                        target ? AIECS::StateTitle(source, *target) : kMissingTargetText,
                         TriggerText(source, transition), {}});
+        rows.back().MissingTarget = target == nullptr;
     }
 }
 
-void AddNameGroup(const char* heading, const std::vector<std::string>& names, std::vector<Row>& rows)
+// The heading of a group of the program's names, then one row per name. `inputs` gives the caption and the unit of
+// each input; null for a group of event names.
+void AddNameGroup(const char* heading, const std::vector<std::string>& names, const std::vector<NamedInput>* inputs,
+                  std::vector<Row>& rows)
 {
     rows.push_back({Row::Kind::Group, Row::kNoState, 0, 0, heading, std::to_string(names.size()), {}});
     for (uint16 index = 0; index < names.size(); ++index)
-        rows.push_back({Row::Kind::Name, Row::kNoState, index, 1, names[index], {}, {}});
+    {
+        const NamedInput* input = inputs ? FindNamedInput(*inputs, names[index]) : nullptr;
+        rows.push_back(
+            {Row::Kind::Name, Row::kNoState, index, 1, InputCaption(input, names[index]), InputUnit(input), names[index]});
+    }
+}
+
+// Gives each signal of the Events group, whose rows start at `first`, the text "signal <id>". Its Identifier stays
+// empty: the registry, not the event names, checks a signal.
+void NameSignalRows(const AIECS::AiStateTreeSource& source, size_t first, std::vector<Row>& rows)
+{
+    for (size_t event = 0; event < source.EventNames.size(); ++event)
+        if (const GUID signal = AIECS::EventSignal(source, event); !signal.IsNull())
+            rows[first + event].Text = "signal " + signal.ToString();
+}
+
+// Puts `refusal` on `row`. The refusal names no path of the row, so the notice under the heading shows it whole.
+void HoldRefusal(Row& row, const std::string& refusal)
+{
+    row.Refusal = refusal;
+    row.Reason = refusal;
 }
 
 // True when `row`, a row of the refusal's state, is the row that the refusal names.
@@ -229,13 +301,17 @@ UnregisteredName NamedName(const AIECS::AiStateTreeSource& source, uint16 state,
             return {"task", NameAt(source.TaskNames, definition.Tasks[item]), nullptr, false};
         break;
     case AI::StateTreeCompileItem::Transition:
-        if (item < definition.Transitions.size() &&
-            definition.Transitions[item].Trigger == AI::StateTreeTrigger::Event)
-            return {"event", NameAt(source.EventNames, definition.Transitions[item].Event), "Event",
-                    !registered.Events.empty()};
-        if (item < definition.Transitions.size())
-            return {"condition", NameAt(source.ConditionNames, definition.Transitions[item].Condition), nullptr, false};
-        break;
+    {
+        if (item >= definition.Transitions.size())
+            break;
+        const AI::StateTreeDefinition::Transition& transition = definition.Transitions[item];
+        if (transition.Trigger != AI::StateTreeTrigger::Event)
+            return {"condition", NameAt(source.ConditionNames, transition.Condition), nullptr, false};
+        // A signal is not a registered name: the registry's own refusal of a signal row names its fix.
+        if (!AIECS::EventSignal(source, transition.Event).IsNull())
+            return {};
+        return {"event", NameAt(source.EventNames, transition.Event), "Event", !registered.Events.empty()};
+    }
     case AI::StateTreeCompileItem::Modifier:
         if (item < definition.Modifiers.size())
             return {"condition", NameAt(source.ConditionNames, definition.Modifiers[item].Condition), nullptr, false};
@@ -248,15 +324,24 @@ UnregisteredName NamedName(const AIECS::AiStateTreeSource& source, uint16 state,
 }
 
 // The row as a path: the title of the state that holds it, then the row's kind word and its name
-// ("Attack > Consider Morale"). The state that holds an option's row is its Utility parent.
+// ("Attack > Consider Morale"). The state that holds an option's row is its Utility parent. A row of no state, such as
+// a name of the Inputs group, is its name alone.
 std::string RowPath(const AIECS::AiStateTreeSource& source, const Row& row)
 {
-    const std::string title = std::string(ScribeDocument::KindWord(row)) + " " + row.Text;
+    const std::string kindWord = ScribeDocument::KindWord(row);
+    const std::string title = kindWord.empty() ? row.Text : kindWord + " " + row.Text;
     uint16 holder = row.State;
     uint16 option = 0;
-    if (row.RowKind == Row::Kind::State && !FindOptionIndex(source.Definition, row.State, holder, option))
+    if (row.State == Row::kNoState ||
+        (row.RowKind == Row::Kind::State && !FindOptionIndex(source.Definition, row.State, holder, option)))
         return title;
     return AIECS::StateTitle(source, holder) + " > " + title;
+}
+
+// The cause of a refusal of the name `name` of `kind`, after "The game does not register" (" the input 'Morale'. ").
+std::string UnregisteredWhat(std::string_view kind, std::string_view name)
+{
+    return " the " + std::string(kind) + " '" + std::string(name) + "'. ";
 }
 
 // The end of the programmer's fix for a name of `kind` ("input", "condition", "event" or "task"), after "register
@@ -264,11 +349,8 @@ std::string RowPath(const AIECS::AiStateTreeSource& source, const Row& row)
 // reload removed it.
 std::string RegistrationFix(std::string_view kind)
 {
-    const char* macro = kind == "input"       ? "GE_REGISTER_AI_INPUT"
-                        : kind == "condition" ? "GE_REGISTER_AI_CONDITION"
-                        : kind == "event"     ? "GE_REGISTER_AI_EVENT"
-                                              : "GE_REGISTER_AI_TASK";
-    return std::string(" in the game's code with ") + macro + ". A registration clears this row when the code reloads.";
+    return " in the game's code with " + std::string(AIECS::RegistrationMacro(kind)) +
+           "; the row is accepted when the code reloads.";
 }
 
 // Puts the refusal of `name` on `row`: the row, the cause, the designer's fix in the field that chooses the name,
@@ -276,14 +358,16 @@ std::string RegistrationFix(std::string_view kind)
 void HoldUnregisteredName(const AIECS::AiStateTreeSource& source, const UnregisteredName& name, Row& row)
 {
     const std::string kind = name.Kind;
-    row.Refusal = RowPath(source, row) + ": no loaded code registers the " + kind + " '" + name.Name + "'. ";
+    const std::string what = UnregisteredWhat(kind, name.Name);
+    std::string fix;
     if (!name.Field)
-        row.Refusal += "Remove the " + kind + " from the program file, or register it" + RegistrationFix(kind);
+        fix = "Remove the " + kind + " from the program file, or register it" + RegistrationFix(kind);
     else if (!name.KindRegistered)
-        row.Refusal += "Register it" + RegistrationFix(kind);
+        fix = "Register it" + RegistrationFix(kind);
     else
-        row.Refusal +=
-            "Choose a registered " + kind + " in " + name.Field + ", or register it" + RegistrationFix(kind);
+        fix = "Choose another " + kind + " in " + name.Field + ", or register it" + RegistrationFix(kind);
+    row.Refusal = RowPath(source, row) + ": the game does not register" + what + fix;
+    row.Reason = "The game does not register" + what + fix;
     row.UnregisteredKind = name.Kind;
     row.UnregisteredName = name.Name;
 }
@@ -318,13 +402,15 @@ bool LocateOptionRefusal(RefusalPlacement& placement, uint16 utility, const AI::
     if (registered)
         for (Row& row : rows)
             if (row.RowKind == Row::Kind::Consideration && row.Refusal.empty() &&
-                std::find(registered->Inputs.begin(), registered->Inputs.end(), row.Text) == registered->Inputs.end())
+                std::find(registered->Inputs.begin(), registered->Inputs.end(), row.Identifier) ==
+                    registered->Inputs.end())
             {
-                HoldUnregisteredName(placement.Source, {"input", row.Text, "Input", !registered->Inputs.empty()}, row);
+                HoldUnregisteredName(placement.Source, {"input", row.Identifier, "Input", !registered->Inputs.empty()},
+                                     row);
                 return true;
             }
     if (rows.front().Refusal.empty())
-        rows.front().Refusal = refusal.Message;
+        HoldRefusal(rows.front(), refusal.Message);
     return true;
 }
 
@@ -337,7 +423,8 @@ void LocateRefusal(RefusalPlacement& placement, const AI::StateTreeCompileError&
     const uint16* found = placement.IndexOfId.Find(refusal.StateId);
     if (!found)
     {
-        placement.ProgramRows.push_back(Row{Row::Kind::Program, Row::kNoState, 0, 0, "Program", {}, refusal.Message});
+        placement.ProgramRows.push_back(Row{Row::Kind::Program, Row::kNoState, 0, 0, "Program"});
+        HoldRefusal(placement.ProgramRows.back(), refusal.Message);
         return;
     }
     const uint16 state = *found;
@@ -354,7 +441,7 @@ void LocateRefusal(RefusalPlacement& placement, const AI::StateTreeCompileError&
     if (name.Kind)
         HoldUnregisteredName(placement.Source, name, holder);
     else
-        holder.Refusal = refusal.Message;
+        HoldRefusal(holder, refusal.Message);
 }
 
 // Puts a refusal of a repeated state name on the row of each state with that name. The registry gives the
@@ -372,7 +459,7 @@ void LocateNameRefusal(RefusalPlacement& placement, const AI::StateTreeCompileEr
     {
         Row& row = placement.Rows[placement.StateRows[state]];
         if (row.Refusal.empty() && placement.Source.States[state].Name == name)
-            row.Refusal = refusal.Message;
+            HoldRefusal(row, refusal.Message);
     }
 }
 
@@ -386,21 +473,126 @@ struct NameGroup
     size_t End;
 };
 
-// Marks each row of `group` whose name no loaded code registers.
+// Marks each row of `group` whose name no loaded code registers. A signal's row has no name (NameSignalRows).
 void MarkUnregisteredNames(const NameGroup& group, const std::vector<std::string>& registered, std::vector<Row>& rows)
 {
     const std::string kind = group.Kind;
     for (size_t index = group.First; index < group.End; ++index)
     {
         Row& row = rows[index];
-        if (std::find(registered.begin(), registered.end(), row.Text) != registered.end())
+        if (row.Identifier.empty() ||
+            std::find(registered.begin(), registered.end(), row.Identifier) != registered.end())
             continue;
-        row.Refusal = "No loaded code registers the " + kind + " '" + row.Text + "'. " +
-                      (registered.empty() ? "Register it" : "Choose a registered " + kind + " on each " +
-                                                                group.Users + ", or register it") +
-                      RegistrationFix(kind);
+        HoldRefusal(row, "The game does not register" + UnregisteredWhat(kind, row.Identifier) +
+                             (registered.empty()
+                                  ? "Register it"
+                                  : "Choose another " + kind + " on each " + group.Users + ", or register it") +
+                             RegistrationFix(kind));
         row.UnregisteredKind = group.Kind;
-        row.UnregisteredName = row.Text;
+        row.UnregisteredName = row.Identifier;
+    }
+}
+
+// Puts a refusal with the panel's fix on each transition row whose target is not in the program. The compile names
+// only the first such transition, with the fix for the file. A row that holds another refusal keeps it.
+void MarkMissingTargets(const AIECS::AiStateTreeSource& source, const FlatMap<uint32, uint16>& indexOfId,
+                        const std::string& compileRefusal, std::vector<Row>& rows)
+{
+    for (Row& row : rows)
+    {
+        if (row.RowKind != Row::Kind::Transition)
+            continue;
+        const uint32 target = source.Definition.States[row.State].Transitions[row.Item].TargetId;
+        if (indexOfId.Find(target) || (!row.Refusal.empty() && row.Reason != compileRefusal))
+            continue;
+        const std::string cause = MissingTargetCause();
+        row.Refusal = RowPath(source, row) + ": " + cause;
+        row.Reason = CapitalizeFirstAscii(cause);
+    }
+}
+
+// The index after the last state under `state`. The states are depth first, so the states under it follow it.
+uint16 SubtreeEnd(const AI::StateTreeDefinition& definition, uint16 state)
+{
+    std::vector<uint32> subtree{definition.States[state].Id};
+    uint16 end = static_cast<uint16>(state + 1);
+    for (; end < definition.States.size(); ++end)
+    {
+        if (std::find(subtree.begin(), subtree.end(), definition.States[end].ParentId) == subtree.end())
+            break;
+        subtree.push_back(definition.States[end].Id);
+    }
+    return end;
+}
+
+// The number of states above `state`: 0 for the root. A parent comes before its children in the definition.
+uint8 DepthOf(const AI::StateTreeDefinition& definition, uint16 state)
+{
+    uint8 depth = 0;
+    uint32 parent = definition.States[state].ParentId;
+    for (uint16 index = state; index-- > 0 && parent != AI::StateTreeDefinition::kNoParent;)
+    {
+        if (definition.States[index].Id != parent)
+            continue;
+        ++depth;
+        parent = definition.States[index].ParentId;
+    }
+    return depth;
+}
+
+// An id that no state has and no transition goes to: one above the largest, or the lowest free id when the largest is
+// the last id that the file holds. A transition to a removed state keeps its id, so a new state does not take it.
+uint32 FreeStateId(const AI::StateTreeDefinition& definition)
+{
+    std::vector<uint32> used;
+    for (const AI::StateTreeDefinition::State& state : definition.States)
+    {
+        used.push_back(state.Id);
+        for (const AI::StateTreeDefinition::Transition& transition : state.Transitions)
+            used.push_back(transition.TargetId);
+    }
+    std::sort(used.begin(), used.end());
+    constexpr uint32 kLastId = AI::StateTreeDefinition::kNoParent - 1;
+    if (!used.empty() && used.back() < kLastId)
+        return used.back() + 1;
+    uint32 free = 0;
+    for (const uint32 id : used)
+    {
+        if (id > free)
+            break;
+        if (id == free)
+            ++free;
+    }
+    return free;
+}
+
+constexpr const char* kNewStateName = "New State";
+
+// "New State", or "New State 2", "New State 3" and on when a state has the name: a repeated name is refused.
+std::string FreeStateName(const std::vector<AIECS::AiStateTreeSource::StateText>& states)
+{
+    std::string name = kNewStateName;
+    const auto taken = [&name](const AIECS::AiStateTreeSource::StateText& state) { return state.Name == name; };
+    for (uint32 number = 2; std::any_of(states.begin(), states.end(), taken); ++number)
+        name = std::string(kNewStateName) + " " + std::to_string(number);
+    return name;
+}
+
+// Removes option `option` of the Utility state `utility` with its considerations and their curves.
+void RemoveOption(AIECS::AiStateTreeSource& source, uint16 utility, uint16 option)
+{
+    AI::OptionSet& options = source.Definition.States[utility].Utility;
+    const AI::OptionSet::Option removed = options.Options[option];
+    const auto first = options.Considerations.begin() + removed.FirstConsideration;
+    options.Considerations.erase(first, first + removed.ConsiderationCount);
+    std::vector<AIECS::AiStateTreeSource::Curve>& curves = source.States[utility].Curves;
+    const auto firstCurve = curves.begin() + removed.FirstConsideration;
+    curves.erase(firstCurve, firstCurve + removed.ConsiderationCount);
+    options.Options.erase(options.Options.begin() + option);
+    for (size_t later = option; later < options.Options.size(); ++later)
+    {
+        uint16& firstOfLater = options.Options[later].FirstConsideration;
+        firstOfLater = static_cast<uint16>(firstOfLater - removed.ConsiderationCount);
     }
 }
 
@@ -504,6 +696,17 @@ const char* ScribeDocument::KindWord(const ScribeOutlineRow& row)
     return "";
 }
 
+std::string ScribeDocument::BindingInParentheses(const char* group, const char* name)
+{
+    const std::string key = CatalogShortcutLabel(group, name);
+    return key.empty() ? std::string() : " (" + key + ")";
+}
+
+std::string ScribeDocument::UndoBindingInParentheses()
+{
+    return BindingInParentheses(kUndoShortcutGroup, kUndoShortcut);
+}
+
 std::string ScribeDocument::GetRowPath(const ScribeOutlineRow& row) const
 {
     return RowPath(m_Source, row);
@@ -517,6 +720,17 @@ std::vector<ScribeOutlineRow> ScribeDocument::BuildOutline() const
     for (uint16 state = 0; state < states.size(); ++state)
         indexOfId.InsertOrAssign(states[state].Id, state);
 
+    RegisteredNames registered;
+    std::vector<NamedInput> namedInputs;
+    if (m_Names)
+    {
+        namedInputs = m_Names->GetNamedInputs();
+        for (const NamedInput& input : namedInputs)
+            registered.Inputs.push_back(input.Name);
+        registered.Conditions = m_Names->GetConditionNames();
+        registered.Events = m_Names->GetEventTypeNames();
+    }
+
     std::vector<Row> rows;
     std::vector<size_t> stateRows;
     stateRows.reserve(states.size() + 1);
@@ -524,24 +738,18 @@ std::vector<ScribeOutlineRow> ScribeDocument::BuildOutline() const
     for (uint16 state = 0; state < states.size(); ++state)
     {
         stateRows.push_back(rows.size());
-        AddStateRows(m_Source, indexOfId, depths, state, rows);
+        AddStateRows(m_Source, namedInputs, indexOfId, depths, state, rows);
     }
     stateRows.push_back(rows.size());
     // The first row of each group is after its heading.
     const NameGroup events{"event", "transition that fires on it", rows.size() + 1,
                            rows.size() + 1 + m_Source.EventNames.size()};
-    AddNameGroup("Events", m_Source.EventNames, rows);
+    AddNameGroup("Events", m_Source.EventNames, nullptr, rows);
+    NameSignalRows(m_Source, events.First, rows);
     const NameGroup inputs{"input", "consideration that reads it", rows.size() + 1,
                            rows.size() + 1 + m_Source.InputNames.size()};
-    AddNameGroup("Inputs", m_Source.InputNames, rows);
+    AddNameGroup("Inputs", m_Source.InputNames, &namedInputs, rows);
 
-    RegisteredNames registered;
-    if (m_Names)
-    {
-        registered.Inputs = m_Names->GetInputNames();
-        registered.Conditions = m_Names->GetConditionNames();
-        registered.Events = m_Names->GetEventTypeNames();
-    }
     RefusalPlacement placement{m_Source, indexOfId, stateRows, rows, {}};
     // A name refusal of the registry with the item State is a repeated state name.
     for (size_t index = 0; index < m_Refusals.size(); ++index)
@@ -553,6 +761,7 @@ std::vector<ScribeOutlineRow> ScribeDocument::BuildOutline() const
         else
             LocateRefusal(placement, refusal, nameRefusal ? &registered : nullptr);
     }
+    MarkMissingTargets(m_Source, indexOfId, m_CompileRefused ? m_Refusals.front().Message : std::string(), rows);
     if (m_Names)
     {
         MarkUnregisteredNames(events, registered.Events, rows);
@@ -560,7 +769,70 @@ std::vector<ScribeOutlineRow> ScribeDocument::BuildOutline() const
     }
     rows.insert(rows.begin(), std::make_move_iterator(placement.ProgramRows.begin()),
                 std::make_move_iterator(placement.ProgramRows.end()));
+    uint16 noStateRow = 0;
+    for (Row& row : rows)
+        if (row.State == Row::kNoState)
+            row.Item = noStateRow++;
     return rows;
+}
+
+uint16 ScribeDocument::FindState(uint32 id) const
+{
+    const std::vector<AI::StateTreeDefinition::State>& states = m_Source.Definition.States;
+    for (uint16 state = 0; state < states.size(); ++state)
+        if (states[state].Id == id)
+            return state;
+    return Row::kNoState;
+}
+
+bool ScribeDocument::CanAddChildState(uint16 state) const
+{
+    // A state that runs a program has that program's root as its one child.
+    const bool runsProgram = state < m_Source.States.size() && !m_Source.States[state].Program.IsNull();
+    return state < m_Source.Definition.States.size() && !runsProgram &&
+           DepthOf(m_Source.Definition, state) + 1 < AI::StateTreeProgram::kMaxDepth;
+}
+
+uint16 ScribeDocument::AddChildState(uint16 parent)
+{
+    if (!CanAddChildState(parent))
+        return Row::kNoState;
+    AIECS::AiStateTreeSource edited = m_Source;
+    AI::StateTreeDefinition::State added;
+    added.Id = FreeStateId(edited.Definition);
+    added.ParentId = edited.Definition.States[parent].Id;
+    // The new state is the last child, so its option is the last option.
+    if (AI::OptionSet& options = edited.Definition.States[parent].Utility;
+        edited.Definition.States[parent].Policy == AI::StateTreePolicy::Utility)
+    {
+        AI::OptionSet::Option option;
+        option.FirstConsideration = static_cast<uint16>(options.Considerations.size());
+        options.Options.push_back(option);
+    }
+    const uint16 at = SubtreeEnd(edited.Definition, parent);
+    const uint32 id = added.Id;
+    edited.Definition.States.insert(edited.Definition.States.begin() + at, std::move(added));
+    edited.States.insert(edited.States.begin() + at, {FreeStateName(edited.States), {}});
+    Commit("Add Child State", std::move(edited));
+    return FindState(id);
+}
+
+uint16 ScribeDocument::RemoveState(uint16 state)
+{
+    if (state >= m_Source.Definition.States.size() ||
+        m_Source.Definition.States[state].ParentId == AI::StateTreeDefinition::kNoParent)
+        return 0;
+    const uint32 id = m_Source.Definition.States[state].Id;
+    AIECS::AiStateTreeSource edited = m_Source;
+    uint16 utility = Row::kNoState;
+    uint16 option = 0;
+    if (FindOptionIndex(edited.Definition, state, utility, option))
+        RemoveOption(edited, utility, option);
+    const uint16 end = SubtreeEnd(edited.Definition, state);
+    edited.Definition.States.erase(edited.Definition.States.begin() + state, edited.Definition.States.begin() + end);
+    edited.States.erase(edited.States.begin() + state, edited.States.begin() + end);
+    Commit("Remove State", std::move(edited));
+    return FindState(id) == Row::kNoState ? static_cast<uint16>(end - state) : uint16{0};
 }
 
 void ScribeDocument::RenameState(uint16 state, std::string name)
@@ -577,8 +849,12 @@ void ScribeDocument::SetEnterCondition(uint16 state, std::string_view conditionN
     if (state >= m_Source.Definition.States.size())
         return;
     AIECS::AiStateTreeSource edited = m_Source;
-    edited.Definition.States[state].EnterCondition =
+    const uint16 condition =
         conditionName.empty() ? AI::kStateTreeNone : InternName(edited.ConditionNames, conditionName);
+    // The arguments of a condition are not arguments of another condition.
+    if (condition != edited.Definition.States[state].EnterCondition && state < edited.States.size())
+        edited.States[state].EnterIfArguments.Clear();
+    edited.Definition.States[state].EnterCondition = condition;
     Commit("Set Enter Condition", std::move(edited));
 }
 
@@ -588,7 +864,9 @@ void ScribeDocument::SetTransitionEvent(uint16 state, uint16 transition, std::st
         return;
     AIECS::AiStateTreeSource edited = m_Source;
     std::vector<AI::StateTreeDefinition::Transition>& transitions = edited.Definition.States[state].Transitions;
-    if (transition >= transitions.size() || transitions[transition].Trigger != AI::StateTreeTrigger::Event)
+    // A signal row stays a signal row: the panel does not choose a signal.
+    if (transition >= transitions.size() || transitions[transition].Trigger != AI::StateTreeTrigger::Event ||
+        !AIECS::EventSignal(edited, transitions[transition].Event).IsNull())
         return;
     transitions[transition].Event = InternName(edited.EventNames, eventName);
     Commit("Set Transition Event", std::move(edited));

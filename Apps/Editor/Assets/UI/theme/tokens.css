@@ -17,7 +17,15 @@
   --ui_color_bg_field: #202020;
   --ui_color_bg_hover_alt: #242424;
   --ui_color_bg_item_hover: #2E2E2E;
+  /* The plate under the hovered row of an outline: each tree (the Hierarchy, Assets, the Settings categories, the
+     Animation window's properties) and the Scribe panel. It sits between the panel (#272727) and a selected row
+     (#333333), so a hovered row reads apart from both. */
+  --ui_color_bg_row_hover: var(--ui_color_bg_item_hover);
   --ui_color_bg_selected: #333333;
+  /* A chip's plate (an entity link): a light overlay, so it stands about 16 luma above any dark
+     surface under it (a card, a plain row, a tinted row). Under the pointer: the same step again. */
+  --ui_color_chip_plate: rgba(255, 255, 255, 0.08);
+  --ui_color_chip_plate_hover: rgba(255, 255, 255, 0.16);
   /* Backdrop for anything framing a rendered image: graph node preview plates,
      texture drop slots, the shader graph's preview panel. */
   --ui_color_bg_plate: #2A2A2C;
@@ -32,6 +40,10 @@
   --ui_color_markdown_code_block: #1A1A1A;
   --ui_color_markdown_line: #4A4A4A;
   --ui_color_markdown_table_header: var(--ui_color_bg_plate);
+  /* The plates of a drag (its ghost and a refused drop's reason; the rules are the UI module's default
+     sheet): opaque and darker than the rows they cover. */
+  --ui_color_drag_plate: #121212;
+  --ui_color_drag_plate_border: var(--ui_color_border_subtle);
 
   --ui_color_border: #272727;
   --ui_color_border_subtle: #3A3A3A;
@@ -86,8 +98,9 @@
   --ui_color_view_banner_background_hover: rgba(80, 80, 80, 0.55);
   /* The view banner pill's 1 px rim, so the plate keeps its shape on a black sky. */
   --ui_color_view_banner_border: rgba(255, 255, 255, 0.2);
-  /* The Scene View pane's view-name label ("Persp", "Top Y"): a dark, see-through plate behind the label. */
-  --ui_color_viewport_label_background: rgba(0, 0, 0, 0.28);
+  /* Every label of a view (the view name "Persp", the FPS label, the Terrain Brush's state line): a dark,
+     see-through plate behind the label, which keeps the text legible over a bright sky. */
+  --ui_color_viewport_label_background: rgba(0, 0, 0, 0.55);
   /* The settings of a switched-off component (its section body), which stay
      editable: labels and values a step down from --ui_color_text_dim and the
      panel's white, still 4.9:1 and 6.8:1 against the panel and the field plates. */
@@ -103,10 +116,6 @@
   /* Context menus only: a row's key (F2, Ctrl+D), a step under the row's resting
      text and still at least 4.5:1 over its glyph cores on the menu plate. */
   --ui_color_menu_shortcut_text: #B0B0B0;
-  /* Resting text of a .dropdown-item row — shared by dropdown popups and
-     context menus, which both build rows from that class. Hover and selected
-     rows use --ui_color_text_bright, disabled rows --ui_color_text_disabled. */
-  --ui_color_dropdown_item_text: var(--ui_color_text_dim);
   /* Default panel copy matches the normal Hierarchy row brightness. */
   --ui_color_text_primary: #BDBDBD;
   --ui_color_text_secondary: #BDBDBD;
@@ -115,6 +124,9 @@
   --ui_color_accent: #006FFF;
   --ui_color_accent_highlight: rgba(0, 111, 255, 0.3);
   --ui_color_accent_translucent: rgba(0, 111, 255, 0.2);
+  /* The fill of the active tool: the accent at half strength. Keep its red, green and blue equal
+     to --ui_color_accent. */
+  --ui_color_accent_tool_active: rgba(0, 111, 255, 0.5);
   --ui_color_accent_green: #4CAF50;
   /* Prefab instances in the Hierarchy: the glyph and the names. Teal, not the accent blue,
      so an instance never reads as focused or selected. Icons/PrefabAsset.svg has the same color. */
@@ -194,6 +206,22 @@
   --ui_color_mixed_indicator: #888888;
   /* The wash behind an error notice: the badge's red over the panel, as the warning wash is amber. */
   --ui_color_error_background: rgba(209, 52, 56, 0.14);
+  /* The state pill (.inspector-state-pill): text on a fill per kind of state. Done is green, busy is
+     blue, waiting is gray, needs a decision is amber, failed is red. */
+  --ui_color_state_done_text: #D6F5DD;
+  --ui_color_state_done_fill: #2E5A38;
+  --ui_color_state_busy_text: #D0E4FF;
+  --ui_color_state_busy_fill: #2A4360;
+  /* The border of a busy pill on a selected row: the mid tone between the busy text and fill. */
+  --ui_color_state_busy_border: #8FA5C0;
+  --ui_color_state_waiting_text: #C9C9C9;
+  --ui_color_state_waiting_fill: #3A3A3A;
+  --ui_color_state_attention_text: #2A2200;
+  --ui_color_state_attention_fill: #D9A039;
+  --ui_color_state_failed_text: #FFE5E5;
+  --ui_color_state_failed_fill: #A8343A;
+  /* The plate of a row in an inspector list (the LOD tab's submesh rows, a model's far forms). */
+  --ui_color_list_row_background: rgba(0, 0, 0, 0.13);
   /* A layer that sits over scrolled content casts this along its top edge (the AI
      Assistant's input pane over its conversation). */
   --ui_shadow_layer_above: 0 -4px 10px rgba(0, 0, 0, 0.15);

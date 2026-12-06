@@ -90,57 +90,37 @@ namespace Engine::Renderer
 {
 using namespace ::GameEngine::Rendering;
 
-// Build per-view LOD selection params from a resolved camera. Disables LOD
-// (forces LOD0) for editor 2D ortho views (cameraPos.w == 1). projScaleY is
-// |proj[1][1]| — the focal term used to estimate the
-// bounding sphere's screen-space coverage in draw_command_scatter.comp. The
-// SSE scales convert that coverage into projected-error pixels for the
-// SSE-normalized threshold slots (MeshLODThresholds.h); shadow buckets pass
-// their camera view's scales so shadow and view silhouettes pick the same
-// level under the same budget.
-static Rendering::GPUDrawStreamBuilder::ViewLODParams MakeViewLODParams(
-    const Rendering::CameraData& cam, float globalBias, uint32_t forceLevel,
-    float smallCullCoverage, RenderServices::ViewSseScales sseScales, float crossfadeDuration,
-    float lodHysteresisBand)
+ViewSseScales RenderServices::ComputeViewSseScales(Rendering::ViewId viewId) const
 {
-    Rendering::GPUDrawStreamBuilder::ViewLODParams p{};
-    p.cameraPos = CameraEyeRelativeToOrigin(cam);
-    p.originSector = CameraRenderOriginSector(cam);
-    const bool is2DOrtho = cam.cameraPos.w == 1.0f;
-    p.projScaleY    = is2DOrtho ? 0.0f : std::abs(cam.proj[1][1]);
-    p.lodBiasGlobal = globalBias;
-    p.forceLod      = forceLevel;
-    p.smallCullCoverage = smallCullCoverage;
-    p.sseThresholdToCoverage      = sseScales.Default;
-    p.sseThresholdToCoverageTight = sseScales.Tight;
-    p.crossfadeDuration           = crossfadeDuration;
-    p.lodHysteresisBand           = lodHysteresisBand;
-    return p;
-}
-
-RenderServices::ViewSseScales RenderServices::ComputeViewSseScales(
-    Rendering::ViewId viewId) const
-{
-    // Last published world-pass render-target height (one frame stale across
-    // a resize; 0 before the first world pass falls back inside
-    // LodSseThresholdToCoverage). The budget is spent in render-target pixels, so
-    // a reduced-scale view budgets in its render resolution.
-    const auto* pv = m_ViewRegistry.FindPerView(viewId);
-    const uint32_t viewportH = pv ? pv->WorldViewportHeight : 0u;
+    // The last published world-pass render-target height: one frame stale across a resize, and 0
+    // before the first world pass, which falls back inside LodSseThresholdToCoverage. The budget is
+    // spent in render-target pixels, so a reduced-scale view budgets in its render resolution.
+    const uint32_t viewportH = m_ViewRegistry.GetViewWorldViewportHeight(viewId);
     // The view's class selects the budget override layered over the global
     // budget. A view with no registered desc (tools, tests) and a class whose
     // override is disabled both spend the global budget unchanged.
     const Rendering::ViewDesc* desc = m_ViewRegistry.FindViewDesc(viewId);
-    const float budgetPx =
-        desc != nullptr
-            ? Rendering::ResolveLodBudgetPx(
-                  m_LODErrorBudgetPx,
-                  m_LODViewBudgetOverrides[static_cast<size_t>(desc->purpose)])
-            : m_LODErrorBudgetPx;
+    if (desc != nullptr)
+        return ComputeClassSseScales(desc->purpose, viewportH);
+    return ComputeSseScalesForBudget(viewportH, m_LODErrorBudgetPx);
+}
+
+ViewSseScales RenderServices::ComputeClassSseScales(Rendering::ViewPurpose purpose, uint32_t viewportHeightPx) const
+{
+    return ComputeSseScalesForBudget(
+        viewportHeightPx,
+        Rendering::ResolveLodBudgetPx(m_LODErrorBudgetPx, m_LODViewBudgetOverrides[static_cast<size_t>(purpose)]));
+}
+
+ViewSseScales RenderServices::ComputeSseScalesForBudget(uint32_t viewportH, float budgetPx) const
+{
     ViewSseScales scales;
     scales.Default = Rendering::LodSseThresholdToCoverage(viewportH, budgetPx);
     scales.Tight = Rendering::LodSseThresholdToCoverage(
         viewportH, budgetPx * m_LODSkinnedBudgetScale);
+    // Mode Off draws LOD0 everywhere, so no budget may coarsen it.
+    if (m_MeshGPURegistry.GetLodSelectionMode() != Rendering::LodSelectionMode::Off)
+        scales.DensityBudget = m_ViewLodPolicy.EffectiveDensityBudget(budgetPx);
     return scales;
 }
 
@@ -194,6 +174,8 @@ std::span<const uint32_t> RenderServices::MeshPoolGroupSpanForDraws() const
 void RenderServices::BuildWorldBatchKeys()
 {
     GE_CPU_PROFILE_SCOPE("RenderServices.BuildWorldBatchKeys");
+    // The extraction wave has ended: its staged caster changes join before any read.
+    m_ShadowCasterChanges.JoinStages();
     // Refresh the P2 color-class map (no-op unless the material set changed or
     // the merge flag is off) so the derived keys, the scatter color table, and
     // the scatter routing SSBO all key on one consistent per-frame snapshot.
@@ -299,7 +281,7 @@ void RenderServices::ScheduleWorldBucketerDispatches(Rendering::RenderGraph::RGF
     const ScatterGroupMaps groupMaps = MeshPoolGroupMapsForScatter();
     m_FrameRG.DrawStreamOrdering = m_DrawStreamBuilder->ScheduleUnifiedScatter(
         frame, "World", static_cast<int32_t>(Rendering::PassPhase::kEarlySetup),
-        m_FrameRG.Visibility, m_FrameRG.SceneInstances, m_FrameRG.SceneScatterHot,
+        m_FrameRG.Visibility, m_FrameRG.SceneInstances, m_FrameRG.SceneScatterHot, m_FrameRG.SceneFarSpheres,
         m_FrameRG.SceneMeshes, m_GpuScene->GetBatchRegistry(),
         m_MaterialSystem.MaterialDepthClassSpan(),
         m_MaterialSystem.MaterialColorClassSpan(), groupMaps.MeshOrdered,
@@ -320,7 +302,7 @@ PointShadowLodKey RenderServices::ResolvePointShadowLodKey(Rendering::ViewId vie
     // the light, so nothing here steps per frame and the atlas cache can key on
     // exact equality (see PointShadowLodKey).
     PointShadowLodKey k{};
-    k.Bias = m_LODGlobalBias + m_ShadowLODBias;
+    k.Bias = m_ViewLodPolicy.ShadowLodBias();
     k.ForceLevel = ResolveViewForceLOD(viewId);
     k.SelectionMode = static_cast<uint32_t>(m_MeshGPURegistry.GetLodSelectionMode());
     k.ErrorBudgetPx = m_LODErrorBudgetPx;
@@ -368,8 +350,7 @@ void RenderServices::UpdateIdleElisionFrameState()
     uint64_t content = 0;
     for (const auto& [worldId, version] : m_RenderContentVersions)
         content += version;
-    for (const auto& [worldId, changes] : m_ShadowCasterChanges)
-        content += changes.Version;
+    content += m_ShadowCasterChanges.VersionSum();
     m_IdleElision.ContentEpoch = content;
 
     uint64_t lights = 0;
@@ -393,10 +374,10 @@ void RenderServices::UpdateIdleElisionFrameState()
     //      skeletal/morph animation changes depth with no other key moving.
     //      Exact-input at the source: paused animators compare equal and
     //      keep eliding.
-    //   3. Feature-rendered depth writers that register NO producer (ocean,
-    //      CBT terrain build their draws inside their own pipeline nodes,
-    //      invisible to both the producer registry and the extraction
-    //      digest's record walk). Each reports IRenderFeature::
+    //   3. Feature-rendered depth writers (ocean, CBT terrain) that build
+    //      their draws in their own pipeline nodes or register a producer
+    //      with writesDepth false (the CBT terrain's mirror draw), invisible
+    //      to the extraction digest's record walk. Each reports IRenderFeature::
     //      WritesDynamicDepth from state its own ECS systems maintained
     //      earlier this frame, and pins the families the same way a
     //      registered depth-writing producer does. The CBT terrain reports
@@ -456,7 +437,7 @@ void RenderServices::RefreshScatterElisionContext()
     observation.RecomputeCount = tail.recomputeCount;
     // Nothing in pass DECLARATION reads the verdict: both raster passes draw the
     // tails, so no attachment's access mode depends on whether a fade is live.
-    if (ResolveCrossfadeLiveness(m_LODCrossfadeDuration, observation,
+    if (ResolveCrossfadeLiveness(m_ViewLodPolicy.GetCrossfadeDuration(), observation,
                                  m_DrawStreamBuilder->GetScatterRecomputeCount(),
                                  m_CullingFrameIndex, m_CrossfadeLiveness))
         ctx.AllowElision = false;
@@ -531,10 +512,7 @@ void RenderServices::ScheduleRTShadowMask(Rendering::RenderGraph::RGFrame& frame
     // (monotonic, so the sum is too). The TLAS is global across worlds — any
     // world's caster change must dirty it; the cascade static cache keys on
     // the same per-world signal.
-    uint64_t casterEpoch = 0;
-    for (const auto& [worldId, changes] : m_ShadowCasterChanges)
-        casterEpoch += changes.Version;
-    m_RTShadowMask->Schedule(frame, casterEpoch);
+    m_RTShadowMask->Schedule(frame, m_ShadowCasterChanges.VersionSum());
 }
 
 uint32_t RenderServices::WorldKeyForView(Rendering::ViewId viewId) const
@@ -604,17 +582,10 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
                                    const Rendering::GPUDrawStreamBuilder::ViewLODParams*
                                        lodOverride = nullptr)
     {
-        // Per-view LOD params; cascade and spot/area shadow slices reuse the
-        // view's camera so color and shadow silhouettes pick the same level by
-        // default. The shadow bias would let shadow maps render coarser LODs
-        // than the view (negative log2 coverage = earlier switch to lower
-        // detail), but its only writer today is the set_lod debug handler, so it
-        // is 0 in every shipped path — see that handler for why a negative value
-        // is not a free win. Point-shadow faces do NOT reuse the camera: they
-        // pass an override built from the light, and take this same bias through
-        // it.
+        // Cascade, spot and area slices select from the view's camera under the policy's shadow
+        // rules. Point-shadow faces select from their light: they pass an override that takes
+        // the same shadow bias (ResolvePointShadowLodKey).
         const bool isShadowBucket = cascadeIdx != Rendering::GPUDrawStreamBuilder::kCascadeIndexNone;
-        const float bucketBias = m_LODGlobalBias + (isShadowBucket ? m_ShadowLODBias : 0.0f);
 
         Rendering::GPUDrawStreamBuilder::SliceRegistration s{};
         s.viewId                 = static_cast<uint32_t>(viewId);
@@ -625,24 +596,25 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
         s.visibilityOffsetBytes  = visOffsetBytesForView(viewId, cascadeIdx);
         s.disableVisibilityCheck = !hasVisRangeForCascade(viewId, cascadeIdx);
         s.viewWorldKey           = worldKeyForView(viewId);
-        // Shadow buckets never small-object cull: a culled caster's shadow can
-        // be far larger than the caster's own on-screen coverage.
-        // Shadow buckets never crossfade either: a dithered caster punches holes
-        // in its shadow map, which PCF averages into a uniformly lighter shadow
-        // — a larger artifact than the silhouette snap the fade would hide.
-        // Point-shadow face overrides are shadow slices too: MakePointFaceLodParams
-        // leaves the crossfade duration at its zero default.
-        // They also take no LOD dwell band — the measured thrash is a camera-view
-        // effect, and a per-cascade history would multiply the persistent buffers
-        // by the slice count (point lights alone are 6 faces each).
-        s.lod = lodOverride
-                    ? *lodOverride
-                    : MakeViewLODParams(m_ViewRegistry.ResolveCameraData(viewId), bucketBias,
-                                        ResolveViewForceLOD(viewId),
-                                        isShadowBucket ? 0.0f : m_SmallObjectCullCoverage,
-                                        ComputeViewSseScales(viewId),
-                                        isShadowBucket ? 0.0f : m_LODCrossfadeDuration,
-                                        isShadowBucket ? 0.0f : m_LODHysteresisBand);
+        const Rendering::CameraData& camera = m_ViewRegistry.ResolveCameraData(viewId);
+        // A directional cascade's fit this frame: its shadow texel and its frozen eye.
+        const ShadowMapRenderFeature* shadowFeature =
+            isShadowBucket && cascadeIdx < kMaxShadowCascades ? GetFeature<ShadowMapRenderFeature>() : nullptr;
+        const CascadeFrameData* cascadeFit = shadowFeature ? shadowFeature->GetCachedFrameData(viewId) : nullptr;
+        if (cascadeFit && cascadeIdx >= cascadeFit->NumCascades)
+            cascadeFit = nullptr;
+        if (lodOverride)
+            s.lod = *lodOverride;
+        else if (isShadowBucket)
+            s.lod = m_ViewLodPolicy.ShadowSlice(
+                camera, ResolveViewForceLOD(viewId), ComputeViewSseScales(viewId),
+                m_ViewRegistry.GetViewWorldViewportHeight(viewId), cascadeIdx,
+                cascadeFit ? ShadowMapRenderFeature::WorldPerTexel(cascadeFit->OrthoHalfExtent[cascadeIdx],
+                                                                   shadowFeature->GetConfig().Resolution)
+                           : 0.0f);
+        else
+            s.lod = m_ViewLodPolicy.CameraSlice(camera, ResolveViewForceLOD(viewId), ComputeViewSseScales(viewId),
+                                                m_ViewRegistry.GetViewWorldViewportHeight(viewId), /*dwellBand=*/true);
         // The deforming-motion producer reads this view's rendered level and
         // phase history for per-instance validity, so the camera slices of a
         // view keep it. Shadow buckets never do: no producer draws into a
@@ -654,38 +626,31 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
         // static-cache key holds via CullCameraViewProj), so a retained layer
         // and a hypothetical re-render pick identical LODs and the cache's
         // skip contract stays exact under camera motion.
+        if (cascadeFit && shadowFeature->IsFitFreezeEnabled())
+            ViewLodPolicy::UseFrozenCascadeEye(s.lod, cascadeFit->LodCameraPos[cascadeIdx],
+                                               cascadeFit->LodOriginSector[cascadeIdx],
+                                               cascadeFit->LodProjection[cascadeIdx]);
+        // The cascade that keeps a static caster layer also writes each caster to the block of its class.
         if (isShadowBucket && cascadeIdx < kMaxShadowCascades)
         {
-            if (const auto* feature = GetFeature<ShadowMapRenderFeature>();
-                feature && feature->IsFitFreezeEnabled())
-            {
-                if (const CascadeFrameData* fd = feature->GetCachedFrameData(viewId);
-                    fd && cascadeIdx < fd->NumCascades)
-                {
-                    s.lod.cameraPos.x = fd->LodCameraPos[cascadeIdx].x;
-                    s.lod.cameraPos.y = fd->LodCameraPos[cascadeIdx].y;
-                    s.lod.cameraPos.z = fd->LodCameraPos[cascadeIdx].z;
-                    // The frozen eye is a world position: the scatter composes centers against sector (0,0,0).
-                    s.lod.originSector = Mathematics::Vector3Int{0, 0, 0};
-                    const bool is2DOrtho = fd->LodCameraPos[cascadeIdx].w == 1.0f;
-                    s.lod.projScaleY = is2DOrtho ? 0.0f : fd->LodProjScaleY[cascadeIdx];
-                }
-            }
+            const auto* feature = GetFeature<ShadowMapRenderFeature>();
+            if (const Rendering::ViewDesc* viewDesc = m_ViewRegistry.FindViewDesc(viewId); feature && viewDesc)
+                s.splitsCasterClasses = feature->KeepsStaticCasterLayer(*viewDesc, cascadeIdx);
         }
         m_DrawStreamBuilder->RegisterSlice(s);
     };
 
     for (const auto& view : m_ViewRegistry.GetViews())
     {
-        // A view with no active layer (asleep, or on no layer) gets no slice: the
-        // culling loop skips it too, and its pipeline declares only its clear and
-        // sky. A cull-less slice would still scatter every instance of its world.
-        if (view.ActiveRenderLayerMask() == Rendering::RenderLayerMask::None())
+        // A view that the culling loop skips gets no slice. A cull-less slice would
+        // still scatter every instance of its world.
+        if (!view.DrawsWorld())
             continue;
 
-        // Main-view / thumbnail / picking slice (cascadeIndex = none).
-        registerViewBatches(view.id,
-                            Rendering::GPUDrawStreamBuilder::kCascadeIndexNone);
+        // Main-view / picking slice (cascadeIndex = none). A view whose owner schedules its
+        // own color scatter gets none here: the owner's later call is the slice its passes read.
+        if (!view.schedulesOwnScatter)
+            registerViewBatches(view.id, Rendering::GPUDrawStreamBuilder::kCascadeIndexNone);
 
         // Per-cascade dispatches. ShadowMapRenderFeature::OnScheduleCulling
         // submits one CascadeCullingGroup per shadow view; GPUCullingPipeline
@@ -709,7 +674,7 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
         // M1: one batch slice per (slot, face) that the cull scheduler produced a
         // visibility range for (same shared atlas assignment; ScheduleCulling ran
         // earlier, so hasVisRangeForCascade reflects the scheduled slices).
-        if (HasShadowCasters(view.id))
+        if (ViewNeedsPunctualShadowSlices(view))
         {
             const auto& assignment = EnsurePointShadowAssignment(
                 view.id, view.worldId, m_ViewRegistry.ResolveCameraData(view.id));
@@ -730,7 +695,7 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
                 // Light-relative selection: all six faces of a slot share one
                 // params block (same light, same tile), so build it per slot.
                 const Rendering::GPUDrawStreamBuilder::ViewLODParams faceLod =
-                    MakePointFaceLodParams(fi.position - Mathematics::WorldPosition{}, fi.tileResolution, lodKnobs);
+                    MakePointFaceLodParams(fi.position, fi.tileResolution, lodKnobs);
                 for (uint32_t face = 0; face < kPointShadowFaceCount; ++face)
                 {
                     if ((fi.faceMask & (1u << face)) == 0u)
@@ -761,28 +726,23 @@ bool RenderServices::ScheduleBucketerDispatchesForViewSlices(
     namespace RenderGraph = Rendering::RenderGraph;
     if (cascadeIndices.empty())
         return false;
+    assert(m_ViewRegistry.FindViewDesc(viewId) && m_ViewRegistry.FindViewDesc(viewId)->schedulesOwnScatter
+           && "a view that schedules its own scatter must say so: call Views().SetViewSchedulesOwnScatter(view) "
+              "where the view is allocated, or the world scatter scatters it a second time");
 
-    // Compat profile: the scatter's records are only reachable through a device
-    // address, so there are no bucketer dispatches to schedule — this view's
-    // recorders draw from the CPU instance lists, which need nothing from here.
-    // That is success, not deferral: the return contract is "this view's draws
-    // will be delivered this frame", and both callers (probe capture, model
-    // thumbnails) treat false as defer-and-retry. Returning false here parked
-    // them in a permanent re-arm loop on WebGPU — the env cube never left its
-    // seed, which read as a white washed scene with dead reflections.
+    // Compat profile: the scatter's records are reachable only through a device address, so the view's
+    // recorders draw from the CPU instance lists. That is success: true means "this view's draws are
+    // delivered this frame", and every caller treats false as defer-and-retry.
     if (m_Profile.IsCompat())
         return true;
 
-    // RenderGraph twin of the old arm above — same mid-frame seam: the thumbnail
-    // handler extracts into the window's frame AFTER BuildFrameGraph ran, so
-    // a second idempotent GPUScene flush is load-bearing (see the old arm's
-    // rationale) and the buffers must be re-resolved post-flush.
+    // An owner can change its world after the frame's first flush (a thumbnail lane extracts after
+    // BuildFrameGraph), so this call flushes the scene again and re-resolves the buffers after the flush.
     if (!m_DrawStreamBuilder || !m_GpuScene || !m_GpuCullingPipeline)
         return false;
 
-    // The spine must have stamped THIS frame incarnation (owner or non-owner
-    // path) — no-spine frames (old-arm excursions) refuse and the caller
-    // defers the render rather than baking a blank or garbage-skinned slot.
+    // The spine must have stamped THIS frame incarnation (owner or non-owner path). A frame without
+    // the spine refuses, and the caller defers the render instead of baking a blank or badly skinned slot.
     if (!m_FrameRG.For.IsFor(frame))
         return false;
 
@@ -836,20 +796,12 @@ bool RenderServices::ScheduleBucketerDispatchesForViewSlices(
         return false;
     };
 
-    // One Color-table slice per requested cascade index, all selecting LODs
-    // from the view's camera; the scatter resolves batches from the table.
-    // APPENDS to the app frame's arena (BeginArenaFrame ran on the spine).
-    // No dwell band on utility views (planar reflection, raster depth capture,
-    // probe faces): they have no measured pop to fix. Note the World spine also
-    // registers a cascade-None slice for every view with an active layer, so a utility
-    // view registering cascade None here ends up with two slices under one
-    // range-map key; whichever call runs later wins the published range. A
-    // fan-out (probe faces at their own indices) never collides with it.
-    // Keeping these band-less means the utility path adds no history of its
-    // own, but it does not by itself guarantee a stateless pick for these views.
-    const Rendering::GPUDrawStreamBuilder::ViewLODParams lod = MakeViewLODParams(
-        m_ViewRegistry.ResolveCameraData(viewId), m_LODGlobalBias, ResolveViewForceLOD(viewId),
-        m_SmallObjectCullCoverage, ComputeViewSseScales(viewId), m_LODCrossfadeDuration, 0.0f);
+    // One Color-table slice per cascade index, LODs from the view's camera, appended to the frame's arena.
+    // The view schedules its own scatter, so these are the only slices its passes read. They take no dwell
+    // band (these views have no measured pop) and no rendered-level history; the crossfade keeps its state.
+    const Rendering::GPUDrawStreamBuilder::ViewLODParams lod = m_ViewLodPolicy.CameraSlice(
+        m_ViewRegistry.ResolveCameraData(viewId), ResolveViewForceLOD(viewId), ComputeViewSseScales(viewId),
+        m_ViewRegistry.GetViewWorldViewportHeight(viewId), /*dwellBand=*/false);
     const uint32_t viewWorldKey = WorldKeyForView(viewId);
     for (const uint8_t cascadeIdx : cascadeIndices)
     {
@@ -864,15 +816,14 @@ bool RenderServices::ScheduleBucketerDispatchesForViewSlices(
         m_DrawStreamBuilder->RegisterSlice(s);
     }
 
-    char passSuffix[64];
-    std::snprintf(passSuffix, sizeof(passSuffix), "View%u", static_cast<uint32_t>(viewId));
+    const std::string passSuffix = "View" + std::to_string(static_cast<uint32_t>(viewId));
     // Captured snapshot: this arm's own FlushGPUBuffers ran above (the
     // mid-frame thumbnail seam), so the registry matches the buffer content.
     RefreshScatterElisionContext();
     const ScatterGroupMaps groupMaps = MeshPoolGroupMapsForScatter();
     const RenderGraph::RGBuffer ordering = m_DrawStreamBuilder->ScheduleUnifiedScatter(
-        frame, passSuffix, static_cast<int32_t>(Rendering::PassPhase::kEarlySetup),
-        visRG, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.Meshes,
+        frame, passSuffix.c_str(), static_cast<int32_t>(Rendering::PassPhase::kEarlySetup),
+        visRG, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.FarSpheres, sceneRG.Meshes,
         m_GpuScene->GetBatchRegistry(), m_MaterialSystem.MaterialDepthClassSpan(),
         m_MaterialSystem.MaterialColorClassSpan(), groupMaps.MeshOrdered,
         groupMaps.OrderedToGroup,
@@ -959,10 +910,9 @@ bool RenderServices::ScheduleWorldOcclusionRecoverScatterForView(
     // buffer. Sound because the two visibility slices are disjoint — phase B
     // sees only `visible && !drawnInA` — so no instance is selected twice in a
     // frame, and an instance recovered here leaves the level phase A resumes from.
-    s.lod = MakeViewLODParams(m_ViewRegistry.ResolveCameraData(viewId), m_LODGlobalBias,
-                              ResolveViewForceLOD(viewId), m_SmallObjectCullCoverage,
-                              ComputeViewSseScales(viewId), m_LODCrossfadeDuration,
-                              m_LODHysteresisBand);
+    s.lod = m_ViewLodPolicy.CameraSlice(m_ViewRegistry.ResolveCameraData(viewId), ResolveViewForceLOD(viewId),
+                                        ComputeViewSseScales(viewId), m_ViewRegistry.GetViewWorldViewportHeight(viewId),
+                                        /*dwellBand=*/true);
     // Phase B shares this view's history buffer with phase A (the comment
     // above), so it asks for it too.
     s.lod.renderedLevelHistoryRequested = true;
@@ -977,7 +927,7 @@ bool RenderServices::ScheduleWorldOcclusionRecoverScatterForView(
     const ScatterGroupMaps groupMaps = MeshPoolGroupMapsForScatter();
     const RenderGraph::RGBuffer ordering = m_DrawStreamBuilder->ScheduleUnifiedScatter(
         frame, "World.B", static_cast<int32_t>(Rendering::PassPhase::kPostProcess),
-        m_FrameRG.Visibility, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.Meshes,
+        m_FrameRG.Visibility, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.FarSpheres, sceneRG.Meshes,
         m_GpuScene->GetBatchRegistry(), m_MaterialSystem.MaterialDepthClassSpan(),
         m_MaterialSystem.MaterialColorClassSpan(), groupMaps.MeshOrdered,
         groupMaps.OrderedToGroup,
@@ -1129,8 +1079,7 @@ void RenderServices::ScheduleGpuSkinningAndRetarget(Rendering::RenderGraph::RGFr
 
 void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFrame& frame, float deltaTime)
 {
-    // Same idempotence + view loop as the old arm above (duplicated so the
-    // old path stays untouched until the step-5 delete).
+    // Runs once per app frame: a later call in the same frame returns at once.
     if (m_CullingScheduledThisFrame)
         return;
     if (m_FrameRG.For.Frame && !m_FrameRG.For.IsFor(frame))
@@ -1171,9 +1120,7 @@ void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFra
 
     for (const Rendering::ViewDesc& view : m_ViewRegistry.GetViews())
     {
-        if (view.cameraId == 0)
-            continue;
-        if (view.ActiveRenderLayerMask() == Rendering::RenderLayerMask::None())
+        if (!view.DrawsWorld())
             continue;
 
         const Rendering::CameraData* camData = findCamera(view.cameraId);
@@ -1225,19 +1172,19 @@ void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFra
         strategy->ScheduleCulling(ctx);
 
         const auto areaShadow = BuildAreaShadowFrameInfo(GetWorldLights(view.worldId));
-        if (areaShadow.valid && view.ActiveRenderLayerMask() != Rendering::RenderLayerMask::None() && HasShadowCasters(view.id))
+        if (areaShadow.valid && ViewNeedsPunctualShadowSlices(view))
         {
             s_DefaultFrustum.ScheduleCulling(MakeShadowSliceCullingContext(
                 ctx, {kAreaShadowCullingIndex, areaShadow.lightView, areaShadow.lightProj, areaShadow.lightVP,
-                      areaShadow.position - Mathematics::WorldPosition{}, areaShadow.direction, areaShadow.nearPlane, areaShadow.farPlane}));
+                      areaShadow.position, areaShadow.direction, areaShadow.nearPlane, areaShadow.farPlane}));
         }
 
         const auto spotShadow = BuildSpotShadowFrameInfo(GetWorldLights(view.worldId));
-        if (spotShadow.valid && view.ActiveRenderLayerMask() != Rendering::RenderLayerMask::None() && HasShadowCasters(view.id))
+        if (spotShadow.valid && ViewNeedsPunctualShadowSlices(view))
         {
             s_DefaultFrustum.ScheduleCulling(MakeShadowSliceCullingContext(
                 ctx, {kSpotShadowCullingIndex, spotShadow.lightView, spotShadow.lightProj, spotShadow.lightVP,
-                      spotShadow.position - Mathematics::WorldPosition{}, spotShadow.direction, spotShadow.nearPlane, spotShadow.farPlane}));
+                      spotShadow.position, spotShadow.direction, spotShadow.nearPlane, spotShadow.farPlane}));
         }
 
         // M1: schedule one cull context per (slot, face) of the SHARED atlas
@@ -1246,7 +1193,7 @@ void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFra
         // per (view, frame) — the declaration path reads the identical result, so
         // the per-face mask and slot set cannot diverge (they are one computation,
         // not two pure re-derives). Casters stay culled to the LIGHT frustum.
-        if (view.ActiveRenderLayerMask() != Rendering::RenderLayerMask::None() && HasShadowCasters(view.id))
+        if (ViewNeedsPunctualShadowSlices(view))
         {
             const auto& assignment = EnsurePointShadowAssignment(
                 view.id, view.worldId, m_ViewRegistry.ResolveCameraData(view.id));
@@ -1268,7 +1215,7 @@ void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFra
                         continue; // camera-culled face: no GPU cull context, no draws
                     s_DefaultFrustum.ScheduleCulling(MakeShadowSliceCullingContext(
                         ctx, {PointShadowCullingIndex(PointShadowSlotFaceLayer(slot, face)), fi.lightView[face],
-                              fi.lightProj, fi.lightVP[face], fi.position - Mathematics::WorldPosition{}, fi.direction[face], fi.nearPlane,
+                              fi.lightProj, fi.lightVP[face], fi.position, fi.direction[face], fi.nearPlane,
                               fi.farPlane}));
                 }
             }
@@ -1294,12 +1241,14 @@ void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFra
     const GPUScene::GPUSceneFrameRG sceneRG = scene->ImportFrameResources(frame); // dedup'd
     m_FrameRG.SceneInstances = sceneRG.Instances;
     m_FrameRG.SceneScatterHot = sceneRG.ScatterHot;
+    m_FrameRG.SceneFarSpheres = sceneRG.FarSpheres;
     m_FrameRG.SceneMeshes = sceneRG.Meshes;
     m_FrameRG.Visibility = m_GpuCullingPipeline->GetVisibilityRG();
 }
 
 void RenderServices::BuildWorldBatchKeysForView(Rendering::ViewId viewId)
 {
+    m_ShadowCasterChanges.JoinStages();
     // IMPORTANT:
     // This must NOT perform any global material/pipeline switching (e.g. Forward+ default world material),
     // otherwise editor-driven one-shot views (thumbnails, previews) can perturb Scene/Game views mid-frame.
@@ -1357,9 +1306,9 @@ void RenderServices::RaiseAnimatedVertexModifierContentSignals(Rendering::ViewId
     if (castsShadows)
     {
         entry->CastsShadows = true;
-        // Without this advance the shadow caches keep a layer at an older
-        // deformation. It names no caster spheres, so every point light
-        // refreshes; the cascade cache defers it as CasterDeformed.
+        // The shadow caches must not keep a layer at an older deformation. A point
+        // light refreshes when its last record holds a deforming caster; the cascade
+        // cache defers the change as CasterDeformed.
         NotifyShadowCasterContentChanged(view->worldId, {},
                                          ShadowCasterChangeScope::VertexDeformation);
     }

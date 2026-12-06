@@ -5,16 +5,19 @@
 // What the generator emits, and this draft with it:
 // - Per component `X`: `export interface X { ... }` with one member per reflected field, and
 //   `export declare const X: ComponentType<X>`, the value `entity.get / set / add / remove /
-//   has` take. A component marked @ge-no-add is typed `ComponentType<X> & NoAdd`, so
+//   has` take. A component marked @ge-no-add, and a struct another component's field
+//   holds, is typed `ComponentType<X> & NoAdd`, so
 //   `entity.add(X)` and `entity.remove(X)` are type errors.
 // - Member names are the reflected names in camelCase: a leading capital run is lowercased,
 //   except its last capital when a lowercase letter follows (`FovY` -> `fovY`, `MeshNameId` ->
 //   `meshNameId`, `MSAASamples` -> `msaaSamples`). The generated JSON carries both the
 //   reflected `name` and this `tsName`; the facade maps one to the other on every ABI call.
 // - Kinds: Bool -> boolean; 8 to 32-bit integers, Float and Double -> number; 64-bit
-//   integers -> bigint; Vec3 -> Vec3; Color -> Color; AssetGuid -> AssetRef; EntityHandle ->
-//   Entity | null (null is the unset handle); an enum -> a union of its C++ enumerator names; a float array whose extent is a
-//   literal 2, 3, 4, 9 or 16 -> a tuple of that length, any other array -> number[].
+//   integers -> bigint; Vec3 -> Vec3; WorldPosition -> [number, number, number] (three doubles);
+//   Color -> Color; AssetGuid -> AssetRef; EntityHandle -> Entity | null (null is the unset
+//   handle); an enum -> a union of its C++ enumerator names; a Float or Double array whose extent
+//   is a literal 2, 3, 4, 9 or 16 -> a tuple of that length; any other array -> an array of its
+//   element type.
 // - Left out: fields marked @ge-hidden or [DoNotSerialize], fields of no reflected kind (such
 //   as LocalBounds' box, which `entity.bounds` reads instead), and @ge-editor-only components.
 // - Units are the engine's: radians for angles unless a field says degrees, meters, lux when
@@ -27,13 +30,10 @@ import type { AssetRef, ComponentType, Entity, NoAdd } from './opengine';
 // Transform (Components/Transform.h). @ge-no-add: every entity has one.
 
 export interface Transform {
-    /** 4x4 local-to-parent matrix, column-major, left-handed (+X right, +Y up, +Z forward). */
-    matrix: [
-        number, number, number, number,
-        number, number, number, number,
-        number, number, number, number,
-        number, number, number, number,
-    ];
+    /** Meters, relative to the parent, as the engine's three doubles. Left-handed (+X right, +Y up, +Z forward). */
+    position: [number, number, number];
+    /** Rotation times scale: nine floats, column-major (each axis's x, y, z in turn). */
+    basis: [number, number, number, number, number, number, number, number, number];
 }
 export declare const Transform: ComponentType<Transform> & NoAdd;
 

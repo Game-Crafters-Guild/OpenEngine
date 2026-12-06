@@ -22,13 +22,15 @@ struct MetalLibraryCompileJob
 using MetalLibraryCompiler =
     std::function<void(std::span<const MetalLibraryCompileJob> jobs, std::span<const std::string> flags)>;
 
-/// What a bake did: the stages the record lists, the stages whose SPIR-V the bake found, and the
-/// stages the archive holds.
+/// What a bake did: the stages the record lists, the stages whose SPIR-V the bake found, the stages
+/// the archive holds, and one line for each stage that did not translate or compile.
 struct MetalLibraryBake
 {
     uint32_t RecordedStages = 0;
     uint32_t ResolvedStages = 0;
     uint32_t CompiledStages = 0;
+    /// The stage name and the key of each stage that has no library, with the translation error or the MSL file.
+    std::vector<std::string> FailedStages;
     std::vector<uint8_t> Archive;
 };
 

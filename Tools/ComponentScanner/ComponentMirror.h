@@ -21,9 +21,11 @@ namespace GameEngine::ComponentScanner
 //   game data         no marker                           a full mirror
 // The text after a struct's @ge-engine-internal or @ge-readonly names the system that writes the
 // component (// @ge-readonly the transform hierarchy); a refused script write names it.
-// A reflected struct that a mirrored component holds as a field is an element struct: a mirror with
-// no IComponent, whose [BuiltInComponent] names the registration its defaults come from. A component
-// with no fields (// @ge-tag) is a one-byte mirror, as C++ gives an empty struct one byte.
+// A reflected struct that a field of another component holds (ReflectedStruct::Element) is an element
+// struct. When a mirrored component reaches it through a field (directly or through another element
+// struct), it gets a mirror with no IComponent whose [BuiltInComponent] names the registration its
+// defaults come from; otherwise it gets no mirror. A component with no fields (// @ge-tag) is a
+// one-byte mirror, as C++ gives an empty struct one byte.
 //
 // Fields. Each field takes one kind; a field no kind covers refuses the component:
 //   a scalar, a Mathematics vector, quaternion or matrix, ColorLinear, ECS::EntityHandle, StringId,
@@ -78,6 +80,7 @@ enum class ComponentClass : std::uint8_t
     EngineInternal,
     EditorOnly,
     Element,
+    UnmirroredElement,
 };
 
 // True for the classes that have a mirror.

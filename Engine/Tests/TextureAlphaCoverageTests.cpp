@@ -3,6 +3,8 @@
 #include "Assets/AssetManager.h"
 #include "Assets/TextureCook.h"
 #include "EngineLogCapture.h"
+#include "TextureAlphaCoverageOracle.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/Testing/ScopedAllocationFault.h"
 #include <algorithm>
@@ -13,7 +15,11 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <limits>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -52,38 +58,22 @@ std::vector<uint8> CoverageTga(const TextureCookMipLevel& image)
     return bytes;
 }
 
-uint64 PassingTexels(const TextureCookMipLevel& image, float cutoff)
+// A sparse leaf atlas: in each 32 x 32 cell one leaf, 18 by 9 texels at alpha 255, on alpha 0.
+TextureCookMipLevel SparseLeafPattern()
 {
-    uint64 count = 0;
-    for (size_t i = 3; i < image.Bytes.size(); i += 4)
-        count += static_cast<float>(image.Bytes[i]) / 255.0f >= cutoff;
-    return count;
-}
-
-uint64 CoverageError(uint64 passing, uint64 pixels, uint64 reference, uint64 referencePixels)
-{
-    const uint64 have = passing * referencePixels, want = reference * pixels;
-    return have > want ? have - want : want - have;
-}
-
-// Independent exhaustive oracle: a uniform nonnegative alpha scale can only
-// include a suffix of the original nonzero byte values. Recount every possible
-// threshold directly from pixels; do not use the production histogram/search.
-uint64 MinimumAttainableError(const TextureCookMipLevel& ordinary, float cutoff,
-                              uint64 reference, uint64 referencePixels)
-{
-    const uint64 pixels = ordinary.Bytes.size() / 4;
-    if (cutoff == 0.0f)
-        return CoverageError(pixels, pixels, reference, referencePixels);
-    uint64 best = std::numeric_limits<uint64>::max();
-    for (uint32 threshold = 1; threshold <= 256; ++threshold)
-    {
-        uint64 count = 0;
-        for (size_t i = 3; i < ordinary.Bytes.size(); i += 4)
-            count += ordinary.Bytes[i] >= threshold;
-        best = std::min(best, CoverageError(count, pixels, reference, referencePixels));
-    }
-    return best;
+    constexpr uint32 kSize = 256, kCell = 32;
+    TextureCookMipLevel image;
+    image.Width = kSize;
+    image.Height = kSize;
+    image.Bytes.reserve(static_cast<size_t>(kSize) * kSize * 4);
+    for (uint32 y = 0; y < kSize; ++y)
+        for (uint32 x = 0; x < kSize; ++x)
+        {
+            const float dx = (float(x % kCell) - kCell / 2) / 9.0f, dy = (float(y % kCell) - kCell / 2) / 4.5f;
+            image.Bytes.insert(image.Bytes.end(), {uint8(40), uint8(120), uint8(60),
+                                                   uint8(dx * dx + dy * dy <= 1.0f ? 255 : 0)});
+        }
+    return image;
 }
 } // namespace
 
@@ -150,12 +140,218 @@ TEST(TextureAlphaCoverage, RequestedAlphaLossAndInvalidActiveInputsAreRejected)
     EXPECT_TRUE(ValidateTextureAlphaCoverageSettings(settings, true, error));
 }
 
+namespace
+{
+using MetadataList = std::vector<std::pair<std::string, std::string>>;
+
+// MaskedTextureCoverageCutoff over `metadata`, read the way ResolveTextureCookInputs reads it.
+std::optional<float> MaskDefault(const std::string& extension, const MetadataList& metadata, float materialCutoff)
+{
+    return MaskedTextureCoverageCutoff(
+        extension,
+        [&metadata](const char* key, std::string& value) {
+            const auto found = std::find_if(metadata.begin(), metadata.end(),
+                                            [key](const auto& entry) { return entry.first == key; });
+            if (found == metadata.end())
+                return false;
+            value = found->second;
+            return true;
+        },
+        materialCutoff);
+}
+
+// A color texture's metadata after an albedo bind, with `key` set to `value`.
+MetadataList ColorTextureWith(const char* key, const char* value)
+{
+    return {{kTextureUsageMetaKey, "color"}, {key, value}};
+}
+
+const MetadataList kColorTexture = {{kTextureUsageMetaKey, "color"}};
+} // namespace
+
+// The surfaces multiply the albedo slots' alpha into the opacity a Mask material cuts; no other
+// known slot carries opacity.
+TEST(TextureAlphaCoverage, OnlyTheAlbedoSlotsCarryOpacity)
+{
+    for (const char* slot : {"albedoMap", "triplanarAlbedoTop", "triplanarAlbedoSide", "triplanarAlbedoBottom"})
+        EXPECT_TRUE(IsOpacityTextureSlot(HashStringId(slot))) << slot;
+    for (const char* slot : {"emissiveMap", "normalMap", "aoMap", "metallicRoughnessMap", "heightMap", "customMask"})
+        EXPECT_FALSE(IsOpacityTextureSlot(HashStringId(slot))) << slot;
+}
+
+// A cut-out texture with no coverage choice (leaves, a fence, chain link, hair cards) takes the
+// material's cutoff, clamped to [0, 1] as the alpha test clamps it.
+TEST(TextureAlphaCoverage, AMaskDefaultTakesTheMaterialCutoffForATextureWithNoChoice)
+{
+    for (const char* extension : {".png", ".tga", ".jpg", ".psd"})
+        EXPECT_EQ(MaskDefault(extension, kColorTexture, 0.5f), 0.5f) << extension;
+    EXPECT_EQ(MaskDefault(".png", kColorTexture, 0.33f), 0.33f);
+    EXPECT_EQ(MaskDefault(".png", kColorTexture, 1.5f), 1.0f);
+    EXPECT_EQ(MaskDefault(".png", {}, 0.5f), 0.5f) << "a texture no slot has classified yet";
+    EXPECT_EQ(MaskDefault(".png", ColorTextureWith(kTextureAlphaCoverageMetaKey, ""), 0.5f), 0.5f)
+        << "an empty value is no choice";
+    for (const char* compression : {"auto", "none", "bc7"})
+        EXPECT_EQ(MaskDefault(".png", ColorTextureWith(kTextureCompressionMetaKey, compression), 0.5f), 0.5f)
+            << compression;
+}
+
+// The default never overrides a stored choice and never enables a policy the cook would refuse,
+// so no texture that loads today is refused after a Mask material binds it.
+TEST(TextureAlphaCoverage, AMaskDefaultKeepsAStoredChoiceAndNeverEnablesARefusedPolicy)
+{
+    for (const char* choice : {"0", "1"})
+        EXPECT_FALSE(MaskDefault(".png", ColorTextureWith(kTextureAlphaCoverageMetaKey, choice), 0.5f).has_value())
+            << choice;
+    for (const char* extension : {".hdr", ".ktx", ".ktx2", ".dds", ".svg"})
+        EXPECT_FALSE(MaskDefault(extension, kColorTexture, 0.5f).has_value()) << extension;
+    for (const char* compression : {"bc1", "bc4", "bc5", "bc6h"})
+        EXPECT_FALSE(MaskDefault(".png", ColorTextureWith(kTextureCompressionMetaKey, compression), 0.5f).has_value())
+            << compression;
+    EXPECT_FALSE(MaskDefault(".png", {{kTextureUsageMetaKey, "normal"}}, 0.5f).has_value());
+    EXPECT_FALSE(MaskDefault(".png", {{kTextureUsageMetaKey, "mask"}}, 0.5f).has_value());
+    EXPECT_FALSE(MaskDefault(".png", {{kTextureAlphaCoverageMetaKey, "yes"}}, 0.5f).has_value())
+        << "an invalid stored choice stays for the cook to report";
+    for (const float cutoff : {0.0f, -0.25f, std::numeric_limits<float>::quiet_NaN()})
+        EXPECT_FALSE(MaskDefault(".png", kColorTexture, cutoff).has_value()) << cutoff;
+}
+
+// A stored default takes the lowest cutoff of the Mask materials that bind it, in any order.
+TEST(TextureAlphaCoverage, AStoredDefaultMovesOnlyToALowerMaterialCutoff)
+{
+    const MetadataList storedDefault = {{kTextureUsageMetaKey, "color"},
+                                        {kTextureAlphaCoverageMetaKey, kTextureAlphaCoverageDefault},
+                                        {kTextureAlphaCutoffMetaKey, "0.5"}};
+    EXPECT_EQ(MaskDefault(".png", storedDefault, 0.4f), 0.4f);
+    EXPECT_FALSE(MaskDefault(".png", storedDefault, 0.5f).has_value());
+    EXPECT_FALSE(MaskDefault(".png", storedDefault, 0.6f).has_value());
+}
+
+// The default never refuses a texture: settings it cannot use turn it off. A person's "1" with
+// the same settings still fails, so the inspector can name the fix.
+TEST(TextureAlphaCoverage, AnUnusableDefaultTurnsOffWhereAPersonsChoiceFails)
+{
+    TextureCookSettings settings;
+    settings.Compression = TextureCookCompression::BC1;
+    std::string error;
+    EXPECT_TRUE(ResolveTextureAlphaCoverage(kTextureAlphaCoverageDefault, "0.5", false, settings, error)) << error;
+    EXPECT_FALSE(settings.PreserveAlphaCoverage);
+    EXPECT_FALSE(ResolveTextureAlphaCoverage("1", "0.5", false, settings, error));
+    settings.Compression = TextureCookCompression::BC7;
+    EXPECT_TRUE(ResolveTextureAlphaCoverage(kTextureAlphaCoverageDefault, "0.4", false, settings, error)) << error;
+    EXPECT_TRUE(settings.PreserveAlphaCoverage);
+    EXPECT_EQ(settings.AlphaCoverageCutoff, 0.4f);
+}
+
 #if defined(GE_HAVE_KTX)
 // Follow the existing cook suite's feature boundary for source-image/roundtrip
 // tests; metadata admission above remains available in minimal builds.
-TEST(TextureAlphaCoverage, EveryMipReachesNearestAttainableCoverageWithoutChangingRgbOrBase)
+namespace
 {
-    for (const auto extent : {std::array<uint32, 2>{33, 17}, {32, 16}, {17, 1}, {1, 17}, {1, 1}})
+// `level` with every alpha byte scaled by `scale` and rounded, as one uniform alpha scale writes it.
+TextureCookMipLevel ScaledAlpha(TextureCookMipLevel level, double scale)
+{
+    for (size_t i = 3; i < level.Bytes.size(); i += 4)
+        level.Bytes[i] = static_cast<uint8>(std::clamp(std::floor(level.Bytes[i] * scale + 0.5), 0.0, 255.0));
+    return level;
+}
+
+// `level` with every nonzero alpha byte one code lower.
+TextureCookMipLevel OneCodeLower(TextureCookMipLevel level)
+{
+    for (size_t i = 3; i < level.Bytes.size(); i += 4)
+        level.Bytes[i] = level.Bytes[i] > 0 ? static_cast<uint8>(level.Bytes[i] - 1) : 0;
+    return level;
+}
+
+// A dense leaf atlas: alpha 255 except one hole per 32 x 32 cell, 18 by 9 texels at alpha 0.
+TextureCookMipLevel DenseLeafPattern()
+{
+    TextureCookMipLevel image = SparseLeafPattern();
+    for (size_t i = 3; i < image.Bytes.size(); i += 4)
+        image.Bytes[i] = static_cast<uint8>(255 - image.Bytes[i]);
+    return image;
+}
+
+// The scales a test tries against the chosen one: none of them may come nearer level 0's share.
+constexpr double kOtherScales[] = {0.25, 0.5, 0.8, 1.25, 2.0, 4.0, 16.0};
+
+// The leaves of a thin (about 14 % covered) and a dense (about 60 %) ScatteredLeafPattern.
+constexpr uint32 kThinLeaves = 78;
+constexpr uint32 kDenseLeaves = 473;
+
+// The next value of a fixed LCG that advances `state`, in [0, 2^24).
+int NextScatterValue(uint32& state)
+{
+    state = state * 1664525u + 1013904223u;
+    return static_cast<int>(state >> 8);
+}
+
+// A 256 x 256 leaf atlas: `leaves` leaves, 18 by 9 texels at alpha 255, on alpha 0, at places that a
+// fixed LCG scatters with wrap. It does not repeat, so its small levels vary from texel to texel as
+// an authored atlas does.
+TextureCookMipLevel ScatteredLeafPattern(uint32 leaves)
+{
+    constexpr int kSize = 256, kHalfWidth = 9, kHalfHeight = 5;
+    constexpr float kRadiusX = 9.0f, kRadiusY = 4.5f;
+    TextureCookMipLevel image;
+    image.Width = kSize;
+    image.Height = kSize;
+    for (int texel = 0; texel < kSize * kSize; ++texel)
+        image.Bytes.insert(image.Bytes.end(), {uint8(40), uint8(120), uint8(60), uint8(0)});
+    uint32 state = 12345u;
+    for (uint32 leaf = 0; leaf < leaves; ++leaf)
+    {
+        const int centerX = NextScatterValue(state) % kSize, centerY = NextScatterValue(state) % kSize;
+        for (int dy = -kHalfHeight; dy <= kHalfHeight; ++dy)
+            for (int dx = -kHalfWidth; dx <= kHalfWidth; ++dx)
+            {
+                const float ex = dx / kRadiusX, ey = dy / kRadiusY;
+                if (ex * ex + ey * ey > 1.0f)
+                    continue;
+                const int x = (centerX + dx + kSize) % kSize, y = (centerY + dy + kSize) % kSize;
+                image.Bytes[(static_cast<size_t>(y) * kSize + x) * 4 + 3] = 255;
+            }
+    }
+    return image;
+}
+
+// The levels of `image` cooked to `output` under `settings`, decoded to RGBA8.
+std::vector<TextureCookMipLevel> CookedLevels(const TextureCookMipLevel& image, TextureCookOutput output,
+                                              const TextureCookSettings& settings)
+{
+    TextureCookInputs inputs;
+    inputs.Settings = settings;
+    inputs.ColorSpace = TextureColorSpace::SRGB;
+    const auto source = CoverageTga(image);
+    std::vector<uint8> ktx;
+    std::string error;
+    EXPECT_TRUE(CookTexture(source.data(), source.size(), "leaf.tga", ".tga", inputs, output, ktx, error)) << error;
+    TextureAsset cooked(GUID::Generate(), "leaf.ktx2");
+    EXPECT_TRUE(cooked.LoadFromData(Vector<uint8>(ktx.begin(), ktx.end())));
+    std::vector<TextureCookMipLevel> levels;
+    for (const auto& mip : cooked.GetMipChain())
+    {
+        TextureCookMipLevel level;
+        level.Width = mip.Width;
+        level.Height = mip.Height;
+        const uint8* bytes = cooked.GetPixelData() + mip.Offset;
+        if (cooked.GetFormat() == TextureFormat::BC7)
+            EXPECT_TRUE(DecodeBlockPayloadRGBA8(TextureFormat::BC7, mip.Width, mip.Height, bytes, mip.Size, level.Bytes));
+        else
+            level.Bytes.assign(bytes, bytes + mip.Size);
+        levels.push_back(std::move(level));
+    }
+    return levels;
+}
+} // namespace
+
+// Each level of the kept chain holds the sampled coverage nearest level 0's share among the
+// uniform alpha scales: never farther than the ordinary level or any other scale. RGB, level 0
+// and zero alpha stay.
+TEST(TextureAlphaCoverage, EveryMipHoldsTheSampledShareNearestLevelZeroWithoutChangingRgbOrBase)
+{
+    using TestOracle::SampledAlphaCoverage;
+    for (const auto extent : {std::array<uint32, 2>{33, 17}, {32, 16}, {65, 1}, {1, 65}, {1, 1}})
         for (const bool srgb : {false, true})
             for (const float cutoff : {0.0f, 127.0f / 255.0f, 0.5f, 128.0f / 255.0f, 0.538f, 1.0f})
             {
@@ -164,15 +360,15 @@ TEST(TextureAlphaCoverage, EveryMipReachesNearestAttainableCoverageWithoutChangi
                 SCOPED_TRACE(cutoff);
                 const auto base = CoveragePattern(extent[0], extent[1]);
                 TextureCookSettings settings;
-                const auto count = ComputeTextureCookMipCount(extent[0], extent[1], settings);
-                std::vector<TextureCookMipLevel> ordinary{base}, corrected{base};
-                ASSERT_TRUE(BuildTextureCookMipChain(ordinary, count, false, srgb, settings));
                 settings.PreserveAlphaCoverage = true;
                 settings.AlphaCoverageCutoff = cutoff;
+                const auto count = ComputeTextureCookMipCount(extent[0], extent[1], settings);
+                std::vector<TextureCookMipLevel> ordinary{base}, corrected{base};
+                ASSERT_TRUE(BuildTextureCookMipChain(ordinary, count, false, srgb, TextureCookSettings{}));
                 ASSERT_TRUE(BuildTextureCookMipChain(corrected, count, false, srgb, settings));
                 ASSERT_EQ(corrected.size(), ordinary.size());
                 EXPECT_EQ(corrected[0].Bytes, base.Bytes);
-                const uint64 reference = PassingTexels(base, cutoff), referencePixels = base.Bytes.size() / 4;
+                const double share = SampledAlphaCoverage(base, cutoff);
                 for (size_t level = 0; level < count; ++level)
                 {
                     SCOPED_TRACE(level);
@@ -190,41 +386,239 @@ TEST(TextureAlphaCoverage, EveryMipReachesNearestAttainableCoverageWithoutChangi
                         {
                             EXPECT_EQ(after.Bytes[i], 0);
                         }
-                    if (level)
-                    {
-                        EXPECT_EQ(CoverageError(PassingTexels(after, cutoff), after.Bytes.size() / 4, reference, referencePixels),
-                                  MinimumAttainableError(before, cutoff, reference, referencePixels));
-                    }
+                    if (level == 0 || cutoff == 0.0f)
+                        continue;
+                    const double kept = std::abs(SampledAlphaCoverage(after, cutoff) - share);
+                    EXPECT_LE(kept, std::abs(SampledAlphaCoverage(before, cutoff) - share) + 1e-12);
+                    for (const double scale : kOtherScales)
+                        EXPECT_LE(kept, std::abs(SampledAlphaCoverage(ScaledAlpha(before, scale), cutoff) - share) + 1e-12)
+                            << "scale " << scale;
                 }
             }
 }
 
-TEST(TextureAlphaCoverage, UniformAndTiedTailCoverageKeepsIdentityWhenEquallyGood)
+// The sparse leaf card that thinned out at distance: every level holds the sampled share nearest
+// level 0's, the levels with room for it within kShareTolerance. A level scaled up takes the
+// smallest scale that reaches its coverage: one code less on every texel falls short of it.
+TEST(TextureAlphaCoverage, ASparseLeafCardHoldsTheNearestSampledShareAtTheSmallestScale)
+{
+    using TestOracle::SampledAlphaCoverage;
+    constexpr float kCutoff = 0.5f;
+    constexpr double kShareTolerance = 0.1; // relative to level 0's share
+    // A level with this many passing texels has room for one scale to land within the tolerance.
+    // The pattern repeats one leaf per cell, so at 16 x 16 (33 passing texels) one scale reaches
+    // only 0.110 of 0.128.
+    constexpr double kRoomyLevelTexels = 64.0;
+    const auto base = SparseLeafPattern();
+    TextureCookSettings settings;
+    settings.PreserveAlphaCoverage = true;
+    settings.AlphaCoverageCutoff = kCutoff;
+    const auto count = ComputeTextureCookMipCount(base.Width, base.Height, settings);
+    std::vector<TextureCookMipLevel> ordinary{base}, corrected{base};
+    ASSERT_TRUE(BuildTextureCookMipChain(ordinary, count, false, true, TextureCookSettings{}));
+    ASSERT_TRUE(BuildTextureCookMipChain(corrected, count, false, true, settings));
+    const double share = SampledAlphaCoverage(base, kCutoff);
+    ASSERT_GT(share, 0.1);
+    for (size_t level = 1; level < count; ++level)
+    {
+        SCOPED_TRACE(level);
+        const double kept = SampledAlphaCoverage(corrected[level], kCutoff);
+        const double plain = SampledAlphaCoverage(ordinary[level], kCutoff);
+        std::cout << "sparse-leaf level=" << level << " size=" << corrected[level].Width << " ordinary=" << plain
+                  << " kept=" << kept << '\n';
+        EXPECT_LE(std::abs(kept - share), std::abs(plain - share) + 1e-12);
+        if (share * corrected[level].Width * corrected[level].Height >= kRoomyLevelTexels)
+            EXPECT_NEAR(kept, share, kShareTolerance * share);
+        if (kept > plain)
+            EXPECT_LT(SampledAlphaCoverage(OneCodeLower(corrected[level]), kCutoff), kept)
+                << "a smaller scale reaches the same coverage";
+    }
+}
+
+// A chain that keeps its coverage ends at its smallest level of 16 texels or more: a 2 x 2 or 1 x 1
+// level holds so few values that its share sits far from level 0's. The builder refuses a longer
+// count and takes the kept count whatever MipLimit is. Without coverage the chain keeps every
+// level to 1 x 1.
+TEST(TextureAlphaCoverage, AKeptChainEndsAtItsSmallestCorrectedLevel)
+{
+    struct Extent
+    {
+        uint32 Width, Height, KeptLevels;
+    };
+    TextureCookSettings ordinary, kept;
+    kept.PreserveAlphaCoverage = true;
+    for (const Extent& extent : {Extent{256, 256, 7}, {1024, 4, 7}, {19, 13, 2}, {4, 4, 1}, {3, 5, 1}})
+    {
+        SCOPED_TRACE(extent.Width);
+        SCOPED_TRACE(extent.Height);
+        EXPECT_EQ(ComputeTextureCookMipCount(extent.Width, extent.Height, kept), extent.KeptLevels);
+        EXPECT_EQ(ComputeTextureCookMipCount(extent.Width, extent.Height, ordinary),
+                  static_cast<uint32>(std::bit_width(std::max(extent.Width, extent.Height))));
+    }
+    kept.MipLimit = 3;
+    EXPECT_EQ(ComputeTextureCookMipCount(256, 256, kept), 3u);
+    kept.MipLimit = 0;
+    kept.MipsEnabled = false;
+    EXPECT_EQ(ComputeTextureCookMipCount(256, 256, kept), 1u);
+    kept.MipsEnabled = true;
+    for (const auto& card : {SparseLeafPattern(), DenseLeafPattern()})
+    {
+        const uint32 count = ComputeTextureCookMipCount(card.Width, card.Height, kept);
+        std::vector<TextureCookMipLevel> corrected{card}, longer{card};
+        ASSERT_TRUE(BuildTextureCookMipChain(corrected, count, false, true, kept));
+        EXPECT_EQ(corrected.back().Width, 4u);
+        EXPECT_EQ(corrected.back().Height, 4u);
+        std::string error;
+        EXPECT_FALSE(BuildTextureCookMipChain(longer, count + 1, false, true, kept, &error));
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(longer.size(), 1u);
+        TextureCookSettings limited = kept;
+        limited.MipLimit = 2;
+        std::vector<TextureCookMipLevel> pastTheLimit{card};
+        EXPECT_TRUE(BuildTextureCookMipChain(pastTheLimit, count, false, true, limited)) << "MipLimit does not cap it";
+    }
+}
+
+// A thin and a dense leaf atlas that keep their coverage hold level 0's trilinear alpha-test share
+// at every LOD past their last corrected level, to past where the whole chain ends, cooked
+// uncompressed and BC7: the sampler holds the last corrected level there.
+TEST(TextureAlphaCoverage, ACoverageKeptCookHoldsLevelZerosShareAtEveryLodPastItsLastCorrectedLevel)
+{
+    using TestOracle::TrilinearAlphaCoverage;
+    constexpr float kCutoff = 0.5f;
+    // Relative to level 0's share. The 4 x 4 level keeps the share of its quarter-texel samples; a
+    // sampler at any UV reads up to about 15 % from it.
+    constexpr double kShareTolerance = 0.2;
+    constexpr double kLastCorrectedLod = 6.0; // the 4 x 4 level of a 256 x 256 atlas
+    constexpr double kPastTheWholeChainLod = 9.0; // one past the 1 x 1 level
+    constexpr double kLodStep = 0.25;
+    std::vector<TextureCookOutput> outputs{TextureCookOutput::Uncompressed};
+    if (IsTextureCookEncoderAvailable())
+        outputs.push_back(TextureCookOutput::BC7);
+    TextureCookSettings settings;
+    settings.Usage = TextureCookUsage::Color;
+    settings.PreserveAlphaCoverage = true;
+    settings.AlphaCoverageCutoff = kCutoff;
+    for (const uint32 leaves : {kThinLeaves, kDenseLeaves})
+        for (const TextureCookOutput output : outputs)
+        {
+            SCOPED_TRACE(leaves);
+            SCOPED_TRACE(TextureCookOutputName(output));
+            const auto chain = CookedLevels(ScatteredLeafPattern(leaves), output, settings);
+            ASSERT_FALSE(chain.empty());
+            const double share = TrilinearAlphaCoverage(chain, 0.0, kCutoff);
+            for (double lod = kLastCorrectedLod; lod <= kPastTheWholeChainLod; lod += kLodStep)
+            {
+                const double kept = TrilinearAlphaCoverage(chain, lod, kCutoff);
+                EXPECT_NEAR(kept, share, kShareTolerance * share) << "lod " << lod;
+            }
+        }
+    if (!IsTextureCookEncoderAvailable())
+        GTEST_SKIP() << "no BC encoder compiled in: the BC7 cook was not checked";
+}
+
+// A texture that does not keep its coverage cooks its whole chain to 1 x 1, every level the shared
+// builder's ordinary level, byte for byte.
+TEST(TextureAlphaCoverage, ACookWithoutCoverageKeepsItsWholeChainByteForByte)
+{
+    const auto image = ScatteredLeafPattern(kThinLeaves);
+    TextureCookSettings settings;
+    settings.Usage = TextureCookUsage::Color;
+    const auto cooked = CookedLevels(image, TextureCookOutput::Uncompressed, settings);
+    std::vector<TextureCookMipLevel> ordinary{image};
+    ASSERT_TRUE(BuildTextureCookMipChain(ordinary, static_cast<uint32>(std::bit_width(image.Width)), false, true,
+                                         settings));
+    ASSERT_EQ(cooked.size(), ordinary.size());
+    EXPECT_EQ(cooked.back().Width, 1u);
+    for (size_t level = 0; level < cooked.size(); ++level)
+        EXPECT_EQ(cooked[level].Bytes, ordinary[level].Bytes) << "level " << level;
+}
+
+// A level of one block that no scale keeps through BC7 ships the try whose decoded coverage is
+// nearest the rule's, among all the scales that give the rule's value before encoding. The test
+// takes the first of a fixed list of noisy 8 x 8 cards whose 4 x 4 level BC7 cannot keep, and
+// where that nearest try beats the scale that changes the alpha least.
+TEST(TextureAlphaCoverage, ALevelOfOneBlockThatBC7CannotKeepShipsTheNearestDecodedTry)
+{
+    using TestOracle::SampledAlphaCoverage;
+    if (!IsTextureCookEncoderAvailable())
+        GTEST_SKIP() << "no BC encoder compiled in";
+    constexpr float kCutoff = 0.5f;
+    constexpr uint32 kCards = 64;
+    const auto decoded = [](const TextureCookMipLevel& block) {
+        std::vector<uint8> payload, rgba;
+        std::string error;
+        EXPECT_TRUE(CompressTextureCookLevel(block, false, TextureCookOutput::BC7, 0, payload, error, {}, nullptr, true))
+            << error;
+        EXPECT_TRUE(DecodeBlockPayloadRGBA8(TextureFormat::BC7, block.Width, block.Height, payload.data(),
+                                            payload.size(), rgba));
+        return TextureCookMipLevel{rgba, block.Width, block.Height};
+    };
+    for (uint32 seed = 1; seed <= kCards; ++seed)
+    {
+        auto card = CoveragePattern(8, 8);
+        uint32 state = seed * 2654435761u;
+        for (size_t i = 3; i < card.Bytes.size(); i += 4)
+        {
+            state = state * 1664525u + 1013904223u;
+            card.Bytes[i] = static_cast<uint8>(state >> 24);
+        }
+        TextureCookSettings settings;
+        std::vector<TextureCookMipLevel> ordinary{card}, corrected{card};
+        ASSERT_TRUE(BuildTextureCookMipChain(ordinary, 2, false, false, settings));
+        settings.PreserveAlphaCoverage = true;
+        settings.AlphaCoverageCutoff = kCutoff;
+        ASSERT_TRUE(BuildTextureCookMipChain(corrected, 2, false, false, settings));
+        const double rule =
+            TestOracle::NearestReachableCoverage(ordinary[1], kCutoff, SampledAlphaCoverage(card, kCutoff));
+        const std::vector<double> scales = TestOracle::ScalesGivingCoverage(ordinary[1], kCutoff, rule);
+        if (scales.empty())
+            continue;
+        // The scale of the rule nearest 1, which changes the alpha least: what the level ships
+        // without the decoded check.
+        const double nearestOne = *std::min_element(scales.begin(), scales.end(), [](double a, double b) {
+            return std::abs(a - 1.0) < std::abs(b - 1.0);
+        });
+        double nearest = -1.0;
+        for (const double scale : scales)
+        {
+            const double coverage = SampledAlphaCoverage(decoded(ScaledAlpha(ordinary[1], scale)), kCutoff);
+            const bool nearer = nearest < 0.0 || std::abs(coverage - rule) < std::abs(nearest - rule) ||
+                                (std::abs(coverage - rule) == std::abs(nearest - rule) && coverage < nearest);
+            if (nearer)
+                nearest = coverage;
+        }
+        const double unchecked = SampledAlphaCoverage(decoded(ScaledAlpha(ordinary[1], nearestOne)), kCutoff);
+        // A card pins the fallback when BC7 keeps no scale of the rule, and the nearest try is
+        // nearer than the scale that changes the alpha least.
+        if (nearest == rule || std::abs(unchecked - rule) <= std::abs(nearest - rule))
+            continue;
+        std::cout << "fallback card seed=" << seed << " rule=" << rule << " nearest=" << nearest
+                  << " unchecked=" << unchecked << std::endl;
+        EXPECT_EQ(SampledAlphaCoverage(decoded(corrected[1]), kCutoff), nearest);
+        return;
+    }
+    FAIL() << "no card of the list pins the fallback";
+}
+
+TEST(TextureAlphaCoverage, UniformCoverageKeepsIdentity)
 {
     for (uint8 alpha : {uint8(0), uint8(127), uint8(128), uint8(255)})
         for (float cutoff : {0.0f, 0.5f, 1.0f})
         {
-            auto base = CoveragePattern(8, 4);
+            auto base = CoveragePattern(16, 16);
             for (size_t i = 3; i < base.Bytes.size(); i += 4)
                 base.Bytes[i] = alpha;
             TextureCookSettings settings;
-            std::vector<TextureCookMipLevel> ordinary{base}, corrected{base};
-            ASSERT_TRUE(BuildTextureCookMipChain(ordinary, 4, false, true, settings));
             settings.PreserveAlphaCoverage = true;
             settings.AlphaCoverageCutoff = cutoff;
-            ASSERT_TRUE(BuildTextureCookMipChain(corrected, 4, false, true, settings));
+            const auto count = ComputeTextureCookMipCount(base.Width, base.Height, settings);
+            std::vector<TextureCookMipLevel> ordinary{base}, corrected{base};
+            ASSERT_TRUE(BuildTextureCookMipChain(ordinary, count, false, true, TextureCookSettings{}));
+            ASSERT_TRUE(BuildTextureCookMipChain(corrected, count, false, true, settings));
             for (size_t i = 0; i < ordinary.size(); ++i)
                 EXPECT_EQ(corrected[i].Bytes, ordinary[i].Bytes);
         }
-    auto base = CoveragePattern(2, 1);
-    base.Bytes[3] = 0;
-    base.Bytes[7] = 255;
-    TextureCookSettings settings;
-    std::vector<TextureCookMipLevel> ordinary{base}, corrected{base};
-    ASSERT_TRUE(BuildTextureCookMipChain(ordinary, 2, false, false, settings));
-    settings.PreserveAlphaCoverage = true;
-    ASSERT_TRUE(BuildTextureCookMipChain(corrected, 2, false, false, settings));
-    EXPECT_EQ(corrected[1].Bytes, ordinary[1].Bytes); // 0%/100% equally far from 50%
 }
 
 TEST(TextureAlphaCoverage, MalformedActiveChainIsRefusedBeforeMutation)
@@ -235,7 +629,7 @@ TEST(TextureAlphaCoverage, MalformedActiveChainIsRefusedBeforeMutation)
     for (int bad = 0; bad < 6; ++bad)
     {
         std::vector<TextureCookMipLevel> chain{good};
-        uint32 count = 3;
+        uint32 count = ComputeTextureCookMipCount(good.Width, good.Height, settings);
         if (bad == 0)
             chain.clear();
         if (bad == 1)
@@ -333,6 +727,7 @@ class TextureCoverageCache : public testing::Test
   protected:
     std::filesystem::path m_Root, m_SourcePath;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Assets;
     GUID m_Guid;
     size_t m_Workers = 2;
@@ -350,8 +745,9 @@ class TextureCoverageCache : public testing::Test
         m_SourcePath = m_Root / "Assets" / "leaf.tga";
         Write(CoverageTga(CoveragePattern(19, 13)));
         m_Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(m_Workers);
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_Pool);
         m_Assets = std::make_unique<AssetManager>();
-        ASSERT_TRUE(m_Assets->Initialize(m_Pool.get()));
+        ASSERT_TRUE(m_Assets->Initialize(m_ReadQueue.get()));
         AssetSourceDesc source;
         source.Alias = "project";
         source.Root = m_Root / "Assets";
@@ -371,6 +767,7 @@ class TextureCoverageCache : public testing::Test
     void TearDown() override
     {
         m_Assets.reset();
+        m_ReadQueue.reset();
         m_Pool.reset();
         std::error_code error;
         std::filesystem::remove_all(m_Root, error);
@@ -407,7 +804,8 @@ class TextureCoverageCache : public testing::Test
 };
 
 // The same project on an inline pool: an async load runs its reader and its decode on this thread.
-// CookTheSource cooks a source whose size no other buffer of a hit has, and keeps the cooked load.
+// CookTheSource cooks a source whose size no other buffer of a hit has, and keeps the cooked load. The source is
+// larger than the 64 KiB buffer a digest folds through, so only a read of the whole source asks for its size.
 class TextureCoverageCacheInline : public TextureCoverageCache
 {
   protected:
@@ -418,7 +816,7 @@ class TextureCoverageCacheInline : public TextureCoverageCache
 
     void CookTheSource()
     {
-        Write(CoverageTga(CoveragePattern(61, 37)));
+        Write(CoverageTga(CoveragePattern(131, 127)));
         m_SourceSize = static_cast<size_t>(std::filesystem::file_size(m_SourcePath));
         AssetManager::ScopedThreadAssetManager context(m_Assets.get());
         m_Cooked = std::make_unique<TextureAsset>(m_Guid, m_SourcePath);
@@ -445,33 +843,36 @@ size_t CooksTo(const std::vector<std::string>& lines, TextureCookOutput output)
 TEST_F(TextureCoverageCache, WorkerRecookRekeysCoverageCutoffAndSourceAndRetiresOldArtifact)
 {
     AssetManager::ScopedThreadAssetManager context(m_Assets.get());
-    auto cook = [&]()
+    // 19 x 13 holds five levels to 1 x 1; with coverage kept it ends at 9 x 6, its last level of
+    // 16 texels or more.
+    constexpr size_t kWholeChain = 5, kKeptChain = 2;
+    auto cook = [this](size_t levels)
     {
         TextureAsset texture(m_Guid, m_SourcePath);
         EXPECT_TRUE(texture.Load());
-        EXPECT_EQ(texture.GetMipChain().size(), 5u);
+        EXPECT_EQ(texture.GetMipChain().size(), levels);
     };
-    cook();
+    cook(kWholeChain);
     auto artifacts = Artifacts();
     ASSERT_EQ(artifacts.size(), 1u);
     const auto originalName = artifacts[0];
     const auto originalBytes = Read(originalName);
     Set(kTextureAlphaCoverageMetaKey, "0");
     Set(kTextureAlphaCutoffMetaKey, "nan");
-    cook();
+    cook(kWholeChain);
     EXPECT_EQ(Artifacts(), artifacts);
     EXPECT_EQ(Read(originalName), originalBytes);
 
     Set(kTextureAlphaCoverageMetaKey, "1");
     Set(kTextureAlphaCutoffMetaKey, ".538");
-    cook();
+    cook(kKeptChain);
     auto covered = Artifacts();
     ASSERT_EQ(covered.size(), 1u);
     EXPECT_NE(covered[0], originalName);
     EXPECT_FALSE(std::filesystem::exists(originalName));
     EXPECT_NE(Read(covered[0]), originalBytes);
     Set(kTextureAlphaCutoffMetaKey, ".9");
-    cook();
+    cook(kKeptChain);
     auto changedCutoff = Artifacts();
     ASSERT_EQ(changedCutoff.size(), 1u);
     EXPECT_NE(changedCutoff[0], covered[0]);
@@ -479,7 +880,7 @@ TEST_F(TextureCoverageCache, WorkerRecookRekeysCoverageCutoffAndSourceAndRetires
     auto edited = CoveragePattern(19, 13);
     edited.Bytes[3] = 255;
     Write(CoverageTga(edited));
-    cook();
+    cook(kKeptChain);
     auto changedSource = Artifacts();
     ASSERT_EQ(changedSource.size(), 1u);
     EXPECT_NE(changedSource[0], changedCutoff[0]);
@@ -653,6 +1054,7 @@ TEST_F(TextureCoverageCacheInline, AnAsyncCookHitsReaderReadsNoBufferOfTheSource
         {
             // The denied read escaped the inline reader, so the load never ends; teardown would wait on it.
             (void)m_Assets.release();
+            (void)m_ReadQueue.release();
             (void)m_Pool.release();
             FAIL() << "the reader read the source whole";
         }

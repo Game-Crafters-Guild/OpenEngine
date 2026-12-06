@@ -5,11 +5,15 @@
 
 #include <DetourCommon.h>
 #include <DetourNavMesh.h>
+#include <DetourNavMeshQuery.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -78,6 +82,37 @@ PlaneGeometry BuildPlane()
     return g;
 }
 
+// Appends an axis-aligned box to `geometry` so navmesh tests can place a wall obstacle.
+void AppendBox(PlaneGeometry& geometry, const Mathematics::Vector3& minimum, const Mathematics::Vector3& maximum)
+{
+    const uint32 base = geometry.VertexCount;
+    const std::array<Mathematics::Vector3, 8> corners{{
+        {minimum.x, minimum.y, minimum.z}, {maximum.x, minimum.y, minimum.z},
+        {maximum.x, minimum.y, maximum.z}, {minimum.x, minimum.y, maximum.z},
+        {minimum.x, maximum.y, minimum.z}, {maximum.x, maximum.y, minimum.z},
+        {maximum.x, maximum.y, maximum.z}, {minimum.x, maximum.y, maximum.z},
+    }};
+    for (const Mathematics::Vector3& corner : corners)
+    {
+        geometry.Vertices.push_back(corner.x);
+        geometry.Vertices.push_back(corner.y);
+        geometry.Vertices.push_back(corner.z);
+    }
+    constexpr std::array<std::array<uint32, 3>, 12> kFaces{{
+        {0, 2, 1}, {0, 3, 2}, {4, 5, 6}, {4, 6, 7},
+        {0, 1, 5}, {0, 5, 4}, {2, 3, 7}, {2, 7, 6},
+        {1, 2, 6}, {1, 6, 5}, {3, 0, 4}, {3, 4, 7},
+    }};
+    for (const auto& face : kFaces)
+    {
+        geometry.Indices.push_back(base + face[0]);
+        geometry.Indices.push_back(base + face[1]);
+        geometry.Indices.push_back(base + face[2]);
+    }
+    geometry.VertexCount += static_cast<uint32>(corners.size());
+    geometry.TriangleCount += static_cast<uint32>(kFaces.size());
+}
+
 NavMeshSettings MakeDetourSettings()
 {
     NavMeshSettings s;
@@ -105,7 +140,13 @@ PlaneGeometry InChart(const PlaneGeometry& plane, const NavMeshChart& chart)
 {
     PlaneGeometry local = plane;
     for (size_t i = 0; i < local.Vertices.size(); i += 3)
-        chart.ToChart(plane.Vertices[i], plane.Vertices[i + 1], plane.Vertices[i + 2], &local.Vertices[i]);
+    {
+        const Mathematics::Vector3 point =
+            chart.ToChart(Mathematics::WorldPosition{plane.Vertices[i], plane.Vertices[i + 1], plane.Vertices[i + 2]});
+        local.Vertices[i] = point.x;
+        local.Vertices[i + 1] = point.y;
+        local.Vertices[i + 2] = point.z;
+    }
     return local;
 }
 
@@ -186,8 +227,8 @@ TEST(DetourNavMapTests, FindPathReturnsFailedWhenNotBuilt)
     PathHandle outPath;
 
     PathRequest request;
-    request.StartX = 0.0f; request.StartZ = 0.0f;
-    request.EndX = 5.0f; request.EndZ = 5.0f;
+    request.Start.X = 0.0f; request.Start.Z = 0.0f;
+    request.End.X = 5.0f; request.End.Z = 5.0f;
 
     PathStatus status = navMap.FindPath(request, pathBuffer, outPath);
     EXPECT_EQ(status, PathStatus::Failed);
@@ -196,21 +237,21 @@ TEST(DetourNavMapTests, FindPathReturnsFailedWhenNotBuilt)
 TEST(DetourNavMapTests, IsPointNavigableReturnsFalseWhenNotBuilt)
 {
     DetourNavMap navMap;
-    EXPECT_FALSE(navMap.IsPointNavigable(1.0f, 0.0f, 1.0f, 0.5f));
+    EXPECT_FALSE(navMap.IsPointNavigable({1.0f, 0.0f, 1.0f}, 0.5f));
 }
 
 TEST(DetourNavMapTests, GetClosestNavigablePointReturnsFalseWhenNotBuilt)
 {
     DetourNavMap navMap;
-    float32 outX = 0.0f, outY = 0.0f, outZ = 0.0f;
-    EXPECT_FALSE(navMap.GetClosestNavigablePoint(1.0f, 0.0f, 1.0f, 5.0f, outX, outY, outZ));
+    Mathematics::WorldPosition out;
+    EXPECT_FALSE(navMap.GetClosestNavigablePoint({1.0f, 0.0f, 1.0f}, 5.0f, out));
 }
 
 TEST(DetourNavMapTests, RaycastReturnsFalseWhenNotBuilt)
 {
     DetourNavMap navMap;
-    float32 hitX = 0.0f, hitY = 0.0f, hitZ = 0.0f;
-    EXPECT_FALSE(navMap.Raycast(0.0f, 0.0f, 0.0f, 5.0f, 0.0f, 5.0f, hitX, hitY, hitZ));
+    Mathematics::WorldPosition hitPoint;
+    EXPECT_FALSE(navMap.Raycast({0.0f, 0.0f, 0.0f}, {5.0f, 0.0f, 5.0f}, hitPoint));
 }
 
 TEST(DetourNavMapTests, GetDebugCountsReturnZeroWhenNotBuilt)
@@ -395,7 +436,7 @@ TEST(DetourNavMapTests, AddTileRefusesBytesDetourCannotHold)
     expectRefused(Patched<dtPoly>(tile, layout.Polys, [&](dtPoly& p) { p.verts[0] = uint16(vertCount); }),
                   "a polygon of the tile names a vertex it does not have");
     expectRefused(Patched<dtPoly>(tile, layout.Polys, [&](dtPoly& p) { p.neis[0] = uint16(polyCount + 1); }),
-                  "a polygon of the tile names a neighbour it does not have");
+                  "a polygon of the tile names a neighbor it does not have");
     expectRefused(Patched<dtPolyDetail>(tile, layout.DetailMeshes,
                                         [&](dtPolyDetail& d) { d.vertBase = uint32(detailVertCount); d.vertCount = 1; }),
                   "a detail mesh of the tile lies outside its arrays");
@@ -416,6 +457,99 @@ TEST(DetourNavMapTests, InitializeRefusesARotatedChart)
     DetourNavMap navMap;
     EXPECT_FALSE(navMap.Initialize(settings, chart));
     EXPECT_FALSE(navMap.IsBuilt());
+}
+
+namespace
+{
+
+using NamedSettings = std::vector<std::pair<const char*, NavMeshSettings>>;
+
+// The test settings with no agent size, step or slope: only the cell size gives a count of cells.
+NavMeshSettings AgentlessSettings()
+{
+    NavMeshSettings settings = DetourTestHelpers::MakeDetourSettings();
+    settings.AgentRadius = 0.0f;
+    settings.AgentHeight = 0.0f;
+    settings.StepHeight = 0.0f;
+    settings.MaxSlope = 0.0f;
+    return settings;
+}
+
+// Settings with a NaN setting, a negative agent radius, or a cell that is infinite or too small, each named
+// with the setting that Recast takes no configuration of.
+NamedSettings SettingsWithANaNOrATinyCell()
+{
+    const float32 nan = std::numeric_limits<float32>::quiet_NaN();
+    NamedSettings cases;
+    NavMeshSettings settings = DetourTestHelpers::MakeDetourSettings();
+    settings.AgentRadius = -1.0f;
+    cases.emplace_back("a negative agent radius (a negative border)", settings);
+    settings = AgentlessSettings();
+    settings.CellSize = std::numeric_limits<float32>::infinity();
+    cases.emplace_back("an infinite cell and Max Slope 0 (every count is 0 cells)", settings);
+    settings = DetourTestHelpers::MakeDetourSettings();
+    settings.AgentRadius = nan;
+    cases.emplace_back("a NaN agent radius (the radius in cells)", settings);
+    settings = DetourTestHelpers::MakeDetourSettings();
+    settings.AgentHeight = nan;
+    cases.emplace_back("a NaN agent height (the height in cells)", settings);
+    settings = DetourTestHelpers::MakeDetourSettings();
+    settings.StepHeight = nan;
+    cases.emplace_back("a NaN step height (the climb and the ledge climb in cells)", settings);
+    settings = AgentlessSettings();
+    settings.CellSize = 1.0e-9f;
+    cases.emplace_back("a cell of a nanometer and no agent (the edge length, 1.2e10 cells)", settings);
+    return cases;
+}
+
+// Settings with an agent radius past int32 cells, or within int32 cells with a tile heightfield past
+// Recast's int32 cell indices.
+NamedSettings SettingsWithARadiusTooLarge()
+{
+    NamedSettings cases;
+    NavMeshSettings settings = DetourTestHelpers::MakeDetourSettings();
+    settings.AgentRadius = 1.0e30f;
+    cases.emplace_back("an agent radius of 1e30 m (the radius in cells)", settings);
+    settings.AgentRadius = 1.0e9f * settings.CellSize;
+    cases.emplace_back("an agent radius of 1e9 cells (the cells of the tile heightfield)", settings);
+    settings.AgentRadius = 2.0e9f * settings.CellSize;
+    cases.emplace_back("an agent radius of 2e9 cells (the tile heightfield's side squared, past int64)", settings);
+    return cases;
+}
+
+} // namespace
+
+TEST(DetourNavMapTests, InitializeRefusesSettingsWithACellCountNoIntegerHolds)
+{
+    const NavMeshChart chart = DetourTestHelpers::MakePlaneChart(DetourTestHelpers::MakeDetourSettings());
+    DetourNavMap navMap;
+    // Controls: the test settings, and the agentless ones at the test cell size.
+    EXPECT_TRUE(navMap.Initialize(DetourTestHelpers::MakeDetourSettings(), chart));
+    EXPECT_TRUE(navMap.Initialize(AgentlessSettings(), chart));
+    for (const NamedSettings& cases : {SettingsWithANaNOrATinyCell(), SettingsWithARadiusTooLarge()})
+        for (const auto& [name, settings] : cases)
+        {
+            EXPECT_FALSE(navMap.Initialize(settings, chart)) << name;
+            EXPECT_FALSE(navMap.IsBuilt()) << name;
+        }
+}
+
+// BuildTile is static and does not pass through Initialize: it refuses the same settings with an error.
+TEST(DetourNavMapTests, BuildTileRefusesSettingsWithACellCountNoIntegerHolds)
+{
+    const NavMeshSettings good = DetourTestHelpers::MakeDetourSettings();
+    const NavMeshChart chart = DetourTestHelpers::MakePlaneChart(good);
+    const auto plane = DetourTestHelpers::InChart(DetourTestHelpers::BuildPlane(), chart);
+    for (const NamedSettings& cases : {SettingsWithANaNOrATinyCell(), SettingsWithARadiusTooLarge()})
+        for (const auto& [name, settings] : cases)
+        {
+            NavMeshTileData tile;
+            std::string error;
+            EXPECT_FALSE(DetourNavMap::BuildTile(settings, {chart.Id, 1, 1}, DetourTestHelpers::MakePlaneInput(plane),
+                                                 tile, error))
+                << name;
+            EXPECT_FALSE(error.empty()) << name;
+        }
 }
 
 // ===========================================================================
@@ -443,8 +577,8 @@ TEST_F(DetourNavMapBuiltTest, FindPathOnFlatPlaneReturnsComplete)
 {
     PathHandle outPath;
     PathRequest request;
-    request.StartX = -5.0f; request.StartY = 0.0f; request.StartZ = -5.0f;
-    request.EndX = 5.0f; request.EndY = 0.0f; request.EndZ = 5.0f;
+    request.Start.X = -5.0f; request.Start.Y = 0.0f; request.Start.Z = -5.0f;
+    request.End.X = 5.0f; request.End.Y = 0.0f; request.End.Z = 5.0f;
     request.AgentRadius = 0.6f;
     request.AgentHeight = 2.0f;
 
@@ -456,12 +590,12 @@ TEST_F(DetourNavMapBuiltTest, FindPathOnFlatPlaneReturnsComplete)
     ASSERT_GE(pointCount, 2u) << "Path should have at least start and end";
 
     // First waypoint should be near start
-    PathPoint first = m_PathBuffer.GetPoint(outPath, 0);
+    Mathematics::WorldPosition first = m_PathBuffer.GetPoint(outPath, 0);
     EXPECT_NEAR(first.X, -5.0f, 2.0f);
     EXPECT_NEAR(first.Z, -5.0f, 2.0f);
 
     // Last waypoint should be near end
-    PathPoint last = m_PathBuffer.GetPoint(outPath, pointCount - 1);
+    Mathematics::WorldPosition last = m_PathBuffer.GetPoint(outPath, pointCount - 1);
     EXPECT_NEAR(last.X, 5.0f, 2.0f);
     EXPECT_NEAR(last.Z, 5.0f, 2.0f);
 }
@@ -471,10 +605,10 @@ TEST_F(DetourNavMapBuiltTest, PathCrossesTileBordersComplete)
     // (-8, -8) and (8, 8) sit in opposite tiles of the 2 x 2 layout.
     PathHandle outPath;
     PathRequest request;
-    request.StartX = -8.0f;
-    request.StartZ = -8.0f;
-    request.EndX = 8.0f;
-    request.EndZ = 8.0f;
+    request.Start.X = -8.0f;
+    request.Start.Z = -8.0f;
+    request.End.X = 8.0f;
+    request.End.Z = 8.0f;
     request.AgentRadius = 0.6f;
     request.AgentHeight = 2.0f;
     EXPECT_EQ(m_NavMap.FindPath(request, m_PathBuffer, outPath), PathStatus::Complete);
@@ -489,15 +623,15 @@ TEST_F(DetourNavMapBuiltTest, RemovedTileLeavesItsNeighboursPathable)
     request.AgentRadius = 0.6f;
     request.AgentHeight = 2.0f;
     // Tile (0, 0) to tile (1, 0): both still present.
-    request.StartX = -8.0f;
-    request.StartZ = -8.0f;
-    request.EndX = 8.0f;
-    request.EndZ = -8.0f;
+    request.Start.X = -8.0f;
+    request.Start.Z = -8.0f;
+    request.End.X = 8.0f;
+    request.End.Z = -8.0f;
     EXPECT_EQ(m_NavMap.FindPath(request, m_PathBuffer, outPath), PathStatus::Complete);
 
     // A destination inside the removed tile has no polygon to land on.
-    request.EndX = 8.0f;
-    request.EndZ = 8.0f;
+    request.End.X = 8.0f;
+    request.End.Z = 8.0f;
     EXPECT_EQ(m_NavMap.FindPath(request, m_PathBuffer, outPath), PathStatus::Failed);
 }
 
@@ -505,8 +639,8 @@ TEST_F(DetourNavMapBuiltTest, FindPathSameStartAndEndProducesPath)
 {
     PathHandle outPath;
     PathRequest request;
-    request.StartX = 0.0f; request.StartY = 0.0f; request.StartZ = 0.0f;
-    request.EndX = 0.0f; request.EndY = 0.0f; request.EndZ = 0.0f;
+    request.Start.X = 0.0f; request.Start.Y = 0.0f; request.Start.Z = 0.0f;
+    request.End.X = 0.0f; request.End.Y = 0.0f; request.End.Z = 0.0f;
     request.AgentRadius = 0.6f;
     request.AgentHeight = 2.0f;
 
@@ -519,8 +653,8 @@ TEST_F(DetourNavMapBuiltTest, FindPathToUnreachablePointFails)
     PathHandle outPath;
     PathRequest request;
     // Point far outside the navmesh bounds
-    request.StartX = 0.0f; request.StartY = 0.0f; request.StartZ = 0.0f;
-    request.EndX = 500.0f; request.EndY = 0.0f; request.EndZ = 500.0f;
+    request.Start.X = 0.0f; request.Start.Y = 0.0f; request.Start.Z = 0.0f;
+    request.End.X = 500.0f; request.End.Y = 0.0f; request.End.Z = 500.0f;
     request.AgentRadius = 0.6f;
     request.AgentHeight = 2.0f;
 
@@ -536,30 +670,30 @@ TEST_F(DetourNavMapBuiltTest, FindPathToUnreachablePointFails)
 TEST_F(DetourNavMapBuiltTest, IsPointNavigableOnMeshReturnsTrue)
 {
     // Center of the plane should be navigable
-    EXPECT_TRUE(m_NavMap.IsPointNavigable(0.0f, 0.0f, 0.0f, 0.5f));
+    EXPECT_TRUE(m_NavMap.IsPointNavigable({0.0f, 0.0f, 0.0f}, 0.5f));
 }
 
 TEST_F(DetourNavMapBuiltTest, IsPointNavigableOffMeshReturnsFalse)
 {
     // Way outside the mesh
-    EXPECT_FALSE(m_NavMap.IsPointNavigable(100.0f, 0.0f, 100.0f, 0.5f));
+    EXPECT_FALSE(m_NavMap.IsPointNavigable({100.0f, 0.0f, 100.0f}, 0.5f));
 }
 
 TEST_F(DetourNavMapBuiltTest, GetClosestNavigablePointOnMesh)
 {
-    float32 outX = 0.0f, outY = 0.0f, outZ = 0.0f;
-    bool found = m_NavMap.GetClosestNavigablePoint(3.0f, 0.0f, 3.0f, 5.0f, outX, outY, outZ);
+    Mathematics::WorldPosition out;
+    bool found = m_NavMap.GetClosestNavigablePoint({3.0f, 0.0f, 3.0f}, 5.0f, out);
     EXPECT_TRUE(found);
     // Should snap to a point on the navmesh near the query
-    EXPECT_NEAR(outX, 3.0f, 1.5f);
-    EXPECT_NEAR(outZ, 3.0f, 1.5f);
+    EXPECT_NEAR(out.X, 3.0f, 1.5f);
+    EXPECT_NEAR(out.Z, 3.0f, 1.5f);
 }
 
 TEST_F(DetourNavMapBuiltTest, GetClosestNavigablePointFarOffMesh)
 {
-    float32 outX = 0.0f, outY = 0.0f, outZ = 0.0f;
+    Mathematics::WorldPosition out;
     // Query point very far away with small search radius
-    bool found = m_NavMap.GetClosestNavigablePoint(500.0f, 0.0f, 500.0f, 1.0f, outX, outY, outZ);
+    bool found = m_NavMap.GetClosestNavigablePoint({500.0f, 0.0f, 500.0f}, 1.0f, out);
     EXPECT_FALSE(found);
 }
 
@@ -569,22 +703,22 @@ TEST_F(DetourNavMapBuiltTest, GetClosestNavigablePointFarOffMesh)
 
 TEST_F(DetourNavMapBuiltTest, RaycastOnOpenPlaneReturnsNoHit)
 {
-    float32 hitX = 0.0f, hitY = 0.0f, hitZ = 0.0f;
+    Mathematics::WorldPosition hitPoint;
     // Ray across the open plane — no obstacle, should reach end
-    bool hit = m_NavMap.Raycast(-3.0f, 0.0f, 0.0f, 3.0f, 0.0f, 0.0f, hitX, hitY, hitZ);
+    bool hit = m_NavMap.Raycast({-3.0f, 0.0f, 0.0f}, {3.0f, 0.0f, 0.0f}, hitPoint);
     EXPECT_FALSE(hit) << "Open plane raycast should not hit anything";
 }
 
 TEST_F(DetourNavMapBuiltTest, RaycastToEdgeOfMeshHits)
 {
-    float32 hitX = 0.0f, hitY = 0.0f, hitZ = 0.0f;
+    Mathematics::WorldPosition hitPoint;
     // Ray from center to well beyond the mesh boundary
-    bool hit = m_NavMap.Raycast(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 50.0f, hitX, hitY, hitZ);
+    bool hit = m_NavMap.Raycast({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 50.0f}, hitPoint);
     // Should hit the mesh boundary (ray leaves navigable area)
     EXPECT_TRUE(hit);
     // Hit point Z should be near the mesh edge (~9.4 after agent radius erosion)
-    EXPECT_GT(hitZ, 5.0f);
-    EXPECT_LT(hitZ, 11.0f);
+    EXPECT_GT(hitPoint.Z, 5.0f);
+    EXPECT_LT(hitPoint.Z, 11.0f);
 }
 
 // ===========================================================================
@@ -619,7 +753,7 @@ TEST_F(DetourNavMapBuiltTest, CrowdAgentAddRemoveLifecycle)
     params.MaxSpeed = 3.5f;
     params.MaxAcceleration = 8.0f;
 
-    CrowdAgentHandle agent = crowd.AddAgent(0.0f, 0.0f, 0.0f, params);
+    CrowdAgentHandle agent = crowd.AddAgent({0.0f, 0.0f, 0.0f}, params);
     EXPECT_NE(agent, kInvalidCrowdAgent);
     EXPECT_TRUE(crowd.IsAgentActive(agent));
 
@@ -640,25 +774,25 @@ TEST_F(DetourNavMapBuiltTest, CrowdAgentMovesTowardTarget)
     params.MaxSpeed = 5.0f;
     params.MaxAcceleration = 10.0f;
 
-    CrowdAgentHandle agent = crowd.AddAgent(-3.0f, 0.0f, 0.0f, params);
+    CrowdAgentHandle agent = crowd.AddAgent({-3.0f, 0.0f, 0.0f}, params);
     ASSERT_NE(agent, kInvalidCrowdAgent);
 
-    float32 initX = 0.0f, initY = 0.0f, initZ = 0.0f;
-    crowd.GetAgentPosition(agent, initX, initY, initZ);
+    Mathematics::WorldPosition init;
+    init = crowd.GetAgentPosition(agent);
 
-    crowd.SetAgentTarget(agent, 5.0f, 0.0f, 0.0f);
+    crowd.SetAgentTarget(agent, {5.0f, 0.0f, 0.0f});
 
     // 3 seconds at 60fps
     for (int i = 0; i < 180; ++i)
         crowd.Update(1.0f / 60.0f);
 
-    float32 posX = 0.0f, posY = 0.0f, posZ = 0.0f;
-    crowd.GetAgentPosition(agent, posX, posY, posZ);
+    Mathematics::WorldPosition pos;
+    pos = crowd.GetAgentPosition(agent);
     EXPECT_TRUE(crowd.IsAgentActive(agent));
 
     // Agent should have moved significantly toward target at X=5
-    EXPECT_GT(posX, 3.0f)
-        << "Agent should have reached near target. Start=" << initX << " End=" << posX;
+    EXPECT_GT(pos.X, 3.0f)
+        << "Agent should have reached near target. Start=" << init.X << " End=" << pos.X;
 
     crowd.Shutdown();
 }
@@ -674,7 +808,7 @@ TEST_F(DetourNavMapBuiltTest, CrowdManagerSetAgentParamsUpdatesAgent)
     params.MaxSpeed = 3.5f;
     params.MaxAcceleration = 8.0f;
 
-    CrowdAgentHandle agent = crowd.AddAgent(0.0f, 0.0f, 0.0f, params);
+    CrowdAgentHandle agent = crowd.AddAgent({0.0f, 0.0f, 0.0f}, params);
     ASSERT_NE(agent, kInvalidCrowdAgent);
 
     CrowdAgentParams newParams = params;
@@ -684,15 +818,20 @@ TEST_F(DetourNavMapBuiltTest, CrowdManagerSetAgentParamsUpdatesAgent)
 
     crowd.SetAgentParams(agent, newParams);
     EXPECT_TRUE(crowd.IsAgentActive(agent));
+    const CrowdAgentParams held = crowd.GetAgentParams(agent);
+    EXPECT_EQ(held.Radius, 1.0f);
+    EXPECT_EQ(held.MaxSpeed, 5.0f);
+    EXPECT_EQ(held.AvoidanceQuality, ObstacleAvoidanceQuality::Low);
+    EXPECT_EQ(held.CollisionQueryRange, 12.0f) << "0 resolves to 12 radii";
 
     // Verify agent still functions after param update
-    crowd.SetAgentTarget(agent, 3.0f, 0.0f, 0.0f);
+    crowd.SetAgentTarget(agent, {3.0f, 0.0f, 0.0f});
     for (int i = 0; i < 60; ++i)
         crowd.Update(1.0f / 60.0f);
 
-    float32 posX = 0.0f, posY = 0.0f, posZ = 0.0f;
-    crowd.GetAgentPosition(agent, posX, posY, posZ);
-    EXPECT_GT(posX, 0.5f) << "Agent should move after SetAgentParams";
+    Mathematics::WorldPosition pos;
+    pos = crowd.GetAgentPosition(agent);
+    EXPECT_GT(pos.X, 0.5f) << "Agent should move after SetAgentParams";
 
     crowd.Shutdown();
 }
@@ -706,7 +845,7 @@ TEST_F(DetourNavMapBuiltTest, CrowdManagerDoubleInitialize)
     params.Radius = 0.5f; params.Height = 2.0f;
     params.MaxSpeed = 5.0f; params.MaxAcceleration = 10.0f;
 
-    CrowdAgentHandle firstAgent = crowd.AddAgent(0.0f, 0.0f, 0.0f, params);
+    CrowdAgentHandle firstAgent = crowd.AddAgent({0.0f, 0.0f, 0.0f}, params);
     EXPECT_NE(firstAgent, kInvalidCrowdAgent);
 
     // Re-initialize (should not leak, should reset)
@@ -717,16 +856,16 @@ TEST_F(DetourNavMapBuiltTest, CrowdManagerDoubleInitialize)
     EXPECT_FALSE(crowd.IsAgentActive(firstAgent));
 
     // New agent on re-initialized crowd should work
-    CrowdAgentHandle newAgent = crowd.AddAgent(-2.0f, 0.0f, 0.0f, params);
+    CrowdAgentHandle newAgent = crowd.AddAgent({-2.0f, 0.0f, 0.0f}, params);
     ASSERT_NE(newAgent, kInvalidCrowdAgent);
 
-    crowd.SetAgentTarget(newAgent, 4.0f, 0.0f, 0.0f);
+    crowd.SetAgentTarget(newAgent, {4.0f, 0.0f, 0.0f});
     for (int i = 0; i < 120; ++i)
         crowd.Update(1.0f / 60.0f);
 
-    float32 posX = 0.0f, posY = 0.0f, posZ = 0.0f;
-    crowd.GetAgentPosition(newAgent, posX, posY, posZ);
-    EXPECT_GT(posX, 0.0f) << "Agent should move after double-init";
+    Mathematics::WorldPosition pos;
+    pos = crowd.GetAgentPosition(newAgent);
+    EXPECT_GT(pos.X, 0.0f) << "Agent should move after double-init";
 
     crowd.Shutdown();
 }
@@ -740,44 +879,263 @@ TEST_F(DetourNavMapBuiltTest, CrowdAgentVelocityAndTargetReadback)
     params.Radius = 0.5f; params.Height = 2.0f;
     params.MaxSpeed = 5.0f; params.MaxAcceleration = 10.0f;
 
-    CrowdAgentHandle agent = crowd.AddAgent(-3.0f, 0.0f, 0.0f, params);
+    CrowdAgentHandle agent = crowd.AddAgent({-3.0f, 0.0f, 0.0f}, params);
     ASSERT_NE(agent, kInvalidCrowdAgent);
 
-    crowd.SetAgentTarget(agent, 5.0f, 0.0f, 0.0f);
+    crowd.SetAgentTarget(agent, {5.0f, 0.0f, 0.0f});
 
     // Read back target
-    float32 tgtX = 0.0f, tgtY = 0.0f, tgtZ = 0.0f;
-    crowd.GetAgentTarget(agent, tgtX, tgtY, tgtZ);
-    EXPECT_NEAR(tgtX, 5.0f, 1.0f);
+    Mathematics::WorldPosition tgt;
+    tgt = crowd.GetAgentTarget(agent);
+    EXPECT_NEAR(tgt.X, 5.0f, 1.0f);
 
     // Simulate
     for (int i = 0; i < 60; ++i)
         crowd.Update(1.0f / 60.0f);
 
     // Check velocity is non-zero and in +X direction
-    float32 vx = 0.0f, vy = 0.0f, vz = 0.0f;
-    crowd.GetAgentVelocity(agent, vx, vy, vz);
-    float32 speed = std::sqrt(vx * vx + vy * vy + vz * vz);
-    EXPECT_GT(speed, 0.1f) << "Agent should have non-zero velocity";
-    EXPECT_GT(vx, 0.0f) << "Velocity should be in +X direction";
+    const Mathematics::Vector3 velocity = crowd.GetAgentVelocity(agent);
+    EXPECT_GT(velocity.Length(), 0.1f) << "Agent should have non-zero velocity";
+    EXPECT_GT(velocity.x, 0.0f) << "Velocity should be in +X direction";
 
     crowd.Shutdown();
 }
 
 TEST_F(DetourNavMapBuiltTest, GetClosestNavigablePointRejectsAABBCorner)
 {
-    float32 outX = 0.0f, outY = 0.0f, outZ = 0.0f;
+    Mathematics::WorldPosition out;
 
     // Query point far off navmesh corner -- XZ distance to nearest poly > searchRadius
     // even though each axis individually is within the AABB extent
-    bool foundTight = m_NavMap.GetClosestNavigablePoint(14.0f, 0.0f, 14.0f, 5.0f,
-                                                         outX, outY, outZ);
+    bool foundTight = m_NavMap.GetClosestNavigablePoint({14.0f, 0.0f, 14.0f}, 5.0f, out);
     EXPECT_FALSE(foundTight) << "Sphere check should reject AABB corner result";
 
     // Larger radius should succeed
-    bool foundLarge = m_NavMap.GetClosestNavigablePoint(14.0f, 0.0f, 14.0f, 10.0f,
-                                                         outX, outY, outZ);
+    bool foundLarge = m_NavMap.GetClosestNavigablePoint({14.0f, 0.0f, 14.0f}, 10.0f, out);
     EXPECT_TRUE(foundLarge);
-    EXPECT_GT(outX, 7.0f);
-    EXPECT_GT(outZ, 7.0f);
+    EXPECT_GT(out.X, 7.0f);
+    EXPECT_GT(out.Z, 7.0f);
+}
+
+TEST_F(DetourNavMapBuiltTest, CrowdManagerCountsHeldOffTimeAtAvoidanceStandOff)
+{
+    CrowdManager crowd;
+    ASSERT_TRUE(crowd.Initialize(m_NavMap, 16));
+
+    CrowdAgentParams arrivedParams;
+    arrivedParams.Radius = 0.5f;
+    arrivedParams.Height = 2.0f;
+    arrivedParams.MaxSpeed = 3.5f;
+    arrivedParams.MaxAcceleration = 8.0f;
+    const CrowdAgentHandle arrived = crowd.AddAgent({4.0f, 0.0f, 0.0f}, arrivedParams);
+    ASSERT_NE(arrived, kInvalidCrowdAgent);
+    crowd.SetAgentTarget(arrived, {4.0f, 0.0f, 0.0f});
+    crowd.Update(1.0f / 60.0f);
+    crowd.MarkAgentArrived(arrived);
+
+    // High separation weight holds the second agent at rest more than 0.5 m past contact.
+    CrowdAgentParams heldParams = arrivedParams;
+    heldParams.SeparationWeight = 4.0f;
+    const CrowdAgentHandle held = crowd.AddAgent({-2.0f, 0.0f, 0.0f}, heldParams);
+    ASSERT_NE(held, kInvalidCrowdAgent);
+    crowd.SetAgentTarget(held, {4.0f, 0.0f, 0.0f});
+
+    // A stationary agent (MaxSpeed 0) standing beside the arrived one is not held off by avoidance.
+    CrowdAgentParams frozenParams = arrivedParams;
+    frozenParams.MaxSpeed = 0.0f;
+    const CrowdAgentHandle frozen = crowd.AddAgent({2.9f, 0.0f, 0.0f}, frozenParams);
+    ASSERT_NE(frozen, kInvalidCrowdAgent);
+    crowd.SetAgentTarget(frozen, {4.0f, 0.0f, 0.0f});
+
+    float32 peakHeldOffSeconds = 0.0f;
+    float32 peakFrozenHeldOffSeconds = 0.0f;
+    for (int32 step = 0; step < 600; ++step)
+    {
+        crowd.Update(1.0f / 60.0f);
+        peakHeldOffSeconds = std::max(peakHeldOffSeconds, crowd.GetAgentHeldOffSeconds(held));
+        peakFrozenHeldOffSeconds = std::max(peakFrozenHeldOffSeconds, crowd.GetAgentHeldOffSeconds(frozen));
+    }
+
+    EXPECT_EQ(peakFrozenHeldOffSeconds, 0.0f);
+    EXPECT_GE(peakHeldOffSeconds, 0.25f)
+        << "second agent stood "
+        << (crowd.GetAgentPosition(arrived) - crowd.GetAgentPosition(held)).Length()
+        << " m from the arrived agent without accruing held-off time";
+
+    crowd.Shutdown();
+}
+
+// A walker detouring around a wall end past an arrived neighbor reduces its remaining corner-path
+// distance on every step while its straight-line distance to the goal grows, so it accrues no
+// held-off time while rounding the wall.
+TEST(DetourNavMapTests, CrowdManagerDoesNotCountHeldOffTimeWhileDetouringAroundAWall)
+{
+    DetourTestHelpers::PlaneGeometry geometry = DetourTestHelpers::BuildPlane();
+    // Keep the wall off the z = 0 tile seam so tiles link cleanly around the wall end.
+    DetourTestHelpers::AppendBox(geometry, {-6.0f, 0.0f, 1.9f}, {2.0f, 3.0f, 2.1f});
+    const NavMeshSettings settings = DetourTestHelpers::MakeDetourSettings();
+    DetourNavMap navMap;
+    ASSERT_TRUE(DetourTestHelpers::BuildAllTiles(navMap, settings, geometry));
+
+    CrowdManager crowd;
+    ASSERT_TRUE(crowd.Initialize(navMap, 16));
+
+    const Mathematics::WorldPosition goal{0.0, 0.0, 0.5};
+    CrowdAgentParams params;
+    params.Radius = 0.6f;
+    params.Height = 2.0f;
+    params.MaxSpeed = 2.5f;
+    params.MaxAcceleration = 8.0f;
+    params.SeparationWeight = 0.5f;
+
+    // An arrived neighbor stands beside the detour lane north of the wall; the detouring agent
+    // passes within touch of it while heading east toward the wall end.
+    const CrowdAgentHandle arrived = crowd.AddAgent({1.3f, 0.0f, 4.35f}, params);
+    ASSERT_NE(arrived, kInvalidCrowdAgent);
+    crowd.SetAgentTarget(arrived, goal);
+    crowd.Update(1.0f / 60.0f);
+    crowd.MarkAgentArrived(arrived);
+
+    const CrowdAgentHandle detouring = crowd.AddAgent({-0.5f, 0.0f, 3.0f}, params);
+    ASSERT_NE(detouring, kInvalidCrowdAgent);
+    crowd.SetAgentTarget(detouring, goal);
+
+    float32 peakHeldOffOnNorthSide = 0.0f;
+    for (int32 step = 0; step < 600; ++step)
+    {
+        crowd.Update(1.0f / 60.0f);
+        const Mathematics::WorldPosition position = crowd.GetAgentPosition(detouring);
+        if (position.Z > 2.0)
+            peakHeldOffOnNorthSide = std::max(peakHeldOffOnNorthSide, crowd.GetAgentHeldOffSeconds(detouring));
+    }
+
+    const Mathematics::WorldPosition endPosition = crowd.GetAgentPosition(detouring);
+    EXPECT_LT(endPosition.Z, 2.0) << "agent did not round the wall onto the goal side: ("
+                                  << endPosition.X << ", " << endPosition.Z << ")";
+    EXPECT_LT((endPosition - goal).Length(), 1.0f) << "agent did not reach the goal: ("
+                                                   << endPosition.X << ", " << endPosition.Z << ")";
+    EXPECT_EQ(peakHeldOffOnNorthSide, 0.0f)
+        << "agent accrued " << peakHeldOffOnNorthSide << " s of held-off time while detouring north of the wall";
+
+    crowd.Shutdown();
+}
+
+namespace DetourTestHelpers
+{
+namespace
+{
+
+// One tile of a strip, `tileSize` meters square at (tileX * tileSize, 0), in chart coordinates: level
+// ground and a staggered lattice of posts 0.3 m wide, 1.1 m apart. Each tile reads only its own posts
+// and those within `border` meters of it.
+PlaneGeometry PostLatticeTile(int32 tileX, float32 tileSize, float32 border)
+{
+    constexpr float32 kPostSpacing = 1.1f;
+    constexpr float32 kPostHalf = 0.15f;
+    const float32 minX = static_cast<float32>(tileX) * tileSize - border;
+    const float32 maxX = minX + tileSize + 2.0f * border;
+    PlaneGeometry tile;
+    tile.VertexCount = 4;
+    tile.TriangleCount = 2;
+    tile.Vertices = {minX, 1.0f, -border, maxX, 1.0f, -border, maxX, 1.0f, tileSize + border, minX, 1.0f, tileSize + border};
+    tile.Indices = {0, 2, 1, 0, 3, 2};
+    int32 row = 0;
+    for (float32 z = 1.0f; z < tileSize - 1.0f; z += kPostSpacing, ++row)
+    {
+        const float32 start = 2.0f + static_cast<float32>(row % 2) * 0.5f * kPostSpacing;
+        const float32 first = start + std::max(0.0f, std::ceil((minX - start) / kPostSpacing)) * kPostSpacing;
+        for (float32 x = first; x < maxX; x += kPostSpacing)
+            AppendBox(tile, {x - kPostHalf, 1.0f, z - kPostHalf}, {x + kPostHalf, 2.0f, z + kPostHalf});
+    }
+    return tile;
+}
+
+} // anonymous namespace
+} // namespace DetourTestHelpers
+
+// A route along a strip of 24 tiles through a lattice of posts crosses more than 256 polygons. The
+// path reaches its goal and reads Complete; it is not cut after its first 256 polygons.
+TEST(DetourNavMapTests, APathThroughHundredsOfPolygonsReachesItsGoal)
+{
+    NavMeshSettings settings = DetourTestHelpers::MakeDetourSettings();
+    settings.CellSize = 0.2f;
+    settings.AgentRadius = 0.2f;
+    settings.StepHeight = 0.4f;
+    constexpr int32 kTiles = 24;
+    const float32 tileSize = DetourNavMap::GetTileSize(settings);
+    NavMeshChart chart;
+    chart.Origin = Mathematics::WorldPosition{0.0, -1.0, 0.0};
+    chart.Span = tileSize * static_cast<float32>(kTiles);
+    DetourNavMap navMap;
+    ASSERT_TRUE(navMap.Initialize(settings, chart));
+    for (int32 tileX = 0; tileX < kTiles; ++tileX)
+    {
+        const DetourTestHelpers::PlaneGeometry geometry = DetourTestHelpers::PostLatticeTile(tileX, tileSize, 2.0f);
+        NavMeshTileData tile;
+        std::string error;
+        ASSERT_TRUE(
+            DetourNavMap::BuildTile(settings, {chart.Id, tileX, 0}, DetourTestHelpers::MakePlaneInput(geometry), tile, error))
+            << error;
+        ASSERT_TRUE(navMap.AddTile(tile));
+    }
+
+    PathRequest request;
+    request.Start = Mathematics::WorldPosition{0.8, 0.0, 0.5 * tileSize};
+    request.End = Mathematics::WorldPosition{chart.Span - 0.8, 0.0, 0.5 * tileSize};
+    request.AgentRadius = settings.AgentRadius;
+    request.AgentHeight = settings.AgentHeight;
+
+    // The scene holds the case: a search into 256 polygons runs out of room before the goal.
+    auto* query = static_cast<dtNavMeshQuery*>(navMap.GetDetourNavMeshQuery());
+    const dtQueryFilter filter;
+    const Mathematics::Vector3 start = chart.ToChart(request.Start);
+    const Mathematics::Vector3 end = chart.ToChart(request.End);
+    const Mathematics::Vector3 extent{1.0f, 2.0f, 1.0f};
+    dtPolyRef startRef = 0;
+    dtPolyRef endRef = 0;
+    Mathematics::Vector3 nearestStart;
+    Mathematics::Vector3 nearestEnd;
+    ASSERT_TRUE(dtStatusSucceed(query->findNearestPoly(start.v, extent.v, &filter, &startRef, nearestStart.v)));
+    ASSERT_TRUE(dtStatusSucceed(query->findNearestPoly(end.v, extent.v, &filter, &endRef, nearestEnd.v)));
+    constexpr std::size_t kPolygonsOfOneBuffer = 256;
+    std::array<dtPolyRef, kPolygonsOfOneBuffer> firstPolygons{};
+    int32 firstCount = 0;
+    const dtStatus capped = query->findPath(startRef, endRef, nearestStart.v, nearestEnd.v, &filter, firstPolygons.data(),
+                                            &firstCount, static_cast<int32>(firstPolygons.size()));
+    ASSERT_TRUE(dtStatusDetail(capped, DT_BUFFER_TOO_SMALL)) << "the route fits in 256 polygons: the scene tests nothing";
+
+    PathBuffer pathBuffer;
+    PathHandle path;
+    ASSERT_EQ(navMap.FindPath(request, pathBuffer, path), PathStatus::Complete);
+    const Mathematics::WorldPosition last = pathBuffer.GetPoint(path, pathBuffer.GetPointCount(path) - 1);
+    EXPECT_LE(std::hypot(last.X - request.End.X, last.Z - request.End.Z), settings.CellSize)
+        << "the path ends at (" << last.X << ", " << last.Z << "), short of its goal";
+}
+
+// CopyTiles gives every held tile once, ordered by chart, then row (Z), then column (X), whatever
+// the order the tiles were added in.
+TEST(DetourNavMapTests, CopyTilesGivesEachTileInChartRowAndColumnOrder)
+{
+    const NavMeshSettings settings = DetourTestHelpers::MakeDetourSettings();
+    DetourNavMap navMap;
+    ASSERT_TRUE(navMap.Initialize(settings, DetourTestHelpers::MakePlaneChart(settings)));
+    const std::array<NavTileKey, 5> added{{{0, 1, 1}, {1, 0, 0}, {0, 0, 1}, {0, 1, 0}, {0, 0, 0}}};
+    for (const NavTileKey& key : added)
+    {
+        NavMeshTileData tile;
+        tile.Key = key;
+        tile.ContentHash = static_cast<uint64>(key.Chart * 100 + key.Z * 10 + key.X);
+        ASSERT_TRUE(navMap.AddTile(tile));
+    }
+
+    std::vector<NavMeshTileData> tiles;
+    navMap.CopyTiles(tiles);
+    const std::array<NavTileKey, 5> expected{{{0, 0, 0}, {0, 1, 0}, {0, 0, 1}, {0, 1, 1}, {1, 0, 0}}};
+    ASSERT_EQ(tiles.size(), expected.size());
+    for (std::size_t index = 0; index < expected.size(); ++index)
+    {
+        EXPECT_EQ(tiles[index].Key, expected[index]) << "tile " << index;
+        EXPECT_EQ(tiles[index].ContentHash,
+                  static_cast<uint64>(expected[index].Chart * 100 + expected[index].Z * 10 + expected[index].X));
+    }
 }

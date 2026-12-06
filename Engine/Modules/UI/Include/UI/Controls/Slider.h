@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,10 @@ class Slider : public Field<float>
     // Convenience helper for configuring both ends of the range at once.
     void SetRangeValues(float start, float end);
 
+    /// Clamp, order and quantize both ends like SetRangeValues, but skip callbacks. Use for
+    /// programmatic updates that should not trigger user-facing handlers.
+    void SetRangeValuesWithoutNotify(float start, float end);
+
     // Override SetValue to apply domain clamping, discrete quantization and
     // to fire value callbacks.
     void SetValue(const float& v) override;
@@ -92,6 +97,15 @@ class Slider : public Field<float>
     // Clamp and quantize like SetValue, but skip callbacks. Use for
     // programmatic updates that should not trigger user-facing handlers.
     void SetValueWithoutNotify(const float& v) override;
+
+    /** Runs in place of ValueChanged when a pointer drag that changed the value is cancelled: Escape during the
+        drag, or a disable before the release. The slider then holds the values from before the press; the host
+        puts back what its ValueChanging previews wrote. Without it, ValueChanged runs with those values. */
+    void SetOnCancel(std::function<void()> onCancel) { m_OnCancel = std::move(onCancel); }
+
+    /** Cancels an edit that a host gesture previewed through this slider (an inspector label drag): runs the cancel
+        callback. Returns false when there is none; the caller then commits the start value. */
+    bool NotifyCancelled();
 
     // Vertical mode: track runs along Y; top = max value, bottom = min.
     void SetVertical(bool vertical);
@@ -157,7 +171,18 @@ class Slider : public Field<float>
     void ApplyPrimaryAdjustmentFromPointer(float v);
     void TouchRangeLowFromPointer(float newLow);
 
+    // Ends the drag on the release, keeping the value it reached.
+    void EndPointerDrag();
+    // A press that ends with no release: an ended pointer stream ends like a release, every other cause cancels.
+    void OnPointerCancel(PointerCancelCause cause);
+    // Ends the drag on a cancelled press, back on the values from before the press.
+    void CancelPointerDrag();
+
     bool m_PendingCommittedValueNotifications = false;
+    // Both values at the press, which a cancelled drag puts back.
+    float m_DragStartValue = 0.0f;
+    float m_DragStartRangeStart = 0.0f;
+    std::function<void()> m_OnCancel;
 
     // Domain endpoints
     float m_Min = 0.0f;

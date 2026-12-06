@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
-import { vec3Tuple } from "../schema.js";
+import { entityHandle, vec3Tuple } from "../schema.js";
 import { proxyTool } from "./proxy.js";
 
 /**
@@ -30,7 +30,7 @@ function outline() {
 function members() {
   return z.array(
     z.object({
-      entityId: z.coerce.number().optional(),
+      entityId: entityHandle().optional(),
       tag: z.string().optional(),
       mode: z.enum(["include", "exclude"]),
     }),
@@ -64,7 +64,7 @@ export const tools: ToolDef[] = [
     description:
       "One mark-up in full, as `markup`: its row, description, thread (`entries`: kind created/comment/statusChange/edit, author, time, status, text; an edit's `changes`: converted, moved, resized, rotated, renamed, reshaped, recolored, described, its `text` the name a rename gave and its `color` (#RRGGBB) the color a recolor gave) and shape (`shape`: box or sphere, center, halfExtents, rotation [x,y,z,w]; for a region `shape: \"region\"`, `outline` (the evaluated ring in world [x, z], at most 256 points, what markup_contains tests), `knots` (what markup_update takes back as outline), type, extrudeHeight, area (square meters) and perimeter (meters, every ring), both with the members applied as markup_contains tests them (a sphere's circle as its 32-gon), bounds {min, max}, groundRange {min, max} (the lowest and highest heights the region stands on, meters) and `members`: {entityId, mode, deleted, title, tag, tags, kind, footprint: {outline} or {center, radius}}; for a path `shape: \"path\"`, `points` (world [x, y, z]), type and length); beside it the scene's `revision` and the `epoch`.",
     schema: {
-      entityId: z.coerce.number().describe("The mark-up's entityId from markup_list"),
+      entityId: entityHandle().describe("The mark-up's entityId from markup_list"),
     },
   }),
 
@@ -102,7 +102,7 @@ export const tools: ToolDef[] = [
     description:
       "Change a mark-up: any of title, status (appends a status change to the thread), description, tags (free tags by name; a new name joins the project's vocabulary), color, a volume's shape (shape, center, halfExtents, rotation), a region's outline, type, extrudeHeight, members (the full list) and exclusions (new Exclude regions appended to the list), and hidden. `kind: \"region\"` converts a volume to a region, one way (a box without an outline keeps its outline from above and its height); `kind: \"path\"` with `points` (and `type`) converts a volume to a path, one way; either way the title, notes, status, color and thread stay. A region is always closed: `closed: false` is refused. A path keeps its kind and its points here (its shape, outline and volume fields are refused); the user moves them with Edit Path. Edit mark-ups through this rather than set_component. Returns the row as `markup`, the scene's `revision` and the `epoch`. Stamped Agent unless `author: \"User\"`. One undo step, whatever it changes; hidden is a view state outside it.",
     schema: {
-      entityId: z.coerce.number().describe("The mark-up's entityId"),
+      entityId: entityHandle().describe("The mark-up's entityId"),
       title: z.string().optional(),
       status: z.string().optional().describe("A status by name, e.g. \"InProgress\""),
       description: z.string().optional(),
@@ -129,9 +129,9 @@ export const tools: ToolDef[] = [
     name: "markup_comment",
     category: "scene",
     description:
-      "Add a comment to a mark-up's thread. A URL in the text (http:// or https://) shows as a link the user can open; `[[entity:N]]`, N an entityId from markup_list or get_scene_hierarchy, shows as a chip with the entity's current name that selects it on a click and has a frame glyph that frames it. Stamped Agent unless `author: \"User\"`.",
+      "Add a comment to a mark-up's thread. A URL in the text (http:// or https://) shows as a link the user can open; `[[entity:5123:1]]`, the entity's text as markup_list or get_scene_hierarchy gives it, shows as a chip with the entity's current name that selects it on a click and has a frame glyph that frames it. Stamped Agent unless `author: \"User\"`.",
     schema: {
-      entityId: z.coerce.number().describe("The mark-up's entityId"),
+      entityId: entityHandle().describe("The mark-up's entityId"),
       text: z.string().describe("The comment"),
       author: author().optional().describe("Default Agent; User only for a scripted demonstration"),
     },
@@ -143,7 +143,7 @@ export const tools: ToolDef[] = [
     description:
       "Which points lie inside a mark-up's area, by the editor's own test: for a region, (its outline or any Include member) and not any Exclude member, a member region counting its own outline only and a deleted member skipped; for a box or sphere, its outline on the ground; a path encloses no area and is refused. Heights are ignored. Returns `inside` (one true or false per point, in order) and `insideCount`. At most 8192 points per call.",
     schema: {
-      entityId: z.coerce.number().describe("The mark-up's entityId"),
+      entityId: entityHandle().describe("The mark-up's entityId"),
       points: z.array(xzPoint()).describe("World [x, z] points in meters ([x, y, z] accepted, y ignored)"),
     },
   }),
@@ -154,7 +154,7 @@ export const tools: ToolDef[] = [
     description:
       "Point the Scene View camera at a mark-up: look_at's pose over the shape's bounding sphere, from 1.8 radii unless `distance` is given. Moves the camera only; never changes the window focus.",
     schema: {
-      entityId: z.coerce.number().describe("The mark-up's entityId"),
+      entityId: entityHandle().describe("The mark-up's entityId"),
       direction: vec3Tuple().optional().describe("From the camera toward the mark-up (default [1, -0.5, 1])"),
       distance: z.coerce.number().optional().describe("Camera distance in meters"),
     },
@@ -166,7 +166,7 @@ export const tools: ToolDef[] = [
     description:
       "Show or hide one mark-up (`entityId`) or all (`all: true`) in the editor's views. A view state: no scene edit, no undo step; hidden mark-ups are still listed.",
     schema: {
-      entityId: z.coerce.number().optional(),
+      entityId: entityHandle().optional(),
       all: z.boolean().optional(),
       visible: z.boolean().describe("true shows, false hides"),
     },

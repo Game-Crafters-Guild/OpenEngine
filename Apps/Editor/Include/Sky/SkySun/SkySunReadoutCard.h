@@ -1,9 +1,20 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 namespace GameEngine
 {
+namespace Components
+{
+struct SkyEnvironment;
+}
+namespace Engine::Renderer
+{
+class SkyRenderFeature;
+}
+struct SkySunNow;
+struct SkySunNowPosition;
 class Label;
 class UIElement;
 struct InspectorContext;
@@ -43,5 +54,20 @@ private:
 // it current while the scene runs: sunrise, sunset and noon for the sky's day, then what the driven
 // light delivers now, split between the sun and the moon, or why the sky lights nothing.
 void AddSkySunReadoutCard(UIElement* parent, const InspectorContext& ctx);
+
+// Where the sun stands in the sky `sky` published this frame. Empty when `sky` draws nothing.
+std::optional<SkySunNowPosition> ReadSkySunNowPosition(const Engine::Renderer::SkyRenderFeature* sky);
+
+// True when `sky` draws over a spherical planet: the card's day is then the one at the planet's top.
+bool SkyIsOverAPlanet(const Engine::Renderer::SkyRenderFeature* sky);
+
+// SkyIsOverAPlanet for the sky the renderer is drawing this frame: the one lookup the card and the
+// "Over the day" graph share.
+bool CurrentSkyIsOverAPlanet();
+
+// The Now figures of the light the sky drives: the sun at `sun`, the sun's share and the hand-over
+// from the driven light's height, the night share the rest of `deliveredLux`.
+SkySunNow ComputeSkySunNow(const Components::SkyEnvironment& sky, const SkySunNowPosition& sun, float clearSunLux,
+                           float deliveredLux);
 
 } // namespace GameEngine

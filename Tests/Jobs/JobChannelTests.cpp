@@ -62,12 +62,6 @@ bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds time
     return true;
 }
 
-// A cancelled handle reads as failed with no error message; a job that threw
-// carries the exception's message.
-bool IsCancelled(const TaskHandle& handle) {
-    return handle.IsDone() && handle.HasFailed() && handle.GetErrorMessage().empty();
-}
-
 // A latch the test opens; jobs park on it. Declare it before the pool: a job
 // can still be inside Wait() after the gate opens, and only the pool's
 // destructor joins that job's thread.
@@ -285,7 +279,7 @@ TEST(JobChannelTest, CancelledQueuedSubmitReleasesNothingItNeverTook) {
     TaskHandle next = channel.Submit([&] { nextRan.store(true); });
 
     EXPECT_TRUE(cancelled.Cancel());
-    EXPECT_TRUE(IsCancelled(cancelled));
+    EXPECT_TRUE(cancelled.IsCancelled());
     std::this_thread::sleep_for(kNotStartedProbe);
     EXPECT_FALSE(nextRan.load()) << "cancelling a queued job freed a slot it never took";
 
@@ -385,7 +379,7 @@ TEST(JobChannelTest, DestroyedChannelCancelsQueuedSubmit) {
     TaskHandle queued = channel->Submit([&] { queuedRan.store(true); });
 
     channel.reset();
-    EXPECT_TRUE(IsCancelled(queued));
+    EXPECT_TRUE(queued.IsCancelled());
 
     gate.Open();
     head.Wait();
@@ -638,7 +632,7 @@ TEST(JobChannelShutdownTest, ShutdownCancelsQueuedHandles) {
     ASSERT_TRUE(ShutdownReturnsAfterGate(pool, channels, [&] { gate.Open(); }));
     EXPECT_TRUE(head.IsCompleted()) << "a running channel job finishes at shutdown";
     for (size_t i = 0; i < queued.size(); ++i) {
-        EXPECT_TRUE(IsCancelled(queued[i]));
+        EXPECT_TRUE(queued[i].IsCancelled());
         // The drain took the job out of the channel's FIFO, not the channel's
         // destructor.
         EXPECT_TRUE(closures[i].expired()) << "Shutdown() left queued job " << i << " in its channel";
@@ -678,7 +672,7 @@ TEST(JobChannelShutdownTest, ShutdownReleasesABlockingJobWaitingOnAQueuedCompute
 
     ASSERT_TRUE(ShutdownReturnsAfterGate(pool, channels, [&] { workerGate.Open(); }))
         << "Shutdown() joined the blocking threads before releasing the job's compute handle";
-    EXPECT_TRUE(IsCancelled(*computeHandle));
+    EXPECT_TRUE(computeHandle->IsCancelled());
     EXPECT_TRUE(blockingJob.IsCompleted());
     channels.clear();
     pool.reset();
@@ -719,7 +713,7 @@ TEST(JobChannelShutdownTest, ShutdownReleasesABlockingJobWaitingOnAQueuedChannel
 
     ASSERT_TRUE(ShutdownReturnsAfterGate(pool, channels, [&] { gate.Open(); }))
         << "Shutdown() joined the blocking threads before releasing the job's channel handle";
-    EXPECT_TRUE(IsCancelled(*queuedHandle));
+    EXPECT_TRUE(queuedHandle->IsCancelled());
     EXPECT_TRUE(queuedClosure.expired()) << "Shutdown() left the queued job in the second channel's FIFO";
     EXPECT_TRUE(waiter.IsCompleted());
     EXPECT_TRUE(parked.IsCompleted());
@@ -749,7 +743,7 @@ TEST(JobChannelShutdownTest, ChannelPublishRacingShutdownIsDrainedOnTheCaller) {
 
     ASSERT_TRUE(shutdownReturned.load());
     ASSERT_TRUE(handle.IsValid()) << "the Submit passed the gate before Shutdown() set it";
-    EXPECT_TRUE(IsCancelled(handle)) << "the handed-back job was stranded";
+    EXPECT_TRUE(handle.IsCancelled()) << "the handed-back job was stranded";
     std::this_thread::sleep_for(kNotStartedProbe);
     EXPECT_FALSE(ran.load());
     EXPECT_FALSE(channel.Submit([] {}).IsValid()) << "a Submit after Shutdown() returns an invalid handle";
@@ -849,7 +843,7 @@ TEST(JobChannelShutdownTest, ShutdownExecutesQueuedBareJobsAndCancelsHandles) {
         FAIL() << "Shutdown() did not return";
     }
 
-    EXPECT_TRUE(IsCancelled(queuedSubmit));
+    EXPECT_TRUE(queuedSubmit.IsCancelled());
     EXPECT_FALSE(submitRan.load());
     std::lock_guard<std::mutex> lock(ranMutex);
     ASSERT_EQ(enqueueThreads.size(), 2u) << "the drain dropped a queued Enqueue job";
@@ -900,7 +894,7 @@ TEST(JobChannelShutdownTest, ShutdownCancelsEveryQueuedHandleBeforeRunningAQueue
         firstGate.Open();
         secondGate.Open();
     })) << "the drain ran a queued Enqueue job before it cancelled the handle that job waits on";
-    EXPECT_TRUE(IsCancelled(queuedOnSecond));
+    EXPECT_TRUE(queuedOnSecond.IsCancelled());
     EXPECT_TRUE(waitReturned.load());
     EXPECT_FALSE(queuedRan.load());
     channels.clear();

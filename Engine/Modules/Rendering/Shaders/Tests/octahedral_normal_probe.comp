@@ -1,0 +1,24 @@
+#version 450
+
+// Test only: runs the shipped GE_OctEncode and GE_OctDecode (Includes/octahedral_normal.glsl) over
+// inputs a test chooses, so FarRepresentationGpuTests compares them with the CPU twin in Geometry.h.
+
+#include "Includes/octahedral_normal.glsl"
+
+layout(local_size_x = 64) in;
+
+// xyz: a unit direction to encode; w unused.
+layout(std430, set = 0, binding = 0) readonly buffer Directions { vec4 directions[]; };
+// xy: an octahedral coordinate in [0, 1] to decode; zw unused.
+layout(std430, set = 0, binding = 1) readonly buffer Coordinates { vec4 coordinates[]; };
+// xy: GE_OctEncode of the direction; zw unused. Then, from directions.length(), xyz: GE_OctDecode.
+layout(std430, set = 0, binding = 2) writeonly buffer Results { vec4 results[]; };
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index < uint(directions.length()))
+        results[index] = vec4(GE_OctEncode(directions[index].xyz), 0.0, 0.0);
+    if (index < uint(coordinates.length()))
+        results[uint(directions.length()) + index] = vec4(GE_OctDecode(coordinates[index].xy), 0.0);
+}

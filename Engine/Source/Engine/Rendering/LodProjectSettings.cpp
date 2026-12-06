@@ -1,12 +1,15 @@
 #include "Engine/Rendering/LodProjectSettings.h"
 
+#include "Engine/Build/GameConfig.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Rendering/Camera/CameraTypes.h"
 
 #include <algorithm>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -14,11 +17,6 @@ namespace GameEngine::Rendering
 {
 namespace
 {
-// The editor's per-project settings file. Read-only from here; EditorPaths owns
-// the authoritative construction for the editor, which is also its only writer.
-constexpr const char* kEditorDirName = ".Editor";
-constexpr const char* kProjectSettingsFileName = "ProjectSettings.json";
-
 std::optional<float> ReadClampedNumber(const nlohmann::json& rendering, const char* key, float minValue,
                                        float maxValue)
 {
@@ -60,9 +58,56 @@ void WriteViewBudget(nlohmann::json& rendering, const char* enabledKey, const ch
     rendering.erase(enabledKey);
     rendering.erase(percentKey);
 }
+
+// The file and the text of the lodFarMatch value that the last read found; the text is empty when the key was absent.
+struct LastFarMatchRead
+{
+    std::mutex Mutex;
+    std::string Key;
+};
+
+LastFarMatchRead s_LastFarMatchRead;
+
+// True when the read finds another file or value than the last read did. The settings page reads the file once per
+// row, so one value in the file is read many times and must warn only once.
+bool FarMatchReadChanged(std::string key)
+{
+    const std::scoped_lock lock(s_LastFarMatchRead.Mutex);
+    if (s_LastFarMatchRead.Key == key)
+        return false;
+    s_LastFarMatchRead.Key = std::move(key);
+    return true;
+}
+
+// The match preset of the key; an unknown token reads as absent. The warning names the tokens that read, once for each
+// file and value that a read finds in place of another.
+std::optional<Engine::Renderer::FarMatchPreset> ReadFarMatch(const nlohmann::json& rendering,
+                                                             const std::filesystem::path& sourceFile)
+{
+    using Engine::Renderer::FarMatchPreset;
+    const auto it = rendering.find(LodProjectSettings::kFarMatchKey);
+    const bool changed =
+        FarMatchReadChanged(sourceFile.generic_string() + '\n' + (it == rendering.end() ? std::string() : it->dump()));
+    if (it == rendering.end())
+        return std::nullopt;
+    FarMatchPreset preset = FarMatchPreset::Default;
+    if (it->is_string() && Engine::Renderer::TryParseFarMatchPreset(it->get<std::string>(), preset))
+        return preset;
+    if (!changed)
+        return std::nullopt;
+    // The row of Settings > Level of Detail that writes the key is named Impostor Match.
+    Logger::Log::Warning("Project Settings: Impostor Match ({}.{}) is {}. Use \"{}\", \"{}\" or \"{}\". Using \"{}\".",
+                         LodProjectSettings::kRenderingKey, LodProjectSettings::kFarMatchKey, it->dump(),
+                         Engine::Renderer::ToString(FarMatchPreset::Strict),
+                         Engine::Renderer::ToString(FarMatchPreset::Default),
+                         Engine::Renderer::ToString(FarMatchPreset::Loose),
+                         Engine::Renderer::ToString(FarMatchPreset::Default));
+    return std::nullopt;
+}
 } // namespace
 
-LodProjectSettings LodProjectSettings::ReadFrom(const nlohmann::json& rendering)
+LodProjectSettings LodProjectSettings::ReadFrom(const nlohmann::json& rendering,
+                                                const std::filesystem::path& sourceFile)
 {
     LodProjectSettings settings{};
     if (!rendering.is_object())
@@ -93,6 +138,15 @@ LodProjectSettings LodProjectSettings::ReadFrom(const nlohmann::json& rendering)
                                                    kMinCrossfadeDuration, kMaxCrossfadeDuration);
     settings.HysteresisBand = ReadClampedNumber(rendering, kHysteresisBandKey,
                                                 kMinHysteresisBand, kMaxHysteresisBand);
+    settings.GlobalBias =
+        ReadClampedNumber(rendering, kGlobalBiasKey, kMinLodGlobalBias, kMaxLodGlobalBias);
+    settings.ShadowCasterDetail = ReadClampedNumber(rendering, kShadowCasterDetailKey,
+                                                    kMinShadowCasterDetail, kMaxShadowCasterDetail);
+    settings.SizeCullPx =
+        ReadClampedNumber(rendering, kSizeCullPxKey, kMinLodSizeCullPx, kMaxLodSizeCullPx);
+    settings.DensityBudget =
+        ReadClampedNumber(rendering, kDensityBudgetKey, kMinLodDensityBudget, kMaxLodDensityBudget);
+    settings.FarMatch = ReadFarMatch(rendering, sourceFile);
     return settings;
 }
 
@@ -111,6 +165,16 @@ void LodProjectSettings::WriteTo(nlohmann::json& rendering) const
         rendering[kCrossfadeDurationKey] = *CrossfadeDuration;
     if (HysteresisBand.has_value())
         rendering[kHysteresisBandKey] = *HysteresisBand;
+    if (GlobalBias.has_value())
+        rendering[kGlobalBiasKey] = *GlobalBias;
+    if (ShadowCasterDetail.has_value())
+        rendering[kShadowCasterDetailKey] = *ShadowCasterDetail;
+    if (SizeCullPx.has_value())
+        rendering[kSizeCullPxKey] = *SizeCullPx;
+    if (DensityBudget.has_value())
+        rendering[kDensityBudgetKey] = *DensityBudget;
+    if (FarMatch.has_value())
+        rendering[kFarMatchKey] = std::string(Engine::Renderer::ToString(*FarMatch));
 }
 
 LodProjectSettings LodProjectSettings::Load(const std::filesystem::path& workspaceRoot)
@@ -119,8 +183,7 @@ LodProjectSettings LodProjectSettings::Load(const std::filesystem::path& workspa
     if (workspaceRoot.empty())
         return settings;
 
-    const std::filesystem::path settingsPath =
-        (workspaceRoot / kEditorDirName / kProjectSettingsFileName).lexically_normal();
+    const std::filesystem::path settingsPath = ProjectSettingsFilePath(workspaceRoot);
     std::ifstream file(settingsPath);
     if (!file.is_open())
         return settings;
@@ -139,7 +202,7 @@ LodProjectSettings LodProjectSettings::Load(const std::filesystem::path& workspa
     const auto rendering = root.find(kRenderingKey);
     if (rendering == root.end())
         return settings;
-    return ReadFrom(*rendering);
+    return ReadFrom(*rendering, settingsPath);
 }
 
 float LodProjectSettings::EffectiveErrorBudgetPx() const
@@ -162,6 +225,31 @@ float LodProjectSettings::EffectiveHysteresisBand() const
     return HysteresisBand.value_or(kDefaultHysteresisBand);
 }
 
+float LodProjectSettings::EffectiveGlobalBias() const
+{
+    return GlobalBias.value_or(kDefaultLodGlobalBias);
+}
+
+float LodProjectSettings::EffectiveShadowCasterDetail() const
+{
+    return ShadowCasterDetail.value_or(kDefaultShadowCasterDetail);
+}
+
+float LodProjectSettings::EffectiveSizeCullPx() const
+{
+    return SizeCullPx.value_or(kDefaultLodSizeCullPx);
+}
+
+float LodProjectSettings::EffectiveDensityBudget() const
+{
+    return DensityBudget.value_or(kDefaultLodDensityBudget);
+}
+
+Engine::Renderer::FarMatchPreset LodProjectSettings::EffectiveFarMatch() const
+{
+    return FarMatch.value_or(Engine::Renderer::FarMatchPreset::Default);
+}
+
 void LodProjectSettings::ApplyTo(Engine::Renderer::RenderServices& renderServices) const
 {
     // Every knob, always -- an absent key applies the engine default rather
@@ -174,8 +262,14 @@ void LodProjectSettings::ApplyTo(Engine::Renderer::RenderServices& renderService
     // override keys must CLEAR the outgoing project's override, not inherit it.
     renderServices.SetLODViewBudgetOverride(ViewPurpose::Game, GameViewBudget);
     renderServices.SetLODViewBudgetOverride(ViewPurpose::EditorScene, SceneViewBudget);
-    renderServices.SetLODCrossfadeDuration(EffectiveCrossfadeDuration());
-    renderServices.SetLODHysteresisBand(EffectiveHysteresisBand());
+    Engine::Renderer::ViewLodPolicy& policy = renderServices.GetViewLodPolicy();
+    policy.SetCrossfadeDuration(EffectiveCrossfadeDuration());
+    policy.SetHysteresisBand(EffectiveHysteresisBand());
+    policy.SetGlobalBias(EffectiveGlobalBias());
+    policy.SetShadowCasterDetail(EffectiveShadowCasterDetail());
+    policy.SetSizeCullPx(EffectiveSizeCullPx());
+    policy.SetDensityBudget(EffectiveDensityBudget());
+    policy.SetFarMatchPreset(EffectiveFarMatch());
     renderServices.GetMeshGPURegistry().SetLodSelectionMode(SelectionMode);
 }
 

@@ -10,14 +10,14 @@
 // prepass depth holds the ground and the world pass only depth-tests against it.
 // Until the device has built the head's pipeline the forward draw writes its own depth.
 // CBT is still excluded from the shadow passes, so it casts no shadows (plan §8
-// shadow rule); shadow/reflection participation is a later slice. EditorPreview
+// shadow rule). The ocean's planar mirrors run no pipeline: CBTRenderFeature draws the
+// terrain into them through its registered forward emit. EditorPreview
 // draws only when this graph already recorded CBT.Update (bookmark preview);
 // thumbnails and other solo preview graphs stay skipped.
 
 #include <string>
 
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
-#include "Rendering/Core/DrawProducerRegistry.h"
 
 namespace GameEngine::CBTTerrainECS
 {
@@ -28,9 +28,10 @@ class CBTRenderNode final : public Engine::Renderer::Pipeline::IRenderPipelineNo
     const char* GetTypeName() const override { return "CBTRender"; }
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d) override;
-
-  private:
-    Rendering::DrawProducerId m_DrawProducer = Rendering::DrawProducerRegistry::kOther; // "Terrain"
+    // A paused view drops the views of a retired terrain texture and declares nothing else: the terrain
+    // feature frees retired textures also while no view draws.
+    bool DeclaresForPausedView() const override { return true; }
+    void RequestPipelinesAhead(const Engine::Renderer::Pipeline::ViewPipelinesAhead& ahead) override;
 };
 
 } // namespace GameEngine::CBTTerrainECS

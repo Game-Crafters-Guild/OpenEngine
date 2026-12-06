@@ -132,7 +132,7 @@ Many node fields refer to textures/buffers via a string "ref".
 - **`View.Color`**: view's color attachment
 - **`View.Depth`**: view's depth attachment
 - **`View.Resolve`**: view's resolve attachment (or `View.Color` if no explicit resolve)
-- **`View.DepthResolved`**: a single-sample copy of the view depth, published by the `DepthResolve` node. It holds everything the color pass depth-tests against, grass included. Bind it in any pass that measures distance to what is on screen or decides what is in front: fog, water, reflections, temporal reprojection, depth of field.
+- **`View.DepthResolved`**: a single-sample copy of the view depth, published by the `DepthResolve` node. At one sample without one, it is the view depth itself. At more than one sample, only a `DepthResolve` node publishes it. A pass that reads it without one gets nothing, and the pipeline warns once. It holds everything the color pass depth-tests against, grass included. Bind it in any pass that measures distance to what is on screen or decides what is in front: fog, water, reflections, temporal reprojection, depth of field.
 - **`View.OccluderDepthResolved`**: the same copy without the non-occluding grass heads. Only occlusion passes that grass must not darken read it: the engine's GTAO and contact-shadow nodes. A C++ node of that kind takes it from `ViewDeclare::ViewOccluderDepthResolved`. Every other pass binds `View.DepthResolved`. Without grass in view, both names are the same texture.
 
 ### Pipeline-defined resources
@@ -160,8 +160,15 @@ Examples of supported texture `format` strings:
 - `RGBA8_UNORM`, `RGBA8_SRGB`, `BGRA8_UNORM`, `BGRA8_SRGB`, `R16G16B16A16_FLOAT`, `D24_UNORM_S8_UINT`, `D32_FLOAT`
 
 Relative `extent.scale` uses the view's internal render extent by default. Set
-`extent.basis` to `"output"` for a resource sized to the display extent after upscaling.
-At render scale 1, both extents are equal. Render scale works in every anti-aliasing mode. A view
+`extent.basis` to `"output"` for a resource sized to the display extent, such as the output of
+`RenderScaleUpscale`. Set it to `"resolve"` for a post-processing resource that takes the size of
+the image it processes: the extent of `View.Resolve` where a pass first uses the resource, which is
+the internal extent before the upscale and the display extent after it, whichever node upscaled.
+Before the upscale, `View.Resolve` is the internal image only when the pipeline names a
+`colorResolveTarget`; without one it is the view's display target from the start.
+A `"resolve"` resource must be `PerView`, and it cannot be the output of `RenderScaleUpscale`. A
+history resource that a pass reads before it is written declares `"render"` or `"output"`.
+At render scale 1, all three extents are equal. Render scale works in every anti-aliasing mode. A view
 with MSAA draws and resolves its multisampled color and depth at the internal extent, so the
 pipeline needs a `DepthResolve` node and a `RenderScaleUpscale` node, and the view needs a
 single-sample resolve target.
@@ -206,7 +213,8 @@ Example (tonemap-like):
 Notes / limitations:
 - Currently binds **only set 0**.
 - Uses linear clamp by default. `samplers` maps binding names to presets. `linearRepeat` selects linear repeat.
-- `pushConstants` supplies named float or integer defaults. `ppOverrides: true` lets matching post-process settings override them.
+- `pushConstants` supplies named float or integer defaults. `ppOverrides: true` lets matching post-process settings override them. When the shader declares a push-constant block, the pass pushes it before each draw. A member that nothing sets reads zero.
+- `inputUsages` and `bufferUsages` map binding names to access modes. `StorageWrite` or `UAV` makes the stage write the binding; any other value, `StorageReadWrite` too, makes it a read. The match ignores case.
 
 Skipping a stage and gating an input:
 
@@ -266,6 +274,9 @@ Example:
 
 Notes / limitations:
 - `inputs` and `buffers` map reflected set-0 binding names to graph resources. `inputUsages` and `bufferUsages` declare their access modes. The package must contain the compute stage and matching metadata.
+- An access mode of `StorageWrite` or `UAV` makes the dispatch write the binding, and any other value makes it a read; the match ignores case. `StorageReadWrite` reads and writes a buffer, but makes an image a read: mark an image the kernel stores into `StorageWrite`. The node reads `textureUsages` in place of `inputUsages` only when the pass has no `inputUsages`.
+- `uniformWrites` maps a buffer binding to `{ "u32x4": [a, b, c, d] }`: the dispatch fills that buffer with the four values, which counts as its write.
+- When the shader declares a push-constant block, the pass pushes it before each dispatch. A member that nothing sets reads zero.
 - `shaderPkgFallbacks` (optional) lists the same kernel packaged at smaller workgroups, largest first. The node runs the first package, of `shaderPkg` and these, whose workgroup the device can run. A phone's WebGPU allows 256 invocations per workgroup, and a desktop GPU allows 1024. The last package runs regardless. Every package must write the same output for the same `dispatch`. The shipped graphs list `Shaders/cluster_depth_minmax_t16.shaderpkg` and `_t8` after the 32 x 32 depth min/max kernel.
 
 ### `CpuTextureInput`
@@ -303,6 +314,9 @@ its texture under `output` and its fixed metadata block under `parameters`, so a
 
 2) **Register it** through the frame spine:
 - `renderServices.Spine().RegisterPipelineNodeType("MyNodeType", factory, perView)`
+- The pipeline compiler does not know which fields of a type registered this way name resources.
+  It counts a pass of the type as writing every resource name in the pass's entry, so a pass that
+  reads the type's output is not rejected as a read of a resource that no pass writes.
 - Registration can arrive **after** the graph that needs it was compiled: a project's native
   module loads at project open, well after the editor compiled the authored pipeline and rejected
   it for the unknown type. A successful registration schedules one retry of that rejected compile,
@@ -317,6 +331,11 @@ its texture under `output` and its fixed metadata block under `parameters`, so a
   and publish outputs with `PublishTexture(...)` and `PublishBuffer(...)`.
 - In the pass setup callback, attach targets with `AttachColor(...)` / `AttachDepth(...)`
   and declare accesses with the typed `Read(...)` / `Write(...)` overloads.
+- A texture you attach must have the attachment's usage: `RenderTarget` for a color target and
+  `DepthStencil` for a depth target, in its `TextureDesc` or in the resource's `usage` list. The
+  render graph refuses the whole pass when one attach lacks it: it logs an error that names the
+  pass and the texture, and the pass is not declared, so it does not run. A compute output that a
+  later pass draws into states both `UnorderedAccess` (`"Storage"` in a usage list) and `RenderTarget`.
 
 Declare passes every frame they are needed. Persistent node state may cache device resources,
 but must not retain frame handles or capture declaration-local references in execute callbacks.

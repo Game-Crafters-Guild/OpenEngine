@@ -9,7 +9,7 @@
 // the texel-snapped cascade fit (LightVP / LightVPRel) and the caster footprint
 // the cull tightens to, the main camera (GPU LOD selection consumes it at cull
 // time), the relevant shadow-caster content version
-// (RenderServices::ShadowCasterContentVersion — bumped on any moved / added /
+// (RenderServices::ReadShadowCasterContentVersion — bumped on any moved / added /
 // removed caster, and on a bone-palette content change so a skeletal animation
 // playing in place re-renders its caster rather than retaining a layer
 // rasterized at an older pose), the vertex-deformation epoch (a caster whose
@@ -51,16 +51,28 @@
 // content identity and GPU-resource lifetime.
 
 #include "Engine/Rendering/ShadowCasterChanges.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector3Int.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/RenderLayerMask.h"
+#include "Types/FlatMap.h"
 
 #include <array>
 #include <cstdint>
-#include <unordered_map>
 
 namespace GameEngine
 {
 namespace Engine::Renderer
 {
+
+// What a depth pass reported it did not draw. EmptySlice: it cleared the slice
+// on a previous frame's zero caster count. MissedDraws: it dropped draws.
+enum class DepthUnderDrawKind : uint8_t
+{
+    None,
+    EmptySlice,
+    MissedDraws,
+};
 
 // Why a cascade slot re-rendered (or did not) this frame. Ordered by the
 // check priority Evaluate applies; instrumentation only.
@@ -69,16 +81,16 @@ enum class CascadeCacheDirtyCause : uint8_t
     Cached = 0,          // clean: every input matched the last settled render — skip
     FirstRender,         // slot never rendered under this record
     ContributorPresent,  // contributor depth commands (terrain/ocean) — not epoch-tracked, never cache
-    ExecUnderDraw,       // last render's exec reported a silent skip path (async pipeline /
-                         // material publish gate, stale-survivor walk-skip, missing GPU
-                         // content) — the committed layer under-drew; render until clean
+    ExecUnderDraw,       // last render's exec marked an under-draw: missed draws (publish gates, missing
+                         // GPU content) render until clean; an empty slice (the walk-skip) settles after
+                         // kQuietFramesForEmptySlice still frames
     ContributorChanged,  // contributor presence flipped since the last render (an unloaded
                          // terrain's shadow must not be retained under a matching key)
     PhysicalChanged,     // pooled physical realloc — retained layers are gone
     CasterContentChanged,// global shadow-caster content version advanced
-    CameraChanged,       // main camera viewProj changed (LOD selection input)
+    CameraChanged,       // main camera viewProjRel changed (LOD selection input)
     CascadeFitChanged,   // snapped LightVP / LightVPRel / split distances stepped
-    ConfigChanged,       // resolution / cascade count / LOD knobs / caster-reduction lane
+    ConfigChanged,       // resolution / cascade count / LOD knobs / caster-reduction lane / keep switch
     CullNotSettled,      // last render's cull consumed a different fit (one-frame lag rule)
     CasterDeformed,      // only vertex deformation (vegetation sway) advanced: deferrable
                          // like camera motion, never older than the scheduler's maxAge
@@ -90,23 +102,27 @@ enum class CascadeCacheDirtyCause : uint8_t
 // the fit is texel-snapped upstream, so equality is the common steady case.
 struct CascadeRenderInputs
 {
-    float LightVP[16]{};
-    float LightVPRel[16]{};
-    // Camera viewProj the cascade cull consumes: GPU LOD selection keys on its
-    // camera position. Fit-freeze ON: the cascade's FROZEN snapshot (steps
-    // only on refit). Freeze off: the live camera, every frame.
-    float CameraViewProj[16]{};
+    // The matrices start all zero, not identity: a field the caller does not set stays zero.
+    Mathematics::Matrix4x4 LightVP{glm::mat4(0.0f)};
+    Mathematics::Matrix4x4 LightVPRel{glm::mat4(0.0f)};
+    // The key's camera: its viewProjRel, which names the camera with RenderOriginSector. Only the key reads it.
+    // Under the fit freeze it is the snapshot of the last refit; with the freeze off, the view's camera.
+    Mathematics::Matrix4x4 CameraViewProj{glm::mat4(0.0f)};
     // The caster footprint the cull tightens the side planes to
     // (CascadeFrameData::CasterFootprint), all zero when the cascade keeps its
     // full planes. Frozen with the fit under the freeze.
-    float CasterFootprint[4]{};
+    Mathematics::Vector4 CasterFootprint;
     // Render-origin sector the fit was rebased against (Earth-scale lane).
     // LightVPRel covers it numerically; kept explicit so a sector step can
     // never alias through a coincidental matrix match.
-    int32_t RenderOriginSector[3]{};
+    Mathematics::Vector3Int RenderOriginSector;
     uint64_t WorldId = 0;
     uint64_t CasterEpoch = 0; // latest change relevant to this cascade's light-space footprint
     uint64_t DeformationEpoch = 0; // latest advance from vertex deformation alone
+    // Latest change to a static caster relevant to this footprint. It keys the static
+    // layer in place of CasterEpoch and DeformationEpoch (dynamic casters are redrawn).
+    uint64_t StaticCasterEpoch = 0;
+    uint64_t StaticLayerId = 0; // raw texture handle bits of the static layer (0 = none)
     uint64_t PhysicalId = 0; // raw pooled texture handle bits (depth array, or tint array for tint slots)
     uint32_t Resolution = 0;
     uint32_t NumCascades = 0;
@@ -118,6 +134,13 @@ struct CascadeRenderInputs
     // same contract as ShadowLODBias.
     float SseThresholdToCoverage = 0.0f;
     float SseThresholdToCoverageTight = 0.0f;
+    // The density budget's factors the cascade's slice selects with (ViewLodPolicy::ShadowSlice):
+    // the camera's pixel factor and the cascade's texel factor. Same contract as the SSE scales.
+    float DensityToCoverage = 0.0f;
+    float DensityToRadius = 0.0f;
+    // The far match preset (ViewLodPolicy::GetFarMatchPreset, as its underlying value): it sets each far form's match
+    // radius, which the cascade's far decision multiplies by its texel. The texel itself is in LightVP and Resolution.
+    uint32_t FarMatchPreset = 0;
     // Which mapping seeded the mesh rows' switch points
     // (MeshGPURegistry::GetLodSelectionMode, as its underlying value). Changing
     // it re-derives every row, moving switch points exactly as a budget change
@@ -128,6 +151,16 @@ struct CascadeRenderInputs
     Rendering::RenderLayerMask Layers = Rendering::RenderLayerMask::All();
     bool CasterReduction = false;
     bool HasContributorDrawCommands = false;
+};
+
+// How a cascade that keeps a static layer draws this frame. The live layer ends
+// with the same bits in every mode: a depth test keeps the nearest fragment in any order.
+enum class StaticCasterLayerMode : uint8_t
+{
+    Full,    // the static layer is not valid: one pass draws every caster
+    Capture, // draw the static casters, copy the live layer to the static layer, then draw the dynamic casters
+    Restore, // copy the static layer into the live layer, then draw the dynamic casters
+    ModeCount,
 };
 
 class CascadeShadowCache
@@ -145,19 +178,14 @@ class CascadeShadowCache
     {
         uint64_t Content = 0;     // CascadeRenderInputs::CasterEpoch
         uint64_t Deformation = 0; // CascadeRenderInputs::DeformationEpoch
+        uint64_t Static = 0;      // CascadeRenderInputs::StaticCasterEpoch
     };
 
-    // Fold attributed caster changes into this slot's content epoch. Only XY
-    // separation from BOTH the requested and retained light-space footprints
-    // can exclude a caster: directional depth passes
-    // clamp depth, so casters beyond the near/far planes still affect the map.
-    // A one-step VertexDeformation advance moves the deformation epoch instead.
-    // Repeated calls for an epoch are idempotent (motion planning and
-    // declaration both build keys). Unbounded changes, version gaps and world
-    // switches refresh the content epoch. No borrowed change-set storage
-    // is retained.
+    // Folds attributed caster changes into the slot's epochs. Only XY separation from both light-space footprints
+    // excludes a caster (depth clamps); a one-step deformation moves the deformation epoch, a static sphere over the
+    // requested footprint the static epoch. Idempotent per epoch; unbounded changes, gaps and world switches refresh.
     CasterEpochs TrackCasterChanges(uint32_t viewId, uint32_t slot, uint64_t worldId,
-                                    const ShadowCasterChangeSet& changes, const float lightVP[16],
+                                    const ShadowCasterChangeSet& changes, const Mathematics::Matrix4x4& lightVP,
                                     uint32_t resolution);
 
     struct Decision
@@ -183,34 +211,48 @@ class CascadeShadowCache
                       const CascadeRenderInputs& in, bool enabled,
                       bool includeCameraInSettle);
 
-    // Read-only preview of the cause Evaluate would resolve for `in` this
-    // frame — no tracking update, no stats. Drives the motion round-robin
-    // plan phase, which needs every slot's class BEFORE the per-slot declare
-    // sites run their (single, mutating) Evaluate. `pendingUnderDraw` stands
-    // in for a DepthUnderDrawTracker mark the declare site has not consumed
-    // yet (Peek there, Consume at declare) so the preview matches the later
-    // Evaluate exactly. Shares ResolveCause with Evaluate — they cannot drift.
+    // Read-only preview of the cause Evaluate resolves for `in`: no tracking update, no stats. The motion
+    // plan needs it before the declare sites run Evaluate. `pendingUnderDraw` is the tracker mark that the
+    // declare site consumes later; the preview and Evaluate share ResolveCause.
     CascadeCacheDirtyCause PeekCause(uint32_t viewId, uint32_t slot,
                                      const CascadeRenderInputs& in,
-                                     bool pendingUnderDraw) const;
+                                     DepthUnderDrawKind pendingUnderDraw) const;
 
-    // Commit: the pass for (viewId, slot) actually recorded this frame with `in`.
-    // Call from pass exec, not from declare — a declared-then-culled pass must
-    // not settle against an unwritten reverse-Z image (cleared-to-near = fully
-    // shadowed). Must still follow the same frame's Evaluate (the settle stamp
-    // reads the prev-fit equality Evaluate computed).
+    // Commit: the pass for (viewId, slot) recorded this frame with `in`. Call from pass exec, not declare: a
+    // declared pass that the graph culls must not settle on an unwritten layer. Call after this frame's
+    // Evaluate, which computes the fit equality that the settle reads.
     void OnRendered(uint32_t viewId, uint32_t slot, const CascadeRenderInputs& in);
 
-    // Exec→declare feedback: the slot's LAST declared render reported a silent
-    // under-draw at exec time (DepthUnderDrawTracker). Called by the declare
-    // site after consuming the mark, BEFORE the same frame's Evaluate; cleared
-    // by the next OnRendered (each render is a fresh attempt — a repeat
-    // under-draw re-marks next frame).
-    void MarkUnderDrew(uint32_t viewId, uint32_t slot);
+    // The declare site gives the mark it consumed for the last render, before this frame's Evaluate.
+    // A mark dirties the slot until the next OnRendered. The cache ignores an EmptySlice mark
+    // after kQuietFramesForEmptySlice still frames: then the slice is empty.
+    void MarkUnderDrew(uint32_t viewId, uint32_t slot, DepthUnderDrawKind underDraw);
+
+    // Mode of a keeping slot for a render Evaluate did not skip (call after it). Restore: a captured layer whose
+    // static key (`in` without CasterEpoch, DeformationEpoch, PhysicalId) matches; other keys drop it. Capture: the
+    // key held for the capture delay on settled frames, one per view per frame. `captureAllowed` false keeps Full.
+    StaticCasterLayerMode EvaluateStaticLayer(uint32_t viewId, uint32_t slot, uint64_t frameStamp,
+                                              const CascadeRenderInputs& in, bool captureAllowed);
+
+    // Commit: the capture for (viewId, slot) recorded with `in`. Call from pass exec.
+    void OnStaticLayerCaptured(uint32_t viewId, uint32_t slot, const CascadeRenderInputs& in);
+
+    // Drops the slot's static layer (the view's static layers are a fresh physical).
+    void DropStaticLayer(uint32_t viewId, uint32_t slot, CascadeCacheDirtyCause cause);
+    // Drops every slot's static layer and its key hold: the next capture waits until the key holds again.
+    void DropStaticLayers(CascadeCacheDirtyCause cause);
+
+    // Why the slot's last valid static layer was dropped (FirstRender when none was dropped).
+    CascadeCacheDirtyCause LastStaticLayerDropCause(uint32_t viewId, uint32_t slot) const;
+
+    // The longest capture delay, in drawn settled frames.
+    static constexpr uint32_t kMaxCaptureDelay = 64;
 
     // Physical-lifetime guards (content identity does not track GPU lifetime):
     // the caller invalidates on pooled-physical adopt-change and device rebuild.
     void InvalidateView(uint32_t viewId);
+    /// Erases a released view's slots and stats.
+    void ReleaseView(uint32_t viewId);
     void Reset();
 
     struct Stats
@@ -218,24 +260,30 @@ class CascadeShadowCache
         uint64_t Evaluated = 0;
         uint64_t Skipped = 0;
         std::array<uint64_t, static_cast<size_t>(CascadeCacheDirtyCause::CauseCount)> CauseCounts{};
+        // Renders of slots that keep a static layer, by mode.
+        std::array<uint64_t, static_cast<size_t>(StaticCasterLayerMode::ModeCount)> StaticModeCounts{};
     };
     // Per-view aggregate across all slots. Returns a zero Stats for an
     // unknown view.
-    const Stats& GetStats(uint32_t viewId) const;
+    Stats GetStats(uint32_t viewId) const;
 
+    // One window of a view: each cascade's stats (its depth slot and its glass-tint twin), and their sum.
+    struct StatsWindow
+    {
+        std::array<Stats, kMaxCascadesPerView> Cascades{};
+        Stats View{};
+    };
     // Per-view delta since the previous call, advancing the snapshot it
     // differences against. The snapshot lives WITH the running totals
     // (ViewState) precisely so a stats clear can never leave it behind:
     // differencing a cleared total against a surviving snapshot underflows
     // every field, and no equality guard catches that because a large
     // snapshot never equals a small total. Unknown view => zeros, no insert.
-    Stats ConsumeStatsWindow(uint32_t viewId);
+    StatsWindow ConsumeStatsWindow(uint32_t viewId);
 
-    // Edge state for the caller's zero-hit storm tripwire: stores `active`,
-    // returns what it replaced. Parked with the stats for the same reason a
-    // Reset is a new episode, so the first storm window after one warns
-    // again instead of being suppressed by a pre-Reset flag.
-    bool ExchangeStormActive(uint32_t viewId, bool active);
+    // Edge state for the caller's zero-hit storm tripwire of one cascade: stores `active`, returns what it replaced.
+    // Parked with the stats, so a Reset starts a new episode and the first storm window after it warns again.
+    bool ExchangeStormActive(uint32_t viewId, uint32_t cascade, bool active);
 
   private:
     struct SlotState
@@ -253,23 +301,44 @@ class CascadeShadowCache
         bool HasPrevFrame = false;
         uint64_t PrevFrameStamp = 0; // frame stamp of the last Evaluate (gap detection)
         bool PrevFitEqual = false; // this frame's fit == the consecutive previous frame's fit
+        uint32_t QuietFrames = 0;  // consecutive Evaluates whose inputs equal the rendered record
+        uint64_t StaticCasterEpoch = 0;
+        // The static layer: valid from a committed capture until its key changes.
+        CascadeRenderInputs Captured{};
+        bool StaticValid = false;
+        uint32_t RestoresSinceCapture = 0;
+        uint32_t CaptureDelay = 1; // drawn settled frames the static key must hold before a capture
+        CascadeRenderInputs PrevStaticKey{};
+        uint32_t StaticKeyHeldFrames = 0;
+        CascadeCacheDirtyCause StaticDropCause = CascadeCacheDirtyCause::FirstRender;
     };
     struct ViewState
     {
         std::array<SlotState, kSlotsPerView> Slots{};
-        Stats ViewStats{};
+        // Running totals per cascade: slot s counts in cascade s % kMaxCascadesPerView.
+        std::array<Stats, kMaxCascadesPerView> CascadeStats{};
         // Window-log bookkeeping, held here rather than by the caller so it
         // shares the totals' lifetime exactly (see ConsumeStatsWindow).
-        Stats LoggedSnapshot{};
-        bool StormActive = false;
+        std::array<Stats, kMaxCascadesPerView> LoggedSnapshot{};
+        std::array<bool, kMaxCascadesPerView> StormActive{};
+        uint64_t CaptureFrameStamp = 0; // the frame of the view's last capture (0 = none)
     };
+
+    // Drops a valid static layer and adapts the capture delay: a layer used
+    // fewer times than the delay doubles it, a layer that lasted resets it.
+    static void InvalidateStaticLayer(SlotState& s, CascadeCacheDirtyCause cause);
 
     // Cause resolution in priority order — the single implementation behind
     // Evaluate and PeekCause. Pure over (record, inputs, pending under-draw).
     static CascadeCacheDirtyCause ResolveCause(const SlotState& s, const CascadeRenderInputs& in,
                                                bool underDrew);
+    // The zero count an empty slice is cleared on is the previous frame's. One
+    // still frame makes it describe this frame; one more covers a late row upload.
+    static constexpr uint32_t kQuietFramesForEmptySlice = 2;
+    // True when an under-draw report must re-render the slot (MarkUnderDrew).
+    static bool UnderDrawDirties(const SlotState& s, DepthUnderDrawKind underDraw);
 
-    std::unordered_map<uint32_t, ViewState> m_Views;
+    FlatMap<uint32_t, ViewState> m_Views;
 };
 
 } // namespace Engine::Renderer

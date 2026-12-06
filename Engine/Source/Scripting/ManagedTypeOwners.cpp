@@ -1,6 +1,7 @@
 #include "Scripting/ManagedTypeOwners.h"
 
 #include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
 
 #include <random>
 
@@ -38,7 +39,7 @@ const char* EntryPointName(OwnerEntryPoint entryPoint)
 // (owner, entry point) folded into one key for the dedup set.
 std::uint64_t ReportKey(std::uint64_t owner, OwnerEntryPoint entryPoint)
 {
-    return owner ^ (static_cast<std::uint64_t>(entryPoint) + 0x9E3779B97F4A7C15ull);
+    return owner ^ (static_cast<std::uint64_t>(entryPoint) + Hashing::kGoldenRatio64);
 }
 } // namespace
 

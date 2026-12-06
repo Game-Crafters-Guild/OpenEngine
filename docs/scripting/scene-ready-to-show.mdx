@@ -11,7 +11,7 @@ The query is the same in the Player and in editor play mode. A game does not nee
 
 ## Reading the query from a game system
 
-To hide the world while a scene loads, set the load request's `PauseWorldDrawing` and keep the cover up until the load raises `Revealed`: the loader reads the query for you (see [Pause the world behind a loading cover](scene-loader.mdx#pause-the-world-behind-a-loading-cover)). Read the query yourself to lift a cover after a pause that is not a load.
+To hide the world while a scene loads, set the load request's `PauseWorldDrawing`: the loader keeps the world unseen until the load raises `Revealed`, and reads the query for you (see [Pause the world behind a loading cover](scene-loader.mdx#pause-the-world-behind-a-loading-cover)). Read the query yourself to lift a cover after a pause that is not a load.
 
 :::::tabs
 ::::tab[C++]
@@ -64,10 +64,14 @@ Background work is shown in the counts and never holds the query: a scene that d
 
 `GetStatus()` returns the snapshot with one row per category: queued and running tickets, Background tickets, session totals of done and failed work, waiting gates with their pending count and reason, and the id of the oldest pending ticket's name with its age (`NameOf` gives the name). A loading screen can show a row's `Label`. Taking the snapshot allocates no memory; the strings of the detail are built only when you ask for them.
 
-`Describe()` builds the detail: one clause per category that holds. When nothing moves forward for `kStallSeconds` (10 s) while the scene is not ready, the snapshot is marked `Stalled` and the engine logs the detail in one error line, for example:
+`Describe()` builds the detail: one clause per category that holds. When nothing moves forward for `kStallSeconds` (10 s) while the scene is not ready, the snapshot is marked `Stalled` and the engine logs the detail in one line. The line is a warning while any work runs (a started ticket, or an item that a gate reports as running), because slow work is not lost work. It is an error when work waits and nothing runs. When the running work of a warned stall ends and nothing else runs for `kStallSeconds` more, the same stall logs one error. The count after the time is the number of running items. A row's `running` count holds only its started tickets. For example:
 
-```text title="The stall line"
-SceneLoadTracker: no progress for 10.2 s; pending: shader.base-compile: 0 queued, 1 running, oldest 'Water' for 10.2 s; render.texture-upload: 0 queued, 0 running, waiting: 3 material texture binds pending
+```text title="The stall line: an error"
+SceneLoadTracker: no progress for 11.0 s, nothing running; pending: render.texture-upload: 0 queued, 0 running, waiting: 1 material texture binds pending
+```
+
+```text title="The stall line: a warning"
+SceneLoadTracker: no progress for 11.0 s, 1 still running; pending: render.texture-upload: 0 queued, 0 running, waiting: 1 material texture binds pending
 ```
 
 A gate's reason is fixed text, such as a string literal: the snapshot keeps a view of it, and the detail adds the gate's pending count before it.
@@ -85,4 +89,4 @@ ticket.Start();
 ticket.Complete();
 ```
 
-A ticket is thread-safe and move-only. A ticket destroyed before `Complete` is logged as dropped, counted as failed, and stops holding. A module that cancels its work on purpose, as a shutdown does, destroys its `Category` first: its open tickets stop holding, and their end is not counted or logged. `Category::Track(name, need, work)` wraps a task for the job system in a ticket of its own: the ticket starts when the task runs and completes when `work` returns. A gate (`Category::RegisterGate`) reads a condition from state the module already keeps; the engine evaluates it on the main thread once per frame. Destroying the `Category` or `Gate` handle revokes the registration.
+A ticket is thread-safe and move-only. A ticket destroyed before `Complete` is logged as dropped, counted as failed, and stops holding. A module that cancels its work on purpose, as a shutdown does, destroys its `Category` first: its open tickets stop holding, and their end is not counted or logged. `Category::Track(name, need, work)` wraps a task for the job system in a ticket of its own: the ticket starts when the task runs and completes when `work` returns. A gate (`Category::RegisterGate`) reads a condition from state the module already keeps; the engine evaluates it on the main thread once per frame. A gate's report counts in `Running` the pending items whose work runs now, as the texture gate counts the binds whose texture cooks: a stall while they run logs a warning, not an error. Destroying the `Category` or `Gate` handle revokes the registration.

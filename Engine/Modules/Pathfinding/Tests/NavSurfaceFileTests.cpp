@@ -2,6 +2,7 @@
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/NavSurfaceFile.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -276,4 +277,21 @@ TEST(NavSurfaceFileTests, ProfilesSharingOneChartTableAreRefused)
     WriteAt<uint64>(bytes, profileTable + kProfileBytes + kProfileChartTableOffsetAt,
                     ReadAt<uint64>(bytes, profileTable + kProfileChartTableOffsetAt));
     EXPECT_FALSE(Reads(bytes));
+}
+
+// A chart's tiles reach the writer in the order DetourNavMap::CopyTiles gives them. The writer puts
+// them in Morton order, so the order they reach it in does not change the file.
+TEST(NavSurfaceFileTests, TheFileIsTheSameWhateverTheOrderOfTheChartsTiles)
+{
+    const NavSurfaceData written = MakeSurface();
+    NavSurfaceData reordered = written;
+    std::vector<NavSurfaceTile>& tiles = reordered.Profiles[0].Charts[0].Tiles;
+    std::reverse(tiles.begin(), tiles.end());
+    std::rotate(tiles.begin(), tiles.begin() + 1, tiles.end());
+
+    std::vector<uint8> writtenBytes;
+    std::vector<uint8> reorderedBytes;
+    ASSERT_TRUE(WriteNavSurface(written, writtenBytes));
+    ASSERT_TRUE(WriteNavSurface(reordered, reorderedBytes));
+    EXPECT_EQ(reorderedBytes, writtenBytes);
 }

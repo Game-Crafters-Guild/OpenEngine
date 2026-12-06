@@ -1,27 +1,28 @@
-// The inspector's notice control: a statement on a plate, optionally the one action that resolves it,
-// and optionally a Dismiss. What every consumer rests on is that the text and the action are in the element tree
-// from construction (the layout is instantiated by the constructor, not on attach), so the first
-// test reads them from a notice no UIManager has seen, and another builds one inside an event
-// dispatch, where an inspector rebuild can build it. An action that rebuilds its own notice runs to
-// its end on the real input path. The layout tests lay the real notice out over the real editor
-// stylesheets: the action at the end of the text's row on its first line, no space for an action
-// the notice does not have, a long text wrapping beside its action at a narrow inspector, the action
-// under the text only where the row has no room for both, the dismiss after the action and wrapping
-// with it, and a notice keeping its height in a crowded column.
+// The inspector's notice control: a statement on a plate, with up to two actions and an optional Dismiss.
+// Its text and actions are in the element tree from construction, its actions run on the real input path,
+// and the layout tests lay it out over the real editor stylesheets.
 
 #include <gtest/gtest.h>
 
 #include "InspectorLayoutFixture.h"
 #include "Input/KeyCodes.h"
+#include "Logger/CallbackSink.h"
+#include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/Parsers/CSSParser.h"
+#include "UI/Parsers/XMLParser.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,11 @@ Button* ActionOf(UIElement& notice)
     return dynamic_cast<Button*>(FindByClass(&notice, "inspector-notice-action"));
 }
 
+Button* SecondActionOf(UIElement& notice)
+{
+    return dynamic_cast<Button*>(FindByClass(&notice, "inspector-notice-second-action"));
+}
+
 Button* DismissOf(UIElement& notice)
 {
     return dynamic_cast<Button*>(FindByClass(&notice, "inspector-notice-dismiss"));
@@ -94,12 +100,76 @@ bool OnFirstLine(const UIElement& action, const UIElement& text, float lineHeigh
     return action.GetLayoutY() <= firstLineMiddle && firstLineMiddle <= Bottom(action);
 }
 
+// Compares layout boxes only: a line of text wider than its own box still passes. TextFitsItsBox
+// judges the text.
 bool Contains(const UIElement& outer, const UIElement& inner)
 {
     return inner.GetLayoutX() >= outer.GetLayoutX() - kLayoutTolerance &&
            inner.GetLayoutY() >= outer.GetLayoutY() - kLayoutTolerance &&
            Right(inner) <= Right(outer) + kLayoutTolerance && Bottom(inner) <= Bottom(outer) + kLayoutTolerance;
 }
+
+// True when no word of `text` is wider than its layout box, or the text's style breaks each wider word
+// onto more than one line. Only for a label that wraps at spaces, as the notice text does.
+bool TextFitsItsBox(GameEngine::UIManager& ui, const Label& text)
+{
+    const float width = text.GetLayoutWidth();
+    for (const std::string_view word : GameEngine::Split(text.GetText(), ' '))
+    {
+        if (ui.MeasureTextWidth(text, word) > width + kLayoutTolerance &&
+            ui.MeasureTextLineCount(text, std::string(word), width) <= 1)
+            return false;
+    }
+    return true;
+}
+
+// The classes in `element` and its subtree that end with `suffix`.
+int CountClassesEndingWith(const UIElement& element, std::string_view suffix)
+{
+    int count = static_cast<int>(std::count_if(element.GetClasses().begin(), element.GetClasses().end(),
+                                               [suffix](const std::string& name) { return name.ends_with(suffix); }));
+    for (const auto& child : element.GetChildren())
+        if (child)
+            count += CountClassesEndingWith(*child, suffix);
+    return count;
+}
+
+// Collects the error lines logged while it lives. The logger owns the sink; only the callback is
+// unregistered.
+class ErrorLines
+{
+public:
+    ErrorLines()
+    {
+        Logger::Log::Initialize({Logger::LogLevel::Debug, false});
+        auto sink = std::make_unique<Logger::CallbackSink>();
+        m_Sink = sink.get();
+        Logger::Log::AddSink(std::move(sink));
+        m_CallbackId = m_Sink->RegisterCallback([this](const Logger::LogMessage& message) { Collect(message); });
+    }
+    ~ErrorLines() { m_Sink->UnregisterCallback(m_CallbackId); }
+
+    std::vector<std::string> Lines()
+    {
+        Logger::Log::Flush();
+        const std::scoped_lock lock(m_Mutex);
+        return m_Lines;
+    }
+
+private:
+    void Collect(const Logger::LogMessage& message)
+    {
+        if (message.Level != Logger::LogLevel::Error)
+            return;
+        const std::scoped_lock lock(m_Mutex);
+        m_Lines.push_back(message.Message);
+    }
+
+    Logger::CallbackSink* m_Sink = nullptr;
+    std::uint64_t m_CallbackId = 0;
+    std::mutex m_Mutex;
+    std::vector<std::string> m_Lines;
+};
 
 } // namespace
 
@@ -151,14 +221,78 @@ TEST(InspectorNotice, ShowsADismissOnlyWhenGivenOneAndItReachesItsHandler)
     EXPECT_EQ(invoked, 0) << "the dismiss ran the action";
 }
 
-// Focus is tracked by element id, so two notices whose actions shared one would hand the keyboard
-// to the first whichever was focused: Tab to the second notice's Discard and Enter discards the
-// first field.
+// Markdown text takes the place of the plain text, in the kind's text class, and draws inline code
+// in the code font: a key in a sentence reads as the key.
+TEST(InspectorNotice, ShowsMarkdownTextInPlaceOfItsTextWithInlineCode)
+{
+    InspectorNotice notice("plain");
+    Label* text = TextOf(notice);
+    UIElement* markdown = FindByClass(&notice, "inspector-notice-markdown");
+    ASSERT_NE(text, nullptr);
+    ASSERT_NE(markdown, nullptr) << "the notice's Markdown text is not in the tree; InspectorNotice.uxml is staged "
+                                    "beside the test executable under Assets/UI/controls/InspectorNotice/";
+    EXPECT_TRUE(markdown->HasClass("hidden")) << "a notice given no Markdown shows an empty Markdown text";
+
+    notice.SetMarkdownText("Not used: `specularIor`.");
+
+    EXPECT_TRUE(text->HasClass("hidden")) << "the plain text still shows beside the Markdown text";
+    EXPECT_FALSE(markdown->HasClass("hidden"));
+    EXPECT_TRUE(markdown->HasClass("inspector-notice-text-warning")) << "the Markdown text is not in the kind's color";
+    auto* code = dynamic_cast<Label*>(FindByClass(markdown, "markdown-code"));
+    ASSERT_NE(code, nullptr) << "the inline code is not drawn as code";
+    EXPECT_EQ(code->GetText(), "specularIor");
+}
+
+// The last of SetText and SetMarkdownText decides which text shows: the other one hides, in both orders.
+TEST(InspectorNotice, TheLastTextSetIsTheOneThatShows)
+{
+    InspectorNotice notice("plain");
+    Label* text = TextOf(notice);
+    UIElement* markdown = FindByClass(&notice, "inspector-notice-markdown");
+    ASSERT_NE(text, nullptr);
+    ASSERT_NE(markdown, nullptr);
+
+    notice.SetMarkdownText("Not used: `specularIor`.");
+    notice.SetText("Generated by Garden Path.");
+    EXPECT_FALSE(text->HasClass("hidden")) << "the plain text set last is hidden";
+    EXPECT_TRUE(markdown->HasClass("hidden")) << "the Markdown text still shows over the plain text set after it";
+    EXPECT_EQ(text->GetText(), "Generated by Garden Path.");
+
+    notice.SetMarkdownText("Not used: `specularIor`.");
+    EXPECT_TRUE(text->HasClass("hidden"));
+    EXPECT_FALSE(markdown->HasClass("hidden"));
+}
+
+// A second action shows only when the notice is given one, after the first, and its button reaches
+// the handler it was given, not the first action's.
+TEST(InspectorNotice, ShowsASecondActionOnlyWhenGivenOneAndItReachesItsHandler)
+{
+    InspectorNotice notice("3 values in this material are not used by its shader.");
+    Button* second = SecondActionOf(notice);
+    ASSERT_NE(second, nullptr) << "the notice's second action is not in the tree; InspectorNotice.uxml is staged "
+                                  "beside the test executable under Assets/UI/controls/InspectorNotice/";
+    EXPECT_TRUE(second->HasClass("hidden")) << "a notice that was not given a second action shows one";
+    EXPECT_EQ(second->GetText(), "");
+
+    int invoked = 0;
+    int secondInvoked = 0;
+    notice.SetAction("Remove Unused Values", "", [&invoked]() { ++invoked; });
+    EXPECT_TRUE(second->HasClass("hidden")) << "giving the notice an action showed its second action";
+    notice.SetSecondAction("Copy Shader Lines", "Paste them into water.glsl", [&secondInvoked]() { ++secondInvoked; });
+
+    EXPECT_FALSE(second->HasClass("hidden"));
+    EXPECT_EQ(second->GetText(), "Copy Shader Lines");
+    EXPECT_EQ(second->GetTooltip(), "Paste them into water.glsl");
+    Click(*second);
+    EXPECT_EQ(secondInvoked, 1) << "the second action has to reach the handler it was given";
+    EXPECT_EQ(invoked, 0) << "the second action ran the first action";
+}
+
 // A notice is a warning unless it is built to inform or to report a failure; the kind is one class on
 // the control and one on each part (the action included), which the stylesheet paints.
 TEST(InspectorNotice, TheKindIsOneClassOnTheControlAndOnEachPart)
 {
-    const std::vector<std::string> parts{"plate", "glyph", "title", "text", "action", "dismiss"};
+    const std::vector<std::string> parts{"plate", "glyph", "title", "text", "action", "second-action", "dismiss"};
     const std::vector<std::pair<InspectorNotice::Kind, std::string>> kinds{
         {InspectorNotice::Kind::Warning, "warning"},
         {InspectorNotice::Kind::Information, "information"},
@@ -177,6 +311,63 @@ TEST(InspectorNotice, TheKindIsOneClassOnTheControlAndOnEachPart)
     }
 }
 
+// A layout declares a notice by its tag: the kind attribute gives the control and every part the kind's
+// class and no other kind's, the text attribute is the text, and the owner binds the action by the id.
+TEST(InspectorNotice, ALayoutDeclaresANoticeByItsTagKindAndText)
+{
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(GameEngine::UIParsing::XMLParser::ParseLayoutFromString(
+        R"(<UIElement><InspectorNotice id="start-notice" kind="information" text="Pick a program to start." /></UIElement>)",
+        root));
+    auto* notice = dynamic_cast<InspectorNotice*>(root->FindById(HashStringId("start-notice")));
+    ASSERT_NE(notice, nullptr) << "the layout tag does not make an InspectorNotice";
+
+    EXPECT_TRUE(notice->HasClass("inspector-notice-information"));
+    const std::vector<std::string> parts{"plate", "glyph", "title", "text", "action", "second-action", "dismiss"};
+    for (const std::string& part : parts)
+    {
+        UIElement* element = FindByClass(notice, "inspector-notice-" + part);
+        ASSERT_NE(element, nullptr) << part << "; InspectorNotice.uxml is staged beside the test executable";
+        EXPECT_TRUE(element->HasClass("inspector-notice-" + part + "-information")) << part;
+    }
+    EXPECT_EQ(CountClassesEndingWith(*notice, "-warning"), 0) << "a part keeps the default kind's class";
+    Label* text = TextOf(*notice);
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(text->GetText(), "Pick a program to start.");
+
+    int invoked = 0;
+    notice->SetAction("Start", "Create the program", [&invoked]() { ++invoked; });
+    Button* action = ActionOf(*notice);
+    ASSERT_NE(action, nullptr);
+    Click(*action);
+    EXPECT_EQ(invoked, 1);
+}
+
+// A kind the notice does not have is refused with an error that names the kinds it has, and the notice
+// stays a warning.
+TEST(InspectorNotice, ALayoutWithAnUnknownKindIsRefusedAndNamesTheKinds)
+{
+    ErrorLines errors;
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(GameEngine::UIParsing::XMLParser::ParseLayoutFromString(
+        R"(<InspectorNotice kind="hint" text="Pick a program to start." />)", root));
+    auto* notice = dynamic_cast<InspectorNotice*>(root.get());
+    ASSERT_NE(notice, nullptr);
+
+    EXPECT_TRUE(notice->HasClass("inspector-notice-warning"));
+    EXPECT_EQ(CountClassesEndingWith(*notice, "-hint"), 0);
+    const std::vector<std::string> lines = errors.Lines();
+    const auto namesTheKinds = [](const std::string& line)
+    {
+        return line.find("'hint'") != std::string::npos && line.find("information") != std::string::npos &&
+               line.find("warning") != std::string::npos && line.find("error") != std::string::npos;
+    };
+    EXPECT_EQ(std::count_if(lines.begin(), lines.end(), namesTheKinds), 1);
+}
+
+// Focus is tracked by element id, so two notices whose actions shared one would hand the keyboard
+// to the first whichever was focused: Tab to the second notice's Discard and Enter discards the
+// first field.
 TEST(InspectorNotice, EachActionIsAFocusTargetOfItsOwn)
 {
     auto root = std::make_unique<UIElement>();
@@ -198,6 +389,45 @@ TEST(InspectorNotice, EachActionIsAFocusTargetOfItsOwn)
     ASSERT_FALSE(focusedId.empty());
     EXPECT_EQ(fixture.Ui->GetRootElement()->FindById(HashStringId(focusedId)), secondAction)
         << "the focus resolves to another notice's action (id '" << focusedId << "')";
+}
+
+// The notice's Markdown text is selectable, so it takes the focus from a press, but Tab never stops
+// on it: Tab goes from one notice's action to the next as it does with plain text.
+TEST(InspectorNotice, TabSkipsTheSelectableText)
+{
+    auto root = std::make_unique<UIElement>();
+    auto first = std::make_unique<InspectorNotice>("plain");
+    auto second = std::make_unique<InspectorNotice>("Authored value \"0xdecaf\" for Seed could not be read.");
+    first->SetMarkdownText("Not used: `specularIor`.");
+    first->SetAction("Remove Unused Values", "", []() {});
+    second->SetAction("Discard preserved value", "", []() {});
+    UIElement* markdown = FindByClass(first.get(), "inspector-notice-markdown");
+    Button* firstAction = ActionOf(*first);
+    Button* secondAction = ActionOf(*second);
+    ASSERT_NE(markdown, nullptr);
+    ASSERT_NE(firstAction, nullptr);
+    ASSERT_NE(secondAction, nullptr);
+    root->AddChild(std::move(first));
+    root->AddChild(std::move(second));
+
+    InspectorLayoutFixture fixture;
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    constexpr int kKeyPress = 1;
+    constexpr int kTabs = 4;
+    std::vector<const UIElement*> visited;
+    for (int tab = 0; tab < kTabs; ++tab)
+    {
+        fixture.Ui->OnKey(GameEngine::Input::kKeyCode_Tab, kKeyPress, 0);
+        fixture.Ui->Update(1.0f / 60.0f, /*interactive=*/true);
+        const std::string& focusedId = fixture.Ui->GetFocusedElementId();
+        visited.push_back(focusedId.empty() ? nullptr
+                                            : fixture.Ui->GetRootElement()->FindById(HashStringId(focusedId)));
+    }
+    EXPECT_EQ(std::count(visited.begin(), visited.end(), markdown), 0) << "Tab stopped on the Markdown text";
+    EXPECT_NE(std::count(visited.begin(), visited.end(), firstAction), 0);
+    EXPECT_NE(std::count(visited.begin(), visited.end(), secondAction), 0);
 }
 
 // With an action, the button is inside the plate, at the end of the text's row and as wide as its
@@ -230,7 +460,8 @@ TEST(InspectorNoticeLayout, TheActionSitsAtTheEndOfTheTextsRowAndTakesNoSpaceWit
     ASSERT_NE(action, nullptr);
     ASSERT_GT(text->GetLayoutHeight(), 0.0f) << "no text measured, so nothing below can be judged";
 
-    EXPECT_TRUE(Contains(*plate, *text));
+    EXPECT_TRUE(Contains(*plate, *text)) << "the text's box runs past its plate";
+    EXPECT_TRUE(TextFitsItsBox(*fixture.Ui, *text)) << "the text runs past its box";
     EXPECT_TRUE(Contains(*plate, *action)) << "the action has to sit on the plate it belongs to";
     EXPECT_GE(action->GetLayoutX(), Right(*text)) << "the action follows the text on its row";
     EXPECT_TRUE(OnFirstLine(*action, *text, text->GetLayoutHeight())) << "the action sits on the text's line";
@@ -276,7 +507,8 @@ TEST(InspectorNoticeLayout, ALongTextWrapsInsideThePlateBesideItsAction)
     ASSERT_GT(lineHeight, 0.0f) << "no text measured, so a wrap cannot be told from a fixture without a font";
 
     EXPECT_GE(text->GetLayoutHeight(), 2.0f * lineHeight) << "the long text did not wrap";
-    EXPECT_TRUE(Contains(*plate, *text)) << "the text runs past its plate";
+    EXPECT_TRUE(Contains(*plate, *text)) << "the text's box runs past its plate";
+    EXPECT_TRUE(TextFitsItsBox(*fixture.Ui, *text)) << "the text runs past its box";
     EXPECT_TRUE(Contains(*plate, *ActionOf(*wrappedRaw)));
     EXPECT_GE(ActionOf(*wrappedRaw)->GetLayoutX(), Right(*text)) << "the action sits beside the text";
     EXPECT_TRUE(OnFirstLine(*ActionOf(*wrappedRaw), *text, lineHeight)) << "the action sits on the first line";
@@ -315,11 +547,37 @@ TEST(InspectorNoticeLayout, WithNoRoomBesideTheTextTheActionWrapsUnderIt)
             << "the action goes under the text at " << viewportWidth << " px";
         EXPECT_NEAR(Right(*plate) - Right(*action), text->GetLayoutX() - plate->GetLayoutX(), kLayoutTolerance)
             << "the wrapped action stays at the row's end at " << viewportWidth << " px";
-        EXPECT_TRUE(Contains(*plate, *text)) << "the text runs past its plate at " << viewportWidth << " px";
+        EXPECT_TRUE(Contains(*plate, *text)) << "the text's box runs past its plate at " << viewportWidth << " px";
+        EXPECT_TRUE(TextFitsItsBox(*fixture.Ui, *text)) << "the text runs past its box at " << viewportWidth << " px";
         EXPECT_TRUE(Contains(*plate, *action));
         EXPECT_LE(Right(*plate), static_cast<float>(viewportWidth) + kLayoutTolerance)
             << "the plate runs out of the panel at " << viewportWidth << " px";
     }
+}
+
+// A path with no space in it, wider than the plate, breaks inside the plate rather than run past it.
+TEST(InspectorNoticeLayout, APathWithNoSpaceBreaksInsideThePlate)
+{
+    auto root = std::make_unique<UIElement>();
+    auto notice = std::make_unique<InspectorNotice>("Assets/Textures/Terrain/RockCliff_Albedo_Roughness_Packed.png");
+    InspectorNotice* noticeRaw = notice.get();
+    root->AddChild(std::move(notice));
+
+    InspectorLayoutFixture fixture;
+    fixture.ViewportW = 200;
+    fixture.ExtraSheets = kNoticeSheets;
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    Label* text = TextOf(*noticeRaw);
+    UIElement* plate = FindByClass(noticeRaw, "inspector-notice-plate");
+    ASSERT_NE(text, nullptr);
+    ASSERT_NE(plate, nullptr);
+    ASSERT_GT(fixture.Ui->MeasureTextWidth(*text, text->GetText()), plate->GetLayoutWidth())
+        << "the path fits on one line of the plate, so nothing below can be judged";
+
+    EXPECT_TRUE(Contains(*plate, *text)) << "the text's box runs past its plate";
+    EXPECT_TRUE(TextFitsItsBox(*fixture.Ui, *text)) << "the path runs past its box instead of breaking";
 }
 
 // The dismiss follows the action on its line, at the end of the text's row; where the row has no room

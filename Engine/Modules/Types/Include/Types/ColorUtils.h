@@ -1,9 +1,15 @@
 #pragma once
 
 #include "Types/Color.h"
+#include "Types/FormatNumber.h"
+#include "Types/ParseNumber.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace GameEngine
 {
@@ -31,6 +37,49 @@ inline ColorLinear UnpackArgb(std::uint32_t argb)
     constexpr float kInv255 = 1.0f / 255.0f;
     return {static_cast<float>((argb >> 16) & 0xFF) * kInv255, static_cast<float>((argb >> 8) & 0xFF) * kInv255,
             static_cast<float>(argb & 0xFF) * kInv255, static_cast<float>((argb >> 24) & 0xFF) * kInv255};
+}
+
+/// The digit layout of hex color text.
+enum class HexColorForm : std::uint8_t
+{
+    /// "#RRGGBB": six digits. A format drops alpha; a parse gives an opaque color.
+    Rgb,
+    /// "#AARRGGBB": eight digits, alpha first. A parse also reads "#RRGGBB" as an opaque color.
+    Argb,
+};
+
+/// Reads hex color text as 0xAARRGGBB. The leading '#' is optional and the digits may be of either case.
+/// `form` sets the digit counts that the text may have. Null for all other text: white space, a sign, a
+/// "0x" prefix, a bad digit or a different count. ParseHexColor("#3f5f9f", HexColorForm::Rgb) is 0xFF3F5F9F.
+inline std::optional<std::uint32_t> ParseHexColor(std::string_view text, HexColorForm form)
+{
+    constexpr std::size_t kRgbDigits = 6;
+    constexpr std::size_t kArgbDigits = 8;
+    constexpr int kHexBase = 16;
+    constexpr std::uint32_t kOpaque = 0xFF000000u;
+    if (text.starts_with('#'))
+        text.remove_prefix(1);
+    const bool rgb = text.size() == kRgbDigits;
+    if (!rgb && !(form == HexColorForm::Argb && text.size() == kArgbDigits))
+        return std::nullopt;
+    // The count check comes first, so the value fits 32 bits.
+    const std::optional<std::uint64_t> value = ParseUnsigned(text, kHexBase);
+    if (!value)
+        return std::nullopt;
+    const auto color = static_cast<std::uint32_t>(*value);
+    return rgb ? (kOpaque | color) : color;
+}
+
+/// Writes 0xAARRGGBB as hex color text in `form`: a '#' and upper-case digits.
+/// FormatHexColor(0x80FF0000, HexColorForm::Rgb) is "#FF0000"; with HexColorForm::Argb it is "#80FF0000".
+inline std::string FormatHexColor(std::uint32_t argb, HexColorForm form)
+{
+    constexpr int kRgbDigits = 6;
+    constexpr int kArgbDigits = 8;
+    constexpr std::uint32_t kRgbMask = 0x00FFFFFFu;
+    if (form == HexColorForm::Rgb)
+        return "#" + ToUpperAscii(FormatHex(argb & kRgbMask, kRgbDigits));
+    return "#" + ToUpperAscii(FormatHex(argb, kArgbDigits));
 }
 
 /// Luminance of a linear Rec.709 / sRGB-primaries color (the engine's scene-linear space), with the

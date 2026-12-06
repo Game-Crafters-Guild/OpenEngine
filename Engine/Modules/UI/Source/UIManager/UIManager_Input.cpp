@@ -11,7 +11,7 @@
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UI/Utf8Helpers.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 #include <filesystem>
 
@@ -138,19 +138,8 @@ UIElement* UIManager::ResolveButtonTarget() const
     // Capture outranks the pointer: a control that took the gesture keeps it
     // even once the cursor has left, which is the same rule the release edge
     // and CancelPress apply.
-    if (m_MouseCaptured)
-    {
-        if (m_CaptureElement)
-            return m_CaptureElement;
-        if (!m_CaptureId.empty())
-        {
-            if (UIElement* r = GetRootElement())
-            {
-                if (UIElement* byId = r->FindById(HashStringId(m_CaptureId)))
-                    return byId;
-            }
-        }
-    }
+    if (m_MouseCaptured && m_CaptureElement)
+        return m_CaptureElement;
     return PointerTargetForDispatch();
 }
 
@@ -168,7 +157,7 @@ UIElement* UIManager::PointerTargetForDispatch() const
     // back a stale pointer.
     if (!m_MouseMoved)
         return m_HoveredInstanceId != 0 ? FindElementByInstanceId(m_HoveredInstanceId) : nullptr;
-    return HitTestTree(m_MouseX, m_MouseY);
+    return FindPointerTargetAt(m_MouseX, m_MouseY);
 }
 
 void UIManager::MarkPseudoStateForSyncTransition(uint64_t activeBeforeInstanceId,
@@ -228,17 +217,20 @@ bool UIManager::OnMouseButton(int button, bool down)
     // button, and only its release ends the press and carries it. Another
     // button's press or release while the press is held raises nothing.
     const bool isEdge = down ? !m_MouseDown : (m_MouseDown && button == m_MouseButton);
-    // A press starts a gesture of its own, which never inherits the lock an
-    // earlier drag asked for, even when the same element captures again
-    // before the next Update tells the host.
+    // A press starts a gesture of its own, which never inherits the lock or the
+    // Escape cancel an earlier drag asked for, even when the same element
+    // captures again before the next Update tells the host.
     if (down && isEdge)
+    {
         m_PointerLockCaptureInstanceId = 0;
+        m_EscapeCancelCaptureInstanceId = 0;
+    }
     // Another button's press during a locked drag cancels the drag; it starts
     // nothing of its own, and its release, like the held button's, finds no
     // press to end.
     if (down && !isEdge && IsCapturedPointerLocked())
     {
-        CancelPress();
+        CancelPress(PointerCancelCause::OtherButton);
         return true;
     }
 
@@ -350,14 +342,13 @@ bool UIManager::DispatchMouseButtonRelease()
     {
         if (UIElement* capturer = ResolveButtonTarget(); capturer && !ReceivesInput(capturer))
         {
-            CancelPress();
+            CancelPress(PointerCancelCause::CapturerDisabled);
             return true;
         }
     }
 
     const bool hadCapture = m_MouseCaptured;
     UIElement* const capturedForFocus = m_CaptureElement;
-    const std::string capturedIdForFocus = m_CaptureId;
 
     UIElement* const pointerTarget = PointerTargetForDispatch();
     UIElement* upTarget = hadCapture ? ResolveButtonTarget() : pointerTarget;
@@ -399,14 +390,8 @@ bool UIManager::DispatchMouseButtonRelease()
     bool preserveFocus = false;
     if (hadCapture && !m_FocusId.empty())
     {
-        UIElement* capturedResolved = capturedForFocus;
-        if (!capturedResolved && !capturedIdForFocus.empty())
-        {
-            if (UIElement* root = GetRootElement())
-                capturedResolved = root->FindById(HashStringId(capturedIdForFocus));
-        }
-        if (capturedResolved)
-            preserveFocus = capturedResolved->IsFocusTargetForId(m_FocusId);
+        if (capturedForFocus)
+            preserveFocus = capturedForFocus->IsFocusTargetForId(m_FocusId);
     }
     if (preserveFocus)
         return consumed;
@@ -424,11 +409,6 @@ bool UIManager::DispatchMouseButtonRelease()
     if (hadCapture)
     {
         released = capturedForFocus;
-        if (!released && !capturedIdForFocus.empty())
-        {
-            if (UIElement* root = GetRootElement())
-                released = root->FindById(HashStringId(capturedIdForFocus));
-        }
         if (released && !(released->ResolveFocusTarget() && released->ResolveFocusTarget()->IsFocusable()))
             released = nullptr;
     }
@@ -449,7 +429,7 @@ bool UIManager::DispatchMouseButtonRelease()
     return consumed;
 }
 
-void UIManager::CancelPress()
+void UIManager::CancelPress(PointerCancelCause cause)
 {
     UI::UiContextScope uiScope(m_Dispatcher.get(), m_Scheduler.get());
     if (!m_MouseDown && !m_MouseCaptured)
@@ -472,7 +452,7 @@ void UIManager::CancelPress()
         bool treeMutated = false;
         const uint64_t treeGenBefore = m_TreeStructureGeneration.load(std::memory_order_relaxed);
         DispatchBubbleEvent(target, kEventMouseCancel, m_MouseButton, /*bubble=*/true, treeMutated,
-                            treeGenBefore);
+                            treeGenBefore, cause);
     }
 
     // An abandoned drag is cancelled, never committed: the drop position is exactly the
@@ -620,11 +600,12 @@ bool UIManager::OnKey(int key, int action, int mods)
 
     m_Modifiers.ApplyKeyEvent(key, isRelease, mods);
 
-    // Escape cancels a locked drag before anything else hears the key, so it
-    // neither reaches a focused control nor the shortcuts behind the UI.
-    if (isPress && key == Input::kKeyCode_Escape && IsCapturedPointerLocked())
+    // Escape cancels a locked drag, or a capture that asked for it, before
+    // anything else hears the key, so it neither reaches a focused control nor
+    // the shortcuts behind the UI.
+    if (isPress && key == Input::kKeyCode_Escape && (IsCapturedPointerLocked() || IsCaptureCancelledByEscape()))
     {
-        CancelPress();
+        CancelPress(PointerCancelCause::Escape);
         return true;
     }
 
@@ -1123,12 +1104,13 @@ bool UIManager::OnScroll(float xoffset, float yoffset)
 
 bool UIManager::DispatchBubbleEvent(UIElement* target, EventId id, int button,
                                     bool bubble, bool& treeMutated,
-                                    uint64_t treeGenBefore)
+                                    uint64_t treeGenBefore, PointerCancelCause cancelCause)
 {
     if (!target)
         return false;
     UIEvent ev;
     ev.Id = id;
+    ev.CancelCause = cancelCause;
     ev.X = m_MouseX;
     ev.Y = m_MouseY;
     if (id == kEventMouseCancel)
@@ -1169,7 +1151,9 @@ bool UIManager::DispatchBubbleEvent(UIElement* target, EventId id, int button,
     }
 
     {
-        UIElement::SetInEventDispatch(true);
+        // The guard lowers the depth when a handler throws; a raised depth makes every later
+        // RemoveChild defer.
+        ScopedInputEventDispatchGuard dispatchGuard;
         const Mathematics::Vector2 window(ev.X, ev.Y);
         const bool transformed = TransformAppliesAlongChain(target);
         ev.WindowX = window.x;
@@ -1193,7 +1177,6 @@ bool UIManager::DispatchBubbleEvent(UIElement* target, EventId id, int button,
             Logger::Log::Warning("UI: ancestor depth limit reached during event bubbling");
         }
     }
-    UIElement::SetInEventDispatch(false);
     // Snapshot the requested-capture element's identity BEFORE running the deferred actions below.
     // Those actions (e.g. an inspector rebuild posted from a dropdown commit) can destroy that
     // element, so ev.captureRequested must not be dereferenced afterwards — we re-resolve it by

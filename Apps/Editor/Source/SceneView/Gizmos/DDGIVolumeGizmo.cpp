@@ -33,40 +33,44 @@ namespace
 constexpr int kMaxDrawnProbeMarkers = 4096;
 constexpr float kProbeMarkerHalfExtent = 0.06f;
 
+// A point of the volume icon: (x, y) in icon units on the camera-facing plane at `position`, scaled by `radius`.
+GizmoPoint VolumeIconPoint(const GizmoPoint& position, const Vector3& right, const Vector3& up, float radius, float x, float y)
+{
+    return position + right * x * radius + up * y * radius;
+}
+
 // A small diamond-in-a-square icon — visually distinct from
 // ReflectionProbeGizmo's circular icon at a glance.
-void DrawVolumeIcon(GizmoRenderContext& ctx, const Vector3& pos, const Vector3& right, const Vector3& up,
+void DrawVolumeIcon(GizmoRenderContext& context, const GizmoPoint& pos, const Vector3& right, const Vector3& up,
                     float radius, const Color& color, float thickness)
 {
-    GizmoLineBatch batch(ctx, color, thickness);
+    GizmoLineBatch batch(context, color, thickness);
 
-    auto point = [&](float x, float y)
-    {
-        return pos + right * x * radius + up * y * radius;
-    };
-
-    const Vector3 corners[4] = {
-        point(-0.8f, -0.8f),
-        point(0.8f, -0.8f),
-        point(0.8f, 0.8f),
-        point(-0.8f, 0.8f)};
+    const GizmoPoint corners[4] = {
+        VolumeIconPoint(pos, right, up, radius, -0.8f, -0.8f),
+        VolumeIconPoint(pos, right, up, radius, 0.8f, -0.8f),
+        VolumeIconPoint(pos, right, up, radius, 0.8f, 0.8f),
+        VolumeIconPoint(pos, right, up, radius, -0.8f, 0.8f)};
     for (int i = 0; i < 4; ++i)
         batch.AddLine(corners[i], corners[(i + 1) % 4]);
 
-    const Vector3 diamond[4] = {
-        point(0.0f, -0.9f),
-        point(0.9f, 0.0f),
-        point(0.0f, 0.9f),
-        point(-0.9f, 0.0f)};
+    const GizmoPoint diamond[4] = {
+        VolumeIconPoint(pos, right, up, radius, 0.0f, -0.9f),
+        VolumeIconPoint(pos, right, up, radius, 0.9f, 0.0f),
+        VolumeIconPoint(pos, right, up, radius, 0.0f, 0.9f),
+        VolumeIconPoint(pos, right, up, radius, -0.9f, 0.0f)};
     for (int i = 0; i < 4; ++i)
         batch.AddLine(diamond[i], diamond[(i + 1) % 4]);
 }
 
-void DrawProbeMarker(GizmoLineBatch& batch, const Vector3& pos, float halfExtent)
+void DrawProbeMarker(GizmoLineBatch& batch, const GizmoPoint& pos, float halfExtent)
 {
-    batch.AddLine(Vector3(pos.x - halfExtent, pos.y, pos.z), Vector3(pos.x + halfExtent, pos.y, pos.z));
-    batch.AddLine(Vector3(pos.x, pos.y - halfExtent, pos.z), Vector3(pos.x, pos.y + halfExtent, pos.z));
-    batch.AddLine(Vector3(pos.x, pos.y, pos.z - halfExtent), Vector3(pos.x, pos.y, pos.z + halfExtent));
+    const Vector3 alongX(halfExtent, 0.0f, 0.0f);
+    const Vector3 alongY(0.0f, halfExtent, 0.0f);
+    const Vector3 alongZ(0.0f, 0.0f, halfExtent);
+    batch.AddLine(pos - alongX, pos + alongX);
+    batch.AddLine(pos - alongY, pos + alongY);
+    batch.AddLine(pos - alongZ, pos + alongZ);
 }
 
 } // namespace
@@ -87,10 +91,14 @@ void DDGIVolumeGizmo::Render(GizmoRenderContext& context)
     if (!world)
         return;
 
-    const Vector3* camPosPtr = context.GetCameraWorldPosition();
-    if (!camPosPtr)
+    const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition();
+    if (!eye)
         return;
-    const Vector3& camPos = *camPosPtr;
+    const GizmoPoint camPos = context.ToDrawFrame(*eye);
+    // DDGIVolumeSystem fits a followed volume to the eye in 32-bit world space: the gizmo draws that center
+    // from the world origin.
+    const Vector3 eyeFromWorldOrigin = *eye - Mathematics::WorldPosition{};
+    const GizmoPoint worldOrigin = context.ToDrawFrame(Mathematics::WorldPosition{});
     const float orthoHeight = (context.HasOrthoHeight() && context.GetOrthoHeight() > 0.0f)
                                   ? context.GetOrthoHeight()
                                   : 0.0f;
@@ -111,12 +119,12 @@ void DDGIVolumeGizmo::Render(GizmoRenderContext& context)
                 // × transform scale — DDGIVolume.h's doc). v1 ignores rotation
                 // only, so this is still a plain world-axis-aligned box and no
                 // oriented-box math is needed.
-                const Vector3 pos = xf.GetPosition() - Mathematics::WorldPosition{};
+                const GizmoPoint pos = context.ToDrawFrame(xf.GetPosition());
 
                 Vector3 right;
                 Vector3 up;
-                BuildBillboardBasis(pos, camPos, right, up);
-                const float iconRadius = ComputeGizmoIconWorldRadius(pos, camPos, orthoHeight);
+                BuildBillboardBasis(camPos - pos, right, up);
+                const float iconRadius = ComputeGizmoIconWorldRadius(pos - camPos, orthoHeight);
                 const Color iconColor(emphasize ? 1.0f : 0.85f, emphasize ? 0.65f : 0.45f, 0.15f,
                                       emphasize ? 1.0f : 0.78f);
                 DrawVolumeIcon(context, pos, right, up, iconRadius, iconColor, emphasize ? 2.0f : 1.35f);
@@ -133,7 +141,7 @@ void DDGIVolumeGizmo::Render(GizmoRenderContext& context)
                 // Same derivation the extraction system feeds the GPU, so the
                 // drawn box is exactly the sampled box.
                 Vector3 halfExtents = Engine::Renderer::DDGIProbeFeature::ComputeVolumeHalfExtents(
-                    xf.ToMatrix4x4(xf.GetPosition() - Mathematics::WorldPosition{}));
+                    xf.ToMatrix4x4(Vector3{}));
 
                 // A following volume is not where its transform says it is, so
                 // draw it where DDGIVolumeSystem::ApplyCameraFit puts it. The
@@ -141,19 +149,18 @@ void DDGIVolumeGizmo::Render(GizmoRenderContext& context)
                 // tracks the camera continuously while the runtime grid moves
                 // in steps: the box is right whenever the camera is at rest,
                 // which is when anyone reads it.
-                Vector3 centre = pos;
+                GizmoPoint centre = pos;
                 if (volume.Fit == Components::DDGIVolumeFit::FollowCamera)
                 {
                     // A followed volume ignores the transform entirely: its size
-                    // comes from FollowRange and its centre from the camera. Both
-                    // derivations must match DDGIVolumeSystem::ApplyCameraFit, or
-                    // the drawn box is not the sampled one.
-                    const float range = std::max(volume.FollowRange, 0.1f);
-                    const float heightFraction = std::clamp(volume.FollowHeightFraction, 0.05f, 4.0f);
-                    halfExtents = Vector3(range, range * heightFraction, range);
-                    const Vector3 gridSizeWS = halfExtents * 2.0f;
-                    centre = Engine::Renderer::DDGIProbeFeature::SnapCentreToProbeGrid(camPos, gridSizeWS,
-                                                                                       volume.Divisions);
+                    // comes from FollowRange and its centre from the camera, by the
+                    // same functions DDGIVolumeSystem::ApplyCameraFit calls.
+                    const Vector3 gridSizeWS = Engine::Renderer::DDGIProbeFeature::ComputeFollowGridSize(
+                        volume.FollowRange, volume.FollowHeightFraction);
+                    halfExtents = gridSizeWS * 0.5f;
+                    centre = worldOrigin + Engine::Renderer::DDGIProbeFeature::SnapToProbeGrid(
+                                               eyeFromWorldOrigin, gridSizeWS, volume.Divisions)
+                                               .CentreWS;
                 }
                 if (emphasize)
                 {
@@ -174,7 +181,7 @@ void DDGIVolumeGizmo::Render(GizmoRenderContext& context)
 
                 const Color markerColor(0.35f, 0.85f, 1.0f, 0.7f);
                 GizmoLineBatch batch(context, markerColor, 1.0f);
-                const Vector3 gridMin = centre - halfExtents;
+                const GizmoPoint gridMin = centre - halfExtents;
                 for (int32_t idx = 0; idx < probeTotal; idx += stride)
                 {
                     const int32_t x = idx % probeCount[0];
@@ -187,8 +194,8 @@ void DDGIVolumeGizmo::Render(GizmoRenderContext& context)
                                           : 0.5f,
                         probeCount[2] > 1 ? static_cast<float>(z) / static_cast<float>(probeCount[2] - 1)
                                           : 0.5f);
-                    const Vector3 probePos(gridMin.x + t.x * gridSizeWS.x, gridMin.y + t.y * gridSizeWS.y,
-                                           gridMin.z + t.z * gridSizeWS.z);
+                    const GizmoPoint probePos =
+                        gridMin + Vector3(t.x * gridSizeWS.x, t.y * gridSizeWS.y, t.z * gridSizeWS.z);
                     DrawProbeMarker(batch, probePos, kProbeMarkerHalfExtent);
                 }
             });

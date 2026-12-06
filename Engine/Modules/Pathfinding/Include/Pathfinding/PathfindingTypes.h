@@ -1,10 +1,12 @@
 #pragma once
 
 #include "Mathematics/Quaternion.h"
+#include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -28,13 +30,6 @@ enum class GridType : uint8
     Hex
 };
 
-struct PathPoint
-{
-    float32 X = 0.0f;
-    float32 Y = 0.0f;
-    float32 Z = 0.0f;
-};
-
 struct PathHandle
 {
     uint32 Index = 0;
@@ -44,8 +39,8 @@ struct PathHandle
 
 struct PathRequest
 {
-    float32 StartX = 0.0f, StartY = 0.0f, StartZ = 0.0f;
-    float32 EndX = 0.0f, EndY = 0.0f, EndZ = 0.0f;
+    Mathematics::WorldPosition Start;
+    Mathematics::WorldPosition End;
     float32 AgentRadius = 0.5f;
     float32 AgentHeight = 2.0f;
     uint32 ExcludeAgentId = 0; // reservation owner to ignore during A*
@@ -57,15 +52,21 @@ struct GridSettings
 {
     GridType Type = GridType::Square;
     float32 CellSize = 1.0f;
-    float32 OriginX = 0.0f, OriginY = 0.0f, OriginZ = 0.0f;
+    // The grid's minimum corner, exactly. A cell's center and height are offsets from it.
+    Mathematics::WorldPosition Origin;
     uint32 Width = 64;
     uint32 Depth = 64;
     float32 MaxSlope = 45.0f;
     float32 MaxStepHeight = 0.4f;
+
+    /// The offset of a world point from the origin: the difference in double, rounded once.
+    Mathematics::Vector3 ToLocal(const Mathematics::WorldPosition& world) const { return world - Origin; }
+    /// The world point of an offset from the origin, added in double.
+    Mathematics::WorldPosition ToWorld(const Mathematics::Vector3& local) const { return Origin + local; }
 };
 
 // The agent a navigation mesh is built for and its one resolution dial. Recast's other parameters
-// are derived from these (DetourNavMap.cpp, MakeRecastConfig): the cell height, the region and edge
+// are derived from these (DetourNavMap.cpp, TryMakeRecastConfig): the cell height, the region and edge
 // limits and the detail sampling all scale with CellSize.
 struct NavMeshSettings
 {
@@ -108,18 +109,19 @@ struct NavMeshChart
     // Metres along each side.
     float32 Span = 0.0f;
 
-    // World point to chart-local, and back. Both subtract or add the origin in double.
-    void ToChart(float64 x, float64 y, float64 z, float32 out[3]) const
+    /// The chart-local point of a world point: the difference to the origin in double, rounded once.
+    /// The chart must have the identity rotation: the conversion does not apply a rotation.
+    Mathematics::Vector3 ToChart(const Mathematics::WorldPosition& world) const
     {
-        out[0] = static_cast<float32>(x - Origin.X);
-        out[1] = static_cast<float32>(y - Origin.Y);
-        out[2] = static_cast<float32>(z - Origin.Z);
+        assert(HasIdentityRotation() && "NavMeshChart::ToChart: a chart has the identity rotation");
+        return world - Origin;
     }
-    void ToWorld(const float32 local[3], float64 out[3]) const
+    /// The world point of a chart-local point: the origin plus the local, added in double.
+    /// The chart must have the identity rotation: the conversion does not apply a rotation.
+    Mathematics::WorldPosition ToWorld(const Mathematics::Vector3& local) const
     {
-        out[0] = Origin.X + local[0];
-        out[1] = Origin.Y + local[1];
-        out[2] = Origin.Z + local[2];
+        assert(HasIdentityRotation() && "NavMeshChart::ToWorld: a chart has the identity rotation");
+        return Origin + local;
     }
     bool HasIdentityRotation() const
     {
@@ -154,6 +156,21 @@ struct NavTileKeyHash
     }
 };
 
+/// Orders tile keys by Chart, then Z (the row), then X (the column). This is the order in which a bake
+/// lays out the tiles of a chart, so a sorted container fills at its end. Two keys are equivalent only
+/// when all three fields are equal, as for NavTileKey::operator==.
+struct NavTileKeyLess
+{
+    bool operator()(const NavTileKey& a, const NavTileKey& b) const
+    {
+        if (a.Chart != b.Chart)
+            return a.Chart < b.Chart;
+        if (a.Z != b.Z)
+            return a.Z < b.Z;
+        return a.X < b.X;
+    }
+};
+
 struct NavMapHandle
 {
     uint32 Index = 0;
@@ -178,12 +195,14 @@ struct NavLinkId
     bool IsValid() const { return Generation != 0; }
 };
 
+// A link between two maps: a path may cross from Source on SourceMap to Target on TargetMap (and back
+// when Bidirectional). Source and Target are exact world positions.
 struct NavLink
 {
     NavMapHandle SourceMap;
-    float32 SourceX = 0.0f, SourceY = 0.0f, SourceZ = 0.0f;
+    Mathematics::WorldPosition Source;
     NavMapHandle TargetMap;
-    float32 TargetX = 0.0f, TargetY = 0.0f, TargetZ = 0.0f;
+    Mathematics::WorldPosition Target;
     float32 TraversalCost = 1.0f;
     bool Bidirectional = true;
 };
@@ -195,6 +214,10 @@ struct CellReservation
     // 1 = agent body is in this cell now. A* taxes it; movement refuses
     // it (except dest stand-off). 0 = lookahead tax only.
     uint8 Occupancy = 0;
+    // 1 = a body whose agent stands with no destination. The path smoother keeps A*'s detour round it;
+    // it smooths past a moving body as past an open cell. Movement stops an agent short of a standing
+    // body in its destination cell and makes it wait for a moving one.
+    uint8 Standing = 0;
     bool IsActive(float32 currentTime) const { return AgentId != 0 && ExpirationTime > currentTime; }
 };
 
@@ -228,7 +251,7 @@ struct GridPathSolve
     NavMapHandle Map;
     PathRequest Request;
     PathStatus Status = PathStatus::Invalid;
-    std::vector<PathPoint> Points;
+    std::vector<Mathematics::WorldPosition> Points;
     GridSolveRecord Record;
 };
 

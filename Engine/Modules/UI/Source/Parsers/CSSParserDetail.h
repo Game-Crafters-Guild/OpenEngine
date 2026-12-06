@@ -25,26 +25,6 @@ namespace UIParsing
 namespace CSSDetail
 {
 
-inline std::string Trim(const std::string& s)
-{
-    size_t a = 0;
-    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a])))
-        ++a;
-    size_t b = s.size();
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1])))
-        --b;
-    return s.substr(a, b - a);
-}
-
-inline std::string_view TrimView(std::string_view s)
-{
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
-        s.remove_prefix(1);
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
-        s.remove_suffix(1);
-    return s;
-}
-
 inline bool Ieq(std::string_view a, std::string_view b)
 {
     if (a.size() != b.size())

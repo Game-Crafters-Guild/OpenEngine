@@ -27,14 +27,13 @@ bool RunWebBuildExport(const BuildSettings& settings, BuildPipeline& pipeline,
                            "Exporting web build..."});
 
     std::string error;
-    // Host-resolved inputs: the template is an editor preference and the shader
+    // Host-resolved inputs: the template is a project setting and the shader
     // packages come from this Editor's staged assets, so the editor resolves both and
     // engine build tooling keeps no dependency on editor settings or paths.
     WebExportInputs webInputs;
     webInputs.shaderPackagesRoot = GetEditorGlobalPaths().installAssetsRoot / "Shaders";
     {
-        auto prefs = settings.projectRoot.empty() ? OpenEditorPreferences()
-                                                  : OpenProjectSettings(settings.projectRoot);
+        auto prefs = OpenProjectSettings(settings.projectRoot);
         std::string prefError;
         prefs.Load(&prefError);
         std::string configured;

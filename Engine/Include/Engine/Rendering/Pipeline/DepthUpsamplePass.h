@@ -46,7 +46,7 @@ private:
     {
         ::GameEngine::Rendering::GraphicsPipelineId PipelineId{};
         std::unique_ptr<::GameEngine::Rendering::ShaderMeta> Meta;
-        ::GameEngine::Rendering::DescriptorSetLayoutDesc Set0Layout{};
+        ::GameEngine::Rendering::DescriptorSetDesc Set0Desc{};
     };
     static bool LoadVariant(::GameEngine::Rendering::IDevice& device, const char* package, const char* debugName,
                             Variant& out);

@@ -1,11 +1,12 @@
 // get_gpu_profiler's reply (DescribeGpuProfiler) over hand-built pass rows: the pipeline-statistics
 // counters on a measured row, no counter keys while they are off, the reason a row has no counters,
-// and the reply-level reason on a device without pipeline-statistics queries.
+// the reply-level reason on a device without pipeline-statistics queries, and the frame number.
 
 #include <gtest/gtest.h>
 
 #include "DebugServer/GpuProfiler/GpuProfilerReport.h"
 
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -199,4 +200,29 @@ TEST(GpuProfilerReport, SkippedPassesCarryTheirState)
     EXPECT_EQ(rows[1]["state"], "deferred");
     EXPECT_FALSE(rows[0].contains("gpuSpanMs"));
     EXPECT_EQ(reply["lastFrame"]["passes"].size(), 1u);
+}
+
+// The reply names the frame that recorded its rows, so a tool can count the frames it read.
+TEST(GpuProfilerReport, ReplyNamesTheFrameItReports)
+{
+    const std::vector<PassTiming> timings = {MakePass("Water", StatisticsState::Off)};
+    GpuProfilerReportInput input = MakeInput(timings, false, true);
+    input.ResolveStats.Frame = 41;
+
+    const nlohmann::json first = DescribeGpuProfiler(input);
+    input.ResolveStats.Frame = 42;
+    const nlohmann::json next = DescribeGpuProfiler(input);
+
+    ASSERT_TRUE(first["lastFrame"].contains("frame"));
+    EXPECT_EQ(first["lastFrame"]["frame"], 41u);
+    EXPECT_GT(next["lastFrame"]["frame"].get<uint64_t>(), first["lastFrame"]["frame"].get<uint64_t>());
+}
+
+TEST(GpuProfilerReport, ReplyWithoutPassRowsNamesNoFrame)
+{
+    const std::vector<PassTiming> timings;
+
+    const nlohmann::json reply = DescribeGpuProfiler(MakeInput(timings, false, true));
+
+    EXPECT_FALSE(reply["lastFrame"].contains("frame"));
 }

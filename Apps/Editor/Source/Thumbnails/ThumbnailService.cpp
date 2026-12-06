@@ -12,12 +12,12 @@
 #include "Core/Engine.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Thumbnails/TextureThumbnailHandler.h"
+#include "Types/Fnv1a.h"
 
 #include "Logger/Logger.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "UI/UIManager.h"
 
-#include <cctype>
 #include <unordered_set>
 
 namespace GameEngine
@@ -33,40 +33,6 @@ constexpr uint64_t kBrowserProvisionalResult = 0xd6e8feb86659fd93ull;
 // the stale-request cleanup and the async decode or import work that a stopped
 // scroll can release at once.
 constexpr size_t kMaxBrowserRequestsInspectedPerFrame = 32;
-
-// Local helpers mirror SimpleThumbnailProvider's extension checks so that the
-// fallback path in ThumbnailService behaves the same for image/model files
-// that don't yet have a dedicated AssetThumbnailHandler.
-static bool IsImageExtension(const std::filesystem::path& p)
-{
-    auto ext = LowerCaseExtension(p);
-    // .ktx/.ktx2 render through the UI background path, which re-decodes
-    // block-compressed containers to RGBA8 (UI::UploadBackgroundImageFromAsset,
-    // Engine/Modules/UI/Source/BackgroundImage/BackgroundImageUpload.cpp).
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" ||
-           ext == ".tga" || ext == ".gif" || ext == ".webp" || ext == ".svg" ||
-           ext == ".hdr" || ext == ".ktx" || ext == ".ktx2";
-}
-
-static bool IsModelExtension(const std::filesystem::path& p)
-{
-    auto ext = LowerCaseExtension(p);
-    return ext == ".fbx" || ext == ".obj" || ext == ".gltf" || ext == ".glb" ||
-           ext == ".dae" || ext == ".3ds";
-}
-
-static bool IsAudioExtension(const std::filesystem::path& p)
-{
-    auto ext = LowerCaseExtension(p);
-    return ext == ".wav" || ext == ".mp3" || ext == ".ogg" || ext == ".flac" || ext == ".aac";
-}
-
-static bool IsVideoExtension(const std::filesystem::path& p)
-{
-    auto ext = LowerCaseExtension(p);
-    return ext == ".mp4" || ext == ".mov" || ext == ".avi" || ext == ".mkv" || ext == ".m4v" ||
-           ext == ".webm" || ext == ".wmv";
-}
 
 static bool IsLensFlareDefinitionExtension(const std::filesystem::path& p)
 {
@@ -133,10 +99,11 @@ static std::string ComputeFallbackThumbnail(const std::filesystem::path& assetPa
                                             int desiredSize)
 {
     (void)desiredSize;
-    const bool isImage = IsImageExtension(assetPath);
-    const bool isModel = IsModelExtension(assetPath);
-    const bool isAudio = IsAudioExtension(assetPath);
-    const bool isVideo = IsVideoExtension(assetPath);
+    const AssetType assetType = GetAssetTypeFromExtension(LowerCaseExtension(assetPath));
+    const bool isImage = assetType == AssetType::Texture;
+    const bool isModel = assetType == AssetType::Model;
+    const bool isAudio = assetType == AssetType::Audio;
+    const bool isVideo = assetType == AssetType::Video;
 
     std::string relStr;
     std::error_code ec;
@@ -150,26 +117,25 @@ static std::string ComputeFallbackThumbnail(const std::filesystem::path& assetPa
         }
     }
 
-    // Fallbacks for image assets when relative() fails or assetsRoot is
-    // empty. This mirrors SimpleThumbnailProvider so that images continue
-    // to show thumbnails even with slightly different path forms.
+    // Fallbacks for image assets when relative() fails or assetsRoot is empty.
     if (isImage && relStr.empty())
     {
         std::error_code ecAbs;
-        auto rootAbs = std::filesystem::absolute(assetsRoot, ecAbs);
         auto assetAbs = std::filesystem::absolute(assetPath, ecAbs);
-        if (!ecAbs)
+        if (!ecAbs && assetsRoot.empty())
         {
-            auto rootStr = rootAbs.generic_string();
-            auto assetStr = assetAbs.generic_string();
-            if (assetStr.rfind(rootStr, 0) == 0)
+            // No assets root: the answer is the image's whole absolute path. The empty root never
+            // goes through absolute(): libc++ makes it the working folder, MSVC's library leaves it empty.
+            relStr = assetAbs.generic_string();
+        }
+        else if (!ecAbs)
+        {
+            // Under the root by path parts, not by text: a sibling folder whose name starts with the
+            // root's name ("AssetsOld" beside "Assets") is not under it.
+            auto rootAbs = std::filesystem::absolute(assetsRoot, ecAbs);
+            if (!ecAbs)
             {
-                auto trimmed = assetStr.substr(rootStr.size());
-                if (!trimmed.empty() && (trimmed[0] == '/' || trimmed[0] == '\\'))
-                {
-                    trimmed.erase(trimmed.begin());
-                }
-                relStr = trimmed;
+                relStr = RelativePathUnderRoot(assetAbs, rootAbs).generic_string();
             }
         }
 
@@ -185,7 +151,7 @@ static std::string ComputeFallbackThumbnail(const std::filesystem::path& assetPa
         {
             Logger::Log::Warning(
                 "ThumbnailService: failed to compute relative path for image '{}' (assetsRoot='{}')",
-                assetPath.string(), assetsRoot.string());
+                PathToUtf8(assetPath), PathToUtf8(assetsRoot));
         }
     }
 
@@ -525,42 +491,23 @@ uint64_t ThumbnailService::MakeResultCacheKey(const std::filesystem::path& asset
                                               bool staticModelListThumbnail,
                                               uint64_t generation) const
 {
-    constexpr uint64_t kOffsetBasis = 1469598103934665603ull;
-    constexpr uint64_t kPrime = 1099511628211ull;
-
-    auto fold = [](uint64_t hash, uint64_t value)
-    {
-        for (int byte = 0; byte < 8; ++byte)
-        {
-            hash ^= (value >> (byte * 8)) & 0xFFull;
-            hash *= kPrime;
-        }
-        return hash;
-    };
-
-    // Hash the path's own code units rather than a generic_string() copy of
-    // them. Separators are folded so a native backslash keys the same as the
-    // forward slash the callers mix in — the equivalence the discarded
-    // generic_string() used to provide.
-    //
-    // Dot components and doubled separators are the entry points' problem:
-    // GetOrRequest and GetOrRequestBrowser normalize through
-    // NormalizedOrSelf before this key is computed.
-    uint64_t hash = kOffsetBasis;
+    // A key in memory for one run. Each value folds in as a 64-bit word, and a backslash as a forward slash.
+    // GetOrRequest and GetOrRequestBrowser normalize dot components and doubled separators first.
+    uint64_t hash = Hashing::kFnv1a64OffsetBasis;
     const std::filesystem::path& normalized = assetPath;
     for (const std::filesystem::path::value_type unit : normalized.native())
     {
         const auto code = static_cast<uint64_t>(
             static_cast<std::make_unsigned_t<std::filesystem::path::value_type>>(unit));
-        hash = fold(hash, code == U'\\' ? static_cast<uint64_t>(U'/') : code);
+        hash = Hashing::Fnv1a64Value(hash, code == U'\\' ? static_cast<uint64_t>(U'/') : code);
     }
 
-    // Length guards the concatenation ambiguity the old key's size prefix did.
-    hash = fold(hash, normalized.native().size());
-    hash = fold(hash, static_cast<uint64_t>(static_cast<uint32_t>(desiredSize)));
-    hash = fold(hash, staticModelListThumbnail ? 1ull : 0ull);
-    hash = fold(hash, generation);
-    hash = fold(hash, ModelThumbnailHandler::GetPreviewIblEnabled() ? 1ull : 0ull);
+    // The path's length, then the fixed fields.
+    hash = Hashing::Fnv1a64Value(hash, static_cast<uint64_t>(normalized.native().size()));
+    hash = Hashing::Fnv1a64Value(hash, static_cast<uint64_t>(static_cast<uint32_t>(desiredSize)));
+    hash = Hashing::Fnv1a64Value(hash, static_cast<uint64_t>(staticModelListThumbnail));
+    hash = Hashing::Fnv1a64Value(hash, generation);
+    hash = Hashing::Fnv1a64Value(hash, static_cast<uint64_t>(ModelThumbnailHandler::GetPreviewIblEnabled()));
     return hash;
 }
 
@@ -642,9 +589,10 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
     }
 
     // If the registry reports a non-model type but the path clearly looks like a
-    // model (e.g. .glb/.gltf/.fbx), prefer the model handler so all 3D assets
+    // model (e.g. .glb/.gltf/.fbx/.blend), prefer the model handler so all 3D assets
     // share the same runtime thumbnail path (and behaviors like rotation).
-    if (assetType != AssetType::Model && IsModelExtension(assetPath))
+    if (assetType != AssetType::Model &&
+        GetAssetTypeFromExtension(LowerCaseExtension(assetPath)) == AssetType::Model)
     {
         assetType = AssetType::Model;
     }
@@ -821,27 +769,29 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
         // arms, because the verdict changes when a decode finishes. Preview
         // requests (>128) keep the raw-source fallback: full resolution is
         // the point there.
+        TextureThumbnailHandler* textureHandler = nullptr;
+        if (assetType == AssetType::Texture)
+            textureHandler = dynamic_cast<TextureThumbnailHandler*>(it->second.get());
         TextureThumbnailHandler* rawFallbackGate = nullptr;
-        if (assetType == AssetType::Texture && desiredSize > 0 &&
-            desiredSize <= kDiskCacheMaxTileRequestPx)
-            rawFallbackGate = dynamic_cast<TextureThumbnailHandler*>(it->second.get());
+        if (textureHandler && desiredSize > 0 && desiredSize <= kDiskCacheMaxTileRequestPx)
+            rawFallbackGate = textureHandler;
 
         std::function<void(const std::string&)> wrappedCallback;
         if (onReady)
         {
             const std::filesystem::path assetsRoot = m_AssetsRoot;
-            // Ensure that handlers which cannot currently produce a
-            // thumbnail (and therefore report an empty path) still result
-            // in the same behavior as the legacy SimpleThumbnailProvider
-            // by falling back to ComputeFallbackThumbnail.
-            wrappedCallback = [assetPath, desiredSize, onReady, assetsRoot,
+            // Handlers that cannot produce a thumbnail report an empty path. Fall
+            // back to ComputeFallbackThumbnail unless the texture handler forbids
+            // raw-source fallback for a tile or proved the source undecodable.
+            wrappedCallback = [assetPath, desiredSize, onReady, assetsRoot, textureHandler,
                                rawFallbackGate](const std::string& relFromHandler)
             {
                 if (!relFromHandler.empty())
                 {
                     onReady(relFromHandler);
                 }
-                else if (rawFallbackGate && !rawFallbackGate->AllowsRawSourceFallback(assetPath))
+                else if ((rawFallbackGate && !rawFallbackGate->AllowsRawSourceFallback(assetPath)) ||
+                         (textureHandler && textureHandler->IsUndecodable(assetPath)))
                 {
                     onReady(std::string());
                 }
@@ -866,7 +816,8 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
         // fallback must not prevent later calls from discovering its real result.
         if (outResultCacheable)
             *outResultCacheable = false;
-        if (rawFallbackGate && !rawFallbackGate->AllowsRawSourceFallback(assetPath))
+        if ((rawFallbackGate && !rawFallbackGate->AllowsRawSourceFallback(assetPath)) ||
+            (textureHandler && textureHandler->IsUndecodable(assetPath)))
             return {};
         return ComputeFallbackThumbnail(assetPath, m_AssetsRoot, desiredSize);
     }

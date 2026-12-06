@@ -31,23 +31,22 @@ class GraphPreviewAtlasViewLifetimeTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = MakeHeadlessDevice();
-        if (!m_Device)
+        GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+        if (!device)
             GTEST_SKIP() << "no Vulkan device available";
         m_Services = std::make_unique<GameEngine::Engine::Renderer::RenderServices>();
-        if (!m_Services->Initialize(m_Device.get()))
-        {
-            m_Services.reset();
+        if (!m_Services->Initialize(device))
             GTEST_SKIP() << "RenderServices::Initialize failed on a device that reported ready";
-        }
-        m_Harness = std::make_unique<UiRgHarness>(m_Device.get());
+        m_Harness = std::make_unique<UiRgHarness>(device);
     }
 
     void TearDown() override
     {
         m_Harness.reset();
+        // Shutdown detaches the services from the shared device, after a failed Initialize too.
+        if (m_Services && m_Services->GetDevice())
+            m_Services->Shutdown();
         m_Services.reset();
-        m_Device.reset();
     }
 
     /// One declare-only frame. The atlas allocates its camera and view before it
@@ -63,7 +62,6 @@ class GraphPreviewAtlasViewLifetimeTest : public ::testing::Test
 
     size_t CameraCount() const { return m_Services->Views().GetCameras().size(); }
 
-    std::unique_ptr<GameEngine::Rendering::IDevice> m_Device;
     std::unique_ptr<GameEngine::Engine::Renderer::RenderServices> m_Services;
     std::unique_ptr<UiRgHarness> m_Harness;
 };

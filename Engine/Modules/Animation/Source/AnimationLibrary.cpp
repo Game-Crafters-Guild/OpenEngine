@@ -1,7 +1,7 @@
 #include "Animation/AnimationLibrary.h"
 
 #include "AssetCore/AssetTypes.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
 

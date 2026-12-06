@@ -2,6 +2,7 @@
 
 #include "AssetCore/Asset.h"
 #include "Assets/ParserRegistry.h"
+#include "Types/ByteBuffer.h"
 #include "Types/Types.h"
 
 namespace GameEngine {
@@ -36,17 +37,17 @@ public:
     /**
      * @brief Get raw binary data
      */
-    const uint8* GetData() const { return m_Data; }
+    const uint8* GetData() const { return m_Data.Data(); }
 
     /**
      * @brief Get data size in bytes
      */
-    uint64 GetDataSize() const { return m_DataSize; }
+    uint64 GetDataSize() const { return m_Data.Size(); }
 
     /**
      * @brief Check if data is loaded
      */
-    bool HasData() const { return m_Data != nullptr && m_DataSize > 0; }
+    bool HasData() const { return m_Data.Size() > 0; }
 
     /**
      * @brief Get a copy of the data as a vector
@@ -54,8 +55,7 @@ public:
     Vector<uint8> GetDataCopy() const;
 
 private:
-    uint8* m_Data;
-    uint64 m_DataSize;
+    ByteBuffer m_Data;
 
     DISALLOW_COPY_AND_ASSIGN(BinaryAsset);
 };

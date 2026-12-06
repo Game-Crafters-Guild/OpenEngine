@@ -546,7 +546,7 @@ void GraphPreviewAtlas::TickRG(uint64_t windowId, UIManager* ui, RG::RGFrame& fr
         if (!camUpload.Valid())
             return;
         *camUpload.Ptr = BuildCameraData();
-        resources.Buffers.push_back(
+        resources.Buffers.PushBack(
             {HashStringId("Cam"), camUpload.Buffer, camUpload.Offset, sizeof(Rendering::CameraData)});
 
         const auto viewParamsUpload = frame.AllocUpload<Rendering::ViewParamsUBO>();
@@ -554,10 +554,7 @@ void GraphPreviewAtlas::TickRG(uint64_t windowId, UIManager* ui, RG::RGFrame& fr
             return;
         Rendering::ViewParamsUBO vp{};
         const Rendering::CameraData cam = BuildCameraData();
-        std::memcpy(vp.ge_view, cam.view.Data(), sizeof(vp.ge_view));
-        std::memcpy(vp.ge_viewProj, cam.viewProj.Data(), sizeof(vp.ge_viewProj));
         std::memcpy(vp.ge_proj, cam.proj.Data(), sizeof(vp.ge_proj));
-        std::memcpy(vp.ge_prevViewProj, cam.viewProj.Data(), sizeof(vp.ge_prevViewProj));
         const auto depthTerms = Engine::Renderer::ProjectionDepthTerms::Of(cam.proj);
         vp.ge_depthTerms[0] = depthTerms.M22;
         vp.ge_depthTerms[1] = depthTerms.M32;
@@ -565,9 +562,6 @@ void GraphPreviewAtlas::TickRG(uint64_t windowId, UIManager* ui, RG::RGFrame& fr
         vp.ge_depthTerms[3] = depthTerms.M33;
         vp.ge_viewRanges[0] = kNearZ;
         vp.ge_viewRanges[1] = kFarZ;
-        vp.ge_cameraPosWS[0] = kEyeX;
-        vp.ge_cameraPosWS[1] = kEyeY;
-        vp.ge_cameraPosWS[2] = kEyeZ;
         // The relative frame, filled as ViewParamsUploadNode fills it. The preview has no previous frame.
         const GameEngine::Mathematics::Matrix4x4 invViewRel = GameEngine::Mathematics::Inverse(cam.viewRel);
         std::memcpy(vp.ge_viewRel, cam.viewRel.Data(), sizeof(vp.ge_viewRel));
@@ -582,7 +576,7 @@ void GraphPreviewAtlas::TickRG(uint64_t windowId, UIManager* ui, RG::RGFrame& fr
         vp.ge_screenSize[2] = 1.0f / vp.ge_screenSize[0];
         vp.ge_screenSize[3] = 1.0f / vp.ge_screenSize[1];
         *viewParamsUpload.Ptr = vp;
-        resources.Buffers.push_back({HashStringId("ViewParams"), viewParamsUpload.Buffer,
+        resources.Buffers.PushBack({HashStringId("ViewParams"), viewParamsUpload.Buffer,
                                      viewParamsUpload.Offset, sizeof(Rendering::ViewParamsUBO)});
 
         if (const auto* perView = m_Services->Views().FindPerView(m_ViewId))
@@ -590,15 +584,15 @@ void GraphPreviewAtlas::TickRG(uint64_t windowId, UIManager* ui, RG::RGFrame& fr
             const auto lightBuffer = perView->CurrentLightBuffer();
             if (lightBuffer.IsValid())
             {
-                resources.Buffers.push_back({HashStringId("LightUBO"), lightBuffer, 0, 0});
-                resources.Buffers.push_back({HashStringId("Light"), lightBuffer, 0, 0});
+                resources.Buffers.PushBack({HashStringId("LightUBO"), lightBuffer, 0, 0});
+                resources.Buffers.PushBack({HashStringId("Light"), lightBuffer, 0, 0});
             }
         }
 
         const auto materialParams = m_Services->Materials().PackedMaterialParams();
         if (!materialParams.Buffer.IsValid())
             return;
-        resources.Buffers.push_back({HashStringId("MaterialParams"), materialParams.Buffer,
+        resources.Buffers.PushBack({HashStringId("MaterialParams"), materialParams.Buffer,
                                      materialParams.Offset, materialParams.Size});
 
         /* IBL: the environment cubes, BRDF LUT and EnvData UBO are
@@ -608,14 +602,14 @@ void GraphPreviewAtlas::TickRG(uint64_t windowId, UIManager* ui, RG::RGFrame& fr
         {
             auto* ibl = m_Services->GetFeature<Engine::Renderer::ImageBasedLightingFeature>();
             const Rendering::BufferHandle envData = ibl->UploadEnvData(m_Services->GetDevice());
-            resources.Textures.push_back({HashStringId("ge_irradianceCube"),
+            resources.Textures.PushBack({HashStringId("ge_irradianceCube"),
                                           ibl->GetIrradianceCube(), ibl->GetCubeSampler()});
-            resources.Textures.push_back({HashStringId("ge_prefilterCube"),
+            resources.Textures.PushBack({HashStringId("ge_prefilterCube"),
                                           ibl->GetPrefilterCube(), ibl->GetCubeSampler()});
-            resources.Textures.push_back(
+            resources.Textures.PushBack(
                 {HashStringId("ge_brdfLUT"), ibl->GetBrdfLut(), ibl->GetLutSampler()});
             if (envData.IsValid())
-                resources.Buffers.push_back({HashStringId("Env"), envData, 0, 0});
+                resources.Buffers.PushBack({HashStringId("Env"), envData, 0, 0});
         }
     }
 
@@ -687,7 +681,7 @@ void GraphPreviewAtlas::TickRG(uint64_t windowId, UIManager* ui, RG::RGFrame& fr
                     auto variant = m_Services->Materials().Variants().GetOrCompileColorVariant(
                         *mat, sphere->vertexFlags,
                         Rendering::PrimitiveTopology::TriangleList, MaterialKeyword::IBL,
-                        Rendering::FrontFace::CounterClockwise, ctx);
+                        Rendering::FrontFace::CounterClockwise, Engine::Renderer::ColorDepthTest::Material, ctx);
                     pipeline = variant.first;
                     variantEntry = variant.second;
                     if (!pipeline.IsValid())

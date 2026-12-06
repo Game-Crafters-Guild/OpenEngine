@@ -3,6 +3,7 @@
 #include "ApiDraft.h"
 #include "FunctionParser.h"
 #include "Lexical.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <charconv>
@@ -29,7 +30,7 @@ std::size_t SkipWhitespace(std::string_view src, std::size_t pos)
 // literals never reach here — CommentStripper removes string/char literals first.
 std::optional<std::int64_t> TryParseIntLiteral(std::string_view raw)
 {
-    std::string_view s = TrimView(raw);
+    std::string_view s = TrimAnyOfView(raw, kWhiteSpace);
     if (s.empty())
         return std::nullopt;
 
@@ -37,7 +38,7 @@ std::optional<std::int64_t> TryParseIntLiteral(std::string_view raw)
     if (s[0] == '+' || s[0] == '-')
     {
         negative = s[0] == '-';
-        s = TrimView(s.substr(1));
+        s = TrimAnyOfView(s.substr(1), kWhiteSpace);
     }
     if (s.empty())
         return std::nullopt;
@@ -45,7 +46,7 @@ std::optional<std::int64_t> TryParseIntLiteral(std::string_view raw)
     std::size_t end = s.size();
     while (end > 0 && (s[end - 1] == 'u' || s[end - 1] == 'U' || s[end - 1] == 'l' || s[end - 1] == 'L'))
         --end;
-    std::string_view digits = TrimView(s.substr(0, end));
+    std::string_view digits = TrimAnyOfView(s.substr(0, end), kWhiteSpace);
     if (digits.empty())
         return std::nullopt;
 
@@ -108,13 +109,13 @@ std::optional<std::vector<EnumMember>> ParseMembers(std::string_view body, int b
     std::optional<std::int64_t> next = 0;
     for (std::string_view raw : SplitTopLevel(body))
     {
-        const std::string_view item = TrimView(raw);
+        const std::string_view item = TrimAnyOfView(raw, kWhiteSpace);
         if (item.empty())
             continue; // trailing comma / blank
 
         const std::size_t eq = item.find('=');
-        const std::string_view namePart = TrimView(eq == kNoMatch ? item : item.substr(0, eq));
-        if (!IsIdentifier(namePart))
+        const std::string_view namePart = TrimAnyOfView(eq == kNoMatch ? item : item.substr(0, eq), kWhiteSpace);
+        if (!IsAsciiIdentifier(namePart))
             return std::nullopt;
 
         if (eq == kNoMatch && !next)
@@ -251,7 +252,7 @@ std::vector<EnumDecl> Scan(std::string_view strippedSource)
             decl.Scoped = scoped;
             decl.DeclLine = line;
             if (underlying)
-                decl.Underlying = Trim(*underlying);
+                decl.Underlying = std::string(TrimAnyOfView(*underlying, kWhiteSpace));
             result.push_back(std::move(decl));
         }
         pos = strippedSource.find("enum", end);

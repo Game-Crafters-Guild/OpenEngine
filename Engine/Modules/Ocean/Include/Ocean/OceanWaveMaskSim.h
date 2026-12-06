@@ -28,12 +28,6 @@ namespace GameEngine::Ocean
 class OceanWaveMaskSim
 {
 public:
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        m_Mask.RebaseOrigin(shiftX, shiftZ);
-        for (auto& mask : m_LocalFFTMasks)
-            mask.RebaseOrigin(shiftX, shiftZ);
-    }
     bool Initialize(::GameEngine::Rendering::IDevice* device);
     // The dispatch's pipeline, interned by Initialize.
     ::GameEngine::Rendering::ComputePipelineId GetPipelineId() const { return m_Pipe; }
@@ -67,6 +61,8 @@ public:
     }
     ::GameEngine::Rendering::SamplerHandle GetSampler() const { return m_Sampler; }
     const OceanCascadeLayoutGPU& GetLayout() const { return m_Mask.GetLayout(); }
+    // The layout moved into the frame of `anchor` (OceanCascadeArray::LayoutInAnchor).
+    OceanCascadeLayoutGPU LayoutInAnchor(const OceanAnchor& anchor) const { return m_Mask.LayoutInAnchor(anchor); }
     // RG imports of the mask cascade / local-FFT mask pages at their resting
     // state (see OceanCascadeArray::ImportRG).
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportMaskRG(
@@ -80,13 +76,8 @@ public:
                m_Params.TextureSourceCount > 0;
     }
 
-    void BeginFrame(float cameraX, float cameraZ);
-    void SetTime(float time, float originOffsetX = 0.0f, float originOffsetZ = 0.0f)
-    {
-        m_Params.Time = time;
-        m_Params.WaveOriginOffsetX = originOffsetX;
-        m_Params.WaveOriginOffsetZ = originOffsetZ;
-    }
+    void BeginFrame(const OceanSnapEye& eye);
+    void SetTime(float time) { m_Params.Time = time; }
     void SetSources(const OceanWaveMaskSourceGPU* sources, uint32 count);
     void SetPolygonSources(const OceanWaveMaskPolygonGPU* polygons, uint32 count);
     void SetTextureSources(const OceanWaveMaskTextureSourceGPU* sources,

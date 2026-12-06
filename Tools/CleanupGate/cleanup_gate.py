@@ -1,6 +1,6 @@
-"""The cleanup gate: the patterns the coding style replaces with an engine piece may only become fewer.
+"""The cleanup gate: the patterns the coding style replaces with an engine piece may not become more.
 
-Scans the production sources (gate_common.scope_files: the files git tracks) with the rules of the ten classes (rule_*.py). A
+Scans the production sources (gate_common.scope_files: the files git tracks) with the rules of the eleven classes (rule_*.py). A
 rule's REPORTED patterns are counted and printed, never compared; a rule's inventory_lines(sites), when it has one, prints the
 counted sites grouped for a sweep to pick from. The sites of a boundary that must stay raw are counted apart, against
 allowlist.txt: one `path:pattern:count  # boundary` per file and pattern. Every other site is counted against baseline.json (class,
@@ -9,13 +9,18 @@ pattern, file, count).
 The gate fails when:
 - a pattern has more sites than its baseline: each file above its own baseline is named with every site of the pattern in it and
   the engine piece to use;
-- a pattern has fewer sites than its baseline: the baseline is lowered in the same change, with --update-baseline;
 - a file has more sites of an allowlisted pattern than its entry allows: the sites are named;
-- a file has fewer sites of an allowlisted pattern than its entry, or none: the entry is lowered or deleted, with --update-baseline;
+- the baseline names a pattern no rule has;
 - an allowlist line is malformed, listed twice or names a pattern no rule has.
 
---update-baseline writes the current counts to baseline.json and lowers or deletes the allowlist entries that fell; it refuses
-when any count rose, in the baseline or in the allowlist.
+A pattern with fewer sites than its baseline, and a file with fewer sites of an allowlisted pattern than its entry, pass with a
+NOTE line each; a change does not edit baseline.json or allowlist.txt to lower a count. The NOTE of a pattern whose total did not
+rise names each file whose count differs from its own baseline, the files that gained sites included. The last line gives the number of patterns
+below their baseline and the sum of their falls.
+
+--update-baseline is run by a maintainer, on main, as a step of its own: it writes the current counts to baseline.json and lowers
+or deletes the allowlist entries that fell; it refuses when any count rose, in the baseline or in the allowlist. It writes each
+allowlist entry with one fixed separator before the `#` and no column alignment, so only the entries that changed change their lines.
 
 Run: python -I Tools/CleanupGate/cleanup_gate.py [--root <source root>] [--baseline <file>] [--allowlist <file>] [--update-baseline]
 """
@@ -35,6 +40,7 @@ import gate_common  # noqa: E402
 import rule_comments  # noqa: E402
 import rule_containers  # noqa: E402
 import rule_files_organization  # noqa: E402
+import rule_load_steps  # noqa: E402
 import rule_log_memory_time  # noqa: E402
 import rule_math_helpers  # noqa: E402
 import rule_math_types  # noqa: E402
@@ -44,8 +50,8 @@ import rule_threads  # noqa: E402
 import rule_ui_controls  # noqa: E402
 
 kRuleModules = [rule_math_types, rule_strings, rule_containers, rule_files_organization, rule_ui_controls, rule_threads,
-                rule_log_memory_time, rule_rendering, rule_math_helpers, rule_comments]
-kUpdateCommand = "python -I Tools/CleanupGate/cleanup_gate.py --update-baseline"
+                rule_log_memory_time, rule_rendering, rule_math_helpers, rule_comments, rule_load_steps]
+kTightenedOnMain = "A maintainer tightens the numbers on main in one step of its own; this change must not edit baseline.json or allowlist.txt."
 
 # One allowlist line: the entry's file, pattern and allowed count with the boundary that keeps it raw; or, for a comment or a
 # blank line, file None and the line's text in `boundary`.
@@ -107,9 +113,10 @@ def read_allowlist(path, owners):
 
 
 def write_allowlist(path, lines, allowlisted):
-    """Writes the allowlist with each entry's count lowered to its sites today; an entry with no site left is dropped."""
-    entries = [line for line in lines if line.file is not None and allowlisted.get((line.file, line.pattern))]
-    width = max((len(f"{line.file}:{line.pattern}:{allowlisted[(line.file, line.pattern)]}") for line in entries), default=0)
+    """Writes the allowlist with each entry's count lowered to its sites today; an entry with no site left is dropped.
+
+    Each entry is `path:pattern:count  # boundary` with no column alignment, so a change to one entry changes only its line.
+    """
     with open(path, "w", encoding="utf-8", newline="\n") as file:
         for line in lines:
             if line.file is None:
@@ -117,7 +124,7 @@ def write_allowlist(path, lines, allowlisted):
                 continue
             sites = allowlisted.get((line.file, line.pattern))
             if sites:
-                file.write(f"{line.file}:{line.pattern}:{sites}".ljust(width) + f"  # {line.boundary}\n")
+                file.write(f"{line.file}:{line.pattern}:{sites}  # {line.boundary}\n")
 
 
 def count(sites, owners):
@@ -152,23 +159,42 @@ def find_rises(counts, baseline, sites_by_key):
     return lines
 
 
-def find_drops(counts, baseline):
+def find_falls(counts, baseline):
+    """Returns (lines, patterns, sites): the note lines for every pattern whose total did not rise and whose files differ from
+    their own baseline, naming each such file, then the number of patterns below their baseline and the sum of their falls."""
     lines = []
+    patterns_below = 0
+    sites_below = 0
     for class_id, patterns in counts.items():
         for pattern, per_file in patterns.items():
             base = baseline.get(class_id, {}).get(pattern, {})
+            changed = sorted(path for path in set(base) | set(per_file) if per_file.get(path, 0) != base.get(path, 0))
+            if total(per_file) > total(base) or not changed:
+                continue
             if total(per_file) < total(base):
-                lines.append(f"FAIL {class_id} {pattern}: {total(per_file)} sites, baseline {total(base)}: lower the baseline in this change with `{kUpdateCommand}`")
+                patterns_below += 1
+                sites_below += total(base) - total(per_file)
+            lines.append(f"NOTE {class_id} {pattern}: {total(per_file)} sites, baseline {total(base)}. {kTightenedOnMain} The files whose count changed:")
+            for path in changed:
+                gained = " (new sites)" if per_file.get(path, 0) > base.get(path, 0) else ""
+                lines.append(f"  {path}: {per_file.get(path, 0)} in the file, baseline {base.get(path, 0)}{gained}")
+    return lines, patterns_below, sites_below
+
+
+def find_unknown_patterns(counts, baseline):
+    """Returns the failure lines for every pattern of the baseline that no rule has."""
+    lines = []
     for class_id, patterns in baseline.items():
         for pattern in patterns:
             if pattern not in counts.get(class_id, {}):
-                lines.append(f"FAIL {class_id} {pattern}: the baseline names a pattern no rule has: rewrite it with `{kUpdateCommand}`")
+                lines.append(f"FAIL {class_id} {pattern}: the baseline names a pattern no rule has: rename it to the rule's pattern or delete it")
     return lines
 
 
 def compare_allowlist(lines, allowlisted, sites_by_key):
-    """Returns (rises, drops): the failure lines for the entries whose file has more sites than allowed, and for those with fewer."""
-    rises, drops = [], []
+    """Returns (rises, falls): the failure lines for the entries whose file has more sites than allowed, and the note lines for
+    those with fewer."""
+    rises, falls = [], []
     for line in lines:
         if line.file is None:
             continue
@@ -177,11 +203,9 @@ def compare_allowlist(lines, allowlisted, sites_by_key):
             rises.append(f"FAIL allowlist {line.file}:{line.pattern}: {sites} sites, the entry allows {line.count} ({line.boundary}). The sites:")
             for site in sites_by_key[(line.file, line.pattern)]:
                 rises.append(f"  {line.file}:{site.line}: use {site.piece}, or raise the entry if this site is the same boundary")
-        elif sites == 0:
-            drops.append(f"FAIL allowlist {line.file}:{line.pattern} matches no site: delete the entry, or run `{kUpdateCommand}`")
         elif sites < line.count:
-            drops.append(f"FAIL allowlist {line.file}:{line.pattern}: {sites} sites, the entry allows {line.count}: lower it with `{kUpdateCommand}`")
-    return rises, drops
+            falls.append(f"NOTE allowlist {line.file}:{line.pattern}: {sites} sites, the entry allows {line.count}. {kTightenedOnMain}")
+    return rises, falls
 
 
 def main():
@@ -189,7 +213,7 @@ def main():
     parser.add_argument("--root", default=os.path.dirname(os.path.dirname(kGateFolder)), help="the source root (default: the tree holding this script)")
     parser.add_argument("--baseline", default=os.path.join(kGateFolder, "baseline.json"))
     parser.add_argument("--allowlist", default=os.path.join(kGateFolder, "allowlist.txt"))
-    parser.add_argument("--update-baseline", action="store_true", help="write the current counts; refused when a count rose")
+    parser.add_argument("--update-baseline", action="store_true", help="a maintainer's step on main: write the current counts; refused when a count rose")
     arguments = parser.parse_args()
 
     start = time.monotonic()
@@ -225,7 +249,7 @@ def main():
                 print(f"inventory: {line}")
 
     rises = find_rises(counts, baseline, sites_by_key)
-    allowlist_rises, allowlist_drops = compare_allowlist(allowlist_lines, allowlisted, sites_by_key)
+    allowlist_rises, allowlist_falls = compare_allowlist(allowlist_lines, allowlisted, sites_by_key)
     if arguments.update_baseline:
         if rises or allowlist_rises:
             print("\n".join(rises + allowlist_rises))
@@ -238,12 +262,17 @@ def main():
         print(f"cleanup gate: wrote {arguments.baseline} and {arguments.allowlist}")
         return 0
 
-    failures = rises + allowlist_rises + find_drops(counts, baseline) + allowlist_drops
+    falls, patterns_below, sites_below = find_falls(counts, baseline)
+    notes = falls + allowlist_falls
+    failures = rises + allowlist_rises + find_unknown_patterns(counts, baseline)
+    if notes:
+        print("\n".join(notes))
     if failures:
         print("\n".join(failures))
-        return 1
-    print("cleanup gate: passed")
-    return 0
+    else:
+        print("cleanup gate: passed")
+    print(f"cleanup gate: {patterns_below} patterns below their baseline, by {sites_below} sites in total")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

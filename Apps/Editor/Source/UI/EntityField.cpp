@@ -57,7 +57,7 @@ public:
                 // A named entity also shows its id, so two entities of one name can be told apart.
                 const auto* nameComponent = m_World->GetComponent<Components::Name>(e);
                 SearchResultItem item;
-                item.Id = e.id;
+                item.Id = e.Bits();
                 item.Label = name;
                 item.Detail = nameComponent && !nameComponent->View().empty() ? Editor::EntityIdLabel(e) : std::string{};
                 item.UserData = e;
@@ -155,7 +155,7 @@ void EntityField::OnResultSelected(const SearchResultItem& item)
 
 SearchItemId EntityField::CurrentResultId() const
 {
-    return static_cast<SearchItemId>(m_Value.id);
+    return m_Value.Bits();
 }
 
 void EntityField::PositionDialog(SearchDialog& dialog)

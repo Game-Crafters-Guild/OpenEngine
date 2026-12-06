@@ -3,6 +3,7 @@
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
 #include "Ocean/OceanTypes.h"
 #include "OceanShader/OceanShaderDirectory.h"
+#include "OceanUnderwaterParams.h"
 
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
@@ -32,26 +33,8 @@ using namespace ::GameEngine::Rendering;
 namespace
 {
 constexpr uint32_t kLightShaftsFragmentStage = kShaderStageFragment;
-
-// std140 mirror of OceanReflectedCausticsParams in ocean_lightshafts.frag.
-struct alignas(16) OceanReflectedCausticsParamsGPU
-{
-    Mathematics::Matrix4x4 InvViewProj;
-    Mathematics::Vector4 CameraPos;
-    Mathematics::Vector4 Time;      // x time
-    Mathematics::Vector4 SunDirection; // xyz toward sun
-    Mathematics::Vector4 Ocean;        // x seaLevel, y causticsAvailable, z surface displacement bound, w minimum reflected rise
-    Mathematics::Vector4 Caustics;     // x scale, y average, z strength, w pad
-    Mathematics::Vector4 ReflectedCaustics; // x strength, y height, z falloff, w pad
-    Mathematics::Vector4 FFTParams;    // x waveMode, y fftCascadeCount, z shapeWeight, w maxVertical
-    Mathematics::Vector4 LocalFFT;     // x = ready local FFT stream bit mask, yzw pad
-    Mathematics::Vector4 LocalFFTMaskCascadeOriginScale[kMaxOceanLodCascades];
-    Mathematics::Vector4 LocalFFTMaskCascadeMeta; // x lod count
-    Mathematics::Vector4 Gerstner;     // pad
-    float Waves[128]{};      // legacy ABI pad
-};
-static_assert(sizeof(OceanReflectedCausticsParamsGPU) == 848,
-              "OceanReflectedCausticsParamsGPU must match the std140 UBO in ocean_lightshafts.frag");
+// The smallest caustics scale the light shafts read: `max(uCaustics.x, 1.0e-3)` in ocean_lightshafts.frag.
+constexpr float32 kLightShaftsCausticsScaleFloor = 1e-3f;
 
 } // namespace
 
@@ -73,9 +56,6 @@ float ReflectedCausticsSurfaceDisplacementBound(const OceanParamsGPU& params,
         bound += std::abs(params.Waves[i].Amplitude);
     return bound;
 }
-
-namespace
-{
 
 // Builds locally, then one copy into the caller's upload-ring slot: the ring
 // is host-coherent (often write-combined), so a single memcpy-sized store
@@ -136,6 +116,29 @@ void FillReflectedCausticsParams(OceanReflectedCausticsParamsGPU& out,
     }
     out = u;
 }
+
+void BuildReflectedCausticsParams(OceanReflectedCausticsParamsGPU& out, const CameraData& camera,
+                                  const OceanParamsGPU& params, const OceanUnderwaterSettings& settings,
+                                  bool causticsAvailable, float surfaceDisplacementBound, uint32_t localFFTReadyMask,
+                                  const OceanCascadeLayoutGPU* localFFTMaskLayout)
+{
+    const OceanAnchor viewFrame = OceanCameraSector(camera);
+    const OceanSnapEye eye = OceanEyeInAnchor(camera, viewFrame);
+    const Mathematics::Matrix4x4 invViewProj = Mathematics::Inverse(OceanAnchorViewProjection(camera, viewFrame));
+    OceanReflectedCausticsParamsGPU u{};
+    FillReflectedCausticsParams(u, invViewProj, Mathematics::Vector3(eye.X, camera.cameraPos.y, eye.Z), params,
+                                settings, causticsAvailable, surfaceDisplacementBound, localFFTReadyMask,
+                                localFFTMaskLayout);
+    const OceanPassFrameTerms terms =
+        ComputeOceanPassFrameTerms(params, viewFrame, 1.0f / std::max(u.Caustics[0], kLightShaftsCausticsScaleFloor));
+    u.PatternOffset = terms.PatternOffset;
+    std::copy(std::begin(terms.WavePhases), std::end(terms.WavePhases), std::begin(u.WavePhases));
+    u.CausticsOffset = terms.CausticsOffset;
+    out = u;
+}
+
+namespace
+{
 
 // 1x1 zero texture that keeps never-read composite bindings valid: the array
 // flavour stands in for absent FFT displacement/mask arrays, the 2D flavour for
@@ -334,9 +337,6 @@ bool OceanLightShafts::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d
     if (!camera)
         return false;
 
-    Mathematics::Matrix4x4 vp = camera->viewProj;
-    const Mathematics::Matrix4x4 invVp = Mathematics::Inverse(vp);
-
     const bool causticsAvailable = caustics.IsValid() && causticsSampler.IsValid() &&
                                    settings.CausticsOnGeometry &&
                                    settings.ReflectedCaustics_Strength > 0.0f &&
@@ -372,11 +372,8 @@ bool OceanLightShafts::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d
     const auto paramsAlloc = d.Frame.AllocUpload<OceanReflectedCausticsParamsGPU>();
     if (!paramsAlloc.Valid())
         return false;
-    const Mathematics::Vector3 cameraPos(camera->cameraPos.x, camera->cameraPos.y, camera->cameraPos.z);
-    FillReflectedCausticsParams(*paramsAlloc.Ptr, invVp, cameraPos, params,
-                                settings, causticsAvailable, surfaceDisplacementBound,
-                                validLocalFFTMask,
-                                shape.LocalFFTMaskLayout);
+    BuildReflectedCausticsParams(*paramsAlloc.Ptr, *camera, params, settings, causticsAvailable,
+                                 surfaceDisplacementBound, validLocalFFTMask, shape.LocalFFTMaskLayout);
 
     const uint32_t renderW = d.RenderWidth;
     const uint32_t renderH = d.RenderHeight;
@@ -409,7 +406,7 @@ bool OceanLightShafts::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d
     // SampleCount — the same selection the msaa decline check above validated.
     RenderGraph::AddCopyPass(d.Frame, sceneColor, sceneCopy, (base + ".SceneCopy").c_str(),
                              Rendering::PassPhase::kPostProcess, m_CopyPipelineId,
-                             m_ResolvePipelineId, m_CopyLayout, m_ResolveLayout, m_Sampler,
+                             m_ResolvePipelineId, &m_CopyLayout, &m_ResolveLayout, m_Sampler,
                              renderW, renderH);
 
     // Composite inputs, resolved at declare: everything but the scene copy and
@@ -490,7 +487,7 @@ bool OceanLightShafts::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d
     composite.Name = compositeName.c_str();
     composite.Phase = Rendering::PassPhase::kPostProcess;
     composite.Pipeline = m_PipelineId;
-    composite.Layout = m_Layout;
+    composite.Layout = &m_Layout;
     composite.Textures =
         std::span<const RenderGraph::RGFullscreenTextureInput>(textures, textureCount);
     composite.Buffers = std::span<const RenderGraph::RGFullscreenBufferInput>(&paramsInput, 1);

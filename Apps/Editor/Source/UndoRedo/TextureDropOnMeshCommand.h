@@ -69,7 +69,7 @@ class TextureDropOnMeshCommand final : public IEditorCommand
         {
             Logger::Log::Error("{}: could not assign texture {} to slot '{}' on entity {}",
                                m_Name, m_TextureGuid.ToString(), m_SlotKey,
-                               static_cast<std::uint32_t>(m_Entity.index));
+                               m_Entity.ToString());
             return;
         }
 
@@ -102,27 +102,21 @@ class TextureDropOnMeshCommand final : public IEditorCommand
         m_OnSceneDirty();
     }
 
-    void Redo() override
+    void Redo() override { (void)TryRedo(); }
+
+    // Refused when the drop made the material and the replay cannot make it again: the mesh and the
+    // slot stay as the undo left them, so the history keeps the drop undone.
+    ReplayResult TryRedo() override
     {
         if (!m_World || !m_Applied)
-            return;
+            return ReplayResult::Written;
 
-        if (m_State.createdNewMaterial)
-        {
-            (void)RecreateMaterialFile(m_State.newMaterialPath, m_State.newMaterialJson);
-        }
-
-        SetEntityMaterialPointer(*m_World, m_State.entity,
-                                 m_State.newMaterialGuid);
-
-        const std::string newSlotValue =
-            m_State.textureGuid.IsNull() ? std::string() : m_State.textureGuid.ToString();
-        (void)RewriteMaterialTextureSlot(m_State.newMaterialGuid,
-                                         m_State.slotKey,
-                                         newSlotValue);
+        if (!ReplayTextureOnMeshAssign(*m_World, m_State))
+            return ReplayResult::Refused;
 
         NotifyMeshRendererChanged(EditorChangeNotifications::ChangeKind::UndoRedo);
         m_OnSceneDirty();
+        return ReplayResult::Written;
     }
 
   private:

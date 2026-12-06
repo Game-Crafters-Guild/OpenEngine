@@ -59,6 +59,21 @@ TEST(ParserRegistry, DoesNotProbeParsersForOtherExtensions_FindParser)
     EXPECT_EQ(canParseCalls.load(), 0);
 }
 
+// The model parser's extension list must not depend on the target that compiles its header:
+// AssetRuntime builds the registry without the ufbx and fbtBlend defines.
+TEST(ParserRegistry, TheDefaultParserSetDispatchesEveryModelFormatToTheModelParser)
+{
+    ParserRegistry registry;
+    ASSERT_TRUE(registry.Initialize());
+    for (const char* path : {"Model.obj", "Model.gltf", "Model.glb", "Model.fbx", "Model.blend"})
+    {
+        std::shared_ptr<AssetParser> parser = registry.FindParser(path);
+        ASSERT_NE(parser, nullptr) << path << " reached no parser at all";
+        EXPECT_EQ(parser->GetName(), "ModelAssetParser") << path;
+        EXPECT_EQ(parser->GetAssetType(), AssetType::Model) << path;
+    }
+}
+
 TEST(ParserRegistry, DoesNotProbeParsersForOtherExtensions_ParseAsset)
 {
     std::atomic<int> canParseCalls{0};

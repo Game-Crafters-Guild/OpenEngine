@@ -1,7 +1,6 @@
 #include "Ocean/OceanPreset/OceanPresetAsset.h"
 
 #include "Components/Rendering/Ocean.h"
-#include "AssetCore/SharedFileRead.h"
 #include "AssetCore/GUID.h"
 #include "Components/RenderLayerMaskReflectionTraits.h"
 #include "ECS/ECSTemplates.h"
@@ -228,14 +227,8 @@ bool OceanPresetAsset::SaveJson(const std::filesystem::path& path, std::string* 
     return static_cast<bool>(stream);
 }
 
-bool OceanPresetAsset::LoadJson(const std::filesystem::path& path, std::string* error)
+bool OceanPresetAsset::ParseJson(std::string_view text, std::string* error)
 {
-    String text;
-    if (!ReadFileTextShared(path, text))
-    {
-        SetOceanPresetError(error, "failed to open ocean preset");
-        return false;
-    }
     nlohmann::json document = nlohmann::json::parse(text, nullptr, false);
     if (document.is_discarded())
     {

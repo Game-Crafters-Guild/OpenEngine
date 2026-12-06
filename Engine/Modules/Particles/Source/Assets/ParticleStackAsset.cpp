@@ -1,6 +1,6 @@
 #include "Particles/Assets/ParticleStackAsset.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Particles/ParticleStack/ParticleStackAuthoring.h"
 #include "Particles/ParticleStack/ParticleStackBinary.h"
 

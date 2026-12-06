@@ -45,15 +45,31 @@ float ResolveFrameAspect(const GameEngine::Components::Camera& params)
     return GetCameraAspectPresetRatio(preset);
 }
 
+// A corner of the orthographic rectangle: `rightSign`, `upSign` are -1 or 1 on the camera's right and up axes.
+GizmoPoint OrthographicCorner(const GizmoPoint& center, const Vector3& right, const Vector3& up,
+                              float halfWidth, float halfHeight, float rightSign, float upSign)
+{
+    return center + right * rightSign * halfWidth + up * upSign * halfHeight;
+}
+
+// A corner of the perspective rectangle at `distance` meters along `forward`: `rightSign`, `upSign` are -1 or 1.
+GizmoPoint PerspectiveCorner(const GizmoPoint& center, const Vector3& right, const Vector3& up, const Vector3& forward,
+                             float distance, float halfWidth, float halfHeight, float rightSign, float upSign)
+{
+    return center + forward * distance + right * rightSign * halfWidth + up * upSign * halfHeight;
+}
+
 } // namespace
 
 void CameraFrameGizmo::SetCamera(bool hasCamera,
                                  const GameEngine::Components::Camera& params,
-                                 const Mathematics::Matrix4x4& worldTransform)
+                                 const Mathematics::Matrix4x4& worldTransform,
+                                 const Mathematics::WorldPosition& eye)
 {
     m_HasCamera      = hasCamera;
     m_Params         = params;
     m_WorldTransform = worldTransform;
+    m_Eye            = eye;
 }
 
 void CameraFrameGizmo::Render(GizmoRenderContext& context)
@@ -63,12 +79,12 @@ void CameraFrameGizmo::Render(GizmoRenderContext& context)
         return;
     }
 
-    // The world transform columns are the right, up and forward axes and the translation.
+    // The world transform columns are the right, up and forward axes.
     const Mathematics::Matrix4x4& world = m_WorldTransform;
     const Vector3 right(world[0].x, world[0].y, world[0].z);
     const Vector3 up(world[1].x, world[1].y, world[1].z);
     const Vector3 forward(world[2].x, world[2].y, world[2].z);
-    const Vector3 center(world[3].x, world[3].y, world[3].z);
+    const GizmoPoint center = context.ToDrawFrame(m_Eye);
 
     const float aspect = ResolveFrameAspect(m_Params);
 
@@ -88,15 +104,10 @@ void CameraFrameGizmo::Render(GizmoRenderContext& context)
         const float halfW = frameWidth * 0.5f;
         const float halfH = frameHeight * 0.5f;
 
-        auto corner = [&](float sx, float sy)
-        {
-            return center + right * sx * halfW + up * sy * halfH;
-        };
-
-        const Vector3 bl = corner(-1.0f, -1.0f);
-        const Vector3 br = corner( 1.0f, -1.0f);
-        const Vector3 tr = corner( 1.0f,  1.0f);
-        const Vector3 tl = corner(-1.0f,  1.0f);
+        const GizmoPoint bl = OrthographicCorner(center, right, up, halfW, halfH, -1.0f, -1.0f);
+        const GizmoPoint br = OrthographicCorner(center, right, up, halfW, halfH,  1.0f, -1.0f);
+        const GizmoPoint tr = OrthographicCorner(center, right, up, halfW, halfH,  1.0f,  1.0f);
+        const GizmoPoint tl = OrthographicCorner(center, right, up, halfW, halfH, -1.0f,  1.0f);
 
         GizmoLineBatch batch(context, kFrameColor, kFrameThickness);
         batch.AddLine(bl, br);
@@ -118,15 +129,10 @@ void CameraFrameGizmo::Render(GizmoRenderContext& context)
     const float halfH = tanHalf * dist;
     const float squeeze = std::clamp(m_Params.AnamorphicSqueeze, 1.0f, 4.0f);
     const float halfW = halfH * aspect * squeeze;
-    auto corner = [&](float sx, float sy)
-    {
-        return center + forward * dist + right * sx * halfW + up * sy * halfH;
-    };
-
-    const Vector3 bl = corner(-1.0f, -1.0f);
-    const Vector3 br = corner( 1.0f, -1.0f);
-    const Vector3 tr = corner( 1.0f,  1.0f);
-    const Vector3 tl = corner(-1.0f,  1.0f);
+    const GizmoPoint bl = PerspectiveCorner(center, right, up, forward, dist, halfW, halfH, -1.0f, -1.0f);
+    const GizmoPoint br = PerspectiveCorner(center, right, up, forward, dist, halfW, halfH,  1.0f, -1.0f);
+    const GizmoPoint tr = PerspectiveCorner(center, right, up, forward, dist, halfW, halfH,  1.0f,  1.0f);
+    const GizmoPoint tl = PerspectiveCorner(center, right, up, forward, dist, halfW, halfH, -1.0f,  1.0f);
 
     GizmoLineBatch batch(context, kFrameColor, kFrameThickness);
     batch.AddLine(bl, br);

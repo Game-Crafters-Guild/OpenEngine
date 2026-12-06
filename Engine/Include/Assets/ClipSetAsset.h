@@ -13,8 +13,7 @@ namespace GameEngine {
 
 // Lane-based clip arrangement asset (.clipset JSON).
 // Stores the parsed JSON document; consumers (e.g. AnimationWindowPanel) own
-// the schema and convert to/from their own model types. See TimelineAsset
-// for the same pattern applied to multi-track timelines.
+// the schema and convert to/from their own model types.
 class ClipSetAsset : public Asset
 {
 public:

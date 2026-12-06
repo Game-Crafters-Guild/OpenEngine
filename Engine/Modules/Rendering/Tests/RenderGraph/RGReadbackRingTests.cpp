@@ -11,6 +11,10 @@
 
 #include <cstring>
 
+#if defined(__APPLE__)
+#include "../MetalTestDevice.h"
+#endif
+
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Rendering::RenderGraph;
 
@@ -334,3 +338,178 @@ TEST(RGReadbackRingTests, StorageSlotResolvesWhereStorageCannotBeMapped)
     }
     dev->Shutdown();
 }
+
+// The app-frame settle: a slot written by a frame that then submitted becomes
+// readable once that submission completes, and the oldest-first map hands the
+// slots back in write order. A slot whose frame never submitted is dropped by
+// the settle instead of stamped with a later submission's token.
+TEST(RGReadbackRingTests, AppFrameSettleReadsInWriteOrderAndDropsUnsubmittedWrites)
+{
+    auto dev = MakeDevice();
+    if (!dev)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(dev.get());
+        RGReadbackRing<Meta> ring;
+        ASSERT_TRUE(ring.Init(dev.get(), SlotDesc(), 4));
+        RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        // Two app frames that submit, then one that never does.
+        for (int value : {1, 2})
+        {
+            frame.BeginFrame(static_cast<uint64_t>(value));
+            ASSERT_TRUE(ring.BeginWrite(frame, Meta{value}).IsValid());
+            RunTrivialFrame(frame);
+            ring.OnFrameSubmitted(frame, frame.SubmissionToken());
+            ring.SettlePreviousAppFrame();
+        }
+        frame.BeginFrame(3);
+        ASSERT_TRUE(ring.BeginWrite(frame, Meta{3}).IsValid());
+        ring.SettlePreviousAppFrame();
+        dev->WaitForIdle();
+
+        Meta out{};
+        for (int expected : {1, 2})
+        {
+            ASSERT_NE(ring.MapOldestReady(dev.get(), &out), nullptr);
+            EXPECT_EQ(out.Value, expected) << "slots come back oldest first";
+            ring.Unmap(dev.get());
+        }
+        EXPECT_EQ(ring.MapOldestReady(dev.get(), &out), nullptr)
+            << "a write no submission followed must not become readable";
+
+        // A later submission must not stamp the dropped write either.
+        frame.BeginFrame(4);
+        RunTrivialFrame(frame);
+        ring.OnFrameSubmitted(frame, frame.SubmissionToken());
+        ring.SettlePreviousAppFrame();
+        dev->WaitForIdle();
+        EXPECT_EQ(ring.MapOldestReady(dev.get(), &out), nullptr);
+
+        ring.Destroy(dev.get());
+    }
+    dev->Shutdown();
+}
+
+// A write whose own frame never submits stays unreadable when another frame
+// stream submits before the next app frame: the other submission never
+// recorded the write, so the slot holds older bytes.
+TEST(RGReadbackRingTests, AnotherStreamsSubmitDoesNotStampAnUnsubmittedWrite)
+{
+    auto dev = MakeDevice();
+    if (!dev)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools declaringPools(dev.get());
+        FramePools otherPools(dev.get());
+        RGReadbackRing<Meta> ring;
+        ASSERT_TRUE(ring.Init(dev.get(), SlotDesc(), 4));
+        RGFrame declaring(dev.get(), &declaringPools.Persistent, &declaringPools.Transient,
+                          &declaringPools.Ring);
+        RGFrame other(dev.get(), &otherPools.Persistent, &otherPools.Transient, &otherPools.Ring);
+
+        declaring.BeginFrame(1);
+        ASSERT_TRUE(ring.BeginWrite(declaring, Meta{1}).IsValid());
+
+        // The declaring frame is abandoned before Execute; another stream submits.
+        other.BeginFrame(1);
+        RunTrivialFrame(other);
+        ring.OnFrameSubmitted(other, other.SubmissionToken());
+        ring.SettlePreviousAppFrame();
+        dev->WaitForIdle();
+
+        Meta out{};
+        const void* mapped = ring.MapOldestReady(dev.get(), &out);
+        EXPECT_EQ(mapped, nullptr)
+            << "another stream's submission must not make an unsubmitted write readable";
+        if (mapped)
+            ring.Unmap(dev.get());
+
+        ring.Destroy(dev.get());
+    }
+    dev->Shutdown();
+}
+
+#if defined(__APPLE__)
+// The app-frame settle on Metal: frames submitted back to back, each stamped at
+// its own submission while later work is still in flight, each become readable
+// when that submission completes, and come back in write order.
+TEST(RGReadbackRingTests, MetalAppFrameSettleReadsEveryFrameWhileLaterFramesAreInFlight)
+{
+    auto dev = Tests::CreateHeadlessMetalDevice();
+    if (!dev)
+        GTEST_SKIP() << "No Metal device available";
+    {
+        constexpr int kFrames = 6;
+        FramePools pools(dev.get());
+        RGReadbackRing<Meta> ring;
+        ASSERT_TRUE(ring.Init(dev.get(), SlotDesc(), kFrames));
+        RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        for (int value = 1; value <= kFrames; ++value)
+        {
+            frame.BeginFrame(static_cast<uint64_t>(value));
+            ASSERT_TRUE(ring.BeginWrite(frame, Meta{value}).IsValid());
+            RunTrivialFrame(frame);
+            ring.OnFrameSubmitted(frame, frame.SubmissionToken());
+            ring.SettlePreviousAppFrame();
+        }
+        // Wait on the last frame's own token only: a device drain would hide a stamp that never came.
+        ASSERT_TRUE(dev->WaitGpuSyncToken(frame.SubmissionToken()));
+
+        Meta out{};
+        for (int expected = 1; expected <= kFrames; ++expected)
+        {
+            ASSERT_NE(ring.MapOldestReady(dev.get(), &out), nullptr)
+                << "frame " << expected << " completed but its slot is not readable";
+            EXPECT_EQ(out.Value, expected) << "slots come back in write order";
+            ring.Unmap(dev.get());
+        }
+        EXPECT_TRUE(dev->LastGraphicsSubmissionToken().IsValid())
+            << "Metal must publish its graphics submissions as a timeline";
+
+        ring.Destroy(dev.get());
+    }
+    dev->Shutdown();
+}
+
+// On Metal a write whose frame never submitted is dropped at the next app
+// frame, not stamped by the device's frame-end buffer and read back as a result.
+TEST(RGReadbackRingTests, MetalAppFrameSettleDropsAWriteWhoseFrameNeverSubmitted)
+{
+    auto dev = Tests::CreateHeadlessMetalDevice();
+    if (!dev)
+        GTEST_SKIP() << "No Metal device available";
+    {
+        FramePools pools(dev.get());
+        RGReadbackRing<Meta> ring;
+        ASSERT_TRUE(ring.Init(dev.get(), SlotDesc(), 4));
+        RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        ASSERT_TRUE(dev->BeginFrame());
+        frame.BeginFrame(1);
+        ASSERT_TRUE(ring.BeginWrite(frame, Meta{1}).IsValid());
+        RunTrivialFrame(frame);
+        ring.OnFrameSubmitted(frame, frame.SubmissionToken());
+        dev->FinalizeFrame();
+        ring.SettlePreviousAppFrame();
+
+        ASSERT_TRUE(dev->BeginFrame());
+        frame.BeginFrame(2);
+        ASSERT_TRUE(ring.BeginWrite(frame, Meta{2}).IsValid());
+        dev->FinalizeFrame();
+        ring.SettlePreviousAppFrame();
+        dev->WaitForIdle();
+
+        Meta out{};
+        ASSERT_NE(ring.MapOldestReady(dev.get(), &out), nullptr);
+        EXPECT_EQ(out.Value, 1);
+        ring.Unmap(dev.get());
+        EXPECT_EQ(ring.MapOldestReady(dev.get(), &out), nullptr)
+            << "a write whose frame never submitted became readable after the frame end";
+
+        ring.Destroy(dev.get());
+    }
+    dev->Shutdown();
+}
+#endif

@@ -1,12 +1,16 @@
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/PathBuffer.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector3.h"
+#include "Types/FlatMap.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <deque>
-#include <unordered_map>
+#include <limits>
 #include <vector>
 
 #if GE_PATHFINDING_BACKEND_DETOUR
@@ -24,10 +28,11 @@ namespace GameEngine::Pathfinding
 
 static_assert(sizeof(int) == sizeof(uint32), "Recast API expects int-sized indices");
 
-static constexpr int32 kMaxPathPolys = 256;
-static constexpr int32 kMaxStraightPathPoints = 256;
-static constexpr float32 kPolySearchExtent[3] = {2.0f, 4.0f, 2.0f};
-// Search nodes a query may visit: enough for a path across a full chart.
+// Polygons a raycast records on its way.
+static constexpr int32 kMaxRaycastPolys = 256;
+static constexpr Mathematics::Vector3 kPolySearchExtent{2.0f, 4.0f, 2.0f};
+// Search nodes a query may visit: enough for a path across a full chart. A path holds at most one
+// polygon for each node, so FindPath's polygon buffer of this size never cuts a path.
 static constexpr int32 kQueryNodePool = 65535;
 
 // The tallest cell is 0.2 m: finer tracks steps better, coarser loses a 0.4 m step to rounding.
@@ -52,11 +57,6 @@ float32 CellHeightFor(const NavMeshSettings& settings)
     return std::min(kMaxCellHeight, kCellHeightPerCellSize * settings.CellSize);
 }
 
-int32 WalkableRadiusCells(const NavMeshSettings& settings)
-{
-    return static_cast<int32>(std::ceil(settings.AgentRadius / settings.CellSize));
-}
-
 // The climb between neighbouring cells: the step, or a Max Slope slope's rise over one cell.
 float32 CellClimbFor(const NavMeshSettings& settings)
 {
@@ -67,24 +67,40 @@ float32 CellClimbFor(const NavMeshSettings& settings)
 // apart, so a slope within Max Slope rises up to twice a cell's climb across them. At the defaults
 // (0.5 m cell, 0.4 m step, 45 degrees) the filter would otherwise mark any slope over 21.8 degrees
 // as a ledge.
-int32 LedgeClimbCells(const NavMeshSettings& settings, float32 cellHeight)
+float32 LedgeClimbFor(const NavMeshSettings& settings)
 {
-    const float32 climb = WalkableClimb(settings.StepHeight, settings.MaxSlope, 2.0f * settings.CellSize);
-    return static_cast<int32>(std::floor(climb / cellHeight));
+    return WalkableClimb(settings.StepHeight, settings.MaxSlope, 2.0f * settings.CellSize);
 }
 
-// The Recast configuration one tile is built with: appendix E of the navigation surface design
-// maps the agent and the cell size to every Recast parameter.
-rcConfig MakeRecastConfig(const NavMeshSettings& settings)
+// The Recast configuration one tile is built with (appendix E of the navigation surface design), and the
+// ledge climb in cells, which rcConfig has no field for. Null, or the refused setting when no int32 holds a
+// cell count of the settings or the cell count of a tile's heightfield: Recast indexes cells with int32.
+const char* MakeRecastConfig(const NavMeshSettings& settings, rcConfig& outConfig, int32& outLedgeClimbCells)
 {
+    if (!(settings.CellSize > 0.0f && std::isfinite(settings.CellSize)))
+        return "Cell Size is not a positive finite number";
     rcConfig cfg = {};
     cfg.cs = settings.CellSize;
     cfg.ch = CellHeightFor(settings);
     cfg.walkableSlopeAngle = settings.MaxSlope;
-    cfg.walkableHeight = static_cast<int32>(std::ceil(settings.AgentHeight / cfg.ch));
-    cfg.walkableClimb = static_cast<int32>(std::floor(CellClimbFor(settings) / cfg.ch));
-    cfg.walkableRadius = WalkableRadiusCells(settings);
-    cfg.maxEdgeLen = static_cast<int32>(kMaxEdgeLengthMetres / cfg.cs);
+    int32 ledgeClimbCells = 0;
+    if (!Math::TryCeilToInteger(settings.AgentHeight / cfg.ch, cfg.walkableHeight))
+        return "Agent Height is not a number, or too large for Cell Size";
+    if (!Math::TryFloorToInteger(CellClimbFor(settings) / cfg.ch, cfg.walkableClimb) ||
+        !Math::TryFloorToInteger(LedgeClimbFor(settings) / cfg.ch, ledgeClimbCells))
+        return "Step Height or Max Slope is not a number, or too large for Cell Size";
+    if (!(settings.AgentRadius >= 0.0f))
+        return "Agent Radius is negative or not a number";
+    if (!Math::TryCeilToInteger(settings.AgentRadius / cfg.cs, cfg.walkableRadius))
+        return "Agent Radius is too large for Cell Size";
+    if (!Math::TryFloorToInteger(kMaxEdgeLengthMetres / cfg.cs, cfg.maxEdgeLen))
+        return "Cell Size is too small";
+    // The heightfield's side, its border on both sides included, in float64: for a radius near INT32_MAX
+    // cells its square is past int64.
+    const float64 side = static_cast<float64>(kNavMeshTileCells) +
+                         2.0 * (static_cast<float64>(cfg.walkableRadius) + kTileBorderPaddingCells);
+    if (side * side > static_cast<float64>(std::numeric_limits<int32>::max()))
+        return "Agent Radius is too large for Cell Size";
     cfg.maxSimplificationError = kMaxSimplificationError;
     cfg.minRegionArea = kMinRegionCells;
     cfg.mergeRegionArea = kMergeRegionCells;
@@ -95,7 +111,9 @@ rcConfig MakeRecastConfig(const NavMeshSettings& settings)
     cfg.borderSize = cfg.walkableRadius + kTileBorderPaddingCells;
     cfg.width = cfg.tileSize + cfg.borderSize * 2;
     cfg.height = cfg.tileSize + cfg.borderSize * 2;
-    return cfg;
+    outConfig = cfg;
+    outLedgeClimbCells = ledgeClimbCells;
+    return nullptr;
 }
 
 // Why Detour cannot hold `tile`'s bytes safely, or null when it can. Detour's addTile and its queries
@@ -151,7 +169,7 @@ const char* RefuseTileData(const NavMeshTileData& tile)
                 return "a polygon of the tile names a vertex it does not have";
             const uint16 neighbour = poly.neis[v];
             if (neighbour != 0 && (neighbour & DT_EXT_LINK) == 0 && neighbour > header.polyCount)
-                return "a polygon of the tile names a neighbour it does not have";
+                return "a polygon of the tile names a neighbor it does not have";
         }
         dtPolyDetail detail;
         std::memcpy(&detail, detailMeshesAt + sizeof(dtPolyDetail) * p, sizeof(detail));
@@ -207,9 +225,15 @@ struct DetourNavMap::Impl
     // Pool slots no tile holds, freed longest ago first: AddTile takes the front and RemoveTile
     // appends, so a slot (and the salt of its references) is reused as late as the pool allows.
     std::deque<int32> FreeSlots;
-    // Each held tile as it was added. Detour links a tile in its own copy of the bytes, so these
-    // are the bytes a file keeps: the same for the same build whatever the mesh around it.
-    std::unordered_map<NavTileKey, NavMeshTileData, NavTileKeyHash> Tiles;
+    // Each held tile as it was added, in key order. Detour links a tile in its own copy of the bytes,
+    // so these are the bytes a file keeps: the same for the same build whatever the mesh around it.
+    FlatMap<NavTileKey, NavMeshTileData, NavTileKeyLess> Tiles;
+    // FindPath's buffers, kept between calls: path polygons, corners in the chart (x, y, z), corners in the world.
+    // One thread at a time queries a map: NavigationPathfindingSystem in its exclusive update, or the editor's find_path
+    // handler on the main thread before the frame's systems start (their waves join before the step ends).
+    std::vector<dtPolyRef> PathPolys;
+    std::vector<float32> StraightPath;
+    std::vector<Mathematics::WorldPosition> PathPoints;
 
     // Rebuilt from the tiles on first access after AddTile or RemoveTile changed them.
     mutable std::vector<float32> DebugVertices;
@@ -246,18 +270,10 @@ struct DetourNavMap::Impl
         return true;
     }
 
-    void ToLocal(float32 x, float32 y, float32 z, float32 out[3]) const
+    // `local` is a point in one of Detour's float buffers.
+    Mathematics::WorldPosition ToWorld(const float32* local) const
     {
-        Chart.ToChart(x, y, z, out);
-    }
-
-    void ToWorld(const float32 local[3], float32& outX, float32& outY, float32& outZ) const
-    {
-        float64 world[3];
-        Chart.ToWorld(local, world);
-        outX = static_cast<float32>(world[0]);
-        outY = static_cast<float32>(world[1]);
-        outZ = static_cast<float32>(world[2]);
+        return Chart.ToWorld(Mathematics::Vector3(local[0], local[1], local[2]));
     }
 
     // An edge with no polygon across it: no neighbour inside the tile, and a tile-border edge whose
@@ -302,9 +318,9 @@ struct DetourNavMap::Impl
 
             for (int32 v = 0; v < tile->header->vertCount; ++v)
             {
-                float32 world[3];
-                ToWorld(&tile->verts[v * 3], world[0], world[1], world[2]);
-                DebugVertices.insert(DebugVertices.end(), world, world + 3);
+                // The debug mesh holds 32-bit world values: the marked narrowing of each vertex.
+                const Mathematics::Vector3 world = ToWorld(&tile->verts[v * 3]) - Mathematics::WorldPosition{};
+                DebugVertices.insert(DebugVertices.end(), world.v, world.v + 3);
             }
 
             for (int32 p = 0; p < tile->header->polyCount; ++p)
@@ -342,10 +358,19 @@ DetourNavMap::~DetourNavMap() = default;
 DetourNavMap::DetourNavMap(DetourNavMap&&) noexcept = default;
 DetourNavMap& DetourNavMap::operator=(DetourNavMap&&) noexcept = default;
 
+const char* DetourNavMap::RefuseSettings(const NavMeshSettings& settings)
+{
+    rcConfig config = {};
+    int32 ledgeClimbCells = 0;
+    return MakeRecastConfig(settings, config, ledgeClimbCells);
+}
+
 bool DetourNavMap::Initialize(const NavMeshSettings& settings, const NavMeshChart& chart)
 {
     m_Impl = std::make_unique<Impl>();
-    if (!(settings.CellSize > 0.0f) || !chart.HasIdentityRotation())
+    rcConfig config = {};
+    int32 ledgeClimbCells = 0;
+    if (MakeRecastConfig(settings, config, ledgeClimbCells) || !chart.HasIdentityRotation())
         return false;
 
     // The origin is zero: tiles are built and kept in the chart's frame.
@@ -402,7 +427,8 @@ void DetourNavMap::GetTileBounds(const NavMeshSettings& settings, int32 tileX, i
 
 float32 DetourNavMap::GetTileBorder(const NavMeshSettings& settings)
 {
-    return static_cast<float32>(WalkableRadiusCells(settings) + kTileBorderPaddingCells) * settings.CellSize;
+    const float32 radiusCells = std::ceil(settings.AgentRadius / settings.CellSize);
+    return (radiusCells + static_cast<float32>(kTileBorderPaddingCells)) * settings.CellSize;
 }
 
 bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& key, const InputGeometry& geometry,
@@ -410,21 +436,27 @@ bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& 
 {
     outTile = {};
     outTile.Key = key;
+    rcConfig cfg = {};
+    int32 ledgeClimbCells = 0;
+    if (const char* refusal = MakeRecastConfig(settings, cfg, ledgeClimbCells))
+    {
+        outError = std::string("the navigation mesh settings are refused: ") + refusal;
+        return false;
+    }
     if (!geometry.Vertices || geometry.VertexCount == 0 || !geometry.Indices || geometry.TriangleCount == 0)
         return true;
 
-    rcConfig cfg = MakeRecastConfig(settings);
-    float32 geometryMin[3];
-    float32 geometryMax[3];
-    rcCalcBounds(geometry.Vertices, static_cast<int32>(geometry.VertexCount), geometryMin, geometryMax);
+    Mathematics::Vector3 geometryMin;
+    Mathematics::Vector3 geometryMax;
+    rcCalcBounds(geometry.Vertices, static_cast<int32>(geometry.VertexCount), geometryMin.v, geometryMax.v);
     float32 minX = 0.0f, minZ = 0.0f, maxX = 0.0f, maxZ = 0.0f;
     GetTileBounds(settings, key.X, key.Z, minX, minZ, maxX, maxZ);
     const float32 border = static_cast<float32>(cfg.borderSize) * cfg.cs;
     cfg.bmin[0] = minX - border;
-    cfg.bmin[1] = geometryMin[1];
+    cfg.bmin[1] = geometryMin.y;
     cfg.bmin[2] = minZ - border;
     cfg.bmax[0] = maxX + border;
-    cfg.bmax[1] = geometryMax[1];
+    cfg.bmax[1] = geometryMax.y;
     cfg.bmax[2] = maxZ + border;
 
     rcContext ctx(false);
@@ -450,7 +482,7 @@ bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& 
     }
 
     rcFilterLowHangingWalkableObstacles(&ctx, cfg.walkableClimb, *scratch.Heightfield);
-    rcFilterLedgeSpans(&ctx, cfg.walkableHeight, LedgeClimbCells(settings, cfg.ch), *scratch.Heightfield);
+    rcFilterLedgeSpans(&ctx, cfg.walkableHeight, ledgeClimbCells, *scratch.Heightfield);
     rcFilterWalkableLowHeightSpans(&ctx, cfg.walkableHeight, *scratch.Heightfield);
 
     scratch.Compact = rcAllocCompactHeightfield();
@@ -571,7 +603,7 @@ bool DetourNavMap::AddTile(const NavMeshTileData& tile, std::string* outRefusal)
     if (tile.Data.empty())
     {
         // No walkable area: Detour holds nothing, the map keeps the key and the content hash.
-        m_Impl->Tiles[tile.Key] = tile;
+        m_Impl->Tiles.InsertOrAssign(tile.Key, tile);
         return true;
     }
     if (m_Impl->FreeSlots.empty())
@@ -594,7 +626,7 @@ bool DetourNavMap::AddTile(const NavMeshTileData& tile, std::string* outRefusal)
         return false;
     }
     m_Impl->FreeSlots.pop_front();
-    m_Impl->Tiles[tile.Key] = tile;
+    m_Impl->Tiles.InsertOrAssign(tile.Key, tile);
     m_Impl->DebugMeshDirty = true;
     return true;
 }
@@ -612,7 +644,7 @@ bool DetourNavMap::RemoveTile(const NavTileKey& key)
         m_Impl->FreeSlots.push_back(static_cast<int32>(navMesh.decodePolyIdTile(ref)));
         m_Impl->DebugMeshDirty = true;
     }
-    return m_Impl->Tiles.erase(key) > 0 || ref != 0;
+    return m_Impl->Tiles.Erase(key) || ref != 0;
 }
 
 uint32 DetourNavMap::GetTileCount() const
@@ -665,7 +697,7 @@ void DetourNavMap::CopyTiles(std::vector<NavMeshTileData>& out) const
     out.clear();
     if (!IsBuilt())
         return;
-    out.reserve(m_Impl->Tiles.size());
+    out.reserve(m_Impl->Tiles.Size());
     for (const auto& [key, tile] : m_Impl->Tiles)
         out.push_back(tile);
 }
@@ -675,151 +707,146 @@ PathStatus DetourNavMap::FindPath(const PathRequest& request, PathBuffer& pathBu
     if (!IsBuilt())
         return PathStatus::Failed;
 
-    float32 startPos[3];
-    float32 endPos[3];
-    m_Impl->ToLocal(request.StartX, request.StartY, request.StartZ, startPos);
-    m_Impl->ToLocal(request.EndX, request.EndY, request.EndZ, endPos);
-    const float32 extent[3] = {request.AgentRadius * 4.0f, request.AgentHeight, request.AgentRadius * 4.0f};
+    const Mathematics::Vector3 startPos = m_Impl->Chart.ToChart(request.Start);
+    const Mathematics::Vector3 endPos = m_Impl->Chart.ToChart(request.End);
+    const Mathematics::Vector3 extent(request.AgentRadius * 4.0f, request.AgentHeight, request.AgentRadius * 4.0f);
 
     dtPolyRef startRef = 0, endRef = 0;
-    float32 nearestStartPos[3], nearestEndPos[3];
+    Mathematics::Vector3 nearestStartPos;
+    Mathematics::Vector3 nearestEndPos;
 
-    dtStatus status = m_Impl->NavQuery->findNearestPoly(startPos, extent, &m_Impl->Filter,
-                                                         &startRef, nearestStartPos);
+    dtStatus status = m_Impl->NavQuery->findNearestPoly(startPos.v, extent.v, &m_Impl->Filter,
+                                                         &startRef, nearestStartPos.v);
     if (dtStatusFailed(status) || startRef == 0)
         return PathStatus::Failed;
 
-    status = m_Impl->NavQuery->findNearestPoly(endPos, extent, &m_Impl->Filter,
-                                                &endRef, nearestEndPos);
+    status = m_Impl->NavQuery->findNearestPoly(endPos.v, extent.v, &m_Impl->Filter,
+                                                &endRef, nearestEndPos.v);
     if (dtStatusFailed(status) || endRef == 0)
         return PathStatus::Failed;
 
-    dtPolyRef pathPolys[kMaxPathPolys];
+    std::vector<dtPolyRef>& pathPolys = m_Impl->PathPolys;
+    pathPolys.resize(kQueryNodePool);
     int32 pathPolyCount = 0;
     const dtStatus findPathStatus = m_Impl->NavQuery->findPath(
-        startRef, endRef, nearestStartPos, nearestEndPos,
-        &m_Impl->Filter, pathPolys, &pathPolyCount, kMaxPathPolys);
+        startRef, endRef, nearestStartPos.v, nearestEndPos.v,
+        &m_Impl->Filter, pathPolys.data(), &pathPolyCount, kQueryNodePool);
     if (dtStatusFailed(findPathStatus) || pathPolyCount == 0)
         return PathStatus::Failed;
 
-    float32 straightPath[kMaxStraightPathPoints * 3];
-    uint8 straightPathFlags[kMaxStraightPathPoints];
-    dtPolyRef straightPathPolys[kMaxStraightPathPoints];
+    // The straight path has at most one corner at each of the pathPolyCount - 1 polygon edges, plus its
+    // start and its end. The buffer holds one point more than that.
+    const int32 maxStraightPathPoints = pathPolyCount + 2;
+    std::vector<float32>& straightPath = m_Impl->StraightPath;
+    straightPath.resize(static_cast<std::size_t>(maxStraightPathPoints) * 3);
     int32 straightPathCount = 0;
-
-    status = m_Impl->NavQuery->findStraightPath(nearestStartPos, nearestEndPos,
-                                                  pathPolys, pathPolyCount,
-                                                  straightPath, straightPathFlags,
-                                                  straightPathPolys, &straightPathCount,
-                                                  kMaxStraightPathPoints);
-    if (dtStatusFailed(status) || straightPathCount == 0)
+    const dtStatus straightStatus = m_Impl->NavQuery->findStraightPath(
+        nearestStartPos.v, nearestEndPos.v, pathPolys.data(), pathPolyCount, straightPath.data(), nullptr, nullptr,
+        &straightPathCount, maxStraightPathPoints);
+    if (dtStatusFailed(straightStatus) || straightPathCount == 0)
         return PathStatus::Failed;
 
-    std::vector<PathPoint> points(straightPathCount);
+    std::vector<Mathematics::WorldPosition>& points = m_Impl->PathPoints;
+    points.resize(static_cast<std::size_t>(straightPathCount));
     for (int32 i = 0; i < straightPathCount; ++i)
-        m_Impl->ToWorld(&straightPath[i * 3], points[i].X, points[i].Y, points[i].Z);
+        points[i] = m_Impl->ToWorld(&straightPath[i * 3]);
 
     outPath = pathBuffer.AllocatePath(points.data(), static_cast<uint32>(points.size()));
 
-    // Check the findPath status (not findStraightPath) for partial results.
-    bool isPartial = dtStatusDetail(findPathStatus, DT_PARTIAL_RESULT);
+    // Partial: the search did not reach the end polygon, or a buffer cut the path short of it.
+    const bool isPartial = dtStatusDetail(findPathStatus, DT_PARTIAL_RESULT) ||
+                           dtStatusDetail(findPathStatus, DT_BUFFER_TOO_SMALL) ||
+                           dtStatusDetail(straightStatus, DT_BUFFER_TOO_SMALL);
     return isPartial ? PathStatus::Partial : PathStatus::Complete;
 }
 
-bool DetourNavMap::IsPointNavigable(float32 x, float32 y, float32 z, float32 radius) const
+bool DetourNavMap::IsPointNavigable(const Mathematics::WorldPosition& point, float32 radius) const
 {
     if (!IsBuilt())
         return false;
 
-    float32 pos[3];
-    m_Impl->ToLocal(x, y, z, pos);
-    const float32 extent[3] = {radius, radius * 2.0f, radius};
+    const Mathematics::Vector3 pos = m_Impl->Chart.ToChart(point);
+    const Mathematics::Vector3 extent(radius, radius * 2.0f, radius);
 
     dtPolyRef ref = 0;
-    float32 nearestPos[3];
-    dtStatus status = m_Impl->NavQuery->findNearestPoly(pos, extent, &m_Impl->Filter, &ref, nearestPos);
+    Mathematics::Vector3 nearestPos;
+    dtStatus status = m_Impl->NavQuery->findNearestPoly(pos.v, extent.v, &m_Impl->Filter, &ref, nearestPos.v);
     if (dtStatusFailed(status) || ref == 0)
         return false;
 
     // Check XZ distance to nearest navigable point (height is checked separately
     // with a more generous tolerance since navmesh Y can differ from query Y due
     // to terrain slope within a polygon).
-    const float32 dx = nearestPos[0] - pos[0];
-    const float32 dz = nearestPos[2] - pos[2];
+    const float32 dx = nearestPos.x - pos.x;
+    const float32 dz = nearestPos.z - pos.z;
     const float32 distXZSq = dx * dx + dz * dz;
-    const float32 dy = std::abs(nearestPos[1] - pos[1]);
+    const float32 dy = std::abs(nearestPos.y - pos.y);
     return distXZSq <= radius * radius && dy <= radius * 2.0f;
 }
 
-bool DetourNavMap::GetClosestNavigablePoint(float32 x, float32 y, float32 z, float32 searchRadius,
-                                             float32& outX, float32& outY, float32& outZ) const
+bool DetourNavMap::GetClosestNavigablePoint(const Mathematics::WorldPosition& point, float32 searchRadius,
+                                             Mathematics::WorldPosition& outPoint) const
 {
     if (!IsBuilt())
         return false;
 
-    float32 pos[3];
-    m_Impl->ToLocal(x, y, z, pos);
-    const float32 extent[3] = {searchRadius, searchRadius, searchRadius};
+    const Mathematics::Vector3 pos = m_Impl->Chart.ToChart(point);
+    const Mathematics::Vector3 extent(searchRadius, searchRadius, searchRadius);
 
     dtPolyRef ref = 0;
-    float32 nearestPos[3];
-    dtStatus status = m_Impl->NavQuery->findNearestPoly(pos, extent, &m_Impl->Filter, &ref, nearestPos);
+    Mathematics::Vector3 nearestPos;
+    dtStatus status = m_Impl->NavQuery->findNearestPoly(pos.v, extent.v, &m_Impl->Filter, &ref, nearestPos.v);
     if (dtStatusFailed(status) || ref == 0)
         return false;
 
     // Reject results outside the requested search radius in the XZ plane
     // (Detour's extent is an AABB, so corner results can exceed the radius).
-    const float32 dx = nearestPos[0] - pos[0];
-    const float32 dz = nearestPos[2] - pos[2];
+    const float32 dx = nearestPos.x - pos.x;
+    const float32 dz = nearestPos.z - pos.z;
     if (dx * dx + dz * dz > searchRadius * searchRadius)
         return false;
 
-    m_Impl->ToWorld(nearestPos, outX, outY, outZ);
+    outPoint = m_Impl->ToWorld(nearestPos.v);
     return true;
 }
 
 // NOTE: The start position is snapped to the nearest point on the navmesh via
 // findNearestPoly before the raycast is performed. This means the actual ray
-// origin may differ from (startX, startY, startZ) if the start is off-mesh.
+// origin may differ from `start` if the start is off-mesh.
 // The returned hit point is along the snapped ray, not the original ray.
 // Callers that need the exact ray origin should verify the start is on the
 // navmesh (e.g., via IsPointNavigable) before calling Raycast.
-bool DetourNavMap::Raycast(float32 startX, float32 startY, float32 startZ,
-                            float32 endX, float32 endY, float32 endZ,
-                            float32& hitX, float32& hitY, float32& hitZ) const
+bool DetourNavMap::Raycast(const Mathematics::WorldPosition& start, const Mathematics::WorldPosition& end,
+                           Mathematics::WorldPosition& outHit) const
 {
     if (!IsBuilt())
         return false;
 
-    float32 startPos[3];
-    float32 endPos[3];
-    m_Impl->ToLocal(startX, startY, startZ, startPos);
-    m_Impl->ToLocal(endX, endY, endZ, endPos);
+    const Mathematics::Vector3 startPos = m_Impl->Chart.ToChart(start);
+    const Mathematics::Vector3 endPos = m_Impl->Chart.ToChart(end);
 
     dtPolyRef startRef = 0;
-    float32 nearestPos[3];
-    dtStatus status = m_Impl->NavQuery->findNearestPoly(startPos, kPolySearchExtent,
-                                                         &m_Impl->Filter, &startRef, nearestPos);
+    Mathematics::Vector3 nearestPos;
+    dtStatus status = m_Impl->NavQuery->findNearestPoly(startPos.v, kPolySearchExtent.v,
+                                                         &m_Impl->Filter, &startRef, nearestPos.v);
     if (dtStatusFailed(status) || startRef == 0)
         return false;
 
     float32 t = 0.0f;
-    float32 hitNormal[3];
-    dtPolyRef pathPolys[kMaxPathPolys];
+    Mathematics::Vector3 hitNormal;
+    dtPolyRef pathPolys[kMaxRaycastPolys];
     int32 pathPolyCount = 0;
 
-    status = m_Impl->NavQuery->raycast(startRef, nearestPos, endPos, &m_Impl->Filter,
-                                        &t, hitNormal, pathPolys, &pathPolyCount, kMaxPathPolys);
+    status = m_Impl->NavQuery->raycast(startRef, nearestPos.v, endPos.v, &m_Impl->Filter,
+                                        &t, hitNormal.v, pathPolys, &pathPolyCount, kMaxRaycastPolys);
     if (dtStatusFailed(status))
         return false;
 
     if (t >= 1.0f)
         return false; // No hit, ray reached end
 
-    const float32 hit[3] = {nearestPos[0] + (endPos[0] - nearestPos[0]) * t,
-                            nearestPos[1] + (endPos[1] - nearestPos[1]) * t,
-                            nearestPos[2] + (endPos[2] - nearestPos[2]) * t};
-    m_Impl->ToWorld(hit, hitX, hitY, hitZ);
+    const Mathematics::Vector3 hit = Mathematics::Lerp(nearestPos, endPos, t);
+    outHit = m_Impl->ToWorld(hit.v);
     return true;
 }
 
@@ -932,6 +959,12 @@ float32 DetourNavMap::GetTileBorder(const NavMeshSettings& /*settings*/)
     return 0.0f;
 }
 
+// No setting is at fault without the backend: refuse none, and let the bake fail where Initialize fails.
+const char* DetourNavMap::RefuseSettings(const NavMeshSettings& /*settings*/)
+{
+    return nullptr;
+}
+
 bool DetourNavMap::BuildTile(const NavMeshSettings& /*settings*/, const NavTileKey& /*key*/,
                              const InputGeometry& /*geometry*/, NavMeshTileData& /*outTile*/, std::string& outError)
 {
@@ -974,20 +1007,19 @@ PathStatus DetourNavMap::FindPath(const PathRequest& /*request*/, PathBuffer& /*
     return PathStatus::Failed;
 }
 
-bool DetourNavMap::IsPointNavigable(float32 /*x*/, float32 /*y*/, float32 /*z*/, float32 /*radius*/) const
+bool DetourNavMap::IsPointNavigable(const Mathematics::WorldPosition& /*point*/, float32 /*radius*/) const
 {
     return false;
 }
 
-bool DetourNavMap::GetClosestNavigablePoint(float32 /*x*/, float32 /*y*/, float32 /*z*/, float32 /*searchRadius*/,
-                                             float32& /*outX*/, float32& /*outY*/, float32& /*outZ*/) const
+bool DetourNavMap::GetClosestNavigablePoint(const Mathematics::WorldPosition& /*point*/, float32 /*searchRadius*/,
+                                             Mathematics::WorldPosition& /*outPoint*/) const
 {
     return false;
 }
 
-bool DetourNavMap::Raycast(float32 /*startX*/, float32 /*startY*/, float32 /*startZ*/,
-                            float32 /*endX*/, float32 /*endY*/, float32 /*endZ*/,
-                            float32& /*hitX*/, float32& /*hitY*/, float32& /*hitZ*/) const
+bool DetourNavMap::Raycast(const Mathematics::WorldPosition& /*start*/, const Mathematics::WorldPosition& /*end*/,
+                           Mathematics::WorldPosition& /*outHit*/) const
 {
     return false;
 }

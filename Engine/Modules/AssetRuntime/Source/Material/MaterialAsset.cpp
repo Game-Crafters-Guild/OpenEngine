@@ -5,23 +5,25 @@
 #include "Mathematics/Interpolation.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/Materials/UserKeyword.h"
+#include "Types/FlatSet.h"
 #include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Components/Rendering/LightPhotometry.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Serialization/JsonRead.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <format>
 #include <initializer_list>
+#include <limits>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string_view>
-#include <unordered_set>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -29,56 +31,111 @@ namespace GameEngine {
 
 namespace {
 
-static void ParseProperties(const nlohmann::json& j, MaterialDocument& outDoc)
+// JSON "1" without a fraction parses as integer; these keys must stay float
+// in the MaterialValue variant so the inspector sliders and runtime UBO
+// sync paths match CreateDefaultPBR / Serialize round-trips.
+static FlatSet<std::string_view> BuildFloatScalarKeys()
 {
-    if (!j.contains("properties") || !j["properties"].is_object())
+    FlatSet<std::string_view> keys;
+    for (const std::string_view key :
+         {"opacity", "roughness", "metallic", "ao", "emissionLuminance", "emissiveExposureWeight",
+          "flipbookColumns", "flipbookRows", "flipbookFps", "flipbookStartFrame",
+          "hexTiling", "hexBlend", "hexRotation",
+          "clearCoat", "clearCoatRoughness", "coatDarkening", "sheenRoughness", "fuzzRoughness", "anisotropy", "thickness",
+          "specularWeight", "specularIor", "clearCoatIor", "refractionDistance", "reliefDepth",
+          "thinFilmThickness", "thinFilmIor", "thinFilmWeight"})
+        keys.Insert(key);
+    return keys;
+}
+
+// The forms a property's number takes, as a refusal names them: a float, or a whole number in int32.
+const std::string kFloatRangeForm = std::format("a number from {:.1e} to {:.1e}", std::numeric_limits<float>::lowest(),
+                                                std::numeric_limits<float>::max());
+const std::string kWholeRangeForm = std::format("a whole number from {} to {}", std::numeric_limits<int32_t>::min(),
+                                                std::numeric_limits<int32_t>::max());
+
+// The number `value` as a float. A number past the float range is refused: its float form is
+// infinite, and the writer saves an infinite number as null.
+static std::optional<float> ReadPropertyFloat(const nlohmann::json& value, const std::string& name,
+                                              Serialization::JsonFieldReader& reader)
+{
+    const double number = value.get<double>();
+    if (RoundsToFiniteFloat(number))
+        return static_cast<float>(number);
+    reader.RefuseValue(value, name, kFloatRangeForm);
+    return std::nullopt;
+}
+
+// The whole number `value` as an int32. A number outside the int32 range is refused, never wrapped.
+static std::optional<int32_t> ReadPropertyWholeNumber(const nlohmann::json& value, const std::string& name,
+                                                      Serialization::JsonFieldReader& reader)
+{
+    if (value.is_number_unsigned())
+    {
+        if (const uint64_t number = value.get<uint64_t>(); std::in_range<int32_t>(number))
+            return static_cast<int32_t>(number);
+    }
+    else if (const int64_t number = value.get<int64_t>(); std::in_range<int32_t>(number))
+    {
+        return static_cast<int32_t>(number);
+    }
+    reader.RefuseValue(value, name, kWholeRangeForm);
+    return std::nullopt;
+}
+
+// The property `key` as an array of floats. An element that is not a number or is past the float
+// range is refused, so a save never writes the array without it.
+static std::vector<float> ReadPropertyArray(const nlohmann::json& values, const std::string& key,
+                                            Serialization::JsonFieldReader& reader)
+{
+    std::vector<float> numbers;
+    numbers.reserve(values.size());
+    for (size_t index = 0; index < values.size(); ++index)
+    {
+        const nlohmann::json& element = values[index];
+        const std::string name = std::format("{}[{}]", key, index);
+        if (!element.is_number())
+            reader.RefuseValue(element, name, "a number");
+        else if (const std::optional<float> number = ReadPropertyFloat(element, name, reader))
+            numbers.push_back(*number);
+    }
+    return numbers;
+}
+
+// A property value that MaterialValue cannot hold (a string, null, an object, or a number out of
+// its range) refuses the file: a load that dropped it would give a document that a save writes without it.
+static void ParseProperties(const nlohmann::json& document, MaterialDocument& outDoc,
+                            Serialization::JsonFieldReader& reader)
+{
+    if (!document.contains("properties") || !document["properties"].is_object())
         return;
 
-    // JSON "1" without a fraction parses as integer; these keys must stay float
-    // in the MaterialValue variant so the inspector sliders and runtime UBO
-    // sync paths match CreateDefaultPBR / Serialize round-trips.
-    static const std::unordered_set<std::string> kFloatScalarKeys = {
-        "opacity", "roughness", "metallic", "ao", "emissionLuminance", "emissiveExposureWeight",
-        "flipbookColumns", "flipbookRows", "flipbookFps", "flipbookStartFrame",
-        "hexTiling", "hexBlend", "hexRotation",
-        "clearCoat", "clearCoatRoughness", "coatDarkening", "sheenRoughness", "fuzzRoughness", "anisotropy", "thickness",
-        "specularWeight", "specularIor", "clearCoatIor", "refractionDistance", "reliefDepth",
-        "thinFilmThickness", "thinFilmIor", "thinFilmWeight"};
+    static const FlatSet<std::string_view> kFloatScalarKeys = BuildFloatScalarKeys();
 
-    for (auto it = j["properties"].begin(); it != j["properties"].end(); ++it)
+    reader.SetContext("properties.");
+    for (const auto& [key, value] : document["properties"].items())
     {
-        const std::string k = it.key();
-        const auto& v = it.value();
-        if (v.is_boolean())
+        if (value.is_boolean())
         {
-            outDoc.properties[k] = v.get<bool>();
+            outDoc.properties[key] = value.get<bool>();
         }
-        else if (kFloatScalarKeys.count(k) != 0
-                 && (v.is_number_integer() || v.is_number_unsigned() || v.is_number_float()))
+        else if (value.is_number_float() || (value.is_number() && kFloatScalarKeys.Contains(key)))
         {
-            outDoc.properties[k] = static_cast<float>(v.get<double>());
+            if (const std::optional<float> number = ReadPropertyFloat(value, key, reader))
+                outDoc.properties[key] = *number;
         }
-        else if (v.is_number_integer())
+        else if (value.is_number_integer())
         {
-            outDoc.properties[k] = (int32_t)v.get<int64_t>();
+            if (const std::optional<int32_t> number = ReadPropertyWholeNumber(value, key, reader))
+                outDoc.properties[key] = *number;
         }
-        else if (v.is_number_unsigned())
+        else if (value.is_array())
         {
-            outDoc.properties[k] = (int32_t)v.get<uint64_t>();
+            outDoc.properties[key] = ReadPropertyArray(value, key, reader);
         }
-        else if (v.is_number_float() || v.is_number())
+        else
         {
-            outDoc.properties[k] = v.get<float>();
-        }
-        else if (v.is_array())
-        {
-            std::vector<float> arr;
-            for (const auto& e : v)
-            {
-                if (e.is_number())
-                    arr.push_back(e.get<float>());
-            }
-            outDoc.properties[k] = std::move(arr);
+            reader.RefuseValue(value, key, "true or false, a number or an array of numbers");
         }
     }
 }
@@ -267,7 +324,10 @@ static void ParseKeywords(const nlohmann::json& j, MaterialDocument& outDoc,
         if (!sanitized)
         {
             outErrors.push_back("MaterialAsset: keyword '" + raw +
-                                "' is not a valid or is a reserved identifier; skipped.");
+                                "' is skipped. A keyword uses letters, digits and underscores, does not start with a "
+                                "digit, and is not an engine define (such as ALPHA_TEST, or a name that starts with "
+                                "LIGHTING_MODEL_). Rename it in the material's keywords list and in the surface's "
+                                "#ifdef GE_USER_<NAME>.");
             continue;
         }
         if (std::find(outDoc.keywords.begin(), outDoc.keywords.end(), *sanitized) !=
@@ -383,7 +443,7 @@ static bool ParseJsonMaterial(std::string_view text, MaterialDocument& outDoc, s
     reader.Read(j, "patternSymmetry", patternSymmetry);
     outDoc.patternSymmetry = MaterialPatternSymmetryFromString(patternSymmetry);
 
-    ParseProperties(j, outDoc);
+    ParseProperties(j, outDoc, reader);
 
     // Fill the rest of the StandardPBR property set, so a partial .material (only a
     // few keys authored) still exposes every control — toggles, specular, emissive,
@@ -407,17 +467,6 @@ static bool ParseJsonMaterial(std::string_view text, MaterialDocument& outDoc, s
         return false;
     }
     return true;
-}
-
-static std::string TrimCopy(std::string value)
-{
-    value.erase(value.begin(), std::find_if(value.begin(), value.end(), [](unsigned char c) {
-        return !std::isspace(c);
-    }));
-    value.erase(std::find_if(value.rbegin(), value.rend(), [](unsigned char c) {
-        return !std::isspace(c);
-    }).base(), value.end());
-    return value;
 }
 
 static std::string CanonicalGuidString(const std::string& raw)
@@ -489,7 +538,7 @@ static bool ParseUnityMaterial(const std::string& text,
     std::smatch nameMatch;
     if (std::regex_search(text, nameMatch, std::regex(R"(\bm_Name:\s*([^\r\n]+))")) && nameMatch.size() >= 2)
     {
-        const std::string name = TrimCopy(nameMatch[1].str());
+        const std::string name = TrimWhitespace(nameMatch[1].str());
         if (!name.empty())
             doc.materialName = name;
     }

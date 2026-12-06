@@ -20,6 +20,7 @@
 
 #include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Types/FormatNumber.h"
 
 #include <gtest/gtest.h>
 
@@ -32,9 +33,11 @@
 #include <initializer_list>
 #include <memory>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "LatencyBudget.h"
 #include "TestPlatform.h"
 
 namespace GameEngine::Tests {
@@ -48,6 +51,11 @@ using Census = JobSystem::JobSystemStatistics;
 double ElapsedUs(SteadyClock::time_point t0, SteadyClock::time_point t1)
 {
     return std::chrono::duration<double, std::micro>(t1 - t0).count();
+}
+
+double ElapsedSeconds(SteadyClock::time_point t0, SteadyClock::time_point t1)
+{
+    return std::chrono::duration<double>(t1 - t0).count();
 }
 
 // Precise microsecond-scale task body; sleep_for cannot hit us gaps on
@@ -71,19 +79,138 @@ double Percentile(const std::vector<double>& sorted, double p)
     return sorted[static_cast<size_t>(idx + 0.5)];
 }
 
-bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds timeout)
+// The longest a wait for a task count lets the count stay still. A loaded machine slows the count's rise; a lost task
+// stops it for good. Each test prints its longest still count against this line.
+constexpr double kStallSeconds = 10.0;
+
+// The longest a wait for a task count lasts at any load verdict, as a multiple of its quiet bound.
+constexpr double kWaitCapFactor = 10.0;
+
+// A failed wait's count, its seconds to the millisecond and the bound it broke (boundSeconds 0: the stall bound).
+std::string DescribeFailedWait(const char* what, uint32_t ran, uint32_t expected, double waitedSeconds,
+                               double stillSeconds, double boundSeconds)
 {
-    const auto deadline = SteadyClock::now() + timeout;
-    while (!pred())
+    std::string text = std::string(what) + ": " + std::to_string(ran) + " of " + std::to_string(expected) +
+                       " tasks ran in " + FormatFixedPlaces(waitedSeconds, 3) + " s; ";
+    if (boundSeconds > 0.0)
     {
-        if (SteadyClock::now() >= deadline)
-        {
-            return false;
-        }
-        std::this_thread::yield();
+        text += "over its bound of " + FormatFixedPlaces(boundSeconds, 3) + " s at this load";
     }
-    return true;
+    else
+    {
+        text += "stuck: the count stayed still for the stall bound of " + FormatFixed(kStallSeconds, 0) + " s";
+    }
+    return text + "; the count last moved " + FormatFixedPlaces(stillSeconds, 3) + " s ago";
 }
+
+// A test's wait margins and the load verdict of its longest wait (empty: that wait stayed under its quiet bound).
+std::string DescribeWaitMargins(const char* test, double longestWaitSeconds, const std::string& longestWaitVerdict,
+                                double longestStillSeconds)
+{
+    const std::string verdict = longestWaitVerdict.empty() ? std::string("under its quiet bound, no load verdict read")
+                                                           : "judged under: " + longestWaitVerdict;
+    return std::string("[waits] ") + test + ": longest wait " + FormatFixedPlaces(longestWaitSeconds, 3) + " s, " +
+           verdict + "; longest still " + FormatFixedPlaces(longestStillSeconds, 3) + " s of the " +
+           FormatFixed(kStallSeconds, 0) + " s stall bound";
+}
+
+// A test's waits for a count of its tasks. A wait fails when the count stays still for kStallSeconds, passes
+// kWaitCapFactor times its quiet bound, or passes its verdict's bound (Strict or Widen) on a read with a still count.
+// A failure names the count, the pool's pending tasks (0: the lost tasks are in no queue) and the load.
+class TaskCountWaits
+{
+  public:
+    // Starts the load judge's run: construct it before the test submits work.
+    TaskCountWaits() : m_Budget(ReadLatencyBudget()) {}
+
+    ::testing::AssertionResult WaitFor(const WorkStealingThreadPool& pool, const std::atomic<uint32_t>& ran,
+                                       uint32_t expected, std::chrono::milliseconds quietBound, const char* what)
+    {
+        const double quietSeconds = std::chrono::duration<double>(quietBound).count();
+        const auto start = SteadyClock::now();
+        uint32_t count = ran.load(std::memory_order_relaxed);
+        // Clock before the count, and after it on a move: a preemption can only shorten the still time and the wait.
+        auto lastMove = SteadyClock::now();
+        // The judge is read only once the wait passes a bound: the quiet one, then the one its verdict scales.
+        double judgeAtSeconds = quietSeconds;
+        std::string verdict;
+        while (count != expected)
+        {
+            std::this_thread::yield();
+            const auto t = SteadyClock::now();
+            const uint32_t latest = ran.load(std::memory_order_relaxed);
+            const double stillSeconds = ElapsedSeconds(lastMove, t);
+            const double waitedSeconds = ElapsedSeconds(start, t);
+            // Before the move test: a count that moves at each read skips the bounds below.
+            if (latest != expected && waitedSeconds >= quietSeconds * kWaitCapFactor)
+            {
+                return Failure(pool, latest, expected, what, waitedSeconds, stillSeconds,
+                               quietSeconds * kWaitCapFactor);
+            }
+            if (latest != count)
+            {
+                m_LongestStillSeconds = std::max(m_LongestStillSeconds, stillSeconds);
+                count = latest;
+                lastMove = SteadyClock::now();
+                continue;
+            }
+            if (stillSeconds >= kStallSeconds)
+            {
+                return Failure(pool, count, expected, what, waitedSeconds, stillSeconds, 0.0);
+            }
+            if (waitedSeconds >= judgeAtSeconds)
+            {
+                const LatencyBudget judged = JudgeLatencyBudgetNow(m_Budget);
+                verdict = judged.Describe();
+                if (judged.Verdict == LatencyBudgetVerdict::Skip)
+                {
+                    judgeAtSeconds = waitedSeconds + quietSeconds;
+                }
+                else if (waitedSeconds >= judged.Scale(quietSeconds))
+                {
+                    return Failure(pool, count, expected, what, waitedSeconds, stillSeconds,
+                                   judged.Scale(quietSeconds));
+                }
+                else
+                {
+                    judgeAtSeconds = judged.Scale(quietSeconds);
+                }
+            }
+        }
+        const double waitedSeconds = ElapsedSeconds(start, SteadyClock::now());
+        if (waitedSeconds > m_LongestWaitSeconds)
+        {
+            m_LongestWaitSeconds = waitedSeconds;
+            m_LongestWaitVerdict = verdict;
+        }
+        return ::testing::AssertionSuccess();
+    }
+
+    // The stall bound's margin in this run, and the load verdict its longest wait read.
+    void PrintMargins(const char* test) const
+    {
+        const std::string line =
+            DescribeWaitMargins(test, m_LongestWaitSeconds, m_LongestWaitVerdict, m_LongestStillSeconds);
+        std::printf("%s\n", line.c_str());
+    }
+
+  private:
+    // boundSeconds 0: the count stayed still for the stall bound.
+    ::testing::AssertionResult Failure(const WorkStealingThreadPool& pool, uint32_t ran, uint32_t expected,
+                                       const char* what, double waitedSeconds, double stillSeconds,
+                                       double boundSeconds) const
+    {
+        return ::testing::AssertionFailure()
+               << DescribeFailedWait(what, ran, expected, waitedSeconds, stillSeconds, boundSeconds) << "; "
+               << pool.GetPendingTasksApprox() << " tasks pending in the pool (0: the missing tasks are in no queue); "
+               << JudgeLatencyBudgetNow(m_Budget).Describe();
+    }
+
+    LatencyBudget m_Budget;
+    double m_LongestWaitSeconds = 0.0;
+    std::string m_LongestWaitVerdict;
+    double m_LongestStillSeconds = 0.0;
+};
 
 Census Delta(const Census& after, const Census& before)
 {
@@ -120,9 +247,8 @@ void PrintCensus(const char* label, const Census& d, double wallMs)
                 wallMs > 0.0 ? d.BackstopTimeouts * 1000.0 / wallMs : 0.0);
 }
 
-// Push/pop conservation: after every task has executed and before shutdown,
-// each queue's pushes must equal its pops (steals count against the local
-// queues). Pins the instrumentation itself.
+// Push/pop conservation: once every task has executed, also after Shutdown (its drain counts the pops it makes),
+// each queue's pushes must equal its pops (steals count against the local queues). Pins the instrumentation itself.
 void ExpectCensusConserved(const Census& d)
 {
     EXPECT_EQ(d.GlobalPushes, d.GlobalPops);
@@ -161,7 +287,7 @@ JobSystem::TaskHandle SubmitInGraph(WorkStealingThreadPool& pool, std::function<
 }
 
 // Warm the slab pool / queue blocks so census runs measure steady state.
-void Warmup(WorkStealingThreadPool& pool)
+::testing::AssertionResult Warmup(WorkStealingThreadPool& pool, TaskCountWaits& waits)
 {
     // The jobs share ownership of the count: none writes this frame after Warmup returns.
     const auto executed = std::make_shared<std::atomic<uint32_t>>(0);
@@ -170,8 +296,7 @@ void Warmup(WorkStealingThreadPool& pool)
     {
         pool.EnqueueWork([executed] { executed->fetch_add(1, std::memory_order_relaxed); });
     }
-    ASSERT_TRUE(WaitUntil([&] { return executed->load(std::memory_order_relaxed) == kWarmupTasks; },
-                          std::chrono::milliseconds(5000)));
+    return waits.WaitFor(pool, *executed, kWarmupTasks, std::chrono::milliseconds(5000), "warm-up");
 }
 
 } // namespace
@@ -191,6 +316,7 @@ void Warmup(WorkStealingThreadPool& pool)
 TEST(TopologyBench, BENCHMARK_MpmcContentionProfile)
 {
     LogTimerResolution();
+    TaskCountWaits waits;
 
     const uint32_t hwc = std::max(2u, std::thread::hardware_concurrency());
     std::printf("[mpmc] hardware_concurrency=%u\n", hwc);
@@ -220,7 +346,7 @@ TEST(TopologyBench, BENCHMARK_MpmcContentionProfile)
         // Declared before the pool: its jobs can still write it after an ASSERT returns.
         std::atomic<uint32_t> executed{0};
         WorkStealingThreadPool pool(cell.Workers);
-        Warmup(pool);
+        ASSERT_TRUE(Warmup(pool, waits));
         const Census before = pool.GetStatistics();
 
         const uint32_t bodyUs = cell.BodyUs;
@@ -259,8 +385,7 @@ TEST(TopologyBench, BENCHMARK_MpmcContentionProfile)
             t.join();
         }
         const auto tPublished = SteadyClock::now();
-        ASSERT_TRUE(WaitUntil([&] { return executed.load(std::memory_order_relaxed) == total; },
-                              std::chrono::milliseconds(30000)));
+        ASSERT_TRUE(waits.WaitFor(pool, executed, total, std::chrono::milliseconds(30000), "the cell's drain"));
         const auto t1 = SteadyClock::now();
 
         std::vector<double> all;
@@ -290,6 +415,7 @@ TEST(TopologyBench, BENCHMARK_MpmcContentionProfile)
                     static_cast<unsigned long long>(d.BackstopTimeouts));
         ExpectCensusConserved(d);
     }
+    waits.PrintMargins("mpmc contention profile");
 }
 
 // ---------------------------------------------------------------------------
@@ -302,8 +428,9 @@ TEST(TopologyBench, BENCHMARK_MpmcContentionProfile)
 // ---------------------------------------------------------------------------
 TEST(TopologyBench, BENCHMARK_FeedCensus_EcsParallelStorm)
 {
+    TaskCountWaits waits;
     WorkStealingThreadPool pool(std::max(2u, std::thread::hardware_concurrency()));
-    Warmup(pool);
+    ASSERT_TRUE(Warmup(pool, waits));
 
     constexpr uint32_t kWaves = 2000;
     constexpr uint32_t kBatchesPerWave = 64;
@@ -331,6 +458,7 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_EcsParallelStorm)
     const Census d = Delta(pool.GetStatistics(), before);
     PrintCensus("ECS parallel storm (2000 waves x 64 batches, 1us bodies)", d, wallMs);
     ExpectCensusConserved(d);
+    waits.PrintMargins("ECS parallel storm");
 }
 
 // ---------------------------------------------------------------------------
@@ -348,11 +476,12 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_GraphChainStorm)
 {
     using JobSystem::MakeUnique;
 
+    TaskCountWaits waits;
     // Declared before the pool: its jobs can still write them after an ASSERT returns.
     std::atomic<uint32_t> parentsRan{0};
     std::atomic<uint32_t> childrenRan{0};
     WorkStealingThreadPool pool(std::max(2u, std::thread::hardware_concurrency()));
-    Warmup(pool);
+    ASSERT_TRUE(Warmup(pool, waits));
 
     constexpr uint32_t kPairs = 10000;
 
@@ -369,8 +498,7 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_GraphChainStorm)
             childrenRan.fetch_add(1, std::memory_order_relaxed);
         }, {parent});
     }
-    ASSERT_TRUE(WaitUntil([&] { return childrenRan.load(std::memory_order_relaxed) == kPairs; },
-                          std::chrono::milliseconds(30000)));
+    ASSERT_TRUE(waits.WaitFor(pool, childrenRan, kPairs, std::chrono::milliseconds(30000), "the graph children"));
     const double wallMs = ElapsedUs(t0, SteadyClock::now()) / 1000.0;
 
     EXPECT_EQ(parentsRan.load(), kPairs);
@@ -379,6 +507,7 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_GraphChainStorm)
     ExpectCensusConserved(d);
     std::printf("[census]   graph: children extracted on workers -> local = %.1f%% of pairs\n",
                 100.0 * d.LocalPushes / kPairs);
+    waits.PrintMargins("graph chain storm");
 }
 
 // ---------------------------------------------------------------------------
@@ -387,8 +516,9 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_GraphChainStorm)
 // ---------------------------------------------------------------------------
 TEST(TopologyBench, BENCHMARK_FeedCensus_JobCounterWaveStorm)
 {
+    TaskCountWaits waits;
     WorkStealingThreadPool pool(std::max(2u, std::thread::hardware_concurrency()));
-    Warmup(pool);
+    ASSERT_TRUE(Warmup(pool, waits));
 
     constexpr uint32_t kWaves = 10000;
     constexpr uint32_t kTasksPerWave = 8;
@@ -409,12 +539,13 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_JobCounterWaveStorm)
 
     EXPECT_EQ(executed.load(), uint64_t{kWaves} * kTasksPerWave);
     // The waiter runs its own jobs, so a Run's queue visit can still be queued
-    // when Wait returns; the census is read once every visit has run.
-    ASSERT_TRUE(WaitUntil([&pool] { return pool.GetPendingTasksApprox() == 0; },
-                          std::chrono::milliseconds(5000)));
+    // when Wait returns. Shutdown runs every queued visit and counts its pop,
+    // so the census is complete when it returns, at any machine load.
+    pool.Shutdown();
     const Census d = Delta(pool.GetStatistics(), before);
     PrintCensus("JobCounter wave storm (10k waves x Run(8)+Wait)", d, wallMs);
     ExpectCensusConserved(d);
+    waits.PrintMargins("JobCounter wave storm");
 }
 
 // ---------------------------------------------------------------------------
@@ -447,13 +578,14 @@ TEST(TopologyBench, BENCHMARK_StealReality_LocalHeavyFanout)
     using JobSystem::MakeUnique;
 
     LogTimerResolution();
+    TaskCountWaits waits;
 
     const uint32_t hwc = std::max(2u, std::thread::hardware_concurrency());
     // Declared before the pool: a wave's gate and children can still use them after an ASSERT returns.
     std::atomic<uint32_t> childrenRan{0};
     std::atomic<bool> release{false};
     WorkStealingThreadPool pool(hwc);
-    Warmup(pool);
+    ASSERT_TRUE(Warmup(pool, waits));
 
     constexpr uint32_t kWaves = 100;
     constexpr uint32_t kParentsPerWave = 8;
@@ -497,9 +629,8 @@ TEST(TopologyBench, BENCHMARK_StealReality_LocalHeavyFanout)
 
         const auto tRelease = SteadyClock::now();
         release.store(true, std::memory_order_release); // the whole wave is parked; open the gate
-        ASSERT_TRUE(WaitUntil(
-            [&] { return childrenRan.load(std::memory_order_relaxed) == kChildrenPerWave; },
-            std::chrono::milliseconds(10000)));
+        ASSERT_TRUE(waits.WaitFor(pool, childrenRan, kChildrenPerWave, std::chrono::milliseconds(10000),
+                                  "the wave's children"));
         drainMs += ElapsedUs(tRelease, SteadyClock::now()) / 1000.0;
     }
     const double wallMs = ElapsedUs(t0, SteadyClock::now()) / 1000.0;
@@ -530,6 +661,26 @@ TEST(TopologyBench, BENCHMARK_StealReality_LocalHeavyFanout)
     std::printf("[steal] local tasks (parents+children): stolen=%.1f%% owner-consumed=%.1f%%\n",
                 100.0 * d.StealPops / (d.LocalPops + d.StealPops),
                 100.0 * d.LocalPops / (d.LocalPops + d.StealPops));
+    waits.PrintMargins("steal reality");
+}
+
+// A failed wait names its count and prints its seconds to the millisecond; the margins line names its load verdict.
+TEST(TopologyBench, WaitTextsNameTheCountTheMillisecondsAndTheLoadVerdict)
+{
+    const std::string skipVerdict = LatencyBudget{LatencyBudgetVerdict::Skip, 2.68}.Describe();
+    EXPECT_EQ(DescribeWaitMargins("steal reality", 64.8940004, skipVerdict, 0.0429996),
+              "[waits] steal reality: longest wait 64.894 s, judged under: " + skipVerdict +
+                  "; longest still 0.043 s of the 10 s stall bound");
+    EXPECT_EQ(DescribeWaitMargins("graph chain storm", 0.408, "", 0.015),
+              "[waits] graph chain storm: longest wait 0.408 s, under its quiet bound, no load verdict read; longest "
+              "still 0.015 s of the 10 s stall bound");
+    EXPECT_EQ(DescribeFailedWait("the cell's drain", 239768, 240000, 10.000021332999999, 10.000000041, 0.0),
+              "the cell's drain: 239768 of 240000 tasks ran in 10.000 s; stuck: the count stayed still for the "
+              "stall bound of 10 s; the count last moved 10.000 s ago");
+    EXPECT_EQ(DescribeFailedWait("the cell's drain", 111619, 240000, 0.0020002919999999999, 1.2499999999999999e-07,
+                                 0.002),
+              "the cell's drain: 111619 of 240000 tasks ran in 0.002 s; over its bound of 0.002 s at this load; the "
+              "count last moved 0.000 s ago");
 }
 
 } // namespace GameEngine::Tests

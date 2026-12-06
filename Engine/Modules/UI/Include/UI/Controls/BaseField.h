@@ -508,4 +508,13 @@ private:
 // Backwards-compatible alias for string-based fields.
 using BaseField = Field<std::string>;
 
+namespace UI::Detail
+{
+// Replaces a text control's value from host code and updates its primary caret and selection.
+// When `value` differs, writes through BaseField, moves `caretIndex` to the end, clears the
+// selection to -1, and returns true; when `value` matches, returns false and changes nothing.
+bool ApplyHostTextWrite(BaseField& field, const std::string& value, bool notify,
+                        int& caretIndex, int& selectionStart, int& selectionEnd);
+} // namespace UI::Detail
+
 } // namespace GameEngine

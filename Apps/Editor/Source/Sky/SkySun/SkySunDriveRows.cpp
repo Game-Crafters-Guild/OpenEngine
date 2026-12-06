@@ -33,14 +33,17 @@ using Components::SkySunIlluminanceSource;
 constexpr const char* kDriveTooltip =
     "Set the linked sun light from the time of day: its direction always (the sun by day, the moon by "
     "night), and the fields below. Turning it off hands every field it set back to the light.";
-constexpr const char* kColourTooltip =
-    "Set the sun light's colour from the sky: the colour of the sun through the air, warm at a low sun, and "
-    "the moon's at night. Turned off, the light keeps the colour you give it. Without a custom illuminance "
-    "curve the sky always sets the colour, because the colour is what carries the dimming and the night.";
+constexpr const char* kColorTooltip =
+    "Set the sun light's color from the sky: the color of the sun through the air, warm at a low sun, and "
+    "the moon's at night. Turned off, the light keeps the color you give it. Without a custom illuminance "
+    "curve the sky always sets the color, because the color is what carries the dimming and the night.";
 constexpr const char* kCustomCurveTooltip =
     "Off: the sun light's own Intensity is the sun's illuminance with the sun overhead, and the sky dims it "
-    "over the day through the light's colour. On: the sky writes the light's Intensity from the curve below, "
-    "in lux over the day, and the colour becomes your choice.";
+    "over the day through the light's color. On: the sky writes the light's Intensity from the curve below, "
+    "in lux over the day, and the color becomes your choice.";
+constexpr const char* kNoLinkTooltip =
+    "No directional light is linked, so there is no light to drive. Set Sun Light to a directional light to use "
+    "this.";
 constexpr const char* kNotDrivingTooltip =
     "Link a directional light with no parent in Sun Light and turn on Sky drives sun light to use this.";
 constexpr const char* kCurveTooltip =
@@ -48,7 +51,7 @@ constexpr const char* kCurveTooltip =
     "light. Below the horizon the moon takes over; set Moonlight for the night.";
 constexpr const char* kReplaceTooltip =
     "Replace this curve with what the physical model delivers for the current sun path and date, for a "
-    "clear sun of 100 000 lx: the grey line behind the curve. Undo restores your curve.";
+    "clear sun of 100 000 lx: the gray line behind the curve. Undo restores your curve.";
 constexpr const char* kMoonlightTooltip =
     "The moon's illuminance on a surface facing it, in lux, with a full moon high in the sky. It sets the "
     "brightness of the sky-driven directional light at night, the moonlit sky and the moon's disk. The "
@@ -113,12 +116,15 @@ void AddSkySunDriveRows(UIElement* parent, const InspectorContext& ctx)
     Editor::EditorChangeNotifications* n = ctx.ChangeNotifications;
     Editor::UndoRedoService* undo = ctx.Undo;
 
-    InspectorDrag::AddToggleRow(parent, "Sky drives sun light", sky->TimeOfDayDrivesSunLight,
-                 [w, e, n, undo, extras](bool v) {
-                     Editor::CommitSkyEnvironmentEdit(w, e, extras, n, undo, "Change Sky Drives Sun Light",
-                                                      [v](Components::SkyEnvironment& u) { u.TimeOfDayDrivesSunLight = v; });
-                 },
-                 kDriveTooltip);
+    Toggle* driveSwitch = InspectorDrag::AddToggleRow(
+        parent, "Sky drives sun light", sky->TimeOfDayDrivesSunLight,
+        [w, e, n, undo, extras](bool v) {
+            Editor::CommitSkyEnvironmentEdit(w, e, extras, n, undo, "Change Sky Drives Sun Light",
+                                             [v](Components::SkyEnvironment& u) { u.TimeOfDayDrivesSunLight = v; });
+        },
+        kDriveTooltip);
+    if (!SunIlluminance::EditableSunLight(*w, *sky).IsValid())
+        InspectorUI::DisableRowOfControl(driveSwitch, kNoLinkTooltip);
 
     const bool customCurve = sky->SunIlluminanceSource == SkySunIlluminanceSource::Curve;
     Toggle* curveSwitch = InspectorDrag::AddToggleRow(
@@ -136,15 +142,15 @@ void AddSkySunDriveRows(UIElement* parent, const InspectorContext& ctx)
 
     // The colour is the author's choice only under the curve: from the light it carries the dimming
     // and the night, so the sky always sets it and the switch is not shown.
-    Toggle* colour = InspectorDrag::AddToggleRow(parent, "Sky sets the light's colour", sky->DriveSunColor,
+    Toggle* color = InspectorDrag::AddToggleRow(parent, "Sky sets the light's color", sky->DriveSunColor,
                                                  [w, e, n, undo, extras](bool v) {
                                                      Editor::CommitSkyEnvironmentEdit(
-                                                         w, e, extras, n, undo, "Change Sky Drives Sun Colour",
+                                                         w, e, extras, n, undo, "Change Sky Drives Sun Color",
                                                          [v](Components::SkyEnvironment& u) { u.DriveSunColor = v; });
                                                  },
-                                                 kColourTooltip);
+                                                 kColorTooltip);
     if (!drivesALight)
-        InspectorUI::DisableRowOfControl(colour, kNotDrivingTooltip);
+        InspectorUI::DisableRowOfControl(color, kNotDrivingTooltip);
 }
 
 void AddSkySunCurveRows(UIElement* parent, const InspectorContext& ctx, std::function<void()> refreshTimeOfDayControls,

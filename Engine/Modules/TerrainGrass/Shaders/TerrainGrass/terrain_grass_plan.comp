@@ -9,10 +9,9 @@
 // walks a CONTIGUOUS CHUNK of cells serially and the workgroup scans one partial sum per lane,
 // rather than running a block scan for every 256 cells.
 //
-// TWO ORDERS, deliberately different. The BUDGET is spent by distance ring, so a view that cannot
-// hold everything loses the farthest grass and never the near field. The LAYOUT is row-major over
-// the world cell lattice, so the pool order is a world-space order: two blades never swap places in
-// the pool as the camera moves.
+// TWO ORDERS. The BUDGET is spent by distance ring, so a full pool loses the farthest grass first.
+// The LAYOUT (cellAtVisit) visits the rows nearest the camera first for grass that writes depth, and
+// the index order for Blend. Both are pure functions of the inputs.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 const uint kPlanWorkgroupSize = 256u;
@@ -137,8 +136,10 @@ layout(std430, set = 0, binding = 3) GE_COHERENT buffer TerrainGrassIndirectArgs
     uint FittedRangeScaleBits;
     uint Capacity;
     uint CellsPlaced;
-    uint _CounterPad1;
-    uint _CounterPad2;
+    // The wind's indirect dispatch command (GrassIndirectBlockGPU::WindGroupCountX).
+    uint WindGroupCountX;
+    uint WindGroupCountY;
+    uint WindGroupCountZ;
 } Args;
 
 layout(std140, set = 0, binding = 6) uniform GrassPlaceParamsBuffer
@@ -155,10 +156,11 @@ layout(std140, set = 0, binding = 6) uniform GrassPlaceParamsBuffer
     // blade; FloorThinning.x = widest blade. The fit below is a BOUND, and these are what make it one.
     // FloorThinning.y = the lowest far-thinning dial, applied to every cell and to the bound.
     vec4 Summary;
-    ivec4 RenderOriginSector; // read only by the emit kernel (terrain_grass_place.comp)
+    ivec4 RenderOriginSector; // the eye, the window and the bounds are relative to it
     vec2 FloorThinning;
     float BladeReach; // read by the classify kernel
     float MaxBladeHeight; // read by the classify kernel
+    uint CellsNearestFirst; // 1 when the view's grass writes depth; 0 for Blend
 } Place;
 
 shared uint sRingCells[kGrassMaxRings];
@@ -257,6 +259,22 @@ uint cellSlots(uint cell, int span, float fittedScale, uint terrainIdx, out floa
     return GrassSlotsToIterate(slotsWanted);
 }
 
+// The window cell the plan visits `visit`-th. Depth-writing grass visits rows across the larger
+// horizontal axis of the view, each axis in the direction the camera looks, so nearer rows come first.
+// Blend visits the cells in index order: it composites in draw order and writes no depth.
+uint cellAtVisit(uint visit, uint span)
+{
+    vec2 forward = vec2(Place.ViewRotCol0.z, Place.ViewRotCol2.z);
+    bool rowsStepAlongX = abs(forward.x) > abs(forward.y);
+    uint row = visit / span;
+    uint column = visit % span;
+    uint ix = rowsStepAlongX ? row : column;
+    uint iz = rowsStepAlongX ? column : row;
+    ix = forward.x < 0.0 ? span - 1u - ix : ix;
+    iz = forward.y < 0.0 ? span - 1u - iz : iz;
+    return Place.CellsNearestFirst != 0u ? iz * span + ix : visit;
+}
+
 void main()
 {
     uint lane = gl_LocalInvocationID.x;
@@ -325,17 +343,18 @@ void main()
 
     // ---- Hand every surviving cell a contiguous slot range ----
     //
-    // Each lane owns a CONTIGUOUS chunk of cells, so the whole window costs one workgroup scan over
-    // 256 partial sums instead of one scan per 256 cells. The chunks are laid out in cell order, so
-    // the pool order is still row-major over the world lattice.
+    // Each lane owns a CONTIGUOUS chunk of the visit order, so the whole window costs one workgroup
+    // scan over 256 partial sums instead of one scan per 256 cells. The chunks follow the visit
+    // order, so the pool order is the visit order.
     uint chunk = (cellCount + kPlanWorkgroupSize - 1u) / kPlanWorkgroupSize;
     uint first = min(lane * chunk, cellCount);
     uint last = min(first + chunk, cellCount);
 
     uvec2 mine = uvec2(0u);
     uint placedCells = 0u;
-    for (uint cell = first; cell < last; ++cell)
+    for (uint visit = first; visit < last; ++visit)
     {
+        uint cell = cellAtVisit(visit, uint(span));
         uint packed = CellPlan.Cells[cell].LodAndTerrain;
         uint terrainIdx = packed & kGrassCellTerrainMask;
         float slotsWanted = 0.0;
@@ -373,8 +392,9 @@ void main()
 
     uint runLod0 = exclusive.x;
     uint runLod1 = exclusive.y;
-    for (uint cell = first; cell < last; ++cell)
+    for (uint visit = first; visit < last; ++visit)
     {
+        uint cell = cellAtVisit(visit, uint(span));
         uint slots = CellPlan.Cells[cell].Slots;
         if (slots == 0u)
         {
@@ -388,7 +408,9 @@ void main()
         }
         else
         {
-            CellPlan.Cells[cell].Base = runLod1;
+            // Place writes LOD 1 ordinals from the top of the pool down and its draw reads upward, so
+            // in the near-first order the first cell visited takes the highest ordinals.
+            CellPlan.Cells[cell].Base = Place.CellsNearestFirst != 0u ? totals.y - runLod1 - slots : runLod1;
             runLod1 += slots;
         }
     }
@@ -404,6 +426,10 @@ void main()
         Args.drawArgs[1].FirstInstance = capacity - totals.y;
 
         Args.CandidatesConsidered = totals.x + totals.y;
+        // The wind runs on the slots of the two ranges only. Elided frames keep this command with the ranges.
+        Args.WindGroupCountX = GrassWindGroupCount(totals.x + totals.y);
+        Args.WindGroupCountY = 1u;
+        Args.WindGroupCountZ = 1u;
         Args.CellsCounted = sCountedCells;
         Args.CellsPlaced = sPlacedCells;
         // Zeroed here rather than by a CPU fill: the emit kernel accumulates into it immediately

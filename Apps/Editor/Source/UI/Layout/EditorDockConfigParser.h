@@ -49,7 +49,8 @@ struct EditorDockConfig
 };
 
 // Parse dock configuration metadata embedded under a DockspaceElement in the loaded UI tree.
-// Returns true on success. On failure, out is left empty and the caller should fall back.
+// A layout tab names an inventory panel or a panel registered in EditorPanelRegistry. Any other id fails the parse.
+// Returns true on success. On failure, out can hold part of the panel list: the caller discards it and falls back.
 bool TryParseEditorDockConfigFromDockspace(UIElement* dockspace, EditorDockConfig& out);
 
 } // namespace EditorUI

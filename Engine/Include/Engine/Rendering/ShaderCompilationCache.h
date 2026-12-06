@@ -110,6 +110,16 @@ struct ShaderCacheKey
     }
 };
 
+// The document a cache-driven compile builds from a material's compile spec: its surface, lighting
+// model, vertex modifier, keywords, the alpha test and the relief march's height binding.
+MaterialDocument CompileSpecDocument(const MaterialCompileSpec& spec);
+
+// The material path a cache-driven compile builds at: the material's own asset path, or for a material
+// with none a stand-in under the build context's cache root named by the key.
+std::filesystem::path CompileBuildMaterialPath(const Rendering::MaterialBuildContext& buildContext,
+                                               const ShaderCacheKey& key,
+                                               const std::filesystem::path& materialAssetPath);
+
 // What one shader-file edit reaches: the source identities that depend on the
 // edited file, and how many compiled entries the sweep dropped.
 //

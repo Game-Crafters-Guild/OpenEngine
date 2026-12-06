@@ -105,38 +105,42 @@ void AddModeRow(UIElement* parent, const InspectorContext& ctx, Components::Terr
 void AddShareRow(UIElement* parent, const InspectorContext& ctx, const Components::Terrain& terrain)
 {
     auto field = std::make_shared<FloatField*>(nullptr);
-    auto [preview, commit] = InspectorDrag::MakeComponentInteractiveHandlers<Components::Terrain, float>(
+    auto handlers = InspectorDrag::MakeComponentInteractiveHandlers<Components::Terrain, float>(
         ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, "Change Atmosphere Height",
         [](Components::Terrain& t, float share) { t.AtmosphereShare = share; }, {});
     const float radius = terrain.PlanetRadius;
     *field = InspectorDrag::AddFloatRowWithDrag(parent, "Height (share of radius)", terrain.AtmosphereShare,
-        [preview, field, radius](float share) { preview(share); ShowMeters(*field, share * radius); },
-        [commit, field, radius](float share) { commit(share); ShowMeters(*field, share * radius); },
+        [preview = std::move(handlers.Preview), field, radius](float share) { preview(share); ShowMeters(*field, share * radius); },
+        [commit = std::move(handlers.Commit), field, radius](float share) { commit(share); ShowMeters(*field, share * radius); },
         Rendering::SkyPlanet::kEarthAtmosphereShare,
         "Height of the atmosphere as a share of the planet's radius. 0.0157 is Earth's (100 km on 6360 km). "
         "The sky looks the same on a planet of any radius. Keep it above the terrain's highest point.",
         kMinShare, 1.0f);
     (*field)->SetSuffixRole(SuffixRole::Caption);
     ShowMeters(*field, terrain.AtmosphereShare * radius);
+    InspectorDrag::SetCancelAfterResync(*field, std::move(handlers.Cancel),
+        [shareField = *field, radius]() { ShowMeters(shareField, shareField->GetValue() * radius); });
 }
 
 // The meters drive: the field is the height in meters and the caption the share it is.
 void AddMetersRow(UIElement* parent, const InspectorContext& ctx, const Components::Terrain& terrain)
 {
     auto field = std::make_shared<FloatField*>(nullptr);
-    auto [preview, commit] = InspectorDrag::MakeComponentInteractiveHandlers<Components::Terrain, float>(
+    auto handlers = InspectorDrag::MakeComponentInteractiveHandlers<Components::Terrain, float>(
         ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, "Change Atmosphere Height",
         [](Components::Terrain& t, float meters) { t.AtmosphereHeight = meters; }, {});
     const float radius = terrain.PlanetRadius;
     *field = InspectorDrag::AddFloatRowWithDrag(parent, "Height (m)", terrain.AtmosphereHeight,
-        [preview, field, radius](float meters) { preview(meters); ShowShare(*field, meters, radius); },
-        [commit, field, radius](float meters) { commit(meters); ShowShare(*field, meters, radius); },
+        [preview = std::move(handlers.Preview), field, radius](float meters) { preview(meters); ShowShare(*field, meters, radius); },
+        [commit = std::move(handlers.Commit), field, radius](float meters) { commit(meters); ShowShare(*field, meters, radius); },
         kNoDefault,
         "Height of the atmosphere's top above the planet's radius, in meters. Keep it above the terrain's "
         "highest point.",
         kMinHeightMeters, std::max(kMinHeightMeters, radius));
     (*field)->SetSuffixRole(SuffixRole::Caption);
     ShowShare(*field, terrain.AtmosphereHeight, radius);
+    InspectorDrag::SetCancelAfterResync(*field, std::move(handlers.Cancel),
+        [metersField = *field, radius]() { ShowShare(metersField, metersField->GetValue(), radius); });
 }
 
 // Auto drives: the height is derived, so the field is read-only.

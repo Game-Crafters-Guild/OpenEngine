@@ -7,12 +7,14 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/ScopedAllocationFault.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <set>
 #include <vector>
 
@@ -97,7 +99,7 @@ void RemoveRow(ArchetypeTable& table, std::vector<EntityLocation>& locations, ui
     const EntityLocation location = locations[index];
     const EntityHandle moved = table.RemoveEntity(location);
     if (moved.IsValid())
-        locations[moved.index] = location;
+        locations[moved.Index] = location;
 }
 
 // 10,000 entities over 8 archetypes, 1250 archetype moves a frame.
@@ -242,6 +244,41 @@ TEST(ChunkReuse, ReservedTableFillsWithoutAllocating)
     EXPECT_EQ(table.GetChunkCount(), 3u);
 }
 
+// A next-row reserve that fails at the version rows leaves its chunk as a spare. A reserve that the spare covers
+// still makes room in the chunk list and the version rows, so the adds after it allocate nothing.
+TEST(ChunkReuse, AReserveThatASpareCoversStillFillsWithoutAllocating)
+{
+    const std::array metas{ComponentMeta{1, 12, 4}, ComponentMeta{2, 16, 16}};
+    ArchetypeTable table(metas);
+    const uint32_t capacity = table.GetLayout().Capacity;
+    std::vector<EntityLocation> locations(2 * capacity + 1);
+    for (uint32_t index = 1; index <= capacity; ++index)
+        AddRow(table, locations, index);
+
+    // The version rows hold one row and no spare room; a second row grows them as this copy grows.
+    std::vector<uint64_t> versions(table.GetColumnCount());
+    versions.resize(2 * table.GetColumnCount());
+    {
+        const Memory::Testing::ScopedAllocationFault fault(versions.capacity() * sizeof(uint64_t), 1u,
+                                                           Memory::Testing::FaultRepeat::Once);
+        EXPECT_THROW(table.ReserveNextRow(), std::bad_alloc);
+        EXPECT_TRUE(fault.Fired());
+    }
+    ASSERT_EQ(table.GetChunkCount(), 1u);
+
+    table.Reserve(2 * capacity);
+    uint64_t allocations = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (uint32_t index = capacity + 1; index <= 2 * capacity; ++index)
+            AddRow(table, locations, index);
+        allocations = scope.Count();
+    }
+
+    EXPECT_EQ(allocations, 0u);
+    EXPECT_EQ(table.GetChunkCount(), 2u);
+}
+
 // Rows of 4 KiB, so that a chunk holds a few rows.
 TEST(ChunkReuse, RemovalMovesTheTableLastRowIntoTheHole)
 {
@@ -286,6 +323,88 @@ TEST(ChunkReuse, WorldFindsTheRowMovedFromTheLastChunk)
     for (std::size_t i = 1; i < handles.size(); ++i)
         EXPECT_EQ(world.GetComponent<ChurnPayload>(handles[i]) ? world.GetComponent<ChurnPayload>(handles[i])->Value : -1,
                   static_cast<int32_t>(i));
+}
+
+// Adds a unit whose payload value is its index in `units`.
+void SpawnUnit(World& world, std::vector<EntityHandle>& units)
+{
+    units.push_back(world.CreateHandle(ChurnPosition{}, ChurnPayload{static_cast<int32_t>(units.size()), 0.0f}));
+}
+
+// A battle ends: most units die, and the game gives back their chunks. A second call finds no spare,
+// so the table holds only the chunks of its rows. The next wave allocates exactly the chunks it needs.
+TEST(ChunkReuse, FreeSpareChunksGivesBackWhatAShrinkLeft)
+{
+    constexpr std::size_t kPeakChunks = 8;
+    World world(nullptr);
+    world.RegisterComponents<ChurnPosition, ChurnPayload>();
+    std::vector<EntityHandle> units;
+    SpawnUnit(world, units);
+    const Archetype* table = world.GetEntityArchetype(units[0]);
+    const std::size_t capacity = table->GetTable().GetLayout().Capacity;
+    while (units.size() < capacity * kPeakChunks)
+        SpawnUnit(world, units);
+    ASSERT_EQ(table->GetChunkCount(), kPeakChunks);
+
+    const std::size_t survivors = capacity + capacity / 2;
+    for (std::size_t i = survivors; i < units.size(); ++i)
+        world.DestroyEntityImmediate(units[i]);
+    units.resize(survivors);
+    ASSERT_EQ(table->GetChunkCount(), 2u);
+
+    EXPECT_EQ(world.FreeSpareChunks(), kPeakChunks - 2);
+    EXPECT_EQ(world.FreeSpareChunks(), 0u);
+
+    uint64_t allocations = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::Process);
+        while (units.size() < capacity * kPeakChunks)
+            SpawnUnit(world, units);
+        allocations = scope.Count();
+    }
+    EXPECT_EQ(allocations, kPeakChunks - 2);
+    EXPECT_EQ(table->GetChunkCount(), kPeakChunks);
+    for (std::size_t i = 0; i < units.size(); ++i)
+        EXPECT_EQ(world.GetComponent<ChurnPayload>(units[i])->Value, static_cast<int32_t>(i));
+}
+
+// A wave of units spawns in one frame and dies in the next, and each frame ends with the command
+// drain of a game frame. The drain keeps the chunks that a wave emptied, so a steady frame allocates nothing.
+// The units die at once: after a deferred command, each drain allocates its list of command buffers.
+TEST(ChunkReuse, FrameEndKeepsTheSpareChunksOfAWave)
+{
+    constexpr std::size_t kWave = 2000;
+    constexpr int kWarmUpFrames = 4;
+    constexpr int kFrames = 40;
+    World world(nullptr);
+    world.RegisterComponents<ChurnPosition, ChurnVelocity, ChurnDamage>();
+    for (std::size_t i = 0; i < kWave; ++i)
+        world.CreateHandle(ChurnPosition{}, ChurnVelocity{});
+    std::vector<EntityHandle> wave;
+    wave.reserve(kWave);
+
+    uint64_t steadyAllocations = 0;
+    for (int frame = 0; frame < kFrames; ++frame)
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::Process);
+        if (frame % 2 == 0)
+        {
+            for (std::size_t k = 0; k < kWave; ++k)
+                wave.push_back(world.CreateHandle(ChurnPosition{}, ChurnVelocity{}, ChurnDamage{}));
+        }
+        else
+        {
+            for (const EntityHandle unit : wave)
+                world.DestroyEntityImmediate(unit);
+            wave.clear();
+        }
+        world.ProcessCommands();
+        if (frame >= kWarmUpFrames)
+            steadyAllocations += scope.Count();
+    }
+
+    EXPECT_EQ(steadyAllocations, 0u);
+    EXPECT_EQ(world.GetEntityCount(), kWave);
 }
 
 } // namespace

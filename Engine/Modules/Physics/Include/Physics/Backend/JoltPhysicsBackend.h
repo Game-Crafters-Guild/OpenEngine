@@ -11,7 +11,7 @@ public:
     JoltPhysicsBackend();
     ~JoltPhysicsBackend() override;
 
-    bool Initialize(const PhysicsWorldSettings& settings) override;
+    bool Initialize(const PhysicsWorldSettings& settings, JobSystem::WorkStealingThreadPool* pool) override;
     void Shutdown() override;
 
     void Step(float32 deltaTime, int32 collisionSteps) override;
@@ -26,8 +26,8 @@ public:
                                  const float32* allSamples, uint32 gridN,
                                  uint32 x, uint32 z,
                                  uint32 sizeX, uint32 sizeZ) override;
-    void ActivateBodiesInAABB(const AABB& worldBox) override;
-    void GetDynamicBodiesInAABB(const AABB& worldBox, std::vector<BodyBounds>& outBodies) const override;
+    void ActivateBodiesInAABB(const WorldBox& worldBox) override;
+    void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const override;
     float32 GetContactDistance() const override;
 
     BodyHandle CreateBody(const BodySettings& settings) override;
@@ -40,6 +40,7 @@ public:
 
     Vector3 GetLinearVelocity(BodyHandle body) const override;
     void SetLinearVelocity(BodyHandle body, const Vector3& velocity) override;
+    void GetLinearVelocities(std::span<const BodyHandle> bodies, std::span<Vector3> outVelocities) const override;
 
     Vector3 GetAngularVelocity(BodyHandle body) const override;
     void SetAngularVelocity(BodyHandle body, const Vector3& velocity) override;

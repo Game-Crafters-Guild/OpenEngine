@@ -241,55 +241,84 @@ HumanBone FindCanonicalChild(HumanBone bone)
     return HumanBone::None;
 }
 
-// Phase 25.1 — Per-bone retarget-pose Q derivation (chain-aware).
-//
-// For each canonical bone in the rig, compute Q (a bone-local pre-rotation)
-// such that, when applied as `R_c_local = Q * R_a_local`, every bone in the
-// canonical chain has its effective world rotation aligned to the canonical
-// T-pose direction defined by SkeletonProfile.LocalForward. Combined with
-// the world-space transport in RetargetNode, this brings every rig —
-// regardless of authored bind orientation — into a shared canonical T-pose at
-// retarget bind. The clip's per-frame motion is then transported in canonical
-// frame, where source's and target's bind world rotations agree by
-// construction.
-//
-// Why "chain-aware" and what changed from the earlier per-bone formulation:
-//   The naive bake `Q_local = inv(parent_authored) * qWorld * parent_authored`
-//   is a similarity transform that preserves qWorld's effect *in the
-//   authored parent frame*. But when we compose canonical locals along the
-//   chain, each child sees its parent's CANONICAL world (which differs from
-//   the authored world by the parent's own qWorld). The similarity-transform
-//   Q computed in the authored frame stops aligning correctly two bones into
-//   the chain, because the parent's frame has been rotated.
-//
-//   The correct construction picks Q so that
-//       parent_canonical * Q * R_a_local = qWorld * authored_world[bone]
-//   which gives
-//       Q = inv(parent_canonical) * qWorld * parent_authored
-//   Note this is NOT a similarity transform — the LHS uses canonical, the
-//   RHS uses authored. Walking bones in topological order lets us fill
-//   parent_canonical for each child from its parent's already-computed Q.
-//
-// Method:
-//   1. Walk all bones in topological (parent-before-child) order.
-//   2. For every bone, maintain authored_world[b] = parent_authored * R_a_local[b]
-//      and canonical_world[b]:
-//        - canonical_world[b] = parent_canonical * Q * R_a_local[b] for mapped
-//          bones (where Q comes from step 3),
-//        - canonical_world[b] = parent_canonical * R_a_local[b] for unmapped
-//          bones (Q = identity).
-//   3. For each canonical-mapped bone with a canonical child:
-//        a. authoredDirection = (child_world_pos - own_world_pos), normalized.
-//        b. canonicalDirection = profile.LocalForward (profile rest is identity,
-//           so bone-local axes coincide with world axes at canonical T-pose).
-//        c. qWorld = QuatFromTo(authoredDirection, canonicalDirection).
-//        d. Q_local = inv(canonical_world[parent]) * qWorld * authored_world[parent].
-//
-// Bones with no canonical child (Hand, Foot, Toes, Head, Eyes, Jaw, terminal
-// fingers) get Q = identity — they have no skeleton-derived direction to
-// align. Hips also gets Q = identity: it has multiple children with no single
-// segment direction, and downstream world-space transport handles the body
-// root via the canonical T-pose match anyway.
+namespace
+{
+
+// Shortest rest offset that still gives a direction, in skeleton units.
+constexpr float kMinRestOffset = 1e-4f;
+
+// Finger bases that give a hand its direction, in order of preference. Each
+// side's row is read: the skeleton decides which hand a digit hangs under.
+constexpr HumanBone kHandFingerBases[] = {
+    HumanBone::LeftMiddleProximal, HumanBone::RightMiddleProximal,
+    HumanBone::LeftIndexProximal, HumanBone::RightIndexProximal,
+    HumanBone::LeftRingProximal, HumanBone::RightRingProximal,
+    HumanBone::LeftLittleProximal, HumanBone::RightLittleProximal,
+};
+constexpr HumanBone kHandThumbBases[] = {HumanBone::LeftThumbProximal, HumanBone::RightThumbProximal};
+
+// First mapped bone of `digits` below `handBone` in the skeleton, or ~0u.
+template <size_t N>
+uint32 FindDigitBelow(const SkeletonData& skel, const HumanBone (&digits)[N],
+                      const std::vector<uint32>& canonicalToBone, uint32 handBone)
+{
+    for (HumanBone digit : digits)
+    {
+        const uint32 digitBone = canonicalToBone[static_cast<size_t>(digit)];
+        for (int32 p = digitBone < skel.Parent.size() ? skel.Parent[digitBone] : -1; p >= 0; p = skel.Parent[static_cast<size_t>(p)])
+            if (static_cast<uint32>(p) == handBone) return digitBone;
+    }
+    return ~0u;
+}
+
+// The first mapped finger base below the hand at `handBone` that gives the hand
+// a direction, or ~0u. `canonicalToBone` holds a bone index per HumanBone (~0u when unmapped).
+uint32 FindHandFingerBase(const SkeletonData& skel, const std::vector<uint32>& canonicalToBone, uint32 handBone)
+{
+    const uint32 fingerBone = FindDigitBelow(skel, kHandFingerBases, canonicalToBone, handBone);
+    if (fingerBone == ~0u) return ~0u;
+    const glm::vec4 offset = ComputeWorldRestPosition(skel, fingerBone) - ComputeWorldRestPosition(skel, handBone);
+    return glm::length(glm::vec3(offset)) < kMinRestOffset ? ~0u : fingerBone;
+}
+
+// A thumb base nearer the finger axis than this share of its offset, or than
+// kMinRestOffset, gives no roll.
+constexpr float kMinThumbAcrossShare = 1e-2f;
+
+// World turn of a hand to the canonical T-pose, palms down. `outDirection` puts
+// the finger base onto the hand's forward. `outRoll` then turns the thumb base
+// about that axis onto the body's forward (the Hips' forward), else it is identity.
+HandTurn HandRestTurn(const SkeletonData& skel, const SkeletonProfile& profile, const glm::vec3& forward,
+                      const std::vector<uint32>& canonicalToBone, uint32 handBone, glm::quat& outDirection, glm::quat& outRoll)
+{
+    outRoll = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    const uint32 fingerBone = FindHandFingerBase(skel, canonicalToBone, handBone);
+    if (fingerBone == ~0u) return HandTurn::Forearm;
+    const glm::vec3 handPos = glm::vec3(ComputeWorldRestPosition(skel, handBone));
+    const glm::vec3 toFinger = glm::vec3(ComputeWorldRestPosition(skel, fingerBone)) - handPos;
+    outDirection = QuatFromTo(glm::normalize(toFinger), forward);
+
+    const uint32 thumbBone = FindDigitBelow(skel, kHandThumbBases, canonicalToBone, handBone);
+    const ProfileBone* hips = profile.FindBone(HumanBone::Hips);
+    if (thumbBone == ~0u || !hips) return HandTurn::Fingers;
+    const glm::vec3 toThumb = outDirection * (glm::vec3(ComputeWorldRestPosition(skel, thumbBone)) - handPos);
+    const glm::vec3 bodyForward(hips->LocalForward.x, hips->LocalForward.y, hips->LocalForward.z);
+    const glm::vec3 thumbAcross = toThumb - glm::dot(toThumb, forward) * forward;
+    const glm::vec3 targetAcross = bodyForward - glm::dot(bodyForward, forward) * forward;
+    const float minThumbAcross = std::max(kMinRestOffset, kMinThumbAcrossShare * glm::length(toThumb));
+    if (glm::length(thumbAcross) < minThumbAcross || glm::length(targetAcross) < kMinRestOffset)
+        return HandTurn::Fingers;
+    const float roll = std::atan2(glm::dot(glm::cross(thumbAcross, targetAcross), forward),
+                                  glm::dot(thumbAcross, targetAcross));
+    outRoll = glm::angleAxis(roll, forward);
+    return HandTurn::FingersAndThumb;
+}
+
+} // namespace
+
+// Q = inv(parent_canonical) * qWorld * parent_authored, qWorld the turn of the bone's rest
+// segment onto profile.LocalForward; bones go parent before child. A hand turns by HandRestTurn
+// and records how in HandTurnSource; other bones without a canonical child keep identity.
 void BakeRetargetPoseFromAPose(const SkeletonData& skel,
                                const SkeletonProfile& profile,
                                HumanoidRig& outRig)
@@ -304,11 +333,15 @@ void BakeRetargetPoseFromAPose(const SkeletonData& skel,
     std::vector<uint32> canonicalToBone(static_cast<size_t>(HumanBone::Count), ~0u);
     for (auto& m : boneMap)
     {
+        m.HandTurnSource = HandTurn::AsWritten;
+        m.HandThumbRoll = Mathematics::Quaternion::Identity();
         if (m.Canonical == HumanBone::None) continue;
         const uint32 idx = m.CachedSourceIndex;
         if (idx == ~0u || idx >= skel.BoneCount) continue;
         boneToMapping[idx] = &m;
         canonicalToBone[static_cast<size_t>(m.Canonical)] = idx;
+        if (m.Canonical == HumanBone::LeftHand || m.Canonical == HumanBone::RightHand)
+            m.HandTurnSource = HandTurn::Forearm;
         // Default Q to identity; canonical bones with a derivable direction
         // overwrite below.
         m.RetargetPoseRotation = Mathematics::Quaternion::Identity();
@@ -355,24 +388,11 @@ void BakeRetargetPoseFromAPose(const SkeletonData& skel,
             ? canonicalToBone[static_cast<size_t>(childCanonical)]
             : ~0u;
 
-        if (!profileBone || childIdx == ~0u)
-        {
-            // Terminal mapped bone, or profile lookup missing. Identity Q.
-            canonicalWorld[b] = glm::normalize(parentCanonical * localBind);
-            continue;
-        }
-
-        // Authored segment direction in world.
-        const glm::vec4 ownPos   = ComputeWorldRestPosition(skel, b);
-        const glm::vec4 childPos = ComputeWorldRestPosition(skel, childIdx);
-        const glm::vec3 dir      = glm::vec3(childPos - ownPos);
-        const float dirLen       = glm::length(dir);
-        if (dirLen < 1e-4f)
+        if (!profileBone)
         {
             canonicalWorld[b] = glm::normalize(parentCanonical * localBind);
             continue;
         }
-        const glm::vec3 authoredDirection = dir / dirLen;
 
         // Canonical direction in world (profile rest is identity).
         const glm::vec3 canonicalDirection(
@@ -380,7 +400,32 @@ void BakeRetargetPoseFromAPose(const SkeletonData& skel,
             profileBone->LocalForward.y,
             profileBone->LocalForward.z);
 
-        const glm::quat qWorld = QuatFromTo(authoredDirection, canonicalDirection);
+        glm::quat qWorld(1.0f, 0.0f, 0.0f, 0.0f);
+        glm::quat handRoll(1.0f, 0.0f, 0.0f, 0.0f);
+        const bool isHand = mapping->Canonical == HumanBone::LeftHand || mapping->Canonical == HumanBone::RightHand;
+        if (childIdx != ~0u)
+        {
+            const glm::vec3 dir = glm::vec3(ComputeWorldRestPosition(skel, childIdx) - ComputeWorldRestPosition(skel, b));
+            const float dirLen = glm::length(dir);
+            if (dirLen < kMinRestOffset)
+            {
+                canonicalWorld[b] = glm::normalize(parentCanonical * localBind);
+                continue;
+            }
+            qWorld = QuatFromTo(dir / dirLen, canonicalDirection);
+        }
+        else
+        {
+            if (isHand)
+                mapping->HandTurnSource = HandRestTurn(skel, profile, canonicalDirection, canonicalToBone, b, qWorld, handRoll);
+            if (mapping->HandTurnSource != HandTurn::Fingers && mapping->HandTurnSource != HandTurn::FingersAndThumb)
+            {
+                // Terminal mapped bone with no rest data for its own turn. Identity Q.
+                canonicalWorld[b] = glm::normalize(parentCanonical * localBind);
+                continue;
+            }
+            qWorld = handRoll * qWorld;
+        }
 
         // Chain-aware Q: parent CANONICAL on the left, parent AUTHORED on the
         // right. This is NOT a similarity transform — the asymmetry is what
@@ -389,6 +434,8 @@ void BakeRetargetPoseFromAPose(const SkeletonData& skel,
         const glm::quat qLocalNorm = glm::normalize(qLocal);
 
         mapping->RetargetPoseRotation = Mathematics::Quaternion(qLocalNorm);
+        // Q = rollLocal * (the turn by the finger base alone), with rollLocal the world roll seen from the parent's canonical frame.
+        mapping->HandThumbRoll = Mathematics::Quaternion(glm::normalize(glm::inverse(parentCanonical) * handRoll * parentCanonical));
 
         // Canonical world for downstream children: canonical_local = Q * bind.
         canonicalWorld[b] = glm::normalize(parentCanonical * qLocalNorm * localBind);
@@ -400,7 +447,7 @@ bool AutoImportHumanoidRig(const SkeletonData& skel,
                            HumanoidRig& outRig)
 {
     HumanoidNameMatcher matcher;
-    const auto matchResult = matcher.MatchSkeleton(skel.BoneNames);
+    const auto matchResult = matcher.MatchSkeleton(skel.BoneNames, skel.Parent, profile);
 
     if (matchResult.Coverage < kAutoImportCoverageThreshold)
     {
@@ -427,6 +474,7 @@ bool AutoImportHumanoidRig(const SkeletonData& skel,
         out.Canonical = m.Canonical;
         out.SourceBoneName = m.SourceBoneName;
         out.CachedSourceIndex = m.CachedSourceIndex;
+        out.SourceBoneOccurrence = m.SourceBoneOccurrence;
         out.RetargetPoseRotation = Mathematics::Quaternion::Identity();
         boneMap.push_back(out);
     }
@@ -538,9 +586,6 @@ void AutoCreateRetargetMap(const HumanoidRig& src,
                            const HumanoidRig& tgt,
                            RetargetMap& outMap)
 {
-    outMap.SetSourceRigRef(src.GetGUID());
-    outMap.SetTargetRigRef(tgt.GetGUID());
-
     auto& chainMap = outMap.ChainMapMutable();
     chainMap.clear();
 

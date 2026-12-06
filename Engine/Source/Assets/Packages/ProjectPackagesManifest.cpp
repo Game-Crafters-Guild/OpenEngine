@@ -1,6 +1,6 @@
 #include "Assets/Packages/ProjectPackagesManifest.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "Assets/Packages/PackageManifest.h"
 

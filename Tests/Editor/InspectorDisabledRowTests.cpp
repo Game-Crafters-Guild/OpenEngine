@@ -11,6 +11,7 @@
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/EnumField.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/TextField.h"
 #include "UI/UIElement.h"
 
 #include <memory>
@@ -58,6 +59,62 @@ TEST(InspectorDisabledRow, AnEnumRowDisabledThroughItsControlDrawsTheDisabledDro
     fixture.Ui->Update(1.0f / 60.0f, true);
     EXPECT_TRUE(dropdown->IsEnabled());
     EXPECT_NE(chevron->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+}
+
+// A disabled row's dropdown shows its value in the color of the disabled text field beside it, so
+// two read-only rows of one section read as one state.
+TEST(InspectorDisabledRow, ADisabledRowsDropdownValueTakesTheDisabledTextFieldsColor)
+{
+    auto root = std::make_unique<UIElement>();
+    GameEngine::Dropdown* dropdown =
+        GameEngine::InspectorUI::AddDropdownRow(root.get(), "Status", {{"0", "Requested"}, {"1", "Complete"}}, 0);
+    GameEngine::TextField* field = GameEngine::InspectorUI::AddTextRow(root.get(), "Tags", "forest, river");
+    ASSERT_NE(dropdown, nullptr);
+    ASSERT_NE(field, nullptr);
+    GameEngine::InspectorUI::DisableRowOfControl(dropdown);
+    GameEngine::InspectorUI::DisableRowOfControl(field);
+
+    InspectorLayoutFixture fixture;
+    fixture.ExtraSheets = {GE_UI_MODULE_SOURCE_DIR "/Assets/UI/controls/Dropdown.css"};
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    UIElement* value = FindByClass(dropdown, "dropdown-header-label");
+    GameEngine::TextInput* text = nullptr;
+    for (const auto& child : field->GetChildren())
+        text = text ? text : dynamic_cast<GameEngine::TextInput*>(child.get());
+    ASSERT_NE(value, nullptr);
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(value->GetResolvedStyle().Visual.Color, text->GetResolvedStyle().Visual.Color)
+        << "a disabled row's dropdown value and text field value differ (Dropdown.css, inspector.css)";
+}
+
+// Only a disabled row hands its dropdown the disabled text color: a dropdown disabled alone in an
+// enabled row keeps the control's own dim color.
+TEST(InspectorDisabledRow, ADropdownDisabledInAnEnabledRowKeepsItsOwnDimColor)
+{
+    auto root = std::make_unique<UIElement>();
+    GameEngine::Dropdown* dropdown =
+        GameEngine::InspectorUI::AddDropdownRow(root.get(), "Status", {{"0", "Requested"}, {"1", "Complete"}}, 0);
+    GameEngine::TextField* field = GameEngine::InspectorUI::AddTextRow(root.get(), "Tags", "forest, river");
+    ASSERT_NE(dropdown, nullptr);
+    ASSERT_NE(field, nullptr);
+    dropdown->SetEnabled(false);
+    GameEngine::InspectorUI::DisableRowOfControl(field);
+
+    InspectorLayoutFixture fixture;
+    fixture.ExtraSheets = {GE_UI_MODULE_SOURCE_DIR "/Assets/UI/controls/Dropdown.css"};
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    UIElement* value = FindByClass(dropdown, "dropdown-header-label");
+    GameEngine::TextInput* text = nullptr;
+    for (const auto& child : field->GetChildren())
+        text = text ? text : dynamic_cast<GameEngine::TextInput*>(child.get());
+    ASSERT_NE(value, nullptr);
+    ASSERT_NE(text, nullptr);
+    EXPECT_NE(value->GetResolvedStyle().Visual.Color, text->GetResolvedStyle().Visual.Color)
+        << "a dropdown in an enabled row takes the disabled row's color (inspector.css)";
 }
 
 // An asset field in a disabled row draws as the disabled dropdown does: dim text and no picker

@@ -117,6 +117,11 @@ std::vector<uint8_t> LoadComputeStageBytes(const char* pkgPath,
                                            std::vector<uint8_t> (*loader)(const char* name),
                                            std::string* outError = nullptr);
 
+// True when the installed shader path resolver finds `pkgPath`. With no resolver, or with a resolver that
+// finds nothing, it returns false and logs no line of its own; the installed resolver can log its miss.
+// A request of a pipeline before its first use asks this first, so that the first use reports the miss.
+bool ShaderPackageResolves(const char* pkgPath);
+
 // Write a .shaderpkg to disk (atomically when possible).
 bool SaveShaderPkg(const std::filesystem::path& outPath,
                    const ShaderMeta& meta,

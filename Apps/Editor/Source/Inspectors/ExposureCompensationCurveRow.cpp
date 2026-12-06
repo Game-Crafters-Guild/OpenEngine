@@ -1,6 +1,7 @@
 #include "Inspectors/ExposureCompensationCurveRow.h"
 
 #include "Components/Rendering/Camera.h"
+#include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/World.h"
 #include "EditorContextMenu/UIContextMenu.h"
@@ -11,6 +12,8 @@
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Mathematics/Curve.h"
+#include "Mathematics/WorldPosition.h"
+#include "Types/FormatNumber.h"
 #include "UI/Controls/CurveField.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
@@ -18,7 +21,6 @@
 #include "UI/StyleProperties.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -66,16 +68,13 @@ EvAxis AxisFor(const Components::Camera& camera)
 
 std::string FormatStops(float stops)
 {
-    char text[16];
-    std::snprintf(text, sizeof(text), stops > 0.0f ? "%+.0f" : "%.0f", stops);
-    return text;
+    const std::string whole = FormatFixed(stops, 0);
+    return stops > 0.0f ? "+" + whole : whole;
 }
 
 std::string FormatEv(float ev)
 {
-    char text[16];
-    std::snprintf(text, sizeof(text), "%.0f", ev);
-    return text;
+    return FormatFixed(ev, 0);
 }
 
 Keys CurveKeys(const Math::Curve& curve)
@@ -119,15 +118,18 @@ std::unique_ptr<CurveField> MakeCompensationGraph(const Components::Camera& came
     return graph;
 }
 
-// The light on the camera's world now, as the Lights meter reads it; empty without a renderer or
-// before the environment's first reading.
-std::optional<float> WorldLightsReadingEv(ECS::World& world)
+// The light on the ground under the camera `entity` now, as the Lights meter reads it; empty without a
+// renderer or before the environment's first reading.
+std::optional<float> CameraLightsReadingEv(ECS::World& world, ECS::EntityHandle entity)
 {
     auto* services = EngineCore::GetInstance().GetRenderServices();
     if (!services)
         return std::nullopt;
+    const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
+    const Mathematics::WorldPosition position = transform ? transform->GetPosition() : Mathematics::WorldPosition{};
     const std::optional<Engine::Renderer::IncidentLight> light = Engine::Renderer::MeasureIncidentLight(
-        services->GetWorldLights(world.GetWorldId()), Engine::Renderer::ReadIncidentEnvironment(*services));
+        services->GetWorldLights(world.GetWorldId()), Engine::Renderer::ReadIncidentEnvironment(*services),
+        Engine::Renderer::ReadIncidentGround(*services, position));
     if (!light)
         return std::nullopt;
     return Engine::Renderer::IncidentLightEv100(*light);
@@ -139,7 +141,7 @@ void UpdateReadingMarker(CurveField& graph, ECS::World& world, ECS::EntityHandle
 {
     const auto* camera = world.GetComponent<Components::Camera>(entity);
     const std::optional<float> ev = camera && camera->AutoExposureMeter == Components::ExposureMeter::Lights
-                                        ? WorldLightsReadingEv(world)
+                                        ? CameraLightsReadingEv(world, entity)
                                         : std::nullopt;
     if (!ev)
     {
@@ -210,11 +212,11 @@ CurveField* AddExposureCompensationCurveRow(const InspectorContext& ctx)
         ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, "Edit Compensation Curve",
         [](Components::Camera& c, Keys keys) { StoreCurveKeys(c, keys); },
         InspectorDrag::GetAdditionalEntities(ctx));
-    const std::function<void(Keys)> preview = std::move(handlers.first);
-    const std::function<void(Keys)> commit = std::move(handlers.second);
+    const std::function<void(Keys)> preview = std::move(handlers.Preview);
+    const std::function<void(Keys)> commit = std::move(handlers.Commit);
 
     FloatField* evField = InspectorDrag::AddFloatRowWithDrag(
-        field, "Key EV", 0.0f,
+        field, "In (EV100)", 0.0f,
         [graph, preview](float ev)
         {
             if (graph->SetSelectedKeyTime(ev) >= 0)
@@ -225,9 +227,9 @@ CurveField* AddExposureCompensationCurveRow(const InspectorContext& ctx)
             if (graph->SetSelectedKeyTime(ev) >= 0)
                 commit(graph->GetKeys());
         },
-        std::numeric_limits<float>::quiet_NaN(), "The selected key's metered scene EV.", axis.Min, axis.Max);
+        std::numeric_limits<float>::quiet_NaN(), "The selected key's input: the metered scene brightness in EV100.", axis.Min, axis.Max);
     FloatField* stopsField = InspectorDrag::AddFloatRowWithDrag(
-        field, "Key Stops", 0.0f,
+        field, "Out (EV)", 0.0f,
         [graph, preview](float stops)
         {
             if (graph->SetSelectedKeyValue(stops) >= 0)
@@ -238,7 +240,7 @@ CurveField* AddExposureCompensationCurveRow(const InspectorContext& ctx)
             if (graph->SetSelectedKeyValue(stops) >= 0)
                 commit(graph->GetKeys());
         },
-        std::numeric_limits<float>::quiet_NaN(), "The selected key's compensation in stops (+ brightens).",
+        std::numeric_limits<float>::quiet_NaN(), "The selected key's output: the compensation in EV (+ brightens).",
         kMinStops, kMaxStops);
 
     graph->SetOnChanging([graph, preview, evField, stopsField](const Keys& keys)

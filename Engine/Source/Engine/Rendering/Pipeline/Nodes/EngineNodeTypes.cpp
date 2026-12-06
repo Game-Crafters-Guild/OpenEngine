@@ -45,7 +45,9 @@ RenderPipelineNodeResourceFields FullscreenShaderResourceFields()
     return {.RefKeys = {"output"},
             .RefMapKeys = {"inputs", "buffers"},
             .InputKey = "passthroughInput",
-            .PublishKeys = {{"output", Names::View::Resolve}}};
+            .PublishKeys = {{"output", Names::View::Resolve}},
+            .WriteAccessKeys = {{.RefMapKey = "inputs", .AccessMapKeys = {"inputUsages"}},
+                                {.RefMapKey = "buffers", .AccessMapKeys = {"bufferUsages"}}}};
 }
 
 // An empty "buffer" ref still publishes ShadowData at runtime, so the default
@@ -58,12 +60,18 @@ RenderPipelineNodeResourceFields ShadowMapResourceFields()
 
 void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
 {
+    // The world pass draws into the reflection G-buffer slices and publishes the DDGI resolves,
+    // declared by the graph or not.
     (void)registry.Register(
         "WorldRender",
         []() -> std::unique_ptr<IRenderPipelineNode>
         { return std::make_unique<WorldRenderNode>(); },
         /*perView*/ true,
-        RenderPipelineNodeResourceFields{.StaticPublishNames = {Names::View::EffectiveColor}});
+        RenderPipelineNodeResourceFields{
+            .StaticPublishNames = {Names::View::EffectiveColor, Names::View::NormalRoughness,
+                                   Names::View::SSRSpecularWeight, Names::View::SSRSpecularRadiance,
+                                   Names::View::DDGIResolveRough, Names::View::DDGIResolveGlossy,
+                                   Names::View::DDGIResolveIrradiance}});
 
     (void)registry.Register(
         "TransmissiveRender",
@@ -84,7 +92,9 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
         []() -> std::unique_ptr<IRenderPipelineNode>
         { return std::make_unique<DepthResolveNode>(); },
         /*perView*/ true,
-        RenderPipelineNodeResourceFields{.RefKeys = {"output"}, .PublishKeys = {{"output", Names::View::DepthResolved}}});
+        RenderPipelineNodeResourceFields{.RefKeys = {"output"},
+                                         .PublishKeys = {{"output", Names::View::DepthResolved}},
+                                         .StaticPublishNames = {Names::View::OccluderDepthResolved}});
 
     (void)registry.Register(
         "AmbientOcclusion",
@@ -107,7 +117,9 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
         "FidelityFXDepthOfField",
         []() -> std::unique_ptr<IRenderPipelineNode>
         { return std::make_unique<FidelityFXDofNode>(); },
-        /*perView*/ true);
+        /*perView*/ true,
+        RenderPipelineNodeResourceFields{.RefKeys = {"input", "depth", "output", "exposureBuffer"},
+                                         .PublishKeys = {{"output", ""}}});
 
     (void)registry.Register(
         "AutoExposure",
@@ -210,7 +222,10 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
         /*perView*/ true,
         RenderPipelineNodeResourceFields{.RefKeys = {"targetTexture", "targetBuffer"},
          .RefMapKeys = {"inputs", "buffers"},
-         .PublishKeys = {{"targetTexture", ""}, {"targetBuffer", ""}}});
+         .PublishKeys = {{"targetTexture", ""}, {"targetBuffer", ""}},
+         .WriteAccessKeys = {{.RefMapKey = "buffers", .AccessMapKeys = {"bufferUsages"}, .ReadWriteWrites = true},
+                             {.RefMapKey = "buffers", .AccessMapKeys = {"uniformWrites"}},
+                             {.RefMapKey = "inputs", .AccessMapKeys = {"inputUsages", "textureUsages"}}}});
 
     (void)registry.Register(
         "SkyRender",
@@ -219,8 +234,7 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
         /*perView*/ true,
         RenderPipelineNodeResourceFields{.RefKeys = {"output"},
                                          .PublishKeys = {{"output", Names::View::Color}},
-                                         .StaticPublishNames = {Names::Res::SkyBackdrop,
-                                                                Names::Res::SkyStarLight}});
+                                         .StaticPublishNames = {Names::Res::SkyBackdrop}});
 
     (void)registry.Register(
         "ShadowMap",

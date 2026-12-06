@@ -1,6 +1,9 @@
 #include "Terrain/Heightfield.h"
 
+#include "Terrain/TerrainNoiseFrame.h"
 #include "Terrain/TerrainNoiseStack.h"
+
+#include "Noise/Gradient/GradientNoise2D.h"
 
 #include "Image/Decode.h"
 #include "Image/ImageHeader.h"
@@ -45,26 +48,32 @@ float32 HeightfieldData::SampleBilinear(float32 u, float32 v) const
 
     const int32 x0 = static_cast<int32>(std::floor(fx));
     const int32 z0 = static_cast<int32>(std::floor(fz));
-    const int32 x1 = std::min(x0 + 1, static_cast<int32>(m_Width - 1));
-    const int32 z1 = std::min(z0 + 1, static_cast<int32>(m_Height - 1));
+    return SampleBilinearTexel(x0, fx - static_cast<float32>(x0), z0, fz - static_cast<float32>(z0));
+}
 
-    const float32 fracX = fx - static_cast<float32>(x0);
-    const float32 fracZ = fz - static_cast<float32>(z0);
+float32 HeightfieldData::SampleBilinearTexel(int32 texelX, float32 fractionX, int32 texelZ, float32 fractionZ) const
+{
+    if (m_Samples.empty())
+        return 0.0f;
 
-    const uint32 ux0 = static_cast<uint32>(std::max(x0, 0));
-    const uint32 uz0 = static_cast<uint32>(std::max(z0, 0));
-    const uint32 ux1 = static_cast<uint32>(x1);
-    const uint32 uz1 = static_cast<uint32>(z1);
+    // Each tap clamps to [0, last]. The far tap clamps its texel to [-1, last - 1] before it adds 1, so no
+    // texel overflows.
+    const int32 lastX = static_cast<int32>(m_Width - 1);
+    const int32 lastZ = static_cast<int32>(m_Height - 1);
+    const uint32 ux0 = static_cast<uint32>(std::clamp(texelX, 0, lastX));
+    const uint32 uz0 = static_cast<uint32>(std::clamp(texelZ, 0, lastZ));
+    const uint32 ux1 = static_cast<uint32>(std::clamp(texelX, -1, lastX - 1) + 1);
+    const uint32 uz1 = static_cast<uint32>(std::clamp(texelZ, -1, lastZ - 1) + 1);
 
     const float32 h00 = GetSample(ux0, uz0);
     const float32 h10 = GetSample(ux1, uz0);
     const float32 h01 = GetSample(ux0, uz1);
     const float32 h11 = GetSample(ux1, uz1);
 
-    const float32 h0 = h00 + fracX * (h10 - h00);
-    const float32 h1 = h01 + fracX * (h11 - h01);
+    const float32 h0 = h00 + fractionX * (h10 - h00);
+    const float32 h1 = h01 + fractionX * (h11 - h01);
 
-    return h0 + fracZ * (h1 - h0);
+    return h0 + fractionZ * (h1 - h0);
 }
 
 Mathematics::Vector3 HeightfieldData::ComputeNormal(int32 x, int32 z,
@@ -300,7 +309,8 @@ void HeightfieldData::Fill(float32 value)
     std::fill(m_Samples.begin(), m_Samples.end(), value);
 }
 
-// Simple hash-based value noise with smoothstep interpolation (no external dependency)
+// Hash-based value noise with smoothstep interpolation, at a lattice coordinate of the Noise module.
+// terrain_height_bake.comp mirrors it (BaseSmoothNoise).
 namespace
 {
 static float32 NoiseHash(int32 x, int32 z, uint32 seed)
@@ -313,21 +323,25 @@ static float32 NoiseHash(int32 x, int32 z, uint32 seed)
     return static_cast<float32>(h & 0x7FFFFFFF) / static_cast<float32>(0x7FFFFFFF);
 }
 
-static float32 SmoothNoise(float32 x, float32 z, uint32 seed)
+static float32 SmoothNoise(const Noise::NoiseLatticeCoordinate2D& coordinate, uint32 seed)
 {
-    const int32 ix = static_cast<int32>(std::floor(x));
-    const int32 iz = static_cast<int32>(std::floor(z));
-    const float32 fx = x - static_cast<float32>(ix);
-    const float32 fz = z - static_cast<float32>(iz);
+    const Noise::NoiseLatticeAxis axisX = Noise::LocateLatticeAxis(coordinate.BaseCellX, coordinate.OffsetX);
+    const Noise::NoiseLatticeAxis axisZ = Noise::LocateLatticeAxis(coordinate.BaseCellZ, coordinate.OffsetZ);
+    const int32 ix = axisX.Cell;
+    const int32 iz = axisZ.Cell;
+    const int32 ix1 = Noise::WrappedLatticeCell(ix, 1);
+    const int32 iz1 = Noise::WrappedLatticeCell(iz, 1);
+    const float32 fx = axisX.Fraction;
+    const float32 fz = axisZ.Fraction;
 
     // Smoothstep interpolation
     const float32 sx = fx * fx * (3.0f - 2.0f * fx);
     const float32 sz = fz * fz * (3.0f - 2.0f * fz);
 
     const float32 n00 = NoiseHash(ix, iz, seed);
-    const float32 n10 = NoiseHash(ix + 1, iz, seed);
-    const float32 n01 = NoiseHash(ix, iz + 1, seed);
-    const float32 n11 = NoiseHash(ix + 1, iz + 1, seed);
+    const float32 n10 = NoiseHash(ix1, iz, seed);
+    const float32 n01 = NoiseHash(ix, iz1, seed);
+    const float32 n11 = NoiseHash(ix1, iz1, seed);
 
     const float32 nx0 = n00 + sx * (n10 - n00);
     const float32 nx1 = n01 + sx * (n11 - n01);
@@ -371,7 +385,7 @@ void HeightfieldData::FillRegionWithNoise(float32 frequency, float32 amplitude,
             {
                 const float32 nx = static_cast<float32>(x) / static_cast<float32>(m_Width) * freq;
                 const float32 nz = static_cast<float32>(z) / static_cast<float32>(m_Height) * freq;
-                value += SmoothNoise(nx, nz, seed + o) * amp;
+                value += SmoothNoise(Noise::NoiseLatticeCoordinate2D{0, 0, nx, nz}, seed + o) * amp;
                 totalAmp += amp;
                 freq *= 2.0f;
                 amp *= 0.5f;
@@ -387,11 +401,11 @@ void HeightfieldData::FillWithNoiseWorldSpace(const TerrainNoiseStack& stack,
                                               float32 worldOriginX, float32 worldOriginZ,
                                               float32 worldSizeX, float32 worldSizeZ)
 {
-    FillRegionWithNoiseWorldSpace(stack, worldOriginX, worldOriginZ, worldSizeX, worldSizeZ, 0, 0,
+    FillRegionWithNoiseWorldSpace(stack, 0.0f, 0.0f, worldOriginX, worldOriginZ, worldSizeX, worldSizeZ, 0, 0,
                                   static_cast<int32>(m_Width) - 1, static_cast<int32>(m_Height) - 1, 0.0f);
 }
 
-void HeightfieldData::FillRegionWithNoiseWorldSpace(const TerrainNoiseStack& stack,
+void HeightfieldData::FillRegionWithNoiseWorldSpace(const TerrainNoiseStack& stack, float32 anchorX, float32 anchorZ,
                                                     float32 worldOriginX, float32 worldOriginZ,
                                                     float32 worldSizeX, float32 worldSizeZ,
                                                     int32 minX, int32 minZ, int32 maxX, int32 maxZ,
@@ -409,22 +423,24 @@ void HeightfieldData::FillRegionWithNoiseWorldSpace(const TerrainNoiseStack& sta
 
     const float32 spacingX = worldSizeX / static_cast<float32>(m_Width - 1);
     const float32 spacingZ = worldSizeZ / static_cast<float32>(m_Height - 1);
+    const TerrainNoiseFrame frame(stack, {anchorX, anchorZ});
 
     for (uint32 z = z0; z <= z1; ++z)
     {
         for (uint32 x = x0; x <= x1; ++x)
         {
-            // World-space position of this sample.
+            // The sample's position in the field's frame; the noise reads it with the frame's anchor.
             const float32 wx = worldOriginX + static_cast<float32>(x) * spacingX;
             const float32 wz = worldOriginZ + static_cast<float32>(z) * spacingZ;
-            SetSample(x, z, SampleWorldSpaceNoise(wx, wz, stack, minResolvedCellMeters));
+            SetSample(x, z, SampleWorldSpaceNoise(frame, {wx, wz}, minResolvedCellMeters));
         }
     }
 }
 
-float32 SampleWorldSpaceNoise(float32 worldX, float32 worldZ, const TerrainNoiseStack& stack,
+float32 SampleWorldSpaceNoise(const TerrainNoiseFrame& frame, Mathematics::Vector2 point,
                               float32 minResolvedCellMeters)
 {
+    const TerrainNoiseStack& stack = frame.Stack();
     constexpr float32 kValueNoiseMean = 0.5f;
     const uint32 largeOctaves = stack.LargeOctaves();
     float32 amp = 1.0f;
@@ -445,9 +461,9 @@ float32 SampleWorldSpaceNoise(float32 worldX, float32 worldZ, const TerrainNoise
         }
         else
         {
-            const float32 nx = worldX * freq;
-            const float32 nz = worldZ * freq;
-            value += SmoothNoise(nx, nz, stack.TopSeed + o) * amp;
+            const Noise::NoiseLatticeCoordinate2D coordinate =
+                Noise::NoiseLatticeCoordinate2D::FromAnchorCells(frame.OctaveAnchor(o), point, freq);
+            value += SmoothNoise(coordinate, stack.TopSeed + o) * amp;
         }
         freq *= 2.0f;
         if (o < largeOctaves)

@@ -35,6 +35,8 @@
 //     registry's existing single-writer discipline exactly as bucketKey and the
 //     pool indices beside it do.
 
+#include "Types/SerialUseCheck.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -121,21 +123,6 @@ class MeshGPUResidency
     // report resident with none of its bytes written.
     void AdvanceBase();
 
-    // Detects overlapping writer operations in developer builds; the bodies are
-    // empty when asserts are compiled out.
-    class WriterScope
-    {
-      public:
-        explicit WriterScope(const MeshGPUResidency& owner);
-        ~WriterScope();
-
-        WriterScope(const WriterScope&)            = delete;
-        WriterScope& operator=(const WriterScope&) = delete;
-
-      private:
-        const MeshGPUResidency& m_Owner;
-    };
-
     uint32_t m_Window = 0;
     uint64_t m_Mask   = 0;
 
@@ -146,7 +133,9 @@ class MeshGPUResidency
 
     std::atomic<uint64_t> m_BaseSeq{1};
     std::atomic<uint64_t> m_WindowExhausted{0};
-    mutable std::atomic<bool> m_WriterActive{false};
+#if GE_DEBUG_INSTRUMENTATION
+    SerialUseCheck m_Writing{"MeshGPUResidency writer"};
+#endif
 };
 
 } // namespace Rendering

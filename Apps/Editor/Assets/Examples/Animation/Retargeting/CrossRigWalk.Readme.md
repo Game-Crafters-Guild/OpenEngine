@@ -27,13 +27,11 @@ path handles this case silently; no manual setup required.
 The scene ships without a character model or clip. Assign your own:
 
 1. Drop a humanoid character mesh into your project's
-   `Assets/Models/`. When the mesh first loads (at the latest when the
-   scene that uses it opens), the importer writes its rig next to it as
-   `<meshname>.humanoidrig.json`, in lower case.
+   `Assets/Models/`. When the mesh loads, it works out its humanoid rig
+   and keeps it. No file is written. The model's **Rig** tab in the
+   Inspector shows whether it has a rig.
 2. Drop a `.glb` walk clip authored on a different humanoid skeleton
-   into `Assets/Animations/`. Its rig,
-   `<clipname>.humanoidrig.json`, is written next to it when the clip
-   first loads, at the latest on the first Play.
+   into `Assets/Animations/`. Its model gets a rig in the same way.
 3. Open `CrossRigWalk.scene` in the editor.
 4. Select the `TargetCharacter` entity. In the Inspector:
    - Set the `MeshRenderer` **Model** field to your character mesh.
@@ -43,20 +41,19 @@ The scene ships without a character model or clip. Assign your own:
      plays it.
 5. Hit Play. The first time the clip plays, the animation system sees
    that it was authored on another skeleton and sets up retargeting with
-   no dialog: it loads `<Source>_to_<Target>.retargetmap.json` next to the
-   character mesh, or creates and saves it, and adds a
-   `HumanoidRetargeterComponent` that uses it. The log records each step:
+   no dialog: it reads `<Source>_to_<Target>.retargetmap.json` next to the
+   character mesh when that file exists, or builds the map in memory and
+   writes no file, and adds a `HumanoidRetargeterComponent` that uses it.
+   The log records each step:
 
    ```
    [AnimationSystem] auto-bootstrap: cross-rig detected (...)
-   [AnimationSystem] auto-bootstrap: created RetargetMap '<path>'
+   [AnimationSystem] auto-bootstrap: built in-memory RetargetMap (<source> -> <target>)
    [AnimationSystem] auto-bootstrap: cross-rig clip routed via HumanoidRetargetSystem (...)
    ```
 
-   The `created RetargetMap` line appears only when the map file did not
-   exist. When it already exists it is loaded, and the log shows
-   `rewriting stale retargetmap` only if the map names rigs other than the
-   two in use.
+   The `built in-memory RetargetMap` line appears only when no map file
+   is at that path.
 
 6. The character walks in place.
 

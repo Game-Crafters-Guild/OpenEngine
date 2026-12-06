@@ -77,6 +77,10 @@ MTL::CompileOptions* MakeMetalCompileOptions();
 // The fast-math setting of the device: kShippedFastMath, unless GE_METAL_PRECISE_MATH=1.
 bool MetalFastMathEnabled();
 
+// True when the SPIR-V module declares the PhysicalStorageBufferAddresses capability: the module can read or
+// write memory through a device address, which Metal's hazard tracking does not see.
+bool SpirvUsesDeviceAddresses(const std::vector<uint8_t>& spirv);
+
 #ifndef NDEBUG
 // Adds each storage buffer and storage image that the SPIR-V module uses and does not decorate NonWritable.
 // The list stays unchanged when the module does not parse.

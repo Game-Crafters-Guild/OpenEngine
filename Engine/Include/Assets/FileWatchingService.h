@@ -5,7 +5,6 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
-#include <unordered_map>
 #include <unordered_set>
 #include <memory>
 #include <mutex>
@@ -183,12 +182,9 @@ private:
         // runs inside the subscription's own callback.
         bool Active = true;
         uint32 ActiveCalls = 0;
-        // Normalized key of the DirectoryWatcher that owns this subscription.
-        // May differ from Pattern.Directory after subset-based watcher
-        // consolidation (e.g. subscription for /Assets/Nav/ may end up on a
-        // recursive watcher rooted at /Assets/). Unsubscribe uses this key
-        // to locate the owning watcher directly.
-        std::string OwningWatcherKey;
+        // Normalized native path key of the DirectoryWatcher that owns this subscription.
+        // May differ from Pattern.Directory after ancestor reuse or consolidation.
+        std::filesystem::path OwningWatcherKey;
     };
     
     /**
@@ -216,10 +212,9 @@ private:
     /**
      * @brief Get or create directory watcher.
      *
-     * @param outOwnerKey Populated with the normalized map key of the chosen
-     *        watcher. Caller stores this on the subscription so Unsubscribe
-     *        can find the owning watcher after consolidation (which may move
-     *        a subscription onto a different directory's watcher).
+     * @param outOwnerKey Populated with the normalized native path key of the
+     *        chosen watcher. Caller stores this on the subscription so
+     *        Unsubscribe can find the owning watcher after consolidation.
      * @param outDeferredStops Absorbed watchers from descendant-consolidation
      *        are moved here. The caller passes them through
      *        CollectWatchersToStop, which parks them, and stops what it
@@ -227,7 +222,7 @@ private:
      */
     DirectoryWatcher* GetOrCreateWatcher(const std::filesystem::path& directory,
                                          bool recursive,
-                                         std::string& outOwnerKey,
+                                         std::filesystem::path& outOwnerKey,
                                          std::vector<std::unique_ptr<DirectoryWatcher>>& outDeferredStops);
 
     /**
@@ -245,11 +240,11 @@ private:
     mutable std::mutex m_Mutex;
     // Shared so a dispatch in progress keeps an unsubscribed entry alive until
     // its loop has passed it.
-    std::unordered_map<SubscriptionId, std::shared_ptr<Subscription>> m_Subscriptions;
+    FastHashMap<SubscriptionId, std::shared_ptr<Subscription>> m_Subscriptions;
     // Notified, when a call of an unsubscribing subscription returns, for
     // Unsubscribe's wait. Used with m_Mutex.
     std::condition_variable m_CallbackFinished;
-    std::unordered_map<std::string, std::unique_ptr<DirectoryWatcher>> m_Watchers;
+    FastHashMap<std::filesystem::path, std::unique_ptr<DirectoryWatcher>> m_Watchers;
     // Removed from the service and asked to stop, not yet joined. Guarded by
     // m_Mutex; see CollectWatchersToStop.
     std::vector<std::unique_ptr<DirectoryWatcher>> m_RetiredWatchers;

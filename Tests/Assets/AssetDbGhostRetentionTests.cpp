@@ -293,6 +293,64 @@ TEST(AssetDbGhostRetention, UnarmedPolicyCollectsNothing)
 // change its outcome, so CollectNeverHealable takes it without an age
 // threshold. The fingerprinted ghost beside it is the positive control: it
 // could still heal, so it is kept.
+// A folder ship rule is a record of its own kind: an append, a reload, a compaction and a clear in another case.
+TEST(AssetDbFolderShipRules, RuleSurvivesSaveReloadAndCompaction)
+{
+    RetentionHarness h("ge_folder_rule_store");
+    const std::filesystem::path file = h.Root / "Rules.assetdb";
+    const GUID units = h.AddUnfingerprintedRecord("Data/units.json", "alpha");
+    ASSERT_TRUE(h.Store.SetFolderShipRule("Data/Dev/", "never", nullptr));
+    ASSERT_TRUE(h.Store.SetFolderShipRule("", "inferred", nullptr));
+    ASSERT_TRUE(h.Store.SaveToFile(file, nullptr));
+    EXPECT_NE(ReadGhostTestFile(file).find("{\"folder_rule\":\"Data/Dev\",\"ship\":\"never\"}\n"), std::string::npos);
+
+    AssetStore_TextJsonl reloaded{nullptr};
+    ASSERT_TRUE(reloaded.LoadFromFile(file, nullptr));
+    ASSERT_EQ(reloaded.ListFolderShipRules().size(), 2u);
+
+    reloaded.SetCompactionThresholdForTesting(1);
+    ASSERT_TRUE(reloaded.SetKeyValue(units, "k", "v", nullptr));
+    ASSERT_TRUE(reloaded.SaveToFile(file, nullptr));
+    EXPECT_EQ(reloaded.GetAppendsSinceCompactionForTesting(), 0u) << "the save did not compact";
+    AssetStore_TextJsonl compacted{nullptr};
+    ASSERT_TRUE(compacted.LoadFromFile(file, nullptr));
+    ASSERT_EQ(compacted.ListFolderShipRules().size(), 2u);
+
+    compacted.ClearFolderShipRule("data/dev");
+    ASSERT_TRUE(compacted.SaveToFile(file, nullptr));
+    AssetStore_TextJsonl cleared{nullptr};
+    ASSERT_TRUE(cleared.LoadFromFile(file, nullptr));
+    const std::vector<FolderShipRuleRecord> left = cleared.ListFolderShipRules();
+    ASSERT_EQ(left.size(), 1u);
+    EXPECT_EQ(left[0].folder, "");
+    EXPECT_EQ(left[0].ship, "inferred");
+}
+
+// The repair step removes only asset records: the rule of a folder with no files stays.
+TEST(AssetDbFolderShipRules, RepairThatCollectsAGhostKeepsTheRuleOfAnEmptyFolder)
+{
+    RetentionHarness h("ge_folder_rule_repair");
+    const GUID ghost = h.AddUnfingerprintedRecord("Empty/gone.txt", "alpha");
+    h.DeleteFile("Empty/gone.txt");
+    ASSERT_TRUE(h.Store.SetFolderShipRule("Empty", "never", nullptr));
+
+    ReconcileGhostRetention retention{};
+    retention.CollectNeverHealable = true;
+    ReconcileStats stats;
+    std::vector<GUID> collected;
+    (void)h.Reconcile(stats, retention, &collected);
+    ASSERT_FALSE(h.HasStoreRecord(ghost)) << "the repair step collected nothing, so this test proves nothing";
+
+    const std::filesystem::path file = h.Root / "Rules.assetdb";
+    ASSERT_TRUE(h.Store.SaveToFile(file, nullptr));
+    AssetStore_TextJsonl reloaded{nullptr};
+    ASSERT_TRUE(reloaded.LoadFromFile(file, nullptr));
+    const std::vector<FolderShipRuleRecord> rules = reloaded.ListFolderShipRules();
+    ASSERT_EQ(rules.size(), 1u);
+    EXPECT_EQ(rules[0].folder, "Empty");
+    EXPECT_EQ(rules[0].ship, "never");
+}
+
 TEST(AssetDbGhostRetention, NeverHealableGhostIsCollectedWhileHealableOneSurvives)
 {
     RetentionHarness h("ge_s3_neverhealable");

@@ -350,13 +350,13 @@ TEST(SplineGroundAuthority, SteadyStateWritesNothing)
     system.Update(world, 1.0f / 60.0f);
     system.Update(world, 1.0f / 60.0f); // settle any first-run gather
 
-    const uint64 gathersBefore = TerrainModifierSystem::GetGatherCountForTests();
+    const uint64 gathersBefore = TerrainModifierSystem::GetGatherCount();
     for (int i = 0; i < 5; ++i)
     {
         controller.Update(world, nullptr);
         system.Update(world, 1.0f / 60.0f);
     }
-    EXPECT_EQ(TerrainModifierSystem::GetGatherCountForTests(), gathersBefore)
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), gathersBefore)
         << "an unchanged recipe must not re-provision; each rewrite is a re-bake of the run";
 }
 

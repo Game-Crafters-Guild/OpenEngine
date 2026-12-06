@@ -45,7 +45,8 @@ layout(std140, set = 0, binding = 6) uniform TaaResolveParams
     // the jittered inverse leaks the phase into every history resample and
     // the whole converged image crawls. The sub-texel world-pos bias vs the
     // jittered depth is standard TAA practice (velocity from unjittered
-    // matrices) and is invisible next to the clamp.
+    // matrices) and is invisible next to the clamp. Both matrices take positions
+    // relative to the render origin (RenderOrigin.h, ResolveTemporalReprojection).
     mat4 uInvViewProj;
     mat4 uPrevViewProj;        // previous frame, UNJITTERED (history converges unjittered)
     vec4 uExtent;              // xy = render size, zw = 1 / render size

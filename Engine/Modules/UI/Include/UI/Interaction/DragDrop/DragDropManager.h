@@ -22,6 +22,9 @@ class DragDropManager final
     void BeginDrag(DragPayload payload, DragSessionContext ctx = {});
     void CancelDrag();
     bool IsDragging() const { return m_Dragging; }
+    /// True while a session runs that the window's own pointer moves and ends. False with no session, and for
+    /// a session that another program's drag drives (DragSessionContext::DrivenBySystemDrag).
+    bool FollowsWindowPointer() const { return m_Dragging && !m_Ctx.DrivenBySystemDrag; }
 
     const DragPayload& GetPayload() const { return m_Payload; }
     void SetDisplayLabel(const std::string& label) { m_Payload.DisplayLabel = label; }
@@ -42,14 +45,23 @@ class DragDropManager final
     void CommitDrop(int mods);
     void CommitDrop() { CommitDrop(/*mods=*/0); }
 
+    /// Asks the next UIManager update to commit the session against the target that the last UpdateHover
+    /// resolved, with no modifiers. For a release that arrives outside the frame, inside another program's
+    /// call. A cancel or a new session clears the request.
+    void RequestCommit();
+    bool IsCommitRequested() const { return m_Dragging && m_CommitRequested; }
+
     // Last pointer position passed to UpdateHover (absolute UI coordinates).
     float GetLastHoverMouseX() const { return m_LastHoverMouseX; }
     float GetLastHoverMouseY() const { return m_LastHoverMouseY; }
 
   private:
     void ClearPreview();
+    // Steps the edge scroll of `target` when it scrolls during a drag, with the time since its previous step.
+    void StepAutoScroll(GameEngine::UIElement* target, float mouseX, float mouseY);
 
     bool m_Dragging = false;
+    bool m_CommitRequested = false;
     DragPayload m_Payload{};
     DragSessionContext m_Ctx{};
 
@@ -61,6 +73,10 @@ class DragDropManager final
 
     float m_LastHoverMouseX = 0.0f;
     float m_LastHoverMouseY = 0.0f;
+
+    // The target of the last edge-scroll step and the time of that step; null when the next step starts a hold.
+    GameEngine::UIElement* m_AutoScrollTargetEl = nullptr; // not owned; compared, never read
+    std::chrono::steady_clock::time_point m_LastAutoScrollStep{};
 };
 } // namespace GameEngine::UI::Interaction
 

@@ -27,6 +27,10 @@ class ScrollView;
 class Label;
 class Button;
 class TextField;
+namespace Editor
+{
+struct BuildExporterDescriptor;
+}
 
 struct BuildPlatformEntry {
     std::string Name;
@@ -64,8 +68,9 @@ public:
 
     /** Start a build synchronously on the calling thread. The debug-server handler
      *  already runs on the main thread (via FlushPendingRequests), where PostAction
-     *  has no UI dispatcher and would be dropped — so the IPC path calls this directly. */
-    void TriggerBuildImmediate();
+     *  has no UI dispatcher and would be dropped — so the IPC path calls this directly.
+     *  Returns the panel's reason when it refuses the build, or empty when the build started. */
+    [[nodiscard]] std::string TriggerBuildImmediate();
 
     /** Enable only the requested platform before a programmatic build. */
     bool SetOnlyEnabledPlatform(const std::string& platformName);
@@ -92,7 +97,14 @@ private:
     void UpdateBuildHeaderSortIndicators();
 
     // Build pipeline integration
-    void OnBuildClicked();
+    // Starts a build; returns the reason the panel shows when it refuses, or empty when the build started.
+    std::string OnBuildClicked();
+    // Starts the export job of `settings`, through `exporter` when the platform has one.
+    void SubmitExport(BuildSettings settings, Editor::BuildExporterDescriptor exporter, bool hasExporter);
+    // Shows the bake of the build's impostors in the status line, before the export starts.
+    void ReportFarFormPreparation(const std::string& status);
+    // Stops the bake of the build's impostors, when one runs for this panel's build.
+    void CancelFarFormPreparation();
     void OnCancelClicked();
     BuildSettings GatherBuildSettings();
     void OnBuildProgress(const BuildProgress& progress);
@@ -101,6 +113,8 @@ private:
     void RunBuildTimerTick();
     void UpdateRunningBuildDurations();
     void UpdateBuildButtonState();
+    // Shows the text on the status line, which the stylesheet keeps to one line with an ellipsis, and the whole text on hover.
+    void SetStatusText(const std::string& text);
     void SaveOutputDirectoryForAllPlatforms(const std::string& value);
     void BrowseOutputDirectory();
     void ShowEnabledPlatformRequirements();
@@ -146,6 +160,8 @@ private:
     // The latest export job; the destructor and the next build wait on it.
     JobSystem::TaskHandle m_BuildJob;
     std::atomic<bool> m_BuildRunning{false};
+    // The build's impostors bake before its export job starts (FarRepresentationEditorService::PrepareBuild).
+    bool m_PreparingFarForms = false;
     std::mutex m_ProgressMutex;
     BuildProgress m_LatestProgress;
     bool m_BuildSucceeded = false; // protected by m_ProgressMutex
@@ -155,8 +171,5 @@ private:
 
 /** Call when build version is changed in Settings so the Build panel can refresh (only on value change and first load). */
 void NotifyBuildVersionChanged();
-
-WindowMode LoadBuildPlayerWindowMode();
-void SaveBuildPlayerWindowMode(WindowMode mode);
 
 } // namespace GameEngine

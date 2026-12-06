@@ -413,12 +413,12 @@ bool Application::Tick() {
 	        frameRange.reset();
 
         // A CPU wait holds the frame to the lowest rate that GE_FRAME_CAP, SetFrameRateCap or a
-        // headless fixed frame rate asks for. With no request, the frame does not wait: VSync or
-        // the uncapped choice paces it. A fixed frame rate ignores GE_FRAME_CAP.
+        // headless fixed frame rate without HeadlessUnpaced asks for. With no request, the frame
+        // does not wait: VSync or the uncapped choice paces it. A fixed frame rate ignores GE_FRAME_CAP.
         double targetFps = 0.0;
         if (IsFixedFrameRateEnabled())
         {
-            if (m_Config.Headless)
+            if (m_Config.Headless && !m_Config.HeadlessUnpaced)
                 targetFps = GetFixedFrameRate();
         }
         else

@@ -1,6 +1,6 @@
 #include "ComponentScanner.h"
+#include "Types/PathUtils.h"
 
-#include <filesystem>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -10,13 +10,7 @@
 #if defined(_WIN32)
 int wmain(int argc, wchar_t** argv)
 {
-    std::vector<std::string> args;
-    for (int i = 1; i < argc; ++i)
-    {
-        const std::u8string text = std::filesystem::path(argv[i]).u8string();
-        args.emplace_back(text.begin(), text.end());
-    }
-    return GameEngine::ComponentScanner::Run(args, std::cout, std::cerr);
+    return GameEngine::ComponentScanner::Run(GameEngine::Utf8Arguments(argc, argv), std::cout, std::cerr);
 }
 #else
 int main(int argc, char** argv)

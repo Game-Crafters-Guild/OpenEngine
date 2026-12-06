@@ -3,12 +3,17 @@
 <UIElement>
   <Label id="SceneViewViewportLabel" class="scene-viewport-label" />
   <UIElement class="scene-viewport-active-outline" />
-  <!-- 2D mode rulers and magnification readout: fill the pane, no input -->
-  <SceneViewRulerOverlay id="SceneViewRulerOverlay" class="scene-view-ruler-overlay" />
+  <!-- 2D mode rulers and magnification readout: fill the pane, no input. The two bands are where the rulers draw,
+       so the view overlays keep clear of them. The readout is the corner label; the overlay sets its text. -->
+  <SceneViewRulerOverlay id="SceneViewRulerOverlay" class="scene-view-ruler-overlay">
+    <UIElement id="SceneViewRulerBandTop" class="scene-view-ruler-band scene-view-ruler-band-top" />
+    <UIElement id="SceneViewRulerBandLeft" class="scene-view-ruler-band scene-view-ruler-band-left" />
+    <Label id="SceneViewRulerReadout" class="scene-view-ruler-readout" />
+  </SceneViewRulerOverlay>
   <SceneViewMeasureOverlay id="SceneViewMeasureOverlay" class="scene-view-measure-overlay" />
   <!-- Axis orientation gizmo: top-right of the pane -->
   <ViewportRotationGizmo id="ViewportRotationGizmo" class="viewport-rotation-gizmo" />
   <!-- The name under the pointer, or the active tool's text, beside the pointer while it is in this pane -->
-  <SceneViewHoverPill id="SceneViewHoverPill" class="scene-view-hover-pill" />
+  <SceneViewHoverPill id="SceneViewHoverPill" class="scene-view-hover-pill view-overlay-follows-pointer" />
   <UIElement id="SceneViewHdrTestPatternOverlay" class="scene-view-hdr-test-pattern-overlay" />
 </UIElement>

@@ -1,30 +1,18 @@
-#include <gtest/gtest.h>
+#include "OceanParamsProbeTest.h"
 
-#include "Ocean/OceanTypes.h"
-#include "Rendering/Common/Utils.h"
-#include "Rendering/Core/CommandList.h"
-#include "Rendering/Core/Device.h"
-#include "Rendering/Core/Pipeline/PipelineTypes.h"
-#include "StagedTestPaths.h"
-#include "TestDeviceHelper.h"
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <iterator>
-#include <memory>
 #include <vector>
 
-using namespace GameEngine;
-using namespace GameEngine::Rendering;
 using namespace GameEngine::Ocean;
 
 namespace
 {
-// Set 2 binding 1 is the OceanParamsBuffer the ocean draw binds by name.
-constexpr uint32_t kOceanParamsSet = 2;
-constexpr uint32_t kOceanParamsBinding = 1;
 constexpr uint32_t kPathCount = 8;
 
 // View-ray path lengths (m) through the water: the surface, inside the default
@@ -52,123 +40,25 @@ float Smoothstep(float edge0, float edge1, float x)
     return t * t * (3.0f - 2.0f * t);
 }
 
-class OceanShallowClarityShaderTest : public ::testing::Test
+class OceanShallowClarityShaderTest : public OceanParamsProbeTest
 {
   protected:
-    void SetUp() override
-    {
-        m_Device = CreateVulkanDeviceFast();
-        if (!m_Device)
-            GTEST_SKIP() << "No Vulkan device available";
-        // The normal shader target compiles and stages this probe beside the
-        // other ocean compute shaders. Missing SPIR-V is a build error.
-        m_Probe = Utils::ReadFile((TestPaths::StagedRoot() / "Shaders" /
-                                   "ocean_shallow_clarity_probe.comp.spv").string());
-        ASSERT_FALSE(m_Probe.empty());
-    }
-
-    void TearDown() override
-    {
-        if (!m_Device)
-            return;
-        m_Device->WaitForIdle();
-        for (const auto buffer : m_Buffers)
-        {
-            if (buffer.IsValid())
-                m_Device->DestroyBuffer(buffer);
-        }
-        m_Device->Shutdown();
-    }
-
-    BufferHandle MakeBuffer(size_t size, BufferUsage usage, const void* data)
-    {
-        BufferDesc desc{};
-        desc.size = size;
-        desc.usage = static_cast<uint32_t>(usage);
-        desc.memoryUsage = BufferMemoryUsage::Upload;
-        auto buffer = m_Device->CreateBuffer(desc);
-        m_Buffers.push_back(buffer);
-        if (buffer.IsValid())
-        {
-            void* mapped = m_Device->MapBuffer(buffer);
-            EXPECT_NE(mapped, nullptr);
-            if (mapped)
-                std::memcpy(mapped, data, size);
-            m_Device->UnmapBuffer(buffer);
-        }
-        return buffer;
-    }
+    void SetUp() override { SetUpProbe("ocean_shallow_clarity_probe"); }
 
     // Uploads the real CPU parameter block, dispatches the probe once and reads
     // its result back.
     ProbeResult Run(const OceanParamsGPU& params, float underBelow)
     {
-        ProbeResult result{};
-        DescriptorSetLayoutDesc probeLayout{}, emptyLayout{}, oceanLayout{};
-        auto binding = [](uint32_t slot) {
-            DescriptorBinding value{};
-            value.binding = slot;
-            value.type = DescriptorType::StorageBuffer;
-            value.count = 1;
-            value.shaderStages = kShaderStageCompute;
-            return value;
-        };
-        probeLayout.bindings = {binding(0), binding(1)};
-        oceanLayout.bindings = {binding(kOceanParamsBinding)};
-        ComputePipelineDesc pipelineDesc{};
-        pipelineDesc.ComputeShader = std::make_shared<const std::vector<uint8_t>>(m_Probe);
-        for (const auto& layout : {probeLayout, emptyLayout, oceanLayout})
-            pipelineDesc.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
-        const auto pipeline =
-            m_Device->GetOrCreateComputePipeline(m_Device->InternComputePipeline(pipelineDesc));
-        EXPECT_TRUE(pipeline.IsValid());
-        if (!pipeline.IsValid())
-            return result;
-
         ProbeInput input{};
         std::memcpy(input.Paths, kPaths.data(), sizeof(input.Paths));
         input.UnderBelow[0] = underBelow;
         input.UnderBelow[1] = 1.0f;
-        ProbeResult poison{};
-        std::fill(std::begin(poison.Scale), std::end(poison.Scale), -17.0f);
-        std::fill(std::begin(poison.Legacy), std::end(poison.Legacy), -17.0f);
-        const auto outputBuffer = MakeBuffer(sizeof(poison), BufferUsage::Storage, &poison);
-        const auto inputBuffer = MakeBuffer(sizeof(input), BufferUsage::Storage, &input);
-        const auto paramsBuffer = MakeBuffer(sizeof(params), BufferUsage::Storage, &params);
-        EXPECT_TRUE(outputBuffer.IsValid() && inputBuffer.IsValid() && paramsBuffer.IsValid());
-
-        DescriptorSetDesc descriptor{};
-        descriptor.layout = probeLayout;
-        const auto probeSet = m_Device->CreateDescriptorSet(descriptor);
-        descriptor.layout = oceanLayout;
-        const auto oceanSet = m_Device->CreateDescriptorSet(descriptor);
-        EXPECT_TRUE(probeSet.IsValid() && oceanSet.IsValid());
-        m_Device->UpdateStorageBufferBinding(probeSet, 0, outputBuffer, 0, sizeof(poison));
-        m_Device->UpdateStorageBufferBinding(probeSet, 1, inputBuffer, 0, sizeof(input));
-        m_Device->UpdateStorageBufferBinding(oceanSet, kOceanParamsBinding, paramsBuffer, 0,
-                                             sizeof(params));
-
-        auto command = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
-        command->Begin();
-        command->SetPipeline(pipeline);
-        command->BindDescriptorSet(0, probeSet, pipeline);
-        command->BindDescriptorSet(kOceanParamsSet, oceanSet, pipeline);
-        command->Dispatch(1, 1, 1);
-        command->End();
-        m_Device->ExecuteCommandLists({command.get()});
-        m_Device->WaitForIdle();
-
-        void* mapped = m_Device->MapBuffer(outputBuffer);
-        EXPECT_NE(mapped, nullptr);
-        if (mapped)
-            std::memcpy(&result, mapped, sizeof(result));
-        m_Device->UnmapBuffer(outputBuffer);
+        ProbeResult result{};
+        std::fill(std::begin(result.Scale), std::end(result.Scale), -17.0f);
+        std::fill(std::begin(result.Legacy), std::end(result.Legacy), -17.0f);
+        Dispatch(&params, &input, sizeof(input), &result, sizeof(result));
         return result;
     }
-
-    std::unique_ptr<IDevice> m_Device;
-    std::vector<uint8_t> m_Probe;
-    std::vector<BufferHandle> m_Buffers;
 };
 } // namespace
 

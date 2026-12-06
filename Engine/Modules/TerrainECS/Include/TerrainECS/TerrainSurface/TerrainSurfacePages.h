@@ -5,6 +5,7 @@
 #include "TerrainECS/PageTable.h"
 #include "TerrainECS/PagedHeightSampler.h"
 #include "TerrainECS/Planet/PlanetPageRequester.h"
+#include "ECS/ECS.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "Types/FlatMap.h"
 #include "Types/Types.h"
@@ -73,7 +74,7 @@ struct SurfacePagedRequest
 /// the normal of each page, generated from its height window and the rule rows.
 struct PlanetSurfacePagedRequest
 {
-    uint32 Planet = 0;     ///< the planet's key: its terrain entity's id, as PlanetPagedRequest::Planet
+    ECS::EntityHandle Planet; ///< the planet's key: its terrain entity, as PlanetPagedRequest::Planet
     std::string_view Name; ///< the terrain entity's name, for the log lines
     const Components::TerrainSurfaceRulesEffect* Rules = nullptr; ///< read when RulesIdentity changes
     uint64 RulesIdentity = 0; ///< changes when the rows change: every page is generated again
@@ -113,12 +114,13 @@ public:
                         const PageTableBudget& tableBudget, uint32& nextStream);
 
     /// The pages `request`'s terrain needs for `cameras` this frame. A terrain not requested between
-    /// two Updates is forgotten at the second.
+    /// two Updates is forgotten at the second. With no camera (a frame that no view renders), the
+    /// terrain's stream keeps its last request, and a terrain with no stream starts none.
     void Request(const SurfacePagedRequest& request, std::span<const PageRequestCamera> cameras,
                  const PageLevelView& view);
     /// The surface pages planet `request.Planet` needs for `cameras` (relative to its center) this frame,
-    /// a level coarser everywhere while they pass the field's slots. A new layer version or new rows
-    /// rewrite the resident pages they change; each keeps its old content until then.
+    /// a level coarser everywhere while they pass the field's slots. With no camera, the stream keeps its last request.
+    /// A new layer version or new rows rewrite the resident pages they change; each keeps its old content until then.
     void RequestPlanet(const PlanetSurfacePagedRequest& request, const PlanetSurfaceHeights& heights,
                        std::span<const PageRequestCamera> cameras, const PageLevelView& view);
     /// The pages the last request of terrain `terrain` (render handle index) wanted, with their distances;
@@ -147,9 +149,9 @@ public:
     void PagedTerrains(std::vector<uint32>& out) const;
     /// Appends each surface stream's wanted and resident pages per level to `out`, as of the last Update.
     void StreamCounts(std::vector<PageStreamCounts>& out) const;
-    /// The last surface request of planet `planet` (its terrain entity's id) against the field's slots;
+    /// The last surface request of planet `planet` (its terrain entity) against the field's slots;
     /// zero passes and pages while the planet streams no surface.
-    PageSlotFit PlanetFit(uint32 planet) const;
+    PageSlotFit PlanetFit(ECS::EntityHandle planet) const;
     /// The field's slots now: SurfacePageProfile::Slots, or PlanetSlots while it holds a planet.
     uint32 Slots() const { return m_Slots; }
     /// The surface field's cache geometry: every plane cache packs its slots in these rows. It changes
@@ -175,7 +177,7 @@ private:
         bool Planet = false;
         PlanetPageRequester PlanetRequester;
         PlanetPageRequestTerrain PlanetShape;
-        uint32 PlanetEntity = 0; ///< PlanetSurfacePagedRequest::Planet
+        ECS::EntityHandle PlanetEntity; ///< PlanetSurfacePagedRequest::Planet
         PageSlotFit Fit;         ///< the last request's fit to the field's slots
         uint64 Identity = 0;
         uint64 LayerVersion = 0;
@@ -196,6 +198,8 @@ private:
     void ChangePlanetInputs(PagedSurface& surface, const PlanetSurfacePagedRequest& request,
                             const PlanetSurfaceHeights& heights, bool rulesChanged);
     void ResetTable(uint32 terrain, PagedSurface& surface);
+    // A frame with no camera: the stream of `terrain`, if it has one, stays requested with its last request.
+    void KeepLastRequest(uint32 terrain);
     void CollectStreamChanges(uint32 terrain, PagedSurface& surface);
     // Gives the field `slots` and restarts its cache when the count changes. Every stream stays configured;
     // its slots and table entries are gone, so its wanted pages load again.

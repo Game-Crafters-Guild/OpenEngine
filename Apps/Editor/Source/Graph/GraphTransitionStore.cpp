@@ -2,8 +2,8 @@
 
 #include "Animation/AnimParam.h"
 #include "Types/ParseNumber.h"
+#include "Types/StringUtils.h"
 
-#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -15,15 +15,6 @@
 namespace GameEngine {
 
 namespace {
-
-std::string_view TrimView(std::string_view text)
-{
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
-        text.remove_prefix(1);
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
-        text.remove_suffix(1);
-    return text;
-}
 
 bool FloatNarrowsFinite(double n)
 {
@@ -132,7 +123,7 @@ void GraphTransitionStore::Store(Graph::Edge& link, const GraphTransitionDesc& d
 
 bool GraphTransitionStore::TryParseValueText(std::string_view text, Graph::GraphValue& out)
 {
-    text = TrimView(text);
+    text = TrimWhitespaceView(text);
     if (text.empty())
         return false;
     if (text == "true" || text == "True" || text == "TRUE")

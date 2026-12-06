@@ -46,20 +46,16 @@ struct CBTClassifyDesc
     uint32_t FocusRoot = kFocusRootAll;
     uint32_t TargetDepth = kDefaultBaseDepth;
 
-    // C5 region-dirty reclassification (plan §8 C5): the terrain footprint edited
-    // this frame, in UV [0,1], sourced from the region-dirty log (CBTUpdateSystem
-    // maps texels -> UV with its own log cursor). Classify flags any bisector whose
-    // UV AABB overlaps this rect into the MODIFIED draw stream; the new heights reach
-    // the screen-space metric through VertexEval's re-sample, so the region re-refines
-    // under the normal split test (an edit never coarsens — the merge threshold is not
-    // lowered for dirty bisectors). Empty (DirtyMaxU <= DirtyMinU) => no edit => the
-    // reclassification path is skipped and the update loop stays quiescent.
-    float DirtyMinU = 0.0f;
-    float DirtyMinV = 0.0f;
-    float DirtyMaxU = 0.0f;
-    float DirtyMaxV = 0.0f;
+    // Where the bound height texture's texels changed this frame, in terrain UV: the height ranges, the height
+    // chain and the self-shadow bake rebuild only there. Classify flags MODIFIED a bisector whose UV box meets the
+    // bounds and a marked cell of these or of PageCells; with no area in either, the update loop stays quiescent.
+    HeightChangeCells TexelCells{};
 
-    // On the sphere the rect above stays empty: each changed face carries its own face-local UV rect
+    // Where only the height pages changed (a page assign, a fade step): the texture is the same, so only Classify
+    // and VertexEval take them, with TexelCells.
+    HeightChangeCells PageCells{};
+
+    // On the sphere the cells above stay empty: each changed face carries its own face-local UV rect
     // here, at most one per face, and Classify reclassifies the bisectors of every listed face in the
     // same update. Planar ignores it.
     SphereEditRegions SphereDirty{};
@@ -99,7 +95,7 @@ struct CBTClassifyDesc
     /// True when a planar rect or any sphere face rect is dirty this frame.
     bool HasDirtyRegion() const
     {
-        if (DirtyMaxU > DirtyMinU && DirtyMaxV > DirtyMinV)
+        if (TexelCells.HasArea() || PageCells.HasArea())
             return true;
         for (uint32_t i = 0; i < SphereDirty.Count; ++i)
             if (!SphereDirty.Rects[i].IsEmpty())
@@ -143,11 +139,16 @@ struct CBTTessellationStats
     int32_t FreeCount = 0;     // free-slot budget at the last Reset (pool - live)
     int32_t SplitDemand = 0;   // split candidates Classify enqueued last frame
     int32_t SplitServed = 0;   // allocations Split satisfied last frame
+    // The slots that the refused split candidates needed last frame (kWQSplitRefusedNeed). Above 0 in an update
+    // that served no split, the pool cannot hold what the view asks for.
+    int32_t RefusedSplitNeed = 0;
     int32_t MergeDemand = 0;   // simplify candidates Classify enqueued last frame
     // Merge groups PrepareSimplify built last frame. 0 is NOT by itself a stall: a converged tree
     // carries standing merge demand no LEB diamond can ever satisfy (CBTPoolHealth.h).
     int32_t MergeServed = 0;
-    int32_t OverflowTotal = 0; // cumulative Split rollbacks, saturating at INT32_MAX until re-seed
+    // Cumulative splits that took more slots than the free count held (kWQOverflowCounter), saturating at
+    // INT32_MAX until re-seed. Split admission keeps it at 0, so a non-zero value is a defect.
+    int32_t OverflowTotal = 0;
     // Cumulative dispatch-width clamps since init (kWQDispatchClampCounter). Non-zero means a
     // GPU-written dispatch count (sum-tree root / work-queue counter) exceeded the pool bound
     // and was clamped before it could become an unbounded indirect dispatch (the TDR class) —
@@ -452,7 +453,8 @@ class CBTInstance
     Rendering::TextureHandle m_HeightRangeSource{};
     // The chain levels whose ranges that build stored (CBTHeightChainRangeLevels; 0 = none).
     uint32_t m_HeightRangeChainLevels = 0u;
-    // What the chain was last built whole from: the texture, its lattice (x | z << 16) and the buffer.
+    // What the chain was last built whole from: the texture, its lattice (x | z << 16) and the buffer. The
+    // texture is cleared when texel changes reach no build (RecordHeightChainBuild).
     Rendering::TextureHandle m_HeightChainSource{};
     uint32_t m_HeightChainLattice = 0u;
     Rendering::BufferHandle m_HeightChainBuffer{};

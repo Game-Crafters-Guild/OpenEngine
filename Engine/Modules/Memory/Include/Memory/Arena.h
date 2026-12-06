@@ -1,8 +1,8 @@
 #pragma once
 
 #include "Memory/AddressSanitizer.h"
-#include "Memory/SerialUseCheck.h"
 #include "Memory/StatsRecord.h"
+#include "Types/SerialUseCheck.h"
 
 #include <algorithm>
 #include <cassert>
@@ -225,31 +225,6 @@ class Arena
     void ClearDestructorBoundsIfNoneRecorded();
     void PublishStats();
 
-    /// Holds the serial-use word for one state change (Debug and DebugFast; empty otherwise),
-    /// released on every exit, a throw included.
-    class UseScope
-    {
-      public:
-        explicit UseScope([[maybe_unused]] Arena& arena)
-#if GE_DEBUG_INSTRUMENTATION
-            : m_Arena(arena)
-        {
-            m_Arena.m_SerialUse.Enter("Arena");
-        }
-        ~UseScope() { m_Arena.m_SerialUse.Exit(); }
-#else
-        {
-        }
-#endif
-        UseScope(const UseScope&) = delete;
-        UseScope& operator=(const UseScope&) = delete;
-
-      private:
-#if GE_DEBUG_INSTRUMENTATION
-        Arena& m_Arena;
-#endif
-    };
-
     std::vector<Block> m_Blocks;
     std::vector<DestructorRecord> m_Destructors;
     /// The bump cursor and the end of the current block. With no block both are such that
@@ -269,7 +244,7 @@ class Arena
     /// an owner that holds an `Arena` by value is not over-aligned.
     Detail::StatsRecord m_Record;
 #if GE_DEBUG_INSTRUMENTATION
-    Detail::SerialUseCheck m_SerialUse;
+    SerialUseCheck m_SerialUse{"Arena"};
 #endif
 };
 
@@ -301,7 +276,7 @@ inline bool Arena::TryExtendLatest(const void* begin, const void* end, std::size
                                   (floor.Block == m_Current ? floor.Offset : 0);
     if (reinterpret_cast<std::uintptr_t>(begin) < lowest)
         return false;
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     // At the cursor an alignment of one adds no padding: the bump fills and unpoisons the added bytes only.
     return TryBump(bytes, 1) != nullptr;
 }
@@ -332,7 +307,7 @@ inline bool Arena::TryResetOneBlock(std::size_t& peakBytes)
 {
     if (m_Blocks.size() != 1 || !m_Destructors.empty())
         return false;
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     Block& block = m_Blocks.front();
     const std::uintptr_t data = reinterpret_cast<std::uintptr_t>(block.Data);
     const std::size_t used = m_Cursor - data;
@@ -348,7 +323,7 @@ inline bool Arena::TryRewindWithinCurrentBlock(Marker marker)
 {
     if (m_Blocks.empty() || marker.Block != m_Current || marker.DestructorCount != m_Destructors.size())
         return false;
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     const std::uintptr_t data = reinterpret_cast<std::uintptr_t>(m_Blocks[m_Current].Data);
     const std::uintptr_t target = data + marker.Offset;
     assert(target <= m_Cursor && "Rewind to a marker taken before a later Rewind or Reset");
@@ -361,7 +336,7 @@ inline bool Arena::TryRewindWithinCurrentBlock(Marker marker)
 inline void* Arena::Allocate(std::size_t bytes, std::size_t alignment)
 {
     assert(alignment != 0 && (alignment & (alignment - 1)) == 0 && "Arena alignment must be a power of two");
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     void* memory = TryBump(bytes, alignment);
     if (memory == nullptr)
         memory = AllocateFromNextBlock(bytes, alignment);

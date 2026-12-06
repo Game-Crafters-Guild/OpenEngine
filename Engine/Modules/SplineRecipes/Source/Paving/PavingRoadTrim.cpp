@@ -96,10 +96,10 @@ SG::SplineStripStation Interpolate(const SG::SplineStripStation& a, const SG::Sp
 // heights. Its half-widths are those of `along`, measured on the plan and stretched along the tilt.
 // The tilt rides in Right, so the roll is zero.
 SG::SplineStripStation OpenEdgeStation(const SG::SplineStripStation& along, const PavingRoadTrim& trim,
-                                       bool outwardAscends, const Mathematics::Matrix4x4& invPlacerWorld)
+                                       bool outwardAscends, const Mathematics::Matrix4x4& invPlacerFrame)
 {
-    const Vector3 left = invPlacerWorld.TransformPoint(outwardAscends ? trim.OpenLeft : trim.OpenRight);
-    const Vector3 right = invPlacerWorld.TransformPoint(outwardAscends ? trim.OpenRight : trim.OpenLeft);
+    const Vector3 left = invPlacerFrame.TransformPoint(outwardAscends ? trim.OpenLeft : trim.OpenRight);
+    const Vector3 right = invPlacerFrame.TransformPoint(outwardAscends ? trim.OpenRight : trim.OpenLeft);
     const Vector3 across = right - left;
     const float32 halfWidth = 0.5f * across.Length();
     if (!(halfWidth > 0.0f))
@@ -122,15 +122,15 @@ SG::SplineStripStation OpenEdgeStation(const SG::SplineStripStation& along, cons
 
 // The Open edge of `trim` in placer space, left and right of a run's travel: a run that starts on it
 // travels outward (`outwardAscends`), one that ends on it travels inward.
-TrimmedRunEdge RunEdgeOn(const PavingRoadTrim* trim, bool outwardAscends, const Mathematics::Matrix4x4& invPlacerWorld)
+TrimmedRunEdge RunEdgeOn(const PavingRoadTrim* trim, bool outwardAscends, const Mathematics::Matrix4x4& invPlacerFrame)
 {
     TrimmedRunEdge edge;
     if (!trim)
         return edge;
     edge.Open = true;
     edge.Curbed = trim->Curbed;
-    edge.Left = invPlacerWorld.TransformPoint(outwardAscends ? trim->OpenLeft : trim->OpenRight);
-    edge.Right = invPlacerWorld.TransformPoint(outwardAscends ? trim->OpenRight : trim->OpenLeft);
+    edge.Left = invPlacerFrame.TransformPoint(outwardAscends ? trim->OpenLeft : trim->OpenRight);
+    edge.Right = invPlacerFrame.TransformPoint(outwardAscends ? trim->OpenRight : trim->OpenLeft);
     return edge;
 }
 
@@ -201,14 +201,14 @@ void EaseRiseToOpenCaps(std::span<SG::SplineStripStation> stations, bool lowCap,
 // Appends the run of `road` from arc length `low` to `high` to `out`, its ends on the Open edges
 // of `lowCap` and `highCap` when they are set, its crown eased to flat at each.
 void AppendRun(const UnrolledStations& road, float32 low, float32 high, const PavingRoadTrim* lowCap,
-               const PavingRoadTrim* highCap, const Mathematics::Matrix4x4& invPlacerWorld,
+               const PavingRoadTrim* highCap, const Mathematics::Matrix4x4& invPlacerFrame,
                TrimmedSweepStations& out)
 {
     if (high - low < kMinTrimMeters)
         return;
     const uint32 first = static_cast<uint32>(out.Stations.size());
     const auto [start, startSource] = StationAt(road, low);
-    out.Stations.push_back(lowCap ? OpenEdgeStation(start, *lowCap, true, invPlacerWorld) : start);
+    out.Stations.push_back(lowCap ? OpenEdgeStation(start, *lowCap, true, invPlacerFrame) : start);
     out.Source.push_back(startSource);
     for (uint32 i = 0; i < road.Stations.size(); ++i)
     {
@@ -219,11 +219,11 @@ void AppendRun(const UnrolledStations& road, float32 low, float32 high, const Pa
         }
     }
     const auto [end, endSource] = StationAt(road, high);
-    out.Stations.push_back(highCap ? OpenEdgeStation(end, *highCap, false, invPlacerWorld) : end);
+    out.Stations.push_back(highCap ? OpenEdgeStation(end, *highCap, false, invPlacerFrame) : end);
     out.Source.push_back(endSource);
     EaseRiseToOpenCaps(std::span(out.Stations).subspan(first), lowCap != nullptr, highCap != nullptr);
     out.Runs.emplace_back(first, static_cast<uint32>(out.Stations.size()) - 1u);
-    out.RunEdges.emplace_back(RunEdgeOn(lowCap, true, invPlacerWorld), RunEdgeOn(highCap, false, invPlacerWorld));
+    out.RunEdges.emplace_back(RunEdgeOn(lowCap, true, invPlacerFrame), RunEdgeOn(highCap, false, invPlacerFrame));
 }
 
 bool SamePoint(const Vector3& a, const Vector3& b)
@@ -231,26 +231,36 @@ bool SamePoint(const Vector3& a, const Vector3& b)
     return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
+// `trims` with their Open edges in the build frame of `anchor`. An edge already in it keeps its bits; another
+// moves by the anchors' difference in double and rounds once.
+std::vector<PavingRoadTrim> TrimsInFrameOf(std::span<const PavingRoadTrim> trims,
+                                           const Mathematics::WorldPosition& anchor)
+{
+    std::vector<PavingRoadTrim> framed(trims.begin(), trims.end());
+    for (PavingRoadTrim& trim : framed)
+    {
+        if (trim.Anchor == anchor)
+            continue;
+        trim.OpenLeft = (trim.Anchor + trim.OpenLeft) - anchor;
+        trim.OpenRight = (trim.Anchor + trim.OpenRight) - anchor;
+        trim.Anchor = anchor;
+    }
+    return framed;
+}
+
 } // namespace
 
 bool PavingRoadTrim::operator==(const PavingRoadTrim& other) const
 {
     return NodeDistance == other.NodeDistance && StopDistance == other.StopDistance && Open == other.Open &&
-           SamePoint(OpenLeft, other.OpenLeft) && SamePoint(OpenRight, other.OpenRight) && Curbed == other.Curbed;
-}
-
-float32 RoadArcScale(const Mathematics::Matrix4x4& worldMatrix)
-{
-    const Vector3 origin = worldMatrix.TransformPoint({0.0f, 0.0f, 0.0f});
-    const float32 x = (worldMatrix.TransformPoint({1.0f, 0.0f, 0.0f}) - origin).Length();
-    const float32 z = (worldMatrix.TransformPoint({0.0f, 0.0f, 1.0f}) - origin).Length();
-    return std::max(x, z);
+           Anchor == other.Anchor && SamePoint(OpenLeft, other.OpenLeft) && SamePoint(OpenRight, other.OpenRight) && Curbed == other.Curbed;
 }
 
 TrimmedSweepStations TrimSweepStations(std::span<const SG::SplineStripStation> stations,
                                        std::span<const float32> roadDistance, float32 roadLoopMeters,
                                        std::span<const PavingRoadTrim> trims,
-                                       const Mathematics::Matrix4x4& invPlacerWorld)
+                                       const Mathematics::WorldPosition& placerAnchor,
+                                       const Mathematics::Matrix4x4& invPlacerFrame)
 {
     TrimmedSweepStations out;
     if (stations.size() < 2u || roadDistance.size() != stations.size())
@@ -258,13 +268,15 @@ TrimmedSweepStations TrimSweepStations(std::span<const SG::SplineStripStation> s
     const UnrolledStations road = Unroll(stations, roadDistance, roadLoopMeters);
     if (road.Stations.size() < 2u)
         return out;
-    const std::vector<SkippedInterval> skipped = SkippedIntervals(trims, roadLoopMeters);
+    // The skipped intervals point into the framed trims, so these outlive every run below.
+    const std::vector<PavingRoadTrim> framedTrims = TrimsInFrameOf(trims, placerAnchor);
+    const std::vector<SkippedInterval> skipped = SkippedIntervals(framedTrims, roadLoopMeters);
 
     if (roadLoopMeters > 0.0f)
     {
         if (skipped.empty())
         {
-            AppendRun(road, road.RoadDistance.front(), roadLoopMeters, nullptr, nullptr, invPlacerWorld, out);
+            AppendRun(road, road.RoadDistance.front(), roadLoopMeters, nullptr, nullptr, invPlacerFrame, out);
             return out;
         }
         for (size_t k = 0; k < skipped.size(); ++k)
@@ -272,7 +284,7 @@ TrimmedSweepStations TrimSweepStations(std::span<const SG::SplineStripStation> s
             const bool wraps = k + 1u == skipped.size();
             const SkippedInterval& next = skipped[wraps ? 0u : k + 1u];
             AppendRun(road, skipped[k].High, next.Low + (wraps ? roadLoopMeters : 0.0f), skipped[k].HighCap,
-                      next.LowCap, invPlacerWorld, out);
+                      next.LowCap, invPlacerFrame, out);
         }
         return out;
     }
@@ -282,14 +294,14 @@ TrimmedSweepStations TrimSweepStations(std::span<const SG::SplineStripStation> s
     for (const SkippedInterval& interval : skipped)
     {
         AppendRun(road, cursor, std::min(interval.Low, road.RoadDistance.back()), cursorCap, interval.LowCap,
-                  invPlacerWorld, out);
+                  invPlacerFrame, out);
         if (interval.High > cursor)
         {
             cursor = interval.High;
             cursorCap = interval.HighCap;
         }
     }
-    AppendRun(road, cursor, road.RoadDistance.back(), cursorCap, nullptr, invPlacerWorld, out);
+    AppendRun(road, cursor, road.RoadDistance.back(), cursorCap, nullptr, invPlacerFrame, out);
     return out;
 }
 

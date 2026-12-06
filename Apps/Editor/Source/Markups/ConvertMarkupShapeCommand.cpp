@@ -1,6 +1,7 @@
 #include "Markups/ConvertMarkupShapeCommand.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "EditorChangeNotifications.h"
@@ -9,6 +10,7 @@
 #include "Markups/MarkupRegion/MarkupRegionPort.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
+#include "SceneView/SceneViewProjection.h"
 #include "SplineECS/SplineService.h"
 
 #include <algorithm>
@@ -22,13 +24,13 @@ namespace GameEngine::Editor
 namespace
 {
 
-// The matrix that places the entity's parent in the world; the identity for a root.
-Mathematics::Matrix4x4 ParentPlacement(const ECS::World& world, ECS::EntityHandle entity)
+// The world pose of the entity's parent; none for a root.
+std::optional<Components::WorldTransform> ParentPose(const ECS::World& world, ECS::EntityHandle entity)
 {
     const auto* parent = world.GetComponent<Components::Parent>(entity);
     if (!parent || !world.IsValid(parent->Entity))
-        return Mathematics::Matrix4x4::Identity();
-    return MarkupPlacement(world, parent->Entity);
+        return std::nullopt;
+    return MarkupPose(world, parent->Entity);
 }
 
 } // namespace
@@ -64,20 +66,22 @@ ConvertMarkupShapeCommand::~ConvertMarkupShapeCommand()
 
 void ConvertMarkupShapeCommand::MakeShape()
 {
-    const Mathematics::Matrix4x4 parent = ParentPlacement(m_World, m_Entity);
+    const std::optional<Components::WorldTransform> parent = ParentPose(m_World, m_Entity);
+    const Components::WorldTransform* parentPose = parent ? &*parent : nullptr;
     if (const auto* region = std::get_if<ConvertedRegion>(&m_Shape))
     {
-        // The region stands where the volume's base stood.
-        const Mathematics::Vector3 worldBefore = m_WorldBefore.GetPosition() - Mathematics::WorldPosition{};
+        // The region stands where the volume's base stood. The volume is read in the sector of its position,
+        // the world origin in sector (0,0,0).
+        const Mathematics::WorldPosition frame = SceneTools::PointerAnchorOf(m_WorldBefore.GetPosition());
+        const Mathematics::Vector3 inFrame = m_WorldBefore.GetPosition() - frame;
         const std::optional<MarkupWorldVolume> volume =
-            MarkupWorldVolumeFromMatrix(m_VolumeBefore.Shape, m_WorldBefore.ToMatrix4x4(worldBefore));
-        const float32 baseY = volume ? 2.0f * volume->Center.y - volume->TopY : worldBefore.y;
-        const RegionPlacement placement = NewRegionPlacement(region->Knots, parent, baseY);
+            MarkupWorldVolumeFromMatrix(m_VolumeBefore.Shape, frame, m_WorldBefore.ToMatrix4x4(inFrame));
+        const float64 baseY = frame.Y + (volume ? 2.0f * volume->FrameCenter.y - volume->FrameTopY : inFrame.y);
+        const RegionPlacement placement = NewRegionPlacement(region->Outline, parentPose, baseY);
         m_TransformAfter = placement.Local;
         m_WorldAfter = placement.World;
         m_World.AddComponentImmediate(m_Entity, m_TransformAfter);
-        AddRegionParts(m_World, m_Entity, m_WorldAfter.ToMatrix4x4(m_WorldAfter.GetPosition() - Mathematics::WorldPosition{}),
-                       region->Knots, region->Type, region->ExtrudeHeight);
+        AddRegionParts(m_World, m_Entity, m_WorldAfter, region->Outline, region->Type, region->ExtrudeHeight);
         m_Region = *m_World.GetComponent<Components::MarkupRegion>(m_Entity);
         m_IsRegion = true;
     }
@@ -85,12 +89,11 @@ void ConvertMarkupShapeCommand::MakeShape()
     {
         const ConvertedPath& path = std::get<ConvertedPath>(m_Shape);
         const Components::Transform placed = NewPathPlacement(path.Points);
-        const Mathematics::Matrix4x4 placedMatrix = placed.ToMatrix4x4(placed.GetPosition() - Mathematics::WorldPosition{});
-        m_TransformAfter = Components::Transform::FromMatrix4x4(Mathematics::Inverse(parent) * placedMatrix);
         m_WorldAfter.Position = placed.Position;
         m_WorldAfter.Basis = placed.Basis;
+        m_TransformAfter = Components::LocalTransformUnder(m_WorldAfter, parentPose);
         m_World.AddComponentImmediate(m_Entity, m_TransformAfter);
-        AddPathParts(m_World, m_Entity, placedMatrix, path.Points, path.Type);
+        AddPathParts(m_World, m_Entity, m_WorldAfter, path.Points, path.Type);
     }
     m_Spline = *m_World.GetComponent<Components::SplineComponent>(m_Entity);
     m_Made = true;

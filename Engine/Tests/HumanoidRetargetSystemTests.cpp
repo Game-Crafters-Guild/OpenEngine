@@ -44,10 +44,12 @@
 #include "Engine/Rendering/RetargetSubmission.h"
 
 #include "Assets/AnimationClip.h"
+#include "Assets/ModelAsset.h"
 #include "AssetCore/AssetEvents.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
 
+#include "Memory/AllocationCountScope.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
 
@@ -100,8 +102,8 @@ uint32 CreateSyntheticSkeleton()
     skel->JointNodes = { 0, 1 };
     // Bone names get hashed when ResolveBoneIndex runs; populate so the
     // CPU sample path's name resolution works.
-    skel->BoneNameLookup[HashStringId("Hips")] = 0;
-    skel->BoneNameLookup[HashStringId("Spine")] = 1;
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Hips"), 0);
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Spine"), 1);
     return id;
 }
 
@@ -214,8 +216,8 @@ TEST_F(HumanoidRetargetSystemTest, EndToEnd_CPUEvaluatePopulatesSkinMatrices)
     PopulateMinimalRig(srcRig);
     PopulateMinimalRig(tgtRig);
     RetargetMap map(GUID::Generate(), std::filesystem::path("test://map.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     uint32 clipIndex = RegisterSyntheticClip();
@@ -310,8 +312,8 @@ TEST_F(HumanoidRetargetSystemTest, LayeredBlend_RetargetNodeOverlayProducesPose)
     PopulateMinimalRig(srcRig);
     PopulateMinimalRig(tgtRig);
     RetargetMap map(GUID::Generate(), std::filesystem::path("test://map.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     // Source pose: identity for Hips, 30 deg X for Spine.
@@ -394,8 +396,8 @@ TEST_F(HumanoidRetargetSystemTest, SameRigCoexistence_BothPathsProducePalettes)
     PopulateMinimalRig(srcRig);
     PopulateMinimalRig(tgtRig);
     RetargetMap map(GUID::Generate(), std::filesystem::path("test://mapA.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     uint32 clipIdxA = RegisterSyntheticClip();
@@ -462,8 +464,8 @@ TEST_F(HumanoidRetargetSystemTest, HotReloadRace_NoCrashNoTorn)
     PopulateMinimalRig(srcRig);
     PopulateMinimalRig(tgtRig);
     RetargetMap map(GUID::Generate(), std::filesystem::path("test://map.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     uint32 clipIndex = RegisterSyntheticClip();
@@ -582,8 +584,8 @@ TEST_F(HumanoidRetargetSystemTest, EntityDestroy_FreesRuntimeAndPrunesCharacterE
     PopulateMinimalRig(srcRig);
     PopulateMinimalRig(tgtRig);
     RetargetMap map(GUID::Generate(), std::filesystem::path("test://map.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     const uint32 baseline = BaselineRuntimeCount();
@@ -653,9 +655,9 @@ TEST_F(HumanoidRetargetSystemTest, EntityDestroy_FreesRuntimeAndPrunesCharacterE
             << " — prune loop didn't fire after ReleaseRuntime";
     }
 
-    // Re-spawning N entities should reuse the freed slot IDs (high-water
-    // mark stays where it was). This is the SkeletonStore free-list working,
-    // independently confirmed in SkeletonStoreRuntimeTests.
+    // Re-spawning N entities after frame-boundary reclaim reuses the freed slot IDs
+    // (high-water mark stays where it was).
+    skStore.ReclaimRetiredRuntimes();
     const uint32 hwmAfterFree = static_cast<uint32>(skStore.GetRuntimeHighWaterMark());
     std::vector<uint32> reused;
     reused.reserve(kEntityCount);
@@ -738,8 +740,8 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_ReleaseOnAssetUnload)
     PopulateMinimalRig(tgtRig);
     GUID mapGuid = GUID::Generate();
     RetargetMap map(mapGuid, std::filesystem::path("test://map.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     StoredPoseProvider provider;
@@ -824,8 +826,8 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_SharedClip_NotReleasedByMapUnloa
     PopulateMinimalRig(srcRigA);
     PopulateMinimalRig(tgtRigA);
     RetargetMap mapA(mapAGuid, std::filesystem::path("test://mapA.json"));
-    mapA.SetSourceRigRef(srcRigA.GetGUID());
-    mapA.SetTargetRigRef(tgtRigA.GetGUID());
+    mapA.SetSourceModelRef(::GameEngine::GUID::Generate());
+    mapA.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRigA, tgtRigA, mapA);
     RetargetNode nodeA;
     nodeA.Configure(&providerA, &srcRigA, &tgtRigA, &mapA);
@@ -836,8 +838,8 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_SharedClip_NotReleasedByMapUnloa
     PopulateMinimalRig(srcRigB);
     PopulateMinimalRig(tgtRigB);
     RetargetMap mapB(mapBGuid, std::filesystem::path("test://mapB.json"));
-    mapB.SetSourceRigRef(srcRigB.GetGUID());
-    mapB.SetTargetRigRef(tgtRigB.GetGUID());
+    mapB.SetSourceModelRef(::GameEngine::GUID::Generate());
+    mapB.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRigB, tgtRigB, mapB);
     RetargetNode nodeB;
     nodeB.Configure(&providerB, &srcRigB, &tgtRigB, &mapB);
@@ -878,4 +880,146 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_SharedClip_NotReleasedByMapUnloa
     store.BeginFrame(0);
     EXPECT_EQ(store.ResolveClipIdx(clipGuid), kRetargetInvalidIndex);
     EXPECT_EQ(store.ResolveRigPairIdx(mapBGuid), rigIdxB);
+}
+
+namespace
+{
+// Begins a frame, registers the runtimes 1 to runtimeCount and returns the memory requests of both.
+std::uint64_t CountRequestsOfRegisterFrame(GERender::RetargetGPUDataStore& store, uint32& frame, uint32 runtimeCount)
+{
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    store.BeginFrame(frame++);
+    for (uint32 runtimeId = 1; runtimeId <= runtimeCount; ++runtimeId)
+        store.RegisterHandledRuntime(runtimeId);
+    return scope.Count();
+}
+} // namespace
+
+// The store registers each GPU-retargeted runtime once a frame. Once warm, a frame of
+// registrations asks for no memory, however many runtimes it registers, and a registration
+// lasts until the next BeginFrame.
+TEST(RetargetGPUDataStoreTest, RegisteringRuntimesEachFrameAsksNoMemoryOnceWarm)
+{
+    GERender::RetargetGPUDataStore store;
+    constexpr uint32 kMostRuntimes = 64;
+    uint32 frame = 0;
+    const std::uint64_t cold = CountRequestsOfRegisterFrame(store, frame, kMostRuntimes);
+    const std::uint64_t few = CountRequestsOfRegisterFrame(store, frame, 8);
+    const std::uint64_t many = CountRequestsOfRegisterFrame(store, frame, kMostRuntimes);
+    EXPECT_GT(cold, 0u) << "the first frame grows the entries";
+    EXPECT_EQ(few, 0u);
+    EXPECT_EQ(many, few) << "the requests of a frame grow with the number of GPU-retargeted runtimes";
+
+    EXPECT_TRUE(store.IsRetargetGPUHandled(kMostRuntimes));
+    EXPECT_FALSE(store.IsRetargetGPUHandled(kMostRuntimes + 1));
+    store.BeginFrame(frame++);
+    EXPECT_FALSE(store.IsRetargetGPUHandled(1)) << "a registration must not outlive its frame";
+    store.RegisterHandledRuntime(kMostRuntimes + 8);
+    EXPECT_FALSE(store.IsRetargetGPUHandled(kMostRuntimes + 1)) << "a registration of a new highest runtime registers none below it";
+}
+
+namespace GameEngine::Engine::Renderer
+{
+struct HumanoidRetargetSystemTestAccess
+{
+    static void SeedCachedAssets(HumanoidRetargetSystem& system,
+                                 const GUID& mapGuid,
+                                 const Animation::RetargetMap* map,
+                                 const GUID& srcModelGuid,
+                                 std::shared_ptr<const Animation::HumanoidRig> srcRig,
+                                 const GUID& tgtModelGuid,
+                                 std::shared_ptr<const Animation::HumanoidRig> tgtRig)
+    {
+        system.m_MapCache[mapGuid] = map;
+        system.m_RigCache[ModelAsset::DeriveHumanoidRigGuid(srcModelGuid)] = std::move(srcRig);
+        system.m_RigCache[ModelAsset::DeriveHumanoidRigGuid(tgtModelGuid)] = std::move(tgtRig);
+    }
+};
+} // namespace GameEngine::Engine::Renderer
+
+// Once a set of retargeted characters has warmed up (cached rigs, built RetargetNode,
+// sized scratch and output buffers), steady-frame Update calls must not allocate on the heap.
+TEST_F(HumanoidRetargetSystemTest, WarmUpdateAsksNoMemoryForRetargetedCharacters)
+{
+    auto& skStore = GERender::SkeletonStore::Instance();
+
+    const uint32 srcSkelId = CreateSyntheticSkeleton();
+    const uint32 tgtSkelId = CreateSyntheticSkeleton();
+    ASSERT_NE(srcSkelId, 0u);
+    ASSERT_NE(tgtSkelId, 0u);
+
+    const GUID srcModelGuid = GUID::Generate();
+    const GUID tgtModelGuid = GUID::Generate();
+    auto srcRig = std::make_shared<HumanoidRig>(GUID::Generate(), std::filesystem::path("test://srcRig.json"));
+    auto tgtRig = std::make_shared<HumanoidRig>(GUID::Generate(), std::filesystem::path("test://tgtRig.json"));
+    PopulateMinimalRig(*srcRig);
+    PopulateMinimalRig(*tgtRig);
+
+    const GUID mapGuid = GUID::Generate();
+    RetargetMap map(mapGuid, std::filesystem::path("test://map.json"));
+    map.SetSourceModelRef(srcModelGuid);
+    map.SetTargetModelRef(tgtModelGuid);
+    AutoCreateRetargetMap(*srcRig, *tgtRig, map);
+
+    const uint32 clipIndex = RegisterSyntheticClip();
+    ASSERT_NE(clipIndex, 0u);
+
+    ECS::World world(nullptr);
+    constexpr uint32 kCharacterCount = 4;
+    std::vector<uint32> runtimeIds;
+    runtimeIds.reserve(kCharacterCount);
+
+    for (uint32 i = 0; i < kCharacterCount; ++i)
+    {
+        const uint32 rt = skStore.CreateRuntime(tgtSkelId);
+        ASSERT_NE(rt, 0u);
+        runtimeIds.push_back(rt);
+
+        ECS::ComponentBundle bundle;
+        GameEngine::Components::SkeletonRef sref{};
+        sref.skeletonId = tgtSkelId;
+        sref.runtimeId  = rt;
+        bundle.Add(sref);
+
+        GameEngine::Components::HumanoidRetargeterComponent rc;
+        rc.Map.Set(mapGuid);
+        rc.SourceClipIndex  = clipIndex;
+        rc.SourceSkeletonId = srcSkelId;
+        rc.ClipTimeSeconds  = 0.1f * static_cast<float>(i);
+        rc.Speed            = 1.0f;
+        rc.Loop             = true;
+        bundle.Add(rc);
+
+        world.CreateFromBundleHandle(bundle);
+    }
+    world.ProcessCommands();
+
+    GERender::HumanoidRetargetSystem sys(/*renderServices=*/nullptr);
+    GERender::HumanoidRetargetSystemTestAccess::SeedCachedAssets(
+        sys, mapGuid, &map, srcModelGuid, srcRig, tgtModelGuid, tgtRig);
+
+    // Warm-up frames populate m_Characters, build CpuNode, and size workspace/output buffers.
+    sys.Update(world, 1.0f / 60.0f);
+    sys.Update(world, 1.0f / 60.0f);
+
+    std::uint64_t warmAllocs = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int frame = 0; frame < 4; ++frame)
+            sys.Update(world, 1.0f / 60.0f);
+        warmAllocs = scope.Count();
+    }
+
+    EXPECT_EQ(warmAllocs, 0u)
+        << "warm HumanoidRetargetSystem::Update allocated on the heap";
+
+    // Confirm retarget evaluation actually wrote rotated Spine skin matrices.
+    for (uint32 rt : runtimeIds)
+    {
+        auto* runtime = skStore.GetRuntime(rt);
+        ASSERT_NE(runtime, nullptr);
+        ASSERT_GE(runtime->CompactSkinMatrices.size(), 2u * 16u);
+        EXPECT_TRUE(MatrixIsNonIdentity(&runtime->CompactSkinMatrices[16]));
+        skStore.ReleaseRuntime(rt);
+    }
 }

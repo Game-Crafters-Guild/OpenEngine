@@ -22,6 +22,8 @@ struct GameViewPointerLockInputs
     bool EscapePressed = false;
     /// The Game View's viewport was pressed since the last frame.
     bool GameViewPressed = false;
+    /// The editor refuses every pointer lock that a game asks for, for the whole run (--refuse-pointer-lock).
+    bool Refused = false;
 };
 
 /// The grant rule's state, carried from frame to frame.
@@ -35,12 +37,9 @@ struct GameViewPointerLockState
     bool HandedBack = false;
 };
 
-/// One frame of the grant rule. The pointer is locked while play runs unpaused,
-/// the game asks, the Game View is the active tab of a focused window and the
-/// pointer was not handed back. Escape or a focus loss while locked hands it
-/// back; a press on the Game View returns it. A withdrawn request, a pause or a
-/// stop ends the hand-back, so a new request, or resuming play, is a return to
-/// the game.
+/// One frame of the grant rule: the pointer is locked while the run does not refuse it, play runs
+/// unpaused, the game asks, the Game View is the active tab of a focused window and nothing handed it back.
+/// Escape or a focus loss hands it back; a press on the Game View, a withdrawn request, a pause or a stop ends that.
 GameViewPointerLockState NextGameViewPointerLockState(GameViewPointerLockState state,
                                                       const GameViewPointerLockInputs& inputs);
 

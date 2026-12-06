@@ -30,36 +30,20 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Passes/TonemapPass.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
 
+#include "../Modules/Rendering/Tests/ScopedEnvVar.h"
 #include "TestDeviceHelper.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
+using GameEngine::Rendering::Tests::ScopedEnvVar;
 
 namespace
 {
-void SetEnvVar(const char* key, const char* value)
-{
-#if defined(_WIN32)
-    _putenv_s(key, value);
-#else
-    setenv(key, value, 1);
-#endif
-}
-void UnsetEnvVar(const char* key)
-{
-#if defined(_WIN32)
-    _putenv_s(key, "");
-#else
-    unsetenv(key);
-#endif
-}
-
 // A trivial device frame (BeginFrame + empty graphics submit + Present). The
 // injected loss fires on a graphics submit; TickDeviceRecovery (called every tick
 // before BeginFrame, mirroring the render loop) drives the rebuild retry — the M3
@@ -114,13 +98,10 @@ Mesh MakeTriangleMesh()
 
 TEST(RenderServicesDeviceRecovery, ReprovisionsRenderServicesOwnedSystems)
 {
-    SetEnvVar("GE_VK_FORCE_DEVICE_LOST", "2");
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
     auto device = CreateVulkanDeviceFast();
     if (!device)
-    {
-        UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
         GTEST_SKIP() << "No Vulkan device available";
-    }
 
     RenderServices rs;
     ASSERT_TRUE(rs.Initialize(device.get()));
@@ -268,7 +249,6 @@ TEST(RenderServicesDeviceRecovery, ReprovisionsRenderServicesOwnedSystems)
 
     rs.Shutdown();
     device->Shutdown();
-    UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
 }
 
 // Per-view light UBO across an in-place rebuild.
@@ -286,13 +266,10 @@ TEST(RenderServicesDeviceRecovery, ReprovisionsRenderServicesOwnedSystems)
 // the process.
 TEST(RenderServicesDeviceRecovery, PerViewLightBufferIsForgottenSoItIsRecreatedAfterRebuild)
 {
-    SetEnvVar("GE_VK_FORCE_DEVICE_LOST", "2");
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
     auto device = CreateVulkanDeviceFast();
     if (!device)
-    {
-        UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
         GTEST_SKIP() << "No Vulkan device available";
-    }
 
     RenderServices rs;
     ASSERT_TRUE(rs.Initialize(device.get()));
@@ -339,7 +316,6 @@ TEST(RenderServicesDeviceRecovery, PerViewLightBufferIsForgottenSoItIsRecreatedA
 
     rs.Shutdown();
     device->Shutdown();
-    UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
 }
 
 // Per-view draw streams across an in-place rebuild (#2867).
@@ -351,13 +327,10 @@ TEST(RenderServicesDeviceRecovery, PerViewLightBufferIsForgottenSoItIsRecreatedA
 // the lost device once after every recovery, dropping eight descriptor writes.
 TEST(RenderServicesDeviceRecovery, PerViewDrawStreamsAreForgottenAtRebuild)
 {
-    SetEnvVar("GE_VK_FORCE_DEVICE_LOST", "2");
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
     auto device = CreateVulkanDeviceFast();
     if (!device)
-    {
-        UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
         GTEST_SKIP() << "No Vulkan device available";
-    }
 
     RenderServices rs;
     ASSERT_TRUE(rs.Initialize(device.get()));
@@ -382,7 +355,6 @@ TEST(RenderServicesDeviceRecovery, PerViewDrawStreamsAreForgottenAtRebuild)
 
     rs.Shutdown();
     device->Shutdown();
-    UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
 }
 
 // Readback tickets across an in-place rebuild — the editor's post-rebuild
@@ -399,13 +371,10 @@ TEST(RenderServicesDeviceRecovery, ReadbackTicketsAcrossDeviceRebuild)
     // Frame ordinals are device BeginFrame counts (1-based): frames 1-2 carry
     // the control and in-flight ticket frames; the loss fires on the first
     // graphics submit at or after device frame 4 (a plain drive frame).
-    SetEnvVar("GE_VK_FORCE_DEVICE_LOST", "4");
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "4");
     auto device = CreateVulkanDeviceFast();
     if (!device)
-    {
-        UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
         GTEST_SKIP() << "No Vulkan device available";
-    }
     {
         RenderGraph::RGResourcePool persistent(device.get());
         RenderGraph::RGTransientPool transient(device.get());
@@ -499,7 +468,6 @@ TEST(RenderServicesDeviceRecovery, ReadbackTicketsAcrossDeviceRebuild)
         }
     }
     device->Shutdown();
-    UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
 }
 
 // Acceleration structures across an in-place rebuild (#2758).
@@ -513,11 +481,12 @@ TEST(RenderServicesDeviceRecovery, ReadbackTicketsAcrossDeviceRebuild)
 // survivor aborts the test, and GE_VK_VALIDATION_ASSERT=0 reads the counts.
 TEST(RenderServicesDeviceRecovery, AccelerationStructuresAreReleasedWithTheLostDevice)
 {
-    SetEnvVar("GE_VK_FORCE_DEVICE_LOST", "2");
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
     DeviceDesc desc{};
     desc.preferredAPI = GraphicsAPI::Vulkan;
     desc.enableDebugLayer = true;
     desc.enableDynamicRendering = true;
+    desc.allowFaultInjectionFromEnvironment = true;
     auto device = DeviceFactory::CreateDevice(desc);
     if (device && !device->Initialize(desc))
         device.reset();
@@ -525,7 +494,6 @@ TEST(RenderServicesDeviceRecovery, AccelerationStructuresAreReleasedWithTheLostD
     {
         if (device)
             device->Shutdown();
-        UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
         GTEST_SKIP() << "needs a Vulkan device with ray query and the validation layer";
     }
 
@@ -613,7 +581,6 @@ TEST(RenderServicesDeviceRecovery, AccelerationStructuresAreReleasedWithTheLostD
     sceneAS->ReleaseTlasChannel(channel);
     rs.Shutdown();
     device->Shutdown();
-    UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
 }
 
 namespace
@@ -642,13 +609,10 @@ void DeclareStagingOutput(IDevice& device, StagingView& view)
 // new one on the next declared frame.
 TEST(RenderServicesDeviceRecovery, StagingViewOutputIsForgottenAndRecreatedAfterRebuild)
 {
-    SetEnvVar("GE_VK_FORCE_DEVICE_LOST", "2");
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
     auto device = CreateVulkanDeviceFast();
     if (!device)
-    {
-        UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
         GTEST_SKIP() << "No Vulkan device available";
-    }
 
     RenderServices rs;
     ASSERT_TRUE(rs.Initialize(device.get()));
@@ -680,5 +644,119 @@ TEST(RenderServicesDeviceRecovery, StagingViewOutputIsForgottenAndRecreatedAfter
     }
     rs.Shutdown();
     device->Shutdown();
-    UnsetEnvVar("GE_VK_FORCE_DEVICE_LOST");
+}
+
+// A device outlives a RenderServices that shut down on it, and a second RenderServices starts on
+// that device. Only the live one may be called on a rebuild: its re-provision is what returns the
+// device to Healthy. The first stays in scope until the end, so a call into it is defined behavior.
+TEST(RenderServicesDeviceRecovery, ServicesStartedAfterAnotherShutDownReprovisionOnRebuild)
+{
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices first;
+    ASSERT_TRUE(first.Initialize(device.get()));
+    first.Shutdown();
+
+    RenderServices second;
+    ASSERT_TRUE(second.Initialize(device.get()));
+
+    bool rebuilt = false;
+    for (int i = 0; i < 16 && !rebuilt; ++i)
+    {
+        RunDeviceFrame(*device);
+        rebuilt = (device->GetDeviceRebuildGeneration() != 0u);
+    }
+    ASSERT_TRUE(rebuilt) << "the injected loss should rebuild the device in place";
+    EXPECT_EQ(device->GetDeviceHealth(), DeviceHealth::Healthy)
+        << "the rebuild did not re-provision the live RenderServices; a shut-down one still held the registration";
+
+    second.Shutdown();
+    device->Shutdown();
+}
+
+// Two RenderServices live on one device, as the main window's and a floating window's do. The rebuild must
+// re-provision both: each forgets its dead per-view light buffer and creates it again on the next write.
+TEST(RenderServicesDeviceRecovery, EveryLiveRenderServicesOnTheDeviceReprovisionsOnRebuild)
+{
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices mainWindow;
+    ASSERT_TRUE(mainWindow.Initialize(device.get()));
+    RenderServices floatingWindow;
+    ASSERT_TRUE(floatingWindow.Initialize(device.get()));
+
+    RenderServices* const services[] = {&mainWindow, &floatingWindow};
+    Rendering::ViewId views[2] = {};
+    for (size_t i = 0; i < 2; ++i)
+    {
+        views[i] = services[i]->Views().AllocateView("TwoServicesRebuildTestView", Rendering::CameraId{});
+        services[i]->WriteViewLightBuffer(views[i]);
+        ASSERT_TRUE(services[i]->Views().FindPerView(views[i])->HasLiveLightBuffer())
+            << "the fixture must have created a light buffer in RenderServices " << i;
+    }
+
+    bool rebuilt = false;
+    for (int i = 0; i < 16 && !rebuilt; ++i)
+    {
+        RunDeviceFrame(*device);
+        rebuilt = (device->GetDeviceRebuildGeneration() != 0u);
+    }
+    ASSERT_TRUE(rebuilt) << "the injected loss should rebuild the device in place";
+    ASSERT_EQ(device->GetDeviceHealth(), DeviceHealth::Healthy);
+
+    ASSERT_TRUE(device->BeginFrame());
+    for (size_t i = 0; i < 2; ++i)
+    {
+        EXPECT_FALSE(services[i]->Views().FindPerView(views[i])->HasLiveLightBuffer())
+            << "RenderServices " << i << " was not re-provisioned: it still holds a handle of the dead device";
+        services[i]->WriteViewLightBuffer(views[i]);
+        EXPECT_TRUE(services[i]->Views().FindPerView(views[i])->HasLiveLightBuffer())
+            << "RenderServices " << i << " did not create its light buffer on the live device";
+    }
+
+    floatingWindow.Shutdown();
+    mainWindow.Shutdown();
+    device->Shutdown();
+}
+
+// A device-rebuilt callback resets a later registration during the rebuild: the reset one is not called.
+// The callback also registers from inside the call, which deadlocks if the invoke holds the registration lock.
+TEST(RenderServicesDeviceRecovery, RegistrationResetDuringTheRebuildIsNotCalled)
+{
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    ScopedSubscription resetDuringRebuild;
+    ScopedSubscription registeredDuringRebuild;
+    bool resetOneCalled = false;
+    const ScopedSubscription resetter = device->RegisterDeviceRebuiltCallback(
+        [&resetDuringRebuild, &registeredDuringRebuild](IDevice* rebuilt)
+        {
+            resetDuringRebuild.Reset();
+            registeredDuringRebuild = rebuilt->RegisterDeviceRebuiltCallback([](IDevice*) {});
+        });
+    resetDuringRebuild = device->RegisterDeviceRebuiltCallback([&resetOneCalled](IDevice*) { resetOneCalled = true; });
+    ASSERT_TRUE(resetDuringRebuild);
+
+    // No RenderServices is registered, so the device parks at AwaitingReprovision.
+    bool reachedAwaiting = false;
+    for (int i = 0; i < 12 && !reachedAwaiting; ++i)
+    {
+        RunDeviceFrame(*device);
+        reachedAwaiting = (device->GetDeviceHealth() == DeviceHealth::AwaitingReprovision);
+    }
+    ASSERT_TRUE(reachedAwaiting) << "the injected loss should rebuild the device in place";
+    EXPECT_TRUE(registeredDuringRebuild) << "the resetting callback did not run";
+    EXPECT_FALSE(resetOneCalled) << "a registration reset during the rebuild was still called";
+
+    device->NotifyReprovisionComplete();
+    device->Shutdown();
 }

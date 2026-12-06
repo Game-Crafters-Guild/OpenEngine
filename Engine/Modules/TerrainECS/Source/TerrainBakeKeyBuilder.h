@@ -11,7 +11,7 @@ namespace GameEngine::TerrainECS
 /// Version of a terrain's modifier bake output. Bump it with every change that can alter a baked
 /// height or splat texel for the same inputs. It seeds every bake key, so a bump makes every stored
 /// surface page a miss.
-inline constexpr uint32 kTerrainBakeVersion = 8u;
+inline constexpr uint32 kTerrainBakeVersion = 13u;
 
 /// A terrain bake's content key: FNV-1a 64 over the bytes fed in, in order, seeded with
 /// kTerrainBakeVersion. Feed only portable content (authored values, payload and asset bytes), never

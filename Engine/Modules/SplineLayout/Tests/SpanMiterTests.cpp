@@ -145,9 +145,8 @@ FenceLayoutResult BareCorner(const FencePieceBounds& piece, float32 degrees)
 // Local to world through the transform the controller emits.
 V3 ToWorld(const FenceSpan& span, const FencePieceBounds& piece, const V3& local)
 {
-    static const float32 kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     Components::Transform t{};
-    WriteParentLocalPose(t, SplineLayout::InvertPlacerWorld(kIdentity), span.Pose, piece.Axis(),
+    WriteParentLocalPose(t, SplineLayout::InvertPlacerWorld(Mathematics::Matrix4x4::Identity()), span.Pose, piece.Axis(),
                          span.LengthScale);
     return t.ToMatrix4x4(t.GetPosition() - Mathematics::WorldPosition{}).TransformPoint(local);
 }

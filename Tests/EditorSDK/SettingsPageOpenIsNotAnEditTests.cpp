@@ -4,6 +4,7 @@
 #include "Editor/Settings/DynamicResolutionProjectSettings.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/GameUIScaleSettingsPage.h"
+#include "Editor/Settings/Render/RenderProjectSettings.h"
 #include "Editor/Settings/LodSettingsPage.h"
 #include "Editor/Settings/SettingsStore.h"
 
@@ -195,6 +196,7 @@ TEST_F(SettingsPageOpenIsNotAnEditTest, SeedingRegisteredProjectFieldsLeavesStor
 {
     Editor::RegisterLodSettingsCategory();
     Editor::RegisterGameUIScaleSettingsCategory();
+    Editor::RegisterAntiAliasingSettingsCategory({});
     WriteSettings(kSeedWithLodBlock);
 
     const FileSnapshot before = Snapshot(SettingsFile());
@@ -217,6 +219,7 @@ TEST_F(SettingsPageOpenIsNotAnEditTest, SeedingRegisteredProjectFieldsMaterializ
 {
     Editor::RegisterLodSettingsCategory();
     Editor::RegisterGameUIScaleSettingsCategory();
+    Editor::RegisterAntiAliasingSettingsCategory({});
     WriteSettings(kSeedWithoutLodBlock);
 
     const FileSnapshot before = Snapshot(SettingsFile());

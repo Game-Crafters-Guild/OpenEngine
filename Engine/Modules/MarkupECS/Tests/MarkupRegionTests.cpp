@@ -132,7 +132,7 @@ class MarkupRegionTest : public ::testing::Test
     {
         const std::optional<MarkupRegionArea> area = MarkupRegionArea::Read(World, region);
         EXPECT_TRUE(area.has_value());
-        return area && area->Contains(Vector2(x, z));
+        return area && area->Contains(Mathematics::WorldPosition{x, 0.0, z});
     }
 
     ECS::World World;
@@ -354,8 +354,8 @@ TEST_F(MarkupRegionTest, ABoxFootprintIsItsRotatedOutlineFromAbove)
     ASSERT_TRUE(footprint.has_value());
     EXPECT_EQ(footprint->Ring.size(), 4u);
     // A 20 m square turned 45 degrees reaches 14.1 m along the axes and not 10 m along the diagonal.
-    EXPECT_TRUE(footprint->Contains(Vector2(13.5f, 0.0f)));
-    EXPECT_FALSE(footprint->Contains(Vector2(8.0f, 8.0f)));
+    EXPECT_TRUE(footprint->Contains(Mathematics::WorldPosition{13.5, 0.0, 0.0}));
+    EXPECT_FALSE(footprint->Contains(Mathematics::WorldPosition{8.0, 0.0, 8.0}));
 
     // Tipped 90 degrees about x, a 20 x 4 x 2 box lies 4 m deep on the ground: its outline from
     // above takes the top corners as well as the bottom ones.
@@ -365,9 +365,86 @@ TEST_F(MarkupRegionTest, ABoxFootprintIsItsRotatedOutlineFromAbove)
     World.GetComponentForWrite<Components::WorldTransform>(box)->Basis = tipped.Basis;
     const std::optional<MarkupECS::MarkupFootprint> lying = MarkupECS::ReadMarkupFootprint(World, box);
     ASSERT_TRUE(lying.has_value());
-    EXPECT_TRUE(lying->Contains(Vector2(0.0f, 1.5f)));
-    EXPECT_TRUE(lying->Contains(Vector2(0.0f, -1.5f)));
-    EXPECT_FALSE(lying->Contains(Vector2(0.0f, 2.5f)));
+    EXPECT_TRUE(lying->Contains(Mathematics::WorldPosition{0.0, 0.0, 1.5}));
+    EXPECT_TRUE(lying->Contains(Mathematics::WorldPosition{0.0, 0.0, -1.5}));
+    EXPECT_FALSE(lying->Contains(Mathematics::WorldPosition{0.0, 0.0, 2.5}));
+}
+
+// 300 km out a float steps by 31.25 mm: a 10 mm move there changes the footprint key, so the
+// displays of the regions that list the box build again.
+TEST_F(MarkupRegionTest, A10MmMove300KmOutChangesTheFootprintKey)
+{
+    const ECS::EntityHandle box =
+        AddVolume(Components::MarkupVolumeShape::Box, Vector3(0.0f, 0.0f, 0.0f), Vector3(4.0f, 4.0f, 4.0f));
+    World.GetComponentForWrite<Components::WorldTransform>(box)->Position =
+        Mathematics::WorldPosition{300000.0, 2.0, 299999.987};
+    const MarkupECS::MarkupFootprintKey before = MarkupECS::ReadMarkupFootprintKey(World, box);
+    World.GetComponentForWrite<Components::WorldTransform>(box)->Position.X = 300000.010;
+    EXPECT_FALSE(MarkupECS::ReadMarkupFootprintKey(World, box) == before);
+}
+
+// Within 16,384 m of the origin a footprint keeps its 32-bit world values, also outside sector 0:
+// the ring of an axis-aligned 4 m box at (10000.3, 2, -9000.7) has anchor 0 and is the 32-bit
+// center plus and minus 2 m, bit for bit.
+TEST_F(MarkupRegionTest, AFootprintNearTheOriginKeepsIts32BitWorldValues)
+{
+    const ECS::EntityHandle box =
+        AddVolume(Components::MarkupVolumeShape::Box, Vector3(0.0f, 0.0f, 0.0f), Vector3(4.0f, 4.0f, 4.0f));
+    World.GetComponentForWrite<Components::WorldTransform>(box)->Position =
+        Mathematics::WorldPosition{10000.3, 2.0, -9000.7};
+    const std::optional<MarkupECS::MarkupFootprint> footprint = MarkupECS::ReadMarkupFootprint(World, box);
+    ASSERT_TRUE(footprint.has_value());
+    EXPECT_EQ(footprint->Anchor, Mathematics::WorldPosition{});
+    const float32 x = static_cast<float32>(10000.3);
+    const float32 z = static_cast<float32>(-9000.7);
+    const Vector2 corners[] = {{x - 2.0f, z - 2.0f}, {x + 2.0f, z - 2.0f}, {x + 2.0f, z + 2.0f}, {x - 2.0f, z + 2.0f}};
+    ASSERT_EQ(footprint->Ring.size(), 4u);
+    for (const Vector2& corner : corners)
+        EXPECT_NE(std::find(footprint->Ring.begin(), footprint->Ring.end(), corner), footprint->Ring.end())
+            << corner.x << ", " << corner.y;
+}
+
+// A region at x = 16,380 m (anchor 0) with a member box at x = 16,390 m (anchor 16,384 m): the
+// member's footprint moved into the region's frame stands where the box stands, and cuts it there.
+TEST_F(MarkupRegionTest, AMemberAcrossTheFrameBoundMovesIntoTheRegionsFrame)
+{
+    const ECS::EntityHandle field = AddRegion(Square(-50.0f, -50.0f, 100.0f), Vector3(16380.0f, 0.0f, 0.0f));
+    const ECS::EntityHandle well =
+        AddVolume(Components::MarkupVolumeShape::Box, Vector3(16390.0f, 0.0f, 0.0f), Vector3(4.0f, 4.0f, 4.0f));
+    SetMembers(field, {{well, MarkupMemberMode::Exclude}});
+    const std::optional<MarkupRegionArea> area = MarkupRegionArea::Read(World, field);
+    ASSERT_TRUE(area.has_value());
+    ASSERT_EQ(area->GetMembers().size(), 1u);
+    const std::optional<MarkupECS::MarkupFootprint>& member = area->GetMembers()[0].Footprint;
+    ASSERT_TRUE(member.has_value());
+    EXPECT_NE(member->Anchor, area->GetBase().Anchor);
+    const MarkupECS::MarkupFootprint moved = member->InFrameOf(area->GetBase().Anchor);
+    EXPECT_EQ(moved.Anchor, area->GetBase().Anchor);
+    EXPECT_NEAR(moved.Min.x, 16388.0f, 1e-3f);
+    EXPECT_NEAR(moved.Max.x, 16392.0f, 1e-3f);
+    EXPECT_FALSE(Inside(field, 16390.0f, 0.0f));
+    EXPECT_TRUE(Inside(field, 16370.0f, 0.0f));
+}
+
+// A member 200 km from its region keeps its own frame for the point test: points 2 mm either side
+// of each x edge of a 4 m Include box at x = 300,000.012 read right.
+TEST_F(MarkupRegionTest, AMemberFarFromItsRegionSplitsPoints2MmEitherSideOfItsEdge)
+{
+    const ECS::EntityHandle field = AddRegion(Square(-50.0f, -50.0f, 100.0f));
+    World.GetComponentForWrite<Components::WorldTransform>(field)->Position =
+        Mathematics::WorldPosition{100000.0, 0.0, 0.0};
+    const ECS::EntityHandle well =
+        AddVolume(Components::MarkupVolumeShape::Box, Vector3(0.0f, 0.0f, 0.0f), Vector3(4.0f, 4.0f, 4.0f));
+    const Mathematics::WorldPosition center{300000.012, 0.0, 0.0};
+    World.GetComponentForWrite<Components::WorldTransform>(well)->Position = center;
+    SetMembers(field, {{well, MarkupMemberMode::Include}});
+    const std::optional<MarkupRegionArea> area = MarkupRegionArea::Read(World, field);
+    ASSERT_TRUE(area.has_value());
+    for (const float64 side : {-1.0, 1.0})
+    {
+        EXPECT_TRUE(area->Contains(Mathematics::WorldPosition{center.X + side * 1.998, 0.0, 0.0})) << side;
+        EXPECT_FALSE(area->Contains(Mathematics::WorldPosition{center.X + side * 2.002, 0.0, 0.0})) << side;
+    }
 }
 
 TEST_F(MarkupRegionTest, AMemberListRefusesTheRegionItselfA33rdMemberARepeatAndAnEntityWithNoShape)
@@ -391,7 +468,11 @@ TEST_F(MarkupRegionTest, AMemberListRefusesTheRegionItselfA33rdMemberARepeatAndA
     EXPECT_NE(CheckRegionMembers(World, forest, many)->find("at most 32"), std::string::npos);
 
     const MarkupRegionMember twice[] = {{clearing, MarkupMemberMode::Exclude}, {clearing, MarkupMemberMode::Include}};
-    EXPECT_TRUE(CheckRegionMembers(World, forest, twice).has_value());
+    ASSERT_TRUE(CheckRegionMembers(World, forest, twice).has_value());
+    EXPECT_NE(CheckRegionMembers(World, forest, twice)->find("Member " + clearing.ToString() + " is listed twice"),
+              std::string::npos);
     const MarkupRegionMember stone[] = {{rock, MarkupMemberMode::Exclude}};
-    EXPECT_TRUE(CheckRegionMembers(World, forest, stone).has_value());
+    ASSERT_TRUE(CheckRegionMembers(World, forest, stone).has_value());
+    EXPECT_NE(CheckRegionMembers(World, forest, stone)->find("Member " + rock.ToString() + " is not a mark-up"),
+              std::string::npos);
 }

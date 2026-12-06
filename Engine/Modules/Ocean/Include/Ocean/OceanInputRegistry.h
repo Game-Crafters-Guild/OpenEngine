@@ -3,6 +3,8 @@
 #include "Ocean/OceanSeabedDepth.h"
 #include "Ocean/OceanTypes.h"
 
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Ocean
@@ -37,6 +39,17 @@ struct OceanInputFrameStats
     uint32 RibbonTriangles = 0;
     uint32 TypedInputs = 0;
     uint32 FoamInputs = 0;
+    // Asset loads the ocean asked the asset manager for (presets, settings, saved depth caches, FFT collision data,
+    // textures and wave spectra): one at the first use of an asset, and one when the ocean uses an asset again after a
+    // change and the asset failed to load or left memory. The notices before that use count as one change. An asset
+    // that no ocean uses is not asked for. A steady frame asks for none.
+    uint32 AssetRequests = 0;
+    // Asset loads the ocean asked for and has not taken yet. No update waits for one: a load is taken on the update
+    // after it ends, also when no ocean uses that asset any more.
+    uint32 AssetLoadsInFlight = 0;
+    // Locks of the ocean's queues of asset change reports: one for each kind of asset with a reported change. A
+    // frame with no reported change takes none.
+    uint32 AssetChangeLocks = 0;
 
     uint32 DroppedSeabeds = 0;
     uint32 DroppedSavedDepthCaches = 0;
@@ -87,7 +100,10 @@ struct OceanInputRegistryFrame
 {
     OceanInputFrameStats Stats;
 
-    std::vector<OceanSavedDepthCacheSource> SavedDepthCaches;
+    // A list that is added below is also emptied in Clear(): a system keeps one frame and fills it in each update.
+
+    // The loaded saved depth caches of the active sources.
+    std::vector<std::shared_ptr<const OceanDepthCacheAsset>> SavedDepthCaches;
     std::vector<OceanSeabedGPU> Seabeds;
     std::vector<OceanDepthContributorGPU> DepthContributors;
     std::vector<OceanFlowSourceGPU> FlowSources;
@@ -102,9 +118,30 @@ struct OceanInputRegistryFrame
     std::vector<OceanWaveImpulseGPU> DynamicWaveImpulses;
     std::vector<OceanFoamInputGPU> FoamInputs;
 
-    bool AddSavedDepthCache(const OceanSavedDepthCacheSource& source)
+    // Empties every list and resets the stats. The lists keep their storage, so a frame that is filled again in
+    // each update asks for no memory once its lists have grown.
+    void Clear()
     {
-        SavedDepthCaches.push_back(source);
+        Stats = {};
+        SavedDepthCaches.clear();
+        Seabeds.clear();
+        DepthContributors.clear();
+        FlowSources.clear();
+        FlowPolygons.clear();
+        FlowMapSources.clear();
+        WaveMaskSources.clear();
+        WaveMaskPolygons.clear();
+        WaveMaskTextureSources.clear();
+        ClipSources.clear();
+        ClipPolygons.clear();
+        AlbedoSources.clear();
+        DynamicWaveImpulses.clear();
+        FoamInputs.clear();
+    }
+
+    bool AddSavedDepthCache(std::shared_ptr<const OceanDepthCacheAsset> cache)
+    {
+        SavedDepthCaches.push_back(std::move(cache));
         return true;
     }
 

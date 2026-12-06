@@ -11,19 +11,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <numbers>
 #include <vector>
 
 #include "CBTTerrain/CBTInstance.h"
 #include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
-#include "CBTTerrain/CBTNearBias.h"
 #include "CBTTerrain/CBTSphereFaceMap.h"
 #include "CBTReliefHeightSource.h"
 #include "CBTTestHarness.h"
 #include "Mathematics/CubeFaces.h"
-#include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/Core/CommandList.h"
 
@@ -34,10 +31,7 @@ using GameEngine::Mathematics::Vector3;
 
 namespace
 {
-constexpr double kScreenW = 1600.0;
-constexpr double kScreenH = 900.0;
-constexpr double kSplitPx = 8.0; // TargetPixelError analog (matches CBTDemandAuditTests)
-constexpr double kMergePx = 4.0;
+constexpr float kSplitPx = 8.0f; // TargetPixelError analog (matches CBTDemandAuditTests)
 
 // A field of steep bumps inside a spherical cap: kBumpRiseM tall, one bump every 2 pi / kBumpFrequency
 // radians along each tangent axis (about 42 m at R = 2000).
@@ -160,44 +154,6 @@ PlanetPageFeed BuildPlanetPageFeed(const BumpField& bumps)
     std::copy(entries.begin(), entries.end(), feed.Words.begin() + kCBTPageFadeOffsetWords + slotCount);
     return feed;
 }
-
-// Screen-space frame parameters for a sphere with no closed-form relief, seen from eye toward target,
-// with the editor's demand shaping (the near bias and the demand tuning of CBTRenderFeature BuildFrameParams).
-CBTFrameParams MakeSphereEditFrameParams(float radius, uint32_t cap, const Vector3& eye, const Vector3& target,
-                                         const Vector3& up, float nearZ, float farZ)
-{
-    using namespace GameEngine::Mathematics;
-    CBTFrameParams params{};
-    params.PlanetParams[0] = radius;
-    params.PlanetParams[1] = 0.0f; // amplitude 0: the corner height is the page height alone
-    params.PlanetParams[2] = 6.0f;
-    params.PlanetParams[3] = 1.0f;
-    params.Screen[0] = static_cast<float>(kScreenW);
-    params.Screen[1] = static_cast<float>(kScreenH);
-    params.Screen[2] = static_cast<float>(kSplitPx);
-    params.Screen[3] = static_cast<float>(kMergePx);
-    params.TerrainOrigin[2] = static_cast<float>(cap);
-
-    const Matrix4x4 projection = MakePerspectiveLH_ZO_ReverseZ(1.1f, 16.0f / 9.0f, nearZ, farZ);
-    const Matrix4x4 viewProj = projection * MakeLookAtLH(eye, target, up);
-    std::memcpy(params.ViewProjRel, &viewProj.GetGLM()[0][0], sizeof(params.ViewProjRel));
-    params.CameraPos[0] = eye.x;
-    params.CameraPos[1] = eye.y;
-    params.CameraPos[2] = eye.z;
-    params.CameraPos[3] = 1.0f;
-
-    const float cameraDistance = std::sqrt(Vector3::Dot(eye, eye));
-    const CBTNearBiasRadii nearBias = ComputeNearBiasRadii(std::max(cameraDistance - radius, 1.0f));
-    params.NearBias[0] = 1.0f;
-    params.NearBias[1] = nearBias.NearRadius;
-    params.NearBias[2] = nearBias.FarRadius;
-    params.NearBias[3] = kNearBiasMaxCoarsen;
-    params.DemandTuning[0] = 0.5f;
-    params.DemandTuning[1] = 0.9f;
-    params.DemandTuning[2] = 3.0f * static_cast<float>(kSplitPx);
-    params.DemandTuning[3] = 0.9f;
-    return params;
-}
 } // namespace
 
 class CBTEditDrivenRetess : public ::testing::Test
@@ -265,7 +221,12 @@ TEST_F(CBTEditDrivenRetess, StationaryEditSettlesToOneTree)
     const float altitude = 40.0f;
     const float standoff = 300.0f;
     const Vector3 eye = surface + dir * altitude - tangent * standoff;
-    CBTFrameParams params = MakeSphereEditFrameParams(radius, cap, eye, surface, dir, 0.05f, 200000.0f);
+    // A sphere with no closed-form relief (amplitude 0: the corner height is the page height alone), with
+    // the editor's near bias and demand tuning.
+    CBTFrameParams params{};
+    WritePlanet(params, {radius, 0.0f, 6.0f, 1u});
+    WriteCameraFrame(params, {eye, surface, dir, 1.1f, 0.05f, 200000.0f, kSplitPx, cap});
+    WriteShippedSphereDemandShaping(params, 1.0f);
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;

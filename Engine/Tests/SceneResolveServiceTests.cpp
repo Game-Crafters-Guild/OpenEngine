@@ -25,6 +25,7 @@
 #include "Engine/Rendering/SceneBuildPump.h"
 #include "Engine/Rendering/SceneResolveService.h"
 #include "JobSystem/TaskHandle.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
@@ -35,7 +36,6 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -176,8 +176,8 @@ TEST_F(SceneResolveServiceTest, ASpawnWhileTheServiceIsBusyReachesItsQueue)
     EXPECT_TRUE(progress.Complete) << progress.Done << " of " << progress.Total << " done";
     EXPECT_NE(MeshHandle(*world, scene.back()), 0u);
     EXPECT_EQ(EngineResolves().Counts().ResolvedEntities, kBusyBatchEntities + 1);
-    std::cout << "[SceneResolveService] " << kBusyBatchEntities + 1 << " entities of one landed model bound over "
-              << frames << " frame(s) of " << RenderingLoop::kResolveFrameSlice.count() << " us each\n";
+    Logger::Log::Info("[SceneResolveService] {} entities of one landed model bound over {} frame(s) of {} us each",
+                      kBusyBatchEntities + 1, frames, RenderingLoop::kResolveFrameSlice.count());
 }
 
 // Only the editor's scene-open build sets IsSceneBuildPumpActive: the engine's
@@ -622,4 +622,63 @@ TEST_F(SceneResolveServiceTest, TheResolveRegistersAResidentModelsMaterialsWithS
     EXPECT_EQ(Rendering::ShaderSourceCache::FileReadsOnThisThreadForTest(), readsBefore)
         << "the main thread read a surface to register the resident model's material";
     EXPECT_EQ(DerivedMaterialSlotNames(resident), std::vector<std::string>{"flowMask"});
+}
+
+// The ready gate waits on every load the resolve asks for, so the model and the material
+// of a held entity decode in the job system's Awaited lane.
+TEST_F(SceneResolveServiceTest, TheModelAndMaterialAnEntityWaitsOnDecodeInTheAwaitedLane)
+{
+    const GUID modelGuid = RegisterHeldModel(/*fails=*/false);
+    const GUID materialGuid = RegisterHeldMaterial(/*fails=*/false);
+    ASSERT_FALSE(modelGuid.IsNull());
+    ASSERT_FALSE(materialGuid.IsNull());
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    Spawn(*world, modelGuid, materialGuid);
+    const SceneResolveBatch batch = EngineResolves().EnqueueWorld(*world, *m_Services);
+    m_Gate.Release();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!EngineResolves().IsBatchComplete(batch) && std::chrono::steady_clock::now() < deadline)
+        StepFrame();
+    ASSERT_TRUE(EngineResolves().IsBatchComplete(batch));
+    EXPECT_EQ(m_Gate.DecodeLanes(AssetType::Model), std::vector<std::string>{"Awaited"}) << "the model's decode";
+    EXPECT_EQ(m_Gate.DecodeLanes(AssetType::Material), std::vector<std::string>{"Awaited"}) << "the material's decode";
+}
+
+// A model that leaves memory while entities still wait on it is loaded again, and the
+// reload decodes in the Awaited lane too. No frame steps between the enqueue of the
+// waiting batch and the unload, so its entity waits whatever the bind speed.
+TEST_F(SceneResolveServiceTest, AModelLoadedAgainForEntitiesStillWaitingDecodesInTheAwaitedLane)
+{
+    const GUID modelGuid = RegisterHeldModel(/*fails=*/false);
+    ASSERT_FALSE(modelGuid.IsNull());
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    const ECS::EntityHandle landed = Spawn(*world, modelGuid);
+    const SceneResolveBatch firstLoad = EngineResolves().EnqueueWorld(*world, *m_Services);
+    m_Gate.Release();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!EngineResolves().IsBatchComplete(firstLoad) && std::chrono::steady_clock::now() < deadline)
+        StepFrame();
+    ASSERT_NE(MeshHandle(*world, landed), 0u) << "the model never landed";
+
+    Spawn(*world, modelGuid);
+    const SceneResolveBatch batch = EngineResolves().EnqueueWorld(*world, *m_Services);
+    ASSERT_FALSE(EngineResolves().IsBatchComplete(batch)) << "the batch bound at its enqueue, so no entity waits";
+
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    AssetMetadata metadata{};
+    ASSERT_TRUE(Registry().TryGetAssetMetadata(modelGuid, metadata));
+    (void)assets.UnloadAssetAsync(modelGuid);
+    const auto unloadDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (assets.GetAsset(modelGuid) && std::chrono::steady_clock::now() < unloadDeadline)
+        std::this_thread::yield();
+    ASSERT_EQ(assets.GetAsset(modelGuid), nullptr) << "the model was not unloaded";
+    assets.GetEventDispatcher().DispatchEvent(
+        AssetEvents::AssetReloaded(modelGuid, AssetType::Model, metadata.Path.string()));
+    while (!EngineResolves().IsBatchComplete(batch) && std::chrono::steady_clock::now() < deadline)
+        StepFrame();
+    ASSERT_TRUE(EngineResolves().IsBatchComplete(batch));
+    EXPECT_EQ(m_Gate.DecodeLanes(AssetType::Model), (std::vector<std::string>{"Awaited", "Awaited"}))
+        << "the first load's decode, then the reload's";
 }

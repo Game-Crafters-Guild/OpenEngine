@@ -2,8 +2,10 @@
 
 #include "UI/UIElement.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine::UIUtil
 {
@@ -11,6 +13,15 @@ namespace
 {
 // Assets/defaults.css gives this class `display: none`.
 constexpr const char* kHiddenClass = "hidden";
+
+// True when `name` is `prefix` followed by one or more ASCII digits.
+bool IsNumberedClass(std::string_view name, std::string_view prefix)
+{
+    if (name.size() <= prefix.size() || !name.starts_with(prefix))
+        return false;
+    return std::ranges::all_of(name.substr(prefix.size()),
+                               [](char character) { return character >= '0' && character <= '9'; });
+}
 } // namespace
 
 std::string NormalizeCssUrlPath(std::string path)
@@ -35,6 +46,24 @@ void SetClassPresent(UIElement& element, const std::string& className, bool pres
         element.AddClass(className);
     else
         element.RemoveClass(className);
+}
+
+void ReplaceNumberedClass(UIElement& element, std::string_view prefix, const std::string& className)
+{
+    const std::vector<std::string>& classes = element.GetClasses();
+    std::size_t index = 0;
+    while (index < classes.size())
+    {
+        if (classes[index] == className || !IsNumberedClass(classes[index], prefix))
+        {
+            ++index;
+            continue;
+        }
+        // RemoveClass erases this entry, so the next class moves to `index`.
+        const std::string stale = classes[index];
+        element.RemoveClass(stale);
+    }
+    element.AddClass(className);
 }
 
 } // namespace GameEngine::UIUtil

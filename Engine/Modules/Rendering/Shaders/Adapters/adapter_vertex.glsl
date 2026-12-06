@@ -159,19 +159,10 @@ layout(location = 7) out vec4 vCustom0; // ribbon endpoint colors interpolate
 flat layout(location = 7) out vec4 vCustom0;
 #endif
 
-// Per-instance flags (bit0=castShadows, bit1=receiveShadows). location 8..13 are
-// the conditional vUV2..vUV7, so this sits above them at 14.
-#ifdef GE_LOD_CROSSFADE
-flat layout(location = 14, component = 0) out uint vInstanceFlags;
-// Packed LOD-crossfade code (lod_crossfade.glsl). It shares location 14 rather
-// than taking a slot of its own: 0..15 are all occupied and 15 is the last
-// guaranteed varying slot, so a 16th would raise the hardware floor for a
-// prototype feature. Same `flat uint` interpolation as the flags it sits
-// beside, which is what makes two variables on one location legal.
-flat layout(location = 14, component = 1) out uint vLodFadeCode;
-#else
+// Instance flags (bit0=castShadows, bit1=receiveShadows) at 14, above vUV2..vUV7 at 8..13: the whole word.
+// Under GE_LOD_CROSSFADE: flag bits 0..15 and the fade code in bits 24..31 (GE_LodFadePackVarying),
+// without the world tag (flag bits 16..31): no fragment stage reads the tag.
 flat layout(location = 14) out uint vInstanceFlags;
-#endif
 
 // Render-origin-relative world position (Earth-scale precision): PRECISE small-
 // magnitude position the fragment shadow receiver projects through the rebased
@@ -392,6 +383,9 @@ layout(set = 0, binding = 12) readonly buffer BonePaletteAtlasSSBO
     vec4 rows[];
 } BonePaletteAtlas;
 
+#if defined(GE_MOTION_VECTORS) && defined(GE_INSTANCED)
+#include "../Includes/deformation_motion_skin.glsl"
+#endif
 #define GE_BONE_PALETTE_READABLE
 #include "../Includes/bone_palette.glsl"
 
@@ -408,17 +402,27 @@ void ge_ApplySkinning8(inout vec3 position, inout vec3 normal,
                        uint paletteOffset)
 {
     vec4 r0, r1, r2;
-    ge_BlendBonePaletteRows(paletteOffset, joints0, weights0, r0, r1, r2);
-
-    vec4 r0b, r1b, r2b;
-    ge_BlendBonePaletteRows(paletteOffset, joints1, weights1, r0b, r1b, r2b);
-    r0 += r0b;
-    r1 += r1b;
-    r2 += r2b;
+    ge_BlendBonePaletteRows8(paletteOffset, joints0, weights0, joints1, weights1, r0, r1, r2);
 
     vec4 ph = vec4(position, 1.0);
     position = vec3(dot(r0, ph), dot(r1, ph), dot(r2, ph));
     normal = vec3(dot(r0.xyz, normal), dot(r1.xyz, normal), dot(r2.xyz, normal));
+}
+#endif
+
+#if defined(GE_MOTION_VECTORS) && defined(GE_INSTANCED)
+// The skinned position of the previous endpoint: the vertex skinned with last frame's palette.
+// With no pose last frame both endpoints take the current pose, as in the mover lane.
+vec3 ge_PreviousSkinnedPosition(uint instanceIndex, vec3 currentSkinned)
+{
+    uint offset;
+    if (!ge_FindPreviousSkinPaletteOffset(instanceIndex, offset) || offset == GE_NO_PREV_SKIN_PALETTE)
+        return currentSkinned;
+#ifdef SKINNED_8
+    return ge_ApplyPrevBonePalettePosition8(aPosition, aJoints, aWeights, aJoints1, aWeights1, offset);
+#else
+    return ge_ApplyPrevBonePalettePosition(aPosition, aJoints, aWeights, offset);
+#endif
 }
 #endif
 #endif
@@ -438,51 +442,19 @@ void ge_ApplySkinning8(inout vec3 position, inout vec3 normal,
 
 #include "../Includes/vertex_output.glsl"
 
+// Camera-relative reconstruction + depth projection helpers (shared with the
+// depth/shadow vertex path). Requires the `Cam` CameraUBO block above. Included
+// before the modifier, which reads the relative eye (GE_CameraEyeRel).
+#include "../Includes/camera_relative.glsl"
+
 #ifdef HAS_VERTEX_OUTPUT_MODIFIER
 #include GE_VERTEX_MODIFIER_PATH
 #elif defined(HAS_VERTEX_MODIFIER)
 #include GE_VERTEX_MODIFIER_PATH
 #endif
 
-// Camera-relative reconstruction + depth projection helpers (shared with the
-// depth/shadow vertex path). Requires the `Cam` CameraUBO block above.
-#include "../Includes/camera_relative.glsl"
-
 #ifdef GE_MOTION_VECTORS
-// Emit the motion payload's previous endpoint. The argument is a position with
-// the previous endpoint's own instance transform already applied, in the
-// instance's own sector; the sector is a per-instance constant that does not
-// move between endpoints, so one offset recomposes it to the full world the
-// unjittered view-projection is built in. Mirrors the per-instance mover pass's
-// emit (taa_motion_vectors_common.glsl), which recomposes the same way.
-//
-// The raster position is NOT set here: gl_Position stays the jittered,
-// camera-relative chain every other pass rasterizes, so the motion draw covers
-// exactly the fragments the colour and depth passes covered — and that chain is
-// also what carries the CURRENT endpoint to the fragment, through gl_FragCoord.
-void ge_EmitPreviousDeformationEndpoint(vec3 prevSectorLocalWorldPos, ivec3 sector,
-                                       uint instanceIndex)
-{
-    // Per-instance validity. An instance whose rendered history broke this
-    // frame has no previous surface this endpoint could describe, and the
-    // payload's own "no usable previous" encoding is a non-positive w — so
-    // every fragment of it exports the sentinel and its pixels reproject
-    // analytically. A zero delta would be the other answer, and it is the
-    // wrong one: it claims the surface did not move.
-    if (!ge_DeformationHistoryContinuous(instanceIndex))
-    {
-        vMotionPrevClipXY = vec2(0.0);
-        vMotionPrevClipZ = 0.0;
-        vMotionPrevClipW = 0.0;
-        return;
-    }
-    vec3 sectorOffset = vec3(sector) * GE_SECTOR_SIZE;
-    vec4 prevClip =
-        MotionParams.uMotionPrevViewProj * vec4(prevSectorLocalWorldPos + sectorOffset, 1.0);
-    vMotionPrevClipXY = prevClip.xy;
-    vMotionPrevClipZ = prevClip.z;
-    vMotionPrevClipW = prevClip.w;
-}
+#include "../Includes/deformation_motion_emit.glsl"
 #endif
 
 // --- Main ---
@@ -539,12 +511,13 @@ void main()
         // handed a sector-local position + this vertex's integer world sector. Project it
         // through the mesh path's GE_ClipFromSectorLocal — the clip position is built from
         // the EXACT integer sector delta + a small local offset, so no world-magnitude fp32
-        // rounding ever enters the reconstruction. vPosWS keeps the recomposed full world
-        // for the world-space fragment inputs (lighting/fog), vPosRel the precise
-        // render-origin-relative shadow receiver position.
+        // rounding ever enters the reconstruction. vPosWS takes the world position for the
+        // world-space fragment inputs (lighting/fog): the modifier's own when it sets one, else
+        // the recomposed full world. vPosRel is the precise render-origin-relative shadow
+        // receiver position.
         vec3 fullWorldPos;
         geClipPos = GE_ClipFromSectorLocal(vo.position, vo.sector, fullWorldPos, vPosRel);
-        vPosWS = fullWorldPos;
+        vPosWS = GE_SectorVertexWorldPosition(vo, fullWorldPos);
     }
     else
     {
@@ -607,13 +580,14 @@ void main()
 #ifdef HAS_VERTEX_MODIFIER
 #ifdef GE_MOTION_VECTORS
     // The previous endpoint, evaluated before the current one overwrites the
-    // shared pre-modifier vertex. Both endpoints deform the same skinned pose:
-    // the composed lane carries no previous bone palette (the per-instance
-    // mover lane holds that in a push constant), so a skinned surface's pose
-    // delta is that lane's to describe and this variant's delta is the
-    // modifier's displacement plus the instance transform delta.
+    // shared pre-modifier vertex. A skinned vertex takes last frame's pose, so
+    // the delta holds the pose, the modifier and the instance transform.
     InstanceData gePrevInst = ge_PreviousEndpoint(inst);
+#if defined(SKINNED) && defined(GE_INSTANCED)
+    vec3 gePrevLocalPos = ModifyVertex(ge_PreviousSkinnedPosition(inst.instanceIndex, localPos), gePrevInst);
+#else
     vec3 gePrevLocalPos = ModifyVertex(localPos, gePrevInst);
+#endif
 #endif
     localPos = ModifyVertex(localPos, inst);
 #endif
@@ -646,9 +620,10 @@ void main()
 #endif // HAS_VERTEX_OUTPUT_MODIFIER
 
     // Per-instance flags to the fragment stage (receiveShadows gate). Both paths.
-    vInstanceFlags = inst.flags;
 #ifdef GE_LOD_CROSSFADE
-    vLodFadeCode = inst.lodFadeCode;
+    vInstanceFlags = GE_LodFadePackVarying(inst.flags, inst.lodFadeCode);
+#else
+    vInstanceFlags = inst.flags;
 #endif
 
     // Shared outputs (both paths).

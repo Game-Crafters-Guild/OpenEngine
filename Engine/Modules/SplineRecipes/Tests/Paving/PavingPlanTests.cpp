@@ -93,6 +93,7 @@ void AddBothArms(PavingSource& source, const PavingRoadCurve& road, float32 node
     const Vector3 node = road.Points.front() + (road.Points.back() - road.Points.front()) * (nodeArc / road.Length);
     source.Arms.push_back(BuildPavedArm(road, nodeArc, +1, Vector2(node.x, node.z)));
     source.Arms.push_back(BuildPavedArm(road, nodeArc, -1, Vector2(node.x, node.z)));
+    source.ArmRoads.insert(source.ArmRoads.end(), 2u, road.Road);
 }
 
 // A square with Mill Lane entering from the west and Ford Road from the north, each ending inside.
@@ -173,13 +174,13 @@ TEST(PavingPlanTests, AnIgnoredRoadLeavesBothItsArmsUnpaved)
     const PavingRoadCurve millLane = StraightRoad(2, Vector3(-40.0f, 0.0f, 0.0f), Vector3(-5.0f, 0.0f, 0.0f));
     const PavingRoadCurve fordRoad = StraightRoad(3, Vector3(0.0f, 0.0f, 40.0f), Vector3(0.0f, 0.0f, 5.0f));
     PavingSource square = MarketSquare(millLane, fordRoad);
-    square.UnpavedRoads.push_back(millLane.Road.id);
+    square.UnpavedRoads.push_back(millLane.Road);
     const PavingSource sources[] = {square};
 
     const PavingPlan plan = PlanPavings(sources);
 
-    EXPECT_EQ(std::count(plan.ArmRoads.begin(), plan.ArmRoads.end(), millLane.Road.id), 0);
-    EXPECT_EQ(std::count(plan.ArmRoads.begin(), plan.ArmRoads.end(), fordRoad.Road.id), 2);
+    EXPECT_EQ(std::count(plan.ArmRoads.begin(), plan.ArmRoads.end(), millLane.Road), 0);
+    EXPECT_EQ(std::count(plan.ArmRoads.begin(), plan.ArmRoads.end(), fordRoad.Road), 2);
     EXPECT_EQ(OpenArmCount(plan), 1u);
 }
 
@@ -189,10 +190,18 @@ TEST(PavingPlanTests, AnIgnoredRoadIsCutOutOfTheSquareAlongItsStripAndTheBorder)
     const PavingRoadCurve millLane = StraightRoad(2, Vector3(-40.0f, 0.0f, 0.0f), Vector3(-5.0f, 0.0f, 0.0f));
     const PavingRoadCurve fordRoad = StraightRoad(3, Vector3(0.0f, 0.0f, 40.0f), Vector3(0.0f, 0.0f, 5.0f));
     PavingSource square = MarketSquare(millLane, fordRoad);
-    square.UnpavedRoads.push_back(millLane.Road.id);
+    square.UnpavedRoads.push_back(millLane.Road);
     square.BorderWidth = kBorderWidth;
     PavingSource withoutMillLane = square;
-    std::erase_if(withoutMillLane.Arms, [&millLane](const SG::PavedArm& arm) { return arm.Road == millLane.Road.id; });
+    withoutMillLane.Arms.clear();
+    withoutMillLane.ArmRoads.clear();
+    for (size_t a = 0; a < square.Arms.size(); ++a)
+    {
+        if (square.ArmRoads[a] == millLane.Road)
+            continue;
+        withoutMillLane.Arms.push_back(square.Arms[a]);
+        withoutMillLane.ArmRoads.push_back(square.ArmRoads[a]);
+    }
     const PavingSource sources[] = {square};
     const PavingSource uncutSources[] = {withoutMillLane};
 
@@ -229,7 +238,7 @@ TEST(PavingPlanTests, AnUnpavedRoadAcrossTheRimAtAnAngleIsCutUntilItsWholeWidthI
     square.Entity = ECS::EntityHandle{1, 1};
     square.Outline = Square(kSquareHalfSize);
     AddBothArms(square, road, 20.0f * std::sqrt(2.0f));
-    square.UnpavedRoads.push_back(road.Road.id);
+    square.UnpavedRoads.push_back(road.Road);
     square.BorderWidth = kBorderWidth;
     const PavingSource sources[] = {square};
 
@@ -251,7 +260,7 @@ TEST(PavingPlanTests, AnIgnoredRoadAcrossARoadsPavingIsCutOutAlongItsStripAndMee
     onHighStreet.BorderWidth = kBorderWidth;
     AddBothArms(onHighStreet, highStreet, 50.0f);
     AddBothArms(onHighStreet, fordRoad, 30.0f);
-    onHighStreet.UnpavedRoads.push_back(fordRoad.Road.id);
+    onHighStreet.UnpavedRoads.push_back(fordRoad.Road);
     const PavingSource sources[] = {onHighStreet};
 
     const PavingPlan plan = PlanPavings(sources);
@@ -369,6 +378,7 @@ TEST(PavingPlanTests, ARingRoadThatTurnsJustPastTheSquareResumesItsStripPastTheT
     {
         square.Arms.push_back(BuildPavedArm(ring, 5.0f, direction, Vector2(10.0f, 5.0f)));
         square.Arms.push_back(BuildPavedArm(ring, 47.0f, direction, Vector2(5.0f, 10.0f)));
+        square.ArmRoads.insert(square.ArmRoads.end(), 2u, ring.Road);
     }
     const std::vector<PavingSource> sources = {square};
 

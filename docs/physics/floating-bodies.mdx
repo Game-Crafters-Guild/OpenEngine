@@ -1,0 +1,43 @@
+---
+title: Floating bodies
+description: How the ocean lifts a physics body with an OceanBuoyancy component, and how the water drag slows it.
+---
+
+An entity with a dynamic `PhysicsBody` and an `OceanBuoyancy` component floats on the ocean. Before each physics step, the buoyancy system puts four probes around the body origin, asks the ocean for the water surface at each probe, and applies two forces: a lift at each submerged probe and a drag toward the motion of the water. The forces act on that step only. A frame that runs more than one physics step applies them once for each step, and a frame that runs no step applies none, so a body floats at the same height at any frame rate.
+
+## Lift
+
+| Field | Default | What it does |
+|---|---|---|
+| `BuoyancyStrength` | 20 | Upward force per meter of submergence, per unit of mass. |
+| `ProbeRadius` | 0.5 m | Half the side of the square that the four probes make around the body origin. |
+| `Draft` | 0.5 m | The distance from the body origin down to its underside. The system measures submergence at this depth. |
+| `WaterLineOffset` | 0 m | A positive value floats the body higher. A negative value sinks it deeper. |
+
+## Water velocity
+
+The ocean query returns a velocity for each probe in `OceanSurfaceSample::VelocityWS`. This value is the velocity of the water surface at the probe point, in meters per second of world time. The motion of the body does not change it. When the ocean runs at a time scale below 1, the water moves slower, and the velocity is smaller by the same factor.
+
+The source of the sample sets which parts of the velocity it has:
+
+| Source of the sample | Horizontal velocity | Vertical velocity |
+|---|---|---|
+| The analytic waves: before the first GPU readback, with the FFT off, or in the analytic collision mode | The wave motion | The wave motion |
+| A baked FFT collision asset | The wave motion | The wave motion |
+| A GPU readback of the waves: a GPU query or the baked height field. This is the usual source while the FFT runs. | Zero | The change of the surface height at the probe point between two frames |
+
+A readback gets a vertical velocity only from two frames of the same source. The vertical velocity is zero on the first frame of a probe, on a frame where the source changes, and on a frame where the probe moved more than 2 m since the last frame (one texel of the baked height data), for example after a teleport or a respawn. After one jump, the next frame is correct again. A probe that moves more than 2 m in every frame, for example a body faster than 120 m/s at 60 frames per second or 60 m/s at 30 frames per second, gets no vertical velocity from a readback. On a moving probe the vertical velocity is an estimate: its error increases with the speed of the probe and with shorter waves. A readback is a few frames old, and its vertical velocity is as old as its height. When the readbacks do not arrive at a regular interval, the vertical velocity of one frame can be too small or too large.
+
+Local waves, typed shape inputs, and dynamic waves add no velocity to a sample of the analytic waves. A readback from the baked height field holds them in its height, so their motion is in its vertical velocity. A typed height input that replaces the waves, and the displacement limit, remove the wave velocity where they make the surface flat. A local FFT blend makes the sample a readback.
+
+The buoyancy system adds the horizontal current of the ocean flow at the probe to this velocity.
+
+## Drag
+
+`LinearDrag` pulls the body velocity toward the water velocity, scaled by the part of the body that is in the water. `AngularDrag` slows the body rotation in the same way.
+
+```text title="The drag force on a floating body"
+force = -mass * LinearDrag * submergedFraction * (bodyVelocity - waterVelocity)
+```
+
+With the default `LinearDrag` of 1, the body velocity relative to the water falls by a factor of about e each second. A body pushed to 5 m/s on calm water stops in about 4 seconds, after about 5 m. A body that must glide farther, such as a boat that coasts, sets a lower `LinearDrag`.

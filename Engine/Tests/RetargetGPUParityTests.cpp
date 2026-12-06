@@ -114,12 +114,8 @@ protected:
                 s.InverseBind[b * 16 + i]     = (i % 5 == 0) ? 1.0f : 0.0f;
             }
         }
-        // MeshRoot/SkeletonRoot identity.
-        for (int i = 0; i < 16; ++i)
-        {
-            s.MeshRootWorld[i]      = (i % 5 == 0) ? 1.0f : 0.0f;
-            s.SkeletonRootWorld[i]  = (i % 5 == 0) ? 1.0f : 0.0f;
-        }
+        s.MeshRootWorld = Mathematics::Matrix4x4::Identity();
+        s.SkeletonRootWorld = Mathematics::Matrix4x4::Identity();
         s.ComputeTopologicalSort();
         return s;
     }

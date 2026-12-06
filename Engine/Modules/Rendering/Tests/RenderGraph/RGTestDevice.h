@@ -5,6 +5,7 @@
 // run against the REAL IDevice (not a mock) so there is no production disconnect.
 // Returns null if no device can be created (e.g. no GPU) — callers GTEST_SKIP.
 
+#include "FramePools.h"
 #include "Rendering/Core/Device.h"
 
 #include <memory>

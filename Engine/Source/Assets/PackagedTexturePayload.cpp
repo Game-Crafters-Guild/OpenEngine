@@ -17,14 +17,24 @@ bool IsPayloadFilename(const std::string& filename)
 }
 }
 
-std::optional<std::filesystem::path> ResolvePackagedTexturePayload(const AssetRegistry& registry, const GUID& guid)
+bool TextureMetaLookup::Read(const std::filesystem::path& assetPath, const char* key, std::string& value) const
 {
+    if (!WithoutDisk)
+        return Registry.TryGetSessionOrStoredMetaValue(assetPath, key, value);
+    const std::optional<bool> found = Registry.TryGetSessionOrStoredMetaValueWithoutDisk(assetPath, key, value);
+    Unknown = Unknown || !found;
+    return found.value_or(false);
+}
+
+std::optional<std::filesystem::path> ResolvePackagedTexturePayload(const TextureMetaLookup& meta, const GUID& guid)
+{
+    const AssetRegistry& registry = meta.Registry;
     AssetMetadata metadata;
     if (registry.GetDerivedArtifactPolicy(guid).CooksOnMiss ||
         !registry.TryGetAssetMetadata(guid, metadata))
         return std::nullopt;
     std::string payload;
-    if (!registry.TryGetMetaValue(metadata.Path, kTexturePackagedMetaKey, payload))
+    if (!meta.Read(metadata.Path, kTexturePackagedMetaKey, payload))
         return std::nullopt;
     const auto root = registry.TryGetCacheRoot(guid);
     if (!root || !IsPayloadFilename(payload))

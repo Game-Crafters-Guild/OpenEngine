@@ -23,6 +23,7 @@ std::string_view ComponentClassText(ComponentClass componentClass)
     case ComponentClass::EngineInternal: return "engine-internal, no mirror (@ge-engine-internal)";
     case ComponentClass::EditorOnly: return "editor-only, no mirror (@ge-editor-only)";
     case ComponentClass::Element: return "element struct, mirrored inside its owner";
+    case ComponentClass::UnmirroredElement: return "element struct, owner has no mirror";
     }
     return {};
 }
@@ -44,7 +45,7 @@ std::string ComponentClassesText(const ComponentMirrors& mirrors)
 std::string MirrorCSharpFile(std::string_view header)
 {
     constexpr std::string_view kComponents = "Components/";
-    if (Lexical::StartsWith(header, kComponents))
+    if (header.starts_with(kComponents))
         header.remove_prefix(kComponents.size());
     const std::size_t dot = header.rfind('.');
     const std::size_t slash = header.rfind('/');

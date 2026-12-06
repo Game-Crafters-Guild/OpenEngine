@@ -42,14 +42,36 @@ bool NearlyEqual(float32 a, float32 b, float32 epsilon = 1e-4f)
     return std::fabs(a - b) <= epsilon;
 }
 
-float32 SnapToTexel(float32 value, float32 texelSize)
+// The texel center nearest `value` of the anchor frame whose origin on this axis is `anchorOrigin`, on the
+// world texel grid (OceanAnchorGridPhase). At origin 0 it is round(value / texel) * texel, bit for bit.
+float32 SnapToTexel(float64 anchorOrigin, float32 value, float32 texelSize)
 {
     if (texelSize <= 1e-6f)
         return value;
-    return std::round(value / texelSize) * texelSize;
+    const float32 phase = static_cast<float32>(OceanAnchorGridPhase(anchorOrigin, texelSize));
+    return std::round((value + phase) / texelSize) * texelSize - phase;
 }
 
 } // namespace
+
+OceanRasterDepthCapture::Footprint OceanRasterDepthCapture::SnapFootprint(const OceanSnapEye& eye, float32 sizeX,
+                                                                          float32 sizeZ, uint32 resolution)
+{
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(eye.Anchor);
+    const float32 texelX = sizeX / static_cast<float32>(resolution);
+    const float32 texelZ = sizeZ / static_cast<float32>(resolution);
+    Footprint footprint{};
+    footprint.CenterX = SnapToTexel(anchorOrigin.X, eye.X, texelX);
+    footprint.CenterZ = SnapToTexel(anchorOrigin.Z, eye.Z, texelZ);
+    footprint.OriginX = footprint.CenterX - sizeX * 0.5f;
+    footprint.OriginZ = footprint.CenterZ - sizeZ * 0.5f;
+    return footprint;
+}
+
+Mathematics::Vector3 OceanRasterDepthCapture::GetOrigin(const OceanAnchor& frame) const
+{
+    return OceanPointInAnchor(Mathematics::Vector3(m_OriginX, 0.0f, m_OriginZ), m_Anchor, frame);
+}
 
 OceanRasterDepthCapture::~OceanRasterDepthCapture()
 {
@@ -227,6 +249,7 @@ void OceanRasterDepthCapture::ResolveReadyReadback()
         std::memcpy(m_CPUWaterDepth.data(), mapped, sizeof(float32) * count);
         m_ReadOriginX = meta.OriginX;
         m_ReadOriginZ = meta.OriginZ;
+        m_ReadAnchor = meta.Anchor;
         m_ReadSizeX = meta.SizeX;
         m_ReadSizeZ = meta.SizeZ;
         m_ReadDeepWaterDepth = meta.Deep;
@@ -252,6 +275,7 @@ void OceanRasterDepthCapture::ScheduleReadback(RG::RGFrame& frame, RG::RGTexture
     ReadbackMeta meta{};
     meta.OriginX = m_OriginX;
     meta.OriginZ = m_OriginZ;
+    meta.Anchor = m_Anchor;
     meta.SizeX = m_SizeX;
     meta.SizeZ = m_SizeZ;
     meta.Deep = m_DeepWaterDepth;
@@ -279,17 +303,18 @@ void OceanRasterDepthCapture::ScheduleReadback(RG::RGFrame& frame, RG::RGTexture
         });
 }
 
-bool OceanRasterDepthCapture::SampleDepth(float32 worldX, float32 worldZ,
+bool OceanRasterDepthCapture::SampleDepth(const OceanAnchor& frame, float32 x, float32 z,
                                           float32& outDepth) const
 {
     std::lock_guard<std::mutex> lock(m_ReadbackMutex);
     if (!m_HasReadbackData || m_ReadbackResolution < 2u || m_CPUWaterDepth.empty())
         return false;
 
+    const Mathematics::Vector3 point = OceanPointInAnchor(Mathematics::Vector3(x, 0.0f, z), frame, m_ReadAnchor);
     const float32 sizeX = std::max(m_ReadSizeX, 1e-3f);
     const float32 sizeZ = std::max(m_ReadSizeZ, 1e-3f);
-    const float32 u = (worldX - m_ReadOriginX) / sizeX;
-    const float32 v = (worldZ - m_ReadOriginZ) / sizeZ;
+    const float32 u = (point.x - m_ReadOriginX) / sizeX;
+    const float32 v = (point.z - m_ReadOriginZ) / sizeZ;
     if (u < 0.0f || v < 0.0f || u > 1.0f || v > 1.0f)
         return false;
 
@@ -329,13 +354,14 @@ void OceanRasterDepthCapture::EnsureView(Engine::Renderer::RenderServices& rs,
     m_ViewId = rs.Views().AllocateView("Ocean Raster Depth", m_CameraId, ViewPurpose::UtilityCapture,
                                Rendering::ViewParticipation::OnDemand);
     rs.Views().SetViewActiveRenderPipeline(m_ViewId, false);
+    rs.Views().SetViewSchedulesOwnScatter(m_ViewId);
     rs.Views().SetViewRenderLayerMask(m_ViewId, mainView.renderLayerMask);
     rs.Views().SetViewWorldId(m_ViewId, mainView.worldId);
     m_ViewAllocated = true;
 }
 
 CameraData OceanRasterDepthCapture::MakeTopDownCamera(
-    float32 centerX, float32 centerZ, float32 seaLevel,
+    const OceanAnchor& anchor, float32 centerX, float32 centerZ, float32 seaLevel,
     const OceanRasterDepthCaptureSettings& settings) const
 {
     using GameEngine::Mathematics::MakeLookAtLH;
@@ -348,8 +374,11 @@ CameraData OceanRasterDepthCapture::MakeTopDownCamera(
     const float32 topPadding = std::max(settings.TopPadding, 0.01f);
     const float32 deep = std::max(settings.DeepWaterDepth, 1.0f);
 
-    const Vector3 eye(centerX, seaLevel + topPadding, centerZ);
-    const Vector3 target(centerX, seaLevel + topPadding - 1.0f, centerZ);
+    // The center is in the anchor frame; the view is built from its world eye, the exact eye in double.
+    const Mathematics::WorldPosition worldEye =
+        OceanAnchorPointToWorld(anchor, Vector3(centerX, seaLevel + topPadding, centerZ));
+    const Vector3 eye = worldEye - Mathematics::WorldPosition{};
+    const Vector3 target(eye.x, seaLevel + topPadding - 1.0f, eye.z);
     const Vector3 up(0.0f, 0.0f, 1.0f);
     const Matrix4x4 view = MakeLookAtLH(eye, target, up);
     const Matrix4x4 proj = MakeOrthographicLH_ZO_ReverseZ(
@@ -361,13 +390,12 @@ CameraData OceanRasterDepthCapture::MakeTopDownCamera(
     out.view = view;
     out.proj = proj;
     out.viewProj = viewProj;
-    Engine::Renderer::SetCameraEye(out, Mathematics::WorldPosition::FromVector3(eye));
+    Engine::Renderer::SetCameraEye(out, worldEye);
     return out;
 }
 
 bool OceanRasterDepthCapture::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
-                                             float32 centerX, float32 centerZ,
-                                             float32 seaLevel,
+                                             const OceanSnapEye& eye, float32 seaLevel,
                                              const OceanRasterDepthCaptureSettings& settings)
 {
     if (!settings.Enabled)
@@ -402,21 +430,18 @@ bool OceanRasterDepthCapture::DeclareForView(Engine::Renderer::Pipeline::ViewDec
 
     const float32 sizeX = std::max(settings.SizeX, 1.0f);
     const float32 sizeZ = std::max(settings.SizeZ, 1.0f);
-    const float32 texelX = sizeX / static_cast<float32>(resolution);
-    const float32 texelZ = sizeZ / static_cast<float32>(resolution);
-    const float32 snappedCenterX = SnapToTexel(centerX, texelX);
-    const float32 snappedCenterZ = SnapToTexel(centerZ, texelZ);
-    const float32 originX = snappedCenterX - sizeX * 0.5f;
-    const float32 originZ = snappedCenterZ - sizeZ * 0.5f;
+    const Footprint footprint = SnapFootprint(eye, sizeX, sizeZ, resolution);
     const float32 deep = std::max(settings.DeepWaterDepth, 1.0f);
     const float32 topPadding = std::max(settings.TopPadding, 0.01f);
 
+    // The held footprint compares in the eye's anchor: a sector crossing that moves no texel recaptures nothing.
+    const Mathematics::Vector3 heldOrigin = GetOrigin(eye.Anchor);
     const bool alreadyCapturedThisFrame =
         m_HaveLastCaptureFrame && m_LastCaptureFrame == graphFrameIndex;
     const bool footprintDirty =
         !m_HasCaptureFootprint ||
-        !NearlyEqual(m_OriginX, originX) ||
-        !NearlyEqual(m_OriginZ, originZ) ||
+        !NearlyEqual(heldOrigin.x, footprint.OriginX) ||
+        !NearlyEqual(heldOrigin.z, footprint.OriginZ) ||
         !NearlyEqual(m_SizeX, sizeX) ||
         !NearlyEqual(m_SizeZ, sizeZ) ||
         !NearlyEqual(m_DeepWaterDepth, deep) ||
@@ -453,8 +478,9 @@ bool OceanRasterDepthCapture::DeclareForView(Engine::Renderer::Pipeline::ViewDec
     }
     m_CaptureArmed = false;
 
-    m_OriginX = originX;
-    m_OriginZ = originZ;
+    m_OriginX = footprint.OriginX;
+    m_OriginZ = footprint.OriginZ;
+    m_Anchor = eye.Anchor;
     m_SizeX = sizeX;
     m_SizeZ = sizeZ;
     m_DeepWaterDepth = deep;
@@ -465,7 +491,7 @@ bool OceanRasterDepthCapture::DeclareForView(Engine::Renderer::Pipeline::ViewDec
     m_HasCaptureFootprint = true;
 
     d.Services.Views().SetCameraData(m_CameraId,
-                             MakeTopDownCamera(snappedCenterX, snappedCenterZ,
+                             MakeTopDownCamera(eye.Anchor, footprint.CenterX, footprint.CenterZ,
                                                seaLevel, settings),
                              {topPadding, topPadding + deep});
     d.Services.Views().SetViewRenderLayerMask(m_ViewId, captureMask);

@@ -78,6 +78,21 @@ TEST_F(ExposureCompensationCurveRowTests, TheGraphShowsTheCamerasKeys)
     }
 }
 
+// The axis labels read whole stops, with a plus sign on a brightening stop, and whole EV.
+TEST_F(ExposureCompensationCurveRowTests, TheAxisLabelsReadWholeStopsAndEv)
+{
+    CurveField* graph = Build();
+    ASSERT_NE(graph, nullptr);
+    const CurveField::Config& config = graph->GetConfig();
+    ASSERT_TRUE(config.ValueLabel);
+    ASSERT_TRUE(config.TimeLabel);
+    EXPECT_EQ(config.ValueLabel(2.0f), "+2");
+    EXPECT_EQ(config.ValueLabel(0.0f), "0");
+    EXPECT_EQ(config.ValueLabel(-4.0f), "-4");
+    EXPECT_EQ(config.TimeLabel(-6.0f), "-6");
+    EXPECT_EQ(config.TimeLabel(12.4f), "12");
+}
+
 // Deleting a key writes the camera's curve, and one undo puts the key back.
 TEST_F(ExposureCompensationCurveRowTests, AnEditIsOneUndoStepOnTheCamera)
 {

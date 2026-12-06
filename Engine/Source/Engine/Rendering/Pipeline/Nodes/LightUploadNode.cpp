@@ -3,15 +3,17 @@
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
-
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string>
+
 #include <nlohmann/json.hpp>
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
@@ -19,8 +21,7 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 using namespace ::GameEngine::Rendering;
 namespace
 {
-// std430-friendly packed light record written into the LightBuffer.
-// Keep this decoupled from shader structs for now; this is a bootstrap path.
+// std430 GPU upload struct for LightBuffer; raw float[3] fields pin the layout matching light_packed_fields.glsl.
 struct GPULightPacked
 {
     uint32_t type = 0;
@@ -53,6 +54,21 @@ struct GPULightPacked
     int32_t shadowSlotReserved[3] = {-1, -1, -1};
 };
 static_assert(sizeof(GPULightPacked) == 144, "GPULightPacked must be 144 bytes");
+
+void LogClusteredLightOverflow(const ViewDesc& view, uint32_t droppedCount, uint32_t totalCount)
+{
+    const std::string viewId = "view " + std::to_string(static_cast<uint32_t>(view.id));
+    const std::string label = (view.debugName != nullptr && view.debugName[0] != '\0')
+                                  ? (std::string("\"") + view.debugName + "\" (" + viewId + ")")
+                                  : viewId;
+    const std::string limitText = FormatGroupedInteger(kMaxClusteredLights);
+    Logger::Log::Warning(
+        "Clustered lighting: {} dropped {} of {} (limit {} per view), keeping the strongest {}. "
+        "Reduce active point, spot, or area lights or cull distant lights to stay within {} per view. "
+        "Debug statistics report the dropped count (droppedClusteredLights).",
+        label, FormatCount(droppedCount, "clustered light", "clustered lights"), FormatGroupedInteger(totalCount),
+        limitText, limitText, limitText);
+}
 } // namespace
 
 bool LightUploadNode::Initialize(std::string nodeId, std::string nodeJson, std::string* outError)
@@ -62,127 +78,130 @@ bool LightUploadNode::Initialize(std::string nodeId, std::string nodeJson, std::
 
     try
     {
-        auto j = nlohmann::json::parse(m_Json);
-        if (j.is_object())
+        auto parsedJson = nlohmann::json::parse(m_Json);
+        if (parsedJson.is_object())
         {
-            if (j.contains("buffer") && j["buffer"].is_string())
+            if (parsedJson.contains("buffer") && parsedJson["buffer"].is_string())
             {
-                m_BufferRef = j["buffer"].get<std::string>();
+                m_BufferRef = parsedJson["buffer"].get<std::string>();
             }
         }
     }
-    catch (const std::exception& e)
+    catch (const std::exception& exception)
     {
         if (outError)
-            *outError = std::string("JSON parse failed: ") + e.what();
+            *outError = std::string("JSON parse failed: ") + exception.what();
         return false;
     }
 
     return true;
 }
 
-void LightUploadNode::DeclareForView(ViewDeclare& d)
+void LightUploadNode::DeclareForView(ViewDeclare& declare)
 {
-    // Dissolved into the upload ring, EXACT-size: header +
-    // count*sizeof(GPULightPacked) instead of the blueprint's full kMaxLights
-    // worst case — every byte written at
-    // declaration, so the old zero-fill of unused records has nothing to
-    // cover. Directional/ambient stay out-of-band via LightUBO (same filter
-    // as the old exec).
-    const auto* viewDesc = d.Services.Views().FindViewDesc(d.View.id);
+    // Pack exact-size clustered lights into the upload ring. Directional and ambient lights stay in LightUBO.
+    const auto* viewDesc = declare.Services.Views().FindViewDesc(declare.View.id);
     const uint64_t worldId = viewDesc ? viewDesc->worldId : 0u;
-    // Pre-sorted strongest-first by RenderServices::FinalizeWorldLights, so the
-    // kMaxLights truncation below (a first-N walk) keeps the top-contribution
-    // lights deterministically instead of dropping by arbitrary iteration order.
-    const auto lights = d.Services.GetWorldLights(worldId);
+    // FinalizeWorldLights orders lights strongest-first so truncation at kMaxClusteredLights is deterministic.
+    const auto lights = declare.Services.GetWorldLights(worldId);
 
-    constexpr uint32_t kMaxLights = 1024;
-    constexpr size_t kHeaderBytes = sizeof(uint32_t) * 4;
+    constexpr size_t kHeaderBytes = sizeof(uint32_t) * 4u;
 
-    uint32_t clusterableCount = 0;
-    for (const auto& in : lights)
+    uint32_t totalClusterable = 0;
+    for (const auto& light : lights)
     {
-        if (in.type == GameEngine::Components::LightType::Directional ||
-            in.type == GameEngine::Components::LightType::Ambient)
+        if (light.type == GameEngine::Components::LightType::Directional ||
+            light.type == GameEngine::Components::LightType::Ambient)
             continue;
-        if (clusterableCount >= kMaxLights)
-            break;
-        ++clusterableCount;
+        ++totalClusterable;
     }
 
-    // At least one (zeroed) record even with no clusterable lights: WebGPU
-    // validates the binding against the WGSL struct's minimum size, which
-    // counts one element of the runtime light array; the header's count=0
-    // keeps the shader from reading it.
+    const uint32_t uploadedCount = std::min(totalClusterable, kMaxClusteredLights);
+    const uint32_t droppedCount = totalClusterable - uploadedCount;
+
+    // Reserve at least one zeroed record because WebGPU validates storage bindings against one array element.
     const size_t bytes =
-        kHeaderBytes + size_t(std::max(clusterableCount, 1u)) * sizeof(GPULightPacked);
-    const auto alloc = d.Frame.AllocUpload(bytes, 256);
+        kHeaderBytes + size_t(std::max(uploadedCount, 1u)) * sizeof(GPULightPacked);
+    const auto alloc = declare.Frame.AllocUpload(bytes, 256);
     if (!alloc.Ptr)
         return;
 
-    uint8_t* dst = static_cast<uint8_t*>(alloc.Ptr);
-    std::memset(dst, 0, bytes);
-    std::memcpy(dst, &clusterableCount, sizeof(uint32_t));
-
-    // M1: per-light point-shadow atlas slot, indexed by the same packed clusterable
-    // index this loop assigns (writeIdx). Computed once per (view, frame) by the
-    // shadow assignment; -1 for lights the atlas budget did not admit.
-    const auto camData = d.Services.Views().ResolveCameraData(d.View.id);
-    const std::span<const int32_t> shadowSlotOfCluster =
-        d.Services.PointShadowSlotOfCluster(d.View.id, worldId, camData);
-
-    auto* outLights = reinterpret_cast<GPULightPacked*>(dst + kHeaderBytes);
-    uint32_t writeIdx = 0;
-    for (const auto& in : lights)
+    auto& perView = declare.Services.Views().PerView(declare.View.id);
+    perView.DroppedClusteredLights = droppedCount;
+    if (droppedCount > 0u)
     {
-        if (in.type == GameEngine::Components::LightType::Directional ||
-            in.type == GameEngine::Components::LightType::Ambient)
-            continue;
-        if (writeIdx >= kMaxLights)
-            break;
-        GPULightPacked p{};
-        p.type = static_cast<uint32_t>(in.type);
-        p.castsShadows = in.castsShadows;
-        p.areaShape = static_cast<uint32_t>(in.areaShape);
-        p.castsLight = in.castsLight;
-        const float inner = std::clamp(in.innerAngle, 0.0f, 3.1415926f);
-        const float outer = std::clamp(in.outerAngle, 0.0f, 3.1415926f);
-        p.spotCosInner = std::cos(std::min(inner, outer));
-        p.spotCosOuter = std::cos(std::max(inner, outer));
-        const Mathematics::Vector3 position = ViewRelativePoint(camData, in.positionWS);
-        p.position[0] = position.x;
-        p.position[1] = position.y;
-        p.position[2] = position.z;
-        p.range = in.range;
-        p.directionWS[0] = in.directionWS[0];
-        p.directionWS[1] = in.directionWS[1];
-        p.directionWS[2] = in.directionWS[2];
-        p.areaRightWS[0] = in.rightWS[0];
-        p.areaRightWS[1] = in.rightWS[1];
-        p.areaRightWS[2] = in.rightWS[2];
-        p.areaUpWS[0] = in.upWS[0];
-        p.areaUpWS[1] = in.upWS[1];
-        p.areaUpWS[2] = in.upWS[2];
-        p.intensity = in.intensity;
-        p.color[0] = in.color[0];
-        p.color[1] = in.color[1];
-        p.color[2] = in.color[2];
-        p.areaWidth = std::max(in.areaWidth, 0.001f);
-        p.areaHeight = std::max(in.areaHeight, 0.001f);
-        p.areaRadius = std::max(in.areaRadius, 0.001f);
-        p.falloffMode = static_cast<float>(static_cast<uint32_t>(in.falloff));
-        p.decay = std::max(in.decay, 0.0f);
-        p.fogContribution = std::max(in.fogContribution, 0.0f);
-        p.fogDensityBoost = std::max(in.fogDensityBoost, 0.0f);
-        p.fogOriginFade = Math::Clamp01(in.fogOriginFade);
-        p.fogAnisotropy = std::clamp(in.fogAnisotropy, -0.95f, 0.95f);
-        p.shadowSlot = writeIdx < shadowSlotOfCluster.size()
-                           ? shadowSlotOfCluster[writeIdx]
-                           : -1;
-        outLights[writeIdx++] = p;
+        if (!perView.ClusteredLightOverflowWarned)
+        {
+            perView.ClusteredLightOverflowWarned = true;
+            LogClusteredLightOverflow(declare.View, droppedCount, totalClusterable);
+        }
+    }
+    else
+    {
+        perView.ClusteredLightOverflowWarned = false;
     }
 
-    d.PublishBuffer(m_BufferRef, {alloc.Buffer, alloc.Offset, bytes, /*Graph*/ {}});
+    uint8_t* destination = static_cast<uint8_t*>(alloc.Ptr);
+    std::memset(destination, 0, bytes);
+    std::memcpy(destination, &uploadedCount, sizeof(uint32_t));
+
+    // Per-light point-shadow atlas slot indexed by writeIndex; -1 when unshadowed.
+    const auto cameraData = declare.Services.Views().ResolveCameraData(declare.View.id);
+    const std::span<const int32_t> shadowSlotOfCluster =
+        declare.Services.PointShadowSlotOfCluster(declare.View.id, worldId, cameraData);
+
+    auto* outLights = reinterpret_cast<GPULightPacked*>(destination + kHeaderBytes);
+    uint32_t writeIndex = 0;
+    for (const auto& light : lights)
+    {
+        if (light.type == GameEngine::Components::LightType::Directional ||
+            light.type == GameEngine::Components::LightType::Ambient)
+            continue;
+        if (writeIndex >= uploadedCount)
+            break;
+        GPULightPacked packed{};
+        packed.type = static_cast<uint32_t>(light.type);
+        packed.castsShadows = light.castsShadows;
+        packed.areaShape = static_cast<uint32_t>(light.areaShape);
+        packed.castsLight = light.castsLight;
+        const float inner = std::clamp(light.innerAngle, 0.0f, 3.1415926f);
+        const float outer = std::clamp(light.outerAngle, 0.0f, 3.1415926f);
+        packed.spotCosInner = std::cos(std::min(inner, outer));
+        packed.spotCosOuter = std::cos(std::max(inner, outer));
+        const Mathematics::Vector3 position = ViewRelativePoint(cameraData, light.positionWS);
+        packed.position[0] = position.x;
+        packed.position[1] = position.y;
+        packed.position[2] = position.z;
+        packed.range = light.range;
+        packed.directionWS[0] = light.directionWS[0];
+        packed.directionWS[1] = light.directionWS[1];
+        packed.directionWS[2] = light.directionWS[2];
+        packed.areaRightWS[0] = light.rightWS[0];
+        packed.areaRightWS[1] = light.rightWS[1];
+        packed.areaRightWS[2] = light.rightWS[2];
+        packed.areaUpWS[0] = light.upWS[0];
+        packed.areaUpWS[1] = light.upWS[1];
+        packed.areaUpWS[2] = light.upWS[2];
+        packed.intensity = light.intensity;
+        packed.color[0] = light.color[0];
+        packed.color[1] = light.color[1];
+        packed.color[2] = light.color[2];
+        packed.areaWidth = std::max(light.areaWidth, 0.001f);
+        packed.areaHeight = std::max(light.areaHeight, 0.001f);
+        packed.areaRadius = std::max(light.areaRadius, 0.001f);
+        packed.falloffMode = static_cast<float>(static_cast<uint32_t>(light.falloff));
+        packed.decay = std::max(light.decay, 0.0f);
+        packed.fogContribution = std::max(light.fogContribution, 0.0f);
+        packed.fogDensityBoost = std::max(light.fogDensityBoost, 0.0f);
+        packed.fogOriginFade = Math::Clamp01(light.fogOriginFade);
+        packed.fogAnisotropy = std::clamp(light.fogAnisotropy, -0.95f, 0.95f);
+        packed.shadowSlot = writeIndex < shadowSlotOfCluster.size()
+                                ? shadowSlotOfCluster[writeIndex]
+                                : -1;
+        outLights[writeIndex++] = packed;
+    }
+
+    declare.PublishBuffer(m_BufferRef, {alloc.Buffer, alloc.Offset, bytes, /*Graph*/ {}});
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

@@ -44,6 +44,10 @@ bool IsInjectablePointerPosition(float logicalX, float logicalY);
 
 void InjectMouseMove(const WindowInputRouterConfig& config, Platform::Window* window, UIManager* ui, float logicalX,
                      float logicalY);
+// Puts the pointer at a point with no motion: each sink that hears the move hears a leave before it, so the
+// editor and the game add no mouse delta for the jump. A drag starts with it.
+void InjectPointerPlacement(const WindowInputRouterConfig& config, Platform::Window* window, UIManager* ui,
+                            float logicalX, float logicalY);
 void InjectMouseButton(const WindowInputRouterConfig& config, UIManager* ui, int button, bool pressed);
 
 // (dx, dy) in wheel steps, with the modifier mask `mods`, on a platform wheel's router path. No sink gets

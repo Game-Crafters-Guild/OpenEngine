@@ -4,7 +4,7 @@
 #include "UI/UIStyle.h"
 #include "UI/UIPrimitive.h"
 #include "UI/GlyphRunEmitter.h"
-#include "UI/TextSelectionFill.h"
+#include "UI/TextSelection.h"
 #include "UI/UITextureRegistry.h"
 #include "UI/UIManager.h"
 #include "UI/ResolvedStyle.h"
@@ -22,7 +22,7 @@
 #include <chrono>
 #include <cmath>
 #include <cctype>
-#include <unordered_set>
+#include <string_view>
 
 namespace GameEngine {
 
@@ -286,20 +286,20 @@ ScriptTextArea::ScriptTextArea()
 }
 
 int ScriptTextArea::HitTestVisibleCaret(float mouseX, float mouseY,
-                                        float x, float y, float W,
+                                        float x, float y, float width,
                                         const ResolvedStyle& style) const
 {
     TextAreaMetrics metrics{};
-    if (!ComputeMetrics(style, W, metrics))
+    if (!ComputeMetrics(style, width, metrics))
         return 0;
 
-    const float padL = style.Layout.Padding.Left;
-    const float padT = style.Layout.Padding.Top;
-    const float borderL = style.Layout.BorderWidth.Left;
-    const float borderT = style.Layout.BorderWidth.Top;
+    const float paddingLeft = style.Layout.Padding.Left;
+    const float paddingTop = style.Layout.Padding.Top;
+    const float borderLeft = style.Layout.BorderWidth.Left;
+    const float borderTop = style.Layout.BorderWidth.Top;
 
-    const float localX = std::max(0.0f, mouseX - (x + padL + borderL));
-    const float localY = std::max(0.0f, mouseY - (y + padT + borderT));
+    const float localX = std::max(0.0f, mouseX - (x + paddingLeft + borderLeft));
+    const float localY = std::max(0.0f, mouseY - (y + paddingTop + borderTop));
 
     const std::string& text = GetValue();
     EnsureVisualLineMapCache(text);
@@ -309,28 +309,15 @@ int ScriptTextArea::HitTestVisibleCaret(float mouseX, float mouseY,
     const int visualLine = std::clamp(static_cast<int>(std::floor(localY / metrics.LineAdvance)),
                                       0,
                                       static_cast<int>(m_VisualLines.size()) - 1);
-    const auto& seg = m_VisualLines[visualLine];
-    const size_t segByteStart = seg.ByteStart;
-    const size_t segByteEnd = seg.ByteEndExclusive;
+    const auto& segment = m_VisualLines[visualLine];
+    const size_t segmentByteStart = segment.ByteStart;
+    const size_t segmentByteEnd = segment.ByteEndExclusive;
 
-    std::string lineText(text.data() + segByteStart, segByteEnd - segByteStart);
-    std::vector<float> xPositions;
-    metrics.Font->BuildCaretMapUtf8(lineText, metrics.Px, xPositions, metrics.LetterSpacing);
+    const std::string_view lineText(text.data() + segmentByteStart, segmentByteEnd - segmentByteStart);
+    std::vector<float> caretPositions;
+    metrics.Font->BuildCaretMapUtf8(lineText, metrics.Px, caretPositions, metrics.LetterSpacing);
 
-    int best = static_cast<int>(segByteStart);
-    for (size_t i = 0; i < xPositions.size(); ++i)
-    {
-        if (xPositions[i] >= localX)
-        {
-            best = static_cast<int>(segByteStart + i);
-            break;
-        }
-        best = static_cast<int>(segByteStart + i);
-    }
-    if (!xPositions.empty() && localX > xPositions.back())
-        best = static_cast<int>(segByteEnd);
-
-    return best;
+    return static_cast<int>(segmentByteStart + UI::NearestCaretByte(caretPositions, localX));
 }
 
 bool ScriptTextArea::GetLogicalLineByteRangeFromMouseY(float mouseY, float /*x*/, float y, float W,
@@ -507,22 +494,11 @@ void ScriptTextArea::SetLanguage(Editor::ScriptLanguage language)
     MarkDirty(VisualDirty);
 }
 
-void ScriptTextArea::SetValue(const std::string& value)
+void ScriptTextArea::OnTextValueChanged()
 {
-    TextArea::SetValue(value);
-
     InvalidateTokenCache();
     InvalidateLineCaches();
     m_FoldRegionsValid = false;
-}
-
-bool ScriptTextArea::OnChar(unsigned int codepoint)
-{
-    const bool consumed = TextArea::OnChar(codepoint);
-    InvalidateTokenCache();
-    InvalidateLineCaches();
-    m_FoldRegionsValid = false; // Invalidate fold regions when text changes
-    return consumed;
 }
 
 float ScriptTextArea::GetGutterWidth() const
@@ -545,8 +521,17 @@ size_t ScriptTextArea::GetVisualLineForBytePos(size_t bytePos, size_t* outSegSta
     for (size_t i = 0; i < m_VisualLines.size(); ++i)
     {
         const auto& seg = m_VisualLines[i];
-        // Last segment of the file may have ByteEndExclusive == text.size() with no trailing newline
-        if (bytePos >= seg.ByteStart && (bytePos < seg.ByteEndExclusive || i == m_VisualLines.size() - 1))
+        const bool isLastSegmentOfFile = (i + 1 == m_VisualLines.size());
+        const bool isLastSegmentOfLine =
+            isLastSegmentOfFile || (m_VisualLines[i + 1].ActualLine != seg.ActualLine);
+        const size_t nextLineIndex = static_cast<size_t>(seg.ActualLine) + 1u;
+        const size_t lineEndWithBreak = (nextLineIndex < m_LineStarts.size())
+                                            ? m_LineStarts[nextLineIndex]
+                                            : text.size();
+        const size_t segmentEnd = isLastSegmentOfLine
+                                      ? lineEndWithBreak
+                                      : static_cast<size_t>(seg.ByteEndExclusive);
+        if (bytePos >= seg.ByteStart && (bytePos < segmentEnd || isLastSegmentOfFile))
         {
             if (outSegStart) *outSegStart = seg.ByteStart;
             return i;
@@ -930,8 +915,8 @@ void ScriptTextArea::OnPointerDown(float mouseX, float mouseY,
     if (addCursor) {
         AddExtraCursor(click, -1);
         if (!m_ExtraCursors.empty() &&
-            m_ExtraCursors.back().caret == click &&
-            m_ExtraCursors.back().anchor < 0)
+            m_ExtraCursors.back().Caret == click &&
+            m_ExtraCursors.back().Anchor < 0)
         {
             m_DragCursorIndex = (int)m_ExtraCursors.size() - 1;
         }
@@ -976,9 +961,7 @@ void ScriptTextArea::OnPointerDrag(float mouseX, float mouseY,
 
     const int click = HitTestVisibleCaret(mouseX, mouseY, x, y, W, style);
     if (m_DragCursorIndex >= 0 && m_DragCursorIndex < (int)m_ExtraCursors.size()) {
-        Cursor& c = m_ExtraCursors[m_DragCursorIndex];
-        if (c.anchor < 0) c.anchor = c.caret;
-        c.caret = click;
+        m_ExtraCursors[m_DragCursorIndex].MoveTo(click, true);
     } else {
         m_CaretIndex = click;
         m_SelectionEnd = m_CaretIndex;
@@ -1164,8 +1147,8 @@ void ScriptTextArea::ToggleFold(size_t lineIndex)
             clampInsideFold(m_SelectionStart);
             clampInsideFold(m_SelectionEnd);
             for (auto& c : m_ExtraCursors) {
-                clampInsideFold(c.caret);
-                if (c.anchor >= 0) clampInsideFold(c.anchor);
+                clampInsideFold(c.Caret);
+                if (c.Anchor >= 0) clampInsideFold(c.Anchor);
             }
             // Drop any selection that collapsed to a single point inside the fold.
             if (m_SelectionStart == m_SelectionEnd) {
@@ -1613,7 +1596,7 @@ void ScriptTextArea::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
                 const bool isFocused = IsFocusTargetForId(manager->GetFocusedElementId());
                 const int textLen = static_cast<int>(textRef.size());
 
-                std::vector<Cursor> allCursors;
+                std::vector<UI::TextCursor> allCursors;
                 allCursors.reserve(m_ExtraCursors.size() + 1);
                 allCursors.push_back(PrimaryAsCursor());
                 for (const auto& c : m_ExtraCursors) allCursors.push_back(c);
@@ -1670,43 +1653,30 @@ void ScriptTextArea::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
                         for (const auto& c : allCursors)
                         {
                             if (!c.HasSelection()) continue;
-                            const int a = std::clamp(c.SelStart(), 0, textLen);
-                            const int b = std::clamp(c.SelEnd(), 0, textLen);
+                            const int a = std::clamp(c.SelectionStart(), 0, textLen);
+                            const int b = std::clamp(c.SelectionEnd(), 0, textLen);
                             if (a >= b) continue;
 
-                            const size_t actualLineA = GetLineIndexForBytePos(static_cast<size_t>(a));
+                            // Every visual row from the selection's first line to its last, folded rows
+                            // skipped, filled by the shared rule from the row's own caret map.
                             const size_t actualLineB = GetLineIndexForBytePos(static_cast<size_t>(b));
-
-                            for (size_t actualLine = actualLineA; actualLine <= actualLineB; ++actualLine)
+                            static thread_local std::vector<float> s_RowCaretX;
+                            for (size_t row = GetVisualLineNumber(GetLineIndexForBytePos(static_cast<size_t>(a)));
+                                 row < m_VisualLines.size() && m_VisualLines[row].ActualLine <= actualLineB; ++row)
                             {
-                                if (isActualLineHidden(actualLine))
+                                const auto& visual = m_VisualLines[row];
+                                if (isActualLineHidden(visual.ActualLine))
                                     continue;
-                                const int visualLine = static_cast<int>(GetVisualLineNumber(actualLine));
-
-                                const size_t lineStart = (actualLine < m_LineStarts.size())
-                                                            ? m_LineStarts[actualLine]
-                                                            : 0;
-                                size_t lineEnd = (actualLine + 1 < m_LineStarts.size())
-                                                    ? m_LineStarts[actualLine + 1]
-                                                    : textRef.size();
-                                if (lineEnd > lineStart && textRef[lineEnd - 1] == '\n') --lineEnd;
-                                if (lineEnd > lineStart && textRef[lineEnd - 1] == '\r') --lineEnd;
-
-                                const size_t startByte = std::max(static_cast<size_t>(a), lineStart);
-                                const size_t endByte   = std::min(static_cast<size_t>(b), lineEnd);
-
-                                const float startX = xForByteOnLine(startByte, visualLine);
-                                const float endX   = xForByteOnLine(endByte,   visualLine);
-                                float selW = std::max(0.0f, endX - startX);
-                                if (selW <= 0.0f && actualLine != actualLineB)
-                                    selW = fontSize * 0.5f;
-
-                                if (selW > 0.0f)
-                                {
-                                    const float ry = originY + static_cast<float>(visualLine) * met.LineAdvance;
-                                    UIPrimitive prim = MakeRect(originX + startX, ry, selW, met.LineAdvance, packedSelColor);
-                                    ctx.Emit(prim);
-                                }
+                                const std::string_view rowText(textRef.data() + visual.ByteStart,
+                                                               visual.ByteEndExclusive - visual.ByteStart);
+                                met.Font->BuildCaretMapUtf8(rowText, met.Px, s_RowCaretX, met.LetterSpacing);
+                                const auto span = UI::SelectedSpanOnLine(s_RowCaretX, visual.ByteStart,
+                                                                         visual.ByteEndExclusive, static_cast<size_t>(a),
+                                                                         static_cast<size_t>(b), fontSize * 0.5f);
+                                if (!span)
+                                    continue;
+                                const float ry = originY + static_cast<float>(row) * met.LineAdvance;
+                                ctx.Emit(MakeRect(originX + span->Left, ry, span->Width, met.LineAdvance, packedSelColor));
                             }
                         }
                     }
@@ -1725,7 +1695,7 @@ void ScriptTextArea::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
 
                         for (const auto& c : allCursors)
                         {
-                            const int clamped = std::clamp(c.caret, 0, textLen);
+                            const int clamped = std::clamp(c.Caret, 0, textLen);
                             const int caretVisualLine = byteToVisualLine(static_cast<size_t>(clamped));
                             if (caretVisualLine < 0) continue;
 

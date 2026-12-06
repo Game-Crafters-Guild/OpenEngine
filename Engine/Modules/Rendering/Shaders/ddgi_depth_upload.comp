@@ -15,8 +15,7 @@ layout(local_size_x = GE_DDGI_DEPTH_TILE_FINE, local_size_y = GE_DDGI_DEPTH_TILE
 
 layout(std140, set = 0, binding = 0) uniform DDGIDepthUploadParams
 {
-    vec4 uGridMinWS;     // xyz; the cell record compare needs the grid's placement
-    vec4 uGridSizeWS;    // xyz
+    ivec4 uGridMinCell;  // xyz = world cell of the grid's min corner, for the cell record compare
     ivec4 uProbeCount;   // xyz = res; w = probeTotal
     uvec4 uDispatch0;    // x = probeBase, y = probesThisTick
 } DDGIParams;
@@ -42,8 +41,7 @@ void main()
         return;
 
     GE_DDGIGridInfo grid;
-    grid.gridMinWS = DDGIParams.uGridMinWS.xyz;
-    grid.gridSizeWS = DDGIParams.uGridSizeWS.xyz;
+    grid.minCell = DDGIParams.uGridMinCell.xyz;
     grid.probeCount = DDGIParams.uProbeCount.xyz;
     grid.probeTotal = DDGIParams.uProbeCount.w;
 

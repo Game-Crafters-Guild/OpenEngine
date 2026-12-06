@@ -2,7 +2,7 @@
 //
 // A recycled GPUScene instance slot must not inherit the prior tenant's HZB
 // occlusion history, or the new instance pops in one frame late at the next
-// camera motion. GPUScene queues every RECYCLED slot (free-list reuse or
+// camera motion. GPUScene queues every RECYCLED slot (free-slot reuse or
 // re-append into a trimmed index) for a prevVisible[slot]=0xFFFFFFFF reset;
 // GPUCullingPipeline drains + coalesces the queue each frame and fills those
 // entries before phase A reads them.
@@ -267,7 +267,7 @@ TEST_F(GPUScenePrevVisibleResetTest, ReuseAfterSingleRemoveQueuesSlot)
     EXPECT_TRUE(Drain().empty()) << "remove alone does not queue";
 
     const uint32_t reused = m_Scene->AddInstance(MakeInstance(2u, 20u));
-    EXPECT_EQ(reused, a) << "LIFO free list should hand back the same slot";
+    EXPECT_EQ(reused, a) << "the lowest free slot goes to the next add";
     EXPECT_EQ(Drain(), std::vector<uint32_t>{a});
 }
 
@@ -291,7 +291,7 @@ TEST_F(GPUScenePrevVisibleResetTest, ReuseAfterBatchRemoveQueuesEachReusedSlot)
     EXPECT_EQ(Drain(), expected);
 }
 
-// Re-append into a TRIMMED index (free list empty after trim) also recycles a
+// Re-append into a TRIMMED index (no slot is free after the trim) also recycles a
 // previously-live slot → it must be queued.
 TEST_F(GPUScenePrevVisibleResetTest, ReAppendIntoTrimmedIndexQueuesSlot)
 {
@@ -300,9 +300,9 @@ TEST_F(GPUScenePrevVisibleResetTest, ReAppendIntoTrimmedIndexQueuesSlot)
     m_Scene->AddInstance(MakeInstance(1u, 10u)); // slot 2 (high-water = 3)
     (void)Drain();
 
-    m_Scene->RemoveInstance(2u); // tail → trims away; free list empties
+    m_Scene->RemoveInstance(2u); // tail → trims away; no slot stays free
     ASSERT_EQ(m_Scene->GetInstanceCount(), 2u);
-    ASSERT_TRUE(m_Scene->GetFreeInstanceSlots().empty());
+    ASSERT_EQ(m_Scene->GetInstanceCount(), m_Scene->GetLiveInstanceCount());
     EXPECT_TRUE(Drain().empty());
 
     const uint32_t reAppended = m_Scene->AddInstance(MakeInstance(2u, 20u));
@@ -327,7 +327,7 @@ TEST_F(GPUScenePrevVisibleResetTest, DrainClearsQueue)
 //
 // A consumer that carries per-instance state across frames may trust it only
 // while the slot's stamp is unchanged, so two tenants of one slot must never
-// share a stamp — through free-list reuse AND through a trimmed index that a
+// share a stamp — through free-slot reuse AND through a trimmed index that a
 // later append reoccupies. The stamp is what a batch key cannot be: a recycled
 // slot rejoins the very same (material, mesh) key with a different tenant.
 
@@ -340,7 +340,7 @@ TEST_F(GPUScenePrevVisibleResetTest, ContinuityStampIsFreshForEveryTenantOfASlot
 
     m_Scene->RemoveInstance(a);
     const uint32_t recycled = m_Scene->AddInstance(MakeInstance(1u, 10u)); // same key, new tenant
-    ASSERT_EQ(recycled, a) << "precondition: the free-list handed back the same slot";
+    ASSERT_EQ(recycled, a) << "precondition: the free set handed back the same slot";
     EXPECT_NE(m_Scene->GetInstanceContinuityStamp(a), firstTenant);
 }
 
@@ -419,7 +419,7 @@ TEST_F(GPUScenePrevVisibleResetTest, ContinuityDrainCoversTheRecycledSlotsToo)
 
     m_Scene->RemoveInstance(a);
     const uint32_t reused = m_Scene->AddInstance(MakeInstance(1u, 10u));
-    ASSERT_EQ(reused, a) << "precondition: the free-list handed back the same slot";
+    ASSERT_EQ(reused, a) << "precondition: the free set handed back the same slot";
 
     std::vector<uint32_t> recycled;
     m_Scene->DrainPrevVisibleResetSlots(recycled);

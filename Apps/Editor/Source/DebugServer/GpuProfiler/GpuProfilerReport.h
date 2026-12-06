@@ -17,6 +17,7 @@ struct GpuProfilerReportInput
     // Each scope's PassRow indexes Timings.
     std::span<const Rendering::RenderGraph::RGFrame::RGScopeTiming> Scopes;
     std::span<const Rendering::RenderGraph::RGFrame::RGSkippedPass> Skipped;
+    // ResolveStats.Frame is RGFrame::FrameIndex() of the frame that recorded Timings.
     Rendering::RenderGraph::RGFrame::RGProfilingResolveStats ResolveStats;
     bool ProfilingEnabled = false;
     Rendering::TimestampSemantics TimingSemantics = Rendering::TimestampSemantics::PipelinePoint;
@@ -24,11 +25,9 @@ struct GpuProfilerReportInput
     bool StatisticsSupported = false;
 };
 
-// The get_gpu_profiler reply: one row per pass with its CPU and GPU times, the
-// resolve counts, the warnings that change how the times read, and, while
-// pipeline statistics are on, each row's counters or the reason it has none and
-// the rows of the producers that draw inside it ("scopes"); and the passes that a
-// feature skipped this frame, with their state ("skippedPasses").
+// The get_gpu_profiler reply: per-pass CPU and GPU times, resolve counts and warnings, the counters
+// and producer scopes while statistics are on, the skipped passes with their state, and the
+// frame that recorded the rows ("frame", absent when there are no rows).
 nlohmann::json DescribeGpuProfiler(const GpuProfilerReportInput& input);
 
 } // namespace GameEngine::Editor

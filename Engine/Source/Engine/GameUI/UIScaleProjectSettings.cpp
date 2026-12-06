@@ -1,5 +1,6 @@
 #include "Engine/GameUI/UIScaleProjectSettings.h"
 
+#include "Engine/Build/GameConfig.h"
 #include "Logger/Logger.h"
 
 #include <algorithm>
@@ -12,10 +13,6 @@ namespace GameEngine
 {
 namespace
 {
-// The editor's per-project settings file. Read-only from here; EditorPaths owns
-// the authoritative construction for the editor, which is also its only writer.
-constexpr const char* kEditorDirName = ".Editor";
-constexpr const char* kProjectSettingsFileName = "ProjectSettings.json";
 constexpr const char* kModeKey = "mode";
 constexpr const char* kReferenceWidthKey = "referenceWidth";
 constexpr const char* kReferenceHeightKey = "referenceHeight";
@@ -82,8 +79,7 @@ UI::UIScaleSettings UIScaleProjectSettings::Load(const std::filesystem::path& wo
     if (workspaceRoot.empty())
         return {};
 
-    const std::filesystem::path settingsPath =
-        (workspaceRoot / kEditorDirName / kProjectSettingsFileName).lexically_normal();
+    const std::filesystem::path settingsPath = ProjectSettingsFilePath(workspaceRoot);
     std::ifstream file(settingsPath);
     if (!file.is_open())
         return {};

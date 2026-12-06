@@ -52,10 +52,37 @@ struct PageTexel
     float32 StrideZ = 0.0f;
 };
 
-/// Where terrain UV (u, v), clamped to [0, 1]^2, falls at level `level` of the pyramid `levels`
-/// (BuildPageStoreLevels): level-0 sample i sits at i / (samples - 1), level-L sample j at
-/// level-0 sample j * 2^L.
-PageTexel LocatePageTexel(std::span<const PageStreaming::PageStoreLevel> levels, uint32 level, float32 u, float32 v);
+/// A level-0 lattice coordinate split into its texel and the fraction past it.
+struct LatticeSplit
+{
+    int64 Texel = 0;
+    float32 Fraction = 0.0f; ///< in [0, 1)
+};
+
+/// Splits lattice coordinate `coordinate` into floor(coordinate) and the 32-bit fraction past it. A
+/// fraction that rounds to 1 (the coordinate within 2^-25 below an integer) carries into the next
+/// texel with fraction 0. The texel is signed and not clamped: a planet anchor can lie off its face.
+LatticeSplit SplitLatticeCoordinate(float64 coordinate);
+
+/// A position on a planar field (cbt_page.glsl CBTPagePoint on face 0): along each axis the level-0
+/// texel and the fraction past it in [0, 1).
+struct PagePoint
+{
+    uint32 TexelX = 0;
+    uint32 TexelZ = 0;
+    float32 FractionX = 0.0f;
+    float32 FractionZ = 0.0f;
+};
+
+/// The point at level-0 lattice coordinates (x, z), each at least 0, on a lattice of samplesX x samplesZ
+/// (at least 2 each): each axis split by SplitLatticeCoordinate, then clamped to the lattice, where a
+/// texel at or past samples - 1 gives samples - 1 and fraction 0.
+PagePoint PagePointAtCoordinate(float64 coordinateX, float64 coordinateZ, uint32 samplesX, uint32 samplesZ);
+
+/// Where `point` falls at level `level` of the pyramid `levels` (BuildPageStoreLevels): level-L sample
+/// j sits at level-0 sample j * 2^L. The order of operations is cbt_page.glsl's CBT_PageIndex and
+/// CBT_PageStride, so the two agree bit for bit.
+PageTexel LocatePageTexel(std::span<const PageStreaming::PageStoreLevel> levels, uint32 level, const PagePoint& point);
 
 /// The terrain UV along an axis of `samples` level-0 samples that page `page` of level `level` reads:
 /// its owned samples and one sample of its level on each side, for the bilinear tap across its edge.
@@ -98,6 +125,7 @@ struct PagedHeightSampler
     float32 SampleLevel(float32 u, float32 v, uint32 level, uint32& outLevel) const;
 
 private:
+    float32 SampleLevelAt(const PagePoint& point, uint32 level, uint32& outLevel) const;
     float32 SampleResidentPage(const PageTexel& texel, uint32 slot) const;
 };
 

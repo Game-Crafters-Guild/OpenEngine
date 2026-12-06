@@ -6,6 +6,7 @@
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Core/RecomputeElision.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Types/Types.h"
 
 #include <cstdint>
 #include <memory>
@@ -51,7 +52,7 @@ class ComputeShaderNode final : public IRenderPipelineNode
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void DeclareForView(ViewDeclare& d) override;
-    void RequestPausedViewPipelines(const PausedViewPrewarm& prewarm) override;
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
     void EnsureCachedPipeline(GameEngine::Rendering::IDevice* device);
@@ -116,17 +117,20 @@ class ComputeShaderNode final : public IRenderPipelineNode
     {
         GameEngine::Rendering::RecomputeElisionGate Gate;
         bool LogState = false;
+        // The input record of each declare. Evaluate copies it and does not take it, so it keeps its storage.
+        GameEngine::Rendering::ElisionInputBlob Inputs;
     };
-    std::unordered_map<uint32_t, ViewElisionGate> m_ElisionGates; // keyed by ViewId
+    // Keyed by ViewId. An insert moves the records: a declare holds its record from its one lookup to its Evaluate.
+    FastHashMap<uint32_t, ViewElisionGate> m_ElisionGates;
 
     // Named resource bindings (bindingName -> resourceRef).
     // Bound via shaderdesc metadata (set0) when available.
-    std::unordered_map<std::string, std::string> m_Inputs;   // textures (bindingName -> textureRef)
-    std::unordered_map<std::string, std::string> m_Samplers; // samplers (bindingName -> sampler name/preset)
-    std::unordered_map<std::string, std::string> m_InputUsageStrings;
-    std::unordered_map<std::string, std::string> m_BufferBindings;
-    std::unordered_map<std::string, std::string> m_BufferUsageStrings;
-    std::unordered_map<std::string, std::array<uint32_t, 4>> m_UniformWritesU32x4;
+    FastHashMap<std::string, std::string> m_Inputs;   // textures (bindingName -> textureRef)
+    FastHashMap<std::string, std::string> m_Samplers; // samplers (bindingName -> sampler name/preset)
+    FastHashMap<std::string, std::string> m_InputUsageStrings;
+    FastHashMap<std::string, std::string> m_BufferBindings;
+    FastHashMap<std::string, std::string> m_BufferUsageStrings;
+    FastHashMap<std::string, std::array<uint32_t, 4>> m_UniformWritesU32x4;
     std::vector<std::string> m_PostProcessUniformBuffers;
 
     struct PushConstantEntry
@@ -144,7 +148,8 @@ class ComputeShaderNode final : public IRenderPipelineNode
     GameEngine::Rendering::SamplerHandle m_LinearClampSampler{};
     std::unique_ptr<GameEngine::Rendering::ShaderMeta> m_ShaderMeta;
     GameEngine::Rendering::ComputePipelineId m_PipelineId{};
-    GameEngine::Rendering::DescriptorSetLayoutDesc m_Set0Layout;
+    // The set-0 description of each dispatch. The pipeline build sets its layout; a dispatch uses it without a copy.
+    GameEngine::Rendering::DescriptorSetDesc m_Set0Desc{.debugName = "Pipeline.ComputeShader.Set0", .transient = true};
     std::vector<uint8_t> m_CsBytes;
     std::string m_PipelineDebugName;
 
@@ -160,6 +165,7 @@ class ComputeShaderNode final : public IRenderPipelineNode
     bool m_LoggedBindingsMissingFromMeta = false;
     bool m_LoggedMissingTextureBindings = false;
     bool m_LoggedMissingSamplerBindings = false;
+    bool m_LoggedMultisampledInput = false;
     bool m_LoggedDefaultedBindings = false;
 };
 

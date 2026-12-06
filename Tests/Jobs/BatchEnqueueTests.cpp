@@ -568,10 +568,11 @@ TEST(JobSystemBench, BENCHMARK_BatchCallerCost)
     // A factor of 2 still fails a batch path that costs as much as the loop.
     constexpr double kStormBeatsSinglesFactor = 2.0;
     // Every run prints and records the ratio, so that each run gives a row. A load skip leaves the gate not judged.
+    const LatencyBudget judged = JudgeLatencyBudgetNow(budget);
     const std::string record = "singles/storm " + FormatFixed(singlesMedian / stormMedian, 2) + " against the " +
                                FormatFixed(kStormBeatsSinglesFactor, 0) + "x line, " +
-                               (budget.Verdict == LatencyBudgetVerdict::Skip ? "not judged: " : "judged: ") +
-                               budget.Describe();
+                               (judged.Verdict == LatencyBudgetVerdict::Skip ? "not judged: " : "judged: ") +
+                               judged.Describe();
     std::printf("[bench] relative gate storm %.2fus, line %.2fus, %s\n", stormMedian,
                 singlesMedian / kStormBeatsSinglesFactor, record.c_str());
     ::testing::Test::RecordProperty("BatchCallerCostRatio", record);
@@ -579,21 +580,25 @@ TEST(JobSystemBench, BENCHMARK_BatchCallerCost)
     // Absolute ceilings are calibrated on the Windows bench box (macOS sits right at the storm line and crosses it on
     // box noise): REPORT-only off Windows. The load can widen them and skip all three gates; the relative gate is not
     // widened, because its two medians come from the same samples.
-    if (budget.Verdict == LatencyBudgetVerdict::Skip)
+    if (judged.Verdict == LatencyBudgetVerdict::Skip)
     {
         pool.Shutdown();
-        GTEST_SKIP() << budget.Describe();
+        GTEST_SKIP() << judged.Describe();
     }
 #if defined(_WIN32)
     // The §3 "200-task burst" spec gate, asserted directly.
-    EXPECT_LT(burstMedian, budget.Scale(30.0)) << budget.Describe();
+    constexpr double kBurstMedianCeilingUs = 30.0;
+    ExpectWithinBudget(burstMedian, kBurstMedianCeilingUs, budget,
+                       "BatchCallerCost burst median us (the 200-task burst spec gate)");
     // The 13-run storm pays 13 legitimate bounded-wake decisions; assert the
     // structural wins (large factor over per-task, sane ceiling) and report
     // the spec line above for the PR table (TrueColdFork convention).
-    EXPECT_LT(stormMedian, budget.Scale(100.0)) << budget.Describe();
+    constexpr double kStormMedianCeilingUs = 100.0;
+    ExpectWithinBudget(stormMedian, kStormMedianCeilingUs, budget,
+                       "BatchCallerCost storm median us (a storm ceiling regression)");
 #endif
     EXPECT_LT(stormMedian, singlesMedian / kStormBeatsSinglesFactor)
-        << "batch publication no longer meaningfully beats the per-task loop; " << budget.Describe()
+        << "batch publication no longer meaningfully beats the per-task loop; " << judged.Describe()
         << "; the load does not widen this gate";
 
     pool.Shutdown();

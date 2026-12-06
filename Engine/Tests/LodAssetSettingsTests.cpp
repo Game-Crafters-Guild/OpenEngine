@@ -1,10 +1,17 @@
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/LodAssetSettings.h"
 #include "Assets/MeshLODGenerator.h"
+#include "FileSystem/FileReadQueue.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "TestTempDir.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <clocale>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace GameEngine;
@@ -56,7 +63,34 @@ TEST(LodAssetSettings, CsvMalformedTokensKeepDefaults) {
     EXPECT_FLOAT_EQ(out[3], 0.1f);  // missing -> default
 }
 
-// N8: std::from_chars is locale-independent, so comma-separated dot-decimals
+// Each comma starts the next slot, also after an empty field, and fields past maxCount are not read.
+TEST(LodAssetSettings, CsvFieldsFillSlotsInOrderUpToMaxCount) {
+    float out[5] = {9, 9, 9, 9, 9};
+    LodAssetSettings::DecodeFloatCsv("0.5,,0.75,0.9,7", out, 4u);
+    EXPECT_FLOAT_EQ(out[0], 0.5f);
+    EXPECT_FLOAT_EQ(out[1], 9.0f);
+    EXPECT_FLOAT_EQ(out[2], 0.75f);
+    EXPECT_FLOAT_EQ(out[3], 0.9f);
+    EXPECT_FLOAT_EQ(out[4], 9.0f);
+
+    float two[3] = {9, 9, 9};
+    LodAssetSettings::DecodeFloatCsv("1,2,3", two, 2u);
+    EXPECT_FLOAT_EQ(two[0], 1.0f);
+    EXPECT_FLOAT_EQ(two[1], 2.0f);
+    EXPECT_FLOAT_EQ(two[2], 9.0f);
+}
+
+// A field reads the same with \r, \n, \v or \f at an end; a field of only white space keeps the default.
+TEST(LodAssetSettings, CsvFieldsIgnoreWhiteSpaceAtTheirEnds) {
+    float out[4] = {9, 9, 9, 9};
+    LodAssetSettings::DecodeFloatCsv("0.5\r,\v0.25\f,\n,\t \r", out, 4u);
+    EXPECT_FLOAT_EQ(out[0], 0.5f);
+    EXPECT_FLOAT_EQ(out[1], 0.25f);
+    EXPECT_FLOAT_EQ(out[2], 9.0f);
+    EXPECT_FLOAT_EQ(out[3], 9.0f);
+}
+
+// The decode reads each field in the classic locale, so dot decimals between commas
 // survive a comma-decimal locale (where std::stof would misparse).
 TEST(LodAssetSettings, CsvParsesUnderCommaDecimalLocale) {
     ScopedCommaLocale locale;
@@ -113,4 +147,35 @@ TEST(LodAssetSettings, ToConfigClampsLodCount) {
     EXPECT_EQ(s.ToConfig().LodCount, MeshLODConfig::kMaxLODs);
     s.LodCount = 0;
     EXPECT_EQ(s.ToConfig().LodCount, 1u);
+}
+
+// A model whose kv holds no Impostor key reads the switch Off; Save then Load gives each value back.
+TEST(LodAssetSettings, TheImpostorSwitchReadsOffWhenAbsentAndRoundTrips) {
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("lod-impostor-switch")};
+    std::filesystem::create_directories(folder.Path() / "Assets");
+    const std::filesystem::path model = folder.Path() / "Assets" / "tree.obj";
+    std::ofstream(model) << "o tree\n";
+    JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue readQueue(pool);
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(&readQueue));
+    AssetSourceDesc source;
+    source.Alias = "project";
+    source.Root = folder.Path() / "Assets";
+    source.AuthoritativeDbFile = folder.Path() / "AssetDatabase.assetdb";
+    source.CacheRoot = folder.Path() / "Derived" / "AssetDatabase";
+    source.RequiresScan = true;
+    ASSERT_TRUE(assets.RegisterSource(source));
+    assets.WaitForStartupScan(source.Alias);
+    ASSERT_FALSE(assets.ResolveAssetGuid(model, source.Alias).IsNull());
+    AssetRegistry& registry = assets.GetRegistry();
+
+    EXPECT_FALSE(LodAssetSettings::Load(registry, model).Impostor);
+    LodAssetSettings settings = LodAssetSettings::Load(registry, model);
+    settings.Impostor = true;
+    ASSERT_TRUE(settings.Save(registry, model));
+    EXPECT_TRUE(LodAssetSettings::Load(registry, model).Impostor);
+    settings.Impostor = false;
+    ASSERT_TRUE(settings.Save(registry, model));
+    EXPECT_FALSE(LodAssetSettings::Load(registry, model).Impostor);
 }

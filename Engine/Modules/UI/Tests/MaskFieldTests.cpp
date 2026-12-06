@@ -9,6 +9,7 @@
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/ITextMeasurable.h"
 #include "UI/Controls/ScrollView.h"
+#include "UI/Controls/Scrollbar.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIEvents.h"
@@ -337,4 +338,106 @@ TEST(MaskFieldTests, ThePopupFitsItsWidestNameAndALongNameEndsInAnEllipsis)
     name = OptionRowLabel(*MaskFieldAccess::OptionRows(*field)[0]);
     ASSERT_NE(name, nullptr);
     EXPECT_TRUE(name->GetTextMeasurable()->WasLastRunEllipsized()) << "the long name ends in an ellipsis";
+}
+
+// A laid-out tall MaskField near the bottom opens upward inside the window, keeps its upward flip after
+// capping its option list, and stays idle once settled.
+TEST(MaskFieldTests, ALaidOutTallPopupStaysInsideTheWindowAndKeepsItsUpwardFlip)
+{
+    constexpr uint32 kOptionCount = 24;
+    UITesting::IsolatedUIFixture fixture;
+    const bool built = fixture.Build(
+        1.0f, R"(<uielement id="root"><uielement id="host"/></uielement>)", R"(
+#root { width: 400px; height: 300px; position: relative; }
+#host { position: absolute; left: 20px; top: 210px; width: 160px; }
+.dropdown { min-width: 140px; position: relative; }
+.dropdown-header { height: 24px; }
+.dropdown-items { display: none; position: absolute; top: 100%; left: 0px; margin-top: 2px; border-width: 1px; overflow: hidden; }
+.dropdown.open-upward > .dropdown-items { top: auto; bottom: 100%; margin-top: 0px; margin-bottom: 2px; }
+.dropdown-items.open { display: flex; flex-direction: column; }
+.dropdown-item { height: 24px; flex-shrink: 0; }
+.dropdown-separator { height: 1px; margin: 2px 0px; flex-shrink: 0; }
+)");
+    if (!fixture.DeviceAvailable())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(built) << fixture.Diagnostic();
+
+    auto owned = std::make_unique<MaskField>();
+    MaskField* field = owned.get();
+    fixture.Element("host")->AddChild(std::move(owned));
+    std::vector<MaskOption> options;
+    options.reserve(kOptionCount);
+    for (uint32 index = 0; index < kOptionCount; ++index)
+        options.push_back({1u << index, "Layer " + std::to_string(index)});
+    field->SetOptions(options);
+    fixture.Settle();
+
+    MaskFieldAccess::OpenPopup(*field);
+    fixture.Settle();
+
+    ASSERT_TRUE(field->IsPopupOpen());
+    EXPECT_TRUE(field->HasClass("open-upward"));
+    const Mathematics::Rect headerBox = field->GetWindowRect();
+    const Mathematics::Rect popupBox = MaskFieldAccess::Popup(*field)->GetWindowRect();
+    EXPECT_GE(popupBox.Y, 0.0f) << "the upward popup ran past the window's top edge";
+    EXPECT_LE(popupBox.Bottom(), headerBox.Y + 0.5f);
+
+    ScrollView* optionList = MaskFieldAccess::OptionList(*field);
+    ASSERT_NE(optionList, nullptr);
+    EXPECT_GT(optionList->GetContentHeight(), optionList->GetViewportHeight());
+
+    fixture.Manager().SetUpdateProfilingEnabled(true);
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        fixture.StepFrame();
+        UIManager::UpdateProfileFrame profile;
+        ASSERT_TRUE(fixture.Manager().GetLastUpdateProfileFrame(profile));
+        EXPECT_NE(profile.IdleFrame, 0u) << "frame " << frame << " was not idle";
+    }
+    fixture.Manager().SetUpdateProfilingEnabled(false);
+}
+
+// A long option label that elides horizontally in a capped popup never turns on a horizontal scrollbar.
+TEST(MaskFieldTests, ALongOptionLabelShowsNoHorizontalScrollbar)
+{
+    const std::string maskFieldSheet = ReadStagedMaskFieldSheet();
+    ASSERT_FALSE(maskFieldSheet.empty()) << "controls/MaskField.css is not staged next to the test exe";
+    UITesting::IsolatedUIFixture fixture;
+    const bool built = fixture.Build(
+        1.0f, R"(<uielement id="root"><uielement id="host"/></uielement>)",
+        R"(
+#root { width: 320px; height: 300px; position: relative; }
+#host { position: absolute; left: 20px; top: 20px; width: 120px; }
+.dropdown { min-width: 120px; position: relative; }
+.dropdown-header { height: 24px; }
+.dropdown-items { display: none; position: absolute; top: 100%; left: 0px; width: 100%; overflow: hidden; }
+.dropdown-items.fit-content { width: auto; min-width: 100%; }
+.dropdown-items.open { display: flex; flex-direction: column; }
+.dropdown-item { height: 24px; flex-shrink: 0; }
+)" + maskFieldSheet);
+    if (!fixture.DeviceAvailable())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(built) << fixture.Diagnostic();
+
+    auto owned = std::make_unique<MaskField>();
+    MaskField* field = owned.get();
+    fixture.Element("host")->AddChild(std::move(owned));
+    const std::vector<MaskOption> options = {
+        {1u << 0, "Default"},
+        {1u << 1, std::string(200, 'W')},
+        {1u << 2, "Shadows"},
+    };
+    field->SetOptions(options);
+    fixture.Settle();
+
+    MaskFieldAccess::OpenPopup(*field);
+    fixture.Settle();
+
+    ScrollView* optionList = MaskFieldAccess::OptionList(*field);
+    ASSERT_NE(optionList, nullptr);
+    const auto* horizontalBar = dynamic_cast<const Scrollbar*>(optionList->GetHorizontalScrollbar());
+    ASSERT_NE(horizontalBar, nullptr);
+    EXPECT_TRUE(horizontalBar->IsHidden())
+        << "MaskField option list showed a horizontal scrollbar for a long option label";
+    EXPECT_LE(optionList->GetContentWidth(), optionList->GetViewportWidth() + 0.5f);
 }

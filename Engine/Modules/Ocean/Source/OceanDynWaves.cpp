@@ -131,6 +131,11 @@ const OceanCascadeLayoutGPU& OceanDynWaves::GetLayout() const
     return m_State[m_WriteIndex].GetLayout();
 }
 
+OceanCascadeLayoutGPU OceanDynWaves::LayoutInAnchor(const OceanAnchor& anchor) const
+{
+    return m_State[m_WriteIndex].LayoutInAnchor(anchor);
+}
+
 RenderGraph::RGTexture OceanDynWaves::ImportWriteRG(RenderGraph::RGFrame& frame) const
 {
     return m_State[m_WriteIndex].ImportRG(frame);
@@ -153,17 +158,17 @@ RenderGraph::RGTexture OceanDynWaves::ImportPrevRG(RenderGraph::RGFrame& frame,
     return m_State[(writeIndex & 1u) ^ 1u].ImportRG(frame);
 }
 
-void OceanDynWaves::BeginFrame(float cameraX, float cameraZ)
+void OceanDynWaves::BeginFrame(const OceanSnapEye& eye)
 {
     // Flip first so the write target is fixed for the whole frame (binding +
     // dispatch agree); the previous write becomes this frame's wave-equation read.
     m_WriteIndex ^= 1u;
-    m_State[m_WriteIndex].SnapToCamera(cameraX, cameraZ);
+    m_State[m_WriteIndex].SnapToCamera(eye);
 }
 
-uint32 OceanDynWaves::BeginSubstep(float cameraX, float cameraZ)
+uint32 OceanDynWaves::BeginSubstep(const OceanSnapEye& eye)
 {
-    BeginFrame(cameraX, cameraZ);
+    BeginFrame(eye);
     return m_WriteIndex;
 }
 
@@ -258,10 +263,10 @@ void OceanDynWaves::FillParams(OceanDynWavesParamsGPU& out)
     m_Params.Resolution = m_Resolution;
     m_Params.LodCount = m_LodCount;
     // The write target's layout drives the dispatch. The previous target keeps the
-    // layout it was written with, so the shader can reproject history by world XZ
-    // instead of by same-UV.
+    // layout it was written with, moved into the write target's anchor, so the shader
+    // can reproject history by world XZ instead of by same-UV.
     m_Params.Cascade = m_State[m_WriteIndex].GetLayout();
-    m_Params.PrevCascade = m_State[m_WriteIndex ^ 1u].GetLayout();
+    m_Params.PrevCascade = m_State[m_WriteIndex ^ 1u].LayoutInAnchor(m_State[m_WriteIndex].GetAnchor());
     out = m_Params;
 }
 
@@ -273,9 +278,8 @@ void OceanDynWaves::FillParams(OceanDynWavesParamsGPU& out, uint32 writeIndex,
     out.LodCount = m_LodCount;
     out.DeltaTime = m_SubstepDelta;
     out.ImpulseCount = substepIndex == 0u ? m_PendingImpulseCount : 0u;
-    out.ResetHistory = m_ResetHistory && substepIndex == 0u ? 1u : 0u;
     out.Cascade = m_State[writeIndex & 1u].GetLayout();
-    out.PrevCascade = m_State[(writeIndex & 1u) ^ 1u].GetLayout();
+    out.PrevCascade = m_State[(writeIndex & 1u) ^ 1u].LayoutInAnchor(m_State[writeIndex & 1u].GetAnchor());
 }
 
 void OceanDynWaves::FinishSubsteps()
@@ -283,7 +287,6 @@ void OceanDynWaves::FinishSubsteps()
     m_PendingSubsteps = 0u;
     m_PendingImpulseCount = 0u;
     m_Params.ImpulseCount = 0u;
-    m_ResetHistory = false;
 }
 
 void OceanDynWaves::RecordDispatch(IDevice* device, CommandList* cl,

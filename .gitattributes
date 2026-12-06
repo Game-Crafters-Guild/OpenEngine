@@ -41,6 +41,33 @@ CMakeLists.txt text eol=lf
 *.assetdb text eol=lf
 # Published package identity manifests (JSONL; republish is byte-compared — keep LF)
 .assetmanifest text eol=lf
+# Text asset formats that the engine reads and writes: LF in every checkout, so a file's bytes
+# and their hash are the same on every platform.
+*.scene text eol=lf
+*.prefab text eol=lf
+*.timeline text eol=lf
+*.clipset text eol=lf
+*.material text eol=lf
+*.mat text eol=lf
+*.mtlx text eol=lf
+*.graph text eol=lf
+*.animgraph text eol=lf
+*.anim text eol=lf
+*.animation text eol=lf
+*.animlib text eol=lf
+*.animationlib text eol=lf
+*.animcontroller text eol=lf
+*.spriteframes text eol=lf
+*.rendergraph text eol=lf
+*.renderpipeline text eol=lf
+*.terrainmatlib text eol=lf
+*.particlestack text eol=lf
+*.lensflare text eol=lf
+*.flareatlas text eol=lf
+*.oceanpreset text eol=lf
+*.oceansettings text eol=lf
+*.scribe text eol=lf
+*.config text eol=lf
 
 # Shell/Windows scripts
 *.sh  text eol=lf

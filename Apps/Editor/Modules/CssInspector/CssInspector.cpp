@@ -8,11 +8,11 @@
 #include "UI/StyleDeclaration.h"
 #include "UI/UIStyle.h"
 #include "UI/StyleProperties.h"
+#include "Types/ColorUtils.h"
 #include "Types/FormatNumber.h"
 
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -43,26 +43,14 @@ namespace
         }
         return number;
     }
-    static std::string formatColor(uint32_t c) { char b[10]; std::snprintf(b, sizeof(b), "#%02X%02X%02X%02X", (c>>24)&0xFF, (c>>16)&0xFF, (c>>8)&0xFF, c&0xFF); return b; }
-    static std::string formatColor6(uint32_t c) { char b[8]; std::snprintf(b, sizeof(b), "%06X", c & 0xFFFFFFu); return std::string(b); }
 
     // Parse color code from tooltip text; returns 0xAARRGGBB for swatch background, or nullopt if not a color.
     static std::optional<uint32_t> parseColorFromText(std::string_view s)
     {
-        auto hex = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            return -1;
-        };
-        auto readHex = [&hex](std::string_view t, size_t i, int digits) -> std::optional<uint32_t> {
-            uint32_t v = 0;
-            for (int d = 0; d < digits && i + d < t.size(); ++d) {
-                int h = hex(t[i + d]);
-                if (h < 0) return std::nullopt;
-                v = (v << 4) | static_cast<uint32_t>(h);
-            }
-            return (digits == 6) ? (0xFF000000u | v) : v; // 6-digit -> opaque
+        // Six digits read as an opaque color, eight as alpha first; the callers below check the length first.
+        auto readHex = [](std::string_view text, size_t start, size_t digits) -> std::optional<uint32_t> {
+            const ColorUtils::HexColorForm form = digits == 6 ? ColorUtils::HexColorForm::Rgb : ColorUtils::HexColorForm::Argb;
+            return ColorUtils::ParseHexColor(text.substr(start, digits), form);
         };
         while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
         if (s.size() >= 1 && s[0] == '#')
@@ -146,11 +134,7 @@ namespace
             else if (auto* i = std::get_if<int>(&entry.Value))
                 value = std::to_string(*i);
             else if (auto* u = std::get_if<uint32_t>(&entry.Value))
-            {
-                char buf[12];
-                std::snprintf(buf, sizeof(buf), "#%08X", *u);
-                value = buf;
-            }
+                value = ColorUtils::FormatHexColor(*u, ColorUtils::HexColorForm::Argb);
             else if (auto* b = std::get_if<bool>(&entry.Value))
                 value = *b ? "true" : "false";
             else if (auto* len = std::get_if<StyleLength>(&entry.Value))
@@ -184,8 +168,9 @@ namespace
             if (!lo.Height.IsAuto()) prop("  height: ", FormatLength(lo.Height));
             if (lo.Padding.Top != 0.f || lo.Padding.Left != 0.f) prop("  padding: ", px(lo.Padding.Top) + " " + px(lo.Padding.Right) + " " + px(lo.Padding.Bottom) + " " + px(lo.Padding.Left));
             if (lo.Margin.Top != 0.f || lo.Margin.Left != 0.f) prop("  margin: ", px(lo.Margin.Top) + " " + px(lo.Margin.Right) + " " + px(lo.Margin.Bottom) + " " + px(lo.Margin.Left));
-            if (vs.HasColor) { appendSegment(segs, "  color: #", kLabelColor); appendSegment(segs, formatColor6(vs.Color) + ";\n", 0); }
-            if ((vs.BackgroundColor & 0xFF000000u) != 0) { appendSegment(segs, "  background: ", kLabelColor); appendSegment(segs, formatColor(vs.BackgroundColor) + ";\n", 0); }
+            // The color label holds the '#', so its value segment starts at the first digit.
+            if (vs.HasColor) { appendSegment(segs, "  color: #", kLabelColor); appendSegment(segs, ColorUtils::FormatHexColor(vs.Color, ColorUtils::HexColorForm::Rgb).substr(1) + ";\n", 0); }
+            if ((vs.BackgroundColor & 0xFF000000u) != 0) { appendSegment(segs, "  background: ", kLabelColor); appendSegment(segs, ColorUtils::FormatHexColor(vs.BackgroundColor, ColorUtils::HexColorForm::Argb) + ";\n", 0); }
             if (vs.HasFontSize) prop("  font-size: ", px(vs.FontSize) + "px");
             if (vs.HasFontFamily && vs.FontFamily && !vs.FontFamily->empty())
             {

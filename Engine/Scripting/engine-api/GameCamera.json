@@ -1,0 +1,71 @@
+{
+  "format": 1,
+  "name": "GameCamera",
+  "hash": "0xb35545104cfb7401",
+  "constants": [],
+  "enums": [],
+  "events": [],
+  "functions": [
+    {
+      "id": "GameCamera.ScreenPointToRay",
+      "name": "ScreenPointToRay",
+      "cpp": "GameEngine::Rendering::Script::ScreenPointToRay",
+      "header": "Rendering/GameCameraScriptApi.h",
+      "line": 35,
+      "doc": "The ray through a point of the play surface for the active game camera: give it the position from Input.GetMousePosition, in the same units, to get the ray under the cursor. The ray starts on the camera's near plane and goes away from the camera. The same point of the picture gives the same ray in the editor's Game View and in the Player. False when the world has no camera, when the point is in the black bars of a camera with an aspect ratio preset or outside the surface, before the host has the surface, and for an orthographic pixel-perfect camera.",
+      "thread": "engine",
+      "try": true,
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "point",
+          "kind": "Vec2"
+        },
+        {
+          "name": "ray",
+          "kind": "Record",
+          "type": "GameCamera.WorldRay",
+          "out": true
+        }
+      ]
+    }
+  ],
+  "handles": [],
+  "records": [
+    {
+      "id": "GameCamera.WorldRay",
+      "name": "WorldRay",
+      "cpp": "GameEngine::Rendering::Script::WorldRay",
+      "header": "Rendering/GameCameraScriptApi.h",
+      "line": 22,
+      "doc": "A ray in world space: it starts at origin, in meters, and goes along direction, which has length 1.",
+      "size": 40,
+      "align": 8,
+      "fields": [
+        {
+          "name": "origin",
+          "kind": "WorldPosition",
+          "offset": 0,
+          "default": [
+            "0",
+            "0",
+            "0"
+          ]
+        },
+        {
+          "name": "direction",
+          "kind": "Vec3",
+          "offset": 24,
+          "default": [
+            "0",
+            "0",
+            "1"
+          ]
+        }
+      ]
+    }
+  ]
+}

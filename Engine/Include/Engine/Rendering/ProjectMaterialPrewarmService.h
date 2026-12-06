@@ -19,6 +19,7 @@ class AssetManager;
 namespace Engine::Renderer
 {
 class MaterialSystem;
+struct ProjectMaterialPrewarmServiceTestAccess;
 
 // Main-thread pump for best-effort project material warm-up. Discovery reads
 // registry records and, for models, the imported-material record a previous load
@@ -51,6 +52,11 @@ public:
                 const std::function<Rendering::MaterialKeyword()>& resolveWorldPassKeywords);
 
 private:
+    friend struct ProjectMaterialPrewarmServiceTestAccess;
+
+    // Sets a callback that the listing worker runs before discovery; for tests.
+    void SetListingHookForTests(std::function<void()> hook);
+
     struct State;
     std::unique_ptr<State> m_State;
 };

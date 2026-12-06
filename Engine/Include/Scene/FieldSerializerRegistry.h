@@ -47,9 +47,9 @@ class IFieldSerializer
 class FieldSerializerRegistry
 {
   public:
-    // Resolve the codec for a field: the enum name codec when FieldInfo::EnumNames is set, else the
-    // flat default keyed by FieldInfo::Type. Null when the type has no serializer (Mat4 / Bytes) —
-    // the caller skips the field with a warning.
+    // The codec of a field: the list codec "[e0, e1, ...]" for a C array of one codec kind (not a char,
+    // AssetGuid or struct array), the enumerator name codec when FieldInfo::EnumNames is set, else the
+    // default of FieldInfo::Type. Null for a kind with no codec (Mat4, Bytes, Unknown).
     static const IFieldSerializer* Resolve(const ECS::FieldInfo& info);
 };
 

@@ -232,3 +232,110 @@ TEST(PipelineLayoutDedup, GraphicsReorderedSetLayoutsProduceDifferentLayouts) {
     EXPECT_NE(l1, l2) << "Reordered set layouts should produce different pipeline layouts (set index order matters)";
 }
 
+static PipelineDesc MakeOneSetGraphicsDesc(const std::vector<uint8_t>& vsBytes,
+                                           const std::vector<uint8_t>& fsBytes,
+                                           const DescriptorSetLayoutDesc& set0,
+                                           const char* debugName)
+{
+    PipelineDesc desc{};
+    desc.type = PipelineType::Graphics;
+    desc.debugName = debugName;
+    desc.vertexShader = vsBytes;
+    desc.pixelShader = fsBytes;
+    desc.descriptorSetLayouts = {set0};
+    desc.colorAttachmentFormats = {(uint32_t)TextureFormat::BGRA8_UNORM};
+    return desc;
+}
+
+// The layout caches key on a hash of the binding fields, so a binding that differs only in its
+// flags must get its own set layout and its own pipeline layout.
+TEST(PipelineLayoutDedup, GraphicsBindingFlagVariantsProduceDifferentLayouts) {
+    DeviceDesc deviceDesc{}; deviceDesc.preferredAPI = GraphicsAPI::Vulkan; deviceDesc.enableDynamicRendering = true;
+    auto device = DeviceFactory::CreateDevice(deviceDesc);
+    ASSERT_TRUE(device && device->Initialize(deviceDesc));
+
+    DescriptorBinding plain{};
+    plain.binding = 0; plain.type = DescriptorType::UniformBuffer; plain.count = 1; plain.shaderStages = VK_SHADER_STAGE_VERTEX_BIT;
+    DescriptorBinding partiallyBound = plain;
+    partiallyBound.flags = kDescriptorBindingPartiallyBound;
+    DescriptorSetLayoutDesc plainSet{}; plainSet.bindings.push_back(plain);
+    DescriptorSetLayoutDesc partiallyBoundSet{}; partiallyBoundSet.bindings.push_back(partiallyBound);
+
+    std::vector<uint8_t> vsBytes, fsBytes;
+    ASSERT_TRUE(ReadFileResolved("triangle.vert.spv", vsBytes));
+    ASSERT_TRUE(ReadFileResolved("triangle.frag.spv", fsBytes));
+
+    auto plainPipeline = device->CreatePipeline(MakeOneSetGraphicsDesc(vsBytes, fsBytes, plainSet, "FlagsPlain"));
+    auto partiallyBoundPipeline = device->CreatePipeline(MakeOneSetGraphicsDesc(vsBytes, fsBytes, partiallyBoundSet, "FlagsPartiallyBound"));
+    ASSERT_TRUE(plainPipeline.IsValid()); ASSERT_TRUE(partiallyBoundPipeline.IsValid());
+
+    auto* vulkanDevice = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkanDevice, nullptr);
+    VkDescriptorSetLayout plainSetLayout = vulkanDevice->GetFirstDescriptorSetLayoutForPipeline(plainPipeline);
+    VkDescriptorSetLayout partiallyBoundSetLayout = vulkanDevice->GetFirstDescriptorSetLayoutForPipeline(partiallyBoundPipeline);
+    ASSERT_NE(plainSetLayout, VK_NULL_HANDLE); ASSERT_NE(partiallyBoundSetLayout, VK_NULL_HANDLE);
+    EXPECT_NE(plainSetLayout, partiallyBoundSetLayout) << "A binding flag must split the set layout";
+    VkPipelineLayout plainLayout = vulkanDevice->GetPipelineLayout(plainPipeline);
+    VkPipelineLayout partiallyBoundLayout = vulkanDevice->GetPipelineLayout(partiallyBoundPipeline);
+    ASSERT_NE(plainLayout, VK_NULL_HANDLE); ASSERT_NE(partiallyBoundLayout, VK_NULL_HANDLE);
+    EXPECT_NE(plainLayout, partiallyBoundLayout) << "A split set layout must split the pipeline layout";
+}
+
+// The render pass cache keys on a hash of the attachment description: the same description
+// returns the cached pass, and a different load operation gets a pass of its own.
+TEST(RenderPassDedup, SameAttachmentsReuseThePassAndALoadOpSplitsIt) {
+    DeviceDesc deviceDesc{}; deviceDesc.preferredAPI = GraphicsAPI::Vulkan;
+    auto device = DeviceFactory::CreateDevice(deviceDesc);
+    ASSERT_TRUE(device && device->Initialize(deviceDesc));
+    auto* vulkanDevice = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkanDevice, nullptr);
+
+    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkAttachmentLoadOp clear = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    const VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_LOAD;
+    const VkAttachmentStoreOp store = VK_ATTACHMENT_STORE_OP_STORE;
+    const VkAttachmentLoadOp none = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    const VkAttachmentStoreOp noStore = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+    VkRenderPass first = vulkanDevice->GetOrCreateRenderPass(1, &format, &clear, &store, false, VK_FORMAT_UNDEFINED, none, noStore, none, noStore, false);
+    VkRenderPass again = vulkanDevice->GetOrCreateRenderPass(1, &format, &clear, &store, false, VK_FORMAT_UNDEFINED, none, noStore, none, noStore, false);
+    VkRenderPass loaded = vulkanDevice->GetOrCreateRenderPass(1, &format, &load, &store, false, VK_FORMAT_UNDEFINED, none, noStore, none, noStore, false);
+    ASSERT_NE(first, VK_NULL_HANDLE); ASSERT_NE(loaded, VK_NULL_HANDLE);
+    EXPECT_EQ(first, again) << "The same attachments must reuse the cached render pass";
+    EXPECT_NE(first, loaded) << "A different load operation must get its own render pass";
+}
+
+// The framebuffer cache keys on the render pass, the size and the views: the same inputs return
+// the cached framebuffer, and a different height gets a framebuffer of its own.
+TEST(FramebufferDedup, SameInputsReuseTheFramebufferAndAHeightSplitsIt) {
+    DeviceDesc deviceDesc{}; deviceDesc.preferredAPI = GraphicsAPI::Vulkan;
+    auto device = DeviceFactory::CreateDevice(deviceDesc);
+    ASSERT_TRUE(device && device->Initialize(deviceDesc));
+    auto* vulkanDevice = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkanDevice, nullptr);
+
+    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkAttachmentLoadOp clear = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    const VkAttachmentStoreOp store = VK_ATTACHMENT_STORE_OP_STORE;
+    const VkAttachmentLoadOp none = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    const VkAttachmentStoreOp noStore = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    VkRenderPass renderPass = vulkanDevice->GetOrCreateRenderPass(1, &format, &clear, &store, false, VK_FORMAT_UNDEFINED, none, noStore, none, noStore, false);
+    ASSERT_NE(renderPass, VK_NULL_HANDLE);
+
+    TextureDesc targetDesc{};
+    targetDesc.width = 8; targetDesc.height = 8;
+    targetDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    targetDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget);
+    TextureHandle target = device->CreateTexture(targetDesc);
+    ASSERT_TRUE(target.IsValid());
+    const VkImageView view = vulkanDevice->GetVkImageView(target);
+    ASSERT_NE(view, VK_NULL_HANDLE);
+
+    VkFramebuffer full = vulkanDevice->GetOrCreateFramebuffer(renderPass, 1, &view, 8, 8);
+    VkFramebuffer fullAgain = vulkanDevice->GetOrCreateFramebuffer(renderPass, 1, &view, 8, 8);
+    VkFramebuffer half = vulkanDevice->GetOrCreateFramebuffer(renderPass, 1, &view, 8, 4);
+    ASSERT_NE(full, VK_NULL_HANDLE); ASSERT_NE(half, VK_NULL_HANDLE);
+    EXPECT_EQ(full, fullAgain) << "The same pass, size and views must reuse the cached framebuffer";
+    EXPECT_NE(full, half) << "A different height must get its own framebuffer";
+}
+

@@ -23,16 +23,17 @@ class VulkanPipelineCache
   public:
     struct Config
     {
-        std::string CacheDirectory = "cache/pipelines/";
+        std::filesystem::path CacheDirectory = "cache/pipelines/";
         std::string CacheFileName = "vulkan_pipeline_cache.bin";
-        // False (the default, as DeviceDesc::persistPipelineCache): the cache lives in
+        // False (the default, as an empty DeviceDesc::pipelineCacheDirectory): the cache lives in
         // memory only. Initialize neither creates the directory nor seeds the
         // VkPipelineCache from the file, and Shutdown never writes it.
         bool PersistToDisk = false;
-        bool EnableCompression = true;
         bool EnableValidation = true;
         uint32_t MaxCacheSize = 64 * 1024 * 1024;
-        uint32_t CacheVersion = 1;
+        // The file layout version. A file of another version is discarded, and the next save
+        // writes a new one.
+        uint32_t CacheVersion = 2;
     };
 
     // Hits are driver-reported only on the graphics path (creation feedback, Vulkan 1.3);
@@ -52,8 +53,6 @@ class VulkanPipelineCache
     explicit VulkanPipelineCache(VkDevice device);
     VulkanPipelineCache(VkDevice device, const Config& config);
     ~VulkanPipelineCache();
-
-    static std::string GetPlatformCacheDirectory();
 
     VulkanPipelineCache(const VulkanPipelineCache&) = delete;
     VulkanPipelineCache& operator=(const VulkanPipelineCache&) = delete;
@@ -85,6 +84,8 @@ class VulkanPipelineCache
         return m_PipelineCache;
     }
 
+    // Writes the driver's cache data to the file. When the data is the payload that the file
+    // held at Initialize or got at the last save, nothing is written and the call succeeds.
     bool SaveCache();
     bool LoadCache();
     void ClearCache();
@@ -112,33 +113,42 @@ class VulkanPipelineCache
 
     std::mutex m_StatisticsMutex; // Guards m_Statistics in RecordPipelineCreation
 
+    static constexpr uint32_t kCacheMagic = 0x56504C43; // "CLPV" in the file's first four bytes
+
+    // The file is this header, then the vkGetPipelineCacheData payload as the driver returned it.
     struct CacheHeader
     {
-        uint32_t magic = 0x56504C43;
-        uint32_t version = 1;
-        uint32_t dataSize = 0;
-        uint32_t checksum = 0;
-        uint32_t compressed = 0;
+        uint32_t Magic = kCacheMagic;
+        uint32_t Version = 0;
+        uint64_t PayloadSize = 0;
+        uint64_t PayloadHash = 0; // Hashing::Fnv1a64 of the payload
+    };
+    static_assert(sizeof(CacheHeader) == 24, "the cache file header has a fixed 24-byte layout with no padding");
+
+    // A payload's size and hash: two payloads with the same identity are taken as equal.
+    struct PayloadIdentity
+    {
+        uint64_t Size = 0;
+        uint64_t Hash = 0;
+
+        bool operator==(const PayloadIdentity&) const = default;
     };
 
+    struct LoadedCache
+    {
+        std::vector<uint8_t> Payload;
+        PayloadIdentity Identity;
+    };
+
+    // What the file holds, as this object last read or wrote it; empty when the file held no
+    // usable cache. SaveCache compares the driver's data with it.
+    std::optional<PayloadIdentity> m_PersistedPayload;
+
     bool CreateCacheDirectory();
-    // Single-open read + validation of the on-disk cache file, returning the
-    // decompressed VkPipelineCache payload. The cache file is machine-global
-    // (GetPlatformCacheDirectory) and written by every process whose device
-    // persists its cache (the Editor, the Player), so a read can race another
-    // process's save: every size here is validated
-    // before it reaches an allocation, and any inconsistency (torn write,
-    // truncation, failed seek, checksum/size mismatch) yields nullopt — a
-    // cold cache, never a throw out of device bring-up.
-    std::optional<std::vector<uint8_t>> LoadCacheData();
-    // Returns empty when compression is unavailable or fails (caller then
-    // stores uncompressed and marks the header accordingly).
-    std::vector<uint8_t> CompressData(const std::vector<uint8_t>& data);
-    // Requires the exact decompressed size from the header (no estimates);
-    // returns empty on unavailability, corruption, or size disagreement.
-    std::vector<uint8_t> DecompressData(const std::vector<uint8_t>& compressedData,
-                                        uint32_t expectedSize);
-    uint32_t CalculateChecksum(const std::vector<uint8_t>& data);
+    // Reads and validates the machine-global cache file in one open. Another process can save the
+    // file during the read: every size is checked before an allocation, and any mismatch gives
+    // nullopt (a cold cache), never a throw.
+    std::optional<LoadedCache> LoadCacheData();
 };
 
 class PipelineCreationTimer

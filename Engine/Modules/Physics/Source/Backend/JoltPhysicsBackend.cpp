@@ -1,9 +1,9 @@
 #include "Physics/Backend/JoltPhysicsBackend.h"
 
-#include "JobSystem/AvailableProcessors.h"
+#include "JoltPoolJobSystem/JoltPoolJobSystem.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
-#include "Platform/Capabilities.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,7 +20,6 @@
 
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/TempAllocator.h>
-#include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
 
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -63,13 +62,9 @@ namespace GameEngine::Physics
 {
 namespace
 {
-// Extra encode-range padding for heightfield shapes, as a fraction of the
-// initial max-min sample span, applied symmetrically on both ends. Jolt fixes
-// the 16-bit height quantization range at creation, so without headroom the
-// first sculpt stroke past the original min/max forces a full shape rebuild.
-// Padding proportionally coarsens the quantization step (range/65535), so
-// keep it modest. A flat terrain has zero span and therefore zero headroom —
-// its first sculpt always takes the rebuild path, which re-pads.
+// The encode range pad of a heightfield, as a fraction of its sample span on each end: an edit inside it
+// goes in place, and a larger pad makes the 16-bit height step coarser. A flat grid has no span and takes
+// HeightFieldShapeDef's height band instead.
 constexpr float32 kHeightFieldRangeHeadroom = 0.25f;
 
 // A grounded character that moves up from the ground faster than this, in m/s, keeps its
@@ -196,7 +191,13 @@ JPH::ShapeRefC BuildHeightFieldShape(const HeightFieldShapeDef& d)
         rawMin = std::min(rawMin, s);
         rawMax = std::max(rawMax, s);
     }
-    if (rawMin <= rawMax)
+    if (rawMin == rawMax && d.HeightBandMin < d.HeightBandMax)
+    {
+        // A flat grid has no span to pad: it takes the band its source declares.
+        settings.mMinHeightValue = std::min(rawMin, d.HeightBandMin);
+        settings.mMaxHeightValue = std::max(rawMax, d.HeightBandMax);
+    }
+    else if (rawMin <= rawMax)
     {
         const float32 pad = (rawMax - rawMin) * kHeightFieldRangeHeadroom;
         settings.mMinHeightValue = rawMin - pad;
@@ -248,6 +249,66 @@ JPH::RVec3 ToJoltPos(const WorldPosition& p)
 WorldPosition FromJoltPos(JPH::RVec3Arg p)
 {
     return WorldPosition{p.GetX(), p.GetY(), p.GetZ()};
+}
+
+Vector3 FromJoltVec3(JPH::Vec3Arg v)
+{
+    return Vector3(static_cast<float32>(v.GetX()),
+                   static_cast<float32>(v.GetY()),
+                   static_cast<float32>(v.GetZ()));
+}
+
+// A body that FindBodiesInBox gives: its id, its exact world bounds and whether it is dynamic.
+struct BodyInBox
+{
+    JPH::BodyID Id{};
+    WorldBox Bounds{};
+    bool IsDynamic = false;
+};
+
+// The exact world bounds of `body`: the shape's box about the center of mass, from the rotation alone,
+// at the center of mass in double. The bounds that the body stores are 32-bit world values, rounded outward.
+WorldBox ExactBodyBounds(const JPH::Body& body)
+{
+    const JPH::AABox aboutCenterOfMass =
+        body.GetShape()->GetWorldSpaceBounds(JPH::Mat44::sRotation(body.GetRotation()), JPH::Vec3::sOne());
+    return WorldBox{FromJoltPos(body.GetCenterOfMassPosition() + aboutCenterOfMass.GetCenter()),
+                    FromJoltVec3(aboutCenterOfMass.GetExtent())};
+}
+
+// True when the two boxes share a point, faces included. Each axis compares in double.
+bool BoxesMeet(const WorldBox& a, const WorldBox& b)
+{
+    return std::abs(a.Center.X - b.Center.X) <= static_cast<double>(a.HalfExtents.x) + b.HalfExtents.x &&
+           std::abs(a.Center.Y - b.Center.Y) <= static_cast<double>(a.HalfExtents.y) + b.HalfExtents.y &&
+           std::abs(a.Center.Z - b.Center.Z) <= static_cast<double>(a.HalfExtents.z) + b.HalfExtents.z;
+}
+
+// The dynamic and kinematic bodies whose exact bounds meet `box`. The broad phase holds 32-bit boxes:
+// it takes `box` with each face rounded outward, and each body that it gives is tested again in double.
+std::vector<BodyInBox> FindBodiesInBox(const JPH::PhysicsSystem& physicsSystem, const WorldBox& box)
+{
+    const JPH::RVec3 center = ToJoltPos(box.Center);
+    const JPH::Vec3 halfExtents(box.HalfExtents.x, box.HalfExtents.y, box.HalfExtents.z);
+    const JPH::AABox roundedOutward(center - halfExtents, center + halfExtents);
+    JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> collector;
+    // Static bodies cannot wake: only the dynamic broad-phase layer is read.
+    physicsSystem.GetBroadPhaseQuery().CollideAABox(roundedOutward, collector,
+                                                    JPH::SpecifiedBroadPhaseLayerFilter(BroadPhaseLayers::Dynamic),
+                                                    JPH::ObjectLayerFilter{});
+    std::vector<BodyInBox> found;
+    found.reserve(collector.mHits.size());
+    for (const JPH::BodyID id : collector.mHits)
+    {
+        const JPH::BodyLockRead lock(physicsSystem.GetBodyLockInterface(), id);
+        if (!lock.Succeeded())
+            continue;
+        const JPH::Body& body = lock.GetBody();
+        const WorldBox bounds = ExactBodyBounds(body);
+        if (BoxesMeet(box, bounds))
+            found.push_back({id, bounds, body.IsDynamic()});
+    }
+    return found;
 }
 
 } // namespace
@@ -345,7 +406,10 @@ struct JoltPhysicsBackend::Impl
 
     // Runtime allocators/jobs
     std::unique_ptr<JPH::TempAllocatorImpl> tempAllocator;
-    std::unique_ptr<JPH::JobSystem> jobSystem;
+    // jobSystem points at the one owner that is set: jobs on the engine pool, or on the stepping thread.
+    JPH::Ref<JoltPoolJobSystem> poolJobSystem;
+    std::unique_ptr<JPH::JobSystemSingleThreaded> steppingThreadJobSystem;
+    JPH::JobSystem* jobSystem = nullptr;
 
     struct CharacterSlot
     {
@@ -470,7 +534,7 @@ struct JoltPhysicsBackend::Impl
 JoltPhysicsBackend::JoltPhysicsBackend() = default;
 JoltPhysicsBackend::~JoltPhysicsBackend() { Shutdown(); }
 
-bool JoltPhysicsBackend::Initialize(const PhysicsWorldSettings& settings)
+bool JoltPhysicsBackend::Initialize(const PhysicsWorldSettings& settings, JobSystem::WorkStealingThreadPool* pool)
 {
     if (m_Impl && m_Impl->initialized)
         return true;
@@ -523,48 +587,26 @@ bool JoltPhysicsBackend::Initialize(const PhysicsWorldSettings& settings)
     const uint32 tempBytes = std::max(minTempBytes, settings.tempAllocatorBytes);
     m_Impl->tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(tempBytes);
 
-    const int32 wantedThreads = settings.numThreads;
-    const uint32 processors = JobSystem::AvailableProcessors::Query().Count;
-
-    // Threading policy:
-    // - numThreads < 0: auto => one worker per processor the process may run on, minus one for the main thread
-    // - numThreads == 0: force single-threaded
-    // - numThreads > 0: explicit worker thread count
-    uint32 numThreads = 1;
-    if (wantedThreads < 0)
+    // Jolt counts the stepping thread in its concurrency: it runs the step's jobs while it waits.
+    const int32 poolConcurrency = pool ? static_cast<int32>(pool->GetWorkerCount()) + 1 : 1;
+    const int32 maxConcurrency =
+        settings.numThreads < 0 ? poolConcurrency : std::min(settings.numThreads, poolConcurrency);
+    if (maxConcurrency > 1)
     {
-        numThreads = (processors > 1u) ? (processors - 1u) : 1u;
-    }
-    else if (wantedThreads == 0)
-    {
-        numThreads = 1;
+        m_Impl->poolJobSystem = JoltPoolJobSystem::Create(*pool, maxConcurrency);
+        m_Impl->jobSystem = m_Impl->poolJobSystem.GetPtr();
+        Logger::Log::Info("[Physics] Jolt backend initialized: jobs on the engine pool, concurrency {}", maxConcurrency);
     }
     else
     {
-        numThreads = static_cast<uint32>(wantedThreads);
-    }
-
-    // Jolt's JobSystemThreadPool is extra threads on top of the engine
-    // JobSystem. Use its synchronous backend when the host cannot budget
-    // another worker pool.
-    if (!Platform::SupportsAuxiliaryThreadPools())
-        numThreads = 1;
-
-    if (numThreads <= 1)
-    {
-        // Avoid thread-pool overhead and potential deadlocks in headless/tests.
-        m_Impl->jobSystem = std::make_unique<JPH::JobSystemSingleThreaded>(/*maxJobs*/ 1024);
-    }
-    else
-    {
-        // Conservative defaults (lift as needed)
-        const uint32 maxJobs = 1024;
-        const uint32 maxBarriers = 1024;
-        m_Impl->jobSystem = std::make_unique<JPH::JobSystemThreadPool>(maxJobs, maxBarriers, numThreads);
+        constexpr uint32 kMaxSteppingThreadJobs = 1024;
+        m_Impl->steppingThreadJobSystem = std::make_unique<JPH::JobSystemSingleThreaded>(kMaxSteppingThreadJobs);
+        m_Impl->jobSystem = m_Impl->steppingThreadJobSystem.get();
+        Logger::Log::Info("[Physics] Jolt backend initialized: jobs on the stepping thread (numThreads {}, pool workers {})",
+                          settings.numThreads, pool ? pool->GetWorkerCount() : size_t{0});
     }
 
     m_Impl->initialized = true;
-    Logger::Log::Info("[Physics] Jolt backend initialized (threads={})", numThreads);
     return true;
 }
 
@@ -598,7 +640,9 @@ void JoltPhysicsBackend::Shutdown()
     m_Impl->shapes.Clear();
     m_Impl->heightFieldInfoByShapeHandle.clear();
 
-    m_Impl->jobSystem.reset();
+    m_Impl->jobSystem = nullptr;
+    m_Impl->poolJobSystem = nullptr;
+    m_Impl->steppingThreadJobSystem.reset();
     m_Impl->tempAllocator.reset();
 
     // Note: we intentionally do not delete Factory::sInstance or unregister types
@@ -636,13 +680,6 @@ JPH::Quat ToJoltQuat(const Quaternion& rotation)
                      static_cast<float>(qglm.w));
 }
 
-Vector3 FromJoltVec3(JPH::Vec3Arg v)
-{
-    return Vector3(static_cast<float32>(v.GetX()),
-                   static_cast<float32>(v.GetY()),
-                   static_cast<float32>(v.GetZ()));
-}
-
 } // namespace
 
 void JoltPhysicsBackend::Step(float32 deltaTime, int32 collisionSteps)
@@ -658,7 +695,7 @@ void JoltPhysicsBackend::Step(float32 deltaTime, int32 collisionSteps)
     m_Impl->physicsSystem.Update(deltaTime,
                                  collisionSteps,
                                  m_Impl->tempAllocator.get(),
-                                 m_Impl->jobSystem.get());
+                                 m_Impl->jobSystem);
 
     const JPH::Vec3 gravity = m_Impl->physicsSystem.GetGravity();
     m_Impl->characters.ForEach([&](GenerationalVector::Handle /*h*/, Impl::CharacterSlot& slot)
@@ -1098,45 +1135,32 @@ bool JoltPhysicsBackend::UpdateHeightFieldRegion(BodyHandle body, ShapeHandle sh
     return true;
 }
 
-void JoltPhysicsBackend::ActivateBodiesInAABB(const AABB& worldBox)
+void JoltPhysicsBackend::ActivateBodiesInAABB(const WorldBox& worldBox)
 {
     if (!m_Impl || !m_Impl->initialized)
         return;
 
-    const JPH::AABox box(JPH::Vec3(worldBox.min.x, worldBox.min.y, worldBox.min.z),
-                         JPH::Vec3(worldBox.max.x, worldBox.max.y, worldBox.max.z));
-    // Statics can't be activated — only sweep the dynamic broadphase layer.
-    m_Impl->physicsSystem.GetBodyInterface().ActivateBodiesInAABox(
-        box,
-        JPH::SpecifiedBroadPhaseLayerFilter(BroadPhaseLayers::Dynamic),
-        JPH::ObjectLayerFilter{});
+    const std::vector<BodyInBox> bodies = FindBodiesInBox(m_Impl->physicsSystem, worldBox);
+    std::vector<JPH::BodyID> ids;
+    ids.reserve(bodies.size());
+    for (const BodyInBox& found : bodies)
+        ids.push_back(found.Id);
+    if (!ids.empty())
+        m_Impl->physicsSystem.GetBodyInterface().ActivateBodies(ids.data(), static_cast<int>(ids.size()));
 }
 
-void JoltPhysicsBackend::GetDynamicBodiesInAABB(const AABB& worldBox, std::vector<BodyBounds>& outBodies) const
+void JoltPhysicsBackend::GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const
 {
     outBodies.clear();
     if (!m_Impl || !m_Impl->initialized)
         return;
 
-    const JPH::AABox box(JPH::Vec3(worldBox.min.x, worldBox.min.y, worldBox.min.z),
-                         JPH::Vec3(worldBox.max.x, worldBox.max.y, worldBox.max.z));
-    JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> collector;
-    m_Impl->physicsSystem.GetBroadPhaseQuery().CollideAABox(
-        box, collector, JPH::SpecifiedBroadPhaseLayerFilter(BroadPhaseLayers::Dynamic), JPH::ObjectLayerFilter{});
-    for (const JPH::BodyID id : collector.mHits)
+    for (const BodyInBox& found : FindBodiesInBox(m_Impl->physicsSystem, worldBox))
     {
         BodyHandle handle;
-        if (!m_Impl->TryMapBodyIdToHandle_MainThread(id, handle))
+        if (!found.IsDynamic || !m_Impl->TryMapBodyIdToHandle_MainThread(found.Id, handle))
             continue;
-        const JPH::BodyLockRead lock(m_Impl->physicsSystem.GetBodyLockInterface(), id);
-        if (!lock.Succeeded() || !lock.GetBody().IsDynamic())
-            continue;
-        const JPH::AABox& bounds = lock.GetBody().GetWorldSpaceBounds();
-        BodyBounds entry;
-        entry.body = handle;
-        entry.bounds.min = Vector3(bounds.mMin.GetX(), bounds.mMin.GetY(), bounds.mMin.GetZ());
-        entry.bounds.max = Vector3(bounds.mMax.GetX(), bounds.mMax.GetY(), bounds.mMax.GetZ());
-        outBodies.push_back(entry);
+        outBodies.push_back({handle, found.Bounds});
     }
 }
 
@@ -1326,6 +1350,29 @@ Vector3 JoltPhysicsBackend::GetLinearVelocity(BodyHandle body) const
     const auto& bi = m_Impl->physicsSystem.GetBodyInterface();
     const JPH::Vec3 v = bi.GetLinearVelocity(*id);
     return Vector3(static_cast<float32>(v.GetX()), static_cast<float32>(v.GetY()), static_cast<float32>(v.GetZ()));
+}
+
+void JoltPhysicsBackend::GetLinearVelocities(std::span<const BodyHandle> bodies, std::span<Vector3> outVelocities) const
+{
+    std::fill(outVelocities.begin(), outVelocities.end(), Vector3{});
+    if (!m_Impl || !m_Impl->initialized || bodies.empty())
+        return;
+    // Every body mutex is read-locked once for the batch, so the count of locks does not grow with the bodies.
+    const JPH::BodyLockInterface& locks = m_Impl->physicsSystem.GetBodyLockInterface();
+    const JPH::BodyLockInterface::MutexMask allBodies = locks.GetAllBodiesMutexMask();
+    locks.LockRead(allBodies);
+    for (std::size_t index = 0; index < bodies.size(); ++index)
+    {
+        const JPH::BodyID* id =
+            m_Impl->bodies.Get(GenerationalVector::Handle(static_cast<uint64_t>(bodies[index].Value())));
+        const JPH::Body* body = id ? locks.TryGetBody(*id) : nullptr;
+        if (!body)
+            continue;
+        const JPH::Vec3 velocity = body->GetLinearVelocity();
+        outVelocities[index] = Vector3(static_cast<float32>(velocity.GetX()), static_cast<float32>(velocity.GetY()),
+                                       static_cast<float32>(velocity.GetZ()));
+    }
+    locks.UnlockRead(allBodies);
 }
 
 void JoltPhysicsBackend::SetLinearVelocity(BodyHandle body, const Vector3& velocity)

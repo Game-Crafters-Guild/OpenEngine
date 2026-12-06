@@ -47,6 +47,7 @@ class BuildUIControlAssetCollection : public ::testing::Test
         WriteTextFile(m_EditorAssets / kControlIconPath, "<svg/>");
         WriteTextFile(m_EditorAssets / "UI/controls/Button.css",
                       ".x { background-image: url(\"editor:Icons/control-icon.svg\"); }\n");
+        WriteTextFile(m_ProjectAssets / "Scenes" / "Main.scene", "[scene name=\"Main\" version=1]\n");
 
         ASSERT_TRUE(m_AssetManager.Initialize(m_ProjectAssets, nullptr,
                                               m_Root.Path() / "project" / "AssetDatabase.assetdb",
@@ -76,7 +77,7 @@ TEST_F(BuildUIControlAssetCollection, GameContentShipsEveryControlAssetFromTheEd
     AssetManifest manifest;
     std::vector<std::string> warnings;
     std::string error;
-    ASSERT_TRUE(collector.CollectGameContent({}, {}, m_ProjectAssets, manifest, warnings, error)) << error;
+    ASSERT_TRUE(collector.CollectGameContent({"Scenes/Main.scene"}, {}, m_ProjectAssets, manifest, warnings, error)) << error;
 
     ASSERT_FALSE(UI::kControlAssetPaths.empty());
     for (std::string_view path : UI::kControlAssetPaths)

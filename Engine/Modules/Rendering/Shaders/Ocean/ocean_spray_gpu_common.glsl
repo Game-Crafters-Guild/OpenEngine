@@ -16,7 +16,6 @@ layout(std140, set = 0, binding = 0) uniform SprayParams
     vec4 emission;   // rate, radius, lifetime, up speed
     vec4 appearance; // start size, end size, opacity, sea level
     vec4 controls;   // capacity, pad, reset, emission threshold
-    vec4 shift;      // floating-origin shift since last simulation
     vec4 lightColor;
     vec4 viewport;
     vec4 layers[7];

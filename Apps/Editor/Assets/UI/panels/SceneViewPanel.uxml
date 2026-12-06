@@ -1,7 +1,6 @@
 <UIElement class="sceneview-panel">
   <SceneViewToolbar id="SceneViewToolbar" class="sceneview-toolbar">
     <CameraBookmarksWidget id="CameraBookmarks"/>
-    <UIElement class="toolbar-spacer" />
     <!-- Inline tool mode buttons (visible when overlay is hidden) -->
     <UIElement id="InlineToolButtons" class="sceneview-toolbar-buttons inline-tool-buttons hidden">
       <Button id="InlineSelectBtn" class="scene-tool-btn select-tool-icon icon-active" />
@@ -10,8 +9,8 @@
       <Button id="InlineScaleBtn" class="scene-tool-btn scale-tool-icon" />
       <Button id="InlineMeasureBtn" class="scene-tool-btn ruler-tool-icon" />
     </UIElement>
+    <SceneViewLayersField id="SceneViewLayersFilter" />
     <UIElement class="sceneview-toolbar-buttons sceneview-toolbar-right">
-      <SceneViewLayersField id="SceneViewLayersFilter" />
       <Button id="ToolbarSpacer1" class="toolbar-spacer-btn" />
       <Button id="CameraSettingsBtn" class="small secondary icon-button camera-settings-icon" />
       <Button id="GridToggle" class="small secondary icon-button grid-icon" />

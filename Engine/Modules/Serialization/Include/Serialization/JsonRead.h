@@ -2,8 +2,10 @@
 
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector4.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -43,7 +45,8 @@ inline std::string Quoted(std::string_view text)
 
 /// Parses `text` as JSON without throwing. Returns false when it is not JSON, with `outError`
 /// naming where and why ("parse error at line 3, column 7: syntax error ..."), the text it last
-/// read quoted as Quoted() quotes it.
+/// read quoted and bounded. A syntax error quotes the last bytes it read, which end where the parse
+/// stopped; a number overflow quotes the start of the number.
 inline bool ParseJson(std::string_view text, nlohmann::json& outDocument, std::string& outError)
 {
     outDocument = nlohmann::json::parse(text.begin(), text.end(), nullptr, /*allow_exceptions=*/false);
@@ -54,6 +57,7 @@ inline bool ParseJson(std::string_view text, nlohmann::json& outDocument, std::s
     class ParseErrorRecorder final : public nlohmann::json_sax<nlohmann::json>
     {
       public:
+        explicit ParseErrorRecorder(std::string_view text) : m_Text(text) {}
         bool null() override { return true; }
         bool boolean(bool) override { return true; }
         bool number_integer(number_integer_t) override { return true; }
@@ -66,30 +70,70 @@ inline bool ParseJson(std::string_view text, nlohmann::json& outDocument, std::s
         bool end_object() override { return true; }
         bool start_array(std::size_t) override { return true; }
         bool end_array() override { return true; }
-        bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception& error) override
+        bool parse_error(std::size_t position, const std::string& lastToken,
+                         const nlohmann::detail::exception& error) override
         {
-            // what() reads "[json.exception.parse_error.101] parse error at line ...; last read:
-            // '<text>'"; the bracketed id means nothing to an author, and the text it last read runs
-            // to the end of the file for an unterminated string.
+            // what() starts with a bracketed id, such as "[json.exception.parse_error.101] " or
+            // "[json.exception.out_of_range.406] "; the id means nothing to an author.
             std::string_view message = error.what();
             const size_t idEnd = message.find("] ");
             if (idEnd != std::string_view::npos)
                 message.remove_prefix(idEnd + 2);
-            constexpr std::string_view kLastRead = "; last read: '";
-            const size_t lastRead = message.find(kLastRead);
-            if (lastRead == std::string_view::npos || !message.ends_with('\''))
-            {
-                Error = std::string(message);
-                return false;
-            }
-            const std::string_view token =
-                message.substr(lastRead + kLastRead.size(), message.size() - lastRead - kLastRead.size() - 1);
-            Error = std::format("{}; last read: {}", message.substr(0, lastRead), Quoted(token));
+            Error = BoundToken(message, lastToken);
+            // A number overflow names no place; `position` is one past the number.
+            constexpr std::string_view kPlace = "parse error at line ";
+            if (!Error.starts_with(kPlace))
+                Error = std::format("{}{}: {}", kPlace, Place(position), Error);
             return false;
         }
         std::string Error;
+
+      private:
+        // `token` as Quoted() quotes it, but a long token keeps its last bytes. The last-read token
+        // starts at the last string or number and ends at the byte where the parse stopped.
+        static std::string QuotedEnd(std::string_view token)
+        {
+            if (token.size() <= kQuotedTextLimit)
+                return JsonStringLiteral(token);
+            return std::format("...{} ({} bytes)", JsonStringLiteral(token.substr(token.size() - kQuotedTextLimit)),
+                               token.size());
+        }
+
+        // `message` with the token that it quotes whole bounded: the last-read token by its end, an
+        // overflowing number by its start. The token of an unterminated string runs to the end of the text.
+        static std::string BoundToken(std::string_view message, std::string_view token)
+        {
+            constexpr std::string_view kLastRead = "; last read: '";
+            constexpr std::array<std::string_view, 2> kLeadIns = {kLastRead, "number overflow parsing '"};
+            for (const std::string_view leadIn : kLeadIns)
+            {
+                const size_t at = message.find(leadIn);
+                if (at == std::string_view::npos)
+                    continue;
+                const size_t tokenBegin = at + leadIn.size();
+                const size_t tokenEnd = tokenBegin + token.size();
+                if (message.substr(tokenBegin, token.size()) != token || message.substr(tokenEnd, 1) != "'")
+                    continue;
+                const std::string quoted = leadIn == kLastRead ? QuotedEnd(token) : Quoted(token);
+                return std::format("{}{}{}", message.substr(0, tokenBegin - 1), quoted, message.substr(tokenEnd + 1));
+            }
+            return std::string(message);
+        }
+
+        // "<line>, column <column>" of the byte `position` of the text, counted as the parser counts:
+        // lines from 1, and the column as the bytes read on that line.
+        std::string Place(size_t position) const
+        {
+            const std::string_view read = m_Text.substr(0, position);
+            const size_t lineBreak = read.rfind('\n');
+            const size_t lineStart = lineBreak == std::string_view::npos ? 0 : lineBreak + 1;
+            return std::format("{}, column {}", std::count(read.begin(), read.end(), '\n') + 1,
+                               read.size() - lineStart);
+        }
+
+        std::string_view m_Text;
     };
-    ParseErrorRecorder recorder;
+    ParseErrorRecorder recorder(text);
     nlohmann::json::sax_parse(text.begin(), text.end(), &recorder);
     outError = recorder.Error.empty() ? std::string("the text is not JSON") : std::move(recorder.Error);
     outDocument = nlohmann::json();
@@ -198,10 +242,10 @@ class JsonFieldReader
         const nlohmann::json* array = ArrayField(object, key, 3, "[x, y, z]", presence);
         if (array == nullptr)
             return fallback;
-        float values[3] = {fallback.x, fallback.y, fallback.z};
+        Mathematics::Vector3 values = fallback;
         for (size_t i = 0; i < 3; ++i)
             ReadValue((*array)[i], std::format("{}[{}]", key, i), values[i]);
-        return Mathematics::Vector3(values[0], values[1], values[2]);
+        return values;
     }
 
     /// Field `key` of `object` as an array of at least four numbers, written w, x, y, z. Gives
@@ -214,12 +258,20 @@ class JsonFieldReader
         const nlohmann::json* array = ArrayField(object, key, 4, "[w, x, y, z]", presence);
         if (array == nullptr)
             return fallback;
-        float values[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        // The four components in the order the file writes them: w, x, y, z.
+        Mathematics::Vector4 components;
         for (size_t i = 0; i < 4; ++i)
-            ReadValue((*array)[i], std::format("{}[{}]", key, i), values[i]);
+            ReadValue((*array)[i], std::format("{}[{}]", key, i), components[i]);
         if (Refused())
             return fallback;
-        return Mathematics::Quaternion(values[0], values[1], values[2], values[3]);
+        return Mathematics::Quaternion(components[0], components[1], components[2], components[3]);
+    }
+
+    /// Refuses `value`, named `name` after the context, with `expected` as the form to write. For a
+    /// field whose caller checks the value's type itself, such as one that takes several types.
+    void RefuseValue(const nlohmann::json& value, std::string_view name, std::string_view expected)
+    {
+        Refuse(std::format("{} is {}; write it as {}", QualifiedName(name), DescribeJsonValue(value), expected));
     }
 
     bool Refused() const { return !m_Refusal.empty(); }
@@ -297,11 +349,6 @@ class JsonFieldReader
     {
         if (m_Refusal.empty())
             m_Refusal = std::move(refusal);
-    }
-
-    void RefuseValue(const nlohmann::json& value, std::string_view name, std::string_view expected)
-    {
-        Refuse(std::format("{} is {}; write it as {}", QualifiedName(name), DescribeJsonValue(value), expected));
     }
 
     std::string m_Context;

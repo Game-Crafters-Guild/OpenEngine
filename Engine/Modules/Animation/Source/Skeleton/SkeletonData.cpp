@@ -1,11 +1,23 @@
 #include "Animation/Skeleton/SkeletonData.h"
 
+#include "Animation/AnimationClip.h"
 #include "Types/StringId.h"
 
 #include <queue>
 #include <vector>
 
 namespace GameEngine { namespace Animation {
+
+#if GE_DEBUG_INSTRUMENTATION
+namespace {
+thread_local uint64 t_NameLookups = 0;
+}
+
+uint64 SkeletonData::NameLookupsOnThisThread()
+{
+    return t_NameLookups;
+}
+#endif
 
 void SkeletonData::BuildBoneNameLookup()
 {
@@ -20,18 +32,33 @@ void SkeletonData::BuildBoneNameLookup()
     BoneNameLookup.reserve(BoneCount);
     for (uint32 i = 0; i < BoneCount && i < BoneNameIds.size(); ++i)
     {
+        // A name that two bones share keeps its first bone: try_emplace does not replace an entry.
         const StringId id = BoneNameIds[i];
         if (id != 0)
-            BoneNameLookup.emplace(id, i);
+            BoneNameLookup.try_emplace(id, i);
     }
 }
 
 uint32 SkeletonData::ResolveBoneIndex(StringId nameId, uint32 fallbackIndex) const
 {
-    if (nameId == 0 || BoneNameLookup.empty())
+    if (nameId == 0)
         return fallbackIndex;
-    const auto it = BoneNameLookup.find(nameId);
-    return (it != BoneNameLookup.end()) ? it->second : fallbackIndex;
+#if GE_DEBUG_INSTRUMENTATION
+    ++t_NameLookups;
+#endif
+    const auto bone = BoneNameLookup.find(nameId);
+    return bone != BoneNameLookup.end() ? bone->second : fallbackIndex;
+}
+
+uint32 SkeletonData::BoneOfChannel(const AnimChannel& channel) const
+{
+    const bool storedIsBone = channel.boneIndex < BoneCount;
+    if (channel.targetNameId == 0 || BoneNameLookup.empty())
+        return storedIsBone ? channel.boneIndex : UINT32_MAX;
+    // The stored bone wins when it has the channel's name, so a name that two bones share drives the clip's own bone.
+    if (storedIsBone && channel.boneIndex < BoneNameIds.size() && BoneNameIds[channel.boneIndex] == channel.targetNameId)
+        return channel.boneIndex;
+    return ResolveBoneIndex(channel.targetNameId, UINT32_MAX);
 }
 
 uint32 SkeletonData::JointClosureLevelCount() const

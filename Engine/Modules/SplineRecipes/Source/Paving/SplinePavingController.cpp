@@ -1,43 +1,30 @@
 #include "SplineRecipes/Paving/SplinePavingController.h"
 
-#include "Assets/AssetManager.h"
-#include "Assets/MaterialAsset.h"
-#include "Assets/ModelAsset.h"
 #include "Components/Name.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Core/CpuProfiler.h"
-#include "Core/Engine.h"
-#include "ECS/Systems.h"
 #include "ECS/World.h"
-#include "ECSModules/Rendering/RenderingLoop.h"
 #include "Engine/Rendering/RenderServices.h"
-#include "Mathematics/Geometry.h"
+#include "JobSystem/TaskHandle.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "../PlanarGroundSnapshot.h"
 #include "../SplineSurfaceConformInternal.h"
-#include "PavingMesh.h"
-#include "PavingRoadUV.h"
-#include "PavingSeam.h"
+#include "PavingAsyncBuild.h"
 #include "Rendering/Materials/MaterialDocument.h"
-#include "SplineGeometry/AreaGround.h"
-#include "SplineGeometry/PavedBorder.h"
-#include "SplineLayout/PieceEntity.h"
-#include "SplineRecipes/GeneratedSplineMesh.h"
 #include "SplineRecipes/Paving/SplinePavingSanitize.h"
 #include "SplineRecipes/RecipeBuildStates.h"
 #include "SplineRecipes/RecipeValidation.h"
-#include "SplineRecipes/SplineExtrudeSanitize.h"
-#include "TerrainECS/TerrainModifierSystem.h"
 
 #include <algorithm>
-#include <cmath>
+#include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace GameEngine::SplineRecipes
 {
 namespace
 {
-
-namespace SG = GameEngine::SplineGeometry;
 
 // How far from its splines' centerlines a paving reads the ground: the widest member strip
 // (ExtrudeGroundReach) and the widest curb.
@@ -54,8 +41,16 @@ float32 PavingGroundReach(const PavingWorld& pavings)
         curb = std::max(curb, candidate.Recipe.BorderWidth);
     return strip + curb;
 }
-using Mathematics::Vector2;
-using Mathematics::Vector3;
+
+// The bounds of every group's splines (PavingGroup::Bounds), each widened on the ground by `reachMetres`, as one
+// 32-bit world box (WorldReachOf).
+Mathematics::AABB WorldReachOfGroups(const PavingWorld& pavings, float32 reachMetres)
+{
+    Mathematics::AABB reach = Mathematics::AABB::Empty();
+    for (const PavingGroup& group : pavings.Groups)
+        reach.Expand(WorldReachOf(group.Anchor, GroundReach(group.Bounds, reachMetres)));
+    return reach;
+}
 
 // The built-in paving's linear base color: a flat mid gray, so a paving with no material
 // renders as paving on the first try.
@@ -66,366 +61,32 @@ GUID DefaultPavingMaterialGuid()
     return GUID::Derive(GUID::Null(), "engine/material/spline-paving-default");
 }
 
-// The key spaces an owner's lid and border meshes re-register under, one key per region slot.
-GUID LidKeySpace(uint32 ownerId)
+GUID LidKeySpace(ECS::EntityHandle owner)
 {
-    return GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-lid/" + std::to_string(ownerId));
+    return GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-lid/" + owner.ToString());
 }
 
-GUID BorderKeySpace(uint32 ownerId)
+GUID BorderKeySpace(ECS::EntityHandle owner)
 {
-    return GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-border/" + std::to_string(ownerId));
+    return GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-border/" + owner.ToString());
 }
 
-GUID BandKeySpace(uint32 ownerId)
+GUID BandKeySpace(ECS::EntityHandle owner)
 {
-    return GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-band/" + std::to_string(ownerId));
+    return GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-band/" + owner.ToString());
 }
 
-GUID CourseKeySpace(uint32 ownerId, const Components::MaterialRef& material)
+GUID CourseKeySpace(ECS::EntityHandle owner, const Components::MaterialRef& material)
 {
-    const GUID owner = GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-course/" + std::to_string(ownerId));
-    return GUID::Derive(owner, std::string(material.ToGuid().ToString()));
+    const GUID space = GUID::Derive(GUID::Null(), "engine/mesh/spline-paving-course/" + owner.ToString());
+    return GUID::Derive(space, std::string(material.ToGuid().ToString()));
 }
 
-// The built-in paving material: a mid gray.
 MaterialDocument DefaultPavingDocument()
 {
     MaterialDocument document = MaterialDocument::CreateDefaultPBR("Spline Paving");
     document.properties["baseColor"] = std::vector<float>{kDefaultPavingGray, kDefaultPavingGray, kDefaultPavingGray, 1.0f};
     return document;
-}
-
-// `material`'s loaded asset. Null when the material is not loaded.
-SharedPtr<const MaterialAsset> MaterialAssetOf(const Components::MaterialRef& material)
-{
-    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
-    if (!assets || material.IsNull())
-        return nullptr;
-    return std::dynamic_pointer_cast<const MaterialAsset>(assets->GetAsset(material.ToGuid()));
-}
-
-// A copy of the document of `material`'s loaded asset. None when the material is not loaded.
-std::optional<MaterialDocument> MaterialDocumentOf(const Components::MaterialRef& material)
-{
-    const SharedPtr<const MaterialAsset> asset = MaterialAssetOf(material);
-    if (!asset)
-        return std::nullopt;
-    return asset->GetDocument();
-}
-
-// What the seams read of a paving material: its pattern's symmetry tag and its albedo tiling. A turned
-// tiling has no symmetry the seams can use; a material that is not loaded reads as untagged.
-PavingSeamMaterial SeamMaterialOf(const Components::MaterialRef& material)
-{
-    PavingSeamMaterial seamMaterial;
-    const SharedPtr<const MaterialAsset> asset = MaterialAssetOf(material);
-    if (!asset)
-        return seamMaterial;
-    const MaterialDocument& document = asset->GetDocument();
-    seamMaterial.Symmetry = document.patternSymmetry;
-    const auto transform = document.textureTransforms.find("albedoMap");
-    if (transform == document.textureTransforms.end())
-        return seamMaterial;
-    // {m00, m01, offsetX, unused, m10, m11, offsetY, unused}
-    const std::array<float, 8>& rows = transform->second;
-    if (rows[1] != 0.0f || rows[4] != 0.0f || rows[0] == 0.0f || rows[5] == 0.0f)
-    {
-        seamMaterial.Symmetry = MaterialPatternSymmetry::None;
-        return seamMaterial;
-    }
-    seamMaterial.TilesPerUV = Vector2(std::abs(rows[0]), std::abs(rows[5]));
-    return seamMaterial;
-}
-
-// The recipe whose seam look a road takes: its own paving, else the paving that paves the junction.
-const Components::SplinePaving& SeamRecipeOf(const PavingRoadUV& road, std::span<const PavingCandidate> candidates,
-                                             const Components::SplinePaving& owner)
-{
-    for (const PavingCandidate& candidate : candidates)
-    {
-        if (candidate.Entity.id == road.Entity)
-            return candidate.Recipe;
-    }
-    return owner;
-}
-
-// The pattern symmetry a paving's Seam reads over the regions it reaches, and the paving whose lid draws
-// them. Mixed when two regions read different symmetries; MixedOwners when two pavings own them.
-struct SeamSymmetryRead
-{
-    MaterialPatternSymmetry Symmetry{};
-    bool Mixed = false;
-    ECS::EntityHandle Owner{};
-    bool MixedOwners = false;
-};
-
-// Records `symmetry`, the symmetry of the material of the lid that `owner` owns, for the paving whose
-// Seam each of `roads` takes: the road's own paving, else the owner.
-void RecordSeamSymmetry(std::span<const PavingRoadUV> roads, std::span<const PavingCandidate> candidates,
-                        ECS::EntityHandle owner, MaterialPatternSymmetry symmetry,
-                        FlatMap<uint32, SeamSymmetryRead>& reads)
-{
-    for (const PavingRoadUV& road : roads)
-    {
-        const bool ownPaving = std::any_of(candidates.begin(), candidates.end(), [&road](const PavingCandidate& candidate)
-                                           { return candidate.Entity.id == road.Entity; });
-        const uint32 pavingId = ownPaving ? road.Entity : owner.id;
-        if (SeamSymmetryRead* read = reads.Find(pavingId))
-        {
-            read->Mixed |= read->Symmetry != symmetry;
-            read->MixedOwners |= read->Owner != owner;
-            continue;
-        }
-        reads.GetOrInsert(pavingId) = SeamSymmetryRead{symmetry, false, owner, false};
-    }
-}
-
-std::vector<PavingRoadSeam> RoadSeamsOf(std::span<const PavingRoadUV> roads, std::span<const PavingCandidate> candidates,
-                                        const Components::SplinePaving& owner)
-{
-    std::vector<PavingRoadSeam> seams;
-    seams.reserve(roads.size());
-    for (const PavingRoadUV& road : roads)
-    {
-        const Components::SplinePaving& recipe = SeamRecipeOf(road, candidates, owner);
-        seams.push_back({recipe.Seam, recipe.SeamBandTiles, recipe.SeamCourseWidth, !recipe.SeamCourseMaterial.IsNull()});
-    }
-    return seams;
-}
-
-// Appends `from` to `into`, both in the owner's space.
-void AppendLidMesh(const PavingLidMesh& from, PavingLidMesh& into)
-{
-    if (from.Vertices.empty())
-        return;
-    if (into.Vertices.empty())
-    {
-        into.MinBounds = from.MinBounds;
-        into.MaxBounds = from.MaxBounds;
-    }
-    const uint32 base = static_cast<uint32>(into.Vertices.size());
-    into.Vertices.insert(into.Vertices.end(), from.Vertices.begin(), from.Vertices.end());
-    for (const uint32 index : from.Indices)
-        into.Indices.push_back(base + index);
-    into.SecondUV.insert(into.SecondUV.end(), from.SecondUV.begin(), from.SecondUV.end());
-    into.Colors.insert(into.Colors.end(), from.Colors.begin(), from.Colors.end());
-    into.MinBounds = Vector3(std::min(into.MinBounds.x, from.MinBounds.x), std::min(into.MinBounds.y, from.MinBounds.y),
-                             std::min(into.MinBounds.z, from.MinBounds.z));
-    into.MaxBounds = Vector3(std::max(into.MaxBounds.x, from.MaxBounds.x), std::max(into.MaxBounds.y, from.MaxBounds.y),
-                             std::max(into.MaxBounds.z, from.MaxBounds.z));
-}
-
-// A lid part as an engine mesh, with its second UV and its tints when it has them.
-Mesh ToEngineLidMesh(const PavingLidMesh& part, const std::string& name)
-{
-    Mesh mesh = ToEngineMesh(part, name);
-    for (const Vector2& uv : part.SecondUV)
-        mesh.TexCoords1.insert(mesh.TexCoords1.end(), {uv.x, uv.y});
-    for (const Mathematics::Vector4& color : part.Colors)
-        mesh.Color0.insert(mesh.Color0.end(), {color.x, color.y, color.z, color.w});
-    return mesh;
-}
-
-template <typename Entries>
-auto FindCourse(Entries& courses, const Components::MaterialRef& material)
-{
-    return std::find_if(courses.begin(), courses.end(), [&material](const auto& entry) { return entry.first == material; });
-}
-
-// Adds a region's courses to `slotsByMaterial` in slot `slot`: the courses of one material share a mesh, and
-// an empty course material draws the paving's own.
-void AddCourses(const PavingLidParts& lid, std::span<const PavingRoadUV> roads, std::span<const PavingCandidate> candidates,
-                const Components::SplinePaving& owner, const std::string& name, size_t slot,
-                std::vector<std::pair<Components::MaterialRef, std::vector<Mesh>>>& slotsByMaterial)
-{
-    std::vector<std::pair<Components::MaterialRef, PavingLidMesh>> courses;
-    for (size_t road = 0; road < roads.size(); ++road)
-    {
-        if (lid.Courses[road].Indices.empty())
-            continue;
-        const Components::MaterialRef& chosen = SeamRecipeOf(roads[road], candidates, owner).SeamCourseMaterial;
-        const Components::MaterialRef material = chosen.IsNull() ? owner.Material : chosen;
-        auto course = FindCourse(courses, material);
-        if (course == courses.end())
-            course = courses.insert(courses.end(), {material, PavingLidMesh{}});
-        AppendLidMesh(lid.Courses[road], course->second);
-    }
-    for (const auto& [material, course] : courses)
-    {
-        auto slots = FindCourse(slotsByMaterial, material);
-        if (slots == slotsByMaterial.end())
-            slots = slotsByMaterial.insert(slotsByMaterial.end(), {material, {}});
-        slots->second.resize(slot + 1u);
-        slots->second[slot] = ToEngineLidMesh(course, name + "_Course");
-    }
-}
-
-// Appends a swept border run's mesh to `out`, from world space into the owner's space.
-void AppendInOwnerSpace(const SG::SplineStripMesh& strip, const Mathematics::Matrix4x4& toLocal, PavingLidMesh& out)
-{
-    const uint32 base = static_cast<uint32>(out.Vertices.size());
-    const Vector3 origin = toLocal.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
-    for (SG::SplineVertex vertex : strip.Vertices)
-    {
-        vertex.Position = toLocal.TransformPoint(vertex.Position);
-        vertex.Normal = (toLocal.TransformPoint(vertex.Normal) - origin).NormalizeOrZero();
-        const Vector3 tangent =
-            (toLocal.TransformPoint(Vector3(vertex.Tangent.x, vertex.Tangent.y, vertex.Tangent.z)) - origin).NormalizeOrZero();
-        vertex.Tangent = Mathematics::Vector4(tangent.x, tangent.y, tangent.z, vertex.Tangent.w);
-        if (out.Vertices.empty())
-        {
-            out.MinBounds = vertex.Position;
-            out.MaxBounds = vertex.Position;
-        }
-        out.MinBounds = Vector3(std::min(out.MinBounds.x, vertex.Position.x), std::min(out.MinBounds.y, vertex.Position.y),
-                                std::min(out.MinBounds.z, vertex.Position.z));
-        out.MaxBounds = Vector3(std::max(out.MaxBounds.x, vertex.Position.x), std::max(out.MaxBounds.y, vertex.Position.y),
-                                std::max(out.MaxBounds.z, vertex.Position.z));
-        out.Vertices.push_back(vertex);
-    }
-    for (const uint32 index : strip.Indices)
-        out.Indices.push_back(base + index);
-}
-
-// The verge of each footprint arm's road, by arm index (Components::BuildsVerge).
-std::vector<SG::PavedVerge> ArmVerges(const PavingPlan& plan, std::span<const PavingSplineObservation> splines)
-{
-    std::vector<SG::PavedVerge> verges(plan.ArmRoads.size());
-    for (uint32 a = 0; a < plan.ArmRoads.size(); ++a)
-    {
-        const auto found = std::find_if(splines.begin(), splines.end(), [&](const PavingSplineObservation& spline)
-                                        { return spline.Entity == plan.ArmRoads[a]; });
-        if (found == splines.end() || !found->Strip)
-            continue;
-        const Components::SplineExtrude strip = SanitizeExtrudeRecipe(*found->Strip);
-        if (Components::BuildsVerge(strip))
-            verges[a] = SG::PavedVerge{true, strip.VergeWidth, strip.VergeHeight};
-    }
-    return verges;
-}
-
-// The trims of every arm a region takes over, keyed by road; the Open edges at the paving's
-// heights under each region's owner (`groundAt`, by owner index), curbed when the owner builds a curb.
-PavingRoadTrims RoadTrimsOf(const PavingPlan& plan, std::span<const SG::GroundSampler> groundAt,
-                            std::span<const PavingCandidate> owners)
-{
-    PavingRoadTrims trims;
-    for (uint32 a = 0; a < plan.Footprint.Arms.size(); ++a)
-    {
-        const SG::PavedArmStop& stop = plan.Footprint.Arms[a];
-        if (stop.Region == SG::kNoPavedRegion)
-            continue;
-        const SG::GroundSampler& ground = groundAt[plan.RegionOwners[stop.Region]];
-        PavingRoadTrim trim;
-        trim.NodeDistance = stop.NodeDistance;
-        trim.StopDistance = stop.StopDistance;
-        trim.Open = stop.Open;
-        trim.Curbed = stop.Open && owners[plan.RegionOwners[stop.Region]].Recipe.BorderWidth > 0.0f;
-        if (stop.Open)
-        {
-            trim.OpenLeft = Vector3(stop.OpenLeft.x, ground(stop.OpenLeft), stop.OpenLeft.y);
-            trim.OpenRight = Vector3(stop.OpenRight.x, ground(stop.OpenRight), stop.OpenRight.y);
-        }
-        trims.GetOrInsert(plan.ArmRoads[a]).push_back(trim);
-    }
-    return trims;
-}
-
-// The approaches of the regions that an Area owns: each arm from where it leaves the outline to its stop,
-// on the ground under the owner (`groundAt`, by owner index). An arm whose stop is not open and not at its
-// road's end lies in another arm's band and gets no approach.
-std::vector<PavingApproach> ApproachesOf(const PavingPlan& plan, std::span<const SG::GroundSampler> groundAt,
-                                         std::span<const PavingCandidate> owners, std::span<const PavingSource> sources)
-{
-    std::vector<PavingApproach> approaches;
-    for (uint32 a = 0; a < plan.Footprint.Arms.size(); ++a)
-    {
-        const SG::PavedArmStop& stop = plan.Footprint.Arms[a];
-        const SG::PavedArm& arm = plan.Arms[a];
-        const bool deadEnd = arm.EndsRoad && !arm.Stations.empty()
-                             && std::abs(stop.StopDistance - arm.Stations.back().Distance) <= SG::kPavedTouchMeters;
-        if (stop.Region == SG::kNoPavedRegion || plan.Footprint.Regions[stop.Region].Outlines.empty()
-            || (!stop.Open && !deadEnd))
-            continue;
-        const uint32 owner = plan.RegionOwners[stop.Region];
-        // The curb and the mouth's arcs are the paving's too.
-        const float32 edge = sources[owner].BorderWidth + sources[owner].MouthRadius;
-        PavingApproach approach =
-            BuildPavingApproach(arm, stop, edge, groundAt[owner], sources[owner].Outline);
-        if (approach.Points.size() < 2)
-            continue;
-        approach.Owner = owners[owner].Entity;
-        approaches.push_back(std::move(approach));
-    }
-    return approaches;
-}
-
-// The ids of every road in `previous` or `next`, sorted and unique, into `out`.
-void HoldRoads(const PavingRoadTrims& previous, const PavingRoadTrims& next, std::vector<uint32>& out)
-{
-    out.clear();
-    for (const auto& [roadId, trims] : previous)
-        out.push_back(roadId);
-    for (const auto& [roadId, trims] : next)
-        out.push_back(roadId);
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
-}
-
-// A seam whose Blend draws as a hard cut: the yielding road's entity id and the entity id of what it
-// yields to, a road or, across an Area outline, the region's owner.
-struct HardCutSeam
-{
-    uint32 Road = 0;
-    uint32 Partner = 0;
-
-    // Whether the seam lies between the entities `a` and `b`, in either order.
-    bool Joins(uint32 a, uint32 b) const { return (Road == a && Partner == b) || (Road == b && Partner == a); }
-};
-
-// Who paves each junction of source `s`: nobody when its road is left out, else the owner of the
-// region its first paved arm reached. A paved junction notes when the seam between its road and the
-// source is a hard cut (`hardCuts`).
-std::vector<PavingJunctionStatus> ResolveJunctions(const PavingWorld& paved, const PavingPlan& plan, uint32 s,
-                                                   std::span<const HardCutSeam> hardCuts)
-{
-    const PavingSource& source = paved.Sources[s];
-    std::vector<PavingJunctionStatus> junctions = paved.Candidates[s].Junctions;
-    for (uint32 j = 0; j < junctions.size(); ++j)
-    {
-        PavingJunctionStatus& junction = junctions[j];
-        if (junction.State != PavingJunctionState::Paved)
-            continue;
-        if (std::find(source.UnpavedRoads.begin(), source.UnpavedRoads.end(), junction.Road.id) !=
-            source.UnpavedRoads.end())
-        {
-            junction.State = PavingJunctionState::Ignored;
-            continue;
-        }
-        junction.State = PavingJunctionState::TooNarrow;
-        for (uint32 a = 0; a < source.ArmJunctions.size(); ++a)
-        {
-            if (source.ArmJunctions[a] != j)
-                continue;
-            const uint32 footprintArm = plan.SourceArms[s][a];
-            if (footprintArm == kNoPavedArm)
-                continue;
-            const uint32 region = plan.Footprint.Arms[footprintArm].Region;
-            if (region == SG::kNoPavedRegion)
-                continue;
-            const uint32 owner = plan.RegionOwners[region];
-            junction.State = owner == s ? PavingJunctionState::Paved : PavingJunctionState::PavedByOther;
-            if (owner != s)
-                junction.PavedBy = paved.Candidates[owner].Entity;
-            const uint32 sourceEntity = paved.Candidates[s].Entity.id;
-            junction.SeamDrawsHardCut =
-                std::any_of(hardCuts.begin(), hardCuts.end(), [&junction, sourceEntity](const HardCutSeam& seam)
-                            { return seam.Joins(junction.Road.id, sourceEntity); });
-            break;
-        }
-    }
-    return junctions;
 }
 
 std::string_view ReasonFor(PavingRole role)
@@ -442,44 +103,103 @@ std::string_view ReasonFor(PavingRole role)
     return std::string_view();
 }
 
-bool HoldsCandidate(const PavingWorld& paved, uint32 entityId)
+bool HoldsCandidate(const PavingWorld& paved, ECS::EntityHandle entity)
 {
     return std::any_of(paved.Candidates.begin(), paved.Candidates.end(),
-                       [entityId](const PavingCandidate& candidate) { return candidate.Entity.id == entityId; });
+                       [entity](const PavingCandidate& candidate) { return candidate.Entity == entity; });
 }
 
-// One paving's height at a point: the ground under its conform target, or its entity's height where
-// no ray hits, plus kGroundSurfaceLiftMeters.
-struct LiftedGround
+void ReportPendingStates(const PavingWorld& observed, RecipeBuildStates& states)
 {
-    ECS::World* World = nullptr;
-    const std::vector<ECS::EntityHandle>* Ignore = nullptr;
-    ConformMissTally* Misses = nullptr;
-    float32 CeilingY = 0.0f;
-    float32 FallbackY = 0.0f;
-    Components::SplineConformTarget Target = Components::SplineConformTarget::TerrainOnly;
+    for (const PavingCandidate& candidate : observed.Candidates)
+        states.Set(candidate.Entity, BuildState::Pending);
+}
 
-    float32 operator()(const Vector2& xz) const
-    {
-        Vector3 hit;
-        if (ConformRayDown(*World, Vector3(xz.x, CeilingY, xz.y), *Ignore, hit, nullptr, Misses, Target))
-            return hit.y + kGroundSurfaceLiftMeters;
-        return FallbackY + kGroundSurfaceLiftMeters;
-    }
-};
+void ReportHeldStates(const PavingWorld& observed, RecipeBuildStates& states)
+{
+    for (const PavingCandidate& candidate : observed.Candidates)
+        states.Set(candidate.Entity, BuildState::Held, kHeldForPickingDataReason);
+}
+
+void ReportInFlightStates(const PavingWorld& observed, bool heldForPickingData, RecipeBuildStates& states)
+{
+    if (heldForPickingData)
+        ReportHeldStates(observed, states);
+    else
+        ReportPendingStates(observed, states);
+}
 
 } // namespace
 
+struct SplinePavingController::AsyncBuildState
+{
+    struct PendingBuild
+    {
+        std::shared_ptr<PavingJobPayload> Payload;
+        JobSystem::TaskHandle Task;
+        ObservedState TargetObserved;
+        PavingBuildStage Stage = PavingBuildStage::Planning;
+    };
+
+    std::optional<PendingBuild> Pending;
+    // Cancelled handles kept until they finish so Shutdown and destruction can always join them.
+    std::vector<JobSystem::TaskHandle> RetiredTasks;
+};
+
+SplinePavingController::SplinePavingController() : m_Async(std::make_unique<AsyncBuildState>()) {}
+
+SplinePavingController::~SplinePavingController()
+{
+    CancelPendingBuild();
+    JoinRetiredBuilds();
+}
+
+void SplinePavingController::PruneRetiredTasks()
+{
+    std::erase_if(m_Async->RetiredTasks, [](const JobSystem::TaskHandle& task) { return !task.IsValid() || task.IsDone(); });
+}
+
+void SplinePavingController::CancelPendingBuild()
+{
+    if (!m_Async)
+        return;
+    if (m_Async->Pending)
+    {
+        if (m_Async->Pending->Payload)
+            m_Async->Pending->Payload->Cancelled.store(true, std::memory_order_release);
+        m_Async->Pending->Task.Cancel();
+        if (m_Async->Pending->Task.IsValid())
+            m_Async->RetiredTasks.push_back(std::move(m_Async->Pending->Task));
+        m_Async->Pending.reset();
+    }
+    PruneRetiredTasks();
+}
+
+void SplinePavingController::JoinRetiredBuilds()
+{
+    if (!m_Async)
+        return;
+    for (JobSystem::TaskHandle& task : m_Async->RetiredTasks)
+    {
+        if (task.IsValid())
+            task.Wait();
+    }
+    m_Async->RetiredTasks.clear();
+}
+
 void SplinePavingController::Update(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                       float32 deltaSeconds, RecipeBuildStates& states)
+                                    float32 deltaSeconds, RecipeBuildStates& states)
 {
     // A world reset destroys every chunk with no per-entity event: drop the bookkeeping first.
-    m_HeldRoads.clear();
     const uint64 resetGeneration = world.GetLifecycleResetGeneration();
     if (resetGeneration != m_LastWorldResetGeneration)
     {
         m_LastWorldResetGeneration = resetGeneration;
-        for (auto& [ownerId, owner] : m_Owners)
+        CancelPendingBuild();
+        m_Hold = {};
+        m_HeldRoads.clear();
+        m_PendingRoads.clear();
+        for (auto& [ownerEntity, owner] : m_Owners)
         {
             owner.Lid.DropAfterWorldReset(&renderServices.GetMeshGPURegistry());
             owner.Border.DropAfterWorldReset(&renderServices.GetMeshGPURegistry());
@@ -491,13 +211,21 @@ void SplinePavingController::Update(ECS::World& world, Engine::Renderer::RenderS
         m_RoadTrims.Clear();
         m_Approaches.clear();
         ++m_ApproachesVersion;
+        m_Statuses.Clear();
+        m_LastStates.Clear();
+        m_LoggedNotices.Clear();
         m_Gate.MarkUnbuilt();
     }
+    PruneRetiredTasks();
 
     // Each frame reads what the gate compares; a rebuild reads the curves.
     const PavingWorld observed = GatherPavings(world, PavingGatherDepth::Observe);
     if (observed.Candidates.empty())
     {
+        CancelPendingBuild();
+        m_Hold = {};
+        m_HeldRoads.clear();
+        m_PendingRoads.clear();
         if (RetireAll(world, &renderServices.GetMeshGPURegistry()))
             world.ProcessCommands();
         m_RoadTrims.Clear();
@@ -513,34 +241,48 @@ void SplinePavingController::Update(ECS::World& world, Engine::Renderer::RenderS
     ObservedState current;
     for (const PavingCandidate& candidate : observed.Candidates)
     {
-        const PavingSeamMaterial seamMaterial = SeamMaterialOf(candidate.Recipe.Material);
-        current.Recipes.push_back({candidate.Entity.id, PavingGeometryKey(candidate.Recipe),
+        const PavingSeamMaterial seamMaterial = PavingSeamMaterialOf(candidate.Recipe.Material);
+        current.Recipes.push_back({candidate.Entity, PavingGeometryKey(candidate.Recipe),
                                    seamMaterial.Symmetry, seamMaterial.TilesPerUV});
     }
     current.Splines = observed.Splines;
     current.Junctions = observed.Junctions;
+    for (const PavingGroup& group : observed.Groups)
+        current.GroupAnchors.push_back(group.Anchor);
     // Every paving reads the ground under its runs: the lid lies on it.
     const TerrainECS::TerrainModifierSystem* modifierSystem = ResolveTerrainModifierSystem();
-    const Mathematics::AABB groundReach = GroundReach(observed.Bounds, PavingGroundReach(observed));
+    const Mathematics::AABB groundReach = WorldReachOfGroups(observed, PavingGroundReach(observed));
     current.SurfaceRevision = ObservedSurfaceRevision(
         true, m_Ground.Revision(world, modifierSystem, groundReach,
                                 ConformSurfaceRevision(world, modifierSystem, UnboundedConformRun())));
 
+    if (m_Async->Pending)
+    {
+        AdvanceAsyncBuild(world, renderServices, observed, current, modifierSystem, groundReach, states);
+        return;
+    }
+
     bool outputsAlive = true;
-    for (const auto& [ownerId, owner] : m_Owners)
+    for (const auto& [ownerEntity, owner] : m_Owners)
     {
         outputsAlive &= owner.Lid.ChunksAlive(world) && owner.Border.ChunksAlive(world) && owner.Band.ChunksAlive(world);
         for (const CourseChunks& courses : owner.Courses)
             outputsAlive &= courses.Chunks.ChunksAlive(world);
     }
-    const ConformSurfaceReadiness readiness = ConformSurfaceState(world, observed.Bounds);
-    const uint32 firstEntity = observed.Candidates.front().Entity.id;
+    const ConformSurfaceReadiness readiness = ConformSurfaceState(world, WorldReachOfGroups(observed, 0.0f));
+    const ECS::EntityHandle firstEntity = observed.Candidates.front().Entity;
     if (!m_Gate.ShouldRebuild(current, outputsAlive, readiness, true, deltaSeconds, firstEntity))
     {
+        if (m_Hold.Held)
+        {
+            ReportHeldStates(observed, states);
+            Rebind(world, renderServices, observed);
+            return;
+        }
         const BuildState waiting = StateWhileGateWaits(m_Gate, current);
         for (const PavingCandidate& candidate : observed.Candidates)
         {
-            const auto* last = m_LastStates.Find(candidate.Entity.id);
+            const auto* last = m_LastStates.Find(candidate.Entity);
             if (waiting == BuildState::Built && last)
                 states.Set(candidate.Entity, last->first, last->second);
             else
@@ -550,8 +292,31 @@ void SplinePavingController::Update(ECS::World& world, Engine::Renderer::RenderS
         return;
     }
 
-    m_Hold.Held = false;
-    const bool worldDirty = Rebuild(world, renderServices, GatherPavings(world, PavingGatherDepth::Full), states);
+    PavingWorld fullPaved = GatherPavings(world, PavingGatherDepth::Full);
+    JobSystem::WorkStealingThreadPool* jobSystem = world.GetJobSystem();
+    if (jobSystem && !jobSystem->IsInlineMode())
+    {
+        auto payload = std::make_shared<PavingJobPayload>();
+        payload->Built.SeamMaterials = SnapshotSeamMaterials(fullPaved.Candidates);
+        payload->Built.Paved = std::move(fullPaved);
+        JobSystem::TaskHandle task = jobSystem->Submit(
+            [payload]() { RunPavingPlanning(*payload); }, JobSystem::JobPriority::Background);
+        if (task.IsValid() && !task.IsCancelled())
+        {
+            if (!m_Hold.Held)
+                HoldCandidateRoads(m_RoadTrims, payload->Built.Paved.Splines, m_PendingRoads);
+            m_Async->Pending =
+                AsyncBuildState::PendingBuild{std::move(payload), std::move(task), current, PavingBuildStage::Planning};
+            ReportInFlightStates(observed, m_Hold.Held, states);
+            Rebind(world, renderServices, observed);
+            return;
+        }
+        // Pool is shutting down: finish synchronously from the gathered payload.
+        fullPaved = std::move(payload->Built.Paved);
+    }
+
+    m_PendingRoads.clear();
+    const bool worldDirty = RebuildSynchronous(world, renderServices, observed, current, std::move(fullPaved), states);
     if (!m_Hold.Held)
     {
         // The build fetched pages and recorded what it read: the built revision is the ground after the build.
@@ -564,112 +329,253 @@ void SplinePavingController::Update(ECS::World& world, Engine::Renderer::RenderS
         world.ProcessCommands();
 }
 
-bool SplinePavingController::Rebuild(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                        const PavingWorld& paved, RecipeBuildStates& states)
+void SplinePavingController::DispatchOrFinishMeshing(ECS::World& world,
+                                                     Engine::Renderer::RenderServices& renderServices,
+                                                     const PavingWorld& observed, const ObservedState& current,
+                                                     ObservedState builtFor,
+                                                     const std::shared_ptr<PavingJobPayload>& payload,
+                                                     RecipeBuildStates& states)
 {
-    const PavingPlan plan = PlanPavings(paved.Sources);
-    const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
-    ConformMissTally misses;
-
-    std::vector<SG::GroundSampler> groundUnder;
-    for (const PavingCandidate& candidate : paved.Candidates)
+    JobSystem::WorkStealingThreadPool* jobSystem = world.GetJobSystem();
+    if (jobSystem && !jobSystem->IsInlineMode())
     {
-        const float32 fallbackY = candidate.WorldMatrix.TransformPoint(Vector3(0.0f, 0.0f, 0.0f)).y;
-        groundUnder.push_back(
-            LiftedGround{&world, &ignore, &misses, paved.CeilingY, fallbackY, candidate.Recipe.ConformTarget});
+        JobSystem::TaskHandle meshTask = jobSystem->Submit(
+            [payload]() { RunPavingMeshing(*payload); }, JobSystem::JobPriority::Background);
+        if (meshTask.IsValid() && !meshTask.IsCancelled())
+        {
+            m_Async->Pending = AsyncBuildState::PendingBuild{payload, std::move(meshTask), std::move(builtFor),
+                                                             PavingBuildStage::Meshing};
+            ReportPendingStates(observed, states);
+            Rebind(world, renderServices, observed);
+            return;
+        }
     }
 
-    const std::vector<SG::PavedVerge> armVerges = ArmVerges(plan, paved.Splines);
-    // Per owner, its regions' meshes in region order.
-    FlatMap<uint32, OwnerMeshes> built;
-    FlatMap<uint32, SeamSymmetryRead> seamSymmetries;
-    std::vector<HardCutSeam> hardCuts;
-    for (uint32 r = 0; r < plan.Footprint.Regions.size(); ++r)
+    // Job system detached or shutting down: finish meshing inline and commit.
+    RunPavingMeshing(*payload);
+    if (payload->UseGroundSnapshot && payload->SnapshotIncomplete)
     {
-        const SG::PavedRegion& region = plan.Footprint.Regions[r];
-        const PavingCandidate& owner = paved.Candidates[plan.RegionOwners[r]];
-        const Components::SplinePaving& recipe = owner.Recipe;
-        const SG::GroundSampler& groundAt = groundUnder[plan.RegionOwners[r]];
-
-        const std::string name = "SplinePaving_" + std::to_string(owner.Entity.id) + "_" + std::to_string(r);
-        SG::AreaGround ground;
+        payload->ResetMeshOutputs();
+        payload->UseGroundSnapshot = false;
+        payload->SnapshotIncomplete = false;
+        if (!PreparePavingLiveGround(world, *payload, m_Hold, m_RoadTrims, m_HeldRoads))
         {
-            GE_CPU_PROFILE_SCOPE("SplinePaving.Rebuild.AreaGround");
-            ground = SG::BuildAreaGround(region.Pieces, SG::AreaGroundSettings{}, groundAt);
+            m_PendingRoads.clear();
+            ReportHeldStates(observed, states);
+            return;
         }
-        const std::vector<PavingRoadUV> roads = RegionRoadUVs(plan, r, paved.Splines, paved.RoadRanks);
-        std::vector<SG::AreaRing> outlines;
-        for (const uint32 outline : region.Outlines)
-            outlines.push_back(plan.Outlines[outline]);
-        const std::vector<PavingRoadSeam> seams = RoadSeamsOf(roads, paved.Candidates, recipe);
-        const PavingSeamMaterial seamMaterial = SeamMaterialOf(recipe.Material);
-        RecordSeamSymmetry(roads, paved.Candidates, owner.Entity, seamMaterial.Symmetry, seamSymmetries);
-        PavingLidParts lid;
-        {
-            GE_CPU_PROFILE_SCOPE("SplinePaving.Rebuild.LidMesh");
-            lid = BuildPavingLidMesh(ground, roads, seams, outlines, owner.WorldMatrix, PavingPatternPhase(recipe.Seed),
-                                     seamMaterial);
-        }
-
-        PavingLidMesh border;
-        if (recipe.BorderWidth > 0.0f)
-        {
-            SG::PavedBorderSettings settings;
-            settings.Width = recipe.BorderWidth;
-            settings.Height = recipe.BorderHeight;
-            settings.Corner = recipe.BorderCorner == Components::SplineWallCorner::Round ? SG::SplineCornerStyle::Round
-                                                                                          : SG::SplineCornerStyle::Miter;
-            const SG::SplineProfile profile = SG::BuildPavedBorderProfile(settings);
-            const Mathematics::Matrix4x4 toLocal = SplineLayout::InvertPlacerWorld(owner.WorldMatrix.Data());
-            for (const SG::PavedBorderRun& run : SG::BuildPavedBorder(region.Runs, settings, groundAt, armVerges))
-                AppendInOwnerSpace(SG::BuildSplineStrip(profile, run.Stations, run.Strip), toLocal, border);
-        }
-
-        for (const PavingHardCutSeam& seam : lid.HardCutSeams)
-            hardCuts.push_back({seam.Road, seam.PartnerRoad.value_or(owner.Entity.id)});
-
-        OwnerMeshes& meshes = built.GetOrInsert(owner.Entity.id);
-        meshes.Lids.push_back(ToEngineLidMesh(lid.Lid, name + "_Lid"));
-        meshes.Borders.push_back(ToEngineMesh(border, name + "_Border"));
-        meshes.Bands.push_back(ToEngineLidMesh(lid.Band, name + "_Band"));
-        AddCourses(lid, roads, paved.Candidates, recipe, name, meshes.Lids.size() - 1u, meshes.Courses);
+        m_HeldRoads.clear();
+        RunPavingMeshing(*payload);
     }
-    PavingRoadTrims trims = RoadTrimsOf(plan, groundUnder, paved.Candidates);
-    if (HoldForPendingBvh(misses, paved.Candidates.front().Entity.id, m_Hold))
+    m_Ground.RecordBuild(payload->Built.Misses);
+    const bool worldDirty = CommitBuiltPaving(world, renderServices, observed, current, builtFor, payload->Built, states);
+    Rebind(world, renderServices, observed);
+    if (worldDirty)
+        world.ProcessCommands();
+}
+
+void SplinePavingController::AdvanceAsyncBuild(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+                                               const PavingWorld& observed, const ObservedState& current,
+                                               const TerrainECS::TerrainModifierSystem* modifierSystem,
+                                               const Mathematics::AABB& groundReach, RecipeBuildStates& states)
+{
+    AsyncBuildState::PendingBuild& pending = *m_Async->Pending;
+    if (!pending.Task.IsDone())
     {
-        HoldRoads(m_RoadTrims, trims, m_HeldRoads);
-        return false;
+        ReportInFlightStates(observed, m_Hold.Held, states);
+        Rebind(world, renderServices, observed);
+        return;
     }
-    m_RoadTrims = std::move(trims);
-    m_Approaches = ApproachesOf(plan, groundUnder, paved.Candidates, paved.Sources);
+
+    const bool cancelled = !pending.Task.IsCompleted() || pending.Payload->Cancelled.load(std::memory_order_acquire);
+    if (cancelled)
+    {
+        m_Async->Pending.reset();
+        if (!m_Hold.Held)
+            m_PendingRoads.clear();
+        ReportInFlightStates(observed, m_Hold.Held, states);
+        Rebind(world, renderServices, observed);
+        return;
+    }
+
+    if (pending.Stage == PavingBuildStage::Planning)
+    {
+        const std::shared_ptr<PavingJobPayload> payload = pending.Payload;
+        ObservedState builtFor = std::move(pending.TargetObserved);
+        m_Async->Pending.reset();
+        if (PlansNoRegion(payload->Built))
+        {
+            const bool worldDirty =
+                CommitBuiltPaving(world, renderServices, observed, current, builtFor, payload->Built, states);
+            Rebind(world, renderServices, observed);
+            if (worldDirty)
+                world.ProcessCommands();
+            return;
+        }
+
+        if (SnapshotPavingGround(world, *payload))
+        {
+            payload->UseGroundSnapshot = true;
+            m_Hold = {};
+            m_HeldRoads.clear();
+            HoldCandidateRoads(m_RoadTrims, payload->Built.Paved.Splines, m_PendingRoads);
+            builtFor.SurfaceRevision = ObservedSurfaceRevision(
+                true, m_Ground.Revision(world, modifierSystem, groundReach,
+                                        ConformSurfaceRevision(world, modifierSystem, UnboundedConformRun())));
+        }
+        else
+        {
+            payload->UseGroundSnapshot = false;
+            if (!PreparePavingLiveGround(world, *payload, m_Hold, m_RoadTrims, m_HeldRoads))
+            {
+                m_PendingRoads.clear();
+                ReportHeldStates(observed, states);
+                return;
+            }
+            m_HeldRoads.clear();
+            HoldRoads(m_RoadTrims, payload->Built.RoadTrims, m_PendingRoads);
+            m_Ground.RecordBuild(payload->Built.Misses);
+            builtFor.SurfaceRevision = ObservedSurfaceRevision(
+                true, m_Ground.Revision(world, modifierSystem, groundReach,
+                                        ConformSurfaceRevision(world, modifierSystem, UnboundedConformRun())));
+        }
+
+        DispatchOrFinishMeshing(world, renderServices, observed, current, std::move(builtFor), payload, states);
+        return;
+    }
+
+    AsyncBuildState::PendingBuild completed = std::move(*m_Async->Pending);
+    m_Async->Pending.reset();
+    if (completed.Payload->UseGroundSnapshot && completed.Payload->SnapshotIncomplete)
+    {
+        completed.Payload->ResetMeshOutputs();
+        completed.Payload->UseGroundSnapshot = false;
+        completed.Payload->SnapshotIncomplete = false;
+        if (!PreparePavingLiveGround(world, *completed.Payload, m_Hold, m_RoadTrims, m_HeldRoads))
+        {
+            m_PendingRoads.clear();
+            ReportHeldStates(observed, states);
+            return;
+        }
+        m_HeldRoads.clear();
+        HoldRoads(m_RoadTrims, completed.Payload->Built.RoadTrims, m_PendingRoads);
+        m_Ground.RecordBuild(completed.Payload->Built.Misses);
+        completed.TargetObserved.SurfaceRevision = ObservedSurfaceRevision(
+            true, m_Ground.Revision(world, modifierSystem, groundReach,
+                                    ConformSurfaceRevision(world, modifierSystem, UnboundedConformRun())));
+        DispatchOrFinishMeshing(world, renderServices, observed, current, std::move(completed.TargetObserved),
+                                completed.Payload, states);
+        return;
+    }
+
+    if (completed.Payload->UseGroundSnapshot)
+    {
+        m_Ground.RecordBuild(completed.Payload->Built.Misses);
+        if (current.SurfaceRevision == completed.TargetObserved.SurfaceRevision)
+        {
+            completed.TargetObserved.SurfaceRevision = ObservedSurfaceRevision(
+                true, m_Ground.Revision(world, modifierSystem, groundReach,
+                                        ConformSurfaceRevision(world, modifierSystem, UnboundedConformRun())));
+        }
+    }
+    const bool worldDirty = CommitBuiltPaving(world, renderServices, observed, current, completed.TargetObserved,
+                                              completed.Payload->Built, states);
+    Rebind(world, renderServices, observed);
+    if (worldDirty)
+        world.ProcessCommands();
+}
+
+bool SplinePavingController::RebuildSynchronous(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+                                                const PavingWorld& observed, const ObservedState& current,
+                                                PavingWorld paved, RecipeBuildStates& states)
+{
+    PavingJobPayload payload;
+    payload.Built.SeamMaterials = SnapshotSeamMaterials(paved.Candidates);
+    payload.Built.Paved = std::move(paved);
+    RunPavingPlanning(payload);
+    if (!PlansNoRegion(payload.Built))
+    {
+        if (SnapshotPavingGround(world, payload))
+        {
+            payload.UseGroundSnapshot = true;
+            RunPavingMeshing(payload);
+            if (payload.SnapshotIncomplete)
+            {
+                payload.ResetMeshOutputs();
+                payload.UseGroundSnapshot = false;
+                payload.SnapshotIncomplete = false;
+            }
+        }
+        if (!payload.UseGroundSnapshot)
+        {
+            if (!PreparePavingLiveGround(world, payload, m_Hold, m_RoadTrims, m_HeldRoads))
+            {
+                ReportHeldStates(observed, states);
+                return false;
+            }
+            m_HeldRoads.clear();
+            RunPavingMeshing(payload);
+        }
+    }
+    m_Ground.RecordBuild(payload.Built.Misses);
+    return CommitBuiltPaving(world, renderServices, observed, current, current, payload.Built, states);
+}
+
+bool SplinePavingController::CommitBuiltPaving(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+                                               const PavingWorld& observed, const ObservedState& current,
+                                               const ObservedState& builtFor, BuiltPaving& built,
+                                               RecipeBuildStates& states)
+{
+    const PavingWorld& paved = built.Paved;
+
+    m_Hold = {};
+    m_HeldRoads.clear();
+    m_PendingRoads.clear();
+    m_RoadTrims = std::move(built.RoadTrims);
+    m_Approaches = std::move(built.Approaches);
     ++m_ApproachesVersion;
-    ReportConformMisses(misses, paved.Candidates.front().Entity.id, m_LoggedConformMisses);
-    m_Ground.RecordBuild(misses);
+    if (!paved.Candidates.empty())
+        ReportConformMisses(built.Misses, paved.Candidates.front().Entity, m_LoggedConformMisses);
 
     bool worldDirty = false;
-    for (auto& [ownerId, owner] : m_Owners)
+    for (auto& [ownerEntity, owner] : m_Owners)
         owner.Built = false;
     m_Statuses.Clear();
-    const auto removed = [&paved](uint32 entityId, const auto&) { return !HoldsCandidate(paved, entityId); };
+    const auto removed = [&paved](ECS::EntityHandle entity, const auto&) { return !HoldsCandidate(paved, entity); };
     m_LastStates.EraseIf(removed);
     m_LoggedNotices.EraseIf(removed);
-    for (uint32 s = 0; s < paved.Candidates.size(); ++s)
+    const bool matchesCurrent = (current == builtFor);
+    // Each group's candidates, then the next group's: a candidate's plan is its group's.
+    uint32 groupIndex = 0;
+    for (uint32 candidateIndex = 0; candidateIndex < paved.Candidates.size(); ++candidateIndex)
     {
-        const PavingCandidate& candidate = paved.Candidates[s];
+        while (candidateIndex >= paved.Groups[groupIndex].First + paved.Groups[groupIndex].Count)
+            ++groupIndex;
+        const PavingGroup& group = paved.Groups[groupIndex];
+        const PavingPlan& plan = built.Groups[groupIndex].Plan;
+        // The paving's index in its group, the index its plan reads.
+        const uint32 local = candidateIndex - group.First;
+        const PavingCandidate& candidate = paved.Candidates[candidateIndex];
+        const bool stillLive =
+            world.IsValid(candidate.Entity) && world.HasComponent<Components::SplinePaving>(candidate.Entity);
+        if (!stillLive)
+            continue;
         const auto* nameComponent = world.GetComponent<Components::Name>(candidate.Entity);
         const std::string_view name = nameComponent ? nameComponent->View() : std::string_view();
         std::vector<std::string> notices = candidate.Notices;
-        if (plan.Roles[s] == PavingRole::NothingToPave && paved.Sources[s].Outline.empty())
+        if (plan.Roles[local] == PavingRole::NothingToPave && paved.Sources[candidateIndex].Outline.empty())
             notices.push_back(NothingToPaveNotice(name.empty() ? std::string_view("This road") : name));
-        ReportRecipeValidation(notices, name, candidate.Entity.id, m_LoggedNotices.GetOrInsert(candidate.Entity.id));
-        PavingStatus& status = m_Statuses.GetOrInsert(candidate.Entity.id);
+        ReportRecipeValidation(notices, name, candidate.Entity, m_LoggedNotices.GetOrInsert(candidate.Entity));
+        PavingStatus& status = m_Statuses.GetOrInsert(candidate.Entity);
         status.Entity = candidate.Entity;
-        status.Role = plan.Roles[s];
-        status.PavedBy = plan.Roles[s] == PavingRole::PavedBy ? paved.Candidates[plan.PavedBy[s]].Entity
-                                                                 : ECS::EntityHandle{};
-        status.Junctions = ResolveJunctions(paved, plan, s, hardCuts);
+        status.Role = plan.Roles[local];
+        status.PavedBy = plan.Roles[local] == PavingRole::PavedBy
+                             ? paved.Candidates[group.First + plan.PavedBy[local]].Entity
+                             : ECS::EntityHandle{};
+        status.Junctions =
+            ResolvePavingJunctions(CandidatesOf(paved, group), SourcesOf(paved, group), plan, local, built.HardCuts);
         status.Notices = std::move(notices);
-        if (const SeamSymmetryRead* read = seamSymmetries.Find(candidate.Entity.id))
+        if (const PavingSeamSymmetryRead* read = built.SeamSymmetries.Find(candidate.Entity))
         {
             status.SeamPatternMixed = read->Mixed;
             if (!read->Mixed)
@@ -678,53 +584,62 @@ bool SplinePavingController::Rebuild(ECS::World& world, Engine::Renderer::Render
                 status.SeamMaterialPaving = read->Owner;
         }
 
-        std::pair<BuildState, std::string_view>& last = m_LastStates.GetOrInsert(candidate.Entity.id);
-        last = {plan.Roles[s] == PavingRole::NothingToPave ? BuildState::Failed : BuildState::Built,
-                ReasonFor(plan.Roles[s])};
-        states.Set(candidate.Entity, last.first, last.second);
-        if (auto* meshes = built.Find(candidate.Entity.id))
+        std::pair<BuildState, std::string_view>& last = m_LastStates.GetOrInsert(candidate.Entity);
+        last = {plan.Roles[local] == PavingRole::NothingToPave ? BuildState::Failed : BuildState::Built,
+                ReasonFor(plan.Roles[local])};
+        if (matchesCurrent)
+            states.Set(candidate.Entity, last.first, last.second);
+        if (auto* meshes = built.MeshesByOwner.Find(candidate.Entity))
         {
             GE_CPU_PROFILE_SCOPE("SplinePaving.Rebuild.Upload");
-            OwnerState& owner = m_Owners.GetOrInsert(candidate.Entity.id);
+            OwnerState& owner = m_Owners.GetOrInsert(candidate.Entity);
             owner.Built = true;
             worldDirty |= CommitOwner(world, renderServices, candidate, owner, *meshes);
         }
     }
 
+    if (!matchesCurrent)
+        ReportPendingStates(observed, states);
+
     // An owner that owns no region now gives its chunks up.
-    m_Owners.EraseIf([&](uint32, OwnerState& owner)
+    m_Owners.EraseIf([&world, &renderServices, &worldDirty](ECS::EntityHandle, OwnerState& owner)
     {
         if (owner.Built)
             return false;
         worldDirty |= RetireOwner(world, owner, &renderServices.GetMeshGPURegistry());
         return true;
     });
+
+    m_Gate.MarkBuilt(builtFor);
     return worldDirty;
 }
 
 bool SplinePavingController::CommitOwner(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                            const PavingCandidate& owner, OwnerState& state, OwnerMeshes& meshes)
+                                         const PavingCandidate& owner, OwnerState& state, PavingOwnerMeshes& meshes)
 {
     const Components::SplinePaving& recipe = owner.Recipe;
     state.Look = {recipe.Material, recipe.BorderMaterial, recipe.CastShadows, recipe.ReceiveShadows};
     const Components::MaterialRef borderMaterial = recipe.BorderMaterial.IsNull() ? recipe.Material : recipe.BorderMaterial;
     Rendering::MeshGPURegistry& registry = renderServices.GetMeshGPURegistry();
-    bool worldDirty = state.Lid.CommitSlots(world, registry, owner.Entity, LidKeySpace(owner.Entity.id), meshes.Lids,
+    bool worldDirty = state.Lid.CommitSlots(world, registry, owner.Entity, LidKeySpace(owner.Entity), meshes.Lids,
                                             RendererFor(renderServices, recipe.Material, state.Look),
                                             recipe.CastShadows);
-    worldDirty |= state.Border.CommitSlots(world, registry, owner.Entity, BorderKeySpace(owner.Entity.id), meshes.Borders,
+    worldDirty |= state.Border.CommitSlots(world, registry, owner.Entity, BorderKeySpace(owner.Entity), meshes.Borders,
                                            RendererFor(renderServices, borderMaterial, state.Look), recipe.CastShadows);
     // The crossfade material is registered only for an owner that draws a band.
     const bool drawsBand = std::any_of(meshes.Bands.begin(), meshes.Bands.end(),
                                        [](const Mesh& band) { return !band.Vertices.empty(); });
-    worldDirty |= state.Band.CommitSlots(world, registry, owner.Entity, BandKeySpace(owner.Entity.id), meshes.Bands,
+    worldDirty |= state.Band.CommitSlots(world, registry, owner.Entity, BandKeySpace(owner.Entity), meshes.Bands,
                                          drawsBand ? BandRendererFor(renderServices, recipe.Material, state.Look)
                                                    : Components::MeshRenderer{},
                                          recipe.CastShadows);
     // A course material no seam draws any more gives its chunks up.
     for (auto chunks = state.Courses.begin(); chunks != state.Courses.end();)
     {
-        if (FindCourse(meshes.Courses, chunks->Material) != meshes.Courses.end())
+        const Components::MaterialRef& chunkMaterial = chunks->Material;
+        const bool stillDrawn = std::any_of(meshes.Courses.begin(), meshes.Courses.end(),
+                                            [&chunkMaterial](const auto& entry) { return entry.first == chunkMaterial; });
+        if (stillDrawn)
         {
             ++chunks;
             continue;
@@ -739,7 +654,7 @@ bool SplinePavingController::CommitOwner(ECS::World& world, Engine::Renderer::Re
                                    [&material](const CourseChunks& course) { return course.Material == material; });
         if (chunks == state.Courses.end())
             chunks = state.Courses.insert(state.Courses.end(), CourseChunks{material, {}});
-        worldDirty |= chunks->Chunks.CommitSlots(world, registry, owner.Entity, CourseKeySpace(owner.Entity.id, material),
+        worldDirty |= chunks->Chunks.CommitSlots(world, registry, owner.Entity, CourseKeySpace(owner.Entity, material),
                                                  courseMeshes, RendererFor(renderServices, material, state.Look),
                                                  recipe.CastShadows);
     }
@@ -747,11 +662,11 @@ bool SplinePavingController::CommitOwner(ECS::World& world, Engine::Renderer::Re
 }
 
 void SplinePavingController::Rebind(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                       const PavingWorld& paved)
+                                    const PavingWorld& paved)
 {
     for (const PavingCandidate& candidate : paved.Candidates)
     {
-        OwnerState* owner = m_Owners.Find(candidate.Entity.id);
+        OwnerState* owner = m_Owners.Find(candidate.Entity);
         const Components::SplinePaving& recipe = candidate.Recipe;
         const OwnerLook look{recipe.Material, recipe.BorderMaterial, recipe.CastShadows, recipe.ReceiveShadows};
         if (!owner || owner->Look == look)
@@ -768,8 +683,8 @@ void SplinePavingController::Rebind(ECS::World& world, Engine::Renderer::RenderS
 }
 
 Components::MeshRenderer SplinePavingController::RendererFor(Engine::Renderer::RenderServices& renderServices,
-                                                                const Components::MaterialRef& material,
-                                                                const OwnerLook& look)
+                                                             const Components::MaterialRef& material,
+                                                             const OwnerLook& look)
 {
     if (!m_DefaultMaterialRegistered && !renderServices.Materials().Registry().Find(DefaultPavingMaterialGuid()))
         renderServices.RegisterAndPrewarmMaterial(DefaultPavingMaterialGuid(), DefaultPavingDocument());
@@ -790,13 +705,13 @@ Components::MeshRenderer SplinePavingController::RendererFor(Engine::Renderer::R
 }
 
 Components::MeshRenderer SplinePavingController::BandRendererFor(Engine::Renderer::RenderServices& renderServices,
-                                                                    const Components::MaterialRef& material,
-                                                                    const OwnerLook& look)
+                                                                 const Components::MaterialRef& material,
+                                                                 const OwnerLook& look)
 {
     Components::MeshRenderer renderer = RendererFor(renderServices, material, look);
     const GUID bound = renderer.materialAssetGuid.ToGuid();
     std::optional<MaterialDocument> document =
-        bound == DefaultPavingMaterialGuid() ? std::optional(DefaultPavingDocument()) : MaterialDocumentOf(material);
+        bound == DefaultPavingMaterialGuid() ? std::optional(DefaultPavingDocument()) : PavingMaterialDocumentOf(material);
     // A material with no document to copy draws the band with uv0 only.
     if (!document)
         return renderer;
@@ -809,8 +724,7 @@ Components::MeshRenderer SplinePavingController::BandRendererFor(Engine::Rendere
 
 const PavingStatus* SplinePavingController::StatusOf(ECS::EntityHandle entity) const
 {
-    const PavingStatus* status = m_Statuses.Find(entity.id);
-    return status && status->Entity == entity ? status : nullptr;
+    return m_Statuses.Find(entity);
 }
 
 void SplinePavingController::PrefillVergeMaterial(const ECS::World& world, ECS::EntityHandle road,
@@ -854,7 +768,7 @@ bool SplinePavingController::RetireOwner(ECS::World& world, OwnerState& owner, R
 bool SplinePavingController::RetireAll(ECS::World& world, Rendering::MeshGPURegistry* registry)
 {
     bool worldDirty = false;
-    for (auto& [ownerId, owner] : m_Owners)
+    for (auto& [ownerEntity, owner] : m_Owners)
         worldDirty |= RetireOwner(world, owner, registry);
     m_Owners.Clear();
     return worldDirty;
@@ -862,6 +776,11 @@ bool SplinePavingController::RetireAll(ECS::World& world, Rendering::MeshGPURegi
 
 void SplinePavingController::Shutdown(ECS::World& world, Engine::Renderer::RenderServices* renderServices)
 {
+    CancelPendingBuild();
+    JoinRetiredBuilds();
+    m_Hold = {};
+    m_HeldRoads.clear();
+    m_PendingRoads.clear();
     if (RetireAll(world, renderServices ? &renderServices->GetMeshGPURegistry() : nullptr))
         world.ProcessCommands();
     m_LoggedNotices.Clear();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AssetCore/GUID.h"
+#include "Components/HierarchyQueries.h"
 #include "ECS/ECS.h"
 
 #include <cstdint>
@@ -73,11 +74,26 @@ void BootstrapSceneAnimators(ECS::World& world, AssetManager& assetManager);
 // for AnimationGraphSystem. Called each animation tick.
 void ProcessClipAnimatorCommands(ECS::World& world);
 void ProcessClipAnimatorCommands(ECS::World& world, AssetManager& assetManager);
+// The same for a system that keeps `parentIndex` and `subtree`: each subtree walk reads the index into the
+// kept list, so a frame that waits for a loading source asks no memory for its walk.
+void ProcessClipAnimatorCommands(ECS::World& world,
+                                 AssetManager& assetManager,
+                                 Components::ParentRelationIndex& parentIndex,
+                                 std::vector<ECS::EntityHandle>& subtree);
+
+// The lists that ApplyClipAnimatorSpeeds keeps from one tick to the next. When the lists have grown and
+// the parent index does not rebuild, a speed change finds each subtree and asks for no memory.
+struct ClipSpeedScratch
+{
+    std::vector<ECS::EntityHandle> UntrackedRoots;
+    std::vector<ECS::EntityHandle> ChangedRoots;
+    std::vector<ECS::EntityHandle> Subtree;
+};
 
 // Called each animation tick. When the speedScale of an active Clip-source Animator changes, writes
 // it to AnimatorRef.Speed in its subtree. Between changes, other writers of AnimatorRef.Speed (the
 // editor preview, tools) keep their value. ClipPlaybackState holds the last applied speedScale.
-void ApplyClipAnimatorSpeeds(ECS::World& world);
+void ApplyClipAnimatorSpeeds(ECS::World& world, Components::ParentRelationIndex& parentIndex, ClipSpeedScratch& scratch);
 
 // Writes the speedScale of each Animator root in `roots` to its ClipPlaybackState. The start of
 // playback and the Play commands call it after their query, for their Clip-source roots.

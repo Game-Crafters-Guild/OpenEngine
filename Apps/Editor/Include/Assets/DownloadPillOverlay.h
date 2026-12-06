@@ -51,6 +51,12 @@ public:
     void Update(const ECS::World* world);
 
 private:
+    friend struct DownloadPillOverlayTestAccess;
+
+    // The top of the post-drop stack in `host`'s pixels: below `stackBanner` as it is laid out (the view overlay
+    // layer), and never above the top with no banner, which also holds before the banner's first layout.
+    static float StackTop(const UIElement& host, const UIElement* stackBanner);
+
     struct Widgets
     {
         UIElement* Pill = nullptr; // non-owning; the host owns the element

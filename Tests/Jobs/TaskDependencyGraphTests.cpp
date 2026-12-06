@@ -578,7 +578,7 @@ TEST_F(TaskGraphPoolTest, CancelParkedDependentPreventsExecution) {
 
     EXPECT_TRUE(pool.CancelTask(dependentHandle.GetId()));
     EXPECT_TRUE(dependentHandle.IsDone());
-    EXPECT_TRUE(dependentHandle.HasFailed()); // cancelled counts as failed
+    EXPECT_TRUE(dependentHandle.IsCancelled());
 
     gate.store(true, std::memory_order_release);
     depHandle.Wait();

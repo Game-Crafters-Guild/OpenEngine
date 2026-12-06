@@ -25,6 +25,7 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2DArray uDepth;
+// A one-layer view of the moments layer of pc.cascadeIdx: the pass stores at layer 0.
 layout(set = 0, binding = 1, rgba16) uniform writeonly image2DArray uMoments;
 
 layout(push_constant) uniform PC
@@ -167,7 +168,7 @@ void main()
         ivec2 outXY = tileBase + localID;
         if (outXY.x < pc.momentsResolution && outXY.y < pc.momentsResolution)
         {
-            imageStore(uMoments, ivec3(outXY, pc.cascadeIdx), sum);
+            imageStore(uMoments, ivec3(outXY, 0), sum);
         }
     }
 }

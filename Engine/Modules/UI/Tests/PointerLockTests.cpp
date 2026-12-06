@@ -202,6 +202,37 @@ TEST(PointerLockTests, LosingTheCaptureEndsTheLock)
     fx.Release();
 }
 
+// A drag whose release goes to another element ends at the next move that reaches the field with no button down.
+// The field commits the value the drag reached, as a release does, and stops following the pointer.
+TEST(PointerLockTests, ADragThatLosesItsReleaseCommitsTheReachedValueAndStopsFollowingThePointer)
+{
+    PointerLockFixture fx;
+    const bool inited = fx.Init();
+    REQUIRE_POINTER_LOCK_FIXTURE(fx, inited);
+
+    int commits = 0;
+    fx.Field->SetOnValueChanged([&commits](const float&) { ++commits; });
+
+    fx.PressAtCentre();
+    fx.MoveTo(fx.CentreX() + 40.0f);
+    const float reached = fx.Field->GetValue();
+    ASSERT_NE(reached, 1.0f);
+
+    fx.Ui->ReleaseMouseCapture();
+    fx.Ui->OnMouseMove(fx.Vector->GetLayoutX() + 10.0f, fx.Vector->GetLayoutY() + 10.0f);
+    fx.Pump();
+    fx.Release();
+    ASSERT_EQ(commits, 0) << "the release reached the field, so the test does not lose it";
+
+    fx.MoveTo(fx.CentreX() - 30.0f);
+    EXPECT_FLOAT_EQ(fx.Field->GetValue(), reached);
+    EXPECT_EQ(commits, 1);
+
+    fx.MoveTo(fx.CentreX() + 60.0f);
+    EXPECT_FLOAT_EQ(fx.Field->GetValue(), reached);
+    EXPECT_EQ(commits, 1);
+}
+
 // Without a capture there is nothing to lock.
 TEST(PointerLockTests, LockingWithoutACaptureDoesNothing)
 {

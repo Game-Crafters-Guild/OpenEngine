@@ -260,15 +260,14 @@ enum class WhiteSpace : uint8_t
     Pre
 };
 
-// CSS text-overflow: how an element's own single-line text run paints when it
-// is wider than the content box. Ellipsis truncates the run and draws "…"
-// after the last fully visible glyph; Clip (the default) hard-clips at the
-// box. Applies only to a single-line run on an element whose overflow is not
-// visible — multi-line text always clips. Not inherited, per CSS.
+// CSS text-overflow for a single-line run in a box that hides overflow. Clip (the default) cuts at
+// the box; Ellipsis keeps the start and ends in "…"; EllipsisMiddle (not CSS) keeps the start and
+// the end with "…" between them. Not inherited.
 enum class TextOverflowMode : uint8_t
 {
     Clip,
-    Ellipsis
+    Ellipsis,
+    EllipsisMiddle
 };
 
 // Layout direction

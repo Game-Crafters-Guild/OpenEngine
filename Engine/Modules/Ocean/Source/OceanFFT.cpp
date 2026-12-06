@@ -4,6 +4,7 @@
 #include "OceanShader/OceanShaderDirectory.h"
 
 #include "Logger/Logger.h"
+#include "Mathematics/VectorOps.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
@@ -11,10 +12,12 @@
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Utils/TextureUploadHelpers.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <vector>
 
@@ -26,6 +29,22 @@ using namespace ::GameEngine::Rendering;
 
 namespace
 {
+
+constexpr double kTwoPi = 2.0 * static_cast<double>(Mathematics::Pi);
+// The next three constants must match ocean_fft_common.glsl and ocean_fft_spectrum_init.comp.
+// The init keeps only texels with max(|x|, |y|) < GE_WAVE_SAMPLE_FACTOR (8) from the cascade
+// center, so the largest wavenumber of each cascade is at (7, 7).
+constexpr double kLargestBandCoord = 7.0;
+// OceanPiersonMoskowitzWindTerm: peak = 0.87 g / U and wind term = exp(-1.291 (peak / w)^4).
+constexpr double kPiersonMoskowitzPeakScale = 0.87;
+constexpr double kPiersonMoskowitzExponentScale = 1.291;
+// In float, exp(-x) rounds to zero for x above 104. The margin covers the GPU's approximate exp and pow.
+constexpr double kZeroWindTermExponent = 120.0;
+
+bool AllFinite(const float32* values, size_t count)
+{
+    return std::all_of(values, values + count, [](float32 v) { return std::isfinite(v); });
+}
 
 // the reference InitializeButterfly (MIT): radix-2 twiddle table, width = resolution,
 // height = log2(resolution). Each texel is (cos, -sin, 0, 1).
@@ -87,6 +106,13 @@ DescriptorSetLayoutDesc MakeComputeLayout(const char* name, std::initializer_lis
     return layout;
 }
 
+// Makes the storage writes to `texture` complete before the next pass reads them.
+void BarrierAfterStorageWrite(CommandList& commandList, TextureHandle texture, uint32 layerCount)
+{
+    commandList.Barrier(ResourceBarrier::CreateTextureBarrier(
+        texture, ResourceState::UnorderedAccess, ResourceState::UnorderedAccess, 0, 1, 0, layerCount));
+}
+
 } // anonymous namespace
 
 OceanFFT::~OceanFFT()
@@ -132,7 +158,7 @@ bool OceanFFT::CreateTextures()
         d.arrayLayers = kOceanFFTCascades;
         d.mipLevels = 1;
         d.format = static_cast<uint32>(fmt);
-        d.usage = static_cast<uint32>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource);
+        d.usage = static_cast<uint32>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource | m_ExtraTextureUsage);
         d.flags = TextureCreateFlags::ForceArrayView;
         d.persistent = true;
         d.initialState = initialState;
@@ -198,7 +224,7 @@ void OceanFFT::RequestPipelines(IDevice& device) const
 
 bool OceanFFT::CompilePipelines()
 {
-    const fs::path shaderDir = OceanShaderDirectory("ocean_fft_spectrum_init.comp");
+    const fs::path shaderDir = OceanShaderDirectory(m_FirstShaderFile);
     if (shaderDir.empty())
     {
         Logger::Log::Error("OceanFFT: FFT compute shaders not found");
@@ -270,6 +296,43 @@ bool OceanFFT::CompilePipelines()
     return m_InitPipe.IsValid() && m_UpdatePipe.IsValid() && m_FFTHPipe.IsValid() && m_FFTVPipe.IsValid();
 }
 
+uint32 OceanFFT::CascadesWithEnergy(const OceanFFTParamsGPU& params)
+{
+    // The bound holds only for finite inputs and positive gravity: zero times infinity is not zero.
+    // It reads only inputs that set the dirty flag, because it runs only on a spectrum change.
+    const float32 scalars[] = {params.Gravity, params.WindSpeed, params.WindDirX, params.WindDirZ,
+                               params.Turbulence, params.Period};
+    if (!AllFinite(scalars, std::size(scalars)) ||
+        !AllFinite(params.SpectrumPower, kOceanSpectrumOctaves) ||
+        !AllFinite(params.ChopScales, kOceanSpectrumOctaves) ||
+        !AllFinite(params.GravityScales, kOceanSpectrumOctaves) || params.Gravity <= 0.0f)
+        return kOceanFFTCascades;
+    // OceanPiersonMoskowitzWindTerm is zero when there is no wind.
+    if (params.WindSpeed <= 0.0f)
+        return 0;
+
+    double maxGravityScale = 0.0;
+    for (uint32 octave = 0; octave < kOceanSpectrumOctaves; ++octave)
+        maxGravityScale = std::max(maxGravityScale, std::abs(static_cast<double>(params.GravityScales[octave])));
+    const double gravity = params.Gravity;
+    const double peakFrequency = kPiersonMoskowitzPeakScale * gravity / params.WindSpeed;
+    // A loop period moves each frequency up by less than one step of 2 pi / period.
+    const double periodStep = params.Period > 0.0f ? kTwoPi / params.Period : 0.0;
+
+    // The wind term grows with w, and the bound on w grows with the wavenumber, which halves
+    // from one cascade to the next. So the cascades with energy come first.
+    for (uint32 cascade = 0; cascade < kOceanFFTCascades; ++cascade)
+    {
+        const double worldSize = 0.5 * static_cast<double>(1u << cascade);
+        const double largestWavenumber = kTwoPi * std::sqrt(2.0) * kLargestBandCoord / worldSize;
+        const double largestFrequency = std::sqrt(gravity * maxGravityScale * largestWavenumber) + periodStep;
+        const double ratio = peakFrequency / largestFrequency;
+        if (kPiersonMoskowitzExponentScale * ratio * ratio * ratio * ratio > kZeroWindTermExponent)
+            return cascade;
+    }
+    return kOceanFFTCascades;
+}
+
 void OceanFFT::SetParams(const OceanFFTParamsGPU& params, bool spectrumDirty)
 {
     m_Params = params;
@@ -280,16 +343,22 @@ void OceanFFT::SetParams(const OceanFFTParamsGPU& params, bool spectrumDirty)
 void OceanFFT::FillParams(OceanFFTParamsGPU& out)
 {
     out = m_Params;
+    // The count and the init of a spectrum change read the same params.
+    if (m_SpectrumDirty)
+        m_CascadesWithEnergy = CascadesWithEnergy(m_Params);
 }
 
-void OceanFFT::RecordPass(IDevice* device, CommandList* cl, ComputePipelineId pipeline,
-                          const DescriptorSetLayoutDesc& layout, BufferHandle paramsBuffer,
-                          uint64 paramsOffset, const TextureHandle* images, const uint32* slots,
-                          uint32 imageCount, uint32 groupsX, uint32 groupsY, uint32 groupsZ)
+bool OceanFFT::TryRecordPass(IDevice* device, CommandList* cl, ComputePipelineId pipeline,
+                             const DescriptorSetLayoutDesc& layout, BufferHandle paramsBuffer,
+                             uint64 paramsOffset, const TextureHandle* images, const uint32* slots,
+                             uint32 imageCount, uint32 groupsX, uint32 groupsY, uint32 groupsZ)
 {
+    // A wind too low for any cascade gives zero layers: such a pass records nothing.
+    if (groupsZ == 0)
+        return true;
     PipelineHandle pipe = device->GetOrCreateComputePipeline(pipeline);
     if (!pipe)
-        return;
+        return false;
 
     cl->SetPipeline(pipe);
 
@@ -305,6 +374,7 @@ void OceanFFT::RecordPass(IDevice* device, CommandList* cl, ComputePipelineId pi
 
     cl->BindDescriptorSet(0, ds, pipe);
     cl->Dispatch(groupsX, groupsY, groupsZ);
+    return true;
 }
 
 void OceanFFT::RecordDispatch(IDevice* device, CommandList* cl, BufferHandle paramsBuffer,
@@ -314,16 +384,10 @@ void OceanFFT::RecordDispatch(IDevice* device, CommandList* cl, BufferHandle par
         return;
 
     const uint32 layers = kOceanFFTCascades;
-    auto uavBarrier = [&](TextureHandle t) {
-        cl->Barrier(ResourceBarrier::CreateTextureBarrier(
-            t, ResourceState::UnorderedAccess, ResourceState::UnorderedAccess, 0, 1, 0, layers));
-    };
 
-    // First-use layout init: bring the INTERNAL storage textures into
-    // UnorderedAccess (they never leave it — intra-pass only, invisible to the
-    // render graph). The displacement is graph-owned: the pass's declared Write
-    // provides its ShaderResource->General entry transition, the first declared
-    // reader restores ShaderReadOnly, and MarkOutput covers reader-less frames.
+    // First use: move the internal storage textures to UnorderedAccess. They stay in it, and the
+    // render graph does not see them. The graph owns the displacement's transitions: the pass's
+    // declared write, the first declared reader, and MarkOutput for a frame with no reader.
     if (!m_DisplacementWritten)
     {
         for (auto t : {m_H0, m_SpecH, m_SpecX, m_SpecZ, m_TmpH, m_TmpX, m_TmpZ})
@@ -337,45 +401,53 @@ void OceanFFT::RecordDispatch(IDevice* device, CommandList* cl, BufferHandle par
     const uint32 res = kOceanFFTResolution;
     const uint32 g8 = (res + 7u) / 8u;
 
+    // A spectrum change runs every cascade once. The cascades without energy then hold the
+    // zeros that each later run would write, so later frames skip them.
+    // While the device gives no init pipeline, each frame runs every cascade and asks for it again.
+    m_DispatchedCascades = m_SpectrumDirty ? kOceanFFTCascades : m_CascadesWithEnergy;
+
     // 1. Spectrum init (H0) — only when the spectrum changed.
     if (m_SpectrumDirty)
     {
         const TextureHandle imgs[] = {m_H0};
         const uint32 slots[] = {1};
-        RecordPass(device, cl, m_InitPipe, m_InitLayout, paramsBuffer, paramsOffset, imgs, slots, 1,
-                   g8, g8, layers);
-        uavBarrier(m_H0);
-        m_SpectrumDirty = false;
+        // Without the init pipeline the change stays pending, so a later frame runs the init.
+        if (TryRecordPass(device, cl, m_InitPipe, m_InitLayout, paramsBuffer, paramsOffset, imgs, slots, 1,
+                          g8, g8, layers))
+        {
+            BarrierAfterStorageWrite(*cl, m_H0, layers);
+            m_SpectrumDirty = false;
+        }
     }
 
     // 2. Spectrum update (time evolution -> spectral H/X/Z).
     {
         const TextureHandle imgs[] = {m_H0, m_SpecH, m_SpecX, m_SpecZ};
         const uint32 slots[] = {1, 2, 3, 4};
-        RecordPass(device, cl, m_UpdatePipe, m_UpdateLayout, paramsBuffer, paramsOffset, imgs, slots,
-                   4, g8, g8, layers);
-        uavBarrier(m_SpecH);
-        uavBarrier(m_SpecX);
-        uavBarrier(m_SpecZ);
+        TryRecordPass(device, cl, m_UpdatePipe, m_UpdateLayout, paramsBuffer, paramsOffset, imgs, slots,
+                      4, g8, g8, m_DispatchedCascades);
+        BarrierAfterStorageWrite(*cl, m_SpecH, layers);
+        BarrierAfterStorageWrite(*cl, m_SpecX, layers);
+        BarrierAfterStorageWrite(*cl, m_SpecZ, layers);
     }
 
     // 3. FFT horizontal (rows): one workgroup per row.
     {
         const TextureHandle imgs[] = {m_SpecH, m_SpecX, m_SpecZ, m_Butterfly, m_TmpH, m_TmpX, m_TmpZ};
         const uint32 slots[] = {1, 2, 3, 4, 5, 6, 7};
-        RecordPass(device, cl, m_FFTHPipe, m_FFTHLayout, paramsBuffer, paramsOffset, imgs, slots, 7,
-                   1, res, layers);
-        uavBarrier(m_TmpH);
-        uavBarrier(m_TmpX);
-        uavBarrier(m_TmpZ);
+        TryRecordPass(device, cl, m_FFTHPipe, m_FFTHLayout, paramsBuffer, paramsOffset, imgs, slots, 7,
+                      1, res, m_DispatchedCascades);
+        BarrierAfterStorageWrite(*cl, m_TmpH, layers);
+        BarrierAfterStorageWrite(*cl, m_TmpX, layers);
+        BarrierAfterStorageWrite(*cl, m_TmpZ, layers);
     }
 
     // 4. FFT vertical (cols): one workgroup per column; writes the displacement.
     {
         const TextureHandle imgs[] = {m_TmpH, m_TmpX, m_TmpZ, m_Butterfly, m_Displacement};
         const uint32 slots[] = {1, 2, 3, 4, 5};
-        RecordPass(device, cl, m_FFTVPipe, m_FFTVLayout, paramsBuffer, paramsOffset, imgs, slots, 5,
-                   res, 1, layers);
+        TryRecordPass(device, cl, m_FFTVPipe, m_FFTVLayout, paramsBuffer, paramsOffset, imgs, slots, 5,
+                      res, 1, m_DispatchedCascades);
     }
 
     m_DisplacementWritten = true;

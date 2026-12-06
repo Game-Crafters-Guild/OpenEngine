@@ -167,6 +167,10 @@ struct AttrHandler {
     std::function<bool(UIElement&, std::string_view)> Apply;
     // Optional default application (string-based), executed when attribute missing
     std::function<void(UIElement&)> ApplyDefault;
+    // Set for a required attribute: true when the element is of the registering type. An authored
+    // element of that type without the attribute logs a warning that states RequiredReason.
+    std::function<bool(const UIElement&)> IsRequiredOn;
+    std::string RequiredReason;
     // If true, this handler binds inner text content instead of an attribute
     bool IsText = false;
     // Who registered this handler. 0 is the engine. A handler is keyed by attribute NAME and
@@ -304,7 +308,8 @@ public:
     // ManagedElementProxy re-materialization — reads that map rather than a private copy.
     //
     // An authored name that nothing takes is logged as a warning that names sourceFile, sourceLine,
-    // the element and the attribute, once per process for each of those four.
+    // the element and the attribute, once per process for each of those four. A required attribute
+    // (AttrChain::Required) that is absent is logged once for each call.
     void ApplyAttributes(UIElement& el,
                          const std::unordered_map<std::string, std::string>& attrsLower,
                          const std::string& innerText,
@@ -337,7 +342,7 @@ private:
     std::unordered_map<std::string, std::string> m_CanonicalByLower;
     // type_info per canonical tag (not aliases — aliases share the same type_info via canonical lookup).
     std::unordered_map<std::string, const std::type_info*> m_TypeInfoByTag;
-    // Reverse: type_info -> display tag (PascalCase, as registered by Registrar).
+    // Reverse: type_info -> canonical tag, in lower case: the Registrar lowers the tag before it registers it.
     std::unordered_map<const std::type_info*, std::string, TypeInfoPtrHash, TypeInfoPtrEqual> m_TagByTypeInfo;
     // Reverse: type_info -> StringId (cached at registration, avoids re-hashing at runtime).
     std::unordered_map<const std::type_info*, StringId, TypeInfoPtrHash, TypeInfoPtrEqual> m_TagIdByTypeInfo;
@@ -380,6 +385,14 @@ public:
 
         std::string dv = ToString(value);
         m_Handler->ApplyDefault = [ph, dv](UIElement& el){ ph->Apply(el, dv); };
+        return *this;
+    }
+
+    // An authored element of type T without this attribute logs a warning that names the tag,
+    // the attribute and `reason`: what the attribute does, so the warning states the fix.
+    AttrChain& Required(std::string_view reason) {
+        m_Handler->IsRequiredOn = [](const UIElement& el) { return dynamic_cast<const T*>(&el) != nullptr; };
+        m_Handler->RequiredReason = std::string(reason);
         return *this;
     }
 

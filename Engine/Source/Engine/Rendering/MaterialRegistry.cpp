@@ -433,8 +433,8 @@ void MaterialRegistry::InstallLegacyPropertyLayouts(Material& mat)
     // (Materials/LegacyMaterialLanes.h); a surface with `// @property`
     // declarations replaces this map through Material::SetDeclaredProperties.
     for (const Rendering::LegacyMaterialLane& lane : Rendering::kLegacyMaterialLanes)
-        mat.m_PropertyLayouts[HashStringId(std::string(lane.Name))] = {LegacyLaneByteOffset(lane),
-                                                                       LegacyLaneByteSize(lane)};
+        mat.m_PropertyLayouts.InsertOrAssign(HashStringId(std::string(lane.Name)),
+                                             {LegacyLaneByteOffset(lane), LegacyLaneByteSize(lane)});
 }
 
 void MaterialRegistry::ApplyPropertyTable(Material& mat, std::shared_ptr<const Rendering::ShaderPropertyTable> table)
@@ -479,6 +479,9 @@ Material* MaterialRegistry::Register(const GUID& guid,
             // epoch; PackMaterialSSBO repacks the shared MaterialParams SSBO on
             // the next frame. No per-material GPU upload.
             ApplyDocumentToMaterial(*existing, doc);
+            // A named document renames the material; an unnamed one keeps its name.
+            if (!doc.materialName.empty() && existing->m_Name != doc.materialName)
+                existing->m_Name = doc.materialName;
         }
         return existing;
     }

@@ -29,13 +29,11 @@
 //
 // The block between the markers is compiled by the shaders and, through GlslShim, by
 // CBTTerrainTests, so it uses only what the shim provides: no out parameters, no samplers.
-// The includer defines, before this file:
-//   vec2 GE_TerrainShadowReadClearance(vec2 gridCoord)   bilinear read of the map at a grid
-//                                                         position in samples (clamped in range):
-//                                                         x = margin, y = occluder distance
-//   float GE_TerrainShadowReadGround(float x, float z)    the terrain's height at x, z relative to
-//                                                         its base, clamped to the terrain's edge,
-//                                                         the surface the terrain renders
+//
+// The includer defines GE_TerrainShadowReadClearance(gridCoord) (x = margin, y = occluder distance) and
+// GE_TerrainShadowReadMapGround(gridCoord) (the ground stored beside them), bilinear at a grid position.
+// The bake also defines GE_TERRAIN_SHADOW_READS_TERRAIN and GE_TerrainShadowReadGround(x, z), the drawn ground.
+//
 // All positions share one frame (the grid's center and the terrain's corner are given in it);
 // heights are meters above the terrain's base height.
 
@@ -117,6 +115,7 @@ float GE_TerrainShadowOnTerrain(GE_TerrainShadowGrid g, float x, float z)
     return (tx >= 0.0f && tx <= 1.0f && tz >= 0.0f && tz <= 1.0f) ? 1.0f : 0.0f;
 }
 
+#ifdef GE_TERRAIN_SHADOW_READS_TERRAIN
 // Sample k of `line`: x = the height that blocks the sun there (kGE_TerrainShadowNoCaster off the
 // terrain or past the line's last sample), y = the ground its clearance is measured from (the
 // terrain's height there, clamped to its edge off it).
@@ -127,6 +126,7 @@ vec2 GE_TerrainShadowCasterAndGround(GE_TerrainShadowGrid g, float k, float line
     float casts = (k <= g.SamplesU - 1.0f && GE_TerrainShadowOnTerrain(g, p.x, p.y) > 0.5f) ? 1.0f : 0.0f;
     return vec2(casts > 0.5f ? ground : kGE_TerrainShadowNoCaster, ground);
 }
+#endif
 
 // A carry of the scan, seen from one sample: x = the shadow volume's top for the ray through the sun's
 // center, y = the horizontal distance to the caster that sets it; z, w = the same for the ray through
@@ -182,33 +182,15 @@ vec2 GE_TerrainShadowSampleValue(GE_TerrainShadowGrid g, vec4 seen, float ground
 // from; y = the occluder distance there. Off the terrain that ground is the terrain's edge height
 // clamped outward, which can kink (a cliff at the edge); interpolating the clearance against the
 // receiver's own ground there would misplace the shadow along the whole kink line.
-vec2 GE_TerrainShadowTop(GE_TerrainShadowGrid g, vec2 gridCoord)
+vec2 GE_TerrainShadowTop(vec2 gridCoord)
 {
-    float i0 = floor(gridCoord.x);
-    float j0 = floor(gridCoord.y);
-    float fx = gridCoord.x - i0;
-    float fy = gridCoord.y - j0;
-    vec2 p00 = GE_TerrainShadowGridPoint(g, vec2(i0, j0));
-    vec2 p10 = GE_TerrainShadowGridPoint(g, vec2(i0 + 1.0f, j0));
-    vec2 p01 = GE_TerrainShadowGridPoint(g, vec2(i0, j0 + 1.0f));
-    vec2 p11 = GE_TerrainShadowGridPoint(g, vec2(i0 + 1.0f, j0 + 1.0f));
-    float g00 = GE_TerrainShadowReadGround(p00.x, p00.y);
-    float g10 = GE_TerrainShadowReadGround(p10.x, p10.y);
-    float g01 = GE_TerrainShadowReadGround(p01.x, p01.y);
-    float g11 = GE_TerrainShadowReadGround(p11.x, p11.y);
-    float ga = g00 + (g10 - g00) * fx;
-    float gb = g01 + (g11 - g01) * fx;
     vec2 read = GE_TerrainShadowReadClearance(gridCoord);
-    return vec2(read.x + ga + (gb - ga) * fy, read.y);
+    return vec2(read.x + GE_TerrainShadowReadMapGround(gridCoord), read.y);
 }
 
-// The receiver at (x, y, z) against the shadow volume: x = its margin, the meters by which the
-// volume's top passes above it (positive: the terrain hides the sun's center), y = the occluder
-// distance. `onGround` is 1 for the terrain's own surface, which stands on the field whatever
-// height its facet put it at, so its shadow does not follow the tessellation (one tap). Other
-// receivers on the terrain keep their height, a base sunk into the terrain counting as on the
-// ground (two taps); receivers off it (water beyond the terrain's edge) compare their height with
-// the shadow's top (five).
+// The receiver at (x, y, z) against the shadow volume: x = the meters by which the volume's top passes above
+// it (positive: shadow), y = the occluder distance. `onGround` 1 is the terrain's own surface, read at the map's
+// ground; other receivers keep their height, and a base sunk into the terrain counts as on the ground.
 vec2 GE_TerrainShadowMargin(GE_TerrainShadowGrid g, float x, float y, float z, float onGround)
 {
     vec2 c = GE_TerrainShadowGridCoord(g, x, z);
@@ -220,7 +202,7 @@ vec2 GE_TerrainShadowMargin(GE_TerrainShadowGrid g, float x, float y, float z, f
         // Downwind of the grid (off the terrain) nothing casts: the shadow volume's top falls by
         // tan(elevation) per meter from the grid's first sample on the receiver's line, and the
         // occluder recedes by the same meters.
-        vec2 edge = GE_TerrainShadowTop(g, vec2(0.0f, c.y));
+        vec2 edge = GE_TerrainShadowTop(vec2(0.0f, c.y));
         float top = edge.x + c.x * g.Texel * g.TanElevation;
         return vec2(top - y, edge.y - c.x * g.Texel);
     }
@@ -228,10 +210,10 @@ vec2 GE_TerrainShadowMargin(GE_TerrainShadowGrid g, float x, float y, float z, f
         return GE_TerrainShadowReadClearance(c);
     if (GE_TerrainShadowOnTerrain(g, x, z) < 0.5f)
     {
-        vec2 top = GE_TerrainShadowTop(g, c);
+        vec2 top = GE_TerrainShadowTop(c);
         return vec2(top.x - y, top.y);
     }
-    float above = max(y - GE_TerrainShadowReadGround(x, z), 0.0f);
+    float above = max(y - GE_TerrainShadowReadMapGround(c), 0.0f);
     vec2 read = GE_TerrainShadowReadClearance(c);
     return vec2(read.x - above, read.y);
 }

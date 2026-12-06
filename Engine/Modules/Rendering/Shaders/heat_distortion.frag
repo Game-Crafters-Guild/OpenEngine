@@ -12,7 +12,7 @@ layout(set = 0, binding = 1) uniform sampler2D uDepth;
 
 layout(set = 0, binding = 2, std140) uniform ViewParamsBlock
 {
-    // 256 B prefix of the shared ViewParams list (through viewProj, no proj).
+    // 192 B prefix of the shared ViewParams list (through screenSize, no proj).
 #define GE_VP_MAT4(name) mat4 name;
 #define GE_VP_VEC4(name) vec4 name;
 #define GE_VIEWPARAMS_OMIT_PROJ 1
@@ -138,7 +138,7 @@ void main()
                                  depth01);
 
     vec3 viewDirVS = ViewRay(vUV, rawDepth);
-    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_view)) * viewDirVS);
+    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_viewRel)) * viewDirVS);
     float y = pc.heatDistortionUseAbsoluteY != 0 ? abs(viewDirWS.y) : max(viewDirWS.y, 0.0);
     float viewMask = pow(Saturate(1.0 - y), max(pc.heatDistortionDirectionalFalloff, 0.0));
     float edgeMask = smoothstep(0.0, 0.03, vUV.x) * smoothstep(0.0, 0.03, vUV.y) *

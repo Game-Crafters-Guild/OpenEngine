@@ -21,6 +21,7 @@
 #include "SplineECS/SplineNetwork.h"
 #include "SplineECS/SplineService.h"
 #include "SplineRecipes/Paving/PavingStatus.h"
+#include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/FloatField.h"
@@ -33,12 +34,12 @@
 #include "UI/InspectorSection.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -63,18 +64,7 @@ void CollectTexts(UIElement& element, std::vector<std::string>& texts)
         CollectTexts(*child, texts);
 }
 
-// The first number box under `element`, or null.
-FloatField* FirstNumberBox(UIElement& element)
-{
-    if (auto* field = dynamic_cast<FloatField*>(&element))
-        return field;
-    for (const auto& child : element.GetChildren())
-    {
-        if (FloatField* field = FirstNumberBox(*child))
-            return field;
-    }
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 // The text the first number box under `element` shows.
 std::string NumberBoxText(UIElement& element)
@@ -297,9 +287,7 @@ class SplinePavingInspectorTest : public ::testing::Test
         spline.SplineDataGeneration = handle.Generation();
         World.AddComponentImmediate(entity, spline);
         World.AddComponentImmediate(entity, Components::WorldTransform{});
-        Components::Name label{};
-        std::strncpy(label.value, name, sizeof(label.value) - 1);
-        World.AddComponentImmediate(entity, label);
+        World.AddComponentImmediate(entity, Components::MakeName(name));
         if (kind)
             World.AddComponentImmediate(entity, Components::SplineNetworkMember{*kind});
         return entity;
@@ -378,7 +366,7 @@ TEST_F(SplinePavingInspectorTest, TheBedAndTheRoadReadPavedAndLeavingTheRoadOutI
     ASSERT_EQ(recipe->MemberCount, 1u);
     EXPECT_EQ(recipe->Members[0].Entity, road);
     EXPECT_EQ(recipe->Members[0].Mode, Components::SplinePavingMemberMode::Ignore);
-    EXPECT_STREQ(Undo.PeekUndoName(), "Leave Out of Paving");
+    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Leave Out of Paving");
 }
 
 TEST_F(SplinePavingInspectorTest, ARowKeepsItsPlaceWhenItIsSwitchedOff)
@@ -550,7 +538,7 @@ TEST_F(SplinePavingInspectorTest, ARoadAboveTheSquareShowsTheBadgeItsHeightAndJo
     EXPECT_EQ(join->GetText(), "Join at Grade");
     join->TriggerClick();
 
-    EXPECT_STREQ(Undo.PeekUndoName(), "Join Mill Lane at Grade");
+    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Join Mill Lane at Grade");
 }
 
 TEST_F(SplinePavingInspectorTest, GroundAuthorityReadsAutoOwnsWithItsNoteAndTheMemberFieldsHaveNoRows)
@@ -721,6 +709,45 @@ TEST_F(SplinePavingInspectorTest, TheCurbWidthAndHeightAreSlidersOverTheirRanges
     }
 }
 
+TEST_F(SplinePavingInspectorTest, EscapeInTheWidthBoxOverTwoPavingsKeepsEachWidthAndAddsNoStep)
+{
+    const ECS::EntityHandle first = CreateSquare();
+    const ECS::EntityHandle second = CreateSquare();
+    World.GetComponentForWrite<Components::SplinePaving>(first)->BorderWidth = 0.2f;
+    World.GetComponentForWrite<Components::SplinePaving>(second)->BorderWidth = 0.6f;
+    PavingStatus status;
+    status.Entity = first;
+    auto section = std::make_unique<InspectorSection>("Spline Paving");
+    InspectorContext context;
+    context.Parent = section.get();
+    context.Section = section.get();
+    context.World = &World;
+    context.Entity = first;
+    context.Entities = {first, second};
+    context.Undo = &Undo;
+    context.ChangeNotifications = &Notifications;
+    AddSplinePavingRows(context, &status);
+
+    UIElement* row = RowLabeled(*section, "Width (m)");
+    ASSERT_NE(row, nullptr);
+    FloatField* box = FindFirst<FloatField>(*row);
+    ASSERT_NE(box, nullptr);
+    TextInput* text = nullptr;
+    for (const auto& child : box->GetChildren())
+        if (auto* input = dynamic_cast<TextInput*>(child.get()))
+            text = input;
+    ASSERT_NE(text, nullptr);
+    text->OnFocusChanged(true);
+    text->OnKey(Input::kKeyCode_A, Input::kModControl, nullptr);
+    for (const char letter : std::string("0.5"))
+        text->OnChar(static_cast<unsigned int>(letter));
+    text->OnKey(Input::kKeyCode_Escape, 0, nullptr);
+
+    EXPECT_FLOAT_EQ(World.GetComponent<Components::SplinePaving>(first)->BorderWidth, 0.2f);
+    EXPECT_FLOAT_EQ(World.GetComponent<Components::SplinePaving>(second)->BorderWidth, 0.6f);
+    EXPECT_EQ(Undo.GetUndoCount(), 0u);
+}
+
 TEST_F(SplinePavingInspectorTest, TheCornerMouthAndGroundArePictureTilesAndAPickIsOneNamedStep)
 {
     const ECS::EntityHandle square = CreateSquare();
@@ -741,7 +768,7 @@ TEST_F(SplinePavingInspectorTest, TheCornerMouthAndGroundArePictureTilesAndAPick
 
     PickTile(*section, "Corner", 1);
     EXPECT_EQ(World.GetComponent<Components::SplinePaving>(square)->BorderCorner, Components::SplineWallCorner::Round);
-    EXPECT_STREQ(Undo.PeekUndoName(), "Change Spline Paving Corner");
+    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Change Spline Paving Corner");
     PickTile(*section, "Conform Target", 1);
     EXPECT_EQ(World.GetComponent<Components::SplinePaving>(square)->ConformTarget, Components::SplineConformTarget::Scene);
 
@@ -818,8 +845,8 @@ TEST_F(SplinePavingInspectorTest, TheSeamRowsFollowTheRadiusAndARowTheSeamDoesNo
     EXPECT_TRUE(rows[2]->IsEnabled());
     // The texts fit the 60 px number box and the asset field; the whole statement is the tooltip.
     EXPECT_EQ(NumberBoxText(*rows[2]), "Auto") << "a width of 0 says it is automatic";
-    ASSERT_NE(FirstNumberBox(*rows[2]), nullptr);
-    EXPECT_EQ(FirstNumberBox(*rows[2])->GetTooltip(),
+    ASSERT_NE(FindFirst<FloatField>(*rows[2]), nullptr);
+    EXPECT_EQ(FindFirst<FloatField>(*rows[2])->GetTooltip(),
               "Auto: a row of stones half a tile of the other pattern wide. Type a width in meters to set it.");
     EXPECT_TRUE(rows[3]->IsEnabled());
     EXPECT_TRUE(Shows(*rows[3], "Paving, as stones"));
@@ -833,8 +860,8 @@ TEST_F(SplinePavingInspectorTest, TheSeamRowsFollowTheRadiusAndARowTheSeamDoesNo
     rows = RowsFrom(*seam);
     ASSERT_EQ(rows.size(), 4u);
     EXPECT_EQ(NumberBoxText(*rows[2]), "Auto");
-    ASSERT_NE(FirstNumberBox(*rows[2]), nullptr);
-    EXPECT_EQ(FirstNumberBox(*rows[2])->GetTooltip(), "Auto: a 3 cm joint. Type a width in meters to set it.");
+    ASSERT_NE(FindFirst<FloatField>(*rows[2]), nullptr);
+    EXPECT_EQ(FindFirst<FloatField>(*rows[2])->GetTooltip(), "Auto: a 3 cm joint. Type a width in meters to set it.");
     EXPECT_TRUE(Shows(*rows[3], "Paving, darker"));
     EXPECT_EQ(rows[3]->GetTooltip(), "Empty: the paving's material draws the joint, darker.");
 }
@@ -910,7 +937,7 @@ TEST_F(SplinePavingInspectorTest, TheSeamIsPictureTilesAndABlendNoticeSaysWhichF
 
     PickTile(*crossfade, "Seam", 3);
     EXPECT_EQ(World.GetComponent<Components::SplinePaving>(square)->Seam, Components::SplinePavingSeam::StoneCourse);
-    EXPECT_STREQ(Undo.PeekUndoName(), "Change Spline Paving Seam");
+    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Change Spline Paving Seam");
     std::unique_ptr<InspectorSection> stones = Build(square, status);
     EXPECT_FALSE(ShowsNotice(*stones, crossfadeText)) << "only Blend shows the notice";
 }

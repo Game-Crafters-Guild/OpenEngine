@@ -3,6 +3,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/MaterialAsset.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/ModelMaterialSlotTable.h"
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MorphTargetWeights.h"
 #include "Components/Name.h"
@@ -19,19 +20,23 @@
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MeshNameRegistry.h"
+#include "Engine/Rendering/ModelMaterialState/ModelMaterialStateSetup.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/RenderWorldHooks.h"
 #include "Engine/Rendering/SceneResolveService.h"
 #include "Engine/Rendering/SkeletonResolveState.h"
 #include "JobSystem/TaskHandle.h"
 #include "Logger/Logger.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/Fnv1a.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <optional>
 #include <span>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,8 +49,8 @@ namespace
 {
 
 // Sanity-checks a loaded model and fills `out` with modelGuid, modelAsset,
-// meshHandles and the converted-material list (no GPU registration of
-// materials yet). Returns the ModelAsset* (or nullptr after a warning).
+// meshHandles and the material state (no GPU registration of materials yet).
+// Returns the ModelAsset* (or nullptr after a warning).
 ModelAsset* ConvertLoadedModel(RenderServices& rs, const GUID& modelGuid, Asset* asset,
                                ModelRenderResources& out)
 {
@@ -70,8 +75,10 @@ ModelAsset* ConvertLoadedModel(RenderServices& rs, const GUID& modelGuid, Asset*
     out.modelGuid = modelGuid;
     out.modelAsset = modelAsset;
     out.meshHandles = rs.GetMeshGPURegistry().RegisterModelMeshes(modelGuid, *modelAsset);
-    out.materials = std::make_shared<const std::vector<ConvertedModelMaterial>>(
-        ModelMaterialBridge::ConvertAll(modelGuid, modelAsset->GetMaterials()));
+    // Built once per load: a reload of the model drops the kept state, and the next registration builds it again.
+    out.materialState = rs.GetMeshGPURegistry().FindModelMaterials(modelGuid);
+    if (!out.materialState)
+        out.materialState = KeepModelMaterialState(rs, modelGuid, *modelAsset);
     return modelAsset;
 }
 
@@ -90,14 +97,16 @@ ModelAsset* LoadAndConvertResources(RenderServices& rs, const GUID& modelGuid,
     return ConvertLoadedModel(rs, modelGuid, asset.get(), out);
 }
 
+// Registers every material made from the file, and the assigned slot materials that are resident.
 void RegisterModelMaterials(RenderServices& rs, const ModelAsset& modelAsset, const ModelRenderResources& resources)
 {
     const auto& embeddedImages = modelAsset.GetEmbeddedImages();
-    for (const auto& cm : *resources.materials)
+    for (const auto& cm : *resources.materialState->Converted)
     {
         Material* mat = rs.RegisterAndPrewarmMaterial(cm.derivedGuid, cm.document);
         rs.Textures().ResolveEmbeddedTextures(mat, cm.document, resources.modelGuid, embeddedImages);
     }
+    RegisterResidentSlotMaterials(rs, *resources.materialState);
 }
 
 // The skeleton binder's model lookup never waits. A model that is not resident
@@ -109,12 +118,9 @@ ModelAsset* ResidentModelAsset(AssetManager& assetManager, const GUID& modelGuid
     if (modelGuid.IsNull())
         return nullptr;
 
-    SharedPtr<Asset> asset = assetManager.GetAsset(modelGuid);
+    SharedPtr<Asset> asset = assetManager.GetAssetOrRequestLoad(modelGuid).Instance;
     if (!asset)
-    {
-        (void)assetManager.LoadAssetAsync(modelGuid);
         return nullptr;
-    }
     auto* modelAsset = dynamic_cast<ModelAsset*>(asset.get());
     if (!modelAsset || !modelAsset->IsLoaded())
         return nullptr;
@@ -122,12 +128,12 @@ ModelAsset* ResidentModelAsset(AssetManager& assetManager, const GUID& modelGuid
 }
 
 // A MeshRenderer the resolve service has work for: a model with no GPU mesh
-// yet, or a standalone material not registered yet.
+// yet, or a drawn material (its own, else its model's slot) not registered yet.
 bool NeedsResolve(RenderServices& rs, const Components::MeshRenderer& mr)
 {
     if (mr.meshGpuHandleId == 0 && !mr.modelAssetGuid.IsNull())
         return true;
-    const GUID materialGuid = mr.materialAssetGuid.ToGuid();
+    const GUID materialGuid = DrawnMaterialGuid(rs.GetMeshGPURegistry(), mr);
     return !materialGuid.IsNull() && !rs.Materials().Registry().Find(materialGuid);
 }
 
@@ -193,10 +199,10 @@ uint32 ResolveSubmeshIndex(const GUID& modelGuid, const ModelAsset& model,
         }
     }
 
-    static std::unordered_set<uint64_t> warned;
+    static FlatSet<uint64_t> warned;
     constexpr uint64_t kMixPrime = 1099511628211ull;
     const uint64_t key = std::hash<GUID>{}(modelGuid) ^ (mr.MeshNameId * kMixPrime);
-    if (warned.insert(key).second)
+    if (warned.Insert(key))
     {
         std::string names;
         for (uint32 i = 0; i < meshCount; ++i)
@@ -223,6 +229,34 @@ const Rendering::MeshGPUEntry* FindRendererMeshEntry(const Rendering::MeshGPUReg
     if (!entry && !mr.modelAssetGuid.IsNull())
         entry = registry.FindByKey(Rendering::MeshGPUKey{mr.modelAssetGuid.ToGuid(), mr.meshId});
     return entry;
+}
+
+GUID DrawnMaterialGuid(const Rendering::MeshGPURegistry& registry, const Components::MeshRenderer& mr)
+{
+    const Rendering::MeshGPUEntry* entry =
+        mr.materialAssetGuid.IsNull() ? FindRendererMeshEntry(registry, mr) : nullptr;
+    return DrawnMaterialGuid(mr, entry);
+}
+
+std::vector<GUID> ResolveModelSlotMaterials(const GUID& modelGuid, const ModelAsset& model)
+{
+    const auto& fileMaterials = model.GetMaterials();
+    std::vector<std::string> slotNames;
+    slotNames.reserve(fileMaterials.size());
+    for (uint32 index = 0; index < fileMaterials.size(); ++index)
+        slotNames.push_back(ModelMaterialBridge::SlotName(fileMaterials[index], index));
+
+    std::vector<ModelMaterialSlotAssignment> assignments;
+    if (const AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager())
+        assignments = LoadModelMaterialSlots(assetManager->GetRegistry(), model.GetPath());
+    std::vector<GUID> slotMaterials =
+        ResolveModelMaterialSlots(model.GetPath().filename().string(), slotNames, assignments);
+    for (uint32 index = 0; index < slotMaterials.size(); ++index)
+    {
+        if (slotMaterials[index].IsNull())
+            slotMaterials[index] = ModelMaterialBridge::DeriveMaterialGuid(modelGuid, index);
+    }
+    return slotMaterials;
 }
 
 std::optional<ModelRenderResources> RegisterModelRenderResources(
@@ -284,11 +318,19 @@ std::optional<ModelRenderResources> RegisterModelRenderResourcesForSubmesh(
     if (submeshIndex >= modelAsset->GetMeshCount())
         return result;
 
+    const Rendering::ModelMaterialState& state = *result.materialState;
     const uint32 matIdx = modelAsset->GetMesh(submeshIndex).MaterialIndex;
-    if (matIdx >= result.materials->size())
+    if (matIdx >= state.Converted->size())
         return result;
 
-    const auto& cm = (*result.materials)[matIdx];
+    const auto& cm = (*state.Converted)[matIdx];
+    const GUID& slotMaterial = state.SlotMaterials[matIdx];
+    if (slotMaterial != cm.derivedGuid)
+    {
+        if (!rs.Materials().Registry().Find(slotMaterial))
+            RegisterOneStandaloneMaterial(rs, slotMaterial);
+        return result;
+    }
     const auto& embeddedImages = modelAsset->GetEmbeddedImages();
     Material* mat = rs.RegisterAndPrewarmMaterial(cm.derivedGuid, cm.document);
     rs.Textures().ResolveEmbeddedTextures(mat, cm.document, modelGuid, embeddedImages);
@@ -298,8 +340,7 @@ std::optional<ModelRenderResources> RegisterModelRenderResourcesForSubmesh(
 
 void PopulateMeshRenderer(Components::MeshRenderer& mr,
                           const ModelRenderResources& resources,
-                          uint32 submeshIndex,
-                          MeshMaterialFill materialFill)
+                          uint32 submeshIndex)
 {
     // Model asset reference (authoring-only).
     mr.modelAssetGuid.Set(resources.modelGuid);
@@ -309,30 +350,6 @@ void PopulateMeshRenderer(Components::MeshRenderer& mr,
         mr.meshGpuHandleId = static_cast<uint64>(resources.meshHandles[submeshIndex]);
     else
         mr.meshGpuHandleId = 0;
-
-    // A scene-authored MeshRenderer.material must survive resolution: scene load
-    // deserializes the explicit override before this pass, so overwriting it with
-    // the model's embedded per-submesh material silently drops per-part recolors
-    // (the [mat k] siblings a multi-material FBX splits into). Keep it as-is.
-    if (materialFill == MeshMaterialFill::PreserveExplicit && !mr.materialAssetGuid.IsNull())
-        return;
-
-    // Clear material GUID first to avoid stale data from a prior assignment.
-    mr.materialAssetGuid.Clear();
-
-    // Material GUID (resolved from the submesh's material index in the model).
-    if (resources.modelAsset)
-    {
-        uint32 materialIndex = 0;
-        if (submeshIndex < resources.modelAsset->GetMeshCount())
-            materialIndex = resources.modelAsset->GetMesh(submeshIndex).MaterialIndex;
-
-        if (resources.materials && materialIndex < resources.materials->size())
-        {
-            const GUID& matGuid = (*resources.materials)[materialIndex].derivedGuid;
-            mr.materialAssetGuid.Set(matGuid);
-        }
-    }
 }
 
 Components::LocalBounds ComputeModelBounds(const ModelAsset& modelAsset)
@@ -357,7 +374,7 @@ std::vector<GUID> CollectStandaloneMaterialGuids(ECS::World& world, RenderServic
     auto& matReg = rs.Materials().Registry();
 
     // Dedupe: many entities can share the same material; only register each once.
-    std::unordered_set<GUID> seen;
+    FlatSet<GUID> seen;
     std::vector<GUID> needed;
     // Asset resolution binds handles for the scene as authored: an entity that
     // is switched off still needs its material and mesh when it comes back.
@@ -365,14 +382,14 @@ std::vector<GUID> CollectStandaloneMaterialGuids(ECS::World& world, RenderServic
         .IncludeDisabled()
         .Each([&](const Components::MeshRenderer& mr)
         {
-            const GUID matGuid = mr.materialAssetGuid.ToGuid();
+            const GUID matGuid = DrawnMaterialGuid(rs.GetMeshGPURegistry(), mr);
             if (matGuid.IsNull())
                 return;
             // Already in the runtime registry — model resolution or a prior
             // editor interaction handled it. Skip.
             if (matReg.Find(matGuid))
                 return;
-            if (seen.insert(matGuid).second)
+            if (seen.Insert(matGuid))
                 needed.push_back(matGuid);
         });
 
@@ -489,7 +506,7 @@ void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::Entit
 
     Components::MeshRenderer updated = *mr;
     uint32 submeshIndex = ResolveSubmeshIndex(modelGuid, *resources.modelAsset, updated);
-    PopulateMeshRenderer(updated, resources, submeshIndex, MeshMaterialFill::PreserveExplicit);
+    PopulateMeshRenderer(updated, resources, submeshIndex);
     world.AddComponentImmediate(entity, updated);
 
     // A scene-authored SKINNED model must also gain its SkinnedMeshRenderer
@@ -627,7 +644,8 @@ struct ModelInstanceHash
 {
     size_t operator()(const ModelInstanceKey& key) const
     {
-        return std::hash<GUID>{}(key.Model) ^ (std::hash<uint32>{}(key.Owner.id) << 1);
+        return static_cast<size_t>(
+            Hashing::HashCombine(std::hash<GUID>{}(key.Model), ECS::EntityHandleHash{}(key.Owner)));
     }
 };
 
@@ -647,7 +665,7 @@ void ReportSourcelessSkeletonRef(ECS::World& world, ECS::EntityHandle entity)
         "SkeletonRef on '{}' (entity {}) names no model source and no skeleton, so no rig can be "
         "rebuilt for it: re-spawn the model from its asset, or set SkeletonRef.sourceModelGuid and "
         "instanceOwner on the node (procedural rigs assign skeletonId in memory).",
-        name ? name->View() : std::string_view(), entity.id);
+        name ? name->View() : std::string_view(), entity.ToString());
 }
 
 // Whether `resolves` still holds `entity`, or the instance owner `ref` names
@@ -705,8 +723,8 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
 
     std::vector<Pending> pending;
     pending.reserve(entities.size());
-    std::unordered_map<GUID, uint32> models;
-    std::unordered_map<ModelInstanceKey, RuntimeReference, ModelInstanceHash> instances;
+    FlatMap<GUID, uint32> models;
+    FastHashMap<ModelInstanceKey, RuntimeReference, ModelInstanceHash> instances;
 
     for (auto entity : entities)
     {
@@ -731,10 +749,14 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
             if ((ref.ownerMode == SkeletonInstanceOwner::Self || ref.ownerMode == SkeletonInstanceOwner::Entity)
                 && world.IsValid(owner))
             {
-                auto [model, inserted] = models.try_emplace(item.Source.ModelGuid, 0);
-                if (inserted && assetManager)
-                    model->second = LoadedSkeletonId(ResidentModelAsset(*assetManager, item.Source.ModelGuid));
-                item.SkeletonId = model->second;
+                uint32* skeleton = models.Find(item.Source.ModelGuid);
+                if (!skeleton)
+                {
+                    const uint32 loaded = assetManager
+                        ? LoadedSkeletonId(ResidentModelAsset(*assetManager, item.Source.ModelGuid)) : 0u;
+                    skeleton = &models.InsertOrAssign(item.Source.ModelGuid, loaded);
+                }
+                item.SkeletonId = *skeleton;
             }
             // Prefer an already owned runtime in the same exact instance. A
             // stale cache cannot join another world's or reset's allocation.
@@ -767,7 +789,7 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
     std::vector<SkeletonResolveState::ModelState> observedModels;
     if (observations)
     {
-        observedModels.reserve(models.size());
+        observedModels.reserve(models.Size());
         for (const auto& [guid, skeleton] : models) observedModels.push_back({guid, skeleton});
     }
 
@@ -915,12 +937,10 @@ void BindChangedSkeletons(ECS::World& world, SkeletonResolveState& state, const 
     }
     auto skeletons = world.Query<ECS::Read<Components::SkeletonRef>>();
     skeletons.IncludeDisabled();
-    skeletons.Changed<Components::SkeletonRef>(state.Skeletons);
-    skeletons.Each([&](ECS::EntityHandle, const Components::SkeletonRef&) { changed = true; });
+    if (skeletons.ColumnChangedSince<Components::SkeletonRef>(state.Skeletons)) changed = true;
     auto skinned = world.Query<ECS::Read<Components::SkinnedMeshRenderer>>();
     skinned.IncludeDisabled();
-    skinned.Changed<Components::SkinnedMeshRenderer>(state.SkinnedMeshes);
-    skinned.Each([&](ECS::EntityHandle, const Components::SkinnedMeshRenderer&) { changed = true; });
+    if (skinned.ColumnChangedSince<Components::SkinnedMeshRenderer>(state.SkinnedMeshes)) changed = true;
     auto meshes = world.Query<ECS::Read<Components::MeshRenderer>>();
     meshes.IncludeDisabled();
     meshes.Changed<Components::MeshRenderer>(state.ModelMeshes);

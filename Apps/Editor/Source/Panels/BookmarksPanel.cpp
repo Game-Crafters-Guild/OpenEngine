@@ -2,6 +2,7 @@
 #include "EditorContext.h"
 #include "Input/KeyCodes.h"
 #include "Editor/DragDropPayloads.h"
+#include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
 #include "UndoRedo/BookmarkCommands.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "Editor/Settings/SettingsStore.h"
@@ -39,13 +40,17 @@
 #include "Panels/ConfirmActionModal.h"
 #include "ECS/ECS.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityIcon.h"
+#include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <cmath>
+#include <cstdint>
+#include <optional>
 #include <sstream>
+#include <string_view>
 
 namespace GameEngine {
 
@@ -61,6 +66,28 @@ struct DragState {
     std::string entityId;
 };
 DragState g_DragState;
+
+namespace
+{
+constexpr std::string_view kBookmarkRowIdPrefix = "bookmark-row-";
+
+// The element id "bookmark-row-<index>" of the list row that shows bookmark `index`.
+std::string BookmarkRowId(std::size_t index)
+{
+    return std::string(kBookmarkRowIdPrefix) + std::to_string(index);
+}
+
+// The bookmark index of a list row from its element id "bookmark-row-<index>"; nothing for another id.
+std::optional<std::size_t> BookmarkRowIndex(std::string_view rowId)
+{
+    if (!rowId.starts_with(kBookmarkRowIdPrefix))
+        return std::nullopt;
+    const std::optional<std::uint64_t> index = ParseUnsigned(rowId.substr(kBookmarkRowIdPrefix.size()));
+    if (!index)
+        return std::nullopt;
+    return static_cast<std::size_t>(*index);
+}
+} // namespace
 
 void BookmarksPanel::SetOnAddBookmark(std::function<void(const Bookmark&)> cb)
 {
@@ -560,7 +587,7 @@ void BookmarksPanel::CreateBookmarkRow(size_t index, UIElement* container)
     
     // Row container - use list-item class for consistent styling
     auto row = std::make_unique<UIElement>();
-    row->SetId("bookmark-row-" + std::to_string(index));
+    row->SetId(BookmarkRowId(index));
     row->AddClass("bookmark-row");
     row->AddClass("list-item");
     row->AddClass("assets-list-row");
@@ -711,24 +738,14 @@ void BookmarksPanel::ApplySelectionVisuals()
 {
     if (!m_ListContainer)
         return;
-    const std::string prefix("bookmark-row-");
     for (const auto& child : m_ListContainer->GetChildren())
     {
         if (!child->HasClass("bookmark-row"))
             continue;
-        const std::string& id = child->GetId();
-        if (id.size() <= prefix.size() || id.compare(0, prefix.size(), prefix) != 0)
+        const std::optional<std::size_t> rowIndex = BookmarkRowIndex(child->GetId());
+        if (!rowIndex)
             continue;
-        size_t idx = 0;
-        try
-        {
-            idx = static_cast<size_t>(std::stoull(id.substr(prefix.size())));
-        }
-        catch (...)
-        {
-            continue;
-        }
-        if (m_SelectedIndices.count(idx))
+        if (m_SelectedIndices.count(*rowIndex))
             child->AddClass("selected");
         else
             child->RemoveClass("selected");
@@ -851,18 +868,8 @@ bool BookmarksPanel::HitTestDropTarget(float x, float y, UI::Interaction::DropHi
     {
         if (!child->HasClass("bookmark-row"))
             continue;
-        std::string id = child->GetId();
-        size_t dash = id.rfind('-');
-        if (dash == std::string::npos || dash + 1 >= id.size())
-            continue;
-        try
-        {
-            size_t idx = static_cast<size_t>(std::stoull(id.substr(dash + 1)));
-            rows.push_back({child.get(), idx});
-        }
-        catch (...)
-        {
-        }
+        if (const std::optional<std::size_t> rowIndex = BookmarkRowIndex(child->GetId()))
+            rows.push_back({child.get(), *rowIndex});
     }
     std::sort(rows.begin(), rows.end(),
               [](const auto& a, const auto& b) { return a.first->GetLayoutY() < b.first->GetLayoutY(); });
@@ -1130,7 +1137,7 @@ void BookmarksPanel::SetDropPreview(const UI::Interaction::DropPreviewState& sta
                                       : (m_Bookmarks.empty() ? 0 : m_Bookmarks.size() - 1);
     const bool lineBelowRow = (insertIndex >= static_cast<int>(m_Bookmarks.size()) && !m_Bookmarks.empty());
 
-    UIElement* row = m_ListContainer->FindById(HashStringId("bookmark-row-" + std::to_string(rowToHighlight)));
+    UIElement* row = m_ListContainer->FindById(HashStringId(BookmarkRowId(rowToHighlight)));
     if (!row)
     {
         if (m_InsertionIndicator)
@@ -1527,25 +1534,11 @@ void BookmarksPanel::SelectEntityById(const std::string& entityId)
     if (!world)
         return;
 
-    size_t colonPos = entityId.find(':');
-    ECS::EntityIndex index = 0;
-    ECS::EntityVersion version = 0;
-
-    if (colonPos != std::string::npos)
-    {
-        index = static_cast<ECS::EntityIndex>(std::stoul(entityId.substr(0, colonPos)));
-        version = static_cast<ECS::EntityVersion>(std::stoul(entityId.substr(colonPos + 1)));
-    }
-    else
-    {
-        index = static_cast<ECS::EntityIndex>(std::stoul(entityId));
-    }
-
-    ECS::EntityHandle entity(index, version);
-    if (!world->IsValid(entity))
+    const std::optional<ECS::EntityHandle> entity = ECS::EntityHandle::Parse(entityId);
+    if (!entity || !world->IsValid(*entity))
         return;
 
-    m_HierarchyPanel->SelectEntity(entity);
+    m_HierarchyPanel->SelectEntity(*entity);
 }
 
 void BookmarksPanel::UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookmark)
@@ -1730,23 +1723,14 @@ void BookmarksPanel::UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookm
         size_t sep = bookmark.Reference.find('|');
         if (sep != std::string::npos)
         {
-            const std::string entityId = bookmark.Reference.substr(sep + 1);
-            size_t colon = entityId.find(':');
-            try
+            const std::optional<ECS::EntityHandle> handle =
+                ECS::EntityHandle::Parse(std::string_view(bookmark.Reference).substr(sep + 1));
+            ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
+            if (handle && world && world->IsValid(*handle))
             {
-                ECS::EntityIndex idx = static_cast<ECS::EntityIndex>(std::stoul(entityId.substr(0, colon)));
-                ECS::EntityVersion ver = (colon != std::string::npos)
-                    ? static_cast<ECS::EntityVersion>(std::stoul(entityId.substr(colon + 1)))
-                    : 0;
-                ECS::EntityHandle handle(idx, ver);
-                ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-                if (world && world->IsValid(handle))
-                {
-                    Editor::ApplyHierarchyEntityIconClassesToIcon(world, iconEl, handle);
-                    return;
-                }
+                Editor::ApplyHierarchyEntityIconClassesToIcon(world, iconEl, *handle);
+                return;
             }
-            catch (...) {}
         }
         // Entity not in current scene — show generic entity icon
         iconEl->AddClass("bookmark-icon-entity");
@@ -2099,7 +2083,7 @@ void BookmarksPanel::SetupDropHandlers(UIElement* container)
                                           : (m_Bookmarks.empty() ? 0 : m_Bookmarks.size() - 1);
                 const bool lineBelowRow = (insertIndex >= static_cast<int>(m_Bookmarks.size()) && !m_Bookmarks.empty());
 
-                UIElement* row = m_ListContainer->FindById(HashStringId("bookmark-row-" + std::to_string(rowIdx)));
+                UIElement* row = m_ListContainer->FindById(HashStringId(BookmarkRowId(rowIdx)));
                 if (row)
                 {
                     UI::Interaction::DropRequest req{};
@@ -2136,37 +2120,19 @@ void BookmarksPanel::SetupDropHandlers(UIElement* container)
         }
 
         float mouseY = e.Y;
-        std::vector<std::pair<UIElement*, int>> bookmarkRows;
-        const auto& children = listContainer->GetChildren();
-        for (const auto& child : children)
-        {
-            if (!child->HasClass("bookmark-row"))
-                continue;
-            std::string rowId = child->GetId();
-            size_t dashPos = rowId.find_last_of('-');
-            if (dashPos == std::string::npos || dashPos + 1 >= rowId.size())
-                continue;
-            std::string suffix = rowId.substr(dashPos + 1);
-            int bookmarkIdx = -1;
-            try
-            {
-                bookmarkIdx = std::stoi(suffix);
-            }
-            catch (...)
-            {
-                continue;
-            }
-            bookmarkRows.push_back({child.get(), bookmarkIdx});
-        }
+        std::vector<UIElement*> bookmarkRows;
+        for (const auto& child : listContainer->GetChildren())
+            if (child->HasClass("bookmark-row"))
+                bookmarkRows.push_back(child.get());
         std::sort(bookmarkRows.begin(), bookmarkRows.end(),
-            [](const auto& a, const auto& b) {
-                return a.first->GetLayoutY() < b.first->GetLayoutY();
+            [](const UIElement* a, const UIElement* b) {
+                return a->GetLayoutY() < b->GetLayoutY();
             });
         
         int visualTargetIndex = static_cast<int>(bookmarkRows.size());
         for (size_t i = 0; i < bookmarkRows.size(); ++i)
         {
-            UIElement* rowEl = bookmarkRows[i].first;
+            UIElement* rowEl = bookmarkRows[i];
             float rowY = rowEl->GetLayoutY();
             float rowH = rowEl->GetLayoutHeight();
             float rowMidY = rowY + rowH * 0.5f;
@@ -2183,10 +2149,10 @@ void BookmarksPanel::SetupDropHandlers(UIElement* container)
         float indicatorAbsY = containerY;
         const int rowCount = static_cast<int>(bookmarkRows.size());
         if (visualTargetIndex >= 0 && visualTargetIndex < rowCount)
-            indicatorAbsY = bookmarkRows[visualTargetIndex].first->GetLayoutY();
+            indicatorAbsY = bookmarkRows[visualTargetIndex]->GetLayoutY();
         else if (!bookmarkRows.empty())
         {
-            UIElement* lastRow = bookmarkRows.back().first;
+            UIElement* lastRow = bookmarkRows.back();
             indicatorAbsY = lastRow->GetLayoutY() + lastRow->GetLayoutHeight();
         }
         float indicatorY = indicatorAbsY - containerY;
@@ -2375,20 +2341,12 @@ void BookmarksPanel::HandleEntityDrop(const std::string& scenePath, const std::s
 
     std::string entityName = entityId;
     ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-    if (world)
+    const std::optional<ECS::EntityHandle> handle = ECS::EntityHandle::Parse(entityId);
+    if (world && handle && world->IsValid(*handle))
     {
-        size_t colon = entityId.find(':');
-        ECS::EntityIndex idx = static_cast<ECS::EntityIndex>(std::stoul(entityId.substr(0, colon)));
-        ECS::EntityVersion ver = (colon != std::string::npos)
-            ? static_cast<ECS::EntityVersion>(std::stoul(entityId.substr(colon + 1)))
-            : 0;
-        ECS::EntityHandle h(idx, ver);
-        if (world->IsValid(h))
-        {
-            if (auto* n = world->GetComponent<Components::Name>(h))
-                if (!n->View().empty())
-                    entityName = std::string(n->View());
-        }
+        if (const auto* name = world->GetComponent<Components::Name>(*handle))
+            if (!name->View().empty())
+                entityName = std::string(name->View());
     }
 
     Bookmark bookmark;
@@ -2415,11 +2373,7 @@ void BookmarksPanel::HandleEntityPayloadDrop(const std::vector<std::uint64_t>& t
 
     for (size_t i = 0; i < treeIds.size(); ++i)
     {
-        // Decode packed TreeId: same encoding as HierarchyDataProvider::Encode
-        uint32_t raw = static_cast<uint32_t>(treeIds[i]);
-        ECS::EntityIndex idx = static_cast<ECS::EntityIndex>(raw & ECS::kEntityIndexMask);
-        ECS::EntityVersion ver = static_cast<ECS::EntityVersion>((raw >> ECS::kEntityIndexBits) & ECS::kEntityVersionMask);
-        ECS::EntityHandle handle(idx, ver);
+        const ECS::EntityHandle handle = Editor::DecodeHierarchyTreeId(treeIds[i]);
 
         std::string entityName = "Entity";
         if (world && world->IsValid(handle))
@@ -2429,7 +2383,7 @@ void BookmarksPanel::HandleEntityPayloadDrop(const std::vector<std::uint64_t>& t
                     entityName = std::string(n->View());
         }
 
-        std::string entityId = std::to_string(idx) + ":" + std::to_string(ver);
+        const std::string entityId = handle.ToString();
 
         Bookmark bookmark;
         bookmark.Type = BookmarkType::Entity;

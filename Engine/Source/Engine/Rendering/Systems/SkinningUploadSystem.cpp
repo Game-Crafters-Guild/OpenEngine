@@ -74,22 +74,10 @@ void SkinningUploadSystem::Update(ECS::World& world, float32 /*deltaTime*/) {
         }
         else
         {
-            // Retire the offset to the identity block. Leaving the previous
-            // value would point this frame's skinning at a slot the atlas has
-            // already handed to another runtime — a visibly wrong pose, not a
-            // dropped frame. The atlas grows to hold every palette of the frame,
-            // so a refusal means the crowd is past the pool's cap.
+            // Retire the offset to the identity block so overflowed meshes render in bind pose;
+            // keeping the previous offset would read a slot now owned by another runtime (wrong pose).
+            // SkinPaletteAtlas records the drop and logs once per overflow episode.
             runtime->SetAtlasPaletteOffset(SkinPaletteAtlas::kIdentityPaletteOffsetBones);
-
-            // Always warn on upload failure — atlas is likely full.
-            // Delta-only: suppress repeated warnings for the same runtime.
-            static thread_local uint32 s_LastWarnedRtId = 0;
-            if (s_LastWarnedRtId != rtId)
-            {
-                s_LastWarnedRtId = rtId;
-                Logger::Log::Warning("SkinPaletteAtlas: upload failed for rtId={} ({} joints) — atlas may be full",
-                                     rtId, jointCount);
-            }
         }
     }
 }

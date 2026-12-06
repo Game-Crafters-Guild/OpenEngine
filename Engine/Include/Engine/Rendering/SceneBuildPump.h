@@ -8,8 +8,9 @@
 // and entities materialize progressively.
 //
 // While a build runs it is the only setter of IsSceneBuildPumpActive(): the
-// runtime bind (BindChangedMeshRenderers) and the skeleton binder hold their
-// changes until it finishes. The engine's own resolve service never sets it.
+// runtime bind (BindChangedMeshRenderers), the skeleton binder and the far
+// placement results hold their changes until it finishes. The engine's own
+// resolve service never sets it.
 //
 // A model that is not resident yet (a cold import, a first decode) is never
 // waited for by a step. Only DrainNow, which must leave the world resolved,

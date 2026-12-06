@@ -12,9 +12,9 @@ namespace JobSystem
 class WorkStealingThreadPool;
 }
 
-namespace GameEngine
+namespace GameEngine::FileSystem
 {
-class AssetIOService;
+class FileReadQueue;
 }
 
 namespace GameEngine::Mathematics
@@ -52,15 +52,12 @@ struct HeightCookSource
 std::string ResolveHeightCookSource(const std::filesystem::path& file, uint32 samplesX, uint32 samplesZ,
                                     HeightCookSource& out);
 
-/// Reads the whole source once: the FNV-1a 64 of its bytes and, for an .r32 source, each level's
-/// step (the finest power of two at which at most 1 percent of the level's pages, and at least one,
-/// need 32-bit integers). An .r32 sample that is not a finite number is refused (nodata must be filled
-/// before export). The
-/// file is read through `io`'s reader threads a chunk ahead of the hashing, or on the calling
-/// thread when `io` is null. Blocks: call from a thread that is not a job-pool worker. Returns an
-/// empty string and fills `out`, else the reason worded as the fix.
-std::string ScanHeightSource(const HeightCookSource& source, AssetIOService* io, HeightSourceIdentity& out,
-                             const std::atomic<bool>* cancel = nullptr, HeightCookProgress* progress = nullptr);
+/// Reads the whole source for its identity (the FNV-1a 64 of its bytes; for .r32, each level's step)
+/// and refuses an .r32 sample that is not a finite number. Reads on `reads`, else on the calling thread;
+/// blocks: never call it on a compute worker of the pool. Returns an empty string and fills `out`, else the reason.
+std::string ScanHeightSource(const HeightCookSource& source, FileSystem::FileReadQueue* reads,
+                             HeightSourceIdentity& out, const std::atomic<bool>* cancel = nullptr,
+                             HeightCookProgress* progress = nullptr);
 
 /// One cook of a height store.
 struct HeightCookRequest
@@ -75,9 +72,9 @@ struct HeightCookRequest
     std::filesystem::path Previous;
     /// Workers for the per-page and per-row work; null runs it on the calling thread.
     JobSystem::WorkStealingThreadPool* Pool = nullptr;
-    /// Reader threads for the source's bands, read a band ahead of the pyramid; null reads each band
+    /// The read queue for the source's bands, read a band ahead of the pyramid; null reads each band
     /// on the calling thread.
-    AssetIOService* Io = nullptr;
+    FileSystem::FileReadQueue* Reads = nullptr;
     const std::atomic<bool>* Cancel = nullptr;
     HeightCookProgress* Progress = nullptr; ///< RowsDone advanced past the identifying read as rows are built
 };
@@ -98,7 +95,7 @@ struct HeightCookResult
 /// for .r32). Memory is bounded by a few page
 /// rows per level, never by the source. The editor and the build pipeline cook; the Player never
 /// does. Blocks the calling thread until the store is published or the cook fails: call it from a
-/// thread that is not a job-pool worker.
+/// thread that is not a compute worker of the pool.
 HeightCookResult CookHeightPageStore(const HeightCookRequest& request);
 
 /// One cook of a planet's height store: six cube faces on the equal-angle lattice
@@ -122,7 +119,7 @@ struct PlanetCookRequest
 
 /// Cooks a planet's height store: six faces on the equal-angle lattice, each edge page's apron from
 /// the neighbor face. Level 0 is written beside the store (4 bytes a sample) and read back. Blocks
-/// the calling thread: call it from a thread that is not a job-pool worker.
+/// the calling thread: call it from a thread that is not a compute worker of the pool.
 HeightCookResult CookPlanetPageStore(const PlanetCookRequest& request);
 
 } // namespace GameEngine::PageStreaming

@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <iostream>
 
+#include "Logger/Logger.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -78,7 +78,7 @@ TEST(TextureUsageStrict, DeclaredTransferUsageIsSufficientWithoutTheBlanketOr)
     auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
     ASSERT_TRUE(commandList);
     commandList->Begin();
-    const float red[4] = {1.f, 0.f, 0.f, 1.f};
+    const GameEngine::ColorLinear red(1.0f, 0.0f, 0.0f, 1.0f);
     commandList->ClearColorImageSubresource(texture, 0, 0, red);
     commandList->CopyTextureSubresourceToBuffer(texture, 0, 0, readback, kWidth, kHeight, 0, 0, 0, 0);
     commandList->End();
@@ -88,8 +88,8 @@ TEST(TextureUsageStrict, DeclaredTransferUsageIsSufficientWithoutTheBlanketOr)
     device->WaitForIdle();
 
     const TextureUsageSnapshot snapshot = TextureUsagePolicy::Snapshot();
-    std::cout << "[policy] strict observed=" << snapshot.ObservedUses
-              << " violations=" << snapshot.ViolationKeys.size() << "\n";
+    Logger::Log::Info("[policy] strict observed={} violations={}", snapshot.ObservedUses,
+                      snapshot.ViolationKeys.size());
     // The hook ran, so a clean snapshot means clean rather than dead.
     EXPECT_GE(snapshot.ObservedUses, 2u);
     EXPECT_TRUE(snapshot.ViolationKeys.empty()) << "a true declaration must not be reported";
@@ -163,8 +163,7 @@ TEST(TextureUsageStrict, PoolImportRequiredAheadIsSufficientForItsCapture)
                 RenderGraph::RGAttachmentOps ops{};
                 ops.Load = RenderGraph::RGLoadOp::Clear;
                 ops.Store = RenderGraph::RGStoreOp::Store;
-                ops.Clear.Color[0] = 1.0f;
-                ops.Clear.Color[3] = 1.0f;
+                ops.Clear.Color = GameEngine::ColorLinear(1.0f, 0.0f, 0.0f, 1.0f);
                 p.AttachColor(0, output, ops);
             },
             [](RenderGraph::RGContext&) {});
@@ -198,8 +197,8 @@ TEST(TextureUsageStrict, PoolImportRequiredAheadIsSufficientForItsCapture)
         << "the requirement must have rematerialized the import before the capture";
 
     const TextureUsageSnapshot snapshot = TextureUsagePolicy::Snapshot();
-    std::cout << "[policy] strict observed=" << snapshot.ObservedUses
-              << " violations=" << snapshot.ViolationKeys.size() << "\n";
+    Logger::Log::Info("[policy] strict observed={} violations={}", snapshot.ObservedUses,
+                      snapshot.ViolationKeys.size());
     EXPECT_GE(snapshot.ObservedUses, 1u) << "the capture never reached the audit hook";
     EXPECT_FALSE(std::any_of(snapshot.ViolationKeys.begin(), snapshot.ViolationKeys.end(),
                              [&](const std::string& key) { return key.rfind(kPoolName, 0) == 0; }))

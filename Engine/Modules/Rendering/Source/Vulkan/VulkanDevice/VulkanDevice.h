@@ -12,7 +12,6 @@
 #include "Rendering/Core/Pipeline/PipelineManager.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Core/QueryPool.h"
-#include "Rendering/Core/ResourceManager.h"
 #include "Rendering/Core/TextureManager.h"
 #include "../VulkanPipelineCache/VulkanPipelineCache.h"
 #include "VulkanPipelineCompileGate.h"
@@ -27,8 +26,12 @@
 #include "FenceRegistration.h"
 #include "Rendering/Materials/ReflectionCache.h"
 #include "VulkanQueryPool.h"
+#include "../VulkanBufferResidency.h"
 #include "../VulkanQueue/VulkanQueueRetireTracking.h"
 #include "../VulkanQueue/VulkanQueueSubmitContext.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/Types.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -37,9 +40,10 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <string>
+#include <string_view>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -67,6 +71,9 @@ namespace GameEngine
 {
 namespace Rendering
 {
+
+class ValidationStatsStore;
+
 
 // GE_VK_WATCH_IMAGE diagnostic (defined in VulkanDevice.cpp): logs layout transitions
 // recorded on the watched image so barrier placement can be attributed. No-op unless
@@ -243,72 +250,8 @@ class VulkanDevice : public IDevice
     bool RebuildDevice() override;
     void TickDeviceRecovery() override;
     void NotifyReprovisionComplete() override;
-    std::string GetHardwareDescription() const override
-    {
-        const double vramMB = static_cast<double>(m_Capabilities.dedicatedVideoMemory) / (1024.0 * 1024.0);
-        char buf[320];
-        std::snprintf(buf, sizeof(buf),
-                      "%s  Vulkan %u.%u.%u  driver %u.%u.%u  VRAM %.0f MB",
-                      m_DeviceProperties.deviceName,
-                      VK_VERSION_MAJOR(m_DeviceProperties.apiVersion),
-                      VK_VERSION_MINOR(m_DeviceProperties.apiVersion),
-                      VK_VERSION_PATCH(m_DeviceProperties.apiVersion),
-                      VK_VERSION_MAJOR(m_DeviceProperties.driverVersion),
-                      VK_VERSION_MINOR(m_DeviceProperties.driverVersion),
-                      VK_VERSION_PATCH(m_DeviceProperties.driverVersion),
-                      vramMB);
-        return std::string(buf);
-    }
-    void PrintCapabilityReport() const override
-    {
-        printf("=== Device Capability Report (Vulkan) ===\n");
-        printf("Vulkan API version: %u.%u.%u\n",
-               VK_VERSION_MAJOR(m_DeviceProperties.apiVersion),
-               VK_VERSION_MINOR(m_DeviceProperties.apiVersion),
-               VK_VERSION_PATCH(m_DeviceProperties.apiVersion));
-        printf("Synchronization2: %s\n", m_SupportsSync2 ? "Yes" : "No");
-        auto printModes = [](uint32_t flags)
-        {
-            printf("%s%s%s%s",
-                   (flags & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) ? " SampleZero" : "",
-                   (flags & VK_RESOLVE_MODE_AVERAGE_BIT) ? " Average" : "",
-                   (flags & VK_RESOLVE_MODE_MIN_BIT) ? " Min" : "",
-                   (flags & VK_RESOLVE_MODE_MAX_BIT) ? " Max" : "");
-        };
-        printf("Depth resolve modes:");
-        printModes(m_Capabilities.supportedDepthResolveModes);
-        printf("\n");
-        printf("Stencil resolve modes:");
-        printModes(m_Capabilities.supportedStencilResolveModes);
-        printf("\n");
-        printf("Independent stencil resolve: %s\n", m_Capabilities.supportsIndependentStencilResolve ? "Yes" : "No");
-        printf("Dynamic rendering enabled: %s\n", m_EnableDynamicRendering ? "Yes" : "No");
-        printf("Bindless resources: %s (max textures: %u)\n", m_Capabilities.supportsBindlessResources ? "Yes" : "No", m_Capabilities.maxBindlessTextures);
-        printf("-- Descriptor buffer (VK_EXT_descriptor_buffer) --\n");
-        printf("  extension available: %s\n", m_DescBufferDiag.extensionAvailable ? "Yes" : "No");
-        if (m_DescBufferDiag.extensionAvailable)
-        {
-            printf("  descriptorBuffer: %s\n", m_DescBufferDiag.descriptorBuffer ? "Yes" : "No");
-            printf("  descriptorBufferCaptureReplay: %s\n", m_DescBufferDiag.descriptorBufferCaptureReplay ? "Yes" : "No");
-            printf("  descriptorBufferImageLayoutIgnored: %s\n", m_DescBufferDiag.descriptorBufferImageLayoutIgnored ? "Yes" : "No");
-            printf("  descriptorBufferPushDescriptors: %s\n", m_DescBufferDiag.descriptorBufferPushDescriptors ? "Yes" : "No");
-            printf("  offsetAlignment: %llu bytes\n", static_cast<unsigned long long>(m_DescBufferDiag.descriptorBufferOffsetAlignment));
-            printf("  descriptor sizes (bytes): sampler=%u CIS=%u sampledImg=%u storageImg=%u UBO=%u SBO=%u inputAtt=%u\n",
-                   m_DescBufferDiag.samplerDescriptorSize,
-                   m_DescBufferDiag.combinedImageSamplerDescriptorSize,
-                   m_DescBufferDiag.sampledImageDescriptorSize,
-                   m_DescBufferDiag.storageImageDescriptorSize,
-                   m_DescBufferDiag.uniformBufferDescriptorSize,
-                   m_DescBufferDiag.storageBufferDescriptorSize,
-                   m_DescBufferDiag.inputAttachmentDescriptorSize);
-            printf("  combinedImageSamplerDescriptorSingleArray: %s\n", m_DescBufferDiag.combinedImageSamplerDescriptorSingleArray ? "Yes" : "No");
-            printf("  bufferlessPushDescriptors: %s\n", m_DescBufferDiag.bufferlessPushDescriptors ? "Yes" : "No");
-            printf("  maxResourceDescriptorBufferRange: %llu\n", static_cast<unsigned long long>(m_DescBufferDiag.maxResourceDescriptorBufferRange));
-            printf("  maxSamplerDescriptorBufferRange: %llu\n", static_cast<unsigned long long>(m_DescBufferDiag.maxSamplerDescriptorBufferRange));
-        }
-        printf("  maxPushDescriptors (VK_KHR_push_descriptor): %u\n", m_DescBufferDiag.maxPushDescriptors);
-        printf("========================================\n");
-    }
+    std::string GetHardwareDescription() const override;
+    void PrintCapabilityReport() const override;
     uint32_t GetGraphicsQueueFamilyIndex() const override { return m_GraphicsQueueFamily; }
     uint32_t GetComputeQueueFamilyIndex() const override
     {
@@ -326,7 +269,8 @@ class VulkanDevice : public IDevice
     DebugBindCounters DebugGetBindCounters() const override;
     void DebugResetBindCounters() override;
 
-    // Validation-layer telemetry (snapshot of the process-wide ValidationStatsStore)
+    // Validation-layer telemetry of this device's own instance. A validating device never shares its
+    // instance, so these counts hold only the messages of this device.
     ValidationStats GetValidationStats() const override;
     void ResetValidationStats() override;
 
@@ -377,6 +321,10 @@ class VulkanDevice : public IDevice
     uint32_t GetPipelinePushConstantRangeCount(PipelineHandle pipeline) const override;
     bool GetPipelinePushConstantRangeInfo(PipelineHandle pipeline, uint32_t id, PushConstantRangeInfo& outInfo) const override;
     bool FindPipelinePushConstantRangeId(PipelineHandle pipeline, const char* name, uint32_t& outId) const override;
+    // Returns true for the first refused push-constant write to range `rangeIndex` of `pipeline`, and false after
+    // it, so each range is reported once. An index past every range stands for the pipeline's whole block.
+    // Command lists call it from any recording thread.
+    bool ClaimFirstPushConstantRefusalReport(PipelineHandle pipeline, uint32_t rangeIndex);
 
     // Config
     bool IsDynamicRenderingEnabled() const { return m_EnableDynamicRendering; }
@@ -605,9 +553,6 @@ class VulkanDevice : public IDevice
     // Note: GetSwapchainImageCount is implemented inline below
     // They implement the abstract interface with override keyword
 
-    // Resource management
-    ResourceManager* GetResourceManager() override;
-
     // Optional debug and profiling (inline no-op implementations)
     void BeginEvent(const char* /*name*/) override {}
     void EndEvent() override {}
@@ -624,6 +569,15 @@ class VulkanDevice : public IDevice
     // Vulkan-specific accessors
     VkDevice GetVkDevice() const { return m_Device; }
     VkPhysicalDevice GetVkPhysicalDevice() const { return m_PhysicalDevice; }
+    /// The error line for a shader that uses 64-bit floats where supportsShaderFloat64 is false. The cause is the
+    /// compatibility profile when it cleared the capability on a GPU that has shaderFloat64, else the GPU.
+    static std::string FormatShaderFloat64Refusal(std::string_view pipelineName, VkShaderStageFlagBits stage,
+                                                  bool compatibilityProfileClearedIt);
+    // Whether the lanes of a pixel quad can share work in a fragment shader: the subgroup properties list the fragment
+    // stage and the basic, ballot and quad operations, and maximal reconvergence is enabled, so the quad's lanes run
+    // together again after a loop whose trip count differs per lane.
+    static bool SupportsFragmentQuadOperations(uint32_t apiVersion, const VkPhysicalDeviceSubgroupProperties& subgroup,
+                                               bool maximalReconvergenceEnabled);
     VmaAllocator GetVmaAllocator() const { return reinterpret_cast<VmaAllocator>(m_VmaAllocator); }
 
     // Property flags of the memory type VMA resolved for this buffer, or 0 for
@@ -635,6 +589,7 @@ class VulkanDevice : public IDevice
     // in. This is the IDevice-level view engine code reads; the raw flags above
     // stay for Vulkan-side assertions and tests.
     BufferMemoryResidency GetBufferMemoryResidency(BufferHandle handle) const override;
+    MemoryResidencyReport GetMemoryResidencyReport() const override;
 
     VkInstance GetVkInstance() const { return m_Instance; }
 
@@ -673,6 +628,8 @@ class VulkanDevice : public IDevice
         out = m_LastFrameSyncTimings;
         return true;
     }
+    /// Records a completed FrameEnd timestamp and updates frameGpuPeriodMs when the delta is valid.
+    void RecordFrameEndTimestamp(uint64_t timestampTick);
     VkSurfaceKHR GetSurface() const { return m_Surface; }
     VkSwapchainKHR GetSwapchain() const { return m_Swapchain; }
 
@@ -812,7 +769,6 @@ class VulkanDevice : public IDevice
 
     // Query Pool methods
     IQueryPool* GetQueryPool() override { return m_QueryPool.get(); }
-    const IQueryPool::ProfilingStats& GetProfilingStats() const;
 
     // Direct memory allocation tracking
     void TrackDirectMemoryAllocation(VkDeviceMemory memory);
@@ -833,6 +789,13 @@ class VulkanDevice : public IDevice
     PipelineHandle m_CurrentPipeline = INVALID_HANDLE;
 
   private:
+    // The VMA registry, its byte totals and its counts change only through these. The caller holds
+    // m_ResourceTrackingMutex. Unregistering an allocation that is not registered does nothing.
+    void RegisterVmaBufferLocked(void* allocation, VkBuffer buffer, uint64_t bytes);
+    void UnregisterVmaBufferLocked(void* allocation);
+    void RegisterVmaImageLocked(void* allocation, VkImage image, uint64_t bytes);
+    void UnregisterVmaImageLocked(void* allocation);
+
     // Best-effort sync timing for stall diagnosis (written on render thread).
     IDevice::FrameSyncTimings m_LastFrameSyncTimings{};
 
@@ -875,32 +838,32 @@ class VulkanDevice : public IDevice
 
     // Track descriptor set -> layout for proper cleanup
     // Track allocated sets to avoid double-free in threaded tests
-    std::unordered_set<VkDescriptorSet> m_LiveDescriptorSets;
+    FastHashSet<VkDescriptorSet> m_LiveDescriptorSets;
     std::mutex m_LiveDescriptorSetsMutex;
 
-    std::unordered_map<VkDescriptorSet, VkDescriptorSetLayout> m_DescriptorSetLayouts;
-    std::unordered_map<VkDescriptorSet, DescriptorSetLayoutDesc> m_DescriptorSetLayoutDescs; // for validation
-    // Validation metadata for transient pool sets, partitioned by frame slot.
-    // Transient sets are recycled in bulk by DescriptorSetAllocator::BeginFrameReset(slot)
-    // and never individually destroyed, so they must not enter m_DescriptorSetLayoutDescs
-    // (those entries would accumulate every frame). Each slot's map is instead purged at
-    // the exact point BeginFrame rewinds that slot's pools, mirroring the
-    // m_DescriptorBufferSets purge. Only populated when m_EnableDescriptorValidation is
-    // set; guarded by m_DescriptorSetLayoutsMutex. Sized by the compile-time upper bound;
-    // the runtime frame index never exceeds MAX_FRAMES_IN_FLIGHT.
-    std::array<std::unordered_map<VkDescriptorSet, DescriptorSetLayoutDesc>, kMaxSupportedFramesInFlight>
+    FastHashMap<VkDescriptorSet, VkDescriptorSetLayout> m_DescriptorSetLayouts;
+    FastHashMap<VkDescriptorSet, DescriptorSetLayoutDesc> m_DescriptorSetLayoutDescs; // for validation
+    // Update-check layouts of per-frame pool sets, one map per frame slot. BeginFrame clears a slot's map
+    // where it rewinds that slot's pools. Filled only while DescriptorValidationActive(); guarded by
+    // m_DescriptorSetLayoutsMutex. A value is the layout cache's shared checked layout.
+    std::array<FastHashMap<VkDescriptorSet, std::shared_ptr<const DescriptorSetLayoutDesc>>, kMaxSupportedFramesInFlight>
         m_TransientDescriptorSetLayoutDescs;
     std::mutex m_DescriptorSetLayoutsMutex;
 
-    // Fetch the layout metadata recorded for a descriptor set handle (pool-persistent,
-    // pool-transient, or descriptor-buffer). Returns false when no metadata exists;
-    // callers treat that as "cannot validate" and proceed (legacy/untracked handles).
-    bool TryGetDescriptorLayoutDescForValidation(DescriptorSetHandle handle, DescriptorSetLayoutDesc& out);
+    // Check the updates against the layout recorded for the set, read in place under its lock.
+    // Returns false at the first violation. Returns true when validation is off, when the set
+    // has no recorded layout (untracked handles), or when all updates pass.
+    bool ValidateDescriptorUpdates(DescriptorSetHandle handle, std::span<const DescriptorSetUpdate> updates);
+    // The error log names the owner as `ownerKind` and `ownerName` ("set 'X'", "layout 'X'"), or as
+    // `ownerKind` alone when `ownerName` is null ("a per-frame pool set").
+    bool ValidateDescriptorUpdatesAgainstLayout(const DescriptorSetLayoutDesc& layoutDesc, const char* ownerKind,
+                                                const char* ownerName,
+                                                std::span<const DescriptorSetUpdate> updates) const;
     // Check one update against the declared layout: binding exists, type matches,
     // arrayElement and write count stay inside the binding's array. Logs + asserts and
     // returns false on violation so release builds turn the write into a validated no-op.
-    bool ValidateDescriptorUpdateAgainstLayout(const DescriptorSetLayoutDesc& layoutDesc,
-                                               const DescriptorSetUpdate& update) const;
+    bool ValidateDescriptorUpdateAgainstLayout(const DescriptorSetLayoutDesc& layoutDesc, const char* ownerKind,
+                                               const char* ownerName, const DescriptorSetUpdate& update) const;
 
     // DescriptorSetLayout and PipelineLayout caches for deduplication
     struct LayoutCacheEntry
@@ -908,16 +871,19 @@ class VulkanDevice : public IDevice
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         uint32_t refCount = 0;
         bool descriptorBufferEligible = false; // mirrors DescriptorSetLayoutDesc flag
+        // The bindings that the descriptor update checks read, with no names: a caller's name can die before
+        // the entry. Made at the first set of the layout while the checks are active; each set shares it.
+        std::shared_ptr<const DescriptorSetLayoutDesc> checkedLayout;
     };
     struct PipelineLayoutCacheEntry
     {
         VkPipelineLayout layout = VK_NULL_HANDLE;
         uint32_t refCount = 0;
     };
-    std::unordered_map<uint64_t, LayoutCacheEntry> m_SetLayoutCache;              // key -> entry
-    std::unordered_map<VkDescriptorSetLayout, uint64_t> m_SetLayoutReverse;       // layout -> key
-    std::unordered_map<uint64_t, PipelineLayoutCacheEntry> m_PipelineLayoutCache; // key -> entry
-    std::unordered_map<VkPipelineLayout, uint64_t> m_PipelineLayoutReverse;       // layout -> key
+    FastHashMap<uint64_t, LayoutCacheEntry> m_SetLayoutCache;              // key -> entry
+    FastHashMap<VkDescriptorSetLayout, uint64_t> m_SetLayoutReverse;       // layout -> key
+    FastHashMap<uint64_t, PipelineLayoutCacheEntry> m_PipelineLayoutCache; // key -> entry
+    FastHashMap<VkPipelineLayout, uint64_t> m_PipelineLayoutReverse;       // layout -> key
     std::mutex m_LayoutCacheMutex;
 
     bool CreateInstance(const DeviceDesc& desc);
@@ -929,6 +895,15 @@ class VulkanDevice : public IDevice
     // One line at device creation, so the memory arrangement every later
     // residency decision rests on is in the log before anything reads it.
     void LogMemoryTopology() const;
+    // GE_VK_HOST_WINDOW against the derived topology: Device for an unknown value and on a GPU
+    // with no host-visible memory outside its window, each with one log line.
+    HostWindowEmulation ReadHostWindowEmulation(const DeviceMemoryTopology& derivedTopology) const;
+    // Bytes of live buffers in the window's memory types. Walks every live buffer, so only
+    // a sized GE_VK_HOST_WINDOW calls it.
+    uint64_t HostWindowBytesInUse() const;
+    // One Info line, and one count, when a new buffer did not get VMA's first-choice memory type.
+    void LogBufferSpill(const VulkanBuffer& buffer, BufferMemoryUsage memoryUsage, const BufferResidencyPolicy& policy,
+                        VkBufferUsageFlags vkUsage, uint32_t receivedType);
     // One line at device creation naming the vendor, whether the engine's debug
     // instrumentation is live, and which tools are attached. Stated up front
     // because "was that measured through a capture layer, and were labels even
@@ -984,7 +959,10 @@ class VulkanDevice : public IDevice
     uint32_t FindMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties);
     std::vector<char> ReadShaderFile(const std::string& filename);
     VkShaderModule CreateShaderModule(const std::vector<char>& code);
-    VkShaderModule CreateShaderModuleFromBytes(const std::vector<uint8_t>& code);
+    // A null module when the driver fails or when the module needs a capability the device reports false.
+    // Each failure logs one line with the pipeline name (null when it has none) and the stage.
+    VkShaderModule CreateShaderModuleFromBytes(const std::vector<uint8_t>& code, const char* pipelineName,
+                                               VkShaderStageFlagBits stage);
 
     PipelineCreationResult CreateVulkanPipelineFromDesc(const PipelineDesc& desc, VkShaderModule vertShader, VkShaderModule fragShader);
     PipelineCreationResult CreateComputePipeline(const std::vector<uint8_t>& computeShaderCode,
@@ -1039,9 +1017,9 @@ class VulkanDevice : public IDevice
     // shared lock across the dereference, not merely across the lookup.
     mutable std::shared_mutex m_TextureViewMutex;
     GenerationalVector<VkImageView> m_TextureViews;
-    std::unordered_map<uint64_t, VkImageAspectFlags> m_TextureViewAspects;
-    std::unordered_map<uint64_t, VkFormat> m_TextureViewFormats;
-    std::unordered_map<uint32_t, TextureHandle> m_TextureViewOwners;
+    FastHashMap<uint64_t, VkImageAspectFlags> m_TextureViewAspects;
+    FastHashMap<uint64_t, VkFormat> m_TextureViewFormats;
+    FastHashMap<uint32_t, TextureHandle> m_TextureViewOwners;
 
     // Everything a descriptor write needs about a view, resolved in one pass so
     // the shared lock is taken once per element instead of once per lookup.
@@ -1060,6 +1038,9 @@ class VulkanDevice : public IDevice
     VkQueue m_PresentQueue = VK_NULL_HANDLE;
     VkCommandPool m_CommandPool = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT m_DebugMessenger = VK_NULL_HANDLE;
+    // The validation counts of this device's own instance: its messenger's user data, destroyed after the
+    // messenger. Null when the instance has no messenger: then the device reads zero counts.
+    std::unique_ptr<ValidationStatsStore> m_ValidationStats;
     // VK_EXT_debug_utils command entry points, resolved once per logical device.
     // Null when the extension is not enabled on the instance — the object-naming
     // and label call sites then no-op.
@@ -1120,7 +1101,7 @@ class VulkanDevice : public IDevice
         std::vector<VkSemaphore> presentReadySemaphores;
         VkFence presentCompleteFence = VK_NULL_HANDLE;
         bool presentFenceArmed = false;
-        std::unordered_map<TextureHandle, VulkanTexture> swapchainTextures;
+        FastHashMap<TextureHandle, VulkanTexture> swapchainTextures;
         uint32_t frameIndex = 0;
         // Per-target progress used by target-scoped drain/retirement.
         uint64_t lastGraphicsTimelineValue = 0;
@@ -1133,7 +1114,9 @@ class VulkanDevice : public IDevice
         uint64_t retireTimelineValue = 0;
         uint64_t enqueueFrameCounter = 0;
     };
-    std::unordered_map<uint64_t, WindowTargetState> m_WindowTargets;
+    // One state for each window target, by id. The states are owned pointers, so a state keeps its address when
+    // another entry is inserted or erased.
+    FlatMap<uint64_t, std::unique_ptr<WindowTargetState>> m_WindowTargets;
     std::vector<PendingWindowTargetRetirement> m_PendingWindowTargetRetirements;
     uint64_t m_NextWindowTargetId = 1;
     uint64_t m_ActiveWindowTargetId = 0;
@@ -1156,11 +1139,13 @@ class VulkanDevice : public IDevice
         uint32_t surfaceMaxImageCount = 0;
     };
     // The vkCreateSwapchainKHR of a dispatched CreateAndActivateWindowTarget, shared with the job that makes the call. The job reads
-    // only `device` and `plan`, writes `swapchain` and `result`, then sets `done` under `mutex`.
+    // only `device`, `plan` and `forceFailure`, writes `swapchain` and `result`, then sets `done` under `mutex`.
     struct PendingSwapchainCreation
     {
         VkDevice device = VK_NULL_HANDLE;
         SwapchainCreatePlan plan;
+        // GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE, copied on the calling thread: the job fails without the driver call.
+        bool forceFailure = false;
         std::mutex mutex;
         std::condition_variable doneChanged;
         bool done = false;
@@ -1182,7 +1167,7 @@ class VulkanDevice : public IDevice
     bool PrepareSwapchain(uint32_t width, uint32_t height, SwapchainCreatePlan& outPlan);
     void ApplySwapchainPlanProperties(const SwapchainCreatePlan& plan);
     bool AdoptSwapchain(VkSwapchainKHR swapchain, const SwapchainCreatePlan& plan);
-    // The swapchain job body: one driver call, then the result under the mutex.
+    // The swapchain job body: one driver call (none when `forceFailure` is set), then the result under the mutex.
     static void RunPendingSwapchainCreation(PendingSwapchainCreation& pending);
     // Waits up to `timeout` for the pending swapchain and adopts it. Returns true when nothing is pending or the
     // swapchain is adopted; false while the job still runs or when the creation failed. A failed creation logs
@@ -1198,6 +1183,10 @@ class VulkanDevice : public IDevice
     void ProcessPendingWindowTargetRetirements(bool allowBlockingFallback);
     void TeardownAllWindowTargetsForShutdown();
     void SaveActiveWindowTargetState();
+    // The state of window target `id`, or null when the device has no such target.
+    WindowTargetState* FindWindowTargetState(uint64_t id) const;
+    // Stores `state` as the state of window target `id`. An existing entry keeps its allocation.
+    void StoreWindowTargetState(uint64_t id, WindowTargetState&& state);
     bool EnsureGlobalGpuIdle(uint64_t timeoutNs = UINT64_MAX);
 
     // Q6 unified device-loss observation. Every site that can see a lost or hung
@@ -1212,10 +1201,11 @@ class VulkanDevice : public IDevice
     // threads hand off through NoteDeviceLostOnWorkerThread instead.
     //
     // @param deviceActuallyLost False when the caller manufactured the result
-    //        rather than reading it off the API — fault injection, and the
-    //        hung-escalation cap. Those run against a device that is still alive,
-    //        so every driver query whose validity requires the _lost_ state has to
-    //        be skipped; the health machine and the CPU-side dumps still run.
+    //        rather than reading it off the API — fault injection, the
+    //        hung-escalation cap, and a queue timeline more than one past its submitted
+    //        value. The _lost_ state is then not proven, so every driver query whose
+    //        validity requires it has to be skipped; the health machine and the
+    //        CPU-side dumps still run.
     void OnDeviceLostObserved(const char* site, VkResult result, bool deviceActuallyLost);
     void OnFenceTimeout(const char* queueName);
 
@@ -1338,6 +1328,7 @@ class VulkanDevice : public IDevice
     uint64_t m_FaultFrameCounter = 0;  // 1-based BeginFrame ordinal
     uint64_t m_FaultSubmitCounter = 0; // 1-based graphics-submit ordinal
     uint64_t m_FaultAcquireCounter = 0; // 1-based successful-acquire ordinal
+    uint64_t m_FaultAcquireCallCounter = 0; // 1-based acquire-call ordinal
     // This frame's acquire was forced to VK_SUBOPTIMAL_KHR; its present follows suit.
     bool m_FaultAcquireForcedSuboptimal = false;
     // Start time of the most recent rebuild attempt; TickDeviceRecovery spaces the
@@ -1353,6 +1344,10 @@ class VulkanDevice : public IDevice
     // device+resource bringup with the original configuration without the caller
     // re-supplying it.
     DeviceDesc m_InitDesc;
+    // Set at Initialize: this device states the start-up report (capabilities, memory
+    // topology, diagnostics) at Info. Only the first such device of a process does; the
+    // others state it at Debug. A rebuild keeps the value.
+    bool m_StatesStartupReportAtInfo = false;
     // CPU-side frames-in-flight:
     // - how many frames worth of per-frame resources we keep (fences, command buffers, transient allocators, etc.)
     // - how far the CPU is allowed to get ahead of the GPU before we have to wait
@@ -1452,6 +1447,15 @@ class VulkanDevice : public IDevice
         uint64_t PoolInstance = 0; // VulkanDescriptorBufferPool::InstanceId
     };
 
+    // The Vulkan objects of a destroyed pipeline. Its handle is already dead; these wait for
+    // the GPU. The layouts are references on this device's layout caches.
+    struct RetiredPipelineObjects
+    {
+        VkPipeline Pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout Layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout SetLayout = VK_NULL_HANDLE;
+    };
+
     // Per-frame command buffer tracking (simple pool per queue)
     struct PerQueueFrame
     {
@@ -1466,6 +1470,7 @@ class VulkanDevice : public IDevice
         std::vector<SamplerHandle> deferredSamplers;
         std::vector<PersistentDescriptorBytes> deferredDescriptorBytes;
         std::vector<VkDescriptorSet> deferredPoolDescriptorSets;
+        std::vector<RetiredPipelineObjects> deferredPipelines;
         VkFence fence = VK_NULL_HANDLE;                // signals when this frame finishes (graphics path)
         bool fenceArmed = false;                       // true only if we submitted using this fence last time this frame index was active
         // Compute only: true once any command list was routed on the compute queue in this slot
@@ -1526,13 +1531,13 @@ class VulkanDevice : public IDevice
     };
     std::vector<DeferredBuffer> m_DeferredBuffersTimeline; // destroyed when every queue passes its tag
     // Guard against duplicate deferred destruction scheduling for the same buffer handle.
-    std::unordered_set<uint64_t> m_PendingBufferDestroyIds;
+    FastHashSet<uint64_t> m_PendingBufferDestroyIds;
     // Guard against duplicate deferred destruction scheduling for the same texture handle.
-    std::unordered_set<uint64_t> m_PendingTextureDestroyIds;
+    FastHashSet<uint64_t> m_PendingTextureDestroyIds;
     // Guard against duplicate deferred destruction scheduling for the same texture-view handle.
-    std::unordered_set<uint64_t> m_PendingTextureViewDestroyIds;
+    FastHashSet<uint64_t> m_PendingTextureViewDestroyIds;
     // Guard against duplicate deferred destruction scheduling for the same sampler handle.
-    std::unordered_set<uint64_t> m_PendingSamplerDestroyIds;
+    FastHashSet<uint64_t> m_PendingSamplerDestroyIds;
     struct DeferredTextureView
     {
         TextureViewHandle handle;
@@ -1557,17 +1562,23 @@ class VulkanDevice : public IDevice
         QueueRetireTags tags;
     };
     std::vector<DeferredPoolDescriptorSet> m_DeferredPoolDescriptorSetsTimeline; // freed when every queue passes its tag
+    struct DeferredPipeline
+    {
+        RetiredPipelineObjects handle;
+        QueueRetireTags tags;
+    };
+    std::vector<DeferredPipeline> m_DeferredPipelinesTimeline; // destroyed when every queue passes its tag
 
-    // Guards m_Deferred{Buffers,Textures,TextureViews,Samplers,DescriptorBytes,PoolDescriptorSets}Timeline,
+    // Guards m_Deferred{Buffers,Textures,TextureViews,Samplers,DescriptorBytes,PoolDescriptorSets,Pipelines}Timeline,
     // the m_Pending*DestroyIds sets, the per-frame
-    // PerQueueFrame::deferred{Buffers,Textures,TextureViews,Samplers,DescriptorBytes,PoolDescriptorSets}
+    // PerQueueFrame::deferred{Buffers,Textures,TextureViews,Samplers,DescriptorBytes,PoolDescriptorSets,Pipelines}
     // vectors, and m_DeferralFrameSlot.
     //
     // The public Destroy* entry points are genuinely concurrent: ECS extraction
-    // systems (TerrainExtractionSystem, RenderExtractionSystem) resolve bindless
-    // textures on JobSystem workers and reach them through TextureService. That is
-    // the same contract m_ResourceTrackingMutex already declares for the live
-    // vectors; these queues were the piece left unguarded.
+    // systems reach them through TextureService, and SystemManager can fork a run
+    // of two or more systems of one wave that are not exclusive onto JobSystem
+    // workers. The deferred-destroy queues keep the same contract that
+    // m_ResourceTrackingMutex keeps for the live vectors.
     //
     // Lock ordering: m_DeferredDestroyMutex < m_ResourceTrackingMutex. Drains take
     // this lock only to move ready entries into a local buffer, then release it
@@ -1600,6 +1611,10 @@ class VulkanDevice : public IDevice
     void QueueDeferredSamplerDestroy(SamplerHandle handle);
     void QueueDeferredDescriptorBytesRelease(const PersistentDescriptorBytes& bytes);
     void QueueDeferredPoolDescriptorSetFree(VkDescriptorSet set);
+    void QueueDeferredPipelineDestroy(const RetiredPipelineObjects& objects);
+    // Destroys the objects and releases the layout references. Only after the GPU has passed
+    // every use, or in teardown.
+    void DestroyPipelineObjectsImmediate(const RetiredPipelineObjects& objects);
 
     struct DeferredStagingBuffer
     {
@@ -1688,8 +1703,8 @@ class VulkanDevice : public IDevice
     DescriptorSetAllocator m_DsAllocator;
 
     // Caches for render passes and framebuffers (simple 64-bit keyed caches)
-    std::unordered_map<uint64_t, VkRenderPass> m_RenderPassCache;
-    std::unordered_map<uint64_t, VkFramebuffer> m_FramebufferCache;
+    FastHashMap<uint64_t, VkRenderPass> m_RenderPassCache;
+    FastHashMap<uint64_t, VkFramebuffer> m_FramebufferCache;
 
     // Pipeline layouts and descriptor set layouts are owned by VulkanPipeline structs via
     // the global resource managers, avoiding per-device ownership and double-destruction.
@@ -1862,7 +1877,7 @@ class VulkanDevice : public IDevice
         VkSemaphore sem = VK_NULL_HANDLE;
         bool isTimeline = true;
     };
-    std::unordered_map<uint64_t, TimelineSemaphore> m_TimelineSemaphores; // keyed by Handle id
+    FastHashMap<uint64_t, TimelineSemaphore> m_TimelineSemaphores; // keyed by Handle id
     // Optional binary relay used to bridge timeline waits to present wait binaries
     SemaphoreHandle m_RenderGraphPresentRelay;
 
@@ -1898,6 +1913,12 @@ class VulkanDevice : public IDevice
     // leave a window in which a worker reads a disengaged topology and silently
     // pins that pool to system RAM for its lifetime.
     std::optional<DeviceMemoryTopology> m_MemoryTopology;
+    // GE_VK_HOST_WINDOW, read once in SelectPhysicalDevice beside the topology it overrides.
+    HostWindowEmulation m_HostWindowEmulation{};
+    // The memory types that are both DEVICE_LOCAL and HOST_VISIBLE.
+    uint32_t m_HostWindowTypeBits = 0;
+    // Buffers that missed their first-choice memory type. CreateBuffer runs on job threads.
+    std::atomic<uint64_t> m_BufferSpillCount{0};
 
     // Capabilities
     RenderingDeviceCapabilities m_Capabilities{};
@@ -1943,7 +1964,7 @@ class VulkanDevice : public IDevice
     // Separate storage for swapchain images that use predetermined handles in a reserved range.
     // Entries are lazily populated from GetCurrentSwapchainImageHandle and cleared on
     // swapchain recreation and during final VulkanDevice cleanup.
-    std::unordered_map<TextureHandle, VulkanTexture> m_SwapchainTextures;
+    FastHashMap<TextureHandle, VulkanTexture> m_SwapchainTextures;
 
     // Debug
     bool m_DebugLayerEnabled = false;
@@ -1955,14 +1976,10 @@ class VulkanDevice : public IDevice
     // Spec-legality of core physical-device queries is judged against this, not
     // against what the loader could have offered.
     uint32_t m_InstanceApiVersion = 0;
-    bool m_EnableDescriptorValidation = true;
-    // Gate for descriptor-update layout validation (metadata tracking + per-update
-    // checks). Always on in assert-enabled builds (Debug/DebugFast — NDEBUG
-    // undefined) so type/bounds misuse fails loudly where developers run: on the
-    // descriptor-buffer path an unchecked array overflow writes raw bytes into the
-    // ADJACENT set's descriptors. An explicit enableDescriptorValidation=false is
-    // honored only where asserts are compiled out (Release), keeping the shipped
-    // opt-out at literal zero cost — no tracking, no per-update lookup.
+    bool m_EnableDescriptorValidation = false;
+    // Gate for descriptor-update layout validation (layout records and per-update checks).
+    // Always on where asserts are compiled in (Debug, DebugFast). Release follows
+    // DeviceDesc::enableDescriptorValidation, which is off by default.
     bool DescriptorValidationActive() const
     {
 #ifndef NDEBUG
@@ -2060,6 +2077,7 @@ class VulkanDevice : public IDevice
         uint64_t DescriptorSetHandle = 0;
         uint32_t SetIndex = 0;
         std::vector<DescriptorBindingRecord> Bindings;
+        std::string BindingsUnavailableReason; // set for a persistent pool set with no layout because validation is off
     };
 
     void SetDescriptorCaptureEnabled(bool enabled, const std::string& passFilter)
@@ -2185,6 +2203,9 @@ class VulkanDevice : public IDevice
     // supportsRayQuery. Stays false on both vkCreateDevice fallback paths —
     // they drop optional extensions, so RT silently stays unavailable.
     bool m_RayQueryEnabledAtInit = false;
+    // VK_KHR_shader_maximal_reconvergence with its shaderMaximalReconvergence feature enabled at device creation.
+    // False on both vkCreateDevice fallback paths. QueryDeviceCapabilities reads it for supportsFragmentQuadOperations.
+    bool m_MaximalReconvergenceEnabledAtInit = false;
     // AS backend for the RT shadow-mask lane. Non-null iff ray query was
     // enabled at init AND every KHR entry point resolved; reset early in
     // Shutdown (after the global idle) while VkDevice and VMA are alive.
@@ -2202,16 +2223,19 @@ class VulkanDevice : public IDevice
     // DB set-entry layout declared here so the private map below can reference it.
     struct VulkanDescriptorBufferSetEntry
     {
+        // Room for the set's name and its terminator.
+        static constexpr size_t kDebugNameCapacity = 64;
+
         DescriptorBufferAllocation alloc;
         VkDescriptorSetLayout      layout = VK_NULL_HANDLE;
         uint32_t                   frameSlot = 0;
         uint64_t                   poolInstance = 0; // VulkanDescriptorBufferPool::InstanceId
-        std::string                debugName;
-        // Layout metadata for UpdateDescriptorSet validation; empty when
-        // m_EnableDescriptorValidation is off. Deliberately NOT part of the per-draw
-        // LookupDescriptorBufferSet POD view (audit §7.1.2 #3) — it is only copied
-        // out on descriptor updates, which are far rarer than binds.
-        DescriptorSetLayoutDesc    layoutDesc;
+        // The set's name for diagnostics, cut to fit and terminated. The entry holds it, so a set asks the heap
+        // for nothing and keeps no pointer to the caller's name, which can die before the set.
+        std::array<char, kDebugNameCapacity> debugName{};
+        // The layout cache's checked layout, for update checks; null when DescriptorValidationActive()
+        // is false. Not in the per-draw LookupDescriptorBufferSet view: updates read it in place.
+        std::shared_ptr<const DescriptorSetLayoutDesc> layoutDesc;
     };
 
   private:
@@ -2225,7 +2249,7 @@ class VulkanDevice : public IDevice
     // once. Writes (CreateDescriptorSet emplace, BeginFrameReset purge, swapchain
     // recreate purge) take the exclusive lock. See audit §7.1.2 item #3.
     mutable std::shared_mutex m_DescriptorBufferSetsMutex;
-    std::unordered_map<uint64_t, VulkanDescriptorBufferSetEntry> m_DescriptorBufferSets;
+    FastHashMap<uint64_t, VulkanDescriptorBufferSetEntry> m_DescriptorBufferSets;
     std::atomic<uint64_t> m_NextDescriptorBufferSetId{1};
 
   public:
@@ -2235,6 +2259,10 @@ class VulkanDevice : public IDevice
     {
         return m_Capabilities.supportsDescriptorBuffer && m_UseDescriptorBuffer;
     }
+
+    // A pool set goes through vkUpdateDescriptorSets, which is not valid on a set in pending
+    // use. A descriptor-buffer set is host memory and has no such rule.
+    bool DescriptorWriteNeedsRetiredSet() const override { return !IsDescriptorBufferEnabled(); }
 
     // Descriptor-buffer descriptor size lookups (populated by Phase-0 diagnostic query).
     // Callers (DescriptorBufferPool, tests) use these to compute layout sizes and write
@@ -2260,11 +2288,8 @@ class VulkanDevice : public IDevice
         return (h.id & kDescriptorBufferHandleTag) != 0;
     }
 
-    // Thread-safe accessor. Returns a POD view of the entry (no std::string /
-    // allocating fields) so the shared_lock-guarded copy is a pure memcpy —
-    // critical because this is called per-draw from BindDescriptorSet. Earlier
-    // shape returned the full VulkanDescriptorBufferSetEntry which heap-alloc'd
-    // debugName on each bind when the name exceeded SSO. See audit §7.1.2 #3.
+    // Thread-safe accessor, called per draw from BindDescriptorSet. Returns a POD view of
+    // the entry: the copy under the shared lock has no name and no reference count.
     // The bool is false when the handle is not a DB handle or is not in the map.
     struct DescriptorBufferSetLookup
     {
@@ -2275,9 +2300,9 @@ class VulkanDevice : public IDevice
     };
     DescriptorBufferSetLookup LookupDescriptorBufferSet(DescriptorSetHandle handle);
 
-    // The set's debug name, for diagnostics only. Deliberately separate from
-    // LookupDescriptorBufferSet, which stays POD so the per-draw bind path never
-    // copies a std::string; call this only on a path that is already failing.
+    // The set's debug name, for diagnostics only. It returns a std::string, so call it
+    // only on a path that is already failing; the per-draw bind path reads
+    // LookupDescriptorBufferSet.
     std::string DescriptorBufferSetDebugName(DescriptorSetHandle handle) const;
 
     // Allocate enough storage for one descriptor set of the given layout from the
@@ -2411,61 +2436,17 @@ class VulkanDevice : public IDevice
     // Backend-agnostic pipeline cache interface (wraps native Vulkan cache)
     std::unique_ptr<IPipelineCache> m_PipelineCacheIface;
 
-    // Query pool for GPU profiling and performance analysis
-
-    // Small cache for dynamic rendering VkFormat arrays (keyed by 64-bit signature)
-    mutable std::unordered_map<uint64_t, std::vector<VkFormat>> m_DynRenderingFormatCache;
-    mutable std::mutex m_DynRenderingFormatCacheMutex;
-
     // sync2 support cache
     bool m_SupportsSync2 = false;
     bool m_SupportsDrawIndirectCount = false;
     bool m_SupportsMultiDrawIndirect = false;
-    static uint64_t HashFormats(const std::vector<uint32_t>& formats)
-    {
-        // 64-bit FNV-1a
-        uint64_t h = 1469598103934665603ull;
-        for (auto f : formats)
-        {
-            h ^= static_cast<uint64_t>(f);
-            h *= 1099511628211ull;
-        }
-        return h;
-    }
 
-    const std::vector<VkFormat>& GetOrCacheVkFormats(const std::vector<uint32_t>& formats) const
-    {
-        if (formats.empty())
-        {
-            static const std::vector<VkFormat> kEmpty;
-            return kEmpty;
-        }
-        uint64_t key = HashFormats(formats);
-        {
-            std::lock_guard<std::mutex> lock(m_DynRenderingFormatCacheMutex);
-            auto it = m_DynRenderingFormatCache.find(key);
-            if (it != m_DynRenderingFormatCache.end())
-                return it->second;
-        }
-        std::vector<VkFormat> vkFormats;
-        vkFormats.reserve(formats.size());
-        for (auto v : formats)
-            vkFormats.push_back(static_cast<VkFormat>(v));
-        {
-            std::lock_guard<std::mutex> lock(m_DynRenderingFormatCacheMutex);
-            auto [it, inserted] = m_DynRenderingFormatCache.emplace(key, std::move(vkFormats));
-
-            return it->second;
-        }
-    }
-
+    // Query pool for GPU profiling and performance analysis
+    VulkanQueryPool::TimestampSupport m_TimestampSupport;
     std::unique_ptr<VulkanQueryPool> m_QueryPool;
 
     // Direct memory allocation tracking (for non-VMA allocations)
     std::vector<VkDeviceMemory> m_DirectMemoryAllocations;
-
-    // Resource management
-    std::unique_ptr<ResourceManager> m_ResourceManager;
 
     // Live resource tracking (ensures VMA-backed resources are destroyed before allocator shutdown)
     // Protected by m_ResourceTrackingMutex for thread-safe resource creation/destruction.
@@ -2486,10 +2467,27 @@ class VulkanDevice : public IDevice
     std::vector<TextureViewHandle> m_LiveTextureViews;
     std::vector<SamplerHandle> m_LiveSamplers;
 
-    // Defensive VMA allocation registry (catches any untracked VMA-backed buffers/images)
-    // Protected by m_ResourceTrackingMutex.
-    std::unordered_map<void*, VkBuffer> m_VmaBufferAllocs; // VmaAllocation* -> VkBuffer
-    std::unordered_map<void*, VkImage> m_VmaImageAllocs;   // VmaAllocation* -> VkImage
+    // VMA allocation registry, keyed by VmaAllocation. Every access holds m_ResourceTrackingMutex.
+    // Each byte total is the sum of its map's Bytes and changes only with the map, under the mutex;
+    // the debug byte readers load it without the lock.
+    struct VmaBufferRecord
+    {
+        VkBuffer Buffer = VK_NULL_HANDLE;
+        uint64_t Bytes = 0;
+    };
+    struct VmaImageRecord
+    {
+        VkImage Image = VK_NULL_HANDLE;
+        uint64_t Bytes = 0;
+    };
+    FastHashMap<void*, VmaBufferRecord> m_VmaBufferAllocs;
+    FastHashMap<void*, VmaImageRecord> m_VmaImageAllocs;
+    std::atomic<uint64_t> m_VmaBufferBytes{0};
+    std::atomic<uint64_t> m_VmaImageBytes{0};
+    // Each count is a copy of its map's size, stored under the mutex after each change of the map.
+    // Relaxed loads: the debug count readers publish nothing else through it.
+    std::atomic<size_t> m_VmaBufferCount{0};
+    std::atomic<size_t> m_VmaImageCount{0};
 
     // Shutdown guard to avoid double-shutdown side effects in some drivers/tests.
     // Atomic: read by the concurrent Destroy* entry points.
@@ -2528,7 +2526,12 @@ class VulkanDevice : public IDevice
     void LogSampleCountFallbackIfNeeded(uint32_t requestedSamples, uint32_t resolvedSamples, uint32_t usageFlags) const;
 
     mutable std::mutex m_SampleCountWarningMutex;
-    mutable std::unordered_set<uint64_t> m_LoggedSampleCountFallbacks;
+    mutable FastHashSet<uint64_t> m_LoggedSampleCountFallbacks;
+
+    // The push-constant ranges and blocks whose refused write is reported, as (pipeline handle id, range index).
+    // A pipeline handle id never repeats, so a pipeline built again reports again.
+    std::mutex m_PushConstantRefusalReportsMutex;
+    FlatSet<std::pair<uint64_t, uint32_t>> m_PushConstantRefusalReports;
 };
 
 // Struct definitions moved to top of file to fix template instantiation

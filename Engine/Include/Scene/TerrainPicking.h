@@ -4,6 +4,9 @@
 #include "ECS/ECS.h"
 #include "Mathematics/Ray.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/WorldPosition.h"
+#include "Mathematics/WorldRay.h"
 #include "Types/Types.h"
 
 #include <algorithm>
@@ -19,30 +22,25 @@ namespace GameEngine::Scene
 struct TerrainPickHit
 {
     GameEngine::ECS::EntityHandle Entity{};
-    Mathematics::Vector3          Point{};
+    // The hit in world meters. On a planar terrain it is the ray's origin plus the march's offset,
+    // added in double. On a planet it is the planet's center plus the offset solved in double.
+    Mathematics::WorldPosition    Point{};
     Mathematics::Vector3          WorldNormal{};
+    // The distance along the ray, in units of the direction's length, measured from the ray's exact origin.
     float32                       Distance = 0.0f;
     // The height came from a page coarser than the finest: the finest page there was not on the CPU.
     bool                          CoarseHeight = false;
 };
 
-// Coarse samples marched along the ray's traversal of a terrain's world AABB, then a fixed
-// bisection refinement. The coarse step scales to the traversed extent, so the marcher's
-// reach is the whole terrain regardless of size (a 4 km terrain no longer clips at 1 km);
-// cost stays bounded at kTerrainMarchSteps + 1 coarse samples (both endpoints of the
-// traversed span are sampled) plus kTerrainMarchRefineIters refinement samples per terrain
-// per pick. Refinement is 8 halvings so even a large-terrain coarse step lands sub-
-// decimetre (e.g. a 10 m coarse step -> ~4 cm).
+// The march takes kTerrainMarchSteps + 1 coarse samples over the ray's span inside the terrain's box, so
+// it reaches the whole terrain at any size. kTerrainMarchRefineIters halvings then leave an interval of
+// span / 131,072, whose midpoint is the hit: within 3.8 mm of the crossing for a 1 km span.
 inline constexpr uint32 kTerrainMarchSteps = 512u;
 inline constexpr uint32 kTerrainMarchRefineIters = 8u;
 
-// Ray-marches a terrain heightfield within its world AABB and returns the nearest surface
-// crossing (ray parameter `outT`, world position `outPos`). The ray is clipped to the AABB
-// slab so only the traversed span is sampled — a ray that misses the box returns false
-// early (a free broadphase reject). sampleHeight(wx, wz, outY) returns the world-space
-// surface height at (wx,wz), or false outside the footprint / when the containing tile is
-// not resident. `tMax` caps the search (e.g. a closer terrain's hit). Direction need not be
-// unit; `outT` is in the ray's own parameter units, consistent with `tMax`.
+// Marches a heightfield inside its AABB and returns the first surface crossing: `outT` in the ray's own
+// parameter units (the direction need not be unit), at most `tMax`, and `outPos`. The ray, the AABB, `outPos`
+// and sampleHeight(x, z, outY) are in one frame; sampleHeight is false where the terrain has no height.
 template <typename SampleHeightFn>
 inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
                                 const Mathematics::Vector3& aabbMin,
@@ -50,25 +48,20 @@ inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
                                 float32 tMax, SampleHeightFn&& sampleHeight,
                                 float32& outT, Mathematics::Vector3& outPos)
 {
-    const float32 o[3] = {ray.origin.x, ray.origin.y, ray.origin.z};
-    const float32 d[3] = {ray.direction.x, ray.direction.y, ray.direction.z};
-    const float32 lo[3] = {aabbMin.x, aabbMin.y, aabbMin.z};
-    const float32 hi[3] = {aabbMax.x, aabbMax.y, aabbMax.z};
-
     // Ray-AABB slab clip -> [tEnter, tExit], clamped to [0, tMax].
     constexpr float32 kParallelEps = 1e-8f;
     float32 tEnter = 0.0f;
     float32 tExit = tMax;
-    for (int a = 0; a < 3; ++a)
+    for (std::size_t a = 0; a < 3; ++a)
     {
-        if (std::abs(d[a]) < kParallelEps)
+        if (std::abs(ray.direction[a]) < kParallelEps)
         {
-            if (o[a] < lo[a] || o[a] > hi[a])
+            if (ray.origin[a] < aabbMin[a] || ray.origin[a] > aabbMax[a])
                 return false; // parallel to this slab and outside it: no intersection
             continue;
         }
-        float32 t0 = (lo[a] - o[a]) / d[a];
-        float32 t1 = (hi[a] - o[a]) / d[a];
+        float32 t0 = (aabbMin[a] - ray.origin[a]) / ray.direction[a];
+        float32 t1 = (aabbMax[a] - ray.origin[a]) / ray.direction[a];
         if (t0 > t1)
             std::swap(t0, t1);
         tEnter = std::max(tEnter, t0);
@@ -80,10 +73,6 @@ inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
     const float32 span = tExit - tEnter;
     const float32 stepSize = span / static_cast<float32>(kTerrainMarchSteps);
 
-    auto pointAt = [&](float32 t) {
-        return Mathematics::Vector3(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t);
-    };
-
     // Coarse march: first sample whose ray height is at/below the surface brackets the hit.
     for (uint32 i = 0; i <= kTerrainMarchSteps; ++i)
     {
@@ -91,7 +80,7 @@ inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
         if (t > tExit)
             break;
 
-        const Mathematics::Vector3 p = pointAt(t);
+        const Mathematics::Vector3 p = ray.origin + ray.direction * t;
         float32 surfY;
         if (!sampleHeight(p.x, p.z, surfY))
             continue; // outside the footprint / non-resident tile: not a crossing here
@@ -104,7 +93,7 @@ inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
         for (uint32 r = 0; r < kTerrainMarchRefineIters; ++r)
         {
             const float32 mid = (loT + hiT) * 0.5f;
-            const Mathematics::Vector3 m = pointAt(mid);
+            const Mathematics::Vector3 m = ray.origin + ray.direction * mid;
             float32 mh;
             if (!sampleHeight(m.x, m.z, mh))
             {
@@ -117,163 +106,142 @@ inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
                 hiT = mid;
         }
         outT = (loT + hiT) * 0.5f;
-        outPos = pointAt(outT);
+        outPos = ray.origin + ray.direction * outT;
         return true;
     }
     return false;
 }
 
-// Coarse samples along the chord a ray traverses INSIDE the reference sphere, plus the
-// bisection that closes the bracket. The chord is at most 2 * radius long, so on the 2 km test
-// planet the coarse step is under 8 m against the ~100 m arc wavelength of the relief's
-// fastest fBM octave (frequency * lacunarity^3 at the shipped four octaves) — roughly thirteen
-// samples across the smallest procedural feature. A sculpt dab narrower than the step can be
-// stepped over; 16 halvings place a bracketed crossing within a tenth of a millimetre.
+// The chord march takes 512 coarse samples inside the reference sphere, then halves the first bracket. A coarse step
+// is up to min(2 radius, reach) / 512, so the march can step over a feature narrower than that. 32 halvings in
+// double close the bracket to 6 micrometers for a chord of 2 Earth radii.
 inline constexpr uint32 kPlanetChordMarchSteps = 512u;
-inline constexpr uint32 kPlanetChordRefineIters = 16u;
+inline constexpr uint32 kPlanetChordRefineIters = 32u;
 
-// First crossing of the DISPLACED planet surface along [0, tEnd]. The signed gap
-// |p(t)| - (radius + height(p(t))) is positive above the ground and negative below it, so the
-// first non-positive coarse sample brackets the crossing and bisection closes it. `d` must be
-// unit and `outT` is in unit-direction units. False when the whole span stays above the
-// ground, and false when the origin is already below it (there is no surface ahead of a ray
-// that starts underground).
-template <typename HeightFn>
-inline bool MarchPlanetChordSurface(const Mathematics::Vector3& o, const Mathematics::Vector3& d,
-                                    float32 radius, float32 tEnd, HeightFn& heightAboveRadius,
-                                    float32& outT)
+namespace Detail
 {
-    if (!(tEnd > 0.0f))
+// The signed gap |p| - (radius + height(p)) at p = origin + direction * t, in double: positive above the displaced
+// ground. The height takes p, rounded to 32 bits, as its direction from the center.
+template <typename HeightFn>
+inline float64 PlanetSurfaceGap(const Mathematics::Vector3F64& origin, const Mathematics::Vector3F64& direction,
+                                float64 radius, HeightFn& heightAboveRadius, float64 t)
+{
+    const Mathematics::Vector3F64 point = origin + direction * t;
+    const Mathematics::Vector3 heightDirection(point);
+    return point.Length() - (radius + heightAboveRadius(heightDirection.x, heightDirection.y, heightDirection.z));
+}
+} // namespace Detail
+
+// The first crossing of the displaced planet surface along [0, tEnd], in double about the planet's center: the first
+// coarse sample on or below the ground brackets it, and bisection closes it. `direction` is unit and `outT` is in units
+// of `direction`. False when the span stays above the ground, or when the origin is already below the ground.
+template <typename HeightFn>
+inline bool MarchPlanetChordSurface(const Mathematics::Vector3F64& origin, const Mathematics::Vector3F64& direction,
+                                    float64 radius, float64 tEnd, HeightFn& heightAboveRadius,
+                                    float64& outT)
+{
+    if (!(tEnd > 0.0))
         return false;
 
-    auto surfaceGap = [&](float32 t) {
-        const float32 px = o.x + d.x * t;
-        const float32 py = o.y + d.y * t;
-        const float32 pz = o.z + d.z * t;
-        const float32 len = std::sqrt(px * px + py * py + pz * pz);
-        return len - (radius + heightAboveRadius(px, py, pz));
-    };
-
-    if (surfaceGap(0.0f) <= 0.0f)
+    if (Detail::PlanetSurfaceGap(origin, direction, radius, heightAboveRadius, 0.0) <= 0.0)
         return false;
 
-    const float32 stepSize = tEnd / static_cast<float32>(kPlanetChordMarchSteps);
-    float32 loT = 0.0f;
+    const float64 stepSize = tEnd / static_cast<float64>(kPlanetChordMarchSteps);
+    float64 loT = 0.0;
     for (uint32 i = 1; i <= kPlanetChordMarchSteps; ++i)
     {
-        const float32 t = stepSize * static_cast<float32>(i);
-        if (surfaceGap(t) > 0.0f)
+        const float64 t = stepSize * static_cast<float64>(i);
+        if (Detail::PlanetSurfaceGap(origin, direction, radius, heightAboveRadius, t) > 0.0)
         {
             loT = t; // still above the surface: keep marching
             continue;
         }
 
-        float32 hiT = t;
+        float64 hiT = t;
         for (uint32 r = 0; r < kPlanetChordRefineIters; ++r)
         {
-            const float32 mid = (loT + hiT) * 0.5f;
-            if (surfaceGap(mid) > 0.0f)
+            const float64 mid = (loT + hiT) * 0.5;
+            if (Detail::PlanetSurfaceGap(origin, direction, radius, heightAboveRadius, mid) > 0.0)
                 loT = mid;
             else
                 hiT = mid;
         }
-        outT = (loT + hiT) * 0.5f;
+        outT = (loT + hiT) * 0.5;
         return true;
     }
     return false;
 }
 
-// Ray -> spherical (planet) terrain surface. The planet is a sphere of `radius` centred at
-// the WORLD origin: cbt_kernels.comp builds every sphere vertex as dir * (radius + height)
-// with no entity offset, so the entity's transform does not move it. `heightAboveRadius(dx,
-// dy, dz)` returns metres above `radius` at a (not necessarily unit) world direction. That
-// height is SIGNED — the drawn ground dips into valleys below the reference sphere as readily
-// as it rises into peaks above it — which is what splits the solve in two:
-//
-//   * Origin OUTSIDE the reference sphere: the analytic near root — the entry point on the
-//     REFERENCE sphere, which ignores relief — seeds RefinePlanetHit, a six-iteration fixed
-//     point that at each step evaluates the height at its CURRENT point and re-solves the near
-//     root of the sphere of radius + that height. Away from grazing incidence, wherever that
-//     corrected sphere stays reachable, the iteration converges onto the displaced surface. It
-//     fails two ways:
-//       - Over ground that dips BELOW the reference radius the corrected sphere is the smaller
-//         one, and a shallow ray misses it: the discriminant goes negative on the first
-//         iteration, the loop breaks, and the seed is returned unchanged — a hit ON the
-//         reference sphere, short of the drawn ground.
-//       - At GRAZING incidence the fixed point does not converge within the six iterations: no
-//         discriminant goes negative, and the loop stops wherever its last step lands — tens of
-//         metres off the reference sphere and the drawn surface alike.
-//   * Origin INSIDE it — any camera below the reference radius, which is the ordinary pose for
-//     a camera near the surface over a valley — the analytic solve has NO near root: its only
-//     non-negative root is where the ray leaves the sphere on the far side of the planet.
-//     Seeding a refinement there answers with the opposite hemisphere. The ground in front of
-//     the camera is found by marching the interior chord for the first surface crossing.
-//
-// Measured (TerrainPickingRayTests) against a dense march of the drawn surface:
-//   * Discriminant break: a camera 0.5 m above the reference sphere over a 56.11 m valley,
-//     looking 10 degrees down, reports a hit 2.89 m out, on the reference sphere — the drawn
-//     ground is 339.60 m ahead, so the pick is 336.71 m short. The failure is a wrong hit, not
-//     a miss: nothing downstream can tell it apart from a good one.
-//   * Non-convergence: over a 32-azimuth sweep of the visible disc from a 1.5 R orbit the worst
-//     positional error is 175.19 m, nearly twice the relief envelope, at 94.9% of the
-//     silhouette — a ray that runs all six iterations and stops off both spheres.
-//   * No seed: a near-limb ray that clears the reference sphere but would graze a relief peak
-//     has no analytic root at all and reports nothing: 33 of 3937 drawn rays in that sweep.
-// The inside branch has a miss of its own: the chord march stops where the ray leaves the
-// reference sphere, so ground standing above that radius further along the ray is not found.
-//
-// `tMax` caps the search (e.g. a closer mesh's hit). Direction need not be unit; `outT` is in
-// the ray's own parameter units, consistent with `tMax`. `outNormal` is the outward radial
-// direction at the hit.
+// Ray -> the displaced surface of a planet of `radius`, in double about its center: `origin` is from the center and
+// `direction` is not zero. Outside the reference sphere it refines the near root; inside, it marches the chord.
+// `outT` is in the ray's units and below `tMax`; `outOffset` is the hit from the center.
 template <typename HeightFn>
-inline bool SolvePlanetSurfaceHit(const Mathematics::Ray3D& ray, float32 radius, float32 tMax,
-                                  HeightFn&& heightAboveRadius, float32& outT,
-                                  Mathematics::Vector3& outPos, Mathematics::Vector3& outNormal)
+inline bool SolvePlanetSurfaceHit(const Mathematics::Vector3F64& origin, const Mathematics::Vector3& direction,
+                                  float32 radius, float32 tMax, HeightFn&& heightAboveRadius, float32& outT,
+                                  Mathematics::Vector3F64& outOffset, Mathematics::Vector3& outNormal)
 {
     if (!(radius > 0.0f))
         return false;
-    const float32 dirLen = ray.direction.Length();
-    if (!(dirLen > 0.0f))
+    const Mathematics::Vector3F64 rayDirection(direction);
+    const float64 directionLength = rayDirection.Length();
+    if (!(directionLength > 0.0))
         return false;
 
-    const Mathematics::Vector3 o = ray.origin;
-    const Mathematics::Vector3 d = ray.direction.Normalize();
-    const float32 b = Mathematics::Vector3::Dot(o, d);
-    const float32 c = Mathematics::Vector3::Dot(o, o) - radius * radius;
-    const float32 disc = b * b - c;
-    if (disc < 0.0f)
+    const Mathematics::Vector3F64 unitDirection = rayDirection / directionLength;
+    const float64 sphereRadius = radius;
+    const float64 halfB = Mathematics::Vector3F64::Dot(origin, unitDirection);
+    const float64 offsetSquaredBeyondRadius =
+        Mathematics::Vector3F64::Dot(origin, origin) - sphereRadius * sphereRadius;
+    const float64 discriminant = halfB * halfB - offsetSquaredBeyondRadius;
+    if (discriminant < 0.0)
         return false;
-    const float32 sq = std::sqrt(disc);
+    const float64 root = std::sqrt(discriminant);
 
-    float32 tUnit = 0.0f;
-    if (c > 0.0f)
+    float64 tUnit = 0.0;
+    if (offsetSquaredBeyondRadius > 0.0)
     {
         // Outside the reference sphere. A negative near root here means the whole sphere is
-        // behind the origin (sq < |b| when c > 0, so the far root is negative too).
-        tUnit = -b - sq;
-        if (tUnit < 0.0f)
+        // behind the origin (root < |halfB| outside the sphere, so the far root is negative too).
+        tUnit = -halfB - root;
+        if (tUnit < 0.0)
             return false;
-        CBTTerrain::RefinePlanetHit(o, d, radius, heightAboveRadius, tUnit);
+        CBTTerrain::RefinePlanetHit(origin, unitDirection, sphereRadius, heightAboveRadius, tUnit);
     }
     else
     {
         // Inside (or on) the reference sphere: march the chord up to where the ray leaves it,
         // capped by the caller's reach so the walk is never longer than the useful range.
-        const float32 tExit = -b + sq;
-        const float32 tEnd = std::min(tExit, tMax * dirLen);
-        if (!MarchPlanetChordSurface(o, d, radius, tEnd, heightAboveRadius, tUnit))
+        const float64 tExit = -halfB + root;
+        const float64 tEnd = std::min(tExit, static_cast<float64>(tMax) * directionLength);
+        if (!MarchPlanetChordSurface(origin, unitDirection, sphereRadius, tEnd, heightAboveRadius, tUnit))
             return false;
     }
 
     // The solve ran on a unit direction; report t in the caller's ray units so it is
     // comparable with `tMax` and with the planar march's t.
-    const float32 t = tUnit / dirLen;
-    if (t < 0.0f || t >= tMax)
+    const float64 t = tUnit / directionLength;
+    if (t < 0.0 || t >= tMax)
         return false;
 
-    outT = t;
-    outPos = Mathematics::Vector3(o.x + d.x * tUnit, o.y + d.y * tUnit, o.z + d.z * tUnit);
-    outNormal = outPos.Normalize();
+    outT = static_cast<float32>(t);
+    outOffset = origin + unitDirection * tUnit;
+    outNormal = Mathematics::Vector3(outOffset.Normalize());
+    return true;
+}
+
+/// SolvePlanetSurfaceHit for a planet centered at `center` (world meters): the ray's origin is taken from the center
+/// in double, and `outPos` is the center plus the solved offset, added in double. `heightAboveRadius` takes directions
+/// from the center, rounded to 32 bits. `outNormal` is the outward radial direction at the hit.
+template <typename HeightFn>
+inline bool SolvePlanetWorldHit(const Mathematics::WorldRay& ray, const Mathematics::WorldPosition& center,
+                                float32 radius, float32 tMax, HeightFn&& heightAboveRadius, float32& outT,
+                                Mathematics::WorldPosition& outPos, Mathematics::Vector3& outNormal)
+{
+    Mathematics::Vector3F64 offset;
+    if (!SolvePlanetSurfaceHit(ray.Origin.ExactOffsetFrom(center), ray.Direction, radius, tMax, heightAboveRadius,
+                               outT, offset, outNormal))
+        return false;
+    outPos = center + offset;
     return true;
 }
 
@@ -288,13 +256,10 @@ struct DrawnPlanetHeight
     float32 operator()(float32 dx, float32 dy, float32 dz);
 };
 
-// Cast a ray against the active terrain in the world and return the closest hit, refined to
-// the surface. Planar terrains are marched over their heightfield footprint; the spherical
-// (planet) domain is solved against the displaced sphere the CBT renderer draws. A spherical
-// terrain is never tested against its residual planar heightfield — that footprint is not
-// drawn, so presenting it as a pick target would be a phantom. `maxDistance` bounds the ray
-// length; hits beyond it are not reported.
-bool RaycastTerrain(const Mathematics::Ray3D& ray,
+// Casts `ray` at the terrain and returns the closest hit within `maxDistance`. A planar terrain is marched
+// in the frame of the ray's exact origin. A planet is solved in the frame of its center against the
+// displaced sphere it draws, never against its residual heightfield, which is not drawn.
+bool RaycastTerrain(const Mathematics::WorldRay& ray,
                     GameEngine::ECS::World& world,
                     float32 maxDistance,
                     TerrainPickHit& outHit);

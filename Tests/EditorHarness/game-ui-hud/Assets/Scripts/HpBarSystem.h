@@ -112,10 +112,10 @@ struct HpBarSystem : GameEngine::ECS::SystemBase
             [&](ECS::EntityHandle e, const Components::UIDocument&) {
             if (m_ButtonInstanceId != 0)
                 return;
-            UIElement* button = FindInDocument(e.id, "damage-btn"_sid);
+            UIElement* button = FindInDocument(e.Bits(), "damage-btn"_sid);
             if (!button)
                 return;
-            m_EntityId = e.id;
+            m_EntityId = e.Bits();
             ApplyHp(m_EntityId, *m_Hp);
             auto hp = m_Hp;
             const uint64_t entityId = m_EntityId;

@@ -692,11 +692,11 @@ NdcXYW ProjectNdc(const Matrix4x4& vp, const Vector3& p)
 	return NdcXYW{c.x * invW, c.y * invW, c.w, c.z * invW};
 }
 
-// The slice corners' light-NDC rectangle {xMin, yMin, xMax, yMax}: the caster
+// The slice corners' light-NDC rectangle (xMin, yMin, xMax, yMax) in (x, y, z, w): the caster
 // footprint of a cascade fitted to that slice.
-std::array<float, 4> SliceFootprintNdc(const Matrix4x4& vp, const Vector3 corners[8])
+Vector4 SliceFootprintNdc(const Matrix4x4& vp, const Vector3 corners[8])
 {
-	std::array<float, 4> rect{1e30f, 1e30f, -1e30f, -1e30f};
+	Vector4 rect{1e30f, 1e30f, -1e30f, -1e30f};
 	for (int i = 0; i < 8; ++i)
 	{
 		const NdcXYW n = ProjectNdc(vp, corners[i]);
@@ -720,7 +720,7 @@ TEST(ShadowCasterReductionTests, TightenedPlanesKeepEveryReceiverVisibleCaster)
 
 	Vector4 planes[6]{};
 	ExtractFrustumPlanes(fit.VP, planes);
-	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners).data(), fit.HalfExtent,
+	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners), fit.HalfExtent,
 	                                                 kP2TestSlack, planes);
 
 	// Every visible slice corner is a receiver — it must survive the tightened
@@ -753,7 +753,7 @@ TEST(ShadowCasterReductionTests, TighteningIsStrictSubsetAndCullsOutsideFootprin
 	ExtractFrustumPlanes(fit.VP, original);
 	Vector4 tightened[6];
 	std::memcpy(tightened, original, sizeof(original));
-	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners).data(), fit.HalfExtent,
+	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners), fit.HalfExtent,
 	                                                 kP2TestSlack, tightened);
 
 	// Footprint NDC AABB (what the corners project to inside the [-1,1] box).
@@ -806,7 +806,7 @@ TEST(ShadowCasterReductionTests, RandomCasterPropertyRespectsFootprint)
 
 	Vector4 tightened[6]{};
 	ExtractFrustumPlanes(fit.VP, tightened);
-	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners).data(), fit.HalfExtent,
+	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners), fit.HalfExtent,
 	                                                 kP2TestSlack, tightened);
 
 	float fxMin = 1e30f, fxMax = -1e30f, fyMin = 1e30f, fyMax = -1e30f;
@@ -874,7 +874,7 @@ TEST(ShadowCasterReductionTests, DegenerateExtentLeavesFullFrustumUntouched)
 
 	// Zero ortho extent is degenerate — the tightening must no-op (never
 	// over-cull), leaving the original full-frustum planes verbatim.
-	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners).data(), 0.0f,
+	ShadowMapRenderFeature::TightenCascadeSidePlanes(fit.VP, SliceFootprintNdc(fit.VP, corners), 0.0f,
 	                                                 kP2TestSlack, planes);
 	for (int i = 0; i < 6; ++i)
 	{

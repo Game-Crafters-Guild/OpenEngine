@@ -4,30 +4,26 @@
 
 #include "Rendering/ShaderGraph/SgTagParser.h"
 
+#include "Types/StringUtils.h"
+
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace GameEngine {
 namespace Graph {
 namespace {
 
-std::string TrimCopy(std::string_view text)
-{
-    std::size_t begin = 0;
-    while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r'))
-        ++begin;
-    std::size_t end = text.size();
-    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r'))
-        --end;
-    return std::string(text.substr(begin, end - begin));
-}
+// The bytes cut from each end of a comment line: space, tab and carriage return. A vertical tab or a
+// form feed stays part of the line, so a fence marker followed by one does not match.
+constexpr std::string_view kCommentLineBlanks = " \t\r";
 
 std::string StripCommentPrefix(std::string_view line)
 {
-    const std::string trimmed = TrimCopy(line);
-    if (trimmed.rfind("//", 0) != 0)
-        return trimmed;
-    std::string_view body = std::string_view(trimmed).substr(2);
+    const std::string_view trimmed = TrimAnyOfView(line, kCommentLineBlanks);
+    if (!trimmed.starts_with("//"))
+        return std::string(trimmed);
+    std::string_view body = trimmed.substr(2);
     if (!body.empty() && body.front() == ' ')
         body.remove_prefix(1);
     return std::string(body);
@@ -37,11 +33,9 @@ std::string StripCommentPrefix(std::string_view line)
 
 std::optional<std::string> ExtractAuthoringJson(std::string_view comments)
 {
-    std::istringstream stream{std::string(comments)};
-    std::string line;
     bool inFence = false;
     std::string json;
-    while (std::getline(stream, line))
+    for (const std::string_view line : Split(comments, '\n'))
     {
         const std::string body = StripCommentPrefix(line);
         if (!inFence)

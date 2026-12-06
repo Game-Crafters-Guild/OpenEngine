@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -45,8 +46,11 @@ struct AgentTurnRequest
     std::string SystemPrompt;
     /// The conversation before this turn, oldest first. Must outlive RunTurn().
     std::span<const ConversationMessage> History;
-    /// The user's new message.
+    /// The user's new message, its text files included (ConversationMessage::SentText).
     std::string UserText;
+    /// The images sent with the new message; earlier messages resend their text alone. Only
+    /// providers that send images read it. Must outlive RunTurn().
+    std::span<const PromptFile> Images;
     /// The model to answer with, as named in settings; empty selects the provider's default.
     std::string Model;
     /// The reasoning effort to answer with, one of the levels the provider offers
@@ -132,6 +136,16 @@ struct ProviderCapabilities
     bool NeedsKey = false;
     /// The provider can call the editor's tools.
     bool CanActWithTools = false;
+    /// The provider sends images (AgentTurnRequest::Images); a prompt with an image is refused
+    /// over a provider that does not (PromptFiles::ImageRefusal).
+    bool SendsImages = false;
+    /// The provider's program runs in the project's folder and opens an image of the project
+    /// itself: such an image goes as its `<image>` tag alone, by its project path, and no limit of
+    /// the Claude API applies to it (PromptFiles::SentAsBytes).
+    bool OpensProjectImages = false;
+    /// The provider's program runs in the project's folder and can read its files itself, so a
+    /// `<folder>` tag in a prompt leads it somewhere (PromptFiles::FoldersSendRefusal).
+    bool ReadsProjectFiles = false;
 };
 
 /// How a tool call the provider reported ended in an error.
@@ -191,6 +205,11 @@ public:
     /// The steps CheckSetup() runs, in check order, each Waiting with what it checks as its
     /// Found: a surface lists every step before the first one ends.
     virtual std::vector<SetupStep> SetupPlan() const = 0;
+    /// The failed step that shows without a start of a program or a request: no program at the
+    /// executable, which is looked up in `pathFolders` when it is a bare name, or no API key.
+    /// Nullopt when nothing is found wrong. Reads files or the key store: call it off the UI thread.
+    virtual std::optional<SetupStep> FindSetupProblemWithoutRunning(
+        std::span<const std::filesystem::path> pathFolders) const = 0;
 
     /// Runs one turn and blocks until it ends, reporting through `events`; every
     /// outcome, failure included, ends with one OnFinished(). Polls `cancel` and ends

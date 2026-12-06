@@ -10,6 +10,7 @@
 namespace GameEngine::ECS
 {
 class SystemScheduleBuilder;
+class World;
 }
 
 namespace GameEngine::Engine::Renderer
@@ -42,6 +43,16 @@ public:
 
     virtual void RegisterEngineComponents() {}
     virtual void RegisterSceneSchemas() {}
+
+    /// Registers this plugin's component hooks on `world`.
+    /// EngineCore calls this on the main thread at a quiescent world boundary for the primary world
+    /// (the only engine world driven by RenderingLoop with plugin systems): when the primary world is
+    /// created, when the rendering loop is enabled on an existing primary world, and when an enabled
+    /// plugin registers or reloads late. Callers hosting plugin systems on another world call it for
+    /// that world too. Implementations may install or replace hooks on `world` (retaining their
+    /// ScopedSubscription handles until OnRuntimeShutdown) and must not mutate `world` structure or
+    /// hold a raw World pointer past OnRuntimeShutdown. A second call for the same world replaces the first.
+    virtual void RegisterWorldHooks(ECS::World& /*world*/) {}
     virtual void RegisterRenderPipelineNodes(EnginePluginContext& /*context*/) {}
     virtual void AddSystemsToSchedule(ECS::SystemScheduleBuilder& /*builder*/,
                                       EnginePluginContext& /*context*/) {}
@@ -124,6 +135,9 @@ public:
 
     void RegisterEngineComponents();
     void RegisterSceneSchemas();
+
+    /// Dispatches IEnginePlugin::RegisterWorldHooks(`world`) to every enabled plugin. Main thread only.
+    void RegisterWorldHooks(ECS::World& world);
     void RegisterRenderPipelineNodes(EnginePluginContext& context);
     void OnRuntimeInitialized(EnginePluginContext& context);
     void OnRuntimeShutdown();

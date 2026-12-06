@@ -108,20 +108,22 @@ TEST(DropdownOptionIconsTests, EveryStylesheetRuleIsDeclaredByAField)
 
 TEST(DropdownOptionIconsTests, EveryRuleNamesTheFileItsClassIsNamedAfter)
 {
-    // One stem per option: `.dropdown-icon--<stem>` means `<stem>.svg`. Uniform
-    // by rule rather than by memory, so a reader never has to open the sheet to
-    // learn which file a class is.
+    // A rule under Icons/Dropdown names the file of its class's stem. A rule may
+    // instead name an editor icon outside Icons/Dropdown that means the option.
     const std::string sheet = ReadEditorFile(kOptionIconStylesheet);
     ASSERT_FALSE(sheet.empty()) << kOptionIconStylesheet << " did not read";
 
     static const std::regex rule(
-        R"RX(\.dropdown-icon--([a-z0-9-]+)\s*\{[^}]*url\("editor:Icons/Dropdown/([^"]+)\.svg"\))RX");
+        R"RX(\.dropdown-icon--([a-z0-9-]+)\s*\{[^}]*url\("editor:Icons/(Dropdown/)?([^"/]+)\.svg"\))RX");
     int checked = 0;
     for (auto it = std::sregex_iterator(sheet.begin(), sheet.end(), rule);
          it != std::sregex_iterator(); ++it)
     {
-        EXPECT_EQ((*it)[1].str(), (*it)[2].str())
-            << "class stem and file stem differ in " << kOptionIconStylesheet;
+        if ((*it)[2].matched)
+        {
+            EXPECT_EQ((*it)[1].str(), (*it)[3].str())
+                << "class stem and file stem differ in " << kOptionIconStylesheet;
+        }
         ++checked;
     }
     EXPECT_EQ(checked, static_cast<int>(IconClassesIn(sheet).size()))

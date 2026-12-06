@@ -4,6 +4,7 @@
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Types/Types.h"
 
@@ -46,8 +47,8 @@ struct ShadowReceiverMeasurement
     /// Recorded when the reduce is declared; travels with its readback slot.
     struct Context
     {
-        /// World-space position and unit view basis of the measuring camera.
-        Mathematics::Vector3 CameraPosition{};
+        /// The exact eye (CameraEye) and the unit view basis of the measuring camera.
+        Mathematics::WorldPosition CameraEye{};
         Mathematics::Vector3 CameraRight{};
         Mathematics::Vector3 CameraUp{};
         Mathematics::Vector3 CameraForward{};

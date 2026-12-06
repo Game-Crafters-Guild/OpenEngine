@@ -3,10 +3,12 @@
 #include "Assets/ParserRegistry.h"
 #include "Assets/SceneAsset.h"
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <vector>
 
 namespace GameEngine
 {
@@ -39,19 +41,9 @@ class SceneAssetParser final : public AssetParser
 
     int GetPriority() const override { return 30; }
 
-    // Walk the .scene INI text and emit SceneEntityComponent dep edges. Each
-    // `Component.field = "<guid>"` line under an `[entity id="..."]` section
-    // becomes one edge with FieldLocator "entities[<id>].Component.field"; under
-    // a `[prefab id="..." source="..."]` instance section, "prefabs[<id>]...".
-    // Path-form values (rare in scenes today, but allowed) become path-form
-    // edges and resolve at query time. Each `[resource id="..." ...]` header,
-    // which names a prefab the scene's instances spawn or an asset a `#id`
-    // field value uses, becomes a SceneResource edge with FieldLocator
-    // "resources[<id>]". A header or `[path=... guid=...]` value that carries
-    // both a GUID and a path becomes two edges, as the load falls back to the
-    // path when the GUID is unknown. In a .prefab every edge is a PrefabComponent
-    // edge instead: its components' asset references, and its [resource] headers,
-    // which name its nested prefabs and a variant's base.
+    // One edge per asset reference of an [entity] or [prefab] instance field, per [resource] header and per
+    // [include] header; a reference with both a GUID and a path gives two edges. A .prefab's field and
+    // [resource] edges are PrefabComponent edges; an [include] edge holds the absolute path the load reads.
     bool ExtractDependencies(const GUID& referrer,
                              const AssetMetadata& metadata,
                              DepEdgeSink& sink) const override;
@@ -61,6 +53,27 @@ class SceneAssetParser final : public AssetParser
     // [entity ...] or [prefab ...] instance section, read as ExtractDependencies
     // reads them.
     static void CollectComponentNames(std::string_view body, std::unordered_set<std::string>& outNames);
+
+    // One asset reference of a scene text field: its GUID, its path, or both, as written. A `#id` value
+    // reads as its [resource] header's. Both empty for no reference or a null GUID.
+    struct AssetReferenceText
+    {
+        std::string Guid;
+        std::string Path;
+    };
+    // The MeshRenderer fields of one entity, or of one prefab override address, in a .scene or .prefab body.
+    struct MeshRendererRecord
+    {
+        AssetReferenceText Model;
+        std::string Primitive; // a `meshPrimitive` name: the entity draws an engine primitive, not a model
+        uint32_t MeshId = 0;
+        std::string MeshName;
+        uint64_t MeshNameHash = 0; // the submesh selector saved as a hash when its name was not known
+        AssetReferenceText Material;
+    };
+    // Every [entity ...] or [prefab ...] instance section of `body` (and every override address in it) that
+    // assigns a MeshRenderer model or material, in file order.
+    static std::vector<MeshRendererRecord> ReadMeshRendererRecords(std::string_view body);
 
     // A .scene or .prefab body without the lines of the components `isEditorOnly`
     // names: every `Component.field = value` line of such a component under an [entity ...]

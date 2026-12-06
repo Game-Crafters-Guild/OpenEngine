@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <iterator>
+#include <limits>
 
 namespace GameEngine::PageStreaming
 {
@@ -21,18 +23,23 @@ namespace
 // for a reader that reads the record every frame.
 constexpr std::size_t kCpuChangeRecordLength = 4096;
 
-// True when `commit` names page `page`: the page is of its level or coarser and reads its rect, with the
-// samples up to `marginSamples` past its owned area (PageReadsLevel0Rect).
-bool CommitNames(const PageStoreCommit& commit, const PageAddress& page, uint32 marginSamples)
+// `value` limited to the range of a uint32.
+uint32 ClampToUint32(int64 value)
 {
-    return page.Level >= commit.Level && PageReadsLevel0Rect(page, commit.Level0Rect, marginSamples);
+    return static_cast<uint32>(std::clamp<int64>(value, 0, std::numeric_limits<uint32>::max()));
 }
 
-// True when one of `commits` names page `page` of a plane stream, which reads its apron.
-bool AnyCommitNames(std::span<const PageStoreCommit> commits, const PageAddress& page)
+// The level-0 samples page `page` owns, clamped to `level0`.
+PageSampleRect PageOwnedLevel0Rect(const PageAddress& page, const PageStoreLevel& level0)
 {
-    return std::ranges::any_of(commits, [&page](const PageStoreCommit& commit)
-                               { return CommitNames(commit, page, kPageApronSamples); });
+    const uint64 firstX = (uint64{page.X} * kPageOwnedSamples) << page.Level;
+    const uint64 firstZ = (uint64{page.Z} * kPageOwnedSamples) << page.Level;
+    const uint64 lastX = ((uint64{page.X + 1u} * kPageOwnedSamples) << page.Level) - 1u;
+    const uint64 lastZ = ((uint64{page.Z + 1u} * kPageOwnedSamples) << page.Level) - 1u;
+    return PageSampleRect{static_cast<uint32>(std::min<uint64>(firstX, level0.SamplesX - 1u)),
+                          static_cast<uint32>(std::min<uint64>(firstZ, level0.SamplesZ - 1u)),
+                          static_cast<uint32>(std::min<uint64>(lastX, level0.SamplesX - 1u)),
+                          static_cast<uint32>(std::min<uint64>(lastZ, level0.SamplesZ - 1u))};
 }
 
 std::span<const PageStoreLevel> LevelsOf(const PageSource& source)
@@ -97,37 +104,64 @@ uint64 PageKey(const PageAddress& address)
 }
 
 // The one order of wanted pages: pinned first, then nearest, then coarsest (a parent's footprint
-// holds its child's, so it is never farther, and the level breaks the tie).
+// holds its child's, so it is never farther, and the level breaks the tie). Pages equal in the three
+// go by stream, then by page, so the walk order of the streams never decides.
 bool LoadsBefore(const PageWant& a, const PageWant& b)
 {
     if (a.Pinned != b.Pinned)
         return a.Pinned;
     if (a.Distance != b.Distance)
         return a.Distance < b.Distance;
-    return a.Address.Level > b.Address.Level;
+    if (a.Address.Level != b.Address.Level)
+        return a.Address.Level > b.Address.Level;
+    if (a.Stream != b.Stream)
+        return a.Stream < b.Stream;
+    return a.Address < b.Address;
 }
 
 } // namespace
 
-PageResidencyManager::PageResidencyManager(JobSystem::WorkStealingThreadPool* pool, AssetIOService* io,
-                                           const PageResidencyBudget& budget, PageFetchClock clock)
+PageResidencyManager::PageResidencyManager(FileSystem::FileReadQueue* reads, const PageResidencyBudget& budget,
+                                           PageFetchClock clock)
     : m_Budget(budget)
     , m_Clock(std::move(clock))
-    , m_Fetcher(pool, io, budget.LoadsInFlight)
+    , m_Fetcher(reads, budget.LoadsInFlight)
 {
     m_Drained.reserve(budget.LoadsInFlight); // every load in flight can end between two Updates
 }
 
 PageResidencyManager::~PageResidencyManager()
 {
-    for (auto& [id, stream] : m_Streams)
-        stream.Cancel->store(true);
+    for (auto& [id, state] : m_Streams)
+        state->Cancel->store(true);
 }
 
 void PageResidencyManager::ConfigureField(uint32 field, uint32 slotCount, uint32 framesInFlight, float32 fadeSeconds)
 {
     m_Fields[field].Configure(slotCount, framesInFlight, fadeSeconds);
+    m_FieldLoads.GetOrInsert(field); // a restart keeps its loads in flight: they end as the others do
+    // An empty pool with an empty window: each page its streams want waits again from the next rebuild.
+    for (auto& [id, state] : m_Streams)
+        if (state->Field == field)
+            state->Waits.clear();
     m_CandidatesStale = true; // what each field can place changed
+}
+
+void PageResidencyManager::RecordWaits(bool record)
+{
+    if (record == m_RecordWaits)
+        return;
+    m_RecordWaits = record;
+    m_StartWaits = record;
+    m_WaitsRecordedSince.reset();
+    // Off holds no wait and no memory for one. On empties each field's window; the next Update starts the waits.
+    for (auto& [id, state] : m_Streams)
+        state->Waits = std::vector<PageWait>{};
+    m_Waits = std::vector<PageWait>{};
+    m_NewWaits = std::vector<PageWait>{};
+    if (record)
+        for (auto& [field, cache] : m_Fields)
+            cache.ResetArrivals();
 }
 
 void PageResidencyManager::Configure(uint32 stream, uint32 field, PageSource source)
@@ -135,7 +169,7 @@ void PageResidencyManager::Configure(uint32 stream, uint32 field, PageSource sou
     assert(m_Fields.count(field) && "a stream's field is configured before the stream");
     assert(PlanesShareLattice(source) && "a stream's planes are on one lattice");
     Forget(stream);
-    Stream& state = m_Streams[stream];
+    Stream& state = *m_Streams.InsertOrAssign(stream, std::make_unique<Stream>());
     state.Source = std::move(source);
     state.Field = field;
     state.TopLevel = TopLevelOf(state.Source);
@@ -154,43 +188,45 @@ void PageResidencyManager::Configure(uint32 stream, uint32 field, PageSource sou
 
 void PageResidencyManager::Forget(uint32 stream)
 {
-    const auto it = m_Streams.find(stream);
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    if (found == nullptr)
         return;
+    const Stream& state = **found;
     // Its outstanding loads resolve as cancelled and are counted out of the budget as they drain.
-    it->second.Cancel->store(true);
-    m_CpuBytes -= static_cast<uint64>(it->second.Loaded.Size()) * it->second.PageBytes;
-    if (const auto field = m_Fields.find(it->second.Field); field != m_Fields.end())
+    state.Cancel->store(true);
+    m_CpuBytes -= static_cast<uint64>(state.Loaded.Size()) * state.PageBytes;
+    if (const auto field = m_Fields.find(state.Field); field != m_Fields.end())
         field->second.ReleaseStream(stream);
-    m_Streams.erase(it);
+    m_Streams.Erase(stream);
     m_CandidatesStale = true; // the candidate list names the forgotten stream
 }
 
 void PageResidencyManager::Request(uint32 stream, std::span<const PageWant> wanted)
 {
-    const auto it = m_Streams.find(stream);
-    assert(it != m_Streams.end() && "Request on a stream that was not configured");
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    assert(found != nullptr && "Request on a stream that was not configured");
+    if (found == nullptr)
         return;
+    Stream& state = **found;
     m_Stamped.assign(wanted.begin(), wanted.end());
     for (PageWant& want : m_Stamped)
     {
         want.Stream = stream;
-        want.Top = want.Address.Level >= it->second.TopLevel;
+        want.Top = want.Address.Level >= state.TopLevel;
     }
-    if (m_Stamped == it->second.Wanted)
+    if (m_Stamped == state.Wanted)
         return;
-    it->second.Wanted.swap(m_Stamped);
-    it->second.WantedChanged = true;
+    state.Wanted.swap(m_Stamped);
+    state.WantedChanged = true;
 }
 
 void PageResidencyManager::RequestCpu(uint32 stream, uint32 firstPinnedLevel, std::span<const PageAddress> windowPages)
 {
-    const auto it = m_Streams.find(stream);
-    assert(it != m_Streams.end() && "RequestCpu on a stream that was not configured");
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    assert(found != nullptr && "RequestCpu on a stream that was not configured");
+    if (found == nullptr)
         return;
-    Stream& state = it->second;
+    Stream& state = **found;
     // A CPU read runs on the frame thread, and a read of a store being baked waits on the bake.
     assert(state.Source.Planes.empty() && "RequestCpu on a stream over a PageStoreAccess: read its pages through Request, on workers");
     if (!state.Source.Planes.empty())
@@ -230,19 +266,19 @@ void PageResidencyManager::RequestCpu(uint32 stream, uint32 firstPinnedLevel, st
 
 CpuPageDirectory PageResidencyManager::CpuPages(uint32 stream) const
 {
-    const auto it = m_Streams.find(stream);
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    if (found == nullptr)
         return CpuPageDirectory{};
     // A read before the first RequestCpu gets an empty directory: every page is Missing.
-    assert((it->second.HasCpuDirectory || LevelsOf(it->second.Source).empty()) &&
+    assert(((*found)->HasCpuDirectory || LevelsOf((*found)->Source).empty()) &&
            "CpuPages before the stream's first RequestCpu: request the CPU pages first");
-    return DirectoryOf(it->second);
+    return DirectoryOf(**found);
 }
 
 std::span<const PageAddress> PageResidencyManager::CpuWindow(uint32 stream) const
 {
-    const auto it = m_Streams.find(stream);
-    return it == m_Streams.end() ? std::span<const PageAddress>{} : std::span<const PageAddress>(it->second.KeptCpuWindow);
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    return found == nullptr ? std::span<const PageAddress>{} : std::span<const PageAddress>((*found)->KeptCpuWindow);
 }
 
 CpuPageDirectory PageResidencyManager::DirectoryOf(const Stream& stream)
@@ -288,12 +324,18 @@ const PageCache& PageResidencyManager::FieldCache(uint32 field) const
     return m_Fields.at(field);
 }
 
+const PageCache* PageResidencyManager::FindFieldCache(uint32 field) const
+{
+    const auto it = m_Fields.find(field);
+    return it == m_Fields.end() ? nullptr : &it->second;
+}
+
 const std::vector<uint8>* PageResidencyManager::Bytes(uint32 stream, const PageAddress& address) const
 {
-    const auto it = m_Streams.find(stream);
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    if (found == nullptr)
         return nullptr;
-    const LoadedPage* page = it->second.Loaded.Find(address);
+    const LoadedPage* page = (*found)->Loaded.Find(address);
     return page ? page->Bytes.get() : nullptr;
 }
 
@@ -306,21 +348,24 @@ void PageResidencyManager::DrainCompletions(uint64 frameIndex)
         --m_InFlightCount; // every load started is counted out once, its stream alive or not
         if (done.Tag.Cpu)
             --m_CpuInFlightCount;
-        const auto it = m_Streams.find(done.Tag.Stream);
-        if (it == m_Streams.end())
+        else
+            --m_FieldLoads.Find(done.Tag.Field)->InFlight; // fields are never removed
+        const std::unique_ptr<Stream>* found = m_Streams.Find(done.Tag.Stream);
+        if (found == nullptr)
             continue; // a load of a stream since forgotten
+        Stream& stream = **found;
         if (done.Outcome.Bytes)
-            ++it->second.PagesProduced;
-        if (it->second.Epoch != done.Tag.Epoch)
+            ++stream.PagesProduced;
+        if (stream.Epoch != done.Tag.Epoch)
             continue; // a load of a stream since restarted
-        it->second.InFlight.Erase(done.Outcome.Address);
+        stream.InFlight.Erase(done.Outcome.Address);
         // A commit wrote the page after its load began: the page is fetched again.
-        if (it->second.OutdatedLoads.Erase(done.Outcome.Address))
+        if (stream.OutdatedLoads.Erase(done.Outcome.Address))
             continue;
         // Absent at an older version of a store being baked: the page is fetched again.
-        if (done.Outcome.Absent && done.Tag.SourceVersion != it->second.SourceVersion)
+        if (done.Outcome.Absent && done.Tag.SourceVersion != stream.SourceVersion)
             continue;
-        Land(it->second, frameIndex, done.Outcome);
+        Land(stream, frameIndex, done.Outcome);
     }
 }
 
@@ -330,8 +375,6 @@ void PageResidencyManager::Land(Stream& stream, uint64 frameIndex, PageFetchOutc
     {
         const bool inserted = !stream.Loaded.Contains(outcome.Address);
         LoadedPage& page = stream.Loaded.GetOrInsert(outcome.Address);
-        if (stream.Source.Store)
-            m_Fetcher.Reuse(std::move(page.Bytes)); // a reloaded page's old bytes
         page = LoadedPage{std::move(outcome.Bytes), std::max(page.LastWantedFrame, frameIndex)};
         assert(page.Bytes->size() == stream.PageBytes && "a loaded page holds its source's page bytes");
         SetCpuEntry(stream, outcome.Address, ResidentEntry(page.Bytes->data()));
@@ -366,33 +409,35 @@ bool PageResidencyManager::NeedsLoad(const Stream& stream, const PageAddress& ad
 
 void PageResidencyManager::RetryAbsentPages()
 {
-    for (auto& [id, stream] : m_Streams)
+    for (auto& [id, state] : m_Streams)
     {
+        Stream& stream = *state;
         if (stream.Source.Planes.empty() || stream.Source.PlanesVersion() == stream.SourceVersion)
             continue;
-        m_ReadableCommits.clear();
+        m_CommittedPages.clear();
         bool whole = false;
         uint64 reached = 0;
         for (std::size_t plane = 0; plane < stream.Source.Planes.size(); ++plane)
         {
             uint64& version = stream.PlaneVersions[plane];
-            version = stream.Source.Planes[plane]->ReadableSince(version, m_ReadableCommits, whole);
+            version = stream.Source.Planes[plane]->ReadableSince(version, m_CommittedPages, whole);
             reached += version;
         }
         stream.SourceVersion = reached;
+        std::ranges::sort(m_CommittedPages);
+        m_CommittedPages.erase(std::ranges::unique(m_CommittedPages).begin(), m_CommittedPages.end());
         const std::size_t absent = stream.Absent.size();
         if (whole)
             stream.Absent.clear();
-        else if (!m_ReadableCommits.empty())
+        else if (!m_CommittedPages.empty())
         {
-            m_Visits += static_cast<uint32>(absent);
-            std::erase_if(stream.Absent,
-                          [this](const PageAddress& page) { return AnyCommitNames(m_ReadableCommits, page); });
+            m_Visits += static_cast<uint32>(m_CommittedPages.size());
+            for (const PageAddress& page : m_CommittedPages)
+                stream.Absent.erase(page);
         }
-        // A commit wrote its pages again: a resident page that the commit names (CommitNames) reloads,
-        // of any face, as the absent pages do. A publication changes no page, so `whole` refreshes none.
-        for (const PageStoreCommit& commit : m_ReadableCommits)
-            MarkStale(id, stream, std::nullopt, commit);
+        // A commit wrote these pages with new or changed bytes: each resident one reloads.
+        // A publication changes no page, so `whole` refreshes none.
+        MarkCommittedPagesStale(id, stream);
         DropOutdatedLoads(id, stream);
         m_LoadsChanged = m_LoadsChanged || stream.Absent.size() != absent;
     }
@@ -400,17 +445,19 @@ void PageResidencyManager::RetryAbsentPages()
 
 void PageResidencyManager::DropOutdatedLoads(uint32 streamId, Stream& stream)
 {
-    if (m_ReadableCommits.empty())
+    if (m_CommittedPages.empty())
         return;
-    m_Visits += static_cast<uint32>(stream.InFlight.Size() + stream.Loaded.Size());
-    for (const PageAddress& address : stream.InFlight)
-        if (AnyCommitNames(m_ReadableCommits, address))
-            stream.OutdatedLoads.Insert(address);
-    // A plane stream has no CPU readers: a loaded page that is not resident waits for its upload only.
     const PageCache& cache = m_Fields.at(stream.Field);
-    const std::size_t dropped = stream.Loaded.EraseIf([&](const PageAddress& address, const LoadedPage&) {
-        return cache.SlotOf(CachedPage{streamId, address}) == kNoResidentSlot && AnyCommitNames(m_ReadableCommits, address);
-    });
+    m_Visits += static_cast<uint32>(m_CommittedPages.size());
+    std::size_t dropped = 0;
+    for (const PageAddress& page : m_CommittedPages)
+    {
+        if (stream.InFlight.Contains(page))
+            stream.OutdatedLoads.Insert(page);
+        // A plane stream has no CPU readers: a loaded page that is not resident waits for its upload only.
+        if (cache.SlotOf(CachedPage{streamId, page}) == kNoResidentSlot && stream.Loaded.Erase(page))
+            ++dropped;
+    }
     m_CpuBytes -= static_cast<uint64>(dropped) * stream.PageBytes;
     m_LoadsChanged = m_LoadsChanged || dropped != 0;
 }
@@ -420,9 +467,9 @@ void PageResidencyManager::DropUploadedPlaneBytes()
     // The owner copied them after that Update. A page released or refreshed since loads again.
     for (const CachedPage& page : m_UploadedPlanePages)
     {
-        const auto it = m_Streams.find(page.Stream);
-        if (it != m_Streams.end() && it->second.Loaded.Erase(page.Address))
-            m_CpuBytes -= it->second.PageBytes;
+        const std::unique_ptr<Stream>* found = m_Streams.Find(page.Stream);
+        if (found != nullptr && (*found)->Loaded.Erase(page.Address))
+            m_CpuBytes -= (*found)->PageBytes;
     }
     m_UploadedPlanePages.clear();
 }
@@ -431,7 +478,7 @@ void PageResidencyManager::ListUploadedPlanePages()
 {
     for (const auto& [field, cache] : m_Fields)
         for (const PageUploadRequest& upload : cache.Uploads())
-            if (const PageSource& source = m_Streams.at(upload.Page.Stream).Source; !source.Planes.empty() || source.GeneratedPlanes)
+            if (const PageSource& source = StreamAt(upload.Page.Stream).Source; !source.Planes.empty() || source.GeneratedPlanes)
                 m_UploadedPlanePages.push_back(upload.Page);
 }
 
@@ -446,16 +493,16 @@ void PageResidencyManager::FetchNow(Stream& stream, uint64 frameIndex, const Pag
 
 uint64 PageResidencyManager::PagesProduced(uint32 stream) const
 {
-    const auto it = m_Streams.find(stream);
-    return it == m_Streams.end() ? 0u : it->second.PagesProduced;
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    return found == nullptr ? 0u : (*found)->PagesProduced;
 }
 
 bool PageResidencyManager::FetchCpuPage(uint32 streamId, const PageAddress& address)
 {
-    const auto found = m_Streams.find(streamId);
-    if (found == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(streamId);
+    if (found == nullptr)
         return false;
-    Stream& stream = found->second;
+    Stream& stream = **found;
     if (NeedsLoad(stream, address, m_FrameIndex))
         FetchNow(stream, m_FrameIndex, address);
     return stream.Loaded.Contains(address);
@@ -465,8 +512,9 @@ void PageResidencyManager::FetchCpuNow(uint64 frameIndex, std::chrono::steady_cl
 {
     // The top pages of every stream with CPU readers, whatever the clock says: every walk ends on one.
     std::size_t longest = 0;
-    for (auto& [id, stream] : m_Streams)
+    for (auto& [id, state] : m_Streams)
     {
+        Stream& stream = *state;
         if (stream.CpuPinnedLevel == ~0u)
             continue;
         const std::span<const PageStoreLevel> levels = LevelsOf(stream.Source);
@@ -484,14 +532,15 @@ void PageResidencyManager::FetchCpuNow(uint64 frameIndex, std::chrono::steady_cl
         if (FaceCountOf(stream.Source) == 1u)
             longest = std::max(longest, stream.CpuWindow.size());
     }
-    // Planar streams take turns, one window page each, under the deadline: a fetch starts only when the
-    // last fetch's cost still ends under it. A planet's window pages load on workers; its page bodies
-    // wait for them, so the frame does not.
+    // Planar streams take turns in stream order, one window page each, under the deadline: a fetch starts
+    // only when the last fetch's cost still ends under it. A planet's window pages load on workers; its
+    // page bodies wait for them, so the frame does not.
     uint32 fetched = 0;
     std::chrono::steady_clock::time_point lastStart{};
     for (std::size_t rank = 0; rank < longest; ++rank)
-        for (auto& [id, stream] : m_Streams)
+        for (auto& [id, state] : m_Streams)
         {
+            Stream& stream = *state;
             if (rank >= stream.CpuWindow.size() || FaceCountOf(stream.Source) != 1u ||
                 !NeedsLoad(stream, stream.CpuWindow[rank], frameIndex))
                 continue;
@@ -509,8 +558,9 @@ void PageResidencyManager::FetchCpuNow(uint64 frameIndex, std::chrono::steady_cl
 void PageResidencyManager::StartCpuLoads(uint64 frameIndex, bool pinned)
 {
     const uint32 share = std::max(1u, m_Budget.LoadsInFlight / 4u);
-    for (auto& [id, stream] : m_Streams)
+    for (auto& [id, state] : m_Streams)
     {
+        Stream& stream = *state;
         if (pinned)
             std::erase_if(stream.CpuPinnedPending, [&stream](const PageAddress& address) {
                 return stream.Loaded.Contains(address) || stream.Absent.count(address) != 0;
@@ -529,19 +579,26 @@ void PageResidencyManager::RebuildCandidates(uint64 lastFrame)
 {
     bool changed = m_CandidatesStale;
     m_CandidatesStale = false;
-    for (auto& [id, stream] : m_Streams)
+    for (auto& [id, state] : m_Streams)
     {
-        changed = changed || stream.WantedChanged;
-        stream.WantedChanged = false;
+        changed = changed || state->WantedChanged;
+        state->WantedChanged = false;
     }
+    if (m_StartWaits)
+        StartWaits(); // also on a parked camera
     if (!changed)
         return; // a parked camera: the order stands
+    ++m_Rebuilds;
     m_LoadsChanged = true;
     for (const auto& [field, cache] : m_Fields)
         m_ChangedFields.Insert(field);
     m_Candidates.clear();
-    for (auto& [id, stream] : m_Streams)
+    for (auto& [field, wanted] : m_FieldWanted)
+        wanted = 0;
+    for (auto& [id, state] : m_Streams)
     {
+        Stream& stream = *state;
+        m_FieldWanted.GetOrInsert(stream.Field) += static_cast<uint32>(stream.Wanted.size());
         // The trim drops the least recently placeable pages first: these were placeable at the last Update.
         m_Visits += static_cast<uint32>(stream.Placeable.size() + stream.Wanted.size());
         for (const PageWant& want : stream.Placeable)
@@ -550,6 +607,7 @@ void PageResidencyManager::RebuildCandidates(uint64 lastFrame)
         stream.Placeable.clear();
         for (const PageWant& want : stream.Wanted)
             m_Candidates.push_back(Candidate{id, want});
+        RestartWaits(stream);
     }
     std::sort(m_Candidates.begin(), m_Candidates.end(),
               [](const Candidate& a, const Candidate& b) { return LoadsBefore(a.Want, b.Want); });
@@ -559,8 +617,8 @@ void PageResidencyManager::RebuildCandidates(uint64 lastFrame)
     std::size_t kept = 0;
     for (const Candidate& candidate : m_Candidates)
     {
-        Stream& stream = m_Streams.at(candidate.Stream);
-        uint32& taken = m_FieldPlaced[stream.Field];
+        Stream& stream = StreamAt(candidate.Stream);
+        uint32& taken = m_FieldPlaced.GetOrInsert(stream.Field);
         if (taken >= m_Fields.at(stream.Field).SlotCount())
             continue;
         ++taken;
@@ -570,48 +628,150 @@ void PageResidencyManager::RebuildCandidates(uint64 lastFrame)
     m_Candidates.resize(kept);
 }
 
+void PageResidencyManager::StartWaits()
+{
+    m_StartWaits = false;
+    m_WaitsRecordedSince = m_FrameIndex;
+    ++m_Rebuilds;
+    for (auto& [id, state] : m_Streams)
+        RestartWaits(*state);
+}
+
+void PageResidencyManager::RestartWaits(Stream& stream)
+{
+    if (!m_RecordWaits)
+        return;
+    PageCache& cache = m_Fields.at(stream.Field);
+    m_NewWaits.clear();
+    for (const PageWant& want : stream.Wanted)
+    {
+        if (PageWait* kept = FindWait(stream.Waits, want.Address))
+            kept->Rebuild = m_Rebuilds;
+        else
+            m_NewWaits.push_back(PageWait{want.Address, cache.SlotOf(want.Page()) == kNoResidentSlot, m_FrameIndex,
+                                          m_FrameStart, m_Rebuilds});
+    }
+    // One pass drops the waits of the pages this rebuild did not find wanted and keeps the rest in address order.
+    // A dropped page that had no slot ends its wait with no arrival.
+    std::size_t live = 0;
+    uint32 dropped = 0;
+    for (const PageWait& wait : stream.Waits)
+    {
+        if (wait.Rebuild == m_Rebuilds)
+            stream.Waits[live++] = wait;
+        else if (wait.Waiting)
+            ++dropped;
+    }
+    stream.Waits.resize(live);
+    cache.AddDroppedWaits(dropped);
+    if (m_NewWaits.empty())
+        return;
+    std::ranges::sort(m_NewWaits, {}, &PageWait::Address);
+    m_Waits.clear();
+    std::ranges::merge(stream.Waits, m_NewWaits, std::back_inserter(m_Waits), {}, &PageWait::Address,
+                       &PageWait::Address);
+    stream.Waits.swap(m_Waits);
+}
+
+void PageResidencyManager::CountArrivals(PageCache& cache)
+{
+    if (!m_RecordWaits)
+        return;
+    for (const CachedPage& page : cache.Transitions())
+    {
+        const std::unique_ptr<Stream>* owner = m_Streams.Find(page.Stream);
+        PageWait* wait = owner == nullptr ? nullptr : FindWait((*owner)->Waits, page.Address);
+        if (wait == nullptr)
+            continue; // a page its stream does not want
+        const bool holdsSlot = cache.SlotOf(page) != kNoResidentSlot;
+        if (holdsSlot && wait->Waiting)
+        {
+            const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(m_FrameStart - wait->Since);
+            cache.AddArrival(PageArrival{ClampToUint32(static_cast<int64>(m_FrameIndex - wait->SinceFrame)),
+                                         ClampToUint32(waited.count())});
+            wait->Waiting = false;
+        }
+        else if (!holdsSlot && !wait->Waiting)
+            *wait = PageWait{page.Address, true, m_FrameIndex, m_FrameStart};
+    }
+}
+
+PageOpenWaits PageResidencyManager::OpenWaits(uint32 field) const
+{
+    PageOpenWaits open;
+    uint64 oldestFrame = m_FrameIndex;
+    std::chrono::steady_clock::time_point oldestStart = m_FrameStart;
+    for (const auto& [id, state] : m_Streams)
+    {
+        if (state->Field != field)
+            continue;
+        for (const PageWait& wait : state->Waits)
+        {
+            if (!wait.Waiting)
+                continue;
+            ++open.Pages;
+            oldestFrame = std::min(oldestFrame, wait.SinceFrame);
+            oldestStart = std::min(oldestStart, wait.Since);
+        }
+    }
+    const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(m_FrameStart - oldestStart);
+    open.Oldest = PageArrival{ClampToUint32(static_cast<int64>(m_FrameIndex - oldestFrame)), ClampToUint32(waited.count())};
+    return open;
+}
+
+PageResidencyManager::PageWait* PageResidencyManager::FindWait(std::vector<PageWait>& waits, const PageAddress& address)
+{
+    const auto at = std::ranges::lower_bound(waits, address, {}, &PageWait::Address);
+    return at != waits.end() && at->Address == address ? &*at : nullptr;
+}
+
 void PageResidencyManager::StartLoad(uint32 streamId, Stream& stream, const PageAddress& address, bool cpu)
 {
     stream.InFlight.Insert(address);
     ++m_InFlightCount;
+    FieldLoads& loads = *m_FieldLoads.Find(stream.Field);
+    loads.LoadStarted = true;
     if (cpu)
         ++m_CpuInFlightCount;
+    else
+        ++loads.InFlight;
     ++m_LoadsStarted;
-    m_Fetcher.Fetch(stream.Source, address, stream.Cancel, PageFetchTag{streamId, stream.Epoch, stream.SourceVersion, cpu});
+    m_Fetcher.Fetch(stream.Source, address, stream.Cancel,
+                    PageFetchTag{streamId, stream.Field, stream.Epoch, stream.SourceVersion, cpu});
 }
 
 void PageResidencyManager::Refresh(uint32 streamId, uint8 face, const PageSampleRect& level0Rect)
 {
-    const auto it = m_Streams.find(streamId);
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(streamId);
+    if (found == nullptr)
         return;
-    MarkStale(streamId, it->second, face, PageStoreCommit{level0Rect, 0u});
+    MarkStale(streamId, **found, face, level0Rect);
 }
 
 void PageResidencyManager::ChangePlanes(uint32 streamId, PageSource source)
 {
-    const auto it = m_Streams.find(streamId);
-    assert(it != m_Streams.end() && "ChangePlanes on a stream that was not configured");
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(streamId);
+    assert(found != nullptr && "ChangePlanes on a stream that was not configured");
+    if (found == nullptr)
         return;
-    Stream& stream = it->second;
+    Stream& stream = **found;
     assert(!stream.Source.Planes.empty() && !source.Planes.empty() && PlanesShareLattice(source) &&
            "ChangePlanes keeps a stream over planes");
     ReplaceSource(stream, std::move(source));
     const PageStoreLevel& level0 = LevelsOf(stream.Source).front();
     MarkStale(streamId, stream, std::nullopt,
-              PageStoreCommit{PageSampleRect{0u, 0u, level0.SamplesX - 1u, level0.SamplesZ - 1u}, 0u});
+              PageSampleRect{0u, 0u, level0.SamplesX - 1u, level0.SamplesZ - 1u});
 }
 
 void PageResidencyManager::ChangeGeneratedPlanes(uint32 streamId, PageSource source)
 {
-    const auto it = m_Streams.find(streamId);
-    assert(it != m_Streams.end() && "ChangeGeneratedPlanes on a stream that was not configured");
-    if (it == m_Streams.end())
+    const std::unique_ptr<Stream>* found = m_Streams.Find(streamId);
+    assert(found != nullptr && "ChangeGeneratedPlanes on a stream that was not configured");
+    if (found == nullptr)
         return;
-    assert(it->second.Source.GeneratedPlanes && source.GeneratedPlanes &&
+    assert((*found)->Source.GeneratedPlanes && source.GeneratedPlanes &&
            "ChangeGeneratedPlanes keeps a stream over generated planes");
-    ReplaceSource(it->second, std::move(source));
+    ReplaceSource(**found, std::move(source));
 }
 
 void PageResidencyManager::ReplaceSource(Stream& stream, PageSource source)
@@ -639,61 +799,192 @@ void PageResidencyManager::ReplaceSource(Stream& stream, PageSource source)
 
 bool PageResidencyManager::Refreshing(uint32 streamId) const
 {
-    const auto it = m_Streams.find(streamId);
-    return it != m_Streams.end() && !it->second.Stale.Empty();
+    const std::unique_ptr<Stream>* found = m_Streams.Find(streamId);
+    return found != nullptr && !(*found)->Stale.Empty();
 }
 
 void PageResidencyManager::MarkStale(uint32 streamId, Stream& stream, std::optional<uint8> face,
-                                     const PageStoreCommit& commit)
+                                     const PageSampleRect& level0Rect)
 {
     const uint32 margin = stream.Source.GeneratedPlanes ? stream.Source.GeneratedPlanes->MarginSamples : kPageApronSamples;
     for (const CachedPage& page : m_Fields.at(stream.Field).Resident())
     {
         if (page.Stream != streamId || (face && page.Address.Face != *face) ||
-            !CommitNames(commit, page.Address, margin))
+            !PageReadsLevel0Rect(page.Address, level0Rect, margin))
             continue;
         if (PageSampleRect* stale = stream.Stale.Find(page.Address))
-            *stale = Union(*stale, commit.Level0Rect);
+            *stale = Union(*stale, level0Rect);
         else
-            stream.Stale.InsertOrAssign(page.Address, commit.Level0Rect);
+            stream.Stale.InsertOrAssign(page.Address, level0Rect);
+    }
+}
+
+void PageResidencyManager::MarkCommittedPagesStale(uint32 streamId, Stream& stream)
+{
+    if (m_CommittedPages.empty())
+        return;
+    const std::span<const PageStoreLevel> levels = LevelsOf(stream.Source);
+    if (levels.empty())
+        return;
+    const PageCache& cache = m_Fields.at(stream.Field);
+    const PageStoreLevel& level0 = levels.front();
+    m_Visits += static_cast<uint32>(m_CommittedPages.size());
+    for (const PageAddress& page : m_CommittedPages)
+    {
+        if (cache.SlotOf(CachedPage{streamId, page}) == kNoResidentSlot)
+            continue;
+        const PageSampleRect footprint = PageOwnedLevel0Rect(page, level0);
+        if (PageSampleRect* stale = stream.Stale.Find(page))
+            *stale = Union(*stale, footprint);
+        else
+            stream.Stale.InsertOrAssign(page, footprint);
     }
 }
 
 void PageResidencyManager::StartLoads(uint64 frameIndex)
 {
-    // A refreshed page is shown with its old content until it is rewritten: reload those first.
-    for (auto& [id, stream] : m_Streams)
-        for (const auto& [address, level0Rect] : stream.Stale)
-        {
-            if (m_InFlightCount >= m_Budget.LoadsInFlight)
-                return;
-            if (!stream.Loaded.Contains(address) && !stream.InFlight.Contains(address))
-                StartLoad(id, stream, address, false);
-        }
+    if (m_InFlightCount >= m_Budget.LoadsInFlight)
+        return; // no load can start: the next load to end runs the passes
     // A candidate needs a load only after the order, a load, a residency change or a retry's frame.
     for (const auto& [field, cache] : m_Fields)
         m_LoadsChanged = m_LoadsChanged || !cache.Transitions().empty();
-    if (!m_LoadsChanged && frameIndex < m_NextRetryFrame)
+    const bool candidatesMayLoad = m_LoadsChanged || frameIndex >= m_NextRetryFrame;
+    FindFieldsWaitingForReloads();
+    if (candidatesMayLoad)
+    {
+        m_LoadsChanged = false; // a pass cut short by the budget runs again at the next completion
+        m_NextRetryFrame = ~0ull;
+        FindFieldsWaitingForLoads(frameIndex);
+    }
+    // Each field's share first, then what the shares leave. A refreshed page shows its old content until it is
+    // rewritten: each field reloads those before its wanted pages.
+    const bool shared = ShareLoads();
+    for (const bool withinShares : {true, false})
+    {
+        if (withinShares && !shared)
+            continue;
+        if (!StartStaleReloads(withinShares))
+            return;
+        if (candidatesMayLoad)
+            StartWantedLoads(frameIndex, withinShares);
+    }
+}
+
+void PageResidencyManager::FindFieldsWaitingForReloads()
+{
+    for (auto& [field, loads] : m_FieldLoads)
+        loads.RefreshedPageWaits = false;
+    for (const auto& [id, state] : m_Streams)
+    {
+        const Stream& stream = *state;
+        FieldLoads& loads = *m_FieldLoads.Find(stream.Field);
+        for (const auto& [address, level0Rect] : stream.Stale)
+        {
+            if (loads.RefreshedPageWaits)
+                break;
+            loads.RefreshedPageWaits = !stream.Loaded.Contains(address) && !stream.InFlight.Contains(address);
+        }
+    }
+}
+
+void PageResidencyManager::FindFieldsWaitingForLoads(uint64 frameIndex)
+{
+    uint32 fieldsWithCandidates = 0;
+    uint32 fieldsMayWantLoads = 0;
+    for (auto& [field, loads] : m_FieldLoads)
+    {
+        const uint32* placed = m_FieldPlaced.Find(field);
+        loads.WantedPageWaits = placed != nullptr && *placed != 0;
+        fieldsWithCandidates += loads.WantedPageWaits ? 1u : 0u;
+        fieldsMayWantLoads += loads.WantedPageWaits || loads.RefreshedPageWaits ? 1u : 0u;
+    }
+    // With fewer than three fields that may want loads the marks stay unwalked: one field has no share, and of two,
+    // a field that needs no load leaves its unused share to the second pass, which starts the same loads.
+    if (fieldsMayWantLoads < 3)
         return;
-    m_LoadsChanged = false; // a pass cut short by the budget runs again at the next completion
-    m_NextRetryFrame = ~0ull;
+    for (auto& [field, loads] : m_FieldLoads)
+        loads.WantedPageWaits = false;
+    uint32 waiting = 0;
+    for (const Candidate& candidate : m_Candidates)
+    {
+        if (waiting == fieldsWithCandidates)
+            return;
+        const Stream& stream = StreamAt(candidate.Stream);
+        FieldLoads& loads = *m_FieldLoads.Find(stream.Field);
+        if (loads.WantedPageWaits)
+            continue;
+        ++m_Visits;
+        if (WantedPageNeedsLoad(stream, candidate.Want, frameIndex))
+        {
+            loads.WantedPageWaits = true;
+            ++waiting;
+        }
+    }
+}
+
+bool PageResidencyManager::ShareLoads()
+{
+    // A field wants loads while a wanted page of it waits for one or a refreshed page of it waits for a reload.
+    uint32 fieldsWanting = 0;
+    for (auto& [field, loads] : m_FieldLoads)
+    {
+        loads.Share = loads.WantedPageWaits || loads.RefreshedPageWaits ? 1u : 0u;
+        fieldsWanting += loads.Share;
+    }
+    // An equal share each, rounded down. With one field, or fewer loads than fields, none: the one order alone.
+    const uint32 sharedLoads = m_Budget.LoadsInFlight - std::min(m_CpuInFlightCount, m_Budget.LoadsInFlight);
+    const uint32 share = fieldsWanting < 2 ? 0u : sharedLoads / fieldsWanting;
+    for (auto& [field, loads] : m_FieldLoads)
+        loads.Share *= share;
+    return share != 0;
+}
+
+bool PageResidencyManager::StartStaleReloads(bool withinShares)
+{
+    for (auto& [id, state] : m_Streams)
+    {
+        Stream& stream = *state;
+        const FieldLoads& loads = *m_FieldLoads.Find(stream.Field);
+        for (const auto& [address, level0Rect] : stream.Stale)
+        {
+            if (m_InFlightCount >= m_Budget.LoadsInFlight)
+                return false;
+            if (withinShares && loads.InFlight >= loads.Share)
+                break;
+            if (!stream.Loaded.Contains(address) && !stream.InFlight.Contains(address))
+                StartLoad(id, stream, address, false);
+        }
+    }
+    return true;
+}
+
+void PageResidencyManager::StartWantedLoads(uint64 frameIndex, bool withinShares)
+{
     for (const Candidate& candidate : m_Candidates)
     {
         if (m_InFlightCount >= m_Budget.LoadsInFlight)
             return;
-        ++m_Visits;
-        Stream& stream = m_Streams.at(candidate.Stream);
-        const PageAddress& address = candidate.Want.Address;
-        if (stream.Loaded.Contains(address))
+        Stream& stream = StreamAt(candidate.Stream);
+        if (const FieldLoads& loads = *m_FieldLoads.Find(stream.Field); withinShares && loads.InFlight >= loads.Share)
             continue;
-        if (m_Fields.at(stream.Field).SlotOf(candidate.Want.Page()) != kNoResidentSlot)
-            continue; // resident: its samples were uploaded and trimmed since
-        if (NeedsLoad(stream, address, frameIndex))
-            StartLoad(candidate.Stream, stream, address, false);
-        else if (const auto failed = stream.Failures.find(address);
-                 failed != stream.Failures.end() && frameIndex < failed->second.RetryAtFrame)
-            m_NextRetryFrame = std::min(m_NextRetryFrame, failed->second.RetryAtFrame);
+        ++m_Visits;
+        if (WantedPageNeedsLoad(stream, candidate.Want, frameIndex))
+            StartLoad(candidate.Stream, stream, candidate.Want.Address, false);
     }
+}
+
+bool PageResidencyManager::WantedPageNeedsLoad(const Stream& stream, const PageWant& want, uint64 frameIndex)
+{
+    if (stream.Loaded.Contains(want.Address))
+        return false;
+    if (m_Fields.at(stream.Field).SlotOf(want.Page()) != kNoResidentSlot)
+        return false; // resident: its samples were uploaded and trimmed since
+    if (NeedsLoad(stream, want.Address, frameIndex))
+        return true;
+    if (const auto failed = stream.Failures.find(want.Address);
+        failed != stream.Failures.end() && frameIndex < failed->second.RetryAtFrame)
+        m_NextRetryFrame = std::min(m_NextRetryFrame, failed->second.RetryAtFrame);
+    return false;
 }
 
 bool PageResidencyManager::FieldChanged(uint32 field, const PageCache& cache) const
@@ -715,37 +1006,63 @@ void PageResidencyManager::AssignLoaded(uint64 frameIndex, float32 deltaSeconds,
         if (uploads == 0 || !anyChanged)
             break;
         ++m_Visits;
-        const Stream& stream = m_Streams.at(candidate.Stream);
+        const Stream& stream = StreamAt(candidate.Stream);
         if (stream.Loaded.Contains(candidate.Want.Address) &&
             m_Fields.at(stream.Field).SlotOf(candidate.Want.Page()) == kNoResidentSlot)
         {
-            ++m_Allowance[stream.Field];
+            ++m_Allowance.GetOrInsert(stream.Field);
             --uploads;
         }
     }
     for (auto& [field, cache] : m_Fields)
     {
-        if (!FieldChanged(field, cache))
+        // A field whose load started counts its withheld pages again: their causes moved.
+        FieldLoads& loads = *m_FieldLoads.Find(field);
+        const bool changed = FieldChanged(field, cache);
+        if (changed || loads.LoadStarted)
+            GatherLoadedPlaceable(field, cache, frameIndex);
+        loads.LoadStarted = false;
+        if (!changed)
         {
             cache.Tick(frameIndex, deltaSeconds);
+            CountArrivals(cache);
             RewriteRefreshed(field, cache);
             continue;
         }
-        m_LoadedPlaceable.clear();
-        for (const auto& [id, stream] : m_Streams)
-        {
-            if (stream.Field != field)
-                continue;
-            m_Visits += static_cast<uint32>(stream.Placeable.size());
-            for (const PageWant& want : stream.Placeable)
-                if (stream.Loaded.Contains(want.Address) || cache.SlotOf(want.Page()) != kNoResidentSlot)
-                    m_LoadedPlaceable.push_back(want);
-        }
-        const auto allowance = m_Allowance.find(field);
-        cache.Update(frameIndex, deltaSeconds, m_LoadedPlaceable, allowance == m_Allowance.end() ? 0u : allowance->second);
+        const uint32* allowance = m_Allowance.Find(field);
+        cache.Update(frameIndex, deltaSeconds, m_LoadedPlaceable, allowance == nullptr ? 0u : *allowance);
+        CountArrivals(cache);
         RewriteRefreshed(field, cache);
     }
     m_ChangedFields.Clear();
+}
+
+void PageResidencyManager::GatherLoadedPlaceable(uint32 field, PageCache& cache, uint64 frameIndex)
+{
+    m_LoadedPlaceable.clear();
+    uint32 placeable = 0;
+    uint32 noLoadStarted = 0;
+    for (const auto& [id, state] : m_Streams)
+    {
+        const Stream& stream = *state;
+        if (stream.Field != field)
+            continue;
+        placeable += static_cast<uint32>(stream.Placeable.size());
+        m_Visits += static_cast<uint32>(stream.Placeable.size());
+        for (const PageWant& want : stream.Placeable)
+        {
+            if (stream.Loaded.Contains(want.Address) || cache.SlotOf(want.Page()) != kNoResidentSlot)
+                m_LoadedPlaceable.push_back(want);
+            else if (NeedsLoad(stream, want.Address, frameIndex))
+                // StartLoads ran, and a due retry runs the candidate pass: only a spent budget leaves such a page.
+                ++noLoadStarted;
+        }
+    }
+    // The wanted pages past the field's slots, and the placeable ones not loaded, never reach its cache.
+    const uint32* fieldWanted = m_FieldWanted.Find(field);
+    const uint32 wanted = fieldWanted == nullptr ? 0u : *fieldWanted;
+    const uint32 notLoaded = placeable - static_cast<uint32>(m_LoadedPlaceable.size());
+    cache.CountWithheld(wanted - placeable, notLoaded - noLoadStarted, noLoadStarted);
 }
 
 void PageResidencyManager::RewriteRefreshed(uint32 field, PageCache& cache)
@@ -753,7 +1070,7 @@ void PageResidencyManager::RewriteRefreshed(uint32 field, PageCache& cache)
     for (auto& entry : m_Streams)
     {
         const uint32 id = entry.first;
-        Stream& stream = entry.second;
+        Stream& stream = *entry.second;
         if (stream.Field != field)
             continue;
         // A page released meanwhile is dropped (a later assign loads it afresh); a loaded one is
@@ -773,8 +1090,9 @@ void PageResidencyManager::TrimCpuPages(uint64 frameIndex)
     if (m_CpuBytes <= m_Budget.CpuBytes)
         return;
     m_TrimOrder.clear();
-    for (auto& [id, stream] : m_Streams)
+    for (auto& [id, state] : m_Streams)
     {
+        Stream& stream = *state;
         // A placeable page is wanted at this frame, as a CPU window page is.
         for (const PageWant& want : stream.Placeable)
             if (LoadedPage* page = stream.Loaded.Find(want.Address))
@@ -783,21 +1101,32 @@ void PageResidencyManager::TrimCpuPages(uint64 frameIndex)
             if (page.LastWantedFrame < frameIndex && address.Level < stream.CpuPinnedLevel)
                 m_TrimOrder.push_back(TrimCandidate{page.LastWantedFrame, id, address});
     }
-    std::sort(m_TrimOrder.begin(), m_TrimOrder.end(), [](const TrimCandidate& a, const TrimCandidate& b) {
-        return a.LastWantedFrame < b.LastWantedFrame;
-    });
+    std::sort(m_TrimOrder.begin(), m_TrimOrder.end(), &PageResidencyManager::TrimsBefore);
     for (const TrimCandidate& candidate : m_TrimOrder)
     {
         if (m_CpuBytes <= m_Budget.CpuBytes)
             break;
-        Stream& stream = m_Streams.at(candidate.Stream);
-        // A store page's bytes go back to the fetcher, the one place that decodes store pages.
-        if (LoadedPage* page = stream.Loaded.Find(candidate.Address); page && stream.Source.Store)
-            m_Fetcher.Reuse(std::move(page->Bytes));
+        Stream& stream = StreamAt(candidate.Stream);
         stream.Loaded.Erase(candidate.Address);
         SetCpuEntry(stream, candidate.Address, CpuPageEntry::Missing);
         m_CpuBytes -= stream.PageBytes;
     }
+}
+
+bool PageResidencyManager::TrimsBefore(const TrimCandidate& a, const TrimCandidate& b)
+{
+    if (a.LastWantedFrame != b.LastWantedFrame)
+        return a.LastWantedFrame < b.LastWantedFrame;
+    if (a.Stream != b.Stream)
+        return a.Stream < b.Stream;
+    return a.Address < b.Address;
+}
+
+PageResidencyManager::Stream& PageResidencyManager::StreamAt(uint32 id)
+{
+    std::unique_ptr<Stream>* found = m_Streams.Find(id);
+    assert(found != nullptr && "a stream that is not configured");
+    return **found;
 }
 
 void PageResidencyManager::Update(uint64 frameIndex, float32 deltaSeconds, bool teleport)
@@ -805,6 +1134,7 @@ void PageResidencyManager::Update(uint64 frameIndex, float32 deltaSeconds, bool 
     const std::chrono::steady_clock::time_point start = m_Clock();
     const uint64 lastFrame = m_FrameIndex;
     m_FrameIndex = frameIndex;
+    m_FrameStart = start;
     m_LoadsStarted = 0;
     m_Visits = 0;
     RetryAbsentPages();
@@ -818,11 +1148,11 @@ void PageResidencyManager::Update(uint64 frameIndex, float32 deltaSeconds, bool 
     AssignLoaded(frameIndex, deltaSeconds, teleport);
     ListUploadedPlanePages();
     TrimCpuPages(frameIndex);
-    for (auto& [id, stream] : m_Streams)
+    for (auto& [id, state] : m_Streams)
     {
         // Each frame states its windows; the ones this Update kept stay readable until the next.
-        stream.KeptCpuWindow.swap(stream.CpuWindow);
-        stream.CpuWindow.clear();
+        state->KeptCpuWindow.swap(state->CpuWindow);
+        state->CpuWindow.clear();
     }
     for (const auto& [field, cache] : m_Fields)
         m_Visits += cache.PageVisitsThisFrame();

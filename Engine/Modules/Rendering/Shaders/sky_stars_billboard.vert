@@ -51,6 +51,7 @@ layout(set = 0, binding = 1) uniform SkyUBO
     vec4  gradientSkyHorizon;
     vec4  gradientSkyBottom;
     vec4  starShape;    // x = Star core, y = Star spikes, z = Spike length, w = shape (0 point, 1 sparkle)
+    vec3  eyeRadialWS;  float eyeRadialPad; // the unit direction from the planet's center to the eye, the sky's up
 } uSky;
 
 layout(set = 0, binding = 3) uniform sampler2D uSkyViewLUT;
@@ -122,7 +123,7 @@ void main()
 {
     vec3 planetCenter = uAtmos.planetCenter;
     float camR = length(uSky.cameraPositionWS - planetCenter);
-    vec3 up = (uSky.cameraPositionWS - planetCenter) / max(camR, 1e-5);
+    vec3 up = uSky.eyeRadialWS;
 
     uint meteorSlots = uint(uSky.fallingStarParams.x);
     bool meteor = uint(gl_InstanceIndex) < meteorSlots;

@@ -92,10 +92,9 @@ bool AutoImportHumanoidRigDispatch(const cgltf_data* gltf,
                                    HumanoidRig& outRig,
                                    HumanoidImportPath& outPath);
 
-// Builds a default RetargetMap pairing src -> tgt. Sets SourceRigRef +
-// TargetRigRef GUIDs, populates ChainPairing entries for every canonical
-// chain present on BOTH rigs (defaults: FK rotation OneToOne alpha 1.0,
-// translation None, IK off). Op stack is left empty.
+// Builds a default RetargetMap pairing src -> tgt. The caller sets the map's two model refs.
+// Populates ChainPairing entries for every canonical chain present on BOTH rigs (defaults: FK rotation
+// OneToOne alpha 1.0, translation None, IK off). Op stack is left empty.
 void AutoCreateRetargetMap(const HumanoidRig& src,
                            const HumanoidRig& tgt,
                            RetargetMap& outMap);

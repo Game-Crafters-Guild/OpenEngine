@@ -3,15 +3,18 @@
 #include "Assets/AssetRegistry.h"
 #include "AssetCore/Asset.h"
 #include "AssetCore/AssetTypes.h"
-#include "JobSystem/WorkStealingThreadPool.h"
+#include "FileSystem/FileReadQueue.h"
+#include "JobSystem/TaskTypes.h"
 #include "Logger/Logger.h"
 #include "Platform/SystemFonts.h"
 #include "Rendering/Common/Utils.h"
 #include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/FontWeightMatch.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cctype>
 #include <optional>
 #include <string_view>
@@ -316,9 +319,78 @@ bool FontFamilyIndex::TryResolveFontAssetPath(const std::string& family,
     return !outAbsPath.empty();
 }
 
-FontResolver::FontResolver(AssetRegistry& registry, JobSystem::WorkStealingThreadPool* jobSystem)
-    : m_Index(registry), m_JobSystem(jobSystem)
+// Shared by the resolver and each read it queued. A read's continuation uses the resolver only while
+// ResolverAlive is true; the destructor sets it false under Mutex.
+struct FontResolver::ReadLink
 {
+    std::mutex Mutex;
+    bool ResolverAlive = true; // under Mutex
+    std::shared_ptr<std::atomic<bool>> Cancel = std::make_shared<std::atomic<bool>>(false);
+};
+
+namespace
+{
+
+// One whole-file font read: the queue writes Result, and Font holds every field but the bytes.
+struct QueuedFontRead
+{
+    std::filesystem::path Path;
+    GameEngine::FileSystem::FileRead Read;
+    GameEngine::FileSystem::FileReadResult Result;
+    FontBytes Font;
+};
+
+// Copies the read bytes into the font, because FontBytes and the UI keep a std::vector.
+FontBytes TakeFontBytes(QueuedFontRead& read)
+{
+    FontBytes font = std::move(read.Font);
+    switch (read.Result.Status)
+    {
+    case GameEngine::FileSystem::FileReadStatus::Complete:
+        font.bytes.assign(read.Result.Bytes.begin(), read.Result.Bytes.end());
+        break;
+    case GameEngine::FileSystem::FileReadStatus::Unchanged:
+        assert(false && "a font read sets no SkipIfFactsEqual, so it never ends Unchanged");
+        break;
+    case GameEngine::FileSystem::FileReadStatus::Absent:
+        Logger::Log::Warning("UI FontResolver: no font file is at '{}'", PathToUtf8(read.Path));
+        break;
+    case GameEngine::FileSystem::FileReadStatus::Failed:
+        Logger::Log::Warning("UI FontResolver: failed to read '{}': {}", PathToUtf8(read.Path), read.Result.Error);
+        break;
+    case GameEngine::FileSystem::FileReadStatus::Cancelled:
+        Logger::Log::Info("UI FontResolver: '{}' was not read: the file read queue or the job system stopped first",
+                          PathToUtf8(read.Path));
+        break;
+    }
+    return font;
+}
+
+} // namespace
+
+FontResolver::FontResolver(AssetRegistry& registry, GameEngine::FileSystem::FileReadQueue* fileReads)
+    : m_Index(registry), m_FileReads(fileReads), m_ReadLink(std::make_shared<ReadLink>())
+{
+}
+
+FontResolver::~FontResolver()
+{
+    // Cut the link first, so a read that ends later leaves the resolver alone. Then give each
+    // waiting callback no bytes, on this thread.
+    m_ReadLink->Cancel->store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(m_ReadLink->Mutex);
+        m_ReadLink->ResolverAlive = false;
+    }
+    decltype(m_InFlight) waiting;
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        waiting.swap(m_InFlight);
+    }
+    for (auto& entry : waiting)
+        for (FontResolveCallback& callback : entry.second)
+            if (callback)
+                callback(FontBytes{});
 }
 
 void FontResolver::RebuildIndex()
@@ -501,7 +573,8 @@ void FontResolver::ResolveAsync(const std::string& family,
         m_InFlight[resolvedKey].push_back(std::move(onReady));
     }
 
-    auto finish = [this, resolvedKey, requestKey](FontBytes res) mutable
+    // `readLink` holds the read link's lock while this resolver is used; it is released before the callbacks.
+    auto finish = [this, resolvedKey, requestKey](FontBytes res, std::unique_lock<std::mutex> readLink = {}) mutable
     {
         std::vector<FontResolveCallback> callbacks;
         {
@@ -523,6 +596,9 @@ void FontResolver::ResolveAsync(const std::string& family,
                 m_NegativeUntil.erase(requestKey);
             }
         }
+        // A callback may resolve again, and a read after the job system's shutdown runs on this thread.
+        if (readLink.owns_lock())
+            readLink.unlock();
 
         for (size_t i = 0; i < callbacks.size(); ++i)
         {
@@ -539,39 +615,29 @@ void FontResolver::ResolveAsync(const std::string& family,
         }
     };
 
-    // Read bytes (async if we have a job system)
-    if (m_JobSystem)
+    // Read the whole file on the engine's file read queue when there is one. At Normal the queue
+    // takes it before every Background page read; the continuation runs on a compute worker.
+    if (m_FileReads)
     {
-        const std::string absPathStr = absPath.string();
-        const std::string dbg = debugName;
-        const uint32_t idx = faceIndex;
-        const GUID guidCopy = resolvedGuid;
-        JobSystem::TaskHandle h = m_JobSystem->Submit([absPathStr, dbg, idx, guidCopy]() -> FontBytes
-                                                     {
-                                                         FontBytes out{};
-                                                         out.debugName = dbg.empty() ? absPathStr : dbg;
-                                                         out.faceIndex = (int)idx;
-                                                         out.assetGuid = guidCopy;
-                                                         out.bytes = Rendering::Utils::ReadFile(absPathStr.c_str());
-                                                         return out;
-                                                     });
-        h.OnComplete([finish](const JobSystem::TaskHandle& th) mutable
-                     {
-                         FontBytes res{};
-                         (void)th.TryGetResult(res);
-                         finish(std::move(res));
-                     });
-        h.OnFailure([finish, absPathStr](const JobSystem::String& err) mutable
-                    {
-                        Logger::Log::Warning("UI FontResolver: failed to read '{}': {}", absPathStr, err);
-                        finish(FontBytes{});
-                    });
+        auto read = std::make_shared<QueuedFontRead>();
+        read->Path = absPath;
+        read->Read = GameEngine::FileSystem::FileRead{&read->Path, 0, GameEngine::FileSystem::FileRead::kToEnd};
+        read->Font.debugName = debugName.empty() ? PathToUtf8(absPath) : debugName;
+        read->Font.faceIndex = (int)faceIndex;
+        read->Font.assetGuid = resolvedGuid;
+        m_FileReads->Submit({&read->Read, 1}, {&read->Result, 1}, ::JobSystem::JobPriority::Normal, m_ReadLink->Cancel,
+                            [link = m_ReadLink, read, finish]() mutable
+                            {
+                                std::unique_lock<std::mutex> lock(link->Mutex);
+                                if (link->ResolverAlive)
+                                    finish(TakeFontBytes(*read), std::move(lock));
+                            });
         return;
     }
 
     // Synchronous fallback: read on the caller thread.
     FontBytes res{};
-    res.debugName = debugName.empty() ? absPath.string() : debugName;
+    res.debugName = debugName.empty() ? PathToUtf8(absPath) : debugName;
     res.faceIndex = (int)faceIndex;
     res.assetGuid = resolvedGuid;
     res.bytes = Rendering::Utils::ReadFile(absPath.string().c_str());

@@ -21,8 +21,8 @@
 // footprint is ~6.3 MB.
 //
 // Reads DepthMinMaxBuffer (from cluster_depth_minmax.comp, also 32x32 tiles)
-// to skip Z slices that don't overlap any opaque depth in the tile
-// (Drobot 2017 / HDRP-FPTL pattern).
+// to skip the Z slices behind the tile's farthest opaque pixel. A tile that
+// shows sky skips no slice (Drobot 2017 / HDRP-FPTL pattern).
 //
 // Directional lights are NOT in the cluster index list — they're shaded
 // out-of-band by the consumer via LightUBO. The cull producer filters
@@ -65,8 +65,11 @@ layout(set = 0, binding = 2, std140) uniform ClusterParamsBlock
 
 layout(set = 0, binding = 6, std430) readonly buffer DepthMinMaxBufferBlock
 {
-    uvec2 tileMinMax[];  // (asuint(Zmin_depth), asuint(Zmax_depth)); empty tile -> (UINT_MAX, 0)
+    uvec2 tileMinMax[];  // (asuint(Zmin_depth), asuint(Zmax_depth)); a tile that shows sky -> kTileNoFarBound
 } DepthMinMaxBuffer;
+
+// The tile value that gives no far bound: the tile shows sky, or has no opaque pixel.
+const uvec2 kTileNoFarBound = uvec2(0xFFFFFFFFu, 0u);
 
 // ----- Outputs --------------------------------------------------------------
 
@@ -177,9 +180,9 @@ void main()
 
     const uint dmIdx = tileY * clustersX + tileX;
     const uvec2 dmBits = DepthMinMaxBuffer.tileMinMax[dmIdx];
-    // Sentinel: empty tile (no opaque pixel) reports (UINT_MAX, 0).
-    const bool tileHasOpaque = (dmBits.x != 0xFFFFFFFFu) && (dmBits.y != 0u);
-    if (tileHasOpaque)
+    // A tile has a far bound when it has an opaque pixel and shows no sky.
+    const bool tileHasFarBound = (dmBits.x != kTileNoFarBound.x) && (dmBits.y != kTileNoFarBound.y);
+    if (tileHasFarBound)
     {
         // Reverse-Z: dmBits.x = smallest depth = farthest opaque.
         const float depthFarthestBits = uintBitsToFloat(dmBits.x);
@@ -207,9 +210,9 @@ void main()
 #endif
         }
     }
-    // Tile with no opaque content (sky-only): don't skip — transparents using
-    // forward+ would still need light data. Per-cluster cost stays small since
-    // few lights tend to occupy those clusters.
+    // A tile that shows sky: don't skip. A draw after the depth copy (a transparent,
+    // grass that writes its depth in the colour pass) can stand over the sky at any
+    // depth and needs the lights there.
 
     // --- Cooperative inner light loop ------------------------------------------
 

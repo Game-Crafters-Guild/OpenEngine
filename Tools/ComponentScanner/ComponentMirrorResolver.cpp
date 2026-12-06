@@ -11,13 +11,15 @@
 #include "ScopeLookup.h"
 #include "SourceFiles.h"
 
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/StringUtils.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <optional>
-#include <set>
 
 namespace GameEngine::ComponentScanner::ComponentMirrorResolver
 {
@@ -28,7 +30,6 @@ using namespace Lexical;
 using namespace ScopeLookup;
 namespace fs = std::filesystem;
 
-constexpr int kMaxAliasDepth = 8;
 constexpr int kMaxConstantDepth = 32;
 // The most bytes a mirrored field holds: C#'s StructLayout.Size and FieldOffset are int.
 constexpr std::int64_t kMaxFieldBytes = std::numeric_limits<std::int32_t>::max();
@@ -150,7 +151,7 @@ class Resolver
 {
   public:
     Resolver(const std::vector<ComponentHeader>& headers, const std::vector<ReflectedStruct>& reflected,
-             const std::map<std::string, std::string>& aliases, std::vector<ApiRefusal>& refusals)
+             const FlatMap<std::string, std::string>& aliases, std::vector<ApiRefusal>& refusals)
         : m_Headers(headers), m_Reflected(reflected), m_Aliases(aliases), m_Refusals(refusals)
     {
     }
@@ -163,9 +164,6 @@ class Resolver
         for (std::size_t i = 0; i < m_Reflected.size(); ++i)
             if (m_Mirrors.Structs[i].Class == ComponentClass::GameData || m_Mirrors.Structs[i].Class == ComponentClass::EngineOwned)
                 ResolveStruct(i);
-        for (std::size_t i = 0; i < m_Reflected.size(); ++i)
-            if (m_Element[i] && m_Mirrors.Structs[i].Class == ComponentClass::GameData)
-                m_Mirrors.Structs[i].Class = ComponentClass::Element;
         CollectEnums(description);
         RefuseNameCollisions(description);
         return std::move(m_Mirrors);
@@ -189,19 +187,18 @@ class Resolver
 
     const std::vector<ComponentHeader>& m_Headers;
     const std::vector<ReflectedStruct>& m_Reflected;
-    const std::map<std::string, std::string>& m_Aliases;
+    const FlatMap<std::string, std::string>& m_Aliases;
     std::vector<ApiRefusal>& m_Refusals;
 
     ComponentMirrors m_Mirrors;
     std::vector<State> m_States;
-    std::vector<bool> m_Element;
     std::vector<std::string> m_StructNames;
     std::vector<EnumEntry> m_Enums;
     std::vector<std::string> m_EnumNames;
-    std::set<std::string> m_EnumSimpleNames;
+    FlatSet<std::string> m_EnumSimpleNames;
     std::vector<EnumCheck> m_EnumChecks;
     std::vector<ApiKind> m_EnumUnderlying;
-    std::set<std::size_t> m_UsedEnums;
+    FlatSet<std::size_t> m_UsedEnums;
     std::vector<ConstantEntry> m_Constants;
 
     void Refuse(const std::string& file, int line, std::string problem, std::string fix)
@@ -222,7 +219,7 @@ class Resolver
             entry.Doc = ApiMarkerLines::DocAbove(lines, scoped.Decl.DeclLine);
             entry.Decl = std::move(scoped.Decl);
             m_EnumNames.push_back(entry.CppName);
-            m_EnumSimpleNames.insert(entry.Decl.Name);
+            m_EnumSimpleNames.Insert(entry.Decl.Name);
             m_Enums.push_back(std::move(entry));
         }
     }
@@ -252,15 +249,15 @@ class Resolver
                 includeRoots.push_back(include);
         std::sort(includeRoots.begin(), includeRoots.end());
 
-        std::set<std::string> componentFiles;
+        FlatSet<std::string> componentFiles;
         for (const ComponentHeader& header : m_Headers)
-            componentFiles.insert(Utf8(FullPath(PathFromUtf8(header.File))));
+            componentFiles.Insert(Utf8(FullPath(PathFromUtf8(header.File))));
         IncludeGraph graph(std::move(includeRoots));
-        std::map<std::string, const IncludedHeader*> included;
+        FlatMap<std::string, const IncludedHeader*> included;
         for (const ComponentHeader& header : m_Headers)
             for (const IncludedHeader* reached : graph.Closure(PathFromUtf8(header.File), header.Lines))
-                if (componentFiles.count(Utf8(reached->File)) == 0)
-                    included.emplace(reached->IncludePath, reached);
+                if (!componentFiles.Contains(Utf8(reached->File)) && !included.Contains(reached->IncludePath))
+                    included.InsertOrAssign(reached->IncludePath, reached);
         for (const auto& [includePath, reached] : included)
             AddEnums(reached->Stripped, reached->Lines, includePath, Utf8(reached->File));
     }
@@ -268,7 +265,6 @@ class Resolver
     void Classify()
     {
         m_States.assign(m_Reflected.size(), State::Unvisited);
-        m_Element.assign(m_Reflected.size(), false);
         m_EnumChecks.assign(m_Enums.size(), EnumCheck::Unchecked);
         m_EnumUnderlying.assign(m_Enums.size(), ApiKind::Int32);
         for (const ReflectedStruct& reflected : m_Reflected)
@@ -281,8 +277,10 @@ class Resolver
             mirror.File = header.File;
             mirror.Line = reflected.Line;
             mirror.Doc = ApiMarkerLines::DocAbove(header.Lines, reflected.Line);
+            // An element struct takes its mirror exposure from its owning component, regardless of @ge-readonly.
             mirror.Class = reflected.EditorOnly       ? ComponentClass::EditorOnly
                            : reflected.EngineInternal ? ComponentClass::EngineInternal
+                           : reflected.Element        ? ComponentClass::UnmirroredElement
                            : reflected.ReadOnly       ? ComponentClass::EngineOwned
                                                       : ComponentClass::GameData;
             m_StructNames.push_back(mirror.CppName);
@@ -297,9 +295,9 @@ class Resolver
     {
         if (depth > kMaxConstantDepth)
             return std::nullopt;
-        text = TrimView(text);
-        if (StartsWith(text, "{") && EndsWith(text, "}"))
-            text = TrimView(text.substr(1, text.size() - 2));
+        text = TrimAnyOfView(text, kWhiteSpace);
+        if (text.starts_with("{") && text.ends_with("}"))
+            text = TrimAnyOfView(text.substr(1, text.size() - 2), kWhiteSpace);
         std::int64_t total = 0;
         std::int64_t sign = 1;
         bool expectTerm = true;
@@ -355,7 +353,7 @@ class Resolver
             for (std::size_t i = 0; i < m_Constants.size(); ++i)
             {
                 const ConstantEntry& constant = m_Constants[i];
-                const bool inTier = tier == 0   ? StartsWith(constant.CppName, ownerPrefix)
+                const bool inTier = tier == 0   ? constant.CppName.starts_with(ownerPrefix)
                                     : tier == 1 ? constant.Source == source
                                                 : true;
                 if (!inTier)
@@ -396,7 +394,7 @@ class Resolver
         }
         m_EnumChecks[index] = EnumCheck::Usable;
         m_EnumUnderlying[index] = underlying->Kind;
-        m_UsedEnums.insert(index);
+        m_UsedEnums.Insert(index);
         return true;
     }
 
@@ -404,14 +402,7 @@ class Resolver
     // clear for a type no kind covers.
     std::optional<FieldType> ResolveType(const MirrorStruct& owner, const ReflectedField& field, bool& refused)
     {
-        std::string base = BareType(field.Type);
-        for (int depth = 0; depth < kMaxAliasDepth && base.find('<') == std::string::npos; ++depth)
-        {
-            const auto alias = m_Aliases.find(std::string(LastScopeSegment(base)));
-            if (alias == m_Aliases.end())
-                break;
-            base = BareType(alias->second);
-        }
+        const std::string base = FollowAliases(field.Type, m_Aliases, {});
         const std::string head = base.substr(0, base.find('<'));
         if (ApiKindResolver::NamesQualified(head, "GameEngine::Components::AssetRef") ||
             NamesFromScope(head, "GameEngine::GUID", owner.CppName))
@@ -431,13 +422,13 @@ class Resolver
         const std::size_t enumIndex = LookUp(base, owner.CppName, m_EnumNames);
         if (enumIndex == kAmbiguous)
         {
-            std::string places;
+            std::vector<std::string> places;
             for (const EnumEntry& entry : m_Enums)
                 if (ApiKindResolver::NamesQualified(base, entry.CppName))
-                    places += (places.empty() ? "" : " and ") + entry.File + ":" + std::to_string(entry.Decl.DeclLine);
+                    places.push_back(entry.File + ":" + std::to_string(entry.Decl.DeclLine));
             Refuse(owner.File, field.Line,
                    "the field `" + field.Name + "` of `" + owner.Name + "` names the enum `" + base + "`, which the mirror's enum "
-                   "table holds twice: " + places,
+                   "table holds twice: " + Join(places, ", ", " and "),
                    "keep one declaration, or qualify the name");
             refused = true;
             return std::nullopt;
@@ -474,7 +465,7 @@ class Resolver
                                  ApiKindResolver::AlignOf(type->Kind)};
             }
         }
-        if (m_EnumSimpleNames.count(std::string(LastScopeSegment(base))) != 0)
+        if (m_EnumSimpleNames.Contains(std::string(LastScopeSegment(base))))
         {
             Refuse(owner.File, field.Line,
                    "the field `" + field.Name + "` of `" + owner.Name + "` names the enum `" + base +
@@ -488,8 +479,8 @@ class Resolver
 
     std::optional<FieldType> StructType(const MirrorStruct& owner, const ReflectedField& field, std::size_t index, bool& refused)
     {
-        const MirrorStruct& target = m_Mirrors.Structs[index];
-        if (!HasMirror(target.Class))
+        MirrorStruct& target = m_Mirrors.Structs[index];
+        if (target.Class == ComponentClass::EditorOnly || target.Class == ComponentClass::EngineInternal)
         {
             Refuse(owner.File, field.Line,
                    "the field `" + field.Name + "` of `" + owner.Name + "` holds `" + target.Name + "`, which is " +
@@ -498,12 +489,13 @@ class Resolver
             refused = true;
             return std::nullopt;
         }
+        if (target.Class == ComponentClass::UnmirroredElement)
+            target.Class = ComponentClass::Element;
         if (!ResolveStruct(index))
         {
             refused = true;
             return std::nullopt;
         }
-        m_Element[index] = true;
         return FieldType{MirrorKind::Struct, ApiKind::Void, target.CppName, target.Size, target.Align};
     }
 
@@ -523,7 +515,7 @@ class Resolver
             if (!value || *value <= 0)
             {
                 Refuse(owner.File, field.Line,
-                       "the extent `" + Trim(*field.ArrayExtent) + "` of the array field `" + field.Name + "` of `" + owner.Name +
+                       "the extent `" + std::string(TrimAnyOfView(*field.ArrayExtent, kWhiteSpace)) + "` of the array field `" + field.Name + "` of `" + owner.Name +
                            "` is not an integer literal or a sum of constexpr integer constants",
                        "use a constant in this header");
                 return false;
@@ -573,7 +565,7 @@ class Resolver
     bool RefuseExtentPastTheCap(const MirrorStruct& owner, const ReflectedField& field)
     {
         Refuse(owner.File, field.Line,
-               "the extent `" + Trim(*field.ArrayExtent) + "` of the array field `" + field.Name + "` of `" + owner.Name +
+               "the extent `" + std::string(TrimAnyOfView(*field.ArrayExtent, kWhiteSpace)) + "` of the array field `" + field.Name + "` of `" + owner.Name +
                    "` makes the field larger than " + std::to_string(kMaxFieldBytes) + " bytes, the most a C# struct holds",
                "hold fewer elements");
         return false;
@@ -626,16 +618,16 @@ class Resolver
     // The nested <Field>Array type of an array or text field names no other member.
     bool RefuseNestedNameCollisions(const MirrorStruct& mirror, const std::vector<MirrorField>& fields)
     {
-        std::set<std::string> members;
+        FlatSet<std::string> members;
         for (const MirrorField& field : fields)
         {
-            members.insert(MirrorMemberName(field.Name));
-            members.insert("m_" + MirrorMemberName(field.Name));
+            members.Insert(MirrorMemberName(field.Name));
+            members.Insert("m_" + MirrorMemberName(field.Name));
         }
         bool ok = true;
         for (const MirrorField& field : fields)
         {
-            if (field.Extent == 0 || members.count(MirrorArrayType(field.Name)) == 0)
+            if (field.Extent == 0 || !members.Contains(MirrorArrayType(field.Name)))
                 continue;
             Refuse(mirror.File, field.Line,
                    "the array field `" + field.Name + "` of `" + mirror.Name + "` needs the nested type `" + MirrorArrayType(field.Name) +
@@ -695,18 +687,22 @@ class Resolver
     // emit, in scan order.
     void RefuseNameCollisions(const ApiDescription& description)
     {
-        std::map<std::string, std::string> taken;
+        FlatMap<std::string, std::string> taken;
         for (const std::string_view name : kHandWrittenTypes)
-            taken.emplace(name, std::string());
+            taken.InsertOrAssign(std::string(name), std::string());
         for (const ApiModule& module : description.Modules)
         {
-            taken.emplace(module.Name, "the " + module.Name + " script module");
+            if (!taken.Contains(module.Name))
+                taken.InsertOrAssign(module.Name, "the " + module.Name + " script module");
             for (const ApiRecord& record : module.Records)
-                taken.emplace(record.Name, record.CppName);
+                if (!taken.Contains(record.Name))
+                    taken.InsertOrAssign(record.Name, record.CppName);
             for (const ApiEnum& e : module.Enums)
-                taken.emplace(e.Name, e.CppName);
+                if (!taken.Contains(e.Name))
+                    taken.InsertOrAssign(e.Name, e.CppName);
             for (const ApiHandle& handle : module.Handles)
-                taken.emplace(handle.Name, handle.CppName);
+                if (!taken.Contains(handle.Name))
+                    taken.InsertOrAssign(handle.Name, handle.CppName);
         }
         for (const MirrorStruct& mirror : m_Mirrors.Structs)
             if (HasMirror(mirror.Class))
@@ -715,17 +711,22 @@ class Resolver
             Take(taken, m_Enums[index].Decl.Name, m_Enums[index].CppName, m_Enums[index].File, m_Enums[index].Decl.DeclLine);
     }
 
-    void Take(std::map<std::string, std::string>& taken, const std::string& name, const std::string& cppName, const std::string& file,
+    void Take(FlatMap<std::string, std::string>& taken, const std::string& name, const std::string& cppName, const std::string& file,
               int line)
     {
-        const auto [it, inserted] = taken.emplace(name, cppName);
-        if (inserted || it->second == cppName)
+        const std::string* holder = taken.Find(name);
+        if (holder == nullptr)
+        {
+            taken.InsertOrAssign(name, cppName);
+            return;
+        }
+        if (*holder == cppName)
             return;
         // A hand-written type is taken with no C++ name.
-        const bool handWritten = it->second.empty();
+        const bool handWritten = holder->empty();
         Refuse(file, line,
                "the C# name `" + name + "` of `" + cppName + "` is the name of " +
-                   (handWritten ? "the hand-written type `" + name + "`" : "another generated type, `" + it->second + "`"),
+                   (handWritten ? "the hand-written type `" + name + "`" : "another generated type, `" + *holder + "`"),
                handWritten ? "rename the C++ type" : "rename one of them");
     }
 };
@@ -733,7 +734,7 @@ class Resolver
 } // namespace
 
 ComponentMirrors Resolve(const std::vector<ComponentHeader>& headers, const std::vector<ReflectedStruct>& reflected,
-                         const std::map<std::string, std::string>& aliases, const fs::path& modulesDir,
+                         const FlatMap<std::string, std::string>& aliases, const fs::path& modulesDir,
                          const ApiDescription& description, std::vector<ApiRefusal>& outRefusals)
 {
     return Resolver(headers, reflected, aliases, outRefusals).Run(modulesDir, description);

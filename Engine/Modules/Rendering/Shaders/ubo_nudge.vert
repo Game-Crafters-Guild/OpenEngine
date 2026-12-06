@@ -4,7 +4,7 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
 
-// Camera UBO at set0,binding5 (matches pbr_forward.vert)
+// Camera UBO at set0,binding5: the leading fields of camera_ubo_fields.glsl
 layout(set = 0, binding = 5) uniform CameraUBO {
     mat4 uV;
     mat4 uP;

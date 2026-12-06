@@ -41,7 +41,7 @@ std::string RigOwnerLabel(const ECS::World& world, ECS::EntityHandle entity, con
     if (rig.instanceOwner == entity)
         return "this entity";
     const auto* name = world.GetComponent<Components::Name>(rig.instanceOwner);
-    return name && name->value[0] != '\0' ? std::string(name->View()) : std::to_string(rig.instanceOwner.id);
+    return name && name->value[0] != '\0' ? std::string(name->View()) : rig.instanceOwner.ToString();
 }
 } // namespace
 

@@ -30,9 +30,9 @@ namespace GameEngine::Editor
 // nothing streams. Always present, so an author never has to guess what a drag did.
 std::string DescribeTerrainSizing(const TerrainECS::TerrainSizingPlan& plan);
 
-// What the terrain costs and what it gives up, when either is worth saying: the VRAM figure, and
-// for a terrain past the unified ceiling the resident window and the far-field texel density it
-// falls back to. Empty for a terrain small enough that neither is a decision.
+// What the terrain costs and what it gives up: the VRAM figure of its textures, the resident window
+// for a terrain past the unified ceiling, and for a height pyramid that streams the density and the
+// memory of the pinned pages it shows where no finer page is loaded. Empty for a degenerate terrain.
 std::string DescribeTerrainResidency(const TerrainECS::TerrainSizingPlan& plan);
 
 // Renders the two above under the size/density rows, warning-styled when the terrain is only

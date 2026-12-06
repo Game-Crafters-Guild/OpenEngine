@@ -39,8 +39,15 @@ inline constexpr float kDefaultGroundAlbedo = 0.3f;
 // a full Hillaire-style model.
 struct SkySettings
 {
-    // Time-of-day in hours [0, 24); optional convenience for day/night cycles.
+    // Hours in [0, 24). With the auto sun, the hour that places it; with a sun set by hand or a
+    // followed light, the hour the dome's keys read (on a planet, over the ground under the camera).
     float timeOfDayHours = 12.0f;
+    // Hours in [0, 24). The hour the sky dome's day keys read this frame: the followed light's hour,
+    // the preview hour, or the local solar hour over the ground under the main camera on a planet.
+    float dayKeyHours = 12.0f;
+    // True when the sky follows a light (SkySunIlluminance::FollowedSunLight): timeOfDayHours is then
+    // that light's hour, not the component's.
+    bool sunFollowsLight = false;
     // Exposure in photographic "stops"; scene multiplier is 2^exposureEV.
     float exposureEV = 0.0f;
     float padding0 = 0.0f;
@@ -124,6 +131,10 @@ struct SkySettings
     /// IBL-only lower-hemisphere darkening (SkyEnvironment.IblLowerHemisphereDarkness):
     /// baked into the env capture, leaves the visible sky unchanged. 0 = off, 1 = black.
     float iblLowerHemisphereDarkness = 1.0f;
+    /// SkyEnvironment.IblHeightCorrection: a flat planet's sky light follows each point's height. Without
+    /// it a flat planet's environment block carries no table (SkyEnvironmentSource::SkyLightScale), and its
+    /// colour passes draw without SkyLightFlatHeight, so their variants compile no height correction.
+    bool iblHeightCorrection = false;
 
     /// Ambient gradient tint (scene-linear RGB) multiplied into the diffuse IBL irradiance
     /// only. Blended by world-normal.y (up=Sky, horizon=Equator, down=Ground). Mirrors
@@ -174,6 +185,12 @@ struct SkySettings
 
     /// The planet under the atmosphere: the flat scene's planet unless a spherical terrain sets it.
     SkyPlanet planet{};
+    /// Meters: the height above the planet's surface of the ground under the main camera, which the
+    /// lighting bakes near (SkyLightingBakeAltitude). 0 where no terrain is under the camera.
+    float groundAltitudeUnderCamera = 0.0f;
+    /// The world the sky system read that ground in (World::GetWorldId; 0 where no sky system wrote it). Another
+    /// world is a cut for the lighting's bake height.
+    uint64_t groundWorldId = 0;
 
     TextureHandle environmentTexture{};
 };

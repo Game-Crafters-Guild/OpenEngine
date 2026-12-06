@@ -16,6 +16,7 @@
 #include "Components/Name.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainGrass.h"
+#include "Components/Transform.h"
 #include "Terrain/TerrainMaterialRecord.h" // kTerrainLayerRoleNames (channelOrder binding)
 #include "ECS/ECSTemplates.h"
 #include "ECS/Systems.h"
@@ -25,7 +26,8 @@
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector3Int.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
-#include "Terrain/TerrainBrushTool.h"
+#include "Terrain/TerrainBrush/TerrainBrushTool.h"
+#include "Terrain/TerrainBrush/TerrainBrushToolStripEntry.h"
 #include "SceneView/SceneViewController.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainPageFeature.h"
@@ -44,6 +46,8 @@
 #include <cmath>
 #include <format>
 #include <limits>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -73,15 +77,18 @@ json RefusalJson(ECS::World& world, const TerrainECS::GpuHeightBakeRefusal& refu
     json out = {{"reason", TerrainECS::GpuHeightBakeRefusalName(refusal.Reason)}};
     if (refusal.Entity.IsValid())
     {
-        out["entity"] = refusal.Entity.id;
+        out["entity"] = Editor::EntityJson(refusal.Entity);
         out["entityName"] = EntityNameFromWorld(&world, refusal.Entity);
     }
     return out;
 }
 
-// The last height bake of every tiled terrain: the path, the first refusal (a reason on the terrain
-// itself, else the first modifier the GPU bake cannot compute) and the modifier refusal on its own.
-json HeightBakeReports()
+// The fields of one tiled terrain's report row, read from its tiled data.
+using TiledTerrainFields = json (*)(ECS::World& world, const TerrainECS::TiledTerrainData& tiled);
+
+// One row for each tiled terrain of the primary world: its entity id and name, then the fields that `fields` reads.
+// An empty array without a primary world or a terrain service.
+json TiledTerrainReports(TiledTerrainFields fields)
 {
     json reports = json::array();
     auto* world = EngineCore::GetInstance().GetPrimaryWorld();
@@ -89,22 +96,55 @@ json HeightBakeReports()
     if (!world || !terrainService)
         return reports;
     world->Query<ECS::Read<Components::Terrain>>().Each(
-        [&](ECS::EntityHandle entity, const Components::Terrain& terrain)
+        [&reports, world, terrainService, fields](ECS::EntityHandle entity, const Components::Terrain& terrain)
         {
             const auto* tiled = terrainService->GetTiledTerrainData(
                 TerrainECS::TiledTerrainHandle{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration});
             if (!tiled)
                 return;
-            const TerrainECS::TerrainHeightBakeReport& report = tiled->HeightBakeReport;
-            reports.push_back({{"terrain", entity.id},
-                               {"terrainName", EntityNameFromWorld(world, entity)},
-                               {"path", TerrainECS::TerrainHeightBakePathName(report.Path)},
-                               {"firstRefusal", RefusalJson(*world, report.FirstRefusal())},
-                               {"modifierRefusal", RefusalJson(*world, report.ModifierRefusal)},
-                               {"otherModifierRefusals", report.OtherModifierRefusals},
-                               {"pageOverlayComposedSamples", report.PageOverlayComposedSamples}});
+            json report = fields(*world, *tiled);
+            report["terrain"] = Editor::EntityJson(entity);
+            report["terrainName"] = EntityNameFromWorld(world, entity);
+            reports.push_back(std::move(report));
         });
     return reports;
+}
+
+// The last height bake: the path, the first refusal (a reason on the terrain itself, else the first modifier the GPU
+// bake cannot compute) and the modifier refusal on its own.
+json HeightBakeFields(ECS::World& world, const TerrainECS::TiledTerrainData& tiled)
+{
+    const TerrainECS::TerrainHeightBakeReport& report = tiled.HeightBakeReport;
+    return {{"path", TerrainECS::TerrainHeightBakePathName(report.Path)},
+            {"firstRefusal", RefusalJson(world, report.FirstRefusal())},
+            {"modifierRefusal", RefusalJson(world, report.ModifierRefusal)},
+            {"otherModifierRefusals", report.OtherModifierRefusals},
+            {"pageOverlayComposedSamples", report.PageOverlayComposedSamples}};
+}
+
+// The newest atlas frame: its slot packs by kind, the coarse splats they took from the stand-in, its upload staging
+// and its coarse field rebuilds. All zero on a parked camera and on a terrain that does not use the atlas.
+json AtlasPatchFields(ECS::World& /*world*/, const TerrainECS::TiledTerrainData& tiled)
+{
+    const TerrainECS::TerrainAtlasPatchCounts& counts = tiled.AtlasPatchCounts;
+    return {{"coarsePacks", counts.CoarsePacks},
+            {"fullPacks", counts.FullPacks},
+            {"splatOnlyPacks", counts.SplatOnlyPacks},
+            {"coarseSplatsFromStandIn", counts.CoarseSplatsFromStandIn},
+            {"uploadBuffersCreated", counts.UploadBuffersCreated},
+            {"bytesStaged", counts.BytesStaged},
+            {"coarseFieldRebuilds", counts.CoarseFieldRebuilds}};
+}
+
+// The normal remakes after a Height Scale edit in the newest streaming update: the jobs started, the remade normals
+// applied, the tiles that wait and the waiting tiles its start scan read. All zero on a terrain at rest.
+json NormalRemakeFields(ECS::World& /*world*/, const TerrainECS::TiledTerrainData& tiled)
+{
+    const TerrainECS::TerrainNormalRemakeCounts& counts = tiled.NormalRemakeCounts;
+    return {{"jobsStarted", counts.JobsStarted},
+            {"normalsApplied", counts.NormalsApplied},
+            {"tilesWaiting", counts.TilesWaiting},
+            {"tilesScanned", counts.TilesScanned}};
 }
 
 json HeightStats(const Terrain::HeightfieldData& hf)
@@ -219,7 +259,7 @@ json SplatmapStats(const std::vector<uint8>& splatmap, uint32 width, uint32 heig
     return out;
 }
 
-// The colour map's CPU state: whether a writer reaches the terrain, its lattice, and how many texels
+// The color map's CPU state: whether a writer reaches the terrain, its lattice, and how many texels
 // carry a weight with the largest and the mean weight among them (0 to 1), so a caller can prove the
 // soil was written without a screenshot.
 json ColorMapStats(const TerrainECS::TerrainColorMap& map)
@@ -246,20 +286,43 @@ json ColorMapStats(const TerrainECS::TerrainColorMap& map)
                 {"meanWeight", weighted ? weightSum / (255.0 * static_cast<double>(weighted)) : 0.0}};
 }
 
+// The sum of `magnitude` over every texel of `table`.
+template <class Magnitude>
+double SumTexels(const TerrainECS::ZoneChunkTable& table, Magnitude magnitude)
+{
+    const uint32 width = table.Width();
+    const uint32 height = table.Height();
+    double sum = 0.0;
+    for (uint32 z = 0; z < height; ++z)
+        for (uint32 x = 0; x < width; ++x)
+            sum += magnitude(table.TexelAt(x, z));
+    return sum;
+}
+
 // Summed magnitude of a zone's written texels — |offset| for a sculpt payload, weight for
-// a paint mask, the weight channel for a colour payload. An effect-side scalar that is 0 for an untouched zone and moves with every
+// a paint mask, the weight channel for a color payload. An effect-side scalar that is 0 for an untouched zone and moves with every
 // dab, so a caller can prove texels were written rather than trusting a success code.
 double ZoneWrittenMagnitude(const TerrainECS::TerrainZonePayload& payload)
 {
-    double sum = 0.0;
-    for (const float32 v : payload.Offsets)
-        sum += std::abs(static_cast<double>(v));
-    for (const uint8 v : payload.Mask)
-        sum += static_cast<double>(v);
-    for (std::size_t i = TerrainECS::kZonePayloadColorChannels - 1; i < payload.Color.size();
-         i += TerrainECS::kZonePayloadColorChannels)
-        sum += static_cast<double>(payload.Color[i]);
-    return sum;
+    const TerrainECS::ZoneTexelView texels = payload.TexelView();
+    if (!texels.IsLoaded())
+        return 0.0;
+    const TerrainECS::ZoneChunkTable& table = *texels.Table();
+    switch (payload.Format())
+    {
+    case TerrainECS::ZonePayloadFormat::PaintMaskR8:
+        return SumTexels(table, [](const uint8* texel) { return static_cast<double>(*texel); });
+    case TerrainECS::ZonePayloadFormat::SculptOffsetR32F:
+        return SumTexels(table, [](const uint8* texel)
+                         { return std::abs(static_cast<double>(*reinterpret_cast<const float32*>(texel))); });
+    case TerrainECS::ZonePayloadFormat::ColorRGBA32F:
+        return SumTexels(table,
+                         [](const uint8* texel) {
+                             return static_cast<double>(
+                                 reinterpret_cast<const float32*>(texel)[TerrainECS::kZonePayloadColorChannels - 1]);
+                         });
+    }
+    return 0.0;
 }
 
 const char* ZonePayloadFormatName(TerrainECS::ZonePayloadFormat format)
@@ -289,12 +352,12 @@ json PlanarZoneReport(const Editor::SceneTools::TerrainBrushTool& brush, Terrain
         return json{};
     const bool sameZone = payloadGuid == payloadBefore;
     return json{
-        {"entityId", brush.GetActiveZone().id},
+        {"entityId", Editor::EntityJson(brush.GetActiveZone())},
         {"payload", payloadGuid.ToString()},
         {"createdThisStroke", !sameZone},
-        {"format", ZonePayloadFormatName(payload->Format)},
-        {"width", payload->Width},
-        {"height", payload->Height},
+        {"format", ZonePayloadFormatName(payload->Format())},
+        {"width", payload->Width()},
+        {"height", payload->Height()},
         {"dataVersion", {{"before", sameZone ? versionBefore : 0ull},
                          {"after", payload->DataVersion}}},
         {"writtenMagnitude", {{"before", sameZone ? magnitudeBefore : 0.0},
@@ -303,119 +366,27 @@ json PlanarZoneReport(const Editor::SceneTools::TerrainBrushTool& brush, Terrain
     };
 }
 
-// One sampled corner of the corner-height audit.
-struct CornerHeightError
-{
-    uint64_t HeapId = 0;
-    float X = 0.0f;
-    float Z = 0.0f;
-    float CachedY = 0.0f;
-    float CpuY = 0.0f;
-    float Error = 0.0f;
-};
-
-bool LargerError(const CornerHeightError& a, const CornerHeightError& b)
-{
-    return a.Error > b.Error;
-}
-
-// Keeps the `capacity` largest errors seen so far, in no order.
-void KeepIfAmongWorst(std::vector<CornerHeightError>& worst, size_t capacity, const CornerHeightError& e)
-{
-    if (worst.size() < capacity)
-    {
-        worst.push_back(e);
-        return;
-    }
-    const auto smallest = std::min_element(worst.begin(), worst.end(),
-                                           [](const CornerHeightError& a, const CornerHeightError& b) {
-                                               return a.Error < b.Error;
-                                           });
-    if (e.Error > smallest->Error)
-        *smallest = e;
-}
-
-// Cached corner HEIGHTS against the CPU composed heightfield, on a stride of the live VISIBLE
-// bisectors (planar, world-corner storage). The topology audit cannot see a corner whose y froze
-// while the height texture moved under it (a streamed or re-baked region the dirty-rect channel
-// never flagged): that corner draws a floater or a shard, and Classify's frustum test on it can
-// drop a facet that is in view. The GPU samples the height texture at the corner UV; the CPU query
-// reads the composed heightfield, so the two agree to a lattice cell, and a stale corner is
-// metres off.
 // The first visible corner in world space, or the origin when there is none: the audit reads the
 // terrain under it.
-Mathematics::Vector3 FirstWorldCorner(const CBTTerrain::CBTTreeSnapshot& snapshot)
+Mathematics::WorldPosition FirstWorldCorner(const CBTTerrain::CBTTreeSnapshot& snapshot)
 {
     for (uint32_t i = 0; i < snapshot.VisibleCount; ++i)
     {
         const uint32_t slot = snapshot.IndicesVisible[i];
         if (slot >= snapshot.PoolSize || snapshot.HeapIds[slot] == CBTTerrain::kFreeSlotHeapID)
             continue;
-        const CBTTerrain::CBTVertexData& v = snapshot.Vertices[slot];
-        return Mathematics::Vector3(v.Corner0[0], v.Corner0[1], v.Corner0[2]);
+        return CBTTerrain::CornerWorldPosition(snapshot.Vertices[slot], 0u);
     }
-    return Mathematics::Vector3{};
+    return Mathematics::WorldPosition{};
 }
 
-json CornerHeightAudit(const CBTTerrain::CBTTreeSnapshot& snapshot,
-                       const TerrainECS::SurfaceHeightQuery& query)
+// The audit's `heights` part, or why it compared no corner.
+json CornerHeights(const CBTTerrain::CBTTreeSnapshot& snapshot)
 {
-    constexpr uint32_t kMaxSamples = 8192u;
-    constexpr size_t kWorstRows = 8u;
-    constexpr float kStaleOver1M = 1.0f;
-    constexpr float kStaleOver2M = 2.0f;
-    std::vector<float> errors;
-    errors.reserve(kMaxSamples);
-    std::vector<CornerHeightError> worst;
-    worst.reserve(kWorstRows);
-    float worstErr = 0.0f;
-    uint32_t overOneMetre = 0, overTwoMetres = 0, unsampled = 0;
-    const uint32_t stride = std::max(1u, (snapshot.VisibleCount * 3u + kMaxSamples - 1u) / kMaxSamples);
-    uint32_t cursor = 0;
-    for (uint32_t i = 0; i < snapshot.VisibleCount && errors.size() < kMaxSamples; ++i)
-    {
-        const uint32_t slot = snapshot.IndicesVisible[i];
-        if (slot >= snapshot.PoolSize || snapshot.HeapIds[slot] == CBTTerrain::kFreeSlotHeapID)
-            continue;
-        const CBTTerrain::CBTVertexData& v = snapshot.Vertices[slot];
-        const float* corners[3] = {v.Corner0, v.Corner1, v.Corner2};
-        for (uint32_t k = 0; k < 3u; ++k, ++cursor)
-        {
-            if (cursor % stride != 0u)
-                continue;
-            // The audit compares the GPU's corners with the CPU's finest height (RequireFinest): a
-            // coarse answer would report its own level's error, so a corner without the finest
-            // height on the CPU is counted unsampled.
-            TerrainECS::SurfaceHeightSample sample;
-            if (!query.SampleHeight(Mathematics::Vector3(corners[k][0], 0.0f, corners[k][2]),
-                                    TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
-            {
-                ++unsampled;
-                continue;
-            }
-            const float cpuY = sample.Height;
-            const float err = std::fabs(corners[k][1] - cpuY);
-            errors.push_back(err);
-            if (err > kStaleOver1M)
-                ++overOneMetre;
-            if (err > kStaleOver2M)
-                ++overTwoMetres;
-            worstErr = std::max(worstErr, err);
-            KeepIfAmongWorst(worst, kWorstRows,
-                             {snapshot.HeapIds[slot], corners[k][0], corners[k][2], corners[k][1], cpuY, err});
-        }
-    }
-    std::sort(worst.begin(), worst.end(), LargerError);
-    json worstRows = json::array();
-    for (const CornerHeightError& e : worst)
-        worstRows.push_back({{"heapId", e.HeapId}, {"x", e.X}, {"z", e.Z}, {"cachedY", e.CachedY},
-                             {"cpuY", e.CpuY}, {"err", e.Error}});
-    std::sort(errors.begin(), errors.end());
-    const float p99 =
-        errors.empty() ? 0.0f : errors[static_cast<size_t>(static_cast<double>(errors.size()) * 0.99)];
-    return json{{"sampled", errors.size()}, {"unsampled", unsampled}, {"maxAbsErrM", worstErr},
-                {"p99AbsErrM", p99},         {"over1m", overOneMetre},         {"over2m", overTwoMetres},
-                {"worst", std::move(worstRows)}};
+    auto* world = EngineCore::GetInstance().GetPrimaryWorld();
+    if (!world)
+        return Editor::CornerHeightsNotMeasured(0u, "no primary world");
+    return Editor::CornerHeightAudit(snapshot, TerrainECS::ResolveSurfaceHeightQuery(*world, FirstWorldCorner(snapshot)));
 }
 
 // How far a stop's planar keep step search has come, in the words get_terrain_stats documents.
@@ -485,6 +456,29 @@ json VisibleLeavesByArea(const SceneViewController* scene, const CBTTerrain::CBT
                 {"oneToSixteenPx2", bands.OneToSixteenPx},
                 {"aboveSixteenPx2", bands.AboveSixteenPx},
                 {"viewportPx", {widthPx, heightPx}}};
+}
+
+// Each view of the terrain's cull-view table, cull view 0 first: its stream's leaf count and the live leaves
+// in its camera's frustum that its stream misses.
+json CullViewStreams(Engine::Renderer::RenderServices& rs, const CBTTerrainECS::CBTRenderFeature& cbt,
+                     const CBTTerrain::CBTTreeSnapshot& snapshot)
+{
+    json views = json::array();
+    const std::span<const Rendering::ViewId> table = cbt.GetCullViews();
+    for (uint32_t cullView = 0; cullView < table.size(); ++cullView)
+    {
+        const bool claiming = cullView == 0u;
+        const std::span<const uint32_t> stream =
+            claiming ? std::span<const uint32_t>(snapshot.IndicesVisible) : snapshot.IndicesCullViews[cullView - 1u];
+        const Rendering::CameraData camera = rs.Views().ResolveCameraData(table[cullView]);
+        const uint32_t missing = CBTTerrain::CountFrustumLeavesMissingFromStream(
+            snapshot, stream, camera.viewProjRel,
+            Mathematics::Vector3Int(camera.renderOriginSector[0], camera.renderOriginSector[1], camera.renderOriginSector[2]));
+        views.push_back({{"view", table[cullView]},
+                         {"streamCount", claiming ? snapshot.VisibleCount : snapshot.CullViewCounts[cullView - 1u]},
+                         {"frustumLeavesMissing", missing}});
+    }
+    return views;
 }
 
 // The `census` part of get_terrain_stats: the census of the newest update that counted it, then a request for the
@@ -560,7 +554,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
             const auto* grass = world->GetComponent<Components::TerrainGrass>(entity);
 
             json item;
-            item["entityId"] = entity.id;
+            item["entityId"] = Editor::EntityJson(entity);
             item["name"] = EntityNameFromWorld(world, entity);
             item["component"] = {
                 {"enabled", ECS::Entity(world, entity).IsEnabled<Components::Terrain>()},
@@ -749,9 +743,9 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
 
                 active.push_back({
                     {"handle", {{"index", info.Handle.Index}, {"generation", info.Handle.Generation}}},
-                    {"worldOriginX", info.WorldOriginX},
+                    {"worldOriginX", info.Corner.ExactX()},
                     {"worldOriginY", info.WorldOriginY},
-                    {"worldOriginZ", info.WorldOriginZ},
+                    {"worldOriginZ", info.Corner.ExactZ()},
                     {"sizeX", info.SizeX},
                     {"sizeZ", info.SizeZ},
                     {"heightScale", info.HeightScale},
@@ -770,7 +764,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
                     {"atlasGrassBindlessIndex", info.AtlasGrassBindlessIndex},
                     {"atlasGrassCoarseBindlessIndex", info.AtlasGrassCoarseBindlessIndex},
                     {"grassControlsSuppressedPlacement", info.GrassControlsSuppressedPlacement},
-                    // The colour map the ground and the blade roots read: the unified map's bindless
+                    // The color map the ground and the blade roots read: the unified map's bindless
                     // slot, or the atlas map and its coarse map's. 0 = no map bound (identity).
                     {"colorMapBindlessIndex", info.ColorMapBindlessIndex},
                     {"atlasColorBindlessIndex", info.AtlasColorBindlessIndex},
@@ -900,7 +894,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
     // interior edge shared by exactly two leaves, links reciprocal, corner UVs fresh, the draw
     // streams exactly the live and VISIBLE sets. The mechanical answer to "is there a hole",
     // independent of what the GPU cached. A one-shot WaitForIdle readback (~160 MiB at the 1M
-    // pool) plus a sort of three edges per leaf: a diagnostic to query at a pose, never per frame.
+    // pool) plus a count of three edges per leaf in flat hash maps: a diagnostic to query at a pose, never per frame.
     server.RegisterHandler("get_cbt_tree_audit",
                            [&app](const EditorDebugServer::RequestContext& /*ctx*/) -> json
     {
@@ -920,13 +914,11 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         for (uint64_t heapId : audit.SampleBadHeapIds)
             sample.push_back(heapId);
 
-        json heights;
-        if (snapshot.DomainMode == CBTTerrain::kDomainPlanar && !snapshot.Vertices.empty())
-            if (auto* world = EngineCore::GetInstance().GetPrimaryWorld())
-                heights = CornerHeightAudit(snapshot, TerrainECS::ResolveSurfaceHeightQuery(*world, FirstWorldCorner(snapshot)));
+        json heights = CornerHeights(snapshot);
         const SceneViewController* scene = app.m_Windows.empty() ? nullptr : app.m_Windows[0]->scene.get();
         return json{
             {"visibleByArea", VisibleLeavesByArea(scene, snapshot)},
+            {"cullViews", CullViewStreams(*rs, *cbt, snapshot)},
             {"heights", std::move(heights)},
             {"domain", snapshot.DomainMode == CBTTerrain::kDomainSpherical ? "spherical" : "planar"},
             {"poolSize", snapshot.PoolSize},
@@ -945,7 +937,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
             {"streamVisibleErrors", audit.StreamVisibleErrors},
             {"vertexEvalCounter", cbt->GetInstance().ReadVertexEvalCount()},
             {"watertight", audit.Watertight()},
-            {"clean", audit.Clean()},
+            {"topologyAndCachesClean", audit.Clean()},
             // The logical tree's signature (sorted live HeapIDs): two captures of one pose agree
             // iff the tessellation is the same, whatever slots it landed in.
             {"treeSignature", CBTTerrain::TreeSignature(snapshot)},
@@ -954,18 +946,30 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
 
     // CBT tessellation-health report (round-8e confirmation tooling). Answers "is the triangulation
     // converged and correct, or is it saturated/deadlocked?" at any moment. The saturation-deadlock
-    // fingerprint is mergeDemand >> mergeServed with liveCount == poolSize: the topology is frozen, so
+    // fingerprint is liveCount == poolSize with splits refused and mergeServed 0: the topology is frozen, so
     // a static-camera edit / TargetPixelError change cannot re-tessellate until the camera moves. Does
     // a self-contained GPU readback (WaitForIdle) — a one-frame hitch when queried, never per-frame.
     server.RegisterHandler("get_terrain_stats",
                            [](const EditorDebugServer::RequestContext& ctx) -> json
     {
+        // recordArrivals applies before the CBT check: a recording switched on before a terrain draws sees its
+        // first arrivals.
+        auto* heightService = TerrainECS::TerrainService::TryGet();
+        const Editor::RecordArrivalsRequest recordArrivals =
+            Editor::ReadRecordArrivals(ctx.params, heightService != nullptr);
+        if (!recordArrivals.Refusal.empty())
+            return Editor::RefuseRequest(recordArrivals.Refusal);
+        if (recordArrivals.Record)
+            heightService->GetTerrainPages().RecordPageWaits(*recordArrivals.Record);
+
         auto* rs = EngineCore::GetInstance().GetRenderServices();
         auto* cbt = rs ? rs->GetFeature<CBTTerrainECS::CBTRenderFeature>() : nullptr;
         if (!cbt)
             return json{{"active", false},
                         {"note", "no CBTRenderFeature — no active CBT terrain in this scene"},
-                        {"heightBake", HeightBakeReports()}};
+                        {"heightBake", TiledTerrainReports(HeightBakeFields)},
+                        {"atlasPatch", TiledTerrainReports(AtlasPatchFields)},
+                        {"normalRemakes", TiledTerrainReports(NormalRemakeFields)}};
 
         const auto& domain = cbt->GetDomainConfig();
         const bool spherical = domain.DomainMode == CBTTerrain::kDomainSpherical;
@@ -988,13 +992,18 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
             {"rendering", publication == TerrainECS::TerrainPublicationState::Published},
             {"diagnosis", TerrainECS::TerrainPublicationDescription(publication)}
         };
-        out["heightBake"] = HeightBakeReports();
+        out["heightBake"] = TiledTerrainReports(HeightBakeFields);
+        out["atlasPatch"] = TiledTerrainReports(AtlasPatchFields);
+        out["normalRemakes"] = TiledTerrainReports(NormalRemakeFields);
+        if (terrainFeature)
+        {
+            const TerrainECS::TerrainRenderFeature::GpuSplatBakeCounts splat = terrainFeature->GetGpuSplatBakeCounts();
+            out["gpuSplatBake"] = {{"tilesRecorded", splat.TilesRecorded}, {"tilesPending", splat.TilesPending}};
+        }
         out["active"] = cbt->IsActive();
         out["initialized"] = cbt->IsInitialized();
-        out["domain"] = spherical ? "spherical" : "planar";
-        out["planetRadius"] = domain.PlanetRadius;
-        out["reliefAmplitude"] = domain.ReliefAmplitude;
-        out["reliefOctaves"] = domain.ReliefOctaves;
+        out.update(Editor::DescribeCBTDomain(*cbt));
+        out["waterPlane"] = Editor::DescribeCBTWaterPlane(cbt->GetWaterPlane(), domain.DomainMode);
         // The authored target and the threshold the kernels applied at the view's render height.
         const json splitThreshold = Editor::DescribeTerrainSplitThreshold(
             cbt->GetTargetPixelError(), cbt->GetAppliedSplitThresholdPx(), cbt->GetAppliedRenderHeightPx());
@@ -1012,9 +1021,6 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
             spherical ? Components::TerrainDomain::Spherical : Components::TerrainDomain::Planar,
             cbt->UsesNarrowHeap());
         out["nearFieldGate"] = cbt->GetClassify().NearFieldGate != 0u; // the round-8e fix state
-        // Whether the planar pool-pressure controller is armed (GE_CBT_POOL_PRESSURE). Without it a
-        // pressureStep of 0 below reads the same whether the controller is off or simply not engaged.
-        out["poolPressure"] = cbt->GetClassify().PoolPressure != 0u;
         out["updateRecordCount"] = static_cast<uint64_t>(cbt->GetUpdateRecordCount());
         // Page samples no resident page answered: the newest read update, and the updates with any.
         out["unresolvedPageSamples"] = cbt->GetUnresolvedPageSamples();
@@ -1022,7 +1028,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
 
         // Each page stream's wanted pages per level and how many of them are resident: the height streams,
         // the planets, then the surface streams.
-        if (auto* heightService = TerrainECS::TerrainService::TryGet())
+        if (heightService)
         {
             std::vector<TerrainECS::PageStreamCounts> streams;
             heightService->GetTerrainPages().StreamCounts(streams);
@@ -1054,7 +1060,15 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
                 pageStreams.push_back(std::move(entry));
             }
             out["pageStreams"] = std::move(pageStreams);
-            out["pageVisits"] = heightService->GetTerrainPages().Residency().PageVisitsThisFrame();
+            const PageStreaming::PageResidencyManager& residency = heightService->GetTerrainPages().Residency();
+            json pagePools = json::array();
+            for (const TerrainECS::TerrainPagePool& pool : TerrainECS::kTerrainPagePools)
+                if (const PageStreaming::PageCache* cache = residency.FindFieldCache(pool.Field))
+                    pagePools.push_back(Editor::DescribePagePool(
+                        pool.Name, cache->Counts(), cache->Arrivals(), residency.OpenWaits(pool.Field),
+                        residency.RecordsWaits(), residency.WaitsRecordedSince()));
+            out["pagePools"] = std::move(pagePools);
+            out["pageVisits"] = residency.PageVisitsThisFrame();
             out["pagedTables"] = PagedTableReports(rs ? rs->GetFeature<TerrainECS::TerrainPageFeature>() : nullptr);
         }
 
@@ -1071,8 +1085,10 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         out["freeCount"] = st.FreeCount;
         out["splitDemand"] = st.SplitDemand;
         out["splitServed"] = st.SplitServed;
-        out["mergeDemand"] = st.MergeDemand;
-        out["mergeServed"] = st.MergeServed;
+        // The slots that the refused splits needed. Above 0 in an update that served no split, the pool cannot
+        // hold the view.
+        out["refusedSplitNeed"] = st.RefusedSplitNeed;
+        out.update(Editor::DescribeCBTMerges(st));
         out["overflowTotal"] = st.OverflowTotal;
         // Since-init count of GPU-written dispatch widths clamped to the pool bound. Non-zero
         // means a corrupted count (sum-tree root / work-queue counter) was produced and caught
@@ -1121,14 +1137,17 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
     // Params:
     //   pos  [x,y,z]      world position of the dab. Planar: the XZ column is probed down
     //                     onto the terrain (the Y you pass is ignored — the stroke lands on
-    //                     the surface). Planet: the direction from the world origin.
-    //   dir  [x,y,z]      planet surface direction — spherical terrains only.
+    //                     the surface). Planet: the direction from the planet's center.
+    //   dir  [x,y,z]      planet surface direction from its center — spherical terrains only.
     //   end_pos / end_dir optional stroke end; `count` dabs interpolate start -> end
     //                     (planar: lerp of positions, planet: slerp of directions)
     //   count             dabs to apply (default 1, max 256)
-    //   radius            brush radius, world metres (optional; persists on the tool)
-    //   strength          brush strength, metres/dab (optional; persists on the tool)
-    //   mode              "raise" | "lower" (optional; persists on the tool)
+    //   radius            brush radius, world meters (optional; persists on the tool)
+    //   mode              "raise" | "lower" | "paint" (paint on a planar terrain only; persists on the tool)
+    //   strength          the strength of the mode: meters a second for raise and lower, an
+    //                     opacity from 0 to 1 for paint (optional; persists on the tool)
+    //   seconds           how long the stroke holds the brush down, spread evenly over its
+    //                     dabs (default 1): a raise of strength S adds S * seconds at one spot
     //   hold              true = leave the stroke open (mouse still down: the planet's
     //                     transient preview stays live; no undo entry yet). Default false.
     //   release_only      true = no dabs, just release a held stroke (commit + one undo entry)
@@ -1146,7 +1165,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         if (app.m_Windows.empty() || !app.m_Windows[0]->scene)
             return Editor::RefuseRequest("No scene view controller");
         auto* brush = dynamic_cast<Editor::SceneTools::TerrainBrushTool*>(
-            app.m_Windows[0]->scene->GetRegisteredTool("terrainBrush"));
+            app.m_Windows[0]->scene->GetRegisteredTool(Editor::kTerrainBrushToolId));
         if (!brush)
             return Editor::RefuseRequest("No terrain brush tool");
         auto* svc = TerrainECS::TerrainService::TryGet();
@@ -1160,24 +1179,34 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
             return Editor::RefuseRequest("No active terrain in the scene — create one first "
                                          "(execute_command create_terrain / create_planet_5km)");
         const bool spherical = active.Domain == Components::TerrainDomain::Spherical;
+        // A planet's stroke targets are taken from its center, the planet entity's exact world position.
+        std::optional<Mathematics::WorldPosition> planetCenter;
+        if (spherical)
+        {
+            const auto* planetTransform =
+                world->GetComponent<Components::WorldTransform>(CBTTerrainECS::FindActiveTerrainEntity(*world));
+            planetCenter = planetTransform ? planetTransform->GetPosition() : Mathematics::WorldPosition{};
+        }
 
-        // Optional brush parameter overrides (same persistence semantics as set_terrain_brush).
+        // Optional brush parameter overrides (same persistence semantics as set_terrain_brush). The
+        // mode comes before the strength: the strength is the strength of the mode.
+        Editor::SceneTools::TerrainBrushSettings& settings = brush->GetSettings();
         if (ctx.params.contains("radius"))
-            brush->SetRadius(ctx.params["radius"].get<float>());
-        if (ctx.params.contains("strength"))
-            brush->SetStrength(ctx.params["strength"].get<float>());
+            settings.SetRadius(ctx.params["radius"].get<float>());
         if (ctx.params.contains("mode"))
         {
             using Mode = Editor::SceneTools::TerrainBrushMode;
-            const std::string m = ctx.params["mode"].get<std::string>();
-            if (m == "raise")      brush->SetMode(Mode::Raise);
-            else if (m == "lower") brush->SetMode(Mode::Lower);
-            else if (m == "paint" && !spherical) brush->SetMode(Mode::Paint);
-            else if (m == "paint") return Editor::RefuseRequest("paint is not supported on a planet "
+            const std::string modeName = ctx.params["mode"].get<std::string>();
+            if (modeName == "raise")      settings.SetMode(Mode::Raise);
+            else if (modeName == "lower") settings.SetMode(Mode::Lower);
+            else if (modeName == "paint" && !spherical) settings.SetMode(Mode::Paint);
+            else if (modeName == "paint") return Editor::RefuseRequest("paint is not supported on a planet "
                                                                 "(planet sculpt v1 is raise|lower)");
             else return Editor::RefuseRequest("mode must be raise|lower, or paint on a planar terrain");
         }
-        if (spherical && brush->GetMode() == Editor::SceneTools::TerrainBrushMode::Paint)
+        if (ctx.params.contains("strength"))
+            settings.SetStrength(ctx.params["strength"].get<float>());
+        if (spherical && settings.GetMode() == Editor::SceneTools::TerrainBrushMode::Paint)
             return Editor::RefuseRequest("brush mode is 'paint' — planet sculpt supports raise|lower only; "
                                          "pass mode:\"raise\" or mode:\"lower\"");
 
@@ -1185,48 +1214,53 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         const bool probeOnly = ctx.params.value("probe_only", false);
 
         std::string err;
-        Mathematics::Vector3 startTarget{};
+        Mathematics::WorldPosition startTarget{};
         if (probeOnly)
         {
-            if (!Editor::ResolveStrokeTarget(ctx.params, "pos", "dir", spherical, startTarget, err))
+            if (!Editor::ResolveStrokeTarget(ctx.params, "pos", "dir", planetCenter, startTarget, err))
                 return Editor::RefuseRequest(err.empty() ? "probe_only needs 'pos' (or 'dir' on a planet)"
                                                          : err);
-            Mathematics::Vector3 hit{};
+            Mathematics::WorldPosition hit{};
             Mathematics::Vector3 normal{};
             if (!brush->ProbeSurfaceAt(startTarget, hit, normal))
                 return Editor::RefuseRequest("No terrain surface at the requested target",
-                                             json{{"target", {startTarget.x, startTarget.y, startTarget.z}}});
+                                             json{{"target", {startTarget.X, startTarget.Y, startTarget.Z}}});
             return json{{"ok", true},
                         {"domain", spherical ? "spherical" : "planar"},
                         {"probeOnly", true},
-                        {"point", {hit.x, hit.y, hit.z}},
+                        {"point", {hit.X, hit.Y, hit.Z}},
                         {"normal", {normal.x, normal.y, normal.z}}};
         }
         if (!releaseOnly &&
-            !Editor::ResolveStrokeTarget(ctx.params, "pos", "dir", spherical, startTarget, err))
+            !Editor::ResolveStrokeTarget(ctx.params, "pos", "dir", planetCenter, startTarget, err))
             return Editor::RefuseRequest(err.empty()
                                              ? (spherical ? "Provide 'pos' or 'dir' as a [x,y,z] array"
                                                           : "Provide 'pos' as a [x,y,z] world position")
                                              : err);
 
-        Mathematics::Vector3 endTarget = startTarget;
+        Mathematics::WorldPosition endTarget = startTarget;
         const bool hasEnd =
-            Editor::ResolveStrokeTarget(ctx.params, "end_pos", "end_dir", spherical, endTarget, err);
+            Editor::ResolveStrokeTarget(ctx.params, "end_pos", "end_dir", planetCenter, endTarget, err);
         if (!hasEnd && !err.empty())
             return Editor::RefuseRequest(err);
 
         const int count = ctx.params.value("count", 1);
         if (count < 1 || count > kMaxStrokeDabs)
             return Editor::RefuseRequest("count must be 1..256");
+        constexpr float kDefaultStrokeSeconds = 1.0f;
+        const float strokeSeconds = ctx.params.value("seconds", kDefaultStrokeSeconds);
+        if (!(strokeSeconds >= 0.0f))
+            return Editor::RefuseRequest("seconds must be 0 or more");
+        const float dabSeconds = strokeSeconds / static_cast<float>(count);
 
-        const uint32 planet = CBTTerrainECS::FindActiveTerrainEntity(*world).id;
+        const ECS::EntityHandle planet = CBTTerrainECS::FindActiveTerrainEntity(*world);
         // A refused sculpt takes no dab, and the reply states the refusal.
         const std::string refusal =
             spherical && !releaseOnly ? Editor::DescribePlanetDabRefusal(*svc, planet, active) : std::string{};
         if (!refusal.empty())
         {
             if (brush->IsStroking())
-                brush->ApplyStrokePhase(Phase::End, Mathematics::Vector3{});
+                brush->ApplyStrokePhase(Phase::End, Mathematics::WorldPosition{}, 0.0f);
             return Editor::RefuseRequest(refusal, json{{"dabsApplied", 0}});
         }
         const auto planetLayerVersion = [svc, planet]() -> uint64 {
@@ -1260,46 +1294,41 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         {
             for (int i = 0; i < count; ++i)
             {
-                const float t = count > 1 ? static_cast<float>(i) / static_cast<float>(count - 1) : 0.0f;
-                Mathematics::Vector3 target = startTarget;
-                if (hasEnd)
-                {
-                    target = spherical
-                                 ? Editor::SlerpDir(startTarget.Normalize(), endTarget.Normalize(), t)
-                                 : startTarget + (endTarget - startTarget) * t;
-                }
+                const double t = count > 1 ? static_cast<double>(i) / static_cast<double>(count - 1) : 0.0;
+                const Mathematics::WorldPosition target =
+                    Editor::StrokeDabTarget(startTarget, endTarget, hasEnd, planetCenter, t);
 
-                Mathematics::Vector3 hit{};
+                Mathematics::WorldPosition hit{};
                 Mathematics::Vector3 normal{};
                 if (!brush->ProbeSurfaceAt(target, hit, normal))
                 {
                     // Close whatever this call opened so an aborted stroke cannot leak an
                     // armed capture into the next one.
-                    brush->ApplyStrokePhase(Phase::End, hit);
+                    brush->ApplyStrokePhase(Phase::End, hit, 0.0f);
                     return Editor::RefuseRequest(spherical
                                            ? "The planet has no positive radius — nothing to sculpt"
                                            : "No terrain surface under the requested position — the XZ "
                                              "column is outside the active terrain's footprint",
-                                                 json{{"target", {target.x, target.y, target.z}},
+                                                 json{{"target", {target.X, target.Y, target.Z}},
                                                       {"dabIndex", i},
                                                       {"dabsApplied", applied}});
                 }
 
                 const Phase phase = brush->IsStroking() ? Phase::Continue : Phase::Begin;
-                if (!brush->ApplyStrokePhase(phase, hit))
+                if (!brush->ApplyStrokePhase(phase, hit, dabSeconds))
                 {
-                    brush->ApplyStrokePhase(Phase::End, hit);
+                    brush->ApplyStrokePhase(Phase::End, hit, 0.0f);
                     return Editor::RefuseRequest("Brush stroke did not start — the terrain service could "
                                                  "not provide a zone payload for this position",
-                                                 json{{"target", {hit.x, hit.y, hit.z}},
+                                                 json{{"target", {hit.X, hit.Y, hit.Z}},
                                                       {"dabIndex", i},
                                                       {"dabsApplied", applied}});
                 }
-                dabs.push_back({hit.x, hit.y, hit.z});
+                dabs.push_back({hit.X, hit.Y, hit.Z});
                 ++applied;
             }
         }
-        const bool undoRecorded = hold ? false : brush->ApplyStrokePhase(Phase::End, Mathematics::Vector3{});
+        const bool undoRecorded = hold ? false : brush->ApplyStrokePhase(Phase::End, Mathematics::WorldPosition{}, 0.0f);
 
         json out;
         out["ok"] = true;
@@ -1307,17 +1336,17 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         out["dabsApplied"] = applied;
         out["dabPoints"] = std::move(dabs);
         out["brush"] = {
-            {"mode", brush->GetMode() == Editor::SceneTools::TerrainBrushMode::Lower  ? "lower"
-                     : brush->GetMode() == Editor::SceneTools::TerrainBrushMode::Paint ? "paint"
+            {"mode", settings.GetMode() == Editor::SceneTools::TerrainBrushMode::Lower  ? "lower"
+                     : settings.GetMode() == Editor::SceneTools::TerrainBrushMode::Paint ? "paint"
                                                                                        : "raise"},
-            {"radius", brush->GetRadius()},
-            {"strength", brush->GetStrength()}
+            {"radius", settings.GetRadius()},
+            {"strength", settings.GetStrength()}
         };
         if (spherical)
         {
             // The effect-side proof: the planet layer's version moves when a dab writes it.
             const float angularRadius =
-                active.PlanetRadius > 0.0f ? brush->GetRadius() / active.PlanetRadius : 0.0f;
+                active.PlanetRadius > 0.0f ? settings.GetRadius() / active.PlanetRadius : 0.0f;
             out["planet"] = {{"radius", active.PlanetRadius}, {"angularRadius", angularRadius}};
             out["sculptVersion"] = {{"before", sculptVersionBefore}, {"after", planetLayerVersion()}};
             // The apron refreshes this call's dabs made in the sculpt layer, and the page searches they made.

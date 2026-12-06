@@ -116,24 +116,27 @@ inline Mathematics::Matrix4x4 ComputeRebasedLightVP(const Mathematics::Matrix4x4
     return out;
 }
 
-// Moves a retained origin-relative matrix from sector `from` to sector `to`:
-// out = m * translate((to - from) * kWorldSectorSize), in double. Writes only the translation
-// column (12..15): the caller copies the other columns into `out`, and copies m itself when from == to.
-inline void RebaseTranslationColumnBySectorDelta(const float32 m[16], const int32 from[3],
-                                                 const int32 to[3], float32 out[16])
+// Moves a retained origin-relative matrix (a view-projection) from sector `from` to sector `to`:
+// matrix * translate((to - from) * kWorldSectorSize), in double, rounded once. Only the translation column
+// changes; when from == to the result is `matrix`, bit for bit.
+inline Mathematics::Matrix4x4 PostmultiplyTranslationBySectorDelta(const Mathematics::Matrix4x4& matrix,
+                                                                   const Mathematics::Vector3Int& from,
+                                                                   const Mathematics::Vector3Int& to)
 {
+    if (from == to)
+        return matrix;
     const float64 size = Mathematics::kWorldSectorSize;
-    const float64 dx = static_cast<float64>(to[0] - from[0]) * size;
-    const float64 dy = static_cast<float64>(to[1] - from[1]) * size;
-    const float64 dz = static_cast<float64>(to[2] - from[2]) * size;
-    for (int32 r = 0; r < 4; ++r)
+    const float64 dx = static_cast<float64>(to.x - from.x) * size;
+    const float64 dy = static_cast<float64>(to.y - from.y) * size;
+    const float64 dz = static_cast<float64>(to.z - from.z) * size;
+    Mathematics::Matrix4x4 out = matrix;
+    for (int32 row = 0; row < 4; ++row)
     {
-        const float64 acc = static_cast<float64>(m[0 * 4 + r]) * dx +
-                            static_cast<float64>(m[1 * 4 + r]) * dy +
-                            static_cast<float64>(m[2 * 4 + r]) * dz +
-                            static_cast<float64>(m[12 + r]);
-        out[12 + r] = static_cast<float32>(acc);
+        const float64 sum = static_cast<float64>(matrix[0][row]) * dx + static_cast<float64>(matrix[1][row]) * dy +
+                            static_cast<float64>(matrix[2][row]) * dz + static_cast<float64>(matrix[3][row]);
+        out[3][row] = static_cast<float32>(sum);
     }
+    return out;
 }
 
 // Moves a sector-local model matrix from sector `from` to sector `to`:
@@ -218,10 +221,11 @@ inline void ComputeRebasedView(const Mathematics::Matrix4x4& view, const Mathema
     }
 }
 
-/// Set a camera's eye: the fp32 cameraPos, the render origin sector and the rebased matrices.
-/// Call it after view, proj and viewProj are set. The eye keeps its double precision only here.
+/// Set a camera's eye: the exact Eye, the fp32 cameraPos, the render origin sector and the rebased matrices,
+/// all from one value. Call it after view, proj and viewProj are set.
 inline void SetCameraEye(Rendering::CameraData& camera, const Mathematics::WorldPosition& eye)
 {
+    camera.Eye = eye;
     camera.cameraPos.x = static_cast<float32>(eye.X);
     camera.cameraPos.y = static_cast<float32>(eye.Y);
     camera.cameraPos.z = static_cast<float32>(eye.Z);
@@ -229,25 +233,19 @@ inline void SetCameraEye(Rendering::CameraData& camera, const Mathematics::World
                        camera.renderOriginSector);
 }
 
-/// The eye a camera draws from. At sector (0,0,0) the view is the fp32 view, so the eye is cameraPos.
-/// Else it is the origin plus -R^T * (viewRel translation), in double: about 1e-4 m of error in the
-/// sector, against the 7.8 mm step of an fp32 eye at 125 km.
+/// True when the camera's stored sector is the render origin sector of its Eye: SetCameraEye wrote both.
+inline bool CameraEyeMatchesSector(const Rendering::CameraData& camera)
+{
+    const Mathematics::Vector3Int sector = ComputeRenderOriginSector(camera.Eye);
+    return camera.renderOriginSector[3] != 0 && sector.x == camera.renderOriginSector[0] &&
+           sector.y == camera.renderOriginSector[1] && sector.z == camera.renderOriginSector[2];
+}
+
+/// The exact eye a camera draws from, the one SetCameraEye stored, in every sector.
 inline Mathematics::WorldPosition CameraEye(const Rendering::CameraData& camera)
 {
-    const int32* sector = camera.renderOriginSector;
-    if (sector[0] == 0 && sector[1] == 0 && sector[2] == 0)
-        return Mathematics::WorldPosition::FromVector3(
-            Mathematics::Vector3{camera.cameraPos.x, camera.cameraPos.y, camera.cameraPos.z});
-    // viewRel is column-major: view[c] is column c, so view[axis][k] is R[k][axis] and view[3] is t.
-    const Mathematics::Matrix4x4& view = camera.viewRel;
-    const float64 tx = view[3][0];
-    const float64 ty = view[3][1];
-    const float64 tz = view[3][2];
-    const float64 size = Mathematics::kWorldSectorSize;
-    return Mathematics::WorldPosition{
-        static_cast<float64>(sector[0]) * size - (view[0][0] * tx + view[0][1] * ty + view[0][2] * tz),
-        static_cast<float64>(sector[1]) * size - (view[1][0] * tx + view[1][1] * ty + view[1][2] * tz),
-        static_cast<float64>(sector[2]) * size - (view[2][0] * tx + view[2][1] * ty + view[2][2] * tz)};
+    assert(CameraEyeMatchesSector(camera) && "the camera's eye is not from SetCameraEye: call SetCameraEye");
+    return camera.Eye;
 }
 
 /// The render origin sector of a camera, the one SetCameraEye stored. A CPU pass reads it here,
@@ -257,6 +255,28 @@ inline Mathematics::Vector3Int CameraRenderOriginSector(const Rendering::CameraD
     assert(camera.renderOriginSector[3] != 0 && "the camera has no eye: call SetCameraEye");
     return Mathematics::Vector3Int{camera.renderOriginSector[0], camera.renderOriginSector[1],
                                    camera.renderOriginSector[2]};
+}
+
+/// The two unjittered view-projections a history pass reprojects with. Both take positions relative to the
+/// origin of the current camera's render origin sector, so a rebuilt point and its previous projection stay
+/// small at any distance.
+struct TemporalReprojection
+{
+    /// The current camera's viewProjRel.
+    Mathematics::Matrix4x4 CurrentViewProj;
+    /// The previous camera's viewProjRel, moved into the current camera's sector.
+    Mathematics::Matrix4x4 PreviousViewProj;
+};
+
+/// The reprojection pair of two unjittered cameras of one view. When both cameras are in sector (0,0,0),
+/// both matrices are bit copies of their viewProj.
+inline TemporalReprojection ResolveTemporalReprojection(const Rendering::CameraData& current,
+                                                        const Rendering::CameraData& previous)
+{
+    return TemporalReprojection{current.viewProjRel,
+                                PostmultiplyTranslationBySectorDelta(previous.viewProjRel,
+                                                                     CameraRenderOriginSector(previous),
+                                                                     CameraRenderOriginSector(current))};
 }
 
 /// A world position relative to the origin of a camera's render origin sector, the frame of viewRel and of

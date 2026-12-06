@@ -3,13 +3,12 @@
 #include "AssetCore/AssetReloadInvalidator.h"
 #include "AssetCore/GUID.h"
 #include "Rendering/Core/Handle.h"
+#include "Types/StampedIdSet.h"
 #include "Types/Types.h"
 
 #include <cstdint>
 #include <mutex>
 #include <span>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine { namespace Rendering { class IDevice; } }
@@ -154,7 +153,7 @@ static_assert(sizeof(GPURetargetCharacterParams) == 32, "GPURetargetCharacterPar
 //   Initialize(device)               at engine boot
 //   EnsureClipUploaded(guid, clip)   at AnimationClip post-load
 //   EnsureRigPairUploaded(...)       at RetargetMap post-load
-//   ResolveClipIdx / RigPairIdx      per-frame lookup (O(1) hash)
+//   ResolveClipIdx / RigPairIdx      per-frame lookup (hash)
 //   AppendCharacterParams(span)      per-frame add of charsBuf entries
 //   BeginFrame(frame)                clears charsBuf + dispatch-scheduled guard
 //   GetClip/Rig/CharsBuffer()        bound by RetargetFullPass
@@ -257,17 +256,10 @@ public:
 
     uint32_t GetActiveCharacterCount() const { return m_ActiveCharCount; }
 
-    // Returns true when `rtId` is one of the runtimes whose atlas slot was
-    // reserved + scheduled for GPU compute write this frame. Used by
-    // SkinningUploadSystem to skip its CPU upload (CPU and GPU racing on
-    // the same atlas slot would produce flicker / stale frames).
-    //
-    // Populated by HumanoidRetargetSystem alongside AppendCharacterParams
-    // via RegisterHandledRuntime; cleared in BeginFrame.
-    bool IsRetargetGPUHandled(uint32_t rtId) const {
-        return m_HandledRuntimes.find(rtId) != m_HandledRuntimes.end();
-    }
-    void RegisterHandledRuntime(uint32_t rtId) { m_HandledRuntimes.insert(rtId); }
+    // True when the GPU retarget dispatch writes the atlas slot of `rtId` this frame, so SkinningUploadSystem skips its CPU upload.
+    // HumanoidRetargetSystem registers the runtime; a registration ends at the next BeginFrame.
+    bool IsRetargetGPUHandled(uint32_t rtId) const { return m_HandledRuntimes.Contains(rtId); }
+    void RegisterHandledRuntime(uint32_t rtId) { m_HandledRuntimes.Insert(rtId); }
 
     // Flush dirty CPU mirrors to GPU. Called once per frame before dispatch
     // by the render-graph compile path. Safe to call multiple times.
@@ -301,14 +293,14 @@ private:
     std::vector<uint32_t> m_ClipData;       // flat: [GPURetargetClipHeader[]][GPURetargetClipBoneRec[]][vec4 samples[]]
     size_t m_ClipBufCapacity = 0;
     bool m_ClipDirty = false;
-    std::unordered_map<uint64_t, uint32_t> m_ClipGuidToHeaderIdx;  // packed-GUID -> idx into clip-header section
+    FastHashMap<uint64_t, uint32_t> m_ClipGuidToHeaderIdx;  // packed-GUID -> idx into clip-header section
 
     // Rig data (immutable per rig-pair).
     GameEngine::Rendering::BufferHandle m_RigBuf;
     std::vector<uint32_t> m_RigData;        // flat: [GPURigPairHeader[]][vec4 data[]]
     size_t m_RigBufCapacity = 0;
     bool m_RigDirty = false;
-    std::unordered_map<uint64_t, uint32_t> m_RigGuidToHeaderIdx;   // packed map-GUID -> idx into rig-header section
+    FastHashMap<uint64_t, uint32_t> m_RigGuidToHeaderIdx;   // packed map-GUID -> idx into rig-header section
 
     // Per-frame character params.
     GameEngine::Rendering::BufferHandle m_CharsBuf;
@@ -320,10 +312,9 @@ private:
     // Multi-view dispatch dedup.
     bool m_DispatchScheduledThisFrame = false;
 
-    // Per-frame: runtime IDs whose atlas slots are owned by the GPU retarget
-    // dispatch. Populated by HumanoidRetargetSystem via RegisterHandledRuntime;
-    // consumed by SkinningUploadSystem's gate. Cleared in BeginFrame.
-    std::unordered_set<uint32_t> m_HandledRuntimes;
+    // Runtime ids whose atlas slots the GPU retarget dispatch owns this frame. Read by
+    // SkinningUploadSystem's gate. BeginFrame clears the set in constant time.
+    StampedIdSet m_HandledRuntimes;
 
     uint64_t m_ResidentBytes = 0;
 

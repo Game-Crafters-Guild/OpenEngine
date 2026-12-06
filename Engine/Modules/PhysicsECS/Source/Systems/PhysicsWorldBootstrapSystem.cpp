@@ -35,7 +35,7 @@ void PhysicsWorldBootstrapSystem::Update(ECS::World& world, float32 /*deltaTime*
         Logger::Log::Warning("[PhysicsECS] Multiple PhysicsWorldSettingsComponent found ({}); using the first one encountered", settingsCount);
     }
 
-    PhysicsWorldService::Initialize(settings);
+    PhysicsWorldService::Initialize(settings, world.GetJobSystem());
     // The scene's physics rate sets the rate of the world's clock; the clock refuses a step of 0 or less.
     ECS::SimulationClock& clock = world.GetSimulationClock();
     clock.SetFixedDeltaSeconds(settings.fixedTimeStep);

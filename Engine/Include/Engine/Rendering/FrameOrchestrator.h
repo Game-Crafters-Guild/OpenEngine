@@ -91,6 +91,8 @@ struct GpuDrivenFrameRG
     // Coalesced 40 B/instance scatter-hot mirror (Scatter.World fetch lever).
     // Invalid when GE_SCATTER_COMPACT=0; the scatter then binds SceneInstances.
     Rendering::RenderGraph::RGBuffer SceneScatterHot{};
+    // The far sphere per row; invalid until a row holds one (no far form in the scene).
+    Rendering::RenderGraph::RGBuffer SceneFarSpheres{};
     Rendering::RenderGraph::RGBuffer SceneMeshes{};
     Rendering::RenderGraph::RGBuffer Visibility{};        // culling output
     Rendering::RenderGraph::RGBuffer DrawStreamOrdering{}; // consumers Read(_, Indirect)
@@ -279,7 +281,7 @@ class FrameOrchestrator
     // late AssetReloaded can't touch members mid-destruction (§0a-A7 Part 2).
     void ResetReloadInvalidator();
     // App-frame tick (spine half): epoch bump + blackboard ABA resets, plus the
-    // three RS-resident frame-local clears reached back through the friend edge.
+    // two RS-resident frame-local clears reached back through the friend edge.
     void BeginAppFrame();
     // The app-frame epoch minted by BeginAppFrame — the only counter that is
     // global across window frame streams (per-window RGFrame counters advance
@@ -389,12 +391,6 @@ class FrameOrchestrator
     Pipeline::RenderPipelineInstance* PipelineInstanceForFrame(
         const Rendering::RenderGraph::RGFrame& frame) const;
 
-    // Device-rebuild re-provision seam (Q6 slice 4): each live stream's pipeline
-    // instance owns node objects that cached device handles now dangling on the
-    // torn-down device. Force every instance to re-instantiate its nodes on the
-    // next Declare. Called from RenderServices::OnDeviceRebuilt.
-    void OnDeviceRebuilt();
-
   private:
     friend struct FrameOrchestratorTestAccess;
 
@@ -420,6 +416,8 @@ class FrameOrchestrator
         Compiled,
         // The engine's pipeline already stands in, from the same source; `out` is untouched.
         AlreadyApplied,
+        // Its asset loads; a later frame asks again. `out` and `failure` are untouched.
+        Loading,
         // There is no stand-in here (a packaged game: no 'editor' mount); `failure` says so.
         NoStandIn,
         // It cannot stand in; `failure` says why.
@@ -503,14 +501,13 @@ class FrameOrchestrator
     uint64_t m_ActiveRenderPipelineHash = 0;
     // Hash of the pipeline asset source text; avoids per-frame recompile/log spam.
     uint64_t m_ActiveRenderPipelineSourceHash = 0;
-    // Drives the spine's blueprint refresh: true forces an
-    // EnsureActiveRenderPipelineBlueprint pass on the next BuildFrameGraph.
-    // Initial true resolves the pipeline on the first frame. Set by a path
-    // switch, by the reload invalidator, by the cached-asset source-hash poll,
-    // and by a node-type registration that follows a rejected authored compile;
-    // cleared once the refresh runs. The fallback-retry arm re-arms via
-    // m_ActiveRenderPipelineIsFallback while a transient fallback is applied.
+    // True runs EnsureActiveRenderPipelineBlueprint on the next BuildFrameGraph; initial true resolves the first frame.
+    // BuildFrameGraph clears it before the refresh, and a refresh whose pipeline asset still loads sets it again.
+    // While a transient fallback applies, m_ActiveRenderPipelineIsFallback also runs the refresh each frame.
     bool m_BlueprintRefreshNeeded = true;
+    // The requested pipeline whose load a Frame refresh started and has not seen end.
+    // When that load fails, the next refresh reports it as a failed load, not as a suppressed one.
+    GameEngine::GUID m_ActiveRenderPipelineLoadingGuid;
     // The asset backing the currently-applied blueprint (when it came from a
     // requested .rendergraph, not the stand-in). Captured at resolve inside
     // EnsureActiveRenderPipelineBlueprint; cleared on path switch / resolve

@@ -1,5 +1,6 @@
 #include "Engine/Rendering/RenderLayerNames.h"
 
+#include "Engine/Build/GameConfig.h"
 #include "Logger/Logger.h"
 #include "Rendering/RenderLayersScriptApi.h"
 
@@ -15,10 +16,6 @@ namespace GameEngine::Rendering
 {
 namespace
 {
-// The editor's per-project settings file. Read-only from here; the settings page is its writer.
-constexpr const char* kEditorDirName = ".Editor";
-constexpr const char* kProjectSettingsFileName = "ProjectSettings.json";
-
 // The table Script::Find and Script::NameOf answer from. Written between frames on the main thread;
 // the lock keeps a read at a system's start on another thread whole.
 std::mutex g_TableMutex;
@@ -126,8 +123,7 @@ RenderLayerNames RenderLayerNames::Load(const std::filesystem::path& workspaceRo
 {
     if (workspaceRoot.empty())
         return {};
-    const std::filesystem::path settingsPath =
-        (workspaceRoot / kEditorDirName / kProjectSettingsFileName).lexically_normal();
+    const std::filesystem::path settingsPath = ProjectSettingsFilePath(workspaceRoot);
     std::ifstream file(settingsPath);
     if (!file.is_open())
         return {};

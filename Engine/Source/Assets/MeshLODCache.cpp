@@ -1,18 +1,15 @@
 #include "Assets/MeshLODCache.h"
-#include "AssetCore/SharedFileRead.h"
 
 #include "Assets/MeshLODGenerator.h"
 #include "Assets/ModelAsset.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Types/Fnv1a.h"
 
-#include <atomic>
-#include <chrono>
 #include <cstring>
 #include <fstream>
-#include <string>
+#include <span>
 #include <system_error>
-#include <thread>
 #include <type_traits>
 
 // meshopt version pinned by the vcpkg manifest, injected by CMake so a version
@@ -56,20 +53,6 @@ struct ParsedMeshLods {
     bool AnyOwnVertexLevel = false;
     bool Authored = false; // v2: skip the apply, keep the parse-supplied chain
 };
-
-// Per-write-unique temp suffix so concurrent writers of the SAME final file
-// (two background PostLoad workers loading the same GUID) never alias one temp
-// and interleave into a corrupt blob. Process token + thread id + counter is
-// unique across threads, calls, and cooperating processes sharing a cache dir.
-std::string UniqueTempSuffix() {
-    static const uint64 kProcessToken =
-        static_cast<uint64>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-        reinterpret_cast<uintptr_t>(&Hashing::kFnv1a64Prime);
-    static std::atomic<uint64> s_Counter{0};
-    const uint64 tid = static_cast<uint64>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    return "." + std::to_string(kProcessToken) + "." + std::to_string(tid) + "." +
-           std::to_string(s_Counter.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
-}
 
 } // namespace
 
@@ -143,30 +126,28 @@ bool WriteLodCache(const std::filesystem::path& file,
     if (file.empty())
         return false;
 
-    std::error_code ec;
+    std::error_code fileError;
     const std::filesystem::path parent = file.parent_path();
     if (!parent.empty())
-        std::filesystem::create_directories(parent, ec);
+        std::filesystem::create_directories(parent, fileError);
 
-    // Atomic write: assemble in a per-writer-unique temp next to the target, then
-    // rename. A crash mid-write leaves the temp, never a truncated .gelod that
-    // passes the header; the unique suffix keeps concurrent writers of the same
-    // target from interleaving into one temp.
-    const std::filesystem::path tmp = file.string() + UniqueTempSuffix();
+    // Stage in a temporary sibling beside the target, then publish so a partial
+    // write never replaces the cache.
+    const std::filesystem::path temporary = FileSystem::MakeTemporarySiblingPath(file);
     {
-        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
-        if (!os)
+        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+        if (!stream)
             return false;
 
-        WriteScalar(os, kLodCacheMagic);
-        WriteScalar(os, kLodCacheFormatVersion);
-        WriteScalar(os, key.SourceHash);
-        WriteScalar(os, key.ConfigHash);
-        WriteScalar(os, generatedHash);
-        WriteScalar(os, static_cast<uint32>(meshes.size()));
+        WriteScalar(stream, kLodCacheMagic);
+        WriteScalar(stream, kLodCacheFormatVersion);
+        WriteScalar(stream, key.SourceHash);
+        WriteScalar(stream, key.ConfigHash);
+        WriteScalar(stream, generatedHash);
+        WriteScalar(stream, static_cast<uint32>(meshes.size()));
 
-        for (uint32 i = 0; i < static_cast<uint32>(meshes.size()); ++i) {
-            const Mesh& mesh = meshes[i];
+        for (uint32 submeshIndex = 0; submeshIndex < static_cast<uint32>(meshes.size()); ++submeshIndex) {
+            const Mesh& mesh = meshes[submeshIndex];
             // Authored submeshes' chains come from the source parse, not the
             // cook, and must not be clobbered on read: emit a zero-LOD authored
             // entry so the submesh array stays aligned and the reader knows to
@@ -175,42 +156,42 @@ bool WriteLodCache(const std::filesystem::path& file,
             const uint8 authored = mesh.HasAuthoredLODs() ? 1u : 0u;
             const uint32 lodCount =
                 authored ? 0u : static_cast<uint32>(mesh.ExtraLODs.size());
-            WriteScalar(os, i);
-            WriteScalar(os, static_cast<uint32>(mesh.Vertices.size()));
-            WriteScalar(os, authored);
-            WriteScalar(os, lodCount);
-            for (uint32 j = 0; j < lodCount; ++j) {
-                const Vector<uint32>& indices = mesh.ExtraLODs[j];
-                const float error = j < mesh.ExtraLODErrors.size() ? mesh.ExtraLODErrors[j] : 0.0f;
-                const uint8 sloppy = j < mesh.ExtraLODSloppy.size() ? mesh.ExtraLODSloppy[j] : 0u;
+            WriteScalar(stream, submeshIndex);
+            WriteScalar(stream, static_cast<uint32>(mesh.Vertices.size()));
+            WriteScalar(stream, authored);
+            WriteScalar(stream, lodCount);
+            for (uint32 lodIndex = 0; lodIndex < lodCount; ++lodIndex) {
+                const Vector<uint32>& indices = mesh.ExtraLODs[lodIndex];
+                const float error = lodIndex < mesh.ExtraLODErrors.size() ? mesh.ExtraLODErrors[lodIndex] : 0.0f;
+                const uint8 sloppy = lodIndex < mesh.ExtraLODSloppy.size() ? mesh.ExtraLODSloppy[lodIndex] : 0u;
                 // v3: 0 => index-only level over the parsed vertices; non-zero =>
                 // the level owns this many Vertex records (LOD-local indices).
-                const bool ownVerts = j < mesh.ExtraLODVertices.size() &&
-                                      !mesh.ExtraLODVertices[j].empty();
+                const bool ownsVertices = lodIndex < mesh.ExtraLODVertices.size() &&
+                                          !mesh.ExtraLODVertices[lodIndex].empty();
                 const uint32 blockSize =
-                    ownVerts ? static_cast<uint32>(mesh.ExtraLODVertices[j].size()) : 0u;
-                WriteScalar(os, static_cast<uint32>(indices.size()));
-                WriteScalar(os, error);
-                WriteScalar(os, sloppy);
-                WriteScalar(os, blockSize);
+                    ownsVertices ? static_cast<uint32>(mesh.ExtraLODVertices[lodIndex].size()) : 0u;
+                WriteScalar(stream, static_cast<uint32>(indices.size()));
+                WriteScalar(stream, error);
+                WriteScalar(stream, sloppy);
+                WriteScalar(stream, blockSize);
                 if (!indices.empty())
-                    os.write(reinterpret_cast<const char*>(indices.data()),
-                             static_cast<std::streamsize>(indices.size() * sizeof(uint32)));
-                if (ownVerts)
-                    os.write(reinterpret_cast<const char*>(mesh.ExtraLODVertices[j].data()),
-                             static_cast<std::streamsize>(blockSize * sizeof(Vertex)));
+                    stream.write(reinterpret_cast<const char*>(indices.data()),
+                                 static_cast<std::streamsize>(indices.size() * sizeof(uint32)));
+                if (ownsVertices)
+                    stream.write(reinterpret_cast<const char*>(mesh.ExtraLODVertices[lodIndex].data()),
+                                 static_cast<std::streamsize>(blockSize * sizeof(Vertex)));
             }
         }
 
-        os.flush();
-        if (!os.good()) {
-            os.close();
-            std::filesystem::remove(tmp, ec);
+        stream.flush();
+        if (!stream.good()) {
+            stream.close();
+            std::filesystem::remove(temporary, fileError);
             return false;
         }
     }
 
-    return FileSystem::PublishFile(tmp, file);
+    return FileSystem::PublishFile(temporary, file);
 }
 
 LodCacheStatus ReadLodCacheInto(const std::filesystem::path& file,
@@ -219,9 +200,14 @@ LodCacheStatus ReadLodCacheInto(const std::filesystem::path& file,
     ByteBuffer buffer;
     if (!ReadFileBytesShared(file, buffer))
         return LodCacheStatus::Missing;
+    return ReadLodCacheBytesInto({buffer.Data(), buffer.Size()}, expectKey, meshes);
+}
 
-    const char* data = reinterpret_cast<const char*>(buffer.Data());
-    const std::size_t size = buffer.Size();
+LodCacheStatus ReadLodCacheBytesInto(std::span<const uint8> bytes,
+                                     const LodCacheKey* expectKey,
+                                     Vector<Mesh>& meshes) {
+    const char* data = reinterpret_cast<const char*>(bytes.data());
+    const std::size_t size = bytes.size();
     std::size_t cursor = 0;
 
     uint32 magic = 0;

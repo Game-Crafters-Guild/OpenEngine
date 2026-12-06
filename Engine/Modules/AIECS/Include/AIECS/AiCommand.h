@@ -11,6 +11,8 @@ namespace GameEngine::AIECS
 struct AiCommand
 {
     ECS::EntityHandle Target;
+    /// For a command of script code that takes a struct of its class (AiCommandDataKind::Struct), the engine sets it to
+    /// the place of the order's data, which only a task of script code gives.
     int32 Argument = 0;
     uint16 Type = 0;
 };

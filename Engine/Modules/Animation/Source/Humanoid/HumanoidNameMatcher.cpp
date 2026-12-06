@@ -1,9 +1,13 @@
 #include "Animation/Humanoid/HumanoidNameMatcher.h"
 
+#include "Animation/Skeleton/SkeletonProfile.h"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
 #include <cctype>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine
@@ -28,12 +32,14 @@ struct PatternRow
     Side RequiredSide;
     bool AllowUnmarkedRight;
     std::vector<std::string_view> Aliases;
+    // True: when the profile's parent slot of this slot is mapped, the match
+    // nearest under that slot's bone wins. False: the first match wins.
+    bool NearestUnderParent = false;
 };
 
-// Priority-ordered table. First match wins; per-bone matching applies
-// the table in order, so e.g. Shoulder/Clavicle (canonical LeftShoulder)
-// claims its source bone before LeftUpperArm tries to (which would otherwise
-// match Synty's "Shoulder_L" naming).
+// Priority-ordered table. A row without NearestUnderParent takes its first
+// unclaimed match; ClaimOrder() sets the order of the claims (Shoulder before
+// UpperArm, so Synty's "Shoulder_L" goes to the shoulder slot).
 //
 // Coverage:
 //   - Mixamo:        mixamorig:Hips, mixamorig:LeftArm, mixamorig:LeftHandThumb1
@@ -48,7 +54,7 @@ const PatternRow kRows[] = {
     // bones ("hipcenter", "spine" + "hips" → candidate "hips"). Side tokens
     // stripped first, so left/right limbs cannot satisfy center rows.
     {HumanBone::Hips,        true,  Side::Any,   false, {"hips", "hip", "pelvis", "roothip", "spineroot", "hipcenter"}},
-    {HumanBone::Head,        true,  Side::Any,   false, {"head"}},
+    {HumanBone::Head,        true,  Side::Any,   false, {"head"}, true},
     {HumanBone::Neck,        false, Side::Any,   false, {"neck", "neck01", "neck1"}},
     {HumanBone::UpperChest,  false, Side::Any,   false, {"upperchest", "spine03", "spine3"}},
     {HumanBone::Chest,       false, Side::Any,   false, {"chest", "spine02", "spine2"}},
@@ -72,27 +78,27 @@ const PatternRow kRows[] = {
     // chain becomes [Shoulder, LowerArm, Hand] (3 bones), and the upper-arm
     // bone stays at bind during retargeting — the visible "T-pose arms while
     // body animates" symptom on Synty cross-rig.
-    {HumanBone::LeftUpperArm,  true,  Side::Left, false, {"upperarm", "bicep", "shoulder", "arm"}},
-    {HumanBone::LeftLowerArm,  true,  Side::Left, false, {"lowerarm", "forearm", "elbow"}},
-    {HumanBone::LeftHand,      true,  Side::Left, false, {"hand", "wrist"}},
+    {HumanBone::LeftUpperArm,  true,  Side::Left, false, {"upperarm", "bicep", "shoulder", "arm"}, true},
+    {HumanBone::LeftLowerArm,  true,  Side::Left, false, {"lowerarm", "forearm", "elbow"}, true},
+    {HumanBone::LeftHand,      true,  Side::Left, false, {"hand", "wrist"}, true},
 
     // --- Arms (Right) ---
     {HumanBone::RightShoulder, false, Side::Right, false, {"shoulder", "clav", "clavicle", "collar"}},
-    {HumanBone::RightUpperArm, true,  Side::Right, false, {"upperarm", "bicep", "shoulder", "arm"}},
-    {HumanBone::RightLowerArm, true,  Side::Right, false, {"lowerarm", "forearm", "elbow"}},
-    {HumanBone::RightHand,     true,  Side::Right, false, {"hand", "wrist"}},
+    {HumanBone::RightUpperArm, true,  Side::Right, false, {"upperarm", "bicep", "shoulder", "arm"}, true},
+    {HumanBone::RightLowerArm, true,  Side::Right, false, {"lowerarm", "forearm", "elbow"}, true},
+    {HumanBone::RightHand,     true,  Side::Right, false, {"hand", "wrist"}, true},
 
     // --- Legs (Left) ---
-    {HumanBone::LeftUpperLeg,  true,  Side::Left, false, {"upperleg", "upleg", "thigh", "hipjoint"}},
-    {HumanBone::LeftLowerLeg,  true,  Side::Left, false, {"lowerleg", "leg", "shin", "calf", "knee"}},
-    {HumanBone::LeftFoot,      true,  Side::Left, false, {"foot", "ankle"}},
-    {HumanBone::LeftToes,      false, Side::Left, false, {"toe", "toes", "toebase", "toesbase", "ball"}},
+    {HumanBone::LeftUpperLeg,  true,  Side::Left, false, {"upperleg", "upleg", "thigh", "hipjoint"}, true},
+    {HumanBone::LeftLowerLeg,  true,  Side::Left, false, {"lowerleg", "leg", "shin", "calf", "knee"}, true},
+    {HumanBone::LeftFoot,      true,  Side::Left, false, {"foot", "ankle"}, true},
+    {HumanBone::LeftToes,      false, Side::Left, false, {"toe", "toes", "toebase", "toesbase", "ball"}, true},
 
     // --- Legs (Right) ---
-    {HumanBone::RightUpperLeg, true,  Side::Right, false, {"upperleg", "upleg", "thigh", "hipjoint"}},
-    {HumanBone::RightLowerLeg, true,  Side::Right, false, {"lowerleg", "leg", "shin", "calf", "knee"}},
-    {HumanBone::RightFoot,     true,  Side::Right, false, {"foot", "ankle"}},
-    {HumanBone::RightToes,     false, Side::Right, false, {"toe", "toes", "toebase", "toesbase", "ball"}},
+    {HumanBone::RightUpperLeg, true,  Side::Right, false, {"upperleg", "upleg", "thigh", "hipjoint"}, true},
+    {HumanBone::RightLowerLeg, true,  Side::Right, false, {"lowerleg", "leg", "shin", "calf", "knee"}, true},
+    {HumanBone::RightFoot,     true,  Side::Right, false, {"foot", "ankle"}, true},
+    {HumanBone::RightToes,     false, Side::Right, false, {"toe", "toes", "toebase", "toesbase", "ball"}, true},
 
     // --- Face ---
     {HumanBone::LeftEye,  false, Side::Left,  false, {"eye"}},
@@ -100,10 +106,9 @@ const PatternRow kRows[] = {
     {HumanBone::Jaw,      false, Side::Any,   false, {"jaw"}},
 
     // --- Left fingers ---
-    // Each pattern accepts a side-explicit form (Mixamo / VRM / Maya: "L_" or
-    // "Left" prefix or suffix) AND a ufbx duplicate-name disambiguation form
-    // (Synty: when two bones share a name, the second occurrence is suffixed
-    // with `_1` — which by convention marks the LEFT-side bone).
+    // A digit under a mapped hand takes that hand's side (MatchSkeleton). With no
+    // mapped hand above it, the name gives the side: "L_" or "Left", or the `_1`
+    // suffix that ufbx gives the second of two bones with one name.
     {HumanBone::LeftThumbProximal, false, Side::Left, false, {"thumb", "thumbproximal", "thumb01", "thumb1"}},
     {HumanBone::LeftThumbIntermediate, false, Side::Left, false, {"thumbintermediate", "thumb02", "thumb2"}},
     {HumanBone::LeftThumbDistal, false, Side::Left, false, {"thumbdistal", "thumb03", "thumb3"}},
@@ -327,6 +332,134 @@ bool RowMatches(const PatternRow& row, const NormalizedName& name)
     return SideMatches(row, name) && AliasMatches(name, row.Aliases);
 }
 
+constexpr uint32 kNoBone = ~0u;
+
+size_t RowOf(HumanBone bone)
+{
+    for (size_t row = 0; row < kRowCount; ++row)
+        if (kRows[row].Bone == bone)
+            return row;
+    return kRowCount;
+}
+
+using RowSlots = std::array<HumanBone, kRowCount>;
+
+// The parent slot of each table row: the profile's parent of a
+// NearestUnderParent row; None for other rows and for a slot not in profile.
+RowSlots ParentSlotOfRows(const SkeletonProfile& profile)
+{
+    RowSlots parentSlot{};
+    parentSlot.fill(HumanBone::None);
+    for (size_t row = 0; row < kRowCount; ++row)
+    {
+        const ProfileBone* bone = kRows[row].NearestUnderParent ? profile.FindBone(kRows[row].Bone) : nullptr;
+        if (bone)
+        {
+            parentSlot[row] = bone->Parent;
+        }
+    }
+    return parentSlot;
+}
+
+// True when the row's parent slot comes later in the table (Head under Neck).
+bool WaitsForLaterRow(const RowSlots& parentSlot, size_t row)
+{
+    const size_t parentRow = RowOf(parentSlot[row]);
+    return parentRow != kRowCount && parentRow > row;
+}
+
+// Table order, except that a row whose parent slot comes later in the table
+// claims right after that slot, so the slot's bone is known first.
+std::vector<size_t> ClaimOrder(const RowSlots& parentSlot)
+{
+    std::vector<size_t> order;
+    order.reserve(kRowCount);
+    for (size_t row = 0; row < kRowCount; ++row)
+    {
+        if (!WaitsForLaterRow(parentSlot, row))
+            order.push_back(row);
+        for (size_t waiting = 0; waiting < kRowCount; ++waiting)
+            if (parentSlot[waiting] == kRows[row].Bone && WaitsForLaterRow(parentSlot, waiting))
+                order.push_back(waiting);
+    }
+    return order;
+}
+
+// Parent steps from bone up to ancestor; kNoBone when ancestor is not above
+// bone. The step limit stops a walk on a parent table with a cycle.
+uint32 StepsBelow(std::span<const int32> parents, uint32 bone, uint32 ancestor)
+{
+    int32 at = parents[bone];
+    for (uint32 steps = 1; at >= 0 && static_cast<size_t>(at) < parents.size() && steps <= parents.size(); ++steps)
+    {
+        if (static_cast<uint32>(at) == ancestor)
+            return steps;
+        at = parents[static_cast<size_t>(at)];
+    }
+    return kNoBone;
+}
+
+bool IsDigit(HumanBone bone)
+{
+    return bone >= HumanBone::LeftThumbProximal && bone <= HumanBone::RightLittleDistal;
+}
+
+// Per bone, the side of the nearest mapped hand above it; Side::Any under no mapped hand.
+std::vector<Side> HandSideAbove(std::span<const int32> parents, uint32 leftHand, uint32 rightHand)
+{
+    std::vector<Side> side(parents.size(), Side::Any);
+    for (uint32 bone = 0; bone < parents.size(); ++bone)
+    {
+        const uint32 left = StepsBelow(parents, bone, leftHand);
+        const uint32 right = StepsBelow(parents, bone, rightHand);
+        if (left < right)
+            side[bone] = Side::Left;
+        else if (right < left)
+            side[bone] = Side::Right;
+    }
+    return side;
+}
+
+// A digit under a mapped hand matches by its alias and takes that hand's side.
+// Every other bone takes the side its name gives.
+bool RowMatchesBone(const PatternRow& row, const NormalizedName& name, Side handAbove)
+{
+    if (!IsDigit(row.Bone) || handAbove == Side::Any)
+        return RowMatches(row, name);
+    return row.RequiredSide == handAbove && AliasMatches(name, row.Aliases);
+}
+
+// The unclaimed bone that matches the row: the match nearest under underBone
+// (lowest index on a tie); with no underBone or no match under it, the first match.
+uint32 ChooseBone(const PatternRow& row,
+                  const std::vector<std::string>& boneNames,
+                  const std::vector<NormalizedName>& normalized,
+                  std::span<const int32> parents,
+                  const std::vector<bool>& claimed,
+                  const std::vector<Side>& handAbove,
+                  uint32 underBone)
+{
+    uint32 first = kNoBone;
+    uint32 nearest = kNoBone;
+    uint32 nearestSteps = kNoBone;
+    for (uint32 bone = 0; bone < boneNames.size(); ++bone)
+    {
+        if (claimed[bone] || boneNames[bone].empty() || !RowMatchesBone(row, normalized[bone], handAbove[bone]))
+            continue;
+        if (first == kNoBone)
+            first = bone;
+        if (underBone == kNoBone)
+            break;
+        const uint32 steps = StepsBelow(parents, bone, underBone);
+        if (steps < nearestSteps)
+        {
+            nearest = bone;
+            nearestSteps = steps;
+        }
+    }
+    return nearest != kNoBone ? nearest : first;
+}
+
 } // namespace
 
 const HumanoidNameMatcher::Mapping*
@@ -361,7 +494,8 @@ HumanBone HumanoidNameMatcher::Match(std::string_view boneName) const
 }
 
 HumanoidNameMatcher::Result
-HumanoidNameMatcher::MatchSkeleton(const std::vector<std::string>& boneNames) const
+HumanoidNameMatcher::MatchSkeleton(const std::vector<std::string>& boneNames, std::span<const int32> parents,
+                                   const SkeletonProfile& profile) const
 {
     Result result;
     result.RequiredTotal = RequiredBoneCount();
@@ -375,36 +509,58 @@ HumanoidNameMatcher::MatchSkeleton(const std::vector<std::string>& boneNames) co
     for (const auto& boneName : boneNames)
         normalized.push_back(Normalize(boneName));
 
-    // Walk the priority-ordered table. For each canonical bone, find the
-    // first un-claimed source bone whose name matches the pattern. This
-    // ensures Shoulder/Clavicle wins before UpperArm even when both could
-    // match (Synty case).
-    std::unordered_set<uint32> claimedSources;
-    claimedSources.reserve(boneNames.size());
+    // Each row claims one unclaimed matching bone, in claim order. Table
+    // order lets Shoulder/Clavicle claim before UpperArm can (Synty case).
+    const RowSlots parentSlot = ParentSlotOfRows(profile);
+    assert((parents.empty() || parents.size() == boneNames.size()) && "MatchSkeleton: parents must be empty or one per bone");
+    const bool hasParents = parents.size() == boneNames.size();
+    std::vector<bool> claimed(boneNames.size(), false);
+    std::array<uint32, static_cast<size_t>(HumanBone::Count)> boneOfSlot{};
+    boneOfSlot.fill(kNoBone);
+    std::vector<Side> handAbove(boneNames.size(), Side::Any);
+    bool handsRead = false;
 
+    for (size_t row : ClaimOrder(parentSlot))
+    {
+        const PatternRow& info = kRows[row];
+        if (hasParents && !handsRead && IsDigit(info.Bone))
+        {
+            // The hand rows claim before the digit rows.
+            handAbove = HandSideAbove(parents,
+                                      boneOfSlot[static_cast<size_t>(HumanBone::LeftHand)],
+                                      boneOfSlot[static_cast<size_t>(HumanBone::RightHand)]);
+            handsRead = true;
+        }
+        const uint32 underBone = (hasParents && parentSlot[row] != HumanBone::None)
+                                     ? boneOfSlot[static_cast<size_t>(parentSlot[row])]
+                                     : kNoBone;
+        const uint32 bone = ChooseBone(info, boneNames, normalized, parents, claimed, handAbove, underBone);
+        if (bone == kNoBone)
+            continue;
+        claimed[bone] = true;
+        boneOfSlot[static_cast<size_t>(info.Bone)] = bone;
+    }
+
+    // Mappings keep table order, so a stored rig lists its rows in that order.
     for (size_t row = 0; row < kRowCount; ++row)
     {
         const auto& info = kRows[row];
+        const uint32 bone = boneOfSlot[static_cast<size_t>(info.Bone)];
+        if (bone == kNoBone)
+            continue;
 
-        for (uint32 bone = 0; bone < boneNames.size(); ++bone)
-        {
-            if (claimedSources.count(bone)) continue;
-            const std::string& name = boneNames[bone];
-            if (name.empty()) continue;
-            if (!RowMatches(info, normalized[bone])) continue;
-
-            Mapping m;
-            m.Canonical = info.Bone;
-            m.SourceBoneName = name;
-            m.CachedSourceIndex = bone;
-            const uint32 mapIdx = static_cast<uint32>(result.Mappings.size());
-            result.Mappings.push_back(std::move(m));
-            result.ByCanonical[static_cast<size_t>(info.Bone)] = mapIdx;
-            claimedSources.insert(bone);
-            if (info.Required) ++result.RequiredMatched;
-            else ++result.OptionalMatched;
-            break;
-        }
+        Mapping m;
+        m.Canonical = info.Bone;
+        m.SourceBoneName = boneNames[bone];
+        m.CachedSourceIndex = bone;
+        m.SourceBoneOccurrence = static_cast<uint32>(std::count(boneNames.begin(), boneNames.begin() + bone, boneNames[bone]));
+        const uint32 mapIdx = static_cast<uint32>(result.Mappings.size());
+        result.Mappings.push_back(std::move(m));
+        result.ByCanonical[static_cast<size_t>(info.Bone)] = mapIdx;
+        if (info.Required)
+            ++result.RequiredMatched;
+        else
+            ++result.OptionalMatched;
     }
 
     result.Coverage = (result.RequiredTotal > 0)

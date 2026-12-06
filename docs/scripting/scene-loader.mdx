@@ -91,23 +91,25 @@ Keep each subscription that `+=` returns: it unsubscribes when it is destroyed.
 
 A load raises exactly one of `Revealed`, `Failed` and `Cancelled`, once. A load that is still in progress when the engine shuts down raises none. `Ready` comes before `Revealed`, and a load that waits for `Reveal()` can still be cancelled. A cancelled or failed load never raises `Revealed`. A newer single `Load` cancels the load in progress, before or after its clear: the older load raises `Cancelled`, and the newer one is already current, so `IsLoading()` is true in the handler. A game drops its pending state for the cancelled load in that handler, its tickets included.
 
+`CancelAll()` cancels every load, queued or in progress, and each raises `Cancelled`. `IsLoading()` is false in the handlers, and a load that a handler requests starts as usual. A load's own handlers can call it too (`Ready`, `OnInstantiated` and a user system's `OnStart`): the load ends at once, and the loader takes none of its later steps, so the load raises no later event and leaves no camera paused. An ECS component hook that runs while the loader clears the world or instantiates the scene can call it too: the call returns with the load still current, so `IsLoading()` is true in the hook, and the load ends with `Cancelled` when the clear and the instantiate return. The world then holds what the instantiate placed in it: the whole new scene, or, when the instantiate fails, the part that it placed before the failure. A host calls it when the session that requested the loads ends: when Play stops, the Editor cancels the loads of the play session, so none of them goes on in edit mode. A native C++ user system ends its subscriptions to a load's events in `OnDestroy`: the Editor cancels the loads of the play session after the `OnDestroy` of every user system, so the stop calls no handler of such a system.
+
 `IsLoading()` is true while a load of either mode is queued or in progress, also while the load waits for `Reveal()`. `IsReplacingScene()` is true while a single load is queued or in progress, also while it waits for `Reveal()`, and false for an additive load. A game that pauses its match while a scene loads reads `IsReplacingScene()` once per frame. A pause on `IsLoading()` also stops the match while an additive load adds a scene to the running world.
 
 ## Pause the world behind a loading cover
 
-While a loading cover hides the screen, the world behind it still draws every frame. A camera's **World Drawing Paused** field stops this: the view that the camera drives draws no world and shows its clear color, with the game's UI over it. Culling, extraction and shadows skip the view too. Terrain textures keep uploading while the view is paused. Models and materials keep loading, and the engine builds their pipelines during the pause, so most of them are ready when the world draws again. It builds them for the view's current settings, such as the new scene's height fog and screen-space shadows. Reflections and ray-traced shadows add keywords only while the world draws: the build takes these from the view's last drawn frame, and a view that has not drawn yet builds those pipelines when the world draws. The engine also builds the pipelines of the view's `FullscreenShader` and `ComputeShader` pipeline nodes during the pause, and the scene load tracker does not report ready to show while one of them builds. A node that will not run when the world draws again, such as one that `skipWhen` skips, builds nothing. The depth copy, the ocean, grass placement and screen-space shadow passes build their pipelines during the pause too. A view that culls with the depth pyramid also builds its depth pyramid, occlusion culling and draw stream pipelines during the pause. The terrain, grass drawing and shadow culling passes ask for their pipelines only when the world draws again, and so does the culling of a view that does not use the depth pyramid. Until those pipelines are built, the frames draw without the terrain and the grass, and a frame that waits for a culling or shadow pipeline comes late. So the world must draw again behind the cover before the cover lifts. Extraction reads the field in the frame that the field is set or cleared.
+While a loading cover hides the screen, the world behind it still draws every frame. A camera's `WorldDrawingPaused` field stops this: the view that the camera drives draws no world and shows its clear color, with the game's UI over it. Culling, extraction and shadows skip the view too. Terrain textures keep uploading while the view is paused. Models and materials keep loading, and the engine builds their pipelines during the pause, so most of them are ready when the world draws again. It builds them for the view's current settings, such as the new scene's height fog and screen-space shadows. Reflections and ray-traced shadows add keywords only while the world draws: the build takes these from the view's last drawn frame, and a view that has not drawn yet builds those pipelines when the world draws. The engine also builds the pipelines of the view's `FullscreenShader` and `ComputeShader` pipeline nodes during the pause, and the scene load tracker does not report ready to show while one of them builds. A node that will not run when the world draws again, such as one that `skipWhen` skips, builds nothing. The depth copy, the ocean, grass placement and screen-space shadow passes build their pipelines during the pause too. A view that culls with the depth pyramid also builds its depth pyramid, occlusion culling and draw stream pipelines during the pause. The terrain, grass drawing and shadow culling passes ask for their pipelines only when the world draws again, and so does the culling of a view that does not use the depth pyramid. Until those pipelines are built, the frames draw without the terrain and the grass, and a frame that waits for a culling or shadow pipeline comes late. So the world must draw again, unseen, before the player sees it. Extraction reads the field in the frame that the field is set or cleared.
 
-For a load, set the request's `PauseWorldDrawing` and keep an opaque cover up until `Revealed`. The loader then pauses the world, resumes it behind the cover, and raises `Ready` only when the frames are complete. To pause the world for anything that is not a load, set the camera field yourself: see [Pause the world without a load](#pause-the-world-without-a-load).
+For a load, set the request's `PauseWorldDrawing`. The loader then pauses the world, resumes it unseen, raises `Ready` only when the frames are complete, and shows the world at `Revealed`. The game keeps no cover of its own to hide the world: its loading screen is UI over the clear color. To pause the world for anything that is not a load, set the camera field yourself: see [Pause the world without a load](#pause-the-world-without-a-load).
 
 ### What the switch does
 
 :::steps
 
-1. At the next frame boundary after `Load`, the loader sets **World Drawing Paused** on every camera of the primary world. The frame in which the game calls `Load` can still draw the world, so show the cover in that frame.
+1. At the next frame boundary after `Load`, the loader sets `WorldDrawingPaused` on every camera of the primary world. The frame in which the game calls `Load` can still draw the world, so show the cover in that frame.
 2. Once the scene is built, the loader pauses the new scene's cameras too, before it calls `OnInstantiated`. After `OnInstantiated` and the user systems' `OnStart` (step 3 of [What a load does](#what-a-load-does)), the loader also pauses the cameras that they created.
-3. When the content is ready to show, the loader clears the pauses that it set, and the world draws again behind the cover. The load is not ready yet: `IsReadyToShow()` is false, `Progress()` stays below 1, and `EstimatedSecondsRemaining()` is 0.
+3. When the content is ready to show, the loader clears the pauses that it set, and the world draws again, unseen: until the load ends (at `Revealed`, or when it is cancelled), every view that follows the primary world's active camera shows its clear color with the game's UI over it, whichever camera is active. The load is not ready yet: `IsReadyToShow()` is false, `Progress()` stays below 1, and `EstimatedSecondsRemaining()` is 0.
 4. The loader waits for 3 frames in a row in which the scene load tracker is ready to show. A frame that is not ready starts the count again. Then the load is ready: the loader raises `Ready`, and with `SceneRevealPolicy::AtReady` it raises `Revealed` in the same frame.
-5. On `Revealed`, lift the cover and start the game's own world: its simulation, timelines and particles. With `SceneRevealPolicy::WhenGameReleases`, the load waits for `Reveal()` after `Ready`, for example for the player's click.
+5. On `Revealed`, the views show the world. Hide the loading screen and start the game's own world: its simulation, timelines and particles. With `SceneRevealPolicy::WhenGameReleases`, the load waits for `Reveal()` after `Ready`, for example for the player's click.
 
 :::
 
@@ -115,13 +117,15 @@ The tracker is not ready to show after a frame that looked up a pipeline that is
 
 The loader clears only the pauses that it set. A camera that was already paused when the loader came to it stays paused: a camera that the game paused before the load, or that the scene saves paused. A camera that the game creates after step 2, for example in a system's `OnUpdate` or in a C# `GameSystem`, is not paused by the loader, so it draws during the load.
 
-The loader owns its pauses until the load ends, and every end resumes them. Before the load raises `Failed`, the loader clears the pauses that it set, so the `Failed` handler sees the world draw. To keep the world hidden behind an error screen, keep the cover up, or set **World Drawing Paused** again in the handler. When a newer single load replaces the load (`Cancelled`), a newer load without `PauseWorldDrawing` resumes the cameras when it starts. A newer load with `PauseWorldDrawing` takes the pauses over: the cameras stay paused, no frame draws the world between the two loads, and the newer load resumes them when it ends.
+The loader owns its pauses until the load ends, and every end resumes them. Before the load raises `Failed`, the loader clears the pauses that it set, so the `Failed` handler sees the world draw. To keep the world hidden behind an error screen, keep the cover up, or set **World Drawing Paused** again in the handler. When a newer single load replaces the load (`Cancelled`), a newer load without `PauseWorldDrawing` resumes the cameras when it starts. A newer load with `PauseWorldDrawing` takes the pauses over: the cameras stay paused, no frame draws the world between the two loads, and the newer load resumes them when it ends. `CancelAll()` resumes the cameras and shows the world before the load raises `Cancelled`.
 
 ### When a build never ends
 
-The loader has no time limit. A build that never ends holds the load before the resume, and holds the count after it. The game sees a load that goes on: `IsLoading()` stays true, `IsReadyToShow()` stays false, `Progress()` stays below 1, and the load raises no `Ready` and no `Revealed`. When no work moves forward for 10 s, the scene load tracker's `GetStatus().Stalled` is true, and the engine logs the work that holds in one error line (see [Counts and the stall detail](scene-ready-to-show.mdx#counts-and-the-stall-detail)). Native code can read `Stalled` and `Describe()` and show them on the cover.
+Before the resume, the loader has no time limit. A build that never ends holds the load there. The game sees a load that goes on: `IsLoading()` stays true, `IsReadyToShow()` stays false, `Progress()` stays below 1, and the load raises no `Ready` and no `Revealed`. When no work moves forward for 10 s, the scene load tracker's `GetStatus().Stalled` is true, and the engine logs the work that holds in one line: a warning while some of that work runs, and an error when work waits and nothing runs. A warned stall logs one error when nothing runs for 10 s more (see [Counts and the stall detail](scene-ready-to-show.mdx#counts-and-the-stall-detail)). Native code can read `Stalled` and `Describe()` and show them on the cover.
 
-The game cannot make the load reveal. It can start a newer `Load`, for example of its menu: that load cancels this one and, without `PauseWorldDrawing`, resumes the cameras. If the game lifts the cover instead, it shows the clear color while the cameras are paused, and after the resume it shows frames that skip the draws whose pipelines are still building. If the work ends later, the load still raises `Ready` and `Revealed`.
+After the resume, the loader waits for the count for at most `SceneLoader::kMaxSecondsToReadyAfterResume` (10 s). Then the engine logs one error line that names the work that holds the load, and the load becomes ready: it raises `Ready` and, with `SceneRevealPolicy::AtReady`, `Revealed`. The world then shows, and its frames can skip the draws whose pipelines are still building. With `SceneRevealPolicy::WhenGameReleases`, the world stays unseen until the game calls `Reveal()`, also after the 10 s.
+
+The game cannot make the load reveal before that. It can start a newer `Load`, for example of its menu: that load cancels this one and, without `PauseWorldDrawing`, resumes and shows the world. If the work ends later, the load still raises `Ready` and `Revealed`.
 
 :::::tabs
 ::::tab[C++]
@@ -132,7 +136,7 @@ The game cannot make the load reveal. It can start a newer `Load`, for example o
 
 void MissionFlow::LoadMission(std::filesystem::path scene)
 {
-    m_Cover.Show(); // opaque: the world draws behind it from the resume until Revealed
+    m_Cover.Show(); // the loading screen: the loader keeps the world unseen until Revealed
     m_Load = GameEngine::EngineCore::GetInstance().GetSceneLoader().Load(
         {.Scene = std::move(scene), .PauseWorldDrawing = true});
     m_LoadSubs.push_back(m_Load.Revealed() += [this] { StartMission(); });
@@ -156,7 +160,7 @@ SceneLoadOperation m_Load;
 
 void LoadMission(string scene)
 {
-    ShowCover(); // opaque: the world draws behind it from the resume until the load is ready
+    ShowCover(); // the loading screen: the loader keeps the world unseen until the load is ready
     m_Load = SceneLoader.Load(scene, SceneRevealPolicy.AtReady, pauseWorldDrawing: true);
 }
 
@@ -181,11 +185,11 @@ void UpdateCover()
 
 The Player loads the scene that `startupScene` in `game.config` names, and the game gets no operation for that load. The Player always sets `PauseWorldDrawing` on that load, so the world starts to draw when the first scene is ready. Until then, no frame draws the world through the scene's cameras, the camera that the Player adds when the scene has none, or a camera that a native system creates in `OnStart`. A camera that the game creates later, in a system's `OnUpdate` or in a C# `GameSystem`, draws during the load.
 
-A game that wants a cover shows it from its first frame, and lifts or fades it when the startup load is revealed. The game's systems start after the scene is built, with its cameras already paused, so show the cover in the first frame of a system and lift it when `IsLoading()` becomes false. The loader resumes the world when the content is ready to show, and reveals the load when complete frames draw. Between the two, the world draws behind the cover. On a cold start this can take seconds, while the last pipelines build. A game with no cover shows no world until the resume. Before the scene is built, the world has no camera and draws nothing. After that, the paused cameras show their clear color, with the game's UI over it. From the resume to the reveal, parts of the world can be missing. If the startup scene fails, the Player exits. Until the load ends, do not set or clear **World Drawing Paused** on the cameras: the loader owns the pause.
+A game that wants a cover shows it from its first frame, and lifts or fades it when the startup load is revealed. The game's systems start after the scene is built, with its cameras already paused, so show the cover in the first frame of a system and lift it when `IsLoading()` becomes false. The loader resumes the world when the content is ready to show, and reveals the load when complete frames draw. Between the two, the world draws unseen. On a cold start this can take seconds, while the last pipelines build. A game with no cover shows no world until the reveal. Before the scene is built, the world has no camera and draws nothing. After that, the views show their clear color, with the game's UI over it. If the startup scene fails, the Player exits. Until the load ends, do not set or clear **World Drawing Paused** on the cameras: the loader owns the pause.
 
 ### Pause the world without a load
 
-The camera field also pauses the world outside a load, for example behind a menu that covers the screen. The game sets **World Drawing Paused** on the cameras, and the loader does not touch a camera that is already paused when the loader comes to it. To lift a cover after such a pause:
+The camera field also pauses the world outside a load, for example behind a menu that covers the screen. The game sets `WorldDrawingPaused` on the cameras, and the loader does not touch a camera that is already paused when the loader comes to it. To lift a cover after such a pause:
 
 1. Clear the field on the cameras while the cover is still up.
 2. From the next frame, count the frames in a row in which the scene load tracker's `IsReadyToShow()` is true. A frame that is not ready sets the count to zero. The snapshot of the frame that clears the field comes from before the world drew, so that frame does not count. A native C++ user system in the Player or in the editor's play mode reads each snapshot one frame late, so for such a system the first frame after the clear does not count either.
@@ -215,7 +219,7 @@ This work goes on behind the cover while the ready frames are counted, and it ca
 
 The pipelines that the first frames ask for build after the content is ready, not during the load, so the cover stays up longer. On a large menu scene with terrain, grass, and water, a development build with a cold pipeline cache keeps the cover up for about two seconds more. With a warm cache, the builds are faster and the wait is shorter. The world draws full frames behind the cover while these pipelines build. These frames share the GPU and the job workers with the builds and with the cover's own drawing, so an animation on the cover can stutter.
 
-The field is saved with the scene. The Camera inspector shows it as **World Drawing Paused**, below **Visible Layers**.
+The field is saved with the scene. The Camera inspector shows it as **Stop World Drawing**, below **Visible Layers**.
 
 ## The API
 
@@ -229,6 +233,7 @@ public:
     SceneLoadOperation Load(SceneLoadRequest request);
     bool IsLoading() const;
     bool IsReplacingScene() const;
+    void CancelAll();
 };
 ```
 

@@ -30,7 +30,8 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, r32f) uniform readonly image2D uDepth;
+// The view depth is sampled: a depth format has no storage usage.
+layout(set = 0, binding = 0) uniform sampler2D uDepth;
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D uMip0;
 // Mips 1..6 as single-mip views (slot i = mip i+1; slots past the real chain
 // re-bind the deepest mip and are never addressed — mipCount clamps).
@@ -68,7 +69,7 @@ void StoreMip(uint m, ivec2 c, float v) // m in 1..6 -> uMips[m-1]
 
 float LoadDepthClamped(ivec2 c, ivec2 maxSrc)
 {
-    return imageLoad(uDepth, clamp(c, ivec2(0), maxSrc)).r;
+    return texelFetch(uDepth, clamp(c, ivec2(0), maxSrc), 0).r;
 }
 
 void main()

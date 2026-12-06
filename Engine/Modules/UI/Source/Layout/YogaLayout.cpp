@@ -1,7 +1,9 @@
 #include "UI/Layout/YogaLayout.h"
 #include "Mathematics/Vector2.h"
+#include "Memory/ScratchScope.h"
 #include <algorithm>
 #include <cassert>
+#include <vector>
 
 #if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
 #include <yoga/node/Node.h>
@@ -349,43 +351,26 @@ void YogaAdapter::MarkDirtyAndPropagate(YGNodeRef node) {
 #endif
 }
 
-void YogaAdapter::InsertChildrenSortedByOrder(YGNodeRef parent, std::span<const ChildWithOrder> children) {
-    AssertNotCascadeCompute();
 #if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
-    if (!parent) return;
-    // Parent/child relationships may be rebuilt across frames (retained Yoga nodes).
-    // Rebuilding the child list for every node every frame is extremely expensive,
-    // so we early-out when the current Yoga child list already matches.
-
-    auto isSortedByOrderThenOriginal = [&](std::span<const ChildWithOrder> v) -> bool
+namespace {
+bool IsSortedByOrderThenOriginal(std::span<const YogaAdapter::ChildWithOrder> children)
+{
+    for (size_t i = 1; i < children.size(); ++i)
     {
-        for (size_t i = 1; i < v.size(); ++i)
-        {
-            const auto& a = v[i - 1];
-            const auto& b = v[i];
-            if (a.order > b.order)
-                return false;
-            if (a.order == b.order && a.originalIndex > b.originalIndex)
-                return false;
-        }
-        return true;
-    };
-
-    std::span<const ChildWithOrder> desired = children;
-    // PERF: avoid per-call allocations. This function is called for many nodes per frame.
-    static thread_local std::vector<ChildWithOrder> sorted;
-    if (!isSortedByOrderThenOriginal(children))
-    {
-        sorted.clear();
-        sorted.reserve(children.size());
-        sorted.insert(sorted.end(), children.begin(), children.end());
-        std::stable_sort(sorted.begin(), sorted.end(), [](const ChildWithOrder& a, const ChildWithOrder& b) {
-            if (a.order != b.order) return a.order < b.order;
-            return a.originalIndex < b.originalIndex;
-        });
-        desired = sorted;
+        const auto& a = children[i - 1];
+        const auto& b = children[i];
+        if (a.order > b.order)
+            return false;
+        if (a.order == b.order && a.originalIndex > b.originalIndex)
+            return false;
     }
+    return true;
+}
 
+// Sets the Yoga children of parent to the non-null nodes of desired, in that order.
+// Retained nodes keep their children across frames, so a list that already matches returns early.
+void SetYogaChildren(YGNodeRef parent, std::span<const YogaAdapter::ChildWithOrder> desired)
+{
     const uint32_t curCount = (uint32_t)YGNodeGetChildCount(parent);
     {
         // Fast compare without allocations: walk desired list, skipping null nodes.
@@ -429,6 +414,27 @@ void YogaAdapter::InsertChildrenSortedByOrder(YGNodeRef parent, std::span<const 
         }
         YGNodeInsertChild(parent, node, insertIndex++);
     }
+}
+} // namespace
+#endif
+
+void YogaAdapter::InsertChildrenSortedByOrder(YGNodeRef parent, std::span<const ChildWithOrder> children) {
+    AssertNotCascadeCompute();
+#if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
+    if (!parent) return;
+    if (IsSortedByOrderThenOriginal(children))
+    {
+        SetYogaChildren(parent, children);
+        return;
+    }
+    // Only children out of order take a sorted copy, from a scratch scope.
+    Memory::ScratchScope scratch;
+    std::pmr::vector<ChildWithOrder> sorted(children.begin(), children.end(), &scratch.Resource());
+    std::stable_sort(sorted.begin(), sorted.end(), [](const ChildWithOrder& a, const ChildWithOrder& b) {
+        if (a.order != b.order) return a.order < b.order;
+        return a.originalIndex < b.originalIndex;
+    });
+    SetYogaChildren(parent, sorted);
 #else
     (void)parent; (void)children;
 #endif

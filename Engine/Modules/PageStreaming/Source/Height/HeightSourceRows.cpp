@@ -1,7 +1,8 @@
 #include "HeightSourceRows.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
+#include "Types/PathUtils.h"
 
 #include <cstring>
 #include <utility>
@@ -21,24 +22,24 @@ std::size_t BytesPerSample(HeightSourceFormat format)
 
 } // namespace
 
-std::string HeightSourceRows::Open(const HeightCookSource& source, AssetIOService* io)
+std::string HeightSourceRows::Open(const HeightCookSource& source, FileSystem::FileReadQueue* reads)
 {
     m_Source = source;
     m_Decoded.clear();
     if (source.Format != HeightSourceFormat::Png16)
     {
-        m_Reader = std::make_unique<SourceRangeReader>(source.File, io);
-        return m_Reader->IsOpen() ? std::string{} : "the heightmap " + source.File.string() + " could not be opened";
+        m_Reader = std::make_unique<SourceRangeReader>(source.File, reads);
+        return m_Reader->IsOpen() ? std::string{} : "the heightmap " + PathToUtf8(source.File) + " could not be opened";
     }
 
     ByteBuffer fileBytes;
     if (!ReadFileBytesShared(source.File, fileBytes))
-        return "the PNG " + source.File.string() + " could not be read";
-    Image::Image16 decoded = Image::Decode16(fileBytes, source.File.string(), Image::DecodeChannels::Gray);
+        return "the PNG " + PathToUtf8(source.File) + " could not be read";
+    Image::Image16 decoded = Image::Decode16(fileBytes, PathToUtf8(source.File), Image::DecodeChannels::Gray);
     if (!decoded.Valid)
-        return "the PNG " + source.File.string() + " could not be decoded";
+        return "the PNG " + PathToUtf8(source.File) + " could not be decoded";
     if (decoded.Width != source.SamplesX || decoded.Height != source.SamplesZ)
-        return "the PNG " + source.File.string() + " changed size since it was resolved; cook it again";
+        return "the PNG " + PathToUtf8(source.File) + " changed size since it was resolved; cook it again";
     m_Decoded = std::move(decoded.Pixels);
     return {};
 }
@@ -51,6 +52,11 @@ void HeightSourceRows::RequestRows(uint32 firstRow, uint32 rowCount)
         return;
     const uint64 rowBytes = static_cast<uint64>(m_Source.SamplesX) * BytesPerSample(m_Source.Format);
     m_Reader->Request(rowBytes * firstRow, rowBytes * rowCount);
+}
+
+std::string HeightSourceRows::ReadError() const
+{
+    return m_Reader ? m_Reader->LastError() : std::string{};
 }
 
 bool HeightSourceRows::TakeRows(float32* out)

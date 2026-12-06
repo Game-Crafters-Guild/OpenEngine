@@ -79,11 +79,9 @@ float32 PolylineLength(std::span<const Mathematics::Vector3> line);
 // a guide line on the ground accepts.
 float32 PathEdgeHeight(const MarkupRegionGround& ground, std::size_t i, float32 side, float32 halfWidth);
 
-// The ground of a region whose outline `outline` (world, y = the ground under each sample: the
-// drape) is closed when `closed`: its one ring. Interior lid points take `groundAt` (the caller's
-// ground, terrain only, so a region stands on the terrain under a house rather than on its roof,
-// raised to the sea level), and so does an open outline's ground across its band (EdgeGround).
-// Consecutive samples closer than a millimeter are merged.
+// The ground of a region over `outline` (the display's frame, y = the ground under each sample),
+// closed when `closed`. Lid points and an open outline's band take `groundAt`; samples closer than
+// a millimeter merge.
 MarkupRegionGround BuildMarkupRegionGround(std::span<const Mathematics::Vector3> outline, bool closed,
                                            const SplineGeometry::GroundSampler& groundAt);
 
@@ -98,10 +96,8 @@ MarkupRegionGround BuildMarkupRegionAreaGround(std::span<const Mathematics::Vect
                                                std::span<const SplineGeometry::AreaPiece> area, float32 spacing,
                                                const SplineGeometry::GroundSampler& groundAt);
 
-// One vertex of a region's display: a world position and the distance to the nearest rim edge
-// (the wall's top edge, or the lid's outline) over the rim's width, so the glow's rim lights a
-// band kMarkupRegionRimWidthFraction of ExtrudeHeight wide along the top edge. 16 bytes, the
-// layout markup_glow_mesh.vert reads.
+// One vertex of a region's display: a position in the display's frame and the distance to the
+// nearest rim edge over the rim's width. 16 bytes, the layout markup_glow_mesh.vert reads.
 struct MarkupRegionVertex
 {
     Mathematics::Vector3 Position{};

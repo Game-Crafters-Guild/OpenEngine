@@ -11,12 +11,14 @@
 #include "Engine/Rendering/ModelMaterialBridge.h"
 #include "Logger/Logger.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <iterator>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace GameEngine::Engine::Renderer
 {
@@ -80,24 +82,29 @@ Vector<PendingMaterial> ListProjectMaterials(const AssetRegistry& registry,
     return materials;
 }
 
-// .material files created or edited while the project is open. Asset events
-// arrive on whichever thread raised them (file changes on the watcher thread),
-// so the handler only records the GUID and the pump reads the registry on the
-// main thread. Shared with the dispatcher's copy of the handler, which can still
-// run once after the handler is removed.
+// A .material created, edited or removed while the project is open.
+struct MaterialEvent
+{
+    GUID Guid;
+    bool Destroyed = false;
+};
+
+// Material events in arrival order: the handler records them on the thread that raised them,
+// and the main thread's pump reads the registry. Shared, because the dispatcher can run a
+// removed handler once more.
 struct MaterialEventInbox
 {
     std::mutex Mutex;
-    Vector<GUID> Materials;
-    std::atomic<bool> HasMaterials{false};
+    Vector<MaterialEvent> Events;
+    std::atomic<bool> HasEvents{false};
 
-    Vector<GUID> Take()
+    Vector<MaterialEvent> Take()
     {
-        Vector<GUID> taken;
-        if (!HasMaterials.exchange(false, std::memory_order_acquire))
+        Vector<MaterialEvent> taken;
+        if (!HasEvents.exchange(false, std::memory_order_acquire))
             return taken;
         std::lock_guard<std::mutex> lock(Mutex);
-        taken.swap(Materials);
+        taken.swap(Events);
         return taken;
     }
 };
@@ -116,11 +123,15 @@ struct ProjectMaterialPrewarmService::State
     Clock::time_point WorkStarted{};
     Vector<PendingMaterial> Queue;
     std::optional<AssetFuture> Pending;
+    GUID PendingGuid;
+    // The material of the load in flight was removed: its result is dropped.
+    bool PendingRemoved = false;
     bool AwaitingShaders = false;
 
     std::shared_ptr<MaterialEventInbox> Inbox = std::make_shared<MaterialEventInbox>();
     AssetEventDispatcher* Dispatcher = nullptr;
     uint32 CallbackHandle = 0;
+    std::function<void()> ListingHookForTests;
 
     // The handler also retires a deleted model's record, the warm-up being the
     // record's reader. Dispatch happens inside the AssetManager that owns both
@@ -143,11 +154,12 @@ struct ProjectMaterialPrewarmService::State
             }
             if (event.Type != AssetType::Material ||
                 (event.EventType != AssetEventType::AssetCreated &&
-                 event.EventType != AssetEventType::AssetModified))
+                 event.EventType != AssetEventType::AssetModified &&
+                 event.EventType != AssetEventType::AssetDestroyed))
                 return;
             std::lock_guard<std::mutex> lock(inbox->Mutex);
-            inbox->Materials.push_back(event.AssetGuid);
-            inbox->HasMaterials.store(true, std::memory_order_release);
+            inbox->Events.push_back({event.AssetGuid, event.EventType == AssetEventType::AssetDestroyed});
+            inbox->HasEvents.store(true, std::memory_order_release);
         });
     }
 
@@ -158,14 +170,27 @@ struct ProjectMaterialPrewarmService::State
         Dispatcher = nullptr;
     }
 
-    void QueueMaterialEvents(const AssetRegistry& registry, const std::filesystem::path& assetRoot)
+    // Applies the events in arrival order: a removed material leaves the queue and
+    // its load in flight, and a material created again afterwards (a redo) joins
+    // the queue again. A material is in the queue at most once.
+    void QueueMaterialEvents(const Vector<MaterialEvent>& events, const AssetRegistry& registry,
+                             const std::filesystem::path& assetRoot)
     {
-        for (const GUID& guid : Inbox->Take())
+        for (const MaterialEvent& event : events)
         {
+            if (event.Destroyed)
+            {
+                const auto removed = std::ranges::remove(Queue, event.Guid, &PendingMaterial::Guid);
+                Queue.erase(removed.begin(), removed.end());
+                PendingRemoved = PendingRemoved || (Pending && PendingGuid == event.Guid);
+                continue;
+            }
+            if (std::ranges::find(Queue, event.Guid, &PendingMaterial::Guid) != Queue.end())
+                continue;
             AssetMetadata metadata;
-            if (registry.TryGetAssetMetadata(guid, metadata) && metadata.Type == AssetType::Material &&
+            if (registry.TryGetAssetMetadata(event.Guid, metadata) && metadata.Type == AssetType::Material &&
                 IsWarmableMaterial(registry, assetRoot, metadata.Path))
-                Queue.push_back({guid, metadata.Path, std::nullopt});
+                Queue.push_back({event.Guid, metadata.Path, std::nullopt});
         }
     }
 
@@ -189,6 +214,11 @@ ProjectMaterialPrewarmService::~ProjectMaterialPrewarmService()
         m_State->Snapshot.Wait();
 }
 
+void ProjectMaterialPrewarmService::SetListingHookForTests(std::function<void()> hook)
+{
+    m_State->ListingHookForTests = std::move(hook);
+}
+
 void ProjectMaterialPrewarmService::Update(
     AssetManager& assets, MaterialSystem& materials, JobSystem::WorkStealingThreadPool& pool,
     const std::filesystem::path& projectRoot, std::chrono::steady_clock::time_point now,
@@ -204,6 +234,7 @@ void ProjectMaterialPrewarmService::Update(
         ++state.Epoch;
         state.Queue.clear();
         state.Pending.reset();
+        state.PendingRemoved = false;
         state.AwaitingShaders = false;
         state.ListingPending = !projectRoot.empty();
         state.NextWork = now + 2s;
@@ -238,7 +269,9 @@ void ProjectMaterialPrewarmService::Update(
         state.Inbox->Take();
         return;
     }
-    state.QueueMaterialEvents(assets.GetRegistry(), assets.GetAssetRoot());
+    // GetAssetRoot returns a copy: a frame reads it only when a material event arrived.
+    if (const Vector<MaterialEvent> events = state.Inbox->Take(); !events.empty())
+        state.QueueMaterialEvents(events, assets.GetRegistry(), assets.GetAssetRoot());
 
     // Demand prewarms take precedence. A project batch cannot overlap another
     // batch, and a completed batch repays its elapsed-time budget before another
@@ -270,7 +303,9 @@ void ProjectMaterialPrewarmService::Update(
             Logger::Log::Warning("Project material warm-up: material load failed: {}", e.what());
         }
         state.Pending.reset();
-        if (auto* material = dynamic_cast<MaterialAsset*>(loaded.get()))
+        const bool removed = std::exchange(state.PendingRemoved, false);
+        auto* material = dynamic_cast<MaterialAsset*>(loaded.get());
+        if (material && !removed)
         {
             materials.PrewarmMaterialShaders(material->GetDocument(), material->GetPath(),
                                              resolveWorldPassKeywords());
@@ -295,8 +330,11 @@ void ProjectMaterialPrewarmService::Update(
         state.ListingPending = false;
         state.SnapshotEpoch = state.Epoch;
         state.WorkStarted = now;
-        state.Snapshot = pool.Submit([&assets, assetRoot = assets.GetAssetRoot()]
+        state.Snapshot = pool.Submit([&assets, assetRoot = assets.GetAssetRoot(),
+                                      listingHook = state.ListingHookForTests]
         {
+            if (listingHook)
+                listingHook();
             return std::make_shared<Vector<PendingMaterial>>(
                 ListProjectMaterials(assets.GetRegistry(), assetRoot));
         }, JobSystem::JobPriority::Background);
@@ -314,7 +352,10 @@ void ProjectMaterialPrewarmService::Update(
         state.AwaitingShaders = true;
     }
     else if (!assets.IsLoadSuppressed(item.Guid))
+    {
         state.Pending.emplace(assets.LoadAssetAsync(item.Guid, AssetLoadPriority::Low));
+        state.PendingGuid = item.Guid;
+    }
     else
         state.FinishWork(now);
 }

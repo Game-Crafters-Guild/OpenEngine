@@ -31,14 +31,9 @@ void StyleDeclaration::SetImpl(StylePropertyId id, StyleDeclarationEntry entry, 
     }
 
     m_VisualDirty = true;
-    // A paint-impact property whose effect reaches descendants
-    // (StylePropertyImpact::Subtree) needs more than the per-element drain a
-    // bare Visual mark gets: the drain rewrites this element's primitive bytes
-    // and never revisits a child. Cascade is the bit UIElement maps to
-    // StyleDirty, which is what NotifyDirty_UpdateRegenFlag escalates to a full
-    // regen — and the regen is required rather than merely convenient, because
-    // a drained descendant restores its RECORDED ancestor opacity
-    // (UIManager_PrimitiveGen.cpp) and re-uses clip slots only the DFS assigns.
+    // A paint property whose effect reaches descendants (StylePropertyImpact::Subtree) also raises
+    // Cascade (StyleDirty), because only a full regen re-emits the children; the drain re-emits one
+    // element. The late override in ResolveStyles or the cascade that consumes the mark asks for it.
     const uint32_t bits = GetStylePropertyImpact(id).Subtree ? (Visual | Cascade) : Visual;
     NotifyDirty(bits);
 }

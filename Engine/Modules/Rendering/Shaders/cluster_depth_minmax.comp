@@ -2,24 +2,19 @@
 
 // Per-tile depth min/max reduction.
 //
-// Phase D step 2 of the clustered-light-cull rewrite. Reads the depth pre-pass
-// output and produces one (Zmin, Zmax) pair per 32x32 screen tile, packed as
-// uvec2 via asuint(float) reinterpret. The cluster cull pass (rewritten in
-// step 3) consumes this to skip empty Z slices per tile (Drobot SIGGRAPH 2017
-// pattern; HDRP-FPTL equivalent).
-//
-// In step 2 this pass runs but its output has no real consumer yet — the old
-// placeholder clustered_light_cull.comp declares the buffer for rendergraph
-// ordering but does not read from it. Step 3+ will consume it.
+// Reads the view depth copy and writes one (Zmin, Zmax) pair per 32x32 screen
+// tile, packed as uvec2 by asuint(float). The clustered light cull
+// (clustered_light_cull.comp) reads it to skip the Z slices behind the tile's
+// farthest opaque pixel (Drobot, SIGGRAPH 2017).
 //
 // Conventions:
 //   - Reverse-Z, D32_SFLOAT. Depth on the camera near plane = 1.0, far = 0.0.
 //   - Empty/sky pixels are depth == 0.0 (clear value).
 //   - asuint(positive float) preserves IEEE-754 sort order, so atomicMin/Max
 //     on the bit pattern gives correct min/max of the floats.
-//   - Sky pixels (depth == 0.0) are filtered out so they don't drag Zmin to 0;
-//     a tile entirely covered by sky reports (UINT_MAX, 0u) which downstream
-//     readers must treat as "no opaque geometry in this tile".
+//   - A tile that shows sky (a pixel at depth 0.0) reports kTileNoFarBound. A draw
+//     after this copy (a transparent, grass that writes its depth in the colour pass,
+//     an object that occlusion phase B recovers) can stand over that sky at any depth.
 
 // One workgroup per 32x32 screen tile, GE_DEPTH_MINMAX_THREADS x
 // GE_DEPTH_MINMAX_THREADS threads per workgroup, each reading a square block of
@@ -35,6 +30,8 @@ layout(local_size_x = GE_DEPTH_MINMAX_THREADS, local_size_y = GE_DEPTH_MINMAX_TH
 const int kTileSize = 32;
 const int kSamplesPerAxis = kTileSize / GE_DEPTH_MINMAX_THREADS;
 
+#include "Includes/reverse_z.glsl"
+
 // Scene depth resolved to single-sample R32F by DepthResolveNode.
 layout(set = 0, binding = 0) uniform sampler2D DepthTex;
 
@@ -48,10 +45,12 @@ layout(set = 0, binding = 1, std430) buffer DepthMinMaxBufferBlock
     uvec2 tileMinMax[];
 } DepthMinMaxBuffer;
 
-// LDS reduction targets. asuint(0.0) is 0 (which is a valid sentinel for "no
-// opaque pixel seen yet" on the min side because Zmin can never actually go to
-// zero through a real opaque pixel — opaque depth in reverse-Z is in (0, 1]).
-shared uint sZminBits;  // initialised to UINT_MAX (no opaque pixel yet)
+// The tile value that gives no far bound: the tile shows sky, or has no opaque pixel.
+const uvec2 kTileNoFarBound = uvec2(0xFFFFFFFFu, 0u);
+
+// LDS reduction targets. Opaque depth in reverse-Z is in (0, 1], so Zmin
+// reaches 0 only through a sky sample.
+shared uint sZminBits;  // initialised to UINT_MAX (no pixel yet)
 shared uint sZmaxBits;  // initialised to 0          (no opaque pixel yet)
 
 void main()
@@ -59,8 +58,8 @@ void main()
     // Init LDS via a single thread to avoid a write per thread to the same locations.
     if (gl_LocalInvocationIndex == 0u)
     {
-        sZminBits = 0xFFFFFFFFu;
-        sZmaxBits = 0u;
+        sZminBits = kTileNoFarBound.x;
+        sZmaxBits = kTileNoFarBound.y;
     }
     barrier();
 
@@ -76,14 +75,11 @@ void main()
             // tiles may extend past the render target by up to 31 px).
             if (pix.x < texSize.x && pix.y < texSize.y)
             {
+                // A background sample (sky, nothing drawn) counts as 0: it takes Zmin to 0 and leaves Zmax.
                 const float depth = texelFetch(DepthTex, pix, 0).r;  // lod 0
-                // Filter sky / cleared pixels (reverse-Z far == 0). Opaque depth is in (0, 1].
-                if (depth > 0.0)
-                {
-                    const uint bits = floatBitsToUint(depth);
-                    atomicMin(sZminBits, bits);
-                    atomicMax(sZmaxBits, bits);
-                }
+                const uint bits = IsBackgroundDepth(depth) ? 0u : floatBitsToUint(depth);
+                atomicMin(sZminBits, bits);
+                atomicMax(sZmaxBits, bits);
             }
         }
     }
@@ -93,6 +89,7 @@ void main()
     if (gl_LocalInvocationIndex == 0u)
     {
         const uint tileIdx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-        DepthMinMaxBuffer.tileMinMax[tileIdx] = uvec2(sZminBits, sZmaxBits);
+        const bool showsSky = sZminBits == 0u;
+        DepthMinMaxBuffer.tileMinMax[tileIdx] = showsSky ? kTileNoFarBound : uvec2(sZminBits, sZmaxBits);
     }
 }

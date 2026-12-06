@@ -1,7 +1,6 @@
 #include "AIECS/Assets/AiOptionSetData.h"
 
 #include "AiJsonFields.h"
-#include "AIECS/Components/AiCells/AiCellsLarge.h"
 #include "Serialization/JsonRead.h"
 
 #include <nlohmann/json.hpp>
@@ -97,31 +96,6 @@ bool ParseList(const Json& root, const char* key, AiOptionSetData& out, std::str
     return true;
 }
 
-// Reads the optional list of agent cells that hold entities.
-bool ReadEntityCells(const Json& root, AiOptionSetData& out, std::string& outError)
-{
-    const auto list = root.find("entityCells");
-    if (list == root.end())
-        return true;
-    if (!list->is_array())
-    {
-        outError = "entityCells: the value is not a list. Write it as [ 2, 3 ].";
-        return false;
-    }
-    const std::string count = std::to_string(Components::AiCellsLarge::kCount);
-    for (const Json& cell : *list)
-    {
-        if (!cell.is_number_unsigned() || cell.get<uint64>() >= Components::AiCellsLarge::kCount)
-        {
-            outError = "entityCells: cell " + cell.dump() + " is outside the cells of the largest cell class " +
-                       "(AiCellsLarge), which holds " + count + ". Use a whole number below " + count + ".";
-            return false;
-        }
-        out.EntityCells.push_back(static_cast<uint16>(cell.get<uint64>()));
-    }
-    return true;
-}
-
 } // namespace
 
 const AiDifficultyPreset* AiOptionSetData::FindPreset(std::string_view name) const
@@ -158,8 +132,15 @@ bool ParseAiOptionSet(std::string_view text, AiOptionSetData& out, std::string& 
         return false;
     out.Options.MinimumTicks = minimumTicks;
     out.CooldownCell = static_cast<uint16>(cooldownCell);
-    return ReadEntityCells(root, out, outError) && ParseList(root, "options", out, outError, &ParseOption) &&
-           ParseList(root, "presets", out, outError, &ParsePreset);
+    // The pairs are checked after the options, because the cooldown cells take one cell for each option.
+    if (!ReadEntityCellList(root, out.EntityCells, outError) || !ParseList(root, "options", out, outError, &ParseOption) ||
+        !ParseList(root, "presets", out, outError, &ParsePreset))
+        return false;
+    const std::string conflict = FindEntityCellConflict(out.EntityCells, out.CooldownCell, out.Options.Options.size());
+    if (conflict.empty())
+        return true;
+    outError = "entityCells: " + conflict;
+    return false;
 }
 
 } // namespace GameEngine::AIECS

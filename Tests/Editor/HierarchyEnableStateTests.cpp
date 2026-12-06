@@ -243,7 +243,7 @@ TEST(HierarchyEnableStateTests, SwitchingAParentOffWritesOnlyItsOwnState)
     EXPECT_TRUE(Entity(&world, child).IsEnabled()) << "the child's own state is untouched";
     EXPECT_FALSE(Entity(&world, child).IsEnabledInHierarchy()) << "the pass takes it out with its parent";
     ASSERT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.PeekUndoName(), "Switch Root off") << "the step names the entity it switched";
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Switch Root off") << "the step names the entity it switched";
 
     undo.Undo();
     pass.Update(world, 0.0f);
@@ -265,7 +265,7 @@ TEST(HierarchyEnableStateTests, AMultiSelectionIsOneUndoStepThatRestoresEachEnti
     CommitEntityEnabledToggle(world, &undo, nullptr, selection, false);
     EXPECT_FALSE(Entity(&world, wasOn).IsEnabled());
     ASSERT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.PeekUndoName(), "Switch 2 entities off");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Switch 2 entities off");
 
     undo.Undo();
     EXPECT_TRUE(Entity(&world, wasOn).IsEnabled());

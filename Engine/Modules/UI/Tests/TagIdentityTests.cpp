@@ -18,7 +18,7 @@
 #include "UI/UIStyle.h"
 #include "UI/UIElement.h"
 #include "Types/StringId.h"
-#include "../Source/UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>

@@ -2,8 +2,49 @@
 
 #include "Mathematics/Interpolation.h"
 #include <algorithm>
+#include <numeric>
 namespace GameEngine::Ocean
 {
+namespace
+{
+// Moves each material to its sorted place: order[destination] is the material's position before.
+// Each cycle of the permutation moves through one held copy; a placed position marks itself done.
+void ApplyMaterialOrder(std::span<OceanWaterMaterialGPU> materials, std::span<uint32> order)
+{
+    for (uint32 start = 0; start < order.size(); ++start)
+    {
+        if (order[start] == start)
+            continue;
+        const OceanWaterMaterialGPU held = materials[start];
+        uint32 destination = start;
+        while (order[destination] != start)
+        {
+            const uint32 source = order[destination];
+            materials[destination] = materials[source];
+            order[destination] = destination;
+            destination = source;
+        }
+        materials[destination] = held;
+        order[destination] = destination;
+    }
+}
+} // namespace
+
+void SortOceanWaterMaterials(std::span<OceanWaterMaterialGPU> materials, std::span<const ECS::EntityHandle> owners,
+                             std::vector<uint32> &order)
+{
+    order.resize(materials.size());
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [materials, owners](uint32 a, uint32 b) {
+        if (materials[a].Priority != materials[b].Priority)
+            return materials[a].Priority < materials[b].Priority;
+        if (owners[a] != owners[b])
+            return owners[a] < owners[b];
+        return a < b;
+    });
+    ApplyMaterialOrder(materials, order);
+}
+
 OceanWaterMaterialGPU BuildOceanWaterMaterial(const Components::OceanSurface &s)
 {
     OceanWaterMaterialGPU m{};

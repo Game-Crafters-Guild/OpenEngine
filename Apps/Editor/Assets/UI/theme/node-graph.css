@@ -1062,6 +1062,11 @@
 	color: #ffffff;
 }
 
+/* The accent border of the plate marks the focus, so the dropdown draws no focus ring. */
+.node-graph-variable-type:focus-visible > .dropdown-header {
+	outline-style: none;
+}
+
 .node-graph-variable-value-group {
 	display: flex;
 	flex-direction: row;
@@ -1954,6 +1959,13 @@
 .graph-node-layer .graph-inline-field,
 .graph-node-layer .dropdown-header {
 	font-size: inherit;
+}
+
+/* A node's value box has no vertical padding, so the focus ring of a dropdown lies on the box's 1 px border, clear of
+   the value text and the arrow at every zoom. */
+.graph-inline-field:focus-visible > .dropdown-header {
+	outline-width: 1px;
+	outline-offset: -1px;
 }
 
 /* Inspector Vector3Field keeps a 13px / 14×27px axis chip. On a port row that

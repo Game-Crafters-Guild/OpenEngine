@@ -3,12 +3,16 @@
 #include "Assets/AssetPathKey.h"
 #include "AssetCore/PathNormalization.h"
 
+#include "TestTempDir.h"
+
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 using GameEngine::AssetPathKey;
 using GameEngine::IsDirectChildOfAssetDir;
 using GameEngine::IsUnderAssetDir;
+using GameEngine::OnDiskFileName;
 using GameEngine::RebaseRenamedAssetDir;
 
 namespace
@@ -250,3 +254,101 @@ TEST(IsUnderAssetDir, EmptyInputsAreNeverRelated)
     EXPECT_FALSE(IsUnderAssetDir({}, std::filesystem::path(kOnDiskRoot)));
     EXPECT_FALSE(IsUnderAssetDir(std::filesystem::path(kFoldedRoot), {}));
 }
+
+// A path outside the directory is not under it, also when its key has a separator at the
+// length of the directory's key: "shared" has as many letters as "assets".
+TEST(IsUnderAssetDir, APathOutsideTheDirectoryIsNotUnderIt)
+{
+    EXPECT_FALSE(IsUnderAssetDir(std::filesystem::path(kFoldedRoot),
+                                 std::filesystem::path("C:/Dev/Scratch/Player/Shared/Rock.mat")));
+}
+
+// The key folds "ß" in the directory to "ss": a descendant spelled with "SS" is under it, and a
+// sibling whose key differs only in its last byte is not.
+TEST(IsUnderAssetDir, ADirectoryWhoseKeyFoldsMatchesWholeSegments)
+{
+    const std::filesystem::path dir(reinterpret_cast<const char8_t*>(u8"C:/Dev/Stra\u00dfe/Assets"));
+    EXPECT_TRUE(IsUnderAssetDir(dir, std::filesystem::path("C:/Dev/STRASSE/Assets/Rock.mat")));
+    EXPECT_FALSE(IsUnderAssetDir(dir, std::filesystem::path("C:/Dev/STRASSE/Assetz/Rock.mat")));
+}
+
+namespace
+{
+
+namespace fs = std::filesystem;
+
+class OnDiskFileNameTests : public ::testing::Test
+{
+  protected:
+    void SetUp() override
+    {
+        m_Dir = GameEngine::TestUtils::MakeUniqueTempDirectory("ondiskname");
+        fs::create_directories(m_Dir);
+    }
+
+    void TearDown() override
+    {
+        std::error_code ec;
+        fs::remove_all(m_Dir, ec);
+    }
+
+    void Write(const std::string& name)
+    {
+        std::ofstream out(m_Dir / name, std::ios::binary | std::ios::trunc);
+        out << "// test\n";
+    }
+
+    fs::path m_Dir;
+};
+
+TEST_F(OnDiskFileNameTests, AnExactlyCasedPathIsReturnedUnchanged)
+{
+    Write("Rock.glsl");
+    EXPECT_EQ(OnDiskFileName(m_Dir / "Rock.glsl"), "Rock.glsl");
+}
+
+// The regression: a registry-resolved path arrives case-folded on a case-insensitive
+// filesystem, and titling a tab from it verbatim disagrees with the asset browser's
+// on-disk-cased path for the same file.
+TEST_F(OnDiskFileNameTests, ACaseFoldedPathRecoversTheOnDiskCase)
+{
+    Write("Rock.glsl");
+    EXPECT_EQ(OnDiskFileName(m_Dir / "rock.glsl"), "Rock.glsl");
+}
+
+TEST_F(OnDiskFileNameTests, BothEntryPointProvenancesAgreeOnOneTitle)
+{
+    Write("Rock.glsl");
+    EXPECT_EQ(OnDiskFileName(m_Dir / "Rock.glsl"), OnDiskFileName(m_Dir / "rock.glsl"));
+}
+
+TEST_F(OnDiskFileNameTests, AMissingFileFallsBackToTheGivenName)
+{
+    EXPECT_EQ(OnDiskFileName(m_Dir / "Absent.glsl"), "Absent.glsl");
+}
+
+TEST_F(OnDiskFileNameTests, AMissingDirectoryFallsBackRatherThanThrowing)
+{
+    EXPECT_EQ(OnDiskFileName(m_Dir / "no-such-dir" / "Rock.glsl"), "Rock.glsl");
+}
+
+TEST_F(OnDiskFileNameTests, AnEmptyPathIsHandled)
+{
+    EXPECT_EQ(OnDiskFileName(fs::path()), "");
+}
+
+// A name with a letter outside ASCII comes back as UTF-8 in its on-disk case, on every code page:
+// "é" is in many code pages, and "Ω" is not in most of them.
+TEST_F(OnDiskFileNameTests, ANameWithALetterOutsideAsciiComesBackAsUtf8)
+{
+    const char8_t* const kOnDiskNames[] = {u8"Café.glsl", u8"ΩMega.glsl"};
+    const char8_t* const kLookups[] = {u8"café.glsl", u8"Ωmega.glsl"};
+    for (size_t index = 0; index < std::size(kOnDiskNames); ++index)
+    {
+        std::ofstream(m_Dir / fs::path(kOnDiskNames[index]), std::ios::binary) << "// test\n";
+        const std::u8string expected(kOnDiskNames[index]);
+        EXPECT_EQ(OnDiskFileName(m_Dir / fs::path(kLookups[index])), std::string(expected.begin(), expected.end()));
+    }
+}
+
+} // namespace

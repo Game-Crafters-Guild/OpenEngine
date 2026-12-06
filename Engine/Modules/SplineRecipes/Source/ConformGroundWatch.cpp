@@ -18,7 +18,7 @@ namespace GameEngine::SplineRecipes
 
 struct ConformGroundWatch::TerrainCursor
 {
-    uint32 EntityId = 0;
+    ECS::EntityHandle Entity{};
     TerrainECS::PlanarHeightfieldEditCursor Edits;
     TerrainECS::SurfaceHeightPageStamp Pages;
     bool Seen = false;
@@ -67,24 +67,24 @@ bool ConformGroundWatch::ReadTerrainSteps(ECS::World& world, const Mathematics::
         [&](ECS::EntityHandle entity, const Components::Terrain& terrain, const Components::WorldTransform& worldXf)
         {
             if (terrain.Domain == Components::TerrainDomain::Planar)
-                stepped |= ReadTerrainStep(terrainService->SurfaceQuery(terrain, worldXf), entity.id, reachXZ);
+                stepped |= ReadTerrainStep(terrainService->SurfaceQuery(terrain, worldXf), entity, reachXZ);
         });
     std::erase_if(m_Terrains, [](const TerrainCursor& cursor) { return !cursor.Seen; });
     return stepped;
 }
 
-bool ConformGroundWatch::ReadTerrainStep(const TerrainECS::SurfaceHeightQuery& query, uint32 entityId,
+bool ConformGroundWatch::ReadTerrainStep(const TerrainECS::SurfaceHeightQuery& query, ECS::EntityHandle terrain,
                                          const Mathematics::Rect& reachXZ)
 {
     if (!query.IsValid())
         return false;
     const auto found = std::find_if(m_Terrains.begin(), m_Terrains.end(),
-                                    [entityId](const TerrainCursor& cursor) { return cursor.EntityId == entityId; });
+                                    [terrain](const TerrainCursor& cursor) { return cursor.Entity == terrain; });
     if (found == m_Terrains.end())
     {
         // ConformTerrainSetRevision reports a new terrain that meets the reach.
         TerrainCursor& cursor = m_Terrains.emplace_back();
-        cursor.EntityId = entityId;
+        cursor.Entity = terrain;
         cursor.Edits.Reset(query);
         cursor.Pages = query.PageStamp();
         cursor.Seen = true;

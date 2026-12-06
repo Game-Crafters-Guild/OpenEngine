@@ -12,7 +12,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -34,29 +33,13 @@ json HandleEcsWaveTrace(const EditorDebugServer::RequestContext& ctx)
     if (!systems)
         return Editor::RefuseRequest("No ECS system manager is running (the rendering loop has not started)");
 
-    ECS::SystemWaveTrace& trace = systems->GetWaveTrace();
-    if (ctx.params.contains("enabled"))
-        trace.SetEnabled(ctx.params.value("enabled", false));
-
-    const std::size_t window = static_cast<std::size_t>(std::clamp<std::int64_t>(
-        ctx.params.value("window", static_cast<std::int64_t>(ECS::SystemWaveTrace::kFrameCapacity)), 1,
-        static_cast<std::int64_t>(ECS::SystemWaveTrace::kFrameCapacity)));
-    std::vector<ECS::SystemWaveTrace::Frame> frames;
-    trace.CopyFrames(frames, window);
-
     std::vector<std::string> names(systems->GetSequentialSystemCount());
     for (std::size_t slot = 0; slot < names.size(); ++slot)
     {
         const char* name = systems->GetSequentialSystemName(slot);
         names[slot] = name ? name : "<retired>";
     }
-
-    Editor::SystemWaveTraceContext context;
-    context.Enabled = trace.IsEnabled();
-    context.FramesRecorded = trace.GetFramesRecorded();
-    context.SystemNames = names;
-    context.DetailFrames = static_cast<std::size_t>(std::max<std::int64_t>(0, ctx.params.value("frames", 0)));
-    return Editor::BuildSystemWaveTraceReport(frames, context);
+    return Editor::RunSystemWaveTraceRequest(systems->GetWaveTrace(), ctx.params, names);
 }
 
 } // namespace

@@ -7,6 +7,8 @@
 // 1025 samples, 16385 x 4097). A Function terrain's pages, fetched as the page loader fetches them,
 // resolve on the device to the function's height.
 
+#include "EngineLogCapture.h"
+#include "RecordedTestDevice.h"
 #include "TerrainPagedField.h"
 #include "TerrainECS/TerrainHeightFunction/ITerrainHeightFunction.h"
 #include "TerrainECS/TerrainHeightFunction/RevocableTerrainHeightFunction.h"
@@ -16,6 +18,7 @@
 #include "TerrainECS/TerrainService.h"
 
 #include "Components/Terrain/Terrain.h"
+#include "Components/Transform.h"
 #include "Mathematics/Vector2.h"
 #include "PageStreaming/PageLoader.h"
 #include "PageStreaming/PageTableEntry.h"
@@ -26,9 +29,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -36,6 +40,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace GameEngine;
@@ -161,21 +166,23 @@ std::vector<QueryPoint> QueryPoints(const FieldShape& shape)
     return points;
 }
 
-// The probe kernel on a Vulkan device: the cache upload and the dispatch over a driven field.
+// The probe kernel on a device of the instance's graphics interface: the cache upload and the dispatch over a driven
+// field.
 class PageResolveProbe : public ::testing::Test
 {
 protected:
+    // The graphics interface of the running instance.
+    virtual GraphicsAPI Interface() const = 0;
+
     void SetUp() override
     {
         DeviceDesc desc{};
-        desc.preferredAPI = GraphicsAPI::Vulkan;
+        desc.preferredAPI = Interface();
         desc.enableDynamicRendering = true;
-        m_Device = DeviceFactory::CreateDevice(desc);
-        if (!m_Device || !m_Device->Initialize(desc))
-        {
-            m_Device.reset();
-            GTEST_SKIP() << "no Vulkan device";
-        }
+        std::string skipReason;
+        m_Device = TestUtils::AcquireRecordedTestDevice(desc, m_OwnDevice, skipReason);
+        if (!m_Device)
+            GTEST_SKIP() << skipReason;
         const std::vector<uint8_t> spirv = ReadProbeSpirv();
         ASSERT_FALSE(spirv.empty()) << "the probe kernel is missing: " << TERRAIN_PAGE_PROBE_SPV;
 
@@ -207,7 +214,8 @@ protected:
             m_Device->DestroyTexture(m_Texture);
         if (m_Sampler.IsValid())
             m_Device->DestroySampler(m_Sampler);
-        m_Device->Shutdown();
+        if (m_OwnDevice)
+            m_OwnDevice->Shutdown();
     }
 
     BufferHandle MakeBuffer(const void* data, size_t bytes, const char* name)
@@ -311,7 +319,8 @@ protected:
         return heights;
     }
 
-    std::unique_ptr<IDevice> m_Device;
+    std::unique_ptr<IDevice> m_OwnDevice;
+    IDevice* m_Device = nullptr;
     DescriptorSetLayoutDesc m_Layout{};
     PipelineHandle m_Pipeline{};
     TextureHandle m_Texture{};
@@ -319,15 +328,18 @@ protected:
     std::vector<BufferHandle> m_Buffers;
 };
 
-class TerrainPageResolveGpu : public PageResolveProbe, public ::testing::WithParamInterface<FieldShape>
+class TerrainPageResolveGpu : public PageResolveProbe,
+                              public ::testing::WithParamInterface<std::tuple<FieldShape, GraphicsAPI>>
 {
+protected:
+    GraphicsAPI Interface() const override { return std::get<1>(GetParam()); }
 };
 
 } // namespace
 
 TEST_P(TerrainPageResolveGpu, TheDeviceResolveIsTheMirrorWithinTheSubTexelQuantum)
 {
-    const FieldShape shape = GetParam();
+    const FieldShape shape = std::get<0>(GetParam());
     PagedField field(640, 0.4f, shape.SamplesX, shape.SamplesZ, shape.Budget);
     DriveToMixedResidency(field);
     ASSERT_NE(field.Cache.SlotOf(PagedField::Page(PageAddress{0, 0, 3, 2})), PageStreaming::kNoResidentSlot);
@@ -353,15 +365,29 @@ TEST_P(TerrainPageResolveGpu, TheDeviceResolveIsTheMirrorWithinTheSubTexelQuantu
                           << ": device " << device[i] << " mirror " << expected << " (bound " << bound << ")";
     }
     EXPECT_EQ(outside, 0u) << outside << " of " << points.size() << " points outside the bound " << bound;
-    std::printf("[ %s ] %zu points, worst |device - mirror| %.6g, bound %.6g\n", shape.Name, points.size(), worst, bound);
+    RecordProperty("points", int(points.size()));
+    RecordProperty("worstDeviceMinusMirror", std::format("{:.6g}", worst));
+    RecordProperty("bound", std::format("{:.6g}", bound));
 }
 
+namespace
+{
+
+// Names an instance by its field shape and its interface ("UnifiedTiled8193x2049_Metal").
+std::string FieldShapeAndInterfaceName(const ::testing::TestParamInfo<std::tuple<FieldShape, GraphicsAPI>>& info)
+{
+    return std::string(std::get<0>(info.param).Name) + "_" + TestUtils::GraphicsInterfaceName(std::get<1>(info.param));
+}
+
+} // namespace
+
 INSTANTIATE_TEST_SUITE_P(FieldShapes, TerrainPageResolveGpu,
-                         ::testing::Values(FieldShape{"UnifiedTiled8193x2049", 8193u, 2049u},
-                                           FieldShape{"AtlasTiled16385x4097", 16385u, 4097u},
-                                           // Only the top level dense: two tiers of blocks below it (six levels, then two).
-                                           FieldShape{"TieredTwoTiers16385x4097", 16385u, 4097u, PageTableBudget{4u, 640u, 640u}}),
-                         [](const ::testing::TestParamInfo<FieldShape>& info) { return std::string(info.param.Name); });
+                         ::testing::Combine(::testing::Values(FieldShape{"UnifiedTiled8193x2049", 8193u, 2049u},
+                                                              FieldShape{"AtlasTiled16385x4097", 16385u, 4097u},
+                                                              // Only the top level dense: two tiers of blocks below it (six levels, then two).
+                                                              FieldShape{"TieredTwoTiers16385x4097", 16385u, 4097u, PageTableBudget{4u, 640u, 640u}}),
+                                            ::testing::ValuesIn(TestUtils::GraphicsInterfacesInThisBuild())),
+                         FieldShapeAndInterfaceName);
 
 namespace
 {
@@ -404,8 +430,13 @@ TiledTerrainData FunctionTerrain(std::shared_ptr<const RevocableTerrainHeightFun
     tiled.Config.TileConfig.HeightmapWidth = 513;
     tiled.Config.TilesPerAxisX = 2;
     tiled.Config.TilesPerAxisZ = 2;
-    tiled.WorldOriginX = -4000.0f;
-    tiled.WorldOriginZ = 2500.0f;
+    // A 1024 m terrain centered 512 m from its corner at (-4000, 2500).
+    Components::Terrain terrain;
+    terrain.SizeX = terrain.SizeZ = 1024.0f;
+    Components::WorldTransform transform{};
+    transform.Position.X = -3488.0;
+    transform.Position.Z = 3012.0;
+    tiled.SetCorner(terrain, transform);
     return tiled;
 }
 
@@ -420,13 +451,18 @@ std::vector<float32> FetchedPageSamples(const PageStreaming::PageSource& source,
     return std::vector<float32>(samples.begin(), samples.end());
 }
 
-class TerrainFunctionPagesGpu : public PageResolveProbe
+class TerrainFunctionPagesGpu : public PageResolveProbe, public ::testing::WithParamInterface<GraphicsAPI>
 {
+protected:
+    GraphicsAPI Interface() const override { return GetParam(); }
 };
+
+INSTANTIATE_TEST_SUITE_P(Interfaces, TerrainFunctionPagesGpu, ::testing::ValuesIn(TestUtils::GraphicsInterfacesInThisBuild()),
+                         TestUtils::GraphicsInterfaceInstanceName);
 
 } // namespace
 
-TEST_F(TerrainFunctionPagesGpu, TheDrawnHeightIsTheFunctionWithinTheBilinearAndSubTexelError)
+TEST_P(TerrainFunctionPagesGpu, TheDrawnHeightIsTheFunctionWithinTheBilinearAndSubTexelError)
 {
     const TiledTerrainData tiled =
         FunctionTerrain(std::make_shared<RevocableTerrainHeightFunction>(std::make_unique<PlaneParaboloid>()));
@@ -461,14 +497,57 @@ TEST_F(TerrainFunctionPagesGpu, TheDrawnHeightIsTheFunctionWithinTheBilinearAndS
     // the hardware's weights by the sub-texel quantum of the steepest texel step.
     const float32 bound = band * 2.0f * kSubTexelQuantum * LargestNeighborDifference(field) +
                           PlaneParaboloid::kCurvature * spacing * spacing * 0.5f + 1.0e-4f;
+    float32 worst = 0.0f;
     for (std::size_t i = 0; i < points.size(); ++i)
     {
         const float32 drawn = device[i] * band;
         const float32 expected = PlaneParaboloid::Height(probes[i].x, probes[i].y);
         EXPECT_NEAR(drawn, expected, bound) << "probe (" << probes[i].x << ", " << probes[i].y << ") m";
-        std::printf("[ Function ] probe (%.2f, %.2f) m: drawn %.6f m, function %.6f m, bound %.6g m\n", probes[i].x,
-                    probes[i].y, drawn, expected, bound);
+        worst = std::max(worst, std::abs(drawn - expected));
     }
+    RecordProperty("probes", int(points.size()));
+    RecordProperty("worstDrawnMinusFunctionMeters", std::format("{:.6g}", worst));
+    RecordProperty("boundMeters", std::format("{:.6g}", bound));
+}
+
+// Each parameterized suite of this program with an instance named for a graphics interface ("<case>/Vulkan",
+// "<case>_Metal"): each interface of the build, WebGPU aside (GraphicsInterfacesInThisBuild), has an equal share of
+// the instances of the suite, and every instance is named for one of them.
+TEST(TerrainPageDeviceTests, TheSuiteHoldsEachOnceForEachGraphicsInterfaceOfTheBuild)
+{
+    constexpr GraphicsAPI interfaces[] = {GraphicsAPI::Vulkan, GraphicsAPI::Metal};
+    const int built = int(std::ranges::count_if(interfaces, DeviceFactory::IsAPISupported));
+    int suites = 0;
+    const ::testing::UnitTest& unitTest = *::testing::UnitTest::GetInstance();
+    for (int s = 0; s < unitTest.total_test_suite_count(); ++s)
+    {
+        const ::testing::TestSuite& testSuite = *unitTest.GetTestSuite(s);
+        std::array<int, std::size(interfaces)> instancesByInterface{};
+        int named = 0;
+        for (int t = 0; t < testSuite.total_test_count(); ++t)
+        {
+            const ::testing::TestInfo& info = *testSuite.GetTestInfo(t);
+            const std::string name = info.name();
+            const std::string ending = name.substr(name.find_last_of("/_") + 1);
+            for (std::size_t i = 0; i < std::size(interfaces); ++i)
+                if (info.value_param() != nullptr && ending == TestUtils::GraphicsInterfaceName(interfaces[i]))
+                {
+                    ++instancesByInterface[i];
+                    ++named;
+                }
+        }
+        if (named == 0)
+            continue;
+        ++suites;
+        for (std::size_t i = 0; i < std::size(interfaces); ++i)
+            EXPECT_EQ(instancesByInterface[i] * built,
+                      DeviceFactory::IsAPISupported(interfaces[i]) ? testSuite.total_test_count() : 0)
+                << testSuite.name() << ": " << TestUtils::GraphicsInterfaceName(interfaces[i]) << " has "
+                << instancesByInterface[i] << " of " << testSuite.total_test_count() << " instances; the build has "
+                << built << " interfaces";
+    }
+    RecordProperty("suites", suites);
+    EXPECT_GT(suites, 0) << "no suite has an instance named for a graphics interface";
 }
 
 namespace
@@ -502,18 +581,29 @@ PackedPageTable SmallPackedTable(PageTable& table, uint32 slot, uint64 version)
     packed.Update(table, MakePageCacheGeometry(kSlots), version);
     return packed;
 }
+
+// The device tests of the page-table ring, one instance for each graphics interface of the build.
+class TerrainPageTableRingGpu : public ::testing::TestWithParam<GraphicsAPI>
+{
+};
+
+INSTANTIATE_TEST_SUITE_P(Interfaces, TerrainPageTableRingGpu, ::testing::ValuesIn(TestUtils::GraphicsInterfacesInThisBuild()),
+                         TestUtils::GraphicsInterfaceInstanceName);
+
 } // namespace
 
 // The terrain draw and the grass placement bind one page-table ring slot per frame: a second bind of the
 // same terrain in the same frame slot gets the same buffer and offset. A slot is rewritten when the
-// terrain, its generation or a table version differs, and a larger table grows the ring.
-TEST(TerrainPageTableRing, TheDrawAndTheGrassBindOneSlotAndAChangedKeyRewritesIt)
+// terrain, its generation or a table version differs, and a reserve for a larger table grows the ring.
+TEST_P(TerrainPageTableRingGpu, TheDrawAndTheGrassBindOneSlotAndAChangedKeyRewritesIt)
 {
     DeviceDesc desc{};
-    desc.preferredAPI = GraphicsAPI::Vulkan;
-    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
+    desc.preferredAPI = GetParam();
+    std::string skipReason;
+    std::unique_ptr<IDevice> ownDevice;
+    IDevice* device = TestUtils::AcquireRecordedTestDevice(desc, ownDevice, skipReason);
+    if (!device)
+        GTEST_SKIP() << skipReason;
 
     TerrainPageTableRing ring;
     PageTable heightTable;
@@ -524,15 +614,16 @@ TEST(TerrainPageTableRing, TheDrawAndTheGrassBindOneSlotAndAChangedKeyRewritesIt
     const std::size_t slotWords = heightWords + surface.Words().size();
     const TerrainPageTableRing::Key key{3u, 1u};
     BufferHandle retired;
-    const TerrainPageTableRing::Slot draw = ring.Bind(*device, key, height, &surface, 1u, retired);
-    ASSERT_TRUE(draw.Buffer.IsValid());
+    ASSERT_TRUE(ring.Reserve(*device, static_cast<uint32>(slotWords), 0u, retired));
     EXPECT_FALSE(retired.IsValid());
-    const TerrainPageTableRing::Slot grass = ring.Bind(*device, key, height, &surface, 1u, retired);
+    const TerrainPageTableRing::Slot draw = ring.Bind(*device, key, height, &surface, 1u);
+    ASSERT_TRUE(draw.Buffer.IsValid());
+    const TerrainPageTableRing::Slot grass = ring.Bind(*device, key, height, &surface, 1u);
     EXPECT_EQ(grass.Buffer, draw.Buffer) << "the grass binds the buffer the draw binds";
     EXPECT_EQ(grass.Offset, draw.Offset) << "the grass binds the draw's slot";
     EXPECT_EQ(grass.SurfaceBase, heightWords) << "the surface table follows the height table";
     EXPECT_EQ(ReadRingWords(*device, grass, slotWords), WholeSlotWords(height.Words(), surface.Words()));
-    const TerrainPageTableRing::Slot other = ring.Bind(*device, key, height, &surface, 2u, retired);
+    const TerrainPageTableRing::Slot other = ring.Bind(*device, key, height, &surface, 2u);
     EXPECT_NE(other.Offset, draw.Offset) << "each frame slot has its own words";
 
     // A destroy-and-recreate that reuses the terrain index and the table versions: the generation differs.
@@ -541,33 +632,128 @@ TEST(TerrainPageTableRing, TheDrawAndTheGrassBindOneSlotAndAChangedKeyRewritesIt
     ASSERT_EQ(recreated.Version(), height.Version());
     TerrainPageTableRing::Key next = key;
     next.Generation = 2u;
-    ring.Bind(*device, next, recreated, &surface, 1u, retired);
+    ring.Bind(*device, next, recreated, &surface, 1u);
     EXPECT_EQ(ReadRingWords(*device, draw, slotWords), WholeSlotWords(recreated.Words(), surface.Words()))
         << "a new generation rewrites the slot";
     recreatedTable.SetEntry(PageAddress{0, 0, 0, 0}, PageStreaming::PackPageEntry(0, 0));
     recreated.Update(recreatedTable, MakePageCacheGeometry(4u), 6u);
-    ring.Bind(*device, next, recreated, &surface, 1u, retired);
+    ring.Bind(*device, next, recreated, &surface, 1u);
     EXPECT_EQ(ReadRingWords(*device, draw, slotWords), WholeSlotWords(recreated.Words(), surface.Words()))
         << "a height table change rewrites the slot";
     surfaceTable.SetSlotFade(1u, 0.5f);
     surface.Update(surfaceTable, MakePageCacheGeometry(4u), 7u);
-    ring.Bind(*device, next, recreated, &surface, 1u, retired);
+    ring.Bind(*device, next, recreated, &surface, 1u);
     EXPECT_EQ(ReadRingWords(*device, draw, slotWords), WholeSlotWords(recreated.Words(), surface.Words()))
         << "a surface table change rewrites the slot";
 
-    // A table past the slot grows the ring; the previous buffer is retired for the caller to destroy.
+    // A reserve past the slot grows the ring; the previous buffer is retired for the caller to destroy.
     PageTable largeTable;
     largeTable.Reset(16385, 16385, 1u, 4u, kDenseFieldTable);
     PackedPageTable large;
     large.Update(largeTable, MakePageCacheGeometry(4u), 8u);
     ASSERT_GT(large.Words().size(), draw.Bytes / sizeof(uint32));
-    const TerrainPageTableRing::Slot grown = ring.Bind(*device, next, large, nullptr, 1u, retired);
-    ASSERT_TRUE(grown.Buffer.IsValid());
+    ASSERT_TRUE(ring.Reserve(*device, static_cast<uint32>(large.Words().size()), 0u, retired));
     EXPECT_EQ(retired, draw.Buffer);
+    const TerrainPageTableRing::Slot grown = ring.Bind(*device, next, large, nullptr, 1u);
+    ASSERT_TRUE(grown.Buffer.IsValid());
     EXPECT_NE(grown.Buffer, draw.Buffer);
     EXPECT_EQ(ReadRingWords(*device, grown, large.Words().size()), WholeSlotWords(large.Words(), {}));
     device->DestroyBuffer(retired);
-    ring.Release(device.get());
+    ring.Release(device);
+}
+
+// The ring's first buffer logs one line with the memory heap the device reports for it; a ring that grows does
+// not log again.
+TEST_P(TerrainPageTableRingGpu, TheFirstBufferLogsItsMemoryHeapOnce)
+{
+    DeviceDesc desc{};
+    desc.preferredAPI = GetParam();
+    std::string skipReason;
+    std::unique_ptr<IDevice> ownDevice;
+    IDevice* device = TestUtils::AcquireRecordedTestDevice(desc, ownDevice, skipReason);
+    if (!device)
+        GTEST_SKIP() << skipReason;
+
+    TerrainPageTableRing ring;
+    PageTable smallTable;
+    const PackedPageTable firstTable = SmallPackedTable(smallTable, 1u, 5u);
+    PageTable largeTable;
+    largeTable.Reset(16385, 16385, 1u, 4u, kDenseFieldTable);
+    PackedPageTable large;
+    large.Update(largeTable, MakePageCacheGeometry(4u), 8u);
+    BufferHandle retired;
+    std::vector<std::string> lines;
+    TerrainPageTableRing::Slot first;
+    TerrainPageTableRing::Slot grown;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines);
+        ASSERT_TRUE(ring.Reserve(*device, static_cast<uint32>(firstTable.Words().size()), 0u, retired));
+        first = ring.Bind(*device, {1u, 1u}, firstTable, nullptr, 0u);
+        ASSERT_TRUE(ring.Reserve(*device, static_cast<uint32>(large.Words().size()), 0u, retired));
+        grown = ring.Bind(*device, {1u, 1u}, large, nullptr, 0u);
+    } // The capture flushes the log when it ends.
+    ASSERT_TRUE(first.Buffer.IsValid());
+    ASSERT_TRUE(grown.Buffer.IsValid());
+    EXPECT_NE(grown.Buffer, first.Buffer) << "the large table must grow the ring";
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "the page table ring is"), 1u)
+        << "the ring logs its first buffer once, not its growth";
+    const bool heapReported = device->GetBufferMemoryResidency(grown.Buffer).reported;
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, " in memory heap "), heapReported ? 1u : 0u)
+        << "the line names the heap when the device reports it";
+    device->DestroyBuffer(retired);
+    ring.Release(device);
+}
+
+// A reserve past the ring's byte ceiling (the device's storage binding range) is refused: the ring keeps
+// its buffer and its slots, still binds the table it holds, holds no larger table, and logs the refused
+// size once.
+TEST_P(TerrainPageTableRingGpu, ARingRefusedOverItsCeilingKeepsItsSlotsAndBindsNoLargerTable)
+{
+    DeviceDesc desc{};
+    desc.preferredAPI = GetParam();
+    std::string skipReason;
+    std::unique_ptr<IDevice> ownDevice;
+    IDevice* device = TestUtils::AcquireRecordedTestDevice(desc, ownDevice, skipReason);
+    if (!device)
+        GTEST_SKIP() << skipReason;
+
+    TerrainPageTableRing ring;
+    PageTable fittingTable;
+    const PackedPageTable fitting = SmallPackedTable(fittingTable, 1u, 5u);
+    const uint32 fittingWords = static_cast<uint32>(fitting.Words().size());
+    PageTable largeTable;
+    largeTable.Reset(16385, 16385, 1u, 4u, kDenseFieldTable);
+    PackedPageTable large;
+    large.Update(largeTable, MakePageCacheGeometry(4u), 8u);
+    const uint32 largeWords = static_cast<uint32>(large.Words().size());
+    const TerrainPageTableRing::Key key{1u, 1u};
+    BufferHandle retired;
+    ASSERT_TRUE(ring.Reserve(*device, fittingWords, 0u, retired));
+    const TerrainPageTableRing::Slot held = ring.Bind(*device, key, fitting, nullptr, 2u);
+    ASSERT_TRUE(held.Buffer.IsValid());
+    const uint64 ceiling = static_cast<uint64>(TerrainPageTableRing::kSlots) * held.Bytes;
+    ASSERT_GT(static_cast<uint64>(largeWords) * sizeof(uint32), held.Bytes);
+
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines);
+        EXPECT_FALSE(ring.Reserve(*device, largeWords, ceiling, retired)) << "the ring grew past its ceiling";
+        EXPECT_FALSE(retired.IsValid()) << "a refused reserve retired the ring's buffer";
+        EXPECT_FALSE(ring.Reserve(*device, largeWords, ceiling, retired));
+    } // The capture flushes the log when it ends.
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "past the device's storage buffer range"), 1u)
+        << "a refused size logs once";
+    EXPECT_FALSE(ring.Holds(largeWords));
+    EXPECT_TRUE(ring.Holds(fittingWords)) << "a refused reserve dropped the slots it had";
+    const TerrainPageTableRing::Slot again = ring.Bind(*device, key, fitting, nullptr, 2u);
+    EXPECT_EQ(again.Buffer, held.Buffer);
+    EXPECT_EQ(again.Offset, held.Offset);
+    EXPECT_EQ(ReadRingWords(*device, again, fittingWords), WholeSlotWords(fitting.Words(), {}));
+
+    ASSERT_TRUE(ring.Reserve(*device, largeWords, 0u, retired)) << "the reserve under no ceiling";
+    EXPECT_EQ(retired, held.Buffer);
+    device->DestroyBuffer(retired);
+    ring.Release(device);
 }
 
 namespace
@@ -626,13 +812,15 @@ void ChangeRandomly(PageTable& table, uint32 slots, std::vector<PageAddress>& se
 // After random changes, a slot that takes only the changed words equals a whole write of both tables, and its
 // reported hash equals a whole pack's. The changes cover entries, blocks taken and released, fades, a reset,
 // the run and write caps, and a slot whose version fell out of the history.
-TEST(TerrainPageTableRing, ASlotThatTakesOnlyTheChangedWordsHoldsWhatAWholeWriteWould)
+TEST_P(TerrainPageTableRingGpu, ASlotThatTakesOnlyTheChangedWordsHoldsWhatAWholeWriteWould)
 {
     DeviceDesc desc{};
-    desc.preferredAPI = GraphicsAPI::Vulkan;
-    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
+    desc.preferredAPI = GetParam();
+    std::string skipReason;
+    std::unique_ptr<IDevice> ownDevice;
+    IDevice* device = TestUtils::AcquireRecordedTestDevice(desc, ownDevice, skipReason);
+    if (!device)
+        GTEST_SKIP() << skipReason;
 
     constexpr uint32 kSlots = 64u;
     constexpr uint32 kSteps = 72u;
@@ -706,11 +894,12 @@ TEST(TerrainPageTableRing, ASlotThatTakesOnlyTheChangedWordsHoldsWhatAWholeWrite
                 << "step " << step << ": the snapshot differs from its source";
         }
         BufferHandle retired;
-        const TerrainPageTableRing::Slot slot =
-            ring.Bind(*device, key, heightPacked, &surfacePacked, frameSlot, retired);
-        ASSERT_TRUE(slot.Buffer.IsValid());
+        const uint32 words = static_cast<uint32>(heightPacked.Words().size() + surfacePacked.Words().size());
+        ASSERT_TRUE(ring.Reserve(*device, words, 0u, retired)) << "step " << step;
         if (retired.IsValid())
             device->DestroyBuffer(retired);
+        const TerrainPageTableRing::Slot slot = ring.Bind(*device, key, heightPacked, &surfacePacked, frameSlot);
+        ASSERT_TRUE(slot.Buffer.IsValid());
         const std::vector<uint32> expected = WholeSlotWords(whole, wholeSurface);
         ASSERT_EQ(FirstDifferentWord(ReadRingWords(*device, slot, expected.size()), expected), expected.size())
             << "step " << step << " frame slot " << frameSlot << ": the ring's words differ from a whole write";
@@ -730,5 +919,5 @@ TEST(TerrainPageTableRing, ASlotThatTakesOnlyTheChangedWordsHoldsWhatAWholeWrite
         EXPECT_EQ(report.HeightHash, PackedPageTable::HashWords(whole))
             << "step " << step << " frame slot " << frameSlot << ": the copied slot's hash differs from a whole pack's";
     }
-    ring.Release(device.get());
+    ring.Release(device);
 }

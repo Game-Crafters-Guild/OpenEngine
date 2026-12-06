@@ -61,7 +61,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import builtin_shader_cook  # noqa: E402
 import export_web_player  # noqa: E402
-import gepak  # noqa: E402
+import content_archive  # noqa: E402
 
 kRepoRoot = Path(__file__).resolve().parents[2]
 kSeedProject = kRepoRoot / "Tools" / "Web" / "smoke-project"
@@ -79,7 +79,6 @@ kFont = kRepoRoot / export_web_player.kFallbackFont
 kEngineContent = kRepoRoot / "Engine"
 kSkeletonProfiles = Path("Assets") / "SkeletonProfiles"
 kMoonTexture = Path("Assets") / "Textures" / "Sky" / "MoonPhases" / "moon_full.png"
-kToolConfigs = ("DebugFast", "Release", "RelWithDebInfo", "Debug")
 
 
 class EnginePackError(Exception):
@@ -98,22 +97,13 @@ def Layout() -> list[tuple[str, bool]]:
     return layout
 
 
-def FindMaterialCook(buildTree: Path) -> Path:
-    for config in kToolConfigs:
-        for name in ("MaterialVariantCook.exe", "MaterialVariantCook"):
-            candidate = buildTree / "bin" / config / "Tools" / name
-            if candidate.is_file():
-                return candidate
-    raise EnginePackError(f"{buildTree} has no MaterialVariantCook: build that target in it "
-                          "(configure with -DBUILD_TOOLS=ON).")
-
-
 def build_engine_pack(out_path: Path, build_tree: Path, seed_project: Path = kSeedProject) -> list[str]:
     """Write the engine pack the module docstring defines to `out_path`.
 
-    `build_tree` is a desktop build of this checkout with CompileShaderPkgs and
-    MaterialVariantCook built: its Shaders/ directory holds the packages the WGSL cook
-    transcodes, and its MaterialVariantCook cooks the variant cache. `seed_project` provides
+    `build_tree` is a desktop build of this checkout with CompileShaderPkgs, MaterialVariantCook
+    and ContentArchiveTool built: its Shaders/ directory holds the packages the WGSL cook
+    transcodes, its MaterialVariantCook cooks the variant cache and its ContentArchiveTool writes
+    the pack. `seed_project` provides
     the materials cooked beside the engine's own. Any cook failure raises. Returns the pack's
     paths, sorted.
     """
@@ -123,7 +113,8 @@ def build_engine_pack(out_path: Path, build_tree: Path, seed_project: Path = kSe
     shaderpkgDir = build_tree / "Shaders"
     if not any(shaderpkgDir.glob("*.shaderpkg")):
         raise EnginePackError(f"{shaderpkgDir} holds no .shaderpkg: build CompileShaderPkgs in {build_tree}.")
-    materialCook = FindMaterialCook(build_tree)
+    materialCook = content_archive.FindTool(build_tree, "MaterialVariantCook")
+    archiveTool = content_archive.FindTool(build_tree, "ContentArchiveTool")
 
     staging = Path(tempfile.mkdtemp(prefix="engine_pack_"))
     try:
@@ -150,8 +141,7 @@ def build_engine_pack(out_path: Path, build_tree: Path, seed_project: Path = kSe
         reflector = builtin_shader_cook.FindShaderReflect(shaderpkgDir)
         builtin_shader_cook.StripShaderPkgSpirv(reflector, sorted(staging.rglob("*.shaderpkg")))
         paths = export_web_player.StagedRelativePaths(staging)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(gepak.PackDirectory(staging, paths))
+        content_archive.Pack(archiveTool, staging, paths, out_path)
         return paths
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -161,12 +151,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, required=True, help="the .gepak file to write")
     parser.add_argument("--build-tree", type=Path, required=True,
-                        help="a desktop build of this checkout with CompileShaderPkgs and MaterialVariantCook built")
+                        help="a desktop build of this checkout with CompileShaderPkgs, MaterialVariantCook and "
+                             "ContentArchiveTool built")
     parser.add_argument("--seed-project", type=Path, default=kSeedProject)
     args = parser.parse_args()
     try:
         paths = build_engine_pack(args.out, args.build_tree, args.seed_project)
-    except (EnginePackError, export_web_player.ExportError) as error:
+    except (EnginePackError, export_web_player.ExportError, content_archive.ContentArchiveError) as error:
         print(f"engine_pack: {error}", file=sys.stderr)
         return 1
     print(f"engine_pack: {args.out}: {len(paths)} files, {args.out.stat().st_size} bytes")

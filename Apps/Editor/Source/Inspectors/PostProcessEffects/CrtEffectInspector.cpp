@@ -88,26 +88,27 @@ void RegisterCrtEffectInspector()
             0.0f,
             1.0f);
 
-        AddToggleRow(ctx.Parent, "ExposureCompensation", effect->ExposureCompensation,
+        AddToggleRow(ctx.Parent, "Keep Brightness", effect->ExposureCompensation,
             [w, e, n, undo](bool v) {
-                CommitComponentWithUndo<CRT>(w, e, n, undo, "Change CRT Exposure Compensation",
+                CommitComponentWithUndo<CRT>(w, e, n, undo, "Change CRT Keep Brightness",
                     [v](CRT& u) { u.ExposureCompensation = v; });
             },
-            "Auto-raises CRT brightness from scanline intensity to preserve perceived exposure.");
+            "On: brightens the CRT image as the scanlines get darker, so the picture keeps its overall brightness.");
 
         AddComponentFloatRowWithDrag<CRT>(
             ctx.Parent,
-            "EmulatedResolutionDiv",
+            "Resolution Divisor",
             effect->EmulatedResolutionDiv,
             w,
             e,
             n,
             undo,
-            "Change CRT emulated-resolution divisor",
+            "Change CRT Resolution Divisor",
             [](CRT& u, float v) { u.EmulatedResolutionDiv = std::max(0.0f, std::min(v, 4096.0f)); },
             0.5f,
-            "0 = Lottes default (6×). Larger matches integer-scaled artwork; set equal to Scene View "
-            "pixel-perfect scale when not using automatic 2D override.",
+            "The view resolution divided by this value is the resolution of the emulated screen. "
+            "0, or any value below 1, divides by 6. For pixel art, set it to the integer scale of the art "
+            "so that the scanlines line up with its pixels.",
             {},
             0.0f,
             4096.0f);

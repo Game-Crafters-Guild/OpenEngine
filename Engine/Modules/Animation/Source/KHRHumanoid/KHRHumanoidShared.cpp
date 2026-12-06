@@ -4,11 +4,11 @@
 #include "Animation/Humanoid/HumanoidNameMatcher.h"
 #include "Animation/KHRHumanoid/KHRHumanoidImporter.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Vector3.h"
 
 #include <cgltf.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -222,7 +222,7 @@ bool ImportFromHumanBonesJson(const nlohmann::json& humanBones,
     auto& prop = outRig.ProportionsMutable();
     prop = BodyProportions{};
 
-    auto worldOf = [&](HumanBone b) -> std::pair<bool, std::array<float, 3>>
+    auto worldOf = [&](HumanBone b) -> std::pair<bool, Mathematics::Vector3>
     {
         const HumanoidBoneMapping* m = findMapping(b);
         if (!m || m->CachedSourceIndex == ~0u) return {false, {0.0f, 0.0f, 0.0f}};
@@ -233,7 +233,7 @@ bool ImportFromHumanBonesJson(const nlohmann::json& humanBones,
         return {true, {bp[12], bp[13], bp[14]}};
     };
 
-    auto distance = [](const std::array<float, 3>& a, const std::array<float, 3>& b) -> float
+    auto distance = [](const Mathematics::Vector3& a, const Mathematics::Vector3& b) -> float
     {
         const float dx = a[0] - b[0];
         const float dy = a[1] - b[1];

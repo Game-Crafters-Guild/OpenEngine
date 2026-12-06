@@ -86,7 +86,7 @@ void main()
                                   : (historySampleValid ? historyLength : 0.0);
     imageStore(uMomentsOut, pixel, vec4(m1, m2, hitDistance, newLength));
     vec4 nr = texelFetch(uNormalRoughness, pixel, 0);
-    vec3 normalWS = normalize(mat3(ge_invView) * GE_DecodeNormalVS(nr));
+    vec3 normalWS = normalize(mat3(ge_invViewRel) * GE_DecodeNormalVS(nr));
     imageStore(uSurfaceOut, pixel, vec4(GE_OctEncode(normalWS), roughness,
         rawDepth > kSssrMinRawDepth ? log2(max(LinearizeReverseZ(rawDepth, ge_depthTerms), 1e-8)) : -65504.0));
 }

@@ -18,10 +18,12 @@
 #include "UI/Selectors/SelectorTypes.h"
 #include "Types/Fnv1a.h"
 #include "Types/StringId.h"
-#include "../Source/UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
+#include "UIManager/UIRenderCacheAccess.h"
 
 using namespace GameEngine;
 using namespace GameEngine::UIParsing;
+using RenderCache = UIRenderCacheAccess::RenderCache;
 
 TEST(UIElementIdTests, SameIdPreservesSubtreeRuleCaches)
 {
@@ -82,6 +84,9 @@ TEST(UIElementAttributeTests, AttributeKeyHashIsFnv1a64OfTheLowerCaseName)
     const AttributeHashAccess::AttributeKeyHash hash;
     EXPECT_EQ(hash(std::string_view("Data-Role")), hash(std::string_view("data-role")));
     EXPECT_EQ(hash(std::string_view("Data-Role")), static_cast<size_t>(Hashing::Fnv1a64(std::string_view("data-role"))));
+    EXPECT_EQ(hash(std::string_view("Data-Role")), static_cast<size_t>(0xbf04f99db3609348ull));
+    EXPECT_EQ(hash(std::string_view("ARIA-\xC3\x9C" "ber")), static_cast<size_t>(0x0f660040c117e109ull))
+        << "a byte over 127 keeps its value";
 }
 
 namespace
@@ -803,6 +808,37 @@ TEST(CSSParserTests, AttributeSelectorVariants)
     EXPECT_NEAR(s.Visual.BorderRadius.BottomRight.X, 4.f, 0.01f);
     EXPECT_NEAR(s.Visual.BorderRadius.BottomLeft.X, 4.f, 0.01f);
     EXPECT_NEAR(s.Layout.Padding.Left, 6.f, 0.01f);
+}
+
+// [attr~=word] splits the value at the ASCII white space bytes (space, tab, LF, VT, FF, CR), skips empty
+// words, and keeps a byte over 127 inside a word. An empty word matches nothing.
+TEST(CSSParserTests, IncludesSelectorSplitsTheValueAtAsciiWhiteSpace)
+{
+    const std::string css =
+        "[data-tags~=browser] { height: 11px; }\n"
+        "[data-tags~=\"\"] { width: 7px; }\n";
+    Stylesheet sheet{};
+    ASSERT_TRUE(CSSParser::ParseStylesFromString(css, sheet));
+
+    const struct
+    {
+        const char* Value;
+        bool Matches;
+    } kCases[] = {
+        {"file\tbrowser", true},  {"file\vbrowser", true}, {"\fbrowser\r\n", true}, {"file  browser  ", true},
+        {"browser", true},        {"browsers", false},     {"file\xA0" "browser", false}, {"", false},
+        {"   ", false},
+    };
+    for (const auto& testCase : kCases)
+    {
+        SCOPED_TRACE(::testing::Message() << "value bytes=" << std::string(testCase.Value).size());
+        UIElement el;
+        UIAttributeAccess::SetAuthoredAttribute(el, "data-tags", testCase.Value, /*markDirty=*/false);
+        ElementState st{};
+        const ResolvedStyle s = CSSParser::ComputeStyleFor(el, sheet, st);
+        EXPECT_EQ(s.Layout.Height.IsPx() && s.Layout.Height.Value == 11.f, testCase.Matches);
+        EXPECT_FALSE(s.Layout.Width.IsPx() && s.Layout.Width.Value == 7.f) << "an empty word matches nothing";
+    }
 }
 
 TEST(CSSParserTests, AttributeSelectorNamesAreCaseInsensitive)
@@ -2965,15 +3001,16 @@ TEST(CSSParserTests, FocusWithinMatchesAncestorContainingFocus) {
     auto sBlur = CSSParser::ComputeStyleFor(*iconPtr, sheet, st);
     EXPECT_FALSE(sBlur.Layout.Width.IsPx());
 
+    RenderCache& barCache = UIRenderCacheAccess::Cache(*bar);
     // Ancestor .bar now contains focus (RebuildFocusWithinChain sets this bit
     // on the focused element and every ancestor).
-    bar->m_InQueueFlags |= UIElement::InFocusChain;
+    barCache.InQueueFlags |= RenderCache::InFocusChain;
     auto sFocus = CSSParser::ComputeStyleFor(*iconPtr, sheet, st);
     EXPECT_TRUE(sFocus.Layout.Width.IsPx());
     EXPECT_NEAR(sFocus.Layout.Width.Value, 100.f, 0.01f);
 
     // Blur: clearing the ancestor chain reverts the descendant.
-    bar->m_InQueueFlags &= ~UIElement::InFocusChain;
+    barCache.InQueueFlags &= ~RenderCache::InFocusChain;
     auto sBlur2 = CSSParser::ComputeStyleFor(*iconPtr, sheet, st);
     EXPECT_FALSE(sBlur2.Layout.Width.IsPx());
 }
@@ -2996,13 +3033,14 @@ TEST(CSSParserTests, FocusMatchesAncestorFocusedElement) {
     auto sBlur = CSSParser::ComputeStyleFor(*childPtr, sheet, st);
     EXPECT_FALSE(sBlur.Layout.Width.IsPx());
 
+    RenderCache& panelCache = UIRenderCacheAccess::Cache(*panel);
     // Ancestor .panel is the focused leaf.
-    panel->m_InQueueFlags |= (UIElement::InFocusChain | UIElement::InFocusLeaf);
+    panelCache.InQueueFlags |= (RenderCache::InFocusChain | RenderCache::InFocusLeaf);
     auto sFocus = CSSParser::ComputeStyleFor(*childPtr, sheet, st);
     EXPECT_TRUE(sFocus.Layout.Width.IsPx());
     EXPECT_NEAR(sFocus.Layout.Width.Value, 100.f, 0.01f);
 
-    panel->m_InQueueFlags &= ~(UIElement::InFocusChain | UIElement::InFocusLeaf);
+    panelCache.InQueueFlags &= ~(RenderCache::InFocusChain | RenderCache::InFocusLeaf);
     auto sBlur2 = CSSParser::ComputeStyleFor(*childPtr, sheet, st);
     EXPECT_FALSE(sBlur2.Layout.Width.IsPx());
 }
@@ -3022,20 +3060,21 @@ TEST(CSSParserTests, FocusVisibleMatchesAncestorKeyboardFocusedElement) {
 
     ElementState st{};
 
+    RenderCache& panelCache = UIRenderCacheAccess::Cache(*panel);
     // Mouse focus (leaf but not keyboard): :focus-visible must NOT match.
-    panel->m_InQueueFlags |= (UIElement::InFocusChain | UIElement::InFocusLeaf);
+    panelCache.InQueueFlags |= (RenderCache::InFocusChain | RenderCache::InFocusLeaf);
     auto sMouse = CSSParser::ComputeStyleFor(*childPtr, sheet, st);
     EXPECT_FALSE(sMouse.Layout.Width.IsPx());
 
     // Keyboard focus: the InFocusVisibleLeaf bit is set on the leaf.
-    panel->m_InQueueFlags |= UIElement::InFocusVisibleLeaf;
+    panelCache.InQueueFlags |= RenderCache::InFocusVisibleLeaf;
     auto sKey = CSSParser::ComputeStyleFor(*childPtr, sheet, st);
     EXPECT_TRUE(sKey.Layout.Width.IsPx());
     EXPECT_NEAR(sKey.Layout.Width.Value, 100.f, 0.01f);
 
     // Blur clears everything.
-    panel->m_InQueueFlags &= ~(UIElement::InFocusChain | UIElement::InFocusLeaf |
-                               UIElement::InFocusVisibleLeaf);
+    panelCache.InQueueFlags &= ~(RenderCache::InFocusChain | RenderCache::InFocusLeaf |
+                               RenderCache::InFocusVisibleLeaf);
     auto sBlur = CSSParser::ComputeStyleFor(*childPtr, sheet, st);
     EXPECT_FALSE(sBlur.Layout.Width.IsPx());
 }

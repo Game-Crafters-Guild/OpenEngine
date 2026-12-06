@@ -180,9 +180,8 @@ TEST_F(VideoFrameUploaderTest, RefusedSlotGrowsSoBothEntitiesStageLater)
 }
 
 // B2. The slot-reuse gate reads a completion token, and an absent token is not
-// evidence of completion. Only VulkanDevice overrides LastGraphicsSubmissionToken();
-// D3D12Device and MetalDevice inherit IDevice's `return {}`, so on those backends no
-// slot ever holds one.
+// evidence of completion. VulkanDevice and MetalDevice override LastGraphicsSubmissionToken();
+// WebGpuDevice inherits IDevice's `return {}`, so on WebGPU no slot holds one.
 //
 // Both arms of the rule are pinned here, because a two-valued answer cannot satisfy
 // them at once: an absent token must never read as Complete, AND a slot that has

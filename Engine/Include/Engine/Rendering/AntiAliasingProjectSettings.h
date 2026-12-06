@@ -25,7 +25,7 @@ namespace GameEngine::Rendering
 //
 //   { "rendering": { "aaMode": "taa", "msaa": "4", "fxaaQuality": "quality",
 //                    "taaRenderScale": 1.5, "drsMode": "fixed",
-//                    "drsTargetFps": 60 } }
+//                    "drsTargetFps": 60, "drawWorldAtFullDensity": false } }
 //
 // The editor authors the first; BuildPipeline copies it into the second at
 // package time, because `.Editor/` never stages into a built game. The Player
@@ -75,6 +75,9 @@ struct AntiAliasingProjectSettings
     Engine::Renderer::DynamicResolutionMode ScaleMode =
         Engine::Renderer::DynamicResolutionMode::Off;
     float DrsTargetFps = 60.0f;
+    // rendering.drawWorldAtFullDensity. On a high-density screen, draw the world at every pixel. Off (the default)
+    // draws it at one pixel per point. The player settings' row of the same name starts from this value.
+    bool DrawWorldAtFullDensity = false;
 
     static AntiAliasingProjectSettings ReadFrom(const nlohmann::json& rendering);
     // ReadFrom's inverse for the MODE, ModeChosen included: an unchosen snapshot
@@ -119,7 +122,8 @@ struct AntiAliasingProjectSettings
     // current values. Skipped here, for the same reason the AA half's guard is
     // here: every host has to honour it.
     void ApplyRenderScaleTo(Engine::Renderer::RenderServices& renderServices) const;
-    // Both halves — what a boot-time apply wants.
+    // Both halves, and the full-density switch on its own: GE_TAA_RENDER_SCALE
+    // pins the scale, not the density. What a boot-time apply wants.
     void ApplyTo(Engine::Renderer::RenderServices& renderServices) const;
 };
 

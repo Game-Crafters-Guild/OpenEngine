@@ -51,8 +51,20 @@ struct StateTreeDefinition
         OptionSet Utility;
     };
 
+    /// What the host knows of one task kind.
+    struct TaskKind
+    {
+        /// The host's id of the task: the same in each program that runs the task. A reload keeps a running task
+        /// only when its id stays.
+        uint16 Id = 0;
+        /// The cells of memory that each use of the kind keeps (StateTreeProgram::Task::MemoryOffset).
+        uint16 MemoryCells = 0;
+    };
+
     /// The children of a state run in the order they have in this list.
     std::vector<State> States;
+    /// TaskKinds[k] describes task kind k. A kind with no entry has its own index as its id and no memory.
+    std::vector<TaskKind> TaskKinds;
 };
 
 } // namespace GameEngine::AI

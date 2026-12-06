@@ -15,8 +15,8 @@ using ::GameEngine::Audio::AudioSystem;
 
 namespace GameEngine { namespace Engine::Audio {
 
-// Copies translation, world-up (Y column) and local +Z (Z column) out of a
-// column-major WorldTransform. This engine is left-handed with +Z forward
+// Copies the world position (64-bit, not rounded), world-up (Y column) and local +Z (Z column)
+// out of a column-major WorldTransform. This engine is left-handed with +Z forward
 // (MakeLookAtLH, C# Transform.Forward), so identity reports (0,0,1).
 void FillListenerStateFromWorldTransform(const Components::WorldTransform& wt,
                                          ::GameEngine::Audio::ListenerState& out);
@@ -24,6 +24,8 @@ void FillListenerStateFromWorldTransform(const Components::WorldTransform& wt,
 class AudioListenerSystem : public ECS::ISystem
 {
 public:
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+
     explicit AudioListenerSystem(Audio::AudioSystem* audioSystem) : m_Audio(audioSystem) {}
     const char* GetName() const override { return "AudioListenerSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;

@@ -3,6 +3,7 @@
 #include "Components/Hierarchy.h"
 #include "Components/PrefabInstance.h"
 #include "Components/SceneEntityTag.h"
+#include "ECS/ClonePlan.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
@@ -71,15 +72,19 @@ static bool PlacePrefab(PrefabPlacement& placement, ParsedPrefab& prefab, const 
 
 // The prefab file at `path`, read and checked. Null, with the failure recorded, when it does not parse
 // or is not valid.
-static std::shared_ptr<const SceneDoc> ReadPrefabFile(const std::filesystem::path& path, const std::string& text,
-                                                      const LoadFailure& failure)
+static std::shared_ptr<const SceneDoc> ReadPrefabFile(const std::filesystem::path& path,
+                                                      const SceneReadOptions& options,
+                                                      const std::string& text, const LoadFailure& failure)
 {
     auto doc = std::make_shared<SceneDoc>();
     int errorLine = 0;
     std::string error;
-    if (!ParseDocument(path, text, *doc, &error, &errorLine) || !ValidateDocument(*doc, &error, &errorLine))
+    std::filesystem::path errorFile = path;
+    if (!ParseDocument(path, text, *doc, &error, &errorLine) ||
+        !ExpandDocumentIncludes(path, options, *doc, &error, &errorFile, &errorLine) ||
+        !ValidateDocument(*doc, &error, &errorLine))
     {
-        failure.Fail(path, errorLine, std::move(error));
+        failure.Fail(errorFile, errorLine, std::move(error));
         return nullptr;
     }
     return doc;
@@ -119,7 +124,7 @@ static ParsedPrefab* ReadPrefab(PrefabPlacement& placement, const SceneReadConte
     }
     else if (!path.empty() && ReadTextFile(path, text))
     {
-        parsed->doc = ReadPrefabFile(path, text, failure);
+        parsed->doc = ReadPrefabFile(path, placement.options.Read, text, failure);
         if (!parsed->doc)
             return nullptr;
     }
@@ -155,8 +160,14 @@ static bool PlaceInstanceFromText(PrefabPlacement& placement, const SceneReadCon
     if (placement.buildLog)
     {
         std::vector<std::filesystem::path>& files = placement.buildLog->files;
-        if (std::find(files.begin(), files.end(), prefab->path) == files.end())
-            files.push_back(prefab->path);
+        const auto record = [&files](const std::filesystem::path& file)
+        {
+            if (std::find(files.begin(), files.end(), file) == files.end())
+                files.push_back(file);
+        };
+        record(prefab->path);
+        for (const std::filesystem::path& included : prefab->doc->includedFiles)
+            record(included);
     }
     placement.chain.push_back(prefab->path);
     const bool placed = PlacePrefab(placement, *prefab, instancePath, out, failure);
@@ -267,6 +278,18 @@ static const PrefabTemplate* ResolveTemplate(PrefabPlacement& placement, const S
     return BuildTemplate(placement, ownerCtx, ownerFile, ownerDoc, section, path, GUID::Null(), failure);
 }
 
+bool ResolveInstanceEntityCount(PrefabPlacement& placement, const SceneReadContext& ownerContext,
+                                const std::filesystem::path& ownerFile, const SceneDoc& ownerDoc,
+                                const SceneDoc::PrefabInstanceSection& section, std::size_t& outCount,
+                                const LoadFailure& failure)
+{
+    const PrefabTemplate* prefab = ResolveTemplate(placement, ownerContext, ownerFile, ownerDoc, section, failure);
+    if (!prefab)
+        return false;
+    outCount = prefab->Plan.GetEntityCount();
+    return true;
+}
+
 std::string PathAsSpelledOnDisk(const std::filesystem::path& file, const std::filesystem::path& assetRoot)
 {
     std::error_code error;
@@ -277,8 +300,10 @@ std::string PathAsSpelledOnDisk(const std::filesystem::path& file, const std::fi
     return (relative.empty() ? shown : relative).generic_string();
 }
 
-const PrefabTemplate* BuildTemplateFromFile(PrefabLibrary& library, const std::filesystem::path& path,
-                                            const GUID& source, const SceneLoadOptions& options, std::string& error)
+// Builds the template of the prefab file at `path` into the library of `placement`, a placement of
+// that library's world. The builds of one placement read each prefab file once.
+static const PrefabTemplate* BuildLibraryTemplate(PrefabPlacement& placement, const std::filesystem::path& path,
+                                                  const GUID& source, std::string& error)
 {
     SceneDoc ownerDoc;
     SceneDoc::Resource resource;
@@ -289,10 +314,8 @@ const PrefabTemplate* BuildTemplateFromFile(PrefabLibrary& library, const std::f
     section.id = path.stem().string();
     section.sourceResourceId = resource.id;
 
-    PrefabPlacement placement{library.GetWorld(), options, nullptr};
-    placement.usesLibrary = true;
-    placement.library = &library;
-    const SceneReadContext ownerCtx = MakeDocumentLoadContext(library.GetWorld(), path, ownerDoc, options);
+    const SceneLoadOptions& options = placement.options;
+    const SceneReadContext ownerCtx = MakeDocumentLoadContext(placement.world, path, ownerDoc, options);
     std::string message;
     std::filesystem::path file;
     int line = 0;
@@ -306,6 +329,27 @@ const PrefabTemplate* BuildTemplateFromFile(PrefabLibrary& library, const std::f
         error = PathAsSpelledOnDisk(file.empty() ? path : file, assetRoot) + ":" + std::to_string(line) + ": " + message;
     }
     return built;
+}
+
+const PrefabTemplate* BuildTemplateFromFile(PrefabLibrary& library, const std::filesystem::path& path,
+                                            const GUID& source, const SceneLoadOptions& options, std::string& error)
+{
+    PrefabPlacement placement{library.GetWorld(), options, nullptr};
+    placement.usesLibrary = true;
+    placement.library = &library;
+    return BuildLibraryTemplate(placement, path, source, error);
+}
+
+std::vector<std::string> BuildTemplatesFromFiles(PrefabLibrary& library, std::span<const PrefabFileToBuild> files,
+                                                 const SceneLoadOptions& options)
+{
+    PrefabPlacement placement{library.GetWorld(), options, nullptr};
+    placement.usesLibrary = true;
+    placement.library = &library;
+    std::vector<std::string> errors(files.size());
+    for (std::size_t index = 0; index < files.size(); ++index)
+        BuildLibraryTemplate(placement, files[index].Path, files[index].Source, errors[index]);
+    return errors;
 }
 
 namespace
@@ -358,9 +402,9 @@ static void CollectPrefabRefs(const ECS::World& world, std::span<const ECS::Enti
     }
 }
 
-std::unordered_set<std::string> CollectSceneIdentities(ECS::World& world)
+FastHashSet<std::string, StringHash, std::equal_to<>> CollectSceneIdentities(ECS::World& world)
 {
-    std::unordered_set<std::string> used;
+    FastHashSet<std::string, StringHash, std::equal_to<>> used;
     world.Query<ECS::Read<Components::SceneEntityTag>>().IncludeDisabled().Each(
         [&used](ECS::EntityHandle, const Components::SceneEntityTag& tag) { used.emplace(tag.View()); });
     return used;
@@ -375,6 +419,10 @@ void HoldReferencedPrefabs(PrefabLibrary& library, ECS::World& world, const Scen
     // Each GUID enters `pending` once, so a prefab that names itself or a cycle of prefabs ends.
     std::vector<GUID> pending;
     CollectPrefabRefs(world, entities, fields, pending);
+    // One placement builds every template of the hold, so a prefab nested in several of them is read once.
+    PrefabPlacement placement{library.GetWorld(), options, nullptr};
+    placement.usesLibrary = true;
+    placement.library = &library;
     for (std::size_t next = 0; next < pending.size(); ++next)
     {
         const GUID source = pending[next];
@@ -392,7 +440,7 @@ void HoldReferencedPrefabs(PrefabLibrary& library, ECS::World& world, const Scen
                 continue;
             }
             std::string error;
-            prefab = BuildTemplateFromFile(library, path.lexically_normal(), source, options, error);
+            prefab = BuildLibraryTemplate(placement, path.lexically_normal(), source, error);
             if (!prefab)
             {
                 Logger::Log::Error("Scene: a PrefabRef names a prefab that could not be loaded: {}", error);
@@ -418,24 +466,38 @@ static bool PlaceInstanceFromLibrary(PrefabPlacement& placement, const SceneRead
 
     ECS::World& world = placement.world;
     placement.library->Hold(world, *prefab);
-    if (!world.CreateBatchFromWorld(placement.library->GetWorld(), prefab->Plan, placement.remap))
+    switch (world.CreateBatchFromWorld(placement.library->GetWorld(), prefab->Plan, placement.remap))
+    {
+    case ECS::CloneResult::Created:
+        break;
+    case ECS::CloneResult::NoRoom:
+        return failure.Fail(ownerFile, section.headerLine,
+                            "The prefab instance \"" + section.id + "\" is not placed: " +
+                                world.DescribeEntityLimit());
+    case ECS::CloneResult::NoMemory:
+        // CreateBatchFromWorld checks room before allocation, so the world still has room and the sentence names memory.
+        return failure.Fail(ownerFile, section.headerLine,
+                            "The prefab instance \"" + section.id + "\" is not placed: " +
+                                world.DescribeCreateRefusal());
+    case ECS::CloneResult::StalePlan:
         return failure.Fail(ownerFile, section.headerLine,
                             "The prefab instance \"" + section.id + "\" could not be copied from its prefab. Reload "
                             "the scene; if it persists, re-save the prefab.");
+    }
     const std::span<const ECS::EntityHandle> targets = placement.remap.GetTargets();
     out.root = targets.front();
     out.members.clear();
     out.members.reserve(targets.size());
-    for (std::size_t i = 0; i < targets.size(); ++i)
+    for (std::size_t targetIndex = 0; targetIndex < targets.size(); ++targetIndex)
     {
-        const std::string& address = prefab->Addresses[i];
+        const std::string& address = prefab->Addresses[targetIndex];
         const std::string path = JoinPath(instancePath, address);
         const std::string tag = SceneTagForPath(path);
-        const PrefabTemplate::Origin& origin = prefab->Origins[i];
+        const PrefabTemplate::Origin& origin = prefab->Origins[targetIndex];
         if (!ClaimHashedTag(placement, tag, path, prefab->Files[origin.File], origin.Line, failure))
             return false;
-        world.AddComponentImmediate(targets[i], MakeTag(tag));
-        out.members.emplace_back(address, targets[i]);
+        world.AddComponentImmediate(targets[targetIndex], MakeTag(tag));
+        out.members.emplace_back(address, targets[targetIndex]);
     }
     if (prefab->RootTakesFallbackName)
         ApplyFallbackName(world, ownerCtx, out.root, LastIdOf(instancePath), instancePath);
@@ -519,10 +581,10 @@ static bool HasFieldLinesFor(const SceneDoc::PrefabInstanceSection& section,
     return false;
 }
 
-// Destroys the member of `placed` at `address` and every member under it, and moves them from
-// `placed` to `removed`.
+// Destroys the member of `placed` at `address` and every member under it, removes them from
+// `placed`, and appends their handles to `destroyed`.
 static void RemoveMemberAndItsChildren(ECS::World& world, PlacedPrefab& placed, std::string_view address,
-                                       std::vector<std::pair<std::string, ECS::EntityHandle>>& removed)
+                                       std::vector<ECS::EntityHandle>& destroyed)
 {
     const auto first =
         std::stable_partition(placed.members.begin(), placed.members.end(),
@@ -530,27 +592,25 @@ static void RemoveMemberAndItsChildren(ECS::World& world, PlacedPrefab& placed, 
     for (auto it = first; it != placed.members.end(); ++it)
     {
         world.DestroyEntityImmediate(it->second);
-        removed.push_back(*it);
+        destroyed.push_back(it->second);
     }
     placed.members.erase(first, placed.members.end());
 }
 
-// Applies one [prefab] section's override lines to the instance `placed`, whose root is at
-// `instancePath`: removed entities, removed components, added components, then changed fields. A
-// line whose address names no entity, a removal of a component no build registers and a removal of a
-// component the entity does not have are load-report rows, never a failure. The entities a "-entity"
-// line removes go to `removed`.
+// Applies the override lines of one [prefab] section to `placed`, whose root is at `instancePath`:
+// removed entities, removed components, added components, then changed fields. A line that names no
+// entity, or removes a component the entity or the build does not have, is a load-report row.
 static bool ApplyInstanceOverrides(ECS::World& world, const SceneReadContext& ctx,
                                    const std::filesystem::path& ownerFile,
                                    const SceneDoc::PrefabInstanceSection& section, const std::string& instancePath,
-                                   PlacedPrefab& placed,
-                                   std::vector<std::pair<std::string, ECS::EntityHandle>>& removed,
-                                   SceneDegradation* degradation, const LoadFailure& failure)
+                                   PlacedPrefab& placed, SceneDegradation* degradation, const LoadFailure& failure)
 {
     const std::size_t firstRow = degradation ? degradation->skips.size() : 0;
 
-    // The addresses of the children that this section removes.
+    // The addresses of the children that this section removes. A field that the prefab sets to one
+    // of them names no entity.
     std::vector<std::string> removedHere;
+    std::vector<ECS::EntityHandle> destroyed;
     for (const auto& removedEntity : section.removedEntities)
     {
         if (!FindMember(placed, removedEntity.address).IsValid())
@@ -560,8 +620,16 @@ static bool ApplyInstanceOverrides(ECS::World& world, const SceneReadContext& ct
                                    removedHere);
             continue;
         }
-        RemoveMemberAndItsChildren(world, placed, removedEntity.address, removed);
+        RemoveMemberAndItsChildren(world, placed, removedEntity.address, destroyed);
         removedHere.push_back(removedEntity.address);
+    }
+    if (!destroyed.empty())
+    {
+        std::vector<ECS::EntityHandle> kept;
+        kept.reserve(placed.members.size());
+        for (const auto& [address, member] : placed.members)
+            kept.push_back(member);
+        world.ClearEntityReferences(kept, destroyed);
     }
 
     for (const auto& component : section.removedComponents)
@@ -617,7 +685,7 @@ static bool ApplyInstanceOverrides(ECS::World& world, const SceneReadContext& ct
         if (const auto* schema = SceneSchemaRegistry::Find(component.name))
             ApplyComponentBlock(world, ctx, *schema, h, block, rowId, ownerFile, component.line, degradation);
         else
-            PreserveOrDropUnhandledComponent(world, h, block, rowId, ownerFile);
+            PreserveOrDropUnhandledComponent(world, ctx, h, block, rowId, ownerFile);
     }
 
     for (const auto& fields : section.changedFields)
@@ -640,7 +708,7 @@ static bool ApplyInstanceOverrides(ECS::World& world, const SceneReadContext& ct
             if (const auto* schema = SceneSchemaRegistry::Find(comp.name))
                 ApplyComponentBlock(world, ctx, *schema, h, comp, rowId, ownerFile, line, degradation);
             else
-                PreserveOrDropUnhandledComponent(world, h, comp, rowId, ownerFile);
+                PreserveOrDropUnhandledComponent(world, ctx, h, comp, rowId, ownerFile);
         }
     }
 
@@ -702,6 +770,17 @@ static bool AddressOfIdentity(const SceneDoc& doc, std::string_view identity,
     return true;
 }
 
+namespace
+{
+// A [prefab] section placed at `path`, whose override lines apply after every section of its file is placed.
+struct PlacedSection
+{
+    const SceneDoc::PrefabInstanceSection* section = nullptr;
+    std::string path;
+    PlacedPrefab placed;
+};
+} // namespace
+
 // Places `prefab` at `instancePath` into the placement's world, in layers, a later one winning per
 // field: a variant's base; the prefab's own entities; its nested instances with their override
 // lines; the variant's override lines. Every entity gets its scene identity from its path.
@@ -716,13 +795,7 @@ static bool PlacePrefab(PrefabPlacement& placement, ParsedPrefab& prefab, const 
     FlatMap<std::string, std::string> addressByIdentity;
     FlatSet<std::string> resolving;
 
-    struct NestedInstance
-    {
-        const SceneDoc::PrefabInstanceSection* section = nullptr;
-        std::string path;
-        PlacedPrefab placed;
-    };
-    std::vector<NestedInstance> nested;
+    std::vector<PlacedSection> nested;
     nested.reserve(doc.prefabInstances.size());
     const SceneDoc::PrefabInstanceSection* variantRoot = nullptr;
 
@@ -733,7 +806,7 @@ static bool PlacePrefab(PrefabPlacement& placement, ParsedPrefab& prefab, const 
             return failure.Fail(prefab.path, section.headerLine,
                                 "Missing parent '" + section.parent.value_or("") + "' for prefab instance '" +
                                     section.id + "'");
-        NestedInstance instance{&section, JoinPath(instancePath, address), {}};
+        PlacedSection instance{&section, JoinPath(instancePath, address), {}};
         if (!PlaceInstanceSection(placement, prefab.ctx, prefab.path, doc, section, instance.path, instance.placed,
                                   failure))
             return false;
@@ -762,7 +835,8 @@ static bool PlacePrefab(PrefabPlacement& placement, ParsedPrefab& prefab, const 
                                 "Missing parent '" + e.parent.value_or("") + "' for entity '" + e.id + "'");
         const ECS::EntityHandle h = world.CreateEntity();
         if (!h.IsValid())
-            return failure.Fail(prefab.path, e.headerLine, "Failed to create entity");
+            return failure.Fail(prefab.path, e.headerLine,
+                                "The entity \"" + e.id + "\" is not created: " + world.DescribeCreateRefusal());
         if (TemplateBuildLog* log = placement.buildLog)
         {
             const auto file = std::find(log->files.begin(), log->files.end(), prefab.path);
@@ -786,6 +860,20 @@ static bool PlacePrefab(PrefabPlacement& placement, ParsedPrefab& prefab, const 
     }
     std::stable_partition(out.members.begin(), out.members.end(),
                           [](const auto& member) { return member.first.empty(); });
+
+    // A parent or a line of the file can name a member of any nested instance. A member that a
+    // "-entity" line removes names no entity for either.
+    for (const PlacedSection& instance : nested)
+    {
+        for (const auto& removedEntity : instance.section->removedEntities)
+        {
+            for (const auto& [address, h] : instance.placed.members)
+            {
+                if (IsAtOrUnder(address, removedEntity.address))
+                    entityByIdentity.erase(JoinPath(instance.section->id, address));
+            }
+        }
+    }
 
     // Parent links, now that every entity of the file and of its nested instances exists.
     for (std::size_t entityIndex = 0; entityIndex < doc.entities.size(); ++entityIndex)
@@ -823,19 +911,18 @@ static bool PlacePrefab(PrefabPlacement& placement, ParsedPrefab& prefab, const 
                               placement.degradation);
     }
 
-    std::vector<std::pair<std::string, ECS::EntityHandle>> removed;
     bool applied = true;
     for (auto& instance : nested)
     {
         if (instance.section == variantRoot)
             continue;
         applied = ApplyInstanceOverrides(world, prefab.ctx, prefab.path, *instance.section, instance.path,
-                                         instance.placed, removed, placement.degradation, failure);
+                                         instance.placed, placement.degradation, failure);
         if (!applied)
             break;
     }
     if (applied && variantRoot)
-        applied = ApplyInstanceOverrides(world, prefab.ctx, prefab.path, *variantRoot, instancePath, out, removed,
+        applied = ApplyInstanceOverrides(world, prefab.ctx, prefab.path, *variantRoot, instancePath, out,
                                          placement.degradation, failure);
     prefab.ctx.EntityIdMap = nullptr;
     if (!applied)
@@ -867,8 +954,8 @@ static void RecordSectionFields(const ECS::World& world, const SceneDoc::PrefabI
 }
 
 // Places every [prefab] section of a scene (or of a prefab file loaded on its own) under the ids
-// the scene's own lines use, applies each section's override lines, and links each instance root
-// and each entity that waits on a member to its parent.
+// the scene's own lines use, applies each section's override lines, and links each instance root to
+// its parent. The scene's own entities exist when it runs; their lines apply when it returns.
 bool PlaceSceneInstances(PrefabPlacement& placement, SceneReadContext& sceneCtx,
                          const std::filesystem::path& sceneFilePath, const SceneDoc& doc,
                          const std::string& idPrefix, Instantiated& out, const LoadFailure& failure)
@@ -877,53 +964,62 @@ bool PlaceSceneInstances(PrefabPlacement& placement, SceneReadContext& sceneCtx,
     sceneCtx.EntityIdMap = &out.idToEntity;
     sceneCtx.EntityIdPrefix = idPrefix;
 
-    std::vector<std::pair<ECS::EntityHandle, const SceneDoc::PrefabInstanceSection*>> roots;
-    roots.reserve(doc.prefabInstances.size());
+    std::vector<PlacedSection> instances;
+    instances.reserve(doc.prefabInstances.size());
     for (const auto& section : doc.prefabInstances)
     {
-        const std::string instancePath = idPrefix + section.id;
-        PlacedPrefab placed;
-        if (!PlaceInstanceSection(placement, sceneCtx, sceneFilePath, doc, section, instancePath, placed, failure))
+        PlacedSection instance{&section, idPrefix + section.id, {}};
+        if (!PlaceInstanceSection(placement, sceneCtx, sceneFilePath, doc, section, instance.path, instance.placed,
+                                  failure))
             return false;
-        for (const auto& [address, h] : placed.members)
+        for (const auto& [address, h] : instance.placed.members)
         {
-            const std::string path = JoinPath(instancePath, address);
+            const std::string path = JoinPath(instance.path, address);
             const std::string tag = SceneTagForPath(path);
             if (tag != path)
                 out.idToEntity[tag] = h;
             out.idToEntity[path] = h;
         }
+        instances.push_back(std::move(instance));
+    }
 
-        std::vector<std::pair<std::string, ECS::EntityHandle>> removed;
-        if (!ApplyInstanceOverrides(world, sceneCtx, sceneFilePath, section, instancePath, placed, removed,
+    // An override line can name a member of any instance of the scene, so every instance is placed
+    // before a line applies. A member that a "-entity" line removes names no entity for any line.
+    for (const PlacedSection& instance : instances)
+    {
+        for (const auto& removedEntity : instance.section->removedEntities)
+        {
+            for (const auto& [address, h] : instance.placed.members)
+            {
+                if (!IsAtOrUnder(address, removedEntity.address))
+                    continue;
+                const std::string path = JoinPath(instance.path, address);
+                out.idToEntity.erase(SceneTagForPath(path));
+                out.idToEntity.erase(path);
+            }
+        }
+    }
+
+    for (PlacedSection& instance : instances)
+    {
+        if (!ApplyInstanceOverrides(world, sceneCtx, sceneFilePath, *instance.section, instance.path, instance.placed,
                                     placement.degradation, failure))
             return false;
-        RecordSectionFields(world, section, placed);
-        for (const auto& [address, h] : removed)
-        {
-            const std::string path = JoinPath(instancePath, address);
-            out.idToEntity.erase(SceneTagForPath(path));
-            out.idToEntity.erase(path);
-        }
-        for (const auto& member : placed.members)
+        RecordSectionFields(world, *instance.section, instance.placed);
+        for (const auto& member : instance.placed.members)
             out.created.push_back(member.second);
-        roots.emplace_back(placed.root, &section);
     }
 
-    for (const auto& [root, section] : roots)
+    for (const PlacedSection& instance : instances)
     {
-        if (!section->parent)
+        if (!instance.section->parent)
             continue;
-        out.pendingParents.push_back({root, idPrefix + *section->parent, sceneFilePath, section->headerLine});
-    }
-    for (const auto& pending : out.pendingParents)
-    {
-        auto it = out.idToEntity.find(pending.parentId);
+        const std::string parentId = idPrefix + *instance.section->parent;
+        auto it = out.idToEntity.find(parentId);
         if (it == out.idToEntity.end())
-            return failure.Fail(pending.file, pending.line, "Missing parent '" + pending.parentId + "'");
-        world.AddComponentImmediate(pending.entity, Components::Parent{it->second});
+            return failure.Fail(sceneFilePath, instance.section->headerLine, "Missing parent '" + parentId + "'");
+        world.AddComponentImmediate(instance.placed.root, Components::Parent{it->second});
     }
-    out.pendingParents.clear();
     return true;
 }
 

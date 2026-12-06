@@ -13,7 +13,6 @@
 namespace GameEngine::Physics
 {
 // Reuse canonical math types (no duplication)
-using Mathematics::AABB;
 using Mathematics::Quaternion;
 using Mathematics::Vector3;
 using Mathematics::WorldPosition;
@@ -191,7 +190,7 @@ struct BodySettings
     bool startAwake = true;
     bool continuousCollision = false;
 
-    // User data (typically packed EntityId)
+    // The caller's 64-bit value. PhysicsECS stores the body's entity handle as its Bits().
     uint64 userData = 0;
 };
 
@@ -219,7 +218,9 @@ struct PhysicsWorldSettings
     // If too small, Jolt will trigger a debugbreak/assert when stepping.
     uint32 tempAllocatorBytes = 64u * 1024u * 1024u; // 64 MiB
 
-    int32 numThreads = -1; // -1 => auto
+    // The largest number of threads that run one step, the stepping thread included. The pool's
+    // workers plus one is the cap. -1: the cap. 0 or 1: the stepping thread only.
+    int32 numThreads = -1;
 };
 
 } // namespace GameEngine::Physics

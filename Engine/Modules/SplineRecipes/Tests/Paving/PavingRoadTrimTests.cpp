@@ -2,7 +2,10 @@
 // and a closed road whose kept run crosses its seam; a run eases its crown flat at an Open edge.
 #include "SplineRecipes/Paving/PavingRoadTrim.h"
 
+#include "Components/Transform.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Quaternion.h"
+#include "Spline/SplineUtility.h"
 
 #include <gtest/gtest.h>
 
@@ -77,7 +80,7 @@ TEST(PavingRoadTrim, ARoadThroughARegionSkipsBothArmsAndCapsAtEachOpenEdge)
     const std::vector<PavingRoadTrim> trims = {ahead, behind};
 
     const TrimmedSweepStations trimmed =
-        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::Matrix4x4::Identity());
+        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::WorldPosition{}, Mathematics::Matrix4x4::Identity());
 
     ASSERT_EQ(trimmed.Runs.size(), 2u);
     ASSERT_EQ(trimmed.Source.size(), trimmed.Stations.size());
@@ -120,7 +123,7 @@ TEST(PavingRoadTrim, AnOpenCapKeepsTheStripsHalfWidthsAndLiesAcrossTheOpenEdge)
     const std::vector<PavingRoadTrim> trims = {ahead};
 
     const TrimmedSweepStations trimmed =
-        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::Matrix4x4::Identity());
+        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::WorldPosition{}, Mathematics::Matrix4x4::Identity());
 
     ASSERT_EQ(trimmed.Runs.size(), 1u);
     const SG::SplineStripStation& cap = trimmed.Stations[trimmed.Runs[0].first];
@@ -153,7 +156,7 @@ TEST(PavingRoadTrim, AnOpenCapEasesTheCrownToFlatOverOneRoadWidth)
     const std::vector<PavingRoadTrim> trims = {ahead, behind};
 
     const TrimmedSweepStations trimmed =
-        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::Matrix4x4::Identity());
+        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::WorldPosition{}, Mathematics::Matrix4x4::Identity());
 
     ASSERT_EQ(trimmed.Runs.size(), 2u);
     for (const SG::SplineStripStation& station : trimmed.Stations)
@@ -191,7 +194,7 @@ TEST(PavingRoadTrim, AShortRunBetweenTwoOpenCapsEasesFromEachOverOneRoadWidth)
     const std::vector<PavingRoadTrim> trims = {ahead, behind};
 
     const TrimmedSweepStations trimmed =
-        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::Matrix4x4::Identity());
+        TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, trims, Mathematics::WorldPosition{}, Mathematics::Matrix4x4::Identity());
 
     ASSERT_EQ(trimmed.Runs.size(), 3u);
     const auto [first, last] = trimmed.Runs[1];
@@ -210,7 +213,7 @@ TEST(PavingRoadTrim, AnArmThatEndsTheRoadDropsTheTailWithNoCap)
 
     const TrimmedSweepStations trimmed =
         TrimSweepStations(road.Stations, road.RoadDistance, 0.0f, std::vector<PavingRoadTrim>{tail},
-                          Mathematics::Matrix4x4::Identity());
+                          Mathematics::WorldPosition{}, Mathematics::Matrix4x4::Identity());
 
     ASSERT_EQ(trimmed.Runs.size(), 1u);
     const SG::SplineStripStation& last = trimmed.Stations[trimmed.Runs[0].second];
@@ -232,7 +235,7 @@ TEST(PavingRoadTrim, AClosedRoadsKeptRunCrossesItsSeamWithRisingDistances)
 
     const TrimmedSweepStations trimmed =
         TrimSweepStations(road.Stations, road.RoadDistance, 40.0f, std::vector<PavingRoadTrim>{ahead, behind},
-                          Mathematics::Matrix4x4::Identity());
+                          Mathematics::WorldPosition{}, Mathematics::Matrix4x4::Identity());
 
     ASSERT_EQ(trimmed.Runs.size(), 1u);
     const auto [first, last] = trimmed.Runs[0];
@@ -256,11 +259,23 @@ TEST(PavingRoadTrim, AnArmAcrossAClosedRoadsSeamSkipsBothSidesOfIt)
 
     const TrimmedSweepStations trimmed =
         TrimSweepStations(road.Stations, road.RoadDistance, 40.0f, std::vector<PavingRoadTrim>{ahead, behind},
-                          Mathematics::Matrix4x4::Identity());
+                          Mathematics::WorldPosition{}, Mathematics::Matrix4x4::Identity());
 
     ASSERT_EQ(trimmed.Runs.size(), 1u);
     EXPECT_NEAR(trimmed.Stations[trimmed.Runs[0].first].Position.z, 8.0f, kTolerance);
     EXPECT_NEAR(trimmed.Stations[trimmed.Runs[0].second].Position.z, 36.0f, kTolerance);
+}
+
+// The trims measure a road in the network's arc lengths: a turned, scaled road 16 km out has the
+// arc scale it has at the origin, bit for bit, because the scale reads the basis only.
+TEST(PavingRoadTrim, ARoadsArcScaleIsTheSameWithAndWithoutItsTranslation)
+{
+    const Components::Transform road = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{}, Mathematics::Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), 0.7f),
+        Vector3(1.3f, 1.0f, 0.8f));
+    const float32 atOrigin = Spline::ArcLengthScale(road.ToMatrix4x4(Vector3(0.0f, 0.0f, 0.0f)));
+    const float32 far = Spline::ArcLengthScale(road.ToMatrix4x4(Vector3(16000.37f, 3.1f, 15990.7f)));
+    EXPECT_EQ(far, atOrigin);
 }
 
 } // namespace

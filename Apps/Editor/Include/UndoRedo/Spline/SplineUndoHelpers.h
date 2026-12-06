@@ -99,48 +99,55 @@ inline SplineECS::SplineHandle ResolveSplineUndoHandle(ECS::World* world, ECS::E
                      : SplineECS::SplineHandle{};
 }
 
+// What a spline undo step keeps: the spline service, the spline and its entity.
+struct SplineEditTarget
+{
+    SplineECS::SplineService* Service = nullptr;
+    SplineECS::SplineHandle Handle;
+    ECS::World* World = nullptr;
+    ECS::EntityHandle Entity;
+    EditorChangeNotifications* Notifications = nullptr;
+};
+
+inline bool CaptureSplineEdit(const SplineEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    const auto currentHandle = ResolveSplineUndoHandle(target.World, target.Entity, target.Handle);
+    auto* data = target.Service ? target.Service->GetSplineData(currentHandle) : nullptr;
+    if (!data)
+        return false;
+    return EncodeSplineConfig(data, out);
+}
+
+inline bool ApplySplineEdit(const SplineEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& snap)
+{
+    GameEngine::Spline::SplineData restored{};
+    if (!DecodeSplineConfig(snap, restored))
+        return false;
+    const auto currentHandle = ResolveSplineUndoHandle(target.World, target.Entity, target.Handle);
+    auto* data = target.Service ? target.Service->GetSplineData(currentHandle) : nullptr;
+    if (!data)
+        return false;
+    *data = std::move(restored);
+    data->MarkDirty();
+    target.Service->RebuildCache(currentHandle);
+    return true;
+}
+
+inline void NotifySplineEdit(const SplineEditTarget& target, EditorChangeNotifications::ChangeKind kind)
+{
+    if (target.Notifications)
+        target.Notifications->NotifyComponentChange<Components::SplineComponent>(target.World, target.Entity, kind);
+}
+
 inline UndoRedoService::SnapshotTarget MakeSplineEditableSnapshotTarget(
     SplineECS::SplineService* splineService,
     SplineECS::SplineHandle splineHandle,
     ECS::World* world,
     ECS::EntityHandle entity,
-    EditorChangeNotifications* notifications,
-    const std::string& label)
+    EditorChangeNotifications* notifications)
 {
-    UndoRedoService::SnapshotTarget target;
-    target.debugLabel = label;
-
-    target.Capture = [splineService, splineHandle, world, entity](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-    {
-        const auto currentHandle = ResolveSplineUndoHandle(world, entity, splineHandle);
-        auto* data = splineService ? splineService->GetSplineData(currentHandle) : nullptr;
-        if (!data)
-            return false;
-        return EncodeSplineConfig(data, out);
-    };
-
-    target.Apply = [splineService, splineHandle, world, entity](const UndoRedoService::SnapshotTarget::Snapshot& snap) -> bool
-    {
-        GameEngine::Spline::SplineData restored{};
-        if (!DecodeSplineConfig(snap, restored))
-            return false;
-        const auto currentHandle = ResolveSplineUndoHandle(world, entity, splineHandle);
-        auto* data = splineService ? splineService->GetSplineData(currentHandle) : nullptr;
-        if (!data)
-            return false;
-        *data = std::move(restored);
-        data->MarkDirty();
-        splineService->RebuildCache(currentHandle);
-        return true;
-    };
-
-    target.Notify = [world, entity, notifications](EditorChangeNotifications::ChangeKind kind)
-    {
-        if (notifications)
-            notifications->NotifyComponentChange<Components::SplineComponent>(world, entity, kind);
-    };
-
-    return target;
+    return UndoRedoService::SnapshotTarget(SplineEditTarget{splineService, splineHandle, world, entity, notifications},
+                                           &CaptureSplineEdit, &ApplySplineEdit, &NotifySplineEdit);
 }
 
 /// One spline-data edit pushed as a single undo entry (inspector fields, spline tool taps, etc.).
@@ -176,7 +183,7 @@ inline void CommitSplineDataOneShot(
 
     UndoRedoService::InteractiveEdit edit = undo->BeginInteractiveEdit(
         editName,
-        MakeSplineEditableSnapshotTarget(splineService, splineHandle, world, entity, notifications, editName));
+        MakeSplineEditableSnapshotTarget(splineService, splineHandle, world, entity, notifications));
 
     data = splineService->GetSplineData(splineHandle);
     if (!data)

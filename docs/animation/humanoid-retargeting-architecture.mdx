@@ -74,14 +74,16 @@ sees a half-applied reload:
 
 ```text title="What each reload invalidates"
 SkeletonProfile reload  -> drop every cached rig; mark every character dirty
-HumanoidRig reload      -> drop that rig; mark every character dirty
+Model reload or unload  -> drop the model's rig; mark the characters using it dirty
+Edited rig file saved   -> every loaded model whose key names the file publishes its rig again; its characters are dirty
 RetargetMap reload      -> drop that map; mark the characters using it dirty
 
 dirty character         -> RetargetNode rebuilt on its next update
 ```
 
-Editing a `*.profile.json`, `*.humanoidrig.json`, or `*.retargetmap.json`
-by hand or in an inspector therefore takes effect on the next frame.
+Editing a `*.profile.json`, a model's edited `*.humanoidrig.json`, or a
+`*.retargetmap.json` by hand or in an inspector therefore takes effect on
+the next frame.
 
 ## Auto-bootstrap data flow
 
@@ -94,12 +96,12 @@ AnimatorRef plays a clip on an entity
    |  clip's source model != entity's model, and the clip's channels
    |  do not match the entity's skeleton bone indices
    v
-target HumanoidRig: load <target>.humanoidrig.json, or import and write it
-source HumanoidRig: load <source>.humanoidrig.json (must already exist)
+target HumanoidRig: the rig that the target model publishes (the model loads if needed)
+source HumanoidRig: the rig that the source model publishes (the model loads if needed)
    |
    v
 RetargetMap: load <source>_to_<target>.retargetmap.json next to the
-             target model, or create it with AutoCreateRetargetMap and save
+             target model; when it is absent or refused, build it in memory
    |
    v
 AddComponent(HumanoidRetargeterComponent)   -- no dialog
@@ -144,8 +146,10 @@ distance or visibility selection.
 
 Importing a skinned model maps its bones to the `SkeletonProfile` by name
 (`AutoImportHumanoidRig`, using `HumanoidNameMatcher`), bakes the retarget
-pose from the bind pose, and writes `<model>.humanoidrig.json`.
-Auto-bootstrap uses the same function when a target rig is missing.
+pose from the bind pose. The model keeps this automatic rig and publishes
+it; no file is written. A model whose key `assets.model.humanoidRig` names a
+rig file (**Edit rig** on the model's Rig tab writes one) uses that file's
+rig instead, and a missing file leaves the model with no rig and one error.
 
 The Animation module also has bone-map readers for VRM 1.0 and 0.x
 (`ImportFromVRM1`) and for `KHR_humanoid`, and a dispatcher

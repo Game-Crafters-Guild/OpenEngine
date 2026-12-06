@@ -33,8 +33,8 @@ struct ShaderProgramDocument
 /// written to a read-only one.
 struct ShaderCacheRoots
 {
-    /// Cooked caches that ship with the runtime (ApplicationPaths::GetBundledShaderCacheRoot), or the
-    /// editor cache an offline cook reuses; empty unless that folder exists.
+    /// Cooked caches that ship with the runtime: the content root's shader cache folder, read from the
+    /// content archive when the root holds one (FileSystem::MountContent), or the editor cache an offline cook reuses.
     std::vector<std::filesystem::path> ReadOnly;
     /// <workspace>/.Cache/Shaders; empty until the engine resolves the workspace.
     std::filesystem::path Writable;

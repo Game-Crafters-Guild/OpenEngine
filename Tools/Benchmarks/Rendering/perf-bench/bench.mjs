@@ -23,6 +23,12 @@
 //   --camera SPEC     vantage "x,y,z@yawDeg,pitchDeg" (default "0,70,-130@0,-24"
 //                     sees over walls; the interiors lane wants a low camera
 //                     behind a wall, e.g. "0,2.5,-390@0,-1")
+//   --poses FILE      a poses file (bench-poses.mjs), e.g. the staged
+//                     Tests/Scenes/ForestBench/Poses.json
+//   --pose KEY        vantage from the poses file, e.g. "10000/inside" (replaces --camera)
+//   --flight KEY      flight from the poses file, e.g. "10000/walk": one sample per
+//                     flight step, read once the editor has drawn --settle-frames N
+//                     frames (default 4) at that step
 //   --samples N --interval MS                  capture window
 //   --no-play         stay in edit mode (skinned actors won't animate)
 //   --skip-spawn      attach to an editor that already has the bench scene
@@ -33,6 +39,7 @@
 
 import { makeIpc, sleep } from './ipc.mjs';
 import { reducePassTimings, groupGpuMs } from './gpu-pass-totals.mjs';
+import { readPoses, benchPose, benchFlight, flightPose, moveToPose } from './bench-poses.mjs';
 import { spawn, execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -47,7 +54,7 @@ function parseArgs(argv) {
         label: `run-${new Date().toISOString().replace(/[:.]/g, '-')}`,
         static: 100000, dynamic: 10000, lights: 256, skinned: 50, materials: 32,
         walls: 0, transmissive: 0, children: 0, camera: '0,70,-130@0,-24',
-        samples: 24, interval: 500, warmupFrames: 120,
+        samples: 24, interval: 500, warmupFrames: 120, settleFrames: 4,
         // lod-content lane (P0.2): generate LOD chains on the bench cube+sphere.
         lods: false,
         // Static-only far-cascade lane (P0.3): no movers → no scene-AABB churn →
@@ -86,9 +93,13 @@ function parseArgs(argv) {
         }
         else if (k === '--screenshot') a.screenshot = next();
         else if (k === '--camera') a.camera = next();
+        else if (k === '--poses') a.posesFile = next();
+        else if (k === '--pose') a.pose = next();
+        else if (k === '--flight') a.flight = next();
         else if (k === '--samples') a.samples = Number(next());
         else if (k === '--interval') a.interval = Number(next());
         else if (k === '--warmup-frames') a.warmupFrames = Number(next());
+        else if (k === '--settle-frames') a.settleFrames = Number(next());
         else if (k === '--lods') a.lods = true;
         else if (k === '--static-warmup') a.staticWarmup = true;
         else if (k === '--config') a.config = next();
@@ -109,7 +120,7 @@ function parseArgs(argv) {
     // animating skinned actors both perturb the scene AABB that drives the
     // empty-cascade-skip flip (methodology F7). Force both to 0.
     if (a.staticWarmup) { a.dynamic = 0; a.skinned = 0; }
-    for (const k of ['port', 'static', 'dynamic', 'lights', 'skinned', 'materials', 'walls', 'transmissive', 'children', 'samples', 'interval', 'warmupFrames']) {
+    for (const k of ['port', 'static', 'dynamic', 'lights', 'skinned', 'materials', 'walls', 'transmissive', 'children', 'samples', 'interval', 'warmupFrames', 'settleFrames']) {
         if (!Number.isFinite(a[k]) || a[k] < 0) { console.error(`Invalid --${k}: ${a[k]}`); process.exit(2); }
     }
     if (a.warmupFrames < 1) { console.error('--warmup-frames must be >= 1'); process.exit(2); }
@@ -123,7 +134,29 @@ function parseArgs(argv) {
         a.cameraYaw = Number(m[4]);
         a.cameraPitch = Number(m[5]);
     }
+    if (a.pose || a.flight) applyPoseArgs(a);
     return a;
+}
+
+// --pose and --flight replace the --camera vantage with an entry of the --poses file; a flight
+// also sets the sample count to its step count.
+function applyPoseArgs(a) {
+    if (!a.posesFile) { console.error('--pose and --flight need --poses FILE'); process.exit(2); }
+    if (a.pose && a.flight) { console.error('--pose and --flight are exclusive'); process.exit(2); }
+    try {
+        const poses = readPoses(a.posesFile);
+        if (a.flight) {
+            a.flightPath = benchFlight(poses, a.flight);
+            a.samples = a.flightPath.steps;
+        }
+        const start = a.flightPath ? flightPose(a.flightPath, 0) : benchPose(poses, a.pose);
+        a.cameraPos = start.position;
+        a.cameraYaw = start.yawDeg;
+        a.cameraPitch = start.pitchDeg;
+    } catch (e) {
+        console.error(e.message);
+        process.exit(2);
+    }
 }
 
 function percentile(sorted, p) {
@@ -384,6 +417,8 @@ async function main() {
     const t0 = Date.now();
     for (let i = 0; i < a.samples; ++i) {
         try {
+            if (a.flightPath)
+                await moveToPose(ipc, flightPose(a.flightPath, i), a.settleFrames);
             const [rs, mon, gpu] = await Promise.all([
                 ipc('get_render_stats'),
                 ipc('get_monitors'),

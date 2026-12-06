@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 3,
+  "materialName": "HLOD Bench - Red",
+  "lightingModel": "StandardPBR",
+  "alphaMode": "Opaque",
+  "doubleSided": true,
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "properties": {
+    "baseColor": [0.80, 0.12, 0.10, 1.0],
+    "metallic": 0.0,
+    "roughness": 0.6
+  },
+  "textures": {}
+}

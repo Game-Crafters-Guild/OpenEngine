@@ -4,8 +4,10 @@
 #include "PageStreaming/CpuPage/CpuPageDirectory.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
+#include "ECS/ECS.h"
 #include "Mathematics/Rect.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <span>
@@ -26,6 +28,7 @@ struct WorldTransform;
 namespace GameEngine::TerrainECS
 {
 
+struct PagePoint;
 struct TerrainData;
 struct TerrainHandle;
 struct TerrainHeightRangeMeters;
@@ -76,9 +79,9 @@ struct SurfaceHeightPageStamp
 /// A planet's pages as SurfaceHeightQuery's spherical arm reads them (design page-streaming-planets 3.11).
 struct SurfaceHeightSphere
 {
-    Mathematics::Vector3 Center;   ///< the planet's center in world space
-    float64 ReferenceRadius = 0.0; ///< meters; the pages hold heights above it
-    uint32 FaceSamples = 0;        ///< level-0 samples along a face's side
+    Mathematics::WorldPosition Center; ///< the planet's exact center in world space
+    float64 ReferenceRadius = 0.0;     ///< meters; the pages hold heights above it
+    uint32 FaceSamples = 0;            ///< level-0 samples along a face's side
     /// What the planet's layers add to its pages, as its pages hold them (null: nothing).
     const PageStreaming::HeightPageLayer* Modifiers = nullptr;
     const PageStreaming::HeightPageLayer* Overlay = nullptr;
@@ -103,6 +106,7 @@ inline constexpr uint32 kFinestPageGridSamples = PageStreaming::kPageOwnedSample
 /// - a whole-map terrain (one heightfield) answers its bilinear sample, always Finest at level 0.
 /// - a planet (IsSpherical) reads its CPU pages by direction from its center: the page sampler of
 ///   its page bodies (SamplePlanetPageTexel) plus its layers at the level-0 point, as its pages are drawn.
+///   Its height is in meters above the reference radius; the direction from the center is double.
 ///
 /// Corner (0, 0) of the lattice sits on the footprint's minimum corner. The footprint is the
 /// lattice's extent or less: a tiled terrain's lattice covers whole tiles, its footprint its authored
@@ -137,15 +141,16 @@ public:
     /// The planet a spherical query reads.
     const SurfaceHeightSphere& Sphere() const { return m_Sphere; }
 
-    /// The height under `worldPoint` (its X and Z). False outside the footprint, while the terrain's
-    /// pages have no source or have not had an Update, and, under RequireFinest, for a coarse answer;
-    /// `out` is written only when it returns true. On a planet: the height in meters above the
-    /// reference radius on the line from the center through `worldPoint` (any point but the center).
-    bool SampleHeight(const Mathematics::Vector3& worldPoint, SurfaceHeightPolicy policy, SurfaceHeightSample& out) const;
+    /// The height under `worldPoint` (X and Z). False outside the footprint, with no page source or Update yet,
+    /// or for a coarse answer under RequireFinest; `out` changes only on true. The offset from the footprint's
+    /// corner and the lattice coordinate are double; only the fraction past the texel is 32-bit, so the
+    /// error does not grow with that offset.
+    bool SampleHeight(const Mathematics::WorldPosition& worldPoint, SurfaceHeightPolicy policy,
+                      SurfaceHeightSample& out) const;
 
-    /// Whether world (x, z) lies on the footprint. Outside it there is no ground and never will be;
-    /// inside it a false SampleHeight is a page still on its way, which a caller waits out.
-    bool ContainsXZ(float32 worldX, float32 worldZ) const;
+    /// Whether `worldPoint` (its X and Z) lies on the footprint. Outside it there is no ground and never
+    /// will be; inside it a false SampleHeight is a page still on its way, which a caller waits out.
+    bool ContainsXZ(const Mathematics::WorldPosition& worldPoint) const;
 
     /// True on a paged terrain whose pages have a source: its CPU pages answer (or will), not a
     /// heightfield. False on a whole-map terrain and while the pages have no source yet.
@@ -159,35 +164,43 @@ public:
     /// False, writing nothing, unless that page is on the CPU at level 0.
     bool FillFinestPage(uint32 pageX, uint32 pageZ, std::span<float32> out) const;
 
-    /// The level-0 page over world (x, z): the page a false RequireFinest sample there waits on.
-    /// False off a paged terrain with a source, or outside the footprint.
-    bool FinestPageAt(float32 worldX, float32 worldZ, uint32& outPageX, uint32& outPageZ) const;
+    /// The level-0 page over `worldPoint` (its X and Z): the page a false RequireFinest sample there
+    /// waits on. False off a paged terrain with a source, or outside the footprint.
+    bool FinestPageAt(const Mathematics::WorldPosition& worldPoint, uint32& outPageX, uint32& outPageZ) const;
 
     /// Clips the footprint to `sizeX` x `sizeZ` world meters from its minimum corner (a tiled
     /// terrain's authored size). A size past the lattice's extent keeps the lattice's extent.
     void ClipFootprint(float32 sizeX, float32 sizeZ);
 
-    /// The footprint's minimum corner and size, in world meters.
-    float32 FootprintOriginX() const { return m_Shape.OriginX; }
-    float32 FootprintOriginZ() const { return m_Shape.OriginZ; }
+    /// The footprint's minimum corner in its two frames (TerrainCorner).
+    const TerrainCorner& Corner() const { return m_Shape.Corner; }
+    /// The footprint's minimum corner, exact, and its size, in world meters.
+    float64 FootprintOriginX() const { return m_Shape.Corner.ExactX(); }
+    float64 FootprintOriginZ() const { return m_Shape.Corner.ExactZ(); }
     float32 FootprintSizeX() const { return m_FootprintSizeX; }
     float32 FootprintSizeZ() const { return m_FootprintSizeZ; }
-    /// The footprint as a world XZ rectangle: X is world x, Y is world z.
+    /// The footprint as a 32-bit world XZ rectangle: X is world x, Y is world z. The corner is the
+    /// terrain's 32-bit corner (TerrainCorner::Float32X), the one its tiles and the GPU take.
     Mathematics::Rect Footprint() const
     {
-        return Mathematics::Rect{m_Shape.OriginX, m_Shape.OriginZ, m_FootprintSizeX, m_FootprintSizeZ};
+        return Mathematics::Rect{m_Shape.Corner.Float32X(), m_Shape.Corner.Float32Z(), m_FootprintSizeX,
+                                 m_FootprintSizeZ};
     }
     /// The finest lattice's samples per axis.
     uint32 LatticeSamplesX() const { return m_Shape.SamplesX; }
     uint32 LatticeSamplesZ() const { return m_Shape.SamplesZ; }
     /// Meters between the finest lattice's corners. A caller aligned to it reads heights at the
     /// samples the author edits.
-    float32 LatticeSpacingX() const { return m_Shape.Level0TexelX; }
-    float32 LatticeSpacingZ() const { return m_Shape.Level0TexelZ; }
+    float32 LatticeSpacingX() const { return m_Shape.Level0TexelX(); }
+    float32 LatticeSpacingZ() const { return m_Shape.Level0TexelZ(); }
 
     /// The world height range of the whole terrain, the bound a ray march over it may assume. A
     /// whole-map terrain reads it from its heightfield, so a caller asks once per use.
     void HeightRange(float32& outLow, float32& outHigh) const;
+    /// The world height range the terrain keeps without reading its samples: a whole-map terrain's
+    /// quadtree root range when the quadtree tiles the field, else the nominal band (OriginY to
+    /// OriginY + HeightScale). A caller may ask it every frame.
+    void KeptHeightRange(float32& outLow, float32& outHigh) const;
     /// The world height of a normalized sample of 0 and the meters per normalized unit.
     float32 OriginY() const { return m_OriginY; }
     float32 HeightScale() const { return m_HeightScale; }
@@ -216,11 +229,18 @@ public:
     bool FinestPageChangedSince(const SurfaceHeightPageStamp& since, uint32 pageX, uint32 pageZ) const;
 
 private:
-    bool SamplePaged(float32 u, float32 v, SurfaceHeightPolicy policy, SurfaceHeightSample& out) const;
-    bool SampleSphere(const Mathematics::Vector3& worldPoint, SurfaceHeightPolicy policy, SurfaceHeightSample& out) const;
-    // The lattice's extent in world meters: the span the uv of every page lookup is relative to.
-    float32 LatticeSizeX() const;
-    float32 LatticeSizeZ() const;
+    // Whether the offset (x, z) in meters from the footprint's minimum corner lies on the footprint.
+    bool ContainsOffset(float64 offsetX, float64 offsetZ) const;
+    // The lattice point at the offset (x, z) in meters from the footprint's minimum corner, on the footprint.
+    PagePoint PointAtOffset(float64 offsetX, float64 offsetZ) const;
+    bool SamplePaged(const PagePoint& point, SurfaceHeightPolicy policy, SurfaceHeightSample& out) const;
+    bool SampleSphere(const Mathematics::WorldPosition& worldPoint, SurfaceHeightPolicy policy,
+                      SurfaceHeightSample& out) const;
+    // Sets the footprint to the lattice's extent and the lattice texels per meter.
+    void PlaceLattice();
+    // Sets the world height range of a whole-map terrain's field: its quadtree root range when the quadtree tiles
+    // the field, else every sample's range when `scanUntiledField`. Leaves the outputs as they are otherwise.
+    void FieldHeightRange(bool scanUntiledField, float32& outLow, float32& outHigh) const;
 
     PageStreaming::CpuPageDirectory m_Pages; // empty: no page source
     SurfaceHeightSphere m_Sphere;            // FaceSamples 0: not a planet
@@ -233,6 +253,8 @@ private:
     float32 m_HeightScale = 0.0f;
     float32 m_FootprintSizeX = 0.0f;
     float32 m_FootprintSizeZ = 0.0f;
+    float64 m_TexelsPerMeterX = 0.0; // (samples - 1) / lattice size, in double; 0 with fewer than 2 samples
+    float64 m_TexelsPerMeterZ = 0.0;
     SurfaceHeightEdits m_Edits;
 };
 
@@ -243,7 +265,7 @@ struct SurfaceHeightTerrain
 {
     const Components::Terrain* Terrain = nullptr;
     const Components::WorldTransform* Transform = nullptr;
-    uint32 EntityId = 0; ///< the terrain entity's id: a planet's key in the height pages
+    ECS::EntityHandle Entity; ///< the terrain entity: a planet's key in the height pages
     /// A planet's base relief; null on a planar terrain and on a planet without one.
     const Components::TerrainPlanetRelief* Relief = nullptr;
 };
@@ -253,7 +275,21 @@ struct SurfaceHeightTerrain
 /// whose surface is nearest to it wins, so the answer does not depend on the order of the world's
 /// storage. A reader that takes more of that terrain than its heights (its tiles, its modifier
 /// stack) finds it here, so it reads the same terrain.
-SurfaceHeightTerrain FindSurfaceHeightTerrain(ECS::World& world, const Mathematics::Vector3& point);
+SurfaceHeightTerrain FindSurfaceHeightTerrain(ECS::World& world, const Mathematics::WorldPosition& point);
+
+/// The two terrains of a point, found in one walk of the world's terrains.
+struct SurfaceTerrainsAt
+{
+    /// FindSurfaceHeightTerrain's answer: the nearest surface among the terrains that cover the point.
+    SurfaceHeightTerrain Covering;
+    /// The terrain whose surface is nearest the point at any distance: a planet by the distance to its reference
+    /// sphere, a planar terrain by the distance to its box (its footprint over its kept height range,
+    /// SurfaceHeightQuery::KeptHeightRange), also when the point is beside it. With no terrain service, planets only.
+    SurfaceHeightTerrain Nearest;
+};
+
+/// Both terrains of `point` (SurfaceTerrainsAt) in one walk. Ties go to the first terrain in storage order.
+SurfaceTerrainsAt FindSurfaceTerrainsAt(ECS::World& world, const Mathematics::WorldPosition& point);
 
 /// The radii in meters from a planet's center between which its ground lies.
 struct PlanetReliefShell
@@ -281,18 +317,37 @@ float32 AtmosphereHeightMeters(const Components::Terrain& terrain, const Compone
 /// The query of the terrain FindSurfaceHeightTerrain finds under `point` (TerrainService::SurfaceQuery).
 /// Spherical (IsSpherical) on a streamed planet; neither valid nor spherical when no terrain covers
 /// the point or it has no height data yet.
-SurfaceHeightQuery ResolveSurfaceHeightQuery(ECS::World& world, const Mathematics::Vector3& point);
+SurfaceHeightQuery ResolveSurfaceHeightQuery(ECS::World& world, const Mathematics::WorldPosition& point);
+
+/// The query of `terrain`, an answer of FindSurfaceHeightTerrain: ResolveSurfaceHeightQuery for a caller that
+/// already holds the answer. Neither valid nor spherical for no terrain or with no terrain service.
+SurfaceHeightQuery SurfaceHeightQueryOf(const SurfaceHeightTerrain& terrain);
 
 /// Fetches the level-0 height page under `point` of the planar paged terrain FindSurfaceHeightTerrain
 /// finds there, now, on the main thread (TerrainService::FetchFinestHeightPage). A caller that places
 /// something on a Coarse answer calls it, then resolves its query again: the answer there is then
 /// Finest. Returns whether that page is then on the CPU; false on a planet and off a paged terrain.
-bool FetchFinestSurfaceHeightPage(ECS::World& world, const Mathematics::Vector3& point);
+bool FetchFinestSurfaceHeightPage(ECS::World& world, const Mathematics::WorldPosition& point);
+
+/// What SampleFinestSurfaceHeight did at a point.
+struct FinestSurfaceHeightRead
+{
+    bool Sampled = false; ///< `out` holds the height under the point
+    /// One level-0 page fetch ran, found or not; never where nothing was sampled, on a Finest answer or
+    /// on a planet.
+    bool Fetched = false;
+};
+
+/// The height under `point` (X, Z) in world meters along +Y, from `query`. A Coarse answer gets one
+/// synchronous FetchFinestSurfaceHeightPage (main thread) and a second sample from `query`; `out`
+/// stays Coarse where the store has no level-0 page there.
+FinestSurfaceHeightRead SampleFinestSurfaceHeight(ECS::World& world, const Mathematics::WorldPosition& point,
+                                                  const SurfaceHeightQuery& query, SurfaceHeightSample& out);
 
 /// Keeps a CPU window of finest height pages around `center` at the next height-page Update, for
 /// every paged terrain (TerrainPages::RequestReaderWindow): a reader that needs the finest
 /// height away from every camera and body (a navigation bake waiting on a page) asks on each frame
 /// it waits.
-void RequestSurfaceHeightWindow(const Mathematics::Vector3& center);
+void RequestSurfaceHeightWindow(const Mathematics::WorldPosition& center);
 
 } // namespace GameEngine::TerrainECS

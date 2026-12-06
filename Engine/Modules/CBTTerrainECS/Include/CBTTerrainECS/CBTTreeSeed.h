@@ -5,7 +5,8 @@
 // leaf because the terrain under it was replaced or because it now sits below a lowered cap, so
 // such leaves stay live at rest (a 512 m terrain opened after a 1 km one keeps leaves two levels
 // deeper than its own cap) and the counters carry the previous terrain's history. Owned by
-// CBTRenderFeature, which re-seeds the instance whenever RestartReason names a reason.
+// CBTRenderFeature, which re-seeds the instance whenever RestartReason names a reason, and which
+// re-evaluates every corner when NoteDrawnTerrain or NoteHeightSource returns true.
 
 #include "CBTTerrain/CBTLayout.h" // kDomainPlanar
 
@@ -64,6 +65,11 @@ class CBTTreeSeed
     // and returns true. A frame with no terrain keeps the last one.
     [[nodiscard]] bool NoteDrawnTerrain(uint32_t index, uint32_t generation);
 
+    // Records whether this frame's corners read the pages (`paged`) or the texture. True when the
+    // source differs from the last frame's, on every domain: then every corner re-evaluates and the
+    // tree keeps its leaves. The record holds across a seed.
+    [[nodiscard]] bool NoteHeightSource(bool paged);
+
     // Why the tree must restart in frame `frameCounter`, or None. A cap that rises is remembered
     // without a restart, so lowering it later back to where the tree was seeded still restarts:
     // leaves may have grown down to the higher cap in between.
@@ -102,6 +108,8 @@ class CBTTreeSeed
     bool m_HasDrawnTerrain = false;
     uint32_t m_DrawnTerrainIndex = 0;
     uint32_t m_DrawnTerrainGeneration = 0;
+    // The height source of the last frame: the pages (true) or the texture.
+    bool m_HeightSourcePaged = false;
     // The restart request as last seen, and the frame it was first seen in that form.
     bool m_Holding = false;
     Request m_HeldRequest{};

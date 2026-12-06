@@ -183,13 +183,12 @@ const float GE_DDGI_MAX_BOUNCE_ALBEDO = 0.9;
 // which already requires that extension for its buffer_reference
 // declarations and is included only by kernels that do.
 
-// One probe grid's placement + resolution. GLSL mirror of the C++-side
-// DDGIVolumeDesc snapshot pushed by DDGIVolumeSystem into DDGIProbeFeature;
-// uploaded once per volume change as part of DDGIVolumeParams (Includes/ddgi_probes.glsl).
+// One probe grid's placement and resolution (DDGIVolumeDesc). Each kernel fills
+// it from its own parameter record, which the CPU writes every tick.
 struct GE_DDGIGridInfo
 {
     vec3 gridMinWS;
-    float pad0;
+    ivec3 minCell;        // world cell of gridMinWS, from the CPU (DDGIVolumeDesc::GridMinCell)
     vec3 gridSizeWS;      // world-space extents (max - min)
     float pad1;
     ivec3 probeCount;     // resX, resY, resZ
@@ -200,24 +199,9 @@ struct GE_DDGIGridInfo
     float intensity;
 };
 
-// Toroidal probe storage.
-//
-// A probe's ATLAS SLOT is its absolute world-cell index modulo the grid
-// resolution. The consequence is the whole point: when the grid scrolls by a
-// whole cell, every probe still inside it keeps the same slot, so its converged
-// irradiance, depth and relocation offset survive the move. Only the thin slab
-// of newly entered cells inherits a slot whose previous occupant just left.
-//
-// There is deliberately no scroll counter anywhere. The mapping is a pure
-// function of the grid's own min corner, so nothing can drift out of sync with
-// it, and a grid that is not moving produces a fixed permutation of slots —
-// behaviour identical to a direct mapping.
-ivec3 GE_DDGIGridMinCell(GE_DDGIGridInfo grid)
-{
-    vec3 spans = vec3(max(grid.probeCount - ivec3(1), ivec3(1)));
-    vec3 spacing = max(grid.gridSizeWS / spans, vec3(1e-4));
-    return ivec3(round(grid.gridMinWS / spacing));
-}
+// Toroidal storage: a probe's slot is its world cell modulo the resolution, so a
+// whole-cell scroll keeps each probe that stays inside in its slot. grid.minCell comes
+// from the CPU; never round gridMinWS here, it can sit midway between two cells.
 
 // GLSL's % follows C: negative operands give a negative result, which would
 // index outside the atlas for any grid whose min corner sits below the origin.
@@ -236,10 +220,9 @@ ivec3 GE_DDGIProbeCoord(GE_DDGIGridInfo grid, int probeIdx)
     int resY = max(grid.probeCount.y, 1);
     int resZ = max(grid.probeCount.z, 1);
     ivec3 slot = ivec3(probeIdx % resX, (probeIdx / resX) % resY, probeIdx / (resX * resY));
-    ivec3 minCell = GE_DDGIGridMinCell(grid);
-    return ivec3(GE_DDGIWrap(slot.x - minCell.x, resX),
-                 GE_DDGIWrap(slot.y - minCell.y, resY),
-                 GE_DDGIWrap(slot.z - minCell.z, resZ));
+    return ivec3(GE_DDGIWrap(slot.x - grid.minCell.x, resX),
+                 GE_DDGIWrap(slot.y - grid.minCell.y, resY),
+                 GE_DDGIWrap(slot.z - grid.minCell.z, resZ));
 }
 
 // Test exponent bits rather than ordered comparisons: NaN/Inf must not seed
@@ -294,7 +277,7 @@ vec3 GE_DDGIConstrainRelocation(vec3 previous, vec3 proposed, bool buried, bool 
 // minutes at a throttled budget — instead of in one sweep.
 vec3 GE_DDGIProbeCellId(GE_DDGIGridInfo grid, int probeIdx)
 {
-    return vec3(GE_DDGIGridMinCell(grid) + GE_DDGIProbeCoord(grid, probeIdx));
+    return vec3(grid.minCell + GE_DDGIProbeCoord(grid, probeIdx));
 }
 
 // Record value of a slot that has never been stamped (clear-on-allocate).
@@ -336,10 +319,9 @@ int GE_DDGIProbeIndex(GE_DDGIGridInfo grid, ivec3 coord)
     int resX = max(grid.probeCount.x, 1);
     int resY = max(grid.probeCount.y, 1);
     int resZ = max(grid.probeCount.z, 1);
-    ivec3 minCell = GE_DDGIGridMinCell(grid);
-    ivec3 slot = ivec3(GE_DDGIWrap(minCell.x + c.x, resX),
-                       GE_DDGIWrap(minCell.y + c.y, resY),
-                       GE_DDGIWrap(minCell.z + c.z, resZ));
+    ivec3 slot = ivec3(GE_DDGIWrap(grid.minCell.x + c.x, resX),
+                       GE_DDGIWrap(grid.minCell.y + c.y, resY),
+                       GE_DDGIWrap(grid.minCell.z + c.z, resZ));
     return slot.x + slot.y * resX + slot.z * resX * resY;
 }
 

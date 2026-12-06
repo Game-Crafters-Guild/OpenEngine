@@ -105,6 +105,26 @@ class ScopedLogCapture
     Logger::LogLevel m_LevelOnEntry = Logger::LogLevel::Off;
 };
 
+// Puts the logger back in its uninitialized state when the test found it so. ScopedLogCapture
+// comes back at Info in that case, so the tests that run after this one would log when they expect not to.
+// Declare it before the capture, so that it runs after the capture has given its state back.
+class ScopedUninitializedLoggerRestore
+{
+  public:
+    ScopedUninitializedLoggerRestore() : m_WasOff(Logger::Log::GetLogLevel() == Logger::LogLevel::Off) {}
+    ~ScopedUninitializedLoggerRestore()
+    {
+        if (m_WasOff)
+            Logger::Log::Shutdown();
+    }
+
+    ScopedUninitializedLoggerRestore(const ScopedUninitializedLoggerRestore&) = delete;
+    ScopedUninitializedLoggerRestore& operator=(const ScopedUninitializedLoggerRestore&) = delete;
+
+  private:
+    bool m_WasOff;
+};
+
 inline size_t CountLinesContaining(const std::vector<std::string>& lines, std::string_view needle)
 {
     return static_cast<size_t>(std::count_if(lines.begin(), lines.end(),
@@ -117,6 +137,14 @@ inline std::string FirstLineContaining(const std::vector<std::string>& lines, st
         if (l.find(needle) != std::string::npos)
             return l;
     return {};
+}
+
+inline size_t FindLogLineIndex(const std::vector<std::string>& lines, std::string_view needle)
+{
+    for (size_t lineIndex = 0; lineIndex < lines.size(); ++lineIndex)
+        if (lines[lineIndex].find(needle) != std::string::npos)
+            return lineIndex;
+    return lines.size();
 }
 
 } // namespace GameEngine::TestLog

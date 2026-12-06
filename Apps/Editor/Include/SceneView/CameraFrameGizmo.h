@@ -2,6 +2,7 @@
 
 #include "Components/Rendering/Camera.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/WorldPosition.h"
 #include "SceneView/SceneViewGizmos.h"
 
 namespace GameEngine::Editor::SceneTools
@@ -17,11 +18,12 @@ class CameraFrameGizmo : public IGizmo
 public:
     CameraFrameGizmo() = default;
 
-    // worldTransform holds right, up and forward in columns 0, 1 and 2 and the
-    // translation in column 3. When hasCamera is false the gizmo draws nothing.
+    // worldTransform holds right, up and forward in columns 0, 1 and 2; the
+    // frame is drawn at the exact `eye`. When hasCamera is false the gizmo draws nothing.
     void SetCamera(bool hasCamera,
                    const GameEngine::Components::Camera& params,
-                   const Mathematics::Matrix4x4& worldTransform);
+                   const Mathematics::Matrix4x4& worldTransform,
+                   const Mathematics::WorldPosition& eye);
 
     void Render(GizmoRenderContext& context) override;
 
@@ -29,6 +31,7 @@ private:
     bool                       m_HasCamera{false};
     GameEngine::Components::Camera m_Params{};
     Mathematics::Matrix4x4     m_WorldTransform{};
+    Mathematics::WorldPosition m_Eye{};
 };
 
 } // namespace GameEngine::Editor::SceneTools

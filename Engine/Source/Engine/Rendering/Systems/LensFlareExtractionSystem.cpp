@@ -18,7 +18,6 @@
 #include "ECS/World.h"
 #include "Mathematics/MatrixOps.h"
 
-#include <cmath>
 #include <vector>
 
 // Extraction is VIEW-INDEPENDENT: it resolves each LensFlareSource's flare +
@@ -85,16 +84,12 @@ void ApplyDirectionalLightDirection(ResolvedFlare& flare,
 {
     // Toward-sun = -shine = -col2. SunMode projects this as an infinite source
     // so the flare sits on the sun disk, not along the shine vector.
-    const float fx = -lightWorld.Basis[2].x;
-    const float fy = -lightWorld.Basis[2].y;
-    const float fz = -lightWorld.Basis[2].z;
-    const float length = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const Mathematics::Vector3 towardSun = Mathematics::Vector3(lightWorld.Basis[2]) * -1.0f;
+    const float length = towardSun.Length();
     if (length <= 1e-6f)
         return;
 
-    flare.Forward[0] = fx / length;
-    flare.Forward[1] = fy / length;
-    flare.Forward[2] = fz / length;
+    flare.Forward = towardSun / length;
 }
 
 // Resolve a guid-or-mount-relative-path reference string to a GUID.
@@ -107,15 +102,34 @@ GUID ResolveRef(::GameEngine::AssetManager& assets, const std::string& ref)
     return assets.ResolveAssetGuid(std::filesystem::path(ref));
 }
 
-template <class T>
-std::shared_ptr<T> LoadTyped(::GameEngine::AssetManager& assets, const GUID& guid)
+// What a light's authored flare asset gives this frame.
+enum class FlareAssetState : uint8
 {
+    Ready,
+    // An asset loads or the texture's upload is scheduled: the light draws no flare until a later frame.
+    Loading,
+    // A null or unknown id, a failed load or upload, or an asset of another type: the light draws the built-in flare.
+    Unavailable,
+};
+
+// The resident asset of type T, else nullptr; it never waits. outState says why it is null.
+template <class T>
+std::shared_ptr<T> GetTypedOrRequestLoad(::GameEngine::AssetManager& assets, const GUID& guid,
+                                         FlareAssetState& outState)
+{
+    outState = FlareAssetState::Unavailable;
     if (guid.IsNull())
         return nullptr;
-    SharedPtr<Asset> asset = assets.GetAsset(guid);
-    if (!asset)
-        asset = assets.LoadAssetAsync(guid).get();
-    return std::dynamic_pointer_cast<T>(asset);
+    AssetRequestResult request = assets.GetAssetOrRequestLoad(guid);
+    if (request.State == AssetRequestState::Loading)
+        outState = FlareAssetState::Loading;
+    if (request.State != AssetRequestState::Resident)
+        return nullptr;
+    std::shared_ptr<T> typed = std::dynamic_pointer_cast<T>(request.Instance);
+    if (!typed || !typed->IsLoaded())
+        return nullptr;
+    outState = FlareAssetState::Ready;
+    return typed;
 }
 
 ResolvedFlareElement MakeFallbackElement(float scale, float position, float brightness,
@@ -124,10 +138,7 @@ ResolvedFlareElement MakeFallbackElement(float scale, float position, float brig
                                          float anamorphicY = 0.0f)
 {
     ResolvedFlareElement element;
-    element.Tint[0] = r;
-    element.Tint[1] = g;
-    element.Tint[2] = b;
-    element.Tint[3] = a;
+    element.Tint = ColorLinear(r, g, b, a);
     element.Brightness = brightness;
     element.Scale = scale;
     element.Position = position;
@@ -140,34 +151,19 @@ ResolvedFlareElement MakeFallbackElement(float scale, float position, float brig
 void ApplySourceTransform(ResolvedFlare& rf, const Components::LensFlareSource& src,
                           const Components::WorldTransform& wt)
 {
-    const Mathematics::Vector3 position = wt.GetPosition() - Mathematics::WorldPosition{};
-    rf.WorldPos[0] = position.x;
-    rf.WorldPos[1] = position.y;
-    rf.WorldPos[2] = position.z;
+    rf.WorldPos = wt.GetPosition();
 
     // World forward = Z basis column (LH, Z+ forward), normalized; its length
     // (uniform-scale assumption) doubles as the entity's transform scale.
-    const float fx = wt.Basis[2].x;
-    const float fy = wt.Basis[2].y;
-    const float fz = wt.Basis[2].z;
-    const float fLen = std::sqrt(fx * fx + fy * fy + fz * fz);
-    if (fLen > 1e-6f)
-    {
-        rf.Forward[0] = fx / fLen;
-        rf.Forward[1] = fy / fLen;
-        rf.Forward[2] = fz / fLen;
-    }
-    const float sx = wt.Basis[0].x;
-    const float sy = wt.Basis[0].y;
-    const float sz = wt.Basis[0].z;
-    rf.TransformScale = std::sqrt(sx * sx + sy * sy + sz * sz);
+    const Mathematics::Vector3 forward(wt.Basis[2]);
+    const float forwardLength = forward.Length();
+    if (forwardLength > 1e-6f)
+        rf.Forward = forward / forwardLength;
+    rf.TransformScale = Mathematics::Vector3(wt.Basis[0]).Length();
 
     rf.Intensity = src.Intensity;
     rf.Scale = src.Scale;
-    rf.Tint[0] = src.Tint.r;
-    rf.Tint[1] = src.Tint.g;
-    rf.Tint[2] = src.Tint.b;
-    rf.Tint[3] = src.Tint.a;
+    rf.Tint = src.Tint;
     rf.MaxDistanceOverride = src.MaxDistanceOverride;
     rf.Occlude = src.Occlude;
 }
@@ -200,26 +196,28 @@ ResolvedFlare MakeFallbackFlare(::GameEngine::Rendering::TextureHandle atlas,
     return rf;
 }
 
-bool TryResolveAssetFlare(::GameEngine::AssetManager& assets, RenderServices& renderServices,
-                          const Components::LensFlareSource& src,
-                          const Components::WorldTransform& wt, ResolvedFlare& outFlare)
+FlareAssetState TryResolveAssetFlare(::GameEngine::AssetManager& assets, RenderServices& renderServices,
+                                     const Components::LensFlareSource& src,
+                                     const Components::WorldTransform& wt, ResolvedFlare& outFlare)
 {
-    auto flare = LoadTyped<LensFlareDefinitionAsset>(assets, src.Flare.Guid);
-    if (!flare || !flare->IsLoaded())
-        return false;
+    FlareAssetState state = FlareAssetState::Unavailable;
+    auto flare = GetTypedOrRequestLoad<LensFlareDefinitionAsset>(assets, src.Flare.Guid, state);
+    if (!flare)
+        return state;
 
-    auto atlas = LoadTyped<FlareAtlasAsset>(assets, ResolveRef(assets, flare->GetAtlasRef()));
-    if (!atlas || !atlas->IsLoaded())
-        return false;
+    auto atlas = GetTypedOrRequestLoad<FlareAtlasAsset>(assets, ResolveRef(assets, flare->GetAtlasRef()), state);
+    if (!atlas)
+        return state;
 
     const GUID textureGuid = ResolveRef(assets, atlas->GetTextureRef());
-    auto textureAsset = LoadTyped<TextureAsset>(assets, textureGuid);
-    if (!textureAsset || !textureAsset->IsLoaded())
-        return false;
+    auto textureAsset = GetTypedOrRequestLoad<TextureAsset>(assets, textureGuid, state);
+    if (!textureAsset)
+        return state;
 
     const TextureHandle tex = renderServices.Textures().GetOrUpload(textureGuid);
     if (!tex.IsValid())
-        return false;
+        return renderServices.Textures().IsUploadPending(textureGuid) ? FlareAssetState::Loading
+                                                                      : FlareAssetState::Unavailable;
 
     ResolvedFlare rf;
     rf.Atlas = tex;
@@ -258,14 +256,8 @@ bool TryResolveAssetFlare(::GameEngine::AssetManager& assets, RenderServices& re
         const LensFlare::AtlasSprite& sprite = atlas->GetSprites()[spriteIdx];
 
         ResolvedFlareElement re;
-        re.UVRect[0] = sprite.U;
-        re.UVRect[1] = sprite.V;
-        re.UVRect[2] = sprite.W;
-        re.UVRect[3] = sprite.H;
-        re.Tint[0] = e.Tint.R;
-        re.Tint[1] = e.Tint.G;
-        re.Tint[2] = e.Tint.B;
-        re.Tint[3] = e.Tint.A;
+        re.UVRect = Mathematics::Vector4(sprite.U, sprite.V, sprite.W, sprite.H);
+        re.Tint = ColorLinear(e.Tint.R, e.Tint.G, e.Tint.B, e.Tint.A);
         re.Brightness = e.Brightness;
         re.Scale = e.Scale;
         re.SizeX = e.SizeX;
@@ -287,10 +279,10 @@ bool TryResolveAssetFlare(::GameEngine::AssetManager& assets, RenderServices& re
     }
 
     if (rf.Elements.empty())
-        return false;
+        return FlareAssetState::Unavailable;
 
     outFlare = std::move(rf);
-    return true;
+    return FlareAssetState::Ready;
 }
 
 } // namespace
@@ -303,12 +295,12 @@ LensFlareExtractionSystem::LensFlareExtractionSystem(RenderServices* renderServi
 void LensFlareExtractionSystem::Update(ECS::World& world, float32 deltaTime)
 {
     m_Time += deltaTime;
-    if (!m_RenderServices)
+    if (!m_RenderServices || !m_RenderServices->GetDevice())
         return;
 
     // The feature's GPU pipeline is initialized lazily by the render node (it needs
-    // the device at declare time). We still build + store CPU frame data here every
-    // frame; the node projects + uploads + draws per view once the pipeline exists.
+    // the device at declare time). Each frame with a device builds and stores the CPU frame
+    // data here; the node projects, uploads and draws it per view once the pipeline exists.
     auto& feature = m_RenderServices->EnsureFeature<LensFlareRenderFeature>();
     feature.SetTime(m_Time);
 
@@ -328,7 +320,10 @@ void LensFlareExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     src.SunMode ? FindDirectionalLightWorldTransform(world, entity) : nullptr;
 
                 ResolvedFlare rf;
-                if (!TryResolveAssetFlare(assets, *m_RenderServices, src, sourceWorld, rf))
+                const FlareAssetState state = TryResolveAssetFlare(assets, *m_RenderServices, src, sourceWorld, rf);
+                if (state == FlareAssetState::Loading)
+                    return;
+                if (state == FlareAssetState::Unavailable)
                 {
                     const TextureHandle fallbackAtlas = m_RenderServices->Textures().GetDefaultLensFlareTexture();
                     if (!fallbackAtlas.IsValid())

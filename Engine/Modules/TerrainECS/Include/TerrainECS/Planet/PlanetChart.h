@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
 #include "PageStreaming/PageAddress.h"
 #include "Types/Types.h"
 
@@ -43,9 +44,10 @@ struct PlanetChart
     uint8 Face = 0;
     uint32 X = 0;
     uint32 Z = 0;
-    Mathematics::Vector3 Up;
-    Mathematics::Vector3 TangentX;
-    Mathematics::Vector3 TangentZ;
+    /// The frame is double: at R a 32-bit unit vector is off by up to 2^-25 R (18 mm at 600 km).
+    Mathematics::Vector3F64 Up;
+    Mathematics::Vector3F64 TangentX;
+    Mathematics::Vector3F64 TangentZ;
     /// The rectangle on the plane, in meters, that holds the chart's pages projected along the rays
     /// from the planet's center.
     float64 PlaneMinX = 0.0;

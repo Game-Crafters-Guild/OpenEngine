@@ -9,11 +9,9 @@
 //     GE_HEIGHT_FOG_BACKDROP defined as its name; read only when HeightFogParams.colorSource names
 //     a backdrop.
 //
-// Units and conventions: positions and directions are world space (left-handed, +Y up; the height
-// axis is HeightFogParams.axis, +Y when unset); lengths are meters; directions are unit vectors.
-// The term takes a direction and a distance, not a depth: reconstructing them from the depth
-// buffer (reverse-Z) is the caller's business. In-scatter is absolute scene-linear radiance; a
-// caller that stores scene color at the frame's pre-exposure multiplies it by GE_PreExposure().
+// Positions are relative to the view's render origin, the frame of baseHeight and the noise origin. Directions are
+// unit vectors in world orientation; the height axis is HeightFogParams.axis (+Y when unset). Lengths are meters.
+// The caller gives a direction and a distance, not a depth. In-scatter is absolute scene-linear radiance.
 #ifndef GE_HEIGHT_FOG_TERM_GLSL
 #define GE_HEIGHT_FOG_TERM_GLSL
 
@@ -76,9 +74,11 @@ float GE_HeightFogHash(vec3 p)
     return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
 }
 
-float GE_HeightFogValueNoise(vec3 p)
+// The value noise at the lattice coordinate cell + p. cell is a whole number: floor(p) + cell is exact
+// while |cell| < 2^24, so the hash reads the same lattice cell at any distance from the origin.
+float GE_HeightFogValueNoise(vec3 p, vec3 cell)
 {
-    vec3 i = floor(p);
+    vec3 i = floor(p) + cell;
     vec3 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     float n000 = GE_HeightFogHash(i + vec3(0.0, 0.0, 0.0));
@@ -98,13 +98,17 @@ float GE_HeightFogValueNoise(vec3 p)
     return mix(nxy0, nxy1, f.z);
 }
 
+// Three octaves at lacunarity 2.03. p is the octave-0 coordinate of a position relative to the view's
+// render origin. Octave k adds the fraction of the origin's own coordinate in that octave, and reads its
+// whole part as the lattice cell (HeightFogParamsUBO::noiseOriginCell); in sector (0,0,0) both are 0.
 float GE_HeightFogFbm(vec3 p)
 {
     float sum = 0.0;
     float amp = 0.5;
     for (int i = 0; i < 3; ++i)
     {
-        sum += amp * GE_HeightFogValueNoise(p);
+        p += HeightFogParams.noiseOriginFraction[i].xyz;
+        sum += amp * GE_HeightFogValueNoise(p, HeightFogParams.noiseOriginCell[i].xyz);
         p = p * 2.03 + vec3(17.0, 31.0, 47.0);
         amp *= 0.5;
     }
@@ -122,14 +126,14 @@ vec3 GE_HeightFogAxis()
     return axis;
 }
 
-float GE_HeightFogGradientT(vec3 originWS, vec3 viewDirWS, float segmentLength, vec2 uv, vec3 sunDir)
+float GE_HeightFogGradientT(vec3 eyeRel, vec3 viewDirWS, float segmentLength, vec2 uv, vec3 sunDir)
 {
     if (HeightFogParams.gradientMode == 1)
         return GE_HeightFogSaturate(segmentLength / max(HeightFogParams.maxDistance, 0.01));
     if (HeightFogParams.gradientMode == 2)
     {
         vec3 axis = GE_HeightFogAxis();
-        vec3 samplePos = originWS + viewDirWS * segmentLength * 0.5;
+        vec3 samplePos = eyeRel + viewDirWS * segmentLength * 0.5;
         return GE_HeightFogSaturate((dot(samplePos, axis) - HeightFogParams.baseHeight) /
                                     max(HeightFogParams.transitionLength, 0.01));
     }
@@ -140,22 +144,22 @@ float GE_HeightFogGradientT(vec3 originWS, vec3 viewDirWS, float segmentLength, 
     return 0.5;
 }
 
-vec3 GE_HeightFogDualColor(vec3 baseColor, vec3 originWS, vec3 viewDirWS, float segmentLength, vec2 uv, vec3 sunDir)
+vec3 GE_HeightFogDualColor(vec3 baseColor, vec3 eyeRel, vec3 viewDirWS, float segmentLength, vec2 uv, vec3 sunDir)
 {
     if (HeightFogParams.gradientMode == 0 || HeightFogParams.gradientStrength <= 1e-5)
         return baseColor;
 
-    float t = GE_HeightFogGradientT(originWS, viewDirWS, segmentLength, uv, sunDir);
+    float t = GE_HeightFogGradientT(eyeRel, viewDirWS, segmentLength, uv, sunDir);
     vec3 lowColor = vec3(HeightFogParams.gradientLowR, HeightFogParams.gradientLowG, HeightFogParams.gradientLowB);
     vec3 highColor = vec3(HeightFogParams.gradientHighR, HeightFogParams.gradientHighG, HeightFogParams.gradientHighB);
     vec3 gradientColor = mix(lowColor, highColor, t);
     return mix(baseColor, gradientColor, clamp(HeightFogParams.gradientStrength, 0.0, 1.0));
 }
 
-float GE_HeightFogNoiseDensity(vec3 worldPos, float segmentLength)
+float GE_HeightFogNoiseDensity(vec3 positionRel, float segmentLength)
 {
     vec3 velocity = vec3(HeightFogParams.noiseVelX, HeightFogParams.noiseVelY, HeightFogParams.noiseVelZ);
-    vec3 noiseP = worldPos / max(HeightFogParams.noiseScale, 0.01) + velocity * HeightFogParams.noiseTime;
+    vec3 noiseP = positionRel / max(HeightFogParams.noiseScale, 0.01) + velocity * HeightFogParams.noiseTime;
     float raw = pow(clamp(GE_HeightFogFbm(noiseP), 0.0, 1.0), max(HeightFogParams.noiseContrast, 0.05));
     float low = clamp(HeightFogParams.noiseMin, 0.0, 1.0);
     float high = max(clamp(HeightFogParams.noiseMax, 0.0, 1.0), low + 1e-4);
@@ -216,20 +220,22 @@ vec3 GE_HeightFogLighting(vec3 viewDir, float extinction, vec3 emissive)
 
 // In-scattered color of the fog along viewDirWS: the sky's horizon radiance in the sky color
 // mode, otherwise the emissive with the gradient and the sun's in-scatter. Absolute scene-linear.
-vec3 GE_HeightFogColor(vec3 originWS, vec3 viewDirWS, float segmentLength, vec2 uv, float extinction)
+vec3 GE_HeightFogColor(vec3 eyeRel, vec3 viewDirWS, float segmentLength, vec2 uv, float extinction)
 {
     if (HeightFogParams.colorSource != GE_HEIGHT_FOG_COLOR_FIXED)
     {
         vec3 skyHorizonColor = vec3(HeightFogParams.skyHorizonColorR, HeightFogParams.skyHorizonColorG,
                                     HeightFogParams.skyHorizonColorB);
+        vec3 skyHorizonMean = vec3(HeightFogParams.skyHorizonMeanR, HeightFogParams.skyHorizonMeanG,
+                                   HeightFogParams.skyHorizonMeanB);
         return GE_SkyHorizonColor(GE_HEIGHT_FOG_BACKDROP, HeightFogParams.colorSource, viewDirWS,
                                   HeightFogParams.skyAzimuthOffset, HeightFogParams.skyNightAmount,
-                                  skyHorizonColor, HeightFogParams.skyHorizonScale);
+                                  skyHorizonColor, skyHorizonMean, HeightFogParams.skyHorizonScale);
     }
 
     vec3 sunDir = vec3(HeightFogParams.sunDirX, HeightFogParams.sunDirY, HeightFogParams.sunDirZ);
     vec3 emissive = vec3(HeightFogParams.emissiveR, HeightFogParams.emissiveG, HeightFogParams.emissiveB);
-    emissive = GE_HeightFogDualColor(emissive, originWS, viewDirWS, segmentLength, uv, sunDir);
+    emissive = GE_HeightFogDualColor(emissive, eyeRel, viewDirWS, segmentLength, uv, sunDir);
     return GE_HeightFogLighting(viewDirWS, extinction, emissive);
 }
 
@@ -243,7 +249,7 @@ float GE_HeightFogStrength()
 
 /// The fog between the camera and a surface: what reaches the camera of the surface's own light,
 /// and the fog's light added on the way.
-/// @param originWS      the camera position, world space.
+/// @param eyeRel        the camera position, relative to the view's render origin.
 /// @param viewDirWS     the unit direction from the camera to the surface, world space.
 /// @param segmentLength the distance from the camera to the surface, meters.
 /// @param uv            the screen position in [0, 1]; read only by the screen-space gradient mode.
@@ -251,7 +257,7 @@ float GE_HeightFogStrength()
 /// @param transmittance T: the fraction of the surface's radiance that reaches the camera, [0, 1],
 ///                      blended toward 1 by the strength.
 /// The fogged radiance is radiance * T + S (S times the pre-exposure in a pre-exposed target).
-void GE_HeightFogSurface(vec3 originWS, vec3 viewDirWS, float segmentLength, vec2 uv,
+void GE_HeightFogSurface(vec3 eyeRel, vec3 viewDirWS, float segmentLength, vec2 uv,
                          out vec3 scattering, out float transmittance)
 {
     float strength = GE_HeightFogStrength();
@@ -273,7 +279,7 @@ void GE_HeightFogSurface(vec3 originWS, vec3 viewDirWS, float segmentLength, vec
 
     if ((HeightFogParams.flags & GE_HEIGHT_FOG_FLAG_NOISE) != 0 && HeightFogParams.noiseStrength > 1e-5)
     {
-        vec3 samplePos = originWS + viewDirWS * segmentLength * 0.5;
+        vec3 samplePos = eyeRel + viewDirWS * segmentLength * 0.5;
         extinction *= GE_HeightFogNoiseDensity(samplePos, segmentLength);
     }
 
@@ -303,7 +309,7 @@ void GE_HeightFogSurface(vec3 originWS, vec3 viewDirWS, float segmentLength, vec
         float heightScale = max(HeightFogParams.transitionLength, 0.01) * 0.144765;
         float baseHeight = GE_HeightFogEffectiveBase(segmentLength);
         heightOpticalDepth = GE_HeightFogHeightOpticalDepth(extinction, baseHeight, heightScale,
-                                                            dot(viewDirWS, axis), dot(originWS, axis), segmentLength);
+                                                            dot(viewDirWS, axis), dot(eyeRel, axis), segmentLength);
     }
 
     float opticalDepth = 0.0;
@@ -319,7 +325,7 @@ void GE_HeightFogSurface(vec3 originWS, vec3 viewDirWS, float segmentLength, vec
     float fogOpacity = clamp(1.0 - exp(-opticalDepth), 0.0, clamp(HeightFogParams.maxOpacity, 0.0, 1.0));
     transmittance = 1.0 - fogOpacity;
 
-    vec3 fogColor = GE_HeightFogColor(originWS, viewDirWS, segmentLength, uv, extinction);
+    vec3 fogColor = GE_HeightFogColor(eyeRel, viewDirWS, segmentLength, uv, extinction);
     vec3 albedo = vec3(extinction);
     scattering = (fogColor * albedo - fogColor * albedo * transmittance) / max(extinction, 0.0001);
 
@@ -349,7 +355,7 @@ float GE_HeightFogSkyAmount(vec3 viewDirWS)
 }
 
 /// The fog over the sky in a direction: the sky fill as an in-scatter and a transmittance.
-/// @param originWS      the camera position, world space.
+/// @param eyeRel        the camera position, relative to the view's render origin.
 /// @param viewDirWS     the unit view direction, world space.
 /// @param farPlane      the view's culling range, meters. The sky stands at
 ///                      max(farPlane, maxDistance): the distance and the height color gradients
@@ -357,7 +363,7 @@ float GE_HeightFogSkyAmount(vec3 viewDirWS)
 /// @param uv            the screen position in [0, 1]; read only by the screen-space gradient mode.
 /// @param scattering    S: the fog color times the fill, absolute scene-linear.
 /// @param transmittance T: 1 - the fill. With no fill, S is 0 and T is 1 exactly.
-void GE_HeightFogSky(vec3 originWS, vec3 viewDirWS, float farPlane, vec2 uv,
+void GE_HeightFogSky(vec3 eyeRel, vec3 viewDirWS, float farPlane, vec2 uv,
                      out vec3 scattering, out float transmittance)
 {
     float viewLength = max(farPlane, HeightFogParams.maxDistance);
@@ -368,7 +374,7 @@ void GE_HeightFogSky(vec3 originWS, vec3 viewDirWS, float farPlane, vec2 uv,
         transmittance = 1.0;
         return;
     }
-    vec3 fogColor = GE_HeightFogColor(originWS, viewDirWS, viewLength, uv,
+    vec3 fogColor = GE_HeightFogColor(eyeRel, viewDirWS, viewLength, uv,
                                       GE_HeightFogExtinction(HeightFogParams.density));
     scattering = fogColor * skyAmount;
     transmittance = 1.0 - skyAmount;

@@ -198,10 +198,10 @@ TEST(TonemapDefaults, Params_Defaults_Draw_1x1_NonZero)
         rp.colorTargets[0] = hdr;
         rp.colorTargetCount = 1;
         rp.clearColor[0] = true;
-        rp.clearColorValue[0][0] = 4.0f;
-        rp.clearColorValue[0][1] = 2.0f;
-        rp.clearColorValue[0][2] = 1.0f;
-        rp.clearColorValue[0][3] = 1.0f;
+        rp.clearColorValue[0].r = 4.0f;
+        rp.clearColorValue[0].g = 2.0f;
+        rp.clearColorValue[0].b = 1.0f;
+        rp.clearColorValue[0].a = 1.0f;
         rp.colorStoreOp[0] = RenderPassDesc::StoreOp::Store;
         cl->BeginRenderPass(rp);
         cl->SetViewport(0, 0, 1, 1);

@@ -123,7 +123,7 @@ TEST_F(EditorTerrainCreation, ATerrainSwitchesTheTemplateGroundOffInOneUndoStepT
     EXPECT_EQ(volumes, 1);
 
     EXPECT_EQ(Undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(Undo.PeekUndoName(), "Create Terrain");
+    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Create Terrain");
     EXPECT_FALSE(IsOn(ground));
     EXPECT_TRUE(World.IsValid(ground)) << "the placeholder stays in the scene";
     EXPECT_EQ(Editor::TestStubs::LastSceneViewNotice(), "Floor is switched off so it does not cover the terrain.");
@@ -153,7 +153,8 @@ TEST_F(EditorTerrainCreation, ANewTerrainIsFlatWithNoGeneratedNoise)
     int noises = 0;
     World.Query<ECS::Read<Components::TerrainNoiseEffect>>().Each([&](const Components::TerrainNoiseEffect&) { ++noises; });
     EXPECT_EQ(noises, 0);
-    EXPECT_FALSE(TerrainECS::FindGeneratedNoiseVolume(World).IsValid());
+    EXPECT_FALSE(
+        TerrainECS::FindGeneratedNoiseVolume(World, TerrainECS::GeneratedNoiseCandidates::SwitchedOn).IsValid());
 }
 
 // The notice's "Turn on" switches the ground back on as an undo step of its own, and the terrain stays.
@@ -168,7 +169,7 @@ TEST_F(EditorTerrainCreation, TheNoticeTurnsTheGroundBackOnInItsOwnUndoStep)
     EXPECT_TRUE(IsOn(ground));
     EXPECT_TRUE(World.IsValid(terrain));
     EXPECT_EQ(Undo.GetUndoCount(), 2u);
-    EXPECT_STREQ(Undo.PeekUndoName(), "Switch Floor on");
+    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Switch Floor on");
 
     Undo.Undo();
     EXPECT_FALSE(IsOn(ground));

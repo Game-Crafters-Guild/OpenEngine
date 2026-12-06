@@ -92,7 +92,7 @@ export interface QuaternionView {
 
 /**
  * The entity's Transform, local to its parent (world space for a root entity). Each
- * property reads the engine's matrix on access; nothing is cached.
+ * property reads the engine's position (doubles) and basis (floats) on access; nothing is cached.
  */
 export interface TransformView {
     /** Meters. */
@@ -157,8 +157,13 @@ export interface AnimationView {
 
 /** A handle on one engine entity. */
 export interface Entity {
-    /** The engine's entity id. */
-    readonly id: number;
+    /**
+     * The entity's text, "index:version" in decimal (for example "5123:1"): the form the engine's
+     * logs and error messages use. Compare entities as objects or by this text, never as numbers.
+     */
+    readonly id: string;
+    /** The same text as `id`. */
+    toString(): string;
     /** The entity's name, or '' when it has none. */
     readonly name: string;
     readonly transform: TransformView;
@@ -280,14 +285,30 @@ export interface QueryChunk {
      * `values` is the engine's own memory, and assigning to it changes the entities. For a
      * component it reads, `values` is a copy. Valid until the callback returns or calls into the
      * engine. The field must hold floats (`Float`, `Vec2`, `Vec3`, `Vec4`, `Quat`, `Color`, `Mat4`;
-     * a `Mat4` is column-major).
+     * a `Mat4` and a Transform's `basis` are column-major). A `Double` field, and a `WorldPosition`
+     * such as a Transform's `position`, is read with `doubles`.
      */
     floats(component: ComponentType, field: string): FloatColumn;
+    /**
+     * The field `field` of `component` for every entity in the chunk, as 64-bit floats, laid out
+     * and valid as `floats` gives them. The field must hold doubles: a `Double`, or a `WorldPosition`
+     * (three doubles, x, y, z) such as a Transform's `position`. The values keep their full precision.
+     */
+    doubles(component: ComponentType, field: string): DoubleColumn;
 }
 
 /** Floats strided across a chunk's entities (`QueryChunk.floats`). */
 export interface FloatColumn {
     readonly values: Float32Array;
+    /** The index of entity 0's first element. */
+    readonly offset: number;
+    /** Elements from one entity's field to the next's. */
+    readonly stride: number;
+}
+
+/** Doubles strided across a chunk's entities (`QueryChunk.doubles`). */
+export interface DoubleColumn {
+    readonly values: Float64Array;
     /** The index of entity 0's first element. */
     readonly offset: number;
     /** Elements from one entity's field to the next's. */

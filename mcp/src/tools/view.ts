@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
-import { vec3Tuple } from "../schema.js";
+import { entityHandle, vec3Tuple } from "../schema.js";
 import { proxyTool } from "./proxy.js";
 
 export const tools: ToolDef[] = [
@@ -26,7 +26,7 @@ export const tools: ToolDef[] = [
     category: "view",
     description: "Set the editor scene view camera. Omitted fields keep current values.",
     schema: {
-      position: vec3Tuple().optional().describe("Camera position [x, y, z]"),
+      position: vec3Tuple().optional().describe("Camera world position [x, y, z] in meters, kept in doubles"),
       yawDeg: z.coerce.number().optional().describe("Yaw in degrees (rotation around Y axis)"),
       pitchDeg: z.coerce.number().optional().describe("Pitch in degrees (up/down tilt)"),
       distance: z.coerce.number().optional().describe("Orbit distance from pivot"),
@@ -38,7 +38,7 @@ export const tools: ToolDef[] = [
     category: "view",
     description: "Smoothly animate the editor camera to a target pose using interpolation. Same params as set_camera plus optional durationSec.",
     schema: {
-      position: vec3Tuple().optional().describe("Target position [x, y, z]"),
+      position: vec3Tuple().optional().describe("Target world position [x, y, z] in meters, kept in doubles"),
       yawDeg: z.coerce.number().optional().describe("Target yaw in degrees"),
       pitchDeg: z.coerce.number().optional().describe("Target pitch in degrees"),
       distance: z.coerce.number().optional().describe("Target orbit distance"),
@@ -51,8 +51,8 @@ export const tools: ToolDef[] = [
     category: "view",
     description: "Point the scene camera at a world position or entity. Computes position/rotation from direction and distance.",
     schema: {
-      entityId: z.coerce.number().optional().describe("Entity to look at (uses its Position component)"),
-      target: vec3Tuple().optional().describe("World position [x, y, z] to look at (alternative to entityId)"),
+      entityId: entityHandle().optional().describe("Entity to look at (uses its Position component)"),
+      target: vec3Tuple().optional().describe("World position [x, y, z] in meters to look at, kept in doubles (alternative to entityId)"),
       direction: vec3Tuple().optional().describe("Direction FROM camera TO target [x, y, z] (default: front-right-above)"),
       distance: z.coerce.number().optional().describe("Distance from target (default: 5)"),
     },

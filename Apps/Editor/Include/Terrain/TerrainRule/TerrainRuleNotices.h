@@ -28,7 +28,7 @@ namespace GameEngine::Editor
 // is several hundred pixels away from it.
 
 // The effect writes nothing because it has no rows. Appended under the effect
-// header; it names the Add Rule button and the Replace Rules control that fix it.
+// header; it names the Add Rule button that fixes it.
 void AddSurfaceRulesEmptyNotice(UIElement* parent, uint32 ruleCount);
 
 // On a planet the rows do not paint the ground. The notice says so, says that they are saved,

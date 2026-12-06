@@ -1,28 +1,6 @@
-// Phase 15 — Editor skinned-mesh spawn-flow contract tests.
-//
-// The user-reported bug ("BusinessMale.fbx + A_Walk_F_Masc.fbx animates
-// broken in the live editor") could have any of three root causes:
-//   1. The drag-FBX-into-scene spawn flow doesn't add the components a
-//      skinned animator needs (Transform / SkinnedMeshRenderer /
-//      SkeletonRef / AnimatorRef).
-//   2. The clip-assignment path in the AnimatorRef inspector doesn't
-//      flip ClipIndex on the right entities.
-//   3. The cross-rig auto-bootstrap path (Phase 2a) doesn't fire when
-//      the source clip's skeleton diverges from the target's bone naming.
-//
-// `ModelAssetHumanoidPostLoadTests` covers the sidecar generation that
-// gates (3). `HumanoidRetargetSystemTests` covers the runtime evaluation
-// that depends on (3). `HumanoidRetargetRealAssetTests` covers the math
-// end-to-end on real assets. This file fills the (1)+(2) gap: a headless
-// integration check that `ModelEntityFactory::CreateFromModel` — the
-// shared helper used by SceneViewPanel drag-drop, HierarchyPanel,
-// asset-browser previews, and the Polyhaven download manager — produces
-// the correct ECS shape for skinned models. And that an AnimatorRef
-// clip assignment is non-destructive to SkeletonRef + SkinnedMeshRenderer.
-//
-// Skip-gated: when `Assets/Models/FBXTest/BusinessMale.fbx` isn't present
-// or no Vulkan device is available, every test SUCCEED()s with a
-// diagnostic. CI without the Synty fixture or without GPU exits clean.
+// ModelEntityFactory::CreateFromModel gives every skinned submesh a Transform, a SkinnedMeshRenderer, a SkeletonRef
+// and an AnimatorRef, and a clip assignment keeps them. The character and the walk come from FbxTestFiles.h; every
+// test skips when no Vulkan device is available.
 
 #include <gtest/gtest.h>
 
@@ -51,6 +29,8 @@
 #include <filesystem>
 #include <memory>
 
+#include "FbxTestFiles.h"
+#include "HumanoidRetargetTestUtils.h"
 #include "TestDeviceHelper.h"
 #include "StagedTestPaths.h"
 
@@ -60,9 +40,6 @@ namespace GERender = GameEngine::Engine::Renderer;
 
 namespace
 {
-
-constexpr const char* kBusinessMaleRel = "Assets/Models/FBXTest/BusinessMale.fbx";
-constexpr const char* kWalkClipRel     = "Assets/Models/FBXTest/A_Walk_F_Masc.fbx";
 
 std::filesystem::path StagedRoot()
 {
@@ -75,13 +52,6 @@ class EditorSkinnedSpawnFixture : public ::testing::Test
     void SetUp() override
     {
         m_StagedRoot     = StagedRoot();
-        m_FixtureDir   = m_StagedRoot / "Assets/Models/FBXTest";
-        m_BusinessMale = m_StagedRoot / kBusinessMaleRel;
-        m_WalkClip     = m_StagedRoot / kWalkClipRel;
-
-        std::error_code ec;
-        m_HasFixtures = std::filesystem::exists(m_BusinessMale, ec) && !ec
-                      && std::filesystem::exists(m_WalkClip, ec) && !ec;
 
         m_Device = CreateVulkanDeviceFast();
         if (!m_Device)
@@ -94,25 +64,30 @@ class EditorSkinnedSpawnFixture : public ::testing::Test
         m_RenderServices = std::make_unique<GERender::RenderServices>();
         ASSERT_TRUE(m_RenderServices->Initialize(m_Device.get()));
 
-        if (m_HasFixtures)
-        {
-            m_AssetManager = std::make_unique<AssetManager>();
-            ASSERT_TRUE(m_AssetManager->Initialize());
+        std::error_code error;
+        m_ProjectDir = std::filesystem::temp_directory_path() / ("GE_SkinnedSpawn_" + GUID::Generate().ToString());
+        ASSERT_TRUE(std::filesystem::create_directories(m_ProjectDir, error)) << m_ProjectDir.string();
+        m_Character = m_ProjectDir / "Character.fbx";
+        m_WalkClip = m_ProjectDir / "Walk.fbx";
+        ASSERT_TRUE(TestFiles::WriteTestFile(m_Character, TestFiles::SkinnedHumanoidFbx(TestFiles::kFbxTargetHumanoid)));
+        ASSERT_TRUE(TestFiles::WriteTestFile(m_WalkClip, TestFiles::WalkingHumanoidFbx(TestFiles::kFbxSourceHumanoid)));
 
-            AssetSourceDesc projectSrc;
-            projectSrc.Alias            = std::string(kAssetSourceAliasProject);
-            projectSrc.Root             = m_FixtureDir;
-            projectSrc.DerivedIdentity  = true;
-            projectSrc.Priority         = 100;
-            ASSERT_TRUE(m_AssetManager->RegisterSource(projectSrc));
+        m_AssetManager = std::make_unique<AssetManager>();
+        ASSERT_TRUE(m_AssetManager->Initialize());
 
-            AssetSourceDesc editorSrc;
-            editorSrc.Alias            = std::string(kAssetSourceAliasEditor);
-            editorSrc.Root             = m_StagedRoot / "Apps/Editor/Assets";
-            editorSrc.DerivedIdentity  = true;
-            editorSrc.Priority         = 50;
-            ASSERT_TRUE(m_AssetManager->RegisterSource(editorSrc));
-        }
+        AssetSourceDesc projectSource;
+        projectSource.Alias            = std::string(kAssetSourceAliasProject);
+        projectSource.Root             = m_ProjectDir;
+        projectSource.DerivedIdentity  = true;
+        projectSource.Priority         = 100;
+        ASSERT_TRUE(m_AssetManager->RegisterSource(projectSource));
+
+        AssetSourceDesc editorSource;
+        editorSource.Alias            = std::string(kAssetSourceAliasEditor);
+        editorSource.Root             = m_StagedRoot / "Assets"; // SkeletonProfiles/ holds the profile PostLoad reads
+        editorSource.DerivedIdentity  = true;
+        editorSource.Priority         = 50;
+        ASSERT_TRUE(m_AssetManager->RegisterSource(editorSource));
     }
 
     void TearDown() override
@@ -123,26 +98,28 @@ class EditorSkinnedSpawnFixture : public ::testing::Test
             m_RenderServices->Shutdown();
         if (m_Device)
             m_Device->Shutdown();
+        std::error_code error;
+        if (!m_ProjectDir.empty())
+            std::filesystem::remove_all(m_ProjectDir, error);
     }
 
-    SharedPtr<ModelAsset> LoadModelSync(const std::filesystem::path& abs)
+    SharedPtr<ModelAsset> LoadModelSync(const std::filesystem::path& modelPath)
     {
-        const GUID guid = m_AssetManager->ResolveAssetGuid(abs);
+        const GUID guid = m_AssetManager->ResolveAssetGuid(modelPath);
         if (guid.IsNull()) return nullptr;
         auto fut = m_AssetManager->LoadAssetAsync(guid);
         return std::dynamic_pointer_cast<ModelAsset>(fut.get());
     }
 
-    GUID ResolveGuid(const std::filesystem::path& abs)
+    GUID ResolveGuid(const std::filesystem::path& modelPath)
     {
-        return m_AssetManager->ResolveAssetGuid(abs);
+        return m_AssetManager->ResolveAssetGuid(modelPath);
     }
 
     std::filesystem::path m_StagedRoot;
-    std::filesystem::path m_FixtureDir;
-    std::filesystem::path m_BusinessMale;
+    std::filesystem::path m_ProjectDir;
+    std::filesystem::path m_Character;
     std::filesystem::path m_WalkClip;
-    bool m_HasFixtures = false;
     bool m_HasGPU = false;
     std::unique_ptr<AssetManager> m_AssetManager;
     std::unique_ptr<Rendering::IDevice> m_Device;
@@ -157,14 +134,12 @@ class EditorSkinnedSpawnFixture : public ::testing::Test
 // SkeletonRef -> SkinningUploadSystem can't find the runtime; no
 // SkinnedMeshRenderer -> the CPU-skinned bind-pose mesh draws instead
 // of the GPU-skinned animated mesh).
-TEST_F(EditorSkinnedSpawnFixture, BusinessMaleSpawn_ProducesAllSkinnedComponents)
+TEST_F(EditorSkinnedSpawnFixture, SkinnedCharacterSpawn_ProducesAllSkinnedComponents)
 {
     if (!m_HasGPU)
         GTEST_SKIP() << "No Vulkan device available";
-    if (!m_HasFixtures)
-        GTEST_SKIP() << "Synty FBX fixtures not present; skipping.";
 
-    auto model = LoadModelSync(m_BusinessMale);
+    auto model = LoadModelSync(m_Character);
     ASSERT_NE(model, nullptr);
     ASSERT_EQ(model->GetState(), AssetState::Loaded);
     ASSERT_GT(model->GetMeshCount(), 0u);
@@ -173,26 +148,25 @@ TEST_F(EditorSkinnedSpawnFixture, BusinessMaleSpawn_ProducesAllSkinnedComponents
     bool anySkinned = false;
     for (uint32 i = 0; i < model->GetMeshCount(); ++i)
         if (model->GetMesh(i).IsSkinned()) { anySkinned = true; break; }
-    ASSERT_TRUE(anySkinned) << "BusinessMale.fbx must contain at least one skinned mesh";
+    ASSERT_TRUE(anySkinned) << "The character must contain at least one skinned mesh";
 
     ECS::World world;
 
-    const GUID modelGuid = ResolveGuid(m_BusinessMale);
+    const GUID modelGuid = ResolveGuid(m_Character);
     ASSERT_FALSE(modelGuid.IsNull());
 
-    // Drive the same helper that SceneViewPanel / HierarchyPanel /
-    // AssetBrowser / Polyhaven download manager all call.
+    // The helper that the editor's spawn paths call (scene view drop, hierarchy, asset browser).
     auto result = GERender::ModelEntityFactory::CreateFromModel(
-        *m_RenderServices, world, *model, modelGuid, "BusinessMale_Test");
+        *m_RenderServices, world, *model, modelGuid, "Character_Test");
 
     ASSERT_TRUE(result.IsValid());
     ASSERT_TRUE(result.skinned)
-        << "ModelEntityResult.skinned must be true for a skinned BusinessMale";
+        << "ModelEntityResult.skinned must be true for a skinned character";
     ASSERT_FALSE(result.submeshEntities.empty());
 
     // Walk every skinned submesh entity and check the four required
-    // components. We allow non-skinned submeshes to coexist (rare for
-    // BusinessMale, but the contract is "skinned submeshes get the
+    // components. We allow non-skinned submeshes to coexist (the written
+    // character has none, but the contract is "skinned submeshes get the
     // animation components"; non-skinned submeshes get MeshRenderer only).
     bool foundSkinnedSubmesh = false;
     uint32 skinnedRuntimeId = 0;
@@ -261,23 +235,21 @@ TEST_F(EditorSkinnedSpawnFixture, ClipAssignment_PreservesSkeletonAndMesh)
 {
     if (!m_HasGPU)
         GTEST_SKIP() << "No Vulkan device available";
-    if (!m_HasFixtures)
-        GTEST_SKIP() << "Synty FBX fixtures not present; skipping.";
 
-    auto model = LoadModelSync(m_BusinessMale);
+    auto model = LoadModelSync(m_Character);
     ASSERT_NE(model, nullptr);
 
     // Ensure the source clip is loaded so ClipStore has it.
     auto walkSrc = LoadModelSync(m_WalkClip);
     ASSERT_NE(walkSrc, nullptr);
     ASSERT_FALSE(walkSrc->GetEmbeddedClipGuids().empty())
-        << "A_Walk_F_Masc.fbx must produce at least one embedded clip GUID";
+        << "The walk must produce at least one embedded clip GUID";
 
     ECS::World world;
-    const GUID modelGuid = ResolveGuid(m_BusinessMale);
+    const GUID modelGuid = ResolveGuid(m_Character);
 
     auto result = GERender::ModelEntityFactory::CreateFromModel(
-        *m_RenderServices, world, *model, modelGuid, "BusinessMale_Test");
+        *m_RenderServices, world, *model, modelGuid, "Character_Test");
     ASSERT_TRUE(result.IsValid());
 
     // Resolve the clip index the same way the inspector / IPC handler does.
@@ -334,8 +306,8 @@ TEST_F(EditorSkinnedSpawnFixture, ClipAssignment_PreservesSkeletonAndMesh)
 
 // Contract test: when the assigned clip's source skeleton differs from
 // the entity's target skeleton (cross-rig retargeting case), the model
-// MUST still spawn correctly with all components, AND a sidecar
-// (.humanoidrig.json) must exist for both source and target — those
+// MUST still spawn correctly with all components, AND both models must
+// keep their humanoid rigs (no rig file is written) — those
 // are the inputs the AnimationSystem auto-bootstrap reads on the next
 // frame to materialize a HumanoidRetargeterComponent.
 //
@@ -343,44 +315,31 @@ TEST_F(EditorSkinnedSpawnFixture, ClipAssignment_PreservesSkeletonAndMesh)
 // HumanoidRetargetSystemTests + the live MCP verification); we just
 // assert the upstream invariants the bootstrap depends on are met by
 // the spawn flow.
-TEST_F(EditorSkinnedSpawnFixture, CrossRigSpawn_SidecarsArePresent)
+TEST_F(EditorSkinnedSpawnFixture, CrossRigSpawn_ModelsKeepTheirRigs)
 {
     if (!m_HasGPU)
         GTEST_SKIP() << "No Vulkan device available";
-    if (!m_HasFixtures)
-        GTEST_SKIP() << "Synty FBX fixtures not present; skipping.";
 
-    // Load both target (BusinessMale) and source (A_Walk_F_Masc). After
-    // each ModelAsset::PostLoad, the corresponding humanoidrig sidecar
-    // must exist on disk — that is the sole input the auto-bootstrap
-    // reads to resolve the source rig.
-    auto target = LoadModelSync(m_BusinessMale);
+    // Load both target (the character) and source (the walk). After
+    // each ModelAsset::PostLoad, the model keeps its humanoid rig — the
+    // auto-bootstrap asks each model for it.
+    auto target = LoadModelSync(m_Character);
     ASSERT_NE(target, nullptr);
     auto source = LoadModelSync(m_WalkClip);
     ASSERT_NE(source, nullptr);
 
-    auto sidecarFor = [](const std::filesystem::path& p) {
-        auto sc = p;
-        sc.replace_extension();
-        sc += ".humanoidrig.json";
-        return sc;
-    };
-
-    std::error_code ec;
-    EXPECT_TRUE(std::filesystem::exists(sidecarFor(m_BusinessMale), ec))
-        << "Target rig sidecar must exist after PostLoad — "
-           "this is the auto-bootstrap entry point.";
-    EXPECT_TRUE(std::filesystem::exists(sidecarFor(m_WalkClip), ec))
-        << "Source rig sidecar must exist after PostLoad — "
-           "without it AnimationSystem auto-bootstrap drops the "
-           "cross-rig clip and the entity stays in T-pose.";
+    std::error_code error;
+    EXPECT_TRUE(target->GetHumanoidRig()) << "the target model keeps no rig: the auto-bootstrap asks the model for it";
+    EXPECT_TRUE(source->GetHumanoidRig()) << "the source model keeps no rig: the auto-bootstrap asks the model for it";
+    EXPECT_FALSE(std::filesystem::exists(TestUtils::SidecarFor(m_Character), error)) << "a model load wrote a rig file";
+    EXPECT_FALSE(std::filesystem::exists(TestUtils::SidecarFor(m_WalkClip), error)) << "a model load wrote a rig file";
 
     // Spawn the target and verify it has a SkeletonRef + AnimatorRef so
     // a clip assignment in the next frame can route through bootstrap.
     ECS::World world;
-    const GUID modelGuid = ResolveGuid(m_BusinessMale);
+    const GUID modelGuid = ResolveGuid(m_Character);
     auto result = GERender::ModelEntityFactory::CreateFromModel(
-        *m_RenderServices, world, *target, modelGuid, "BusinessMale_CrossRig");
+        *m_RenderServices, world, *target, modelGuid, "Character_CrossRig");
     ASSERT_TRUE(result.IsValid());
 
     bool anySkinnedHasComponents = false;

@@ -7,7 +7,6 @@
 #include <span>
 #include <string>
 #include <vector>
-#include <unordered_map>
 #include <cstdlib>
 #include <cstdint>
 #include <cstddef>
@@ -16,11 +15,15 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/NamedPushConstantWriter.h"
+#include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Materials/MaterialHelper.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "Types/FlatMap.h"
 #include "Logger/Logger.h"
+
+#include "KeptPassObjects.h"
 
 namespace GameEngine {
 namespace Rendering {
@@ -31,6 +34,9 @@ void CleanupSRGBEncodePassForDevice(IDevice* device);
 struct SRGBEncodeDeviceResources
 {
 	SamplerHandle sampler{INVALID_SAMPLER_HANDLE};
+	// The pipeline and its set 0 layout, made at the first declaration on this device.
+	GraphicsPipelineId pipelineId{};
+	DescriptorSetLayoutDesc set0{};
 };
 
 struct SRGBEncodeShaderBytes
@@ -246,7 +252,8 @@ BackbufferEncodeFacts GetBackbufferEncodeFacts()
 // encode-facts log gate below keys on the RGFrame stream instead: per-window
 // state has to key on something that is actually per-window.
 using DeviceKey = IDevice*;
-static std::unordered_map<DeviceKey, SRGBEncodeDeviceResources> g_SrgbEncodePerDevice;
+// FlatMap moves its records at an insert: hold no reference to a record across an insert.
+static FlatMap<DeviceKey, SRGBEncodeDeviceResources> g_SrgbEncodePerDevice;
 
 // Change gate for the backbuffer encode-facts log, keyed PER FRAME STREAM.
 //
@@ -273,7 +280,7 @@ struct LoggedEncodeFacts
 	float DitherLsb = -1.0f;
 	float DebandThreshold = -1.0f;
 };
-static std::unordered_map<const RenderGraph::RGFrame*, LoggedEncodeFacts> g_LoggedEncodeFactsPerFrame;
+static FlatMap<const RenderGraph::RGFrame*, LoggedEncodeFacts> g_LoggedEncodeFactsPerFrame;
 
 // Pass names that have already reported an encoded rescale. Keyed on the NAME
 // alone and not on the extents: a key carrying extents is unbounded, so an
@@ -321,28 +328,28 @@ static SRGBEncodeShaderBytes& GetSRGBEncodeShaderBytes(const IDevice& device)
 	return s;
 }
 
+static SRGBEncodeDeviceResources& GetSRGBEncodeDeviceResources(IDevice& device)
+{
+	if (SRGBEncodeDeviceResources* found = g_SrgbEncodePerDevice.Find(&device))
+		return *found;
+	// The device's GPU objects die at shutdown and at a rebuild after device loss;
+	// the cleanup drops this record then.
+	device.RegisterPerDeviceCacheCleanup(
+		"Passes.SRGBEncode",
+		[](IDevice* d)
+		{
+			CleanupSRGBEncodePassForDevice(d);
+		});
+	return g_SrgbEncodePerDevice.GetOrInsert(&device);
+}
+
 static SamplerHandle GetOrCreateSRGBEncodeSampler(IDevice* device)
 {
 	if (!device)
 	{
 		return {};
 	}
-	auto [it, inserted] = g_SrgbEncodePerDevice.try_emplace(device);
-	if (inserted)
-	{
-		// Drop this per-device cache whenever the device's GPU objects die —
-		// shutdown OR an in-place rebuild after device loss. The cached sampler
-		// belongs to one VkDevice; a rebuild destroys it while leaving this
-		// IDevice* key alive, so the cache would keep serving a dead handle.
-		device->RegisterPerDeviceCacheCleanup(
-			"Passes.SRGBEncode",
-			[](IDevice* d)
-			{
-				CleanupSRGBEncodePassForDevice(d);
-			});
-	}
-
-	auto& res = it->second;
+	auto& res = GetSRGBEncodeDeviceResources(*device);
 	if (res.sampler.IsValid())
 		return res.sampler;
 
@@ -363,17 +370,13 @@ void CleanupSRGBEncodePassForDevice(IDevice* device)
 	if (!device)
 		return;
 
-	auto it = g_SrgbEncodePerDevice.find(device);
-	if (it == g_SrgbEncodePerDevice.end())
+	SRGBEncodeDeviceResources* found = g_SrgbEncodePerDevice.Find(device);
+	if (!found)
 		return;
 
-	SRGBEncodeDeviceResources& res = it->second;
-	if (res.sampler.IsValid())
-	{
-		device->DestroySampler(res.sampler);
-		res.sampler = SamplerHandle{};
-	}
-	g_SrgbEncodePerDevice.erase(it);
+	if (found->sampler.IsValid())
+		device->DestroySampler(found->sampler);
+	g_SrgbEncodePerDevice.Erase(device);
 
 	// The log gate keys on frame streams, which have no device affinity to
 	// unwind here (windows share one device). Device teardown and rebuild are
@@ -381,11 +384,68 @@ void CleanupSRGBEncodePassForDevice(IDevice* device)
 	// the first encode after a device rebuild logs its facts once again, which
 	// is what a diagnostic wants. Entries are a few bytes and only ever one per
 	// live presented target, so nothing accumulates in between.
-	g_LoggedEncodeFactsPerFrame.clear();
+	g_LoggedEncodeFactsPerFrame.Clear();
 	// Same reasoning, same reset point: an encoded rescale that survives a device
 	// rebuild is still a defect, and a latch that outlived the device would hide
 	// it for the rest of the process.
 	g_ReportedRescalePasses.clear();
+}
+
+GraphicsPipelineId GetOrCreateSRGBEncodePipeline(IDevice& device)
+{
+	SRGBEncodeDeviceResources& res = GetSRGBEncodeDeviceResources(device);
+	if (res.pipelineId.IsValid())
+		return res.pipelineId;
+	const auto& shaders = GetSRGBEncodeShaderBytes(device);
+	if (shaders.vs.empty() || shaders.fs.empty())
+		return {};
+
+	// Layout + push-constant block derived from the shaderpkg's reflection meta.
+	// Kept only on success: a failure tries again at the next declaration.
+	GraphicsPipelineDesc gd{};
+	gd.Kind = GraphicsPipelineKind::VertexFragment;
+	gd.VertexShader = std::make_shared<const std::vector<uint8_t>>(shaders.vs);
+	gd.PixelShader = std::make_shared<const std::vector<uint8_t>>(shaders.fs);
+	gd.Topology = PrimitiveTopology::TriangleList;
+	gd.Rasterization.cullMode = CullModeFlagBits::None;
+	gd.Rasterization.frontFace = FrontFace::CounterClockwise;
+	gd.DepthStencil.depthTestEnable = false;
+	gd.DepthStencil.depthWriteEnable = false;
+	DynamicStateInfo dyn{};
+	dyn.states.push_back(DynamicState::Viewport);
+	dyn.states.push_back(DynamicState::Scissor);
+	gd.DynamicState = std::move(dyn);
+	gd.DebugName = "SRGBEncode.Pipeline";
+	DescriptorSetLayoutDesc set0{};
+	{
+		std::string metaErr;
+		if (!MaterialHelper::ApplyShaderMetaToGraphicsDesc(
+				device, shaders.meta, gd, MaterialBuilder::MergeMode::Auto, {true, 128},
+				[&](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
+				{
+					if (setIndex == 0)
+						set0 = dsl;
+				},
+				&metaErr))
+		{
+			static bool s_WarnedMeta = false;
+			if (!s_WarnedMeta)
+			{
+				s_WarnedMeta = true;
+				Logger::Log::Warning("SRGBEncodePass: shader meta rejected ({})", metaErr);
+			}
+			return {};
+		}
+	}
+	const GraphicsPipelineId pipelineId = device.InternGraphicsPipeline(std::move(gd));
+	if (pipelineId.IsValid())
+	{
+		// The record keeps this id until the device cleanup, so a pipeline cache clear must not free it.
+		device.GetMutablePipelineCache().PinGraphicsPipeline(pipelineId);
+		res.pipelineId = pipelineId;
+		res.set0 = std::move(set0);
+	}
+	return pipelineId;
 }
 
 RenderGraph::RGPass AddSRGBEncodePassRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture src, RenderGraph::RGTexture dst,
@@ -424,45 +484,7 @@ RenderGraph::RGPass AddSRGBEncodePassRG(RenderGraph::RGFrame& frame, RenderGraph
 	const auto& shaders = GetSRGBEncodeShaderBytes(*device);
 	if (shaders.vs.empty() || shaders.fs.empty())
 		return {};
-
-	// Layout + push-constant block derived from the shaderpkg's reflection meta.
-	// Interned per device; the per-frame cost is the variant-cache hit.
-	GraphicsPipelineDesc gd{};
-	gd.Kind = GraphicsPipelineKind::VertexFragment;
-	gd.VertexShader = std::make_shared<const std::vector<uint8_t>>(shaders.vs);
-	gd.PixelShader = std::make_shared<const std::vector<uint8_t>>(shaders.fs);
-	gd.Topology = PrimitiveTopology::TriangleList;
-	gd.Rasterization.cullMode = CullModeFlagBits::None;
-	gd.Rasterization.frontFace = FrontFace::CounterClockwise;
-	gd.DepthStencil.depthTestEnable = false;
-	gd.DepthStencil.depthWriteEnable = false;
-	DynamicStateInfo dyn{};
-	dyn.states.push_back(DynamicState::Viewport);
-	dyn.states.push_back(DynamicState::Scissor);
-	gd.DynamicState = std::move(dyn);
-	gd.DebugName = "SRGBEncode.Pipeline";
-	DescriptorSetLayoutDesc set0{};
-	{
-		std::string metaErr;
-		if (!MaterialHelper::ApplyShaderMetaToGraphicsDesc(
-				*device, shaders.meta, gd, MaterialBuilder::MergeMode::Auto, {true, 128},
-				[&](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
-				{
-					if (setIndex == 0)
-						set0 = dsl;
-				},
-				&metaErr))
-		{
-			static bool s_WarnedMeta = false;
-			if (!s_WarnedMeta)
-			{
-				s_WarnedMeta = true;
-				Logger::Log::Warning("SRGBEncodePass: shader meta rejected ({})", metaErr);
-			}
-			return {};
-		}
-	}
-	const GraphicsPipelineId pipelineId = device->InternGraphicsPipeline(std::move(gd));
+	const GraphicsPipelineId pipelineId = GetOrCreateSRGBEncodePipeline(*device);
 	if (!pipelineId.IsValid())
 		return {};
 
@@ -649,7 +671,7 @@ RenderGraph::RGPass AddSRGBEncodePassRG(RenderGraph::RGFrame& frame, RenderGraph
 		g_BackbufferDebandThresholdLsb.store(effectiveDebandLsb, std::memory_order_relaxed);
 		g_BackbufferOutEncoding.store(pc.outEncoding, std::memory_order_relaxed);
 		g_BackbufferDitherLsb.store(pc.ditherLsb, std::memory_order_relaxed);
-		LoggedEncodeFacts& logged = g_LoggedEncodeFactsPerFrame[&frame];
+		LoggedEncodeFacts& logged = g_LoggedEncodeFactsPerFrame.GetOrInsert(&frame);
 		if (pc.outEncoding != logged.Encoding || pc.ditherLsb != logged.DitherLsb ||
 		    pc.debandThreshold != logged.DebandThreshold)
 		{
@@ -737,7 +759,7 @@ RenderGraph::RGPass AddSRGBEncodePassRG(RenderGraph::RGFrame& frame, RenderGraph
 			ops.Store = RenderGraph::RGStoreOp::Store;
 			p.AttachColor(0, dst, ops);
 		},
-		[pipelineId, src, set0, pcw, linearColorBinding = shaders.linearColorBinding, w, h](RenderGraph::RGContext& ctx)
+		[pipelineId, src, pcw, linearColorBinding = shaders.linearColorBinding, w, h](RenderGraph::RGContext& ctx)
 		{
 			auto* cl = ctx.Cmd;
 			auto* dev = ctx.GetDevice();
@@ -775,7 +797,7 @@ RenderGraph::RGPass AddSRGBEncodePassRG(RenderGraph::RGFrame& frame, RenderGraph
 						 .Texture = srcTex,
 						 .Sampler = sampler};
 			const DescriptorSetHandle ds = dev->GetOrCreateDescriptorSet(
-				set0, std::span(&write, linearColorBinding ? 1u : 0u), "SRGBEncode.DS0");
+				GetSRGBEncodeDeviceResources(*dev).set0, std::span(&write, linearColorBinding ? 1u : 0u), "SRGBEncode.DS0");
 			if (!ds.IsValid())
 				return;
 			cl->BindDescriptorSet(0, ds, pipeline);

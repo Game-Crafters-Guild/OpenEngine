@@ -2,7 +2,9 @@
 
 #include "Components/Markup/Markup.h"
 #include "ECS/Entity.h"
+#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector2.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <optional>
@@ -18,11 +20,14 @@ class World;
 namespace GameEngine::MarkupECS
 {
 
-// Where a mark-up covers the ground, on the world's ground plane (x, z) in meters: a ring
+// Where a mark-up covers the ground, on the ground plane (x, z) in meters from Anchor: a ring
 // (a region's base outline, a box's outline from above), or a circle (a sphere's) when the
 // ring is empty. Heights are ignored: a sphere 50 m up marks the circle beneath it.
 struct MarkupFootprint
 {
+    // The frame's origin: the mark-up's WorldPosition::FrameAnchor, or its region's for a member
+    // (MarkupRegionArea). It is 0 within 16,384 m of the origin, where the values are 32-bit world values.
+    Mathematics::WorldPosition Anchor{};
     std::vector<Mathematics::Vector2> Ring; // counter-clockwise for a box; a region's as authored
     Mathematics::Vector2 Center{};          // a circle's center
     float32 Radius = 0.0f;                  // a circle's radius
@@ -30,8 +35,10 @@ struct MarkupFootprint
     Mathematics::Vector2 Max{};
 
     bool IsCircle() const { return Ring.empty(); }
-    // Even-odd over the ring, or within the circle (its edge included).
-    bool Contains(const Mathematics::Vector2& point) const;
+    // Even-odd over the ring, or within the circle (its edge included), at the world point's (x, z).
+    bool Contains(const Mathematics::WorldPosition& point) const;
+    /// This footprint in the frame of `anchor`: its values move by the anchors' difference.
+    MarkupFootprint InFrameOf(const Mathematics::WorldPosition& anchor) const;
 };
 
 // The footprint of a mark-up with a shape, placed by its WorldTransform: a region's base
@@ -55,7 +62,9 @@ struct MarkupFootprintKey
         Region,
     };
     Kind Shape = Kind::None;
-    float32 Matrix[16] = {};
+    // The placement: the frame's anchor (WorldPosition::FrameAnchor) and the matrix relative to it.
+    Mathematics::WorldPosition Anchor{};
+    Mathematics::Matrix4x4 FrameMatrix{};
     uint32 SplineIndex = 0;
     uint32 SplineGeneration = 0;
     uint64 SplineVersion = 0;
@@ -65,10 +74,9 @@ struct MarkupFootprintKey
 
 MarkupFootprintKey ReadMarkupFootprintKey(const ECS::World& world, ECS::EntityHandle entity);
 
-// A region's area: its base outline and its members' footprints. Inside = (the base or any
-// Include member) and not any Exclude member. A member region contributes its base outline
-// only, so nothing recurses and no cycle can form; a member that is no longer a live mark-up
-// with a shape (deleted, until undo revives its handle) is skipped.
+// A region's area: its base outline and its members' footprints, each in its own frame. Inside =
+// (the base or any Include member) and not any Exclude member. A member region adds its base
+// outline only; a member that is not a live mark-up with a shape is skipped.
 class MarkupRegionArea
 {
   public:
@@ -82,7 +90,7 @@ class MarkupRegionArea
     // None for an entity without a MarkupRegion or without a base outline.
     static std::optional<MarkupRegionArea> Read(const ECS::World& world, ECS::EntityHandle region);
 
-    bool Contains(const Mathematics::Vector2& point) const;
+    bool Contains(const Mathematics::WorldPosition& point) const;
     const MarkupFootprint& GetBase() const { return m_Base; }
     std::span<const Member> GetMembers() const { return m_Members; }
 

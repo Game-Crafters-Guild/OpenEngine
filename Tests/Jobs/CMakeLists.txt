@@ -33,6 +33,7 @@ set(JOB_SYSTEM_TEST_SOURCES
     LatencyBudgetTests.cpp
     QueueFairnessTests.cpp
     FrameJoinedCarrierTests.cpp
+    ForkSchedulingClassTests.cpp
     ParallelForTests.cpp
     TaskSlabPoolTests.cpp
     TaskQueueAllocationTests.cpp
@@ -157,16 +158,18 @@ endif()
 if(BUILD_MANAGED_HOTRELOAD)
 
 add_dependencies(HotReloadPipelineTests BuildManagedHotReload)
-else()
-# CompileServerEndToEnd / ScriptManager integration tests launch the resident
-# compile server from Managed/CompileServerHost/bin/<Config>/net10.0, preferring
-# the native configuration (CompileServerClient::FindHostPath). Without this
-# dependency a clean tree has no host DLL (StartServerForPipeName fails in every
-# end-to-end test) and a dev tree silently runs whatever stale host was built
-# last. CompileServerHost builds in $<CONFIG>, and only when its inputs changed.
-# BuildManagedHotReload already builds the host when enabled.
-add_dependencies(HotReloadPipelineTests CompileServerHost)
 endif()
+
+# The client starts the compile server only from beside the executable (FindStagedCompileServerHost), and this
+# exe has an output folder of its own that StageTestCompileServerHost does not reach. A target of its own, so the
+# suite meets the host of this build whether or not its exe relinks.
+add_custom_target(StageHotReloadPipelineCompileServerHost
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            "${CMAKE_SOURCE_DIR}/Managed/CompileServerHost/bin/$<CONFIG>/net10.0"
+            "$<TARGET_FILE_DIR:HotReloadPipelineTests>/Managed/CompileServerHost/bin/$<CONFIG>/net10.0"
+    COMMENT "Staging CompileServerHost beside HotReloadPipelineTests")
+add_dependencies(StageHotReloadPipelineCompileServerHost CompileServerHost)
+add_dependencies(HotReloadPipelineTests StageHotReloadPipelineCompileServerHost)
 
 add_dependencies(HotReloadPipelineTests BuildManagedInteropTests)
 # Managed CoreBridge tests (NUnit)
@@ -214,33 +217,6 @@ set_tests_properties(ManagedCoreBridgeTests PROPERTIES
 # The managed interop target and its test double are declared before Jobs/.
 get_filename_component(DOTNET_DIR "${DOTNET_EXECUTABLE}" DIRECTORY)
 
-# The generated C# bindings against the real GameEngine.Native, in-process (Managed/BindingTests):
-# the build copies the engine's own GameEngine.Native and Engine beside the test assembly, where the
-# bindings load them first, and the vcpkg runtime the test executables stage is on PATH.
-if(TARGET GameEngine.Native)
-  # The physics scene the tests step (bodies, entities, the world's shutdown), on the same Engine.
-  add_library(BindingTestScene SHARED ${CMAKE_SOURCE_DIR}/Tests/ScriptBindings/BindingTestScene.cpp)
-  target_link_libraries(BindingTestScene PRIVATE Engine)
-  set_target_properties(BindingTestScene PROPERTIES FOLDER "Tests")
-  add_custom_target(BuildManagedBindingTests ALL
-      COMMAND ${DOTNET_EXECUTABLE} build ${CMAKE_SOURCE_DIR}/Managed/BindingTests/BindingTests.csproj -c ${GE_MANAGED_TEST_CFG}
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:GameEngine.Native> $<TARGET_FILE:Engine>
-              $<TARGET_FILE:BindingTestScene>
-              ${CMAKE_SOURCE_DIR}/Managed/BindingTests/bin/${GE_MANAGED_TEST_CFG}/net10.0
-      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-      COMMENT "Building the managed binding tests")
-  add_dependencies(BuildManagedBindingTests GameEngine.Native BindingTestScene AbiNativeSmokeTest)
-  # The same CS2012 serialization as the other managed test builds: they share csprojs.
-  add_dependencies(BuildManagedBindingTests BuildManagedCoreBridgeTests)
-  add_test(NAME ManagedBindingTests
-      COMMAND ${DOTNET_EXECUTABLE} test ${CMAKE_SOURCE_DIR}/Managed/BindingTests/BindingTests.csproj
-              -c ${GE_MANAGED_TEST_CFG} --no-build)
-  set_tests_properties(ManagedBindingTests PROPERTIES
-      TIMEOUT 120
-      WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-      ENVIRONMENT "DOTNET_ROLL_FORWARD=LatestPatch;DOTNET_ROOT=${DOTNET_DIR};PATH=${CMAKE_BINARY_DIR}/bin/$<CONFIG>/Tests;${DOTNET_DIR};$ENV{PATH}")
-endif()
-
 # Build and run a tiny managed smoke to validate DllImport resolution
 add_custom_target(ManagedInteropSmoke ALL
     COMMAND ${DOTNET_EXECUTABLE} build ${CMAKE_SOURCE_DIR}/Managed/InteropSmoke/InteropSmoke.csproj -c Debug
@@ -277,8 +253,8 @@ add_custom_command(TARGET ManagedInteropSmoke POST_BUILD
 
 # Stage the managed set HotReloadPipelineTests resolves from its executable
 # directory: PathResolver anchors CoreBridge/HotReload/runtimeconfig probing
-# there, and the compile-server integration tests reference the ABI assemblies
-# through the generated project's EngineBinDir (= this exe's directory).
+# there, and the compile-server integration tests reference the ABI and bindings
+# assemblies through the generated project's EngineBinDir (= this exe's directory).
 # BuildManagedInteropTests (a hard dependency above) builds every one of these
 # outputs via InteropTests' ProjectReferences, so the sources are guaranteed to
 # exist at POST_BUILD time — no configure-time EXISTS guards, which silently
@@ -294,11 +270,11 @@ if(WIN32)
             ${CMAKE_SOURCE_DIR}/Managed/Scripting.Runtime/bin/${_ge_managed_cfg}/GameEngine.Scripting.Runtime.dll
             ${CMAKE_SOURCE_DIR}/Managed/Scripting.Runtime/bin/${_ge_managed_cfg}/GameEngine.Scripting.ABI.dll
             ${CMAKE_SOURCE_DIR}/Managed/Scripting.Runtime/bin/${_ge_managed_cfg}/GameEngine.ECS.ABI.dll
+            ${CMAKE_SOURCE_DIR}/Managed/Scripting.Runtime/bin/${_ge_managed_cfg}/GameEngine.Scripting.Bindings.dll
             $<TARGET_FILE_DIR:HotReloadPipelineTests>
         COMMENT "Staging managed CoreBridge/HotReload/ABI set to HotReloadPipelineTests output")
 
-    # CompileServerEndToEnd.GeneratorErrorFailsCompile and
-    # GeneratorWarningKeepsCompileSuccessful point EngineBinDir at this exe's directory,
+    # The CompileServerEndToEnd generator tests point EngineBinDir at this exe's directory,
     # so without the generator they would exercise a generator-less server and pass for
     # the wrong reason. Built in the native configuration, not the managed test one
     # the set above uses.
@@ -345,6 +321,8 @@ target_link_libraries(AsyncHotReloadTests
 # targets copy those files into that directory concurrently; GameEngine.Native.dll
 # is staged by ge_stage_runtime_dependencies like any other imported library.
 add_dependencies(AsyncHotReloadTests StageCoreBridgeAndHotReload)
+# Its hot reloads compile through a compile server started from beside the executable.
+add_dependencies(AsyncHotReloadTests StageTestCompileServerHost)
 set_target_properties(AsyncHotReloadTests PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
@@ -427,18 +405,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND WIN32)
     target_compile_definitions(AsyncHotReloadTests PRIVATE _CRTDBG_MAP_ALLOC)
 endif()
 
-# Add thread sanitizer for supported compilers
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    option(ENABLE_THREAD_SANITIZER "Enable thread sanitizer" OFF)
-    if(ENABLE_THREAD_SANITIZER)
-        target_compile_options(JobSystemTests PRIVATE -fsanitize=thread)
-        target_link_options(JobSystemTests PRIVATE -fsanitize=thread)
-
-        target_compile_options(AsyncHotReloadTests PRIVATE -fsanitize=thread)
-        target_link_options(AsyncHotReloadTests PRIVATE -fsanitize=thread)
-    endif()
-endif()
-
 # Add address sanitizer for supported compilers
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     option(ENABLE_ADDRESS_SANITIZER "Enable address sanitizer" OFF)
@@ -508,6 +474,5 @@ add_custom_command(TARGET HotReloadPipelineTests POST_BUILD
 message(STATUS "  Integration Tests: AsyncHotReloadTests")
 message(STATUS "  Performance Benchmarks: HotReloadBenchmark")
 message(STATUS "  Run all tests: make run_async_hotreload_tests")
-message(STATUS "  Thread Sanitizer: ${ENABLE_THREAD_SANITIZER}")
 message(STATUS "  Address Sanitizer: ${ENABLE_ADDRESS_SANITIZER}")
 message(STATUS "  Coverage: ${ENABLE_COVERAGE}")

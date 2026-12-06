@@ -1,0 +1,12 @@
+<!-- One candidate of Find it: its file name, its folder, its version, why it does not fit, and Use.
+     The classes are the contract with AiAssistantProgramList.cpp; AiAssistantProgramList.css styles them. -->
+<UIElement class="setup-step-row">
+  <UIElement class="ai-setup-program-text">
+    <Label class="ai-setup-program-name" />
+    <Label class="ai-setup-program-folder" />
+    <Label class="ai-setup-program-version" />
+    <Label class="ai-setup-program-fix" />
+  </UIElement>
+  <Button class="small secondary ai-setup-program-use" text="Use" />
+  <Label class="ai-setup-program-in-use hidden" text="In use" />
+</UIElement>

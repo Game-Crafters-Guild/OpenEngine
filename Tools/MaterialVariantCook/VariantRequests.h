@@ -1,8 +1,14 @@
 #pragma once
 
 #include "Rendering/Materials/MaterialAlphaMode.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "Types/InlineVector.h"
 #include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <span>
 #include <string>
 #include <vector>
@@ -156,6 +162,90 @@ inline void ExpandSceneColorGrabVariants(std::vector<VariantRequest>& rows, bool
             continue;
         rows.push_back({row.Name + "-scene-grab", row.PassKeywords | MaterialKeyword::SceneColorGrab, row.VertexFlags});
     }
+}
+
+// The most keywords SkyLightTwinKeywords gives: the pass and its two sky light twins.
+inline constexpr std::size_t kMaxSkyLightTwinKeywords = 3;
+
+// `passKeywords` and, for an IBL pass that holds no sky light, its twins with SkyLightSphere and with
+// SkyLightFlatHeight: the keywords a color pass adds for a planet's sky light
+// (ImageBasedLightingFeature::DecideSkyLightPassKeyword). The cook does not know the scene, so it cooks both twins.
+inline InlineVector<Rendering::MaterialKeyword, kMaxSkyLightTwinKeywords> SkyLightTwinKeywords(
+    Rendering::MaterialKeyword passKeywords)
+{
+    using Rendering::MaterialKeyword;
+    constexpr MaterialKeyword kSkyLight = MaterialKeyword::SkyLightSphere | MaterialKeyword::SkyLightFlatHeight;
+    InlineVector<MaterialKeyword, kMaxSkyLightTwinKeywords> keywords;
+    keywords.PushBack(passKeywords);
+    if (!Rendering::HasKeyword(passKeywords, MaterialKeyword::IBL) ||
+        (passKeywords & kSkyLight) != MaterialKeyword::None)
+        return keywords;
+    keywords.PushBack(passKeywords | MaterialKeyword::SkyLightSphere);
+    keywords.PushBack(passKeywords | MaterialKeyword::SkyLightFlatHeight);
+    return keywords;
+}
+
+// Every IBL row again with each of its sky light twins (SkyLightTwinKeywords). A row the set already holds is not
+// added twice.
+inline void ExpandSkyLightVariants(std::vector<VariantRequest>& rows)
+{
+    using Rendering::MaterialKeyword;
+    const size_t count = rows.size();
+    for (size_t i = 0; i < count; ++i)
+    {
+        const auto row = rows[i];
+        for (const MaterialKeyword keywords : SkyLightTwinKeywords(row.PassKeywords))
+        {
+            if (keywords == row.PassKeywords)
+                continue;
+            const bool held = std::any_of(rows.begin(), rows.end(), [&row, keywords](const VariantRequest& other) {
+                return other.PassKeywords == keywords && other.VertexFlags == row.VertexFlags;
+            });
+            const char* suffix =
+                Rendering::HasKeyword(keywords, MaterialKeyword::SkyLightSphere) ? "-sphere" : "-flat-height";
+            if (!held)
+                rows.push_back({row.Name + suffix, keywords, row.VertexFlags});
+        }
+    }
+}
+
+// The name suffix of a row on the vertex layout `layout`: "+layout-0x" and the layout's bits in hex.
+inline std::string MeshLayoutSuffix(Rendering::VertexAttributeFlags layout)
+{
+    char digits[16];
+    const auto end = std::to_chars(std::begin(digits), std::end(digits), static_cast<uint32_t>(layout), 16).ptr;
+    return "+layout-0x" + std::string(digits, end);
+}
+
+// A row in each vertex bucket of the mesh table for every world pass key that `reaches` give
+// (ComposeWorldPassViewKeywords on each reached state) and that `rows` do not hold. The table's rows stay.
+inline void AddReachedWorldPassVariants(std::vector<VariantRequest>& rows,
+                                        std::span<const Rendering::WorldPassViewReach> reaches)
+{
+    using Rendering::VertexAttributeFlags;
+    struct Bucket
+    {
+        VertexAttributeFlags Flags;
+        const char* Suffix;
+    };
+    constexpr Bucket kBuckets[] = {{VertexAttributeFlags::StandardMesh, ""},
+                                   {VertexAttributeFlags::StandardMeshWithTangent, "+tangent"},
+                                   {VertexAttributeFlags::SkinnedMesh, "+skin"},
+                                   {VertexAttributeFlags::SkinnedMeshWithTangent, "+skin+tangent"}};
+    for (const Rendering::WorldPassViewReach& reach : reaches)
+        for (const Rendering::WorldPassViewState& state : Rendering::ReachedWorldPassViewStates(reach))
+        {
+            const Rendering::MaterialKeyword key = Rendering::ComposeWorldPassViewKeywords(reach.PassKeywords, state);
+            for (const Bucket& bucket : kBuckets)
+            {
+                const bool held = std::any_of(rows.begin(), rows.end(), [key, &bucket](const VariantRequest& row) {
+                    return row.PassKeywords == key && row.VertexFlags == bucket.Flags;
+                });
+                if (!held)
+                    rows.push_back({"world-pass-" + std::to_string(static_cast<uint64_t>(key)) + bucket.Suffix, key,
+                                    bucket.Flags});
+            }
+        }
 }
 
 // The keywords a material's document decides on its own (DeriveBaseVariantKey: its lobes and

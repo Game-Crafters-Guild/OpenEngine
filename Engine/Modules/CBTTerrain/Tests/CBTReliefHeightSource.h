@@ -81,7 +81,7 @@ inline void UploadR32Texture(Rendering::IDevice& device, Rendering::TextureHandl
 }
 
 // A width x height R32_FLOAT texture a shader can sample, holding `data` (row-major). Empty `data` creates
-// the texture and uploads nothing.
+// the texture in the undefined layout and uploads nothing: it needs an upload before a shader samples it.
 inline Rendering::TextureHandle MakeR32Texture(Rendering::IDevice& device, uint32_t width, uint32_t height,
                                                const std::vector<float>& data, const char* debugName)
 {

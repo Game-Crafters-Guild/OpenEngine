@@ -15,12 +15,11 @@ class BlobComponentHandler final : public IComponentHandler
   public:
     BlobComponentHandler(ComponentTypeId typeId, std::string name, std::size_t sizeBytes);
 
-    void CopyComponent(Archetype* from, uint16_t fromChunk, uint16_t fromIdx,
-                      Archetype* to, uint16_t toChunk, uint16_t toIdx) override;
+    void CopyComponent(Archetype* from, EntityLocation fromLocation, Archetype* to, EntityLocation toLocation) override;
     void AddComponentFromData(World* world, EntityHandle entity, std::span<const uint8_t> data) override;
     void RemoveComponent(World* world, EntityHandle entity) override;
-    std::vector<uint8_t> SerializeComponent(Archetype* archetype, uint16_t chunkIdx, uint16_t idxInChunk) override;
-    std::string GetComponentAsJson(Archetype* archetype, uint16_t chunkIdx, uint16_t idxInChunk) override;
+    std::vector<uint8_t> SerializeComponent(Archetype* archetype, EntityLocation location) override;
+    std::string GetComponentAsJson(Archetype* archetype, EntityLocation location) override;
     ComponentTypeId GetTypeId() const override;
     const char* GetTypeName() const override;
     size_t GetComponentSize() const override;

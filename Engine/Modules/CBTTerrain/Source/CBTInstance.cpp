@@ -36,7 +36,7 @@ constexpr uint32_t kRefineUniformExtraPasses = 2u;
 constexpr uint32_t kRefineToViewExtraPasses = 1u;
 
 // The level-0 samples a UV rect reaches along an axis of `samples`, one sample past each side: the
-// rect comes from a texel rect padded one texel (TerrainRenderFeature::AccumulateUnifiedHeightDirty),
+// rect comes from a texel rect padded one texel (TerrainRenderFeature::MarkHeightChangeTexels),
 // and the extra sample keeps a rounding at either end inside it.
 uint32_t DirtySampleLow(float t, uint32_t samples)
 {
@@ -229,6 +229,9 @@ bool CBTInstance::InitializeRoots(uint32_t domainMode)
           static_cast<size_t>(m_PoolSize - rootCount) * sizeof(uint64_t));
     clear(CBTBinding::Bitfield, sizeof(uint32_t),
           static_cast<size_t>(CBTBitfieldWords(m_PoolSize) - 1u) * sizeof(uint32_t));
+    // Split admission adds into its bins and clears them after each read, so they start at zero once.
+    clear(CBTBinding::WorkQueue, static_cast<size_t>(WQSplitNeedOffset(m_PoolSize)) * sizeof(uint32_t),
+          static_cast<size_t>(kSplitAdmitBinCount) * sizeof(uint32_t));
     for (const auto& [binding, words] : {
              std::pair{CBTBinding::WorkQueue, kWQCounterSlots},
              std::pair{CBTBinding::IndirectDispatch, kIndirectDispatchWords},
@@ -249,16 +252,13 @@ bool CBTInstance::InitializeRoots(uint32_t domainMode)
 
     if (firstDrawResourceInit)
     {
-        for (const TextureHandle texture : {m_Resources.GetDefaultHeightTexture(),
-                 m_Resources.GetDefaultAtlasHeightTexture(),
-                 m_Resources.GetDefaultAtlasCoarseTexture()})
+        for (const TextureHandle texture : m_Resources.GetDefaultSourceTextures())
         {
             if (!texture.IsValid())
                 continue;
             cl->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::Undefined,
                                                                ResourceState::CopyDest));
-            const float zero[4] = {};
-            cl->ClearColorImageSubresource(texture, 0, 0, zero);
+            cl->ClearColorImageSubresource(texture, 0, 0, ColorLinear(0.0f, 0.0f, 0.0f, 0.0f));
             cl->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::CopyDest,
                                                                ResourceState::ShaderResource));
         }
@@ -274,6 +274,7 @@ bool CBTInstance::InitializeRoots(uint32_t domainMode)
     cl->End();
     std::vector<CommandList*> lists{cl.get()};
     m_Device->ExecuteCommandLists(lists);
+    m_Resources.NoteSubmitOutsideAFrame();
     // The submit above cleared the device's known-idle flag and advanced the graphics timeline, so
     // this destroy takes the timeline-deferred path keyed at this submission's value: the staging
     // buffer outlives the copies that read it.
@@ -331,7 +332,7 @@ void CBTInstance::DispatchDirect(CommandList& cl, CBTKernel kernel, const CBTPus
 {
     PipelineHandle pipe = m_KernelSet->GetPipeline(kernel);
     cl.SetPipeline(pipe);
-    cl.BindDescriptorSet(0, m_Resources.GetDescriptorSet(static_cast<uint32_t>(kernel)), pipe);
+    cl.BindDescriptorSet(0, m_Resources.GetDescriptorSet(pc.FrameIndex, static_cast<uint32_t>(kernel)), pipe);
     cl.SetPushConstants(pc);
     cl.Dispatch(groupsX, 1, 1);
 }
@@ -342,7 +343,7 @@ void CBTInstance::DispatchIndirectKernel(CommandList& cl, CBTKernel kernel,
     EnsureDispatchIndirect(cl);
     PipelineHandle pipe = m_KernelSet->GetPipeline(kernel);
     cl.SetPipeline(pipe);
-    cl.BindDescriptorSet(0, m_Resources.GetDescriptorSet(static_cast<uint32_t>(kernel)), pipe);
+    cl.BindDescriptorSet(0, m_Resources.GetDescriptorSet(pc.FrameIndex, static_cast<uint32_t>(kernel)), pipe);
     cl.SetPushConstants(pc);
     cl.DispatchIndirect(m_Resources.GetBuffer(CBTBinding::IndirectDispatch),
                         IndirectDispatchSlotByteOffset(dispatchSlot));
@@ -509,16 +510,19 @@ void CBTInstance::RegionFreeToBase(uint32_t freeSetMask)
     // barrier's second synchronization scope covers later submissions to this queue, so nothing
     // has to be waited on the CPU here.
     m_Device->ExecuteCommandLists(lists);
+    m_Resources.NoteSubmitOutsideAFrame();
     m_VerticesInitialized = false; // reseeded HeapIDs no longer match the retained corner payloads
 }
 
 void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
                               const CBTFrameParams& params, uint32_t frameCounter)
 {
-    // Upload this frame's camera + terrain params to the UBO ring element the kernels
-    // read, CBTFrameRingSlot(frameCounter). Host-visible write completes before submit;
-    // the ring + frame fence keep it clear of the previous frame's in-flight read.
-    m_Resources.UploadFrameParams(frameCounter, params, classify.SphereDirty);
+    // Upload this frame's camera and terrain params to the UBO ring element the kernels read,
+    // CBTFrameRingSlot(frameCounter); the ring and the frame fence keep it clear of the previous frame's read.
+    // Classify and VertexEval re-evaluate where the texels changed and where only the pages changed.
+    HeightChangeCells changedCells = classify.TexelCells;
+    changedCells.Unite(classify.PageCells);
+    m_Resources.UploadFrameParams(frameCounter, params, classify.SphereDirty, changedCells);
 
     CBTPushConstants pc{};
     pc.BaseDepth = m_BaseDepth;
@@ -532,12 +536,12 @@ void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
     pc.FrameIndex = frameCounter;
     pc.ClassifyMode = classify.Mode;
     pc.DomainMode = m_DomainMode;
-    // C5: forward this frame's edited region (UV) so Classify reclassifies the
-    // overlapping bisectors (MODIFIED + dead-band collapse). Empty when no edit.
-    pc.DirtyMinU = classify.DirtyMinU;
-    pc.DirtyMinV = classify.DirtyMinV;
-    pc.DirtyMaxU = classify.DirtyMaxU;
-    pc.DirtyMaxV = classify.DirtyMaxV;
+    // Forward the bounds of this frame's height changes. Classify flags MODIFIED
+    // the bisectors over a marked cell inside them.
+    pc.DirtyMinU = changedCells.Bounds().X;
+    pc.DirtyMinV = changedCells.Bounds().Y;
+    pc.DirtyMaxU = changedCells.Bounds().Right();
+    pc.DirtyMaxV = changedCells.Bounds().Bottom();
     // The narrow-heap kernels (no 64-bit integers: WebGPU) do not read the modified
     // index stream (their VertexEval reads 8 storage buffers, the WebGPU default limit
     // per stage), so VertexEval always walks the full live stream there.
@@ -603,7 +607,8 @@ void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
 
     // 1.6 The planar split: Classify reads the height-range pyramid of this frame's heights and of the
     // chain the draw shows, so the chain is built first.
-    const bool editRect = classify.DirtyMaxU > classify.DirtyMinU && classify.DirtyMaxV > classify.DirtyMinV;
+    // Both read the bound height texture, so a change of the height pages alone rebuilds neither.
+    const bool editRect = classify.TexelCells.HasArea();
     const bool chainRebuiltWhole =
         RecordHeightChainBuild(cl, classify, params, pc, frameCounter, refreshBeforeClassify, editRect);
     RecordHeightRangeBuild(cl, classify, params, pc, frameCounter, refreshBeforeClassify || chainRebuiltWhole, editRect);
@@ -621,6 +626,8 @@ void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
     // 3. Split path: compatibility-chain claim -> allocate free slots -> bisect.
     cl.SetMarker("CBT.SplitPath");
     PrepareIndirect(cl, pc, kWQSplitCounter);
+    // The split prepare also writes the admitted bin count that Split reads.
+    RecordDataBarrier(cl);
     DispatchIndirectKernel(cl, CBTKernel::Split, pc, kDispatchSlotStage);
     RecordDataBarrier(cl);
 
@@ -759,10 +766,10 @@ void CBTInstance::RecordHeightRangeBuild(CommandList& cl, const CBTClassifyDesc&
     CBTHeightBuildRegion edit;
     if (!whole)
     {
-        chainSamples[0].MinX = DirtySampleLow(classify.DirtyMinU, width);
-        chainSamples[0].MinZ = DirtySampleLow(classify.DirtyMinV, height);
-        chainSamples[0].MaxX = DirtySampleHigh(classify.DirtyMaxU, width);
-        chainSamples[0].MaxZ = DirtySampleHigh(classify.DirtyMaxV, height);
+        chainSamples[0].MinX = DirtySampleLow(classify.TexelCells.Bounds().X, width);
+        chainSamples[0].MinZ = DirtySampleLow(classify.TexelCells.Bounds().Y, height);
+        chainSamples[0].MaxX = DirtySampleHigh(classify.TexelCells.Bounds().Right(), width);
+        chainSamples[0].MaxZ = DirtySampleHigh(classify.TexelCells.Bounds().Bottom(), height);
         for (uint32_t chainLevel = 1u; chainLevel <= chainLevels; ++chainLevel)
             chainSamples[chainLevel] = CBTHeightChainCoarserRegion(chainSamples[chainLevel - 1u],
                                                                    CBTHeightChainSamples(width, chainLevel - 1u),
@@ -813,6 +820,11 @@ bool CBTInstance::RecordHeightChainBuild(CommandList& cl, const CBTClassifyDesc&
                                          const CBTFrameParams& params, CBTPushConstants pc, uint32_t frameCounter,
                                          bool forced, bool edited)
 {
+    // Texel changes on a frame that returns before the build (the paged arm, the chain off) leave the chain
+    // behind the texture: they clear its source, so its next build is whole. A build sets the source again.
+    const TextureHandle builtSource = m_HeightChainSource;
+    if (edited)
+        m_HeightChainSource = {};
     const BufferHandle chain = m_Resources.GetHeightChainBuffer();
     if (!chain.IsValid() || !m_Resources.GetHeightRangeBuffer().IsValid() || !(params.HeightChain[0] > 0.0f) ||
         classify.Mode != kClassifyScreenSpace || m_DomainMode != kDomainPlanar || params.AtlasParams1[2] != 0.0f)
@@ -827,7 +839,7 @@ bool CBTInstance::RecordHeightChainBuild(CommandList& cl, const CBTClassifyDesc&
     if (top == 0u || CBTHeightChainWords(samplesX, samplesZ) > m_Resources.GetHeightChainWords())
         return false; // not provisioned for this lattice: its header names no lattice, so the draw keeps level 0
     const uint32_t lattice = samplesX | (samplesZ << 16u);
-    const bool whole = forced || source != m_HeightChainSource || lattice != m_HeightChainLattice ||
+    const bool whole = forced || source != builtSource || lattice != m_HeightChainLattice ||
                        chain != m_HeightChainBuffer;
     if (!whole && !edited)
         return false;
@@ -843,10 +855,10 @@ bool CBTInstance::RecordHeightChainBuild(CommandList& cl, const CBTClassifyDesc&
     }
     else
     {
-        region.MinX = DirtySampleLow(classify.DirtyMinU, samplesX);
-        region.MinZ = DirtySampleLow(classify.DirtyMinV, samplesZ);
-        region.MaxX = DirtySampleHigh(classify.DirtyMaxU, samplesX);
-        region.MaxZ = DirtySampleHigh(classify.DirtyMaxV, samplesZ);
+        region.MinX = DirtySampleLow(classify.TexelCells.Bounds().X, samplesX);
+        region.MinZ = DirtySampleLow(classify.TexelCells.Bounds().Y, samplesZ);
+        region.MaxX = DirtySampleHigh(classify.TexelCells.Bounds().Right(), samplesX);
+        region.MaxZ = DirtySampleHigh(classify.TexelCells.Bounds().Bottom(), samplesZ);
     }
     const ResourceBarrier written =
         ResourceBarrier::CreateBufferBarrier(chain, ResourceState::UnorderedAccess, ResourceState::UnorderedAccess);
@@ -870,8 +882,9 @@ bool CBTInstance::RecordHeightChainBuild(CommandList& cl, const CBTClassifyDesc&
     }
     if (!normals)
         return whole; // not provisioned for this lattice: the surface keeps the level-0 normal map
-    // The normal chain reads the finished height chain; its mips are independent of each other. It rests
-    // in ShaderResource for the surface, so the build takes it to storage and back.
+    // The normal chain reads the finished height chain; its mips are independent of each other. It stays
+    // in GENERAL: the first barrier orders the writes after the earlier frames' samples of the surface, the
+    // last orders every later read after the writes.
     const TextureHandle normalChain = m_Resources.GetNormalChainTexture();
     cl.SetMarker("CBT.NormalChainBuild");
     cl.Barrier(ResourceBarrier::CreateTextureBarrier(normalChain, ResourceState::ShaderResource,
@@ -894,7 +907,7 @@ bool CBTInstance::RecordHeightChainBuild(CommandList& cl, const CBTClassifyDesc&
         DispatchDirect(cl, CBTKernel::NormalChainBuild, pc, CeilDiv(width * height, kComputeWorkgroupSize));
     }
     cl.Barrier(ResourceBarrier::CreateTextureBarrier(normalChain, ResourceState::UnorderedAccess,
-                                                     ResourceState::ShaderResource, 0u, normalMips));
+                                                     ResourceState::UnorderedAccess, 0u, normalMips));
     return whole;
 }
 
@@ -967,7 +980,10 @@ std::vector<uint32_t> CBTInstance::DebugReadWords(CBTBinding binding, uint32_t w
     cl->End();
     std::vector<CommandList*> lists{cl.get()};
     m_Device->ExecuteCommandLists(lists);
-    m_Device->WaitGpuSyncToken(m_Device->LastGraphicsSubmissionToken());
+    // The token wait is false on a backend with no graphics timeline and on a lost device:
+    // then drain the device before the map.
+    if (!m_Device->WaitGpuSyncToken(m_Device->LastGraphicsSubmissionToken()))
+        m_Device->WaitForIdle();
     const void* mapped = m_Device->MapBuffer(readback);
     if (mapped)
     {
@@ -1056,6 +1072,7 @@ CBTTessellationStats CBTInstance::ReadTessellationStats()
     st.SplitDemand = sig(kWQSplitCounter);
     st.MergeDemand = sig(kWQSimplifyClassCounter);
     st.SplitServed = sig(kWQAllocateCounter);
+    st.RefusedSplitNeed = sig(kWQSplitRefusedNeed);
     st.MergeServed = sig(kWQSimplifyCounter);
     st.OverflowTotal = sig(kWQOverflowCounter);
     st.DispatchClampTotal = sig(kWQDispatchClampCounter);

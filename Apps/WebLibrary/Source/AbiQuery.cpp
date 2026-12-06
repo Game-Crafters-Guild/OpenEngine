@@ -197,7 +197,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_query_begin(const uint64_t* readTypeIds, uint32_
 }
 
 /// Advances the running query to its next non-empty chunk. Writes the address of the chunk's
-/// entity ids (uint32) and then each column's address (reads first, then writes) to
+/// entity ids (uint64, each the handle's Bits()) and then each column's address (reads first, then writes) to
 /// `outColumns`, and the chunk's entity count to `outCount`; returns 1. Returns 0, ending the
 /// query, when every chunk has been visited. A write column is stamped as written.
 EMSCRIPTEN_KEEPALIVE int32_t ge_query_next_chunk(uint32_t* outColumns, uint32_t* outCount)

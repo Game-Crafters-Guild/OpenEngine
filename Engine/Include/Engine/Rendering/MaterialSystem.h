@@ -40,6 +40,7 @@
 #include "Rendering/Materials/MaterialBuildService.h" // MaterialBuildContext
 #include "Rendering/Materials/Shader/ShaderVariantKey.h" // MaterialKeyword
 #include "Types/StringId.h"
+#include "Types/Types.h"
 
 #include <atomic>
 #include <cstddef>
@@ -52,8 +53,6 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -274,6 +273,9 @@ class MaterialSystem
     // Frames whose material rows did not fit the MaterialParams ring, each of
     // which shaded from the zero-filled fallback instead of real parameters.
     uint64_t GetMaterialParamsOverflowCount() const { return m_MaterialParamsOverflowCount; }
+    // Frames whose BeginFrame walked the property-scaled envelope list: only
+    // frames on which some material's content moved.
+    uint64_t GetPropertyScaledEnvelopeWalkCount() const { return m_PropertyScaledEnvelopeWalkCount; }
     struct PackedSSBO
     {
         Rendering::BufferHandle Buffer;
@@ -304,11 +306,12 @@ class MaterialSystem
                && m_MaterialDeformationMotion[materialIndex] != 0u;
     }
     // Index-mapping generation: bumped on GpuSceneMaterialIndex assignment,
-    // unregister-free, and shutdown. Together with MaterialDepthClassSpan()
-    // this is the extraction fast path's material-dirtiness digest (E7):
-    // equal (generation, depth-class bytes) implies the extraction-visible
-    // derived material state did not move.
+    // unregister-free, and shutdown.
     uint64_t MaterialSSBOGeneration() const { return m_MaterialSSBOGeneration; }
+    // Moves when what a drawn record read from a material can change: an index freed, a reset, a zero-envelope flip,
+    // or a registration that changes an existing index's depth class, order-dependent blend or vertex deformation.
+    // A first registration does not move it. Trap: a failed pipeline recompile changes validity without it (E7).
+    uint64_t DrawnStateGeneration() const { return m_DrawnStateGeneration; }
 
     /// The stamp per-frame consumers gate their registry sweeps on (see
     /// MaterialRegistryStamp).
@@ -324,6 +327,15 @@ class MaterialSystem
     {
         return m_DeformationMargins.Refresh(m_MaterialsBySSBOIndex, GetRegistryStamp());
     }
+    // The margins as the culling last refreshed them; this never refreshes. The refresh
+    // runs in the host's frame build after the ECS update, so extraction workers can read it.
+    // A material registered or edited since reads its index's old margin (none if new) for one frame.
+    std::span<const float> MaterialDeformationMarginSpanAsLastCulled() const
+    {
+        return m_DeformationMargins.LastRefreshed();
+    }
+    // Moves when a refresh changes a margin value; it never refreshes.
+    uint64_t MaterialDeformationMarginRevision() const { return m_DeformationMargins.ValueRevision(); }
 
     /// Moves whenever a draw the publish gate skipped can draw: a pipeline
     /// variant publish lands, or a backend pipeline a draw found cold for its
@@ -388,12 +400,13 @@ class MaterialSystem
     // context is derived, and when no read-only cache root carries a valid index.
     const Rendering::ShaderProgramIndex* GetProgramIndex() const { return m_MaterialBuildContext.ProgramIndex.get(); }
 
-    void SetMaterialBuildContext(const Rendering::MaterialBuildContext& ctx)
+    void SetMaterialBuildContext(const Rendering::MaterialBuildContext& context)
     {
-        m_MaterialBuildContext = ctx;
+        m_MaterialBuildContext = context;
         // Injected contexts are never re-derived from the mount table
         // (version 0 = "not self-derived" in EnsureMaterialBuildContextReady).
         m_MaterialBuildContextSourceVersion = 0;
+        PublishMaterialBuildContext();
     }
 
   private:
@@ -483,10 +496,13 @@ class MaterialSystem
     // pipeline misroutes its GE_TEXSLOT_* reads.
     std::optional<std::vector<std::pair<std::string, uint8_t>>> ResolveSurfaceTextureSlots(
         const MaterialDocument& doc, const std::filesystem::path& materialAssetPath);
-    // Populates m_MaterialBuildContext (lazy, NOT thread-safe). Call only on the
+    // Populates m_MaterialBuildContext and publishes it (lazy, NOT thread-safe). Call only on the
     // serial path — driven each frame from BeginFrame so the context is warm
-    // before the A2.4-P0-R parallel record window opens.
+    // before the parallel record window opens.
     bool EnsureMaterialBuildContextReady();
+    // Replaces m_PublishedMaterialBuildContext with a copy of m_MaterialBuildContext. Every write
+    // of m_MaterialBuildContext calls it, on the serial path.
+    void PublishMaterialBuildContext();
     // Names the shader roots the save->recompile lane can see through the asset
     // file watchers, and warns about the roots it cannot. Logged on the first
     // verified build context and again whenever the mount table moves, since an
@@ -501,6 +517,22 @@ class MaterialSystem
         return !m_MaterialBuildContext.AdapterShaderDir.empty() && m_AdapterShaderDirVerified;
     }
     void PackMaterialSSBO();
+    // Write the snapshot's zero scale over the scaledBy property of a row whose
+    // material this frame draws as rigid but whose scale moved since BeginFrame.
+    // True when it did: the row then stays dirty for the next pack.
+    static bool PackSnapshotZeroScale(uint8_t* rowPtr, const Material& mat);
+    // Keep the property-scaled list in step with a material's registration.
+    void TrackPropertyScaledEnvelope(Material& mat, uint32_t materialIndex);
+    // Re-take the zero-envelope snapshot of each property-scaled material whose
+    // content moved, and rewrite its depth class and deformer-lane byte on a flip.
+    void ReclassifyPropertyScaledEnvelopes();
+    // Re-take one material's snapshot and list entry where its envelope or its
+    // scale is installed: the end of a registration and a property-table install.
+    // moveDrawnState is false at the end of a registration, which compares the drawn state of the material itself.
+    void RefreshZeroEnvelopeSnapshot(Material& mat, bool moveDrawnState);
+    // Write the verdict into the snapshot, the depth class and the deformer-lane
+    // byte, and move the drawn-state generation when moveDrawnState. True when the verdict changed.
+    bool ApplyZeroEnvelopeVerdict(Material& mat, uint32_t materialIndex, bool moveDrawnState);
     // Counts the frame, publishes the fallback binding, and logs (rate-limited)
     // when the material rows do not fit the ring slot.
     void HandleMaterialParamsOverflow(uint32_t materialCount, size_t requestedBytes);
@@ -579,6 +611,10 @@ class MaterialSystem
     // Falls back to the inline synchronous compile when async can't run (device or
     // engine down). Main-thread only (asserted).
     void SubmitAsyncBaseCompile(const GUID& guid, Material& mat, const MaterialDocument& doc);
+    // The inputs of one async base compile, taken on the main thread.
+    struct AsyncBaseCompile;
+    // Compiles and interns the base pipeline of `compile`, then queues its publish. Runs on a job-system worker.
+    void RunAsyncBaseCompile(const AsyncBaseCompile& compile);
     // Re-drives an async base compile for a material whose in-flight compile was
     // superseded by a re-registration that changed pipeline-affecting state (F1).
     // Rebuilds the compile inputs from the material's now-current compile spec
@@ -681,7 +717,7 @@ class MaterialSystem
 
     // Materials whose Mask demotion has been logged this session (main thread,
     // like registration).
-    std::unordered_set<GUID> m_LoggedMaskDemotions;
+    FastHashSet<GUID> m_LoggedMaskDemotions;
 
     // --- async base-shader compile publish (worker -> serial frame-begin) ---
     // A worker-produced base pipeline for a material whose first-registration
@@ -718,15 +754,19 @@ class MaterialSystem
         // registration — there is nothing to restore.
         Rendering::GraphicsPipelineId LastGoodPipelineId{};
     };
-    std::unordered_map<GUID, BaseCompileState> m_BaseCompileInFlight;
+    FastHashMap<GUID, BaseCompileState> m_BaseCompileInFlight;
     // Thread that constructed this system (Initialize). The async submit + publish
     // paths mutate main-thread-only state without locks; a debug assert against
     // this id turns a future off-main caller into a loud failure instead of silent
-    // unordered_map corruption.
+    // map corruption.
     std::thread::id m_OwnerThreadId;
 
     // --- build context (test-injection seam) ---
     Rendering::MaterialBuildContext m_MaterialBuildContext;
+    // The immutable copy of m_MaterialBuildContext that a compile on a worker holds, never null.
+    // A write of m_MaterialBuildContext publishes a new copy; a compile keeps the copy it was given.
+    std::shared_ptr<const Rendering::MaterialBuildContext> m_PublishedMaterialBuildContext =
+        std::make_shared<const Rendering::MaterialBuildContext>();
     bool m_AdapterShaderDirVerified = false;
     // AssetManager source-set version captured when PackageShaderDirs was
     // derived; re-derived on the serial path when the mount table moves.
@@ -738,6 +778,20 @@ class MaterialSystem
     std::vector<const Material*> m_MaterialsBySSBOIndex;
     std::vector<uint8_t> m_MaterialDepthClass;
     std::vector<uint8_t> m_MaterialDeformationMotion;
+    // Materials whose zero-envelope verdict reads a property
+    // (DeformationEnvelopeDependsOnProperty), with the content revision of their
+    // last snapshot. BeginFrame walks only this list.
+    struct PropertyScaledEnvelope
+    {
+        Material* Mat = nullptr;
+        uint32_t MaterialIndex = 0;
+        uint32_t Revision = 0;
+    };
+    std::vector<PropertyScaledEnvelope> m_PropertyScaledEnvelopes;
+    // Material::GetGlobalContentEpoch at the last walk of that list.
+    uint64_t m_PropertyScaledEnvelopeEpoch = 0;
+    uint64_t m_PropertyScaledEnvelopeWalkCount = 0;
+    uint64_t m_DrawnStateGeneration = 0;
     std::vector<uint32_t> m_MaterialColorClass;
     MaterialDeformationMargins m_DeformationMargins;
     // Sentinel meaning "no valid build": m_MaterialSSBOGeneration counts up from
@@ -810,13 +864,12 @@ class MaterialSystem
         bool NoAlphaSource = false;
         std::optional<uint8_t> MinAlpha;
     };
-    std::unordered_map<std::string, AlphaProbeCacheEntry> m_AlphaProbeCache;
+    FastHashMap<std::string, AlphaProbeCacheEntry> m_AlphaProbeCache;
     std::mutex m_AlphaProbeCacheMutex;
 
-    // Materials already reported by WarnIfMaterialCannotDraw, so the warning is
-    // once per entry into the failing state rather than once per registration.
-    // Unguarded: written only from RegisterMaterialFromDocument, which is serial.
-    std::unordered_set<GUID> m_CannotDrawWarnedMaterials;
+    // Materials that WarnIfMaterialCannotDraw reported, so it warns once for each entry into the failing state.
+    // Unguarded: only the serial RegisterMaterialFromDocument writes it.
+    FastHashSet<GUID> m_CannotDrawWarnedMaterials;
 };
 
 } // namespace Engine::Renderer

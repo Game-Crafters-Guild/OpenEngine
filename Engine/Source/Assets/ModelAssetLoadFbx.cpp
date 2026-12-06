@@ -1,5 +1,9 @@
 #include "Assets/ModelAsset.h"
-#include "AssetCore/SharedFileRead.h"
+#include "ModelAssetLoadFbx.h"
+#include "AssetSourceScope.h"
+#include "Assets/AssetRegistry.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Assets/AlphaCutoffThreshold.h"
 #include "Assets/AlphaUVFootprint.h"
 #include "Assets/AnimationClip.h"
@@ -8,9 +12,17 @@
 #include "Assets/Textures/TextureMimeType.h"
 #include "FbxAxisConversion.h"
 #include "FbxEmission.h"
+#include "ModelImageReference.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector2.h"
 #include "SparseMorphTarget.h"
 #include "Core/Engine.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
+#include "Types/Fnv1a.h"
+#include "Types/StringUtils.h"
+#include "Types/Types.h"
 #include "Image/Decode.h"
 #include "Image/Encode.h"
 #include "Logger/Logger.h"
@@ -21,16 +33,16 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <numeric>
 #include <optional>
 #include <string>
-#include <unordered_map>
+#include <type_traits>
 #include <vector>
 
 namespace GameEngine
@@ -93,25 +105,20 @@ struct VertexDedupKeyHash
 {
     size_t operator()(const VertexDedupKey& key) const noexcept
     {
-        size_t h = 0;
-        auto mix = [&h](uint32_t v)
-        {
-            h ^= std::hash<uint32_t>{}(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        };
-        mix(key.pos);
-        mix(key.nrm);
-        mix(key.uv0);
-        mix(key.uv1);
-        mix(key.uv2);
-        mix(key.uv3);
-        mix(key.uv4);
-        mix(key.uv5);
-        mix(key.uv6);
-        mix(key.uv7);
-        mix(key.tangent);
-        mix(key.bitangent);
-        mix(key.color);
-        return h;
+        uint64_t hash = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, key.pos);
+        hash = Hashing::Fnv1a64Value(hash, key.nrm);
+        hash = Hashing::Fnv1a64Value(hash, key.uv0);
+        hash = Hashing::Fnv1a64Value(hash, key.uv1);
+        hash = Hashing::Fnv1a64Value(hash, key.uv2);
+        hash = Hashing::Fnv1a64Value(hash, key.uv3);
+        hash = Hashing::Fnv1a64Value(hash, key.uv4);
+        hash = Hashing::Fnv1a64Value(hash, key.uv5);
+        hash = Hashing::Fnv1a64Value(hash, key.uv6);
+        hash = Hashing::Fnv1a64Value(hash, key.uv7);
+        hash = Hashing::Fnv1a64Value(hash, key.tangent);
+        hash = Hashing::Fnv1a64Value(hash, key.bitangent);
+        hash = Hashing::Fnv1a64Value(hash, key.color);
+        return static_cast<size_t>(hash);
     }
 };
 
@@ -346,17 +353,7 @@ constexpr const char* const kTextureExtensionFallbacks[] = {
 bool BasenameMatchesIgnoringExtension(const std::filesystem::path& candidate,
                                       const std::string& wantStem)
 {
-    std::string stem = candidate.stem().string();
-    if (stem.size() != wantStem.size())
-        return false;
-    for (size_t i = 0; i < stem.size(); ++i)
-    {
-        const unsigned char a = static_cast<unsigned char>(stem[i]);
-        const unsigned char b = static_cast<unsigned char>(wantStem[i]);
-        if (std::tolower(a) != std::tolower(b))
-            return false;
-    }
-    return true;
+    return EqualsIgnoreCase(PathToUtf8(candidate.stem()), wantStem);
 }
 
 std::filesystem::path FindTextureRecursive(const std::filesystem::path& root,
@@ -393,26 +390,117 @@ std::filesystem::path FindTextureRecursive(const std::filesystem::path& root,
     return {};
 }
 
-// Fallback: pick a file whose stem starts with `wantStem` followed by an
-// underscore-separated suffix (e.g. wantStem="Wood_01" matches "Wood_01_A",
-// "Wood_01_diffuse", "Wood_01_ashe"). Used as a last resort to handle the
-// common artist convention where a referenced base name has shipped variants
-// under suffixed names. Returns the alphabetically first match for
-// determinism. Caller is responsible for calling this only when no exact
-// stem match exists, and only for slots where guessing is acceptable
-// (typically the base/diffuse texture).
+// The kind of map that a material slot reads, or that a texture file's name suffix states.
+enum class FbxMapKind : uint8
+{
+    Color,
+    Normal,
+    Specular,
+    Emissive,
+    Occlusion,
+    Roughness,
+    Metallic,
+    Opacity,
+    Height,
+};
+
+// A texture object and the kind of the slot that reads it.
+using FbxTextureUse = std::pair<const ufbx_texture*, FbxMapKind>;
+
+// Name suffixes that state a map kind, in lower case. Single letters are only the common ones (_C, _D, _N, _R, _M, _E, _S):
+// a variant letter such as _A or _B states no kind.
+struct FbxMapSuffix
+{
+    std::string_view Suffix;
+    FbxMapKind Kind;
+};
+constexpr FbxMapSuffix kFbxMapSuffixes[] = {
+    {"c", FbxMapKind::Color},         {"d", FbxMapKind::Color},          {"col", FbxMapKind::Color},
+    {"color", FbxMapKind::Color},     {"colour", FbxMapKind::Color},     {"albedo", FbxMapKind::Color},
+    {"basecolor", FbxMapKind::Color}, {"diffuse", FbxMapKind::Color},    {"diff", FbxMapKind::Color},
+    {"n", FbxMapKind::Normal},        {"nrm", FbxMapKind::Normal},       {"nor", FbxMapKind::Normal},
+    {"norm", FbxMapKind::Normal},     {"normal", FbxMapKind::Normal},    {"normalmap", FbxMapKind::Normal},
+    {"s", FbxMapKind::Specular},      {"spec", FbxMapKind::Specular},    {"specular", FbxMapKind::Specular},
+    {"e", FbxMapKind::Emissive},      {"emissive", FbxMapKind::Emissive}, {"emission", FbxMapKind::Emissive},
+    {"ao", FbxMapKind::Occlusion},    {"occ", FbxMapKind::Occlusion},    {"occlusion", FbxMapKind::Occlusion},
+    {"r", FbxMapKind::Roughness},     {"rough", FbxMapKind::Roughness},  {"roughness", FbxMapKind::Roughness},
+    {"m", FbxMapKind::Metallic},      {"metal", FbxMapKind::Metallic},   {"metallic", FbxMapKind::Metallic},
+    {"metalness", FbxMapKind::Metallic}, {"opacity", FbxMapKind::Opacity}, {"alpha", FbxMapKind::Opacity},
+    {"height", FbxMapKind::Height},   {"disp", FbxMapKind::Height},      {"displacement", FbxMapKind::Height},
+};
+
+// The bytes that end a part of an FBX texture file's name.
+constexpr std::string_view kFbxNameSeparators = "_-.";
+
+// The map kind that the last known part of `tail` states (parts split at '_', '-' or '.'), or none.
+std::optional<FbxMapKind> MapKindNamedBySuffix(std::string_view tail)
+{
+    std::optional<FbxMapKind> kind;
+    for (const std::string_view part : SplitAtAnyOf(tail, kFbxNameSeparators))
+        for (const FbxMapSuffix& known : kFbxMapSuffixes)
+            if (EqualsIgnoreCase(part, known.Suffix)) kind = known.Kind;
+    return kind;
+}
+
+// The lower-case user-facing name of a map kind, for a log line.
+std::string_view FbxMapKindName(FbxMapKind kind)
+{
+    switch (kind)
+    {
+    case FbxMapKind::Color: return "color";
+    case FbxMapKind::Normal: return "normal";
+    case FbxMapKind::Specular: return "specular";
+    case FbxMapKind::Emissive: return "emissive";
+    case FbxMapKind::Occlusion: return "occlusion";
+    case FbxMapKind::Roughness: return "roughness";
+    case FbxMapKind::Metallic: return "metallic";
+    case FbxMapKind::Opacity: return "opacity";
+    case FbxMapKind::Height: return "height";
+    }
+    return "unknown";
+}
+
 bool IsTextureFileExtension(const std::filesystem::path& p)
 {
-    std::string ext = p.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string ext = LowerCaseExtension(p);
     for (const char* known : kTextureExtensionFallbacks)
         if (ext == known) return true;
     return false;
 }
 
+// How well a texture file named `wantStem`, a separator and a suffix fits a slot of `wantKind`: 2 when the
+// suffix states that kind, 1 when it states no kind and the slot is Color, 0 when it does not match.
+int StemPrefixMatchRank(const std::filesystem::path& file, std::string_view wantStem, FbxMapKind wantKind)
+{
+    if (!IsTextureFileExtension(file))
+        return 0;
+    const std::string stem = PathToUtf8(file.stem());
+    if (stem.size() <= wantStem.size() || !StartsWithIgnoreCase(stem, wantStem))
+        return 0;
+    const char separator = stem[wantStem.size()];
+    if (kFbxNameSeparators.find(separator) == std::string_view::npos)
+        return 0;
+    const std::optional<FbxMapKind> named = MapKindNamedBySuffix(std::string_view(stem).substr(wantStem.size() + 1));
+    if (named)
+        return *named == wantKind ? 2 : 0;
+    return wantKind == FbxMapKind::Color ? 1 : 0;
+}
+
+// `stem` without its last `_<part>`, or empty when no `_`, `-` or `.` stays in the rest (`Wood_01_A` gives
+// `Wood_01`; `T_BaseORM` gives nothing, so a search does not take every `T_` file).
+std::string StemWithoutLastPart(const std::string& stem)
+{
+    const size_t lastUnderscore = stem.rfind('_');
+    if (lastUnderscore == std::string::npos || stem.find_first_of(kFbxNameSeparators) >= lastUnderscore)
+        return {};
+    return stem.substr(0, lastUnderscore);
+}
+
+// A file under `root` that StemPrefixMatchRank accepts. In one folder the highest rank wins, then the
+// alphabetically first name. Subfolders are searched only when the folder has no match.
 std::filesystem::path FindTextureByStemPrefix(const std::filesystem::path& root,
                                                 const std::string& wantStem,
+                                                FbxMapKind wantKind,
                                                 int depthRemaining)
 {
     if (depthRemaining < 0)
@@ -421,37 +509,23 @@ std::filesystem::path FindTextureByStemPrefix(const std::filesystem::path& root,
     if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec))
         return {};
 
-    auto matchesPrefix = [&](const std::filesystem::path& p) -> bool
-    {
-        if (!IsTextureFileExtension(p))
-            return false;
-        const std::string stem = p.stem().string();
-        if (stem.size() <= wantStem.size())
-            return false;
-        // Case-insensitive prefix check.
-        for (size_t i = 0; i < wantStem.size(); ++i)
-        {
-            const unsigned char a = static_cast<unsigned char>(stem[i]);
-            const unsigned char b = static_cast<unsigned char>(wantStem[i]);
-            if (std::tolower(a) != std::tolower(b))
-                return false;
-        }
-        // Require an underscore (or '.') separator after the prefix so we
-        // don't match unrelated filenames that happen to share a prefix.
-        const char sep = stem[wantStem.size()];
-        return sep == '_' || sep == '-' || sep == '.';
-    };
-
     std::filesystem::path best;
+    std::string bestName;
+    int bestRank = 0;
     for (const auto& entry : std::filesystem::directory_iterator(root, ec))
     {
         if (ec) break;
         if (!entry.is_regular_file(ec))
             continue;
-        if (matchesPrefix(entry.path()))
+        const int rank = StemPrefixMatchRank(entry.path(), wantStem, wantKind);
+        if (rank == 0)
+            continue;
+        std::string name = PathToUtf8(entry.path().filename());
+        if (rank > bestRank || (rank == bestRank && name < bestName))
         {
-            if (best.empty() || entry.path().filename().string() < best.filename().string())
-                best = entry.path();
+            best = entry.path();
+            bestName = std::move(name);
+            bestRank = rank;
         }
     }
     if (!best.empty())
@@ -464,83 +538,125 @@ std::filesystem::path FindTextureByStemPrefix(const std::filesystem::path& root,
             if (ec) break;
             if (!entry.is_directory(ec))
                 continue;
-            if (auto found = FindTextureByStemPrefix(entry.path(), wantStem, depthRemaining - 1); !found.empty())
+            if (auto found = FindTextureByStemPrefix(entry.path(), wantStem, wantKind, depthRemaining - 1); !found.empty())
                 return found;
         }
     }
     return {};
 }
-} // namespace
 
-std::filesystem::path ResolveTextureOnDisk(const ufbx_texture* tex,
-                                            const std::filesystem::path& modelDir)
+// The files a texture search may read: those in the project, or, to name a file outside the project in a warning,
+// those on the drive of an asset source (for a share, its server).
+enum class SearchBound
 {
-    if (!tex)
-        return {};
+    Project,
+    SourceDrives,
+};
 
-    auto tryPath = [](const std::filesystem::path& p) -> std::filesystem::path
-    {
-        if (p.empty()) return {};
-        std::error_code ec;
-        if (std::filesystem::exists(p, ec)) return p;
-        return {};
-    };
+// True when a search with `bound` may read the file or folder `p`.
+bool MayRead(const std::filesystem::path& p, const AssetSourceScope& scope, SearchBound bound)
+{
+    return bound == SearchBound::Project ? scope.Contains(p) : scope.IsOnSourceDrive(p);
+}
 
-    auto stringPath = [](const ufbx_string& s) -> std::string
-    {
-        return std::string(s.data ? s.data : "", s.length);
-    };
+// `candidate` when `bound` lets the search read it and the file exists or the AssetDatabase tracks it at that absolute
+// path (a package can ship the cooked payload without the source), else empty. It tests the bound before any disk access.
+std::filesystem::path KnownFileInScope(const std::filesystem::path& candidate, const AssetSourceScope& scope,
+                                       SearchBound bound)
+{
+    if (candidate.empty() || !MayRead(candidate, scope, bound))
+        return {};
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec) || ModelImport::IsTrackedImage(candidate))
+        return candidate;
+    return {};
+}
+
+// True when the walk up may go on at `level`: `bound` lets the search read its first texture folder. In the project
+// that is so for a level in an asset source and for a source's root, but not above it.
+bool WalkMaySearch(const std::filesystem::path& level, const AssetSourceScope& scope, SearchBound bound)
+{
+    return MayRead(level / kTextureBearingDirs[0], scope, bound);
+}
+
+// The path that a ufbx string names. ufbx strings are UTF-8.
+std::filesystem::path PathFromUfbxString(const ufbx_string& text)
+{
+    return PathFromUtf8(std::string_view(text.data ? text.data : "", text.length));
+}
+
+// The search of ResolveTextureOnDisk for a slot of map kind `kind`. It reads no candidate and walks into no folder
+// that `bound` does not let it read. The directory searches read the disk only, and set `foundByWalk`.
+std::filesystem::path SearchTextureOnDisk(const ufbx_texture* texture,
+                                          const std::filesystem::path& modelDir,
+                                          FbxMapKind kind,
+                                          const AssetSourceScope& scope,
+                                          SearchBound bound,
+                                          bool& foundByWalk)
+{
+    foundByWalk = false;
+    if (!texture)
+        return {};
 
     // 1. Absolute path the FBX was exported with.
-    if (tex->absolute_filename.length > 0)
+    if (texture->absolute_filename.length > 0)
     {
-        if (auto p = tryPath(stringPath(tex->absolute_filename)); !p.empty())
-            return p;
+        if (auto found = KnownFileInScope(PathFromUfbxString(texture->absolute_filename), scope, bound); !found.empty())
+            return found;
     }
     // 2. Relative path resolved against the model directory.
-    if (!modelDir.empty() && tex->relative_filename.length > 0)
+    if (!modelDir.empty() && texture->relative_filename.length > 0)
     {
-        if (auto p = tryPath(modelDir / stringPath(tex->relative_filename)); !p.empty())
-            return p;
+        if (auto found = KnownFileInScope(modelDir / PathFromUfbxString(texture->relative_filename), scope, bound);
+            !found.empty())
+            return found;
     }
     // 3. ufbx's resolved `filename` (already relative to load opts).
-    if (!modelDir.empty() && tex->filename.length > 0)
+    if (!modelDir.empty() && texture->filename.length > 0)
     {
-        if (auto p = tryPath(modelDir / stringPath(tex->filename)); !p.empty())
-            return p;
-        if (auto p = tryPath(stringPath(tex->filename)); !p.empty())
-            return p;
+        if (auto found = KnownFileInScope(modelDir / PathFromUfbxString(texture->filename), scope, bound); !found.empty())
+            return found;
+        if (auto found = KnownFileInScope(PathFromUfbxString(texture->filename), scope, bound); !found.empty())
+            return found;
     }
-    if (modelDir.empty() || tex->filename.length == 0)
+    if (modelDir.empty() || texture->filename.length == 0)
         return {};
 
-    const std::filesystem::path file = std::filesystem::path(stringPath(tex->filename)).filename();
-    if (auto p = tryPath(modelDir / file); !p.empty())
-        return p;
+    const std::filesystem::path file = PathFromUfbxString(texture->filename).filename();
+    if (auto found = KnownFileInScope(modelDir / file, scope, bound); !found.empty())
+        return found;
 
     // 4. Walk up the directory tree. At each level look for one of the
     // known texture-bearing directory names and recursively search inside.
     // Try the original filename first, then extension-swapped variants
     // (e.g. .psd → .png) since shipped assets are usually game-ready.
-    const std::string wantStem = file.stem().string();
+    const std::string wantStem = PathToUtf8(file.stem());
     std::filesystem::path level = modelDir;
-    for (int up = 0; up <= kTextureSearchMaxAscend; ++up)
+    for (int up = 0; up <= kTextureSearchMaxAscend && WalkMaySearch(level, scope, bound); ++up)
     {
-        for (const char* sub : kTextureBearingDirs)
+        for (const char* folderName : kTextureBearingDirs)
         {
-            const std::filesystem::path texDir = level / sub;
-            // Direct hit: <texDir>/<filename>
-            if (auto p = tryPath(texDir / file); !p.empty())
-                return p;
-            // Extension-swap: <texDir>/<stem><ext> for each known extension
-            for (const char* extAlt : kTextureExtensionFallbacks)
+            // A level's first folder can be a link into the project while the folders beside it are outside.
+            const std::filesystem::path textureFolder = level / folderName;
+            if (!MayRead(textureFolder, scope, bound))
+                continue;
+            // Direct hit: <textureFolder>/<filename>
+            if (auto found = KnownFileInScope(textureFolder / file, scope, bound); !found.empty())
+                return found;
+            // Extension-swap: <textureFolder>/<stem><extension> for each known extension
+            for (const char* extension : kTextureExtensionFallbacks)
             {
-                if (auto p = tryPath(texDir / (wantStem + extAlt)); !p.empty())
-                    return p;
+                if (auto found = KnownFileInScope(textureFolder / PathFromUtf8(wantStem + extension), scope, bound);
+                    !found.empty())
+                    return found;
             }
             // Recursive fuzzy search by stem (any extension, any subdir).
-            if (auto p = FindTextureRecursive(texDir, wantStem, kTextureSearchMaxRecurse); !p.empty())
-                return p;
+            if (auto found = FindTextureRecursive(textureFolder, wantStem, kTextureSearchMaxRecurse);
+                !found.empty() && MayRead(found, scope, bound))
+            {
+                foundByWalk = true;
+                return found;
+            }
         }
 
         if (!level.has_parent_path() || level.parent_path() == level)
@@ -548,39 +664,28 @@ std::filesystem::path ResolveTextureOnDisk(const ufbx_texture* tex,
         level = level.parent_path();
     }
 
-    // 5. Last-resort prefix match: many DCC / asset-pack workflows ship
-    // texture *variants* (e.g. `Wood_01_A.png`, `Wood_01_B.png`) where the
-    // FBX references either the un-suffixed name or a non-shipped variant.
-    // We try two stem candidates in order of specificity:
-    //   a. The full requested stem — e.g. FBX says `Wood_01`, files are
-    //      `Wood_01_A`, `Wood_01_B`. Prefix-match picks any with a
-    //      `Wood_01_*` name.
-    //   b. The stem with its trailing `_<suffix>` stripped — e.g. FBX says
-    //      `Wood_01_ashe`, but only `Wood_01_A` ships. Strip `_ashe` to get
-    //      `Wood_01`, then prefix-match on that.
-    // This is loose so it can pick up the wrong file in pathological cases;
-    // it's the very last fallback before giving up.
-    auto stripTrailingSuffix = [](const std::string& s) -> std::string
-    {
-        const auto lastUs = s.rfind('_');
-        if (lastUs == std::string::npos || lastUs == 0)
-            return {};
-        return s.substr(0, lastUs);
-    };
-
-    std::string prefixCandidates[2] = { wantStem, stripTrailingSuffix(wantStem) };
+    // 5. Last resort: a file named the stem, a separator and a suffix (`Wood_01` finds `Wood_01_A`), first with the
+    // full stem, then with its last `_<part>` removed if a `_`, `-` or `.` stays in it (`T_BaseORM` does not search every
+    // `T_` file). Only a suffix that states the slot's kind fills a data slot (FindTextureByStemPrefix).
+    std::string prefixCandidates[2] = { wantStem, StemWithoutLastPart(wantStem) };
     for (const std::string& candidateStem : prefixCandidates)
     {
         if (candidateStem.empty())
             continue;
         level = modelDir;
-        for (int up = 0; up <= kTextureSearchMaxAscend; ++up)
+        for (int up = 0; up <= kTextureSearchMaxAscend && WalkMaySearch(level, scope, bound); ++up)
         {
-            for (const char* sub : kTextureBearingDirs)
+            for (const char* folderName : kTextureBearingDirs)
             {
-                const std::filesystem::path texDir = level / sub;
-                if (auto p = FindTextureByStemPrefix(texDir, candidateStem, kTextureSearchMaxRecurse); !p.empty())
-                    return p;
+                const std::filesystem::path textureFolder = level / folderName;
+                if (!MayRead(textureFolder, scope, bound))
+                    continue;
+                if (auto found = FindTextureByStemPrefix(textureFolder, candidateStem, kind, kTextureSearchMaxRecurse);
+                    !found.empty() && MayRead(found, scope, bound))
+                {
+                    foundByWalk = true;
+                    return found;
+                }
             }
             if (!level.has_parent_path() || level.parent_path() == level)
                 break;
@@ -590,71 +695,147 @@ std::filesystem::path ResolveTextureOnDisk(const ufbx_texture* tex,
     return {};
 }
 
-// Append (or reuse) an embedded image entry for `tex`. Returns the index in
-// `outImages`, or -1 if nothing could be loaded.
-int AppendEmbeddedTextureForUfbx(const ufbx_texture* tex,
-                                  const std::filesystem::path& modelDir,
-                                  Vector<EmbeddedImage>& outImages,
-                                  std::unordered_map<const ufbx_texture*, int>& cache,
-                                  std::unordered_map<std::string, int>& diskCache)
+// The file for a texture: the one a load reads, inside the project, else the file outside it that the warning names.
+struct TextureOnDisk
 {
-    if (!tex)
+    std::filesystem::path File;
+    std::filesystem::path OutsideProject; ///< Set only when File is empty and a project bounds the load.
+    bool FoundByWalk = false;             ///< Only a directory search found File, and that search reads the disk.
+};
+
+// The file that `texture` names, for a slot of map kind `kind`. `texture` must not be null.
+TextureOnDisk ResolveTextureOnDisk(const ufbx_texture* texture,
+                                   const std::filesystem::path& modelDir,
+                                   FbxMapKind kind,
+                                   const AssetSourceScope& scope)
+{
+    bool foundByWalk = false;
+    if (std::filesystem::path file =
+            SearchTextureOnDisk(texture, modelDir, kind, scope, SearchBound::Project, foundByWalk);
+        !file.empty())
+        return {.File = std::move(file), .FoundByWalk = foundByWalk};
+    if (!scope.IsBounded())
+        return {};
+    // The warning names the file that the search on the asset sources' drives finds outside the project.
+    if (std::filesystem::path outside =
+            SearchTextureOnDisk(texture, modelDir, kind, scope, SearchBound::SourceDrives, foundByWalk);
+        !outside.empty())
+        return {.OutsideProject = std::move(outside)};
+    // Else an exported absolute path outside the project names the file by its spelling, unread. On a source's drive
+    // the bound test and the warning each resolve its links; on another drive nothing asks the disk about it. A path in
+    // another platform's absolute form (a drive letter off Windows, a rooted '/' on Windows) is relative here, so this
+    // branch does not apply to it.
+    const std::filesystem::path exported = PathFromUfbxString(texture->absolute_filename);
+    if (exported.is_absolute() && !scope.Contains(exported))
+        return {.OutsideProject = exported};
+    return {};
+}
+} // namespace
+
+// Append (or reuse) the image of `texture` and return its index in `outImages`, or -1. A tracked file has its AssetGuid
+// and no bytes unless `needsBytes` (the alpha merge decodes it). A file outside the project is not read and gives one
+// warning per file; `warnedMissing` holds the file names and slot kinds of the missing-file warnings already given.
+int AppendEmbeddedTextureForUfbx(const ufbx_texture* texture,
+                                  const std::filesystem::path& modelPath,
+                                  FbxMapKind kind,
+                                  bool needsBytes,
+                                  const AssetSourceScope& scope,
+                                  Vector<EmbeddedImage>& outImages,
+                                  FlatMap<FbxTextureUse, int>& cache,
+                                  FlatMap<std::string, int>& diskCache,
+                                  FlatSet<std::pair<std::string, FbxMapKind>>& warnedMissing)
+{
+    if (!texture)
         return -1;
-    if (auto it = cache.find(tex); it != cache.end())
-        return it->second;
+    const FbxTextureUse use{texture, kind}; // The stem search depends on the kind.
+    if (const int* cached = cache.Find(use))
+        return *cached;
 
     // Embedded blob inside the FBX itself.
-    if (tex->content.size > 0 && tex->content.data != nullptr)
+    if (texture->content.size > 0 && texture->content.data != nullptr)
     {
-        EmbeddedImage ei{};
-        const auto* bytes = static_cast<const uint8_t*>(tex->content.data);
-        ei.Data = ByteBuffer::CopyOf({bytes, tex->content.size});
-        ei.MimeType = tex->filename.length > 0
-            ? MimeFromTextureExtension(std::filesystem::path(std::string(tex->filename.data, tex->filename.length)))
+        EmbeddedImage image{};
+        const auto* bytes = static_cast<const uint8_t*>(texture->content.data);
+        image.Data = ByteBuffer::CopyOf({bytes, texture->content.size});
+        image.MimeType = texture->filename.length > 0
+            ? MimeFromTextureExtension(PathFromUfbxString(texture->filename))
             : "image/png";
-        const int idx = static_cast<int>(outImages.size());
-        outImages.push_back(std::move(ei));
-        cache.emplace(tex, idx);
-        return idx;
+        const int imageIndex = static_cast<int>(outImages.size());
+        outImages.push_back(std::move(image));
+        cache.InsertOrAssign(use, imageIndex);
+        return imageIndex;
     }
 
     // External file on disk.
-    const std::filesystem::path resolved = ResolveTextureOnDisk(tex, modelDir);
+    const TextureOnDisk found = ResolveTextureOnDisk(texture, modelPath.parent_path(), kind, scope);
+    const std::filesystem::path& resolved = found.File;
+    std::error_code ec;
+    if (resolved.empty() && !found.OutsideProject.empty())
+    {
+        // diskCache keeps -1 for an outside file whose path has an exact UTF-8 form, so a second texture that
+        // names it gives no second warning.
+        const std::filesystem::path outside = std::filesystem::absolute(found.OutsideProject, ec).lexically_normal();
+        if (!HasExactUtf8Form(outside))
+            scope.WarnFileOutside(modelPath, outside);
+        else if (const std::string key = PathToUtf8(outside); !diskCache.Contains(key))
+        {
+            diskCache.InsertOrAssign(key, -1);
+            scope.WarnFileOutside(modelPath, outside);
+        }
+        cache.InsertOrAssign(use, -1);
+        return -1;
+    }
     if (resolved.empty())
     {
-        cache.emplace(tex, -1);
+        const std::string fileName = PathToUtf8(PathFromUfbxString(texture->filename).filename());
+        if (!fileName.empty() && warnedMissing.Insert({fileName, kind}))
+            Logger::Log::Warning("FBX '{}': the {} texture '{}' is not found beside the model or in a Textures, Materials "
+                                 "or Maps folder at or above it; the slot stays empty. A file is not used when its name ends "
+                                 "in another map kind (_N, _S, _M), when the slot is not a color slot and the file's name "
+                                 "states no map kind, or when only the first part of the name (up to the first _, - or .) "
+                                 "matches. Put the file there, or change the file name in the FBX.",
+                                 PathToUtf8(FileSystem::PathAsOnDisk(modelPath)), FbxMapKindName(kind), fileName);
+        cache.InsertOrAssign(use, -1);
         return -1;
     }
 
-    std::error_code ec;
-    const std::string canonical = std::filesystem::absolute(resolved, ec).string();
-    if (auto it = diskCache.find(canonical); it != diskCache.end())
+    // A path with no exact UTF-8 form can share its text with another file, so it stays out of diskCache.
+    const std::filesystem::path absolutePath = std::filesystem::absolute(resolved, ec);
+    const bool cacheable = HasExactUtf8Form(absolutePath);
+    const std::string canonical = PathToUtf8(absolutePath);
+    if (const int* known = cacheable ? diskCache.Find(canonical) : nullptr)
     {
-        cache.emplace(tex, it->second);
-        return it->second;
+        cache.InsertOrAssign(use, *known);
+        return *known;
     }
 
-    EmbeddedImage ei{};
-    ByteBuffer fileBytes;
-    if (!ReadFileBytesShared(resolved, fileBytes))
+    EmbeddedImage image{};
+    if (!needsBytes)
+        image.AssetGuid = ModelImport::FindTrackedImage(resolved);
+    if (image.AssetGuid.IsNull())
     {
-        Logger::Log::Warning("FBX: could not read external texture '{}'", resolved.string());
-        cache.emplace(tex, -1);
-        return -1;
+        ByteBuffer fileBytes;
+        if (!ReadFileBytesShared(resolved, fileBytes))
+        {
+            Logger::Log::Warning("FBX: could not read external texture '{}'", PathToUtf8(resolved));
+            cache.InsertOrAssign(use, -1);
+            return -1;
+        }
+        image.Data = std::move(fileBytes);
+        if (image.Data.Size() == 0)
+        {
+            Logger::Log::Warning("FBX: external texture is empty '{}'", PathToUtf8(resolved));
+            cache.InsertOrAssign(use, -1);
+            return -1;
+        }
     }
-    ei.Data = std::move(fileBytes);
-    if (ei.Data.Size() == 0)
-    {
-        Logger::Log::Warning("FBX: external texture is empty '{}'", resolved.string());
-        cache.emplace(tex, -1);
-        return -1;
-    }
-    ei.MimeType = MimeFromTextureExtension(resolved);
-    const int idx = static_cast<int>(outImages.size());
-    outImages.push_back(std::move(ei));
-    cache.emplace(tex, idx);
-    diskCache.emplace(canonical, idx);
-    return idx;
+    image.MimeType = MimeFromTextureExtension(resolved);
+    const int imageIndex = static_cast<int>(outImages.size());
+    outImages.push_back(std::move(image));
+    cache.InsertOrAssign(use, imageIndex);
+    if (cacheable)
+        diskCache.InsertOrAssign(canonical, imageIndex);
+    return imageIndex;
 }
 
 // The name an embedded image's decode warning carries.
@@ -705,11 +886,68 @@ int MergeAlphaTextureIntoAlbedo(Vector<EmbeddedImage>& images,
     return mergedIndex;
 }
 
-void AssignEmbeddedRef(String& outSlot, int embeddedIndex)
+namespace
 {
-    if (embeddedIndex >= 0)
-        outSlot = std::string(kEmbeddedTexturePrefix) + std::to_string(static_cast<unsigned>(embeddedIndex));
+// The texture state of one FBX load. A path-only image and a byte-holding image of one texture are
+// separate entries, so each has its own caches. Scope bounds the files that the load reads.
+struct FbxTextureLoad
+{
+    const std::filesystem::path& ModelPath;
+    Vector<EmbeddedImage>& Images;
+    AssetSourceScope Scope;
+    FlatMap<FbxTextureUse, int> Textures;
+    FlatMap<FbxTextureUse, int> ByteTextures;
+    FlatMap<std::string, int> Files;
+    FlatMap<std::string, int> ByteFiles;
+    FlatSet<std::pair<std::string, FbxMapKind>> WarnedMissing;
+};
+
+// Load the image of `texture` once and return its index in `load.Images`, or -1. `needsBytes` selects the
+// byte-holding image.
+int LoadFbxTextureImage(FbxTextureLoad& load, const ufbx_texture* texture, FbxMapKind kind, bool needsBytes)
+{
+    return AppendEmbeddedTextureForUfbx(texture, load.ModelPath, kind, needsBytes, load.Scope, load.Images,
+                                        needsBytes ? load.ByteTextures : load.Textures,
+                                        needsBytes ? load.ByteFiles : load.Files, load.WarnedMissing);
 }
+
+const ufbx_texture* FirstTexture(const ufbx_texture* first, const ufbx_texture* second)
+{
+    return first ? first : second;
+}
+
+// The texture that LoadFBX reads for each slot of a material: the PBR map first, then the FBX map
+// for an export that has no PBR block. LoadFBX reads Transparency only when Opacity gives no image.
+// FbxImport::ListTextureFileUses uses the same choice.
+struct FbxSlotTextures
+{
+    const ufbx_texture* Opacity = nullptr;
+    const ufbx_texture* Transparency = nullptr;
+    const ufbx_texture* Diffuse = nullptr;
+    const ufbx_texture* Normal = nullptr;
+    const ufbx_texture* Specular = nullptr;
+    const ufbx_texture* Emissive = nullptr;
+    const ufbx_texture* Occlusion = nullptr;
+    const ufbx_texture* Roughness = nullptr;
+    const ufbx_texture* Metallic = nullptr;
+};
+
+FbxSlotTextures ChooseFbxSlotTextures(const ufbx_material& material)
+{
+    return {
+        .Opacity = material.pbr.opacity.texture,
+        .Transparency = material.fbx.transparency_color.texture,
+        .Diffuse = FirstTexture(material.pbr.base_color.texture, material.fbx.diffuse_color.texture),
+        .Normal = FirstTexture(material.pbr.normal_map.texture,
+                               FirstTexture(material.fbx.normal_map.texture, material.fbx.bump.texture)),
+        .Specular = FirstTexture(material.pbr.metalness.texture, material.fbx.specular_color.texture),
+        .Emissive = FirstTexture(material.pbr.emission_color.texture, material.fbx.emission_color.texture),
+        .Occlusion = FirstTexture(material.pbr.ambient_occlusion.texture, material.fbx.ambient_color.texture),
+        .Roughness = material.pbr.roughness.texture,
+        .Metallic = material.pbr.metalness.texture,
+    };
+}
+} // namespace
 
 // Footprint demotion for inferred Mask. MergeAlphaTextureIntoAlbedo classifies
 // from whole-texture content, so a shared atlas with cutout regions (e.g.
@@ -774,10 +1012,11 @@ uint32 DemoteMaskMaterialsWithOpaqueUVFootprint(const Vector<Mesh>& meshes,
     struct DecodedAlphaPlane
     {
         Image::Image8 Rgba; // invalid: decode failed (material keeps Mask)
-        AlphaPlaneView Plane;
+        AlphaPlaneView Plane; // points into Rgba's pixel buffer, which stays in place when the map moves the entry
         uint8 MinAlpha = 0;
     };
-    std::unordered_map<int, DecodedAlphaPlane> decodedPlanes;
+    static_assert(std::is_nothrow_move_constructible_v<DecodedAlphaPlane>);
+    FastHashMap<int, DecodedAlphaPlane> decodedPlanes;
     auto decodedPlaneFor = [&images, &decodedPlanes, modelName](int imageIndex) -> const DecodedAlphaPlane&
     {
         auto [it, inserted] = decodedPlanes.try_emplace(imageIndex);
@@ -851,10 +1090,9 @@ uint32 DemoteMaskMaterialsWithOpaqueUVFootprint(const Vector<Mesh>& meshes,
         if (!decoded.Rgba.Valid)
             continue;
 
-        // Shared with the material-registration probe so the two demotion
-        // sites cannot drift apart again; nullopt means the cutoff is
-        // unusable (non-finite, or so high the margin no longer fits under
-        // 255) and the only safe answer is to keep Mask.
+        // The material-registration probe uses the same threshold function.
+        // nullopt means the cutoff is not usable (not finite, or the margin
+        // does not fit under 255): the material keeps Mask.
         const std::optional<uint32> threshold =
             AlphaCutoffOpaqueThreshold(material.AlphaCutoff, kAlphaCutoffSafetyMargin);
         if (!threshold)
@@ -880,7 +1118,7 @@ uint32 DemoteMaskMaterialsWithOpaqueUVFootprint(const Vector<Mesh>& meshes,
             if (mesh.MaterialIndex != static_cast<uint32>(mi))
                 continue;
 
-            auto transformedUV = [&st](const Vertex& vert, float out[2])
+            auto transformedUV = [&st](const Vertex& vert, Mathematics::Vector2& out)
             {
                 const float u = vert.TexCoords[0];
                 const float v = vert.TexCoords[1];
@@ -897,9 +1135,9 @@ uint32 DemoteMaskMaterialsWithOpaqueUVFootprint(const Vector<Mesh>& meshes,
                     const uint32 i2 = indices[i + 2];
                     if (i0 >= vertices.size() || i1 >= vertices.size() || i2 >= vertices.size())
                         continue;
-                    float a[2];
-                    float b[2];
-                    float c[2];
+                    Mathematics::Vector2 a;
+                    Mathematics::Vector2 b;
+                    Mathematics::Vector2 c;
                     transformedUV(vertices[i0], a);
                     transformedUV(vertices[i1], b);
                     transformedUV(vertices[i2], c);
@@ -981,17 +1219,10 @@ bool StackAnimatesAnyProperty(const ufbx_anim_stack& stack)
     return false;
 }
 
-} // namespace
-
-bool ModelAsset::LoadFBX(std::span<const uint8> data,
-                         const std::filesystem::path& modelPathForExternalTextures,
-                         const FbxLoaderOptions& loaderOptions)
+// The ufbx options of a model load. FbxImport::ListTextureFileUses uses them too, because they change
+// what a material binds. `modelPath` must stay alive while ufbx loads.
+ufbx_load_opts MakeFbxLoadOptions(const FbxLoaderOptions& loaderOptions, const std::string& modelPath)
 {
-    // Parse options change the produced geometry, so they are part of the
-    // cooked-LOD cache key (F1): capture the resolved-options hash here, at parse
-    // time, so the cook and the runtime provably key on the same options.
-    m_ParseOptionsHash = HashFbxLoaderOptions(loaderOptions);
-
     ufbx_load_opts opts{};
     // Load raw FBX data; we apply axis and unit (cm→m) conversion
     // ourselves below so vertex data, bone matrices, and animation keys all
@@ -1016,23 +1247,37 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
     opts.node_depth_limit = 512;
     opts.ignore_embedded = !loaderOptions.ImportEmbeddedTextures;
     opts.evaluate_skinning = false;         // we sample skinning ourselves at runtime
-    opts.load_external_files = true;
-    opts.ignore_missing_external_files = true;
-
-    const std::string modelPathStr = modelPathForExternalTextures.string();
-    if (!modelPathStr.empty())
+    // ufbx opens no file besides the model: the engine reads nothing from a geometry cache file.
+    opts.load_external_files = false;
+    if (!modelPath.empty())
     {
-        opts.filename.data = modelPathStr.c_str();
-        opts.filename.length = modelPathStr.size();
+        opts.filename.data = modelPath.c_str();
+        opts.filename.length = modelPath.size();
     }
+    return opts;
+}
+
+} // namespace
+
+bool ModelAsset::LoadFBX(std::span<const uint8> data,
+                         const std::filesystem::path& modelPathForExternalTextures,
+                         const FbxLoaderOptions& loaderOptions)
+{
+    // Parse options change the produced geometry, so they are part of the
+    // cooked-LOD cache key (F1): capture the resolved-options hash here, at parse
+    // time, so the cook and the runtime provably key on the same options.
+    m_ParseOptionsHash = HashFbxLoaderOptions(loaderOptions);
+
+    const std::string modelPathStr = PathToUtf8(modelPathForExternalTextures);
+    const ufbx_load_opts opts = MakeFbxLoadOptions(loaderOptions, modelPathStr);
 
     ufbx_error err{};
     ufbx_scene* scene = ufbx_load_memory(data.data(), data.size(), &opts, &err);
     if (!scene)
     {
-        Logger::Log::Error("ufbx: failed to load FBX '{}': {}",
-                           GetName(),
-                           err.description.length > 0 ? std::string(err.description.data, err.description.length) : "(no message)");
+        m_LoadFailure = std::string(err.description.data, err.description.length);
+        Logger::Log::Error("ufbx: failed to load FBX '{}': {}", GetName(),
+                           m_LoadFailure.empty() ? std::string("(no message)") : m_LoadFailure);
         return false;
     }
 
@@ -1097,10 +1342,8 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
     std::vector<float> restR(boneCount * 4u, 0.0f);
     std::vector<float> restS(boneCount * 3u, 1.0f);
     std::vector<float> restLocalRM(boneCount * 16u, 0.0f);
-    std::unordered_map<const ufbx_node*, uint32> nodeToBoneIndex;
-    std::unordered_map<std::string, uint32> firstBoneIndexByName;
+    FastHashMap<const ufbx_node*, uint32> nodeToBoneIndex;
     nodeToBoneIndex.reserve(boneCount * 2u);
-    firstBoneIndexByName.reserve(boneCount * 2u);
 
     // Pass 1: register every node so parent lookups can resolve regardless
     // of ordering in scene->nodes.
@@ -1108,11 +1351,6 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
     {
         const ufbx_node* node = scene->nodes.data[i];
         nodeToBoneIndex.emplace(node, i);
-        if (node->name.length > 0)
-        {
-            const std::string nm(node->name.data, node->name.length);
-            firstBoneIndexByName.emplace(nm, i);
-        }
     }
 
     // Pass 2: populate parent indices and rest TRS.
@@ -1323,16 +1561,7 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
     m_Materials.clear();
     m_Materials.reserve(scene->materials.count);
 
-    std::unordered_map<const ufbx_texture*, int> textureCache;
-    std::unordered_map<std::string, int> diskCache;
-    const std::filesystem::path modelDir = modelPathForExternalTextures.empty()
-        ? std::filesystem::path{}
-        : modelPathForExternalTextures.parent_path();
-
-    auto resolveTextureRef = [&](const ufbx_texture* tex) -> int
-    {
-        return AppendEmbeddedTextureForUfbx(tex, modelDir, m_EmbeddedImages, textureCache, diskCache);
-    };
+    FbxTextureLoad textures{.ModelPath = modelPathForExternalTextures, .Images = m_EmbeddedImages};
 
     auto floatOr = [](const ufbx_material_map& map, float fallback) -> float
     {
@@ -1441,93 +1670,91 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
             if (opacity < 0.999f)
                 out.AlphaMode = AlphaMode::Blend;
         }
-        int alphaTextureIdx = -1;
-        if (mat->pbr.opacity.texture || mat->fbx.transparency_color.texture)
+        const FbxSlotTextures chosen = ChooseFbxSlotTextures(*mat);
+        int alphaImageIndex = -1;
+        if (chosen.Opacity || chosen.Transparency)
         {
-            if (const int idx = resolveTextureRef(mat->pbr.opacity.texture); idx >= 0)
+            if (const int opacityIndex = LoadFbxTextureImage(textures, chosen.Opacity, FbxMapKind::Opacity, true);
+                opacityIndex >= 0)
             {
-                alphaTextureIdx = idx;
+                alphaImageIndex = opacityIndex;
                 out.AlphaMode = AlphaMode::Blend;
             }
-            else if (const int idx2 = resolveTextureRef(mat->fbx.transparency_color.texture); idx2 >= 0)
+            else if (const int transparencyIndex =
+                         LoadFbxTextureImage(textures, chosen.Transparency, FbxMapKind::Opacity, true);
+                     transparencyIndex >= 0)
             {
-                alphaTextureIdx = idx2;
+                alphaImageIndex = transparencyIndex;
                 out.AlphaMode = AlphaMode::Blend;
             }
         }
 
         out.DoubleSided = mat->features.double_sided.enabled;
 
-        // Texture references — PBR maps first, fall back to FBX maps for
-        // exports that didn't write the PBR block.
-        const ufbx_texture* diffuseTexture = mat->pbr.base_color.texture
-            ? mat->pbr.base_color.texture
-            : mat->fbx.diffuse_color.texture;
-        int diffuseTextureIdx = resolveTextureRef(diffuseTexture);
-        if (diffuseTextureIdx >= 0 && alphaTextureIdx >= 0)
+        const ufbx_texture* diffuseTexture = chosen.Diffuse;
+        // The alpha merge decodes the base color, so it is read as bytes when an opacity map gives an image.
+        int diffuseImageIndex = LoadFbxTextureImage(textures, diffuseTexture, FbxMapKind::Color, alphaImageIndex >= 0);
+        if (diffuseImageIndex >= 0 && alphaImageIndex >= 0)
         {
-            diffuseTextureIdx = MergeAlphaTextureIntoAlbedo(m_EmbeddedImages, diffuseTextureIdx, alphaTextureIdx,
+            diffuseImageIndex = MergeAlphaTextureIntoAlbedo(m_EmbeddedImages, diffuseImageIndex, alphaImageIndex,
                                                             out.AlphaMode, GetName());
             // The merge classifies Mask from texture content alone (only 0/255
             // alpha values) — mark it inferred so PostLoad's footprint demotion
             // knows this Mask is not authored intent.
             out.AlphaModeInferred = out.AlphaMode == AlphaMode::Mask;
         }
-        if (diffuseTextureIdx >= 0)
+        if (diffuseImageIndex >= 0)
         {
-            AssignEmbeddedRef(out.DiffuseTexture, diffuseTextureIdx);
+            out.DiffuseTexture = ModelImport::ImageTextureRef(m_EmbeddedImages, diffuseImageIndex);
             out.DiffuseTextureTransform = ReadTextureTransform(diffuseTexture);
         }
 
-        const ufbx_texture* normalTexture = mat->pbr.normal_map.texture
-            ? mat->pbr.normal_map.texture
-            : (mat->fbx.normal_map.texture ? mat->fbx.normal_map.texture : mat->fbx.bump.texture);
-        if (const int idx = resolveTextureRef(normalTexture); idx >= 0)
+        const ufbx_texture* normalTexture = chosen.Normal;
+        if (const int normalIndex = LoadFbxTextureImage(textures, normalTexture, FbxMapKind::Normal, false);
+            normalIndex >= 0)
         {
-            AssignEmbeddedRef(out.NormalTexture, idx);
+            out.NormalTexture = ModelImport::ImageTextureRef(m_EmbeddedImages, normalIndex);
             out.NormalTextureTransform = ReadTextureTransform(normalTexture);
         }
 
-        const ufbx_texture* specularTexture = mat->pbr.metalness.texture
-            ? mat->pbr.metalness.texture
-            : mat->fbx.specular_color.texture;
-        if (const int idx = resolveTextureRef(specularTexture); idx >= 0)
+        const ufbx_texture* specularTexture = chosen.Specular;
+        if (const int specularIndex = LoadFbxTextureImage(textures, specularTexture, FbxMapKind::Specular, false);
+            specularIndex >= 0)
         {
-            AssignEmbeddedRef(out.SpecularTexture, idx);
+            out.SpecularTexture = ModelImport::ImageTextureRef(m_EmbeddedImages, specularIndex);
             out.SpecularTextureTransform = ReadTextureTransform(specularTexture);
         }
 
-        const ufbx_texture* emissiveTexture = mat->pbr.emission_color.texture
-            ? mat->pbr.emission_color.texture
-            : mat->fbx.emission_color.texture;
-        const int emissiveIndex = resolveTextureRef(emissiveTexture);
+        const ufbx_texture* emissiveTexture = chosen.Emissive;
+        const int emissiveIndex = LoadFbxTextureImage(textures, emissiveTexture, FbxMapKind::Emissive, false);
         if (emissiveIndex >= 0)
         {
-            AssignEmbeddedRef(out.EmissiveTexture, emissiveIndex);
+            out.EmissiveTexture = ModelImport::ImageTextureRef(m_EmbeddedImages, emissiveIndex);
             out.EmissiveTextureTransform = ReadTextureTransform(emissiveTexture);
         }
         FbxImport::ReadEmissiveColor(*mat, emissiveIndex >= 0, out.EmissiveColor);
 
-        const ufbx_texture* occlusionTexture = mat->pbr.ambient_occlusion.texture
-            ? mat->pbr.ambient_occlusion.texture
-            : mat->fbx.ambient_color.texture;
-        if (const int idx = resolveTextureRef(occlusionTexture); idx >= 0)
+        const ufbx_texture* occlusionTexture = chosen.Occlusion;
+        if (const int occlusionIndex = LoadFbxTextureImage(textures, occlusionTexture, FbxMapKind::Occlusion, false);
+            occlusionIndex >= 0)
         {
-            AssignEmbeddedRef(out.OcclusionTexture, idx);
+            out.OcclusionTexture = ModelImport::ImageTextureRef(m_EmbeddedImages, occlusionIndex);
             out.OcclusionTextureTransform = ReadTextureTransform(occlusionTexture);
         }
 
-        const ufbx_texture* roughnessTexture = mat->pbr.roughness.texture;
-        if (const int idx = resolveTextureRef(roughnessTexture); idx >= 0)
+        const ufbx_texture* roughnessTexture = chosen.Roughness;
+        if (const int roughnessIndex = LoadFbxTextureImage(textures, roughnessTexture, FbxMapKind::Roughness, false);
+            roughnessIndex >= 0)
         {
-            AssignEmbeddedRef(out.RoughnessTexture, idx);
+            out.RoughnessTexture = ModelImport::ImageTextureRef(m_EmbeddedImages, roughnessIndex);
             out.RoughnessTextureTransform = ReadTextureTransform(roughnessTexture);
         }
 
-        const ufbx_texture* metallicTexture = mat->pbr.metalness.texture;
-        if (const int idx = resolveTextureRef(metallicTexture); idx >= 0)
+        const ufbx_texture* metallicTexture = chosen.Metallic;
+        if (const int metallicIndex = LoadFbxTextureImage(textures, metallicTexture, FbxMapKind::Metallic, false);
+            metallicIndex >= 0)
         {
-            AssignEmbeddedRef(out.MetallicTexture, idx);
+            out.MetallicTexture = ModelImport::ImageTextureRef(m_EmbeddedImages, metallicIndex);
             out.MetallicTextureTransform = ReadTextureTransform(metallicTexture);
         }
 
@@ -1615,9 +1842,11 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
                 if (auto it = nodeToBoneIndex.find(meshNode); it != nodeToBoneIndex.end())
                 {
                     skeleton->MeshRootNode = static_cast<int32>(it->second);
+                    static_assert(sizeof(Mathematics::Matrix4x4) == 16 * sizeof(float),
+                                  "the store writes 16 column-major floats through Data()");
                     StoreUfbxMatrixAsColumnMajorTargetSpace(
                         meshNode->geometry_to_world, axisConversion, unitScale,
-                        skeleton->MeshRootWorld);
+                        skeleton->MeshRootWorld.Data());
                 }
             }
         }
@@ -1723,7 +1952,7 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
             // appropriate. The dedup key is a tuple of per-attribute
             // index-lookups so a vertex split across UV/normal seams gets
             // its own entry but shared corners are reused.
-            std::unordered_map<VertexDedupKey, uint32, VertexDedupKeyHash> vertexCache;
+            FastHashMap<VertexDedupKey, uint32, VertexDedupKeyHash> vertexCache;
             mesh.Vertices.reserve(uMesh->num_vertices);
 
             // Parallel to mesh.Vertices: the originating ufbx mesh vertex
@@ -2318,12 +2547,13 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
     }
 
     // ---------------------------------------------------------------
-    // Animation metadata — names + presence flag. Curve data is loaded
-    // separately by AnimationClip when the user selects a clip.
+    // Animations — names, presence flag, and one embedded clip for each
+    // stack that animates a property, loaded with the model.
     // ---------------------------------------------------------------
     m_HasAnimations = scene->anim_stacks.count > 0;
     m_AnimationNames.reserve(scene->anim_stacks.count);
     m_EmbeddedClipGuids.reserve(scene->anim_stacks.count);
+    std::vector<std::shared_ptr<AnimationClip>> clips;
     for (size_t ai = 0; ai < scene->anim_stacks.count; ++ai)
     {
         const ufbx_anim_stack* stack = scene->anim_stacks.data[ai];
@@ -2347,10 +2577,17 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
         // this, the FBX-derived clips slip through the structural body-
         // bone fallback when target + source rigs share bone indices
         // (e.g., Synty BusinessMale + A_Walk_F_Masc).
-        clip->SetSourceInfo(modelPathForExternalTextures, static_cast<uint32>(ai));
-        // Parse from the bytes this load already holds: Load() would read the
-        // file again and keep a copy of it for the clip's lifetime.
-        if (!clip->LoadFromData(data))
+        clip->SetSource(AssetReference(GetGUID(), AssetType::Model, PathToUtf8(GetPath())), static_cast<uint32>(ai));
+        clips.push_back(std::move(clip));
+    }
+
+    // One parse of the bytes this load holds serves every clip; Load() would
+    // read the file again for each clip and keep a copy of it.
+    AnimationClip::LoadFbxClipsFromData(data, clips);
+    for (std::shared_ptr<AnimationClip>& clip : clips)
+    {
+        const uint32 ai = clip->GetSelectedAnimationIndex();
+        if (clip->GetState() != AssetState::Loaded)
         {
             Logger::Log::Warning("ModelAsset: failed to load embedded clip {} of '{}'",
                                  ai, GetName());
@@ -2359,10 +2596,11 @@ bool ModelAsset::LoadFBX(std::span<const uint8> data,
         {
             Logger::Log::Warning("ModelAsset: animation '{}' of '{}' has no length and no key, so it "
                                  "cannot play. Add a key to it in the source file, or delete it there.",
-                                 m_AnimationNames.back(), GetName());
+                                 m_AnimationNames[ai], GetName());
         }
         else
         {
+            const GUID clipGuid = clip->GetGUID();
             StageOrPublishRuntimeClip(clipGuid, std::move(clip));
         }
     }
@@ -2406,6 +2644,98 @@ void ModelAsset::DemoteInferredMaskMaterials()
             "(fully-opaque diffuse-UV footprint)",
             GetName(), demoted);
     }
+}
+
+namespace
+{
+// A material map of an FBX, the file that LoadFBX finds for it, and how LoadFBX uses that file.
+struct FbxNamedTexture
+{
+    const char* Map = "";
+    bool FillsSlot = true;
+    bool Decoded = false; // LoadFBX decodes the file for an alpha merge.
+    TextureOnDisk File;
+};
+
+// The file that LoadFBX finds for `texture`, read by a slot of map kind `kind`. Nothing for no texture or for
+// embedded content.
+TextureOnDisk FindFbxTextureFile(const ufbx_texture* texture, const std::filesystem::path& modelDir, FbxMapKind kind,
+                                 const AssetSourceScope& scope)
+{
+    if (texture == nullptr || texture->content.size > 0)
+        return {};
+    TextureOnDisk found = ResolveTextureOnDisk(texture, modelDir, kind, scope);
+    found.File = found.File.lexically_normal();
+    found.OutsideProject = found.OutsideProject.lexically_normal();
+    return found;
+}
+
+// True when LoadFBX loads an image for `texture`: embedded content or the file of `found`.
+bool FbxTextureLoads(const ufbx_texture* texture, const TextureOnDisk& found)
+{
+    return texture != nullptr && (texture->content.size > 0 || !found.File.empty());
+}
+} // namespace
+
+Vector<FbxImport::TextureFileUse> FbxImport::ListTextureFileUses(const std::filesystem::path& modelPath)
+{
+    Vector<TextureFileUse> uses;
+    if (LowerCaseExtension(modelPath) != ".fbx")
+        return uses;
+    const std::string utf8Path = PathToUtf8(modelPath); // ufbx reads a file name as UTF-8.
+    ufbx_load_opts options = MakeFbxLoadOptions(ResolveFbxLoaderOptions(modelPath), utf8Path);
+    // Only the materials are read: no geometry or animation.
+    options.ignore_geometry = true;
+    options.ignore_animation = true;
+    // A shared read, so that an external tool can replace or delete the model while the list reads it.
+    ByteBuffer bytes;
+    if (!ReadFileBytesShared(modelPath, bytes))
+        return uses;
+    ufbx_error error{};
+    ufbx_scene* scene = ufbx_load_memory(bytes.Data(), bytes.Size(), &options, &error);
+    if (!scene)
+        return uses;
+    const std::unique_ptr<ufbx_scene, decltype(&ufbx_free_scene)> owned(scene, &ufbx_free_scene);
+    const std::filesystem::path modelDir = modelPath.parent_path();
+    const AssetSourceScope scope;
+    for (size_t index = 0; index < scene->materials.count; ++index)
+    {
+        const FbxSlotTextures chosen = ChooseFbxSlotTextures(*scene->materials.data[index]);
+        // LoadFBX merges an opacity image into the albedo's alpha: it decodes both files, and the opacity file fills
+        // no slot of its own. It reads the transparency map only when the opacity map gives no image.
+        const TextureOnDisk opacity = FindFbxTextureFile(chosen.Opacity, modelDir, FbxMapKind::Opacity, scope);
+        const bool opacityLoads = FbxTextureLoads(chosen.Opacity, opacity);
+        const ufbx_texture* transparencyTexture = opacityLoads ? nullptr : chosen.Transparency;
+        const TextureOnDisk transparency =
+            FindFbxTextureFile(transparencyTexture, modelDir, FbxMapKind::Opacity, scope);
+        const bool mergesAlpha = opacityLoads || FbxTextureLoads(transparencyTexture, transparency);
+        // ModelMaterialBridge binds the specular map as metallicRoughnessMap only when LoadFBX loads no roughness or
+        // metallic map.
+        const TextureOnDisk roughness = FindFbxTextureFile(chosen.Roughness, modelDir, FbxMapKind::Roughness, scope);
+        const TextureOnDisk metallic = FindFbxTextureFile(chosen.Metallic, modelDir, FbxMapKind::Metallic, scope);
+        const bool separateMaps = FbxTextureLoads(chosen.Roughness, roughness) || FbxTextureLoads(chosen.Metallic, metallic);
+        const FbxNamedTexture named[] = {
+            {"albedoMap", true, mergesAlpha, FindFbxTextureFile(chosen.Diffuse, modelDir, FbxMapKind::Color, scope)},
+            {"normalMap", true, false, FindFbxTextureFile(chosen.Normal, modelDir, FbxMapKind::Normal, scope)},
+            {separateMaps ? "specularColor" : "metallicRoughnessMap", !separateMaps, false,
+             FindFbxTextureFile(chosen.Specular, modelDir, FbxMapKind::Specular, scope)},
+            {"emissiveMap", true, false, FindFbxTextureFile(chosen.Emissive, modelDir, FbxMapKind::Emissive, scope)},
+            {"aoMap", true, false, FindFbxTextureFile(chosen.Occlusion, modelDir, FbxMapKind::Occlusion, scope)},
+            {"roughnessMap", true, false, roughness},
+            {"metallicMap", true, false, metallic},
+            {"opacity", false, true, opacity},
+            {"opacity", false, true, transparency},
+        };
+        for (const FbxNamedTexture& entry : named)
+        {
+            const bool outside = entry.File.File.empty();
+            const std::filesystem::path& path = outside ? entry.File.OutsideProject : entry.File.File;
+            if (!path.empty())
+                uses.push_back({static_cast<uint32>(index), entry.Map, entry.FillsSlot, path,
+                                !outside && (entry.Decoded || entry.File.FoundByWalk), outside});
+        }
+    }
+    return uses;
 }
 
 } // namespace GameEngine

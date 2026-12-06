@@ -27,11 +27,15 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-// r32f storage on both ends: the source is the phase-A depth (mip 0) or the
-// previous pyramid mip (reduce); the dest is the pyramid mip being written.
-// Both bound as single-mip views so image coordinates address the intended
-// level directly.
+// The source is the previous pyramid mip as r32f storage. The hzb_build_from_depth build
+// (HZB_BUILD_FROM_DEPTH) reads the view depth for mip 0: a depth format has no storage usage,
+// so that build samples it, and a texel fetch gives the same float as an image load.
+#ifdef HZB_BUILD_FROM_DEPTH
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+#else
 layout(set = 0, binding = 0, r32f) uniform readonly image2D uSrc;
+#endif
+// The dest is the pyramid mip being written, as a single-mip view.
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D uDst;
 
 layout(push_constant) uniform PushConstants
@@ -45,7 +49,11 @@ layout(push_constant) uniform PushConstants
 
 float LoadClamped(ivec2 c, ivec2 maxCoord)
 {
+#ifdef HZB_BUILD_FROM_DEPTH
+    return texelFetch(uSrc, clamp(c, ivec2(0), maxCoord), 0).r;
+#else
     return imageLoad(uSrc, clamp(c, ivec2(0), maxCoord)).r;
+#endif
 }
 
 // Uniform control flow: mode is a push constant, identical across the dispatch.

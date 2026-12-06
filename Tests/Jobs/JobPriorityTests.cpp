@@ -6,7 +6,8 @@
 // Layers:
 //  - JobPriorityTest: each class lane executes when the pool is idle (through the
 //    shared wake protocol, spin=on and spin=off), an Awaited job starts before a
-//    queued flood and before the worker's local queue, an Awaited body's forks
+//    queued flood and before the worker's local queue, a Normal job starts
+//    before a queued background flood, an Awaited body's forks
 //    stay Awaited; background never enters worker-local
 //    queues or the steal ring (census pin), F12 cancellation over the
 //    background arm, and mixed-class conservation under an MPMC mix.
@@ -14,10 +15,11 @@
 //    background tasks EXECUTE in the F13 drain, queued background Submit
 //    tasks are CANCELLED (waiter woken), post-Shutdown EnqueueWork(bg) runs
 //    synchronously — plus background batches racing Shutdown dropping nothing.
-//  - JobSystemBench.BENCHMARK_NormalForkUnderBackgroundFlood: the starvation
-//    gate. In-file basis (the #242 pattern): warm-storm fork median measured
-//    in the SAME run, then re-measured with >=10k background tasks
-//    continuously queued; the flooded median must stay within 3x the basis.
+//  - JobSystemBench.BENCHMARK_NormalForkUnderBackgroundFlood: the cost a held
+//    flood adds to a Normal fork. In-file basis (the #242 pattern): warm-storm
+//    fork median measured in the SAME run, then the median of the forks that
+//    ran with background tasks queued over the whole fork must stay within 3x
+//    the basis (9x off Windows).
 
 #include "JobSystem/ParallelAlgorithms.h"
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -268,7 +270,7 @@ TEST_P(JobPriorityLaneTest, CancelQueuedSubmitNeverExecutes)
     for (auto& handle : handles) {
         EXPECT_FALSE(handle.Cancel()); // single-fire: arbitration already decided
         EXPECT_TRUE(handle.IsDone());
-        EXPECT_TRUE(handle.HasFailed());
+        EXPECT_TRUE(handle.IsCancelled());
         EXPECT_FALSE(handle.IsCompleted());
     }
 
@@ -505,6 +507,45 @@ TEST(JobPriorityTest, AwaitedJobStartsBeforeAQueuedFlood)
 }
 
 /**
+ * @brief A Normal job published behind a queued Background flood is the next
+ * job a worker takes: on a one-worker pool it starts before any job of the
+ * flood. The worker is held while both are queued, so the count does not
+ * depend on the machine's load.
+ */
+TEST(JobPriorityTest, NormalJobStartsBeforeAQueuedBackgroundFlood)
+{
+    constexpr uint64_t kFlood = 256;
+    // Declared before the pool: its jobs read them until the pool has drained.
+    std::atomic<bool> gate{false};
+    std::atomic<bool> holding{false};
+    std::atomic<uint64_t> floodRan{0};
+    std::atomic<int64_t> floodRanBeforeNormal{-1};
+    std::vector<CountingFn> backgroundFlood(kFlood, CountingFn{&floodRan});
+    WorkStealingThreadPool pool(1);
+    GateGuard gateGuard{gate};
+
+    pool.EnqueueWork([&gate, &holding] {
+        holding.store(true, std::memory_order_release);
+        while (!gate.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    });
+    ASSERT_TRUE(WaitUntil([&] { return holding.load(std::memory_order_acquire); }, std::chrono::seconds(10)));
+
+    pool.EnqueueWorkBatch(std::span<CountingFn>(backgroundFlood), JobPriority::Background);
+    pool.EnqueueWork([&floodRan, &floodRanBeforeNormal] { floodRanBeforeNormal.store(floodRan.load()); },
+                     JobPriority::Normal);
+    gate.store(true, std::memory_order_release);
+
+    ASSERT_TRUE(WaitUntil([&] { return floodRanBeforeNormal.load() >= 0 && floodRan.load() == kFlood; },
+                          std::chrono::seconds(10)))
+        << "flood ran " << floodRan.load() << " of " << kFlood << ", before the Normal job "
+        << floodRanBeforeNormal.load();
+    EXPECT_EQ(floodRanBeforeNormal.load(), 0) << "background jobs ran before the Normal job";
+    pool.Shutdown();
+}
+
+/**
  * @brief The Awaited lane comes before the worker's own local queue: graph
  * tasks published on the worker, then an Awaited job, and the worker takes the
  * Awaited job first.
@@ -674,8 +715,8 @@ TEST_P(JobPriorityLaneTest, DrainExecutesBareJobsAndCancelsHandles)
     waiter.join();
     EXPECT_FALSE(victimRan.load()) << "a Submit task on the lane executed during shutdown";
     EXPECT_TRUE(victimHandle.IsDone());
-    EXPECT_TRUE(victimHandle.HasFailed());    // Cancelled reads as failed
-    EXPECT_FALSE(victimHandle.IsCompleted()); // ...and never as completed
+    EXPECT_TRUE(victimHandle.IsCancelled());
+    EXPECT_FALSE(victimHandle.IsCompleted());
 
     // Post-shutdown: fire-and-forget on the lane runs synchronously on the
     // caller (same terminal behavior as Normal).
@@ -752,35 +793,45 @@ TEST(JobPriorityShutdownTest, BackgroundBatchVsShutdownNothingDropped)
 }
 
 /**
- * @brief The starvation gate (Background must never starve Normal): normal
- * fork-join latency with >=10k background tasks continuously queued must stay
- * within 3x the warm-storm basis measured IN THE SAME RUN (the #242 in-file
- * basis pattern — no cross-run baselines). Background is polled last in every
- * scan, so the only legitimate interference is the remainder of an
- * already-claimed background body plus one relaxed gate load per scan.
+ * @brief The cost a background flood adds to a Normal fork: the median of the forks that ran with background tasks
+ * queued over the whole fork stays within 3x the same run's warm-storm basis (9x off Windows). The fork's caller runs
+ * each unit no helper took, so this cannot see the scan order: NormalJobStartsBeforeAQueuedBackgroundFlood pins it.
  */
 TEST(JobSystemBench, BENCHMARK_NormalForkUnderBackgroundFlood)
 {
     constexpr int kWarmup = 100;
     constexpr int kIterations = 1000;
     constexpr uint32_t kFanout = 8;
+    constexpr uint32_t kWorkers = 8;
     constexpr uint32_t kFloodFloor = 10000; // the tasking's "10k queued" regime
     constexpr size_t kTopUpBatch = 4096;
+    // A sample is flooded when the background queue read right after its fork is at or above this. Nothing adds
+    // background work between the top-up and that read, so the queue held it over the whole fork. One task for each
+    // worker can be taken and not yet counted; the floor doubles that as a margin.
+    constexpr uint64_t kFloodedSampleFloor = 2 * kWorkers;
+    // The flooded samples the gate needs. Fewer is a failure (the flood was not held) unless the machine is full.
+    constexpr size_t kRequiredFloodedSamples = 500;
     constexpr double kBudgetFactor = 3.0;
     // Guards the ratio against a freak-fast basis sample; only engages when
     // the basis median dips below ~6.7us (typical warm-storm is ~8-13us).
     constexpr double kBudgetFloorUs = 20.0;
     const LatencyBudget loadBudget = ReadLatencyBudget();
 
-    WorkStealingThreadPool pool(8);
+    WorkStealingThreadPool pool(kWorkers);
     pool.SetSpinConfigForTest(100, 2); // shipping spin config, deterministic vs env
 
     std::vector<std::function<void()>> tasks(kFanout, [] {});
     std::mt19937 rng(0xF10D);
     std::uniform_int_distribution<int> gapUs(20, 50);
 
+    // One timed fork and the background queue read right after it.
+    struct ForkSample
+    {
+        double Us = 0.0;
+        uint64_t QueuedAfter = 0;
+    };
     auto measureForks = [&](int iterations, const std::function<void()>& betweenSamples) {
-        std::vector<double> samples;
+        std::vector<ForkSample> samples;
         samples.reserve(static_cast<size_t>(iterations));
         for (int i = 0; i < kWarmup; ++i) {
             if (betweenSamples) {
@@ -795,35 +846,33 @@ TEST(JobSystemBench, BENCHMARK_NormalForkUnderBackgroundFlood)
             BusyWaitUs(gapUs(rng));
             const auto t0 = SteadyClock::now();
             JobSystem::ParallelFor(&pool, kFanout, [&](size_t task) { tasks[task](); });
-            samples.push_back(ElapsedUs(t0, SteadyClock::now()));
+            const double us = ElapsedUs(t0, SteadyClock::now());
+            samples.push_back({us, pool.GetBackgroundQueuedForTests()});
         }
-        std::sort(samples.begin(), samples.end());
         return samples;
+    };
+    // The sorted times of the samples whose queue read is at or above queuedFloor.
+    auto sortedTimes = [](const std::vector<ForkSample>& samples, uint64_t queuedFloor) {
+        std::vector<double> times;
+        for (const ForkSample& sample : samples) {
+            if (sample.QueuedAfter >= queuedFloor) {
+                times.push_back(sample.Us);
+            }
+        }
+        std::sort(times.begin(), times.end());
+        return times;
     };
 
     // Basis: the plain warm-storm shape, measured first in this same run.
-    const std::vector<double> basis = measureForks(kIterations, nullptr);
+    const std::vector<double> basis = sortedTimes(measureForks(kIterations, nullptr), 0);
     const double basisMedian = Percentile(basis, 0.5);
 
-    // Flood: keep >=10k background tasks queued for every sample. Top-up runs
-    // OUTSIDE the timed region; trivial bodies keep all 8 workers churning
-    // the background lane continuously (the max-pressure regime for the
-    // scan-preference order).
+    // Flood: top the background queue up to kFloodFloor before every fork, outside the timed region. Trivial bodies
+    // keep all 8 workers on the background lane.
     std::atomic<uint64_t> backgroundRan{0};
     uint64_t backgroundSubmitted = 0;
-    // Regime tripwire (the slice-7 lesson): the flood must actually be IN the
-    // queue while the forks are measured. Sampled at the top of every top-up
-    // (i.e. right after the previous sample's fork); if the lane ever fully
-    // drained between samples, the "flooded" medians measured a dry regime.
-    uint64_t minObservedQueued = UINT64_MAX;
-    bool firstTopUp = true;
     std::vector<CountingFn> topUp(kTopUpBatch, CountingFn{&backgroundRan});
     auto keepFlooded = [&] {
-        if (!firstTopUp) {
-            minObservedQueued =
-                std::min<uint64_t>(minObservedQueued, pool.GetBackgroundQueuedForTests());
-        }
-        firstTopUp = false;
         while (pool.GetBackgroundQueuedForTests() < kFloodFloor) {
             for (auto& fn : topUp) {
                 fn = CountingFn{&backgroundRan};
@@ -832,45 +881,46 @@ TEST(JobSystemBench, BENCHMARK_NormalForkUnderBackgroundFlood)
             backgroundSubmitted += kTopUpBatch;
         }
     };
-    const std::vector<double> flooded = measureForks(kIterations, keepFlooded);
-    const double floodedMedian = Percentile(flooded, 0.5);
-    // The flood floor was sized on the Windows bench box; a fast wide-core
-    // host can fully drain 10k background tasks between samples, which makes
-    // the regime check advisory there — the relative gate below still runs.
-#if defined(_WIN32)
-    EXPECT_GT(minObservedQueued, 0u)
-        << "flood regime broke: the background lane fully drained between samples, so the "
-           "flooded medians measured a dry queue";
-#else
-    if (minObservedQueued == 0)
-    {
-        std::printf("[bench] flood regime NOTE: background lane drained between samples "
-                    "(fast host) - flooded medians measured a weaker regime\n");
-    }
-#endif
-
-    const double budget = std::max(kBudgetFactor * basisMedian, kBudgetFloorUs);
+    // Only the flooded samples are judged: a fork on a drained queue measures a dry regime.
+    const std::vector<double> flooded =
+        sortedTimes(measureForks(kIterations, keepFlooded), kFloodedSampleFloor);
     std::printf("[bench] fork-under-flood basis:   median=%8.2fus p99=%8.2fus worst=%8.2fus\n",
                 basisMedian, Percentile(basis, 0.99), basis.back());
-    std::printf("[bench] fork-under-flood flooded: median=%8.2fus p99=%8.2fus worst=%8.2fus "
-                "(bg queued floor %u, min observed between samples %llu)\n",
-                floodedMedian, Percentile(flooded, 0.99), flooded.back(), kFloodFloor,
-                static_cast<unsigned long long>(minObservedQueued));
-    std::printf("[bench] fork-under-flood gate: flooded %.2fus vs budget %.2fus (%.1fx basis) "
-                "=> %s\n",
-                floodedMedian, budget, floodedMedian / basisMedian,
-                floodedMedian <= budget ? "PASS" : "MISS");
+    std::printf("[bench] fork-under-flood flooded %zu of %d samples (bg queued floor %u; a sample counts with %llu "
+                "or more queued after its fork; required %zu)\n",
+                flooded.size(), kIterations, kFloodFloor, static_cast<unsigned long long>(kFloodedSampleFloor),
+                kRequiredFloodedSamples);
 
-    // Budget factor calibrated on the Windows bench box; macOS floats a few
-    // percent either side of it on box noise. Off Windows the PASS/MISS line
-    // above reports the regime; a genuine starvation shows up orders of
-    // magnitude out, not at 1.02x of budget.
+    if (flooded.size() < kRequiredFloodedSamples) {
+        // Other processes can hold this thread off its core while the workers drain the queue: on a full machine
+        // (Skip) the count is not judged. Else the flood was not held. Widen scales a time, not a count, so it fails.
+        const LatencyBudget judged = JudgeLatencyBudgetNow(loadBudget);
+        const std::string record = std::to_string(flooded.size()) + " of " + std::to_string(kIterations) +
+                                   " samples flooded, required " + std::to_string(kRequiredFloodedSamples) + ": " +
+                                   judged.Describe();
+        if (judged.Verdict == LatencyBudgetVerdict::Skip) {
+            std::printf("[bench] fork-under-flood not judged: %s\n", record.c_str());
+            ::testing::Test::RecordProperty("flooded samples", record);
+        } else {
+            ADD_FAILURE() << "the flood was not held: " << record;
+        }
+    } else {
+        const double floodedMedian = Percentile(flooded, 0.5);
+        const double budget = std::max(kBudgetFactor * basisMedian, kBudgetFloorUs);
+        std::printf("[bench] fork-under-flood flooded: median=%8.2fus p99=%8.2fus worst=%8.2fus\n", floodedMedian,
+                    Percentile(flooded, 0.99), flooded.back());
+        std::printf("[bench] fork-under-flood gate: flooded %.2fus vs budget %.2fus (%.1fx basis) => %s\n",
+                    floodedMedian, budget, floodedMedian / basisMedian, floodedMedian <= budget ? "PASS" : "MISS");
+
+        // The budget factor is calibrated on the Windows bench box. Elsewhere the budget is three times wider: a real
+        // starvation is orders of magnitude out, not a few percent over the budget.
 #if defined(_WIN32)
-    ExpectWithinBudget(floodedMedian, budget, loadBudget, "background flood starved normal forks (flooded median)");
+        ExpectWithinBudget(floodedMedian, budget, loadBudget, "background flood starved normal forks (flooded median)");
 #else
-    ExpectWithinBudget(floodedMedian, budget * 3.0, loadBudget,
-                       "background flood starved normal forks far beyond box noise (flooded median)");
+        ExpectWithinBudget(floodedMedian, budget * 3.0, loadBudget,
+                           "background flood starved normal forks far beyond box noise (flooded median)");
 #endif
+    }
 
     // Conservation epilogue: Shutdown's drain executes the remaining bare
     // background backlog on this thread (the contract), so every submitted

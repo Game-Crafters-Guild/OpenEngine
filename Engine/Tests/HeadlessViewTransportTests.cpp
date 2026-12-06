@@ -12,9 +12,10 @@
 // There is no golden. The expectation for every mapped destination pixel is the
 // SAME frame's own pre-transport readback, addressed through an index map built
 // from the desc's geometry by BuildTransportIndexMap — which never reads the
-// pass, its shader or its push constants. So a mutation of the pass's origin or
-// window math moves the render and leaves the expectation standing, and a
-// mutation of the sampler moves the pixel values and leaves both standing.
+// pass's shader or its push constants. So a mutation of the pass's window math
+// moves the render and leaves the expectation standing, and a mutation of the
+// sampler moves the pixel values and leaves both standing. The map shares the
+// pass's origin function; PixelPerfectCameraTests pins that function's direction.
 //
 // The comparison is in stored CODES (DestinationCodes), never decoded floats,
 // with zero tolerance: chain rule 5 rejects a band, and a 1-LSB smear is
@@ -490,9 +491,9 @@ TEST(HeadlessViewTransport, Float16GameViewTransportCopiesEveryPixelFromOneSourc
 // 1/30 of a texel from an integer boundary — just inside the 1/32 rule, and the
 // instrument asserts it rather than trusting this note.
 //
-// REDDENS IF: everything arm (a) reddens on, plus the sub-texel sampleOrigin
-// (1 + fracX, 1 - fracY) losing a sign or its one-texel border term, which arm
-// (a)'s zero frac cannot see.
+// REDDENS IF: everything arm (a) reddens on, plus a pass whose sampleOrigin
+// stops being PixelPerfectSampleWindowOrigin of the desc's fracs, which arm
+// (a)'s zero frac cannot see. PixelPerfectCameraTests pins that function's signs.
 TEST(HeadlessViewTransport, TenBitTransportCopiesEveryPixelUnderASubTexelWindowShift)
 {
     HeadlessViewFixture fx;

@@ -29,7 +29,7 @@ constexpr float32 kMinSegmentMeters = 1.0e-4f;
 // One road's arms in a region, gathered before its centerline is built.
 struct RoadArms
 {
-    uint32 Road = 0;
+    ECS::EntityHandle Road{};
     PavingRank Rank;
     std::vector<SG::PavedArmStation> Stations;
     std::vector<Vector2> Spans;
@@ -135,16 +135,16 @@ std::vector<RoadArms> GatherRoadArms(const PavingPlan& plan, uint32 region, std:
         std::vector<SG::PavedArmStation> stations = StationsToStop(plan.Arms[a], stop);
         if (stations.size() < 2u)
             continue;
-        const uint32 roadId = plan.ArmRoads[a];
-        auto found = std::find_if(roads.begin(), roads.end(), [roadId](const RoadArms& road) { return road.Road == roadId; });
+        const ECS::EntityHandle roadEntity = plan.ArmRoads[a];
+        auto found = std::find_if(roads.begin(), roads.end(), [roadEntity](const RoadArms& road) { return road.Road == roadEntity; });
         if (found == roads.end())
         {
             const auto rank = std::find_if(roadRanks.begin(), roadRanks.end(),
-                                           [roadId](const PavingRank& keys) { return keys.Entity == roadId; });
+                                           [roadEntity](const PavingRank& keys) { return keys.Entity == roadEntity; });
             if (rank == roadRanks.end())
                 continue;
             found = roads.insert(roads.end(), RoadArms{});
-            found->Road = roadId;
+            found->Road = roadEntity;
             found->Rank = *rank;
             found->CapHalfLeft = stations.back().HalfWidthLeft;
             found->CapHalfRight = stations.back().HalfWidthRight;
@@ -175,10 +175,10 @@ std::vector<PavingRoadUV> RegionRoadUVs(const PavingPlan& plan, uint32 region,
         if (spline == splines.end() || !spline->Strip)
             continue;
         const std::optional<PavingCapUV> cap = StripCapUV(
-            *spline->Strip, spline->Spline.WorldMatrix, road.CapHalfLeft, road.CapHalfRight, road.RoadLoopMeters);
+            *spline->Strip, spline->Spline.FrameMatrix, road.CapHalfLeft, road.CapHalfRight, road.RoadLoopMeters);
         if (!cap)
             continue;
-        const uint32 entity = road.Road;
+        const ECS::EntityHandle entity = road.Road;
         PavingRoadUV uv = CenterlineOf(std::move(road));
         if (uv.Points.size() < 2u)
             continue;

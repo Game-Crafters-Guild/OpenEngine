@@ -7,6 +7,7 @@
 // registration.
 
 #include "AssetCore/GUID.h"
+#include "Components/Rendering/SkyDayKeys.h"
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/ResolvedShadowSettings.h"
 #include "Engine/Rendering/VolumetricFogTypes.h"
@@ -65,7 +66,7 @@ struct PostProcessExtractContext
     RenderServices* Services = nullptr; // null in tests / headless worlds
     // World time-of-day (SkyEnvironment), consumed by height fog presets.
     float32 TimeOfDayHours = 12.0f;
-    float32 DayKeyTimesHours[4]{0.0f, 6.0f, 12.0f, 18.0f};
+    Components::SkyScalarDayKeys DayKeyTimesHours{0.0f, 6.0f, 12.0f, 18.0f};
     // The sun state the sky published this frame; the defaults when no sky is active.
     Rendering::SkySunState SunState{};
 };

@@ -6,9 +6,12 @@
 
 #include "CBTTerrain/CBTLayout.h"        // page constants
 #include "CBTTerrain/CBTSphereFaceMap.h"  // WorldDirToFaceUV (dir -> face,uv)
+#include "Mathematics/Interpolation.h"
 #include "Mathematics/Transcendental.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
 #include "Types/Color.h"
+#include "Types/Fnv1a.h"
 
 #include <cmath>
 #include <cstdint>
@@ -176,54 +179,44 @@ inline bool SphereCornerOccluded(const Mathematics::Vector3& P, const Mathematic
     return cosTheta < cosC * cosP - sinC * sinP;
 }
 
-// Refine a ray->planet hit from the analytic BASE sphere to the DISPLACED surface
-// (radius + height(dir)). RaycastPlanet solves |o + t d| = radius, which ignores relief +
-// sculpt, so the brush cursor drifts off tall features (#488). Fixed-point iteration closes
-// the gap: at each step estimate the local surface radius R + h(dir(t)), re-solve the
-// nearest ray-sphere intersection at that radius, and update t. Because the height is << R
-// the per-step direction correction is small, so this converges in a few iterations. On the
-// fixed point |o + t d| == radius + h(dir), i.e. the hit lies exactly on the displaced
-// surface. heightFn(dx,dy,dz) returns metres above `radius` for a (not necessarily unit)
-// direction. `t` is the base-sphere hit on input and the refined hit on output. `d` must be
-// unit. Returns false for a non-positive radius (leaving `t` untouched).
+// Moves `t` from the base-sphere hit to the displaced surface |origin + t direction| = radius + height by fixed-point
+// iteration, in double about the planet's center. `direction` is unit; heightFn takes a unit direction rounded to 32
+// bits and returns meters above `radius`. False for a radius that is not positive, with `t` unchanged.
 template <typename HeightFn>
-inline bool RefinePlanetHit(const Mathematics::Vector3& o, const Mathematics::Vector3& d,
-                            float radius, HeightFn&& heightFn, float& t)
+inline bool RefinePlanetHit(const Mathematics::Vector3F64& origin, const Mathematics::Vector3F64& direction,
+                            double radius, HeightFn&& heightFn, double& t)
 {
-    if (radius <= 0.0f)
+    if (radius <= 0.0)
         return false;
     constexpr uint32_t kRefineIters = 6u;
-    const float b = Mathematics::Vector3::Dot(o, d);
-    const float oo = Mathematics::Vector3::Dot(o, o);
+    const double halfB = Mathematics::Vector3F64::Dot(origin, direction);
+    const double offsetSquared = Mathematics::Vector3F64::Dot(origin, origin);
     for (uint32_t i = 0; i < kRefineIters; ++i)
     {
-        const float px = o.x + d.x * t, py = o.y + d.y * t, pz = o.z + d.z * t;
-        const float pLen = std::sqrt(px * px + py * py + pz * pz);
-        if (pLen <= 0.0f)
+        const Mathematics::Vector3F64 point = origin + direction * t;
+        const double length = point.Length();
+        if (length <= 0.0)
             break;
-        const float inv = 1.0f / pLen;
-        const float r = radius + heightFn(px * inv, py * inv, pz * inv);
-        // Nearest non-negative root of |o + t d|^2 = r^2.
-        const float disc = b * b - (oo - r * r);
-        if (disc < 0.0f)
+        const Mathematics::Vector3 pointDirection(point / length);
+        const double surfaceRadius = radius + heightFn(pointDirection.x, pointDirection.y, pointDirection.z);
+        // Nearest non-negative root of |origin + t direction|^2 = surfaceRadius^2.
+        const double discriminant = halfB * halfB - (offsetSquared - surfaceRadius * surfaceRadius);
+        if (discriminant < 0.0)
             break; // the corrected sphere is no longer reached; keep the last t
-        const float sq = std::sqrt(disc);
-        float tNew = -b - sq;
-        if (tNew < 0.0f)
-            tNew = -b + sq; // origin inside the corrected sphere: take the far root
-        if (tNew < 0.0f)
+        const double root = std::sqrt(discriminant);
+        double tNew = -halfB - root;
+        if (tNew < 0.0)
+            tNew = -halfB + root; // origin inside the corrected sphere: take the far root
+        if (tNew < 0.0)
             break;
         t = tNew;
     }
     return true;
 }
 
-// The outward analytic shading normal of the relief-displaced sphere at UNIT direction
-// `dir` (planet centred at the world origin, radius R). h is the total height offset above
-// R (relief here; the GPU adds the sculpt sample); surfaceGrad is the TANGENTIAL gradient of
-// that offset (project the 3D gradient: g - (g.dir) dir). Derivation (cbt_domain.glsl):
-// the surface tangents are t*(R+h) + dir*(dh/dt), whose cross product normalizes to
-// dir - surfaceGrad/(R+h). Reduces to `dir` when the surface is smooth (grad 0).
+// The outward shading normal of the relief-displaced sphere at unit direction `dir` from the planet's center: h is
+// the height above R, surfaceGrad its tangential gradient (g - (g.dir) dir), and the normal is
+// normalize(dir - surfaceGrad / (R + h)) (derivation in cbt_domain.glsl); `dir` where the gradient is 0.
 inline Mathematics::Vector3 SphereShadingNormalFromGrad(const Mathematics::Vector3& dir, float radius,
                                                         float heightOffset,
                                                         const Mathematics::Vector3& surfaceGrad)
@@ -264,42 +257,47 @@ inline Mathematics::Vector3 AnyTangent(const Mathematics::Vector3& dir)
     return {t.x * inv, t.y * inv, t.z * inv};
 }
 
+// The AnyTangent rule in double, for a frame at planet radius where a 32-bit tangent is off by up to
+// 2^-25 R (0.19 m at an Earth radius). `dir` is a unit direction.
+inline Mathematics::Vector3F64 AnyTangent(const Mathematics::Vector3F64& dir)
+{
+    const double ax = std::fabs(dir.X), ay = std::fabs(dir.Y), az = std::fabs(dir.Z);
+    const Mathematics::Vector3F64 up = (ax <= ay && ax <= az) ? Mathematics::Vector3F64{1.0, 0.0, 0.0}
+                                       : (ay <= az)           ? Mathematics::Vector3F64{0.0, 1.0, 0.0}
+                                                              : Mathematics::Vector3F64{0.0, 0.0, 1.0};
+    return Mathematics::Vector3F64::Cross(dir, up).Normalize();
+}
+
 // ---------------------------------------------------------------------------
 // Untextured-fallback material variation
 // (Includes/terrain_material_albedo.glsl CBT_ApplyMaterialVariation mirror)
 // ---------------------------------------------------------------------------
-// Hue-preserving value-noise variation that breaks up the flat layer tint (the "purple grass" /
-// "terraced cliff band" fixes, round-8e). Kept in lockstep with the GLSL: the fragment reads this same
-// math for an untextured planet layer, and the oracles below assert its two invariants headlessly —
-// (1) it never shifts hue (channel ORDER of the tint is preserved: grass stays green-dominant, never
-// purple), and (2) it Nyquist-fades to the flat tint as the pixel footprint grows past the noise cell.
-inline float VariationFract(float x) { return x - std::floor(x); }
+// Hue-preserving value-noise variation that breaks up the flat layer tint, the same math as the GLSL.
+// The tests hold two invariants: the channel order of the tint stays the same (no hue shift), and the
+// variation fades to the flat tint as the pixel footprint grows past the noise cell.
 
-// hash31 (Includes/terrain_material_albedo.glsl CBT_Hash31 mirror).
-inline float VariationHash31(float px, float py, float pz)
+// The value at one integer lattice corner, in [0, 1) (Includes/terrain_material_albedo.glsl CBT_Hash31
+// mirror, equal bit for bit). The eight cells that share a corner pass the same integers, so they read one value.
+inline float VariationHash31(int32_t x, int32_t y, int32_t z)
 {
-    px = VariationFract(px * 0.1031f);
-    py = VariationFract(py * 0.1031f);
-    pz = VariationFract(pz * 0.1031f);
-    const float d = px * (pz + 31.32f) + py * (py + 31.32f) + pz * (px + 31.32f); // dot(p, p.zyx+31.32)
-    px += d;
-    py += d;
-    pz += d;
-    return VariationFract((px + py) * pz);
+    const uint32_t xy = Hashing::PcgHash32(static_cast<uint32_t>(y) + Hashing::PcgHash32(static_cast<uint32_t>(x)));
+    return Hashing::PcgHashUnit(static_cast<uint32_t>(z) + xy);
 }
 
-// Trilinear value noise (Includes/terrain_material_albedo.glsl CBT_ValueNoise mirror).
+// Trilinear value noise (Includes/terrain_material_albedo.glsl CBT_ValueNoise mirror). The cell index is
+// exact while each axis is inside +/-2^31; past 2^23 the cell has no fraction left.
 inline float VariationValueNoise(float px, float py, float pz)
 {
-    const float ix = std::floor(px), iy = std::floor(py), iz = std::floor(pz);
-    const float fx = px - ix, fy = py - iy, fz = pz - iz;
-    auto smooth = [](float f) { return f * f * (3.0f - 2.0f * f); };
-    const float ux = smooth(fx), uy = smooth(fy), uz = smooth(fz);
-    auto h = [&](float dx, float dy, float dz) { return VariationHash31(ix + dx, iy + dy, iz + dz); };
-    auto mix = [](float a, float b, float t) { return a + (b - a) * t; };
-    const float x00 = mix(h(0, 0, 0), h(1, 0, 0), ux), x10 = mix(h(0, 1, 0), h(1, 1, 0), ux);
-    const float x01 = mix(h(0, 0, 1), h(1, 0, 1), ux), x11 = mix(h(0, 1, 1), h(1, 1, 1), ux);
-    return mix(mix(x00, x10, uy), mix(x01, x11, uy), uz);
+    const float cx = std::floor(px), cy = std::floor(py), cz = std::floor(pz);
+    const int32_t ix = static_cast<int32_t>(cx), iy = static_cast<int32_t>(cy), iz = static_cast<int32_t>(cz);
+    const float fx = px - cx, fy = py - cy, fz = pz - cz;
+    const float ux = Math::SmoothStep(0.0f, 1.0f, fx), uy = Math::SmoothStep(0.0f, 1.0f, fy),
+                uz = Math::SmoothStep(0.0f, 1.0f, fz);
+    const float x00 = Math::Lerp(VariationHash31(ix, iy, iz), VariationHash31(ix + 1, iy, iz), ux);
+    const float x10 = Math::Lerp(VariationHash31(ix, iy + 1, iz), VariationHash31(ix + 1, iy + 1, iz), ux);
+    const float x01 = Math::Lerp(VariationHash31(ix, iy, iz + 1), VariationHash31(ix + 1, iy, iz + 1), ux);
+    const float x11 = Math::Lerp(VariationHash31(ix, iy + 1, iz + 1), VariationHash31(ix + 1, iy + 1, iz + 1), ux);
+    return Math::Lerp(Math::Lerp(x00, x10, uy), Math::Lerp(x01, x11, uy), uz);
 }
 
 // Fade band + lattice rotation — mirror kVariationFade{Lo,Hi} / kVariationRot in
@@ -322,9 +320,7 @@ inline ColorLinear PlanetLayerVariation(const ColorLinear& base, float px, float
     if (scale <= 0.0f || (strength <= 0.0f && hue <= 0.0f))
         return base;
     const float cellsPerPixel = footprintWS * scale;
-    const float t = std::fmin(std::fmax((cellsPerPixel - kVariationFadeLo) /
-                                            (kVariationFadeHi - kVariationFadeLo), 0.0f), 1.0f);
-    const float fade = 1.0f - t * t * (3.0f - 2.0f * t); // 1 - smoothstep
+    const float fade = 1.0f - Math::SmoothStep(kVariationFadeLo, kVariationFadeHi, cellsPerPixel);
     if (fade <= 0.0f)
         return base;
     const Mathematics::Vector3 p = VariationRotate(px * scale, py * scale, pz * scale);
@@ -337,8 +333,8 @@ inline ColorLinear PlanetLayerVariation(const ColorLinear& base, float px, float
     const float nc = VariationValueNoise(p.x * 1.7f + 11.3f, p.y * 1.7f + 11.3f, p.z * 1.7f + 11.3f);
     const float sat = 1.0f + fade * hue * (nc * 2.0f - 1.0f);
     const float lum = col.r * 0.2126f + col.g * 0.7152f + col.b * 0.0722f;
-    return ColorLinear(std::fmax(lum + (col.r - lum) * sat, 0.0f), std::fmax(lum + (col.g - lum) * sat, 0.0f),
-                       std::fmax(lum + (col.b - lum) * sat, 0.0f), base.a);
+    return ColorLinear(std::fmax(Math::Lerp(lum, col.r, sat), 0.0f), std::fmax(Math::Lerp(lum, col.g, sat), 0.0f),
+                       std::fmax(Math::Lerp(lum, col.b, sat), 0.0f), base.a);
 }
 
 } // namespace GameEngine::CBTTerrain

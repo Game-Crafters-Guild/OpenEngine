@@ -1,0 +1,61 @@
+/* The Terrain panel (Terrain/TerrainPanel/TerrainPanel.cpp): the shown terrain, the order line and the modifiers that
+   reach it, the last applied on top. The list's rows (TerrainModifierRow) show the terrain's stack. */
+
+.terrain-panel {
+	flex-direction: column;
+	flex-grow: 1;
+	min-height: 0;
+}
+
+.terrain-panel-root {
+	flex-direction: column;
+	flex-grow: 1;
+	min-height: 0;
+	gap: 4px;
+	padding: 8px;
+}
+
+/* The header, the order line and the empty text keep their height in a short panel; only the list shrinks and
+   scrolls. */
+.terrain-panel-header {
+	flex-direction: row;
+	flex-shrink: 0;
+	align-items: center;
+	gap: 8px;
+}
+
+.terrain-panel-title {
+	flex-shrink: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--ui_color_text_bright);
+}
+
+.terrain-panel-picker {
+	flex-grow: 1;
+	flex-shrink: 1;
+	min-width: 0;
+}
+
+.terrain-panel-order-hint {
+	flex-shrink: 0;
+	padding-bottom: 4px;
+	border-bottom-width: 1px;
+	border-color: var(--ui_color_border);
+	color: var(--ui_color_text_dim);
+}
+
+.terrain-panel-empty {
+	flex-shrink: 0;
+	color: var(--ui_color_text_dim);
+	white-space: normal;
+}
+
+/* The shared ListView: it makes rows only for the lines in view. */
+.terrain-panel-list {
+	flex-grow: 1;
+	min-height: 0;
+	min-width: 0;
+}

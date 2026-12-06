@@ -2,17 +2,26 @@
 #include "Source/Vulkan/VulkanDescriptorBufferPool.h"
 
 #include <gtest/gtest.h>
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <set>
+#include <span>
 #include <vector>
 #include "Rendering/Core/CommandList.h"
+#include "Rendering/Core/DescriptorWriter.h"
 #include "Rendering/Core/Device.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Memory/AllocationCountScope.h"
+#include "ScopedEnvVar.h"
+#include "TestGlslCompile.h"
 
 using namespace GameEngine::Rendering;
+using GameEngine::Rendering::Tests::ScopedEnvVar;
 
 namespace
 {
@@ -25,13 +34,10 @@ void SetEnv(const char* name, const char* value)
 #endif
 }
 
-// One frame as the render loop drives it: BeginFrame runs the deferred-destruction
-// sweep, and the empty submit moves the graphics timeline past what was deferred.
-void RunFrame(IDevice& dev)
+// The end of a frame as the render loop drives it: the empty submit moves the
+// graphics timeline past what the frame deferred.
+void SubmitEmptyFrame(IDevice& dev)
 {
-    dev.TickDeviceRecovery();
-    if (!dev.BeginFrame())
-        return;
     auto cl = dev.CreateCommandList(IDevice::QueueType::Graphics);
     if (cl)
     {
@@ -41,6 +47,16 @@ void RunFrame(IDevice& dev)
         dev.ExecuteCommandLists(lists);
     }
     dev.Present();
+}
+
+// One frame as the render loop drives it: BeginFrame runs the deferred-destruction
+// sweep, then the frame ends with an empty submit.
+void RunFrame(IDevice& dev)
+{
+    dev.TickDeviceRecovery();
+    if (!dev.BeginFrame())
+        return;
+    SubmitEmptyFrame(dev);
 }
 
 // Headless fixture that enables the descriptor-buffer runtime path before constructing
@@ -495,6 +511,34 @@ bool SameBytes(const DescriptorBufferAllocation& a, const DescriptorBufferAlloca
 {
     return a.Buffer == b.Buffer && a.Offset == b.Offset;
 }
+
+// Set names longer and shorter than the 15 characters that the MSVC string keeps inline.
+constexpr const char* kLongSetName = "WarmFrame.CullingDispatch_DS0";
+constexpr const char* kShortSetName = "Warm_DS0";
+// Per-frame sets made in each frame, as by the culling dispatches of one view.
+constexpr uint32_t kPerFrameSetsInAFrame = 5;
+
+// Makes the same per-frame sets in each frame until every frame slot was used twice, and returns the heap
+// requests of the creations of the last frame. The device then holds its peak set count already.
+uint64_t CountSetCreationsOfAWarmFrame(IDevice& dev, const char* debugName)
+{
+    DescriptorSetDesc desc = PersistentStorageBufferSetDesc(debugName);
+    desc.transient = true;
+    uint64_t requests = 0;
+    for (uint32_t frame = 0; frame <= 2 * dev.GetFramesInFlight(); ++frame)
+    {
+        dev.TickDeviceRecovery();
+        EXPECT_TRUE(dev.BeginFrame()) << "frame " << frame << " did not begin";
+        {
+            const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
+            for (uint32_t set = 0; set < kPerFrameSetsInAFrame; ++set)
+                EXPECT_TRUE(dev.CreateDescriptorSet(desc).IsValid());
+            requests = count.Count();
+        }
+        SubmitEmptyFrame(dev);
+    }
+    return requests;
+}
 } // namespace
 
 // Command buffers recorded in the frame a set is destroyed may still read its
@@ -523,6 +567,60 @@ TEST_F(DescriptorBufferFixture, Device_DestroyedPersistentSetBytesWaitForTheGpuB
     device->DestroyDescriptorSet(nextFrame);
 }
 
+// BeginFrame drops every per-frame set of the slot it recycles in one pass over the
+// set registry, which moves entries while it erases. Each per-frame set must go, and
+// the persistent set made between them must stay.
+TEST_F(DescriptorBufferFixture, Device_FrameRecyclePurgesEveryPerFrameSetAndKeepsThePersistentOne)
+{
+    DescriptorSetDesc perFrameDesc = PersistentStorageBufferSetDesc("PerFrameSet");
+    perFrameDesc.transient = true;
+    RunFrame(*device);
+
+    std::vector<DescriptorSetHandle> perFrameSets;
+    perFrameSets.push_back(device->CreateDescriptorSet(perFrameDesc));
+    const DescriptorSetHandle persistent =
+        device->CreateDescriptorSet(PersistentStorageBufferSetDesc("PersistentSetBetweenPerFrameSets"));
+    perFrameSets.push_back(device->CreateDescriptorSet(perFrameDesc));
+    perFrameSets.push_back(device->CreateDescriptorSet(perFrameDesc));
+    for (const DescriptorSetHandle set : perFrameSets)
+        ASSERT_TRUE(vk->LookupDescriptorBufferSet(set).Found);
+    ASSERT_TRUE(vk->LookupDescriptorBufferSet(persistent).Found);
+
+    for (uint32_t frame = 0; frame < device->GetFramesInFlight(); ++frame)
+        RunFrame(*device);
+
+    for (const DescriptorSetHandle set : perFrameSets)
+        EXPECT_FALSE(vk->LookupDescriptorBufferSet(set).Found) << "a per-frame set outlived its recycled slot";
+    EXPECT_TRUE(vk->LookupDescriptorBufferSet(persistent).Found) << "the frame recycle dropped a persistent set";
+    device->DestroyDescriptorSet(persistent);
+}
+
+// A pass records its per-frame sets in every frame. On the descriptor-buffer path a warm frame asks the heap
+// for nothing per set: not for the layout that the update checks read.
+TEST_F(DescriptorBufferFixture, Device_WarmPerFrameSetAsksNoMemoryForItsLayout)
+{
+    EXPECT_EQ(CountSetCreationsOfAWarmFrame(*device, kShortSetName), 0u);
+}
+
+// The set's name stays with the set for diagnostics. A name longer than the string's inline length asks the
+// heap for nothing in a warm frame.
+TEST_F(DescriptorBufferFixture, Device_WarmPerFrameSetAsksNoMemoryForALongName)
+{
+    EXPECT_EQ(CountSetCreationsOfAWarmFrame(*device, kLongSetName), 0u);
+}
+
+// A name longer than the set's name room is cut to fit, and diagnostics read the cut name.
+TEST_F(DescriptorBufferFixture, Device_SetNamePastItsRoomIsCutToFit)
+{
+    const std::string longName(VulkanDevice::VulkanDescriptorBufferSetEntry::kDebugNameCapacity + 8, 'n');
+    DescriptorSetDesc desc = PersistentStorageBufferSetDesc(longName.c_str());
+    desc.transient = true;
+    const DescriptorSetHandle set = device->CreateDescriptorSet(desc);
+    ASSERT_TRUE(set.IsValid());
+    EXPECT_EQ(vk->DescriptorBufferSetDebugName(set),
+              longName.substr(0, VulkanDevice::VulkanDescriptorBufferSetEntry::kDebugNameCapacity - 1));
+}
+
 // A device rebuild replaces the descriptor-buffer pool. A set made before it and
 // destroyed after it names the destroyed pool's buffer, so its bytes must not reach
 // the new pool: the next set would bind a destroyed buffer and write through a
@@ -534,6 +632,7 @@ TEST(DescriptorBufferRebuild, SetMadeBeforeARebuildReleasesNothingIntoTheNewPool
     DeviceDesc dd{};
     dd.preferredAPI = GraphicsAPI::Vulkan;
     dd.enableDynamicRendering = true;
+    dd.allowFaultInjectionFromEnvironment = true;
     dd.descriptorBuffers = DescriptorBufferMode::Auto;
     std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(dd);
     const bool initialized = device && device->Initialize(dd);
@@ -621,6 +720,166 @@ TEST_F(DescriptorBufferFixture, WriteDescriptorBufferUpdate_ResolvesWholeSize)
     device->DestroyBuffer(buf);
 }
 
+namespace
+{
+// The descriptor bytes of binding 0 of a descriptor-buffer set.
+std::vector<uint8_t> StorageDescriptorBytes(VulkanDevice& vk, DescriptorSetHandle set)
+{
+    const VulkanDevice::DescriptorBufferSetLookup lookup = vk.LookupDescriptorBufferSet(set);
+    VkDeviceSize bindingOffset = 0;
+    vk.FpGetDescriptorSetLayoutBindingOffsetEXT()(vk.GetVkDevice(), lookup.layout, 0, &bindingOffset);
+    const uint8_t* bytes = static_cast<const uint8_t*>(lookup.alloc.HostMapped) + bindingOffset;
+    return {bytes, bytes + vk.GetStorageBufferDescriptorSize()};
+}
+} // namespace
+
+// A storage write with a range of 0 binds the buffer from its offset to its end, as the pool path and
+// the public API state, and a longer range is clamped to the end. The descriptor-buffer path must not
+// hand the 0 to vkGetDescriptorEXT (VUID-VkDescriptorAddressInfoEXT-range-08940).
+TEST(DescriptorBufferValidation, ZeroRangeStorageWriteBindsTheWholeBuffer)
+{
+    SetEnv("GE_HEADLESS_TEST", "1");
+    ScopedEnvVar validation("GE_VK_VALIDATION", "1");
+    ScopedEnvVar validationAssert("GE_VK_VALIDATION_ASSERT", "0");
+    DeviceDesc dd{};
+    dd.preferredAPI = GraphicsAPI::Vulkan;
+    dd.enableDynamicRendering = true;
+    dd.enableDebugLayer = true;
+    dd.descriptorBuffers = DescriptorBufferMode::Auto;
+    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(dd);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(dd));
+    auto* vk = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vk, nullptr);
+    if (!vk->IsDescriptorBufferEnabled())
+        GTEST_SKIP() << "Descriptor-buffer runtime path not enabled (" << vk->GetHardwareDescription() << ")";
+    ASSERT_TRUE(device->GetValidationStats().Enabled);
+
+    constexpr size_t kBufferBytes = 256;
+    BufferDesc bd{};
+    bd.size = kBufferBytes;
+    bd.usage = static_cast<uint32_t>(BufferUsage::Storage);
+    bd.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    bd.debugName = "DB_ZeroRangeTest";
+    const BufferHandle buffer = device->CreateBuffer(bd);
+    ASSERT_TRUE(buffer.IsValid());
+
+    DescriptorSetDesc sd{};
+    sd.transient = true;
+    sd.debugName = "DB_ZeroRangeSet";
+    DescriptorBinding b{};
+    b.binding = 0;
+    b.type = DescriptorType::StorageBuffer;
+    b.count = 1;
+    b.shaderStages = static_cast<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT);
+    sd.layout.bindings.push_back(b);
+    const DescriptorSetHandle zeroRangeSet = device->CreateDescriptorSet(sd);
+    const DescriptorSetHandle wholeRangeSet = device->CreateDescriptorSet(sd);
+    ASSERT_TRUE(zeroRangeSet.IsValid());
+    ASSERT_TRUE(wholeRangeSet.IsValid());
+    const DescriptorSetHandle overlongRangeSet = device->CreateDescriptorSet(sd);
+    ASSERT_TRUE(overlongRangeSet.IsValid());
+
+    device->ResetValidationStats();
+    DescriptorWriter(device.get(), zeroRangeSet).AddStorageBuffer(0, buffer, 0, 0).Flush();
+    DescriptorWriter(device.get(), wholeRangeSet).AddStorageBuffer(0, buffer, 0, kBufferBytes).Flush();
+    DescriptorWriter(device.get(), overlongRangeSet).AddStorageBuffer(0, buffer, 0, kBufferBytes * 4).Flush();
+
+    uint64_t zeroRangeReports = 0;
+    for (const ValidationVuidStat& stat : device->GetValidationStats().Vuids)
+    {
+        if (stat.Vuid == "VUID-VkDescriptorAddressInfoEXT-range-08940")
+            zeroRangeReports += stat.Count;
+    }
+    EXPECT_EQ(zeroRangeReports, 0u) << "a range of 0 reached vkGetDescriptorEXT";
+    EXPECT_EQ(StorageDescriptorBytes(*vk, zeroRangeSet), StorageDescriptorBytes(*vk, wholeRangeSet))
+        << "a range of 0 must bind the same bytes as the buffer's whole range";
+    EXPECT_EQ(StorageDescriptorBytes(*vk, overlongRangeSet), StorageDescriptorBytes(*vk, wholeRangeSet))
+        << "a range past the end must be clamped to the buffer's end";
+
+    device->DestroyDescriptorSet(zeroRangeSet);
+    device->DestroyDescriptorSet(wholeRangeSet);
+    device->DestroyDescriptorSet(overlongRangeSet);
+    device->DestroyBuffer(buffer);
+}
+
+// An offset at the end of the buffer leaves no byte to bind. The descriptor-buffer write is dropped
+// with an error, no empty or out-of-range descriptor reaches vkGetDescriptorEXT, and the slot keeps
+// the descriptor it had.
+TEST(DescriptorBufferValidation, StorageWriteAtTheEndOfTheBufferIsDroppedWithAnError)
+{
+    SetEnv("GE_HEADLESS_TEST", "1");
+    ScopedEnvVar validation("GE_VK_VALIDATION", "1");
+    ScopedEnvVar validationAssert("GE_VK_VALIDATION_ASSERT", "0");
+    DeviceDesc deviceDesc{};
+    deviceDesc.preferredAPI = GraphicsAPI::Vulkan;
+    deviceDesc.enableDynamicRendering = true;
+    deviceDesc.enableDebugLayer = true;
+    deviceDesc.descriptorBuffers = DescriptorBufferMode::Auto;
+    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(deviceDesc);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(deviceDesc));
+    auto* vulkanDevice = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkanDevice, nullptr);
+    if (!vulkanDevice->IsDescriptorBufferEnabled())
+        GTEST_SKIP() << "Descriptor-buffer runtime path not enabled (" << vulkanDevice->GetHardwareDescription() << ")";
+    ASSERT_TRUE(device->GetValidationStats().Enabled);
+
+    Logger::Log::Initialize({});
+    auto sink = std::make_unique<Logger::CallbackSink>();
+    Logger::CallbackSink* sinkView = sink.get();
+    auto dropCount = std::make_shared<std::atomic<int>>(0);
+    const std::uint64_t callbackId = sinkView->RegisterCallback(
+        [dropCount](const Logger::LogMessage& message)
+        {
+            if (message.Message.find("the offset is at or past the end of the buffer") != std::string::npos)
+                dropCount->fetch_add(1);
+        });
+    Logger::Log::AddSink(std::move(sink));
+
+    constexpr size_t kBufferBytes = 256;
+    BufferDesc bufferDesc{};
+    bufferDesc.size = kBufferBytes;
+    bufferDesc.usage = static_cast<uint32_t>(BufferUsage::Storage);
+    bufferDesc.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    bufferDesc.debugName = "DB_OffsetAtEndTest";
+    const BufferHandle buffer = device->CreateBuffer(bufferDesc);
+    ASSERT_TRUE(buffer.IsValid());
+
+    DescriptorSetDesc setDesc{};
+    setDesc.transient = true;
+    setDesc.debugName = "DB_OffsetAtEndSet";
+    DescriptorBinding binding{};
+    binding.binding = 0;
+    binding.type = DescriptorType::StorageBuffer;
+    binding.count = 1;
+    binding.shaderStages = kShaderStageCompute;
+    setDesc.layout.bindings.push_back(binding);
+    const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
+    ASSERT_TRUE(set.IsValid());
+
+    DescriptorWriter(device.get(), set).AddStorageBuffer(0, buffer, 0, kBufferBytes).Flush();
+    const std::vector<uint8_t> validBytes = StorageDescriptorBytes(*vulkanDevice, set);
+
+    device->ResetValidationStats();
+    DescriptorWriter(device.get(), set).AddStorageBuffer(0, buffer, kBufferBytes, 0).Flush();
+    Logger::Log::Flush(); // delivery to sinks is asynchronous
+
+    EXPECT_EQ(dropCount->load(), 1) << "a write with no byte left to bind must be dropped with one error";
+    uint64_t addressReports = 0;
+    for (const ValidationVuidStat& stat : device->GetValidationStats().Vuids)
+    {
+        if (stat.Vuid.ends_with("-08940") || stat.Vuid.ends_with("-08045"))
+            addressReports += stat.Count;
+    }
+    EXPECT_EQ(addressReports, 0u) << "an empty or out-of-range descriptor reached vkGetDescriptorEXT";
+    EXPECT_EQ(StorageDescriptorBytes(*vulkanDevice, set), validBytes) << "the dropped write changed the slot";
+
+    sinkView->UnregisterCallback(callbackId);
+    device->DestroyDescriptorSet(set);
+    device->DestroyBuffer(buffer);
+}
+
 // Sanity check: a device built with DescriptorBufferMode::Disabled allocates
 // descriptor sets through the legacy pool path. The returned handle must NOT
 // carry the descriptor-buffer tag.
@@ -641,6 +900,158 @@ TEST_F(DescriptorPoolFixture, CreateDescriptorSet_RoutesThroughPool)
     EXPECT_FALSE(VulkanDevice::IsDescriptorBufferHandle(handle))
         << "Pool-mode device must produce non-DB-tagged handles";
 }
+
+// On the descriptor-pool path a warm frame asks the heap for nothing per per-frame set: not for the layout
+// that the update checks read.
+TEST_F(DescriptorPoolFixture, WarmPerFrameSetAsksNoMemoryForItsLayout)
+{
+    EXPECT_EQ(CountSetCreationsOfAWarmFrame(*device, kShortSetName), 0u);
+}
+
+#if RENDERING_HAS_SHADERC
+namespace
+{
+constexpr uint32_t kSlotCount = 2;
+
+// Writes the length, in 4-byte words, of each slot of a two-slot storage-buffer array.
+constexpr const char* kSlotLengthShader = R"(
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer Slot { uint words[]; } slots[2];
+layout(set = 0, binding = 1) writeonly buffer Lengths { uint lengths[2]; };
+void main()
+{
+    lengths[0] = uint(slots[0].words.length());
+    lengths[1] = uint(slots[1].words.length());
+}
+)";
+
+DescriptorSetLayoutDesc SlotLengthLayout()
+{
+    DescriptorBinding slots{};
+    slots.binding = 0;
+    slots.type = DescriptorType::StorageBuffer;
+    slots.count = kSlotCount;
+    slots.shaderStages = kShaderStageCompute;
+    DescriptorBinding lengths = slots;
+    lengths.binding = 1;
+    lengths.count = 1;
+    DescriptorSetLayoutDesc layout{};
+    layout.bindings = {slots, lengths};
+    return layout;
+}
+
+BufferHandle CreateStorageBuffer(IDevice& device, size_t bytes, const char* name)
+{
+    BufferDesc desc{};
+    desc.size = bytes;
+    desc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferSrc);
+    desc.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    desc.debugName = name;
+    return device.CreateBuffer(desc);
+}
+
+// Dispatches the slot-length shader over `set` and returns what it wrote, one length per slot.
+std::array<uint32_t, kSlotCount> ReadSlotLengths(IDevice& device, PipelineHandle pipeline, DescriptorSetHandle set)
+{
+    const BufferHandle lengths = CreateStorageBuffer(device, sizeof(uint32_t) * kSlotCount, "SlotLengths.Output");
+    const BufferHandle readback = device.CreateReadbackBuffer(sizeof(uint32_t) * kSlotCount, "SlotLengths.Readback");
+    device.UpdateStorageBufferBinding(set, 1, lengths, 0, 0);
+
+    auto commandList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    commandList->Begin();
+    commandList->SetPipeline(pipeline);
+    commandList->BindDescriptorSet(0, set, pipeline);
+    commandList->Dispatch(1, 1, 1);
+    commandList->Barrier(
+        ResourceBarrier::CreateBufferBarrier(lengths, ResourceState::UnorderedAccess, ResourceState::CopySource));
+    commandList->CopyBuffer(lengths, readback, sizeof(uint32_t) * kSlotCount, 0, 0);
+    commandList->End();
+    std::vector<CommandList*> lists{commandList.get()};
+    device.ExecuteCommandLists(lists);
+    device.WaitForIdle();
+
+    std::array<uint32_t, kSlotCount> result{};
+    if (const void* mapped = device.MapBuffer(readback))
+    {
+        std::memcpy(result.data(), mapped, sizeof(result));
+        device.UnmapBuffer(readback);
+    }
+    device.DestroyBuffer(readback);
+    device.DestroyBuffer(lengths);
+    return result;
+}
+} // namespace
+
+// A pool buffer array write is positional: when one element cannot be written (its handle does not
+// resolve, or its offset leaves no byte to bind), the whole write is dropped, as the image and
+// acceleration-structure writes do. Each slot keeps its descriptor and no element moves to another slot.
+TEST_F(DescriptorPoolFixture, BufferArrayWriteWithABadElementWritesNoSlot)
+{
+    const std::vector<uint8_t> shader =
+        Tests::CompileGlsl(kSlotLengthShader, shaderc_compute_shader, "slot-lengths.comp");
+    ASSERT_FALSE(shader.empty());
+    const DescriptorSetLayoutDesc layout = SlotLengthLayout();
+    PipelineDesc pipelineDesc{};
+    pipelineDesc.type = PipelineType::Compute;
+    pipelineDesc.computeShader = shader;
+    pipelineDesc.descriptorSetLayouts.push_back(layout);
+    pipelineDesc.debugName = "SlotLengths.Pipeline";
+    const PipelineHandle pipeline = device->CreatePipeline(pipelineDesc);
+    ASSERT_NE(pipeline, INVALID_PIPELINE_HANDLE);
+
+    // Lengths in words: slot 0 holds 32 and slot 1 holds 8 before the bad write; its element 1 has 16.
+    constexpr size_t kEndBytes = 256;
+    const BufferHandle slot0Buffer = CreateStorageBuffer(*device, 32 * sizeof(uint32_t), "SlotLengths.Slot0");
+    const BufferHandle slot1Buffer = CreateStorageBuffer(*device, 8 * sizeof(uint32_t), "SlotLengths.Slot1");
+    const BufferHandle element1Buffer = CreateStorageBuffer(*device, 16 * sizeof(uint32_t), "SlotLengths.Element1");
+    const BufferHandle endBuffer = CreateStorageBuffer(*device, kEndBytes, "SlotLengths.End");
+    ASSERT_TRUE(slot0Buffer.IsValid() && slot1Buffer.IsValid() && element1Buffer.IsValid() && endBuffer.IsValid());
+
+    device->BeginFrame();
+    for (const bool batch : {false, true})
+    {
+        for (const bool unresolvedHandle : {false, true})
+        {
+            SCOPED_TRACE(::testing::Message() << (batch ? "UpdateDescriptorSetBatch" : "UpdateDescriptorSet") << ", element 0 "
+                                              << (unresolvedHandle ? "has an unresolved handle" : "has its offset at the end"));
+            DescriptorSetDesc setDesc{};
+            setDesc.layout = layout;
+            setDesc.debugName = "SlotLengths.Set";
+            const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
+            ASSERT_TRUE(set.IsValid());
+
+            DescriptorSetUpdate prime{};
+            prime.binding = 0;
+            prime.type = DescriptorType::StorageBuffer;
+            prime.buffers = {slot0Buffer, slot1Buffer};
+            prime.bufferOffsets = {0, 0};
+            device->UpdateDescriptorSet(set, prime);
+
+            DescriptorSetUpdate bad = prime;
+            bad.buffers = {unresolvedHandle ? BufferHandle{} : endBuffer, element1Buffer};
+            bad.bufferOffsets = {unresolvedHandle ? 0 : kEndBytes, 0};
+            if (batch)
+                device->UpdateDescriptorSetBatch(set, std::span(&bad, 1));
+            else
+                device->UpdateDescriptorSet(set, bad);
+
+            const std::array<uint32_t, kSlotCount> lengths = ReadSlotLengths(*device, pipeline, set);
+            EXPECT_EQ(lengths[0], 32u) << "slot 0 must keep its descriptor; 16 means element 1 moved into slot 0";
+            EXPECT_EQ(lengths[1], 8u) << "slot 1 must keep its descriptor: the whole write is dropped";
+            device->DestroyDescriptorSet(set);
+        }
+    }
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    device->DestroyBuffer(endBuffer);
+    device->DestroyBuffer(element1Buffer);
+    device->DestroyBuffer(slot1Buffer);
+    device->DestroyBuffer(slot0Buffer);
+    device->DestroyPipeline(pipeline);
+}
+#endif
 
 // A descriptor write the device cannot resolve must be LOUD, not silent.
 // Descriptor-buffer storage is bump-allocated and never zeroed, so a skipped

@@ -21,8 +21,8 @@ MemberInput Member(uint32 tag, float cx, uint64 meshHash, const char* material,
     m.MaterialGuid = GUID::Derive(GUID::Null(), material);
     m.VertexCount = vertexCount;
     m.CastsShadow = casts;
-    m.WorldAabbMin[0] = cx - 0.5f; m.WorldAabbMin[1] = -0.5f; m.WorldAabbMin[2] = -0.5f;
-    m.WorldAabbMax[0] = cx + 0.5f; m.WorldAabbMax[1] = 0.5f; m.WorldAabbMax[2] = 0.5f;
+    m.Position = Mathematics::WorldPosition{cx, 0.0, 0.0};
+    m.LocalBounds = Mathematics::BoundingBox{{0.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}};
     return m;
 }
 

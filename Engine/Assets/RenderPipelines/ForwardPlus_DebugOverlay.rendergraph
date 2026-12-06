@@ -60,7 +60,8 @@
           "tilesX": "ceil(renderWidth / 32)",
           "tilesY": "ceil(renderHeight / 32)"
         }
-      }
+      },
+      "zeroOnCreate": true
     },
     "LightBuffer": {
       "kind": "Buffer",

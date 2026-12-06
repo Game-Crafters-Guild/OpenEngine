@@ -1,4 +1,4 @@
-// What the backend reports about a device's memory arrangement.
+// What the backend reports about a device's memory arrangement and its texture limits.
 //
 // Two layers, mirroring BufferResidencyTests:
 //   * The derivation is a pure function over VkPhysicalDeviceMemoryProperties,
@@ -9,6 +9,8 @@
 
 #include "Source/Vulkan/VulkanBufferResidency.h"
 #include "Source/Vulkan/VulkanMemoryTopology.h"
+#include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
+#include "Tests/TextureLimitCreateChecks.h"
 
 #include <gtest/gtest.h>
 
@@ -382,7 +384,7 @@ TEST(DeviceMemoryTopologyIneligibleArm, NvidiaFullyResizedBarIsEligible)
     EXPECT_TRUE(GateFor(NvidiaOverlapBar(16376 * kMiB, 16376 * kMiB)));
 }
 
-// A backend that never walks its heaps (D3D12 today) must land on the
+// A backend that never walks its heaps (WebGPU today) must land on the
 // ineligible arm through the disengaged optional, not through a zero compare.
 TEST(DeviceMemoryTopologyIneligibleArm, DisengagedTopologyIsRefused)
 {
@@ -502,6 +504,29 @@ TEST(DeviceMemoryTopology, RunningDeviceReportsItsTopology)
               << " - " << reason << std::endl;
 }
 
+// The Vulkan backend reports the texture limits the physical device gives, not the floor; a texture at each limit
+// is made and a texture past it is refused.
+TEST(DeviceTextureLimits, TheVulkanDeviceReportsThePhysicalDeviceImageLimitsAndCreateTextureHoldsToThem)
+{
+    auto device = CreateHeadlessDevice();
+    if (!device || device->GetAPI() != GraphicsAPI::Vulkan)
+        GTEST_SKIP() << "No Vulkan device available";
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(static_cast<VulkanDevice&>(*device).GetVkPhysicalDevice(), &props);
+
+    const RenderingDeviceCapabilities& caps = device->GetCapabilities();
+    RecordProperty("maxTextureDimension2D", std::to_string(caps.maxTextureDimension2D));
+    RecordProperty("maxTextureArrayLayers", std::to_string(caps.maxTextureArrayLayers));
+    RecordProperty("maxTextureDimension3D", std::to_string(caps.maxTextureDimension3D));
+    RecordProperty("deviceName", props.deviceName);
+    EXPECT_EQ(caps.maxTextureDimension2D, props.limits.maxImageDimension2D);
+    EXPECT_EQ(caps.maxTextureArrayLayers, props.limits.maxImageArrayLayers);
+    EXPECT_EQ(caps.maxTextureDimension3D, props.limits.maxImageDimension3D);
+    Tests::ExpectCreateTextureHoldsToTheTextureLimits(*device);
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
 // The gate-decision line is the acceptance instrument for the ineligible arm on
 // real hardware (ReBAR turned off in firmware), so its wording is pinned rather
 // than left to drift. Every branch must produce a distinct, non-empty reason,
@@ -571,4 +596,131 @@ TEST(DeviceMemoryTopology, UnknownBufferIsUnreportedNotZero)
     const IDevice::BufferMemoryResidency residency =
         device->GetBufferMemoryResidency(BufferHandle{});
     EXPECT_FALSE(residency.reported);
+}
+
+// ===========================================================================
+// The spill line: a buffer that did not get VMA's first-choice memory type.
+// NvidiaOverlapBar types: 0 DEVICE_LOCAL, 1 HOST_VISIBLE|COHERENT (system RAM),
+// 2 HOST_VISIBLE|COHERENT|CACHED (system RAM), 3 the DEVICE_LOCAL|HOST_VISIBLE window.
+// ===========================================================================
+
+namespace
+{
+constexpr uint32_t kAllTypes = ~0u;
+constexpr uint32_t kVramType = 0;
+constexpr uint32_t kSystemType = 1;
+constexpr uint32_t kSystemCachedType = 2;
+constexpr uint32_t kWindowType = 3;
+constexpr VkBufferUsageFlags kGpuReadUsage =
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+constexpr VkBufferUsageFlags kStagingUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+// The preferences of a buffer as CreateBuffer resolves them on a discrete GPU.
+MemoryTypePreferences PreferencesFor(BufferMemoryUsage memoryUsage, VkBufferUsageFlags vkUsage,
+                                     const std::optional<DeviceMemoryTopology>& topology)
+{
+    const uint32_t engineUsage = (vkUsage & ~kStagingUsage) != 0 ? static_cast<uint32_t>(BufferUsage::Storage)
+                                                                 : static_cast<uint32_t>(BufferUsage::TransferSrc);
+    return ResolveMemoryTypePreferences(ResolveBufferResidencyPolicy(memoryUsage, engineUsage, false, topology),
+                                        vkUsage);
+}
+
+BufferPlacement Place(const MemoryPropertiesBuilder& layout, BufferMemoryUsage memoryUsage, VkBufferUsageFlags vkUsage,
+                      uint32_t receivedType, uint32_t memoryTypeBits = kAllTypes)
+{
+    const VkPhysicalDeviceMemoryProperties& properties = layout.Build();
+    const std::optional<DeviceMemoryTopology> topology =
+        DeriveMemoryTopology(properties, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+    return ClassifyBufferPlacement(properties, memoryTypeBits, PreferencesFor(memoryUsage, vkUsage, topology),
+                                   receivedType);
+}
+} // namespace
+
+// A GPU-read Upload buffer that gets the window is placed as asked; the same
+// buffer in system RAM is the spill that a full window causes.
+TEST(BufferPlacement, UploadOutsideTheWindowIsASpill)
+{
+    const auto classicBar = NvidiaOverlapBar(8 * kGiB, 256 * kMiB);
+
+    const BufferPlacement inWindow = Place(classicBar, BufferMemoryUsage::Upload, kGpuReadUsage, kWindowType);
+    EXPECT_EQ(inWindow.FirstChoiceType, kWindowType);
+    EXPECT_FALSE(inWindow.Spilled);
+
+    const BufferPlacement spilled = Place(classicBar, BufferMemoryUsage::Upload, kGpuReadUsage, kSystemType);
+    EXPECT_TRUE(spilled.Spilled);
+    EXPECT_EQ(spilled.FirstChoiceType, kWindowType);
+    EXPECT_EQ(spilled.MissedPreferred, kDeviceLocal);
+    EXPECT_EQ(DescribeBufferSpill(spilled), "preferred DEVICE_LOCAL not met");
+}
+
+// The policy sends mesh pools to system RAM on a classic BAR. That is the rule,
+// not a spill; the pool in the window is the reverse spill.
+TEST(BufferPlacement, HostPreferredPoolInSystemMemoryIsNotASpill)
+{
+    const auto classicBar = NvidiaOverlapBar(8 * kGiB, 256 * kMiB);
+    constexpr VkBufferUsageFlags kVertexUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | kStagingUsage;
+
+    const BufferPlacement byRule =
+        Place(classicBar, BufferMemoryUsage::UploadDeviceLocalPreferred, kVertexUsage, kSystemType);
+    EXPECT_FALSE(byRule.Spilled);
+
+    const BufferPlacement reverse =
+        Place(classicBar, BufferMemoryUsage::UploadDeviceLocalPreferred, kVertexUsage, kWindowType);
+    EXPECT_TRUE(reverse.Spilled);
+    EXPECT_EQ(DescribeBufferSpill(reverse), "not-preferred DEVICE_LOCAL present");
+}
+
+// A device without a window has no type that meets DEVICE_LOCAL for an Upload
+// buffer. The best type it has is not a spill.
+TEST(BufferPlacement, TheDevicesBestTypeIsNeverASpill)
+{
+    MemoryPropertiesBuilder noWindow;
+    noWindow.Heap(8 * kGiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT).Heap(32 * kGiB, 0);
+    noWindow.Type(0, kDeviceLocal).Type(1, kHostVisible | kHostCoherent);
+
+    const BufferPlacement placement = Place(noWindow, BufferMemoryUsage::Upload, kGpuReadUsage, 1);
+    EXPECT_EQ(placement.FirstChoiceType, 1u);
+    EXPECT_FALSE(placement.Spilled);
+    EXPECT_EQ(placement.MissedPreferred, kDeviceLocal) << "the missed flag is still reported";
+}
+
+// A tie on cost is not a spill: a DeviceLocal buffer in the window costs the
+// same as one in plain VRAM, and VMA takes the lower index of the two.
+TEST(BufferPlacement, EqualCostTypesAreNotASpill)
+{
+    const auto fullWindow = NvidiaOverlapBar(16 * kGiB, 16 * kGiB);
+    const BufferPlacement placement = Place(fullWindow, BufferMemoryUsage::DeviceLocal, kGpuReadUsage, kWindowType);
+    EXPECT_EQ(placement.FirstChoiceType, kVramType);
+    EXPECT_FALSE(placement.Spilled);
+}
+
+// Readback asks for a cached type; uncached system memory is a spill for it.
+TEST(BufferPlacement, ReadbackWithoutCachedMemoryIsASpill)
+{
+    const auto classicBar = NvidiaOverlapBar(8 * kGiB, 256 * kMiB);
+    EXPECT_FALSE(Place(classicBar, BufferMemoryUsage::Readback, kStagingUsage, kSystemCachedType).Spilled);
+
+    const BufferPlacement uncached = Place(classicBar, BufferMemoryUsage::Readback, kStagingUsage, kSystemType);
+    EXPECT_TRUE(uncached.Spilled);
+    EXPECT_EQ(DescribeBufferSpill(uncached), "preferred HOST_CACHED not met");
+}
+
+// The first choice comes only from the types the buffer accepts, as in VMA.
+TEST(BufferPlacement, FirstChoiceHonoursTheBuffersMemoryTypeBits)
+{
+    const auto classicBar = NvidiaOverlapBar(8 * kGiB, 256 * kMiB);
+    const uint32_t withoutWindow = kAllTypes & ~(1u << kWindowType);
+    const BufferPlacement placement =
+        Place(classicBar, BufferMemoryUsage::Upload, kGpuReadUsage, kSystemType, withoutWindow);
+    EXPECT_EQ(placement.FirstChoiceType, kSystemType);
+    EXPECT_FALSE(placement.Spilled);
+}
+
+// The spill line names memory types by their Vulkan flag names.
+TEST(BufferPlacement, PropertyFlagsFormatWithTheirVulkanNames)
+{
+    EXPECT_EQ(FormatMemoryPropertyFlags(0), "none");
+    EXPECT_EQ(FormatMemoryPropertyFlags(kDeviceLocal | kHostVisible | kHostCoherent),
+              "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT");
+    EXPECT_EQ(FormatMemoryPropertyFlags(kHostVisible | kHostCached), "HOST_VISIBLE|HOST_CACHED");
 }

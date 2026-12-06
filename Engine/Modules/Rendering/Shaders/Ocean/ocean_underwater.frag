@@ -3,6 +3,7 @@
 #define OCEAN_MATERIAL_BINDING 18
 #include "Ocean/ocean_material_profiles.glsl"
 
+#include "Includes/quad_any.glsl"
 #include "Includes/screen_position.glsl"
 #include "Includes/reverse_z.glsl"
 #include "Includes/shadow_cascade_blend.glsl"
@@ -44,10 +45,9 @@ vec3 SceneAbsolute(vec2 uv)
 
 layout(std140, set = 0, binding = 2) uniform OceanUnderwaterParams
 {
-    mat4 uInvViewProj;   // clip -> world
-    mat4 uViewProj;      // world -> clip (god-ray sun projection)
-    mat4 uView;          // world -> view (shadow cascade selection)
-    vec4 uCameraPos;     // xyz world camera position
+    mat4 uInvViewProj;   // clip -> the view's ocean frame (X and Z relative to the view's sector, world Y)
+    mat4 uView;          // the view's ocean frame -> view (shadow cascade selection)
+    vec4 uCameraPos;     // xyz the eye in the view's ocean frame
     vec4 uFogDensity;    // rgb = per-channel extinction; w = max fog distance (m)
     vec4 uFogFalloff;    // x = start distance, y = end distance, z = power, w = mode
     vec4 uDeepTint;      // rgb = deep underwater body colour; a unused
@@ -66,14 +66,21 @@ layout(std140, set = 0, binding = 2) uniform OceanUnderwaterParams
     vec4 uReflectedCaustics; // x = strength, y = max height above surface (m), z = falloff, w = pad
     vec4 uCaustics;      // scale, average, strength, focal depth
     vec4 uCausticsFocus; // depth of field, distortion strength/scale, pad
-    vec4 uGerstner;      // legacy ABI pad
+    vec4 uGerstner;      // x = wave count, y = choppy scale
     vec4 uPortal;        // x = enabled, y = box count, z = exclusion count, w = polygon count
     vec4 uPortalExtra;   // x = portal occluder count, y = ribbon count, z = 1 when the camera is dry (portal-only)
     vec4 uPortalVolumeBoxes[16];    // 8 boxes: min.xyz, max.xyz pairs
     vec4 uPortalExclusionBoxes[8];  // 4 boxes: min.xyz, max.xyz pairs
     vec4 uPortalOccluderBoxes[16];  // 8 boxes: min.xyz, max.xyz pairs
     vec4 uPortalPolygons[36];       // 4 polygons: meta(surfaceY,depth,count,pad) + 8 xz points
-    vec4 uWaves[32];     // legacy ABI pad
+    vec4 uWaves[32];     // two vec4 a wave: direction xy, amplitude, wavelength; steepness, speed, pad
+    // The terms of the view's sector, each added last to a value of the view's frame; +0 in sector (0,0).
+    vec4 uPatternOffset;          // xy = the FFT pattern offset
+    vec4 uWavePhases[4];          // wave i's phase at the sector origin in [i / 4][i % 4]
+    vec4 uCausticsOffset;         // the sector origin in the first caustics layer (xy) and the 1.37 layer (zw)
+    vec4 uCausticsDistortionPhase; // the sector origin's caustics distortion phase: x of Z (sin), y of X (cos)
+    vec4 uGodRayCells[3];         // per god-ray noise octave: the sector origin's whole cells xy, fraction zw
+    vec4 uGodRayBandPhase;        // x = the god-ray band's phase at the sector origin
 };
 
 // FFT displacement cascades (height in .y). Tileable: layer c is a 0.5*2^c m patch,
@@ -130,6 +137,12 @@ vec3 WorldFromDepth(vec2 uv, float rawDepth)
     return world.xyz / max(abs(world.w), 1e-5);
 }
 
+// The UV of FFT tile `worldSize` at a point of the view's frame: the sector's pattern offset is added last.
+vec2 FFTPatternUV(vec2 worldXZ, float worldSize)
+{
+    return worldXZ / worldSize + fract(uPatternOffset.xy / worldSize);
+}
+
 float GerstnerHeight(vec2 worldXZ)
 {
     float y = uMisc.x;
@@ -143,7 +156,7 @@ float GerstnerHeight(vec2 worldXZ)
         float wl = max(a.w, 1e-3);
         float k = 6.2831853 / wl;
         float c = sqrt(9.81 / k) * b.y;
-        float phase = k * dot(dir, worldXZ) + uMisc.w * (k * c);
+        float phase = (k * dot(dir, worldXZ) + uMisc.w * (k * c)) + uWavePhases[i / 4][i % 4];
         y += a.z * sin(phase);
     }
     return y;
@@ -200,7 +213,7 @@ float OceanFFTHeightAt(sampler2DArray displacementTex, vec2 worldXZ, float viewD
         float fade = 1.0 - smoothstep(fadeFar * 0.5, fadeFar, viewDist);
         if (fade <= 0.0)
             continue;
-        vec2 uv = worldXZ / worldSize;
+        vec2 uv = FFTPatternUV(worldXZ, worldSize);
         h += textureLod(displacementTex, vec3(uv, float(c)), 0.0).y * fade;
     }
     return h;
@@ -217,7 +230,7 @@ float OceanLocalFFTHeightAt(vec2 worldXZ, float viewDist, uint stream)
         float fade = 1.0 - smoothstep(fadeFar * 0.5, fadeFar, viewDist);
         if (fade <= 0.0)
             continue;
-        vec2 uv = worldXZ / worldSize;
+        vec2 uv = FFTPatternUV(worldXZ, worldSize);
         float localH = 0.0;
         if (stream == 0u)
             localH = textureLod(uOceanLocalDisplacement0, vec3(uv, float(c)), 0.0).y;
@@ -372,9 +385,11 @@ float OceanHash12(vec2 p)
     return fract((p3.x + p3.y) * p3.z);
 }
 
-float OceanValueNoise(vec2 p)
+// Value noise at `p` of a lattice whose whole cells are offset by `cells`: the hash reads the cell floor(p) +
+// cells, so a point of the view's frame reads the cell of its world point.
+float OceanValueNoise(vec2 p, vec2 cells)
 {
-    vec2 i = floor(p);
+    vec2 i = floor(p) + cells;
     vec2 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
     float a = OceanHash12(i);
@@ -394,12 +409,13 @@ float GodRaySurfaceMask(vec2 entryXZ, float t, float density)
     vec2 wind = normalize(vec2(0.82, 0.57));
     vec2 uv = entryXZ * scale + wind * t * 0.045;
 
-    float broad = OceanValueNoise(uv);
-    broad += 0.5 * OceanValueNoise(uv * 2.13 + vec2(9.7, -3.1) - wind.yx * t * 0.035);
-    broad += 0.25 * OceanValueNoise(uv * 4.31 + vec2(-2.4, 6.8) + wind * t * 0.025);
+    // Each octave adds the fraction of the sector's cell offset to its lattice point and the whole cells in the hash.
+    float broad = OceanValueNoise(uv + uGodRayCells[0].zw, uGodRayCells[0].xy);
+    broad += 0.5 * OceanValueNoise((uv * 2.13 + vec2(9.7, -3.1) - wind.yx * t * 0.035) + uGodRayCells[1].zw, uGodRayCells[1].xy);
+    broad += 0.25 * OceanValueNoise((uv * 4.31 + vec2(-2.4, 6.8) + wind * t * 0.025) + uGodRayCells[2].zw, uGodRayCells[2].xy);
     broad /= 1.75;
 
-    float bands = sin(dot(entryXZ, normalize(vec2(0.62, -0.78))) * scale * 9.0 + t * 0.8);
+    float bands = sin((dot(entryXZ, normalize(vec2(0.62, -0.78))) * scale * 9.0 + t * 0.8) + uGodRayBandPhase.x);
     bands = bands * 0.5 + 0.5;
     float shafts = mix(broad, broad * bands, 0.55);
     return smoothstep(0.48, 0.86, shafts);
@@ -898,16 +914,13 @@ void main()
             drySceneDist = length(WorldFromDepth(uv, dryDepth) - uCameraPos.xyz);
         dryPortalHit = UnderwaterPortalHit(dryViewDir, drySceneDist);
     }
-    float pixelSeesWater = (!dryCamera || dryPortalHit.x > 0.001) ? 1.0 : 0.0;
+    bool pixelSeesWater = !dryCamera || dryPortalHit.x > 0.001;
 
     // The shading takes screen-space derivatives, which need every lane of the 2x2
-    // quad, so it is skipped only where no pixel of the quad sees water. Fine
-    // derivatives of a 0/1 value give the row maximum, then the quad maximum,
-    // identical in all four lanes. The work runs in three branches on that quad
-    // decision; the derivatives sit between them, in uniform control flow, and a
-    // skipped quad pays only for them.
-    float rowSeesWater = min(pixelSeesWater + abs(dFdxFine(pixelSeesWater)), 1.0);
-    bool shadeQuad = rowSeesWater + abs(dFdyFine(rowSeesWater)) > 0.5;
+    // quad, so it is skipped only where no pixel of the quad sees water. The work
+    // runs in three branches on that quad decision; the decision sits between them,
+    // in uniform control flow, and a skipped quad pays only for it.
+    bool shadeQuad = GE_QuadAny(pixelSeesWater);
 
     // --- Phase 1: the per-pixel waterline against the REAL displaced surface ---
     vec3 viewDir = vec3(0.0, 0.0, 1.0);
@@ -1027,9 +1040,9 @@ void main()
         int waterMaterial = OceanFindMaterial((uCameraPos.xyz + viewDir * (waterStart + 0.1)).xz);
         if (waterMaterial >= 0)
         {
-            opticalFog = oceanMaterials[waterMaterial].fog.rgb;
-            opticalShallow = oceanMaterials[waterMaterial].shallow.rgb;
-            opticalDeep = oceanMaterials[waterMaterial].deep.rgb;
+            opticalFog = oceanMaterials[waterMaterial].material.fog.rgb;
+            opticalShallow = oceanMaterials[waterMaterial].material.shallow.rgb;
+            opticalDeep = oceanMaterials[waterMaterial].material.deep.rgb;
         }
 #endif
 
@@ -1043,8 +1056,8 @@ void main()
         vec2 basePos = worldPos.xz + underwaterSun.xz * (depthBelow - heightAbove) / max(underwaterSun.y, 0.1);
         float invScale = 1.0 / max(uCaustics.x, 0.01);
         float t = uMisc.w;
-        vec2 distortion = vec2(sin(basePos.y / uCausticsFocus.z + t * 0.23),
-                               cos(basePos.x / uCausticsFocus.z - t * 0.19)) * uCausticsFocus.y;
+        vec2 distortion = vec2(sin((basePos.y / uCausticsFocus.z + t * 0.23) + uCausticsDistortionPhase.x),
+                               cos((basePos.x / uCausticsFocus.z - t * 0.19) + uCausticsDistortionPhase.y)) * uCausticsFocus.y;
         causticUV = basePos * invScale + distortion;
     }
 
@@ -1071,8 +1084,10 @@ void main()
         float causticLod = max(footprintLod, focalLod);
         if (uShape.x > 0.5 && !IsBackgroundDepth(rawDepth) && belowMask > 0.01 && sunDir.y > 0.0)
         {
-            float a = textureLod(uOceanCaustics, causticUV + vec2(0.044 * t + 17.16, -0.169 * t), causticLod).b;
-            float b = textureLod(uOceanCaustics, 1.37 * causticUV + vec2(0.248 * t, 0.117 * t), causticLod + 0.45).b;
+            float a = textureLod(uOceanCaustics, (causticUV + vec2(0.044 * t + 17.16, -0.169 * t)) + uCausticsOffset.xy,
+                                 causticLod).b;
+            float b = textureLod(uOceanCaustics, (1.37 * causticUV + vec2(0.248 * t, 0.117 * t)) + uCausticsOffset.zw,
+                                 causticLod + 0.45).b;
             float contrast = (a * b - uCaustics.y) * uCaustics.z;
             float belowWeight = exp(-depthBelow * max(dot(opticalFog, vec3(0.333)), 0.01)) * step(0.001, depthBelow);
             // A ray can cross a river and reach dry ground beyond its bank. Light
@@ -1147,6 +1162,6 @@ void main()
         }
     }
 
-    outColor = vec4((pixelSeesWater > 0.5 ? result : sceneAtPixel) *
+    outColor = vec4((pixelSeesWater ? result : sceneAtPixel) *
                     GE_PreExposure(), 1.0);
 }

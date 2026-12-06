@@ -172,6 +172,39 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
             ASSERT_TRUE(m_ChainPipeline.IsValid());
         }
 
+        // The chain's mip-0 pipeline: the same source built to sample the depth.
+        {
+            ShaderPackage pkg{};
+            std::string err;
+            if (!LoadShaderPkg("Shaders/hzb_build_from_depth.shaderpkg", m_Device->PreferredShaderSource(), pkg,
+                               &err))
+                FAIL() << "hzb_build_from_depth.shaderpkg not available: " << err;
+            auto itCs = pkg.stageBytes.find("cs");
+            ASSERT_NE(itCs, pkg.stageBytes.end());
+
+            m_FromDepthLayout.debugName = "HzbSpdParity_FromDepthLayout";
+            for (uint32_t i = 0; i < 2u; ++i)
+            {
+                DescriptorBinding b{};
+                b.binding = i;
+                b.type = i == 0u ? DescriptorType::CombinedImageSampler : DescriptorType::StorageImage;
+                b.count = 1u;
+                b.shaderStages = kShaderStageCompute;
+                m_FromDepthLayout.bindings.push_back(b);
+            }
+            ComputePipelineDesc cd{};
+            cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(itCs->second);
+            cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_FromDepthLayout));
+            cd.PushConstants.Size = sizeof(HzbBuildPC);
+            cd.PushConstants.StageMask = kShaderStageCompute;
+            cd.DebugName = "HzbSpdParity.ChainFromDepth";
+            m_FromDepthPipeline =
+                m_Device->GetOrCreateComputePipeline(m_Device->InternComputePipeline(cd));
+            ASSERT_TRUE(m_FromDepthPipeline.IsValid());
+        }
+        m_DepthSampler = m_Device->CreateSampler(SamplerDesc::PointClamp("HzbSpdParity.DepthSampler"));
+        ASSERT_TRUE(m_DepthSampler.IsValid());
+
         // SPD tile pipeline.
         {
             ShaderPackage pkg{};
@@ -182,17 +215,17 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
             ASSERT_NE(itCs, pkg.stageBytes.end());
 
             m_SpdLayout.debugName = "HzbSpdParity_SpdLayout";
-            auto add = [&](uint32_t binding, uint32_t count) {
+            auto add = [&](uint32_t binding, DescriptorType type, uint32_t count) {
                 DescriptorBinding b{};
                 b.binding = binding;
-                b.type = DescriptorType::StorageImage;
+                b.type = type;
                 b.count = count;
                 b.shaderStages = kShaderStageCompute;
                 m_SpdLayout.bindings.push_back(b);
             };
-            add(0u, 1u);                      // uDepth
-            add(1u, 1u);                      // uMip0
-            add(2u, kSpdTileMipArrayCount);   // uMips[6]
+            add(0u, DescriptorType::CombinedImageSampler, 1u);           // uDepth
+            add(1u, DescriptorType::StorageImage, 1u);                   // uMip0
+            add(2u, DescriptorType::StorageImage, kSpdTileMipArrayCount); // uMips[6]
             ComputePipelineDesc cd{};
             cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(itCs->second);
             cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_SpdLayout));
@@ -247,6 +280,8 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
             if (b.IsValid())
                 m_Device->DestroyBuffer(b);
         m_Buffers.clear();
+        if (m_DepthSampler.IsValid())
+            m_Device->DestroySampler(m_DepthSampler);
         if (m_Device)
             m_Device->Shutdown();
     }
@@ -293,7 +328,7 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
         ASSERT_LE(w >> 7u, 32u) << "size exceeds the SPD path's mip-7 tile cap";
         ASSERT_LE(h >> 7u, 32u) << "size exceeds the SPD path's mip-7 tile cap";
 
-        // Depth source (storage-read in both paths, like View.DepthResolved).
+        // Depth source (sampled in both paths, like View.DepthResolved).
         TextureDesc dd{};
         dd.width = w;
         dd.height = h;
@@ -302,8 +337,7 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
         dd.arrayLayers = 1u;
         dd.sampleCount = 1u;
         dd.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
-        dd.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess |
-                                         TextureUsage::ShaderResource | TextureUsage::TransferDst);
+        dd.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
         dd.debugName = "HzbSpdParity.Depth";
         TextureHandle depthTex = m_Device->CreateTexture(dd);
         m_Textures.push_back(depthTex);
@@ -327,7 +361,7 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
         cl->Begin();
         cl->CopyBufferToTextureSubresource(upload, depthTex, 0u, 0u, w, h);
         cl->Barrier(ResourceBarrier::CreateTextureBarrier(depthTex, ResourceState::CopyDest,
-                                                          ResourceState::UnorderedAccess));
+                                                          ResourceState::ShaderResource));
         // The pyramids are write-first, but "nothing wrote it yet" is not a
         // layout: leaving their mips untransitioned makes the readback below
         // resolve oldLayout = UNDEFINED, which may discard them (see the header).
@@ -343,14 +377,14 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
         // ── Path A: the per-mip chain (mode 0 copy + the reduction's mode) ──
         {
             DescriptorSetDesc dsDesc{};
-            dsDesc.layout = m_ChainLayout;
+            dsDesc.layout = m_FromDepthLayout;
             dsDesc.transient = true;
-            dsDesc.debugName = "HzbSpdParity.Chain.DS";
+            dsDesc.debugName = "HzbSpdParity.ChainFromDepth.DS";
             DescriptorSetHandle ds = m_Device->CreateDescriptorSet(dsDesc);
-            m_Device->UpdateStorageImageBinding(ds, 0, depthTex);
+            m_Device->UpdateCombinedImageSamplerBinding(ds, 0, depthTex, m_DepthSampler);
             m_Device->UpdateStorageImageBinding(ds, 1, MipView(chainTex, 0u));
-            cl->SetPipeline(m_ChainPipeline);
-            cl->BindDescriptorSet(0, ds, m_ChainPipeline);
+            cl->SetPipeline(m_FromDepthPipeline);
+            cl->BindDescriptorSet(0, ds, m_FromDepthPipeline);
             HzbBuildPC pc{w, h, w, h, 0u};
             cl->SetPushConstants(pc);
             cl->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
@@ -385,7 +419,7 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
             dsDesc.transient = true;
             dsDesc.debugName = "HzbSpdParity.Spd.DS";
             DescriptorSetHandle ds = m_Device->CreateDescriptorSet(dsDesc);
-            m_Device->UpdateStorageImageBinding(ds, 0, depthTex);
+            m_Device->UpdateCombinedImageSamplerBinding(ds, 0, depthTex, m_DepthSampler);
             m_Device->UpdateStorageImageBinding(ds, 1, MipView(spdTex, 0u));
             for (uint32_t i = 0; i < kSpdTileMipArrayCount; ++i)
             {
@@ -503,8 +537,11 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
 
     std::unique_ptr<IDevice> m_Device;
     DescriptorSetLayoutDesc m_ChainLayout{};
+    DescriptorSetLayoutDesc m_FromDepthLayout{};
     DescriptorSetLayoutDesc m_SpdLayout{};
     DescriptorSetLayoutDesc m_FinalizeLayout{};
+    SamplerHandle m_DepthSampler{};
+    PipelineHandle m_FromDepthPipeline{};
     PipelineHandle m_ChainPipeline{};
     PipelineHandle m_SpdPipeline{};
     PipelineHandle m_FinalizePipeline{};
@@ -512,6 +549,25 @@ class HzbSpdParityTest : public ::testing::TestWithParam<HzbParityCase>
     std::vector<TextureViewHandle> m_Views;
     std::vector<BufferHandle> m_Buffers;
 };
+
+// Both paths against values written by hand: mip 0 is the sampled depth as it is, and mip 1
+// keeps the farthest (MIN) or the nearest (MAX) depth of each 2x2 block.
+TEST_P(HzbSpdParityTest, AKnownDepthGivesTheKnownMip0AndMip1)
+{
+    const std::vector<float> depth = {0.125f, 0.875f, 0.375f, 0.25f, //
+                                      0.5f,   0.1875f, 0.75f, 0.625f};
+    const bool nearest = GetParam().Reduction.ChainMode == kNearest.ChainMode;
+    const std::vector<float> mip1 = nearest ? std::vector<float>{0.875f, 0.75f} : std::vector<float>{0.125f, 0.25f};
+    std::vector<std::vector<float>> chain;
+    std::vector<std::vector<float>> spd;
+    BuildBoth(4u, 2u, depth, chain, spd);
+    if (::testing::Test::HasFatalFailure())
+        return;
+    EXPECT_EQ(chain[0], depth);
+    EXPECT_EQ(spd[0], depth);
+    EXPECT_EQ(chain[1], mip1);
+    EXPECT_EQ(spd[1], mip1);
+}
 
 TEST_P(HzbSpdParityTest, Pow2SingleTile) { RunParityCase(4u, 4u); }
 

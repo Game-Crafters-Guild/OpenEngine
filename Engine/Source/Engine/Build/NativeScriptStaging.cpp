@@ -2,6 +2,7 @@
 
 #include "Logger/Logger.h"
 #include "NativeScripting/BuildCacheRecord.h"
+#include "NativeScripting/EngineBuildIdentity.h"
 
 #include <string_view>
 #include <system_error>
@@ -12,7 +13,7 @@ namespace GameEngine {
 
 namespace {
 
-// The editor shadow-copies built modules under a content-addressed name
+// The editor loads each build from a copy under a content-addressed name
 // ("UserScripts_1a2b3c4d.dll"). Strip that suffix so the packaged module ships
 // under its plain name — which is also the PDB name its debug directory embeds.
 std::string StripShadowCopySuffix(const std::string& stem)
@@ -30,31 +31,6 @@ std::string StripShadowCopySuffix(const std::string& stem)
     return stem.substr(0, stem.size() - kHashLen - 1);
 }
 
-// Newest "<moduleName>.pdb" under the user build tree. The generator's output
-// subdir varies by toolchain (Ninja vs VS), and the shadow copy carries no PDB,
-// so the original build output is walked instead.
-fs::path FindModulePdb(const fs::path& buildDir, const std::string& moduleName)
-{
-    fs::path newestPdb;
-    fs::file_time_type newestTime{};
-    std::error_code ec;
-    for (auto it = fs::recursive_directory_iterator(buildDir, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
-    {
-        std::error_code entryEc;
-        if (!it->is_regular_file(entryEc) || it->path().extension() != ".pdb" ||
-            it->path().stem().generic_string() != moduleName)
-            continue;
-        const auto t = fs::last_write_time(it->path(), entryEc);
-        if (!entryEc && (newestPdb.empty() || t > newestTime))
-        {
-            newestPdb = it->path();
-            newestTime = t;
-        }
-    }
-    return newestPdb;
-}
-
 } // namespace
 
 NativeScriptStageOutcome StageNativeUserScriptsForPackage(const fs::path& projectRoot,
@@ -66,17 +42,12 @@ NativeScriptStageOutcome StageNativeUserScriptsForPackage(const fs::path& projec
     namespace ns = NativeScripting;
     const std::string& engineAbiDigest = engineAbiDigests.Current;
 
-    // Two accepted layouts, mirroring LoadPrebuiltUserModule: a project root
-    // (<root>/.Cache/NativeScripts/build) or a package module's writable cache
-    // dir (<cacheDir>/NativeScripts/build — git packages build outside their
-    // immutable cache entry).
-    fs::path buildDir = projectRoot / ".Cache" / "NativeScripts" / "build";
-    std::optional<ns::BuildCacheRecord> record = ns::ReadBuildCacheRecord(buildDir);
-    if (!record)
-    {
-        buildDir = projectRoot / "NativeScripts" / "build";
-        record = ns::ReadBuildCacheRecord(buildDir);
-    }
+    // `projectRoot` is a project root or a package module's writable cache dir, as for
+    // LoadPrebuiltUserModule. The record is in the cache of the running configuration, the engine
+    // whose digest is checked below.
+    fs::path buildDir;
+    const std::optional<ns::BuildCacheRecord> record =
+        ns::FindNativeModuleBuildRecord(projectRoot, ns::EngineBuildConfiguration(), buildDir);
     if (!record)
     {
         Logger::Log::Info("Build: no native C++ user scripts to package (no build record)");
@@ -157,12 +128,12 @@ NativeScriptStageOutcome StageNativeUserScriptsForPackage(const fs::path& projec
         return NativeScriptStageOutcome::Failed;
     }
 
-    // PDB: the shadow copy never carries one, so take the newest matching PDB from
-    // the build output. Missing symbols degrade crash reports, not the game — stage
-    // without when absent (records built before user-DLL PDBs existed).
+    // PDB: the one beside the shipped copy, which that build's link wrote; a later build's PDB would
+    // not match the module. Missing symbols degrade crash reports, not the game, so the module ships
+    // without them when there is none.
     bool stagedPdb = false;
-    const fs::path srcPdb = includeDebugSymbols ? FindModulePdb(buildDir, moduleName) : fs::path{};
-    if (!srcPdb.empty())
+    const fs::path srcPdb = srcDll.parent_path() / (moduleName + ".pdb");
+    if (includeDebugSymbols && fs::is_regular_file(srcPdb, ec))
     {
         std::error_code pdbEc;
         fs::copy_file(srcPdb, destDir / (moduleName + ".pdb"), fs::copy_options::overwrite_existing, pdbEc);

@@ -1,16 +1,20 @@
-#include <gtest/gtest.h>
+#include "Mathematics/Angle.h"
 #include "Physics/PhysicsWorld.h"
 
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 using namespace GameEngine::Physics;
 
 namespace
 {
-// Every test casts one ray from the origin along +Z; bodies sit on that line.
+// Every test casts its rays along +Z. Forward() starts a ray at the origin, and Body and Box put
+// each body on the Z axis.
 class PhysicsRayCastTests : public ::testing::Test
 {
 protected:
@@ -23,7 +27,7 @@ protected:
         settings.numThreads = 1;
         settings.maxBodies = settings.maxBodyPairs = settings.maxContactConstraints = 1024;
         settings.tempAllocatorBytes = 16u * 1024u * 1024u;
-        world = std::make_unique<PhysicsWorld>(settings);
+        world = std::make_unique<PhysicsWorld>(settings, nullptr);
     }
 
     BodyHandle Body(const ShapeDefinition& definition, float z, uint64 data, CollisionLayer layer = Layers::Static,
@@ -59,6 +63,28 @@ protected:
         return query;
     }
 };
+
+TEST_F(PhysicsRayCastTests, RayHitsTheNearFaceOfARotatedBox)
+{
+    BoxShapeDef box;
+    box.halfExtents = {3.0f, 0.5f, 0.25f};
+    BodySettings settings;
+    settings.shape = world->CreateShape(box);
+    settings.position = {0, 0, 10};
+    settings.rotation = Quaternion::FromAxisAngle({0, 1, 0}, Mathematics::ToRadians(-45.0f));
+    settings.motionType = MotionType::Static;
+    settings.layer = Layers::Static;
+    const auto body = world->CreateBody(settings);
+    ASSERT_TRUE(body.IsValid());
+
+    RayCastQuery query = Forward();
+    query.origin = {1, 0, 0};
+    RayCastResult hit;
+    ASSERT_TRUE(world->RayCast(query, hit));
+    EXPECT_EQ(hit.body, body);
+    // At x = 1 the box's long axis crosses z = 11. The near face is 0.25 / cos(45 degrees) closer.
+    EXPECT_NEAR(hit.distance, 11.0f - 0.25f * std::numbers::sqrt2_v<float>, 1e-3f);
+}
 
 TEST_F(PhysicsRayCastTests, LayerMaskPassesThroughExcludedBodies)
 {

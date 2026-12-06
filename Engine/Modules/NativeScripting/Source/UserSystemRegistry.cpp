@@ -2,6 +2,7 @@
 
 #include "GuardedUserInvoke.h"
 #include "Logger/Logger.h"
+#include "ECS/SimulationClock.h"
 #include "ECS/World.h"
 #include "ECS/Entity.h"
 
@@ -12,10 +13,33 @@
 #include <tuple>
 #include <vector>
 
+#ifdef _WIN32
+#include <excpt.h>
+#endif
+
 namespace GameEngine
 {
 namespace NativeScripting
 {
+
+#ifdef _WIN32
+// The only statement in the __try is an indirect call, so no C++ object needs unwinding (C2712 under
+// /EHsc). A hard fault in the thunk returns false and the caller disables the system. The thunk's
+// callable catches C++ exceptions, so __except sees hardware faults only.
+bool GuardedInvokeRaw(GuardedThunk thunk, void* context) noexcept
+{
+    __try
+    {
+        thunk(context);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+#endif
+
 namespace
 {
 // Single process-wide registry, owned by Engine.dll. The user DLL registers into it across the
@@ -158,9 +182,11 @@ void TickUserSystems(ECS::World& world, float dt)
 {
     const uint64 worldId = world.GetWorldId();
     const uint64 reset = world.GetLifecycleResetGeneration();
+    const float gameplayDelta =
+        static_cast<float>(world.GetSimulationClock().ComputeGameplayDeltaSeconds(static_cast<float64>(dt)));
     if (worldId == s_StartedWorldId)
-        s_PendingPostSimulation = {worldId, reset, dt, false};
-    ForEachSystem("OnUpdate", [&world, dt](IUserSystem* s) { s->OnUpdate(world, dt); });
+        s_PendingPostSimulation = {worldId, reset, gameplayDelta, false};
+    ForEachSystem("OnUpdate", [&world, gameplayDelta](IUserSystem* system) { system->OnUpdate(world, gameplayDelta); });
     // A scene transition inside OnUpdate must not deliver a late callback
     // against a different scene from the one whose tick just began.
     if (worldId == s_StartedWorldId && reset == world.GetLifecycleResetGeneration() &&

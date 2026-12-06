@@ -63,7 +63,7 @@ public:
 
     /// Bakes `pages` of any level, and the ancestors the store lacks, into the store at `file`, each at its own
     /// spacing. A coarse texel is then the filter of its finer level where every finer page it reads is present.
-    /// The store stays open until Finish; its access reads each page on return. Returns "", else the reason.
+    /// The store stays open until Finish, which commits any remaining changed pages; returns "", else the reason.
     std::string BakePages(const std::filesystem::path& file, std::span<const PageStreaming::PageAddress> pages);
 
     /// Publishes the store that BakePages holds open at its file. Returns an empty string (also

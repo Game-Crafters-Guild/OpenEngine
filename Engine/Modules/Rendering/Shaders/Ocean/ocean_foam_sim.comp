@@ -48,9 +48,9 @@ layout(std140, set = 0, binding = 0) uniform OceanFoamParams
     float uShapeRespectShallowAttenuation;
 
     float uShapeSubSurfaceDepthMax;
-    float uWaveOriginOffsetX;
-    float uWaveOriginOffsetZ;
-    uint  uResetHistory;
+    float uPatternOffsetX;  // the anchor origin modulo the FFT pattern period (meters)
+    float uPatternOffsetZ;
+    float uShapePad2;
 
     float uWindVelocityX;
     float uWindVelocityZ;
@@ -96,17 +96,17 @@ layout(set = 0, binding = 6) uniform sampler2DArray uOceanCombinedDisplacement;
 // FFT cascade tileable patch size (mirror of ocean_common.glsl).
 const int GE_FOAM_FFT_CASCADES = 16;
 
-// Sum the FFT displacement cascades at a world XZ point (tileable / Repeat wrap).
-// Mirrors OceanSampleDisplacement's world-space direct FFT sum.
+// Sum the FFT displacement cascades at a point of the anchor frame (tileable / Repeat wrap).
+// Mirrors OceanSampleDisplacement's direct FFT sum. The anchor's pattern offset is added last.
 vec3 FoamSampleDisplacement(vec2 worldXZ, uint count)
 {
-    worldXZ += vec2(uWaveOriginOffsetX, uWaveOriginOffsetZ);
     vec3 disp = vec3(0.0);
+    vec2 patternOffset = vec2(uPatternOffsetX, uPatternOffsetZ);
     uint n = min(count, uint(GE_FOAM_FFT_CASCADES));
     for (uint c = 0u; c < n; ++c)
     {
         float worldSize = 0.5 * float(1u << c);
-        vec2 uv = worldXZ / worldSize;
+        vec2 uv = worldXZ / worldSize + fract(patternOffset / worldSize);
         disp += textureLod(uOceanDisplacement, vec3(uv, float(c)), 0.0).xyz;
     }
     return disp;
@@ -135,8 +135,6 @@ vec3 FoamSampleSourceDisplacement(vec2 worldXZ, uint count, uint lod)
 
 vec4 FoamSamplePrevious(vec2 worldXZ, uint lod)
 {
-    if (uResetHistory != 0u)
-        return vec4(0.0);
     uint lodCount = min(uPrevCascadeMeta.x, uint(GE_OCEAN_LOD_CASCADES));
     if (lod >= lodCount)
         return vec4(0.0);

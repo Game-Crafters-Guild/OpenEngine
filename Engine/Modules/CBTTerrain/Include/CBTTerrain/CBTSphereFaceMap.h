@@ -118,10 +118,8 @@ inline bool ProjectDirOntoFace(uint32_t f, float dx, float dy, float dz, float e
     return u >= -eps && u <= 1.0f + eps && v >= -eps && v <= 1.0f + eps;
 }
 
-// dir (need NOT be unit length; the planet is centred at the world origin) -> the cube
-// face it projects onto + the face-local UV. The dominant-magnitude axis picks the
-// face; dividing by that component puts the point on the cube face plane; the affine
-// face parametrization yields UV. Exact on cube edges/corners (integer cube coords).
+// A direction from the planet's center (not unit) -> its cube face (the dominant axis) and the face-local UV, from
+// the affine parametrization of the point on the face plane. Exact on cube edges and corners.
 inline SphereFaceUV WorldDirToFaceUV(float x, float y, float z)
 {
     const float ax = std::fabs(x);

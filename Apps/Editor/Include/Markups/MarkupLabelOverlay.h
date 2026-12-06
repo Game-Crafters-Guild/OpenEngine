@@ -3,7 +3,7 @@
 #include "ECS/ECS.h"
 #include "Mathematics/Rect.h"
 #include "UI/UIElement.h"
-#include "UI/ViewOverlay.h"
+#include "UI/ViewOverlay/ViewOverlay.h"
 
 #include <cstddef>
 #include <cstdint>

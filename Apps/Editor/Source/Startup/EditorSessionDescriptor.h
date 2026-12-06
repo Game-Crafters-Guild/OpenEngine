@@ -36,11 +36,9 @@ struct EditorSessionDescriptor
     /// absent. Present it as "launched from", never as "current branch".
     std::optional<std::string> BranchAtLaunch;
 
-    /// Build configuration name ("Debug", "DebugFast", "Release"), taken from the
-    /// build's own GE_BUILD_CONFIG definition. Absent when the build did not define
-    /// one — it is not reconstructed from NDEBUG, which cannot tell DebugFast from
-    /// Debug because DebugFast seeds its flags from Debug.
-    std::optional<std::string> BuildConfig;
+    /// Build configuration name of the running engine ("Debug", "DebugFast", "Release"),
+    /// from NativeScripting::EngineBuildConfiguration().
+    std::string BuildConfig;
 };
 
 /**

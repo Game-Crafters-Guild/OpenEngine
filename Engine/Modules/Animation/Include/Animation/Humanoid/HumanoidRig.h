@@ -18,6 +18,16 @@ namespace GameEngine
 namespace Animation
 {
 
+/// How the retarget bake turned a hand row. AsWritten: a row the bake did not turn
+/// (a clip-frame bake, an edit in the inspector, a file edited by hand); it is used as written.
+enum class HandTurn : uint8
+{
+    AsWritten,
+    Forearm,         ///< No finger base: identity, the forearm's correction.
+    Fingers,         ///< Turned by its finger base.
+    FingersAndThumb, ///< Turned by its finger base, then rolled by its thumb base.
+};
+
 // One source-rig bone -> canonical bone binding. CachedSourceIndex is a
 // runtime acceleration; the source-of-truth is SourceBoneName. The cached
 // index is rebuilt by the resolver when the rig is bound to a SkeletonData
@@ -29,7 +39,18 @@ struct HumanoidBoneMapping
     std::string SourceBoneName;
     uint32 CachedSourceIndex = ~0u;
     Mathematics::Quaternion RetargetPoseRotation; // identity by default
+    // Which bone named SourceBoneName, counted from 0 in skeleton order. Not 0
+    // only when the skeleton repeats the name (e.g. a digit name on both hands).
+    uint32 SourceBoneOccurrence = 0;
+    /// Set by the retarget bake on hand rows only. RetargetNode pairs two rigs'
+    /// hands by it. Each writer of RetargetPoseRotation resets it to AsWritten.
+    HandTurn HandTurnSource = HandTurn::AsWritten;
+    /// With FingersAndThumb: the thumb's roll, so that RetargetPoseRotation =
+    /// HandThumbRoll * (the turn by the finger base alone).
+    Mathematics::Quaternion HandThumbRoll;
 };
+
+struct SkeletonData;
 
 // Chain category. Drives chain solver selection and op-stack defaults.
 enum class ChainKind : uint8
@@ -117,6 +138,11 @@ class HumanoidRig : public ::GameEngine::Asset
 
     const std::vector<HumanoidBoneMapping>& BoneMap() const { return m_BoneMap; }
     std::vector<HumanoidBoneMapping>& BoneMapMutable() { return m_BoneMap; }
+
+    /// The index of the SourceBoneOccurrence-th bone of `skel` named as `mapping`, by name id (`skel` needs
+    /// its BoneNameIds). CachedSourceIndex (when in range) when no bone has the name; ~0u, with a
+    /// warning that names this rig's file and the row, when fewer bones have it.
+    uint32 ResolveSourceBone(const HumanoidBoneMapping& mapping, const SkeletonData& skel) const;
 
     const std::vector<HumanoidChain>& Chains() const { return m_Chains; }
     std::vector<HumanoidChain>& ChainsMutable() { return m_Chains; }

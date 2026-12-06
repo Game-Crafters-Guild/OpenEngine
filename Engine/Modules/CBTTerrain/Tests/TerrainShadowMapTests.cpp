@@ -13,8 +13,10 @@
 
 #include <gtest/gtest.h>
 
+#include "CBTTerrain/HeightChangeCells.h"
 #include "CBTTerrain/TerrainShadowGrid.h"
 #include "GlslShim.h"
+#include "Mathematics/Vector3.h"
 #include "Mathematics/VectorOps.h"
 
 #include <algorithm>
@@ -27,6 +29,7 @@
 namespace
 {
 using GameEngine::CBTTerrain::ComputeTerrainShadowGrid;
+using GameEngine::CBTTerrain::HeightChangeCells;
 using GameEngine::CBTTerrain::kTerrainShadowLineCapacity;
 using GameEngine::CBTTerrain::kTerrainShadowMaxSide;
 using GameEngine::CBTTerrain::TerrainShadowDirtyLines;
@@ -74,12 +77,13 @@ HeightField MakeField(uint32_t cells, float size, const std::function<float(floa
 }
 
 // The map as the GPU holds it: Side x Side texels, line v in row v; the clearance and the occluder
-// distance (the RG channels).
+// distance (the RG channels), and the ground map beside it.
 struct ClearanceMap
 {
     uint32_t Side = 0;
     std::vector<float> Texels;
     std::vector<float> Distances;
+    std::vector<float> Ground;
 
     // Bilinear at a grid position in samples (texel centres at integers), clamped to the map:
     // textureLod with a linear clamp sampler at (gridCoord + 0.5) / side.
@@ -98,7 +102,7 @@ struct ClearanceMap
     }
 };
 
-// The two reads the shader block takes from its includer, bound to the test's current field and map.
+// The reads the shader block takes from its includer, bound to the test's current field and map.
 const HeightField* gField = nullptr;
 const ClearanceMap* gMap = nullptr;
 
@@ -122,10 +126,15 @@ vec2 GE_TerrainShadowReadClearance(vec2 gridCoord)
     return {ClearanceMap::Bilinear(gMap->Texels, gMap->Side, gridCoord.x, gridCoord.y),
             ClearanceMap::Bilinear(gMap->Distances, gMap->Side, gridCoord.x, gridCoord.y)};
 }
+float GE_TerrainShadowReadMapGround(vec2 gridCoord)
+{
+    return ClearanceMap::Bilinear(gMap->Ground, gMap->Side, gridCoord.x, gridCoord.y);
+}
 float GE_TerrainShadowReadGround(float x, float z)
 {
     return gField->Sample(x, z);
 }
+#define GE_TERRAIN_SHADOW_READS_TERRAIN 1
 #include "TerrainShadowExtracted.h"
 } // namespace Shader
 
@@ -198,6 +207,7 @@ void Bake(const Shader::GE_TerrainShadowGrid& g, float tanLower, TerrainShadowLi
                     const Shader::vec2 value = Shader::GE_TerrainShadowSampleValue(g, seen, cg.y, tanLower);
                     map.Texels[static_cast<size_t>(line) * map.Side + k] = value.x;
                     map.Distances[static_cast<size_t>(line) * map.Side + k] = value.y;
+                    map.Ground[static_cast<size_t>(line) * map.Side + k] = cg.y;
                 }
                 carry = Shader::GE_TerrainShadowHigherCarry(Shader::GE_TerrainShadowCasterCarry(cg.x), seen);
             }
@@ -220,7 +230,7 @@ TerrainShadowExtent ExtentOf(const HeightField& field)
 }
 
 // Toward the sun at `azimuthDeg` (0 = +X, 90 = +Z) and `elevationDeg` above the horizon.
-std::array<float, 3> TowardSun(float azimuthDeg, float elevationDeg)
+GameEngine::Mathematics::Vector3 TowardSun(float azimuthDeg, float elevationDeg)
 {
     const float a = azimuthDeg * GameEngine::Mathematics::Pi / 180.0f;
     const float e = elevationDeg * GameEngine::Mathematics::Pi / 180.0f;
@@ -234,12 +244,13 @@ Scene BakeScene(HeightField field, float azimuthDeg, float elevationDeg, float t
     Scene s;
     s.Field = std::move(field);
     s.Extent = ExtentOf(s.Field);
-    const std::array<float, 3> sun = TowardSun(azimuthDeg, elevationDeg);
-    s.Grid = *ComputeTerrainShadowGrid(s.Extent, sun.data(), tanHalfAngle);
+    const GameEngine::Mathematics::Vector3 sun = TowardSun(azimuthDeg, elevationDeg);
+    s.Grid = *ComputeTerrainShadowGrid(s.Extent, sun, tanHalfAngle);
     s.ShaderG = ShaderGrid(s.Grid, s.Field);
     s.Map.Side = TerrainShadowMapSide(s.Extent);
     s.Map.Texels.assign(static_cast<size_t>(s.Map.Side) * s.Map.Side, 0.0f);
     s.Map.Distances.assign(s.Map.Texels.size(), 0.0f);
+    s.Map.Ground.assign(s.Map.Texels.size(), 0.0f);
     gField = &s.Field;
     Bake(s.ShaderG, s.Grid.TanLowerEdge, {0u, s.Grid.SamplesV}, s.Map);
     return s;
@@ -268,11 +279,11 @@ constexpr float kCrestMarchStepsPerCell = 256.0f;
 float MarchLit(const HeightField& f, float azimuthDeg, float elevationDeg, float x, float y, float z, bool onGround,
                float stepsPerCell)
 {
-    const std::array<float, 3> sun = TowardSun(azimuthDeg, elevationDeg);
-    const float horizontal = std::sqrt(sun[0] * sun[0] + sun[2] * sun[2]);
-    const float dx = sun[0] / horizontal;
-    const float dz = sun[2] / horizontal;
-    const float tanE = sun[1] / horizontal;
+    const GameEngine::Mathematics::Vector3 sun = TowardSun(azimuthDeg, elevationDeg);
+    const float horizontal = std::sqrt(sun.x * sun.x + sun.z * sun.z);
+    const float dx = sun.x / horizontal;
+    const float dz = sun.z / horizontal;
+    const float tanE = sun.y / horizontal;
     const bool inside = x >= 0.0f && x <= f.Size && z >= 0.0f && z <= f.Size;
     float start = y;
     if (onGround)
@@ -506,14 +517,18 @@ TEST(TerrainShadowMap, DirtyLineRebakeEqualsAFullRebake)
 TEST(TerrainShadowMap, DirtyLinesFollowTheRectangle)
 {
     const TerrainShadowExtent extent{64.0f, 64.0f, 64u, 64u};
-    const std::array<float, 3> sun = TowardSun(0.0f, 20.0f); // u along +X, lines across z
-    const TerrainShadowGrid grid = *ComputeTerrainShadowGrid(extent, sun.data(), 0.0f);
+    const GameEngine::Mathematics::Vector3 sun = TowardSun(0.0f, 20.0f); // u along +X, lines across z
+    const TerrainShadowGrid grid = *ComputeTerrainShadowGrid(extent, sun, 0.0f);
     const TerrainShadowLines low = TerrainShadowDirtyLines(grid, extent, 0.1f, 0.10f, 0.9f, 0.15f);
     const TerrainShadowLines high = TerrainShadowDirtyLines(grid, extent, 0.1f, 0.85f, 0.9f, 0.90f);
     ASSERT_GT(low.Count, 0u);
     ASSERT_GT(high.Count, 0u);
     EXPECT_LT(low.First + low.Count, high.First) << "z 6-10 m and z 54-58 m share no line";
     EXPECT_EQ(TerrainShadowDirtyLines(grid, extent, 0.5f, 0.5f, 0.5f, 0.6f).Count, 0u) << "an empty rectangle";
+    const GameEngine::Mathematics::Rect unchanged = HeightChangeCells{}.Bounds();
+    const TerrainShadowLines none =
+        TerrainShadowDirtyLines(grid, extent, unchanged.X, unchanged.Y, unchanged.Right(), unchanged.Bottom());
+    EXPECT_EQ(none.Count, 0u) << "no height change: its bounds are empty";
 }
 
 // The map's size: one lattice cell per texel while the terrain's diagonal fits the cap, a coarser
@@ -530,8 +545,8 @@ TEST(TerrainShadowMap, GridFitsTheMapAtEveryAzimuth)
     {
         for (float azimuth = 0.0f; azimuth < 360.0f; azimuth += 7.5f)
         {
-            const std::array<float, 3> sun = TowardSun(azimuth, 25.0f);
-            const auto grid = ComputeTerrainShadowGrid(extent, sun.data(), 0.0f);
+            const GameEngine::Mathematics::Vector3 sun = TowardSun(azimuth, 25.0f);
+            const auto grid = ComputeTerrainShadowGrid(extent, sun, 0.0f);
             ASSERT_TRUE(grid.has_value());
             EXPECT_LE(grid->SamplesU, TerrainShadowMapSide(extent)) << "azimuth " << azimuth;
             EXPECT_LE(grid->SamplesV, TerrainShadowMapSide(extent)) << "azimuth " << azimuth;
@@ -544,12 +559,12 @@ TEST(TerrainShadowMap, GridFitsTheMapAtEveryAzimuth)
 TEST(TerrainShadowMap, NoGridWithoutALowEnoughSun)
 {
     const TerrainShadowExtent extent{64.0f, 64.0f, 64u, 64u};
-    const std::array<float, 3> below = TowardSun(10.0f, -3.0f);
-    const std::array<float, 3> zenith = TowardSun(10.0f, 89.8f);
-    const std::array<float, 3> high = TowardSun(10.0f, 89.0f);
-    EXPECT_FALSE(ComputeTerrainShadowGrid(extent, below.data(), 0.0f).has_value());
-    EXPECT_FALSE(ComputeTerrainShadowGrid(extent, zenith.data(), 0.0f).has_value());
-    EXPECT_TRUE(ComputeTerrainShadowGrid(extent, high.data(), 0.0f).has_value());
+    const GameEngine::Mathematics::Vector3 below = TowardSun(10.0f, -3.0f);
+    const GameEngine::Mathematics::Vector3 zenith = TowardSun(10.0f, 89.8f);
+    const GameEngine::Mathematics::Vector3 high = TowardSun(10.0f, 89.0f);
+    EXPECT_FALSE(ComputeTerrainShadowGrid(extent, below, 0.0f).has_value());
+    EXPECT_FALSE(ComputeTerrainShadowGrid(extent, zenith, 0.0f).has_value());
+    EXPECT_TRUE(ComputeTerrainShadowGrid(extent, high, 0.0f).has_value());
 }
 
 namespace

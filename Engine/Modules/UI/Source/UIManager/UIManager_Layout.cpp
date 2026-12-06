@@ -1,5 +1,6 @@
 #include "UI/UIManager.h"
 #include "UIManager_Internal.h"
+#include "UIRenderCacheAccess.h"
 #include "../BorderPaint.h"
 
 #include "UI/Controls/Mount.h"
@@ -17,10 +18,12 @@
 
 #include "Core/CpuProfiler.h"
 #include "Logger/Logger.h"
+#include "Memory/ScratchScope.h"
 #include "Rendering/Text/FontAtlas.h"
 #include "Rendering/Text/TextLayout.h"
 #include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
+#include "Types/FunctionRef.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1025,9 +1028,6 @@ void UIManager::AddSheetForAnalysis(const Stylesheet* s, UpdateContext& ctx)
         ctx.analysisSheetHash ^= Hashing::HashPointer(s);
 }
 
-// Thread-local buffers for BuildYogaRecursive (capacity retained across frames).
-static thread_local std::vector<GameEngine::UILayout::YogaAdapter::ChildWithOrder> s_OrderedChildrenBuf;
-
 // TextMeasureCtx used to live in a thread_local pool here; Slice 2 step 3
 // moved per-element contexts onto RetainedYogaNode so fast-path appends
 // keep Yoga's context pointer stable across frames. The stubs below keep
@@ -1107,8 +1107,8 @@ bool ProbeShareSensitive(const UIElement* el, StringId tagId,
 UIParsing::ElementState UIManager::BuildCascadeElementState(UIElement* el) const
 {
     ElementState st{};
-    st.Disabled = !el->IsEnabled();
-    st.Enabled = el->IsEnabled();
+    st.Disabled = el->MatchesDisabledPseudo();
+    st.Enabled = !st.Disabled;
     st.Checked = el->IsPseudoChecked();
     st.Hover = (el == m_Hovered);
     st.Focus = el->IsFocusTargetForId(m_FocusId);
@@ -1188,6 +1188,9 @@ bool UIManager::ResolveCascadeForElement(UIElement* el,
     TransitionRegistration& outTransition)
 {
     outTransition = TransitionRegistration::None;
+    // Before the share cache: a copied style still leaves the record the children read.
+    const UIElement* dfsParent = el->GetDfsParent();
+    UILayoutAccess::SetDisabledAncestorForStyle(*el, dfsParent && dfsParent->MatchesDisabledPseudo());
     ElementState st = BuildCascadeElementState(el);
 
     // P4 sibling style sharing: identically-shaped siblings (same DFS
@@ -1389,6 +1392,9 @@ void UIManager::ReResolvePseudoStateElement(UIElement* el)
         el->MarkDirty(UIElement::StyleDirty | UIElement::VisualDirty);
         return;
     }
+    // A caller's StyleDirty mark (:active, focus) asks for paint once the re-bake
+    // consumes it; the hover re-bake marks VisualDirty only and rides the drain.
+    const bool consumesStyleMark = el->IsDirty(UIElement::StyleDirty);
     const uint32_t sheetSetId = el->m_YogaState->PersistentSheetSetId;
     const auto sheetSpan = m_SheetSetInterner.GetSheets(sheetSetId);
     // Post-cascade pseudo re-resolve: share-inactive (nullptr context). Apply
@@ -1403,6 +1409,8 @@ void UIManager::ReResolvePseudoStateElement(UIElement* el)
                              transitionDecision);
     ApplyTransitionRegistration(el, transitionDecision);
     FinalizeElementStyle(el);
+    if (consumesStyleMark)
+        RequestRegenForRestyle(*el);
 
     {
         const VisualStyle& after = el->GetResolvedStyle().Visual;
@@ -1500,7 +1508,12 @@ BuiltNode UIManager::BuildYogaRecursive(UIElement* el, const ResolvedStyle* pare
         return skipBuilt;
 
     // === MT-4.0 Stage 2: Compute (element-local cascade; Yoga-free) ======
+    // Read before the cascade clears it. The paint request is made here on the
+    // UI thread, outside the compute region.
+    const bool consumesStyleMark = el->IsDirty(UIElement::StyleDirty);
     ComputeElementCascade(el, parentStyle, ctx, item, shareCtx);
+    if (consumesStyleMark)
+        RequestRegenForRestyle(*el);
 
     // === MT-4.0 Stage 3: Apply (UI thread; Yoga mutations + recursion) ===
     return ApplyElementBuild(el, parentStyle, ctx, item, shareCtx);
@@ -1633,8 +1646,8 @@ bool UIManager::CollectYogaInputs(UIElement* el, int32_t parentSheetSetIdx,
         // Build a new set: copy parent's handles, then merge local handles.
         // Derive raw pointers from the handles so SheetSetRef::count always
         // describes all three flat arrays equally.
-        static thread_local std::vector<const Stylesheet*> mergedSheets;
-        static thread_local std::vector<StylesheetHandle> mergedHandlesBuf;
+        auto& mergedSheets = ctx.mergedSheets;
+        auto& mergedHandlesBuf = ctx.mergedHandles;
         mergedSheets.clear();
         mergedHandlesBuf.clear();
         if (parentSheetSetIdx >= 0)
@@ -1853,6 +1866,9 @@ BuiltNode UIManager::ApplyElementBuild(UIElement* el, const ResolvedStyle* paren
         ctx.prof->CascadeComputeMs += item.CascadeComputeMs;
     }
     ApplyTransitionRegistration(el, item.TransitionDecision);
+    // The compute above can run on a worker, so the mark that walks up the ancestors is set here.
+    if (needCascade || overridesDirty)
+        UILayoutAccess::MarkStyleResolveDirty(*el);
 
     // display:none ↔ visible transitions change ctx.nodes size
     // (descendants appear/disappear via the display:none early-return
@@ -2144,8 +2160,8 @@ BuiltNode UIManager::ApplyElementBuild(UIElement* el, const ResolvedStyle* paren
 
     const auto& ch = el->GetChildren();
     // Record start offset into the shared flat buffer; our entries live at
-    // [childStart .. s_OrderedChildrenBuf.size()) and are popped when done.
-    const size_t childStart = s_OrderedChildrenBuf.size();
+    // [childStart .. ctx.orderedChildren.size()) and are popped when done.
+    const size_t childStart = ctx.orderedChildren.size();
     // Track whether any structural change occurred among children. If none did,
     // and our own node wasn't freshly created / force-rebuilt, we can skip the
     // InsertChildrenSortedByOrder call entirely (its internal fast-path is cheap
@@ -2181,7 +2197,7 @@ BuiltNode UIManager::ApplyElementBuild(UIElement* el, const ResolvedStyle* paren
         // its own attached sheets) to drive insertion order.
         BuiltNode childBuilt = BuildYogaRecursive(childEl, &cs, i, localSheetSetIdx, ctx, shareCtx);
         if (childBuilt.node)
-            s_OrderedChildrenBuf.push_back({childBuilt.node, childBuilt.order, i});
+            ctx.orderedChildren.push_back({childBuilt.node, childBuilt.order, i});
         if (childStyleDirtyBefore || childBuilt.structureDirty || childBuilt.orderChanged)
             anyChildStructureChange = true;
     }
@@ -2195,7 +2211,7 @@ BuiltNode UIManager::ApplyElementBuild(UIElement* el, const ResolvedStyle* paren
             BuiltNode tgtBuilt = BuildYogaRecursive(tgt, &cs, ch.size(), localSheetSetIdx, ctx, shareCtx);
             if (tgtBuilt.node)
             {
-                s_OrderedChildrenBuf.push_back({tgtBuilt.node, std::numeric_limits<int>::max(), ch.size()});
+                ctx.orderedChildren.push_back({tgtBuilt.node, std::numeric_limits<int>::max(), ch.size()});
             }
             if (tgtStyleDirtyBefore || tgtBuilt.structureDirty || tgtBuilt.orderChanged)
                 anyChildStructureChange = true;
@@ -2215,11 +2231,11 @@ BuiltNode UIManager::ApplyElementBuild(UIElement* el, const ResolvedStyle* paren
         YogaAdapter::InsertChildrenSortedByOrder(
             n,
             std::span<const YogaAdapter::ChildWithOrder>(
-                s_OrderedChildrenBuf.data() + childStart,
-                s_OrderedChildrenBuf.size() - childStart));
+                ctx.orderedChildren.data() + childStart,
+                ctx.orderedChildren.size() - childStart));
     }
     // Pop our entries (shared buffer acts as a stack across recursion levels).
-    s_OrderedChildrenBuf.resize(childStart);
+    ctx.orderedChildren.resize(childStart);
     el->ClearDirty(UIElement::ChildrenDirty);
 
     // Slow-path exit: prime the subtree-skip gate so the next visit can
@@ -2442,7 +2458,7 @@ void UIManager::CommitLayoutRects(UIElement* root, bool incremental)
                 UILayoutAccess::SetLastLayoutRect(*el, lx, ly, nw, nh);
                 if (rectChanged)
                 {
-                    if (el->m_PrimitiveRangeCap > 0)
+                    if (UIRenderCacheAccess::Cache(*el).PrimitiveRangeCap > 0)
                         PushPrimitiveDataDirty(el);
                     else
                         needsFullForLayout = true;
@@ -2638,16 +2654,14 @@ void UIManager::ApplyLayoutOverrideRects(UpdateContext& ctx, bool /*allOverrides
         if (!posChanged && !sizeChanged)
             continue;
 
-        // Queue the patched cell subtree (including Mount targets) for drain
-        // re-emission at the new rects instead of a full-window regen: the
-        // drain reads current committed rects, handles count changes, rewrites
-        // owned clip slots in place, and escalates to a full regen when a
-        // previously clip-culled element becomes visible.
+        // A pure move queues the cell subtree (including Mount targets) for the
+        // drain at the new rects. A resize asks for the full regen, which re-emits
+        // the subtree at the new rects.
         if (posChanged)
             TranslateLayoutSubtree(element, dx, dy, /*markForDrain=*/!sizeChanged);
         UILayoutAccess::SetLastLayoutRect(*element, desiredX, desiredY, desiredW, desiredH);
         if (sizeChanged)
-            MarkSubtreeForDrainReEmit(element);
+            MarkPrimitivesNeedRegen(PrimitiveRegenCause::OverrideResize);
         anyPatched = true;
     }
 
@@ -2674,46 +2688,6 @@ void UIManager::ClampAllScrollOffsets(UpdateContext& ctx)
     }
 }
 
-void UIManager::MarkSubtreeForDrainReEmit(UIElement* root)
-{
-    if (!root)
-        return;
-    // A pending full regen clears the drain queue wholesale — skip the pushes.
-    if (m_PrimitivesNeedRegen.load(std::memory_order_relaxed))
-        return;
-    static thread_local std::vector<UIElement*> stack;
-    stack.clear();
-    stack.push_back(root);
-    while (!stack.empty())
-    {
-        UIElement* cur = stack.back();
-        stack.pop_back();
-        if (!cur)
-            continue;
-        // Subtrees the DFS would skip must not be queued: the drain treats an
-        // unvisited element that looks visible as a bail-to-full-regen
-        // trigger, so a permanently-skipped subtree would force a full regen
-        // on every patch. The gate is the DFS's own — note it lets a ZERO-SIZE
-        // box through when that box does not clip its children away, because
-        // the DFS descends into it and its children's baked primitives would
-        // otherwise freeze at their pre-patch rects.
-        if (!EmitWalkEntersSubtree(*cur))
-            continue;
-        cur->MarkDirty(UIElement::VisualDirty);
-        for (const auto& ch : cur->GetChildren())
-        {
-            if (ch)
-                stack.push_back(ch.get());
-        }
-        if (cur->Kind() == UIElementKind::Mount)
-        {
-            auto* m = static_cast<Mount*>(cur);
-            if (UIElement* tgt = m->GetTarget())
-                stack.push_back(tgt);
-        }
-    }
-}
-
 void UIManager::TranslateLayoutSubtree(UIElement* rootToTranslate, float dx, float dy,
                                        bool markForDrain)
 {
@@ -2730,8 +2704,8 @@ void UIManager::TranslateLayoutSubtree(UIElement* rootToTranslate, float dx, flo
         UIElement* El;
         bool Mark;
     };
-    static thread_local std::vector<Item> stack;
-    stack.clear();
+    Memory::ScratchScope scratch;
+    std::pmr::vector<Item> stack{&scratch.Resource()};
     stack.reserve(64);
     stack.push_back({rootToTranslate, markForDrain});
     constexpr int kMaxNodes = 200000;
@@ -2774,6 +2748,20 @@ void UIManager::TranslateLayoutSubtree(UIElement* rootToTranslate, float dx, flo
     }
 }
 
+Mathematics::Vector2 UIManager::GetPendingScrollTranslation(const ScrollView& scroll) const
+{
+    const UIElement* scrollContent = scroll.GetViewport();
+    if (!scrollContent)
+        return {0.0f, 0.0f};
+    const uint32_t contentGen =
+        scrollContent->m_YogaState ? scrollContent->m_YogaState->LastCommitGen : 0u;
+    AppliedScrollOffset applied{};
+    const auto it = m_AppliedScrollByInstanceId.find(scroll.GetInstanceId());
+    if (it != m_AppliedScrollByInstanceId.end() && it->second.ContentCommitGen == contentGen)
+        applied = it->second;
+    return {-(scroll.GetScrollX() - applied.X), -(scroll.GetScrollY() - applied.Y)};
+}
+
 bool UIManager::ApplyScrollTransforms(UpdateContext& ctx)
 {
     bool anyTranslated = false;
@@ -2794,16 +2782,10 @@ bool UIManager::ApplyScrollTransforms(UpdateContext& ctx)
         // Yoga base, so the full desired offset must be re-applied.
         // (Per-content stamps, not a global "solve happened" flag —
         // pruned commits leave untouched scroll content translated.)
-        AppliedScrollOffset applied{};
-        auto it = m_AppliedScrollByInstanceId.find(key);
-        if (it != m_AppliedScrollByInstanceId.end() && it->second.ContentCommitGen == contentGen)
-            applied = it->second;
-
+        const Mathematics::Vector2 translation = GetPendingScrollTranslation(*sv);
         const float desiredX = sv->GetScrollX();
         const float desiredY = sv->GetScrollY();
-        const float dScrollX = desiredX - applied.X;
-        const float dScrollY = desiredY - applied.Y;
-        if (dScrollX == 0.0f && dScrollY == 0.0f)
+        if (translation.x == 0.0f && translation.y == 0.0f)
         {
             m_AppliedScrollByInstanceId[key] = {desiredX, desiredY, contentGen};
             continue;
@@ -2812,12 +2794,49 @@ bool UIManager::ApplyScrollTransforms(UpdateContext& ctx)
         // targets) for drain re-emission at the new rects; the drain rewrites
         // owned clip slots in place and escalates to a full regen when a
         // previously clip-culled element scrolls back into view.
-        TranslateLayoutSubtree(scrollContent, -dScrollX, -dScrollY, /*markForDrain=*/true);
+        TranslateLayoutSubtree(scrollContent, translation.x, translation.y, /*markForDrain=*/true);
         m_AppliedScrollByInstanceId[key] = {desiredX, desiredY, contentGen};
         anyTranslated = true;
     }
     return anyTranslated;
 }
+
+namespace
+{
+// Walks visible subtrees pre-order and visits display:none elements whose own style or
+// layout override changed, without descending into hidden subtrees. Stops the walk once
+// visit returns true.
+bool WalkForDirtyStyles(UIElement* element, FunctionRef<bool(UIElement*)> visit)
+{
+    if (!element)
+        return false;
+    if (element->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
+    {
+        if (element->IsDirty(UIElement::StyleDirty) ||
+            element->Style().NeedsCascadeRerun() ||
+            element->Style().IsLayoutDirty())
+        {
+            return visit(element);
+        }
+        return false;
+    }
+    if (visit(element))
+        return true;
+    if (element->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
+        return false;
+    for (const auto& child : element->GetChildren())
+    {
+        if (WalkForDirtyStyles(child.get(), visit))
+            return true;
+    }
+    if (element->Kind() == UIElementKind::Mount)
+    {
+        if (UIElement* target = static_cast<Mount*>(element)->GetTarget())
+            return WalkForDirtyStyles(target, visit);
+    }
+    return false;
+}
+} // namespace
 
 // ---------------------------------------------------------------------------
 // ConvergePostLayout -- iterative post-layout convergence
@@ -2832,21 +2851,8 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
     GE_CPU_PROFILE_SCOPE("UIManager.Update.PostLayout");
     ScopedSectionTimer _tPostLayout(ctx.profEnabled, &ctx.prof->PostLayoutMs);
 
-    // Templated tree walkers used by every post-layout pass. Compared to
-    // `std::function<void(UIElement*)>` the per-call overhead drops from
-    // ~30-50ns to a few ns — material on the editor's ~5k-element tree
-    // where each pass walks the tree multiple times.
-    auto walkPreOrderVisible = [&](auto& self, UIElement* el, auto&& visitor) -> void {
-        if (!el) return;
-        if (el->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
-            return;
-        visitor(el);
-        for (const auto& ch : el->GetChildren())
-            self(self, ch.get(), visitor);
-        if (el->Kind() == UIElementKind::Mount)
-            if (UIElement* tgt = static_cast<Mount*>(el)->GetTarget())
-                self(self, tgt, visitor);
-    };
+    // Templated post-order walker used by post-layout passes. It avoids std::function
+    // call overhead across large UI trees that each convergence pass walks.
     auto walkPostOrderVisible = [&](auto& self, UIElement* el, auto&& visitor) -> void {
         if (!el) return;
         if (el->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
@@ -2871,52 +2877,78 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
         // Walk every element in the tree (children + Mount portal targets);
         // pre-order so a parent's freshly-cascaded ResolvedStyle is visible
         // to descendants in the same pass.
-        auto visitor = [&](UIElement* el) {
+        auto visitor = [&](UIElement* el) -> bool {
             YGNodeRef node = el->m_YogaState ? el->m_YogaState->Node : nullptr;
-            if (node && (el->IsDirty(UIElement::StyleDirty) ||
-                         el->Style().NeedsCascadeRerun()))
+            const bool needCascade =
+                el->IsDirty(UIElement::StyleDirty) || el->Style().NeedsCascadeRerun();
+            const bool layoutOverrideDirty = el->Style().IsLayoutDirty();
+            if (node && (needCascade || layoutOverrideDirty))
             {
-                // See ReResolvePseudoStateElement: a stale id resolves to an
-                // empty pool. Only a build walk re-primes it, so escalate to
-                // the rebuild instead of cascading in place.
-                if (el->m_YogaState->SheetSetGeneration != m_SheetSetInterner.Generation())
-                {
-                    el->MarkDirty(UIElement::StyleDirty | UIElement::LayoutDirty);
-                    res.needsRebuildYogaTree = true;
-                    return;
-                }
-                res.anyApplied = true;
+                const bool wasDisplayNone =
+                    (el->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None);
 
                 const ResolvedStyle* parentStyle = nullptr;
                 if (UIElement* dfsParent = el->GetDfsParent())
                     parentStyle = &dfsParent->GetResolvedStyle();
 
-                // Resolve effective sheets via the persistent interned ID;
-                // BuildYogaRecursive primes it on every visit, so it's
-                // current after the initial build.
-                std::span<const Stylesheet* const> sheets;
-                std::span<const StylesheetRuleIndex* const> indices;
-                if (el->m_YogaState)
+                if (needCascade)
                 {
-                    const uint32_t id = el->m_YogaState->PersistentSheetSetId;
-                    sheets = m_SheetSetInterner.GetSheets(id);
-                    indices = m_SheetSetInterner.GetIndices(id);
+                    // See ReResolvePseudoStateElement: a stale id resolves to an
+                    // empty pool. Only a build walk re-primes it, so escalate to
+                    // the rebuild instead of cascading in place.
+                    if (el->m_YogaState->SheetSetGeneration != m_SheetSetInterner.Generation())
+                    {
+                        el->MarkDirty(UIElement::StyleDirty | UIElement::LayoutDirty);
+                        res.needsRebuildYogaTree = true;
+                        return true;
+                    }
+
+                    // Resolve effective sheets via the persistent interned ID;
+                    // BuildYogaRecursive primes it on every visit, so it's
+                    // current after the initial build.
+                    std::span<const Stylesheet* const> sheets;
+                    std::span<const StylesheetRuleIndex* const> indices;
+                    if (el->m_YogaState)
+                    {
+                        const uint32_t id = el->m_YogaState->PersistentSheetSetId;
+                        sheets = m_SheetSetInterner.GetSheets(id);
+                        indices = m_SheetSetInterner.GetIndices(id);
+                    }
+                    if (ctx.profEnabled && ctx.prof)
+                    {
+                        ++ctx.prof->CascadeCalls;
+                        ++ctx.prof->CascadeCallsConverge;
+                    }
+                    // Post-layout re-resolve: share-inactive (nullptr context).
+                    // Apply the declared-transition decision inline — this caller
+                    // runs on the UI thread and has no YogaBuildItem to defer onto.
+                    TransitionRegistration transitionDecision = TransitionRegistration::None;
+                    ResolveCascadeForElement(el, sheets, indices, parentStyle,
+                                             /*shareCtx=*/nullptr, transitionDecision);
+                    ApplyTransitionRegistration(el, transitionDecision);
                 }
-                if (ctx.profEnabled && ctx.prof)
-                {
-                    ++ctx.prof->CascadeCalls;
-                    ++ctx.prof->CascadeCallsConverge;
-                }
-                // Post-layout re-resolve: share-inactive (nullptr context).
-                // Apply the declared-transition decision inline — this caller
-                // runs on the UI thread and has no YogaBuildItem to defer onto.
-                TransitionRegistration transitionDecision = TransitionRegistration::None;
-                ResolveCascadeForElement(el, sheets, indices, parentStyle,
-                                         /*shareCtx=*/nullptr, transitionDecision);
-                ApplyTransitionRegistration(el, transitionDecision);
                 FinalizeElementStyle(el);
+                UILayoutAccess::MarkStyleResolveDirty(*el);
+                if (needCascade)
+                    RequestRegenForRestyle(*el);
 
                 const ResolvedStyle& cs2 = el->GetResolvedStyle();
+                const DisplayMode nextDisplay = cs2.Layout.DisplayMode;
+
+                // A hidden element that stays hidden needs no Yoga push or re-solve.
+                if (wasDisplayNone && nextDisplay == DisplayMode::None)
+                    return false;
+
+                res.anyApplied = true;
+
+                // Coming out of display:none: BuildYogaRecursive pruned this subtree
+                // while hidden, so escalate to the rebuild to attach and cascade it.
+                if (wasDisplayNone)
+                {
+                    el->MarkDirty(UIElement::LayoutDirty);
+                    res.needsRebuildYogaTree = true;
+                    return true;
+                }
 
                 // Gate ApplyStyle (~40 YGNodeStyleSet* calls) on actual
                 // layout-input change. Cascade often re-resolves visual-only
@@ -2955,84 +2987,26 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
                     ApplyBlockFlowShrinkDefault(node, cs2, parentStyle);
                 }
 
-                const DisplayMode nextDisplay = cs2.Layout.DisplayMode;
-                const uint32_t yogaChildCount = (uint32_t)YGNodeGetChildCount(node);
-                const bool uiHasChildren = !el->GetChildren().empty();
+                if (nextDisplay == DisplayMode::None && YGNodeGetChildCount(node) != 0u)
+                {
+                    // Element flipped to display:none while its Yoga children are still attached.
+                    // Escalate to the rebuild to detach them and skip the hidden subtree cleanly.
+                    res.needsRebuildYogaTree = true;
+                }
 
-                if (nextDisplay == DisplayMode::None)
-                {
-                    if (yogaChildCount != 0u)
-                    {
-                        // Element just flipped to display:none but its Yoga
-                        // children are still attached from the previous
-                        // (visible) frame. Force the retry path to detach
-                        // Yoga children and re-cascade the now-hidden subtree
-                        // cleanly.
-                        res.needsRebuildYogaTree = true;
-                    }
-                }
-                else if (uiHasChildren && yogaChildCount == 0u)
-                {
-                    // Coming out of display:none: surgically re-attach this
-                    // element's existing child RetainedYogaNodes so Yoga's
-                    // post-layout solve has the correct child list for THIS
-                    // element's immediate Yoga children. Then mark
-                    // ChildrenDirty so the retry path completes the rebuild.
-                    static thread_local std::vector<YogaAdapter::ChildWithOrder> s_ReattachBuf;
-                    s_ReattachBuf.clear();
-                    size_t idx = 0;
-                    for (const auto& childPtr : el->GetChildren())
-                    {
-                        UIElement* ch = childPtr.get();
-                        if (!ch)
-                        {
-                            ++idx;
-                            continue;
-                        }
-                        if (ch->m_YogaState && ch->m_YogaState->Node)
-                        {
-                            s_ReattachBuf.push_back({ch->m_YogaState->Node,
-                                                     ch->GetResolvedStyle().Layout.Order, idx});
-                        }
-                        ++idx;
-                    }
-                    // Mount portal target: GetChildren() excludes the
-                    // Mount target; append it after children with max
-                    // order to mirror BuildYogaRecursive.
-                    if (el->Kind() == UIElementKind::Mount)
-                    {
-                        auto* m = static_cast<Mount*>(el);
-                        if (UIElement* tgt = m->GetTarget())
-                        {
-                            if (tgt->m_YogaState && tgt->m_YogaState->Node)
-                            {
-                                s_ReattachBuf.push_back({tgt->m_YogaState->Node,
-                                                         std::numeric_limits<int>::max(),
-                                                         el->GetChildren().size()});
-                            }
-                        }
-                    }
-                    if (!s_ReattachBuf.empty())
-                    {
-                        YogaAdapter::InsertChildrenSortedByOrder(node,
-                            std::span<const YogaAdapter::ChildWithOrder>(s_ReattachBuf.data(),
-                                                                         s_ReattachBuf.size()));
-                    }
-                    el->MarkDirty(UIElement::ChildrenDirty | UIElement::LayoutDirty);
-                }
+                // Consume LayoutDirty for non-text elements whose Yoga inputs are now applied.
+                if (!res.needsRebuildYogaTree && !el->GetTextMeasurable())
+                    el->ClearDirty(UIElement::LayoutDirty);
             }
+            return res.needsRebuildYogaTree;
         };
-        walkPreOrderVisible(walkPreOrderVisible, m_Root.get(), visitor);
+        WalkForDirtyStyles(m_Root.get(), visitor);
         return res;
     };
 
-    // Retry path: rebuild ctx.nodes + Yoga from scratch and re-solve layout.
-    // Triggered when OnPostLayout mutates the tree (ChildrenDirty) OR when
-    // applyDirtyStylesToYoga detects a display:none flip to None that leaves
-    // descendants in ctx.nodes with orphaned Yoga positions. Both cases need
-    // identical handling: wipe ctx.nodes, rebuild, re-solve, commit rects.
-    // computeLayoutSignaturesThisFrame is forced on so newly created nodes
-    // receive styles/measure funcs even on frames that initially skipped them.
+    // Rebuilds ctx.nodes and Yoga, re-solves layout, and commits rects after
+    // OnPostLayout mutates children or toggles display:none. Forces layout signatures
+    // so new nodes receive styles and measure functions.
     auto rebuildYogaTreeAndResolveLayout = [&]() {
         ScopedSectionTimer _tRetry(ctx.profEnabled, &ctx.prof->PostLayoutRetryMs);
         if (ctx.profEnabled && ctx.prof) ++ctx.prof->PostLayoutRetryCount;
@@ -3101,6 +3075,10 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
         if (postLayoutChildrenDirty)
         {
             rebuildYogaTreeAndResolveLayout();
+            // Consume relayout requests only when another convergence pass will observe this solve;
+            // requests raised on the final pass remain pending for LateRelayout or the next frame.
+            if (pass + 1 < kMaxConvergePasses)
+                (void)ConsumeRelayoutRequest();
             continue;
         }
 
@@ -3108,6 +3086,8 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
         if (dirtyRes.needsRebuildYogaTree)
         {
             rebuildYogaTreeAndResolveLayout();
+            if (pass + 1 < kMaxConvergePasses)
+                (void)ConsumeRelayoutRequest();
             continue;
         }
 
@@ -3121,6 +3101,8 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
         }
         CommitLayoutRects(m_Root.get(), /*incremental=*/false);
         ApplyLayoutOverrideRects(ctx, /*allOverrides=*/true);
+        if (pass + 1 < kMaxConvergePasses)
+            (void)ConsumeRelayoutRequest();
     }
 
     // After post-layout convergence, auto-size absolutely positioned

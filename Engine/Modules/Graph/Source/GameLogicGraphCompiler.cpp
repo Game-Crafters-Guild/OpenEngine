@@ -2,12 +2,15 @@
 
 #include "Graph/GameLogicActionCatalog.h"
 
+#include "Types/FlatSet.h"
+#include "Types/StringUtils.h"
+
 #include <algorithm>
-#include <cctype>
+#include <array>
 #include <cstdlib>
 #include <sstream>
 #include <string>
-#include <unordered_set>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -49,33 +52,24 @@ std::string SanitizeIdentifier(std::string value)
         value = "ExecuteGameLogicGraph";
     for (char& c : value)
     {
-        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+        if (!IsAsciiAlphanumeric(c) && c != '_')
             c = '_';
     }
-    if (std::isdigit(static_cast<unsigned char>(value.front())))
+    if (IsAsciiDigit(value.front()))
         value.insert(value.begin(), '_');
     return value;
 }
 
-std::string TrimCopy(const std::string& value)
+bool IsTrueText(std::string_view value)
 {
-    auto begin = std::find_if_not(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c) != 0; });
-    auto end = std::find_if_not(value.rbegin(), value.rend(), [](unsigned char c) { return std::isspace(c) != 0; }).base();
-    if (begin >= end)
-        return {};
-    return std::string(begin, end);
-}
-
-bool IsTrueText(std::string value)
-{
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    value = TrimCopy(value);
-    return value == "true" || value == "1" || value == "yes" || value == "on";
+    const std::string_view trimmed = TrimWhitespaceView(value);
+    return EqualsIgnoreCase(trimmed, "true") || trimmed == "1" || EqualsIgnoreCase(trimmed, "yes")
+        || EqualsIgnoreCase(trimmed, "on");
 }
 
 std::string NumberOrFallback(const std::string& value, const char* fallback)
 {
-    const std::string trimmed = TrimCopy(value);
+    const std::string trimmed = TrimWhitespace(value);
     if (trimmed.empty())
         return fallback;
     char* end = nullptr;
@@ -97,7 +91,7 @@ std::string FloatLiteral(const std::string& value, const char* fallback = "0")
 
 std::string IntOrFallback(const std::string& value, const char* fallback)
 {
-    const std::string trimmed = TrimCopy(value);
+    const std::string trimmed = TrimWhitespace(value);
     if (trimmed.empty())
         return fallback;
     char* end = nullptr;
@@ -128,9 +122,9 @@ std::string Vec3Literal(std::string value)
     return out.str();
 }
 
-bool IsValueOnlyNode(const std::string& typeId)
+bool IsValueOnlyNode(std::string_view typeId)
 {
-    static const std::unordered_set<std::string> kValueNodes = {
+    static constexpr auto kValueNodes = std::to_array<std::string_view>({
         "GetVariable", "FindEntityByName", "GetPosition", "GetInputAction", "GetInputAxis",
         "BoolOperator", "BoolNot",
         "FloatOperator", "FloatClamp", "FloatLerp", "FloatAbs", "FloatRound", "FloatSign", "RandomFloat",
@@ -138,8 +132,8 @@ bool IsValueOnlyNode(const std::string& typeId)
         "MakeVector3", "GetVector3XYZ", "Vector3Operator", "Vector3Scale", "Vector3Normalize",
         "Vector3Magnitude", "Vector3Distance", "Vector3Dot", "Vector3Cross", "Vector3Lerp",
         "GetTime", "GetDeltaTime",
-    };
-    return kValueNodes.count(typeId) != 0;
+    });
+    return std::ranges::find(kValueNodes, typeId) != kValueNodes.end();
 }
 
 class FlowCompiler
@@ -327,7 +321,7 @@ private:
             return Vec3Literal(value);
         if (type == "entity")
         {
-            if (TrimCopy(value).empty() || value == "self")
+            if (TrimWhitespaceView(value).empty() || value == "self")
                 return "ctx.Self()";
             return "ctx.FindEntityByName(" + CppString(value) + ")";
         }
@@ -379,24 +373,21 @@ private:
 
     void EmitSequenceOutputs(const Graph::Node& node)
     {
+        constexpr std::string_view kSequenceOutputPrefix = "out";
         std::vector<std::pair<int, std::string>> outputs;
         for (const Graph::Port& port : node.Ports)
         {
-            if (port.Direction != Graph::PortDirection::Out || port.Id.rfind("out", 0) != 0)
+            if (port.Direction != Graph::PortDirection::Out || !port.Id.starts_with(kSequenceOutputPrefix))
                 continue;
 
-            const std::string suffix = port.Id.substr(3);
-            if (suffix.empty() || std::any_of(suffix.begin(), suffix.end(), [](unsigned char c) { return !std::isdigit(c); }))
+            const std::string suffix = port.Id.substr(kSequenceOutputPrefix.size());
+            if (suffix.empty() || !std::ranges::all_of(suffix, IsAsciiDigit))
                 continue;
 
             outputs.emplace_back(std::atoi(suffix.c_str()), port.Id);
         }
 
-        std::sort(outputs.begin(), outputs.end(), [](const auto& a, const auto& b) {
-            if (a.first != b.first)
-                return a.first < b.first;
-            return a.second < b.second;
-        });
+        std::ranges::sort(outputs);
 
         for (const auto& [_, portId] : outputs)
             EmitFromOutput(node, portId);
@@ -404,13 +395,13 @@ private:
 
     void EmitNode(const Graph::Node& node)
     {
-        if (m_ActiveNodes.count(node.Id) != 0)
+        if (m_ActiveNodes.Contains(node.Id))
         {
             EmitLine("ctx.TraceAction(\"cycle:" + node.TypeId + "\");");
             return;
         }
 
-        m_ActiveNodes.insert(node.Id);
+        m_ActiveNodes.Insert(node.Id);
         if (node.TypeId == "Sequence")
         {
             EmitSequenceOutputs(node);
@@ -514,7 +505,7 @@ private:
             EmitAction(node);
             EmitFromOutput(node, "out");
         }
-        m_ActiveNodes.erase(node.Id);
+        m_ActiveNodes.Erase(node.Id);
     }
 
     void EmitAction(const Graph::Node& node)
@@ -615,7 +606,7 @@ private:
     const Graph::Model& m_Model;
     GameLogicGraphCompileResult& m_Result;
     std::ostringstream m_Out;
-    std::unordered_set<std::string> m_ActiveNodes;
+    FlatSet<std::string> m_ActiveNodes;
 };
 
 } // namespace

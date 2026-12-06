@@ -2,6 +2,8 @@
 
 #include "Lexical.h"
 
+#include "Types/StringUtils.h"
+
 #include <utility>
 
 namespace GameEngine::ComponentScanner
@@ -49,6 +51,7 @@ constexpr std::pair<std::string_view, ApiKind> kBuiltIns[] = {
     {"GameEngine::ECS::EntityHandle", ApiKind::Entity},
     {"GameEngine::Rendering::RenderLayerMask", ApiKind::RenderLayerMask},
     {"GameEngine::StringId", ApiKind::StringId},
+    {"GameEngine::GUID", ApiKind::AssetGuid},
     {"std::string_view", ApiKind::String},
 };
 
@@ -72,7 +75,7 @@ std::string CollapseSpaces(std::string_view text)
 {
     std::string result;
     bool space = false;
-    for (char c : TrimView(text))
+    for (char c : TrimAnyOfView(text, kWhiteSpace))
     {
         if (IsWhiteSpace(c))
         {
@@ -92,30 +95,13 @@ std::string CollapseSpaces(std::string_view text)
     return result;
 }
 
-std::vector<std::string_view> Segments(std::string_view name)
-{
-    std::vector<std::string_view> segments;
-    if (StartsWith(name, "::"))
-        name.remove_prefix(2);
-    std::size_t start = 0;
-    while (true)
-    {
-        const std::size_t sep = name.find("::", start);
-        segments.push_back(name.substr(start, sep == std::string_view::npos ? std::string_view::npos : sep - start));
-        if (sep == std::string_view::npos)
-            break;
-        start = sep + 2;
-    }
-    return segments;
-}
-
 DeclarationProblem Problem(std::string problem, std::string fix)
 {
     return DeclarationProblem{std::move(problem), std::move(fix)};
 }
 
-// "std::span<const T>" or "std::span<T>" with no extent. A span of T is one the function writes: it is
-// resolved only where `outWritable` is given (a parameter), and *outWritable says which it is.
+// "std::span<const T>", "std::span<T const>" or "std::span<T>" with no extent. A span of T is one the function
+// writes: it is resolved only where `outWritable` is given (a parameter), and *outWritable says which it is.
 std::optional<ApiType> ResolveSpan(std::string_view text, const ApiLookup& lookup, DeclarationProblem& outProblem,
                                    bool* outWritable)
 {
@@ -126,13 +112,16 @@ std::optional<ApiType> ResolveSpan(std::string_view text, const ApiLookup& looku
         outProblem = Problem("`" + std::string(text) + "` has no element type", "take std::span<const T>");
         return std::nullopt;
     }
-    std::string_view element = TrimView(text.substr(open + 1, close - open - 1));
+    std::string_view element = TrimAnyOfView(text.substr(open + 1, close - open - 1), kWhiteSpace);
     if (element.find(',') != std::string_view::npos)
     {
         outProblem = Problem("a span with a fixed extent cannot be bound", "take std::span<const T>, whose count travels with it");
         return std::nullopt;
     }
-    const bool writable = !StartsWith(element, "const ") && !StartsWith(element, "const");
+    // The element is collapsed (CollapseSpaces): a trailing `const` follows exactly one space.
+    const bool leadingConst = FirstToken(element) == "const";
+    const bool trailingConst = element.ends_with(" const");
+    const bool writable = !leadingConst && !trailingConst;
     if (writable && outWritable == nullptr)
     {
         outProblem = Problem("a span the function writes (`" + std::string(text) + "`) is a parameter only",
@@ -141,8 +130,10 @@ std::optional<ApiType> ResolveSpan(std::string_view text, const ApiLookup& looku
     }
     if (outWritable != nullptr)
         *outWritable = writable;
-    if (!writable)
-        element = TrimView(element.substr(5));
+    if (leadingConst)
+        element = TrimAnyOfView(element.substr(5), kWhiteSpace);
+    if (trailingConst)
+        element = TrimAnyOfView(element.substr(0, element.size() - 5), kWhiteSpace);
     std::optional<ApiType> elementType = ResolveValue(element, lookup, outProblem);
     if (!elementType)
         return std::nullopt;
@@ -169,14 +160,14 @@ std::optional<ApiType> ResolveMarked(std::string_view name, const ApiLookup& loo
     if (matches.empty())
         return std::nullopt;
 
-    const std::vector<std::string_view> scope = Segments(lookup.Scope);
-    const std::size_t written = Segments(name).size();
+    const std::vector<std::string_view> scope = ScopeSegments(lookup.Scope);
+    const std::size_t written = ScopeSegments(name).size();
     const ApiNamedType* best = nullptr;
     std::size_t bestDepth = 0;
     for (const ApiNamedType* type : matches)
     {
         // The namespaces the written name is looked up in: the full name less the written part.
-        const std::vector<std::string_view> full = Segments(type->CppName);
+        const std::vector<std::string_view> full = ScopeSegments(type->CppName);
         const std::size_t depth = full.size() - written;
         const bool encloses = depth <= scope.size() && std::equal(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(depth), scope.begin());
         if (encloses && (best == nullptr || depth > bestDepth))
@@ -190,16 +181,17 @@ std::optional<ApiType> ResolveMarked(std::string_view name, const ApiLookup& loo
     if (best != nullptr)
         return ApiType{best->Kind, best->Id, {}};
 
-    std::string candidates;
-    std::string spellings;
-    for (std::size_t i = 0; i < matches.size(); ++i)
+    std::vector<std::string_view> candidates;
+    std::vector<std::string> spellings;
+    candidates.reserve(matches.size());
+    spellings.reserve(matches.size());
+    for (const ApiNamedType* match : matches)
     {
-        const char* separator = i == 0 ? "" : i + 1 == matches.size() ? (matches.size() == 2 ? " and " : ", and ") : ", ";
-        candidates += separator + matches[i]->Id;
-        spellings += std::string(i == 0 ? "" : i + 1 == matches.size() ? " or " : ", ") + "`" + matches[i]->CppName + "`";
+        candidates.push_back(match->Id);
+        spellings.push_back("`" + match->CppName + "`");
     }
-    outProblem = Problem("`" + std::string(name) + "` names " + candidates,
-                         "qualify the name (" + spellings + "), or rename one of the types");
+    outProblem = Problem("`" + std::string(name) + "` names " + Join(candidates, ", ", " and "),
+                         "qualify the name (" + Join(spellings, ", ", " or ") + "), or rename one of the types");
     return std::nullopt;
 }
 
@@ -219,12 +211,12 @@ std::optional<ApiType> ResolveValueOrSpan(std::string_view typeText, const ApiLo
 
     const std::size_t angle = text.find('<');
     const std::string base = angle == std::string::npos ? text : text.substr(0, angle);
-    if (NamesQualified(base, "std::span") && StartsWith(base, "std::"))
+    if (NamesQualified(base, "std::span") && base.starts_with("std::"))
         return ResolveSpan(text, lookup, outProblem, outWritableSpan);
 
     if (angle != std::string::npos)
     {
-        if (StartsWith(base, "std::"))
+        if (base.starts_with("std::"))
             outProblem = Problem("`" + text + "` is a standard container, which cannot cross",
                                  "take std::span<const T> for a list, or std::string_view for text");
         else
@@ -242,13 +234,13 @@ std::optional<ApiType> ResolveValueOrSpan(std::string_view typeText, const ApiLo
         return std::nullopt;
 
     for (const auto& [name, fix] : kNearMisses)
-        if (LastScopeSegment(base) == name || StartsWith(base, std::string(name) + " "))
+        if (LastScopeSegment(base) == name || base.starts_with(std::string(name) + " "))
         {
             outProblem = Problem("`" + text + "` is not in the kinds", std::string(fix));
             return std::nullopt;
         }
 
-    if (StartsWith(base, "std::"))
+    if (base.starts_with("std::"))
     {
         outProblem = Problem("`" + text + "` is a standard library type, which cannot cross",
                              "take std::span<const T> for a list, or std::string_view for text");
@@ -265,8 +257,8 @@ std::optional<ApiType> ResolveValueOrSpan(std::string_view typeText, const ApiLo
 
 bool NamesQualified(std::string_view spelled, std::string_view qualified)
 {
-    const std::vector<std::string_view> a = Segments(spelled);
-    const std::vector<std::string_view> b = Segments(qualified);
+    const std::vector<std::string_view> a = ScopeSegments(spelled);
+    const std::vector<std::string_view> b = ScopeSegments(qualified);
     if (a.size() > b.size())
         return false;
     for (std::size_t i = 0; i < a.size(); ++i)
@@ -285,8 +277,8 @@ std::optional<ApiType> ResolveReturn(std::string_view typeText, const ApiLookup&
                                      DeclarationProblem& outProblem)
 {
     const std::string text = CollapseSpaces(typeText);
-    const std::string_view unrooted = StartsWith(text, "::") ? std::string_view(text).substr(2) : std::string_view(text);
-    if (NamesQualified(unrooted, "std::string") && StartsWith(unrooted, "std::"))
+    const std::string_view unrooted = text.starts_with("::") ? std::string_view(text).substr(2) : std::string_view(text);
+    if (NamesQualified(unrooted, "std::string") && unrooted.starts_with("std::"))
         return ApiType{ApiKind::String, {}, {}};
     std::optional<ApiType> type = ResolveValue(text, lookup, outProblem);
     if (type && type->Kind == ApiKind::String)
@@ -311,7 +303,7 @@ std::optional<ApiParamShape> ResolveParameter(std::string_view typeText, const A
         outProblem = Problem("a volatile parameter cannot be bound", "drop volatile");
         return std::nullopt;
     }
-    if (EndsWith(text, "&&"))
+    if (text.ends_with("&&"))
     {
         outProblem = Problem("an rvalue reference parameter cannot be bound", "take the value, or const T&");
         return std::nullopt;
@@ -326,19 +318,19 @@ std::optional<ApiParamShape> ResolveParameter(std::string_view typeText, const A
         else
             ++pointers;
         text.pop_back();
-        text = Trim(text);
+        text = std::string(TrimAnyOfView(text, kWhiteSpace));
     }
 
     bool isConst = false;
-    if (StartsWith(text, "const ") || text == "const")
+    if (text.starts_with("const ") || text == "const")
     {
         isConst = true;
-        text = Trim(std::string_view(text).substr(5));
+        text = std::string(TrimAnyOfView(std::string_view(text).substr(5), kWhiteSpace));
     }
-    if (EndsWith(text, " const") || EndsWith(text, ">const"))
+    if (text.ends_with(" const") || text.ends_with(">const"))
     {
         isConst = true;
-        text = Trim(std::string_view(text).substr(0, text.size() - 5));
+        text = std::string(TrimAnyOfView(std::string_view(text).substr(0, text.size() - 5), kWhiteSpace));
     }
 
     if (pointers > 1 || (pointers == 1 && reference))
@@ -394,10 +386,10 @@ std::uint32_t SizeOf(ApiKind kind)
     case ApiKind::UInt32:
     case ApiKind::Float:
     case ApiKind::Angle:
-    case ApiKind::Entity:
     case ApiKind::RenderLayerMask: return 4;
     case ApiKind::Int64:
     case ApiKind::UInt64:
+    case ApiKind::Entity:
     case ApiKind::Double:
     case ApiKind::StringId:
     case ApiKind::Handle:
@@ -405,7 +397,8 @@ std::uint32_t SizeOf(ApiKind kind)
     case ApiKind::Vec3: return 12;
     case ApiKind::Vec4:
     case ApiKind::Quat:
-    case ApiKind::ColorLinear: return 16;
+    case ApiKind::ColorLinear:
+    case ApiKind::AssetGuid: return 16;
     case ApiKind::WorldPosition: return 24;
     case ApiKind::Mat4: return 64;
     default: return 0;
@@ -421,8 +414,10 @@ std::uint32_t AlignOf(ApiKind kind)
     case ApiKind::Vec4:
     case ApiKind::Quat:
     case ApiKind::Mat4:
-    case ApiKind::ColorLinear: return 4;
+    case ApiKind::ColorLinear:
+    case ApiKind::Entity: return 4; // ECS::EntityHandle: two 32-bit words, the index then the version.
     case ApiKind::WorldPosition: return 8;
+    case ApiKind::AssetGuid: return 1; // GUID: 16 bytes in an array.
     default: return SizeOf(kind);
     }
 }

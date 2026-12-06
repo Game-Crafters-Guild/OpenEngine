@@ -6,9 +6,11 @@
 #include <gtest/gtest.h>
 
 #include "Assets/AssetDecodeGate.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/TextureAsset.h"
 #include "Assets/TextureCook.h"
 #include "Assets/TextureCookWorkers.h"
+#include "BlockCompression/BC7.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/AllocationCountScope.h"
 #include "StagedTestPaths.h"
@@ -27,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -337,10 +340,11 @@ TEST(TextureCookKey, SourceHashSeparatesContent)
     EXPECT_EQ(ComputeTextureCookSourceHash(a, sizeof(a)), ComputeTextureCookSourceHash(a, sizeof(a)));
 }
 
-// The file hash reads through a fixed buffer and keeps the cook key: the same FNV-1a-64 as the bytes, over
-// several buffers and a short tail. The literals pin the key that names every cooked artifact on disk.
-TEST(TextureCookKey, SourceFileHashEqualsTheBytesHash)
+// The registry's whole-file hash, read through a fixed buffer, is the cook key: the same FNV-1a-64 as the
+// bytes, over several buffers and a short tail. The literals pin the key that names every cooked artifact on disk.
+TEST(TextureCookKey, TheRegistrysWholeFileHashIsTheBytesHash)
 {
+    const AssetRegistry registry;
     const uint8 a[] = {'a'};
     EXPECT_EQ(ComputeTextureCookSourceHash(a, sizeof(a)), 0xaf63dc4c8601ec8cull);
     std::vector<uint8> bytes(3 * 64 * 1024 + 17);
@@ -352,9 +356,9 @@ TEST(TextureCookKey, SourceFileHashEqualsTheBytesHash)
         stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
     EXPECT_EQ(ComputeTextureCookSourceHash(bytes.data(), bytes.size()), 0x301b23bcec777fd6ull);
-    EXPECT_EQ(ComputeTextureCookSourceFileHash(file), std::optional<uint64>(0x301b23bcec777fd6ull));
+    EXPECT_EQ(registry.TryGetWholeFileHash(file), std::optional<uint64_t>(0x301b23bcec777fd6ull));
     std::filesystem::remove(file);
-    EXPECT_EQ(ComputeTextureCookSourceFileHash(file), std::nullopt);
+    EXPECT_EQ(registry.TryGetWholeFileHash(file), std::nullopt);
 }
 
 #if defined(GE_HAVE_KTX)
@@ -1119,6 +1123,28 @@ TEST(TextureCookBc, MipLimitClampsChain)
     EXPECT_EQ(asset.GetMipmapLevels(), 2u);
 }
 
+// The extents of the partial-block levels: a partial right column and bottom row, and the 2x2 and
+// 1x1 tails of a chain.
+constexpr std::pair<uint32, uint32> kPartialBlockExtents[] = {{6, 5}, {2, 2}, {1, 1}};
+
+// An opaque level in which every texel differs, so a gather that pads a partial block any other
+// way than edge replication changes some block.
+TextureCookMipLevel PartialBlockLevel(uint32 width, uint32 height)
+{
+    TextureCookMipLevel level;
+    level.Width = width;
+    level.Height = height;
+    level.Bytes.resize(static_cast<size_t>(width) * height * 4);
+    for (size_t texel = 0; texel < static_cast<size_t>(width) * height; ++texel)
+    {
+        level.Bytes[texel * 4 + 0] = static_cast<uint8>(40 + texel * 37);
+        level.Bytes[texel * 4 + 1] = static_cast<uint8>(200 - texel * 23);
+        level.Bytes[texel * 4 + 2] = static_cast<uint8>(90 + texel * 11);
+        level.Bytes[texel * 4 + 3] = 255;
+    }
+    return level;
+}
+
 // Blocks past a level's right and bottom edges (every extent that is not a
 // multiple of 4, which includes every chain's 2x2 and 1x1 tails) are encoded from
 // edge-replicated texels: the payload equals the encode of the same level padded
@@ -1129,20 +1155,10 @@ TEST(TextureCookBc, Bc7PartialBlocksEncodeAsEdgeReplicatedBlocks)
     if (!IsTextureCookEncoderAvailable())
         GTEST_SKIP() << "no BC encoder compiled in";
 
-    for (const auto& [width, height] : {std::pair<uint32, uint32>{6, 5}, {2, 2}, {1, 1}})
+    for (const auto& [width, height] : kPartialBlockExtents)
     {
         const std::string where = std::to_string(width) + "x" + std::to_string(height);
-        TextureCookMipLevel level;
-        level.Width = width;
-        level.Height = height;
-        level.Bytes.resize(static_cast<size_t>(width) * height * 4);
-        for (size_t texel = 0; texel < static_cast<size_t>(width) * height; ++texel)
-        {
-            level.Bytes[texel * 4 + 0] = static_cast<uint8>(40 + texel * 37);
-            level.Bytes[texel * 4 + 1] = static_cast<uint8>(200 - texel * 23);
-            level.Bytes[texel * 4 + 2] = static_cast<uint8>(90 + texel * 11);
-            level.Bytes[texel * 4 + 3] = 255;
-        }
+        const TextureCookMipLevel level = PartialBlockLevel(width, height);
 
         TextureCookMipLevel padded;
         padded.Width = (width + 3) & ~3u;
@@ -1292,6 +1308,39 @@ TEST(TextureCookBc, BandedEncodeAssemblesCorrectly)
     EXPECT_EQ(std::memcmp(cooked.data(), cooked2.data(), cooked.size()), 0);
 }
 
+// Transparent white in block 0; white with an alpha ramp up from four transparent texels in block 1;
+// two transparent white columns beside two opaque orange columns in block 2.
+TextureCookMipLevel TransparentWhiteBlocks()
+{
+    constexpr uint32 kWidth = 12;
+    constexpr uint32 kHeight = 4;
+    constexpr uint8 kRampStep = 8;
+    // Orange (200, 120, 40, 255), packed with R in the lowest byte.
+    constexpr uint32 kOpaqueOrange = 0xFF2878C8u;
+    TextureCookMipLevel level;
+    level.Width = kWidth;
+    level.Height = kHeight;
+    level.Bytes.assign(static_cast<size_t>(kWidth) * kHeight * 4, 255);
+    for (uint32 y = 0; y < kHeight; ++y)
+    {
+        for (uint32 x = 0; x < kWidth; ++x)
+        {
+            uint8* px = level.Bytes.data() + (static_cast<size_t>(y) * kWidth + x) * 4;
+            const uint32 block = x / 4;
+            const uint32 inBlock = y * 4 + x % 4;
+            if (block == 0)
+                px[3] = 0;
+            else if (block == 1)
+                px[3] = static_cast<uint8>(inBlock < 4 ? 0u : (inBlock - 3) * kRampStep);
+            else if (x % 4 < 2)
+                px[3] = 0;
+            else
+                std::memcpy(px, &kOpaqueOrange, sizeof(kOpaqueOrange));
+        }
+    }
+    return level;
+}
+
 // A sprite exported white under its alpha mask (issue 2237). A BC7 mode 6 or mode 7
 // endpoint whose p-bit is 1 decodes a transparent endpoint under white RGB to alpha
 // 1/255 (mode 6) or 4/255 (mode 7), and an HDR particle colour turns that floor
@@ -1312,34 +1361,12 @@ TEST(TextureCookBc, Bc7TransparentTexelsDecodeToZeroAlpha)
     if (!IsTextureCookEncoderAvailable())
         GTEST_SKIP() << "no BC encoder compiled in";
 
-    constexpr uint32 kWidth = 12;
-    constexpr uint32 kHeight = 4;
-    constexpr uint8 kRampStep = 8;
     constexpr int kOpaqueBound = 2;
     constexpr int kRampRgbBound = 5;
-    const uint8 orange[4] = {200, 120, 40, 255};
 
-    TextureCookMipLevel level;
-    level.Width = kWidth;
-    level.Height = kHeight;
-    level.Bytes.assign(static_cast<size_t>(kWidth) * kHeight * 4, 255);
-    for (uint32 y = 0; y < kHeight; ++y)
-    {
-        for (uint32 x = 0; x < kWidth; ++x)
-        {
-            uint8* px = level.Bytes.data() + (static_cast<size_t>(y) * kWidth + x) * 4;
-            const uint32 block = x / 4;
-            const uint32 inBlock = y * 4 + x % 4;
-            if (block == 0)
-                px[3] = 0;
-            else if (block == 1)
-                px[3] = static_cast<uint8>(inBlock < 4 ? 0u : (inBlock - 3) * kRampStep);
-            else if (x % 4 < 2)
-                px[3] = 0;
-            else
-                std::memcpy(px, orange, 4);
-        }
-    }
+    const TextureCookMipLevel level = TransparentWhiteBlocks();
+    const uint32 width = level.Width;
+    const uint32 height = level.Height;
 
     std::vector<uint8> payload;
     std::string error;
@@ -1347,15 +1374,15 @@ TEST(TextureCookBc, Bc7TransparentTexelsDecodeToZeroAlpha)
                                          /*bandBlocks=*/0, payload, error))
         << error;
     std::vector<uint8> decoded;
-    ASSERT_TRUE(DecodeBlockPayloadRGBA8(TextureFormat::BC7, kWidth, kHeight, payload.data(),
+    ASSERT_TRUE(DecodeBlockPayloadRGBA8(TextureFormat::BC7, width, height, payload.data(),
                                         payload.size(), decoded));
     ASSERT_EQ(decoded.size(), level.Bytes.size());
 
-    for (uint32 y = 0; y < kHeight; ++y)
+    for (uint32 y = 0; y < height; ++y)
     {
-        for (uint32 x = 0; x < kWidth; ++x)
+        for (uint32 x = 0; x < width; ++x)
         {
-            const size_t offset = (static_cast<size_t>(y) * kWidth + x) * 4;
+            const size_t offset = (static_cast<size_t>(y) * width + x) * 4;
             const uint8* source = level.Bytes.data() + offset;
             const uint8* result = decoded.data() + offset;
             if (source[3] == 0)
@@ -1629,6 +1656,11 @@ std::vector<uint8> CutoutTga(uint32 width, uint32 height)
     return MakeTga(width, height, CutoutRgba(width, height));
 }
 
+// No spread cook promises that a helper joins: the calling thread can encode every
+// band before a worker starts one. The spread cooks repeat until a helper gives back
+// a slot; the limit makes a pool that never runs a helper a failure, not a hang.
+constexpr int kMaxSpreadCookRoundsForAHelper = 64;
+
 // The whole cook (decode, mips, every level, the KTX2 container) spread across
 // workers is the one-thread cook byte for byte, so it keys and caches the same.
 TEST(TextureCookParallel, SpreadCookMatchesOneThreadCook)
@@ -1637,43 +1669,49 @@ TEST(TextureCookParallel, SpreadCookMatchesOneThreadCook)
         GTEST_SKIP() << "no BC encoder compiled in";
 
     const std::vector<uint8> tga = CutoutTga(136, 78);
+    const std::vector<uint8> hdr = MakeHdr(70, 46, 2.5f, 0.75f, 0.25f);
     struct CookCase
     {
+        const std::vector<uint8>& Source;
+        const char* Name;
+        const char* Extension;
         TextureCookInputs Inputs;
         TextureCookOutput Output;
+        std::vector<uint8> OneThread;
     };
-    const CookCase cases[] = {
-        {MakeInputs(TextureCookUsage::Color, TextureColorSpace::SRGB), TextureCookOutput::BC7},
-        {MakeInputs(TextureCookUsage::Normal, TextureColorSpace::Linear), TextureCookOutput::BC5},
-        {MakeInputs(TextureCookUsage::Mask, TextureColorSpace::Linear), TextureCookOutput::BC4},
+    CookCase cases[] = {
+        {tga, "fixture.tga", ".tga", MakeInputs(TextureCookUsage::Color, TextureColorSpace::SRGB), TextureCookOutput::BC7},
+        {tga, "fixture.tga", ".tga", MakeInputs(TextureCookUsage::Normal, TextureColorSpace::Linear), TextureCookOutput::BC5},
+        {tga, "fixture.tga", ".tga", MakeInputs(TextureCookUsage::Mask, TextureColorSpace::Linear), TextureCookOutput::BC4},
+        {hdr, "fixture.hdr", ".hdr", MakeInputs(TextureCookUsage::Color, TextureColorSpace::Linear), TextureCookOutput::BC6H},
     };
-
-    SpreadPool spread;
-    for (const auto& c : cases)
+    for (CookCase& c : cases)
     {
         SCOPED_TRACE("output " + std::to_string(static_cast<int>(c.Output)));
-        std::vector<uint8> oneThread, spreadCook;
         std::string error;
-        ASSERT_TRUE(CookTexture(tga.data(), tga.size(), "fixture.tga", ".tga", c.Inputs, c.Output, oneThread, error)) << error;
-        ASSERT_TRUE(CookTexture(tga.data(), tga.size(), "fixture.tga", ".tga", c.Inputs, c.Output, spreadCook, error, {},
-                                &spread.Workers))
+        ASSERT_TRUE(CookTexture(c.Source.data(), c.Source.size(), c.Name, c.Extension, c.Inputs, c.Output, c.OneThread,
+                                error))
             << error;
-        ASSERT_FALSE(oneThread.empty());
-        EXPECT_EQ(spreadCook, oneThread);
+        ASSERT_FALSE(c.OneThread.empty());
     }
 
-    const std::vector<uint8> hdr = MakeHdr(70, 46, 2.5f, 0.75f, 0.25f);
-    const TextureCookInputs hdrInputs = MakeInputs(TextureCookUsage::Color, TextureColorSpace::Linear);
-    std::vector<uint8> oneThread, spreadCook;
-    std::string error;
-    ASSERT_TRUE(CookTexture(hdr.data(), hdr.size(), "fixture.hdr", ".hdr", hdrInputs, TextureCookOutput::BC6H, oneThread, error))
-        << error;
-    ASSERT_TRUE(CookTexture(hdr.data(), hdr.size(), "fixture.hdr", ".hdr", hdrInputs, TextureCookOutput::BC6H, spreadCook, error,
-                            {}, &spread.Workers))
-        << error;
-    EXPECT_EQ(spreadCook, oneThread);
+    SpreadPool spread;
+    for (int round = 0; round < kMaxSpreadCookRoundsForAHelper && spread.HelperSlotsReleased.load() == 0; ++round)
+    {
+        for (const CookCase& c : cases)
+        {
+            SCOPED_TRACE("round " + std::to_string(round) + ", output " + std::to_string(static_cast<int>(c.Output)));
+            std::vector<uint8> spreadCook;
+            std::string error;
+            ASSERT_TRUE(CookTexture(c.Source.data(), c.Source.size(), c.Name, c.Extension, c.Inputs, c.Output,
+                                    spreadCook, error, {}, &spread.Workers))
+                << error;
+            ASSERT_EQ(spreadCook, c.OneThread);
+        }
+    }
     EXPECT_GT(spread.HelperSlotsReleased.load(), 0u)
-        << "no helper took a gate slot: the encode never left the calling thread";
+        << "no helper gave back a gate slot in " << kMaxSpreadCookRoundsForAHelper
+        << " rounds of the spread cooks: the encode never left the calling thread";
 }
 
 // A cancel on the cooking thread's third poll. Each helper waits in the gate's release
@@ -1843,7 +1881,9 @@ std::vector<uint8> LibktxWrittenFile(const std::vector<uint8>& rgba, uint32 widt
         std::string error;
         if (output != TextureCookOutput::Uncompressed)
         {
-            EXPECT_TRUE(CompressTextureCookLevel(chain[level], false, output, 0, payload, error)) << error;
+            EXPECT_TRUE(CompressTextureCookLevel(chain[level], false, output, 0, payload, error, {}, nullptr,
+                                                 in.Settings.PreserveAlphaCoverage))
+                << error;
         }
         EXPECT_EQ(ktxTexture_SetImageFromMemory(ktxTexture(texture), level, 0, 0, payload.data(), payload.size()),
                   KTX_SUCCESS);
@@ -1898,6 +1938,139 @@ TEST(TextureCookDeterminism, TheCookWritesTheFileLibktxWritesFromTheSameLevels)
         ASSERT_TRUE(CookTexture(tga.data(), tga.size(), "fixture.tga", ".tga", c.Inputs, c.Output, cooked, error))
             << c.Name << ": " << error;
         EXPECT_EQ(cooked, LibktxWrittenFile(rgba, kWidth, kHeight, c.Inputs, c.Output, c.VkFormat)) << c.Name;
+    }
+}
+
+// ── Recorded BC7 bytes ───────────────────────────────────────────────────────
+// The cook's BC7 payloads as FNV-1a 64 hashes, recorded with bc7e on avx512. The sets give different
+// bytes for a small share of blocks, so the hashes hold on avx512 only.
+inline constexpr std::string_view kRecordedInstructionSet = "avx512";
+
+// A gradient level as MakeLevel builds it, and every level of its chain below, encoded in order.
+std::vector<uint8> EncodeBC7Chain(uint32 width, uint32 height, bool isFloat)
+{
+    std::vector<uint8> chain;
+    TextureCookSettings fullChain;
+    const uint32 levels = ComputeTextureCookMipCount(width, height, fullChain);
+    for (uint32 level = 0; level < levels; ++level)
+    {
+        std::vector<uint8> payload;
+        std::string error;
+        EXPECT_TRUE(CompressTextureCookLevel(MakeLevel(width, height, isFloat), isFloat, TextureCookOutput::BC7, 0,
+                                             payload, error))
+            << error;
+        chain.insert(chain.end(), payload.begin(), payload.end());
+        width = std::max(width / 2u, 1u);
+        height = std::max(height / 2u, 1u);
+    }
+    return chain;
+}
+
+// Seeded noise in every channel; a quarter of the texels are transparent under odd RGB, the case
+// whose endpoint p-bit the repair clears.
+TextureCookMipLevel NoiseWithTransparentOddTexels(uint32 width, uint32 height)
+{
+    TextureCookMipLevel level;
+    level.Width = width;
+    level.Height = height;
+    level.Bytes.resize(static_cast<size_t>(width) * height * 4);
+    uint32 state = 0x2545F491u;
+    for (size_t texel = 0; texel < static_cast<size_t>(width) * height; ++texel)
+    {
+        uint8* px = level.Bytes.data() + texel * 4;
+        for (uint32 c = 0; c < 4; ++c)
+        {
+            state = state * 1664525u + 1013904223u;
+            px[c] = static_cast<uint8>(state >> 24);
+        }
+        if (px[3] < 64)
+        {
+            px[0] |= 1u;
+            px[1] |= 1u;
+            px[2] |= 1u;
+            px[3] = 0;
+        }
+    }
+    return level;
+}
+
+// The levels of TextureCookBc.Bc7PartialBlocksEncodeAsEdgeReplicatedBlocks, encoded in order.
+std::vector<uint8> EncodeBC7PartialLevels()
+{
+    std::vector<uint8> all;
+    for (const auto& [width, height] : kPartialBlockExtents)
+    {
+        std::vector<uint8> payload;
+        std::string error;
+        EXPECT_TRUE(CompressTextureCookLevel(PartialBlockLevel(width, height), false, TextureCookOutput::BC7, 0, payload,
+                                             error))
+            << error;
+        all.insert(all.end(), payload.begin(), payload.end());
+    }
+    return all;
+}
+
+std::vector<uint8> EncodeBC7Level(const TextureCookMipLevel& level, bool keepsAlpha = false)
+{
+    std::vector<uint8> payload;
+    std::string error;
+    EXPECT_TRUE(CompressTextureCookLevel(level, false, TextureCookOutput::BC7, 0, payload, error, {}, nullptr,
+                                         keepsAlpha))
+        << error;
+    return payload;
+}
+
+// The cutout's chain with its alpha coverage kept: the coverage search encodes, repairs and
+// decodes its levels of one block.
+std::vector<uint8> CoverageChainOfTheCutout()
+{
+    TextureCookSettings settings;
+    settings.PreserveAlphaCoverage = true;
+    settings.AlphaCoverageCutoff = 0.5f;
+    const TextureCookMipLevel base = LoadFixtureLevel("bc7_cutout_256.png");
+    std::vector<TextureCookMipLevel> chain{base};
+    EXPECT_TRUE(BuildTextureCookMipChain(chain, ComputeTextureCookMipCount(base.Width, base.Height, settings), false,
+                                         true, settings));
+    std::vector<uint8> all;
+    for (const TextureCookMipLevel& level : chain)
+        all.insert(all.end(), level.Bytes.begin(), level.Bytes.end());
+    return all;
+}
+
+uint64 HashBytes(const std::vector<uint8>& bytes)
+{
+    return Hashing::Fnv1a64(bytes.data(), bytes.size());
+}
+
+TEST(TextureCookDeterminism, Bc7PayloadsMatchTheRecordedBytes)
+{
+    if (!IsTextureCookEncoderAvailable())
+        GTEST_SKIP() << "no BC encoder compiled in";
+    if (BlockCompression::BC7EncoderInstructionSet() != kRecordedInstructionSet)
+        GTEST_SKIP() << "the bytes were recorded with bc7e on " << kRecordedInstructionSet << ", this host runs "
+                     << BlockCompression::BC7EncoderInstructionSet();
+    struct RecordedCase
+    {
+        const char* Name;
+        std::vector<uint8> Bytes;
+        uint64 Hash;
+    };
+    const TextureCookMipLevel oneNoiseBlock = NoiseWithTransparentOddTexels(4, 4);
+    const RecordedCase cases[] = {
+        {"gradient chain 66 x 62", EncodeBC7Chain(66, 62, false), 0xcaaf0b5f20481a17ull},
+        {"float gradient chain 34 x 30", EncodeBC7Chain(34, 30, true), 0x3bc54dc49473586cull},
+        {"partial blocks 6 x 5, 2 x 2, 1 x 1", EncodeBC7PartialLevels(), 0x3fc2542e2973197aull},
+        {"transparent white blocks", EncodeBC7Level(TransparentWhiteBlocks()), 0x816b78ae7d073d56ull},
+        {"noise with transparent odd texels", EncodeBC7Level(NoiseWithTransparentOddTexels(64, 64)), 0xd8e3a7c2eb53515eull},
+        {"one block that keeps its alpha", EncodeBC7Level(oneNoiseBlock, true), 0x50238fd4e034dd5dull},
+        {"albedo fixture", EncodeBC7Level(LoadFixtureLevel("bc7_albedo_256.png")), 0x63e56b011d3b6566ull},
+        {"cutout fixture", EncodeBC7Level(LoadFixtureLevel("bc7_cutout_256.png")), 0xf2133e38716c5f8aull},
+        {"coverage chain of the cutout", CoverageChainOfTheCutout(), 0xb6f4b67c6fd83860ull},
+    };
+    for (const RecordedCase& c : cases)
+    {
+        ASSERT_FALSE(c.Bytes.empty()) << c.Name;
+        EXPECT_EQ(HashBytes(c.Bytes), c.Hash) << c.Name;
     }
 }
 

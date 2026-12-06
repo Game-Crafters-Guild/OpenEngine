@@ -24,6 +24,7 @@
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <string>
@@ -33,15 +34,7 @@ using namespace GameEngine;
 namespace
 {
 
-MaskField* FindMask(UIElement& element)
-{
-    if (auto* field = dynamic_cast<MaskField*>(&element))
-        return field;
-    for (const auto& child : element.GetChildren())
-        if (MaskField* found = FindMask(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 // The MaskField in the row whose label reads `labelText`.
 MaskField* RowMask(UIElement& element, const std::string& labelText)
@@ -56,7 +49,7 @@ MaskField* RowMask(UIElement& element, const std::string& labelText)
                     if (auto* label = dynamic_cast<Label*>(part.get()); label && label->GetText() == labelText)
                         labelled = true;
             if (labelled)
-                return FindMask(*child);
+                return FindFirst<MaskField>(*child);
         }
         if (MaskField* found = RowMask(*child, labelText))
             return found;

@@ -222,6 +222,12 @@ std::span<const TerrainEffectTypeInfo> TerrainEffectTypes();
 // The canonical entry for `typeId`, or null when it is not an effect component.
 const TerrainEffectTypeInfo* FindTerrainEffectType(ECS::ComponentTypeId typeId);
 
+/// True when `entity` holds an effect component, switched on or off.
+bool HasTerrainEffect(const ECS::World& world, ECS::EntityHandle entity);
+
+// The name a user reads for a volume's shape: the Inspector's Shape field and the Terrain panel show it.
+std::string_view TerrainVolumeShapeTitle(Components::TerrainVolumeShape shape);
+
 // True for the effect components a TerrainModifierVolume owns as its stack.
 bool IsTerrainEffectComponent(ECS::ComponentTypeId typeId);
 
@@ -253,10 +259,18 @@ bool AddTerrainEffectDefault(ECS::World& world, ECS::EntityHandle entity,
 bool SetTerrainEffectStackOrder(ECS::World& world, ECS::EntityHandle entity,
                                 ECS::ComponentTypeId typeId, int32 stackOrder);
 
-// The volume of the scene's Generated noise: an enabled Shape::Global volume with Weight above 0 that holds
-// an enabled TerrainNoiseEffect in Generated mode; the highest volume Priority wins (ties: the lowest entity
-// index). Invalid when there is none.
-ECS::EntityHandle FindGeneratedNoiseVolume(ECS::World& world);
+// Which volumes FindGeneratedNoiseVolume weighs: the switched-on volumes of active entities, as the bake does, or
+// every volume as if it and its entity were on, which is the place a base row keeps in the modifier stack.
+enum class GeneratedNoiseCandidates : uint8
+{
+    SwitchedOn,
+    AsIfAllOn,
+};
+
+// The volume of the scene's Generated noise: a Shape::Global volume with Weight above 0 that holds an enabled
+// TerrainNoiseEffect in Generated mode; the highest volume Priority wins (ties: the lowest entity index). Invalid
+// when there is none.
+ECS::EntityHandle FindGeneratedNoiseVolume(ECS::World& world, GeneratedNoiseCandidates candidates);
 
 // The preset of the FindGeneratedNoiseVolume effect and the volume's Weight; null when there is none.
 // A Flat base evaluates it as its relief (TerrainService::BuildTiledTerrainConfig).

@@ -1,4 +1,5 @@
 #include "Panels/ColorPicker.h"
+#include "Mathematics/Angle.h"
 #include "Mathematics/Interpolation.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 
@@ -15,11 +16,13 @@
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/TextField.h"
 #include "Types/ColorUtils.h"
+#include "Types/FormatNumber.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <nlohmann/json.hpp>
 
@@ -36,8 +39,6 @@ ColorPickerValue ColorPickerValue::FromColorHSV(const ColorHSV& hsv, float inten
 
 namespace
 {
-constexpr float kPi = 3.14159265358979323846f;
-
 // Sentinel for an empty palette slot (keeps layout when color is "removed")
 constexpr uint32_t kPaletteEmptySlot = 0u;
 constexpr size_t kPaletteIconsPerRow = 19;
@@ -159,7 +160,7 @@ void ColorWheelElement::UpdateMarkerPosition()
     const float cx = W * 0.5f;
     const float cy = H * 0.5f;
     const float radius = std::min(W, H) * 0.5f * 0.92f;
-    const float angle = m_Hue * (kPi / 180.0f);
+    const float angle = Mathematics::ToRadians(m_Hue);
     const float r = m_Saturation * radius;
     const float mx = cx + r * std::cos(angle) - kHalfMarker;
     const float my = cy + r * std::sin(angle) - kHalfMarker;
@@ -189,7 +190,7 @@ void ColorWheelElement::OnEvent(UIEvent& e)
 
     auto updateFromPos = [this, radius, dx, dy, dist]()
     {
-        float angle = std::atan2(dy, dx) * (180.0f / kPi);
+        float angle = Mathematics::ToDegrees(std::atan2(dy, dx));
         if (angle < 0) angle += 360.0f;
         float h = angle;
         float s = std::min(1.0f, dist / radius);
@@ -201,6 +202,8 @@ void ColorWheelElement::OnEvent(UIEvent& e)
 
     if (e.Id == kEventMouseDown && e.Button == 0)
     {
+        m_PressHue = m_Hue;
+        m_PressSaturation = m_Saturation;
         m_Dragging = true;
         e.Capture(this);
         updateFromPos();
@@ -216,6 +219,20 @@ void ColorWheelElement::OnEvent(UIEvent& e)
                 m_OnChangeEnd();
             e.Stop();
         }
+        return;
+    }
+    // A cancel commits nothing: the wheel goes back to the color from before the press, and the host's
+    // cancel puts back what the previews wrote. Without a host cancel, one preview of that color does.
+    if (e.Id == kEventMouseCancel && m_Dragging)
+    {
+        m_Dragging = false;
+        SetHue(m_PressHue);
+        SetSaturation(m_PressSaturation);
+        if (m_OnCancel)
+            m_OnCancel();
+        else if (m_OnChange)
+            m_OnChange(m_Hue, m_Saturation);
+        e.Stop();
         return;
     }
     if (e.Id == kEventMouseMove && m_Dragging)
@@ -366,7 +383,8 @@ void ColorSVBoxElement::OnEvent(UIEvent& e)
         e.Stop();
         return;
     }
-    if (e.Id == kEventMouseUp && e.Button == 0)
+    // Each move already applied its color, so a release and a cancel both only end the drag.
+    if ((e.Id == kEventMouseUp && e.Button == 0) || e.Id == kEventMouseCancel)
     {
         if (m_Dragging)
         {
@@ -487,7 +505,8 @@ void HueBarElement::OnEvent(UIEvent& e)
         e.Stop();
         return;
     }
-    if (e.Id == kEventMouseUp && e.Button == 0)
+    // Each move already applied its color, so a release and a cancel both only end the drag.
+    if ((e.Id == kEventMouseUp && e.Button == 0) || e.Id == kEventMouseCancel)
     {
         if (m_Dragging)
         {
@@ -620,7 +639,8 @@ void ValueBarElement::OnEvent(UIEvent& e)
         e.Stop();
         return;
     }
-    if (e.Id == kEventMouseUp && e.Button == 0)
+    // Each move already applied its color, so a release and a cancel both only end the drag.
+    if ((e.Id == kEventMouseUp && e.Button == 0) || e.Id == kEventMouseCancel)
     {
         if (m_Dragging)
         {
@@ -666,16 +686,6 @@ void ValueBarElement::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx, const 
 // -----------------------------------------------------------------------------
 // ColorPicker
 // -----------------------------------------------------------------------------
-
-void ColorPicker::HsvToRgb(float h, float s, float v, float& r, float& g, float& b)
-{
-    ColorUtils::HsvToRgb(h, s, v, r, g, b);
-}
-
-void ColorPicker::RgbToHsv(float r, float g, float b, float& h, float& s, float& v)
-{
-    ColorUtils::RgbToHsv(r, g, b, h, s, v);
-}
 
 ColorPicker::ColorPicker()
 {
@@ -1332,7 +1342,7 @@ void ColorPicker::NotifyChange()
 void ColorPicker::UpdateSwatchAndFields()
 {
     float r, g, b;
-    HsvToRgb(m_Value.hsv.h, m_Value.hsv.s, m_Value.hsv.v, r, g, b);
+    ColorUtils::HsvToRgb(m_Value.hsv.h, m_Value.hsv.s, m_Value.hsv.v, r, g, b);
     uint8_t aInt = static_cast<uint8_t>(Math::Clamp01(m_Value.hsv.a) * 255.0f);
     uint8_t rInt = static_cast<uint8_t>(Math::Clamp01(r) * 255.0f);
     uint8_t gInt = static_cast<uint8_t>(Math::Clamp01(g) * 255.0f);
@@ -1358,14 +1368,12 @@ void ColorPicker::UpdateSwatchAndFields()
         m_SwatchEl->MarkDirty(VisualDirty);
     }
     
-    // Update hex field (include alpha if not fully opaque)
-    char hex[16];
-    if (aInt < 255)
-        std::snprintf(hex, sizeof(hex), "#%02X%02X%02X%02X", aInt, rInt, gInt, bInt);
-    else
-        std::snprintf(hex, sizeof(hex), "#%02X%02X%02X", rInt, gInt, bInt);
+    // The hex field writes alpha only when the color is not fully opaque.
+    const uint32_t argb = (static_cast<uint32_t>(aInt) << 24) | (static_cast<uint32_t>(rInt) << 16) |
+                          (static_cast<uint32_t>(gInt) << 8) | static_cast<uint32_t>(bInt);
+    const ColorUtils::HexColorForm hexForm = aInt < 255 ? ColorUtils::HexColorForm::Argb : ColorUtils::HexColorForm::Rgb;
     if (m_HexField)
-        m_HexField->SetValue(hex);
+        m_HexField->SetValue(ColorUtils::FormatHexColor(argb, hexForm));
 
     // HSV fields
     if (m_HField)
@@ -1395,19 +1403,11 @@ void ColorPicker::UpdateSwatchAndFields()
     
     // Alpha value label
     if (m_AlphaValueLabel)
-    {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.0f%%", m_Value.hsv.a * 100.0f);
-        m_AlphaValueLabel->SetText(buf);
-    }
+        m_AlphaValueLabel->SetText(FormatFixed(m_Value.hsv.a * 100.0f, 0) + "%");
     
     // HDR value label
     if (m_IntensityValueLabel)
-    {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.2f", m_Value.intensity);
-        m_IntensityValueLabel->SetText(buf);
-    }
+        m_IntensityValueLabel->SetText(FormatFixedPlaces(m_Value.intensity, 2));
 }
 
 void ColorPicker::OnWheelChange(float h, float s)
@@ -1501,49 +1501,18 @@ void ColorPicker::OnHexFieldChange()
 {
     if (!m_HexField)
         return;
-    std::string hexStr = m_HexField->GetValue();
-    if (hexStr.empty())
-        return;
-    // Allow #AARRGGBB, #RRGGBB, AARRGGBB, or RRGGBB (with optional #)
-    if (hexStr.size() >= 1 && hexStr[0] == '#')
-        hexStr = hexStr.substr(1);
-    if (hexStr.size() != 6 && hexStr.size() != 8)
+    // The field takes #AARRGGBB, #RRGGBB, AARRGGBB or RRGGBB.
+    const std::optional<uint32_t> value = ColorUtils::ParseHexColor(m_HexField->GetValue(), ColorUtils::HexColorForm::Argb);
+    if (!value)
         return;
     try
     {
-        unsigned int value = 0;
-        for (char c : hexStr)
-        {
-            int v = 0;
-            if (c >= '0' && c <= '9')
-                v = c - '0';
-            else if (c >= 'A' && c <= 'F')
-                v = c - 'A' + 10;
-            else if (c >= 'a' && c <= 'f')
-                v = c - 'a' + 10;
-            else
-                return;
-            value = (value << 4) | v;
-        }
-        float a, r, g, b;
-        if (hexStr.size() == 8)
-        {
-            // AARRGGBB format
-            a = ((value >> 24) & 0xFF) / 255.0f;
-            r = ((value >> 16) & 0xFF) / 255.0f;
-            g = ((value >> 8) & 0xFF) / 255.0f;
-            b = (value & 0xFF) / 255.0f;
-        }
-        else
-        {
-            // RRGGBB format (alpha = 1)
-            a = 1.0f;
-            r = ((value >> 16) & 0xFF) / 255.0f;
-            g = ((value >> 8) & 0xFF) / 255.0f;
-            b = (value & 0xFF) / 255.0f;
-        }
+        const float a = ((*value >> 24) & 0xFF) / 255.0f;
+        const float r = ((*value >> 16) & 0xFF) / 255.0f;
+        const float g = ((*value >> 8) & 0xFF) / 255.0f;
+        const float b = (*value & 0xFF) / 255.0f;
         float h, s, v;
-        RgbToHsv(r, g, b, h, s, v);
+        ColorUtils::RgbToHsv(r, g, b, h, s, v);
         m_Value.hsv.h = h;
         m_Value.hsv.s = s;
         m_Value.hsv.v = v;
@@ -1567,7 +1536,7 @@ void ColorPicker::OnRgbFieldChange()
         float g = Math::Clamp01(gi / 255.0f);
         float b = Math::Clamp01(bi / 255.0f);
         float h, s, v;
-        RgbToHsv(r, g, b, h, s, v);
+        ColorUtils::RgbToHsv(r, g, b, h, s, v);
         m_Value.hsv.h = h;
         m_Value.hsv.s = s;
         m_Value.hsv.v = v;
@@ -1648,7 +1617,7 @@ void ColorPicker::OnPaletteClick(uint32_t index)
     float g = ((argb >> 8) & 0xFF) / 255.0f;
     float b = (argb & 0xFF) / 255.0f;
     float h, s, v;
-    RgbToHsv(r, g, b, h, s, v);
+    ColorUtils::RgbToHsv(r, g, b, h, s, v);
     m_Value.hsv.h = h;
     m_Value.hsv.s = s;
     m_Value.hsv.v = v;

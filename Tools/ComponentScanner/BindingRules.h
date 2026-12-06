@@ -2,7 +2,9 @@
 
 #include "ApiModel.h"
 
-#include <map>
+#include "Types/FlatMap.h"
+
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,7 +29,7 @@ namespace GameEngine::ComponentScanner
 //   Vec2 .. Mat4    const T* in, T* out                    C# System.Numerics Vector2 .. Matrix4x4
 //   ColorLinear     const T* in, T* out                    C# ColorLinear (four linear floats)
 //   Record          const T* in, T* out                    C# the record, explicit layout
-//   Entity          std::uint32_t, the packed EntityHandle C# uint (the public type is GameEngine.Entity)
+//   Entity          GE_ECS_Entity, the handle's Bits()      C# ulong (the public type is GameEngine.Entity)
 //   RenderLayerMask std::uint32_t, the mask's Bits          C# uint (the public type is RenderLayerMask)
 //   String in       const char* name, std::int32_t nameLength   C# byte*, int (the public type is string)
 //   String return   char* outResult, std::int32_t outResultCapacity, std::int32_t* outResultLength
@@ -35,7 +37,7 @@ namespace GameEngine::ComponentScanner
 //   Span out        T* hits, std::int32_t hitsCapacity          C# T*, int (the public type is Span<T>)
 //                   (T a record or an Entity; the count is the std::int32_t return value's slot)
 // An out parameter and the return value cross as a pointer to the value; a Bool as a pointer
-// to one byte, an Entity as a pointer to its packed id, a RenderLayerMask as a pointer to its
+// to one byte, an Entity as a pointer to its Bits(), a RenderLayerMask as a pointer to its
 // bits, which hold no layer when the call does not run. A null pointer is refused with
 // GE_Result_InvalidArg. A RenderLayerMask is a parameter or a return value, never a record field.
 //
@@ -54,7 +56,7 @@ namespace GameEngine::ComponentScanner
 // capacity, a negative capacity and a null count slot are refused; a capacity of 0 asks the count.
 //
 // An event crosses as two table entries after the functions, in the description's order:
-//   Subscribe<Name>(std::uint32_t scope, const ScriptCallback<Payload>* callback, std::uint64_t* outSubscription)
+//   Subscribe<Name>(GE_ECS_Entity scope, const ScriptCallback<Payload>* callback, std::uint64_t* outSubscription)
 //   Unsubscribe<Name>(std::uint64_t subscription)
 // The scope is an entity; an invalid one is refused with GE_Result_InvalidArg. The callback's
 // Invoke runs on the event's delivery thread, and its Ended once, when the subscription ends.
@@ -70,12 +72,23 @@ namespace BindingRules
 // The declarations a binding names, by id ("Input.ActionState"), over every module.
 struct Index
 {
-    std::map<std::string, const ApiRecord*> Records;
-    std::map<std::string, const ApiEnum*> Enums;
-    std::map<std::string, const ApiConstant*> Constants;
+    FlatMap<std::string, const ApiRecord*> Records;
+    FlatMap<std::string, const ApiEnum*> Enums;
+    FlatMap<std::string, const ApiConstant*> Constants;
 };
 
 Index BuildIndex(const ApiDescription& description);
+
+// The declaration that `id` names in `declarations`. A missing id is a broken invariant: the read
+// throws std::out_of_range, and its message names the id.
+template <typename T>
+const T& Indexed(const FlatMap<std::string, const T*>& declarations, const std::string& id)
+{
+    const T* const* found = declarations.Find(id);
+    if (!found)
+        throw std::out_of_range("the component scanner holds no declaration `" + id + "`");
+    return **found;
+}
 
 // The ownership rule of a text crossing, as the generated header of a module with one states it.
 inline constexpr std::string_view kTextOwnership =
@@ -92,8 +105,8 @@ inline constexpr std::string_view kSpanOwnership =
     "// caller frees.\n";
 
 // Every declaration of the description the generators cannot emit, named with its header,
-// line and the fix: a kind outside the crossing above, an event whose scope is not an entity, or
-// an event with a context.
+// line and the fix: a kind outside the crossing above, an event whose scope is not an entity, an
+// event with a context, or a module whose view of an entity a member of Entity hides.
 std::vector<ApiRefusal> Unsupported(const ApiDescription& description);
 
 // ---- The native binding ----
@@ -150,10 +163,8 @@ std::string NativeInType(const ApiType& type, const Index& index);
 std::string NativeOutType(const ApiType& type, const Index& index);
 // True when an out value of `type` is written through a local of the C++ type first (Bool, Entity).
 bool OutConverts(const ApiType& type);
-// The value an out parameter or the return value of `type` holds before the call: "{}", or the
-// invalid entity for an Entity, so a call that does not run never names entity 0.
-std::string NativeOutDefault(const ApiType& type);
-// The expression that turns the C++ value `value` of `type` into its crossing ("value ? 1u : 0u", "value.id").
+// The expression that turns the C++ value `value` of `type` into its crossing ("value ? 1u : 0u",
+// "static_cast<GE_ECS_Entity>(value.Bits())").
 std::string NativeToCrossing(const ApiType& type, const std::string& value);
 // The C++ type an event's callback crosses as ("const GameEngine::ScriptCallback<...::ContactEvent>*").
 std::string NativeCallbackType(const ApiEvent& event, const Index& index);
@@ -187,8 +198,6 @@ std::string_view CSharpTextResultTypes();
 std::string_view CSharpTextHelper();
 // The C# type of the slot an out parameter or the return value is written to ("byte", "Vector2").
 std::string CSharpSlotType(const ApiType& type, const Index& index);
-// The C# initializer of such a slot: "default", or 0xFFFFFFFFu (Entity.None) for an Entity.
-std::string CSharpSlotDefault(const ApiType& type);
 // The C# literal of a parameter default, or of a constant ("1f", "DeviceType.Keyboard").
 std::string CSharpLiteral(const ApiType& type, std::string_view literal, const Index& index);
 // A reference to a constant of the description ("Kinds.AllLayers"), by its id ("Kinds.kAllLayers").
@@ -202,9 +211,12 @@ std::string_view CSharpThreadRule(ApiThread thread);
 std::string_view CSharpDeliveryRule(ApiDelivery delivery);
 // True when the function is a member of the module's entity view: its first parameter is an Entity in.
 bool IsEntityMember(const ApiFunction& function);
-// "View": the module class's nested view of an entity. "Physics": the Entity property that returns it.
+// "View": the module class's nested view of an entity. "Physics": the extension property of Entity that
+// returns it. "PhysicsEntityExtensions": the static class in namespace GameEngine.Scripting that declares that
+// property.
 std::string_view CSharpViewType();
 std::string CSharpViewProperty(const ApiModule& module);
+std::string CSharpViewExtensionClass(const ApiModule& module);
 // "ContactEventHandler": the delegate an event with the payload `payloadId` calls.
 std::string CSharpHandlerType(const std::string& payloadId, const Index& index);
 // "OnContactBegin": the [UnmanagedCallersOnly] function the native side calls for an event.

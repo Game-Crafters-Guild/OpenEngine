@@ -14,9 +14,6 @@
 #if defined(RENDERING_HAS_VULKAN)
 #include "../Vulkan/VulkanDevice/VulkanDevice.h"
 #endif
-#if defined(RENDERING_HAS_DIRECTX12)
-#include "../DirectX12/D3D12Device.h"
-#endif
 #if defined(RENDERING_HAS_WEBGPU)
 #include "../WebGPU/WebGpuDevice.h"
 #endif
@@ -31,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace GameEngine {
@@ -138,13 +136,13 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
             d.maxAnisotropy = profile.MaterialSamplerAnisotropy;
             return d;
         }
+        case SamplerPreset::LinearRepeatIsotropic:
+            return SamplerDesc::MaterialLinearRepeat("SamplerPreset.LinearRepeatIsotropic");
         case SamplerPreset::kCount:         break;
         }
         assert(false && "ResolveSamplerPreset: kCount is not a preset");
         return SamplerDesc::MaterialLinearRepeat("SamplerPreset.Invalid");
     }
-
-    // StubDevice removed - using proper Vulkan and DirectX implementations
 
     // DeviceFactory implementation
     std::unique_ptr<IDevice> DeviceFactory::CreateDevice(const DeviceDesc& desc) {
@@ -153,45 +151,44 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         // Determine which API to use
         GraphicsAPI targetAPI = desc.preferredAPI;
 
-        // Environment override (GE_GFX_API=vulkan|metal|dx12) so tests and
-        // apps can switch backends without code changes. Wins over the
-        // caller's preference; unknown/unsupported values are ignored.
+        // Environment override (GE_GFX_API=auto|vulkan|metal|webgpu|wgpu). Wins over the
+        // caller's preference; unknown or unbuilt values log a warning and are ignored.
         if (const char* envApi = std::getenv("GE_GFX_API")) {
             std::string requested(envApi);
             std::transform(requested.begin(), requested.end(), requested.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            GraphicsAPI overrideAPI = targetAPI;
-            if (requested == "vulkan") {
-                overrideAPI = GraphicsAPI::Vulkan;
-            } else if (requested == "metal") {
-                overrideAPI = GraphicsAPI::Metal;
-            } else if (requested == "dx12" || requested == "d3d12" || requested == "directx12") {
-                overrideAPI = GraphicsAPI::DirectX12;
-            } else if (requested == "webgpu" || requested == "wgpu") {
-                overrideAPI = GraphicsAPI::WebGPU;
-            }
-            if (overrideAPI != targetAPI) {
-                if (IsAPISupported(overrideAPI)) {
-                    Logger::Log::Info("DeviceFactory: GE_GFX_API override -> {}", requested);
-                    targetAPI = overrideAPI;
-                } else {
-                    Logger::Log::Warning("DeviceFactory: GE_GFX_API requested '{}' but that backend is not built",
-                                         requested);
+            if (!requested.empty() && requested != "auto") {
+                std::optional<GraphicsAPI> overrideAPI;
+                if (requested == "vulkan") {
+                    overrideAPI = GraphicsAPI::Vulkan;
+                } else if (requested == "metal") {
+                    overrideAPI = GraphicsAPI::Metal;
+                } else if (requested == "webgpu" || requested == "wgpu") {
+                    overrideAPI = GraphicsAPI::WebGPU;
+                }
+                if (!overrideAPI.has_value()) {
+                    Logger::Log::Warning(
+                        "DeviceFactory: GE_GFX_API value '{}' is unknown (expected auto, vulkan, metal, webgpu, or wgpu); ignoring",
+                        requested);
+                } else if (*overrideAPI != targetAPI) {
+                    if (IsAPISupported(*overrideAPI)) {
+                        Logger::Log::Info("DeviceFactory: GE_GFX_API override -> {}", requested);
+                        targetAPI = *overrideAPI;
+                    } else {
+                        Logger::Log::Warning("DeviceFactory: GE_GFX_API requested '{}' but that backend is not built",
+                                             requested);
+                    }
                 }
             }
         }
 
         if (targetAPI == GraphicsAPI::Auto) {
-            // Auto-select the best native backend: Metal on Apple (IsAPISupported
-            // is false elsewhere, so this naturally gates to macOS), then Vulkan,
-            // then DirectX12 as the Windows fallback. MoltenVK stays available as
-            // an explicit "Vulkan" pick.
+            // Pick the native backend: Metal on Apple, then Vulkan, then
+            // WebGPU. MoltenVK stays an explicit Vulkan pick.
             if (IsAPISupported(GraphicsAPI::Metal)) {
                 targetAPI = GraphicsAPI::Metal;
             } else if (IsAPISupported(GraphicsAPI::Vulkan)) {
                 targetAPI = GraphicsAPI::Vulkan;
-            } else if (IsAPISupported(GraphicsAPI::DirectX12)) {
-                targetAPI = GraphicsAPI::DirectX12;
             } else if (IsAPISupported(GraphicsAPI::WebGPU)) {
                 // wasm builds compile only the WebGPU backend.
                 targetAPI = GraphicsAPI::WebGPU;
@@ -208,15 +205,6 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
                 return std::make_unique<VulkanDevice>();
             #else
                 Logger::Log::Error("DeviceFactory: Vulkan backend is disabled in this build");
-                return nullptr;
-            #endif
-
-            case GraphicsAPI::DirectX12:
-            #if defined(RENDERING_HAS_DIRECTX12)
-
-                return std::make_unique<D3D12Device>();
-            #else
-                Logger::Log::Error("DeviceFactory: DirectX 12 backend is disabled in this build");
                 return nullptr;
             #endif
 
@@ -248,10 +236,6 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         // Report available APIs based on build flags
 #if defined(RENDERING_HAS_VULKAN)
         apis.push_back(GraphicsAPI::Vulkan);
-#endif
-
-#if defined(RENDERING_HAS_DIRECTX12)
-        apis.push_back(GraphicsAPI::DirectX12);
 #endif
 
 #if defined(RENDERING_HAS_METAL)
@@ -357,6 +341,23 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         UpdateDescriptorSetBatch(set, std::span<const DescriptorSetUpdate>(updates.data(), writes.size()));
     }
 
+    DescriptorSetUpdate& IDevice::ReusedBindingUpdate(uint32_t binding, uint32_t arrayElement, DescriptorType type)
+    {
+        // One update per thread, because parallel recording writes sets concurrently. Clear keeps the storage.
+        thread_local DescriptorSetUpdate update;
+        update.binding = binding;
+        update.arrayElement = arrayElement;
+        update.type = type;
+        update.buffers.clear();
+        update.textures.clear();
+        update.textureViews.clear();
+        update.samplers.clear();
+        update.bufferOffsets.clear();
+        update.bufferRanges.clear();
+        update.accelerationStructures.clear();
+        return update;
+    }
+
     void IDevice::AgeCachedDescriptorSets()
     {
         std::vector<DescriptorSetHandle> expired;
@@ -422,30 +423,50 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
                 cb(this);
     }
 
-    void IDevice::RegisterDeviceRebuiltCallback(const char* id, std::function<void(IDevice*)> callback)
+    ScopedSubscription IDevice::RegisterDeviceRebuiltCallback(std::function<void(IDevice*)> callback)
     {
-        if (!id || !id[0] || !callback)
-            return;
-        std::lock_guard<std::mutex> lock(m_DeviceRebuiltCallbackMutex);
-        for (const auto& [existingId, cb] : m_DeviceRebuiltCallbacks)
-            if (existingId == id)
-                return;
-        m_DeviceRebuiltCallbacks.emplace_back(id, std::move(callback));
+        if (!callback)
+            return {};
+        DeviceRebuiltCallbacks* const block = m_DeviceRebuiltCallbacks.get();
+        uint64_t handle = 0;
+        {
+            std::lock_guard<std::mutex> lock(block->Mutex);
+            handle = block->NextHandle++;
+            block->Entries.push_back({handle, std::move(callback)});
+        }
+        return ScopedSubscription(m_DeviceRebuiltCallbacks, [block, handle]() {
+            std::lock_guard<std::mutex> lock(block->Mutex);
+            std::erase_if(block->Entries,
+                          [handle](const DeviceRebuiltCallbacks::Entry& entry) { return entry.Handle == handle; });
+        });
     }
 
     void IDevice::InvokeDeviceRebuiltCallbacks()
     {
-        // Copy under the lock, invoke outside it: the callbacks are kept (a device
-        // can be rebuilt again), and a consumer must be free to re-register or
-        // touch device state without deadlocking on the registration mutex.
-        std::vector<std::pair<std::string, std::function<void(IDevice*)>>> callbacks;
+        // Walk a copy of the handles and look each one up again before its call, so a registration reset
+        // during the invoke is not called. Each call runs on a copy outside the lock: a callback may
+        // register, reset or touch device state without a deadlock.
+        DeviceRebuiltCallbacks& block = *m_DeviceRebuiltCallbacks;
+        std::vector<uint64_t> handles;
         {
-            std::lock_guard<std::mutex> lock(m_DeviceRebuiltCallbackMutex);
-            callbacks = m_DeviceRebuiltCallbacks;
+            std::lock_guard<std::mutex> lock(block.Mutex);
+            handles.reserve(block.Entries.size());
+            for (const DeviceRebuiltCallbacks::Entry& entry : block.Entries)
+                handles.push_back(entry.Handle);
         }
-        for (auto& [id, cb] : callbacks)
-            if (cb)
-                cb(this);
+        for (const uint64_t handle : handles)
+        {
+            std::function<void(IDevice*)> callback;
+            {
+                std::lock_guard<std::mutex> lock(block.Mutex);
+                const auto entry = std::find_if(block.Entries.begin(), block.Entries.end(),
+                                                [handle](const DeviceRebuiltCallbacks::Entry& candidate) { return candidate.Handle == handle; });
+                if (entry == block.Entries.end())
+                    continue;
+                callback = entry->Callback;
+            }
+            callback(this);
+        }
     }
 
     GraphicsPipelineId IDevice::InternGraphicsPipeline(const GraphicsPipelineDesc& desc)
@@ -594,7 +615,15 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         if (dispatcher.Dispatch)
             next = std::make_shared<const PipelineBuildDispatcher>(std::move(dispatcher));
         std::lock_guard lock(m_PipelineBuildDispatcherMutex);
+        m_HasPipelineBuildDispatcher.store(next != nullptr, std::memory_order_relaxed);
         m_PipelineBuildDispatcher = std::move(next);
+    }
+
+    bool IDevice::BuildsPipelineRequestsOffCallingThread() const
+    {
+        // Takes no lock: the declare of every frame calls it.
+        return GetCapabilities().supportsMultithreadedResourceCreation &&
+               m_HasPipelineBuildDispatcher.load(std::memory_order_relaxed);
     }
 
     PipelineBuildState IDevice::RequestPipelineBuild(const PipelineBuildRequest& request)
@@ -636,9 +665,9 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         PipelineBuildRequest job = request;
         job.Ticket = ticket;
         job.InvalidationEpoch = invalidationEpoch;
-        // The job holds the table, not the device: it may run or be destroyed
-        // after the device is gone, and then its claim fails (Shutdown cancelled
-        // the row) before anything of the device is reached.
+        // The job shares the table and keeps the device only as `this`, reached after
+        // a successful claim. At shutdown the table cancels unclaimed rows and waits for
+        // claimed builds (Quiesce), so a job that runs after the device is gone claims nothing.
         std::shared_ptr<PipelineBuildTable> builds = m_PipelineBuilds;
         // Fires when the last copy of the job is destroyed. After the job ran
         // its ticket no longer names a queued request and this does nothing;

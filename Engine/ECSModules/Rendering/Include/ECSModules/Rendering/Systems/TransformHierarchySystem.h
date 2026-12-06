@@ -6,6 +6,7 @@
 #include "Types/Types.h"
 
 #include <array>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <vector>
@@ -13,6 +14,8 @@
 namespace GameEngine { namespace Components { struct Transform; struct WorldTransform; struct Parent; } }
 
 namespace GameEngine { namespace Engine::Renderer {
+
+struct TransformHierarchySlot;
 
 // Computes world-space transforms (WorldTransform) from local Transform + Parent
 // hierarchy. See docs/scripting/transform-hierarchy.mdx for the component contract.
@@ -38,6 +41,10 @@ namespace GameEngine { namespace Engine::Renderer {
 // covered by the ancestor's walk), and those disjoint subtrees propagate in
 // parallel when there are enough of them. A root without a Parent component
 // is written by the flat pass and only read here, as its children's parent.
+//
+// A direct writer that runs after Update moves a root after its children were
+// composed. ResolveMovedRoots, run by TransformHierarchyLateSystem after those
+// writers, walks the subtrees of the roots whose Version moved in the same frame.
 class TransformHierarchySystem : public ECS::ISystem {
 public:
     TransformHierarchySystem();
@@ -46,9 +53,17 @@ public:
     // entity is a cached node, nothing takes the flat pass and subtrees
     // propagate one after another.
     explicit TransformHierarchySystem(bool forceSerial);
+    // Puts this system in `slot`, where its TransformHierarchyLateSystem finds it.
+    explicit TransformHierarchySystem(std::shared_ptr<TransformHierarchySlot> slot);
+    ~TransformHierarchySystem() override;
 
     const char* GetName() const override { return "TransformHierarchySystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
+
+    /// Recomposes the cached subtrees of the roots whose WorldTransform Version moved since their children
+    /// composed against it. Does nothing when the world, a cached node or a Parent edge changed since the
+    /// last Update.
+    void ResolveMovedRoots(ECS::World& world);
 
     // Lightweight diagnostics used by correctness/performance regression
     // tests and GE_HIER_PROFILE validation.
@@ -57,6 +72,9 @@ public:
     // Entities the last flat pass visited (the chunks its Changed<Transform>
     // gate let through).
     size_t GetLastFlatResolvedCount() const { return m_LastFlatCount; }
+    // Root rows the last ResolveMovedRoots read: the chunks its Changed<WorldTransform> gate let through, or
+    // every root with the change filter off.
+    size_t GetLastLateReadCount() const { return m_LastLateReadCount; }
 
 private:
     struct Node {
@@ -101,6 +119,13 @@ private:
                           const Components::WorldTransform* readWorlds, std::size_t chunkCount,
                           bool feedOn, bool recordRoots);
     bool HasParentColumnChange(ECS::World& world, uint64 entryVersion);
+    // True when a cached node's Parent handle differs from its Parent component. O(Parent-holders).
+    bool HasCachedParentEdit(ECS::World& world) const;
+    // True when the cache that the last Update left still describes the world: the same world, every
+    // node at its captured addresses, and no Parent edit since that Update.
+    bool IsCacheCurrentSinceUpdate(ECS::World& world) const;
+    // Queues the subtree of `entity` when it is a root without a Parent component whose Version moved.
+    void RecordMovedRoot(ECS::EntityHandle entity, const Components::WorldTransform& worldTransform);
     // After a structural change that edited no Parent column: true when the
     // cached topology still describes the world, so no rebuild is owed. Every
     // node is alive, with its Transform and WorldTransform at the addresses it
@@ -135,7 +160,10 @@ private:
     void PropagateRootChunk(std::span<const size_t> roots, size_t begin, size_t end, size_t chunk);
 
     bool m_ForceSerial = false; // test seam only; path selection is data-driven
+    // Where TransformHierarchyLateSystem finds this system; null when nothing schedules a late pass.
+    std::shared_ptr<TransformHierarchySlot> m_Slot;
     size_t m_LastFlatCount = 0; // entities processed by the last flat pass (profiling)
+    size_t m_LastLateReadCount = 0;
     size_t m_LastPropagatedNodeCount = 0;
     size_t m_TopologyBuildCount = 0;
 
@@ -160,6 +188,8 @@ private:
     ECS::ChangeGate m_ParentGate;
     bool m_ParentGateValid = false;
     ECS::ChangeGate m_TransformGate;
+    // The version after the flat pass of the last Update: ResolveMovedRoots reads only the root chunks stamped since.
+    ECS::ChangeGate m_MovedRootGate;
     bool m_TransformGateValid = false;
     std::size_t m_TopologyStructuralVersion = 0;
     bool m_TopologyValid = false;

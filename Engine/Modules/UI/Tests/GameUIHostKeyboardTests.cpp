@@ -38,6 +38,7 @@
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
 #include "Components/UI/UIDocument.h"
+#include "FileSystem/FileReadQueue.h"
 #include "UI/Registration/ElementRegistration.h"
 
 using namespace GameEngine;
@@ -341,10 +342,11 @@ TEST(GameUIHostKeyboardTests, FocusDoesNotSurviveTheDocumentThatHeldIt)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto dir = std::filesystem::temp_directory_path() / "gameui_host_focus_lifetime";
     std::filesystem::create_directories(dir);
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(dir, &pool));
+    ASSERT_TRUE(assets.Initialize(dir, &readQueue));
     const GUID layout = RegisterHudLayout(assets, dir);
     ASSERT_FALSE(layout.IsNull());
 
@@ -386,10 +388,11 @@ TEST(GameUIHostKeyboardTests, FocusDoesNotSurviveTheEntityThatCarriedTheDocument
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto dir = std::filesystem::temp_directory_path() / "gameui_host_focus_entity_destroyed";
     std::filesystem::create_directories(dir);
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(dir, &pool));
+    ASSERT_TRUE(assets.Initialize(dir, &readQueue));
     const GUID layout = RegisterHudLayout(assets, dir);
     ASSERT_FALSE(layout.IsNull());
 

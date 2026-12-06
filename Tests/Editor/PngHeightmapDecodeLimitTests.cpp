@@ -9,6 +9,7 @@
 #include "TerrainECS/TerrainService.h"
 
 #include "../TestTempDir.h"
+#include "SharedEditorEngineTest.h"
 
 #include <array>
 #include <filesystem>
@@ -49,6 +50,7 @@ class PngHeightmapDecodeLimitTests : public ::testing::Test
 
     static void TearDownTestSuite()
     {
+        EditorTesting::UnmountAssetSource("pngheightmaplimit");
         std::error_code ec;
         std::filesystem::remove_all(s_Root, ec);
     }

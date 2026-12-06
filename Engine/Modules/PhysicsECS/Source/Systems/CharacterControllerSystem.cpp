@@ -99,7 +99,7 @@ void CharacterControllerSystem::Update(ECS::World& world, float32 deltaTime)
                       desc.layer = (cc.motor == Physics::CharacterMotor::Dynamic)
                                        ? Physics::Layers::Dynamic
                                        : Physics::Layers::Kinematic;
-                      desc.userData = static_cast<uint64>(e.id);
+                      desc.userData = e.Bits();
 
                       cc.character = pw->CreateCharacter(desc);
                       cc.initialized = cc.character.IsValid();

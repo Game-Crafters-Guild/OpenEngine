@@ -92,8 +92,9 @@ void main() {
 	    // main view / cascade 0, tight for distant cascades — SCALE-11). It
 	    // wraps the deformed extent, so it applies after the material's margin.
 	    float radius = DeformedCullRadius(instance);
-	    vec3 center = ge_SectorRelativePoint(instance.boundingCenter, instance.sectorPacked0,
-	                                      instance.sectorPacked1, cullingData.originSector);
+	    vec3 center = ge_SectorRelativePoint(instance.boundingCenter,
+	                                      ge_UnpackInstanceSector(instance.sectorPacked0, instance.sectorPacked1),
+	                                      cullingData.originSector);
 	    for (uint c = 0u; c < kViewCount; ++c) {
 	        bool isVisible = !SphereOutsideFrustum(
 	            center,

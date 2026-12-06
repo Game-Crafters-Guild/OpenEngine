@@ -107,6 +107,12 @@ bool ViewHasPhaseB(ViewDeclare& d)
 }
 } // namespace
 
+HZBBuildNode::~HZBBuildNode()
+{
+    if (m_Device && m_DepthSampler.IsValid())
+        m_Device->DestroySampler(m_DepthSampler);
+}
+
 bool HZBBuildNode::Initialize(std::string nodeId, std::string nodeJson, std::string* /*outError*/)
 {
     m_Id = std::move(nodeId);
@@ -163,11 +169,9 @@ void HZBBuildNode::DeclareForView(ViewDeclare& d)
                   : !ViewHasPhaseB(d))
         return;
 
-    // Source depth: a single-sample R32F resolved depth (View.DepthResolved by
-    // default) — it carries UnorderedAccess so it can be read as a storage
-    // image, matching the pyramid's storage-only binding layout. Falls back to
-    // the effective resolved depth value on the ViewDeclare when the key is
-    // unpublished.
+    // The source is View.DepthResolved (D32 at one sample, an R32F resolve under MSAA), or the
+    // ViewDeclare's resolved depth when the key is unpublished. Both builds sample it: a depth
+    // format has no storage usage.
     RenderGraph::RGTexture depth = d.ResolveTexture(m_InputKey);
     if (!depth.IsValid())
         depth = d.ViewDepthResolved;
@@ -201,29 +205,36 @@ void HZBBuildNode::DeclareForView(ViewDeclare& d)
         return;
     d.PublishTexture(m_OutputKey, hzb);
 
+    // The phase-B cull is the only reader of the occlusion pyramid in the engine's pipelines.
+    // Skip the build when phase B will not run for this view and pyramid.
+    GPUCullingPipeline* cull = d.Services.GetGPUCullingPipeline();
+    if (!m_Nearest && cull && !cull->WillRunOcclusionCullPass(d.Frame, d.View.id, hzb, levels))
+        return;
+
     if (BuildsWithSpd(w, h))
         DeclareSpdBuild(d, depth, hzb, w, h, levels);
     else
         DeclareChainBuild(d, depth, hzb, w, h, levels, m_Nearest ? kReduceMax : kReduceMin);
 }
 
-void HZBBuildNode::RequestPausedViewPipelines(const PausedViewPrewarm& prewarm)
+void HZBBuildNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
     // The gates of DeclareForView, with the occlusion slice that the view reserves once unpaused. The
     // depth source has the view's render extent.
-    IDevice* device = prewarm.Services.GetDevice();
+    IDevice* device = ahead.Services.GetDevice();
     if (!device)
         return;
     LoadShaders(device);
-    if (!m_PipelineId.IsValid() || prewarm.RenderWidth == 0u || prewarm.RenderHeight == 0u)
+    if (!m_PipelineId.IsValid() || ahead.RenderWidth == 0u || ahead.RenderHeight == 0u)
         return;
     const bool consumed =
-        m_Nearest ? prewarm.Services.GetEffectivePostProcessSettings(prewarm.View.id, prewarm.View.worldId).IsSSSRActive()
-                  : prewarm.ReservesOcclusionSliceOnceUnpaused();
+        m_Nearest ? ahead.Services.GetEffectivePostProcessSettings(ahead.View.id, ahead.View.worldId).IsSSSRActive()
+                  : ahead.ReservesOcclusionSliceOnceUnpaused();
     if (!consumed)
         return;
-    if (!BuildsWithSpd(prewarm.RenderWidth, prewarm.RenderHeight))
+    if (!BuildsWithSpd(ahead.RenderWidth, ahead.RenderHeight))
     {
+        device->RequestComputePipeline(m_FromDepthPipelineId);
         device->RequestComputePipeline(m_PipelineId);
         return;
     }
@@ -247,7 +258,7 @@ void HZBBuildNode::DeclareChainBuild(ViewDeclare& d, RenderGraph::RGTexture dept
         d.PassName((m_PassStem + ".Mip0").c_str()).c_str(), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
-            p.Read(depth, RenderGraph::RGTextureRead::Storage);
+            p.Read(depth, RenderGraph::RGTextureRead::Sampled);
             p.Write(hzb, RenderGraph::RGTextureWrite::Storage,
                     RenderGraph::RGRange{.BaseMip = 0u, .MipCount = 1u});
         },
@@ -265,13 +276,17 @@ void HZBBuildNode::DeclareChainBuild(ViewDeclare& d, RenderGraph::RGTexture dept
                 return;
 
             const DescriptorWrite writes[] = {
-                {.Binding = m_SrcBinding, .Type = DescriptorType::StorageImage, .Texture = depthTex},
-                {.Binding = m_DstBinding, .Type = DescriptorType::StorageImage, .View = dstView}};
-            const DescriptorSetHandle ds = dev->GetOrCreateDescriptorSet(m_Set0Layout, writes, "HZBBuild.Mip0.Set0");
+                {.Binding = m_FromDepthBindings.Src,
+                 .Type = DescriptorType::CombinedImageSampler,
+                 .Texture = depthTex,
+                 .Sampler = m_DepthSampler},
+                {.Binding = m_FromDepthBindings.Dst, .Type = DescriptorType::StorageImage, .View = dstView}};
+            const DescriptorSetHandle ds =
+                dev->GetOrCreateDescriptorSet(m_FromDepthSet0Layout, writes, "HZBBuild.Mip0.Set0");
             if (!ds.IsValid())
                 return;
 
-            PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(m_PipelineId);
+            PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(m_FromDepthPipelineId);
             if (!pipe.IsValid())
                 return;
             cl->SetPipeline(pipe);
@@ -314,8 +329,8 @@ void HZBBuildNode::DeclareChainBuild(ViewDeclare& d, RenderGraph::RGTexture dept
                     return;
 
                 const DescriptorWrite writes[] = {
-                    {.Binding = m_SrcBinding, .Type = DescriptorType::StorageImage, .View = srcView},
-                    {.Binding = m_DstBinding, .Type = DescriptorType::StorageImage, .View = dstView}};
+                    {.Binding = m_ReduceBindings.Src, .Type = DescriptorType::StorageImage, .View = srcView},
+                    {.Binding = m_ReduceBindings.Dst, .Type = DescriptorType::StorageImage, .View = dstView}};
                 const DescriptorSetHandle ds =
                     dev->GetOrCreateDescriptorSet(m_Set0Layout, writes, "HZBBuild.Reduce.Set0");
                 if (!ds.IsValid())
@@ -346,7 +361,7 @@ void HZBBuildNode::DeclareSpdBuild(ViewDeclare& d, RenderGraph::RGTexture depth,
         d.PassName((m_PassStem + ".SPD").c_str()).c_str(), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
-            p.Read(depth, RenderGraph::RGTextureRead::Storage);
+            p.Read(depth, RenderGraph::RGTextureRead::Sampled);
             p.Write(hzb, RenderGraph::RGTextureWrite::Storage,
                     RenderGraph::RGRange{.BaseMip = 0u, .MipCount = tileMips});
         },
@@ -362,7 +377,10 @@ void HZBBuildNode::DeclareSpdBuild(ViewDeclare& d, RenderGraph::RGTexture depth,
                 return;
 
             DescriptorWrite writes[2u + kSpdTileMipArrayCount] = {
-                {.Binding = m_SpdDepthBinding, .Type = DescriptorType::StorageImage, .Texture = depthTex},
+                {.Binding = m_SpdDepthBinding,
+                 .Type = DescriptorType::CombinedImageSampler,
+                 .Texture = depthTex,
+                 .Sampler = m_DepthSampler},
                 {.Binding = m_SpdMip0Binding, .Type = DescriptorType::StorageImage, .View = mip0View}};
             for (uint32_t i = 0; i < kSpdTileMipArrayCount; ++i)
             {
@@ -471,7 +489,7 @@ void HZBBuildNode::DeclareSpdBuild(ViewDeclare& d, RenderGraph::RGTexture depth,
         });
 }
 
-bool HZBBuildNode::TryCompileSlangChainShader(ShaderSourceKind kind, ShaderPackage& outPkg)
+bool HZBBuildNode::TryCompileSlangChainShader(ShaderSourceKind kind, bool fromDepth, ShaderPackage& outPkg)
 {
     std::string src;
     try
@@ -498,7 +516,7 @@ bool HZBBuildNode::TryCompileSlangChainShader(ShaderSourceKind kind, ShaderPacka
     }
 
     ShaderProgramCompileRequest req{};
-    req.debugName = "hzb_build.slang";
+    req.debugName = fromDepth ? "hzb_build.slang(from depth)" : "hzb_build.slang";
     const std::filesystem::path srcPath(src);
     req.baseDirectory = srcPath.parent_path();
     req.readOnlyCacheRoots = cacheRoots.ReadOnly;
@@ -506,6 +524,8 @@ bool HZBBuildNode::TryCompileSlangChainShader(ShaderSourceKind kind, ShaderPacka
     ShaderStageCompileSpec spec{};
     spec.stage = "cs";
     spec.sourcePath = srcPath;
+    if (fromDepth)
+        spec.defines.push_back("HZB_BUILD_FROM_DEPTH");
     req.stages.push_back(std::move(spec));
 
     ShaderProgramCompileResult res{};
@@ -528,30 +548,51 @@ void HZBBuildNode::LoadShaders(IDevice* device)
         return;
     m_LoadAttempted = true;
 
+    // The chain runs only with both builds: without its mip-0 build it reduces an unwritten mip 0.
+    const ComputePipelineId fromDepthId = LoadChainShader(device, true, m_FromDepthSet0Layout, m_FromDepthBindings);
+    if (!fromDepthId.IsValid())
+        return;
+    const ComputePipelineId reduceId = LoadChainShader(device, false, m_Set0Layout, m_ReduceBindings);
+    if (!reduceId.IsValid())
+        return;
+    m_Device = device;
+    m_DepthSampler = device->CreateSampler(SamplerDesc::PointClamp("HZBBuild.DepthSampler"));
+    if (!m_DepthSampler.IsValid())
+    {
+        LOG_WARNING("HZBBuildNode: failed to create the depth sampler; the pyramid is not built");
+        return;
+    }
+    m_FromDepthPipelineId = fromDepthId;
+    m_PipelineId = reduceId;
+
+    LoadSpdShader(device);
+}
+
+ComputePipelineId HZBBuildNode::LoadChainShader(IDevice* device, bool fromDepth, DescriptorSetLayoutDesc& outLayout,
+                                                ChainBindings& outBindings)
+{
+    const char* pkgPath = fromDepth ? "Shaders/hzb_build_from_depth.shaderpkg" : "Shaders/hzb_build.shaderpkg";
     ShaderPackage pkg{};
     bool haveSlangPkg = false;
     if (ShaderCompileService::IsSlangLaneEnabled())
-        haveSlangPkg = TryCompileSlangChainShader(device->PreferredShaderSource(), pkg);
+        haveSlangPkg = TryCompileSlangChainShader(device->PreferredShaderSource(), fromDepth, pkg);
 
     std::string loadErr;
-    if (!haveSlangPkg && !LoadShaderPkg("Shaders/hzb_build.shaderpkg", device->PreferredShaderSource(), pkg, &loadErr))
+    if (!haveSlangPkg && !LoadShaderPkg(pkgPath, device->PreferredShaderSource(), pkg, &loadErr))
     {
-        LOG_WARNING("HZBBuildNode: failed to load Shaders/hzb_build.shaderpkg: {}", loadErr);
-        return;
+        LOG_WARNING("HZBBuildNode: failed to load {}: {}; no HZB pyramid is built, by the SPD path either",
+                    pkgPath, loadErr);
+        return {};
     }
     auto itCs = pkg.stageBytes.find("cs");
     if (itCs == pkg.stageBytes.end() || itCs->second.empty())
     {
-        LOG_WARNING("HZBBuildNode: hzb_build.shaderpkg missing cs stage");
-        return;
+        LOG_WARNING("HZBBuildNode: {} missing cs stage; no HZB pyramid is built, by the SPD path either", pkgPath);
+        return {};
     }
 
-    // Resolve the two storage-image binding indices from the shader's reflected
-    // meta by name, so a layout edit in hzb_build.comp stays in lockstep with
-    // the C++ binds. Only the INDEX is trusted from reflection — the descriptor
-    // type is written explicitly (kStorageImage(4)/kCombinedImageSampler(5) do
-    // not line up with DescriptorType), and a reflection miss falls back to the
-    // GLSL literal with a warning.
+    // The indices come from this build's reflected meta by name; a miss falls back to the GLSL literal.
+    // The descriptor types are written here: the reflected type codes do not match DescriptorType.
     auto resolveBinding = [&](const char* name, uint32_t fallback) -> uint32_t {
         uint32_t binding = fallback;
         DescriptorType reflectedType{};
@@ -564,43 +605,48 @@ void HZBBuildNode::LoadShaders(IDevice* device)
         }
         return binding;
     };
-    m_SrcBinding = resolveBinding("uSrc", 0u);
-    m_DstBinding = resolveBinding("uDst", 1u);
+    outBindings.Src = resolveBinding("uSrc", 0u);
+    outBindings.Dst = resolveBinding("uDst", 1u);
 
-    // Explicit set-0 layout: source (readonly storage image) + dest (writeonly
-    // storage image), each at its reflected binding index. Matches hzb_build.comp.
-    m_Set0Layout = DescriptorSetLayoutDesc{};
-    m_Set0Layout.debugName = "HZBBuild_SetLayout";
-    for (uint32_t binding : {m_SrcBinding, m_DstBinding})
+    // Explicit set-0 layout at the reflected binding indices, as hzb_build.comp declares it: the
+    // source is the sampled depth (fromDepth) or a readonly r32f storage mip; the dest is a
+    // writeonly r32f storage mip.
+    outLayout = DescriptorSetLayoutDesc{};
+    outLayout.debugName = fromDepth ? "HZBBuildFromDepth_SetLayout" : "HZBBuild_SetLayout";
+    for (uint32_t binding : {outBindings.Src, outBindings.Dst})
     {
         DescriptorBinding b{};
         b.binding = binding;
-        b.type = DescriptorType::StorageImage;
         b.count = 1u;
         b.shaderStages = kShaderStageCompute;
-        // hzb_build.comp declares both images r32f, src readonly. WebGPU bakes
-        // format and access into the layout and rejects a mismatch outright.
-        b.storageTexelFormat = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
-        b.storageReadOnly = (binding == m_SrcBinding);
-        m_Set0Layout.bindings.push_back(b);
+        if (fromDepth && binding == outBindings.Src)
+        {
+            b.type = DescriptorType::CombinedImageSampler;
+        }
+        else
+        {
+            // WebGPU bakes storage format and access into the layout and rejects a mismatch outright.
+            b.type = DescriptorType::StorageImage;
+            b.storageTexelFormat = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
+            b.storageReadOnly = (binding == outBindings.Src);
+        }
+        outLayout.bindings.push_back(b);
     }
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(itCs->second));
-    cd.DescriptorSetLayouts.push_back(device->InternDescriptorSetLayout(m_Set0Layout));
+    cd.DescriptorSetLayouts.push_back(device->InternDescriptorSetLayout(outLayout));
     cd.PushConstants.Size = sizeof(HzbBuildPC);
     cd.PushConstants.StageMask = kShaderStageCompute;
-    cd.DebugName = "HZBBuild";
-    m_PipelineId = device->InternComputePipeline(std::move(cd));
-
-    LoadSpdShader(device);
+    cd.DebugName = fromDepth ? "HZBBuildFromDepth" : "HZBBuild";
+    return device->InternComputePipeline(std::move(cd));
 }
 
 void HZBBuildNode::LoadSpdShader(IDevice* device)
 {
     // Two-dispatch variant; a load failure leaves the pipeline ids invalid and
     // the node on the per-mip chain. Only binding INDICES are trusted from
-    // reflection (see LoadShaders); types and array counts are authored here
+    // reflection (see LoadChainShader); types and array counts are authored here
     // to match the shaders.
 
     // Device gate: the finalize shader's static LDS exceeds Vulkan's
@@ -644,11 +690,11 @@ void HZBBuildNode::LoadSpdShader(IDevice* device)
         }
         return binding;
     };
-    const auto addBinding = [](DescriptorSetLayoutDesc& layout, uint32_t binding,
+    const auto addBinding = [](DescriptorSetLayoutDesc& layout, uint32_t binding, DescriptorType type,
                                uint32_t count) {
         DescriptorBinding b{};
         b.binding = binding;
-        b.type = DescriptorType::StorageImage;
+        b.type = type;
         b.count = count;
         b.shaderStages = kShaderStageCompute;
         layout.bindings.push_back(b);
@@ -666,14 +712,15 @@ void HZBBuildNode::LoadSpdShader(IDevice* device)
     m_SpdMipsBinding = resolveBinding(tilePkg, "uMips", 2u);
     m_SpdSet0Layout = DescriptorSetLayoutDesc{};
     m_SpdSet0Layout.debugName = "HZBBuildSPD_SetLayout";
-    addBinding(m_SpdSet0Layout, m_SpdDepthBinding, 1u);
-    addBinding(m_SpdSet0Layout, m_SpdMip0Binding, 1u);
-    addBinding(m_SpdSet0Layout, m_SpdMipsBinding, kSpdTileMipArrayCount);
+    addBinding(m_SpdSet0Layout, m_SpdDepthBinding, DescriptorType::CombinedImageSampler, 1u);
+    addBinding(m_SpdSet0Layout, m_SpdMip0Binding, DescriptorType::StorageImage, 1u);
+    addBinding(m_SpdSet0Layout, m_SpdMipsBinding, DescriptorType::StorageImage, kSpdTileMipArrayCount);
 
     m_SpdFinalizeMipsBinding = resolveBinding(finalizePkg, "uMips", 0u);
     m_SpdFinalizeSet0Layout = DescriptorSetLayoutDesc{};
     m_SpdFinalizeSet0Layout.debugName = "HZBBuildSPDFinalize_SetLayout";
-    addBinding(m_SpdFinalizeSet0Layout, m_SpdFinalizeMipsBinding, kSpdFinalizeMipArrayCount);
+    addBinding(m_SpdFinalizeSet0Layout, m_SpdFinalizeMipsBinding, DescriptorType::StorageImage,
+               kSpdFinalizeMipArrayCount);
 
     auto tileCs = tilePkg.stageBytes.find("cs");
     ComputePipelineDesc cd{};

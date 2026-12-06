@@ -94,6 +94,35 @@ TEST(StructParser, ExtractsCommaSeparatedDeclarators)
     EXPECT_EQ((std::vector<std::string>{"A", "B", "Cc"}), Names(ParseOne(src, "C")));
 }
 
+TEST(StructParser, SkipsADeclaratorWhoseNameIsQualified)
+{
+    // `Outer::Count` names a member of another class, so it is no field of this struct.
+    const char* src = "namespace GameEngine::Components {\n"
+                      "struct Q {\n"
+                      "    float X;\n"
+                      "    int32 Outer::Count;\n"
+                      "};\n"
+                      "}";
+    EXPECT_EQ((std::vector<std::string>{"X"}), Names(ParseOne(src, "Q")));
+}
+
+// A vertical tab and a form feed are C++ white space: around a type, a name, an extent or an initializer they go.
+TEST(StructParser, ReadsAFieldBetweenVerticalTabsAndFormFeeds)
+{
+    const char* src = "namespace GameEngine::Components {\n"
+                      "struct W {\n"
+                      "    \vfloat\fGain\v=\f1.5f\v;\n"
+                      "    \fint32\vSlots[\f4\v];\n"
+                      "};\n"
+                      "}";
+    const ParsedStruct s = ParseOne(src, "W");
+    EXPECT_EQ((std::vector<std::string>{"Gain", "Slots"}), Names(s));
+    EXPECT_EQ("float", Field(s, "Gain").Type);
+    EXPECT_EQ("1.5f", Field(s, "Gain").Initializer.value_or(""));
+    EXPECT_EQ("int32", Field(s, "Slots").Type);
+    EXPECT_EQ("4", Field(s, "Slots").ArrayExtent.value_or(""));
+}
+
 TEST(StructParser, FlagsUnexpandedFieldInjectionMacro)
 {
     // A bare ALL-CAPS macro token injects fields the scanner can't see -> recorded so the

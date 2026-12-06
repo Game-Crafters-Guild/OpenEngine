@@ -12,14 +12,9 @@
 #include <string>
 #include <vector>
 
-namespace JobSystem
+namespace GameEngine::FileSystem
 {
-class WorkStealingThreadPool;
-}
-
-namespace GameEngine
-{
-class AssetIOService;
+class FileReadQueue;
 }
 
 namespace GameEngine::PageStreaming
@@ -42,10 +37,10 @@ struct GeneratedPagePlanes
     std::function<bool(const PageAddress& address, std::span<const std::span<uint8>> planes)> Fill;
 };
 
-/// Where one field's pages come from: a cooked store (read through the asset reader threads), a
-/// generated provider (evaluated on Background jobs), the planes of one lattice that a bake writes
-/// while they are read (read on Background jobs) or generated planes (filled and encoded on Background
-/// jobs). Exactly one of Store, Generated, Planes and GeneratedPlanes is set.
+/// Where one field's pages come from: a cooked store (read on the fetcher's file read queue and decoded
+/// on Background jobs), a generated provider (evaluated on Background jobs), the planes of one lattice
+/// that a bake writes while they are read (read on Background jobs) or generated planes (filled and
+/// encoded on Background jobs). Exactly one of Store, Generated, Planes and GeneratedPlanes is set.
 struct PageSource
 {
     std::shared_ptr<const PageStoreReader> Store;
@@ -87,6 +82,7 @@ PageFetchOutcome FetchPage(const PageSource& source, const PageAddress& address)
 struct PageFetchTag
 {
     uint32 Stream = 0;
+    uint32 Field = 0; ///< its stream's field, whose share of the loads in flight it holds until it ends
     uint64 Epoch = 0;
     uint64 SourceVersion = 0;
     bool Cpu = false; ///< started for the CPU's pages
@@ -99,16 +95,16 @@ struct FinishedPageFetch
     PageFetchOutcome Outcome;
 };
 
-/// Fetches pages off the calling thread and returns each outcome once, through Finished: a store page
-/// on `io`'s reader threads at High priority, then a Background job of `pool`; any other page (every
-/// page without `io`) on a Background job, inline without a pool. Called on one thread at a time.
+/// Fetches pages and returns each outcome once, through Finished. With a file read queue, every page
+/// runs on Background jobs of the queue's pool, and a store page is read on the queue first. With no
+/// queue, every page is fetched inline on the calling thread. Called on one thread at a time.
 class PageFetcher
 {
 public:
+    /// `reads`: the file read queue (with the job pool it runs on), or null for inline fetches.
     /// `loadsInFlight`: the most fetches the owner keeps in flight. The fetcher sizes its lists for
-    /// them once and keeps as many buffers that Reuse gives back, so a store page that streams in
-    /// again allocates no fetch state and no payload.
-    PageFetcher(JobSystem::WorkStealingThreadPool* pool, AssetIOService* io, uint32 loadsInFlight);
+    /// them once, so a page that streams in again allocates no fetch state.
+    PageFetcher(FileSystem::FileReadQueue* reads, uint32 loadsInFlight);
     /// The fetches still in flight end on their own threads; their outcomes are dropped.
     ~PageFetcher();
 
@@ -116,21 +112,17 @@ public:
     PageFetcher& operator=(const PageFetcher&) = delete;
 
     /// Starts fetching page `address` of `source`. A set `cancel` ends the fetch with an error and no
-    /// bytes. Its outcome comes out of a later Finished exactly once, also when its read or decode is
-    /// dropped without running (the reader service stopped, the job pool shut down).
+    /// bytes. Its outcome comes out of a later Finished exactly once, also when its job is dropped
+    /// without running (the job pool shut down).
     void Fetch(const PageSource& source, const PageAddress& address, std::shared_ptr<std::atomic<bool>> cancel,
                const PageFetchTag& tag);
     /// Moves the fetches that ended since the last call into `finished`, which it clears first.
     void Finished(std::vector<FinishedPageFetch>& finished);
-    /// Gives back the bytes of a dropped page that came from this fetcher, for a later store page of
-    /// the same size to decode into. The bytes go when the spares are full or another owner holds them.
-    void Reuse(std::shared_ptr<const std::vector<uint8>> bytes);
 
 private:
     struct Shared;
 
-    JobSystem::WorkStealingThreadPool* m_Pool = nullptr;
-    AssetIOService* m_Io = nullptr;
+    FileSystem::FileReadQueue* m_Reads = nullptr;
     std::shared_ptr<Shared> m_Shared;
 };
 

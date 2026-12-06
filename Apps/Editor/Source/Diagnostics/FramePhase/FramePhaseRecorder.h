@@ -24,6 +24,7 @@ class RGFrame;
 namespace Engine::Renderer
 {
 class RenderServices;
+class RenderingLoop;
 }
 } // namespace GameEngine
 
@@ -63,6 +64,8 @@ class FramePhaseRecorder
         const Rendering::RenderGraph::RGFrame* MainFrame = nullptr;
         const Rendering::IDevice* MainDevice = nullptr;
         const Engine::Renderer::RenderServices* Services = nullptr;
+        // The engine's rendering loop: its extraction statistics describe the primary world.
+        const Engine::Renderer::RenderingLoop* RenderLoop = nullptr;
         const JobSystem::WorkStealingThreadPool* Jobs = nullptr;
     };
 

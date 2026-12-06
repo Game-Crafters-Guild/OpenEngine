@@ -15,7 +15,7 @@
 #include "Panels/ExposureReadingFilter.h"
 #include "SceneView/SceneViewAutoExposure.h"
 #include "SceneView/SceneViewExposureHintOverlay.h"
-#include "TestEnvVar.h"
+#include "ScopedEditorUserDataRoot.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
@@ -41,9 +41,9 @@ class ScopedScenePreferences
 {
   public:
     explicit ScopedScenePreferences(const char* name)
-        : m_Root(TestUtils::MakeUniqueTempDirectory(name))
+        : m_Root(TestUtils::MakeUniqueTempDirectory(name)),
+          m_UserData(m_Root)
     {
-        Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", m_Root.string().c_str());
         const SceneViewSettings& settings = SceneViewSettings::Get();
         m_Mode = settings.GetExposureMode();
         m_Meter = settings.GetExposureMeter();
@@ -65,13 +65,13 @@ class ScopedScenePreferences
         settings.SetPostFxFixedExposureEv(m_FixedEv);
         settings.SetPostFxExposureCompensation(m_Compensation);
         settings.SetMoveSpeed(m_MoveSpeed);
-        Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", "");
         std::error_code ec;
         std::filesystem::remove_all(m_Root, ec);
     }
 
   private:
     std::filesystem::path m_Root;
+    ScopedEditorUserDataRoot m_UserData;
     SceneViewExposureMode m_Mode{};
     Components::ExposureMeter m_Meter{};
     float m_MinEv = 0.0f;

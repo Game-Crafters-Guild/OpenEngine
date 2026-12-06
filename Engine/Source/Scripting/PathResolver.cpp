@@ -165,8 +165,21 @@ std::filesystem::path ResolveScriptsRuntimeConfig()
     const std::vector<std::filesystem::path> cands = {
         managedDir / "GameEngine.CoreBridge.runtimeconfig.json",
         managedDir / "GameEngine.HotReload.runtimeconfig.json",
-        ApplicationPaths::GetExecutableDirectory() / "ScriptAssemblies" / "GameEngine.Scripts.runtimeconfig.json"};
+        ApplicationPaths::GetExecutableDirectory() / kScriptAssembliesFolderName / "GameEngine.Scripts.runtimeconfig.json"};
     return FirstExisting(cands);
+}
+
+bool IsOlderThanScriptingAbi(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory)
+{
+    std::error_code ec;
+    const std::filesystem::file_time_type assemblyTime = std::filesystem::last_write_time(assembly, ec);
+    if (ec)
+        return false;
+    const std::filesystem::file_time_type abiTime =
+        std::filesystem::last_write_time(engineManagedDirectory / kScriptingAbiAssemblyFileName, ec);
+    if (ec)
+        return false;
+    return assemblyTime < abiTime;
 }
 
 } // namespace ScriptingPaths

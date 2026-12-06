@@ -100,6 +100,9 @@ public:
     glm::vec4& operator[](int column) { return m_Matrix[column]; }
     const glm::vec4& operator[](int column) const { return m_Matrix[column]; }
 
+    /// Equal when every element compares equal as a float (0 equals -0, NaN equals nothing).
+    bool operator==(const Matrix4x4&) const = default;
+
     Matrix4x4 operator*(const Matrix4x4& rhs) const
     {
         return Matrix4x4(m_Matrix * rhs.m_Matrix);

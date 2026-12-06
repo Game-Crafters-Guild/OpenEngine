@@ -10,12 +10,9 @@ namespace Rendering {
 
 struct SolarFrame;
 
-/// Where the sun and the moon stand this frame, as the sky places them. The sky system writes it
-/// once per frame beside the sky settings; the volume extraction carries it to the effects. Angles
-/// are radians. Elevations are measured against world +Y and are negative below the horizon. The
-/// moon fields give the moon's place whether or not the sky draws it; with a manual sun direction
-/// the moon stands opposite the sun. The defaults are the sky with no sky environment: the sun
-/// overhead and a full moon underfoot.
+/// Where the sun and the moon stand this frame over the ground under the main camera, in radians
+/// (world +Y up on the flat planet). The sky system writes it beside the sky settings. The defaults
+/// are the sky with no sky environment: the sun overhead and a full moon underfoot.
 struct SkySunState
 {
     /// The sun's elevation above the geometric horizon, in [-pi / 2, pi / 2].
@@ -35,9 +32,9 @@ struct SkySunState
     Mathematics::Radians MoonSunSeparation = 3.1415927f;
 };
 
-/// The sun state for a sun and a moon toward the unit directions `sunDir` and `moonDir`, the moon at
-/// `moonArcPosition` on its cycle (0 new, 0.5 full), on the site `frame` describes, seen by a camera
-/// `cameraAltitudeMeters` above a planet of `planetRadiusMeters`.
+/// The sun state for the unit `sunDir` and `moonDir` in the horizon frame (SkyHorizonDirection), the
+/// moon at `moonArcPosition` (0 new, 0.5 full) on `frame`'s site, for a camera `cameraAltitudeMeters`
+/// above a planet of `planetRadiusMeters`.
 SkySunState ComputeSkySunState(const SolarFrame& frame,
                                const Mathematics::Vector3& sunDir,
                                const Mathematics::Vector3& moonDir,

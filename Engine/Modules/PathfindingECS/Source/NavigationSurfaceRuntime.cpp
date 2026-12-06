@@ -73,10 +73,6 @@ void ReleaseNavigationMap(Pathfinding::NavMapHandle handle)
     auto* navigation = NavigationService::TryGet();
     if (!navigation)
         return;
-    // The crowd steers on the mesh's Detour data; it must not outlive it.
-    auto& crowd = navigation->GetCrowdManager();
-    if (const auto* mesh = navigation->GetDetourNavMap(handle); mesh && crowd.IsBoundTo(*mesh))
-        crowd.Shutdown();
     navigation->RemoveMap(handle);
 }
 

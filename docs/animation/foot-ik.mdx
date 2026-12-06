@@ -1,0 +1,45 @@
+---
+title: Foot IK
+description: Placing a character's feet on uneven ground with FootIKNode, and the space its ground results are in.
+sidebar:
+  order: 7
+---
+
+`FootIKNode` is an animation graph node that puts a character's feet on the ground. It evaluates its source node, finds how far each foot is above or below the ground, drops the hip by the largest drop (at most `SetMaxHipOffset`), and then bends each leg with two-bone IK so that its foot reaches the ground. The node casts no rays: each frame, your code casts one ray under each foot and gives the node the result with `SetGroundResult`.
+
+The node, `FootIKGroundResult` and `SetGroundResult` are C++ only. A graph asset cannot hold the node, and scripts have no binding for it. Build the node tree in C++ and set it as the `RootNode` of the character's `AnimationGraphPlayer`.
+
+## The space of a ground result
+
+`FootIKGroundResult::Position` is in the skeleton's root space, the space of the skeleton's root bones, not in world space. A ray cast gives a world point, so convert it before you set it. Convert in double, with the world pose of the entity that holds the `SkinnedMeshRenderer`, and round to 32 bits only after the conversion. For a mesh node with no transform of its own, which is the common case, that is all:
+
+```cpp title="Give the node the ground under one foot"
+#include "Animation/Nodes/FootIKNode.h"
+#include "Components/Transform.h"
+
+void SetFootGround(GameEngine::Animation::FootIKNode& footIK, uint32_t legIndex,
+                   const GameEngine::Components::WorldTransform& skinnedMeshPose,
+                   const GameEngine::Mathematics::WorldPosition& hitPoint)
+{
+    GameEngine::Animation::FootIKGroundResult ground;
+    ground.Hit = true;
+    ground.Position = GameEngine::Components::LocalPositionUnder(skinnedMeshPose, hitPoint) - GameEngine::Mathematics::WorldPosition{};
+    footIK.SetGroundResult(legIndex, ground);
+}
+```
+
+When the mesh node has a transform of its own (for example, an axis fix on the node that holds the skinned mesh), the renderer draws the skeleton's root space at the entity's pose times the inverse of the skeleton's `MeshRootWorld`. Then the exact ground point is `MeshRootWorld` applied to the same result: `Matrix4x4::FromColumnMajor(skeleton.MeshRootWorld).TransformPoint(...)`, with the `SkeletonData` that the entity's `SkeletonRef` names.
+
+The result is a small value, so the conversion adds no error that grows with the distance from the world origin. At 300 km, a foot that its leg can reach lands within 0.1 mm of the ground, as at the origin. Do not pass the hit's world point as a `Vector3`: the node compares it with root-space foot heights, so the feet go to the wrong height whenever the character is not at the world origin.
+
+:::caution
+The node reads bone positions without bone scale. The bones above each foot must have scale 1, or the node's foot heights differ from the drawn feet.
+:::
+
+## When to set a result
+
+Set the results from a system that runs before the `AnimationGraph` system, which evaluates the graphs in the `Animation` phase. A result stays until the next `SetGroundResult` call for that leg, so set one for each leg each frame. A `Transform` change reaches `WorldTransform` when the `TransformHierarchy` system runs, in the `Extraction` phase, after the animation graphs. So a move of the character in the same frame reaches the ground results one frame late, unless the system that moves it writes `WorldTransform` itself.
+
+:::note
+The node does not bend a leg whose result has `Hit` false: that foot moves with the hip. The node does not read `Normal` or `Distance`.
+:::

@@ -12,7 +12,7 @@ namespace GameEngine.Scripting.Runtime
     /// <summary>
     /// Unified system runner for both GameSystem and IEntitySystem instances.
     /// All systems share a single sorted execution list ordered by <see cref="ISystemEntry.Order"/>.
-    /// Called once per frame from native ManagedSystemBridge (builds) or PlayModeDriver (editor).
+    /// Ticked once per frame by native ManagedSystemBridge, in the Player and in the editor's Play.
     /// </summary>
     public static class GameSystemRunner
     {
@@ -542,7 +542,7 @@ namespace GameEngine.Scripting.Runtime
         }
 
         /// <summary>
-        /// Called once per frame from native ManagedSystemBridge or PlayModeDriver.
+        /// Called once per frame from native ManagedSystemBridge.
         /// Executes all enabled systems in order.
         /// Structural changes are deferred during execution and flushed at the end.
         /// </summary>
@@ -556,9 +556,6 @@ namespace GameEngine.Scripting.Runtime
 
             // Defer structural changes so Span<T> pointers remain valid
             // during IEntitySystem chunk iteration.
-            // Note: In standalone builds, ManagedSystemBridge also sets deferral before
-            // calling Tick. The double-set is idempotent and safe. In editor builds,
-            // PlayModeDriver does NOT set deferral, so this is the only fence.
             ECS.Internal.ChunkQueryNative.SetDeferStructuralChanges(s_worldHandle, true);
             try
             {

@@ -12,6 +12,7 @@
 namespace GameEngine
 {
 struct AssetLoadHandle;
+class DockingManager;
 class UIElement;
 class UIManager;
 class Label;
@@ -32,6 +33,10 @@ class GameViewPanel : public DockPanel
     ~GameViewPanel() override;
 
     UIElement* GetViewportElement() const { return m_PointerViewport.Get(); }
+    /// True while the viewport has the keyboard focus of its window and no other editor element
+    /// holds the pointer. A game that plays in this view then hears each key before the editor's
+    /// UI does (WindowInputRouterConfig::PlaySurface::holdsKeyboard).
+    bool HoldsKeyboard() const;
     bool IsNoCameraOverlayVisible() const { return m_NoCameraOverlayVisible; }
 
     void SetNoCameraOverlayVisible(bool visible);
@@ -56,6 +61,10 @@ class GameViewPanel : public DockPanel
     void OnPostLayout() override;
     void OnMountVisibilityChanged(bool isVisible) override;
     void PrepareForFirstMount(UIManager* ui);
+
+    /// The Game View docked in `docking`, or null when that window has none. The play surface of a
+    /// window is this panel's viewport (GetViewportElement).
+    static GameViewPanel* FindDocked(const DockingManager& docking);
 
   private:
     void BindFromAssetsDeferred();

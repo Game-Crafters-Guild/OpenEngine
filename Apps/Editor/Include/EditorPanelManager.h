@@ -32,7 +32,9 @@ class EditorPanelManager
   public:
     using EditorWindowContext = EditorApplication::EditorWindowContext;
 
-    EditorPanelManager() = default;
+    /// Sets the Settings registry's category opener to this manager's main window; the destructor clears it.
+    EditorPanelManager();
+    ~EditorPanelManager();
 
     /// Set references to state owned by EditorApplication.
     void SetDocking(DockingManager* docking) { m_Docking = docking; }

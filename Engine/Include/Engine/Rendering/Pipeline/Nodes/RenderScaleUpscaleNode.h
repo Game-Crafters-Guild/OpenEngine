@@ -52,7 +52,7 @@ class RenderScaleUpscaleNode final : public IRenderPipelineNode
 
     ::GameEngine::Rendering::GraphicsPipelineId m_UpscalePipelineId{};
     std::unique_ptr<::GameEngine::Rendering::ShaderMeta> m_UpscaleMeta;
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_UpscaleSet0Layout{};
+    ::GameEngine::Rendering::DescriptorSetDesc m_UpscaleSet0Desc{};
     ::GameEngine::Rendering::SamplerHandle m_LinearClampSampler{};
     DepthUpsamplePass m_DepthUpsample;
 

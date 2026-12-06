@@ -65,6 +65,7 @@ namespace GameEngine
 class Asset;
 class SceneLoadTracker;
 namespace ECS { class World; }
+namespace Components { struct MeshRenderer; }
 
 namespace Engine::Renderer
 {
@@ -138,8 +139,9 @@ class SceneResolveService
     /// Drop the kept registrations of models whose asset was invalidated
     /// (reloaded in place or unloaded; RenderServices::TakeModelsInvalidated).
     /// Entities still held for one of them bind against the asset then resident,
-    /// or wait for it to load again.
-    void EvictModels(const std::vector<GUID>& invalidatedModels);
+    /// or wait for it to load again. A model still registered gets its slot
+    /// materials requested: the reload may have assigned a material not loaded yet.
+    void EvictModels(RenderServices& renderServices, const std::vector<GUID>& invalidatedModels);
 
     /// True from an entity's enqueue until the service writes its resolved
     /// MeshRenderer or records its miss. The skeleton binder skips these.
@@ -203,6 +205,11 @@ class SceneResolveService
     void BindEntity(ECS::World& world, RenderServices& renderServices, ECS::EntityHandle entity,
                     const ModelRenderResources& resources, SceneResolveBatch batch);
     void RequestMaterial(RenderServices& renderServices, const GUID& materialGuid, SceneResolveBatch batch);
+    // The material the part draws: its own, else its model's slot material for its submesh.
+    void RequestDrawnMaterial(RenderServices& renderServices, const Components::MeshRenderer& meshRenderer,
+                              SceneResolveBatch batch);
+    // The slot materials of a registered model, so an assigned material that is not resident loads.
+    void RequestSlotMaterials(RenderServices& renderServices, const GUID& modelGuid);
     void PollModelLoads(RenderServices& renderServices);
     void PollMaterialLoads(RenderServices& renderServices);
     void PollPreparedWork();

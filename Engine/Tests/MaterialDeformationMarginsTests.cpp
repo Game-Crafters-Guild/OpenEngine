@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+using GameEngine::Engine::Renderer::DeformationEnvelopeDependsOnProperty;
+using GameEngine::Engine::Renderer::DeformationEnvelopeResolvesToZero;
 using GameEngine::Engine::Renderer::DeformationMargin;
 using GameEngine::Engine::Renderer::Material;
 using GameEngine::Engine::Renderer::MaterialDeformationMargins;
@@ -117,9 +119,29 @@ TEST(MaterialDeformationMargins, AZeroMarginStatesWhy)
 
     Material silent = MakeDeformer(kPositionOnly, "");
     silent.SetDeformationEnvelope({});
+    GameEngine::Engine::Renderer::MaterialCompileSpec modifierSpec{};
+    modifierSpec.vertexModifierPath = "wind.glsl";
+    Material::TestFactory::SetCompileSpec(silent, modifierSpec);
     const DeformationMargin undeclared = ResolveDeformationMargin(silent);
     EXPECT_EQ(undeclared.Meters, 0.0f);
-    EXPECT_NE(undeclared.Problem.find("declares no '@deformationEnvelope'"), std::string::npos) << undeclared.Problem;
+    EXPECT_NE(undeclared.Problem.find("Vertex modifier 'wind.glsl' declares no '@deformationEnvelope'"),
+              std::string::npos)
+        << undeclared.Problem;
+
+    // A shader graph moves vertices through its Vertex Output node and has no modifier file to declare in.
+    Material graph = MakeDeformer(kPositionOnly, "");
+    graph.SetDeformationEnvelope({});
+    GameEngine::Engine::Renderer::MaterialCompileSpec graphSpec{};
+    graphSpec.surfaceShaderPath = "Graphs/Sway.glsl";
+    Material::TestFactory::SetCompileSpec(graph, graphSpec);
+    const DeformationMargin fromGraph = ResolveDeformationMargin(graph);
+    EXPECT_EQ(fromGraph.Meters, 0.0f);
+    EXPECT_NE(fromGraph.Problem.find("Shader graph 'Graphs/Sway.glsl' moves vertices with its Vertex Output node and "
+                                     "declares no deformation envelope"),
+              std::string::npos)
+        << fromGraph.Problem;
+    EXPECT_NE(fromGraph.Problem.find("disconnect its Position Offset"), std::string::npos) << fromGraph.Problem;
+    EXPECT_NE(fromGraph.Problem.find("set it as the material's Vertex Modifier"), std::string::npos) << fromGraph.Problem;
 
     Material fullOutput = MakeDeformer(kFullOutput, "");
     fullOutput.SetDeformationEnvelope({});
@@ -171,4 +193,51 @@ TEST(MaterialDeformationMargins, RefreshFollowsTheStampAndLogsAProblemOnce)
     EXPECT_EQ(changed[2], 0.0f);
     Logger::Log::Flush();
     EXPECT_EQ(CountContaining(lines, "Set 'gust' to a finite value"), 1u) << "a changed problem is logged again";
+}
+
+// Only a usable position-only declaration that resolves to exactly 0 m lets a
+// modifier draw like rigid geometry. Every other case stays deforming.
+TEST(MaterialDeformationMargins, OnlyAUsableZeroEnvelopeResolvesToZero)
+{
+    const GameEngine::StringId amount = GameEngine::HashStringId("amount");
+    const GameEngine::StringId windStrength = GameEngine::HashStringId("windStrength");
+
+    Material declaredZero = MakeDeformer(kPositionOnly, "", 0.0f);
+    EXPECT_TRUE(DeformationEnvelopeResolvesToZero(declaredZero));
+    EXPECT_FALSE(DeformationEnvelopeDependsOnProperty(declaredZero)) << "0 m stays 0 m at any scale";
+
+    Material scaledToZero = MakeDeformer(kPositionOnly, "amount");
+    scaledToZero.SetFloat(amount, 0.0f);
+    EXPECT_TRUE(DeformationEnvelopeResolvesToZero(scaledToZero));
+    EXPECT_TRUE(DeformationEnvelopeDependsOnProperty(scaledToZero));
+    scaledToZero.SetFloat(amount, 0.25f);
+    EXPECT_FALSE(DeformationEnvelopeResolvesToZero(scaledToZero)) << "declared and non-zero deforms";
+
+    // ez_tree's windStrength carries its enable flag in w; only xyz scale the envelope.
+    Material windOff = MakeDeformer(kPositionOnly, "windStrength");
+    const float enabledButStill[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    windOff.SetVector(windStrength, enabledButStill, 4u);
+    EXPECT_TRUE(DeformationEnvelopeResolvesToZero(windOff));
+
+    Material undeclared = MakeDeformer(kPositionOnly, "", 0.0f);
+    undeclared.SetDeformationEnvelope(Rendering::DeformationEnvelopeDeclaration{});
+    EXPECT_FALSE(DeformationEnvelopeResolvesToZero(undeclared));
+
+    Material refused = MakeDeformer(kPositionOnly, "", 0.0f);
+    Rendering::DeformationEnvelopeDeclaration refusal = refused.GetDeformationEnvelope();
+    refusal.Refusal = "the declaration does not parse";
+    refused.SetDeformationEnvelope(refusal);
+    EXPECT_FALSE(DeformationEnvelopeResolvesToZero(refused));
+    EXPECT_FALSE(DeformationEnvelopeDependsOnProperty(refused));
+
+    Material missingProperty = MakeDeformer(kPositionOnly, "missing");
+    EXPECT_FALSE(DeformationEnvelopeResolvesToZero(missingProperty));
+
+    Material notFinite = MakeDeformer(kPositionOnly, "amount");
+    notFinite.SetFloat(amount, std::numeric_limits<float>::quiet_NaN());
+    EXPECT_FALSE(DeformationEnvelopeResolvesToZero(notFinite));
+
+    Material outputForm = MakeDeformer(kFullOutput, "", 0.0f);
+    EXPECT_FALSE(DeformationEnvelopeResolvesToZero(outputForm)) << "the output form writes the vertex itself";
+    EXPECT_FALSE(DeformationEnvelopeDependsOnProperty(outputForm));
 }

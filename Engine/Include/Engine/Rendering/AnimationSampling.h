@@ -8,6 +8,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include <span>
 #include <vector>
 
 namespace GameEngine::Animation
@@ -20,19 +21,15 @@ namespace GameEngine
 namespace Engine::Renderer
 {
 
-// Retained scratch buffers for SampleAnimationPose. The struct itself lives
-// in the Animation module; this alias keeps existing callsites working.
+// Retained scratch buffers for SampleAnimationPose; the struct lives in the Animation module.
 using PoseSampleWorkspace = ::GameEngine::Animation::PoseSampleWorkspace;
 
-// Samples node-local animation channels onto a skeleton/node hierarchy and optionally
-// produces node world matrices and/or a compact skinning palette.
-//
-// Same-rig only: clip channels are interpreted as the rig's authored local
-// rotations / translations and applied directly. Cross-rig retargeting
-// lives in HumanoidRetargetSystem + RetargetNode and routes around this
-// path entirely (different entity wiring at AnimationSystem dispatch time).
+/// Samples the clip onto the skeleton and writes the node world matrices and the skin palette when asked. The clip
+/// is for this rig (cross-rig retargeting is HumanoidRetargetSystem). channelBones[i] is the bone of the clip's
+/// channel i (Animation::BindClipChannels, or ClipChannelBonesTable for a system); no bone is looked up by name.
 void SampleAnimationPose(const SkeletonData& skeleton,
                          const AnimationClip* clip,
+                         std::span<const uint32> channelBones,
                          float time,
                          std::vector<float>* outNodeWorldMatrices,
                          std::vector<float>* outCompactSkinMatrices,

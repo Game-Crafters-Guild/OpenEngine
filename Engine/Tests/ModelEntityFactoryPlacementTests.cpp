@@ -1,14 +1,15 @@
 // Mesh placements in ModelEntityFactory: a mesh that several nodes draw spawns
 // one entity per node, at that node's transform, all on the one GPU mesh; a
 // placement whose node is an imported scene entity sits below that entity with
-// its local transform. Device-gated: the factory registers GPU meshes through
-// RenderServices.
+// its local transform. A node matrix with a shear keeps it on both paths.
+// Device-gated: the factory registers GPU meshes through RenderServices.
 
 #include <gtest/gtest.h>
 
 #include "AssetCore/GUID.h"
 #include "Assets/ModelAsset.h"
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
@@ -16,10 +17,17 @@
 #include "ECS/World.h"
 #include "Engine/Rendering/ModelEntityFactory.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Mathematics/Angle.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/MatrixOps.h"
+#include "Mathematics/Quaternion.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Core/Device.h"
 
 #include "TestDeviceHelper.h"
 
+#include <cstring>
 #include <string>
 #include <unordered_map>
 
@@ -50,6 +58,105 @@ GameEngine::Vector<GameEngine::Mesh> OneMesh(GameEngine::Mesh mesh)
     GameEngine::Vector<GameEngine::Mesh> meshes;
     meshes.push_back(std::move(mesh));
     return meshes;
+}
+
+constexpr float kShapeTolerance = 1e-5f;
+constexpr GameEngine::Mathematics::Vector3 kBoxCorner{1.0f, 1.0f, 1.0f};
+
+// A file's nodes: node 0 scales by (2, 1, 1). Its children, node 1 and node 2, turn 45 degrees about +Z
+// (+X toward +Y) at their own offsets. Each child's model-space matrix, node 0 times the child, holds a shear.
+struct ShearedNodes
+{
+    GameEngine::Mathematics::Matrix4x4 ParentLocal;
+    GameEngine::Mathematics::Matrix4x4 ChildLocal[2];
+    GameEngine::Mathematics::Matrix4x4 ChildModel[2];
+};
+
+ShearedNodes MakeShearedNodes()
+{
+    using namespace GameEngine::Mathematics;
+    const Quaternion turn = Quaternion::FromAxisAngle(Vector3{0.0f, 0.0f, 1.0f}, ToRadians(45.0f));
+    const Vector3 offsets[2] = {Vector3{0.5f, 1.0f, 0.0f}, Vector3{-1.0f, 2.0f, 3.0f}};
+    ShearedNodes nodes;
+    nodes.ParentLocal =
+        GameEngine::Components::Transform::FromTRS({}, Quaternion{}, Vector3{2.0f, 1.0f, 1.0f}).ToMatrix4x4(Vector3{});
+    for (size_t index = 0; index < 2; ++index)
+    {
+        nodes.ChildLocal[index] =
+            GameEngine::Components::Transform::FromTRS({}, turn, Vector3{1.0f, 1.0f, 1.0f}).ToMatrix4x4(offsets[index]);
+        nodes.ChildModel[index] = nodes.ParentLocal * nodes.ChildLocal[index];
+    }
+    return nodes;
+}
+
+// A box corner drawn by node 1, with node 2 as its extra placement. The node-relative transforms stay at
+// identity, as the glTF and FBX importers write them for a mesh on its own node.
+GameEngine::Mesh ShearedBoxCorner(const ShearedNodes& nodes)
+{
+    GameEngine::Mesh mesh;
+    mesh.Name = "Box";
+    mesh.Vertices.resize(3);
+    mesh.Vertices[0].Position[0] = kBoxCorner.x;
+    mesh.Vertices[0].Position[1] = kBoxCorner.y;
+    mesh.Vertices[0].Position[2] = kBoxCorner.z;
+    mesh.Indices = {0u, 1u, 2u};
+    mesh.SourceNodeIndex = 1;
+    std::memcpy(mesh.SourceNodeTransform, nodes.ChildModel[0].Data(), sizeof(mesh.SourceNodeTransform));
+    GameEngine::MeshPlacement second;
+    second.SourceNodeIndex = 2;
+    std::memcpy(second.SourceNodeTransform, nodes.ChildModel[1].Data(), sizeof(second.SourceNodeTransform));
+    mesh.ExtraPlacements.push_back(second);
+    return mesh;
+}
+
+// The file's matrix holds a shear: no rotation times a scale gives its basis.
+void ExpectShear(const GameEngine::Mathematics::Matrix4x4& fileMatrix)
+{
+    EXPECT_FALSE(GameEngine::Mathematics::IsRotationTimesScale(
+        GameEngine::Components::Transform::FromMatrix4x4(fileMatrix).Basis))
+        << "the test model holds no shear";
+}
+
+// The file's nodes as an FBX imports them: node 0 ("Scaled") and its children "Turned" and "TurnedAgain", each with
+// its model-space and its local matrix.
+GameEngine::Vector<GameEngine::ImportedSceneNodeData> ImportedShearedNodes(const ShearedNodes& nodes)
+{
+    GameEngine::Vector<GameEngine::ImportedSceneNodeData> imported(3);
+    imported[0].Name = "Scaled";
+    imported[0].SourceNodeIndex = 0;
+    std::memcpy(imported[0].Transform, nodes.ParentLocal.Data(), sizeof(imported[0].Transform));
+    std::memcpy(imported[0].LocalTransform, nodes.ParentLocal.Data(), sizeof(imported[0].LocalTransform));
+    const char* childNames[2] = {"Turned", "TurnedAgain"};
+    for (size_t index = 0; index < 2; ++index)
+    {
+        GameEngine::ImportedSceneNodeData& child = imported[index + 1];
+        child.Name = childNames[index];
+        child.SourceNodeIndex = static_cast<int32_t>(index + 1);
+        child.ParentSourceNodeIndex = 0;
+        std::memcpy(child.Transform, nodes.ChildModel[index].Data(), sizeof(child.Transform));
+        std::memcpy(child.LocalTransform, nodes.ChildLocal[index].Data(), sizeof(child.LocalTransform));
+    }
+    return imported;
+}
+
+// The entity's world matrix, composed up its Parent chain as the transform hierarchy composes it, equals the
+// file's matrix, and the mesh's box corner lands where the file's matrix puts it.
+void ExpectDrawnAsTheFileGives(GameEngine::ECS::World& world,
+                               GameEngine::ECS::EntityHandle entity,
+                               const GameEngine::Mathematics::Matrix4x4& fileMatrix)
+{
+    const GameEngine::Components::WorldTransform pose = GameEngine::Components::ComputeWorldPose(world, entity);
+    const GameEngine::Mathematics::Matrix4x4 drawn =
+        pose.ToMatrix4x4(pose.Position - GameEngine::Mathematics::WorldPosition{});
+    for (int element = 0; element < 16; ++element)
+        EXPECT_NEAR(drawn.Data()[element], fileMatrix.Data()[element], kShapeTolerance)
+            << "world matrix element " << element;
+
+    const GameEngine::Mathematics::Vector3 drawnCorner = drawn.TransformPoint(kBoxCorner);
+    const GameEngine::Mathematics::Vector3 fileCorner = fileMatrix.TransformPoint(kBoxCorner);
+    EXPECT_NEAR(drawnCorner.x, fileCorner.x, kShapeTolerance);
+    EXPECT_NEAR(drawnCorner.y, fileCorner.y, kShapeTolerance);
+    EXPECT_NEAR(drawnCorner.z, fileCorner.z, kShapeTolerance);
 }
 
 } // namespace
@@ -143,6 +250,84 @@ TEST(ModelEntityFactoryPlacements, APlacementBelowAnImportedNodeTakesItsLocalTra
         const auto* xf = world.GetComponent<GameEngine::Components::Transform>(entity);
         ASSERT_NE(xf, nullptr);
         EXPECT_FLOAT_EQ((xf->GetPosition() - GameEngine::Mathematics::WorldPosition{}).x, expectedLocalX[index]);
+    }
+
+    device->Shutdown();
+}
+
+// A glTF has no imported node entities: each placement's entity sits below the root with its node's
+// model-space matrix, which holds the shear of a turned child under a parent of unequal scale.
+TEST(ModelEntityFactoryPlacements, AShearedNodeMatrixKeepsItsShapeBelowTheRoot)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    GameEngine::Engine::Renderer::RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    GameEngine::ECS::World world;
+
+    const ShearedNodes nodes = MakeShearedNodes();
+    ExpectShear(nodes.ChildModel[0]);
+    ExpectShear(nodes.ChildModel[1]);
+    GameEngine::ModelAsset model(GameEngine::GUID::Generate(), "sheared.gltf");
+    model.SetMeshesForTest(OneMesh(ShearedBoxCorner(nodes)));
+
+    const auto result = GameEngine::Engine::Renderer::ModelEntityFactory::CreateFromModel(
+        rs, world, model, GameEngine::GUID::Generate(), "Sheared");
+    ASSERT_TRUE(result.rootEntity.IsValid());
+    ASSERT_EQ(result.submeshEntities.size(), 2u);
+
+    for (size_t index = 0; index < 2; ++index)
+    {
+        const auto entity = result.submeshEntities[index];
+        const auto* parent = world.GetComponent<GameEngine::Components::Parent>(entity);
+        ASSERT_NE(parent, nullptr);
+        EXPECT_EQ(parent->Entity, result.rootEntity);
+        ExpectDrawnAsTheFileGives(world, entity, nodes.ChildModel[index]);
+    }
+
+    device->Shutdown();
+}
+
+// An FBX imports its nodes as entities: each placement's entity sits below its node's entity, and the
+// node entities hold the file's local matrices, so the chain composes to the file's sheared matrix.
+TEST(ModelEntityFactoryPlacements, AShearedNodeMatrixKeepsItsShapeBelowImportedNodes)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    GameEngine::Engine::Renderer::RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    GameEngine::ECS::World world;
+
+    const ShearedNodes nodes = MakeShearedNodes();
+    ExpectShear(nodes.ChildModel[0]);
+    ExpectShear(nodes.ChildModel[1]);
+    GameEngine::ModelAsset model(GameEngine::GUID::Generate(), "sheared.fbx");
+    model.SetMeshesForTest(OneMesh(ShearedBoxCorner(nodes)));
+    model.SetSceneNodesForTest(ImportedShearedNodes(nodes));
+
+    const auto result = GameEngine::Engine::Renderer::ModelEntityFactory::CreateFromModel(
+        rs, world, model, GameEngine::GUID::Generate(), "Sheared");
+    ASSERT_TRUE(result.rootEntity.IsValid());
+    ASSERT_EQ(result.submeshEntities.size(), 2u);
+
+    std::unordered_map<std::string, GameEngine::ECS::EntityHandle> byName;
+    world.Query<GameEngine::ECS::Read<GameEngine::Components::Name>>().Each(
+        [&byName](GameEngine::ECS::EntityHandle entity, const GameEngine::Components::Name& name) {
+            byName.emplace(std::string(name.View()), entity);
+        });
+    ASSERT_TRUE(byName.count("Turned"));
+    ASSERT_TRUE(byName.count("TurnedAgain"));
+
+    const GameEngine::ECS::EntityHandle expectedParent[2] = {byName.at("Turned"), byName.at("TurnedAgain")};
+    for (size_t index = 0; index < 2; ++index)
+    {
+        const auto entity = result.submeshEntities[index];
+        const auto* parent = world.GetComponent<GameEngine::Components::Parent>(entity);
+        ASSERT_NE(parent, nullptr);
+        EXPECT_EQ(parent->Entity, expectedParent[index]);
+        ExpectDrawnAsTheFileGives(world, entity, nodes.ChildModel[index]);
     }
 
     device->Shutdown();

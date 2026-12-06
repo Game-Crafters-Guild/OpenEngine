@@ -2,6 +2,7 @@
 
 #include "CancelToken.h"
 #include "ClaudeApiStream.h"
+#include "ClaudeUserContent.h"
 
 #include "Logger/Logger.h"
 #include "Platform/HttpClient.h"
@@ -23,6 +24,8 @@ constexpr size_t kMaxModelsResponseBytes = size_t{64} * 1024;
 // The models list answers in well under a second; a check that waits longer reports the network.
 constexpr std::chrono::milliseconds kKeyCheckTimeout = std::chrono::seconds(15);
 constexpr int kHttpUnauthorized = 401;
+// Every image goes as bytes: the API cannot read the user's disk.
+constexpr ProviderCapabilities kCapabilities = {.Streams = true, .NeedsKey = true, .SendsImages = true};
 
 std::string Variable()
 {
@@ -108,7 +111,10 @@ SetupStep KeyAcceptedStep(const ApiKeyStore::Key& key, const std::string& models
                      ? "The Claude API could not be reached (" + response.error + "), so the key is not checked."
                      : "The Claude API answered HTTP " + std::to_string(response.statusCode) +
                            ", so the key is not checked.";
-    step.Fix = "Check the network, then click Check again.";
+    step.Fix = std::string("Check the network, then ") +
+               (surface == SetupSurface::SettingsPage  ? "click Check again."
+                : surface == SetupSurface::PanelNotice ? "click Check."
+                                                       : "send the prompt again.");
     return step;
 }
 
@@ -141,7 +147,7 @@ ClaudeApiProvider::ClaudeApiProvider(ApiKeyStore keys, std::string modelsUrl)
 
 ProviderCapabilities ClaudeApiProvider::Capabilities() const
 {
-    return {.Streams = true, .OwnsTranscript = false, .NeedsKey = true, .CanActWithTools = false};
+    return kCapabilities;
 }
 
 SetupStatus ClaudeApiProvider::CheckSetup(const CancelToken& cancel, SetupSurface surface,
@@ -173,6 +179,14 @@ std::vector<SetupStep> ClaudeApiProvider::SetupPlan() const
             {.Name = std::string(kKeyAcceptedStep), .Found = "Asks the Claude API whether it accepts the key."}};
 }
 
+std::optional<SetupStep> ClaudeApiProvider::FindSetupProblemWithoutRunning(std::span<const std::filesystem::path>) const
+{
+    SetupStep step = ApiKeyStep(m_Keys.Read(), SetupSurface::Panel);
+    if (step.State != SetupStepState::Failed)
+        return std::nullopt;
+    return step;
+}
+
 // A turn logs the key step only when it refuses: a turn that runs adds no line.
 void ClaudeApiProvider::RunTurn(const AgentTurnRequest& request, AgentTurnEvents& events, const CancelToken& cancel)
 {
@@ -187,8 +201,23 @@ void ClaudeApiProvider::RunTurn(const AgentTurnRequest& request, AgentTurnEvents
         events.OnFinished(result);
         return;
     }
-    ClaudeApiStream::Run(std::string(kEndpoint), BuildRequestHeaders(key.Value), BuildRequestBody(request), events,
-                         cancel);
+    // The images alone can pass the request limit: their encoded size refuses before a body is built.
+    std::string body;
+    std::string refusal = ClaudeRequestRefusal(ClaudeEncodedImageBytes(request, kCapabilities), kCapabilities);
+    if (refusal.empty())
+    {
+        body = BuildRequestBody(request);
+        refusal = ClaudeRequestRefusal(body.size(), kCapabilities);
+    }
+    if (!refusal.empty())
+    {
+        TurnResult result;
+        result.Outcome = TurnOutcome::Failed;
+        result.Error = std::move(refusal);
+        events.OnFinished(result);
+        return;
+    }
+    ClaudeApiStream::Run(std::string(kEndpoint), BuildRequestHeaders(key.Value), body, events, cancel);
 }
 
 std::unordered_map<std::string, std::string> ClaudeApiProvider::BuildRequestHeaders(std::string_view key)
@@ -211,7 +240,7 @@ std::string ClaudeApiProvider::BuildRequestBody(const AgentTurnRequest& request)
                             {"content", message.Role == MessageRole::User ? message.SentText()
                                                                           : message.Text}});
     }
-    messages.push_back({{"role", "user"}, {"content", request.UserText}});
+    messages.push_back({{"role", "user"}, {"content", ClaudeUserContent(request, kCapabilities)}});
 
     nlohmann::json body = {
         {"model", request.Model.empty() ? std::string(kDefaultModel) : request.Model},

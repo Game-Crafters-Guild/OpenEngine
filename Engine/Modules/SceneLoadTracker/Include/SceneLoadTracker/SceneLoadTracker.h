@@ -67,6 +67,9 @@ class SceneLoadTracker
         // fixed text such as a literal; Describe adds the Pending count.
         std::string_view Reason;
         std::size_t Pending = 0; // the items the owner still waits for
+        // Of Pending, the items whose work runs now. While any work runs, the stall line is a
+        // warning, not an error.
+        std::size_t Running = 0;
     };
 
     struct CategoryState;
@@ -238,6 +241,11 @@ class SceneLoadTracker
     std::chrono::steady_clock::time_point m_LastProgress{};
     uint64_t m_LastSettledCount = 0;
     std::size_t m_LastGatePending = 0;
+    // The Running sum of the waiting gates at the last Tick.
+    std::size_t m_GateRunning = 0;
+    // The last Tick at which any work ran, and whether the line of this stall was a warning.
+    std::chrono::steady_clock::time_point m_LastRunning{};
+    bool m_StallWarned = false;
     bool m_HasTicked = false;
 };
 } // namespace GameEngine

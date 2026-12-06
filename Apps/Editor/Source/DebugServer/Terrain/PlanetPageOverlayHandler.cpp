@@ -58,7 +58,7 @@ json PlacePlanetPageOverlay(const EditorDebugServer::RequestContext& ctx)
         return Editor::RefuseRequest("No active planet: open a scene with a spherical terrain first");
     if (ctx.params.value("clear", false))
     {
-        service->ClearPlanetPageLayer(entity.id);
+        service->ClearPlanetPageLayer(entity);
         return json{{"ok", true}, {"cleared", true}};
     }
 
@@ -83,7 +83,7 @@ json PlacePlanetPageOverlay(const EditorDebugServer::RequestContext& ctx)
     rect.MinZ = z > radius ? z - radius : 0u;
     rect.MaxX = std::min(x + radius, samples - 1u);
     rect.MaxZ = std::min(z + radius, samples - 1u);
-    service->WritePlanetPageLayer(entity.id, levels, static_cast<uint8>(face), rect,
+    service->WritePlanetPageLayer(entity, levels, static_cast<uint8>(face), rect,
                                   RaisedCosine(rect, x, z, radius, height));
 
     const Mathematics::Vector3 direction =

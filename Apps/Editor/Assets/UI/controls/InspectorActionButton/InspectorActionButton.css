@@ -6,6 +6,11 @@
     background-color: transparent;
 }
 
+/* The fill variant: the button is as wide as its column, as the fields over it are. */
+.inspector-action-button.inspector-action-button-fill {
+    align-self: stretch;
+}
+
 .inspector-action-button:hover {
     background-color: var(--ui_color_bg_hover);
     border-color: var(--ui_color_text_dim);

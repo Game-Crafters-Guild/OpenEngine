@@ -138,3 +138,66 @@ TEST(HumanoidRigEditClipBake, EmptyClipLeavesRigUnchanged)
     EXPECT_NEAR(rig.BoneMap()[1].RetargetPoseRotation.GetGLM().w, 0.7071f, 1e-3f);
     EXPECT_NEAR(rig.BoneMap()[1].RetargetPoseRotation.GetGLM().x, 0.7071f, 1e-3f);
 }
+
+namespace
+{
+
+AnimChannel TurnAboutX(const char* name, uint32 boneIndex, float degrees)
+{
+    AnimChannel channel;
+    channel.targetName = name;
+    channel.boneIndex = boneIndex;
+    channel.path = AnimPath::Rotation;
+    channel.interp = AnimInterp::Linear;
+    const float halfRad = (degrees * kPi / 180.0f) * 0.5f;
+    AnimKeyframe k{};
+    k.rotation[0] = std::sin(halfRad);
+    k.rotation[3] = std::cos(halfRad);
+    channel.keys.push_back(k);
+    return channel;
+}
+
+} // namespace
+
+// Two rows name one repeated bone name (a digit name on both hands). Each row
+// reads the channel of its own bone, whatever the channel order.
+TEST(HumanoidRigEditClipBake, RepeatedBoneNameRowsReadTheirOwnChannel)
+{
+    HumanoidRig rig(GUID(), std::filesystem::path("test://edit.humanoidrig.json"));
+    auto& bm = rig.BoneMapMutable();
+    bm.push_back({HumanBone::LeftThumbProximal, "Thumb_01", ~0u, Mathematics::Quaternion::Identity(), 0});
+    bm.push_back({HumanBone::RightThumbProximal, "Thumb_01", ~0u, Mathematics::Quaternion::Identity(), 1});
+
+    SkeletonData skel;
+    skel.BoneCount = 2;
+    skel.BoneNames = {"Thumb_01", "Thumb_01"};
+    skel.BuildBoneNameLookup();
+
+    AnimationClip clip(GUID(), std::filesystem::path("test://edit.clip"));
+    clip.SetChannelsAndDurationForTest({TurnAboutX("Thumb_01", 1, 60.0f), TurnAboutX("Thumb_01", 0, 30.0f)}, 0.0f);
+
+    EXPECT_EQ(BakeRetargetPoseFromClipFrame(rig, clip, skel, 0.0f, 5.0f), 2);
+    EXPECT_NEAR(rig.BoneMap()[0].RetargetPoseRotation.GetGLM().w, std::cos(15.0f * kPi / 180.0f), 1e-3f);
+    EXPECT_NEAR(rig.BoneMap()[1].RetargetPoseRotation.GetGLM().w, std::cos(30.0f * kPi / 180.0f), 1e-3f);
+}
+
+// A hand row that the clip-frame bake writes loses the retarget bake's record, so
+// RetargetNode uses it as written and does not pair it.
+TEST(HumanoidRigEditClipBake, HandRowItWritesIsUsedAsWritten)
+{
+    HumanoidRig rig(GUID(), std::filesystem::path("test://edit.humanoidrig.json"));
+    HumanoidBoneMapping hand{HumanBone::LeftHand, "Hand_L", 0, Mathematics::Quaternion::Identity()};
+    hand.HandTurnSource = HandTurn::Fingers;
+    rig.BoneMapMutable().push_back(hand);
+
+    SkeletonData skel;
+    skel.BoneCount = 1;
+    skel.BoneNames = {"Hand_L"};
+    skel.BuildBoneNameLookup();
+
+    AnimationClip clip(GUID(), std::filesystem::path("test://edit.clip"));
+    clip.SetChannelsAndDurationForTest({TurnAboutX("Hand_L", 0, 40.0f)}, 0.0f);
+
+    EXPECT_EQ(BakeRetargetPoseFromClipFrame(rig, clip, skel, 0.0f, 5.0f), 1);
+    EXPECT_EQ(rig.BoneMap()[0].HandTurnSource, HandTurn::AsWritten);
+}

@@ -14,20 +14,10 @@ using GameEngine::Components::WorldTransform;
 
 void FillListenerStateFromWorldTransform(const WorldTransform& wt, Audio::ListenerState& out)
 {
-    const Mathematics::Vector3 position = wt.GetPosition() - Mathematics::WorldPosition{};
-    out.position[0] = position.x;
-    out.position[1] = position.y;
-    out.position[2] = position.z;
-
-    out.up[0] = wt.Basis[1].x;
-    out.up[1] = wt.Basis[1].y;
-    out.up[2] = wt.Basis[1].z;
-
-    // Local +Z is forward (LH). Same world-space vector miniaudio uses for
-    // emitter positions, so stereo front matches the camera look.
-    out.forward[0] = wt.Basis[2].x;
-    out.forward[1] = wt.Basis[2].y;
-    out.forward[2] = wt.Basis[2].z;
+    out.Position = wt.GetPosition();
+    out.Up = Mathematics::Vector3(wt.Basis[1]);
+    // Local +Z is forward (left-handed), so stereo front matches the camera look.
+    out.Forward = Mathematics::Vector3(wt.Basis[2]);
 }
 
 void AudioListenerSystem::Update(ECS::World& world, float32 /*deltaTime*/)
@@ -37,13 +27,12 @@ void AudioListenerSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 
     auto q = world.Query<ECS::Read<AudioListener>, ECS::Optional<WorldTransform>,
                          ECS::Optional<Components::Transform>>();
-    q.Each([&](ECS::EntityHandle /*e*/, const AudioListener& listener, const WorldTransform* wt,
-               const Components::Transform* local)
+    q.Each([this](ECS::EntityHandle /*e*/, const AudioListener& listener, const WorldTransform* wt,
+                  const Components::Transform* local)
            {
-               // A pose the hierarchy has not resolved yet (Version 0 beside a
-               // Transform) would place the listener at the origin for a frame;
-               // it keeps its previous state instead.
-               if (wt && local && wt->Version == 0u)
+               // A WorldTransform that holds no pose yet would place the listener at the
+               // origin for a frame; it keeps its previous state instead.
+               if (wt && !wt->HoldsPose(local != nullptr))
                    return;
                Audio::ListenerState s{};
                if (wt)

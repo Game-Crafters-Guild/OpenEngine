@@ -54,11 +54,16 @@ public:
         uint64 HeightHash = 0; // PackedPageTable::HashWords of the slot's height words
     };
 
+    /// Grows each slot to hold `words` (a height table and its surface table) and puts the old buffer in
+    /// `retired` for the caller to destroy after the frames in flight. False, with the ring unchanged and one
+    /// log line for each refused size, when the grown ring passes `byteCeiling` (0: none) or the device refuses it.
+    bool Reserve(Rendering::IDevice& device, uint32 words, uint64 byteCeiling, Rendering::BufferHandle& retired);
+    /// True when each slot holds `words`.
+    bool Holds(uint32 words) const { return m_Buffer.IsValid() && words <= m_SlotWords; }
     /// Brings slot `frameSlot` to `key`'s tables (`surface` null: none): the words changed since the slot's
-    /// version, else every word. A larger table grows the ring and puts the old buffer in `retired`; the caller
-    /// destroys it when no frame in flight reads it. Returns an invalid Buffer when the device refuses the allocation.
+    /// version, else every word. The ring must hold both tables (Reserve); else an invalid Buffer.
     Slot Bind(Rendering::IDevice& device, const Key& key, const PackedPageTable& height,
-              const PackedPageTable* surface, uint32 frameSlot, Rendering::BufferHandle& retired);
+              const PackedPageTable* surface, uint32 frameSlot);
     /// Records a copy of slot `frameSlot` into the ring's readback buffer, which has host-cached memory. Call it
     /// on request, in the frame that binds the slot, and only after the last copy was read or dropped.
     /// False when the ring has no buffer or the device refuses the readback buffer.
@@ -107,6 +112,7 @@ private:
 
     Rendering::BufferHandle m_Buffer;
     uint32 m_SlotWords = 0;
+    uint64 m_LoggedRefusalBytes = 0; // the ring size of the last logged refusal; 0 after a growth
     std::array<SlotState, kSlots> m_Slots{};
     std::vector<PageWordRange> m_Runs; // scratch of WriteTable
     Rendering::BufferHandle m_Readback; // one slot of m_ReadbackWords words

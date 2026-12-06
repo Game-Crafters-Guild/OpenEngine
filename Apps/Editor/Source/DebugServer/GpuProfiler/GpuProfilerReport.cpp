@@ -164,8 +164,12 @@ nlohmann::json DescribeGpuProfiler(const GpuProfilerReportInput& input)
                               {"resolvedPasses", resolveStats.ResolvedPasses},
                               {"sharedSpanPasses", resolveStats.SharedSpanPasses},
                               {"distinctSpanGpuMs", resolveStats.DistinctSpanGpuMs}};
-    result["lastFrame"] = {
+    nlohmann::json lastFrame = {
         {"passes", std::move(passes)}, {"skippedPasses", std::move(skippedPasses)}, {"totalCpuMs", totalCpu}};
+    // Without pass rows no frame has resolved, so there is no frame to name.
+    if (!input.Timings.empty())
+        lastFrame["frame"] = input.ResolveStats.Frame;
+    result["lastFrame"] = std::move(lastFrame);
     return result;
 }
 

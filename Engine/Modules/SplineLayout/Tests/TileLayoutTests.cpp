@@ -1158,8 +1158,7 @@ std::vector<CenterSample> StraightAtHeading(float32 yawDeg, float32 length, uint
 
 const Mathematics::Matrix4x4& IdentityPlacer()
 {
-    static const float32 kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    static const Mathematics::Matrix4x4 inverse = SplineLayout::InvertPlacerWorld(kIdentity);
+    static const Mathematics::Matrix4x4 inverse = SplineLayout::InvertPlacerWorld(Mathematics::Matrix4x4::Identity());
     return inverse;
 }
 

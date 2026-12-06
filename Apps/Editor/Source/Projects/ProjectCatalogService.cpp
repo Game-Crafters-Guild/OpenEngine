@@ -3,14 +3,15 @@
 #include "Editor/EditorPaths.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Platform/HttpClient.h"
 #include "JobSystem/JobChannel.h"
+#include "Types/Fnv1a.h"
+#include "Types/FormatNumber.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <fstream>
-#include <sstream>
 #include <system_error>
 
 namespace GameEngine::Editor
@@ -28,7 +29,7 @@ constexpr const char* kCommunityManifestSourcePrefKey = "communityManifestSource
 
 bool IsHttpSource(const std::string& source)
 {
-    return source.rfind("http://", 0) == 0 || source.rfind("https://", 0) == 0;
+    return source.starts_with("http://") || source.starts_with("https://");
 }
 
 // Directory (local) or URL prefix (remote) the manifest's relative thumbnail
@@ -37,17 +38,6 @@ std::string SourceBaseOf(const std::string& source)
 {
     const size_t slash = source.find_last_of("/\\");
     return slash == std::string::npos ? std::string{} : source.substr(0, slash);
-}
-
-bool ReadFileToString(const fs::path& path, std::string& outText)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return false;
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    outText = buffer.str();
-    return true;
 }
 
 // Temp-file + rename so a concurrent reader (second editor instance) never
@@ -89,15 +79,8 @@ std::string ThumbnailExtensionOf(const std::string& url)
 // and entries with the same id from different catalog sources can't collide.
 std::string UrlHashOf(const std::string& url)
 {
-    uint64_t hash = 14695981039346656037ull;
-    for (const char c : url)
-    {
-        hash ^= static_cast<unsigned char>(c);
-        hash *= 1099511628211ull;
-    }
-    char hex[17];
-    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
-    return hex;
+    constexpr int kUrlHashDigits = 16;
+    return FormatHex(Hashing::Fnv1a64(url), kUrlHashDigits);
 }
 
 // Rewrite each entry's remote thumbnail URL to a file in the cache dir,
@@ -193,7 +176,7 @@ bool ProjectCatalogService::LoadTemplateCatalog(ProjectCatalog& outCatalog,
     const fs::path manifestPath = outRootDir / kManifestFileName;
 
     std::string jsonText;
-    if (!ReadFileToString(manifestPath, jsonText))
+    if (!ReadFileTextShared(manifestPath, jsonText))
     {
         if (outError)
             *outError = "Template manifest not found: " + manifestPath.generic_string();
@@ -271,7 +254,7 @@ void ProjectCatalogService::FetchWorker(std::string source, fs::path cacheRoot)
                 ? "HTTP " + std::to_string(response.statusCode)
                 : response.error;
     }
-    else if (!ReadFileToString(source, jsonText))
+    else if (!ReadFileTextShared(source, jsonText))
     {
         fetchError = "Could not read manifest file: " + source;
     }
@@ -298,7 +281,7 @@ void ProjectCatalogService::FetchWorker(std::string source, fs::path cacheRoot)
     snapshot.Error = fetchError;
     std::string cachedText;
     std::string cachedParseError;
-    if (ReadFileToString(cachedManifest, cachedText) &&
+    if (ReadFileTextShared(cachedManifest, cachedText) &&
         ParseProjectCatalog(cachedText, SourceBaseOf(source), snapshot.Catalog, &cachedParseError))
     {
         ResolveThumbnailsToCache(snapshot.Catalog, thumbnailCacheDir, /*allowDownload=*/false);

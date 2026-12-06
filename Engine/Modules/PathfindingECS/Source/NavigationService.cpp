@@ -45,8 +45,7 @@ namespace
 struct QueuedDirtyBox
 {
     uint64 WorldId = 0;
-    ECS::EntityHandle Surface;
-    Mathematics::Rect Box;
+    NavigationDirtyBox Box;
 };
 // Lives with the service: Shutdown clears it.
 std::vector<QueuedDirtyBox> s_DirtyBoxes;
@@ -100,18 +99,18 @@ uint64 NavigationService::GetGeneration()
     return s_Generation;
 }
 
-void NavigationService::QueueDirtyBox(uint64 worldId, ECS::EntityHandle surface, const Mathematics::Rect& box)
+void NavigationService::QueueDirtyBox(uint64 worldId, const NavigationDirtyBox& box)
 {
     if (s_Instance)
-        s_DirtyBoxes.push_back({worldId, surface, box});
+        s_DirtyBoxes.push_back({worldId, box});
 }
 
-void NavigationService::TakeDirtyBoxes(uint64 worldId, std::vector<std::pair<ECS::EntityHandle, Mathematics::Rect>>& out)
+void NavigationService::TakeDirtyBoxes(uint64 worldId, std::vector<NavigationDirtyBox>& out)
 {
     std::erase_if(s_DirtyBoxes, [&](const QueuedDirtyBox& queued) {
         if (queued.WorldId != worldId)
             return false;
-        out.emplace_back(queued.Surface, queued.Box);
+        out.push_back(queued.Box);
         return true;
     });
 }

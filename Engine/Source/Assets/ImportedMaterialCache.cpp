@@ -1,9 +1,9 @@
 #include "Assets/ImportedMaterialCache.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/ModelAsset.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <nlohmann/json.hpp>
 

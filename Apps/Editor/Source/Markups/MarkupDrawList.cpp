@@ -7,11 +7,14 @@
 #include "ECS/Query.h"
 #include "ECS/World.h"
 #include "Components/Spline/SplineComponent.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Markups/MarkupEditorBridge.h"
+#include "MarkupECS/MarkupRegionArea.h"
 #include "Markups/MarkupRegion/MarkupRegionDisplay.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector4.h"
+#include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Common/Frustum.h"
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
@@ -29,16 +32,10 @@ using Components::MarkupRegion;
 using Components::MarkupVolume;
 using Mathematics::Vector2;
 using Mathematics::Vector3;
+using Mathematics::WorldPosition;
 
 namespace
 {
-
-// MarkupDisplayRgb as the draw item's channels.
-std::array<float32, 3> DisplayRgb(const Markup& markup)
-{
-    const ColorSRGB color = MarkupDisplayRgb(markup);
-    return {color.r, color.g, color.b};
-}
 
 // What one collection reads per mark-up.
 struct ItemSource
@@ -46,33 +43,40 @@ struct ItemSource
     ECS::World& World;
     const MarkupEditorBridge& Bridge;
     const MarkupHighlightState& Highlight;
-    Vector3 CameraPos;
-    const Mathematics::Vector4* FrustumPlanes;
+    WorldPosition Eye;
+    const MarkupViewFrustum* Frustum;
     uint64 Frame;
     std::vector<MarkupDrawItem>& Items;
     // Read on the first region that draws (the bridge's, once per frame), then shared.
     const MarkupRegionFrameGround* RegionGround = nullptr;
 };
 
+// Whether the sphere at `center` in `anchor`'s frame with `radius` may be in the source's view.
+bool SphereMayBeInView(const ItemSource& source, const WorldPosition& anchor, const Vector3& center, float32 radius)
+{
+    if (!source.Frustum)
+        return true;
+    const Vector3 fromOrigin = (anchor - source.Frustum->Origin) + center;
+    return Rendering::TestSphereFrustum(fromOrigin, radius, source.Frustum->Planes.data());
+}
+
 void AddDrawItem(const ItemSource& source, ECS::EntityHandle entity, const Markup& markup, const MarkupVolume& shape,
                  const Components::WorldTransform& transform)
 {
     if (source.Bridge.IsHidden(source.World, entity))
         return;
-    const std::optional<MarkupWorldVolume> volume = MarkupWorldVolumeFromMatrix(
-        shape.Shape, transform.ToMatrix4x4(transform.GetPosition() - Mathematics::WorldPosition{}));
+    const std::optional<MarkupWorldVolume> volume = MarkupWorldVolumeOf(shape.Shape, transform);
     if (!volume)
         return;
     MarkupDrawItem& item = source.Items.emplace_back();
     item.Entity = entity;
     item.Volume = *volume;
-    item.Rgb = DisplayRgb(markup);
-    item.DistanceSq = (volume->Center - source.CameraPos).LengthSquared();
+    item.DisplayColor = MarkupDisplayRgb(markup);
+    item.DistanceSq = (volume->FrameCenter - (source.Eye - volume->Anchor)).LengthSquared();
     item.Selected = source.Highlight.IsSelected(entity);
     item.Hovered = source.Highlight.IsHovered(entity);
-    item.CameraInside = MarkupVolumeContains(*volume, source.CameraPos);
-    item.OutOfView = source.FrustumPlanes &&
-                     !Rendering::TestSphereFrustum(volume->Center, volume->BoundingRadius, source.FrustumPlanes);
+    item.CameraInside = MarkupVolumeContains(*volume, source.Eye);
+    item.OutOfView = !SphereMayBeInView(source, volume->Anchor, volume->FrameCenter, volume->BoundingRadius);
 }
 
 // A sphere holding everything a region's or a path's display can reach, from its knots alone
@@ -82,7 +86,7 @@ void AddDrawItem(const ItemSource& source, ECS::EntityHandle entity, const Marku
 bool SplineShapeMayBeInView(const ItemSource& source, ECS::EntityHandle entity, float32 extrudeHeight,
                             const Components::WorldTransform& transform)
 {
-    if (!source.FrustumPlanes)
+    if (!source.Frustum)
         return true;
     const auto* spline = source.World.GetComponent<Components::SplineComponent>(entity);
     const SplineECS::SplineService* splines = SplineECS::SplineService::TryGet();
@@ -92,8 +96,8 @@ bool SplineShapeMayBeInView(const ItemSource& source, ECS::EntityHandle entity, 
             : nullptr;
     if (!data || data->Points.empty())
         return false;
-    const Mathematics::Matrix4x4 matrix =
-        transform.ToMatrix4x4(transform.GetPosition() - Mathematics::WorldPosition{});
+    const Components::WorldTransform::Frame frame = transform.ToFrame();
+    const Mathematics::Matrix4x4& matrix = frame.Matrix;
     Vector3 min = matrix.TransformPoint(data->Points.front().Position);
     Vector3 max = min;
     for (const auto& point : data->Points)
@@ -105,12 +109,14 @@ bool SplineShapeMayBeInView(const ItemSource& source, ECS::EntityHandle entity, 
     const Vector3 center = (min + max) * 0.5f;
     const float32 groundRadius = std::sqrt((max.x - min.x) * (max.x - min.x) + (max.z - min.z) * (max.z - min.z)) * 0.5f;
     const float32 radius = groundRadius * 2.0f + extrudeHeight;
-    return Rendering::TestSphereFrustum(center, radius, source.FrustumPlanes);
+    return SphereMayBeInView(source, frame.Anchor, center, radius);
 }
 
-// Whether `point` stands inside the region's prism: inside its area and below its highest top.
-bool InsideRegion(const MarkupECS::MarkupRegionDisplayCache::Entry& display, const Vector3& point)
+// Whether the world point `world` stands inside the region's prism: inside its area and below its
+// highest top.
+bool InsideRegion(const MarkupECS::MarkupRegionDisplayCache::Entry& display, const WorldPosition& world)
 {
+    const Vector3 point = world - display.GroundKey.Anchor;
     const MarkupECS::MarkupRegionGround& ground = display.Ground;
     return point.y < ground.Top + display.ExtrudeHeight && ground.Contains(Vector2(point.x, point.z));
 }
@@ -136,22 +142,23 @@ void AddSplineShapeItem(ItemSource& source, ECS::EntityHandle entity, const Mark
     item.Path = path;
     const MarkupECS::MarkupRegionGround& ground = display->Ground;
     const float32 halfHeight = display->ExtrudeHeight * 0.5f;
-    item.Volume.Center = ground.Center + Vector3(0.0f, halfHeight, 0.0f);
+    item.Volume.Anchor = display->GroundKey.Anchor;
+    item.Volume.FrameCenter = ground.Center + Vector3(0.0f, halfHeight, 0.0f);
     item.Volume.BoundingRadius = std::sqrt(ground.Radius * ground.Radius + halfHeight * halfHeight) + halfHeight;
-    item.Volume.TopY = display->Mesh.Label.y;
-    item.Rgb = DisplayRgb(markup);
-    item.DistanceSq = (item.Volume.Center - source.CameraPos).LengthSquared();
+    item.Volume.FrameTopY = display->Mesh.Label.y;
+    item.DisplayColor = MarkupDisplayRgb(markup);
+    item.DistanceSq = (item.Volume.FrameCenter - (source.Eye - item.Volume.Anchor)).LengthSquared();
     item.Selected = source.Highlight.IsSelected(entity);
     item.Hovered = source.Highlight.IsHovered(entity);
-    item.CameraInside = InsideRegion(*display, source.CameraPos);
-    item.OutOfView = source.FrustumPlanes && !Rendering::TestSphereFrustum(item.Volume.Center, item.Volume.BoundingRadius,
-                                                                          source.FrustumPlanes);
+    item.CameraInside = InsideRegion(*display, source.Eye);
+    item.OutOfView =
+        !SphereMayBeInView(source, item.Volume.Anchor, item.Volume.FrameCenter, item.Volume.BoundingRadius);
 }
 
 // Marks the items that are an Exclude member of a region the viewer has not hidden; `excluded` is
 // scratch, kept by the caller to reuse its allocation.
 void MarkExcludeMembers(ECS::World& world, const MarkupEditorBridge& bridge, std::vector<MarkupDrawItem>& items,
-                        std::vector<uint32>& excluded)
+                        std::vector<ECS::EntityHandle>& excluded)
 {
     excluded.clear();
     world.Query<ECS::Read<Markup>, ECS::Read<MarkupRegion>>().Each(
@@ -161,14 +168,14 @@ void MarkExcludeMembers(ECS::World& world, const MarkupEditorBridge& bridge, std
             for (uint32 i = 0; i < std::min(component.MemberCount, Components::kMaxRegionMembers); ++i)
             {
                 if (component.Members[i].Mode == Components::MarkupMemberMode::Exclude)
-                    excluded.push_back(component.Members[i].Entity.id);
+                    excluded.push_back(component.Members[i].Entity);
             }
         });
     if (excluded.empty())
         return;
     std::sort(excluded.begin(), excluded.end());
     for (MarkupDrawItem& item : items)
-        item.ExcludeMember = std::binary_search(excluded.begin(), excluded.end(), item.Entity.id);
+        item.ExcludeMember = std::binary_search(excluded.begin(), excluded.end(), item.Entity);
 }
 
 // The body cap's order: selected and hovered mark-ups first, then the nearest; the ones that
@@ -185,17 +192,25 @@ bool BodiesFirst(const MarkupDrawItem& a, const MarkupDrawItem& b)
 
 } // namespace
 
+MarkupViewFrustum MarkupViewFrustumOf(const Rendering::CameraData& camera)
+{
+    MarkupViewFrustum frustum;
+    frustum.Origin = WorldPosition::FromSector(Engine::Renderer::CameraRenderOriginSector(camera), Vector3());
+    Rendering::ExtractFrustumPlanes(camera.viewProjRel, frustum.Planes.data());
+    return frustum;
+}
+
 std::size_t CollectMarkupDrawItems(ECS::World& world, const MarkupEditorBridge& bridge,
-                                   const MarkupHighlightState& highlight, const Vector3& cameraPos,
-                                   const Mathematics::Vector4* frustumPlanes, uint64 frame,
-                                   std::vector<MarkupDrawItem>& items, std::vector<uint32>& excludedScratch)
+                                   const MarkupHighlightState& highlight, const WorldPosition& eye,
+                                   const MarkupViewFrustum* frustum, uint64 frame,
+                                   std::vector<MarkupDrawItem>& items, std::vector<ECS::EntityHandle>& excludedScratch)
 {
     GE_CPU_PROFILE_SCOPE("Markups.CollectDrawItems");
     items.clear();
     // Mark-ups are editor-only and edited in the edit world: play draws none.
     if (bridge.IsInPlayMode())
         return 0;
-    ItemSource source{world, bridge, highlight, cameraPos, frustumPlanes, frame, items};
+    ItemSource source{world, bridge, highlight, eye, frustum, frame, items};
     world.Query<ECS::Read<Markup>, ECS::Read<MarkupVolume>, ECS::Read<Components::WorldTransform>>().Each(
         [&source](ECS::EntityHandle entity, const Markup& markup, const MarkupVolume& shape,
                   const Components::WorldTransform& transform) { AddDrawItem(source, entity, markup, shape, transform); });

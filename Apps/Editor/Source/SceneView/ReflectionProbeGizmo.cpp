@@ -26,9 +26,9 @@ namespace
 constexpr float kMinProbeExtent = 0.0001f;
 constexpr int kEllipseSegments = 48;
 
+// The probe's oriented box around its transform's position.
 struct ProbeVolume
 {
-    Vector3 Center{0.0f, 0.0f, 0.0f};
     Vector3 AxisX{1.0f, 0.0f, 0.0f};
     Vector3 AxisY{0.0f, 1.0f, 0.0f};
     Vector3 AxisZ{0.0f, 0.0f, 1.0f};
@@ -39,7 +39,6 @@ struct ProbeVolume
 ProbeVolume ExtractProbeVolume(const WorldTransform& xf)
 {
     ProbeVolume volume{};
-    volume.Center = xf.GetPosition() - Mathematics::WorldPosition{};
 
     const Vector3 ax(xf.Basis[0]);
     const Vector3 ay(xf.Basis[1]);
@@ -58,19 +57,19 @@ ProbeVolume ExtractProbeVolume(const WorldTransform& xf)
     return volume;
 }
 
-// Rotation-only probe frame: unit axes as columns, centre as translation.
-Mathematics::Matrix4x4 MakeVolumeTransform(const ProbeVolume& volume)
+// Rotation-only probe frame relative to the probe's position: unit axes as columns, no translation.
+Mathematics::Matrix4x4 MakeVolumeRotation(const ProbeVolume& volume)
 {
     Mathematics::Matrix4x4 transform;
     transform[0] = glm::vec4(volume.AxisX.x, volume.AxisX.y, volume.AxisX.z, 0.0f);
     transform[1] = glm::vec4(volume.AxisY.x, volume.AxisY.y, volume.AxisY.z, 0.0f);
     transform[2] = glm::vec4(volume.AxisZ.x, volume.AxisZ.y, volume.AxisZ.z, 0.0f);
-    transform[3] = glm::vec4(volume.Center.x, volume.Center.y, volume.Center.z, 1.0f);
+    transform[3] = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
     return transform;
 }
 
 void DrawProbeIcon(GizmoRenderContext& ctx,
-                   const Vector3& pos,
+                   const GizmoPoint& pos,
                    const Vector3& right,
                    const Vector3& up,
                    float radius,
@@ -112,10 +111,10 @@ void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
     if (!world)
         return;
 
-    const Vector3* camPosPtr = context.GetCameraWorldPosition();
-    if (!camPosPtr)
+    const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition();
+    if (!eye)
         return;
-    const Vector3& camPos = *camPosPtr;
+    const GizmoPoint camPos = context.ToDrawFrame(*eye);
     const float orthoHeight = (context.HasOrthoHeight() && context.GetOrthoHeight() > 0.0f)
                                   ? context.GetOrthoHeight()
                                   : 0.0f;
@@ -137,12 +136,12 @@ void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
                   if (!volume.Valid)
                       return;
 
-                  const Vector3& pos = volume.Center;
+                  const GizmoPoint pos = context.ToDrawFrame(xf.GetPosition());
                   Vector3 right;
                   Vector3 up;
-                  BuildBillboardBasis(pos, camPos, right, up);
+                  BuildBillboardBasis(camPos - pos, right, up);
 
-                  const float iconRadius = ComputeGizmoIconWorldRadius(pos, camPos, orthoHeight);
+                  const float iconRadius = ComputeGizmoIconWorldRadius(pos - camPos, orthoHeight);
                   const Color iconColor(emphasize ? 0.65f : 0.36f,
                                         emphasize ? 0.90f : 0.76f,
                                         1.0f,
@@ -158,9 +157,9 @@ void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
 
                   if (probe.BoxProjection)
                   {
-                      const Mathematics::Matrix4x4 volumeTransform = MakeVolumeTransform(volume);
+                      const GizmoFrame volumeTransform = context.ToDrawFrame(xf.GetPosition(), MakeVolumeRotation(volume));
                       const Vector3 boxMin = halfExtents * -1.0f;
-                      context.DrawTransformedWireBox(boxMin, halfExtents, volumeTransform, influenceColor,
+                      context.DrawTransformedWireBox(volumeTransform, boxMin, halfExtents, influenceColor,
                                                      isSelected ? 1.6f : 1.2f);
 
                       const float blend = std::clamp(
@@ -175,12 +174,12 @@ void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
                           if (innerMax.x > 0.0f && innerMax.y > 0.0f && innerMax.z > 0.0f)
                           {
                               const Vector3 innerMin = innerMax * -1.0f;
-                              context.DrawTransformedWireBox(innerMin, innerMax, volumeTransform, blendColor,
+                              context.DrawTransformedWireBox(volumeTransform, innerMin, innerMax, blendColor,
                                                              1.0f);
                           }
                       }
 
-                      const Vector3 origin = pos + volume.AxisX * probe.OriginOffsetX +
+                      const GizmoPoint origin = pos + volume.AxisX * probe.OriginOffsetX +
                                              volume.AxisY * probe.OriginOffsetY +
                                              volume.AxisZ * probe.OriginOffsetZ;
                       if (std::fabs(probe.OriginOffsetX) > 0.0001f ||
@@ -194,7 +193,7 @@ void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
                       return;
                   }
 
-                  DrawWireEllipsoid(context, volume.Center, volume.AxisX, volume.AxisY, volume.AxisZ, halfExtents,
+                  DrawWireEllipsoid(context, pos, volume.AxisX, volume.AxisY, volume.AxisZ, halfExtents,
                                     influenceColor, isSelected ? 1.6f : 1.2f, kEllipseSegments);
 
                   const float influenceRadius = std::max({halfExtents.x, halfExtents.y, halfExtents.z});
@@ -205,14 +204,10 @@ void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
                                               std::max(0.0f, halfExtents.y - blend),
                                               std::max(0.0f, halfExtents.z - blend));
                       if (innerHalf.x > 0.0f && innerHalf.y > 0.0f && innerHalf.z > 0.0f)
-                          DrawWireEllipsoid(context, volume.Center, volume.AxisX, volume.AxisY, volume.AxisZ,
+                          DrawWireEllipsoid(context, pos, volume.AxisX, volume.AxisY, volume.AxisZ,
                                             innerHalf, blendColor, 1.0f, kEllipseSegments);
                   }
               });
 }
 
 } // namespace GameEngine::Editor::SceneTools
-
-namespace GameEngine::Editor::SceneTools
-{
-}

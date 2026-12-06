@@ -1,8 +1,9 @@
-// Unit tests for the pure prop-coverage-floor math (PropCoverageFloor.h): NDC
-// coverage, the resolution-independent pixel->NDC floor conversion, and the
+// Unit tests for the pure prop-coverage-floor math (PropCoverageFloor.h): the
+// resolution-independent pixel->NDC floor conversion, and the
 // hysteresis cull decision a future scatter floor block must mirror. The math
 // currently feeds the GE_PROP_CENSUS sizing diagnostic only. No device.
 
+#include "Engine/Rendering/MeshLODThresholds.h"
 #include "Engine/Rendering/PropCoverageFloor.h"
 
 #include <gtest/gtest.h>
@@ -31,15 +32,6 @@ FloorParams MakeParams(float floorPx)
 }
 
 } // namespace
-
-TEST(PropCoverageFloor, CoverageNdcMatchesScatterLodIdiom)
-{
-    // coverage = r * projScaleY / dist — the ge_SelectLOD idiom pre-bias.
-    EXPECT_FLOAT_EQ(CoverageNdc(1.0f, 1.0f, 100.0f), 0.01f);
-    EXPECT_FLOAT_EQ(CoverageNdc(2.0f, 1.5f, 300.0f), 0.01f);
-    // Distance clamps at 1e-4 so a camera-coincident center cannot divide by 0.
-    EXPECT_FLOAT_EQ(CoverageNdc(1.0f, 1.0f, 0.0f), CoverageNdc(1.0f, 1.0f, 1e-4f));
-}
 
 TEST(PropCoverageFloor, FloorNdcConversionIsDiameterOverHeight)
 {

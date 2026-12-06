@@ -9,9 +9,11 @@
 #include "UI/UIFrameBufferRing.h"
 #include "UI/UIManager.h"
 #include "UI/UIPrimitive.h"
+#include "UI/UITextureRegistry.h"
 
 #include <cstddef>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -62,6 +64,22 @@ struct UIManagerSdfRingAccess
             interiors->Refresh(sources);
         }
         ui.m_SdfOpaqueInteriors = std::move(interiors);
+    }
+    static size_t ResolvedRGBindingCount(const UIManager& ui) { return ui.m_SdfResolvedRGBindings.size(); }
+    static Rendering::TextureHandle BoundExternalTexture(const UIManager& ui, std::string_view externalName)
+    {
+        if (!ui.m_SdfTextureRegistry)
+            return {};
+        for (const auto& binding : ui.m_SdfDeferredRGBindings)
+        {
+            if (binding.ExternalName == externalName && binding.Reservation.IsValid())
+            {
+                const auto handles =
+                    ui.m_SdfTextureRegistry->GetTextureHandlesForSlots({binding.Reservation.Index()});
+                return handles.empty() ? Rendering::TextureHandle{} : handles.front();
+            }
+        }
+        return {};
     }
 };
 

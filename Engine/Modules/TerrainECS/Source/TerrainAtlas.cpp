@@ -54,7 +54,7 @@ AtlasGeometry MakeAtlasGeometry(uint32 tileRes, uint32 slotCount,
         return geo;
 
     geo.TileRes = tileRes;
-    geo.SlotStride = tileRes + 2u * kAtlasApron;
+    geo.SlotStride = AtlasSlotStride(tileRes);
     geo.SlotCount = slotCount;
     geo.TilesPerAxisX = tilesPerAxisX;
     geo.TilesPerAxisZ = tilesPerAxisZ;
@@ -76,7 +76,7 @@ uint32 DeriveAtlasSlotCount(uint32 tilesPerAxisX, uint32 tilesPerAxisZ, uint32 t
     if (tileRes < 2u)
         return 1u;
 
-    const uint64 slotStride = static_cast<uint64>(tileRes) + 2ull * kAtlasApron;
+    const uint64 slotStride = AtlasSlotStride(tileRes);
     const uint64 bytesPerSlot =
         slotStride * slotStride * static_cast<uint64>(std::max(kAtlasSlotBytesPerTexel, bytesPerTexel));
 

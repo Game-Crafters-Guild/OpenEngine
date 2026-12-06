@@ -29,6 +29,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ed = GameEngine::Editor;
@@ -254,11 +256,12 @@ TEST(EditorMenuRegistry, FolderMenuItemsDispatchTheFolderAndKeepTheirId)
     const auto received = std::make_shared<std::filesystem::path>();
     registry.RegisterDirectoryMenuItem({"SdkTest Folder Item", 0, {}, [received](const std::filesystem::path& folder) {
                                             *received = folder;
+                                            return ed::EditorDirectoryItemOutcome::NoFile();
                                         }});
     const auto findItem = [&] {
         const auto items = registry.DirectoryMenuSnapshot();
-        const auto it = std::find_if(items.begin(), items.end(), [](const ed::EditorDirectoryMenuItemSnapshot& i) {
-            return i.Path == "SdkTest Folder Item";
+        const auto it = std::find_if(items.begin(), items.end(), [](const ed::EditorDirectoryMenuItemSnapshot& item) {
+            return item.Path == "SdkTest Folder Item";
         });
         return it == items.end() ? 0u : it->CommandId;
     };
@@ -267,19 +270,83 @@ TEST(EditorMenuRegistry, FolderMenuItemsDispatchTheFolderAndKeepTheirId)
     for (const auto& toolbarItem : registry.Snapshot())
         EXPECT_NE(toolbarItem.CommandId, id);
 
-    EXPECT_TRUE(registry.TryInvokeDirectoryItem(id, "Assets/Props"));
+    int reveals = 0;
+    int failures = 0;
+    const auto countReveal = [&reveals](const std::filesystem::path&) { ++reveals; };
+    const auto countFailure = [&failures](std::string_view, const std::filesystem::path&) { ++failures; };
+    EXPECT_TRUE(registry.TryInvokeDirectoryItem(id, "Assets/Props", countReveal, countFailure));
     EXPECT_EQ(*received, std::filesystem::path("Assets/Props"));
-    EXPECT_FALSE(registry.TryInvokeDirectoryItem(id + 0x100u, "Assets/Props"));
+    EXPECT_EQ(reveals, 0) << "an item that creates nothing must not ask for a reveal";
+    EXPECT_EQ(failures, 0) << "an item that creates no file must not report a failed create";
+    EXPECT_FALSE(registry.TryInvokeDirectoryItem(id + 0x100u, "Assets/Props", countReveal, countFailure));
 
     const auto replaced = std::make_shared<bool>(false);
-    registry.RegisterDirectoryMenuItem(
-        {"SdkTest Folder Item", 0, {}, [replaced](const std::filesystem::path&) { *replaced = true; }});
+    registry.RegisterDirectoryMenuItem({"SdkTest Folder Item", 0, {}, [replaced](const std::filesystem::path&) {
+                                            *replaced = true;
+                                            return ed::EditorDirectoryItemOutcome::NoFile();
+                                        }});
     EXPECT_EQ(findItem(), id);
-    EXPECT_TRUE(registry.TryInvokeDirectoryItem(id, "Assets"));
+    EXPECT_TRUE(registry.TryInvokeDirectoryItem(id, "Assets", countReveal, countFailure));
     EXPECT_TRUE(*replaced);
 
     std::string error;
     registry.RegisterCommand({id, [](std::string*) { return true; }});
     EXPECT_EQ(registry.InvokeCommand(id, &error), ed::EditorCommandResult::NotFound)
         << "a fixed-id command may not take a folder item's id";
+}
+
+// The folder menu's dispatch passes the file that an item returns to the reveal,
+// which selects the file and starts its rename.
+TEST(EditorMenuRegistry, FolderMenuItemThatCreatesAFileAsksTheRevealForIt)
+{
+    auto& registry = ed::EditorMenuRegistry::Get();
+    registry.RegisterDirectoryMenuItem({"SdkTest Folder Create", 0, {}, [](const std::filesystem::path& folder) {
+                                            return ed::EditorDirectoryItemOutcome::Created(folder / "NewThing.asset");
+                                        }});
+    const auto items = registry.DirectoryMenuSnapshot();
+    const auto it = std::find_if(items.begin(), items.end(), [](const ed::EditorDirectoryMenuItemSnapshot& item) {
+        return item.Path == "SdkTest Folder Create";
+    });
+    ASSERT_NE(it, items.end());
+
+    std::vector<std::filesystem::path> revealed;
+    EXPECT_TRUE(registry.TryInvokeDirectoryItem(
+        it->CommandId, "Assets/Props", [&revealed](const std::filesystem::path& created) { revealed.push_back(created); },
+        {}));
+    ASSERT_EQ(revealed.size(), 1u);
+    EXPECT_EQ(revealed[0], std::filesystem::path("Assets/Props") / "NewThing.asset");
+    EXPECT_TRUE(registry.TryInvokeDirectoryItem(it->CommandId, "Assets/Props", {}, {}));
+}
+
+// A failed create reaches the failure report with the item's path and the folder, and asks for no reveal: both when
+// the item says CreateFailed and when it passes on the empty path of a create that wrote nothing.
+TEST(EditorMenuRegistry, FolderMenuItemThatWroteNoFileReportsTheFailedCreate)
+{
+    auto& registry = ed::EditorMenuRegistry::Get();
+    registry.RegisterDirectoryMenuItem({"SdkTest/Create Fails", 0, {}, [](const std::filesystem::path&) {
+                                            return ed::EditorDirectoryItemOutcome::CreateFailed();
+                                        }});
+    registry.RegisterDirectoryMenuItem({"SdkTest/Create Writes Nothing", 0, {}, [](const std::filesystem::path&) {
+                                            return ed::EditorDirectoryItemOutcome::Created({});
+                                        }});
+    const auto items = registry.DirectoryMenuSnapshot();
+    for (const char* path : {"SdkTest/Create Fails", "SdkTest/Create Writes Nothing"})
+    {
+        const auto it = std::find_if(items.begin(), items.end(), [path](const ed::EditorDirectoryMenuItemSnapshot& item) {
+            return item.Path == path;
+        });
+        ASSERT_NE(it, items.end()) << path;
+
+        int reveals = 0;
+        std::vector<std::pair<std::string, std::filesystem::path>> failures;
+        EXPECT_TRUE(registry.TryInvokeDirectoryItem(
+            it->CommandId, "Assets/Props", [&reveals](const std::filesystem::path&) { ++reveals; },
+            [&failures](std::string_view item, const std::filesystem::path& folder) {
+                failures.emplace_back(std::string(item), folder);
+            }));
+        EXPECT_EQ(reveals, 0) << path;
+        ASSERT_EQ(failures.size(), 1u) << path << ": a failed create reached no failure report";
+        EXPECT_EQ(failures[0].first, path);
+        EXPECT_EQ(failures[0].second, std::filesystem::path("Assets/Props"));
+    }
 }

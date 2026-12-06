@@ -8,7 +8,7 @@
 //   a converged planar tree at 32% occupancy with 708k free slots and zero overflow, carrying
 //   25k of standing merge demand that no LEB diamond can ever satisfy — HEALTHY, and
 //
-//   a genuinely saturated pool at 100% occupancy whose splits are being rolled back for want of
+//   a genuinely saturated pool at 100% occupancy whose splits are being refused for want of
 //   slots while the merge frees none — the frozen topology.
 //
 // The old rule called BOTH of them stalled, which is what sent three investigations after a healthy
@@ -77,15 +77,39 @@ TEST(CBTPoolHealthTest, ConvergedLivePoseWithHeadroomIsHealthy)
 
 // [steady-ungated] CONVERGED: live=1048575/1048576 occ=1.0000 free=1 splitDemand=134852
 // splitServed=0 mergeDemand=37853 mergeServed=0 overflowGrowthTail=1718664
-TEST(CBTPoolHealthTest, SaturatedPoolWithRolledBackSplitsIsStalled)
+TEST(CBTPoolHealthTest, SaturatedPoolWithRefusedSplitsIsStalled)
 {
     const CBTTessellationStats st = Stats(1048575u, 134852, 0, 37853, 0);
     const CBTPoolHealth h = DiagnoseCBTPool(st, kPublished);
 
     EXPECT_TRUE(h.Saturated);
-    EXPECT_TRUE(h.MergeStalled) << "splits rolled back at a full pool while the merge frees none IS "
+    EXPECT_TRUE(h.MergeStalled) << "splits refused at a full pool while the merge frees none IS "
                                    "the frozen topology";
     EXPECT_EQ(h.State, CBTPoolState::SaturatedSplitsBlocked);
+}
+
+// [one-bin-short] with the pressure scale held at 1x: live=998119 occ=0.9519 free=50457, every split refused,
+// about 2.09M slots of refused need per update. Split admission refuses whole bins, so this pool cannot hold the
+// view under the full mark.
+TEST(CBTPoolHealthTest, APoolThatRefusesEverySplitUnderTheFullMarkIsSaturated)
+{
+    CBTTessellationStats st = Stats(998119u, 796762, 0, 16690, 0);
+    st.RefusedSplitNeed = 2093034;
+    const CBTPoolHealth h = DiagnoseCBTPool(st, kPublished);
+
+    EXPECT_TRUE(h.Saturated);
+    EXPECT_EQ(h.State, CBTPoolState::SaturatedSplitsBlocked);
+}
+
+// A refill burst refuses the splits that do not fit this update while it serves the rest: the pool is filling.
+TEST(CBTPoolHealthTest, ARefillThatServesSplitsWhileItRefusesSomeIsNotSaturated)
+{
+    CBTTessellationStats st = Stats(926046u, 459196, 401758, 0, 0);
+    st.RefusedSplitNeed = 401762;
+    const CBTPoolHealth h = DiagnoseCBTPool(st, kPublished);
+
+    EXPECT_FALSE(h.Saturated);
+    EXPECT_EQ(h.State, CBTPoolState::NearCapacity);
 }
 
 // A full pool whose splits are still being served is filling, not frozen — the merge is doing its

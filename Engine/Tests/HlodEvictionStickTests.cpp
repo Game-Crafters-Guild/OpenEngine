@@ -143,8 +143,8 @@ struct EvictionHarness {
         world->SwapComponentDirtyFeed();
     }
 
-    const RenderServices::RenderExtractionStats& Stats() const {
-        return rs.GetRenderExtractionStats();
+    const RenderExtractionStats& Stats() const {
+        return extraction->GetStats();
     }
 
     MeshGPUData* Gpu(Entity e) { return world->GetComponentForWrite<MeshGPUData>(e.GetHandle()); }

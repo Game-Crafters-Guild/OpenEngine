@@ -9,14 +9,12 @@
 // once as Opus at 48 kHz; and three corruptions of the Vorbis file (two
 // malformed headers, one forged length), each with valid page CRCs.
 
-#include <gtest/gtest.h>
-
 #include "AssetCore/GUID.h"
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AudioAsset.h"
 #include "Audio/AudioSystem.h"
 #include "EngineLogCapture.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "StagedTestPaths.h"
 
@@ -27,6 +25,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using GameEngine::AssetManager;
 using GameEngine::AudioAsset;
@@ -165,14 +165,26 @@ TEST(AudioOggVorbis, MalformedHeadersAreRefusedByName)
     }
 }
 
-// The fixture with its last page's granule position forged to 2^40 (CRC fixed). The clip's
-// PCM buffer is sized from the length the decoder reports (#4074 tracks that pre-size for
-// every format); libvorbis reports the stream's real length, so this file decodes to its
-// 0.5 s instead of committing gigabytes.
+// An Ogg Vorbis clip whose header declares a length far larger than its audio
+// decodes to its actual frame count, duration, and tightly bounded PCM memory.
 TEST(AudioOggVorbis, AForgedLengthDecodesToTheStreamsRealLength)
 {
-    AudioAsset asset(GUID::Generate(), FixturePath("tone-440hz-vorbis-forged-length.ogg"));
-    ASSERT_TRUE(asset.Load());
-    EXPECT_LE(asset.GetPCMFrameCount(), static_cast<GameEngine::uint64>(2 * kToneSeconds * kVorbisSampleRate));
-    EXPECT_LT(asset.GetDuration(), 1.0f);
+    const GameEngine::uint64 maxExpectedFrames = static_cast<GameEngine::uint64>(2 * kToneSeconds * kVorbisSampleRate);
+
+    AudioAsset autoAsset(GUID::Generate(), FixturePath("tone-440hz-vorbis-forged-length.ogg"));
+    ASSERT_TRUE(autoAsset.Load());
+    EXPECT_GT(autoAsset.GetPCMFrameCount(), 0u);
+    EXPECT_LE(autoAsset.GetPCMFrameCount(), maxExpectedFrames);
+    EXPECT_LT(autoAsset.GetDuration(), 1.0f);
+    EXPECT_EQ(autoAsset.GetMemoryUsage(), autoAsset.GetDataSize());
+
+    AudioAsset pcmAsset(GUID::Generate(), "tone-440hz-vorbis-forged-length.ogg");
+    AudioAsset::RuntimeSettings settings{};
+    settings.loadPolicy = GameEngine::AudioLoadPolicy::DecodeToPCM;
+    GameEngine::ByteBuffer encoded = ReadFixture("tone-440hz-vorbis-forged-length.ogg");
+    const std::size_t encodedSize = encoded.Size();
+    ASSERT_TRUE(pcmAsset.LoadFromDataWithRuntimeSettings(std::move(encoded), settings, encodedSize));
+    EXPECT_EQ(pcmAsset.GetPCMFrameCount(), autoAsset.GetPCMFrameCount());
+    EXPECT_NEAR(pcmAsset.GetDuration(), autoAsset.GetDuration(), 0.001f);
+    EXPECT_EQ(pcmAsset.GetMemoryUsage(), pcmAsset.GetDataSize());
 }

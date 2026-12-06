@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Test-only device coverage for the vertical of the ocean vertex's sector path (ocean_vertex_sector.glsl): the
+// relative Y that the adapter projects (GE_ClipFromSectorLocal) and the fragment's wave height above the sea level.
+
+#include "Includes/storage_access.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer CameraBlock
+{
+#include "Includes/camera_ubo_fields.glsl"
+} Cam;
+
+#include "Includes/vertex_output.glsl"
+#include "Includes/camera_relative.glsl"
+#include "Ocean/ocean_vertex_sector.glsl"
+
+struct OceanVertexSectorCase
+{
+    vec4 position; // xyz: the vertex as the modifier holds it (X and Z relative to the view's sector, world Y); w: sea level
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer CasesIn
+{
+    OceanVertexSectorCase cases[];
+};
+
+layout(std430, set = 0, binding = 2) GE_STORAGE_WRITEONLY buffer ResultsOut
+{
+    vec4 results[]; // x: the relative Y, y: the fragment's world Y, z: the wave height, w: 1 when written
+};
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    VertexOutput v = DefaultVertexOutput();
+    OceanWriteVertexSectorPath(v, cases[i].position.xyz);
+    vec3 recomposedWorld;
+    vec3 relWorld;
+    GE_ClipFromSectorLocal(v.position, v.sector, recomposedWorld, relWorld);
+    const vec3 fragmentWorld = GE_SectorVertexWorldPosition(v, recomposedWorld);
+    results[i] = vec4(relWorld.y, fragmentWorld.y, fragmentWorld.y - cases[i].position.w, 1.0);
+}

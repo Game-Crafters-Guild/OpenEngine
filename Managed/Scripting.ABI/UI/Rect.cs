@@ -10,8 +10,9 @@ namespace GameEngine.Scripting
     /// <remarks>
     /// For a transformed element it is the axis-aligned bounds of the transformed box, so it can hold points
     /// the element does not cover. A tooltip, a menu or a drag anchors to it. The box is closed: its right and
-    /// bottom edges are part of it, as in the UI's own hit test. <c>Input.GetMousePosition()</c> is in
-    /// play-surface pixels, which differ from UI pixels when the UI scale is not 1.
+    /// bottom edges are part of it, as in the UI's own hit test. <c>Input.GetMousePosition()</c> is in the
+    /// host's units (the editor's UI units in the Game View, the window's cursor units in the Player), which
+    /// are not these UI pixels in general: test a pointer against a rect with a pointer event's X and Y.
     /// </remarks>
     public readonly record struct Rect(float X, float Y, float Width, float Height)
     {

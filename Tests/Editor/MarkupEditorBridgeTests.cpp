@@ -11,6 +11,7 @@
 #include "Markups/MarkupsPanelRows.h"
 
 #include "DebugServer/DebugServerReply.h"
+#include "InspectorLayoutFixture.h"
 
 #include "Components/Markup/Markup.h"
 #include "Components/Name.h"
@@ -29,9 +30,12 @@
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "MarkupECS/MarkupService.h"
+#include "Mathematics/Interpolation.h"
+#include "Scene/SceneDocumentManager.h"
 #include "Scene/WorldSnapshotCommand.h"
-#include "TestEnvVar.h"
+#include "ScopedEditorUserDataRoot.h"
 #include "TestTempDir.h"
+#include "Types/ColorUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/Controls/Dropdown.h"
@@ -43,6 +47,7 @@
 #include "UI/StyleProperties.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
+#include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <gtest/gtest.h>
@@ -96,6 +101,21 @@ std::vector<T*> FindAll(UIElement& root)
     return found;
 }
 
+// The opaque color that a resolved 0xAARRGGBB fill `top` gives when it is drawn over the opaque `under`.
+uint32_t DrawnOver(uint32_t top, uint32_t under)
+{
+    constexpr float kByteScale = 255.0f;
+    return Math::LerpColorARGB(under, top | 0xFF000000u, float(top >> 24) / kByteScale);
+}
+
+// The luma (0 to 255) of an opaque 0xAARRGGBB color: the Rec. 709 weights on its encoded channels, as
+// a capture's pixels give it.
+float Luma(uint32_t color)
+{
+    constexpr float kByteScale = 255.0f;
+    return kByteScale * ColorUtils::LinearRec709Luminance(ColorUtils::UnpackArgb(color));
+}
+
 // Counts the log lines whose text holds `needle`. The sink outlives the counter (the
 // logger owns it); only the callback is unregistered.
 class LogLineCounter
@@ -132,12 +152,13 @@ class MarkupEditorBridgeTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        // The user's project settings go under a scratch user-data root, never the
-        // developer's own profile.
-        GameEngine::Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", (m_Root.Path() / "UserData").string().c_str());
         m_Project = m_Root.Path() / "Project";
         std::filesystem::create_directories(m_Project);
         m_ScenePath = m_Project / "Scenes" / "Village.scene";
+        // The tests change the tag vocabulary, so each test gets a new markup service. A service that
+        // runs, for example the one that the rendering loop started, stops first.
+        if (MarkupService::IsInitialized())
+            MarkupService::Shutdown();
         MarkupService::Initialize();
         StartSession();
     }
@@ -146,7 +167,6 @@ class MarkupEditorBridgeTest : public ::testing::Test
     {
         m_Bridge.reset();
         MarkupService::Shutdown();
-        GameEngine::Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", "");
     }
 
     // A new editor session: a new bridge over the same notifications, clock and open scene.
@@ -208,7 +228,8 @@ class MarkupEditorBridgeTest : public ::testing::Test
     template <typename T>
     std::unique_ptr<UIElement> BuildSection(ECS::EntityHandle entity, Editor::UndoRedoService& undo,
                                             std::vector<std::function<void()>>* frameCallbacks = nullptr,
-                                            std::function<void()> requestRefresh = {})
+                                            std::function<void()> requestRefresh = {},
+                                            OpenColorPickerWindowFn openPicker = {})
     {
         Editor::RegisterMarkupInspector(*m_Bridge);
         auto section = std::make_unique<UIElement>();
@@ -220,6 +241,7 @@ class MarkupEditorBridgeTest : public ::testing::Test
         ctx.ChangeNotifications = &Notifications;
         ctx.FrameRefreshCallbacks = frameCallbacks;
         ctx.RequestInspectorRefresh = std::move(requestRefresh);
+        ctx.OpenColorPickerWindow = std::move(openPicker);
         (*InspectorRegistry::Get().TryGetComponentInspector<T>())(ctx);
         return section;
     }
@@ -227,6 +249,32 @@ class MarkupEditorBridgeTest : public ::testing::Test
     std::unique_ptr<UIElement> BuildInspectorSection(ECS::EntityHandle entity, Editor::UndoRedoService& undo)
     {
         return BuildSection<Markup>(entity, undo);
+    }
+
+    std::unique_ptr<UIElement> OpenColorPicker(ECS::EntityHandle entity, Editor::UndoRedoService& undo,
+                                              ColorPickerCallbacks& picker)
+    {
+        auto section = BuildSection<Markup>(entity, undo, nullptr, {},
+            [&picker](uint32_t, float, ColorPickerCallbacks callbacks) { picker = std::move(callbacks); });
+        for (Label* label : FindAll<Label>(*section))
+        {
+            if (label->GetText() != "Status color")
+                continue;
+            UIEvent press{};
+            press.Id = kEventMouseDown;
+            press.Button = 0;
+            label->DispatchEvent(press);
+            break;
+        }
+        return section;
+    }
+
+    // The title of a box or a sphere the Mark-up tool places at the origin, or the refusal it answers.
+    std::string PlaceTitle(Editor::MarkupToolShape shape)
+    {
+        const nlohmann::json result =
+            Editor::PlaceMarkup(*m_Bridge, World, nullptr, &Notifications, {0.0f, 0.0f, 0.0f}, shape);
+        return result.contains("markup") ? result["markup"].value("title", std::string()) : result.dump();
     }
 
     // Writes `text` into the section's comment field and presses Add Comment.
@@ -245,6 +293,8 @@ class MarkupEditorBridgeTest : public ::testing::Test
     }
 
     GameEngine::TestUtils::ScopedTempDir m_Root{GameEngine::TestUtils::MakeUniqueTempDirectory("MarkupBridge")};
+    // The user's project settings go under a scratch user-data root, never the developer's own profile.
+    ScopedEditorUserDataRoot m_UserData{m_Root.Path() / "UserData"};
     std::filesystem::path m_Project;
     std::optional<std::filesystem::path> m_ScenePath;
     EditorChangeNotifications Notifications;
@@ -287,6 +337,52 @@ TEST_F(MarkupEditorBridgeTest, CommitsAndUndoStampTheScopesAuthorAndPreviewsNeve
     const uint32 before = MarkupService::Get().GetRevision(World);
     Notify<Components::Transform>(prop, EditorChangeNotifications::ChangeKind::Commit);
     EXPECT_EQ(MarkupService::Get().GetRevision(World), before);
+}
+
+TEST_F(MarkupEditorBridgeTest, UndoToSavedTransformPreservesDirtinessForObserverAuthoredNotes)
+{
+    const auto lake = CreateMarkup();
+    Notify<Components::Transform>(lake, EditorChangeNotifications::ChangeKind::Commit);
+    const auto savedEntries = MarkupService::Get().FindNotes(World, lake)->Entries.size();
+    const Markup savedMarkup = MarkupOf(lake);
+    Editor::UndoRedoService history;
+    m_Bridge->SetUndoService(&history);
+    Editor::SceneDocumentManager document;
+    document.SetWorld(&World);
+    document.SetUndoRedoService(&history);
+    document.SetChangeNotifications(&Notifications);
+    document.MarkClean();
+
+    auto target = Editor::MultiEntityUndo::MakeComponentSnapshotTarget(
+        &World, {lake}, ECS::GetComponentTypeId<Components::Transform>(), &Notifications);
+    auto edit = history.BeginInteractiveEdit("Move Mark-up", target);
+    edit.Preview([this, lake] { World.GetComponentForWrite<Components::Transform>(lake)->Translate(2.0f, 0.0f, 0.0f); });
+    m_Now = 1010;
+    edit.Commit();
+    history.CommitPendingEdit();
+    ASSERT_TRUE(document.IsDirty());
+    ASSERT_GT(MarkupService::Get().FindNotes(World, lake)->Entries.size(), savedEntries);
+    const Markup editedMarkup = MarkupOf(lake);
+    ASSERT_GT(editedMarkup.Revision, savedMarkup.Revision);
+
+    history.Undo();
+    EXPECT_DOUBLE_EQ(World.GetComponent<Components::Transform>(lake)->GetPosition().X, 0.0);
+    EXPECT_GT(MarkupService::Get().FindNotes(World, lake)->Entries.size(), savedEntries);
+    EXPECT_EQ(MarkupOf(lake).Revision, editedMarkup.Revision);
+    EXPECT_EQ(MarkupOf(lake).UpdatedUnix, editedMarkup.UpdatedUnix);
+    EXPECT_TRUE(document.IsDirty());
+    history.Redo();
+    EXPECT_TRUE(document.IsDirty());
+    ASSERT_TRUE(history.Checkout(history.GetRootNodeId()));
+    EXPECT_TRUE(document.IsDirty());
+
+    document.MarkClean();
+    EXPECT_FALSE(document.IsDirty());
+    history.Redo();
+    EXPECT_TRUE(document.IsDirty());
+    history.Undo();
+    EXPECT_FALSE(document.IsDirty());
+    EXPECT_EQ(MarkupOf(lake).Revision, editedMarkup.Revision);
 }
 
 // A duplicate copies the component bytes and nothing copies the notes: the copy gets its
@@ -441,6 +537,60 @@ TEST_F(MarkupEditorBridgeTest, TwoScenesWithTheSameTagKeepTheirOwnState)
     EXPECT_TRUE(m_Bridge->IsHidden(World, CreateTaggedMarkup("lake")));
 }
 
+// The user's project settings list the scenes and their tags in name order, whatever order the
+// mark-ups were hidden and looked at in.
+TEST_F(MarkupEditorBridgeTest, TheViewerFileListsScenesAndTagsInNameOrder)
+{
+    m_Bridge->LoadProjectState(m_Project);
+    const std::vector<ECS::EntityHandle> outOfOrder{CreateTaggedMarkup("reeds"), CreateTaggedMarkup("lake"),
+                                                    CreateTaggedMarkup("dock")};
+    m_Bridge->SetHidden(World, outOfOrder, true);
+    for (const ECS::EntityHandle entity : outOfOrder)
+        m_Bridge->MarkSeen(World, entity);
+    World.Clear();
+    m_ScenePath = m_Project / "Scenes" / "Harbor.scene";
+    Hide(CreateTaggedMarkup("pier"));
+
+    Editor::SettingsStore user = Editor::OpenUserProjectSettings(m_Project);
+    ASSERT_TRUE(user.Load());
+    EXPECT_EQ(user.Json().at("markupViewer").dump(),
+              R"({"hidden":{"Scenes/Harbor.scene":["pier"],"Scenes/Village.scene":["dock","lake","reeds"]},)"
+              R"("seen":{"Scenes/Village.scene":{"dock":1000,"lake":1000,"reeds":1000}}})");
+}
+
+// The last look is the user's, per project: in the next session the agent's change from before
+// it is seen, and a change after it is not.
+TEST_F(MarkupEditorBridgeTest, ALastLookIsReadBackInTheNextSession)
+{
+    m_Bridge->LoadProjectState(m_Project);
+    const ECS::EntityHandle lake = CreateTaggedMarkup("lake");
+    AgentComment(lake, "On it");
+    m_Bridge->MarkSeen(World, lake);
+
+    StartSession();
+    m_Bridge->LoadProjectState(m_Project);
+    EXPECT_FALSE(m_Bridge->HasUnseenUpdate(World, lake));
+    m_Now += 60;
+    AgentComment(lake, "Done");
+    EXPECT_TRUE(m_Bridge->HasUnseenUpdate(World, lake));
+}
+
+// A scene tag's saved state belongs to one mark-up: of two live mark-ups with the same tag, the
+// first one read takes it and the other starts with none.
+TEST_F(MarkupEditorBridgeTest, ASecondMarkupWithATakenTagReadsNoSavedState)
+{
+    m_Bridge->LoadProjectState(m_Project);
+    Hide(CreateTaggedMarkup("lake"));
+
+    StartSession();
+    m_Bridge->LoadProjectState(m_Project);
+    World.Clear();
+    const ECS::EntityHandle first = CreateTaggedMarkup("lake");
+    const ECS::EntityHandle second = CreateTaggedMarkup("lake");
+    EXPECT_TRUE(m_Bridge->IsHidden(World, first));
+    EXPECT_FALSE(m_Bridge->IsHidden(World, second));
+}
+
 // Undoing a world snapshot command (a spline stroke, an additive scene load, a version-control
 // revert) restores the world in place, under the same handles: every mark-up keeps its notes and
 // its viewer state, and the bridge does not adopt it again as a new mark-up (#3103).
@@ -526,7 +676,7 @@ TEST_F(MarkupEditorBridgeTest, HidingAllWritesTheSettingsOnce)
 {
     const std::filesystem::path notADirectory = m_Root.Path() / "UserDataFile";
     std::ofstream(notADirectory) << "x";
-    GameEngine::Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", notADirectory.string().c_str());
+    const ScopedEditorUserDataRoot userDataIsAFile(notADirectory);
     m_Bridge->LoadProjectState(m_Project);
     std::vector<ECS::EntityHandle> all;
     for (int i = 0; i < 50; ++i)
@@ -579,6 +729,15 @@ TEST_F(MarkupEditorBridgeTest, TheMarkupToolRefusesWhileTheEditorPlays)
     playing = false;
     EXPECT_FALSE(Editor::IsRefusal(Editor::PlaceMarkup(*m_Bridge, World, nullptr, &Notifications, {0.0f, 0.0f, 0.0f})));
     EXPECT_EQ(MarkupService::Get().GetMarkups(World).size(), before + 1);
+}
+
+// Each box or sphere the Mark-up tool places is titled "Mark-up <n>" with the first number no
+// mark-up's title has, so a session of placements lists rows that a user can tell apart.
+TEST_F(MarkupEditorBridgeTest, EachPlacedMarkupTakesTheFirstFreeMarkupNumber)
+{
+    EXPECT_EQ(PlaceTitle(Editor::MarkupToolShape::Box), "Mark-up 1");
+    EXPECT_EQ(PlaceTitle(Editor::MarkupToolShape::Sphere), "Mark-up 2");
+    EXPECT_EQ(PlaceTitle(Editor::MarkupToolShape::Box), "Mark-up 3");
 }
 
 // The Activity badge's count is cached between changes; an agent's entry, with nothing
@@ -640,6 +799,34 @@ TEST_F(MarkupEditorBridgeTest, EachMarkupRowsEyeHidesItsOwnMarkupInRevisionOrder
     EXPECT_TRUE(m_Bridge->IsHidden(World, forest));
     EXPECT_FALSE(m_Bridge->IsHidden(World, lake));
     EXPECT_EQ(changes, 1);
+}
+
+// A hidden mark-up's eye shows the eye-off glyph and a shown one's the open eye, so each row says
+// its state without a hover.
+TEST_F(MarkupEditorBridgeTest, AHiddenMarkupsEyeShowsTheEyeOffGlyph)
+{
+    const ECS::EntityHandle lake = CreateMarkup();
+    const ECS::EntityHandle forest = CreateMarkup();
+    Hide(forest);
+    std::unique_ptr<UIElement> shownRow = Editor::BuildMarkupRow(*m_Bridge, World, lake, m_Now, false, {});
+    std::unique_ptr<UIElement> hiddenRow = Editor::BuildMarkupRow(*m_Bridge, World, forest, m_Now, false, {});
+    UIElement* shownEye = InspectorLayoutTesting::FindByClass(shownRow.get(), "markups-eye");
+    UIElement* hiddenEye = InspectorLayoutTesting::FindByClass(hiddenRow.get(), "markups-eye");
+    ASSERT_NE(shownEye, nullptr);
+    ASSERT_NE(hiddenEye, nullptr);
+    auto root = std::make_unique<UIElement>();
+    root->AddChild(std::move(shownRow));
+    root->AddChild(std::move(hiddenRow));
+
+    InspectorLayoutTesting::InspectorLayoutFixture fixture;
+    fixture.ExtraSheets = {"Assets/UI/panels/MarkupsPanel.css"};
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    const std::string& shown = shownEye->GetResolvedStyle().Visual.BackgroundImage.Source.Value;
+    const std::string& hidden = hiddenEye->GetResolvedStyle().Visual.BackgroundImage.Source.Value;
+    EXPECT_TRUE(shown.ends_with("Icons/eye.svg")) << shown;
+    EXPECT_TRUE(hidden.ends_with("Icons/eye-off.svg")) << hidden;
 }
 
 // The Activity tab lists newest first; a status change and the comment the agent wrote in
@@ -967,6 +1154,35 @@ TEST_F(MarkupEditorBridgeTest, ACommittedMoveRenameOrColorIsRecordedInTheThread)
     EXPECT_EQ(entries[2].Changes, MarkupEditChanges({MarkupEditChange::Recolored}));
 }
 
+// 300 km out a float steps by 31.25 mm: a committed 10 mm move there is recorded as a move, at
+// 32 m from its sector's origin (x = 300,000) and at 468 m from it (x = 300,500).
+TEST_F(MarkupEditorBridgeTest, A10MmMove300KmOutIsRecordedAsAMove)
+{
+    using MarkupECS::MarkupEditChange;
+    using MarkupECS::MarkupEditChanges;
+    for (const float64 x : {300000.0, 300500.0})
+    {
+        m_Now = 1000;
+        const ECS::EntityHandle docks = CreateMarkup();
+        Components::Transform far;
+        far.Position = Mathematics::WorldPosition{x, 2.0, 299999.987};
+        World.AddComponentImmediate(docks, far);
+        EditorChangeNotifications::WorldStructureChangedEvent loaded;
+        loaded.world = &World;
+        loaded.kind = EditorChangeNotifications::ChangeKind::Commit;
+        Notifications.NotifyWorldStructureChanged(loaded);
+        const auto& entries = MarkupService::Get().FindNotes(World, docks)->Entries;
+        ASSERT_EQ(entries.size(), 1u) << "x = " << x;
+
+        far.Position.X = x + 0.010;
+        World.AddComponentImmediate(docks, far);
+        m_Now = 1010;
+        Notify<Components::Transform>(docks, EditorChangeNotifications::ChangeKind::Commit);
+        ASSERT_EQ(entries.size(), 2u) << "x = " << x;
+        EXPECT_EQ(entries[1].Changes, MarkupEditChanges({MarkupEditChange::Moved})) << "x = " << x;
+    }
+}
+
 // The Activity tab and the inspector's Thread style an entry by its kind alike: an action as
 // one muted line, a comment as a message; Activity rows alternate their plate.
 TEST_F(MarkupEditorBridgeTest, ActionsAndCommentsReadApartInTheActivityTabAndTheThread)
@@ -1044,6 +1260,51 @@ TEST_F(MarkupEditorBridgeTest, TheColorRowShowsTheStatusColorUntilOneIsSet)
     EXPECT_FALSE(Editor::MarkupHasOwnColor(MarkupOf(docks)));
     undo.Undo();
     EXPECT_TRUE(Editor::MarkupHasOwnColor(MarkupOf(docks)));
+}
+
+TEST_F(MarkupEditorBridgeTest, ColorPickerCancelRestoresTheLastSettlementAfterInspectorRebuild)
+{
+    const auto docks = CreateMarkup();
+    Editor::UndoRedoService undo;
+    ColorPickerCallbacks picker;
+    auto section = OpenColorPicker(docks, undo, picker);
+    ASSERT_TRUE(picker.onValueChanging);
+    picker.onValueChanging(0xFFFF0000u, 1.0f);
+    undo.CommitPendingEdit();
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+    section.reset();
+
+    picker.onValueChanging(0xFF00FF00u, 1.0f);
+    EXPECT_EQ(Editor::MarkupDisplayArgb(MarkupOf(docks)), 0xFF00FF00u);
+    picker.onCancel();
+    EXPECT_EQ(Editor::MarkupDisplayArgb(MarkupOf(docks)), 0xFFFF0000u);
+    EXPECT_FALSE(undo.HasPendingEdit());
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+    undo.Undo();
+    EXPECT_FALSE(Editor::MarkupHasOwnColor(MarkupOf(docks)));
+    undo.Redo();
+    EXPECT_EQ(Editor::MarkupDisplayArgb(MarkupOf(docks)), 0xFFFF0000u);
+}
+
+TEST_F(MarkupEditorBridgeTest, ColorPickerApplyIsUndoableAfterSettlementAndInspectorRebuild)
+{
+    const auto docks = CreateMarkup();
+    Editor::UndoRedoService undo;
+    ColorPickerCallbacks picker;
+    auto section = OpenColorPicker(docks, undo, picker);
+    ASSERT_TRUE(picker.onValueChanging);
+    picker.onValueChanging(0xFFFF0000u, 1.0f);
+    undo.CommitPendingEdit();
+    section.reset();
+
+    picker.onApply(0xFF00FF00u, 1.0f);
+    undo.CommitPendingEdit();
+    EXPECT_EQ(Editor::MarkupDisplayArgb(MarkupOf(docks)), 0xFF00FF00u);
+    ASSERT_EQ(undo.GetUndoCount(), 2u);
+    undo.Undo();
+    EXPECT_EQ(Editor::MarkupDisplayArgb(MarkupOf(docks)), 0xFFFF0000u);
+    undo.Redo();
+    EXPECT_EQ(Editor::MarkupDisplayArgb(MarkupOf(docks)), 0xFF00FF00u);
 }
 
 // A Markup removed and added again on the same entity starts from its own state: the state it had
@@ -1143,12 +1404,16 @@ TEST_F(MarkupEditorBridgeTest, TheEmptyCommentFieldShowsItsHintUntilTypedIn)
 }
 
 // A comment's web links and entity links are cut out of its text: a link ends before a space and
-// before the sentence's closing punctuation; a token that is not "[[entity:N]]" stays text.
+// before the sentence's closing punctuation. A token is "[[entity:" and the handle's text; the
+// token of an index alone, or of a handle that names no entity, stays text.
 TEST_F(MarkupEditorBridgeTest, ACommentsLinksAndEntityLinksAreReadFromItsText)
 {
     using Kind = Editor::MarkupCommentPiece::Kind;
-    const auto pieces =
-        Editor::ParseMarkupComment("See https://example.com/a?b=1. Then [[entity:42]] and [[entity:x]] too");
+    const ECS::EntityHandle last(static_cast<ECS::EntityIndex>(ECS::kMaxEntities - 1), ECS::kMaxEntityVersion);
+    const std::string indexOnly = "[[entity:" + std::to_string(last.Index) + "]]";
+    const std::string none = "[[entity:" + ECS::EntityHandle{}.ToString() + "]]";
+    const auto pieces = Editor::ParseMarkupComment("See https://example.com/a?b=1. Then [[entity:" + last.ToString() +
+                                                   "]] and " + indexOnly + " or " + none + " too");
     ASSERT_EQ(pieces.size(), 5u);
     EXPECT_EQ(pieces[0].Type, Kind::Text);
     EXPECT_EQ(pieces[0].Text, "See ");
@@ -1156,9 +1421,9 @@ TEST_F(MarkupEditorBridgeTest, ACommentsLinksAndEntityLinksAreReadFromItsText)
     EXPECT_EQ(pieces[1].Text, "https://example.com/a?b=1");
     EXPECT_EQ(pieces[2].Text, ". Then ");
     EXPECT_EQ(pieces[3].Type, Kind::Entity);
-    EXPECT_EQ(pieces[3].EntityId, 42u);
+    EXPECT_EQ(pieces[3].Entity, last);
     EXPECT_EQ(pieces[4].Type, Kind::Text);
-    EXPECT_EQ(pieces[4].Text, " and [[entity:x]] too");
+    EXPECT_EQ(pieces[4].Text, " and " + indexOnly + " or " + none + " too");
     EXPECT_EQ(Editor::ParseMarkupComment("no links here").size(), 1u);
 }
 
@@ -1169,7 +1434,7 @@ TEST_F(MarkupEditorBridgeTest, AnEntityLinkShowsTheEntitysNameNowOrThatItIsGone)
     Components::Name name{};
     std::strncpy(name.value, "Cathedral", sizeof(name.value) - 1);
     World.AddComponentImmediate(cathedral, name);
-    const std::string text = "Next to [[entity:" + std::to_string(cathedral.id) + "]] please";
+    const std::string text = "Next to [[entity:" + cathedral.ToString() + "]] please";
     const std::unique_ptr<UIElement> body = Editor::BuildMarkupCommentText(text, "body", *m_Bridge, World, {});
     std::vector<std::string> chips;
     for (Label* label : FindAll<Label>(*body))
@@ -1185,6 +1450,59 @@ TEST_F(MarkupEditorBridgeTest, AnEntityLinkShowsTheEntitysNameNowOrThatItIsGone)
     for (Label* label : FindAll<Label>(*gone))
         missing = missing || (label->HasClass("entity-link-missing") && label->GetText() == "deleted entity");
     EXPECT_TRUE(missing);
+}
+
+// A link to a deleted entity, and a live link, sit on a plate one visible step brighter than the Activity row
+// under it, on a plain row and on a tinted (unseen) row, so its padding reads as the chip's edge, not as stray spaces.
+TEST_F(MarkupEditorBridgeTest, ADeletedEntitysChipPlateStandsOutOnAPlainAndATintedActivityRow)
+{
+    // The luma step of a chip whose edge shows on the Thread card: #333333 on #242424 is 15.
+    constexpr float kMinimumPlateStep = 15.0f;
+    const ECS::EntityHandle docks = CreateMarkup();
+    const ECS::EntityHandle mill = CreateMarkup();
+    const ECS::EntityHandle quay = CreateMarkup();
+    const std::string text = "Piers by [[entity:" + mill.ToString() + "]] and [[entity:" + quay.ToString() + "]]";
+    AgentComment(docks, text.c_str());
+    World.DestroyEntityImmediate(mill);
+    const auto& entries = MarkupService::Get().FindNotes(World, docks)->Entries;
+    const Editor::MarkupActivityItem comment{docks, &entries.back(), entries.size() - 1};
+    std::unique_ptr<UIElement> tintedRow = Editor::BuildActivityRow(*m_Bridge, World, comment, m_Now, false, {});
+    m_Bridge->MarkSeen(World, docks);
+    std::unique_ptr<UIElement> plainRow = Editor::BuildActivityRow(*m_Bridge, World, comment, m_Now, false, {});
+    ASSERT_TRUE(tintedRow->HasClass("markups-unread"));
+    ASSERT_FALSE(plainRow->HasClass("markups-unread"));
+    struct RowWithChip
+    {
+        const char* Name;
+        UIElement* Row;
+        UIElement* Chip;
+    };
+    const RowWithChip rows[] = {
+        {"plain, deleted", plainRow.get(), InspectorLayoutTesting::FindByClass(plainRow.get(), "entity-link-missing")},
+        {"tinted, deleted", tintedRow.get(), InspectorLayoutTesting::FindByClass(tintedRow.get(), "entity-link-missing")},
+        {"plain, live", plainRow.get(), InspectorLayoutTesting::FindByClass(plainRow.get(), "entity-link")},
+        {"tinted, live", tintedRow.get(), InspectorLayoutTesting::FindByClass(tintedRow.get(), "entity-link")}};
+    for (const RowWithChip& row : rows)
+        ASSERT_NE(row.Chip, nullptr) << row.Name;
+    auto panel = std::make_unique<UIElement>();
+    panel->AddClass("panel");
+    UIElement* panelSurface = panel.get();
+    panel->AddChild(std::move(plainRow));
+    panel->AddChild(std::move(tintedRow));
+
+    InspectorLayoutTesting::InspectorLayoutFixture fixture;
+    fixture.ExtraSheets = {"Assets/UI/panels/MarkupsPanel.css", "Assets/UI/controls/EntityLink/EntityLink.css"};
+    if (!fixture.Build(std::move(panel)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    const uint32_t panelColor = panelSurface->GetResolvedStyle().Visual.BackgroundColor;
+    for (const RowWithChip& row : rows)
+    {
+        const uint32_t surface = DrawnOver(row.Row->GetResolvedStyle().Visual.BackgroundColor, panelColor);
+        const uint32_t plate = DrawnOver(row.Chip->GetResolvedStyle().Visual.BackgroundColor, surface);
+        EXPECT_GE(Luma(plate) - Luma(surface), kMinimumPlateStep)
+            << row.Name << ": row " << std::hex << surface << ", plate " << plate;
+    }
 }
 
 // Enter in the inspector's comment field adds the comment as one undo step; Shift+Enter puts a
@@ -1249,6 +1567,22 @@ TEST_F(MarkupEditorBridgeTest, ARecolorShowsTheColorItGave)
     EXPECT_EQ(Editor::MarkupEntryText(statusColor), "changed its color");
 }
 
+// An edit of several changes reads as a sentence lists them: the verbs share one "it", and the
+// phrases take commas and an "and" before the last.
+TEST_F(MarkupEditorBridgeTest, AnEditOfSeveralChangesListsThemAsASentence)
+{
+    using MarkupECS::MarkupEditChange;
+    MarkupECS::MarkupEntry entry;
+    entry.Kind = MarkupECS::MarkupEntryKind::Edit;
+    entry.Changes = MarkupECS::MarkupEditChanges({MarkupEditChange::Moved, MarkupEditChange::Resized,
+                                                  MarkupEditChange::Rotated, MarkupEditChange::Renamed,
+                                                  MarkupEditChange::Recolored});
+    entry.Text = "The Docks";
+    entry.ColorArgb = 0xFFF28C26u;
+    EXPECT_EQ(Editor::MarkupEntryText(entry),
+              "moved, resized and rotated it, renamed it to The Docks and changed its color to");
+}
+
 // A comment holding a link is one row in the text's class; its words take the word class, so the
 // row's column sizing (an Activity row's text grows to fill) is never given to each word.
 TEST_F(MarkupEditorBridgeTest, ALinkedCommentsWordsDoNotTakeTheRowsTextClass)
@@ -1269,7 +1603,7 @@ TEST_F(MarkupEditorBridgeTest, ALinkedCommentsWordsDoNotTakeTheRowsTextClass)
 TEST_F(MarkupEditorBridgeTest, HoveringAnEntityLinkHighlightsTheEntity)
 {
     const ECS::EntityHandle cathedral = CreateMarkup();
-    const std::string text = "See [[entity:" + std::to_string(cathedral.id) + "]]";
+    const std::string text = "See [[entity:" + cathedral.ToString() + "]]";
     const std::unique_ptr<UIElement> body = Editor::BuildMarkupCommentText(text, "body", *m_Bridge, World, {});
     UIElement* chip = nullptr;
     for (UIElement* element : FindAll<UIElement>(*body))
@@ -1290,7 +1624,7 @@ TEST_F(MarkupEditorBridgeTest, HoveringAnEntityLinkHighlightsTheEntity)
 TEST_F(MarkupEditorBridgeTest, AnEntityChipSelectsFromItsNameAndFramesFromItsGlyph)
 {
     const ECS::EntityHandle cathedral = CreateMarkup();
-    const std::string text = "See [[entity:" + std::to_string(cathedral.id) + "]]";
+    const std::string text = "See [[entity:" + cathedral.ToString() + "]]";
     std::vector<std::pair<ECS::EntityHandle, bool>> selects;
     const std::unique_ptr<UIElement> body = Editor::BuildMarkupCommentText(
         text, "body", *m_Bridge, World,

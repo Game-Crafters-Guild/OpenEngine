@@ -14,11 +14,15 @@
 #       -DMANIFEST_DIR=<build-tree dir for the mirror's record>
 #       -DAUTHORING_ROOT_FILE=<EnginePackageAuthoringRoot.txt to stage>
 #       -DPREBUILT_DIR=<PackagesPrebuilt/<CONFIG>>
+#       -DPREBUILT_ROOTS=<the prebuilt roots to overlay, comma-separated; may be empty>
 foreach(_arg SRC DST MANIFEST_DIR AUTHORING_ROOT_FILE PREBUILT_DIR)
     if(NOT ${_arg})
         message(FATAL_ERROR "StagePackages.cmake: ${_arg} is required and must not be empty")
     endif()
 endforeach()
+if(NOT DEFINED PREBUILT_ROOTS)
+    message(FATAL_ERROR "StagePackages.cmake: PREBUILT_ROOTS is required (it may be empty)")
+endif()
 # The former mirror is located as DST's sibling, so DST must be an absolute path
 # to a folder named Packages: anything else would name an unrelated directory.
 get_filename_component(DST "${DST}" ABSOLUTE)
@@ -39,7 +43,7 @@ execute_process(
             "${DST}/EnginePackageAuthoringRoot.txt"
     COMMAND_ERROR_IS_FATAL ANY)
 execute_process(
-    COMMAND "${CMAKE_COMMAND}" "-DSRC=${PREBUILT_DIR}" "-DDST=${DST}"
+    COMMAND "${CMAKE_COMMAND}" "-DSRC=${PREBUILT_DIR}" "-DDST=${DST}" "-DROOTS=${PREBUILT_ROOTS}"
             -P "${CMAKE_CURRENT_LIST_DIR}/OverlayEnginePackagePrebuilts.cmake"
     COMMAND_ERROR_IS_FATAL ANY)
 

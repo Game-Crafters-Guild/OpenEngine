@@ -10,23 +10,20 @@ namespace Renderer
 {
 
 /// What the last executed scatter dispatch wrote into the crossfade tail, as
-/// reduced from the host-visible cursor mirror one app frame later.
+/// reduced from the host-visible cursor mirror one or more app frames later.
 struct LodCrossfadeTailObservation
 {
-    /// False when NO reading exists at all: none has been reduced yet, or the last
-    /// one was structurally invalidated (no slice reduced, a tail-capable slice
-    /// past the stats array, the readback resources gone). A reading survives a
-    /// reduce that merely could not run this frame — the fence gate holding it off
-    /// or an unmappable mirror is a timing miss, and `RecomputeCount` below is what
-    /// decides whether the retained reading still describes the newest dispatch.
+    /// False when no usable reading exists: none was reduced yet, or the last one was
+    /// structurally invalid (no slice reduced, a tail-capable slice with no stats row, no readback).
     /// The rule treats false as "a fade may be live"; there is no safe default zero.
     bool     Valid = false;
     /// Sum of every scheduled slice's tail row cursors. Non-zero means the last
     /// executed dispatch emitted at least one record PAIR, i.e. a transition was
     /// mid-dissolve when it ran.
     uint32_t TailRecords = 0;
-    /// Scatter recompute-cause count at the moment this reading was reduced. The
-    /// reading describes every dispatch up to that count and none after it.
+    /// Scatter recompute-cause count after the frame that this reading describes,
+    /// however late the reading arrived. The reading describes every dispatch up
+    /// to that count and none after it.
     uint64_t RecomputeCount = 0;
 };
 
@@ -60,14 +57,9 @@ struct LodCrossfadeLivenessState
 /// records, and every dispatch since had identical inputs, nothing is fading and
 /// the retained records are the settled single ones.
 ///
-/// `currentRecomputeCount` is what makes the second clause checkable, and it is
-/// load-bearing rather than defensive. Two lags of different length stack: the
-/// reduce reads a mirror one app frame behind the dispatch that wrote it, and the
-/// spine resolves a frame's verdict (UpdateIdleElisionFrameState) BEFORE that
-/// frame's reduce runs — so the reading describes a dispatch TWO app frames back
-/// while `currentRecomputeCount` already covers the gate evaluations of ONE frame
-/// back. A dispatch that recomputed in that gap may have started a fade the
-/// reading cannot see. A stamp mismatch is therefore "unknown", not "settled".
+/// `currentRecomputeCount` makes the second clause checkable. A reading arrives one or more
+/// frames after the frame it describes; a recompute after that frame may have started a fade
+/// the reading cannot see, so a stamp mismatch is "unknown", not "settled".
 ///
 /// This cannot latch itself open. A frame held awake by this very suppression
 /// re-evaluates its gate with unchanged inputs, which resolves the cause

@@ -1,6 +1,7 @@
 #include "Systems/AiApplySystem.h"
 
 #include "AIECS/AiRegistry.h"
+#include "AiScriptCommand/AiCommandData.h"
 #include "ECS/Entity.h"
 #include "Events/AiEventQueue.h"
 #include "Logger/Logger.h"
@@ -11,8 +12,9 @@
 namespace GameEngine::AIECS
 {
 
-AiApplySystem::AiApplySystem(const AiRegistry& registry, std::shared_ptr<std::vector<AiDecisionRow>> rows)
-    : m_Registry(registry), m_Rows(std::move(rows))
+AiApplySystem::AiApplySystem(const AiRegistry& registry, std::shared_ptr<std::vector<AiDecisionRow>> rows,
+                             std::shared_ptr<AiCommandData> commandData)
+    : m_Registry(registry), m_Rows(std::move(rows)), m_CommandData(std::move(commandData)), m_ScriptCommands(registry)
 {
 }
 
@@ -35,11 +37,16 @@ void AiApplySystem::Update(ECS::World& world, float32)
             const AiCommand& command = row.Commands[index];
             if (const AiCommandFunction apply = m_Registry.GetCommand(command.Type))
                 apply(world, row.Agent, command);
+            else if (const AiScriptCommand* script = m_Registry.FindScriptCommand(command.Type))
+                m_ScriptCommands.Collect(row.Agent, command, *script, *m_CommandData, row.HasStructData(index));
             else
                 ReportUnregisteredCommand(command.Type);
         }
     }
+    // The commands of script code run after the native commands, so the game's code has the last word in an AI tick.
+    m_ScriptCommands.Run(world);
     rows.clear();
+    m_CommandData->Clear();
 }
 
 void AiApplySystem::ReportUnregisteredCommand(uint16 type)

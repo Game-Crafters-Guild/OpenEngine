@@ -3,10 +3,10 @@
 #include "Assets/ModelAsset.h"
 #include "SplineRecipes/SplineChunkCommit.h"
 #include "SplineGeometry/PieceMesh.h"
+#include "Types/FlatMap.h"
 
 #include <algorithm>
 #include <limits>
-#include <map>
 
 namespace GameEngine::SplineRecipes
 {
@@ -18,10 +18,10 @@ using Mathematics::Vector3;
 // The mesh key a variant registers under: the recipe entity, the model the
 // piece is drawn from and its content, and every quantised number the cut is
 // made of.
-Rendering::MeshGPUKey VariantMeshKey(uint32 entityId, const FenceMiterSource& source,
+Rendering::MeshGPUKey VariantMeshKey(ECS::EntityHandle entity, const FenceMiterSource& source,
                                      const SplineLayout::MiterShape& shape)
 {
-    std::string name = "engine/mesh/spline-fence-miter/" + std::to_string(entityId) + "/" +
+    std::string name = "engine/mesh/spline-fence-miter/" + entity.ToString() + "/" +
                        source.Model.ToString() + "/" + std::to_string(source.Content) + "/" +
                        std::to_string(shape.LengthScaleThousandths);
     for (const SplineLayout::MiterEndKey* end : {&shape.Start, &shape.End})
@@ -164,7 +164,7 @@ const FenceMiterSource& SourceOf(const FenceMiterSources& sources,
 
 FenceMiterVariants CommitFenceMiterVariants(Rendering::MeshGPURegistry& registry,
                                             SplineChunkCommit& commit, FenceMiterCuts& cuts,
-                                            uint32 entityId,
+                                            ECS::EntityHandle entity,
                                             const SplineLayout::MiterVariantPlan& plan,
                                             const FenceMiterSources& sources,
                                             uint64 byteBudget)
@@ -174,9 +174,9 @@ FenceMiterVariants CommitFenceMiterVariants(Rendering::MeshGPURegistry& registry
     FenceMiterCuts reached;
     // The first plan variant each mesh key was made for: two pool slots
     // holding one model name one mesh, registered and counted once.
-    std::unordered_map<Rendering::MeshGPUKey, size_t> variantOfKey;
+    FastHashMap<Rendering::MeshGPUKey, size_t> variantOfKey;
     // One line per mesh the cut found open, however many of its variants.
-    std::map<std::string, uint32> openLoopsByMesh;
+    FlatMap<std::string, uint32> openLoopsByMesh;
     uint64 bytes = 0;
     bool budgetSpent = false;
     std::vector<uint8> skipped(plan.Variants.size(), 0u);
@@ -192,7 +192,7 @@ FenceMiterVariants CommitFenceMiterVariants(Rendering::MeshGPURegistry& registry
         // Nothing to cut: the handle stays invalid and the span draws uncut.
         if (!source.SourceMesh)
             continue;
-        const Rendering::MeshGPUKey key = VariantMeshKey(entityId, source, variant.Shape);
+        const Rendering::MeshGPUKey key = VariantMeshKey(entity, source, variant.Shape);
         if (const auto same = variantOfKey.find(key); same != variantOfKey.end())
         {
             out.Meshes[v] = out.Meshes[same->second];
@@ -215,7 +215,7 @@ FenceMiterVariants CommitFenceMiterVariants(Rendering::MeshGPURegistry& registry
             const SplineLayout::MiterVariant variantMesh = SplineLayout::BuildMiterVariant(
                 ToPieceMesh(*source.SourceMesh), source.Bounds, variant.Shape);
             const Mesh mesh = ToEngineMesh(variantMesh.Mesh, *source.SourceMesh,
-                                           "SplineFenceMiter_" + std::to_string(entityId) + "_" +
+                                           "SplineFenceMiter_" + entity.ToString() + "_" +
                                                std::to_string(v));
             cut.Bytes = MeshBytes(mesh);
             if (bytes + cut.Bytes > byteBudget)
@@ -236,7 +236,7 @@ FenceMiterVariants CommitFenceMiterVariants(Rendering::MeshGPURegistry& registry
         if (cut.OpenLoops > 0u)
         {
             const std::string name = "'" + source.Name + "' (" + source.Model.ToString() + ")";
-            uint32& worst = openLoopsByMesh[name];
+            uint32& worst = openLoopsByMesh.GetOrInsert(name);
             worst = std::max(worst, cut.OpenLoops);
         }
     }

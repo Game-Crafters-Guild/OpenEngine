@@ -23,12 +23,16 @@
 
 #include "Engine/Rendering/CameraUtils.h"
 #include "Engine/Rendering/RenderOrigin.h"
+#include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Common/Frustum.h"
+#include "ShadowMapRenderFeatureTestAccess.h"
 #include "TestCameraEye.h"
+#include "Types/Fnv1a.h"
 
 #include <gtest/gtest.h>
 
@@ -399,7 +403,7 @@ TEST(CascadeFitStability, FreezeOriginSectorStepRefits)
 
     const CascadeFrameData a =
         feature.ComputeCascades(camA, kNearPlane, kFarPlane, lightDir, nullptr, 21);
-    ASSERT_EQ(a.RenderOriginSector[0], 32);
+    ASSERT_EQ(a.RenderOriginSector.x, 32);
     AssertSliceCovered(camA, a);
     const CascadeFrameData a2 =
         feature.ComputeCascades(camA, kNearPlane, kFarPlane, lightDir, nullptr, 21);
@@ -408,14 +412,14 @@ TEST(CascadeFitStability, FreezeOriginSectorStepRefits)
 
     const CascadeFrameData b =
         feature.ComputeCascades(camB, kNearPlane, kFarPlane, lightDir, nullptr, 21);
-    EXPECT_EQ(b.RenderOriginSector[0], 33);
+    EXPECT_EQ(b.RenderOriginSector.x, 33);
     AssertSliceCovered(camB, b);
     for (uint32_t c = 0; c < b.NumCascades; ++c)
     {
         // A wrong reuse would keep camA's frozen cull snapshot and a VPRel
         // rebased against sector 32 (receivers sample origin-relative — a
         // stale rebase misses every cascade lookup).
-        EXPECT_EQ(0, std::memcmp(b.CullCameraViewProj[c].Data(), camB.viewProj.Data(), 64))
+        EXPECT_EQ(0, std::memcmp(b.CullCameraViewProj[c].Data(), camB.viewProjRel.Data(), 64))
             << "cascade " << c << " kept the pre-step frozen cull snapshot";
         EXPECT_NE(0, std::memcmp(b.LightVPRel[c].Data(), a.LightVPRel[c].Data(), 64))
             << "cascade " << c << " kept the pre-step origin rebase";
@@ -558,6 +562,40 @@ TEST(CascadeFitStability, FreezeStaticCameraBytesStable_LightChangeRefits)
     AssertSliceCovered(cam, d);
 }
 
+// The cascades of an orthographic camera select levels with that camera's projection terms (clip w
+// 1), on a fresh fit and on a frozen fit that a second frame reuses.
+TEST(CascadeFitStability, CascadesOfAnOrthographicCameraKeepItsLevelProjection)
+{
+    Rendering::CameraData cam = MakeCamera(kOverviewPos, YawPitchForward(kOverviewYawDeg, kOverviewPitchDeg));
+    cam.proj = MakeOrthographicLH_ZO_ReverseZ(-16.0f, 16.0f, -9.0f, 9.0f, kNearPlane, kFarPlane);
+    cam.viewProj = cam.proj * cam.view;
+    cam = ::GameEngine::Tests::TestCameraWithEye(cam);
+    const Rendering::LodProjection expected = Renderer::ViewLodPolicy::Projection(cam);
+    ASSERT_EQ(expected.ClipWPerDistance, 0.0f);
+    ASSERT_EQ(expected.ClipWConstant, 1.0f);
+
+    for (const bool freeze : {false, true})
+    {
+        ShadowMapRenderFeature feature;
+        feature.SetFitFreezeEnabled(freeze);
+        for (uint32_t frame = 0; frame < 2u; ++frame)
+        {
+            const CascadeFrameData data =
+                feature.ComputeCascades(cam, kNearPlane, kFarPlane, kLightDir.Normalize(), nullptr, 41);
+            ASSERT_GT(data.NumCascades, 0u);
+            for (uint32_t c = 0; c < data.NumCascades; ++c)
+            {
+                EXPECT_EQ(data.LodProjection[c].ScaleY, expected.ScaleY)
+                    << "freeze " << freeze << " frame " << frame << " cascade " << c;
+                EXPECT_EQ(data.LodProjection[c].ClipWPerDistance, expected.ClipWPerDistance)
+                    << "freeze " << freeze << " frame " << frame << " cascade " << c;
+                EXPECT_EQ(data.LodProjection[c].ClipWConstant, expected.ClipWConstant)
+                    << "freeze " << freeze << " frame " << frame << " cascade " << c;
+            }
+        }
+    }
+}
+
 // ── Render-origin magnitude sweep (|eye| ladder instead of a trajectory) ──
 // The cascade fit is built in the render-origin-relative frame, while
 // ComputeExtendedSliceCornersWS (the cull path) still works in world space.
@@ -617,7 +655,7 @@ Rendering::CameraData MakeCameraAt(const Matrix4x4& rot3x3, double ex, double ey
 // arithmetic (same overlap fraction, same normalization against the full camera
 // range) with the camera basis and eye carried in double.
 void ExactSliceCorners(const Matrix4x4& rot3x3, double ex, double ey, double ez, float nearP,
-                       float farP, float sliceNear, float sliceFar, double out[8][3])
+                       float farP, float sliceNear, float sliceFar, WorldPosition out[8])
 {
     // View rows are the camera basis: right=(m0,m4,m8), up=(m1,m5,m9), fwd=(m2,m6,m10).
     const float* m = rot3x3.Data();
@@ -644,28 +682,26 @@ void ExactSliceCorners(const Matrix4x4& rot3x3, double ex, double ey, double ez,
             const double d = half ? depthFar : depthNear;
             const double h = d * tanHalfFovY;
             const double w = h * aspect;
-            out[i + half * 4][0] = ex + fx * d + rx * w * signX[i] + ux * h * signY[i];
-            out[i + half * 4][1] = ey + fy * d + ry * w * signX[i] + uy * h * signY[i];
-            out[i + half * 4][2] = ez + fz * d + rz * w * signX[i] + uz * h * signY[i];
+            out[i + half * 4] = WorldPosition{ex + fx * d + rx * w * signX[i] + ux * h * signY[i],
+                                              ey + fy * d + ry * w * signX[i] + uy * h * signY[i],
+                                              ez + fz * d + rz * w * signX[i] + uz * h * signY[i]};
         }
     }
 }
 
 // Raw (unsnapped) square half-extent of a corner set in light space, reduced in
 // double about `origin` so the reduction itself contributes no error.
-double RawHalfExtent(const Matrix4x4& lightRot, const double corners[8][3], const double origin[3])
+double RawHalfExtent(const Matrix4x4& lightRot, const WorldPosition corners[8], const WorldPosition& origin)
 {
     const float* m = lightRot.Data();
     double minX = 1e300, minY = 1e300, maxX = -1e300, maxY = -1e300;
     for (int i = 0; i < 8; ++i)
     {
-        const double px = corners[i][0] - origin[0];
-        const double py = corners[i][1] - origin[1];
-        const double pz = corners[i][2] - origin[2];
-        const double lx = static_cast<double>(m[0]) * px + static_cast<double>(m[4]) * py +
-                          static_cast<double>(m[8]) * pz;
-        const double ly = static_cast<double>(m[1]) * px + static_cast<double>(m[5]) * py +
-                          static_cast<double>(m[9]) * pz;
+        const Vector3F64 p = corners[i].ExactOffsetFrom(origin);
+        const double lx = static_cast<double>(m[0]) * p.X + static_cast<double>(m[4]) * p.Y +
+                          static_cast<double>(m[8]) * p.Z;
+        const double ly = static_cast<double>(m[1]) * p.X + static_cast<double>(m[5]) * p.Y +
+                          static_cast<double>(m[9]) * p.Z;
         minX = std::min(minX, lx); maxX = std::max(maxX, lx);
         minY = std::min(minY, ly); maxY = std::max(maxY, ly);
     }
@@ -811,10 +847,7 @@ TEST(CascadeFitWorldMagnitude, SliceCornerErrorStaysSubMetreAtEarthRadius)
         const CascadeFrameData fd =
             feature.ComputeCascades(cam, kNearPlane, kPlanetFar, lightDir, nullptr, ++viewId);
         Matrix4x4 cameraViewProj = cam.viewProj;
-        const double originWorld[3] = {
-            static_cast<double>(fd.RenderOriginSector[0]) * kWorldSectorSize,
-            static_cast<double>(fd.RenderOriginSector[1]) * kWorldSectorSize,
-            static_cast<double>(fd.RenderOriginSector[2]) * kWorldSectorSize};
+        const WorldPosition originWorld = WorldPosition::FromSector(fd.RenderOriginSector, Vector3{});
 
         for (uint32_t c = 0; c < fd.NumCascades; ++c)
         {
@@ -824,19 +857,18 @@ TEST(CascadeFitWorldMagnitude, SliceCornerErrorStaysSubMetreAtEarthRadius)
             ShadowMapRenderFeature::ComputeExtendedSliceCornersWS(cameraViewProj, kNearPlane,
                                                                   kPlanetFar, sliceNear, sliceFar,
                                                                   produced);
-            double exact[8][3];
+            WorldPosition exact[8];
             ExactSliceCorners(OverviewRotation(), pose.X, pose.Y, pose.Z, kNearPlane, kPlanetFar,
                               sliceNear, sliceFar, exact);
-            double producedD[8][3];
+            WorldPosition producedD[8];
             double maxCornerError = 0.0;
             for (int i = 0; i < 8; ++i)
             {
-                producedD[i][0] = produced[i].x;
-                producedD[i][1] = produced[i].y;
-                producedD[i][2] = produced[i].z;
-                for (int k = 0; k < 3; ++k)
-                    maxCornerError =
-                        std::max(maxCornerError, std::fabs(producedD[i][k] - exact[i][k]));
+                producedD[i] = WorldPosition::FromVector3(produced[i]);
+                const Vector3F64 error = producedD[i].ExactOffsetFrom(exact[i]);
+                maxCornerError = std::max(maxCornerError, std::fabs(error.X));
+                maxCornerError = std::max(maxCornerError, std::fabs(error.Y));
+                maxCornerError = std::max(maxCornerError, std::fabs(error.Z));
             }
             const double rawProduced = RawHalfExtent(lightRot, producedD, originWorld);
             const double rawExact = RawHalfExtent(lightRot, exact, originWorld);
@@ -1006,16 +1038,13 @@ TEST(CascadeFitWorldMagnitude, EmittedFitContainsTrueSliceAtPlanetaryMagnitude)
                 MakeCameraAt(OverviewRotation(), pose.X, pose.Y, pose.Z, kNearPlane, kPlanetFar);
             const CascadeFrameData fd =
                 feature.ComputeCascades(cam, kNearPlane, kPlanetFar, lightDir, nullptr, ++viewId);
-            const double originWorld[3] = {
-                static_cast<double>(fd.RenderOriginSector[0]) * kWorldSectorSize,
-                static_cast<double>(fd.RenderOriginSector[1]) * kWorldSectorSize,
-                static_cast<double>(fd.RenderOriginSector[2]) * kWorldSectorSize};
+            const WorldPosition originWorld = WorldPosition::FromSector(fd.RenderOriginSector, Vector3{});
 
             for (uint32_t c = 0; c < fd.NumCascades; ++c)
             {
                 const float sliceNear = (c == 0) ? kNearPlane : fd.SplitDistances[c - 1];
                 const float sliceFar = fd.SplitDistances[c];
-                double exact[8][3];
+                WorldPosition exact[8];
                 ExactSliceCorners(OverviewRotation(), pose.X, pose.Y, pose.Z, kNearPlane,
                                   kPlanetFar, sliceNear, sliceFar, exact);
                 const float* vp = fd.LightVPRel[c].Data();
@@ -1024,15 +1053,13 @@ TEST(CascadeFitWorldMagnitude, EmittedFitContainsTrueSliceAtPlanetaryMagnitude)
                 {
                     // The receiver position the vertex stage reconstructs: exact
                     // world minus the integer render origin.
-                    const float px = static_cast<float>(exact[i][0] - originWorld[0]);
-                    const float py = static_cast<float>(exact[i][1] - originWorld[1]);
-                    const float pz = static_cast<float>(exact[i][2] - originWorld[2]);
-                    const double cx = static_cast<double>(vp[0]) * px +
-                                      static_cast<double>(vp[4]) * py +
-                                      static_cast<double>(vp[8]) * pz + vp[12];
-                    const double cy = static_cast<double>(vp[1]) * px +
-                                      static_cast<double>(vp[5]) * py +
-                                      static_cast<double>(vp[9]) * pz + vp[13];
+                    const Vector3 local = exact[i] - originWorld;
+                    const double cx = static_cast<double>(vp[0]) * local.x +
+                                      static_cast<double>(vp[4]) * local.y +
+                                      static_cast<double>(vp[8]) * local.z + vp[12];
+                    const double cy = static_cast<double>(vp[1]) * local.x +
+                                      static_cast<double>(vp[5]) * local.y +
+                                      static_cast<double>(vp[9]) * local.z + vp[13];
                     worst = std::max(worst, std::max(std::fabs(cx), std::fabs(cy)));
                 }
                 if (worst > worstNdc[c])
@@ -1107,18 +1134,18 @@ TEST(CascadeFitWorldMagnitude, StaticReceiverTexelPhaseIsTranslationInvariant)
             // and spread across the near cascades' slices.
             const Matrix4x4& rot = OverviewRotation();
             const float* rm = rot.Data();
-            const double fwd[3] = {rm[2], rm[6], rm[10]};
-            const double right[3] = {rm[0], rm[4], rm[8]};
-            double receivers[kNumReceivers][3];
+            const Vector3F64 fwd{rm[2], rm[6], rm[10]};
+            const Vector3F64 right{rm[0], rm[4], rm[8]};
+            WorldPosition receivers[kNumReceivers];
             const double depths[3] = {5.0, 12.0, 25.0};
             const double offsets[2] = {-6.0, 6.0};
             int n = 0;
             for (int d = 0; d < 3; ++d)
                 for (int o = 0; o < 2; ++o)
                 {
-                    receivers[n][0] = pose.X + fwd[0] * depths[d] + right[0] * offsets[o];
-                    receivers[n][1] = pose.Y + fwd[1] * depths[d] + right[1] * offsets[o];
-                    receivers[n][2] = pose.Z + fwd[2] * depths[d] + right[2] * offsets[o];
+                    receivers[n] = WorldPosition{pose.X + fwd.X * depths[d] + right.X * offsets[o],
+                                                 pose.Y + fwd.Y * depths[d] + right.Y * offsets[o],
+                                                 pose.Z + fwd.Z * depths[d] + right.Z * offsets[o]};
                     ++n;
                 }
 
@@ -1132,10 +1159,7 @@ TEST(CascadeFitWorldMagnitude, StaticReceiverTexelPhaseIsTranslationInvariant)
                                  kPlanetFar);
                 const CascadeFrameData fd =
                     feature.ComputeCascades(cam, kNearPlane, kPlanetFar, lightDir, nullptr, vid);
-                const double originWorld[3] = {
-                    static_cast<double>(fd.RenderOriginSector[0]) * kWorldSectorSize,
-                    static_cast<double>(fd.RenderOriginSector[1]) * kWorldSectorSize,
-                    static_cast<double>(fd.RenderOriginSector[2]) * kWorldSectorSize};
+                const WorldPosition originWorld = WorldPosition::FromSector(fd.RenderOriginSector, Vector3{});
 
                 for (uint32_t c = 0; c < fd.NumCascades; ++c)
                 {
@@ -1144,15 +1168,13 @@ TEST(CascadeFitWorldMagnitude, StaticReceiverTexelPhaseIsTranslationInvariant)
                         (perturb && (s & 1)) ? 0.5 * static_cast<double>(kClipTexel) : 0.0;
                     for (int p = 0; p < n; ++p)
                     {
-                        const float px = static_cast<float>(receivers[p][0] - originWorld[0]);
-                        const float py = static_cast<float>(receivers[p][1] - originWorld[1]);
-                        const float pz = static_cast<float>(receivers[p][2] - originWorld[2]);
-                        const double cx = static_cast<double>(vp[0]) * px +
-                                          static_cast<double>(vp[4]) * py +
-                                          static_cast<double>(vp[8]) * pz + vp[12] + offset;
-                        const double cy = static_cast<double>(vp[1]) * px +
-                                          static_cast<double>(vp[5]) * py +
-                                          static_cast<double>(vp[9]) * pz + vp[13];
+                        const Vector3 local = receivers[p] - originWorld;
+                        const double cx = static_cast<double>(vp[0]) * local.x +
+                                          static_cast<double>(vp[4]) * local.y +
+                                          static_cast<double>(vp[8]) * local.z + vp[12] + offset;
+                        const double cy = static_cast<double>(vp[1]) * local.x +
+                                          static_cast<double>(vp[5]) * local.y +
+                                          static_cast<double>(vp[9]) * local.z + vp[13];
                         const double u = (cx * 0.5 + 0.5) * static_cast<double>(kResolution);
                         const double v = (cy * 0.5 + 0.5) * static_cast<double>(kResolution);
                         const double phU = u - std::floor(u);
@@ -1978,4 +2000,222 @@ TEST(CascadeCasterInclusion, NearPlaneRetirementAdmitsAMeasuredNumberOfExtraCast
             << "retiring the near plane reduced the caster set at elevation " << elevationDeg
             << " deg — a plane that cannot reject must not remove anything";
     }
+}
+
+// 300 km out, a frozen cascade's level-of-detail eye is the camera's exact eye relative to the sector it was
+// captured in, with that sector: the GPU LOD selection composes the instance centers there. A move under
+// the drift bound keeps the frozen eye.
+TEST(CascadeFitStability, AFrozenCascadeLodEyeFarFromTheOriginIsRelativeToItsSector)
+{
+    ShadowMapRenderFeature feature;
+    feature.SetFitFreezeEnabled(true);
+    const Vector3 lightDir = kLightDir.Normalize();
+    const Rendering::CameraData captured =
+        MakeCameraAt(OverviewRotation(), 300012.37, 6.21, 299980.13, kNearPlane, kFarPlane);
+    const Rendering::CameraData moved =
+        MakeCameraAt(OverviewRotation(), 300012.38, 6.21, 299980.13, kNearPlane, kFarPlane);
+    feature.ComputeCascades(captured, kNearPlane, kFarPlane, lightDir, nullptr, 41);
+    const CascadeFrameData fd = feature.ComputeCascades(moved, kNearPlane, kFarPlane, lightDir, nullptr, 41);
+
+    const Vector3 eyeRel = Renderer::CameraEyeRelativeToOrigin(captured);
+    const Vector3Int sector = Renderer::CameraRenderOriginSector(captured);
+    ASSERT_NE(sector.x, 0);
+    for (uint32_t c = 0; c < fd.NumCascades; ++c)
+    {
+        EXPECT_EQ(fd.LodCameraPos[c].x, eyeRel.x) << "cascade " << c;
+        EXPECT_EQ(fd.LodCameraPos[c].y, eyeRel.y) << "cascade " << c;
+        EXPECT_EQ(fd.LodCameraPos[c].z, eyeRel.z) << "cascade " << c;
+        EXPECT_EQ(fd.LodOriginSector[c], sector) << "cascade " << c;
+    }
+}
+
+// Two cameras with one view, projection and view-projection whose eyes are 10 mm apart 300 km out share
+// cameraPos (both round to 300,000.0 m), but the fit reads the exact eye: the view fit owes a refit.
+TEST(CascadeFitStability, AnEyeMoveUnderOneFloatStepOwesARefit)
+{
+    Rendering::CameraData a = MakeCameraAt(OverviewRotation(), 300000.0, 2.0, -40.0, kNearPlane, kFarPlane);
+    Rendering::CameraData b = a;
+    Renderer::SetCameraEye(b, WorldPosition{300000.01, 2.0, -40.0});
+    ASSERT_EQ(std::memcmp(a.cameraPos.v, b.cameraPos.v, sizeof(a.cameraPos.v)), 0);
+    EXPECT_TRUE(Renderer::ShadowMapRenderFeatureTestAccess::SameFitInputsForCameras(a, a));
+    EXPECT_FALSE(Renderer::ShadowMapRenderFeatureTestAccess::SameFitInputsForCameras(a, b));
+}
+
+// Two cameras whose eyes are 10 mm apart 300 km out share the full-world viewProj, but not the cull camera of the fit
+// (CascadeFrameData::CullCameraViewProj, the key's camera under the fit freeze): it is viewProjRel. A still camera
+// keeps the bytes.
+TEST(CascadeFitStability, AnEyeMoveUnderOneFloatStepChangesTheCullCamera)
+{
+    ShadowMapRenderFeature feature;
+    feature.SetFitFreezeEnabled(false);
+    const Vector3 lightDir = kLightDir.Normalize();
+    Rendering::CameraData a = MakeCameraAt(OverviewRotation(), 300000.0, 2.0, -40.0, kNearPlane, kFarPlane);
+    Rendering::CameraData b = a;
+    Renderer::SetCameraEye(b, WorldPosition{300000.01, 2.0, -40.0});
+    ASSERT_EQ(std::memcmp(a.viewProj.Data(), b.viewProj.Data(), sizeof(Matrix4x4)), 0);
+
+    const CascadeFrameData first = feature.ComputeCascades(a, kNearPlane, kFarPlane, lightDir, nullptr, 51);
+    const CascadeFrameData still = feature.ComputeCascades(a, kNearPlane, kFarPlane, lightDir, nullptr, 51);
+    const CascadeFrameData moved = feature.ComputeCascades(b, kNearPlane, kFarPlane, lightDir, nullptr, 51);
+    for (uint32_t c = 0; c < first.NumCascades; ++c)
+    {
+        EXPECT_EQ(std::memcmp(first.CullCameraViewProj[c].Data(), still.CullCameraViewProj[c].Data(), sizeof(Matrix4x4)),
+                  0)
+            << "cascade " << c << ": a still camera changed the key";
+        EXPECT_NE(std::memcmp(first.CullCameraViewProj[c].Data(), moved.CullCameraViewProj[c].Data(), sizeof(Matrix4x4)),
+                  0)
+            << "cascade " << c << ": a 10 mm move kept the key";
+        EXPECT_EQ(moved.RenderOriginSector, first.RenderOriginSector) << "the move stays in its sector";
+    }
+}
+
+// With the fit freeze off the cache key takes its camera from the view registry. 300 km out, a 10 mm move under one
+// 32-bit step changes that camera's viewProjRel, so the key changes and the cascades re-render.
+TEST(CascadeFitStability, WithTheFreezeOffTheCacheKeyTakesTheViewCamerasRelativeViewProjection)
+{
+    Renderer::RenderServices services;
+    const Rendering::CameraId cameraId = services.Views().AllocateCamera("CascadeKey.FreezeOff");
+    const Rendering::ViewId viewId = services.Views().AllocateView("CascadeKey.FreezeOff", cameraId);
+    const Rendering::CameraRanges ranges{kNearPlane, kFarPlane};
+    Rendering::CameraData a = MakeCameraAt(OverviewRotation(), 300000.0, 2.0, -40.0, kNearPlane, kFarPlane);
+    Rendering::CameraData b = a;
+    Renderer::SetCameraEye(b, WorldPosition{300000.01, 2.0, -40.0});
+    ASSERT_EQ(std::memcmp(a.viewProj.Data(), b.viewProj.Data(), sizeof(Matrix4x4)), 0);
+
+    Renderer::CascadeShadowCache cache;
+    CascadeFrameData frame{};
+    frame.NumCascades = 1;
+    services.Views().SetCameraData(cameraId, a, ranges);
+    const Renderer::CascadeRenderInputs still =
+        Renderer::ShadowMapRenderFeatureTestAccess::BuildCascadeCacheInputs(services, viewId, frame, 0, false, cache);
+    services.Views().SetCameraData(cameraId, b, ranges);
+    const Renderer::CascadeRenderInputs moved =
+        Renderer::ShadowMapRenderFeatureTestAccess::BuildCascadeCacheInputs(services, viewId, frame, 0, false, cache);
+
+    EXPECT_EQ(std::memcmp(still.CameraViewProj.Data(), a.viewProjRel.Data(), sizeof(Matrix4x4)), 0);
+    EXPECT_NE(std::memcmp(still.CameraViewProj.Data(), moved.CameraViewProj.Data(), sizeof(Matrix4x4)), 0)
+        << "a 10 mm move kept the key";
+}
+
+// In render origin sector (0,0,0) the cull camera is the full-world viewProj bit for bit, with the freeze on and off.
+TEST(CascadeFitStability, NearTheOriginTheCullCameraIsTheFullWorldViewProjection)
+{
+    const Rendering::CameraData camera =
+        MakeCameraAt(OverviewRotation(), 70.37, 9.21, 49.83, kNearPlane, kFarPlane);
+    ASSERT_EQ(Renderer::CameraRenderOriginSector(camera), Vector3Int{});
+    for (const bool freeze : {true, false})
+    {
+        ShadowMapRenderFeature feature;
+        feature.SetFitFreezeEnabled(freeze);
+        const CascadeFrameData frame =
+            feature.ComputeCascades(camera, kNearPlane, kFarPlane, kLightDir.Normalize(), nullptr, 53);
+        for (uint32_t c = 0; c < frame.NumCascades; ++c)
+            EXPECT_EQ(std::memcmp(frame.CullCameraViewProj[c].Data(), camera.viewProj.Data(), sizeof(Matrix4x4)), 0)
+                << "cascade " << c << ", freeze " << freeze;
+    }
+}
+
+// ── Byte pin ──
+// One fixed far-from-origin input through ComputeCascades (a refit, then a reuse of the frozen fit), the sampling-fit
+// selection and the caster-plane tightening. The hashes hold every byte the depth pass, the receivers, the caster cull
+// and the static-cache key read, so a change of their types cannot move a value unseen.
+
+namespace
+{
+
+uint64_t HashCascadeFrame(const CascadeFrameData& frame)
+{
+    uint64_t hash = Hashing::Fnv1a64(&frame.RenderOriginSector, 3 * sizeof(int32_t));
+    hash = Hashing::Fnv1a64Value(hash, frame.NumCascades);
+    for (uint32_t c = 0; c < frame.NumCascades; ++c)
+    {
+        hash = Hashing::Fnv1a64(frame.LightVP[c].Data(), 16 * sizeof(float), hash);
+        hash = Hashing::Fnv1a64(frame.LightVPRel[c].Data(), 16 * sizeof(float), hash);
+        hash = Hashing::Fnv1a64(frame.CullCameraViewProj[c].Data(), 16 * sizeof(float), hash);
+        hash = Hashing::Fnv1a64(&frame.CasterFootprint[c], 4 * sizeof(float), hash);
+        hash = Hashing::Fnv1a64Value(hash, frame.CasterFootprintApplies[c]);
+        hash = Hashing::Fnv1a64Value(hash, frame.SplitDistances[c]);
+        hash = Hashing::Fnv1a64Value(hash, frame.OrthoHalfExtent[c]);
+        hash = Hashing::Fnv1a64Value(hash, frame.DepthSpan[c]);
+    }
+    return hash;
+}
+
+// The receiver matrices and PCSS metrics without a content fit, and with one committed one sector step away.
+uint64_t HashSamplingFits(const CascadeFrameData& frame)
+{
+    const float resolution = static_cast<float>(kResolution);
+    uint64_t hash = Hashing::kFnv1a64OffsetBasis;
+    for (uint32_t c = 0; c < frame.NumCascades; ++c)
+    {
+        ShadowMapRenderFeature::CascadeContentFit content{};
+        content.LightVPRel = frame.LightVPRel[c];
+        content.Sector = frame.RenderOriginSector + Vector3Int{-1, 0, 2};
+        content.OrthoHalfExtent = frame.OrthoHalfExtent[c] * 1.5f;
+        content.DepthSpan = frame.DepthSpan[c] * 0.75f;
+        content.Valid = true;
+        const ShadowMapRenderFeature::CascadeContentFit* fits[2] = {nullptr, &content};
+        for (const ShadowMapRenderFeature::CascadeContentFit* fit : fits)
+        {
+            Matrix4x4 shadowVP;
+            float worldPerTexel = 0.0f;
+            float depthSpan = 0.0f;
+            ShadowMapRenderFeature::SelectCascadeSamplingFit(fit, frame, c, resolution, shadowVP, worldPerTexel,
+                                                             depthSpan);
+            hash = Hashing::Fnv1a64(shadowVP.Data(), 16 * sizeof(float), hash);
+            hash = Hashing::Fnv1a64Value(hash, worldPerTexel);
+            hash = Hashing::Fnv1a64Value(hash, depthSpan);
+        }
+    }
+    return hash;
+}
+
+uint64_t HashCasterPlanes(const CascadeFrameData& frame)
+{
+    constexpr float kSlackWorld = 0.25f;
+    uint64_t hash = Hashing::kFnv1a64OffsetBasis;
+    for (uint32_t c = 0; c < frame.NumCascades; ++c)
+    {
+        Vector4 planes[6]{};
+        ShadowMapRenderFeature::BuildCascadeCasterCullPlanes(frame.LightVPRel[c], planes);
+        ShadowMapRenderFeature::TightenCascadeSidePlanes(frame.LightVPRel[c], frame.CasterFootprint[c],
+                                                         frame.OrthoHalfExtent[c], kSlackWorld, planes);
+        hash = Hashing::Fnv1a64(planes, sizeof(planes), hash);
+    }
+    return hash;
+}
+
+} // namespace
+
+TEST(CascadeFitBytes, AFixedFarInputGivesTheSameBytes)
+{
+    const Matrix4x4 rotation = MakeLookAtLH(Vector3{0.0f, 0.0f, 0.0f},
+                                            YawPitchForward(kOverviewYawDeg, kOverviewPitchDeg),
+                                            Vector3{0.0f, 1.0f, 0.0f});
+    const Vector3 lightDir = kLightDir.Normalize();
+    ShadowMapRenderFeature feature;
+    constexpr double kEyeX = 300070.25;
+    constexpr double kEyeY = 9.0;
+    constexpr double kEyeZ = -200050.5;
+
+    const Rendering::CameraData refitCamera = MakeCameraAt(rotation, kEyeX, kEyeY, kEyeZ, kNearPlane, kFarPlane);
+    const CascadeFrameData refit = feature.ComputeCascades(refitCamera, kNearPlane, kFarPlane, lightDir, nullptr, 1);
+    const Rendering::CameraData reuseCamera =
+        MakeCameraAt(rotation, kEyeX + 0.3, kEyeY, kEyeZ + 0.2, kNearPlane, kFarPlane);
+    const CascadeFrameData reuse = feature.ComputeCascades(reuseCamera, kNearPlane, kFarPlane, lightDir, nullptr, 1);
+    ShadowMapRenderFeature liveFeature;
+    liveFeature.SetFitFreezeEnabled(false);
+    const CascadeFrameData live = liveFeature.ComputeCascades(reuseCamera, kNearPlane, kFarPlane, lightDir, nullptr, 1);
+
+    ASSERT_EQ(refit.NumCascades, 4u);
+    ASSERT_NE(refit.RenderOriginSector.x, 0) <<"the pin needs a camera away from sector (0, 0, 0)";
+    // The frozen fit and its cull inputs come back byte for byte on the moved camera.
+    EXPECT_EQ(HashCascadeFrame(reuse), HashCascadeFrame(refit));
+    // The bytes of this input. A change that moves one changes what the cascades draw and cull.
+    EXPECT_EQ(HashCascadeFrame(refit), 0x9d02014f8d11019aull);
+    EXPECT_EQ(HashSamplingFits(refit), 0xf542396c7c58370aull);
+    EXPECT_EQ(HashCasterPlanes(refit), 0x1953336b9eb398afull);
+    EXPECT_EQ(HashCascadeFrame(live), 0xdc7fc2e78314188aull);
+    EXPECT_EQ(HashSamplingFits(live), 0x743e086d370ac28bull);
+    EXPECT_EQ(HashCasterPlanes(live), 0x1333bcba1fa5f5e3ull);
 }

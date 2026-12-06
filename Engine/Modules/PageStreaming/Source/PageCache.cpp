@@ -2,10 +2,31 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <limits>
 
 namespace GameEngine::PageStreaming
 {
+namespace
+{
+
+uint32& WentWithout(PagePoolCounts& counts, PageWentWithout cause)
+{
+    return counts.WentWithout[static_cast<std::size_t>(cause)];
+}
+
+// The order of assignment: coarsest first, then nearest. Equal wants go by stream, then by address, so neither the
+// order of the list nor the standard library chooses the pages that get a slot.
+bool AssignsBefore(const PageWant& a, const PageWant& b)
+{
+    if (a.Address.Level != b.Address.Level)
+        return a.Address.Level > b.Address.Level;
+    if (a.Distance != b.Distance)
+        return a.Distance < b.Distance;
+    return a.Page() < b.Page();
+}
+
+} // namespace
 
 std::size_t PageAddressHash::operator()(const PageAddress& address) const noexcept
 {
@@ -30,11 +51,15 @@ void PageCache::Configure(uint32 slotCount, uint32 framesInFlight, float32 fadeS
     m_Rewrites.clear();
     m_FadeChanges.clear();
     m_FadeSeconds = fadeSeconds;
-    m_LastFrame = 0;
+    m_HoldClock = {};
+    m_HoldClockCarry = {};
     m_UnwantedResident = 0;
     m_FadesPending = false;
     m_Visits = 0;
-    m_Deferred = 0;
+    m_Offered = 0;
+    m_Counts = PagePoolCounts{};
+    m_Counts.Slots = slotCount;
+    m_Arrivals = PageArrivalTimes{};
 }
 
 float32 PageCache::FadeOf(const CachedPage& page) const
@@ -81,14 +106,14 @@ void PageCache::BeginFrame(uint64 frameIndex)
     m_Pool.BeginFrame(frameIndex);
 }
 
-void PageCache::MarkWanted(uint64 frameIndex, std::span<const PageWant> wanted)
+void PageCache::MarkWanted(std::span<const PageWant> wanted)
 {
     // A page wanted through the last frame and not now was last wanted then.
     for (const CachedPage& page : m_Resident)
     {
         SlotPage& state = m_Slots[m_Pool.SlotOf(page)];
         if (state.Wanted)
-            state.LastWantedFrame = m_LastFrame;
+            state.LastWanted = m_HoldClock;
         state.Wanted = false;
     }
     m_UnwantedResident = static_cast<uint32>(m_Resident.size());
@@ -98,14 +123,26 @@ void PageCache::MarkWanted(uint64 frameIndex, std::span<const PageWant> wanted)
         if (slot == kNoResidentSlot || m_Slots[slot].Wanted)
             continue;
         m_Slots[slot].Wanted = true;
-        m_Slots[slot].LastWantedFrame = frameIndex;
         m_Slots[slot].Distance = want.Distance;
         --m_UnwantedResident;
     }
     m_Visits += static_cast<uint32>(m_Resident.size() + wanted.size());
 }
 
-void PageCache::ReleaseStale(uint64 frameIndex)
+void PageCache::AdvanceHoldClock(float32 deltaSeconds)
+{
+    using FloatMicroseconds = std::chrono::duration<float64, std::micro>;
+    // A step that is not a positive number (0, negative, NaN) does not move the clock.
+    const FloatMicroseconds requested = std::chrono::duration<float64>(deltaSeconds);
+    const FloatMicroseconds step =
+        deltaSeconds > 0.0f ? std::min(requested, FloatMicroseconds(kPageHoldClockMaxStep)) : FloatMicroseconds::zero();
+    const FloatMicroseconds total = step + m_HoldClockCarry;
+    const std::chrono::microseconds whole = std::chrono::floor<std::chrono::microseconds>(total);
+    m_HoldClockCarry = total - whole;
+    m_HoldClock += whole;
+}
+
+void PageCache::ReleaseStale()
 {
     if (m_UnwantedResident == 0)
         return;
@@ -117,8 +154,7 @@ void PageCache::ReleaseStale(uint64 frameIndex)
     {
         const CachedPage page = m_Resident[i];
         const SlotPage& state = m_Slots[m_Pool.SlotOf(page)];
-        if (!state.Wanted && frameIndex - state.LastWantedFrame > kPageReleaseHysteresisFrames &&
-            state.ResidentChildren == 0)
+        if (!state.Wanted && m_HoldClock - state.LastWanted > kPageReleaseHold && state.ResidentChildren == 0)
         {
             Release(page);
             m_Transitions.push_back(page);
@@ -158,11 +194,7 @@ void PageCache::SortCandidates(std::span<const PageWant> wanted)
     m_Order.resize(wanted.size());
     for (uint32 i = 0; i < m_Order.size(); ++i)
         m_Order[i] = i;
-    std::sort(m_Order.begin(), m_Order.end(), [&](uint32 a, uint32 b) {
-        const PageWant& wa = wanted[a];
-        const PageWant& wb = wanted[b];
-        return wa.Address.Level != wb.Address.Level ? wa.Address.Level > wb.Address.Level : wa.Distance < wb.Distance;
-    });
+    std::sort(m_Order.begin(), m_Order.end(), [&wanted](uint32 a, uint32 b) { return AssignsBefore(wanted[a], wanted[b]); });
 }
 
 bool PageCache::EvictFor(const PageWant& want)
@@ -195,10 +227,10 @@ bool PageCache::EvictFor(const PageWant& want)
     return true;
 }
 
-void PageCache::Assign(const PageWant& want, uint32 slot, uint64 frameIndex)
+void PageCache::Assign(const PageWant& want, uint32 slot)
 {
     SlotPage& state = m_Slots[slot];
-    state = SlotPage{frameIndex, want.Distance, 1.0f, 0, true};
+    state = SlotPage{m_HoldClock, want.Distance, 1.0f, 0, true};
     if (m_FadeSeconds > 0.0f && !want.Top)
     {
         state.Fade = 0.0f;
@@ -219,45 +251,84 @@ void PageCache::Assign(const PageWant& want, uint32 slot, uint64 frameIndex)
 void PageCache::Update(uint64 frameIndex, float32 deltaSeconds, std::span<const PageWant> wanted, uint32 maxAssigns)
 {
     BeginFrame(frameIndex);
-    m_Deferred = 0;
-    MarkWanted(frameIndex, wanted);
-    ReleaseStale(frameIndex);
+    WentWithout(m_Counts, PageWentWithout::ParentNotPlaced) = 0;
+    WentWithout(m_Counts, PageWentWithout::UploadBudget) = 0;
+    WentWithout(m_Counts, PageWentWithout::NoFreeSlot) = 0;
+    m_Offered = static_cast<uint32>(wanted.size());
+    MarkWanted(wanted);
+    AdvanceHoldClock(deltaSeconds);
+    ReleaseStale();
     TickFades(deltaSeconds);
 
     SortCandidates(wanted);
     uint32 evictions = 0;
+    uint32 quarantinedSlots = m_Pool.QuarantinedCount();
     m_Visits += static_cast<uint32>(m_Order.size());
     for (const uint32 index : m_Order)
     {
         const PageWant& want = wanted[index];
         if (m_Pool.SlotOf(want.Page()) != kNoResidentSlot)
             continue;
-        const bool parentResident = want.Top || m_Pool.SlotOf(want.Page().Parent()) != kNoResidentSlot;
-        if (!parentResident || m_Uploads.size() + evictions >= maxAssigns)
+        if (!want.Top && m_Pool.SlotOf(want.Page().Parent()) == kNoResidentSlot)
         {
-            ++m_Deferred;
+            ++WentWithout(m_Counts, PageWentWithout::ParentNotPlaced);
+            continue;
+        }
+        if (m_Uploads.size() + evictions >= maxAssigns)
+        {
+            ++WentWithout(m_Counts, PageWentWithout::UploadBudget);
             continue;
         }
         if (m_Pool.FreeCount() == 0)
         {
-            // The freed slot is quarantined for the frames in flight; the page takes it then.
-            evictions += EvictFor(want) ? 1u : 0u;
-            ++m_Deferred;
+            // A quarantined slot frees after the frames in flight. A waiting page takes one before it evicts a farther page.
+            if (quarantinedSlots != 0)
+                --quarantinedSlots;
+            else
+                evictions += EvictFor(want) ? 1u : 0u;
+            ++WentWithout(m_Counts, PageWentWithout::NoFreeSlot);
             continue;
         }
         const ResidentSlotRef slot = m_Pool.Acquire(want.Page(), want.Distance * want.Distance);
-        Assign(want, slot.Slot, frameIndex);
+        Assign(want, slot.Slot);
     }
-    m_LastFrame = frameIndex;
+    EndFrame();
 }
 
 void PageCache::Tick(uint64 frameIndex, float32 deltaSeconds)
 {
-    assert(m_Deferred == 0 && "Tick after an Update that left wanted pages without a slot");
+    assert(DeferredThisFrame() == 0 && "Tick after an Update that left wanted pages without a slot");
     BeginFrame(frameIndex);
-    ReleaseStale(frameIndex);
+    AdvanceHoldClock(deltaSeconds);
+    ReleaseStale();
     TickFades(deltaSeconds);
-    m_LastFrame = frameIndex;
+    EndFrame();
+}
+
+void PageCache::CountWithheld(uint32 overAsked, uint32 notLoaded, uint32 loadBudget)
+{
+    WentWithout(m_Counts, PageWentWithout::OverAsked) = overAsked;
+    WentWithout(m_Counts, PageWentWithout::NotLoaded) = notLoaded;
+    WentWithout(m_Counts, PageWentWithout::LoadBudget) = loadBudget;
+}
+
+void PageCache::EndFrame()
+{
+    m_Counts.Wanted = m_Offered + m_Counts.WentWithoutThisFrame(PageWentWithout::OverAsked) +
+                      m_Counts.WentWithoutThisFrame(PageWentWithout::NotLoaded) +
+                      m_Counts.WentWithoutThisFrame(PageWentWithout::LoadBudget);
+    m_Counts.Held = m_Pool.ResidentCount() - m_UnwantedResident;
+    m_Counts.Releasing = m_UnwantedResident;
+    m_Counts.Placed = AssignsThisFrame();
+    m_Counts.Released = m_Releases;
+    ++m_Counts.Frames;
+    m_Counts.WantedTotal += m_Counts.Wanted;
+    m_Counts.HeldTotal += m_Counts.Held;
+    m_Counts.ReleasingTotal += m_Counts.Releasing;
+    m_Counts.PlacedTotal += m_Counts.Placed;
+    m_Counts.ReleasedTotal += m_Counts.Released;
+    for (std::size_t cause = 0; cause < kPageWentWithoutCauses; ++cause)
+        m_Counts.WentWithoutTotal[cause] += m_Counts.WentWithout[cause];
 }
 
 bool PageCache::Rewrite(const CachedPage& page, const PageSampleRect& level0Rect)

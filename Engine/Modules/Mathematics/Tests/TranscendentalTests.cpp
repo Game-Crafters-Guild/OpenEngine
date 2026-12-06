@@ -171,6 +171,32 @@ TEST(Transcendental, AtanAndAtan2AreWithinOneUlpOfTheExactValue)
     EXPECT_LE(atan2.Ulps, 1.0) << "at y = " << atan2.Input;
 }
 
+// The reference is the C library's double atan2, which is within 1 ulp itself.
+TEST(Transcendental, Atan2OfDoublesIsWithinTwoUlpsAndOddInY)
+{
+    WorstCase atan2;
+    std::uint32_t state = 7u;
+    for (int i = 0; i < 200000; ++i)
+    {
+        const double scale = i < 100000 ? 4.0 : 1.0e7;
+        const double y = scale * (static_cast<double>(Next(state)) * 0x1p-31 - 1.0);
+        const double x = scale * (static_cast<double>(Next(state)) * 0x1p-31 - 1.0);
+        const double a = Math::Atan2(y, x);
+        atan2.Add(DoubleUlps(a, std::atan2(y, x)), y);
+        ASSERT_EQ(std::bit_cast<std::uint64_t>(Math::Atan2(-y, x)), std::bit_cast<std::uint64_t>(-a)) << y << ", " << x;
+    }
+    RecordProperty("Atan2MaxUlps", std::to_string(atan2.Ulps));
+    EXPECT_LE(atan2.Ulps, 2.0) << "at y = " << atan2.Input;
+
+    constexpr double kInfinityDouble = std::numeric_limits<double>::infinity();
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(Math::Atan2(-0.0, 1.0)), std::bit_cast<std::uint64_t>(-0.0));
+    EXPECT_EQ(Math::Atan2(0.0, -1.0), std::numbers::pi);
+    EXPECT_EQ(Math::Atan2(1.0, 0.0), 0.5 * std::numbers::pi);
+    EXPECT_EQ(Math::Atan2(1.0e300, 1.0e-300), 0.5 * std::numbers::pi);
+    EXPECT_EQ(Math::Atan2(-kInfinityDouble, -kInfinityDouble), -0.75 * std::numbers::pi);
+    EXPECT_TRUE(std::isnan(Math::Atan2(std::numeric_limits<double>::quiet_NaN(), 1.0)));
+}
+
 TEST(Transcendental, PowIsWithinOneUlpOfTheExactValue)
 {
     WorstCase pow;
@@ -272,8 +298,8 @@ TEST(Transcendental, ZerosInfinitiesAndNaNsFollowTheCRules)
     EXPECT_EQ(Math::Pow(0.0f, 0.7f), 0.0f) << "PowInv's mask reaches 0 and 1";
 }
 
-// One hash of every result bit over a fixed sweep of normal inputs: the float results, and the
-// double results of the kernels under Atan, Atan2, Pow and the large reduction, so one double
+// One hash of every result bit over a fixed sweep of normal inputs: the float results, the double
+// Atan2, and the double results of the kernels under Atan, Pow and the large reduction, so one double
 // operation that rounds differently changes the hash. The value is the same on every platform;
 // a change to it is a change to every bake that calls these functions.
 TEST(Transcendental, TheSweepHashIsTheSameOnEveryPlatform)
@@ -299,6 +325,8 @@ TEST(Transcendental, TheSweepHashIsTheSameOnEveryPlatform)
         hash = Hashing::Fnv1a64Value(hash, Bits(Math::Atan2(y, atan2X)));
         const double ratio = static_cast<double>(y) / static_cast<double>(atan2X);
         hash = Hashing::Fnv1a64Value(hash, std::bit_cast<std::uint64_t>(Detail::Atan(ratio)));
+        const double atan2 = Math::Atan2(static_cast<double>(y), static_cast<double>(atan2X));
+        hash = Hashing::Fnv1a64Value(hash, std::bit_cast<std::uint64_t>(atan2));
         const float base = Uniform(state, 0.001f, 8.0f);
         const float exponent = Uniform(state, -8.0f, 8.0f);
         hash = Hashing::Fnv1a64Value(hash, Bits(Math::Pow(base, exponent)));
@@ -309,7 +337,7 @@ TEST(Transcendental, TheSweepHashIsTheSameOnEveryPlatform)
         const double d = static_cast<double>(Uniform(state, -1000.0f, 1000.0f)) * 1.0000001;
         hash = Hashing::Fnv1a64Value(hash, std::bit_cast<std::uint64_t>(Math::Sin(d)));
     }
-    EXPECT_EQ(hash, 0x4de591c84c85cae5ull) << std::hex << "now 0x" << hash;
+    EXPECT_EQ(hash, 0xd1a62052a0e858f0ull) << std::hex << "now 0x" << hash;
 }
 
 namespace

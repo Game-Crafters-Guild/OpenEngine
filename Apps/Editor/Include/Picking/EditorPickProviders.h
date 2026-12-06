@@ -14,20 +14,25 @@
 
 #include "AssetCore/GUID.h"
 #include "ECS/ECS.h"
-#include "Rendering/RenderLayerMask.h"
 #include "ECS/ModuleRegistration.h"
+#include "Rendering/RenderLayerMask.h"
+#include "Types/FlatMap.h"
 
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine::ECS
 {
 class World;
+}
+
+namespace GameEngine::Editor
+{
+class EditorModuleRegistries;
 }
 
 namespace GameEngine::Editor::Picking
@@ -71,12 +76,22 @@ public:
     void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
 
 private:
+    friend class ::GameEngine::Editor::EditorModuleRegistries;
+
     EditorPickProviderRegistry() = default;
 
+    /// Drops every pick provider stamped with `{moduleId, generation}` before an aborted module
+    /// image is unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
+
+    struct Entry
+    {
+        EditorPickProvider Provider;
+        ECS::ModuleRegistrationStamp Module;
+    };
+
     mutable std::mutex m_Mutex;
-    std::unordered_map<ECS::ComponentTypeId, EditorPickProvider> m_Providers;
-    // Module stamp per registration (registry bookkeeping).
-    std::unordered_map<ECS::ComponentTypeId, ECS::ModuleRegistrationStamp> m_ModuleOwners;
+    FlatMap<ECS::ComponentTypeId, Entry> m_Providers;
 };
 
 } // namespace GameEngine::Editor::Picking

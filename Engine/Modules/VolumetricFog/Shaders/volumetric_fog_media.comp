@@ -19,17 +19,19 @@ void main()
     vec2 uv = (vec2(gid.xy) + vec2(0.5)) / max(fog.uGridParams.xy, vec2(1.0));
     float slice01 = FogSliceCoord(gid.z, FogFrameJitter(gid));
     float distanceToCamera = FogSliceDistance(slice01);
-    vec3 worldPos = FogWorldFromUvDistance(uv, distanceToCamera);
+    vec3 positionRel = FogRelativePositionFromUvDistance(uv, distanceToCamera);
 
-    float heightAboveBase = max(worldPos.y - fog.uHeightParams.x, 0.0);
+    float heightAboveBase = max(positionRel.y - fog.uHeightParams.x, 0.0);
+    // The view's global fog: a local volume's fog comes only from the volume list below.
     float density = fog.uAlbedoDensity.w * exp(-heightAboveBase / max(fog.uHeightParams.y, 0.01));
-    density *= FogLocalVolumeWeight(worldPos);
     vec3 albedoWeighted = fog.uAlbedoDensity.rgb * max(density, 0.0);
     vec3 emission = fog.uEmissionAnisotropy.rgb;
 
     if (fog.uNoiseParams.x > 0.5)
     {
-        vec3 noiseP = worldPos / max(fog.uNoiseParams.y, 0.01) + fog.uNoiseVelocityTime.xyz * fog.uNoiseVelocityTime.w;
+        // The density noise repeats every unit, so the origin's phase moves it to the view's render origin.
+        vec3 noiseP = positionRel / max(fog.uNoiseParams.y, 0.01) + fog.uNoiseVelocityTime.xyz * fog.uNoiseVelocityTime.w +
+                      fog.uNoiseOriginPhase.xyz;
         float n = FogApplyDensityThreshold(
             pow(clamp(FogDensityNoise(noiseP), 0.0, 1.0), fog.uNoiseParams.w),
             fog.uDensityParams.x,
@@ -43,7 +45,7 @@ void main()
     for (uint i = 0u; i < volumeCount; ++i)
     {
         FogLocalVolumePacked volume = uFogLocalVolumes[i];
-        float w = FogLocalVolumeWeightPacked(worldPos, volume);
+        float w = FogLocalVolumeWeightPacked(positionRel, volume);
         if (w <= 0.0)
             continue;
 
@@ -51,7 +53,7 @@ void main()
         if (fog.uNoiseParams.x > 0.5)
         {
             vec3 localNoiseP =
-                FogLocalPositionWorldPacked(worldPos, volume) / max(fog.uNoiseParams.y, 0.01) +
+                FogLocalPositionMetersPacked(positionRel, volume) / max(fog.uNoiseParams.y, 0.01) +
                 fog.uNoiseVelocityTime.xyz * fog.uNoiseVelocityTime.w +
                 vec3(float(i) * 0.173);
             float ln = pow(clamp(FogDensityNoise(localNoiseP), 0.0, 1.0), fog.uNoiseParams.w);
@@ -59,7 +61,7 @@ void main()
             localDensity *= mix(1.0, ln * 1.8, fog.uNoiseParams.z);
         }
 
-        float gradientT = FogLocalGradientFactor(worldPos, uv, fog.uSunDirection.xyz, volume);
+        float gradientT = FogLocalGradientFactor(positionRel, uv, fog.uSunDirection.xyz, volume);
         vec3 gradientTint = mix(volume.gradientLow.rgb, volume.gradientHigh.rgb, gradientT);
         vec3 localAlbedo = volume.albedo.rgb * mix(vec3(1.0), gradientTint, clamp(volume.params1.w, 0.0, 1.0));
         int mode = int(volume.params0.w + 0.5);

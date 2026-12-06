@@ -74,6 +74,23 @@ TEST(GUIDDerive, GoldenDerivedKeyVectors)
     EXPECT_EQ(GUID::Derive(parentA, "x").ToString(), "0428572b-8871-4c3f-a5d5-ad6d61b117a5");
 }
 
+TEST(GUIDDerive, GoldenVectorsForEmptyKeysBytesOver127AndAZeroByte)
+{
+    // Each byte of the key and of the parent goes into the hash unsigned, and the key's
+    // length comes from the string, not from a terminating zero.
+    EXPECT_EQ(GUID::Derive(GUID::Null(), "").ToString(), "7b16f7d1-ff00-4a4d-83b2-f391eb22a60a");
+    EXPECT_EQ(GUID::Derive(GUID::Null(), "Kr\xC3\xA4uter/\xFF").ToString(), "4dbb889c-c921-46f0-b9fa-855572a93a49");
+    EXPECT_EQ(GUID::Derive(GUID::Null(), std::string("a\0b", 3)).ToString(), "58c26fc1-816b-4327-aaea-865066db0e34");
+
+    // A parent whose bytes run 00, 11, .. ff.
+    GUID::Data parentBytes{};
+    for (size_t i = 0; i < parentBytes.size(); ++i)
+        parentBytes[i] = static_cast<GUID::Data::value_type>(i * 0x11);
+    const GUID parent(parentBytes);
+    EXPECT_EQ(GUID::Derive(parent, "x").ToString(), "2956e23d-5714-4a1c-b078-e87686a70875");
+    EXPECT_EQ(GUID::Derive(parent, "").ToString(), "cb424b4a-43d5-4f87-8142-a6dd85505307");
+}
+
 TEST(GUIDDerive, GoldenRfc4122StyleBits)
 {
     // The packing forces version/variant nibbles; pin them so the bit-twiddle

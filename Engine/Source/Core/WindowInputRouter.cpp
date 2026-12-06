@@ -21,21 +21,31 @@ GameUIHost* SurfaceUiPointedByThisRouter(const WindowInputRouterConfig::PlaySurf
     return play.mapGameUiPointer ? play.gameUi : nullptr;
 }
 
-// Pointer events stop here while something outside the chain holds the cursor,
-// so the grab's own reader is the only one acting on them.
-bool PointerIsGrabbedElsewhere(const WindowInputRouterConfig& config)
+// The play surface's key stages: its own UI, then the game, which consumes exactly
+// what it claims and never a press or repeat the host reserves. True when a stage
+// acted on a press; a release is never consumed.
+bool OfferKeyToPlaySurface(const WindowInputRouterConfig::PlaySurface& play, const Input::InputSystem* input,
+                           int key, int action, int mods)
 {
-    return config.isPointerGrabbed && config.isPointerGrabbed();
+    const bool isRelease = (action == Input::kKeyActionRelease);
+    if (play.gameUi && play.gameUi->OnKey(key, action, mods) && !isRelease)
+        return true;
+    if (!play.gameplaySink)
+        return false;
+    if (!isRelease && input && input->IsHostReservedKey(key, mods))
+        return false;
+    return play.gameplaySink->OnKey(key, action, mods) && !isRelease;
 }
 
-// Where a locked pointer goes: the game's own sink, which is the window's
-// InputSystem when the surface is the whole window and has no separate one.
-Input::IRawInputSink* LockedPointerSink(const WindowInputRouterConfig& config,
-                                        const WindowInputRouterConfig::PlaySurface& play)
+// The play surface's character stages. Only its UI can turn a character into an
+// edit; the game hears every character its UI leaves.
+bool OfferCharToPlaySurface(const WindowInputRouterConfig::PlaySurface& play, unsigned int codepoint)
 {
+    if (play.gameUi && play.gameUi->OnChar(codepoint))
+        return true;
     if (play.gameplaySink)
-        return play.gameplaySink;
-    return config.getInput ? config.getInput() : nullptr;
+        play.gameplaySink->OnChar(codepoint);
+    return false;
 }
 } // namespace
 
@@ -142,6 +152,22 @@ void WindowInputRouter::BindBasicHandlers(const WindowInputRouterConfig& config)
         RouteFocusChange(config, /*focused=*/true);
 }
 
+// Pointer events stop here while something outside the chain holds the cursor,
+// so the grab's own reader is the only one acting on them.
+bool WindowInputRouter::PointerIsGrabbedElsewhere(const WindowInputRouterConfig& config)
+{
+    return config.isPointerGrabbed && config.isPointerGrabbed();
+}
+
+// The game's own sink is the window's InputSystem when the surface is the whole window and has no separate one.
+Input::IRawInputSink* WindowInputRouter::LockedPointerSink(const WindowInputRouterConfig& config,
+                                                           const WindowInputRouterConfig::PlaySurface& play)
+{
+    if (play.gameplaySink)
+        return play.gameplaySink;
+    return config.getInput ? config.getInput() : nullptr;
+}
+
 void WindowInputRouter::RouteMouseMove(const WindowInputRouterConfig& config, Platform::Window* window, float clientX,
                                        float clientY)
 {
@@ -206,11 +232,9 @@ void WindowInputRouter::RouteCursorEnter(const WindowInputRouterConfig& config, 
         input->OnMouseLeave();
     if (play.gameplaySink)
         play.gameplaySink->OnMouseLeave();
-    // A surface this router points loses its pointer when the window does:
-    // nothing will reach it until the cursor comes back, so a press in flight
-    // has to be cancelled rather than left armed on a control the user has
-    // walked away from. The host answers for the button state itself, having
-    // been told every edge, and the window still reports the release.
+    // With no press, a surface this router points loses its hover with the window.
+    // A press goes on: the window holds the pointer while a button is down and still
+    // reports the moves and the release; the surface drops its hover at that release.
     if (GameUIHost* surfaceUi = SurfaceUiPointedByThisRouter(play))
         surfaceUi->OnPointerLeave();
 }
@@ -234,26 +258,23 @@ void WindowInputRouter::RouteKey(const WindowInputRouterConfig& config, int key,
     const bool isRelease = (action == Input::kKeyActionRelease);
     bool consumed = false;
 
-    // Chrome UI first: a viewport or a toggle that does nothing with the key does
-    // not consume it, which is what keeps gameplay fed while something holds focus.
-    if (ui)
-        consumed = ui->OnKey(key, action, mods) && !isRelease;
-
-    // Then the play surface's own UI. Chrome outranks it by being asked first, so
-    // a focused editor field keeps its typing; a focused HUD field outranks the
-    // game by answering before it. Order is the whole arbitration — no stage
-    // declares a priority and none can be asked to yield.
-    if (play.gameUi && !consumed)
-        consumed = play.gameUi->OnKey(key, action, mods) && !isRelease;
-
-    // Then the game, which consumes exactly what it claims — a key bound to an
-    // action of an enabled context, or one it polls. A key it neither binds nor
-    // reads keeps travelling and can still fire editor behaviour mid-play.
-    if (play.gameplaySink && !consumed)
+    // Order is the whole arbitration. Chrome is asked first unless the play surface
+    // holds the keyboard, so a focused editor field keeps its typing; a key that no
+    // stage acts on travels on to the editor's actions.
+    if (play.holdsKeyboard)
     {
-        const bool hostReserved = !isRelease && input && input->IsHostReservedKey(key, mods);
-        if (!hostReserved)
-            consumed = play.gameplaySink->OnKey(key, action, mods) && !isRelease;
+        // No editor control has the keyboard, so the game answers first and chrome
+        // acts only on what it leaves: Tab moves the editor's focus only then.
+        consumed = OfferKeyToPlaySurface(play, input, key, action, mods);
+        if (ui && !consumed)
+            consumed = ui->OnKey(key, action, mods) && !isRelease;
+    }
+    else
+    {
+        if (ui)
+            consumed = ui->OnKey(key, action, mods) && !isRelease;
+        if (!consumed)
+            consumed = OfferKeyToPlaySurface(play, input, key, action, mods);
     }
 
     if (input && !consumed)
@@ -274,12 +295,19 @@ bool WindowInputRouter::RouteChar(const WindowInputRouterConfig& config, unsigne
     // produces are one keystroke, so withholding only the key would still feed
     // the text to the game.
     bool consumed = false;
-    if (ui)
-        consumed = ui->OnChar(codepoint);
-    if (play.gameUi && !consumed)
-        consumed = play.gameUi->OnChar(codepoint);
-    if (play.gameplaySink && !consumed)
-        play.gameplaySink->OnChar(codepoint);
+    if (play.holdsKeyboard)
+    {
+        consumed = OfferCharToPlaySurface(play, codepoint);
+        if (ui && !consumed)
+            consumed = ui->OnChar(codepoint);
+    }
+    else
+    {
+        if (ui)
+            consumed = ui->OnChar(codepoint);
+        if (!consumed)
+            consumed = OfferCharToPlaySurface(play, codepoint);
+    }
     if (input && !consumed)
         input->OnChar(codepoint);
     return consumed;

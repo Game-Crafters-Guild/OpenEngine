@@ -1,4 +1,5 @@
 #include "Assets/AssetsBrowserController.h"
+#include "Assets/AssetsDropDestination.h"
 #include "Assets/AssetsFolderDropRegistry.h"
 #include "Assets/AssetDeletePathGuard.h"
 #include "Assets/AssetPathKey.h"
@@ -33,12 +34,12 @@
 #include "VCSIntegration/IVCSIntegration.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "UndoRedo/UndoRedoService.h"
-#include "UndoRedo/CreateTextFileCommand.h"
 #include "UndoRedo/DeleteAssetPathsCommand.h"
 #include "UndoRedo/VcsRevertCommand.h"
 #include "AssetCore/GUID.h"
 
 #include "Platform/Shell.h"
+#include "Editor/Registries/EditorMenuRegistry.h"
 #include "Editor/Registries/EditorSceneCommands.h"
 #include "EditorContextMenu/UIContextMenu.h"
 #include "Platform/ContextMenu.h"
@@ -47,6 +48,9 @@
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 #include "Thumbnails/ThumbnailService.h"
 
+#include "Types/ColorUtils.h"
+#include "Types/FlatSet.h"
+#include "Types/FormatNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/SmartFolder/SmartFolder.h"
@@ -77,9 +81,9 @@
 #include <cstdlib>
 
 #include <cassert>
-#include <unordered_set>
 #include <fstream>
 #include <thread>
+#include <string_view>
 #include <vector>
 
 
@@ -98,9 +102,79 @@ extern DragState g_DragState;
 void SchedulePolyhavenCategoriesLoad(const EditorContext* context, AssetsTreeDataProvider* treeProvider, TreeView* tree,
                                      std::shared_ptr<std::atomic<bool>> alive);
 
+// Defined later in this file; forward-declared so the invalidation, grid, and list paths share
+// engine:-prefix vs filesystem-path thumbnail resolution.
+static void ApplyThumbToElement(UIElement* thumb, const std::string& relOrEngine);
+
 namespace
 {
     constexpr float kAssetDragStartThresholdPx = 10.0f;
+
+    // Shared CSS classes from theme/asset-type-icons.css for an image tile whose decode failed.
+    constexpr const char* kAssetTypeIconClass = "asset-type-icon";
+    constexpr const char* kTextureTypeIconClass = "icon-texture";
+
+    bool IsTextureAssetPath(const std::filesystem::path& path)
+    {
+        return path.has_extension() &&
+               GetAssetTypeFromExtension(LowerCaseExtension(path)) == AssetType::Texture;
+    }
+
+    // Shows or clears the editor's image type glyph on a browser tile or list icon.
+    void SetTextureFallbackIcon(UIElement& element, bool show)
+    {
+        if (show)
+        {
+            element.AddClass(kAssetTypeIconClass);
+            element.AddClass(kTextureTypeIconClass);
+            UI::Layout::DisableBackgroundOverride(element);
+        }
+        else
+        {
+            element.RemoveClass(kAssetTypeIconClass);
+            element.RemoveClass(kTextureTypeIconClass);
+        }
+    }
+
+    // Applies a resolved browser thumbnail path or falls back to the image type glyph when empty.
+    void ApplyBrowserThumbnailResult(UIElement* thumbElement, UIElement* classCarrier,
+                                     const std::string& thumbnailPath)
+    {
+        if (thumbElement)
+        {
+            if (thumbnailPath.empty())
+            {
+                SetTextureFallbackIcon(*thumbElement, true);
+            }
+            else
+            {
+                SetTextureFallbackIcon(*thumbElement, false);
+                ApplyThumbToElement(thumbElement, thumbnailPath);
+            }
+        }
+        if (classCarrier)
+        {
+            if (thumbnailPath.empty())
+                classCarrier->RemoveClass("has-thumbnail");
+            else
+                classCarrier->AddClass("has-thumbnail");
+        }
+    }
+
+    // What the folder menu's New Folder makes, in the user's words.
+    constexpr std::string_view kNewFolderName = "New Folder";
+
+    // The name a user reads for what a folder menu item creates: its menu path without the "Create" submenu, the
+    // other submenus kept as words ("Create/C#/Component" is "C# Component").
+    std::string CreatedItemName(std::string_view menuPath)
+    {
+        constexpr std::string_view kCreateMenu = "Create/";
+        if (menuPath.starts_with(kCreateMenu))
+            menuPath.remove_prefix(kCreateMenu.size());
+        std::string name(menuPath);
+        std::replace(name.begin(), name.end(), '/', ' ');
+        return name;
+    }
 
     // Every Polyhaven network transfer (listing, category, thumbnail and download
     // fetches) is a job of the editor's one "Polyhaven" channel, reached through the
@@ -219,24 +293,6 @@ namespace
         return numbered.empty() ? destDir / fileName : numbered;
     }
 
-    // Report every file that landed at `dst`. A directory is only knowable as a file
-    // list once the copy has made it, which is why the announcement covers the subtree.
-    static void ReportPlacedFiles(ExpectedAssetWrite& write, const std::filesystem::path& dst)
-    {
-        std::error_code ec;
-        if (std::filesystem::is_directory(dst, ec))
-        {
-            for (auto it = std::filesystem::recursive_directory_iterator(dst, ec);
-                 !ec && it != std::filesystem::recursive_directory_iterator(); ++it)
-            {
-                if (it->is_regular_file())
-                    write.Report(it->path());
-            }
-            return;
-        }
-        write.Report(dst);
-    }
-
     static bool CopyAssetPath(const std::filesystem::path& src, const std::filesystem::path& dst)
     {
         std::error_code ec;
@@ -258,7 +314,7 @@ namespace
                 return false;
             }
             if (write)
-                ReportPlacedFiles(*write, dst);
+                write->Report(dst);
             return true;
         }
 
@@ -275,7 +331,7 @@ namespace
             }
             std::filesystem::remove_all(src, ec);
             if (write)
-                ReportPlacedFiles(*write, dst);
+                write->Report(dst);
             return true;
         }
 
@@ -285,7 +341,7 @@ namespace
         if (assets)
             (void)assets->RenameAssetPath(src, dst);
         if (write)
-            ReportPlacedFiles(*write, dst);
+            write->Report(dst);
         return true;
     }
 
@@ -322,32 +378,6 @@ namespace
                 written.push_back(dst);
         }
         return written;
-    }
-
-    // The asset files of a drag may land in `dest` unless a file is the folder itself, a folder would
-    // move into its own descendant, or a file is in `dest` already.
-    static UI::Interaction::DropFeedback CanDropAssetPaths(const Editor::AssetPathsDragPayload& payload,
-                                                           const std::filesystem::path& dest, int mods)
-    {
-        const std::string destKey = AssetPathKey(dest);
-        const bool copy = payload.copyOnly || IsCopyDrop(mods);
-        for (const auto& src : payload.paths)
-        {
-            if (src.empty())
-                continue;
-            if (AssetPathKey(src) == destKey)
-                return {false, "Cannot move into itself"};
-            if (std::filesystem::is_directory(src))
-            {
-                if (copy)
-                    return {false, "Copy folder not supported"};
-                if (IsUnderAssetDir(src, dest))
-                    return {false, "Cannot move folder into its descendant"};
-            }
-            if (IsDirectChildOfAssetDir(dest, src))
-                return {false, "Already in destination"};
-        }
-        return {true, {}};
     }
 
     static bool AcceptsFolderDropPayload(UI::Interaction::PayloadTypeId typeId)
@@ -425,66 +455,12 @@ static std::string MiddleTruncate(const std::string& text, size_t maxChars)
 
 namespace
 {
-static uint8_t HexNibble(char c)
-{
-    if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
-    if (c >= 'a' && c <= 'f') return (uint8_t)(10 + (c - 'a'));
-    if (c >= 'A' && c <= 'F') return (uint8_t)(10 + (c - 'A'));
-    return 0xFFu;
-}
-
-static bool TryParseHexColor(const char* s, uint32_t& outArgb)
-{
-    if (!s || s[0] != '#')
-        return false;
-    const size_t len = std::strlen(s);
-    if (len != 7)
-        return false;
-    const uint8_t r1 = HexNibble(s[1]);
-    const uint8_t r2 = HexNibble(s[2]);
-    const uint8_t g1 = HexNibble(s[3]);
-    const uint8_t g2 = HexNibble(s[4]);
-    const uint8_t b1 = HexNibble(s[5]);
-    const uint8_t b2 = HexNibble(s[6]);
-    if ((r1 | r2 | g1 | g2 | b1 | b2) == 0xFFu)
-        return false;
-    const uint8_t r = (uint8_t)((r1 << 4) | r2);
-    const uint8_t g = (uint8_t)((g1 << 4) | g2);
-    const uint8_t b = (uint8_t)((b1 << 4) | b2);
-    outArgb = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-    return true;
-}
-
+// "#RRGGBB" as an opaque color; the '#' is required, because tag colors are settings data.
 static uint32_t StatusColorToArgb(const char* color, uint32_t fallback = 0xFFFFFFFFu)
 {
-    uint32_t parsed = 0;
-    return TryParseHexColor(color, parsed) ? parsed : fallback;
-}
-
-static std::string FormatByteSize(uintmax_t bytes)
-{
-    const double kb = 1024.0;
-    const double mb = kb * 1024.0;
-    const double gb = mb * 1024.0;
-    std::ostringstream oss;
-    oss.setf(std::ios::fixed);
-    if (bytes >= (uintmax_t)gb)
-    {
-        oss << std::setprecision(1) << (bytes / gb) << " GB";
-    }
-    else if (bytes >= (uintmax_t)mb)
-    {
-        oss << std::setprecision(1) << (bytes / mb) << " MB";
-    }
-    else if (bytes >= (uintmax_t)kb)
-    {
-        oss << std::setprecision(0) << (bytes / kb) << " KB";
-    }
-    else
-    {
-        oss << bytes << " B";
-    }
-    return oss.str();
+    if (!color || color[0] != '#')
+        return fallback;
+    return ColorUtils::ParseHexColor(color, ColorUtils::HexColorForm::Rgb).value_or(fallback);
 }
 
 static std::string FormatTime(const std::filesystem::file_time_type& ft)
@@ -541,23 +517,24 @@ AssetsBrowserController::~AssetsBrowserController()
     ++m_PolyhavenLoadGeneration;
 }
 
-AssetsBrowserController::DropFolder
+Editor::AssetsDropDestination
 AssetsBrowserController::ResolveTreeDropFolder(const UI::Interaction::DropRequest& request) const
 {
-    if (!m_TreeProvider || !m_GridProvider)
+    if (!m_TreeProvider)
         return {{}, "No destination"};
     const TreeId target = request.hit.TargetId;
+    Editor::AssetsTreeDropRow row = Editor::AssetsTreeDropRow::Folder;
     if (target == 0)
-        return {m_GridProvider->GetCurrentDirectory(), nullptr};
-    if (m_TreeProvider->IsSmartFolder(target) || m_TreeProvider->IsSmartFoldersSection(target))
-        return {{}, "Cannot drop onto smart folders"};
-    if (m_TreeProvider->IsOnlineAssetsSection(target) || m_TreeProvider->IsPolyhaven(target) ||
-        m_TreeProvider->IsPolyhavenCategory(target) || m_TreeProvider->IsPolyhavenCategoryChild(target))
-        return {{}, "Cannot drop onto online assets"};
-    return {m_TreeProvider->GetPath(target), nullptr};
+        row = Editor::AssetsTreeDropRow::None;
+    else if (m_TreeProvider->IsSmartFolder(target) || m_TreeProvider->IsSmartFoldersSection(target))
+        row = Editor::AssetsTreeDropRow::SmartFolder;
+    else if (m_TreeProvider->IsOnlineAssetsSection(target) || m_TreeProvider->IsPolyhaven(target) ||
+             m_TreeProvider->IsPolyhavenCategory(target) || m_TreeProvider->IsPolyhavenCategoryChild(target))
+        row = Editor::AssetsTreeDropRow::OnlineAssets;
+    return Editor::FolderTreeDropDestination(row, target == 0 ? std::filesystem::path{} : m_TreeProvider->GetPath(target));
 }
 
-AssetsBrowserController::DropFolder
+Editor::AssetsDropDestination
 AssetsBrowserController::ResolveGridDropFolder(const UI::Interaction::DropRequest& request) const
 {
     if (!m_GridProvider)
@@ -566,11 +543,11 @@ AssetsBrowserController::ResolveGridDropFolder(const UI::Interaction::DropReques
         return {m_GridProvider->GetCurrentDirectory(), nullptr};
     const GridId item = static_cast<GridId>(request.hit.TargetId);
     if (!m_GridProvider->IsDirectory(item))
-        return {{}, "Drop onto a folder"};
+        return {{}, "Drop onto a folder."};
     return {m_GridProvider->GetPath(item), nullptr};
 }
 
-AssetsBrowserController::DropFolder
+Editor::AssetsDropDestination
 AssetsBrowserController::ResolveListDropFolder(const UI::Interaction::DropRequest& request) const
 {
     if (!m_ListProvider || !m_GridProvider)
@@ -579,23 +556,24 @@ AssetsBrowserController::ResolveListDropFolder(const UI::Interaction::DropReques
         return {m_GridProvider->GetCurrentDirectory(), nullptr};
     const ListId item = static_cast<ListId>(request.hit.TargetId);
     if (!m_ListProvider->IsDirectory(item))
-        return {{}, "Drop onto a folder"};
+        return {{}, "Drop onto a folder."};
     return {m_ListProvider->GetPath(item), nullptr};
 }
 
 UI::Interaction::DropFeedback AssetsBrowserController::CanDropOnFolder(const UI::Interaction::DropRequest& request,
-                                                                       const DropFolder& folder) const
+                                                                       const Editor::AssetsDropDestination& folder) const
 {
     if (folder.Refusal)
         return {false, folder.Refusal};
     if (folder.Path.empty())
         return {false, "No destination"};
     if (const auto* payload = request.payload.TryGet<Editor::AssetPathsDragPayload>())
-        return CanDropAssetPaths(*payload, folder.Path, request.mods);
+        return Editor::CanPlaceAssetPathsIn(*payload, folder.Path, payload->copyOnly || IsCopyDrop(request.mods));
     return Editor::AssetsFolderDropRegistry::Get().CanDrop({request, folder.Path, m_Context});
 }
 
-void AssetsBrowserController::PerformDropOnFolder(const UI::Interaction::DropRequest& request, const DropFolder& folder)
+void AssetsBrowserController::PerformDropOnFolder(const UI::Interaction::DropRequest& request,
+                                                  const Editor::AssetsDropDestination& folder)
 {
     if (folder.Refusal || folder.Path.empty())
         return;
@@ -695,6 +673,8 @@ void AssetsBrowserController::InvalidateThumbnailForPath(const std::filesystem::
         + "-" + std::to_string(static_cast<uint64_t>(gid));
     const std::string thumbId = "thumb-" + cellId;
 
+    const bool isTexture = IsTextureAssetPath(assetPath);
+
     // Request the (now-updated) thumbnail and post an update to the cell element.
     const std::string immediate = m_Context->Thumbnails->GetOrRequestBrowser(
         assetPath, 128, thumbId,
@@ -703,21 +683,26 @@ void AssetsBrowserController::InvalidateThumbnailForPath(const std::filesystem::
             return alive->load(std::memory_order_acquire) &&
                    IsBrowserThumbnailVisible(m_Grid, thumbId);
         },
-        [this, alive = m_Alive, thumbId, post = PostHandleFor(m_Grid)](const std::string& rel)
+        [this, alive = m_Alive, thumbId, cellId, isTexture,
+         post = PostHandleFor(m_Grid)](const std::string& thumbnailPath)
         {
-            if (rel.empty()) return;
-            post.Post([this, alive, thumbId, rel]()
+            if (thumbnailPath.empty() && !isTexture)
+                return;
+            post.Post([this, alive, thumbId, cellId, thumbnailPath]()
             {
-                if (!alive->load(std::memory_order_acquire)) return;
-                if (auto* el = m_Grid->FindById(HashStringId(thumbId)))
-                    UI::Layout::SetBackgroundPath(*el, rel);
+                if (!alive->load(std::memory_order_acquire))
+                    return;
+                ApplyBrowserThumbnailResult(m_Grid->FindById(HashStringId(thumbId)),
+                                            m_Grid->FindById(HashStringId(cellId)),
+                                            thumbnailPath);
             });
         });
 
     if (!immediate.empty())
     {
-        if (auto* el = m_Grid->FindById(HashStringId(thumbId)))
-            UI::Layout::SetBackgroundPath(*el, immediate);
+        ApplyBrowserThumbnailResult(m_Grid->FindById(HashStringId(thumbId)),
+                                    m_Grid->FindById(HashStringId(cellId)),
+                                    immediate);
     }
 }
 
@@ -817,8 +802,8 @@ void AssetsBrowserController::ProcessPendingVcsStatus()
         return;
     }
 
-    std::unordered_set<GridId> changedGridIds;
-    std::unordered_set<TreeId> changedTreeIds;
+    FlatSet<GridId> changedGridIds;
+    FlatSet<TreeId> changedTreeIds;
 
     constexpr size_t kBatchSize = 64;
     size_t processed = 0;
@@ -833,7 +818,7 @@ void AssetsBrowserController::ProcessPendingVcsStatus()
             {
                 const GridId id = m_GridProvider->FindIdForPath(req.path);
                 if (id != 0)
-                    changedGridIds.insert(id);
+                    changedGridIds.Insert(id);
             }
             if (m_TreeProvider)
             {
@@ -841,7 +826,7 @@ void AssetsBrowserController::ProcessPendingVcsStatus()
                 if (id == 0 && !req.path.empty())
                     id = m_TreeProvider->FindIdForPath(req.path.parent_path());
                 if (id != 0)
-                    changedTreeIds.insert(id);
+                    changedTreeIds.Insert(id);
             }
         }
         m_VcsStatusCache[req.key] = status;
@@ -864,20 +849,20 @@ void AssetsBrowserController::ProcessPendingVcsStatus()
         m_VcsStatusCache.clear();
     }
 
-    if (processed > 0 && (!changedGridIds.empty() || !changedTreeIds.empty()))
+    if (processed > 0 && (!changedGridIds.Empty() || !changedTreeIds.Empty()))
     {
-        if (m_GridProvider && !changedGridIds.empty())
+        if (m_GridProvider && !changedGridIds.Empty())
         {
             std::vector<GridId> ids;
-            ids.reserve(changedGridIds.size());
+            ids.reserve(changedGridIds.Size());
             for (const auto& id : changedGridIds)
                 ids.push_back(id);
             m_GridProvider->MarkChangedBatch(ids);
         }
-        if (m_TreeProvider && !changedTreeIds.empty())
+        if (m_TreeProvider && !changedTreeIds.Empty())
         {
             std::vector<TreeId> ids;
-            ids.reserve(changedTreeIds.size());
+            ids.reserve(changedTreeIds.Size());
             for (const auto& id : changedTreeIds)
                 ids.push_back(id);
             m_TreeProvider->MarkChangedBatch(ids);
@@ -971,6 +956,9 @@ void AssetsBrowserController::SetContext(const EditorContext* ctx)
                 Logger::Log::Warning("VCS: Failed to revert {}", path.filename().string());
             }
         });
+        m_ContextMenu->SetOnRunDirectoryItem([this](uint32_t commandId, const std::filesystem::path& folder) {
+            return RunRegisteredDirectoryItem(commandId, folder);
+        });
         if (m_OnAddTag)
             m_ContextMenu->SetOnAddTag(m_OnAddTag);
         if (m_OnAssignTag)
@@ -1023,10 +1011,6 @@ void AssetsBrowserController::SetOnShowDiff(std::function<void(const std::filesy
         m_ContextMenu->SetOnShowDiff(std::move(onShowDiff));
     }
 }
-
-// Defined later in this file; forward-declared so the grid + list binders share one copy of the
-// engine:-prefix vs filesystem-path thumbnail resolution.
-static void ApplyThumbToElement(UIElement* thumb, const std::string& relOrEngine);
 
 void AssetsBrowserController::Initialize(TreeView* tree, GridView* grid, ListView* list)
 {
@@ -1182,7 +1166,9 @@ void AssetsBrowserController::Initialize(TreeView* tree, GridView* grid, ListVie
             return out;
         });
 
-        // Asset files and registered drags dropped on folders.
+        // Asset files and registered drags dropped on folders. The folders are in name order, so a drop
+        // lands in the folder under the pointer, never between two folders.
+        m_Tree->SetDropsBetweenRows(false);
         m_Tree->SetAcceptsPayload(&AcceptsFolderDropPayload);
         m_Tree->SetOnCanDrop([this](const UI::Interaction::DropRequest& req) -> UI::Interaction::DropFeedback {
             return CanDropOnFolder(req, ResolveTreeDropFolder(req));
@@ -1994,7 +1980,10 @@ void AssetsBrowserController::Initialize(TreeView* tree, GridView* grid, ListVie
             if (isDir)
             {
                 if (thumb)
+                {
+                    SetTextureFallbackIcon(*thumb, false);
                     UI::Layout::DisableBackgroundOverride(*thumb);
+                }
                 return;
             }
             
@@ -2002,17 +1991,25 @@ void AssetsBrowserController::Initialize(TreeView* tree, GridView* grid, ListVie
             if (isScript)
             {
                 if (thumb)
+                {
+                    SetTextureFallbackIcon(*thumb, false);
                     UI::Layout::DisableBackgroundOverride(*thumb);
+                }
                 return;
             }
 
             // File: clear any stale thumbnail first, then request/cache.
             if (thumb)
+            {
+                SetTextureFallbackIcon(*thumb, false);
                 UI::Layout::ClearBackgroundOverride(*thumb);
+            }
 
             // p was already retrieved above for VCS status
             if (p.empty())
                 return;
+
+            const bool isTexture = IsTextureAssetPath(p);
 
             // All local asset types share the deferred browser path, including
             // saved scene images, material previews, and model thumbnails.
@@ -2026,23 +2023,24 @@ void AssetsBrowserController::Initialize(TreeView* tree, GridView* grid, ListVie
                         return alive->load(std::memory_order_acquire) &&
                                IsBrowserThumbnailVisible(m_Grid, thumbId);
                     },
-                    [this, alive = m_Alive, thumbId, cellId, post = PostHandleFor(m_Grid)](const std::string& rel)
+                    [this, alive = m_Alive, thumbId, cellId, isTexture,
+                     post = PostHandleFor(m_Grid)](const std::string& thumbnailPath)
                     {
-                        if (rel.empty()) return;
-                        post.Post([this, alive, thumbId, cellId, rel]()
+                        if (thumbnailPath.empty() && !isTexture)
+                            return;
+                        post.Post([this, alive, thumbId, cellId, thumbnailPath]()
                         {
-                            if (!alive->load(std::memory_order_acquire)) return;
-                            if (auto* el = m_Grid->FindById(HashStringId(thumbId)))
-                                ApplyThumbToElement(el, rel);
-                            if (auto* c = m_Grid->FindById(HashStringId(cellId)))
-                                c->AddClass("has-thumbnail");
+                            if (!alive->load(std::memory_order_acquire))
+                                return;
+                            ApplyBrowserThumbnailResult(m_Grid->FindById(HashStringId(thumbId)),
+                                                        m_Grid->FindById(HashStringId(cellId)),
+                                                        thumbnailPath);
                         });
                     });
 
                 if (!immediate.empty())
                 {
-                    ApplyThumbToElement(thumb, immediate);
-                    cell->AddClass("has-thumbnail");
+                    ApplyBrowserThumbnailResult(thumb, cell, immediate);
                 }
                 else
                 {
@@ -2934,7 +2932,7 @@ void AssetsBrowserController::BindListRow(UIElement* row, ListId id, int /*rowIn
         row->RemoveClass("missing-asset");
 
     // Store the row's path so the per-row bookmark micro-drag (below) can recover it.
-    m_ListRowPathMap[row] = filePath.string();
+    m_ListRowPathMap.InsertOrAssign(row, filePath.string());
 
     // One-time per-row drag-to-bookmarks gesture. This is distinct from the ListView's asset
     // DnD (SetDragPayloadBuilder): it drives the global g_DragState that BookmarksPanel reads
@@ -2954,13 +2952,13 @@ void AssetsBrowserController::BindListRow(UIElement* row, ListId id, int /*rowIn
         {
             if (e.Button != 0)
                 return;
-            auto it = controller->m_ListRowPathMap.find(rowEl);
-            if (it == controller->m_ListRowPathMap.end() || it->second.empty())
+            const std::string* rowPath = controller->m_ListRowPathMap.Find(rowEl);
+            if (!rowPath || rowPath->empty())
                 return;
             s_DragStartX = e.X;
             s_DragStartY = e.Y;
             s_MouseDown  = true;
-            s_DragPath   = std::filesystem::path(it->second);
+            s_DragPath   = std::filesystem::path(*rowPath);
             g_DragState.active = false;
             g_DragState.assetPath.clear();
         });
@@ -3119,11 +3117,14 @@ void AssetsBrowserController::BindListCell(UIElement* cell, StringId colKey, Lis
             {
                 // Folder + script icons come from CSS (the row carries the folder/script class).
                 icon->RemoveClass("has-thumbnail");
+                SetTextureFallbackIcon(*icon, false);
                 UI::Layout::DisableBackgroundOverride(*icon);
             }
             else
             {
+                const bool isTexture = !p.empty() && IsTextureAssetPath(p);
                 icon->RemoveClass("has-thumbnail");
+                SetTextureFallbackIcon(*icon, false);
                 UI::Layout::ClearBackgroundOverride(*icon);
                 if (!p.empty() && m_Context && m_Context->Thumbnails)
                 {
@@ -3135,24 +3136,22 @@ void AssetsBrowserController::BindListCell(UIElement* cell, StringId colKey, Lis
                             return alive->load(std::memory_order_acquire) &&
                                    IsBrowserThumbnailVisible(m_List, iconIdCopy);
                         },
-                        [this, alive = m_Alive, iconIdCopy, post = PostHandleFor(m_List)](const std::string& rel)
+                        [this, alive = m_Alive, iconIdCopy, isTexture,
+                         post = PostHandleFor(m_List)](const std::string& thumbnailPath)
                         {
-                            if (rel.empty())
+                            if (thumbnailPath.empty() && !isTexture)
                                 return;
-                            post.Post([this, alive, iconIdCopy, rel]()
+                            post.Post([this, alive, iconIdCopy, thumbnailPath]()
                             {
-                                if (!alive->load(std::memory_order_acquire)) return;
-                                if (auto* el = m_List->FindById(HashStringId(iconIdCopy)))
-                                {
-                                    ApplyThumbToElement(el, rel);
-                                    el->AddClass("has-thumbnail");
-                                }
+                                if (!alive->load(std::memory_order_acquire))
+                                    return;
+                                UIElement* iconElement = m_List->FindById(HashStringId(iconIdCopy));
+                                ApplyBrowserThumbnailResult(iconElement, iconElement, thumbnailPath);
                             });
                         });
                     if (!immediate.empty())
                     {
-                        ApplyThumbToElement(icon, immediate);
-                        icon->AddClass("has-thumbnail");
+                        ApplyBrowserThumbnailResult(icon, icon, immediate);
                     }
                     else if (isScene)
                     {
@@ -3600,7 +3599,7 @@ void AssetsBrowserController::ProcessPendingFsEvents()
     bool needsGridRefresh = false;
 
     bool needsTreeRefresh = false;
-    std::unordered_set<std::string> treeCandidateKeys;
+    FlatSet<std::string> treeCandidateKeys;
     std::vector<std::filesystem::path> treeCandidates;
     std::vector<TreeId> toExpand;
 
@@ -3661,7 +3660,7 @@ void AssetsBrowserController::ProcessPendingFsEvents()
                 if (c.empty())
                     return;
                 const std::string key = AssetPathKey(c);
-                if (treeCandidateKeys.insert(key).second)
+                if (treeCandidateKeys.Insert(key))
                 {
                     treeCandidates.push_back(c);
                 }
@@ -4192,86 +4191,26 @@ void AssetsBrowserController::DeleteAssetPaths(const std::vector<std::filesystem
         NotifyVcsStatusDirty();
     };
 
+    std::filesystem::path stagingRoot;
+    if (!m_Context->AssetsRoot.empty())
+        stagingRoot = m_Context->AssetsRoot.parent_path() / ".Editor" / "UndoTrash" /
+                      GUID::Generate().ToString();
+    else
+        stagingRoot = std::filesystem::temp_directory_path() / "GameEngineUndoTrash" /
+                      GUID::Generate().ToString();
+
+    auto command = std::make_unique<Editor::DeleteAssetPathsCommand>(
+        std::move(pruned), m_Context->Assets, std::move(stagingRoot), std::move(onChanged));
+    // With no undo stack the command runs once, and its staging goes with it.
     if (m_Context->UndoRedo)
-    {
-        std::filesystem::path stagingRoot;
-        if (!m_Context->AssetsRoot.empty())
-            stagingRoot = m_Context->AssetsRoot.parent_path() / ".Editor" / "UndoTrash" /
-                          GUID::Generate().ToString();
-        else
-            stagingRoot = std::filesystem::temp_directory_path() / "GameEngineUndoTrash" /
-                          GUID::Generate().ToString();
-
-        m_Context->UndoRedo->Execute(std::make_unique<Editor::DeleteAssetPathsCommand>(
-            std::move(pruned), m_Context->Assets, std::move(stagingRoot), std::move(onChanged)));
-        return;
-    }
-
-    // No undo stack: still prefer OS trash so the user can recover outside the editor.
-    for (const auto& p : pruned)
-    {
-        if (m_Context->Assets)
-        {
-            auto& registry = m_Context->Assets->GetRegistry();
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(p, ec))
-                (void)registry.TryUnregisterAssetByPath(p);
-            else if (std::filesystem::is_directory(p, ec))
-            {
-                for (std::filesystem::recursive_directory_iterator it(p, ec), end;
-                     !ec && it != end; it.increment(ec))
-                {
-                    if (it->is_regular_file(ec))
-                        (void)registry.TryUnregisterAssetByPath(it->path());
-                }
-            }
-        }
-        if (Platform::MoveToTrash(p))
-            continue;
-        std::error_code ec;
-        std::filesystem::remove_all(p, ec);
-        if (ec)
-            Logger::Log::Warning("Assets: failed to delete '{}': {}", p.string(), ec.message());
-        else
-            Logger::Log::Warning("Assets: OS trash unavailable; permanently removed '{}'", p.string());
-    }
-    onChanged();
+        m_Context->UndoRedo->Execute(std::move(command));
+    else
+        command->Do();
 }
 
 void AssetsBrowserController::CreateNewFolderInDirectory(const std::filesystem::path& dir)
 {
     if (dir.empty())
-    {
-        return;
-    }
-
-    std::error_code ec;
-    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec))
-    {
-        return;
-    }
-
-    auto MakeCandidate = [&dir](int index) -> std::filesystem::path
-    {
-        if (index <= 1)
-        {
-            return dir / "New Folder";
-        }
-        return dir / ("New Folder (" + std::to_string(index) + ")");
-    };
-
-    std::filesystem::path target;
-    for (int i = 1; i < 1024; ++i)
-    {
-        auto candidate = MakeCandidate(i);
-        if (!std::filesystem::exists(candidate, ec))
-        {
-            target = candidate;
-            break;
-        }
-    }
-
-    if (target.empty())
     {
         return;
     }
@@ -4291,9 +4230,9 @@ void AssetsBrowserController::CreateNewFolderInDirectory(const std::filesystem::
         }
     }
 
-    if (!std::filesystem::create_directory(target, ec))
+    if (Editor::CreateFolder(dir, kNewFolderName, "Create New Folder").path.empty())
     {
-        LOG_WARNING("AssetsBrowserController: Failed to create folder '{}': {}", target.string(), ec.message());
+        Editor::ReportFailedCreate(kNewFolderName, dir);
         return;
     }
 
@@ -4482,6 +4421,7 @@ const CodeAssetDescriptor* GetCodeAssetDescriptors(std::size_t& outCount)
 void AssetsBrowserController::HandleDirectoryAction(const std::filesystem::path& directory,
                                                      EditorContextMenu::DirectoryAction action)
 {
+    m_CreatedFileSelectionJoin.BeginAction(CurrentUndoRevision());
     switch (action)
     {
     case EditorContextMenu::DirectoryAction::NewFolder:
@@ -4556,6 +4496,34 @@ void AssetsBrowserController::HandleDirectoryAction(const std::filesystem::path&
         DeleteAssetPaths({directory});
         break;
     }
+    m_CreatedFileSelectionJoin.EndAction();
+}
+
+bool AssetsBrowserController::RunRegisteredDirectoryItem(uint32_t commandId, const std::filesystem::path& folder)
+{
+    m_CreatedFileSelectionJoin.BeginAction(CurrentUndoRevision());
+    const bool ran = Editor::EditorMenuRegistry::Get().TryInvokeDirectoryItem(
+        commandId, folder, [this](const std::filesystem::path& created) { RevealCreatedAsset(created); },
+        [](std::string_view itemPath, const std::filesystem::path& failedIn) {
+            Editor::ReportFailedCreate(CreatedItemName(itemPath), failedIn);
+        });
+    m_CreatedFileSelectionJoin.EndAction();
+    return ran;
+}
+
+Editor::HistoryGraph::NodeId AssetsBrowserController::CurrentUndoRevision() const
+{
+    return m_Context && m_Context->UndoRedo ? m_Context->UndoRedo->GetCurrentNodeId() : 0;
+}
+
+std::shared_ptr<void> AssetsBrowserController::HoldRevealSelectionJoin(const std::filesystem::path& created)
+{
+    return m_CreatedFileSelectionJoin.HoldForReveal(created, CurrentUndoRevision());
+}
+
+Editor::HistoryGraph::NodeId AssetsBrowserController::TakeSelectionJoin(std::span<const std::filesystem::path> selection)
+{
+    return m_CreatedFileSelectionJoin.TakeJoin(selection);
 }
 
 void AssetsBrowserController::CreateNewSceneInDirectory(const std::filesystem::path& dir)
@@ -4564,7 +4532,7 @@ void AssetsBrowserController::CreateNewSceneInDirectory(const std::filesystem::p
     auto result = Editor::CreateAssetFile(dir, "NewScene", ".scene",
         [](const std::string& name) { return "[scene name=\"" + name + "\" version=1]\n\n"; },
         "Create Scene", m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Scene", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewCSharpScriptInDirectory(const std::filesystem::path& dir)
@@ -4586,7 +4554,7 @@ void AssetsBrowserController::CreateNewCSharpScriptInDirectory(const std::filesy
                    "}\n";
         },
         "Create C# Script", m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("C# Script", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewMaterialInDirectory(const std::filesystem::path& dir)
@@ -4594,7 +4562,7 @@ void AssetsBrowserController::CreateNewMaterialInDirectory(const std::filesystem
     if (!m_Context) return;
     auto result = Editor::CreateDefaultMaterialFile(dir, "NewMaterial",
                                                      m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Material", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewAnimationLibraryInDirectory(const std::filesystem::path& dir)
@@ -4609,7 +4577,7 @@ void AssetsBrowserController::CreateNewAnimationLibraryInDirectory(const std::fi
                    "}\n";
         },
         "Create Animation Library", m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Animation Library", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewAnimationControllerInDirectory(const std::filesystem::path& dir)
@@ -4627,7 +4595,7 @@ void AssetsBrowserController::CreateNewAnimationControllerInDirectory(const std:
                    "}\n";
         },
         "Create Animation Controller", m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Animation Controller", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewTimelineInDirectory(const std::filesystem::path& dir)
@@ -4642,7 +4610,7 @@ void AssetsBrowserController::CreateNewTimelineInDirectory(const std::filesystem
                    "}\n";
         },
         "Create Timeline", m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Timeline", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewClipSetInDirectory(const std::filesystem::path& dir)
@@ -4657,7 +4625,7 @@ void AssetsBrowserController::CreateNewClipSetInDirectory(const std::filesystem:
                    "}\n";
         },
         "Create Clip Set", m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Clip Set", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewSpriteFramesInDirectory(const std::filesystem::path& dir)
@@ -4672,19 +4640,28 @@ void AssetsBrowserController::CreateNewSpriteFramesInDirectory(const std::filesy
                    "}\n";
         },
         "Create Sprite Frames", m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Sprite Frames", dir, result.path);
 }
 
 void AssetsBrowserController::CreateNewShaderGraphInDirectory(const std::filesystem::path& dir)
 {
     if (!m_Context) return;
+    // The graph and its material are one undo step.
+    Editor::UndoRedoService* undo = m_Context->UndoRedo;
+    if (undo)
+        undo->BeginCompound("Create Shader Graph");
     auto result = Editor::CreateAssetFile(dir, "NewShaderGraph", ".glsl",
         [](const std::string& stem) {
             return Graph::MakeShaderGraphTemplateSource(stem);
         },
         "Create Shader Graph", m_Context->UndoRedo, m_Context->Assets);
     if (result.path.empty())
+    {
+        if (undo)
+            undo->EndCompound();
+        Editor::ReportFailedCreate("Shader Graph", dir);
         return;
+    }
 
     // Companion material pre-wired to the new graph (path + GUID), matching
     // Create → Surface Shader: the pair is assignable to a mesh immediately.
@@ -4695,17 +4672,21 @@ void AssetsBrowserController::CreateNewShaderGraphInDirectory(const std::filesys
         if (!graphGuid.IsNull())
             doc.surfaceShaderGuid = graphGuid.ToString();
     }
-    Editor::CreateAssetFile(dir, result.path.stem().string(), ".material",
+    const auto material = Editor::CreateAssetFile(dir, PathToUtf8(result.path.stem()), ".material",
         [&doc](const std::string& stem) {
             doc.materialName = stem;
             return SerializeMaterialDocument(doc).dump(2) + "\n";
         },
         "Create Shader Graph Material", m_Context->UndoRedo, m_Context->Assets);
+    if (undo)
+        undo->EndCompound();
+    if (material.path.empty())
+        Editor::ReportFailedCreate("Shader Graph Material", dir);
     RefreshDirectory(dir);
 
     // The graph already carries its master node, so opening it lands the author
-    // on a compiling graph rather than an empty canvas.
-    NavigateToAndSelectAsset(result.path);
+    // on a compiling graph rather than an empty canvas. Its selection joins the create's step.
+    NavigateToAndSelectAsset(result.path, [join = HoldRevealSelectionJoin(result.path)]() {});
     if (m_OnOpenAsset)
         m_OnOpenAsset(result.path);
 }
@@ -4713,13 +4694,22 @@ void AssetsBrowserController::CreateNewShaderGraphInDirectory(const std::filesys
 void AssetsBrowserController::CreateNewSurfaceShaderInDirectory(const std::filesystem::path& dir)
 {
     if (!m_Context) return;
+    // The shader and its material are one undo step.
+    Editor::UndoRedoService* undo = m_Context->UndoRedo;
+    if (undo)
+        undo->BeginCompound("Create Surface Shader");
     auto result = Editor::CreateAssetFile(dir, "NewSurface", ".glsl",
         [](const std::string&) {
             return Rendering::MakeSurfaceShaderTemplateSource();
         },
         "Create Surface Shader", m_Context->UndoRedo, m_Context->Assets);
     if (result.path.empty())
+    {
+        if (undo)
+            undo->EndCompound();
+        Editor::ReportFailedCreate("Surface Shader", dir);
         return;
+    }
 
     // Companion material pre-wired to the new shader (path + GUID), so the
     // pair is assignable the moment it exists — no separate Create → Material
@@ -4735,12 +4725,16 @@ void AssetsBrowserController::CreateNewSurfaceShaderInDirectory(const std::files
         if (!shaderGuid.IsNull())
             doc.surfaceShaderGuid = shaderGuid.ToString();
     }
-    Editor::CreateAssetFile(dir, result.path.stem().string(), ".material",
+    const auto material = Editor::CreateAssetFile(dir, PathToUtf8(result.path.stem()), ".material",
         [&doc](const std::string& stem) {
             doc.materialName = stem;
             return SerializeMaterialDocument(doc).dump(2) + "\n";
         },
         "Create Surface Shader Material", m_Context->UndoRedo, m_Context->Assets);
+    if (undo)
+        undo->EndCompound();
+    if (material.path.empty())
+        Editor::ReportFailedCreate("Surface Shader Material", dir);
     RevealCreatedAsset(result.path);
 }
 
@@ -4749,7 +4743,7 @@ void AssetsBrowserController::CreateNewNavGridInDirectory(const std::filesystem:
     if (!m_Context) return;
     auto result = Editor::CreateDefaultNavGridFile(dir, "NewNavGrid",
                                                     m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder("Navigation Grid", dir, result.path);
 }
 
 void AssetsBrowserController::CreateCodeAssetInDirectory(const std::filesystem::path& dir,
@@ -4758,7 +4752,7 @@ void AssetsBrowserController::CreateCodeAssetInDirectory(const std::filesystem::
     if (!m_Context) return;
     auto result = Editor::CreateAssetFile(dir, descriptor.BaseName, descriptor.Extension,
         descriptor.MakeBody, descriptor.UndoLabel, m_Context->UndoRedo, m_Context->Assets);
-    RevealCreatedAsset(result.path);
+    FinishCreateInFolder(CreatedItemName(descriptor.MenuPath), dir, result.path);
 }
 
 void AssetsBrowserController::RevealAsset(const std::filesystem::path& assetPath, std::function<void()> onSelected)
@@ -4773,7 +4767,18 @@ void AssetsBrowserController::RevealCreatedAsset(const std::filesystem::path& cr
 {
     if (createdPath.empty())
         return;
-    RevealAsset(createdPath, [this, createdPath]() { BeginRename(createdPath); });
+    // The selection of the created file joins the create's step, so one Undo takes back the whole action.
+    RevealAsset(createdPath,
+                [this, createdPath, join = HoldRevealSelectionJoin(createdPath)]() { BeginRename(createdPath); });
+}
+
+void AssetsBrowserController::FinishCreateInFolder(std::string_view what, const std::filesystem::path& folder,
+                                                   const std::filesystem::path& created)
+{
+    if (created.empty())
+        Editor::ReportFailedCreate(what, folder);
+    else
+        RevealCreatedAsset(created);
 }
 
 void AssetsBrowserController::BeginRenameOfSelection()
@@ -5799,7 +5804,7 @@ void AssetsBrowserController::SetSelectionFromPaths(const std::vector<std::files
     }
 
     // Build a mapping from path -> item id for the current grid dataset.
-    std::unordered_map<std::filesystem::path, UI::Interaction::ItemId> pathToId;
+    FastHashMap<std::filesystem::path, UI::Interaction::ItemId> pathToId;
     const int count = m_GridProvider->GetItemCount();
     pathToId.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i)
@@ -5818,6 +5823,16 @@ void AssetsBrowserController::SetSelectionFromPaths(const std::vector<std::files
         auto it = pathToId.find(p);
         if (it != pathToId.end())
             ids.push_back(it->second);
+    }
+
+    // No selection notice: the replay already told the panel.
+    const std::filesystem::path unlisted = Editor::CreatedFileSelectionJoin::FileToListBeforeSelect(
+        paths, !ids.empty(), m_GridProvider->GetCurrentDirectory());
+    if (!unlisted.empty())
+    {
+        RefreshDirectory(unlisted.parent_path());
+        NavigateToAndSelectAssetSilent(unlisted);
+        return;
     }
 
     if (ids.empty())

@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
-#include "Terrain/TerrainZoneStrokeCommand.h"
+#include "../TerrainZoneTexelTestAccess.h"
+#include "Terrain/TerrainBrush/TerrainZoneStrokeCommand.h"
+#include "UndoRedo/UndoRedoService.h"
 
 #include "EditorChangeNotifications.h"
 #include "AssetCore/GUID.h"
@@ -11,8 +13,13 @@
 #include "ECS/World.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainZonePayload.h"
+#include "TerrainECS/ZoneChunkTable.h"
+#include "TerrainECS/ZoneTexelWriter.h"
 
+#include <cstddef>
 #include <cstring>
+#include <optional>
+#include <vector>
 
 namespace
 {
@@ -29,7 +36,7 @@ TerrainZonePayload MakePayload(uint32 dim, float32 fill)
 {
     TerrainZonePayload p;
     p.Allocate(ZonePayloadFormat::SculptOffsetR32F, dim, dim);
-    std::fill(p.Offsets.begin(), p.Offsets.end(), fill);
+    TestZoneTexels::Fill<float32>(p, fill);
     return p;
 }
 
@@ -102,7 +109,7 @@ TEST_F(TerrainZoneStrokeCommandTests, CreatedStrokePreservesHandleAcrossUndoRedo
     TerrainZoneStrokeCommand cmd(&m_World, &m_Notifications, &svc, e, guid, /*created*/ true,
                                  ZoneStrokeState{}, after);
 
-    const std::uint32_t originalId = e.id;
+    const ECS::EntityHandle original = e;
     ASSERT_TRUE(m_World.IsValid(e));
 
     cmd.Undo();
@@ -111,7 +118,7 @@ TEST_F(TerrainZoneStrokeCommandTests, CreatedStrokePreservesHandleAcrossUndoRedo
 
     cmd.Redo();
     EXPECT_TRUE(m_World.IsValid(e)) << "redo must revive the SAME handle";
-    EXPECT_EQ(e.id, originalId) << "handle id must be preserved across undo/redo";
+    EXPECT_EQ(e, original) << "the handle must be preserved across undo/redo";
     ASSERT_NE(m_World.GetComponent<Components::TerrainSculptZone>(e), nullptr);
     EXPECT_FLOAT_EQ(m_World.GetComponent<Components::TerrainSculptZone>(e)->ExtentX, 16.0f);
     ASSERT_NE(svc.GetZonePayload(guid), nullptr);
@@ -137,7 +144,7 @@ TEST_F(TerrainZoneStrokeCommandTests, StackedHandleSurvivesCreateUndoRedo)
     cmd.Redo();
 
     EXPECT_TRUE(m_World.IsValid(captured));
-    EXPECT_EQ(captured.id, e.id);
+    EXPECT_EQ(captured, e);
 }
 
 // C1(2) + M3: a stroke on an EXISTING zone that auto-grew must revert the
@@ -164,16 +171,87 @@ TEST_F(TerrainZoneStrokeCommandTests, ExistingStrokeRevertsComponentTransformPay
     EXPECT_FLOAT_EQ(m_World.GetComponent<Components::TerrainSculptZone>(e)->ExtentX, 16.0f);
     EXPECT_DOUBLE_EQ(m_World.GetComponent<Components::Transform>(e)->Position.X, -10.0);
     ASSERT_NE(svc.GetZonePayload(guid), nullptr);
-    EXPECT_EQ(svc.GetZonePayload(guid)->Width, 17u);
-    EXPECT_FLOAT_EQ(svc.GetZonePayload(guid)->Offsets[0], 1.0f);
+    EXPECT_EQ(svc.GetZonePayload(guid)->Width(), 17u);
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(*svc.GetZonePayload(guid), 0), 1.0f);
     EXPECT_GT(svc.GetZonePayload(guid)->DataVersion, afterVersion) << "restore bumps version monotonically";
 
     cmd.Redo();
     EXPECT_FLOAT_EQ(m_World.GetComponent<Components::TerrainSculptZone>(e)->ExtentX, 32.0f);
     EXPECT_DOUBLE_EQ(m_World.GetComponent<Components::Transform>(e)->Position.X, 5.0);
-    EXPECT_EQ(svc.GetZonePayload(guid)->Width, 33u);
-    EXPECT_FLOAT_EQ(svc.GetZonePayload(guid)->Offsets[0], 4.0f);
+    EXPECT_EQ(svc.GetZonePayload(guid)->Width(), 33u);
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(*svc.GetZonePayload(guid), 0), 4.0f);
 
     EXPECT_EQ(m_StructureNotifications, 2);
+}
+
+// The step of a stroke on a zone keeps the chunks that the stroke wrote, not the whole zone, for the history's
+// memory limit. The step of the stroke that made its zone keeps every chunk.
+TEST_F(TerrainZoneStrokeCommandTests, AStrokesStepHoldsTheBytesOfTheChunksItWrote)
+{
+    auto& service = TerrainService::Get();
+    const GUID guid = GUID::Generate();
+    const ECS::EntityHandle entity = m_World.CreateEntity();
+    constexpr uint32 kDim = 65u; // 5 chunks of 16 rows, the last one partial
+    const ZoneStrokeState before = MakeZone(m_World, service, entity, guid, 16.0f, 0.0f, MakePayload(kDim, 1.0f));
+    {
+        std::optional<TerrainECS::ZoneTexelWriter> writer = service.EditZoneTexels(guid);
+        ASSERT_TRUE(writer.has_value());
+        writer->Offset(3u, 3u) += 1.0f;
+    }
+    ZoneStrokeState after = before;
+    after.Payload = *service.GetZonePayload(guid);
+
+    const std::size_t chunkBytes = static_cast<std::size_t>(TerrainECS::kZoneChunkRows) * kDim * sizeof(float32);
+    const TerrainZoneStrokeCommand stroke(&m_World, &m_Notifications, &service, entity, guid, /*created*/ false, before,
+                                          after);
+    EXPECT_EQ(stroke.EstimateMemoryBytes(), chunkBytes) << "a one-texel stroke keeps more than the chunk it wrote";
+    const TerrainZoneStrokeCommand made(&m_World, &m_Notifications, &service, entity, guid, /*created*/ true,
+                                        ZoneStrokeState{}, after);
+    EXPECT_EQ(made.EstimateMemoryBytes(), 5u * chunkBytes);
+}
+
+TEST_F(TerrainZoneStrokeCommandTests, UndoByteBudgetCapsRetainedTerrainZoneStrokes)
+{
+    constexpr uint32 kZoneDim = 65u;
+    constexpr std::size_t kChunkBytes =
+        static_cast<std::size_t>(TerrainECS::kZoneChunkRows) * kZoneDim * sizeof(float32);
+    constexpr std::size_t kMaxRetainedStrokes = 3u;
+    constexpr std::size_t kBudgetBytes = kMaxRetainedStrokes * kChunkBytes;
+
+    auto& service = TerrainService::Get();
+    const GUID guid = GUID::Generate();
+    const ECS::EntityHandle entity = m_World.CreateEntity();
+
+    GameEngine::Editor::UndoRedoService::Config config{};
+    config.maxUndo = 1024u;
+    config.maxUndoBytes = kBudgetBytes;
+    GameEngine::Editor::UndoRedoService undo(config);
+
+    ZoneStrokeState current = MakeZone(m_World, service, entity, guid, 32.0f, 0.0f, MakePayload(kZoneDim, 0.0f));
+    std::vector<GameEngine::Editor::UndoRedoService::NodeId> strokeIds;
+    for (int strokeIndex = 1; strokeIndex <= 10; ++strokeIndex)
+    {
+        {
+            std::optional<TerrainECS::ZoneTexelWriter> writer = service.EditZoneTexels(guid);
+            ASSERT_TRUE(writer.has_value());
+            writer->Offset(3u, 3u) = static_cast<float32>(strokeIndex);
+        }
+        ZoneStrokeState next = current;
+        next.Payload = *service.GetZonePayload(guid);
+        undo.CommitAlreadyApplied(std::make_unique<TerrainZoneStrokeCommand>(
+            &m_World, &m_Notifications, &service, entity, guid, /*created*/ false, current, next));
+        strokeIds.push_back(undo.GetCurrentNodeId());
+        current = std::move(next);
+    }
+
+    ASSERT_EQ(undo.GetUndoCount(), kMaxRetainedStrokes);
+    EXPECT_EQ(undo.GetUndoEntryIdAt(0), strokeIds[7]);
+    EXPECT_EQ(undo.GetUndoEntryIdAt(1), strokeIds[8]);
+    EXPECT_EQ(undo.GetUndoEntryIdAt(2), strokeIds[9]);
+
+    while (undo.CanUndo())
+        undo.Undo();
+    ASSERT_NE(service.GetZonePayload(guid), nullptr);
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(*service.GetZonePayload(guid), 3u + 3u * kZoneDim), 7.0f);
 }
 } // namespace

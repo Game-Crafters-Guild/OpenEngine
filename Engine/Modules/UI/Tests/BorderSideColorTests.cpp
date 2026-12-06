@@ -429,7 +429,9 @@ uint64_t AllocationsOverAFillFade(IsolatedUIFixture& fx)
     const std::vector<UIPrimitive> after = fx.Primitives("card", PrimitiveMode::Rect);
     EXPECT_FALSE(before.empty() || after.empty());
     if (!before.empty() && !after.empty())
+    {
         EXPECT_NE(before.front().FillColor, after.front().FillColor) << "the fade paints the card on each frame";
+    }
     return allocations;
 }
 

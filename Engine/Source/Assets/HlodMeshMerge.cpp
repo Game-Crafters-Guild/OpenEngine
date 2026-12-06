@@ -24,7 +24,7 @@ namespace {
 // streams are accumulated (decided once per material group).
 void BakeMemberInto(Mesh& out, const MergeMember& member, bool outWantsColor, bool outWantsUv1) {
     const Mesh& src = *member.Source;
-    const glm::mat4 M = glm::make_mat4(member.Transform);
+    const glm::mat4 M = glm::make_mat4(member.Transform.Data());
     const glm::mat3 R(M);
     const glm::mat3 Rit = glm::transpose(glm::inverse(R));
     const bool flipWinding = glm::determinant(R) < 0.0f;

@@ -25,13 +25,10 @@
 #error "cbt_surface.glsl: register the terrain material with MaterialKeyword::SurfaceInputsAtPixelCenter"
 #endif
 
-// The surface computes the terrain's outward normal from its own geometry, so the normal is right
-// for either facet winding. The forward adapter must not negate it on a back face: the material is
-// double-sided, and every planet facet reaches the rasterizer back-facing (#6681).
-#define GE_TWO_SIDED_KEEP_NORMAL
-
 // Global bindless arrays + GE_BTEX — single declaration site (guarded include).
 #include "Includes/bindless_textures.glsl"
+// GE_ViewOrigin: the origin of positionRelWS in the view's own passes.
+#include "Includes/view_origin.glsl"
 
 // Domain math shared with the compute kernels (pure functions, no bindings): the multi-
 // octave relief + its analytic gradient (per-pixel sphere normal) and the direction ->
@@ -94,8 +91,8 @@ layout(set = 2, binding = 29) uniform texture2D cbt_Layer1Albedo;
 layout(set = 2, binding = 30) uniform texture2D cbt_Layer1Normal;
 layout(set = 2, binding = 31) uniform texture2D cbt_Layer1Orm;
 layout(set = 2, binding = 32) uniform sampler cbt_MapSampler;
-// The unified colour map (TerrainColorMap.h). The atlas colour map and its coarse map are not bound
-// on this profile: an atlas-backed terrain reads no colour map here.
+// The unified color map (TerrainColorMap.h). The atlas color map and its coarse map are not bound
+// on this profile: an atlas-backed terrain reads no color map here.
 layout(set = 2, binding = 33) uniform texture2D cbt_Colormap;
 
 // A data-map lookup: explicit LOD, UV clamped in place of the clamp sampler this profile cannot
@@ -123,7 +120,7 @@ vec3 CBT_CompatLayerSample(uint slot, vec2 uv, vec2 ddx, vec2 ddy)
 }
 
 // The six single-purpose terrain lookups. These are DATA maps (height-derived normals, splat
-// weights, their atlas variants), not detail colour, and every one is read inside an atlas or
+// weights, their atlas variants), not detail color, and every one is read inside an atlas or
 // weight branch — so they sample at LOD 0 rather than with an implicit derivative that would be
 // illegal there. That is also exactly how the compute side reads the same textures
 // (cbt_layout.glsl samples the height ring with textureLod(..., 0.0)). The unified normal map and
@@ -226,7 +223,7 @@ layout(set = 2, binding = 33) uniform sampler2D cbt_NormalChain;
 
 // The material record and its ALBEDO resolve — the record layout, the triplanar context, the hex
 // lattice, the untextured value-noise variation and CBT_MaterialAlbedo itself. Shared with the
-// grass surface, which grounds a blade's base onto the colour this file resolves for the ground
+// grass surface, which grounds a blade's base onto the color this file resolves for the ground
 // under it: one definition, so the two cannot answer differently. A terrain's materials live in a
 // flat table indexed by SLOT ID; the fragment reads the whole record of the few materials a texel
 // blends, so per-fragment cost does not grow with the table.
@@ -322,7 +319,7 @@ struct CBTSurfaceParamsData
     uint AtlasNormalBindless;
     uint AtlasSplatCoarseBindless;
     uint AtlasNormalCoarseBindless;
-    // The atlas grass control field and its coarse field, then the atlas colour map and its coarse
+    // The atlas grass control field and its coarse field, then the atlas color map and its coarse
     // map (mirror CBTSurfaceParams in CBTLayout.h).
     uint AtlasGrassBindless;
     uint AtlasGrassCoarseBindless;
@@ -339,21 +336,18 @@ struct CBTSurfaceParamsData
     ivec4 PageAnchors[6];
     vec4 PageEye;
     vec4 PageEyeRelative;
+    // xyz = the planet's center in world meters, rounded to fp32: the frame of sIn.positionWS. Zero on a planar
+    // terrain.
+    vec4 PlanetCenter;
 };
 
 // CBT debug visualization modes (mirror TerrainDebugView in Terrain.h — keep in lockstep).
 const uint CBT_DEBUG_OFF = 0u;
 const uint CBT_DEBUG_FACETS = 1u;
 const uint CBT_DEBUG_ATLAS_SLOTS = 2u; // tint by the per-pixel resolved atlas slot / grey for coarse
-// A UNIFORM block, not a storage buffer, and the type is what matters rather than the size: WebGPU
-// guarantees only 8 storage buffers per stage by default, and this surface shares that budget with the lit
-// path — when a stage goes over it, the terrain pipeline fails to CREATE and the terrain is not
-// degraded but absent. Uniform buffers have their own, separate budget. The record fits: 224 B
-// against the 64 KiB uniform binding limit, and the ring's
-// per-slot stride is already 256-aligned, which is what a uniform offset-bind needs.
-//
-// One element, because the fragment only ever reads element 0 — CBTRenderFeature offset-binds this
-// frame's slot. An unsized array is a storage-buffer shape and is not legal here.
+// A uniform block, not a storage buffer: WebGPU allows 8 storage buffers a stage, and past that the terrain
+// pipeline is not created. One element (240 B in a 256-aligned ring slot that CBTRenderFeature offset-binds);
+// an unsized array would be a storage-buffer shape.
 layout(std140, set = 2, binding = 5) uniform CBTSurfaceParamsBuffer
 {
     CBTSurfaceParamsData Params;
@@ -397,29 +391,29 @@ float CBT_SurfPlanetLevel(float pixelArc, CBTPageField field)
     return log2(max(pixelArc / texelArc, 1.0));
 }
 
-// The planet's surface planes at a fragment whose pixel spans `pixelArc` radians: one locate on the
-// surface table at the fragment's lattice point, which the height pages' anchors place.
-CBTSurfacePages CBT_SurfPlanetSurfacePages(SurfaceInput sIn, float pixelArc, CBTSurfaceParamsData sp)
+// The planet's surface planes at a fragment at planet-local `position` whose pixel spans `pixelArc` radians:
+// one locate on the surface table at the fragment's lattice point, which the height pages' anchors place.
+CBTSurfacePages CBT_SurfPlanetSurfacePages(SurfaceInput sIn, vec3 position, float pixelArc, CBTSurfaceParamsData sp)
 {
     CBTPageField field = CBT_SurfPageField(sp.SurfacePageBase);
-    uint face = CBT_PlanetFaceOf(sIn.positionWS);
+    uint face = CBT_PlanetFaceOf(position);
     ivec4 anchor = sp.PageAnchors[face];
-    CBTPlanetPagePoint at = CBT_PlanetPagePointAt(sIn.positionWS, sIn.positionRelWS - sp.PageEyeRelative.xyz,
+    CBTPlanetPagePoint at = CBT_PlanetPagePointAt(position, sIn.positionRelWS - sp.PageEyeRelative.xyz,
                                                   sp.PageEye.xyz, anchor.x, anchor.y, intBitsToFloat(anchor.z),
                                                   intBitsToFloat(anchor.w), field.Level0SamplesX);
     return CBT_SurfPagesAtPoint(at.Center, CBT_SurfPlanetLevel(pixelArc, field), field, sp.SurfacePageBase,
                                 sp.SurfacePagedPlanes);
 }
 
-// The planet's paged height and gradient at a fragment whose pixel spans `pixelArc` radians: the level
-// of one level-0 texel of arc per pixel, so the central difference steps one pixel's footprint.
-CBTPlanetPageSurface CBT_SurfPlanetPages(SurfaceInput sIn, float pixelArc, CBTSurfaceParamsData sp)
+// The planet's paged height and gradient at a fragment at planet-local `position` whose pixel spans `pixelArc`
+// radians: the level of one level-0 texel of arc per pixel, so the central difference steps one pixel's footprint.
+CBTPlanetPageSurface CBT_SurfPlanetPages(SurfaceInput sIn, vec3 position, float pixelArc, CBTSurfaceParamsData sp)
 {
     CBTPageField field = CBT_SurfPageField(0u);
     float lambda = CBT_SurfPlanetLevel(pixelArc, field);
-    uint face = CBT_PlanetFaceOf(sIn.positionWS);
+    uint face = CBT_PlanetFaceOf(position);
     ivec4 anchor = sp.PageAnchors[face];
-    return CBT_PlanetPageSurfaceAt(sIn.positionWS, sIn.positionRelWS - sp.PageEyeRelative.xyz, sp.PageEye.xyz,
+    return CBT_PlanetPageSurfaceAt(position, sIn.positionRelWS - sp.PageEyeRelative.xyz, sp.PageEye.xyz,
                                    anchor.x, anchor.y, intBitsToFloat(anchor.z), intBitsToFloat(anchor.w),
                                    lambda, field);
 }
@@ -570,7 +564,7 @@ vec3 CBT_MaterialOrm(uint layerOrd, TerrainMaterialRecordData mat, CBTTriplanarC
 
 // --- Contribution selection --------------------------------------------------------------------
 // The resolve is SHARED with the grass surface (Includes/terrain_blend_resolve.glsl): a blade's
-// base tint is the ground colour under it, so both surfaces fold and rank one splat identically.
+// base tint is the ground color under it, so both surfaces fold and rank one splat identically.
 //
 // Included HERE rather than beside the other includes at the top of the file because it reads
 // CBT_MAX_BLEND_MATERIALS, defined above — the preprocessor has no other way to hand a width to an
@@ -582,10 +576,10 @@ vec3 CBT_MaterialOrm(uint layerOrd, TerrainMaterialRecordData mat, CBTTriplanarC
 #include "Includes/terrain_blend_resolve.glsl"
 // The grass canopy's coverage and occlusion, shared with the placement and the blade surface.
 #include "Includes/terrain_grass_canopy.glsl"
-// The colour map's apply, shared with the blade root.
+// The color map's apply, shared with the blade root.
 #include "Includes/terrain_color_map.glsl"
 
-// The terrain's colour map at a terrain UV (TerrainColorMap.h): the ground's final colour times its
+// The terrain's color map at a terrain UV (TerrainColorMap.h): the ground's final color times its
 // weight (rgb, decoded from sRGB by the sampler) and the weight (a). The ground becomes
 // ground x (1 - a) + rgb; vec4(0) is identity. Read where the splat is read: the unified map on a
 // planar terrain, the resident atlas slot (crossfading in from the coarse map on an upgrade, as the
@@ -678,22 +672,24 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     const bool isSphere = sIn.custom0.w < -0.5;
     // A paged surface at this fragment, planar or planet (one locate serves the normal, splat, grass and color).
     CBTSurfacePages surfPages = CBT_SurfPagesNone();
+    // The fragment from the planet's center, in the fp32 world frame of positionWS. A planar terrain's center is 0.
+    const vec3 planetLocal = sIn.positionWS - gCbtSurf.Params.PlanetCenter.xyz;
 #if defined(GE_COMPAT_PROFILE)
     // BOTH footprints, before the branch. `isSphere` varies per fragment and a static uniformity
     // analysis cannot see through it, so a derivative taken inside either arm is non-uniform
     // control flow — which WGSL rejects outright rather than leaving undefined. Taking both costs
     // one extra fwidth on the arm that discards it. dir is unit, so its derivative is
     // precision-safe at any planet radius, unlike a derivative of the huge world position.
-    const float pixelArcUnit = length(fwidth(normalize(sIn.positionWS)));
-    const float planarFootprintWS = length(fwidth(sIn.positionWS));
+    const float pixelArcUnit = length(fwidth(normalize(planetLocal)));
+    const float planarFootprintWS = length(fwidth(sIn.positionRelWS));
 #endif
     if (isSphere)
     {
-        // Spherical planet: the surface is dir * (R + h(dir)) and its outward normal is
+        // Spherical planet: the surface is center + dir * (R + h(dir)) and its outward normal is
         // normalize(dir - gradTangential(h) / (R + h)). The height and its gradient come from the height
         // pages (the relief with the planet's layers) or the closed-form relief.
         CBTSurfaceParamsData sp = gCbtSurf.Params;
-        vec3 dir = normalize(sIn.positionWS);
+        vec3 dir = normalize(planetLocal);
 #if defined(GE_COMPAT_PROFILE)
         // Angular footprint of this pixel on the unit sphere, taken above the branch.
         float pixelArc = pixelArcUnit;
@@ -707,12 +703,12 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
         pixelFootprintWS = pixelArc * sp.Radius; // arc (rad) * radius (m) = surface footprint (m)
 #if !defined(GE_COMPAT_PROFILE)
         if (sp.PlanetPaged != 0u && sp.SurfacePagedPlanes != 0u)
-            surfPages = CBT_SurfPlanetSurfacePages(sIn, pixelArc, sp);
+            surfPages = CBT_SurfPlanetSurfacePages(sIn, planetLocal, pixelArc, sp);
         if (surfPages.Resolved)
         {
             // The surface pages carry the normal and the splat, so the fragment taps no height.
             normalWS = CBT_PlanetSurfaceNormal(surfPages.NormalXZ.x, surfPages.NormalXZ.y, dir,
-                                               CBT_PlanetFaceOf(sIn.positionWS));
+                                               CBT_PlanetFaceOf(planetLocal));
         }
         else
 #endif
@@ -723,7 +719,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
             if (sp.PlanetPaged != 0u)
             {
                 // The relief from the planet's height pages, as VertexEval draws it (planets 3.6).
-                CBTPlanetPageSurface paged = CBT_SurfPlanetPages(sIn, pixelArc, sp);
+                CBTPlanetPageSurface paged = CBT_SurfPlanetPages(sIn, planetLocal, pixelArc, sp);
                 h = paged.Height;
                 gradTangential = paged.Gradient;
             }
@@ -747,7 +743,8 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 #if defined(GE_COMPAT_PROFILE)
         pixelFootprintWS = planarFootprintWS;
 #else
-        pixelFootprintWS = CBT_SurfPixelFootprint(dFdx(sIn.positionWS), dFdy(sIn.positionWS));
+        // Derivatives of the relative position: the 32-bit world position steps far from the origin.
+        pixelFootprintWS = CBT_SurfPixelFootprint(dFdx(sIn.positionRelWS), dFdy(sIn.positionRelWS));
 #endif
         uint normalmapIdx = uint(sIn.custom0.w);
         CBTSurfaceParamsData spN = gCbtSurf.Params;
@@ -770,17 +767,20 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
             // fragment's level (see cbt_NormalChain above).
 #if defined(CBT_DRAW_NORMAL_CHAIN)
             vec4 eye = gCbtDrawLevel.Params.eye;
+            // The CBT eye (32-bit world) in the frame of positionRelWS in the view's own passes, by an exact
+            // subtract: the eye lies within half a sector of its own sector origin.
+            vec3 eyeRel = eye.xyz - GE_ViewOrigin();
             uint normalMips = gCbtDrawLevel.Params.lattice.y;
             float lambda = 0.0;
             float eyeDistance = 0.0;
             float pixelAngle = 0.0;
             if (eye.w > 0.0 && normalMips > 0u)
             {
-                eyeDistance = distance(sIn.positionWS, eye.xyz);
+                eyeDistance = distance(sIn.positionRelWS, eyeRel);
                 lambda = CBT_ChainLevel(eyeDistance, eye.w);
                 // The view ray's angle per pixel: smooth across facets, unlike a derivative of the
                 // position, which changes with each facet's tilt.
-                pixelAngle = length(fwidth(normalize(sIn.positionWS - eye.xyz)));
+                pixelAngle = length(fwidth(normalize(sIn.positionRelWS - eyeRel)));
             }
             float chainWeight = eye.w > 0.0 && normalMips > 0u ? CBT_ChainNormalWeight(lambda) : 0.0;
             float chainLod = CBT_SurfaceNormalChainLod(lambda, normalMips);
@@ -812,7 +812,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
                 smoothLod = clamp(lambda - 1.0, 0.0, float(max(normalMips, 2u) - 1u));
                 smoothXZ = textureLod(cbt_NormalChain, sIn.uv0, smoothLod).rg;
                 vec3 smoothNormal = vec3(smoothXZ.x, sqrt(max(1.0 - dot(smoothXZ, smoothXZ), 0.0)), smoothXZ.y);
-                vec3 toEye = normalize(eye.xyz - sIn.positionWS);
+                vec3 toEye = normalize(eyeRel - sIn.positionRelWS);
                 float cosView = abs(dot(normalize(smoothNormal), toEye));
                 float spread = 1.0 / max(cosView, kCBTMinGrazingCos);
                 float grazingLambda = CBT_GrazingLevel(lambda, spread);
@@ -994,8 +994,10 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
         // The blend ordinal, not the role: it is what selects a named binding on a profile with
         // no descriptor indexing (CBT_LAYER_SLOT), and it is ignored on the bindless one.
         const uint layerOrd = uint(i);
+        // The variation reads the point from the planet's center, so a planet's ground keeps its pattern
+        // wherever its entity stands. A planar terrain's center is 0: there the point is the world position.
         baseColor +=
-            CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, sIn.positionWS, pixelFootprintWS) * w;
+            CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, planetLocal, pixelFootprintWS) * w;
 
         // Unbound ORM reads as (1, 1, 0), which leaves the paired scalars AS the value — the
         // record's texture-or-value contract. Bound, the scalars multiply the sampled channels.
@@ -1021,8 +1023,8 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
         anyNormalMap = anyNormalMap || CBT_MAT_HAS_NORMAL(mat);
     }
 
-    // The colour map over the blended ground: its premultiplied colour mixes the ground toward the
-    // painted colour by its weight, the same expression the blade root applies
+    // The color map over the blended ground: its premultiplied color mixes the ground toward the
+    // painted color by its weight, the same expression the blade root applies
     // (grass_root_ground_color.glsl).
     vec4 colorMap = surfPages.Resolved ? surfPages.Color : CBT_ColorMapTap(tp, sIn.uv0);
     baseColor = TerrainApplyColorMap(baseColor, colorMap);
@@ -1068,7 +1070,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
         // grey where the tile is out-of-window (coarse fallback). This is the manual check for the
         // fragment resolve path (offset-bound gAtlasRows + CBT_SurfResolve): slot boundaries and the
         // residency frontier read directly, and a set-2 binding-7 offset regression turns the terrain
-        // a flat single colour. Albedo-based so it reads at any exposure.
+        // a flat single color. Albedo-based so it reads at any exposure.
         AtlasResolve r = CBT_SurfResolve(sIn.uv0, gCbtSurf.Params);
         if (r.Resident)
         {

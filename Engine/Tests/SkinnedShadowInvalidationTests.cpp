@@ -25,43 +25,81 @@ constexpr GameEngine::uint64 kOtherWorld = 2;
 TEST(SkinnedShadowInvalidation, PaletteContentChangeAdvancesCasterVersion)
 {
     RenderServices rs;
-    const uint64_t before = rs.ShadowCasterContentVersion(kWorld);
+    const uint64_t before = rs.ReadShadowCasterContentVersion(kWorld);
 
     rs.NotifySkinPaletteContentChanged(kWorld);
 
-    EXPECT_GT(rs.ShadowCasterContentVersion(kWorld), before)
+    EXPECT_GT(rs.ReadShadowCasterContentVersion(kWorld), before)
         << "a re-posed skinned caster must invalidate the shadow caches";
+    EXPECT_TRUE(rs.ReadShadowCasterChanges(kWorld).Unbounded)
+        << "a pose change no extraction named can reach every cache";
 }
 
-TEST(SkinnedShadowInvalidation, EveryPaletteChangeAdvancesTheVersion)
+TEST(SkinnedShadowInvalidation, EveryFrameThatChangesAPaletteAdvancesTheVersionOnce)
 {
     RenderServices rs;
 
     // One advance per notifying frame: a cache that compared equal on any
-    // animated frame would retain that frame's pose.
-    uint64_t previous = rs.ShadowCasterContentVersion(kWorld);
+    // animated frame would retain that frame's pose. Two animation systems
+    // that notify in one frame share its advance.
+    uint64_t previous = rs.ReadShadowCasterContentVersion(kWorld);
     for (int frame = 0; frame < 4; ++frame)
     {
         rs.NotifySkinPaletteContentChanged(kWorld);
-        const uint64_t current = rs.ShadowCasterContentVersion(kWorld);
-        EXPECT_GT(current, previous) << "frame " << frame;
+        rs.NotifySkinPaletteContentChanged(kWorld);
+        const uint64_t current = rs.ReadShadowCasterContentVersion(kWorld);
+        EXPECT_EQ(current, previous + 1u) << "frame " << frame;
         previous = current;
     }
+}
+
+TEST(SkinnedShadowInvalidation, APoseChangeAfterAReadAdvancesWithoutAFrameClose)
+{
+    RenderServices rs;
+    // A frame driver that never reaches BeginWorldDrawFrame: no close between frames.
+    rs.NotifySkinPaletteContentChanged(kWorld);
+    const uint64_t seen = rs.ReadShadowCasterContentVersion(kWorld);
+
+    rs.NotifySkinPaletteContentChanged(kWorld);
+
+    EXPECT_EQ(rs.ReadShadowCasterContentVersion(kWorld), seen + 1u)
+        << "a pose change after a reader read the version must advance it, or the caches keep the old pose";
+}
+
+TEST(SkinnedShadowInvalidation, AReadBeforeTheExtractionNamesThePoseSeesItUnbounded)
+{
+    using GameEngine::Engine::Renderer::ShadowCasterChangeSphere;
+    const ShadowCasterChangeSphere posed{{0.0f, 1.0f, 0.0f}, 1.5f};
+    RenderServices rs;
+
+    // Positive control: with no read between, the extraction names the pose.
+    rs.NotifySkinPaletteContentChanged(kWorld);
+    rs.AttributeSkinPoseChange(kWorld, std::span(&posed, 1u));
+    EXPECT_FALSE(rs.ReadShadowCasterChanges(kWorld).Unbounded);
+
+    // An early reader (a probe or a view stamp) reads before the extraction runs.
+    rs.NotifySkinPaletteContentChanged(kWorld);
+    const auto early = rs.ReadShadowCasterChanges(kWorld);
+    EXPECT_TRUE(early.Unbounded) << "an unnamed pose change can reach every cache";
+    rs.AttributeSkinPoseChange(kWorld, std::span(&posed, 1u));
+    const auto later = rs.ReadShadowCasterChanges(kWorld);
+    EXPECT_EQ(later.Version, early.Version);
+    EXPECT_TRUE(later.Unbounded) << "the changes of an advance a reader read must not narrow or grow";
 }
 
 TEST(SkinnedShadowInvalidation, PaletteChangeIsScopedToItsWorld)
 {
     RenderServices rs;
-    const uint64_t ownBefore = rs.ShadowCasterContentVersion(kWorld);
-    const uint64_t otherBefore = rs.ShadowCasterContentVersion(kOtherWorld);
+    const uint64_t ownBefore = rs.ReadShadowCasterContentVersion(kWorld);
+    const uint64_t otherBefore = rs.ReadShadowCasterContentVersion(kOtherWorld);
 
     rs.NotifySkinPaletteContentChanged(kWorld);
 
     // Positive control first: without it, a notify that bumps nothing at all
     // satisfies the scoping assertion below and the test proves nothing.
-    EXPECT_GT(rs.ShadowCasterContentVersion(kWorld), ownBefore)
+    EXPECT_GT(rs.ReadShadowCasterContentVersion(kWorld), ownBefore)
         << "the notified world must advance";
-    EXPECT_EQ(rs.ShadowCasterContentVersion(kOtherWorld), otherBefore)
+    EXPECT_EQ(rs.ReadShadowCasterContentVersion(kOtherWorld), otherBefore)
         << "an animation in one world must not invalidate another world's shadows";
 }
 

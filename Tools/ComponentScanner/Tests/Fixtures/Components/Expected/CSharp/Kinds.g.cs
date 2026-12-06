@@ -34,7 +34,7 @@ namespace GameEngine.Scripting
     /// <summary>
     /// A probe that holds one field of every kind a mirror holds.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 992)]
+    [StructLayout(LayoutKind.Explicit, Size = 1000)]
     [BuiltInComponent("GameEngine::Components::FixtureKinds")]
     public partial struct FixtureKinds : IComponent
     {
@@ -88,31 +88,31 @@ namespace GameEngine.Scripting
         [FieldOffset(164)]
         public Entity Target;
 
-        [FieldOffset(168)]
+        [FieldOffset(176)]
         public StringId Tag;
 
-        [FieldOffset(176)]
+        [FieldOffset(184)]
         public RenderLayerMask Layers;
 
-        [FieldOffset(180)]
+        [FieldOffset(188)]
         public AssetGuid Model;
 
-        [FieldOffset(196)]
+        [FieldOffset(204)]
         public AssetGuid Source;
 
-        [FieldOffset(212)]
+        [FieldOffset(220)]
         public Curve Falloff;
 
-        [FieldOffset(856)]
+        [FieldOffset(864)]
         public BoundingBox Bounds;
 
-        [FieldOffset(880)]
+        [FieldOffset(888)]
         public WorldPosition Anchor;
 
-        [FieldOffset(904)]
+        [FieldOffset(912)]
         public Matrix3x3 Frame;
 
-        [FieldOffset(940)]
+        [FieldOffset(948)]
         private FixtureGlow m_Glow;
         public FixtureGlow Glow
         {
@@ -122,7 +122,7 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "FixtureKinds.Glow is Off, Soft or Bright.");
         }
 
-        [FieldOffset(942)]
+        [FieldOffset(950)]
         private FixturePulse m_Pulse;
         public FixturePulse Pulse
         {
@@ -132,7 +132,7 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "FixtureKinds.Pulse is Slow, Even or Fast.");
         }
 
-        [FieldOffset(944)]
+        [FieldOffset(952)]
         private Shape m_Outline;
         public Shape Outline
         {
@@ -148,7 +148,7 @@ namespace GameEngine.Scripting
             private byte m_Element;
         }
 
-        [FieldOffset(945)]
+        [FieldOffset(953)]
         private LabelArray m_Label;
         public string Label
         {
@@ -156,13 +156,13 @@ namespace GameEngine.Scripting
             set => ComponentText.Write(m_Label, value, "FixtureKinds.Label");
         }
 
-        [FieldOffset(968)]
+        [FieldOffset(976)]
         private ulong m_GpuHandle;
 
-        [FieldOffset(976)]
+        [FieldOffset(984)]
         public readonly float Weight;
 
-        [FieldOffset(980)]
+        [FieldOffset(988)]
         private FixtureGlow m_LastGlow;
         public readonly FixtureGlow LastGlow => m_LastGlow;
 
@@ -172,7 +172,7 @@ namespace GameEngine.Scripting
             private byte m_Element;
         }
 
-        [FieldOffset(981)]
+        [FieldOffset(989)]
         private OwnerArray m_Owner;
         public readonly string Owner => ComponentText.Read(m_Owner);
     }

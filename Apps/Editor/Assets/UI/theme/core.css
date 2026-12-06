@@ -285,9 +285,19 @@ button.drag-ghost,
 	pointer-events: none;
 }
 
+/* Outranks .button.icon-button (position: relative) at equal specificity. */
+.drag-ghost.toolbar-drag-ghost {
+	position: absolute;
+	z-index: 10000;
+}
+
 /* Insertion indicator */
 .toolbar-insertion-indicator {
+	position: absolute;
+	width: 3px;
+	z-index: 9999;
 	background-color: var(--ui_color_accent);
+	opacity: 0.8;
 	pointer-events: none;
 }
 
@@ -2031,11 +2041,6 @@ button.layout-button.active,
 	margin-top: 6px;
 	margin-bottom: 6px;
 	margin-right: 6px;
-}
-
-/* Disable horizontal scrollbar in Inspector panel */
-.inspector-scrollview .scrollbar.horizontal {
-	display: none;
 }
 
 /* Dock overlay for debug zones - should not capture mouse input */

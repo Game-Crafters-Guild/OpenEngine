@@ -7,13 +7,13 @@
 #include "Assets/AnimationClip.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Engine/Rendering/AnimationSampling.h"
+#include "Engine/Rendering/ClipChannelBonesTable.h"
 
 #include "AssetCore/AssetReloadInvalidator.h"
 #include <array>
 #include <atomic>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace GameEngine {
@@ -28,6 +28,9 @@ class ClipStore;
 // sampling until the compute pass is ready (first few frames, or missing SPIR-V).
 class AnimationSystem : public ECS::ISystem {
 public:
+    // In edit mode it runs only while an editor clip preview lets it (SystemManager::SetAllowedInEditMode).
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+
     explicit AnimationSystem(RenderServices* rs) : m_RenderServices(rs) {}
     const char* GetName() const override { return "AnimationSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
@@ -35,15 +38,11 @@ public:
     // Per-(skeletonId, clipIndex) GPU-safety predicate. Returns true when
     // the skeleton's joint closure fits the kernel's bone and level limits
     // (GPUAnimationDataStore::FitsKernelLimits; a skeleton over either logs
-    // one warning naming its model) and every clip channel's stored
-    // boneIndex points to a bone whose name hashes to the channel's
-    // targetNameId — i.e. the GPU upload's raw boneIndex flow will drive
-    // the correct bone. Same-FBX clips satisfy the name test by
-    // construction; cross-rig clips fail because positional ordering
-    // doesn't carry across rigs. Public so test hooks can probe routing
-    // decisions deterministically.
+    // one warning naming its model) and SkeletonData::BoneOfChannel gives
+    // each transform channel its stored bone. Public so test hooks can probe
+    // routing decisions deterministically. `clip` is the clip at clipIndex.
     bool IsClipSkeletonGPUSafe(uint32 skeletonId, uint32 clipIndex,
-                               const SkeletonData& skeleton, ClipStore& clipStore);
+                               const SkeletonData& skeleton, const AnimationClip* clip);
 
 private:
     RenderServices* m_RenderServices;
@@ -62,51 +61,49 @@ private:
 
     std::vector<WorkItem> m_WorkItems;
     std::vector<WorkItem> m_CompactedWorkItems;
-    std::unordered_map<uint32, size_t> m_UniqueByRuntimeId;
+    // (runtime id, work item index) pairs, sorted each frame to keep one item per runtime.
+    // Kept between frames so the sort and its list ask for no memory once warm.
+    std::vector<std::pair<uint32, size_t>> m_ItemsByRuntimeId;
     PoseSampleWorkspace m_Workspace; // CPU fallback (used until compute shader loads)
     PoseSampleWorkspace m_BlendFrom; // outgoing clip locals during a crossfade
 
-    // Idle-recompute-elision palette signal: the exact inputs every runtime's
-    // bone palette was built from last frame. A palette is a pure function of
-    // (skeleton, clip, time) on the GPU path, plus (prev clip, blend alpha)
-    // on the CPU fade path. The GPU kernel is single-clip; a live fade
-    // forces CPU dual-sample and these extra keys keep elision honest.
-    // Any delta — time advance, scrub, clip switch, blend weight, runtime
-    // added or removed — means palette CONTENT can differ from last
-    // frame's, which changes rasterized depth with no other elision key
-    // moving (see RenderServices::NotifySkinPaletteContentChanged).
-    // Time / blend alpha are compared as raw float bits: exact equality, no
-    // epsilons. A paused or run-to-end animator produces byte-identical
-    // inputs and stays elidable.
+    // Last frame's palette inputs, one entry per work item in runtime id order. Equal lists mean
+    // equal palettes, so the palette change notice rises only when an entry differs.
+    // Times compare as raw float bits: a paused animator gives equal inputs.
     struct PaletteInputs
     {
+        uint32 RuntimeId = 0;
         uint32 SkeletonId = 0;
         uint32 ClipIndex = 0;
         uint32 TimeBits = 0;
         uint32 PrevClipIndex = 0;
         uint32 PrevTimeBits = 0;
         uint32 BlendAlphaBits = 0;
+        bool operator==(const PaletteInputs&) const = default;
     };
-    std::unordered_map<uint32, PaletteInputs> m_LastPaletteInputs;
+    std::vector<PaletteInputs> m_LastPaletteInputs;
 
     // Cache of (skeletonId, clipIndex) -> "the GPU compute path produces
     // the correct pose for this pair" — i.e. the skeleton fits the kernel's
-    // limits and every channel's targetNameId resolves to the same bone
-    // index it has stored. Mismatches force the CPU sample path (which
-    // honours name resolution + drop-on-miss). Nothing invalidates it: a
-    // model reload refills its skeleton under the same id, so an entry can
-    // outlive the data it judged. A reload past the kernel's limits still
-    // reaches the CPU path, because GPUAnimationDataStore refuses the
-    // re-packed skeleton, and Update logs the limit warning then; a reload
-    // back under the limits stays on the CPU path for that pair until the
-    // system is rebuilt.
-    std::unordered_map<uint64_t, bool> m_GPUSafeCache;
+    // limits and SkeletonData::BoneOfChannel gives each transform channel its
+    // stored bone. Mismatches force the CPU sample path (which
+    // honours name resolution + drop-on-miss). An entry holds the skeleton's
+    // write stamp and the clip's channels stamp it read before it judged the
+    // pair; an entry whose stamps differ from the current ones is judged again.
+    struct GPUSafeEntry
+    {
+        uint64 SkeletonStamp = 0;
+        uint64 ClipStamp = 0;
+        bool Safe = false;
+    };
+    FastHashMap<uint64, GPUSafeEntry> m_GPUSafeCache;
 
-    // Cross-rig humanoid retargeting lives in HumanoidRetargetSystem (Phase
-    // 6). It runs immediately after this system in the Animation wave and
-    // owns the source-clip sample, RetargetNode dispatch, and GPU prime for
-    // entities carrying a HumanoidRetargeterComponent. Same-rig sampling
-    // stays here unchanged.
+    // The bone of each channel of each pair that this system samples on the CPU, bound once a pair.
+    ClipChannelBonesTable m_ChannelBones;
+
+    // Cross-rig clips play through HumanoidRetargetSystem, which runs right after this system in the Animation wave and
+    // samples, retargets and primes the GPU for entities with a HumanoidRetargeterComponent; this system samples
+    // same-rig clips only.
 
     // Same-rig decisions and failed bootstrap attempts. Successful components
     // stay entity-owned so Play restore can bootstrap them again.
@@ -116,7 +113,10 @@ private:
     uint64 m_BootstrapWorldId = 0;
     uint64 m_BootstrapWorldReset = 0;
     bool m_BootstrapWatching = false;
-    std::unordered_set<uint64_t> m_BootstrapAttempted;
+    FastHashSet<uint64> m_BootstrapAttempted;
+    // Map files at a pair path that were refused. Each logs one error and is not read again until
+    // m_BootstrapAttempted clears.
+    FastHashSet<GUID> m_RefusedRetargetMaps;
 };
 
 // Test hooks: enable unit tests to inject a parsed clip without filesystem/cgltf
@@ -132,10 +132,8 @@ namespace TestHooks {
     // Probe AnimationSystem::IsClipSkeletonGPUSafe without touching the ECS
     // dispatcher — the gate's per-(skel,clip) decision is what tests need to
     // verify. Constructs an internal AnimationSystem on demand; returns true
-    // when the GPU compute path can safely consume the pair (the skeleton fits
-    // the kernel's limits, and every channel's stored boneIndex points to a
-    // bone whose name hashes to its targetNameId, OR the channel is a legacy
-    // targetNameId==0 channel).
+    // when the skeleton fits the kernel's limits and SkeletonData::BoneOfChannel
+    // gives each transform channel its stored bone.
     bool IsClipSkeletonGPUSafeForTest(uint32 skeletonId, uint32 clipIndex);
 }
 

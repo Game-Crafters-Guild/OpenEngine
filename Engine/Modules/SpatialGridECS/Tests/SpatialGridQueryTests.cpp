@@ -4,6 +4,7 @@
 #include "SpatialGrid/GridOverlap.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/ScratchScope.h"
+#include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
 
 #include <gtest/gtest.h>
@@ -12,7 +13,6 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
-#include <set>
 #include <random>
 #include <vector>
 
@@ -207,7 +207,7 @@ TEST(SpatialGridQueryTests, AConeFindsTheMoversThatTouchTheSolidCone)
         const Vector3 side = Vector3::Cross(direction, other).NormalizeOr(Vector3{1.0f, 0.0f, 0.0f});
         const Vector3 up = Vector3::Cross(direction, side);
         std::vector<GridMover> movers;
-        std::set<uint32> expected;
+        FlatSet<uint32> expected;
         for (uint32 i = 0; i < kMoversPerCone; ++i)
         {
             // Four kinds in turn: in front of the apex, beside a side, behind the apex and at the range's cap.
@@ -231,14 +231,14 @@ TEST(SpatialGridQueryTests, AConeFindsTheMoversThatTouchTheSolidCone)
             const uint32 id = static_cast<uint32>(movers.size());
             movers.push_back({p, radius, 1u, id});
             if (gap <= 0.0)
-                expected.insert(id);
+                expected.Insert(id);
         }
         Grid grid(16.0);
         grid.Build(movers);
         out.resize(movers.size());
         const uint32 found = grid.Cone(apex, direction, range, halfAngle, GridFilter{}, out);
         SCOPED_TRACE(testing::Message() << "cone " << q << " half angle " << halfAngle << " range " << range);
-        ASSERT_EQ(found, expected.size());
+        ASSERT_EQ(found, expected.Size());
         ASSERT_TRUE(std::equal(expected.begin(), expected.end(), out.begin(),
                                [](uint32 id, const GridHit& hit) { return id == hit.Id; }));
     }
@@ -466,9 +466,9 @@ TEST(SpatialGridQueryTests, AQueryOverAThousandAndTwentyFourCellsFindsEachMoverO
     ExpectSame(Scan(movers, GridFilter{}, false, [&](const GridMover& m, float64& key)
                     { key = DistanceSquared(center, m.Position); return OverlapsBox(center, half, m.Position, m.Radius); }),
                matched, out);
-    std::set<uint32> ids;
+    FlatSet<uint64> ids;
     for (uint32 i = 0; i < matched; ++i)
-        EXPECT_TRUE(ids.insert(out[i].Id).second) << "mover " << out[i].Id << " found twice";
+        EXPECT_TRUE(ids.Insert(out[i].Id)) << "mover " << out[i].Id << " found twice";
 }
 
 // Runs `query` on a grid with one mover at the origin. Debug and DebugFast stop at the domain assert;

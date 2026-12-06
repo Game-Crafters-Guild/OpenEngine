@@ -1,6 +1,6 @@
 #include "Assets/TerrainMaterialLibraryAsset.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <algorithm>
 #include <fstream>

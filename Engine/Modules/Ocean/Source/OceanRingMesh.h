@@ -22,4 +22,9 @@ struct OceanRingMesh
 /// ResolveOceanRingCellsPerTile). The vertex stage places it (ocean_ring_layout.glsl).
 OceanRingMesh BuildOceanRingMesh(uint32 cellsPerTile);
 
+/// The ring snap period for an eye `eyeHeightAboveSea` meters above the sea: the outermost ring's coarse cell
+/// one octave above the eye's, in the 32-bit math of ocean_ring_layout.glsl. Every snap and morph width of the
+/// eye's octave and its neighbors divides it, so a CPU and a GPU octave that differ by one share it.
+float32 OceanRingSnapPeriod(float32 patchExtent, float32 cellsPerTile, float32 eyeHeightAboveSea);
+
 } // namespace GameEngine::Ocean

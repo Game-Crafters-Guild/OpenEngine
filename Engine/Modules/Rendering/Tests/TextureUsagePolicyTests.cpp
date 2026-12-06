@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -304,7 +303,7 @@ TEST(TextureUsagePolicy, HarvestsUndeclaredTransferUseAndSparesDeclaredOne)
     auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
     ASSERT_TRUE(commandList);
     commandList->Begin();
-    const float red[4] = {1.f, 0.f, 0.f, 1.f};
+    const GameEngine::ColorLinear red(1.0f, 0.0f, 0.0f, 1.0f);
     commandList->ClearColorImageSubresource(conforming, 0, 0, red);
     commandList->CopyTextureSubresourceToBuffer(conforming, 0, 0, conformingReadback, kWidth, kHeight, 0, 0, 0, 0);
     commandList->ClearColorImageSubresource(violating, 0, 0, red);
@@ -316,11 +315,11 @@ TEST(TextureUsagePolicy, HarvestsUndeclaredTransferUseAndSparesDeclaredOne)
     device->WaitForIdle();
 
     const TextureUsageSnapshot snapshot = TextureUsagePolicy::Snapshot();
-    std::cout << "[audit] observed=" << snapshot.ObservedUses << " unresolved=" << snapshot.UnresolvedUses
-              << " violations=" << snapshot.ViolationKeys.size() << "\n";
+    Logger::Log::Info("[audit] observed={} unresolved={} violations={}", snapshot.ObservedUses,
+                      snapshot.UnresolvedUses, snapshot.ViolationKeys.size());
     for (const std::string& key : snapshot.ViolationKeys)
     {
-        std::cout << "[audit]   " << key << "\n";
+        Logger::Log::Info("[audit]   {}", key);
     }
 
     // The hook ran: silence for the conforming texture is silence, not a dead detector.
@@ -455,8 +454,7 @@ TEST(TextureUsagePolicy, PoolImportRequiredAheadOfItsCaptureIsNotReported)
                 RenderGraph::RGAttachmentOps ops{};
                 ops.Load = RenderGraph::RGLoadOp::Clear;
                 ops.Store = RenderGraph::RGStoreOp::Store;
-                ops.Clear.Color[0] = 1.0f;
-                ops.Clear.Color[3] = 1.0f;
+                ops.Clear.Color = GameEngine::ColorLinear(1.0f, 0.0f, 0.0f, 1.0f);
                 p.AttachColor(0, output, ops);
             },
             [](RenderGraph::RGContext&) {});

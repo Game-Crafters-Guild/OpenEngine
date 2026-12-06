@@ -14,11 +14,11 @@
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "Types/InlineVector.h"
 #include "Types/StringId.h"
 
 #include <array>
 #include <cstdint>
-#include <vector>
 
 namespace GameEngine::Rendering
 {
@@ -36,11 +36,9 @@ namespace GameEngine::Engine::Renderer
 // the binder tracks one sticky-state slot per set up to this bound.
 inline constexpr uint32_t kMaxDescriptorSets = 8;
 
-// Resolved per-(view, pass) resource table. Populated once per pass by
-// MaterialBinder::BeginPass via RenderServices::ResolvePassResources; reused
-// across every draw in the pass. The name was not bound to a set index — these
-// are world-shared resources that the binder resolves against whichever set
-// the shader puts them in.
+// The resource table of one pass in one view. The world, depth and shadow passes get it from
+// RenderServices::BuildPassResourcesRG; the shader graph preview and the far representation baker fill
+// their own. MaterialBinder::BeginPass keeps it for every draw of the pass and finds each entry by name.
 struct ResolvedPassResources
 {
     // Field names match DrawBindings::BufferEntry so MaterialBinder lookup
@@ -64,8 +62,10 @@ struct ResolvedPassResources
         ::GameEngine::Rendering::SamplerHandle Sampler{};
     };
 
-    std::vector<BufferEntry>  Buffers;
-    std::vector<TextureEntry> Textures;
+    // 32 buffers and 40 textures hold the tables of the world passes; a larger table moves to the heap
+    // and keeps every entry.
+    InlineVector<BufferEntry, 32> Buffers;
+    InlineVector<TextureEntry, 40> Textures;
 };
 
 struct PassBindingContext

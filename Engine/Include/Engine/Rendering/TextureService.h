@@ -17,17 +17,20 @@
 #include "Rendering/Core/BindlessResourceManager.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RendererProfile.h"
+#include "Types/FlatMap.h"
+#include "Types/Fnv1a.h"
 #include "Types/Types.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
+#include <type_traits>
 #include <vector>
 #include "Rendering/Utils/CubeLut/CubeLutGpuBinding.h"
 
@@ -47,6 +50,7 @@ namespace Rendering
 {
 class NamedPushConstantWriter;
 struct StagedTextureUpload;
+struct TextureMipUploadEntry;
 }
 
 namespace Engine::Renderer
@@ -68,6 +72,23 @@ class MaterialRegistry;
 struct PostProcessSettings;
 
 using ::GameEngine::Rendering::CubeLutGpuBindingState;
+
+// Where the service records a texture tag that it works out: for this session only (a material
+// bind), or in the project's asset database (a declaration, which the export reads).
+enum class TextureTagTarget : uint8_t
+{
+    Session,
+    Store,
+};
+
+// One texture the service holds on the GPU: its GUID, then the device's row for the texture
+// and for its normal-variance companion. Companion.Bytes is 0 when it has no companion.
+struct ResidentTextureInfo
+{
+    GUID Guid;
+    Rendering::DebugResourceInfo Texture;
+    Rendering::DebugResourceInfo Companion;
+};
 
 class TextureService
 {
@@ -181,6 +202,14 @@ class TextureService
     // every material bindless index pointing at this texture FIRST.
     void DiscardTextureDeferred(TextureHandle tex);
 
+    /// A texture from a mip chain in memory, uploaded with one submit on the render thread; release it with
+    /// DiscardTextureDeferred. Precondition: each level's Pixels holds SizeBytes bytes, and level 0 is inside the
+    /// device's 2D extent limit. Invalid, with nothing left on the device, when RefuseMipChain refuses `levels`
+    /// (`refusal` names the cause and the fix) or the device refuses the texture (`refusal` names the cause).
+    TextureHandle CreateTextureFromMips(Rendering::TextureFormat format,
+                                        std::span<const Rendering::TextureMipUploadEntry> levels,
+                                        const char* debugName, std::string& refusal);
+
     // ── Samplers + defaults ───────────────────────────────────────────────
     // Retrieve (or lazily create) the cached sampler for a standard preset, built from
     // ResolveSamplerPreset(preset, profile) with the profile Initialize received.
@@ -206,19 +235,13 @@ class TextureService
     uint32_t UnassignedSlotBindlessIndex(uint32_t ordinal) const;
 
     // ── GPU texture cache ─────────────────────────────────────────────────
-    // Declare what a texture IS — its color space and cook usage — for a consumer that
-    // resolves textures by GUID instead of through a material slot, such as the terrain
-    // material table and the ocean's normal and foam textures: they hold bindless indices and
-    // never build a Material, so the slot-name ladder that classifies every other texture in
-    // the engine never sees them, and an untagged normal map would upload sRGB and decode to
-    // garbage.
+    // Declare a texture's color space and cook usage for a consumer that binds it by GUID, not
+    // through a material slot (the terrain material table, the ocean's normal and foam textures).
+    // No slot classifies such a texture, so an untagged normal map would upload as sRGB.
     //
-    // Call it BEFORE GetOrUpload: the tag has to reach the AssetDatabase ahead of the upload
-    // that reads it. Idempotent: an explicit colour space from the importer or the texture
-    // inspector wins; the usage tag widens when one wider usage serves this declaration and
-    // every earlier binding (WidenTextureCookUsage), never narrows, and is kept with one
-    // warning when no single cook serves both. Calling it again costs two metadata lookups and
-    // nothing else. TextureColorSpace::Unknown / TextureCookUsage::Auto mean "no opinion".
+    // Call it BEFORE GetOrUpload; the export reads only stored tags. A write stores the value that
+    // applies, as a write drops a bind's session value. An explicit color space wins; the usage only
+    // widens. A repeat that the stored tags serve reads them only. Unknown and Auto mean "no opinion".
     //
     // Callable from ECS extraction workers: a newly tagged texture that is already resident is
     // refreshed through RequestReupload (parked for the render thread), never through Evict,
@@ -233,6 +256,10 @@ class TextureService
     // samples its default meanwhile and asks again next frame. DDS, KTX2 and SVG, and every
     // texture when no engine runs, upload synchronously on the calling thread.
     TextureHandle GetOrUpload(const GUID& textureGuid);
+
+    // After GetOrUpload gave an invalid handle: true while the upload is scheduled, false when
+    // the texture cannot be uploaded (a failure is cached as no texture until its file changes).
+    bool IsUploadPending(const GUID& textureGuid) const;
 
     // True when this texture's sampled alpha is provably 1.0 over every texel, so a consumer's
     // alpha path (cutout, screen-door, alpha-to-coverage) has nothing to resolve and can be
@@ -312,14 +339,11 @@ class TextureService
     // FlushPendingUploads.
     void ScheduleMaterialTextureLoad(const GUID& texGuid, const GUID& matGuid, StringId slotName);
 
-    // Resolve + bind one authored texture reference on a material: color-space
-    // tagging (+ stale sRGB upload evict), immediate bind when the texture is
-    // already GPU-resident, else async load with deferred bind (synchronous
-    // upload when no Engine/AssetManager is available). Records the
-    // material<->texture edge for hot-reload rebinds. Supersedes an earlier
-    // bind of the same slot still waiting on its load.
+    // Tag the texture's import settings and bind it to the slot: at once when resident, else when
+    // its load lands; records the edge for hot reload. `maskCutoff` is the material's
+    // MaterialDocument::MaskCutoff, which turns on alpha coverage for an opacity slot's texture.
     void BindMaterialTextureRef(Material* mat, const GUID& matGuid, StringId slotName,
-                                const GUID& texGuid);
+                                const GUID& texGuid, std::optional<float> maskCutoff);
 
     // Drop the tracked edge for one material slot (the slot was cleared).
     void UntrackMaterialTextureRef(const GUID& matGuid, StringId slotName);
@@ -341,6 +365,12 @@ class TextureService
     // + bind. Thumbnail consumers poll this to defer GPU readback.
     bool IsMaterialTextureBindingComplete(const GUID& matGuid) const;
 
+    // The first texture slot of `doc` that names a texture which does not exist: a non-empty reference
+    // that is not an embedded one and resolves (ResolveTextureRefGuid) to no registered asset. Such a
+    // slot binds its declared default with no failure, so a consumer that must not take a default (the
+    // far form's bake) asks here. Empty when every slot resolves or is empty.
+    std::string FindMissingTextureSlot(const MaterialDocument& doc) const;
+
     // The same question asked of the whole world rather than one material: how
     // many (material, slot) bindings are still waiting on a decode. Non-zero
     // means at least one material is rendering a bindless default in place of
@@ -359,6 +389,11 @@ class TextureService
     // The distinct textures those pending bindings wait on: what the editor's status bar
     // counts, since several materials and slots can wait on one texture.
     size_t PendingMaterialTextureCount() const;
+
+    // Debug: calls `fn` once for each cached texture that is live on the device. Failed
+    // loads (cached without a texture) are skipped. Empty on a backend that does not implement
+    // IDevice::DebugDescribeTexture (only Metal does).
+    void DebugEnumerateResidentTextures(const std::function<void(const ResidentTextureInfo&)>& fn) const;
 
     // Drop all reference tracking for a material being unregistered (installed
     // as the MaterialRegistry pre-unregister callback).
@@ -385,11 +420,16 @@ class TextureService
   private:
     friend struct TextureCoverageUploadTestAccess;
     friend struct TextureUploadBatchTestAccess;
-    // Widen the texture's stored cook usage to serve `usage`, needed by the material slot
-    // (materialGuid, slotName) or by a declaration when materialGuid is null (see the
-    // definition). Returns true when it wrote a new tag.
+    friend struct FarRepresentationTestAccess;
+    // Widen the texture's cook usage to serve `usage` for the slot (materialGuid, slotName), or for
+    // a declaration when materialGuid is null, in `target`. Returns true when it recorded a new tag.
     bool EnsureTextureCookUsageTagged(const GUID& texGuid, TextureCookUsage usage, const GUID& materialGuid,
-                                      StringId slotName);
+                                      StringId slotName, TextureTagTarget target);
+    // Record the coverage default for this session on a texture that a Mask material with `maskCutoff`
+    // reads through an opacity slot, or lower its cutoff (MaskedTextureCoverageCutoff). Returns true
+    // when it recorded a new value.
+    bool EnsureMaskedTextureCoverageTagged(const GUID& texGuid, StringId slotName, std::optional<float> maskCutoff,
+                                           const GUID& materialGuid);
 
     // Creates (or re-creates, after a device-lost rebuild) every device-scoped
     // resource: the active indexing mode's material plumbing plus the sampler
@@ -451,13 +491,14 @@ class TextureService
     };
     struct BindlessCacheKeyHash
     {
-        size_t operator()(const BindlessCacheKey& k) const
+        size_t operator()(const BindlessCacheKey& key) const
         {
-            size_t h = std::hash<uint64_t>{}(k.textureId);
-            h ^= std::hash<uint32_t>{}((k.arraySlice << 16) | k.mipLevel) * 2246822519u;
-            h ^= std::hash<uint32_t>{}(k.mipCount) * 0x85EBCA6Bu;
-            h ^= std::hash<uint32_t>{}(static_cast<uint32_t>(k.aspect)) * 0x9E3779B1u;
-            return h;
+            uint64_t hash = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, key.textureId);
+            hash = Hashing::Fnv1a64Value(hash, key.arraySlice);
+            hash = Hashing::Fnv1a64Value(hash, key.mipLevel);
+            hash = Hashing::Fnv1a64Value(hash, key.mipCount);
+            hash = Hashing::Fnv1a64Value(hash, key.aspect);
+            return static_cast<size_t>(hash);
         }
     };
     struct BindlessCacheEntry
@@ -523,7 +564,7 @@ class TextureService
         UploadJob,
     };
     void BindMaterialTextureSlot(Material* mat, const GUID& matGuid, StringId slotName, const GUID& texGuid,
-                                 TextureLoadRoute route);
+                                 std::optional<float> maskCutoff, TextureLoadRoute route);
     // Queues the (material, slot, texture) bind and runs the CPU half of the upload on a job on a
     // texture instance of its own; FlushPendingUploads submits it. A cook source is handed to
     // ScheduleMaterialTextureLoad instead. A texture the AssetManager
@@ -588,9 +629,8 @@ class TextureService
     {
         size_t operator()(const CubeLutGpuCacheKey& key) const
         {
-            size_t h = std::hash<GUID>{}(key.AssetGuid);
-            h ^= std::hash<uint32_t>{}(static_cast<uint32_t>(key.Format)) * 0x9E3779B1u;
-            return h;
+            const uint64_t formatHash = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, key.Format);
+            return static_cast<size_t>(Hashing::HashCombine(std::hash<GUID>{}(key.AssetGuid), formatHash));
         }
     };
 
@@ -611,9 +651,9 @@ class TextureService
     MaterialRegistry* m_Materials = nullptr;
 
     std::unique_ptr<BindlessResourceManager> m_Bindless;
-    // Atomic so an off-render-thread GetBindlessIndex consumer (the ECS extraction
-    // wave runs TerrainExtraction and RenderExtraction concurrently on JobSystem
-    // workers) reads a well-defined value while Reprovision flips it. It is
+    // Atomic so a GetBindlessIndex caller off the render thread reads a well-defined
+    // value while Reprovision flips it: SystemManager can fork a run of two or more
+    // systems of one wave that are not exclusive onto JobSystem workers. It is
     // set false BEFORE the bindless teardown so a concurrent reader bails at its
     // lockless gate instead of dereferencing the half-reset manager, and true again
     // only after CreateBindlessAndDefaults has rebuilt the manager. Relaxed: it
@@ -627,7 +667,7 @@ class TextureService
     // Bindless index cache keyed by (texture, array slice, mip level, aspect). The
     // sampler is NOT part of the key: post image/sampler split a texture occupies
     // one SAMPLED_IMAGE slot regardless of filter.
-    std::unordered_map<BindlessCacheKey, BindlessCacheEntry, BindlessCacheKeyHash> m_BindlessTextureIndexCache;
+    FastHashMap<BindlessCacheKey, BindlessCacheEntry, BindlessCacheKeyHash> m_BindlessTextureIndexCache;
     // Protects m_BindlessTextureIndexCache and m_SamplerCache (the manager has its own mutex).
     mutable std::mutex m_BindlessMutex;
 
@@ -679,16 +719,16 @@ class TextureService
     // Guarded internally: GetOrUpload runs on ECS extraction workers while the
     // render thread uploads and evicts through the same entries.
     TextureGPUCache m_TextureGPUCache;
-    mutable std::unordered_map<CubeLutGpuCacheKey, CubeLutGpuBindingState, CubeLutGpuCacheKeyHash> m_CubeLutGpuCache;
-    mutable std::unordered_set<GUID> m_CubeLutWarnedFailureGuids;
+    mutable FastHashMap<CubeLutGpuCacheKey, CubeLutGpuBindingState, CubeLutGpuCacheKeyHash> m_CubeLutGpuCache;
+    mutable FastHashSet<GUID> m_CubeLutWarnedFailureGuids;
 
     // Parent ModelAsset GUID -> derived content GUIDs of embedded images it
-    // references; ReloadEmbeddedForModel walks this (the parent GUID itself
-    // never keys m_TextureGPUCache).
-    std::unordered_map<GUID, std::vector<GUID>> m_DerivedTextureGuidsByParent;
+    // references; ReloadEmbeddedForModel takes the entry of the model it reloads
+    // (the parent GUID itself never keys m_TextureGPUCache).
+    FastHashMap<GUID, std::vector<GUID>> m_DerivedTextureGuidsByParent;
     // Distinct-parent refcount per derived content GUID: content-keyed entries
     // are shared across models, so eviction only destroys with the last parent.
-    std::unordered_map<GUID, uint32_t> m_EmbeddedContentRefs;
+    FastHashMap<GUID, uint32_t> m_EmbeddedContentRefs;
     // Material GUID -> the model whose embedded images ResolveEmbeddedTextures
     // bound on it, and which image each slot took: what a model reload rebinds
     // before it releases the old textures. Used on the render thread; kept
@@ -704,13 +744,13 @@ class TextureService
         GUID ModelGuid;
         std::vector<EmbeddedSlot> Slots;
     };
-    std::unordered_map<GUID, EmbeddedMaterialSlots> m_EmbeddedSlotsByMaterial;
+    FastHashMap<GUID, EmbeddedMaterialSlots> m_EmbeddedSlotsByMaterial;
 
     // Textures whose conflicting cook-usage bindings were already reported. A conflict repeats
     // for as long as the content does (every material load binds again, and the ocean declares
     // its textures every frame), so each texture warns once per service lifetime. Written from
     // the main thread and from ECS extraction workers (DeclareTextureClassification).
-    std::unordered_set<GUID> m_ReportedUsageConflicts;
+    FastHashSet<GUID> m_ReportedUsageConflicts;
     std::mutex m_ReportedUsageConflictsMutex;
 
     // Async texture loading pipeline:
@@ -735,16 +775,17 @@ class TextureService
     std::vector<GUID> m_PendingTextureReupload;
     // GUIDs with an in-flight AssetManager load (prevents redundant LoadAsset
     // calls when many materials reference the same texture).
-    std::unordered_set<GUID> m_TextureLoadsKicked;
+    FastHashSet<GUID> m_TextureLoadsKicked;
     // Live AssetLoadHandle per in-flight load — kept so teardown and eviction can
     // withdraw the request before its completion callback runs.
-    std::unordered_map<GUID, AssetLoadHandle> m_TextureLoadHandles;
+    FastHashMap<GUID, AssetLoadHandle> m_TextureLoadHandles;
     // Per-GUID load epoch. Evict bumps this on hot-reload; the upload drain
     // discards results whose captured epoch no longer matches.
-    std::unordered_map<GUID, uint32_t> m_TextureEpochByGuid;
+    FastHashMap<GUID, uint32_t> m_TextureEpochByGuid;
     // Cancel flag of each upload job in flight (ScheduleTextureUploadJob), set by Evict,
-    // CancelPendingLoads and Shutdown; the job checks it between its stages.
-    std::unordered_map<GUID, std::shared_ptr<std::atomic<bool>>> m_UploadJobCancels;
+    // CancelPendingLoads and Shutdown; the job checks it between its stages. A job holds its own
+    // copy of the pointer, never an element of this map.
+    FastHashMap<GUID, std::shared_ptr<std::atomic<bool>>> m_UploadJobCancels;
     // Upload jobs still running: DrainUploadJobs waits on it so no job outlives the service.
     JobSystem::JobCounter m_UploadJobCounter;
     bool m_UploadJobsEverSubmitted = false; // the pool is touched only once a job ran
@@ -758,7 +799,7 @@ class TextureService
         uint32_t Epoch = 0;
         bool UniformlyOpaque = false;
     };
-    std::unordered_map<GUID, AlphaOpacityEntry> m_AlphaOpacityCache;
+    FastHashMap<GUID, AlphaOpacityEntry> m_AlphaOpacityCache;
     // Its own mutex on purpose: a probe DECODES, and holding m_PendingTexturesMutex across that
     // would stall the render thread's upload drain behind an extraction worker's file read.
     std::mutex m_AlphaOpacityMutex;
@@ -769,8 +810,11 @@ class TextureService
     // The reverse map lets Evict find every (material, slot) using a reloaded
     // texture in O(refs); each bind is cleared to the bindless default and
     // re-queued so FlushPendingUploads rebinds once the new texture lands.
-    std::unordered_map<GUID, std::unordered_map<StringId, GUID>> m_MaterialTextureRefs;
-    std::unordered_map<GUID, std::vector<std::pair<GUID, StringId>>> m_TextureToMaterialBindings;
+    // The inner map holds one entry per texture slot of one material. It must move without a
+    // throw, or each growth of the outer map copies every inner map.
+    static_assert(std::is_nothrow_move_constructible_v<FlatMap<StringId, GUID>>);
+    FastHashMap<GUID, FlatMap<StringId, GUID>> m_MaterialTextureRefs;
+    FastHashMap<GUID, std::vector<std::pair<GUID, StringId>>> m_TextureToMaterialBindings;
 };
 
 } // namespace Engine::Renderer

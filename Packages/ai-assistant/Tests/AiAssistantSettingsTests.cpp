@@ -6,6 +6,8 @@
 
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Platform/Process.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -91,10 +93,35 @@ TEST(AiAssistantSettingsTests, ANewExecutableAsksForANewCheck)
     EXPECT_EQ(AiAssistantSettings::CodexExecutable(), "C:/Tools/codex.exe");
 }
 
-// An executable never set or cleared is the program's name, searched for on PATH.
+// Issue #6426: each program path is stored without the quotes and the spaces that "Copy as path" or a
+// shell puts around it; the same path with and without its quotes is one value and asks for no new
+// check; a pair of quotes around nothing clears the path back to the program's name.
+TEST(AiAssistantSettingsTests, AQuotedExecutableIsStoredWithoutItsQuotes)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetCodexExecutable(" \"C:/Program Files/Codex/codex.exe\" ");
+    EXPECT_EQ(AiAssistantSettings::CodexExecutable(), "C:/Program Files/Codex/codex.exe");
+    AiAssistantSettings::SetNodeExecutable("'C:/Program Files/nodejs/node.exe'");
+    EXPECT_EQ(AiAssistantSettings::NodeExecutable(), "C:/Program Files/nodejs/node.exe");
+    AiAssistantSettings::SetClaudeExecutable("\"C:/Program Files/Claude/claude.exe\"\r\n");
+    EXPECT_EQ(AiAssistantSettings::ClaudeExecutable(), "C:/Program Files/Claude/claude.exe");
+
+    const uint64_t generation = AiAssistantSettings::SetupGeneration();
+    AiAssistantSettings::SetNodeExecutable("C:/Program Files/nodejs/node.exe");
+    EXPECT_EQ(AiAssistantSettings::SetupGeneration(), generation) << "the unquoted path is the stored one";
+    AiAssistantSettings::SetCodexExecutable("\"  \"");
+    EXPECT_EQ(AiAssistantSettings::CodexExecutable(), CodexSessionProvider::kDefaultExecutable);
+}
+
+// An executable never set or cleared is the program's name, searched for on PATH. The test only
+// reads the names: it starts no program.
 TEST(AiAssistantSettingsTests, AnEmptyExecutableIsTheProgramOnPath)
 {
     ScopedPreferencesRoot preferences;
+    Editor::SettingsStore prefs = Editor::OpenEditorPreferences();
+    prefs.Load();
+    prefs.Remove("aiAssistant.codexExecutable");
+    prefs.Save();
     EXPECT_EQ(AiAssistantSettings::CodexExecutable(), CodexSessionProvider::kDefaultExecutable);
     AiAssistantSettings::SetCodexExecutable("C:/Tools/codex.exe");
     AiAssistantSettings::SetCodexExecutable("");
@@ -104,6 +131,25 @@ TEST(AiAssistantSettingsTests, AnEmptyExecutableIsTheProgramOnPath)
     AiAssistantSettings::SetNodeExecutable("C:/Tools/node.exe");
     AiAssistantSettings::SetNodeExecutable("");
     EXPECT_EQ(AiAssistantSettings::NodeExecutable(), "node");
+}
+
+// The rule for every test of the package: the preferences of a test name no program that a check
+// can find on PATH. Each program path names a missing file in a folder of this process alone, so
+// another test process cannot clear it. The test only reads the settings.
+TEST(AiAssistantSettingsTests, ATestsPreferencesNameNoInstalledProgram)
+{
+    ScopedPreferencesRoot preferences;
+    const std::filesystem::path root = Editor::OpenEditorPreferences().GetFilePath().parent_path();
+    EXPECT_NE(root.filename().string().find(std::to_string(Platform::GetCurrentProcessId())), std::string::npos)
+        << root << " is not a folder of this process";
+    for (const std::string& program : {AiAssistantSettings::ClaudeExecutable(), AiAssistantSettings::CodexExecutable(),
+                                       AiAssistantSettings::NodeExecutable()})
+    {
+        const std::filesystem::path path(program);
+        EXPECT_TRUE(path.is_absolute()) << program << " is a name that a check searches for on PATH";
+        EXPECT_FALSE(RelativePathUnderRoot(path, root).empty()) << program << " is outside " << root;
+        EXPECT_FALSE(std::filesystem::exists(path)) << program;
+    }
 }
 
 // The subscription's needs line names the oldest Claude Code a turn works with.

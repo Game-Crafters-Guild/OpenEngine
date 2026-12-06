@@ -1,9 +1,13 @@
 #pragma once
 
+#include "Types/ParseNumber.h"
+
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <system_error>
 #include <utility>
@@ -26,16 +30,43 @@ inline std::uint64_t GetProcessIdForTests()
 #endif
 }
 
-/// Unique, not-yet-created directory under a **canonical** temp root.
-///
-/// Asset mount roots keep the spelling they were registered with, while the
-/// Engine resolves its workspace root through weakly_canonical; a test that
-/// registered a raw temp path and compared an expectation built from it
-/// against a resolved path would compare two spellings of one directory and
-/// disagree. Handing out the canonical spelling keeps every such comparison
-/// a plain string compare. On macOS this is the default, not an edge case —
-/// temp_directory_path() reports /var/folders/…, a symlink to
-/// /private/var/folders/….
+/// The start of the name of a test program's temp root (Tests/TestTempRoot.cpp).
+inline constexpr std::string_view kTempRootPrefix = "ge-test-";
+
+/// The digits of the process id in a temp root's name: as many as the largest process id of the platform has
+/// (macOS 99999, Linux 4194304, Windows 4294967295), so all root names of a platform have one length.
+#if defined(_WIN32)
+inline constexpr std::size_t kTempRootIdDigits = 10;
+#elif defined(__APPLE__)
+inline constexpr std::size_t kTempRootIdDigits = 5;
+#else
+inline constexpr std::size_t kTempRootIdDigits = 7;
+#endif
+
+/// The name of the temp root of the process `processId`: kTempRootPrefix, then the id with leading zeros.
+inline std::string TempRootName(std::uint64_t processId)
+{
+    const std::string digits = std::to_string(processId);
+    std::string name(kTempRootPrefix);
+    if (digits.size() < kTempRootIdDigits)
+        name.append(kTempRootIdDigits - digits.size(), '0');
+    name += digits;
+    return name;
+}
+
+/// The process id in the temp root name `name`, or nullopt when `name` is not the name of a temp root.
+inline std::optional<std::uint64_t> ProcessIdOfTempRoot(std::string_view name)
+{
+    if (name.size() != kTempRootPrefix.size() + kTempRootIdDigits || !name.starts_with(kTempRootPrefix))
+        return std::nullopt;
+    return ParseUnsigned(name.substr(kTempRootPrefix.size()));
+}
+
+/// Creates a new directory under the temp root and returns its canonical spelling (no
+/// symlink, no 8.3 short name), which equals the path the engine resolves through
+/// weakly_canonical as a plain string. The caller removes it, or hands it to ScopedTempDir.
+/// Throws std::filesystem::filesystem_error, which names the path, when the create fails or
+/// the directory exists already.
 inline std::filesystem::path MakeUniqueTempDirectory(std::string_view prefix)
 {
     namespace fs = std::filesystem;
@@ -56,14 +87,18 @@ inline std::filesystem::path MakeUniqueTempDirectory(std::string_view prefix)
     if (ec)
         base = fs::path("/tmp");
 
-    // canonical() on the existing temp root, not weakly_canonical() on the
-    // full path: the leaf must stay uncreated for callers that expect to
-    // create it themselves.
+    // canonical() needs an existing path: resolve the temp root, then add the leaf by its full name.
     ec.clear();
     if (fs::path resolved = fs::canonical(base, ec); !ec && !resolved.empty())
         base = std::move(resolved);
 
-    return base / name;
+    // The process id and the clock count make the name unique, except for two calls in one
+    // process in one clock tick: that case throws, so two tests never share a directory.
+    fs::path directory = base / name;
+    if (!fs::create_directory(directory))
+        throw fs::filesystem_error("MakeUniqueTempDirectory: the directory exists already", directory,
+                                   std::make_error_code(std::errc::file_exists));
+    return directory;
 }
 
 /// A directory that exists for the lifetime of the object: created (with its parents) on
@@ -93,5 +128,22 @@ class ScopedTempDir
   private:
     std::filesystem::path m_Path;
 };
+
+/// Relative folder names of exactly `length` characters: folders of at most 41 characters, joined by '/'.
+inline std::string LongRelativeFolder(std::size_t length)
+{
+    constexpr std::size_t kFolderCharacters = 40;
+    std::string folders;
+    while (length - folders.size() > kFolderCharacters + 1)
+        folders += std::string(kFolderCharacters, 'f') + '/';
+    folders += std::string(length - folders.size(), 'f');
+    return folders;
+}
+
+/// A folder under `root` whose path is exactly `length` characters. `root` is shorter than `length - 1`.
+inline std::filesystem::path FolderOfLength(const std::filesystem::path& root, std::size_t length)
+{
+    return root / LongRelativeFolder(length - root.native().size() - 1);
+}
 
 } // namespace GameEngine::TestUtils

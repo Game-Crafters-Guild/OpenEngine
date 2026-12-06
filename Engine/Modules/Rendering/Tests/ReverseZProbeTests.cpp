@@ -131,10 +131,10 @@ public:
         pass.colorTargets[0] = m_Color;
         pass.colorTargetCount = 1;
         pass.clearColor[0] = true;
-        pass.clearColorValue[0][0] = 0.0f;
-        pass.clearColorValue[0][1] = 0.0f;
-        pass.clearColorValue[0][2] = 1.0f;
-        pass.clearColorValue[0][3] = 1.0f;
+        pass.clearColorValue[0].r = 0.0f;
+        pass.clearColorValue[0].g = 0.0f;
+        pass.clearColorValue[0].b = 1.0f;
+        pass.clearColorValue[0].a = 1.0f;
         pass.depthTarget = m_Depth;
         pass.clearDepth = true;
         cl->BeginRenderPass(pass);
@@ -250,8 +250,6 @@ const char* ApiName(GraphicsAPI api)
     {
     case GraphicsAPI::Vulkan:
         return "Vulkan";
-    case GraphicsAPI::DirectX12:
-        return "DirectX12";
     case GraphicsAPI::Metal:
         return "Metal";
     case GraphicsAPI::WebGPU:

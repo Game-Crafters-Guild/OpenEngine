@@ -22,6 +22,7 @@ namespace UI
 {
 class UiDispatcher;
 class UITextureRegistry;
+struct BackgroundImageCacheTestAccess;
 struct SvgRasterSize;
 struct SvgBackgroundVariant;
 
@@ -102,6 +103,7 @@ class BackgroundImageCache
     // The owner feeds the cache from paint, frame end, reloads, a device
     // rebuild and shutdown; nothing else may.
     friend class GameEngine::UIManager;
+    friend struct BackgroundImageCacheTestAccess;
 
     /// The texture a draw binds and how it maps onto the drawn box.
     struct PaintBinding

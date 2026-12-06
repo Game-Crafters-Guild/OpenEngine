@@ -119,6 +119,7 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="scene" parent="player"]
+FarRepresentation.Model = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 HierarchyOrder.order = 0
 Name.value = "scene"
 Transform.position = (0, 0, 0)
@@ -133,7 +134,6 @@ Transform.scale = (0.99999994, 1, 0.99999994)
 [entity id="scenesubmesh0" parent="scene"]
 HierarchyOrder.order = 0
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
-MeshRenderer.material = [guid="42ae5d9d-24dc-4846-ba2d-824dbd0e2957"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -153,7 +153,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 10
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 1
-MeshRenderer.material = [guid="dcaa5d9d-24da-4846-88be-b8b96f8afada"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -173,7 +172,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 20
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 2
-MeshRenderer.material = [guid="dcaa5d9d-24da-4846-88be-b8b96f8afada"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -193,7 +191,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 30
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 3
-MeshRenderer.material = [guid="dcaa5d9d-24da-4846-88be-b8b96f8afada"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -213,7 +210,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 40
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 4
-MeshRenderer.material = [guid="dcaa5d9d-24da-4846-88be-b8b96f8afada"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -233,7 +229,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 50
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 5
-MeshRenderer.material = [guid="8fac5d9d-24db-4846-a9ba-6e556a32b323"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -253,7 +248,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 60
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 6
-MeshRenderer.material = [guid="f5af5d9d-24dd-4846-be66-5e454b0a7c31"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -273,7 +267,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 70
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 7
-MeshRenderer.material = [guid="f5af5d9d-24dd-4846-be66-5e454b0a7c31"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -293,7 +286,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 80
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 8
-MeshRenderer.material = [guid="f5af5d9d-24dd-4846-be66-5e454b0a7c31"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -313,7 +305,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 90
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 9
-MeshRenderer.material = [guid="f5af5d9d-24dd-4846-be66-5e454b0a7c31"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -333,7 +324,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 100
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 10
-MeshRenderer.material = [guid="f5af5d9d-24dd-4846-be66-5e454b0a7c31"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -353,7 +343,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 110
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 11
-MeshRenderer.material = [guid="f5af5d9d-24dd-4846-be66-5e454b0a7c31"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -373,7 +362,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 HierarchyOrder.order = 120
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 12
-MeshRenderer.material = [guid="f5af5d9d-24dd-4846-be66-5e454b0a7c31"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
 MeshRenderer.shadowCasting = On
@@ -519,7 +507,7 @@ TerrainModifierVolume.enabled = true
 TerrainNoiseEffect.stackOrder = 1
 TerrainNoiseEffect.enabled = true
 TerrainNoiseEffect.blend = 1
-TerrainNoiseEffect.frequency = 8
+TerrainNoiseEffect.featureSize = 64
 TerrainNoiseEffect.amplitude = 5
 TerrainNoiseEffect.octaves = 4
 TerrainNoiseEffect.seed = 0

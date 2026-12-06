@@ -7,6 +7,8 @@
 namespace GameEngine
 {
 enum class MaterialPatternSymmetry : uint8_t;
+enum class MaterialTextureFilter : uint8_t;
+struct MaterialDocument;
 class Dropdown;
 class Foldout;
 class Label;
@@ -15,6 +17,11 @@ class UIElement;
 namespace InspectorDrag
 {
 struct SliderWithFloatValueRow;
+}
+
+namespace Engine::Renderer
+{
+class Material;
 }
 
 namespace Editor
@@ -42,6 +49,21 @@ Label* AddMaterialWarning(UIElement* parent, const std::string& text);
 // with the given value selected. Each option's value is the name the material file stores. The
 // caller wires SetOnValueChanged.
 Dropdown* AddMaterialPatternSymmetryRow(UIElement* parent, MaterialPatternSymmetry symmetry);
+
+// Appends the Texture Filter row: a dropdown with one option for each texture filter, in the enum's
+// order, with the given filter selected. Each option's value is the name the material file stores.
+// The caller wires SetOnValueChanged.
+Dropdown* AddMaterialTextureFilterRow(UIElement* parent, MaterialTextureFilter filter);
+
+// Appends the Blend row with the option of the `blend` block selected. A block that no option matches
+// shows Custom and a notice with its keys. A second notice follows while the material does not draw with
+// Blend. The caller wires SetOnValueChanged.
+Dropdown* AddMaterialBlendRow(UIElement* parent, const MaterialDocument& doc);
+
+// Appends the read-only Deformation and Deformation Envelope rows of a material with a vertex modifier; the Deformation
+// value names the source of the motion (the shader graph or the vertex modifier file). Appends nothing for a
+// material without a modifier.
+void AddMaterialDeformationRows(UIElement* parent, const Engine::Renderer::Material& runtime);
 
 // Makes a slider row inactive: its value is unused in the material's current state (Relief Depth
 // while the relief is refused), so the row stays, showing the value, but takes no edit and reads as

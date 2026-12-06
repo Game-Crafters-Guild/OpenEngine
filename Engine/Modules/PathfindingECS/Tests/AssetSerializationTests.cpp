@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 
 using namespace GameEngine;
@@ -56,9 +57,10 @@ TEST_F(AssetSerializationTest, NavGrid_SaveAndLoadRoundTrip)
     GridSettings settings;
     settings.Type = GridType::Hex;
     settings.CellSize = 2.5f;
-    settings.OriginX = 10.0f;
-    settings.OriginY = -5.0f;
-    settings.OriginZ = 3.0f;
+    // A float32 cannot hold these values: the origin is saved as three doubles.
+    settings.Origin.X = 300000.001;
+    settings.Origin.Y = -5.000001;
+    settings.Origin.Z = 300000.002;
     settings.Width = 4;
     settings.Depth = 3;
     settings.MaxSlope = 30.0f;
@@ -74,7 +76,9 @@ TEST_F(AssetSerializationTest, NavGrid_SaveAndLoadRoundTrip)
     }
 
     auto filePath = m_TempDir / "roundtrip.navgrid";
-    ASSERT_TRUE(NavGridAsset::SaveToFile(filePath, settings, costs.data(), blocked.data(), cellCount));
+    std::string reason;
+    ASSERT_TRUE(NavGridAsset::SaveToFile(filePath, settings, costs.data(), blocked.data(), cellCount, reason))
+        << reason;
 
     GUID guid = GUID::Generate();
     NavGridAsset asset(guid, filePath);
@@ -83,9 +87,9 @@ TEST_F(AssetSerializationTest, NavGrid_SaveAndLoadRoundTrip)
     const auto& loaded = asset.GetGridSettings();
     EXPECT_EQ(static_cast<uint8>(loaded.Type), static_cast<uint8>(GridType::Hex));
     EXPECT_FLOAT_EQ(loaded.CellSize, 2.5f);
-    EXPECT_FLOAT_EQ(loaded.OriginX, 10.0f);
-    EXPECT_FLOAT_EQ(loaded.OriginY, -5.0f);
-    EXPECT_FLOAT_EQ(loaded.OriginZ, 3.0f);
+    EXPECT_EQ(loaded.Origin.X, 300000.001);
+    EXPECT_EQ(loaded.Origin.Y, -5.000001);
+    EXPECT_EQ(loaded.Origin.Z, 300000.002);
     EXPECT_EQ(loaded.Width, 4u);
     EXPECT_EQ(loaded.Depth, 3u);
     EXPECT_FLOAT_EQ(loaded.MaxSlope, 30.0f);
@@ -111,7 +115,9 @@ TEST_F(AssetSerializationTest, NavGrid_TruncatedFileFailsGracefully)
     std::vector<uint8> blocked(cellCount, 0);
 
     auto validPath = m_TempDir / "valid_tmp.navgrid";
-    ASSERT_TRUE(NavGridAsset::SaveToFile(validPath, settings, costs.data(), blocked.data(), cellCount));
+    std::string reason;
+    ASSERT_TRUE(NavGridAsset::SaveToFile(validPath, settings, costs.data(), blocked.data(), cellCount, reason))
+        << reason;
 
     // Read back and truncate
     std::ifstream validFile(validPath, std::ios::binary | std::ios::ate);
@@ -121,8 +127,8 @@ TEST_F(AssetSerializationTest, NavGrid_TruncatedFileFailsGracefully)
     validFile.read(fullData.data(), fullSize);
     validFile.close();
 
-    // Truncate partway through the costs array (header is 41 bytes, costs start there)
-    size_t truncatedSize = 41 + 8; // only 8 bytes of costs instead of 64*4=256
+    // Truncate partway through the costs array (header is 53 bytes, costs start there)
+    size_t truncatedSize = 53 + 8; // only 8 bytes of costs instead of 64*4=256
     auto truncPath = m_TempDir / "truncated.navgrid";
     WriteBytes(truncPath, fullData.data(), truncatedSize);
 
@@ -171,13 +177,13 @@ TEST_F(AssetSerializationTest, NavGrid_ZeroDimensionsFails)
     auto filePath = m_TempDir / "zerodim.navgrid";
     std::ofstream file(filePath, std::ios::binary);
     file.write("NGRD", 4);
-    uint32 version = 1;
+    uint32 version = 2;
     file.write(reinterpret_cast<const char*>(&version), sizeof(version));
     uint8 gridType = 0;
     file.write(reinterpret_cast<const char*>(&gridType), 1);
     float32 cellSize = 1.0f;
     file.write(reinterpret_cast<const char*>(&cellSize), sizeof(cellSize));
-    float32 originX = 0.0f, originY = 0.0f, originZ = 0.0f;
+    float64 originX = 0.0, originY = 0.0, originZ = 0.0;
     file.write(reinterpret_cast<const char*>(&originX), sizeof(originX));
     file.write(reinterpret_cast<const char*>(&originY), sizeof(originY));
     file.write(reinterpret_cast<const char*>(&originZ), sizeof(originZ));

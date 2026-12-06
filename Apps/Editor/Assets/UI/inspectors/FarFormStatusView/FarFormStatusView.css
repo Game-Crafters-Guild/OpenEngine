@@ -1,0 +1,37 @@
+/* FarFormStatusView: the selected impostor's failure and its atlas preview. */
+
+.far-form-status {
+    flex-direction: column;
+}
+
+.far-form-preview-box {
+    flex-direction: column;
+    align-items: center;
+    margin-top: 6px;
+    margin-bottom: 6px;
+}
+
+/* The atlas is square: its frames are a grid of directions. It is 256 px, or the panel's width when the panel is
+   narrower, and always as tall as it is wide. A framed neutral plate keeps a dark atlas apart from the panel. */
+.far-form-preview {
+    width: 100%;
+    max-width: 256px;
+    max-height: 256px;
+    aspect-ratio: 1;
+    border-width: 1px;
+    border-color: var(--ui_color_border_subtle);
+    border-radius: 4px;
+    background-color: var(--ui_color_bg_field);
+}
+
+/* The caption starts where the text of the rows above starts: their horizontal padding. */
+.far-form-preview-caption {
+    align-self: stretch;
+    padding-left: 8px;
+    padding-right: 8px;
+}
+
+.far-form-preview-empty {
+    display: none;
+}
+

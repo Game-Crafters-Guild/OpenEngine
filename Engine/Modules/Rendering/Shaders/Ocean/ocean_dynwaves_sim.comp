@@ -52,7 +52,7 @@ layout(std140, set = 0, binding = 0) uniform OceanDynWavesParams
     uint  uMinimumCascade;
     uint  uMaximumCascade;
     float uShallowDepthScale;
-    uint  uResetHistory;
+    uint  uDynWavesPad0;
 
     // Embedded OceanCascadeLayoutGPU: per-LOD vec4 (xy=origin, z=texel, w=scale)
     // then a padded uint lane (LodCount + 3 pad). Cascade is the current write
@@ -84,8 +84,6 @@ float DynWaveSpeed(float gridSize)
 
 vec2 DynSamplePrevious(vec2 worldXZ, uint lod)
 {
-    if (uResetHistory != 0u)
-        return vec2(0.0);
     uint lodCount = min(uPrevCascadeMeta.x, uint(GE_OCEAN_LOD_CASCADES));
     if (lod >= lodCount)
         return vec2(0.0);

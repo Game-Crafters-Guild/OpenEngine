@@ -5,6 +5,7 @@
 // access is requalified onto the injected DepthDrawServices bundle. Records the
 // depth/shadow draws for one already-declared pass into the passed-in RGContext.
 #include "Engine/Rendering/DepthDrawRecorder.h"
+#include "Engine/Rendering/CascadeShadowCache.h"
 #include "Engine/Rendering/ParallaxReliefDepth.h"
 
 #include "Engine/Rendering/CpuDrawStreamBuilder.h"
@@ -13,16 +14,20 @@
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialBinder.h"
 #include "Engine/Rendering/MaterialSystem.h"
+#include "Engine/Rendering/MaterialVertexAnimation.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/ViewRegistry.h"
 #include "Engine/Rendering/WorldDrawBuilder.h"
+#include "Memory/ScratchScope.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
+#include "Rendering/Geometry/VertexLayoutBuilder.h"
+#include "StickyGeometryBinder.h"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory_resource>
 #include <span>
 #include <unordered_set>
 #include <utility>
@@ -42,8 +48,41 @@ namespace Engine::Renderer
 {
 using namespace ::GameEngine::Rendering;
 
+void DepthUnderDrawTracker::Mark(uint32_t viewId, uint8_t passType, uint32_t sliceIndex, DepthUnderDrawKind kind)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    DepthUnderDrawKind& marked = m_Marks.GetOrInsert(Key(viewId, passType, sliceIndex));
+    marked = std::max(marked, kind);
+}
+
+DepthUnderDrawKind DepthUnderDrawTracker::Consume(uint32_t viewId, uint8_t passType, uint32_t sliceIndex)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    const uint64_t key = Key(viewId, passType, sliceIndex);
+    const DepthUnderDrawKind* marked = m_Marks.Find(key);
+    if (marked == nullptr)
+        return DepthUnderDrawKind::None;
+    const DepthUnderDrawKind kind = *marked;
+    m_Marks.Erase(key);
+    return kind;
+}
+
+DepthUnderDrawKind DepthUnderDrawTracker::Peek(uint32_t viewId, uint8_t passType, uint32_t sliceIndex) const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    const DepthUnderDrawKind* marked = m_Marks.Find(Key(viewId, passType, sliceIndex));
+    return marked == nullptr ? DepthUnderDrawKind::None : *marked;
+}
+
 namespace
 {
+
+// True when the environment variable `name` starts with 0: a kill switch turns its feature off.
+bool EnvironmentFlagOff(const char* name)
+{
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] == '0';
+}
 // The stripped depth layout (StrippedDepthVertexFlags) without the skinning
 // streams the entry has no buffer for (DepthHeadVertexFlags adds back what a head reads).
 Rendering::VertexAttributeFlags EffectiveVertexFlagsForDepthPass(
@@ -62,43 +101,14 @@ Rendering::VertexAttributeFlags EffectiveVertexFlagsForDepthPass(
     return flags;
 }
 
-// A vertex stream a depth draw binds beyond Core and skinning, at its fixed slot
-// (VertexLayoutBuilder.h).
-struct OptionalStreamBind
+// A cascade pass marks a slice it did not fully draw; the cascade cache reads the mark at the next declare.
+void MarkUnderDraw(const DepthDrawServices& services, const DepthOnlyPassParamsRG& params, DepthUnderDrawKind kind)
 {
-    Rendering::BufferHandle Buffer{};
-    uint32_t Slot = 0;
-};
-
-// The tangent, colour and UV1..7 streams `drawVertexFlags` carries: exactly the
-// bindings the draw's pipeline declares beyond Core and skinning, so none is left
-// empty (VUID-vkCmdDrawIndexed-04007) and none is bound unread.
-struct OptionalStreamBinds
-{
-    std::array<OptionalStreamBind, 9> Items{};
-    uint32_t Count = 0;
-
-    std::span<const OptionalStreamBind> View() const { return {Items.data(), Count}; }
-};
-
-OptionalStreamBinds CollectOptionalStreamBinds(Rendering::VertexAttributeFlags drawVertexFlags,
-                                               const Rendering::MeshGPUEntryBindings& bindings)
-{
-    OptionalStreamBinds binds;
-    if (Rendering::HasFlag(drawVertexFlags, Rendering::VertexAttributeFlags::HasTangent))
-        binds.Items[binds.Count++] = {bindings.tangentVB, 1u};
-    if (Rendering::HasFlag(drawVertexFlags, Rendering::VertexAttributeFlags::HasColor))
-        binds.Items[binds.Count++] = {bindings.colorVB, 2u};
-    if (Rendering::HasFlag(drawVertexFlags, Rendering::VertexAttributeFlags::HasUV1))
-        binds.Items[binds.Count++] = {bindings.uv1VB, 3u};
-    for (uint32_t i = 0; i < bindings.extraUvVB.size(); ++i)
-    {
-        const auto uvFlag = static_cast<Rendering::VertexAttributeFlags>(
-            static_cast<uint32_t>(Rendering::VertexAttributeFlags::HasUV2) << i);
-        if (Rendering::HasFlag(drawVertexFlags, uvFlag))
-            binds.Items[binds.Count++] = {bindings.extraUvVB[i], 8u + i};
-    }
-    return binds;
+    const bool cascadePass = params.PassType == DepthPassType::ShadowCascade ||
+                             params.PassType == DepthPassType::TransmittanceCascade;
+    if (services.UnderDraw != nullptr && cascadePass)
+        services.UnderDraw->Mark(static_cast<uint32_t>(params.ViewId), static_cast<uint8_t>(params.PassType),
+                                 params.SliceIndex, kind);
 }
 
 } // namespace
@@ -131,19 +141,105 @@ std::span<const DrawCommand> NonOccludingPrepassHeads(const ViewRegistry& views,
 // way.
 bool PrepassSharedDepthEnabled()
 {
-    static const bool kEnabled = [] {
-        const char* v = std::getenv("GE_PREPASS_SHARED_DEPTH");
-        return !(v && v[0] == '0');
-    }();
+    static const bool kEnabled = !EnvironmentFlagOff("GE_PREPASS_SHARED_DEPTH");
     return kEnabled;
+}
+
+bool DepthPassOffersSharedDepth(DepthPassType passType, Rendering::VertexAttributeFlags depthVertexFlags,
+                                bool cpuDrawStream)
+{
+    // SKINNED_8 keeps the per-material prepass variant: the shared skinned VS blends only 4 of its 8 influences.
+    const bool isSkinned8Depth = Rendering::HasFlag(depthVertexFlags, Rendering::VertexAttributeFlags::HasJoints1) ||
+                                 Rendering::HasFlag(depthVertexFlags, Rendering::VertexAttributeFlags::HasWeights1);
+    // shadow_depth_shared.vert is precompiled SPIR-V with GE_INSTANCED and buffer_reference baked in: there is no
+    // compat variant of it, so under the compat profile every depth draw takes the composed per-material variant.
+    return !cpuDrawStream &&
+           (passType == DepthPassType::ShadowCascade || passType == DepthPassType::AreaShadow ||
+            passType == DepthPassType::SpotShadow || passType == DepthPassType::PointShadow ||
+            (passType == DepthPassType::Prepass && PrepassSharedDepthEnabled() && !isSkinned8Depth));
+}
+
+EntityDepthHead ChooseEntityDepthHead(const Material& material, const Rendering::MeshGPUEntry& entry,
+                                      const Rendering::MeshGPUEntryBindings& bindings, DepthPassType passType,
+                                      Rendering::MaterialKeyword passKeywords, bool cpuDrawStream)
+{
+    EntityDepthHead out{};
+    out.DepthVertexFlags = EffectiveVertexFlagsForDepthPass(entry, bindings);
+    // The color pass re-tests the prepass depth (nearer-or-equal, or Equal for a Mask head), so both need
+    // bit-exact clip positions: one camera_relative.glsl chain and invariant gl_Position. Metal keeps invariance
+    // only with MakeMetalCompileOptions at run time and MetalLibraryCompileFlags in a shipped library.
+
+    const bool sharedDepthOffered = DepthPassOffersSharedDepth(passType, out.DepthVertexFlags, cpuDrawStream);
+    const bool vertexModified = MaterialHasVertexModifier(material);
+    const Rendering::MaterialKeyword materialKeywords = material.GetVariantKey().materialKeywords;
+    out.Choice = ChooseDepthHeadPipeline(
+        passKeywords, passType, material.GetAlphaMode() == MaterialAlphaMode::Mask,
+        DepthPassRunsVertexModifier(passType, vertexModified, MaterialDeformsVertices(material)), sharedDepthOffered,
+        WritesReliefDepth(materialKeywords),
+        Rendering::HasKeyword(materialKeywords, Rendering::MaterialKeyword::SurfaceShadesAlongRay));
+    out.DrawVertexFlags = DepthHeadVertexFlags(
+        out.DepthVertexFlags, Rendering::BoundStreamVertexFlags(entry, bindings, material.IgnoresVertexColor()),
+        vertexModified, DepthPassReadsVertexColor(passType, material.GetAlphaMode()), out.Choice.Keywords);
+    return out;
+}
+
+// Asked at declaration, before the prepass records. A built pipeline leaves the device's cache only by
+// PipelineCache::Clear or InvalidateByTags (asset hot reload), ClearConcreteOnly (device rebuild) or an LRU
+// that nothing sizes.
+bool PrepassDrawsMaskHead(const Material& material, const Rendering::MeshGPUEntry& entry,
+                          const Rendering::MeshGPUEntryBindings& bindings,
+                          const Rendering::PipelineFormatKey& prepassFormats, Rendering::FrontFace winding,
+                          PipelineVariantCache& variants)
+{
+    const EntityDepthHead head = ChooseEntityDepthHead(material, entry, bindings, DepthPassType::Prepass,
+                                                       kEntityDepthPassKeywords, /*cpuDrawStream=*/false);
+    if (head.Choice.UseSharedDepth)
+        return false;
+    const PipelineVariantCache::VariantServeUnit* unit = variants.FindOrRequestPrepassVariant(
+        material, head.DrawVertexFlags, entry.topology, head.Choice.Keywords, winding);
+    return unit != nullptr && variants.EnsureConcreteWarm(material, unit->PipelineId, prepassFormats);
+}
+
+std::optional<Rendering::PipelineFormatKey> CameraPrepassFormatKey(Rendering::TextureFormat depthFormat,
+                                                                   uint32_t sampleCount)
+{
+    if (depthFormat == Rendering::TextureFormat{})
+        return std::nullopt;
+    const Rendering::RenderGraph::RGAttachmentKeyInput attachment{0u, /*IsDepth=*/true, depthFormat, sampleCount};
+    return Rendering::RenderGraph::DeriveFormatKey(&attachment, 1u, Rendering::TextureFormat{});
+}
+
+uint64_t MaskHeadId(uint32_t materialIndex, uint32_t meshIndex)
+{
+    return (static_cast<uint64_t>(materialIndex) << 32) | meshIndex;
+}
+
+FlatSet<uint64_t> MaskHeadsTestingPrepassCoverage(std::span<const WorldDrawBuilder::BatchKey> keys,
+                                                  ReliefDepthSource source, const Rendering::MeshGPURegistry& meshes,
+                                                  PipelineVariantCache& variants,
+                                                  const Rendering::PipelineFormatKey& prepassFormats,
+                                                  Rendering::FrontFace winding)
+{
+    FlatSet<uint64_t> heads;
+    for (const WorldDrawBuilder::BatchKey& key : keys)
+    {
+        const Material* material = key.material;
+        if (!material ||
+            !ColorTestsPrepassCoverage(material->GetVariantKey().materialKeywords, material->GetAlphaMode(), source,
+                                       material->GetDepthTestOverride().value_or(true)))
+            continue;
+        const Rendering::MeshGPUEntry* entry = meshes.Find(key.mesh);
+        Rendering::MeshGPUEntryBindings bindings{};
+        if (entry && meshes.TryGetDrawableBindings(*entry, bindings) &&
+            PrepassDrawsMaskHead(*material, *entry, bindings, prepassFormats, winding, variants))
+            heads.Insert(MaskHeadId(key.materialIndex, key.meshIndex));
+    }
+    return heads;
 }
 
 bool ParallaxDepthOffsetEnabled()
 {
-    static const bool kEnabled = [] {
-        const char* v = std::getenv("GE_PARALLAX_DEPTH_OFFSET");
-        return !(v && v[0] == '0');
-    }();
+    static const bool kEnabled = !EnvironmentFlagOff("GE_PARALLAX_DEPTH_OFFSET");
     return kEnabled;
 }
 
@@ -179,23 +275,11 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
         : motionPass        ? services.DrawBuilder.GetDeformingBatchKeys(params.ViewId)
                             : services.DrawBuilder.GetBatchKeys(params.ViewId);
 
-    // Depth-only passes need only the Instanced keyword (GPU-driven vertex
-    // fetch); lighting keywords are fragment-stage only. Narrowed at EXEC,
-    // after every declaration ran — the world arm refreshes the per-view map
-    // during declaration, so this sees the current pipeline's keywords even
-    // on pipeline-(re)load frames (old-arm parity).
     const auto* passView = services.Views.FindPerView(params.ViewId);
-    const MaterialKeyword passKeywords =
-        DepthPassKeywords(passView ? passView->WorldPassKeywords : std::nullopt);
+    // Every entity head draws through the instanced fetch, whatever the view's world pass recorded this frame.
+    const MaterialKeyword passKeywords = kEntityDepthPassKeywords;
 
-    // Same passInstanceIndex encoding as the old arm: passType in the high 16
-    // bits so the prepass doesn't collide with cascade 0 in MaterialBinder's
-    // per-pass descriptor cache (the terrain-flickers-black bug class).
-    const uint32_t passInstanceIndex =
-        (static_cast<uint32_t>(params.PassType) << 16) |
-        ((params.PassType == DepthPassType::ShadowCascade ||
-          params.PassType == DepthPassType::PointShadow ||
-          params.PassType == DepthPassType::TransmittanceCascade) ? params.CascadeIndex : 0u);
+    const uint32_t passInstanceIndex = DepthPassInstanceIndex(params);
     // Contributor draws (CBT terrain in the camera prepass, terrain grass in the non-occluding
     // prepass, registered depth producers in the light-space passes) carry their own pinned
     // depth pipelines.
@@ -233,61 +317,18 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
     uint8_t cascadeIdx = Rendering::GPUDrawStreamBuilder::kCascadeIndexNone;
     if (params.PassType == DepthPassType::ShadowCascade ||
         params.PassType == DepthPassType::TransmittanceCascade)
-        cascadeIdx = static_cast<uint8_t>(params.CascadeIndex);
+        cascadeIdx = static_cast<uint8_t>(params.SliceIndex);
     else if (params.PassType == DepthPassType::AreaShadow)
         cascadeIdx = kAreaShadowCullingIndex;
     else if (params.PassType == DepthPassType::SpotShadow)
         cascadeIdx = kSpotShadowCullingIndex;
     else if (params.PassType == DepthPassType::PointShadow)
-        cascadeIdx = PointShadowCullingIndex(params.CascadeIndex);
+        cascadeIdx = PointShadowCullingIndex(params.SliceIndex);
 
-    // Exec→declare under-draw feedback (cascade static-shadow cache): every
-    // silent skip path below that drops draws the always-render pipeline would
-    // simply re-record next frame marks this slice, so the NEXT declare treats
-    // the committed render as dirty instead of a settled skip baseline (the
-    // async pipeline/material publish gates, missing mesh entries, the stale-
-    // survivor walk-skip that already CLEARED the layer). The semantic filters
-    // (alpha-blend / transmission-depth split, draw-range-invalid for a class
-    // with no slice in this cascade) deliberately do NOT mark — they fire in
-    // steady state and their output IS the correct content. Only the cascade
-    // families mark; they are the only consumers.
-    const bool trackUnderDraw =
-        services.UnderDraw != nullptr &&
-        (params.PassType == DepthPassType::ShadowCascade ||
-         params.PassType == DepthPassType::TransmittanceCascade);
-    auto markUnderDraw = [&]()
-    {
-        if (trackUnderDraw)
-            services.UnderDraw->Mark(static_cast<uint32_t>(params.ViewId),
-                                     static_cast<uint8_t>(params.PassType),
-                                     params.CascadeIndex);
-    };
-
-    // M2a batch-walk early-out. Recording is O(view batch keys): every shadow
-    // depth pass re-resolves PSOs, rebuilds the descriptor table (BeginPass), and
-    // records one indirect draw per key regardless of how many instances the GPU
-    // cull left alive for THIS face/cascade — the dominant CPU cost of a
-    // near-empty point face (design §1.3: ~1.7 ms CPU / face, resolution-
-    // independent). Skip the whole walk when a prior frame's survivor count for
-    // this shadow slice was zero: an empty slice's correct output is the
-    // cleared-far layer the pass's RGLoadOp::Clear already produced, so skipping
-    // is output-identical in steady state. Guard rails: only the opaque shadow
-    // families early-out — the main-view depth prepass is never empty, and
-    // TransmittanceCascade is left out CONSERVATIVELY, not for a coverage gap: its
-    // glass IS counted in the shared cascade slot's passedCasters, which sums
-    // every instance that passed the cull (the opaque/glass split only happens
-    // later at record via the transmission-depth-filter), so passedCasters==0
-    // means the tint pass is empty too — TC could legally join this early-out
-    // later. Only with no contributor depth commands (terrain/ocean casters aren't
-    // in the survivor stat); never on the unknown sentinel (fail-safe: record).
-    // The survivor count is a stall-free, fence-gated readback (no GPU->CPU sync
-    // on the frame path) and can be up to frames-in-flight (3) stale, so a caster
-    // crossing into an emptied face's light frustum shows its shadow up to a few
-    // frames late, then self-heals. Force off with GE_SHADOW_WALK_EARLYOUT=0.
-    static const bool kShadowWalkEarlyOut = [] {
-        const char* v = std::getenv("GE_SHADOW_WALK_EARLYOUT");
-        return !(v && v[0] == '0');
-    }();
+    // Walk-skip: when the previous frame's GPU cull left no caster in an opaque shadow slice, keep the layer
+    // the pass cleared and skip the draw walk. Contributor commands and an unknown count force the walk.
+    // GE_SHADOW_WALK_EARLYOUT=0 turns the skip off.
+    static const bool kShadowWalkEarlyOut = !EnvironmentFlagOff("GE_SHADOW_WALK_EARLYOUT");
     const bool isOpaqueShadowSlice =
         params.PassType == DepthPassType::ShadowCascade ||
         params.PassType == DepthPassType::AreaShadow ||
@@ -305,12 +346,10 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
             LogMeshPassDiagnostic("depth", "walk-skip-empty-slice", params.ViewId,
                                   entityKeys.size(), depthCommands.size(),
                                   services.Streams->GetRangeCount());
-            // The survivor readback is up to frames-in-flight stale — an object
-            // that just entered this slice would be invisible here while the
-            // pass already cleared the layer. Under-draw mark keeps the static
-            // cache from settling on the cleared layer (a steadily-empty slice
-            // simply re-renders every frame, exactly like always-render).
-            markUnderDraw();
+            // The count is the previous frame's: a caster that entered since is
+            // not drawn. The cascade cache re-renders an EmptySlice slot until
+            // its inputs are still, then keeps the cleared layer.
+            MarkUnderDraw(services, params, DepthUnderDrawKind::EmptySlice);
             return;
         }
     }
@@ -333,42 +372,25 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
 
     ComposedPCInstanced pcInst{};
 
-    // GE_DRAW_ATTRIBUTION: indirect-count draws this pass issued (per-group
-    // under consolidation).
+    // GE_DRAW_ATTRIBUTION: the draws this pass issued. The GPU stream issues one for each indirect-count segment, the
+    // CPU draw stream one for each batch.
     uint32_t attribDrawsIssued = 0;
+    // The command slots this pass's indirect-count draws reserve, added to the app frame at scope exit.
+    Rendering::IndirectSlotStats::Tally slotTally(services.Streams ? &services.Streams->IndirectSlots() : nullptr,
+                                                  DepthPassTag(params.PassType), static_cast<uint32_t>(params.ViewId),
+                                                  cascadeIdx, static_cast<uint8_t>(params.Phase));
 
-    // Draw consolidation. Non-empty span = the scatter published grouped
-    // ranges: recordEntityBatch looks up by pool group, and the WALKS below
-    // dedup draws on the RESOLVED (lookup classKey, group) pair — one indirect
-    // draw per range, whichever key reaches it first. Empty = per-bucket path,
-    // no dedup (keys are already unique per range there).
+    // A filled span keys the GPU ranges on the pool group; an empty span keys them on the mesh.
+    // The walk draws each GPU range one time. On the CPU draw stream, each batch draws its own instance list.
     const std::span<const uint32_t> meshGroups = services.MeshPoolGroups;
-    std::unordered_set<uint64_t> drawnStreamRanges;
-    if (!meshGroups.empty())
+    // The walk's dedup set takes its memory from this scope: once the thread's
+    // scratch arena is warm, it makes no heap request.
+    Memory::ScratchScope scratch;
+    std::pmr::unordered_set<uint64_t> drawnStreamRanges{&scratch.Resource()};
+    if (!services.CpuDrawStream)
         drawnStreamRanges.reserve(entityKeys.size());
 
-    Rendering::BufferHandle boundVbSlot[6]{};
-    Rendering::BufferHandle boundIb{};
-    Rendering::IndexType    boundIbType = Rendering::IndexType::Uint16;
-    bool                    boundIbInit = false;
-    auto setVbSticky = [&](Rendering::BufferHandle want, uint32_t slot)
-    {
-        if (want.IsValid() && (slot >= 6 || boundVbSlot[slot] != want))
-        {
-            cmd->SetVertexBuffer(want, slot);
-            if (slot < 6) boundVbSlot[slot] = want;
-        }
-    };
-    auto setIbSticky = [&](Rendering::BufferHandle want, Rendering::IndexType type)
-    {
-        if (want.IsValid() && (!boundIbInit || boundIb != want || boundIbType != type))
-        {
-            cmd->SetIndexBuffer(want, type);
-            boundIb     = want;
-            boundIbType = type;
-            boundIbInit = true;
-        }
-    };
+    StickyGeometryBinder geometryBinder(*cmd);
 
     // `lookup` arrives resolved by the walk, so the walk-level range dedup and
     // the range lookup here key on the SAME axes by construction.
@@ -385,7 +407,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                 false, 0ull, kInstGpuInstancesAddr,
                 services.Device ? services.Device->GetCapabilities().supportsBufferDeviceAddress : false,
                 services.Streams ? services.Streams->GetRangeCount() : 0u);
-            markUnderDraw(); // async material publish gap — heals next frames
+            MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // async material publish gap — heals next frames
             return;
         }
         const auto* entry = meshRegistry.Find(key.mesh);
@@ -398,7 +420,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                 false, 0ull, kInstGpuInstancesAddr,
                 services.Device ? services.Device->GetCapabilities().supportsBufferDeviceAddress : false,
                 services.Streams ? services.Streams->GetRangeCount() : 0u);
-            markUnderDraw(); // mesh upload in flight — heals next frames
+            MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // mesh upload in flight — heals next frames
             return;
         }
         Rendering::MeshGPUEntryBindings entryBindings{};
@@ -412,7 +434,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                 false, 0ull, kInstGpuInstancesAddr,
                 services.Device ? services.Device->GetCapabilities().supportsBufferDeviceAddress : false,
                 services.Streams ? services.Streams->GetRangeCount() : 0u);
-            markUnderDraw(); // buffer not resident yet — heals next frames
+            MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // buffer not resident yet — heals next frames
             return;
         }
         const DepthPassMaterialFilter filter = FilterDepthPassMaterial(
@@ -433,46 +455,11 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
             return;
         }
 
-        const auto depthVertexFlags = EffectiveVertexFlagsForDepthPass(*entry, entryBindings);
-        // The prepass additionally requires bit-exact clip positions against the
-        // color pass (a GreaterOrEqual-gated re-write of re-shade) — guaranteed by
-        // the shared camera_relative.glsl position chain plus invariant
-        // gl_Position on both shaders (prepass-collapse-2026-07-24). SKINNED_8
-        // meshes keep the per-material variant in the prepass: the shared skinned
-        // VS blends only 4 influences and would diverge from the color pass.
-        const bool isSkinned8Depth =
-            Rendering::HasFlag(depthVertexFlags,
-                               Rendering::VertexAttributeFlags::HasJoints1)
-            || Rendering::HasFlag(depthVertexFlags,
-                                  Rendering::VertexAttributeFlags::HasWeights1);
-        // shadow_depth_shared.vert is precompiled SPIR-V with GE_INSTANCED and
-        // buffer_reference baked in — there is no compat variant of it, so under
-        // the compat profile every depth draw must take the composed
-        // per-material variant, which routes through instance_io.glsl.
-        const bool sharedDepthOffered =
-            !services.CpuDrawStream &&
-            (params.PassType == DepthPassType::ShadowCascade ||
-             params.PassType == DepthPassType::AreaShadow ||
-             params.PassType == DepthPassType::SpotShadow ||
-             params.PassType == DepthPassType::PointShadow ||
-             (params.PassType == DepthPassType::Prepass && PrepassSharedDepthEnabled() &&
-              !isSkinned8Depth));
-        const bool vertexModified =
-            Rendering::HasKeyword(material->GetVariantKey().materialKeywords,
-                                  Rendering::MaterialKeyword::HasVertexMod)
-            || Rendering::HasKeyword(material->GetVariantKey().materialKeywords,
-                                     Rendering::MaterialKeyword::HasVertexOutputMod);
-        const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
-            passKeywords, params.PassType,
-            material->GetAlphaMode() == MaterialAlphaMode::Mask, vertexModified,
-            sharedDepthOffered, WritesReliefDepth(material->GetVariantKey().materialKeywords));
-        const Rendering::VertexAttributeFlags drawVertexFlags = DepthHeadVertexFlags(
-            depthVertexFlags,
-            Rendering::BoundStreamVertexFlags(*entry, entryBindings, material->IgnoresVertexColor()),
-            vertexModified,
-            DepthPassReadsVertexColor(params.PassType, material->GetAlphaMode()),
-            head.Keywords);
-        const OptionalStreamBinds optionalStreams = CollectOptionalStreamBinds(drawVertexFlags, entryBindings);
+        const EntityDepthHead depthHead = ChooseEntityDepthHead(*material, *entry, entryBindings, params.PassType,
+                                                                passKeywords, services.CpuDrawStream != nullptr);
+        const Rendering::VertexAttributeFlags depthVertexFlags = depthHead.DepthVertexFlags;
+        const DepthSegmentPipelineChoice& head = depthHead.Choice;
+        const Rendering::VertexAttributeFlags drawVertexFlags = depthHead.DrawVertexFlags;
         const Rendering::CullModeFlags depthCullMode = material->IsDoubleSided()
             ? static_cast<Rendering::CullModeFlags>(Rendering::CullModeFlagBits::None)
             : services.CullMode;
@@ -538,11 +525,8 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
             return rd;
         };
 
-        // Compatibility profile: replay the frame's CPU-built instance list as
-        // ONE direct instanced draw per batch. Shadow families read the caster
-        // set —
-        // the GPU scatter applies that flag test per record, and without it a
-        // non-casting instance would start casting here.
+        // Compatibility profile: one direct instanced draw for each batch, from the frame's CPU instance list. A shadow
+        // pass reads the caster set: without it, an instance that casts no shadow casts here.
         if (services.CpuDrawStream)
         {
             const bool shadowFamily = params.PassType == DepthPassType::ShadowCascade
@@ -568,18 +552,11 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                     "depth", "depth-pipeline-invalid", params.ViewId,
                     key.materialIndex, key.meshIndex, false, false, 0ull,
                     kInstGpuInstancesAddr, false, 0u);
-                markUnderDraw(); // async depth-variant publish gate — heals on publish
+                MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // async depth-variant publish gate — heals on publish
                 return;
             }
 
-            setVbSticky(entryBindings.coreVB,    0);
-            for (const OptionalStreamBind& stream : optionalStreams.View())
-                setVbSticky(stream.Buffer, stream.Slot);
-            setVbSticky(entryBindings.jointsVB,  4);
-            setVbSticky(entryBindings.weightsVB, 5);
-            setVbSticky(entryBindings.joints1VB,  6);
-            setVbSticky(entryBindings.weights1VB, 7);
-            setIbSticky(entryBindings.indexBuffer, static_cast<IndexType>(entry->indexType));
+            geometryBinder.BindMesh(drawVertexFlags, entryBindings);
 
             // The batch's offset into the view's CompatInstanceList rides the
             // push constant instance_io.glsl's compat branch adds
@@ -600,7 +577,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                     "depth", "material-bind-invalid", params.ViewId,
                     key.materialIndex, key.meshIndex, false, false, 0ull,
                     kInstGpuInstancesAddr, false, 0u);
-                markUnderDraw(); // bind-time publish gate — heals on publish
+                MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // bind-time publish gate — heals on publish
                 return;
             }
 
@@ -621,7 +598,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                 false, false, 0ull, kInstGpuInstancesAddr,
                 services.Device ? services.Device->GetCapabilities().supportsBufferDeviceAddress : false,
                 services.Streams ? services.Streams->GetRangeCount() : 0u);
-            markUnderDraw(); // scatter pipeline still compiling — heals next frames
+            MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // scatter pipeline still compiling — heals next frames
             return;
         }
         const Rendering::GPUDrawStreamBuilder::BatchDrawRange drawRange =
@@ -661,14 +638,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
         Engine::Renderer::DrawBindings drawBindings{};
         drawBindings.PushConstants = pcBytes;
 
-        setVbSticky(entryBindings.coreVB,    0);
-        for (const OptionalStreamBind& stream : optionalStreams.View())
-            setVbSticky(stream.Buffer, stream.Slot);
-        setVbSticky(entryBindings.jointsVB,  4);
-        setVbSticky(entryBindings.weightsVB, 5);
-        setVbSticky(entryBindings.joints1VB,  6);
-        setVbSticky(entryBindings.weights1VB, 7);
-        setIbSticky(entryBindings.indexBuffer, static_cast<IndexType>(entry->indexType));
+        geometryBinder.BindMesh(drawVertexFlags, entryBindings);
 
         // Draw one parity segment with the depth pipeline compiled for its
         // winding. The mesh registry's index buffer + push constants are shared;
@@ -695,7 +665,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                     true, true, slotIndirectionBda, kInstGpuInstancesAddr,
                     services.Device->GetCapabilities().supportsBufferDeviceAddress,
                     services.Streams->GetRangeCount());
-                markUnderDraw(); // async depth-variant publish gate — heals on publish
+                MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // async depth-variant publish gate — heals on publish
                 return;
             }
             const auto resolvedPipe = binder.BindMaterialForDraw(
@@ -709,7 +679,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                     true, true, slotIndirectionBda, kInstGpuInstancesAddr,
                     services.Device->GetCapabilities().supportsBufferDeviceAddress,
                     services.Streams->GetRangeCount());
-                markUnderDraw(); // bind-time publish gate — heals on publish
+                MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // bind-time publish gate — heals on publish
                 return;
             }
             PushMeshDrawIssuedDiagnostic(
@@ -724,19 +694,19 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                 cmdOffset,
                 countOffset);
             ++attribDrawsIssued;
+            slotTally.Add(maxDrawCount);
         };
 
-        // Segments(): heads AND crossfade tails — the same set the colour pass
-        // issues. A fading instance has no head record, so the tail is its only
-        // presence; drawing it here through the shared dither is what puts its
-        // depth in front of every pre-world consumer (GTAO, SDSM, cluster
-        // bounds) while keeping the two levels on disjoint pixels, so neither
-        // z-kills the other. Only a camera slice publishes a tail, so a
-        // light-space pass (the shadow families, the glass tint cascade) yields
-        // heads alone; the assert holds the draw side to
-        // DepthPassDrawsCrossfadeTails, the rule the warm-up follows.
+        // Segments() yields heads and crossfade tails, as the colour pass draws them: a fading instance's tail is its
+        // only depth for pre-world consumers, and the shared dither keeps the two levels on disjoint pixels. Only a
+        // camera slice has tails (DepthPassDrawsCrossfadeTails); a kept cascade draws one caster class's heads.
         const Rendering::FrontFace baseWinding = services.FrontFace;
-        for (const auto& sd : drawRange.Segments())
+        const auto segments = params.DrawnCasterClass ? drawRange.ClassSegments(*params.DrawnCasterClass)
+                                                      : drawRange.Segments();
+        // A valid range of a slice that splits caster classes has class segments. Without them a kept cascade's
+        // pass draws nothing: its slice registration and its declare disagree on the kept cascade.
+        assert(!params.DrawnCasterClass || segments.count > 0);
+        for (const auto& sd : segments)
         {
             assert(!sd.crossfading || DepthPassDrawsCrossfadeTails(params.PassType));
             issueSegment(sd.mirrored ? Rendering::FlipWinding(baseWinding) : baseWinding,
@@ -752,8 +722,8 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
         if (!resolvedPipe.IsValid())
             return;
 
-        setVbSticky(dc.Geometry.AltGeom.VB, 0);
-        setIbSticky(dc.Geometry.AltGeom.IB, dc.Geometry.AltGeom.IndexType);
+        geometryBinder.BindVertexBuffer(dc.Geometry.AltGeom.VB, Rendering::VertexBinding::Core);
+        geometryBinder.BindIndexBuffer(dc.Geometry.AltGeom.IB, dc.Geometry.AltGeom.IndexType);
 
         Rendering::PipelineHandle bound{};
         if (dc.Material)
@@ -780,6 +750,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
                 dc.IndirectStride,
                 dc.IndirectCommandOffset,
                 dc.IndirectCountOffset);
+            slotTally.Add(dc.IndirectMaxDrawCount);
         }
         else if (dc.SubDraws.empty())
         {
@@ -796,117 +767,32 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
         }
     };
 
-    // Opaque shadow passes collapse shared-depth-eligible casters: every
-    // eligible material of a (mesh, side) drew into ONE class-sentinel range on
-    // the GPU, so the consumer issues ONE draw per distinct (meshIndex,
-    // double-sided) pair with the shared-depth PSO for that cull mode (a
-    // representative material binds it — the depth pipeline is material-
-    // independent). Material-dependent casters (alpha-test / vertex-mod /
-    // transmissive / blend) keep their per-(mat, mesh) draw. TransmittanceCascade
-    // draws only glass (dependent), and the depth prepass / main view keep their
-    // per-(colorClass, mesh) ranges in lockstep with the color pass — the
-    // prepass substitutes only the PSO for eligible draws (ChooseDepthHeadPipeline),
-    // never the range keying (prepass-collapse-2026-07-24 §3.3 covers why).
-    // The collapse is a property of the scatter's class-sentinel ranges: one
-    // range holds every eligible material of a (mesh, side). The compat CPU
-    // runs are keyed per (materialIndex, meshIndex), so collapsing there would
-    // silently drop every non-representative material's instances.
-    const bool collapseEligibleCasters =
-        !services.CpuDrawStream &&
-       (params.PassType == DepthPassType::ShadowCascade ||
-        params.PassType == DepthPassType::AreaShadow ||
-        params.PassType == DepthPassType::SpotShadow ||
-        params.PassType == DepthPassType::PointShadow);
-    // The axes a key's range was published under for THIS pass. Shadow slices
-    // (cascadeIdx != None) publish shared-depth-eligible casters under a
-    // per-side class sentinel — every eligible material of a (mesh, side)
-    // collapsed into one range — while material-dependent casters keep their
-    // class-id range; the cascade=None main-view depth prepass SHARES the
-    // color table and keys on colorClassId in lockstep with the color pass
-    // (P2-b), so its depth class is never consulted. The mesh axis is the pool
-    // group when consolidation is active, else the meshIndex; absent groups
-    // (dead mesh rows / failed allocations) are skipped by the walks below —
-    // their instances self-reject GPU-side. A live key over an absent row is a
-    // guard-fail: the per-bucket path would land in a MARKING guard
-    // (entry-missing / mesh-not-drawable), so the skip marks under-draw too
-    // — a cached cascade must never settle on it (per-bucket parity).
-    auto lookupOf = [&](const WorldDrawBuilder::BatchKey& key,
-                        Rendering::MaterialDepthClass cls) -> DrawStreamLookupKey
-    {
-        return ResolveDrawStreamLookupKey(key, cascadeIdx, cls, meshGroups);
-    };
-    // Walk-level range dedup (consolidation only): several keys can resolve to
-    // one (lookup classKey, group) range — the class sentinels collapse
-    // materials, the group axis collapses meshes. First key to resolve a range
-    // is its representative; consume-on-attempt (a representative skipped by a
-    // guard inside recordEntityBatch drops the range for one frame — the same
-    // self-healing semantics as an unpopulated range, and the same hoisted
-    // position the color pass ships). Hoisting the dedup ABOVE the content
-    // guards is exact for the semantic filters (alpha mode / transmission ride
-    // the class signature, so every key of a class resolves them identically)
-    // and representative-only for the async-content guards (mesh-entry /
-    // index-buffer): those still mark under-draw when the representative
-    // trips them, and dead rows are caught per-key by the absent-group mark
-    // above — the non-representative walk skips cost no coverage the cache
-    // could settle on.
-    auto claimStreamRange = [&](const DrawStreamLookupKey& lookup) -> bool
-    {
-        if (meshGroups.empty())
-            return true; // per-bucket path: keys are already unique per range
-        const uint64_t drawKey = (static_cast<uint64_t>(lookup.classKey) << 24) | lookup.meshKey;
-        return drawnStreamRanges.insert(drawKey).second;
-    };
-
     const DrawProducerRegistry::ScopeNameTable& producerNames = DrawProducerRegistry::ScopeNames();
     if (runEntityDraws)
+    {
         c.SetProfilerScope(producerNames[DrawProducerRegistry::kInstances].data());
-    if (runEntityDraws && !collapseEligibleCasters)
-    {
+        // A light-space pass keys each shared-depth-eligible caster on the sentinel of its side: the eligible
+        // materials of one (mesh, side) share one range and the shared depth pipeline. A pass with cascade None keys
+        // on the color class, in step with the color pass (prepass-collapse-2026-07-24).
         for (const auto& key : entityKeys)
         {
-            // The prepass never remaps to sentinels (cascadeIdx None); the
-            // TransmittanceCascade walk resolves the class like the cascades.
-            const DrawStreamLookupKey lookup = lookupOf(
-                key, cascadeIdx == Rendering::GPUDrawStreamBuilder::kCascadeIndexNone
-                         ? Rendering::MaterialDepthClass::MaterialDependent
-                         : services.Materials.GetMaterialDepthClass(key.materialIndex));
+            // Cascade None (the camera prepass and the deforming-motion pass) keeps the color class; a light-space
+            // pass resolves the depth class.
+            const Rendering::MaterialDepthClass depthClass =
+                cascadeIdx == Rendering::GPUDrawStreamBuilder::kCascadeIndexNone
+                    ? Rendering::MaterialDepthClass::MaterialDependent
+                    : services.Materials.GetMaterialDepthClass(key.materialIndex);
+            const DrawStreamLookupKey lookup = ResolveDrawStreamLookupKey(key, cascadeIdx, depthClass, meshGroups);
             if (!meshGroups.empty() && lookup.meshKey == Rendering::MeshPoolGroupPlan::kAbsentGroup)
             {
-                markUnderDraw(); // absent row under a live key — heals next frames
+                MarkUnderDraw(services, params, DepthUnderDrawKind::MissedDraws); // absent row under a live key — heals next frames
                 continue;
             }
-            if (!claimStreamRange(lookup))
-                continue;
-            recordEntityBatch(key, lookup);
-        }
-    }
-    else if (runEntityDraws)
-    {
-        std::unordered_set<uint64_t> drawnEligible; // (meshIndex << 1) | doubleSidedBit
-        for (const auto& key : entityKeys)
-        {
-            const Rendering::MaterialDepthClass cls = services.Materials.GetMaterialDepthClass(key.materialIndex);
-            const DrawStreamLookupKey lookup = lookupOf(key, cls);
-            if (!meshGroups.empty() && lookup.meshKey == Rendering::MeshPoolGroupPlan::kAbsentGroup)
-            {
-                markUnderDraw(); // absent row under a live key — heals next frames
-                continue;
-            }
-            if (cls == Rendering::MaterialDepthClass::MaterialDependent)
-            {
-                if (!claimStreamRange(lookup))
-                    continue;
-                recordEntityBatch(key, lookup);
-                continue;
-            }
-            const uint64_t dsBit =
-                (cls == Rendering::MaterialDepthClass::EligibleDoubleSided) ? 1u : 0u;
-            const uint64_t dedupKey = (static_cast<uint64_t>(key.meshIndex) << 1) | dsBit;
-            if (!drawnEligible.insert(dedupKey).second)
-                continue; // this (mesh, side) class group already drew its sentinel range
-            // Under consolidation the walk dedup additionally collapses
-            // (sentinel, group) across meshes.
-            if (!claimStreamRange(lookup))
+            // The first key that resolves a GPU range draws it. The set keeps the range when a guard then skips that
+            // key: the alpha and transmission filters skip every key of one range alike, and a content guard marks the
+            // under-draw. The CPU draw stream has an instance list for each (material, mesh) batch, so every key draws.
+            const uint64_t rangeKey = (static_cast<uint64_t>(lookup.classKey) << 24) | lookup.meshKey;
+            if (!services.CpuDrawStream && !drawnStreamRanges.insert(rangeKey).second)
                 continue;
             recordEntityBatch(key, lookup);
         }
@@ -925,18 +811,7 @@ void RecordDepthOnlyPass(Rendering::RenderGraph::RGContext& c,
 
     if (DrawAttributionEnabled())
     {
-        const char* attribTag = "depth-prepass";
-        switch (params.PassType)
-        {
-        case DepthPassType::ShadowCascade:        attribTag = "depth-cascade"; break;
-        case DepthPassType::AreaShadow:           attribTag = "depth-area"; break;
-        case DepthPassType::SpotShadow:           attribTag = "depth-spot"; break;
-        case DepthPassType::PointShadow:          attribTag = "depth-point"; break;
-        case DepthPassType::TransmittanceCascade: attribTag = "depth-tint"; break;
-        case DepthPassType::DeformationMotion:    attribTag = "deformation-motion"; break;
-        default: break;
-        }
-        LogDrawAttribution(attribTag, params.ViewId, entityKeys.size(), attribDrawsIssued,
+        LogDrawAttribution(DepthPassTag(params.PassType), params.ViewId, entityKeys.size(), attribDrawsIssued,
                            pass.PipelineBinds, pass.DescriptorBinds, !meshGroups.empty(),
                            0u /* group census logged by the color pass */);
     }

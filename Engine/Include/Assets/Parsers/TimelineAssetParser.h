@@ -1,14 +1,14 @@
 #pragma once
 
 #include "Assets/ParserRegistry.h"
-#include "Assets/TimelineAsset.h"
+#include "Animation/TimelineAsset.h"
 
 namespace GameEngine
 {
 
 // Timeline Asset Parser — handles .timeline JSON documents (composite multi-track timelines).
 // Mirrors MaterialAssetParser: the parser only constructs the asset; AssetManager calls
-// Asset::Load() afterwards, which performs the actual JSON read.
+// Asset::Load() afterwards, which reads and compiles the file.
 class TimelineAssetParser final : public AssetParser
 {
 public:
@@ -20,7 +20,7 @@ public:
     {
         try
         {
-            auto asset = std::make_shared<TimelineAsset>(metadata.Guid, metadata.Path);
+            auto asset = std::make_shared<Animation::TimelineAsset>(metadata.Guid, metadata.Path);
             return AssetParseResult(asset);
         }
         catch (const std::exception& e)

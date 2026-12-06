@@ -15,14 +15,12 @@
 
 [entity id="e_sun"]
 Light.type = 0
-Light.color = (1, 0.96, 0.9)
 Light.intensity = 1e+05
 Light.intensityUnit = Lux
 Light.castsLight = true
 Light.castsShadows = true
 Name.value = "Sun"
 Transform.position = (0, 10, 0)
-Transform.rotation = (0.2686, 0.4776, 0, 0.8365)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_ambient"]

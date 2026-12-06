@@ -9,6 +9,8 @@
 #include "ECS/Entity.h"
 #include "EditorChangeNotifications.h"
 #include "MarkupECS/MarkupService.h"
+#include "Scene/SceneDocumentManager.h"
+#include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <gtest/gtest.h>
@@ -18,9 +20,33 @@ using Components::Markup;
 using Components::MarkupAuthor;
 using MarkupECS::MarkupService;
 
-TEST(MarkupNotesEditCommand, ACommentAndAStatusChangeUndoAndRedoAsOneStepEach)
+namespace
 {
-    MarkupService::Initialize();
+
+class MarkupNotesEditCommandTest : public ::testing::Test
+{
+  protected:
+    void SetUp() override
+    {
+        m_OwnsMarkups = !MarkupService::IsInitialized();
+        if (m_OwnsMarkups)
+            MarkupService::Initialize();
+    }
+
+    void TearDown() override
+    {
+        if (m_OwnsMarkups)
+            MarkupService::Shutdown();
+    }
+
+  private:
+    bool m_OwnsMarkups = false;
+};
+
+} // namespace
+
+TEST_F(MarkupNotesEditCommandTest, ACommentAndAStatusChangeUndoAndRedoAsOneStepEach)
+{
     ECS::World world;
     Editor::EditorChangeNotifications notifications;
     Editor::UndoRedoService undo;
@@ -53,13 +79,11 @@ TEST(MarkupNotesEditCommand, ACommentAndAStatusChangeUndoAndRedoAsOneStepEach)
     }, {}));
     undo.Undo();
     EXPECT_EQ(service.FindNotes(world, lake)->Entries.size(), 1u);
-    MarkupService::Shutdown();
 }
 
 // The edit announces its Markup commit inside its own step, so a record the commit writes joins that step.
-TEST(MarkupNotesEditCommand, TheCommitIsAnnouncedInsideTheEditStep)
+TEST_F(MarkupNotesEditCommandTest, TheCommitIsAnnouncedInsideTheEditStep)
 {
-    MarkupService::Initialize();
     ECS::World world;
     Editor::EditorChangeNotifications notifications;
     Editor::UndoRedoService undo;
@@ -76,14 +100,12 @@ TEST(MarkupNotesEditCommand, TheCommitIsAnnouncedInsideTheEditStep)
     }, {}));
     EXPECT_TRUE(announcedInStep);
     EXPECT_EQ(undo.GetUndoCount(), 1u);
-    MarkupService::Shutdown();
 }
 
 // A new tag name the edit added leaves the vocabulary on undo and returns on redo, and the
 // vocabulary is saved each time.
-TEST(MarkupNotesEditCommand, ATagNameTheEditAddedLeavesTheVocabularyOnUndo)
+TEST_F(MarkupNotesEditCommandTest, ATagNameTheEditAddedLeavesTheVocabularyOnUndo)
 {
-    MarkupService::Initialize();
     ECS::World world;
     Editor::EditorChangeNotifications notifications;
     Editor::UndoRedoService undo;
@@ -112,5 +134,59 @@ TEST(MarkupNotesEditCommand, ATagNameTheEditAddedLeavesTheVocabularyOnUndo)
     ASSERT_NE(service.FindTag("Brigde"), MarkupService::kInvalidTag);
     EXPECT_EQ(service.FindNotes(world, lake)->Tags, std::vector<uint32>{service.FindTag("Brigde")});
     EXPECT_EQ(saves, 3);
-    MarkupService::Shutdown();
+}
+
+TEST_F(MarkupNotesEditCommandTest, TheRecordedCommentOwnsItsSceneRevision)
+{
+    ECS::World world;
+    Editor::EditorChangeNotifications notifications;
+    Editor::UndoRedoService undo;
+    Editor::SceneDocumentManager document;
+    const auto entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Markup{});
+    auto& service = MarkupService::Get();
+    ASSERT_TRUE(service.BeginMarkup(world, entity, MarkupAuthor::User, 10));
+    document.SetWorld(&world);
+    document.SetUndoRedoService(&undo);
+    document.SetChangeNotifications(&notifications);
+    document.MarkClean();
+
+    ASSERT_TRUE(Editor::CommitMarkupNotesEdit(world, entity, &undo, &notifications, "Add Mark-up Comment",
+        [&]() { return service.AddComment(world, entity, MarkupAuthor::User, 20, "Keep the shore"); }, {}));
+    EXPECT_TRUE(document.IsDirty());
+    undo.Undo();
+    EXPECT_FALSE(document.IsDirty());
+    undo.Redo();
+    document.MarkClean();
+    undo.Undo();
+    EXPECT_TRUE(document.IsDirty());
+    undo.Redo();
+    EXPECT_FALSE(document.IsDirty());
+    EXPECT_EQ(service.FindNotes(world, entity)->Entries.back().Text, "Keep the shore");
+}
+
+TEST_F(MarkupNotesEditCommandTest, AStatusEditSettlesAnOpenComponentPreviewBeforeWriting)
+{
+    ECS::World world;
+    Editor::EditorChangeNotifications notifications;
+    Editor::UndoRedoService undo;
+    const auto entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Markup{});
+    auto& service = MarkupService::Get();
+    ASSERT_TRUE(service.BeginMarkup(world, entity, MarkupAuthor::User, 10));
+    auto target = Editor::MultiEntityUndo::MakeComponentSnapshotTarget(
+        &world, {entity}, ECS::GetComponentTypeId<Markup>(), &notifications);
+    auto preview = undo.BeginInteractiveEdit("Edit Mark-up Color", std::move(target));
+    preview.Preview([&world, entity]() { world.GetComponentForWrite<Markup>(entity)->Color[0] = 0.25f; });
+    ASSERT_TRUE(Editor::CommitMarkupNotesEdit(world, entity, &undo, &notifications, "Set Mark-up Status",
+        [&service, &world, entity]() {
+            return service.SetStatus(world, entity, Components::kMarkupStatusComplete, MarkupAuthor::User, 20);
+        }, {}));
+    undo.Undo();
+    undo.Undo();
+    undo.Redo();
+    EXPECT_FLOAT_EQ(world.GetComponent<Markup>(entity)->Color[0], 0.25f);
+    EXPECT_EQ(world.GetComponent<Markup>(entity)->Status, Components::kMarkupStatusRequested);
+    undo.Redo();
+    EXPECT_EQ(world.GetComponent<Markup>(entity)->Status, Components::kMarkupStatusComplete);
 }

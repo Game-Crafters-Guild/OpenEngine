@@ -18,22 +18,31 @@
 #include "EZTreeECS/EZTreeService.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/MaterialVertexAnimation.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ShadowCasterChangeStage.h"
 #include "Engine/Rendering/WindVolumeResolver.h"
 #include "Engine/Rendering/WorldDrawTypes.h"
+#include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/Common/MatrixUtils.h"
 #include "Rendering/Core/Device.h"
-#include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUInstanceWorldKey.h"
+#include "Rendering/Core/GPUScene.h"
 #include "Rendering/Materials/MaterialDocument.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 
@@ -42,35 +51,47 @@ namespace GameEngine::EZTreeECS
 namespace
 {
 
-GUID RuntimeGuidFromComponent(ECS::EntityHandle entity, uint64 hash)
+GUID DeriveTreeRuntimeGuid(uint64 worldId, ECS::EntityHandle entity, std::string_view suffix)
 {
-    return GUID::Derive(GUID::Null(),
-                        "engine/ez-tree/entity/" + std::to_string(entity.id) + "/" + std::to_string(hash));
+    std::string key;
+    key.reserve(48u + suffix.size());
+    key += "engine/ez-tree/world/";
+    key += std::to_string(worldId);
+    key += "/entity/";
+    key += std::to_string(entity.Bits());
+    key += '/';
+    key.append(suffix.data(), suffix.size());
+    return GUID::Derive(GUID::Null(), key);
 }
 
-GUID RuntimeMaterialGuidFromComponent(ECS::EntityHandle entity)
+GUID RuntimeGuidFromComponent(uint64 worldId, ECS::EntityHandle entity, uint64 hash)
 {
-    return GUID::Derive(GUID::Null(), "engine/ez-tree/material/entity/" + std::to_string(entity.id) + "/bark");
+    return DeriveTreeRuntimeGuid(worldId, entity, std::to_string(hash));
 }
 
-GUID RuntimeFallbackMaterialGuidFromComponent(ECS::EntityHandle entity)
+GUID RuntimeMaterialGuidFromComponent(uint64 worldId, ECS::EntityHandle entity)
 {
-    return GUID::Derive(GUID::Null(), "engine/ez-tree/material/entity/" + std::to_string(entity.id) + "/bark-static");
+    return DeriveTreeRuntimeGuid(worldId, entity, "material/bark");
 }
 
-GUID RuntimeLeafMaterialGuidFromComponent(ECS::EntityHandle entity)
+GUID RuntimeFallbackMaterialGuidFromComponent(uint64 worldId, ECS::EntityHandle entity)
 {
-    return GUID::Derive(GUID::Null(), "engine/ez-tree/material/entity/" + std::to_string(entity.id) + "/leaves");
+    return DeriveTreeRuntimeGuid(worldId, entity, "material/bark-static");
 }
 
-GUID RuntimeLeafFallbackMaterialGuidFromComponent(ECS::EntityHandle entity)
+GUID RuntimeLeafMaterialGuidFromComponent(uint64 worldId, ECS::EntityHandle entity)
 {
-    return GUID::Derive(GUID::Null(), "engine/ez-tree/material/entity/" + std::to_string(entity.id) + "/leaves-static");
+    return DeriveTreeRuntimeGuid(worldId, entity, "material/leaves");
 }
 
-GUID RuntimeTrellisMaterialGuidFromComponent(ECS::EntityHandle entity)
+GUID RuntimeLeafFallbackMaterialGuidFromComponent(uint64 worldId, ECS::EntityHandle entity)
 {
-    return GUID::Derive(GUID::Null(), "engine/ez-tree/material/entity/" + std::to_string(entity.id) + "/trellis");
+    return DeriveTreeRuntimeGuid(worldId, entity, "material/leaves-static");
+}
+
+GUID RuntimeTrellisMaterialGuidFromComponent(uint64 worldId, ECS::EntityHandle entity)
+{
+    return DeriveTreeRuntimeGuid(worldId, entity, "material/trellis");
 }
 
 GUID GuidFromArray(const std::array<uint8, 16>& bytes)
@@ -78,11 +99,6 @@ GUID GuidFromArray(const std::array<uint8, 16>& bytes)
     GUID::Data data{};
     std::copy(bytes.begin(), bytes.end(), data.begin());
     return GUID(data);
-}
-
-void WriteGuidToArray(const GUID& guid, std::array<uint8, 16>& out)
-{
-    std::copy(guid.GetData().begin(), guid.GetData().end(), out.begin());
 }
 
 void WriteGuidToBytes(const GUID& guid, uint8 (&out)[16])
@@ -156,22 +172,45 @@ GUID DefaultBarkTextureGuid(EZTree::BarkType type, const char* suffix)
     return ResolvePackageTextureGuid(DefaultBarkTextureRelativePath(type, suffix));
 }
 
-bool TryLoadMaterialDocument(const GUID& materialGuid, MaterialDocument& outDoc)
+// Asks for a material asset and does not wait for its load. A resident asset whose payload is not
+// loaded (a reload between its unload and its load, or a reload that failed) answers Loading, so the
+// tree asks again. A null id cannot load.
+AssetRequestResult RequestMaterial(const GUID& materialGuid)
 {
     if (materialGuid.IsNull())
-        return false;
+        return {nullptr, AssetRequestState::CannotLoad};
 
-    auto& assets = EngineCore::GetInstance().GetAssetManager();
-    SharedPtr<Asset> asset = assets.GetAsset(materialGuid);
-    if (!asset)
-        asset = assets.LoadAssetAsync(materialGuid).get();
+    AssetRequestResult request = EngineCore::GetInstance().GetAssetManager().GetAssetOrRequestLoad(materialGuid);
+    if (request.State == AssetRequestState::Resident && !request.Instance->IsLoaded())
+        return {nullptr, AssetRequestState::Loading};
+    return request;
+}
 
-    auto* materialAsset = dynamic_cast<MaterialAsset*>(asset.get());
+// Asks for a tree part's authored material and does not wait for its load. Fills `outDoc`
+// only when the answer is Resident. An asset that is not a material cannot load.
+AssetRequestState RequestMaterialDocument(const GUID& materialGuid, MaterialDocument& outDoc)
+{
+    const AssetRequestResult request = RequestMaterial(materialGuid);
+    if (request.State != AssetRequestState::Resident)
+        return request.State;
+
+    const auto* materialAsset = dynamic_cast<const MaterialAsset*>(request.Instance.get());
     if (!materialAsset)
-        return false;
+        return AssetRequestState::CannotLoad;
 
     outDoc = materialAsset->GetDocument();
-    return true;
+    return AssetRequestState::Resident;
+}
+
+// True while one of the tree's authored materials loads.
+bool AnyAuthoredMaterialLoading(const EZTree::TreeOptions& options)
+{
+    for (const auto* materialBytes : {&options.barkMaterialGuid, &options.leafMaterialGuid, &options.trellisMaterialGuid})
+    {
+        if (RequestMaterial(GuidFromArray(*materialBytes)).State == AssetRequestState::Loading)
+            return true;
+    }
+    return false;
 }
 
 void ApplyRuntimeWindProperties(MaterialDocument& doc,
@@ -209,13 +248,13 @@ void SetVectorIfChanged(Engine::Renderer::Material& material,
     if (!values || componentCount == 0)
         return;
 
-    float current[4]{};
-    if (componentCount <= 4 && material.GetVector(name, current, componentCount))
+    Mathematics::Vector4 current{};
+    if (componentCount <= 4 && material.GetVector(name, current.v, componentCount))
     {
         bool changed = false;
-        for (uint32_t i = 0; i < componentCount; ++i)
+        for (uint32_t component = 0; component < componentCount; ++component)
         {
-            if (std::fabs(current[i] - values[i]) > 0.00001f)
+            if (std::fabs(current[component] - values[component]) > 0.00001f)
             {
                 changed = true;
                 break;
@@ -246,19 +285,19 @@ void ApplyRuntimeWindToMaterial(Engine::Renderer::RenderServices& renderServices
         ? (bounds->Box.center.y - bounds->Box.halfExtents.y)
         : 0.0f;
 
-    const float windStrength[4] = {
+    const Mathematics::Vector4 windStrength(
         wind.VelocityX * strengthScale,
         wind.VelocityY * strengthScale,
         wind.VelocityZ * strengthScale,
-        options.wind.enabled ? 1.0f : 0.0f};
-    const float windParams[4] = {
+        options.wind.enabled ? 1.0f : 0.0f);
+    const Mathematics::Vector4 windParams(
         std::max(wind.GustFrequency, 0.0f),
         std::max(0.001f, wind.GustScale),
         windHeight,
-        windBaseY};
+        windBaseY);
 
-    SetVectorIfChanged(*material, HashStringId("windStrength"), windStrength, 4);
-    SetVectorIfChanged(*material, HashStringId("windParams"), windParams, 4);
+    SetVectorIfChanged(*material, HashStringId("windStrength"), windStrength.v, 4);
+    SetVectorIfChanged(*material, HashStringId("windParams"), windParams.v, 4);
 }
 
 void PreloadMaterialDocumentTextures(Engine::Renderer::RenderServices& renderServices,
@@ -276,11 +315,12 @@ void PreloadMaterialDocumentTextures(Engine::Renderer::RenderServices& renderSer
 
 MaterialDocument BuildRuntimeBarkMaterialDocument(const EZTree::TreeOptions& options,
                                                   const Components::LocalBounds* bounds,
-                                                  const Engine::Renderer::ResolvedWind& wind)
+                                                  const Engine::Renderer::ResolvedWind& wind,
+                                                  AssetRequestState& outAuthoredMaterial)
 {
     MaterialDocument doc{};
-    const GUID authoredMaterial = GuidFromArray(options.barkMaterialGuid);
-    const bool hasAuthoredMaterial = TryLoadMaterialDocument(authoredMaterial, doc);
+    outAuthoredMaterial = RequestMaterialDocument(GuidFromArray(options.barkMaterialGuid), doc);
+    const bool hasAuthoredMaterial = outAuthoredMaterial == AssetRequestState::Resident;
 
     if (!hasAuthoredMaterial)
         doc = MakeBarkRuntimeMaterialShape();
@@ -333,11 +373,12 @@ MaterialDocument BuildRuntimeBarkMaterialDocument(const EZTree::TreeOptions& opt
 
 MaterialDocument BuildRuntimeLeafMaterialDocument(const EZTree::TreeOptions& options,
                                                   const Components::LocalBounds* bounds,
-                                                  const Engine::Renderer::ResolvedWind& wind)
+                                                  const Engine::Renderer::ResolvedWind& wind,
+                                                  AssetRequestState& outAuthoredMaterial)
 {
     MaterialDocument doc{};
-    const GUID authoredMaterial = GuidFromArray(options.leafMaterialGuid);
-    const bool hasAuthoredMaterial = TryLoadMaterialDocument(authoredMaterial, doc);
+    outAuthoredMaterial = RequestMaterialDocument(GuidFromArray(options.leafMaterialGuid), doc);
+    const bool hasAuthoredMaterial = outAuthoredMaterial == AssetRequestState::Resident;
 
     if (!hasAuthoredMaterial)
         doc = MakeLeafRuntimeMaterialShape();
@@ -354,7 +395,7 @@ MaterialDocument BuildRuntimeLeafMaterialDocument(const EZTree::TreeOptions& opt
     const bool hasExplicitLeafTint = options.leaves.tint != 0xFFFFFFu;
     if (!hasAuthoredMaterial || hasExplicitLeafTint)
         doc.properties["baseColor"] = ColorFromHex(hasExplicitLeafTint ? options.leaves.tint : DefaultLeafTint(options.leaves.type));
-    doc.properties["alphaCutoff"] = std::clamp(options.leaves.alphaTest, 0.0f, 1.0f);
+    doc.properties["alphaCutoff"] = Math::Clamp01(options.leaves.alphaTest);
 
     // Per slot, in kDefaultTextureSlots order: the override the component
     // carries (only albedo has one for leaves), and whether a slot with no
@@ -391,11 +432,12 @@ MaterialDocument BuildRuntimeLeafMaterialDocument(const EZTree::TreeOptions& opt
     return doc;
 }
 
-MaterialDocument BuildRuntimeTrellisMaterialDocument(const EZTree::TreeOptions& options)
+MaterialDocument BuildRuntimeTrellisMaterialDocument(const EZTree::TreeOptions& options,
+                                                     AssetRequestState& outAuthoredMaterial)
 {
     MaterialDocument doc{};
-    const GUID authoredMaterial = GuidFromArray(options.trellisMaterialGuid);
-    const bool hasAuthoredMaterial = TryLoadMaterialDocument(authoredMaterial, doc);
+    outAuthoredMaterial = RequestMaterialDocument(GuidFromArray(options.trellisMaterialGuid), doc);
+    const bool hasAuthoredMaterial = outAuthoredMaterial == AssetRequestState::Resident;
 
     if (!hasAuthoredMaterial)
         doc = MakeTrellisRuntimeMaterialShape();
@@ -421,85 +463,98 @@ bool HasValidMaterial(Engine::Renderer::RenderServices& renderServices, const GU
     return material && material->GetGraphicsPipelineId().IsValid();
 }
 
-GUID SelectBarkMaterial(Engine::Renderer::RenderServices& renderServices, ECS::EntityHandle entity)
+GUID SelectBarkMaterial(Engine::Renderer::RenderServices& renderServices, uint64 worldId, ECS::EntityHandle entity)
 {
-    const GUID runtimeGuid = RuntimeMaterialGuidFromComponent(entity);
+    const GUID runtimeGuid = RuntimeMaterialGuidFromComponent(worldId, entity);
     if (HasValidMaterial(renderServices, runtimeGuid))
         return runtimeGuid;
-    return RuntimeFallbackMaterialGuidFromComponent(entity);
+    return RuntimeFallbackMaterialGuidFromComponent(worldId, entity);
 }
 
-GUID SelectLeafMaterial(Engine::Renderer::RenderServices& renderServices, ECS::EntityHandle entity)
+GUID SelectLeafMaterial(Engine::Renderer::RenderServices& renderServices, uint64 worldId, ECS::EntityHandle entity)
 {
-    const GUID runtimeGuid = RuntimeLeafMaterialGuidFromComponent(entity);
+    const GUID runtimeGuid = RuntimeLeafMaterialGuidFromComponent(worldId, entity);
     if (HasValidMaterial(renderServices, runtimeGuid))
         return runtimeGuid;
-    return RuntimeLeafFallbackMaterialGuidFromComponent(entity);
+    return RuntimeLeafFallbackMaterialGuidFromComponent(worldId, entity);
 }
 
-GUID SelectTrellisMaterial(ECS::EntityHandle entity)
+GUID SelectTrellisMaterial(uint64 worldId, ECS::EntityHandle entity)
 {
-    return RuntimeTrellisMaterialGuidFromComponent(entity);
+    return RuntimeTrellisMaterialGuidFromComponent(worldId, entity);
 }
 
-bool TreeRuntimeMaterialsAvailable(Engine::Renderer::RenderServices& renderServices, ECS::EntityHandle entity)
+bool TreeRuntimeMaterialsAvailable(Engine::Renderer::RenderServices& renderServices,
+                                   uint64 worldId,
+                                   ECS::EntityHandle entity)
 {
     // Fallback materials deliberately omit the wind vertex modifier. They keep
     // the tree visible while shader services are starting, but must not make
     // the animated runtime materials look ready or a transient startup miss
     // leaves the tree on the static fallback forever.
-    const bool hasBark = HasValidMaterial(renderServices, RuntimeMaterialGuidFromComponent(entity));
-    const bool hasLeaf = HasValidMaterial(renderServices, RuntimeLeafMaterialGuidFromComponent(entity));
-    const bool hasTrellis = HasValidMaterial(renderServices, RuntimeTrellisMaterialGuidFromComponent(entity));
+    const bool hasBark = HasValidMaterial(renderServices, RuntimeMaterialGuidFromComponent(worldId, entity));
+    const bool hasLeaf = HasValidMaterial(renderServices, RuntimeLeafMaterialGuidFromComponent(worldId, entity));
+    const bool hasTrellis = HasValidMaterial(renderServices, RuntimeTrellisMaterialGuidFromComponent(worldId, entity));
     return hasBark && hasLeaf && hasTrellis;
 }
 
-void ResolveBarkMaterial(Engine::Renderer::RenderServices& renderServices,
-                         ECS::EntityHandle entity,
-                         const EZTree::TreeOptions& options,
-                         const Components::LocalBounds* bounds,
-                         const Engine::Renderer::ResolvedWind& wind)
+// Each Resolve*Material registers the part's runtime material and returns the state of its authored
+// material. While that loads, the part has the runtime shape, as a part with no authored material.
+AssetRequestState ResolveBarkMaterial(Engine::Renderer::RenderServices& renderServices,
+                                      uint64 worldId,
+                                      ECS::EntityHandle entity,
+                                      const EZTree::TreeOptions& options,
+                                      const Components::LocalBounds* bounds,
+                                      const Engine::Renderer::ResolvedWind& wind)
 {
-    const GUID runtimeGuid = RuntimeMaterialGuidFromComponent(entity);
-    MaterialDocument doc = BuildRuntimeBarkMaterialDocument(options, bounds, wind);
+    const GUID runtimeGuid = RuntimeMaterialGuidFromComponent(worldId, entity);
+    AssetRequestState authoredMaterial = AssetRequestState::CannotLoad;
+    MaterialDocument doc = BuildRuntimeBarkMaterialDocument(options, bounds, wind, authoredMaterial);
     PreloadMaterialDocumentTextures(renderServices, doc);
     const Engine::Renderer::Material* material = renderServices.Materials().RegisterMaterialFromDocument(runtimeGuid, doc);
     if (material && material->GetGraphicsPipelineId().IsValid())
-        return;
+        return authoredMaterial;
 
     // A missing/stale vertex modifier should never make the tree vanish. Fall
     // back to the same material without wind so the mesh still renders.
     doc.vertexModifier.clear();
-    const GUID fallbackGuid = RuntimeFallbackMaterialGuidFromComponent(entity);
+    const GUID fallbackGuid = RuntimeFallbackMaterialGuidFromComponent(worldId, entity);
     renderServices.Materials().RegisterMaterialFromDocument(fallbackGuid, doc);
+    return authoredMaterial;
 }
 
-void ResolveLeafMaterial(Engine::Renderer::RenderServices& renderServices,
-                         ECS::EntityHandle entity,
-                         const EZTree::TreeOptions& options,
-                         const Components::LocalBounds* bounds,
-                         const Engine::Renderer::ResolvedWind& wind)
+AssetRequestState ResolveLeafMaterial(Engine::Renderer::RenderServices& renderServices,
+                                      uint64 worldId,
+                                      ECS::EntityHandle entity,
+                                      const EZTree::TreeOptions& options,
+                                      const Components::LocalBounds* bounds,
+                                      const Engine::Renderer::ResolvedWind& wind)
 {
-    const GUID runtimeGuid = RuntimeLeafMaterialGuidFromComponent(entity);
-    MaterialDocument doc = BuildRuntimeLeafMaterialDocument(options, bounds, wind);
+    const GUID runtimeGuid = RuntimeLeafMaterialGuidFromComponent(worldId, entity);
+    AssetRequestState authoredMaterial = AssetRequestState::CannotLoad;
+    MaterialDocument doc = BuildRuntimeLeafMaterialDocument(options, bounds, wind, authoredMaterial);
     PreloadMaterialDocumentTextures(renderServices, doc);
     const Engine::Renderer::Material* material = renderServices.Materials().RegisterMaterialFromDocument(runtimeGuid, doc);
     if (material && material->GetGraphicsPipelineId().IsValid())
-        return;
+        return authoredMaterial;
 
     doc.vertexModifier.clear();
-    const GUID fallbackGuid = RuntimeLeafFallbackMaterialGuidFromComponent(entity);
+    const GUID fallbackGuid = RuntimeLeafFallbackMaterialGuidFromComponent(worldId, entity);
     renderServices.Materials().RegisterMaterialFromDocument(fallbackGuid, doc);
+    return authoredMaterial;
 }
 
-void ResolveTrellisMaterial(Engine::Renderer::RenderServices& renderServices,
-                            ECS::EntityHandle entity,
-                            const EZTree::TreeOptions& options)
+AssetRequestState ResolveTrellisMaterial(Engine::Renderer::RenderServices& renderServices,
+                                         uint64 worldId,
+                                         ECS::EntityHandle entity,
+                                         const EZTree::TreeOptions& options)
 {
-    const GUID guid = RuntimeTrellisMaterialGuidFromComponent(entity);
-    MaterialDocument doc = BuildRuntimeTrellisMaterialDocument(options);
+    const GUID guid = RuntimeTrellisMaterialGuidFromComponent(worldId, entity);
+    AssetRequestState authoredMaterial = AssetRequestState::CannotLoad;
+    MaterialDocument doc = BuildRuntimeTrellisMaterialDocument(options, authoredMaterial);
     PreloadMaterialDocumentTextures(renderServices, doc);
     renderServices.Materials().RegisterMaterialFromDocument(guid, doc);
+    return authoredMaterial;
 }
 
 Engine::Renderer::ResolvedWind BuildBaseWindWorld(const EZTree::TreeOptions& options,
@@ -512,10 +567,10 @@ Engine::Renderer::ResolvedWind BuildBaseWindWorld(const EZTree::TreeOptions& opt
         return wind;
 
     const Mathematics::Matrix4x4 basis = worldTransform.ToMatrix4x4(Mathematics::Vector3{});
-    const float* m = basis.Data();
-    wind.VelocityX = m[0] * options.wind.strength.x + m[4] * options.wind.strength.y + m[8] * options.wind.strength.z;
-    wind.VelocityY = m[1] * options.wind.strength.x + m[5] * options.wind.strength.y + m[9] * options.wind.strength.z;
-    wind.VelocityZ = m[2] * options.wind.strength.x + m[6] * options.wind.strength.y + m[10] * options.wind.strength.z;
+    const Mathematics::Vector4 velocity = basis.Transform(Mathematics::Vector4(options.wind.strength, 0.0f));
+    wind.VelocityX = velocity.x;
+    wind.VelocityY = velocity.y;
+    wind.VelocityZ = velocity.z;
     wind.Weight = 1.0f;
     return wind;
 }
@@ -524,27 +579,18 @@ Engine::Renderer::ResolvedWind WorldWindToLocal(const Engine::Renderer::Resolved
                                                  const Components::WorldTransform& worldTransform)
 {
     const Mathematics::Matrix4x4 basis = worldTransform.ToMatrix4x4(Mathematics::Vector3{});
-    const float* m = basis.Data();
-    float axisX[3]{m[0], m[1], m[2]};
-    float axisY[3]{m[4], m[5], m[6]};
-    float axisZ[3]{m[8], m[9], m[10]};
-    auto normalize = [](float (&axis)[3])
-    {
-        const float len = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
-        if (len <= 1e-6f)
-            return;
-        axis[0] /= len;
-        axis[1] /= len;
-        axis[2] /= len;
-    };
-    normalize(axisX);
-    normalize(axisY);
-    normalize(axisZ);
+    const Mathematics::Vector3 axisX =
+        Mathematics::Vector3(basis[0].x, basis[0].y, basis[0].z).NormalizeOrZero();
+    const Mathematics::Vector3 axisY =
+        Mathematics::Vector3(basis[1].x, basis[1].y, basis[1].z).NormalizeOrZero();
+    const Mathematics::Vector3 axisZ =
+        Mathematics::Vector3(basis[2].x, basis[2].y, basis[2].z).NormalizeOrZero();
+    const Mathematics::Vector3 worldVelocity(worldWind.VelocityX, worldWind.VelocityY, worldWind.VelocityZ);
 
     Engine::Renderer::ResolvedWind localWind = worldWind;
-    localWind.VelocityX = worldWind.VelocityX * axisX[0] + worldWind.VelocityY * axisX[1] + worldWind.VelocityZ * axisX[2];
-    localWind.VelocityY = worldWind.VelocityX * axisY[0] + worldWind.VelocityY * axisY[1] + worldWind.VelocityZ * axisY[2];
-    localWind.VelocityZ = worldWind.VelocityX * axisZ[0] + worldWind.VelocityY * axisZ[1] + worldWind.VelocityZ * axisZ[2];
+    localWind.VelocityX = Mathematics::Vector3::Dot(worldVelocity, axisX);
+    localWind.VelocityY = Mathematics::Vector3::Dot(worldVelocity, axisY);
+    localWind.VelocityZ = Mathematics::Vector3::Dot(worldVelocity, axisZ);
     return localWind;
 }
 
@@ -575,7 +621,8 @@ void SubmitPart(Engine::Renderer::RenderServices& renderServices,
                 Rendering::MeshGPUHandle meshHandle,
                 const GUID& materialGuid,
                 float boundsInflation,
-                uint32& instanceIndex)
+                uint32& instanceIndex,
+                std::vector<Engine::Renderer::ShadowCasterChangeSphere>& changedCasters)
 {
     if (!meshHandle.IsValid())
         return;
@@ -601,8 +648,8 @@ void SubmitPart(Engine::Renderer::RenderServices& renderServices,
     const Mathematics::Matrix4x4 localMatrix = GameEngine::Engine::Renderer::SectorLocalMatrix(worldTransform, sector);
     const float* elements = localMatrix.Data();
     Rendering::GPUInstance instance{};
-    std::memcpy(instance.transform.Data(), elements, sizeof(float) * 16);
-    std::memcpy(instance.prevTransform.Data(), elements, sizeof(float) * 16);
+    instance.transform = localMatrix;
+    instance.prevTransform = localMatrix;
     GameEngine::Rendering::PackSector(sector.x, sector.y, sector.z, instance.sectorPacked[0], instance.sectorPacked[1]);
     bool mirrored = false;
     Rendering::Vector4 normalColumn0;
@@ -620,15 +667,14 @@ void SubmitPart(Engine::Renderer::RenderServices& renderServices,
     instance.materialIndex = materialIndex;
     const uint64 worldId = world.GetWorldId();
     const uint32 worldKey16 = Rendering::PackWorldKey16(worldId);
-    // Keep the custom GPU-scene path in lockstep with the normal render
-    // extraction path. Shadow scatter uses these depth-class bits to route
-    // material-dependent casters (alpha test / vertex modifiers) and
-    // double-sided casters to the matching shadow batch; the mirror bit splits
-    // negative-determinant instances so their winding is compensated.
-    instance.flags = 1u | 2u
+    // Match RenderExtractionSystem's flags: depth class, shadow-dynamic for deforming
+    // materials, and mirrored winding parity.
+    instance.flags = Rendering::kInstanceFlagCastsShadows | Rendering::kInstanceFlagReceivesShadows
         | Rendering::DepthClassInstanceFlagBits(
             renderServices.Materials().GetMaterialDepthClass(materialIndex))
         | (worldKey16 << 16);
+    if (Engine::Renderer::MaterialDeformsVertices(*material))
+        instance.flags |= Rendering::kInstanceFlagShadowDynamic;
     if (mirrored && Rendering::MirroredWindingEnabled())
         instance.flags |= Rendering::kInstanceFlagMirrored;
     instance.lodBias = 0.0f;
@@ -639,10 +685,26 @@ void SubmitPart(Engine::Renderer::RenderServices& renderServices,
     const float sz = std::sqrt(elements[8] * elements[8] + elements[9] * elements[9] + elements[10] * elements[10]);
     instance.boundingRadius = (bounds.Box.Radius() + boundsInflation) * std::max({sx, sy, sz});
 
-    if (instanceIndex == 0xFFFFFFFFu)
+    // The shadow caches see no other signal for this producer's rows than the changes it posts.
+    const std::span<const float> deformationMargins =
+        renderServices.Materials().MaterialDeformationMarginSpanAsLastCulled();
+    if (instanceIndex == Rendering::GPUScene::kInvalidInstanceIndex)
+    {
         instanceIndex = scene->AddInstance(instance);
+        if (instanceIndex != Rendering::GPUScene::kInvalidInstanceIndex)
+            Engine::Renderer::AppendCasterRowChange(nullptr, instance, deformationMargins, changedCasters);
+    }
     else
+    {
+        assert(instanceIndex < scene->GetInstances().size() &&
+               "EZTree runtime row index exceeds GPUScene instance count");
+        const Rendering::GPUInstance previous = scene->GetInstances()[instanceIndex];
+        Engine::Renderer::AppendCasterRowChange(&previous, instance, deformationMargins, changedCasters);
         scene->UpdateInstance(instanceIndex, instance);
+    }
+    // The GPU scene holds its row limit: the tree has no row and is not drawn.
+    if (instanceIndex == Rendering::GPUScene::kInvalidInstanceIndex)
+        return;
 
     const auto& views = renderServices.Views().GetViews();
     if (views.empty())
@@ -670,31 +732,18 @@ void SubmitPart(Engine::Renderer::RenderServices& renderServices,
         renderServices.SubmitWorldSubmissions(submissions);
 }
 
-void ReleasePartInstances(Engine::Renderer::RenderServices& renderServices,
-                          Components::EZTree& tree)
-{
-    auto* scene = renderServices.GetGPUScene();
-    if (!scene)
-        return;
-
-    auto release = [scene](uint32& index)
-    {
-        if (index == 0xFFFFFFFFu)
-            return;
-        scene->RemoveInstance(index);
-        index = 0xFFFFFFFFu;
-    };
-
-    release(tree.RuntimeBranchInstanceIndex);
-    release(tree.RuntimeLeafInstanceIndex);
-    release(tree.RuntimeTrellisInstanceIndex);
-}
-
 } // namespace
+
+EZTreeExtractionSystem::EZTreeExtractionSystem(Engine::Renderer::RenderServices* renderServices)
+    : m_RenderServices(renderServices)
+    , m_CasterChangeStage(renderServices ? renderServices->CreateShadowCasterChangeStage() : nullptr)
+{
+}
 
 void EZTreeExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 {
-    if (!m_RenderServices)
+    Rendering::IDevice* const device = m_RenderServices ? m_RenderServices->GetDevice() : nullptr;
+    if (!device)
         return;
 
     auto* service = EZTreeService::TryGet();
@@ -708,23 +757,21 @@ void EZTreeExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     Rendering::MeshGPURegistry::TableScope registryScope(
         m_RenderServices->GetMeshGPURegistry());
 
-    // Q6 slice 3b: an in-place device rebuild freed every submesh this system
-    // registered, but the content-hash gate below still matches (the options and
-    // the cached handle ids are unchanged), so it would never regenerate them —
-    // a permanent dead handle. Detect the rebuild via the device generation and
-    // force regen for every tree this Update, which re-registers the branch/leaf/
-    // trellis submeshes from freshly regenerated geometry.
-    bool forceRegenAll = false;
-    if (auto* device = m_RenderServices->GetDevice())
+    // An in-place device rebuild frees every submesh of this system, and the options hash below does not see it.
+    // A new rebuild generation makes every tree regenerate and register its submeshes again in this update.
+    bool regenerateEveryTree = false;
+    const uint64 rebuildGeneration = device->GetDeviceRebuildGeneration();
+    if (rebuildGeneration != m_LastDeviceRebuildGeneration)
     {
-        const uint64 gen = device->GetDeviceRebuildGeneration();
-        if (gen != m_LastDeviceRebuildGeneration)
-        {
-            m_LastDeviceRebuildGeneration = gen;
-            forceRegenAll = (gen != 0u);
-        }
+        m_LastDeviceRebuildGeneration = rebuildGeneration;
+        regenerateEveryTree = (rebuildGeneration != 0u);
     }
 
+    const uint64 worldId = world.GetWorldId();
+    m_ChangedCasters.clear();
+    service->DrainPendingCasterChanges(worldId, m_ChangedCasters);
+    m_MadeBounds.clear();
+    m_StaleMeshComponents.clear();
     // Every tree is visited whatever its enable state: one that is switched off,
     // or whose entity is, releases the GPU instances this system gave it.
     world.Query<ECS::Write<Components::EZTree>,
@@ -732,38 +779,57 @@ void EZTreeExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                 ECS::Optional<ECS::DisabledInHierarchy>,
                 ECS::Optional<ECS::ComponentDisabled<Components::EZTree>>>()
         .IncludeDisabled()
-        .Each([&](ECS::EntityHandle entity, Components::EZTree& tree, const ECS::Disabled* disabled,
-                  const ECS::DisabledInHierarchy* inactive, const ECS::ComponentDisabled<Components::EZTree>* treeOff)
+        .Each([this, &world, worldId, service, regenerateEveryTree](
+                  ECS::EntityHandle entity,
+                  Components::EZTree& tree,
+                  const ECS::Disabled* disabled,
+                  const ECS::DisabledInHierarchy* inactive,
+                  const ECS::ComponentDisabled<Components::EZTree>* treeOff)
         {
-            if (world.GetComponent<Components::MeshRenderer>(entity))
-                world.RemoveComponentImmediate<Components::MeshRenderer>(entity);
-            if (world.GetComponent<Components::MeshGPUData>(entity))
-                world.RemoveComponentImmediate<Components::MeshGPUData>(entity);
+            if (world.GetComponent<Components::MeshRenderer>(entity) || world.GetComponent<Components::MeshGPUData>(entity))
+                m_StaleMeshComponents.push_back(entity);
 
+            std::optional<TreeRuntimeState> runtime = service->FindTreeRuntime(worldId, entity);
             if (disabled || inactive || treeOff)
             {
-                ReleasePartInstances(*m_RenderServices, tree);
+                if (runtime.has_value())
+                {
+                    (void)service->ReleasePartInstances(*m_RenderServices, *runtime, m_ChangedCasters);
+                    service->StoreTreeRuntime(worldId, entity, *runtime);
+                    SyncTreeComponentRuntimeFields(tree, *runtime);
+                }
+                else
+                {
+                    ResetTreeComponentRuntimeFields(tree);
+                }
                 return;
             }
 
+            Components::LocalBounds madeBounds{};
             const uint64 hash = EZTree::HashOptions(tree.Options) ^ static_cast<uint64>(tree.RandomizeCounter);
-            const bool needsRegen = forceRegenAll
+            const bool needsRegeneration = regenerateEveryTree
+                || !runtime.has_value()
+                || runtime->OptionsHash != hash
+                || runtime->CombinedMeshHandleId == 0u
+                || runtime->BranchMeshHandleId == 0u
                 || tree.RuntimeOptionsHash != hash
-                || tree.RuntimeMeshHandleId == 0u
-                || tree.RuntimeBranchMeshHandleId == 0u;
+                || tree.RuntimeMeshHandleId == 0u;
+            bool runtimeDirty = false;
 
-            if (needsRegen)
+            if (needsRegeneration)
             {
-                const GUID oldGuid = GuidFromArray(tree.RuntimeMeshGuid);
-                if (!oldGuid.IsNull())
-                    service->ReleaseMesh(oldGuid);
-                ReleasePartInstances(*m_RenderServices, tree);
+                if (runtime.has_value())
+                    (void)service->ReleaseTreeResources(*m_RenderServices, *runtime, m_ChangedCasters);
 
-                const GUID key = RuntimeGuidFromComponent(entity, hash);
+                const GUID key = RuntimeGuidFromComponent(worldId, entity, hash);
                 EZTree::GeneratedTree generated;
                 const Rendering::MeshGPUHandle combinedHandle = service->RegenerateMesh(key, tree.Options, &generated);
                 if (!combinedHandle.IsValid())
+                {
+                    service->EraseTreeRuntime(worldId, entity);
+                    ResetTreeComponentRuntimeFields(tree);
                     return;
+                }
 
                 Rendering::MeshGPUHandle branchHandle{};
                 Rendering::MeshGPUHandle leafHandle{};
@@ -776,93 +842,137 @@ void EZTreeExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                 if (!generated.trellis.Vertices.empty() && !generated.trellis.Indices.empty())
                     trellisHandle = meshRegistry.RegisterSubmesh(Rendering::MeshGPUKey{key, 3u}, generated.trellis);
 
-                tree.RuntimeOptionsHash = hash;
-                tree.RuntimeMaterialHash = 0;
-                tree.RuntimeMeshHandleId = static_cast<uint64>(combinedHandle);
-                tree.RuntimeBranchMeshHandleId = static_cast<uint64>(branchHandle);
-                tree.RuntimeLeafMeshHandleId = static_cast<uint64>(leafHandle);
-                tree.RuntimeTrellisMeshHandleId = static_cast<uint64>(trellisHandle);
-                WriteGuidToArray(key, tree.RuntimeMeshGuid);
+                TreeRuntimeState freshRuntime{};
+                freshRuntime.OptionsHash = hash;
+                freshRuntime.MaterialHash = 0u;
+                freshRuntime.CombinedMeshHandleId = static_cast<uint64>(combinedHandle);
+                freshRuntime.BranchMeshHandleId = static_cast<uint64>(branchHandle);
+                freshRuntime.LeafMeshHandleId = static_cast<uint64>(leafHandle);
+                freshRuntime.TrellisMeshHandleId = static_cast<uint64>(trellisHandle);
+                freshRuntime.MeshGuid = key;
+                runtime = freshRuntime;
+                runtimeDirty = true;
+
                 tree.RuntimeVertexCount = static_cast<uint32>(generated.combined.Vertices.size());
                 tree.RuntimeTriangleCount = static_cast<uint32>(generated.combined.Indices.size() / 3u);
                 tree.RuntimeBranchCount = generated.stats.generatedBranchCount;
+                SyncTreeComponentRuntimeFields(tree, *runtime);
+                service->StoreTreeRuntime(worldId, entity, *runtime);
 
-                Components::LocalBounds bounds{};
-                bounds.Box = generated.bounds;
-                world.AddComponentImmediate(entity, bounds);
+                madeBounds.Box = generated.bounds;
+                m_MadeBounds.emplace_back(entity, madeBounds);
             }
 
             const auto* worldTransform = world.GetComponent<Components::WorldTransform>(entity);
-            const auto* bounds = world.GetComponent<Components::LocalBounds>(entity);
+            // The made bounds reach the entity at the world's next command flush: this frame draws with them.
+            const auto* bounds = needsRegeneration ? &madeBounds : world.GetComponent<Components::LocalBounds>(entity);
             if (!worldTransform || !bounds)
                 return;
 
             Engine::Renderer::ResolvedWind worldWind = BuildBaseWindWorld(tree.Options, *worldTransform);
             if (tree.Options.wind.enabled)
             {
-                const Mathematics::Vector3 treePosition = worldTransform->GetPosition() - Mathematics::WorldPosition{};
-                worldWind = Engine::Renderer::WindVolumeResolver::ResolveAt(world,
-                                                                              treePosition.x,
-                                                                              treePosition.y,
-                                                                              treePosition.z,
+                worldWind = Engine::Renderer::WindVolumeResolver::ResolveAt(world, worldTransform->GetPosition(),
                                                                               worldWind);
             }
             const Engine::Renderer::ResolvedWind localWind = WorldWindToLocal(worldWind, *worldTransform);
             const uint64 materialHash = hash;
-            if (tree.RuntimeMaterialHash != materialHash || !TreeRuntimeMaterialsAvailable(*m_RenderServices, entity))
+            // A tree resolved while an authored material loaded resolves again once none loads.
+            const bool authoredMaterialsSettled =
+                runtime->MaterialsAwaitLoad && !AnyAuthoredMaterialLoading(tree.Options);
+            if (runtime->MaterialHash != materialHash || tree.RuntimeMaterialHash != materialHash
+                || authoredMaterialsSettled || !TreeRuntimeMaterialsAvailable(*m_RenderServices, worldId, entity))
             {
-                ResolveBarkMaterial(*m_RenderServices, entity, tree.Options, bounds, localWind);
-                ResolveLeafMaterial(*m_RenderServices, entity, tree.Options, bounds, localWind);
-                ResolveTrellisMaterial(*m_RenderServices, entity, tree.Options);
-                tree.RuntimeMaterialHash = materialHash;
+                const AssetRequestState bark =
+                    ResolveBarkMaterial(*m_RenderServices, worldId, entity, tree.Options, bounds, localWind);
+                const AssetRequestState leaf =
+                    ResolveLeafMaterial(*m_RenderServices, worldId, entity, tree.Options, bounds, localWind);
+                const AssetRequestState trellis =
+                    ResolveTrellisMaterial(*m_RenderServices, worldId, entity, tree.Options);
+                runtime->MaterialHash = materialHash;
+                runtime->MaterialsAwaitLoad = bark == AssetRequestState::Loading
+                    || leaf == AssetRequestState::Loading
+                    || trellis == AssetRequestState::Loading;
+                runtimeDirty = true;
             }
 
             ApplyRuntimeWindToMaterial(*m_RenderServices,
-                                       RuntimeMaterialGuidFromComponent(entity),
+                                       RuntimeMaterialGuidFromComponent(worldId, entity),
                                        tree.Options,
                                        bounds,
                                        1.0f,
                                        localWind);
             ApplyRuntimeWindToMaterial(*m_RenderServices,
-                                       RuntimeLeafMaterialGuidFromComponent(entity),
+                                       RuntimeLeafMaterialGuidFromComponent(worldId, entity),
                                        tree.Options,
                                        bounds,
                                        1.35f,
                                        localWind);
 
-            const GUID barkMaterial = SelectBarkMaterial(*m_RenderServices, entity);
-            const GUID leafMaterial = SelectLeafMaterial(*m_RenderServices, entity);
-            const GUID trellisMaterial = SelectTrellisMaterial(entity);
+            const GUID barkMaterial = SelectBarkMaterial(*m_RenderServices, worldId, entity);
+            const GUID leafMaterial = SelectLeafMaterial(*m_RenderServices, worldId, entity);
+            const GUID trellisMaterial = SelectTrellisMaterial(worldId, entity);
             const float windBoundsInflation = EstimateWindBoundsInflation(tree.Options, localWind);
+
+            const uint32 priorBranchSlot = runtime->BranchInstanceIndex;
+            const uint32 priorLeafSlot = runtime->LeafInstanceIndex;
+            const uint32 priorTrellisSlot = runtime->TrellisInstanceIndex;
 
             SubmitPart(*m_RenderServices,
                        world,
                        entity,
                        *worldTransform,
                        *bounds,
-                       Rendering::MeshGPUHandle(tree.RuntimeBranchMeshHandleId),
+                       Rendering::MeshGPUHandle(runtime->BranchMeshHandleId),
                        barkMaterial,
                        windBoundsInflation,
-                       tree.RuntimeBranchInstanceIndex);
+                       runtime->BranchInstanceIndex,
+                       m_ChangedCasters);
             SubmitPart(*m_RenderServices,
                        world,
                        entity,
                        *worldTransform,
                        *bounds,
-                       Rendering::MeshGPUHandle(tree.RuntimeLeafMeshHandleId),
+                       Rendering::MeshGPUHandle(runtime->LeafMeshHandleId),
                        leafMaterial,
                        windBoundsInflation,
-                       tree.RuntimeLeafInstanceIndex);
+                       runtime->LeafInstanceIndex,
+                       m_ChangedCasters);
             SubmitPart(*m_RenderServices,
                        world,
                        entity,
                        *worldTransform,
                        *bounds,
-                       Rendering::MeshGPUHandle(tree.RuntimeTrellisMeshHandleId),
+                       Rendering::MeshGPUHandle(runtime->TrellisMeshHandleId),
                        trellisMaterial,
                        windBoundsInflation,
-                       tree.RuntimeTrellisInstanceIndex);
+                       runtime->TrellisInstanceIndex,
+                       m_ChangedCasters);
+
+            if (runtimeDirty || runtime->BranchInstanceIndex != priorBranchSlot
+                || runtime->LeafInstanceIndex != priorLeafSlot
+                || runtime->TrellisInstanceIndex != priorTrellisSlot)
+            {
+                service->StoreTreeRuntime(worldId, entity, *runtime);
+                SyncTreeComponentRuntimeFields(tree, *runtime);
+            }
         });
+
+    // The tree draws through this system, not through the mesh path. Deferred, because other systems
+    // iterate this world in the same wave; the world applies them at its next ProcessCommands.
+    for (const ECS::EntityHandle entity : m_StaleMeshComponents)
+    {
+        if (world.GetComponent<Components::MeshRenderer>(entity))
+            world.RemoveComponent<Components::MeshRenderer>(entity);
+        if (world.GetComponent<Components::MeshGPUData>(entity))
+            world.RemoveComponent<Components::MeshGPUData>(entity);
+    }
+    for (const auto& [entity, madeBounds] : m_MadeBounds)
+        world.AddComponent(entity, madeBounds);
+
+    // The render extraction posts in the same wave: this pass posts to its own stage.
+    if (m_CasterChangeStage)
+        m_CasterChangeStage->Post(worldId, m_ChangedCasters);
 }
 
 } // namespace GameEngine::EZTreeECS

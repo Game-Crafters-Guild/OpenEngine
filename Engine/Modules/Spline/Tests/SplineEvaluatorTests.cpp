@@ -91,6 +91,81 @@ TEST(SplineEvaluator, Linear3PointMidSegment)
     ExpectNear(EvaluatePosition(s, 0.75f), {10, 0, 5});
 }
 
+namespace
+{
+
+// The parameters the bit-for-bit pins sample: t outside [0, 1] arrives at a segment as an end.
+constexpr float32 kPinParameters[] = {-0.25f, 0.0f, 0.2f, 0.37f, 0.5f, 0.81f, 1.0f, 1.5f};
+
+// a + (b - a) * t of the segment that global t falls in, on a three-point spline. It clamps t and
+// splits it into a segment and a local t as the evaluator does.
+Vector3 SegmentLerp(const std::array<Vector3, 3>& values, float32 t)
+{
+    const float32 scaled = Math::Clamp01(t) * 2.0f;
+    const uint32 segment = std::min(static_cast<uint32>(scaled), 1u);
+    const float32 local = scaled - static_cast<float32>(segment);
+    const Vector3& a = values[segment];
+    const Vector3& b = values[segment + 1u];
+    return a + (b - a) * local;
+}
+
+void ExpectSameBits(const Vector3& actual, const Vector3& expected, float32 t, const char* what)
+{
+    EXPECT_EQ(actual.x, expected.x) << what << ", t = " << t;
+    EXPECT_EQ(actual.y, expected.y) << what << ", t = " << t;
+    EXPECT_EQ(actual.z, expected.z) << what << ", t = " << t;
+}
+
+} // namespace
+
+// A linear segment is a + (b - a) * t on each component, bit for bit: far from the origin, where
+// the last add rounds coarsely, and near it, where a component crosses zero inside a segment.
+TEST(SplineEvaluator, LinearPositionIsTheSegmentLerpBitForBit)
+{
+    const std::array<Vector3, 3> far = {Vector3{-23456.789f, 1234.5678f, 98765.43f},
+                                        Vector3{-23401.31f, 1301.0703f, 98811.97f},
+                                        Vector3{-23377.137f, 1288.4141f, 98901.61f}};
+    const std::array<Vector3, 3> near = {Vector3{0.447f, -0.3f, 1.2f}, Vector3{-1.49f, 0.25f, -0.8f},
+                                         Vector3{0.73f, -0.61f, 0.05f}};
+    for (const std::array<Vector3, 3>* points : {&far, &near})
+    {
+        auto s = MakeLinear3Point((*points)[0], (*points)[1], (*points)[2]);
+        for (const float32 t : kPinParameters)
+            ExpectSameBits(EvaluatePosition(s, t), SegmentLerp(*points, t), t, points == &far ? "far" : "near");
+    }
+}
+
+// A frame's rotation and scale are a + (b - a) * t of the segment's two points, bit for bit, with
+// components that cross zero inside a segment.
+TEST(SplineEvaluator, FrameRotationAndScaleAreTheSegmentLerpBitForBit)
+{
+    const std::array<Vector3, 3> positions = {Vector3{0.0f, 0.0f, 0.0f}, Vector3{10.0f, 0.0f, 0.0f},
+                                              Vector3{20.0f, 0.0f, 5.0f}};
+    const std::array<Vector3, 3> rotations = {Vector3{37.25f, -12.5f, 0.447f}, Vector3{-41.3f, 8.75f, -1.49f},
+                                              Vector3{5.5f, -0.61f, 179.3f}};
+    const std::array<Vector3, 3> scales = {Vector3{1.3f, 0.7f, -0.2f}, Vector3{-0.45f, 1.9f, 0.33f},
+                                           Vector3{0.8f, -1.1f, 2.6f}};
+    auto s = MakeLinear3Point(positions[0], positions[1], positions[2]);
+    for (uint32 point = 0; point < 3u; ++point)
+    {
+        s.SetPointRotation(point, rotations[point]);
+        s.SetPointScale(point, scales[point]);
+    }
+    std::array<Vector3, 3> storedRotations;
+    std::array<Vector3, 3> storedScales;
+    for (uint32 point = 0; point < 3u; ++point)
+    {
+        storedRotations[point] = s.Points[point].Rotation;
+        storedScales[point] = s.Points[point].Scale;
+    }
+    for (const float32 t : kPinParameters)
+    {
+        const SplineFrame frame = Evaluate(s, t);
+        ExpectSameBits(frame.Rotation, SegmentLerp(storedRotations, t), t, "rotation");
+        ExpectSameBits(frame.Scale, SegmentLerp(storedScales, t), t, "scale");
+    }
+}
+
 TEST(SplineEvaluator, LinearFrameForward)
 {
     auto s = MakeLinearSpline({0, 0, 0}, {10, 0, 0});
@@ -759,4 +834,81 @@ TEST(SplineEvaluator, LargeButFiniteControlPointsKeepTheirFrame)
 
     const SplineFrame frame = Evaluate(s, 0.5f);
     EXPECT_NEAR(frame.Forward.x, 1.0f, 1.0e-5f);
+}
+
+TEST(SplineEvaluator, ZeroHandleCubicBezierKeepsSegmentDirectionAtEndsAndMidKnots)
+{
+    SplineData roadX;
+    roadX.Type = SplineType::CubicBezier;
+    roadX.AddPoint({0.0f, 0.0f, 0.0f});
+    roadX.AddPoint({3.0f, 0.0f, 0.0f});
+    roadX.AddPoint({6.0f, 0.0f, 0.0f});
+    RebuildSplineCache(roadX);
+
+    constexpr float32 kTol = 1.0e-4f;
+    for (const float32 param : {0.0f, 1.0e-6f, 0.5f, 1.0f - 1.0e-6f, 1.0f})
+        ExpectNear(Evaluate(roadX, param).Forward, {1.0f, 0.0f, 0.0f}, kTol);
+
+    std::vector<SplineFrame> frames;
+    SampleUniform(roadX, 7u, frames);
+    ASSERT_EQ(frames.size(), 7u);
+    for (const SplineFrame& frame : frames)
+        ExpectNear(frame.Forward, {1.0f, 0.0f, 0.0f}, kTol);
+
+    SplineData roadNegZ;
+    roadNegZ.Type = SplineType::CubicBezier;
+    roadNegZ.AddPoint({0.0f, 0.0f, 6.0f});
+    roadNegZ.AddPoint({0.0f, 0.0f, 3.0f});
+    roadNegZ.AddPoint({0.0f, 0.0f, 0.0f});
+    RebuildSplineCache(roadNegZ);
+
+    for (const float32 param : {0.0f, 0.5f, 1.0f})
+        ExpectNear(Evaluate(roadNegZ, param).Forward, {0.0f, 0.0f, -1.0f}, kTol);
+
+    SampleUniform(roadNegZ, 7u, frames);
+    ASSERT_EQ(frames.size(), 7u);
+    for (const SplineFrame& frame : frames)
+        ExpectNear(frame.Forward, {0.0f, 0.0f, -1.0f}, kTol);
+}
+
+TEST(SplineEvaluator, SingleZeroHandleCubicBezierUsesLimitingControlDirection)
+{
+    constexpr float32 kTol = 1.0e-4f;
+
+    // Start handle zero, end handle non-zero: limit at t = 0 follows p2 - p0.
+    SplineData zeroStart;
+    zeroStart.Type = SplineType::CubicBezier;
+    zeroStart.AddPoint({0.0f, 0.0f, 0.0f});
+    zeroStart.AddPoint({6.0f, 0.0f, 0.0f});
+    zeroStart.SetPointTangents(1, {-3.0f, 0.0f, 2.0f}, {0.0f, 0.0f, 0.0f});
+    RebuildSplineCache(zeroStart);
+    ExpectNear(Evaluate(zeroStart, 0.0f).Forward, Vector3(3.0f, 0.0f, 2.0f).Normalize(), kTol);
+    ExpectNear(Evaluate(zeroStart, 1.0f).Forward, Vector3(3.0f, 0.0f, -2.0f).Normalize(), kTol);
+
+    // End handle zero, start handle non-zero: limit at t = 1 follows p3 - p1.
+    SplineData zeroEnd;
+    zeroEnd.Type = SplineType::CubicBezier;
+    zeroEnd.AddPoint({0.0f, 0.0f, 0.0f});
+    zeroEnd.AddPoint({6.0f, 0.0f, 0.0f});
+    zeroEnd.SetPointTangents(0, {0.0f, 0.0f, 0.0f}, {3.0f, 0.0f, 2.0f});
+    RebuildSplineCache(zeroEnd);
+    ExpectNear(Evaluate(zeroEnd, 0.0f).Forward, Vector3(3.0f, 0.0f, 2.0f).Normalize(), kTol);
+    ExpectNear(Evaluate(zeroEnd, 1.0f).Forward, Vector3(3.0f, 0.0f, -2.0f).Normalize(), kTol);
+
+    // Both handles collapsed onto one endpoint: third-order leg still follows p3 - p0.
+    SplineData collapsedStart;
+    collapsedStart.Type = SplineType::CubicBezier;
+    collapsedStart.AddPoint({0.0f, 0.0f, 0.0f});
+    collapsedStart.AddPoint({6.0f, 0.0f, 0.0f});
+    collapsedStart.SetPointTangents(1, {-6.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+    RebuildSplineCache(collapsedStart);
+    ExpectNear(Evaluate(collapsedStart, 0.0f).Forward, {1.0f, 0.0f, 0.0f}, kTol);
+
+    SplineData collapsedEnd;
+    collapsedEnd.Type = SplineType::CubicBezier;
+    collapsedEnd.AddPoint({0.0f, 0.0f, 0.0f});
+    collapsedEnd.AddPoint({6.0f, 0.0f, 0.0f});
+    collapsedEnd.SetPointTangents(0, {0.0f, 0.0f, 0.0f}, {6.0f, 0.0f, 0.0f});
+    RebuildSplineCache(collapsedEnd);
+    ExpectNear(Evaluate(collapsedEnd, 1.0f).Forward, {1.0f, 0.0f, 0.0f}, kTol);
 }

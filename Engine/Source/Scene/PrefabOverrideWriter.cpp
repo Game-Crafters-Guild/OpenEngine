@@ -1,32 +1,36 @@
 #include "Scene/PrefabOverrideWriter.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/PrefabInstance.h"
 #include "Components/SceneEntityTag.h"
 #include "Core/Engine.h"
 #include "ECS/Component/ComponentRegistry.h"
-#include "ECS/UnresolvedComponentStore.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
 #include "Scene/AssetManagerSceneResolver.h"
 #include "Scene/PrefabAuthoring.h"
 #include "Scene/PrefabLibrary.h"
 #include "Scene/PrefabOverrideRecords.h"
 #include "Scene/SceneSchemaRegistry.h"
-#include "Types/StringUtils.h"
 #include "Types/FlatMap.h"
+#include "Types/StringHash.h"
+#include "Types/StringUtils.h"
+#include "Types/Types.h"
 
 #include <algorithm>
+#include <functional>
 #include <span>
 #include <string>
 
 namespace GameEngine::Scene
 {
 
-// The lines the scene saver writes for `entity`, grouped by component: the hand-written schemas',
-// the reflected components', the switch lines of components switched off, the components no build
-// registers, and the authored text of fields the load could not read.
+// The lines the scene saver writes for `entity`, grouped by component: the hand-written schemas', the reflected
+// components', the switch lines of components switched off, the components no build registers, and the authored
+// text of fields the load could not read. A field that another component drives in the world of `context` has none.
 void CollectComponentText(ECS::World& world, ECS::EntityHandle entity, const SceneWriteContext& context,
                           const std::vector<const ISceneComponentSchema*>& schemas, std::vector<ComponentText>& out)
 {
@@ -79,7 +83,10 @@ void CollectComponentText(ECS::World& world, ECS::EntityHandle entity, const Sce
         }
     }
     for (ComponentText& text : out)
+    {
         ApplyPreservedFieldOverrides(world, entity, text.lines);
+        RemoveDrivenLines(context, world, entity, text.lines);
+    }
 }
 
 // The components of an instance's root that place it in the scene rather than override its prefab:
@@ -194,10 +201,10 @@ static const PrefabTemplates::Template* GetPrefabTemplate(PrefabTemplates& templ
 // Gives `h` a scene-level id from its name when its tag cannot be one (it holds '.', '/' or '~': an
 // entity that left its prefab instance, or a member written as an entity), unique in `usedTags`.
 void AssignSceneLevelIdIfNeeded(ECS::World& world, ECS::EntityHandle h,
-                                std::unordered_map<ECS::EntityId, std::string>& tagByEntity,
-                                std::unordered_set<std::string>& usedTags)
+                                FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash>& tagByEntity,
+                                FastHashSet<std::string, StringHash, std::equal_to<>>& usedTags)
 {
-    auto it = tagByEntity.find(h.id);
+    auto it = tagByEntity.find(h);
     if (it == tagByEntity.end() || it->second.find_first_of(kIdSeparators) == std::string::npos)
         return;
     std::string preferred;
@@ -217,28 +224,29 @@ void AssignSceneLevelIdIfNeeded(ECS::World& world, ECS::EntityHandle h,
 bool CollectPrefabInstances(ECS::World& world, const std::vector<ECS::EntityHandle>& entities,
                             const SceneWriteOptions& options, const SceneWriteContext& saveCtx,
                             const std::filesystem::path& sceneFilePath,
-                            std::unordered_map<ECS::EntityId, std::string>& tagByEntity,
-                            std::unordered_set<ECS::EntityId>& excluded, PrefabTemplates& templates,
+                            FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash>& tagByEntity,
+                            FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash>& excluded, PrefabTemplates& templates,
                             std::vector<SavedPrefabInstance>& instances, SceneIOError& error)
 {
-    std::unordered_set<std::string> usedTags;
+    FastHashSet<std::string, StringHash, std::equal_to<>> usedTags;
     usedTags.reserve(tagByEntity.size());
-    for (const auto& [id, tag] : tagByEntity)
+    for (const auto& [entity, tag] : tagByEntity)
         usedTags.insert(tag);
-    std::unordered_map<ECS::EntityId, std::pair<std::size_t, std::string>> placeById; // instance, address
+    FastHashMap<ECS::EntityHandle, std::pair<std::size_t, std::string>, ECS::EntityHandleHash> placeById; // instance, address
     FlatMap<std::string, std::string> pathByHashedTag;
 
     for (const ECS::EntityHandle h : entities)
     {
-        if (excluded.count(h.id) > 0)
+        if (excluded.count(h) > 0)
             continue;
         const auto* parent = world.GetComponent<Components::Parent>(h);
-        const auto parentPlace = parent && parent->Entity.IsValid() ? placeById.find(parent->Entity.id) : placeById.end();
-        const auto tagIt = tagByEntity.find(h.id);
+        const auto parentPlace = parent && parent->Entity.IsValid() ? placeById.find(parent->Entity) : placeById.end();
+        const auto tagIt = tagByEntity.find(h);
         if (options.preservePrefabInstances && parentPlace != placeById.end() && tagIt != tagByEntity.end() &&
             IsMemberTag(tagIt->second))
         {
-            SavedPrefabInstance& instance = instances[parentPlace->second.first];
+            const std::size_t parentInstanceIndex = parentPlace->second.first;
+            SavedPrefabInstance& instance = instances[parentInstanceIndex];
             std::string address = JoinPath(parentPlace->second.second, LastIdOf(tagIt->second));
             const std::string path = JoinPath(instance.id, address);
             std::string tag = SceneTagForPath(path);
@@ -265,8 +273,8 @@ bool CollectPrefabInstances(ECS::World& world, const std::vector<ECS::EntityHand
                     world.AddComponentImmediate(h, MakeTag(tag));
                 }
                 instance.members.emplace_back(address, h);
-                placeById[h.id] = {parentPlace->second.first, std::move(address)};
-                excluded.insert(h.id);
+                placeById[h] = {parentInstanceIndex, std::move(address)};
+                excluded.insert(h);
                 continue;
             }
         }
@@ -278,7 +286,8 @@ bool CollectPrefabInstances(ECS::World& world, const std::vector<ECS::EntityHand
 
         SavedPrefabInstance instance{};
         instance.h = h;
-        instance.id = tagByEntity.count(h.id) ? tagByEntity[h.id] : ("e_" + std::to_string(h.id));
+        const auto foundTag = tagByEntity.find(h);
+        instance.id = foundTag != tagByEntity.end() ? foundTag->second : SceneEntityFallbackId(h);
         if (!ResolvePrefabSourceForSave(saveCtx, marker->Source, instance.sourcePath))
         {
             error = SceneIOError{sceneFilePath, 0,
@@ -304,15 +313,15 @@ bool CollectPrefabInstances(ECS::World& world, const std::vector<ECS::EntityHand
         }
         if (parent && parent->Entity.IsValid())
         {
-            if (auto it = tagByEntity.find(parent->Entity.id); it != tagByEntity.end())
+            if (auto it = tagByEntity.find(parent->Entity); it != tagByEntity.end())
                 instance.parentId = it->second;
             if (parentPlace != placeById.end())
                 instance.parentInstance = parentPlace->second.first;
         }
         instance.members.emplace_back(std::string(), h);
         instance.addresses.Insert(std::string());
-        placeById[h.id] = {instances.size(), std::string()};
-        excluded.insert(h.id);
+        placeById[h] = {instances.size(), std::string()};
+        excluded.insert(h);
         instances.push_back(std::move(instance));
     }
     return true;
@@ -325,17 +334,23 @@ void WritePrefabInstanceBody(ECS::World& world, const SavedPrefabInstance& insta
                              const PrefabTemplates& templates, const SceneWriteContext& saveCtx,
                              const std::vector<const ISceneComponentSchema*>& schemas, std::string& out)
 {
-    // A template's entity references write as the identities the instance's entities have.
-    std::unordered_map<ECS::EntityId, std::string> templateTags;
+    // A template's entity references write as the identities the instance's entities have. A member
+    // that the instance does not have has no identity, so a field that names it writes as empty.
+    FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> templateTags;
     templateTags.reserve(instance.templ->placed.members.size());
     for (const auto& [address, h] : instance.templ->placed.members)
-        templateTags[h.id] = SceneTagForPath(JoinPath(instance.id, address));
+        templateTags[h] =
+            instance.addresses.Contains(address) ? SceneTagForPath(JoinPath(instance.id, address)) : std::string();
     SceneWriteContext templateCtx = saveCtx;
     templateCtx.EntityTagById = &templateTags;
     templateCtx.Unresolved = templates.world->TryGetUnresolvedComponents();
     templateCtx.WriteEveryField = true;
     SceneWriteContext instanceCtx = saveCtx;
     instanceCtx.WriteEveryField = true;
+    // The collect of an added component reads a subset of the lines of the instance's collect, which records each
+    // driven line that it leaves out. So the second collect records none.
+    SceneWriteContext addedCtx = saveCtx;
+    addedCtx.LinesLeftOut = nullptr;
 
     std::vector<ComponentText> instanceText;
     std::vector<ComponentText> addedText;
@@ -347,7 +362,7 @@ void WritePrefabInstanceBody(ECS::World& world, const SavedPrefabInstance& insta
                              templateText);
         addedText.clear();
         if (AddsAComponent(instanceText, templateText))
-            CollectComponentText(world, h, saveCtx, schemas, addedText);
+            CollectComponentText(world, h, addedCtx, schemas, addedText);
         WriteEntityOverrides(address, instanceText, addedText, templateText,
                              PrefabOverrideRecords::Get().Find(world, h), out);
     }
@@ -411,19 +426,6 @@ static void CollectEntityOverrides(const std::string& address, std::vector<Compo
     }
 }
 
-// The children of every entity in `world` that has a parent, keyed by the parent's id.
-static std::unordered_map<ECS::EntityId, std::vector<ECS::EntityHandle>> CollectChildren(ECS::World& world)
-{
-    std::unordered_map<ECS::EntityId, std::vector<ECS::EntityHandle>> childrenOf;
-    world.Query<ECS::Read<Components::Parent>>().IncludeDisabled().Each(
-        [&childrenOf](ECS::EntityHandle child, const Components::Parent& parent)
-        {
-            if (parent.Entity.IsValid())
-                childrenOf[parent.Entity.id].push_back(child);
-        });
-    return childrenOf;
-}
-
 // True when the tag of `child` is the identity its path under `parentAddress` gives.
 static bool CarriesPathIdentity(ECS::World& world, ECS::EntityHandle child, std::string_view instanceId,
                                 std::string_view parentAddress)
@@ -435,7 +437,8 @@ static bool CarriesPathIdentity(ECS::World& world, ECS::EntityHandle child, std:
 // Membership follows CollectPrefabInstances: a child is a member when its parent is one, its tag
 // is a member tag and its address is in the template and not taken. The child whose tag is the
 // identity the path gives takes the address first.
-bool DescribePrefabInstance(ECS::World& world, ECS::EntityHandle root, std::vector<PrefabInstanceEntity>& out)
+bool DescribePrefabInstance(ECS::World& world, ECS::EntityHandle root, Components::ParentRelationIndex& parentIndex,
+                            std::vector<PrefabInstanceEntity>& out)
 {
     out.clear();
     PrefabLibrary* library = EngineCore::GetInstance().TryGetPrefabLibrary();
@@ -445,13 +448,13 @@ bool DescribePrefabInstance(ECS::World& world, ECS::EntityHandle root, std::vect
     if (!prefab)
         return false;
     std::vector<std::string> addresses;
-    DescribePrefabInstanceAgainst(world, root, *library, *prefab, out, addresses);
+    DescribePrefabInstanceAgainst(world, root, *library, *prefab, parentIndex, out, addresses);
     return true;
 }
 
 void DescribePrefabInstanceAgainst(ECS::World& world, ECS::EntityHandle root, PrefabLibrary& library,
-                                   const PrefabTemplate& generation, std::vector<PrefabInstanceEntity>& out,
-                                   std::vector<std::string>& outAddresses)
+                                   const PrefabTemplate& generation, Components::ParentRelationIndex& parentIndex,
+                                   std::vector<PrefabInstanceEntity>& out, std::vector<std::string>& outAddresses)
 {
     out.clear();
     outAddresses.clear();
@@ -463,30 +466,33 @@ void DescribePrefabInstanceAgainst(ECS::World& world, ECS::EntityHandle root, Pr
 
     const std::string instanceId(rootTag->View());
     FlatMap<std::string, std::size_t> templateIndexByAddress;
-    std::unordered_map<ECS::EntityId, std::string> templateTags;
     for (std::size_t index = 0; index < prefab->Addresses.size(); ++index)
-    {
         templateIndexByAddress.InsertOrAssign(prefab->Addresses[index], index);
-        templateTags[prefab->Entities[index].id] = SceneTagForPath(JoinPath(instanceId, prefab->Addresses[index]));
-    }
 
-    const auto childrenOf = CollectChildren(world);
     std::vector<std::string>& addresses = outAddresses;
     addresses.push_back(std::string());
-    std::unordered_map<ECS::EntityId, std::string> instanceTags{{root.id, instanceId}};
+    FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> instanceTags;
+    instanceTags.reserve(prefab->Addresses.size());
+    instanceTags.emplace(root, instanceId);
     FlatSet<std::string> taken;
     taken.Insert(std::string());
     out.push_back({root, false, {}});
+    std::vector<ECS::EntityHandle> ordered;
     for (std::size_t index = 0; index < out.size(); ++index)
     {
-        const auto children = childrenOf.find(out[index].Entity.id);
-        if (out[index].AddedOnInstance || children == childrenOf.end())
+        if (out[index].AddedOnInstance)
             continue;
-        std::vector<ECS::EntityHandle> ordered = children->second;
+        const std::vector<ECS::EntityHandle>* children = parentIndex.GetSources(world, out[index].Entity);
+        if (!children)
+            continue;
+        ordered.assign(children->begin(), children->end());
         const std::string parentAddress = addresses[index];
-        std::stable_partition(ordered.begin(), ordered.end(),
-                              [&world, &instanceId, &parentAddress](ECS::EntityHandle child)
-                              { return CarriesPathIdentity(world, child, instanceId, parentAddress); });
+        if (ordered.size() > 1)
+        {
+            std::stable_partition(ordered.begin(), ordered.end(),
+                                  [&world, &instanceId, &parentAddress](ECS::EntityHandle child)
+                                  { return CarriesPathIdentity(world, child, instanceId, parentAddress); });
+        }
         for (const ECS::EntityHandle child : ordered)
         {
             const auto* tag = world.GetComponent<Components::SceneEntityTag>(child);
@@ -494,15 +500,26 @@ void DescribePrefabInstanceAgainst(ECS::World& world, ECS::EntityHandle root, Pr
             const bool member = tag && IsMemberTag(tag->View()) && templateIndexByAddress.Contains(address) &&
                                 taken.Insert(address);
             if (tag)
-                instanceTags[child.id] = std::string(tag->View());
+                instanceTags[child] = std::string(tag->View());
             out.push_back({child, !member, {}});
             addresses.push_back(member ? std::move(address) : std::string());
         }
     }
 
+    // The template's entity references write as the identities the instance gives its members; a
+    // member that the instance does not have has none.
+    FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> templateTags;
+    templateTags.reserve(prefab->Addresses.size());
+    for (std::size_t index = 0; index < prefab->Addresses.size(); ++index)
+    {
+        const std::string& address = prefab->Addresses[index];
+        templateTags[prefab->Entities[index]] =
+            taken.Contains(address) ? SceneTagForPath(JoinPath(instanceId, address)) : std::string();
+    }
+
     AssetManagerSceneResolver resolver(engine.GetAssetManager(), engine.GetResolvedAssetRoot(),
                                        AssetManagerSceneResolver::UnknownFile::AssignGuid);
-    SceneWriteContext instanceCtx{};
+    SceneWriteContext instanceCtx = SceneWriteContext::ForWorld(world);
     instanceCtx.SceneFile = &prefab->Path;
     instanceCtx.AssetRoot = resolver.GetAssetRoot();
     instanceCtx.Resolver = &resolver;

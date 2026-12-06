@@ -1,6 +1,6 @@
 #include "Assets/DayCycleProfile.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Rendering/Sky/SkySunState.h"
 #include "Scene/SceneValue.h"

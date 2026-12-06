@@ -19,6 +19,8 @@
 #include "Editor/Registries/DebugRequestGateRegistry.h"
 #include "EditorChangeNotifications.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "LogCapture.h"
+#include "Logger/Logger.h"
 #include "MarkupECS/MarkupService.h"
 #include "Markups/MarkupEditorBridge.h"
 #include "Markups/MarkupRequestGate.h"
@@ -103,7 +105,9 @@ class DebugServerRequestGatesTest : public ::testing::Test
         WSADATA wsa{};
         ASSERT_EQ(WSAStartup(MAKEWORD(2, 2), &wsa), 0);
 #endif
-        MarkupECS::MarkupService::Initialize();
+        m_OwnsMarkups = !MarkupECS::MarkupService::IsInitialized();
+        if (m_OwnsMarkups)
+            MarkupECS::MarkupService::Initialize();
         m_Bridge = std::make_unique<Editor::MarkupEditorBridge>(
             m_Notifications, []() { return int64{1000}; }, []() { return std::optional<std::filesystem::path>(); });
         Editor::MarkupEditorBridge::Install(m_Bridge.get());
@@ -119,7 +123,8 @@ class DebugServerRequestGatesTest : public ::testing::Test
             CloseSocket(m_Client);
         m_Server.Stop();
         m_Bridge.reset();
-        MarkupECS::MarkupService::Shutdown();
+        if (m_OwnsMarkups)
+            MarkupECS::MarkupService::Shutdown();
 #ifdef _WIN32
         WSACleanup();
 #endif
@@ -213,6 +218,7 @@ class DebugServerRequestGatesTest : public ::testing::Test
     EditorDebugServer m_Server{m_Gates};
     SocketType m_Client = kInvalidSocket;
     uint16_t m_Port = 0;
+    bool m_OwnsMarkups = false;
 };
 
 } // namespace
@@ -231,6 +237,49 @@ TEST_F(DebugServerRequestGatesTest, AThrowingHandlerStillClosesTheAgentScope)
     ASSERT_TRUE(FlushUntil([&] { return handled; })) << "the request never reached the handler";
     EXPECT_EQ(m_Bridge->CurrentAuthor(), Components::MarkupAuthor::User);
     EXPECT_EQ(UserEditAuthor(), Components::MarkupAuthor::User);
+}
+
+// A handler that throws is refused to its caller and logged with its method, on the main thread
+// and on the network thread: the reply alone leaves the editor's log without a trace of it.
+TEST_F(DebugServerRequestGatesTest, AThrowingHandlerIsLoggedWithItsMethodOnEitherThread)
+{
+    std::vector<std::string> errors;
+    const TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+    m_Server.RegisterHandler("markup_comment", [](const EditorDebugServer::RequestContext&) -> nlohmann::json {
+        throw std::runtime_error("main failure");
+    });
+    m_Server.RegisterHandler(
+        "shutdown",
+        [](const EditorDebugServer::RequestContext&) -> nlohmann::json { throw std::runtime_error("network failure"); },
+        EditorDebugServer::HandlerThread::Network);
+    StartAndConnect();
+
+    Send("1", "markup_comment");
+    const std::string mainReply = ReadReply().dump();
+    Send("2", "shutdown");
+    const std::string networkReply = ReadReply().dump();
+
+    EXPECT_NE(mainReply.find("main failure"), std::string::npos) << mainReply;
+    EXPECT_NE(networkReply.find("network failure"), std::string::npos) << networkReply;
+    Logger::Log::Flush();
+    EXPECT_EQ(TestLog::CountLinesContaining(errors, "markup_comment failed: Handler exception: main failure"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(errors, "shutdown failed: Handler exception: network failure"), 1u);
+}
+
+// A throw of a type that is not a std::exception is refused and logged with its method too.
+TEST_F(DebugServerRequestGatesTest, AHandlerThatThrowsANonStandardTypeIsLoggedWithItsMethod)
+{
+    std::vector<std::string> errors;
+    const TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+    m_Server.RegisterHandler("get_log", [](const EditorDebugServer::RequestContext&) -> nlohmann::json { throw 1; });
+    StartAndConnect();
+
+    Send("1", "get_log");
+    const std::string reply = ReadReply().dump();
+
+    EXPECT_NE(reply.find("non-standard exception"), std::string::npos) << reply;
+    Logger::Log::Flush();
+    EXPECT_EQ(TestLog::CountLinesContaining(errors, "get_log failed: Handler threw a non-standard exception"), 1u);
 }
 
 // Issue #3289: input_text (like send_key) routes its event inside the request, so the edit
@@ -486,7 +535,9 @@ TEST_F(DebugServerRequestGatesTest, TheGatesHearAReplySerializedOnAJobWithoutIts
         heard = response ? *response : nlohmann::json(nullptr);
     };
     m_Gates.Register(std::move(gate));
-    JobSystem::WorkStealingThreadPool jobs(1);
+    // An inline pool runs the job when the handler submits it. The reply is ready at its first
+    // poll, so the server's poll budget cannot end the request first.
+    JobSystem::WorkStealingThreadPool jobs(0);
     const nlohmann::json capture{{"filePath", "C:/captures/screenshot_viewport_1.png"},
                                  {"pngBase64", "iVBORw0KGgo="},
                                  {"width", 640},
@@ -504,7 +555,7 @@ TEST_F(DebugServerRequestGatesTest, TheGatesHearAReplySerializedOnAJobWithoutIts
     Send("1", "take_screenshot");
 
     const nlohmann::json reply = ReadReply();
-    EXPECT_EQ(reply.value("result", nlohmann::json()), capture) << "the client receives the reply whole";
+    EXPECT_EQ(reply.value("result", nlohmann::json()), capture) << "the client receives the reply whole: " << reply.dump();
     ASSERT_TRUE(FlushUntil([&] { return heard.has_value(); }));
     nlohmann::json expected = reply;
     expected["result"].erase("pngBase64");

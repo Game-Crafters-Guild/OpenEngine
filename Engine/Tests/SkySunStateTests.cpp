@@ -2,17 +2,26 @@
 // bearing on the template's path, its elevation above the horizon the main camera sees, the moon's
 // elevation and phase, and the extraction context carrying it to the volume effects.
 
-#include <gtest/gtest.h>
-
-#include <cmath>
-
+#include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
+#include "Components/Rendering/PostProcessEffects/HeightFogEffectPresets.h"
+#include "Components/Rendering/SkySunPath.h"
+#include "Components/Terrain/Terrain.h"
+#include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "Engine/Rendering/PostProcessVolumeExtract.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Sky/AtmosphereTransmittance.h"
 #include "Rendering/Sky/SkySunState.h"
 #include "Rendering/Sky/SkySystem.h"
+#include "Rendering/Sky/SolarPath.h"
 #include "SkySunAnchorHarness.h"
 #include "TestCameraEye.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 
@@ -167,4 +176,132 @@ TEST(SkySunState, TheExtractionContextCarriesTheSunState)
     EXPECT_EQ(context.SunState.MoonPhaseFraction, published.MoonPhaseFraction);
     EXPECT_EQ(context.SunState.MoonSunSeparation, published.MoonSunSeparation);
     EXPECT_NE(context.SunState.SunElevation, defaults.SunElevation);
+}
+
+// A sky linked to a directional light it does not drive computes its hour from the light's
+// direction without mutating SkyEnvironment::TimeOfDayHours. Height fog time-of-day extraction
+// must read that sky hour (dusk), not the authored midday value stored on the component.
+TEST(SkySunState, HeightFogTimeOfDayFollowsLinkedLightInsteadOfAuthoredHour)
+{
+    SkySunAnchorHarness rig;
+    Components::SkyEnvironment authoredSky{};
+    authoredSky.TimeOfDayHours = 12.0f;
+    const Rendering::SolarFrame frame = Rendering::MakeSolarFrame(Components::SkySunPath::PathAngles(authoredSky));
+    const Mathematics::Vector3 duskTowardSun = Rendering::SolarDirectionAtHour(frame, 18.0f);
+
+    const ECS::EntityHandle light = rig.AddDirectional(100000.0f, Components::LightUnit::Lux);
+    const Components::Transform pose = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{}, RotationFromPlusZ(duskTowardSun * -1.0f), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    rig.World.AddComponentImmediate(light, pose);
+    Components::WorldTransform worldTransform{};
+    worldTransform.Basis = pose.Basis;
+    worldTransform.Version = 1u;
+    rig.World.AddComponentImmediate(light, worldTransform);
+
+    authoredSky.SunLight = light;
+    authoredSky.TimeOfDayDrivesSunLight = false;
+    rig.SetSky(authoredSky);
+
+    const ECS::EntityHandle fogVolume = rig.World.CreateEntity();
+    Components::HeightFogEffect fogEffect{};
+    fogEffect.Enabled = true;
+    fogEffect.UseTimeOfDay = true;
+    rig.World.AddComponentImmediate(fogVolume, fogEffect);
+
+    rig.System.Update(rig.World, 0.0f);
+
+    const float expectedHour = Rendering::SolarHourFromDirection(frame, duskTowardSun);
+    ASSERT_NEAR(expectedHour, 18.0f, 0.05f);
+
+    const Engine::Renderer::PostProcessExtractContext context =
+        Engine::Renderer::MakePostProcessExtractContext(rig.World, &rig.Services);
+    EXPECT_NEAR(context.TimeOfDayHours, expectedHour, 1e-4f);
+    EXPECT_EQ(rig.Sky().TimeOfDayHours, 12.0f) << "the authored component hour must remain unchanged";
+
+    Engine::Renderer::PostProcessExtractedVolume extracted{};
+    Rendering::PostProcessEffectRegistry::ForEach(
+        [&rig, fogVolume, &context, &extracted](const Rendering::PostProcessEffectDescriptor& descriptor)
+        {
+            if (descriptor.ComponentName == "HeightFogEffect" && descriptor.Extract)
+                descriptor.Extract(rig.World, fogVolume, context, extracted);
+        });
+    ASSERT_TRUE(extracted.HasHeightFog);
+
+    Components::HeightFogEffect expectedDusk = fogEffect;
+    Components::ApplyHeightFogTimeOfDay(expectedDusk, expectedHour, context.DayKeyTimesHours);
+    Components::HeightFogEffect expectedMidday = fogEffect;
+    Components::ApplyHeightFogTimeOfDay(expectedMidday, 12.0f, context.DayKeyTimesHours);
+    ASSERT_NE(expectedDusk.Density, expectedMidday.Density);
+    ASSERT_NE(expectedDusk.Intensity, expectedMidday.Intensity);
+
+    EXPECT_FLOAT_EQ(extracted.Settings.HeightFogDensity, expectedDusk.Density);
+    EXPECT_FLOAT_EQ(extracted.Settings.HeightFogIntensity, expectedDusk.Intensity);
+    EXPECT_FLOAT_EQ(extracted.Settings.HeightFogEmissiveR, expectedDusk.Emissive[0]);
+}
+
+// The extraction context carries the editor's time-of-day preview hour without mutating the
+// authored SkyEnvironment::TimeOfDayHours component.
+TEST(SkySunState, ExtractionContextCarriesEditorPreviewHour)
+{
+    SunStateRig previewRig(0.0f);
+    previewRig.RunAt(10.0f);
+    previewRig.Rig.System.SetPreviewHour(previewRig.Rig.World.GetWorldId(), 18.5f);
+    previewRig.Rig.System.Update(previewRig.Rig.World, 0.0f);
+
+    const Engine::Renderer::PostProcessExtractContext previewContext =
+        Engine::Renderer::MakePostProcessExtractContext(previewRig.Rig.World, &previewRig.Rig.Services);
+    EXPECT_FLOAT_EQ(previewContext.TimeOfDayHours, 18.5f);
+    EXPECT_FLOAT_EQ(previewRig.Rig.Sky().TimeOfDayHours, 10.0f);
+}
+
+// On a spherical planet, a camera on the far side of an equatorial noon sun sits at midnight:
+// the extraction context reads that local midnight hour while the sky keeps 12:00 for sun placement.
+TEST(SkySunState, ExtractionContextCarriesSphericalPlanetLocalHour)
+{
+    SkySunAnchorHarness planetRig;
+    Components::SkyEnvironment equatorSky{};
+    equatorSky.Latitude = 0.0f;
+    equatorSky.TimeOfDayHours = 12.0f;
+    planetRig.SetSky(equatorSky);
+    Components::Terrain planet{};
+    planet.Domain = Components::TerrainDomain::Spherical;
+    planet.PlanetRadius = 2000.0f;
+    const ECS::EntityHandle planetEntity = planetRig.World.CreateEntity();
+    planetRig.World.AddComponentImmediate(planetEntity, planet);
+    planetRig.World.AddComponentImmediate(planetEntity, Components::WorldTransform{});
+    const Rendering::CameraId camera = planetRig.Services.Views().AllocateCamera("Game View");
+    Rendering::CameraData cameraData{};
+    cameraData.cameraPos.y = -2001.7f;
+    planetRig.Services.Views().SetCameraData(
+        camera, ::GameEngine::Tests::TestCameraWithEye(cameraData), Rendering::CameraRanges{});
+    planetRig.Services.Views().AllocateView("Game View", camera, Rendering::ViewPurpose::Game);
+
+    planetRig.System.Update(planetRig.World, 0.0f);
+    const auto* skyFeature = planetRig.Services.GetFeature<Engine::Renderer::SkyRenderFeature>();
+    ASSERT_NE(skyFeature, nullptr);
+    EXPECT_FLOAT_EQ(skyFeature->GetSettings().timeOfDayHours, 12.0f);
+
+    const Engine::Renderer::PostProcessExtractContext planetContext =
+        Engine::Renderer::MakePostProcessExtractContext(planetRig.World, &planetRig.Services);
+    const float hoursFromMidnight = std::min(planetContext.TimeOfDayHours, 24.0f - planetContext.TimeOfDayHours);
+    EXPECT_NEAR(hoursFromMidnight, 0.0f, 0.05f);
+}
+
+// A published sky hour belongs to the world that published it; another world keeps its own
+// SkyEnvironment::TimeOfDayHours.
+TEST(SkySunState, ExtractionContextDoesNotLeakPublishedSkyHourToAnotherWorld)
+{
+    SunStateRig publishedRig(0.0f);
+    publishedRig.RunAt(10.0f);
+    publishedRig.Rig.System.SetPreviewHour(publishedRig.Rig.World.GetWorldId(), 18.5f);
+    publishedRig.Rig.System.Update(publishedRig.Rig.World, 0.0f);
+
+    ECS::World otherWorld;
+    const ECS::EntityHandle otherSkyEntity = otherWorld.CreateEntity();
+    Components::SkyEnvironment otherSky{};
+    otherSky.TimeOfDayHours = 8.0f;
+    otherWorld.AddComponentImmediate(otherSkyEntity, otherSky);
+    const Engine::Renderer::PostProcessExtractContext otherContext =
+        Engine::Renderer::MakePostProcessExtractContext(otherWorld, &publishedRig.Rig.Services);
+    EXPECT_FLOAT_EQ(otherContext.TimeOfDayHours, 8.0f);
 }

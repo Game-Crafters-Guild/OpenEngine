@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using NUnit.Framework;
+using GameEngine.ECS.Internal;
 using GameEngine.Scripting;
 
 namespace GameEngine.ManagedInteropTests
@@ -58,9 +59,6 @@ namespace GameEngine.ManagedInteropTests
         [DllImport(kLib, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_TestUI_RegisterNoopEvent(ulong instanceId,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string eventName);
-
-        private const int kOk = 0;
-        private const int kInvalidArg = -2;
 
         private const string kFocusIn = "UI.FocusIn";
         private const string kMouseMove = "UI.MouseMove";
@@ -291,16 +289,16 @@ namespace GameEngine.ManagedInteropTests
             ulong label = AddElement("hp-label", "label");
             ulong button = AddElement("damage-btn", "button");
 
-            Assert.That(GE_UIElement_SetLabelText(label, "100 / 100"), Is.EqualTo(kOk));
-            Assert.That(GE_UIElement_SetLabelText(button, "nope"), Is.EqualTo(kInvalidArg),
+            Assert.That(GE_UIElement_SetLabelText(label, "100 / 100"), Is.EqualTo((int)NativeResult.Ok));
+            Assert.That(GE_UIElement_SetLabelText(button, "nope"), Is.EqualTo((int)NativeResult.InvalidArg),
                 "SetLabelText on a live non-Label must be InvalidArg, not a silent success");
-            Assert.That(GE_UIElement_SetLabelText(panel, "nope"), Is.EqualTo(kInvalidArg));
+            Assert.That(GE_UIElement_SetLabelText(panel, "nope"), Is.EqualTo((int)NativeResult.InvalidArg));
 
-            Assert.That(GE_TestUI_RegisterNoopEvent(button, "UI.ButtonClick"), Is.EqualTo(kOk));
-            Assert.That(GE_TestUI_RegisterNoopEvent(panel, "UI.ButtonClick"), Is.EqualTo(kInvalidArg),
+            Assert.That(GE_TestUI_RegisterNoopEvent(button, "UI.ButtonClick"), Is.EqualTo((int)NativeResult.Ok));
+            Assert.That(GE_TestUI_RegisterNoopEvent(panel, "UI.ButtonClick"), Is.EqualTo((int)NativeResult.InvalidArg),
                 "a click subscription on a non-Button must be refused — nothing else dispatches "
                 + "UI.ButtonClick, so it could never fire");
-            Assert.That(GE_TestUI_RegisterNoopEvent(panel, "UI.MouseMove"), Is.EqualTo(kOk),
+            Assert.That(GE_TestUI_RegisterNoopEvent(panel, "UI.MouseMove"), Is.EqualTo((int)NativeResult.Ok),
                 "control: the refusal above is about the EVENT, not about this element");
         }
 

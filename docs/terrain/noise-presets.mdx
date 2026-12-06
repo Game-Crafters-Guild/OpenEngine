@@ -30,13 +30,15 @@ The preset sets the octaves of 250 m and smaller. Each of them has a fixed fract
 
 ## Height Scale
 
-**Height Scale** is the height of the octaves of 250 m and smaller together: on a terrain under 2 km, the lowest possible point is the terrain's origin and the highest is Height Scale above it. On a larger terrain the larger octaves rise above that, and **Height Range** under Height Scale shows the range that the terrain's heights reach. Height Scale multiplies every octave: half the Height Scale gives half the height at every size.
+**Height Scale** is the height of the octaves of 250 m and smaller together: on a terrain under 2 km, the lowest possible point is the terrain's origin and the highest is Height Scale above it. On a larger terrain the larger octaves rise above that, and **Height Range** under Height Scale shows the lowest and highest ground of the whole terrain with its modifier volumes, read on a grid of the terrain's samples ([Surface Rules](surface-rules.mdx#default-rules)). Height Scale multiplies every octave: half the Height Scale gives half the height at every size.
 
 The volume's **Weight** also multiplies the relief: Weight 0.5 gives half the preset's height at every point, and Weight 1 gives the full preset. The slopes become gentler with the height, and [Surface Rules](surface-rules.mdx) read the new slopes, so a rule that paints steep ground (rock, for example) covers less ground at a lower Weight. The terrain's relief line names the Weight when it is not 1. Height Scale is the terrain's height budget, and Weight is this volume's share of it: for more relief, raise Height Scale.
 
 ## Set the preset
 
-Select the **Terrain Noise** volume: the **Select** action on the terrain's relief line selects it. Its **Noise** effect shows **Mode** and, in Generated mode, **Noise Preset**. The rows Frequency, Amplitude, Octaves and the erosion rows belong to **Displace** mode, which adds noise inside a volume's shape through the modifier stack.
+Select the **Terrain Noise** volume: the **Select** action on the terrain's relief line selects it. Its **Noise** effect shows **Mode** and, in Generated mode, **Noise Preset**. The rows Feature Size, Amplitude, Octaves and the erosion rows belong to **Displace** mode, which adds noise inside a volume's shape through the modifier stack.
+
+**Feature Size** is the width of the largest bumps, in meters (default 64 m); each further octave makes the bumps **Lacunarity** times smaller. The bumps keep their size on every terrain: after a change of Samples Per Meter, on a larger terrain and on a second terrain under the same volume, the bumps are the same. On a planet the bumps have the same size, and their pattern follows the volume's center. The scene file writes it as `TerrainNoiseEffect.featureSize`.
 
 A Generated noise is read only on a Global volume, and only by a planar terrain whose Base Source is Flat. On a volume of another shape, or with no Flat terrain in the scene, the effect adds nothing and its inspector says what to change. A volume with **Weight** 0, a disabled volume and a disabled Noise effect add nothing. With several Global volumes in Generated mode, the volume with the highest **Priority** sets the relief, and the inspector of each other volume names the volume that sets it.
 

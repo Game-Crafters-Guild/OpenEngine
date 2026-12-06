@@ -21,9 +21,9 @@ GridSettings MakeAStarSettings(uint32 width, uint32 depth, GridType type = GridT
     GridSettings settings;
     settings.Type = type;
     settings.CellSize = 1.0f;
-    settings.OriginX = 0.0f;
-    settings.OriginY = 0.0f;
-    settings.OriginZ = 0.0f;
+    settings.Origin.X = 0.0f;
+    settings.Origin.Y = 0.0f;
+    settings.Origin.Z = 0.0f;
     settings.Width = width;
     settings.Depth = depth;
     settings.MaxSlope = 45.0f;
@@ -142,6 +142,41 @@ TEST_F(AStarSolverTest, DiagonalMovementPreferredWhenShorter)
     EXPECT_LE(path.size(), 7u);
 }
 
+// A diagonal step passes the corner of its two side cells. Past the corner of a body that stands with no destination
+// the route goes round by the free side cell; past a moving body or a lookahead stamp it takes the diagonal.
+TEST_F(AStarSolverTest, ADiagonalPastAStandingBodysCornerIsNotTaken)
+{
+    for (const CellStamp stamp : {CellStamp::StandingBody, CellStamp::MovingBody, CellStamp::Lookahead})
+    {
+        GridMap grid(MakeAStarSettings(3, 3));
+        grid.ReserveCell(1, 0, 99, stamp, 0.0f, 100.0f);
+        std::vector<uint32> path;
+        ASSERT_TRUE(SolveInWindow(m_Solver, grid, grid.CellIndex(0, 0), grid.CellIndex(1, 1), 0, 0.0f, 0, path));
+        if (stamp == CellStamp::StandingBody)
+            EXPECT_EQ(path, (std::vector<uint32>{grid.CellIndex(0, 0), grid.CellIndex(0, 1), grid.CellIndex(1, 1)}))
+                << "the route goes round the standing body's corner by the free side cell";
+        else
+            EXPECT_EQ(path, (std::vector<uint32>{grid.CellIndex(0, 0), grid.CellIndex(1, 1)}))
+                << "stamp " << static_cast<int>(stamp) << ": the route takes the diagonal";
+    }
+}
+
+// Where a diagonal past a standing body's corner is the only link, the goal is not reached, as past a wall. The
+// side cells are cliffs: open, so the diagonal is listed, but too high to enter.
+TEST_F(AStarSolverTest, ADiagonalPastAStandingBodysCornerOnTheOnlyLinkIsUnreachable)
+{
+    GridMap grid(MakeAStarSettings(2, 2));
+    grid.SetCellLocalHeight(1, 0, 2.0f);
+    grid.SetCellLocalHeight(0, 1, 2.0f);
+    uint32 expansions = 0;
+    EXPECT_EQ(SolveCountingExpansions(m_Solver, grid, grid.CellIndex(0, 0), grid.CellIndex(1, 1), 0, expansions),
+              GridSolveEnd::Reached)
+        << "setup: the diagonal joins the two low cells";
+    grid.ReserveCell(1, 0, 99, CellStamp::StandingBody, 0.0f, 100.0f);
+    EXPECT_EQ(SolveCountingExpansions(m_Solver, grid, grid.CellIndex(0, 0), grid.CellIndex(1, 1), 0, expansions),
+              GridSolveEnd::Unreachable);
+}
+
 TEST_F(AStarSolverTest, HexGridPathOnOpenGrid)
 {
     GridMap grid(MakeAStarSettings(10, 10, GridType::Hex));
@@ -225,7 +260,7 @@ TEST_F(AStarSolverTest, ReservationPenaltyAvoidsReservedCells)
 {
     GridMap grid(MakeAStarSettings(3, 3));
 
-    grid.ReserveCell(1, 1, 99, 100.0f);
+    grid.ReserveCell(1, 1, 99, CellStamp::Lookahead, 0.0f, 100.0f);
 
     uint32 startIndex = grid.CellIndex(0, 0);
     uint32 endIndex = grid.CellIndex(2, 2);
@@ -268,7 +303,7 @@ TEST_F(AStarSolverTest, ReservationPenaltyAvoidsReservedCells)
 TEST_F(AStarSolverTest, OccupancyBlocksOtherAgentsButAllowsDest)
 {
     GridMap grid(MakeAStarSettings(3, 3));
-    grid.ReserveCell(1, 1, 99, 100.0f, true);
+    grid.ReserveCell(1, 1, 99, CellStamp::MovingBody, 0.0f, 100.0f);
 
     uint32 startIndex = grid.CellIndex(0, 0);
     uint32 endIndex = grid.CellIndex(2, 2);
@@ -287,13 +322,60 @@ TEST_F(AStarSolverTest, OccupancyBlocksOtherAgentsButAllowsDest)
 TEST_F(AStarSolverTest, OccupancyOnOnlyCorridorIsTax)
 {
     GridMap grid(MakeAStarSettings(3, 1));
-    grid.ReserveCell(1, 0, 99, 100.0f, true);
+    grid.ReserveCell(1, 0, 99, CellStamp::MovingBody, 0.0f, 100.0f);
 
     std::vector<uint32> path;
     ASSERT_TRUE(SolveInWindow(m_Solver, grid, grid.CellIndex(0, 0), grid.CellIndex(2, 0), 0, 0.0f, 0, path))
         << "Occupancy must not Failed a walkable dest when it is the only corridor cell";
     ASSERT_EQ(path.size(), 3u);
     EXPECT_EQ(path[1], grid.CellIndex(1, 0));
+}
+
+// A body that stands with no destination will not leave its cell: the route goes round it, also through the
+// cells beside it when moving bodies stamp them.
+TEST_F(AStarSolverTest, ARouteGoesRoundAStandingBodyAlsoThroughCellsOfMovingBodies)
+{
+    GridMap grid(MakeAStarSettings(5, 3));
+    grid.ReserveCell(2, 1, 97, CellStamp::StandingBody, 0.0f, 100.0f);
+    grid.ReserveCell(2, 0, 98, CellStamp::MovingBody, 0.0f, 100.0f);
+    grid.ReserveCell(2, 2, 99, CellStamp::MovingBody, 0.0f, 100.0f);
+
+    std::vector<uint32> path;
+    ASSERT_TRUE(SolveInWindow(m_Solver, grid, grid.CellIndex(0, 1), grid.CellIndex(4, 1), 0, 0.0f, 0, path));
+    for (uint32 cell : path)
+        EXPECT_NE(cell, grid.CellIndex(2, 1)) << "the route goes through the standing body's cell";
+}
+
+// The cost of a standing body is not a wall: when its cell is the only way, the route goes through it.
+TEST_F(AStarSolverTest, ARouteGoesThroughAStandingBodyOnTheOnlyWay)
+{
+    GridMap grid(MakeAStarSettings(5, 1));
+    grid.ReserveCell(2, 0, 99, CellStamp::StandingBody, 0.0f, 100.0f);
+
+    std::vector<uint32> path;
+    ASSERT_TRUE(SolveInWindow(m_Solver, grid, grid.CellIndex(0, 0), grid.CellIndex(4, 0), 0, 0.0f, 0, path));
+    ASSERT_EQ(path.size(), 5u);
+    EXPECT_EQ(path[2], grid.CellIndex(2, 0));
+}
+
+// A moving body's cell costs four open cells. Two lanes of the same length lead from (0, 1) to (4, 1), z=0 and
+// z=2: the route takes the lane through the moving body when the other lane's cell costs more than four.
+TEST_F(AStarSolverTest, AMovingBodysCellCostsFourOpenCells)
+{
+    GridMap grid(MakeAStarSettings(5, 3));
+    for (uint32 x = 1; x <= 3; ++x)
+        grid.SetCellBlocked(x, 1, true);
+    grid.ReserveCell(2, 0, 99, CellStamp::MovingBody, 0.0f, 100.0f);
+
+    for (const float32 otherCost : {3.5f, 4.5f})
+    {
+        grid.SetCellCost(2, 2, otherCost);
+        std::vector<uint32> path;
+        ASSERT_TRUE(SolveInWindow(m_Solver, grid, grid.CellIndex(0, 1), grid.CellIndex(4, 1), 0, 0.0f, 0, path));
+        const uint32 lane = otherCost < 4.0f ? grid.CellIndex(2, 2) : grid.CellIndex(2, 0);
+        EXPECT_NE(std::find(path.begin(), path.end(), lane), path.end())
+            << "with the other lane's cell at cost " << otherCost;
+    }
 }
 
 TEST_F(AStarSolverTest, StepHeightBlocksPath)
@@ -308,7 +390,7 @@ TEST_F(AStarSolverTest, StepHeightBlocksPath)
     GridMap grid(settings);
 
     // Middle cell is too high to step onto
-    grid.SetCellHeight(1, 0, 1.0f);
+    grid.SetCellLocalHeight(1, 0, 1.0f);
 
     AStarSolver solver;
     std::vector<uint32> path;
@@ -328,7 +410,7 @@ TEST_F(AStarSolverTest, SlopeBlocksPath)
     GridMap grid(settings);
 
     // Middle cell height creates a slope > 30 degrees (tan(30) ~= 0.577, so height > 0.577 * cellSize)
-    grid.SetCellHeight(1, 0, 1.0f); // slope = atan2(1.0, 1.0) = 45 degrees > 30
+    grid.SetCellLocalHeight(1, 0, 1.0f); // slope = atan2(1.0, 1.0) = 45 degrees > 30
 
     AStarSolver solver;
     std::vector<uint32> path;
@@ -425,7 +507,7 @@ TEST_F(AStarSolverTest, ARidgeRaisedAfterASolveSeparatesTheRegions)
     ASSERT_TRUE(SolveInWindow(m_Solver, grid, west, east, 0, 0.0f, 0, path));
 
     for (uint32 z = 0; z < 32; ++z)
-        grid.SetCellHeight(16, z, 2.0f);
+        grid.SetCellLocalHeight(16, z, 2.0f);
     AStarSolver freshSolver;
     EXPECT_FALSE(SolveInWindow(freshSolver, grid, west, east, 0, 0.0f, 0, path));
     EXPECT_EQ(freshSolver.HeldBytes(), 0u) << "the solve across the ridge searched";
@@ -439,7 +521,7 @@ TEST_F(AStarSolverTest, ARidgeOfExactlyTheStepHeightJoinsTheRegions)
     GridMap grid(MakeAStarSettings(32, 32));
     const float32 stepHeight = grid.GetSettings().MaxStepHeight;
     for (uint32 z = 0; z < 32; ++z)
-        grid.SetCellHeight(16, z, stepHeight);
+        grid.SetCellLocalHeight(16, z, stepHeight);
     const uint32 west = grid.CellIndex(2, 16);
     const uint32 east = grid.CellIndex(29, 16);
     std::vector<uint32> path;
@@ -471,14 +553,14 @@ TEST_F(AStarSolverTest, LoweringARidgeJoinsTheRegions)
 {
     GridMap grid(MakeAStarSettings(32, 32));
     for (uint32 z = 0; z < 32; ++z)
-        grid.SetCellHeight(16, z, 2.0f);
+        grid.SetCellLocalHeight(16, z, 2.0f);
     const uint32 west = grid.CellIndex(2, 16);
     const uint32 east = grid.CellIndex(29, 16);
     std::vector<uint32> path;
     ASSERT_FALSE(SolveInWindow(m_Solver, grid, west, east, 0, 0.0f, 0, path));
 
     for (uint32 z = 0; z < 32; ++z)
-        grid.SetCellHeight(16, z, 0.0f);
+        grid.SetCellLocalHeight(16, z, 0.0f);
     EXPECT_TRUE(SolveInWindow(m_Solver, grid, west, east, 0, 0.0f, 0, path)) << "the lowered ridge still split the regions";
 }
 
@@ -559,7 +641,7 @@ TEST_F(AStarSolverTest, ADiagonalStepBetweenTwoCliffsJoinsTheRegions)
             for (uint32 x = 0; x < 8; ++x)
             {
                 const bool low = ((x < 4) == (z < 4)) == lowQuadrantsOnTheRisingDiagonal;
-                grid.SetCellHeight(x, z, low ? 0.0f : 2.0f);
+                grid.SetCellLocalHeight(x, z, low ? 0.0f : 2.0f);
             }
         }
         // The corner cells are (3, 4) and (4, 3), or (3, 3) and (4, 4); block the cell beyond each.
@@ -630,8 +712,8 @@ std::vector<uint32> StepsFrom(const GridMap& grid, uint32 cell, uint32 agentCell
                 footprintOpen = footprintOpen && open(fx, fz);
         if (!footprintOpen)
             continue;
-        const float32 rise = std::abs(grid.GetCellHeight(static_cast<uint32>(nx), static_cast<uint32>(nz)) -
-                                      grid.GetCellHeight(cellX, cellZ));
+        const float32 rise = std::abs(grid.GetCellLocalHeight(static_cast<uint32>(nx), static_cast<uint32>(nz)) -
+                                      grid.GetCellLocalHeight(cellX, cellZ));
         const float32 run = (diagonal ? kDiagonal : 1.0f) * settings.CellSize;
         if (rise > settings.MaxStepHeight || Mathematics::ToDegrees(std::atan2(rise, run)) > settings.MaxSlope)
             continue;
@@ -712,8 +794,8 @@ void FillTwinGrids(GridMap& wallsStatic, GridMap& wallsDynamic, std::mt19937& ra
         for (uint32 x = 0; x < settings.Width; ++x)
         {
             const float32 height = plateaus[(z / kPlateau) * plateausPerRow + x / kPlateau];
-            wallsStatic.SetCellHeight(x, z, height);
-            wallsDynamic.SetCellHeight(x, z, height);
+            wallsStatic.SetCellLocalHeight(x, z, height);
+            wallsDynamic.SetCellLocalHeight(x, z, height);
             const float32 roll = unit(random);
             if (roll < wallDensity)
             {

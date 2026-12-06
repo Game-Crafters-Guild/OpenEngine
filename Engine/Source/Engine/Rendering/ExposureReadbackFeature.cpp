@@ -1,5 +1,7 @@
 #include "Engine/Rendering/ExposureReadbackFeature.h"
 
+#include "Engine/Rendering/ViewRegistry.h"
+
 #include <cmath>
 
 namespace GameEngine::Engine::Renderer
@@ -21,8 +23,9 @@ Rendering::BufferDesc ReadbackSlotDesc()
 }
 } // namespace
 
-ExposureReadbackFeature::ExposureReadbackFeature()
+ExposureReadbackFeature::ExposureReadbackFeature(ViewRegistry& views)
     : m_Rings(ReadbackSlotDesc(), "AutoExposure.Readback.View")
+    , m_ViewReleased(views.RegisterViewReleased([this](Rendering::ViewId viewId) { ReleaseView(viewId); }))
 {
 }
 
@@ -35,11 +38,16 @@ void ExposureReadbackFeature::SetReadbackEnabled(Rendering::ViewId viewId, bool 
 {
     if (enabled)
     {
-        m_Views[viewId].Enabled = true;
+        m_Views.GetOrInsert(viewId).Enabled = true;
         return;
     }
+    ReleaseView(viewId);
+}
+
+void ExposureReadbackFeature::ReleaseView(Rendering::ViewId viewId)
+{
     m_Rings.DestroyView(m_Device, viewId);
-    m_Views.erase(viewId);
+    m_Views.Erase(viewId);
 }
 
 void ExposureReadbackFeature::OnDeviceRebuilt(Rendering::IDevice* device)
@@ -58,8 +66,8 @@ void ExposureReadbackFeature::OnDeviceRebuilt(Rendering::IDevice* device)
 
 bool ExposureReadbackFeature::IsReadbackEnabled(Rendering::ViewId viewId) const
 {
-    const auto it = m_Views.find(viewId);
-    return it != m_Views.end() && it->second.Enabled;
+    const ViewState* view = m_Views.Find(viewId);
+    return view && view->Enabled;
 }
 
 Rendering::BufferHandle ExposureReadbackFeature::AcquireSlotRG(
@@ -86,10 +94,10 @@ void ExposureReadbackFeature::OnFrameStreamRetiredRG(Rendering::RenderGraph::RGF
 bool ExposureReadbackFeature::TryResolveAdaptedExposure(Rendering::ViewId viewId,
                                                         float& outLinearScale, uint64_t* outFrameIndex)
 {
-    const auto it = m_Views.find(viewId);
-    if (it == m_Views.end())
+    ViewState* found = m_Views.Find(viewId);
+    if (!found)
         return false;
-    ViewState& view = it->second;
+    ViewState& view = *found;
     State state{};
     SlotTag tag{};
     if (m_Rings.ReadNewestInto(m_Device, viewId, &state, sizeof(state), &tag))

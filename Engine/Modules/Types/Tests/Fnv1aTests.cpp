@@ -19,6 +19,8 @@ using GameEngine::Hashing::HashCombine;
 using GameEngine::Hashing::HashPointer;
 using GameEngine::Hashing::kFnv1a64OffsetBasis;
 using GameEngine::Hashing::kGoldenRatio64;
+using GameEngine::Hashing::PcgHash32;
+using GameEngine::Hashing::PcgHashUnit;
 using GameEngine::Hashing::SplitMix64;
 using GameEngine::Hashing::UnitDraw;
 
@@ -72,6 +74,18 @@ TEST(Fnv1aTests, SplitMix64MatchesTheReferenceGenerator)
     EXPECT_EQ(SplitMix64(kSeed), 6457827717110365317ull);
     EXPECT_EQ(SplitMix64(kSeed + kGoldenRatio64), 3203168211198807973ull);
     EXPECT_EQ(SplitMix64(kSeed + 2 * kGoldenRatio64), 9817491932198370423ull);
+}
+
+TEST(Fnv1aTests, PcgHashKeepsTheValuesOfTheShaderHash)
+{
+    // The values of GE_HashU32 and GE_HashUnit (integer_hash.glsl) for the same keys. A shader and its
+    // CPU mirror agree only while both keep these values.
+    EXPECT_EQ(PcgHash32(0u), 129708002u);
+    EXPECT_EQ(PcgHash32(1u), 2831084092u);
+    EXPECT_EQ(PcgHash32(123456789u), 4272394698u);
+    EXPECT_EQ(PcgHash32(0xFFFFFFFFu), 3861530882u);
+    EXPECT_EQ(PcgHashUnit(0u), static_cast<float>(129708002u >> 8) / 16777216.0f);
+    EXPECT_EQ(PcgHashUnit(1u), static_cast<float>(2831084092u >> 8) / 16777216.0f);
 }
 
 TEST(Fnv1aTests, UnitDrawIsAPureFunctionOfEachInput)

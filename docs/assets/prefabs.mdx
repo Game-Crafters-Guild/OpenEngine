@@ -15,7 +15,7 @@ In this version you write a prefab file by hand and place it with a `[prefab]` s
 
 ## The prefab file
 
-A prefab is a text file, `Name.prefab`, in the scene file's form: a `[prefab version=1]` header, then `[resource]`, `[embed]`, `[entity]` and `[prefab]` sections. The file name is the prefab's name. In an `[entity]` section, as in a scene, a component with no fields is written and read as its bare name.
+A prefab is a text file, `Name.prefab`, in the scene file's form: a `[prefab version=1]` header, then `[include]`, `[resource]`, `[embed]`, `[entity]` and `[prefab]` sections. The file name is the prefab's name. In an `[entity]` section, as in a scene, a component with no fields is written and read as its bare name.
 
 ```ini title="Props/Crate.prefab"
 [prefab version=1]
@@ -44,6 +44,61 @@ The rules a load checks, each refused with the line and the fix:
 - **Ids.** Every entity has an id, unique in its file. An id never holds `.`, `/` or `~` (in a scene or a prefab): `.` joins ids into a path, `/` separates an address from its component line, and `~` marks a long scene identity. An id in a prefab file is at most 46 characters.
 - **No subscene.** A prefab holds entities and prefab instances; a subscene goes in a scene. A mark-up goes in a scene too.
 - **No cycle.** A prefab that holds itself through other prefabs is refused, with the chain in the message.
+
+## A material in the file
+
+An `[embed type="Material"]` section holds a material in the scene or prefab file itself, so a small material needs no `.material` file. An entity uses it with `#` and the embed's id.
+
+```ini title="Scenes/Yard.scene"
+[embed id="red_paint" type="Material"]
+baseColor = (0.8, 0.1, 0.1, 1)
+roughness = 0.4
+enableClearCoat = true
+texture.normalMap = [path="Textures/Paint_Normal.png" guid="..."]
+
+[entity id="shed"]
+MeshRenderer.material = #red_paint
+```
+
+The material starts with the values of a new material, and each line sets one value:
+
+- **Keys.** A key is the name of a property of a new material, as a `.material` file writes it, and its case counts: `baseColor`, not `basecolor`. A `texture.<slot>` line (or `textures.<slot>`) sets a texture slot that the standard surface declares: `albedoMap`, `normalMap`, `metallicRoughnessMap`, `emissiveMap`, `aoMap`, `coatNormalMap` or `heightMap`. The prefix is lowercase.
+- **Values.** `true` or `false`, a number, or numbers in parentheses such as `(1, 0, 0, 1)`. The alpha of `baseColor` also sets the opacity.
+- **Textures.** A texture line takes an asset reference in the form that the file's other asset fields use: `[path="..." guid="..."]`. A quoted GUID alone, or an id such as `#albedo`, is refused.
+
+An embed with a line that does not load is refused whole. The load report names the embed, the file and the reason:
+
+- A key that no property has, or a slot that the surface does not declare. The report gives the nearest name: `Unknown key: basecolor. Did you mean baseColor?`
+- A value in another form.
+- A texture line in another form, or with neither a GUID nor a path that resolves.
+- A key or an id that is not valid UTF-8 text.
+
+The rest of the file loads, and the entity draws without the embedded material.
+
+## Sections from another file
+
+An `[include]` section merges the `[resource]` and `[embed]` sections of another file into the file that holds the line. Several prefabs and scenes can then share one list of resources and materials. A scene, a subscene, and a prefab file read an `[include]` in the same way.
+
+```ini title="Props/Cart.prefab"
+[prefab version=1]
+[include path="Shared/Parts.scene"]
+
+[entity id="root"]
+Name.value = "Cart"
+
+[prefab id="wheel_l" source="wheel" parent="root"]
+```
+
+```ini title="Props/Shared/Parts.scene"
+[scene name="Parts" version=1]
+[resource id="wheel" path="Props/Wheel.prefab"]
+```
+
+- **Path.** The path of an `[include]` is relative to the file that holds the line.
+- **Where.** The included file must be in the project's assets or in a mounted package, after `..` and links resolve: an export ships only those files, and the editor watches only those for changes. An include of any other file stops the load: move the file into the project's assets or into a package, or remove the line.
+- **What merges.** An include merges only `[resource]` and `[embed]` sections. An included file with an `[entity]`, `[prefab]` or `[subscene]` section is refused.
+- **Nesting.** An included file can include other files, up to 32 files in one chain. A file that two includes name is merged once.
+- **Errors.** A cycle of includes, a chain of more than 32 files, a file that cannot be read, an `[include]` path that is not UTF-8 text or that holds a control character, or an id that two files declare stops the load. The report names the file and the line that failed, and the fix.
 
 ## An instance in a scene
 
@@ -76,12 +131,12 @@ An override line starts with an address, then `/`, then a component line. The ad
 | `lid/MeshRenderer.material = ...` | A field of the entity `lid` differs from the prefab's. |
 | `+lid/AudioSource` | The instance adds a component to `lid`; its field lines follow. A component with no fields has no field lines. |
 | `-lid/BoxCollider` | The instance removes a component from `lid`. |
-| `-entity lid.handle` | The instance removes the entity `handle` under `lid`, and everything under it. |
+| `-entity lid.handle` | The instance removes the entity `handle` under `lid`, and everything under it. A field of the instance that names a removed entity is empty. |
 | `[entity id="rope" parent="crate2.lid"]` | An entity added on the instance: a scene entity whose `parent` is the instance id, `.`, and the address. |
 
 Each kind has one spelling. A component name on a line of its own is refused (write `+Component`), and so is a section that adds and removes the same component at one address.
 
-The scene saves only overrides. A save compares each entity of an instance with the prefab, field by field as the file writes them, and writes a line for each override, so a diff of a scene shows what each instance changes. A field you override stays an override when you set it back to the prefab's value in the Inspector or when the prefab later takes that value. The Overrides list then shows its value followed by "same as the prefab". **Revert to prefab value** in the field's menu, or **Revert** in the Overrides list, makes the field follow the prefab again; **Apply to prefab** gives the prefab the value. A reference the instance clears writes its clear form, as in `lid/MeshRenderer.material = 0`. A child's order under its parent is the prefab's; it is never an override.
+The scene saves only overrides. A save compares each entity of an instance with the prefab, field by field as the file writes them, and writes a line for each override, so a diff of a scene shows what each instance changes. A field you override stays an override when you set it back to the prefab's value in the Inspector or when the prefab later takes that value. The Overrides list then shows its value followed by "same as the prefab". **Revert to prefab value** in the field's menu, or **Revert** in the Overrides list, makes the field follow the prefab again; **Apply to prefab** gives the prefab the value. A `Transform` block holds its basis in one of two forms: a rotation and a scale, or a basis with a shear ([Transform in a scene or prefab file](../scripting/transform-hierarchy.mdx#transform-in-a-scene-or-prefab-file)). When the instance and the prefab hold different forms, **Apply to prefab** writes the instance's whole form, and **Revert** gives the instance the prefab's whole form. After either, no field of that form is an override. A reference the instance clears writes its clear form, as in `lid/MeshRenderer.material = 0`. On a model's part, a cleared material makes the part draw its model's material for that part (see [Model materials](model-materials.mdx#the-material-a-part-draws)). A child's order under its parent is the prefab's; it is never an override.
 
 An override whose address names nothing in the prefab (the prefab no longer has that entity) does not stop the load: it is a row in the load report, with the line and the fix. A save does not keep it. The removal of a component no loaded module registers, or of one the entity does not have, is a row too.
 

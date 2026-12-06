@@ -69,9 +69,9 @@ AIECS::AiTaskStatus TickRest(AIECS::AiTaskContext& context)
 // among close options, the cooldown keeps Rest out for 4 ticks in cells 0 to 2.
 void MakeProgram(AIECS::AiRegistry& registry)
 {
-    EXPECT_EQ(registry.RegisterCommand(&ApplyHunger), kHungerCommand);
+    EXPECT_EQ(registry.RegisterCommand(&ApplyHunger, {}), kHungerCommand);
     AIECS::AiProgram program;
-    program.ColumnInputs = {registry.RegisterInput(&ReadHunger, AIECS::AiInputThreading::JobThreads)};
+    program.ColumnInputs = {registry.RegisterInput(&ReadHunger, AIECS::AiCallThreading::JobThreads)};
     program.Options.Curves.push_back(AI::ResponseCurve::FromPreset(AI::CurvePreset::Linear, 1.0f, 0.5f));
     program.Options.Considerations.push_back({0.0f, 1.0f, 0, 0});
     program.Options.Options.push_back({1.0f, 0, 1, registry.RegisterTask({nullptr, &TickEat, nullptr}), 0});

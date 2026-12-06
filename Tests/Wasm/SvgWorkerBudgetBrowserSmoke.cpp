@@ -22,7 +22,7 @@ int main()
     using namespace GameEngine;
 
     // The editor reserves four job workers and four other threads for the
-    // logger, asset readers and persistent storage. Keep those other slots
+    // logger, the job channels' blocking threads and persistent storage. Keep those other slots
     // occupied without requiring an OPFS mount in this focused gate.
     std::mutex mutex;
     std::condition_variable released;

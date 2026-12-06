@@ -21,7 +21,7 @@ function serve(files) {
 
 const kParts = [Buffer.from('GEPAK first part '), Buffer.from('second part '), Buffer.from('third')];
 
-/** FNV-1a 64 as Tools/Web/gepak.py writes it into the index. */
+/** FNV-1a 64 as Tools/Web/content_archive.py writes it into the index. */
 function fnv1a64(bytes) {
     let hash = 0xcbf29ce484222325n;
     for (const byte of bytes) hash = ((hash ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;

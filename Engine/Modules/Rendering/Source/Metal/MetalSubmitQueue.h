@@ -1,64 +1,65 @@
 #pragma once
 
-#include <Metal/Metal.hpp>
+#include "Types/InlineVector.h"
 
-#include <condition_variable>
+#include <atomic>
 #include <cstdint>
-#include <deque>
-#include <mutex>
-#include <thread>
-#include <utility>
-#include <vector>
+#include <memory>
+
+#include <Metal/Metal.hpp>
 
 namespace GameEngine
 {
 namespace Rendering
 {
 
-// FIFO deferred-commit worker for one MTLCommandQueue.
-//
-// Metal encodes semaphore waits at queue granularity: an encodeWait stalls
-// every later command buffer on that queue until the event is signaled, and
-// deadlocks outright when the matching signal is submitted later on the same
-// queue (the engine's timeline-semaphore contract allows wait-before-signal
-// submission order). Holding command buffers back on the CPU until their
-// waits are satisfied keeps the hardware queues stall-free — the same
-// strategy MoltenVK uses for VkSemaphore waits.
-//
-// Submissions with no waits commit inline when the FIFO is idle, so the
-// common path stays synchronous.
+// Holds each submit on the CPU until its waits are met and commits it in FIFO order: an encoded wait stalls every
+// later buffer on the queue and deadlocks when its signal is submitted later, which the timeline contract allows.
+// A submit whose waits are met commits inline when the FIFO is idle; a held one commits from a shared event listener.
 class MetalSubmitQueue
 {
   public:
+    struct EventSignal
+    {
+        MTL::SharedEvent* Event = nullptr;
+        uint64_t Value = 0;
+    };
+
     struct Submit
     {
-        std::vector<std::pair<MTL::SharedEvent*, uint64_t>> Waits;   // retained
-        std::vector<MTL::CommandBuffer*> Buffers;                    // retained, uncommitted
-        std::vector<std::pair<MTL::SharedEvent*, uint64_t>> Signals; // retained
+        InlineVector<EventSignal, 8> Waits;             // retained
+        InlineVector<MTL::CommandBuffer*, 8> Buffers;   // retained, uncommitted
+        InlineVector<EventSignal, 8> Signals;           // retained
+        // False for a frame-end buffer (present or finalize): it takes no timeline value, as Vulkan's offscreen frame end.
+        bool AdvancesTimeline = true;
+        uint64_t TimelineValue = 0; // set by Enqueue; zero when the submit signals no timeline value
     };
 
     ~MetalSubmitQueue();
 
-    void Start(MTL::CommandQueue* queue);
-    // Drains the FIFO, then joins the worker.
+    // With a timeline event (retained), each submit with buffers takes the next value in FIFO order and its last
+    // buffer signals it on the GPU. When no committed timeline buffer is in flight and a value was not signalled
+    // (a buffer that ended in error), the CPU sets the event to the newest committed value.
+    void Start(MTL::CommandQueue* queue, MTL::SharedEvent* timeline = nullptr);
+    // Blocks until every held submit has been committed. It does not wait for the GPU: a completed handler that runs
+    // later touches only the timeline state it shares, which keeps the event alive.
     void Stop();
+    // Test only: the next timeline submit does not encode its GPU signal, as a buffer that ends in error.
+    void SkipNextTimelineSignalForTesting();
     // Takes ownership of the submit's retained references.
     void Enqueue(Submit&& submit);
     // Blocks until every queued submit has been committed.
     void Flush();
+    // The timeline value of the newest enqueued submit. It is kept across Stop and Start.
+    uint64_t LastTimelineValue() const { return m_LastTimelineValue.load(std::memory_order_acquire); }
 
   private:
-    void Run();
-    void Execute(Submit& submit);
+    struct TimelineState;
+    struct State;
 
-    MTL::CommandQueue* m_Queue = nullptr;
-    std::thread m_Thread;
-    std::mutex m_Mutex;
-    std::condition_variable m_WorkCv;
-    std::condition_variable m_IdleCv;
-    std::deque<Submit> m_Pending;
-    bool m_Busy = false;
-    bool m_ShutdownRequested = false;
+    // Made by Start and released by Stop. The listener's notification block holds a reference too.
+    std::shared_ptr<State> m_State;
+    std::atomic<uint64_t> m_LastTimelineValue{0}; // written under the state's mutex
 };
 
 } // namespace Rendering

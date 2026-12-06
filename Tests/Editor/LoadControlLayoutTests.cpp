@@ -1,8 +1,8 @@
 #include "AssetCore/AssetEvents.h"
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Core/Engine.h"
 #include "Editor/EditorPaths.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Types/StringUtils.h"
@@ -44,14 +44,16 @@ void PrintTo(const ControlLayout& control, std::ostream* stream)
     *stream << control.Name;
 }
 
-const std::array<ControlLayout, 50> kControlLayouts = {{
+const std::array<ControlLayout, 51> kControlLayouts = {{
     {"ConfirmActionModal",
      "UI/controls/ConfirmActionModal/ConfirmActionModal.uxml",
-     {"confirm-action-title", "confirm-action-message", "confirm-action-detail", "confirm-action-closing",
+     {"confirm-action-window", "confirm-action-title", "confirm-action-scroll", "confirm-action-content",
+      "confirm-action-message", "confirm-action-markdown", "confirm-action-detail", "confirm-action-closing",
       "confirm-action-cancel", "confirm-action-confirm"}},
     {"SaveSceneChangesModal",
      "UI/controls/SaveSceneChangesModal/SaveSceneChangesModal.uxml",
-     {"save-changes-title", "save-changes-message", "save-changes-cancel", "save-changes-dont-save",
+     {"save-changes-window", "save-changes-title", "save-changes-scroll", "save-changes-content",
+      "save-changes-message", "save-changes-markdown", "save-changes-cancel", "save-changes-dont-save",
       "save-changes-save"}},
     {"RestoreSceneBackupModal",
      "UI/controls/RestoreSceneBackupModal/RestoreSceneBackupModal.uxml",
@@ -170,6 +172,13 @@ const std::array<ControlLayout, 50> kControlLayouts = {{
     {"RecentProjectNewCard", "UI/controls/ProjectPicker/RecentProjectNewCard.uxml", {}},
     {"RecentProjectOpenCard", "UI/controls/ProjectPicker/RecentProjectOpenCard.uxml", {}},
     {"ProjectPickerRecentGrid", "UI/controls/ProjectPicker/ProjectPickerRecentGrid.uxml", {"recent-projects-container"}},
+    {"TerrainBrushBar",
+     "UI/controls/TerrainBrushBar/TerrainBrushBar.uxml",
+     {"terrain-brush-raise", "terrain-brush-lower", "terrain-brush-paint", "terrain-brush-smaller", "terrain-brush-size",
+      "terrain-brush-larger", "terrain-brush-strength-caption", "terrain-brush-weaker", "terrain-brush-strength",
+      "terrain-brush-strength-unit", "terrain-brush-stronger", "terrain-brush-material-group", "terrain-brush-material",
+      "terrain-brush-target", "terrain-brush-size-caption", "terrain-brush-size-unit",
+      "terrain-brush-material-caption", "terrain-brush-into-caption", "terrain-brush-state"}},
 }};
 
 // Counts the error lines that hold every one of `needles`. The logger owns the sink; only the

@@ -1,7 +1,11 @@
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/MatrixOps.h"
 #include "Scene/SceneSchemaRegistry.h"
+#include "Scene/AssetManagerSceneResolver.h"
+#include "Scene/SceneDoc.h"
 #include "Scene/SceneValue.h"
 #include "Scene/RenderLayerMaskText.h"
+#include "Types/FlatSet.h"
 #include "Types/StringUtils.h"
 
 #include "Components/Animation/Animator.h"
@@ -43,8 +47,10 @@
 #include "Engine/Rendering/MeshNameRegistry.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/Systems/SkySunDrivenFields.h"
 #include "Logger/Logger.h"
 #include "PluginAPI/EnginePlugin.h"
+#include "Scene/DrivenFields.h"
 #include "Scene/SceneIO.h" // TryResolveResourceIdToAssetReference
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
@@ -61,13 +67,15 @@
 #include "PhysicsECS/PhysicsWorldService.h"
 
 #include <algorithm>
-#include <cctype>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <utility>
 
 namespace GameEngine::Scene
 {
@@ -105,14 +113,23 @@ class TransformSchema final : public ISceneComponentSchema
                        std::string_view value,
                        std::string* outError) const override;
 
-    // Composes the matrix once from the block's position, rotation and scale. Applying the lines
-    // one at a time re-decomposes the matrix per line, and each decomposition moves the values.
+    // Composes the matrix once from the block's position, rotation and scale, or takes its basis line whole. Applying
+    // the lines one at a time re-decomposes the matrix per line, and each decomposition moves the values. Refuses a
+    // block that holds both forms of the basis before it reads a value (FindLinesRefusedByKey).
     bool ApplyProperties(ECS::World& world,
                          ECS::EntityHandle entity,
                          const SceneReadContext& ctx,
                          std::span<const std::pair<std::string_view, std::string_view>> props,
                          std::string* outError,
                          std::size_t* outFailedIndex) const override;
+
+    // The rotation and scale lines when the first rotation, scale or basis key is basis, else the basis lines. Reads
+    // the keys only.
+    std::vector<std::size_t> FindLinesRefusedByKey(std::span<const std::pair<std::string_view, std::string_view>> props,
+                                                   std::string* outError) const override;
+
+    // Rotation and scale, or basis: the two forms of the basis.
+    std::span<const std::string_view> GetFormFields() const override;
 
     bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* outError) const override;
     bool Remove(ECS::World& world, ECS::EntityHandle entity) const override;
@@ -141,23 +158,9 @@ class HierarchyOrderSchema final : public ISceneComponentSchema
         if (property != "order")
             return ReportUnknownField(ctx, GetComponentName(), property, outError);
 
-        SceneValue v;
-        std::string err;
-        if (!ParseValue(value, v, &err) || v.Kind != SceneValueKind::Int)
-        {
-            if (outError)
-                *outError = err.empty() ? "HierarchyOrder.order must be an int" : err;
-            return false;
-        }
-        if (v.IntValue < std::numeric_limits<std::int32_t>::min() || v.IntValue > std::numeric_limits<std::int32_t>::max())
-        {
-            if (outError)
-                *outError = "HierarchyOrder.order out of range";
-            return false;
-        }
-
         Components::HierarchyOrder o{};
-        o.order = static_cast<std::int32_t>(v.IntValue);
+        if (!ParseInteger(value, o.order, outError))
+            return false;
         world.AddComponentImmediate(entity, o);
         return true;
     }
@@ -437,38 +440,58 @@ bool NameSchema::Remove(ECS::World& world, ECS::EntityHandle entity) const
     return true;
 }
 
+// The floats of a Transform.basis line: the component's Basis, column-major.
+constexpr std::size_t kBasisFloatCount = 9;
+
+// The fields of the two forms of the basis, of which a Transform block holds one.
+constexpr std::string_view kTransformFormFields[] = {"rotation", "scale", "basis"};
+
 void TransformSchema::Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const
 {
-    const auto* t = world.GetComponent<Components::Transform>(entity);
-    if (!t)
+    const auto* transform = world.GetComponent<Components::Transform>(entity);
+    if (!transform)
         return;
-    const auto rot = t->GetRotation();
-    const auto scl = t->GetScale();
-    outLines.push_back(std::string("Transform.position = ") + FormatWorldPosition(t->Position));
-    const auto& rq = rot.GetGLM();
-    outLines.push_back(std::string("Transform.rotation = ") + FormatFloat4(rq.x, rq.y, rq.z, rq.w));
-    outLines.push_back(std::string("Transform.scale = ") + FormatFloat3(scl.x, scl.y, scl.z));
+    outLines.push_back(std::string("Transform.position = ") + FormatWorldPosition(transform->Position));
+    // No rotation and scale give a basis with a shear back, so its nine floats are written in their place.
+    if (!Mathematics::IsRotationTimesScale(transform->Basis))
+    {
+        outLines.push_back(std::string("Transform.basis = ") +
+                           FormatFloatTuple(std::span<const float>(transform->Basis.Data(), kBasisFloatCount)));
+        return;
+    }
+    const auto rotation = transform->GetRotation();
+    const auto scale = transform->GetScale();
+    const auto& quaternion = rotation.GetGLM();
+    outLines.push_back(std::string("Transform.rotation = ") +
+                       FormatFloat4(quaternion.x, quaternion.y, quaternion.z, quaternion.w));
+    outLines.push_back(std::string("Transform.scale = ") + FormatFloat3(scale.x, scale.y, scale.z));
 }
 
-// A Transform block's authored values; the component itself stores only the composed matrix.
+// A Transform block's authored values. The block holds a basis line for a basis with a shear, or rotation and scale
+// lines for a rotation times a scale, never both.
 struct TransformFields
 {
     Mathematics::WorldPosition Position;
     Float4 Rotation{0, 0, 0, 1};
     Float3 Scale{1, 1, 1};
+    // A basis with a shear, which a rotation or a scale line replaces with Rotation and Scale.
+    std::optional<Mathematics::Matrix3x3> ShearedBasis;
 };
 
-// The entity's current Transform decomposed, or the defaults when it has none.
+// The entity's current Transform decomposed, with its basis when the basis has a shear, or the defaults when it has
+// none.
 static TransformFields ReadTransformFields(const ECS::World& world, ECS::EntityHandle entity)
 {
     TransformFields fields;
-    if (const auto* t = world.GetComponent<Components::Transform>(entity))
+    if (const auto* transform = world.GetComponent<Components::Transform>(entity))
     {
-        const auto r = t->GetRotation().GetGLM();
-        const auto s = t->GetScale();
-        fields.Position = t->Position;
-        fields.Rotation = {r.x, r.y, r.z, r.w};
-        fields.Scale = {s.x, s.y, s.z};
+        const auto quaternion = transform->GetRotation().GetGLM();
+        const auto scale = transform->GetScale();
+        fields.Position = transform->Position;
+        fields.Rotation = {quaternion.x, quaternion.y, quaternion.z, quaternion.w};
+        fields.Scale = {scale.x, scale.y, scale.z};
+        if (!Mathematics::IsRotationTimesScale(transform->Basis))
+            fields.ShearedBasis = transform->Basis;
     }
     return fields;
 }
@@ -487,7 +510,10 @@ static bool ParseTransformField(const SceneReadContext& ctx, TransformFields& fi
     if (property == "rotation")
     {
         if (ParseFloat4(value, fields.Rotation))
+        {
+            fields.ShearedBasis.reset();
             return true;
+        }
         if (outError)
             *outError = "Transform.rotation must be (x, y, z, w)";
         return false;
@@ -495,21 +521,60 @@ static bool ParseTransformField(const SceneReadContext& ctx, TransformFields& fi
     if (property == "scale")
     {
         if (ParseFloat3(value, fields.Scale))
+        {
+            fields.ShearedBasis.reset();
             return true;
+        }
         if (outError)
             *outError = "Transform.scale must be (x, y, z)";
         return false;
+    }
+    if (property == "basis")
+    {
+        Mathematics::Matrix3x3 basis;
+        if (!ParseFloatTuple(value, std::span<float>(basis.Data(), kBasisFloatCount)))
+        {
+            if (outError)
+                *outError = "Transform.basis must be nine numbers, column by column: (x0, y0, z0, x1, y1, z1, x2, y2, z2)";
+            return false;
+        }
+        if (!std::all_of(basis.Data(), basis.Data() + kBasisFloatCount,
+                         [](float element) { return std::isfinite(element); }))
+        {
+            if (outError)
+                *outError = "Transform.basis must be nine finite numbers, column by column: (x0, y0, z0, x1, y1, z1, x2, "
+                            "y2, z2)";
+            return false;
+        }
+        if (Mathematics::IsRotationTimesScale(basis))
+        {
+            if (outError)
+                *outError = "Transform.basis holds a rotation times a scale: write Transform.rotation and "
+                            "Transform.scale in its place";
+            return false;
+        }
+        fields.ShearedBasis = basis;
+        return true;
     }
     return ReportUnknownField(ctx, "Transform", property, outError);
 }
 
 static void WriteTransformFields(ECS::World& world, ECS::EntityHandle entity, const TransformFields& fields)
 {
-    const Components::Transform xf = Components::Transform::FromTRS(
-        fields.Position,
-        Mathematics::Quaternion{fields.Rotation.W, fields.Rotation.X, fields.Rotation.Y, fields.Rotation.Z},
-        Mathematics::Vector3{fields.Scale.X, fields.Scale.Y, fields.Scale.Z});
-    world.AddComponentImmediate(entity, xf);
+    Components::Transform transform;
+    if (fields.ShearedBasis)
+    {
+        transform.Position = fields.Position;
+        transform.Basis = *fields.ShearedBasis;
+    }
+    else
+    {
+        transform = Components::Transform::FromTRS(
+            fields.Position,
+            Mathematics::Quaternion{fields.Rotation.W, fields.Rotation.X, fields.Rotation.Y, fields.Rotation.Z},
+            Mathematics::Vector3{fields.Scale.X, fields.Scale.Y, fields.Scale.Z});
+    }
+    world.AddComponentImmediate(entity, transform);
 }
 
 bool TransformSchema::ApplyProperty(ECS::World& world,
@@ -535,6 +600,12 @@ bool TransformSchema::ApplyProperties(ECS::World& world,
 {
     if (props.empty())
         return true;
+    if (const std::vector<std::size_t> refused = FindLinesRefusedByKey(props, outError); !refused.empty())
+    {
+        if (outFailedIndex)
+            *outFailedIndex = refused.front();
+        return false;
+    }
     TransformFields fields = ReadTransformFields(world, entity);
     for (std::size_t i = 0; i < props.size(); ++i)
     {
@@ -547,6 +618,34 @@ bool TransformSchema::ApplyProperties(ECS::World& world,
     }
     WriteTransformFields(world, entity, fields);
     return true;
+}
+
+std::vector<std::size_t> TransformSchema::FindLinesRefusedByKey(
+    std::span<const std::pair<std::string_view, std::string_view>> props, std::string* outError) const
+{
+    std::vector<std::size_t> refused;
+    std::optional<bool> firstFormIsBasis;
+    for (std::size_t index = 0; index < props.size(); ++index)
+    {
+        const std::string_view property = props[index].first;
+        if (std::ranges::find(kTransformFormFields, property) == std::end(kTransformFormFields))
+            continue;
+        const bool isBasis = property == "basis";
+        if (!firstFormIsBasis)
+            firstFormIsBasis = isBasis;
+        else if (*firstFormIsBasis != isBasis)
+            refused.push_back(index);
+    }
+    if (!refused.empty() && outError)
+        *outError = "Transform.basis and Transform.rotation or Transform.scale cannot be in one block: keep "
+                    "Transform.basis for a transform with a shear, or Transform.rotation and Transform.scale for one "
+                    "without, and delete the other lines";
+    return refused;
+}
+
+std::span<const std::string_view> TransformSchema::GetFormFields() const
+{
+    return kTransformFormFields;
 }
 
 bool TransformSchema::AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* outError) const
@@ -683,58 +782,6 @@ void MeshRendererSchema::EnumerateAssetReferences(const ECS::World& world,
         visitor(g, AssetType::Material, std::string_view{}, "material");
 }
 
-static bool ParseU32(std::string_view value, uint32_t& out, std::string* outError)
-{
-    SceneValue v{};
-    if (!ParseValue(value, v, outError))
-        return false;
-    if (v.Kind == SceneValueKind::Int)
-    {
-        if (v.IntValue < 0 || v.IntValue > 0xFFFFFFFFll)
-        {
-            if (outError)
-                *outError = "Value out of range for uint32";
-            return false;
-        }
-        out = static_cast<uint32_t>(v.IntValue);
-        return true;
-    }
-    if (v.Kind == SceneValueKind::Float)
-    {
-        if (v.FloatValue < 0.0 || v.FloatValue > 4294967295.0)
-        {
-            if (outError)
-                *outError = "Value out of range for uint32";
-            return false;
-        }
-        out = static_cast<uint32_t>(v.FloatValue);
-        return true;
-    }
-    if (outError)
-        *outError = "Expected an integer value";
-    return false;
-}
-
-static bool ParseU64(std::string_view value, uint64_t& out, std::string* outError)
-{
-    // Parse in the destination's own domain: MeshNameId is an FNV hash that routinely sets the
-    // high bit, which the int64-based SceneValue path cannot represent.
-    switch (ParseIntegerToken(value, out))
-    {
-    case IntegerTokenResult::Ok:
-        return true;
-    case IntegerTokenResult::OutOfRange:
-        if (outError)
-            *outError = "Unsigned integer value out of range";
-        return false;
-    case IntegerTokenResult::Malformed:
-        break;
-    }
-    if (outError)
-        *outError = "Expected an unsigned integer value";
-    return false;
-}
-
 static bool ParseBool(std::string_view value, bool& out, std::string* outError)
 {
     SceneValue v{};
@@ -750,62 +797,6 @@ static bool ParseBool(std::string_view value, bool& out, std::string* outError)
     return true;
 }
 
-static bool ParseI32(std::string_view value, int32_t& out, std::string* outError)
-{
-    SceneValue v{};
-    if (!ParseValue(value, v, outError))
-        return false;
-    if (v.Kind == SceneValueKind::Int)
-    {
-        constexpr int64_t kMin = (int64_t)std::numeric_limits<int32_t>::min();
-        constexpr int64_t kMax = (int64_t)std::numeric_limits<int32_t>::max();
-        if (v.IntValue < kMin || v.IntValue > kMax)
-        {
-            if (outError)
-                *outError = "Value out of range for int32";
-            return false;
-        }
-        out = static_cast<int32_t>(v.IntValue);
-        return true;
-    }
-    if (v.Kind == SceneValueKind::Float)
-    {
-        constexpr double kMin = (double)std::numeric_limits<int32_t>::min();
-        constexpr double kMax = (double)std::numeric_limits<int32_t>::max();
-        if (v.FloatValue < kMin || v.FloatValue > kMax)
-        {
-            if (outError)
-                *outError = "Value out of range for int32";
-            return false;
-        }
-        out = static_cast<int32_t>(v.FloatValue);
-        return true;
-    }
-    if (outError)
-        *outError = "Expected an integer value";
-    return false;
-}
-
-static bool ParseF32(std::string_view value, float32& out, std::string* outError)
-{
-    SceneValue v{};
-    if (!ParseValue(value, v, outError))
-        return false;
-    if (v.Kind == SceneValueKind::Float)
-    {
-        out = (float32)v.FloatValue;
-        return true;
-    }
-    if (v.Kind == SceneValueKind::Int)
-    {
-        out = (float32)v.IntValue;
-        return true;
-    }
-    if (outError)
-        *outError = "Expected a numeric value";
-    return false;
-}
-
 static bool ParseSceneString(std::string_view value, std::string& out, std::string* outError)
 {
     SceneValue v{};
@@ -819,21 +810,6 @@ static bool ParseSceneString(std::string_view value, std::string& out, std::stri
     if (outError)
         *outError = "Expected a string value";
     return false;
-}
-
-static bool ParseU8(std::string_view value, uint8& out, std::string* outError)
-{
-    uint32_t tmp = 0;
-    if (!ParseU32(value, tmp, outError))
-        return false;
-    if (tmp > 0xFFu)
-    {
-        if (outError)
-            *outError = "Value out of range for uint8";
-        return false;
-    }
-    out = (uint8)tmp;
-    return true;
 }
 
 // A Shadow Casting value by its enumerator name: Off, On or ShadowsOnly.
@@ -861,14 +837,13 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
                                        std::string* outError) const
 {
     Components::MeshRenderer mr{};
-    if (auto* existing = world.GetComponent<Components::MeshRenderer>(entity))
-        mr = *existing;
+    CopyStoredComponent(mr, world.GetComponent<Components::MeshRenderer>(entity));
 
     // NOTE: SceneIO lowercases property names. Keep comparisons lowercase for robustness.
     if (property == "meshid")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         mr.meshId = v;
     }
@@ -891,7 +866,7 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
         // and no name can be recovered from it — ResolveSubmeshIndex interns the
         // submesh it matches, which is what lets the next save write `meshName`.
         uint64_t v = 0;
-        if (!ParseU64(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         mr.MeshNameId = v;
     }
@@ -942,7 +917,7 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
         SceneValue sv{};
         if (!ParseValue(value, sv, outError))
             return false;
-        if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+        if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
         {
             mr.modelAssetGuid.Clear();
         }
@@ -992,7 +967,7 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
         if (!ParseValue(value, sv, outError))
             return false;
 
-        if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+        if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
         {
             clearMaterialAsset();
         }
@@ -1021,7 +996,7 @@ bool MeshRendererSchema::ApplyProperty(ECS::World& world,
         // with old scene files; the value is dropped (no longer stored on
         // MeshRenderer). New scene saves omit this property.
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
     }
     else if (property == "renderlayers")
@@ -1096,20 +1071,19 @@ bool MorphTargetWeightsSchema::ApplyProperty(ECS::World& world,
                                              std::string* outError) const
 {
     Components::MorphTargetWeights morph{};
-    if (auto* existing = world.GetComponent<Components::MorphTargetWeights>(entity))
-        morph = *existing;
+    CopyStoredComponent(morph, world.GetComponent<Components::MorphTargetWeights>(entity));
 
     if (property == "weightcount")
     {
         uint32 v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         morph.weightCount = std::min(v, Components::MorphTargetWeights::kMaxWeights);
     }
     else if (property.rfind("weight", 0) == 0 && property.size() > 6)
     {
         uint32 index = 0;
-        if (!ParseU32(property.substr(6), index, outError))
+        if (!ParseInteger(property.substr(6), index, outError))
             return false;
         if (index >= Components::MorphTargetWeights::kMaxWeights)
         {
@@ -1118,7 +1092,7 @@ bool MorphTargetWeightsSchema::ApplyProperty(ECS::World& world,
             return false;
         }
         float32 weight = 0.0f;
-        if (!ParseF32(value, weight, outError))
+        if (!ParseFloat(value, weight, outError))
             return false;
         morph.weights[index] = weight;
         morph.weightCount = std::max(morph.weightCount, index + 1u);
@@ -1174,8 +1148,7 @@ bool PhysicsWorldSettingsSchema::ApplyProperty(ECS::World& world,
                                                std::string* outError) const
 {
     Components::PhysicsWorldSettingsComponent c{};
-    if (auto* existing = world.GetComponent<Components::PhysicsWorldSettingsComponent>(entity))
-        c = *existing;
+    CopyStoredComponent(c, world.GetComponent<Components::PhysicsWorldSettingsComponent>(entity));
 
     if (property == "gravity")
     {
@@ -1191,56 +1164,56 @@ bool PhysicsWorldSettingsSchema::ApplyProperty(ECS::World& world,
     else if (property == "fixedtimestep")
     {
         float32 f = c.settings.fixedTimeStep;
-        if (!ParseF32(value, f, outError))
+        if (!ParseFloat(value, f, outError))
             return false;
         c.settings.fixedTimeStep = f;
     }
     else if (property == "maxsubsteps")
     {
         int32_t i = c.settings.maxSubSteps;
-        if (!ParseI32(value, i, outError))
+        if (!ParseInteger(value, i, outError))
             return false;
         c.settings.maxSubSteps = i;
     }
     else if (property == "collisionsteps")
     {
         int32_t i = c.settings.collisionSteps;
-        if (!ParseI32(value, i, outError))
+        if (!ParseInteger(value, i, outError))
             return false;
         c.settings.collisionSteps = i;
     }
     else if (property == "maxbodies")
     {
         uint32_t v = c.settings.maxBodies;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.settings.maxBodies = v;
     }
     else if (property == "maxbodypairs")
     {
         uint32_t v = c.settings.maxBodyPairs;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.settings.maxBodyPairs = v;
     }
     else if (property == "maxcontactconstraints")
     {
         uint32_t v = c.settings.maxContactConstraints;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.settings.maxContactConstraints = v;
     }
     else if (property == "tempallocatorbytes")
     {
         uint32_t v = c.settings.tempAllocatorBytes;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.settings.tempAllocatorBytes = v;
     }
     else if (property == "numthreads")
     {
         int32_t i = c.settings.numThreads;
-        if (!ParseI32(value, i, outError))
+        if (!ParseInteger(value, i, outError))
             return false;
         c.settings.numThreads = i;
     }
@@ -1299,8 +1272,7 @@ bool PhysicsBodySchema::ApplyProperty(ECS::World& world,
                                       std::string* outError) const
 {
     Components::PhysicsBody b{};
-    if (auto* existing = world.GetComponent<Components::PhysicsBody>(entity))
-        b = *existing;
+    CopyStoredComponent(b, world.GetComponent<Components::PhysicsBody>(entity));
 
     // A scene stores authoring data only; the handles are the physics world's.
     Components::ClearPhysicsBodyRuntimeState(b);
@@ -1308,28 +1280,28 @@ bool PhysicsBodySchema::ApplyProperty(ECS::World& world,
     if (property == "motiontype")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         b.motionType = (Physics::MotionType)(uint8)v;
     }
     else if (property == "mass")
     {
-        if (!ParseF32(value, b.mass, outError))
+        if (!ParseFloat(value, b.mass, outError))
             return false;
     }
     else if (property == "lineardamping")
     {
-        if (!ParseF32(value, b.linearDamping, outError))
+        if (!ParseFloat(value, b.linearDamping, outError))
             return false;
     }
     else if (property == "angulardamping")
     {
-        if (!ParseF32(value, b.angularDamping, outError))
+        if (!ParseFloat(value, b.angularDamping, outError))
             return false;
     }
     else if (property == "gravityscale")
     {
-        if (!ParseF32(value, b.gravityScale, outError))
+        if (!ParseFloat(value, b.gravityScale, outError))
             return false;
     }
     else if (property == "centerofmassoffset")
@@ -1347,27 +1319,27 @@ bool PhysicsBodySchema::ApplyProperty(ECS::World& world,
     }
     else if (property == "centerofmassoffsetx")
     {
-        if (!ParseF32(value, b.centerOfMassOffsetX, outError))
+        if (!ParseFloat(value, b.centerOfMassOffsetX, outError))
             return false;
     }
     else if (property == "centerofmassoffsety")
     {
-        if (!ParseF32(value, b.centerOfMassOffsetY, outError))
+        if (!ParseFloat(value, b.centerOfMassOffsetY, outError))
             return false;
     }
     else if (property == "centerofmassoffsetz")
     {
-        if (!ParseF32(value, b.centerOfMassOffsetZ, outError))
+        if (!ParseFloat(value, b.centerOfMassOffsetZ, outError))
             return false;
     }
     else if (property == "materialfriction")
     {
-        if (!ParseF32(value, b.material.friction, outError))
+        if (!ParseFloat(value, b.material.friction, outError))
             return false;
     }
     else if (property == "materialrestitution")
     {
-        if (!ParseF32(value, b.material.restitution, outError))
+        if (!ParseFloat(value, b.material.restitution, outError))
             return false;
     }
     else if (property == "linearvelocity")
@@ -1459,18 +1431,17 @@ bool CharacterControllerSchema::ApplyProperty(ECS::World& world,
                                               std::string_view value,
                                               std::string* outError) const
 {
+    const auto* existing = world.GetComponent<Components::CharacterController>(entity);
     Components::CharacterController c{};
+    CopyStoredComponent(c, existing);
     Physics::CharacterHandle previousCharacter{};
-    if (auto* existing = world.GetComponent<Components::CharacterController>(entity))
-    {
-        c = *existing;
+    if (existing)
         previousCharacter = existing->character;
-    }
 
     if (property == "motor")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         if (v > 1u)
         {
@@ -1482,37 +1453,37 @@ bool CharacterControllerSchema::ApplyProperty(ECS::World& world,
     }
     else if (property == "radius")
     {
-        if (!ParseF32(value, c.radius, outError))
+        if (!ParseFloat(value, c.radius, outError))
             return false;
     }
     else if (property == "height")
     {
-        if (!ParseF32(value, c.height, outError))
+        if (!ParseFloat(value, c.height, outError))
             return false;
     }
     else if (property == "maxslopeangledegrees")
     {
-        if (!ParseF32(value, c.maxSlopeAngleDegrees, outError))
+        if (!ParseFloat(value, c.maxSlopeAngleDegrees, outError))
             return false;
     }
     else if (property == "maxstepheight")
     {
-        if (!ParseF32(value, c.maxStepHeight, outError))
+        if (!ParseFloat(value, c.maxStepHeight, outError))
             return false;
     }
     else if (property == "skinwidth")
     {
-        if (!ParseF32(value, c.skinWidth, outError))
+        if (!ParseFloat(value, c.skinWidth, outError))
             return false;
     }
     else if (property == "mass")
     {
-        if (!ParseF32(value, c.mass, outError))
+        if (!ParseFloat(value, c.mass, outError))
             return false;
     }
     else if (property == "gravityscale")
     {
-        if (!ParseF32(value, c.gravityScale, outError))
+        if (!ParseFloat(value, c.gravityScale, outError))
             return false;
     }
     else
@@ -1575,41 +1546,40 @@ bool PhysicsColliderSchema::ApplyProperty(ECS::World& world,
                                           std::string* outError) const
 {
     Components::PhysicsCollider c{};
-    if (auto* existing = world.GetComponent<Components::PhysicsCollider>(entity))
-        c = *existing;
+    CopyStoredComponent(c, world.GetComponent<Components::PhysicsCollider>(entity));
 
     if (property == "layer")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.layer = (Physics::CollisionLayer)v;
     }
     else if (property == "groupid")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.collisionGroup.groupId = (uint16)v;
     }
     else if (property == "subgroupid")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.collisionGroup.subGroupId = (uint16)v;
     }
     else if (property == "belongstomask")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.belongsToMask = v;
     }
     else if (property == "collideswithmask")
     {
         uint32_t v = 0;
-        if (!ParseU32(value, v, outError))
+        if (!ParseInteger(value, v, outError))
             return false;
         c.collidesWithMask = v;
     }
@@ -1625,12 +1595,12 @@ bool PhysicsColliderSchema::ApplyProperty(ECS::World& world,
     }
     else if (property == "materialfriction")
     {
-        if (!ParseF32(value, c.material.friction, outError))
+        if (!ParseFloat(value, c.material.friction, outError))
             return false;
     }
     else if (property == "materialrestitution")
     {
-        if (!ParseF32(value, c.material.restitution, outError))
+        if (!ParseFloat(value, c.material.restitution, outError))
             return false;
     }
     else
@@ -1714,8 +1684,7 @@ bool BoxColliderShapeSchema::ApplyProperty(ECS::World& world,
                                            std::string* outError) const
 {
     Components::BoxColliderShape c{};
-    if (auto* existing = world.GetComponent<Components::BoxColliderShape>(entity))
-        c = *existing;
+    CopyStoredComponent(c, world.GetComponent<Components::BoxColliderShape>(entity));
 
     if (property == "halfextents")
     {
@@ -1732,17 +1701,17 @@ bool BoxColliderShapeSchema::ApplyProperty(ECS::World& world,
     }
     else if (property == "halfextentsx")
     {
-        if (!ParseF32(value, c.halfExtentsX, outError))
+        if (!ParseFloat(value, c.halfExtentsX, outError))
             return false;
     }
     else if (property == "halfextentsy")
     {
-        if (!ParseF32(value, c.halfExtentsY, outError))
+        if (!ParseFloat(value, c.halfExtentsY, outError))
             return false;
     }
     else if (property == "halfextentsz")
     {
-        if (!ParseF32(value, c.halfExtentsZ, outError))
+        if (!ParseFloat(value, c.halfExtentsZ, outError))
             return false;
     }
     else
@@ -1786,12 +1755,11 @@ bool SphereColliderShapeSchema::ApplyProperty(ECS::World& world,
                                               std::string* outError) const
 {
     Components::SphereColliderShape c{};
-    if (auto* existing = world.GetComponent<Components::SphereColliderShape>(entity))
-        c = *existing;
+    CopyStoredComponent(c, world.GetComponent<Components::SphereColliderShape>(entity));
 
     if (property == "radius")
     {
-        if (!ParseF32(value, c.radius, outError))
+        if (!ParseFloat(value, c.radius, outError))
             return false;
     }
     else
@@ -1837,23 +1805,22 @@ bool CapsuleColliderShapeSchema::ApplyProperty(ECS::World& world,
                                                std::string* outError) const
 {
     Components::CapsuleColliderShape c{};
-    if (auto* existing = world.GetComponent<Components::CapsuleColliderShape>(entity))
-        c = *existing;
+    CopyStoredComponent(c, world.GetComponent<Components::CapsuleColliderShape>(entity));
 
     if (property == "radius")
     {
-        if (!ParseF32(value, c.radius, outError))
+        if (!ParseFloat(value, c.radius, outError))
             return false;
     }
     else if (property == "halfheight")
     {
-        if (!ParseF32(value, c.halfHeight, outError))
+        if (!ParseFloat(value, c.halfHeight, outError))
             return false;
     }
     else if (property == "axis")
     {
         uint8 a = c.axis;
-        if (!ParseU8(value, a, outError))
+        if (!ParseInteger(value, a, outError))
             return false;
         c.axis = a;
     }
@@ -1900,8 +1867,7 @@ bool PlaneColliderShapeSchema::ApplyProperty(ECS::World& world,
                                              std::string* outError) const
 {
     Components::PlaneColliderShape c{};
-    if (auto* existing = world.GetComponent<Components::PlaneColliderShape>(entity))
-        c = *existing;
+    CopyStoredComponent(c, world.GetComponent<Components::PlaneColliderShape>(entity));
 
     if (property == "normal")
     {
@@ -1918,12 +1884,12 @@ bool PlaneColliderShapeSchema::ApplyProperty(ECS::World& world,
     }
     else if (property == "d")
     {
-        if (!ParseF32(value, c.d, outError))
+        if (!ParseFloat(value, c.d, outError))
             return false;
     }
     else if (property == "halfextent")
     {
-        if (!ParseF32(value, c.halfExtent, outError))
+        if (!ParseFloat(value, c.halfExtent, outError))
             return false;
     }
     else
@@ -1983,9 +1949,10 @@ class DisabledSchema final : public ISceneComponentSchema
         bool present = false;
         if (!ParseBool(value, present, outError))
             return false;
-        if (present)
+        // An add copies the tag's one storage byte: add only when absent, so a repeat changes no byte.
+        if (present && !world.HasComponent<ECS::Disabled>(entity))
             world.AddComponentImmediate(entity, ECS::Disabled{});
-        else
+        else if (!present)
             world.RemoveComponentImmediate<ECS::Disabled>(entity);
         return true;
     }
@@ -2032,7 +1999,7 @@ static void ParseSkyCurve(std::string_view value, Math::Curve& out)
         {
             float t = 0.0f;
             float v = 0.0f;
-            if (ParseF32(pair.substr(0, comma), t, nullptr) && ParseF32(pair.substr(comma + 1), v, nullptr))
+            if (ParseFloat(pair.substr(0, comma), t, nullptr) && ParseFloat(pair.substr(comma + 1), v, nullptr))
             {
                 Math::CurveKey key{};
                 key.Time = t;
@@ -2057,8 +2024,7 @@ static bool TryParseSkyScalarCurveShapeMode(std::string_view value, Components::
     std::string quoted;
     if (ParseQuotedString(value, quoted))
         raw = quoted;
-    std::transform(raw.begin(), raw.end(), raw.begin(), [](unsigned char ch)
-                   { return static_cast<char>(std::tolower(ch)); });
+    raw = ToLowerAscii(raw);
     if (raw == "keycurve" || raw == "keys" || raw == "curve")
     {
         out = Components::SkyScalarCurveShapeMode::KeyCurve;
@@ -2102,7 +2068,7 @@ static bool ParseSkyScalarBezier(std::string_view value, Components::SkyScalarCu
             fieldStart,
             fieldEnd == std::string_view::npos ? value.size() - fieldStart : fieldEnd - fieldStart);
         float32 parsed = 0.0f;
-        if (!ParseF32(tok, parsed, nullptr))
+        if (!ParseFloat(tok, parsed, nullptr))
             return false;
         fields[i] = parsed;
         ++parsedCount;
@@ -2114,9 +2080,15 @@ static bool ParseSkyScalarBezier(std::string_view value, Components::SkyScalarCu
     if (parsedCount < 6)
         return false;
 
-    out.Control1X = Math::Clamp01(fields[0]);
+    float c1x = 0.0f;
+    float c2x = 0.0f;
+    if (!ClampFiniteFloat(fields[0], c1x, 0.0f, 1.0f) ||
+        !ClampFiniteFloat(fields[2], c2x, 0.0f, 1.0f))
+        return false;
+
+    out.Control1X = c1x;
     out.Control1Y = fields[1];
-    out.Control2X = Math::Clamp01(fields[2]);
+    out.Control2X = c2x;
     out.Control2Y = fields[3];
     out.AnchorStartY = fields[4];
     out.AnchorEndY = fields[5];
@@ -2162,14 +2134,14 @@ struct RetiredSkyProperty
     float32 (Components::SkyVec3DayKeys::*Target)[3];
     // The value this key carried before it was retired. A match means the scene inherited the
     // default rather than authoring it, and the key converts to white.
-    float32 RetiredDefault[3];
+    Float3 RetiredDefault;
     // False for the night keys: their value was a level, not a multiplier, so it is reported and
     // dropped instead of being reinterpreted as a tint.
     bool ConvertsToTint;
 };
 
 constexpr std::string_view kRetiredSunColorReason =
-    "the sun's colour comes from the atmosphere's transmittance now, and an authored tint belongs "
+    "the sun's color comes from the atmosphere's transmittance now, and an authored tint belongs "
     "on SunTint, which is applied once at the source";
 
 constexpr RetiredSkyProperty kRetiredSkyProperties[] = {
@@ -2199,12 +2171,12 @@ const RetiredSkyProperty* FindRetiredSkyProperty(std::string_view property)
 
 // Scene text carries the retired defaults at the serializer's precision, so the comparison is a
 // tolerance rather than equality: `0.2746773` in a file against `0.274677312f` in the header.
-bool MatchesRetiredDefault(const Float3& value, const float32 (&retiredDefault)[3])
+bool MatchesRetiredDefault(const Float3& value, const Float3& retiredDefault)
 {
     constexpr float32 kEpsilon = 1e-5f;
-    return std::abs(value.X - retiredDefault[0]) <= kEpsilon &&
-           std::abs(value.Y - retiredDefault[1]) <= kEpsilon &&
-           std::abs(value.Z - retiredDefault[2]) <= kEpsilon;
+    return std::abs(value.X - retiredDefault.X) <= kEpsilon &&
+           std::abs(value.Y - retiredDefault.Y) <= kEpsilon &&
+           std::abs(value.Z - retiredDefault.Z) <= kEpsilon;
 }
 
 // Warns once per process per retired property, naming what became of the authored value. Four
@@ -2220,11 +2192,11 @@ enum class RetiredSkyOutcome
 void WarnRetiredSkyProperty(const RetiredSkyProperty& retired, RetiredSkyOutcome outcome,
                             const Float3& authored)
 {
-    static std::mutex mutex;
-    static std::unordered_set<std::string> warned;
+    static std::mutex s_Mutex;
+    static FlatSet<std::string> s_Warned;
     {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!warned.emplace(std::string(retired.Key)).second)
+        std::lock_guard<std::mutex> lock(s_Mutex);
+        if (!s_Warned.Insert(std::string(retired.Key)))
             return;
     }
 
@@ -2250,16 +2222,16 @@ void WarnRetiredSkyProperty(const RetiredSkyProperty& retired, RetiredSkyOutcome
                              "({}, {}, {}) is DROPPED rather than converted. That key set the "
                              "night's absolute level; SunTint is a multiplier and no longer touches "
                              "the moon at all, so reading it as one would invert your intent. The "
-                             "night's level lives in the moon's colour now — re-author it there if "
+                             "night's level lives in the moon's color now — re-author it there if "
                              "this scene needs a different night.",
                              retired.Authored, kRetiredSunColorReason, authored.X, authored.Y,
                              authored.Z);
         break;
     case RetiredSkyOutcome::ToggleRetired:
         Logger::Log::Warning("Scene: SkyEnvironment.{} is retired ({}) and was set to true — this "
-                             "scene's sun colour came from its linked light and will now come from "
-                             "the atmosphere. It was the only path that lit the scene with a colour "
-                             "the sky dome did not have. Author the sun's colour with "
+                             "scene's sun color came from its linked light and will now come from "
+                             "the atmosphere. It was the only path that lit the scene with a color "
+                             "the sky dome did not have. Author the sun's color with "
                              "SkyEnvironment.SunTint* instead; a light authored at 3200 K is a "
                              "SunTint key.",
                              retired.Authored, kRetiredSunColorReason);
@@ -2323,9 +2295,7 @@ Components::SkySunIlluminanceSource ParseSunIlluminanceSource(std::string_view v
     std::string quoted;
     if (ParseQuotedString(value, quoted))
         raw = quoted;
-    std::string lowered = raw;
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    const std::string lowered = ToLowerAscii(raw);
     if (lowered == "curve")
         return Components::SkySunIlluminanceSource::Curve;
     if (lowered != "light")
@@ -2348,9 +2318,7 @@ Components::SkySunPathKind ParseSunPath(std::string_view value)
     std::string quoted;
     if (ParseQuotedString(value, quoted))
         raw = quoted;
-    std::string lowered = raw;
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    const std::string lowered = ToLowerAscii(raw);
     if (lowered == "custom")
         return Components::SkySunPathKind::Custom;
     if (lowered != "earth")
@@ -2418,42 +2386,42 @@ StarPropertyResult ApplyStarProperty(Components::SkyEnvironment& c, std::string_
 {
     if (property == "starlimitingmagnitude")
     {
-        if (!ParseF32(value, c.StarLimitingMagnitude, outError))
+        if (!ParseFloat(value, c.StarLimitingMagnitude, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "starhighlightcompression")
     {
-        if (!ParseF32(value, c.StarHighlightCompression, outError))
+        if (!ParseFloat(value, c.StarHighlightCompression, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "startwinkleamount")
     {
-        if (!ParseF32(value, c.StarTwinkleAmount, outError))
+        if (!ParseFloat(value, c.StarTwinkleAmount, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "starglow")
     {
-        if (!ParseF32(value, c.StarGlow, outError))
+        if (!ParseFloat(value, c.StarGlow, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "startwinklerate")
     {
-        if (!ParseF32(value, c.StarTwinkleRate, outError))
+        if (!ParseFloat(value, c.StarTwinkleRate, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "starcorescale")
     {
-        if (!ParseF32(value, c.StarCoreScale, outError))
+        if (!ParseFloat(value, c.StarCoreScale, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "starspikes")
     {
-        if (!ParseF32(value, c.StarSpikes, outError))
+        if (!ParseFloat(value, c.StarSpikes, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "starspikelength")
     {
-        if (!ParseF32(value, c.StarSpikeLength, outError))
+        if (!ParseFloat(value, c.StarSpikeLength, outError))
             return StarPropertyResult::Failed;
     }
     else if (property == "starobserver")
@@ -2498,6 +2466,7 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         outLines.push_back(std::string("SkyEnvironment.SkyExposureTrim = ") + FormatFloat(c->SkyExposureTrim));
         outLines.push_back(std::string("SkyEnvironment.IblIntensity = ") + FormatFloat(c->IblIntensity));
         outLines.push_back(std::string("SkyEnvironment.IblLowerHemisphereDarkness = ") + FormatFloat(c->IblLowerHemisphereDarkness));
+        outLines.push_back(std::string("SkyEnvironment.IblHeightCorrection = ") + (c->IblHeightCorrection ? "true" : "false"));
         outLines.push_back(std::string("SkyEnvironment.AmbientTintSky = ") + FormatFloat3(c->AmbientTintSky.r, c->AmbientTintSky.g, c->AmbientTintSky.b));
         outLines.push_back(std::string("SkyEnvironment.AmbientTintEquator = ") + FormatFloat3(c->AmbientTintEquator.r, c->AmbientTintEquator.g, c->AmbientTintEquator.b));
         outLines.push_back(std::string("SkyEnvironment.AmbientTintGround = ") + FormatFloat3(c->AmbientTintGround.r, c->AmbientTintGround.g, c->AmbientTintGround.b));
@@ -2624,34 +2593,31 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::SkyEnvironment c{};
-        if (auto* existing = world.GetComponent<Components::SkyEnvironment>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::SkyEnvironment>(entity));
 
         if (property == "timeofdayhours")
         {
-            if (!ParseF32(value, c.TimeOfDayHours, outError))
+            if (!ParseFloat(value, c.TimeOfDayHours, outError))
                 return false;
         }
         else if (property == "latitude")
         {
-            if (!ParseF32(value, c.Latitude, outError))
+            if (!ParseClampedFloat(value, c.Latitude, -Rendering::kMaximumLatitudeDegrees,
+                                   Rendering::kMaximumLatitudeDegrees, outError))
                 return false;
-            c.Latitude = std::isfinite(c.Latitude)
-                             ? std::clamp(c.Latitude, -Rendering::kMaximumLatitudeDegrees,
-                                          Rendering::kMaximumLatitudeDegrees)
-                             : Components::SkyEnvironment{}.Latitude;
         }
         else if (property == "dayofyear")
         {
-            if (!ParseI32(value, c.DayOfYear, outError))
+            if (!ParseInteger(value, c.DayOfYear, outError))
                 return false;
             c.DayOfYear = std::clamp(c.DayOfYear, int32_t{1}, Rendering::kDaysInCalendarYear);
         }
         else if (property == "northheading")
         {
-            if (!ParseF32(value, c.NorthHeading, outError))
+            float parsed = 0.0f;
+            if (!ParseFiniteFloat(value, parsed, outError))
                 return false;
-            c.NorthHeading = Rendering::SanitisedHeadingDegrees(c.NorthHeading);
+            c.NorthHeading = Rendering::SanitisedHeadingDegrees(parsed);
         }
         else if (property == "sunpath")
         {
@@ -2659,46 +2625,41 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "customaxisheading")
         {
-            if (!ParseF32(value, c.CustomAxisHeading, outError))
+            float parsed = 0.0f;
+            if (!ParseFiniteFloat(value, parsed, outError))
                 return false;
-            c.CustomAxisHeading = Rendering::SanitisedHeadingDegrees(c.CustomAxisHeading);
+            c.CustomAxisHeading = Rendering::SanitisedHeadingDegrees(parsed);
         }
         else if (property == "customaxisaltitude")
         {
-            if (!ParseF32(value, c.CustomAxisAltitude, outError))
+            if (!ParseClampedFloat(value, c.CustomAxisAltitude, -Rendering::kMaximumLatitudeDegrees,
+                                   Rendering::kMaximumLatitudeDegrees, outError))
                 return false;
-            c.CustomAxisAltitude = std::isfinite(c.CustomAxisAltitude)
-                                       ? std::clamp(c.CustomAxisAltitude, -Rendering::kMaximumLatitudeDegrees,
-                                                    Rendering::kMaximumLatitudeDegrees)
-                                       : 0.0f;
         }
         else if (property == "customnoonheight")
         {
-            if (!ParseF32(value, c.CustomNoonHeight, outError))
+            if (!ParseClampedFloat(value, c.CustomNoonHeight, Rendering::kLowestNoonHeightDegrees,
+                                   Rendering::kHighestNoonHeightDegrees, outError))
                 return false;
-            c.CustomNoonHeight = std::isfinite(c.CustomNoonHeight)
-                                     ? std::clamp(c.CustomNoonHeight, Rendering::kLowestNoonHeightDegrees,
-                                                  Rendering::kHighestNoonHeightDegrees)
-                                     : Rendering::kOverheadNoonHeightDegrees;
         }
         else if (property == "daykeytimemidnight")
         {
-            if (!ParseF32(value, c.DayKeyTimesHours.Midnight, outError))
+            if (!ParseFiniteFloat(value, c.DayKeyTimesHours.Midnight, outError))
                 return false;
         }
         else if (property == "daykeytimedawn")
         {
-            if (!ParseF32(value, c.DayKeyTimesHours.Dawn, outError))
+            if (!ParseFiniteFloat(value, c.DayKeyTimesHours.Dawn, outError))
                 return false;
         }
         else if (property == "daykeytimemidday")
         {
-            if (!ParseF32(value, c.DayKeyTimesHours.Midday, outError))
+            if (!ParseFiniteFloat(value, c.DayKeyTimesHours.Midday, outError))
                 return false;
         }
         else if (property == "daykeytimesunset")
         {
-            if (!ParseF32(value, c.DayKeyTimesHours.Sunset, outError))
+            if (!ParseFiniteFloat(value, c.DayKeyTimesHours.Sunset, outError))
                 return false;
         }
         else if (property == "animatetimeofday")
@@ -2708,12 +2669,12 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "timeofdaycycleseconds")
         {
-            if (!ParseF32(value, c.TimeOfDayCycleSeconds, outError))
+            if (!ParseFloat(value, c.TimeOfDayCycleSeconds, outError))
                 return false;
         }
         else if (property == "skyexposuretrim")
         {
-            if (!ParseF32(value, c.SkyExposureTrim, outError))
+            if (!ParseFloat(value, c.SkyExposureTrim, outError))
                 return false;
         }
         // Migration: the old per-time-of-day sky-EV curve collapsed to one flat trim. Adopt the
@@ -2722,17 +2683,22 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         // day/night arc now).
         else if (property == "exposureevmidday" || property == "exposureev")
         {
-            if (!ParseF32(value, c.SkyExposureTrim, outError))
+            if (!ParseFloat(value, c.SkyExposureTrim, outError))
                 return false;
         }
         else if (property == "iblintensity")
         {
-            if (!ParseF32(value, c.IblIntensity, outError))
+            if (!ParseFloat(value, c.IblIntensity, outError))
                 return false;
         }
         else if (property == "ibllowerhemispheredarkness")
         {
-            if (!ParseF32(value, c.IblLowerHemisphereDarkness, outError))
+            if (!ParseFloat(value, c.IblLowerHemisphereDarkness, outError))
+                return false;
+        }
+        else if (property == "iblheightcorrection")
+        {
+            if (!ParseBool(value, c.IblHeightCorrection, outError))
                 return false;
         }
         else if (property == "ambienttintsky")
@@ -2777,7 +2743,7 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         else if (property == "mode")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 1)
             {
@@ -2828,13 +2794,13 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "gradientskyintensity")
         {
-            if (!ParseF32(value, c.GradientSkyIntensity, outError))
+            if (!ParseFloat(value, c.GradientSkyIntensity, outError))
                 return false;
         }
         else if (property == "belowhorizonmode")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 2)
             {
@@ -2846,7 +2812,7 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "groundhazestrength")
         {
-            if (!ParseF32(value, c.GroundHazeStrength, outError))
+            if (!ParseFloat(value, c.GroundHazeStrength, outError))
                 return false;
         }
         else if (property == "turbidity" ||
@@ -2858,7 +2824,7 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
                  property == "clouddirection2d")
         {
             float legacyValue{};
-            if (!ParseF32(value, legacyValue, outError))
+            if (!ParseFloat(value, legacyValue, outError))
                 return false;
         }
         else if (property == "sunlight")
@@ -2892,9 +2858,10 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "moonlightilluminance")
         {
-            if (!ParseF32(value, c.MoonlightIlluminance, outError))
+            float parsed = 0.0f;
+            if (!ParseFiniteFloat(value, parsed, outError))
                 return false;
-            c.MoonlightIlluminance = Components::SkySunDrive::SanitisedMoonlightLux(c.MoonlightIlluminance);
+            c.MoonlightIlluminance = Components::SkySunDrive::SanitisedMoonlightLux(parsed);
         }
         else if (property == "autosunmoon")
         {
@@ -2913,37 +2880,28 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "sunsize")
         {
-            if (!ParseF32(value, c.SunSize, outError))
+            if (!ParseClampedFloat(value, c.SunSize, Components::kSunSizeMin, Components::kSunSizeMax, outError))
                 return false;
-            // std::clamp passes a NaN through and turns an overflow into the limit, so a non-finite
-            // size is the physical sun's, as the system reads it.
-            c.SunSize = std::isfinite(c.SunSize)
-                            ? std::clamp(c.SunSize, Components::kSunSizeMin, Components::kSunSizeMax)
-                            : Components::SkyEnvironment{}.SunSize;
         }
         else if (property == "sunsize2d")
         {
-            if (!ParseF32(value, c.SunSize2D, outError))
+            if (!ParseClampedFloat(value, c.SunSize2D, 0.1f, 6.0f, outError))
                 return false;
-            c.SunSize2D = std::clamp(c.SunSize2D, 0.1f, 6.0f);
         }
         else if (property == "skypan2d")
         {
-            if (!ParseF32(value, c.SkyPan2D, outError))
+            if (!ParseClampedFloat(value, c.SkyPan2D, -1.0f, 1.0f, outError))
                 return false;
-            c.SkyPan2D = std::clamp(c.SkyPan2D, -1.0f, 1.0f);
         }
         else if (property == "moonarcposition")
         {
-            if (!ParseF32(value, c.MoonArcPosition, outError))
+            if (!ParseClampedFloat(value, c.MoonArcPosition, 0.0f, 1.0f, outError))
                 return false;
-            c.MoonArcPosition = Math::Clamp01(c.MoonArcPosition);
         }
         else if (property == "mooncycle01")
         {
-            if (!ParseF32(value, c.MoonArcPosition, outError))
+            if (!ParseClampedFloat(value, c.MoonArcPosition, 0.0f, 1.0f, outError))
                 return false;
-            c.MoonArcPosition = Math::Clamp01(c.MoonArcPosition);
         }
         else if (property == "automoonarc")
         {
@@ -2957,27 +2915,23 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "mooncycledays")
         {
-            if (!ParseF32(value, c.MoonCycleDays, outError))
+            if (!ParseClampedFloat(value, c.MoonCycleDays, 1.0f, 365.0f, outError))
                 return false;
-            c.MoonCycleDays = std::clamp(c.MoonCycleDays, 1.0f, 365.0f);
         }
         else if (property == "moonsize")
         {
-            if (!ParseF32(value, c.MoonSize, outError))
+            if (!ParseClampedFloat(value, c.MoonSize, 0.1f, 6.0f, outError))
                 return false;
-            c.MoonSize = std::clamp(c.MoonSize, 0.1f, 6.0f);
         }
         else if (property == "moonsize2d")
         {
-            if (!ParseF32(value, c.MoonSize2D, outError))
+            if (!ParseClampedFloat(value, c.MoonSize2D, 0.1f, 6.0f, outError))
                 return false;
-            c.MoonSize2D = std::clamp(c.MoonSize2D, 0.1f, 6.0f);
         }
         else if (property == "moonexposureev")
         {
-            if (!ParseF32(value, c.MoonExposureEV, outError))
+            if (!ParseClampedFloat(value, c.MoonExposureEV, -8.0f, 8.0f, outError))
                 return false;
-            c.MoonExposureEV = std::clamp(c.MoonExposureEV, -8.0f, 8.0f);
         }
         else if (property == "fallingstarsenabled")
         {
@@ -2986,11 +2940,10 @@ class SkyEnvironmentSchema final : public ISceneComponentSchema
         }
         else if (property == "fallingstarintervalseconds")
         {
-            if (!ParseF32(value, c.FallingStarIntervalSeconds, outError))
+            if (!ParseClampedFloat(value, c.FallingStarIntervalSeconds,
+                                   Components::kFallingStarIntervalMinSeconds,
+                                   Components::kFallingStarIntervalMaxSeconds, outError))
                 return false;
-            c.FallingStarIntervalSeconds = std::clamp(c.FallingStarIntervalSeconds,
-                                                      Components::kFallingStarIntervalMinSeconds,
-                                                      Components::kFallingStarIntervalMaxSeconds);
         }
         else if (property == "sundiroverride")
         {
@@ -3696,13 +3649,12 @@ class AmbientLightSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::AmbientLight c{};
-        if (auto* existing = world.GetComponent<Components::AmbientLight>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::AmbientLight>(entity));
 
         if (property == "mode")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 1)
             {
@@ -3766,7 +3718,7 @@ class AmbientLightSchema final : public ISceneComponentSchema
         }
         else if (property == "intensity")
         {
-            if (!ParseF32(value, c.Intensity, outError))
+            if (!ParseFloat(value, c.Intensity, outError))
                 return false;
         }
         else if (property == "affectspecular")
@@ -3851,30 +3803,26 @@ class SkyboxSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::Skybox c{};
-        if (auto* existing = world.GetComponent<Components::Skybox>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::Skybox>(entity));
 
         if (property == "hdriintensity")
         {
-            if (!ParseF32(value, c.HDRIIntensity, outError))
+            if (!ParseClampedFloat(value, c.HDRIIntensity, 0.0f, std::numeric_limits<float>::max(), outError))
                 return false;
-            c.HDRIIntensity = std::max(0.0f, c.HDRIIntensity);
         }
         else if (property == "iblintensity")
         {
-            if (!ParseF32(value, c.IblIntensity, outError))
+            if (!ParseClampedFloat(value, c.IblIntensity, 0.0f, std::numeric_limits<float>::max(), outError))
                 return false;
-            c.IblIntensity = std::max(0.0f, c.IblIntensity);
         }
         else if (property == "ibllowerhemispheredarkness")
         {
-            if (!ParseF32(value, c.IblLowerHemisphereDarkness, outError))
+            if (!ParseClampedFloat(value, c.IblLowerHemisphereDarkness, 0.0f, 1.0f, outError))
                 return false;
-            c.IblLowerHemisphereDarkness = Math::Clamp01(c.IblLowerHemisphereDarkness);
         }
         else if (property == "rotationdegrees")
         {
-            if (!ParseF32(value, c.RotationDegrees, outError))
+            if (!ParseFloat(value, c.RotationDegrees, outError))
                 return false;
         }
         else if (property == "resolution")
@@ -3935,7 +3883,7 @@ class SkyboxSchema final : public ISceneComponentSchema
             SceneValue sv{};
             if (!ParseValue(value, sv, outError))
                 return false;
-            if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+            if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
             {
                 std::memset(c.HDRIAssetGuid, 0, sizeof(c.HDRIAssetGuid));
                 std::memset(c.HDRIPath, 0, sizeof(c.HDRIPath));
@@ -4096,8 +4044,7 @@ class CameraSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::Camera c{};
-        if (auto* existing = world.GetComponent<Components::Camera>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::Camera>(entity));
 
         if (property == "perspective")
         {
@@ -4106,22 +4053,22 @@ class CameraSchema final : public ISceneComponentSchema
         }
         else if (property == "fovy")
         {
-            if (!ParseF32(value, c.FovY, outError))
+            if (!ParseFloat(value, c.FovY, outError))
                 return false;
         }
         else if (property == "orthographicsize")
         {
-            if (!ParseF32(value, c.OrthographicSize, outError))
+            if (!ParseFloat(value, c.OrthographicSize, outError))
                 return false;
         }
         else if (property == "nearz")
         {
-            if (!ParseF32(value, c.NearZ, outError))
+            if (!ParseFloat(value, c.NearZ, outError))
                 return false;
         }
         else if (property == "farz")
         {
-            if (!ParseF32(value, c.FarZ, outError))
+            if (!ParseFloat(value, c.FarZ, outError))
                 return false;
         }
         else if (property == "visiblelayers")
@@ -4131,22 +4078,22 @@ class CameraSchema final : public ISceneComponentSchema
         }
         else if (property == "postprocessprofileid")
         {
-            if (!ParseU32(value, c.PostProcessProfileId, outError))
+            if (!ParseInteger(value, c.PostProcessProfileId, outError))
                 return false;
         }
         else if (property == "msaasamples")
         {
-            if (!ParseU32(value, c.MSAASamples, outError))
+            if (!ParseInteger(value, c.MSAASamples, outError))
                 return false;
         }
         else if (property == "antialiasing")
         {
-            if (!ParseU32(value, c.AntiAliasing, outError))
+            if (!ParseInteger(value, c.AntiAliasing, outError))
                 return false;
         }
         else if (property == "renderscale")
         {
-            if (!ParseF32(value, c.RenderScale, outError))
+            if (!ParseFloat(value, c.RenderScale, outError))
                 return false;
         }
         else if (property == "volumelayers")
@@ -4156,17 +4103,17 @@ class CameraSchema final : public ISceneComponentSchema
         }
         else if (property == "aspectpreset")
         {
-            if (!ParseU32(value, c.AspectPreset, outError))
+            if (!ParseInteger(value, c.AspectPreset, outError))
                 return false;
         }
         else if (property == "customaspectwidth")
         {
-            if (!ParseF32(value, c.CustomAspectWidth, outError))
+            if (!ParseFloat(value, c.CustomAspectWidth, outError))
                 return false;
         }
         else if (property == "customaspectheight")
         {
-            if (!ParseF32(value, c.CustomAspectHeight, outError))
+            if (!ParseFloat(value, c.CustomAspectHeight, outError))
                 return false;
         }
         else if (property == "pixelperfect")
@@ -4176,17 +4123,17 @@ class CameraSchema final : public ISceneComponentSchema
         }
         else if (property == "pixelperfectpixelsperunit")
         {
-            if (!ParseU32(value, c.PixelPerfectPixelsPerUnit, outError))
+            if (!ParseInteger(value, c.PixelPerfectPixelsPerUnit, outError))
                 return false;
         }
         else if (property == "pixelperfectreferencewidth")
         {
-            if (!ParseU32(value, c.PixelPerfectReferenceWidth, outError))
+            if (!ParseInteger(value, c.PixelPerfectReferenceWidth, outError))
                 return false;
         }
         else if (property == "pixelperfectreferenceheight")
         {
-            if (!ParseU32(value, c.PixelPerfectReferenceHeight, outError))
+            if (!ParseInteger(value, c.PixelPerfectReferenceHeight, outError))
                 return false;
         }
         else if (property == "pixelperfectpixelsnap")
@@ -4207,52 +4154,51 @@ class CameraSchema final : public ISceneComponentSchema
         else if (property == "exposurecontrol")
         {
             uint32 m = 0;
-            if (!ParseU32(value, m, outError))
+            if (!ParseInteger(value, m, outError))
                 return false;
             c.ExposureControl = static_cast<Components::ExposureMode>(m > 3u ? 3u : m);
         }
         else if (property == "exposure")
         {
-            if (!ParseF32(value, c.Exposure, outError))
+            if (!ParseFloat(value, c.Exposure, outError))
                 return false;
         }
         else if (property == "manualexposureev")
         {
-            if (!ParseF32(value, c.ManualExposureEV, outError))
+            if (!ParseFloat(value, c.ManualExposureEV, outError))
                 return false;
         }
         else if (property == "exposurecompensation")
         {
-            if (!ParseF32(value, c.ExposureCompensation, outError))
+            if (!ParseFloat(value, c.ExposureCompensation, outError))
                 return false;
         }
         else if (property == "aperture")
         {
-            if (!ParseF32(value, c.Aperture, outError))
+            if (!ParseClampedFloat(value, c.Aperture, Components::Camera::kApertureMin,
+                                   std::numeric_limits<float>::max(), outError))
                 return false;
-            c.Aperture = std::max(c.Aperture, Components::Camera::kApertureMin);
         }
         else if (property == "focusdistance")
         {
-            if (!ParseF32(value, c.FocusDistance, outError))
+            if (!ParseClampedFloat(value, c.FocusDistance, Components::Camera::kFocusDistanceMin,
+                                   std::numeric_limits<float>::max(), outError))
                 return false;
-            c.FocusDistance = std::max(c.FocusDistance, Components::Camera::kFocusDistanceMin);
         }
         else if (property == "focusdebugmode")
         {
-            if (!ParseI32(value, c.FocusDebugMode, outError))
+            if (!ParseInteger(value, c.FocusDebugMode, outError))
                 return false;
             c.FocusDebugMode = c.FocusDebugMode != 0 ? 1 : 0;
         }
         else if (property == "focusdebugalpha")
         {
-            if (!ParseF32(value, c.FocusDebugAlpha, outError))
+            if (!ParseClampedFloat(value, c.FocusDebugAlpha, 0.0f, 1.0f, outError))
                 return false;
-            c.FocusDebugAlpha = Math::Clamp01(c.FocusDebugAlpha);
         }
         else if (property == "aperturebladecount")
         {
-            if (!ParseU32(value, c.ApertureBladeCount, outError))
+            if (!ParseInteger(value, c.ApertureBladeCount, outError))
                 return false;
             c.ApertureBladeCount = std::clamp(c.ApertureBladeCount,
                 Components::Camera::kApertureBladeCountMin,
@@ -4260,26 +4206,23 @@ class CameraSchema final : public ISceneComponentSchema
         }
         else if (property == "apertureroundness")
         {
-            if (!ParseF32(value, c.ApertureRoundness, outError))
+            if (!ParseClampedFloat(value, c.ApertureRoundness, 0.0f, 1.0f, outError))
                 return false;
-            c.ApertureRoundness = Math::Clamp01(c.ApertureRoundness);
         }
         else if (property == "aperturerotation")
         {
-            if (!ParseF32(value, c.ApertureRotation, outError))
+            if (!ParseClampedFloat(value, c.ApertureRotation, 0.0f, 360.0f, outError))
                 return false;
-            c.ApertureRotation = std::clamp(c.ApertureRotation, 0.0f, 360.0f);
         }
         else if (property == "anamorphicsqueeze")
         {
-            if (!ParseF32(value, c.AnamorphicSqueeze, outError))
+            if (!ParseClampedFloat(value, c.AnamorphicSqueeze, 1.0f, 4.0f, outError))
                 return false;
-            c.AnamorphicSqueeze = std::clamp(c.AnamorphicSqueeze, 1.0f, 4.0f);
         }
         else if (property == "sensorpreset")
         {
             uint32 preset = 0;
-            if (!ParseU32(value, preset, outError))
+            if (!ParseInteger(value, preset, outError))
                 return false;
             c.SensorPreset = static_cast<Components::CameraSensorPreset>(
                 std::min(preset, static_cast<uint32>(Components::CameraSensorPreset::ArriAlexa65)));
@@ -4288,38 +4231,37 @@ class CameraSchema final : public ISceneComponentSchema
         }
         else if (property == "sensorheightmm")
         {
-            if (!ParseF32(value, c.SensorHeightMm, outError))
+            if (!ParseClampedFloat(value, c.SensorHeightMm, 1.0f, 100.0f, outError))
                 return false;
-            c.SensorHeightMm = std::clamp(c.SensorHeightMm, 1.0f, 100.0f);
         }
         else if (property == "shuttertime")
         {
-            if (!ParseF32(value, c.ShutterTime, outError))
+            if (!ParseFloat(value, c.ShutterTime, outError))
                 return false;
         }
         else if (property == "iso")
         {
-            if (!ParseF32(value, c.Iso, outError))
+            if (!ParseFloat(value, c.Iso, outError))
                 return false;
         }
         else if (property == "autoexposureminev")
         {
-            if (!ParseF32(value, c.AutoExposureMinEv, outError))
+            if (!ParseFloat(value, c.AutoExposureMinEv, outError))
                 return false;
         }
         else if (property == "autoexposuremaxev")
         {
-            if (!ParseF32(value, c.AutoExposureMaxEv, outError))
+            if (!ParseFloat(value, c.AutoExposureMaxEv, outError))
                 return false;
         }
         else if (property == "autoexposurespeedup")
         {
-            if (!ParseF32(value, c.AutoExposureSpeedUp, outError))
+            if (!ParseFloat(value, c.AutoExposureSpeedUp, outError))
                 return false;
         }
         else if (property == "autoexposurespeeddown")
         {
-            if (!ParseF32(value, c.AutoExposureSpeedDown, outError))
+            if (!ParseFloat(value, c.AutoExposureSpeedDown, outError))
                 return false;
         }
         else if (property == "autoexposuremeter")
@@ -4433,13 +4375,12 @@ class LightSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::Light c{};
-        if (auto* existing = world.GetComponent<Components::Light>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::Light>(entity));
 
         if (property == "type")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 5)
             {
@@ -4452,7 +4393,7 @@ class LightSchema final : public ISceneComponentSchema
         else if (property == "areashape")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 3)
             {
@@ -4465,7 +4406,7 @@ class LightSchema final : public ISceneComponentSchema
         else if (property == "falloff")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 3)
             {
@@ -4490,67 +4431,67 @@ class LightSchema final : public ISceneComponentSchema
         }
         else if (property == "intensity")
         {
-            if (!ParseF32(value, c.Intensity, outError))
+            if (!ParseFloat(value, c.Intensity, outError))
                 return false;
         }
         else if (property == "range")
         {
-            if (!ParseF32(value, c.Range, outError))
+            if (!ParseFloat(value, c.Range, outError))
                 return false;
         }
         else if (property == "innerangle")
         {
-            if (!ParseF32(value, c.InnerAngle, outError))
+            if (!ParseFloat(value, c.InnerAngle, outError))
                 return false;
         }
         else if (property == "outerangle")
         {
-            if (!ParseF32(value, c.OuterAngle, outError))
+            if (!ParseFloat(value, c.OuterAngle, outError))
                 return false;
         }
         else if (property == "areawidth")
         {
-            if (!ParseF32(value, c.AreaWidth, outError))
+            if (!ParseFloat(value, c.AreaWidth, outError))
                 return false;
         }
         else if (property == "areaheight")
         {
-            if (!ParseF32(value, c.AreaHeight, outError))
+            if (!ParseFloat(value, c.AreaHeight, outError))
                 return false;
         }
         else if (property == "arearadius")
         {
-            if (!ParseF32(value, c.AreaRadius, outError))
+            if (!ParseFloat(value, c.AreaRadius, outError))
                 return false;
         }
         else if (property == "shadowangulardiameter")
         {
-            if (!ParseF32(value, c.ShadowAngularDiameter, outError))
+            if (!ParseFloat(value, c.ShadowAngularDiameter, outError))
                 return false;
         }
         else if (property == "decay")
         {
-            if (!ParseF32(value, c.Decay, outError))
+            if (!ParseFloat(value, c.Decay, outError))
                 return false;
         }
         else if (property == "fogcontribution")
         {
-            if (!ParseF32(value, c.FogContribution, outError))
+            if (!ParseFloat(value, c.FogContribution, outError))
                 return false;
         }
         else if (property == "fogdensityboost")
         {
-            if (!ParseF32(value, c.FogDensityBoost, outError))
+            if (!ParseFloat(value, c.FogDensityBoost, outError))
                 return false;
         }
         else if (property == "foganisotropy")
         {
-            if (!ParseF32(value, c.FogAnisotropy, outError))
+            if (!ParseFloat(value, c.FogAnisotropy, outError))
                 return false;
         }
         else if (property == "fogoriginfade")
         {
-            if (!ParseF32(value, c.FogOriginFade, outError))
+            if (!ParseFloat(value, c.FogOriginFade, outError))
                 return false;
         }
         else if (property == "castslight")
@@ -4565,13 +4506,13 @@ class LightSchema final : public ISceneComponentSchema
         }
         else if (property == "cascadecount")
         {
-            if (!ParseU32(value, c.CascadeCount, outError))
+            if (!ParseInteger(value, c.CascadeCount, outError))
                 return false;
         }
         else if (property == "shadowresolutiontier")
         {
             uint32_t tier = 0;
-            if (!ParseU32(value, tier, outError))
+            if (!ParseInteger(value, tier, outError))
                 return false;
             c.ShadowResolutionTier = static_cast<Components::LightShadowTier>(tier > 3u ? 3u : tier);
         }
@@ -4587,7 +4528,7 @@ class LightSchema final : public ISceneComponentSchema
         }
         else if (property == "colortemperature")
         {
-            if (!ParseF32(value, c.ColorTemperature, outError))
+            if (!ParseFloat(value, c.ColorTemperature, outError))
                 return false;
         }
         else
@@ -4640,19 +4581,18 @@ static bool FindAnimatorClipSource(const Components::Animator& c,
     }
     auto& store = Engine::Renderer::ClipStore::Instance();
     auto clip = store.Get(store.GetIndexIfPresent(selected));
-    if (!clip || clip->GetSourcePath().empty()) return false;
-    AssetType type = AssetType::Unknown;
-    bool found = false;
-    if (resolver)
-        found = resolver->TryGetGuidAndType(clip->GetSourcePath(), model, type);
-    else if (registry)
+    if (!clip || !clip->NamesSourceModel()) return false;
+    // The lookup reads only the resolver's const queries, so the unknown-file mode has no effect.
+    std::optional<AssetManagerSceneResolver> engineAssets;
+    if (!resolver)
     {
-        AssetMetadata metadata{};
-        found = registry->TryGetAssetMetadata(clip->GetSourcePath(), metadata);
-        model = metadata.Guid;
-        type = metadata.Type;
+        AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
+        if (!assetManager) return false;
+        engineAssets.emplace(*assetManager, assetManager->GetAssetRoot(),
+                             AssetManagerSceneResolver::UnknownFile::AssignGuid);
     }
-    if (!found || type != AssetType::Model || model.IsNull()) return false;
+    model = ResolveClipSourceModel(resolver ? *resolver : *engineAssets, *clip).guid;
+    if (model.IsNull()) return false;
     model = canonical(model);
     index = clip->GetSourceAnimationIndex();
     return selected == ModelAsset::DeriveEmbeddedClipGuid(model, index);
@@ -4716,33 +4656,33 @@ static bool ParseAnimatorProperty(Components::Animator& c,
     }
     else if (property == "speedscale")
     {
-        if (!ParseF32(value, c.speedScale, outError))
+        if (!ParseFloat(value, c.speedScale, outError))
             return false;
     }
     else if (property == "blendseconds")
     {
-        if (!ParseF32(value, c.blendSeconds, outError))
+        if (!ParseFloat(value, c.blendSeconds, outError))
             return false;
     }
     else if (property == "seektimeseconds")
     {
-        if (!ParseF32(value, c.seekTimeSeconds, outError))
+        if (!ParseFloat(value, c.seekTimeSeconds, outError))
             return false;
     }
     else if (property == "sectionstartseconds")
     {
-        if (!ParseF32(value, c.sectionStartSeconds, outError))
+        if (!ParseFloat(value, c.sectionStartSeconds, outError))
             return false;
     }
     else if (property == "sectionendseconds")
     {
-        if (!ParseF32(value, c.sectionEndSeconds, outError))
+        if (!ParseFloat(value, c.sectionEndSeconds, outError))
             return false;
     }
     else if (property == "audiomaxpolyphony")
     {
         int32 parsed = 0;
-        if (!ParseI32(value, parsed, outError))
+        if (!ParseInteger(value, parsed, outError))
             return false;
         c.audioMaxPolyphony = static_cast<uint32>(std::max<int32>(1, parsed));
     }
@@ -4872,7 +4812,7 @@ static bool ParseAnimatorProperty(Components::Animator& c,
     else if (property == "clipsourceanimationindex")
     {
         uint32 index = UINT32_MAX;
-        if (!ParseU32(value, index, outError))
+        if (!ParseInteger(value, index, outError))
             return false;
         if (index == UINT32_MAX)
         {
@@ -4970,7 +4910,7 @@ static bool ApplyAnimatorProperty(ECS::World& world, ECS::EntityHandle entity,
                                   std::string_view property, std::string_view value, std::string* outError)
 {
     Components::Animator c{};
-    if (const auto* existing = world.GetComponent<Components::Animator>(entity)) c = *existing;
+    CopyStoredComponent(c, world.GetComponent<Components::Animator>(entity));
     if (property == "clipguid") c.ClearClipSource();
     const bool sourceProperty = property == "clipsourcemodelguid" || property == "clipsourceanimationindex";
     if (sourceProperty) c.clipGuid.Clear();
@@ -5100,7 +5040,7 @@ class AnimatorSchema final : public ISceneComponentSchema
                          std::string* outError, std::size_t* outFailedIndex) const override
     {
         Components::Animator staged{};
-        if (const auto* existing = world.GetComponent<Components::Animator>(entity)) staged = *existing;
+        CopyStoredComponent(staged, world.GetComponent<Components::Animator>(entity));
         bool source = false, clip = false;
         for (const auto& [name, value] : props)
         {
@@ -5200,8 +5140,7 @@ class GameLogicGraphRefSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::GameLogicGraphRef c{};
-        if (auto* existing = world.GetComponent<Components::GameLogicGraphRef>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::GameLogicGraphRef>(entity));
 
         if (property == "graph")
         {
@@ -5318,12 +5257,7 @@ class ValueCurveSchema final : public ISceneComponentSchema
 
     static bool TryParseShapeMode(std::string_view name, Components::ValueCurveShapeMode& out)
     {
-        std::string raw = std::string(name);
-        std::string quoted;
-        if (ParseQuotedString(name, quoted))
-            raw = quoted;
-        std::transform(raw.begin(), raw.end(), raw.begin(), [](unsigned char ch)
-                       { return static_cast<char>(std::tolower(ch)); });
+        const std::string raw = ToLowerAscii(UnquoteValue(name));
         if (raw == "keycurve" || raw == "keys" || raw == "curve" || raw == "mathcurve")
         {
             out = Components::ValueCurveShapeMode::KeyCurve;
@@ -5348,14 +5282,8 @@ class ValueCurveSchema final : public ISceneComponentSchema
 
     static std::string NormalizeLooseIdentifier(std::string_view value)
     {
-        const std::string raw = UnquoteValue(value);
-        std::string normalized;
-        normalized.reserve(raw.size());
-        for (unsigned char ch : raw)
-        {
-            if (std::isalnum(ch))
-                normalized.push_back(static_cast<char>(std::tolower(ch)));
-        }
+        std::string normalized = ToLowerAscii(UnquoteValue(value));
+        std::erase_if(normalized, [](char ch) { return !IsAsciiAlphanumeric(ch); });
         return normalized;
     }
 
@@ -5505,8 +5433,7 @@ class ValueCurveSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::ValueCurve c{};
-        if (auto* existing = world.GetComponent<Components::ValueCurve>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::ValueCurve>(entity));
 
         if (!ApplyValueProperty(c, ctx, property, value, outError))
             return false;
@@ -5545,12 +5472,7 @@ class ValueCurveSchema final : public ISceneComponentSchema
         }
         else if (property == "target")
         {
-            std::string raw = std::string(value);
-            std::string quoted;
-            if (ParseQuotedString(value, quoted))
-                raw = quoted;
-            std::transform(raw.begin(), raw.end(), raw.begin(), [](unsigned char ch)
-                           { return static_cast<char>(std::tolower(ch)); });
+            const std::string raw = ToLowerAscii(UnquoteValue(value));
             if (!TryParseTarget(raw, c.Target))
             {
                 if (outError)
@@ -5560,17 +5482,17 @@ class ValueCurveSchema final : public ISceneComponentSchema
         }
         else if (property == "durationseconds")
         {
-            if (!ParseF32(value, c.DurationSeconds, outError))
+            if (!ParseFloat(value, c.DurationSeconds, outError))
                 return false;
         }
         else if (property == "startvalue")
         {
-            if (!ParseF32(value, c.StartValue, outError))
+            if (!ParseFloat(value, c.StartValue, outError))
                 return false;
         }
         else if (property == "endvalue")
         {
-            if (!ParseF32(value, c.EndValue, outError))
+            if (!ParseFloat(value, c.EndValue, outError))
                 return false;
         }
         else if (property == "shapemode")
@@ -5615,48 +5537,43 @@ class ValueCurveSchema final : public ISceneComponentSchema
         }
         else if (property == "cubicbeziercontrol1x" || property == "customcontrol1x")
         {
-            if (!ParseF32(value, c.CubicBezierControl1X, outError))
+            if (!ParseFloat(value, c.CubicBezierControl1X, outError))
                 return false;
             Components::RefreshValueCurveCurrentValueFromEvaluation(c);
         }
         else if (property == "cubicbeziercontrol1y" || property == "customcontrol1y")
         {
-            if (!ParseF32(value, c.CubicBezierControl1Y, outError))
+            if (!ParseFloat(value, c.CubicBezierControl1Y, outError))
                 return false;
             Components::RefreshValueCurveCurrentValueFromEvaluation(c);
         }
         else if (property == "cubicbeziercontrol2x" || property == "customcontrol2x")
         {
-            if (!ParseF32(value, c.CubicBezierControl2X, outError))
+            if (!ParseFloat(value, c.CubicBezierControl2X, outError))
                 return false;
             Components::RefreshValueCurveCurrentValueFromEvaluation(c);
         }
         else if (property == "cubicbeziercontrol2y" || property == "customcontrol2y")
         {
-            if (!ParseF32(value, c.CubicBezierControl2Y, outError))
+            if (!ParseFloat(value, c.CubicBezierControl2Y, outError))
                 return false;
             Components::RefreshValueCurveCurrentValueFromEvaluation(c);
         }
         else if (property == "cubicbezieranchorstarty")
         {
-            if (!ParseF32(value, c.CubicBezierAnchorStartY, outError))
+            if (!ParseFloat(value, c.CubicBezierAnchorStartY, outError))
                 return false;
             Components::RefreshValueCurveCurrentValueFromEvaluation(c);
         }
         else if (property == "cubicbezieranchorendy")
         {
-            if (!ParseF32(value, c.CubicBezierAnchorEndY, outError))
+            if (!ParseFloat(value, c.CubicBezierAnchorEndY, outError))
                 return false;
             Components::RefreshValueCurveCurrentValueFromEvaluation(c);
         }
         else if (property == "curve")
         {
-            std::string raw = std::string(value);
-            std::string quoted;
-            if (ParseQuotedString(value, quoted))
-                raw = quoted;
-            std::transform(raw.begin(), raw.end(), raw.begin(), [](unsigned char ch)
-                           { return static_cast<char>(std::tolower(ch)); });
+            const std::string raw = ToLowerAscii(UnquoteValue(value));
             if (raw == "custom")
             {
                 c.ShapeMode = Components::ValueCurveShapeMode::CubicBezier;
@@ -5749,9 +5666,6 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
         outLines.push_back(std::string("PostProcessVolume.priority = ") + std::to_string(c->Priority));
         outLines.push_back(std::string("PostProcessVolume.volumeLayers = ") + FormatRenderLayerMask(c->VolumeLayers));
         outLines.push_back(std::string("PostProcessVolume.look = ") + std::string(Components::LookName(c->Look)));
-        outLines.push_back(std::string("PostProcessVolume.nightTintStrength = ") + FormatFloat(c->NightTintStrength));
-        outLines.push_back(std::string("PostProcessVolume.nightTintColor = ") +
-                           FormatFloat3(c->NightTintColor.r, c->NightTintColor.g, c->NightTintColor.b));
         outLines.push_back(std::string("PostProcessVolume.isGlobal = ") + (c->IsGlobal ? "true" : "false"));
         outLines.push_back(std::string("PostProcessVolume.shape = ") + std::to_string(static_cast<int32_t>(c->Shape)));
         outLines.push_back(std::string("PostProcessVolume.blendDistance = ") + FormatFloat(c->BlendDistance));
@@ -5762,17 +5676,16 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::PostProcessVolume c{};
-        if (auto* existing = world.GetComponent<Components::PostProcessVolume>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::PostProcessVolume>(entity));
 
         if (property == "weight")
         {
-            if (!ParseF32(value, c.Weight, outError))
+            if (!ParseFloat(value, c.Weight, outError))
                 return false;
         }
         else if (property == "priority")
         {
-            if (!ParseI32(value, c.Priority, outError))
+            if (!ParseInteger(value, c.Priority, outError))
                 return false;
         }
         else if (property == "volumelayers")
@@ -5787,7 +5700,7 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             // ExposureAdjustmentEffect (like the bloom* keys below onto BloomEffect), but only
             // when authored away from the old defaults so untouched scenes stay component-free.
             float parsed = 0.0f;
-            if (!ParseF32(value, parsed, outError))
+            if (!ParseFloat(value, parsed, outError))
                 return false;
             // The defaults the legacy volume serializer wrote for an untouched sensor —
             // historical values, deliberately frozen (they do NOT track Camera defaults).
@@ -5800,8 +5713,7 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             if (authored)
             {
                 Components::ExposureAdjustmentEffect adjust{};
-                if (auto* existing = world.GetComponent<Components::ExposureAdjustmentEffect>(entity))
-                    adjust = *existing;
+                CopyStoredComponent(adjust, world.GetComponent<Components::ExposureAdjustmentEffect>(entity));
                 if (property == "exposurecompensation")
                 {
                     adjust.Compensation = parsed;
@@ -5824,22 +5736,21 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
         else if (property == "bloomthreshold" || property == "bloomknee" || property == "bloomintensity")
         {
             Components::BloomEffect bloom{};
-            if (auto* existing = world.GetComponent<Components::BloomEffect>(entity))
-                bloom = *existing;
+            CopyStoredComponent(bloom, world.GetComponent<Components::BloomEffect>(entity));
 
             if (property == "bloomthreshold")
             {
-                if (!ParseF32(value, bloom.Threshold, outError))
+                if (!ParseFloat(value, bloom.Threshold, outError))
                     return false;
             }
             else if (property == "bloomknee")
             {
-                if (!ParseF32(value, bloom.Knee, outError))
+                if (!ParseFloat(value, bloom.Knee, outError))
                     return false;
             }
             else if (property == "bloomintensity")
             {
-                if (!ParseF32(value, bloom.Intensity, outError))
+                if (!ParseFloat(value, bloom.Intensity, outError))
                     return false;
             }
 
@@ -5852,32 +5763,6 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             if (!ParseLook(value, c.Look, outError))
                 return false;
         }
-        else if (property == "nighttintstrength")
-        {
-            if (!ParseF32(value, c.NightTintStrength, outError))
-                return false;
-        }
-        else if (property == "nighttintcolor")
-        {
-            Float3 v{};
-            if (!ParseFloat3(value, v))
-            {
-                if (outError)
-                    *outError = "PostProcessVolume.nightTintColor must be (r, g, b)";
-                return false;
-            }
-            const auto inUnitRange = [](float channel) { return channel >= 0.0f && channel <= 1.0f; };
-            if (!inUnitRange(v.X) || !inUnitRange(v.Y) || !inUnitRange(v.Z))
-            {
-                if (outError)
-                    *outError = "PostProcessVolume.nightTintColor is a color: each channel is 0 to 1, and only its "
-                                "hue is used. Fix: divide every channel by the largest one.";
-                return false;
-            }
-            c.NightTintColor.r = v.X;
-            c.NightTintColor.g = v.Y;
-            c.NightTintColor.b = v.Z;
-        }
         else if (property == "isglobal")
         {
             if (!ParseBool(value, c.IsGlobal, outError))
@@ -5886,7 +5771,7 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
         else if (property == "shape")
         {
             int32_t v = 0;
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v < 0 || v > static_cast<int32_t>(Components::PostProcessVolumeShape::Cylinder))
             {
@@ -5898,14 +5783,13 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
         }
         else if (property == "blenddistance")
         {
-            if (!ParseF32(value, c.BlendDistance, outError))
+            if (!ParseFloat(value, c.BlendDistance, outError))
                 return false;
         }
         else if (property.rfind("volumetricfog", 0) == 0)
         {
             Components::VolumetricFogEffect fog{};
-            if (auto* existing = world.GetComponent<Components::VolumetricFogEffect>(entity))
-                fog = *existing;
+            CopyStoredComponent(fog, world.GetComponent<Components::VolumetricFogEffect>(entity));
 
             if (property == "volumetricfogenabled")
             {
@@ -5914,47 +5798,47 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             }
             else if (property == "volumetricfogintensity")
             {
-                if (!ParseF32(value, fog.Intensity, outError))
+                if (!ParseFloat(value, fog.Intensity, outError))
                     return false;
             }
             else if (property == "volumetricfogmaxdistance")
             {
-                if (!ParseF32(value, fog.MaxDistance, outError))
+                if (!ParseFloat(value, fog.MaxDistance, outError))
                     return false;
             }
             else if (property == "volumetricfogxycellsizepixels")
             {
-                if (!ParseI32(value, fog.XYCellSizePixels, outError))
+                if (!ParseInteger(value, fog.XYCellSizePixels, outError))
                     return false;
             }
             else if (property == "volumetricfogzslicecount")
             {
-                if (!ParseI32(value, fog.ZSliceCount, outError))
+                if (!ParseInteger(value, fog.ZSliceCount, outError))
                     return false;
             }
             else if (property == "volumetricfogdepthdistribution")
             {
-                if (!ParseF32(value, fog.DepthDistribution, outError))
+                if (!ParseFloat(value, fog.DepthDistribution, outError))
                     return false;
             }
             else if (property == "volumetricfogdensity")
             {
-                if (!ParseF32(value, fog.Density, outError))
+                if (!ParseFloat(value, fog.Density, outError))
                     return false;
             }
             else if (property == "volumetricfogbaseheight")
             {
-                if (!ParseF32(value, fog.BaseHeight, outError))
+                if (!ParseFloat(value, fog.BaseHeight, outError))
                     return false;
             }
             else if (property == "volumetricfogheightfalloff")
             {
-                if (!ParseF32(value, fog.HeightFalloff, outError))
+                if (!ParseFloat(value, fog.HeightFalloff, outError))
                     return false;
             }
             else if (property == "volumetricfogskyfade")
             {
-                if (!ParseF32(value, fog.SkyFade, outError))
+                if (!ParseFloat(value, fog.SkyFade, outError))
                     return false;
             }
             else if (property == "volumetricfogalbedo")
@@ -5985,7 +5869,7 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             }
             else if (property == "volumetricfoganisotropy")
             {
-                if (!ParseF32(value, fog.Anisotropy, outError))
+                if (!ParseFloat(value, fog.Anisotropy, outError))
                     return false;
             }
             else if (property == "volumetricfogtrackdirectionallight")
@@ -5995,7 +5879,7 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             }
             else if (property == "volumetricfogsunintensityscale")
             {
-                if (!ParseF32(value, fog.SunIntensityScale, outError))
+                if (!ParseFloat(value, fog.SunIntensityScale, outError))
                     return false;
             }
             else if (property == "volumetricfogsunscatteringtint")
@@ -6031,12 +5915,12 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             }
             else if (property == "volumetricfognoisescale")
             {
-                if (!ParseF32(value, fog.NoiseScale, outError))
+                if (!ParseFloat(value, fog.NoiseScale, outError))
                     return false;
             }
             else if (property == "volumetricfognoisestrength")
             {
-                if (!ParseF32(value, fog.NoiseStrength, outError))
+                if (!ParseFloat(value, fog.NoiseStrength, outError))
                     return false;
             }
             else if (property == "volumetricfognoisevelocity")
@@ -6054,7 +5938,7 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             }
             else if (property == "volumetricfognoisecontrast")
             {
-                if (!ParseF32(value, fog.NoiseContrast, outError))
+                if (!ParseFloat(value, fog.NoiseContrast, outError))
                     return false;
             }
             else if (property == "volumetricfogtemporalenabled")
@@ -6064,12 +5948,12 @@ class PostProcessVolumeSchema final : public ISceneComponentSchema
             }
             else if (property == "volumetricfogtemporalblend")
             {
-                if (!ParseF32(value, fog.TemporalBlend, outError))
+                if (!ParseFloat(value, fog.TemporalBlend, outError))
                     return false;
             }
             else if (property == "volumetricfogjitterstrength")
             {
-                if (!ParseF32(value, fog.JitterStrength, outError))
+                if (!ParseFloat(value, fog.JitterStrength, outError))
                     return false;
             }
             else
@@ -6143,8 +6027,7 @@ class WindVolumeSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::WindVolume c{};
-        if (const auto* existing = world.GetComponent<Components::WindVolume>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::WindVolume>(entity));
 
         if (property == "isglobal")
         {
@@ -6154,7 +6037,7 @@ class WindVolumeSchema final : public ISceneComponentSchema
         else if (property == "shape")
         {
             int32_t v = 0;
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v < 0 || v > static_cast<int32_t>(Components::WindVolumeShape::Cylinder))
             {
@@ -6167,7 +6050,7 @@ class WindVolumeSchema final : public ISceneComponentSchema
         else if (property == "blendmode")
         {
             int32_t v = 0;
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v < 0 || v > static_cast<int32_t>(Components::WindVolumeBlendMode::Override))
             {
@@ -6179,19 +6062,17 @@ class WindVolumeSchema final : public ISceneComponentSchema
         }
         else if (property == "blenddistance")
         {
-            if (!ParseF32(value, c.BlendDistance, outError))
+            if (!ParseClampedFloat(value, c.BlendDistance, 0.0f, std::numeric_limits<float>::max(), outError))
                 return false;
-            c.BlendDistance = std::max(0.0f, c.BlendDistance);
         }
         else if (property == "weight")
         {
-            if (!ParseF32(value, c.Weight, outError))
+            if (!ParseClampedFloat(value, c.Weight, 0.0f, 1.0f, outError))
                 return false;
-            c.Weight = Math::Clamp01(c.Weight);
         }
         else if (property == "priority")
         {
-            if (!ParseI32(value, c.Priority, outError))
+            if (!ParseInteger(value, c.Priority, outError))
                 return false;
         }
         else if (property == "direction")
@@ -6209,27 +6090,23 @@ class WindVolumeSchema final : public ISceneComponentSchema
         }
         else if (property == "speed")
         {
-            if (!ParseF32(value, c.Speed, outError))
+            if (!ParseClampedFloat(value, c.Speed, 0.0f, std::numeric_limits<float>::max(), outError))
                 return false;
-            c.Speed = std::max(0.0f, c.Speed);
         }
         else if (property == "turbulence")
         {
-            if (!ParseF32(value, c.Turbulence, outError))
+            if (!ParseClampedFloat(value, c.Turbulence, 0.0f, std::numeric_limits<float>::max(), outError))
                 return false;
-            c.Turbulence = std::max(0.0f, c.Turbulence);
         }
         else if (property == "gustfrequency")
         {
-            if (!ParseF32(value, c.GustFrequency, outError))
+            if (!ParseClampedFloat(value, c.GustFrequency, 0.0f, std::numeric_limits<float>::max(), outError))
                 return false;
-            c.GustFrequency = std::max(0.0f, c.GustFrequency);
         }
         else if (property == "gustscale")
         {
-            if (!ParseF32(value, c.GustScale, outError))
+            if (!ParseClampedFloat(value, c.GustScale, 0.001f, std::numeric_limits<float>::max(), outError))
                 return false;
-            c.GustScale = std::max(0.001f, c.GustScale);
         }
         else
         {
@@ -6329,8 +6206,7 @@ class BloomEffectSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::BloomEffect c{};
-        if (auto* existing = world.GetComponent<Components::BloomEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::BloomEffect>(entity));
 
         if (property == "enabled")
         {
@@ -6339,12 +6215,12 @@ class BloomEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "threshold")
         {
-            if (!ParseF32(value, c.Threshold, outError))
+            if (!ParseFloat(value, c.Threshold, outError))
                 return false;
         }
         else if (property == "knee")
         {
-            if (!ParseF32(value, c.Knee, outError))
+            if (!ParseFloat(value, c.Knee, outError))
                 return false;
         }
         else if (property == "antiflicker")
@@ -6354,43 +6230,43 @@ class BloomEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "intensity")
         {
-            if (!ParseF32(value, c.Intensity, outError))
+            if (!ParseFloat(value, c.Intensity, outError))
                 return false;
         }
         else if (property == "scatteringamount")
         {
-            if (!ParseF32(value, c.ScatteringAmount, outError)) return false;
-            c.ScatteringAmount = std::isfinite(c.ScatteringAmount)
-                ? Math::Clamp01(c.ScatteringAmount) : 0.0f;
+            if (!ParseClampedFloat(value, c.ScatteringAmount, 0.0f, 1.0f, outError))
+                return false;
         }
         else if (property == "tintr")
         {
-            if (!ParseF32(value, c.Tint[0], outError))
+            if (!ParseClampedFloat(value, c.Tint[0], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "tintg")
         {
-            if (!ParseF32(value, c.Tint[1], outError))
+            if (!ParseClampedFloat(value, c.Tint[1], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "tintb")
         {
-            if (!ParseF32(value, c.Tint[2], outError))
+            if (!ParseClampedFloat(value, c.Tint[2], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "radius")
         {
-            if (!ParseF32(value, c.Radius, outError))
+            if (!ParseClampedFloat(value, c.Radius, 1.0f, 7.0f, outError))
                 return false;
         }
         else if (property == "octaves")
         {
-            if (!ParseI32(value, c.Octaves, outError))
+            if (!ParseInteger(value, c.Octaves, outError))
                 return false;
+            c.Octaves = std::clamp(c.Octaves, 3, 8);
         }
         else if (property == "scatter")
         {
-            if (!ParseF32(value, c.Scatter, outError))
+            if (!ParseClampedFloat(value, c.Scatter, 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "depthveilenabled")
@@ -6400,32 +6276,32 @@ class BloomEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "depthveilintensity")
         {
-            if (!ParseF32(value, c.DepthVeilIntensity, outError))
+            if (!ParseClampedFloat(value, c.DepthVeilIntensity, 0.0f, 10.0f, outError))
                 return false;
         }
         else if (property == "depthveilstart")
         {
-            if (!ParseF32(value, c.DepthVeilStart, outError))
+            if (!ParseClampedFloat(value, c.DepthVeilStart, 0.0f, 100000.0f, outError))
                 return false;
         }
         else if (property == "depthveilend")
         {
-            if (!ParseF32(value, c.DepthVeilEnd, outError))
+            if (!ParseClampedFloat(value, c.DepthVeilEnd, 0.0f, 100000.0f, outError))
                 return false;
         }
         else if (property == "depthveiltintr")
         {
-            if (!ParseF32(value, c.DepthVeilTint[0], outError))
+            if (!ParseClampedFloat(value, c.DepthVeilTint[0], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "depthveiltintg")
         {
-            if (!ParseF32(value, c.DepthVeilTint[1], outError))
+            if (!ParseClampedFloat(value, c.DepthVeilTint[1], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "depthveiltintb")
         {
-            if (!ParseF32(value, c.DepthVeilTint[2], outError))
+            if (!ParseClampedFloat(value, c.DepthVeilTint[2], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirtenabled")
@@ -6440,17 +6316,17 @@ class BloomEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "lensdirtvignetteintensity")
         {
-            if (!ParseF32(value, c.LensDirtVignetteIntensity, outError))
+            if (!ParseClampedFloat(value, c.LensDirtVignetteIntensity, 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirtvignetteradius")
         {
-            if (!ParseF32(value, c.LensDirtVignetteRadius, outError))
+            if (!ParseClampedFloat(value, c.LensDirtVignetteRadius, 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirtvignettesmoothness")
         {
-            if (!ParseF32(value, c.LensDirtVignetteSmoothness, outError))
+            if (!ParseClampedFloat(value, c.LensDirtVignetteSmoothness, 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirtvignetterounded")
@@ -6460,27 +6336,27 @@ class BloomEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "lensdirtvignettecolorr")
         {
-            if (!ParseF32(value, c.LensDirtVignetteColor[0], outError))
+            if (!ParseClampedFloat(value, c.LensDirtVignetteColor[0], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirtvignettecolorg")
         {
-            if (!ParseF32(value, c.LensDirtVignetteColor[1], outError))
+            if (!ParseClampedFloat(value, c.LensDirtVignetteColor[1], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirtvignettecolorb")
         {
-            if (!ParseF32(value, c.LensDirtVignetteColor[2], outError))
+            if (!ParseClampedFloat(value, c.LensDirtVignetteColor[2], 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirtintensity")
         {
-            if (!ParseF32(value, c.LensDirtIntensity, outError))
+            if (!ParseClampedFloat(value, c.LensDirtIntensity, 0.0f, 10.0f, outError))
                 return false;
         }
         else if (property == "lensdirtscatter")
         {
-            if (!ParseF32(value, c.LensDirtScatter, outError))
+            if (!ParseClampedFloat(value, c.LensDirtScatter, 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "lensdirttexture")
@@ -6514,24 +6390,6 @@ class BloomEffectSchema final : public ISceneComponentSchema
         {
             return ReportUnknownField(ctx, GetComponentName(), property, outError);
         }
-
-        c.Radius = std::clamp(c.Radius, 1.0f, 7.0f);
-        for (float32& channel : c.Tint)
-            channel = Math::Clamp01(channel);
-        c.Octaves = std::clamp(c.Octaves, 3, 8);
-        c.Scatter = Math::Clamp01(c.Scatter);
-        c.DepthVeilIntensity = std::clamp(c.DepthVeilIntensity, 0.0f, 10.0f);
-        c.DepthVeilStart = std::clamp(c.DepthVeilStart, 0.0f, 100000.0f);
-        c.DepthVeilEnd = std::clamp(c.DepthVeilEnd, 0.0f, 100000.0f);
-        for (float32& channel : c.DepthVeilTint)
-            channel = Math::Clamp01(channel);
-        c.LensDirtVignetteIntensity = Math::Clamp01(c.LensDirtVignetteIntensity);
-        c.LensDirtVignetteRadius = Math::Clamp01(c.LensDirtVignetteRadius);
-        c.LensDirtVignetteSmoothness = Math::Clamp01(c.LensDirtVignetteSmoothness);
-        for (float32& channel : c.LensDirtVignetteColor)
-            channel = Math::Clamp01(channel);
-        c.LensDirtIntensity = std::clamp(c.LensDirtIntensity, 0.0f, 10.0f);
-        c.LensDirtScatter = Math::Clamp01(c.LensDirtScatter);
 
         world.AddComponentImmediate(entity, c);
         return true;
@@ -6597,8 +6455,7 @@ class CubeLutEffectSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::CubeLutEffect c{};
-        if (auto* existing = world.GetComponent<Components::CubeLutEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::CubeLutEffect>(entity));
 
         if (property == "enabled")
         {
@@ -6607,7 +6464,7 @@ class CubeLutEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "intensity")
         {
-            if (!ParseF32(value, c.Intensity, outError))
+            if (!ParseClampedFloat(value, c.Intensity, 0.0f, 1.0f, outError))
                 return false;
         }
         else if (property == "stage")
@@ -6637,7 +6494,6 @@ class CubeLutEffectSchema final : public ISceneComponentSchema
             return ReportUnknownField(ctx, GetComponentName(), property, outError);
         }
 
-        c.Intensity = Math::Clamp01(c.Intensity);
         world.AddComponentImmediate(entity, c);
         return true;
     }
@@ -6734,8 +6590,7 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::HeightFogEffect c{};
-        if (auto* existing = world.GetComponent<Components::HeightFogEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::HeightFogEffect>(entity));
 
         // SceneIO lowercases property names before ApplyProperty; keep comparisons lowercase.
         if (property == "enabled")
@@ -6746,23 +6601,23 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         else if (property == "preset")
         {
             int32 v = static_cast<int32>(c.Preset);
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             c.Preset = static_cast<Components::HeightFogPreset>(v);
         }
         else if (property == "intensity")
         {
-            if (!ParseF32(value, c.Intensity, outError))
+            if (!ParseFloat(value, c.Intensity, outError))
                 return false;
         }
         else if (property == "density")
         {
-            if (!ParseF32(value, c.Density, outError))
+            if (!ParseFloat(value, c.Density, outError))
                 return false;
         }
         else if (property == "maxopacity")
         {
-            if (!ParseF32(value, c.MaxOpacity, outError))
+            if (!ParseFloat(value, c.MaxOpacity, outError))
                 return false;
         }
         else if (property == "distancefogenabled")
@@ -6772,23 +6627,23 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "mindistance")
         {
-            if (!ParseF32(value, c.MinDistance, outError))
+            if (!ParseFloat(value, c.MinDistance, outError))
                 return false;
         }
         else if (property == "smoothlength")
         {
-            if (!ParseF32(value, c.SmoothLength, outError))
+            if (!ParseFloat(value, c.SmoothLength, outError))
                 return false;
         }
         else if (property == "maxdistance")
         {
-            if (!ParseF32(value, c.MaxDistance, outError))
+            if (!ParseFloat(value, c.MaxDistance, outError))
                 return false;
         }
         else if (property == "layermode")
         {
             int32 v = static_cast<int32>(c.LayerMode);
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             c.LayerMode = static_cast<Components::HeightFogLayerMode>(v);
         }
@@ -6799,33 +6654,33 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "baseheight")
         {
-            if (!ParseF32(value, c.BaseHeight, outError))
+            if (!ParseFloat(value, c.BaseHeight, outError))
                 return false;
         }
         else if (property == "transitionlength")
         {
-            if (!ParseF32(value, c.TransitionLength, outError))
+            if (!ParseFloat(value, c.TransitionLength, outError))
                 return false;
         }
         else if (property == "horizonheightoffset")
         {
-            if (!ParseF32(value, c.HorizonHeightOffset, outError))
+            if (!ParseFloat(value, c.HorizonHeightOffset, outError))
                 return false;
         }
         else if (property == "horizonheightblendstart")
         {
-            if (!ParseF32(value, c.HorizonHeightBlendStart, outError))
+            if (!ParseFloat(value, c.HorizonHeightBlendStart, outError))
                 return false;
         }
         else if (property == "horizonheightblendend")
         {
-            if (!ParseF32(value, c.HorizonHeightBlendEnd, outError))
+            if (!ParseFloat(value, c.HorizonHeightBlendEnd, outError))
                 return false;
         }
         else if (property == "axismode")
         {
             int32 v = static_cast<int32>(c.AxisMode);
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             c.AxisMode = static_cast<Components::HeightFogAxisMode>(v);
         }
@@ -6845,7 +6700,7 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         else if (property == "colormode")
         {
             int32 v = static_cast<int32>(c.ColorMode);
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v != static_cast<int32>(Components::HeightFogColorMode::FixedColor) &&
                 v != static_cast<int32>(Components::HeightFogColorMode::SkyHorizon))
@@ -6872,13 +6727,13 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         else if (property == "gradientmode")
         {
             int32 v = static_cast<int32>(c.GradientMode);
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             c.GradientMode = static_cast<Components::HeightFogGradientMode>(v);
         }
         else if (property == "gradientstrength")
         {
-            if (!ParseF32(value, c.GradientStrength, outError))
+            if (!ParseFloat(value, c.GradientStrength, outError))
                 return false;
         }
         else if (property == "gradientlowcolor")
@@ -6940,27 +6795,27 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "sunintensity")
         {
-            if (!ParseF32(value, c.SunIntensity, outError))
+            if (!ParseFloat(value, c.SunIntensity, outError))
                 return false;
         }
         else if (property == "sunintensityscale")
         {
-            if (!ParseF32(value, c.SunIntensityScale, outError))
+            if (!ParseFloat(value, c.SunIntensityScale, outError))
                 return false;
         }
         else if (property == "phase")
         {
-            if (!ParseF32(value, c.Phase, outError))
+            if (!ParseFloat(value, c.Phase, outError))
                 return false;
         }
         else if (property == "phaseweight0")
         {
-            if (!ParseF32(value, c.PhaseWeight0, outError))
+            if (!ParseFloat(value, c.PhaseWeight0, outError))
                 return false;
         }
         else if (property == "phaseweight1")
         {
-            if (!ParseF32(value, c.PhaseWeight1, outError))
+            if (!ParseFloat(value, c.PhaseWeight1, outError))
                 return false;
         }
         else if (property == "noiseenabled")
@@ -6970,12 +6825,12 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "noisescale")
         {
-            if (!ParseF32(value, c.NoiseScale, outError))
+            if (!ParseFloat(value, c.NoiseScale, outError))
                 return false;
         }
         else if (property == "noisestrength")
         {
-            if (!ParseF32(value, c.NoiseStrength, outError))
+            if (!ParseFloat(value, c.NoiseStrength, outError))
                 return false;
         }
         else if (property == "noisevelocity")
@@ -6993,27 +6848,27 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "noisecontrast")
         {
-            if (!ParseF32(value, c.NoiseContrast, outError))
+            if (!ParseFloat(value, c.NoiseContrast, outError))
                 return false;
         }
         else if (property == "noisemin")
         {
-            if (!ParseF32(value, c.NoiseMin, outError))
+            if (!ParseFloat(value, c.NoiseMin, outError))
                 return false;
         }
         else if (property == "noisemax")
         {
-            if (!ParseF32(value, c.NoiseMax, outError))
+            if (!ParseFloat(value, c.NoiseMax, outError))
                 return false;
         }
         else if (property == "noisefadestart")
         {
-            if (!ParseF32(value, c.NoiseFadeStart, outError))
+            if (!ParseFloat(value, c.NoiseFadeStart, outError))
                 return false;
         }
         else if (property == "noisefadeend")
         {
-            if (!ParseF32(value, c.NoiseFadeEnd, outError))
+            if (!ParseFloat(value, c.NoiseFadeEnd, outError))
                 return false;
         }
         else if (property == "usetimeofday")
@@ -7028,27 +6883,27 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "skypower")
         {
-            if (!ParseF32(value, c.SkyPower, outError))
+            if (!ParseFloat(value, c.SkyPower, outError))
                 return false;
         }
         else if (property == "skyfillstart")
         {
-            if (!ParseF32(value, c.SkyFillStart, outError))
+            if (!ParseFloat(value, c.SkyFillStart, outError))
                 return false;
         }
         else if (property == "skyfillend")
         {
-            if (!ParseF32(value, c.SkyFillEnd, outError))
+            if (!ParseFloat(value, c.SkyFillEnd, outError))
                 return false;
         }
         else if (property == "skyhorizonoffset")
         {
-            if (!ParseF32(value, c.SkyHorizonOffset, outError))
+            if (!ParseFloat(value, c.SkyHorizonOffset, outError))
                 return false;
         }
         else if (property == "skybottomstrength")
         {
-            if (!ParseF32(value, c.SkyBottomStrength, outError))
+            if (!ParseFloat(value, c.SkyBottomStrength, outError))
                 return false;
         }
         else if (property == "fogglowenabled")
@@ -7058,40 +6913,40 @@ class HeightFogEffectSchema final : public ISceneComponentSchema
         else if (property == "fogglowquality")
         {
             int32 v = static_cast<int32>(c.FogGlowQualityLevel);
-            if (!ParseI32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             c.FogGlowQualityLevel = static_cast<Components::FogGlowQuality>(std::clamp(v, 0, 3));
         }
         else if (property == "fogglowintensity")
         {
-            if (!ParseF32(value, c.FogGlowIntensity, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowIntensity, outError)) return false;
         }
         else if (property == "fogglowradius")
         {
-            if (!ParseF32(value, c.FogGlowRadius, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowRadius, outError)) return false;
         }
         else if (property == "fogglowoctaves")
         {
-            if (!ParseI32(value, c.FogGlowOctaves, outError)) return false;
+            if (!ParseInteger(value, c.FogGlowOctaves, outError)) return false;
         }
         else if (property == "fogglowscatter")
         {
-            if (!ParseF32(value, c.FogGlowScatter, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowScatter, outError)) return false;
         }
         else if (property == "fogglowthreshold")
         {
-            if (!ParseF32(value, c.FogGlowThreshold, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowThreshold, outError)) return false;
         }
         else if (property == "fogglowknee")
         {
-            if (!ParseF32(value, c.FogGlowKnee, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowKnee, outError)) return false;
         }
         else if (property == "fogglowfadestart")
         {
-            if (!ParseF32(value, c.FogGlowFadeStart, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowFadeStart, outError)) return false;
         }
         else if (property == "fogglowfadeend")
         {
-            if (!ParseF32(value, c.FogGlowFadeEnd, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowFadeEnd, outError)) return false;
         }
         else if (property == "fogglowtint")
         {
@@ -7167,8 +7022,7 @@ class AtmosphericCloudLayerSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::AtmosphericCloudLayer c{};
-        if (auto* existing = world.GetComponent<Components::AtmosphericCloudLayer>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::AtmosphericCloudLayer>(entity));
 
         if (property == "enabled")
         {
@@ -7177,12 +7031,12 @@ class AtmosphericCloudLayerSchema final : public ISceneComponentSchema
         }
         else if (property == "skyfill")
         {
-            if (!ParseF32(value, c.SkyFill, outError))
+            if (!ParseFloat(value, c.SkyFill, outError))
                 return false;
         }
         else if (property == "vapormass")
         {
-            if (!ParseF32(value, c.VaporMass, outError))
+            if (!ParseFloat(value, c.VaporMass, outError))
                 return false;
         }
         else if (property == "cloudcolor")
@@ -7200,72 +7054,72 @@ class AtmosphericCloudLayerSchema final : public ISceneComponentSchema
         }
         else if (property == "opacity")
         {
-            if (!ParseF32(value, c.Opacity, outError))
+            if (!ParseFloat(value, c.Opacity, outError))
                 return false;
         }
         else if (property == "floorheight")
         {
-            if (!ParseF32(value, c.FloorHeight, outError))
+            if (!ParseFloat(value, c.FloorHeight, outError))
                 return false;
         }
         else if (property == "layerdepth")
         {
-            if (!ParseF32(value, c.LayerDepth, outError))
+            if (!ParseFloat(value, c.LayerDepth, outError))
                 return false;
         }
         else if (property == "bodyfrequency")
         {
-            if (!ParseF32(value, c.BodyFrequency, outError))
+            if (!ParseFloat(value, c.BodyFrequency, outError))
                 return false;
         }
         else if (property == "edgefrequency")
         {
-            if (!ParseF32(value, c.EdgeFrequency, outError))
+            if (!ParseFloat(value, c.EdgeFrequency, outError))
                 return false;
         }
         else if (property == "edgebreakup")
         {
-            if (!ParseF32(value, c.EdgeBreakup, outError))
+            if (!ParseFloat(value, c.EdgeBreakup, outError))
                 return false;
         }
         else if (property == "driftangle")
         {
-            if (!ParseF32(value, c.DriftAngle, outError))
+            if (!ParseFloat(value, c.DriftAngle, outError))
                 return false;
         }
         else if (property == "driftrate")
         {
-            if (!ParseF32(value, c.DriftRate, outError))
+            if (!ParseFloat(value, c.DriftRate, outError))
                 return false;
         }
         else if (property == "sunfade")
         {
-            if (!ParseF32(value, c.SunFade, outError))
+            if (!ParseFloat(value, c.SunFade, outError))
                 return false;
         }
         else if (property == "skybounce")
         {
-            if (!ParseF32(value, c.SkyBounce, outError))
+            if (!ParseFloat(value, c.SkyBounce, outError))
                 return false;
         }
         else if (property == "rimboost")
         {
-            if (!ParseF32(value, c.RimBoost, outError))
+            if (!ParseFloat(value, c.RimBoost, outError))
                 return false;
         }
         else if (property == "occlusion")
         {
-            if (!ParseF32(value, c.Occlusion, outError))
+            if (!ParseFloat(value, c.Occlusion, outError))
                 return false;
         }
         else if (property == "historyweight")
         {
-            if (!ParseF32(value, c.HistoryWeight, outError))
+            if (!ParseFloat(value, c.HistoryWeight, outError))
                 return false;
         }
         else if (property == "pixelscale")
         {
-            if (!ParseF32(value, c.PixelScale, outError))
+            if (!ParseFloat(value, c.PixelScale, outError))
                 return false;
         }
         else
@@ -7337,8 +7191,7 @@ class VolumetricCloudsSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::VolumetricClouds c{};
-        if (auto* existing = world.GetComponent<Components::VolumetricClouds>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::VolumetricClouds>(entity));
 
         auto parseVec3 = [&](float32* dst, const char* errMsg) -> bool
         {
@@ -7363,53 +7216,53 @@ class VolumetricCloudsSchema final : public ISceneComponentSchema
         else if (property == "preset")
         {
             int32_t v = 0;
-            if (!ParseI32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             c.Preset = static_cast<Components::VolumetricCloudsPreset>(v);
         }
         else if (property == "radius")
         {
-            if (!ParseF32(value, c.Radius, outError))
+            if (!ParseFloat(value, c.Radius, outError))
                 return false;
         }
         else if (property == "altitude")
         {
-            if (!ParseF32(value, c.Altitude, outError))
+            if (!ParseFloat(value, c.Altitude, outError))
                 return false;
         }
         else if (property == "thickness")
         {
-            if (!ParseF32(value, c.Thickness, outError))
+            if (!ParseFloat(value, c.Thickness, outError))
                 return false;
         }
         else if (property == "numstepslight")
         {
-            if (!ParseI32(value, c.NumStepsLight, outError))
+            if (!ParseInteger(value, c.NumStepsLight, outError))
                 return false;
         }
         else if (property == "stepsize")
         {
-            if (!ParseF32(value, c.StepSize, outError))
+            if (!ParseFloat(value, c.StepSize, outError))
                 return false;
         }
         else if (property == "rayoffsetstrength")
         {
-            if (!ParseF32(value, c.RayOffsetStrength, outError))
+            if (!ParseFloat(value, c.RayOffsetStrength, outError))
                 return false;
         }
         else if (property == "cloudscale")
         {
-            if (!ParseF32(value, c.CloudScale, outError))
+            if (!ParseFloat(value, c.CloudScale, outError))
                 return false;
         }
         else if (property == "densitymultiplier")
         {
-            if (!ParseF32(value, c.DensityMultiplier, outError))
+            if (!ParseFloat(value, c.DensityMultiplier, outError))
                 return false;
         }
         else if (property == "densityoffset")
         {
-            if (!ParseF32(value, c.DensityOffset, outError))
+            if (!ParseFloat(value, c.DensityOffset, outError))
                 return false;
         }
         else if (property == "shapeoffset")
@@ -7433,12 +7286,12 @@ class VolumetricCloudsSchema final : public ISceneComponentSchema
         }
         else if (property == "detailnoisescale")
         {
-            if (!ParseF32(value, c.DetailNoiseScale, outError))
+            if (!ParseFloat(value, c.DetailNoiseScale, outError))
                 return false;
         }
         else if (property == "detailnoiseweight")
         {
-            if (!ParseF32(value, c.DetailNoiseWeight, outError))
+            if (!ParseFloat(value, c.DetailNoiseWeight, outError))
                 return false;
         }
         else if (property == "detailnoiseweights")
@@ -7453,57 +7306,57 @@ class VolumetricCloudsSchema final : public ISceneComponentSchema
         }
         else if (property == "lightabsorptionthroughcloud")
         {
-            if (!ParseF32(value, c.LightAbsorptionThroughCloud, outError))
+            if (!ParseFloat(value, c.LightAbsorptionThroughCloud, outError))
                 return false;
         }
         else if (property == "lightabsorptiontowardsun")
         {
-            if (!ParseF32(value, c.LightAbsorptionTowardSun, outError))
+            if (!ParseFloat(value, c.LightAbsorptionTowardSun, outError))
                 return false;
         }
         else if (property == "darknessthreshold")
         {
-            if (!ParseF32(value, c.DarknessThreshold, outError))
+            if (!ParseFloat(value, c.DarknessThreshold, outError))
                 return false;
         }
         else if (property == "forwardscattering")
         {
-            if (!ParseF32(value, c.ForwardScattering, outError))
+            if (!ParseFloat(value, c.ForwardScattering, outError))
                 return false;
         }
         else if (property == "backscattering")
         {
-            if (!ParseF32(value, c.BackScattering, outError))
+            if (!ParseFloat(value, c.BackScattering, outError))
                 return false;
         }
         else if (property == "basebrightness")
         {
-            if (!ParseF32(value, c.BaseBrightness, outError))
+            if (!ParseFloat(value, c.BaseBrightness, outError))
                 return false;
         }
         else if (property == "phasefactor")
         {
-            if (!ParseF32(value, c.PhaseFactor, outError))
+            if (!ParseFloat(value, c.PhaseFactor, outError))
                 return false;
         }
         else if (property == "timescale")
         {
-            if (!ParseF32(value, c.TimeScale, outError))
+            if (!ParseFloat(value, c.TimeScale, outError))
                 return false;
         }
         else if (property == "basespeed")
         {
-            if (!ParseF32(value, c.BaseSpeed, outError))
+            if (!ParseFloat(value, c.BaseSpeed, outError))
                 return false;
         }
         else if (property == "detailspeed")
         {
-            if (!ParseF32(value, c.DetailSpeed, outError))
+            if (!ParseFloat(value, c.DetailSpeed, outError))
                 return false;
         }
         else if (property == "historyweight")
         {
-            if (!ParseF32(value, c.HistoryWeight, outError))
+            if (!ParseFloat(value, c.HistoryWeight, outError))
                 return false;
         }
         else
@@ -7595,8 +7448,7 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::VolumetricFogEffect c{};
-        if (auto* existing = world.GetComponent<Components::VolumetricFogEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::VolumetricFogEffect>(entity));
 
         if (property == "enabled")
         {
@@ -7605,47 +7457,47 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "intensity")
         {
-            if (!ParseF32(value, c.Intensity, outError))
+            if (!ParseFloat(value, c.Intensity, outError))
                 return false;
         }
         else if (property == "maxdistance")
         {
-            if (!ParseF32(value, c.MaxDistance, outError))
+            if (!ParseFloat(value, c.MaxDistance, outError))
                 return false;
         }
         else if (property == "xycellsizepixels")
         {
-            if (!ParseI32(value, c.XYCellSizePixels, outError))
+            if (!ParseInteger(value, c.XYCellSizePixels, outError))
                 return false;
         }
         else if (property == "zslicecount")
         {
-            if (!ParseI32(value, c.ZSliceCount, outError))
+            if (!ParseInteger(value, c.ZSliceCount, outError))
                 return false;
         }
         else if (property == "depthdistribution")
         {
-            if (!ParseF32(value, c.DepthDistribution, outError))
+            if (!ParseFloat(value, c.DepthDistribution, outError))
                 return false;
         }
         else if (property == "density")
         {
-            if (!ParseF32(value, c.Density, outError))
+            if (!ParseFloat(value, c.Density, outError))
                 return false;
         }
         else if (property == "baseheight")
         {
-            if (!ParseF32(value, c.BaseHeight, outError))
+            if (!ParseFloat(value, c.BaseHeight, outError))
                 return false;
         }
         else if (property == "heightfalloff")
         {
-            if (!ParseF32(value, c.HeightFalloff, outError))
+            if (!ParseFloat(value, c.HeightFalloff, outError))
                 return false;
         }
         else if (property == "skyfade")
         {
-            if (!ParseF32(value, c.SkyFade, outError))
+            if (!ParseFloat(value, c.SkyFade, outError))
                 return false;
         }
         else if (property == "albedo")
@@ -7676,7 +7528,7 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "anisotropy")
         {
-            if (!ParseF32(value, c.Anisotropy, outError))
+            if (!ParseFloat(value, c.Anisotropy, outError))
                 return false;
         }
         else if (property == "trackdirectionallight")
@@ -7686,7 +7538,7 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "sunintensityscale")
         {
-            if (!ParseF32(value, c.SunIntensityScale, outError))
+            if (!ParseFloat(value, c.SunIntensityScale, outError))
                 return false;
         }
         else if (property == "sunscatteringtint")
@@ -7722,12 +7574,12 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "noisescale")
         {
-            if (!ParseF32(value, c.NoiseScale, outError))
+            if (!ParseFloat(value, c.NoiseScale, outError))
                 return false;
         }
         else if (property == "noisestrength")
         {
-            if (!ParseF32(value, c.NoiseStrength, outError))
+            if (!ParseFloat(value, c.NoiseStrength, outError))
                 return false;
         }
         else if (property == "noisevelocity")
@@ -7745,7 +7597,7 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "noisecontrast")
         {
-            if (!ParseF32(value, c.NoiseContrast, outError))
+            if (!ParseFloat(value, c.NoiseContrast, outError))
                 return false;
         }
         else if (property == "noisechannelweights")
@@ -7764,18 +7616,18 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "densitythreshold")
         {
-            if (!ParseF32(value, c.DensityThreshold, outError))
+            if (!ParseFloat(value, c.DensityThreshold, outError))
                 return false;
         }
         else if (property == "densitythresholdsoftness")
         {
-            if (!ParseF32(value, c.DensityThresholdSoftness, outError))
+            if (!ParseFloat(value, c.DensityThresholdSoftness, outError))
                 return false;
         }
         else if (property == "densitymode")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 2)
             {
@@ -7788,7 +7640,7 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         else if (property == "gradientmode")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 5)
             {
@@ -7800,7 +7652,7 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "gradientstrength")
         {
-            if (!ParseF32(value, c.GradientStrength, outError))
+            if (!ParseFloat(value, c.GradientStrength, outError))
                 return false;
         }
         else if (property == "gradientlowtint")
@@ -7836,12 +7688,12 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "temporalblend")
         {
-            if (!ParseF32(value, c.TemporalBlend, outError))
+            if (!ParseFloat(value, c.TemporalBlend, outError))
                 return false;
         }
         else if (property == "jitterstrength")
         {
-            if (!ParseF32(value, c.JitterStrength, outError))
+            if (!ParseFloat(value, c.JitterStrength, outError))
                 return false;
         }
         else if (property == "jittermotion")
@@ -7851,12 +7703,12 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         }
         else if (property == "compositedepthbias")
         {
-            if (!ParseF32(value, c.CompositeDepthBias, outError))
+            if (!ParseFloat(value, c.CompositeDepthBias, outError))
                 return false;
         }
         else if (property == "shadowbias")
         {
-            if (!ParseF32(value, c.ShadowBias, outError))
+            if (!ParseFloat(value, c.ShadowBias, outError))
                 return false;
         }
         else if (property == "fogglowenabled")
@@ -7867,42 +7719,42 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
         else if (property == "fogglowquality")
         {
             int32 v = static_cast<int32>(c.FogGlowQualityLevel);
-            if (!ParseI32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             c.FogGlowQualityLevel = static_cast<Components::FogGlowQuality>(std::clamp(v, 0, 3));
         }
         else if (property == "fogglowintensity")
         {
-            if (!ParseF32(value, c.FogGlowIntensity, outError))
+            if (!ParseFloat(value, c.FogGlowIntensity, outError))
                 return false;
         }
         else if (property == "fogglowradius")
         {
-            if (!ParseF32(value, c.FogGlowRadius, outError))
+            if (!ParseFloat(value, c.FogGlowRadius, outError))
                 return false;
         }
         else if (property == "fogglowoctaves")
         {
-            if (!ParseI32(value, c.FogGlowOctaves, outError)) return false;
+            if (!ParseInteger(value, c.FogGlowOctaves, outError)) return false;
         }
         else if (property == "fogglowscatter")
         {
-            if (!ParseF32(value, c.FogGlowScatter, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowScatter, outError)) return false;
         }
         else if (property == "fogglowthreshold")
         {
-            if (!ParseF32(value, c.FogGlowThreshold, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowThreshold, outError)) return false;
         }
         else if (property == "fogglowknee")
         {
-            if (!ParseF32(value, c.FogGlowKnee, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowKnee, outError)) return false;
         }
         else if (property == "fogglowfadestart")
         {
-            if (!ParseF32(value, c.FogGlowFadeStart, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowFadeStart, outError)) return false;
         }
         else if (property == "fogglowfadeend")
         {
-            if (!ParseF32(value, c.FogGlowFadeEnd, outError)) return false;
+            if (!ParseFloat(value, c.FogGlowFadeEnd, outError)) return false;
         }
         else if (property == "fogglowtint")
         {
@@ -7923,8 +7775,7 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
                  property == "heathazemaskstrength")
         {
             Components::HeatDistortionEffect heat{};
-            if (auto* existing = world.GetComponent<Components::HeatDistortionEffect>(entity))
-                heat = *existing;
+            CopyStoredComponent(heat, world.GetComponent<Components::HeatDistortionEffect>(entity));
 
             if (property == "heathazeenabled")
             {
@@ -7933,26 +7784,23 @@ class VolumetricFogEffectSchema final : public ISceneComponentSchema
             }
             else if (property == "heathazestrength")
             {
-                if (!ParseF32(value, heat.Strength, outError))
+                if (!ParseClampedFloat(value, heat.Strength, 0.0f, std::numeric_limits<float>::max(), outError))
                     return false;
-                heat.Strength = std::max(heat.Strength, 0.0f);
             }
             else if (property == "heathazespeed")
             {
-                if (!ParseF32(value, heat.Speed, outError))
+                if (!ParseFloat(value, heat.Speed, outError))
                     return false;
             }
             else if (property == "heathazescale")
             {
-                if (!ParseF32(value, heat.Scale, outError))
+                if (!ParseClampedFloat(value, heat.Scale, 0.01f, std::numeric_limits<float>::max(), outError))
                     return false;
-                heat.Scale = std::max(heat.Scale, 0.01f);
             }
             else
             {
-                if (!ParseF32(value, heat.MaskStrength, outError))
+                if (!ParseClampedFloat(value, heat.MaskStrength, 0.0f, std::numeric_limits<float>::max(), outError))
                     return false;
-                heat.MaskStrength = std::max(heat.MaskStrength, 0.0f);
             }
 
             world.AddComponentImmediate(entity, heat);
@@ -8002,18 +7850,17 @@ class SkinnedMeshRendererSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::SkinnedMeshRenderer c{};
-        if (auto* existing = world.GetComponent<Components::SkinnedMeshRenderer>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::SkinnedMeshRenderer>(entity));
 
         if (property == "meshid")
         {
-            if (!ParseU32(value, c.meshId, outError))
+            if (!ParseInteger(value, c.meshId, outError))
                 return false;
         }
         else if (property == "materialid")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false; /* legacy field, dropped on load */
         }
         else if (property == "skeletonid")
@@ -8021,7 +7868,7 @@ class SkinnedMeshRendererSchema final : public ISceneComponentSchema
             // Older scenes wrote a process-local SkeletonStore index. Consume
             // the field for compatibility; the model source owns reconstruction.
             uint32_t ignored = 0;
-            if (!ParseU32(value, ignored, outError))
+            if (!ParseInteger(value, ignored, outError))
                 return false;
         }
         else if (property == "castshadows")
@@ -8077,18 +7924,17 @@ class AudioListenerSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::AudioListener c{};
-        if (auto* existing = world.GetComponent<Components::AudioListener>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::AudioListener>(entity));
 
         if (property == "listenerindex")
         {
-            if (!ParseU8(value, c.listenerIndex, outError))
+            if (!ParseInteger(value, c.listenerIndex, outError))
                 return false;
         }
         else if (property == "worldid")
         {
             uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            if (!ParseInteger(value, v, outError))
                 return false;
             if (v > 0xFFFFu)
             {
@@ -8140,12 +7986,11 @@ class LODGroupSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::LODGroup c{};
-        if (auto* existing = world.GetComponent<Components::LODGroup>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::LODGroup>(entity));
 
         if (property == "bias")
         {
-            if (!ParseF32(value, c.Bias, outError))
+            if (!ParseFloat(value, c.Bias, outError))
                 return false;
         }
         else
@@ -8194,8 +8039,7 @@ class VideoTextureSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::VideoTextureComponent c{};
-        if (auto* existing = world.GetComponent<Components::VideoTextureComponent>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::VideoTextureComponent>(entity));
 
         auto copyString = [](char* dst, size_t dstSize, const std::string& src)
         {
@@ -8245,7 +8089,7 @@ class VideoTextureSchema final : public ISceneComponentSchema
         }
         else if (property == "playbackspeed")
         {
-            if (!ParseF32(value, c.playbackSpeed, outError))
+            if (!ParseFloat(value, c.playbackSpeed, outError))
                 return false;
         }
         else
@@ -8272,6 +8116,104 @@ class VideoTextureSchema final : public ISceneComponentSchema
     }
 };
 
+// True when `text` is a whole number above `largest`, also one too long for 64 bits. Text that is not a
+// whole number is not: its line is refused alone when it applies.
+static bool IsWholeNumberAbove(std::string_view text, uint64_t largest)
+{
+    uint64_t number = 0;
+    const IntegerTokenResult result = ParseIntegerToken(text, number);
+    return result == IntegerTokenResult::OutOfRange || (result == IntegerTokenResult::Ok && number > largest);
+}
+
+// The first word of a spline point key, "point<N>.<field>".
+constexpr std::string_view kSplinePointPrefix = "point";
+
+// The parts of a spline point key: the index text N, not yet read as a number, and the field.
+struct SplinePointKey
+{
+    std::string_view IndexText;
+    std::string_view Field;
+};
+
+// The parts of `property` when it is a spline point key: the index text runs from the prefix to the first '.',
+// and the field follows that '.'. Nothing for every other property.
+static std::optional<SplinePointKey> SplitSplinePointKey(std::string_view property)
+{
+    if (!property.starts_with(kSplinePointPrefix))
+        return std::nullopt;
+    const std::string_view rest = property.substr(kSplinePointPrefix.size());
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos)
+        return std::nullopt;
+    return SplinePointKey{rest.substr(0, dot), rest.substr(dot + 1)};
+}
+
+// Why the spline line `property = value` names more points than one spline holds: a count above
+// SplineData::kMaxPointCount, or a point index at or past it. Empty for every other line.
+static std::string DescribeLinePastThePointLimit(std::string_view property, std::string_view value)
+{
+    constexpr size_t kLimit = Spline::SplineData::kMaxPointCount;
+    std::string cause;
+    if (property == "pointcount")
+    {
+        if (IsWholeNumberAbove(value, kLimit))
+            cause = "Spline.pointCount is more than " + FormatGroupedInteger(kLimit) +
+                    ", the most points that one spline holds.";
+    }
+    else if (const std::optional<SplinePointKey> key = SplitSplinePointKey(property))
+    {
+        if (IsWholeNumberAbove(key->IndexText, kLimit - 1))
+            cause = "Spline.point" + std::string(key->IndexText) + " is past point" + std::to_string(kLimit - 1) +
+                    ", the last point that one spline holds.";
+    }
+    if (cause.empty())
+        return cause;
+    return cause + " Split the curve into two or more spline entities, or correct the number.";
+}
+
+// The component name of the spline block in a file.
+constexpr std::string_view kSplineComponentName = "Spline";
+
+// The block check of the spline block (SceneBlockCheck): a block that names more points than one spline holds does
+// not read. A count or an index that is not a whole number passes here: its line is refused alone when it applies.
+static bool CheckSplineBlock(std::span<const std::pair<std::string_view, std::string_view>> properties,
+                             std::string* outError, std::size_t* outFailedIndex)
+{
+    for (std::size_t propertyIndex = 0; propertyIndex < properties.size(); ++propertyIndex)
+    {
+        std::string cause = DescribeLinePastThePointLimit(properties[propertyIndex].first,
+                                                          properties[propertyIndex].second);
+        if (cause.empty())
+            continue;
+        if (outError)
+            *outError = std::move(cause);
+        if (outFailedIndex)
+            *outFailedIndex = propertyIndex;
+        return false;
+    }
+    return true;
+}
+
+// The spline data of `component` in the spline service. A component whose handle names no live spline gets a new
+// spline, and the handle then names it. Null when the service is not initialized (`*outError` says so) or gives no data.
+static Spline::SplineData* FindOrCreateSplineData(Components::SplineComponent& component, std::string* outError)
+{
+    SplineECS::SplineService* service = SplineECS::SplineService::TryGet();
+    if (!service)
+    {
+        if (outError)
+            *outError = "SplineService not initialized";
+        return nullptr;
+    }
+    SplineECS::SplineHandle handle{component.SplineDataIndex, component.SplineDataGeneration};
+    if (Spline::SplineData* data = service->GetSplineData(handle))
+        return data;
+    handle = service->CreateSpline();
+    component.SplineDataIndex = handle.Index();
+    component.SplineDataGeneration = handle.Generation();
+    return service->GetSplineData(handle);
+}
+
 // SplineComponent references heavyweight data (control points, LUT, segment
 // bounds) stored in SplineService and addressed by a generational handle. The
 // handle itself is runtime-only — serialization re-creates the spline in the
@@ -8279,7 +8221,7 @@ class VideoTextureSchema final : public ISceneComponentSchema
 class SplineComponentSchema final : public ISceneComponentSchema
 {
   public:
-    std::string_view GetComponentName() const override { return "Spline"; }
+    std::string_view GetComponentName() const override { return kSplineComponentName; }
     ECS::ComponentTypeId GetOwnedComponentType() const override
     {
         return ECS::GetComponentTypeId<Components::SplineComponent>();
@@ -8326,172 +8268,152 @@ class SplineComponentSchema final : public ISceneComponentSchema
                        std::string_view property, std::string_view value,
                        std::string* outError) const override
     {
-        Components::SplineComponent c{};
-        if (auto* existing = world.GetComponent<Components::SplineComponent>(entity))
-            c = *existing;
-
-        auto ensureSpline = [&](Spline::SplineData*& outData) -> bool
-        {
-            auto* svc = SplineECS::SplineService::TryGet();
-            if (!svc)
-            {
-                if (outError)
-                    *outError = "SplineService not initialized";
-                return false;
-            }
-            SplineECS::SplineHandle h{c.SplineDataIndex, c.SplineDataGeneration};
-            auto* data = svc->GetSplineData(h);
-            if (!data)
-            {
-                h = svc->CreateSpline();
-                c.SplineDataIndex = h.Index();
-                c.SplineDataGeneration = h.Generation();
-                data = svc->GetSplineData(h);
-            }
-            outData = data;
-            return data != nullptr;
-        };
+        Components::SplineComponent component{};
+        CopyStoredComponent(component, world.GetComponent<Components::SplineComponent>(entity));
 
         if (property == "defaultradius")
         {
-            if (!ParseF32(value, c.DefaultRadius, outError))
+            if (!ParseFloat(value, component.DefaultRadius, outError))
                 return false;
         }
         else if (property == "type")
         {
-            uint32_t v = 0;
-            if (!ParseU32(value, v, outError))
+            uint32_t typeValue = 0;
+            if (!ParseInteger(value, typeValue, outError))
                 return false;
-            if (v > 2)
+            if (typeValue > static_cast<uint32_t>(Spline::SplineType::Linear))
             {
                 if (outError)
                     *outError = "Spline.type must be 0-2";
                 return false;
             }
-            Spline::SplineData* data = nullptr;
-            if (!ensureSpline(data))
+            Spline::SplineData* data = FindOrCreateSplineData(component, outError);
+            if (!data)
                 return false;
-            data->Type = static_cast<Spline::SplineType>(v);
+            data->Type = static_cast<Spline::SplineType>(typeValue);
             data->MarkDirty();
         }
         else if (property == "closed")
         {
-            bool b = false;
-            if (!ParseBool(value, b, outError))
+            bool closed = false;
+            if (!ParseBool(value, closed, outError))
                 return false;
-            Spline::SplineData* data = nullptr;
-            if (!ensureSpline(data))
+            Spline::SplineData* data = FindOrCreateSplineData(component, outError);
+            if (!data)
                 return false;
-            data->Closed = b;
+            data->Closed = closed;
             data->MarkDirty();
         }
         else if (property == "pointcount")
         {
-            uint32_t n = 0;
-            if (!ParseU32(value, n, outError))
+            if (IsWholeNumberAbove(value, Spline::SplineData::kMaxPointCount))
+            {
+                if (outError)
+                    *outError = "Spline.pointCount must be a whole number from 0 to " +
+                                FormatGroupedInteger(Spline::SplineData::kMaxPointCount);
                 return false;
-            Spline::SplineData* data = nullptr;
-            if (!ensureSpline(data))
+            }
+            uint32_t count = 0;
+            if (!ParseInteger(value, count, outError))
                 return false;
-            data->Points.resize(n);
+            Spline::SplineData* data = FindOrCreateSplineData(component, outError);
+            if (!data)
+                return false;
+            data->Points.resize(count);
             data->MarkDirty();
         }
-        else if (property.rfind("point", 0) == 0)
+        else if (property.starts_with(kSplinePointPrefix))
         {
-            // point<N>.<field>
-            const std::string_view rest = property.substr(5);
-            const auto dot = rest.find('.');
-            if (dot == std::string_view::npos)
+            const std::optional<SplinePointKey> key = SplitSplinePointKey(property);
+            if (!key)
             {
                 if (outError)
                     *outError = "Spline point property must be point<N>.<field>";
                 return false;
             }
-            const std::string_view idxStr = rest.substr(0, dot);
-            const std::string_view field = rest.substr(dot + 1);
-            uint32_t idx = 0;
-            for (char ch : idxStr)
+            uint32_t index = 0;
+            if (IsWholeNumberAbove(key->IndexText, Spline::SplineData::kMaxPointCount - 1) ||
+                ParseIntegerToken(key->IndexText, index) != IntegerTokenResult::Ok)
             {
-                if (ch < '0' || ch > '9')
-                {
-                    if (outError)
-                        *outError = "Spline point index must be numeric";
-                    return false;
-                }
-                idx = idx * 10u + static_cast<uint32_t>(ch - '0');
+                if (outError)
+                    *outError = "Spline point index must be a whole number from 0 to " +
+                                FormatGroupedInteger(Spline::SplineData::kMaxPointCount - 1) +
+                                "; write it after 'point', as in point3.position";
+                return false;
             }
 
-            Spline::SplineData* data = nullptr;
-            if (!ensureSpline(data))
+            Spline::SplineData* data = FindOrCreateSplineData(component, outError);
+            if (!data)
                 return false;
-            if (idx >= data->Points.size())
-                data->Points.resize(idx + 1);
-            auto& p = data->Points[idx];
+            if (index >= data->Points.size())
+                data->Points.resize(index + 1);
+            Spline::SplineControlPoint& point = data->Points[index];
+            const std::string_view field = key->Field;
 
             if (field == "position")
             {
-                Float3 v{p.Position.x, p.Position.y, p.Position.z};
-                if (!ParseFloat3(value, v))
+                Float3 parsed{point.Position.x, point.Position.y, point.Position.z};
+                if (!ParseFloat3(value, parsed))
                 {
                     if (outError)
                         *outError = "Spline point position must be (x, y, z)";
                     return false;
                 }
-                p.Position = Mathematics::Vector3{v.X, v.Y, v.Z};
+                point.Position = Mathematics::Vector3{parsed.X, parsed.Y, parsed.Z};
             }
             else if (field == "radius")
             {
-                if (!ParseF32(value, p.Radius, outError))
+                if (!ParseFloat(value, point.Radius, outError))
                     return false;
             }
             else if (field == "roll")
             {
-                if (!ParseF32(value, p.Roll, outError))
+                if (!ParseFloat(value, point.Roll, outError))
                     return false;
             }
             else if (field == "rotation")
             {
-                Float3 v{p.Rotation.x, p.Rotation.y, p.Rotation.z};
-                if (!ParseFloat3(value, v))
+                Float3 parsed{point.Rotation.x, point.Rotation.y, point.Rotation.z};
+                if (!ParseFloat3(value, parsed))
                 {
                     if (outError)
                         *outError = "Spline point rotation must be (x, y, z)";
                     return false;
                 }
-                p.Rotation = Mathematics::Vector3{v.X, v.Y, v.Z};
+                point.Rotation = Mathematics::Vector3{parsed.X, parsed.Y, parsed.Z};
             }
             else if (field == "scale")
             {
-                Float3 v{p.Scale.x, p.Scale.y, p.Scale.z};
-                if (!ParseFloat3(value, v))
+                Float3 parsed{point.Scale.x, point.Scale.y, point.Scale.z};
+                if (!ParseFloat3(value, parsed))
                 {
                     if (outError)
                         *outError = "Spline point scale must be (x, y, z)";
                     return false;
                 }
-                p.Scale = Mathematics::Vector3{v.X, v.Y, v.Z};
+                point.Scale = Mathematics::Vector3{parsed.X, parsed.Y, parsed.Z};
             }
             else if (field == "tangentin")
             {
-                Float3 v{p.TangentIn.x, p.TangentIn.y, p.TangentIn.z};
-                if (!ParseFloat3(value, v))
+                Float3 parsed{point.TangentIn.x, point.TangentIn.y, point.TangentIn.z};
+                if (!ParseFloat3(value, parsed))
                 {
                     if (outError)
                         *outError = "Spline point tangentIn must be (x, y, z)";
                     return false;
                 }
-                p.TangentIn = Mathematics::Vector3{v.X, v.Y, v.Z};
+                point.TangentIn = Mathematics::Vector3{parsed.X, parsed.Y, parsed.Z};
             }
             else if (field == "tangentout")
             {
-                Float3 v{p.TangentOut.x, p.TangentOut.y, p.TangentOut.z};
-                if (!ParseFloat3(value, v))
+                Float3 parsed{point.TangentOut.x, point.TangentOut.y, point.TangentOut.z};
+                if (!ParseFloat3(value, parsed))
                 {
                     if (outError)
                         *outError = "Spline point tangentOut must be (x, y, z)";
                     return false;
                 }
-                p.TangentOut = Mathematics::Vector3{v.X, v.Y, v.Z};
+                point.TangentOut = Mathematics::Vector3{parsed.X, parsed.Y, parsed.Z};
             }
             else
             {
@@ -8504,7 +8426,7 @@ class SplineComponentSchema final : public ISceneComponentSchema
             return ReportUnknownField(ctx, GetComponentName(), property, outError);
         }
 
-        world.AddComponentImmediate(entity, c);
+        world.AddComponentImmediate(entity, component);
         return true;
     }
 
@@ -8549,10 +8471,8 @@ class MeasureComponentSchema final : public ISceneComponentSchema
             return;
 
         outLines.push_back(std::string("Measure.is2D = ") + (c->Is2D ? "true" : "false"));
-        outLines.push_back(std::string("Measure.start = ") +
-                           FormatFloat3(c->Start[0], c->Start[1], c->Start[2]));
-        outLines.push_back(std::string("Measure.end = ") +
-                           FormatFloat3(c->End[0], c->End[1], c->End[2]));
+        outLines.push_back(std::string("Measure.start = ") + FormatWorldPosition(c->Start));
+        outLines.push_back(std::string("Measure.end = ") + FormatWorldPosition(c->End));
         outLines.push_back(std::string("Measure.color = ") +
                            FormatFloat4(c->Color[0], c->Color[1], c->Color[2], c->Color[3]));
     }
@@ -8562,8 +8482,7 @@ class MeasureComponentSchema final : public ISceneComponentSchema
                        std::string* outError) const override
     {
         Components::MeasureComponent c{};
-        if (auto* existing = world.GetComponent<Components::MeasureComponent>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::MeasureComponent>(entity));
 
         if (property == "is2d")
         {
@@ -8572,29 +8491,21 @@ class MeasureComponentSchema final : public ISceneComponentSchema
         }
         else if (property == "start")
         {
-            Float3 v{c.Start[0], c.Start[1], c.Start[2]};
-            if (!ParseFloat3(value, v))
+            if (!ParseWorldPosition(value, c.Start))
             {
                 if (outError)
                     *outError = "Measure.start must be (x, y, z)";
                 return false;
             }
-            c.Start[0] = v.X;
-            c.Start[1] = v.Y;
-            c.Start[2] = v.Z;
         }
         else if (property == "end")
         {
-            Float3 v{c.End[0], c.End[1], c.End[2]};
-            if (!ParseFloat3(value, v))
+            if (!ParseWorldPosition(value, c.End))
             {
                 if (outError)
                     *outError = "Measure.end must be (x, y, z)";
                 return false;
             }
-            c.End[0] = v.X;
-            c.End[1] = v.Y;
-            c.End[2] = v.Z;
         }
         else if (property == "color")
         {
@@ -8636,6 +8547,11 @@ class MeasureComponentSchema final : public ISceneComponentSchema
 
 } // namespace
 
+SceneBlockCheck FindBuiltInBlockCheck(std::string_view componentName)
+{
+    return EqualsIgnoreCase(componentName, kSplineComponentName) ? &CheckSplineBlock : nullptr;
+}
+
 void RegisterBuiltInSceneSchemas()
 {
     // Thread-safe idempotent init. This is the only registration of the built-in schemas.
@@ -8652,6 +8568,7 @@ void RegisterBuiltInSceneSchemas()
     SceneSchemaRegistry::Register(std::make_unique<MeshRendererSchema>());
     SceneSchemaRegistry::Register(std::make_unique<MorphTargetWeightsSchema>());
     SceneSchemaRegistry::Register(std::make_unique<SkyEnvironmentSchema>());
+    RegisterDrivenFieldLister(ECS::GetComponentTypeId<Components::SkyEnvironment>(), &Engine::Renderer::ListSkyDrivenFields);
     SceneSchemaRegistry::Register(std::make_unique<AmbientLightSchema>());
     SceneSchemaRegistry::Register(std::make_unique<SkyboxSchema>());
     SceneSchemaRegistry::Register(std::make_unique<PostProcessVolumeSchema>());

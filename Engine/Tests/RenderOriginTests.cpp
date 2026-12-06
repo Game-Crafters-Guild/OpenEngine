@@ -15,6 +15,7 @@
 #include "Engine/Rendering/RenderOrigin.h"
 #include "ExtractionHarness.h"
 
+#include "Mathematics/Angle.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
 #include "Rendering/Camera/CameraTypes.h"
@@ -48,9 +49,6 @@ constexpr float32 kSectorSize32 = static_cast<float32>(kWorldSectorSize);
 
 namespace
 {
-constexpr float kPi = 3.14159265358979323846f;
-constexpr float kDeg2Rad = kPi / 180.0f;
-
 // Build a camera world transform: a fixed precise orientation plus a (possibly
 // huge) world translation — exactly the shape Camera::ComputeViewMatrix inverts.
 Matrix4x4 MakeCameraWorld(const Matrix4x4& rotation, const Vector3& pos)
@@ -147,28 +145,38 @@ TEST(RenderOrigin, TheOriginIsTheEyesSector)
     EXPECT_EQ(clamped.y, Rendering::kSectorAxisMin);
 }
 
-TEST(RenderOrigin, CameraEyeIsTheDoubleEyeOfARebasedCamera)
+// A turned camera gives back the eye it was set with, bit for bit, in sector (0,0,0), in a sector above it
+// and 300 km out. A rebuild from the fp32 viewRel mixes its translation rounding into every axis of a turned
+// camera, and the fp32 cameraPos drops the 0.1 mm of 300.0001.
+TEST(RenderOrigin, CameraEyeIsTheEyeItWasSetWithInEverySector)
 {
-    // At 125 km the fp32 step is 7.8 mm: the eye's 3.7 mm fraction is lost in cameraPos and kept here.
-    const WorldPosition eye{125000.0037, 31.25, -2048.5};
-    const Vector3 eyeF(static_cast<float>(eye.X), static_cast<float>(eye.Y), static_cast<float>(eye.Z));
-    const Matrix4x4 rot = MakeRotationY(0.7f) * MakeRotationX(-0.2f);
-    Rendering::CameraData cam{};
-    cam.view = Inverse(MakeCameraWorld(rot, eyeF));
-    cam.proj = MakePerspectiveLH_ZO_ReverseZ(60.0f * kDeg2Rad, 16.0f / 9.0f, 0.1f, 1.0e7f);
-    cam.viewProj = cam.proj * cam.view;
-    Origin::SetCameraEye(cam, eye);
-    const WorldPosition farEye = Origin::CameraEye(cam);
-    EXPECT_NEAR(farEye.X, eye.X, 1.0e-4);
-    EXPECT_NEAR(farEye.Y, eye.Y, 1.0e-4);
-    EXPECT_NEAR(farEye.Z, eye.Z, 1.0e-4);
+    const Matrix4x4 rot = MakeRotationY(ToRadians(30.0f)) * MakeRotationX(ToRadians(-20.0f));
+    const WorldPosition eyes[] = {{300.0001, 2.0, -40.0}, {12.37, 600.21, -19.83}, {300012.37, 6.21, 299980.13}};
+    for (const WorldPosition& eye : eyes)
+    {
+        const Vector3 eyeF(static_cast<float>(eye.X), static_cast<float>(eye.Y), static_cast<float>(eye.Z));
+        Rendering::CameraData cam{};
+        cam.view = Inverse(MakeCameraWorld(rot, eyeF));
+        cam.proj = MakePerspectiveLH_ZO_ReverseZ(ToRadians(60.0f), 16.0f / 9.0f, 0.1f, 1.0e7f);
+        cam.viewProj = cam.proj * cam.view;
+        Origin::SetCameraEye(cam, eye);
+        const WorldPosition got = Origin::CameraEye(cam);
+        EXPECT_EQ(got.X, eye.X) << "eye x " << eye.X;
+        EXPECT_EQ(got.Y, eye.Y) << "eye x " << eye.X;
+        EXPECT_EQ(got.Z, eye.Z) << "eye x " << eye.X;
+    }
 
-    // In sector (0,0,0) the view is the fp32 view, so the eye is cameraPos bit for bit.
-    Origin::SetCameraEye(cam, WorldPosition{300.0001, 2.0, -40.0});
-    const WorldPosition nearEye = Origin::CameraEye(cam);
-    EXPECT_EQ(nearEye.X, static_cast<double>(cam.cameraPos.x));
-    EXPECT_EQ(nearEye.Y, static_cast<double>(cam.cameraPos.y));
-    EXPECT_EQ(nearEye.Z, static_cast<double>(cam.cameraPos.z));
+    // Sector (0,1,0): X and Z of the relative eye are cameraPos, Y is the eye less the sector's 1024 m.
+    Rendering::CameraData cam{};
+    cam.view = Inverse(MakeCameraWorld(rot, Vector3(12.37f, 600.21f, -19.83f)));
+    cam.proj = MakePerspectiveLH_ZO_ReverseZ(ToRadians(60.0f), 16.0f / 9.0f, 0.1f, 1.0e7f);
+    cam.viewProj = cam.proj * cam.view;
+    Origin::SetCameraEye(cam, eyes[1]);
+    ASSERT_EQ(Origin::CameraRenderOriginSector(cam).y, 1);
+    const Vector3 relative = Origin::CameraEyeRelativeToOrigin(cam);
+    EXPECT_EQ(relative.x, cam.cameraPos.x);
+    EXPECT_EQ(relative.z, cam.cameraPos.z);
+    EXPECT_EQ(relative.y, static_cast<float>(eyes[1].Y - kWorldSectorSize));
 }
 
 TEST(RenderOrigin, RebasedViewIsBitIdenticalWhenInactive)
@@ -178,7 +186,7 @@ TEST(RenderOrigin, RebasedViewIsBitIdenticalWhenInactive)
     const Vector3 camPos(300.0f, 200.0f, -400.0f); // inside sector (0,0,0)
     const Matrix4x4 rot = MakeRotationY(0.7f) * MakeRotationX(-0.2f);
     const Matrix4x4 view = Inverse(MakeCameraWorld(rot, camPos));
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(60.0f * kDeg2Rad, 16.0f / 9.0f, 0.1f, 1.0e7f);
+    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(ToRadians(60.0f), 16.0f / 9.0f, 0.1f, 1.0e7f);
     const Matrix4x4 viewProj = proj * view;
 
     Rendering::CameraData cam{};
@@ -242,7 +250,7 @@ TEST(RenderOrigin, RebasedProjectionMatchesFullWorldWhenClean)
     const Vector3 camPos(34000.0f, 800.0f, -12000.0f); // ~34 km, origin active
     const Matrix4x4 rot = MakeRotationY(-0.5f) * MakeRotationX(0.15f);
     const Matrix4x4 view = Inverse(MakeCameraWorld(rot, camPos));
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(55.0f * kDeg2Rad, 1.5f, 0.1f, 1.0e6f);
+    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(ToRadians(55.0f), 1.5f, 0.1f, 1.0e6f);
     const Matrix4x4 viewProj = proj * view;
 
     Rendering::CameraData cam{};
@@ -294,7 +302,7 @@ TEST(RenderOrigin, RebasedTranslationSmoothUnderRotationAtRange)
         const Matrix4x4 rot = MakeRotationY(yaw) * MakeRotationX(-0.15f);
         const Matrix4x4 view = Inverse(MakeCameraWorld(rot, camPos));
         const Matrix4x4 proj =
-            MakePerspectiveLH_ZO_ReverseZ(55.0f * kDeg2Rad, 16.0f / 9.0f, 0.5f, 4000.0f);
+            MakePerspectiveLH_ZO_ReverseZ(ToRadians(55.0f), 16.0f / 9.0f, 0.5f, 4000.0f);
         const Matrix4x4 viewProj = proj * view;
 
         Rendering::CameraData cam{};
@@ -703,27 +711,26 @@ TEST(RenderOrigin, CascadeSnapshotSectorDeltaRebaseExactAcrossSectorStep)
 {
     // The motion round-robin's deferral-window absorption: a retained rel fit
     // committed under sector A, re-anchored to the camera's new sector B via
-    // RebaseTranslationColumnBySectorDelta (delta exact in double from the
+    // PostmultiplyTranslationBySectorDelta (delta exact in double from the
     // integer sectors). Must match building the rel VP directly at sector B to
     // sub-texel precision — at Earth radius, where the legacy world-VP re-rebase
     // carried ULP(|origin|) storage rounding.
     const Vector3 camPos(6371000.0f, 500.0f, 6371000.0f);
     const auto secA = Origin::ComputeRenderOriginSector(WorldPosition::FromVector3(camPos));
     ASSERT_NE(secA.x | secA.y | secA.z, 0);
-    const int32 from[3] = {secA.x, secA.y, secA.z};
-    const int32 to[3] = {secA.x + 1, secA.y, secA.z - 2}; // a sector step mid-deferral
+    const Vector3Int from = secA;
+    const Vector3Int to{secA.x + 1, secA.y, secA.z - 2}; // a sector step mid-deferral
 
     const Vector3 lightPos(camPos.x + 20.0f, camPos.y + 150.0f, camPos.z - 10.0f);
     const CascadeFitShape f = MakeCascadeFit(lightPos, Vector3{-0.5f, -1.0f, -0.3f}, 60.0f, 300.0f);
 
     const WorldPosition eye = WorldPosition::FromVector3(lightPos);
     const Matrix4x4 relA =
-        Origin::ComputeRebasedLightVP(f.RotView, f.Proj, f.WorldVP, eye, Vector3Int{from[0], from[1], from[2]});
+        Origin::ComputeRebasedLightVP(f.RotView, f.Proj, f.WorldVP, eye, from);
     const Matrix4x4 relB =
-        Origin::ComputeRebasedLightVP(f.RotView, f.Proj, f.WorldVP, eye, Vector3Int{to[0], to[1], to[2]});
+        Origin::ComputeRebasedLightVP(f.RotView, f.Proj, f.WorldVP, eye, to);
 
-    Matrix4x4 stepped = relA;
-    Origin::RebaseTranslationColumnBySectorDelta(relA.Data(), from, to, stepped.Data());
+    const Matrix4x4 stepped = Origin::PostmultiplyTranslationBySectorDelta(relA, from, to);
 
     // Rotation/scale columns untouched (bit-for-bit), translation column within
     // ~1 fp32 ULP of the direct build (both are one rounding away from the same
@@ -731,6 +738,46 @@ TEST(RenderOrigin, CascadeSnapshotSectorDeltaRebaseExactAcrossSectorStep)
     EXPECT_EQ(0, std::memcmp(stepped.Data(), relA.Data(), 12 * sizeof(float)));
     for (int i = 12; i < 16; ++i)
         EXPECT_NEAR(stepped.Data()[i], relB.Data()[i], 1e-5f) << "column element " << i;
+}
+
+// A view-projection that stays in its sector comes back bit for bit, a -0.0 translation entry included.
+TEST(RenderOrigin, PostmultiplyTranslationBySectorDeltaKeepsTheBitsInTheSameSector)
+{
+    Matrix4x4 matrix = MakePerspectiveLH_ZO_ReverseZ(ToRadians(60.0f), 16.0f / 9.0f, 0.1f, 1.0e5f);
+    matrix[3][0] = -0.0f;
+    const Vector3Int sector(293, 0, 292);
+    const Matrix4x4 out = Origin::PostmultiplyTranslationBySectorDelta(matrix, sector, sector);
+    EXPECT_EQ(0, std::memcmp(out.Data(), matrix.Data(), sizeof(Matrix4x4)));
+}
+
+// A camera's relative view-projection moved into another sector projects a point given relative to that
+// sector's origin to the place its own matrix projects the same point. In its own sector it is unchanged.
+TEST(RenderOrigin, PostmultiplyTranslationBySectorDeltaProjectsFromTheOriginOfTheTargetSector)
+{
+    const WorldPosition eye{300000.5, 7.0, 299985.5};
+    const Vector3 eyeF(static_cast<float>(eye.X), static_cast<float>(eye.Y), static_cast<float>(eye.Z));
+    Rendering::CameraData cam{};
+    cam.view = Inverse(MakeCameraWorld(MakeRotationX(-0.2f), eyeF));
+    cam.proj = MakePerspectiveLH_ZO_ReverseZ(ToRadians(60.0f), 16.0f / 9.0f, 0.1f, 1.0e7f);
+    cam.viewProj = cam.proj * cam.view;
+    Origin::SetCameraEye(cam, eye);
+    const Vector3Int own = Origin::CameraRenderOriginSector(cam);
+    ASSERT_NE(own.x, 0) << "the eye is far from the origin";
+
+    EXPECT_EQ(0, std::memcmp(Origin::PostmultiplyTranslationBySectorDelta(cam.viewProjRel, own, own).Data(),
+                             cam.viewProjRel.Data(), sizeof(cam.viewProjRel)));
+
+    const Vector3Int next{own.x + 1, own.y, own.z - 1};
+    const WorldPosition point{eye.X + 2.0, eye.Y - 1.0, eye.Z + 30.0};
+    const Vector3 fromOwn = point - WorldPosition::FromSector(own, Vector3{});
+    const Vector3 fromNext = point - WorldPosition::FromSector(next, Vector3{});
+    const Vector4 expected = cam.viewProjRel.Transform(Vector4(fromOwn.x, fromOwn.y, fromOwn.z, 1.0f));
+    const Vector4 actual = Origin::PostmultiplyTranslationBySectorDelta(cam.viewProjRel, own, next)
+                               .Transform(Vector4(fromNext.x, fromNext.y, fromNext.z, 1.0f));
+    ASSERT_GT(expected.w, 0.0f) << "the point is in front of the eye";
+    EXPECT_NEAR(actual.x / actual.w, expected.x / expected.w, 1e-5f);
+    EXPECT_NEAR(actual.y / actual.w, expected.y / expected.w, 1e-5f);
+    EXPECT_NEAR(actual.z / actual.w, expected.z / expected.w, 1e-5f);
 }
 
 // A model matrix moves to another sector on the left of the product: the translation moves by
@@ -810,7 +857,7 @@ TEST(RenderOrigin, CullPredicateOnComposedCentersMatchesReferenceAtRange)
     const Vector3 camPos(3.681e6f, 500.0f, 3.681e6f);
     const Matrix4x4 rot = MakeRotationY(0.6f) * MakeRotationX(-0.15f);
     const Matrix4x4 view = Inverse(MakeCameraWorld(rot, camPos));
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(55.0f * kDeg2Rad, 16.0f / 9.0f, 0.5f, 4000.0f);
+    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(ToRadians(55.0f), 16.0f / 9.0f, 0.5f, 4000.0f);
 
     Rendering::CameraData cam{};
     cam.view = view;
@@ -882,7 +929,7 @@ Rendering::CameraData MakeCameraAtEye(const WorldPosition& eye)
     const Vector3 eyeF(static_cast<float>(eye.X), static_cast<float>(eye.Y), static_cast<float>(eye.Z));
     Rendering::CameraData cam{};
     cam.view = Inverse(MakeCameraWorld(MakeRotationY(0.7f), eyeF));
-    cam.proj = MakePerspectiveLH_ZO_ReverseZ(60.0f * kDeg2Rad, 16.0f / 9.0f, 0.1f, 1.0e5f);
+    cam.proj = MakePerspectiveLH_ZO_ReverseZ(ToRadians(60.0f), 16.0f / 9.0f, 0.1f, 1.0e5f);
     cam.viewProj = cam.proj * cam.view;
     Origin::SetCameraEye(cam, eye);
     return cam;
@@ -1001,6 +1048,125 @@ TEST(RenderOrigin, ViewRelativePointSubtractsInDoubleAndRoundsOnce)
     ExpectBitEqual(nearEye, Vector3{nearCam.cameraPos.x, nearCam.cameraPos.y, nearCam.cameraPos.z});
 }
 
+namespace
+{
+// A shader's fp32 product matrix * vector.
+glm::vec4 MultiplyAsTheShaderDoes(const Matrix4x4& matrix, const glm::vec4& vector)
+{
+    return matrix[0] * vector.x + matrix[1] * vector.y + matrix[2] * vector.z + matrix[3] * vector.w;
+}
+
+// Row `row` of matrix * (point, 1), in double.
+double RowTimesPoint(const Matrix4x4& matrix, int32 row, const Vector3F64& point)
+{
+    return static_cast<double>(matrix[0][row]) * point.X + static_cast<double>(matrix[1][row]) * point.Y +
+           static_cast<double>(matrix[2][row]) * point.Z + static_cast<double>(matrix[3][row]);
+}
+
+// The dot product of the xyz of column `column` of a matrix with a vector, in double.
+double ColumnDot(const Matrix4x4& matrix, int32 column, const Vector3F64& vector)
+{
+    return static_cast<double>(matrix[column][0]) * vector.X + static_cast<double>(matrix[column][1]) * vector.Y +
+           static_cast<double>(matrix[column][2]) * vector.Z;
+}
+
+// The previous NDC a temporal resolve reads its history at for the surface seen at `ndc`: the point rebuilt
+// through the inverse of the current view-projection and projected through the previous one, in fp32, as
+// taa_resolve.comp and fxaa_resolve.comp do.
+Vector3F64 ReprojectAsTheResolveDoes(const Origin::TemporalReprojection& reprojection, const Vector3F64& ndc)
+{
+    const Matrix4x4 inverse = Inverse(reprojection.CurrentViewProj);
+    glm::vec4 point = MultiplyAsTheShaderDoes(
+        inverse, glm::vec4(static_cast<float>(ndc.X), static_cast<float>(ndc.Y), static_cast<float>(ndc.Z), 1.0f));
+    point /= point.w;
+    const glm::vec4 clip = MultiplyAsTheShaderDoes(reprojection.PreviousViewProj, point);
+    return Vector3F64(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+}
+
+// The NDC at which a camera's relative view-projection draws an exact world point, in double.
+Vector3F64 ExactNdc(const Rendering::CameraData& camera, const WorldPosition& point)
+{
+    const Vector3Int sector = Origin::CameraRenderOriginSector(camera);
+    const double size = kWorldSectorSize;
+    const Vector3F64 relative(point.X - sector.x * size, point.Y - sector.y * size, point.Z - sector.z * size);
+    const double w = RowTimesPoint(camera.viewProjRel, 3, relative);
+    return Vector3F64(RowTimesPoint(camera.viewProjRel, 0, relative) / w,
+                      RowTimesPoint(camera.viewProjRel, 1, relative) / w,
+                      RowTimesPoint(camera.viewProjRel, 2, relative) / w);
+}
+
+// The exact world point at `viewPoint` (meters, view space) of a camera: its exact eye plus its rotation.
+WorldPosition ExactWorldPoint(const Rendering::CameraData& camera, const Vector3F64& viewPoint)
+{
+    // The view's rotation is orthonormal: its transpose takes a view-space offset to world axes.
+    const WorldPosition eye = Origin::CameraEye(camera);
+    return WorldPosition{eye.X + ColumnDot(camera.view, 0, viewPoint), eye.Y + ColumnDot(camera.view, 1, viewPoint),
+                         eye.Z + ColumnDot(camera.view, 2, viewPoint)};
+}
+
+// The largest distance, in pixels of a 1920 x 1080 target, between where a resolve reads each surface's history
+// and where the previous frame drew that surface. Surfaces from 2 m to 100 m ahead of the current camera.
+double MaxHistoryErrorPixels(const Rendering::CameraData& previous, const Rendering::CameraData& current)
+{
+    const Vector3F64 viewPoints[] = {Vector3F64(0.0, 0.0, 2.0),   Vector3F64(0.3, -0.2, 2.0),
+                                     Vector3F64(-0.9, 0.4, 2.0),  Vector3F64(2.0, 1.0, 10.0),
+                                     Vector3F64(-4.0, -1.5, 10.0), Vector3F64(-30.0, -10.0, 100.0)};
+    const Origin::TemporalReprojection reprojection = Origin::ResolveTemporalReprojection(current, previous);
+    double worst = 0.0;
+    for (const Vector3F64& viewPoint : viewPoints)
+    {
+        const WorldPosition point = ExactWorldPoint(current, viewPoint);
+        const Vector3F64 drawnBefore = ExactNdc(previous, point);
+        const Vector3F64 read = ReprojectAsTheResolveDoes(reprojection, ExactNdc(current, point));
+        worst = std::max({worst, std::abs(read.X - drawnBefore.X) * 0.5 * 1920.0,
+                          std::abs(read.Y - drawnBefore.Y) * 0.5 * 1080.0});
+    }
+    return worst;
+}
+} // namespace
+
+// 300 km out, a still camera and a slow pan (4 mm a frame, inside a sector and across a sector edge) read every
+// surface's history where the previous frame drew it, to a twentieth of a pixel. A full-world point there is
+// rounded to 31.25 mm, and a surface 2 m away reprojects pixels off.
+TEST(RenderOrigin, ATemporalReprojectionReadsTheHistoryWhereItWasDrawn300KilometersOut)
+{
+    const double edge = 293.0 * kWorldSectorSize - 0.5 * kWorldSectorSize; // sector 293 starts here on x
+    struct Pose
+    {
+        const char* Name;
+        WorldPosition Previous;
+        WorldPosition Current;
+    };
+    const Pose poses[] = {
+        {"still", {300000.37, 2.0, 299999.81}, {300000.37, 2.0, 299999.81}},
+        {"pan", {300000.37, 2.0, 299999.81}, {300000.374, 2.0, 299999.81}},
+        {"pan across a sector edge", {edge - 0.002, 2.0, 299999.81}, {edge + 0.002, 2.0, 299999.81}},
+    };
+    for (const Pose& pose : poses)
+    {
+        const Rendering::CameraData previous = MakeCameraAtEye(pose.Previous);
+        const Rendering::CameraData current = MakeCameraAtEye(pose.Current);
+        const double error = MaxHistoryErrorPixels(previous, current);
+        EXPECT_LT(error, 0.05) << pose.Name;
+        RecordProperty(std::string("historyErrorPixels ") + pose.Name, std::to_string(error));
+    }
+    const Rendering::CameraData before = MakeCameraAtEye(poses[2].Previous);
+    const Rendering::CameraData after = MakeCameraAtEye(poses[2].Current);
+    ASSERT_NE(before.renderOriginSector[0], after.renderOriginSector[0]) << "the third pose crosses a sector edge";
+}
+
+// Near the world origin both frames are in sector (0,0,0): the pair is the full-world viewProj of each
+// camera, bit for bit, so every history pass reads what it read before relative rendering.
+TEST(RenderOrigin, ATemporalReprojectionNearTheOriginIsTheFullWorldPairBitForBit)
+{
+    const Rendering::CameraData previous = MakeCameraAtEye(WorldPosition{12.37, 1.8, -19.83});
+    const Rendering::CameraData current = MakeCameraAtEye(WorldPosition{12.41, 1.8, -19.79});
+    ASSERT_EQ(Origin::CameraRenderOriginSector(current), (Vector3Int{0, 0, 0}));
+    const Origin::TemporalReprojection reprojection = Origin::ResolveTemporalReprojection(current, previous);
+    EXPECT_EQ(std::memcmp(reprojection.CurrentViewProj.Data(), current.viewProj.Data(), sizeof(Matrix4x4)), 0);
+    EXPECT_EQ(std::memcmp(reprojection.PreviousViewProj.Data(), previous.viewProj.Data(), sizeof(Matrix4x4)), 0);
+}
+
 // The extracted light keeps its exact world position, so its point relative to a view at 100 km is
 // exact. A light rounded to fp32 at extraction is off by up to 7.8 mm there.
 TEST_F(RenderOriginExtraction, AFarLightIsExactRelativeToTheView)
@@ -1050,7 +1216,7 @@ TEST_F(RenderOriginExtraction, AFarFogVolumeWeighsTheExactDistanceToTheEye)
     EXPECT_NEAR(farDensity, nearDensity, 0.01f);
 }
 
-// Within 512 m the fog volume center that the world settings and the local fog volume list upload is the
+// Within 512 m the fog volume center on the local fog volume list, narrowed to fp32 at the origin, is the
 // fp32 rounding of the transform's world position, bit for bit.
 TEST_F(RenderOriginExtraction, ANearFogVolumeUploadsTheSameBytes)
 {
@@ -1061,13 +1227,9 @@ TEST_F(RenderOriginExtraction, ANearFogVolumeUploadsTheSameBytes)
 
     const Vector3 golden =
         Components::Transform::FromTRS(center, Quaternion{}, Vector3{2.0f, 2.0f, 2.0f}).GetPosition() - WorldPosition{};
-    const Origin::PostProcessSettings& settings = harness.rs.GetWorldPostProcessSettings(harness.worldId);
-    ExpectBitEqual(Vector3{settings.VolumetricFogVolumeCenterX, settings.VolumetricFogVolumeCenterY,
-                           settings.VolumetricFogVolumeCenterZ},
-                   golden);
     const auto volumes = harness.rs.GetWorldVolumetricFogVolumes(harness.worldId);
     ASSERT_EQ(volumes.size(), 1u);
-    ExpectBitEqual(Vector3{volumes[0].center[0], volumes[0].center[1], volumes[0].center[2]}, golden);
+    ExpectBitEqual(volumes[0].center - WorldPosition{}, golden);
 }
 
 // A box probe at 100 km: its box corner and its capture position relative to a view inside it are exact.
@@ -1112,8 +1274,9 @@ TEST_F(RenderOriginExtraction, ANearProbeUploadsTheSameBoxCenterAndACapturePosit
                                 Vector3{0.0f, 1.0f, 0.0f} * offset.y + Vector3{0.0f, 0.0f, 1.0f} * offset.z;
     const Origin::EnvironmentLocalReflectionData uploaded = source->LocalReflectionData();
     ASSERT_TRUE(uploaded.BoxProjection);
-    ExpectBitEqual(uploaded.BoxCenterWS, roundedCenter);
-    EXPECT_LE(UlpDistance(uploaded.ProbePositionWS.x, fp32Capture.x), 1);
-    EXPECT_LE(UlpDistance(uploaded.ProbePositionWS.y, fp32Capture.y), 1);
-    EXPECT_LE(UlpDistance(uploaded.ProbePositionWS.z, fp32Capture.z), 1);
+    ExpectBitEqual(uploaded.BoxCenter - WorldPosition{}, roundedCenter);
+    const Vector3 capture = uploaded.ProbePosition - WorldPosition{};
+    EXPECT_LE(UlpDistance(capture.x, fp32Capture.x), 1);
+    EXPECT_LE(UlpDistance(capture.y, fp32Capture.y), 1);
+    EXPECT_LE(UlpDistance(capture.z, fp32Capture.z), 1);
 }

@@ -13,11 +13,10 @@ TEST(FbxLoaderOptions, EffectiveBakeZerosDisabledAxes)
     opts.Axis.BakeRotationDeg[2] = -45.0f;
     opts.Axis.BakeRotationAxisEnabled[1] = true;
 
-    float bake[3] = {1.0f, 1.0f, 1.0f};
-    opts.Axis.EffectiveBakeRotationDeg(bake);
-    EXPECT_FLOAT_EQ(bake[0], 0.0f);
-    EXPECT_FLOAT_EQ(bake[1], 180.0f);
-    EXPECT_FLOAT_EQ(bake[2], 0.0f);
+    const GameEngine::Mathematics::Vector3 bake = opts.Axis.EffectiveBakeRotationDeg();
+    EXPECT_FLOAT_EQ(bake.x, 0.0f);
+    EXPECT_FLOAT_EQ(bake.y, 180.0f);
+    EXPECT_FLOAT_EQ(bake.z, 0.0f);
     EXPECT_TRUE(opts.Axis.AnyBakeRotationEnabled());
 }
 

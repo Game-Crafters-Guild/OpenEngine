@@ -4,6 +4,8 @@
 #include "Editor/Entities/ComponentEnabledToggle.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "SceneView/SceneViewController.h"
+#include "SceneView/SceneViewPostProcessSwitches.h"
+#include "UI/ContextMenuLabels.h"
 #include "UI/Controls/SceneViewToolbar.h"
 #include "UI/EditorIcons.h"
 
@@ -14,6 +16,7 @@
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "UI/ExposureMeterText.h"
 
+#include <algorithm>
 #include <set>
 #include <string>
 #include <utility>
@@ -71,7 +74,7 @@ bool SceneFxContains(const std::vector<std::string>& labels, std::string_view ta
 /// post-processing toggle is off.
 uint32_t PerEffectFlags(bool prefOn, bool masterOn)
 {
-    uint32_t f = prefOn ? MenuItemFlag_Checked : MenuItemFlag_None;
+    uint32_t f = ContextMenuLabels::CheckedFlag(prefOn);
     if (!masterOn)
         f |= MenuItemFlag_Disabled;
     return f;
@@ -96,15 +99,13 @@ std::vector<ContextMenuManipulator::Item> BuildScenePostFxMenuItems(
     const bool colorFilterInScene = SceneFxContains(sceneFxLabels, "Color Filter Effect");
     const bool casInScene = SceneFxContains(sceneFxLabels, "Contrast Adaptive Sharpening");
     const bool crtInScene = SceneFxContains(sceneFxLabels, "CRT Effect");
-
-    const auto checkedFlag = [](bool v) -> uint32_t
-    { return v ? MenuItemFlag_Checked : MenuItemFlag_None; };
+    const bool fogInScene = std::any_of(sceneFxLabels.begin(), sceneFxLabels.end(), IsSceneViewFogEffect);
 
     // Flat, single-level rows — no "Post Processing/…" parent, so the menu stays flat.
     std::vector<ContextMenuManipulator::Item> items;
     items.push_back({.Path = "Enable Post Processing",
                      .IconPath = EditorIcons::kPostFx,
-                     .Flags = checkedFlag(masterOn),
+                     .Flags = ContextMenuLabels::CheckedFlag(masterOn),
                      .OnActivate =
                          [controller, toolbar]
                          {
@@ -122,7 +123,7 @@ std::vector<ContextMenuManipulator::Item> BuildScenePostFxMenuItems(
     {
         items.push_back({.Path = std::string("Exposure: Auto, ") + ExposureMeterLabel(meter),
                          .IconPath = EditorIcons::kPostFx,
-                         .Flags = checkedFlag(autoOn && settings.GetExposureMeter() == meter) | MenuItemFlag_Radio,
+                         .Flags = ContextMenuLabels::CheckedFlag(autoOn && settings.GetExposureMeter() == meter) | MenuItemFlag_Radio,
                          .OnActivate =
                              [meter, onExposureModeChanged]
                              {
@@ -135,7 +136,7 @@ std::vector<ContextMenuManipulator::Item> BuildScenePostFxMenuItems(
     }
     items.push_back({.Path = std::string("Exposure: ") + SceneViewExposureModeLabel(SceneViewExposureMode::Fixed),
                      .IconPath = EditorIcons::kPostFx,
-                     .Flags = checkedFlag(!autoOn) | MenuItemFlag_Radio,
+                     .Flags = ContextMenuLabels::CheckedFlag(!autoOn) | MenuItemFlag_Radio,
                      .OnActivate =
                          [onExposureModeChanged]
                          {
@@ -145,7 +146,7 @@ std::vector<ContextMenuManipulator::Item> BuildScenePostFxMenuItems(
                                  onExposureModeChanged();
                          }});
 
-    const bool anySceneEffect = bloomInScene || colorFilterInScene || casInScene || crtInScene;
+    const bool anySceneEffect = bloomInScene || colorFilterInScene || casInScene || crtInScene || fogInScene;
     if (anySceneEffect)
         items.push_back({.Separator = true});
     if (bloomInScene)
@@ -187,6 +188,16 @@ std::vector<ContextMenuManipulator::Item> BuildScenePostFxMenuItems(
                              {
                                  auto& s = Editor::SceneViewSettings::Get();
                                  s.SetPostFxCrtEnabled(!s.GetPostFxCrtEnabled());
+                             }});
+    if (fogInScene)
+        items.push_back({.Path = "Fog",
+                         .IconPath = EditorIcons::kPostFx,
+                         .Flags = PerEffectFlags(settings.GetPostFxFogEnabled(), masterOn),
+                         .OnActivate =
+                             []
+                             {
+                                 auto& s = Editor::SceneViewSettings::Get();
+                                 s.SetPostFxFogEnabled(!s.GetPostFxFogEnabled());
                              }});
 
     return items;

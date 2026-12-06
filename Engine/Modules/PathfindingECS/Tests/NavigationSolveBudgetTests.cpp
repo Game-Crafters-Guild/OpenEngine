@@ -80,15 +80,15 @@ protected:
         agent.Acceleration = 100.0f;
         agent.StoppingDistance = 0.3f;
         agent.Radius = 0.25f;
-        agent.AgentId = entity.GetHandle().id;
+        agent.AgentId = static_cast<uint32>(entity.GetHandle().Bits());
         agent.ReplanInterval = replanInterval;
         entity.Set(agent);
 
         Components::NavigationAgentState state{};
         state.NavMapIndex = map.Index;
         state.NavMapGeneration = map.Generation;
-        state.DestinationX = destX;
-        state.DestinationZ = destZ;
+        state.Destination.X = destX;
+        state.Destination.Z = destZ;
         state.HasDestination = true;
         state.PathDirty = true;
         entity.Set(state);
@@ -119,9 +119,8 @@ protected:
         return agents;
     }
 
-    // A 20 m x 20 m mesh surface baked over level ground centred on the origin, with the crowd
-    // NavigationSurfaceSystem initializes on the first baked mesh. An invalid handle when the
-    // Detour backend is compiled out.
+    // A 20 m x 20 m mesh surface baked over level ground centred on the origin, whose crowd its
+    // first walker starts. An invalid handle when the Detour backend is compiled out.
     Pathfinding::NavMapHandle CreateCrowdPlane()
     {
         Testing::CreateGroundPlane(*m_World, 10.0f);
@@ -133,9 +132,11 @@ protected:
         entity.Set(surface);
         m_World->ProcessCommands();
         Testing::BakeSurfaces(*m_World);
-        if (!NavigationService::Get().GetCrowdManager().IsInitialized())
+        const Pathfinding::NavMapHandle map = Testing::SurfaceMap(*m_World, entity);
+        const auto* mesh = NavigationService::Get().GetDetourNavMap(map);
+        if (!mesh || mesh->GetTileCount() == 0)
             return {};
-        return Testing::SurfaceMap(*m_World, entity);
+        return map;
     }
 
     void Step(NavigationPathfindingSystem& pathSystem)
@@ -398,7 +399,7 @@ TEST_F(NavigationSolveBudgetTest, QueuedAgentReportsNoVelocity)
         moveSystem.Update(*m_World, kDt);
         m_World->ProcessCommands();
     }
-    ASSERT_GT(second.Get<Components::NavigationAgentState>()->VelocityX, 0.0f) << "the agent must be walking east";
+    ASSERT_GT(second.Get<Components::NavigationAgentState>()->Velocity.x, 0.0f) << "the agent must be walking east";
 
     // Both ask again with room for one; query order solves the first.
     pathSystem.MaxPathSolvesPerFrame = 1;
@@ -408,14 +409,14 @@ TEST_F(NavigationSolveBudgetTest, QueuedAgentReportsNoVelocity)
     ASSERT_TRUE(HasPath(*first.Get<Components::NavigationAgentState>()));
     ASSERT_EQ(StatusOf(*second.Get<Components::NavigationAgentState>()), Pathfinding::PathStatus::Pending);
 
-    const float64 queuedX = second.Get<Components::WorldTransform>()->GetPosition().X;
+    const float64 queuedX = Testing::SimulatedPosition(second).X;
     moveSystem.Update(*m_World, kDt);
     m_World->ProcessCommands();
     const auto* queuedState = second.Get<Components::NavigationAgentState>();
-    EXPECT_EQ(queuedState->VelocityX, 0.0f);
-    EXPECT_EQ(queuedState->VelocityY, 0.0f);
-    EXPECT_EQ(queuedState->VelocityZ, 0.0f);
-    EXPECT_EQ(second.Get<Components::WorldTransform>()->GetPosition().X, queuedX);
+    EXPECT_EQ(queuedState->Velocity.x, 0.0f);
+    EXPECT_EQ(queuedState->Velocity.y, 0.0f);
+    EXPECT_EQ(queuedState->Velocity.z, 0.0f);
+    EXPECT_EQ(Testing::SimulatedPosition(second).X, queuedX);
 }
 
 TEST_F(NavigationSolveBudgetTest, WithdrawnRequestRejoinsBehindNewerRequests)
@@ -474,11 +475,11 @@ TEST_F(NavigationSolveBudgetTest, TimerRefreshKeepsWalkingUntilSolved)
     const Pathfinding::PathHandle oldPath{queuedState->PathIndex, queuedState->PathGeneration};
     ASSERT_GT(pathBuffer.GetPointCount(oldPath), 0u) << "a timer refresh keeps its path while it waits";
 
-    const float64 queuedX = queued.Get<Components::WorldTransform>()->GetPosition().X;
+    const float64 queuedX = Testing::SimulatedPosition(queued).X;
     moveSystem.Update(*m_World, kDt);
     m_World->ProcessCommands();
-    EXPECT_GT(queued.Get<Components::WorldTransform>()->GetPosition().X, queuedX);
-    EXPECT_GT(queued.Get<Components::NavigationAgentState>()->VelocityX, 0.0f);
+    EXPECT_GT(Testing::SimulatedPosition(queued).X, queuedX);
+    EXPECT_GT(queued.Get<Components::NavigationAgentState>()->Velocity.x, 0.0f);
 
     // The next Update solves it: the new path replaces the old one.
     Step(pathSystem);

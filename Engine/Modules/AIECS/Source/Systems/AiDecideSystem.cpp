@@ -3,11 +3,13 @@
 #include "AIECS/AiProgram.h"
 #include "AIECS/AiRegistry.h"
 #include "AIECS/AiTaskContext.h"
+#include "AIECS/AiTaskDefinition.h"
 #include "AIECS/Components/AiAgent.h"
 #include "AIECS/Components/AiCells/AiCellsLarge.h"
 #include "AIECS/Components/AiCells/AiCellsMedium.h"
 #include "AIECS/Components/AiCells/AiCellsSmall.h"
 #include "AIECS/Components/AiClock.h"
+#include "AIECS/Components/AiGroup.h"
 #include "AIECS/Components/AiPathTrace.h"
 #include "AIECS/Components/AiStateTree.h"
 #include "AIECS/Components/AiTrace.h"
@@ -15,6 +17,7 @@
 #include "Events/AiEventQueue.h"
 #include "JobSystem/ParallelAlgorithms.h"
 #include "Logger/Logger.h"
+#include "StateTree/AiEntityParameterBinder.h"
 #include "Types/Fnv1a.h"
 
 #include <algorithm>
@@ -34,13 +37,6 @@ constexpr size_t kAgentsPerJob = 64;
 // An empty path level and "no option chosen" are one value, so the two compare directly.
 static_assert(Components::AiAgent::kNoState == AI::OptionSet::kNoOption);
 
-// True when the program has no cooldown or `cellCount` cells hold one cooldown cell per option.
-bool CellsHoldCooldowns(const AiProgram& program, size_t cellCount)
-{
-    return program.CooldownCell == AiProgram::kNoCell ||
-           program.CooldownCell + program.Options.Options.size() <= cellCount;
-}
-
 // The cells that hold each option's ready tick; empty when the program has no cooldown.
 std::span<uint32> ReadyTicks(const AiProgram& program, std::span<uint32> cells)
 {
@@ -57,6 +53,12 @@ void StartCooldown(const AiProgram& program, std::span<uint32> cells, uint16 opt
     const std::span<uint32> readyTicks = ReadyTicks(program, cells);
     if (!readyTicks.empty())
         readyTicks[option] = tick + program.Options.Options[option].CooldownTicks;
+}
+
+// The first AI tick at or after `tick` whose number modulo `cadence` equals `key` modulo `cadence`.
+uint32 FirstTickOfKey(uint32 tick, uint32 cadence, uint32 key)
+{
+    return tick + (key % cadence + cadence - tick % cadence) % cadence;
 }
 
 // Sets each option's ready tick to at most `tick` plus the option's cooldown.
@@ -110,8 +112,24 @@ std::span<uint32> SelectCells(Components::AiCellsSmall* small, Components::AiCel
     return {};
 }
 
-AiDecideSystem::AiDecideSystem(const AiRegistry& registry, std::shared_ptr<std::vector<AiDecisionRow>> rows)
-    : m_Registry(registry), m_StateTrees(registry), m_Rows(std::move(rows))
+bool CellsHoldCooldowns(const AiProgram& program, size_t cellCount)
+{
+    return program.CooldownCell == AiProgram::kNoCell ||
+           program.CooldownCell + program.Options.Options.size() <= cellCount;
+}
+
+uint32 NextDecisionTick(const AiDueAgent& due, uint32 tick)
+{
+    const uint32 cadence = std::max<uint32>(1, due.Agent->Cadence);
+    if (due.GroupTickKey == 0)
+        return tick + cadence;
+    return FirstTickOfKey(tick + 1, cadence, due.GroupTickKey);
+}
+
+AiDecideSystem::AiDecideSystem(const AiRegistry& registry, std::shared_ptr<std::vector<AiDecisionRow>> rows,
+                               std::shared_ptr<AiScriptTaskRows> scriptRows, std::shared_ptr<AiCommandData> commandData)
+    : m_Registry(registry), m_StateTrees(registry), m_Rows(std::move(rows)), m_ScriptRows(std::move(scriptRows)),
+      m_ScriptTasks(registry, m_ScriptRows, std::move(commandData))
 {
 }
 
@@ -128,6 +146,7 @@ void AiDecideSystem::Update(ECS::World& world, float32)
     const size_t rowBase = m_Rows->size();
     m_Rows->resize(rowBase + m_Due.size());
     m_DueRows = std::span(*m_Rows).subspan(rowBase);
+    m_RowBase = static_cast<uint32>(rowBase);
     AiEventQueue* events = AiEventQueue::FindForWorld(world.GetWorldId());
     if (events != nullptr)
         events->SetKeepTicks(m_MaxCadence);
@@ -147,14 +166,17 @@ void AiDecideSystem::Update(ECS::World& world, float32)
         {
             const std::span<const AiDueAgent> agents = std::span(m_Due).subspan(begin, end - begin);
             const std::span<AiDecisionRow> rows = m_DueRows.subspan(begin, end - begin);
-            m_StateTrees.Decide(world, {stateTree, m_Due[begin].Program, clock->Tick, clock->Seed, agents, rows, m_Groups});
+            m_StateTrees.Decide(world, {stateTree, m_Due[begin].Program, clock->Tick, clock->Seed, agents, rows,
+                                        m_Groups, m_RowBase + static_cast<uint32>(begin), m_ScriptRows.get()});
         }
-        else
+        else if (m_Due[begin].Program != Components::AiAgent::kNoProgram)
         {
             DecideProgram(world, clock->Tick, clock->Seed, begin, end);
         }
         begin = end;
     }
+    // After the last join: the jobs and the batch never run at the same time.
+    m_ScriptTasks.Run(world, clock->Tick, *m_Rows);
 }
 
 void AiDecideSystem::CollectDueAgents(ECS::World& world, uint32 tick)
@@ -167,12 +189,13 @@ void AiDecideSystem::CollectDueAgents(ECS::World& world, uint32 tick)
                ECS::Optional<Components::AiTrace>, ECS::Optional<Components::AiStateTree>,
                ECS::Optional<Components::AiPathTrace>>()
         .Each(
-            [this, tick](ECS::EntityHandle entity, Components::AiAgent& agent, Components::AiCellsSmall* small,
-                         Components::AiCellsMedium* medium, Components::AiCellsLarge* large,
-                         Components::AiTrace* trace, Components::AiStateTree* tree, Components::AiPathTrace* pathTrace)
+            [this, &world, tick](ECS::EntityHandle entity, Components::AiAgent& agent, Components::AiCellsSmall* small,
+                                 Components::AiCellsMedium* medium, Components::AiCellsLarge* large,
+                                 Components::AiTrace* trace, Components::AiStateTree* tree,
+                                 Components::AiPathTrace* pathTrace)
             {
-                CollectAgent(tick, {&agent, tree, SelectCells(small, medium, large), trace, pathTrace, entity,
-                                    agent.Program});
+                CollectAgent(world, tick,
+                             {&agent, tree, SelectCells(small, medium, large), trace, pathTrace, entity, agent.Program});
             });
     // Program first, so a program's agents are one batch of input calls; entity next, so the order
     // does not depend on the archetype layout.
@@ -181,26 +204,37 @@ void AiDecideSystem::CollectDueAgents(ECS::World& world, uint32 tick)
               { return left.Program != right.Program ? left.Program < right.Program : left.Entity < right.Entity; });
 }
 
-void AiDecideSystem::CollectAgent(uint32 tick, const AiDueAgent& candidate)
+void AiDecideSystem::CollectAgent(ECS::World& world, uint32 tick, const AiDueAgent& candidate)
 {
     Components::AiAgent& agent = *candidate.Agent;
     const ECS::EntityHandle entity = candidate.Entity;
-    if (agent.Program == Components::AiAgent::kNoProgram || !CanDecide(agent.Program, candidate.Cells.size()))
+    // An agent whose program was cleared is due once, so that ExitPath exits its path; then it does not decide.
+    if (agent.Program == Components::AiAgent::kNoProgram)
+    {
+        if (agent.PathProgram != Components::AiAgent::kNoProgram)
+            m_Due.push_back(candidate);
+        return;
+    }
+    if (!CanDecide(agent.Program, candidate.Cells.size()))
         return;
     const AiStateTreeProgram* stateTree = m_Registry.FindStateTree(agent.Program);
+    // AiTickSystem adds AiStateTree and checks the entity parameters at the start of the AI tick; an agent whose
+    // program changed after it waits for the next AI tick.
     if (stateTree != nullptr &&
-        !m_StateTrees.CanDecide(*stateTree, agent.Program, candidate.Cells.size(), candidate.Tree != nullptr))
+        (candidate.Tree == nullptr || !m_StateTrees.CanDecide(*stateTree, agent.Program, candidate.Cells.size()) ||
+         !AiEntityParameterBinder::IsBound(*candidate.Tree, *stateTree, agent.Program)))
         return;
     const uint32 cadence = std::max<uint32>(1, agent.Cadence);
     m_MaxCadence = std::max(m_MaxCadence, cadence);
     if (!agent.Scheduled)
     {
-        agent.NextTick = tick + entity.index % cadence;
+        const uint32 groupKey = FindGroupTickKey(world, agent);
+        agent.NextTick = groupKey != 0 ? FirstTickOfKey(tick, cadence, groupKey) : tick + entity.Index % cadence;
         agent.Scheduled = true;
     }
     // Odd, so that 0 stays the value of an agent with no seed. Wake does not touch the seed.
     if (agent.DrawSeed == 0)
-        agent.DrawSeed = static_cast<uint32>(Hashing::SplitMix64(Hashing::HashCombine(entity.id, tick))) | 1u;
+        agent.DrawSeed = static_cast<uint32>(Hashing::SplitMix64(Hashing::HashCombine(entity.Bits(), tick))) | 1u;
     if (KeepTicksAtOrBefore(tick, cadence, agent))
     {
         // The cells hold the cooldowns of the program that the path belongs to until ExitPath runs.
@@ -211,7 +245,42 @@ void AiDecideSystem::CollectAgent(uint32 tick, const AiDueAgent& candidate)
         ReportTicksPastNow(tick);
     }
     if (tick >= agent.NextTick)
+    {
         m_Due.push_back(candidate);
+        m_Due.back().GroupTickKey = FindGroupTickKey(world, agent);
+    }
+}
+
+uint32 AiDecideSystem::FindGroupTickKey(ECS::World& world, const Components::AiAgent& agent)
+{
+    if (!agent.DecideWithGroup)
+        return 0;
+    const Components::AiGroup* group =
+        agent.Group.IsValid() ? world.GetComponent<Components::AiGroup>(agent.Group) : nullptr;
+    if (group == nullptr)
+    {
+        ReportNoGroupToDecideWith();
+        return 0;
+    }
+    if (group->TickKey != 0)
+        return group->TickKey;
+    // 0 means not set, so a hash of 0 takes 1.
+    const uint32 key = std::max<uint32>(1, static_cast<uint32>(Hashing::SplitMix64(agent.Group.Bits())));
+    world.GetComponentForWrite<Components::AiGroup>(agent.Group)->TickKey = key;
+    return key;
+}
+
+void AiDecideSystem::ExitOption(const ECS::World& world, const AiRegistry& registry, const AiDueAgent& due,
+                                const AiProgram& program, uint16 option, uint32 tick, AiDecisionRow& row,
+                                const AiGroupStore* groups, AiTaskExitReason reason)
+{
+    const uint16 taskId = program.Options.Options[option].Action;
+    const AiTaskDefinition& task = registry.GetTask(taskId);
+    if (task.Exit == nullptr)
+        return;
+    AiTaskContext context(world, due.Entity, tick, due.Cells, row, registry.GetCommandCount(), groups);
+    context.m_Arguments = registry.GetTaskDefaults(taskId);
+    task.Exit(context, reason);
 }
 
 void AiDecideSystem::ExitPath(const ECS::World& world, uint32 tick, size_t index)
@@ -228,16 +297,12 @@ void AiDecideSystem::ExitPath(const ECS::World& world, uint32 tick, size_t index
     {
         const uint16 active = agent.PathDepth > 0 ? agent.ActivePath[0] : Components::AiAgent::kNoState;
         if (active < program->Options.Options.size())
-        {
-            const AiTaskDefinition& task = m_Registry.GetTask(program->Options.Options[active].Action);
-            AiTaskContext context(world, due.Entity, tick, due.Cells, row, m_Registry.GetCommandCount(), m_Groups);
-            if (task.Exit != nullptr)
-                task.Exit(context, AiTaskExitReason::Preempted);
-        }
+            ExitOption(world, m_Registry, due, *program, active, tick, row, m_Groups, AiTaskExitReason::Preempted);
     }
     else
     {
-        m_StateTrees.StopPath(world, due, pathProgram, tick, row, m_Groups);
+        const uint32 rowIndex = m_RowBase + static_cast<uint32>(index);
+        m_StateTrees.StopPath(world, due, pathProgram, tick, {row, rowIndex, *m_ScriptRows}, m_Groups);
     }
     agent.ActivePath.fill(Components::AiAgent::kNoState);
     agent.PathDepth = 0;
@@ -254,7 +319,10 @@ bool AiDecideSystem::CanDecide(uint16 programId, size_t cellCount)
     }
     if (!m_Registry.IsProgramRunnable(programId))
     {
-        ReportRemovedRegistration(programId);
+        if (m_Registry.IsProgramPending(programId))
+            ReportPendingProgram(programId);
+        else
+            ReportRemovedRegistration(programId);
         return false;
     }
     if (program != nullptr && !CellsHoldCooldowns(*program, cellCount))
@@ -286,6 +354,16 @@ void AiDecideSystem::ReportTicksPastNow(uint32 tick)
                          tick);
 }
 
+void AiDecideSystem::ReportNoGroupToDecideWith()
+{
+    if (m_ReportedNoGroupToDecideWith)
+        return;
+    m_ReportedNoGroupToDecideWith = true;
+    Logger::Log::Warning("AiDecideSystem: an agent with AiAgent::DecideWithGroup has no group entity with an AiGroup, "
+                         "so it decides on AI ticks of its own. Set AiAgent::Group to an entity with an AiGroup "
+                         "component, or clear DecideWithGroup.");
+}
+
 void AiDecideSystem::ReportUnregisteredProgram(uint16 program)
 {
     if (std::find(m_ReportedPrograms.begin(), m_ReportedPrograms.end(), program) != m_ReportedPrograms.end())
@@ -303,10 +381,29 @@ void AiDecideSystem::ReportRemovedRegistration(uint16 program)
         m_ReportedRemovedPrograms.end())
         return;
     m_ReportedRemovedPrograms.push_back(program);
-    Logger::Log::Error("AiDecideSystem: program {} uses a task, a condition or an input that its module removed, so "
-                       "its agents do not decide. Load the module that registers it, or set AiAgent::Program to a "
-                       "program whose registrations are all loaded.",
+    if (const GUID signal = m_Registry.FindMissingSignal(program); !signal.IsNull())
+    {
+        Logger::Log::Error("AiDecideSystem: program {} waits for the signal {}, which the game's signals do not hold, "
+                           "so its agents do not decide. Add the signal to the list that AiRegistry::SetSignals takes.",
+                           program, signal.ToString());
+        return;
+    }
+    Logger::Log::Error("AiDecideSystem: program {} uses a task, a condition, an event or an input that its module "
+                       "removed, so its agents do not decide. Load the module that registers it, or set "
+                       "AiAgent::Program to a program whose registrations are all loaded.",
                        program);
+}
+
+void AiDecideSystem::ReportPendingProgram(uint16 program)
+{
+    if (std::find(m_ReportedPendingPrograms.begin(), m_ReportedPendingPrograms.end(), program) !=
+        m_ReportedPendingPrograms.end())
+        return;
+    m_ReportedPendingPrograms.push_back(program);
+    Logger::Log::Info("AiDecideSystem: program {} waits for the AI program asset {} to load, so its agents decide when "
+                      "it loads. The engine loads it (AiProgramLoader). In a host that runs the AI without the engine, "
+                      "compile the program in code with this stable id before the scene loads.",
+                      program, m_Registry.GetStableId(program).ToString());
 }
 
 void AiDecideSystem::ReportCellsTooSmall(const AiProgram& program, uint16 programId, size_t cellCount)
@@ -357,10 +454,10 @@ void AiDecideSystem::FillCallingThreadColumns(const ECS::World& world, const AiP
     for (size_t column = 0; column < program.ColumnInputs.size(); ++column)
     {
         const uint16 input = program.ColumnInputs[column];
-        if (m_Registry.GetInputThreading(input) != AiInputThreading::CallingThread)
+        if (m_Registry.GetInputThreading(input) != AiCallThreading::CallingThread)
             continue;
         const std::span<float32> out(m_CallingColumns.data() + column * count, count);
-        m_Registry.GetInput(input)(world, m_Entities, out);
+        m_Registry.ReadInput(input, world, m_Entities, out);
     }
 }
 
@@ -376,8 +473,8 @@ void AiDecideSystem::DecideChunk(const ECS::World& world, const ProgramBatch& ba
     {
         const uint16 input = program.ColumnInputs[column];
         const std::span<float32> out = columns.subspan(column * rowCount, rowCount);
-        if (m_Registry.GetInputThreading(input) == AiInputThreading::JobThreads)
-            m_Registry.GetInput(input)(world, entities, out);
+        if (m_Registry.GetInputThreading(input) == AiCallThreading::JobThreads)
+            m_Registry.ReadInput(input, world, entities, out);
         else
             std::copy_n(m_CallingColumns.data() + column * batch.Count + chunkBegin, rowCount, out.begin());
     }
@@ -404,9 +501,9 @@ void AiDecideSystem::RunAgent(const ECS::World& world, const AiProgram& program,
     {
         if (active != Components::AiAgent::kNoState)
         {
-            const AiTaskDefinition& task = registry.GetTask(program.Options.Options[active].Action);
-            if (task.Exit != nullptr)
-                task.Exit(context, AiTaskExitReason::Preempted);
+            assert(active < program.Options.Options.size() &&
+                   "AiDecideSystem: AiRegistry::KeepPathInProgram keeps the active option in the program");
+            ExitOption(world, registry, due, program, active, tick, row, m_Groups, AiTaskExitReason::Preempted);
             StartCooldown(program, due.Cells, active, tick);
         }
         agent.ActivePath[0] = chosen;
@@ -414,14 +511,16 @@ void AiDecideSystem::RunAgent(const ECS::World& world, const AiProgram& program,
         agent.EnteredTick = tick;
         if (chosen != AI::OptionSet::kNoOption)
         {
-            const AiTaskDefinition& task = registry.GetTask(program.Options.Options[chosen].Action);
+            const uint16 taskId = program.Options.Options[chosen].Action;
+            const AiTaskDefinition& task = registry.GetTask(taskId);
+            context.m_Arguments = registry.GetTaskDefaults(taskId);
             if (task.Enter != nullptr)
                 task.Enter(context);
         }
     }
     agent.PathProgram = due.Program;
     agent.ActiveScore = m_Scores[local];
-    agent.NextTick = tick + std::max<uint32>(1, agent.Cadence);
+    agent.NextTick = NextDecisionTick(due, tick);
     const AiTraceOutcome outcome =
         chosen == AI::OptionSet::kNoOption ? AiTraceOutcome::None : TickChosen(context, program, index, chosen, tick);
     if (due.Trace != nullptr)
@@ -432,7 +531,9 @@ AiTraceOutcome AiDecideSystem::TickChosen(AiTaskContext& context, const AiProgra
                                           uint16 chosen, uint32 tick)
 {
     const AiDueAgent& due = m_Due[index];
-    const AiTaskDefinition& task = m_Registry.GetTask(program.Options.Options[chosen].Action);
+    const uint16 taskId = program.Options.Options[chosen].Action;
+    const AiTaskDefinition& task = m_Registry.GetTask(taskId);
+    context.m_Arguments = m_Registry.GetTaskDefaults(taskId);
     const AiTaskStatus status = task.Tick(context);
     if (status == AiTaskStatus::Running)
         return AiTraceOutcome::Running;

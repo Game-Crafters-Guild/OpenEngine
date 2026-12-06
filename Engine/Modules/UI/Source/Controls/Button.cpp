@@ -49,13 +49,14 @@ void Button::EnsureLabel()
     AddChild(std::move(lbl));
 }
 
-void Button::SetText(const std::string& t)
+void Button::SetText(const std::string& text)
 {
-    m_Text = t;
+    if (m_Text == text)
+        return;
+    m_Text = text;
     EnsureLabel();
+    // Delegate dirty marking and impact inference to the child label, which owns the text.
     m_LabelChild->SetText(m_Text);
-    // Layout may change based on text size
-    MarkDirty(LayoutDirty | VisualDirty);
 }
 
 void Button::SetOnMouseDown(ClickHandler handler)
@@ -149,8 +150,8 @@ void Button::OnEvent(UIEvent& e)
     }
     else if (e.Id == kEventMouseCancel)
     {
-        // The press ended without a release: the pointer left the surface still holding
-        // the button. Disarm and drop the visual, activate nothing. Left unstopped so
+        // The press ended without a release (Escape, a disable, an ended pointer stream).
+        // Disarm and drop the visual, activate nothing. Left unstopped so
         // ancestors tracking the same gesture are cancelled too.
         if (HasClass("pressed"))
             RemoveClass("pressed");

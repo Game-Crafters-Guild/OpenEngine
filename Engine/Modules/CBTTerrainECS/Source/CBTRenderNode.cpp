@@ -9,7 +9,6 @@
 
 #include "TerrainECS/TerrainRenderFeature.h"
 
-#include "Engine/Rendering/DrawCommand.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/Pipeline/ForwardFogKeywords.h"
 #include "Engine/Rendering/Pipeline/ReflectionsProvider.h"
@@ -21,127 +20,40 @@
 #include "Logger/Logger.h"
 
 #include <cstdlib> // getenv (GE_CBT_DESC_DEBUG)
-#include <utility>
 
 namespace GameEngine::CBTTerrainECS
 {
 
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
-namespace RG = ::GameEngine::Rendering::RenderGraph;
 
 namespace
 {
-void EmitCbtForwardDraw(Pipeline::ViewDeclare& d, CBTRenderFeature& feature, DrawProducerId producer)
+void EmitCbtForwardDraw(Pipeline::ViewDeclare& d, CBTRenderFeature& feature)
 {
     auto& rs = d.Services;
-    const void* graph = &d.Frame;
-    const uint64_t rgFrame = d.Frame.FrameIndex();
 
     static const bool kCbtViewDebug = std::getenv("GE_CBT_DESC_DEBUG") != nullptr;
     if (kCbtViewDebug)
     {
         Logger::Log::Info("CBT.View id={} purpose={} rgFrame={} graph={} instance=0",
                           static_cast<uint32_t>(d.View.id), static_cast<int>(d.View.purpose),
-                          rgFrame, graph);
+                          d.Frame.FrameIndex(), static_cast<const void*>(&d.Frame));
     }
 
-    // Bisect toggle (GE_CBT_NO_DRAW=1): keep the CBT.Update compute running but skip
-    // the forward DRAW. Isolates whether the entity-deletion device-lost needs CBT's
-    // draw (its forward pass / descriptor-buffer usage) or just CBT's compute update
-    // (GPU time / barriers). The device-lost is engine-side in frame N+1's consumption
-    // of frame N's scatter/culling state (RenderDoc proved frame N healthy); this
-    // narrows CBT's trigger for the engine-side fix.
-    static const bool kCbtNoDraw = std::getenv("GE_CBT_NO_DRAW") != nullptr;
-    if (kCbtNoDraw)
-        return;
-    // The terrain draws into this view, so an update that is not at rest can change the view's depth.
-    if (feature.WritesDynamicDepth())
-        rs.NotifyUnversionedMotion(d.View.id);
+    const MaterialKeyword baseKeywords = rs.GetWorldPassKeywords(d.View.id).value_or(MaterialKeyword::None);
+    // Key like WorldRenderNode: with SSSR the pass has a second color target, and a variant without the
+    // keyword declares no output for it. Ask the providers, not the frame: CBT declares before WorldRenderNode,
+    // so this frame's reflections and height fog are not yet recorded.
+    const MaterialKeyword passKeywords = CBTRenderFeature::ComposeColorKeywords(
+        baseKeywords,
+        Engine::Renderer::Pipeline::ReflectionsProvider::WorldPassKeyword(d),
+        Engine::Renderer::Pipeline::HeightFogPassKeyword(d));
 
-    // Re-import the update outputs for THIS view's forward reads (idempotent per
-    // frame -> the same RGBuffers -> the compute->graphics edge forms).
-    const CBTTerrain::CBTUpdateOutputs outputs =
-        CBTTerrain::CBTUpdateNode::ImportOutputs(d.Frame, feature.GetInstance());
-    if (!outputs.IndirectDraw.IsValid())
-        return;
-
-    MaterialKeyword passKeywords = MaterialKeyword::None;
-    if (auto kw = rs.GetWorldPassKeywords(d.View.id))
-        passKeywords = *kw;
-    // The world pass owns the reflection MRT slice, and WorldRenderNode folds
-    // ReflectionsProvider's keyword into the variants it draws with. Terrain
-    // renders INTO that same pass, so it must key the same way: with SSSR
-    // active the pass carries a second colour target, and a variant compiled
-    // without the keyword declares no output for it. Vulkan ignores the
-    // surplus target; WebGPU rejects the pipeline outright and the invalid
-    // pipeline sinks the frame's command buffer — SSR blacked the browser
-    // canvas while desktop merely wrote nothing to the slice.
-    //
-    // Ask the provider, not the frame: CBT declares before WorldRenderNode, so
-    // both the recorded world-pass keywords and the published *Written texture
-    // names are still empty at this point every frame.
-    passKeywords |= Engine::Renderer::Pipeline::ReflectionsProvider::WorldPassKeyword(d);
-    // The height fog the same way: this frame's answer, not the one the world pass recorded last frame.
-    passKeywords = (passKeywords & ~MaterialKeyword::HeightFog) | Engine::Renderer::Pipeline::HeightFogPassKeyword(d);
-
-    DrawCommand cmd{};
-    if (!feature.BuildDrawCommand(rs, d.View.id, passKeywords, cmd))
-        return;
-    cmd.Producer = producer;
-
-    // The terrain's depth goes into the camera prepass, so GTAO, the screen-space shadows, the
-    // light-cull depth bounds and every other reader of the prepass depth see the ground, and the
-    // world pass can attach that depth read-only. The head is the colour draw drawn again by the
-    // material's depth-only variant: the same VISIBLE record through the same vertex modifier, so
-    // the two rasterize the same depth. Until the device has built that variant's pipeline the
-    // colour draw writes its own.
-    DrawCommand head{};
-    const bool hasHead = feature.BuildPrepassHead(rs, d.View.id, cmd, head);
-    head.Producer = cmd.Producer;
-
-    // Emit into the MAIN world pass as a forward contributor (the terrain/ocean-
-    // surface path), NOT a separate forward pass. The separate pass rebuilt a full
-    // per-pass descriptor set (set 0: Cam + clustered lights + shadows + IBL) every
-    // frame on top of the world pass's, and — being an always-on extra graphics
-    // pass — was the reliable straddle trigger behind the entity-deletion device-
-    // lost. As a contributor CBT reuses the world pass's cached set 0 and adds only
-    // its per-draw set 2.
-    rs.EmitForwardCommand(d.View.id, cmd, hasHead ? ForwardDrawDepth::Prepass : ForwardDrawDepth::ColourPass,
-                          hasHead ? &head : nullptr);
-    // Order CBT.Update before the draws: the indirect args need an Indirect read edge,
-    // the VISIBLE index stream, the per-bisector vertex buffer and the height chain a
-    // Storage read (all vertex-stage SSBOs). The camera draw rides the VISIBLE stream (Classify frustum-
-    // culls into it); the ALL stream is still MarkOutput'd by the update for the (later)
-    // shadow path, which reads it instead. The identity index + count buffers are static
-    // (settled at init), so they are not declared. The world pass and the prepass declare
-    // these in their setup, forming the compute->graphics barriers.
-    const std::pair<RG::RGBuffer, RG::RGBufferRead> drawReads[] = {
-        {outputs.IndirectDraw, RG::RGBufferRead::Indirect},
-        {outputs.IndicesVisible, RG::RGBufferRead::Storage},
-        {outputs.CurrentVertex, RG::RGBufferRead::Storage},
-        {outputs.HeightChain, RG::RGBufferRead::Storage},
-    };
-    const ForwardBufferReaders readers =
-        hasHead ? ForwardBufferReaders::WorldPassAndPrepass : ForwardBufferReaders::WorldPass;
-    for (const auto& [buffer, access] : drawReads)
-        rs.EmitForwardSampledBufferRead(d.Frame, d.View.id, buffer, access, readers);
-    // The surface samples the far-field normal chain the update writes (fragment stage, world pass).
-    if (outputs.NormalChain.IsValid())
-        rs.EmitForwardSampledRead(d.Frame, d.View.id, outputs.NormalChain);
-    // The planet surface samples the page cache the update samples (gPageCache, full profile only). The import
-    // dedups by handle, so the world pass reads the update's "CBT.HeightSource".
-    const TextureHandle pageCache = feature.GetDrawPageCache();
-    if (pageCache.IsValid() && !rs.GetProfile().IsCompat())
-        rs.EmitForwardSampledRead(
-            d.Frame, d.View.id,
-            d.Frame.ImportExternalTexture("CBT.HeightSource", pageCache, ResourceState::ShaderResource));
-    // A paged planar surface samples its plane caches, which the terrain upload pass leaves in ShaderResource.
-    for (const TextureHandle plane : feature.GetDrawSurfacePlanes())
-        if (plane.IsValid())
-            rs.EmitForwardSampledRead(
-                d.Frame, d.View.id,
-                d.Frame.ImportExternalTexture("Terrain.SurfacePageCache", plane, ResourceState::ShaderResource));
+    // The terrain's depth goes into the camera prepass (the draw's head), so GTAO, the screen-space shadows,
+    // the light-cull depth bounds and every other reader of the prepass depth see the ground, and the world
+    // pass can attach that depth read-only.
+    feature.EmitForwardDraw(rs, d.Frame, d.View.id, passKeywords, /*withPrepassHead=*/true);
 }
 
 // The terrain's shadow on the directional light (TerrainShadowBake): declares this frame's bake
@@ -155,11 +67,16 @@ void DeclareTerrainShadow(Pipeline::ViewDeclare& d, CBTRenderFeature& feature,
     auto& rs = d.Services;
     TerrainShadowBakeInputs inputs = TerrainShadowBake::GeometryOf(params);
     inputs.Source = feature.GetTerrainShadowSource();
+    // The height changes of the source the bake reads: a paged source also changes where a page is
+    // assigned, released or fades, where the update re-evaluates the draw's corners too.
     const CBTTerrain::CBTClassifyDesc& classify = feature.GetClassify();
-    inputs.DirtyMinU = classify.DirtyMinU;
-    inputs.DirtyMinV = classify.DirtyMinV;
-    inputs.DirtyMaxU = classify.DirtyMaxU;
-    inputs.DirtyMaxV = classify.DirtyMaxV;
+    CBTTerrain::HeightChangeCells changed = classify.TexelCells;
+    if (inputs.Source.IsPaged())
+        changed.Unite(classify.PageCells);
+    inputs.DirtyMinU = changed.Bounds().X;
+    inputs.DirtyMinV = changed.Bounds().Y;
+    inputs.DirtyMaxU = changed.Bounds().Right();
+    inputs.DirtyMaxV = changed.Bounds().Bottom();
     if (auto* terrainFeature = rs.GetFeature<TerrainECS::TerrainRenderFeature>())
         inputs.HeightUploadPass = terrainFeature->GetHeightmapUploadPassRG(d.Frame.FrameIndex(), &d.Frame);
     feature.GetTerrainShadowBake().DeclareForView(rs, d.Frame, d.View.id, d.View.worldId, inputs);
@@ -169,8 +86,24 @@ void DeclareTerrainShadow(Pipeline::ViewDeclare& d, CBTRenderFeature& feature,
 bool CBTRenderNode::Initialize(std::string /*nodeId*/, std::string /*nodeJson*/,
                                std::string* /*outError*/)
 {
-    m_DrawProducer = DrawProducerRegistry::Register("Terrain");
     return true;
+}
+
+void CBTRenderNode::RequestPipelinesAhead(const Pipeline::ViewPipelinesAhead& ahead)
+{
+    auto& rs = ahead.Services;
+    if (!rs.GetDevice())
+        return;
+    if (!TerrainECS::TerrainRenderFeature::PurposeDrawsTerrain(ahead.View.purpose))
+        return;
+    auto* feature = rs.GetFeature<CBTRenderFeature>();
+    if (!feature || !feature->IsActive())
+        return;
+    const auto* terrainRender = rs.GetFeature<TerrainECS::TerrainRenderFeature>();
+    if (!terrainRender || !terrainRender->ViewDrawsActiveTerrain(ahead.View.UnpausedRenderLayerMask()))
+        return;
+    feature->RequestColorPipelines(rs, rs.Views().GetViewDeclaredWorldPassKeywords(ahead.View.id),
+                                   ahead.WorldColorTargetsKey());
 }
 
 void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
@@ -180,18 +113,25 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
     if (!device)
         return;
 
+    // Every view that runs this node, drawn or paused, drops the views of a retired terrain texture before
+    // any return below: the terrain feature frees the texture after its quarantine whether or not a view draws.
+    // A no-op when nothing retired since the last call.
+    auto& feature = rs.EnsureFeature<CBTRenderFeature>();
+    if (auto* terrainFeature = rs.GetFeature<TerrainECS::TerrainRenderFeature>())
+        feature.ConsumeTerrainRetire(*terrainFeature);
+    if (d.View.worldPaused)
+        return;
+
     // Game / EditorScene claim CBT.Update and draw. EditorPreview may draw only as
     // a follower of an update already recorded in THIS graph this frame (bookmark
     // preview shares the window graph with EditorScene). It must not ClaimUpdate or
     // BuildFrameParams: those would overwrite the scene camera's classify UBO, and
     // a solo EditorPreview graph (thumbnails / asset preview) is the device-lost
     // that closed this gate — draw without a producer, null set-2 vertex fetch.
-    // UtilityCapture stays skipped. A bookmark looking away from the scene camera
-    // still rides the scene's VISIBLE stream (same tessellation, different set-0
-    // camera); that is the cost of not running a second classify.
-    if (d.View.purpose != Rendering::ViewPurpose::Game &&
-        d.View.purpose != Rendering::ViewPurpose::EditorScene &&
-        d.View.purpose != Rendering::ViewPurpose::EditorPreview)
+    // UtilityCapture stays skipped; an ocean mirror draws the terrain through
+    // CBTRenderFeature's forward emit, as a follower too. Every follower draws the claiming view's
+    // tessellation through its own cull view's stream (CBTRenderFeature::BuildCullViewTable).
+    if (!TerrainECS::TerrainRenderFeature::PurposeDrawsTerrain(d.View.purpose))
         return;
 
     // Quiescent by default: EnsureFeature only constructs the (empty) feature; the
@@ -199,7 +139,6 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
     // entity marks the feature active (CBTUpdateSystem, Extraction phase — runs
     // before this render-graph declaration), so an editor with no CBT terrain pays
     // nothing.
-    auto& feature = rs.EnsureFeature<CBTRenderFeature>();
     if (!feature.IsActive())
         return;
     // A view whose layers miss the terrain's declares nothing of it: no update, draw or shadow.
@@ -213,17 +152,9 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
     {
         if (!feature.UpdateDeclaredInGraph(&d.Frame, d.Frame.FrameIndex()))
             return;
-        EmitCbtForwardDraw(d, feature, m_DrawProducer);
+        EmitCbtForwardDraw(d, feature);
         return;
     }
-
-    // In-place re-provision safety: a SamplesPerMeter/size edit retires and recreates the terrain's
-    // unified heightmap, which CBT samples through its own descriptor ring (a path the bindless-slot
-    // invalidation does not cover). Poll the terrain feature's retire generation and, on a bump,
-    // drop the retired views from every ring element this frame — before the quarantine frees the
-    // image. No-op when nothing retired since last frame.
-    if (auto* terrainFeature = rs.GetFeature<TerrainECS::TerrainRenderFeature>())
-        feature.ConsumeTerrainRetire(*terrainFeature);
 
     // C7 planet observability (GE_CBT_PLANET_DEBUG): the falsifiable "planet is active"
     // signal for a runtime verify. The seed/re-seed already logs GE_CBT.Planet with the
@@ -312,6 +243,11 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
             }
         }
 
+        // The views this update culls for: this view, the other views of this graph that draw the
+        // terrain, and the views derived from them (an ocean mirror). The table is in the params, so a
+        // changed table makes the update below run.
+        feature.BuildCullViewTable(rs, d.View.id, d.DeclaredViews(), params);
+
         // At rest (CBTRenderFeature::IsUpdateAtRest): the inputs match the last update's and the
         // updates since they changed split and merged nothing, so the buffers the last update
         // wrote hold this frame's tree. Declare nothing and draw from them. The frame counter and
@@ -320,7 +256,7 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
         DeclareTerrainShadow(d, feature, params);
         if (feature.IsUpdateAtRest(params))
         {
-            EmitCbtForwardDraw(d, feature, m_DrawProducer);
+            EmitCbtForwardDraw(d, feature);
             return;
         }
 
@@ -374,9 +310,12 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
         if (kCbtEditDebug)
         {
             const CBTTerrain::CBTClassifyDesc& c = classify;
-            if (c.DirtyMaxU > c.DirtyMinU && c.DirtyMaxV > c.DirtyMinV)
-                Logger::Log::Info("CBT.Edit rect=({},{},{},{})", c.DirtyMinU, c.DirtyMinV, c.DirtyMaxU,
-                                  c.DirtyMaxV);
+            if (c.TexelCells.HasArea())
+                Logger::Log::Info("CBT.Edit texels=({},{},{},{})", c.TexelCells.Bounds().X, c.TexelCells.Bounds().Y,
+                                  c.TexelCells.Bounds().Right(), c.TexelCells.Bounds().Bottom());
+            if (c.PageCells.HasArea())
+                Logger::Log::Info("CBT.Edit pages=({},{},{},{})", c.PageCells.Bounds().X, c.PageCells.Bounds().Y,
+                                  c.PageCells.Bounds().Right(), c.PageCells.Bounds().Bottom());
             // The sphere names the cube face each face-local rect lies on.
             for (uint32_t i = 0; i < c.SphereDirty.Count; ++i)
             {
@@ -390,7 +329,7 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
         return; // the update ran in a DIFFERENT graph this frame — no producer here.
     }
 
-    EmitCbtForwardDraw(d, feature, m_DrawProducer);
+    EmitCbtForwardDraw(d, feature);
 }
 
 } // namespace GameEngine::CBTTerrainECS

@@ -3,7 +3,10 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <utility>
 
+#include "AssetCore/AssetEvents.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
@@ -75,15 +78,42 @@ static void RegisterShaderAndMaterialTypes(AssetManager& am)
     (void)typeRegistry.RegisterAssetType(shaderRegistration);
 }
 
+// A compute stage whose one store makes each version a different source.
+static std::string ComputeStageSource(int version)
+{
+    return "#version 450\n"
+           "layout(local_size_x = 1) in;\n"
+           "layout(std430, binding = 0) buffer Values { uint values[]; };\n"
+           "void main() { values[0] = " +
+           std::to_string(version) + "u; }\n";
+}
+
+// The shader cache roots are process-wide: a test that sets them puts the previous ones back.
+class ScopedShaderCacheRoots
+{
+  public:
+    explicit ScopedShaderCacheRoots(ShaderCacheRoots roots) : m_Previous(ShaderProgramAsset::GetShaderCacheRoots())
+    {
+        ShaderProgramAsset::SetShaderCacheRoots(std::move(roots));
+    }
+    ~ScopedShaderCacheRoots() { ShaderProgramAsset::SetShaderCacheRoots(m_Previous); }
+
+    ScopedShaderCacheRoots(const ScopedShaderCacheRoots&) = delete;
+    ScopedShaderCacheRoots& operator=(const ScopedShaderCacheRoots&) = delete;
+
+  private:
+    ShaderCacheRoots m_Previous;
+};
+
 } // namespace
 
 TEST(ShaderMaterialWorkflowE2E, ShaderProgramCompilesAndMaterialValidates)
 {
-    // Create a temp project layout.
-    const auto tmpRoot = TestUtils::MakeUniqueTempDirectory("ge_shader_material_workflow_e2e");
+    // A temp project layout, removed after the manager.
+    const TestUtils::ScopedTempDir scratch{TestUtils::MakeUniqueTempDirectory("ge_shader_material_workflow_e2e")};
+    const auto tmpRoot = scratch.Path();
     const auto assetsRoot = tmpRoot / "Assets";
     std::error_code ec;
-    std::filesystem::remove_all(tmpRoot, ec);
     std::filesystem::create_directories(assetsRoot, ec);
 
     // Initialize AssetManager (sync).
@@ -143,13 +173,61 @@ TEST(ShaderMaterialWorkflowE2E, ShaderProgramCompilesAndMaterialValidates)
 
     // Validate material against its reflected shader meta.
     Rendering::MaterialValidationInput in{};
-    for (const auto& kv : mat->GetDocument().properties)
-        in.propertyNames.push_back(kv.first);
+    in.properties = mat->GetDocument().properties;
     for (const auto& kv : mat->GetDocument().textures)
         in.textureNames.push_back(kv.first);
 
     auto report = Rendering::ValidateMaterialAgainstMeta(built.package->meta, in);
     EXPECT_FALSE(report.HasErrors());
+}
+
+// An edit of a stage source reloads the loaded program that compiles it. The program file does not
+// change, so only the mark that the edit puts on the program reloads it.
+TEST(ShaderMaterialWorkflowE2E, AStageSourceEditReloadsTheLoadedProgram)
+{
+    // Declared first, so that it is removed after the manager and the cache roots.
+    const TestUtils::ScopedTempDir scratch{TestUtils::MakeUniqueTempDirectory("ge_shader_stage_reload")};
+    const auto tmpRoot = scratch.Path();
+    const auto assetsRoot = tmpRoot / "Assets";
+    std::error_code ec;
+    std::filesystem::create_directories(assetsRoot, ec);
+    const ScopedShaderCacheRoots cacheRoots({{}, tmpRoot / ".Cache" / "Shaders"});
+
+    int reloaded = 0;
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(assetsRoot, nullptr));
+    RegisterShaderAndMaterialTypes(am);
+    am.SetHotReloadEnabled(true);
+
+    const auto stagePath = assetsRoot / "Shaders" / "fill.comp";
+    const auto programPath = assetsRoot / "Shaders" / "fill.shader";
+    WriteTextFile(stagePath, ComputeStageSource(1));
+    WriteTextFile(programPath, "{ \"name\": \"Fill\", \"stages\": { \"cs\": \"fill.comp\" } }\n");
+    ASSERT_TRUE(am.GetRegistry().RegisterAsset(programPath));
+    const GUID programGuid = am.GetRegistry().GetAssetGUID(programPath);
+    ASSERT_FALSE(programGuid.IsNull());
+
+    auto loaded = am.LoadAssetAsync(programGuid).get();
+    auto* program = dynamic_cast<ShaderProgramAsset*>(loaded.get());
+    ASSERT_NE(program, nullptr);
+    ASSERT_TRUE(program->IsLoaded()) << (program->GetErrors().empty() ? "" : program->GetErrors().front());
+
+    const uint32 callback = am.GetEventDispatcher().AddCallback(
+        [&reloaded, programGuid](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetReloaded && event.AssetGuid == programGuid)
+                ++reloaded;
+        });
+    {
+        auto write = am.ExpectWrite(stagePath);
+        WriteTextFile(stagePath, ComputeStageSource(2));
+        write.Report(stagePath);
+    }
+    am.Update();
+    am.GetEventDispatcher().RemoveCallback(callback);
+
+    EXPECT_GE(reloaded, 1) << "the edit of the stage source did not reload the program";
+    EXPECT_TRUE(program->IsLoaded()) << (program->GetErrors().empty() ? "" : program->GetErrors().front());
 }
 
 #if defined(_MSC_VER)

@@ -62,12 +62,9 @@ constexpr GrassDrawMode ResolveGrassDrawMode(bool allBlend, bool anyAlphaNeeded,
     return colorSamples > 1u ? GrassDrawMode::DitherA2C : GrassDrawMode::Dither;
 }
 
-// The camera-prepass head a mode's draws carry: the same blades through the same vertex stage,
-// drawn into the depth prepass so its readers (GTAO, the screen-space shadows, the light-cull depth
-// bounds) see the grass and the world pass can attach that depth read-only. The head must cover
-// exactly the samples the colour draw keeps: more, and the ground behind a discarded texel fails
-// the depth test against a blade that is not there; fewer, and the colour draw tests against the
-// ground behind it.
+// The camera-prepass head: the same blades in the depth prepass, so the copy DepthResolve takes after it has them.
+// GTAO and the contact shadows read the copy taken before it (DepthResolveNode).
+// The head covers exactly the samples the colour draw keeps, or the depth test fails at the blade edges.
 enum class GrassPrepassHead : uint32
 {
     // Opaque: no discard anywhere, so the head has no fragment stage and keeps early-Z.
@@ -79,16 +76,35 @@ enum class GrassPrepassHead : uint32
     // pipeline enables alpha-to-coverage, so the hardware keeps the same samples with no colour
     // target attached (the surface's GE_SURFACE_ALPHA_TO_COVERAGE).
     AlphaToCoverage = 2,
-    // Blend: no head. Blended blades write no depth anywhere.
+    // Blend, and Opaque with its depth in the colour pass (GrassOpaqueDepthPass): no head. Blended blades write
+    // no depth anywhere.
     None = 3,
 };
 
-constexpr GrassPrepassHead ResolveGrassPrepassHead(GrassDrawMode mode)
+// Where opaque grass writes its depth (TerrainGrassRenderFeature::SetOpaqueDepthPass). Every device takes ColorPass.
+// Prepass is a developer switch: it lets a timing run compare the two passes in one binary.
+// The dithered modes always draw a head: a colour draw that discards and also writes depth loses early-Z.
+enum class GrassOpaqueDepthPass : uint32
+{
+    // A depth-only head in the prepass; the colour draw only tests against it.
+    Prepass = 0,
+    // No head: the colour draw writes its own depth.
+    ColorPass = 1,
+};
+
+// The pass a new TerrainGrassRenderFeature starts with, on every device.
+constexpr GrassOpaqueDepthPass DefaultGrassOpaqueDepthPass()
+{
+    return GrassOpaqueDepthPass::ColorPass;
+}
+
+constexpr GrassPrepassHead ResolveGrassPrepassHead(GrassDrawMode mode, GrassOpaqueDepthPass opaqueDepthPass)
 {
     switch (mode)
     {
     case GrassDrawMode::Opaque:
-        return GrassPrepassHead::DepthOnly;
+        return opaqueDepthPass == GrassOpaqueDepthPass::ColorPass ? GrassPrepassHead::None
+                                                                  : GrassPrepassHead::DepthOnly;
     case GrassDrawMode::Dither:
         return GrassPrepassHead::Discard;
     case GrassDrawMode::DitherA2C:

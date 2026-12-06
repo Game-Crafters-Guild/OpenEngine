@@ -122,6 +122,8 @@ void UIManager::HealDeviceResourcesIfRebuilt()
     // would hand the same index out twice. Clear rather than release: the slots
     // they name no longer exist.
     m_SdfDeferredRGBindings.clear();
+    m_SdfResolvedRGBindings.clear();
+    m_SdfResolvedRGBindingsFrame = {};
 
 
     m_White1x1 = Rendering::INVALID_TEXTURE_HANDLE;

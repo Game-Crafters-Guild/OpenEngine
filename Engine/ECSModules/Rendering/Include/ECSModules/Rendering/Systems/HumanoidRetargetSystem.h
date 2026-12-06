@@ -7,11 +7,14 @@
 #include "Animation/RetargetAssetWatcher.h"
 #include "Components/Animation/HumanoidRetargeterComponent.h"
 #include "Engine/Rendering/AnimationSampling.h"
+#include "Engine/Rendering/ClipChannelBonesTable.h"
+#include "Types/Types.h"
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
+#include <span>
 #include <vector>
 
 namespace GameEngine
@@ -32,6 +35,8 @@ namespace Engine::Renderer
 {
 class RenderServices;
 class RetargetGPUDataStore;
+struct GPURetargetCharacterParams;
+struct HumanoidRetargetSystemTestAccess;
 }
 }
 
@@ -74,6 +79,9 @@ public:
     ::GameEngine::Components::HumanoidRetargetLOD GetLastLODForRuntime(uint32 runtimeId) const;
 
 private:
+    // The tests read the rig a character uses through HumanoidRetargetSystemTestAccess.
+    friend struct HumanoidRetargetSystemTestAccess;
+
     // Retained capacity only: references/results are cleared after each Update.
     // Shared clips resolve their model once per update, including pending misses.
     struct SourceResolution
@@ -85,6 +93,14 @@ private:
         bool Pending = false;
     };
     std::vector<SourceResolution> m_FrameSources;
+
+    // The model that a lookup by path found for a clip, keyed by the clip's GUID; a null value means none was found.
+    // Only clips that name their model by a path alone or by an unknown GUID enter it, so a warm frame does no path
+    // work. It is cleared when the mounts change and on a model or clip content event.
+    FastHashMap<::GameEngine::GUID, ::GameEngine::GUID> m_ClipModelLookups;
+    uint64 m_ClipModelLookupsSourceVersion = 0;
+    std::atomic<bool> m_ClipModelLookupsDirty{false};
+    std::array<::GameEngine::AssetReloadInvalidator, 2> m_ClipModelLookupWatchers; // model and clip content events
 
     // Everything a character's skin palette is a function of. Time and blend
     // alpha are raw float bits: exact equality, no epsilons, so a paused
@@ -176,16 +192,31 @@ private:
     // Resolve / load a RetargetMap GUID through AssetManager. Caches the
     // resolved pointer. Returns nullptr if the asset can't be loaded.
     const Animation::RetargetMap* ResolveMap(const ::GameEngine::GUID& mapGuid);
-    const Animation::HumanoidRig* ResolveRig(const ::GameEngine::GUID& rigGuid);
+    // The rig that a model publishes under its derived GUID. On a miss it asks for the model's load.
+    const Animation::HumanoidRig* ResolveModelRig(const ::GameEngine::GUID& modelGuid);
 
     // Drain hot-reload events from the watcher. Called once at the top of
     // Update(), BEFORE the per-character iteration so no entry processes
     // a torn pointer mid-frame.
     void DrainHotReloadEvents();
-
-    // GPU primer: ReserveCharacter + UploadMap (if dirty) + WriteSourcePose.
-    // Returns true if the slot is live and the render graph passes can run.
-    bool PrimeGPU(CharacterEntry& entry, float32 clipTime);
+    // Queues a rig GUID for the next drain. The asset event callbacks call it on any thread.
+    void QueueRigReload(const ::GameEngine::GUID& rigGuid)
+    {
+        std::lock_guard<std::mutex> lk(m_PendingReloadMutex);
+        m_PendingRigReloads.push_back(rigGuid);
+        m_RigReloadPending.store(true, std::memory_order_release);
+    }
+    // Queues the GUID of a rig file for the next drain. The asset event callbacks call it on any thread.
+    void QueueRigFileReload(const ::GameEngine::GUID& rigFileGuid)
+    {
+        std::lock_guard<std::mutex> lk(m_PendingReloadMutex);
+        m_PendingRigFileReloads.push_back(rigFileGuid);
+        m_RigReloadPending.store(true, std::memory_order_release);
+    }
+    // Each loaded model whose settings name the edited rig file `rigFileGuid` publishes its rig again, in use by
+    // a character or not. Adds the rig GUIDs that the characters of such a model resolve to `rigs`.
+    void RepublishRigsOfEditedRigFile(const ::GameEngine::GUID& rigFileGuid,
+                                      std::vector<::GameEngine::GUID>& rigs);
 
     RenderServices*            m_RenderServices = nullptr;
     AssetManager*              m_AssetManager   = nullptr;
@@ -196,24 +227,35 @@ private:
     std::atomic<bool>          m_MapReloadPending{false};
     std::atomic<bool>          m_ProfileReloadPending{false};
     std::vector<::GameEngine::GUID> m_PendingRigReloads;
+    std::vector<::GameEngine::GUID> m_PendingRigFileReloads;
     std::vector<::GameEngine::GUID> m_PendingMapReloads;
     std::mutex                 m_PendingReloadMutex;
+    // Hears the model events: a model reload replaces the model's rig under the same derived GUID and sends
+    // no rig event. Declared after the pending queues, so it stops before they go.
+    ::GameEngine::AssetReloadInvalidator m_ModelWatcher;
 
     // Per-runtimeId character entries. Keyed by target runtimeId because
     // that's the stable identity (mesh root); entities with multiple
     // submeshes share one entry.
-    std::unordered_map<uint32, CharacterEntry> m_Characters;
+    // An insert or an erase moves entries: hold a reference to an entry only inside one character's update.
+    FastHashMap<uint32, CharacterEntry> m_Characters;
 
     // Resolved-asset caches. Populated on demand via AssetManager.
-    std::unordered_map<::GameEngine::GUID, const Animation::RetargetMap*> m_MapCache;
-    std::unordered_map<::GameEngine::GUID, const Animation::HumanoidRig*> m_RigCache;
+    FastHashMap<::GameEngine::GUID, const Animation::RetargetMap*> m_MapCache;
+    // Holds each rig it hands out: a model load that replaces a rig in the registry sends no event.
+    FastHashMap<::GameEngine::GUID, std::shared_ptr<const Animation::HumanoidRig>> m_RigCache;
 
-    // Source-clip sample workspace shared across all characters. CPU
-    // sampling reuses the buffers; the parallel iteration is sequential
-    // for v1 (GPU primer is the heavy lift; the CPU side is microseconds).
+    // Source-clip sample workspaces and pose, shared by all characters. Update walks the characters in sequence
+    // (q.Each), so one copy serves all; a parallel walk needs one copy per worker.
     PoseSampleWorkspace m_SourceSampleWorkspace;
     PoseSampleWorkspace m_BlendFromWorkspace;
     PoseSampleWorkspace m_TargetPoseWorkspace;
+    Animation::AnimationPose m_SourcePose;
+    // The bone of each channel of each source pair sampled on the CPU, bound once a pair.
+    ClipChannelBonesTable m_ChannelBones;
+
+    // Per-frame collector for GPU character params, reused across frames.
+    std::vector<GPURetargetCharacterParams> m_GpuCharParams;
 
     // Palette input records of the characters that produced a pose this
     // update, in query order, and of the previous update. Any difference
@@ -255,8 +297,8 @@ namespace TestHooks
                                uint32 targetRuntimeId,
                                float32 clipTime);
 
-    // Phase 8: LOD-aware variant. lodLevel selects which stages run; the
-    // PoseHold case performs no work and returns true immediately.
+    // LOD-aware variant: lodLevel selects which stages run, and PoseHold does no work. The caller binds the source
+    // clip's channel bones (BindClipChannels) once, as the system's table does, so a loop over frames binds once.
     bool RunCPUEvaluateAtLODForTest(const Animation::RetargetMap& map,
                                     const Animation::HumanoidRig& sourceRig,
                                     const Animation::HumanoidRig& targetRig,
@@ -265,7 +307,8 @@ namespace TestHooks
                                     uint32 targetSkeletonId,
                                     uint32 targetRuntimeId,
                                     float32 clipTime,
-                                    ::GameEngine::Components::HumanoidRetargetLOD lodLevel);
+                                    ::GameEngine::Components::HumanoidRetargetLOD lodLevel,
+                                    std::span<const uint32> sourceChannelBones);
 }
 
 } } // namespace GameEngine::Engine::Renderer

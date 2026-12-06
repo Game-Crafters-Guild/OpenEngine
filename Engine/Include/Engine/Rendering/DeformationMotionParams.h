@@ -8,6 +8,8 @@
 #pragma once
 
 #include "Mathematics/Rect.h"
+#include "Mathematics/Vector3Int.h"
+#include "Rendering/Core/Handle.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,10 +25,8 @@ struct ViewTemporalSample;
 /// this side of that contract.
 struct DeformationMotionParamsGPU
 {
-    /// The UNJITTERED view-projection of the frame this view last rendered.
-    /// Jitter on this matrix would ride into every motion vector as
-    /// jitter(n) - jitter(n-1), which is the one term the temporal resolve
-    /// must not reproject by.
+    /// The UNJITTERED relative view-projection of the frame this view last rendered, moved into the
+    /// current render origin sector. Jitter here would add jitter(n) - jitter(n-1) to every motion vector.
     float PrevViewProj[16]{};
     /// x = previous animation lane, y = previous scroll lane, both as
     /// `float(cumulative - origin)` against the one deformation origin every
@@ -51,19 +51,33 @@ static_assert(offsetof(DeformationMotionParamsGPU, JitterUv) == 96);
 /// A provider registered under the type name never binds.
 inline constexpr const char* kDeformationMotionParamsName = "MotionParams";
 
+/// Last frame's skin pose for the skinned meshes of the deformer lane.
+struct DeformationMotionSkinHistory
+{
+    /// Last frame's palette atlas ring; this frame's ring when there is no previous one.
+    Rendering::BufferHandle PreviousPalette{};
+    /// The (instance index, bone-slot offset into PreviousPalette) pairs, sorted by instance index.
+    /// Bound over [PreviousPosesBufferOffset, PreviousPosesBufferOffset + PreviousPosesBytes).
+    Rendering::BufferHandle PreviousPoses{};
+    uint64_t PreviousPosesBufferOffset = 0;
+    uint64_t PreviousPosesBytes = 0;
+};
+
 /// The history half of the block: what the view last rendered, and whether
 /// this frame can be differenced against it. Resolved by the target's owner,
 /// which is the one that rotated the history.
 struct DeformationMotionEndpoint
 {
+    /// Last frame's skin pose, filled by the producer for the motion pass to bind.
+    DeformationMotionSkinHistory SkinHistory{};
     /// The frame this view last rendered, or null when it has none.
     const ViewTemporalSample* Previous = nullptr;
     /// Whether `Previous` is a real earlier rendered frame rather than a
     /// stand-in for this one (ViewTemporalHistory::Advance's outPrevValid).
     bool PreviousValid = false;
-    /// The origin this frame's current endpoint was formed against. A previous
-    /// sample carrying a different one is not differenceable against it.
-    double CurrentOrigin = 0.0;
+    /// The sample this frame renders, or null when it has none. The previous view-projection moves into
+    /// its render origin sector.
+    const ViewTemporalSample* Current = nullptr;
 };
 
 /// The raster half: what the producer's pass is about to rasterize with.
@@ -79,6 +93,10 @@ struct DeformationMotionRaster
     /// anti-aliasing drives the view.
     float NdcJitterX = 0.0f;
     float NdcJitterY = 0.0f;
+    /// The render origin sector of the camera the pass rasterizes with
+    /// (CameraData::renderOriginSector). The vertex stage takes positions
+    /// relative to it, so the previous view-projection moves into it.
+    Mathematics::Vector3Int RenderOriginSector{};
 };
 
 /// Fill `out`, or report that this view has no differenceable previous

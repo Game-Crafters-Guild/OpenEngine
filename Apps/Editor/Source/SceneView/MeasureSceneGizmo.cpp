@@ -1,6 +1,7 @@
 #include "SceneView/MeasureSceneGizmo.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Measure/MeasureComponent.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
@@ -9,9 +10,9 @@
 #include "ECS/ECSTemplates.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
-#include "Mathematics/MatrixOps.h"
 #include "Mathematics/Ray.h"
 #include "Mathematics/Vector3.h"
+#include "SceneView/SceneViewEvents.h"
 #include "Types/Color.h"
 
 #include <algorithm>
@@ -41,21 +42,22 @@ Color MeasureColor(const Components::MeasureComponent& measure, float alphaScale
 }
 
 void DrawDottedWorldLine(GizmoRenderContext& context,
-                         const Vector3& from,
-                         const Vector3& to,
+                         const Mathematics::WorldPosition& from,
+                         const Mathematics::WorldPosition& to,
                          const Color& color,
                          float thickness,
                          float segmentLength)
 {
-    const float length = (to - from).Length();
+    const Vector3 span = to - from;
+    const float length = span.Length();
     if (length <= 0.0001f)
         return;
 
+    const GizmoPoint base = context.ToDrawFrame(from);
     const float period = std::max(segmentLength, 0.001f) * 2.0f;
     for (float d = 0.0f; d < length; d += period)
     {
-        context.DrawColoredLine(Mathematics::Lerp(from, to, d / length),
-                                Mathematics::Lerp(from, to, std::min(d + segmentLength, length) / length),
+        context.DrawColoredLine(base + span * (d / length), base + span * (std::min(d + segmentLength, length) / length),
                                 color, thickness);
     }
 }
@@ -67,87 +69,39 @@ float DistancePointToRaySq(const Vector3& point, const GizmoRay& ray, float& out
     return (point - Mathematics::RayPointAt(ray, t)).LengthSquared();
 }
 
-bool GetEntityWorldMatrix(ECS::World* world,
-                          ECS::EntityHandle entity,
-                          Mathematics::Matrix4x4& out,
-                          int depth = 0)
+// The measure end nearest the eye along the pointer ray, among the ends within the pick radius of the ray.
+struct NearestEndpoint
 {
-    if (!world || !entity.IsValid() || !world->IsValid(entity) || depth > 64)
-        return false;
+    bool Found = false;
+    float RayDistance = 0.0f;
+    ECS::EntityHandle Entity{};
+    std::uint8_t Endpoint = 0;
+};
 
-    if (const auto* transform = world->GetComponent<Components::Transform>(entity))
-    {
-        Mathematics::Matrix4x4 local = transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{});
-        if (const auto* parent = world->GetComponent<Components::Parent>(entity);
-            parent && parent->Entity.IsValid())
-        {
-            Mathematics::Matrix4x4 parentWorld;
-            if (GetEntityWorldMatrix(world, parent->Entity, parentWorld, depth + 1))
-            {
-                out = parentWorld * local;
-                return true;
-            }
-        }
-
-        out = local;
-        return true;
-    }
-
-    if (const auto* worldTransform = world->GetComponent<Components::WorldTransform>(entity))
-    {
-        out = worldTransform->ToMatrix4x4(worldTransform->GetPosition() - Mathematics::WorldPosition{});
-        return true;
-    }
-
-    return false;
-}
-
-bool GetEntityWorldPosition(ECS::World* world, ECS::EntityHandle entity, Vector3& out)
+// Keeps the end at the exact `point` in `nearest` when the anchor ray of `event` passes within the pick radius of it
+// and it is nearer along the ray. The end and the ray are offsets from the event's anchor.
+void ConsiderEndpoint(NearestEndpoint& nearest, const ScenePointerEvent& event, float pickRadiusSq,
+                      ECS::EntityHandle entity, std::uint8_t endpoint, const Mathematics::WorldPosition& point)
 {
-    if (!world || !entity.IsValid() || !world->IsValid(entity))
-        return false;
-
-    Mathematics::Matrix4x4 worldMatrix;
-    if (GetEntityWorldMatrix(world, entity, worldMatrix))
-    {
-        out = Vector3(worldMatrix[3].x, worldMatrix[3].y, worldMatrix[3].z);
-        return true;
-    }
-
-    return false;
-}
-
-ECS::EntityHandle ResolveMeasureEndpointEntity(ECS::World* world,
-                                               ECS::EntityHandle measureEntity,
-                                               const Components::MeasureComponent& measure,
-                                               std::uint8_t endpoint)
-{
-    (void)measureEntity;
-    if (!world)
-        return {};
-
-    const ECS::EntityHandle stored = endpoint == 1u ? measure.StartEntity : measure.EndEntity;
-    if (stored.IsValid() && world->IsValid(stored))
-        return stored;
-
-    return {};
+    float rayDistance = 0.0f;
+    if (DistancePointToRaySq(point - event.Anchor, event.AnchorRay, rayDistance) > pickRadiusSq)
+        return;
+    if (!nearest.Found || rayDistance < nearest.RayDistance)
+        nearest = {true, rayDistance, entity, endpoint};
 }
 
 bool GetMeasureEndpointPosition(ECS::World* world,
-                                ECS::EntityHandle measureEntity,
                                 const Components::MeasureComponent& measure,
                                 std::uint8_t endpoint,
-                                Vector3& out)
+                                Mathematics::WorldPosition& out)
 {
     if (!world)
         return false;
-
-    const ECS::EntityHandle endpointEntity =
-        ResolveMeasureEndpointEntity(world, measureEntity, measure, endpoint);
-    return GetEntityWorldPosition(world, endpointEntity, out);
+    return MeasureSceneGizmo::EndWorldPosition(*world, MeasureSceneGizmo::EndEntity(*world, measure, endpoint), out);
 }
 
-bool GetMeasureEndpointPosition(ECS::World* world, ECS::EntityHandle entity, std::uint8_t endpoint, Vector3& out)
+bool GetMeasureEndpointPosition(ECS::World* world, ECS::EntityHandle entity, std::uint8_t endpoint,
+                                Mathematics::WorldPosition& out)
 {
     if (!world || !entity.IsValid() || !world->IsValid(entity))
         return false;
@@ -156,30 +110,35 @@ bool GetMeasureEndpointPosition(ECS::World* world, ECS::EntityHandle entity, std
     if (!measure || !ECS::Entity(world, entity).IsEnabled<Components::MeasureComponent>())
         return false;
 
-    return GetMeasureEndpointPosition(world, entity, *measure, endpoint, out);
+    return GetMeasureEndpointPosition(world, *measure, endpoint, out);
 }
 
-bool IntersectEndpointDragPlane(const GizmoRay& ray,
-                                const Vector3& origin,
+// The exact point where the anchor ray of `event` meets the plane through `origin`, solved in the anchor's frame.
+bool IntersectEndpointDragPlane(const ScenePointerEvent& event,
+                                const Mathematics::WorldPosition& origin,
                                 const Vector3& normal,
-                                Vector3& out)
+                                Mathematics::WorldPosition& out)
 {
     const Vector3 planeNormal = normal.LengthSquared() <= 1.0e-8f ? Vector3(0.0f, 0.0f, 1.0f) : normal;
 
     float t = 0.0f;
-    return Mathematics::IntersectRayPlane(ray, origin, planeNormal, t, out);
+    Vector3 hit;
+    if (!Mathematics::IntersectRayPlane(event.AnchorRay, origin - event.Anchor, planeNormal, t, hit))
+        return false;
+    out = event.Anchor + hit;
+    return true;
 }
 
-float ComputeEndpointWorldRadius(const GizmoRenderContext& context, const Vector3& point, bool selected)
+float ComputeEndpointWorldRadius(const GizmoRenderContext& context, const GizmoPoint& point, bool selected)
 {
     float radius = 0.055f;
     if (context.HasOrthoHeight())
     {
         radius = std::max(0.0001f, context.GetOrthoHeight()) * kEndpointScreenWorldFactor;
     }
-    else if (const Vector3* camera = context.GetCameraWorldPosition())
+    else if (const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition())
     {
-        const float distance = (point - *camera).Length();
+        const float distance = (point - context.ToDrawFrame(*eye)).Length();
         radius = std::clamp(distance * kEndpointScreenWorldFactor,
                             kEndpointMinWorldRadius,
                             kEndpointMaxWorldRadius);
@@ -189,7 +148,7 @@ float ComputeEndpointWorldRadius(const GizmoRenderContext& context, const Vector
 }
 
 void DrawEndpointTick(GizmoRenderContext& context,
-                      const Vector3& center,
+                      const GizmoPoint& center,
                       const Color& color,
                       float endpointRadius)
 {
@@ -200,6 +159,30 @@ void DrawEndpointTick(GizmoRenderContext& context,
 }
 
 } // namespace
+
+ECS::EntityHandle MeasureSceneGizmo::EndEntity(const ECS::World& world, const Components::MeasureComponent& measure,
+                                               std::uint8_t endpoint)
+{
+    const ECS::EntityHandle end = endpoint == 1u ? measure.StartEntity : measure.EndEntity;
+    return end.IsValid() && world.IsValid(end) ? end : ECS::EntityHandle{};
+}
+
+bool MeasureSceneGizmo::EndWorldPosition(ECS::World& world, ECS::EntityHandle end, Mathematics::WorldPosition& out)
+{
+    if (!end.IsValid() || !world.IsValid(end))
+        return false;
+    if (world.GetComponent<Components::Transform>(end))
+    {
+        out = Components::ComputeWorldPose(world, end).GetPosition();
+        return true;
+    }
+    if (const auto* worldTransform = world.GetComponent<Components::WorldTransform>(end))
+    {
+        out = worldTransform->GetPosition();
+        return true;
+    }
+    return false;
+}
 
 MeasureSceneGizmo::MeasureSceneGizmo(ECS::World& world)
     : m_World(&world), m_WorldGeneration(world.GetLifecycleResetGeneration())
@@ -258,10 +241,10 @@ void MeasureSceneGizmo::Render(GizmoRenderContext& context)
         .Each([&](ECS::EntityHandle entity, const Components::MeasureComponent& measure)
         {
 
-            Vector3 start;
-            Vector3 end;
-            if (!GetMeasureEndpointPosition(world, entity, measure, 1u, start) ||
-                !GetMeasureEndpointPosition(world, entity, measure, 2u, end))
+            Mathematics::WorldPosition start;
+            Mathematics::WorldPosition end;
+            if (!GetMeasureEndpointPosition(world, measure, 1u, start) ||
+                !GetMeasureEndpointPosition(world, measure, 2u, end))
             {
                 return;
             }
@@ -274,6 +257,8 @@ void MeasureSceneGizmo::Render(GizmoRenderContext& context)
             const Color hoveredControlDotCenterColor(1.0f, 0.92f, 0.38f, 1.0f);
 
             const bool measureHovered = m_HoveredEntity == entity;
+            const GizmoPoint startPoint = context.ToDrawFrame(start);
+            const GizmoPoint endPoint = context.ToDrawFrame(end);
             if (!measure.Is2D)
             {
                 if (measureHovered)
@@ -298,10 +283,10 @@ void MeasureSceneGizmo::Render(GizmoRenderContext& context)
                 (m_HoveredEntity == measure.EndEntity) ||
                 (m_LastHit.Entity == entity && m_LastHit.Endpoint == 2u);
             const float startRadius =
-                ComputeEndpointWorldRadius(context, start, startSelected) * m_ViewportScaleCompensation *
+                ComputeEndpointWorldRadius(context, startPoint, startSelected) * m_ViewportScaleCompensation *
                 (startHovered && !startSelected ? kHoveredEndpointScale : 1.0f);
             const float endRadius =
-                ComputeEndpointWorldRadius(context, end, endSelected) * m_ViewportScaleCompensation *
+                ComputeEndpointWorldRadius(context, endPoint, endSelected) * m_ViewportScaleCompensation *
                 (endHovered && !endSelected ? kHoveredEndpointScale : 1.0f);
             const Color& startControlColor = startSelected
                 ? selectedControlDotColor
@@ -315,67 +300,50 @@ void MeasureSceneGizmo::Render(GizmoRenderContext& context)
                 endHovered ? hoveredControlDotCenterColor : controlDotCenterColor;
             const float startCenterScale = startHovered ? 0.50f : 0.42f;
             const float endCenterScale = endHovered ? 0.50f : 0.42f;
-            DrawEndpointTick(context, start, startControlColor, startRadius);
-            DrawEndpointTick(context, end, endControlColor, endRadius);
-            context.DrawSolidSphere(start, startRadius, startControlColor);
-            context.DrawSolidSphere(end, endRadius, endControlColor);
-            context.DrawSolidSphere(start, startRadius * startCenterScale, startCenterColor);
-            context.DrawSolidSphere(end, endRadius * endCenterScale, endCenterColor);
+            DrawEndpointTick(context, startPoint, startControlColor, startRadius);
+            DrawEndpointTick(context, endPoint, endControlColor, endRadius);
+            context.DrawSolidSphere(startPoint, startRadius, startControlColor);
+            context.DrawSolidSphere(endPoint, endRadius, endControlColor);
+            context.DrawSolidSphere(startPoint, startRadius * startCenterScale, startCenterColor);
+            context.DrawSolidSphere(endPoint, endRadius * endCenterScale, endCenterColor);
         });
 }
 
-GizmoHitResult MeasureSceneGizmo::HitTest(const GizmoRay& ray)
+GizmoHitResult MeasureSceneGizmo::HitTest(const ScenePointerEvent& event)
 {
     ECS::World* world = m_World;
     if (!world)
         return {};
 
-    bool hasBest = false;
-    float bestDistance = 0.0f;
-    EndpointHit best{};
+    NearestEndpoint nearest;
     const float pickRadius = kEndpointPickRadius * m_ViewportScaleCompensation;
     const float pickRadiusSq = pickRadius * pickRadius;
-
-    auto testEndpoint = [&](ECS::EntityHandle entity, std::uint8_t endpoint, const Vector3& point)
-    {
-        float rayT = 0.0f;
-        const float distanceSq = DistancePointToRaySq(point, ray, rayT);
-        if (distanceSq > pickRadiusSq)
-            return;
-        if (!hasBest || rayT < bestDistance)
-        {
-            hasBest = true;
-            bestDistance = rayT;
-            best = {entity, endpoint};
-        }
-    };
 
     world->Query<ECS::Read<Components::MeasureComponent>>()
         .Each([&](ECS::EntityHandle entity, const Components::MeasureComponent& measure)
         {
-
-            Vector3 start;
-            Vector3 end;
-            if (!GetMeasureEndpointPosition(world, entity, measure, 1u, start) ||
-                !GetMeasureEndpointPosition(world, entity, measure, 2u, end))
+            Mathematics::WorldPosition start;
+            Mathematics::WorldPosition end;
+            if (!GetMeasureEndpointPosition(world, measure, 1u, start) ||
+                !GetMeasureEndpointPosition(world, measure, 2u, end))
             {
                 return;
             }
 
-            testEndpoint(entity, 1u, start);
-            testEndpoint(entity, 2u, end);
+            ConsiderEndpoint(nearest, event, pickRadiusSq, entity, 1u, start);
+            ConsiderEndpoint(nearest, event, pickRadiusSq, entity, 2u, end);
         });
 
-    if (!hasBest)
+    if (!nearest.Found)
     {
         m_LastHit = {};
         return {};
     }
 
-    m_LastHit = best;
+    m_LastHit = {nearest.Entity, nearest.Endpoint};
     GizmoHitResult result{};
     result.hit = true;
-    result.info.distance = bestDistance;
+    result.info.distance = nearest.RayDistance;
     result.info.kind = GizmoHitKind::Custom;
     result.info.handleId = kEndpointHitHandle;
     return result;
@@ -397,8 +365,8 @@ bool MeasureSceneGizmo::HandlePointerEvent(const ScenePointerEvent& event, const
         ECS::World* world = m_World;
         if (GetMeasureEndpointPosition(world, m_LastHit.Entity, m_LastHit.Endpoint, m_DragPlaneOrigin))
         {
-            m_DragPlaneNormal = event.cameraForward;
-            if (!IntersectEndpointDragPlane(event.ray, m_DragPlaneOrigin, m_DragPlaneNormal, m_LastDragHit))
+            m_DragPlaneNormal = event.CameraForward;
+            if (!IntersectEndpointDragPlane(event, m_DragPlaneOrigin, m_DragPlaneNormal, m_LastDragHit))
                 m_LastDragHit = m_DragPlaneOrigin;
 
             m_DraggingEndpoint = true;
@@ -413,13 +381,12 @@ bool MeasureSceneGizmo::HandlePointerEvent(const ScenePointerEvent& event, const
 
     if (event.phase == PointerPhase::Move)
     {
-        Vector3 hitPoint;
-        if (!IntersectEndpointDragPlane(event.ray, m_DragPlaneOrigin, m_DragPlaneNormal, hitPoint))
+        Mathematics::WorldPosition hitPoint;
+        if (!IntersectEndpointDragPlane(event, m_DragPlaneOrigin, m_DragPlaneNormal, hitPoint))
             return true;
 
         const Vector3 delta = hitPoint - m_LastDragHit;
         m_LastDragHit = hitPoint;
-
 
         if (m_OnEndpointDragged)
             m_OnEndpointDragged(delta);

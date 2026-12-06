@@ -7,6 +7,7 @@
 #include "UI/ResolvedStyle.h"
 #include "UI/UIManager.h"
 #include "UI/StyleProperties.h"
+#include "UI/StyleUtil.h"
 #include "UI/VirtualizationCoordinator.h"
 #include "UI/Interaction/DragDrop/DragDropManager.h"
 #include "UI/Interaction/ItemResizeGesture.h"
@@ -85,6 +86,29 @@ constexpr std::chrono::milliseconds kTreeTypeAheadRepeatWindow(750);
 // Set on an icon hit target by a click until the pointer leaves it; a style sheet rule on it holds
 // the icon's hover preview off meanwhile.
 constexpr const char* kIconHoverPreviewSuppressedClass = "tree-icon-hover-preview-suppressed";
+// The line that marks a drop before or after a row; the style sheet gives its thickness and its tones.
+constexpr const char* kDropIndicatorClass = "tree-drop-indicator";
+constexpr const char* kDropIndicatorRefusedClass = "tree-drop-indicator-refused";
+// The class of the row that a drag from this tree moves, for the length of the drag.
+constexpr const char* kMovingRowClass = "tree-item-moving";
+// The classes of the row that a drop lands on, by whether the drop is allowed.
+constexpr const char* kDropOntoAllowedClass = "drop-onto-valid";
+constexpr const char* kDropOntoRefusedClass = "drop-onto-invalid";
+// The padding of a row before its foldout at depth 0, in logical pixels.
+constexpr float kRowLeadingPaddingPx = 8.0f;
+
+// The left edge of the first part of a row after its foldout: the icon of a row that shows one, else its title.
+float ContentLeftAfterFoldout(const UIElement& row, const UIElement& foldout)
+{
+    const float foldoutRight = foldout.GetLayoutX() + foldout.GetLayoutWidth();
+    float left = row.GetLayoutX() + row.GetLayoutWidth();
+    for (const auto& child : row.GetChildren())
+    {
+        if (child && child.get() != &foldout && child->GetLayoutWidth() > 0.0f && child->GetLayoutX() >= foldoutRight)
+            left = std::min(left, child->GetLayoutX());
+    }
+    return left;
+}
 } // namespace
 
 // VirtualWindowCore::Impact mirrors UIManager::VirtualizationImpact bit-for-bit
@@ -343,7 +367,7 @@ void TreeView::SetRowHeight(float px)
     // so the next update fully rebinds at the new positions, and reset the
     // OnPostLayout viewport-coalescing cache so that pass re-enqueues.
     m_WindowCore.Reset();
-    m_LastViewportWPx = -1;
+    m_LastViewportW = -1.0f;
     m_LastViewportHPx = -1;
 
     // Ensure virtualization updates happen at a safe point (and not during event dispatch).
@@ -415,7 +439,7 @@ void TreeView::SetChildIndent(float px)
     // rebind that reapplies the new indent to every visible row, and reset the
     // OnPostLayout viewport-coalescing cache so that pass re-enqueues.
     m_WindowCore.Reset();
-    m_LastViewportWPx = -1;
+    m_LastViewportW = -1.0f;
     m_LastViewportHPx = -1;
 
     // Ensure virtualization updates happen at a safe point (and not during event dispatch).
@@ -542,7 +566,7 @@ void TreeView::ExpandAll()
         return;
     }
 
-    m_Expanded.clear();
+    m_Expanded.Clear();
 
     // Recursively expand all expandable nodes starting from each root.
     std::function<void(TreeId)> expand = [&](TreeId id)
@@ -716,8 +740,8 @@ void TreeView::EnsureRowPoolSize(int desired)
                 e.Target->AddClass(kIconHoverPreviewSuppressedClass);
 
             m_IconDragging = true;
-            m_IconAppliedInCurrentDrag.clear();
-            m_IconAppliedInCurrentDrag.insert(id);
+            m_IconAppliedInCurrentDrag.Clear();
+            m_IconAppliedInCurrentDrag.Insert(id);
 
             m_OnIconClicked(id, slot.row);
 
@@ -1014,8 +1038,8 @@ void TreeView::EnsureRowPoolSize(int desired)
             if (id == 0) return;
 
             m_LockDragging = true;
-            m_LockAppliedInCurrentDrag.clear();
-            m_LockAppliedInCurrentDrag.insert(id);
+            m_LockAppliedInCurrentDrag.Clear();
+            m_LockAppliedInCurrentDrag.Insert(id);
 
             m_OnLockClicked(id, slot.row);
 
@@ -1084,10 +1108,11 @@ void TreeView::DestroyTailSlot()
 {
     if (m_RowPool.empty())
         return;
-    RowSlot& slot = m_RowPool.back();
-    if (m_Content && slot.row)
-        (void)m_Content->TakeChild(slot.row);
+    UIElement* const row = m_RowPool.back().row;
     m_RowPool.pop_back();
+    // RemoveChild announces the detach before the row dies.
+    if (m_Content && row)
+        m_Content->RemoveChild(row);
 }
 
 bool TreeView::BindRow(int slotIndex, int itemIndex)
@@ -1132,37 +1157,21 @@ bool TreeView::BindRow(int slotIndex, int itemIndex)
     UI::Layout::SetElementInvisible(*slot.row, false);
 
     const int topPx = (int)std::lround((float)itemIndex * m_RowHeight);
-    const int indentPx = (int)std::lround((float)fi.depth * m_ChildIndentPx);
     const int heightPx = (int)std::lround(m_RowHeight);
-    int widthPx = 0;
-    if (m_Scroll)
-    {
-        // IMPORTANT: rows must be sized to the *content* width, not the viewport width.
-        //
-        // ScrollView applies horizontal scroll by translating the scroll-content subtree left
-        // by scrollX. If each virtualized row is only viewportW wide, then once scrollX > 0
-        // the row's right edge moves left (viewportW - scrollX), and the row's intersection
-        // with the viewport becomes a thin strip. That thin strip then clamps the label's
-        // text batch scissor, producing the exact "only a narrow strip is visible" bug.
-        //
-        // By sizing rows to the content width, the row remains wider than the viewport and
-        // the viewport intersection stays full-width while scrolling horizontally.
-        const int viewportWPx = (int)std::lround(m_Scroll->GetViewportWidth());
-        const int contentWPx = (int)std::ceil(std::max(0.0f, m_Scroll->GetContentWidth()));
-        widthPx = std::max(viewportWPx, contentWPx);
-    }
-    if (widthPx <= 0)
-        widthPx = (int)std::lround(GetLayoutWidth());
+    // A row is as wide as the scroll content, not the viewport: the horizontal scroll moves the
+    // content left, and a row only as wide as the viewport then shows a thin strip that clips its
+    // label. UpdateVirtualization sets m_RowWidth before it binds a row.
+    const float rowWidth = m_RowWidth > 0.0f ? m_RowWidth : GetLayoutWidth();
 
     UI::Layout::SetAbsolutePosition(*slot.row,
                                     Mathematics::Rect{
                                         0.0f,
                                         static_cast<float>(topPx),
-                                        static_cast<float>(std::max(0, widthPx)),
+                                        std::max(0.0f, rowWidth),
                                         static_cast<float>(std::max(0, heightPx)),
                                     },
                                     /*positionOnlyFastPath=*/true);
-    slot.row->Style().Set(Style::PaddingLeft, StyleLength::Px(8.0f + static_cast<float>(indentPx)));
+    slot.row->Style().Set(Style::PaddingLeft, StyleLength::Px(RowLeadingPx(fi.depth)));
 
     // Per-row customization hook for callers (e.g., to add state classes and/or
     // inject icon/dot elements into the row). Rows are virtualized and reused.
@@ -1209,16 +1218,7 @@ bool TreeView::BindRow(int slotIndex, int itemIndex)
         slot.row->AddClass("selected");
     else
         slot.row->RemoveClass("selected");
-
-    slot.row->RemoveClass("drop-onto-valid");
-    slot.row->RemoveClass("drop-onto-invalid");
-    if (m_DropPreview.Visible &&
-        m_DropPreview.Hit.Location == UI::Interaction::DropLocation::OnItem &&
-        fi.id != 0 &&
-        fi.id == static_cast<TreeId>(m_DropPreview.Hit.TargetId))
-    {
-        slot.row->AddClass(m_DropPreview.Allowed ? "drop-onto-valid" : "drop-onto-invalid");
-    }
+    UpdateRowDragClasses(*slot.row, fi.id);
 
     // Update lock icon active state
     if (slot.lock && m_OnLockStateCheck)
@@ -1259,6 +1259,78 @@ void TreeView::ClearDragHighlight()
     m_DragHighlightActive = false;
     m_DragHighlightId = 0;
     UpdateSelectionClasses();
+}
+
+void TreeView::SetMovingRow(TreeId id)
+{
+    if (m_MovingId == id)
+        return;
+    m_MovingId = id;
+    m_MovingIds.clear();
+    if (id != 0)
+        CollectMovingRows(id);
+    for (RowSlot& slot : m_RowPool)
+    {
+        if (slot.row)
+            UpdateRowDragClasses(*slot.row, slot.boundId);
+    }
+}
+
+void TreeView::CollectMovingRows(TreeId sourceId)
+{
+    // A drag from a selected row carries the whole selection (SetDragPayloadBuilder), so every selected row moves.
+    // The rows under a moving row move with it; a visible subtree is the run of deeper rows after its root.
+    const bool wholeSelection = m_Selection && m_Selection->IsSelected(sourceId);
+    int subtreeDepth = -1;
+    for (const FlatItem& item : m_Flat)
+    {
+        if (subtreeDepth >= 0 && item.depth > subtreeDepth)
+        {
+            m_MovingIds.push_back(item.id);
+            continue;
+        }
+        subtreeDepth = -1;
+        if (item.id == sourceId || (wholeSelection && m_Selection->IsSelected(item.id)))
+        {
+            m_MovingIds.push_back(item.id);
+            subtreeDepth = item.depth;
+        }
+    }
+    std::sort(m_MovingIds.begin(), m_MovingIds.end());
+}
+
+bool TreeView::IsRowMoving(TreeId id) const
+{
+    return id != 0 && std::binary_search(m_MovingIds.begin(), m_MovingIds.end(), id);
+}
+
+void TreeView::EndDragSource()
+{
+    ClearDragHighlight();
+    SetMovingRow(0);
+}
+
+void TreeView::EndRowPress()
+{
+    m_DragCandidate = false;
+    m_DragCandidateId = 0;
+    m_PendingCollapseToSingleId = 0;
+    m_PendingSelectId = 0;
+    m_PendingRenameRequest = false;
+    // A release or a cancel that commits no selection must not leave the press highlight on.
+    ClearDragHighlight();
+}
+
+void TreeView::EndIconDrag()
+{
+    m_IconDragging = false;
+    m_IconAppliedInCurrentDrag.Clear();
+}
+
+void TreeView::EndLockDrag()
+{
+    m_LockDragging = false;
+    m_LockAppliedInCurrentDrag.Clear();
 }
 
 void TreeView::UpdateSelectionClasses()
@@ -1492,7 +1564,11 @@ void TreeView::UpdateVirtualization(VirtualizationCoordinator::Reason reason)
     }
     m_Scroll->SetContentSize(contentW, totalH);
 
-    const int contentWPx = (int)std::ceil(std::max(0.0f, m_Scroll->GetContentWidth()));
+    const int contentWPx = (int)std::lround(std::max(0.0f, m_Scroll->GetContentWidth()));
+    // A row is as wide as the content, which is never narrower than the viewport. The guard holds
+    // whole pixels, so a change of the exact row width rebinds every row below.
+    const bool rowWidthChanged = contentW != m_RowWidth;
+    m_RowWidth = contentW;
 
     // Fixed-height window math (view policy). First visible row via the shared
     // uniform helper. Note (preserved): unlike GridView there is NO first-row
@@ -1550,6 +1626,8 @@ void TreeView::UpdateVirtualization(VirtualizationCoordinator::Reason reason)
         changesView.ChangeKind = UI::VirtualWindowCore::ChangeSetView::Kind::Subset;
         changesView.AffectedSlots = m_ChangedSlotScratch;
     }
+    if (rowWidthChanged)
+        changesView.ChangeKind = UI::VirtualWindowCore::ChangeSetView::Kind::All;
 
     // A pending m_FlatDirty that was set WITHOUT a rebuild this pass (the C-7 hook
     // above) must still break the guard so the core doesn't ring-scroll a window
@@ -1600,12 +1678,11 @@ void TreeView::OnPostLayout()
     // path runs every frame on idle because OnPostLayout unconditionally re-enqueues work.
     const float viewportW = m_Scroll ? m_Scroll->GetViewportWidth() : 0.0f;
     const float viewportH = m_Scroll ? m_Scroll->GetViewportHeight() : 0.0f;
-    const int viewportWPx = (int)std::lround(viewportW);
     const int viewportHPx = (int)std::lround(viewportH);
-    const bool viewportChanged = (viewportWPx != m_LastViewportWPx) || (viewportHPx != m_LastViewportHPx);
+    const bool viewportChanged = (viewportW != m_LastViewportW) || (viewportHPx != m_LastViewportHPx);
     if (viewportChanged)
     {
-        m_LastViewportWPx = viewportWPx;
+        m_LastViewportW = viewportW;
         m_LastViewportHPx = viewportHPx;
     }
 
@@ -1630,41 +1707,26 @@ void TreeView::OnPostLayout()
     }
 }
 
-void TreeView::RefreshFromProvider()
+void TreeView::EnqueueDataChangedPass()
 {
-    if (UIElement::IsInEventDispatch())
+    if (UIManager* ui = GetOwnerManager())
     {
-        // PostSafeAction alone runs at the next dispatcher drain (typically start of the *next*
-        // UIManager::Update). The chevron handler runs during DispatchEvents — after that point this
-        // frame only drains the virtualization queue once (post-events). If we schedule nothing
-        // here, rows stay stale until another drain (often the next mouse move), which matches the
-        // "wrong until hover" bug. Kick the same work the non-dispatch path uses so the post-
-        // DispatchEvents virtualization drain rebinds in the same frame as the click.
-        m_FlatDirty = true;
-        if (UIManager* uiKick = GetOwnerManager())
-        {
-            uiKick->NotifyVirtualizationImpact(UIManager::VirtualizationRebindChanged |
-                                               UIManager::VirtualizationLayoutRectsChanged);
-            uiKick->EnqueueVirtualizationWork(
-                this,
-                [](UIElement* ctx, UIManager& /*ui*/, VirtualizationCoordinator::Reason /*reason*/)
-                {
-                    static_cast<TreeView*>(ctx)->UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-                },
-                VirtualizationCoordinator::Reason::DataChanged);
-        }
-        else
-        {
-            UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-        }
-        MarkDirty(LayoutDirty | VisualDirty);
-        RequestRelayout();
-
-        this->PostSafeAction([this]()
-                         { this->RefreshFromProvider(); });
+        ui->EnqueueVirtualizationWork(this,
+                                      [](UIElement* ctx, UIManager& /*ui*/, VirtualizationCoordinator::Reason /*reason*/)
+                                      {
+                                          static_cast<TreeView*>(ctx)->UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
+                                      },
+                                      VirtualizationCoordinator::Reason::DataChanged);
         return;
     }
+    UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
+}
 
+void TreeView::RefreshFromProvider()
+{
+    // The change set is read first, also inside an event dispatch: a Subset only stashes it and
+    // enqueues work, so it rebinds only the changed rows. The dispatch branch below is for the full
+    // refresh only.
     if (m_Provider)
     {
         TreeChangeSet changes;
@@ -1682,21 +1744,19 @@ void TreeView::RefreshFromProvider()
 
         if (changes.Kind == ChangeSetKind::Subset)
         {
+            // The provider reports each changed id once, so a stash that no pass consumed yet
+            // keeps its ids. Only a Subset is stashed: an All takes the full refresh below.
+            if (m_PendingChangeSetValid)
+            {
+                for (const TreeId id : m_PendingChangeSet.Ids)
+                {
+                    if (std::find(changes.Ids.begin(), changes.Ids.end(), id) == changes.Ids.end())
+                        changes.Ids.push_back(id);
+                }
+            }
             m_PendingChangeSet = std::move(changes);
             m_PendingChangeSetValid = true;
-            if (UIManager* ui = GetOwnerManager())
-            {
-                ui->EnqueueVirtualizationWork(this,
-                                              [](UIElement* ctx, UIManager& /*ui*/, VirtualizationCoordinator::Reason /*reason*/)
-                                              {
-                                                  static_cast<TreeView*>(ctx)->UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-                                              },
-                                              VirtualizationCoordinator::Reason::DataChanged);
-            }
-            else
-            {
-                UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-            }
+            EnqueueDataChangedPass();
             // Match the full refresh path: expansion / virtualized height may change even when the
             // provider only reports a row Subset. Visual-only dirty is not enough for Yoga + scroll
             // metrics to converge the same frame (stale tree layout after collapse).
@@ -1704,6 +1764,25 @@ void TreeView::RefreshFromProvider()
             RequestRelayout();
             return;
         }
+    }
+
+    if (UIElement::IsInEventDispatch())
+    {
+        // PostSafeAction alone runs at the next frame's dispatcher drain. Also enqueue the work for
+        // the virtualization drain after DispatchEvents, so the rows rebind in the frame of the event.
+        m_FlatDirty = true;
+        if (UIManager* uiKick = GetOwnerManager())
+        {
+            uiKick->NotifyVirtualizationImpact(UIManager::VirtualizationRebindChanged |
+                                               UIManager::VirtualizationLayoutRectsChanged);
+        }
+        EnqueueDataChangedPass();
+        MarkDirty(LayoutDirty | VisualDirty);
+        RequestRelayout();
+
+        this->PostSafeAction([this]()
+                         { this->RefreshFromProvider(); });
+        return;
     }
 
     m_FlatDirty = true;
@@ -1716,19 +1795,7 @@ void TreeView::RefreshFromProvider()
     }
     // Try to update virtualization immediately. This handles the common case where the
     // refresh is triggered between frames or early in the UI update.
-    if (UIManager* ui = GetOwnerManager())
-    {
-        ui->EnqueueVirtualizationWork(this,
-                                      [](UIElement* ctx, UIManager& /*ui*/, VirtualizationCoordinator::Reason /*reason*/)
-                                      {
-                                          static_cast<TreeView*>(ctx)->UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-                                      },
-                                      VirtualizationCoordinator::Reason::DataChanged);
-    }
-    else
-    {
-        UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-    }
+    EnqueueDataChangedPass();
     // Refresh updates bindings / virtualized layout overrides.
     //
     // IMPORTANT:
@@ -1752,19 +1819,7 @@ void TreeView::RefreshFromProvider()
                          {
                              m_RefreshPosted = false;
                              m_FlatDirty = true;
-                             if (UIManager* ui = GetOwnerManager())
-                             {
-                                 ui->EnqueueVirtualizationWork(this,
-                                                               [](UIElement* ctx, UIManager& /*ui*/, VirtualizationCoordinator::Reason /*reason*/)
-                                                               {
-                                                                   static_cast<TreeView*>(ctx)->UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-                                                               },
-                                                               VirtualizationCoordinator::Reason::DataChanged);
-                             }
-                             else
-                             {
-                                 this->UpdateVirtualization(VirtualizationCoordinator::Reason::DataChanged);
-                             }
+                             EnqueueDataChangedPass();
                          });
     }
 
@@ -1784,6 +1839,11 @@ void TreeView::RefreshFromProvider()
 
 void TreeView::OnEvent(UIEvent& e)
 {
+    // The press captured the pointer, so the release or the cancel that ends a drag from this tree
+    // comes here also when no window router sends the end of the drag.
+    if ((e.Id == kEventMouseUp || e.Id == kEventMouseCancel) && m_MovingId != 0)
+        SetMovingRow(0);
+
     if (e.Id == kEventKeyDown && m_Selection && m_Provider)
     {
         // Only react to keyboard input when the tree itself owns focus.
@@ -2127,6 +2187,16 @@ void TreeView::OnEvent(UIEvent& e)
         }
     }
 
+    // A cancelled press ends every gesture with no selection commit, no activation and no drag.
+    if (e.Id == kEventMouseCancel && (m_DragCandidate || m_IconDragging || m_LockDragging))
+    {
+        EndRowPress();
+        EndIconDrag();
+        EndLockDrag();
+        e.Stop();
+        return;
+    }
+
     // Drag gesture handling (row drags). This runs only when we captured the mouse on mousedown.
     if (m_DragCandidate && !m_IconDragging && !m_LockDragging)
     {
@@ -2149,19 +2219,15 @@ void TreeView::OnEvent(UIEvent& e)
                             UI::Interaction::DragSessionContext ctx{};
                             ctx.SourceWidgetId = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(this));
 
-                            // The pressed row was already given a transient highlight on mouse-down
-                            // (select-on-up trees only — m_DragHighlightActive is never set elsewhere).
-                            // Persist it through the drag and clear it when the drag ends: a reorder
-                            // commits the real selection; an EntityField drop reverts to the prior one.
-                            if (m_DragHighlightActive)
-                            {
-                                ctx.OnDragEnded = [this, life = std::weak_ptr<int>(m_LifeToken)]() {
-                                    if (life.expired())
-                                        return; // TreeView (and its window/UIManager) destroyed mid-drag
-                                    ClearDragHighlight();
-                                };
-                            }
+                            // The press highlight (select-on-up trees) and the moving mark on the
+                            // source row hold through the drag and end with it.
+                            ctx.OnDragEnded = [this, life = std::weak_ptr<int>(m_LifeToken)]() {
+                                if (life.expired())
+                                    return; // TreeView (and its window/UIManager) destroyed mid-drag
+                                EndDragSource();
+                            };
                             dd->BeginDrag(std::move(payload), ctx);
+                            SetMovingRow(draggedId);
                             beganDrag = true;
                         }
                     }
@@ -2245,13 +2311,7 @@ void TreeView::OnEvent(UIEvent& e)
                 }
             }
 
-            m_DragCandidate = false;
-            m_DragCandidateId = 0;
-            m_PendingCollapseToSingleId = 0;
-            m_PendingSelectId = 0;
-            m_PendingRenameRequest = false;
-            // Safety: a non-drag release that didn't commit must not leave a press-highlight stuck.
-            ClearDragHighlight();
+            EndRowPress();
             e.Stop();
             return;
         }
@@ -2310,9 +2370,9 @@ void TreeView::OnEvent(UIEvent& e)
                 
                 // Found a row with mouse over its icon - set to target state if not already applied
                 const TreeId id = slot.boundId;
-                if (m_IconAppliedInCurrentDrag.find(id) == m_IconAppliedInCurrentDrag.end())
+                if (!m_IconAppliedInCurrentDrag.Contains(id))
                 {
-                    m_IconAppliedInCurrentDrag.insert(id);
+                    m_IconAppliedInCurrentDrag.Insert(id);
                     if (explicitIconTarget)
                         explicitIconTarget->AddClass(kIconHoverPreviewSuppressedClass);
                     m_OnIconStateSet(id, m_IconDragTargetState, slot.row);
@@ -2327,8 +2387,7 @@ void TreeView::OnEvent(UIEvent& e)
         
         if (e.Id == kEventMouseUp)
         {
-            m_IconDragging = false;
-            m_IconAppliedInCurrentDrag.clear();
+            EndIconDrag();
             e.Stop();
             return;
         }
@@ -2359,9 +2418,9 @@ void TreeView::OnEvent(UIEvent& e)
                     continue;
 
                 const TreeId id = slot.boundId;
-                if (m_LockAppliedInCurrentDrag.find(id) == m_LockAppliedInCurrentDrag.end())
+                if (!m_LockAppliedInCurrentDrag.Contains(id))
                 {
-                    m_LockAppliedInCurrentDrag.insert(id);
+                    m_LockAppliedInCurrentDrag.Insert(id);
                     m_OnLockStateSet(id, m_LockDragTargetState, slot.row);
                     if (slot.lock)
                     {
@@ -2381,8 +2440,7 @@ void TreeView::OnEvent(UIEvent& e)
 
         if (e.Id == kEventMouseUp)
         {
-            m_LockDragging = false;
-            m_LockAppliedInCurrentDrag.clear();
+            EndLockDrag();
             e.Stop();
             return;
         }
@@ -2402,6 +2460,7 @@ bool TreeView::HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out
     UIElement* bestRow = nullptr;
     TreeId bestId = 0;
     int bestDepth = 0;
+    int bestIndex = -1;
     float bestRowY = 0.0f;
     float bestRowH = 0.0f;
 
@@ -2443,6 +2502,7 @@ bool TreeView::HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out
             bestRow = slot.row;
             bestId = slot.boundId;
             bestDepth = slot.boundDepth;
+            bestIndex = slot.boundIndex;
             bestRowY = ry;
             bestRowH = rh;
         }
@@ -2459,14 +2519,14 @@ bool TreeView::HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out
     {
         if (x >= tx && x < tx + tw && y >= ty && y < ty + th)
         {
-            if (haveFirst && y < firstY)
+            if (m_DropsBetweenRows && haveFirst && y < firstY)
             {
                 out.TargetId = firstId;
                 out.Location = UI::Interaction::DropLocation::BeforeItem;
                 out.IndentDepth = firstDepth;
                 return true;
             }
-            if (haveLast && y >= lastY + lastH)
+            if (m_DropsBetweenRows && haveLast && y >= lastY + lastH)
             {
                 out.TargetId = lastId;
                 out.Location = UI::Interaction::DropLocation::AfterItem;
@@ -2481,7 +2541,8 @@ bool TreeView::HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out
         return false;
     }
 
-    const float band = bestRowH * 0.25f;
+    // Without drops between rows the whole row is the row itself.
+    const float band = m_DropsBetweenRows ? bestRowH * 0.25f : 0.0f;
     UI::Interaction::DropLocation loc = UI::Interaction::DropLocation::OnItem;
     if (y < bestRowY + band)
         loc = UI::Interaction::DropLocation::BeforeItem;
@@ -2491,7 +2552,61 @@ bool TreeView::HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out
     out.TargetId = bestId;
     out.Location = loc;
     out.IndentDepth = bestDepth;
+    out.ItemTop = bestRowY;
+    out.ItemBottom = bestRowY + bestRowH;
+    out.HasItemSpan = true;
+    // The gap under an open row is the gap before its first child, so the line stays at the pointer.
+    const int firstChild = loc == UI::Interaction::DropLocation::AfterItem ? FirstShownChildIndex(bestIndex) : -1;
+    if (firstChild >= 0)
+    {
+        out.TargetId = m_Flat[static_cast<size_t>(firstChild)].id;
+        out.Location = UI::Interaction::DropLocation::BeforeItem;
+        out.IndentDepth = m_Flat[static_cast<size_t>(firstChild)].depth;
+    }
     return true;
+}
+
+float TreeView::RowLeadingPx(int depth) const
+{
+    return kRowLeadingPaddingPx + std::round(static_cast<float>(depth) * m_ChildIndentPx);
+}
+
+int TreeView::FirstShownChildIndex(int flatIndex) const
+{
+    // A row's shown children follow it in m_Flat, one level deeper.
+    const int next = flatIndex + 1;
+    if (flatIndex < 0 || next >= static_cast<int>(m_Flat.size()))
+        return -1;
+    return m_Flat[static_cast<size_t>(next)].depth > m_Flat[static_cast<size_t>(flatIndex)].depth ? next : -1;
+}
+
+TreeView::DropLine TreeView::DropLineAt(const UIElement& row, const UIElement& foldout, int flatIndex,
+                                        const UI::Interaction::DropHit& hit) const
+{
+    DropLine line{};
+    const bool indexed = flatIndex >= 0 && flatIndex < static_cast<int>(m_Flat.size());
+    line.Top = row.GetLayoutY();
+    if (hit.Location == UI::Interaction::DropLocation::AfterItem)
+    {
+        // Only a row with no children shown takes a drop after it (HitTestDropTarget), so the line is at
+        // its bottom. Rows sit at their index times the row height, rounded (BindRow).
+        const long spanPx = std::lround(static_cast<float>(flatIndex + 1) * m_RowHeight) -
+                            std::lround(static_cast<float>(flatIndex) * m_RowHeight);
+        line.Top += static_cast<float>(spanPx);
+    }
+    // The line starts under the icons of the rows at the landing depth.
+    const int rowDepth = indexed ? m_Flat[static_cast<size_t>(flatIndex)].depth : hit.IndentDepth;
+    line.Left = ContentLeftAfterFoldout(row, foldout) + RowLeadingPx(hit.IndentDepth) - RowLeadingPx(rowDepth);
+    line.Right = row.GetLayoutX() + row.GetLayoutWidth();
+    if (const UIElement* clip = m_Scroll ? m_Scroll->GetClipViewport() : nullptr)
+        line.Right = std::min(line.Right, clip->GetLayoutX() + clip->GetLayoutWidth());
+    return line;
+}
+
+void TreeView::AutoScrollDuringDrag(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed)
+{
+    if (m_Scroll)
+        m_Scroll->ScrollTowardPointerNearEdge(pointer, elapsed);
 }
 
 UI::Interaction::DropFeedback TreeView::CanDrop(const UI::Interaction::DropRequest& request) const
@@ -2579,7 +2694,7 @@ void TreeView::SetDropPreview(const UI::Interaction::DropPreviewState& state)
         {
             auto ind = std::make_unique<UIElement>();
             ind->SetId("tree-drop-indicator");
-            ind->AddClass("tree-drop-indicator");
+            ind->AddClass(kDropIndicatorClass);
             ind->Style()
                 .Set(Style::Position, PositionType::Absolute)
                 .Set(Style::PointerEvents, false)
@@ -2588,31 +2703,31 @@ void TreeView::SetDropPreview(const UI::Interaction::DropPreviewState& state)
             root->AddChild(std::move(ind));
         }
 
-        // Find target row rect.
-        float yLine = 0.0f;
-        float x0 = GetLayoutX();
-        float w = GetLayoutWidth();
+        DropLine line{GetLayoutX(), 0.0f, GetLayoutX() + GetLayoutWidth()};
         for (const auto& slot : m_RowPool)
         {
-            if (!slot.row || slot.boundId != state.Hit.TargetId)
+            if (!slot.row || !slot.toggle || slot.boundId != state.Hit.TargetId)
                 continue;
-            const float ry = slot.row->GetLayoutY();
-            const float rh = slot.row->GetLayoutHeight();
-            yLine = (state.Hit.Location == UI::Interaction::DropLocation::BeforeItem) ? ry : (ry + rh);
+            line = DropLineAt(*slot.row, *slot.toggle, slot.boundIndex, state.Hit);
             break;
         }
 
-        const uint32_t color = state.Allowed ? 0xE600C8FFu : 0xE6FF5050u; // rgba(0,200,255,0.9) / rgba(255,80,80,0.9)
+        if (state.Allowed)
+            m_DropIndicator->RemoveClass(kDropIndicatorRefusedClass);
+        else
+            m_DropIndicator->AddClass(kDropIndicatorRefusedClass);
+        // The line is drawn over the root, so a gap outside the rows in view draws none.
+        const UIElement* clip = m_Scroll ? m_Scroll->GetClipViewport() : nullptr;
+        const bool inView =
+            !clip || (line.Top >= clip->GetLayoutY() && line.Top <= clip->GetLayoutY() + clip->GetLayoutHeight());
         m_DropIndicator->Style()
             .Set(Style::Position, PositionType::Absolute)
             .Set(Style::PointerEvents, false)
             .Set(Style::ZIndex, 9000)
-            .Set(Style::PositionLeft, StyleLength::Px(x0))
-            .Set(Style::PositionTop, StyleLength::Px(yLine))
-            .Set(Style::Width, StyleLength::Px(w))
-            .Set(Style::Height, StyleLength::Px(2.0f))
-            .Set(Style::BackgroundColor, color)
-            .Set(Style::Display, DisplayMode::Block);
+            .Set(Style::PositionLeft, StyleLength::Px(line.Left))
+            .Set(Style::PositionTop, StyleLength::Px(line.Top))
+            .Set(Style::Width, StyleLength::Px(std::max(0.0f, line.Right - line.Left)))
+            .Set(Style::Display, inView ? DisplayMode::Block : DisplayMode::None);
     }
     else
     {
@@ -2625,28 +2740,30 @@ void TreeView::SetDropPreview(const UI::Interaction::DropPreviewState& state)
 
 void TreeView::UpdateDropPreviewClasses()
 {
-    // Highlight the hovered target row for OnItem drops.
-    const bool showOnto = m_DropPreview.Visible && (m_DropPreview.Hit.Location == UI::Interaction::DropLocation::OnItem);
     for (auto& slot : m_RowPool)
     {
-        if (!slot.row || slot.boundId == 0)
-            continue;
-        slot.row->RemoveClass("drop-onto-valid");
-        slot.row->RemoveClass("drop-onto-invalid");
-        if (showOnto && slot.boundId == static_cast<TreeId>(m_DropPreview.Hit.TargetId))
-        {
-            slot.row->AddClass(m_DropPreview.Allowed ? "drop-onto-valid" : "drop-onto-invalid");
-        }
+        if (slot.row && slot.boundId != 0)
+            UpdateRowDragClasses(*slot.row, slot.boundId);
     }
+}
+
+void TreeView::UpdateRowDragClasses(UIElement& row, TreeId id)
+{
+    const bool dropOnto = id != 0 && m_DropPreview.Visible &&
+                          m_DropPreview.Hit.Location == UI::Interaction::DropLocation::OnItem &&
+                          id == static_cast<TreeId>(m_DropPreview.Hit.TargetId);
+    UIUtil::SetClassPresent(row, kDropOntoAllowedClass, dropOnto && m_DropPreview.Allowed);
+    UIUtil::SetClassPresent(row, kDropOntoRefusedClass, dropOnto && !m_DropPreview.Allowed);
+    UIUtil::SetClassPresent(row, kMovingRowClass, IsRowMoving(id) && !dropOnto);
 }
 
 void TreeView::SetExpanded(TreeId id, bool expanded)
 {
     const bool was = IsExpanded(id);
     if (expanded)
-        m_Expanded.insert(id);
+        m_Expanded.Insert(id);
     else
-        m_Expanded.erase(id);
+        m_Expanded.Erase(id);
     const bool now = IsExpanded(id);
     if (was != now)
         m_FlatDirty = true;
@@ -2656,7 +2773,7 @@ void TreeView::SetExpanded(TreeId id, bool expanded)
 
 void TreeView::ClearExpansionState()
 {
-    m_Expanded.clear();
+    m_Expanded.Clear();
     m_FlatDirty = true;
 }
 

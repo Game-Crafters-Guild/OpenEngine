@@ -1,0 +1,9 @@
+<!-- FarFormList (Apps/Editor/Include/Inspectors/FarRepresentation/FarForm/FarFormList.h): the count and the limit, a
+     notice for each kind of placement that has no far form with a button that selects one, one row per far form,
+     and the selected far form's view. The ids are the contract with FarFormList.cpp. -->
+<UIElement class="far-form-list-body">
+  <Label id="far-form-list-count" class="inspector-text" />
+  <UIElement id="far-form-list-notices" class="far-form-list-notices" />
+  <UIElement id="far-form-list-rows" class="far-form-list" />
+  <UIElement id="far-form-list-view" class="far-form-list-view" />
+</UIElement>

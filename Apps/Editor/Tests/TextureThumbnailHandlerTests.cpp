@@ -9,6 +9,10 @@
 #include "Image/Encode.h"
 #include "Image/ImageHeader.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "LogCapture.h"
+#include "Logger/Logger.h"
+#include "ScopedReadOnlyFile.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -20,10 +24,15 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
-#include <string>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#include <cstdio>
+#include <share.h>
+#endif
 
 using GameEngine::TextureThumbnailHandler;
 
@@ -125,6 +134,18 @@ struct ReadyRecorder
         return Results.empty();
     }
 
+    // For "a declined source is answered from its decline" assertions: one answer is here when the
+    // request returns, given on the calling thread (no job ran), and no second one comes within the
+    // window StaysSilent waits.
+    bool AnsweredOnceAtOnce(std::chrono::milliseconds window = std::chrono::milliseconds(750))
+    {
+        std::unique_lock<std::mutex> lock(Mutex);
+        if (Results.size() != 1 || Threads[0] != std::this_thread::get_id())
+            return false;
+        Cv.wait_for(lock, window, [&] { return Results.size() > 1; });
+        return Results.size() == 1;
+    }
+
     size_t Count()
     {
         std::lock_guard<std::mutex> lock(Mutex);
@@ -183,6 +204,33 @@ void AgeSourcePastCache(const std::filesystem::path& path)
     const auto now = std::filesystem::file_time_type::clock::now();
     std::filesystem::last_write_time(path, now + std::chrono::seconds(5), ec);
 }
+
+#if defined(_WIN32)
+// Holds a file open without sharing so Windows denies replacing it while the scope lives,
+// matching an antivirus scanner, indexer, or preview pane holding a thumbnail cache file.
+class ScopedExclusiveFileHold
+{
+public:
+    explicit ScopedExclusiveFileHold(const std::filesystem::path& file)
+        : m_Handle(_wfsopen(file.c_str(), L"rb", _SH_DENYRW))
+    {
+    }
+
+    ~ScopedExclusiveFileHold()
+    {
+        if (m_Handle != nullptr)
+            std::fclose(m_Handle);
+    }
+
+    ScopedExclusiveFileHold(const ScopedExclusiveFileHold&) = delete;
+    ScopedExclusiveFileHold& operator=(const ScopedExclusiveFileHold&) = delete;
+
+    bool IsOpen() const { return m_Handle != nullptr; }
+
+private:
+    std::FILE* m_Handle = nullptr;
+};
+#endif
 
 } // namespace
 
@@ -266,9 +314,9 @@ TEST(TextureThumbnailHandler, WarmCacheAnswersSynchronously)
     EXPECT_EQ(warm.Threads[0], std::this_thread::get_id());
 }
 
-// A source already no larger than a thumbnail is declined outright. Copying it
-// at its own resolution would spend a decode and a second file on disk to
-// produce nothing smaller; the service's fallback serves the source for free.
+// A source already no larger than a thumbnail is verified decodable once and
+// declined without writing a cache file, so the service serves the source itself
+// and repeats run no decode.
 TEST(TextureThumbnailHandler, SubThumbnailSizeSourceIsDeclinedNotReEncoded)
 {
     const auto root = MakeTempRoot("small");
@@ -283,7 +331,7 @@ TEST(TextureThumbnailHandler, SubThumbnailSizeSourceIsDeclinedNotReEncoded)
     const uint64_t decodesBefore = TextureThumbnailHandler::GetDecodeAttemptCount();
 
     // The requester is answered with empty, which the service turns into the
-    // raw source path — but no decode ran and no cache file was written.
+    // raw source path — verified once, with no cache file written.
     ReadyRecorder recorder;
     const std::string immediate = handler.GetOrRequest(source, 128, recorder.Callback(), false);
     EXPECT_TRUE(immediate.empty());
@@ -292,13 +340,17 @@ TEST(TextureThumbnailHandler, SubThumbnailSizeSourceIsDeclinedNotReEncoded)
 
     EXPECT_FALSE(std::filesystem::exists(
         cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source)));
-    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore);
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
 
-    // And the verdict sticks, so browsing back does not re-read the file.
+    // And the verdict sticks, so browsing back does not re-read the file: a repeat is answered as the
+    // first request was, at once, from the verdict.
     EXPECT_TRUE(handler.AllowsRawSourceFallback(source));
+    EXPECT_FALSE(handler.IsUndecodable(source));
     ReadyRecorder repeat;
     handler.GetOrRequest(source, 128, repeat.Callback(), false);
-    EXPECT_TRUE(repeat.StaysSilent());
+    ASSERT_TRUE(repeat.AnsweredOnceAtOnce());
+    EXPECT_TRUE(repeat.Results[0].empty());
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
 }
 
 // A source at exactly the thumbnail size is on the declining side of the same
@@ -417,8 +469,136 @@ TEST(TextureThumbnailHandler, UndecodableContentFailsOnceAndIsNotRetried)
     ReadyRecorder second;
     const std::string immediate = handler.GetOrRequest(source, 128, second.Callback(), false);
     EXPECT_TRUE(immediate.empty());
-    // A retry would re-decode and answer (with empty) a second time.
-    EXPECT_TRUE(second.StaysSilent());
+    // Answered at once from the decline; a retry would answer from a job.
+    ASSERT_TRUE(second.AnsweredOnceAtOnce());
+    EXPECT_TRUE(second.Results[0].empty());
+}
+
+// A file whose content is not a decodable image (garbage text or an unsupported
+// container such as WebP under a .png name) declines with one warning naming the
+// file and the reason, and repeats emit no further warning.
+TEST(TextureThumbnailHandler, InvalidHeaderLogsOneWarningWithReasonAndDoesNotRepeat)
+{
+    const auto root = MakeTempRoot("invalid-header-warn");
+    const auto garbage = root / "Assets" / "garbage.png";
+    const auto webpAsPng = root / "Assets" / "photo.png";
+    const auto cacheRoot = root / ".Editor" / "Thumbnails";
+    WriteBytes(garbage, "this is not a PNG at all");
+    WriteBytes(webpAsPng, std::string("RIFF\x10\x00\x00\x00WEBPVP8 \x00\x00\x00\x00", 20));
+
+    HandlerHarness harness;
+    TextureThumbnailHandler& handler = harness.Handler;
+    handler.SetCacheRoot(cacheRoot);
+
+    const std::string garbageUtf8 = GameEngine::PathToUtf8(garbage);
+    const std::string webpUtf8 = GameEngine::PathToUtf8(webpAsPng);
+    std::vector<std::string> warnings;
+    const GameEngine::TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
+
+    ReadyRecorder firstGarbage;
+    handler.GetOrRequest(garbage, 128, firstGarbage.Callback(), false);
+    ASSERT_TRUE(firstGarbage.WaitForCount(1));
+    EXPECT_TRUE(firstGarbage.Results[0].empty());
+    EXPECT_FALSE(handler.AllowsRawSourceFallback(garbage));
+
+    ReadyRecorder firstWebp;
+    handler.GetOrRequest(webpAsPng, 128, firstWebp.Callback(), false);
+    ASSERT_TRUE(firstWebp.WaitForCount(1));
+    EXPECT_TRUE(firstWebp.Results[0].empty());
+    EXPECT_FALSE(handler.AllowsRawSourceFallback(webpAsPng));
+
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, garbageUtf8), 1u);
+    const std::string garbageWarning = GameEngine::TestLog::FirstLineContaining(warnings, garbageUtf8);
+    EXPECT_NE(garbageWarning.find("header"), std::string::npos) << garbageWarning;
+
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, webpUtf8), 1u);
+    const std::string webpWarning = GameEngine::TestLog::FirstLineContaining(warnings, webpUtf8);
+    EXPECT_NE(webpWarning.find("WebP"), std::string::npos) << webpWarning;
+
+    // Repeated polls answer from the cached decline with no extra warnings.
+    for (int poll = 0; poll < 3; ++poll)
+    {
+        ReadyRecorder repeatGarbage;
+        handler.GetOrRequest(garbage, 128, repeatGarbage.Callback(), false);
+        ASSERT_TRUE(repeatGarbage.AnsweredOnceAtOnce());
+        EXPECT_TRUE(repeatGarbage.Results[0].empty());
+
+        ReadyRecorder repeatWebp;
+        handler.GetOrRequest(webpAsPng, 128, repeatWebp.Callback(), false);
+        ASSERT_TRUE(repeatWebp.AnsweredOnceAtOnce());
+        EXPECT_TRUE(repeatWebp.Results[0].empty());
+    }
+
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, garbageUtf8), 1u);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, webpUtf8), 1u);
+}
+
+// A small image (within the thumbnail long edge) whose header reads validly but whose
+// pixel payload cannot be decoded must be declined as undecodable with one warning
+// rather than handed back as a raw-source stand-in that paints an empty box.
+TEST(TextureThumbnailHandler, SmallImageWithValidHeaderAndCorruptPixelsIsDeclinedWithOneWarning)
+{
+    const auto root = MakeTempRoot("small-corrupt-pixels");
+    const auto source = root / "Assets" / "small-corrupt.png";
+    const auto cacheRoot = root / ".Editor" / "Thumbnails";
+
+    // Build a valid 64x64 PNG, then truncate it inside its IDAT payload so the header
+    // still parses cleanly while pixel decoding fails.
+    ASSERT_TRUE(WriteTestPng(source, 64, 64));
+    {
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream in(source, std::ios::binary);
+            ASSERT_TRUE(in);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        ASSERT_GT(bytes.size(), 80u);
+        bytes.resize(bytes.size() / 2);
+        std::ofstream out(source, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(out.good());
+    }
+    const ImageSize headerSize = ReadPngSize(source);
+    ASSERT_TRUE(headerSize.Valid);
+    ASSERT_EQ(headerSize.Width, 64);
+    ASSERT_EQ(headerSize.Height, 64);
+
+    HandlerHarness harness;
+    TextureThumbnailHandler& handler = harness.Handler;
+    handler.SetCacheRoot(cacheRoot);
+
+    const std::string sourceUtf8 = GameEngine::PathToUtf8(source);
+    std::vector<std::string> warnings;
+    const GameEngine::TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
+
+    ReadyRecorder tile;
+    handler.GetOrRequest(source, 64, tile.Callback(), false);
+    ASSERT_TRUE(tile.WaitForCount(1));
+    EXPECT_TRUE(tile.Results[0].empty());
+    EXPECT_FALSE(handler.AllowsRawSourceFallback(source))
+        << "a corrupt small image must not fall back to its undecodable raw source";
+
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, sourceUtf8), 1u);
+    const std::string firstWarning = GameEngine::TestLog::FirstLineContaining(warnings, sourceUtf8);
+    EXPECT_NE(firstWarning.find("could not be decoded: "), std::string::npos) << firstWarning;
+
+    // A repeated tile poll answers from the decline without logging again.
+    ReadyRecorder tileRepeat;
+    handler.GetOrRequest(source, 64, tileRepeat.Callback(), false);
+    ASSERT_TRUE(tileRepeat.AnsweredOnceAtOnce());
+    EXPECT_TRUE(tileRepeat.Results[0].empty());
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, sourceUtf8), 1u);
+
+    // Inline image requests also refuse to return the corrupt raw source.
+    ReadyRecorder inlineImage;
+    handler.GetOrRequestInlineImage(source, inlineImage.Callback());
+    ASSERT_TRUE(inlineImage.WaitForCount(1));
+    EXPECT_TRUE(inlineImage.Results[0].empty())
+        << "an inline image request must not return an undecodable small source";
 }
 
 // With no project open there is no cache root; the handler must decline rather
@@ -600,6 +780,12 @@ TEST(TextureThumbnailHandler, AnInlineImageIsCachedAtItsOwnSizeBesideTheTile)
     handler.GetOrRequestInlineImage(small, smallImage.Callback());
     ASSERT_TRUE(smallImage.WaitForCount(1));
     EXPECT_EQ(smallImage.Results[0], small.generic_string()) << "a source no larger than the copy is shown as it is";
+
+    // The same request again is answered from the decline, once.
+    ReadyRecorder smallAgain;
+    handler.GetOrRequestInlineImage(small, smallAgain.Callback());
+    ASSERT_TRUE(smallAgain.AnsweredOnceAtOnce()) << "answers: " << smallAgain.Count();
+    EXPECT_EQ(smallAgain.Results[0], small.generic_string());
 }
 
 // A cache entry older than its source is stale. The editor's other thumbnail
@@ -641,6 +827,243 @@ TEST(TextureThumbnailHandler, EditedSourceInvalidatesTheCachedThumbnail)
     EXPECT_EQ(size.Height, TextureThumbnailHandler::kThumbLongEdge);
 }
 
+// A stale read-only cache file cannot be replaced: decline this source revision
+// instead of serving the stale file, clean up the temp file, log one warning
+// with the file and fix, and do not warn again on repeat requests.
+TEST(TextureThumbnailHandler, ReadOnlyStaleCacheDeclinesWithoutServingStaleOrRepeatingWarning)
+{
+    const auto root = MakeTempRoot("readonly-stale");
+    const auto source = root / "Assets" / "edited.png";
+    const auto cacheRoot = root / ".Editor" / "Thumbnails";
+    ASSERT_TRUE(WriteTestPng(source, 1024, 512));
+
+    HandlerHarness harness;
+    TextureThumbnailHandler& handler = harness.Handler;
+    handler.SetCacheRoot(cacheRoot);
+
+    ReadyRecorder initial;
+    handler.GetOrRequest(source, 128, initial.Callback(), false);
+    ASSERT_TRUE(initial.WaitForCount(1));
+
+    const auto cached = cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source);
+    ASSERT_TRUE(std::filesystem::exists(cached));
+    const auto cachedTimeBefore = std::filesystem::last_write_time(cached);
+
+    // Keep the stale file read-only while the source is edited to a new shape.
+    const GameEngine::TestUtils::ScopedReadOnlyFile readOnly(cached);
+    ASSERT_TRUE(WriteTestPng(source, 512, 1024));
+    AgeSourcePastCache(source);
+
+    const std::string cachedUtf8 = GameEngine::PathToUtf8(cached);
+    std::vector<std::string> warnings;
+    const GameEngine::TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
+    const uint64_t decodesBefore = TextureThumbnailHandler::GetDecodeAttemptCount();
+
+    ReadyRecorder updated;
+    const std::string immediate = handler.GetOrRequest(source, 128, updated.Callback(), false);
+    EXPECT_TRUE(immediate.empty()) << "a stale cache must not be served";
+    ASSERT_TRUE(updated.WaitForCount(1));
+    EXPECT_TRUE(updated.Results[0].empty()) << "a refused publish must not report the stale file as written";
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
+    EXPECT_FALSE(handler.AllowsRawSourceFallback(source));
+
+    for (const auto& entry : std::filesystem::directory_iterator(cacheRoot))
+        EXPECT_NE(entry.path().extension(), ".tmp") << GameEngine::PathToUtf8(entry.path());
+
+    const ImageSize staleSize = ReadPngSize(cached);
+    ASSERT_TRUE(staleSize.Valid);
+    EXPECT_EQ(staleSize.Width, TextureThumbnailHandler::kThumbLongEdge);
+    EXPECT_EQ(staleSize.Height, TextureThumbnailHandler::kThumbLongEdge / 2);
+    EXPECT_EQ(std::filesystem::last_write_time(cached), cachedTimeBefore);
+
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, cachedUtf8), 1u);
+    const std::string firstWarning = GameEngine::TestLog::FirstLineContaining(warnings, cachedUtf8);
+    EXPECT_NE(firstWarning.find("read-only"), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find("Make it writable"), std::string::npos) << firstWarning;
+
+    ReadyRecorder repeat;
+    const std::string repeatImmediate = handler.GetOrRequest(source, 128, repeat.Callback(), false);
+    EXPECT_TRUE(repeatImmediate.empty());
+    ASSERT_TRUE(repeat.AnsweredOnceAtOnce());
+    EXPECT_TRUE(repeat.Results[0].empty());
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, cachedUtf8), 1u)
+        << "a repeat request must not log a second warning";
+}
+
+// Once a read-only cache file is made writable again, the next request drops the
+// CacheUnwritable decline and regenerates the fresh thumbnail without editing the source.
+TEST(TextureThumbnailHandler, ReadOnlyStaleCacheRecoversOnceWritableAgain)
+{
+    const auto root = MakeTempRoot("readonly-recover");
+    const auto source = root / "Assets" / "edited.png";
+    const auto cacheRoot = root / ".Editor" / "Thumbnails";
+    ASSERT_TRUE(WriteTestPng(source, 1024, 512));
+
+    HandlerHarness harness;
+    TextureThumbnailHandler& handler = harness.Handler;
+    handler.SetCacheRoot(cacheRoot);
+
+    ReadyRecorder initial;
+    handler.GetOrRequest(source, 128, initial.Callback(), false);
+    ASSERT_TRUE(initial.WaitForCount(1));
+
+    const auto cached = cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source);
+    ASSERT_TRUE(std::filesystem::exists(cached));
+
+    ASSERT_TRUE(WriteTestPng(source, 512, 1024));
+    AgeSourcePastCache(source);
+
+    const std::string cachedUtf8 = GameEngine::PathToUtf8(cached);
+    std::vector<std::string> warnings;
+    const GameEngine::TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
+    const uint64_t decodesBefore = TextureThumbnailHandler::GetDecodeAttemptCount();
+
+    {
+        const GameEngine::TestUtils::ScopedReadOnlyFile readOnly(cached);
+
+        ReadyRecorder declined;
+        handler.GetOrRequest(source, 128, declined.Callback(), false);
+        ASSERT_TRUE(declined.WaitForCount(1));
+        EXPECT_TRUE(declined.Results[0].empty());
+        EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
+
+        Logger::Log::Flush();
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, cachedUtf8), 1u);
+
+        ReadyRecorder stillDeclined;
+        handler.GetOrRequest(source, 128, stillDeclined.Callback(), false);
+        ASSERT_TRUE(stillDeclined.AnsweredOnceAtOnce());
+        EXPECT_TRUE(stillDeclined.Results[0].empty());
+        EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
+    }
+
+    // Write permission is restored: the next request must decode and publish the new shape.
+    ReadyRecorder recovered;
+    const std::string immediate = handler.GetOrRequest(source, 128, recovered.Callback(), false);
+    EXPECT_TRUE(immediate.empty());
+    ASSERT_TRUE(recovered.WaitForCount(1));
+    EXPECT_EQ(recovered.Results[0], cached.generic_string());
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 2);
+
+    const ImageSize freshSize = ReadPngSize(cached);
+    ASSERT_TRUE(freshSize.Valid);
+    EXPECT_EQ(freshSize.Width, TextureThumbnailHandler::kThumbLongEdge / 2);
+    EXPECT_EQ(freshSize.Height, TextureThumbnailHandler::kThumbLongEdge);
+
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(warnings, cachedUtf8), 1u);
+}
+
+// A publish failure against a non-read-only destination must return Retry rather than
+// installing a CacheUnwritable decline, so later requests succeed once the obstacle clears.
+TEST(TextureThumbnailHandler, NonReadOnlyPublishFailureRetriesInsteadOfDeclining)
+{
+    const auto root = MakeTempRoot("non-readonly-publish-fail");
+    const auto source = root / "Assets" / "edited.png";
+    const auto cacheRoot = root / ".Editor" / "Thumbnails";
+    ASSERT_TRUE(WriteTestPng(source, 1024, 512));
+
+    const auto cached = cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source);
+    std::filesystem::create_directories(cached);
+    AgeSourcePastCache(source);
+
+    HandlerHarness harness;
+    TextureThumbnailHandler& handler = harness.Handler;
+    handler.SetCacheRoot(cacheRoot);
+
+    const uint64_t decodesBefore = TextureThumbnailHandler::GetDecodeAttemptCount();
+
+    ReadyRecorder blocked;
+    handler.GetOrRequest(source, 128, blocked.Callback(), false);
+    ASSERT_TRUE(blocked.WaitForCount(1));
+    EXPECT_TRUE(blocked.Results[0].empty());
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
+
+    for (const auto& entry : std::filesystem::directory_iterator(cacheRoot))
+        EXPECT_NE(entry.path().extension(), ".tmp") << GameEngine::PathToUtf8(entry.path());
+
+    // Clear the writable obstacle without changing the source timestamp: the next request retries.
+    ASSERT_TRUE(std::filesystem::remove(cached));
+
+    ReadyRecorder retried;
+    handler.GetOrRequest(source, 128, retried.Callback(), false);
+    ASSERT_TRUE(retried.WaitForCount(1));
+    EXPECT_EQ(retried.Results[0], cached.generic_string());
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 2);
+
+    const ImageSize freshSize = ReadPngSize(cached);
+    ASSERT_TRUE(freshSize.Valid);
+    EXPECT_EQ(freshSize.Width, TextureThumbnailHandler::kThumbLongEdge);
+    EXPECT_EQ(freshSize.Height, TextureThumbnailHandler::kThumbLongEdge / 2);
+}
+
+#if defined(_WIN32)
+// A writable cache file held open by another reader (antivirus, indexer, preview) fails
+// PublishFile transiently; the handler must retry once the handle closes instead of
+// declining the source revision as CacheUnwritable.
+TEST(TextureThumbnailHandler, BusyStaleCacheFileRetriesOnceReleased)
+{
+    const auto root = MakeTempRoot("busy-stale");
+    const auto source = root / "Assets" / "edited.png";
+    const auto cacheRoot = root / ".Editor" / "Thumbnails";
+    ASSERT_TRUE(WriteTestPng(source, 1024, 512));
+
+    HandlerHarness harness;
+    TextureThumbnailHandler& handler = harness.Handler;
+    handler.SetCacheRoot(cacheRoot);
+
+    ReadyRecorder initial;
+    handler.GetOrRequest(source, 128, initial.Callback(), false);
+    ASSERT_TRUE(initial.WaitForCount(1));
+
+    const auto cached = cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source);
+    ASSERT_TRUE(std::filesystem::exists(cached));
+    const auto cachedTimeBefore = std::filesystem::last_write_time(cached);
+
+    ASSERT_TRUE(WriteTestPng(source, 512, 1024));
+    AgeSourcePastCache(source);
+
+    const uint64_t decodesBefore = TextureThumbnailHandler::GetDecodeAttemptCount();
+
+    {
+        const ScopedExclusiveFileHold hold(cached);
+        ASSERT_TRUE(hold.IsOpen());
+
+        ReadyRecorder busy;
+        handler.GetOrRequest(source, 128, busy.Callback(), false);
+        ASSERT_TRUE(busy.WaitForCount(1));
+        EXPECT_TRUE(busy.Results[0].empty());
+        EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
+
+        for (const auto& entry : std::filesystem::directory_iterator(cacheRoot))
+            EXPECT_NE(entry.path().extension(), ".tmp") << GameEngine::PathToUtf8(entry.path());
+
+        EXPECT_EQ(std::filesystem::last_write_time(cached), cachedTimeBefore);
+    }
+
+    // Handle closed: the stale file stayed intact while busy, and the same source revision
+    // now decodes and publishes the updated thumbnail.
+    const ImageSize staleSize = ReadPngSize(cached);
+    ASSERT_TRUE(staleSize.Valid);
+    EXPECT_EQ(staleSize.Width, TextureThumbnailHandler::kThumbLongEdge);
+    EXPECT_EQ(staleSize.Height, TextureThumbnailHandler::kThumbLongEdge / 2);
+
+    ReadyRecorder retried;
+    handler.GetOrRequest(source, 128, retried.Callback(), false);
+    ASSERT_TRUE(retried.WaitForCount(1));
+    EXPECT_EQ(retried.Results[0], cached.generic_string());
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 2);
+
+    const ImageSize freshSize = ReadPngSize(cached);
+    ASSERT_TRUE(freshSize.Valid);
+    EXPECT_EQ(freshSize.Width, TextureThumbnailHandler::kThumbLongEdge / 2);
+    EXPECT_EQ(freshSize.Height, TextureThumbnailHandler::kThumbLongEdge);
+}
+#endif
+
 // A source past the decode budget is refused from its header, without ever
 // allocating the image. The header is forged rather than authored: the point is
 // that the declared size decides, before any pixels are touched.
@@ -676,7 +1099,9 @@ TEST(TextureThumbnailHandler, OversizedSourceIsRefusedWithoutDecoding)
 
     ReadyRecorder repeat;
     handler.GetOrRequest(source, 128, repeat.Callback(), false);
-    EXPECT_TRUE(repeat.StaysSilent());
+    ASSERT_TRUE(repeat.AnsweredOnceAtOnce());
+    EXPECT_TRUE(repeat.Results[0].empty());
+    EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore);
 }
 
 // A decline is a verdict on one revision of a file, not on the path. Editing
@@ -697,20 +1122,23 @@ TEST(TextureThumbnailHandler, EditingADeclinedSourceReopensTheDecision)
     handler.GetOrRequest(source, 128, broken.Callback(), false);
     ASSERT_TRUE(broken.WaitForCount(1));
     EXPECT_TRUE(broken.Results[0].empty());
+    EXPECT_TRUE(handler.IsUndecodable(source));
 
     ReadyRecorder stillBroken;
     handler.GetOrRequest(source, 128, stillBroken.Callback(), false);
-    EXPECT_TRUE(stillBroken.StaysSilent()) << "the decline must hold while the file does";
+    EXPECT_TRUE(stillBroken.AnsweredOnceAtOnce()) << "the decline must hold while the file does";
 
     // The user fixes the file.
     ASSERT_TRUE(WriteTestPng(source, 1024, 1024));
     AgeSourcePastCache(source);
+    EXPECT_FALSE(handler.IsUndecodable(source)) << "a newer revision on disk reopens the verdict";
 
     ReadyRecorder fixed;
     handler.GetOrRequest(source, 128, fixed.Callback(), false);
     ASSERT_TRUE(fixed.WaitForCount(1));
     EXPECT_EQ(fixed.Results[0],
               (cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source)).generic_string());
+    EXPECT_FALSE(handler.IsUndecodable(source));
 }
 
 // Paths do not survive a project switch, so neither may the verdicts recorded
@@ -730,16 +1158,17 @@ TEST(TextureThumbnailHandler, ProjectSwitchClearsDeclinedSources)
     handler.GetOrRequest(source, 128, first.Callback(), false);
     ASSERT_TRUE(first.WaitForCount(1));
 
-    ReadyRecorder suppressed;
-    handler.GetOrRequest(source, 128, suppressed.Callback(), false);
-    ASSERT_TRUE(suppressed.StaysSilent());
+    ReadyRecorder fromDecline;
+    handler.GetOrRequest(source, 128, fromDecline.Callback(), false);
+    ASSERT_TRUE(fromDecline.AnsweredOnceAtOnce());
 
     handler.ResetForProjectSwitch();
 
-    // The verdict is gone: the same request is evaluated again and answers.
+    // The verdict is gone: the same request is evaluated again, on a job, and answers.
     ReadyRecorder afterReset;
     handler.GetOrRequest(source, 128, afterReset.Callback(), false);
-    EXPECT_TRUE(afterReset.WaitForCount(1)) << "ResetForProjectSwitch must clear declines";
+    ASSERT_TRUE(afterReset.WaitForCount(1)) << "ResetForProjectSwitch must clear declines";
+    EXPECT_NE(afterReset.Threads[0], std::this_thread::get_id()) << "answered from a decline that should be gone";
 }
 
 // Two thumbnails generated at once must not race for the same temp name, and
@@ -771,13 +1200,13 @@ TEST(TextureThumbnailHandler, ConcurrentGenerationProducesIntactCacheFiles)
     {
         const ImageSize size =
             ReadPngSize(cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source));
-        ASSERT_TRUE(size.Valid) << source.string();
+        ASSERT_TRUE(size.Valid) << GameEngine::PathToUtf8(source);
         EXPECT_EQ(size.Width, TextureThumbnailHandler::kThumbLongEdge);
     }
 
     // No temp file survived its rename.
     for (const auto& entry : std::filesystem::directory_iterator(cacheRoot))
-        EXPECT_NE(entry.path().extension(), ".tmp") << entry.path().string();
+        EXPECT_NE(entry.path().extension(), ".tmp") << GameEngine::PathToUtf8(entry.path());
 }
 
 

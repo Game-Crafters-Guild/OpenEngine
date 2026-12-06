@@ -97,6 +97,11 @@
 	background-image: url("editor:Icons/PrefabAsset.svg");
 }
 
+.asset-field-icon.icon-audio {
+	background-image: url("editor:Icons/music-note-icon@32px.svg");
+	background-image-tint: var(--ui_icon_tint_standard);
+}
+
 /* ---- Model preview (inspector; same engine texture / path as asset search thumbs) ---- */
 .asset-field-preview {
 	width: 40px;

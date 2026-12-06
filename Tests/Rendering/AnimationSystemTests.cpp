@@ -22,12 +22,14 @@
 #include "Components/Animation/SkeletonRef.h"
 #include "PhysicsECS/Components/CharacterController.h"
 #include "Components/Transform.h"
+#include "Components/Hierarchy.h"
+#include "Memory/AllocationCountScope.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "Assets/AnimationClip.h"
 #include "Assets/AssetManager.h"
 #include "Assets/ModelAsset.h"
-#include "Assets/TimelineAsset.h"
+#include "Animation/TimelineAsset.h"
 #include "Components/Animation/TimelinePlaybackState.h"
 #include "AssetCore/GUID.h"
 #include "Scripting/ScriptingABI.h"
@@ -41,6 +43,9 @@
 #include "Types/StringId.h"
 #include "EngineLogCapture.h"
 #include "StagedTestPaths.h"
+#include "ClipBonesMissingFromTheRigTests.h"
+#include "Animation/Skeleton/ClipChannelBones.h"
+#include "Types/PathUtils.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -52,6 +57,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <string_view>
 #include <variant>
 using namespace GameEngine;
 
@@ -132,7 +138,8 @@ TEST(AnimationSystemTests, SavesAndLoadsNativeAnimationClip)
     std::filesystem::remove(tempPath, ec);
 
     AnimationClip clip(GUID::Generate(), std::filesystem::path());
-    clip.SetSourceInfo("Source/Fox.glb", 2u);
+    const GUID model = GUID::Generate();
+    clip.SetSource(AssetReference(model, AssetType::Model, "Source/Fox.glb"), 2u);
     const size_t channelIndex = clip.FindOrAddChannel(7u, "Spine", AnimPath::Translation);
     ASSERT_TRUE(clip.AddKeyframe(channelIndex, 0.0f));
     ASSERT_TRUE(clip.AddKeyframe(channelIndex, 1.0f));
@@ -145,12 +152,88 @@ TEST(AnimationSystemTests, SavesAndLoadsNativeAnimationClip)
     EXPECT_EQ(loaded.GetChannels()[0].boneIndex, 7u);
     EXPECT_EQ(loaded.GetChannels()[0].targetName, "Spine");
     EXPECT_NEAR(loaded.GetDuration(), 1.0f, 1e-4f);
-    EXPECT_EQ(loaded.GetSourcePath(), std::filesystem::path("Source/Fox.glb"));
+    EXPECT_EQ(loaded.GetSourceModel().path, "Source/Fox.glb");
+    EXPECT_EQ(loaded.GetSourceModel().guid, model);
     EXPECT_EQ(loaded.GetSourceAnimationIndex(), 2u);
     ASSERT_EQ(loaded.GetChannels()[0].keys.size(), 2u);
     EXPECT_NEAR(loaded.GetChannels()[0].keys[1].translation[0], 2.5f, 1e-4f);
 
     std::filesystem::remove(tempPath, ec);
+}
+
+// A clip file names the model it was made for as an asset reference, in the form of the engine's other asset files.
+TEST(AnimationSystemTests, ClipFileNamesItsSourceModelAsAnAssetReference)
+{
+    const std::string model = GUID::Generate().ToString();
+    AnimationClip made(GUID::Generate(), std::filesystem::path());
+    const size_t channelIndex = made.FindOrAddChannel(7u, "Spine", AnimPath::Translation);
+    ASSERT_TRUE(made.AddKeyframe(channelIndex, 0.0f));
+    ASSERT_TRUE(made.AddKeyframe(channelIndex, 1.0f));
+    Vector<uint8> bytes;
+    ASSERT_TRUE(made.SaveToData(bytes));
+    std::string text(bytes.begin(), bytes.end());
+    ASSERT_EQ(text.front(), '{');
+    text.insert(1, "\"source\": {\"model\": \"[path=\\\"Models/Fox.glb\\\" guid=\\\"" + model +
+                       "\\\"]\", \"animationIndex\": 2}, ");
+
+    AnimationClip loaded(GUID::Generate(), "Fox.anim");
+    ASSERT_TRUE(loaded.LoadFromData({reinterpret_cast<const uint8*>(text.data()), text.size()}));
+    EXPECT_EQ(loaded.GetSourceAnimationIndex(), 2u);
+    Vector<uint8> saved;
+    ASSERT_TRUE(loaded.SaveToData(saved));
+    const std::string savedText(saved.begin(), saved.end());
+    EXPECT_NE(savedText.find("\"model\""), std::string::npos) << savedText;
+    EXPECT_NE(savedText.find("[path=\\\"Models/Fox.glb\\\" guid=\\\"" + model + "\\\"]"), std::string::npos)
+        << savedText;
+}
+
+// The clip reader takes any text in source.model: an empty text names no model, an id that is not a GUID gives a
+// null GUID and keeps the path, and a model named by its path alone is written and read back unchanged.
+TEST(AnimationSystemTests, ClipFileSourceModelTextThatIsEmptyGarbledOrPathOnlyLoads)
+{
+    AnimationClip made(GUID::Generate(), std::filesystem::path());
+    const size_t channelIndex = made.FindOrAddChannel(7u, "Spine", AnimPath::Translation);
+    ASSERT_TRUE(made.AddKeyframe(channelIndex, 0.0f));
+    Vector<uint8> bytes;
+    ASSERT_TRUE(made.SaveToData(bytes));
+    const std::string base(bytes.begin(), bytes.end());
+    ASSERT_EQ(base.front(), '{');
+    const auto load = [&](AnimationClip& clip, const std::string& modelText)
+    {
+        std::string text = base;
+        text.insert(1, "\"source\": {\"model\": \"" + modelText + "\", \"animationIndex\": 1}, ");
+        return clip.LoadFromData({reinterpret_cast<const uint8*>(text.data()), text.size()});
+    };
+
+    AnimationClip empty(GUID::Generate(), "Empty.anim");
+    ASSERT_TRUE(load(empty, ""));
+    EXPECT_FALSE(empty.NamesSourceModel());
+    EXPECT_EQ(empty.GetChannels().size(), 1u);
+
+    AnimationClip unterminated(GUID::Generate(), "Unterminated.anim");
+    ASSERT_TRUE(load(unterminated, "[path=\\\"Models/Fox.glb"));
+    EXPECT_FALSE(unterminated.NamesSourceModel());
+    EXPECT_EQ(unterminated.GetChannels().size(), 1u);
+
+    AnimationClip garbled(GUID::Generate(), "Garbled.anim");
+    ASSERT_TRUE(load(garbled, "[path=\\\"Models/Fox.glb\\\" guid=\\\"zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz\\\"]"));
+    EXPECT_TRUE(garbled.GetSourceModel().guid.IsNull());
+    EXPECT_EQ(garbled.GetSourceModel().path, "Models/Fox.glb");
+    EXPECT_EQ(garbled.GetChannels().size(), 1u);
+
+    AnimationClip pathOnly(GUID::Generate(), std::filesystem::path());
+    pathOnly.CopyFrom(made);
+    pathOnly.SetSource(AssetReference(GUID::Null(), AssetType::Model, "Models/Fox.glb"), 1u);
+    Vector<uint8> written;
+    ASSERT_TRUE(pathOnly.SaveToData(written));
+    AnimationClip read(GUID::Generate(), "Read.anim");
+    ASSERT_TRUE(read.LoadFromData({written.data(), written.size()}));
+    EXPECT_TRUE(read.GetSourceModel().guid.IsNull());
+    EXPECT_EQ(read.GetSourceModel().path, "Models/Fox.glb");
+    EXPECT_EQ(read.GetSourceAnimationIndex(), 1u);
+    Vector<uint8> rewritten;
+    ASSERT_TRUE(read.SaveToData(rewritten));
+    EXPECT_EQ(std::string(rewritten.begin(), rewritten.end()), std::string(written.begin(), written.end()));
 }
 
 TEST(AnimationSystemTests, SupportsAuthoringOperationsOnAnimationClip)
@@ -209,19 +292,9 @@ TEST(AnimationSystemTests, SetKeyframeTimeReSortsAndUpdatesDuration)
 }
 
 // =============================================================================
-// IsClipSkeletonGPUSafe gate tests.
-//
-// Pre-condition for all tests: a 4-bone skeleton with the names {"Hips",
-// "Spine", "End", "End"} so we exercise both unique-name and duplicate-name
-// behavior. The duplicate-name pair models the real-world FBX `_End` leaf
-// markers that broke the prior gate (resolved 1st instance, but channel
-// authored against the 2nd).
-//
-// The new gate checks `BoneNameIds[channel.boneIndex] == channel.targetNameId`
-// directly — duplicate names are NOT a problem as long as the stored index
-// points at a bone whose name hashes to the channel's target. Cross-rig
-// authoring (different bone ordering, but same names) fails because stored
-// points to a bone with a DIFFERENT name in this skeleton.
+// IsClipSkeletonGPUSafe gate tests, on a 4-bone skeleton named {"Hips", "Spine", "End", "End"}.
+// The gate accepts a channel when SkeletonData::BoneOfChannel gives its stored bone: a shared name passes when
+// the stored bone has it, and a clip made on another bone order fails.
 // =============================================================================
 
 namespace {
@@ -241,28 +314,13 @@ uint32 MakeDuplicateNameSkeleton()
     return skeletonId;
 }
 
-uint32 RegisterClipForGateTest(std::vector<AnimChannel>&& channels)
+uint32 RegisterClipForGateTest(std::vector<AnimChannel>&& channels, const char* sourcePath = "Synthetic://GateTest")
 {
     GUID g = GUID::Generate();
-    auto clip = MakeShared<AnimationClip>(g, std::filesystem::path("Synthetic://GateTest"));
+    auto clip = MakeShared<AnimationClip>(g, std::filesystem::path(sourcePath));
     clip->SetChannelsAndDurationForTest(std::move(channels), 1.0f);
     Engine::Renderer::TestHooks::SetClipCacheForTest(g, clip);
     return Engine::Renderer::ClipStore::Instance().GetIndexIfPresent(g);
-}
-
-AnimChannel MakeRotationChannelByName(uint32 boneIndex, const char* name)
-{
-    AnimChannel ch{};
-    ch.boneIndex = boneIndex;
-    ch.targetName = name;
-    ch.targetNameId = name && name[0] ? HashStringId(name) : 0u;
-    ch.path = AnimPath::Rotation;
-    ch.interp = AnimInterp::Linear;
-    AnimKeyframe k{};
-    k.rotation[3] = 1.0f;
-    k.scale[0] = k.scale[1] = k.scale[2] = 1.0f;
-    ch.keys = {k};
-    return ch;
 }
 
 } // namespace
@@ -288,6 +346,21 @@ TEST(AnimationSystemGateTests, DuplicateNameSameFBX_PassesGate)
         << "Self-consistent duplicate-name FBX clip should pass the new gate";
 }
 
+// The GPU route writes the stored bone, so the CPU route's binding must give the stored bone too.
+TEST(AnimationSystemGateTests, ANameTwoBonesShareDrivesTheStoredBoneOnBothRoutes)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    const uint32 skeletonId = MakeDuplicateNameSkeleton();
+    const uint32 clipIndex = RegisterClipForGateTest({MakeRotationChannelByName(3, "End")}); // the second "End"
+    ASSERT_NE(clipIndex, 0u);
+
+    EXPECT_TRUE(Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(skeletonId, clipIndex));
+    const auto& skeleton = *Engine::Renderer::SkeletonStore::Instance().Get(skeletonId);
+    const auto clip = Engine::Renderer::ClipStore::Instance().Get(clipIndex);
+    EXPECT_EQ(Animation::BindClipChannels(skeleton, *clip).Bones, std::vector<uint32>{3u})
+        << "the CPU route drives the bone that the GPU route drives";
+}
+
 TEST(AnimationSystemGateTests, CrossRigPositionalMismatch_FailsGate)
 {
     Engine::Renderer::TestHooks::ClearClipCacheForTest();
@@ -304,6 +377,180 @@ TEST(AnimationSystemGateTests, CrossRigPositionalMismatch_FailsGate)
 
     EXPECT_FALSE(Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(skeletonId, clipIndex))
         << "Cross-rig positional mismatch should fail the gate";
+}
+
+// The test hook makes a new system for each ask, so the other gate tests read only a cache miss.
+// This test asks one system twice for each pair: the second answer comes from the cache.
+TEST(AnimationSystemGateTests, ASecondAskOfOneSystemReturnsTheFirstAnswer)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    const uint32 skeletonId = MakeDuplicateNameSkeleton();
+    const uint32 safeClip = RegisterClipForGateTest({MakeRotationChannelByName(0, "Hips")});
+    const uint32 unsafeClip = RegisterClipForGateTest({MakeRotationChannelByName(0, "Spine")});
+    ASSERT_NE(safeClip, 0u);
+    ASSERT_NE(unsafeClip, 0u);
+    const auto* skeleton = Engine::Renderer::SkeletonStore::Instance().Get(skeletonId);
+    ASSERT_NE(skeleton, nullptr);
+    auto& clipStore = Engine::Renderer::ClipStore::Instance();
+
+    Engine::Renderer::AnimationSystem system(nullptr);
+    for (int ask = 0; ask < 2; ++ask)
+    {
+        EXPECT_TRUE(system.IsClipSkeletonGPUSafe(skeletonId, safeClip, *skeleton, clipStore.Get(safeClip).get()))
+            << "ask " << ask;
+        EXPECT_FALSE(system.IsClipSkeletonGPUSafe(skeletonId, unsafeClip, *skeleton, clipStore.Get(unsafeClip).get()))
+            << "ask " << ask;
+    }
+}
+
+// A model reload writes new bone names into the same skeleton id. One system's next ask reads the new names.
+TEST(AnimationSystemGateTests, ASkeletonWriteChangesTheAnswerOfOneSystem)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    auto& skeletons = Engine::Renderer::SkeletonStore::Instance();
+    const uint32 skeletonId = MakeDuplicateNameSkeleton();
+    const uint32 clipIndex = RegisterClipForGateTest({MakeRotationChannelByName(0, "Hips")});
+    ASSERT_NE(clipIndex, 0u);
+    auto* skeleton = skeletons.Get(skeletonId);
+    ASSERT_NE(skeleton, nullptr);
+    auto& clipStore = Engine::Renderer::ClipStore::Instance();
+    Engine::Renderer::AnimationSystem system(nullptr);
+    ASSERT_TRUE(system.IsClipSkeletonGPUSafe(skeletonId, clipIndex, *skeleton, clipStore.Get(clipIndex).get()));
+
+    skeleton->BoneNames = {"Spine", "Hips", "End", "End"};
+    skeleton->BuildBoneNameLookup();
+    skeletons.SkeletonWritten(skeletonId);
+    EXPECT_FALSE(system.IsClipSkeletonGPUSafe(skeletonId, clipIndex, *skeleton, clipStore.Get(clipIndex).get()))
+        << "bone 0 is no longer Hips: the GPU path would drive Spine";
+
+    skeleton->BoneNames = {"Hips", "Spine", "End", "End"};
+    skeleton->BuildBoneNameLookup();
+    skeletons.SkeletonWritten(skeletonId);
+    EXPECT_TRUE(system.IsClipSkeletonGPUSafe(skeletonId, clipIndex, *skeleton, clipStore.Get(clipIndex).get()))
+        << "the names match again: the pair goes back to the GPU path";
+}
+
+// A store slot takes a new clip (a model reload), or a clip changes its channels in place (a reload of its file, an edit).
+TEST(AnimationSystemGateTests, AClipWriteChangesTheAnswerOfOneSystem)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    const uint32 skeletonId = MakeDuplicateNameSkeleton();
+    const GUID guid = GUID::Generate();
+    auto clip = MakeShared<AnimationClip>(guid, std::filesystem::path("Synthetic://GateTest"));
+    clip->SetChannelsAndDurationForTest({MakeRotationChannelByName(0, "Hips")}, 1.0f);
+    ASSERT_TRUE(Engine::Renderer::TestHooks::SetClipCacheForTest(guid, clip));
+    auto& clipStore = Engine::Renderer::ClipStore::Instance();
+    const uint32 clipIndex = clipStore.GetIndexIfPresent(guid);
+    const auto* skeleton = Engine::Renderer::SkeletonStore::Instance().Get(skeletonId);
+    ASSERT_NE(skeleton, nullptr);
+    Engine::Renderer::AnimationSystem system(nullptr);
+    ASSERT_TRUE(system.IsClipSkeletonGPUSafe(skeletonId, clipIndex, *skeleton, clipStore.Get(clipIndex).get()));
+
+    // Each clip is written once: the two stamps must still differ.
+    auto replacement = MakeShared<AnimationClip>(guid, std::filesystem::path("Synthetic://GateTest"));
+    replacement->SetChannelsAndDurationForTest({MakeRotationChannelByName(0, "Spine")}, 1.0f);
+    ASSERT_TRUE(Engine::Renderer::TestHooks::SetClipCacheForTest(guid, replacement));
+    ASSERT_EQ(clipStore.GetIndexIfPresent(guid), clipIndex);
+    EXPECT_FALSE(system.IsClipSkeletonGPUSafe(skeletonId, clipIndex, *skeleton, clipStore.Get(clipIndex).get()))
+        << "the slot holds a new clip that drives Spine through bone 0, which is Hips";
+
+    replacement->SetChannelsAndDurationForTest({MakeRotationChannelByName(0, "Hips")}, 1.0f);
+    EXPECT_TRUE(system.IsClipSkeletonGPUSafe(skeletonId, clipIndex, *skeleton, clipStore.Get(clipIndex).get()))
+        << "the clip now matches the rig: the pair goes back to the GPU path";
+}
+
+// Each writer of a clip's channel list sets a new channels stamp. A key edit does not.
+namespace {
+
+Vector<uint8> EditableClipBytes()
+{
+    AnimationClip made(GUID::Generate(), std::filesystem::path());
+    made.FindOrAddChannel(1u, "Spine", AnimPath::Rotation);
+    Vector<uint8> bytes;
+    EXPECT_TRUE(made.SaveToData(bytes));
+    return bytes;
+}
+
+} // namespace
+
+TEST(AnimationClipChannelsStampTests, LoadFromDataSetsANewStamp)
+{
+    AnimationClip clip(GUID::Generate(), std::filesystem::path("Synthetic/Stamp.anim"));
+    const uint64 before = clip.GetChannelsStamp();
+    const Vector<uint8> bytes = EditableClipBytes();
+    ASSERT_TRUE(clip.LoadFromData(bytes));
+    EXPECT_NE(clip.GetChannelsStamp(), before);
+}
+
+TEST(AnimationClipChannelsStampTests, LoadFbxClipsFromDataSetsANewStampOnEachClip)
+{
+    auto clip = MakeShared<AnimationClip>(GUID::Generate(), std::filesystem::path("Synthetic/Stamp.fbx"));
+    clip->SetChannelsAndDurationForTest({MakeRotationChannelByName(0, "Hips")}, 1.0f);
+    const uint64 before = clip->GetChannelsStamp();
+    const std::vector<uint8> notFbx = {1, 2, 3, 4};
+    const std::shared_ptr<AnimationClip> clips[] = {clip};
+    AnimationClip::LoadFbxClipsFromData(notFbx, clips);
+    EXPECT_TRUE(clip->GetChannels().empty()) << "a load that fails leaves no channels";
+    EXPECT_NE(clip->GetChannelsStamp(), before);
+}
+
+TEST(AnimationClipChannelsStampTests, RestoreFromDataSetsANewStampAlsoWhenItRefuses)
+{
+    AnimationClip clip(GUID::Generate(), std::filesystem::path());
+    const uint64 before = clip.GetChannelsStamp();
+    ASSERT_TRUE(clip.RestoreFromData(EditableClipBytes()));
+    const uint64 restored = clip.GetChannelsStamp();
+    EXPECT_NE(restored, before);
+
+    const std::string notJson = "not json";
+    EXPECT_FALSE(clip.RestoreFromData(Vector<uint8>(notJson.begin(), notJson.end())));
+    EXPECT_TRUE(clip.GetChannels().empty()) << "a refused restore clears the channels";
+    EXPECT_NE(clip.GetChannelsStamp(), restored);
+}
+
+TEST(AnimationClipChannelsStampTests, CopyFromSetsANewStamp)
+{
+    AnimationClip source(GUID::Generate(), std::filesystem::path());
+    source.FindOrAddChannel(1u, "Spine", AnimPath::Rotation);
+    AnimationClip copy(GUID::Generate(), std::filesystem::path());
+    const uint64 before = copy.GetChannelsStamp();
+    copy.CopyFrom(source);
+    EXPECT_NE(copy.GetChannelsStamp(), before);
+    EXPECT_NE(copy.GetChannelsStamp(), source.GetChannelsStamp()) << "a stamp names one write of one clip";
+}
+
+TEST(AnimationClipChannelsStampTests, SetChannelsAndDurationForTestSetsANewStamp)
+{
+    AnimationClip clip(GUID::Generate(), std::filesystem::path());
+    const uint64 before = clip.GetChannelsStamp();
+    clip.SetChannelsAndDurationForTest({MakeRotationChannelByName(0, "Hips")}, 1.0f);
+    EXPECT_NE(clip.GetChannelsStamp(), before);
+}
+
+TEST(AnimationClipChannelsStampTests, FindOrAddChannelSetsANewStampWhenItAddsOrNamesAChannel)
+{
+    AnimationClip clip(GUID::Generate(), std::filesystem::path());
+    const uint64 empty = clip.GetChannelsStamp();
+    const size_t channel = clip.FindOrAddChannel(1u, "", AnimPath::Rotation);
+    const uint64 added = clip.GetChannelsStamp();
+    EXPECT_NE(added, empty);
+
+    EXPECT_EQ(clip.FindOrAddChannel(1u, "", AnimPath::Rotation), channel);
+    EXPECT_EQ(clip.GetChannelsStamp(), added) << "a find that changes nothing writes nothing";
+    ASSERT_TRUE(clip.AddKeyframe(channel, 0.0f));
+    EXPECT_EQ(clip.GetChannelsStamp(), added) << "a key edit changes no channel's bone, name or path";
+
+    EXPECT_EQ(clip.FindOrAddChannel(1u, "Spine", AnimPath::Rotation), channel);
+    EXPECT_NE(clip.GetChannelsStamp(), added) << "the unnamed channel takes the name";
+}
+
+TEST(AnimationClipChannelsStampTests, UnloadSetsANewStamp)
+{
+    AnimationClip clip(GUID::Generate(), std::filesystem::path());
+    clip.SetChannelsAndDurationForTest({MakeRotationChannelByName(0, "Hips")}, 1.0f);
+    const uint64 before = clip.GetChannelsStamp();
+    clip.Unload();
+    EXPECT_NE(clip.GetChannelsStamp(), before);
 }
 
 TEST(AnimationSystemGateTests, LegacyClipNullNameId_PassesGate)
@@ -342,6 +589,38 @@ TEST(AnimationSystemGateTests, OutOfRangeBoneIndex_FailsGate)
 
     EXPECT_FALSE(Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(skeletonId, clipIndex))
         << "Out-of-range stored boneIndex must fail the gate";
+}
+
+// A named channel with no stored bone, whose name no bone has: it finds no bone, so the GPU route refuses the pair.
+TEST(AnimationSystemGateTests, ANamedChannelThatFindsNoBoneFailsGate)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    const uint32 skeletonId = MakeDuplicateNameSkeleton();
+    AnimChannel lost = MakeRotationChannelByName(0, "Tail");
+    lost.boneIndex = UINT32_MAX;
+    const uint32 clipIndex = RegisterClipForGateTest({lost});
+    ASSERT_NE(clipIndex, 0u);
+
+    EXPECT_FALSE(Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(skeletonId, clipIndex));
+}
+
+// A skeleton with no bone names places a named channel by its stored index, on both routes.
+TEST(AnimationSystemGateTests, ANamedClipOnASkeletonWithNoBoneNamesPassesGate)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    const uint32 skeletonId = MakeDuplicateNameSkeleton();
+    auto* skeleton = Engine::Renderer::SkeletonStore::Instance().Get(skeletonId);
+    skeleton->BoneNames.assign(skeleton->BoneCount, std::string{});
+    skeleton->BuildBoneNameLookup();
+    ASSERT_EQ(skeleton->BoneNameIds.size(), skeleton->BoneCount);
+    ASSERT_TRUE(skeleton->BoneNameLookup.empty());
+    const uint32 clipIndex = RegisterClipForGateTest({MakeRotationChannelByName(2, "End")});
+    ASSERT_NE(clipIndex, 0u);
+
+    EXPECT_TRUE(Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(skeletonId, clipIndex));
+    const auto clip = Engine::Renderer::ClipStore::Instance().Get(clipIndex);
+    EXPECT_EQ(Animation::BindClipChannels(*skeleton, *clip).Bones, std::vector<uint32>{2u})
+        << "the CPU route drives the stored bone that the GPU route drives";
 }
 
 // The GPU animation kernel holds 256 bones of the joint closure (the skin's joints and their
@@ -439,6 +718,91 @@ TEST(AnimationSystemGateTests, JointClosureOverTheBoneLimitRoutesToCpuWithAWarni
         << "the warning is logged once per skeleton, not once per animation system";
 }
 
+// A clip file stores one bad bone index, and nothing names the bone. The GPU clip upload sizes
+// its per-bone tables by the largest index, so the gate refuses the clip with one warning per
+// clip, and the CPU path plays the other channels.
+TEST(AnimationSystemGateTests, StoredBoneIndexPastTheSkeletonRoutesToCpuWithAWarning)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    constexpr uint32 kCorruptBoneIndex = 0xFFFFFF00u;
+    const uint32 unnamedSkeleton = MakeFlatSkeleton(4, 4, "UnnamedRig.glb");
+    const uint32 namedSkeleton = MakeDuplicateNameSkeleton();
+
+    AnimChannel moved = MakeRotationChannelByName(0, "");
+    moved.path = AnimPath::Translation;
+    moved.keys[0].translation[0] = 1.0f;
+    AnimChannel corrupt = MakeRotationChannelByName(0, "");
+    corrupt.boneIndex = kCorruptBoneIndex;
+    const uint32 clipIndex = RegisterClipForGateTest({moved, corrupt}, "Synthetic/CorruptBoneIndex.glb");
+    ASSERT_NE(clipIndex, 0u);
+    AnimChannel atBoneCount = MakeRotationChannelByName(0, "");
+    atBoneCount.boneIndex = 4;
+    const uint32 atBoneCountClipIndex = RegisterClipForGateTest({atBoneCount}, "Synthetic/IndexAtBoneCount.glb");
+
+    std::vector<std::string> warnings;
+    bool unnamedSafe = true;
+    bool unnamedSafeAgain = true;
+    bool namedSafe = true;
+    bool atBoneCountSafe = true;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        Logger::Log::Warning("AnimationSystemGateTests sink is live");
+        unnamedSafe = Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(unnamedSkeleton, clipIndex);
+        // A second animation system asks again.
+        unnamedSafeAgain = Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(unnamedSkeleton, clipIndex);
+        namedSafe = Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(namedSkeleton, clipIndex);
+        atBoneCountSafe = Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(unnamedSkeleton, atBoneCountClipIndex);
+        Logger::Log::Flush();
+    }
+
+    ASSERT_EQ(TestLog::CountLinesContaining(warnings, "sink is live"), 1u);
+    EXPECT_FALSE(atBoneCountSafe) << "an index equal to the bone count is one past the last bone";
+    EXPECT_FALSE(unnamedSafe);
+    EXPECT_FALSE(unnamedSafeAgain);
+    EXPECT_FALSE(namedSafe) << "a channel with no name is placed by its stored index on a named skeleton too";
+    ASSERT_EQ(TestLog::CountLinesContaining(warnings, "'CorruptBoneIndex'"), 1u)
+        << "the warning is logged once per clip";
+    const std::string warning = TestLog::FirstLineContaining(warnings, "'CorruptBoneIndex'");
+    EXPECT_NE(warning.find(std::to_string(kCorruptBoneIndex)), std::string::npos) << warning;
+    EXPECT_NE(warning.find("4 bones"), std::string::npos) << warning;
+    EXPECT_NE(warning.find("CPU"), std::string::npos) << warning;
+    EXPECT_NE(warning.find("or play it on that model"), std::string::npos) << warning;
+
+    // The CPU path skips the corrupt channel and plays the other one.
+    Engine::Renderer::PoseSampleWorkspace workspace;
+    const auto clip = Engine::Renderer::ClipStore::Instance().Get(clipIndex);
+    const auto& skeleton = *Engine::Renderer::SkeletonStore::Instance().Get(unnamedSkeleton);
+    Engine::Renderer::SampleAnimationPose(skeleton, clip.get(), Animation::BindClipChannels(skeleton, *clip).Bones, 0.0f,
+                                          nullptr, nullptr, workspace);
+    ASSERT_EQ(workspace.Pose.size(), 4u);
+    EXPECT_FLOAT_EQ(workspace.Pose[0].t.x, 1.0f);
+}
+
+// A skeleton whose bones have no names has an empty name lookup, so the sampler places a named channel by its
+// stored index too. An index past the bones gets the same warning.
+TEST(AnimationSystemGateTests, NamedChannelPastASkeletonWithoutBoneNamesWarns)
+{
+    Engine::Renderer::TestHooks::ClearClipCacheForTest();
+    const uint32 skeletonId = MakeFlatSkeleton(4, 4, "NamelessRig.glb");
+    Engine::Renderer::SkeletonStore::Instance().Get(skeletonId)->BuildBoneNameLookup();
+    const uint32 clipIndex =
+        RegisterClipForGateTest({MakeRotationChannelByName(4, "Hips")}, "Synthetic/NamedChannelPastNamelessRig.glb");
+    ASSERT_NE(clipIndex, 0u);
+
+    std::vector<std::string> warnings;
+    bool safe = true;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        Logger::Log::Warning("AnimationSystemGateTests sink is live");
+        safe = Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(skeletonId, clipIndex);
+        Logger::Log::Flush();
+    }
+
+    ASSERT_EQ(TestLog::CountLinesContaining(warnings, "sink is live"), 1u);
+    EXPECT_FALSE(safe);
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "'NamedChannelPastNamelessRig'"), 1u);
+}
+
 TEST(AnimationSystemGateTests, NodesOutsideTheJointClosureDoNotCountTowardTheBoneLimit)
 {
     Engine::Renderer::TestHooks::ClearClipCacheForTest();
@@ -467,6 +831,148 @@ TEST(AnimationSystemGateTests, HierarchyDeeperThanTheLevelLimitRoutesToCpuWithAW
     EXPECT_NE(warning.find("65"), std::string::npos) << warning;
     EXPECT_NE(warning.find("64"), std::string::npos) << warning;
     EXPECT_NE(warning.find("CPU"), std::string::npos) << warning;
+}
+
+namespace {
+
+constexpr std::string_view kNoSharedBoneWarning = "shares no bone name";
+constexpr std::string_view kSomeBonesMissingWarning = "find no bone in the rig";
+constexpr std::string_view kNoBoneWarning = "finds no bone in the rig";
+constexpr std::string_view kGpuGateWarning = "stores bone index";
+
+} // namespace
+
+// No bone name of the clip is in the rig: the character keeps its bind pose and the engine says so once.
+TEST_F(ClipBonesMissingFromTheRigTests, NoSharedBoneWarnsOnceAndKeepsTheBindPose)
+{
+    const uint32 rig = MakeRig(true);
+    ASSERT_NO_FATAL_FAILURE(Play(rig, {MakeRotationChannelByName(0, "mixamorig:Hips"),
+                                       MakeRotationChannelByName(1, "mixamorig:Spine")}));
+    ASSERT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoSharedBoneWarning), 1u) << "one warning over four frames";
+    const std::string noSharedBone = TestLog::FirstLineContaining(m_Warnings, kNoSharedBoneWarning);
+    EXPECT_NE(noSharedBone.find("OtherRigWalk.anim"), std::string::npos) << noSharedBone;
+    EXPECT_NE(noSharedBone.find("KnightRig.fbx"), std::string::npos) << noSharedBone;
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kSomeBonesMissingWarning), 0u);
+    for (size_t i = 0; i < m_Pose.size(); ++i)
+        EXPECT_NEAR(m_Pose[i], m_BindPalette[i], 1e-5f) << "element " << i;
+}
+
+// Some bone names of the clip are in the rig and some are not: one warning counts and names the missing
+// channels, and the rest of the clip plays.
+TEST_F(ClipBonesMissingFromTheRigTests, SomeBonesMissingWarnsOnceAndPlaysTheRest)
+{
+    const uint32 rig = MakeRig(true);
+    ASSERT_NO_FATAL_FAILURE(
+        Play(rig, {MakeRotationChannelByName(0, "Hips"), MakeRotationChannelByName(1, "mixamorig:Spine")}));
+    ASSERT_EQ(TestLog::CountLinesContaining(m_Warnings, kSomeBonesMissingWarning), 1u) << "one warning over four frames";
+    const std::string someMissing = TestLog::FirstLineContaining(m_Warnings, kSomeBonesMissingWarning);
+    EXPECT_NE(someMissing.find("1 of its 2 bone channels"), std::string::npos) << someMissing;
+    EXPECT_NE(someMissing.find("mixamorig:Spine"), std::string::npos) << someMissing;
+    EXPECT_NE(someMissing.find("OtherRigWalk.anim"), std::string::npos) << someMissing;
+    EXPECT_NE(someMissing.find("KnightRig.fbx"), std::string::npos) << someMissing;
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoSharedBoneWarning), 0u);
+    EXPECT_GT(std::abs(m_Pose[0] - m_BindPalette[0]), 0.5f) << "the Hips channel plays";
+}
+
+// The warning names each missing bone once, however many channels it has, and names five bones at most.
+TEST_F(ClipBonesMissingFromTheRigTests, MissingBoneNamesAreListedOnceAndCappedAtFive)
+{
+    const uint32 rig = MakeRig(true);
+    AnimChannel spineTranslation = MakeRotationChannelByName(1, "mixamorig:Spine");
+    spineTranslation.path = AnimPath::Translation;
+    ASSERT_NO_FATAL_FAILURE(Play(rig, {MakeRotationChannelByName(0, "Hips"), MakeRotationChannelByName(1, "mixamorig:Spine"),
+                                       spineTranslation, MakeRotationChannelByName(1, "Extra1"),
+                                       MakeRotationChannelByName(1, "Extra2"), MakeRotationChannelByName(1, "Extra3"),
+                                       MakeRotationChannelByName(1, "Extra4"), MakeRotationChannelByName(1, "Extra5")}));
+    ASSERT_EQ(TestLog::CountLinesContaining(m_Warnings, kSomeBonesMissingWarning), 1u);
+    const std::string someMissing = TestLog::FirstLineContaining(m_Warnings, kSomeBonesMissingWarning);
+    EXPECT_NE(someMissing.find("7 of its 8 bone channels"), std::string::npos) << someMissing;
+    EXPECT_NE(someMissing.find("(first: mixamorig:Spine, Extra1, Extra2, Extra3, Extra4)"), std::string::npos)
+        << someMissing;
+}
+
+// A rig with no bone names plays a clip by its stored bone indices, so nothing is missing and nothing warns.
+TEST_F(ClipBonesMissingFromTheRigTests, RigWithoutBoneNamesPlaysByIndexWithNoWarning)
+{
+    const uint32 rig = MakeRig(false);
+    ASSERT_NO_FATAL_FAILURE(Play(rig, {MakeRotationChannelByName(0, "mixamorig:Hips"),
+                                       MakeRotationChannelByName(1, "mixamorig:Spine")}));
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoSharedBoneWarning), 0u);
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kSomeBonesMissingWarning), 0u);
+    EXPECT_GT(std::abs(m_Pose[0] - m_BindPalette[0]), 0.5f) << "the clip plays by index";
+}
+
+// On a rig with no bone names, a channel whose stored index is the rig's bone count finds no bone: one warning
+// counts it, names no bone for it, and the channel on the Hips plays.
+TEST_F(ClipBonesMissingFromTheRigTests, StoredIndexAtTheBoneCountOfARigWithoutNamesCounts)
+{
+    const uint32 rig = MakeRig(false);
+    ASSERT_NO_FATAL_FAILURE(Play(rig, {MakeRotationChannelByName(0, "Hips"), MakeRotationChannelByName(2, "")}));
+    ASSERT_EQ(TestLog::CountLinesContaining(m_Warnings, kSomeBonesMissingWarning), 1u) << "one warning over four frames";
+    const std::string someMissing = TestLog::FirstLineContaining(m_Warnings, kSomeBonesMissingWarning);
+    EXPECT_NE(someMissing.find("1 of its 2 bone channels"), std::string::npos) << someMissing;
+    EXPECT_EQ(someMissing.find("(first:"), std::string::npos) << someMissing;
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoSharedBoneWarning), 0u);
+    EXPECT_GT(std::abs(m_Pose[0] - m_BindPalette[0]), 0.5f) << "the Hips channel plays";
+}
+
+// On a rig with no bone names, a clip whose channels all have no name and are stored past the bones plays
+// nothing. The one warning says that the clip finds no bone, because it has no bone names to share.
+TEST_F(ClipBonesMissingFromTheRigTests, UnnamedChannelsPastARigWithoutNamesFindNoBone)
+{
+    const uint32 rig = MakeRig(false);
+    ASSERT_NO_FATAL_FAILURE(Play(rig, {MakeRotationChannelByName(2, ""), MakeRotationChannelByName(3, "")}));
+    ASSERT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoBoneWarning), 1u) << "one warning over four frames";
+    const std::string noBone = TestLog::FirstLineContaining(m_Warnings, kNoBoneWarning);
+    EXPECT_NE(noBone.find("stays in its bind pose"), std::string::npos) << noBone;
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoSharedBoneWarning), 0u);
+    for (size_t i = 0; i < m_Pose.size(); ++i)
+        EXPECT_NEAR(m_Pose[i], m_BindPalette[i], 1e-5f) << "element " << i;
+}
+
+// One unnamed channel past the rig has two lines for one cause: the missing-bone line, the only line when GPU
+// animation is not ready, and the GPU gate's line, which says why the clip leaves the GPU path. The gate runs only
+// when GPU animation is ready, so the test asks it for the same clip and rig after the frames.
+TEST_F(ClipBonesMissingFromTheRigTests, UnnamedChannelPastTheRigGetsTheMissingBoneLineAndTheGpuGateLineOnce)
+{
+    const uint32 rig = MakeRig(true);
+    ASSERT_NO_FATAL_FAILURE(Play(rig, {MakeRotationChannelByName(0, "Hips"), MakeRotationChannelByName(2, "")}));
+    std::vector<std::string> gateWarnings;
+    bool gpuSafe = true;
+    {
+        TestLog::ScopedEngineLogCapture capture(&gateWarnings, Logger::LogLevel::Warning);
+        Logger::Log::Warning("ClipBonesMissing gate sink is live");
+        gpuSafe = Engine::Renderer::TestHooks::IsClipSkeletonGPUSafeForTest(rig, m_ClipIndex);
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(gateWarnings, "sink is live"), 1u);
+    EXPECT_FALSE(gpuSafe);
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kSomeBonesMissingWarning), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kGpuGateWarning), 0u) << "the frames ran with GPU animation not ready";
+    EXPECT_EQ(TestLog::CountLinesContaining(gateWarnings, kGpuGateWarning), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(gateWarnings, kSomeBonesMissingWarning), 0u);
+}
+
+// A channel with no stored bone index is placed by its name alone; a name the rig lacks drops it and counts.
+TEST_F(ClipBonesMissingFromTheRigTests, ChannelWithoutAStoredIndexAndAMissingNameCounts)
+{
+    const uint32 rig = MakeRig(true);
+    ASSERT_NO_FATAL_FAILURE(Play(rig, {MakeRotationChannelByName(UINT32_MAX, "mixamorig:Hips"),
+                                       MakeRotationChannelByName(UINT32_MAX, "mixamorig:Spine")}));
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoSharedBoneWarning), 1u);
+    for (size_t i = 0; i < m_Pose.size(); ++i)
+        EXPECT_NEAR(m_Pose[i], m_BindPalette[i], 1e-5f) << "element " << i;
+}
+
+// A pair whose shared bones sit at other indices goes on to the automatic retarget, which answers it: no
+// missing-bone warning.
+TEST_F(ClipBonesMissingFromTheRigTests, PairThatGoesToTheRetargetGetsNoMissingBoneWarning)
+{
+    const uint32 rig = MakeRig(true);
+    ASSERT_NO_FATAL_FAILURE(
+        Play(rig, {MakeRotationChannelByName(0, "Spine"), MakeRotationChannelByName(1, "mixamorig:Neck")}));
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kSomeBonesMissingWarning), 0u);
+    EXPECT_EQ(TestLog::CountLinesContaining(m_Warnings, kNoSharedBoneWarning), 0u);
 }
 
 TEST(AnimatorRefSetAnimation, SameClipIsNoOp)
@@ -959,7 +1465,7 @@ TEST(ClipAnimatorCommands, APausedClockHoldsThePlayingTimelineTime)
     ClipCommandFixture fx;
     ASSERT_TRUE(fx.Init());
     const GUID timelineGuid = GUID::Generate();
-    auto timeline = MakeShared<TimelineAsset>(timelineGuid, std::filesystem::path("Synthetic://Timeline"));
+    auto timeline = MakeShared<Animation::TimelineAsset>(timelineGuid, std::filesystem::path("Synthetic://Timeline"));
     const std::string document = R"({"tracks": []})";
     ASSERT_TRUE(timeline->LoadFromData(
         std::span<const uint8>(reinterpret_cast<const uint8*>(document.data()), document.size())));
@@ -1158,6 +1664,67 @@ TEST(AnimationGraphHost, EvaluateWritesCompactSkinMatricesAndClearsClipIndex)
     graphStore.ClearForTest();
 }
 
+static std::uint64_t CountGraphUpdateRequests(Engine::Renderer::AnimationGraphSystem& system, ECS::World& world)
+{
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    system.Update(world, 0.0f);
+    return scope.Count();
+}
+
+// The walk of a Graph Animator's subtree reads a kept parent index: a frame with no graph player asks no memory,
+// also with other parented entities in the World.
+TEST(AnimationGraphHost, SubtreeWalkAsksNoMemoryEachFrame)
+{
+    ECS::World world;
+    Components::Animator animator{};
+    animator.source = Components::AnimatorPlaybackSource::Graph;
+    const ECS::EntityHandle root = world.CreateEntity();
+    world.AddComponentImmediate(root, animator);
+    world.AddComponentImmediate(world.CreateEntity(), Components::Parent{root});
+    Engine::Renderer::AnimationGraphSystem system(nullptr);
+    system.Update(world, 0.0f);
+    system.Update(world, 0.0f);
+    const std::uint64_t alone = CountGraphUpdateRequests(system, world);
+
+    for (int pair = 0; pair < 16; ++pair)
+        world.AddComponentImmediate(world.CreateEntity(), Components::Parent{world.CreateEntity()});
+    system.Update(world, 0.0f);
+    const std::uint64_t withPairs = CountGraphUpdateRequests(system, world);
+    RecordProperty("requestsAlone", std::to_string(alone));
+    RecordProperty("requestsWithPairs", std::to_string(withPairs));
+    EXPECT_EQ(alone, 0u);
+    EXPECT_EQ(withPairs, 0u);
+}
+
+// A child added under a Graph Animator and an entity moved under it by a Parent write, after the first
+// frames, are in its subtree at the next frame: the graph clears their clip.
+TEST(AnimationGraphHost, AChildAddedOrMovedAfterTheFirstFramesJoinsTheSubtree)
+{
+    ECS::World world;
+    Components::Animator animator{};
+    animator.source = Components::AnimatorPlaybackSource::Graph;
+    const ECS::EntityHandle root = world.CreateEntity();
+    world.AddComponentImmediate(root, animator);
+    world.AddComponentImmediate(world.CreateEntity(), Components::Parent{root});
+    Components::AnimatorRef playing{};
+    playing.ClipIndex = 1;
+    const ECS::EntityHandle moved = world.CreateEntity();
+    world.AddComponentImmediate(moved, Components::Parent{world.CreateEntity()});
+    world.AddComponentImmediate(moved, playing);
+    Engine::Renderer::AnimationGraphSystem system(nullptr);
+    system.Update(world, 0.0f);
+    system.Update(world, 0.0f);
+    ASSERT_EQ(world.GetComponent<Components::AnimatorRef>(moved)->ClipIndex, 1u) << "outside the subtree";
+
+    const ECS::EntityHandle added = world.CreateEntity();
+    world.AddComponentImmediate(added, Components::Parent{root});
+    world.AddComponentImmediate(added, playing);
+    world.GetComponentForWrite<Components::Parent>(moved)->Entity = root;
+    system.Update(world, 0.0f);
+    EXPECT_EQ(world.GetComponent<Components::AnimatorRef>(added)->ClipIndex, 0u);
+    EXPECT_EQ(world.GetComponent<Components::AnimatorRef>(moved)->ClipIndex, 0u);
+}
+
 TEST(AnimationGraphHost, SetFloatPendingAppliesToPlayer)
 {
     using GameEngine::Animation::AnimationGraphPlayer;
@@ -1269,7 +1836,7 @@ TEST(AnimationGraphHost, GraphAtRestLetsAStillSceneSettle)
 
     Engine::Renderer::RenderServices services;
     Engine::Renderer::AnimationGraphSystem system(&services);
-    const auto casterVersion = [&] { return services.ShadowCasterContentVersion(world.GetWorldId()); };
+    const auto casterVersion = [&] { return services.ReadShadowCasterContentVersion(world.GetWorldId()); };
     system.Update(world, 0.1f);
     const auto before = casterVersion();
     for (int frame = 0; frame < 3; ++frame)
@@ -1298,7 +1865,7 @@ TEST(AnimationGraphHost, GraphCharacterJoiningOrLeavingIsReported)
 
     Engine::Renderer::RenderServices services;
     Engine::Renderer::AnimationGraphSystem system(&services);
-    const auto casterVersion = [&] { return services.ShadowCasterContentVersion(world.GetWorldId()); };
+    const auto casterVersion = [&] { return services.ReadShadowCasterContentVersion(world.GetWorldId()); };
     system.Update(world, 0.1f);
     system.Update(world, 0.1f);
     auto before = casterVersion();
@@ -1337,7 +1904,7 @@ TEST(AnimationGraphHost, PausedGraphThatStillChangesPoseIsReported)
 
     Engine::Renderer::RenderServices services;
     Engine::Renderer::AnimationGraphSystem system(&services);
-    const auto casterVersion = [&] { return services.ShadowCasterContentVersion(world.GetWorldId()); };
+    const auto casterVersion = [&] { return services.ReadShadowCasterContentVersion(world.GetWorldId()); };
     system.Update(world, 0.1f);
     auto before = casterVersion();
     system.Update(world, 0.1f);

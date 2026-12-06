@@ -1,4 +1,5 @@
 #include "FileSystem/TreeRemoval.h"
+#include "FileSystem/NoFileIoScope.h"
 
 #include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
@@ -6,6 +7,7 @@
 
 #include <emscripten/em_js.h>
 
+#include <cassert>
 #include <string>
 
 // Remove one OPFS entry, given its path relative to the OPFS root, with the
@@ -41,6 +43,7 @@ TreeRemoval::~TreeRemoval() = default;
 // would freeze the frame loop behind WASMFS's proxy.
 void TreeRemoval::Remove(const std::filesystem::path& root)
 {
+    assert(!NoFileIoScope::IsOn() && "TreeRemoval::Remove removes a tree inside a NoFileIoScope mark");
     const std::filesystem::path mount =
         std::filesystem::path(Platform::Web::kProjectsMount).lexically_normal();
     const std::filesystem::path rel = root.lexically_normal().lexically_relative(mount);

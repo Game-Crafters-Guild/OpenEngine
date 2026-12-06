@@ -11,7 +11,9 @@
 #include <gtest/gtest.h>
 
 #include "DebugServer/DebugServerReply.h"
+#include "ECS/ECS.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Platform/Process.h"
 
 #include <atomic>
 #include <chrono>
@@ -121,6 +123,92 @@ std::vector<size_t> ErrorMemberRefusals(const std::string& src)
         if (IsErrorFirstMember(src, at) || IsErrorMemberAssignment(src, at))
             lines.push_back(LineOfOffset(src, at));
     return lines;
+}
+
+// Strips // and /* */ comments while keeping string literals intact for source assertions.
+std::string StripCommentsOnly(const std::string& source)
+{
+    std::string stripped;
+    stripped.reserve(source.size());
+    bool inLineComment = false;
+    bool inBlockComment = false;
+    bool inString = false;
+    for (size_t index = 0; index < source.size(); ++index)
+    {
+        const char current = source[index];
+        const char next = (index + 1 < source.size()) ? source[index + 1] : '\0';
+        if (inLineComment)
+        {
+            if (current == '\n')
+            {
+                inLineComment = false;
+                stripped.push_back('\n');
+            }
+            continue;
+        }
+        if (inBlockComment)
+        {
+            if (current == '*' && next == '/')
+            {
+                inBlockComment = false;
+                ++index;
+            }
+            continue;
+        }
+        if (inString)
+        {
+            stripped.push_back(current);
+            if (current == '\\' && index + 1 < source.size())
+            {
+                stripped.push_back(next);
+                ++index;
+            }
+            else if (current == '"')
+            {
+                inString = false;
+            }
+            continue;
+        }
+        if (current == '/' && next == '/')
+        {
+            inLineComment = true;
+            ++index;
+            continue;
+        }
+        if (current == '/' && next == '*')
+        {
+            inBlockComment = true;
+            ++index;
+            continue;
+        }
+        if (current == '"')
+            inString = true;
+        stripped.push_back(current);
+    }
+    return stripped;
+}
+
+// Collapses whitespace runs to single spaces so formatting choices do not affect token matching.
+std::string CollapseWhitespace(const std::string& text)
+{
+    std::string collapsed;
+    collapsed.reserve(text.size());
+    bool pendingSpace = false;
+    for (char current : text)
+    {
+        if (IsSpace(current))
+        {
+            pendingSpace = !collapsed.empty();
+            continue;
+        }
+        if (pendingSpace)
+        {
+            collapsed.push_back(' ');
+            pendingSpace = false;
+        }
+        collapsed.push_back(current);
+    }
+    return collapsed;
 }
 
 } // namespace
@@ -332,4 +420,53 @@ TEST(DebugServerReplyTests, AReplyJobCanceledBeforeEncodingEndsThePoll)
     EXPECT_FALSE(called->load());
     release.set_value();
     blocker.Wait();
+}
+
+// A request names an entity by the handle's text, the form every reply writes; a number is
+// refused, and the refusal states the text to send.
+TEST(DebugServerReplyTests, AnEntityIsReadFromTheHandlesTextAndANumberIsRefused)
+{
+    const ECS::EntityHandle last(static_cast<ECS::EntityIndex>(ECS::kMaxEntities - 1), ECS::kMaxEntityVersion);
+    ECS::EntityHandle read;
+    std::string error;
+    ASSERT_TRUE(Editor::ReadEntityJson(Editor::EntityJson(last), "entityId", read, error)) << error;
+    EXPECT_EQ(read, last);
+
+    ECS::EntityHandle untouched = last;
+    EXPECT_FALSE(Editor::ReadEntityJson(json(last.Bits()), "entityId", untouched, error));
+    EXPECT_NE(error.find("entityId takes the entity's text as get_scene_hierarchy returns it, for example \"5123:1\""),
+              std::string::npos)
+        << error;
+    EXPECT_FALSE(Editor::ReadEntityJson(json(nullptr), "entityId", untouched, error));
+    EXPECT_NE(error.find("none is given"), std::string::npos) << error;
+    EXPECT_EQ(untouched, last) << "a refused value leaves the entity alone";
+}
+
+// A reply writes an entity as the handle's text, and no entity as null.
+TEST(DebugServerReplyTests, AReplyWritesAnEntityAsItsTextAndNoEntityAsNull)
+{
+    const ECS::EntityHandle entity(static_cast<ECS::EntityIndex>(ECS::kMaxEntities - 1), 1);
+    EXPECT_EQ(Editor::EntityJson(entity), json(entity.ToString()));
+    EXPECT_TRUE(Editor::EntityJson(ECS::EntityHandle{}).is_null());
+}
+
+// get_editor_state must report Platform::GetCurrentProcessId() under "pid" so MCP tools
+// can verify the listening process id when OS process probes time out.
+TEST(DebugServerReplyTests, GetEditorStateReportsCurrentProcessId)
+{
+    const std::filesystem::path handlersPath =
+        std::filesystem::path(GE_EDITOR_SOURCE_DIR) / "Source" / "DebugServer" / "DebugHandlers.cpp";
+    const std::string source = ReadSource(handlersPath);
+    ASSERT_FALSE(source.empty()) << "could not read " << handlersPath.string();
+
+    const std::string code = StripCommentsOnly(source);
+    const std::string marker = "server.RegisterHandler(\"get_editor_state\"";
+    const size_t handlerStart = code.find(marker);
+    ASSERT_NE(handlerStart, std::string::npos) << "get_editor_state handler not found";
+    const size_t nextHandler = code.find("server.RegisterHandler(", handlerStart + marker.size());
+    ASSERT_NE(nextHandler, std::string::npos) << "end of get_editor_state handler not found";
+
+    const std::string normalizedBody = CollapseWhitespace(code.substr(handlerStart, nextHandler - handlerStart));
+    EXPECT_NE(normalizedBody.find("result[\"pid\"] = Platform::GetCurrentProcessId();"), std::string::npos)
+        << "get_editor_state must assign result[\"pid\"] = Platform::GetCurrentProcessId();";
 }

@@ -1,6 +1,7 @@
 #include "Engine/Rendering/ShadowReceiverMeasurement.h"
 
 #include "Engine/Rendering/CameraUtils.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Mathematics/MatrixOps.h"
 
 #include <algorithm>
@@ -141,7 +142,7 @@ void SetShadowReceiverCamera(const Rendering::CameraData& camera, bool orthograp
         const Mathematics::Vector4 a = worldFromCamera.Transform(Mathematics::Vector4{x, y, z, 0.0f});
         return Vector3{a.x, a.y, a.z}.Normalize();
     };
-    context.CameraPosition = worldFromCamera.TransformPoint(Vector3{0.0f, 0.0f, 0.0f});
+    context.CameraEye = CameraEye(camera);
     context.CameraRight = axis(1.0f, 0.0f, 0.0f);
     context.CameraUp = axis(0.0f, 1.0f, 0.0f);
     context.CameraForward = axis(0.0f, 0.0f, 1.0f);
@@ -175,7 +176,8 @@ float ShadowReceiverMotionBound(const ShadowReceiverMeasurement& measurement, fl
     // receiver revealed since lies that close to the surface the measured
     // frustum saw.
     const ShadowReceiverMeasurement::Context& measured = measurement.Measured;
-    const float travel = (current.CameraPosition - measured.CameraPosition).Length();
+    // The difference of the two exact eyes in double, rounded once: exact at any distance.
+    const float travel = (current.CameraEye - measured.CameraEye).Length();
     const Vector3 dRight = current.CameraRight - measured.CameraRight;
     const Vector3 dUp = current.CameraUp - measured.CameraUp;
     const Vector3 dForward = current.CameraForward - measured.CameraForward;

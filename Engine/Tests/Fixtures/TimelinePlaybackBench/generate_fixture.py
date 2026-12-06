@@ -1,0 +1,168 @@
+"""Generates the timeline playback bench: a Player project with three scenes of 50,000 entities in
+which 1, 10 and 100 objects play the same ten-track timeline.
+
+The 50,000 entities are 100 instances of Prefabs/FillerBlock.prefab, 500 named entities each in a
+root, 20 groups and the groups' leaves, so a search of the world by name has the cost of a large
+scene. A playing object is an instance of Prefabs/TimelinePlayer.prefab: a root whose Animator plays
+Timelines/TenTracks.timeline in a loop, and its ten children Part0 to Part9, which the ten tracks
+drive (four 3D Position, three 3D Rotation, three 3D Scale tracks, 100 keys each, over 10 s).
+
+The bench measures the TimelinePlaybackSystem's time per frame in each scene (the plan of a
+measurement window says how). Run from anywhere: python generate_fixture.py
+"""
+
+import math
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ASSETS = HERE / "Assets"
+
+FILLER_BLOCKS = 100
+FILLER_GROUPS = 20
+FILLER_ENTITIES_PER_BLOCK = 500
+PLAYER_COUNTS = (1, 10, 100)
+PLACEMENT_REST = ["Transform.rotation = (0, 0, 0, 1)", "Transform.scale = (1, 1, 1)"]
+
+TRACK_COUNT = 10
+KEYS_PER_TRACK = 100
+TIMELINE_SECONDS = 10.0
+POSITION_TRACKS = 4
+ROTATION_TRACKS = 3
+
+BLOCK_SPACING = 50.0  # meters between filler blocks, on a 10 x 10 grid
+PLAYER_SPACING = 4.0  # meters between playing objects, on a 10 x 10 grid
+
+TIMELINE_PATH_IN_ASSETS = "Timelines/TenTracks.timeline"
+FILLER_PATH_IN_ASSETS = "Prefabs/FillerBlock.prefab"
+PLAYER_PATH_IN_ASSETS = "Prefabs/TimelinePlayer.prefab"
+
+
+def fmt(value):
+    text = f"{value:.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def track_kind(index):
+    if index < POSITION_TRACKS:
+        return "position3d"
+    if index < POSITION_TRACKS + ROTATION_TRACKS:
+        return "rotation3d"
+    return "scale3d"
+
+
+def key_value(kind, index, phase):
+    """A smooth value for key `index` of a track: a circle for position, a turn about +Y for
+    rotation (quaternion x, y, z, w), a pulse for scale."""
+    angle = 2.0 * math.pi * index / KEYS_PER_TRACK + phase
+    if kind == "position3d":
+        return [math.cos(angle), 0.5 * math.sin(2.0 * angle), math.sin(angle)]
+    if kind == "rotation3d":
+        half = 0.5 * angle
+        return [0.0, math.sin(half), 0.0, math.cos(half)]
+    pulse = 1.0 + 0.25 * math.sin(angle)
+    return [pulse, pulse, pulse]
+
+
+def timeline_text():
+    tracks = []
+    for track in range(TRACK_COUNT):
+        kind = track_kind(track)
+        keys = []
+        for index in range(KEYS_PER_TRACK):
+            time = TIMELINE_SECONDS * index / KEYS_PER_TRACK
+            value = key_value(kind, index, 0.3 * track)
+            keys.append('        {"time": %s, "value": [%s], "componentCount": %d}'
+                        % (fmt(time), ", ".join(fmt(v) for v in value), len(value)))
+        tracks.append(
+            '    {\n'
+            f'      "type": "{kind}",\n'
+            f'      "name": "Part{track} {kind}",\n'
+            f'      "targetPath": "Part{track}",\n'
+            '      "interpolation": "linear",\n'
+            '      "valueKeys": [\n' + ",\n".join(keys) + '\n      ]\n'
+            '    }')
+    return ('{\n  "schemaVersion": 1,\n  "assetType": "Timeline",\n  "tracks": [\n'
+            + ",\n".join(tracks) + "\n  ]\n}\n")
+
+
+def filler_prefab_text():
+    lines = ["[prefab version=1]", "", '[entity id="root"]', 'Name.value = "Filler Block"',
+             "Transform.position = (0, 0, 0)"]
+    leaves = FILLER_ENTITIES_PER_BLOCK - 1 - FILLER_GROUPS
+    for group in range(FILLER_GROUPS):
+        lines += ["", f'[entity id="g{group:02d}" parent="root"]', f'Name.value = "Group{group:02d}"']
+    for leaf in range(leaves):
+        group = leaf % FILLER_GROUPS
+        lines += ["", f'[entity id="l{leaf:03d}" parent="g{group:02d}"]', f'Name.value = "Leaf{leaf:03d}"']
+    return "\n".join(lines) + "\n"
+
+
+def player_prefab_text():
+    lines = ["[prefab version=1]", "", '[entity id="root"]', 'Name.value = "Timeline Player"',
+             "Transform.position = (0, 0, 0)", "Animator.active = true", "Animator.autoPlayOnEnterPlayMode = true",
+             'Animator.source = "Timeline"', f'Animator.timelineGuid = [path="{TIMELINE_PATH_IN_ASSETS}"]',
+             "Animator.loop = true"]
+    for part in range(TRACK_COUNT):
+        lines += ["", f'[entity id="part{part}" parent="root"]', f'Name.value = "Part{part}"',
+                  "Transform.position = (0, 0, 0)"]
+    return "\n".join(lines) + "\n"
+
+
+def grid_position(index, spacing):
+    return f"({fmt((index % 10) * spacing)}, 0, {fmt((index // 10) * spacing)})"
+
+
+def scene_text(players):
+    name = f"TimelineBench-{players}"
+    entities = FILLER_BLOCKS * FILLER_ENTITIES_PER_BLOCK
+    lines = [
+        f'[scene name="{name}" version=1]',
+        "; Generated by ../../generate_fixture.py; edit the generator, not this file.",
+        f"; {entities} entities in {FILLER_BLOCKS} filler blocks, and {players} playing "
+        f"{'object' if players == 1 else 'objects'} of a "
+        f"{TRACK_COUNT}-track timeline with {KEYS_PER_TRACK} keys a track.",
+        f'[resource id="filler" path="{FILLER_PATH_IN_ASSETS}"]',
+        f'[resource id="player" path="{PLAYER_PATH_IN_ASSETS}"]',
+        "",
+        '[entity id="main_camera"]',
+        "Camera.enabled = true",
+        "Camera.perspective = true",
+        "Camera.fovY = 60",
+        "Camera.nearZ = 0.1",
+        "Camera.farZ = 1000",
+        'Name.value = "Main Camera"',
+        "Transform.position = (18, 30, -40)",
+        "Transform.rotation = (0.258819, 0, 0, 0.965926)",
+        "Transform.scale = (1, 1, 1)",
+    ]
+    for block in range(FILLER_BLOCKS):
+        lines += ["", f'[prefab id="filler_{block:03d}" source="filler"]', f'Name.value = "Filler Block {block:03d}"',
+                  f"Transform.position = {grid_position(block, BLOCK_SPACING)}", *PLACEMENT_REST]
+    for player in range(players):
+        lines += ["", f'[prefab id="player_{player:03d}" source="player"]',
+                  f'Name.value = "Timeline Player {player:03d}"',
+                  f"Transform.position = {grid_position(player, PLAYER_SPACING)}", *PLACEMENT_REST]
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    write(ASSETS / TIMELINE_PATH_IN_ASSETS, timeline_text())
+    write(ASSETS / FILLER_PATH_IN_ASSETS, filler_prefab_text())
+    write(ASSETS / PLAYER_PATH_IN_ASSETS, player_prefab_text())
+    for players in PLAYER_COUNTS:
+        write(ASSETS / "Scenes" / f"TimelineBench-{players}.scene", scene_text(players))
+    write(HERE / "game.config",
+          '{\n    "gameName": "TimelinePlaybackBench",\n'
+          f'    "startupScene": "Scenes/TimelineBench-{PLAYER_COUNTS[-1]}.scene",\n'
+          '    "scriptAssemblyPath": "",\n'
+          '    "window": {\n        "width": 1280,\n        "height": 720,\n        "mode": "windowed"\n    }\n}\n')
+    print(f"{FILLER_BLOCKS * FILLER_ENTITIES_PER_BLOCK} filler entities; scenes with {PLAYER_COUNTS} players")
+
+
+if __name__ == "__main__":
+    main()

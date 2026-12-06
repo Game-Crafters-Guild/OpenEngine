@@ -11,6 +11,10 @@
 // adding a handler forces a "tool or raw-only?" decision at the moment it is
 // written instead of leaving a silent gap.
 //
+// list_debug_methods shows the comment block above a registration as that
+// method's doc, so a block that opens with another method's name is a doc
+// shown for the wrong method.
+//
 // Exit 0 = registry and handlers agree; 1 = drift; 2 = usage/IO error.
 //
 //   node Tests/Mcp/ipc-method-drift.mjs           check
@@ -53,10 +57,30 @@ const kToolName = /\bname:\s*"([a-z_0-9]+)"\s*,\s*\n?\s*category:/g;
 const kIpcMethod = /\bipcMethod:\s*"([A-Za-z_0-9]+)"/g;
 const kCoversMethods = /\bcoversIpcMethods:\s*\[([^\]]*)\]/g;
 
+// The first line of the comment block directly above `index`, without its
+// hand-kept number ("23.", "30c."); null when there is no block. A section
+// banner ends the block, as in mcp/src/debug-server-docs.ts.
+function docLede(text, index) {
+    const lines = text.slice(0, index).split('\n');
+    lines.pop(); // the (partial) line the registration starts on
+    let first = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const trimmed = lines[i].trim();
+        if (!trimmed.startsWith('//')) break;
+        const body = trimmed.replace(/^\/\/\s?/, '').trim();
+        if (/^-{2,}.*-{2,}$/.test(body)) break;
+        if (body !== '') first = body;
+    }
+    return first === null ? null : first.replace(/^\d+[a-z]?\d*\.\s*/, '');
+}
+
 const handlers = new Map(); // method -> source file
+const ledes = []; // { method, file, lede }
 for (const { file, text } of readAll(handlerDir, '.cpp')) {
     for (const m of text.matchAll(kRegisterHandler)) {
-        if (!handlers.has(m[1])) handlers.set(m[1], file);
+        if (handlers.has(m[1])) continue;
+        handlers.set(m[1], file);
+        ledes.push({ method: m[1], file, lede: docLede(text, m.index) });
     }
 }
 if (handlers.size === 0) {
@@ -130,6 +154,15 @@ for (const method of Object.keys(rawOnly)) {
     }
     if (typeof rawOnly[method] !== 'string' || rawOnly[method].trim() === '') {
         problems.push(`allow-list entry without a reason: ${method} — say why it has no tool.`);
+    }
+}
+
+for (const { method, file, lede } of ledes) {
+    const named = lede?.match(/^([A-Za-z_0-9]+)(?=\s*(?:[—–:-]|$))/)?.[1];
+    if (named && named !== method && handlers.has(named)) {
+        problems.push(
+            `doc of another method: the comment above ${method} (${file}) opens with "${named}", so ` +
+            `list_debug_methods shows ${named}'s doc for ${method}. Move it above ${named} and describe ${method}.`);
     }
 }
 

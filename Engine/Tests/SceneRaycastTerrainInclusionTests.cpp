@@ -11,6 +11,7 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
+#include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PagedTiledTerrain.h"
 #include "Scene/SceneRaycast.h"
 #include "Scene/SceneTlas.h"
@@ -21,16 +22,18 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <memory>
 #include <vector>
 
 using GameEngine::EngineCore;
 using GameEngine::ApplicationConfig;
 using GameEngine::ECS::World;
-using GameEngine::Mathematics::Ray3D;
 using GameEngine::Mathematics::Vector3;
 using GameEngine::Mathematics::WorldPosition;
+using GameEngine::Mathematics::WorldRay;
 using GameEngine::TerrainECS::TerrainService;
 using GameEngine::TerrainECS::Test::CreatePagedTiledTerrain;
+using GameEngine::TerrainECS::Test::FlatHeightsWithNoFinestPageInTheEast;
 using GameEngine::TerrainECS::Test::PagedTiledTerrain;
 using GameEngine::TerrainECS::Test::StreamPagesUntilTheCameraPageLands;
 using GameEngine::Scene::PickableKind;
@@ -40,11 +43,13 @@ using GameEngine::Scene::RaycastScene;
 using GameEngine::Scene::RaycastSceneAll;
 
 namespace Components = GameEngine::Components;
+namespace PageStreaming = GameEngine::PageStreaming;
 
 namespace
 {
 constexpr float kTerrainSize = 64.0f;
 constexpr float kHeightScale = 16.0f;
+const Vector3 kDown(0.0f, -1.0f, 0.0f);
 
 // A world holding one planar terrain centred at the origin, flat at y = 0 (CreateTerrain
 // zero-fills the heightfield). The engine is initialized because the picking entry points
@@ -115,13 +120,8 @@ class SceneRaycastTerrainInclusionTests : public ::testing::Test
         return cube;
     }
 
-    static Ray3D DownAtCentre()
-    {
-        Ray3D ray;
-        ray.origin = Vector3(0.0f, 100.0f, 0.0f);
-        ray.direction = Vector3(0.0f, -1.0f, 0.0f);
-        return ray;
-    }
+    // A ray straight down onto the terrain's center.
+    static WorldRay DownAtCentre() { return WorldRay{WorldPosition{0.0, 100.0, 0.0}, kDown}; }
 
     World m_World;
     GameEngine::ECS::EntityHandle m_Terrain{};
@@ -134,8 +134,8 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneHitsTheTerrain)
     const auto result = RaycastScene(DownAtCentre(), m_World, PickOptions{});
     ASSERT_TRUE(result.Hit);
     EXPECT_EQ(result.Best.Kind, PickableKind::Terrain);
-    EXPECT_EQ(result.Best.Entity.id, m_Terrain.id);
-    EXPECT_NEAR(result.Best.Point.y, 0.0f, 0.1f);
+    EXPECT_EQ(result.Best.Entity, m_Terrain);
+    EXPECT_NEAR(result.Best.Point.Y, 0.0f, 0.1f);
 }
 
 // The selection path's entry point hits the terrain.
@@ -146,8 +146,8 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneAllHitsTheTerrain)
 
     ASSERT_EQ(hits.size(), 1u);
     EXPECT_EQ(hits[0].Kind, PickableKind::Terrain);
-    EXPECT_EQ(hits[0].Entity.id, m_Terrain.id);
-    EXPECT_NEAR(hits[0].Point.y, 0.0f, 0.1f);
+    EXPECT_EQ(hits[0].Entity, m_Terrain);
+    EXPECT_NEAR(hits[0].Point.Y, 0.0f, 0.1f);
     EXPECT_NEAR(hits[0].Distance, 100.0f, 0.2f);
 }
 
@@ -186,7 +186,7 @@ TEST_F(SceneRaycastTerrainInclusionTests, BothEntryPointsAgreeOnTheNearestHit)
 
     ASSERT_TRUE(best.Hit);
     ASSERT_FALSE(hits.empty());
-    EXPECT_EQ(hits.front().Entity.id, best.Best.Entity.id);
+    EXPECT_EQ(hits.front().Entity, best.Best.Entity);
     EXPECT_EQ(hits.front().Kind, best.Best.Kind);
     EXPECT_NEAR(hits.front().Distance, best.Best.Distance, 1e-3f);
 }
@@ -195,12 +195,10 @@ TEST_F(SceneRaycastTerrainInclusionTests, BothEntryPointsAgreeOnTheNearestHit)
 // "always one hit".
 TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneAllMissesOutsideTheFootprint)
 {
-    Ray3D ray;
-    ray.origin = Vector3(kTerrainSize * 4.0f, 100.0f, 0.0f);
-    ray.direction = Vector3(0.0f, -1.0f, 0.0f);
+    const WorldRay outside{WorldPosition{kTerrainSize * 4.0, 100.0, 0.0}, kDown};
 
     std::vector<PickHit> hits;
-    RaycastSceneAll(ray, m_World, hits, PickOptions{});
+    RaycastSceneAll(outside, m_World, hits, PickOptions{});
     EXPECT_TRUE(hits.empty());
 }
 
@@ -221,8 +219,8 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneMissesATiledTerrainWhoseHe
     ASSERT_NE(tile, nullptr);
     tile->LodState = GameEngine::TerrainECS::TileLodState::Full;
     // The tile's cached range, as the streaming integration sets it with the heights.
-    tile->Heightfield.GetMinMax(0, 0, static_cast<GameEngine::int32>(tile->Heightfield.GetWidth()),
-                                static_cast<GameEngine::int32>(tile->Heightfield.GetHeight()), tile->CachedMinH,
+    tile->Heightfield().GetMinMax(0, 0, static_cast<GameEngine::int32>(tile->Heightfield().GetWidth()),
+                                static_cast<GameEngine::int32>(tile->Heightfield().GetHeight()), tile->CachedMinH,
                                 tile->CachedMaxH);
 
     // The tiled terrain covers [0, 2048] x [0, 1024]: its corner is the tiles' world origin.
@@ -242,13 +240,10 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneMissesATiledTerrainWhoseHe
 
     constexpr float kProbeX = 700.0f;
     constexpr float kProbeZ = 300.0f;
-    ASSERT_TRUE(TerrainService::Get().SurfaceQuery(terrain, transform).ContainsXZ(kProbeX, kProbeZ))
+    ASSERT_TRUE(TerrainService::Get().SurfaceQuery(terrain, transform).ContainsXZ({kProbeX, 0.0, kProbeZ}))
         << "the probe is on the footprint, over the resident tile";
 
-    Ray3D ray;
-    ray.origin = Vector3(kProbeX, 1000.0f, kProbeZ);
-    ray.direction = Vector3(0.0f, -1.0f, 0.0f);
-    const auto result = RaycastScene(ray, m_World, PickOptions{});
+    const auto result = RaycastScene(WorldRay{WorldPosition{kProbeX, 1000.0, kProbeZ}, kDown}, m_World, PickOptions{});
     EXPECT_FALSE(result.Hit) << "the pick read the resident tile of a terrain with no page source";
 }
 
@@ -282,17 +277,15 @@ float SampleLoadedTile(TerrainService& service, const PagedTiledTerrain& paged, 
     tile->LodState = TileLodState::Full;
     const TiledTerrainData& tiled = *service.GetTiledTerrainData(paged.Tiled);
     const float tileSize = tiled.Config.TileWorldSize;
-    const float tileOriginX = tiled.WorldOriginX + static_cast<float>(tileX) * tileSize;
-    return tile->Heightfield.SampleBilinear((x - tileOriginX) / tileSize, (z - tiled.WorldOriginZ) / tileSize) *
+    const float tileOriginX = tiled.Corner().Float32X() + static_cast<float>(tileX) * tileSize;
+    return tile->Heightfield().SampleBilinear((x - tileOriginX) / tileSize, (z - tiled.Corner().Float32Z()) / tileSize) *
            kHeightScale;
 }
 
-Ray3D DownAt(float x, float z)
+// A ray straight down at (x, z).
+WorldRay DownAt(float x, float z)
 {
-    Ray3D ray;
-    ray.origin = Vector3(x, 1000.0f, z);
-    ray.direction = Vector3(0.0f, -1.0f, 0.0f);
-    return ray;
+    return WorldRay{WorldPosition{x, 1000.0, z}, kDown};
 }
 
 } // namespace
@@ -313,8 +306,8 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneHitsAPagedTiledTerrainWher
     const auto entity = AddTerrainEntity(m_World, paged.Component);
     const auto result = RaycastScene(DownAt(kProbeX, kProbeZ), m_World, PickOptions{});
     ASSERT_TRUE(result.Hit) << "the pick misses a paged terrain whose tile is not resident";
-    EXPECT_EQ(result.Best.Entity.id, entity.id);
-    EXPECT_NEAR(result.Best.Point.y, expected, 0.1f);
+    EXPECT_EQ(result.Best.Entity, entity);
+    EXPECT_NEAR(result.Best.Point.Y, expected, 0.1f);
 }
 
 // Past the CPU window, a paged terrain is picked at its finest height, not on the coarser pinned
@@ -334,19 +327,19 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneHitsAPagedTiledTerrainAtIt
     ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, paged, camera));
     SurfaceHeightSample coarse;
     ASSERT_TRUE(service.SurfaceQuery(paged.Component, TerrainTransform(paged.Component))
-                    .SampleHeight(Vector3(kProbeX, 0.0f, kProbeZ), SurfaceHeightPolicy::AcceptCoarse, coarse));
+                    .SampleHeight(WorldPosition{kProbeX, 0.0, kProbeZ}, SurfaceHeightPolicy::AcceptCoarse, coarse));
     ASSERT_EQ(coarse.Detail, SurfaceHeightDetail::Coarse) << "the probe is outside every CPU window";
     ASSERT_GT(std::abs(coarse.Height - expected), 0.1f) << "the coarse page must miss by more than the tolerance";
 
     const auto entity = AddTerrainEntity(m_World, paged.Component);
     const auto result = RaycastScene(DownAt(kProbeX, kProbeZ), m_World, PickOptions{});
     ASSERT_TRUE(result.Hit);
-    EXPECT_EQ(result.Best.Entity.id, entity.id);
-    EXPECT_NEAR(result.Best.Point.y, expected, 0.1f) << "the coarse page answered: " << coarse.Height;
+    EXPECT_EQ(result.Best.Entity, entity);
+    EXPECT_NEAR(result.Best.Point.Y, expected, 0.1f) << "the coarse page answered: " << coarse.Height;
     EXPECT_FALSE(result.Best.CoarseHeight) << "the hit read the finest page and still reports a coarse height";
     SurfaceHeightSample finest;
     EXPECT_TRUE(service.SurfaceQuery(paged.Component, TerrainTransform(paged.Component))
-                    .SampleHeight(Vector3(kProbeX, 0.0f, kProbeZ), SurfaceHeightPolicy::RequireFinest, finest))
+                    .SampleHeight(WorldPosition{kProbeX, 0.0, kProbeZ}, SurfaceHeightPolicy::RequireFinest, finest))
         << "the pick fetched the finest page under its hit";
 }
 
@@ -359,20 +352,96 @@ TEST_F(SceneRaycastTerrainInclusionTests, AFetchUnderACoarseAnswerMakesTheHeight
     PagedTiledTerrain paged = CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, kHeightScale);
     paged.Request.GpuPages = false; // only the CPU windows want level 0: the GPU fetches none there
     const Vector3 probe(1501.5f, 0.0f, 301.5f);
+    const WorldPosition probeAt = WorldPosition::FromVector3(probe);
     const float expected = SampleLoadedTile(service, paged, 1, probe.x, probe.z);
     ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, paged, Vector3(probe.x - 400.0f, 50.0f, probe.z)));
     AddTerrainEntity(m_World, paged.Component);
     SurfaceHeightSample coarse;
-    ASSERT_TRUE(ResolveSurfaceHeightQuery(m_World, probe).SampleHeight(probe, SurfaceHeightPolicy::AcceptCoarse, coarse));
+    ASSERT_TRUE(ResolveSurfaceHeightQuery(m_World, probeAt).SampleHeight(probeAt, SurfaceHeightPolicy::AcceptCoarse, coarse));
     ASSERT_EQ(coarse.Detail, SurfaceHeightDetail::Coarse) << "the probe is outside every CPU window";
     ASSERT_GT(coarse.Level, 0u);
 
-    ASSERT_TRUE(FetchFinestSurfaceHeightPage(m_World, probe));
+    ASSERT_TRUE(FetchFinestSurfaceHeightPage(m_World, probeAt));
     SurfaceHeightSample finest;
-    ASSERT_TRUE(ResolveSurfaceHeightQuery(m_World, probe).SampleHeight(probe, SurfaceHeightPolicy::AcceptCoarse, finest));
+    ASSERT_TRUE(ResolveSurfaceHeightQuery(m_World, probeAt).SampleHeight(probeAt, SurfaceHeightPolicy::AcceptCoarse, finest));
     EXPECT_EQ(finest.Detail, SurfaceHeightDetail::Finest);
     EXPECT_EQ(finest.Level, 0u);
     EXPECT_NEAR(finest.Height, expected, 0.1f) << "the coarse page answered: " << coarse.Height;
+}
+
+// The finest read under a coarse answer fetches the level-0 page once and answers Finest. A second
+// read there answers Finest without a fetch.
+TEST_F(SceneRaycastTerrainInclusionTests, TheFinestHeightReadFetchesOnceUnderACoarseAnswer)
+{
+    using namespace GameEngine::TerrainECS;
+    TerrainService& service = TerrainService::Get();
+    PagedTiledTerrain paged = CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, kHeightScale);
+    paged.Request.GpuPages = false; // only the CPU windows want level 0: the GPU fetches none there
+    const Vector3 probe(1501.5f, 0.0f, 301.5f);
+    const WorldPosition probeAt = WorldPosition::FromVector3(probe);
+    const float expected = SampleLoadedTile(service, paged, 1, probe.x, probe.z);
+    ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, paged, Vector3(probe.x - 400.0f, 50.0f, probe.z)));
+    AddTerrainEntity(m_World, paged.Component);
+    SurfaceHeightQuery query = ResolveSurfaceHeightQuery(m_World, probeAt);
+    SurfaceHeightSample coarse;
+    ASSERT_TRUE(query.SampleHeight(probeAt, SurfaceHeightPolicy::AcceptCoarse, coarse));
+    ASSERT_EQ(coarse.Detail, SurfaceHeightDetail::Coarse) << "the probe is outside every CPU window";
+
+    SurfaceHeightSample finest;
+    const FinestSurfaceHeightRead first = SampleFinestSurfaceHeight(m_World, probeAt, query, finest);
+    EXPECT_TRUE(first.Sampled);
+    EXPECT_TRUE(first.Fetched);
+    EXPECT_EQ(finest.Detail, SurfaceHeightDetail::Finest);
+    EXPECT_EQ(finest.Level, 0u);
+    EXPECT_NEAR(finest.Height, expected, 0.1f) << "the coarse page answered: " << coarse.Height;
+
+    const FinestSurfaceHeightRead second = SampleFinestSurfaceHeight(m_World, probeAt, query, finest);
+    EXPECT_TRUE(second.Sampled);
+    EXPECT_FALSE(second.Fetched) << "a Finest answer fetched again";
+}
+
+// Where the store has no level-0 page under a coarse answer, the finest read counts its fetch and
+// keeps the coarse answer: a caller with a fetch budget spends one fetch there.
+TEST_F(SceneRaycastTerrainInclusionTests, TheFinestHeightReadCountsAFetchThatFindsNoPage)
+{
+    using namespace GameEngine::TerrainECS;
+    TerrainService& service = TerrainService::Get();
+    PagedTiledTerrain paged = CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, kHeightScale);
+    paged.Request.GpuPages = false; // only the CPU windows want level 0: the GPU fetches none there
+    PageStreaming::GeneratedHeightLattice lattice = paged.Request.Source.Generated->Lattice();
+    lattice.Source = PageStreaming::GeneratedHeightSource::Function;
+    lattice.FunctionRow = FlatHeightsWithNoFinestPageInTheEast;
+    lattice.FunctionIdentity = 1;
+    paged.Request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
+    const Vector3 probe(1501.5f, 0.0f, 301.5f);
+    const WorldPosition probeAt = WorldPosition::FromVector3(probe);
+    ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, paged, Vector3(probe.x - 400.0f, 50.0f, probe.z)));
+    AddTerrainEntity(m_World, paged.Component);
+    const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(m_World, probeAt);
+    SurfaceHeightSample coarse;
+    ASSERT_TRUE(query.SampleHeight(probeAt, SurfaceHeightPolicy::AcceptCoarse, coarse));
+    ASSERT_EQ(coarse.Detail, SurfaceHeightDetail::Coarse) << "the probe is outside every CPU window";
+
+    SurfaceHeightSample sample;
+    const FinestSurfaceHeightRead read = SampleFinestSurfaceHeight(m_World, probeAt, query, sample);
+    EXPECT_TRUE(read.Sampled);
+    EXPECT_TRUE(read.Fetched) << "a fetch that found no page is not counted";
+    EXPECT_EQ(sample.Detail, SurfaceHeightDetail::Coarse);
+    EXPECT_FALSE(FetchFinestSurfaceHeightPage(m_World, probeAt)) << "the store gives a level-0 page under the probe";
+}
+
+// Where no terrain lies under the point, the finest read answers unsampled and fetches nothing.
+TEST_F(SceneRaycastTerrainInclusionTests, TheFinestHeightReadWithNoTerrainUnderThePointIsUnsampled)
+{
+    using namespace GameEngine::TerrainECS;
+    const WorldPosition away{5000.0, 0.0, 5000.0};
+    SurfaceHeightQuery query = ResolveSurfaceHeightQuery(m_World, away);
+    ASSERT_FALSE(query.IsValid());
+
+    SurfaceHeightSample sample;
+    const FinestSurfaceHeightRead read = SampleFinestSurfaceHeight(m_World, away, query, sample);
+    EXPECT_FALSE(read.Sampled);
+    EXPECT_FALSE(read.Fetched);
 }
 
 // A cube whose top lies flush with the terrain at y = 0: both entry points answer with the cube,
@@ -423,10 +492,8 @@ TEST_F(SceneRaycastTerrainInclusionTests, AFaceNormalUnderNonUniformScaleIsPerpe
     // Along -x at z = 0.2: onto the face of local +z, which the local x and y axes span.
     PickOptions options;
     options.IncludeTerrain = false;
-    Ray3D ray;
-    ray.origin = Vector3(20.0f, 10.0f, 0.2f);
-    ray.direction = Vector3(-1.0f, 0.0f, 0.0f);
-    const auto result = RaycastScene(ray, m_World, options);
+    const WorldRay alongMinusX{WorldPosition{20.0, 10.0, 0.2}, Vector3(-1.0f, 0.0f, 0.0f)};
+    const auto result = RaycastScene(alongMinusX, m_World, options);
     ASSERT_TRUE(result.Hit);
     ASSERT_EQ(result.Best.Entity, cube);
 

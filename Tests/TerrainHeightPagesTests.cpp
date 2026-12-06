@@ -2,7 +2,8 @@
 // pages (TerrainPages): the predicate's arms, the GPU page-table words, the dirty rects that
 // make the CBT re-evaluate the bisectors whose height changed source, a moved terrain's requests and
 // the table versions; and the GPU side's latch (TerrainPageFeature): a table is readable only
-// with the upload pass of its pages, a snapshot taken back from the pool holds the published words,
+// with the upload pass of its pages and only while the page-table ring holds it, a snapshot taken
+// back from the pool holds the published words,
 // the cache texture only from the latch after its clear, a surface page writes each plane into the
 // same slot of its plane texture, and a terrain reads only the plane textures of its own planes.
 
@@ -13,10 +14,21 @@
 #include "TerrainECS/TerrainPages.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceStore.h"
 #include "TerrainECS/TerrainHeightSource.h"
+#include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainDefaultSurfaceRules.h"
+#include "EngineLogCapture.h"
+#include "TerrainECS/TerrainHeightPageDriver.h"
+#include "TerrainECS/TileStreamingManager.h"
+#include "CameraTeleportWindow.h"
+#include "TeleportHold.h"
+#include "Engine/Rendering/ViewRegistry.h"
+#include "RecordedTestDevice.h"
 #include "TerrainPagedField.h"
 
+#include "Components/Terrain/Terrain.h"
+#include "Mathematics/WorldPosition.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
+#include "PageStreaming/Height/HeightmapMipChain.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageResidency.h"
 #include "PageStreaming/PageSampleRect.h"
@@ -25,29 +37,87 @@
 #include "PageStreaming/PageTableEntry.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Types/FlatMap.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cmath>
 #include <format>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::TerrainECS;
 using GameEngine::TerrainECS::Test::FlatPlanetRequest;
+using GameEngine::TerrainECS::Test::EmptySurfaceSource;
 using GameEngine::TerrainECS::Test::FlatTileRequest;
+using GameEngine::TerrainECS::Test::RequestGpuPages;
+using GameEngine::TerrainECS::Test::RequestSurface;
+using GameEngine::TerrainECS::Test::SurfaceRequestOver;
 
-// The planets' dirty regions, which the height page driver drains.
+// The planets' dirty regions, which the height page driver drains, and what the GPU side holds
+// published until its next latch.
 struct GameEngine::TerrainECS::TerrainHeightPagesTestAccess
 {
     static CBTTerrain::SphereEditRegions& PlanetDirtyRegions(TerrainPages& pages)
     {
         return pages.PlanetDirtyRegions();
+    }
+    static const std::vector<HeightPageUpload>& PublishedUploads(const TerrainPageFeature& feature)
+    {
+        return feature.m_PublishedUploads;
+    }
+    static const std::vector<SurfacePageUpload>& PublishedSurfaceUploads(const TerrainPageFeature& feature)
+    {
+        return feature.m_PublishedSurfaceUploads;
+    }
+    static const std::vector<PageChangeRect>& PublishedChanges(const TerrainPageFeature& feature)
+    {
+        return feature.m_PublishedChanges;
+    }
+    // The pages the terrain's GPU request wants this frame, its stream and its page table.
+    static std::span<const PageStreaming::PageWant> WantedPages(const TerrainPages& pages, uint32 terrain)
+    {
+        const TerrainPages::PagedTerrain* paged = pages.m_Terrains.Find(terrain);
+        return paged ? std::span<const PageStreaming::PageWant>(paged->WantedPages)
+                     : std::span<const PageStreaming::PageWant>{};
+    }
+    static uint32 Stream(const TerrainPages& pages, uint32 terrain) { return pages.m_Terrains.Find(terrain)->Stream; }
+    static const PageTable& Table(const TerrainPages& pages, uint32 terrain)
+    {
+        return pages.m_Terrains.Find(terrain)->Table;
+    }
+    static uint64& TableRingCeilingBytes(TerrainPageFeature& feature)
+    {
+        return feature.m_TableRingCeilingBytes;
+    }
+    // The terrains with a published height table and with a published surface table, in terrain order.
+    static std::vector<uint32> PublishedHeightTableTerrains(const TerrainPageFeature& feature)
+    {
+        return TerrainsOf(feature.m_PublishedTables.Height);
+    }
+    static std::vector<uint32> PublishedSurfaceTableTerrains(const TerrainPageFeature& feature)
+    {
+        return TerrainsOf(feature.m_PublishedTables.Surface);
+    }
+
+private:
+    template <typename TableMap>
+    static std::vector<uint32> TerrainsOf(const TableMap& tables)
+    {
+        std::vector<uint32> terrains;
+        for (const auto& [terrain, table] : tables)
+            terrains.push_back(terrain);
+        return terrains;
     }
 };
 
@@ -67,9 +137,26 @@ TerrainHeightSourceInputs BakedPageable()
     return inputs;
 }
 
-bool CoversWholeTerrain(const HeightPageDirtyRect& rect)
+// True when `a` and `b` hold the same bounds and the same cells.
+bool SameCells(const CBTTerrain::HeightChangeCells& a, const CBTTerrain::HeightChangeCells& b)
 {
-    return rect.MinU == 0.0f && rect.MinV == 0.0f && rect.MaxU == 1.0f && rect.MaxV == 1.0f;
+    return a.Words() == b.Words() && a.Bounds() == b.Bounds();
+}
+
+bool CoversWholeTerrain(const HeightPageChange& change)
+{
+    CBTTerrain::HeightChangeCells whole;
+    whole.MarkAll();
+    return SameCells(change.Cells, whole);
+}
+
+// True when every cell of `inner` is marked in `outer`.
+bool CellsHold(const CBTTerrain::HeightChangeCells& outer, const CBTTerrain::HeightChangeCells& inner)
+{
+    for (uint32 i = 0; i < CBTTerrain::kHeightChangeWords; ++i)
+        if ((outer.Words()[i] & inner.Words()[i]) != inner.Words()[i])
+            return false;
+    return true;
 }
 
 } // namespace
@@ -83,11 +170,11 @@ TEST(TerrainHeightSource, ATerrainWhoseModifiersAreNotBakedIntoItsPagesYetKeepsI
     EXPECT_FALSE(TerrainHeightIsPaged(inputs)) << "pending modifiers keep even a generated base on its texture";
 }
 
-TEST(TerrainHeightSource, AHeightmapWithoutAnOpenStoreKeepsItsTexture)
+TEST(TerrainHeightSource, AHeightmapWithNoPageSourceKeepsItsTexture)
 {
     TerrainHeightSourceInputs inputs = BakedPageable();
     inputs.CookedStoreOpen = false;
-    EXPECT_FALSE(TerrainHeightIsPaged(inputs));
+    EXPECT_FALSE(TerrainHeightIsPaged(inputs)) << "a heightmap whose store cooks has no page source yet";
     inputs.CookedStoreOpen = true;
     inputs.PagesOnLattice = false;
     EXPECT_FALSE(TerrainHeightIsPaged(inputs)) << "a pyramid off the tile lattice keeps the texture";
@@ -110,6 +197,24 @@ TEST(TerrainHeightSource, AnOpenStoreOrAGeneratedBasePages)
     inputs.CookedStoreOpen = false;
     inputs.GeneratedBase = true;
     EXPECT_TRUE(TerrainHeightIsPaged(inputs));
+}
+
+// A PNG heightmap never opens a store, and a raw one opens none in a game without its packaged store: the GPU draws
+// the pages of the decoded heightmap, as it draws a cooked store's.
+TEST(TerrainHeightSource, ADecodedHeightmapWithNoStorePagesOnTheGpu)
+{
+    TerrainHeightSourceInputs inputs = BakedPageable();
+    inputs.CookedStoreOpen = false;
+    inputs.DecodedHeightmapBase = true;
+    EXPECT_TRUE(TerrainHeightIsPaged(inputs));
+    inputs.GpuReadsPages = false;
+    EXPECT_FALSE(TerrainHeightIsPaged(inputs)) << "the narrow arm draws the texture";
+    inputs.GpuReadsPages = true;
+    inputs.ModifiersPending = true;
+    EXPECT_FALSE(TerrainHeightIsPaged(inputs)) << "pending modifiers keep the decoded heightmap on its texture";
+    inputs.ModifiersPending = false;
+    inputs.PagesOnLattice = false;
+    EXPECT_FALSE(TerrainHeightIsPaged(inputs)) << "a decoded pyramid off the tile lattice keeps the texture";
 }
 
 TEST(TerrainHeightSource, EveryTerrainWithAPageSourceOnTheLatticeHasCpuPages)
@@ -207,16 +312,16 @@ TEST(TerrainPages, ATableThatFitsItsDenseBudgetPacksTheDenseWordsByteForByte)
 
 TEST(TerrainPages, ATerrainDirtiesItsRectWhenItsSourceSwitchesOrItsPagesChangeAndNothingOnceSettled)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PagedTerrainRequest request = FlatTileRequest(257);
-    const Mathematics::Vector3 camera{128.0f, 10.0f, 128.0f};
+    const Mathematics::WorldPosition camera{128.0f, 10.0f, 128.0f};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     const std::vector<PageStreaming::PageStoreLevel> levels = PageStreaming::BuildPageStoreLevels(257, 257);
     const uint32 pyramidPages = static_cast<uint32>(PageStreaming::DensePageCount(levels));
 
     pages.Update(1, 1.0f / 60.0f, false, 2); // configures the field's cache
-    pages.DirtyRects().clear();
+    pages.HeightChanges().clear();
 
     // The terrain turns paged: its whole rect re-evaluates at once, then again while its pages
     // arrive and fade in (0.4 s); a settled parked terrain publishes nothing.
@@ -229,14 +334,14 @@ TEST(TerrainPages, ATerrainDirtiesItsRectWhenItsSourceSwitchesOrItsPagesChangeAn
         pages.Request(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         uploads += static_cast<uint32>(pages.Uploads().size());
-        for (const HeightPageDirtyRect& rect : pages.DirtyRects())
+        for (const HeightPageChange& change : pages.HeightChanges())
         {
-            EXPECT_EQ(rect.Terrain, request.Terrain);
-            EXPECT_EQ(rect.TerrainGeneration, request.TerrainGeneration);
-            wholeOnSwitch = wholeOnSwitch || (frame == 2 && CoversWholeTerrain(rect));
+            EXPECT_EQ(change.Terrain, request.Terrain);
+            EXPECT_EQ(change.TerrainGeneration, request.TerrainGeneration);
+            wholeOnSwitch = wholeOnSwitch || (frame == 2 && CoversWholeTerrain(change));
             lastDirtyFrame = frame;
         }
-        pages.DirtyRects().clear();
+        pages.HeightChanges().clear();
         pages.Uploads().clear();
     }
     EXPECT_TRUE(wholeOnSwitch);
@@ -247,16 +352,16 @@ TEST(TerrainPages, ATerrainDirtiesItsRectWhenItsSourceSwitchesOrItsPagesChangeAn
 
     // Not requested for a frame: it goes back to its texture, its whole rect re-evaluated.
     pages.Update(62, 1.0f / 60.0f, false, 2);
-    ASSERT_EQ(pages.DirtyRects().size(), 1u);
-    EXPECT_TRUE(CoversWholeTerrain(pages.DirtyRects().front()));
+    ASSERT_EQ(pages.HeightChanges().size(), 1u);
+    EXPECT_TRUE(CoversWholeTerrain(pages.HeightChanges().front()));
     EXPECT_EQ(pages.PackedTable(request.Terrain), nullptr);
 }
 
 TEST(TerrainPages, AnOverlayOfRebuiltModifierDataRewritesEveryPageTheOldOverlayReached)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
-    const Mathematics::Vector3 camera{128.0f, 10.0f, 128.0f};
+    const Mathematics::WorldPosition camera{128.0f, 10.0f, 128.0f};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     const std::vector<PageStreaming::PageStoreLevel> levels = PageStreaming::BuildPageStoreLevels(257, 257);
     const PageStreaming::PageSampleRect raised{240, 240, 256, 256}; // the far corner: nine pages read it
@@ -320,9 +425,9 @@ PagedTerrainRequest StreamedFieldRequest(float32 originX, uint64 identity)
     request.TerrainGeneration = 1;
     request.SourceIdentity = identity;
     request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
-    request.Shape.OriginX = originX;
-    request.Shape.Level0TexelX = 1.0f;
-    request.Shape.Level0TexelZ = 1.0f;
+    request.Shape.LatticeSizeX = 4096.0f;
+    request.Shape.LatticeSizeZ = 4096.0f;
+    request.Shape.Corner = TerrainCorner(Mathematics::WorldPosition{originX + 2048.0, 0.0, 2048.0}, 4096.0f, 4096.0f);
     request.Shape.SamplesX = 4097;
     request.Shape.SamplesZ = 4097;
     request.Shape.MaxHeight = 1.0f;
@@ -350,45 +455,44 @@ uint32 Level0Entry(const TerrainPages& pages, uint32 terrain, uint32 x, uint32 z
 // The terrain-UV footprint of `address` on StreamedFieldRequest's 4097-sample field, with one
 // sample of the page's level on each side for the bilinear tap: what a page that streams in,
 // leaves or fades dirties.
-HeightPageDirtyRect StreamedFieldFootprint(const PageStreaming::PageAddress& address)
+void MarkStreamedFieldFootprint(const PageStreaming::PageAddress& address, CBTTerrain::HeightChangeCells& cells)
 {
     const float32 span = static_cast<float32>(PageStreaming::kPageOwnedSamples << address.Level);
     const float32 margin = static_cast<float32>(1u << address.Level);
     const float32 inv = 1.0f / 4096.0f;
-    HeightPageDirtyRect rect;
-    rect.MinU = std::max(0.0f, (static_cast<float32>(address.X) * span - margin) * inv);
-    rect.MaxU = std::min(1.0f, (static_cast<float32>(address.X + 1u) * span + margin) * inv);
-    rect.MinV = std::max(0.0f, (static_cast<float32>(address.Z) * span - margin) * inv);
-    rect.MaxV = std::min(1.0f, (static_cast<float32>(address.Z + 1u) * span + margin) * inv);
-    return rect;
+    cells.Mark(Mathematics::Rect::FromEdges(
+        std::max(0.0f, (static_cast<float32>(address.X) * span - margin) * inv),
+        std::max(0.0f, (static_cast<float32>(address.Z) * span - margin) * inv),
+        std::min(1.0f, (static_cast<float32>(address.X + 1u) * span + margin) * inv),
+        std::min(1.0f, (static_cast<float32>(address.Z + 1u) * span + margin) * inv)));
 }
 
 } // namespace
 
 TEST(TerrainPages, AMovedTerrainStreamsThePagesUnderTheCameraAtItsNewPlacement)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     pages.Update(1, 1.0f / 60.0f, false, 2);
     uint64 frame = 2;
     const PagedTerrainRequest before = StreamedFieldRequest(0.0f, 77);
-    const Mathematics::Vector3 cameraBefore{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition cameraBefore{100.0f, 10.0f, 100.0f};
     for (; frame < 40; ++frame)
     {
         pages.Request(before, {&cameraBefore, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
     }
     ASSERT_NE(Level0Entry(pages, 0, 0, 0), PageStreaming::kNoPage) << "page (0, 0) streams in under the camera";
-    pages.DirtyRects().clear();
+    pages.HeightChanges().clear();
 
     // The terrain moves 3 km east with the same source; the camera moves with it.
     const PagedTerrainRequest after = StreamedFieldRequest(3000.0f, 77);
-    const Mathematics::Vector3 cameraAfter{3100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition cameraAfter{3100.0f, 10.0f, 100.0f};
     pages.Request(after, {&cameraAfter, 1}, view);
     pages.Update(frame++, 1.0f / 60.0f, false, 2);
-    ASSERT_FALSE(pages.DirtyRects().empty());
-    EXPECT_TRUE(CoversWholeTerrain(pages.DirtyRects().front())) << "every corner moved with the terrain";
+    ASSERT_FALSE(pages.HeightChanges().empty());
+    EXPECT_TRUE(CoversWholeTerrain(pages.HeightChanges().front())) << "every corner moved with the terrain";
     for (; frame < 200; ++frame)
     {
         pages.Request(after, {&cameraAfter, 1}, view);
@@ -404,12 +508,12 @@ namespace
 
 // The union of the dirty rects `request`'s pinned pages publish when an edit raises level-0 samples
 // `edit` by 5 m: the pages settle first (their arrival fades end), then the edit's rewrites land.
-HeightPageDirtyRect EditDirtyUnion(PagedTerrainRequest request, const PageStreaming::PageSampleRect& edit)
+CBTTerrain::HeightChangeCells EditDirtyUnion(PagedTerrainRequest request, const PageStreaming::PageSampleRect& edit)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const float32 center = 0.5f * static_cast<float32>(request.Shape.SamplesX - 1u);
-    const Mathematics::Vector3 camera{center, 10.0f, center};
+    const Mathematics::WorldPosition camera{center, 10.0f, center};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     pages.Update(1, 1.0f / 60.0f, false, 2);
     uint64 frame = 2;
@@ -418,7 +522,7 @@ HeightPageDirtyRect EditDirtyUnion(PagedTerrainRequest request, const PageStream
         pages.Request(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
     }
-    pages.DirtyRects().clear();
+    pages.HeightChanges().clear();
     pages.Uploads().clear();
 
     const std::vector<PageStreaming::PageStoreLevel> levels =
@@ -429,21 +533,16 @@ HeightPageDirtyRect EditDirtyUnion(PagedTerrainRequest request, const PageStream
     request.OverlayVersion = 1;
     request.OverlayChangedSince = 0; // derived from the pages' overlay (none)
     request.OverlayChanged = edit;
-    HeightPageDirtyRect dirty{request.Terrain, request.TerrainGeneration, 1.0f, 1.0f, 0.0f, 0.0f};
+    CBTTerrain::HeightChangeCells dirty;
     uint32 rewrites = 0;
     for (; frame < 72; ++frame)
     {
         pages.Request(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         rewrites += static_cast<uint32>(pages.Uploads().size());
-        for (const HeightPageDirtyRect& rect : pages.DirtyRects())
-        {
-            dirty.MinU = std::min(dirty.MinU, rect.MinU);
-            dirty.MinV = std::min(dirty.MinV, rect.MinV);
-            dirty.MaxU = std::max(dirty.MaxU, rect.MaxU);
-            dirty.MaxV = std::max(dirty.MaxV, rect.MaxV);
-        }
-        pages.DirtyRects().clear();
+        for (const HeightPageChange& change : pages.HeightChanges())
+            dirty.Unite(change.Cells);
+        pages.HeightChanges().clear();
         pages.Uploads().clear();
     }
     EXPECT_GT(rewrites, 0u) << "the edit rewrote no page";
@@ -456,11 +555,11 @@ TEST(TerrainPages, AnEditOnALevelZeroPageDirtiesTheEditAndOneSampleAroundItNotTh
 {
     // One level-0 page holds the whole 128-sample terrain; the edit is samples 40 to 50. The
     // surface reads a sample through the bilinear tap of the cells on either side of it.
-    const HeightPageDirtyRect dirty = EditDirtyUnion(FlatTileRequest(128), PageStreaming::PageSampleRect{40, 40, 50, 50});
-    EXPECT_FLOAT_EQ(dirty.MinU, 39.0f / 127.0f);
-    EXPECT_FLOAT_EQ(dirty.MinV, 39.0f / 127.0f);
-    EXPECT_FLOAT_EQ(dirty.MaxU, 51.0f / 127.0f);
-    EXPECT_FLOAT_EQ(dirty.MaxV, 51.0f / 127.0f);
+    const CBTTerrain::HeightChangeCells dirty = EditDirtyUnion(FlatTileRequest(128), PageStreaming::PageSampleRect{40, 40, 50, 50});
+    EXPECT_FLOAT_EQ(dirty.Bounds().X, 39.0f / 127.0f);
+    EXPECT_FLOAT_EQ(dirty.Bounds().Y, 39.0f / 127.0f);
+    EXPECT_FLOAT_EQ(dirty.Bounds().Right(), 51.0f / 127.0f);
+    EXPECT_FLOAT_EQ(dirty.Bounds().Bottom(), 51.0f / 127.0f);
 }
 
 TEST(TerrainPages, AnEditDirtiesWhatItReachesAtEachCoarseLevelNotTheCoarsePagesFootprints)
@@ -469,32 +568,32 @@ TEST(TerrainPages, AnEditDirtiesWhatItReachesAtEachCoarseLevelNotTheCoarsePagesF
     // 55 and level-2 samples 25 to 28 (level-0 samples 100 to 112); one level-2 sample on each
     // side for the bilinear tap gives level-0 samples 96 to 116, the widest reach, while the
     // level-2 page covers the whole terrain.
-    const HeightPageDirtyRect dirty = EditDirtyUnion(FlatTileRequest(257), PageStreaming::PageSampleRect{100, 100, 110, 110});
-    EXPECT_FLOAT_EQ(dirty.MinU, 96.0f / 256.0f);
-    EXPECT_FLOAT_EQ(dirty.MinV, 96.0f / 256.0f);
-    EXPECT_FLOAT_EQ(dirty.MaxU, 116.0f / 256.0f);
-    EXPECT_FLOAT_EQ(dirty.MaxV, 116.0f / 256.0f);
+    const CBTTerrain::HeightChangeCells dirty = EditDirtyUnion(FlatTileRequest(257), PageStreaming::PageSampleRect{100, 100, 110, 110});
+    EXPECT_FLOAT_EQ(dirty.Bounds().X, 96.0f / 256.0f);
+    EXPECT_FLOAT_EQ(dirty.Bounds().Y, 96.0f / 256.0f);
+    EXPECT_FLOAT_EQ(dirty.Bounds().Right(), 116.0f / 256.0f);
+    EXPECT_FLOAT_EQ(dirty.Bounds().Bottom(), 116.0f / 256.0f);
 }
 
-TEST(TerrainPages, AStreamedInPageDirtiesItsWholeFootprint)
+TEST(TerrainPages, ChangedPagesMarkTheirOwnFootprintsWithTheMarginNotTheBoxAroundThem)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     const PagedTerrainRequest request = StreamedFieldRequest(0.0f, 77);
     pages.Update(1, 1.0f / 60.0f, false, 2);
     uint64 frame = 2;
-    const Mathematics::Vector3 before{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition before{100.0f, 10.0f, 100.0f};
     for (; frame < 40; ++frame)
     {
         pages.Request(request, {&before, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
     }
     ASSERT_EQ(Level0Entry(pages, 0, 8, 0), PageStreaming::kNoPage) << "page (8, 0) is 1 km from the camera";
-    pages.DirtyRects().clear();
+    pages.HeightChanges().clear();
 
     // The camera moves 1 km east: level-0 page (8, 0), samples 1024 to 1151, streams in under it.
-    const Mathematics::Vector3 after{1100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition after{1100.0f, 10.0f, 100.0f};
     bool arrived = false;
     for (; frame < 200 && !arrived; ++frame)
     {
@@ -503,29 +602,46 @@ TEST(TerrainPages, AStreamedInPageDirtiesItsWholeFootprint)
         arrived = Level0Entry(pages, 0, 8, 0) != PageStreaming::kNoPage;
         if (arrived)
         {
-            // Every page that arrived, left or faded this frame dirties its whole footprint.
+            // Every page that arrived, left or faded this frame marks its own footprint, one sample of
+            // its level on each side included: the cells are the OR of the footprints.
             const PageStreaming::PageCache& cache = pages.Residency().FieldCache(kHeightPageField);
             std::vector<PageStreaming::CachedPage> changed = cache.Transitions();
             changed.insert(changed.end(), cache.FadeChanges().begin(), cache.FadeChanges().end());
-            HeightPageDirtyRect expected = StreamedFieldFootprint(changed.front().Address);
+            CBTTerrain::HeightChangeCells expected;
             for (const PageStreaming::CachedPage& page : changed)
-            {
-                const HeightPageDirtyRect footprint = StreamedFieldFootprint(page.Address);
-                expected.MinU = std::min(expected.MinU, footprint.MinU);
-                expected.MinV = std::min(expected.MinV, footprint.MinV);
-                expected.MaxU = std::max(expected.MaxU, footprint.MaxU);
-                expected.MaxV = std::max(expected.MaxV, footprint.MaxV);
-            }
-            ASSERT_EQ(pages.DirtyRects().size(), 1u);
-            const HeightPageDirtyRect& dirty = pages.DirtyRects().front();
-            EXPECT_FLOAT_EQ(dirty.MinU, expected.MinU) << changed.size() << " pages changed";
-            EXPECT_FLOAT_EQ(dirty.MinV, expected.MinV);
-            EXPECT_FLOAT_EQ(dirty.MaxU, expected.MaxU);
-            EXPECT_FLOAT_EQ(dirty.MaxV, expected.MaxV);
+                MarkStreamedFieldFootprint(page.Address, expected);
+            ASSERT_EQ(pages.HeightChanges().size(), 1u);
+            const CBTTerrain::HeightChangeCells& dirty = pages.HeightChanges().front().Cells;
+            EXPECT_TRUE(SameCells(dirty, expected)) << changed.size() << " pages changed";
+            // The pages lie apart (the new spot's and the old spot's): cells inside their bounds stay clear.
+            CBTTerrain::HeightChangeCells bounds;
+            bounds.Mark(dirty.Bounds());
+            EXPECT_FALSE(CellsHold(dirty, bounds)) << "the changed pages' cells fill their whole bounds";
         }
-        pages.DirtyRects().clear();
+        pages.HeightChanges().clear();
     }
     EXPECT_TRUE(arrived) << "page (8, 0) never streamed in";
+
+    // A fading page marks its footprint every frame of its 0.4 s fade, the settle frame included.
+    CBTTerrain::HeightChangeCells footprint;
+    MarkStreamedFieldFootprint(PageStreaming::PageAddress{0u, 0u, 8u, 0u}, footprint);
+    uint32 fadeFrames = 0;
+    for (const uint64 end = frame + 60; frame < end; ++frame)
+    {
+        pages.Request(request, {&after, 1}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+        bool fading = false;
+        for (const PageStreaming::CachedPage& page : pages.Residency().FieldCache(kHeightPageField).FadeChanges())
+            fading = fading || (page.Address.Level == 0u && page.Address.X == 8u && page.Address.Z == 0u);
+        if (fading)
+        {
+            ++fadeFrames;
+            ASSERT_FALSE(pages.HeightChanges().empty());
+            EXPECT_TRUE(CellsHold(pages.HeightChanges().front().Cells, footprint)) << "fade frame " << fadeFrames;
+        }
+        pages.HeightChanges().clear();
+    }
+    EXPECT_GE(fadeFrames, 20u) << "a 0.4 s fade lasts about 24 frames at 60 fps";
 }
 
 namespace
@@ -540,7 +656,7 @@ struct DrawnFlatTile
 {
     static constexpr uint32 kSlots = 64;
 
-    TerrainPages Pages{nullptr, nullptr, HeightPageProfile{kSlots, kDesktopHeightPages.DenseTableWords},
+    TerrainPages Pages{nullptr, HeightPageProfile{kSlots, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile()};
     PagedTerrainRequest Request = FlatTileRequest(257);
     std::vector<std::vector<uint8>> Atlas = std::vector<std::vector<uint8>>(kSlots);
@@ -550,7 +666,7 @@ struct DrawnFlatTile
 
     void Run(uint32 frames)
     {
-        const Mathematics::Vector3 camera{128.0f, 10.0f, 128.0f};
+        const Mathematics::WorldPosition camera{128.0f, 10.0f, 128.0f};
         const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
         for (const uint64 end = Frame + frames; Frame < end; ++Frame)
         {
@@ -615,7 +731,7 @@ TEST(TerrainPages, AnEditMadeWhileTheTerrainStreamsForTheCpuOnlyIsDrawnWhenTheGp
 
     tile.Request.GpuPages = false;
     tile.Run(1); // the switch to the texture dirties the whole terrain once
-    tile.Pages.DirtyRects().clear();
+    tile.Pages.HeightChanges().clear();
     tile.Pages.ChangeRects().clear();
     const PageStreaming::PageSampleRect edit{100, 100, 110, 110};
     auto layer = std::make_shared<PageStreaming::HeightPageLayer>(
@@ -626,7 +742,7 @@ TEST(TerrainPages, AnEditMadeWhileTheTerrainStreamsForTheCpuOnlyIsDrawnWhenTheGp
     tile.Request.OverlayChangedSince = 0;
     tile.Request.OverlayChanged = edit;
     tile.Run(5);
-    EXPECT_TRUE(tile.Pages.DirtyRects().empty()) << "no dirty rect reaches the renderer while it draws the texture";
+    EXPECT_TRUE(tile.Pages.HeightChanges().empty()) << "no dirty rect reaches the renderer while it draws the texture";
     EXPECT_TRUE(tile.Pages.ChangeRects().empty()) << "no change rect reaches the renderer while it draws the texture";
     tile.Request.GpuPages = true;
     tile.Run(1);
@@ -638,11 +754,11 @@ TEST(TerrainPages, AnEditMadeWhileTheTerrainStreamsForTheCpuOnlyIsDrawnWhenTheGp
 
 TEST(TerrainPages, ATerrainPagedAgainAtTheSameIndexNeverRepeatsATableVersion)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     pages.Update(1, 1.0f / 60.0f, false, 2);
-    const Mathematics::Vector3 camera{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
     std::vector<uint64> firstVersions;
     uint64 frame = 2;
     for (; frame < 6; ++frame)
@@ -703,6 +819,32 @@ TEST(TerrainPages, A1KmSquareModifierOnAQuarterMeterTerrainFitsEveryOverlayCapAn
     EXPECT_NE(refusal.find("Shrink the modifiers' bounds"), std::string::npos) << refusal;
 }
 
+// A planet's refusal logs once per text, keyed by the whole handle: a render index with the planet's slot
+// number and another version of the planet's slot each log a line of their own.
+TEST(TerrainPages, APlanetRefusalLogsOncePerTextForEachHandle)
+{
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+                       DesktopSurfacePageProfile());
+    const ECS::EntityHandle planet(7, 1);
+    std::vector<std::string> warnings;
+    TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+
+    pages.ReportPlanetRefusal(planet, "first refusal");
+    pages.ReportPlanetRefusal(planet, "first refusal");
+    Logger::Log::Flush();
+    EXPECT_EQ(warnings.size(), 1u) << "the same refusal twice logs once";
+    pages.ReportPlanetRefusal(planet, "second refusal");
+    Logger::Log::Flush();
+    EXPECT_EQ(warnings.size(), 2u) << "a new text logs again";
+    pages.ReportRefusal(7u, "second refusal");
+    Logger::Log::Flush();
+    EXPECT_EQ(warnings.size(), 3u) << "render index 7 shares no entry with the planet in slot 7";
+    pages.ReportPlanetRefusal(ECS::EntityHandle(7, 2), "second refusal");
+    Logger::Log::Flush();
+    ASSERT_EQ(warnings.size(), 4u) << "slot 7 at version 2 shares no entry with version 1";
+    EXPECT_NE(warnings[3].find("Terrain pages: second refusal"), std::string::npos) << warnings[3];
+}
+
 // A power-of-two raw heightmap (the 0.25 m canyon, 16384 x 4096) is off its 16 x 4 tile lattice of
 // 1025-sample tiles (16385 x 4097): it pages, but takes no modifier overlay, and the refusal names
 // the lattice to import at.
@@ -724,19 +866,45 @@ TEST(TerrainPages, AStoreOffTheTileLatticeTakesNoModifierOverlayAndTheRefusalNam
     EXPECT_NE(refusal.find("Import the heightmap at 16385 x 4097 samples"), std::string::npos) << refusal;
 }
 
-TEST(TerrainPageFeature, ATableBecomesReadableOnlyWithTheUploadPassThatRecordsItsPages)
+namespace
 {
-    Rendering::DeviceDesc desc{};
-    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
-    desc.enableDynamicRendering = true;
-    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
+
+// The device tests of the page feature, one instance for each graphics interface of the build.
+class TerrainPageFeatureGpu : public ::testing::TestWithParam<Rendering::GraphicsAPI>
+{
+protected:
+    void SetUp() override
     {
-        TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+        Rendering::DeviceDesc desc{};
+        desc.preferredAPI = GetParam();
+        desc.enableDynamicRendering = true;
+        std::string skipReason;
+        m_Device = TestUtils::AcquireRecordedTestDevice(desc, m_OwnDevice, skipReason);
+        if (!m_Device)
+            GTEST_SKIP() << skipReason;
+    }
+    void TearDown() override
+    {
+        if (m_OwnDevice)
+            m_OwnDevice->Shutdown();
+    }
+
+    std::unique_ptr<Rendering::IDevice> m_OwnDevice;
+    Rendering::IDevice* m_Device = nullptr;
+};
+
+INSTANTIATE_TEST_SUITE_P(Interfaces, TerrainPageFeatureGpu, ::testing::ValuesIn(TestUtils::GraphicsInterfacesInThisBuild()),
+                         TestUtils::GraphicsInterfaceInstanceName);
+
+} // namespace
+
+TEST_P(TerrainPageFeatureGpu, ATableBecomesReadableOnlyWithTheUploadPassThatRecordsItsPages)
+{
+    {
+        TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                            DesktopSurfacePageProfile());
         const PagedTerrainRequest request = FlatTileRequest(257);
-        const Mathematics::Vector3 camera{128.0f, 10.0f, 128.0f};
+        const Mathematics::WorldPosition camera{128.0f, 10.0f, 128.0f};
         const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
         pages.Update(1, 1.0f / 60.0f, false, 2);
         for (uint64 frame = 2; frame < 20 && pages.Uploads().empty(); ++frame)
@@ -751,44 +919,147 @@ TEST(TerrainPageFeature, ATableBecomesReadableOnlyWithTheUploadPassThatRecordsIt
 
         TerrainPageFeature feature;
         feature.Publish(pages);
-        feature.Latch(*device, 1);
+        feature.Latch(*m_Device, 1, request.Terrain);
         ASSERT_TRUE(feature.HasStagedUploads());
         std::span<const uint32> words;
         uint64 version = 0;
         EXPECT_FALSE(feature.LatchedTable(request.Terrain, words, version))
             << "the table names slots whose upload pass is not declared yet";
-        feature.Latch(*device, 2); // a frame whose graph declared no upload pass
+        feature.Latch(*m_Device, 2, request.Terrain); // a frame whose graph declared no upload pass
         EXPECT_FALSE(feature.LatchedTable(request.Terrain, words, version));
 
         feature.CommitLatch(); // the upload pass that flushes the staged pages is declared
         ASSERT_TRUE(feature.LatchedTable(request.Terrain, words, version));
         EXPECT_EQ(version, published);
-        auto list = device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+        auto list = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
         list->Begin();
         feature.FlushUploads(*list);
         list->End();
-        device->ExecuteCommandLists({list.get()});
-        device->WaitForIdle();
+        m_Device->ExecuteCommandLists({list.get()});
+        m_Device->WaitForIdle();
         EXPECT_FALSE(feature.HasStagedUploads());
     }
-    device->Shutdown();
+}
+
+// A table that the page-table ring cannot hold is not readable and binds no slot; the ring's ceiling is the
+// device's storage binding range. Once the ring fits, the next commit reserves it and the table becomes readable.
+TEST_P(TerrainPageFeatureGpu, ATableTheRingCannotHoldIsNotReadableAndBecomesReadableWhenItFits)
+{
+    {
+        TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+                           DesktopSurfacePageProfile());
+        const PagedTerrainRequest request = FlatTileRequest(257);
+        const Mathematics::WorldPosition camera{128.0, 10.0, 128.0};
+        const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+        pages.Update(1, 1.0f / 60.0f, false, 2);
+        for (uint64 frame = 2; frame < 20 && pages.Uploads().empty(); ++frame)
+        {
+            pages.Request(request, {&camera, 1}, view);
+            pages.Update(frame, 1.0f / 60.0f, false, 2);
+        }
+        ASSERT_FALSE(pages.Uploads().empty());
+
+        TerrainPageFeature feature;
+        feature.Publish(pages);
+        feature.Latch(*m_Device, 1, request.Terrain);
+        ASSERT_TRUE(feature.HasStagedUploads());
+        EXPECT_EQ(TerrainHeightPagesTestAccess::TableRingCeilingBytes(feature),
+                  static_cast<uint64>(m_Device->GetCapabilities().maxStorageBufferBindingSize))
+            << "the ring's ceiling is not the device's storage binding range";
+        constexpr uint64 kNoRingFits = 1u; // bytes: below any ring
+        TerrainHeightPagesTestAccess::TableRingCeilingBytes(feature) = kNoRingFits;
+        feature.CommitLatch();
+        std::span<const uint32> words;
+        uint64 version = 0;
+        EXPECT_FALSE(feature.LatchedTable(request.Terrain, words, version))
+            << "a table the ring cannot hold is readable, so the draw binds no slot for it";
+        EXPECT_FALSE(feature.BindTableRing(request.Terrain, 1u).Buffer.IsValid());
+
+        constexpr uint64 kNoCeiling = 0u;
+        TerrainHeightPagesTestAccess::TableRingCeilingBytes(feature) = kNoCeiling;
+        feature.Latch(*m_Device, 2, request.Terrain);
+        feature.CommitLatch();
+        ASSERT_TRUE(feature.LatchedTable(request.Terrain, words, version)) << "the ring that fits was not reserved";
+        EXPECT_TRUE(feature.BindTableRing(request.Terrain, 1u).Buffer.IsValid());
+        auto list = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+        list->Begin();
+        feature.FlushUploads(*list);
+        list->End();
+        m_Device->ExecuteCommandLists({list.get()});
+        m_Device->WaitForIdle();
+    }
+}
+
+// Two terrains page at once and only the drawn one binds a slot. With the ceiling between their tables'
+// sizes, the smaller drawn terrain reads its pages while the larger one, not drawn, has no ring.
+TEST_P(TerrainPageFeatureGpu, ADrawnTerrainWhoseTablesFitReadsItsPagesWhateverTheSizeOfAnotherTerrainsTables)
+{
+    {
+        TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+                           DesktopSurfacePageProfile());
+        const PagedTerrainRequest drawn = FlatTileRequest(257);
+        PagedTerrainRequest larger = FlatTileRequest(16385);
+        larger.Terrain = drawn.Terrain + 1u;
+        larger.SourceIdentity = drawn.SourceIdentity + 1u;
+        const Mathematics::WorldPosition camera{128.0, 10.0, 128.0};
+        const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+        pages.Update(1, 1.0f / 60.0f, false, 2);
+        for (uint64 frame = 2; frame < 20 && pages.Uploads().empty(); ++frame)
+        {
+            pages.Request(drawn, {&camera, 1}, view);
+            pages.Request(larger, {&camera, 1}, view);
+            pages.Update(frame, 1.0f / 60.0f, false, 2);
+        }
+        ASSERT_FALSE(pages.Uploads().empty());
+        const PackedPageTable* drawnTable = pages.PackedTable(drawn.Terrain);
+        const PackedPageTable* largerTable = pages.PackedTable(larger.Terrain);
+        ASSERT_NE(drawnTable, nullptr);
+        ASSERT_NE(largerTable, nullptr);
+        // TerrainPageTableRing grows a slot in steps of this many words.
+        constexpr uint64 kRingSlotWordsStep = 4096u;
+        const uint64 largerWords = largerTable->Words().size();
+        ASSERT_GT(largerWords, drawnTable->Words().size() + kRingSlotWordsStep)
+            << "the two tables must need rings of different sizes";
+        // Bytes: the ring of the larger table passes it; the ring of the drawn table does not.
+        const uint64 ceiling = TerrainPageTableRing::kSlots * (largerWords - 1u) * sizeof(uint32);
+
+        TerrainPageFeature feature;
+        feature.Publish(pages);
+        feature.Latch(*m_Device, 1, drawn.Terrain);
+        ASSERT_TRUE(feature.HasStagedUploads());
+        TerrainHeightPagesTestAccess::TableRingCeilingBytes(feature) = ceiling;
+        feature.CommitLatch();
+        std::span<const uint32> words;
+        uint64 version = 0;
+        EXPECT_TRUE(feature.LatchedTable(drawn.Terrain, words, version))
+            << "the larger table of a terrain that does not draw kept the drawn terrain on its texture";
+        EXPECT_TRUE(feature.BindTableRing(drawn.Terrain, 1u).Buffer.IsValid());
+        EXPECT_FALSE(feature.LatchedTable(larger.Terrain, words, version))
+            << "the ring was sized by the tables of a terrain that does not draw";
+        auto list = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+        list->Begin();
+        feature.FlushUploads(*list);
+        list->End();
+        m_Device->ExecuteCommandLists({list.get()});
+        m_Device->WaitForIdle();
+
+        // The other terrain draws now: the next latch commits with no upload and grows the ring for its tables.
+        TerrainHeightPagesTestAccess::TableRingCeilingBytes(feature) = 0u;
+        feature.Latch(*m_Device, 2, larger.Terrain);
+        EXPECT_TRUE(feature.LatchedTable(larger.Terrain, words, version))
+            << "the ring did not grow for the terrain that draws now";
+    }
 }
 
 // The arrival fades change the table version every frame, so each frame's Publish takes the snapshot
 // that the previous commit released back to the pool.
-TEST(TerrainPageFeature, ASnapshotTakenFromThePoolHoldsTheWordsOfThePublishedVersion)
+TEST_P(TerrainPageFeatureGpu, ASnapshotTakenFromThePoolHoldsTheWordsOfThePublishedVersion)
 {
-    Rendering::DeviceDesc desc{};
-    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
-    desc.enableDynamicRendering = true;
-    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
     {
-        TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+        TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                            DesktopSurfacePageProfile());
         const PagedTerrainRequest request = FlatTileRequest(257);
-        const Mathematics::Vector3 camera{128.0f, 10.0f, 128.0f};
+        const Mathematics::WorldPosition camera{128.0f, 10.0f, 128.0f};
         const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
         TerrainPageFeature feature;
         pages.Update(1, 1.0f / 60.0f, false, 2);
@@ -808,14 +1079,14 @@ TEST(TerrainPageFeature, ASnapshotTakenFromThePoolHoldsTheWordsOfThePublishedVer
             previousVersion = publishedVersion;
 
             feature.Publish(pages);
-            feature.Latch(*device, frame);
+            feature.Latch(*m_Device, frame, request.Terrain);
             feature.CommitLatch();
-            auto list = device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+            auto list = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
             list->Begin();
             feature.FlushUploads(*list);
             list->End();
-            device->ExecuteCommandLists({list.get()});
-            device->WaitForIdle();
+            m_Device->ExecuteCommandLists({list.get()});
+            m_Device->WaitForIdle();
 
             std::span<const uint32> words;
             uint64 version = 0;
@@ -825,21 +1096,14 @@ TEST(TerrainPageFeature, ASnapshotTakenFromThePoolHoldsTheWordsOfThePublishedVer
         }
         EXPECT_GE(versionChanges, 3u) << "too few new versions to take a snapshot back from the pool";
     }
-    device->Shutdown();
 }
 
-TEST(TerrainPageFeature, TheCacheTextureIsReadableOnlyFromTheLatchAfterItsClear)
+TEST_P(TerrainPageFeatureGpu, TheCacheTextureIsReadableOnlyFromTheLatchAfterItsClear)
 {
-    Rendering::DeviceDesc desc{};
-    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
-    desc.enableDynamicRendering = true;
-    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
     {
-        TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+        TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                            DesktopSurfacePageProfile());
-        const Mathematics::Vector3 camera{128.0f, 10.0f, 128.0f};
+        const Mathematics::WorldPosition camera{128.0f, 10.0f, 128.0f};
         const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
         pages.Update(1, 1.0f / 60.0f, false, 2);
         for (uint64 frame = 2; frame < 20 && pages.Uploads().empty(); ++frame)
@@ -851,24 +1115,23 @@ TEST(TerrainPageFeature, TheCacheTextureIsReadableOnlyFromTheLatchAfterItsClear)
 
         TerrainPageFeature feature;
         feature.Publish(pages);
-        feature.Latch(*device, 1); // creates the cache and stages its first pages
+        feature.Latch(*m_Device, 1, std::nullopt); // creates the cache and stages its first pages
         ASSERT_TRUE(feature.HasStagedUploads());
         EXPECT_FALSE(feature.CacheTexture().IsValid())
             << "a consumer of this frame could run before the upload pass clears the new cache";
-        feature.Latch(*device, 2); // a frame whose upload pass never ran
+        feature.Latch(*m_Device, 2, std::nullopt); // a frame whose upload pass never ran
         EXPECT_FALSE(feature.CacheTexture().IsValid()) << "the cache was never cleared";
         feature.CommitLatch();
-        auto list = device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+        auto list = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
         list->Begin();
         feature.FlushUploads(*list);
         list->End();
-        device->ExecuteCommandLists({list.get()});
-        device->WaitForIdle();
+        m_Device->ExecuteCommandLists({list.get()});
+        m_Device->WaitForIdle();
         EXPECT_FALSE(feature.CacheTexture().IsValid()) << "the clear is recorded in this frame";
-        feature.Latch(*device, 3);
+        feature.Latch(*m_Device, 3, std::nullopt);
         EXPECT_TRUE(feature.CacheTexture().IsValid());
     }
-    device->Shutdown();
 }
 
 namespace
@@ -877,14 +1140,14 @@ namespace
 // One render frame of the page feature over `pages`: request `cameras`, update, publish, latch,
 // commit with a declared upload pass and record the uploads.
 void StepPagesAndFeature(TerrainPages& pages, TerrainPageFeature& feature, Rendering::IDevice& device,
-                         const PagedTerrainRequest& request, std::span<const Mathematics::Vector3> cameras,
+                         const PagedTerrainRequest& request, std::span<const Mathematics::WorldPosition> cameras,
                          uint64 frame)
 {
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     pages.Request(request, cameras, view);
     pages.Update(frame, 1.0f / 60.0f, false, 2);
     feature.Publish(pages);
-    feature.Latch(device, frame);
+    feature.Latch(device, frame, request.Terrain);
     feature.CommitLatch();
     auto list = device.CreateCommandList(Rendering::IDevice::QueueType::Graphics);
     list->Begin();
@@ -913,28 +1176,23 @@ uint64 SerialOver(const TerrainPageFeature& feature, const Mathematics::Rect& re
 // A consumer that keeps what it read from the pages under one window (the grass placement) sees a
 // change only when a page under that window changes: pages that stream in 1 km away advance the
 // change serial over their own footprint and leave it over the window.
-TEST(TerrainPageFeature, APageThatStreamsInAdvancesTheChangeSerialOverItsFootprintAndNotElsewhere)
+TEST_P(TerrainPageFeatureGpu, APageThatStreamsInAdvancesTheChangeSerialOverItsFootprintAndNotElsewhere)
 {
-    Rendering::DeviceDesc desc{};
-    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
-    desc.enableDynamicRendering = true;
-    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
     {
-        TerrainPages pages(nullptr, nullptr, HeightPageProfile{256, kDesktopHeightPages.DenseTableWords},
+        TerrainPages pages(nullptr, HeightPageProfile{256, kDesktopHeightPages.DenseTableWords},
                            DesktopSurfacePageProfile());
         TerrainPageFeature feature;
         const PagedTerrainRequest request = StreamedFieldRequest(0.0f, 77);
-        const Mathematics::Vector3 home{100.0f, 10.0f, 100.0f};
-        const std::array<Mathematics::Vector3, 2> both = {home, Mathematics::Vector3{1100.0f, 10.0f, 100.0f}};
+        const Mathematics::WorldPosition home{100.0f, 10.0f, 100.0f};
+        const std::array<Mathematics::WorldPosition, 2> both = {home,
+                                                                Mathematics::WorldPosition{1100.0f, 10.0f, 100.0f}};
         pages.Update(1, 1.0f / 60.0f, false, 2);
         uint64 frame = 2;
         for (; frame < 150; ++frame) // the pages under the camera arrive and settle
-            StepPagesAndFeature(pages, feature, *device, request, {&home, 1}, frame);
+            StepPagesAndFeature(pages, feature, *m_Device, request, {&home, 1}, frame);
         ASSERT_NE(Level0Entry(pages, 0, 0, 0), PageStreaming::kNoPage) << "page (0, 0) streams in under the camera";
         ASSERT_EQ(Level0Entry(pages, 0, 8, 0), PageStreaming::kNoPage) << "page (8, 0) is 1 km from the camera";
-        const Mathematics::Rect window = WindowAbout(home.x, home.z);
+        const Mathematics::Rect window = WindowAbout(static_cast<float32>(home.X), static_cast<float32>(home.Z));
         const Mathematics::Rect east = WindowAbout(1100.0f, 100.0f);
         const uint64 windowBefore = SerialOver(feature, window);
         const uint64 eastBefore = SerialOver(feature, east);
@@ -944,7 +1202,7 @@ TEST(TerrainPageFeature, APageThatStreamsInAdvancesTheChangeSerialOverItsFootpri
         bool arrived = false;
         for (; frame < 400 && !arrived; ++frame)
         {
-            StepPagesAndFeature(pages, feature, *device, request, both, frame);
+            StepPagesAndFeature(pages, feature, *m_Device, request, both, frame);
             arrived = Level0Entry(pages, 0, 8, 0) != PageStreaming::kNoPage;
         }
         ASSERT_TRUE(arrived) << "page (8, 0) never streamed in";
@@ -952,7 +1210,42 @@ TEST(TerrainPageFeature, APageThatStreamsInAdvancesTheChangeSerialOverItsFootpri
         EXPECT_EQ(SerialOver(feature, window), windowBefore)
             << "pages that changed 1 km away changed the serial over the window about the camera";
     }
-    device->Shutdown();
+}
+
+namespace
+{
+
+// The terrain-UV rect from (x0, z0) to (x1, z1), given in cells of the page feature's 64 x 64 change grid.
+Mathematics::Rect ChangeGridRect(float32 x0, float32 z0, float32 x1, float32 z1)
+{
+    constexpr float32 kCellsASide = 64.0f;
+    return Mathematics::Rect::FromEdges(x0 / kCellsASide, z0 / kCellsASide, x1 / kCellsASide, z1 / kCellsASide);
+}
+
+} // namespace
+
+// A change marks its cells up to its last column and its last row: a window that meets the change only
+// there sees its serial, and a window past it does not. Every edge lies inside a cell, not on a border.
+TEST_P(TerrainPageFeatureGpu, AChangeAdvancesTheChangeSerialThroughItsLastColumnAndRowAndNoFurther)
+{
+    {
+        TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords}, DesktopSurfacePageProfile());
+        TerrainPageFeature feature;
+        const Mathematics::Rect change = ChangeGridRect(10.25f, 20.25f, 13.5f, 23.5f); // columns 10-13, rows 20-23
+        pages.ChangeRects().push_back(PageChangeRect{0u, change});
+        feature.Publish(pages);
+        feature.Latch(*m_Device, 1, std::nullopt); // with no uploads, the latch commits the change
+        const uint64 serial = SerialOver(feature, change);
+        ASSERT_GT(serial, 0u) << "the change was not committed";
+        EXPECT_EQ(SerialOver(feature, ChangeGridRect(13.25f, 21.25f, 15.5f, 22.5f)), serial)
+            << "a window that meets the change only in its last column did not see it";
+        EXPECT_EQ(SerialOver(feature, ChangeGridRect(11.25f, 23.25f, 12.5f, 25.5f)), serial)
+            << "a window that meets the change only in its last row did not see it";
+        EXPECT_EQ(SerialOver(feature, ChangeGridRect(14.25f, 20.25f, 15.5f, 23.5f)), 0u)
+            << "a window over the columns past the change saw it";
+        EXPECT_EQ(SerialOver(feature, ChangeGridRect(10.25f, 24.25f, 13.5f, 25.5f)), 0u)
+            << "a window over the rows past the change saw it";
+    }
 }
 
 namespace
@@ -968,40 +1261,6 @@ std::vector<uint8> SurfacePlanePattern(PageStreaming::PageFieldKind plane, uint8
     return bytes;
 }
 
-// A surface source of `planes` (in PageFieldKind order) on a 257-sample lattice whose stores hold no page.
-TerrainSurfacePageSource EmptySurfaceSource(std::span<const PageStreaming::PageFieldKind> planes)
-{
-    TerrainSurfacePageSource source;
-    for (PageStreaming::PageFieldKind plane : planes)
-    {
-        PageStreaming::PageStoreHeader header;
-        header.Format = SurfacePlaneFormat(plane);
-        header.SamplesX = 257u;
-        header.SamplesZ = 257u;
-        source.Planes.push_back(std::make_shared<const PageStreaming::PageStoreAccess>(plane, header));
-        const uint32 bit = static_cast<uint32>(plane) - static_cast<uint32>(PageStreaming::PageFieldKind::Splat);
-        source.PlaneMask |= 1u << bit;
-    }
-    source.PinnedLevelsBaked = true;
-    return source;
-}
-
-// Asks for the surface pages of render terrain `terrain` over `source`, seen from far above.
-void RequestSurface(TerrainPages& pages, uint32 terrain, const TerrainSurfacePageSource& source)
-{
-    SurfacePagedRequest request;
-    request.Terrain = terrain;
-    request.Source = &source;
-    request.Shape.Level0TexelX = 1.0f;
-    request.Shape.Level0TexelZ = 1.0f;
-    request.Shape.SamplesX = 257u;
-    request.Shape.SamplesZ = 257u;
-    request.Shape.MaxHeight = 1.0f;
-    const PageRequestCamera camera{Mathematics::Vector3{0.0f, 1.0e6f, 0.0f}, {}, 0.0f, false};
-    pages.Surface().Request(request, std::span(&camera, 1),
-                            MakePageLevelView(kPageLevelReferenceRows, 1.0f, kSurfacePageTargetPixels));
-}
-
 // The bits (index in kSurfacePlanes) of the plane textures terrain `terrain` reads.
 uint32 ReadablePlanes(const TerrainPageFeature& feature, uint32 terrain)
 {
@@ -1015,16 +1274,10 @@ uint32 ReadablePlanes(const TerrainPageFeature& feature, uint32 terrain)
 
 // A surface page writes each of its planes into the same slot of that plane's cache texture, at the plane's
 // own stride (136 for the BC5 normal, 130 for the others), and a plane no upload has is not created.
-TEST(TerrainPageFeature, ASurfacePageWritesEachPlaneIntoTheSameSlotOfItsPlaneTexture)
+TEST_P(TerrainPageFeatureGpu, ASurfacePageWritesEachPlaneIntoTheSameSlotOfItsPlaneTexture)
 {
-    Rendering::DeviceDesc desc{};
-    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
-    desc.enableDynamicRendering = true;
-    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
     {
-        TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+        TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                            SurfacePageProfile{4u});
         const uint32 slotsPerRow = pages.Surface().Geometry().SlotsPerRow;
         ASSERT_EQ(slotsPerRow, 2u);
@@ -1053,17 +1306,17 @@ TEST(TerrainPageFeature, ASurfacePageWritesEachPlaneIntoTheSameSlotOfItsPlaneTex
         TerrainPageFeature feature;
         feature.Publish(pages);
         EXPECT_TRUE(pages.Surface().Uploads().empty()) << "the feature takes the surface uploads";
-        feature.Latch(*device, 1);
+        feature.Latch(*m_Device, 1, std::nullopt);
         ASSERT_TRUE(feature.HasStagedUploads());
         EXPECT_FALSE(feature.SurfacePlaneTexture(kTerrain, PageStreaming::PageFieldKind::Splat).IsValid())
             << "a plane texture is readable only from the latch after its first upload";
         feature.CommitLatch();
 
         std::array<Rendering::BufferHandle, 2 * 3> readbacks{};
-        auto list = device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+        auto list = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
         list->Begin();
         feature.FlushUploads(*list);
-        feature.Latch(*device, 2);
+        feature.Latch(*m_Device, 2, std::nullopt);
         for (std::size_t p = 0; p < planes.size(); ++p)
         {
             const Rendering::TextureHandle texture = feature.SurfacePlaneTexture(kTerrain, planes[p]);
@@ -1074,7 +1327,7 @@ TEST(TerrainPageFeature, ASurfacePageWritesEachPlaneIntoTheSameSlotOfItsPlaneTex
             for (std::size_t s = 0; s < slots.size(); ++s)
             {
                 Rendering::BufferHandle& readback = readbacks[p * slots.size() + s];
-                readback = device->CreateReadbackBuffer(PageStreaming::PagePayloadBytes(SurfacePlaneFormat(planes[p])));
+                readback = m_Device->CreateReadbackBuffer(PageStreaming::PagePayloadBytes(SurfacePlaneFormat(planes[p])));
                 list->CopyTextureSubresourceToBuffer(texture, 0, 0, readback, stride, stride,
                                                      (slots[s] % slotsPerRow) * stride,
                                                      (slots[s] / slotsPerRow) * stride);
@@ -1083,37 +1336,30 @@ TEST(TerrainPageFeature, ASurfacePageWritesEachPlaneIntoTheSameSlotOfItsPlaneTex
         EXPECT_FALSE(feature.SurfacePlaneTexture(kTerrain, PageStreaming::PageFieldKind::GrassControl).IsValid())
             << "a plane no upload has is not created";
         list->End();
-        device->ExecuteCommandLists({list.get()});
-        device->WaitForIdle();
+        m_Device->ExecuteCommandLists({list.get()});
+        m_Device->WaitForIdle();
 
         for (std::size_t p = 0; p < planes.size(); ++p)
             for (std::size_t s = 0; s < slots.size(); ++s)
             {
                 const std::vector<uint8> expected = SurfacePlanePattern(planes[p], static_cast<uint8>(slots[s] * 31u));
                 const Rendering::BufferHandle readback = readbacks[p * slots.size() + s];
-                const uint8* mapped = static_cast<const uint8*>(device->MapBuffer(readback));
+                const uint8* mapped = static_cast<const uint8*>(m_Device->MapBuffer(readback));
                 ASSERT_NE(mapped, nullptr);
                 const std::vector<uint8> actual(mapped, mapped + expected.size());
-                device->UnmapBuffer(readback);
+                m_Device->UnmapBuffer(readback);
                 EXPECT_EQ(actual, expected) << SurfacePlaneName(planes[p]) << " slot " << slots[s];
-                device->DestroyBuffer(readback);
+                m_Device->DestroyBuffer(readback);
             }
     }
-    device->Shutdown();
 }
 
 // A terrain reads only the plane textures of its own planes: not a plane that another terrain's pages
 // wrote, and not a plane its surface no longer has once that plane's store closed.
-TEST(TerrainPageFeature, ATerrainReadsOnlyThePlaneTexturesOfItsOwnPlanes)
+TEST_P(TerrainPageFeatureGpu, ATerrainReadsOnlyThePlaneTexturesOfItsOwnPlanes)
 {
-    Rendering::DeviceDesc desc{};
-    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
-    desc.enableDynamicRendering = true;
-    std::unique_ptr<Rendering::IDevice> device = Rendering::DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        GTEST_SKIP() << "no Vulkan device";
     {
-        TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+        TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                            SurfacePageProfile{4u});
         const std::array<PageStreaming::PageFieldKind, 2> splatNormal = {PageStreaming::PageFieldKind::Splat,
                                                                          PageStreaming::PageFieldKind::Normal};
@@ -1135,15 +1381,15 @@ TEST(TerrainPageFeature, ATerrainReadsOnlyThePlaneTexturesOfItsOwnPlanes)
 
         TerrainPageFeature feature;
         feature.Publish(pages);
-        feature.Latch(*device, 1);
+        feature.Latch(*m_Device, 1, std::nullopt);
         feature.CommitLatch();
-        auto list = device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+        auto list = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
         list->Begin();
         feature.FlushUploads(*list);
         list->End();
-        device->ExecuteCommandLists({list.get()});
-        device->WaitForIdle();
-        feature.Latch(*device, 2);
+        m_Device->ExecuteCommandLists({list.get()});
+        m_Device->WaitForIdle();
+        feature.Latch(*m_Device, 2, std::nullopt);
         EXPECT_EQ(ReadablePlanes(feature, kFourPlaneTerrain), 0b1111u) << "every plane texture exists";
         EXPECT_EQ(ReadablePlanes(feature, kTwoPlaneTerrain), 0b0011u)
             << "a terrain reads a plane texture that only another terrain's pages wrote";
@@ -1156,16 +1402,15 @@ TEST(TerrainPageFeature, ATerrainReadsOnlyThePlaneTexturesOfItsOwnPlanes)
         RequestSurface(pages, kFourPlaneTerrain, closed);
         pages.Update(3, 1.0f / 60.0f, false, 2);
         feature.Publish(pages);
-        feature.Latch(*device, 3);
+        feature.Latch(*m_Device, 3, std::nullopt);
         EXPECT_EQ(ReadablePlanes(feature, kFourPlaneTerrain), 0b0011u)
             << "a terrain reads the plane texture of a plane whose store closed";
     }
-    device->Shutdown();
 }
 
 TEST(TerrainPages, APlanetTheGpuDoesNotDrawStreamsItsWantedPagesUploadsNoneAndIsForgottenWhenNotRequested)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PlanetPagedRequest request = FlatPlanetRequest(false);
     const uint32 faceSamples = request.Shape.FaceSamples;
@@ -1179,7 +1424,7 @@ TEST(TerrainPages, APlanetTheGpuDoesNotDrawStreamsItsWantedPagesUploadsNoneAndIs
         pages.RequestPlanet(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         EXPECT_TRUE(pages.Uploads().empty()) << "the narrow arm draws no planet page";
-        EXPECT_TRUE(pages.DirtyRects().empty());
+        EXPECT_TRUE(pages.HeightChanges().empty());
         EXPECT_EQ(TerrainHeightPagesTestAccess::PlanetDirtyRegions(pages).Count, 0u);
     }
     std::vector<uint32> paged;
@@ -1207,9 +1452,231 @@ TEST(TerrainPages, APlanetTheGpuDoesNotDrawStreamsItsWantedPagesUploadsNoneAndIs
     EXPECT_TRUE(streams.empty());
 }
 
+// A planet requested with no camera (a frame that renders no view) keeps the GPU request its last view
+// built: the same pages are wanted and resident on every level, and its table stays published.
+TEST(TerrainPages, APlanetRequestedWithNoCameraKeepsTheGpuRequestOfItsLastView)
+{
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+                       DesktopSurfacePageProfile());
+    const PlanetPagedRequest request = FlatPlanetRequest(true);
+    const Mathematics::Vector3 camera{2005.0f, 0.0f, 0.0f};
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the field's cache
+    uint64 frame = 2;
+    for (; frame < 40; ++frame)
+    {
+        pages.RequestPlanet(request, {&camera, 1}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    std::vector<PageStreamCounts> viewed;
+    pages.StreamCounts(viewed);
+    ASSERT_EQ(viewed.size(), 1u);
+    ASSERT_GT(viewed[0].Levels.front().Wanted, 0u) << "the camera 5 m up needs level 0";
+    ASSERT_NE(pages.PackedTable(request.RenderTerrain), nullptr);
+
+    // Past the residency's release hysteresis.
+    for (const uint64 last = frame + 40; frame < last; ++frame)
+    {
+        pages.RequestPlanet(request, {}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    std::vector<PageStreamCounts> unviewed;
+    pages.StreamCounts(unviewed);
+    ASSERT_EQ(unviewed.size(), 1u) << "a planet requested with no camera stopped streaming";
+    ASSERT_EQ(unviewed[0].Levels.size(), viewed[0].Levels.size());
+    for (std::size_t level = 0; level < viewed[0].Levels.size(); ++level)
+    {
+        EXPECT_EQ(unviewed[0].Levels[level].Wanted, viewed[0].Levels[level].Wanted) << "level " << level;
+        EXPECT_EQ(unviewed[0].Levels[level].Resident, viewed[0].Levels[level].Resident) << "level " << level;
+    }
+    EXPECT_NE(pages.PackedTable(request.RenderTerrain), nullptr) << "the planet's table is no longer published";
+}
+
+// A terrain's surface stream requested with no camera (a frame that renders no view) keeps its last request:
+// the stream goes on and wants the pages its last view wanted. A terrain with no stream starts none.
+TEST(TerrainPages, ASurfaceStreamRequestedWithNoCameraKeepsTheRequestOfItsLastView)
+{
+    TerrainPages pages(nullptr, kDesktopHeightPages, DesktopSurfacePageProfile());
+    const std::array planes{PageStreaming::PageFieldKind::Splat};
+    const TerrainSurfacePageSource source = EmptySurfaceSource(planes);
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the fields
+    RequestSurface(pages, 1u, source);
+    pages.Update(2, 1.0f / 60.0f, false, 2);
+    const std::size_t wanted = pages.Surface().WantedPages(1u).size();
+    ASSERT_GT(wanted, 0u) << "the view wants the pinned levels";
+
+    pages.Surface().Request(SurfaceRequestOver(1u, source), {}, PageLevelView{});
+    pages.Surface().Request(SurfaceRequestOver(2u, source), {}, PageLevelView{});
+    pages.Update(3, 1.0f / 60.0f, false, 2);
+    std::vector<PageStreamCounts> streams;
+    pages.StreamCounts(streams);
+    ASSERT_EQ(std::ranges::count_if(streams, &PageStreamCounts::Surface), 1)
+        << "the frame with no view ended the stream or started one";
+    EXPECT_EQ(pages.Surface().WantedPages(1u).size(), wanted) << "the frame with no view dropped the wanted pages";
+}
+
+// TerrainPublishesGpuPages reads the last Update: true while a terrain's GPU height table and its surface table
+// are published; false with the height table alone, for a handle not created yet, and once it is not requested.
+TEST(TerrainPages, ATerrainPublishesGpuPagesWhileItsHeightAndSurfaceTablesArePublished)
+{
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords}, DesktopSurfacePageProfile());
+    const PagedTerrainRequest height = FlatTileRequest(257);
+    const std::array planes{PageStreaming::PageFieldKind::Splat, PageStreaming::PageFieldKind::Normal};
+    const TerrainSurfacePageSource surface = EmptySurfaceSource(planes);
+    const TerrainHandle handle{height.Terrain, height.TerrainGeneration};
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the fields
+
+    const Mathematics::WorldPosition camera{128.0, 10.0, 128.0};
+    pages.Request(height, std::span(&camera, 1), MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f));
+    pages.Update(2, 1.0f / 60.0f, false, 2);
+    EXPECT_FALSE(TerrainPublishesGpuPages(pages, handle)) << "the height table alone";
+
+    RequestGpuPages(pages, height, surface, 3);
+    EXPECT_TRUE(TerrainPublishesGpuPages(pages, handle));
+    EXPECT_FALSE(TerrainPublishesGpuPages(pages, {height.Terrain, 0u})) << "a handle not created yet";
+
+    pages.Update(4, 1.0f / 60.0f, false, 2);
+    EXPECT_FALSE(TerrainPublishesGpuPages(pages, handle)) << "not requested since the last Update";
+}
+
+// A planet given a new relief in a frame with no view wants no page of its old relief: the residency
+// forgot the old request, and the stats say so.
+TEST(TerrainPages, APlanetGivenANewReliefWithNoCameraWantsNoPageOfItsOldRelief)
+{
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+                       DesktopSurfacePageProfile());
+    PlanetPagedRequest request = FlatPlanetRequest(true);
+    const Mathematics::Vector3 camera{2005.0f, 0.0f, 0.0f};
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the field's cache
+    uint64 frame = 2;
+    for (; frame < 40; ++frame)
+    {
+        pages.RequestPlanet(request, {&camera, 1}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    std::vector<PageStreamCounts> streams;
+    pages.StreamCounts(streams);
+    ASSERT_EQ(streams.size(), 1u);
+    ASSERT_GT(streams[0].Levels.front().Wanted, 0u) << "the camera 5 m up needs level 0";
+
+    request.SourceIdentity = 2; // a new relief
+    for (const uint64 last = frame + 40; frame < last; ++frame)
+    {
+        pages.RequestPlanet(request, {}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    pages.StreamCounts(streams);
+    ASSERT_EQ(streams.size(), 1u);
+    for (std::size_t level = 0; level < streams[0].Levels.size(); ++level)
+        EXPECT_EQ(streams[0].Levels[level].Wanted, 0u) << "level " << level << " wants a page of the old relief";
+    EXPECT_EQ(streams[0].FitPasses, 0u);
+}
+
+// With no view no latch takes what the GPU side publishes: each slot keeps its newest upload, and the
+// change rects of each terrain become one rect over the whole terrain.
+TEST(TerrainPageFeature, PublishesThatNoLatchTakesKeepTheNewestUploadOfASlotAndOneChangeOfATerrain)
+{
+    constexpr uint32 kSlot = 5u;
+    constexpr uint32 kTerrain = 3u;
+    constexpr uint32 kFrames = 8u;
+    constexpr std::size_t kPageBytes = PageStreaming::kPageSampleCount * sizeof(float32);
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+                       DesktopSurfacePageProfile());
+    TerrainPageFeature feature;
+    for (uint32 frame = 0; frame < kFrames; ++frame)
+    {
+        pages.Uploads().push_back(HeightPageUpload{kSlot, std::vector<uint8>(kPageBytes, static_cast<uint8>(frame))});
+        pages.Surface().Uploads().push_back(SurfacePageUpload{kSlot, 1u, std::vector<uint8>(4u, static_cast<uint8>(frame))});
+        pages.ChangeRects().push_back(PageChangeRect{kTerrain, Mathematics::Rect{0.25f, 0.25f, 0.125f, 0.125f}});
+        pages.ChangeRects().push_back(PageChangeRect{kTerrain, Mathematics::Rect{0.5f, 0.5f, 0.125f, 0.125f}});
+        feature.Publish(pages);
+    }
+
+    const std::vector<HeightPageUpload>& uploads = TerrainHeightPagesTestAccess::PublishedUploads(feature);
+    ASSERT_EQ(uploads.size(), 1u) << "a slot holds an upload for every frame with no latch";
+    EXPECT_EQ(uploads[0].Bytes.front(), kFrames - 1u) << "the slot holds an older upload than the newest";
+    const std::vector<SurfacePageUpload>& surfaceUploads =
+        TerrainHeightPagesTestAccess::PublishedSurfaceUploads(feature);
+    ASSERT_EQ(surfaceUploads.size(), 1u) << "a surface slot holds an upload for every frame with no latch";
+    EXPECT_EQ(surfaceUploads[0].Bytes.front(), kFrames - 1u);
+    const std::vector<PageChangeRect>& changes = TerrainHeightPagesTestAccess::PublishedChanges(feature);
+    ASSERT_EQ(changes.size(), 1u) << "the change rects grow with every frame with no latch";
+    EXPECT_EQ(changes[0].Terrain, kTerrain);
+    EXPECT_EQ(changes[0].UV, PageChangeRect{}.UV) << "the terrain's one rect does not cover the whole terrain";
+}
+
+// A terrain that leaves the pages leaves the published tables: after a publish of two paged terrains and one of
+// the first alone, the feature holds the height and surface tables that a new feature publishes from the same pages.
+TEST(TerrainPageFeature, ATerrainThatLeavesThePagesLeavesNoPublishedTable)
+{
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords}, DesktopSurfacePageProfile());
+    const PagedTerrainRequest first = FlatTileRequest(257);
+    PagedTerrainRequest second = FlatTileRequest(257);
+    second.Terrain = first.Terrain + 1u;
+    second.SourceIdentity = first.SourceIdentity + 1u;
+    const std::array planes{PageStreaming::PageFieldKind::Splat};
+    const TerrainSurfacePageSource surface = EmptySurfaceSource(planes);
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the fields
+    const Mathematics::WorldPosition camera{128.0, 10.0, 128.0};
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    pages.Request(first, std::span(&camera, 1), view);
+    RequestSurface(pages, first.Terrain, surface);
+    pages.Request(second, std::span(&camera, 1), view);
+    RequestSurface(pages, second.Terrain, surface);
+    pages.Update(2, 1.0f / 60.0f, false, 2);
+    TerrainPageFeature kept;
+    kept.Publish(pages);
+    const std::vector<uint32> both{first.Terrain, second.Terrain};
+    ASSERT_EQ(TerrainHeightPagesTestAccess::PublishedHeightTableTerrains(kept), both);
+    ASSERT_EQ(TerrainHeightPagesTestAccess::PublishedSurfaceTableTerrains(kept), both);
+
+    RequestGpuPages(pages, first, surface, 3);
+    kept.Publish(pages);
+    TerrainPageFeature fresh;
+    fresh.Publish(pages);
+    const std::vector<uint32> firstOnly{first.Terrain};
+    EXPECT_EQ(TerrainHeightPagesTestAccess::PublishedHeightTableTerrains(fresh), firstOnly);
+    EXPECT_EQ(TerrainHeightPagesTestAccess::PublishedSurfaceTableTerrains(fresh), firstOnly);
+    EXPECT_EQ(TerrainHeightPagesTestAccess::PublishedHeightTableTerrains(kept),
+              TerrainHeightPagesTestAccess::PublishedHeightTableTerrains(fresh));
+    EXPECT_EQ(TerrainHeightPagesTestAccess::PublishedSurfaceTableTerrains(kept),
+              TerrainHeightPagesTestAccess::PublishedSurfaceTableTerrains(fresh));
+}
+
+// A latch takes every published upload: a later publish to the same slot starts a new upload, for the
+// height field and for the surface field.
+TEST_P(TerrainPageFeatureGpu, APublishAfterALatchKeepsTheNewUploadOfASlotTheLatchTook)
+{
+    {
+        constexpr uint32 kSlot = 5u;
+        constexpr std::size_t kPageBytes = PageStreaming::kPageSampleCount * sizeof(float32);
+        TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+                           DesktopSurfacePageProfile());
+        TerrainPageFeature feature;
+        pages.Uploads().push_back(HeightPageUpload{kSlot, std::vector<uint8>(kPageBytes, 1u)});
+        pages.Surface().Uploads().push_back(SurfacePageUpload{kSlot, 1u, std::vector<uint8>(4u, 1u)});
+        feature.Publish(pages);
+        feature.Latch(*m_Device, 1, std::nullopt);
+        pages.Uploads().push_back(HeightPageUpload{kSlot, std::vector<uint8>(kPageBytes, 2u)});
+        pages.Surface().Uploads().push_back(SurfacePageUpload{kSlot, 1u, std::vector<uint8>(4u, 2u)});
+        feature.Publish(pages);
+
+        const std::vector<HeightPageUpload>& uploads = TerrainHeightPagesTestAccess::PublishedUploads(feature);
+        EXPECT_EQ(uploads.size(), 1u) << "the upload went to the index of an upload that the latch took";
+        if (!uploads.empty())
+            EXPECT_EQ(uploads[0].Bytes.front(), 2u);
+        const std::vector<SurfacePageUpload>& surfaceUploads =
+            TerrainHeightPagesTestAccess::PublishedSurfaceUploads(feature);
+        EXPECT_EQ(surfaceUploads.size(), 1u) << "the surface upload went to the index of an upload that the latch took";
+        if (!surfaceUploads.empty())
+            EXPECT_EQ(surfaceUploads[0].Bytes.front(), 2u);
+    }
+}
+
 TEST(TerrainPages, APlanetsResidentPagesReachItsTableWordsUploadsAndDirtyFacesUnderItsRenderTerrain)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PlanetPagedRequest request = FlatPlanetRequest(true);
     const Mathematics::Vector3 camera{2005.0f, 0.0f, 0.0f};
@@ -1239,7 +1706,7 @@ TEST(TerrainPages, APlanetsResidentPagesReachItsTableWordsUploadsAndDirtyFacesUn
             dirtyFaces[rect.Face] = true;
         }
         TerrainHeightPagesTestAccess::PlanetDirtyRegions(pages) = {};
-        EXPECT_TRUE(pages.DirtyRects().empty()) << "a planet's changes are face rects, not terrain-UV rects";
+        EXPECT_TRUE(pages.HeightChanges().empty()) << "a planet's changes are face rects, not terrain-UV rects";
     }
     for (uint32 face = 0; face < PageStreaming::kPageStoreMaxFaces; ++face)
         EXPECT_TRUE(dirtyFaces[face]) << "face " << face << ": the switch to pages re-evaluates every face";
@@ -1331,7 +1798,7 @@ bool RunPlanetFrames(TerrainPages& pages, const PlanetPagedRequest& request, uin
 
 TEST(TerrainPages, APlanetIsPublishedOnlyOnceItsTopLevelIsResidentAndAgainAfterADeviceRestart)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PlanetPagedRequest request = FlatPlanetRequest(true);
     const uint32 topLevel = static_cast<uint32>(
@@ -1350,7 +1817,7 @@ TEST(TerrainPages, APlanetIsPublishedOnlyOnceItsTopLevelIsResidentAndAgainAfterA
 // with the bump, and the CBT re-evaluates around the bump on that face only, though no page changes its slot.
 TEST(TerrainHeightPages, AnOverlayOnOneFaceOfAPlanetRewritesItsPagesWithTheBumpAndDirtiesThatFace)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     PlanetPagedRequest request = FlatPlanetRequest(true);
     const uint32 faceSamples = request.Shape.FaceSamples;
@@ -1432,7 +1899,7 @@ float32 LargestUploadedHeight(TerrainPages& pages)
 // restarted stream ignores it (its samples are the old lattice's), so every page is the relief alone.
 TEST(TerrainHeightPages, APlanetIgnoresAnOverlayMadeForItsOldLattice)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     PlanetPagedRequest request = FlatPlanetRequest(true);
     const uint32 oldSamples = request.Shape.FaceSamples;
@@ -1488,7 +1955,7 @@ namespace
 // 40 frames on a cache of `slots`, with the narrow arm's fit or without it.
 std::vector<PageLevelCounts> FlatPlanetCounts(uint32 slots, bool fitToSlots)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{slots, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{slots, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     PageStreaming::GeneratedPlanetLattice lattice;
     lattice.ReferenceRadius = 2000.0;
@@ -1498,7 +1965,7 @@ std::vector<PageLevelCounts> FlatPlanetCounts(uint32 slots, bool fitToSlots)
     };
     lattice.HeightRange = [](const Mathematics::Vector3&, float32, float32) { return PageStreaming::PageHeightRange{}; };
     PlanetPagedRequest request;
-    request.Planet = 7;
+    request.Planet = ECS::EntityHandle(7, 1);
     request.SourceIdentity = 1;
     request.Name = "planet";
     request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
@@ -1533,7 +2000,7 @@ uint32 Wanted(const std::vector<PageLevelCounts>& levels)
 // pinned level on every face resolves at or below that level, and the entries count the table's pages.
 TEST(TerrainPages, TheStatsNameEachPlanetFacesEntriesAndTheLevelEachPinnedPageResolvesTo)
 {
-    TerrainPages pages(nullptr, nullptr,
+    TerrainPages pages(nullptr,
                        HeightPageProfile{kDesktopHeightPages.Slots, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     PageStreaming::GeneratedPlanetLattice lattice;
@@ -1546,7 +2013,7 @@ TEST(TerrainPages, TheStatsNameEachPlanetFacesEntriesAndTheLevelEachPinnedPageRe
         return PageStreaming::PageHeightRange{};
     };
     PlanetPagedRequest request;
-    request.Planet = 7;
+    request.Planet = ECS::EntityHandle(7, 1);
     request.SourceIdentity = 1;
     request.Name = "planet";
     request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
@@ -1626,7 +2093,7 @@ void RunPlanetSurfaceFrames(TerrainPages& pages, const PlanetPagedRequest& heigh
                             float32 targetPixels = 11.0f)
 {
     const Mathematics::Vector3 camera{static_cast<float32>(height.Shape.ReferenceRadius) + altitude, 0.0f, 0.0f};
-    const PageRequestCamera everyWay{camera, {}, 0.0f, false};
+    const PageRequestCamera everyWay{Mathematics::WorldPosition::FromVector3(camera), {}, 0.0f, false};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, targetPixels);
     for (const uint64 end = frame + count; frame < end; ++frame)
     {
@@ -1653,7 +2120,7 @@ void RunPlanetSurfaceFrames(TerrainPages& pages, const PlanetPagedRequest& heigh
 // its surface table resolves every sample at the top level.
 TEST(TerrainPages, APlanetsSurfacePagesLoadOnSixFacesAndItsSurfaceTableResolvesTheTopLevel)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     const PlanetPagedRequest height = FlatPlanetRequest(true);
     const uint32 faceSamples = height.Shape.FaceSamples;
@@ -1684,13 +2151,64 @@ TEST(TerrainPages, APlanetsSurfacePagesLoadOnSixFacesAndItsSurfaceTableResolvesT
     EXPECT_GE(uploaded.Size(), PageStreaming::kPageStoreMaxFaces);
 }
 
+// A planet requested with no camera keeps its surface stream and the request of its last view: past the
+// residency's release hysteresis the same surface pages are wanted and resident on every level, and the view's
+// next frame loads none of them again.
+TEST(TerrainPages, APlanetRequestedWithNoCameraKeepsItsSurfacePages)
+{
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+                       DesktopSurfacePageProfile());
+    const PlanetPagedRequest height = FlatPlanetRequest(true);
+    const Components::TerrainSurfaceRulesEffect rules = MakeDefaultPlanetSurfaceRules(-10.0f, 10.0f);
+    PlanetSurfacePagedRequest surface;
+    surface.Planet = height.Planet;
+    surface.Rules = &rules;
+    surface.RulesIdentity = 1;
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    uint64 frame = 2;
+    FlatMap<uint32, std::vector<uint8>> uploaded;
+    std::vector<PageStreaming::PageAddress> rewrites;
+    RunPlanetSurfaceFrames(pages, height, surface, frame, 40, uploaded, rewrites);
+    std::vector<PageStreamCounts> viewed;
+    pages.StreamCounts(viewed);
+    const auto viewedSurface = std::ranges::find(viewed, true, &PageStreamCounts::Surface);
+    ASSERT_NE(viewedSurface, viewed.end());
+    ASSERT_GT(viewedSurface->Levels.front().Wanted, 0u) << "the camera 5 m up needs level 0";
+    for (const PageLevelCounts& level : viewedSurface->Levels)
+        ASSERT_EQ(level.Resident, level.Wanted) << "the view's surface pages are not all resident";
+
+    // Past the residency's release hysteresis.
+    for (const uint64 last = frame + 40; frame < last; ++frame)
+    {
+        pages.RequestPlanet(height, {}, PageLevelView{});
+        pages.RequestPlanetSurface(surface, {}, PageLevelView{});
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+        pages.Surface().Uploads().clear();
+        pages.Uploads().clear();
+    }
+    std::vector<PageStreamCounts> unviewed;
+    pages.StreamCounts(unviewed);
+    const auto unviewedSurface = std::ranges::find(unviewed, true, &PageStreamCounts::Surface);
+    ASSERT_NE(unviewedSurface, unviewed.end()) << "the frames with no view ended the surface stream";
+    ASSERT_EQ(unviewedSurface->Levels.size(), viewedSurface->Levels.size());
+    for (std::size_t level = 0; level < viewedSurface->Levels.size(); ++level)
+    {
+        EXPECT_EQ(unviewedSurface->Levels[level].Wanted, viewedSurface->Levels[level].Wanted) << "level " << level;
+        EXPECT_EQ(unviewedSurface->Levels[level].Resident, viewedSurface->Levels[level].Resident) << "level " << level;
+    }
+
+    uploaded.Clear();
+    RunPlanetSurfaceFrames(pages, height, surface, frame, 1, uploaded, rewrites);
+    EXPECT_EQ(uploaded.Size(), 0u) << "the view's next frame loads its surface pages again";
+}
+
 // The surface field holds the planar count until a planet comes and the planet count while it streams.
 // A planet whose view needs more pages than that is requested a level coarser until it fits, and every
 // page it then wants becomes resident.
 TEST(TerrainPages, APlanetGrowsTheSurfaceFieldToItsSlotsAndFitsItsSurfaceRequestToThem)
 {
     constexpr SurfacePageProfile kProfile{16u, 64u};
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords}, kProfile);
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords}, kProfile);
     EXPECT_EQ(pages.Surface().Geometry().SlotsPerRow, 4u) << "no planet: the planar slots";
     const PlanetPagedRequest height = FlatPlanetRequest(true);
     const Components::TerrainSurfaceRulesEffect rules = MakeDefaultPlanetSurfaceRules(-10.0f, 10.0f);
@@ -1739,7 +2257,7 @@ TEST(TerrainPages, APlanetGrowsTheSurfaceFieldToItsSlotsAndFitsItsSurfaceRequest
 // rewritten page reads the write.
 TEST(TerrainPages, ALayerWriteRewritesTheSurfacePagesWhoseWindowReadsItPastTheirOwnedSamples)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
     PlanetPagedRequest height = FlatPlanetRequest(true);
     const uint32 faceSamples = height.Shape.FaceSamples;
@@ -1790,4 +2308,322 @@ TEST(TerrainPages, ALayerWriteRewritesTheSurfacePagesWhoseWindowReadsItPastTheir
         EXPECT_TRUE(PageStreaming::PageReadsLevel0Rect(address, bump, PageStreaming::kPageSurfaceWindowMarginSamples))
             << "face " << int(address.Face) << " level " << int(address.Level) << " page (" << address.X << ", "
             << address.Z << ") was rewritten though its window does not read the write";
+}
+
+namespace
+{
+
+// A fresh TerrainService for one test.
+struct ScopedTerrainService
+{
+    ScopedTerrainService()
+    {
+        if (TerrainService::IsInitialized())
+            TerrainService::Shutdown();
+        TerrainService::Initialize();
+    }
+
+    ~ScopedTerrainService()
+    {
+        if (TerrainService::IsInitialized())
+            TerrainService::Shutdown();
+    }
+};
+
+// A 512 m terrain at 2 samples a meter has a lattice of 1025 samples a side. A heightmap of 1025 samples a side is on
+// that grid, so lattice level L reads mip L of the heightmap alone.
+constexpr uint32 kDecodedSamples = 1025;
+constexpr float32 kDecodedSize = 512.0f;
+// One step of a 16-bit heightmap, in normalized height.
+constexpr float32 kSixteenBitStep = 1.0f / 65535.0f;
+
+// Normalized heights in [0, 1] that differ at every level (FieldHeight stays within +/- 20).
+Terrain::HeightfieldData RoughHeightmap()
+{
+    Terrain::HeightfieldData heightmap(kDecodedSamples, kDecodedSamples);
+    for (uint32 z = 0; z < kDecodedSamples; ++z)
+        for (uint32 x = 0; x < kDecodedSamples; ++x)
+            heightmap.SetSample(x, z, 0.5f + Test::FieldHeight(float32(x), float32(z)) / 48.0f);
+    return heightmap;
+}
+
+// The sample of `mip` that apron-included page index `index` of page coordinate `page` holds, edge-clamped.
+uint32 MipSampleIndex(uint32 page, uint32 index, uint32 mipSamples)
+{
+    const int64 sample = int64(page) * PageStreaming::kPageOwnedSamples + index - PageStreaming::kPageApronSamples;
+    return static_cast<uint32>(std::clamp<int64>(sample, 0, int64(mipSamples) - 1));
+}
+
+// The samples of `page` (row-major, apron included) as the mip of its level holds them.
+std::vector<float32> MipPageSamples(const PageStreaming::HeightmapMipChain& chain, const PageStreaming::PageAddress& page)
+{
+    const Terrain::HeightfieldData& mip = chain.Mip(page.Level);
+    constexpr uint32 kStride = PageStreaming::kPageStrideSamples;
+    std::vector<float32> samples(PageStreaming::kPageSampleCount);
+    for (uint32 r = 0; r < kStride; ++r)
+        for (uint32 c = 0; c < kStride; ++c)
+            samples[r * kStride + c] = mip.GetSample(MipSampleIndex(page.X, c, mip.GetWidth()),
+                                                     MipSampleIndex(page.Z, r, mip.GetHeight()));
+    return samples;
+}
+
+// The row-major index of the sample `across` samples into a page along the axis that crosses a border and `along`
+// samples along that border.
+uint32 BorderSampleIndex(bool alongX, uint32 across, uint32 along)
+{
+    constexpr uint32 kStride = PageStreaming::kPageStrideSamples;
+    return alongX ? along * kStride + across : across * kStride + along;
+}
+
+// True when `page` and the next page along X (`alongX`) or Z share their border: the last owned sample of `page`
+// is the next page's apron, and the apron of `page` is the next page's first owned sample.
+bool SharesBorder(std::span<const float32> page, std::span<const float32> next, bool alongX)
+{
+    constexpr uint32 kLastOwned = PageStreaming::kPageOwnedSamples;
+    for (uint32 i = 0; i < PageStreaming::kPageStrideSamples; ++i)
+        if (page[BorderSampleIndex(alongX, kLastOwned, i)] != next[BorderSampleIndex(alongX, 0u, i)] ||
+            page[BorderSampleIndex(alongX, kLastOwned + 1u, i)] != next[BorderSampleIndex(alongX, 1u, i)])
+            return false;
+    return true;
+}
+
+} // namespace
+
+// A decoded heightmap with no store, paged by the extraction's driver with a view: every page that the view wants
+// reaches the page table, holds the mip of its level within one 16-bit step, and shares its border with its neighbors.
+TEST(TerrainHeightPages, ADecodedHeightmapWithNoStoreDrawsTheHeightPagesItsViewWants)
+{
+    Rendering::DeviceDesc desc{};
+    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    std::unique_ptr<Rendering::IDevice> ownDevice;
+    std::string skipReason;
+    Rendering::IDevice* device = TestUtils::AcquireRecordedTestDevice(desc, ownDevice, skipReason);
+    if (!device)
+        GTEST_SKIP() << skipReason;
+    if (CBTTerrain::CBTDeviceRunsNarrowArm(device->PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
+                                           device->GetCapabilities().supportsShaderInt64))
+        GTEST_SKIP() << "the device runs the narrow CBT arm, which draws no height pages";
+
+    ScopedTerrainService scoped;
+    TerrainService& service = TerrainService::Get();
+    service.SetHeightModifiersPresent(false);
+    const GUID heightmap = GUID::Generate();
+    service.SeedDecodedHeightmapForTests(heightmap, RoughHeightmap());
+
+    Components::Terrain component;
+    component.SizeX = kDecodedSize;
+    component.SizeZ = kDecodedSize;
+    component.HeightScale = 64.0f;
+    component.SamplesPerMeter = 2.0f;
+    component.Domain = Components::TerrainDomain::Planar;
+    component.BaseSource = Components::TerrainBaseSource::HeightmapAsset;
+    component.TerrainAssetGuid.Set(heightmap);
+    const TiledTerrainHandle tiledHandle =
+        service.CreateTiledTerrain(service.BuildTiledTerrainConfig(component, "", std::nullopt));
+    TiledTerrainData* tiled = service.GetTiledTerrainData(tiledHandle);
+    ASSERT_NE(tiled, nullptr);
+    Terrain::TerrainConfig renderConfig{};
+    renderConfig.HeightmapWidth = 3;
+    renderConfig.HeightmapHeight = 3;
+    renderConfig.WorldSizeX = kDecodedSize;
+    renderConfig.WorldSizeZ = kDecodedSize;
+    const TerrainHandle render = service.CreateTerrain(renderConfig);
+    tiled->GlobalGpuHandleIndex = render.Index;
+    tiled->GlobalGpuHandleGeneration = render.Generation;
+    const std::shared_ptr<const PageStreaming::HeightmapMipChain> chain =
+        service.ResolveHeightmapMips(tiled->Config.Base);
+    ASSERT_NE(chain, nullptr);
+
+    using Access = TerrainHeightPagesTestAccess;
+    const TiledRenderExtent extent = ComputeTiledRenderExtent(tiled->Config);
+    const Mathematics::WorldPosition camera{tiled->Corner().ExactX() + 60.0, 40.0, tiled->Corner().ExactZ() + 60.0};
+    const float32 focalScale = 1.0f / std::tan(0.5f); // a vertical field of view of one radian
+    TerrainPages& pages = service.GetTerrainPages();
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    bool settled = false;
+    for (uint64 frame = 2; frame < 600 && !settled; ++frame)
+    {
+        RequestTiledTerrainPages(service, *device, *tiled, extent, render, "Decoded512", 0.0f, component.HeightScale,
+                                 component.TargetPixelError, {&camera, 1}, {}, focalScale);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+        const PageTable& table = Access::Table(pages, render.Index);
+        const std::span<const PageStreaming::PageWant> wanted = Access::WantedPages(pages, render.Index);
+        settled = !wanted.empty();
+        for (const PageStreaming::PageWant& want : wanted)
+            settled = settled && table.Entry(want.Address) != PageStreaming::kNoPage;
+        if (!settled)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    std::vector<uint32> paged;
+    pages.PagedTerrains(paged);
+    EXPECT_NE(std::find(paged.begin(), paged.end(), render.Index), paged.end())
+        << "the GPU does not draw the decoded heightmap's pages";
+    EXPECT_NE(pages.PackedTable(render.Index), nullptr) << "no page table of the decoded heightmap reaches the GPU";
+    const std::span<const PageStreaming::PageWant> wanted = Access::WantedPages(pages, render.Index);
+    ASSERT_FALSE(wanted.empty()) << "the view wants no height page of the decoded heightmap";
+    ASSERT_TRUE(settled) << "the pages the view wants did not all reach the page table";
+    ASSERT_EQ(Access::Table(pages, render.Index).Levels().front().SamplesX, kDecodedSamples)
+        << "the lattice is not on the heightmap's grid: the oracle does not hold";
+    EXPECT_TRUE(std::any_of(wanted.begin(), wanted.end(),
+                            [](const PageStreaming::PageWant& want) { return want.Address.Level > 0u; }))
+        << "the view wants no coarse page: the filtered levels go untested";
+
+    const uint32 stream = Access::Stream(pages, render.Index);
+    FlatMap<PageStreaming::PageAddress, std::vector<float32>> drawn;
+    for (const PageStreaming::PageWant& want : wanted)
+    {
+        const PageStreaming::PageAddress& address = want.Address;
+        const std::vector<uint8>* bytes = pages.Residency().Bytes(stream, address);
+        ASSERT_NE(bytes, nullptr) << "level " << int(address.Level) << " page (" << address.X << ", " << address.Z
+                                  << ") has a table entry and no samples";
+        const std::span<const float32> heights = PageStreaming::HeightSamples(*bytes);
+        ASSERT_EQ(heights.size(), PageStreaming::kPageSampleCount);
+        const std::vector<float32> expected = MipPageSamples(*chain, address);
+        float32 worst = 0.0f;
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            worst = std::max(worst, std::abs(heights[i] - expected[i]));
+        EXPECT_LE(worst, kSixteenBitStep) << "level " << int(address.Level) << " page (" << address.X << ", "
+                                          << address.Z << ") differs from the heightmap's mip by " << worst;
+        drawn.InsertOrAssign(address, std::vector<float32>(heights.begin(), heights.end()));
+    }
+
+    uint32 borders = 0;
+    for (const auto& [address, samples] : drawn)
+        for (const bool alongX : {true, false})
+        {
+            PageStreaming::PageAddress next = address;
+            (alongX ? next.X : next.Z) += 1u;
+            const std::vector<float32>* neighbor = drawn.Find(next);
+            if (!neighbor)
+                continue;
+            ++borders;
+            EXPECT_TRUE(SharesBorder(samples, *neighbor, alongX))
+                << "level " << int(address.Level) << " page (" << address.X << ", " << address.Z
+                << ") does not share its border with the next page along " << (alongX ? "X" : "Z");
+        }
+    EXPECT_GT(borders, 0u) << "no two wanted pages are neighbors: the borders go untested";
+    service.DestroyTerrain(render);
+    service.DestroyTiledTerrain(tiledHandle);
+}
+
+// TeleportHold stays inactive until restarted, ignores non-positive and NaN deltas, clamps each update
+// step to kMaxStepDuration, and clears once the remaining duration reaches the end tolerance.
+TEST(TeleportHold, RestartsClampsSlowStepsIgnoresNonPositiveDeltasAndExpires)
+{
+    TeleportHold hold;
+    EXPECT_FALSE(hold.IsActive());
+    hold.Advance(1.0f);
+    EXPECT_FALSE(hold.IsActive());
+
+    hold.Restart(std::chrono::milliseconds(250));
+    EXPECT_TRUE(hold.IsActive());
+
+    // Non-positive and NaN deltas count no hold time.
+    hold.Advance(0.0f);
+    hold.Advance(-1.0f);
+    hold.Advance(std::numeric_limits<float32>::quiet_NaN());
+    EXPECT_TRUE(hold.IsActive());
+
+    // Slow frames clamp to kMaxStepDuration (100 ms): 250 ms stays active for 2 slow steps and ends on the 3rd.
+    hold.Advance(1.0f);
+    EXPECT_TRUE(hold.IsActive());
+    hold.Advance(1.0f);
+    EXPECT_TRUE(hold.IsActive());
+    hold.Advance(1.0f);
+    EXPECT_FALSE(hold.IsActive());
+}
+
+// CameraTeleportWindow starts inactive on the first frame, enters teleport mode on a 3D jump past the configured
+// threshold (horizontal or vertical), holds for the configured duration with slow-frame clamping and
+// non-positive delta rejection, and ends cleanly once the hold elapses.
+TEST(CameraTeleportWindow, HoldsTeleportModeAcrossFramesAfterA3DJumpAndExpiresCleanly)
+{
+    const StreamingConfig defaults{};
+    CameraTeleportWindow window(defaults.TeleportThreshold, defaults.TeleportFullDetailWait);
+    const std::array<Rendering::ViewId, 1> viewIds{1u};
+    const std::array<Mathematics::WorldPosition, 1> origin{Mathematics::WorldPosition{0.0, 10.0, 0.0}};
+    const std::array<Mathematics::WorldPosition, 1> shortMove{Mathematics::WorldPosition{500.0, 10.0, 0.0}};
+    const std::array<Mathematics::WorldPosition, 1> verticalCut{Mathematics::WorldPosition{500.0, 3000.0, 0.0}};
+
+    EXPECT_FALSE(window.Update(viewIds, origin, nullptr, 1.0f / 60.0f)) << "first frame is not a jump";
+    EXPECT_FALSE(window.Update(viewIds, shortMove, nullptr, 1.0f / 60.0f)) << "move under threshold is not a jump";
+
+    // A vertical 3D cut past 2000 m enters teleport mode without counting the jump frame's delta.
+    EXPECT_TRUE(window.Update(viewIds, verticalCut, nullptr, 1.0f));
+
+    // Non-positive and NaN deltas do not shorten the hold window.
+    EXPECT_TRUE(window.Update(viewIds, verticalCut, nullptr, 0.0f));
+    EXPECT_TRUE(window.Update(viewIds, verticalCut, nullptr, -1.0f));
+    EXPECT_TRUE(window.Update(viewIds, verticalCut, nullptr, std::numeric_limits<float32>::quiet_NaN()));
+
+    // Slow frames clamp to TeleportHold::kMaxStepDuration (100 ms), so 500 ms holds for 4 slow updates and ends on the 5th.
+    for (uint32 slowFrame = 0; slowFrame < 4u; ++slowFrame)
+        EXPECT_TRUE(window.Update(viewIds, verticalCut, nullptr, 1.0f)) << "slow frame " << slowFrame;
+    EXPECT_FALSE(window.Update(viewIds, verticalCut, nullptr, 1.0f)) << "5th slow frame ends the 500 ms hold";
+
+    // Caller-configured threshold and hold duration control both cut detection and hold length.
+    CameraTeleportWindow customWindow(100.0f, std::chrono::milliseconds(200));
+    const std::array<Mathematics::WorldPosition, 1> smallJump{Mathematics::WorldPosition{150.0, 10.0, 0.0}};
+    EXPECT_FALSE(customWindow.Update(viewIds, origin, nullptr, 1.0f / 60.0f));
+    EXPECT_TRUE(customWindow.Update(viewIds, smallJump, nullptr, 1.0f / 60.0f));
+    EXPECT_TRUE(customWindow.Update(viewIds, smallJump, nullptr, 0.1f));
+    EXPECT_FALSE(customWindow.Update(viewIds, smallJump, nullptr, 0.1f));
+
+    // Far from the origin (where float32 spacing is 64 m), double subtraction still separates a 99.5 m move
+    // from a 100.5 m cut against a 100 m threshold.
+    CameraTeleportWindow farWindow(100.0f, std::chrono::milliseconds(100));
+    const std::array<Mathematics::WorldPosition, 1> farStart{Mathematics::WorldPosition{1.0e9, 10.0, 0.0}};
+    const std::array<Mathematics::WorldPosition, 1> farUnder{Mathematics::WorldPosition{1.0e9 + 99.5, 10.0, 0.0}};
+    const std::array<Mathematics::WorldPosition, 1> farOver{Mathematics::WorldPosition{1.0e9 + 200.0, 10.0, 0.0}};
+    EXPECT_FALSE(farWindow.Update(viewIds, farStart, nullptr, 1.0f / 60.0f));
+    EXPECT_FALSE(farWindow.Update(viewIds, farUnder, nullptr, 1.0f / 60.0f));
+    EXPECT_TRUE(farWindow.Update(viewIds, farOver, nullptr, 1.0f / 60.0f));
+}
+
+// Each rendered view tracks its own previous position: a second view jumping enters teleport mode, an OnDemand
+// view skipping a frame does not cause a false teleport, an unset view (id 0) is ignored, and released views
+// are pruned from the tracked-view map without false teleports when another view stays parked.
+TEST(CameraTeleportWindow, TracksViewsIndependentlySkipsUnsetCamerasAndPrunesReleasedViews)
+{
+    Engine::Renderer::ViewRegistry registry;
+    const Rendering::CameraId firstCamera = registry.AllocateCamera("First");
+    const Rendering::CameraId secondCamera = registry.AllocateCamera("Second");
+    const Rendering::ViewId firstView = registry.AllocateView("First", firstCamera);
+    const Rendering::ViewId secondView = registry.AllocateView("Second", secondCamera);
+
+    const StreamingConfig defaults{};
+    CameraTeleportWindow window(defaults.TeleportThreshold, defaults.TeleportFullDetailWait);
+    const Mathematics::WorldPosition firstPos{0.0, 10.0, 0.0};
+    const Mathematics::WorldPosition secondPos{10000.0, 10.0, 0.0};
+    const Mathematics::WorldPosition secondJumped{15000.0, 10.0, 0.0};
+
+    // Initial observation with an unset camera (id 0) beside two live views does not trigger teleport mode.
+    const std::array<Rendering::ViewId, 3> initialIds{firstView, secondView, Rendering::ViewId{0}};
+    const std::array<Mathematics::WorldPosition, 3> initialPositions{firstPos, secondPos, Mathematics::WorldPosition{}};
+    EXPECT_FALSE(window.Update(initialIds, initialPositions, &registry, 1.0f / 60.0f));
+    EXPECT_EQ(window.TrackedViewCount(), 2u) << "unset view id 0 must not enter the tracked-view map";
+
+    // When firstView skips a frame (OnDemand), secondView staying put at 10 km from firstView is not a teleport.
+    const std::array<Rendering::ViewId, 1> onlySecondId{secondView};
+    const std::array<Mathematics::WorldPosition, 1> onlySecondPos{secondPos};
+    EXPECT_FALSE(window.Update(onlySecondId, onlySecondPos, &registry, 1.0f / 60.0f));
+    EXPECT_EQ(window.TrackedViewCount(), 2u) << "a live OnDemand view that skips a frame stays tracked";
+
+    // secondView jumping 5 km triggers teleport mode even while firstView stays stationary.
+    const std::array<Rendering::ViewId, 2> bothIds{firstView, secondView};
+    const std::array<Mathematics::WorldPosition, 2> secondCutPositions{firstPos, secondJumped};
+    EXPECT_TRUE(window.Update(bothIds, secondCutPositions, &registry, 1.0f / 60.0f));
+    EXPECT_EQ(window.TrackedViewCount(), 2u);
+
+    // Release secondView: the next update prunes its entry from the map and drains the hold cleanly.
+    ASSERT_TRUE(registry.ReleaseView(secondView));
+    const std::array<Rendering::ViewId, 1> onlyFirstId{firstView};
+    const std::array<Mathematics::WorldPosition, 1> onlyFirstPos{firstPos};
+    EXPECT_TRUE(window.Update(onlyFirstId, onlyFirstPos, &registry, 0.1f));
+    EXPECT_EQ(window.TrackedViewCount(), 1u) << "releasing secondView did not prune its tracked entry";
+    for (uint32 drainFrame = 1; drainFrame < 4u; ++drainFrame)
+        EXPECT_TRUE(window.Update(onlyFirstId, onlyFirstPos, &registry, 0.1f)) << "drain frame " << drainFrame;
+    EXPECT_FALSE(window.Update(onlyFirstId, onlyFirstPos, &registry, 0.1f));
 }

@@ -86,8 +86,7 @@ void BuildPoseToSkinMatrices(const SkeletonData& skeleton,
             : bones;
     outCompactSkinMatrices->resize(static_cast<size_t>(jointCount) * 16u);
 
-    const glm::mat4 meshRoot = glm::make_mat4(skeleton.MeshRootWorld);
-    const glm::mat4 meshRootInverse = glm::inverse(meshRoot);
+    const glm::mat4 meshRootInverse = glm::inverse(skeleton.MeshRootWorld.GetGLM());
     for (uint32_t jointIndex = 0; jointIndex < jointCount; ++jointIndex)
     {
         const uint32_t nodeIndex = (jointIndex < skeleton.JointNodes.size()) ? skeleton.JointNodes[jointIndex] : jointIndex;

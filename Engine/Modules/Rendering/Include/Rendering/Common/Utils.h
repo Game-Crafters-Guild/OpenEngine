@@ -78,11 +78,6 @@ namespace Rendering {
             return alignment ? (value / alignment) * alignment : value;
         }
 
-
-        // Hash utilities
-        [[nodiscard]] size_t HashString(const std::string& str) noexcept;
-        [[nodiscard]] size_t HashBytes(const void* data, size_t size) noexcept;
-
         // Time utilities
         double GetCurrentTimeSeconds() noexcept;
         uint64_t GetCurrentTimeMilliseconds() noexcept;

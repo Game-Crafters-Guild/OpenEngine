@@ -1,6 +1,6 @@
 #include "PageStoreSerialization.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <bit>
 #include <cmath>

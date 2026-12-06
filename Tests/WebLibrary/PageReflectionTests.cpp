@@ -95,3 +95,16 @@ TEST(PageReflection, AnOpaqueFieldCountsItsBytes)
     ASSERT_NE(probe, nullptr);
     EXPECT_EQ(probe->at("fields").dump(), std::string(kOpaqueProbeFields));
 }
+
+// Transform's position is one WorldPosition element, three doubles in 24 bytes, and its basis nine floats in
+// storage order (column-major).
+TEST(PageReflection, TransformGivesItsPositionAsAWorldPositionAndItsBasisAsFloats)
+{
+    const nlohmann::ordered_json document =
+        nlohmann::ordered_json::parse(GameEngine::WebLibrary::BuildReflectionJson());
+    const nlohmann::ordered_json* transform = FindComponentPage(document, "Transform");
+    ASSERT_NE(transform, nullptr);
+    EXPECT_EQ(transform->at("fields").dump(),
+              std::string(R"([{"name":"Position","tsName":"position","kind":"WorldPosition","offset":0,"size":24,"count":1},)"
+                          R"({"name":"Basis","tsName":"basis","kind":"Float","offset":24,"size":36,"count":9}])"));
+}

@@ -28,7 +28,7 @@
 #include "Sky/SkyEnvironment/SkyEnvironmentComponentTraits.h"
 #include "Sky/SkyEnvironment/SkyEnvironmentCreation.h"
 #include "Sky/SkySun/SkySunLinkUndo.h"
-#include "UndoRedo/MultiEntityComponentSnapshot.h"
+#include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <cstdio>
@@ -93,7 +93,7 @@ struct SkyUndoRig
         Undo.BeginCompound(label);
         auto edit = Undo.BeginInteractiveEdit(
             label, Editor::MultiEntityUndo::MakeComponentSnapshotTarget(
-                       &World, {Sky}, ECS::GetComponentTypeId<Components::SkyEnvironment>(), nullptr, label));
+                       &World, {Sky}, ECS::GetComponentTypeId<Components::SkyEnvironment>(), nullptr));
         Components::SkyEnvironment updated = *World.GetComponent<Components::SkyEnvironment>(Sky);
         mutate(updated);
         World.AddComponentImmediate(Sky, updated);

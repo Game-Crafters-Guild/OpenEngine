@@ -9,13 +9,14 @@ layout(set = 0, binding = 5) uniform CameraUBO {
 } cam;
 
 layout(push_constant) uniform PC {
-    mat4 uModel; // unit shape -> world: columns = axes * half extents (a sphere's radius), center
+    mat4 uModel; // unit shape -> the render origin's frame: columns = axes * half extents (a sphere's radius), center
     vec4 uColor; // rgb = the mark-up's color (linear), a = body alpha
     vec4 uRim;   // x = rim power, y = rim gain, z = rim budget, w = shape (0 box, 1 sphere)
+    vec4 uEye;   // xyz = the eye relative to the render origin
 } pc;
 
 layout(location = 0) out vec3 vNormalWS;
-layout(location = 1) out vec3 vPositionWS;
+layout(location = 1) out vec3 vPositionRel; // relative to the render origin
 layout(location = 2) out vec2 vFacePoint;            // a box face's point in [-1, 1]
 layout(location = 3) flat out vec2 vFaceHalfExtents; // the face's half extents (meters)
 
@@ -81,10 +82,10 @@ void main()
         localNormal = normal;
         vFaceHalfExtents = vec2(length(mat3(pc.uModel) * tangent), length(mat3(pc.uModel) * bitangent));
     }
-    vec4 world = pc.uModel * vec4(localPosition, 1.0);
-    vPositionWS = world.xyz;
+    vec4 position = pc.uModel * vec4(localPosition, 1.0);
+    vPositionRel = position.xyz;
     // A box's face normal maps to its axis and a sphere's scale is uniform, so the model's own
     // 3x3 carries the normal; the fragment normalizes.
     vNormalWS = mat3(pc.uModel) * localNormal;
-    gl_Position = cam.uVP * world;
+    gl_Position = cam.uVPRel * position;
 }

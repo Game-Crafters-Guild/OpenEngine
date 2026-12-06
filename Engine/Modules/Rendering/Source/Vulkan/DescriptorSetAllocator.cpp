@@ -131,7 +131,7 @@ VkDescriptorSet DescriptorSetAllocator::AllocatePersistentLocked(std::vector<Poo
     return set;
 }
 
-VkDescriptorSet DescriptorSetAllocator::AllocateTransient(VkDescriptorSetLayout layout, const char* /*debugName*/) {
+VkDescriptorSet DescriptorSetAllocator::AllocateTransient(VkDescriptorSetLayout layout) {
     std::lock_guard<std::mutex> lock(m_Mutex);
     VkDescriptorPool pool = VK_NULL_HANDLE;
     if (!m_TransientPoolsPerFrame.empty())
@@ -142,12 +142,12 @@ VkDescriptorSet DescriptorSetAllocator::AllocateTransient(VkDescriptorSetLayout 
     return AllocateFromPoolsLocked(m_TransientPools, layout, false, pool);
 }
 
-VkDescriptorSet DescriptorSetAllocator::AllocatePersistent(VkDescriptorSetLayout layout, const char* /*debugName*/) {
+VkDescriptorSet DescriptorSetAllocator::AllocatePersistent(VkDescriptorSetLayout layout) {
     std::lock_guard<std::mutex> lock(m_Mutex);
     return AllocatePersistentLocked(m_PersistentPools, layout, false);
 }
 
-VkDescriptorSet DescriptorSetAllocator::AllocatePersistentUpdateAfterBind(VkDescriptorSetLayout layout, const char* /*debugName*/) {
+VkDescriptorSet DescriptorSetAllocator::AllocatePersistentUpdateAfterBind(VkDescriptorSetLayout layout) {
     std::lock_guard<std::mutex> lock(m_Mutex);
     return AllocatePersistentLocked(m_PersistentPoolsUpdateAfterBind, layout, true);
 }

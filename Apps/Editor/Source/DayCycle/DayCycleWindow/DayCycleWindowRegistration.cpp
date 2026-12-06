@@ -5,6 +5,7 @@
 #include "DayCycle/DayCycleWorkingCopy.h"
 #include "Editor/Registries/EditorPanelRegistry.h"
 #include "EditorChangeNotifications.h"
+#include "UI/Controls/EntityLink.h"
 
 #include <memory>
 #include <utility>
@@ -13,7 +14,6 @@ namespace GameEngine::Editor
 {
 
 void RegisterDayCycleWindow(UndoRedoService* undo, EditorChangeNotifications& notifications,
-                            std::function<std::vector<ECS::EntityHandle>()> selection,
                             std::function<bool()> isPlaying)
 {
     // The editor's notifications outlive every registration: the subscription is never ended.
@@ -22,9 +22,10 @@ void RegisterDayCycleWindow(UndoRedoService* undo, EditorChangeNotifications& no
     EditorPanelDescriptor descriptor;
     descriptor.PanelId = kDayCycleWindowPanelId;
     descriptor.Title = "Day Cycle";
-    descriptor.Factory = [undo, notifications = &notifications, selection = std::move(selection),
+    descriptor.Factory = [undo, notifications = &notifications,
                           isPlaying = std::move(isPlaying)]() -> std::unique_ptr<UIElement> {
-        return std::make_unique<DayCycleWindow>(EditorDayCycleServices(undo, notifications, selection, isPlaying));
+        return std::make_unique<DayCycleWindow>(
+            EditorDayCycleServices(undo, notifications, &EditorUI::EditorSelectedEntities, isPlaying));
     };
     EditorPanelRegistry::Get().RegisterPanel(std::move(descriptor));
 }

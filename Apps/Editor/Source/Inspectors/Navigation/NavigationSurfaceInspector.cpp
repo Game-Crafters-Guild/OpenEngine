@@ -17,6 +17,7 @@
 #include "ECS/World.h"
 #include "Components/Transform.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Pathfinding/PathfindingTypes.h"
 #include "Components/Navigation/NavigationSurface.h"
 #include "PathfindingECS/Navigation.h"
@@ -119,8 +120,8 @@ void SetBadge(InspectorSection& section, const NavigationSurface& surface)
 struct SurfaceBox
 {
     bool Known = false;
-    Mathematics::Vector3 Min;
-    Mathematics::Vector3 Max;
+    Mathematics::WorldPosition Min;
+    Mathematics::WorldPosition Max;
 };
 
 SurfaceBox BoxOf(ECS::World& world, ECS::EntityHandle entity)
@@ -192,13 +193,13 @@ void AddBoundsVectorRow(const InspectorContext& ctx, ECS::ComponentTypeId typeId
                         std::string_view fieldName, const Mathematics::Vector3& value,
                         Mathematics::Vector3 NavigationSurface::*member, bool fitted)
 {
-    UIElement* row = InspectorUI::AddRow(ctx.Parent);
-    InspectorUI::AddLabel(row, label, InspectorDrag::ReflectedTooltip(typeId, fieldName));
     auto field = std::make_unique<Vector3Field>();
     field->AddClass("inspector-vector3");
     field->SetValue(Rendering::Vector3(value.x, value.y, value.z));
-    Vector3Field* raw = field.get();
-    InspectorUI::AddFieldContainer(row)->AddChild(std::move(field));
+    const InspectorUI::Vector3RowParts<Vector3Field> parts = InspectorUI::AddVector3Row(
+        ctx.Parent, label, InspectorDrag::ReflectedTooltip(typeId, fieldName), std::move(field));
+    UIElement* row = parts.Row;
+    Vector3Field* raw = parts.Field;
     if (fitted)
     {
         InspectorUI::DisableRow(row, kFittedBoundsReason);
@@ -209,8 +210,8 @@ void AddBoundsVectorRow(const InspectorContext& ctx, ECS::ComponentTypeId typeId
     auto handlers = InspectorDrag::MakeComponentInteractiveHandlers<NavigationSurface, Rendering::Vector3>(
         ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, std::string("Change Navigation Surface ") + label,
         [member](NavigationSurface& target, const Rendering::Vector3& v) { target.*member = {v.x, v.y, v.z}; }, {});
-    raw->SetOnValueChanging([preview = std::move(handlers.first)](const Rendering::Vector3& v) { preview(v); });
-    raw->SetOnValueChanged([commit = std::move(handlers.second)](const Rendering::Vector3& v) { commit(v); });
+    raw->SetOnValueChanging([preview = std::move(handlers.Preview)](const Rendering::Vector3& v) { preview(v); });
+    raw->SetOnValueChanged([commit = std::move(handlers.Commit)](const Rendering::Vector3& v) { commit(v); });
 }
 
 void AddBoundsRows(const InspectorContext& ctx, ECS::ComponentTypeId typeId, const NavigationSurface& surface,
@@ -222,11 +223,13 @@ void AddBoundsRows(const InspectorContext& ctx, ECS::ComponentTypeId typeId, con
     if (surface.FitBounds)
     {
         // The fitted box in the fields' own terms: Center from the entity's position, Extent half the size.
+        // The corners are read as offsets from the entity, so a surface far from the world origin shows them exactly.
         const auto* transform = ctx.World->GetComponent<Components::WorldTransform>(ctx.Entity);
-        const Mathematics::Vector3 position =
-            transform ? transform->GetPosition() - Mathematics::WorldPosition{} : Mathematics::Vector3();
-        center = box.Known ? (box.Min + box.Max) * 0.5f - position : Mathematics::Vector3();
-        extent = box.Known ? (box.Max - box.Min) * 0.5f : Mathematics::Vector3();
+        const Mathematics::WorldPosition position = transform ? transform->GetPosition() : Mathematics::WorldPosition{};
+        const Mathematics::Vector3 low = box.Min - position;
+        const Mathematics::Vector3 high = box.Max - position;
+        center = box.Known ? (low + high) * 0.5f : Mathematics::Vector3();
+        extent = box.Known ? (high - low) * 0.5f : Mathematics::Vector3();
     }
     AddBoundsVectorRow(ctx, typeId, "Center", "Center", center, &NavigationSurface::Center, surface.FitBounds);
     AddBoundsVectorRow(ctx, typeId, "Extent", "Extent", extent, &NavigationSurface::Extent, surface.FitBounds);

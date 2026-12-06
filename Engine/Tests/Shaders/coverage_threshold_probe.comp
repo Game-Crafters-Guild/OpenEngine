@@ -1,0 +1,33 @@
+#version 450
+
+// Test-only probe for the per-pixel coverage threshold (CoverageThresholdShaderTests): evaluates
+// Includes/interleaved_gradient_noise.glsl on the device, so the tests measure the shipped GLSL.
+//
+// Pixel q of the grid is (q % width, q / width) at its center. Its record is kValuesPerPixel floats: the noise, then the
+// threshold at each phase 0 to kPhaseCount - 1.
+
+#include "Includes/interleaved_gradient_noise.glsl"
+
+layout(local_size_x = 64) in;
+
+const uint kPhaseCount = 8u;
+const uint kValuesPerPixel = kPhaseCount + 1u;
+
+layout(set = 0, binding = 0) buffer ProbeData { float values[]; } uData;
+
+layout(push_constant) uniform ProbePC
+{
+    uvec4 grid; // x = width in pixels, y = pixel count
+} pc;
+
+void main()
+{
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= pc.grid.y)
+        return;
+    vec2 pixel = vec2(float(q % pc.grid.x), float(q / pc.grid.x)) + 0.5;
+    uint base = q * kValuesPerPixel;
+    uData.values[base] = GE_InterleavedGradientNoise(pixel);
+    for (uint phase = 0u; phase < kPhaseCount; ++phase)
+        uData.values[base + 1u + phase] = GE_CoverageThreshold(pixel, float(phase));
+}

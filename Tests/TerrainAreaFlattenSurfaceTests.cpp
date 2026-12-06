@@ -7,6 +7,7 @@
 // shared pool that respect claims. Left-handed, +Y up; the terrain is centred on the origin with
 // one sample every 0.5 m, so the rim at x = +-20 m and z = +-20 m lies on sample rows.
 
+#include "AreaFlatten/AreaReferenceSurface.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
@@ -21,6 +22,7 @@
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainModifierSystemTestAccess.h"
 
 #include <gtest/gtest.h>
 
@@ -536,6 +538,28 @@ TEST(TerrainAreaFlattenSurface, OnlyAnEditToTheRimOrAnOpeningRebuildsTheSurface)
     scene.GetWorld().GetComponentForWrite<Components::TerrainFlattenEffect>(westRoad)->TargetHeight = 0.3f;
     scene.Bake();
     EXPECT_EQ(scene.GetSystem().GetAreaSurfaceBuildCountForTests(), 2u) << "a road edit at an opening kept the old surface";
+}
+
+// A road edit at an opening rebuilds the plaza's surface while a bake holds the gathered stack. The held surface
+// keeps its samples: the rebuild makes a new surface.
+TEST(TerrainAreaFlattenSurface, ARebuildWhileABakeHoldsTheStackKeepsTheHeldSurface)
+{
+    AreaFlattenScene scene;
+    scene.AddPlaza(kSlopedCorners);
+    const ECS::EntityHandle westRoad = scene.AddRoad({{-60.0f, -0.5f, -12.0f}, {-kRimHalf, -0.5f, -12.0f}});
+    scene.Bake();
+    ModifierBakeInputs held;
+    TerrainModifierSystemTestAccess::FillBakeInputsWithTheStack(scene.GetSystem(), held);
+    const auto area = std::find_if(held.Stack->AppliedModifiers.begin(), held.Stack->AppliedModifiers.end(),
+                                   [](const ResolvedModifier& mod) { return mod.AreaSurface != nullptr; });
+    ASSERT_NE(area, held.Stack->AppliedModifiers.end()) << "the stack holds no area surface: the check is void";
+    const float32 before = area->AreaSurface->Sample(-kRimHalf + 1.0f, -12.0f);
+
+    scene.GetWorld().GetComponentForWrite<Components::TerrainFlattenEffect>(westRoad)->TargetHeight = 0.3f;
+    scene.Bake();
+    ASSERT_EQ(scene.GetSystem().GetAreaSurfaceBuildCountForTests(), 2u) << "the edit made no rebuild: the check is void";
+    EXPECT_EQ(area->AreaSurface->Sample(-kRimHalf + 1.0f, -12.0f), before)
+        << "a rebuild wrote the surface that a held stack reads";
 }
 
 TEST(TerrainAreaFlattenSurface, TheColliderUnderThePlazaEqualsTheSurface)

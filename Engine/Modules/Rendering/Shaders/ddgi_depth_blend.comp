@@ -28,7 +28,7 @@ layout(local_size_x = GE_DDGI_DEPTH_TILE_FINE, local_size_y = GE_DDGI_DEPTH_TILE
 // struct for both kernels.
 layout(std140, set = 0, binding = 0) uniform DDGIBlendParams
 {
-    vec4 uGridMinWS;
+    ivec4 uGridMinCell;   // xyz = world cell of the grid's min corner (GE_DDGIGridInfo.minCell)
     vec4 uGridSizeWS;
     ivec4 uProbeCount;    // xyz = res; w = probeTotal
     vec4 uParams0;        // x=minCellWS, y=normalBiasScale, z=hysteresis, w=intensity
@@ -59,7 +59,7 @@ layout(std430, set = 0, binding = 3) readonly buffer DDGIProbeCellRO
 GE_DDGIGridInfo GE_DDGIBuildGridInfo()
 {
     GE_DDGIGridInfo g;
-    g.gridMinWS = DDGIParams.uGridMinWS.xyz;
+    g.minCell = DDGIParams.uGridMinCell.xyz;
     g.gridSizeWS = DDGIParams.uGridSizeWS.xyz;
     g.probeCount = DDGIParams.uProbeCount.xyz;
     g.probeTotal = DDGIParams.uProbeCount.w;

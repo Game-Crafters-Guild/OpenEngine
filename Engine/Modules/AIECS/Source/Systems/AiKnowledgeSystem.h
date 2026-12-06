@@ -18,6 +18,7 @@ class AiKnowledgeSystem : public ECS::ISystem
 {
 public:
     static constexpr ECS::SystemCadence Cadence = ECS::SystemCadence::Simulation;
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
 
     explicit AiKnowledgeSystem(const AiRegistry& registry) : m_Registry(registry) {}
 

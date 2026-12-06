@@ -105,9 +105,8 @@ TEST(PlacementPieceParenting, IdentityPlacerWritesTheSameBytesAsTheRootPose)
     Transform asRoot{};
     WriteWorldPoseAsRoot(asRoot, pose, 1.0f);
 
-    float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     Transform asChild{};
-    WriteParentLocalPose(asChild, InvertPlacerWorld(identity), pose, PieceAxis::Z, 1.0f);
+    WriteParentLocalPose(asChild, InvertPlacerWorld(Matrix4x4::Identity()), pose, PieceAxis::Z, 1.0f);
 
     EXPECT_EQ(std::memcmp(&asChild, &asRoot, GameEngine::Components::kTransformPoseBytes), 0);
 }
@@ -123,7 +122,7 @@ TEST(PlacementPieceParenting, PlacerWorldTimesLocalRecoversTheWorldPose)
     WriteWorldPoseAsRoot(expected, pose, 1.0f);
 
     Transform local{};
-    WriteParentLocalPose(local, InvertPlacerWorld(placerWorld.Data()), pose, PieceAxis::Z, 1.0f);
+    WriteParentLocalPose(local, InvertPlacerWorld(placerWorld), pose, PieceAxis::Z, 1.0f);
 
     const Matrix4x4 recovered = placerWorld * LocalMatrix(local);
     ExpectMatrixNear(recovered.Data(), LocalMatrix(expected).Data(), 1e-3f, "recovered world pose");
@@ -145,7 +144,7 @@ TEST(PlacementPieceParenting, LengthScaleSurvivesTheParentComposition)
     WriteWorldPoseAsRoot(expected, pose, kLengthScale);
 
     Transform local{};
-    WriteParentLocalPose(local, InvertPlacerWorld(placerWorld.Data()), pose, PieceAxis::Z,
+    WriteParentLocalPose(local, InvertPlacerWorld(placerWorld), pose, PieceAxis::Z,
                          kLengthScale);
 
     const Matrix4x4 recovered = placerWorld * LocalMatrix(local);
@@ -164,7 +163,7 @@ TEST(PlacementPieceParenting, PieceAxisSurvivesTheParentComposition)
     constexpr float kLengthScale = 1.37f;
 
     Transform local{};
-    WriteParentLocalPose(local, InvertPlacerWorld(placerWorld.Data()), pose, PieceAxis::X,
+    WriteParentLocalPose(local, InvertPlacerWorld(placerWorld), pose, PieceAxis::X,
                          kLengthScale);
 
     const Matrix4x4 recovered = placerWorld * LocalMatrix(local);
@@ -193,7 +192,7 @@ TEST(PlacementPieceParenting, PieceAxisSurvivesTheParentComposition)
 TEST(PlacementPieceParenting, DegeneratePlacerYieldsFiniteIdentityInverse)
 {
     float zeroScale[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 1};
-    const Matrix4x4 inverse = InvertPlacerWorld(zeroScale);
+    const Matrix4x4 inverse = InvertPlacerWorld(Matrix4x4::FromColumnMajor(zeroScale));
 
     const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     ExpectMatrixNear(inverse.Data(), identity, 0.0f, "degenerate inverse");
@@ -231,7 +230,7 @@ TEST(PlacementPieceParenting, ChildFollowsPlacerThroughTheHierarchySystem)
 
     Entity piece = world.Create();
     Transform pieceLocal{};
-    WriteParentLocalPose(pieceLocal, InvertPlacerWorld(placerWorld.Data()), pose, PieceAxis::Z,
+    WriteParentLocalPose(pieceLocal, InvertPlacerWorld(placerWorld), pose, PieceAxis::Z,
                          1.0f);
     piece.Set(pieceLocal);
     piece.Set(Parent{placer.GetHandle()});

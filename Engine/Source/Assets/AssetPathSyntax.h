@@ -1,5 +1,6 @@
 #pragma once
 #include "Assets/AssetSourceAlias.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -31,10 +32,10 @@ inline std::filesystem::path NormalizeRelativeAssetPath(std::filesystem::path re
     if (it == relativeAssetPath.end())
         return relativeAssetPath;
 
-    std::string first = it->string();
-    for (auto& c : first)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (first != "assets")
+    // UTF-8 on every platform: path::string() converts through the Windows code page and throws for a
+    // character that the code page does not have.
+    const std::u8string first = it->u8string();
+    if (!EqualsIgnoreCase(std::string_view(reinterpret_cast<const char*>(first.data()), first.size()), "assets"))
         return relativeAssetPath;
 
     std::filesystem::path stripped;
@@ -55,19 +56,21 @@ inline bool TrySplitAssetSourcePrefix(const std::filesystem::path& assetPath,
     if (assetPath.empty() || assetPath.is_absolute())
         return false;
 
-    const std::string ref = assetPath.generic_string();
+    // UTF-8 on every platform, with no second copy: a game splits a constant path each frame.
+    const std::u8string ref = assetPath.generic_u8string();
     if (ref.empty())
         return false;
 
-    const size_t colon = ref.find(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 >= ref.size())
+    const size_t colon = ref.find(u8':');
+    if (colon == std::u8string::npos || colon == 0 || colon + 1 >= ref.size())
         return false;
 
     // Ignore drive-letter forms such as "C:foo" (Windows).
     if (colon == 1 && std::isalpha(static_cast<unsigned char>(ref[0])))
         return false;
 
-    outSourceAlias = NormalizeAssetSourceAlias(ref.substr(0, colon));
+    outSourceAlias = NormalizeAssetSourceAlias(
+        std::string_view(reinterpret_cast<const char*>(ref.data()), colon));
     // The remainder may be rooted (`package:/Textures/foo.png` is the canonical
     // alias URL spelling); NormalizeRelativeAssetPath strips the root portion.
     outRelativeAssetPath = NormalizeRelativeAssetPath(std::filesystem::path(ref.substr(colon + 1)));

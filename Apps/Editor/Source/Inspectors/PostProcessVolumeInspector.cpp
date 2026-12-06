@@ -13,19 +13,16 @@
 #include "EditorChangeNotifications.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 
-#include "Inspectors/InspectorComponent/InspectorComponentColorRow.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Inspectors/RenderLayers/RenderLayersRow.h"
 #include "Mathematics/Interpolation.h"
 #include "SceneView/PostProcessVolumeGizmo.h"
-#include "UI/Controls/Button.h"
+#include "UI/Controls/InspectorPickerButton.h"
 #include "UI/Controls/SearchDialog.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/PickerQueryFilter.h"
-#include "UI/StyleProperties.h"
-#include "UI/UIManager.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -57,8 +54,6 @@ static constexpr EnumEntry<PostProcessVolumeShape> kVolumeShapes[] = {
     {PostProcessVolumeShape::Capsule,  "Capsule"},
     {PostProcessVolumeShape::Cylinder, "Cylinder"},
 };
-
-constexpr float kPostProcessEffectPickerWidthPx = 360.0f;
 
 struct AddVolumeEffectChoice
 {
@@ -242,112 +237,46 @@ bool IsPostProcessEffect(ECS::ComponentTypeId typeId)
     return Rendering::PostProcessEffectRegistry::Find(typeId) != nullptr;
 }
 
+std::shared_ptr<ISearchProvider> MakePostProcessEffectProvider(const InspectorContext& ctx)
+{
+    ECS::World* world = InspectorDrag::LiveInspectedWorld(ctx);
+    return world ? std::make_shared<PostProcessEffectSearchProvider>(world, ctx.Entity) : nullptr;
+}
+
+void AddChosenPostProcessEffect(const InspectorContext& ctx, const SearchResultItem& item)
+{
+    const auto* choice = std::any_cast<AddVolumeEffectChoice>(&item.UserData);
+    ECS::World* world = InspectorDrag::LiveInspectedWorld(ctx);
+    if (!choice || !world)
+        return;
+
+    const std::string caption = "Add " + item.Label;
+    if (ctx.Undo)
+    {
+        ctx.Undo->Execute(std::make_unique<AddVolumeEffectCommand>(caption, world, ctx.ChangeNotifications,
+                                                                   ctx.Entity, choice->TypeId));
+    }
+    else
+    {
+        AddVolumeEffectCommand command(caption, world, ctx.ChangeNotifications, ctx.Entity, choice->TypeId);
+        command.Do();
+    }
+    if (ctx.RequestInspectorRefresh)
+        ctx.RequestInspectorRefresh();
+}
+
 void AddPostProcessEffectButton(const InspectorContext& ctx)
 {
     if (ctx.Entities.size() > 1)
         return;
 
-    ECS::World* world = ctx.World;
-    const ECS::EntityHandle entity = ctx.Entity;
-    Editor::EditorChangeNotifications* notifications = ctx.ChangeNotifications;
-    Editor::UndoRedoService* undo = ctx.Undo;
-    const std::function<ECS::World*()> getWorld = ctx.GetWorld;
-    const std::function<void()> requestInspectorRefresh = ctx.RequestInspectorRefresh;
-
-    auto button = std::make_unique<Button>();
-    button->SetText("Add Post FX");
-    button->SetTooltip("Add a post-process effect to this volume.");
-    button->AddClass("inspector-add-component-button");
-    button->Style()
-        .Set(Style::Width, StyleLength::Px(kPostProcessEffectPickerWidthPx))
-        .Set(Style::AlignSelf, AlignItems::Center)
-        .Set(Style::MarginTop, StyleLength::Px(6.0f))
-        .Set(Style::Order, 1);
-
-    auto pickerOpen = std::make_shared<bool>(false);
-    button->RegisterEventHandler(kEventButtonClick, [world, entity, notifications, undo, getWorld,
-         requestInspectorRefresh, pickerOpen](UIEvent& e)
-        {
-            UIElement& source = *e.CurrentTarget;
-            ECS::World* currentWorld = getWorld ? getWorld() : world;
-            if (*pickerOpen || !currentWorld || !entity.IsValid() ||
-                !currentWorld->IsValid(entity))
-                return;
-
-            UIManager* manager = source.GetOwnerManager();
-            UIElement* root = manager ? manager->GetRootElement() : nullptr;
-            if (!root)
-                return;
-
-            *pickerOpen = true;
-            auto provider =
-                std::make_shared<PostProcessEffectSearchProvider>(currentWorld, entity);
-            auto dialog = std::make_unique<SearchDialog>();
-            dialog->SetProvider(provider.get());
-            dialog->SetFixedHeight(true);
-
-            SearchDialog* dialogPtr = dialog.get();
-            dialog->SetOnResult(
-                [world, entity, notifications, undo, getWorld,
-                 requestInspectorRefresh, pickerOpen, provider, dialogPtr, root](
-                    const SearchResultItem& item)
-                {
-                    (void)provider; // Keeps the dialog's raw provider pointer valid.
-                    const auto* choice = std::any_cast<AddVolumeEffectChoice>(&item.UserData);
-                    if (!choice)
-                        return;
-
-                    const ECS::ComponentTypeId effectTypeId = choice->TypeId;
-                    const std::string caption = "Add " + item.Label;
-                    root->PostSafeAction(
-                        [world, entity, notifications, undo, getWorld,
-                         requestInspectorRefresh, pickerOpen, dialogPtr, root,
-                         effectTypeId, caption]()
-                        {
-                            *pickerOpen = false;
-                            root->RemoveChild(dialogPtr);
-                            ECS::World* currentWorld = getWorld ? getWorld() : world;
-                            if (!currentWorld || !entity.IsValid() ||
-                                !currentWorld->IsValid(entity))
-                                return;
-
-                            if (undo)
-                            {
-                                undo->Execute(std::make_unique<AddVolumeEffectCommand>(
-                                    caption, currentWorld, notifications, entity, effectTypeId));
-                            }
-                            else
-                            {
-                                AddVolumeEffectCommand command(
-                                    caption, currentWorld, notifications, entity, effectTypeId);
-                                command.Do();
-                            }
-
-                            if (requestInspectorRefresh)
-                                requestInspectorRefresh();
-                        });
-                });
-            dialog->SetOnCancel(
-                [pickerOpen, provider, dialogPtr, root]()
-                {
-                    (void)provider; // Keeps the dialog's raw provider pointer valid.
-                    *pickerOpen = false;
-                    root->RemoveChild(dialogPtr);
-                });
-
-            const float buttonCenterX =
-                source.GetLayoutX() + source.GetLayoutWidth() * 0.5f;
-            const float anchorX =
-                buttonCenterX - kPostProcessEffectPickerWidthPx * 0.5f;
-            const float anchorY = source.GetLayoutY() + source.GetLayoutHeight();
-            root->AddChild(std::move(dialog));
-            dialogPtr->SetAnchorPosition(
-                anchorX, anchorY, SearchDialogHorizontalAnchor::LeadingLeft,
-                source.GetLayoutHeight());
-            dialogPtr->Show();
-        });
-
-    ctx.Parent->AddChild(std::move(button));
+    auto* button = InspectorUI::AddControl(
+        ctx.Parent, std::make_unique<EditorUI::InspectorPickerButton>(
+                        "Add Post FX", "Add a post-process effect to this volume.",
+                        [ctx] { return MakePostProcessEffectProvider(ctx); },
+                        [ctx](const SearchResultItem& item, UIElement&) { AddChosenPostProcessEffect(ctx, item); }));
+    if (button)
+        button->AddClass("inspector-picker-button-after-sections");
 }
 
 } // namespace
@@ -378,23 +307,23 @@ void RegisterPostProcessVolumeInspector()
 
         AddToggleRow(ctx.Parent, "Global", vol->IsGlobal,
             [w, e, n, undo](bool v) {
-                CommitComponentWithUndo<PP>(w, e, n, undo, "Change PP Global",
+                CommitComponentWithUndo<PP>(w, e, n, undo, "Change Post Process Volume Global",
                     [v](PP& u) { u.IsGlobal = v; });
             }, "When enabled, this volume affects the whole world. When disabled, the shape is sized and oriented by the entity's Transform.");
 
         // Priority & Weight
         AddComponentIntRowWithDrag<PP>(ctx.Parent, "Priority", vol->Priority, w, e, n,
-            undo, "Change PP Priority",
+            undo, "Change Post Process Volume Priority",
             [](PP& u, int32_t v) { u.Priority = v; },
             0, "Blending priority (higher wins)");
 
         AddComponentFloatRowWithDrag<PP>(ctx.Parent, "Weight", vol->Weight, w, e, n,
-            undo, "Change PP Weight",
+            undo, "Change Post Process Volume Weight",
             [](PP& u, float v) { u.Weight = Math::Clamp01(v); },
             1.0f, "Blend weight [0..1]");
 
         AddComponentRenderLayersRow<PP>(ctx.Parent, "Volume Layers", &PP::VolumeLayers, w, e, n, undo,
-            "Change Post-Process Volume Layers",
+            "Change Post Process Volume Layers",
             "The cameras this volume affects: those whose Volume Layers share a layer with these.",
             "Affects no camera.");
 
@@ -404,12 +333,12 @@ void RegisterPostProcessVolumeInspector()
         auto* shapeField = InspectorUI::AddEnumRow(ctx.Parent, "Shape", kVolumeShapes, vol->Shape,
             "Bounding shape: Box, Sphere, Capsule, or Cylinder. Transform controls orientation and scale.");
         shapeField->SetOnValueChanged([w, e, n, undo](PostProcessVolumeShape v) {
-            CommitComponentWithUndo<PP>(w, e, n, undo, "Change PP Shape",
+            CommitComponentWithUndo<PP>(w, e, n, undo, "Change Post Process Volume Shape",
                 [v](PP& u) { u.Shape = v; });
         });
 
-        AddComponentFloatRowWithDrag<PP>(ctx.Parent, "BlendDistance", vol->BlendDistance, w, e, n,
-            undo, "Change PP Blend Distance",
+        AddComponentFloatRowWithDrag<PP>(ctx.Parent, "Blend Distance (m)", vol->BlendDistance, w, e, n,
+            undo, "Change Post Process Volume Blend Distance",
             [](PP& u, float v) { u.BlendDistance = std::max(0.0f, v); },
             1.0f, "World-space soft fade region around the shape");
 
@@ -433,25 +362,6 @@ void RegisterPostProcessVolumeInspector()
                                   "inspector-field-caption");
         InspectorUI::AddTextBlock(lookCaption, "Technique: " + std::string(Components::LookTechnique(vol->Look)),
                                   "inspector-field-caption-technique");
-
-        // --- Night tint (artistic) ---
-        InspectorUI::AddTextBlock(ctx.Parent, "Night tint (artistic)", "inspector-section-subheader");
-        AddComponentSliderWithValueRow<PP>(ctx.Parent, "Strength", vol->NightTintStrength, 0.0f, 1.0f, w, e, n,
-            [](PP& u, float v) { u.NightTintStrength = Math::Clamp01(v); },
-            "Night tint strength, artistic: the film convention of a blue night. 1 gives the dark field of a "
-            "night image exactly the color's hue; 0 is physical. It follows the exposure: in full when the "
-            "view adapts to a night below 0.005 cd/m2, gone above 3 cd/m2, so a day image is untouched.");
-        InspectorUI::ComponentColorBinding<PP> tintColor;
-        tintColor.World = w;
-        tintColor.Entity = e;
-        tintColor.Notifications = n;
-        tintColor.Undo = undo;
-        tintColor.OpenPicker = ctx.OpenColorPickerWindow;
-        tintColor.Color = &PP::NightTintColor;
-        tintColor.ChangeLabel = "Change Night Tint Color";
-        InspectorUI::AddComponentColorRow<PP>(ctx.Parent, "Color",
-            "Night tint color: the hue the dark field takes. Only its hue is used; the image keeps its "
-            "brightness. Double-click the label to reset to the default.", std::move(tintColor));
 
         // The button is owned and mounted by the volume inspector. Nested effect
         // sections are appended later, and the button's flex order keeps it last.

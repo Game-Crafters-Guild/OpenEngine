@@ -11,7 +11,6 @@
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/Transform.h"
 #include "Core/CpuProfiler.h"
-#include "Mathematics/Geometry.h"
 #include "ECS/ECS.h"
 #include "ECS/WorldTemplateImplementations.inl"
 #include "ECS/ECSTemplates.h"
@@ -22,9 +21,11 @@
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "PhysicsECS/Components/HeightFieldColliderShape.h"
+#include "Types/FlatSet.h"
 
 #include <algorithm>
 #include <atomic>
+#include <compare>
 #include <memory>
 #include <span>
 #include <vector>
@@ -63,8 +64,10 @@ struct PlanetPageFill
 struct PageColliderOrphans
 {
     std::vector<ECS::EntityHandle> Entities;
-    /// Per entity: the built body that takes over its ground, or an invalid entity.
+    /// The built bodies that take over the entities' ground, in entity order: entity i's grounds end at
+    /// GroundEnds[i] and start where entity i - 1's end.
     std::vector<ECS::EntityHandle> Grounds;
+    std::vector<uint32> GroundEnds;
     std::vector<TerrainService::PagePhysicsHandle> Slots;
 };
 
@@ -91,6 +94,7 @@ struct PlanetBodySweep
         BuiltCurrent.clear();
         Orphans.Entities.clear();
         Orphans.Grounds.clear();
+        Orphans.GroundEnds.clear();
         Orphans.Slots.clear();
     }
 };
@@ -101,11 +105,21 @@ struct PlanetColliderScratch
 {
     std::vector<uint64> WindowKeys;
     PlanetBodySweep Sweep;
-    std::vector<PageStreaming::PageAddress> Reads;
+    std::vector<PageStreaming::PageAddress> Reads; // one body's pages: its reach test and its fill each clear it first
+    std::vector<PageStreaming::PageFaceRect> FaceRects;
 };
 
 namespace
 {
+
+// Adds `entity` and its page slot to the teardown. Its grounds are the ones pushed to orphans.Grounds since
+// the last entity was added.
+void AddOrphanEntity(PageColliderOrphans& orphans, ECS::EntityHandle entity, TerrainService::PagePhysicsHandle slot)
+{
+    orphans.Entities.push_back(entity);
+    orphans.GroundEnds.push_back(static_cast<uint32>(orphans.Grounds.size()));
+    orphans.Slots.push_back(slot);
+}
 
 // Fills started in one frame, and fills in flight at once: bounds the page copies a camera jump makes.
 constexpr size_t kPlanetFillsStartedPerFrame = 4;
@@ -126,14 +140,20 @@ Components::WorldTransform MakeWorldTranslation(const Mathematics::WorldPosition
     return t;
 }
 
+// A chart frame axis rounded once to the 32-bit basis that a body's transform stores.
+glm::vec3 BasisColumn(const Mathematics::Vector3F64& axis)
+{
+    return glm::vec3(static_cast<Mathematics::Vector3>(axis));
+}
+
 // Basis whose columns are a planet chart's frame (TangentX, Up, TangentZ). Local X runs along
 // TangentX, local Z along TangentZ and local Y (the heightfield's height axis) along Up.
 Mathematics::Matrix3x3 ChartBasis(const PlanetChart& chart)
 {
     Mathematics::Matrix3x3 basis;
-    basis[0] = glm::vec3(chart.TangentX.x, chart.TangentX.y, chart.TangentX.z);
-    basis[1] = glm::vec3(chart.Up.x, chart.Up.y, chart.Up.z);
-    basis[2] = glm::vec3(chart.TangentZ.x, chart.TangentZ.y, chart.TangentZ.z);
+    basis[0] = BasisColumn(chart.TangentX);
+    basis[1] = BasisColumn(chart.Up);
+    basis[2] = BasisColumn(chart.TangentZ);
     return basis;
 }
 
@@ -155,31 +175,41 @@ bool ContainsKey(const std::vector<uint64>& sortedKeys, uint64 key)
 
 // Wakes the dynamic bodies over the built footprint of the released heightfield `entity`. A body asleep
 // on the ground does not wake when the ground's body goes, so it would stay above the ground that
-// replaces it. With a `ground` heightfield, a body that the ground's surface buries moves on top of it.
+// replaces it. Each `grounds` heightfield moves the bodies over it that its surface buries on top of it.
 void SettleBodiesOverReleasedHeightField(const ECS::World& world, Physics::PhysicsWorld& physicsWorld,
-                                         ECS::EntityHandle entity, ECS::EntityHandle ground)
+                                         ECS::EntityHandle entity, std::span<const ECS::EntityHandle> grounds)
 {
     const auto* shape = world.GetComponent<Components::HeightFieldColliderShape>(entity);
     const auto* worldTransform = world.GetComponent<Components::WorldTransform>(entity);
     if (!shape || !worldTransform || shape->builtSampleCount < 2u)
         return;
     const int32 last = static_cast<int32>(shape->builtSampleCount - 1u);
-    const Mathematics::AABB box = PhysicsECS::HeightFieldRegionWorldBox(
+    const Physics::WorldBox box = PhysicsECS::HeightFieldRegionWorldBox(
         *worldTransform, *shape, shape->builtSampleCount, 0,
         0, last, last, shape->builtMinHeight, shape->builtMaxHeight);
-    const auto* groundShape =
-        ground.IsValid() ? world.GetComponent<Components::HeightFieldColliderShape>(ground) : nullptr;
-    const auto* groundTransform = ground.IsValid() ? world.GetComponent<Components::WorldTransform>(ground) : nullptr;
-    if (groundShape && groundTransform)
-        PhysicsECS::SettleBodiesOnHeightField(physicsWorld, *groundTransform, *groundShape, box);
-    else
-        physicsWorld.ActivateBodiesInAABB(box);
+    // The grounds' samples come from the provider. They can be newer than the grounds' bodies.
+    const PhysicsECS::HeightFieldDataProvider provider = PhysicsECS::GetHeightFieldDataProvider();
+    for (const ECS::EntityHandle ground : grounds)
+    {
+        const auto* groundShape = world.GetComponent<Components::HeightFieldColliderShape>(ground);
+        const auto* groundTransform = world.GetComponent<Components::WorldTransform>(ground);
+        const PhysicsECS::HeightFieldData groundData =
+            groundShape && groundTransform && provider
+                ? provider(groundShape->dataHandle, groundShape->dataGeneration, groundShape->lastBuiltVersion)
+                : PhysicsECS::HeightFieldData{};
+        if (groundData.samples)
+            PhysicsECS::SettleBodiesOnHeightField(
+                physicsWorld, *groundTransform, *groundShape,
+                std::span(groundData.samples, static_cast<size_t>(groundData.sampleCount) * groundData.sampleCount),
+                groundData.sampleCount, box);
+    }
+    physicsWorld.ActivateBodiesInAABB(box);
 }
 
-// Frees the entity's backend body now and settles the bodies over it on `ground` (an invalid entity only
+// Frees the entity's backend body now and settles the bodies over it on each of `grounds` (with none it only
 // wakes them). The entity stays live until the next flush, so its runtime handles are cleared here: nothing
 // reads the freed body before the removal, and the OnRemove<PhysicsBody> hook finds them cleared.
-void ReleaseColliderBody(ECS::World& world, ECS::EntityHandle entity, ECS::EntityHandle ground = {})
+void ReleaseColliderBody(ECS::World& world, ECS::EntityHandle entity, std::span<const ECS::EntityHandle> grounds = {})
 {
     auto* pw = PhysicsECS::PhysicsWorldService::TryGet();
     auto* body = world.GetComponentForWrite<Components::PhysicsBody>(entity);
@@ -188,7 +218,7 @@ void ReleaseColliderBody(ECS::World& world, ECS::EntityHandle entity, ECS::Entit
     if (body->body.IsValid())
     {
         pw->DestroyBody(body->body);
-        SettleBodiesOverReleasedHeightField(world, *pw, entity, ground);
+        SettleBodiesOverReleasedHeightField(world, *pw, entity, grounds);
     }
     if (body->shape.IsValid())
         pw->DestroyShape(body->shape);
@@ -218,12 +248,10 @@ void ResyncTerrainCollider(ECS::World& world, ECS::EntityHandle entity)
     shape->sizeZ = terrain->SizeZ;
     shape->heightScale = terrain->HeightScale;
     shape->lastBuiltVersion = 0;
-    shape->lastSeenVersion = 0;
-    shape->rebuildWaitSeconds = 0.0f;
     shape->builtSampleCount = 0;
     shape->inPlaceFailedVersion = 0;
     Logger::Log::Info("TerrainPhysicsSystem: terrain {} changed its data or dimensions; rebuilding its collider",
-                      entity.id);
+                      entity.ToString());
 }
 
 // A static heightfield collider entity placed by `transform` (its center) over `sizeX` x `sizeZ` meters, its samples
@@ -269,18 +297,66 @@ uint64 PageKey(uint32 pageX, uint32 pageZ)
     return (static_cast<uint64>(pageZ) << 32u) | pageX;
 }
 
-// A paged planar terrain (the first entity of its tiled handle) with its window pages sorted for lookup.
+// A page collider of its terrain's current stream, by its page key.
+struct CurrentPageCollider
+{
+    uint64 Key = 0;
+    ECS::EntityHandle Entity;
+    bool Built = false; ///< it has a built body
+};
+
+bool CurrentKeyLess(const CurrentPageCollider& a, const CurrentPageCollider& b)
+{
+    return a.Key < b.Key;
+}
+
+bool CurrentKeyEqual(const CurrentPageCollider& a, const CurrentPageCollider& b)
+{
+    return a.Key == b.Key;
+}
+
+bool CurrentKeyBelow(const CurrentPageCollider& collider, uint64 key)
+{
+    return collider.Key < key;
+}
+
+// A paged planar terrain (the first entity of its tiled handle) with its window pages.
 struct PagedTerrain
 {
     TiledTerrainHandle Tiled;
     SurfaceHeightQuery Query;
     std::span<const PageStreaming::PageAddress> Window;
-    std::vector<uint64> SortedWindow;
+    /// The current colliders that keep their page, sorted by key: filled only for a hand-over.
+    std::vector<CurrentPageCollider> Current;
 };
 
-// Adds the terrain unless it is spherical, has no page source yet, or shares the tiled handle of one
-// already added (a duplicated entity: the first one's colliders serve it).
-void AddPagedTerrain(std::vector<PagedTerrain>& terrains, TerrainService& service, const Components::Terrain& terrain,
+// A window page of a paged terrain: the terrain's index in the update's paged terrains and the page's key,
+// ordered by terrain, then by key.
+struct WindowPageKey
+{
+    std::size_t Terrain = 0;
+    uint64 Key = 0;
+
+    auto operator<=>(const WindowPageKey&) const = default;
+};
+
+// A page collider whose samples come from an older stream of its terrain (a restart), with its world
+// rectangle on X and Z: held until the current colliders under it are built (HandOverPageColliders).
+struct PreviousPageCollider
+{
+    ECS::EntityHandle Entity;
+    std::size_t Terrain = 0; ///< its terrain's index in the frame's paged terrains
+    TerrainService::PagePhysicsHandle Slot;
+    float64 MinX = 0.0;
+    float64 MaxX = 0.0;
+    float64 MinZ = 0.0;
+    float64 MaxZ = 0.0;
+};
+
+// Adds the terrain and its window pages unless it is spherical, has no page source yet, or shares the tiled
+// handle of one already added (a duplicated entity: the first one's colliders serve it).
+void AddPagedTerrain(std::vector<PagedTerrain>& terrains, FlatSet<WindowPageKey>& windowPages,
+                     TerrainService& service, const Components::Terrain& terrain,
                      const Components::WorldTransform& transform)
 {
     if (terrain.Domain == Components::TerrainDomain::Spherical)
@@ -292,42 +368,155 @@ void AddPagedTerrain(std::vector<PagedTerrain>& terrains, TerrainService& servic
     SurfaceHeightQuery query = service.SurfaceQuery(terrain, transform);
     if (!query.HasPageSource())
         return;
+    const std::size_t index = terrains.size();
     PagedTerrain& paged = terrains.emplace_back(PagedTerrain{tiled, std::move(query), {}, {}});
     paged.Window = service.FinestWindowPages(terrain);
     for (const PageStreaming::PageAddress& page : paged.Window)
-        paged.SortedWindow.push_back(PageKey(page.X, page.Z));
-    std::sort(paged.SortedWindow.begin(), paged.SortedWindow.end());
+        windowPages.Insert(WindowPageKey{index, PageKey(page.X, page.Z)});
 }
 
-PagedTerrain* FindPagedTerrain(std::vector<PagedTerrain>& terrains, uint32 index, uint32 generation)
+std::size_t FindPagedTerrain(const std::vector<PagedTerrain>& terrains, uint32 index, uint32 generation)
 {
-    for (PagedTerrain& paged : terrains)
-        if (paged.Tiled.Index == index && paged.Tiled.Generation == generation)
-            return &paged;
-    return nullptr;
+    for (std::size_t terrain = 0; terrain < terrains.size(); ++terrain)
+        if (terrains[terrain].Tiled.Index == index && terrains[terrain].Tiled.Generation == generation)
+            return terrain;
+    return terrains.size();
+}
+
+bool HasBuiltBody(const ECS::World& world, ECS::EntityHandle entity)
+{
+    const auto* body = world.GetComponent<Components::PhysicsBody>(entity);
+    return body && body->body.IsValid();
+}
+
+// Records the collider of an older stream of terrain `terrain` for the hand-over, with the world rectangle
+// of its heightfield (centered on its transform). False when it has no placed shape.
+bool AddPreviousPageCollider(const ECS::World& world, ECS::EntityHandle entity, std::size_t terrain,
+                             const Components::TerrainPageCollider& tag, std::vector<PreviousPageCollider>& previous)
+{
+    const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
+    const auto* shape = world.GetComponent<Components::HeightFieldColliderShape>(entity);
+    if (!transform || !shape)
+        return false;
+    const Mathematics::WorldPosition center = transform->GetPosition();
+    const float64 halfX = 0.5 * static_cast<float64>(shape->sizeX);
+    const float64 halfZ = 0.5 * static_cast<float64>(shape->sizeZ);
+    previous.push_back(PreviousPageCollider{entity,
+                                            terrain,
+                                            {tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration},
+                                            center.X - halfX,
+                                            center.X + halfX,
+                                            center.Z - halfZ,
+                                            center.Z + halfZ});
+    return true;
 }
 
 // Keeps a collider whose page is still in its terrain's window and whose samples come from the
 // stream it reads now: it leaves the window list (not provisioned again) and takes the edits to its
-// page as a region of its body. Any other collider is an orphan.
-void SweepPageCollider(TerrainService& service, std::vector<PagedTerrain>& terrains, PageColliderOrphans& orphans,
-                       ECS::EntityHandle entity, const Components::TerrainPageCollider& tag)
+// page as a region of its body. A collider of an older stream of a paged terrain with a built body
+// waits for the hand-over; one with no built body gives no ground, so it goes at once. Any other
+// collider is an orphan.
+void SweepPageCollider(const ECS::World& world, TerrainService& service, const std::vector<PagedTerrain>& terrains,
+                       FlatSet<WindowPageKey>& windowPages, std::vector<PreviousPageCollider>& previous,
+                       PageColliderOrphans& orphans, ECS::EntityHandle entity,
+                       const Components::TerrainPageCollider& tag)
 {
-    PagedTerrain* paged = FindPagedTerrain(terrains, tag.TiledIndex, tag.TiledGeneration);
-    const uint64 key = PageKey(tag.PageX, tag.PageZ);
+    const std::size_t terrain = FindPagedTerrain(terrains, tag.TiledIndex, tag.TiledGeneration);
+    const PagedTerrain* paged = terrain < terrains.size() ? &terrains[terrain] : nullptr;
+    const WindowPageKey windowPage{terrain, PageKey(tag.PageX, tag.PageZ)};
     const TerrainService::PageColliderData* data =
         service.ResolvePageCollider(tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration);
     const bool current = paged && data && data->ReadAt.Epoch == paged->Query.PageStamp().Epoch;
-    if (current && std::binary_search(paged->SortedWindow.begin(), paged->SortedWindow.end(), key))
+    if (current && windowPages.Erase(windowPage))
     {
-        std::erase(paged->SortedWindow, key);
         service.RefreshPagePhysicsHandle(paged->Query, tag.PageX, tag.PageZ,
                                          {tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration});
         return;
     }
-    orphans.Entities.push_back(entity);
-    orphans.Grounds.push_back({});
-    orphans.Slots.push_back({tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration});
+    if (paged && data && !current && HasBuiltBody(world, entity) &&
+        AddPreviousPageCollider(world, entity, terrain, tag, previous))
+        return;
+    AddOrphanEntity(orphans, entity, {tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration});
+}
+
+// True when level-0 page `page` of `query`, clipped to the footprint, meets `collider` by more than half a
+// lattice spacing on both axes: a page that only touches it at an edge does not.
+bool PageMeetsCollider(const SurfaceHeightQuery& query, const PageStreaming::PageAddress& page,
+                       const PreviousPageCollider& collider)
+{
+    constexpr float64 kOwned = static_cast<float64>(PageStreaming::kPageOwnedSamples);
+    const float64 sizeX = kOwned * query.LatticeSpacingX();
+    const float64 sizeZ = kOwned * query.LatticeSpacingZ();
+    const float64 originX = query.FootprintOriginX();
+    const float64 originZ = query.FootprintOriginZ();
+    const float64 minX = originX + static_cast<float64>(page.X) * sizeX;
+    const float64 minZ = originZ + static_cast<float64>(page.Z) * sizeZ;
+    const float64 maxX = std::min(minX + sizeX, originX + static_cast<float64>(query.FootprintSizeX()));
+    const float64 maxZ = std::min(minZ + sizeZ, originZ + static_cast<float64>(query.FootprintSizeZ()));
+    const float64 overlapX = std::min(maxX, collider.MaxX) - std::max(minX, collider.MinX);
+    const float64 overlapZ = std::min(maxZ, collider.MaxZ) - std::max(minZ, collider.MinZ);
+    return overlapX > 0.5 * query.LatticeSpacingX() && overlapZ > 0.5 * query.LatticeSpacingZ();
+}
+
+// Adds the collider to its terrain's Current list when its samples come from the stream the terrain reads now.
+void AddCurrentPageCollider(const ECS::World& world, const TerrainService& service, std::vector<PagedTerrain>& terrains,
+                            ECS::EntityHandle entity, const Components::TerrainPageCollider& tag)
+{
+    const std::size_t terrain = FindPagedTerrain(terrains, tag.TiledIndex, tag.TiledGeneration);
+    const TerrainService::PageColliderData* data =
+        service.ResolvePageCollider(tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration);
+    if (terrain < terrains.size() && data && data->ReadAt.Epoch == terrains[terrain].Query.PageStamp().Epoch)
+        terrains[terrain].Current.push_back(
+            CurrentPageCollider{PageKey(tag.PageX, tag.PageZ), entity, HasBuiltBody(world, entity)});
+}
+
+// Fills each paged terrain's Current list: per page key, the current collider the sweep kept (the first
+// one in the query's order; a second one of the same page is an orphan this frame).
+void CollectCurrentPageColliders(ECS::World& world, const TerrainService& service, std::vector<PagedTerrain>& terrains)
+{
+    world.Query<ECS::Read<Components::TerrainPageCollider>>().IncludeDisabled().Each(
+        [&world, &service, &terrains](ECS::EntityHandle entity, const Components::TerrainPageCollider& tag) {
+            AddCurrentPageCollider(world, service, terrains, entity, tag);
+        });
+    for (PagedTerrain& paged : terrains)
+    {
+        std::stable_sort(paged.Current.begin(), paged.Current.end(), CurrentKeyLess);
+        paged.Current.erase(std::unique(paged.Current.begin(), paged.Current.end(), CurrentKeyEqual),
+                            paged.Current.end());
+    }
+}
+
+// The hand-over after a restart (a new source, or new sample counts): a collider of the older stream stays
+// while a current window page that it meets has no built collider, so no physics step lacks that ground.
+// Then it goes, and the bodies over it settle on the current colliders under it, each over its own page.
+// One that meets no current window page goes at once. With no older collider, it does nothing.
+void HandOverPageColliders(ECS::World& world, const TerrainService& service, std::vector<PagedTerrain>& terrains,
+                           const std::vector<PreviousPageCollider>& previous, PageColliderOrphans& orphans)
+{
+    if (previous.empty())
+        return;
+    CollectCurrentPageColliders(world, service, terrains);
+    for (const PreviousPageCollider& collider : previous)
+    {
+        const PagedTerrain& paged = terrains[collider.Terrain];
+        const std::size_t firstGround = orphans.Grounds.size();
+        bool built = true;
+        for (const PageStreaming::PageAddress& page : paged.Window)
+        {
+            if (!PageMeetsCollider(paged.Query, page, collider))
+                continue;
+            const uint64 key = PageKey(page.X, page.Z);
+            const auto it = std::lower_bound(paged.Current.begin(), paged.Current.end(), key, CurrentKeyBelow);
+            built = it != paged.Current.end() && it->Key == key && it->Built;
+            if (!built)
+                break;
+            orphans.Grounds.push_back(it->Entity);
+        }
+        if (built)
+            AddOrphanEntity(orphans, collider.Entity, collider.Slot);
+        else
+            orphans.Grounds.resize(firstGround);
+    }
 }
 
 // The active planet: the enabled spherical terrain with the smallest DrawOrderKey. Only one planet gets
@@ -385,18 +574,12 @@ const PlanetBodyRecord* FindBody(const std::vector<PlanetBodyRecord>& sortedBodi
     return it != sortedBodies.end() && it->Key == key ? &*it : nullptr;
 }
 
-bool HasBuiltBody(ECS::World& world, ECS::EntityHandle entity)
-{
-    const auto* body = world.GetComponent<Components::PhysicsBody>(entity);
-    return body && body->body.IsValid();
-}
-
 // Adds `record`'s body to the teardown. `ground` is the built body that takes over its ground, if any.
 void AddOrphan(PageColliderOrphans& orphans, const PlanetBodyRecord& record, ECS::EntityHandle ground = {})
 {
-    orphans.Entities.push_back(record.Entity);
-    orphans.Grounds.push_back(ground);
-    orphans.Slots.push_back({record.Tag.PhysicsHandleIndex, record.Tag.PhysicsHandleGeneration});
+    if (ground.IsValid())
+        orphans.Grounds.push_back(ground);
+    AddOrphanEntity(orphans, record.Entity, {record.Tag.PhysicsHandleIndex, record.Tag.PhysicsHandleGeneration});
 }
 
 // Sorts a body into the sweep. A body is an orphan when its planet is not the active planet with a CPU
@@ -407,7 +590,7 @@ void SweepPlanetBody(ECS::World& world, const TerrainService& service, ECS::Enti
                      ECS::EntityHandle entity, const Components::TerrainPlanetPageCollider& tag)
 {
     const PlanetBodyRecord record{PlanetPageKey(tag), entity, tag};
-    const bool owned = view && tag.TerrainEntityIndex == planet.index && tag.TerrainEntityVersion == planet.version;
+    const bool owned = view && tag.TerrainEntity == planet;
     const bool slot = service.ResolvePageCollider(tag.PhysicsHandleIndex, tag.PhysicsHandleGeneration) != nullptr;
     if (!owned || !slot || !ContainsKey(windowKeys, record.Key))
     {
@@ -443,26 +626,22 @@ void HandOverPlanetBodies(PlanetBodySweep& sweep)
 // Frees the orphans' bodies now and releases their slots; the entities are destroyed at the next flush.
 void TearDownOrphans(ECS::World& world, TerrainService& service, const PageColliderOrphans& orphans)
 {
+    uint32 firstGround = 0;
     for (size_t i = 0; i < orphans.Entities.size(); ++i)
     {
-        ReleaseColliderBody(world, orphans.Entities[i], orphans.Grounds[i]);
+        const std::span<const ECS::EntityHandle> grounds(orphans.Grounds.data() + firstGround,
+                                                         orphans.GroundEnds[i] - firstGround);
+        ReleaseColliderBody(world, orphans.Entities[i], grounds);
         world.DestroyEntity(orphans.Entities[i]);
+        firstGround = orphans.GroundEnds[i];
     }
     for (const TerrainService::PagePhysicsHandle& slot : orphans.Slots)
         service.ReleasePagePhysicsHandle(slot.Index, slot.Generation);
 }
 
-// One world axis of a body's center: the planet center plus R Up plus the rectangle's center on the
-// chart's tangents, in float64.
-float64 BodyCenterAxis(float32 planetCenter, float64 radius, float64 rectX, float64 rectZ, float32 up,
-                       float32 tangentX, float32 tangentZ)
-{
-    return static_cast<float64>(planetCenter) + radius * up + rectX * tangentX + rectZ * tangentZ;
-}
-
 // Creates the body entity of `fill`'s page on `slot`: a heightfield in the page's chart frame, centered
 // on its plane rectangle. The samples are meters along the chart's Up, so the height scale is 1.
-ECS::EntityHandle CreatePlanetPageBody(ECS::World& world, const Mathematics::Vector3& planetCenter,
+ECS::EntityHandle CreatePlanetPageBody(ECS::World& world, const Mathematics::WorldPosition& planetCenter,
                                        const PlanetCpuView& view, const PlanetPageFill& fill,
                                        TerrainService::PagePhysicsHandle slot)
 {
@@ -471,11 +650,9 @@ ECS::EntityHandle CreatePlanetPageBody(ECS::World& world, const Mathematics::Vec
     const PlanetPageBodyRect rect = PlanetPageBodyRectOf(view.Layout, view.ReferenceRadius, chart, page.X, page.Z);
     const float64 rectX = rect.MinX + 0.5 * rect.SizeX;
     const float64 rectZ = rect.MinZ + 0.5 * rect.SizeZ;
-    const float64 radius = view.ReferenceRadius;
-    const Mathematics::WorldPosition center{
-        BodyCenterAxis(planetCenter.x, radius, rectX, rectZ, chart.Up.x, chart.TangentX.x, chart.TangentZ.x),
-        BodyCenterAxis(planetCenter.y, radius, rectX, rectZ, chart.Up.y, chart.TangentX.y, chart.TangentZ.y),
-        BodyCenterAxis(planetCenter.z, radius, rectX, rectZ, chart.Up.z, chart.TangentX.z, chart.TangentZ.z)};
+    // The planet center plus R Up plus the rectangle's center on the chart's tangents, in double.
+    const Mathematics::WorldPosition center =
+        planetCenter + (chart.Up * view.ReferenceRadius + chart.TangentX * rectX + chart.TangentZ * rectZ);
     Components::Transform transform{};
     transform.Basis = ChartBasis(chart);
     transform.Position = center;
@@ -486,8 +663,7 @@ ECS::EntityHandle CreatePlanetPageBody(ECS::World& world, const Mathematics::Vec
         CreateTerrainColliderEntity(world, transform, worldTransform, slot.Index, slot.Generation,
                                     static_cast<float32>(rect.SizeX), static_cast<float32>(rect.SizeZ), 1.0f);
     Components::TerrainPlanetPageCollider tag{};
-    tag.TerrainEntityIndex = fill.Planet.index;
-    tag.TerrainEntityVersion = fill.Planet.version;
+    tag.TerrainEntity = fill.Planet;
     tag.Face = page.Face;
     tag.PageX = page.X;
     tag.PageZ = page.Z;
@@ -503,7 +679,7 @@ ECS::EntityHandle CreatePlanetPageBody(ECS::World& world, const Mathematics::Vec
 // stream or window moved on since it started, or that found a page missing, is dropped. Returns the new
 // body's record; its Entity is invalid when the fill made no body.
 PlanetBodyRecord LandPlanetFill(ECS::World& world, TerrainService& service, ECS::EntityHandle planet,
-                                const Mathematics::Vector3& planetCenter, const PlanetCpuView& view,
+                                const Mathematics::WorldPosition& planetCenter, const PlanetCpuView& view,
                                 const std::vector<uint64>& windowKeys, PlanetPageFill& fill)
 {
     const uint64 key = PlanetPageKey(fill.Page);
@@ -544,7 +720,7 @@ std::shared_ptr<PlanetPageFill> StartPlanetFill(ECS::World& world, const Terrain
     for (size_t i = 0; i < reads.size(); ++i)
     {
         fill->Input.Pages[i].Address = reads[i];
-        if (!pages.PlanetPageHeights(planet.id, reads[i], fill->Input.Pages[i].Heights))
+        if (!pages.PlanetPageHeights(planet, reads[i], fill->Input.Pages[i].Heights))
             return nullptr;
     }
     fill->Planet = planet;
@@ -567,9 +743,41 @@ std::shared_ptr<PlanetPageFill> StartPlanetFill(ECS::World& world, const Terrain
     return fill;
 }
 
+// True when `body`, the body of `page`, holds the planet's layer as it is now: at the view's version, or at an
+// older one whose change reaches none of the pages its fill reads; that body then takes the view's version.
+// The version is the entity's tag, or the record's while the tag of a body that landed this frame is deferred.
+bool BodyHoldsCurrentLayer(ECS::World& world, const TerrainPages& pages, ECS::EntityHandle planet,
+                           const PlanetCpuView& view, const PageStreaming::PageAddress& page,
+                           const PlanetBodyRecord& body, std::vector<PageStreaming::PageAddress>& reads,
+                           std::vector<PageStreaming::PageFaceRect>& faceRects)
+{
+    const auto* held = world.GetComponent<Components::TerrainPlanetPageCollider>(body.Entity);
+    const uint64 version = held ? held->LayerVersion : body.Tag.LayerVersion;
+    if (version == view.LayerVersion)
+        return true;
+    reads.clear();
+    AppendPlanetPageBodyReads(view.Layout, view.ReferenceRadius, page.Face, page.X, page.Z, reads);
+    if (pages.PlanetLayerChangeReaches(planet, version, reads, faceRects))
+        return false;
+    if (held)
+        world.GetComponentForWrite<Components::TerrainPlanetPageCollider>(body.Entity)->LayerVersion = view.LayerVersion;
+    return true;
+}
+
 } // namespace
 
-TerrainPhysicsSystem::TerrainPhysicsSystem() : m_PlanetScratch(std::make_unique<PlanetColliderScratch>()) {}
+// The tiled terrain pass's containers, kept across updates and cleared at each use, so a steady update
+// allocates nothing. An entry's query and window are views that are valid only in the update that fills them.
+struct PageColliderScratch
+{
+    std::vector<PagedTerrain> Terrains;
+    FlatSet<WindowPageKey> WindowPages;
+};
+
+TerrainPhysicsSystem::TerrainPhysicsSystem()
+    : m_PlanetScratch(std::make_unique<PlanetColliderScratch>()), m_PageScratch(std::make_unique<PageColliderScratch>())
+{
+}
 
 TerrainPhysicsSystem::~TerrainPhysicsSystem() = default;
 
@@ -670,21 +878,29 @@ void TerrainPhysicsSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 
 void TerrainPhysicsSystem::UpdatePageColliders(ECS::World& world, TerrainService& service)
 {
-    std::vector<PagedTerrain> terrains;
+    std::vector<PagedTerrain>& terrains = m_PageScratch->Terrains;
+    FlatSet<WindowPageKey>& windowPages = m_PageScratch->WindowPages;
+    terrains.clear();
+    windowPages.Clear();
     world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>>().Each(
-        [&terrains, &service](const Components::Terrain& terrain, const Components::WorldTransform& transform) {
-            AddPagedTerrain(terrains, service, terrain, transform);
+        [&terrains, &windowPages, &service](const Components::Terrain& terrain,
+                                            const Components::WorldTransform& transform) {
+            AddPagedTerrain(terrains, windowPages, service, terrain, transform);
         });
 
     // Every page collider this system owns, whatever its enable state: one switched off still claims
-    // its page. A collider whose page left every window of its terrain, whose terrain is no longer
-    // paged, or whose samples were read from a stream since restarted (a new source) is torn down and
-    // its page slot released here (its OnRemove hook then finds the slot gone).
+    // its page. A collider whose page left every window of its terrain or whose terrain is no longer
+    // paged is torn down and its page slot released here (its OnRemove hook then finds the slot gone).
+    // One whose samples were read from a stream since restarted (a new source) is torn down at its
+    // hand-over.
     PageColliderOrphans orphans;
+    std::vector<PreviousPageCollider> previous;
     world.Query<ECS::Read<Components::TerrainPageCollider>>().IncludeDisabled().Each(
-        [&service, &terrains, &orphans](ECS::EntityHandle entity, const Components::TerrainPageCollider& tag) {
-            SweepPageCollider(service, terrains, orphans, entity, tag);
+        [&world, &service, &terrains, &windowPages, &previous, &orphans](ECS::EntityHandle entity,
+                                                                         const Components::TerrainPageCollider& tag) {
+            SweepPageCollider(world, service, terrains, windowPages, previous, orphans, entity, tag);
         });
+    HandOverPageColliders(world, service, terrains, previous, orphans);
     // The body is freed now, in the window PhysicsInit mutates bodies in and before the step; the
     // entity's destruction is deferred to the next flush (ReleaseColliderBody).
     TearDownOrphans(world, service, orphans);
@@ -693,10 +909,11 @@ void TerrainPhysicsSystem::UpdatePageColliders(ECS::World& world, TerrainService
     // window fetch brings it (design D3), so a page still on its way is provisioned a later frame.
     // Its body is built on the job pool (PhysicsInitSystem) from the samples read here.
     constexpr float32 kOwned = static_cast<float32>(PageStreaming::kPageOwnedSamples);
-    for (const PagedTerrain& paged : terrains)
-        for (const PageStreaming::PageAddress& page : paged.Window)
+    for (std::size_t terrain = 0; terrain < terrains.size(); ++terrain)
+        for (const PageStreaming::PageAddress& page : terrains[terrain].Window)
         {
-            if (!std::binary_search(paged.SortedWindow.begin(), paged.SortedWindow.end(), PageKey(page.X, page.Z)))
+            const PagedTerrain& paged = terrains[terrain];
+            if (!windowPages.Contains(WindowPageKey{terrain, PageKey(page.X, page.Z)}))
                 continue;
             const TerrainService::PagePhysicsHandle handle = service.AcquirePagePhysicsHandle(paged.Query, page.X, page.Z);
             if (handle.Index == 0)
@@ -740,7 +957,7 @@ void TerrainPhysicsSystem::RemoveOrphanedPlanarColliders(ECS::World& world)
         world.RemoveComponent<Components::PhysicsCollider>(entity);
         world.RemoveComponent<Components::PhysicsBody>(entity);
         Logger::Log::Info("TerrainPhysicsSystem: entity {} no longer has planar terrain data; removed its collider",
-                          entity.id);
+                          entity.ToString());
         return true;
     });
 }
@@ -762,7 +979,7 @@ void TerrainPhysicsSystem::UpdatePlanetColliders(ECS::World& world, TerrainServi
     // The planet's CPU windows as its stream left them. With none, every planet page body is an orphan.
     const TerrainPages* pages = service.FindTerrainPages();
     PlanetCpuView view;
-    const bool hasView = planet.IsValid() && pages && pages->FindPlanetCpuView(planet.id, view);
+    const bool hasView = planet.IsValid() && pages && pages->FindPlanetCpuView(planet, view);
     std::vector<uint64>& windowKeys = m_PlanetScratch->WindowKeys;
     windowKeys.clear();
     if (hasView)
@@ -789,8 +1006,7 @@ void TerrainPhysicsSystem::UpdatePlanetColliders(ECS::World& world, TerrainServi
     }
 
     // Done fills land on the main thread: a refill writes its body's slot, a new fill makes a body.
-    const Mathematics::Vector3 planetCenter =
-        world.GetComponent<Components::WorldTransform>(planet)->GetPosition() - Mathematics::WorldPosition{};
+    const Mathematics::WorldPosition planetCenter = world.GetComponent<Components::WorldTransform>(planet)->GetPosition();
     size_t kept = 0;
     for (std::shared_ptr<PlanetPageFill>& fill : m_PlanetFills)
     {
@@ -806,20 +1022,20 @@ void TerrainPhysicsSystem::UpdatePlanetColliders(ECS::World& world, TerrainServi
     m_PlanetFills.resize(kept);
     std::sort(sweep.Current.begin(), sweep.Current.end(), RecordKeyLess);
 
-    // A window page with no body on the current stream gets a fill, and so does a body older than the
-    // page layer. Window order puts the pages under the cameras first.
+    // A window page with no body on the current stream gets a fill, and so does a body whose pages a layer
+    // change since its version reaches. Window order puts the pages under the cameras first.
     std::vector<PageStreaming::PageAddress>& reads = m_PlanetScratch->Reads;
     size_t started = 0;
     for (const PageStreaming::PageAddress& page : view.BodyPages)
     {
-        if (started == kPlanetFillsStartedPerFrame || m_PlanetFills.size() == kPlanetFillsInFlight)
-            break;
         const uint64 key = PlanetPageKey(page);
         if (std::any_of(m_PlanetFills.begin(), m_PlanetFills.end(),
                         [key](const std::shared_ptr<PlanetPageFill>& fill) { return PlanetPageKey(fill->Page) == key; }))
             continue;
         const PlanetBodyRecord* body = FindBody(sweep.Current, key);
-        if (body && body->Tag.LayerVersion == view.LayerVersion)
+        if (body && BodyHoldsCurrentLayer(world, *pages, planet, view, page, *body, reads, m_PlanetScratch->FaceRects))
+            continue;
+        if (started == kPlanetFillsStartedPerFrame || m_PlanetFills.size() == kPlanetFillsInFlight)
             continue;
         std::shared_ptr<PlanetPageFill> fill = StartPlanetFill(world, *pages, planet, view, page, body, reads);
         if (!fill)

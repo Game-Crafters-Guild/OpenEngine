@@ -1,17 +1,6 @@
-// The fog in front of a surface that a forward shading variant draws, evaluated in the surface's
-// own shader by its own distance: the volumetric fog (VolumetricFog pass keyword,
-// volumetric_fog_forward.glsl) and the height fog over it (HeightFog pass keyword,
-// height_fog_term.glsl), the order their effects compose in. A fragment shaded once per pixel under
-// MSAA writes its colour to the samples its own primitive covers, so the fog it carries lands on
-// exactly those samples: an anti-aliased edge keeps each side's own fog.
-//
-// The surface's blend decides how the fog joins its colour: the fog fades it toward the colour
-// that leaves what is behind it unchanged and adds the fog's light only as far as the surface hides
-// what is behind it (the blend keywords, MaterialKeyword::PremultipliedBlend and its siblings).
-//
-// The includer includes view_params.glsl and view_exposure.glsl first. Units: positions world space
-// (left-handed, +Y up), distances meters, radiance absolute scene-linear (the caller's colour is
-// absolute until it is stored at the pre-exposure).
+// The volumetric fog, then the height fog, in front of a forward-shaded surface at its own distance; the blend keywords
+// set how the fog joins the colour. Include view_params.glsl and view_exposure.glsl first. Positions are relative to
+// the view's render origin (vPosRel), distances are in meters, radiance is absolute scene-linear.
 #ifndef GE_FORWARD_FOG_GLSL
 #define GE_FORWARD_FOG_GLSL
 
@@ -25,6 +14,20 @@ layout(set = 0, binding = 52, std140) uniform HeightFogParamsBlock
 layout(set = 0, binding = 53) uniform sampler2D ge_skyBackdrop;
 #define GE_HEIGHT_FOG_BACKDROP ge_skyBackdrop
 #include "height_fog_term.glsl"
+
+/// Where the height fog starts on the ray from eyeRel to positionRel: the eye, or, for an eye behind
+/// HeightFogParams.startPlane, the point where the ray crosses to its front side (positionRel when it does not).
+vec3 GE_HeightFogRayStart(vec3 eyeRel, vec3 positionRel)
+{
+    vec4 plane = HeightFogParams.startPlane;
+    float eyeSide = dot(plane.xyz, eyeRel) + plane.w;
+    if (eyeSide >= 0.0)
+        return eyeRel;
+    float surfaceSide = dot(plane.xyz, positionRel) + plane.w;
+    if (surfaceSide <= 0.0)
+        return positionRel;
+    return mix(eyeRel, positionRel, eyeSide / (eyeSide - surfaceSide));
+}
 #endif
 
 #ifdef GE_VOLUMETRIC_FOG_FORWARD
@@ -40,10 +43,10 @@ layout(set = 0, binding = 57) uniform sampler2D ge_volumetricClouds;
 /// A blended surface beyond the clouds' mean distance at its pixel stands behind the clouds, which
 /// were composited over the scene before it was drawn: its contribution takes the clouds'
 /// transmittance, as its blend composites it. A nearer surface is drawn over the clouds unchanged.
-void GE_ApplyCloudsInFront(vec3 positionWS, vec2 uv, inout vec3 color, inout float alpha)
+void GE_ApplyCloudsInFront(vec3 positionRel, vec2 uv, inout vec3 color, inout float alpha)
 {
     vec4 clouds = textureLod(ge_volumetricClouds, uv, 0.0);
-    if (length(positionWS - ge_cameraPosWS.xyz) <= clouds.b)
+    if (length(positionRel - ge_cameraPosRel.xyz) <= clouds.b)
         return;
     float cloudTransmittance = clamp(clouds.g, 0.0, 1.0);
   #if defined(GE_BLEND_UNFOGGED)
@@ -69,25 +72,27 @@ struct GE_ForwardFog
     float Transmittance;
 };
 
-/// The fog in front of the surface at positionWS, seen at the screen position uv in [0, 1].
-GE_ForwardFog GE_EvaluateForwardFog(vec3 positionWS, vec2 uv)
+/// The fog in front of the surface at positionRel (relative to the view's render origin), seen at
+/// the screen position uv in [0, 1].
+GE_ForwardFog GE_EvaluateForwardFog(vec3 positionRel, vec2 uv)
 {
     GE_ForwardFog fog;
     fog.Scattering = vec3(0.0);
     fog.Transmittance = 1.0;
 #ifdef GE_VOLUMETRIC_FOG_FORWARD
-    vec4 volumetric = GE_VolumetricFogForward(uv, positionWS);
+    vec4 volumetric = GE_VolumetricFogForward(uv, positionRel);
     fog.Scattering = volumetric.rgb;
     fog.Transmittance = volumetric.a;
 #endif
 #ifdef GE_HEIGHT_FOG
-    vec3 toSurface = positionWS - ge_cameraPosWS.xyz;
+    vec3 fogStart = GE_HeightFogRayStart(ge_cameraPosRel.xyz, positionRel);
+    vec3 toSurface = positionRel - fogStart;
     float surfaceDistance = length(toSurface);
     if (surfaceDistance > 0.0)
     {
         vec3 heightScattering;
         float heightTransmittance;
-        GE_HeightFogSurface(ge_cameraPosWS.xyz, toSurface / surfaceDistance, surfaceDistance, uv,
+        GE_HeightFogSurface(fogStart, toSurface / surfaceDistance, surfaceDistance, uv,
                             heightScattering, heightTransmittance);
         fog.Scattering = fog.Scattering * heightTransmittance + heightScattering;
         fog.Transmittance *= heightTransmittance;
@@ -119,7 +124,7 @@ vec3 GE_ApplyForwardFog(vec3 color, float alpha, vec3 scatterWeight, GE_ForwardF
 #endif
 }
 
-/// The radiance an opaque surface at positionWS had before it took the fog in its own shader, from
+/// The radiance an opaque surface at positionRel had before it took the fog in its own shader, from
 /// what the scene colour holds for it (its radiance * T + S, absolute scene-linear). A surface that
 /// shows the scene through itself and takes the fog by its own distance afterwards (the ocean over
 /// its seabed) uses it, so what it shows is fogged once, by the nearer surface's distance. It is the
@@ -132,12 +137,12 @@ vec3 GE_ApplyForwardFog(vec3 color, float alpha, vec3 scatterWeight, GE_ForwardF
 /// the fog in front of it. Radiance below zero, from a scene colour darker than the fog's light, is
 /// clamped to zero.
 /// @param foggedColor the scene colour at the surface, absolute scene-linear.
-/// @param positionWS  the surface's position, world space.
+/// @param positionRel the surface's position, relative to the view's render origin.
 /// @param uv          the surface's screen position in [0, 1].
-vec3 GE_RemoveForwardFog(vec3 foggedColor, vec3 positionWS, vec2 uv)
+vec3 GE_RemoveForwardFog(vec3 foggedColor, vec3 positionRel, vec2 uv)
 {
     const float kMinTransmittance = 1.0 / 1024.0;
-    GE_ForwardFog fog = GE_EvaluateForwardFog(positionWS, uv);
+    GE_ForwardFog fog = GE_EvaluateForwardFog(positionRel, uv);
     return max((foggedColor - fog.Scattering) / max(fog.Transmittance, kMinTransmittance), vec3(0.0));
 }
 

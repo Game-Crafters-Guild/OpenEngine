@@ -6,8 +6,16 @@
 #include <cstdint>
 #include <vector>
 
+#include "GizmoTestCamera.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Components/Rendering/Light.h"
+#include "Components/Transform.h"
+#include "ECS/ECSTemplates.h"
+#include "ECS/World.h"
+#include "SceneView/SceneViewEvents.h"
 #include "SceneView/SceneViewGizmos.h"
+#include "SceneView/SceneViewProjection.h"
 #include "Types/Color.h"
 
 using GameEngine::Color;
@@ -20,6 +28,7 @@ using GameEngine::Editor::SceneTools::DrawWireEllipsoid;
 using GameEngine::Editor::SceneTools::GetGizmoLineGroups;
 using GameEngine::Editor::SceneTools::GetGizmoTriangleGroups;
 using GameEngine::Editor::SceneTools::GizmoLineBatch;
+using GameEngine::Editor::SceneTools::GizmoPoint;
 using GameEngine::Editor::SceneTools::GizmoIconPickSphere;
 using GameEngine::Editor::SceneTools::GizmoRay;
 using GameEngine::Editor::SceneTools::GizmoRenderContext;
@@ -27,13 +36,22 @@ using GameEngine::Editor::SceneTools::PickNearestGizmoIcon;
 using GameEngine::Editor::SceneTools::ReleaseGizmoGroups;
 using GameEngine::Editor::SceneTools::ResetGizmoLineGroups;
 using GameEngine::Editor::SceneTools::ResetGizmoTriangleGroups;
+using GameEngine::Editor::TestStubs::MakeGizmoTestCamera;
 using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::WorldPosition;
 using GameEngine::Rendering::CameraId;
 using GameEngine::Rendering::ViewId;
 
 namespace
 {
 constexpr float kEpsilon = 1e-4f;
+
+// A point at `p` meters from the world origin. The test contexts render from sector (0,0,0), so the drawn
+// frame is the world frame and the point keeps the bits of `p`.
+GizmoPoint At(const GizmoRenderContext& context, const Vector3& p)
+{
+    return context.ToDrawFrame(WorldPosition::FromVector3(p));
+}
 
 // A ray from the origin down +Z.
 GizmoRay RayAlongZ()
@@ -48,7 +66,7 @@ void ExpectOrthonormalFacing(const Vector3& pos, const Vector3& camPos)
 {
     Vector3 right;
     Vector3 up;
-    BuildBillboardBasis(pos, camPos, right, up);
+    BuildBillboardBasis(camPos - pos, right, up);
 
     const Vector3 toCam = (camPos - pos).Normalize();
 
@@ -93,40 +111,40 @@ TEST(SceneViewGizmoHelpersTests, IconRadiusIsAFixedFractionOfTheOrthoHeight)
     const Vector3 farCam(0.0f, 0.0f, -1000.0f);
     const Vector3 nearCam(0.0f, 0.0f, -1.0f);
     // Ortho ignores camera distance: the icon keeps its on-screen size at every zoom.
-    EXPECT_FLOAT_EQ(ComputeGizmoIconWorldRadius(pos, farCam, 10.0f),
-                    ComputeGizmoIconWorldRadius(pos, nearCam, 10.0f));
-    EXPECT_FLOAT_EQ(ComputeGizmoIconWorldRadius(pos, nearCam, 20.0f),
-                    2.0f * ComputeGizmoIconWorldRadius(pos, nearCam, 10.0f));
+    EXPECT_FLOAT_EQ(ComputeGizmoIconWorldRadius(pos - farCam, 10.0f),
+                    ComputeGizmoIconWorldRadius(pos - nearCam, 10.0f));
+    EXPECT_FLOAT_EQ(ComputeGizmoIconWorldRadius(pos - nearCam, 20.0f),
+                    2.0f * ComputeGizmoIconWorldRadius(pos - nearCam, 10.0f));
 }
 
 TEST(SceneViewGizmoHelpersTests, IconRadiusScalesWithDistanceWithinClamps)
 {
     const Vector3 pos(0.0f, 0.0f, 0.0f);
-    const float r10 = ComputeGizmoIconWorldRadius(pos, Vector3(0.0f, 0.0f, -10.0f), 0.0f);
-    const float r20 = ComputeGizmoIconWorldRadius(pos, Vector3(0.0f, 0.0f, -20.0f), 0.0f);
+    const float r10 = ComputeGizmoIconWorldRadius(pos - Vector3(0.0f, 0.0f, -10.0f), 0.0f);
+    const float r20 = ComputeGizmoIconWorldRadius(pos - Vector3(0.0f, 0.0f, -20.0f), 0.0f);
     EXPECT_NEAR(r20, 2.0f * r10, kEpsilon);
 
     // Clamped at both ends: an icon never collapses to a dot or fills the view.
-    const float minRadius = ComputeGizmoIconWorldRadius(pos, Vector3(0.0f, 0.0f, 0.0f), 0.0f);
-    const float maxRadius = ComputeGizmoIconWorldRadius(pos, Vector3(0.0f, 0.0f, -1.0e6f), 0.0f);
+    const float minRadius = ComputeGizmoIconWorldRadius(pos - Vector3(0.0f, 0.0f, 0.0f), 0.0f);
+    const float maxRadius = ComputeGizmoIconWorldRadius(pos - Vector3(0.0f, 0.0f, -1.0e6f), 0.0f);
     EXPECT_GT(minRadius, 0.0f);
     EXPECT_LT(minRadius, r10);
-    EXPECT_FLOAT_EQ(minRadius, ComputeGizmoIconWorldRadius(pos, Vector3(0.0f, 0.0f, -0.001f), 0.0f));
+    EXPECT_FLOAT_EQ(minRadius, ComputeGizmoIconWorldRadius(pos - Vector3(0.0f, 0.0f, -0.001f), 0.0f));
     EXPECT_GT(maxRadius, r20);
-    EXPECT_FLOAT_EQ(maxRadius, ComputeGizmoIconWorldRadius(pos, Vector3(0.0f, 0.0f, -2.0e6f), 0.0f));
+    EXPECT_FLOAT_EQ(maxRadius, ComputeGizmoIconWorldRadius(pos - Vector3(0.0f, 0.0f, -2.0e6f), 0.0f));
 }
 
 TEST(SceneViewGizmoHelpersTests, CircleEmitsOneLinePerSegmentOnTheEllipse)
 {
     const ViewId viewId = 7;
     ResetGizmoLineGroups(viewId);
-    GizmoRenderContext context(viewId, CameraId{1});
+    GizmoRenderContext context(viewId, CameraId{1}, MakeGizmoTestCamera());
 
     constexpr int kSegments = 12;
     const Vector3 center(1.0f, 2.0f, 3.0f);
     {
         GizmoLineBatch batch(context, Color(1.0f, 1.0f, 1.0f, 1.0f), 1.0f);
-        DrawCircleInto(batch, center, Vector3(1.0f, 0.0f, 0.0f), 2.0f, Vector3(0.0f, 0.0f, 1.0f), 0.5f,
+        DrawCircleInto(batch, At(context, center), Vector3(1.0f, 0.0f, 0.0f), 2.0f, Vector3(0.0f, 0.0f, 1.0f), 0.5f,
                        kSegments);
     }
 
@@ -156,12 +174,12 @@ TEST(SceneViewGizmoHelpersTests, WireEllipsoidDrawsThreeRingsOnItsSurface)
 {
     const ViewId viewId = 8;
     ResetGizmoLineGroups(viewId);
-    GizmoRenderContext context(viewId, CameraId{1});
+    GizmoRenderContext context(viewId, CameraId{1}, MakeGizmoTestCamera());
 
     constexpr int kSegments = 12;
     const Vector3 center(1.0f, 2.0f, 3.0f);
     const Vector3 radii(2.0f, 0.5f, 1.5f);
-    DrawWireEllipsoid(context, center, Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+    DrawWireEllipsoid(context, At(context, center), Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
                       Vector3(0.0f, 0.0f, 1.0f), radii, Color(1.0f, 1.0f, 1.0f, 1.0f), 1.0f, kSegments);
 
     const auto* groups = GetGizmoLineGroups(viewId);
@@ -197,14 +215,14 @@ TEST(SceneViewGizmoHelpersTests, WireSphereIsTheWireEllipsoidOnTheWorldAxes)
     const ViewId ellipsoidViewId = 12;
     ResetGizmoLineGroups(sphereViewId);
     ResetGizmoLineGroups(ellipsoidViewId);
-    GizmoRenderContext sphereContext(sphereViewId, CameraId{1});
-    GizmoRenderContext ellipsoidContext(ellipsoidViewId, CameraId{1});
+    GizmoRenderContext sphereContext(sphereViewId, CameraId{1}, MakeGizmoTestCamera());
+    GizmoRenderContext ellipsoidContext(ellipsoidViewId, CameraId{1}, MakeGizmoTestCamera());
 
     const Vector3 center(1.0f, 2.0f, 3.0f);
     const float radius = 1.5f;
     const Color color(1.0f, 1.0f, 1.0f, 1.0f);
-    sphereContext.DrawWireSphere(center, radius, color);
-    DrawWireEllipsoid(ellipsoidContext, center, Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+    sphereContext.DrawWireSphere(At(sphereContext, center), radius, color);
+    DrawWireEllipsoid(ellipsoidContext, At(ellipsoidContext, center), Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
                       Vector3(0.0f, 0.0f, 1.0f), Vector3(radius, radius, radius), color, 1.0f);
 
     const auto* sphereGroups = GetGizmoLineGroups(sphereViewId);
@@ -228,11 +246,11 @@ TEST(SceneViewGizmoHelpersTests, SolidBoxPutsTwoOutwardTrianglesOnEachFace)
 {
     const ViewId viewId = 9;
     ResetGizmoTriangleGroups(viewId);
-    GizmoRenderContext context(viewId, CameraId{1});
+    GizmoRenderContext context(viewId, CameraId{1}, MakeGizmoTestCamera());
 
     const Vector3 center(1.0f, 2.0f, 3.0f);
     const Vector3 halfExtents(0.5f, 1.0f, 2.0f);
-    context.DrawSolidBox(center, halfExtents, Color(1.0f, 1.0f, 1.0f, 1.0f));
+    context.DrawSolidBox(At(context, center), halfExtents, Color(1.0f, 1.0f, 1.0f, 1.0f));
 
     const auto* groups = GetGizmoTriangleGroups(viewId);
     ASSERT_NE(groups, nullptr);
@@ -304,11 +322,11 @@ TEST(SceneViewGizmoHelpersTests, WireBoxDrawsTheTwelveBoxEdges)
 {
     const ViewId viewId = 10;
     ResetGizmoLineGroups(viewId);
-    GizmoRenderContext context(viewId, CameraId{1});
+    GizmoRenderContext context(viewId, CameraId{1}, MakeGizmoTestCamera());
 
     const Vector3 center(1.0f, 2.0f, 3.0f);
     const Vector3 halfExtents(0.5f, 1.0f, 2.0f);
-    context.DrawWireBox(center, halfExtents, Color(1.0f, 1.0f, 1.0f, 1.0f));
+    context.DrawWireBox(At(context, center), halfExtents, Color(1.0f, 1.0f, 1.0f, 1.0f));
 
     const auto* groups = GetGizmoLineGroups(viewId);
     ASSERT_NE(groups, nullptr);
@@ -375,14 +393,61 @@ TEST(SceneViewGizmoHelpersTests, IconPickIgnoresIconsBehindTheRayOrigin)
     EXPECT_EQ(*picked, 1u);
 }
 
+// A light 300 km out whose x is 15.6 mm from a 32-bit value: a ray 5 mm inside its icon's edge picks it, and a ray
+// 5 mm outside does not. The icon center is its exact offset from the anchor, not a 32-bit world value.
+namespace
+{
+
+// A pointer event from `eye` whose ray passes `light` at `sideOffset` meters to its +x side, at 5 m.
+GameEngine::Editor::SceneTools::ScenePointerEvent PointerPastLight(const WorldPosition& eye, const WorldPosition& light,
+                                                                   float sideOffset)
+{
+    using namespace GameEngine;
+    Editor::SceneTools::ScenePointerEvent event{};
+    event.Anchor = Editor::SceneTools::PointerAnchorOf(eye);
+    const Mathematics::Vector3F64 toLight = light.ExactOffsetFrom(eye);
+    const Vector3 direction = Vector3(static_cast<float>(toLight.X) + sideOffset, static_cast<float>(toLight.Y),
+                                      static_cast<float>(toLight.Z))
+                                  .NormalizeOrZero();
+    event.Ray = Mathematics::WorldRay{eye, direction};
+    event.AnchorRay = GizmoRay{eye - event.Anchor, direction};
+    event.CameraOffset = eye - event.Anchor;
+    return event;
+}
+
+} // namespace
+
+TEST(SceneViewGizmoHelpersTests, AFarLightIconIsPickedAtItsExactCenter)
+{
+    using namespace GameEngine;
+    ECS::World world;
+    const WorldPosition light{300000.0156, 2.0, 300000.0};
+    const WorldPosition eye{300000.0, 2.0, 299995.0};
+    const ECS::EntityHandle entity = world.CreateEntity();
+    Components::WorldTransform xf{};
+    xf.Position = light;
+    world.AddComponentImmediate(entity, xf);
+    world.AddComponentImmediate(entity, Components::Light{});
+
+    const float iconRadius = ComputeGizmoIconWorldRadius(Vector3(0.0156f, 0.0f, 5.0f), 0.0f) * 1.1f;
+    auto pickable = [](ECS::EntityHandle) { return true; };
+    EXPECT_EQ(Editor::SceneTools::PickLightOrProbeIcon(world, PointerPastLight(eye, light, iconRadius - 0.005f), 0.0f,
+                                                       false, pickable),
+              entity);
+    EXPECT_FALSE(Editor::SceneTools::PickLightOrProbeIcon(world, PointerPastLight(eye, light, iconRadius + 0.005f),
+                                                          0.0f, false, pickable)
+                     .IsValid());
+}
+
 TEST(SceneViewGizmoHelpersTests, ThickLineQuadCoversTheSegmentAtItsHalfWidthFacingTheCamera)
 {
-    const Vector3 camera(0.0f, 0.0f, -10.0f);
-    GizmoRenderContext context(ViewId{21}, CameraId{21}, &camera);
+    const WorldPosition camera{0.0, 0.0, -10.0};
+    GizmoRenderContext context(ViewId{21}, CameraId{21}, MakeGizmoTestCamera(camera), &camera);
 
-    std::array<Vector3, 6> quad;
-    ASSERT_TRUE(BuildThickLineQuad(context, Vector3(-1.0f, 0.0f, 0.0f), Vector3(1.0f, 0.0f, 0.0f), 2.0f,
-                                   /*constantScreenSpaceWidth=*/false, /*smartDistanceScaling=*/false, quad));
+    const auto quad = BuildThickLineQuad(context, At(context, Vector3(-1.0f, 0.0f, 0.0f)),
+                                         At(context, Vector3(1.0f, 0.0f, 0.0f)), 2.0f,
+                                         /*constantScreenSpaceWidth=*/false, /*smartDistanceScaling=*/false);
+    ASSERT_TRUE(quad.has_value());
 
     // World-space width: thickness 2 is a 0.02 half-width, offset along the
     // camera-facing perpendicular of the segment (here -Y). Two triangles:
@@ -390,26 +455,25 @@ TEST(SceneViewGizmoHelpersTests, ThickLineQuadCoversTheSegmentAtItsHalfWidthFaci
     const Vector3 expected[6] = {
         Vector3(-1.0f, 0.02f, 0.0f), Vector3(-1.0f, -0.02f, 0.0f), Vector3(1.0f, -0.02f, 0.0f),
         Vector3(-1.0f, 0.02f, 0.0f), Vector3(1.0f, -0.02f, 0.0f), Vector3(1.0f, 0.02f, 0.0f)};
-    for (std::size_t i = 0; i < quad.size(); ++i)
+    for (std::size_t i = 0; i < quad->size(); ++i)
     {
-        EXPECT_NEAR(quad[i].x, expected[i].x, 1e-6f) << "vertex " << i;
-        EXPECT_NEAR(quad[i].y, expected[i].y, 1e-6f) << "vertex " << i;
-        EXPECT_NEAR(quad[i].z, expected[i].z, 1e-6f) << "vertex " << i;
+        const Vector3& vertex = (*quad)[i].FromRenderOrigin();
+        EXPECT_NEAR(vertex.x, expected[i].x, 1e-6f) << "vertex " << i;
+        EXPECT_NEAR(vertex.y, expected[i].y, 1e-6f) << "vertex " << i;
+        EXPECT_NEAR(vertex.z, expected[i].z, 1e-6f) << "vertex " << i;
     }
 }
 
 TEST(SceneViewGizmoHelpersTests, ThickLineQuadNeedsACameraAndASegment)
 {
-    const Vector3 a(-1.0f, 0.0f, 0.0f);
-    const Vector3 b(1.0f, 0.0f, 0.0f);
-    std::array<Vector3, 6> quad;
+    GizmoRenderContext noCamera(ViewId{22}, CameraId{22}, MakeGizmoTestCamera());
+    const GizmoPoint a = At(noCamera, Vector3(-1.0f, 0.0f, 0.0f));
+    const GizmoPoint b = At(noCamera, Vector3(1.0f, 0.0f, 0.0f));
+    EXPECT_FALSE(BuildThickLineQuad(noCamera, a, b, 2.0f, false, false).has_value());
 
-    GizmoRenderContext noCamera(ViewId{22}, CameraId{22});
-    EXPECT_FALSE(BuildThickLineQuad(noCamera, a, b, 2.0f, false, false, quad));
-
-    const Vector3 camera(0.0f, 0.0f, -10.0f);
-    GizmoRenderContext context(ViewId{22}, CameraId{22}, &camera);
-    EXPECT_FALSE(BuildThickLineQuad(context, a, a, 2.0f, false, false, quad));
+    const WorldPosition camera{0.0, 0.0, -10.0};
+    GizmoRenderContext context(ViewId{22}, CameraId{22}, MakeGizmoTestCamera(camera), &camera);
+    EXPECT_FALSE(BuildThickLineQuad(context, a, a, 2.0f, false, false).has_value());
 }
 
 TEST(SceneViewGizmoHelpersTests, PlaneBasisSeedsFromWorldUpUnlessTheNormalIsNearVertical)
@@ -451,11 +515,11 @@ TEST(SceneViewGizmoHelpersTests, AReleasedViewDropsItsGizmoStreamsAndAnOpenViewK
     {
         ResetGizmoLineGroups(viewId);
         ResetGizmoTriangleGroups(viewId);
-        GizmoRenderContext context(viewId, CameraId{1});
+        GizmoRenderContext context(viewId, CameraId{1}, MakeGizmoTestCamera());
         for (int i = 0; i < 256; ++i)
         {
-            context.DrawColoredLine(origin, unit, white);
-            context.DrawSolidBox(origin, unit, white);
+            context.DrawColoredLine(At(context, origin), At(context, unit), white);
+            context.DrawSolidBox(At(context, origin), unit, white);
         }
         ASSERT_NE(GetGizmoLineGroups(viewId), nullptr);
         ASSERT_NE(GetGizmoTriangleGroups(viewId), nullptr);
@@ -469,9 +533,9 @@ TEST(SceneViewGizmoHelpersTests, AReleasedViewDropsItsGizmoStreamsAndAnOpenViewK
 
     for (const ViewId viewId : {closedView, openView})
     {
-        GizmoRenderContext context(viewId, CameraId{1});
-        context.DrawColoredLine(origin, unit, white);
-        context.DrawSolidBox(origin, unit, white);
+        GizmoRenderContext context(viewId, CameraId{1}, MakeGizmoTestCamera());
+        context.DrawColoredLine(At(context, origin), At(context, unit), white);
+        context.DrawSolidBox(At(context, origin), unit, white);
         ASSERT_NE(GetGizmoLineGroups(viewId), nullptr);
         ASSERT_NE(GetGizmoTriangleGroups(viewId), nullptr);
     }

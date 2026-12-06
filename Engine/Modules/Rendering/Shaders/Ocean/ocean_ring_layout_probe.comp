@@ -9,7 +9,7 @@ struct OceanRingProbeCase
 {
     vec4 gridData; // the ring mesh vertex (OceanRingMesh)
     vec4 camera;   // xyz = camera position, w = sea level
-    vec4 rings;    // x = patch extent, y = cells per tile
+    vec4 rings;    // x = patch extent, y = cells per tile, zw = snap phase
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer OceanRingProbeCases
@@ -28,7 +28,7 @@ void main()
     if (index >= uint(cases.length()))
         return;
     OceanRingProbeCase probe = cases[index];
-    OceanRingVertex vertex = OceanPlaceRingVertex(probe.gridData, probe.camera.xyz, probe.camera.w,
-                                                  probe.rings.x, probe.rings.y);
-    results[index] = vec4(vertex.worldXZ, vertex.footprint, vertex.gridWidth);
+    OceanRingVertex vertex = OceanPlaceRingVertex(probe.gridData, probe.camera.xyz, probe.rings.zw,
+                                                  probe.camera.w, probe.rings.x, probe.rings.y);
+    results[index] = vec4(vertex.pointXZ, vertex.footprint, vertex.gridWidth);
 }

@@ -106,9 +106,9 @@ element.
 
 ## Batch size
 
-`minBatchSize` is the smallest number of entities a task is handed. Chunks are
-grouped until the batch reaches it. Pass `0` to take the policy default, which differs
-per mode because the workloads differ:
+Chunks are added to a task until it holds `minBatchSize` entities or the archetype has
+no more chunks, so the last task of an archetype can hold fewer. Pass `0` to take the
+policy default, which differs per mode because the workloads differ:
 
 - `Parallel` defaults to `QueryPolicy::MinBatchSizeDefault` (1000). The per-entity
   callback usually does enough work that small batches still amortize the dispatch.
@@ -140,6 +140,21 @@ that sample back as the next gate: an end-of-run resample can overtake a concurr
 writer's stamp and skip its entities permanently. And gate on a column you *read*, never
 on one you *write*: writes stamp the chunks they visit, so `Changed<T>` over your own
 `Write<T>` re-triggers itself forever.
+
+To ask only whether anything changed, without visiting the entities, call
+`ColumnChangedSince<T>(gate)` on the query. It returns true when a chunk that
+`Changed<T>(gate)` would visit exists, and it stops at the first one. A column version
+equal to the gate is not a change. With several types, it returns true when any of them
+changed. The call does not write the gate back: sample before the call and write the sample
+back yourself, as above. If you never write it back, every later call returns true.
+
+```cpp title="Asking whether a column changed"
+ECS::ChangeGate movedGate;  // a member of the system, its own gate for this probe
+
+const uint64_t entrySample = world.GetGlobalSystemVersion();
+const bool moved = world.Query<ECS::Read<WorldTransform>>().ColumnChangedSince<WorldTransform>(movedGate);
+movedGate.LastRunVersion = entrySample;
+```
 
 ## Choosing a mode
 

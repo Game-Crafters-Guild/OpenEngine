@@ -79,10 +79,8 @@ struct SkyBodyGroundColors
 };
 
 /// `sunTint` is the SUN's above-atmosphere colour: white for the physical sky, or the authored
-/// stylistic tint. The moon's source is `config.moonColor` ALONE, deliberately untinted: the lunar
-/// tint at unit luminance (its illuminance is applied by the caller). Keep that asymmetry: the moon
-/// disc is drawn from the same untinted colour, so tinting moonlight here would light the ground
-/// with a colour the visible moon does not have.
+/// stylistic tint. The moon's source is `config.moonColor` ALONE, untouched by the sun's tint: the
+/// colour of the moon's light at unit luminance (its illuminance is applied by the caller).
 SkyBodyGroundColors EvaluateBodyGroundColors(const AtmosphereParametersGPU& atmosphere,
                                              const SkySystemConfig& config,
                                              const SkySystemState& state,

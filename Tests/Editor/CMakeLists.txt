@@ -10,9 +10,11 @@ set(EDITOR_TEST_SOURCES
 	CssInspectorIdleTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules/CssInspector/CssInspector.cpp
 	SceneViewTransformToolTests.cpp
+	SceneViewTransformToolFarFromOriginTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/MeasureSceneGizmo.cpp
 	# The shared gizmo icon helpers: billboard basis, icon world radius, circle emitter.
 	SceneViewGizmoHelpersTests.cpp
+	SceneViewGridPushBlockTests.cpp
 	SceneViewFramingTests.cpp
 	SceneViewProjectionTests.cpp
 	MarkupEditorBridgeTests.cpp
@@ -37,29 +39,53 @@ set(EDITOR_TEST_SOURCES
 	# clear of the FPS label, pinned under the viewport's top when it cannot fit, kept where dragged.
 	SceneViewToolOverlayPlacementTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/Widgets/SceneView/SceneViewToolOverlay.cpp
+	# The Scene View toolbar from SceneViewPanel.uxml over the real editor stylesheets: no control
+	# overlap or horizontal overflow across narrow pane widths, and single-row order at wide width.
+	SceneViewToolbarLayoutTests.cpp
 	MarkupNotesEditCommandTests.cpp
 	GizmoEllipseTests.cpp
 	SceneViewPostProcessSwitchesTests.cpp
 	SelectionOutlineContributorsTests.cpp
 	SceneViewFarPlaneTests.cpp
 	SceneViewCameraRigTests.cpp
+	SceneViewCameraPoseFarFromOriginTests.cpp
 	ScenePickPendingBvhTests.cpp
 	# The extrude controller's hold over a mesh still preparing its picking data,
 	# driven on RenderServices with no device. It stays here for its one case over an
 	# editor pick provider.
 	SplineConformHoldTests.cpp
 	TerrainBrushPlanetCastTests.cpp
+	TerrainBrushSettingsTests.cpp
+	TerrainBrushBarTests.cpp
+	TerrainBrushBarLayoutTests.cpp
+	TerrainBrushToolTests.cpp
+	TerrainHandZonesTests.cpp
 	UndoRedoServiceTests.cpp
+	SceneDocumentHistoryTests.cpp
+	MaterialInspectorHistoryTests.cpp
+	MaterialInspectorSaveTests.cpp
+	# A shared lock on a range of a file, as another program that holds the file sets (Windows only).
+	${CMAKE_SOURCE_DIR}/Tests/ScopedFileRangeHold.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/LiveMaterialInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/MaterialInspector.cpp
+	EntityMaterialTextureAssignTests.cpp
 	PlayModeChangeReviewTests.cpp
 	PlayModeMarkupNotesTests.cpp
 	PlayModePauseTests.cpp
+	PlayModeSystemGatingTests.cpp
+	PlayModePlayerSettingsTests.cpp
+	PlayModeSceneDirtyTests.cpp
+	PlayModeSceneLoadTests.cpp
+	PlayModeTimelineTests.cpp
+	PlayModeAnimationGraphTests.cpp
+	PlayModeValueCurveTests.cpp
 	RenderPipelineInspectorTests.cpp
 	# The shader inspector's stage handling for a .slang module.
 	ShaderInspectorTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/ShaderInspector.cpp
 	InspectorSimulationRefreshTests.cpp
 	InspectorSourceRowTests.cpp
-	TextureCoveragePolicyNoticeTests.cpp
+	TextureCoveragePolicyRowsTests.cpp
 	# The texture inspector's header suffix while the texture's first load cooks.
 	TextureLoadingSuffixTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Texture/TextureLoadingSuffix.cpp
@@ -68,13 +94,13 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Registries/StatusBarItemRegistry.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/TexturePreparingStatusItem.cpp
 	ScriptVariablesEmptyStateTests.cpp
-	OnDiskFileNameTests.cpp
 	EntityDuplicateTests.cpp
-	# The editor's teleport of a live physics body, composed with the entity's sector.
+	# The editor's teleport of a live physics body to an exact world position.
 	PhysicsBodyTeleportTests.cpp
 	SplineNetworkUndoTests.cpp
 	DefaultSceneEntitiesTests.cpp
 	NewSceneSeedTests.cpp
+	MaterialInspectorRemoveUnusedValuesTests.cpp
 	SceneViewExposureTests.cpp
 	# The Exposure settings page, which a Match test opens.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/SceneViewExposureSettingsPage.cpp
@@ -85,10 +111,14 @@ set(EDITOR_TEST_SOURCES
 	SceneBackupRecoveryTests.cpp
 	SceneSaveDrivesOnceTests.cpp
 	SaveBlockedDuringPlayTests.cpp
+	SceneSaveStepFailureTests.cpp
 	SceneLoadFailureTests.cpp
 	LoadControlLayoutTests.cpp
 	ScriptStatusIndicatorTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scripting/ScriptStatusIndicator.cpp
+	# The script menu snapshot fingerprint: an identical snapshot leaves the toolbar clean.
+	ScriptMenuRegistryTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scripting/EditorScriptMenuRegistry.cpp
 	TerrainEntityUndoResolutionTests.cpp
 	# The Add Component preset vocabulary: the table pairing a terrain preset with
 	# its canonical effect, and the three answers derived from it (picker catalog,
@@ -98,6 +128,9 @@ set(EDITOR_TEST_SOURCES
 	# keeps only the UI wiring.
 	ComponentPresetsTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/ComponentPresets.cpp
+	# A terrain area preset on a new terrain changes the ground inside its area at once, and a
+	# saved area loads with the values its scene holds.
+	TerrainAreaPresetGroundTests.cpp
 	# Shared terrain material-layer descriptors + edit helpers behind the Terrain
 	# inspector's layer cards. Header-only, so there is no production TU to compile
 	# here; the widget wiring itself is covered by the editor visual gate.
@@ -158,6 +191,9 @@ set(EDITOR_TEST_SOURCES
 	# A row disabled through its control: every element inside the control takes the state, so an
 	# enum field's dropdown draws its disabled look. Leaf TU over the editor stylesheets.
 	InspectorDisabledRowTests.cpp
+	# An open dropdown inside .inspector-scrollview must not inherit the Inspector's scroll-content
+	# padding. Leaf TU over the editor stylesheets.
+	InspectorDropdownPopupLayoutTests.cpp
 	# The override marks keep a row's and a header's content in place, and a removed component's
 	# title is muted. Leaf TU over the editor stylesheets.
 	InspectorOverriddenMarkLayoutTests.cpp
@@ -187,6 +223,14 @@ set(EDITOR_TEST_SOURCES
 	# and reparent TUs it uses are listed with their other users.
 	HierarchyEmptyParentTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Hierarchy/HierarchyEmptyParent.cpp
+	# A Hierarchy drop beside a sibling: the index among the children that stay, also when the target moves.
+	HierarchyReparentTests.cpp
+	# The Settings tree's model: order, labels, search expansion, and pages that a
+	# module registers or that an aborted load purges. Leaf TU over the two registries
+	# in EditorSDK.dll; the purge goes through EditorModuleRegistries.
+	SettingsTreeDataProviderTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/SettingsTreeDataProvider.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Registries/EditorModuleRegistries.cpp
 	# The notice a component carries when this build could not read one of its
 	# authored values, in both its placements: inline over the row for the
 	# reflection-driven path, hoisted to the component for a custom inspector,
@@ -199,10 +243,14 @@ set(EDITOR_TEST_SOURCES
 	# The Navigation Surface inspector: its reflected rows per mode, the bake status notice and the
 	# Bake action, over the reflection-driven row builder it composes.
 	NavigationSurfaceInspectorTests.cpp
+	# The Spline inspector's Resample Tolerance row: its simplify measures the samples in world units.
+	SplineInspectorResampleTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Spline/SplineInspector.cpp
 	SplineRecipeInspectorTests.cpp
 	# The paving inspector: its sections, picture rows, members, junctions, notices, header badge and ground note.
 	SplinePavingInspectorTests.cpp
 	NavigationBakedDataSaveTests.cpp
+	OceanDepthCacheSaveTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Navigation/NavigationSurfaceInspector.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/SplineRecipe/SplineRecipeInspector.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/SplineRecipe/Paving/SplinePavingInspector.cpp
@@ -220,6 +268,9 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/DefaultComponentInspector.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/RenderLayers/RenderLayerField.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/Gizmos/NavigationSurfaceGizmo.cpp
+	# The navigation debug gizmo: the agent marker 300 km out draws on the agent.
+	NavDebugGizmoTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/NavDebugGizmo.cpp
 	# The Model Inspector's per-submesh LOD badge: whether the renderer draws the
 	# chain the importer read. The classifier asks the shared geometry resolver,
 	# so the rule an author reads is checkable without a running editor.
@@ -236,20 +287,17 @@ set(EDITOR_TEST_SOURCES
 	# The outlined inspector action: the icon before the text, and an icon swap
 	# (Pause to Play) that leaves only the new class. Ships in EditorSDK.dll too.
 	InspectorActionButtonTests.cpp
-	# The material inspector's undeclared-keys notice line model: an unknown key
-	# gets the nearest declared name, a key matching a laneless declaration (an
-	# adapter constant no surface stores) gets the declare-it fix-it, and the
-	# transitional StandardPBR fill's seeded keys stay exempt. Same leaf-TU
-	# shape as the notices above.
+	# The wide inspector button that opens a picker under itself: its width and place in the
+	# column, one picker per button, and the picker again after Escape. Ships in EditorSDK.dll too.
+	InspectorPickerButtonTests.cpp
+	# The material inspector's two notices: the values the shader ignores and the unknown keys.
+	# Same leaf-TU shape as the notices above.
 	MaterialUndeclaredKeysNoticeTests.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/UndeclaredKeysNotice.cpp
-	# The material inspector's section and line builders: the notice appends its line through
-	# them, and MaterialInspectorLayoutTests builds its sections and lines with them.
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/MaterialKeyNotices/UndeclaredKeysNotice.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/MaterialKeyNotices/UnusedValuesNotice.cpp
+	# The material inspector's section and line builders: MaterialInspectorLayoutTests builds
+	# its sections and lines with them.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/MaterialInspectorSections.cpp
-	# The declared-row model: what a row shows and whether it shows at all.
-	# Same leaf-TU shape as the notice beside it.
-	DeclaredPropertyRowModelTests.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/DeclaredPropertyRowModel.cpp
 	# The Shape::Global authoring notices: what the shape takes away (edge,
 	# falloff, transform-scoped region) and which effect it silently drops.
 	# Same leaf-TU shape as the generated-entity notice above.
@@ -283,19 +331,28 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainGrass/TerrainGrassVocabulary.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRuleConditionVocabulary.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRuleNotices.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRulePresetPicker.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRuleAddPicker.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRuleAddSearchProvider.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRuleEdit.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/Planet/PlanetEditsNotice.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/Planet/PlanetAtmosphereRows.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainDrawnNotice.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainSizingNotice.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Texture/TextureCoveragePolicyNotice.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Texture/TextureCoveragePolicyRows.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainInteractiveModifierEdit.cpp
 	AxisLayoutSerializerTests.cpp
 	CancellableShellProcessTests.cpp
+	DetachedLaunchTests.cpp
 	VCSCommandExecutorTests.cpp
+	# The temp root of each test program (Tests/TestTempRoot.cpp), through ProcessStreamProbe.
+	TestTempRootTests.cpp
 	VCSStatusPollerTests.cpp
 	LoreJsonEventsTests.cpp
 	SceneDiffTests.cpp
+	SceneDiffLiveOverlayTests.cpp
+	DrivenLinesLeftOutLogTests.cpp
+	SceneDiffVcsTests.cpp
+	GitUnbornHeadTests.cpp
 	HierarchySearchTests.cpp
 	EditorTreeResizeGestureTests.cpp
 	PolyhavenDownloadCompletenessTests.cpp
@@ -304,6 +361,7 @@ set(EDITOR_TEST_SOURCES
 	EditorCommandLineTests.cpp
 	EditorSessionDescriptorTests.cpp
 	StartupWindowShowGateTests.cpp
+	WindowForegroundRuleTests.cpp
 	# The menu bar's heading order and the contributed menu paths.
 	EditorMenuBarBuilderTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules/EditorToolbar/EditorMenuBarBuilder.cpp
@@ -344,6 +402,11 @@ set(EDITOR_TEST_SOURCES
 	# GLSL, everything else as C#; pure over strings, no UI.
 	ScriptSyntaxTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Script/ScriptSyntax.cpp
+	ScriptDocumentDiskTests.cpp
+	ScriptTextAreaTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Script/ScriptEditorPanel.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Script/ScriptTextArea.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/CompletionPopup.cpp
 	# B1: pooled GraphPortedNode slots, BindModel, Display:None surplus.
 	# Leaf TUs over the Graph UI elements (no GraphCanvas.cpp — canvas compile is
 	# gated by Editor; these tests cover pool/node binding without it).
@@ -422,22 +485,30 @@ set(EDITOR_TEST_SOURCES
 	# The Play button's play-active class survives a click during play.
 	PlayButtonStateTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/PlayMode/PlayButtonState.cpp
-	# The audio toggle right of Play: its icon and tooltip follow the same state as the
-	# menu row, in both directions, and audio is enabled by default.
+	# Shared audio mute preference used by PlayButtonMenu and EditorTopToolbar.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/AudioEnabledSettings.cpp
+	# The top toolbar Play button's tooltip tracks the audio mute state on startup and toggle.
+	EditorTopToolbarTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/EditorTopToolbar.cpp
 	# set_component's key-consumption contract: a values key that names no field must be
 	# reported, never answered `ok`. The reader is a leaf TU (nlohmann only), so it
 	# compiles in directly rather than dragging DebugHandlers.cpp.
 	ComponentValueReaderTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/Components/ComponentValueReader.cpp
-	# set_component's render layer and enum values: a JSON list, the scene text, all and none; an
-	# enumerator name or a declared integer; and refusals that name the accepted values. Leaf TU
-	# (the scene text parser and the reflection table).
+	# set_component's render layer, enum, entity and world position values: a JSON list, the scene text, all and
+	# none; an enumerator name or a declared integer; a live entity id or the unset value; [x, y, z] in doubles;
+	# and refusals that name the accepted values. Leaf TU (the scene text parser, the reflection table and the World).
 	RenderLayerMaskValueTests.cpp
 	EnumFieldValueTests.cpp
+	EntityFieldValueTests.cpp
+	WorldPositionFieldValueTests.cpp
+	# A field of several elements is written whole or refused, with the field unchanged; one vector
+	# keeps the components a short array does not give; a Transform part keeps what it does not give.
+	FieldValueWriteTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/Components/FieldValueReaders.cpp
-	# set_component's write through a hand-written scene schema (Terrain): a bare GUID binds the
-	# heightmap, and a refused key leaves the component as it was. Leaf TU (scene schema + ECS).
+	# set_component's write and get_entity_components' read through a hand-written scene schema
+	# (Terrain, Spline): a read writes back unchanged, and a refused key leaves the component and a
+	# spline's knots as they were. Leaf TU (scene schema + ECS + spline service).
 	SchemaComponentApplyTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/Components/SchemaComponentApply.cpp
 	# The `sceneDegraded` shape get_editor_state reports. It reconciles two records whose
@@ -446,6 +517,13 @@ set(EDITOR_TEST_SOURCES
 	# shape as the reader above (SceneLoadFailure + nlohmann), so it compiles in rather than
 	# dragging DebugHandlers.cpp.
 	SceneDegradedReportTests.cpp
+	# The Monitors panel's Render/SkippedIndirectDraws row: the frame's count from the device's
+	# running total. Header only (EditorDebugMetrics.h), so EditorDebugMetrics.cpp is not compiled in.
+	EditorDebugMetricsTests.cpp
+	# The Monitors panel's long monitor name ellipsis, fixed value column, and full-name tooltips
+	# over the real editor stylesheets.
+	MonitorsPanelTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/MonitorsPanel.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/SceneDegradedReport.cpp
 	# get_job_system's reply shape: field names and units an agent reads (the
 	# thread names, runningForMs only where the pool has a start time). Leaf TU
@@ -460,6 +538,10 @@ set(EDITOR_TEST_SOURCES
 	# (SystemWaveTrace's frame layout + nlohmann).
 	SystemWaveTraceReportTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/SystemWaveTraceReport.cpp
+	# get_render_stats' ecsSystems rows: the times and whether the pass runs each system now. Leaf TU
+	# (SystemManager + nlohmann).
+	EcsSystemTimesReportTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/EcsSystemTimesReport.cpp
 	# get_frame_phases' reply and the phase history it reads: which frames are listed, the phase
 	# a slow frame's excess names, spike spacing, the ECS join. Leaf TUs (the ring, the
 	# SystemWaveTrace frame layout + nlohmann).
@@ -478,8 +560,9 @@ set(EDITOR_TEST_SOURCES
 	# compiles in rather than dragging DebugHandlers.cpp and EditorApplication.
 	InjectedInputRoutingTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/InjectedInput.cpp
-	# What the game's input system keeps across a switch-off of game input. Leaf
-	# TU (InputSystem only), so it compiles in rather than dragging EditorApplication.
+	# What the game's input system keeps across a switch-off of game input, and the
+	# play surface it is given. Leaf TU (InputSystem and UIElement only), so it compiles
+	# in rather than dragging EditorApplication.
 	RuntimeInputConnectionTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/PlayMode/RuntimeInputConnection.cpp
 	# When the editor grants the game's pointer lock, and which lock a window
@@ -502,6 +585,11 @@ set(EDITOR_TEST_SOURCES
 	# presenter and EditorApplication.
 	ColorPickerScopeTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/ColorPicker/ColorPickerScope.cpp
+	# The color picker's box, bars and wheel end their drag when the press ends as a cancel, and
+	# the picker shows its color as text in a pinned format.
+	ColorPickerDragCancelTests.cpp
+	ColorPickerValueTextTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/ColorPicker.cpp
 	# Source-level guard: WindowInputRouter::BindBasicHandlers is the only place
 	# production code binds a window's platform input handlers, so no window can be
 	# given a partial chain by hand. Scans the source tree, compiles none of it.
@@ -512,11 +600,19 @@ set(EDITOR_TEST_SOURCES
 	# so it compiles in rather than dragging DebugHandlers.cpp.
 	PointerCoordsRequestTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/PointerCoordsRequest.cpp
+	# The key readers of the debug server's input requests: the "mods" field and send_key's key
+	# names. Leaf TU (nlohmann + the key codes), so it compiles in rather than dragging DebugHandlers.cpp.
+	KeyRequestTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/KeyRequest.cpp
 	# The debug server's drop: a payload reaches the drop target under a point through the
 	# window's drag-and-drop manager. Leaf TU (UIManager), so it compiles in rather than
 	# dragging DebugHandlers.cpp.
 	PerformDropRequestTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/PerformDropRequest.cpp
+	# A drag of files from another program, step by step, through the window's drag-and-drop
+	# manager: the drop frame during the drag and one drop at the release. Leaf TU (UIManager).
+	SystemFileDragTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/SystemFileDrag.cpp
 	# The other half of the same gate: an elementId that resolves to an element with no
 	# layout box. FindById is visibility-blind, so hidden elements and mount hosts come back
 	# with a 0x0 box, and the centre of that box is the window corner — the pointer lands on
@@ -581,20 +677,28 @@ set(EDITOR_TEST_SOURCES
 	# (nlohmann only).
 	ParallaxStepsViewRequestTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/Parallax/ParallaxStepsViewRequest.cpp
+	# bake_far_form's frameSize: a value wider than 32 bits is refused before it is narrowed.
+	FarFormFrameSizeRequestTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/FarRepresentation/FarFormFrameSizeRequest.cpp
 	# The material inspector's hand-off of a document's textures to the runtime material:
 	# the write-back of every surface slot and the by-name transform routing
 	# (Editor/Materials/MaterialRuntimeTextures, in EditorSDK).
 	MaterialRuntimeTexturesTests.cpp
-	# get_camera's projection report: which FOV axis the numbers are, and that the
-	# aspect comes from the matrix rather than the viewport pixels. Leaf TU
-	# (nlohmann + the reverse-Z projection helpers), so it compiles in rather than
-	# dragging DebugHandlers.cpp.
-	CameraProjectionReportTests.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/CameraProjectionReport.cpp
-	# Parts of get_terrain_stats: the applied split threshold beside the authored target, and the planet
-	# page table per face. Leaf TU (nlohmann and the TerrainECS counts struct).
+	# The JSON pieces of get_camera and get_render_stats: the FOV axis, the aspect from the matrix,
+	# and the environment source. Leaf TU (nlohmann and the reverse-Z projection helpers): it
+	# compiles in, so the suite does not compile DebugHandlers.cpp.
+	RenderedViewReportTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/RenderedViewReport.cpp
+	# Parts of get_terrain_stats (the applied split threshold, the domain, the water plane, the merge counts, the planet
+	# page table, a page pool's arrivals), the heights part of get_cbt_tree_audit, and the surface part of the ground
+	# queries (the bake path of the terrain under a point). Leaf TU (nlohmann, the counts structs, the snapshot,
+	# SurfaceHeightQuery, the terrain service, the CBT feature).
 	TerrainSplitThresholdReportTests.cpp
+	TerrainTessellationReportTests.cpp
 	TerrainPlanetPageTableReportTests.cpp
+	TerrainPagePoolReportTests.cpp
+	CornerHeightAuditTests.cpp
+	GroundSurfaceReportTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/Terrain/TerrainStatsReport.cpp
 	# get_scene_hierarchy's report, compiled in on the same terms as the projection report.
 	SceneHierarchyReportTests.cpp
@@ -607,13 +711,18 @@ set(EDITOR_TEST_SOURCES
 	# for. Leaf TU (the Build panel's status snapshot + nlohmann).
 	BuildStatusReportTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/BuildStatusReport.cpp
+	# The Build panel's status texts: a failed build's first error line, a completed build's warning count,
+	# the refusal of a build with no scene, and the refusal while the project's startup scan runs.
+	# Leaf TU (the build progress + the asset registry).
+	BuildPanelStatusTextTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/BuildPanel/StatusText.cpp
 	# Panel tab-icon defaults. The two panels compiled in are the light,
 	# self-contained end of the panel set (Engine-only dependencies) and are enough
 	# to exercise a real editor panel built the way the fallback docking path
 	# builds one; the rest of the panel types are covered by the source scan.
 	PanelDefaultTabIconTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/UIDemoPanel.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/UndoHistoryPanel.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/UndoHistory/UndoHistoryPanel.cpp
 	# Whether a dock config authored icon= at all, and whether it authored it
 	# empty, are different instructions. The two TUs below are the pair that has
 	# to keep them apart: the element that receives the attribute and the parser
@@ -623,6 +732,8 @@ set(EDITOR_TEST_SOURCES
 	# on the element, default-true lift into the panel def, and the guarantee
 	# that a delisted panel still registers and activates by id.
 	DockConfigMenuAttributeTests.cpp
+	# The shipped default layout through the same parser: the tabs that a new user sees first.
+	DefaultDockLayoutTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Layout/DockConfigElements.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Layout/EditorDockConfigParser.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Startup/EditorStartup.cpp
@@ -637,10 +748,16 @@ set(EDITOR_TEST_SOURCES
 	# so tests can point it at synthetic trees.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Startup/EditorSessionDescriptor.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Startup/StartupWindowShowGate.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Startup/WindowForegroundRule.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Hierarchy/HierarchySearch.cpp
 	# The tree resize step both editor trees share; free functions over the UI module.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/EditorTreeTitleIconVars.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneDiff/SceneDiff.cpp
+	# The live overlay of the scene diff, with the driven fields that it leaves out (SceneDiffLiveOverlayTests).
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneDiff/SceneDiffLiveOverlay.cpp
+	# The scene diff's memo over the active provider (SceneDiffVcsTests); the
+	# provider registry it reads ships in EditorSDK.dll.
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneDiff/SceneDiffVcs.cpp
 	# Sole owner of the Shader Errors row model (parse + classify + order);
 	# stateless free functions, same compile-the-source pattern.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/ShaderErrors/ShaderErrorRows.cpp
@@ -682,6 +799,7 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Prefabs/ApplyRevert/PrefabOverrideMenu.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Prefabs/PrefabThumbnailHandler.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Picking/PickRootResolver.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewCameraPoseForms.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewFraming.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewProjection.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Markups/ConvertMarkupShapeCommand.cpp
@@ -711,10 +829,14 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/AssetBoundDockPanel.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewToolStrip.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewToolStripRegistry.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SplineTool/SplineToolMenu.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SplineTool/SplineToolStripEntry.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrushTool.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrushToolStripEntry.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrush/TerrainBrushTool.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrush/TerrainBrushSettings.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrush/TerrainBrushPointerHold.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrush/TerrainHandZones.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrush/TerrainHandZoneStroke.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrush/TerrainBrushBar.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBrush/TerrainBrushToolStripEntry.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainPresence.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewAutoExposure.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewPostProcessSwitches.cpp
@@ -722,6 +844,7 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SelectionOutlineContributors.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewGizmos.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewGizmoThickLines.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewGridPushBlock.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SplineTool/SplineOwnerQuery.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SplineTool/SplineStrokeCapture.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SplineTool/SplineTool.cpp
@@ -734,11 +857,14 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/AnimationPreviewManager.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/PlayMode/PlayModeEntryGate.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/PlayMode/PlayModeManager.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scene/SceneAutoSaveSettings.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scene/SceneEditorController.cpp
 	# SceneEditorController opens a project's startup scene from its build scenes and settings.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Projects/ProjectStartupScene.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/BuildSettingsStore.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scene/SceneDocumentManager.cpp
+	# SceneDocumentManager logs the lines a save left out once for each document.
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DrivenFields/DrivenLinesLeftOutLog.cpp
 	# SceneDocumentManager's asset resolver reports references it could bind to
 	# neither a record nor a file into the tracker.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/MissingAssetTracker.cpp
@@ -750,6 +876,7 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainZonePayloadSaver.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/Planet/PlanetHeightLayerSaver.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Navigation/NavigationBakedDataSave.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Ocean/OceanDepthCacheSave.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/SaveSceneAsModal.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/SaveSceneChangesModal.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/RestoreSceneBackupModal.cpp
@@ -761,8 +888,11 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/PlayMode/AnimationPlayModeHelpers.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/AnimatorInspector.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/TransformInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Vector3Row.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/MeshRendererInspector.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/RenderPipelineInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Assets/AssetRelativePath.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/Render/RenderPipelineSettings.cpp
 	# Inspectors build menus through CreateContextMenu(), which wraps them in
 	# the InterceptableContextMenu decorator (debug-server menu automation).
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules/EditorContextMenu/ContextMenuBackendPolicy.cpp
@@ -789,6 +919,7 @@ set(EDITOR_TEST_SOURCES
 	# Inline rename: the session the Assets browser and the Hierarchy share, and
 	# the Hierarchy's entity rename on it.
 	InlineRenameTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/EntityHeader/InspectorEntityNameField.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/InlineRenameSession.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Hierarchy/HierarchyEntity/HierarchyEntityRename.cpp
 	# The wire router: a route that crosses no body, and the short one among those.
@@ -811,10 +942,23 @@ set(EDITOR_TEST_SOURCES
 	# below, so no TU here); the smart folder evaluator is an Editor.exe source and
 	# compiles in as a leaf over AssetRegistry plus the VCS seam noted above.
 	AssetSurfaceTypeCoverageTests.cpp
+	# The asset pickers leave out the editor mount's files (AssetSearchProvider, EditorSDK.dll).
+	AssetPickerMountTests.cpp
+	# A replaced asset search's listing job adds nothing to the newer search (AssetSearchProvider).
+	AssetSearchGenerationTests.cpp
 	# DeleteAssetPaths refuses a weakly-canonical path that is not strictly
 	# under AssetsRoot (symlink-to-Documents). Header-only guard, same helper
 	# the controller calls; AssetsBrowserController.cpp is not in this target.
 	AssetDeletePathGuardTests.cpp
+	# The folder a drop on the Assets folder tree lands in, and the refusal of asset files that are there
+	# already. The leaf TU the controller calls; AssetsBrowserController.cpp is not in this target.
+	AssetsDropDestinationTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/AssetsDropDestination.cpp
+	# The undoable delete on a watched source: its removal and its Undo's restore are each
+	# announced once per asset, though the watcher reports both as well. A tag removal on the
+	# same source is one undo step that tags every asset again.
+	DeleteAssetPathsCommandTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/EditorTags.cpp
 	# Inline rename: stem validation, the shader+material pair lookup/rewrite, and the
 	# undoable command over a temp directory (no AssetManager — registry updates are the
 	# command's other half and need a live editor), and the controller's rename field ending
@@ -828,8 +972,15 @@ set(EDITOR_TEST_SOURCES
 	# asset's GUID, so a rename between the edit and the undo still undoes the edit.
 	AssetMetaValueCommandTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/SetAssetMetaValueCommand.cpp
-	# The Inspector's Ship in builds row: what it reads for a selection, and its undoable write.
+	# A drop's material export binds each spawned part with no material to its slot's file.
+	ModelMaterialExportBindingTests.cpp
+	# The Rig tab's Edit rig and Use automatic rig: the model's rig file and its key.
+	ModelRigFileTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Model/ModelRigFile.cpp
+	# The Inspector's Ship in builds row: what it reads for a selection, its undoable write, and its
+	# column layout inside asset content.
 	ShipRuleRowTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/ShipRules/ShipRuleRow.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/ShipRules/ShipRuleSelection.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/ShipRules/SetShipRuleCommand.cpp
 	# A raw heightmap's grid edit: one undo step, the stored value back on undo, one re-decode
@@ -838,6 +989,8 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/RawHeightmapSettingsCommit.cpp
 	# A 16-bit PNG heightmap past the decoder's limit: refused at the terrain's decode with the fix.
 	PngHeightmapDecodeLimitTests.cpp
+	# A tiled heightmap base's range: the lowest and highest finite sample of the decoded heightmap.
+	HeightmapDecodeRangeTests.cpp
 	# A terrain heightmap's cooked pages packed into its shipped terrain container.
 	TerrainPageExportTests.cpp
 	# The opener registry every open entry point (Assets double-click, inspector
@@ -853,6 +1006,20 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Scribe/ScribeEditCommand.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Scribe/ScribePanel.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Scribe/ScribeWorkspace.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/FloatRangeField.cpp
+	# A create from the Assets panel: the file and its undo step come together, or neither.
+	AssetCreationTests.cpp
+	# The selection that the reveal of a created file makes joins the create's undo step; nothing else does.
+	CreatedFileSelectionJoinTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/CreatedFileSelectionJoin.cpp
+	# The Terrain panel: a terrain's modifiers with the last applied on top, the switch as one undo step, the
+	# selection, the empty text and the terrain picker.
+	TerrainPanelTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainPanel/TerrainModifierRow.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainPanel/TerrainPanel.cpp
+	# The Mark-ups panel bound to its shipped layout: Show All and Hide All on the Mark-ups tab only.
+	# MarkupsPanel.cpp is compiled in with the other mark-up sources.
+	MarkupsPanelLayoutTests.cpp
 	# The C# file location a log line names, which a Log double-click opens.
 	# Pure over the line text; the opener that acts on it needs a live editor.
 	SourceLocationTests.cpp
@@ -889,7 +1056,8 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/MaterialTexturePreviewHost.cpp
 	# The view overlay host and the overlay registered on it first.
 	ViewOverlayHostTests.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlayHost.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlay/ViewOverlayHost.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlay/ViewOverlayLayer.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scene/SceneLoadProgressOverlay.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/RenderPipeline/RenderPipelineStandInNotice.cpp
 	# The Scene View's exposure notice: when it shows, what it says, and its Match game camera and
@@ -919,7 +1087,7 @@ set(EDITOR_TEST_SOURCES
 	# What the sun does over the day, read once for the overlay and the readout.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunDayKind.cpp
 	# The night stars' looks: their values, one undo step, the rest of the sky left alone, Custom when
-	# a dial or the night tint differs, Seen by independent of the look, and the pictures' values.
+	# a dial differs, Seen by independent of the look, and the pictures' values.
 	StarLookPresetTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/StarLookPresets.cpp
 	# The sky's star rows: the Preset list with pictures, a pick, Custom, and the Seen by tiles.
@@ -952,6 +1120,9 @@ set(EDITOR_TEST_SOURCES
 	# The Sun illuminance row's Link action, shown only while the scene has a sun, through the shipped sheets.
 	SkySunIlluminanceRowTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunIlluminanceRow.cpp
+	# The card under the Sun Light field: which sun the sky uses and what moves it.
+	SkySunLightCardTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunLightCard.cpp
 	# What the sun illuminance curve's reference line is drawn from, compared field by field.
 	SkySunCurveReferenceTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunCurveReference.cpp
@@ -976,14 +1147,45 @@ set(EDITOR_TEST_SOURCES
 	# hierarchy position and the refusal text.
 	TerrainEntityProvisioningTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainEntityProvisioning.cpp
+	# After a create or a ground change the Scene View camera sees the terrain: the framing bounds of a
+	# terrain and the lift over a new ground.
+	TerrainInViewTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainInView/NewPlanetFrame.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainInView/TerrainGroundWatch.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainInView/TerrainInViewOverlay.cpp
 	# The creation switches the template ground off through the entity toggle.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Hierarchy/HierarchyEnableState.cpp
-	# One undo step for a write that adds or changes components it does not name in advance.
 	# The inspector's render layer rows: one layer per selected entity, for a reflected row and the
 	# Terrain row (DefaultComponentInspector.cpp and TerrainInspector.cpp compile in above).
 	RenderLayersRowTests.cpp
+	# The element tree searches that the Editor tests share (UIElementSearch.h).
+	UIElementSearchTests.cpp
+	# The terrain inspectors' edits as undo steps: a terrain area's Weight (a drag, a typed value, Escape) and the terrain's shadow toggles.
+	TerrainInspectorUndoTests.cpp
 	# The default inspector's row and option words from // @ge-label, else the identifier as words.
 	InspectorLabelRowTests.cpp
+	# The default inspector's float64 row: the exact double on display, on a typed commit and on a label drag.
+	InspectorDoubleRowTests.cpp
+	# The default inspector's world position rows: one exact double row per axis, shown and committed.
+	InspectorWorldPositionRowTests.cpp
+	# The default inspector's string row: Escape cancels on one entity and over names that differ.
+	InspectorStringRowTests.cpp
+	# The default inspector's number rows over values that differ: Escape and a cancelled label drag write nothing.
+	InspectorMixedNumberRowTests.cpp
+	# The shared slider rows over values that differ: Escape during a drag or after typing writes nothing.
+	InspectorComponentSliderRowCancelTests.cpp
+	# The Physics Body, Physics Collider and Character Controller number rows over values that differ: Escape writes nothing.
+	InspectorPhysicsNumberRowTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Physics/PhysicsBodyInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Physics/PhysicsColliderInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/CharacterControllerInspector.cpp
+	# The Transform inspector's Local Position row: the exact double position on display and on a typed commit.
+	TransformInspectorPositionRowTests.cpp
+	# The Transform inspector over a selection of two: Escape and a cancelled label drag keep each transform.
+	TransformInspectorEscapeTests.cpp
+	# The Transform inspector and the basis: a typed position keeps a sheared or mirrored basis, and each scale or
+	# rotation preview starts from the transform at the start of the edit.
+	TransformInspectorBasisTests.cpp
 	# The Mesh Renderer's Shadow Casting row: one choice sets the mode on each selected entity.
 	ShadowCastingRowTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/ShadowCastingRow.cpp
@@ -994,6 +1196,7 @@ set(EDITOR_TEST_SOURCES
 	# The Scene View's layer filter, saved per user and per project.
 	SceneViewLayerFilterTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewLayerFilter.cpp
+	# One undo step for a write that adds or changes components it does not name in advance.
 	EntityComponentsEditTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/EntityComponentsEdit.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Entities/ComponentEnabledToggle.cpp
@@ -1007,6 +1210,37 @@ set(EDITOR_TEST_SOURCES
 	TerrainInspectorSectionStyleTests.cpp
 	# The component color row on a ColorLinear member: apply, alpha kept, undo.
 	InspectorComponentColorRowTests.cpp
+	InspectorEffectColorPickerTests.cpp
+	# A cancelled color-grade wheel drag keeps the band offset and adds no undo step.
+	ColorGradeWheelCancelTests.cpp
+	# A color-grade band's hex field shows and reads the band's tint as #RRGGBB.
+	ColorGradeHexFieldTests.cpp
+	# A color-grade band range row stores a typed limit and keeps a band's start at or below its end.
+	ColorGradeBandRangeTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/ColorGradeEffectInspector.cpp
+	# Every row label of a hand-built inspector reads as words; the inspectors are compiled in.
+	InspectorRowLabelWordsTests.cpp
+	# The Audio Emitter inspector's Audio Clip field: first row, Audio filter, undo and multi-selection.
+	AudioEmitterInspectorTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/AudioEmitterInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/CrtEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessVolumeInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/VolumetricCloudsInspector.cpp
+	LensFlareColorPickerTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/LensFlareSourceInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/CurvePresetPicker.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/CurvePresets.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/RenameLayoutModal.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/BloomEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/ColorFilterEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/AtmosphericCloudLayerInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/FilmSimulationEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/HeightFogEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/VolumetricFogEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/VhsEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/PostProcessEffects/VignetteEffectInspector.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/CurveField.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/CurveTangents.cpp
 	# The grass inspector's Root Color row (Auto or authored), built in process over a live
 	# World with a stub colour picker. The terrain panel's inspectors register from one TU.
 	TerrainGrassRootColorRowTests.cpp
@@ -1014,23 +1248,44 @@ set(EDITOR_TEST_SOURCES
 	TerrainGrassSoilRowsTests.cpp
 	# The planet rows: a Planet Radius commit rebuilds the inspector for the sculpt refusal notice.
 	TerrainPlanetRowsTests.cpp
+	# The Domain and grass Render Mode dropdowns: a value that is not a number changes nothing.
+	TerrainInspectorDropdownValueTests.cpp
 	# The planet's atmosphere rows: the mode, the height in the mode's unit, Auto read-only, one undo step.
 	PlanetAtmosphereRowsTests.cpp
 	# The planar terrain's read-only Height range line, in meters.
 	TerrainHeightRangeRowTests.cpp
+	# The planar terrain's Samples Per Meter row and Match Heightmap action at the 0.01 minimum.
+	TerrainSamplesPerMeterRowTests.cpp
 	# The Noise effect rows: the Mode and Preset rows and the notices of a Generated noise.
 	TerrainNoiseEffectRowsTests.cpp
+	# The terrain area inspector: Add Effect starts an effect with its preset's values, and the Paint
+	# Layer rows read the terrain a new paint area paints.
+	TerrainAreaInspectorTests.cpp
 	# The Base section's Function rows: the registered names, the Seed field and its dice button, the
 	# notice and the Generating badge.
 	TerrainFunctionBaseRowsTests.cpp
+	# The Base section's Heightmap picker: the formats the base reads, no other texture, no editor file.
+	TerrainHeightmapPickerTests.cpp
 	# The Surface Rules rows: an Inspector edit of a rule row clears the provisioned mark.
 	TerrainRuleRowsProvisionedMarkTests.cpp
-	# The Replace Rules control: a preset replaces the rows as one undo step.
-	TerrainRulePresetPickerTests.cpp
+	# The Add Rule picker: its two groups, a ready-made rule in one pick, and the question before a
+	# rule set replaces rules.
+	TerrainRuleAddPickerTests.cpp
+	# The rule list: a moved rule changes the stored order as one undo step, and the Measures list
+	# follows the inspected terrain's own kind.
+	TerrainRuleListTests.cpp
+	# The provisioned surface rules in a save of the tiled-stream fixture: the mark and no rule row,
+	# the same bytes after edit-mode frames, and a file of either form loads.
+	ProvisionedSurfaceRulesSaveTests.cpp
+	# A condition's band in an Inspector 384 px and 360 px wide: the high edge's field is inside its
+	# row and the weight profile strip has the slider track's width.
+	TerrainRuleBandRowLayoutTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRuleRows.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainRule/TerrainRuleWeightProfileStrip.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/ReorderableSectionList.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainInspector.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainBaseSourceSection.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainHeightmapCandidates.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainModifier/GeneratedNoiseNoticeHost.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainModifier/TerrainModifierInspectors.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/SeedField.cpp
@@ -1053,6 +1308,9 @@ set(EDITOR_TEST_SOURCES
 	MaterialInspectorLayoutTests.cpp
 	# The percent row's value box holds "100 %" at the inspector's default width.
 	InspectorPercentRowLayoutTests.cpp
+	# The X, Y and Z boxes of a Vector3 field never lie over each other: in a narrow inspector row and on a graph
+	# node at the lowest zoom.
+	Vector3FieldLayoutTests.cpp
 	# An inspector label drag locks the pointer only past the drag threshold.
 	InspectorLabelDragPointerLockTests.cpp
 	# A pending asset's header: the name ellipsises first and "preparing" stays right after it.
@@ -1062,6 +1320,8 @@ set(EDITOR_TEST_SOURCES
 	# search-bar placement that moves it. The row, its slider and the search-bar registry are
 	# compiled in.
 	HierarchyNavigationBarLayoutTests.cpp
+	# A panel search with a filter keeps its hint's room at rest and makes room for the filter on focus.
+	PanelSearchBarLayoutTests.cpp
 	# The row's slider contract: wheel pass-through, the resize gesture, the size round trip.
 	HierarchyNavigationBarTests.cpp
 	# The editor theme's own slider track colours, over the real theme sheets.
@@ -1069,6 +1329,9 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Hierarchy/HierarchyNavigationBar.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/ItemSizeSlider.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/EditorSearchBars.cpp
+	# The accent sheet a picked accent color writes: the active tool's fill follows the accent.
+	EditorAccentColorStylesheetTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/UIAccentStyleHelper.cpp
 	# The terrain panel's material surface: the library's materials as a grid, the channel-role
 	# binding under it, and the picker semantics both terrain material surfaces share. Sits over
 	# the library asset, UndoRedoService and the library inspector's tint encoding — that TU is
@@ -1093,6 +1356,7 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Terrain/TerrainMaterialLibraryMint.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/AssetCreation.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/EntityMaterialTextureAssign.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Materials/MaterialFile.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/SmartFolder/SmartFolderFilterEvaluator.cpp
 	# SettingsPanel / shortcut-catalog stub: real SettingsPanel.cpp is ~7000
 	# lines with heavy UI control deps, and EditorShortcuts.cpp loads
@@ -1105,9 +1369,6 @@ set(EDITOR_TEST_SOURCES
 	# deps). No EditorTests test file exercises scene-view pick callbacks, so
 	# no-op link-time stubs are sufficient.
 	SceneViewLeafStubs.cpp
-	# The material inspector the Mesh Renderer inspector embeds (stubbed in MaterialInspectorLeafStubs.cpp):
-	# the tests exercise the Mesh Renderer rows, not the embedded material UI.
-	MaterialInspectorLeafStubs.cpp
 	# Additional layout/pool cases (same production TUs as GraphNodePoolTests above).
 	ActivateOnReleaseTests.cpp
 	GraphDiagnosticsStripTests.cpp
@@ -1142,6 +1403,21 @@ set(EDITOR_TEST_SOURCES
 	# so it skips where no Vulkan device is available.
 	RenderGraphTickRegistryTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/RenderGraphTickRegistry.cpp
+	# The impostor tracker: its change detection, the Impostor switch, the far mark and the model's list.
+	FarRepresentationEditorTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarPlacementTracker.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarNeedSweep.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarBuild/FarBuildSceneRead.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarBuild/FarBuildBake.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarRefusal.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarFormPreviews.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarRepresentationBakeService.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/FarRepresentation/FarRepresentationEditorService.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/FarRepresentation/ModelImpostor/ModelImpostorList.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/FarRepresentation/ModelImpostor/ModelImpostorSection.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/FarRepresentation/FarForm/FarFormList.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/FarRepresentation/FarForm/FarFormRow.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/FarRepresentation/FarForm/FarFormStatusView.cpp
 	# Staging viewports: each shows its own pooled view through its own texture name.
 	StagingViewportTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/StagingViewport.cpp
@@ -1156,14 +1432,130 @@ set(EDITOR_TEST_SOURCES
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Display/WindowSwapchainResize.cpp
 	# The missing-asset tracker rescans when the asset manager reports changed files.
 	MissingAssetTrackerTests.cpp
+	# The Hierarchy's identity diff asks for no rebuild when entities are only switched on or off.
+	HierarchyRowComponentsTests.cpp
+	# A row's tree id: the codec round trip, and a ghost row that decodes to no entity.
+	HierarchyTreeIdTests.cpp
 	# Suites above leave the engine running; this shuts it down before the process exits.
 	${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
+	# The run's own editor user-data root, and the failure of a test that leaves another root.
+	EditorTestUserDataRootGuard.cpp
 )
 # Always create EditorTests when BUILD_TESTING is enabled; no UISystem/UI gating.
+add_executable(UndoHistoryTests
+	UndoHistoryTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/History/HistoryGraph.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/UndoRedoService.cpp
+)
+target_include_directories(UndoHistoryTests PRIVATE
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Include
+    ${CMAKE_SOURCE_DIR}/Engine/Include
+    ${CMAKE_SOURCE_DIR}/Engine/Modules/Mathematics/Include
+    ${CMAKE_SOURCE_DIR}/Engine/Modules/Types/Include
+    ${CMAKE_SOURCE_DIR}/Engine/Modules/Events/Include
+)
+target_link_libraries(UndoHistoryTests PRIVATE Engine GTest::gtest_main)
+ge_set_output_tests(UndoHistoryTests)
+ge_stage_runtime_dependencies(UndoHistoryTests)
+add_test(NAME UndoHistoryTests
+    COMMAND "${CMAKE_COMMAND}"
+        -DTEST_EXE=$<TARGET_FILE:UndoHistoryTests>
+        -DTEST_WORKING_DIR=$<TARGET_FILE_DIR:UndoHistoryTests>
+        -P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
+)
+
 add_executable(EditorTests ${EDITOR_TEST_SOURCES})
 
 # Find Google Test
 find_package(GTest REQUIRED)
+
+add_executable(GraphPanelHistoryTests
+	GraphPanelHistoryTests.cpp
+	GraphCanvasTests.cpp
+	SettingsPanelStub.cpp
+	GraphPanelVariableNameTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/InspectorNotice.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/ShaderGraph/MaterialGraph/MaterialGraphNodeTypes.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/ShaderGraph/MaterialGraph/MaterialGraphNode.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/EditorSearchBars.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules/EditorContextMenu/ContextMenuBackendPolicy.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules/EditorContextMenu/InterceptableContextMenu.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/AnimationGraphNodeTypes.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphInspectorRows.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphVariableValues.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/GraphPanel.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/ConfirmActionModal.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/SaveSceneChangesModal.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules/EditorContextMenu/UIContextMenu.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphCanvas.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphCanvasEditKeys.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphRouteSolver.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphNode/GraphNode.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphNode/GraphNodeIcons.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphNode/GraphNodeRegistry.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphNode/GraphNodePool.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphNode/GraphNodeSummary.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphPort/GraphPort.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphPort/GraphPortDropSlot.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphPortedNode.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphOverlay.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphKindChrome.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphSubgraphStore.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphNest.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/GraphTransitionStore.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Graph/NodeColorSettings.cpp
+)
+target_include_directories(GraphPanelHistoryTests PRIVATE
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules
+	${CMAKE_SOURCE_DIR}/Tests
+)
+target_link_libraries(GraphPanelHistoryTests PRIVATE Engine EditorSDK GTest::gtest_main)
+if(MSVC)
+	target_compile_options(GraphPanelHistoryTests PRIVATE /bigobj /wd4100)
+endif()
+set_target_properties(GraphPanelHistoryTests PROPERTIES
+	CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON VCPKG_APPLOCAL_DEPS OFF
+)
+ge_set_output_tests(GraphPanelHistoryTests)
+ge_stage_runtime_dependencies(GraphPanelHistoryTests)
+if(TARGET StageTestAssets)
+	add_dependencies(GraphPanelHistoryTests StageTestAssets)
+endif()
+add_test(NAME GraphPanelHistoryTests
+	COMMAND "${CMAKE_COMMAND}"
+		-DTEST_EXE=$<TARGET_FILE:GraphPanelHistoryTests>
+		-DTEST_WORKING_DIR=$<TARGET_FILE_DIR:GraphPanelHistoryTests>
+		-P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
+)
+
+# The Scene View notice overlay itself: EditorTests and the create targets stub it to read the notice text.
+add_executable(SceneViewNoticeOverlayTests
+	SceneViewNoticeOverlayTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewNoticeOverlay.cpp
+)
+target_include_directories(SceneViewNoticeOverlayTests PRIVATE
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Modules
+)
+target_link_libraries(SceneViewNoticeOverlayTests PRIVATE Engine EditorSDK GTest::gtest_main)
+set_target_properties(SceneViewNoticeOverlayTests PROPERTIES
+	CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON VCPKG_APPLOCAL_DEPS OFF
+)
+ge_set_output_tests(SceneViewNoticeOverlayTests)
+ge_stage_runtime_dependencies(SceneViewNoticeOverlayTests)
+# The banner with a button is an InspectorNotice, which builds its plate from this layout.
+ge_stage_test_asset(SceneViewNoticeOverlayTests
+	"${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/InspectorNotice/InspectorNotice.uxml"
+	"Assets/UI/controls/InspectorNotice/InspectorNotice.uxml")
+add_test(NAME SceneViewNoticeOverlayTests
+	COMMAND "${CMAKE_COMMAND}"
+		-DTEST_EXE=$<TARGET_FILE:SceneViewNoticeOverlayTests>
+		-DTEST_WORKING_DIR=$<TARGET_FILE_DIR:SceneViewNoticeOverlayTests>
+		-P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
+)
 
 # Pure editing algorithms, independent of UI initialization and engine fixtures.
 add_executable(AnimationEditingTests AnimationEditingTests.cpp)
@@ -1187,6 +1579,9 @@ add_executable(HierarchyEnableStateTests
 	# EntityDisplayName reads a component's UntitledName from the traits registry.
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Entities/EditorComponentTraits.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/InspectorEntityActivity.cpp
+	# The undo service replays its steps through the history graph.
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/History/HistoryGraph.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/UndoRedoService.cpp
 )
 target_include_directories(HierarchyEnableStateTests PRIVATE
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
@@ -1336,6 +1731,79 @@ add_test(NAME LightInspectorTests
 		-P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
 )
 
+# An undo step recorded by the PhysicsBody Inspector section applies after the section is destroyed.
+add_executable(PhysicsBodyInspectorUndoTests
+	PhysicsBodyInspectorUndoTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Physics/PhysicsBodyInspector.cpp
+)
+target_include_directories(PhysicsBodyInspectorUndoTests PRIVATE
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source
+)
+target_link_libraries(PhysicsBodyInspectorUndoTests PRIVATE Engine EditorSDK GTest::gtest GTest::gtest_main)
+set_target_properties(PhysicsBodyInspectorUndoTests PROPERTIES
+	CXX_STANDARD 20
+	CXX_STANDARD_REQUIRED ON
+	VCPKG_APPLOCAL_DEPS OFF
+)
+ge_set_output_tests(PhysicsBodyInspectorUndoTests)
+ge_stage_runtime_dependencies(PhysicsBodyInspectorUndoTests)
+add_test(NAME PhysicsBodyInspectorUndoTests
+	COMMAND "${CMAKE_COMMAND}"
+		-DTEST_EXE=$<TARGET_FILE:PhysicsBodyInspectorUndoTests>
+		-DTEST_WORKING_DIR=$<TARGET_FILE_DIR:PhysicsBodyInspectorUndoTests>
+		-P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
+)
+
+# The retarget map inspector's notices about the map's models, read from the built inspector tree.
+add_executable(RetargetMapInspectorTests
+	RetargetMapInspectorTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/RetargetMapInspector.cpp
+)
+target_include_directories(RetargetMapInspectorTests PRIVATE
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source
+)
+target_link_libraries(RetargetMapInspectorTests PRIVATE Engine EditorSDK GTest::gtest GTest::gtest_main)
+set_target_properties(RetargetMapInspectorTests PROPERTIES
+	CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON VCPKG_APPLOCAL_DEPS OFF
+)
+ge_set_output_tests(RetargetMapInspectorTests)
+ge_stage_runtime_dependencies(RetargetMapInspectorTests)
+# The notices are InspectorNotice controls, which build their plate from this layout.
+ge_stage_test_asset(RetargetMapInspectorTests
+	"${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/InspectorNotice/InspectorNotice.uxml"
+	"Assets/UI/controls/InspectorNotice/InspectorNotice.uxml")
+add_test(NAME RetargetMapInspectorTests
+	COMMAND "${CMAKE_COMMAND}"
+		-DTEST_EXE=$<TARGET_FILE:RetargetMapInspectorTests>
+		-DTEST_WORKING_DIR=$<TARGET_FILE_DIR:RetargetMapInspectorTests>
+		-P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
+)
+
+add_executable(MeasureInspectorTests
+	MeasureInspectorTests.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/MeasureInspector.cpp
+)
+target_include_directories(MeasureInspectorTests PRIVATE
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source
+)
+target_link_libraries(MeasureInspectorTests PRIVATE Engine EditorSDK GTest::gtest GTest::gtest_main)
+set_target_properties(MeasureInspectorTests PROPERTIES
+	CXX_STANDARD 20
+	CXX_STANDARD_REQUIRED ON
+	VCPKG_APPLOCAL_DEPS OFF
+)
+ge_set_output_tests(MeasureInspectorTests)
+ge_stage_runtime_dependencies(MeasureInspectorTests)
+add_test(NAME MeasureInspectorTests
+	COMMAND "${CMAKE_COMMAND}"
+		-DTEST_EXE=$<TARGET_FILE:MeasureInspectorTests>
+		-DTEST_WORKING_DIR=$<TARGET_FILE_DIR:MeasureInspectorTests>
+		-P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
+)
+
 # The sky inspector's sun path rows, typed into and dragged over the real undo
 # service. Its own target for the reason above: the rows draw the day on the
 # shared curve editor, whose sources stay out of EditorTests' unity batches.
@@ -1343,6 +1811,9 @@ add_executable(SkySunPathRowsTests
 	SkySunPathRowsTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunPathRows.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunPathCaptions.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunReadoutCard.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunReadoutText.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/LuxText.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/DayOfYearText.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunDayKind.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunPathSwitch.cpp
@@ -1392,13 +1863,14 @@ add_executable(DayCycleEditorTests
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleRowsHost.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleScrub.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleShippedProfiles.cpp
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleSunNow.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleTrackRows.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleWindow/DayCycleWindow.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleWindow/DayCycleWindowRegistration.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DayCycle/DayCycleWorkingCopy.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/AssetCreation.cpp
+	SceneViewNoticeDialogStub.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/EntityMaterialTextureAssign.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Materials/MaterialFile.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/LuxText.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunPathCaptions.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Sky/SkySun/SkySunReadoutText.cpp
@@ -1537,6 +2009,7 @@ add_executable(ParticleStackInspectorTests
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Particles/ParticleStack/ParticleStackInspector.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Particles/ParticleStack/ParticleStackEditor.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Particles/ParticleParameterFields.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Vector3Row.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Particles/ParticleProcessorSearchProvider.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/Particles/ParticleStack/ParticleStackReference.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Inspectors/InspectorComponent/InspectorComponentSection.cpp
@@ -1685,8 +2158,10 @@ add_executable(BuildSceneListTests
 	BuildSceneListTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/BuildSettingsStore.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Projects/ProjectStartupScene.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scene/SceneBackupRecovery.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/SettingsStore.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/EditorPaths.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/EditorTags.cpp
 )
 target_include_directories(BuildSceneListTests PRIVATE
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
@@ -1720,7 +2195,9 @@ add_executable(BuildRenderPipelineExportTests
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/BuildRenderPipelineSettings.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/BuildSettingsStore.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Projects/ProjectStartupScene.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scene/SceneBackupRecovery.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/Render/RenderPipelineSettings.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Assets/AssetRelativePath.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/SettingsStore.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/EditorPaths.cpp
 	# The registry's derived cache, registered the way AssetSystemTests registers it.
@@ -1760,7 +2237,8 @@ add_executable(PanelDeferredBindLatchTests
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/WebPanel.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/GameViewPanel.cpp
 	# GameViewPanel publishes its viewport to the view overlay host.
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlayHost.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlay/ViewOverlayHost.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlay/ViewOverlayLayer.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/UIDemoPanel.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/AssetBoundDockPanel.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/SettingsStore.cpp
@@ -1790,18 +2268,28 @@ add_test(NAME PanelDeferredBindLatchTests
 )
 
 # One Scene View pane, the SceneViewport control: its live-list lifetime, the slot ids its layout builds,
-# the hover actions it sends to its host, the pane bounds, its hover pill beside the pointer, and the
-# camera gesture rules every pane shares. The controller, the tool context and the overlays the pane
-# calls are leaf stubs (SceneViewportLeafStubs.cpp). The pill's layout case reads the editor sheets from the
-# source tree over a headless device (UIRgTestHarness.h).
+# the hover actions it sends to its host, the pane bounds, its hover pill beside the pointer, the 2D
+# rulers' text, the camera gesture rules every pane shares, and the pane as the drop target under the
+# pointer (SceneViewportDropTests, through the debug drop). The controller, the tool context and the
+# overlays the pane calls are leaf stubs (SceneViewportLeafStubs.cpp); so is the editor code the drop
+# calls (SceneViewportDropLeafStubs.cpp). The layout cases of the pill and the ruler readout read the
+# editor sheets from the source tree over a headless device (UIRgTestHarness.h).
 add_executable(SceneViewportTests
 	SceneViewportTests.cpp
+	SceneViewportDropTests.cpp
 	SceneViewCameraGestureTests.cpp
 	SceneViewHoverPillTests.cpp
+	SceneViewRulerLabelsTests.cpp
+	SceneViewRulerReadoutLayoutTests.cpp
 	SceneViewportLeafStubs.cpp
+	SceneViewportDropLeafStubs.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/DebugServer/PerformDropRequest.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewport/SceneViewHoverPill.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/Controls/Widgets/SceneView/SceneViewRulerLabels.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewport/SceneViewport.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewport/SceneViewportDrop.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewport/SceneViewportRegistry.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/SceneView/SceneViewProjection.cpp
 )
 target_include_directories(SceneViewportTests PRIVATE
 	${CMAKE_SOURCE_DIR}/Engine/Source
@@ -1841,8 +2329,8 @@ add_test(NAME SceneViewportTests
 # project acquisition hold no compute worker, and the catalog service's destructor waits for a
 # fetch in flight; a zip source's inner-folder extraction; and the startup scene a project opens
 # on and is given when created, for every built-in template too, plus real loads of the staged
-# template scenes. Its own target because it points
-# GE_EDITOR_USER_DATA_ROOT at a scratch preferences file for the whole process.
+# template scenes. Its own target because its tests point GE_EDITOR_USER_DATA_ROOT, a variable
+# of the whole process, at scratch preferences of their own.
 add_executable(ProjectPickerJobTests
 	ProjectCatalogServiceTests.cpp
 	ProjectAcquisitionTests.cpp
@@ -1855,6 +2343,7 @@ add_executable(ProjectPickerJobTests
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Projects/NewProjectLocation.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Projects/ProjectAcquisition.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Projects/ProjectStartupScene.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Scene/SceneBackupRecovery.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Projects/SubprocessStream.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/ZipArchiveReader.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/SettingsStore.cpp
@@ -1928,7 +2417,9 @@ add_executable(PolyhavenDownloadManagerTests
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/DownloadPillOverlay.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/AsyncAssetHelpers.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/AssetCreation.cpp
+	SceneViewNoticeDialogStub.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/EntityMaterialTextureAssign.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Materials/MaterialFile.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/SpriteEntityFactory.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/EditorComponentInstantiations.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Settings/SettingsStore.cpp
@@ -1993,11 +2484,12 @@ add_test(NAME PanelAssetLoadWithdrawalTests
 		-P "${CMAKE_SOURCE_DIR}/cmake/RunTestExecutable.cmake"
 )
 
-# The animation panels across a layout reconcile: a reconcile that replaces elements must
-# leave the panel holding no freed element and every replaced control wired once. Its own
-# target because it initializes the engine and mounts an editor asset source for the process.
+# A layout reconcile leaves the animation panel with no freed element and each replaced control wired
+# once. Own target: it starts the engine and mounts an editor asset source. NewTimelineFileTests.cpp
+# is here because this target compiles the window's New Timeline writer and its timeline open.
 add_executable(AnimationPanelReconcileTests
 	AnimationPanelReconcileTests.cpp
+	NewTimelineFileTests.cpp
 	${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Animation/AnimationWindowPanel.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/Animation/ElementInstanceLedger.cpp
@@ -2012,7 +2504,9 @@ add_executable(AnimationPanelReconcileTests
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/RenameLayoutModal.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/SaveSceneChangesModal.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/AssetCreation.cpp
+	SceneViewNoticeDialogStub.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Assets/EntityMaterialTextureAssign.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Materials/MaterialFile.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Editor/Shortcuts/EditorShortcuts.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/AssetField.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/EditorSearchBars.cpp
@@ -2064,7 +2558,8 @@ add_executable(GameViewPointerDeliveryTests
 	GameViewPointerDeliveryTests.cpp
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/Panels/GameViewPanel.cpp
 	# GameViewPanel publishes its viewport to the view overlay host.
-	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlayHost.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlay/ViewOverlayHost.cpp
+	${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UI/ViewOverlay/ViewOverlayLayer.cpp
 )
 target_include_directories(GameViewPointerDeliveryTests PRIVATE
 	${CMAKE_SOURCE_DIR}/Apps/Editor/Include
@@ -2189,9 +2684,35 @@ set_target_properties(ProcessStreamProbe PROPERTIES
 )
 ge_set_output_tests(ProcessStreamProbe)
 add_dependencies(EditorTests ProcessStreamProbe)
+# Child fixture for the Platform::LaunchDetached tests: a program of the windows subsystem, so a detached start
+# opens no window. It writes its arguments into a mark file beside itself. Staged beside EditorTests like ArgvEcho.
+if(WIN32)
+	add_executable(DetachedStartProbe WIN32 DetachedStartProbe.cpp)
+	set_target_properties(DetachedStartProbe PROPERTIES
+		FOLDER "Tests"
+		CXX_STANDARD 20
+		CXX_STANDARD_REQUIRED ON
+		VCPKG_APPLOCAL_DEPS OFF
+	)
+	ge_set_output_tests(DetachedStartProbe)
+	add_dependencies(EditorTests DetachedStartProbe)
+endif()
 
-# Prevent vcpkg's applocal.ps1 from copying extra DLLs (notably mimalloc-redirect.dll),
-# since we do our own controlled staging via ge_stage_runtime_dependencies.
+# The library MainThreadHangWatchdogTests loads to stall its thread inside the loader.
+# Staged beside EditorTests like ArgvEcho.
+if(WIN32)
+	add_library(HangWatchdogLoaderProbe SHARED HangWatchdogLoaderProbe.cpp)
+	set_target_properties(HangWatchdogLoaderProbe PROPERTIES
+		FOLDER "Tests"
+		CXX_STANDARD 20
+		CXX_STANDARD_REQUIRED ON
+		VCPKG_APPLOCAL_DEPS OFF
+	)
+	ge_set_output_tests(HangWatchdogLoaderProbe)
+	add_dependencies(EditorTests HangWatchdogLoaderProbe)
+endif()
+
+# Stop vcpkg's applocal.ps1 from copying DLLs: ge_stage_runtime_dependencies stages them.
 set_target_properties(EditorTests PROPERTIES VCPKG_APPLOCAL_DEPS OFF)
 
 # Link required libraries:
@@ -2208,10 +2729,17 @@ set_target_properties(EditorTests PROPERTIES VCPKG_APPLOCAL_DEPS OFF)
 #   carries no provider code); LoreJsonEventsTests pins the `lore --json` wire
 #   shapes the provider reads (status, revision header, history) by compiling
 #   the package TU directly. Pure functions over nlohmann, no state.
+# - GitIntegration and GitCommandExecutor live in the git-vcs package module;
+#   GitUnbornHeadTests runs their status poll against a scratch repository
+#   with the git executable, so both TUs compile in the same way.
 target_sources(EditorTests PRIVATE
-	${CMAKE_SOURCE_DIR}/Packages/lore-vcs/Editor/LoreJsonEvents.cpp)
+	${CMAKE_SOURCE_DIR}/Packages/lore-vcs/Editor/LoreJsonEvents.cpp
+	${CMAKE_SOURCE_DIR}/Packages/git-vcs/Editor/GitIntegration.cpp
+	${CMAKE_SOURCE_DIR}/Packages/git-vcs/Editor/GitCommandExecutor.cpp)
 target_include_directories(EditorTests PRIVATE
-	${CMAKE_SOURCE_DIR}/Packages/lore-vcs/Editor)
+	${CMAKE_SOURCE_DIR}/Packages/lore-vcs/Editor
+	${CMAKE_SOURCE_DIR}/Packages/git-vcs/Editor
+	${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainECS/Source)
 # The mark-up glow's rim term (Shaders/Includes/markup_glow_rim.glsl) is EXTRACTED and compiled
 # as C++ through the shared GLSL shim, so MarkupSceneViewTests run the shipped term rather than a
 # copy of it. A missing or reordered marker fails the build.
@@ -2224,8 +2752,8 @@ add_custom_command(
 	                         -DOUT=${MARKUP_GLOW_RIM_HEADER}
 	                         "-DBEGIN_MARKER=// GE_SHARED_MARKUP_GLOW_RIM_BEGIN"
 	                         "-DEND_MARKER=// GE_SHARED_MARKUP_GLOW_RIM_END"
-	                         -P ${MARKUP_GLOW_SHIM_DIR}/ExtractShaderBlock.cmake
-	DEPENDS ${MARKUP_GLOW_RIM_GLSL} ${MARKUP_GLOW_SHIM_DIR}/ExtractShaderBlock.cmake
+	                         -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+	DEPENDS ${MARKUP_GLOW_RIM_GLSL} ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
 	COMMENT "Extracting the mark-up glow's rim from markup_glow_rim.glsl"
 	VERBATIM)
 target_sources(EditorTests PRIVATE ${MARKUP_GLOW_RIM_HEADER})
@@ -2239,6 +2767,7 @@ target_link_libraries(EditorTests
 	    Engine
 	    EditorSDK
 	    SharedHeadlessDeviceTestSupport
+	    PlatformTestSupport
     GTest::gtest
     GTest::gtest_main
 )
@@ -2249,11 +2778,9 @@ if(WIN32)
     target_link_libraries(EditorTests PRIVATE ws2_32)
 endif()
 
-# Editor unit tests should not require the native scripting ABI DLL by default.
-# Linking `GameEngine.Native` can introduce allocator/hosting side effects (e.g. mimalloc redirect)
-# that are irrelevant to most editor tests and can destabilize test teardown.
-# When it is not linked, the GE_* hot-reload entry points resolve against the
-# no-op dispatcher Engine.dll itself exports (Engine/Source/HotReloadNativeStubs.cpp).
+# EditorTests does not link GameEngine.Native by default: the GE_* hot-reload entry
+# points then resolve to the no-op dispatcher that Engine.dll exports
+# (Engine/Source/HotReloadNativeStubs.cpp).
 option(EDITOR_TESTS_LINK_NATIVE_ABI "Link GameEngine.Native into EditorTests" OFF)
 if(EDITOR_TESTS_LINK_NATIVE_ABI AND TARGET GameEngine.Native)
     target_link_libraries(EditorTests PRIVATE GameEngine.Native)
@@ -2267,7 +2794,7 @@ if(TARGET EditorTests)
 	    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source
 	    ${CMAKE_SOURCE_DIR}/Apps/Editor/Include
 	    ${CMAKE_SOURCE_DIR}/Apps/Editor/Modules
-	    # TestDeviceHelper.h + StagedTestPaths.h for the editor-scene terrain fixture.
+	    # StagedTestPaths.h, the log captures and PendingBvhGrid.h, shared with the engine tests.
 	    ${CMAKE_SOURCE_DIR}/Engine/Tests
 	    # UIRgTestHarness.h: headless device for a real UIManager.
 	    ${CMAKE_SOURCE_DIR}/Engine/Modules/UI/Tests
@@ -2331,6 +2858,13 @@ if(TARGET EditorTests)
 	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/InspectorNotice/InspectorNotice.uxml"
 	    "Assets/UI/controls/InspectorNotice/InspectorNotice.uxml")
 
+	# The model inspector's impostor list builds its list, rows and status view from their layouts.
+	foreach(_layout FarFormList/FarFormList FarFormList/FarFormRow FarFormStatusView/FarFormStatusView)
+	    ge_stage_test_asset(EditorTests
+	        "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/inspectors/${_layout}.uxml"
+	        "Assets/UI/inspectors/${_layout}.uxml")
+	endforeach()
+
 	# EditorBuildStatus builds its two labels from its layout, read from the same install-assets root.
 	ge_stage_test_asset(EditorTests
 	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/EditorBuildStatus/EditorBuildStatus.uxml"
@@ -2339,15 +2873,23 @@ if(TARGET EditorTests)
 	ge_stage_test_asset(EditorTests
 	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/BuildPanel/ExportRequirementsSection.uxml"
 	    "Assets/UI/controls/BuildPanel/ExportRequirementsSection.uxml")
-	# EditorVersion.cpp reads the build commit; BuildConfigStatus.cpp the configuration name.
+	# EditorVersion.cpp reads the build commit.
 	add_dependencies(EditorTests BuildCommit)
 	target_include_directories(EditorTests PRIVATE "${GE_BUILD_COMMIT_INCLUDE_DIR}")
-	target_compile_definitions(EditorTests PRIVATE GE_BUILD_CONFIG="$<CONFIG>")
 
 	# CreatePrefabDialog builds its fields from its layout, read from the same install-assets root.
 	ge_stage_test_asset(EditorTests
 	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/CreatePrefabDialog/CreatePrefabDialog.uxml"
 	    "Assets/UI/controls/CreatePrefabDialog/CreatePrefabDialog.uxml")
+
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/UndoHistory/UndoHistory.uxml"
+	    "Assets/UI/controls/UndoHistory/UndoHistory.uxml")
+	foreach(_layout HistoryRevision HistoryLane HistoryLaneEmpty HistoryNotice)
+	    ge_stage_test_asset(EditorTests
+	        "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/UndoHistory/${_layout}.uxml"
+	        "Assets/UI/controls/UndoHistory/${_layout}.uxml")
+	endforeach()
 
 	# StagingViewport binds its image from its layout, read from the same install-assets root.
 	ge_stage_test_asset(EditorTests
@@ -2390,6 +2932,11 @@ if(TARGET EditorTests)
 	        "Assets/UI/controls/ProjectPicker/${_layout}.uxml")
 	endforeach()
 
+	# TerrainBrushBarTests build the Terrain Brush's bar from its layout.
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/TerrainBrushBar/TerrainBrushBar.uxml"
+	    "Assets/UI/controls/TerrainBrushBar/TerrainBrushBar.uxml")
+
 	# The rows that AddTagModal, PlayModeChangeReviewModal and SaveSceneAsModal build per item.
 	foreach(_row IN ITEMS AddTagModal/AddTagModalTagRow PlayModeChangeReviewModal/PlayModeChangeReviewRow
 	        SaveSceneAsModal/SaveSceneAsFolderRow)
@@ -2405,10 +2952,36 @@ if(TARGET EditorTests)
 	ge_stage_test_asset(EditorTests
 	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/thumbnails/FolderBakeStatus/FolderBakeStatus.uxml"
 	    "Assets/UI/thumbnails/FolderBakeStatus/FolderBakeStatus.uxml")
+	# DefaultDockLayoutTests parses the editor's shipped default layout.
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/layout.uxml"
+	    "Assets/UI/layout.uxml")
 	# ScribePanelTests binds the Scribe panel to its shipped layout.
 	ge_stage_test_asset(EditorTests
 	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/panels/Scribe/ScribePanel.uxml"
 	    "Assets/UI/panels/Scribe/ScribePanel.uxml")
+	# MarkupsPanelLayoutTests binds the Mark-ups panel to its shipped layout.
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/panels/MarkupsPanel.uxml"
+	    "Assets/UI/panels/MarkupsPanel.uxml")
+	# TerrainPanelTests binds the Terrain panel to its shipped layout and style.
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/panels/TerrainPanel/TerrainPanel.uxml"
+	    "Assets/UI/panels/TerrainPanel/TerrainPanel.uxml")
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/panels/TerrainPanel/TerrainPanel.css"
+	    "Assets/UI/panels/TerrainPanel/TerrainPanel.css")
+	# The panel's rows load their own layout and style from the same root.
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/panels/TerrainPanel/TerrainModifierRow.uxml"
+	    "Assets/UI/panels/TerrainPanel/TerrainModifierRow.uxml")
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/panels/TerrainPanel/TerrainModifierRow.css"
+	    "Assets/UI/panels/TerrainPanel/TerrainModifierRow.css")
+	# The Scribe panel's Range row is a FloatRangeField, built from its layout under the same root.
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/FloatRangeField/FloatRangeField.uxml"
+	    "Assets/UI/controls/FloatRangeField/FloatRangeField.uxml")
 
 	# PictureChoiceField builds its tiles from its layout, read from the same install-assets root.
 	ge_stage_test_asset(EditorTests
@@ -2476,6 +3049,11 @@ if(TARGET EditorTests)
 	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/panels/HierarchyNavigationBar/HierarchyNavigationBar.uxml"
 	    "Assets/UI/panels/HierarchyNavigationBar/HierarchyNavigationBar.uxml")
 
+	# ShipRuleRow builds its dropdown, caption and Clear rule rows from its layout, read from the same root.
+	ge_stage_test_asset(EditorTests
+	    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/inspectors/ShipRuleRow/ShipRuleRow.uxml"
+	    "Assets/UI/inspectors/ShipRuleRow/ShipRuleRow.uxml")
+
 	# The Script Packages page builds its list and each package row from their layouts, read from the same root.
 	foreach(_layout IN ITEMS ScriptPackagesList ScriptPackageRow)
 	    ge_stage_test_asset(EditorTests
@@ -2511,10 +3089,8 @@ if(TARGET EditorTests)
 	# comes from reflecting the engine shader-graph node library off disk.
 	ge_stage_shader_graph_nodes(EditorTests)
 
-	# Add to CTest for automated discovery
-	# Avoid build-time test discovery (gtest_discover_tests runs the test binary during build).
-	# Some runtime dependency loaders (e.g. mimalloc redirect) can fail during that phase.
-	# Run the whole suite via CTest instead.
+	# The whole suite is one CTest test, with no build-time test discovery:
+	# gtest_discover_tests would run the test binary during the build.
 	add_test(NAME EditorTests
 	  COMMAND "${CMAKE_COMMAND}"
 	    -DTEST_EXE=$<TARGET_FILE:EditorTests>

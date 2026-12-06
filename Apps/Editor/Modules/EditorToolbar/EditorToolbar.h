@@ -23,6 +23,10 @@ namespace Platform
 class Window;
 }                     // namespace Platform
 class INativeToolbar; // fwd (Platform/Toolbar)
+namespace Editor
+{
+class UndoRedoService;
+} // namespace Editor
 
 // EditorToolbar (Editor-level): manages menu structure and actions; uses platform-native toolbar under the hood.
 class EditorToolbar
@@ -31,8 +35,9 @@ class EditorToolbar
     EditorToolbar() = default;
     ~EditorToolbar();
 
-    // Install the Editor toolbar on the given Platform::Window. Returns true on success.
-    bool Install(Platform::Window* window, EditorApplication* app);
+    // Install the Editor toolbar on the given Platform::Window. Returns true on success. The Undo and
+    // Redo titles follow `history`'s changes.
+    bool Install(Platform::Window* window, EditorApplication* app, Editor::UndoRedoService* history);
     void Uninstall();
 
     // Rebuild the menu structure (used to refresh Undo/Redo labels).
@@ -70,6 +75,8 @@ class EditorToolbar
     ScopedSubscription m_ExitItem;
     // Rebuilds the menus so their shortcut text follows a changed binding.
     EventSubscription m_ShortcutBindingsSaved;
+    // Keeps the Undo and Redo titles current.
+    EventSubscription m_HistoryChanged;
     std::string m_Caption;
     bool m_RefreshPending = false;
     std::unordered_map<uint32_t, std::string> m_WindowPanelCommands;

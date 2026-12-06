@@ -1,5 +1,9 @@
 #pragma once
 
+#include "ECS/ModuleRegistration.h"
+
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -15,6 +19,7 @@ class BuildPipeline;
 
 namespace GameEngine::Editor
 {
+class EditorModuleRegistries;
 
 // What a build target's owning unit registers to run its own export in place
 // of BuildPipeline's native compile-and-package phases. The Build panel asks
@@ -34,7 +39,7 @@ struct BuildExporterDescriptor
 
     using ProgressCallback = std::function<void(const BuildProgress&)>;
     // Runs the export on the build thread. `pipeline` is the cancel probe
-    // (IsCancelled) and the cancellable child-process host (RunShellCommand);
+    // (IsCancelled) and the cancellable child-process host (RunProcess);
     // an exporter that packages natively first calls its Execute. Reports the
     // terminal BuildProgress (Complete, or Failed with `cancelled` set when
     // the pipeline was cancelled) through `progress` and returns whether the
@@ -42,6 +47,10 @@ struct BuildExporterDescriptor
     std::function<bool(const BuildSettings& settings, BuildPipeline& pipeline,
                        const ProgressCallback& progress)>
         Run;
+
+    // True when Run calls BuildPipeline::Execute, so the export packs what Execute cooks, the impostors that the
+    // Build panel bakes before the build included. False for an export that stages its own content.
+    bool RunsBuildPipeline = false;
 
     // Where the finished game lands for `settings`, when the exporter writes
     // it somewhere other than settings.outputDirectory. The Build panel
@@ -65,9 +74,24 @@ class BuildExporterRegistry
                             BuildExporterDescriptor& outDescriptor) const;
 
   private:
+    friend class EditorModuleRegistries;
+
     BuildExporterRegistry() = default;
 
-    std::vector<BuildExporterDescriptor> m_Exporters; // registration order
+    /// Drops every exporter stamped with `{moduleId, generation}` before an aborted module image
+    /// is unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
+
+    /// Appends a description of every exporter attributed to `moduleId`.
+    void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
+
+    struct Entry
+    {
+        BuildExporterDescriptor Descriptor;
+        ECS::ModuleRegistrationStamp Module;
+    };
+
+    std::vector<Entry> m_Exporters; // registration order
 };
 
 } // namespace GameEngine::Editor

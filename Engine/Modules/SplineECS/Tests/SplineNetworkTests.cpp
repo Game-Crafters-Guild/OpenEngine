@@ -28,6 +28,7 @@ using Components::SplineNetworkOverride;
 using Components::SplineNetworkOverrides;
 using Components::SplineNodeRule;
 using Mathematics::Vector3;
+using Mathematics::WorldPosition;
 using SplineECS::SplineNetwork;
 using SplineECS::SplineNode;
 using SplineECS::SplineNodeKind;
@@ -149,6 +150,17 @@ class SplineNetworkTest : public ::testing::Test
         return calls;
     }
 
+    // Places `entity` at `position`, turned by `yawRadians` about +Y, at unit scale.
+    void Place(ECS::EntityHandle entity, const WorldPosition& position, float32 yawRadians = 0.0f)
+    {
+        Components::WorldTransform& transform = *World.GetComponentForWrite<Components::WorldTransform>(entity);
+        transform.Position = position;
+        transform.Basis = Components::Transform::FromTRS(
+                              position, Mathematics::Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), yawRadians),
+                              Vector3(1.0f, 1.0f, 1.0f))
+                              .Basis;
+    }
+
     std::span<const SplineNode> Nodes() const { return Network.GetNodes(*m_Derived); }
     std::span<const SplineECS::SplineHeldRecord> Held() const { return Network.GetHeldRecords(*m_Derived); }
 
@@ -156,7 +168,7 @@ class SplineNetworkTest : public ::testing::Test
     const SplineNode* NodeAt(float32 x, float32 z) const
     {
         for (const SplineNode& node : Nodes())
-            if (std::hypot(node.Position.x - x, node.Position.z - z) <= 1.0f)
+            if (std::hypot(node.Position.X - x, node.Position.Z - z) <= 1.0f)
                 return &node;
         return nullptr;
     }
@@ -201,7 +213,7 @@ class SplineNetworkTest : public ::testing::Test
         ECS::World reloaded;
         std::vector<ECS::EntityHandle> copies;
         CopyReversedInto(reloaded, {a, b}, copies);
-        ASSERT_LT(copies[1].id, copies[0].id);
+        ASSERT_LT(copies[1], copies[0]);
         Derive(&reloaded);
         ASSERT_EQ(Nodes().size(), 1u);
         EXPECT_EQ(NodeAt(10.0f, 0.0f)->Rule, SplineNodeRule::AtGrade);
@@ -245,8 +257,8 @@ TEST_F(SplineNetworkTest, AnEndOnARibbonIsAnAttachmentAndAnEndShortOfItIsNoNode)
     EXPECT_EQ(node.Members[0], onRibbon);
     EXPECT_EQ(node.Members[1], body);
     EXPECT_EQ(node.ArmCount, 3u);
-    EXPECT_NEAR(node.Position.x, 10.0f, kArcTolerance);
-    EXPECT_NEAR(node.Position.z, 0.0f, kArcTolerance);
+    EXPECT_NEAR(node.Position.X, 10.0f, kArcTolerance);
+    EXPECT_NEAR(node.Position.Z, 0.0f, kArcTolerance);
 }
 
 TEST_F(SplineNetworkTest, ARoadThroughASquareEntersItTwiceAndOneEndingOnTheRimOnce)
@@ -278,29 +290,29 @@ TEST_F(SplineNetworkTest, AnEndWithinTheReachSnapsToTheRimOrTheRibbonAndOneBeyon
     ASSERT_TRUE(Nodes().empty());
 
     // 3 m north of the square's north edge.
-    const Vector3 nearRim{20.0f, 0.0f, 43.0f};
+    const WorldPosition nearRim{20.0, 0.0, 43.0};
     EXPECT_FALSE(Network.FindSnapTarget(World, nearRim, 2.5f, {}).has_value()) << "beyond the reach";
     const std::optional<SplineSnapTarget> onRim = Network.FindSnapTarget(World, nearRim, 3.5f, {});
     ASSERT_TRUE(onRim.has_value());
     EXPECT_EQ(onRim->Member, square);
-    EXPECT_NEAR(onRim->Point.x, 20.0f, kArcTolerance);
-    EXPECT_NEAR(onRim->Point.y, 2.0f, kArcTolerance);
-    EXPECT_NEAR(onRim->Point.z, 40.0f, kArcTolerance);
+    EXPECT_NEAR(onRim->Point.X, 20.0f, kArcTolerance);
+    EXPECT_NEAR(onRim->Point.Y, 2.0f, kArcTolerance);
+    EXPECT_NEAR(onRim->Point.Z, 40.0f, kArcTolerance);
     EXPECT_NEAR(onRim->DistanceMetres, 3.0f, kArcTolerance);
     EXPECT_FALSE(Network.FindSnapTarget(World, nearRim, 3.5f, square).has_value()) << "the excluded member";
 
     // 1.5 m beyond the edge of the body's 3 m band: the point lands on the edge.
-    const Vector3 nearRibbon{10.0f, 0.0f, -60.0f + kHalfWidth + 1.5f};
+    const WorldPosition nearRibbon{10.0, 0.0, -60.0 + kHalfWidth + 1.5};
     EXPECT_FALSE(Network.FindSnapTarget(World, nearRibbon, 1.0f, {}).has_value()) << "beyond the reach";
     const std::optional<SplineSnapTarget> onRibbon = Network.FindSnapTarget(World, nearRibbon, 2.0f, {});
     ASSERT_TRUE(onRibbon.has_value());
     EXPECT_EQ(onRibbon->Member, body);
-    EXPECT_NEAR(onRibbon->Point.z, -60.0f + kHalfWidth, kArcTolerance);
+    EXPECT_NEAR(onRibbon->Point.Z, -60.0f + kHalfWidth, kArcTolerance);
     EXPECT_NEAR(onRibbon->DistanceMetres, 1.5f, kArcTolerance);
 
     // Roads that end on the two snapped points meet the square and the body there.
-    AddRoad({{20.0f, 2.0f, 80.0f}, onRim->Point});
-    AddRoad({{10.0f, 0.0f, -20.0f}, onRibbon->Point});
+    AddRoad({{20.0f, 2.0f, 80.0f}, onRim->Point - WorldPosition{}});
+    AddRoad({{10.0f, 0.0f, -20.0f}, onRibbon->Point - WorldPosition{}});
     Derive();
     ASSERT_EQ(Nodes().size(), 2u);
     const SplineNode* entry = NodeAt(20.0f, 40.0f);
@@ -392,7 +404,7 @@ TEST_F(SplineNetworkTest, AHalfTurnedRoadSortsItsMinusXArmLast)
         AddRoad({{0.0f, 0.0f, -50.0f}, {0.0f, 0.0f, 50.0f}}, false, &world);
         const ECS::EntityHandle turned = AddRoad({{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}}, false, &world);
         world.GetComponentForWrite<Components::WorldTransform>(turned)->Basis =
-            Components::Transform::FromTRS(Mathematics::WorldPosition(),
+            Components::Transform::FromTRS(WorldPosition(),
                                            Mathematics::Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), turn),
                                            Vector3(1.0f, 1.0f, 1.0f))
                 .Basis;
@@ -512,7 +524,7 @@ TEST_F(SplineNetworkTest, AMeetingThatJumpsKeepsItsRuleWithinReachAndIsHeldBeyon
         ASSERT_EQ(Held().size(), 1u) << "jump " << jump;
         EXPECT_EQ(Held()[0].Holder, a);
         EXPECT_TRUE(Held()[0].CandidateNodes.empty());
-        EXPECT_NEAR(Held()[0].LastPosition.x, 10.0f, kArcTolerance);
+        EXPECT_NEAR(Held()[0].LastPosition.X, 10.0f, kArcTolerance);
     }
 }
 
@@ -624,8 +636,8 @@ TEST_F(SplineNetworkTest, AnAttachRecordMakesTheEntryTheGeometryDoesNot)
     EXPECT_EQ(node.Kind, SplineNodeKind::Entry);
     EXPECT_EQ(node.Rule, SplineNodeRule::Attach);
     EXPECT_EQ(node.Members[1], square);
-    EXPECT_NEAR(node.Position.x, 20.0f, kArcTolerance);
-    EXPECT_NEAR(node.Position.z, 0.0f, kArcTolerance);
+    EXPECT_NEAR(node.Position.X, 20.0f, kArcTolerance);
+    EXPECT_NEAR(node.Position.Z, 0.0f, kArcTolerance);
 }
 
 TEST_F(SplineNetworkTest, AnAttachRecordJoinsARoadWhoseBoundsMissTheSquare)
@@ -864,7 +876,7 @@ TEST_F(SplineNetworkTest, ClearingOneRecordDuringADragKeepsTheHoldersOtherBindin
     Derive();
     ASSERT_EQ(NodeAt(10.0f, 0.0f)->Rule, SplineNodeRule::AtGrade);
     ASSERT_EQ(NodeAt(30.0f, 0.0f)->Rule, SplineNodeRule::AtGrade);
-    const Vector3 position = NodeAt(10.0f, 0.0f)->Position;
+    const WorldPosition position = NodeAt(10.0f, 0.0f)->Position;
     SetPoints(a, {{-70.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}});
     Network.SetRecord(World, a, 0, SplineNetworkOverride{}, position);
     Derive();
@@ -894,8 +906,8 @@ TEST_F(SplineNetworkTest, AnAttachPointStaysPutWhenTheBodyGainsAnUpstreamKnot)
     ASSERT_EQ(Nodes().size(), 1u);
     const SplineNode& node = Nodes()[0];
     EXPECT_EQ(node.Rule, SplineNodeRule::Attach);
-    EXPECT_NEAR(node.Position.x, 20.0f, kArcTolerance);
-    EXPECT_NEAR(node.Position.z, 0.0f, kArcTolerance);
+    EXPECT_NEAR(node.Position.X, 20.0f, kArcTolerance);
+    EXPECT_NEAR(node.Position.Z, 0.0f, kArcTolerance);
     // The record is re-keyed to where the point now lies along the longer outline.
     const Vector3 keyed = Spline::EvaluateAtDistance(DataOf(area), RecordOf(road, 0).OtherArcLengthMetres).Position;
     EXPECT_NEAR(keyed.x, 20.0f, kArcTolerance);
@@ -988,12 +1000,12 @@ void ExpectOneCrossingAtEveryGridPlace(std::span<const SplineNode> nodes, float3
     std::vector<bool> taken(10000, false);
     for (const SplineNode& node : nodes)
     {
-        const int32 column = static_cast<int32>(std::lround(node.Position.x / 20.0f));
-        const int32 row = static_cast<int32>(std::lround(node.Position.z / 20.0f));
+        const int32 column = static_cast<int32>(std::lround(node.Position.X / 20.0f));
+        const int32 row = static_cast<int32>(std::lround(node.Position.Z / 20.0f));
         ASSERT_TRUE(column >= 0 && column < 100 && row >= 0 && row < 100) << step;
         EXPECT_EQ(node.Kind, SplineNodeKind::Crossing) << step;
-        EXPECT_NEAR(node.Position.x, static_cast<float32>(column) * 20.0f, kArcTolerance) << step;
-        EXPECT_NEAR(node.Position.z, static_cast<float32>(row) * 20.0f, lean + kArcTolerance) << step;
+        EXPECT_NEAR(node.Position.X, static_cast<float32>(column) * 20.0f, kArcTolerance) << step;
+        EXPECT_NEAR(node.Position.Z, static_cast<float32>(row) * 20.0f, lean + kArcTolerance) << step;
         EXPECT_FALSE(taken[row * 100 + column]) << step;
         taken[row * 100 + column] = true;
     }
@@ -1059,6 +1071,102 @@ TEST_F(SplineNetworkTest, TwoThousandRoadsApartFormNoNode)
     std::printf("[ info ] 2000 members, no node: first derivation %.1f ms, one edit %.1f ms\n", first.count(),
                 edit.count());
     EXPECT_TRUE(Nodes().empty());
+}
+
+// A point 300 km out, off the 32-bit grid of 31.25 mm there on X and Z.
+const WorldPosition kFarPoint{300000.012, 2.0, 299999.987};
+// A point 300 km out whose frame values are near 500 m, close to the 512 m edge of its sector.
+const WorldPosition kFarSectorEdgePoint{300512.3, 2.0, 300511.7};
+// The bound of a far member's ground scale: the scale reads the basis, not the frame translation.
+constexpr double kFarScaleTolerance = 1.0e-6;
+
+// Two roads that cross at the far point, one of them placed 600 m on, in the next sector along Z:
+// the node lies on the analytic crossing within 1 mm.
+TEST_F(SplineNetworkTest, TwoRoadsThatCrossFarFromTheOriginGiveTheNodeWithinOneMillimeter)
+{
+    const ECS::EntityHandle alongX = AddRoad({{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}});
+    const ECS::EntityHandle alongZ = AddRoad({{0.0f, 0.0f, -650.0f}, {0.0f, 0.0f, -550.0f}});
+    Place(alongX, kFarPoint);
+    Place(alongZ, kFarPoint + Vector3(0.0f, 0.0f, 600.0f));
+    Derive();
+    ASSERT_EQ(Nodes().size(), 1u);
+    const WorldPosition node = Nodes()[0].Position;
+    EXPECT_NEAR(node.X, kFarPoint.X, 1.0e-3);
+    EXPECT_NEAR(node.Y, kFarPoint.Y, 1.0e-3);
+    EXPECT_NEAR(node.Z, kFarPoint.Z, 1.0e-3);
+}
+
+// Two unit-scale roads turned by 30 and 120 degrees cross near the edge of a far sector: each one's
+// ground scale is 1, so the node lies 50 m along each from its start.
+TEST_F(SplineNetworkTest, AUnitScaleMemberFarFromTheOriginHasAGroundScaleOfOne)
+{
+    constexpr float32 kDegrees = std::numbers::pi_v<float32> / 180.0f;
+    const ECS::EntityHandle first = AddRoad({{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}});
+    const ECS::EntityHandle second = AddRoad({{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}});
+    Place(first, kFarSectorEdgePoint, 30.0f * kDegrees);
+    Place(second, kFarSectorEdgePoint, 120.0f * kDegrees);
+    Derive();
+    ASSERT_EQ(Nodes().size(), 1u);
+    EXPECT_NEAR(Nodes()[0].ArcLengthMetres[0] / 50.0, 1.0, kFarScaleTolerance);
+    EXPECT_NEAR(Nodes()[0].ArcLengthMetres[1] / 50.0, 1.0, kFarScaleTolerance);
+}
+
+// A member moved by 10 mm at 300 km, under the 31.25 mm step of a 32-bit world value there, is
+// sampled again: the node moves with it.
+TEST_F(SplineNetworkTest, AMemberMovedByTenMillimetersFarFromTheOriginIsSampledAgain)
+{
+    const WorldPosition start{300000.0, 0.0, 300000.0};
+    const ECS::EntityHandle alongX = AddRoad({{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}});
+    const ECS::EntityHandle alongZ = AddRoad({{0.0f, 0.0f, -50.0f}, {0.0f, 0.0f, 50.0f}});
+    Place(alongX, start);
+    Place(alongZ, start);
+    Derive();
+    ASSERT_EQ(Nodes().size(), 1u);
+    const WorldPosition before = Nodes()[0].Position;
+    Place(alongZ, WorldPosition{300000.010, 0.0, 300000.0});
+    Derive();
+    ASSERT_EQ(Nodes().size(), 1u);
+    const WorldPosition after = Nodes()[0].Position;
+    EXPECT_NEAR(after.X - before.X, 0.010, 1.0e-3);
+}
+
+// A member moved by one sector at 300 km keeps the bits of its frame matrix but not its anchor: it is
+// sampled again, and the node moves with it.
+TEST_F(SplineNetworkTest, AMemberMovedByOneSectorFarFromTheOriginIsSampledAgain)
+{
+    const WorldPosition start{300000.0, 0.0, 300000.0};
+    const ECS::EntityHandle alongX = AddRoad({{-50.0f, 0.0f, 0.0f}, {1100.0f, 0.0f, 0.0f}});
+    const ECS::EntityHandle alongZ = AddRoad({{0.0f, 0.0f, -50.0f}, {0.0f, 0.0f, 50.0f}});
+    Place(alongX, start);
+    Place(alongZ, start);
+    Derive();
+    ASSERT_EQ(Nodes().size(), 1u);
+    const WorldPosition before = Nodes()[0].Position;
+    Place(alongZ, start + Vector3(static_cast<float32>(Mathematics::kWorldSectorSize), 0.0f, 0.0f));
+    Derive();
+    ASSERT_EQ(Nodes().size(), 1u);
+    const WorldPosition after = Nodes()[0].Position;
+    EXPECT_NEAR(after.X - before.X, Mathematics::kWorldSectorSize, 1.0e-3);
+}
+
+// Two roads and a held record within 16,384 m of the origin sample in the world-origin frame: every
+// node, held record and snap target is a 32-bit world value.
+TEST_F(SplineNetworkTest, MembersNearTheOriginGiveThirtyTwoBitWorldValues)
+{
+    constexpr float32 kDegrees = std::numbers::pi_v<float32> / 180.0f;
+    const ECS::EntityHandle c = AddRoad({{-30.0f, 0.0f, 0.0f}, {80.0f, 0.0f, 0.0f}});
+    const ECS::EntityHandle d = AddRoad({{-40.0f, 0.0f, 0.0f}, {40.0f, 0.0f, 0.0f}});
+    Place(c, WorldPosition{16000.37, 3.1, 16383.9}, 41.0f * kDegrees);
+    Place(d, WorldPosition{16010.11, 3.1, 16380.2}, 133.0f * kDegrees);
+    WriteRecord(c, 0, d, SplineNodeRule::Closed, 3.0f, 3.0f);
+    Derive();
+    ASSERT_EQ(Nodes().size(), 1u);
+    ASSERT_EQ(Held().size(), 1u);
+    const WorldPosition node = Nodes()[0].Position;
+    const std::optional<SplineSnapTarget> snap = Network.FindSnapTarget(World, node + Vector3(2.0f, 0.0f, 1.0f), 30.0f, {});
+    ASSERT_TRUE(snap.has_value());
+    for (const WorldPosition& position : {node, Held()[0].LastPosition, snap->Point})
+        EXPECT_EQ(WorldPosition::FromVector3(position - WorldPosition{}), position);
 }
 
 } // namespace

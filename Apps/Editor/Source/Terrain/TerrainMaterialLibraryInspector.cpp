@@ -149,7 +149,7 @@ void AddTintRow(UIElement* parent, const CardContext& card, const TerrainMateria
 {
     InspectorUI::ColorSwatchRow row = InspectorUI::AddColorSwatchRow(
         parent, "Tint",
-        "Linear colour. Multiplies a bound albedo texture, and IS the colour without one.",
+        "Linear color. Multiplies a bound albedo texture, and IS the color without one.",
         TerrainMaterialTintToSwatchArgb(entry), FormatTint(entry));
     UIElement* swatchRaw = row.Swatch;
     Label* valueLabelRaw = row.Value;

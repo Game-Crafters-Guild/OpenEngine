@@ -2,8 +2,11 @@
 
 #include "Engine/Build/NativeAotPublish.h"
 #include "Scripting/ScriptTargetFramework.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <sstream>
+#include <utility>
 
 namespace GameEngine
 {
@@ -13,26 +16,6 @@ namespace
 
 namespace fs = std::filesystem;
 
-// Escapes the characters XML reserves in attribute values and text.
-std::string XmlEscape(const std::string& s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s)
-    {
-        switch (c)
-        {
-            case '&':  out += "&amp;"; break;
-            case '<':  out += "&lt;"; break;
-            case '>':  out += "&gt;"; break;
-            case '"':  out += "&quot;"; break;
-            case '\'': out += "&apos;"; break;
-            default:   out += c; break;
-        }
-    }
-    return out;
-}
-
 // obj/bin hold MSBuild outputs — including generated AssemblyInfo/
 // attribute .cs files from any csproj that ever built under a root
 // (the editor's own script compiles do). Sweeping them into the AOT
@@ -40,8 +23,8 @@ std::string XmlEscape(const std::string& s)
 // generated hot-reload csproj's Exclude (ScriptManager.cpp).
 std::string ObjBinExclude(const fs::path& root)
 {
-    return XmlEscape((root / "**" / "obj" / "**").generic_string()) + ";" +
-           XmlEscape((root / "**" / "bin" / "**").generic_string());
+    return EscapeXml((root / "**" / "obj" / "**").generic_string(), XmlEscapeMode::Attribute) + ";" +
+           EscapeXml((root / "**" / "bin" / "**").generic_string(), XmlEscapeMode::Attribute);
 }
 
 } // namespace
@@ -67,7 +50,7 @@ std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc)
     if (!packageDefines.empty())
     {
         f << R"(
-    <DefineConstants>$(DefineConstants))" << XmlEscape(packageDefines) << R"(</DefineConstants>)";
+    <DefineConstants>$(DefineConstants))" << EscapeXml(packageDefines, XmlEscapeMode::Attribute) << R"(</DefineConstants>)";
     }
 
     f << R"(
@@ -79,7 +62,7 @@ std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc)
     {
         const fs::path scriptGlob = desc.ScriptSources / "**" / "*.cs";
         f << R"(
-    <Compile Include=")" << XmlEscape(scriptGlob.generic_string())
+    <Compile Include=")" << EscapeXml(scriptGlob.generic_string(), XmlEscapeMode::Attribute)
           << R"(" Exclude=")" << ObjBinExclude(desc.ScriptSources) << R"(" />)";
     }
 
@@ -98,23 +81,23 @@ std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc)
         {
             prebuiltModules.push_back(&module);
             f << R"(
-    <Reference Include=")" << XmlEscape(module.AssemblyName) << R"(">
-      <HintPath>)" << XmlEscape((module.PrebuiltDir / (module.AssemblyName + ".dll")).generic_string())
+    <Reference Include=")" << EscapeXml(module.AssemblyName, XmlEscapeMode::Attribute) << R"(">
+      <HintPath>)" << EscapeXml((module.PrebuiltDir / (module.AssemblyName + ".dll")).generic_string(), XmlEscapeMode::Attribute)
               << R"(</HintPath>
     </Reference>)";
             continue;
         }
         const fs::path moduleGlob = module.RootDir / "**" / "*.cs";
         f << R"(
-    <Compile Include=")" << XmlEscape(moduleGlob.generic_string())
+    <Compile Include=")" << EscapeXml(moduleGlob.generic_string(), XmlEscapeMode::Attribute)
           << R"(" Exclude=")" << ObjBinExclude(module.RootDir) << R"(" />)";
     }
 
     for (const fs::path& dll : desc.ReferenceDlls)
     {
         f << R"(
-    <Reference Include=")" << XmlEscape(dll.stem().generic_string()) << R"(">
-      <HintPath>)" << XmlEscape(dll.generic_string()) << R"(</HintPath>
+    <Reference Include=")" << EscapeXml(dll.stem().generic_string(), XmlEscapeMode::Attribute) << R"(">
+      <HintPath>)" << EscapeXml(dll.generic_string(), XmlEscapeMode::Attribute) << R"(</HintPath>
     </Reference>)";
     }
 
@@ -141,13 +124,13 @@ std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc)
     for (const PackageCodeModule* module : prebuiltModules)
     {
         f << R"(
-    <TrimmerRootAssembly Include=")" << XmlEscape(module->AssemblyName) << R"(" />)";
+    <TrimmerRootAssembly Include=")" << EscapeXml(module->AssemblyName, XmlEscapeMode::Attribute) << R"(" />)";
     }
 
     if (!desc.GeneratorDll.empty())
     {
         f << R"(
-    <Analyzer Include=")" << XmlEscape(desc.GeneratorDll.generic_string()) << R"(" />)";
+    <Analyzer Include=")" << EscapeXml(desc.GeneratorDll.generic_string(), XmlEscapeMode::Attribute) << R"(" />)";
     }
 
     f << R"(
@@ -155,6 +138,20 @@ std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc)
 </Project>
 )";
     return f.str();
+}
+
+ProcessLaunch NativeAotPublishLaunch(const fs::path& dotnetExe, const fs::path& csproj, const fs::path& publishDir,
+                                     std::optional<std::vector<Platform::EnvironmentEdit>> compilerEnvironment)
+{
+    ProcessLaunch publish{.Executable = PathToUtf8(dotnetExe),
+                          .Arguments = {"publish", PathToUtf8(csproj), "-r", std::string(kNativeAotRuntimeIdentifier),
+                                        "-c", "Release", "/p:NativeLib=Shared", "-o", PathToUtf8(publishDir)}};
+    if (compilerEnvironment)
+    {
+        publish.Arguments.push_back("/p:IlcUseEnvironmentalTools=true");
+        publish.Environment = std::move(*compilerEnvironment);
+    }
+    return publish;
 }
 
 } // namespace GameEngine

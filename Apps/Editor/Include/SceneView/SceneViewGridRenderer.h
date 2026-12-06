@@ -4,6 +4,10 @@
 
 namespace GameEngine {
 
+namespace Mathematics {
+struct WorldPosition;
+}
+
 namespace Rendering {
 struct CameraData;
 namespace RenderGraph {
@@ -27,7 +31,7 @@ public:
     // the device variant cache memoizes).
     void RecordRG(const Rendering::RenderGraph::RGContext& ctx,
                    const Rendering::CameraData* cam,
-                   const float camPos[3],
+                   const Mathematics::WorldPosition& eye,
                    bool is2DMode,
                    float camDistance,
                    float viewportH,

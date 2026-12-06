@@ -1,10 +1,10 @@
 #include "Engine/Rendering/TimelinePlayback.h"
 
 #include "Animation/AnimationTimeline.h"
+#include "Animation/TimelineAsset.h"
 #include "AssetCore/Asset.h"
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
-#include "Assets/TimelineAsset.h"
 #include "Audio/AudioSystem.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
@@ -24,8 +24,10 @@
 #include "Mathematics/Vector3.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <glm/gtc/quaternion.hpp>
 #include <mutex>
 #include <string_view>
@@ -40,7 +42,7 @@ using Mathematics::Quaternion;
 using Mathematics::Vector3;
 
 std::mutex g_MethodCallbackMutex;
-std::unordered_map<std::string, TimelineMethodCallback> g_MethodCallbacks;
+FastHashMap<std::string, TimelineMethodCallback> g_MethodCallbacks;
 ManagedTimelineMethodListener g_ManagedMethodListener = nullptr;
 
 float32 DbToLinear(float32 volumeDb)
@@ -130,12 +132,14 @@ void ApplyScalarPropertyPath(Components::Light* light,
             postProcess->Weight = value;
         return;
     }
-    // Exposure moved off the volume onto the camera; a legacy "PostProcessVolume.exposure" track path
-    // no longer matches anything and is ignored.
+    // Any other track path matches nothing and is ignored. Exposure is a property of the camera,
+    // so "PostProcessVolume.exposure" is such a path.
 }
 
+// `propertyPath` is the property path of the sample's track.
 void ApplyValueSample(ECS::World& world,
                       ECS::EntityHandle target,
+                      std::string_view propertyPath,
                       const Animation::TimelineValueSample& sample)
 {
     // Write grants are branch-scoped: each track type dirties only the column it
@@ -174,12 +178,12 @@ void ApplyValueSample(ECS::World& world,
     {
         // ApplyScalarPropertyPath only addresses Light.* / PostProcessVolume.* paths;
         // Transform.* paths are handled below and must not grant those columns.
-        const bool transformPath = sample.PropertyPath.rfind("Transform.", 0) == 0;
-        if (sample.ComponentCount >= 1 && !sample.PropertyPath.empty() && !transformPath)
+        const bool transformPath = propertyPath.starts_with("Transform.");
+        if (sample.ComponentCount >= 1 && !propertyPath.empty() && !transformPath)
         {
             auto* light = world.GetComponentForWrite<Light>(target);
             auto* postProcess = world.GetComponentForWrite<PostProcessVolume>(target);
-            ApplyScalarPropertyPath(light, postProcess, sample.PropertyPath, sample.Value[0]);
+            ApplyScalarPropertyPath(light, postProcess, propertyPath, sample.Value[0]);
         }
 
         if (!transformPath)
@@ -189,19 +193,19 @@ void ApplyValueSample(ECS::World& world,
         if (!transform)
             return;
 
-        if (sample.PropertyPath == "Transform.position" && sample.ComponentCount >= 3)
+        if (propertyPath == "Transform.position" && sample.ComponentCount >= 3)
         {
             const Mathematics::WorldPosition position{sample.Value[0], sample.Value[1], sample.Value[2]};
             *transform = Transform::FromTRS(position, transform->GetRotation(), transform->GetScale());
             return;
         }
-        if (sample.PropertyPath == "Transform.scale" && sample.ComponentCount >= 3)
+        if (propertyPath == "Transform.scale" && sample.ComponentCount >= 3)
         {
             const Vector3 scale(sample.Value[0], sample.Value[1], sample.Value[2]);
             *transform = Transform::FromTRS(transform->GetPosition(), transform->GetRotation(), scale);
             return;
         }
-        if (sample.PropertyPath == Animation::kTransformRotationPropertyPath && sample.ComponentCount >= 3)
+        if (propertyPath == Animation::kTransformRotationPropertyPath && sample.ComponentCount >= 3)
         {
             const Quaternion rotation = RotationFromSample(sample);
             *transform = Transform::FromTRS(transform->GetPosition(), rotation, transform->GetScale());
@@ -242,23 +246,15 @@ void PlayTimelineAudioEvent(Audio::AudioSystem& audio,
     options.pitch = std::max(0.01f, event.PitchScale);
     options.loop = false;
 
-    Audio::AudioEmitterHandle voice = Audio::INVALID_AUDIO_EMITTER_HANDLE;
-    if (const auto* worldXf = world.GetComponent<WorldTransform>(rootEntity))
-    {
-        const Vector3 pos = worldXf->GetPosition() - Mathematics::WorldPosition{};
-        voice = audio.Play3D(event.AudioGuid, 0, pos, Vector3{}, options);
-    }
-    else if (const auto* localXf = world.GetComponent<Transform>(rootEntity))
-    {
-        const Vector3 pos = localXf->GetPosition() - Mathematics::WorldPosition{};
-        voice = audio.Play3D(event.AudioGuid, 0, pos, Vector3{}, options);
-    }
+    // An entity with a Transform always has a WorldTransform (Transform requires it), so an entity
+    // without a WorldTransform has no place and its event plays in 2D.
+    Audio::AudioEmitterHandle voice{};
+    if (const auto* worldTransform = world.GetComponent<WorldTransform>(rootEntity))
+        voice = audio.Play3D(event.AudioGuid, 0, worldTransform->GetPosition(), Vector3{}, options);
     else
-    {
         voice = audio.Play2D(event.AudioGuid, options);
-    }
 
-    if (voice == Audio::INVALID_AUDIO_EMITTER_HANDLE)
+    if (!voice.IsValid())
         return;
 
     activeVoices.push_back(voice);
@@ -283,21 +279,30 @@ uint32_t ResolveClipIndex(const GUID& clipGuid, AssetManager& assetManager)
     return clipStore.GetOrLoadClipIndex(clipGuid, assetManager);
 }
 
-SharedPtr<Asset> TryAcquireTimelineAsset(AssetManager& assetManager, const GUID& timelineGuid)
+TimelineRequest RequestCompiledTimeline(AssetManager& assetManager,
+                                        const GUID& timelineGuid,
+                                        std::shared_ptr<const Animation::CompiledTimeline>& outCompiled)
 {
     if (timelineGuid.IsNull())
-        return nullptr;
-    if (SharedPtr<Asset> cached = assetManager.GetAsset(timelineGuid))
-        return cached;
-    AssetFuture future = assetManager.LoadAssetAsync(timelineGuid, AssetLoadPriority::High);
-    if (!future.Valid())
-        return nullptr;
-    return future.get();
-}
-
-bool LoadTimelineFromAsset(const TimelineAsset& timelineAsset, Animation::Timeline& outTimeline, std::string* outError)
-{
-    return Animation::LoadTimelineFromJson(timelineAsset.GetDocument(), outTimeline, outError);
+        return TimelineRequest::Failed;
+    SharedPtr<Asset> asset = assetManager.GetAsset(timelineGuid);
+    if (!asset)
+    {
+        // The asset manager joins a load already in flight and refuses a failed one until its
+        // file changes, so asking again each frame reads the file once.
+        AssetFuture load = assetManager.LoadAssetAsync(timelineGuid, AssetLoadPriority::High);
+        if (!load.Valid())
+            return TimelineRequest::Failed;
+        if (load.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+            return TimelineRequest::Pending;
+        asset = load.get();
+    }
+    const auto* timeline = asset ? dynamic_cast<const Animation::TimelineAsset*>(asset.get()) : nullptr;
+    std::shared_ptr<const Animation::CompiledTimeline> compiled = timeline ? timeline->GetCompiled() : nullptr;
+    if (!compiled)
+        return TimelineRequest::Failed;
+    outCompiled = std::move(compiled);
+    return TimelineRequest::Ready;
 }
 
 void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root, std::vector<ECS::EntityHandle>& outSubtree)
@@ -310,6 +315,16 @@ void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root, std::ve
     std::vector<ECS::EntityHandle> descendants;
     DescendantsOf(world, root, descendants);
     outSubtree.insert(outSubtree.end(), descendants.begin(), descendants.end());
+}
+
+void CollectEntitiesInSubtree(ECS::World& world,
+                              ECS::EntityHandle root,
+                              Components::ParentRelationIndex& index,
+                              std::vector<ECS::EntityHandle>& outSubtree)
+{
+    DescendantsOf(world, root, index, outSubtree);
+    if (root.IsValid())
+        outSubtree.insert(outSubtree.begin(), root);
 }
 
 ECS::EntityHandle ResolveEntityByTargetPath(ECS::World& world,
@@ -329,15 +344,14 @@ ECS::EntityHandle ResolveEntityByTargetPath(ECS::World& world,
     if (targetPath.empty())
         return bindRoot;
 
-    const std::string path(targetPath);
     size_t start = 0;
     ECS::EntityHandle current = bindRoot;
-    while (start <= path.size())
+    while (start <= targetPath.size())
     {
-        const size_t slash = path.find('/', start);
-        const std::string_view segment = (slash == std::string::npos)
-                                             ? std::string_view(path).substr(start)
-                                             : std::string_view(path).substr(start, slash - start);
+        const size_t slash = targetPath.find('/', start);
+        const std::string_view segment = (slash == std::string_view::npos)
+                                             ? targetPath.substr(start)
+                                             : targetPath.substr(start, slash - start);
         if (!segment.empty())
         {
             const auto* currentName = world.GetComponent<Name>(current);
@@ -353,7 +367,7 @@ ECS::EntityHandle ResolveEntityByTargetPath(ECS::World& world,
                 current = child;
             }
         }
-        if (slash == std::string::npos)
+        if (slash == std::string_view::npos)
             break;
         start = slash + 1;
     }
@@ -387,7 +401,8 @@ bool PickDominantAnimationClip(const Animation::TimelineEvaluationResult& evalua
     return true;
 }
 
-void ApplyTimelineEvaluation(const Animation::TimelineEvaluationResult& evaluation,
+void ApplyTimelineEvaluation(const Animation::Timeline& timeline,
+                             const Animation::TimelineEvaluationResult& evaluation,
                              const TimelinePlaybackApplyContext& context)
 {
     if (!context.world || !context.assetManager || !context.subtree)
@@ -407,14 +422,15 @@ void ApplyTimelineEvaluation(const Animation::TimelineEvaluationResult& evaluati
 
     for (const auto& sample : evaluation.ValueSamples)
     {
+        const Animation::TimelineTrack& track = timeline.Tracks[sample.TrackIndex];
         const ECS::EntityHandle target = ResolveEntityByTargetPath(world,
                                                                    context.rootEntity,
-                                                                   sample.TargetPath,
+                                                                   track.TargetPath,
                                                                    *context.subtree,
                                                                    context.rootNodePath);
         if (!target.IsValid())
             continue;
-        ApplyValueSample(world, target, sample);
+        ApplyValueSample(world, target, track.PropertyPath, sample);
     }
 
     if (context.audioSystem && context.activeVoices)
@@ -462,7 +478,7 @@ void DispatchTimelineMethodEvents(ECS::World& world,
     {
         if (g_ManagedMethodListener)
         {
-            g_ManagedMethodListener(static_cast<uint64_t>(rootEntity.id),
+            g_ManagedMethodListener(rootEntity.Bits(),
                                     event.MethodName.c_str(),
                                     event.Arguments.c_str());
         }

@@ -4,6 +4,7 @@
 #include "Mathematics/Vector2.h"
 #include "Spline/SplineData.h"
 #include "Spline/SplineEvaluator.h"
+#include "Spline/SplineUtility.h"
 
 #include <algorithm>
 #include <cmath>
@@ -33,27 +34,45 @@ constexpr uint32 kMaxSamples = 8192;
 constexpr uint32 kNearestRefineSteps = 24;
 constexpr float32 kInverseGoldenRatio = 0.618034f;
 
-// The largest ground-plane scale of the transform's basis: the factor from local to world meters
-// for arc lengths and half-widths.
-float32 GroundScale(const Mathematics::Matrix4x4& worldMatrix)
-{
-    const Vector3 origin = worldMatrix.TransformPoint({0.0f, 0.0f, 0.0f});
-    const float32 x = (worldMatrix.TransformPoint({1.0f, 0.0f, 0.0f}) - origin).Length();
-    const float32 z = (worldMatrix.TransformPoint({0.0f, 0.0f, 1.0f}) - origin).Length();
-    return std::max(x, z);
-}
-
 bool BoundsOverlapXZ(const Mathematics::AABB& a, const Mathematics::AABB& b, float32 margin)
 {
     return a.min.x <= b.max.x + margin && b.min.x <= a.max.x + margin && a.min.z <= b.max.z + margin &&
            b.min.z <= a.max.z + margin;
 }
 
-// The world point of `curve`'s spline at `arcLength` world meters from its start.
+// `bounds` moved by `shift`, the difference of two anchors: whole sectors, 0 for one frame.
+Mathematics::AABB Shifted(const Mathematics::AABB& bounds, const Vector3& shift)
+{
+    return Mathematics::AABB{bounds.min + shift, bounds.max + shift};
+}
+
+// The smallest world X of the curve's bounds, exact: the sweep's order across frames.
+double WorldMinX(const MemberCurve& curve)
+{
+    return curve.Anchor.X + curve.Bounds.min.x;
+}
+
+// A copy of `curve` in the frame of `anchor`: its points, bounds and matrix move by the anchors'
+// difference, so two curves of a pair compare in one frame.
+MemberCurve InFrameOf(const MemberCurve& curve, const Mathematics::WorldPosition& anchor)
+{
+    const Vector3 shift = curve.Anchor - anchor;
+    MemberCurve moved = curve;
+    moved.Anchor = anchor;
+    for (Vector3& point : moved.Points)
+        point = point + shift;
+    for (Mathematics::AABB& bounds : moved.RunBounds)
+        bounds = Shifted(bounds, shift);
+    moved.Bounds = Shifted(curve.Bounds, shift);
+    moved.FrameMatrix = Mathematics::Matrix4x4::Translation(shift) * curve.FrameMatrix;
+    return moved;
+}
+
+// The point of `curve`'s spline at `arcLength` world meters from its start, in the curve's frame.
 Vector3 CurvePointAt(const MemberCurve& curve, float32 arcLength)
 {
     const Spline::SplineFrame frame = Spline::EvaluateAtDistance(*curve.Spline, curve.Wrap(arcLength) / curve.Scale);
-    return curve.WorldMatrix.TransformPoint(frame.Position);
+    return curve.FrameMatrix.TransformPoint(frame.Position);
 }
 
 float32 GroundDistanceToCurve(const MemberCurve& curve, const Vector2& point, float32 arcLength)
@@ -108,7 +127,8 @@ bool IsOpenRoad(const MemberCurve& curve)
 }
 
 // Whether a meeting in out[begin, end) lies within `reach` of `position` in the ground plane.
-bool NearFound(const std::vector<RawNode>& out, size_t begin, size_t end, const Vector3& position, float32 reach)
+bool NearFound(const std::vector<RawNode>& out, size_t begin, size_t end, const Mathematics::WorldPosition& position,
+               float32 reach)
 {
     for (size_t i = begin; i < end; ++i)
         if (GroundDistance(out[i].Position, position) <= reach)
@@ -149,7 +169,7 @@ void AddEndNodes(std::span<const MemberCurve* const> curves, uint32 road, uint32
         node.Members[1] = body;
         node.ArcLengths[0] = endArc;
         node.ArcLengths[1] = onOther.ArcLength;
-        node.Position = onOther.Point;
+        node.Position = other.Anchor + onOther.Point;
         if (other.Kind == SplineNetworkMemberKind::Area)
         {
             if (onOther.Distance > kNodeTouchMetres)
@@ -170,7 +190,7 @@ void AddEndNodes(std::span<const MemberCurve* const> curves, uint32 road, uint32
                     continue;
                 node.Kind = SplineNodeKind::Merge;
                 node.ArcLengths[1] = otherEnd;
-                node.Position = (endPoint + otherPoint) * 0.5f;
+                node.Position = end.Anchor + (endPoint + otherPoint) * 0.5f;
             }
         }
         // The other side's pass finds the same two ends meeting.
@@ -215,7 +235,7 @@ void AddCrossings(std::span<const MemberCurve* const> curves, uint32 first, uint
                     node.Members[1] = second;
                     node.ArcLengths[0] = a.ArcLengths[i] + hit->x * (a.ArcLengths[i + 1] - a.ArcLengths[i]);
                     node.ArcLengths[1] = b.ArcLengths[j] + hit->y * (b.ArcLengths[j + 1] - b.ArcLengths[j]);
-                    node.Position = a.Points[i] + (a.Points[i + 1] - a.Points[i]) * hit->x;
+                    node.Position = a.Anchor + (a.Points[i] + (a.Points[i + 1] - a.Points[i]) * hit->x);
                     const float32 reach =
                         std::max(a.HalfWidthAt(node.ArcLengths[0]), b.HalfWidthAt(node.ArcLengths[1]));
                     if (NearFound(out, begin, endNodes, node.Position, reach + kNodeTouchMetres))
@@ -313,19 +333,20 @@ float32 MemberCurve::Wrap(float32 arcLength) const
 }
 
 MemberCurve SampleMemberCurve(ECS::EntityHandle entity, SplineNetworkMemberKind kind, const Spline::SplineData& spline,
-                              const Mathematics::Matrix4x4& worldMatrix)
+                              const Mathematics::WorldPosition& anchor, const Mathematics::Matrix4x4& frameMatrix)
 {
     MemberCurve curve;
     curve.Entity = entity;
     curve.Kind = kind;
     curve.Closed = spline.IsEffectivelyClosed();
-    const float32 scale = GroundScale(worldMatrix);
+    curve.Anchor = anchor;
+    const float32 scale = Spline::ArcLengthScale(frameMatrix);
     const float32 localLength = spline.TotalArcLength;
-    // Arc lengths are the spline's own arc-length table scaled to world meters, as the layout
-    // scales every spline length, so a saved key means one place to every consumer.
+    // Arc lengths are the spline's own arc-length table scaled to world meters by ArcLengthScale,
+    // the scale paving also reads, so a saved key means one place to every consumer.
     curve.Length = localLength * scale;
     curve.Spline = &spline;
-    curve.WorldMatrix = worldMatrix;
+    curve.FrameMatrix = frameMatrix;
     curve.Scale = scale;
     const uint32 bySpacing = static_cast<uint32>(std::ceil(localLength * scale / kSampleSpacingMetres));
     const uint32 intervals =
@@ -337,7 +358,7 @@ MemberCurve SampleMemberCurve(ECS::EntityHandle entity, SplineNetworkMemberKind 
     {
         const float32 distance = localLength * static_cast<float32>(i) / static_cast<float32>(intervals);
         const Spline::SplineFrame frame = Spline::EvaluateAtDistance(spline, distance);
-        const Vector3 point = worldMatrix.TransformPoint(frame.Position);
+        const Vector3 point = frameMatrix.TransformPoint(frame.Position);
         curve.Points.push_back(point);
         curve.ArcLengths.push_back(distance * scale);
         curve.HalfWidths.push_back(std::max(frame.Radius, 0.0f) * scale);
@@ -370,14 +391,16 @@ void OverlappingPairs(std::span<const MemberCurve* const> curves, std::vector<Me
         if (!curves[i]->RunBounds.empty())
             order.push_back(i);
     std::sort(order.begin(), order.end(),
-              [curves](uint32 left, uint32 right) { return curves[left]->Bounds.min.x < curves[right]->Bounds.min.x; });
+              [curves](uint32 left, uint32 right) { return WorldMinX(*curves[left]) < WorldMinX(*curves[right]); });
     const size_t begin = out.size();
     for (size_t k = 0; k < order.size(); ++k)
     {
-        const Mathematics::AABB& bounds = curves[order[k]]->Bounds;
+        const MemberCurve& curve = *curves[order[k]];
+        const Mathematics::AABB& bounds = curve.Bounds;
         for (size_t next = k + 1; next < order.size(); ++next)
         {
-            const Mathematics::AABB& other = curves[order[next]]->Bounds;
+            const MemberCurve& nextCurve = *curves[order[next]];
+            const Mathematics::AABB other = Shifted(nextCurve.Bounds, nextCurve.Anchor - curve.Anchor);
             if (other.min.x > bounds.max.x + kNodeTouchMetres)
                 break;
             if (BoundsOverlapXZ(bounds, other, kNodeTouchMetres))
@@ -390,21 +413,32 @@ void OverlappingPairs(std::span<const MemberCurve* const> curves, std::vector<Me
 void DetectPairNodes(std::span<const MemberCurve* const> curves, uint32 first, uint32 second, std::vector<RawNode>& out)
 {
     const MemberCurve& a = *curves[first];
-    const MemberCurve& b = *curves[second];
-    if (a.RunBounds.empty() || b.RunBounds.empty() || !BoundsOverlapXZ(a.Bounds, b.Bounds, kNodeTouchMetres))
+    const MemberCurve& secondCurve = *curves[second];
+    const Vector3 shift = secondCurve.Anchor - a.Anchor;
+    if (a.RunBounds.empty() || secondCurve.RunBounds.empty() ||
+        !BoundsOverlapXZ(a.Bounds, Shifted(secondCurve.Bounds, shift), kNodeTouchMetres))
         return;
     const bool aArea = a.Kind == SplineNetworkMemberKind::Area;
-    const bool bArea = b.Kind == SplineNetworkMemberKind::Area;
+    const bool bArea = secondCurve.Kind == SplineNetworkMemberKind::Area;
     // Two Areas sharing an edge form no node, and an open Area is ignored.
-    if ((aArea && bArea) || (aArea && !a.Closed) || (bArea && !b.Closed))
+    if ((aArea && bArea) || (aArea && !a.Closed) || (bArea && !secondCurve.Closed))
         return;
+    std::optional<MemberCurve> moved;
+    if (secondCurve.Anchor != a.Anchor)
+        moved = InFrameOf(secondCurve, a.Anchor);
+    const MemberCurve& b = moved ? *moved : secondCurve;
+    // The search reads the pair in a's frame, as indices 0 (a) and 1 (b) of `pair`.
+    const MemberCurve* pair[2] = {&a, &b};
     const size_t begin = out.size();
-    const uint32 road = aArea ? second : first;
-    const uint32 other = aArea ? first : second;
-    AddEndNodes(curves, road, other, begin, out);
+    const uint32 road = aArea ? 1u : 0u;
+    const uint32 other = aArea ? 0u : 1u;
+    AddEndNodes(pair, road, other, begin, out);
     if (!aArea && !bArea)
-        AddEndNodes(curves, other, road, begin, out);
-    AddCrossings(curves, road, other, begin, out);
+        AddEndNodes(pair, other, road, begin, out);
+    AddCrossings(pair, road, other, begin, out);
+    for (size_t i = begin; i < out.size(); ++i)
+        for (uint32& member : out[i].Members)
+            member = member == 0u ? first : second;
 }
 
 void BuildArms(const MemberCurve& first, const MemberCurve& second, SplineNode& node)
@@ -434,8 +468,9 @@ void BuildArms(const MemberCurve& first, const MemberCurve& second, SplineNode& 
     }
     std::sort(node.Arms, node.Arms + node.ArmCount,
               [](const SplineNodeArm& l, const SplineNodeArm& r) { return l.AngleRadians < r.AngleRadians; });
-    node.HeightDifferenceMetres =
-        second.PointAt(node.ArcLengthMetres[1]).y - first.PointAt(node.ArcLengthMetres[0]).y;
+    const Mathematics::WorldPosition firstPoint = first.Anchor + first.PointAt(node.ArcLengthMetres[0]);
+    const Mathematics::WorldPosition secondPoint = second.Anchor + second.PointAt(node.ArcLengthMetres[1]);
+    node.HeightDifferenceMetres = (secondPoint - firstPoint).y;
 }
 
 } // namespace GameEngine::SplineECS::Network

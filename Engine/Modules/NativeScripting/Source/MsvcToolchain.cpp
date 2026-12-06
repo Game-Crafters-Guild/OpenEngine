@@ -1,24 +1,20 @@
 #include "NativeScripting/MsvcToolchain.h"
 
-#include "ExecutablePathScan.h" // FindExecutableOnPath (fork-free $PATH scan)
 #include "Engine/Build/CancellableShellProcess.h"
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
-#include "Types/StringUtils.h" // ToLowerAscii / ContainsIgnoreCase
+#include "IdeWorkspaceFiles.h" // CompilerEnvironmentBatch, ReadEnvBatchEdits
+#include "Platform/Process.h"
+#include "Types/PathUtils.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
-#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <thread>
-
-#if defined(_WIN32)
-#include <process.h> // _getpid
-#else
-#include <unistd.h> // getpid
-#endif
+#include <utility>
 
 namespace GameEngine
 {
@@ -27,48 +23,20 @@ namespace NativeScripting
 
 namespace
 {
-// Current process id, for a per-process cache dir (see WarmAsync).
-int CurrentProcessId()
-{
 #if defined(_WIN32)
-    return _getpid();
-#else
-    return getpid();
-#endif
-}
-
-// Run a shell command and return its captured stdout. Once `cancel` is set, no child starts and
-// a running one is terminated; the output is then empty.
-std::string RunCapture(const std::string& command, const std::atomic<bool>& cancel)
+// Run a shell command in `folder`, the folder of the Visual Studio program or script that it calls, and return its
+// captured stdout: the shell searches that folder for a bare name, not the open project's root. Once `cancel` is set,
+// no child starts and a running one is terminated; the output is then empty.
+std::string RunCapture(const std::string& command, const std::filesystem::path& folder, const std::atomic<bool>& cancel)
 {
     if (cancel.load(std::memory_order_acquire))
         return {};
     CancellableShellProcess proc;
     ShellProcessResult result =
-        proc.Run(command, [&cancel] { return cancel.load(std::memory_order_acquire); }, {});
+        proc.Run(command, folder, [&cancel] { return cancel.load(std::memory_order_acquire); }, {});
     return result.exitCode == 0 && !result.cancelled ? result.output : std::string{};
 }
 
-
-// First line of `text` that names an existing file, or empty.
-std::filesystem::path FirstExistingPathLine(const std::string& text)
-{
-    std::istringstream in(text);
-    std::string line;
-    while (std::getline(in, line))
-    {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        if (line.empty())
-            continue;
-        std::error_code ec;
-        if (std::filesystem::exists(line, ec))
-            return std::filesystem::path(line);
-    }
-    return {};
-}
-
-#if defined(_WIN32)
 // The Visual Studio install path via vswhere (-latest), or empty.
 std::filesystem::path FindVisualStudio(const std::atomic<bool>& cancel)
 {
@@ -77,8 +45,10 @@ std::filesystem::path FindVisualStudio(const std::atomic<bool>& cancel)
     std::error_code ec;
     if (!std::filesystem::exists(vswhere, ec))
         return {};
+    // With -utf8 vswhere prints the path in UTF-8, not in the console's code page, so a folder outside ASCII is found.
     const std::string out =
-        RunCapture("\"" + vswhere.generic_string() + "\" -latest -property installationPath", cancel);
+        RunCapture("\"" + vswhere.generic_string() + "\" -latest -utf8 -property installationPath",
+                   vswhere.parent_path(), cancel);
     std::istringstream in(out);
     std::string line;
     if (std::getline(in, line))
@@ -86,54 +56,35 @@ std::filesystem::path FindVisualStudio(const std::atomic<bool>& cancel)
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
         std::error_code ec2;
-        if (!line.empty() && std::filesystem::exists(line, ec2))
-            return std::filesystem::path(line);
+        const std::optional<std::filesystem::path> install = PathFromUtf8IfValid(line);
+        if (!line.empty() && install && std::filesystem::exists(*install, ec2))
+            return *install;
     }
     return {};
 }
 
-// Run vcvars64.bat (banner suppressed) + `set`, writing the resulting environment to a cached
-// batch of `set "VAR=value"` lines. Returns true only if the captured environment is COMPLETE —
-// it carries the Windows SDK UCRT include path (which provides crtdbg.h etc.) and a LIB path. An
-// incomplete capture (a partial vcvars run, or a value our quote-skip dropped) is rejected so the
-// Ninja build never runs against a half-set environment and fails with "cannot open crtdbg.h";
-// instead the build falls back to the default generator, which sets up its own complete env.
+// Run vcvars64.bat, then write the environment it set to `batchPath` in UTF-8 (CompilerEnvironmentBatch). vcvars prints
+// into nul. Two shells without start-up commands (/D) then print in UTF-16LE (/U) the start line and `set`, so text that
+// the outer shell printed in front is dropped. A failed or partial capture keeps the file; the build then uses the
+// default generator.
 bool CaptureMsvcEnvToBatch(const std::filesystem::path& vcvars, const std::filesystem::path& batchPath,
                            const std::atomic<bool>& cancel)
 {
-    const std::string out = RunCapture("\"" + vcvars.generic_string() + "\" >nul 2>&1 && set", cancel);
+    const std::string out = RunCapture("\"" + PathToUtf8(vcvars) + "\" >nul 2>&1 && \"%ComSpec%\" /D /U /C echo " +
+                                           std::string(kProbeStartWord) + " && \"%ComSpec%\" /D /U /C set",
+                                       vcvars.parent_path(), cancel);
     if (out.empty())
         return false;
-
-    std::ofstream bat(batchPath, std::ios::trunc);
-    if (!bat)
-        return false;
-    bat << "@echo off\n";
-    std::istringstream in(out);
-    std::string line;
-    int written = 0;
-    bool includeHasUcrt = false;
-    bool libPresent = false;
-    while (std::getline(in, line))
+    std::string error;
+    const std::optional<std::string> batch = CompilerEnvironmentBatch(out, error);
+    if (!batch)
     {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        const auto eq = line.find('=');
-        if (eq == std::string::npos || eq == 0)
-            continue;
-        const std::string name = line.substr(0, eq);
-        const std::string value = line.substr(eq + 1);
-        if (value.find('"') != std::string::npos)
-            continue; // can't safely emit set "VAR=value" when value holds a quote (rare)
-        const std::string lname = ToLowerAscii(name);
-        if (lname == "include" && ContainsIgnoreCase(value, "ucrt"))
-            includeHasUcrt = true;
-        else if (lname == "lib" && !value.empty())
-            libPresent = true;
-        bat << "set \"" << name << "=" << value << "\"\n";
-        ++written;
+        Logger::Log::Warning("[NativeScripting] the compiler environment of {} was not captured: {}",
+                             PathToUtf8(vcvars), error);
+        return false;
     }
-    return written > 0 && includeHasUcrt && libPresent;
+    std::ofstream file(batchPath, std::ios::binary | std::ios::trunc);
+    return static_cast<bool>(file << *batch);
 }
 #endif // _WIN32
 } // namespace
@@ -166,13 +117,11 @@ void MsvcToolchain::WarmAsync(JobSystem::WorkStealingThreadPool* jobSystem, std:
     if (cacheDir.empty())
     {
         std::error_code ec;
-        // Per-PROCESS subdir: the cached vcvars batch must NOT be shared across editor instances.
-        // Multiple instances (e.g. a concurrent session) each warm at init and write msvc_env.bat;
-        // a shared path lets one truncate the file mid-read, so a build's `call msvc_env.bat` sees
-        // a half-written INCLUDE → cl fails with "cannot open crtdbg.h". A per-process dir gives
-        // each instance its own batch — no cross-instance write race.
+        // One folder per process: each Editor writes msvc_env.bat at its start, and the readers read the file as
+        // environment edits (ReadEnvBatchEdits). A shared path lets one Editor truncate the file while another reads
+        // it, and cl then fails with "cannot open crtdbg.h".
         cacheDir = std::filesystem::temp_directory_path(ec) / "GameEngineNativeScripting" /
-                   std::to_string(CurrentProcessId());
+                   std::to_string(Platform::GetCurrentProcessId());
     }
     m_WarmStarted.store(true, std::memory_order_release);
     m_DetectionChannel = std::make_unique<JobSystem::JobChannel>(
@@ -218,7 +167,9 @@ bool MsvcToolchain::WaitUntilReady(std::chrono::milliseconds timeout) const
 
 void MsvcToolchain::Detect([[maybe_unused]] std::filesystem::path cacheDir) // the env batch cache is Windows-only
 {
-    std::filesystem::path ninja;
+    // Without ninja, cmake's default generator builds; on macOS that is make 3.81, which compares whole seconds and
+    // can miss a same-second edit.
+    std::filesystem::path ninja = Platform::FindNativeProgramOnPath("ninja");
     std::filesystem::path envBatch;
 
 #if defined(_WIN32)
@@ -226,7 +177,6 @@ void MsvcToolchain::Detect([[maybe_unused]] std::filesystem::path cacheDir) // t
     std::filesystem::create_directories(cacheDir, ec);
 
     // 1. Ninja: PATH, then the Visual Studio bundled copy.
-    ninja = FirstExistingPathLine(RunCapture("where ninja", m_CancelRequested));
     const std::filesystem::path vs = FindVisualStudio(m_CancelRequested);
     if (ninja.empty() && !vs.empty())
     {
@@ -250,11 +200,7 @@ void MsvcToolchain::Detect([[maybe_unused]] std::filesystem::path cacheDir) // t
 
     const bool ready = !ninja.empty() && !envBatch.empty();
 #else
-    // POSIX: the compiler environment is ambient; just locate ninja on PATH. Scan PATH, not
-    // `command -v ninja`: a fork from this worker during engine init can deadlock the main
-    // thread (see FindExecutableOnPath). Without ninja, cmake's default generator builds; on
-    // macOS that is make 3.81, which compares whole seconds and can miss a same-second edit.
-    ninja = FindExecutableOnPath("ninja");
+    // POSIX: the compiler environment is ambient, so ninja alone makes the fast build.
     const bool ready = !ninja.empty();
 #endif
 
@@ -286,6 +232,11 @@ std::filesystem::path MsvcToolchain::EnvBatch() const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     return m_EnvBatch;
+}
+
+std::vector<Platform::EnvironmentEdit> MsvcToolchain::CompilerEnvironment() const
+{
+    return ReadEnvBatchEdits(EnvBatch());
 }
 
 } // namespace NativeScripting

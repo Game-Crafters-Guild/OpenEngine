@@ -26,7 +26,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -143,9 +142,9 @@ void SeedCubicBezierFromShape(Components::ValueCurve& c)
 {
     const float y0 = Math::Clamp01(c.Shape.Evaluate(0.0f));
     const float y3 = Math::Clamp01(c.Shape.Evaluate(1.0f));
-    constexpr float eps = 0.01f;
-    const float m0 = (Math::Clamp01(c.Shape.Evaluate(eps)) - y0) / eps;
-    const float m1 = (y3 - Math::Clamp01(c.Shape.Evaluate(1.0f - eps))) / eps;
+    constexpr float kSlopeSampleOffset = 0.01f;
+    const float m0 = (Math::Clamp01(c.Shape.Evaluate(kSlopeSampleOffset)) - y0) / kSlopeSampleOffset;
+    const float m1 = (y3 - Math::Clamp01(c.Shape.Evaluate(1.0f - kSlopeSampleOffset))) / kSlopeSampleOffset;
     c.CubicBezierAnchorStartY = y0;
     c.CubicBezierAnchorEndY = y3;
     c.CubicBezierControl1X = 1.0f / 3.0f;
@@ -200,9 +199,9 @@ float FindClosestNormalizedTimeForOutput(const Components::ValueCurve& curve, fl
 {
     auto valueAt = [&curve](float t) {
         const float eased = Components::EvaluateValueCurve01(curve, Math::Clamp01(t));
-        return curve.StartValue + (curve.EndValue - curve.StartValue) * eased;
+        return Math::Lerp(curve.StartValue, curve.EndValue, eased);
     };
-    auto errorAt = [&](float t) {
+    auto errorAt = [&valueAt, targetOutput](float t) {
         const float d = valueAt(t) - targetOutput;
         return d * d;
     };
@@ -223,7 +222,8 @@ float FindClosestNormalizedTimeForOutput(const Components::ValueCurve& curve, fl
 
     float lo = static_cast<float>(std::max(0, bestIndex - 1)) / static_cast<float>(kSamples);
     float hi = static_cast<float>(std::min(kSamples, bestIndex + 1)) / static_cast<float>(kSamples);
-    for (int i = 0; i < 28; ++i)
+    constexpr int kTernarySearchSteps = 28;
+    for (int i = 0; i < kTernarySearchSteps; ++i)
     {
         const float m1 = lo + (hi - lo) / 3.0f;
         const float m2 = hi - (hi - lo) / 3.0f;
@@ -288,7 +288,7 @@ void RegisterValueCurveInspector()
                         world, entity, notifications, undo, "Toggle Value Curve Playing",
                         [value](Components::ValueCurve& c) { c.Playing = value; });
                 },
-                "Advance elapsed time and evaluate the curve each frame");
+                "In Play mode, move the curve's time forward each frame");
 
             AddFloatRowWithDrag(
                 ctx.Parent, "Duration (s)", curve->DurationSeconds, [](float) {},
@@ -502,9 +502,9 @@ void RegisterValueCurveInspector()
                         const bool canDelete = keys.size() > 2;
                         const Math::CurveKey selectedKey = keys[static_cast<size_t>(keyIndex)];
                         // Interpolation mode is exactly-one-of.
-        auto checked = [](bool value) -> uint32_t {
-            return MenuItemFlag_Radio | (value ? MenuItemFlag_Checked : MenuItemFlag_None);
-        };
+                        auto checked = [](bool value) -> uint32_t {
+                            return MenuItemFlag_Radio | (value ? MenuItemFlag_Checked : MenuItemFlag_None);
+                        };
 
                         s_Menu->Clear();
                         s_Menu->SetCommandHandler(
@@ -883,13 +883,13 @@ void RegisterValueCurveInspector()
                         world, entity, notifications, undo, "Toggle Value Curve Target Apply",
                         [value](Components::ValueCurve& c) { c.ApplyToTarget = value; });
                 },
-                "Write the evaluated value into the selected target property");
+                "In Play mode, write the curve's value into the target property");
 
             static const std::vector<Dropdown::Option> kTargetOptions = BuildTargetOptions();
             Dropdown* targetDropdown = InspectorUI::AddDropdownRow(
                 ctx.Parent, "Target", kTargetOptions, static_cast<int>(curve->Target),
-                "When Apply To Target is on, evaluated output drives this scene property "
-                "(Start/End Value still scale how much it applies)");
+                "In Play mode, with Apply To Target on, the curve's value sets this property. "
+                "Start Value and End Value set its range.");
             targetDropdown->SetOnValueChanged(
                 [getWorld, entity, notifications, undo](const std::string& value)
                 {

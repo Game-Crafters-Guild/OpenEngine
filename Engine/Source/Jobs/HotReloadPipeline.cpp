@@ -49,6 +49,8 @@ struct HotReloadPipeline::Run {
     std::chrono::steady_clock::time_point CompileEnd;
     std::chrono::steady_clock::time_point ReadEnd;
     std::chrono::steady_clock::time_point PrepEnd;
+    // The preparation job writes it before it fails; OnPrepFailed reads it.
+    HotReloadResult PrepResult = HotReloadResult::AssemblyPrepFailed;
     std::shared_ptr<PreloadSync> Preload = std::make_shared<PreloadSync>();
 
     // The "Script compiles" job. A failed compile throws, which fails the
@@ -61,9 +63,9 @@ struct HotReloadPipeline::Run {
         ReadEnd = std::chrono::steady_clock::now();
     }
 
-    // The preparation job. A compile that was terminal when this job was
-    // submitted added no dependency edge, so the job can run after a failed
-    // compile; it then fails too.
+    // The preparation job. It fails when the compile did not complete (a compile that was
+    // terminal at submission added no dependency edge) or the preparation failed; the run
+    // then ends with its reason and never reaches the swap.
     void Prepare(const JobSystem::TaskHandle& compile) {
         if (!compile.IsCompleted()) {
             throw std::runtime_error("The compile did not complete");
@@ -71,6 +73,10 @@ struct HotReloadPipeline::Run {
         AssemblyPrepTask prep(AssemblyPath, std::move(AssemblyBytes), Preload, CancelToken);
         prep.Execute();
         PrepEnd = std::chrono::steady_clock::now();
+        if (prep.GetResult() != HotReloadResult::Success) {
+            PrepResult = prep.GetResult();
+            throw std::runtime_error(prep.GetErrorMessage());
+        }
     }
 };
 
@@ -316,8 +322,11 @@ void HotReloadPipeline::OnPrepFailed(Run& run, const String& message) {
         stats.result = HotReloadResult::CancelledByNewOperation;
         stats.errorMessage = "Superseded by newer change";
     } else {
-        stats.result = HotReloadResult::AssemblyPrepFailed;
-        stats.errorMessage = message;
+        // The old scripts stay loaded. Nothing retries the preparation; the next script change starts a new run.
+        // Each reason that AssemblyPrepTask writes ends with the advice that fits it, because a retry
+        // helps only some of them. The text of an unexpected exception carries no advice.
+        stats.result = run.PrepResult;
+        stats.errorMessage = std::format("The edited scripts compiled but did not load: {}.", message);
         m_Progress.store(1.0f);
     }
     Publish(run, std::move(stats));

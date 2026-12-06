@@ -26,27 +26,25 @@
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainRoutePolyline.h"
 
+#include "Inspectors/ComponentPresets.h"
 #include "Inspectors/InspectorComponent/InspectorComponentColorRow.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Terrain/TerrainVolumeNotices.h"
 #include "Terrain/TerrainModifier/GeneratedNoiseNoticeHost.h"
-#include "Terrain/TerrainBrushTool.h"
 #include "Terrain/TerrainInteractiveModifierEdit.h"
 #include "Terrain/TerrainLayers.h"
 #include "Terrain/TerrainRoleMaterials.h"
 #include "Terrain/TerrainRule/TerrainRuleRows.h"
 #include "Types/FormatNumber.h"
 #include "Types/ParseNumber.h"
-#include "UI/Controls/Button.h"
+#include "UI/Controls/InspectorPickerButton.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/SearchDialog.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/PickerQueryFilter.h"
-#include "UI/StyleProperties.h"
-#include "UI/UIManager.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -68,6 +66,18 @@ namespace
 
 using namespace Components;
 using namespace InspectorDrag;
+
+// The Shape field's options: each shape by its value and its name (TerrainVolumeShapeTitle).
+std::vector<Dropdown::Option> VolumeShapeOptions()
+{
+    std::vector<Dropdown::Option> options;
+    for (const TerrainVolumeShape shape : {TerrainVolumeShape::Rectangle, TerrainVolumeShape::Circle,
+                                           TerrainVolumeShape::SplinePath, TerrainVolumeShape::SplineArea,
+                                           TerrainVolumeShape::Global})
+        options.push_back(
+            {std::to_string(static_cast<int>(shape)), std::string(TerrainECS::TerrainVolumeShapeTitle(shape))});
+    return options;
+}
 
 // The Height row's tooltip, built once from kTerrainGrassHeightReadableFloor so the number an
 // author reads is the number the header documents. The threshold is a readability crossing and
@@ -103,20 +113,16 @@ bool AnyActiveSphericalTerrain(ECS::World* world)
     return sphere;
 }
 
-// The terrain entity whose channel names label a paint effect's picker. A paint effect belongs
-// to one scene's terrain, so the first one is the answer. With none, the labels are the
-// semantic channel names, which is also what an unmigrated terrain shows.
-ECS::EntityHandle FindTerrainForChannelLabels(ECS::World* world)
+// The terrain whose kind and channel names an effect's rows read: the inspected entity when it is a
+// terrain, else the first flat terrain (a volume paints only flat terrains), else the first terrain.
+// With none, the rows show the semantic channel names.
+ECS::EntityHandle FindTerrainForEffectRows(ECS::World* world, ECS::EntityHandle inspected)
 {
-    ECS::EntityHandle found{};
     if (!world)
-        return found;
-    world->Query<ECS::Read<Components::Terrain>>()
-        .Each([&found](ECS::EntityHandle entity, const Components::Terrain&) {
-            if (!found.IsValid())
-                found = entity;
-        });
-    return found;
+        return {};
+    if (inspected.IsValid() && world->GetComponent<Components::Terrain>(inspected))
+        return inspected;
+    return Editor::TerrainRoleMaterials::FindChannelTerrain(*world);
 }
 
 // The channel picker's labels with no terrain to read a binding from.
@@ -217,7 +223,7 @@ void AddBlendSmoothingRow(UIElement* parent, const TComp* comp, ECS::World* w,
     AddComponentFloatRowWithDrag<TComp>(
         parent, "Blend Smoothing", comp->BlendSmoothing, w, e, n,
         [](TComp& u, float v) { u.BlendSmoothing = std::max(0.0f, v); },
-        "Blend radius in metres of height: how wide the Smooth Min / Smooth Max seam rounds");
+        "Blend radius in meters of height: how wide the Smooth Min / Smooth Max seam rounds");
 }
 
 // Effects only apply where a volume defines a region, and the volume's own
@@ -351,6 +357,18 @@ void AddClaimedGroundNeedsPaintNotice(const InspectorContext& ctx, bool respectC
         "paint under it leaves a patch of the wrong material instead of preserving anything."));
 }
 
+// A terrain whose four channels bind one material: a paint effect cannot paint another material.
+void AddOneMaterialTerrainNotice(const InspectorContext& ctx, const Components::Terrain* terrain)
+{
+    if (!terrain || !Editor::TerrainRoleMaterials::AllRolesShowBaseMaterial(*terrain))
+        return;
+    InspectorUI::AddNotice(
+        ctx.Parent,
+        "All channels of this terrain use the same material, so this area cannot paint a different "
+        "one. Select the Terrain and choose another material for a channel in Layer Materials.",
+        EditorUI::InspectorNotice::Kind::Warning);
+}
+
 // Same shape as the pooled height notice: a real cost the author is choosing,
 // said at the row that chooses it.
 //
@@ -469,7 +487,8 @@ void AddGeneratedNoiseNotice(UIElement& parent, ECS::World& world, ECS::EntityHa
     const auto* noise = world.GetComponent<TerrainNoiseEffect>(entity);
     if (noise && !noise->Enabled)
         return;
-    const ECS::EntityHandle winner = TerrainECS::FindGeneratedNoiseVolume(world);
+    const ECS::EntityHandle winner =
+        TerrainECS::FindGeneratedNoiseVolume(world, TerrainECS::GeneratedNoiseCandidates::SwitchedOn);
     if (winner.IsValid() && winner != entity)
     {
         const std::string winnerName = "\"" + Editor::EntityDisplayName(world, winner) + "\"";
@@ -524,14 +543,8 @@ void AddEffectHeader(const InspectorContext& ctx, const TEffect* comp)
 // inspector's Add Post FX button: an effect without a volume has no region and
 // does nothing, so the affordance lives where the region does.
 
-// The BUTTON's width, and the anchor maths that centres the popup under it.
-constexpr float kTerrainEffectPickerWidthPx = 360.0f;
-
-// The POPUP's width, which is a different number and was previously left at
-// SearchDialog's 360px default by omission. Every effect description is 74-86
-// characters and was being scissored mid-word: the dialog clips with a hard
-// rect because `text-overflow` is dropped by the CSS parser, so there is no
-// ellipsis to soften a too-narrow panel - only room, or a cut.
+// The popup is wider than the button: an effect description runs to 86 characters, and the
+// dialog clips a row it cannot fit.
 constexpr float kTerrainEffectPickerPopupWidthPx = 560.0f;
 
 struct AddTerrainEffectChoice
@@ -550,9 +563,9 @@ void NotifyComponentChanged(Editor::EditorChangeNotifications* notifications,
         {world, entity, typeId, Editor::EditorChangeNotifications::ChangeKind::Commit});
 }
 
-// Adds one terrain effect through the volume inspector's picker. The new effect
-// goes on TOP of the stack (StackOrder = max + 1), which is where a user who
-// just added it expects it to apply.
+// Adds one terrain effect through the volume inspector's picker, with the starting values its
+// Add Component preset gives. The new effect goes on TOP of the stack (StackOrder = max + 1),
+// which is where a user who just added it expects it to apply.
 class AddTerrainEffectCommand final : public Editor::IEditorCommand
 {
   public:
@@ -580,6 +593,7 @@ class AddTerrainEffectCommand final : public Editor::IEditorCommand
         const int32 stackOrder = TerrainECS::NextEffectStackOrder(*m_World, m_Entity);
         if (!TerrainECS::AddTerrainEffectDefault(*m_World, m_Entity, m_EffectTypeId, stackOrder))
             return;
+        Editor::SetEffectStartingValues(*m_World, m_Entity, m_EffectTypeId, stackOrder, m_FirstAdd);
 
         m_AddedEffect = true;
         NotifyComponentChanged(m_Notifications, m_World, m_Entity, m_EffectTypeId);
@@ -600,6 +614,8 @@ class AddTerrainEffectCommand final : public Editor::IEditorCommand
     ECS::EntityHandle m_Entity{};
     ECS::ComponentTypeId m_EffectTypeId = 0;
     bool m_AddedEffect = false;
+    // The effect's bytes after the first add, which a redo puts back.
+    std::vector<uint8_t> m_FirstAdd;
 };
 
 // The canonical effects this volume does not already carry — one component of a
@@ -652,119 +668,56 @@ class TerrainEffectSearchProvider final : public ISearchProvider
     std::vector<EffectEntry> m_Entries;
 };
 
+std::shared_ptr<ISearchProvider> MakeTerrainEffectProvider(const InspectorContext& ctx)
+{
+    ECS::World* world = InspectorDrag::LiveInspectedWorld(ctx);
+    return world ? std::make_shared<TerrainEffectSearchProvider>(world, ctx.Entity) : nullptr;
+}
+
+void AddChosenTerrainEffect(const InspectorContext& ctx, const SearchResultItem& item)
+{
+    const auto* choice = std::any_cast<AddTerrainEffectChoice>(&item.UserData);
+    ECS::World* world = InspectorDrag::LiveInspectedWorld(ctx);
+    if (!choice || !world)
+        return;
+
+    const std::string caption = "Add " + item.Label;
+    if (ctx.Undo)
+    {
+        ctx.Undo->Execute(std::make_unique<AddTerrainEffectCommand>(caption, world, ctx.ChangeNotifications,
+                                                                    ctx.Entity, choice->TypeId));
+    }
+    else
+    {
+        AddTerrainEffectCommand command(caption, world, ctx.ChangeNotifications, ctx.Entity, choice->TypeId);
+        command.Do();
+    }
+    if (ctx.RequestInspectorRefresh)
+        ctx.RequestInspectorRefresh();
+}
+
 void AddTerrainEffectButton(const InspectorContext& ctx)
 {
     if (ctx.Entities.size() > 1)
         return;
 
-    ECS::World* world = ctx.World;
-    const ECS::EntityHandle entity = ctx.Entity;
-    Editor::EditorChangeNotifications* notifications = ctx.ChangeNotifications;
-    Editor::UndoRedoService* undo = ctx.Undo;
-    const std::function<ECS::World*()> getWorld = ctx.GetWorld;
-    const std::function<void()> requestInspectorRefresh = ctx.RequestInspectorRefresh;
-
-    auto button = std::make_unique<Button>();
-    button->SetText("Add Effect");
-    button->SetTooltip("Add a terrain effect to this volume.");
-    button->AddClass("inspector-add-component-button");
-    button->Style()
-        .Set(Style::Width, StyleLength::Px(kTerrainEffectPickerWidthPx))
-        .Set(Style::AlignSelf, AlignItems::Center)
-        .Set(Style::MarginTop, StyleLength::Px(6.0f))
-        .Set(Style::Order, 1);
-
-    auto pickerOpen = std::make_shared<bool>(false);
-    button->RegisterEventHandler(kEventButtonClick, [world, entity, notifications, undo, getWorld,
-         requestInspectorRefresh, pickerOpen](UIEvent& e)
-        {
-            UIElement& source = *e.CurrentTarget;
-            ECS::World* currentWorld = getWorld ? getWorld() : world;
-            if (*pickerOpen || !currentWorld || !entity.IsValid() ||
-                !currentWorld->IsValid(entity))
-                return;
-
-            UIManager* manager = source.GetOwnerManager();
-            UIElement* root = manager ? manager->GetRootElement() : nullptr;
-            if (!root)
-                return;
-
-            *pickerOpen = true;
-            auto provider = std::make_shared<TerrainEffectSearchProvider>(currentWorld, entity);
-            auto dialog = std::make_unique<SearchDialog>();
-            dialog->SetProvider(provider.get());
-            dialog->SetFixedHeight(true);
-            dialog->SetPanelWidth(kTerrainEffectPickerPopupWidthPx);
-
-            SearchDialog* dialogPtr = dialog.get();
-            dialog->SetOnResult(
-                [world, entity, notifications, undo, getWorld,
-                 requestInspectorRefresh, pickerOpen, provider, dialogPtr, root](
-                    const SearchResultItem& item)
-                {
-                    (void)provider; // Keeps the dialog's raw provider pointer valid.
-                    const auto* choice = std::any_cast<AddTerrainEffectChoice>(&item.UserData);
-                    if (!choice)
-                        return;
-
-                    const ECS::ComponentTypeId effectTypeId = choice->TypeId;
-                    const std::string caption = "Add " + item.Label;
-                    root->PostSafeAction(
-                        [world, entity, notifications, undo, getWorld,
-                         requestInspectorRefresh, pickerOpen, dialogPtr, root,
-                         effectTypeId, caption]()
-                        {
-                            *pickerOpen = false;
-                            root->RemoveChild(dialogPtr);
-                            ECS::World* currentWorld = getWorld ? getWorld() : world;
-                            if (!currentWorld || !entity.IsValid() ||
-                                !currentWorld->IsValid(entity))
-                                return;
-
-                            if (undo)
-                            {
-                                undo->Execute(std::make_unique<AddTerrainEffectCommand>(
-                                    caption, currentWorld, notifications, entity, effectTypeId));
-                            }
-                            else
-                            {
-                                AddTerrainEffectCommand command(
-                                    caption, currentWorld, notifications, entity, effectTypeId);
-                                command.Do();
-                            }
-
-                            if (requestInspectorRefresh)
-                                requestInspectorRefresh();
-                        });
-                });
-            dialog->SetOnCancel(
-                [pickerOpen, provider, dialogPtr, root]()
-                {
-                    (void)provider; // Keeps the dialog's raw provider pointer valid.
-                    *pickerOpen = false;
-                    root->RemoveChild(dialogPtr);
-                });
-
-            const float buttonCenterX = source.GetLayoutX() + source.GetLayoutWidth() * 0.5f;
-            const float anchorX = buttonCenterX - kTerrainEffectPickerPopupWidthPx * 0.5f;
-            const float anchorY = source.GetLayoutY() + source.GetLayoutHeight();
-            root->AddChild(std::move(dialog));
-            dialogPtr->SetAnchorPosition(
-                anchorX, anchorY, SearchDialogHorizontalAnchor::LeadingLeft,
-                source.GetLayoutHeight());
-            dialogPtr->Show();
-        });
-
-    ctx.Parent->AddChild(std::move(button));
+    auto* button = InspectorUI::AddControl(
+        ctx.Parent, std::make_unique<EditorUI::InspectorPickerButton>(
+                        "Add Effect", "Add a terrain effect to this volume.",
+                        [ctx] { return MakeTerrainEffectProvider(ctx); },
+                        [ctx](const SearchResultItem& item, UIElement&) { AddChosenTerrainEffect(ctx, item); }));
+    if (!button)
+        return;
+    button->AddClass("inspector-picker-button-after-sections");
+    button->SetPopupWidth(kTerrainEffectPickerPopupWidthPx);
 }
 
-// A volume whose gather finds no effects bakes nothing. Say so where the fix is,
+// A volume that holds no effect component bakes nothing. Say so where the fix is,
 // rather than leaving the user with a gizmo that changes no terrain.
 void AddEmptyVolumeNotice(const InspectorContext& ctx)
 {
-    for (const TerrainECS::TerrainEffectTypeInfo& info : TerrainECS::TerrainEffectTypes())
-        if (ctx.World->HasComponent(ctx.Entity, info.TypeId))
-            return;
+    if (TerrainECS::HasTerrainEffect(*ctx.World, ctx.Entity))
+        return;
 
     ctx.Parent->AddChild(std::make_unique<EditorUI::InspectorNotice>(
         "No effects on this volume yet, so it does nothing. Add Effect below."));
@@ -827,13 +780,7 @@ void RegisterTerrainModifierInspectors()
         }
 
         {
-            static const std::vector<Dropdown::Option> kShapeOptions = {
-                {"0", "Rectangle"},
-                {"1", "Circle"},
-                {"2", "Spline Path"},
-                {"3", "Spline Area"},
-                {"4", "Global"},
-            };
+            static const std::vector<Dropdown::Option> kShapeOptions = VolumeShapeOptions();
             auto* dd = InspectorUI::AddDropdownRow(ctx.Parent, "Shape", kShapeOptions,
                                       static_cast<int>(comp->Shape),
                                       "Where the effects apply. Spline shapes take their geometry from "
@@ -877,7 +824,7 @@ void RegisterTerrainModifierInspectors()
                 [](TerrainModifierVolume& u, float v) {
                     u.StationSpacing = std::max(TerrainECS::kMinRouteStationSpacing, v);
                 },
-                "Metres between resampled stations along the route. A pooled flatten reads "
+                "Meters between resampled stations along the route. A pooled flatten reads "
                 "its per-station route heights at this granularity; the volume's footprint "
                 "follows the analytic curve regardless. An upper bound: the route divides "
                 "into equal intervals no longer than this.",
@@ -896,8 +843,9 @@ void RegisterTerrainModifierInspectors()
             AddComponentFloatRowWithDrag<TerrainModifierVolume>(
                 ctx.Parent, "Falloff", comp->Falloff, w, e, n,
                 [](TerrainModifierVolume& u, float v) { u.Falloff = std::max(0.0f, v); },
-                "Outer half of the edge ramp: distance OUTSIDE the edge over which the "
-                "weight rises from zero (0 = hard edge)");
+                "Outer half of the edge ramp: distance outside the edge over which the "
+                "weight rises from zero (0 = hard edge). Surface rules still give an edge about 2 m "
+                "wide at 0, so paint a sharp edge with a paint layer.");
 
             AddComponentFloatRowWithDrag<TerrainModifierVolume>(
                 ctx.Parent, "Falloff Inward", comp->FalloffInward, w, e, n,
@@ -910,8 +858,8 @@ void RegisterTerrainModifierInspectors()
         // A Generated noise multiplies its relief height by the Weight (GeneratedNoiseStackOf).
         const auto* noise = w->GetComponent<TerrainNoiseEffect>(e);
         const bool generatedNoise = noise && noise->Mode == TerrainNoiseMode::Generated;
-        AddComponentSliderWithValueRow<TerrainModifierVolume>(
-            ctx.Parent, "Weight", comp->Weight, 0.0f, 1.0f, w, e, n,
+        AddComponentFloatSliderRow<TerrainModifierVolume>(
+            ctx.Parent, "Weight", comp->Weight, 0.0f, 1.0f, w, e, n, ctx.Undo, "Change Volume Weight",
             [](TerrainModifierVolume& u, float v) { u.Weight = Math::Clamp01(v); },
             generatedNoise ? "Scales the relief: 0.5 gives half the preset's height. 0 turns it off. For more relief, raise the terrain's Height Scale."
                            : "Master strength for every effect in this volume (0-1)");
@@ -1042,8 +990,7 @@ void RegisterTerrainModifierInspectors()
         AddComponentMultiplierPercentRow<TerrainGrassEffect>(
             ctx.Parent, comp->DensityScale, ctx.World, ctx.Entity, ctx.ChangeNotifications,
             [](TerrainGrassEffect& u, float v) { u.DensityScale = ClampTerrainGrassEffectScale(v); },
-            // U+00B2 as explicit UTF-8 bytes: the sources carry no BOM and the build sets no
-            // /utf-8, so a literal superscript would depend on the compiler's source codepage.
+            // U+00B2 (superscript two) as UTF-8 bytes.
             [base](float v) { return GrassMultiplierLabel("Density", v, base.BladesPerSquareMeter,
                                                           "/m\xC2\xB2"); },
             "How much of the terrain's own grass density this volume keeps. 100% leaves it alone, "
@@ -1066,6 +1013,7 @@ void RegisterTerrainModifierInspectors()
         InspectorUI::ComponentColorBinding<TerrainColorEffect> color;
         color.World = ctx.World;
         color.Entity = ctx.Entity;
+        color.AdditionalEntities = InspectorDrag::GetAdditionalEntities(ctx);
         color.Notifications = ctx.ChangeNotifications;
         color.Undo = ctx.Undo;
         color.OpenPicker = ctx.OpenColorPickerWindow;
@@ -1107,7 +1055,8 @@ void RegisterTerrainModifierInspectors()
         AddComponentFloatRowWithDrag<TerrainHeightOffsetEffect>(
             ctx.Parent, "Offset", comp->Offset, w, e, n,
             [](TerrainHeightOffsetEffect& u, float v) { u.Offset = v; },
-            "Height change in world units (negative sinks, e.g. a river bed)");
+            "Height change in meters. A negative value lowers the ground, for example for a river bed.")
+            ->SetSuffix("m");
 
         AddBlendModeDropdown(ctx.Parent, comp->Blend,
             [w, e, n](TerrainModifierBlend blend) {
@@ -1167,14 +1116,18 @@ void RegisterTerrainModifierInspectors()
                                                                : TerrainECS::GpuHeightBakeRefusalReason::None);
 
         AddComponentFloatRowWithDrag<TerrainNoiseEffect>(
-            ctx.Parent, "Frequency", comp->Frequency, w, e, n,
-            [](TerrainNoiseEffect& u, float v) { u.Frequency = std::max(0.01f, v); },
-            "Noise frequency (higher = more detail)");
+            ctx.Parent, "Feature Size", comp->FeatureSize, w, e, n, ctx.Undo, "Change Noise Feature Size",
+            [](TerrainNoiseEffect& u, float v) { u.FeatureSize = std::max(kMinNoiseFeatureSizeMeters, v); },
+            TerrainNoiseEffect{}.FeatureSize,
+            "The width of the largest bumps, in meters. Each further octave makes the bumps Lacunarity times "
+            "smaller.")
+            ->SetSuffix("m");
 
         AddComponentFloatRowWithDrag<TerrainNoiseEffect>(
             ctx.Parent, "Amplitude", comp->Amplitude, w, e, n,
             [](TerrainNoiseEffect& u, float v) { u.Amplitude = v; },
-            "Height displacement in world units");
+            "The height of the largest bumps, in meters.")
+            ->SetSuffix("m");
 
         AddComponentIntRowWithDrag<TerrainNoiseEffect>(
             ctx.Parent, "Octaves", static_cast<int>(comp->Octaves), w, e, n,
@@ -1206,7 +1159,7 @@ void RegisterTerrainModifierInspectors()
         AddComponentFloatRowWithDrag<TerrainNoiseEffect>(
             ctx.Parent, "Erosion Frequency", comp->ErosionFrequency, w, e, n,
             [](TerrainNoiseEffect& u, float v) { u.ErosionFrequency = std::max(0.01f, v); },
-            "Gully frequency as a multiple of the noise frequency");
+            "The largest gullies are the Feature Size divided by this value");
 
         AddComponentFloatRowWithDrag<TerrainNoiseEffect>(
             ctx.Parent, "Erosion Detail", comp->ErosionDetail, w, e, n,
@@ -1273,7 +1226,7 @@ void RegisterTerrainModifierInspectors()
         AddComponentFloatRowWithDrag<TerrainStampEffect>(
             ctx.Parent, "Rotation", comp->Rotation, w, e, n,
             [](TerrainStampEffect& u, float v) { u.Rotation = v; },
-            "Rotation in degrees around Y axis");
+            "Turns the stamp picture, in degrees, the same way as the entity's own turn");
 
         InspectorUI::AddAssetFieldRow(ctx.Parent, "Stamp Mask",
             comp->StampAssetGuid.ToGuid(), {AssetType::Texture},
@@ -1317,7 +1270,7 @@ void RegisterTerrainModifierInspectors()
             // Built per draw, not once per process: the labels are the materials the terrain
             // binds to each channel, so a rebind or a rename has to reach this list. The
             // process-lifetime static this replaces could only ever show "Layer 0 (Grass)".
-            const ECS::EntityHandle terrainEntity = FindTerrainForChannelLabels(w);
+            const ECS::EntityHandle terrainEntity = FindTerrainForEffectRows(w, ctx.Entity);
             const Components::Terrain* terrain =
                 terrainEntity.IsValid() ? w->GetComponent<Components::Terrain>(terrainEntity) : nullptr;
             TerrainMaterialLibraryAsset* library =
@@ -1341,10 +1294,8 @@ void RegisterTerrainModifierInspectors()
                 u.LayerIndex = static_cast<uint32>(
                     std::clamp(std::stoi(value), 0, static_cast<int>(TerrainLayers::kCount) - 1));
                 Editor::CommitComponentUpdate(w, e, n, u);
-                // The brush follows the channel picked here, so a stroke started right after
-                // paints the channel the user just chose rather than the built-in default.
-                Editor::SceneTools::TerrainBrushTool::SetPaintLayer(u.LayerIndex);
             });
+            AddOneMaterialTerrainNotice(ctx, terrain);
         }
 
         AddComponentFloatRowWithDrag<TerrainPaintLayerEffect>(
@@ -1360,7 +1311,9 @@ void RegisterTerrainModifierInspectors()
                 u.Replace = v;
                 Editor::CommitComponentUpdate(w, e, n, u);
             },
-            "When enabled, replaces existing weights entirely. When disabled, adds and renormalizes.");
+            "When enabled, replaces existing weights entirely. When disabled, adds its weight; where the "
+            "weights add up to more than 1, they are scaled back to 1. Where they add up to less than 1, "
+            "the first material fills the rest.");
 
         AddClaimsRow(ctx, comp,
             "Leave ground another volume has claimed with the material that volume painted, "
@@ -1383,7 +1336,7 @@ void RegisterTerrainModifierInspectors()
 
         AddEffectHeader(ctx, comp);
 
-        const ECS::EntityHandle terrainEntity = FindTerrainForChannelLabels(ctx.World);
+        const ECS::EntityHandle terrainEntity = FindTerrainForEffectRows(ctx.World, ctx.Entity);
         const Components::Terrain* terrain =
             terrainEntity.IsValid() ? ctx.World->GetComponent<Components::Terrain>(terrainEntity) : nullptr;
         TerrainMaterialLibraryAsset* library =

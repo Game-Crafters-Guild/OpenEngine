@@ -34,6 +34,45 @@
 	white-space: normal;
 }
 
+/* The program row: a label that wraps starts at the top of the field, not halfway down. */
+.ai-setup-executable-row {
+	align-items: flex-start;
+}
+
+/* The program row's value column: the field, then Find it and Browse... A column too narrow for
+   the field's minimum and both buttons moves the buttons to a second line under the field. */
+.ai-setup-executable-value {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	align-items: center;
+	flex-grow: 1;
+	flex-shrink: 1;
+	flex-basis: 0px;
+	min-width: 0;
+	column-gap: var(--ui_spacing_md);
+	row-gap: var(--ui_spacing_sm);
+}
+
+/* The field takes the column's room, never less than a readable path, and clips its own text.
+   This sheet is attached under the Settings panel, after SettingsPanel.css, so it wins the tie with
+   .settings-row-field's fixed size. */
+.ai-setup-executable-field {
+	flex-grow: 1;
+	flex-shrink: 1;
+	flex-basis: 160px;
+	min-width: 120px;
+	padding-right: 4px;
+	overflow: hidden;
+}
+
+.ai-setup-executable-actions {
+	display: flex;
+	flex-direction: row;
+	flex-shrink: 0;
+	column-gap: var(--ui_spacing_sm);
+}
+
 /* The foldout's plate starts at the content column, as the blocks above it do. */
 .ai-setup-options {
 	margin-top: var(--ui_spacing_md);

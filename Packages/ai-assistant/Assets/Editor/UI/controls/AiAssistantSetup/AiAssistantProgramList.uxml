@@ -1,0 +1,8 @@
+<!-- Find it's result on Settings > AI Assistant (AiAssistantProgramList): a line, the error notice
+     when nothing is found, and the rows, one AiAssistantProgramRow.uxml each, framed as the setup
+     step list frames its rows. The ids are the contract with AiAssistantProgramList.cpp. -->
+<UIElement class="ai-setup-programs">
+  <Label id="AiSetupProgramsLine" class="ai-setup-programs-line" />
+  <InspectorNotice id="AiSetupProgramsNone" kind="error" class="hidden" />
+  <UIElement id="AiSetupProgramsRows" class="setup-step-rows hidden" />
+</UIElement>

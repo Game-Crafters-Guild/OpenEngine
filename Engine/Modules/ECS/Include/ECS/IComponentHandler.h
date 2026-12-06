@@ -22,21 +22,21 @@ class IComponentHandler {
 public:
     virtual ~IComponentHandler() = default;
 
-    // Copy a component between archetypes at given {chunkIndex, indexInChunk} locations.
-    virtual void CopyComponent(Archetype* from, uint16_t fromChunk, uint16_t fromIdx,
-                              Archetype* to, uint16_t toChunk, uint16_t toIdx) = 0;
+    // Copy a component between archetypes at the given locations.
+    virtual void CopyComponent(Archetype* from, EntityLocation fromLocation, Archetype* to, EntityLocation toLocation) = 0;
 
     // Add a component to an entity from serialized data (triggers archetype move).
     virtual void AddComponentFromData(class World* world, EntityHandle entity, std::span<const uint8_t> data) = 0;
 
-    // Remove a component from an entity.
+    // Remove a component from an entity. Refused with an error log while another
+    // component on the entity requires it.
     virtual void RemoveComponent(class World* world, EntityHandle entity) = 0;
 
-    // Serialize a component at {chunkIndex, indexInChunk} to binary data.
-    virtual std::vector<uint8_t> SerializeComponent(Archetype* archetype, uint16_t chunkIdx, uint16_t idxInChunk) = 0;
+    // Serialize a component at `location` to binary data.
+    virtual std::vector<uint8_t> SerializeComponent(Archetype* archetype, EntityLocation location) = 0;
 
     // Get component data as JSON string for debugging.
-    virtual std::string GetComponentAsJson(Archetype* archetype, uint16_t chunkIdx, uint16_t idxInChunk) = 0;
+    virtual std::string GetComponentAsJson(Archetype* archetype, EntityLocation location) = 0;
 
     // Get the component type ID.
     virtual ComponentTypeId GetTypeId() const = 0;

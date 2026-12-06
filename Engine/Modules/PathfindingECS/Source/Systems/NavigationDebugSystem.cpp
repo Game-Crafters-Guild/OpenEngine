@@ -12,6 +12,7 @@
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/PathBuffer.h"
 #include "Pathfinding/PathfindingTypes.h"
+#include "Mathematics/VectorOps.h"
 
 #include <cmath>
 
@@ -21,34 +22,44 @@ namespace GameEngine::PathfindingECS
 namespace
 {
 
-constexpr float32 kPi = 3.14159265358979323846f;
 constexpr uint32 kCircleSegments = 16;
+
+// Meters that the debug drawing floats above what it marks, so that it does not z-fight with it.
+constexpr float32 kGridLift = 0.01f;
+constexpr float32 kNavMeshLift = 0.02f;
+constexpr float32 kPathLift = 0.05f;
+constexpr float32 kAgentCircleLift = 0.05f;
+
+// The four lifted corners of a grid cell, on the cell's minimum and maximum x and z.
+struct CellCorners
+{
+    Mathematics::WorldPosition MinXMinZ;
+    Mathematics::WorldPosition MaxXMinZ;
+    Mathematics::WorldPosition MinXMaxZ;
+    Mathematics::WorldPosition MaxXMaxZ;
+};
+
+// Each corner is the cell's exact center plus its 32-bit offset, added in double.
+CellCorners LiftedCellCorners(const Pathfinding::GridMap& gridMap, uint32 cellX, uint32 cellZ)
+{
+    const Mathematics::WorldPosition center = gridMap.GetSettings().ToWorld(gridMap.CellCenter(cellX, cellZ));
+    const float32 halfCell = gridMap.GetSettings().CellSize * 0.5f;
+    return {center + Mathematics::Vector3(-halfCell, kGridLift, -halfCell),
+            center + Mathematics::Vector3(halfCell, kGridLift, -halfCell),
+            center + Mathematics::Vector3(-halfCell, kGridLift, halfCell),
+            center + Mathematics::Vector3(halfCell, kGridLift, halfCell)};
+}
 
 void AddGridTopologyLines(NavDebugData& debugData,
                           const Pathfinding::GridMap& gridMap,
                           bool showCosts)
 {
     const auto& settings = gridMap.GetSettings();
-    float32 cellSize = settings.CellSize;
 
     for (uint32 cz = 0; cz < settings.Depth; ++cz)
     {
         for (uint32 cx = 0; cx < settings.Width; ++cx)
         {
-            float32 worldX = 0.0f;
-            float32 worldZ = 0.0f;
-            gridMap.CellToWorld(cx, cz, worldX, worldZ);
-
-            float32 height = gridMap.GetCellHeight(cx, cz);
-
-            // Cell corner positions
-            float32 halfCell = cellSize * 0.5f;
-            float32 x0 = worldX - halfCell;
-            float32 x1 = worldX + halfCell;
-            float32 z0 = worldZ - halfCell;
-            float32 z1 = worldZ + halfCell;
-            float32 y = height + 0.01f; // Slight offset to avoid z-fighting
-
             // Determine color based on cell state
             float32 r = 0.0f, g = 0.0f, b = 0.0f, a = 0.5f;
 
@@ -117,54 +128,45 @@ void AddGridTopologyLines(NavDebugData& debugData,
                     drawRight = true;
             }
 
+            const CellCorners corners = LiftedCellCorners(gridMap, cx, cz);
+            const Color color(r, g, b, a);
             if (drawTop)
-                debugData.CachedLines.push_back({x0, y, z0, x1, y, z0, r, g, b, a});
+                debugData.CachedLines.push_back({corners.MinXMinZ, corners.MaxXMinZ, color});
             if (drawBottom)
-                debugData.CachedLines.push_back({x0, y, z1, x1, y, z1, r, g, b, a});
+                debugData.CachedLines.push_back({corners.MinXMaxZ, corners.MaxXMaxZ, color});
             if (drawLeft)
-                debugData.CachedLines.push_back({x0, y, z0, x0, y, z1, r, g, b, a});
+                debugData.CachedLines.push_back({corners.MinXMinZ, corners.MinXMaxZ, color});
             if (drawRight)
-                debugData.CachedLines.push_back({x1, y, z0, x1, y, z1, r, g, b, a});
+                debugData.CachedLines.push_back({corners.MaxXMinZ, corners.MaxXMaxZ, color});
         }
     }
 }
 
-void AddGridReservationLines(NavDebugData& debugData,
-                             const Pathfinding::GridMap& gridMap,
-                             float32 currentTime)
+// Each cell that a walker holds. The movement system ends each step with a sweep of the stamps that expired on its
+// clock, so every stamp left in the grid is live.
+void AddGridReservationLines(NavDebugData& debugData, const Pathfinding::GridMap& gridMap)
 {
     const auto& settings = gridMap.GetSettings();
-    float32 cellSize = settings.CellSize;
 
     for (uint32 cz = 0; cz < settings.Depth; ++cz)
     {
         for (uint32 cx = 0; cx < settings.Width; ++cx)
         {
             Pathfinding::CellReservation reservation = gridMap.GetCellReservation(cx, cz);
-            if (!reservation.IsActive(currentTime))
+            if (reservation.AgentId == 0)
                 continue;
-
-            float32 worldX = 0.0f;
-            float32 worldZ = 0.0f;
-            gridMap.CellToWorld(cx, cz, worldX, worldZ);
-
-            float32 height = gridMap.GetCellHeight(cx, cz);
-            float32 halfCell = cellSize * 0.5f;
-            float32 x0 = worldX - halfCell;
-            float32 x1 = worldX + halfCell;
-            float32 z0 = worldZ - halfCell;
-            float32 z1 = worldZ + halfCell;
-            float32 y = height + 0.01f;
 
             // Body occupancy (bright). Lookahead reservation (dim).
             float32 rr = 1.0f;
             float32 rg = reservation.Occupancy != 0 ? 0.45f : 0.78f;
             float32 rb = reservation.Occupancy != 0 ? 0.0f : 0.2f;
             float32 ra = reservation.Occupancy != 0 ? 0.9f : 0.4f;
-            debugData.DynamicLines.push_back({x0, y, z0, x1, y, z0, rr, rg, rb, ra});
-            debugData.DynamicLines.push_back({x1, y, z0, x1, y, z1, rr, rg, rb, ra});
-            debugData.DynamicLines.push_back({x1, y, z1, x0, y, z1, rr, rg, rb, ra});
-            debugData.DynamicLines.push_back({x0, y, z1, x0, y, z0, rr, rg, rb, ra});
+            const CellCorners corners = LiftedCellCorners(gridMap, cx, cz);
+            const Color color(rr, rg, rb, ra);
+            debugData.DynamicLines.push_back({corners.MinXMinZ, corners.MaxXMinZ, color});
+            debugData.DynamicLines.push_back({corners.MaxXMinZ, corners.MaxXMaxZ, color});
+            debugData.DynamicLines.push_back({corners.MaxXMaxZ, corners.MinXMaxZ, color});
+            debugData.DynamicLines.push_back({corners.MinXMaxZ, corners.MinXMinZ, color});
         }
     }
 }
@@ -179,40 +181,43 @@ void AddPathLines(NavDebugData& debugData,
         return;
 
     // Blue line strip for path
-    constexpr float32 r = 0.0f, g = 0.3f, b = 1.0f, a = 1.0f;
+    constexpr Color kPathColor(0.0f, 0.3f, 1.0f, 1.0f);
+    const Mathematics::Vector3 lift(0.0f, kPathLift, 0.0f);
 
     for (uint32 i = 0; i + 1 < pointCount; ++i)
     {
-        Pathfinding::PathPoint p0 = pathBuffer.GetPoint(pathHandle, i);
-        Pathfinding::PathPoint p1 = pathBuffer.GetPoint(pathHandle, i + 1);
-        float32 yOffset = 0.05f; // Slight lift above ground
-        debugData.DynamicLines.push_back({
-            p0.X, p0.Y + yOffset, p0.Z,
-            p1.X, p1.Y + yOffset, p1.Z,
-            r, g, b, a});
+        debugData.DynamicLines.push_back(
+            {pathBuffer.GetPoint(pathHandle, i) + lift, pathBuffer.GetPoint(pathHandle, i + 1) + lift, kPathColor});
     }
 }
 
+// A circle of `radius` on the XZ plane around the agent's exact position: each point adds its
+// 32-bit offset to the position in double.
 void AddAgentRadiusCircle(NavDebugData& debugData,
-                          float32 posX, float32 posY, float32 posZ,
+                          const Mathematics::WorldPosition& position,
                           float32 radius)
 {
     // Cyan circle on the XZ plane
-    constexpr float32 r = 0.0f, g = 0.8f, b = 0.8f, a = 0.8f;
-    float32 yOffset = posY + 0.05f;
+    constexpr Color kCircleColor(0.0f, 0.8f, 0.8f, 0.8f);
 
     for (uint32 i = 0; i < kCircleSegments; ++i)
     {
-        float32 angle0 = (static_cast<float32>(i) / static_cast<float32>(kCircleSegments)) * 2.0f * kPi;
-        float32 angle1 = (static_cast<float32>(i + 1) / static_cast<float32>(kCircleSegments)) * 2.0f * kPi;
+        float32 angle0 = (static_cast<float32>(i) / static_cast<float32>(kCircleSegments)) * 2.0f * Mathematics::Pi;
+        float32 angle1 = (static_cast<float32>(i + 1) / static_cast<float32>(kCircleSegments)) * 2.0f * Mathematics::Pi;
 
-        float32 x0 = posX + radius * std::cos(angle0);
-        float32 z0 = posZ + radius * std::sin(angle0);
-        float32 x1 = posX + radius * std::cos(angle1);
-        float32 z1 = posZ + radius * std::sin(angle1);
-
-        debugData.DynamicLines.push_back({x0, yOffset, z0, x1, yOffset, z1, r, g, b, a});
+        const Mathematics::Vector3 from(radius * std::cos(angle0), kAgentCircleLift, radius * std::sin(angle0));
+        const Mathematics::Vector3 to(radius * std::cos(angle1), kAgentCircleLift, radius * std::sin(angle1));
+        debugData.DynamicLines.push_back({position + from, position + to, kCircleColor});
     }
+}
+
+// A vertex of the Pathfinding module's debug mesh, lifted. That mesh holds 32-bit world values, so
+// the widening is exact and keeps the module's rounding.
+Mathematics::WorldPosition LiftedNavMeshVertex(const float32* vertices, uint32 index)
+{
+    const float32* vertex = &vertices[static_cast<size_t>(index) * 3];
+    return Mathematics::WorldPosition::FromVector3(
+        Mathematics::Vector3(vertex[0], vertex[1] + kNavMeshLift, vertex[2]));
 }
 
 void AddNavMeshDebugTriangles(NavDebugData& debugData,
@@ -227,7 +232,7 @@ void AddNavMeshDebugTriangles(NavDebugData& debugData,
         return;
 
     // Semi-transparent green triangles
-    constexpr float32 r = 0.0f, g = 0.6f, b = 0.2f, a = 0.3f;
+    constexpr Color kNavMeshColor(0.0f, 0.6f, 0.2f, 0.3f);
 
     for (uint32 i = 0; i < triCount; ++i)
     {
@@ -238,23 +243,18 @@ void AddNavMeshDebugTriangles(NavDebugData& debugData,
         if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount)
             continue;
 
-        float32 yOffset = 0.02f;
-        debugData.CachedTriangles.push_back({
-            verts[i0 * 3 + 0], verts[i0 * 3 + 1] + yOffset, verts[i0 * 3 + 2],
-            verts[i1 * 3 + 0], verts[i1 * 3 + 1] + yOffset, verts[i1 * 3 + 2],
-            verts[i2 * 3 + 0], verts[i2 * 3 + 1] + yOffset, verts[i2 * 3 + 2],
-            r, g, b, a});
+        debugData.CachedTriangles.push_back({LiftedNavMeshVertex(verts, i0), LiftedNavMeshVertex(verts, i1),
+                                             LiftedNavMeshVertex(verts, i2), kNavMeshColor});
     }
 }
 
 } // anonymous namespace
 
-void NavigationDebugSystem::Update(ECS::World& world, float32 deltaTime)
+void NavigationDebugSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 {
     auto* navWorld = NavigationService::TryGet();
     if (!navWorld)
         return;
-    m_Time += deltaTime;
 
     NavDebugData& debugData = NavigationService::GetDebugData();
     debugData.Clear();
@@ -299,21 +299,21 @@ void NavigationDebugSystem::Update(ECS::World& world, float32 deltaTime)
                 // what the cached lines were drawn from.
                 uint64 key = (static_cast<uint64>(source.NavMapGeneration) << 32) | source.NavMapIndex;
                 uint32 currentVersion = gridMap->GetTopologyVersion() + (static_cast<uint32>(source.BakeVersion) << 16);
-                auto it = m_GridVersionCache.find(key);
-                bool needsRegen = (it == m_GridVersionCache.end() ||
-                                   it->second != currentVersion ||
+                const uint32* cachedVersion = m_GridVersionCache.Find(key);
+                bool needsRegen = (!cachedVersion ||
+                                   *cachedVersion != currentVersion ||
                                    m_LastShowCosts != showCellCosts);
 
                 if (needsRegen && (showGrid || showCellCosts))
                 {
                     debugData.ClearCached();
                     AddGridTopologyLines(debugData, *gridMap, showCellCosts);
-                    m_GridVersionCache[key] = currentVersion;
+                    m_GridVersionCache.InsertOrAssign(key, currentVersion);
                 }
 
                 if (showReservations)
                 {
-                    AddGridReservationLines(debugData, *gridMap, m_Time);
+                    AddGridReservationLines(debugData, *gridMap);
                 }
             });
         m_LastShowCosts = showCellCosts;
@@ -343,11 +343,6 @@ void NavigationDebugSystem::Update(ECS::World& world, float32 deltaTime)
                 const Components::NavigationAgentState& state,
                 const Components::WorldTransform& wt)
             {
-                const Mathematics::Vector3 position = wt.GetPosition() - Mathematics::WorldPosition{};
-                float32 posX = position.x;
-                float32 posY = position.y;
-                float32 posZ = position.z;
-
                 if (showPaths)
                 {
                     const Pathfinding::PathStatus status = state.Status;
@@ -360,7 +355,7 @@ void NavigationDebugSystem::Update(ECS::World& world, float32 deltaTime)
 
                 if (showAgentRadii)
                 {
-                    AddAgentRadiusCircle(debugData, posX, posY, posZ, agent.Radius);
+                    AddAgentRadiusCircle(debugData, wt.GetPosition(), agent.Radius);
                 }
             });
     }

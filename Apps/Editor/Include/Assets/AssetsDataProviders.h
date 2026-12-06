@@ -5,9 +5,8 @@
 #include <string>
 #include <cstdint>
 #include <filesystem>
-#include <unordered_map>
-#include <unordered_set>
 #include "AssetCore/GUID.h"
+#include "Types/Types.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/Controls/GridView.h"
 #include "UI/Controls/ListView.h"
@@ -27,8 +26,6 @@ enum class AssetsSearchField
 class SmartFolderManager;
 class AssetRegistry;
 struct SmartFolder;
-
-// Simple providers; Tree still stubbed, Grid now reads real filesystem data
 
 class AssetsTreeDataProvider : public TreeChangeTrackingProvider {
 public:
@@ -101,10 +98,10 @@ private:
     std::vector<TreeId> m_Roots;
     std::filesystem::path m_RootDir;
     TreeId m_NextId = 1;
-    mutable std::unordered_set<TreeId> m_Populated; // which nodes have had children materialized
+    mutable FastHashSet<TreeId> m_Populated; // which nodes have had children materialized
     // Fast lookup maps
-    std::unordered_map<TreeId, size_t> m_IndexById;
-    std::unordered_map<std::string, TreeId> m_IdByPath;
+    FastHashMap<TreeId, size_t> m_IndexById;
+    FastHashMap<std::string, TreeId> m_IdByPath;
     
     // Smart folders
     SmartFolderManager* m_SmartFolderManager = nullptr;
@@ -270,22 +267,22 @@ private:
     // Append phantom rows for missing-asset references whose authored path's
     // parent directory matches m_CurrentDir. Called from ApplyDirectoryScan after
     // the filesystem walk; safe to call with no tracker bound (no-op).
-    void InjectPhantomsForCurrentDir(std::unordered_set<GridId>& usedIds);
+    void InjectPhantomsForCurrentDir(FastHashSet<GridId>& usedIds);
     void ApplyFilter();
     static void IndexItemForSearch(Item& item, const TagSortKeyResolver& tags);
     void BuildProjectSearchSnapshot();
     void InvalidateProjectSearchSnapshot();
     static void LoadSearchFilesystemSupplement(const std::filesystem::path& dir,
-                                               const std::unordered_set<std::string>& registeredPaths,
+                                               const FastHashSet<std::string>& registeredPaths,
                                                const TagSortKeyResolver& tags,
                                                std::vector<Item>& outDirs,
                                                std::vector<Item>& outFiles,
-                                               std::unordered_set<GridId>& usedIds);
+                                               FastHashSet<GridId>& usedIds);
     std::vector<Item> m_Items;
     std::vector<Item> m_AllItems;
     std::vector<Item> m_ProjectSearchItems;
-    std::unordered_map<GridId, size_t> m_IndexById;
-    std::unordered_map<std::string, GridId> m_IdByPath;
+    FastHashMap<GridId, size_t> m_IndexById;
+    FastHashMap<std::string, GridId> m_IdByPath;
     SortDescriptor m_Sort{}; GroupDescriptor m_Group{};
     std::filesystem::path m_CurrentDir;
     std::filesystem::path m_RootLimit;

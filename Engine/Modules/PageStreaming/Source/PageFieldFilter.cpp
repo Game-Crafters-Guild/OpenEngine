@@ -22,6 +22,13 @@ constexpr uint32 kWeightSum = 255u;
 
 using Taps = FilterTaps;
 
+// The tent across a row at coarser sample `i`: [1 2 1] / 4 over the finer samples 2i - 1, 2i, 2i + 1.
+float32 TentAcross(const float32* row, uint32 i, uint32 width)
+{
+    const int64 center = 2 * static_cast<int64>(i);
+    return 0.25f * row[ClampIndex(center - 1, width)] + 0.5f * row[ClampIndex(center, width)] +
+           0.25f * row[ClampIndex(center + 1, width)];
+}
 
 uint8 ToByte(float32 unit)
 {
@@ -130,6 +137,13 @@ void FilterCoarserTexel(PageFieldFilter filter, const FilterTaps& taps, uint32 t
     case PageFieldFilter::HeightTent:
         break;
     }
+}
+
+void HeightTentRow(const HeightTentRows& rows, uint32 finerWidth, float32* out, uint32 width)
+{
+    for (uint32 i = 0; i < width; ++i)
+        out[i] = 0.25f * TentAcross(rows[0], i, finerWidth) + 0.5f * TentAcross(rows[1], i, finerWidth) +
+                 0.25f * TentAcross(rows[2], i, finerWidth);
 }
 
 } // namespace GameEngine::PageStreaming

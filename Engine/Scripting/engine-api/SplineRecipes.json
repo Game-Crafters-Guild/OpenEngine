@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "SplineRecipes",
-  "hash": "0xe32c85c1a9c247d5",
+  "hash": "0xc5ccdfbdac0a2dda",
   "constants": [],
   "enums": [
     {
@@ -121,7 +121,7 @@
       "header": "SplineRecipes/SplineRecipesScriptApi.h",
       "line": 37,
       "doc": "A recipe entity and its build state.",
-      "size": 8,
+      "size": 12,
       "align": 4,
       "fields": [
         {
@@ -133,7 +133,7 @@
           "name": "State",
           "kind": "Enum",
           "type": "SplineRecipes.BuildState",
-          "offset": 4,
+          "offset": 8,
           "default": "Pending"
         }
       ]

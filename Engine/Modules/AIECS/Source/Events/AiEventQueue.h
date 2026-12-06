@@ -10,9 +10,9 @@
 namespace GameEngine::AIECS
 {
 
-/// The AI events of one world. Only the main thread changes it: game code and AiApplySystem post, AiTickSystem
-/// delivers, and AiDecideSystem sets the keep ticks. AiDecideSystem reads the deliveries while no other system
-/// runs. The world owns it: it stays until the world is gone and a queue is made for another world.
+/// The AI events of one world, changed on the main thread only: posts, AiTickSystem's delivery, the keep ticks. It
+/// stays until the world is gone; a world clear or snapshot restore drops its events (DropEventsOfAnEarlierReset).
+/// AiDecideSystem reads the deliveries while no other system runs.
 class AiEventQueue
 {
 public:
@@ -34,6 +34,9 @@ public:
         std::vector<std::pair<ECS::EntityHandle, uint32>> ByTarget;
     };
 
+    /// Drops every posted and delivered event when `resetGeneration` (World::GetLifecycleResetGeneration) is not the
+    /// one of the last call: a world clear or a snapshot restore ends the events of the world before it.
+    void DropEventsOfAnEarlierReset(uint64 resetGeneration);
     /// Adds an event for the next delivery after its tick.
     void Post(const AiEvent& event) { m_Pending.push_back(event); }
     /// Sets the AI ticks that a delivered event stays after its tick: the largest cadence of the world's agents,
@@ -51,6 +54,7 @@ private:
     // Dropped deliveries, kept for their memory.
     std::vector<Delivery> m_Spare;
     uint32 m_KeepTicks = 1;
+    uint64 m_ResetGeneration = 0;
 };
 
 } // namespace GameEngine::AIECS

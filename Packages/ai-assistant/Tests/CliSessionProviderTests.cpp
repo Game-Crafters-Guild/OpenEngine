@@ -1,5 +1,7 @@
+#include "PromptFiles/PromptFiles.h"
 #include "Providers/CancelToken.h"
 #include "Providers/ClaudeSessionProvider.h"
+#include "Providers/ClaudeUserContent.h"
 #include "Providers/CodexSessionProvider.h"
 #include "RecordingTurnEvents.h"
 #include "ScopedEnvironmentVariable.h"
@@ -9,9 +11,15 @@
 
 #include <gtest/gtest.h>
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -318,15 +326,27 @@ TEST(CliSessionProviderTests, ACliThatExitsBeforeItsResultFailsTheTurnWithItsMes
     EXPECT_EQ(events.Result.Text, "partial");
 }
 
-TEST(CliSessionProviderTests, AnOverlongLineFailsTheTurnWithItsMessage)
+// The program echoes each tool result, so a long line in a turn that completes leaves the reply
+// whole, with no note, and goes to the log; a turn whose end never arrived still fails.
+TEST(CliSessionProviderTests, AnOverlongLineIsLoggedForACompletedTurnAndFailsOneThatDidNotEnd)
 {
-    ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "overlong");
     ClaudeSessionProvider provider(FakeCli(), {});
-    RecordingTurnEvents events;
     CancelToken cancel;
-
+    {
+        std::vector<std::string> lines;
+        ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "overlong");
+        RecordingTurnEvents events;
+        {
+            const TestLog::ScopedLogCapture capture(&lines);
+            provider.RunTurn(Request("hello"), events, cancel);
+        }
+        EXPECT_EQ(events.Result.Outcome, TurnOutcome::Succeeded) << events.Result.Error;
+        EXPECT_TRUE(events.Result.Note.empty()) << events.Result.Note;
+        EXPECT_EQ(TestLog::CountLinesContaining(lines, "Claude Code printed 1 line(s) longer than 1048576 bytes"), 1u);
+    }
+    ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "overlong-unfinished");
+    RecordingTurnEvents events;
     provider.RunTurn(Request("hello"), events, cancel);
-
     EXPECT_EQ(events.Result.Outcome, TurnOutcome::Failed);
     EXPECT_EQ(events.Result.Error, "The reply exceeded 1 MiB in one line, so it could not be read whole.");
 }
@@ -345,7 +365,8 @@ TEST(CliSessionProviderTests, AClaudeOlderThanTheFloorIsRefusedWithTheFix)
     EXPECT_EQ(events.Result.Outcome, TurnOutcome::Failed);
     EXPECT_TRUE(events.Result.NotReady);
     EXPECT_EQ(events.Result.Error, "Claude Code 2.1.200 at " + FakeCli() +
-                                       ". Claude Code 2.1.259 or later is required: run \"claude update\".");
+                                       ". Needs Claude Code 2.1.259 or later. Run \"claude update\" in a "
+                                       "terminal, then send the prompt again.");
 }
 
 // Issue #6287: a program that prints nothing and exits 0 (the desktop app picked by
@@ -381,6 +402,20 @@ TEST(CliSessionProviderTests, AMissingExecutableIsRefusedWithTheFix)
     EXPECT_EQ(events.Result.Error.find("set its path"), std::string::npos) << events.Result.Error;
 }
 
+#if defined(_WIN32)
+// The panel's look at open finds a bare name typed with or without ".exe", and starts nothing.
+TEST(CliSessionProviderTests, TheLookAtOpenFindsABareNameWithOrWithoutItsExtension)
+{
+    const std::vector<std::filesystem::path> folders = {TestDirectory()};
+    for (const char* name : {"FakeAgentCli", "FakeAgentCli.exe", "FAKEAGENTCLI.EXE"})
+    {
+        const ClaudeSessionProvider provider(name, {});
+        const std::optional<SetupStep> problem = provider.FindSetupProblemWithoutRunning(folders);
+        EXPECT_FALSE(problem.has_value()) << name << ": " << (problem ? problem->Found : std::string());
+    }
+}
+#endif
+
 // Only Windows runs .cmd and .bat files through cmd.exe; elsewhere the name is an ordinary file's.
 TEST(CliSessionProviderTests, ACommandScriptIsRefusedWithTheFixOnlyOnWindows)
 {
@@ -410,7 +445,8 @@ TEST(CliSessionProviderTests, TheCodexFixNamesTheProgramToPickAndWhereToGetIt)
     ASSERT_FALSE(page.Steps.empty());
     ASSERT_FALSE(panel.Steps.empty());
     EXPECT_EQ(page.Steps[0].Fix,
-              "Click Browse to pick " + kCodexToPick + ", or install the Codex CLI from github.com/openai/codex.");
+              "Click Find it or Browse to pick " + kCodexToPick +
+                  ", or install the Codex CLI from github.com/openai/codex.");
     EXPECT_EQ(panel.Steps[0].Fix, "The Codex executable field is in Settings > AI Assistant: pick " + kCodexToPick +
                                       " there, or install the Codex CLI from github.com/openai/codex.");
 }
@@ -471,7 +507,7 @@ TEST(CliSessionProviderTests, CheckSetupFailsAProgramThatPrintsNothingAndLeavesT
     EXPECT_EQ(program.Found,
               "This program is not Claude Code: " + FakeCli() + " answered nothing when asked for its version.");
     EXPECT_EQ(program.ExitCode, 0);
-    EXPECT_EQ(program.Fix.rfind("Click Browse", 0), 0u) << program.Fix;
+    EXPECT_EQ(program.Fix.rfind("Click Find it or Browse", 0), 0u) << program.Fix;
     EXPECT_NE(program.Fix.find("The Claude desktop app is a different program"), std::string::npos) << program.Fix;
     EXPECT_EQ(status.Steps[1].State, SetupStepState::Waiting);
     EXPECT_FALSE(status.Ready());
@@ -520,7 +556,7 @@ TEST(CliSessionProviderTests, CheckSetupFailsAClaudeBelowTheMinimumAndPassesOneA
         ASSERT_EQ(status.Steps.size(), 2u);
         EXPECT_EQ(status.Steps[0].State, SetupStepState::Failed);
         EXPECT_EQ(status.Steps[0].FirstOutput, "2.1.258 (Claude Code)");
-        EXPECT_NE(status.Steps[0].Fix.find("run \"claude update\""), std::string::npos) << status.Steps[0].Fix;
+        EXPECT_EQ(status.Steps[0].Fix, "Run \"claude update\" in a terminal, then click Check again.");
         EXPECT_EQ(status.Steps[1].State, SetupStepState::Waiting);
     }
     {
@@ -550,6 +586,36 @@ TEST(CliSessionProviderTests, CheckSetupFailsALoggedOutClaudeWithTheLoginCommand
     EXPECT_EQ(status.FirstProblem(), &status.Steps[1]);
 }
 
+// The panel's setup notice has a Check of its own, so its login fix names it; a refused prompt
+// names the next prompt.
+TEST(CliSessionProviderTests, TheLoginFixNamesTheCheckOfThePlaceItShowsIn)
+{
+    ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "logged-out");
+    const CancelToken cancel;
+
+    const SetupStatus notice = ClaudeSessionProvider(FakeCli(), {}).CheckSetup(cancel, SetupSurface::PanelNotice, {});
+    const SetupStatus reply = ClaudeSessionProvider(FakeCli(), {}).CheckSetup(cancel, SetupSurface::Panel, {});
+
+    ASSERT_EQ(notice.Steps.size(), 2u);
+    ASSERT_EQ(reply.Steps.size(), 2u);
+    EXPECT_EQ(notice.Steps[1].Fix, "Run \"claude auth login\" in a terminal, then click Check.");
+    EXPECT_EQ(reply.Steps[1].Fix, "Run \"claude auth login\" in a terminal, then send the prompt again.");
+}
+
+// The panel's notice offers Set up... and Check: its fix for a missing program names both.
+TEST(CliSessionProviderTests, TheNoticesFixForAMissingProgramNamesSetUpAndCheck)
+{
+    const std::string missing = (TestDirectory() / "NoSuchAgentCli.exe").string();
+    const CancelToken cancel;
+
+    const SetupStatus status = ClaudeSessionProvider(missing, {}).CheckSetup(cancel, SetupSurface::PanelNotice, {});
+
+    ASSERT_FALSE(status.Steps.empty());
+    EXPECT_EQ(status.Steps[0].Found, "Claude Code is not at " + missing + ".");
+    EXPECT_EQ(status.Steps[0].Fix,
+              "Click Set up to find it, or install it from claude.com/claude-code, then click Check.");
+}
+
 TEST(CliSessionProviderTests, CheckSetupNamesTheInstallForAMissingExecutableAndNotThePageItIsOn)
 {
     const std::string missing = (TestDirectory() / "NoSuchAgentCli.exe").string();
@@ -560,8 +626,9 @@ TEST(CliSessionProviderTests, CheckSetupNamesTheInstallForAMissingExecutableAndN
     ASSERT_EQ(status.Steps.size(), 2u);
     const SetupStep& program = status.Steps[0];
     EXPECT_EQ(program.State, SetupStepState::Failed);
-    EXPECT_EQ(program.Found, "Could not start Claude Code at " + missing + ".");
-    EXPECT_EQ(program.Fix, "Click Browse to pick " + kClaudeToPick + ", or install it from claude.com/claude-code.");
+    EXPECT_EQ(program.Found, "Claude Code is not at " + missing + ".");
+    EXPECT_EQ(program.Fix,
+              "Click Find it or Browse to pick " + kClaudeToPick + ", or install it from claude.com/claude-code.");
     EXPECT_EQ(program.Found.find("Settings"), std::string::npos);
     EXPECT_EQ(status.Steps[1].State, SetupStepState::Waiting);
 }
@@ -597,8 +664,8 @@ TEST(CliSessionProviderTests, AMissingProgramUnderTheDesktopAppFolderGetsTheDesk
     ASSERT_EQ(status.Steps.size(), 2u);
     const SetupStep& program = status.Steps[0];
     EXPECT_EQ(program.State, SetupStepState::Failed);
-    EXPECT_EQ(program.Found, "Could not start Claude Code at " + missing + ".");
-    EXPECT_EQ(program.Fix, "Click Browse to pick " + kClaudeToPick +
+    EXPECT_EQ(program.Found, "Claude Code is not at " + missing + ".");
+    EXPECT_EQ(program.Fix, "Click Find it or Browse to pick " + kClaudeToPick +
                                ", or install it from claude.com/claude-code. The Claude desktop app is a different "
                                "program: it cannot run the editor's AI Assistant.");
 }
@@ -680,5 +747,209 @@ TEST(CliSessionProviderTests, CodexMessagesAroundACommandAreSeparatedByAParagrap
                                                "finished:" + reply};
     EXPECT_EQ(events.Log, expected);
     EXPECT_EQ(events.Result.Text, reply);
+}
+
+namespace
+{
+// The content of the one stream-json message a Claude session's turn writes on stdin.
+nlohmann::json SessionContent(const ClaudeSessionProvider& provider, const AgentTurnRequest& request)
+{
+    return nlohmann::json::parse(provider.TurnInput(request))["message"]["content"];
+}
+} // namespace
+
+// A text block just before each image names it, so that the model can tell which file it sees.
+TEST(CliSessionProviderTests, AClaudeTurnWithImagesSendsOneStreamJsonMessageOnStdin)
+{
+    const ClaudeSessionProvider provider("claude", {});
+    const std::vector<PromptFile> images = {PromptImage("map.png", "Maps/map.png", "PNG!")};
+    AgentTurnRequest request = Request("What is on this map?");
+    EXPECT_EQ(provider.TurnInput(request), "What is on this map?") << "a turn without images sends its text";
+    request.Images = images;
+
+    const std::vector<std::string> arguments = provider.TurnArguments(request);
+    const auto format = std::find(arguments.begin(), arguments.end(), "--input-format");
+    ASSERT_NE(format, arguments.end());
+    ASSERT_NE(format + 1, arguments.end());
+    EXPECT_EQ(*(format + 1), "stream-json");
+
+    const std::string input = provider.TurnInput(request);
+    ASSERT_FALSE(input.empty());
+    EXPECT_EQ(input.back(), '\n');
+    EXPECT_EQ(input.find('\n'), input.size() - 1) << "the CLI reads one message a line";
+    const nlohmann::json message = nlohmann::json::parse(input);
+    EXPECT_EQ(message["type"], "user");
+    const nlohmann::json& content = message["message"]["content"];
+    ASSERT_EQ(content.size(), 3u);
+    EXPECT_EQ(content[0]["type"], "text");
+    EXPECT_EQ(content[0]["text"], "<image name=\"map.png\" path=\"Maps/map.png\" />");
+    EXPECT_EQ(content[1]["type"], "image");
+    EXPECT_EQ(content[1]["source"]["data"], "UE5HIQ==");
+    EXPECT_EQ(content[2]["text"], "What is on this map?");
+    EXPECT_TRUE(provider.Capabilities().SendsImages);
+    const auto tools = std::find(arguments.begin(), arguments.end(), "--tools");
+    ASSERT_NE(tools, arguments.end());
+    ASSERT_NE(tools + 1, arguments.end());
+    EXPECT_EQ(*(tools + 1), "") << "an image from outside the project needs no tool";
+    EXPECT_EQ(std::find(arguments.begin(), arguments.end(), "--permission-mode"), arguments.end())
+        << "a turn without a file tool needs no read bound";
+    EXPECT_EQ(std::find(arguments.begin(), arguments.end(), "--settings"), arguments.end());
+}
+
+namespace
+{
+// A folder of the test's own under the system temp folder, named for the test and removed when
+// the test ends, however it ends.
+struct ScopedTestFolder
+{
+    ScopedTestFolder()
+        : Path(std::filesystem::temp_directory_path() / "ai-cli-session-tests" /
+               ::testing::UnitTest::GetInstance()->current_test_info()->name())
+    {
+        std::filesystem::remove_all(Path);
+        std::filesystem::create_directories(Path);
+    }
+    ~ScopedTestFolder()
+    {
+        std::error_code ignored;
+        std::filesystem::remove_all(Path, ignored);
+    }
+    ScopedTestFolder(const ScopedTestFolder&) = delete;
+    ScopedTestFolder& operator=(const ScopedTestFolder&) = delete;
+
+    const std::filesystem::path Path;
+};
+
+// The value that follows `flag` in `arguments`; empty when the flag is not there.
+std::string FlagValue(const std::vector<std::string>& arguments, std::string_view flag)
+{
+    const auto found = std::find(arguments.begin(), arguments.end(), flag);
+    return found == arguments.end() || found + 1 == arguments.end() ? std::string() : *(found + 1);
+}
+} // namespace
+
+// An image of the project goes as its tag alone, and the session gets its Read tool and the line
+// that tells the model to open the image; an image from outside the project still goes as bytes.
+TEST(CliSessionProviderTests, AClaudeTurnNamesAProjectImageByItsPathAndOpensItWithRead)
+{
+    const ClaudeSessionProvider provider("claude", {});
+    std::vector<PromptFile> images = {PromptImage("map.png", "Maps/map.png", "PNG!"),
+                                      PromptImage("south.png", "south.png", "S")};
+    images[0].InProject = true;
+    AgentTurnRequest request = Request("Compare them.");
+    request.SystemPrompt = "Be brief.";
+    request.Images = images;
+
+    const nlohmann::json content = SessionContent(provider, request);
+    ASSERT_EQ(content.size(), 4u);
+    EXPECT_EQ(content[0]["text"], "<image name=\"map.png\" path=\"Maps/map.png\" />");
+    EXPECT_EQ(content[1]["text"], "<image name=\"south.png\" path=\"south.png\" />") << "no bytes follow map.png";
+    EXPECT_EQ(content[2]["source"]["data"], "Uw==");
+    EXPECT_EQ(content[3]["text"], "Compare them.");
+
+    const std::vector<std::string> arguments = provider.TurnArguments(request);
+    EXPECT_EQ(FlagValue(arguments, "--tools"), "Read");
+    EXPECT_EQ(FlagValue(arguments, "--permission-prompts"), "none");
+    // The read bound: every call that would prompt is denied, and the file tools refuse reads
+    // outside the working folders whatever the program's own settings allow.
+    EXPECT_EQ(FlagValue(arguments, "--permission-mode"), "dontAsk");
+    const nlohmann::json settings = nlohmann::json::parse(FlagValue(arguments, "--settings"), nullptr, false);
+    EXPECT_EQ(settings, nlohmann::json::parse(R"({"permissions":{"blockReadsOutsideWorkingDirectories":true}})"));
+    EXPECT_EQ(FlagValue(arguments, "--append-system-prompt"),
+              "Be brief. An <image> tag that no image follows names an image file in the project by its path: open "
+              "it with the Read tool to see it before you answer.");
+}
+
+// Before the program starts, a project image's file must still hold what was added; the turn that
+// it fails names the file and the fix, and the program never runs.
+TEST(CliSessionProviderTests, AClaudeTurnWhoseProjectImageChangedFailsByNameBeforeTheProgramRuns)
+{
+    const ScopedTestFolder folder;
+    const std::filesystem::path& project = folder.Path;
+    std::filesystem::create_directories(project / "Maps");
+    std::ofstream(project / "Maps" / "map.png", std::ios::binary) << "PNG?";
+    ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "echo");
+    ClaudeSessionProvider provider(FakeCli(), project);
+    std::vector<PromptFile> images = {PromptImage("map.png", "Maps/map.png", "PNG!")};
+    images[0].InProject = true;
+    AgentTurnRequest request = Request("What is on this map?");
+    request.Images = images;
+    RecordingTurnEvents events;
+    CancelToken cancel;
+
+    provider.RunTurn(request, events, cancel);
+    EXPECT_EQ(events.Result.Outcome, TurnOutcome::Failed);
+    EXPECT_EQ(events.Result.Error, "map.png changed after it was added. Remove it and add it again, so that the "
+                                   "prompt sends what the file holds now.");
+    EXPECT_TRUE(events.Result.Text.empty()) << "the program did not run";
+
+    std::ofstream(project / "Maps" / "map.png", std::ios::binary) << "PNG!";
+    RecordingTurnEvents sent;
+    provider.RunTurn(request, sent, cancel);
+    EXPECT_EQ(sent.Result.Outcome, TurnOutcome::Succeeded) << sent.Result.Error;
+    EXPECT_EQ(sent.Result.Text.find("UE5HIQ"), std::string::npos) << "no image bytes on stdin: " << sent.Result.Text;
+}
+
+// Each image follows its own name, in the order of the prompt's files.
+TEST(CliSessionProviderTests, AClaudeTurnWithTwoImagesNamesEachJustBeforeItInOrder)
+{
+    const ClaudeSessionProvider provider("claude", {});
+    const std::vector<PromptFile> images = {PromptImage("north.png", "Maps/north.png", "N"),
+                                            PromptImage("south.png", "south.png", "S")};
+    AgentTurnRequest request = Request("Compare them.");
+    request.Images = images;
+
+    const nlohmann::json content = SessionContent(provider, request);
+    ASSERT_EQ(content.size(), 5u);
+    EXPECT_EQ(content[0]["text"], "<image name=\"north.png\" path=\"Maps/north.png\" />");
+    EXPECT_EQ(content[1]["source"]["data"], "Tg==");
+    EXPECT_EQ(content[2]["text"], "<image name=\"south.png\" path=\"south.png\" />");
+    EXPECT_EQ(content[3]["source"]["data"], "Uw==");
+    EXPECT_EQ(content[4]["text"], "Compare them.");
+}
+
+// A text file travels in its `<file>` block in the prompt's text; the image beside it is named
+// by its own tag, so the model has both names.
+TEST(CliSessionProviderTests, AClaudeTurnWithAnImageAndATextFileNamesBoth)
+{
+    const ClaudeSessionProvider provider("claude", {});
+    PromptFile notes;
+    notes.Name = "notes.md";
+    notes.BlockPath = "Docs/notes.md";
+    notes.Kind = PromptFileKind::Text;
+    notes.Bytes = "north road";
+    const std::vector<PromptFile> textFiles = {notes};
+    const std::vector<PromptFile> images = {PromptImage("shot.png", "Shots/shot.png", "PNG!")};
+    AgentTurnRequest request = Request("What is in both files?\n\n" + PromptFiles::Blocks(textFiles));
+    request.Images = images;
+
+    const nlohmann::json content = SessionContent(provider, request);
+    ASSERT_EQ(content.size(), 3u);
+    EXPECT_EQ(content[0]["text"], "<image name=\"shot.png\" path=\"Shots/shot.png\" />");
+    EXPECT_EQ(content[1]["type"], "image");
+    EXPECT_EQ(content[2]["text"], "What is in both files?\n\n<file name=\"notes.md\" path=\"Docs/notes.md\">\n"
+                                  "north road\n</file>");
+}
+
+// Claude Code sends the stdin message to the Claude API: a message over the API's request limit
+// fails before the program starts, and one at the limit goes.
+TEST(CliSessionProviderTests, AClaudeTurnOverTheApisRequestLimitFailsWithTheFixBeforeTheProgramRuns)
+{
+    const ClaudeSessionProvider provider("claude", {});
+    const AgentTurnRequest request = Request("hello");
+    std::string input(kMaxClaudeRequestBytes, 'a');
+    EXPECT_TRUE(provider.TurnRefusal(request, input).empty());
+    input.push_back('a');
+    EXPECT_EQ(provider.TurnRefusal(request, input),
+              "This prompt is 128 MB once encoded; the Claude API takes at most 128 MB in one request. Remove an "
+              "image, or save the images in the project, where Claude (Subscription) opens them itself, then send "
+              "it again.");
+}
+
+TEST(CliSessionProviderTests, ACodexSessionDoesNotSendImages)
+{
+    const CodexSessionProvider provider("codex", "C:/Project");
+    EXPECT_FALSE(provider.Capabilities().SendsImages);
+    EXPECT_FALSE(provider.Capabilities().OpensProjectImages);
 }
 } // namespace GameEngine

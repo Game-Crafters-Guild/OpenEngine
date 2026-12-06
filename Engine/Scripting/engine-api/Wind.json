@@ -1,0 +1,80 @@
+{
+  "format": 1,
+  "name": "Wind",
+  "hash": "0x736bd7bd4219b54b",
+  "constants": [],
+  "enums": [],
+  "events": [],
+  "functions": [
+    {
+      "id": "Wind.SampleMean",
+      "name": "SampleMean",
+      "cpp": "GameEngine::WindECS::Script::SampleMean",
+      "header": "WindECS/WindScriptApi.h",
+      "line": 36,
+      "doc": "The steady wind at a point, without the gust, and how gusty the air is there. Use it for what follows the wind slowly: the sound of the wind, a weather display, the sea.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Record",
+        "type": "Wind.WindSample"
+      },
+      "params": [
+        {
+          "name": "point",
+          "kind": "WorldPosition"
+        }
+      ]
+    },
+    {
+      "id": "Wind.SampleNow",
+      "name": "SampleNow",
+      "cpp": "GameEngine::WindECS::Script::SampleNow",
+      "header": "WindECS/WindScriptApi.h",
+      "line": 31,
+      "doc": "The wind at a point now, in meters per second in world axes: the scene's wind at the point's height with the gust of this moment. Use it for what the wind pushes: a sail, a flag, smoke, a thrown object.",
+      "thread": "engine",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Vec3"
+      },
+      "params": [
+        {
+          "name": "point",
+          "kind": "WorldPosition"
+        }
+      ]
+    }
+  ],
+  "handles": [],
+  "records": [
+    {
+      "id": "Wind.WindSample",
+      "name": "WindSample",
+      "cpp": "GameEngine::WindECS::Script::WindSample",
+      "header": "WindECS/WindScriptApi.h",
+      "line": 20,
+      "doc": "The steady wind at a point and how gusty the air is there.",
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {
+          "name": "Velocity",
+          "kind": "Vec3",
+          "offset": 0,
+          "default": [
+            "0",
+            "0",
+            "0"
+          ]
+        },
+        {
+          "name": "Gustiness",
+          "kind": "Float",
+          "offset": 12,
+          "default": "0"
+        }
+      ]
+    }
+  ]
+}

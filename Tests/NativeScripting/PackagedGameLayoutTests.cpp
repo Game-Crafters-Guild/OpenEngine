@@ -4,6 +4,7 @@
 // place that turns a detected layout into the ScriptsConfig the Player installs
 // before engine init. Tested against fake staged dirs.
 
+#include "Engine/Build/GameConfig.h"
 #include "Engine/Build/PackagedGameLayout.h"
 
 #include <gtest/gtest.h>
@@ -60,7 +61,7 @@ TEST(PackagedGameLayout, FullStagedFootprintDetectsPackaged)
     fx.StagePackagedGame();
 
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll");
+        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll", {});
     EXPECT_TRUE(layout.IsPackaged);
     EXPECT_EQ(layout.ContentRoot, fx.Root);
     EXPECT_EQ(layout.PrebuiltScriptAssembly,
@@ -75,7 +76,7 @@ TEST(PackagedGameLayout, GameConfigAloneIsNotPackaged)
     LayoutFixture fx("ge_pkglayout_config_only");
     WriteFile(fx.Root / "game.config", "{}");
 
-    EXPECT_FALSE(DetectPackagedGameLayout(fx.Root, "").IsPackaged);
+    EXPECT_FALSE(DetectPackagedGameLayout(fx.Root, "", {}).IsPackaged);
 }
 
 TEST(PackagedGameLayout, AssetManifestAloneIsNotPackaged)
@@ -83,7 +84,7 @@ TEST(PackagedGameLayout, AssetManifestAloneIsNotPackaged)
     LayoutFixture fx("ge_pkglayout_manifest_only");
     WriteFile(fx.Root / "Assets" / ".assetmanifest", "");
 
-    EXPECT_FALSE(DetectPackagedGameLayout(fx.Root, "").IsPackaged);
+    EXPECT_FALSE(DetectPackagedGameLayout(fx.Root, "", {}).IsPackaged);
 }
 
 TEST(PackagedGameLayout, MissingConfiguredAssemblyIsResolvedButFlaggedMissing)
@@ -95,11 +96,27 @@ TEST(PackagedGameLayout, MissingConfiguredAssemblyIsResolvedButFlaggedMissing)
     WriteFile(fx.Root / "Assets" / ".assetmanifest", "");
 
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll");
+        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll", {});
     EXPECT_TRUE(layout.IsPackaged);
     EXPECT_EQ(layout.PrebuiltScriptAssembly,
               (fx.Root / "Managed" / "GameEngine.Scripts.dll").lexically_normal());
     EXPECT_FALSE(layout.PrebuiltScriptAssemblyExists);
+}
+
+TEST(PackagedGameLayout, GameConfigThatNamesNoAssemblyResolvesNone)
+{
+    // A game with no C# scripts names no scriptAssemblyPath, or has no game.config at all.
+    // The layout then holds no assembly, so the Player does not report a missing one.
+    LayoutFixture fx("ge_pkglayout_no_assembly_named");
+    WriteFile(fx.Root / "game.config", "{}");
+
+    for (const fs::path& configPath : {fx.Root / "game.config", fx.Root / "absent.config"})
+    {
+        const GameConfig config = LoadGameConfig(configPath);
+        EXPECT_TRUE(config.scriptAssemblyPath.empty()) << configPath.string();
+        const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root, config.scriptAssemblyPath, {});
+        EXPECT_TRUE(layout.PrebuiltScriptAssembly.empty()) << configPath.string();
+    }
 }
 
 TEST(PackagedGameLayout, AbsoluteScriptAssemblyPathIsKeptVerbatim)
@@ -109,7 +126,7 @@ TEST(PackagedGameLayout, AbsoluteScriptAssemblyPathIsKeptVerbatim)
     WriteFile(absDll, "fake assembly");
 
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, absDll.generic_string());
+        DetectPackagedGameLayout(fx.Root, absDll.generic_string(), {});
     EXPECT_EQ(layout.PrebuiltScriptAssembly, absDll.lexically_normal());
     EXPECT_TRUE(layout.PrebuiltScriptAssemblyExists);
 }
@@ -119,7 +136,7 @@ TEST(PackagedGameLayout, PlayerConfigPackagedWithScripts)
     LayoutFixture fx("ge_pkglayout_cfg_scripts");
     fx.StagePackagedGame();
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll");
+        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll", {});
 
     const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/false);
     EXPECT_TRUE(config.packagedMode);
@@ -140,7 +157,7 @@ TEST(PackagedGameLayout, PlayerConfigPackagedWithMissingAssemblyKeepsClrOff)
     WriteFile(fx.Root / "game.config", "{}");
     WriteFile(fx.Root / "Assets" / ".assetmanifest", "");
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll");
+        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll", {});
 
     const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/false);
     EXPECT_TRUE(config.packagedMode);
@@ -153,7 +170,7 @@ TEST(PackagedGameLayout, PlayerConfigNativeAotDisablesClrEvenWithStagedAssembly)
     LayoutFixture fx("ge_pkglayout_cfg_aot");
     fx.StagePackagedGame();
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll");
+        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll", {});
 
     const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/true);
     EXPECT_TRUE(config.disableClr);
@@ -163,12 +180,108 @@ TEST(PackagedGameLayout, PlayerConfigNativeAotDisablesClrEvenWithStagedAssembly)
 TEST(PackagedGameLayout, PlayerConfigDevRunWithoutScriptsDisablesClr)
 {
     LayoutFixture fx("ge_pkglayout_cfg_dev");
-    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root, "");
+    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root, "", {});
 
     const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/false);
     EXPECT_FALSE(config.packagedMode);
     EXPECT_TRUE(config.disableClr);
     EXPECT_TRUE(config.prebuiltAssemblyPath.empty());
+}
+
+// A development run: --asset-root names <project>/Assets, and the editor compiled the
+// project's scripts into <project>/ScriptAssemblies.
+TEST(PackagedGameLayout, DevelopmentRunLoadsTheAssemblyTheEditorBuiltForTheProject)
+{
+    LayoutFixture fx("ge_pkglayout_dev_project_built");
+    const fs::path project = fx.Root / "MyGame";
+    const fs::path built = project / "ScriptAssemblies" / "GameEngine.Scripts.dll";
+    WriteFile(built, "fake assembly");
+
+    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root / "Player", "", project / "Assets");
+    EXPECT_EQ(layout.PrebuiltScriptAssembly, built.lexically_normal());
+    EXPECT_TRUE(layout.PrebuiltScriptAssemblyExists);
+
+    const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/false);
+    EXPECT_FALSE(config.packagedMode);
+    EXPECT_FALSE(config.disableClr);
+    EXPECT_EQ(config.prebuiltAssemblyPath, built.lexically_normal());
+}
+
+TEST(PackagedGameLayout, DevelopmentProjectWithNoBuiltAssemblyResolvesNone)
+{
+    // A project with no C# scripts: no assembly, so the Player reports no missing one.
+    LayoutFixture fx("ge_pkglayout_dev_project_none");
+    const fs::path project = fx.Root / "MyGame";
+    WriteFile(project / "Assets" / "Main.scene", "{}");
+
+    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root / "Player", "", project / "Assets");
+    EXPECT_TRUE(layout.PrebuiltScriptAssembly.empty());
+    EXPECT_TRUE(BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/false).disableClr);
+}
+
+TEST(PackagedGameLayout, ConfiguredAssemblyWinsOverTheProjectsBuiltAssembly)
+{
+    LayoutFixture fx("ge_pkglayout_dev_project_configured");
+    const fs::path project = fx.Root / "MyGame";
+    WriteFile(project / "ScriptAssemblies" / "GameEngine.Scripts.dll", "fake assembly");
+    const fs::path configured = fx.Root / "Elsewhere" / "Scripts.dll";
+    WriteFile(configured, "fake assembly");
+
+    const PackagedGameLayout layout =
+        DetectPackagedGameLayout(fx.Root / "Player", configured.generic_string(), project / "Assets");
+    EXPECT_EQ(layout.PrebuiltScriptAssembly, configured.lexically_normal());
+}
+
+TEST(PackagedGameLayout, PackagedGameThatNamesNoAssemblyIgnoresTheProjectFolder)
+{
+    // A package whose game.config names no assembly ships no C# scripts, also when
+    // --asset-root names a project that has a built assembly.
+    LayoutFixture fx("ge_pkglayout_packaged_ignores_project");
+    WriteFile(fx.Root / "game.config", "{}");
+    WriteFile(fx.Root / "Assets" / ".assetmanifest", "");
+    const fs::path project = fx.Root / "MyGame";
+    WriteFile(project / "ScriptAssemblies" / "GameEngine.Scripts.dll", "fake assembly");
+
+    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root, "", project / "Assets");
+    EXPECT_TRUE(layout.IsPackaged);
+    EXPECT_TRUE(layout.PrebuiltScriptAssembly.empty());
+}
+
+TEST(PackagedGameLayout, RunWithNoAssetRootNeverLooksInTheWorkingDirectory)
+{
+    // No --asset-root: the layout never resolves ScriptAssemblies/ against the working directory.
+    LayoutFixture fx("ge_pkglayout_no_asset_root_cwd");
+    WriteFile(fx.Root / "ScriptAssemblies" / "GameEngine.Scripts.dll", "fake assembly");
+    const fs::path previous = fs::current_path();
+    fs::current_path(fx.Root);
+    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root / "Player", "", {});
+    fs::current_path(previous);
+    EXPECT_TRUE(layout.PrebuiltScriptAssembly.empty());
+}
+
+TEST(PackagedGameLayout, OneSegmentRelativeAssetRootNeverLooksInTheWorkingDirectory)
+{
+    // "Assets" has no parent folder, so it names no project to probe.
+    LayoutFixture fx("ge_pkglayout_one_segment_asset_root_cwd");
+    WriteFile(fx.Root / "ScriptAssemblies" / "GameEngine.Scripts.dll", "fake assembly");
+    const fs::path previous = fs::current_path();
+    fs::current_path(fx.Root);
+    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root / "Player", "", "Assets");
+    fs::current_path(previous);
+    EXPECT_TRUE(layout.PrebuiltScriptAssembly.empty());
+}
+
+TEST(PackagedGameLayout, ProjectRootIsTheSameWithAndWithoutATrailingSeparator)
+{
+    const fs::path project = fs::temp_directory_path() / "MyGame";
+    const fs::path assets = project / "Assets";
+
+    EXPECT_EQ(ProjectRootForAssetRoot(assets), project.lexically_normal());
+    EXPECT_EQ(ProjectRootForAssetRoot(fs::path(assets.string() + "/")), project.lexically_normal());
+#ifdef _WIN32
+    EXPECT_EQ(ProjectRootForAssetRoot(fs::path(assets.string() + "\\")), project.lexically_normal());
+#endif
+    EXPECT_TRUE(ProjectRootForAssetRoot({}).empty());
 }
 
 // P4a FINDING 1: the Player must register ManagedSystemBridge in BOTH script
@@ -180,7 +293,7 @@ TEST(PackagedGameLayout, BridgeRegisteredForPackagedCoreClrGame)
     LayoutFixture fx("ge_pkglayout_bridge_clr");
     fx.StagePackagedGame();
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll");
+        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll", {});
 
     const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/false);
     EXPECT_TRUE(PlayerNeedsManagedSystemBridge(config, /*useNativeAOT=*/false));
@@ -191,7 +304,7 @@ TEST(PackagedGameLayout, BridgeRegisteredForNativeAot)
     LayoutFixture fx("ge_pkglayout_bridge_aot");
     fx.StagePackagedGame();
     const PackagedGameLayout layout =
-        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll");
+        DetectPackagedGameLayout(fx.Root, "Managed/GameEngine.Scripts.dll", {});
 
     const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/true);
     EXPECT_TRUE(config.disableClr); // AOT keeps the CLR off...
@@ -203,7 +316,7 @@ TEST(PackagedGameLayout, BridgeSkippedWhenNoScriptsCanRun)
     // No prebuilt assembly, no AOT library: the CLR stays off and registering
     // the bridge would only log a per-session resolve error.
     LayoutFixture fx("ge_pkglayout_bridge_none");
-    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root, "");
+    const PackagedGameLayout layout = DetectPackagedGameLayout(fx.Root, "", {});
 
     const ScriptsConfig config = BuildPlayerScriptsConfig(layout, /*useNativeAOT=*/false);
     EXPECT_FALSE(PlayerNeedsManagedSystemBridge(config, /*useNativeAOT=*/false));

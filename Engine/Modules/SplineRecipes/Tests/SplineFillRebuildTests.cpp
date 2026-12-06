@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -156,7 +158,7 @@ class SplineFillRebuildTests : public ::testing::Test
     {
         const GameEngine::Mathematics::Matrix4x4 matrix = GameEngine::Mathematics::Matrix4x4::Identity();
         const std::vector<SG::SplineStripStation> stations = Run(waterlineY);
-        return BuildWaterFillRun(m_World, stations, recipe, matrix, &m_ModifierSystem);
+        return BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, stations, recipe, matrix, &m_ModifierSystem);
     }
 
     // Every vertex and index of every chunk, as bytes.
@@ -187,6 +189,51 @@ class SplineFillRebuildTests : public ::testing::Test
         recipe.MaxHalfWidth = 12.0f;
         recipe.EdgeDrop = 0.1f;
         return recipe;
+    }
+
+    // The channel's fill with the terrain and the placer at `placer`, built in the frame of the placer's anchor.
+    WaterFillRun BuildAt(const GameEngine::Mathematics::WorldPosition& placer)
+    {
+        m_World.GetComponentForWrite<Components::WorldTransform>(m_Terrain)->Position = placer;
+        const GameEngine::Mathematics::WorldPosition anchor = placer.FrameAnchor();
+        const Vector3 offset = placer - anchor;
+        GameEngine::Mathematics::Matrix4x4 matrix = GameEngine::Mathematics::Matrix4x4::Identity();
+        matrix[3] = glm::vec4(offset.x, offset.y, offset.z, 1.0f);
+        std::vector<SG::SplineStripStation> stations = Run(0.0f);
+        for (SG::SplineStripStation& station : stations)
+            station.Position = station.Position + offset;
+        return BuildWaterFillRun(m_World, anchor, stations, WaterRecipe(), matrix, &m_ModifierSystem);
+    }
+
+    // The largest distance, in meters, between a vertex of `a` and the same vertex of `b`. A different chunk or vertex
+    // count fails the test and gives infinity.
+    static double WorstVertexOffset(const WaterFillRun& a, const WaterFillRun& b)
+    {
+        if (a.Chunks.size() != b.Chunks.size())
+        {
+            ADD_FAILURE() << "chunk counts differ: " << a.Chunks.size() << " against " << b.Chunks.size();
+            return std::numeric_limits<double>::infinity();
+        }
+        double worst = 0.0;
+        for (size_t chunk = 0; chunk < a.Chunks.size(); ++chunk)
+        {
+            const std::vector<SG::SplineVertex>& va = a.Chunks[chunk].Vertices;
+            const std::vector<SG::SplineVertex>& vb = b.Chunks[chunk].Vertices;
+            if (va.size() != vb.size())
+            {
+                ADD_FAILURE() << "chunk " << chunk << ": vertex counts differ: " << va.size() << " against " << vb.size();
+                return std::numeric_limits<double>::infinity();
+            }
+            for (size_t vertex = 0; vertex < va.size(); ++vertex)
+            {
+                const Vector3 off = va[vertex].Position - vb[vertex].Position;
+                const double dx = off.x;
+                const double dy = off.y;
+                const double dz = off.z;
+                worst = std::max(worst, std::sqrt(dx * dx + dy * dy + dz * dz));
+            }
+        }
+        return worst;
     }
 
     World m_World;
@@ -372,7 +419,7 @@ TEST_F(SplineFillRebuildTests, AWindowTooLargeToReadRefusesBeforeItTouchesTheGro
 
     // 300 m of span at the terrain's 0.5 m lattice is ~601 corners per axis.
     const std::vector<SG::SplineStripStation> stations = LShapedRun(300.0f);
-    const GameEngine::SplineRecipes::WaterFillRun run = BuildWaterFillRun(m_World, stations, recipe, matrix, &m_ModifierSystem);
+    const GameEngine::SplineRecipes::WaterFillRun run = BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, stations, recipe, matrix, &m_ModifierSystem);
 
     EXPECT_EQ(run.Outcome, GameEngine::SplineRecipes::WaterFillOutcome::SampleWindowTooLarge);
     EXPECT_GT(run.WindowCorners,
@@ -407,8 +454,8 @@ TEST_F(SplineFillRebuildTests, TheWindowRefusalIsNotAnsweredByANarrowerCorridor)
     Components::SplineExtrude narrow = WaterRecipe();
     narrow.MaxHalfWidth = 0.1f;
 
-    const GameEngine::SplineRecipes::WaterFillRun wideRun = BuildWaterFillRun(m_World, stations, wide, matrix, &m_ModifierSystem);
-    const GameEngine::SplineRecipes::WaterFillRun narrowRun = BuildWaterFillRun(m_World, stations, narrow, matrix, &m_ModifierSystem);
+    const GameEngine::SplineRecipes::WaterFillRun wideRun = BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, stations, wide, matrix, &m_ModifierSystem);
+    const GameEngine::SplineRecipes::WaterFillRun narrowRun = BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, stations, narrow, matrix, &m_ModifierSystem);
 
     ASSERT_EQ(wideRun.Outcome, GameEngine::SplineRecipes::WaterFillOutcome::SampleWindowTooLarge);
     EXPECT_EQ(narrowRun.Outcome, GameEngine::SplineRecipes::WaterFillOutcome::SampleWindowTooLarge)
@@ -476,7 +523,7 @@ TEST_F(SplineFillRebuildTests, TheWaterBudgetTripsInsideALegalWindow)
     }
 
     const GameEngine::Mathematics::Matrix4x4 matrix = GameEngine::Mathematics::Matrix4x4::Identity();
-    const GameEngine::SplineRecipes::WaterFillRun run = BuildWaterFillRun(m_World, stations, WaterRecipe(), matrix, &m_ModifierSystem);
+    const GameEngine::SplineRecipes::WaterFillRun run = BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, stations, WaterRecipe(), matrix, &m_ModifierSystem);
 
     ASSERT_LE(run.WindowCorners, static_cast<uint64_t>(GameEngine::SplineRecipes::kMaxFillWindowCorners))
         << "this probe must sit INSIDE the window budget or it proves the wrong guard";
@@ -549,16 +596,6 @@ class TiledFillProbe : public SplineFillRebuildTests
         ASSERT_NE(m_Tiled, nullptr);
         ASSERT_GE(m_Tiled->Config.TilesPerAxisX, 2u);
 
-        m_BorderX = m_Tiled->WorldOriginX + m_Tiled->Config.TileWorldSize;
-        m_CenterZ = m_Tiled->WorldOriginZ + m_Tiled->Config.TileWorldSize * 0.5f;
-
-        for (int tx = 0; tx < tilesToLoad; ++tx)
-        {
-            auto* tile = svc.LoadTile(m_Handle, GameEngine::TerrainECS::TileCoord{tx, 0});
-            ASSERT_NE(tile, nullptr);
-            tile->LodState = GameEngine::TerrainECS::TileLodState::Full;
-        }
-
         Components::Terrain terrain{};
         terrain.SizeX = cfg.WorldSizeX;
         terrain.SizeZ = cfg.WorldSizeZ;
@@ -570,6 +607,19 @@ class TiledFillProbe : public SplineFillRebuildTests
         m_World.AddComponentImmediate(e, terrain);
         m_World.AddComponentImmediate(e, Components::WorldTransform{});
 
+        // The modifier system writes the set's corner from the entity's transform, so the border
+        // between tile 0 and tile 1 is known only after one update.
+        m_ModifierSystem.Update(m_World, 1.0f / 60.0f);
+        m_BorderX = m_Tiled->Corner().Float32X() + m_Tiled->Config.TileWorldSize;
+        m_CenterZ = m_Tiled->Corner().Float32Z() + m_Tiled->Config.TileWorldSize * 0.5f;
+
+        for (int tx = 0; tx < tilesToLoad; ++tx)
+        {
+            auto* tile = svc.LoadTile(m_Handle, GameEngine::TerrainECS::TileCoord{tx, 0});
+            ASSERT_NE(tile, nullptr);
+            tile->LodState = GameEngine::TerrainECS::TileLodState::Full;
+        }
+
         // Banks first (whole world, no edge), then the channel cut through them.
         AddFlatten(0.0f, 0.0f, Components::TerrainVolumeShape::Global, 0.0f, 0.0f, 0.0f, kBankY,
                    /*priority*/ 0.0f);
@@ -578,7 +628,7 @@ class TiledFillProbe : public SplineFillRebuildTests
                        kChannelHalfX, /*halfZ*/ 400.0f, /*falloff*/ 1.0f, kFloorY,
                        /*priority*/ 1.0f);
 
-        // One gather, so the fill composes against the stack this bake applied.
+        // A gather after the flattens, so the fill composes against the stack this bake applied.
         m_ModifierSystem.Update(m_World, 1.0f / 60.0f);
     }
 
@@ -598,7 +648,7 @@ class TiledFillProbe : public SplineFillRebuildTests
             distance += 0.5f;
         }
         const GameEngine::Mathematics::Matrix4x4 matrix = GameEngine::Mathematics::Matrix4x4::Identity();
-        return BuildWaterFillRun(m_World, stations, WaterRecipe(), matrix, &m_ModifierSystem);
+        return BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, stations, WaterRecipe(), matrix, &m_ModifierSystem);
     }
 
     // The box the fill BuildAtBorder lays reads the ground in, for a run at `runX`.
@@ -766,7 +816,7 @@ TEST_F(TiledFillProbe, T4d_ABakeAwayFromTheRunLeavesTheSurfaceRevision)
     CreateTiledChannel(/*tilesToLoad*/ 0);
     const float tileSize = m_Tiled->Config.TileWorldSize;
     ASSERT_GT(tileSize * 0.5f, 15.0f + GameEngine::SplineRecipes::ExtrudeGroundReach(WaterRecipe()) + 5.0f);
-    const auto far = AddFlatten(m_Tiled->WorldOriginX + tileSize * 0.5f, m_Tiled->WorldOriginZ + tileSize * 1.5f,
+    const auto far = AddFlatten(m_Tiled->Corner().Float32X() + tileSize * 0.5f, m_Tiled->Corner().Float32Z() + tileSize * 1.5f,
                                 Components::TerrainVolumeShape::Rectangle, 5.0f, /*halfZ*/ 5.0f, /*falloff*/ 1.0f,
                                 kFloorY, /*priority*/ 2.0f);
     m_ModifierSystem.Update(m_World, 1.0f / 60.0f);
@@ -785,7 +835,7 @@ TEST_F(TiledFillProbe, T4e_AFarBakeAfterANearBakeLeavesTheSurfaceRevision)
 {
     CreateTiledChannel(/*tilesToLoad*/ 0);
     const float tileSize = m_Tiled->Config.TileWorldSize;
-    const auto far = AddFlatten(m_Tiled->WorldOriginX + tileSize * 0.5f, m_Tiled->WorldOriginZ + tileSize * 1.5f,
+    const auto far = AddFlatten(m_Tiled->Corner().Float32X() + tileSize * 0.5f, m_Tiled->Corner().Float32Z() + tileSize * 1.5f,
                                 Components::TerrainVolumeShape::Rectangle, 5.0f, /*halfZ*/ 5.0f, /*falloff*/ 1.0f,
                                 kFloorY, /*priority*/ 2.0f);
     m_ModifierSystem.Update(m_World, 1.0f / 60.0f);
@@ -953,7 +1003,7 @@ TEST_F(TiledFillProbe, T4h_ASteadyFrameRunsNoBoundedFold)
 {
     CreateTiledChannel(/*tilesToLoad*/ 1);
     const float tileSize = m_Tiled->Config.TileWorldSize;
-    const auto far = AddFlatten(m_Tiled->WorldOriginX + tileSize * 0.5f, m_Tiled->WorldOriginZ + tileSize * 1.5f,
+    const auto far = AddFlatten(m_Tiled->Corner().Float32X() + tileSize * 0.5f, m_Tiled->Corner().Float32Z() + tileSize * 1.5f,
                                 Components::TerrainVolumeShape::Rectangle, 5.0f, /*halfZ*/ 5.0f, /*falloff*/ 1.0f,
                                 kFloorY, /*priority*/ 2.0f);
     m_ModifierSystem.Update(m_World, 1.0f / 60.0f);
@@ -1111,7 +1161,7 @@ TEST_F(SplineFillRebuildTests, EveryChunkBoxContainsItsOwnVertices)
     matrix[3] = glm::vec4(37.5f, -4.25f, 11.0f, 1.0f);
 
     const std::vector<SG::SplineStripStation> stations = Run(0.0f);
-    const GameEngine::SplineRecipes::WaterFillRun run = BuildWaterFillRun(m_World, stations, WaterRecipe(), matrix, &m_ModifierSystem);
+    const GameEngine::SplineRecipes::WaterFillRun run = BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, stations, WaterRecipe(), matrix, &m_ModifierSystem);
     ASSERT_EQ(run.Outcome, GameEngine::SplineRecipes::WaterFillOutcome::Built);
 
     uint32_t checkedChunks = 0;
@@ -1131,4 +1181,122 @@ TEST_F(SplineFillRebuildTests, EveryChunkBoxContainsItsOwnVertices)
         }
     }
     EXPECT_GT(checkedChunks, 0u) << "no chunk was checked: the oracle proved nothing";
+}
+
+// A far run reads the readiness of the terrain under it through WorldReachOf: its box in the build frame becomes a
+// 32-bit world box, and that box meets the terrain's world rectangle.
+TEST_F(SplineFillRebuildTests, AFarRunSeesTheFarTerrainUnderItThroughItsWorldReach)
+{
+    CreateChannel();
+    const GameEngine::Mathematics::WorldPosition terrainCenter{300000.012, 0.0, 299999.987};
+    m_World.GetComponentForWrite<Components::WorldTransform>(m_Terrain)->Position = terrainCenter;
+    const GameEngine::Mathematics::WorldPosition anchor = terrainCenter.FrameAnchor();
+    const Vector3 frameCenter = terrainCenter - anchor;
+    const GameEngine::Mathematics::AABB frameBox{frameCenter + Vector3(-1.0f, -1.0f, -15.0f),
+                                                 frameCenter + Vector3(1.0f, 1.0f, 15.0f)};
+
+    const GameEngine::Mathematics::AABB reach = GameEngine::SplineRecipes::WorldReachOf(anchor, frameBox);
+
+    // Each edge rounds once to a 32-bit world value: within half a step at 300 km of the exact edge.
+    constexpr double kHalfStepMeters = 0.015625;
+    EXPECT_NEAR(reach.min.x, anchor.X + frameBox.min.x, kHalfStepMeters);
+    EXPECT_NEAR(reach.min.z, anchor.Z + frameBox.min.z, kHalfStepMeters);
+    EXPECT_NEAR(reach.max.x, anchor.X + frameBox.max.x, kHalfStepMeters);
+    EXPECT_NEAR(reach.max.z, anchor.Z + frameBox.max.z, kHalfStepMeters);
+    EXPECT_NE(GameEngine::SplineRecipes::ConformSurfaceState(m_World, reach),
+              GameEngine::SplineRecipes::ConformSurfaceReadiness::NoSurface)
+        << "the far run does not see the terrain under it, so it does not wait for it";
+}
+
+// The same fill with its terrain and its stations 300 km out, built in the frame of their anchor, gives the meshes
+// of the fill at the origin.
+TEST_F(SplineFillRebuildTests, AFarFillOverAFarTerrainBuildsTheMeshesOfTheSameFillAtTheOrigin)
+{
+    CreateChannel();
+    const WaterFillRun originRun = Build(WaterRecipe());
+    ASSERT_EQ(originRun.Outcome, WaterFillOutcome::Built);
+
+    // 300 km out on the lattice: every corner and station moves by a whole number of samples, so the far grid is the
+    // grid at the origin.
+    const WaterFillRun farRun = BuildAt(GameEngine::Mathematics::WorldPosition{300000.0, 0.0, 300000.0});
+    ASSERT_EQ(farRun.Outcome, WaterFillOutcome::Built);
+
+    EXPECT_LE(WorstVertexOffset(farRun, originRun), 0.25e-3)
+        << "a vertex of the far fill is off the same fill at the origin";
+}
+
+// Off the lattice, the far fill reads each height at the exact lattice point: it builds the meshes of the same fill at
+// the placer's frame offset near the origin, where the anchor is 0 and the lattice has the same phase.
+TEST_F(SplineFillRebuildTests, AFarFillOffTheLatticeBuildsTheMeshesOfTheSameFillAtItsFrameOffset)
+{
+    CreateChannel();
+    const GameEngine::Mathematics::WorldPosition farPlacer{300000.012, 0.0, 299999.987};
+    const Vector3 frameOffset = farPlacer - farPlacer.FrameAnchor();
+    const WaterFillRun nearRun = BuildAt(GameEngine::Mathematics::WorldPosition::FromVector3(frameOffset));
+    ASSERT_EQ(nearRun.Outcome, WaterFillOutcome::Built);
+
+    const WaterFillRun farRun = BuildAt(farPlacer);
+    ASSERT_EQ(farRun.Outcome, WaterFillOutcome::Built);
+
+    EXPECT_LE(WorstVertexOffset(farRun, nearRun), 0.25e-3)
+        << "a vertex of the far fill is off the same fill at its frame offset";
+}
+
+// With one axis far and one near the origin, the far fill reads each axis by its own anchor and builds the meshes of
+// the same fill at its frame offset. The near axis holds a 32-bit value, so both builds read it the same way.
+TEST_F(SplineFillRebuildTests, AFarFillOnOneAxisBuildsTheMeshesOfTheSameFillAtItsFrameOffset)
+{
+    CreateChannel();
+    const double nearX = static_cast<double>(-31.988f);
+    const double nearZ = static_cast<double>(-32.013f);
+    for (const GameEngine::Mathematics::WorldPosition& farPlacer :
+         {GameEngine::Mathematics::WorldPosition{300000.012, 0.0, nearZ},
+          GameEngine::Mathematics::WorldPosition{nearX, 0.0, 299999.987}})
+    {
+        const Vector3 frameOffset = farPlacer - farPlacer.FrameAnchor();
+        const WaterFillRun nearRun = BuildAt(GameEngine::Mathematics::WorldPosition::FromVector3(frameOffset));
+        ASSERT_EQ(nearRun.Outcome, WaterFillOutcome::Built);
+        const WaterFillRun farRun = BuildAt(farPlacer);
+        ASSERT_EQ(farRun.Outcome, WaterFillOutcome::Built)
+            << "far placer (" << farPlacer.X << ", " << farPlacer.Z << ")";
+        EXPECT_LE(WorstVertexOffset(farRun, nearRun), 0.25e-3)
+            << "a vertex of the far fill at (" << farPlacer.X << ", " << farPlacer.Z
+            << ") is off the same fill at its frame offset";
+    }
+}
+
+// A 2 km planet whose entity stands at (8192, 0, -4096), height scale 20 m: a run that starts 1 mm inside the reach
+// above the entity (radius, height scale and the hold margin) waits for the planet, and one that starts 1 mm past it
+// has no surface.
+TEST(SplineSurfaceConform, ARunMeetsAPlanetAwayFromTheOriginWithinOneMillimeterOfItsReach)
+{
+    using GameEngine::SplineRecipes::ConformSurfaceReadiness;
+    using GameEngine::SplineRecipes::ConformSurfaceState;
+    using GameEngine::SplineRecipes::kConformHoldMarginMetres;
+    // The service of another test in this suite stays as that test left it.
+    const bool startsService = TerrainService::TryGet() == nullptr;
+    if (startsService)
+        TerrainService::Initialize();
+    {
+        World world;
+        Components::Terrain planet;
+        planet.Domain = Components::TerrainDomain::Spherical;
+        planet.PlanetRadius = 2000.0f;
+        planet.HeightScale = 20.0f;
+        Components::WorldTransform transform;
+        transform.Position.X = 8192.0;
+        transform.Position.Z = -4096.0;
+        const auto entity = world.CreateEntity();
+        world.AddComponentImmediate(entity, planet);
+        world.AddComponentImmediate(entity, transform);
+        const float reach = planet.PlanetRadius + planet.HeightScale + kConformHoldMarginMetres;
+        const auto runFrom = [](float lowestY) {
+            return GameEngine::Mathematics::AABB{Vector3(8192.0f, lowestY, -4096.0f),
+                                                 Vector3(8202.0f, lowestY + 10.0f, -4086.0f)};
+        };
+        EXPECT_NE(ConformSurfaceState(world, runFrom(reach - 1.0e-3f)), ConformSurfaceReadiness::NoSurface);
+        EXPECT_EQ(ConformSurfaceState(world, runFrom(reach + 1.0e-3f)), ConformSurfaceReadiness::NoSurface);
+    }
+    if (startsService)
+        TerrainService::Shutdown();
 }

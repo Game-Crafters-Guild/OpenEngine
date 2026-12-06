@@ -4,11 +4,17 @@
 
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace JobSystem
 {
 class TaskHandle;
 class WorkStealingThreadPool;
+}
+
+namespace GameEngine::ECS
+{
+struct EntityHandle;
 }
 
 namespace GameEngine::Editor
@@ -28,6 +34,14 @@ bool IsRefusal(const nlohmann::json& result);
 
 // The reason a refusal (IsRefusal) carries; empty for any other result.
 std::string RefusalReason(const nlohmann::json& result);
+
+// The entity that `value` names in a request: the text EntityHandle::ToString writes, as
+// get_scene_hierarchy returns it ("5123:1"). Any other value leaves `out` alone and puts the fix,
+// named by `key`, in `outError`. The caller checks that the entity is alive.
+bool ReadEntityJson(const nlohmann::json& value, std::string_view key, ECS::EntityHandle& out, std::string& outError);
+
+// An entity in a reply: its text (EntityHandle::ToString), or null when `entity` names no entity.
+nlohmann::json EntityJson(ECS::EntityHandle entity);
 
 // The response object for a handler's result: a refusal as ok:false with its reason (and
 // details, when there are any), any other result as ok:true with the result unchanged.

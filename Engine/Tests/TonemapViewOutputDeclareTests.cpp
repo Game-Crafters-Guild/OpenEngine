@@ -7,6 +7,7 @@
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Components/Rendering/Look.h"
+#include "EngineLogCapture.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -18,12 +19,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace GameEngine;
@@ -93,7 +96,7 @@ struct TonemapFixture
     std::unique_ptr<RenderServices> Rs;
     RenderPipelineNodeRegistry Registry;
     Rendering::ViewId View{};
-    // The last frame's Tonemap pass read the view's exposure compensation state (the night tint's gate).
+    // The last frame's Tonemap pass read the view's exposure compensation state.
     bool TonemapReadsCompensation = false;
 
     bool Up()
@@ -116,7 +119,7 @@ struct TonemapFixture
         return true;
     }
 
-    // One frame: the view's colour filled with the scene value, the Tonemap pass from it into a
+    // One frame: the view's colour filled with the scene color, the Tonemap pass from it into a
     // float target, read back. Returns the red channel of the first pixel.
     float Tonemap(PostProcessViewOutput output, bool autoExposure = false)
     {
@@ -156,8 +159,7 @@ struct TonemapFixture
                 RenderGraph::RGAttachmentOps ops{};
                 ops.Load = RenderGraph::RGLoadOp::Clear;
                 ops.Store = RenderGraph::RGStoreOp::Store;
-                ops.Clear.Color[0] = ops.Clear.Color[1] = ops.Clear.Color[2] = kSceneValue;
-                ops.Clear.Color[3] = 1.0f;
+                ops.Clear.Color = ColorLinear(kSceneValue, kSceneValue, kSceneValue, 1.0f);
                 p.AttachColor(0, color, ops);
             },
             [](RenderGraph::RGContext&) {});
@@ -210,6 +212,12 @@ struct TonemapFixture
     }
 };
 
+bool AnyWarningNamesBoth(const std::vector<std::string>& warnings, std::string_view a, std::string_view b)
+{
+    return std::ranges::any_of(warnings, [a, b](const std::string& line)
+                               { return line.find(a) != std::string::npos && line.find(b) != std::string::npos; });
+}
+
 } // namespace
 
 TEST(TonemapViewOutput, NoLookViewOutputSkipsTheBlendedLook)
@@ -231,19 +239,26 @@ TEST(TonemapViewOutput, NoLookViewOutputSkipsTheBlendedLook)
     f.Down();
 }
 
-// The night tint gates on what the view meters: under Auto exposure the shipped Tonemap pass reads the
-// view's exposure compensation state with no entry in its pipeline JSON (the engine binds
-// uCompensation), so every pipeline, a game's own included, reads it. Without Auto exposure nothing
-// writes the state and the pass does not wait on it.
-TEST(TonemapViewOutput, TheTonemapReadsTheViewsMeteredReading)
+// The Tonemap pass reads no exposure compensation state, under Auto exposure or not, and the default
+// fill reports no unwired uCompensation binding.
+TEST(TonemapViewOutput, TheTonemapReadsNoCompensationState)
 {
     TonemapFixture f;
     if (!f.Up())
         GTEST_SKIP() << "No Vulkan device available";
-    f.Tonemap(PostProcessViewOutput::Look, /*autoExposure=*/true);
-    EXPECT_TRUE(f.TonemapReadsCompensation)
-        << "the Tonemap pass must read Pipeline.AutoExposure.Compensation.View<id> (uCompensation)";
-    f.Tonemap(PostProcessViewOutput::Look, /*autoExposure=*/false);
-    EXPECT_FALSE(f.TonemapReadsCompensation) << "a view without Auto exposure has no compensation state to read";
+    std::vector<std::string> warnings;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        Logger::Log::Warning("TonemapViewOutput: the capture sees this warning");
+        const float autoLook = f.Tonemap(PostProcessViewOutput::Look, /*autoExposure=*/true);
+        EXPECT_GT(autoLook, 0.0f) << "the Tonemap pass did not run";
+        EXPECT_FALSE(f.TonemapReadsCompensation) << "under Auto exposure";
+        f.Tonemap(PostProcessViewOutput::Look, /*autoExposure=*/false);
+        EXPECT_FALSE(f.TonemapReadsCompensation) << "without Auto exposure";
+        Logger::Log::Flush();
+    }
+    ASSERT_TRUE(AnyWarningNamesBoth(warnings, "the capture sees this warning", "TonemapViewOutput"))
+        << "control: the capture is live";
+    EXPECT_FALSE(AnyWarningNamesBoth(warnings, "auto-bound safe defaults", "uCompensation"));
     f.Down();
 }

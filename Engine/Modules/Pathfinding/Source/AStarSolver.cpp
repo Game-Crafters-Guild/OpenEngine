@@ -1,18 +1,21 @@
 #include "AStarSolver.h"
 #include "HexGridHelpers.h"
-#include "Mathematics/Angle.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <vector>
 
 namespace GameEngine::Pathfinding
 {
 
-static constexpr float32 kSqrt2 = 1.41421356f;
 static constexpr float32 kReservationPenalty = 3.0f;
+// The tax of a cell that holds another agent's body that stands with no destination: the body will not move, so a
+// route goes round it when the way round costs less than this many open steps more. It is a tax, not a wall: a
+// passage that only such a body holds stays passable.
+static constexpr float32 kStandingBodyPenalty = 4.0f;
 static constexpr float32 kInfinity = std::numeric_limits<float32>::max();
 
 struct AStarNode
@@ -41,40 +44,20 @@ void FreeBuffer(std::vector<T>& buffer)
     std::vector<T>().swap(buffer);
 }
 
-// True when an agent of `agentCellRadius` cells fits on the cell: the square of cells around it is on the
-// grid and open. A zero radius tests the cell only.
-bool IsFootprintClear(const GridMap::ReadView& grid, uint32 cellX, uint32 cellZ, uint32 agentCellRadius)
+// A square-grid diagonal step passes the shared corner of its two side cells. When a side cell holds another
+// agent's body that stands with no destination, the step passes that body closer than two radii and the body
+// will not leave: the step is refused, as at a wall. Bodies that move or wait, and lookahead stamps, do not count.
+bool PassesAStandingBodysCorner(const GridMap::ReadView& grid, uint32 fromX, uint32 fromZ, uint32 toX, uint32 toZ,
+                                uint32 excludeAgentId, float32 currentTime)
 {
-    if (agentCellRadius == 0)
-        return !grid.IsCellBlocked(cellX, cellZ);
-    const auto& settings = grid.GetSettings();
-    const int32 radius = static_cast<int32>(agentCellRadius);
-    for (int32 offsetZ = -radius; offsetZ <= radius; ++offsetZ)
-    {
-        for (int32 offsetX = -radius; offsetX <= radius; ++offsetX)
-        {
-            const int32 footprintX = static_cast<int32>(cellX) + offsetX;
-            const int32 footprintZ = static_cast<int32>(cellZ) + offsetZ;
-            if (footprintX < 0 || footprintX >= static_cast<int32>(settings.Width) || footprintZ < 0 ||
-                footprintZ >= static_cast<int32>(settings.Depth))
-                return false;
-            if (grid.IsCellBlocked(static_cast<uint32>(footprintX), static_cast<uint32>(footprintZ)))
-                return false;
-        }
-    }
-    return true;
-}
-
-// True when the step from a cell at `fromHeight` onto (cellX, cellZ), `baseCost` cells across, is within the
-// grid's step height and slope. It reads the same in both directions.
-bool IsStepWithinLimits(const GridMap::ReadView& grid, float32 fromHeight, uint32 cellX, uint32 cellZ, float32 baseCost)
-{
-    const auto& settings = grid.GetSettings();
-    const float32 heightDiff = std::abs(grid.GetCellHeight(cellX, cellZ) - fromHeight);
-    if (heightDiff > settings.MaxStepHeight)
+    if (fromX == toX || fromZ == toZ)
         return false;
-    const float32 horizontalDist = baseCost * settings.CellSize;
-    return horizontalDist <= 0.0f || Mathematics::ToDegrees(std::atan2(heightDiff, horizontalDist)) <= settings.MaxSlope;
+    for (const CellReservation side : {grid.Reservation(toX, fromZ), grid.Reservation(fromX, toZ)})
+    {
+        if (side.IsActive(currentTime) && side.AgentId != excludeAgentId && side.Standing != 0)
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -127,7 +110,7 @@ GridSolveEnd AStarSolver::Solve(const GridMap::ReadView& grid, uint32 startIndex
     // The regions see only static blocking and heights, so dynamic obstacles, slopes or the agent's width
     // can still shut in a goal they join to the start. A footprint that does not fit on the goal cell
     // never reaches it.
-    if (!IsFootprintClear(grid, endX, endZ, agentCellRadius))
+    if (!grid.IsFootprintClear(endX, endZ, agentCellRadius))
         return GridSolveEnd::Unreachable;
 
     // Every cell is expanded at most once (the closed set), so a path that exists is found however
@@ -163,6 +146,7 @@ GridSolveEnd AStarSolver::Solve(const GridMap::ReadView& grid, uint32 startIndex
     std::vector<uint32> goalSideCells;
     size_t goalSideNext = 0;
     bool goalSideRuns = true;
+    const bool squareGrid = grid.GetSettings().Type == GridType::Square;
 
     // Local counters: m_CellFlags is a uint8 buffer, so its stores may alias a counter behind a reference.
     uint32 expansions = 0;
@@ -214,11 +198,11 @@ GridSolveEnd AStarSolver::Solve(const GridMap::ReadView& grid, uint32 startIndex
         uint32 neighbors[8];
         float32 baseCosts[8];
         uint32 neighborCount = 0;
-        GetNeighbors(grid, current.CellIndex, neighbors, baseCosts, neighborCount);
+        grid.GetNeighbors(current.CellIndex, neighbors, baseCosts, neighborCount);
 
         uint32 cx = 0, cz = 0;
         grid.CellFromIndex(current.CellIndex, cx, cz);
-        const float32 currentHeight = grid.GetCellHeight(cx, cz);
+        const float32 currentHeight = grid.GetCellLocalHeight(cx, cz);
 
         for (uint32 slot = 0; slot < neighborCount; ++slot)
         {
@@ -229,8 +213,10 @@ GridSolveEnd AStarSolver::Solve(const GridMap::ReadView& grid, uint32 startIndex
             uint32 nx = 0, nz = 0;
             grid.CellFromIndex(neighbor, nx, nz);
 
-            if (!IsFootprintClear(grid, nx, nz, agentCellRadius) ||
-                !IsStepWithinLimits(grid, currentHeight, nx, nz, baseCosts[slot]))
+            if (squareGrid && PassesAStandingBodysCorner(grid, cx, cz, nx, nz, excludeAgentId, currentTime))
+                continue;
+            if (!grid.IsFootprintClear(nx, nz, agentCellRadius) ||
+                !grid.IsStepWithinLimits(currentHeight, nx, nz, baseCosts[slot]))
                 continue;
 
             float32 moveCost = baseCosts[slot] * grid.GetCellCost(nx, nz);
@@ -241,7 +227,7 @@ GridSolveEnd AStarSolver::Solve(const GridMap::ReadView& grid, uint32 startIndex
                 // Occupancy is a tax, not a wall. Movement still refuses
                 // another agent's body cell. Dest stays searchable so a
                 // dest-allowed close can finish.
-                moveCost *= (1.0f + kReservationPenalty);
+                moveCost *= 1.0f + (reservation.Standing != 0 ? kStandingBodyPenalty : kReservationPenalty);
             }
 
             const float32 tentativeG = m_GScore[current.CellIndex] + moveCost;
@@ -263,9 +249,9 @@ GridSolveEnd AStarSolver::Solve(const GridMap::ReadView& grid, uint32 startIndex
     return GridSolveEnd::Unreachable;
 }
 
-// Expands the oldest cell of the flood from the goal. A cell joins the flood by a step the search from the
-// start can take the other way: the same diagonal rule, step limits and footprint test. A cell with a finite
-// GScore is on the start's side and ends the flood before the footprint test: the start cell has no such test.
+// Expands the oldest cell of the flood from the goal by the start's steps taken the other way (diagonal rule round
+// walls, step limits, footprint). It also takes a diagonal past a standing body's corner, so it never ends a solve
+// early. A cell with a finite GScore ends the flood before the footprint test, which the start cell lacks.
 AStarSolver::GoalSideStep AStarSolver::ExpandGoalSide(const GridMap::ReadView& grid, uint32 agentCellRadius,
                                                       std::vector<uint32>& goalSideCells, size_t& goalSideNext)
 {
@@ -276,11 +262,11 @@ AStarSolver::GoalSideStep AStarSolver::ExpandGoalSide(const GridMap::ReadView& g
     uint32 neighbors[8];
     float32 baseCosts[8];
     uint32 neighborCount = 0;
-    GetNeighbors(grid, cell, neighbors, baseCosts, neighborCount);
+    grid.GetNeighbors(cell, neighbors, baseCosts, neighborCount);
 
     uint32 cx = 0, cz = 0;
     grid.CellFromIndex(cell, cx, cz);
-    const float32 cellHeight = grid.GetCellHeight(cx, cz);
+    const float32 cellHeight = grid.GetCellLocalHeight(cx, cz);
 
     for (uint32 slot = 0; slot < neighborCount; ++slot)
     {
@@ -289,11 +275,11 @@ AStarSolver::GoalSideStep AStarSolver::ExpandGoalSide(const GridMap::ReadView& g
             continue;
         uint32 nx = 0, nz = 0;
         grid.CellFromIndex(neighbor, nx, nz);
-        if (!IsStepWithinLimits(grid, cellHeight, nx, nz, baseCosts[slot]))
+        if (!grid.IsStepWithinLimits(cellHeight, nx, nz, baseCosts[slot]))
             continue;
         if (GScore(neighbor) < kInfinity)
             return GoalSideStep::MetStart;
-        if (!IsFootprintClear(grid, nx, nz, agentCellRadius))
+        if (!grid.IsFootprintClear(nx, nz, agentCellRadius))
             continue;
         Visit(neighbor);
         m_CellFlags[neighbor] |= kGoalSideFlag;
@@ -338,86 +324,6 @@ float32 AStarSolver::GScore(uint32 cellIndex) const
     return m_VisitStamp[cellIndex] == m_Generation ? m_GScore[cellIndex] : kInfinity;
 }
 
-void AStarSolver::GetNeighbors(const GridMap::ReadView& grid, uint32 cellIndex,
-                                uint32* outNeighbors, float32* outBaseCosts, uint32& outCount) const
-{
-    outCount = 0;
-    uint32 cx = 0, cz = 0;
-    grid.CellFromIndex(cellIndex, cx, cz);
-    const auto& settings = grid.GetSettings();
-
-    if (settings.Type == GridType::Square)
-    {
-        // Cardinals first (indices 0-3), then diagonals (indices 4-7).
-        static constexpr int32 dx[] = {0, 0, 1, -1, 1, -1, 1, -1};
-        static constexpr int32 dz[] = {-1, 1, 0, 0, -1, -1, 1, 1};
-        static constexpr float32 costs[] = {1.0f, 1.0f, 1.0f, 1.0f, kSqrt2, kSqrt2, kSqrt2, kSqrt2};
-        // For each diagonal, the two cardinal neighbors that must be walkable
-        // to prevent corner-cutting through blocked cells.
-        // Diagonal (1,-1) needs (1,0)[idx 2] and (0,-1)[idx 0]
-        // Diagonal (-1,-1) needs (-1,0)[idx 3] and (0,-1)[idx 0]
-        // Diagonal (1,1) needs (1,0)[idx 2] and (0,1)[idx 1]
-        // Diagonal (-1,1) needs (-1,0)[idx 3] and (0,1)[idx 1]
-        static constexpr uint32 diagCardinalA[] = {2, 3, 2, 3};
-        static constexpr uint32 diagCardinalB[] = {0, 0, 1, 1};
-
-        // Track which cardinal directions are walkable for the corner-cut check.
-        bool cardinalWalkable[4] = {false, false, false, false};
-
-        // Add cardinal neighbors (always eligible)
-        for (uint32 i = 0; i < 4; ++i)
-        {
-            const int32 nx = static_cast<int32>(cx) + dx[i];
-            const int32 nz = static_cast<int32>(cz) + dz[i];
-            if (nx >= 0 && nx < static_cast<int32>(settings.Width) &&
-                nz >= 0 && nz < static_cast<int32>(settings.Depth))
-            {
-                cardinalWalkable[i] = !grid.IsCellBlocked(static_cast<uint32>(nx), static_cast<uint32>(nz));
-                outNeighbors[outCount] = grid.CellIndex(static_cast<uint32>(nx), static_cast<uint32>(nz));
-                outBaseCosts[outCount] = costs[i];
-                ++outCount;
-            }
-        }
-
-        // Add diagonal neighbors only if both adjacent cardinal cells are walkable.
-        for (uint32 i = 4; i < 8; ++i)
-        {
-            const uint32 diagIdx = i - 4;
-            if (!cardinalWalkable[diagCardinalA[diagIdx]] || !cardinalWalkable[diagCardinalB[diagIdx]])
-                continue;
-
-            const int32 nx = static_cast<int32>(cx) + dx[i];
-            const int32 nz = static_cast<int32>(cz) + dz[i];
-            if (nx >= 0 && nx < static_cast<int32>(settings.Width) &&
-                nz >= 0 && nz < static_cast<int32>(settings.Depth))
-            {
-                outNeighbors[outCount] = grid.CellIndex(static_cast<uint32>(nx), static_cast<uint32>(nz));
-                outBaseCosts[outCount] = costs[i];
-                ++outCount;
-            }
-        }
-    }
-    else
-    {
-        int32 dx[6], dz[6];
-        uint32 hexCount = 0;
-        HexGrid::GetNeighborOffsets(cz, dx, dz, hexCount);
-
-        for (uint32 i = 0; i < hexCount; ++i)
-        {
-            const int32 nx = static_cast<int32>(cx) + dx[i];
-            const int32 nz = static_cast<int32>(cz) + dz[i];
-            if (nx >= 0 && nx < static_cast<int32>(settings.Width) &&
-                nz >= 0 && nz < static_cast<int32>(settings.Depth))
-            {
-                outNeighbors[outCount] = grid.CellIndex(static_cast<uint32>(nx), static_cast<uint32>(nz));
-                outBaseCosts[outCount] = 1.0f;
-                ++outCount;
-            }
-        }
-    }
-}
-
 float32 AStarSolver::Heuristic(const GridMap::ReadView& grid, uint32 from, uint32 to) const
 {
     uint32 fx = 0, fz = 0, tx = 0, tz = 0;
@@ -428,7 +334,7 @@ float32 AStarSolver::Heuristic(const GridMap::ReadView& grid, uint32 from, uint3
     {
         const float32 dx = std::abs(static_cast<float32>(fx) - static_cast<float32>(tx));
         const float32 dz = std::abs(static_cast<float32>(fz) - static_cast<float32>(tz));
-        return (dx + dz) + (kSqrt2 - 2.0f) * std::min(dx, dz);
+        return (dx + dz) + (std::numbers::sqrt2_v<float32> - 2.0f) * std::min(dx, dz);
     }
     else
     {

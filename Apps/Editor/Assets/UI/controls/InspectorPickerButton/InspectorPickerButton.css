@@ -1,0 +1,15 @@
+/* One wide button centered in the Inspector column. It gets narrower in a narrow Inspector. */
+.inspector-picker-button {
+    width: 360px;
+    max-width: 100%;
+    align-self: center;
+    margin-top: 6px;
+    min-height: 32px;
+    padding: 8px 14px;
+    flex-shrink: 0;
+}
+
+/* A volume's button goes below the effect sections the Inspector adds after the volume's own rows. */
+.inspector-picker-button-after-sections {
+    order: 1;
+}

@@ -75,3 +75,12 @@ TEST(CommentStripper, StripsALongSeparatedNumberInLinearTime)
     EXPECT_EQ(std::string(kSeparators + 1, '1'), out);
     EXPECT_LT(elapsed, kBound);
 }
+
+// A vertical tab and a form feed are C++ white space: around a directive's name and a macro's body they go.
+TEST(CommentStripper, ReadsADefineBetweenVerticalTabsAndFormFeeds)
+{
+    const StrippedSource stripped = CommentStripper::Strip("#\vdefine\fGE_FIELDS\v float X;\f\nint After;");
+    ASSERT_EQ(1u, stripped.Macros.size());
+    EXPECT_EQ("GE_FIELDS", stripped.Macros[0].Name);
+    EXPECT_EQ("float X;", stripped.Macros[0].Body);
+}

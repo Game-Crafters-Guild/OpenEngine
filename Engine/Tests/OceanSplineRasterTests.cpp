@@ -60,7 +60,7 @@ std::vector<float> RasterizeRibbon(IDevice& device, uint32 field, TextureFormat 
     EXPECT_TRUE(texture.IsValid());
     if (!texture.IsValid())
         return {};
-    const float clear[4] = {clearValue, 0, 0, 0};
+    const ColorLinear clear(clearValue, 0.0f, 0.0f, 0.0f);
     auto commands = device.CreateCommandList(IDevice::QueueType::Graphics);
     commands->Begin();
     commands->ClearColorImageSubresource(texture, 0, 0, clear);

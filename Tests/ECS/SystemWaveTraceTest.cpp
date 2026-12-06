@@ -2,7 +2,7 @@
 // traced frame records about its waves, forks, joins and system bodies, and
 // when the trace records nothing.
 //
-// The plan, on a 2-worker pool:
+// The plan, on a 2-worker pool (on 1 worker when its joins are held):
 //   wave 0: A, B, Nester    forked (3 forks, one join); Nester runs 3 nested jobs
 //   wave 1: Solo            inline on the caller
 //   wave 2: Exclusive, C, D Exclusive inline first, then C and D forked (2 forks, one join)
@@ -16,7 +16,9 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include <atomic>
+#include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace GameEngine;
@@ -58,24 +60,83 @@ private:
     std::atomic<uint32> m_Ran{0};
 };
 
+// Holds the forked bodies of one wave that run on a worker until a body of the
+// wave runs on the calling thread. That thread runs a forked body only inside
+// the wave's join, and the body stays there until the steady clock moves.
+class JoinHold
+{
+public:
+    // Call between frames, on the calling thread.
+    void Reset() { m_CallerInJoin.store(false, std::memory_order_relaxed); }
+
+    void Hold(const JobSystem::WorkStealingThreadPool& pool)
+    {
+        if (pool.GetCurrentWorkerId() != SIZE_MAX)
+        {
+            while (!m_CallerInJoin.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            return;
+        }
+        const uint64 first = SystemWaveTrace::NowNs();
+        while (SystemWaveTrace::NowNs() == first)
+        {
+        }
+        m_CallerInJoin.store(true, std::memory_order_release);
+    }
+
+private:
+    std::atomic<bool> m_CallerInJoin{false};
+};
+
+// A forked system whose body takes its wave's JoinHold.
+class HeldSystem : public ISystem
+{
+public:
+    HeldSystem(const char* name, const JobSystem::WorkStealingThreadPool& pool, JoinHold& hold)
+        : m_Name(name), m_Pool(pool), m_Hold(hold)
+    {
+    }
+    void Update(World&, float32) override { m_Hold.Hold(m_Pool); }
+    const char* GetName() const override { return m_Name; }
+
+private:
+    const char* m_Name;
+    const JobSystem::WorkStealingThreadPool& m_Pool;
+    JoinHold& m_Hold;
+};
+
 constexpr size_t kWorkers = 2;
 constexpr int kFrames = 6;
 
+// Free: every body ends at once, so a join can find its fork finished and
+// record a wait of 0. Held: A, B, C and D take their wave's JoinHold on one
+// worker, which holds at most one of them, so the calling thread runs a body
+// inside every forked join and each join records a wait greater than 0.
+enum class Joins
+{
+    Free,
+    Held
+};
+
 struct KnownPlan
 {
-    JobSystem::WorkStealingThreadPool Pool{kWorkers};
+    // Before the pool: a held body can use them until the pool stops.
+    JoinHold Wave0Hold;
+    JoinHold Wave2Hold;
+    const Joins JoinMode;
+    JobSystem::WorkStealingThreadPool Pool;
     World TheWorld{nullptr};
     SystemManager Manager{&Pool};
 
-    KnownPlan()
+    explicit KnownPlan(Joins joins = Joins::Free) : JoinMode(joins), Pool(joins == Joins::Held ? 1 : kWorkers)
     {
-        Manager.AddSystem<NamedSystem>("A");
-        Manager.AddSystem<NamedSystem>("B");
+        AddForked("A", Wave0Hold);
+        AddForked("B", Wave0Hold);
         Manager.AddSystem<NesterSystem>(Pool);
         Manager.AddSystem<NamedSystem>("Solo");
         Manager.AddSystem<NamedSystem>("Exclusive", true);
-        Manager.AddSystem<NamedSystem>("C");
-        Manager.AddSystem<NamedSystem>("D");
+        AddForked("C", Wave2Hold);
+        AddForked("D", Wave2Hold);
         SystemExecutionPlan plan;
         plan.Waves.push_back({{0, 1, 2}});
         plan.Waves.push_back({{3}});
@@ -83,10 +144,22 @@ struct KnownPlan
         Manager.SetExecutionPlan(std::move(plan));
     }
 
+    void AddForked(const char* name, JoinHold& hold)
+    {
+        if (JoinMode == Joins::Held)
+            Manager.AddSystem<HeldSystem>(name, Pool, hold);
+        else
+            Manager.AddSystem<NamedSystem>(name);
+    }
+
     void Run(int frames)
     {
         for (int i = 0; i < frames; ++i)
+        {
+            Wave0Hold.Reset();
+            Wave2Hold.Reset();
             Manager.Update(TheWorld, 0.016f);
+        }
     }
 
     std::vector<SystemWaveTrace::Frame> Frames()
@@ -106,7 +179,7 @@ struct KnownPlan
 
 TEST(SystemWaveTraceTest, RecordsEveryWaveForkJoinAndBodyOfAKnownPlan)
 {
-    KnownPlan known;
+    KnownPlan known(Joins::Held);
     known.Manager.GetWaveTrace().SetEnabled(true);
     known.Run(kFrames);
 
@@ -138,6 +211,7 @@ TEST(SystemWaveTraceTest, RecordsEveryWaveForkJoinAndBodyOfAKnownPlan)
             EXPECT_LE(wave.BeginNs, wave.EndNs);
             if (wave.Joins > 0)
             {
+                // The held join ran a body on the calling thread that lasts past one clock tick.
                 EXPECT_GT(wave.JoinWaitNs, 0u);
                 EXPECT_LE(wave.JoinWaitNs, wave.EndNs - wave.BeginNs);
             }
@@ -185,7 +259,8 @@ TEST(SystemWaveTraceTest, RecordsEveryWaveForkJoinAndBodyOfAKnownPlan)
                 EXPECT_NE(sample.PublishNs, 0u);
                 EXPECT_LE(wave.BeginNs, sample.PublishNs);
                 EXPECT_LE(sample.PublishNs, sample.BeginNs);
-                EXPECT_TRUE(sample.Worker < kWorkers || sample.Worker == SystemWaveTrace::kCallerThread)
+                EXPECT_TRUE(sample.Worker < known.Pool.GetWorkerCount() ||
+                            sample.Worker == SystemWaveTrace::kCallerThread)
                     << sample.Worker;
             }
             else

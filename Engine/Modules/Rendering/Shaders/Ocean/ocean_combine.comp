@@ -21,7 +21,10 @@ layout(std140, set = 0, binding = 0) uniform OceanCombineParams
     uint  uFFTCascadeCount;
     uint  uPad0;
 
-    vec4  uWaveOriginOffset; // xy = accumulated floating-origin phase offset
+    float uPatternOffsetX;  // the anchor origin modulo the FFT pattern period (meters)
+    float uPatternOffsetZ;
+    float uPad1;
+    float uPad2;
 
     // Embedded OceanCascadeLayoutGPU: per-LOD vec4 (xy=origin, z=texel, w=scale)
     // then a padded uint lane (LodCount + 3 pad).
@@ -44,7 +47,9 @@ void main()
     const vec4 layer = uCascadeOriginScale[id.z];
     const vec2 origin = layer.xy;
     const float texel = layer.z;
-    const vec2 worldXZ = OceanCascadeTexelToWorld(id.xy, origin, texel);
+    // Relative to the anchor origin; the anchor's pattern offset is added last.
+    const vec2 anchorXZ = OceanCascadeTexelToWorld(id.xy, origin, texel);
+    const vec2 patternOffset = vec2(uPatternOffsetX, uPatternOffsetZ);
 
     // Only sum cascades whose tileable patch (0.5*2^c m) is resolvable at this
     // layer's texel (patch >= 2 texels), so coarse layers don't alias the fine
@@ -57,7 +62,7 @@ void main()
         float worldSize = 0.5 * float(1u << c);
         if (worldSize < minPatch)
             continue;
-        vec2 uv = (worldXZ + uWaveOriginOffset.xy) / worldSize;
+        vec2 uv = anchorXZ / worldSize + fract(patternOffset / worldSize);
         disp += textureLod(uOceanDisplacement, vec3(uv, float(c)), 0.0).xyz;
     }
 

@@ -4,6 +4,7 @@
 #include "AiAssistantSettings.h"
 #include "AssistantAttachment.h"
 #include "AssistantGate.h"
+#include "PromptFiles/PromptFiles.h"
 #include "Providers/CancelToken.h"
 #include "Providers/CliSessionProvider.h"
 #include "Providers/IAgentProvider.h"
@@ -196,6 +197,8 @@ struct AgentConversationController::TurnInFlight
     Conversation::TurnId Turn = 0;
     std::shared_ptr<IAgentProvider> Provider;
     std::vector<ConversationMessage> History;
+    /// The images of the user's message, which the request's span points into.
+    std::vector<PromptFile> Images;
     AgentTurnRequest Request;
     CancelToken Cancel;
     /// The editor's MCP server the request attaches, when it does.
@@ -361,14 +364,14 @@ void AgentConversationController::AttachTools(TurnInFlight& turn)
     gate.StartTurn(m_GateSession, turn.Turn);
 }
 
-bool AgentConversationController::Send(std::string text, SentMarkups markups, std::string model,
-                                       std::string effort)
+bool AgentConversationController::Send(std::string text, SentMarkups markups, std::vector<PromptFile> files,
+                                       std::string model, std::string effort)
 {
     if (text.size() > Conversation::kMaxMessageBytes)
         return false;
     const Conversation::TurnId turn =
-        m_Conversation.AddTurn(std::move(text), std::move(markups), m_ProviderId, std::move(model),
-                               std::move(effort), std::chrono::system_clock::now());
+        m_Conversation.AddTurn(std::move(text), std::move(markups), std::move(files), m_ProviderId,
+                               std::move(model), std::move(effort), std::chrono::system_clock::now());
     m_Queue.push_back(turn);
     return true;
 }
@@ -384,7 +387,8 @@ void AgentConversationController::Retry(size_t messageIndex)
         return;
     // AddTurn takes copies, made before it grows the messages these refer to.
     const Conversation::TurnId turn = m_Conversation.AddTurn(messages[messageIndex - 1].Text,
-                                                             messages[messageIndex - 1].Markups, m_ProviderId,
+                                                             messages[messageIndex - 1].Markups,
+                                                             messages[messageIndex - 1].Files, m_ProviderId,
                                                              reply.Model, reply.Effort,
                                                              std::chrono::system_clock::now());
     m_Queue.push_back(turn);
@@ -526,12 +530,28 @@ void AgentConversationController::StartNextTurn()
         m_Conversation.Finish(turn, refused);
         return;
     }
+    const ProviderCapabilities capabilities = inFlight->Provider->Capabilities();
+    std::string refusal = PromptFiles::SendRefusal(user->Files, capabilities);
+    if (refusal.empty())
+        refusal = PromptFiles::FoldersSendRefusal(PromptFiles::Count(user->Files, PromptFileKind::Folder),
+                                                  capabilities.ReadsProjectFiles);
+    if (!refusal.empty())
+    {
+        TurnResult refused;
+        refused.Error = std::move(refusal);
+        m_Conversation.Finish(turn, refused);
+        return;
+    }
 
     // A message API resends the history; a local session continues its own transcript.
     inFlight->History = m_Conversation.HistoryBefore(turn);
     inFlight->Request.SystemPrompt = kSystemPrompt;
     inFlight->Request.History = inFlight->History;
     inFlight->Request.UserText = user->SentText();
+    for (const PromptFile& file : user->Files)
+        if (file.Kind == PromptFileKind::Image)
+            inFlight->Images.push_back(file);
+    inFlight->Request.Images = inFlight->Images;
     inFlight->Request.Model = reply->Model;
     inFlight->Request.Effort = reply->Effort;
     if (inFlight->Provider->Capabilities().OwnsTranscript)

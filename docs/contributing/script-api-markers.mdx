@@ -74,9 +74,10 @@ A parameter, a return value, or a record field must be of a kind in this table. 
 | `Mat4` | `Mathematics::Matrix4x4` | Column-major. |
 | `WorldPosition` | `Mathematics::WorldPosition` | Three doubles, 24 bytes, aligned to 8. A record field has no initializer: it starts at the origin. |
 | `ColorLinear` | `ColorLinear` | Four floats, linear. |
-| `Entity` | `ECS::EntityHandle` | The packed 32-bit entity id. |
+| `Entity` | `ECS::EntityHandle` | The handle's 64-bit value: the index, then the version. |
 | `RenderLayerMask` | `Rendering::RenderLayerMask` | The 32-bit word of layers. A parameter or a return value, never a record field. No default. |
 | `StringId` | `StringId` | The 64-bit hash of a name. |
+| `AssetGuid` | `GUID` | The GUID of an asset: 16 bytes in its text order. C# gets an `AssetGuid`. No default. |
 | `String` | `std::string_view` in, `std::string` returned | UTF-8 text. Never an out parameter or a record field. |
 | `Span` | `std::span<const T>` in, `std::span<T>` out | Parameters only. `T` is a value kind or a record. A `std::span<T>` is an out parameter: the function writes its results into it and returns their number as `std::int32_t`. The generators emit a `std::span<T>` of records or entities. |
 | `Record`, `Enum`, `Handle` | a type marked in a script API header | |

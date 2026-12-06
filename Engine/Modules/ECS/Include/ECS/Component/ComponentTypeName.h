@@ -1,18 +1,10 @@
 #pragma once
 
-// Compile-time, cross-compiler-stable component type identity.
-//
-// Identity is stable across DLL boundaries on Itanium-ABI platforms
-// when CXX_VISIBILITY_PRESET=hidden hides type_info RTTI symbols.
-// The consteval substring extraction produces a
-// normalized type name from the compiler's signature macro; Hash64 turns that
-// into a 64-bit identity.
-//
-// Cross-compiler byte-equality of the normalized name is enforced at compile
-// time, on whichever compiler is building: ComponentTypeNameTest.cpp
-// static_asserts the extracted spelling of its fixture types against the
-// expected literals, so a compiler whose signature format diverges fails the
-// build rather than silently registering a different name.
+// A component type's identity is the FNV-1a hash of its normalized name, built at
+// compile time from the compiler's signature macro: the same on every compiler and
+// across DLLs. ComponentTypeNameTest.cpp asserts the spellings at compile time.
+
+#include "Types/Fnv1a.h"
 
 #include <array>
 #include <cstddef>
@@ -216,31 +208,13 @@ inline const char* ComponentTypeNameCStr()
     return kComponentTypeNameStorage<T>.data();
 }
 
-// ---- 64-bit FNV-1a hash -------------------------------------------------
-
-inline constexpr std::uint64_t kFnv1aOffsetBasis = 0xcbf29ce484222325ULL;
-inline constexpr std::uint64_t kFnv1aPrime       = 0x00000100000001b3ULL;
-
-// constexpr (not consteval) so it works in both contexts:
-//  - inside consteval ComponentTypeHash<T>() the call is folded at compile time
-//  - ComponentRegistry::RegisterBlobComponent calls it with a runtime string_view
-// `h` continues a hash, so a name held in pieces hashes as their concatenation.
-constexpr std::uint64_t Hash64(std::string_view s, std::uint64_t h = kFnv1aOffsetBasis)
-{
-    for (char c : s)
-    {
-        h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
-        h *= kFnv1aPrime;
-    }
-    return h;
-}
-
-// Public: the 64-bit consteval component type identity; GetComponentTypeId<T>()
-// returns it.
+// Public: the 64-bit consteval component type identity, the FNV-1a hash of the
+// normalized name; GetComponentTypeId<T>() returns it. A component known only by
+// its name at run time gets the same id from Hashing::Fnv1a64(name).
 template <class T>
 consteval std::uint64_t ComponentTypeHash()
 {
-    return Hash64(ComponentTypeName<T>());
+    return Hashing::Fnv1a64(ComponentTypeName<T>());
 }
 
 } // namespace GameEngine::ECS

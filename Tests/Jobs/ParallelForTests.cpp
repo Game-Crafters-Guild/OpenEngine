@@ -15,6 +15,7 @@
 #include "HeldSlabFreelist.h"
 #include "HeldWorkers.h"
 #include "JoinOnScopeExit.h"
+#include "LatencyBudget.h"
 
 #include "JobSystem/ParallelAlgorithms.h"
 #include "JobSystem/TaskSlabPool.h"
@@ -402,6 +403,87 @@ TEST(ParallelFor, ACallerParkedOnALoopingHelperIsWokenByItsExit)
         << "the caller did not park on the helper's chunk";
 #endif
     delete fork;
+}
+
+// Forks in a row whose caller sleeps in its join: the helper's chunk outlasts
+// the caller's, so only the helper's exit wakes the caller. Each fork keeps the
+// time from the end of the helper's chunk to the caller's return.
+struct AsleepCallerForks
+{
+    static constexpr int kForks = 64;
+    // Well inside the 10 s of ForkReturnsInTime, so that a helper that never
+    // starts ends the forks with its own failure and not as a caller never woken.
+    static constexpr std::chrono::seconds kHelperStartBound{2};
+    WorkStealingThreadPool Pool{2};
+    std::atomic<bool> HelperStarted{false};
+    std::atomic<bool> HelperNeverStarted{false};
+    std::atomic<int64_t> HelperEndNs{0};
+    std::thread::id Caller;
+    double WorstWakeUs = 0.0;
+    int WorstFork = -1;
+
+    void Run()
+    {
+        Caller = std::this_thread::get_id();
+        for (int fork = 0; fork < kForks; ++fork)
+        {
+            HelperStarted.store(false);
+            ParallelFor(&Pool, 2, [this](size_t, size_t) { Chunk(); }, 1);
+            if (HelperNeverStarted.load())
+                return;
+            const double wakeUs = static_cast<double>(SteadyNowNs() - HelperEndNs.load()) / 1000.0;
+            if (wakeUs > WorstWakeUs)
+            {
+                WorstWakeUs = wakeUs;
+                WorstFork = fork;
+            }
+        }
+    }
+
+    void Chunk()
+    {
+        if (std::this_thread::get_id() == Caller)
+        {
+            if (!WaitUntil([this] { return HelperStarted.load(); }, kHelperStartBound))
+                HelperNeverStarted.store(true);
+            return;
+        }
+        HelperStarted.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        HelperEndNs.store(SteadyNowNs());
+    }
+};
+
+// A join wake that is lost or late shows only when the caller is asleep. Every
+// fork here puts it to sleep, so the wake of each fork must come within the
+// stall line that the lost-wakeup stress asserts.
+TEST(ParallelFor, ACallerAsleepInItsJoinIsWokenByEveryHelperExit)
+{
+    // Leaked if a caller is never woken: its thread still refers to it.
+    auto* forks = new AsleepCallerForks;
+#if GE_DEBUG_INSTRUMENTATION
+    const uint64_t parksBefore = WorkStealingThreadPool::GetClaimCallerParksForTests();
+#endif
+    if (!ForkReturnsInTime([forks] { forks->Run(); }))
+    {
+        ADD_FAILURE() << "a caller asleep in its join was never woken";
+        return;
+    }
+    if (forks->HelperNeverStarted.load())
+    {
+        ADD_FAILURE() << "a helper did not start within " << AsleepCallerForks::kHelperStartBound.count() << " s";
+        delete forks;
+        return;
+    }
+    EXPECT_LT(forks->WorstWakeUs, kLostWakeupLineUs)
+        << "the wake of fork " << forks->WorstFork << " came late: " << forks->WorstWakeUs << " us after the helper's exit";
+#if GE_DEBUG_INSTRUMENTATION
+    const uint64_t parks = WorkStealingThreadPool::GetClaimCallerParksForTests() - parksBefore;
+    std::printf("[AsleepCaller] caller parks %llu of %d forks, worst wake %.1f us\n",
+                static_cast<unsigned long long>(parks), AsleepCallerForks::kForks, forks->WorstWakeUs);
+    EXPECT_GE(parks, static_cast<uint64_t>(AsleepCallerForks::kForks / 2)) << "the test did not park its caller";
+#endif
+    delete forks;
 }
 
 #if GE_DEBUG_INSTRUMENTATION

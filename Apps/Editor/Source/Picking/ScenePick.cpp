@@ -2,9 +2,12 @@
 
 #include "ECS/ECS.h"
 #include "ECS/ECSTemplates.h"
+#include "Mathematics/WorldRay.h"
 #include "Picking/EditorPickProviders.h"
 #include "Scene/SceneRaycastHost.h"
 #include "SceneView/SceneViewEye.h"
+
+#include <cmath>
 
 namespace GameEngine::Editor::Picking
 {
@@ -64,19 +67,31 @@ Scene::HostRaycastInputs CollectHostInputs(ECS::World& world, const Scene::PickO
 
 } // namespace
 
-Scene::PickResult PickScene(const Mathematics::Ray3D& ray,
+Scene::PickResult PickScene(const Mathematics::WorldRay& ray,
                             ECS::World& world,
                             const Scene::PickOptions& options)
 {
     return Scene::RaycastSceneForHost(ray, world, options, CollectHostInputs(world, options));
 }
 
-void PickSceneAll(const Mathematics::Ray3D& ray,
+void PickSceneAll(const Mathematics::WorldRay& ray,
                   ECS::World& world,
                   std::vector<Scene::PickHit>& outHits,
                   const Scene::PickOptions& options)
 {
     Scene::RaycastSceneAllForHost(ray, world, outHits, options, CollectHostInputs(world, options));
+}
+
+bool SamePickRay(const Mathematics::WorldRay& a, const Mathematics::WorldRay& b)
+{
+    constexpr double kOriginTolerance = 1.0e-6;
+    constexpr float kDirectionTolerance = 1.0e-6f;
+    return std::fabs(a.Origin.X - b.Origin.X) < kOriginTolerance &&
+           std::fabs(a.Origin.Y - b.Origin.Y) < kOriginTolerance &&
+           std::fabs(a.Origin.Z - b.Origin.Z) < kOriginTolerance &&
+           std::fabs(a.Direction.x - b.Direction.x) < kDirectionTolerance &&
+           std::fabs(a.Direction.y - b.Direction.y) < kDirectionTolerance &&
+           std::fabs(a.Direction.z - b.Direction.z) < kDirectionTolerance;
 }
 
 } // namespace GameEngine::Editor::Picking

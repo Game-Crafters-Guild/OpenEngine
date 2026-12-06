@@ -67,7 +67,7 @@ public:
                 JobSystem::WorkStealingThreadPool* pool);
 
     /// The pages the tiled terrain `terrain` still bakes, in every plane: the queued edit pages, the wanted
-    /// pages a plane lacks and the pages of its job. A page queued again while its job bakes it counts twice.
+    /// pages a plane lacks and the pages of its job.
     std::size_t PendingPages(const TiledTerrainHandle& terrain) const;
 
     /// The `plane` store of the tiled terrain `terrain`, readable while it bakes: the source of the
@@ -84,8 +84,8 @@ private:
     struct Session;
 
     // One terrain of Update's frame, whose world Y is `originY`: makes, keeps or forgets its stores and
-    // notes its edits. At their settle it queues their pages or makes the stores again, then it bakes
-    // kLevel0PagesAFrame pages.
+    // notes its edits. At their settle it queues their pages or makes the stores again, then it starts
+    // the next job of kPagesAJob pages.
     void UpdateTerrain(ECS::World& world, ECS::EntityHandle entity, const Components::Terrain& terrain, float32 originY,
                        TerrainService& service, TerrainModifierSystem& system, JobSystem::WorkStealingThreadPool* pool,
                        const std::filesystem::path& directory);

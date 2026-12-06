@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine::Scene
 {
@@ -44,6 +45,11 @@ class ISceneAssetResolver
 
     // Query GUID and asset type from an absolute path.
     virtual bool TryGetGuidAndType(const std::filesystem::path& absolutePath, GUID& outGuid, AssetType& outType) const = 0;
+
+    // The root folder of each mounted asset source: the project's assets and each package. A scene read follows an
+    // [include] only to a file in one of these folders: an export ships and the editor watches only these files. A
+    // read with no resolver, or a resolver that names no folder, follows every include.
+    virtual std::vector<std::filesystem::path> GetSourceRoots() const = 0;
 };
 
 } // namespace GameEngine::Scene

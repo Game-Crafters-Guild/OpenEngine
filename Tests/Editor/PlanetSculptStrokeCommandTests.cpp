@@ -30,7 +30,7 @@ using GameEngine::PageStreaming::PageAddress;
 using GameEngine::TerrainECS::PlanetSculptDab;
 using GameEngine::TerrainECS::TerrainService;
 
-constexpr uint32 kPlanet = 7;
+const ECS::EntityHandle kPlanet(7, 1);
 constexpr float64 kPlanetRadius = 500.0;
 constexpr float32 kTexel = 1.0f;
 constexpr float32 kSmallBrush = 0.05f; // 25 m at 500 m: a level-0 write
@@ -117,7 +117,7 @@ TEST_F(PlanetSculptStrokeCommandTests, StrokeUndoRedoRestoresTheComposedPagesByt
         const std::size_t entries = undo.GetUndoCount();
         ASSERT_TRUE(Stroke(undo, {{0.0f, 1.0f, 0.0f}, {0.05f, 1.0f, 0.0f}, {0.1f, 1.0f, 0.05f}}, radius, -1.5f));
         EXPECT_EQ(undo.GetUndoCount(), entries + 1u) << "one stroke of three dabs is one undo entry";
-        EXPECT_STREQ(undo.PeekUndoName(), "Planet Sculpt Stroke");
+        EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Planet Sculpt Stroke");
         const ComposedPages after = Compose(svc, m_FaceSamples);
         ASSERT_NE(after, before) << "the stroke changes the layer";
 
@@ -171,4 +171,38 @@ TEST_F(PlanetSculptStrokeCommandTests, AStrokeWithNoStrengthRecordsNothing)
     UndoRedoService undo;
     EXPECT_FALSE(Stroke(undo, {{0.0f, 1.0f, 0.0f}}, kSmallBrush, 0.0f));
     EXPECT_EQ(undo.GetUndoCount(), 0u);
+}
+
+TEST_F(PlanetSculptStrokeCommandTests, EstimateMemoryBytesTracksCapturedPagesAndRespectsBudget)
+{
+    TerrainService& svc = TerrainService::Get();
+    auto captureStroke = [&](float32 amplitude)
+    {
+        svc.BeginPlanetSculptStroke(kPlanet, m_FaceSamples);
+        svc.ApplyPlanetSculptDab(kPlanet, m_FaceSamples, PlanetSculptDab({0.0f, 1.0f, 0.0f}, kSmallBrush, amplitude));
+        std::vector<HeightPageLayerPage> before = svc.TakePlanetSculptStroke(kPlanet);
+        std::vector<HeightPageLayerPage> after = svc.CopyPlanetSculptPages(kPlanet, before);
+        return PlanetSculptStrokeCommand(&svc, kPlanet, std::move(before), std::move(after));
+    };
+
+    const PlanetSculptStrokeCommand firstStroke = captureStroke(2.0f);
+    const std::size_t firstStrokeBytes = firstStroke.EstimateMemoryBytes();
+    ASSERT_GT(firstStrokeBytes, 0u);
+
+    const PlanetSculptStrokeCommand secondStroke = captureStroke(1.0f);
+    const std::size_t secondStrokeBytes = secondStroke.EstimateMemoryBytes();
+    ASSERT_GT(secondStrokeBytes, firstStrokeBytes);
+
+    UndoRedoService budgetedUndo({1024u, secondStrokeBytes});
+    ASSERT_TRUE(Stroke(budgetedUndo, {{0.0f, 1.0f, 0.0f}}, kSmallBrush, 1.0f));
+    const UndoRedoService::NodeId firstId = budgetedUndo.GetCurrentNodeId();
+    ASSERT_TRUE(Stroke(budgetedUndo, {{0.0f, 1.0f, 0.0f}}, kSmallBrush, 1.0f));
+    const UndoRedoService::NodeId secondId = budgetedUndo.GetCurrentNodeId();
+    ASSERT_TRUE(Stroke(budgetedUndo, {{0.0f, 1.0f, 0.0f}}, kSmallBrush, 1.0f));
+    const UndoRedoService::NodeId thirdId = budgetedUndo.GetCurrentNodeId();
+
+    ASSERT_EQ(budgetedUndo.GetUndoCount(), 1u);
+    EXPECT_EQ(budgetedUndo.GetUndoEntryIdAt(0), thirdId);
+    EXPECT_EQ(budgetedUndo.FindHistoryNode(firstId), nullptr);
+    EXPECT_EQ(budgetedUndo.FindHistoryNode(secondId), nullptr);
 }

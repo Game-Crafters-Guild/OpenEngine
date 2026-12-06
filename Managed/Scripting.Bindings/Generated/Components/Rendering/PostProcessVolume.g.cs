@@ -33,7 +33,7 @@ namespace GameEngine.Scripting
         Lights = 1,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 48)]
+    [StructLayout(LayoutKind.Explicit, Size = 28)]
     [BuiltInComponent("GameEngine::Components::PostProcessVolume")]
     public partial struct PostProcessVolume : IComponent
     {
@@ -79,11 +79,5 @@ namespace GameEngine.Scripting
                 ? value
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "PostProcessVolume.Look is Neutral, Filmic or Photographic.");
         }
-
-        [FieldOffset(28)]
-        public float NightTintStrength;
-
-        [FieldOffset(32)]
-        public ColorLinear NightTintColor;
     }
 }

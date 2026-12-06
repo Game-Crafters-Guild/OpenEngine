@@ -1,6 +1,7 @@
 #include "Engine/Rendering/SunGlareRenderFeature.h"
 
 #include "Engine/Rendering/RenderOrigin.h"
+#include "Engine/Rendering/SunGlareReport.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
@@ -49,6 +50,25 @@ uint32_t ResolveSet0Binding(const ShaderPackage& package, const char* name, uint
                          "reflection; falling back to literal {}",
                          name, fallback);
     return fallback;
+}
+
+// The set-0 layout from a package's reflection, so the image shapes (depth array, multisampled probe, filtered
+// LUT) match what the shader declares; WebGPU bakes those into the bind group layout.
+DescriptorSetLayoutDesc LayoutFromMeta(const ShaderPackage& package, const char* name)
+{
+    DescriptorSetLayoutDesc layout{};
+    for (const auto& setMeta : package.meta.Sets)
+    {
+        if (setMeta.Set != 0)
+            continue;
+        MaterialBuilder::FillSetLayout(setMeta, layout);
+        break;
+    }
+    // The meta strings die with the package; the layout outlives it.
+    for (DescriptorBinding& b : layout.bindings)
+        b.debugName = nullptr;
+    layout.debugName = name;
+    return layout;
 }
 } // namespace
 
@@ -104,25 +124,7 @@ bool SunGlareRenderFeature::Initialize(IDevice* device)
     m_CastersBinding = ResolveSet0Binding(pkg, "uCasters", 3u);
     m_ExposureBinding = ResolveSet0Binding(pkg, "uExposure", 5u);
 
-    // The layouts come from each package's reflection so the image shapes
-    // (depth array, multisampled probe, filtered LUT) match what the shader
-    // declares; WebGPU bakes those into the bind group layout.
-    const auto layoutFromMeta = [](const ShaderPackage& package, const char* name) {
-        DescriptorSetLayoutDesc layout{};
-        for (const auto& setMeta : package.meta.Sets)
-        {
-            if (setMeta.Set != 0)
-                continue;
-            layout = MaterialBuilder::BuildSetLayout(setMeta);
-            break;
-        }
-        // The meta strings die with the package; the layout outlives it.
-        for (DescriptorBinding& b : layout.bindings)
-            b.debugName = nullptr;
-        layout.debugName = name;
-        return layout;
-    };
-    m_Layout = layoutFromMeta(pkg, "SunGlare.Set0");
+    m_Layout = LayoutFromMeta(pkg, "SunGlare.Set0");
 
     m_Pipeline = {};
     m_Pipeline.type = PipelineType::Graphics;
@@ -154,7 +156,7 @@ bool SunGlareRenderFeature::Initialize(IDevice* device)
 
     if (vsMS)
     {
-        m_LayoutMS = layoutFromMeta(pkgMS, "SunGlare.Set0.MS");
+        m_LayoutMS = LayoutFromMeta(pkgMS, "SunGlare.Set0.MS");
         PipelineDesc msDesc = m_Pipeline;
         msDesc.vertexShader = *vsMS;
         msDesc.descriptorSetLayouts = {m_LayoutMS};
@@ -273,6 +275,87 @@ float SunGlareRenderFeature::GetSkylineVisibility(uint32_t viewId, const Mathema
     const float sunTangent = sunDir.y / sunHoriz;
     const float radiusTangent = kSunAngularRadiusRad; // tan(r) == r at this size
     return Math::SmoothStep(entry->Tangent - radiusTangent, entry->Tangent + radiusTangent, sunTangent);
+}
+
+std::shared_ptr<SunGlareReport> SunGlareRenderFeature::OpenReport()
+{
+    if (std::shared_ptr<SunGlareReport> open = m_Report.lock(); open && !open->Closed)
+        return open;
+    auto report = std::make_shared<SunGlareReport>();
+    m_Report = report;
+    return report;
+}
+
+SunGlareViewReport* SunGlareRenderFeature::BeginViewReport(uint32_t viewId)
+{
+    if (m_Report.expired())
+        return nullptr;
+    const std::shared_ptr<SunGlareReport> report = m_Report.lock();
+    if (!report || report->Closed)
+        return nullptr;
+    for (const SunGlareViewReport& entry : report->Views)
+        if (entry.ViewId == viewId)
+            return nullptr;
+    SunGlareViewReport& entry = report->Views.emplace_back();
+    entry.ViewId = viewId;
+    return &entry;
+}
+
+GraphicsPipelineId SunGlareRenderFeature::GetReportPipelineId(uint32_t sampleCount)
+{
+    if (!m_Initialized)
+        return {};
+    if (!m_ReportPipelinesLoaded)
+    {
+        m_ReportPipelinesLoaded = true;
+        m_ReportPipelineId = InternReportPipeline("Shaders/sun_glare_report.shaderpkg", "SunGlare.Report", m_ReportLayout);
+        m_ReportPipelineIdMS =
+            InternReportPipeline("Shaders/sun_glare_report_ms.shaderpkg", "SunGlare.Report.MS", m_ReportLayoutMS);
+    }
+    return sampleCount > 1u ? m_ReportPipelineIdMS : m_ReportPipelineId;
+}
+
+// The report's packages hold the glare's vertex stages as they ship (the same compiled modules) and a fragment
+// stage that writes the stage's flat values. One texel for each draw: no depth, no blend.
+GraphicsPipelineId SunGlareRenderFeature::InternReportPipeline(const char* packagePath, const char* name,
+                                                               DescriptorSetLayoutDesc& outLayout)
+{
+    ShaderPackage pkg{};
+    std::string loadErr;
+    if (!LoadShaderPkg(packagePath, m_Device->PreferredShaderSource(), pkg, &loadErr))
+    {
+        Logger::Log::Warning("SunGlareRenderFeature: the report is unavailable, failed to load {}: {}", packagePath,
+                             loadErr);
+        return {};
+    }
+    const auto vs = pkg.stageBytes.find("vs");
+    const auto fs = pkg.stageBytes.find("fs");
+    if (vs == pkg.stageBytes.end() || fs == pkg.stageBytes.end() || vs->second.empty() || fs->second.empty())
+    {
+        Logger::Log::Warning("SunGlareRenderFeature: the report is unavailable, {} has no vs/fs stage bytes.",
+                             packagePath);
+        return {};
+    }
+    outLayout = LayoutFromMeta(pkg, name);
+
+    PipelineDesc desc{};
+    desc.type = PipelineType::Graphics;
+    desc.vertexShader = vs->second;
+    desc.pixelShader = fs->second;
+    desc.rasterizationSamples = 1;
+    desc.EnableDepthTest(false);
+    desc.SetCullingMode(CullModeFlagBits::None);
+    desc.pushConstantSize = sizeof(SunGlarePushConstants);
+    desc.pushConstantStagesMask = kVertexStage;
+    desc.EnableBlending(false);
+    desc.AddDynamicState(DynamicState::Viewport);
+    desc.AddDynamicState(DynamicState::Scissor);
+    desc.descriptorSetLayouts.push_back(outLayout);
+    desc.debugName = name;
+    const GraphicsPipelineId id = PipelineDescTranslator::InternGraphics(*m_Device, desc);
+    if (!id.IsValid())
+        Logger::Log::Warning("SunGlareRenderFeature: the report is unavailable, failed to intern {}.", name);
+    return id;
 }
 
 void SunGlareRenderFeature::OnDeviceRebuilt(IDevice* device)

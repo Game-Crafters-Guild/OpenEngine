@@ -1,16 +1,19 @@
 ---
 title: Bloom, scattering and cinematic halation
-description: What the Bloom Effect's Intensity, Diffusion, and Spread do, how Film Simulation's halation differs, and how the passes compose and filter.
+description: What the Bloom Effect's Threshold, Intensity, Diffusion, and Spread do and their defaults, how Film Simulation's halation differs, and how the passes compose and filter.
 ---
 
 Bloom has one additive intensity and a separate Diffusion amount. Cinematic halation belongs to Film Simulation and has an independent highlight source, radius, tint, and intensity. None of these controls changes another's meaning.
 
-| Control | Meaning |
-|---|---|
-| Intensity | Gain of thresholded highlights, added after filtering. Zero adds no highlight bloom. |
-| Diffusion | A soft, threshold-free haze of the frame mixed over the whole image, as a fraction (0–1). It is energy-conserving: it moves light rather than adding it. Zero turns it off and skips its passes. |
-| Spread | How far highlight bloom reaches, from a tight glow to a wide halo. It shapes the Diffusion haze the same way and changes neither amount. |
-| Film Simulation → Halation | Highlight halo with its own amount, full-resolution-pixel radius, and HDR tint. Works with Bloom Effect absent or disabled. |
+Bloom acts only where a Post Process Volume carries a Bloom Effect. A world without one has no bloom. A Bloom Effect starts with the defaults below.
+
+| Control | Default | Meaning |
+|---|---|---|
+| Threshold | 1.0 | Brightness, in exposed units, above which a pixel feeds the highlight bloom. At 1.0, a pixel feeds it from about the display's white upward. |
+| Intensity | 1 | Gain of thresholded highlights, added after filtering. Zero adds no highlight bloom. |
+| Diffusion | 0 | A soft, threshold-free haze of the frame mixed over the whole image, as a fraction (0–1). It is energy-conserving: it moves light rather than adding it. Zero turns it off and skips its passes. |
+| Spread | 0.5 | How far highlight bloom reaches, from a tight glow to a wide halo. It shapes the Diffusion haze the same way and changes neither amount. |
+| Film Simulation → Halation | None (a Film Simulation control) | Highlight halo with its own amount, full-resolution-pixel radius, and HDR tint. Works with Bloom Effect absent or disabled. |
 
 ## Composition
 

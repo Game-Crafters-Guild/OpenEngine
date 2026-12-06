@@ -12,6 +12,7 @@
 #include "Spline/SplineEvaluator.h"
 #include "Spline/SplineTypes.h"
 #include "Spline/SplineUtility.h"
+#include "SceneView/SceneViewProjection.h"
 #include "SceneView/SplineTool/SplineOwnerQuery.h"
 #include "SceneView/SplineTool/SplineTool.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
@@ -201,8 +202,7 @@ static FloatField* AddSplineFloatRowWithUndo(UIElement* parent,
             {
                 UndoRedoService::InteractiveEdit ie =
                     undo->BeginInteractiveEdit(undoEditName,
-                        MakeSplineEditableSnapshotTarget(splineService, splineHandle, world, entity, notifications,
-                                                         undoEditName));
+                        MakeSplineEditableSnapshotTarget(splineService, splineHandle, world, entity, notifications));
                 if (!ie)
                     return;
                 editPtr->emplace(std::move(ie));
@@ -276,10 +276,6 @@ static Vector3Field* AddSplineVector3RowWithUndo(
     using OptEdit = std::optional<UndoRedoService::InteractiveEdit>;
     auto editPtr = std::make_shared<OptEdit>();
 
-    UIElement* row = InspectorUI::AddRow(parent);
-    InspectorUI::AddLabel(row, rowLabel, tooltip);
-    UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
-
     auto field = std::make_unique<Vector3Field>();
     field->AddClass("inspector-vector3");
     field->SetDefaultValue(Rendering::Vector3(defaultResetValue.x, defaultResetValue.y, defaultResetValue.z));
@@ -297,8 +293,7 @@ static Vector3Field* AddSplineVector3RowWithUndo(
             {
                 UndoRedoService::InteractiveEdit ie =
                     undo->BeginInteractiveEdit(undoEditName,
-                        MakeSplineEditableSnapshotTarget(splineService, splineHandle, world, entity, notifications,
-                                                         undoEditName));
+                        MakeSplineEditableSnapshotTarget(splineService, splineHandle, world, entity, notifications));
                 if (!ie)
                     return;
                 editPtr->emplace(std::move(ie));
@@ -354,7 +349,7 @@ static Vector3Field* AddSplineVector3RowWithUndo(
             }
         });
 
-    fieldContainer->AddChild(std::move(field));
+    InspectorUI::AddVector3Row(parent, rowLabel, tooltip, std::move(field));
     return raw;
 }
 
@@ -404,8 +399,8 @@ struct ResamplePreviewState
     // Entity-local frames from SampleUniform — the authoritative resample
     // source, carrying every interpolated per-point channel.
     std::vector<Spline::SplineFrame> SourceFrames;
-    // The same positions in world space when the entity has a WorldTransform:
-    // simplification tolerance is measured in world units.
+    // The same positions in world axes and units, as offsets from the entity's sector origin, when the
+    // entity has a WorldTransform: simplification tolerance is measured in world units.
     std::vector<Mathematics::Vector3> MeasurePositions;
     // The control points before the resample, entity-local: what the recipes
     // addressed by point are re-addressed from when it commits.
@@ -439,7 +434,10 @@ bool CaptureResampleSource(const Spline::SplineData& data,
                                     : nullptr;
     if (xf)
     {
-        const Mathematics::Matrix4x4 localToWorld = xf->ToMatrix4x4(xf->GetPosition() - Mathematics::WorldPosition{});
+        // The simplify reads distances only: the sector origin keeps the samples exact far out, and is the
+        // world origin in sector (0,0,0).
+        const Mathematics::Matrix4x4 localToWorld =
+            xf->ToMatrix4x4(xf->GetPosition() - Editor::SceneTools::PointerAnchorOf(xf->GetPosition()));
         for (const auto& frame : state.SourceFrames)
             state.MeasurePositions.push_back(localToWorld.TransformPoint(frame.Position));
     }
@@ -648,7 +646,7 @@ void RegisterSplineInspectors()
                                         undo->BeginInteractiveEdit(
                                             "Resample Spline",
                                             MakeSplineEditableSnapshotTarget(
-                                                splineService, handle, w, e, n, "Resample Spline"));
+                                                splineService, handle, w, e, n));
                                     if (edit)
                                         previewState->Edit.emplace(std::move(edit));
                                 }

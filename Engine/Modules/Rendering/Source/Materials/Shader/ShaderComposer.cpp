@@ -9,9 +9,11 @@
 #include "Rendering/Materials/UserKeyword.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
 #include "Rendering/Materials/MaterialShaderIncludeRoots.h"
+#include "AdapterMaterialReads.h"
 #include "ShaderSourceCache.h"
 
 #include "Logger/Logger.h"
+#include "Types/FlatMap.h"
 #include "Types/NearestName.h"
 #include "Types/PathUtils.h"
 
@@ -22,7 +24,7 @@
 #include <optional>
 #include <sstream>
 #include <string_view>
-#include <unordered_map>
+#include <type_traits>
 #include <vector>
 
 namespace GameEngine
@@ -278,6 +280,24 @@ std::vector<std::string> DiagnoseUnreadDeclaredProperties(const ShaderPropertyTa
     return lines;
 }
 
+// The body of GE_SeedDeclaredSurfaceOutput (Includes/surface_io.glsl): one copy from Props per
+// seed key with a lane. Empty when no seed key has a lane; the program then has no seed.
+std::string GenerateSurfaceOutputSeed(const ShaderPropertyTable& table)
+{
+    std::string copies;
+    for (const AdapterMaterialRead& read : kAdapterMaterialReads)
+    {
+        if (!read.SeedsSurfaceOutput)
+            continue;
+        const ShaderProperty* property = table.Find(read.Name);
+        if (property && property->HasLane)
+            copies += "    o." + std::string(read.Name) + " = Props." + std::string(read.Name) + ";\n";
+    }
+    if (copies.empty())
+        return {};
+    return "void GE_SeedDeclaredSurfaceOutput(inout SurfaceOutput o)\n{\n" + copies + "}\n";
+}
+
 // Quote a resolved shader path as a literal #include argument. The composed
 // source is a cache key input, so an absolute spelling here would pin every
 // compiled variant to the machine that composed it.
@@ -360,6 +380,62 @@ static bool ResolvesInMaterialDirectory(const std::filesystem::path& reference,
     return std::filesystem::exists((materialDir / reference).lexically_normal(), ec);
 }
 
+// True where the native text of a path is narrow (macOS, Linux). There a path is absolute
+// when its text starts with '/', and fs::absolute returns an absolute path unchanged.
+constexpr bool kNarrowPathText = std::is_same_v<std::filesystem::path::value_type, char>;
+
+// fs::path(reference).is_absolute(), without a path built where the native text is narrow.
+static bool IsAbsoluteReference(const std::string& reference)
+{
+    if constexpr (kNarrowPathText)
+        return reference.starts_with('/');
+    else
+        return std::filesystem::path(reference).is_absolute();
+}
+
+// The roots ResolveShaderReference probes after materialDir, in probe order, and their
+// memo signature (ShaderSourceCache::MakeRootsSignature).
+struct ShaderSearchRoots
+{
+    std::vector<std::filesystem::path> Roots;
+    std::string Signature;
+};
+
+// True when `roots` holds the text of the context's roots, in probe order.
+static bool HoldsRootsOf(const std::vector<std::filesystem::path>& roots, const MaterialBuildContext& context)
+{
+    const size_t projectCount = context.ProjectRoots.size();
+    const size_t packageCount = context.PackageShaderDirs.size();
+    if (roots.size() != projectCount + packageCount + 1)
+        return false;
+    for (size_t index = 0; index < projectCount; ++index)
+        if (roots[index].native() != context.ProjectRoots[index].native())
+            return false;
+    for (size_t index = 0; index < packageCount; ++index)
+        if (roots[projectCount + index].native() != context.PackageShaderDirs[index].native())
+            return false;
+    return roots.back().native() == context.AdapterShaderDir.native();
+}
+
+// The search roots of `context`. Held per thread for the last roots asked for, so a resolve
+// against the same roots builds neither the list nor its signature again.
+static const ShaderSearchRoots& SearchRootsOf(const MaterialBuildContext& context)
+{
+    thread_local ShaderSearchRoots held;
+    if (HoldsRootsOf(held.Roots, context))
+        return held;
+    // Make the list and its signature first: when either throws, the held pair stays as it was.
+    std::vector<std::filesystem::path> roots;
+    roots.reserve(context.ProjectRoots.size() + context.PackageShaderDirs.size() + 1);
+    roots.insert(roots.end(), context.ProjectRoots.begin(), context.ProjectRoots.end());
+    roots.insert(roots.end(), context.PackageShaderDirs.begin(), context.PackageShaderDirs.end());
+    roots.push_back(context.AdapterShaderDir);
+    std::string signature = ShaderSourceCache::MakeRootsSignature(roots);
+    held.Roots = std::move(roots);
+    held.Signature = std::move(signature);
+    return held;
+}
+
 // Human-readable list of every root ResolveShaderReference consults, in probe
 // order, for unresolved-surface diagnostics.
 static std::string DescribeSearchedShaderRoots(const std::filesystem::path& materialDir,
@@ -401,7 +477,7 @@ static void MergeSurfaceShaderVariantDefines(std::vector<std::string>& defines,
         addDefine("HAS_TANGENT");
 
     if (doc.surfaceShader.find("terrain_grass_surface.glsl") != std::string::npos)
-        addDefine("GE_TWO_SIDED_KEEP_NORMAL");
+        addDefine(std::string(kTwoSidedKeepNormalDefine));
 
     if (ShaderGraph::IsShaderGraphSource(surfaceSource))
     {
@@ -547,6 +623,16 @@ bool ShaderComposer::HoldsTextureSlotsOfFile(const std::filesystem::path& surfac
     return ShaderSourceCache::Get().HoldsTextureSlots(ShaderSourceCache::NormalizedKey(surfacePath));
 }
 
+std::optional<TextureSlotResolution> ShaderComposer::ResolveTextureSlotsOfSurface(
+    const std::string& surfaceShader, const std::filesystem::path& materialDir, const MaterialBuildContext& context)
+{
+    const std::shared_ptr<const TextureSlotResolution> slots =
+        ResolveTextureSlotsOfFile(ResolveSurfaceShaderPath(surfaceShader, materialDir, context));
+    if (!slots || slots->Rejected)
+        return std::nullopt;
+    return *slots;
+}
+
 bool ShaderComposer::ReadSourceFileText(const std::filesystem::path& path, std::string& out)
 {
     return ShaderSourceCache::Get().ReadText(path, out);
@@ -625,7 +711,7 @@ TextureSlotResolution ShaderComposer::ResolveTextureSlots(const std::string& sur
 
     // 4. Pack user names into the lowest unclaimed ordinals, lexicographic order.
     std::sort(userNames.begin(), userNames.end());
-    std::unordered_map<std::string, uint8_t> userToOrdinal;
+    FlatMap<std::string, uint8_t> userToOrdinal;
     for (const std::string& name : userNames)
     {
         uint8_t ord = kTextureSlotWindow;
@@ -645,7 +731,7 @@ TextureSlotResolution ShaderComposer::ResolveTextureSlots(const std::string& sur
             return result;
         }
         claimed[ord] = true;
-        userToOrdinal[name] = ord;
+        userToOrdinal.InsertOrAssign(name, ord);
     }
 
     // 5. Emit declared slots in declaration order (stable macro emission).
@@ -653,7 +739,7 @@ TextureSlotResolution ShaderComposer::ResolveTextureSlots(const std::string& sur
     for (const std::string& name : declared)
     {
         const uint8_t wk = WellKnownSlotOrdinal(name);
-        const uint8_t ord = (wk < kTextureSlotWindow) ? wk : userToOrdinal[name];
+        const uint8_t ord = (wk < kTextureSlotWindow) ? wk : userToOrdinal.GetOrInsert(name);
         result.DeclaredSlots.emplace_back(name, ord);
     }
     return result;
@@ -664,36 +750,44 @@ std::filesystem::path ShaderComposer::ResolveShaderReference(const std::string& 
                                                              const MaterialBuildContext& context)
 {
     namespace fs = std::filesystem;
-    fs::path p(relativePath);
-    if (p.is_absolute())
-        return fs::absolute(p);
+    if (IsAbsoluteReference(relativePath))
+    {
+        if constexpr (kNarrowPathText)
+            return fs::path(relativePath);
+        else
+            return fs::absolute(fs::path(relativePath));
+    }
 
     // Search order: materialDir, ProjectRoots, PackageShaderDirs, AdapterShaderDir. An empty
     // materialDir means the material's asset path is unknown, so that step is skipped.
     // ShaderSourceCache holds the answer until the next announcement, so a repeat touches no file.
-    std::vector<fs::path> roots;
-    roots.reserve(context.ProjectRoots.size() + context.PackageShaderDirs.size() + 1);
-    roots.insert(roots.end(), context.ProjectRoots.begin(), context.ProjectRoots.end());
-    roots.insert(roots.end(), context.PackageShaderDirs.begin(), context.PackageShaderDirs.end());
-    roots.push_back(context.AdapterShaderDir);
-    const ShaderSourceCache::ResolutionPtr resolution = ShaderSourceCache::Get().Resolve(
-        materialDir, roots, ShaderSourceCache::MakeRootsSignature(roots), relativePath);
+    const ShaderSearchRoots& search = SearchRootsOf(context);
+    const ShaderSourceCache::ResolutionPtr resolution =
+        ShaderSourceCache::Get().Resolve(materialDir, search.Roots, search.Signature, relativePath);
     if (resolution)
+    {
+        // The key of an absolute candidate is its lexically normal text: the answer itself.
+        if constexpr (kNarrowPathText)
+        {
+            if (resolution->Candidate.is_absolute())
+                return fs::path(resolution->Key);
+        }
         return fs::absolute(resolution->Candidate.lexically_normal());
+    }
 
     // Nowhere found: name a concrete candidate for the caller's diagnostics —
     // the materialDir one when a material dir exists, the engine-tree one
     // otherwise.
     const fs::path missBase = materialDir.empty() ? context.AdapterShaderDir : materialDir;
-    return fs::absolute((missBase / p).lexically_normal());
+    return fs::absolute((missBase / relativePath).lexically_normal());
 }
 
 std::filesystem::path ShaderComposer::ResolveSurfaceShaderPath(const std::string& surfaceShader,
                                                                const std::filesystem::path& materialDir,
                                                                const MaterialBuildContext& context)
 {
-    const std::string relativePath = surfaceShader.empty() ? std::string(kDefaultSurfaceShader) : surfaceShader;
-    return ResolveShaderReference(relativePath, materialDir, context);
+    static const std::string kDefaultSurface(kDefaultSurfaceShader);
+    return ResolveShaderReference(surfaceShader.empty() ? kDefaultSurface : surfaceShader, materialDir, context);
 }
 
 std::filesystem::path ShaderComposer::ShaderLocalDirectory(const std::string& surfaceShader,
@@ -787,10 +881,8 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     if (haveSurface)
         MergeSurfaceShaderVariantDefines(result.defines, doc, surfaceSource, materialDir);
 
-    // Either modifier form deforms vertices. The vertex adapter guards the InstanceData
-    // clock fields on this one define, so a variant without a modifier composes exactly
-    // the rigid path. Derived from the merged list rather than the key: a materialized
-    // graph reaches HAS_VERTEX_MODIFIER through its @sg-variant tag, never the key.
+    // Either modifier form deforms vertices; the vertex adapter guards the clock fields on this one define.
+    // It is read from the merged list, which holds a graph's @sg-variant tag also under a key without the bit.
     {
         const auto hasDefine = [&](const char* name)
         {
@@ -798,7 +890,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
                    result.defines.end();
         };
         if (hasDefine("HAS_VERTEX_MODIFIER") || hasDefine("HAS_VERTEX_OUTPUT_MODIFIER"))
-            result.defines.push_back("GE_VERTEX_DEFORMATION");
+            result.defines.emplace_back(kVertexDeformationDefine);
     }
 
     // Named texture slots: resolve the surface's `@texture` declarations to
@@ -902,7 +994,11 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     // The marker sits at a known line of the raw adapter; a #line after the
     // block keeps every later adapter diagnostic on its true line.
     const std::string declaredBlock = GenerateDeclaredPropertiesBlock(*declared);
-    auto substituteDeclaredBlock = [&](std::string& src, const std::filesystem::path& adapterPath, bool required)
+    const std::string surfaceOutputSeed = GenerateSurfaceOutputSeed(*declared);
+    if (!surfaceOutputSeed.empty())
+        result.defines.emplace_back(kSeedDeclaredSurfaceOutputDefine);
+    auto substituteDeclaredBlock = [&](std::string& src, const std::filesystem::path& adapterPath,
+                                       const std::string& block, bool required)
     {
         static constexpr std::string_view kMarker = "// GE_DECLARED_PROPERTIES";
         const size_t at = src.find(kMarker);
@@ -919,13 +1015,14 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
         // roots a host configures (a root-relative spelling) — the offline cook
         // and a compiler-less runtime have to agree byte for byte.
         src.replace(at, kMarker.size(),
-                    declaredBlock + "#line " + std::to_string(markerLine + 1) + " \"" +
+                    block + "#line " + std::to_string(markerLine + 1) + " \"" +
                         adapterPath.filename().generic_string() + "\"");
         return true;
     };
-    if (!substituteDeclaredBlock(fsSrc, fsPath, true))
+    // Only the fragment adapter includes surface_io.glsl, so only it takes the seed function.
+    if (!substituteDeclaredBlock(fsSrc, fsPath, declaredBlock + surfaceOutputSeed, true))
         return result;
-    substituteDeclaredBlock(vsSrc, vsPath, false);
+    substituteDeclaredBlock(vsSrc, vsPath, declaredBlock, false);
 
     // Generate the define preamble. The valued GE_TEXSLOT_* macros follow the
     // flag defines so the surface include (and GE_USER_TEXTURE) see them.
@@ -945,7 +1042,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     // source, which is a cache key input, and an absolute spelling would make
     // the key machine-specific for a purely diagnostic string.
     auto injectPreamble = [&](std::string& src, const std::filesystem::path& adapterPath,
-                              const char* stageDefine)
+                              std::string_view stageDefine)
     {
         const std::string anchor = MakeRelocatableIncludeSpelling(adapterPath, includeRoots);
         const std::string block = "\n// --- ShaderComposer injected defines ---\n#define " +
@@ -965,8 +1062,8 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     /* GE_STAGE_VERTEX / GE_STAGE_FRAGMENT let one source file serve both stages:
        a materialized shader graph carries EvaluateSurface and ModifyVertex in the
        same file and guards each behind the stage it belongs to. */
-    injectPreamble(vsSrc, vsPath, "GE_STAGE_VERTEX");
-    injectPreamble(fsSrc, fsPath, "GE_STAGE_FRAGMENT");
+    injectPreamble(vsSrc, vsPath, kStageVertexDefine);
+    injectPreamble(fsSrc, fsPath, kStageFragmentDefine);
 
     // Substitute the surface shader include in the fragment source. An empty
     // surfaceShader defaults to the engine's built-in standard surface shader —

@@ -3,18 +3,19 @@
 
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Assets/ModelAsset.h"
-#include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/RenderServices.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/Transcendental.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Types/FlatMap.h"
-
+#include "Types/StringUtils.h"
 
 #include <array>
-#include <cmath>
-#include <cstring>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 
@@ -23,6 +24,7 @@ namespace GameEngine
 namespace Engine::Renderer
 {
 using namespace ::GameEngine::Rendering;
+using Mathematics::AABB;
 using Mathematics::Vector2;
 using Mathematics::Vector3;
 
@@ -43,19 +45,17 @@ Vertex MakeVertex(const Vector3& position, const Vector3& normal, const Vector2&
 
 void ComputeMeshBounds(Mesh& mesh)
 {
-    if (mesh.Vertices.empty()) return;
-    float minB[3] = {1e30f, 1e30f, 1e30f};
-    float maxB[3] = {-1e30f, -1e30f, -1e30f};
-    for (const auto& v : mesh.Vertices)
-    {
-        for (int i = 0; i < 3; ++i)
-        {
-            if (v.Position[i] < minB[i]) minB[i] = v.Position[i];
-            if (v.Position[i] > maxB[i]) maxB[i] = v.Position[i];
-        }
-    }
-    std::memcpy(mesh.MinBounds, minB, sizeof(minB));
-    std::memcpy(mesh.MaxBounds, maxB, sizeof(maxB));
+    if (mesh.Vertices.empty())
+        return;
+    AABB bounds = AABB::Empty();
+    for (const Vertex& vertex : mesh.Vertices)
+        bounds.Expand({vertex.Position[0], vertex.Position[1], vertex.Position[2]});
+    mesh.MinBounds[0] = bounds.min.x;
+    mesh.MinBounds[1] = bounds.min.y;
+    mesh.MinBounds[2] = bounds.min.z;
+    mesh.MaxBounds[0] = bounds.max.x;
+    mesh.MaxBounds[1] = bounds.max.y;
+    mesh.MaxBounds[2] = bounds.max.z;
 }
 
 void FinalizePrimitiveMesh(Mesh& mesh)
@@ -72,7 +72,12 @@ GUID PrimitiveGenerator::CubeGuid()            { return GUID::Derive(GUID::Null(
 GUID PrimitiveGenerator::SphereGuid()          { return GUID::Derive(GUID::Null(), "engine/primitive/sphere"); }
 GUID PrimitiveGenerator::CapsuleGuid()         { return GUID::Derive(GUID::Null(), "engine/primitive/capsule"); }
 GUID PrimitiveGenerator::PlaneGuid()           { return GUID::Derive(GUID::Null(), "engine/primitive/plane"); }
-GUID PrimitiveGenerator::PlaneSpriteUvGuid()   { return GUID::Derive(GUID::Null(), "engine/primitive/plane_sprite_uv"); }
+// Particle extraction asks for this GUID in every frame: it is derived once.
+GUID PrimitiveGenerator::PlaneSpriteUvGuid()
+{
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/primitive/plane_sprite_uv");
+    return kGuid;
+}
 GUID PrimitiveGenerator::GroundGuid()          { return GUID::Derive(GUID::Null(), "engine/primitive/ground"); }
 GUID PrimitiveGenerator::DefaultMaterialGuid() { return GUID::Derive(GUID::Null(), "engine/material/default_unlit"); }
 GUID PrimitiveGenerator::ReflectionProbeTestMaterialGuid()
@@ -82,22 +87,22 @@ GUID PrimitiveGenerator::ReflectionProbeTestMaterialGuid()
 
 GUID PrimitiveGenerator::GuidFromName(std::string_view name)
 {
-    // Case-insensitive comparison for robustness.
-    auto eq = [](std::string_view a, const char* b) {
-        if (a.size() != std::strlen(b)) return false;
-        for (size_t i = 0; i < a.size(); ++i)
-            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
-                return false;
-        return true;
-    };
-    if (eq(name, "cube"))    return CubeGuid();
-    if (eq(name, "sphere"))  return SphereGuid();
-    if (eq(name, "capsule")) return CapsuleGuid();
-    if (eq(name, "plane"))           return PlaneGuid();
-    if (eq(name, "planespriteuv"))   return PlaneSpriteUvGuid();
-    if (eq(name, "plane_sprite"))    return PlaneSpriteUvGuid();
-    if (eq(name, "plane_sprite_uv")) return PlaneSpriteUvGuid();
-    if (eq(name, "ground"))          return GroundGuid();
+    if (EqualsIgnoreCase(name, "cube"))
+        return CubeGuid();
+    if (EqualsIgnoreCase(name, "sphere"))
+        return SphereGuid();
+    if (EqualsIgnoreCase(name, "capsule"))
+        return CapsuleGuid();
+    if (EqualsIgnoreCase(name, "plane"))
+        return PlaneGuid();
+    if (EqualsIgnoreCase(name, "planespriteuv"))
+        return PlaneSpriteUvGuid();
+    if (EqualsIgnoreCase(name, "plane_sprite"))
+        return PlaneSpriteUvGuid();
+    if (EqualsIgnoreCase(name, "plane_sprite_uv"))
+        return PlaneSpriteUvGuid();
+    if (EqualsIgnoreCase(name, "ground"))
+        return GroundGuid();
     return GUID::Null();
 }
 
@@ -112,11 +117,22 @@ std::string_view PrimitiveGenerator::NameFromGuid(const GUID& guid)
     return {};
 }
 
-std::string_view PrimitiveGenerator::MaterialNameFromGuid(const GUID& guid)
+namespace
 {
-    if (guid == DefaultMaterialGuid())             return "Default Material";
-    if (guid == ReflectionProbeTestMaterialGuid()) return "Reflection Probe Test Material";
+// A built-in material's name, or empty. It stays apart from NameFromGuid so that IsPrimitive means a mesh only.
+std::string_view BuiltInMaterialName(const GUID& guid)
+{
+    if (guid == PrimitiveGenerator::DefaultMaterialGuid())             return "Default Material";
+    if (guid == PrimitiveGenerator::ReflectionProbeTestMaterialGuid()) return "Reflection Probe Test Material";
     return {};
+}
+} // namespace
+
+std::string_view PrimitiveGenerator::BuiltInAssetName(const GUID& guid)
+{
+    if (const std::string_view mesh = NameFromGuid(guid); !mesh.empty())
+        return mesh;
+    return BuiltInMaterialName(guid);
 }
 
 bool PrimitiveGenerator::IsPrimitive(const GUID& guid)
@@ -197,7 +213,7 @@ Components::LocalBounds PrimitiveGenerator::MakePrimitiveLocalBounds(
 
 // --- Cube ---
 
-Mesh PrimitiveGenerator::GenerateCube(float h)
+Mesh PrimitiveGenerator::GenerateCube(float halfExtent)
 {
     Mesh mesh{};
     mesh.Name = "Cube";
@@ -205,25 +221,29 @@ Mesh PrimitiveGenerator::GenerateCube(float h)
     mesh.Indices.reserve(36);
     mesh.MaterialIndex = 0;
 
-    // 6 faces, 4 verts each, unique normals per face.
-    struct FaceData { float nx, ny, nz; float v[4][3]; };
-    const FaceData faces[] = {
-        {+1, 0, 0, {{+h,-h,-h}, {+h,-h,+h}, {+h,+h,+h}, {+h,+h,-h}}},
-        {-1, 0, 0, {{-h,-h,+h}, {-h,-h,-h}, {-h,+h,-h}, {-h,+h,+h}}},
-        { 0,+1, 0, {{-h,+h,-h}, {+h,+h,-h}, {+h,+h,+h}, {-h,+h,+h}}},
-        { 0,-1, 0, {{-h,-h,+h}, {+h,-h,+h}, {+h,-h,-h}, {-h,-h,-h}}},
-        { 0, 0,+1, {{+h,-h,+h}, {-h,-h,+h}, {-h,+h,+h}, {+h,+h,+h}}},
-        { 0, 0,-1, {{-h,-h,-h}, {+h,-h,-h}, {+h,+h,-h}, {-h,+h,-h}}},
-    };
-    const float uvs[][2] = {{0,0},{1,0},{1,1},{0,1}};
-
-    for (const auto& f : faces)
+    // Six faces, four vertices per face, unique normals per face.
+    struct FaceData
     {
-        uint32_t base = static_cast<uint32_t>(mesh.Vertices.size());
-        for (int i = 0; i < 4; ++i)
-            mesh.Vertices.push_back(MakeVertex({f.v[i][0], f.v[i][1], f.v[i][2]}, {f.nx, f.ny, f.nz}, {uvs[i][0], uvs[i][1]}));
-        mesh.Indices.push_back(base+0); mesh.Indices.push_back(base+2); mesh.Indices.push_back(base+1);
-        mesh.Indices.push_back(base+0); mesh.Indices.push_back(base+3); mesh.Indices.push_back(base+2);
+        Vector3 Normal;
+        std::array<Vector3, 4> Corners;
+    };
+    const std::array<FaceData, 6> faces = {{
+        {{+1.0f, 0.0f, 0.0f}, {{{+halfExtent, -halfExtent, -halfExtent}, {+halfExtent, -halfExtent, +halfExtent}, {+halfExtent, +halfExtent, +halfExtent}, {+halfExtent, +halfExtent, -halfExtent}}}},
+        {{-1.0f, 0.0f, 0.0f}, {{{-halfExtent, -halfExtent, +halfExtent}, {-halfExtent, -halfExtent, -halfExtent}, {-halfExtent, +halfExtent, -halfExtent}, {-halfExtent, +halfExtent, +halfExtent}}}},
+        {{0.0f, +1.0f, 0.0f}, {{{-halfExtent, +halfExtent, -halfExtent}, {+halfExtent, +halfExtent, -halfExtent}, {+halfExtent, +halfExtent, +halfExtent}, {-halfExtent, +halfExtent, +halfExtent}}}},
+        {{0.0f, -1.0f, 0.0f}, {{{-halfExtent, -halfExtent, +halfExtent}, {+halfExtent, -halfExtent, +halfExtent}, {+halfExtent, -halfExtent, -halfExtent}, {-halfExtent, -halfExtent, -halfExtent}}}},
+        {{0.0f, 0.0f, +1.0f}, {{{+halfExtent, -halfExtent, +halfExtent}, {-halfExtent, -halfExtent, +halfExtent}, {-halfExtent, +halfExtent, +halfExtent}, {+halfExtent, +halfExtent, +halfExtent}}}},
+        {{0.0f, 0.0f, -1.0f}, {{{-halfExtent, -halfExtent, -halfExtent}, {+halfExtent, -halfExtent, -halfExtent}, {+halfExtent, +halfExtent, -halfExtent}, {-halfExtent, +halfExtent, -halfExtent}}}},
+    }};
+    const std::array<Vector2, 4> uvs = {{{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}}};
+
+    for (const FaceData& face : faces)
+    {
+        const uint32_t base = static_cast<uint32_t>(mesh.Vertices.size());
+        for (size_t corner = 0; corner < uvs.size(); ++corner)
+            mesh.Vertices.push_back(MakeVertex(face.Corners[corner], face.Normal, uvs[corner]));
+        mesh.Indices.push_back(base + 0); mesh.Indices.push_back(base + 2); mesh.Indices.push_back(base + 1);
+        mesh.Indices.push_back(base + 0); mesh.Indices.push_back(base + 3); mesh.Indices.push_back(base + 2);
     }
 
     FinalizePrimitiveMesh(mesh);
@@ -322,37 +342,37 @@ Mesh PrimitiveGenerator::GenerateSphere(float radius, uint32_t segments, uint32_
     mesh.Name = "Sphere";
     mesh.MaterialIndex = 0;
 
-    for (uint32_t y = 0; y <= rings; ++y)
+    // Math::SinCos gives the same vertex bits on every platform.
+    for (uint32_t ring = 0; ring <= rings; ++ring)
     {
-        float phi = kPi * static_cast<float>(y) / static_cast<float>(rings);
-        float sinPhi = std::sin(phi);
-        float cosPhi = std::cos(phi);
+        const float phi = kPi * static_cast<float>(ring) / static_cast<float>(rings);
+        const Math::SinAndCos phiTrig = Math::SinCos(phi);
 
-        for (uint32_t x = 0; x <= segments; ++x)
+        for (uint32_t segment = 0; segment <= segments; ++segment)
         {
-            float theta = 2.0f * kPi * static_cast<float>(x) / static_cast<float>(segments);
-            float sinTheta = std::sin(theta);
-            float cosTheta = std::cos(theta);
+            const float theta = 2.0f * kPi * static_cast<float>(segment) / static_cast<float>(segments);
+            const Math::SinAndCos thetaTrig = Math::SinCos(theta);
 
-            float nx = sinPhi * cosTheta;
-            float ny = cosPhi;
-            float nz = sinPhi * sinTheta;
+            const Vector3 normal{
+                phiTrig.Sin * thetaTrig.Cos,
+                phiTrig.Cos,
+                phiTrig.Sin * thetaTrig.Sin};
+            const Vector2 uv{
+                static_cast<float>(segment) / static_cast<float>(segments),
+                static_cast<float>(ring) / static_cast<float>(rings)};
 
-            float u = static_cast<float>(x) / static_cast<float>(segments);
-            float v = static_cast<float>(y) / static_cast<float>(rings);
-
-            mesh.Vertices.push_back(MakeVertex({nx * radius, ny * radius, nz * radius}, {nx, ny, nz}, {u, v}));
+            mesh.Vertices.push_back(MakeVertex(normal * radius, normal, uv));
         }
     }
 
-    for (uint32_t y = 0; y < rings; ++y)
+    for (uint32_t ring = 0; ring < rings; ++ring)
     {
-        for (uint32_t x = 0; x < segments; ++x)
+        for (uint32_t segment = 0; segment < segments; ++segment)
         {
-            uint32_t a = y * (segments + 1) + x;
-            uint32_t b = a + segments + 1;
-            mesh.Indices.push_back(a);     mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b);
-            mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b + 1); mesh.Indices.push_back(b);
+            const uint32_t topLeft = ring * (segments + 1) + segment;
+            const uint32_t bottomLeft = topLeft + segments + 1;
+            mesh.Indices.push_back(topLeft);     mesh.Indices.push_back(topLeft + 1);    mesh.Indices.push_back(bottomLeft);
+            mesh.Indices.push_back(topLeft + 1); mesh.Indices.push_back(bottomLeft + 1); mesh.Indices.push_back(bottomLeft);
         }
     }
 
@@ -368,123 +388,136 @@ Mesh PrimitiveGenerator::GenerateCapsule(float radius, float halfHeight, uint32_
     mesh.Name = "Capsule";
     mesh.MaterialIndex = 0;
 
-    // Top hemisphere
-    for (uint32_t y = 0; y <= rings; ++y)
+    // Top hemisphere. Math::SinCos gives the same vertex bits on every platform.
+    for (uint32_t ring = 0; ring <= rings; ++ring)
     {
-        float phi = (kPi * 0.5f) * static_cast<float>(y) / static_cast<float>(rings);
-        float sinPhi = std::sin(phi);
-        float cosPhi = std::cos(phi);
+        const float phi = (kPi * 0.5f) * static_cast<float>(ring) / static_cast<float>(rings);
+        const Math::SinAndCos phiTrig = Math::SinCos(phi);
 
-        for (uint32_t x = 0; x <= segments; ++x)
+        for (uint32_t segment = 0; segment <= segments; ++segment)
         {
-            float theta = 2.0f * kPi * static_cast<float>(x) / static_cast<float>(segments);
-            float nx = sinPhi * std::cos(theta);
-            float ny = cosPhi;
-            float nz = sinPhi * std::sin(theta);
+            const float theta = 2.0f * kPi * static_cast<float>(segment) / static_cast<float>(segments);
+            const Math::SinAndCos thetaTrig = Math::SinCos(theta);
 
-            float u = static_cast<float>(x) / static_cast<float>(segments);
-            float v = static_cast<float>(y) / static_cast<float>(rings * 2 + 1);
+            const Vector3 normal{
+                phiTrig.Sin * thetaTrig.Cos,
+                phiTrig.Cos,
+                phiTrig.Sin * thetaTrig.Sin};
+            const Vector3 position{
+                normal.x * radius,
+                normal.y * radius + halfHeight,
+                normal.z * radius};
+            const Vector2 uv{
+                static_cast<float>(segment) / static_cast<float>(segments),
+                static_cast<float>(ring) / static_cast<float>(rings * 2 + 1)};
 
-            mesh.Vertices.push_back(MakeVertex({nx * radius, ny * radius + halfHeight, nz * radius}, {nx, ny, nz}, {u, v}));
+            mesh.Vertices.push_back(MakeVertex(position, normal, uv));
         }
     }
 
-    // Cylinder body (two rings)
+    // Cylinder body (two rings).
     for (int side = 0; side < 2; ++side)
     {
-        float yOffset = (side == 0) ? halfHeight : -halfHeight;
-        float vBase = (side == 0) ? 0.5f - 0.1f : 0.5f + 0.1f;
+        const float yOffset = (side == 0) ? halfHeight : -halfHeight;
+        const float vBase = (side == 0) ? 0.5f - 0.1f : 0.5f + 0.1f;
 
-        for (uint32_t x = 0; x <= segments; ++x)
+        for (uint32_t segment = 0; segment <= segments; ++segment)
         {
-            float theta = 2.0f * kPi * static_cast<float>(x) / static_cast<float>(segments);
-            float nx = std::cos(theta);
-            float nz = std::sin(theta);
-            float u = static_cast<float>(x) / static_cast<float>(segments);
+            const float theta = 2.0f * kPi * static_cast<float>(segment) / static_cast<float>(segments);
+            const Math::SinAndCos thetaTrig = Math::SinCos(theta);
+            const Vector3 normal{thetaTrig.Cos, 0.0f, thetaTrig.Sin};
+            const Vector3 position{normal.x * radius, yOffset, normal.z * radius};
+            const Vector2 uv{static_cast<float>(segment) / static_cast<float>(segments), vBase};
 
-            mesh.Vertices.push_back(MakeVertex({nx * radius, yOffset, nz * radius}, {nx, 0.0f, nz}, {u, vBase}));
+            mesh.Vertices.push_back(MakeVertex(position, normal, uv));
         }
     }
 
-    // Bottom hemisphere
-    for (uint32_t y = 0; y <= rings; ++y)
+    // Bottom hemisphere.
+    for (uint32_t ring = 0; ring <= rings; ++ring)
     {
-        float phi = (kPi * 0.5f) + (kPi * 0.5f) * static_cast<float>(y) / static_cast<float>(rings);
-        float sinPhi = std::sin(phi);
-        float cosPhi = std::cos(phi);
+        const float phi = (kPi * 0.5f) + (kPi * 0.5f) * static_cast<float>(ring) / static_cast<float>(rings);
+        const Math::SinAndCos phiTrig = Math::SinCos(phi);
 
-        for (uint32_t x = 0; x <= segments; ++x)
+        for (uint32_t segment = 0; segment <= segments; ++segment)
         {
-            float theta = 2.0f * kPi * static_cast<float>(x) / static_cast<float>(segments);
-            float nx = sinPhi * std::cos(theta);
-            float ny = cosPhi;
-            float nz = sinPhi * std::sin(theta);
+            const float theta = 2.0f * kPi * static_cast<float>(segment) / static_cast<float>(segments);
+            const Math::SinAndCos thetaTrig = Math::SinCos(theta);
 
-            float u = static_cast<float>(x) / static_cast<float>(segments);
-            float v = 0.5f + 0.5f * static_cast<float>(y) / static_cast<float>(rings);
+            const Vector3 normal{
+                phiTrig.Sin * thetaTrig.Cos,
+                phiTrig.Cos,
+                phiTrig.Sin * thetaTrig.Sin};
+            const Vector3 position{
+                normal.x * radius,
+                normal.y * radius - halfHeight,
+                normal.z * radius};
+            const Vector2 uv{
+                static_cast<float>(segment) / static_cast<float>(segments),
+                0.5f + 0.5f * static_cast<float>(ring) / static_cast<float>(rings)};
 
-            mesh.Vertices.push_back(MakeVertex({nx * radius, ny * radius - halfHeight, nz * radius}, {nx, ny, nz}, {u, v}));
+            mesh.Vertices.push_back(MakeVertex(position, normal, uv));
         }
     }
 
-    // Indices: top hemisphere
-    uint32_t stride = segments + 1;
-    for (uint32_t y = 0; y < rings; ++y)
+    // Indices: top hemisphere.
+    const uint32_t stride = segments + 1;
+    for (uint32_t ring = 0; ring < rings; ++ring)
     {
-        for (uint32_t x = 0; x < segments; ++x)
+        for (uint32_t segment = 0; segment < segments; ++segment)
         {
-            uint32_t a = y * stride + x;
-            uint32_t b = a + stride;
-            mesh.Indices.push_back(a);     mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b);
-            mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b + 1); mesh.Indices.push_back(b);
+            const uint32_t topLeft = ring * stride + segment;
+            const uint32_t bottomLeft = topLeft + stride;
+            mesh.Indices.push_back(topLeft);     mesh.Indices.push_back(topLeft + 1);    mesh.Indices.push_back(bottomLeft);
+            mesh.Indices.push_back(topLeft + 1); mesh.Indices.push_back(bottomLeft + 1); mesh.Indices.push_back(bottomLeft);
         }
     }
 
-    // Indices: cylinder body (connect top hemisphere bottom ring to cylinder top, cylinder to bottom hemisphere)
-    uint32_t topHemiEnd = (rings + 1) * stride;
-    uint32_t cylTop = topHemiEnd;
-    uint32_t cylBot = cylTop + stride;
-    uint32_t botHemiStart = cylBot + stride;
+    // Indices: cylinder body connecting the top hemisphere, cylinder rings, and bottom hemisphere.
+    const uint32_t topHemisphereEnd = (rings + 1) * stride;
+    const uint32_t cylinderTop = topHemisphereEnd;
+    const uint32_t cylinderBottom = cylinderTop + stride;
+    const uint32_t bottomHemisphereStart = cylinderBottom + stride;
 
-    // Top hemi bottom -> cylinder top
+    // Top hemisphere bottom ring to cylinder top ring.
     {
-        uint32_t hemiRow = rings * stride;
-        for (uint32_t x = 0; x < segments; ++x)
+        const uint32_t hemisphereRow = rings * stride;
+        for (uint32_t segment = 0; segment < segments; ++segment)
         {
-            uint32_t a = hemiRow + x;
-            uint32_t b = cylTop + x;
-            mesh.Indices.push_back(a);     mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b);
-            mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b + 1); mesh.Indices.push_back(b);
+            const uint32_t topLeft = hemisphereRow + segment;
+            const uint32_t bottomLeft = cylinderTop + segment;
+            mesh.Indices.push_back(topLeft);     mesh.Indices.push_back(topLeft + 1);    mesh.Indices.push_back(bottomLeft);
+            mesh.Indices.push_back(topLeft + 1); mesh.Indices.push_back(bottomLeft + 1); mesh.Indices.push_back(bottomLeft);
         }
     }
 
-    // Cylinder top -> cylinder bottom
-    for (uint32_t x = 0; x < segments; ++x)
+    // Cylinder top ring to cylinder bottom ring.
+    for (uint32_t segment = 0; segment < segments; ++segment)
     {
-        uint32_t a = cylTop + x;
-        uint32_t b = cylBot + x;
-        mesh.Indices.push_back(a);     mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b);
-        mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b + 1); mesh.Indices.push_back(b);
+        const uint32_t topLeft = cylinderTop + segment;
+        const uint32_t bottomLeft = cylinderBottom + segment;
+        mesh.Indices.push_back(topLeft);     mesh.Indices.push_back(topLeft + 1);    mesh.Indices.push_back(bottomLeft);
+        mesh.Indices.push_back(topLeft + 1); mesh.Indices.push_back(bottomLeft + 1); mesh.Indices.push_back(bottomLeft);
     }
 
-    // Cylinder bottom -> bottom hemisphere top
-    for (uint32_t x = 0; x < segments; ++x)
+    // Cylinder bottom ring to bottom hemisphere top ring.
+    for (uint32_t segment = 0; segment < segments; ++segment)
     {
-        uint32_t a = cylBot + x;
-        uint32_t b = botHemiStart + x;
-        mesh.Indices.push_back(a);     mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b);
-        mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b + 1); mesh.Indices.push_back(b);
+        const uint32_t topLeft = cylinderBottom + segment;
+        const uint32_t bottomLeft = bottomHemisphereStart + segment;
+        mesh.Indices.push_back(topLeft);     mesh.Indices.push_back(topLeft + 1);    mesh.Indices.push_back(bottomLeft);
+        mesh.Indices.push_back(topLeft + 1); mesh.Indices.push_back(bottomLeft + 1); mesh.Indices.push_back(bottomLeft);
     }
 
-    // Bottom hemisphere
-    for (uint32_t y = 0; y < rings; ++y)
+    // Bottom hemisphere.
+    for (uint32_t ring = 0; ring < rings; ++ring)
     {
-        for (uint32_t x = 0; x < segments; ++x)
+        for (uint32_t segment = 0; segment < segments; ++segment)
         {
-            uint32_t a = botHemiStart + y * stride + x;
-            uint32_t b = a + stride;
-            mesh.Indices.push_back(a);     mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b);
-            mesh.Indices.push_back(a + 1); mesh.Indices.push_back(b + 1); mesh.Indices.push_back(b);
+            const uint32_t topLeft = bottomHemisphereStart + ring * stride + segment;
+            const uint32_t bottomLeft = topLeft + stride;
+            mesh.Indices.push_back(topLeft);     mesh.Indices.push_back(topLeft + 1);    mesh.Indices.push_back(bottomLeft);
+            mesh.Indices.push_back(topLeft + 1); mesh.Indices.push_back(bottomLeft + 1); mesh.Indices.push_back(bottomLeft);
         }
     }
 

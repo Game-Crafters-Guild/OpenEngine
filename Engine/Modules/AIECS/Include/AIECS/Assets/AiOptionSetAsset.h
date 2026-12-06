@@ -1,20 +1,23 @@
 #pragma once
 
-#include "AIECS/Assets/AiDataAsset.h"
 #include "AIECS/Assets/AiOptionSetData.h"
+#include "AssetCore/DataAsset.h"
+
+template <>
+struct GameEngine::DataAssetFormat<GameEngine::AIECS::AiOptionSetData>
+{
+    static constexpr AssetType kType = AssetType::AiOptionSet;
+    static constexpr const char* kNoun = "AI option set";
+    static bool Parse(std::span<const uint8> bytes, AIECS::AiOptionSetData& data, std::string& error)
+    {
+        return AIECS::ParseAiOptionSet(DataAssetText(bytes), data, error);
+    }
+};
 
 namespace GameEngine::AIECS
 {
 
-template <>
-struct AiDataFormat<AiOptionSetData>
-{
-    static constexpr AssetType kType = AssetType::AiOptionSet;
-    static constexpr const char* kNoun = "AI option set";
-    static constexpr auto Parse = &ParseAiOptionSet;
-};
-
 /// An option-set asset (<name>.aioptions). AiRegistry::CompileProgram turns its data into a program.
-using AiOptionSetAsset = AiDataAsset<AiOptionSetData>;
+using AiOptionSetAsset = DataAsset<AiOptionSetData>;
 
 } // namespace GameEngine::AIECS

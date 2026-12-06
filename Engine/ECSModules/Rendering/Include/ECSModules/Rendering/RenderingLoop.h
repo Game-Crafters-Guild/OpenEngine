@@ -16,6 +16,7 @@ struct SceneLoaderTestAccess;
 namespace Engine::Renderer {
 
 class RenderServices;
+struct RenderExtractionStats;
 
 class RenderingLoop {
 public:
@@ -48,6 +49,11 @@ public:
 
     // Access to underlying SystemManager for advanced customization
     ECS::SystemManager* GetSystemManager() { return m_Systems.get(); }
+
+    /// The statistics of this loop's RenderExtractionSystem: they describe the world this loop
+    /// updates. Null until the schedule is built. The pointer is valid while this loop lives;
+    /// read it on the thread that calls Update, outside Update.
+    const RenderExtractionStats* GetExtractionStats() const;
 
     // The engine's resolve service for the session: every unresolved
     // MeshRenderer of the world this loop updates goes through it. A host

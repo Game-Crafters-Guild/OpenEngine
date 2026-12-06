@@ -379,9 +379,9 @@ struct TransportGeometry
 /// This states the pass's PUBLISHED contract — a reference-sized window out of
 /// a source padded by one texel per side, point-sampled and blitted at integer
 /// zoom into a centered rect, the surplus black — from the caller's parameters
-/// alone. It never reads the pass, its shader or its push constants, which is
-/// what leaves it standing still while a mutation of the origin math moves the
-/// render.
+/// alone. It never reads the pass's shader or push constants, so it stands still
+/// while a mutation of the pass's window math moves the render. It takes the
+/// window origin from PixelPerfectSampleWindowOrigin, the function the pass calls.
 TransportGeometry BuildTransportIndexMap(uint32_t sourceWidth, uint32_t sourceHeight,
                                          uint32_t destinationWidth, uint32_t destinationHeight,
                                          uint32_t zoom, float fracX, float fracY,

@@ -129,6 +129,27 @@ const TerrainEffectTypeInfo* FindTerrainEffectType(ECS::ComponentTypeId typeId)
     return nullptr;
 }
 
+bool HasTerrainEffect(const ECS::World& world, ECS::EntityHandle entity)
+{
+    for (const TerrainEffectTypeInfo& info : TerrainEffectTypes())
+        if (world.HasComponent(entity, info.TypeId))
+            return true;
+    return false;
+}
+
+std::string_view TerrainVolumeShapeTitle(Components::TerrainVolumeShape shape)
+{
+    switch (shape)
+    {
+    case Components::TerrainVolumeShape::Rectangle: return "Rectangle";
+    case Components::TerrainVolumeShape::Circle: return "Circle";
+    case Components::TerrainVolumeShape::SplinePath: return "Spline Path";
+    case Components::TerrainVolumeShape::SplineArea: return "Spline Area";
+    case Components::TerrainVolumeShape::Global: break;
+    }
+    return "Global";
+}
+
 bool IsTerrainEffectComponent(ECS::ComponentTypeId typeId)
 {
     return FindTerrainEffectType(typeId) != nullptr;
@@ -151,20 +172,23 @@ bool SetTerrainEffectStackOrder(ECS::World& world, ECS::EntityHandle entity,
     return SetEffectStackOrder(world, entity, typeId, stackOrder, ModifierEffectComponents{});
 }
 
-ECS::EntityHandle FindGeneratedNoiseVolume(ECS::World& world)
+ECS::EntityHandle FindGeneratedNoiseVolume(ECS::World& world, GeneratedNoiseCandidates candidates)
 {
-    // The query skips a disabled volume, a disabled effect component and an inactive entity.
+    // SwitchedOn skips a disabled volume, a disabled effect component and an inactive entity.
     // A NaN Weight fails `Weight > 0` and turns the volume off, like Weight 0.
     ECS::EntityHandle best;
     float32 bestPriority = 0.0f;
-    world.Query<ECS::Read<Components::TerrainModifierVolume>, ECS::Read<Components::TerrainNoiseEffect>>().Each(
+    auto query = world.Query<ECS::Read<Components::TerrainModifierVolume>, ECS::Read<Components::TerrainNoiseEffect>>();
+    if (candidates == GeneratedNoiseCandidates::AsIfAllOn)
+        query.IncludeDisabled();
+    query.Each(
         [&](ECS::EntityHandle entity, const Components::TerrainModifierVolume& volume,
             const Components::TerrainNoiseEffect& noise) {
             if (volume.Shape != Components::TerrainVolumeShape::Global || !(volume.Weight > 0.0f) || !noise.Enabled ||
                 noise.Mode != Components::TerrainNoiseMode::Generated)
                 return;
             const bool better = !best.IsValid() || volume.Priority > bestPriority ||
-                                (volume.Priority == bestPriority && entity.index < best.index);
+                                (volume.Priority == bestPriority && entity.Index < best.Index);
             if (!better)
                 return;
             best = entity;
@@ -175,7 +199,7 @@ ECS::EntityHandle FindGeneratedNoiseVolume(ECS::World& world)
 
 std::optional<GeneratedNoiseRelief> ResolveGeneratedNoiseRelief(ECS::World& world)
 {
-    const ECS::EntityHandle volume = FindGeneratedNoiseVolume(world);
+    const ECS::EntityHandle volume = FindGeneratedNoiseVolume(world, GeneratedNoiseCandidates::SwitchedOn);
     if (!volume.IsValid())
         return std::nullopt;
     return GeneratedNoiseRelief{world.GetComponent<Components::TerrainNoiseEffect>(volume)->Preset,

@@ -319,7 +319,7 @@ bool PrepareFilteredGrade(IDevice& device, FilteredGradeRun& run)
 			{
 				run.GradeParamsBytes = binding.Block->Size;
 				for (const auto& member : binding.Block->Members)
-					if (member.Name == "uWhiteBalance")
+					if (member.Name == "uGlobals")
 						run.HueTurnsOffset = member.Offset + 3u * sizeof(float); // .w: hue rotation in turns
 			}
 	GraphicsPipelineDesc gd{};
@@ -574,8 +574,8 @@ TEST(CubeLutStage, ProbePatchCentersEqualTheirProbeThroughTheSamePass)
 		{
 			SCOPED_TRACE(std::string(Passes::kCubeLutPreviewProbes[probe].Name) + " at " +
 						 std::to_string(Passes::kCubeLutPreviewProbeStops[stop]) + " stops");
-			const std::array<float, 3> value = Passes::CubeLutPreviewProbeValue(probe, stop);
-			const TextureHandle single = CreateRow(*device, Texels{value[0], value[1], value[2], 1.0f});
+			const GameEngine::ColorLinear value = Passes::CubeLutPreviewProbeValue(probe, stop);
+			const TextureHandle single = CreateRow(*device, Texels{value.r, value.g, value.b, 1.0f});
 			ASSERT_TRUE(single.IsValid());
 			const Texels direct = RunChain(*device, single, 1, lut.Binding, kFilmic, &FinishChain);
 			ASSERT_EQ(direct.size(), 4u);
@@ -602,8 +602,8 @@ TEST(CubeLutStage, TheProbesAreThreeHuesAndASkinToneAtMinusTwoZeroAndPlusOne)
 	for (size_t probe = 0; probe < Passes::kCubeLutPreviewProbes.size(); ++probe)
 		for (size_t stop = 0; stop < Passes::kCubeLutPreviewProbeStops.size(); ++stop)
 		{
-			const std::array<float, 3> v = Passes::CubeLutPreviewProbeValue(probe, stop);
-			const float luminance = 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2];
+			const GameEngine::ColorLinear v = Passes::CubeLutPreviewProbeValue(probe, stop);
+			const float luminance = 0.2126f * v.r + 0.7152f * v.g + 0.0722f * v.b;
 			EXPECT_NEAR(luminance, 0.18f * std::exp2(Passes::kCubeLutPreviewProbeStops[stop]), 1e-5f)
 				<< Passes::kCubeLutPreviewProbes[probe].Name << " at stop " << stop;
 		}

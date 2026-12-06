@@ -1,0 +1,273 @@
+.undo-history-panel {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background-color: var(--ui_color_bg_panel);
+}
+.undo-history-header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 8px;
+    gap: 8px;
+    flex-shrink: 0;
+}
+.undo-history-scroll {
+    flex: 1 1 0%;
+    min-height: 0;
+}
+.undo-history-list {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+}
+.history-revision {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    justify-content: flex-start;
+    height: auto;
+    min-height: 28px;
+    flex-shrink: 0;
+    width: 100%;
+    padding: 0px 10px;
+    gap: 0px;
+    border-width: 0px;
+    border-radius: 0px;
+    text-align: left;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_text);
+    background-color: transparent;
+}
+.history-revision:hover {
+    background-color: var(--ui_color_bg_item_hover);
+}
+.history-current {
+    background-color: var(--ui_color_bg_selected);
+}
+.history-current:hover {
+    background-color: var(--ui_color_bg_selected);
+}
+.history-current:active {
+    background-color: var(--ui_color_bg_selected);
+}
+.history-revision-label {
+    order: 0;
+    min-width: 0;
+    align-self: stretch;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.history-index {
+    order: 1;
+    align-self: center;
+    flex-shrink: 0;
+    min-width: 24px;
+    margin-right: 6px;
+    text-align: right;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_text_dim);
+    pointer-events: none;
+}
+.history-content {
+    order: 2;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    flex: 1 1 0%;
+    min-width: 0px;
+    padding: 5px 0px;
+    pointer-events: none;
+}
+.history-title-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-width: 0;
+    pointer-events: none;
+}
+.history-skipped-tag {
+    flex-shrink: 0;
+    margin-left: 8px;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_warning_text);
+    pointer-events: none;
+}
+.history-change-details {
+    order: 1;
+    min-width: 0px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_text_dim);
+    pointer-events: none;
+}
+.history-branches {
+    order: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    flex-shrink: 0;
+    margin-right: 6px;
+    pointer-events: none;
+}
+.history-lane {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    min-width: 18px;
+    flex-shrink: 0;
+    pointer-events: none;
+}
+.history-line {
+    position: absolute;
+    background-color: var(--ui_color_notice_outline);
+    pointer-events: none;
+}
+.history-line-up {
+    left: 50%;
+    top: 0px;
+    width: 1px;
+    height: 50%;
+}
+.history-line-down {
+    left: 50%;
+    top: 50%;
+    width: 1px;
+    height: 50%;
+}
+.history-line-left {
+    left: 0px;
+    top: 50%;
+    width: 50%;
+    height: 1px;
+}
+.history-line-right {
+    left: 50%;
+    top: 50%;
+    width: 50%;
+    height: 1px;
+}
+/* A connector crosses this line: the line stops 3px short of the connector, so the connector stays solid.
+   Both insets set the line's length and the margin sets the gap, so the gap is the same in every row height. */
+.history-line-up-crossed {
+    height: auto;
+    bottom: 50%;
+    margin-bottom: 3px;
+}
+.history-line-down-crossed {
+    height: auto;
+    bottom: 0px;
+    margin-top: 3px;
+}
+.history-line-next {
+    background-color: var(--ui_color_accent_blue);
+}
+.history-node-mark {
+    width: 7px;
+    min-width: 7px;
+    height: 7px;
+    min-height: 7px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: var(--ui_color_notice_outline);
+    background-color: var(--ui_color_bg_panel);
+    pointer-events: none;
+}
+.history-node-fork {
+    width: 9px;
+    min-width: 9px;
+    height: 9px;
+    min-height: 9px;
+    border-radius: 2px;
+    border-width: 2px;
+}
+.history-node-applied {
+    border-color: var(--ui_color_text_dim);
+    background-color: var(--ui_color_text_dim);
+}
+.history-node-next {
+    border-color: var(--ui_color_accent_blue);
+    background-color: var(--ui_color_bg_panel);
+}
+.history-node-pending {
+    border-color: var(--ui_color_text_dim);
+    border-style: dashed;
+}
+.history-node-passed-over {
+    border-color: var(--ui_color_warning_text);
+    background-color: var(--ui_color_bg_panel);
+}
+.history-node-current {
+    border-color: var(--ui_color_accent_blue);
+    background-color: var(--ui_color_accent_blue);
+}
+.history-selection {
+    min-height: 22px;
+}
+.history-title-quiet {
+    color: var(--ui_color_text_dim);
+}
+.history-title-passed-over {
+    color: var(--ui_color_text_dim);
+}
+.history-current-label {
+    order: 3;
+    align-self: center;
+    flex-shrink: 0;
+    margin-left: 8px;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_text);
+    pointer-events: none;
+}
+.history-redo-label {
+    color: var(--ui_color_accent_blue_hover);
+}
+.history-pending:hover {
+    background-color: transparent;
+}
+/* The title of a step of another branch: near the detail gray, quieter than a step Redo applies. */
+.history-faded {
+    opacity: 0.76;
+}
+/* The title of a step that Redo applies after the next one: quieter than an applied step. */
+.history-faded-redo {
+    opacity: 0.88;
+}
+.history-content-pending {
+    padding: 4px 6px;
+    margin: 2px 0px;
+    border-width: 1px;
+    border-color: var(--ui_color_text_dim);
+    border-style: dashed;
+}
+.history-title-pending {
+    color: var(--ui_color_text_dim);
+}
+/* The left padding puts the hint in the title column of the starting state row: the row's 10px padding,
+   one 18px lane and its 6px margin, the 24px number and its 6px margin. */
+.undo-history-empty {
+    flex-shrink: 0;
+    padding: 6px 10px 6px 64px;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_text_dim);
+    white-space: normal;
+}
+.undo-history-footer {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 8px;
+    gap: 8px;
+    flex-shrink: 0;
+}
+.undo-history-count {
+    flex: 1 1 0%;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_text_dim);
+}

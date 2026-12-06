@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <vector>
 
 namespace ed = GameEngine::Editor;
 namespace gr = GameEngine::Rendering;
@@ -108,6 +109,53 @@ TEST_F(LodSettingsPageTest, SpellsScreenSpaceErrorOutInEveryRowItGoverns)
         EXPECT_NE(field->Tooltip.find("Screen-Space Error"), std::string::npos)
             << label << " must name the mapping it applies to, spelled out";
     }
+}
+
+TEST_F(LodSettingsPageTest, TheBiasCasterDetailDensityAndSizeCullRowsSpanTheirPersistedRanges)
+{
+    struct Row
+    {
+        const char* Label;
+        float Min;
+        float Max;
+        float Default;
+    };
+    // The caster detail is stored as a fraction and shown in percent.
+    const Row rows[] = {
+        {"Global LOD Bias", gr::LodProjectSettings::kMinLodGlobalBias,
+         gr::LodProjectSettings::kMaxLodGlobalBias, gr::LodProjectSettings::kDefaultLodGlobalBias},
+        {"Shadow Caster Detail (%)", gr::LodProjectSettings::kMinShadowCasterDetail * 100.0f,
+         gr::LodProjectSettings::kMaxShadowCasterDetail * 100.0f,
+         gr::LodProjectSettings::kDefaultShadowCasterDetail * 100.0f},
+        {"Triangle Density Limit", gr::LodProjectSettings::kMinLodDensityBudget,
+         gr::LodProjectSettings::kMaxLodDensityBudget, gr::LodProjectSettings::kDefaultLodDensityBudget},
+        {"Small Object Cull (px)", gr::LodProjectSettings::kMinLodSizeCullPx,
+         gr::LodProjectSettings::kMaxLodSizeCullPx, gr::LodProjectSettings::kDefaultLodSizeCullPx},
+    };
+    for (const Row& row : rows)
+    {
+        const auto* field = FindField(m_Category, row.Label);
+        ASSERT_NE(field, nullptr) << "missing row: " << row.Label;
+        ASSERT_TRUE(std::holds_alternative<ed::SettingsFieldDescriptor::SliderField>(field->Control))
+            << row.Label;
+        const auto& slider = std::get<ed::SettingsFieldDescriptor::SliderField>(field->Control);
+        EXPECT_FLOAT_EQ(slider.MinValue, row.Min) << row.Label;
+        EXPECT_FLOAT_EQ(slider.MaxValue, row.Max) << row.Label;
+        EXPECT_FLOAT_EQ(slider.DefaultValue, row.Default) << row.Label;
+        EXPECT_FALSE(field->Tooltip.empty()) << row.Label;
+    }
+}
+
+TEST_F(LodSettingsPageTest, TheImpostorMatchRowOffersThreePresetsAndStartsAtDefault)
+{
+    const auto* field = FindField(m_Category, "Impostor Match");
+    ASSERT_NE(field, nullptr) << "missing row: Impostor Match";
+    ASSERT_TRUE(std::holds_alternative<ed::SettingsFieldDescriptor::DropdownField>(field->Control));
+    const auto& dropdown = std::get<ed::SettingsFieldDescriptor::DropdownField>(field->Control);
+    EXPECT_EQ(dropdown.Options, (std::vector<std::string>{"Strict", "Default", "Loose"}));
+    EXPECT_EQ(dropdown.DefaultValue, "Default");
+    for (const char* word : {"Strict", "Loose", "is not used", "triangles", "bake"})
+        EXPECT_NE(field->Tooltip.find(word), std::string::npos) << "the tooltip does not say " << word;
 }
 
 } // namespace

@@ -4,6 +4,7 @@
 #include <glm/glm.hpp>
 
 #include "Mathematics/Vector2.h"
+#include "Mathematics/Vector3.h"
 
 namespace GameEngine {
 namespace Mathematics {
@@ -22,6 +23,12 @@ public:
 
     static Matrix3x3 Identity() { return Matrix3x3(glm::mat3(1.0f)); }
 
+    /// The matrix whose rows are the three vectors, as published tables list a matrix.
+    static Matrix3x3 FromRows(const Vector3& row0, const Vector3& row1, const Vector3& row2)
+    {
+        return Matrix3x3(glm::transpose(glm::mat3(glm::vec3(row0), glm::vec3(row1), glm::vec3(row2))));
+    }
+
     glm::mat3& GetGLM() { return m_Matrix; }
     const glm::mat3& GetGLM() const { return m_Matrix; }
 
@@ -36,6 +43,9 @@ public:
 
     /// `this * rhs` applies `rhs` first, then `this`.
     Matrix3x3 operator*(const Matrix3x3& rhs) const { return Matrix3x3(m_Matrix * rhs.m_Matrix); }
+
+    /// The linear 3D map applied to a vector: `this * v` for a column vector.
+    Vector3 Transform(const Vector3& v) const { return Vector3(m_Matrix * glm::vec3(v)); }
 
     /// The 2D affine map applied to a point: the linear part plus the translation.
     Vector2 TransformPoint(const Vector2& p) const

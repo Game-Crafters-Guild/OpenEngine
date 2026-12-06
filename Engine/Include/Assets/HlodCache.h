@@ -35,8 +35,10 @@ namespace GameEngine {
 namespace Hlod {
 
 // Bump when the .gehlod byte layout changes. Gates format compatibility only,
-// never folded into the key (that is the config hash's job).
-inline constexpr uint32 kHlodCacheFormatVersion = 2u;
+// never folded into the key (that is the config hash's job). A file of another
+// version reads as FormatMismatch: there is no reader of an older layout.
+// v3 holds the grid origin in double and each cluster's anchor sector.
+inline constexpr uint32 kHlodCacheFormatVersion = 3u;
 
 // Bump when the baker changes produced proxy geometry for an unchanged input +
 // config. Folded into ConfigHash so a baker change makes every prior cook a miss.
@@ -52,7 +54,8 @@ struct HlodCacheKey {
 enum class HlodCacheStatus : uint8 {
     Hit,            // valid: format + (optional) config hash agreed, all indices in bounds
     Missing,        // file absent or unreadable
-    FormatMismatch, // wrong magic or unsupported format version
+    FormatMismatch, // a .gehlod of another format version
+    NotHlodFile,    // the file does not start with the .gehlod magic
     KeyMismatch,    // ConfigHash disagrees with expectConfigHash (stale bake)
     Corrupt,        // truncated, oversized, or an out-of-range index
 };
@@ -64,11 +67,7 @@ struct BakedMemberRef {
     uint64 MeshContentHash = 0;
     GUID   MaterialGuid;
     uint64 MeshHandleKey = 0;
-    float  Transform[16] = {
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f};
+    Mathematics::Matrix4x4 Transform; // the member in its cluster's frame, less the frame center
     uint32 ChosenLod = 0u;
     uint8  CastsShadow = 1u;
     Rendering::RenderLayerMask RenderLayers;
@@ -83,12 +82,15 @@ struct BakedSubmesh {
     Vector<float>  TexCoords1; // optional: size == Vertices*2, else empty
 };
 
+// Spatial values are in the cluster's frame: the world position of a frame value
+// is FromSector(AnchorSector, value).
 struct BakedCluster {
     CellCoord Cell;
-    float  SphereCenter[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::Vector3Int AnchorSector;
+    Mathematics::Vector3 SphereCenter; // the proxy's origin
     float  SphereRadius = 0.0f;
-    float  BoundsMin[3] = {0.0f, 0.0f, 0.0f};
-    float  BoundsMax[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 BoundsMin;
+    Mathematics::Vector3 BoundsMax;
     uint64 ClusterSourceHash = 0; // over Members (ComputeClusterSourceHash)
     Rendering::RenderLayerMask RenderLayers; // every member's layers; the proxy draws on these
     Vector<BakedMemberRef> Members;
@@ -98,15 +100,25 @@ struct BakedCluster {
 struct HlodBakedScene {
     HlodCacheKey Key;
     float CellSize = 0.0f;
-    float GridOrigin[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition GridOrigin;
     Vector<BakedCluster> Clusters;
 };
 
-// FNV-1a over a cluster's members (stable GUID order assumed already applied by
-// the caller): each member's GUID, content hash, material GUID, mesh handle
-// selector, quantized transform, chosen LOD and render layers (the C3 fold). A
-// material reassignment, a member move or a layer edit perturbs this.
-uint64 ComputeClusterSourceHash(std::span<const BakedMemberRef> members);
+// FNV-1a over a cluster's anchor and members (stable GUID order assumed already
+// applied by the caller): each member's GUID, content hash, material GUID, mesh
+// handle selector, frame transform quantized to 1/4096 m, chosen LOD and render
+// layers (the C3 fold). A material reassignment, a member move or a layer edit
+// perturbs this.
+uint64 ComputeClusterSourceHash(const Mathematics::Vector3Int& anchorSector,
+                                std::span<const BakedMemberRef> members);
+
+// The C3 key inputs of `member` in a cluster with the given anchor and frame
+// center. The bake and the live reconcile both build the record here, so a member
+// that did not move hashes to the same value. The member's offset from the anchor
+// rounds to 32 bits. The error of the transform stays under 0.25 mm while that
+// offset is less than 4,096 m on each axis.
+BakedMemberRef MakeBakedMemberRef(const MemberInput& member, const Mathematics::Vector3Int& anchorSector,
+                                  const Mathematics::Vector3& frameCenter);
 
 // FNV-1a over the grid config + baker + meshopt versions, plus the FBX import
 // geometry version — the proxy is merged from FBX-imported member meshes, so a
@@ -127,8 +139,9 @@ uint64 ComputeHlodConfigHash(const GridConfig& config,
 // (target left as-is). Empty path returns false.
 bool WriteHlodCache(const std::filesystem::path& file, const HlodBakedScene& scene);
 
-// Read + validate a .gehlod into `out` (cleared first). On any non-Hit status
-// `out` is left empty. When `expectConfigHash` is non-null the header's
+// Read + validate a .gehlod into `out` (cleared first). Every count is capped and
+// every spatial value must be finite before use; a file that fails is Corrupt.
+// On any non-Hit status `out` is left empty. When `expectConfigHash` is non-null the header's
 // ConfigHash must match — the reconcile computes it from the live HLODVolume
 // via ComputeHlodConfigHash (binding the CURRENT cook-semantics versions), so
 // a bake produced by an older generator/baker/config is rejected as

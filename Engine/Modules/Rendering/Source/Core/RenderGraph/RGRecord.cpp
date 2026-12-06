@@ -320,8 +320,7 @@ void RGFrame::BuildRenderPassDesc(uint32_t attFirst, uint32_t attCount, RenderPa
             out.colorLoadOp[s] = ToLoadOp(rec.Ops.Load);
             out.colorStoreOp[s] = ToStoreOp(rec.Ops.Store);
             out.clearColor[s] = rec.Ops.Load == RGLoadOp::Clear;
-            for (int c = 0; c < 4; ++c)
-                out.clearColorValue[s][c] = rec.Ops.Clear.Color[c];
+            out.clearColorValue[s] = rec.Ops.Clear.Color;
             if (rec.Resolve != kInvalidId)
                 out.resolveColorTargets[s] = TextureHandle(PhysicalOf(rec.Resolve));
             if (subRange)
@@ -467,6 +466,10 @@ void RGFrame::RecordAndSubmit()
             r.first = i;
         ++r.second;
     }
+    m_ScratchPassReadsIndirect.assign(passCount, 0u);
+    for (const RGAccessRecord& a : m_Graph.Accesses())
+        if (a.Access == RGAccess::IndirectRead)
+            m_ScratchPassReadsIndirect[a.Pass] = 1u;
 
     // ── Phase R1 (A2.4-P0-R): fork the RecordInSecondary passes' interiors onto
     // job-system workers into per-pass secondaries. Off ⇒ m_Secondary stays empty
@@ -517,12 +520,9 @@ void RGFrame::RecordAndSubmit()
             ResourceState s = ToResourceState(layout);
             if (s == ResourceState::ShaderResource)
             {
-                TextureFormat fmt = static_cast<TextureFormat>(m_Graph.ResourceDesc(b.Resource).Format);
-                // Imports may declare Unknown (resolved lazily at key build);
-                // ask the device so external depth textures are not missed.
-                if (fmt == TextureFormat::Unknown && m_Device)
-                    fmt = m_Device->GetTextureFormat(TextureHandle(PhysicalOf(b.Resource)));
-                if (IsDepthFormat(fmt))
+                // The descriptor holds the format.
+                const TextureFormat format = static_cast<TextureFormat>(m_Graph.ResourceDesc(b.Resource).Format);
+                if (IsDepthFormat(format))
                     s = ResourceState::DepthSampled;
             }
             return s;
@@ -565,8 +565,7 @@ void RGFrame::RecordAndSubmit()
     IQueryPool* resetPool = m_Device ? m_Device->GetQueryPool() : nullptr;
     if (resetPool && !resetPool->IsValid())
         resetPool = nullptr;
-    // Profiling brackets gate separately. 2e item: per-queue-family
-    // timestampValidBits gate (skip the bracket on unsupported families).
+    // Profiling brackets gate per submission on each queue family's timestamp support.
     IQueryPool* qp = m_ProfilingEnabled ? resetPool : nullptr;
     m_ProfilingCurrent.clear();
     m_ProfilingScopesCurrent.clear();
@@ -585,6 +584,7 @@ void RGFrame::RecordAndSubmit()
             resetPool->ResetQueries(cl); // outside any render pass, always
             queryResetDone = true;
         }
+        const bool subSupportsTimestamps = qp && qp->SupportsTimestamps(cl);
 
         // §4 lever — submission-front hoist: a FIRST-TOUCH barrier (first-use
         // Undefined init, imported first-touch sync) has no intra-frame
@@ -630,6 +630,7 @@ void RGFrame::RecordAndSubmit()
         {
             const RGPassId p = order[si];
             const char* name = m_Graph.PassName(p);
+            // Always called, once per pass: the Metal backend splits its compute encoders here.
             cl->BeginEvent(name ? name : "RGPass");
 
             // Diagnostic: feed the global marker ring per pass so a GPU-loss dump
@@ -696,7 +697,8 @@ void RGFrame::RecordAndSubmit()
                 t.PassId = p;
                 t.Phase = m_Graph.PassPhase(p);
                 t.Queue = m_Graph.PassQueue(p); // declared queue, not the submission label
-                if (qp)
+                t.QueueSupportsTimestamps = subSupportsTimestamps;
+                if (subSupportsTimestamps)
                     t.BeginQuery = qp->WriteTimestamp(cl, TimestampPoint::SpanBegin);
                 m_ProfilingCurrent.push_back(t);
                 cpuBegin = std::chrono::steady_clock::now();
@@ -717,6 +719,7 @@ void RGFrame::RecordAndSubmit()
             {
                 RenderPassDesc rp;
                 BuildRenderPassDesc(attRange.first, attRange.second, rp);
+                rp.mayDrawIndirectCount = (m_ScratchPassReadsIndirect[p] != 0u);
                 if (secondary)
                     rp.useSecondaryCommandBuffers = true;
                 cl->BeginRenderPass(rp);
@@ -757,7 +760,7 @@ void RGFrame::RecordAndSubmit()
             if (m_ProfilingEnabled)
             {
                 RGPassTiming& t = m_ProfilingCurrent.back();
-                if (qp)
+                if (subSupportsTimestamps)
                     t.EndQuery = qp->WriteTimestamp(cl, TimestampPoint::SpanEnd);
                 t.CpuMs = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - cpuBegin)
@@ -890,6 +893,7 @@ void RGFrame::RecordAndSubmit()
         std::swap(pending.Scopes, m_ProfilingScopesCurrent);
         std::swap(pending.Segments, m_ProfilingSegmentsCurrent);
         std::swap(pending.Skipped, m_ProfilingSkippedCurrent);
+        pending.Frame = m_FrameIndex;
         m_ProfilingCurrent.clear();
         m_ProfilingScopesCurrent.clear();
         m_ProfilingSegmentsCurrent.clear();
@@ -1014,7 +1018,8 @@ void RGFrame::SetProfilerScope(const char* scope, const CommandList* commandList
     const RGPassTiming& pass = m_ProfilingCurrent[m_ScopeRecord.PassRow];
     CopyRowName(timing.Name, pass.Name, scope);
     timing.PassRow = m_ScopeRecord.PassRow;
-    timing.BeginQuery = qp.WriteTimestamp(cl, TimestampPoint::SpanBegin);
+    if (qp.SupportsTimestamps(cl))
+        timing.BeginQuery = qp.WriteTimestamp(cl, TimestampPoint::SpanBegin);
     timing.StatisticsQuery = qp.BeginPipelineStats(cl);
     timing.StatisticsState =
         timing.StatisticsQuery == ~0u ? RGPassStatisticsState::QueriesUsedUp : RGPassStatisticsState::NotReady;
@@ -1032,7 +1037,8 @@ void RGFrame::CloseProfilerScope()
     RGScopeTiming& timing = m_ProfilingScopesCurrent.back();
     if (timing.StatisticsQuery != ~0u)
         qp.EndPipelineStats(cl, timing.StatisticsQuery);
-    timing.EndQuery = qp.WriteTimestamp(cl, TimestampPoint::SpanEnd);
+    if (qp.SupportsTimestamps(cl))
+        timing.EndQuery = qp.WriteTimestamp(cl, TimestampPoint::SpanEnd);
     timing.CpuMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_ScopeRecord.OpenScopeCpuBegin)
             .count();
@@ -1124,11 +1130,12 @@ void RGFrame::ResolveProfilerScopes(IQueryPool* qp)
         if (qp && scope.StatisticsQuery != ~0u && qp->GetPipelineStatsResult(scope.StatisticsQuery, scope.Statistics))
             scope.StatisticsState = RGPassStatisticsState::Measured;
         FoldStatisticsPart(pending.Passes[scope.PassRow], scope.StatisticsState, scope.Statistics);
-        QueryResult begin;
-        QueryResult end;
-        if (qp && scope.BeginQuery != ~0u && scope.EndQuery != ~0u && qp->GetTimestampResult(scope.BeginQuery, begin) &&
-            begin.Available && qp->GetTimestampResult(scope.EndQuery, end) && end.Available && end.Value >= begin.Value)
-            scope.GpuSpanMs = qp->TimestampToMs(end.Value - begin.Value);
+        if (qp && scope.BeginQuery != ~0u && scope.EndQuery != ~0u)
+        {
+            uint64_t spanTicks = 0;
+            if (qp->GetTimestampSpanTicks(scope.BeginQuery, scope.EndQuery, spanTicks))
+                scope.GpuSpanMs = qp->TimestampToMs(spanTicks);
+        }
     }
     // One row per (pass, scope): the first row of a scope adds the counters and spans of its other ranges.
     size_t kept = 0;
@@ -1240,10 +1247,9 @@ RGFrame::RGProfilingResolveStats RGFrame::ResolvePassGpuTimestamps(std::vector<R
             t.StatisticsState = RGPassStatisticsState::Measured;
         if (t.BeginQuery == ~0u || t.EndQuery == ~0u)
         {
-            // Pool cap exceeded at write time — only meaningful when a pool
-            // existed to refuse the write. CPU-only (no encoder timestamps)
-            // leaves both indices at ~0u by construction.
-            if (havePool)
+            // Pool cap exceeded at write time: count only when the pool and this
+            // pass's queue family support timestamps.
+            if (havePool && t.QueueSupportsTimestamps)
                 ++stats.InvalidQueryIndices;
             continue;
         }
@@ -1256,22 +1262,12 @@ RGFrame::RGProfilingResolveStats RGFrame::ResolvePassGpuTimestamps(std::vector<R
             ++stats.ReadFailures; // slot not back yet (caller order contract) — visible, no stall
             continue;
         }
-        // Prefer the backend's per-work-unit accounting: on a backend that can
-        // only sample at unit boundaries, the plain difference also charges the
-        // pass for however long the GPU idled BETWEEN the units it created, and
-        // the pair's order says nothing about the units — the GPU may run the
-        // span's last unit before its first while every unit's own span is
-        // valid (the backend clamps each on its own).
+        // After both reads, a refusal counts as non-monotonic.
         uint64_t spanTicks = 0;
         if (!qp->GetTimestampSpanTicks(t.BeginQuery, t.EndQuery, spanTicks))
         {
-            // The pair itself is the measurement, so an inverted pair is none.
-            if (rEnd.Value < rBegin.Value)
-            {
-                ++stats.NonMonotonic;
-                continue;
-            }
-            spanTicks = rEnd.Value - rBegin.Value;
+            ++stats.NonMonotonic;
+            continue;
         }
         t.GpuSpanMs = qp->TimestampToMs(spanTicks);
         t.BeginUnit = qp->GetTimestampUnitId(t.BeginQuery);
@@ -1371,7 +1367,8 @@ void RGFrame::ResolveProfiling()
     if (qp && !qp->IsValid())
         qp = nullptr;
 
-    const RGProfilingResolveStats stats = ResolvePassGpuTimestamps(pend, qp);
+    RGProfilingResolveStats stats = ResolvePassGpuTimestamps(pend, qp);
+    stats.Frame = m_ProfilingPendingBySlot[slot].Frame;
     ResolveProfilerScopes(qp);
     if (qp && !m_LoggedFirstGpuResolve)
     {

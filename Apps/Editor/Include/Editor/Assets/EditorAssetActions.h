@@ -16,9 +16,9 @@ namespace GameEngine::Editor
 /// whose thumbnail is still rendering, an image being downscaled): the surface styles it as
 /// loading. Removed when the picture is shown.
 inline constexpr const char* kThumbnailPendingClass = "thumbnail-pending";
-/// The class ShowThumbnail gives an element whose picture did not come: a material or model the
-/// service could not cache and whose live render is not drawing (the Asset View's preview holds
-/// it). The surface styles it as having no preview.
+/// The class ShowThumbnail gives an element whose picture did not come: the thumbnail service
+/// answered that it has none, or a material or model the service could not cache and whose live
+/// render is not drawing (the Asset View's preview holds it). The surface styles it as having no preview.
 inline constexpr const char* kThumbnailUnavailableClass = "thumbnail-unavailable";
 
 /// What the editor does with an asset for a surface that has no asset browser of its own (a
@@ -30,7 +30,8 @@ struct EditorAssetActions
     /// Shows `asset`'s thumbnail (an asset, or an image file anywhere on disk), about `sizePx` on its
     /// long edge, as `element`'s background: at once when the thumbnail service has a picture,
     /// otherwise when it has one, on the element's UI thread, provided the element still exists
-    /// then; meanwhile the element carries kThumbnailPendingClass. A material or model whose
+    /// then; meanwhile the element carries kThumbnailPendingClass. When the service answers that it
+    /// has no picture, the element carries kThumbnailUnavailableClass. A material or model whose
     /// picture is still rendering waits up to 30 seconds for the cached picture, then shows
     /// the live render if it is drawing, or carries kThumbnailUnavailableClass. An image file
     /// larger than `sizePx` is shown as the service's downscaled copy, never loaded at full size.

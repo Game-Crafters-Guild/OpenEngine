@@ -1,12 +1,20 @@
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
 
 #include "Engine/Rendering/IEnvironmentSource.h" // complete type for the owned m_Source unique_ptr
+#include "Engine/Rendering/RenderOrigin.h"
+#include "Engine/Rendering/ViewRegistry.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "Rendering/Sky/SkyIrradianceTable.h"
 #include "Logger/Logger.h"
+#include "Types/Color.h"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -45,7 +53,7 @@ uint16_t FloatToHalf(float f)
 // before a bake overwrites it (gap-free). `extraUsage` adds e.g. UnorderedAccess
 // for the compute convolve target. Mirrors CreateFallbackCube's staging pattern.
 bool CreateSeededCube(IDevice& device, const char* name, uint32_t size, uint32_t mips,
-                      uint32_t extraUsage, const float color[4],
+                      uint32_t extraUsage, const ColorLinear& color,
                       TextureHandle& texOut, TextureViewHandle& viewOut)
 {
     // Idempotent: reuse on a partial-init retry so handles aren't overwritten + leaked.
@@ -67,8 +75,8 @@ bool CreateSeededCube(IDevice& device, const char* name, uint32_t size, uint32_t
     if (!texOut.IsValid())
         return false;
 
-    const uint16_t h[4] = {FloatToHalf(color[0]), FloatToHalf(color[1]),
-                           FloatToHalf(color[2]), FloatToHalf(color[3])};
+    const uint16_t h[4] = {FloatToHalf(color.r), FloatToHalf(color.g),
+                           FloatToHalf(color.b), FloatToHalf(color.a)};
 
     auto cl = device.CreateCommandList(IDevice::QueueType::Graphics);
     cl->Begin();
@@ -243,8 +251,9 @@ struct EnvDataGpu
     float prefilterMaxMip = 0.0f;
     float localBoxProjection = 0.0f;
     float lowerHemisphereDarkness = 0.0f;
-    float localProbePositionWS[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float localBoxCenterWS[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // The probe position and the box center, relative to the origin of localReflectionSector.
+    float localProbePosition[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float localBoxCenter[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float localBoxHalfExtentsWS[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float localBoxAxisXWS[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     float localBoxAxisYWS[4] = {0.0f, 1.0f, 0.0f, 0.0f};
@@ -261,9 +270,35 @@ struct EnvDataGpu
     float ambientFloorEquator[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float ambientFloorGround[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
     float ambientFloorParams[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    // xyz = the sector of the box center (integers stored as float), w unused. One element serves
+    // every view of the frame: each view subtracts its own render origin in ibl.glsl.
+    Mathematics::Vector4 localReflectionSector;
+    // xyz = the sky bake eye's unit up (+Y on a flat world), under which the plain reads darken the cubes' ground.
+    Mathematics::Vector4 iblUp{0.0f, 1.0f, 0.0f, 0.0f};
+    // The sky light per point (env_data_ubo.glsl): planet center and radius, sun direction and night
+    // floor, bake eye up and atmosphere thickness, flat (x 1), its sea level's y and the cubes' bake
+    // height (z), the table's column at the bake eye's sun cosine, the table's cells.
+    Mathematics::Vector4 skyLightPlanet{0.0f, 0.0f, 0.0f, 0.0f};
+    Mathematics::Vector4 skyLightSun{0.0f, 1.0f, 0.0f, 0.0f};
+    Mathematics::Vector4 skyLightFrame{0.0f, 1.0f, 0.0f, 1.0f};
+    Mathematics::Vector4 skyLightFlatPlanet{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<Mathematics::Vector4, GameEngine::Rendering::kSkyIrradianceTableHeights> skyLightColumn{};
+    std::array<Mathematics::Vector4, GameEngine::Rendering::kSkyIrradianceTableCells> skyLightIrradiance{};
 };
 static_assert(sizeof(EnvDataGpu) == ImageBasedLightingFeature::kEnvDataBytes,
-              "EnvData UBO must match ibl.glsl std140 layout (and the pre-init fallback size)");
+              "EnvData UBO must match env_data_ubo.glsl std140 layout (and the pre-init fallback size)");
+// The std140 offsets of the sky light fields; IblShaderContractTests pins the same offsets in env_data_ubo.glsl.
+static_assert(offsetof(EnvDataGpu, iblUp) == 240u);
+static_assert(offsetof(EnvDataGpu, skyLightPlanet) == 256u);
+static_assert(offsetof(EnvDataGpu, skyLightColumn) == 320u);
+static_assert(offsetof(EnvDataGpu, skyLightIrradiance) == 448u);
+
+// True when the block's planet is the one a view's state last decided on: the same center and radius.
+bool IsSamePlanet(const EnvironmentSkyLightScale& scale, const SkyLightViewState& state)
+{
+    return scale.PlanetCenterWS.x == state.PlanetCenter.x && scale.PlanetCenterWS.y == state.PlanetCenter.y &&
+           scale.PlanetCenterWS.z == state.PlanetCenter.z && scale.PlanetRadius == state.PlanetRadius;
+}
 } // namespace
 
 ImageBasedLightingFeature::ImageBasedLightingFeature() = default;
@@ -289,6 +324,13 @@ ImageBasedLightingFeature::~ImageBasedLightingFeature()
 
     if (m_IrradianceStoreView.IsValid())
         m_Device->DestroyTextureView(m_IrradianceStoreView);
+}
+
+EnvironmentSourceIdentity ImageBasedLightingFeature::GetEnvironmentSourceIdentity() const
+{
+    if (!m_Source || !m_Source->HasActiveContent())
+        return {};
+    return m_Source->Identity();
 }
 
 const DescriptorSetLayoutDesc& ImageBasedLightingFeature::ConvolveSet0()
@@ -386,7 +428,7 @@ bool ImageBasedLightingFeature::CreateCaptureResources(uint32_t resolution)
     const uint32_t envMipCount = std::min(FullMipCount(size), kMaxEnvCaptureMipCount);
     const uint32_t prefilterMipCount = PrefilterMipCountForSize(size);
 
-    const float kSeedAmbient[4] = {0.1f, 0.1f, 0.1f, 1.0f};
+    constexpr ColorLinear kSeedAmbient{0.1f, 0.1f, 0.1f, 1.0f};
     const uint32_t kStorageUsage = static_cast<uint32_t>(TextureUsage::UnorderedAccess);
     if (!CreateSeededCube(*m_Device, "IBL_Prefilter", size, prefilterMipCount,
                           kStorageUsage, kSeedAmbient, m_Set.specularEnvTex,
@@ -396,7 +438,7 @@ bool ImageBasedLightingFeature::CreateCaptureResources(uint32_t resolution)
         return false;
     }
 
-    const float kEnvSeed[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    constexpr ColorLinear kEnvSeed{0.0f, 0.0f, 0.0f, 1.0f};
     if (!CreateSeededCube(*m_Device, "IBL_EnvCapture", size, envMipCount,
                           static_cast<uint32_t>(TextureUsage::RenderTarget) |
                               static_cast<uint32_t>(TextureUsage::UnorderedAccess),
@@ -494,14 +536,11 @@ bool ImageBasedLightingFeature::Initialize(IDevice* device)
     }
     m_Device = device;
 
-    // A modest neutral ambient so an unbaked IBL scene reads like a mild ambient
-    // probe rather than black. Stage 2 replaces these with real sky-derived cubes.
-    // Real RGBA16F environment cubes, seeded with a neutral ambient so they read
-    // as a mild ambient probe until a source bakes real sky data into them. Created
-    // with UnorderedAccess so the Stage 2 convolve compute can write them in place.
-    const float kSeedAmbient[4] = {0.1f, 0.1f, 0.1f, 1.0f};
-    const uint32_t kStorageUsage = static_cast<uint32_t>(TextureUsage::UnorderedAccess);
-    if (!CreateSeededCube(*device, "IBL_Irradiance", 64, 1, kStorageUsage, kSeedAmbient,
+    // The neutral seed makes an unbaked scene read as a mild ambient probe, not black. The diffuse
+    // convolve writes the cube as storage, and IrradianceReadbackFeature copies its up face to the CPU.
+    constexpr ColorLinear kSeedAmbient{0.1f, 0.1f, 0.1f, 1.0f};
+    const uint32_t kIrradianceUsage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::TransferSrc);
+    if (!CreateSeededCube(*device, "IBL_Irradiance", kIrradianceSize, 1, kIrradianceUsage, kSeedAmbient,
                           m_Set.diffuseEnvTex, m_Set.diffuseEnvView))
     {
         Logger::Log::Error("ImageBasedLightingFeature: failed to create irradiance cube");
@@ -646,6 +685,129 @@ void ImageBasedLightingFeature::OnDeviceRebuilt(IDevice* device)
     m_FramesSinceBake = 0xFFFFFFFFu;
 }
 
+GameEngine::Rendering::MaterialKeyword
+ImageBasedLightingFeature::DecideSkyLightPassKeyword(GameEngine::Rendering::MaterialKeyword passKeywords,
+                                                     ViewRegistry& views, GameEngine::Rendering::ViewId viewId,
+                                                     uint64_t frame, double timeSeconds)
+{
+    using GameEngine::Rendering::MaterialKeyword;
+    if (!GameEngine::Rendering::HasKeyword(passKeywords, MaterialKeyword::IBL) || !m_Source ||
+        !m_Source->HasActiveContent())
+        return MaterialKeyword::None;
+    const EnvironmentSkyLightScale scale = m_Source->SkyLightScale();
+    if (!(scale.PlanetRadius > 0.0f) || scale.Flat)
+    {
+        // Only a spherical planet holds per-view state: no decision runs and no entry stays.
+        m_SkyLightViews.Clear();
+        return scale.Flat ? MaterialKeyword::SkyLightFlatHeight : MaterialKeyword::None;
+    }
+    const float share = DecideViewShare(scale, views, viewId, frame, timeSeconds);
+    return GameEngine::Rendering::SkyLightViewVariantOf(share) == GameEngine::Rendering::SkyLightViewVariant::Planet
+               ? MaterialKeyword::SkyLightSphere
+               : MaterialKeyword::None;
+}
+
+float ImageBasedLightingFeature::DecideSkyLightViewShare(ViewRegistry& views, GameEngine::Rendering::ViewId viewId,
+                                                         uint64_t frame, double timeSeconds)
+{
+    if (!m_Source || !m_Source->HasActiveContent())
+        return 0.0f;
+    const EnvironmentSkyLightScale scale = m_Source->SkyLightScale();
+    if (!(scale.PlanetRadius > 0.0f) || scale.Flat)
+    {
+        m_SkyLightViews.Clear();
+        return 0.0f;
+    }
+    return DecideViewShare(scale, views, viewId, frame, timeSeconds);
+}
+
+GameEngine::Rendering::SkyLightWorld ImageBasedLightingFeature::GetSkyLightWorld() const
+{
+    using GameEngine::Rendering::SkyLightWorld;
+    if (!m_Source || !m_Source->HasActiveContent())
+        return SkyLightWorld::None;
+    const EnvironmentSkyLightScale scale = m_Source->SkyLightScale();
+    if (!(scale.PlanetRadius > 0.0f))
+        return SkyLightWorld::None;
+    return scale.Flat ? SkyLightWorld::Flat : SkyLightWorld::Sphere;
+}
+
+void ImageBasedLightingFeature::SetSkyLightViewGround(GameEngine::Rendering::ViewId viewId, float groundAltitudeMeters)
+{
+    FindOrAddSkyLightView(viewId).GroundAltitudeMeters = groundAltitudeMeters;
+}
+
+const SkyLightViewState* ImageBasedLightingFeature::FindSkyLightView(GameEngine::Rendering::ViewId viewId) const
+{
+    return m_SkyLightViews.Find(viewId);
+}
+
+SkyLightViewState& ImageBasedLightingFeature::FindOrAddSkyLightView(GameEngine::Rendering::ViewId viewId)
+{
+    return m_SkyLightViews.GetOrInsert(viewId);
+}
+
+float ImageBasedLightingFeature::DecideViewShare(const EnvironmentSkyLightScale& scale, ViewRegistry& views,
+                                                 GameEngine::Rendering::ViewId viewId, uint64_t frame,
+                                                 double timeSeconds)
+{
+    // The declare runs on the main thread: the one place that registers the release handler, once.
+    if (!m_SkyLightViewReleased)
+        m_SkyLightViewReleased =
+            views.RegisterViewReleased([this](GameEngine::Rendering::ViewId released) { m_SkyLightViews.Erase(released); });
+    // The rule decides under a forced light as well, so the debug port reports the view's height and share.
+    const float drawn = DecideDrawnShare(scale, views, viewId, frame, timeSeconds);
+    const GameEngine::Rendering::ViewDesc* view = views.FindViewDesc(viewId);
+    switch (GetSkyLightVariantOverride(view ? view->worldId : 0u))
+    {
+    case SkyLightVariantOverride::Planet:
+        return 1.0f;
+    case SkyLightVariantOverride::Plain:
+        return 0.0f;
+    case SkyLightVariantOverride::Automatic:
+        break;
+    }
+    return drawn;
+}
+
+float ImageBasedLightingFeature::DecideDrawnShare(const EnvironmentSkyLightScale& scale, ViewRegistry& views,
+                                                  GameEngine::Rendering::ViewId viewId, uint64_t frame,
+                                                  double timeSeconds)
+{
+    SkyLightViewState* state = m_SkyLightViews.Find(viewId);
+    // A ground the sky system has not written (the frame the table lands) decides nothing: the plain light.
+    if (!state || !state->GroundAltitudeMeters)
+        return 0.0f;
+    if (frame != 0 && state->Frame == frame && state->RuleShare)
+        return state->DrawnShare;
+    const GameEngine::Rendering::CameraData camera = views.ResolveCameraData(viewId);
+    // A camera that no owner has filled has a zero projection: keep the last decision.
+    if (camera.proj[2][3] == 0.0f && camera.proj[3][3] == 0.0f)
+        return state->DrawnShare;
+    const Mathematics::WorldPosition eye = CameraEye(camera);
+    const Mathematics::Vector3 eyeFromCenter = eye - Mathematics::WorldPosition::FromVector3(scale.PlanetCenterWS);
+    state->HeightOverGroundMeters = eyeFromCenter.Length() - scale.PlanetRadius - *state->GroundAltitudeMeters;
+    const float rule = GameEngine::Rendering::SkyLightViewPlanetShare(GameEngine::Rendering::SkyLightWorld::Sphere,
+                                                                      state->HeightOverGroundMeters);
+    // A cut takes its share at once: a first decision, another world or planet, a far move or a pause.
+    const GameEngine::Rendering::ViewDesc* view = views.FindViewDesc(viewId);
+    const uint64_t worldId = view ? view->worldId : 0u;
+    const bool newScene = !state->RuleShare || worldId != state->WorldId || !IsSamePlanet(scale, *state);
+    const double elapsed = timeSeconds - state->TimeSeconds;
+    const bool cut = GameEngine::Rendering::IsSkyLightCut(newScene, (eye - state->Eye).Length(), elapsed);
+    state->DrawnShare =
+        cut ? rule
+            : GameEngine::Rendering::StepSkyLightViewShare(state->DrawnShare, rule, static_cast<float>(elapsed));
+    state->RuleShare = rule;
+    state->WorldId = worldId;
+    state->PlanetCenter = scale.PlanetCenterWS;
+    state->PlanetRadius = scale.PlanetRadius;
+    state->Eye = eye;
+    state->TimeSeconds = timeSeconds;
+    state->Frame = frame;
+    return state->DrawnShare;
+}
+
 BufferHandle ImageBasedLightingFeature::UploadEnvData(IDevice* device)
 {
     if (!device)
@@ -675,6 +837,7 @@ BufferHandle ImageBasedLightingFeature::UploadEnvData(IDevice* device)
     if (!buf.IsValid())
         return {};
     EnvDataGpu d{};
+    d.iblUp = Mathematics::Vector4(m_SkyBakeEyeUp.x, m_SkyBakeEyeUp.y, m_SkyBakeEyeUp.z, 0.0f);
     d.iblIntensity = m_IblIntensity;
     d.prefilterMaxMip = static_cast<float>(GetPrefilterMaxMip());
 
@@ -708,12 +871,44 @@ BufferHandle ImageBasedLightingFeature::UploadEnvData(IDevice* device)
         if (local.BoxProjection)
         {
             d.localBoxProjection = 1.0f;
-            std::memcpy(d.localProbePositionWS, local.ProbePositionWS.v, sizeof(local.ProbePositionWS));
-            std::memcpy(d.localBoxCenterWS, local.BoxCenterWS.v, sizeof(local.BoxCenterWS));
+            Mathematics::Vector3Int sector;
+            Mathematics::Vector3 boxCenter;
+            local.BoxCenter.ToSector(sector, boxCenter);
+            const Mathematics::Vector3 probePosition =
+                local.ProbePosition - Mathematics::WorldPosition::FromSector(sector, Mathematics::Vector3{});
+            std::memcpy(d.localProbePosition, probePosition.v, sizeof(probePosition));
+            std::memcpy(d.localBoxCenter, boxCenter.v, sizeof(boxCenter));
+            d.localReflectionSector = Mathematics::Vector4(static_cast<float>(sector.x), static_cast<float>(sector.y),
+                                                           static_cast<float>(sector.z), 0.0f);
             std::memcpy(d.localBoxHalfExtentsWS, local.BoxHalfExtentsWS.v, sizeof(local.BoxHalfExtentsWS));
             std::memcpy(d.localBoxAxisXWS, local.BoxAxisXWS.v, sizeof(local.BoxAxisXWS));
             std::memcpy(d.localBoxAxisYWS, local.BoxAxisYWS.v, sizeof(local.BoxAxisYWS));
             std::memcpy(d.localBoxAxisZWS, local.BoxAxisZWS.v, sizeof(local.BoxAxisZWS));
+        }
+        const EnvironmentSkyLightScale scale = m_Source->SkyLightScale();
+        if (scale.PlanetRadius > 0.0f)
+        {
+            d.skyLightPlanet = Mathematics::Vector4(scale.PlanetCenterWS.x, scale.PlanetCenterWS.y,
+                                                    scale.PlanetCenterWS.z, scale.PlanetRadius);
+            d.skyLightSun = Mathematics::Vector4(scale.SunDirectionWS.x, scale.SunDirectionWS.y,
+                                                 scale.SunDirectionWS.z, scale.CubeFloorLuminance);
+            d.skyLightFrame = Mathematics::Vector4(m_SkyBakeEyeUp.x, m_SkyBakeEyeUp.y, m_SkyBakeEyeUp.z,
+                                                   scale.AtmosphereThickness);
+            d.skyLightFlatPlanet =
+                Mathematics::Vector4(scale.Flat ? 1.0f : 0.0f, scale.SeaLevelY, m_SkyBakeEyeAltitude, 0.0f);
+            // The column is the table at the bake eye's sun cosine, the sun's y on a flat planet. A point divides
+            // its term by the column's term at the bake height, so a point at the bake eye reads the cubes.
+            const GameEngine::Rendering::SkyIrradianceColumn column = GameEngine::Rendering::SkyIrradianceColumnAt(
+                scale.Irradiance, Mathematics::Vector3::Dot(m_SkyBakeEyeUp, scale.SunDirectionWS));
+            for (uint32_t row = 0; row < GameEngine::Rendering::kSkyIrradianceTableHeights; ++row)
+                d.skyLightColumn[row] = Mathematics::Vector4(column[row].r, column[row].g, column[row].b, 0.0f);
+            // Only a sphere's points read the table, each at its own sun cosine.
+            if (!scale.Flat)
+            {
+                for (uint32_t i = 0; i < GameEngine::Rendering::kSkyIrradianceTableCells; ++i)
+                    d.skyLightIrradiance[i] =
+                        Mathematics::Vector4(scale.Irradiance[i].r, scale.Irradiance[i].g, scale.Irradiance[i].b, 0.0f);
+            }
         }
     }
     device->UpdateBuffer(buf, 0, sizeof(d), &d);

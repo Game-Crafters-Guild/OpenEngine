@@ -1,7 +1,9 @@
 #pragma once
 
+#include "AIECS/AiArgument.h"
 #include "Types/Types.h"
 
+#include <span>
 #include <string_view>
 
 namespace GameEngine::AIECS
@@ -24,7 +26,7 @@ enum class AiTaskExitReason : uint8
     Failed,    ///< Its tick returned Failed.
     Preempted, ///< The program chose another option, a state-tree transition left the task's state, the
                ///< agent's AiAgent::Program changed to another program, or the path restarted.
-    Reloaded,  ///< The state-tree program reloaded, and the task's state is gone or its task list changed.
+    Reloaded,  ///< The program reloaded, and the task's state or option is gone or its task list changed.
 };
 
 /// What an option does. Enter runs when the option becomes active, Tick on each decision while it
@@ -39,6 +41,12 @@ struct AiTaskDefinition
     void (*Exit)(AiTaskContext& context, AiTaskExitReason reason) = nullptr;
     /// The name an option-set file gives in an option's "task". Empty: no file can name the task.
     std::string_view Name;
+    /// The arguments that a state-tree program file can give the task, in the order AiTaskContext::GetArguments
+    /// reads them. An option of an option set runs the task with the defaults.
+    std::span<const AiArgument> Arguments;
+    /// The cells of memory that each use of the task in a state-tree program keeps (AiTaskContext::GetMemory). An
+    /// option set refuses a task with memory.
+    uint16 MemoryCells = 0;
 };
 
 } // namespace GameEngine::AIECS

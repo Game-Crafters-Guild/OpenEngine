@@ -6,6 +6,7 @@
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/Pipeline/ViewExposureHistory.h"
 #include "Engine/Rendering/Pipeline/ViewMotionVectors.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 
 #include "Logger/Logger.h"
@@ -174,6 +175,12 @@ float TemporalAANode::HistoryClipMode(bool hasMovers, bool contentChanged, bool 
     return hasMovers || contentChanged ? 1.0f : stationaryScene ? -1.0f : 0.0f;
 }
 
+TemporalReprojection TemporalAANode::ResolveReprojection(const Rendering::CameraData& current,
+                                                         const Rendering::CameraData& previous, bool previousValid)
+{
+    return ResolveTemporalReprojection(current, previousValid ? previous : current);
+}
+
 bool TemporalAANode::Initialize(std::string nodeId, std::string nodeJson, std::string* /*outError*/)
 {
     m_Id = std::move(nodeId);
@@ -257,7 +264,7 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
     }
     if (!m_ShadersLoaded)
         return false; // not staged yet: passthrough, retry next frame
-    if (!d.ViewDepthResolved.IsValid() || !d.ViewDepth.IsValid())
+    if (!d.ResolveTexture(Names::View::DepthResolved).IsValid() || !d.ViewDepth.IsValid())
         return false;
     // Letterboxed views render into a sub-rect; the P0 resolve assumes the
     // full extent. Passthrough (documented limitation, game-view aspect
@@ -383,13 +390,13 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
     // the extra OutExtent (and the shader that consumes them).
     TaaResolveParamsCPU params{};
     {
-        // UNJITTERED inverse view-proj — reprojection must be phase-stable
-        // (see the shader-side comment on uInvViewProj).
-        const GameEngine::Rendering::Matrix4x4 invVp = GameEngine::Mathematics::Inverse(state->CurrCamera.viewProj);
+        // UNJITTERED, in the current render origin's relative frame — reprojection must be
+        // phase-stable (see the shader-side comment on uInvViewProj) and precise at any distance.
+        const TemporalReprojection reprojection =
+            ResolveReprojection(state->CurrCamera, state->PrevCamera, state->PrevValid);
+        const GameEngine::Rendering::Matrix4x4 invVp = GameEngine::Mathematics::Inverse(reprojection.CurrentViewProj);
         std::memcpy(params.InvViewProj, invVp.Data(), sizeof(float) * 16);
-        std::memcpy(params.PrevViewProj,
-                    (state->PrevValid ? state->PrevCamera.viewProj : state->CurrCamera.viewProj).Data(),
-                    sizeof(float) * 16);
+        std::memcpy(params.PrevViewProj, reprojection.PreviousViewProj.Data(), sizeof(float) * 16);
         params.Extent[0] = static_cast<float>(w);
         params.Extent[1] = static_cast<float>(h);
         params.Extent[2] = 1.0f / static_cast<float>(w);
@@ -629,6 +636,12 @@ void TemporalAANode::LoadShaders(IDevice* device)
     m_Device = device;
 }
 
+const char* TemporalAANode::UpscaleResolvePackage(const RenderingDeviceCapabilities& capabilities)
+{
+    return capabilities.prefersSharedMemoryNeighborhoods ? "Shaders/taa_resolve_upscale_tile.shaderpkg"
+                                                         : "Shaders/taa_resolve_upscale.shaderpkg";
+}
+
 void TemporalAANode::LoadTaauShaders(IDevice* device)
 {
     if (m_TaauShadersLoaded || device == nullptr)
@@ -639,7 +652,8 @@ void TemporalAANode::LoadTaauShaders(IDevice* device)
     {
         ShaderPackage pkg{};
         std::string loadErr;
-        if (LoadShaderPkg("Shaders/taa_resolve_upscale.shaderpkg", device->PreferredShaderSource(), pkg, &loadErr))
+        const char* package = UpscaleResolvePackage(device->GetCapabilities());
+        if (LoadShaderPkg(package, device->PreferredShaderSource(), pkg, &loadErr))
         {
             auto itCs = pkg.stageBytes.find("cs");
             if (itCs != pkg.stageBytes.end() && !itCs->second.empty())
@@ -669,11 +683,10 @@ void TemporalAANode::LoadTaauShaders(IDevice* device)
                 upscaleOk = m_UpscalePipelineId.IsValid();
             }
             else
-                LOG_WARNING("TemporalAANode: taa_resolve_upscale.shaderpkg missing cs stage");
+                LOG_WARNING("TemporalAANode: {} missing cs stage", package);
         }
         else
-            LOG_WARNING("TemporalAANode: failed to load taa_resolve_upscale.shaderpkg: {}",
-                        loadErr);
+            LOG_WARNING("TemporalAANode: failed to load {}: {}", package, loadErr);
     }
 
     const bool depthUpOk = m_DepthUpsample.EnsureLoaded(device);

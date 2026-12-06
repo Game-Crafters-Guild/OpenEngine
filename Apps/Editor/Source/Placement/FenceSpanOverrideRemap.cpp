@@ -1,7 +1,7 @@
 #include "Placement/FenceSpanOverrideRemap.h"
 
 #include "EditorChangeNotifications.h"
-#include "UndoRedo/MultiEntityComponentSnapshot.h"
+#include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "ECS/ECSTemplates.h"
@@ -114,8 +114,7 @@ void RemapFenceOverridesOnPointEdit(const SplinePointEdit& edit, std::span<const
         UndoRedoService::InteractiveEdit record = edit.Undo->BeginInteractiveEdit(
             "Re-address Span Overrides",
             MultiEntityUndo::MakeComponentSnapshotTarget(edit.World, {edit.Entity}, typeId,
-                                                         edit.Notifications,
-                                                         "Re-address Span Overrides"));
+                                                         edit.Notifications));
         edit.World->AddComponentImmediate(edit.Entity, remapped);
         record.Commit();
         return;

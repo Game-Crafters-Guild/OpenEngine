@@ -14,7 +14,10 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "ECS/ChangeFilter.h"
 #include "Assets/AuthoredLodImport.h"
+#include "Assets/HlodMemberGather.h"
 #include "Assets/ModelAsset.h"
+#include "Components/Animation/AnimatorRef.h"
+#include "Components/Rendering/MeshGPUData.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/SkinnedMeshRenderer.h"
 #include "Components/Rendering/MorphTargetWeights.h"
@@ -23,13 +26,24 @@
 #include "AssetCore/GUID.h"
 #include "ECS/World.h"
 #include "ECS/ECSTemplates.h"
+#include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
+#include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/GPUScene.h"
 #include "Types/Fnv1a.h"
 
+#include "Engine/Rendering/Camera.h"
+#include "Engine/Rendering/Material.h"
+#include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/MaterialSystem.h"
+
 #include "EngineLogCapture.h"
+#include "ModelAssetFbxTestAccess.h"
+#include "TestCameraEye.h"
 #include "TestDeviceHelper.h"
 
+#include <algorithm>
 #include <chrono>
 #include <initializer_list>
 #include <memory>
@@ -365,7 +379,7 @@ TEST(ModelRenderSetupTest, PopulateMeshRenderer_ValidSubmesh_BindsHandle)
     resources.meshHandles = {Rendering::MeshGPUHandle(1u, static_cast<uint8_t>(1))};
 
     Components::MeshRenderer mr{};
-    PopulateMeshRenderer(mr, resources, 0, MeshMaterialFill::FromModel);
+    PopulateMeshRenderer(mr, resources, 0);
 
     EXPECT_NE(mr.meshGpuHandleId, 0u);
     EXPECT_EQ(mr.modelAssetGuid.ToGuid(), resources.modelGuid);
@@ -380,97 +394,305 @@ TEST(ModelRenderSetupTest, PopulateMeshRenderer_OutOfRangeSubmesh_LeavesHandleUn
     resources.meshHandles = {Rendering::MeshGPUHandle(1u, static_cast<uint8_t>(1))};
 
     Components::MeshRenderer mr{};
-    PopulateMeshRenderer(mr, resources, 5, MeshMaterialFill::FromModel);
+    PopulateMeshRenderer(mr, resources, 5);
 
     EXPECT_EQ(mr.meshGpuHandleId, 0u);
 }
 
-namespace
+// The part's material is its own: the fill never writes it. A part with no material stays
+// without one (it follows the model's slot), and a part's own material survives the fill.
+TEST(ModelRenderSetupTest, PopulateMeshRenderer_NeverWritesThePartsMaterial)
 {
-
-// A model with two named submeshes whose material indices are 0 and 1, plus a
-// converted-material table with a distinct derived GUID per slot and valid mesh
-// handles. Shared by the material-fill tests below.
-ModelRenderResources TwoSubmeshResources(ModelAsset& model,
-                                         GUID& embeddedSlot0,
-                                         GUID& embeddedSlot1)
-{
+    ModelAsset model(GUID::Generate(), "test.fbx");
     model.SetMeshesForTest(NamedMeshes({{"SM_Wall_01", 0}, {"SM_Roof_01", 1}}));
-
-    embeddedSlot0 = GUID::Generate();
-    embeddedSlot1 = GUID::Generate();
+    auto state = std::make_shared<Rendering::ModelMaterialState>();
+    state->SlotMaterials = {GUID::Generate(), GUID::Generate()};
+    state->FollowMaterials = state->SlotMaterials;
 
     ModelRenderResources resources{};
     resources.modelGuid = GUID::Generate();
     resources.modelAsset = &model;
     resources.meshHandles = {Rendering::MeshGPUHandle(1u, static_cast<uint8_t>(1)),
                              Rendering::MeshGPUHandle(2u, static_cast<uint8_t>(1))};
+    resources.materialState = state;
 
-    ConvertedModelMaterial slot0{};
-    slot0.materialIndex = 0;
-    slot0.derivedGuid = embeddedSlot0;
-    ConvertedModelMaterial slot1{};
-    slot1.materialIndex = 1;
-    slot1.derivedGuid = embeddedSlot1;
-    resources.materials = std::make_shared<const std::vector<ConvertedModelMaterial>>(std::vector{slot0, slot1});
-    return resources;
+    Components::MeshRenderer following{};
+    PopulateMeshRenderer(following, resources, 1);
+    EXPECT_TRUE(following.materialAssetGuid.IsNull()) << "a part with no material follows its model";
+    EXPECT_NE(following.meshGpuHandleId, 0u);
+
+    const GUID own = GUID::Generate();
+    Components::MeshRenderer owning{};
+    owning.materialAssetGuid.Set(own);
+    PopulateMeshRenderer(owning, resources, 1);
+    EXPECT_EQ(owning.materialAssetGuid.ToGuid(), own) << "the part's own material wins over the model's slot";
+}
+
+namespace
+{
+
+// A two-part model whose parts use file materials 0 and 1, with a third submesh that names a
+// material the file does not have.
+void BuildTwoMaterialModel(ModelAsset& model)
+{
+    Vector<Mesh> meshes;
+    Vector<ImportedMaterialData> materials;
+    for (uint32 index = 0; index < 3; ++index)
+    {
+        Mesh mesh;
+        mesh.Name = "Part" + std::to_string(index);
+        mesh.Vertices.resize(3);
+        mesh.Vertices[1].Position[0] = 1.0f;
+        mesh.Vertices[2].Position[1] = 1.0f;
+        mesh.Indices = {0u, 1u, 2u};
+        mesh.MaterialIndex = index;
+        meshes.push_back(mesh);
+    }
+    for (const char* name : {"Bark", "Leaves"})
+    {
+        ImportedMaterialData material{};
+        material.Name = name;
+        std::fill_n(material.DiffuseColor, 4, 1.0f);
+        materials.push_back(material);
+    }
+    ModelAssetFbxTestAccess::DemoteMasks(model, meshes, materials, {});
+    model.SetMeshesForTest(std::move(meshes));
 }
 
 } // namespace
 
-// The scene-load contract: an explicitly-authored MeshRenderer.material must win
-// over the model's embedded per-submesh material when resolving a named submesh
-// (k>0). This is the [mat k] recolor path — the regression was that resolution
-// overwrote the override with the FBX-embedded material, so a submesh addressed
-// by name rendered the wrong (model-default) material.
-TEST(ModelRenderSetupTest, PopulateMeshRenderer_PreserveExplicit_KeepsAuthoredMaterialOnSubmeshK)
+// What a part draws: its own material, else its submesh's slot material from the model, else nothing.
+TEST(ModelRenderSetupTest, DrawnMaterialIsThePartsOwnElseItsModelsSlot)
 {
-    ModelAsset model(GUID::Generate(), "test.fbx");
-    GUID embeddedSlot0, embeddedSlot1;
-    ModelRenderResources resources = TwoSubmeshResources(model, embeddedSlot0, embeddedSlot1);
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
 
-    const GUID authored = GUID::Generate();
-    Components::MeshRenderer mr{};
-    mr.materialAssetGuid.Set(authored);
+    const GUID modelGuid = GUID::Generate();
+    ModelAsset model(modelGuid, "synthetic://tree.gltf");
+    BuildTwoMaterialModel(model);
+    const auto resources = RegisterLoadedModelRenderResources(rs, modelGuid, model);
+    ASSERT_TRUE(resources);
+    const auto& registry = rs.GetMeshGPURegistry();
 
-    PopulateMeshRenderer(mr, resources, 1, MeshMaterialFill::PreserveExplicit);
+    Components::MeshRenderer leaves{};
+    PopulateMeshRenderer(leaves, *resources, 1);
+    EXPECT_EQ(DrawnMaterialGuid(registry, leaves), ModelMaterialBridge::DeriveMaterialGuid(modelGuid, 1));
+    EXPECT_NE(rs.Materials().Registry().Find(DrawnMaterialGuid(registry, leaves)), nullptr)
+        << "the file's material is registered with the model";
 
-    EXPECT_EQ(mr.materialAssetGuid.ToGuid(), authored)
-        << "explicit scene material must win over the embedded submesh material";
-    EXPECT_NE(mr.materialAssetGuid.ToGuid(), embeddedSlot1);
-    EXPECT_NE(mr.meshGpuHandleId, 0u); // still binds the named submesh's GPU handle
+    const GUID own = GUID::Generate();
+    Components::MeshRenderer owning = leaves;
+    owning.materialAssetGuid.Set(own);
+    EXPECT_EQ(DrawnMaterialGuid(registry, owning), own);
+
+    Components::MeshRenderer noFileMaterial{};
+    PopulateMeshRenderer(noFileMaterial, *resources, 2);
+    EXPECT_TRUE(DrawnMaterialGuid(registry, noFileMaterial).IsNull())
+        << "a submesh whose file material does not exist draws nothing";
+
+    EXPECT_TRUE(DrawnMaterialGuid(registry, Components::MeshRenderer{}).IsNull()) << "no model, no material";
+
+    device->Shutdown();
 }
 
-// PreserveExplicit with NO authored material falls back to the embedded submesh
-// material, so a hand-authored entity that names only a mesh still renders.
-TEST(ModelRenderSetupTest, PopulateMeshRenderer_PreserveExplicit_NoMaterialFallsBackToEmbedded)
+namespace
 {
-    ModelAsset model(GUID::Generate(), "test.fbx");
-    GUID embeddedSlot0, embeddedSlot1;
-    ModelRenderResources resources = TwoSubmeshResources(model, embeddedSlot0, embeddedSlot1);
 
-    Components::MeshRenderer mr{}; // no explicit material
-
-    PopulateMeshRenderer(mr, resources, 1, MeshMaterialFill::PreserveExplicit);
-
-    EXPECT_EQ(mr.materialAssetGuid.ToGuid(), embeddedSlot1);
+void MakeMaterialDrawable(Material& material, uint32 gpuSceneMaterialIndex)
+{
+    Material::TestFactory::SetGraphicsPipelineId(material, Rendering::GraphicsPipelineId{1u});
+    Material::TestFactory::SetGpuSceneMaterialIndex(material, gpuSceneMaterialIndex);
 }
 
-// FromModel (drag-drop instantiation, inspector model reassignment) always binds
-// the submesh's embedded material, overwriting any prior assignment.
-TEST(ModelRenderSetupTest, PopulateMeshRenderer_FromModel_OverwritesWithEmbeddedMaterial)
+ECS::Entity SpawnScenePart(ECS::World& world, const ModelRenderResources& resources, uint32 submeshIndex,
+                           const GUID& ownMaterialGuid, float positionX)
 {
-    ModelAsset model(GUID::Generate(), "test.fbx");
-    GUID embeddedSlot0, embeddedSlot1;
-    ModelRenderResources resources = TwoSubmeshResources(model, embeddedSlot0, embeddedSlot1);
+    ECS::Entity entity = world.Create();
+    entity.Set(Components::Transform::FromTRS(Mathematics::WorldPosition{positionX, 0.0f, 0.0f},
+                                              Mathematics::Quaternion{},
+                                              Mathematics::Vector3{1.0f, 1.0f, 1.0f}));
+    Components::LocalBounds bounds{};
+    bounds.Box = Mathematics::BoundingBox::FromMinMax(Mathematics::Vector3{0.0f, 0.0f, 0.0f},
+                                                      Mathematics::Vector3{1.0f, 1.0f, 0.0f});
+    entity.Set(bounds);
 
-    Components::MeshRenderer mr{};
-    mr.materialAssetGuid.Set(GUID::Generate()); // stale prior assignment
+    Components::MeshRenderer meshRenderer{};
+    meshRenderer.meshId = submeshIndex;
+    meshRenderer.RenderLayers = Rendering::RenderLayerMask::Default();
+    PopulateMeshRenderer(meshRenderer, resources, submeshIndex);
+    if (!ownMaterialGuid.IsNull())
+        meshRenderer.materialAssetGuid.Set(ownMaterialGuid);
+    entity.Set(meshRenderer);
+    return entity;
+}
 
-    PopulateMeshRenderer(mr, resources, 1, MeshMaterialFill::FromModel);
+void StepExtractionFrame(ECS::World& world, TransformHierarchySystem& hierarchy, RenderExtractionSystem& extraction)
+{
+    constexpr float32 kFrameDeltaSeconds = 1.0f / 60.0f;
+    world.ProcessCommands();
+    hierarchy.Update(world, kFrameDeltaSeconds);
+    extraction.Update(world, kFrameDeltaSeconds);
+    world.SwapComponentDirtyFeed();
+}
 
-    EXPECT_EQ(mr.materialAssetGuid.ToGuid(), embeddedSlot1)
-        << "authoring assignment binds the submesh's embedded material";
+bool PrimeExtractionFastPath(ECS::World& world, TransformHierarchySystem& hierarchy, RenderExtractionSystem& extraction)
+{
+    constexpr int kMaxPrimeFrames = 6;
+    for (int frame = 0; frame < kMaxPrimeFrames; ++frame)
+    {
+        StepExtractionFrame(world, hierarchy, extraction);
+        if (extraction.GetStats().FastFrame != 0u)
+            return true;
+    }
+    return false;
+}
+
+GUID ExtractedMaterialOf(const ECS::World& world, const RenderExtractionSystem& extraction, ECS::EntityHandle entity)
+{
+    const auto* gpuData = world.GetComponent<Components::MeshGPUData>(entity);
+    if (!gpuData || gpuData->instanceIndex == Rendering::GPUScene::kInvalidInstanceIndex)
+        return GUID::Null();
+    for (const WorldSubmissionRecord& submission : extraction.GetSubmissionsForTest())
+    {
+        if (submission.instanceIndex == gpuData->instanceIndex && submission.material)
+            return submission.material->GetGuid();
+    }
+    return GUID::Null();
+}
+
+GUID GatheredMaterialOf(const Hlod::GatheredMembers& gathered, ECS::EntityHandle entity)
+{
+    for (size_t memberIndex = 0; memberIndex < gathered.Entities.size(); ++memberIndex)
+    {
+        if (gathered.Entities[memberIndex] == entity)
+            return gathered.Members[memberIndex].MaterialGuid;
+    }
+    return GUID::Null();
+}
+
+} // namespace
+
+// Extraction (both full and always-refresh lanes) and HLOD member gather agree on the material each
+// part draws: its own material, its model's slot material when it has none, and null when the
+// submesh has no file material.
+TEST(ModelRenderSetupTest, ExtractionAndHlodGatherAgreeOnDrawnMaterial)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    {
+        RenderServices renderServices;
+        ASSERT_TRUE(renderServices.Initialize(device.get()));
+
+        const GUID modelGuid = GUID::Generate();
+        ModelAsset model(modelGuid, "synthetic://tree.gltf");
+        BuildTwoMaterialModel(model);
+        const auto resources = RegisterLoadedModelRenderResources(renderServices, modelGuid, model);
+        ASSERT_TRUE(resources);
+
+        const GUID leavesSlotGuid = ModelMaterialBridge::DeriveMaterialGuid(modelGuid, 1);
+        Material* leavesMaterial = renderServices.Materials().Registry().Find(leavesSlotGuid);
+        ASSERT_NE(leavesMaterial, nullptr);
+        MakeMaterialDrawable(*leavesMaterial, 1u);
+
+        const GUID ownGuid = GUID::Generate();
+        MaterialDocument ownDoc{};
+        ownDoc.materialName = "OwnOverrideMaterial";
+        ownDoc.lightingModel = "StandardPBR";
+        ownDoc.surfaceShader = "surfaces/standard_surface.glsl";
+        Material* ownMaterial = renderServices.Materials().Registry().Register(ownGuid, ownDoc);
+        ASSERT_NE(ownMaterial, nullptr);
+        MakeMaterialDrawable(*ownMaterial, 2u);
+
+        {
+            ECS::World world(nullptr);
+            world.EnableComponentDirtyFeed(ECS::GetComponentTypeId<Components::WorldTransform>());
+            Rendering::CameraData cameraData{};
+            cameraData.view = Mathematics::Matrix4x4::Identity();
+            cameraData.proj = Mathematics::Matrix4x4::Identity();
+            cameraData.viewProj = Mathematics::Matrix4x4::Identity();
+            constexpr Rendering::CameraRanges kCameraRanges{0.1f, 1000.0f};
+            const Rendering::CameraId cameraId = renderServices.Views().AllocateCamera("AgreementTestCamera");
+            renderServices.Views().SetCameraData(cameraId, ::GameEngine::Tests::TestCameraWithEye(cameraData),
+                                                 kCameraRanges);
+            const Rendering::ViewId viewId = renderServices.Views().AllocateView("AgreementTestView", cameraId);
+            renderServices.Views().SetViewWorldId(viewId, world.GetWorldId());
+            renderServices.Views().SetViewRenderLayerMask(viewId, Rendering::RenderLayerMask::Default());
+
+            const ECS::Entity owningEntity = SpawnScenePart(world, *resources, 0u, ownGuid, 0.0f);
+            const ECS::Entity followingEntity = SpawnScenePart(world, *resources, 1u, GUID::Null(), 2.0f);
+            const ECS::Entity noFileMaterialEntity = SpawnScenePart(world, *resources, 2u, GUID::Null(), 4.0f);
+            ECS::Entity alwaysRefreshFollowingEntity = SpawnScenePart(world, *resources, 1u, GUID::Null(), 6.0f);
+            alwaysRefreshFollowingEntity.Set(Components::AnimatorRef{});
+
+            const ECS::EntityHandle owning = owningEntity.GetHandle();
+            const ECS::EntityHandle following = followingEntity.GetHandle();
+            const ECS::EntityHandle noFileMaterial = noFileMaterialEntity.GetHandle();
+            const ECS::EntityHandle alwaysRefreshFollowing = alwaysRefreshFollowingEntity.GetHandle();
+
+            TransformHierarchySystem hierarchy;
+            RenderExtractionSystem extraction(&renderServices, true);
+            ASSERT_TRUE(PrimeExtractionFastPath(world, hierarchy, extraction));
+
+            constexpr double kMovedPositionX = 12.0;
+            alwaysRefreshFollowingEntity.Set(Components::Transform::FromTRS(
+                Mathematics::WorldPosition{kMovedPositionX, 0.0, 0.0},
+                Mathematics::Quaternion{},
+                Mathematics::Vector3{1.0f, 1.0f, 1.0f}));
+            StepExtractionFrame(world, hierarchy, extraction);
+
+            ASSERT_EQ(extraction.GetStats().FastFrame, 1u);
+            EXPECT_EQ(extraction.GetStats().FeedPatchedCount, 0u);
+            EXPECT_EQ(extraction.GetStats().SubsetRefreshedCount, 1u);
+            const auto* alwaysRefreshGpu = world.GetComponent<Components::MeshGPUData>(alwaysRefreshFollowing);
+            ASSERT_NE(alwaysRefreshGpu, nullptr);
+            ASSERT_NE(alwaysRefreshGpu->instanceIndex, Rendering::GPUScene::kInvalidInstanceIndex);
+            const Rendering::GPUInstance& refreshedInstance =
+                renderServices.GetGPUScene()->GetInstances()[alwaysRefreshGpu->instanceIndex];
+            EXPECT_FLOAT_EQ(refreshedInstance.transform.Data()[12], static_cast<float>(kMovedPositionX));
+            EXPECT_EQ(refreshedInstance.materialIndex, leavesMaterial->GetGpuSceneMaterialIndex());
+
+            const Hlod::ModelResolver resolver = [&model, &modelGuid](const GUID& guid) -> const ModelAsset* {
+                return guid == modelGuid ? &model : nullptr;
+            };
+            const Hlod::GatheredMembers gathered = Hlod::GatherHlodMembers(world, resolver);
+
+            const GUID ownExtracted = ExtractedMaterialOf(world, extraction, owning);
+            const GUID followExtracted = ExtractedMaterialOf(world, extraction, following);
+            const GUID alwaysRefreshExtracted = ExtractedMaterialOf(world, extraction, alwaysRefreshFollowing);
+            const GUID noneExtracted = ExtractedMaterialOf(world, extraction, noFileMaterial);
+
+            EXPECT_EQ(ownExtracted, ownGuid);
+            EXPECT_EQ(followExtracted, leavesSlotGuid);
+            EXPECT_EQ(alwaysRefreshExtracted, leavesSlotGuid);
+            EXPECT_TRUE(noneExtracted.IsNull());
+
+            EXPECT_EQ(GatheredMaterialOf(gathered, owning), ownExtracted);
+            EXPECT_EQ(GatheredMaterialOf(gathered, following), followExtracted);
+            EXPECT_EQ(GatheredMaterialOf(gathered, alwaysRefreshFollowing), alwaysRefreshExtracted);
+            EXPECT_EQ(GatheredMaterialOf(gathered, noFileMaterial), noneExtracted);
+            EXPECT_EQ(gathered.SkippedNoMaterial, 1u);
+
+            const auto& meshRegistry = renderServices.GetMeshGPURegistry();
+            EXPECT_EQ(DrawnMaterialGuid(meshRegistry, *world.GetComponent<Components::MeshRenderer>(owning)),
+                      ownExtracted);
+            EXPECT_EQ(DrawnMaterialGuid(meshRegistry, *world.GetComponent<Components::MeshRenderer>(following)),
+                      followExtracted);
+            EXPECT_EQ(
+                DrawnMaterialGuid(meshRegistry, *world.GetComponent<Components::MeshRenderer>(alwaysRefreshFollowing)),
+                alwaysRefreshExtracted);
+            EXPECT_EQ(DrawnMaterialGuid(meshRegistry, *world.GetComponent<Components::MeshRenderer>(noFileMaterial)),
+                      noneExtracted);
+        }
+
+        renderServices.Shutdown();
+    }
+
+    device->Shutdown();
 }
 
 // --- Cache-seeded resolve-body parity (P2) -----------------------------------
@@ -522,7 +744,11 @@ ModelRenderResources SeededResources(const GUID& modelGuid, ModelAsset& model,
     ConvertedModelMaterial slot1{};
     slot1.materialIndex = 1;
     slot1.derivedGuid = outSlot1;
-    res.materials = std::make_shared<const std::vector<ConvertedModelMaterial>>(std::vector{slot0, slot1});
+    auto state = std::make_shared<Rendering::ModelMaterialState>();
+    state->Converted = std::make_shared<const std::vector<ConvertedModelMaterial>>(std::vector{slot0, slot1});
+    state->SlotMaterials = {outSlot0, outSlot1};
+    state->FollowMaterials = state->SlotMaterials;
+    res.materialState = state;
     return res;
 }
 
@@ -556,7 +782,7 @@ TEST(ModelRenderSetupTest, ResolveOneModelEntity_Static_WritesExpectedComponentS
     const auto* out = world.GetComponent<Components::MeshRenderer>(e);
     ASSERT_NE(out, nullptr);
     EXPECT_NE(out->meshGpuHandleId, 0u) << "static entity must bind its GPU mesh handle";
-    EXPECT_EQ(out->materialAssetGuid.ToGuid(), slot0) << "fills the submesh's embedded material";
+    EXPECT_TRUE(out->materialAssetGuid.IsNull()) << "a part with no material follows its model's slot";
     EXPECT_EQ(world.GetComponent<Components::SkinnedMeshRenderer>(e), nullptr);
     EXPECT_EQ(world.GetComponent<Components::MorphTargetWeights>(e), nullptr);
     EXPECT_NE(world.GetComponent<Components::LocalBounds>(e), nullptr);
@@ -597,10 +823,9 @@ TEST(ModelRenderSetupTest, ResolveOneModelEntity_Skinned_AddsSkinnedMeshRenderer
     device->Shutdown();
 }
 
-// PreserveExplicit: a scene-authored material on a multi-material submesh (k>0)
-// survives the resolve — the [mat k] recolor path — rather than being overwritten
-// by the model's embedded per-submesh material.
-TEST(ModelRenderSetupTest, ResolveOneModelEntity_PreserveExplicit_KeepsAuthoredMaterial)
+// A scene-authored material on a multi-material submesh (k>0) is the part's own and
+// survives the resolve — the [mat k] recolor path.
+TEST(ModelRenderSetupTest, ResolveOneModelEntity_KeepsThePartsOwnMaterial)
 {
     auto device = CreateVulkanDeviceFast();
     if (!device)

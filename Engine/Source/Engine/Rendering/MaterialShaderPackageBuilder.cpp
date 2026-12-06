@@ -30,4 +30,18 @@ Rendering::MaterialBuildResult MaterialShaderPackageBuilder::Build(
         m_Document, m_MaterialPath, m_DebugName, m_Context, kind,
         pipelineKeywords, meshVertexFlags);
 }
+
+bool MaterialShaderPackageBuilder::ComputeProgramKey(Rendering::MaterialKeyword pipelineKeywords,
+                                                     Rendering::VertexAttributeFlags meshVertexFlags,
+                                                     std::span<const std::string_view> droppedDefines,
+                                                     std::string& outKey, std::vector<std::string>& errors) const
+{
+    if (!m_Prepared)
+    {
+        errors.insert(errors.end(), m_Errors.begin(), m_Errors.end());
+        return false;
+    }
+    return Rendering::ComputeMaterialProgramKey(m_Document, m_MaterialPath, m_Context, pipelineKeywords,
+                                                meshVertexFlags, droppedDefines, outKey, errors);
+}
 } // namespace GameEngine::Engine::Renderer

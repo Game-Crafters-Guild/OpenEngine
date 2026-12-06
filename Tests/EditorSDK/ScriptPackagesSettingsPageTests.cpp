@@ -245,4 +245,33 @@ TEST_F(ScriptPackagesSettingsPageTest, CentralVersionsGoIntoDirectoryPackagesPro
         << Status(list);
 }
 
+// Every byte value on both sides of "true": C white space (tab, LF, VT, FF, CR, space) around the value turns
+// central versions on, and any other byte turns them off.
+TEST_F(ScriptPackagesSettingsPageTest, CentralVersionsAllowWhiteSpaceAroundTrue)
+{
+    std::ofstream(m_Project, std::ios::binary | std::ios::trunc)
+        << "<Project Sdk=\"Microsoft.NET.Sdk\">\n"
+           "  <ItemGroup>\n"
+           "    <PackageReference Include=\"Humanizer.Core\" />\n"
+           "  </ItemGroup>\n"
+           "</Project>\n";
+    const fs::path props = m_Root / "Directory.Packages.props";
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const std::string side(1, static_cast<char>(byte));
+        std::ofstream(props, std::ios::binary | std::ios::trunc)
+            << "<Project>\n  <PropertyGroup><ManagePackageVersionsCentrally>" << side << "true" << side
+            << "</ManagePackageVersionsCentrally></PropertyGroup>\n"
+               "  <ItemGroup>\n"
+               "    <PackageVersion Include=\"Humanizer.Core\" Version=\"2.14.1\" />\n"
+               "  </ItemGroup>\n"
+               "</Project>\n";
+        const bool white = byte == ' ' || (byte >= '\t' && byte <= '\r');
+        ed::ScriptPackagesList list(m_Project);
+        UIElement& rows = *ByClass(list, "script-packages-rows").at(0);
+        auto& version = dynamic_cast<TextField&>(*ByClass(rows, "script-packages-version").at(0));
+        EXPECT_EQ(version.GetValue(), white ? "2.14.1" : "") << byte;
+    }
+}
+
 } // namespace

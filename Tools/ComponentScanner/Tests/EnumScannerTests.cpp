@@ -102,6 +102,22 @@ TEST(EnumScanner, BailsOnValuesPastTheInt64Range)
     EXPECT_TRUE(EnumScanner::Scan("enum class Low : int64 { Min = -0x8000000000000000 };").empty());
 }
 
+TEST(EnumScanner, BailsOnAnEnumeratorThatIsNotOneName)
+{
+    // "B C" is two words, so no enumerator has that name: the enum is dropped.
+    EXPECT_TRUE(EnumScanner::Scan("enum class E : uint32 { A, B C };").empty());
+    EXPECT_EQ((std::vector<std::string>{"A", "B_2"}), Names(One("enum class E : uint32 { A, B_2 };", "E")));
+}
+
+// A vertical tab and a form feed are C++ white space: around a name, a value or the underlying type they go.
+TEST(EnumScanner, ReadsNamesAndValuesBetweenVerticalTabsAndFormFeeds)
+{
+    const EnumDecl e = One("enum class E :\vuint32\f{\v A\f,\vB =\f2\v,\f};", "E");
+    EXPECT_EQ((std::vector<std::string>{"A", "B"}), Names(e));
+    EXPECT_EQ((std::vector<std::int64_t>{0, 2}), Values(e));
+    EXPECT_EQ("uint32", e.Underlying.value_or(""));
+}
+
 TEST(EnumScanner, IgnoresForwardDeclarationWithoutBody)
 {
     EXPECT_TRUE(EnumScanner::Scan("enum class Opaque : uint32;").empty());
@@ -116,8 +132,7 @@ TEST(EnumScanner, DoesNotMatchEnumSubstringOfIdentifier)
 TEST(EnumScanner, MatchEnumStripsQualifiersAndNamespace)
 {
     EnumTable table;
-    table.ByName["Bar"] = EnumDecl{"Bar", {EnumMember{"A", 0}}, std::nullopt};
-    const EnumDecl* bar = &table.ByName["Bar"];
+    const EnumDecl* bar = &table.ByName.InsertOrAssign("Bar", EnumDecl{"Bar", {EnumMember{"A", 0}}, std::nullopt});
 
     EXPECT_EQ(bar, table.Match("Bar"));
     EXPECT_EQ(bar, table.Match("Foo::Bar"));
@@ -125,10 +140,19 @@ TEST(EnumScanner, MatchEnumStripsQualifiersAndNamespace)
     EXPECT_EQ(nullptr, table.Match("uint32"));
 }
 
+TEST(EnumScanner, MatchEnumReadsATypeBetweenVerticalTabsAndFormFeeds)
+{
+    EnumTable table;
+    const EnumDecl* bar = &table.ByName.InsertOrAssign("Bar", EnumDecl{"Bar", {EnumMember{"A", 0}}, std::nullopt});
+
+    EXPECT_EQ(bar, table.Match("\vconst\fFoo::Bar\v"));
+    EXPECT_EQ(nullptr, table.Match("\v\f"));
+}
+
 TEST(EnumScanner, MatchEnumReturnsNullForAmbiguous)
 {
     EnumTable table;
-    table.ByName["Shape"] = EnumDecl{"Shape", {EnumMember{"A", 0}}, std::nullopt};
-    table.Ambiguous.insert("Shape");
+    table.ByName.InsertOrAssign("Shape", EnumDecl{"Shape", {EnumMember{"A", 0}}, std::nullopt});
+    table.Ambiguous.Insert("Shape");
     EXPECT_EQ(nullptr, table.Match("Shape"));
 }

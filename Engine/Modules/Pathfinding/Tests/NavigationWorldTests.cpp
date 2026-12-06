@@ -49,8 +49,8 @@ TEST(NavigationWorldTests, FindPathSync)
     NavMapHandle handle = world.AddGridMap(settings);
 
     PathRequest request;
-    request.StartX = 0.5f; request.StartZ = 0.5f;
-    request.EndX = 9.5f; request.EndZ = 9.5f;
+    request.Start.X = 0.5f; request.Start.Z = 0.5f;
+    request.End.X = 9.5f; request.End.Z = 9.5f;
 
     PathHandle outPath;
     PathStatus status = world.FindPath(handle, request, outPath);
@@ -64,16 +64,16 @@ TEST(NavigationWorldTests, NavLinkBasic)
     NavigationWorld world;
     GridSettings s1, s2;
     s1.Width = 5; s1.Depth = 5; s1.CellSize = 1.0f;
-    s2.Width = 5; s2.Depth = 5; s2.CellSize = 1.0f; s2.OriginX = 5.0f;
+    s2.Width = 5; s2.Depth = 5; s2.CellSize = 1.0f; s2.Origin.X = 5.0f;
 
     NavMapHandle h1 = world.AddGridMap(s1);
     NavMapHandle h2 = world.AddGridMap(s2);
 
     NavLink link;
     link.SourceMap = h1;
-    link.SourceX = 4.5f; link.SourceZ = 2.5f;
+    link.Source.X = 4.5f; link.Source.Z = 2.5f;
     link.TargetMap = h2;
-    link.TargetX = 5.5f; link.TargetZ = 2.5f;
+    link.Target.X = 5.5f; link.Target.Z = 2.5f;
     link.Bidirectional = true;
 
     NavLinkId id = world.AddNavLink(link);
@@ -121,19 +121,19 @@ TEST_F(NavigationWorldTest, ForEachNavLinkVisitsAllActiveLinks)
     GridSettings s1;
     s1.Width = 5; s1.Depth = 5; s1.CellSize = 1.0f;
     GridSettings s2 = s1;
-    s2.OriginX = 5.0f;
+    s2.Origin.X = 5.0f;
 
     NavMapHandle h1 = m_World.AddGridMap(s1);
     NavMapHandle h2 = m_World.AddGridMap(s2);
 
     NavLink linkA;
-    linkA.SourceMap = h1; linkA.SourceX = 4.5f; linkA.SourceZ = 1.5f;
-    linkA.TargetMap = h2; linkA.TargetX = 5.5f; linkA.TargetZ = 1.5f;
+    linkA.SourceMap = h1; linkA.Source.X = 4.5f; linkA.Source.Z = 1.5f;
+    linkA.TargetMap = h2; linkA.Target.X = 5.5f; linkA.Target.Z = 1.5f;
     linkA.Bidirectional = true;
 
     NavLink linkB;
-    linkB.SourceMap = h1; linkB.SourceX = 4.5f; linkB.SourceZ = 3.5f;
-    linkB.TargetMap = h2; linkB.TargetX = 5.5f; linkB.TargetZ = 3.5f;
+    linkB.SourceMap = h1; linkB.Source.X = 4.5f; linkB.Source.Z = 3.5f;
+    linkB.TargetMap = h2; linkB.Target.X = 5.5f; linkB.Target.Z = 3.5f;
     linkB.Bidirectional = false;
 
     NavLinkId idA = m_World.AddNavLink(linkA);
@@ -169,16 +169,16 @@ TEST_F(NavigationWorldTest, CrossMapPathfindingViaNavLinks)
     settingsA.Width = 8;
     settingsA.Depth = 8;
     settingsA.CellSize = 1.0f;
-    settingsA.OriginX = 0.0f;
-    settingsA.OriginZ = 0.0f;
+    settingsA.Origin.X = 0.0f;
+    settingsA.Origin.Z = 0.0f;
 
     // Grid B: origin (8,0), 8x8
     GridSettings settingsB;
     settingsB.Width = 8;
     settingsB.Depth = 8;
     settingsB.CellSize = 1.0f;
-    settingsB.OriginX = 8.0f;
-    settingsB.OriginZ = 0.0f;
+    settingsB.Origin.X = 8.0f;
+    settingsB.Origin.Z = 0.0f;
 
     NavMapHandle mapA = m_World.AddGridMap(settingsA);
     NavMapHandle mapB = m_World.AddGridMap(settingsB);
@@ -188,9 +188,9 @@ TEST_F(NavigationWorldTest, CrossMapPathfindingViaNavLinks)
     // Add bidirectional NavLink connecting A's right edge to B's left edge
     NavLink link;
     link.SourceMap = mapA;
-    link.SourceX = 7.5f; link.SourceY = 0.0f; link.SourceZ = 4.5f;
+    link.Source.X = 7.5f; link.Source.Y = 0.0f; link.Source.Z = 4.5f;
     link.TargetMap = mapB;
-    link.TargetX = 8.5f; link.TargetY = 0.0f; link.TargetZ = 4.5f;
+    link.Target.X = 8.5f; link.Target.Y = 0.0f; link.Target.Z = 4.5f;
     link.TraversalCost = 1.0f;
     link.Bidirectional = true;
 
@@ -202,8 +202,8 @@ TEST_F(NavigationWorldTest, CrossMapPathfindingViaNavLinks)
     ASSERT_NE(retrieved, nullptr);
     EXPECT_EQ(retrieved->SourceMap, mapA);
     EXPECT_EQ(retrieved->TargetMap, mapB);
-    EXPECT_FLOAT_EQ(retrieved->SourceX, 7.5f);
-    EXPECT_FLOAT_EQ(retrieved->TargetX, 8.5f);
+    EXPECT_DOUBLE_EQ(retrieved->Source.X, 7.5f);
+    EXPECT_DOUBLE_EQ(retrieved->Target.X, 8.5f);
     EXPECT_TRUE(retrieved->Bidirectional);
 
     // Verify ForEachNavLink enumerates the link
@@ -219,8 +219,8 @@ TEST_F(NavigationWorldTest, CrossMapPathfindingViaNavLinks)
 
     // FindPath within grid A works
     PathRequest reqA;
-    reqA.StartX = 1.5f; reqA.StartY = 0.0f; reqA.StartZ = 4.5f;
-    reqA.EndX = 7.5f; reqA.EndY = 0.0f; reqA.EndZ = 4.5f;
+    reqA.Start.X = 1.5f; reqA.Start.Y = 0.0f; reqA.Start.Z = 4.5f;
+    reqA.End.X = 7.5f; reqA.End.Y = 0.0f; reqA.End.Z = 4.5f;
     PathHandle pathA;
     PathStatus statusA = m_World.FindPath(mapA, reqA, pathA);
     EXPECT_EQ(statusA, PathStatus::Complete);
@@ -228,8 +228,8 @@ TEST_F(NavigationWorldTest, CrossMapPathfindingViaNavLinks)
 
     // FindPath within grid B works
     PathRequest reqB;
-    reqB.StartX = 8.5f; reqB.StartY = 0.0f; reqB.StartZ = 4.5f;
-    reqB.EndX = 14.5f; reqB.EndY = 0.0f; reqB.EndZ = 4.5f;
+    reqB.Start.X = 8.5f; reqB.Start.Y = 0.0f; reqB.Start.Z = 4.5f;
+    reqB.End.X = 14.5f; reqB.End.Y = 0.0f; reqB.End.Z = 4.5f;
     PathHandle pathB;
     PathStatus statusB = m_World.FindPath(mapB, reqB, pathB);
     EXPECT_EQ(statusB, PathStatus::Complete);
@@ -245,28 +245,28 @@ TEST_F(NavigationWorldTest, FindPathAcrossLinksJoinsTheSegments)
     GridSettings settingsA;
     settingsA.Width = 8; settingsA.Depth = 8; settingsA.CellSize = 1.0f;
     GridSettings settingsB = settingsA;
-    settingsB.OriginX = 8.0f;
+    settingsB.Origin.X = 8.0f;
     const NavMapHandle mapA = m_World.AddGridMap(settingsA);
     const NavMapHandle mapB = m_World.AddGridMap(settingsB);
 
     NavLink link;
     link.SourceMap = mapA;
-    link.SourceX = 7.5f; link.SourceZ = 4.5f;
+    link.Source.X = 7.5f; link.Source.Z = 4.5f;
     link.TargetMap = mapB;
-    link.TargetX = 8.5f; link.TargetZ = 4.5f;
+    link.Target.X = 8.5f; link.Target.Z = 4.5f;
     const NavLinkId linkId = m_World.AddNavLink(link);
     ASSERT_TRUE(linkId.IsValid());
 
     PathRequest request;
-    request.StartX = 1.5f; request.StartZ = 4.5f;
-    request.EndX = 14.5f; request.EndZ = 4.5f;
+    request.Start.X = 1.5f; request.Start.Z = 4.5f;
+    request.End.X = 14.5f; request.End.Z = 4.5f;
     PathHandle path;
     ASSERT_EQ(m_World.FindPathAcrossLinks(request, path), PathStatus::Complete);
     const PathBuffer& buffer = m_World.GetPathBuffer();
     const uint32 count = buffer.GetPointCount(path);
     ASSERT_GE(count, 2u);
-    EXPECT_FLOAT_EQ(buffer.GetPoint(path, 0).X, 1.5f);
-    EXPECT_FLOAT_EQ(buffer.GetPoint(path, count - 1).X, 14.5f);
+    EXPECT_DOUBLE_EQ(buffer.GetPoint(path, 0).X, 1.5f);
+    EXPECT_DOUBLE_EQ(buffer.GetPoint(path, count - 1).X, 14.5f);
     // Map A's segment ends at the link's source; map B's starts at its target
     // and drops that first point when the segments are joined.
     bool reachesTheLink = false;
@@ -286,24 +286,24 @@ TEST_F(NavigationWorldTest, FindPathAcrossLinksStartsBesideAWallOrAMapEdge)
     GridSettings settingsA;
     settingsA.Width = 8; settingsA.Depth = 8; settingsA.CellSize = 1.0f;
     GridSettings settingsB = settingsA;
-    settingsB.OriginX = 8.0f;
+    settingsB.Origin.X = 8.0f;
     const NavMapHandle mapA = m_World.AddGridMap(settingsA);
     const NavMapHandle mapB = m_World.AddGridMap(settingsB);
     m_World.GetGridMap(mapA)->SetCellBlocked(2, 4, true); // [2, 3] x [4, 5]
 
     NavLink link;
     link.SourceMap = mapA;
-    link.SourceX = 7.5f; link.SourceZ = 4.5f;
+    link.Source.X = 7.5f; link.Source.Z = 4.5f;
     link.TargetMap = mapB;
-    link.TargetX = 8.5f; link.TargetZ = 4.5f;
+    link.Target.X = 8.5f; link.Target.Z = 4.5f;
     ASSERT_TRUE(m_World.AddNavLink(link).IsValid());
 
     const float32 starts[][2] = {{1.8f, 4.5f}, {7.8f, 6.5f}}; // 0.2 m from the wall; from map A's edge
     for (const auto& start : starts)
     {
         PathRequest request;
-        request.StartX = start[0]; request.StartZ = start[1];
-        request.EndX = 14.5f; request.EndZ = 4.5f;
+        request.Start.X = start[0]; request.Start.Z = start[1];
+        request.End.X = 14.5f; request.End.Z = 4.5f;
         request.AgentRadius = 0.5f;
         PathHandle path;
         EXPECT_EQ(m_World.FindPathAcrossLinks(request, path), PathStatus::Complete) << start[0] << ", " << start[1];
@@ -314,11 +314,11 @@ TEST_F(NavigationWorldTest, AutoGenerateBoundaryLinksCreatesLinks)
 {
     GridSettings settingsA;
     settingsA.Width = 4; settingsA.Depth = 4; settingsA.CellSize = 1.0f;
-    settingsA.OriginX = 0.0f; settingsA.OriginZ = 0.0f;
+    settingsA.Origin.X = 0.0f; settingsA.Origin.Z = 0.0f;
 
     GridSettings settingsB;
     settingsB.Width = 4; settingsB.Depth = 4; settingsB.CellSize = 1.0f;
-    settingsB.OriginX = 3.0f; settingsB.OriginZ = 0.0f; // B overlaps A's last column — boundary cell centers coincide at X=3.5
+    settingsB.Origin.X = 3.0f; settingsB.Origin.Z = 0.0f; // B overlaps A's last column — boundary cell centers coincide at X=3.5
 
     NavMapHandle mapA = m_World.AddGridMap(settingsA);
     NavMapHandle mapB = m_World.AddGridMap(settingsB);
@@ -340,6 +340,46 @@ TEST_F(NavigationWorldTest, AutoGenerateBoundaryLinksCreatesLinks)
     EXPECT_TRUE(foundValidLink);
 }
 
+// Two grids that meet 300 km out generate their links where the same grids generate them at the origin,
+// to the millimeter. The corner is 6.8 mm short of 300 km, and two adjacent 32-bit values there are
+// 31.25 mm apart.
+TEST(NavigationWorldTests, BoundaryLinksOfTwoGrids300KilometersOutLieWhereTheyLieAtTheOrigin)
+{
+    constexpr float64 kFar = 300000.0 - 7.0 / 1024.0;
+    std::vector<std::vector<std::pair<Mathematics::Vector3F64, Mathematics::Vector3F64>>> links;
+    for (const float64 offset : {0.0, kFar})
+    {
+        NavigationWorld world;
+        GridSettings settingsA;
+        settingsA.Width = 4; settingsA.Depth = 4; settingsA.CellSize = 0.5f;
+        settingsA.Origin = Mathematics::WorldPosition{offset - 1.5, 0.0, offset};
+        GridSettings settingsB = settingsA;
+        settingsB.Origin.X = offset; // B overlaps A's last column: their centers meet
+        const NavMapHandle mapA = world.AddGridMap(settingsA);
+        const NavMapHandle mapB = world.AddGridMap(settingsB);
+        world.AutoGenerateBoundaryLinks(mapA, mapB);
+
+        // Each link's ends as offsets from (offset, 0, offset).
+        const Mathematics::WorldPosition layout{offset, 0.0, offset};
+        std::vector<std::pair<Mathematics::Vector3F64, Mathematics::Vector3F64>> generated;
+        world.ForEachNavLink([&](NavLinkId, const NavLink& link) {
+            generated.push_back({link.Source.ExactOffsetFrom(layout), link.Target.ExactOffsetFrom(layout)});
+            return true;
+        });
+        links.push_back(generated);
+    }
+
+    ASSERT_FALSE(links[0].empty());
+    ASSERT_EQ(links[0].size(), links[1].size());
+    for (size_t i = 0; i < links[0].size(); ++i)
+    {
+        EXPECT_NEAR(links[1][i].first.X, links[0][i].first.X, 0.001) << "link " << i;
+        EXPECT_NEAR(links[1][i].first.Z, links[0][i].first.Z, 0.001) << "link " << i;
+        EXPECT_NEAR(links[1][i].second.X, links[0][i].second.X, 0.001) << "link " << i;
+        EXPECT_NEAR(links[1][i].second.Z, links[0][i].second.Z, 0.001) << "link " << i;
+    }
+}
+
 // SolveGridPaths solves every request before it returns, on a pool or on the
 // caller, writes each solve's points without touching the PathBuffer, and
 // leaves HasActivePathJobs false.
@@ -356,8 +396,8 @@ TEST(NavigationWorldTests, SolveGridPathsMatchesFindPathAndLeavesNoActiveJobs)
     for (uint32 i = 0; i < solves.size(); ++i)
     {
         solves[i].Map = handle;
-        solves[i].Request.StartX = 1.5f; solves[i].Request.StartZ = 1.5f + 4.0f * static_cast<float32>(i);
-        solves[i].Request.EndX = 22.5f; solves[i].Request.EndZ = 22.5f - 4.0f * static_cast<float32>(i);
+        solves[i].Request.Start.X = 1.5f; solves[i].Request.Start.Z = 1.5f + 4.0f * static_cast<float32>(i);
+        solves[i].Request.End.X = 22.5f; solves[i].Request.End.Z = 22.5f - 4.0f * static_cast<float32>(i);
     }
     solves.back().Map = NavMapHandle{};
 
@@ -373,7 +413,7 @@ TEST(NavigationWorldTests, SolveGridPathsMatchesFindPathAndLeavesNoActiveJobs)
             PathHandle expected;
             ASSERT_EQ(world.FindPath(handle, solves[i].Request, expected), PathStatus::Complete);
             ASSERT_EQ(solves[i].Status, PathStatus::Complete) << "solve " << i;
-            std::vector<PathPoint> points(world.GetPathBuffer().GetPointCount(expected));
+            std::vector<Mathematics::WorldPosition> points(world.GetPathBuffer().GetPointCount(expected));
             world.GetPathBuffer().CopyPoints(expected, points.data(), static_cast<uint32>(points.size()));
             world.GetPathBuffer().FreePath(expected);
             ASSERT_EQ(solves[i].Points.size(), points.size()) << "solve " << i;
@@ -426,8 +466,8 @@ GridSettings SquareGrid(uint32 size)
 PathRequest CornerToCorner(uint32 size)
 {
     PathRequest request;
-    request.StartX = 0.5f; request.StartZ = 0.5f;
-    request.EndX = static_cast<float32>(size) - 0.5f; request.EndZ = static_cast<float32>(size) - 0.5f;
+    request.Start.X = 0.5f; request.Start.Z = 0.5f;
+    request.End.X = static_cast<float32>(size) - 0.5f; request.End.Z = static_cast<float32>(size) - 0.5f;
     return request;
 }
 
@@ -524,8 +564,8 @@ void WallWithFarGap(GridMap& grid, uint32 size)
 PathRequest AcrossTheWall(uint32 size)
 {
     PathRequest request;
-    request.StartX = 0.5f; request.StartZ = 0.5f;
-    request.EndX = static_cast<float32>(size) - 0.5f; request.EndZ = 0.5f;
+    request.Start.X = 0.5f; request.Start.Z = 0.5f;
+    request.End.X = static_cast<float32>(size) - 0.5f; request.End.Z = 0.5f;
     request.SmoothPath = false;
     return request;
 }
@@ -612,10 +652,10 @@ TEST(NavigationWorldTests, AGoalInAnotherRegionFailsWithoutASearch)
 
     std::vector<GridPathSolve> solves(1);
     solves[0].Map = handle;
-    solves[0].Request.StartX = 0.5f;
-    solves[0].Request.StartZ = 0.5f;
-    solves[0].Request.EndX = 40.5f;
-    solves[0].Request.EndZ = 40.5f;
+    solves[0].Request.Start.X = 0.5f;
+    solves[0].Request.Start.Z = 0.5f;
+    solves[0].Request.End.X = 40.5f;
+    solves[0].Request.End.Z = 40.5f;
     world.SolveGridPaths(nullptr, solves);
     EXPECT_EQ(solves[0].Status, PathStatus::Failed);
     EXPECT_EQ(world.GetSolverScratchStatistics().HeldBytes, 0u) << "the solve to the walled cell searched";
@@ -635,10 +675,10 @@ GridPathSolve WideAgentSolve(NavMapHandle handle, uint32 goalX, uint32 goalZ)
 {
     GridPathSolve solve;
     solve.Map = handle;
-    solve.Request.StartX = 5.5f;
-    solve.Request.StartZ = 5.5f;
-    solve.Request.EndX = static_cast<float32>(goalX) + 0.5f;
-    solve.Request.EndZ = static_cast<float32>(goalZ) + 0.5f;
+    solve.Request.Start.X = 5.5f;
+    solve.Request.Start.Z = 5.5f;
+    solve.Request.End.X = static_cast<float32>(goalX) + 0.5f;
+    solve.Request.End.Z = static_cast<float32>(goalZ) + 0.5f;
     solve.Request.AgentRadius = 1.0f;
     return solve;
 }

@@ -1,8 +1,10 @@
 #pragma once
 
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -109,6 +111,16 @@ inline void SimplifyPolyline(const std::vector<Mathematics::Vector3>& input,
     output.reserve(kept.size());
     for (uint32 index : kept)
         output.push_back(input[index]);
+}
+
+// World meters per local meter of a spline's arc length under `matrix`: the larger length of the
+// basis columns X and Z. It reads the basis only, so the translation adds no error. The spline
+// network and the recipes that read its arc lengths use this one scale.
+inline float32 ArcLengthScale(const Mathematics::Matrix4x4& matrix)
+{
+    const float32 x = Mathematics::Vector3(matrix[0].x, matrix[0].y, matrix[0].z).Length();
+    const float32 z = Mathematics::Vector3(matrix[2].x, matrix[2].y, matrix[2].z).Length();
+    return std::max(x, z);
 }
 
 } // namespace GameEngine::Spline

@@ -1,6 +1,7 @@
 #include "Assets/AlphaUVFootprint.h"
 
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector2.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +40,8 @@ float SegmentDistanceSquared(float px, float py,
 // triangles report 0 everywhere the edge-sign test cannot separate, which
 // over-covers — safe, since coverage only adds texels to the opacity test.
 float TriangleDistanceSquared(float px, float py,
-                              const float a[2], const float b[2], const float c[2])
+                              const Mathematics::Vector2& a, const Mathematics::Vector2& b,
+                              const Mathematics::Vector2& c)
 {
     const float d1 = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
     const float d2 = (c[0] - b[0]) * (py - b[1]) - (c[1] - b[1]) * (px - b[0]);
@@ -91,9 +93,9 @@ uint8 PlaneMinAlpha(const AlphaPlaneView& plane)
 }
 
 bool TriangleFootprintIsOpaque(const AlphaPlaneView& plane,
-                               const float uvA[2],
-                               const float uvB[2],
-                               const float uvC[2],
+                               const Mathematics::Vector2& uvA,
+                               const Mathematics::Vector2& uvB,
+                               const Mathematics::Vector2& uvC,
                                uint8 opaqueThreshold,
                                float dilationTexels,
                                uint8 planeMinAlpha)
@@ -103,9 +105,9 @@ bool TriangleFootprintIsOpaque(const AlphaPlaneView& plane,
 
     const float w = static_cast<float>(plane.Width);
     const float h = static_cast<float>(plane.Height);
-    const float a[2] = {uvA[0] * w, uvA[1] * h};
-    const float b[2] = {uvB[0] * w, uvB[1] * h};
-    const float c[2] = {uvC[0] * w, uvC[1] * h};
+    const Mathematics::Vector2 a = {uvA[0] * w, uvA[1] * h};
+    const Mathematics::Vector2 b = {uvB[0] * w, uvB[1] * h};
+    const Mathematics::Vector2 c = {uvC[0] * w, uvC[1] * h};
 
     // Non-finite UVs cannot be located; require the whole plane (conservative).
     for (const float v : {a[0], a[1], b[0], b[1], c[0], c[1]})

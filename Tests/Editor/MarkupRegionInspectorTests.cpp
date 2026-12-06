@@ -27,9 +27,9 @@
 #include "SceneView/TransformTool.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Quaternion.h"
+#include "ScopedEditorUserDataRoot.h"
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
-#include "TestEnvVar.h"
 #include "TestTempDir.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/FloatField.h"
@@ -106,8 +106,9 @@ class MarkupRegionInspectorTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", (m_Root.Path() / "UserData").string().c_str());
-        MarkupECS::MarkupService::Initialize();
+        m_OwnsMarkups = !MarkupECS::MarkupService::IsInitialized();
+        if (m_OwnsMarkups)
+            MarkupECS::MarkupService::Initialize();
         m_OwnsSplines = !SplineECS::SplineService::IsInitialized();
         if (m_OwnsSplines)
             SplineECS::SplineService::Initialize();
@@ -121,8 +122,8 @@ class MarkupRegionInspectorTest : public ::testing::Test
         m_Bridge.reset();
         if (m_OwnsSplines)
             SplineECS::SplineService::Shutdown();
-        MarkupECS::MarkupService::Shutdown();
-        Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", "");
+        if (m_OwnsMarkups)
+            MarkupECS::MarkupService::Shutdown();
     }
 
     ECS::EntityHandle BeginMarkup(const Components::Transform& transform)
@@ -138,28 +139,28 @@ class MarkupRegionInspectorTest : public ::testing::Test
         return entity;
     }
 
-    // The entity's local matrix, with its position as the translation.
-    Mathematics::Matrix4x4 LocalMatrix(ECS::EntityHandle entity)
+    // A path mark-up through `points`, placed as the requests place one.
+    ECS::EntityHandle CreatePath(const std::vector<Mathematics::WorldPosition>& points)
     {
-        const auto* transform = World.GetComponent<Components::Transform>(entity);
-        return transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{});
+        const ECS::EntityHandle road = BeginMarkup(Editor::NewPathPlacement(points));
+        Editor::AddPathParts(World, road, Editor::MarkupPose(World, road), points, Spline::SplineType::Linear);
+        return road;
     }
 
     ECS::EntityHandle CreateRegion(const std::vector<Vector2>& knots)
     {
-        const Editor::RegionPlacement placement =
-            Editor::NewRegionPlacement(knots, Mathematics::Matrix4x4::Identity(), 0.0f);
+        const Editor::RegionOutline outline{{}, knots};
+        const Editor::RegionPlacement placement = Editor::NewRegionPlacement(outline, nullptr, 0.0);
         const ECS::EntityHandle entity = BeginMarkup(placement.Local);
-        Editor::AddRegionParts(World, entity,
-                               placement.World.ToMatrix4x4(placement.World.GetPosition() - Mathematics::WorldPosition{}),
-                               knots, Spline::SplineType::Linear, 8.0f);
+        Editor::AddRegionParts(World, entity, placement.World, outline, Spline::SplineType::Linear, 8.0f);
         return entity;
     }
 
     // The title of a region the Mark-up tool draws over `knots`, or the refusal it answers.
     std::string DrawRegion(const std::vector<Vector2>& knots)
     {
-        const nlohmann::json result = Editor::PlaceRegion(*m_Bridge, World, nullptr, &Notifications, knots);
+        const nlohmann::json result =
+            Editor::PlaceRegion(*m_Bridge, World, nullptr, &Notifications, Editor::RegionOutline{{}, knots});
         return result.contains("markup") ? result["markup"].value("title", std::string()) : result.dump();
     }
 
@@ -209,10 +210,12 @@ class MarkupRegionInspectorTest : public ::testing::Test
     }
 
     TestUtils::ScopedTempDir m_Root{TestUtils::MakeUniqueTempDirectory("MarkupRegionInspector")};
+    ScopedEditorUserDataRoot m_UserData{m_Root.Path() / "UserData"};
     Editor::EditorChangeNotifications Notifications;
     Editor::UndoRedoService Undo;
     ECS::World World;
     std::unique_ptr<Editor::MarkupEditorBridge> m_Bridge;
+    bool m_OwnsMarkups = false;
     bool m_OwnsSplines = false;
 };
 
@@ -240,7 +243,8 @@ TEST_F(MarkupRegionInspectorTest, TheHeightPreviewsWhileDraggedAndCommitsOneUndo
         height->NotifyValueChanging();
         EXPECT_FLOAT_EQ(RegionOf(forest).ExtrudeHeight, value) << "the drag does not preview";
     }
-    EXPECT_FALSE(Undo.CanUndo()) << "a preview made an undo step";
+    EXPECT_TRUE(Undo.GetHistoryNodes().empty()) << "a preview published a revision";
+    EXPECT_TRUE(Undo.CanUndo()) << "the live preview must be reversible";
     height->SetValueWithoutNotify(24.0f);
     height->NotifyValueChanged();
     EXPECT_FLOAT_EQ(RegionOf(forest).ExtrudeHeight, 24.0f);
@@ -322,7 +326,7 @@ TEST_F(MarkupRegionInspectorTest, AnOutlineChangedUnderTheOpenBlockRebuildsItOnc
         }
     }
 
-    Editor::RewriteRegionOutline(World, forest, std::vector<Vector2>{{0, 0}, {80, 0}, {40, 60}}, std::nullopt);
+    Editor::RewriteRegionOutline(World, forest, Editor::RegionOutline{{}, {{0, 0}, {80, 0}, {40, 60}}}, std::nullopt);
     runFrame();
     runFrame();
     EXPECT_EQ(refreshes, 1);
@@ -486,9 +490,8 @@ TEST_F(MarkupRegionInspectorTest, ARegionRowShowsItsKindAndAnOutlineThatNeedsAPo
 // path glyph; a region's carries neither.
 TEST_F(MarkupRegionInspectorTest, APathShowsItsBlockAndItsKind)
 {
-    const std::vector<Vector3> points{{0.0f, 0.0f, 0.0f}, {30.0f, 0.0f, 5.0f}, {60.0f, 0.0f, -5.0f}};
-    const ECS::EntityHandle road = BeginMarkup(Editor::NewPathPlacement(points));
-    Editor::AddPathParts(World, road, LocalMatrix(road), points, Spline::SplineType::Linear);
+    const std::vector<Mathematics::WorldPosition> points{{0.0, 0.0, 0.0}, {30.0, 0.0, 5.0}, {60.0, 0.0, -5.0}};
+    const ECS::EntityHandle road = CreatePath(points);
     const std::unique_ptr<UIElement> section = BuildSection<Components::Markup>(road);
     EXPECT_TRUE(HasClassBelow(*section, "markup-path-edit"));
     bool points3 = false;
@@ -504,9 +507,8 @@ TEST_F(MarkupRegionInspectorTest, APathShowsItsBlockAndItsKind)
 // Edit Outline on a region and Edit Path on a path are buttons, so they read in title case.
 TEST_F(MarkupRegionInspectorTest, TheEditKnotsButtonsReadInTitleCase)
 {
-    const std::vector<Vector3> points{{0.0f, 0.0f, 0.0f}, {30.0f, 0.0f, 5.0f}};
-    const ECS::EntityHandle road = BeginMarkup(Editor::NewPathPlacement(points));
-    Editor::AddPathParts(World, road, LocalMatrix(road), points, Spline::SplineType::Linear);
+    const std::vector<Mathematics::WorldPosition> points{{0.0, 0.0, 0.0}, {30.0, 0.0, 5.0}};
+    const ECS::EntityHandle road = CreatePath(points);
     const ECS::EntityHandle forest = CreateRegion(kForest);
     std::vector<std::string> texts;
     for (const ECS::EntityHandle entity : {forest, road})
@@ -526,9 +528,8 @@ TEST_F(MarkupRegionInspectorTest, TheEditKnotsButtonsReadInTitleCase)
 TEST_F(MarkupRegionInspectorTest, TheClosedRowSaysWhyInTheOwnersWords)
 {
     const ECS::EntityHandle forest = CreateRegion(kForest);
-    const std::vector<Vector3> points{{0.0f, 0.0f, 0.0f}, {30.0f, 0.0f, 5.0f}};
-    const ECS::EntityHandle road = BeginMarkup(Editor::NewPathPlacement(points));
-    Editor::AddPathParts(World, road, LocalMatrix(road), points, Spline::SplineType::Linear);
+    const std::vector<Mathematics::WorldPosition> points{{0.0, 0.0, 0.0}, {30.0, 0.0, 5.0}};
+    const ECS::EntityHandle road = CreatePath(points);
     const Editor::SplineOwnerClaim region = Editor::QueryMarkupSpline(World, forest);
     const Editor::SplineOwnerClaim path = Editor::QueryMarkupSpline(World, road);
     ASSERT_TRUE(region.Claimed && path.Claimed);
@@ -550,9 +551,9 @@ TEST_F(MarkupRegionInspectorTest, TheMoveGizmoOnARegionStandsAtItsOrigin)
     const auto* translate = dynamic_cast<Editor::SceneTools::TransformTranslateGizmo*>(collector.GetGizmos()[0]);
     ASSERT_NE(translate, nullptr);
     const Mathematics::WorldPosition origin = World.GetComponent<Components::WorldTransform>(forest)->GetPosition();
-    EXPECT_NEAR(translate->GetPivot().x, origin.X, 1.0e-3);
-    EXPECT_NEAR(translate->GetPivot().y, origin.Y, 1.0e-3);
-    EXPECT_NEAR(translate->GetPivot().z, origin.Z, 1.0e-3);
+    EXPECT_NEAR(translate->GetPivot().X, origin.X, 1.0e-3);
+    EXPECT_NEAR(translate->GetPivot().Y, origin.Y, 1.0e-3);
+    EXPECT_NEAR(translate->GetPivot().Z, origin.Z, 1.0e-3);
 }
 
 // A region is always closed: one whose outline arrives open, from a scene file or a component

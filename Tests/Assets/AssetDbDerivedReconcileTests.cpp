@@ -16,6 +16,7 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -159,6 +160,10 @@ TEST(AssetDbDerivedReconcile, CleanDirsReconcileWithZeroExistenceChecks)
     fs::create_directories(root, ec);
     WriteTextFile(root / "sub" / "a.txt", "alpha content");
     WriteTextFile(root / "sub" / "b.txt", "bravo content");
+    // The snapshot proves a folder unchanged only when its time is one file clock step older than the
+    // snapshot write. Both sessions can end within that step of the writes above, so set an older time.
+    fs::last_write_time(root / "sub", fs::file_time_type::clock::now() - std::chrono::minutes(1), ec);
+    ASSERT_FALSE(ec) << ec.message();
 
     // Session 1 persists the journal; session 2 opens the cache, populates
     // fingerprints, and its Shutdown writes the warm-start snapshot with

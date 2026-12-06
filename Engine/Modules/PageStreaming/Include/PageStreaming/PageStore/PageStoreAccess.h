@@ -1,8 +1,6 @@
 #pragma once
 
-#include "PageStreaming/PageStore/PageStoreCommit.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
-#include "PageStreaming/PageSampleRect.h"
 #include "PageStreaming/PageStore/PageStoreWriter.h"
 
 #include <atomic>
@@ -47,10 +45,10 @@ public:
     /// resident pages that a Commit names.
     uint64 Version() const { return m_Version.load(std::memory_order_acquire); }
 
-    /// The changes after version `since`: appends each Commit to `outCommits` and returns the version
-    /// they reach. Sets `outWhole` when any page can have become readable: a store was published
-    /// (Publish, Finish), or the span is older than the changes the access keeps.
-    uint64 ReadableSince(uint64 since, std::vector<PageStoreCommit>& outCommits, bool& outWhole) const;
+    /// The changes after version `since`: appends each committed page to `outPages` and returns the
+    /// version they reach. Sets `outWhole` when any page can have become readable: a store was
+    /// published (Publish, Finish), or the span is older than the changes the access keeps.
+    uint64 ReadableSince(uint64 since, std::vector<PageAddress>& outPages, bool& outWhole) const;
 
     /// Reads and decodes page `address` (FetchPage). Absent when the store does not hold the
     /// page, has not written it yet, or no store is open.
@@ -64,15 +62,16 @@ public:
     /// Starts a new store at `target` (PageStoreWriter::Create). Reads go to it from now on.
     std::string Create(const std::filesystem::path& target, PageStoreLayout layout);
     /// Opens the store at `file` to patch under `layout` (PageStoreWriter::OpenForPatch), to be
-    /// published at `file` again by Finish. Reads go to the writer from now on.
+    /// published at `file` again by Finish. Reads go to the writer from now on; after a failed open,
+    /// to the store that the failed patch put back.
     std::string OpenForPatch(const std::filesystem::path& file, PageStoreLayout layout);
     /// PageStoreWriter::AddPresentPages. The pages it adds read as absent until they are written.
     std::string AddPresentPages(std::span<const PageAddress> added);
-    /// Tells the streams that the pages written since the last change are readable: the pages of
-    /// `level` and coarser that read level-0 samples `level0Rect` (PageReadsLevel0Rect). A stream
-    /// reads such a page again, absent or resident; it does not read a finer page again.
-    void Commit(const PageSampleRect& level0Rect, uint32 level);
-    /// Publishes the store being written (PageStoreWriter::Finish) and reads it from now on.
+    /// Tells the streams that the pages written with new or changed bytes since the last Commit are
+    /// readable. A stream reads each such page again, absent or resident; no other page is touched.
+    void Commit();
+    /// Publishes the store being written (PageStoreWriter::Finish), commits any uncommitted changed pages,
+    /// and reads it from now on.
     std::string Finish();
     /// Drops the store being written and lets the published store go: a read finds no page then.
     /// Call it before the store's file is deleted. Publish, Create or OpenForPatch reads a store again.
@@ -85,14 +84,15 @@ public:
 private:
     bool MatchesShape(const PageStoreLayout& layout) const;
     std::string PublishLocked(const std::filesystem::path& file);
-    // Records a change and moves Version to it: a Commit, or the whole store when empty.
-    void AddChange(const std::optional<PageStoreCommit>& commit);
+    // Records a change and moves Version to it: committed pages, or the whole store when empty.
+    void AddChange(std::optional<std::vector<PageAddress>> pages);
+    void CommitPages(std::vector<PageAddress> pages);
 
-    // One change of Version: the pages a Commit made readable, or the whole store (a publication).
+    // One change of Version: the exact pages a Commit wrote, or the whole store (a publication).
     struct ReadableChange
     {
         uint64 Version = 0;
-        std::optional<PageStoreCommit> Commit;
+        std::optional<std::vector<PageAddress>> Pages;
     };
     // The changes a stream catches up with between two frames; older ones read as a whole change.
     static constexpr std::size_t kReadableChangesKept = 1024;

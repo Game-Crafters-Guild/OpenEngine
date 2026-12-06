@@ -3,6 +3,7 @@
 #include "EditorPanelIds.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
+#include "Noise/InterleavedGradientNoise.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Passes/SRGBEncodePass.h"
 #include "SceneView/SceneViewController.h"
@@ -42,14 +43,12 @@ static void ApplySRGBEncodeRGBA8(std::vector<uint8_t>& rgba)
     }
 }
 
-// Interleaved gradient noise, ported verbatim from encode_srgb.frag.
-// Coordinates are pixel centers (x+0.5, y+0.5) to mirror gl_FragCoord.
+// Interleaved gradient noise at the pixel center (x+0.5, y+0.5), moved by `offset`, as encode_srgb.frag reads it.
 static float InterleavedGradientNoiseAt(uint32_t px, uint32_t py, float offset)
 {
-    auto fract = [](float v) -> float { return v - std::floor(v); };
     const float x = static_cast<float>(px) + 0.5f + offset;
     const float y = static_cast<float>(py) + 0.5f + offset * 0.7f;
-    return fract(52.9829189f * fract(0.06711056f * x + 0.00583715f * y));
+    return Noise::InterleavedGradientNoise({x, y});
 }
 
 // Per-pixel triangular-PDF dither, ported verbatim from encode_srgb.frag
@@ -311,7 +310,7 @@ std::vector<uint8_t> ConvertToRGBA8(
         return rgba;
     }
 
-    if (fmt == TF::D16_UNORM)
+    if (fmt == TF::D16_UNORM || fmt == TF::R16_UNORM)
     {
         auto* src = static_cast<const uint16_t*>(raw);
         for (size_t i = 0; i < pixelCount; ++i)

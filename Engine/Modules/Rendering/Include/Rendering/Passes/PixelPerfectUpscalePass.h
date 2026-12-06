@@ -6,6 +6,9 @@
 #include <cstdint>
 
 namespace GameEngine {
+namespace Mathematics {
+struct Vector2;
+}
 namespace Rendering {
 
 class IDevice;
@@ -64,6 +67,11 @@ struct PixelPerfectUpscaleParamsRG
     float FracX = 0.0f;
     float FracY = 0.0f;
 };
+
+/// The sample-window origin of the mapping above, in source texels: (1 + fracX, 1 - fracY).
+/// Columns grow with world X, so a positive fracX moves the window right; rows grow against
+/// world Y, so a positive fracY moves the window up.
+Mathematics::Vector2 PixelPerfectSampleWindowOrigin(float fracX, float fracY);
 
 // `inputSpace` is REQUIRED (FinalizeContract.h): Linear means Src holds
 // display-linear values and the pass encodes (or passes through for a

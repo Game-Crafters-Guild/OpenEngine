@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PageStreaming/PageStore/PageStoreFormat.h"
+#include "Terrain/TerrainNoiseFrame.h"
 #include "Terrain/TerrainNoiseStack.h"
 
 #include <functional>
@@ -16,6 +17,8 @@ class HeightfieldData;
 namespace GameEngine::PageStreaming
 {
 
+class HeightmapMipChain;
+
 /// What a generated height field holds.
 enum class GeneratedHeightSource : uint8
 {
@@ -30,16 +33,19 @@ enum class GeneratedHeightSource : uint8
 struct GeneratedHeightLattice
 {
     GeneratedHeightSource Source = GeneratedHeightSource::Flat;
-    float32 TerrainOriginX = 0.0f; ///< world position of tile (0, 0)'s corner
+    float32 TerrainOriginX = 0.0f; ///< tile (0, 0)'s corner in the terrain's bake frame
     float32 TerrainOriginZ = 0.0f;
+    float32 NoiseAnchorX = 0.0f; ///< the bake frame's anchor in 32 bits: the Noise source reads anchor + frame position
+    float32 NoiseAnchorZ = 0.0f;
     float32 TileWorldSize = 0.0f;  ///< meters per tile side
     uint32 TileSamples = 0;        ///< samples per tile side, shared edge included
     uint32 TilesX = 0;
     uint32 TilesZ = 0;
     Terrain::TerrainNoiseStack Noise; ///< the Noise source's stack, as the terrain's tile fill uses it
-    /// The Heightmap source's samples, spread over AuthoredSizeX x AuthoredSizeZ meters from the
-    /// terrain's corner and clamped past them. Null or empty: zero everywhere.
-    std::shared_ptr<const Terrain::HeightfieldData> Heightmap;
+    /// The Heightmap source's samples (mip 0) and their tent mips, spread over AuthoredSizeX x AuthoredSizeZ
+    /// meters from the terrain's corner and clamped past them. Null or empty: zero everywhere. One chain for
+    /// each decoded heightmap (TerrainService::ResolveHeightmapMips), shared by every lattice on it.
+    std::shared_ptr<const HeightmapMipChain> Heightmap;
     float32 AuthoredSizeX = 0.0f;
     float32 AuthoredSizeZ = 0.0f;
     /// The Function source's row: normalized heights at (localX[i], localZ) meters from the terrain's corner,
@@ -85,8 +91,14 @@ struct GeneratedPlanetLattice
 /// is evaluated at the world position its owning tile computes for it (a tile owns its samples
 /// but its last row and column, which the next tile owns; the grid's last tile owns its own). A
 /// coarser level is evaluated at its own spacing with the octaves finer than twice that spacing
-/// band-limited away, never filtered from level 0; a heightmap is sampled at the coarser level's
-/// positions. Samples past the lattice's edge repeat the edge position.
+/// band-limited away, never filtered from level 0. Samples past the lattice's edge repeat the edge
+/// position.
+///
+/// A heightmap's coarser level reads the lattice's HeightmapMipChain, which the provider shares and does
+/// not build. Along the heightmap's finer axis, a level blends mip m, the coarsest mip with no fewer
+/// intervals per meter than the level, toward mip m + 1 by the level's place between them in log2 of their
+/// interval counts. A level on a mip's interval count reads that mip alone. On the heightmap's own grid, a
+/// level is the store's level before quantization.
 ///
 /// A planet's page holds h = r - R at each sample's direction (EqualAngleSampleDirection), band-limited
 /// as on the plane. An apron sample past a face's side is the neighbor face's (PageFaceNeighbor), past
@@ -122,15 +134,38 @@ public:
     PageHeightRange PlanetPageHeightRange(const PageAddress& address) const;
 
 private:
+    // A bilinear read of one mip of the heightmap at the heightmap's UV.
+    struct HeightmapMipRead
+    {
+        HeightmapMipRead() = default;
+        HeightmapMipRead(const HeightmapMipChain& chain, uint32 mip);
+        float32 Sample(float32 u, float32 v) const;
+
+        const Terrain::HeightfieldData* Mip = nullptr;
+        float32 ScaleU = 1.0f; // the factors from the heightmap's UV to the mip's
+        float32 ScaleV = 1.0f;
+    };
+    // What a level reads: its finer mip, blended toward the next coarser mip by CoarserWeight (0: one read).
+    struct HeightmapLevelRead
+    {
+        HeightmapMipRead Finer;
+        HeightmapMipRead Coarser;
+        float32 CoarserWeight = 0.0f;
+    };
+
     float32 WorldX(uint32 level0Index) const;
     float32 WorldZ(uint32 level0Index) const;
     float64 PlanetLevel0Arc() const;
     float32 PlanetMinResolvedArc(uint32 level) const;
+    void BuildHeightmapReads();
 
     GeneratedHeightLattice m_Lattice;
+    // The Noise source's stack in the lattice's frame, split once for every page.
+    Terrain::TerrainNoiseFrame m_NoiseFrame;
     GeneratedPlanetLattice m_Planet;
     std::vector<PageStoreLevel> m_Levels;
     float32 m_Level0Spacing = 0.0f;
+    std::vector<HeightmapLevelRead> m_HeightmapReads; // one for each level; empty when the source is not a heightmap
 };
 
 } // namespace GameEngine::PageStreaming

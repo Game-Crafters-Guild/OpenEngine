@@ -855,6 +855,50 @@ SettingsFieldDescriptor MakeCustomField(std::string label, std::string searchKey
     return field;
 }
 
+// A store-backed toggle row. Its Set guards on the stored value: the row fires
+// its callback once with the value it was seeded from, and writing that back
+// would rewrite the project file just for opening the page.
+SettingsFieldDescriptor MakeStoreToggleField(std::string label, std::string prefKey,
+                                             bool defaultValue, std::string tooltip,
+                                             std::string searchKeywords)
+{
+    SettingsFieldDescriptor field;
+    field.Label = std::move(label);
+    field.Tooltip = std::move(tooltip);
+    field.SearchKeywords = std::move(searchKeywords);
+
+    SettingsFieldDescriptor::ToggleField control;
+    control.DefaultValue = defaultValue;
+    control.Get = [prefKey, defaultValue]() { return LoadBuildBoolSetting(prefKey, defaultValue); };
+    control.Set = [prefKey, defaultValue](bool value)
+    {
+        if (LoadBuildBoolSetting(prefKey, defaultValue) == value)
+            return;
+        SaveBuildBoolSetting(prefKey, value);
+    };
+    field.Control = std::move(control);
+    return field;
+}
+
+// A store-backed window width or height row: whole pixels from kMinExportedWindowExtent to kMaxExportedWindowExtent.
+SettingsFieldDescriptor MakeStoreWindowExtentField(std::string label, std::string prefKey,
+                                                   uint32_t defaultValue, std::string tooltip,
+                                                   std::string searchKeywords)
+{
+    SettingsFieldDescriptor field;
+    field.Label = std::move(label);
+    field.Tooltip = std::move(tooltip);
+    field.SearchKeywords = std::move(searchKeywords);
+
+    SettingsFieldDescriptor::StringField control;
+    control.DefaultValue = std::to_string(defaultValue);
+    control.Get = [prefKey, defaultValue]() { return LoadBuildWindowExtent(prefKey, defaultValue); };
+    control.Set = [prefKey, defaultValue](const std::string& value) { SaveBuildWindowExtent(prefKey, value, defaultValue); };
+    control.Validate = ValidateBuildWindowExtent;
+    field.Control = std::move(control);
+    return field;
+}
+
 void AppendBuildPageFields(SettingsCategoryDescriptor& build, const BuildSettingsPageHooks& hooks)
 {
     {
@@ -869,7 +913,7 @@ void AppendBuildPageFields(SettingsCategoryDescriptor& build, const BuildSetting
                 hooks.OpenBuildPanel();
         };
         // Already front-most: the row would only take the user where they are.
-        control.IsVisible = [hooks]()
+        open.IsVisible = [hooks]()
         { return !(hooks.IsBuildPanelActive && hooks.IsBuildPanelActive()); };
         open.Control = std::move(control);
         build.Fields.push_back(std::move(open));
@@ -877,7 +921,7 @@ void AppendBuildPageFields(SettingsCategoryDescriptor& build, const BuildSetting
 
     {
         SettingsFieldDescriptor name = MakeStoreStringField(
-            "Name", kBuildGameNamePrefKey, {},
+            "Name", kProjectGameNameKey, {},
             "Name of the shipped game. Used for the executable/bundle name, the bundle "
             "identifier, and game.config. Defaults to the project folder name.",
             "build game name executable bundle identifier gameconfig");
@@ -929,6 +973,25 @@ void AppendBuildPageFields(SettingsCategoryDescriptor& build, const BuildSetting
     }
 
     {
+        const GameConfig defaults;
+        const std::string extentRange = "a whole number of pixels from " + std::to_string(kMinExportedWindowExtent) +
+                                        " to " + std::to_string(kMaxExportedWindowExtent) + ". Stored in the project.";
+        build.Fields.push_back(MakeStoreWindowExtentField(
+            "Window width (px)", kProjectWindowWidthKey, defaults.windowWidth,
+            "Width of the exported game's window: " + extentRange,
+            "build player window width size resolution pixels gameconfig"));
+        build.Fields.push_back(MakeStoreWindowExtentField(
+            "Window height (px)", kProjectWindowHeightKey, defaults.windowHeight,
+            "Height of the exported game's window: " + extentRange,
+            "build player window height size resolution pixels gameconfig"));
+        build.Fields.push_back(MakeStoreToggleField(
+            "VSync", kProjectWindowVsyncKey, defaults.vsync,
+            "Show each frame of the exported game when the display refreshes: no tearing, and the frame rate "
+            "is limited to the display's refresh rate. Stored in the project.",
+            "build player vsync vertical sync tearing refresh frame rate gameconfig"));
+    }
+
+    {
         SettingsFieldDescriptor pipeline;
         pipeline.Label = "Global pipeline";
         pipeline.SectionHeader = "Render pipeline";
@@ -956,31 +1019,6 @@ void AppendBuildPageFields(SettingsCategoryDescriptor& build, const BuildSetting
             "when the game starts. With no scene in any list, the game ships the project's startup scene.";
         build.Fields.push_back(std::move(scenes));
     }
-}
-
-// A store-backed toggle row. Its Set guards on the stored value: the row fires
-// its callback once with the value it was seeded from, and writing that back
-// would rewrite the project file just for opening the page.
-SettingsFieldDescriptor MakeStoreToggleField(std::string label, std::string prefKey,
-                                             bool defaultValue, std::string tooltip,
-                                             std::string searchKeywords)
-{
-    SettingsFieldDescriptor field;
-    field.Label = std::move(label);
-    field.Tooltip = std::move(tooltip);
-    field.SearchKeywords = std::move(searchKeywords);
-
-    SettingsFieldDescriptor::ToggleField control;
-    control.DefaultValue = defaultValue;
-    control.Get = [prefKey, defaultValue]() { return LoadBuildBoolSetting(prefKey, defaultValue); };
-    control.Set = [prefKey, defaultValue](bool value)
-    {
-        if (LoadBuildBoolSetting(prefKey, defaultValue) == value)
-            return;
-        SaveBuildBoolSetting(prefKey, value);
-    };
-    field.Control = std::move(control);
-    return field;
 }
 
 SettingsFieldDescriptor MakeStorePathField(std::string label,
@@ -1056,6 +1094,7 @@ SettingsCategoryDescriptor MakePlatformCategory(const BuildPlatformInfo& info,
     platform.Title = std::string(info.DisplayName);
     platform.Group = SettingsCategoryGroup::ProjectSettings;
     platform.ParentCategoryId = kBuildCategoryId;
+    platform.PrepareFields = ShowBuildPageRowsOnlyWithProject;
     platform.TreeRowClass = std::string(info.SettingsTreeRowClass);
     platform.SearchKeywords = "build platform " + platformName;
 
@@ -1135,6 +1174,7 @@ void RegisterBuildSettingsCategories(BuildSettingsPageHooks hooks)
     build.Group = SettingsCategoryGroup::ProjectSettings;
     build.TreeRowClass = "build-row";
     build.SearchKeywords = "build platform version package export";
+    build.PrepareFields = ShowBuildPageRowsOnlyWithProject;
     AppendBuildPageFields(build, hooks);
     EditorSettingsRegistry::Get().RegisterCategory(std::move(build));
 

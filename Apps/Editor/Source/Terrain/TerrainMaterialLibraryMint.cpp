@@ -13,6 +13,7 @@
 #include "TerrainECS/TerrainMaterialAuthoring.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <memory>
@@ -122,7 +123,7 @@ bool DirectoryIsInsideAssetRoot(const std::filesystem::path& assetRoot,
     if (dir == root)
         return true;
     // The trailing separator keeps "…/Assets" from matching a sibling "…/AssetsBackup".
-    return dir.rfind(root + '/', 0) == 0;
+    return dir.starts_with(root + '/');
 }
 
 // The library file's stem. Named after the scene rather than the entity so a project's material
@@ -130,7 +131,7 @@ bool DirectoryIsInsideAssetRoot(const std::filesystem::path& assetRoot,
 // terrain in the same scene.
 std::string LibraryStemFor(const std::filesystem::path& scenePath)
 {
-    const std::string stem = scenePath.stem().string();
+    const std::string stem = PathToUtf8(scenePath.stem());
     return (stem.empty() ? std::string("Terrain") : stem) + " Materials";
 }
 
@@ -176,7 +177,10 @@ bool MintTerrainMaterialLibraryFor(ECS::World& world, ECS::EntityHandle entity,
                         { return TerrainMaterialLibraryAsset::MakeDocumentText(entries); },
                         "Create Terrain Material Library", undo, &assets);
     if (created.path.empty())
+    {
+        ReportFailedCreate("Terrain Material Library", directory);
         return false;
+    }
 
     // Resolve through AssetManager, which registers the just-written file when nothing has
     // yet: a raw registry lookup finds nothing for an unregistered path, and the library

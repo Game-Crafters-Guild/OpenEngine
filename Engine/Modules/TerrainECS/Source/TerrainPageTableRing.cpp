@@ -12,40 +12,81 @@ namespace
 // A slot grows in whole steps, so a table that grows a little does not reallocate the ring each time.
 constexpr uint32 kSlotWordsStep = 4096u;
 static_assert(TerrainPageTableRing::kSlots == Rendering::IDevice::kMaxSupportedFramesInFlight);
+
+// One line with the memory heap that holds the ring's first buffer on a device, as the device reports it.
+void LogRingHeap(const Rendering::IDevice& device, Rendering::BufferHandle buffer, size_t bytes)
+{
+    const Rendering::IDevice::BufferMemoryResidency residency = device.GetBufferMemoryResidency(buffer);
+    if (!residency.reported)
+    {
+        Logger::Log::Info("Terrain pages: the page table ring is {} KiB; the device does not report its memory heap",
+                          bytes / 1024u);
+        return;
+    }
+    Logger::Log::Info("Terrain pages: the page table ring is {} KiB in memory heap {} of {} MiB (device-local {}, "
+                      "host-visible {}, host-coherent {})",
+                      bytes / 1024u, residency.heapIndex, residency.heapSizeBytes / (1024u * 1024u),
+                      residency.deviceLocal, residency.hostVisible, residency.hostCoherent);
+}
 } // namespace
+
+bool TerrainPageTableRing::Reserve(Rendering::IDevice& device, uint32 words, uint64 byteCeiling,
+                                   Rendering::BufferHandle& retired)
+{
+    retired = {};
+    if (Holds(words))
+        return true;
+    const uint32 slotWords = (words + kSlotWordsStep - 1u) / kSlotWordsStep * kSlotWordsStep;
+    Rendering::BufferDesc desc{};
+    desc.size = static_cast<size_t>(kSlots) * slotWords * sizeof(uint32);
+    // The compute binds the whole ring as one storage buffer, so the ring stays inside one binding's range.
+    if (byteCeiling != 0u && desc.size > byteCeiling)
+    {
+        if (desc.size != m_LoggedRefusalBytes)
+            Logger::Log::Error("Terrain pages: a page table ring of {} KiB is past the device's storage buffer range of "
+                               "{} KiB; the drawn terrain draws its height texture until the ring fits. To draw its "
+                               "pages, give the drawn terrain fewer samples",
+                               desc.size / 1024u, byteCeiling / 1024u);
+        m_LoggedRefusalBytes = desc.size;
+        return false;
+    }
+    // TransferSrc: RecordSlotCopy copies a slot out.
+    desc.usage = static_cast<uint32>(Rendering::BufferUsage::Storage) |
+                 static_cast<uint32>(Rendering::BufferUsage::TransferSrc);
+    desc.memoryUsage = Rendering::BufferMemoryUsage::Upload;
+    desc.persistent = true;
+    desc.debugName = "Terrain.PageTableRing";
+    const Rendering::BufferHandle next = device.CreateBuffer(desc);
+    if (!next.IsValid())
+    {
+        if (desc.size != m_LoggedRefusalBytes)
+            Logger::Log::Error("Terrain pages: the device refused a page table ring of {} KiB; the drawn terrain draws "
+                               "its height texture until the ring fits. To draw its pages, close other programs that "
+                               "use GPU memory",
+                               desc.size / 1024u);
+        m_LoggedRefusalBytes = desc.size;
+        return false;
+    }
+    // A ring that grows keeps its heap, so only its first buffer logs.
+    if (!m_Buffer.IsValid())
+        LogRingHeap(device, next, desc.size);
+    retired = m_Buffer;
+    m_Buffer = next;
+    m_SlotWords = slotWords;
+    m_Slots.fill(SlotState{});
+    m_LoggedRefusalBytes = 0;
+    return true;
+}
 
 TerrainPageTableRing::Slot TerrainPageTableRing::Bind(Rendering::IDevice& device, const Key& key,
                                                       const PackedPageTable& height, const PackedPageTable* surface,
-                                                      uint32 frameSlot, Rendering::BufferHandle& retired)
+                                                      uint32 frameSlot)
 {
-    retired = {};
     const uint32 slot = frameSlot % kSlots;
     const uint32 heightWords = static_cast<uint32>(height.Words().size());
     const uint32 surfaceWords = surface != nullptr ? static_cast<uint32>(surface->Words().size()) : 0u;
-    const uint32 words = heightWords + surfaceWords;
-    if (!m_Buffer.IsValid() || words > m_SlotWords)
-    {
-        const uint32 slotWords = (words + kSlotWordsStep - 1u) / kSlotWordsStep * kSlotWordsStep;
-        Rendering::BufferDesc desc{};
-        desc.size = static_cast<size_t>(kSlots) * slotWords * sizeof(uint32);
-        // TransferSrc: RecordSlotCopy copies a slot out.
-        desc.usage = static_cast<uint32>(Rendering::BufferUsage::Storage) |
-                     static_cast<uint32>(Rendering::BufferUsage::TransferSrc);
-        desc.memoryUsage = Rendering::BufferMemoryUsage::Upload;
-        desc.persistent = true;
-        desc.debugName = "Terrain.PageTableRing";
-        const Rendering::BufferHandle next = device.CreateBuffer(desc);
-        if (!next.IsValid())
-        {
-            Logger::Log::Error("Terrain pages: no page table ring of {} KiB; the terrain draws from its textures",
-                               desc.size / 1024u);
-            return {};
-        }
-        retired = m_Buffer;
-        m_Buffer = next;
-        m_SlotWords = slotWords;
-        m_Slots.fill(SlotState{});
-    }
+    if (!Holds(heightWords + surfaceWords))
+        return {};
     SlotState& state = m_Slots[slot];
     // The same tables at the same sizes: each table catches up from the version the slot holds.
     const bool same = state.Written && state.Owner == key && state.HeightWords == heightWords &&
@@ -94,6 +135,7 @@ void TerrainPageTableRing::Release(Rendering::IDevice* device)
     ReleaseReadback(device);
     m_Buffer = {};
     m_SlotWords = 0;
+    m_LoggedRefusalBytes = 0;
     m_Slots.fill(SlotState{});
     m_Copy = {};
 }

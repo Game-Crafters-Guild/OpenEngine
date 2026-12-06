@@ -17,7 +17,8 @@
  * thumb and the progress bar's track and fill; the `hidden` class the controls
  * set on parts they are not showing (a slider's second thumb outside range
  * mode, a dock tab bar's scroll buttons); the hover tooltip's bubble, which
- * has no fill or border without one; and MarkdownText, whose words would otherwise stack one per line. It also
+ * has no fill or border without one; a tree's drop line and the rows a drag
+ * moves; the drag's ghost and reason plates; and MarkdownText, whose words would otherwise stack one per line. It also
  * defines every token the UI module's control sheets read, so a game with no
  * theme gets working controls.
  * Colours are the variables below; a theme recolours a control by setting the
@@ -48,6 +49,10 @@
     --ui_color_markdown_code_block: rgba(0, 0, 0, 0.25);
     --ui_color_markdown_line: rgba(128, 128, 128, 0.4);
     --ui_color_markdown_table_header: rgba(128, 128, 128, 0.12);
+    /* The plates of a drag (its ghost and a refused drop's reason) take the hover tooltip's colors. */
+    --ui_color_drag_plate: var(--ui_color_tooltip);
+    --ui_color_drag_plate_border: var(--ui_color_tooltip_border);
+    --ui_color_error_text: #FF6B6B;
 
     /* The tokens the module's control sheets (UI/controls) read without a fallback. */
     --ui_color_accent: #006FFF;
@@ -58,6 +63,9 @@
     --ui_color_accent_blue_pressed: #0053BF;
     --ui_color_accent_highlight: rgba(0, 111, 255, 0.3);
     --ui_color_accent_pressed: var(--ui_color_accent_blue_pressed);
+    /* The fill of the active tool: the accent at half strength. Keep its red, green and blue equal
+       to --ui_color_accent. */
+    --ui_color_accent_tool_active: rgba(0, 111, 255, 0.5);
     --ui_color_badge_neutral: #808080;
     --ui_color_badge_neutral_text: #000000;
     --ui_color_bg_grid: #222222;
@@ -74,9 +82,14 @@
     --ui_color_enable_dot_off: #858585;
     --ui_color_icon: rgba(200, 200, 200, 1.0);
     --ui_color_mixed_indicator: #888888;
+    /* The fill of a selected segmented-button-accent (controls/Button.css). */
+    --ui_color_segmented_button_accent: var(--ui_color_accent_tool_active);
     --ui_color_text: #E5E5E5;
     --ui_color_text_bright: #FFFFFF;
     --ui_color_text_dim: #B2B2B2;
+    /* The resting text of a .dropdown-item row: dropdown lists and context menus. Hover and selected rows take
+       --ui_color_text_bright, disabled rows --ui_color_text_disabled. */
+    --ui_color_dropdown_item_text: var(--ui_color_text_dim);
     --ui_color_text_disabled: #666666;
     --ui_color_text_placeholder: #8C8C8C;
     --ui_color_toggle_knob_disabled: #9A9A9A;
@@ -132,6 +145,7 @@
 .checkbox-box {
     width: 16px;
     height: 16px;
+    flex-shrink: 0;
     border-width: 1px;
     border-color: var(--ui_color_checkbox_box_border);
     background-color: var(--ui_checkbox_box_fill, var(--ui_color_checkbox_box));
@@ -139,6 +153,12 @@
 
 .scrollbar-thumb {
     background-color: var(--ui_color_scrollbar_thumb);
+}
+
+/* A dropdown or mask-field list scrolls vertically only; long labels wrap or end in an ellipsis horizontally. */
+.dropdown-items-scroll {
+    overflow-x: hidden;
+    --ui_scrollview_measure_horizontal: 0;
 }
 
 /* ProgressBar: the element is the track and its child is the fill. The control
@@ -191,6 +211,60 @@
     color: var(--ui_color_tooltip_text);
 }
 
+/* The line of a tree drop before or after a row (TreeView::SetDropPreview), in the error tone for a
+ * refused drop. The control sets its place and its length. */
+.tree-drop-indicator {
+    height: 2px;
+    border-radius: 1px;
+    background-color: var(--ui_color_accent_blue_hover);
+}
+
+.tree-drop-indicator-refused {
+    background-color: var(--ui_color_error_text);
+}
+
+/* The rows that a drag from a tree moves, until the drag ends (TreeView): dimmed on a faint row plate, so a
+ * moving row does not read as a disabled row, which is only dimmed. */
+.tree-item-moving {
+    opacity: 0.45;
+    background-color: var(--ui_color_bg_selected);
+}
+
+/* The drag overlay (DragDropOverlay): the ghost that names what a drag moves, and under it the plate of
+ * a refused drop's reason, edged in the error tone. Both plates have one border and one radius. */
+.dnd-ghost,
+.dnd-tooltip {
+    border-width: 1px;
+    border-color: var(--ui_color_drag_plate_border);
+    border-radius: var(--ui_radius_md);
+    background-color: var(--ui_color_drag_plate);
+}
+
+.dnd-ghost {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 4px 8px;
+}
+
+.dnd-tooltip {
+    display: flex;
+    flex-direction: column;
+    padding: 4px 8px;
+    border-color: var(--ui_color_error_text);
+}
+
+.dnd-ghost-text,
+.dnd-tooltip-text {
+    color: var(--ui_color_tooltip_text);
+}
+
+/* The reason wraps at this width. */
+.dnd-tooltip-text {
+    max-width: 360px;
+    white-space: normal;
+}
+
 /* MarkdownText: only what Markdown adds. The element's own font, size, line
  * height and color are the text's, set by the document that holds it, and
  * every block inherits them. Inline text is one label per word in a wrapping
@@ -235,11 +309,14 @@
     min-width: 0;
 }
 
-/* A word keeps the spaces after it (pre: a wrapping label would drop them). */
+/* A word keeps the spaces after it (pre: a wrapping label would drop them). The words and the
+ * code are the selectable text (UI::TextRunSelection), so they show the I-beam; a link keeps
+ * the hand. */
 .markdown-word {
     white-space: pre;
     flex-shrink: 1;
     min-width: 0;
+    cursor: text;
 }
 
 /* A long word (a path, an address) may be wider than the line: it shrinks to
@@ -395,6 +472,7 @@
 .markdown-code-text {
     font-family: var(--ui_font_mono, monospace);
     white-space: pre;
+    cursor: text;
 }
 
 .markdown-quote {

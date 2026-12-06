@@ -17,6 +17,7 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/ModelEntityFactory.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
+#include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
@@ -105,7 +106,8 @@ std::vector<GameEngine::uint32> ContentRevisions(RenderServices& rs, const GUID&
 } // namespace
 
 // The second spawn of a resident model registers no material again: each derived
-// material keeps its content revision, and the new entities still draw with it.
+// material keeps its content revision, and the new entities, which hold no material
+// of their own, still draw it through their model's slot.
 TEST(ModelEntityFactoryMaterials, ASecondSpawnRegistersNoMaterialAgain)
 {
     auto device = CreateVulkanDeviceFast();
@@ -133,7 +135,9 @@ TEST(ModelEntityFactoryMaterials, ASecondSpawnRegistersNoMaterialAgain)
     {
         const auto* renderer = world.GetComponent<GameEngine::Components::MeshRenderer>(second.submeshEntities[index]);
         ASSERT_NE(renderer, nullptr);
-        EXPECT_EQ(renderer->materialAssetGuid.ToGuid(), ModelMaterialBridge::DeriveMaterialGuid(modelGuid, index));
+        EXPECT_TRUE(renderer->materialAssetGuid.IsNull()) << "a spawned part holds no material of its own";
+        EXPECT_EQ(GameEngine::Engine::Renderer::DrawnMaterialGuid(rs.GetMeshGPURegistry(), *renderer),
+                  ModelMaterialBridge::DeriveMaterialGuid(modelGuid, index));
     }
 
     device->Shutdown();

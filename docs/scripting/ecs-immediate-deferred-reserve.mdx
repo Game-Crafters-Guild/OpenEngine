@@ -1,11 +1,11 @@
 ---
 title: ECS immediate and deferred operations
-description: When to use immediate or deferred ECS operations, and how to reserve entity and archetype capacity ahead of a bulk load.
+description: When to use immediate or deferred ECS operations, how to reserve entity and archetype capacity ahead of a bulk load, the entity limits of a world and of the renderer, and how to give back spare chunks.
 sidebar:
   order: 7
 ---
 
-This short guide explains when to use immediate or deferred operations, and how to reserve capacity ahead of time for better performance.
+This short guide explains when to use immediate or deferred operations, how to reserve capacity ahead of time for better performance, and how to give back memory that a world no longer needs.
 
 ## Immediate and deferred
 
@@ -49,3 +49,54 @@ world.EndBulkOperations();
 
 - Reserve calls are hints. They do not change semantics.
 - Use direct operations only in carefully controlled sections, so they do not race with other systems iterating the world.
+
+## The entity limit
+
+A world holds at most `ECS::kMaxEntities` entities (4,294,967,295). Memory usually ends first: the refusal for memory is below. An entity's index comes back to the world when the entity is destroyed for good. A deferred destroy gives it back when `ProcessCommands` runs, and an editor delete that keeps the entity for undo does not give it back.
+
+Each entity slot (the index in a handle) serves at most 2,147,483,647 entities in turn (`ECS::kMaxEntityVersion`), so a handle you keep never names a later entity. After its last entity is destroyed, the slot is spent: no create takes it again until `World::Clear` or a new scene. A steady create and destroy spends about one slot per 2,147,483,647 creates. At 60 creates a second that is one slot in about 1.1 years, and at 10,000 a second one slot in about 2.5 days. `World::GetRetiredSlotCount()` returns how many slots are spent, and `GetEntityRoom()` counts them as used. A game that runs for days and spawns many short-lived entities reuses them (it disables and enables them) instead of destroying and creating them. A play-mode restore keeps spent slots spent.
+
+- `World::GetEntityLimit()` returns the world's entity limit (`ECS::kMaxEntities`). `World::GetEntityRoom()` returns how many more entities a create can add now. Compare it with a batch's size before a large spawn. `World::CheckEntityRoom(count)` checks whether `count` entities fit and logs the refusal once until `World::Clear` when they do not.
+- At the limit, `CreateEntity`, `CreateDirect`, `Create`, `CreateHandle`, `CreateInArchetype`, `CreateFromBundle`, `CreateFromSignature` and `CloneEntity` return an invalid handle. Check `IsValid()` when a create can meet the limit.
+- A batch create (`CreateBatchHandle`, `CreateBatchWithInit`, `CreateBatchFromBundle`, `CreateBatchFromWorld`) that does not fit creates nothing.
+- The first refused create logs one error that names the limit, or the spent slots when the world has any. `World::Clear` resets that log.
+- The scene loader counts a scene's entities before it creates the first one. The count includes prefab instances and enabled subscenes. When the count is larger than the room left in the world, the load creates no entity. A replace load leaves the world empty, and an additive load leaves it as it was. The load error names the count, and the room left or the limit.
+
+A create is also refused when the process has no memory for the entity: for the world's table of entity slots, for a new chunk of the entity's archetype, or for its lifecycle events. The create returns an invalid handle, and a batch creates nothing. The world stays as it was before the call. The first such refusal logs one error that names memory as the cause, and `World::Clear` resets that log. A scene that fails to load at such a refusal names memory in its load error. A batch reserves only the slots that the destroyed entities' indexes cannot give it, so a batch that reuses indexes does not need new slot memory.
+
+## The renderer's limit
+
+A world can hold more entities than the renderer draws. The renderer gives each entity that a `MeshRenderer` draws one row of its GPU scene. The GPU scene holds at most 16,777,216 rows (`Rendering::GPUScene::kMaxInstanceRows`). On a device where one storage-buffer binding addresses fewer bytes, the limit is that binding range divided by 240 bytes, the size of one row. At startup, the log line that starts with `GPUScene: instance row limit` gives the limit on the device.
+
+When the GPU scene holds its limit:
+
+- An entity that gets no row is not drawn. The entity and its components stay in the world.
+- The log gets one error that names the limit and the fix: remove renderers from the scene, or combine objects that share a mesh and a material into fewer renderers. After a frame in which the scene has room again, the next refusal logs a new error.
+- The debug port's `get_render_stats` gives the limit as `renderServices.gpuSceneInstanceRowLimit`, and the count of renderers that are not drawn as `renderServices.extraction.refusedRowCount`.
+- When a row becomes free, the next extraction gives it to a renderer that was not drawn, and that renderer draws.
+
+## Giving back spare chunks
+
+An archetype keeps the chunks that removals empty as spare chunks. A reserve that no entity uses yet also makes spare chunks. The next entities that come into the archetype fill the spare chunks first, so a wave of units that spawns and dies again and again allocates no chunk after its first wave.
+
+A world that shrank for good holds the memory of its largest size until it gives the spare chunks back. Call `World::FreeSpareChunks()` at a moment the game names, for example when a battle ends. It frees the spare chunks of every archetype, moves no entity, and returns the number of chunks that it freed. Do not call it during iteration or in each frame.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Give back the memory of a battle that ended"
+// Most units of the battle are destroyed.
+const size_t freedChunks = world.FreeSpareChunks();
+```
+
+::::
+::::tab[C#]
+
+:::caution[C# binding pending]
+No managed call gives back spare chunks yet. The native call is `World::FreeSpareChunks`.
+:::
+
+::::
+:::::
+
+A scene load does not call it. A load that clears the world frees every chunk of the old world first. The load itself leaves a few spare chunks: one for each archetype that an entity passes through while the load adds its components one at a time. The next entities that pass through those archetypes fill them. An additive load keeps the spare chunks of the world, so the next spawn wave of the game allocates no chunk.

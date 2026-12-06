@@ -4,16 +4,19 @@
 #include "ECS/ECS.h"
 #include "ECS/Systems.h"
 #include "Rendering/Core/Handle.h"
+#include "Types/ScopedSubscription.h"
 #include "Types/StringId.h"
 #include "Types/Types.h"
 #include "Video/VideoPlayer.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
 
 namespace GameEngine::Components
 {
+struct MeshRenderer;
 struct VideoTextureComponent;
 }
 
@@ -58,6 +61,12 @@ struct VideoPlayerEntry
     // (material, slot) it wants. Cleared whenever this entry owns a binding.
     bool warnedSharedSlot = false;
 
+    // The follow material read for a part with no material of its own, valid while the part's
+    // mesh handle and the system's mesh event generation are the ones below.
+    GUID followMaterial{};
+    uint64 followMeshHandle = 0;
+    uint64 followEventGeneration = 0;
+
     // Tick this entry was last matched by the component query. The reconcile
     // pass releases entries whose entity stopped carrying the component, and
     // stamping is what keeps that O(entries) instead of O(entries × live).
@@ -67,8 +76,9 @@ struct VideoPlayerEntry
 // Drives VideoTextureComponent entities each frame:
 //  - Creates/destroys VideoPlayer instances alongside component lifecycle
 //  - Uploads whatever frame each player has ready to a persistent GPU texture
-//  - Binds that texture over the named slot of the entity's MeshRenderer
-//    material via TextureService::BindMaterialTexture (the bindless route the
+//  - Binds that texture over the named slot of the material the entity draws
+//    (its own, else its model's slot material) via
+//    TextureService::BindMaterialTexture (the bindless route the
 //    draw path actually samples), restoring the authored binding on release
 //
 // The override lands on the MATERIAL, not the entity: every entity sharing that
@@ -136,6 +146,9 @@ private:
     void StageFrame(VideoPlayerEntry& entry);
     void BindToMaterial(ECS::World& world, ECS::EntityHandle entity,
                         const Components::VideoTextureComponent& comp, VideoPlayerEntry& entry);
+    // The material the entity's part draws: its own, else its model's slot material. The registry
+    // is read only when the part's mesh handle or the mesh event generation changed.
+    GUID DrawnMaterial(const Components::MeshRenderer& meshRenderer, VideoPlayerEntry& entry);
     // True when some entry other than `self` currently drives this slot.
     bool SlotDrivenByOtherEntry(const GUID& matGuid, StringId slot,
                                 const VideoPlayerEntry& self) const;
@@ -159,6 +172,10 @@ private:
 
     uint64 m_DeviceRebuildGeneration = 0;
     uint64 m_Tick = 0;
+
+    // Moves on each mesh registry reload event, which also fires when a follow material changes.
+    std::atomic<uint64> m_MeshEventGeneration{1};
+    ScopedSubscription m_MeshEventSubscription;
 
     std::unordered_map<ECS::EntityHandle,
                        std::unique_ptr<VideoPlayerEntry>,

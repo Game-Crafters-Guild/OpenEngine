@@ -3,21 +3,6 @@
 namespace GameEngine {
 namespace Hlod {
 
-namespace {
-
-// Cluster-relative transform, matching HlodBaker::ClusterRelative: subtract the
-// cluster origin from the (column-major) translation column so the live source
-// hash is computed over the same values the bake stored.
-BakedMemberRef ClusterRelativeRef(const LiveMemberState& live, const float origin[3]) {
-    BakedMemberRef ref = live.Resolved;
-    ref.Transform[12] -= origin[0];
-    ref.Transform[13] -= origin[1];
-    ref.Transform[14] -= origin[2];
-    return ref;
-}
-
-} // namespace
-
 ReconcileResult ReconcileBakedScene(const HlodBakedScene& baked, const LiveMemberIndex& live) {
     ReconcileResult result;
     result.Clusters.reserve(baked.Clusters.size());
@@ -27,12 +12,11 @@ ReconcileResult ReconcileBakedScene(const HlodBakedScene& baked, const LiveMembe
 
         ReconciledCluster rc;
         rc.ClusterId = static_cast<uint32>(ci);
-        for (int c = 0; c < 3; ++c)
-            rc.SphereCenter[c] = bc.SphereCenter[c];
+        rc.SphereCenter = Mathematics::WorldPosition::FromSector(bc.AnchorSector, bc.SphereCenter);
         rc.SphereRadius = bc.SphereRadius;
 
         // Resolve members in the BAKED order so the recomputed source hash lines
-        // up field-for-field with ComputeClusterSourceHash(bc.Members).
+        // up field-for-field with ComputeClusterSourceHash(bc.AnchorSector, bc.Members).
         std::vector<BakedMemberRef> liveRefs;
         liveRefs.reserve(bc.Members.size());
         for (const BakedMemberRef& baked_m : bc.Members) {
@@ -42,7 +26,7 @@ ReconcileResult ReconcileBakedScene(const HlodBakedScene& baked, const LiveMembe
                 continue;
             }
             rc.Members.push_back(it->second.Entity);
-            liveRefs.push_back(ClusterRelativeRef(it->second, bc.SphereCenter));
+            liveRefs.push_back(MakeBakedMemberRef(it->second.Member, bc.AnchorSector, bc.SphereCenter));
         }
 
         // Stale when a member vanished (proxy no longer covers the live scene) or
@@ -50,7 +34,7 @@ ReconcileResult ReconcileBakedScene(const HlodBakedScene& baked, const LiveMembe
         // one (C3: a material/mesh reassignment or a member move perturbs it).
         bool hashMismatch = false;
         if (rc.MissingMembers == 0)
-            hashMismatch = ComputeClusterSourceHash(liveRefs) != bc.ClusterSourceHash;
+            hashMismatch = ComputeClusterSourceHash(bc.AnchorSector, liveRefs) != bc.ClusterSourceHash;
         rc.Stale = rc.MissingMembers > 0 || hashMismatch;
 
         result.TotalMissingMembers += rc.MissingMembers;

@@ -1,16 +1,15 @@
 #include "Inspectors/MaterialInspector.h"
 
 #include "InspectorRegistry.h"
-#include "Inspectors/DeclaredPropertyRowModel.h"
 #include "Inspectors/InspectorColorSwatchRow.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector4.h"
 #include "Platform/SystemMetrics.h"
 #include "UI/InspectorSection.h"
 #include "Input/InputSystem.h"
 
 #include "Assets/MaterialAsset.h"
-#include "Assets/MaterialXImport.h"
 #include "Assets/ShaderProgramAsset.h"
 #include "Logger/Logger.h"
 
@@ -19,11 +18,12 @@
 #include "Core/Engine.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialCompiler.h"
-#include "Engine/Rendering/MaterialDeformationMargins.h"
-#include "Engine/Rendering/MaterialVertexAnimation.h"
+#include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "FileSystem/FileSystem.h"
 #include "Platform/Shell.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoRedo/History/HistoryValueFormatter.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "VCSIntegration/IVCSIntegration.h"
 
@@ -37,13 +37,15 @@
 #include "Rendering/Materials/Shader/ShaderMetaValidation.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/ShaderGraph/SgPropertyBinding.h"
+#include "Serialization/JsonTextEdit.h"
 
 #include "Editor/EditorPaths.h"
 #include "Editor/Entities/EntityMaterialTextureAssign.h"
 #include "Editor/Materials/EmissiveMapAssignment.h"
+#include "Editor/Materials/MaterialBlendMode.h"
+#include "Editor/Materials/MaterialFile.h"
 #include "Editor/Materials/MaterialRows.h"
 #include "Editor/Materials/MaterialRuntimeTextures.h"
-#include "Editor/Materials/MaterialUndoSnapshot.h"
 #include "Panels/ShaderErrors/ShaderErrorRows.h"
 
 #include "UI/Controls/Button.h"
@@ -58,8 +60,9 @@
 #include "UI/Controls/Foldout.h"
 #include "UI/MaterialTexturePreviewHost.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "Inspectors/LiveMaterialInspector.h"
 #include "Inspectors/MaterialInspectorSections.h"
-#include "Inspectors/UndeclaredKeysNotice.h"
+#include "Inspectors/MaterialKeyNotices/UndeclaredKeysNotice.h"
 #include "Panels/ColorPicker.h"
 #include "UI/StyleProperties.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
@@ -74,10 +77,11 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <sstream>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -210,49 +214,6 @@ static void UpdateMaterialIconTint(UIElement* root, MaterialAsset* mat)
     }
 }
 
-// The two read-only rows under Vertex Modifier: what the material's modifier
-// changes, and the culling envelope it declares with the margin the GPU culling
-// widens its instances by now. Neither is editable: both follow from the shader.
-// A margin of zero for a deforming material carries its reason as the tooltip,
-// the message that states the fix. A modifier that writes the whole vertex
-// output belongs to a draw path that culls its own geometry, so a missing
-// envelope is not a problem there and its row is not shown.
-static void AddDeformationRows(UIElement* content, const Engine::Renderer::Material& runtime)
-{
-    namespace R = Rendering;
-    if (!Engine::Renderer::MaterialDeformsVertices(runtime))
-        return;
-    const bool fullOutput =
-        R::HasKeyword(runtime.GetVariantKey().materialKeywords, R::MaterialKeyword::HasVertexOutputMod);
-    UIElement* formRow = InspectorUI::AddRow(content);
-    InspectorUI::AddLabel(formRow, "Deformation");
-    if (fullOutput)
-        InspectorUI::AddLabel(formRow, "Writes the vertex output",
-                              "The vertex modifier writes the whole vertex output. The draw path it belongs "
-                              "to culls its own geometry, so the deformation envelope is optional.");
-    else
-        InspectorUI::AddLabel(formRow, "Moves vertex positions",
-                              "The vertex modifier moves each vertex position. Culling widens the bounds of "
-                              "its instances by the deformation envelope the modifier declares.");
-
-    const R::DeformationEnvelopeDeclaration& envelope = runtime.GetDeformationEnvelope();
-    if (!envelope.Declared && fullOutput)
-        return;
-    const Engine::Renderer::DeformationMargin margin = Engine::Renderer::ResolveDeformationMargin(runtime);
-    std::string text;
-    if (!envelope.Declared)
-        text = "Not declared: culling bounds are not widened for this deformation";
-    else if (!margin.Problem.empty())
-        text = "Not usable: culling margin 0 m";
-    else if (envelope.ScaledBy.empty())
-        text = std::format("{:g} m", envelope.Meters);
-    else
-        text = std::format("{:g} m × {} = {:g} m", envelope.Meters, envelope.ScaledBy, margin.Meters);
-    UIElement* envelopeRow = InspectorUI::AddRow(content);
-    InspectorUI::AddLabel(envelopeRow, "Deformation Envelope");
-    InspectorUI::AddLabel(envelopeRow, text, margin.Problem.empty() ? nullptr : margin.Problem.c_str());
-}
-
 // ============================================================================
 // Lighting model
 // ============================================================================
@@ -273,46 +234,19 @@ static int LightingModelDropdownIndex(const std::string& lightingModel)
 // Serialization (v3)
 // ============================================================================
 
-static void SaveDocToDisk(MaterialAsset* asset, const MaterialDocument& doc)
+// Writes the edit from the asset's loaded document to `doc` into the file. False when the write
+// fails; the writer has logged it.
+static bool SaveDocToDisk(MaterialAsset* asset, const MaterialDocument& doc)
 {
-    if (!asset)
-        return;
-
-    bool wrote = false;
-    try
-    {
-        const std::filesystem::path path = asset->GetPath();
-        // Imported (MaterialX) materials round-trip their supported properties back into the .mtlx
-        // in its own format — never overwrite a .mtlx source with engine JSON.
-        if (doc.shaderLocked && LowerCaseExtension(path) == ".mtlx")
-        {
-            wrote = WriteMaterialX(path.string(), doc);
-        }
-        else
-        {
-            // Path-aware save: back-fills [path,guid] companions so the material
-            // survives the asset-identity flip.
-            std::ofstream out(path, std::ios::binary);
-            if (!out.is_open())
-            {
-                return;
-            }
-            out << GameEngine::Editor::SerializeMaterialDocumentForSave(doc);
-            wrote = true;
-        }
-    }
-    catch (...)
-    {
-    }
+    if (!asset || !Editor::MaterialRows::WriteMaterialEdit(*asset, doc))
+        return false;
 
     // Wake the VCS poll so the panel reflects the edit. The poll thread's
     // cooldown absorbs slider-drag bursts, so a flurry of calls collapses
     // into at most two polls (leading + trailing).
-    if (wrote)
-    {
-        if (auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration())
-            vcs->RefreshStatus();
-    }
+    if (auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration())
+        vcs->RefreshStatus();
+    return true;
 }
 
 // ============================================================================
@@ -358,17 +292,18 @@ static void RequestRebuild(UIElement* root, MaterialAsset* mat, OpenColorPickerW
     root->PostAction(std::move(action));
 }
 
-// Save doc to disk, reload asset, and invalidate compile cache.
+// Save doc to disk, reload asset, and invalidate compile cache. The runtime material takes the
+// reloaded document, so the viewport shows what the file holds, saved or not.
 static void SaveAndInvalidate(MaterialAsset* mat, const MaterialDocument& doc)
 {
-    SaveDocToDisk(mat, doc);
+    (void)SaveDocToDisk(mat, doc);
     if (!mat)
         return;
     (void)mat->Reload();
     if (auto* rs = EngineCore::GetInstance().GetRenderServices())
     {
         rs->Materials().Compiler().Clear(mat->GetGUID());
-        rs->RegisterAndPrewarmMaterial(mat->GetGUID(), doc);
+        rs->RegisterAndPrewarmMaterial(mat->GetGUID(), mat->GetDocument());
     }
 }
 
@@ -490,56 +425,162 @@ static void PushAllTextureTransformsToRuntime(MaterialAsset* mat)
     Editor::MaterialRuntimeTextures::ApplyTextureTransforms(mat->GetDocument(), *rtMat);
 }
 
-// Build a SnapshotTarget for undo/redo over a MaterialAsset's JSON on disk.
-// Capture: serializes the current document to JSON bytes.
-// Apply:   writes bytes back to disk, reloads the asset, then re-pushes
-//          texture transforms live to the runtime Material so the viewport
-//          reflects the reverted state immediately.
-static Editor::UndoRedoService::SnapshotTarget MakeMaterialSnapshotTarget(MaterialAsset* mat,
-                                                                           const std::string& label)
+// What a material undo step holds: the material, and the row that made the step. An empty row title
+// names the step by the fields it changes.
+struct MaterialStep
 {
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.debugLabel = label;
+    MaterialAsset* Material = nullptr;
+    std::string RowTitle;
+};
 
-    // The file as it is on disk, not the loaded document: the document carries the defaults
-    // filled in at load, which undo would otherwise write into the author's file.
-    target.Capture = [mat](Editor::UndoRedoService::SnapshotTarget::Snapshot& outSnapshot) -> bool
+// Undo and redo write the material's file back, so every live inspector of the material is rebuilt.
+// A forward edit makes no replay: it rebuilds only its own inspector.
+static void RebuildAfterReplay(const MaterialStep& step, Editor::EditChangeKind kind)
+{
+    if (kind == Editor::EditChangeKind::UndoRedo)
+        LiveMaterialInspector::RebuildAll(step.Material);
+}
+
+// The file as it is on disk, not the loaded document: the document carries the defaults
+// filled in at load, which undo would otherwise write into the author's file.
+static bool CaptureMaterialFile(const MaterialStep& step,
+                                Editor::UndoRedoService::SnapshotTarget::Snapshot& outSnapshot)
+{
+    return step.Material && Editor::MaterialRows::ReadMaterialFileSnapshot(step.Material->GetPath(), outSnapshot);
+}
+
+using Editor::MaterialRows::kMaterialWriteFix;
+
+// The material file's name as it is spelled on disk; the asset path is a case-folded lookup key.
+static std::string MaterialFileName(const MaterialAsset& mat)
+{
+    return mat.GetName() + mat.GetPath().extension().string();
+}
+
+// Writes the file, reloads the asset and pushes its textures to the runtime material, so the viewport
+// shows the file's state at once. False when the write fails; the file is then as it was.
+static bool WriteMaterialFileAndRefresh(MaterialAsset* mat,
+                                        const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
+{
+    if (!mat)
+        return false;
+    try
     {
-        return mat && Editor::MaterialRows::ReadMaterialFileSnapshot(mat->GetPath(), outSnapshot);
-    };
-
-    target.Apply = [mat](const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot) -> bool
+        const std::string_view bytes(reinterpret_cast<const char*>(snapshot.data()), snapshot.size());
+        if (!FileSystem::ReplaceFileContents(mat->GetPath(), bytes))
+            return false;
+    }
+    catch (...)
     {
-        if (!mat)
-            return false;
-        try
-        {
-            std::ofstream out(mat->GetPath(), std::ios::binary);
-            if (!out.is_open())
-                return false;
-            if (!snapshot.empty())
-                out.write(reinterpret_cast<const char*>(snapshot.data()),
-                          static_cast<std::streamsize>(snapshot.size()));
-        }
-        catch (...)
-        {
-            return false;
-        }
+        return false;
+    }
 
-        (void)mat->Reload();
-        PushAllTextureTransformsToRuntime(mat);
-        if (auto* rs = EngineCore::GetInstance().GetRenderServices())
-        {
-            rs->Materials().Compiler().Clear(mat->GetGUID());
-            rs->RegisterAndPrewarmMaterial(mat->GetGUID(), mat->GetDocument());
-        }
-        PushRuntimeMaterialTextureBindings(mat);
-        if (auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration())
-            vcs->RefreshStatus();
+    (void)mat->Reload();
+    PushAllTextureTransformsToRuntime(mat);
+    if (auto* rs = EngineCore::GetInstance().GetRenderServices())
+    {
+        rs->Materials().Compiler().Clear(mat->GetGUID());
+        rs->RegisterAndPrewarmMaterial(mat->GetGUID(), mat->GetDocument());
+    }
+    PushRuntimeMaterialTextureBindings(mat);
+    if (auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration())
+        vcs->RefreshStatus();
+    return true;
+}
+
+// Undo and redo write the file back through here. A failed write is logged, and the undo service then
+// keeps the current step.
+static bool ApplyMaterialFile(const MaterialStep& step,
+                              const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
+{
+    if (WriteMaterialFileAndRefresh(step.Material, snapshot))
         return true;
-    };
+    if (step.Material)
+        Logger::Log::Error("Material: {} could not be written back. It is unchanged. {}",
+                           MaterialFileName(*step.Material), kMaterialWriteFix);
+    return false;
+}
 
-    return target;
+// Writes the imported material as an editable .material beside its source, with the shader unlocked.
+// The new asset is shown only when the file is written; a failed write is logged.
+static void ConvertToMaterialFile(MaterialAsset* mat, const PingAssetFn& pingAsset)
+{
+    MaterialDocument document = mat->GetDocument();
+    document.shaderLocked = false;
+    std::filesystem::path destination = mat->GetPath();
+    destination.replace_extension(".material");
+    bool wrote = false;
+    try
+    {
+        wrote = FileSystem::ReplaceFileContents(destination, SerializeMaterialDocument(document).dump(2));
+    }
+    catch (...)
+    {
+    }
+    if (!wrote)
+        Logger::Log::Error("Convert to .material: {} could not be written. {}", mat->GetName() + ".material",
+                           kMaterialWriteFix);
+    else if (pingAsset)
+        pingAsset(destination);
+}
+
+// The values a step changes, read from the two file snapshots, for the Undo History row.
+static std::string DescribeMaterialFile(const MaterialStep& step,
+                                        const Editor::UndoRedoService::SnapshotTarget::Snapshot& before,
+                                        const Editor::UndoRedoService::SnapshotTarget::Snapshot& after)
+{
+    return step.Material
+        ? Editor::HistoryValueFormatter::DescribeMaterial(before, after, step.Material->GetPath())
+        : std::string{};
+}
+
+// "Paint: Roughness": the material's name as it is spelled and the fields the step changes. A row that
+// writes several fields for one choice names the step itself ("Paint: Blend").
+static std::string TitleMaterialFile(const MaterialStep& step,
+                                     const Editor::UndoRedoService::SnapshotTarget::Snapshot& before,
+                                     const Editor::UndoRedoService::SnapshotTarget::Snapshot& after)
+{
+    const MaterialAsset* mat = step.Material;
+    if (!mat)
+        return {};
+    if (!step.RowTitle.empty())
+        return Editor::HistoryValueFormatter::Title(mat->GetName(), std::span<const std::string>(&step.RowTitle, 1));
+    const std::vector<std::string> fields =
+        Editor::HistoryValueFormatter::ChangedMaterialFields(before, after, mat->GetPath());
+    return Editor::HistoryValueFormatter::Title(mat->GetName(), fields);
+}
+
+// The undo target of an edit of `mat`. `rowTitle` names the step for a row that writes several
+// fields at once; empty names it by the fields that change.
+static Editor::UndoRedoService::SnapshotTarget MakeMaterialSnapshotTarget(MaterialAsset* mat,
+                                                                          std::string rowTitle = {})
+{
+    return Editor::UndoRedoService::SnapshotTarget(MaterialStep{mat, std::move(rowTitle)}, &CaptureMaterialFile,
+                                                   &ApplyMaterialFile, &RebuildAfterReplay, &DescribeMaterialFile,
+                                                   nullptr, &TitleMaterialFile);
+}
+
+// Writes `doc` into the material file as one undo step named `stepName`, then rebuilds the inspector.
+// `rowTitle` names the step in the history; empty names it by the fields that change. Without an
+// undo service the edit is written with no step.
+static void SaveAsOneUndoStep(UIElement* root, MaterialAsset* mat, const MaterialDocument& doc,
+                              const std::string& stepName, const std::string& rowTitle,
+                              OpenColorPickerWindowFn openPicker, Editor::UndoRedoService* undo, bool inlineEmbed,
+                              OpenAssetFn openAsset)
+{
+    if (undo)
+    {
+        Editor::UndoRedoService::InteractiveEdit edit =
+            undo->BeginInteractiveEdit(stepName, MakeMaterialSnapshotTarget(mat, rowTitle));
+        if (edit)
+        {
+            SaveAndInvalidate(mat, doc);
+            edit.Commit();
+            RequestRebuild(root, mat, openPicker, {}, undo, inlineEmbed, openAsset);
+            return;
+        }
+    }
+    SaveReloadRebuild(root, mat, doc, openPicker, {}, undo, inlineEmbed, openAsset);
 }
 
 // Default seeding lives on MaterialDocument (FillMissingStandardPBRDefaults) so the
@@ -855,10 +896,10 @@ static InspectorDrag::SliderWithFloatValueRow AddMaterialSliderRow(
     using OptEdit = std::optional<Editor::UndoRedoService::InteractiveEdit>;
     auto activeEdit = std::make_shared<OptEdit>();
     auto beginEditIfNeeded = [undo, mat, activeEdit, propKey]() {
-        if (!undo || !mat || !activeEdit || activeEdit->has_value())
+        if (!undo || !mat || !activeEdit || (activeEdit->has_value() && activeEdit->value()))
             return;
         activeEdit->emplace(
-            undo->BeginInteractiveEdit(std::string("Material ") + propKey, MakeMaterialSnapshotTarget(mat, propKey)));
+            undo->BeginInteractiveEdit(std::string("Material ") + propKey, MakeMaterialSnapshotTarget(mat)));
     };
 
     // One clamp for both controls; each edit mirrors into its twin without
@@ -922,20 +963,7 @@ static Toggle* AddMaterialToggleRow(UIElement* parent, const std::string& labelT
                     d.properties["hexRotation"] = 1.0f;
             }
 
-            if (undo)
-            {
-                Editor::UndoRedoService::InteractiveEdit edit =
-                    undo->BeginInteractiveEdit(std::string("Material ") + propKey,
-                                               MakeMaterialSnapshotTarget(mat, propKey));
-                if (edit)
-                {
-                    SaveAndInvalidate(mat, d);
-                    edit.Commit();
-                    RequestRebuild(root, mat, openPicker, {}, undo, inlineEmbed, openAsset);
-                    return;
-                }
-            }
-            SaveReloadRebuild(root, mat, d, openPicker, {}, undo, inlineEmbed, openAsset);
+            SaveAsOneUndoStep(root, mat, d, "Material " + propKey, {}, openPicker, undo, inlineEmbed, openAsset);
         }, tooltip);
 }
 
@@ -947,19 +975,98 @@ static void CommitPatternSymmetry(UIElement* root, MaterialAsset* mat, MaterialP
 {
     MaterialDocument d = mat->GetDocument();
     d.patternSymmetry = symmetry;
-    if (undo)
+    SaveAsOneUndoStep(root, mat, d, "Material patternSymmetry", {}, openPicker, undo, inlineEmbed, openAsset);
+}
+
+// Writes the Blend row's pick into the material file as one undo step: the mode's `blend` block and
+// Alpha Mode Blend. A pick that changes nothing (Custom, or the mode the material has) writes nothing.
+static void CommitBlendMode(UIElement* root, MaterialAsset* mat, Editor::MaterialRows::MaterialBlendMode mode,
+                            OpenColorPickerWindowFn openPicker, Editor::UndoRedoService* undo, bool inlineEmbed,
+                            OpenAssetFn openAsset)
+{
+    MaterialDocument d = mat->GetDocument();
+    if (Editor::MaterialRows::ApplyBlendMode(d, mode))
+        SaveAsOneUndoStep(root, mat, d, "Material blend", "Blend", openPicker, undo, inlineEmbed, openAsset);
+}
+
+// The undo step of Remove Unused Values, in the history row as "Paint: Remove Unused Values".
+static constexpr const char* kRemoveUnusedValuesStep = "Remove Unused Values";
+
+static std::string TitleRemoveUnusedValues(const MaterialStep& step,
+                                           const Editor::UndoRedoService::SnapshotTarget::Snapshot&,
+                                           const Editor::UndoRedoService::SnapshotTarget::Snapshot&)
+{
+    if (!step.Material)
+        return {};
+    const std::string stepName = kRemoveUnusedValuesStep;
+    // GetName is the file's name as it is spelled; the path is a case-folded lookup key.
+    return Editor::HistoryValueFormatter::Title(step.Material->GetName(),
+                                                std::span<const std::string>(&stepName, 1));
+}
+
+// The fix for a refused Remove Unused Values. Only a file that is not valid JSON is told to fix its JSON.
+static std::string RemoveUnusedValuesFix(const Serialization::JsonTextEditResult& refused)
+{
+    switch (refused.Refusal)
     {
-        Editor::UndoRedoService::InteractiveEdit edit =
-            undo->BeginInteractiveEdit("Material patternSymmetry", MakeMaterialSnapshotTarget(mat, "patternSymmetry"));
-        if (edit)
-        {
-            SaveAndInvalidate(mat, d);
-            edit.Commit();
-            RequestRebuild(root, mat, openPicker, {}, undo, inlineEmbed, openAsset);
-            return;
-        }
+    case Serialization::JsonTextRefusal::KeyWrittenTwice:
+        return "Remove one of the two in a text editor, then try again.";
+    case Serialization::JsonTextRefusal::TooDeep:
+        return std::format("Nest the file's objects and arrays at most {} levels deep in a text editor, then try "
+                           "again.",
+                           Serialization::kEditNestingLimit);
+    case Serialization::JsonTextRefusal::ResultDiffers:
+        return "Remove the values in a text editor.";
+    case Serialization::JsonTextRefusal::NotJson:
+        if (!refused.ParseError.empty())
+            return "Fix the file's JSON in a text editor, then try again.";
+        break;
+    case Serialization::JsonTextRefusal::None:
+    case Serialization::JsonTextRefusal::ObjectMissing:
+    case Serialization::JsonTextRefusal::NotAnObject:
+        break;
     }
-    SaveReloadRebuild(root, mat, d, openPicker, {}, undo, inlineEmbed, openAsset);
+    return "Fix the file in a text editor, then try again.";
+}
+
+// Removes `keys`, the values the shader does not use, from the material file as it is on disk now,
+// as one undo step: every other byte of the file stays. A file that cannot be read, cut or written
+// is logged with its fix and records no step.
+static void CommitRemoveUnusedValues(UIElement* root, MaterialAsset* mat, const std::vector<std::string>& keys,
+                                     OpenColorPickerWindowFn openPicker, Editor::UndoRedoService* undo,
+                                     bool inlineEmbed, OpenAssetFn openAsset)
+{
+    Editor::UndoRedoService::SnapshotTarget::Snapshot file;
+    if (!Editor::MaterialRows::ReadMaterialFileSnapshot(mat->GetPath(), file))
+    {
+        Logger::Log::Error("Remove Unused Values: {} could not be read. It is unchanged. Check that the file "
+                           "exists, that it can be read, and that no other program holds it, then try again.",
+                           MaterialFileName(*mat));
+        return;
+    }
+    const std::vector<std::string> objectPath{"properties"};
+    const Serialization::JsonTextEditResult removed = Serialization::RemoveObjectMembers(
+        std::string_view(reinterpret_cast<const char*>(file.data()), file.size()), objectPath, keys);
+    if (!removed)
+    {
+        Logger::Log::Error("Remove Unused Values: {} is unchanged, because {}. {}", MaterialFileName(*mat),
+                           Serialization::DescribeRefusal(removed), RemoveUnusedValuesFix(removed));
+        return;
+    }
+    Editor::UndoRedoService::InteractiveEdit edit;
+    if (undo)
+        edit = undo->BeginInteractiveEdit(
+            kRemoveUnusedValuesStep,
+            Editor::UndoRedoService::SnapshotTarget(MaterialStep{mat, {}}, &CaptureMaterialFile, &ApplyMaterialFile,
+                                                    &RebuildAfterReplay, &DescribeMaterialFile, nullptr,
+                                                    &TitleRemoveUnusedValues));
+    // A failed write leaves the file as it was, so the edit records no step.
+    if (!WriteMaterialFileAndRefresh(
+            mat, Editor::UndoRedoService::SnapshotTarget::Snapshot(removed.Text.begin(), removed.Text.end())))
+        Logger::Log::Error("Remove Unused Values: {} could not be written. It is unchanged. {}", MaterialFileName(*mat),
+                           kMaterialWriteFix);
+    edit.Commit();
+    RequestRebuild(root, mat, openPicker, {}, undo, inlineEmbed, openAsset);
 }
 
 // How the document's surface takes its textures, decided from the document as it stands by the rule
@@ -1008,7 +1115,7 @@ static void AddHeightMapRows(UIElement* content, const MaterialDocument& doc,
 
 // N float fields on one row for vec2/vec3/vec4 properties.
 static void AddDeclaredVectorRow(UIElement* parent, const Rendering::ShaderProperty& p,
-                                 const std::array<float, 4>& value, UIElement* root, MaterialAsset* mat,
+                                 const Mathematics::Vector4& value, UIElement* root, MaterialAsset* mat,
                                  OpenColorPickerWindowFn openPicker, bool inlineEmbed,
                                  OpenAssetFn openAsset)
 {
@@ -1059,7 +1166,7 @@ static void AddDeclaredPropertyRows(UIElement* content, const Rendering::ShaderP
     {
         if (p.Hidden || !p.HasLane)
             continue; // hidden, or an adapter constant nothing stores
-        if (!Editor::EvaluateVisibleIf(p.VisibleIf, table, doc))
+        if (!Rendering::EvaluateVisibleIf(p.VisibleIf, table, doc))
             continue;
 
         UIElement* parent = content;
@@ -1076,8 +1183,8 @@ static void AddDeclaredPropertyRows(UIElement* content, const Rendering::ShaderP
             parent = it->second;
         }
 
-        std::array<float, 4> value{};
-        Editor::ReadDeclaredValue(doc, p, value);
+        Mathematics::Vector4 value;
+        Rendering::ReadDeclaredValue(doc.properties, p, value);
         const std::string key = p.Name;
         const char* tooltip = p.Tooltip.empty() ? nullptr : p.Tooltip.c_str();
 
@@ -1138,7 +1245,7 @@ static void AddDeclaredPropertyRows(UIElement* content, const Rendering::ShaderP
             break;
         case Rendering::ShaderPropertyType::Color:
         {
-            const std::vector<float> color(value.begin(), value.begin() + p.ComponentCount());
+            const std::vector<float> color(value.v, value.v + p.ComponentCount());
             AddColorSwatchRow(parent, p.DisplayName, color, root, mat, key, openPicker, inlineEmbed,
                               openAsset, p.Hdr, tooltip);
             break;
@@ -1151,12 +1258,8 @@ static void AddDeclaredPropertyRows(UIElement* content, const Rendering::ShaderP
         }
     }
 
-    // Keys the document authors that reach no lane store nothing on the GPU;
-    // say so — an unknown key with the nearest declared name, a key matching a
-    // laneless declaration (an adapter constant) with the declare-it fix-it.
-    // The StandardPBR parse-time fill still seeds the built-in key set into
-    // every document, so those keys are not reported here until that fill goes
-    // with the engine surfaces.
+    // A document key that reaches no lane stores nothing on the GPU: one notice names the values in
+    // the file that the shader ignores (Rendering::FindIgnoredMaterialKeys), one the unknown keys.
     std::vector<std::string> declaredNames;
     for (const Rendering::ShaderProperty& p : table.Properties)
         if (p.HasLane)
@@ -1169,7 +1272,20 @@ static void AddDeclaredPropertyRows(UIElement* content, const Rendering::ShaderP
             continue;
         unknown.push_back(key);
     }
-    Editor::AddUndeclaredKeysNotice(content, unknown, declaredNames, &table);
+    const std::vector<const Rendering::ShaderProperty*> ignored = Editor::IgnoredKeysInFile(
+        Rendering::FindIgnoredMaterialKeys(table.Properties, doc.properties,
+                                           Engine::Renderer::DeriveBaseVariantKey(doc).materialKeywords),
+        Editor::MaterialRows::ReadMaterialFilePropertyKeys(mat->GetPath()));
+    std::vector<std::string> ignoredKeys;
+    for (const Rendering::ShaderProperty* property : ignored)
+        ignoredKeys.push_back(property->Name);
+    Editor::AddIgnoredKeysNotice(content, ignored, doc.properties, doc.surfaceShader,
+                                 MaterialFileName(*mat),
+                                 [root, mat, ignoredKeys, openPicker, undo, inlineEmbed, openAsset]() {
+                                     CommitRemoveUnusedValues(root, mat, ignoredKeys, openPicker, undo, inlineEmbed,
+                                                              openAsset);
+                                 });
+    Editor::AddUnknownKeysNotice(content, Rendering::UnknownKeyLines(unknown, declaredNames, &table));
 }
 
 // One cell of a header label drag: the field, its component index and its value at the press.
@@ -1183,7 +1299,7 @@ struct HeaderDragCell
 // Escape or another button during a header label drag: a drag that moved the two cells puts back
 // their start values and commits them.
 void CancelHeaderDrag(UIEvent& e, Label* label, bool didMove, HeaderDragCell cellA, HeaderDragCell cellB,
-                      const std::function<void(int, float)>& commitComponent)
+                      const std::function<void(int, float, int, float)>& commitComponents)
 {
     auto& state = InspectorDrag::GetDragState();
     if (state.draggingLabel != label)
@@ -1192,11 +1308,9 @@ void CancelHeaderDrag(UIEvent& e, Label* label, bool didMove, HeaderDragCell cel
     state.draggingLabel = nullptr;
     if (didMove)
     {
-        for (const HeaderDragCell& cell : {cellA, cellB})
-        {
-            cell.Field->SetValue(cell.StartValue);
-            commitComponent(cell.ComponentIndex, cell.StartValue);
-        }
+        cellA.Field->SetValue(cellA.StartValue);
+        cellB.Field->SetValue(cellB.StartValue);
+        commitComponents(cellA.ComponentIndex, cellA.StartValue, cellB.ComponentIndex, cellB.StartValue);
     }
     e.Stop();
 }
@@ -1259,6 +1373,9 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
         return;
 
     root->AddClass("material-inspector");
+    LiveMaterialInspector::Rebuild rebuild{openPicker, pingAsset, undo, inlineEmbed, openAsset,
+                                           pingAssetPreserveInspector};
+    InspectorUI::AddControl(root, std::make_unique<LiveMaterialInspector>(mat, root, std::move(rebuild)));
 
     const MaterialDocument& doc = mat->GetDocument();
     auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
@@ -1304,30 +1421,8 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
             convertBtn->AddClass("inspector-text");
             convertBtn->AddClass("material-line");
             convertBtn->SetText("Convert to .material (editable copy)");
-            convertBtn->RegisterEventHandler(kEventButtonClick, [mat, pingAsset](UIEvent&) {
-                MaterialDocument d = mat->GetDocument();
-                d.shaderLocked = false;
-                std::filesystem::path dst = mat->GetPath();
-                dst.replace_extension(".material");
-                bool wrote = false;
-                try
-                {
-                    nlohmann::json j = SerializeMaterialDocument(d);
-                    std::ofstream out(dst, std::ios::binary);
-                    if (out.is_open())
-                    {
-                        out << j.dump(2);
-                        wrote = true;
-                    }
-                }
-                catch (...)
-                {
-                }
-                if (!wrote)
-                    Logger::Log::Warning("Convert to .material: failed to write '{}'", dst.string());
-                else if (pingAsset)
-                    pingAsset(dst); // only surface the new asset once it actually exists on disk
-            });
+            convertBtn->RegisterEventHandler(kEventButtonClick,
+                                             [mat, pingAsset](UIEvent&) { ConvertToMaterialFile(mat, pingAsset); });
             content->AddChild(std::move(convertBtn));
 
             root->AddChild(std::move(section));
@@ -1350,20 +1445,7 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                 d.properties["baseColor"] = std::vector<float>{0.0f, 0.0f, 0.0f, 1.0f};
             }
             d.FillMissingStandardPBRDefaults();
-            if (undo)
-            {
-                Editor::UndoRedoService::InteractiveEdit edit =
-                    undo->BeginInteractiveEdit("Material lightingModel",
-                                               MakeMaterialSnapshotTarget(mat, "lightingModel"));
-                if (edit)
-                {
-                    SaveAndInvalidate(mat, d);
-                    edit.Commit();
-                    RequestRebuild(root, mat, openPicker, {}, undo, inlineEmbed, openAsset);
-                    return;
-                }
-            }
-            SaveReloadRebuild(root, mat, d, openPicker, {}, undo, inlineEmbed, openAsset);
+            SaveAsOneUndoStep(root, mat, d, "Material lightingModel", {}, openPicker, undo, inlineEmbed, openAsset);
         });
 
         root->AddChild(std::move(section));
@@ -1378,66 +1460,35 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
         std::unique_ptr<Foldout> section = Editor::MakeMaterialSection("Render State", true);
         UIElement* content = section->GetContentContainer();
 
-        // Alpha Mode dropdown
-        int alphaModeIdx = 0;
-        if (Editor::MaterialRows::IsLightingModelShadowOnly(doc.lightingModel)) alphaModeIdx = 1;
-        else if (doc.alphaMode == MaterialAlphaMode::Blend) alphaModeIdx = 1;
-        else if (doc.alphaMode == MaterialAlphaMode::Mask) alphaModeIdx = 2;
-
+        // The row shows the mode the material draws with. The Blend row's note names the same value.
         Dropdown* alphaDD = InspectorUI::AddDropdownRow(content, "Alpha Mode",
-            {{"Opaque", "Opaque"}, {"Blend", "Blend"}, {"Mask", "Mask"}}, alphaModeIdx);
+            {{"Opaque", "Opaque"}, {"Blend", "Blend"}, {"Mask", "Mask"}}, 0);
+        alphaDD->SetSelectedValue(MaterialAlphaModeToString(Engine::Renderer::GetEffectiveMaterialAlphaMode(doc)));
 
         alphaDD->SetOnValueChanged([root, mat, openPicker, undo, inlineEmbed, openAsset](const std::string& value) {
             MaterialDocument d = mat->GetDocument();
             d.alphaMode = Editor::MaterialRows::IsLightingModelShadowOnly(d.lightingModel)
                 ? MaterialAlphaMode::Blend
                 : MaterialAlphaModeFromString(value);
-            if (undo)
-            {
-                Editor::UndoRedoService::InteractiveEdit edit =
-                    undo->BeginInteractiveEdit("Material alphaMode",
-                                               MakeMaterialSnapshotTarget(mat, "alphaMode"));
-                if (edit)
-                {
-                    SaveAndInvalidate(mat, d);
-                    edit.Commit();
-                    RequestRebuild(root, mat, openPicker, {}, undo, inlineEmbed, openAsset);
-                    return;
-                }
-            }
-            SaveReloadRebuild(root, mat, d, openPicker, {}, undo, inlineEmbed, openAsset);
+            SaveAsOneUndoStep(root, mat, d, "Material alphaMode", {}, openPicker, undo, inlineEmbed, openAsset);
+        });
+
+        Dropdown* blendDD = Editor::AddMaterialBlendRow(content, doc);
+        blendDD->SetOnValueChanged([root, mat, openPicker, undo, inlineEmbed, openAsset](const std::string& value) {
+            if (const auto mode = Editor::MaterialRows::BlendModeFromName(value))
+                CommitBlendMode(root, mat, *mode, openPicker, undo, inlineEmbed, openAsset);
         });
 
         // Double Sided toggle
         AddMaterialToggleRow(content, "Double Sided", doc.doubleSided, root, mat, "doubleSided",
                              openPicker, undo, inlineEmbed, openAsset);
 
-        // Texture filter dropdown — controls how bound textures are sampled.
-        int filterIdx = 0;
-        if (doc.textureFilter == MaterialTextureFilter::Bilinear) filterIdx = 1;
-        else if (doc.textureFilter == MaterialTextureFilter::Point) filterIdx = 2;
-
-        Dropdown* filterDD = InspectorUI::AddDropdownRow(content, "Texture Filter",
-            {{"Trilinear", "Trilinear"}, {"Bilinear", "Bilinear"}, {"Point", "Point"}}, filterIdx);
+        Dropdown* filterDD = Editor::AddMaterialTextureFilterRow(content, doc.textureFilter);
 
         filterDD->SetOnValueChanged([root, mat, openPicker, undo, inlineEmbed, openAsset](const std::string& value) {
             MaterialDocument d = mat->GetDocument();
             d.textureFilter = MaterialTextureFilterFromString(value);
-            if (undo)
-            {
-                Editor::UndoRedoService::InteractiveEdit edit =
-                    undo->BeginInteractiveEdit("Material textureFilter",
-                                               MakeMaterialSnapshotTarget(mat, "textureFilter"));
-                if (edit)
-                {
-                    SaveAndInvalidate(mat, d);
-                    edit.Commit();
-                    RequestRebuild(root, mat, openPicker, {}, undo, inlineEmbed, openAsset);
-                    PushRuntimeMaterialTextureBindings(mat);
-                    return;
-                }
-            }
-            SaveReloadRebuild(root, mat, d, openPicker, {}, undo, inlineEmbed, openAsset);
+            SaveAsOneUndoStep(root, mat, d, "Material textureFilter", {}, openPicker, undo, inlineEmbed, openAsset);
             PushRuntimeMaterialTextureBindings(mat);
         });
 
@@ -1733,7 +1784,7 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                     continue;
                 unmappedKeys.push_back(kv.first);
             }
-            Editor::AddUndeclaredKeysNotice(content, unmappedKeys, {}, nullptr);
+            Editor::AddUnknownKeysNotice(content, Rendering::UnknownKeyLines(unmappedKeys, {}, nullptr));
         }
         bool hasCustom = false;
         for (const auto& kv : doc.properties)
@@ -1799,16 +1850,6 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                 else if (arr.size() == 3)
                 {
                     Rendering::Vector3 cur(arr[0], arr[1], arr[2]);
-                    auto row = std::make_unique<UIElement>();
-                    row->AddClass("inspector-row");
-                    UIElement* rowRaw = row.get();
-                    content->AddChild(std::move(row));
-
-                    auto label = std::make_unique<Label>();
-                    label->AddClass("inspector-label");
-                    label->SetText(propLabel);
-                    rowRaw->AddChild(std::move(label));
-
                     auto field = std::make_unique<Vector3Field>();
                     field->SetValue(cur);
                     field->SetOnValueChanged([root, mat, propKey, openPicker, inlineEmbed, openAsset](const Rendering::Vector3& v) {
@@ -1816,10 +1857,7 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                         d.properties[propKey] = std::vector<float>{v.x, v.y, v.z};
                         SaveReloadRebuild(root, mat, d, openPicker, {}, nullptr, inlineEmbed, openAsset);
                     });
-                    auto fieldContainer = std::make_unique<UIElement>();
-                    fieldContainer->AddClass("inspector-field");
-                    fieldContainer->AddChild(std::move(field));
-                    rowRaw->AddChild(std::move(fieldContainer));
+                    InspectorUI::AddVector3Row(content, propLabel, nullptr, std::move(field));
                 }
                 else
                 {
@@ -1916,7 +1954,7 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
             {
                 Editor::UndoRedoService::InteractiveEdit edit = undo->BeginInteractiveEdit(
                     std::string("Material texture (") + texName + ')',
-                    MakeMaterialSnapshotTarget(mat, texName));
+                    MakeMaterialSnapshotTarget(mat));
                 if (edit)
                 {
                     SaveAndInvalidate(mat, d);
@@ -1991,31 +2029,41 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                 UpdateRuntimeTextureTransform(mat, texName, s);
             };
 
-            auto commitComponent = [mat, texName, editPtr](int idx, float v) {
+            // Writes two components to the document and records the open edit once: a header drag that
+            // writes both axes is one step.
+            auto commitComponentTwo = [mat, texName, editPtr](int indexA, float valueA, int indexB, float valueB) {
                 MaterialDocument d = mat->GetDocument();
                 auto& s = d.textureTransforms[texName];
                 if (s[0] == 0.0f && s[1] == 0.0f && s[2] == 0.0f && s[4] == 0.0f && s[5] == 0.0f && s[6] == 0.0f)
                     s = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-                s[idx] = v;
+                s[indexA] = valueA;
+                s[indexB] = valueB;
                 const std::array<float, 8> newSt = s;
 
-                SaveDocToDisk(mat, d);
+                const bool saved = SaveDocToDisk(mat, d);
                 (void)mat->Reload();
-                UpdateRuntimeTextureTransform(mat, texName, newSt);
+                if (saved)
+                    UpdateRuntimeTextureTransform(mat, texName, newSt);
+                else
+                    PushAllTextureTransformsToRuntime(mat);
 
-                if (editPtr && editPtr->has_value() && editPtr->value())
+                if (editPtr && editPtr->has_value())
                 {
-                    editPtr->value().Commit();
+                    if (editPtr->value())
+                        editPtr->value().Commit();
                     editPtr->reset();
                 }
+            };
+            auto commitComponent = [commitComponentTwo](int index, float value) {
+                commitComponentTwo(index, value, index, value);
             };
 
             auto beginEditIfNeeded = [mat, editPtr, undo](const std::string& label) {
                 if (!undo || !editPtr)
                     return;
-                if (editPtr->has_value())
+                if (editPtr->has_value() && editPtr->value())
                     return;
-                editPtr->emplace(undo->BeginInteractiveEdit(label, MakeMaterialSnapshotTarget(mat, label)));
+                editPtr->emplace(undo->BeginInteractiveEdit(label, MakeMaterialSnapshotTarget(mat)));
             };
 
             // Build the 2x2 grid container.
@@ -2100,7 +2148,7 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
             // Drag-and-double-click on a header label scrubs/resets two cells
             // together. snapToWhole rounds to integers unless Alt is held, used
             // for the Tiling column header (whole-number tilings are typical).
-            auto setupHeaderDrag = [previewComponentTwo, commitComponent, beginEditIfNeeded](
+            auto setupHeaderDrag = [previewComponentTwo, commitComponentTwo, beginEditIfNeeded](
                 Label* label, FloatField* fA, FloatField* fB,
                 int idxA, int idxB, float defaultA, float defaultB,
                 std::string editLabel, bool snapToWhole)
@@ -2108,6 +2156,12 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                 if (!label || !fA || !fB)
                     return;
                 label->Style().Set(Style::Cursor, CursorStyle::ColResize);
+
+                auto commitHeaderComponents = [beginEditIfNeeded, commitComponentTwo, editLabel](
+                                                  int indexA, float valueA, int indexB, float valueB) {
+                    beginEditIfNeeded(editLabel);
+                    commitComponentTwo(indexA, valueA, indexB, valueB);
+                };
 
                 auto startA = std::make_shared<float>(0.0f);
                 auto startB = std::make_shared<float>(0.0f);
@@ -2117,7 +2171,7 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                 label->RegisterEventHandler(kEventMouseDown,
                     [label, fA, fB, startA, startB, didMove, lastClick,
                      defaultA, defaultB, idxA, idxB,
-                     beginEditIfNeeded, commitComponent, editLabel](UIEvent& e) {
+                     commitHeaderComponents](UIEvent& e) {
                     if (e.Button != 0)
                         return;
                     auto& state = InspectorDrag::GetDragState();
@@ -2127,11 +2181,9 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                     auto now = std::chrono::steady_clock::now();
                     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - *lastClick);
                     if (lastClick->time_since_epoch().count() != 0 && elapsed < GameEngine::Platform::GetDoubleClickInterval()) {
-                        beginEditIfNeeded(editLabel);
                         fA->SetValue(defaultA);
                         fB->SetValue(defaultB);
-                        commitComponent(idxA, defaultA);
-                        commitComponent(idxB, defaultB);
+                        commitHeaderComponents(idxA, defaultA, idxB, defaultB);
                         *lastClick = {};
                         e.Stop();
                         return;
@@ -2173,22 +2225,21 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
                 });
 
                 label->RegisterEventHandler(kEventMouseUp,
-                    [label, fA, fB, didMove, idxA, idxB, commitComponent](UIEvent& e) {
+                    [label, fA, fB, didMove, idxA, idxB, commitHeaderComponents](UIEvent& e) {
                     auto& state = InspectorDrag::GetDragState();
                     if (state.draggingLabel != label || e.Button != 0)
                         return;
                     InspectorDrag::SetLabelDragHighlight(label, false);
                     state.draggingLabel = nullptr;
-                    if (*didMove) {
-                        commitComponent(idxA, fA->GetValue());
-                        commitComponent(idxB, fB->GetValue());
-                    }
+                    if (*didMove)
+                        commitHeaderComponents(idxA, fA->GetValue(), idxB, fB->GetValue());
                     e.Stop();
                 });
 
                 label->RegisterEventHandler(kEventMouseCancel,
-                    [label, fA, fB, startA, startB, didMove, idxA, idxB, commitComponent](UIEvent& e) {
-                    CancelHeaderDrag(e, label, *didMove, {fA, idxA, *startA}, {fB, idxB, *startB}, commitComponent);
+                    [label, fA, fB, startA, startB, didMove, idxA, idxB, commitHeaderComponents](UIEvent& e) {
+                    CancelHeaderDrag(e, label, *didMove, {fA, idxA, *startA}, {fB, idxB, *startB},
+                                     commitHeaderComponents);
                 });
             };
 
@@ -2516,7 +2567,7 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
             });
         if (auto* rs = EngineCore::GetInstance().GetRenderServices())
             if (const Engine::Renderer::Material* runtime = rs->Materials().Registry().Find(mat->GetGUID()))
-                AddDeformationRows(content, *runtime);
+                Editor::AddMaterialDeformationRows(content, *runtime);
 
         root->AddChild(std::move(section));
     }
@@ -2597,11 +2648,12 @@ void BuildMaterialInspectorUI(UIElement* root, MaterialAsset* mat, OpenColorPick
 
             // Material vs meta validation
             Rendering::MaterialValidationInput mvi{};
-            for (const auto& kv : doc.properties)
-                mvi.propertyNames.push_back(kv.first);
+            mvi.properties = doc.properties;
             for (const auto& kv : doc.textures)
                 mvi.textureNames.push_back(kv.first);
             mvi.bindings = doc.bindings;
+            mvi.materialKeywords = Engine::Renderer::DeriveBaseVariantKey(doc).materialKeywords;
+            mvi.surfaceShader = doc.surfaceShader;
 
             auto matReport = Rendering::ValidateMaterialAgainstMeta(*shaderMeta, mvi);
             if (!matReport.Issues.empty())

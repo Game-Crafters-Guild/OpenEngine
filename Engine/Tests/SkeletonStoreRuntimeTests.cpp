@@ -111,6 +111,7 @@ TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_SlotIsReused)
     auto& store = SkeletonStore::Instance();
     uint32_t rtA = store.CreateRuntime(m_SkelId);
     store.ReleaseRuntime(rtA);
+    store.ReclaimRetiredRuntimes();
 
     uint32_t rtB = store.CreateRuntime(m_SkelId);
     EXPECT_EQ(rtB, rtA); // reused same slot
@@ -120,15 +121,96 @@ TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_SlotIsReused)
     // Re-initialized to identity.
     EXPECT_EQ(runtime->CompactSkinMatrices.size(), 4u * 16u);
     EXPECT_FLOAT_EQ(runtime->CompactSkinMatrices[0], 1.0f);
+    store.ReleaseRuntime(rtB);
+    store.ReclaimRetiredRuntimes();
 }
 
 TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_DoubleFreeSafe)
 {
     auto& store = SkeletonStore::Instance();
     uint32_t rtId = store.CreateRuntime(m_SkelId);
-    store.ReleaseRuntime(rtId);
-    store.ReleaseRuntime(rtId); // should not crash or corrupt
+    EXPECT_TRUE(store.ReleaseRuntime(rtId));
+    EXPECT_FALSE(store.ReleaseRuntime(rtId)); // should not crash or corrupt
     EXPECT_EQ(store.GetRuntime(rtId), nullptr);
+    store.ReclaimRetiredRuntimes();
+}
+
+TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_DefersPaletteFreeAndSlotReuse)
+{
+    auto& store = SkeletonStore::Instance();
+    store.ReclaimRetiredRuntimes();
+    const uint32_t runtimeA = store.CreateRuntime(m_SkelId);
+    const uint64_t generationA = store.GetRuntimeGeneration(runtimeA);
+    ASSERT_NE(generationA, 0u);
+    auto* stateA = store.GetRuntime(runtimeA);
+    ASSERT_NE(stateA, nullptr);
+    ASSERT_EQ(stateA->CompactSkinMatrices.size(), 4u * 16u);
+    stateA->CompactSkinMatrices[0] = 42.0f;
+
+    EXPECT_TRUE(store.ReleaseRuntime(runtimeA));
+    EXPECT_EQ(store.GetRuntime(runtimeA), nullptr);
+    EXPECT_EQ(store.GetRuntimeSkeletonId(runtimeA), 0u);
+    EXPECT_EQ(store.GetRuntimeGeneration(runtimeA), 0u);
+    EXPECT_EQ(store.GetRuntimeRefCount(runtimeA), 0u);
+
+    // An in-flight reader holding stateA keeps its palette intact until reclaim.
+    EXPECT_EQ(stateA->CompactSkinMatrices.size(), 4u * 16u);
+    if (!stateA->CompactSkinMatrices.empty())
+        EXPECT_FLOAT_EQ(stateA->CompactSkinMatrices[0], 42.0f);
+
+    // Before reclaim, a new runtime does not reuse the retired slot.
+    const uint32_t runtimeB = store.CreateRuntime(m_SkelId);
+    EXPECT_NE(runtimeB, runtimeA);
+
+    // Reclaim clears retired palette storage and returns the slot to the free list.
+    store.ReclaimRetiredRuntimes();
+    EXPECT_TRUE(stateA->CompactSkinMatrices.empty());
+
+    const uint32_t runtimeC = store.CreateRuntime(m_SkelId);
+    EXPECT_EQ(runtimeC, runtimeA);
+    EXPECT_GT(store.GetRuntimeGeneration(runtimeC), generationA);
+    auto* stateC = store.GetRuntime(runtimeC);
+    ASSERT_NE(stateC, nullptr);
+    ASSERT_EQ(stateC->CompactSkinMatrices.size(), 4u * 16u);
+    EXPECT_FLOAT_EQ(stateC->CompactSkinMatrices[0], 1.0f);
+
+    store.ReleaseRuntime(runtimeB);
+    store.ReleaseRuntime(runtimeC);
+    store.ReclaimRetiredRuntimes();
+}
+
+TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_WithExpectedGenerationRejectsStaleGeneration)
+{
+    auto& store = SkeletonStore::Instance();
+    store.ReclaimRetiredRuntimes();
+    const uint32_t runtimeA = store.CreateRuntime(m_SkelId);
+    const uint64_t generationA = store.GetRuntimeGeneration(runtimeA);
+    ASSERT_NE(generationA, 0u);
+
+    // A mismatched generation leaves the live slot untouched.
+    EXPECT_FALSE(store.ReleaseRuntime(runtimeA, generationA + 1));
+    EXPECT_NE(store.GetRuntime(runtimeA), nullptr);
+    EXPECT_EQ(store.GetRuntimeRefCount(runtimeA), 1u);
+
+    // The matching generation retires the slot.
+    EXPECT_TRUE(store.ReleaseRuntime(runtimeA, generationA));
+    EXPECT_EQ(store.GetRuntime(runtimeA), nullptr);
+    store.ReclaimRetiredRuntimes();
+
+    // Reuse the same slot with a fresh generation; the stale generation must fail.
+    const uint32_t runtimeB = store.CreateRuntime(m_SkelId);
+    ASSERT_EQ(runtimeB, runtimeA);
+    const uint64_t generationB = store.GetRuntimeGeneration(runtimeB);
+    ASSERT_GT(generationB, generationA);
+
+    EXPECT_FALSE(store.ReleaseRuntime(runtimeA, generationA));
+    EXPECT_NE(store.GetRuntime(runtimeB), nullptr);
+    EXPECT_EQ(store.GetRuntimeRefCount(runtimeB), 1u);
+    EXPECT_EQ(store.GetRuntimeGeneration(runtimeB), generationB);
+
+    EXPECT_TRUE(store.ReleaseRuntime(runtimeB, generationB));
+    EXPECT_EQ(store.GetRuntime(runtimeB), nullptr);
+    store.ReclaimRetiredRuntimes();
 }
 
 // --- Reference counting (SkeletonStore.h ownership rule) ---
@@ -195,11 +277,14 @@ TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_ExtraReleasesDoNotUnderflow)
     uint32_t rtId = store.CreateRuntime(m_SkelId);
     store.ReleaseRuntime(rtId);
     store.ReleaseRuntime(rtId); // stray release on a freed slot
+    store.ReclaimRetiredRuntimes();
 
     uint32_t reused = store.CreateRuntime(m_SkelId);
+    EXPECT_EQ(reused, rtId);
     EXPECT_EQ(store.GetRuntimeRefCount(reused), 1u);
     store.ReleaseRuntime(reused);
     EXPECT_EQ(store.GetRuntime(reused), nullptr) << "stray release left a phantom reference behind";
+    store.ReclaimRetiredRuntimes();
 }
 
 TEST_F(SkeletonStoreRuntimeTest, CreateRuntime_FallsToBoneCountWhenSkinJointCountZero)
@@ -254,11 +339,38 @@ TEST_F(SkeletonStoreRuntimeTest, LivePaletteBoneCount_SumsAgainOnlyAfterAStoreCh
     store.Get(m_SkelId)->SkinJointCount = 6;
     EXPECT_EQ(store.GetLivePaletteBoneCount(), before + 4u);
 
-    store.JointCountsWritten();
+    store.SkeletonWritten(m_SkelId);
     EXPECT_EQ(store.GetLivePaletteBoneCount(), before + 6u);
 
     store.ReleaseRuntime(rtId);
     EXPECT_EQ(store.GetLivePaletteBoneCount(), before);
+}
+
+TEST_F(SkeletonStoreRuntimeTest, SkeletonWrittenSetsANewWriteStampOfThatSkeletonOnly)
+{
+    auto& store = SkeletonStore::Instance();
+    const uint32_t other = store.CreateSkeleton(2);
+    const uint64_t before = store.GetSkeletonWriteStamp(m_SkelId);
+    const uint64_t otherBefore = store.GetSkeletonWriteStamp(other);
+    EXPECT_NE(before, 0u);
+
+    store.SkeletonWritten(m_SkelId);
+    EXPECT_NE(store.GetSkeletonWriteStamp(m_SkelId), before);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(other), otherBefore);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(0), 0u) << "id 0 names no skeleton";
+}
+
+TEST_F(SkeletonStoreRuntimeTest, EnsureSizesSetsANewWriteStampOnlyWhenTheBoneCountChanges)
+{
+    auto& store = SkeletonStore::Instance();
+    const uint32_t boneCount = store.Get(m_SkelId)->BoneCount;
+    const uint64_t before = store.GetSkeletonWriteStamp(m_SkelId);
+
+    store.EnsureSizes(m_SkelId, boneCount);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(m_SkelId), before) << "the same count writes nothing";
+
+    store.EnsureSizes(m_SkelId, boneCount + 1);
+    EXPECT_NE(store.GetSkeletonWriteStamp(m_SkelId), before);
 }
 
 // --- Topological sort tests ---
@@ -418,9 +530,11 @@ TEST(SkeletonRuntimePaletteHistory, ReleaseRuntime_ClearsPaletteHistory)
     ASSERT_TRUE(rt->PrevAtlasPaletteValid);
 
     store.ReleaseRuntime(rtId);
+    store.ReclaimRetiredRuntimes();
 
     // Recycled slots must not hand the next occupant a stale pose history.
     const uint32_t reusedId = store.CreateRuntime(skelId);
+    EXPECT_EQ(reusedId, rtId);
     auto* reused = store.GetRuntime(reusedId);
     ASSERT_NE(reused, nullptr);
     EXPECT_FALSE(reused->PrevAtlasPaletteValid);
@@ -428,4 +542,5 @@ TEST(SkeletonRuntimePaletteHistory, ReleaseRuntime_ClearsPaletteHistory)
     EXPECT_FALSE(reused->AtlasPaletteWrittenThisFrame);
 
     store.ReleaseRuntime(reusedId);
+    store.ReclaimRetiredRuntimes();
 }

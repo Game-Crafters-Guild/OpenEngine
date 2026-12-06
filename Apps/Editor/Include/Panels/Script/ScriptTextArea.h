@@ -28,9 +28,6 @@ public:
     ScriptTextArea();
     ~ScriptTextArea() override = default;
 
-    bool OnChar(unsigned int codepoint) override;
-    void SetValue(const std::string& value) override;
-
     // Highlighting language; the panel sets it from the opened file's path.
     void SetLanguage(Editor::ScriptLanguage language);
 
@@ -99,6 +96,8 @@ public:
                         float originX, float originY, const TextAreaMetrics& met) override;
 
 protected:
+    void OnTextValueChanged() override;
+
     // Override to position fold markers
     void OnPostLayout() override;
     

@@ -12,6 +12,7 @@ namespace GameEngine
 namespace
 {
 
+// A null window moves only the UI focus and leaves the operating-system focus where it is.
 void ScheduleGameViewViewportFocus(UIManager* ui, Platform::Window* window, int remainingAttempts)
 {
     if (!ui || remainingAttempts <= 0)
@@ -66,9 +67,11 @@ void EditorApplication::EnterPlayFullscreen()
         }
     }
     main->window->SetFullscreen(true);
-    main->window->Focus();
+    Platform::Window* focusWindow = MayAskForForeground() ? main->window.get() : nullptr;
+    if (focusWindow)
+        focusWindow->Focus();
     if (main->ui)
-        ScheduleGameViewViewportFocus(main->ui.get(), main->window.get(), 8);
+        ScheduleGameViewViewportFocus(main->ui.get(), focusWindow, 8);
     m_PlayFullscreenActive = true;
     m_PlayFullscreenFocusFrames = 12;
 }
@@ -135,7 +138,8 @@ void EditorApplication::TickPlayFullscreenFocus()
         return;
     if (auto* main = m_Windows[0].get(); main && main->window && main->ui)
     {
-        main->window->Focus();
+        if (MayAskForForeground())
+            main->window->Focus();
         main->ui->SetFocusById(EditorPanelIds::GameViewViewport);
     }
     --m_PlayFullscreenFocusFrames;

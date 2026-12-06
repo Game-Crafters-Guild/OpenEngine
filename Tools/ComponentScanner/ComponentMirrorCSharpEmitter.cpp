@@ -3,7 +3,10 @@
 #include "BindingRules.h"
 #include "CSharpBindingEmitter.h"
 
+#include "Types/StringUtils.h"
+
 #include <algorithm>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine::ComponentScanner::ComponentMirrorCSharpEmitter
@@ -14,8 +17,8 @@ namespace
 // The mirrored structs and the enums of the scan, by C++ name.
 struct Names
 {
-    std::map<std::string, const MirrorStruct*> Structs;
-    std::map<std::string, const MirrorEnum*> Enums;
+    FlatMap<std::string, const MirrorStruct*> Structs;
+    FlatMap<std::string, const MirrorEnum*> Enums;
 };
 
 // The C# type of one element of a field (of the field itself when it is no array).
@@ -30,8 +33,8 @@ std::string ElementType(const MirrorField& field, const Names& names)
     case MirrorKind::WorldPosition: return "WorldPosition";
     case MirrorKind::Matrix3x3: return "Matrix3x3";
     case MirrorKind::Text: return "byte";
-    case MirrorKind::Enum: return names.Enums.at(field.TypeName)->Name;
-    case MirrorKind::Struct: return names.Structs.at(field.TypeName)->Name;
+    case MirrorKind::Enum: return BindingRules::Indexed(names.Enums, field.TypeName).Name;
+    case MirrorKind::Struct: return BindingRules::Indexed(names.Structs, field.TypeName).Name;
     }
     return {};
 }
@@ -57,19 +60,21 @@ std::string EnumSetter(const MirrorEnum& e, const std::string& label, const std:
 {
     std::vector<const ApiEnumValue*> distinct;
     for (const ApiEnumValue& value : e.Values)
-        if (std::none_of(distinct.begin(), distinct.end(), [&](const ApiEnumValue* seen) { return seen->Value == value.Value; }))
+        if (std::none_of(distinct.begin(), distinct.end(), [&value](const ApiEnumValue* seen) { return seen->Value == value.Value; }))
             distinct.push_back(&value);
-    std::string names;
-    for (std::size_t i = 0; i < distinct.size(); ++i)
-        names += std::string(i == 0 ? "" : i + 1 == distinct.size() ? " or " : ", ") + distinct[i]->Name;
+    std::vector<std::string_view> distinctNames;
+    distinctNames.reserve(distinct.size());
+    for (const ApiEnumValue* value : distinct)
+        distinctNames.push_back(value->Name);
+    const std::string names = Join(distinctNames, ", ", " or ");
 
     std::vector<std::int64_t> sorted;
     for (const ApiEnumValue* value : distinct)
         sorted.push_back(value->Value);
     std::sort(sorted.begin(), sorted.end());
     bool contiguous = !sorted.empty();
-    for (std::size_t i = 0; i < sorted.size(); ++i)
-        contiguous = contiguous && sorted[i] == static_cast<std::int64_t>(i);
+    for (std::size_t index = 0; index < sorted.size(); ++index)
+        contiguous = contiguous && sorted[index] == static_cast<std::int64_t>(index);
 
     std::string condition;
     if (contiguous)
@@ -79,9 +84,11 @@ std::string EnumSetter(const MirrorEnum& e, const std::string& label, const std:
     }
     else
     {
-        condition = "value is ";
-        for (std::size_t i = 0; i < distinct.size(); ++i)
-            condition += std::string(i == 0 ? "" : " or ") + e.Name + "." + distinct[i]->Name;
+        std::vector<std::string> patterns;
+        patterns.reserve(distinct.size());
+        for (const ApiEnumValue* value : distinct)
+            patterns.push_back(e.Name + "." + value->Name);
+        condition = "value is " + Join(patterns, " or ");
     }
     return "            set => " + privateName + " = " + condition + "\n                ? value\n"
            "                : throw new ArgumentOutOfRangeException(nameof(value), value, \"" + label + " is " + names + ".\");\n";
@@ -132,7 +139,7 @@ void EmitField(std::string& out, const MirrorStruct& owner, const MirrorField& f
         return;
     }
     out += "        public " + type + " " + member + "\n        {\n            readonly get => " + privateName + ";\n" +
-           EnumSetter(*names.Enums.at(field.TypeName), label, privateName) + "        }\n";
+           EnumSetter(BindingRules::Indexed(names.Enums, field.TypeName), label, privateName) + "        }\n";
 }
 
 void EmitStruct(std::string& out, const MirrorStruct& mirror, const Names& names)
@@ -176,20 +183,20 @@ struct File
 
 } // namespace
 
-std::map<std::string, std::string> Emit(const ComponentMirrors& mirrors)
+FlatMap<std::string, std::string> Emit(const ComponentMirrors& mirrors)
 {
     Names names;
     for (const MirrorStruct& mirror : mirrors.Structs)
-        names.Structs[mirror.CppName] = &mirror;
+        names.Structs.InsertOrAssign(mirror.CppName, &mirror);
     for (const MirrorEnum& e : mirrors.Enums)
-        names.Enums[e.CppName] = &e;
+        names.Enums.InsertOrAssign(e.CppName, &e);
 
-    std::map<std::string, File> files;
+    FlatMap<std::string, File> files;
     for (const MirrorEnum& e : mirrors.Enums)
     {
         if (e.Bound)
             continue;
-        File& file = files[MirrorCSharpFile(e.Header)];
+        File& file = files.GetOrInsert(MirrorCSharpFile(e.Header));
         file.Header = e.Header;
         EmitEnum(file.Body, e);
     }
@@ -197,12 +204,12 @@ std::map<std::string, std::string> Emit(const ComponentMirrors& mirrors)
     {
         if (!HasMirror(mirror.Class))
             continue;
-        File& file = files[MirrorCSharpFile(mirror.Header)];
+        File& file = files.GetOrInsert(MirrorCSharpFile(mirror.Header));
         file.Header = mirror.Header;
         EmitStruct(file.Body, mirror, names);
     }
 
-    std::map<std::string, std::string> result;
+    FlatMap<std::string, std::string> result;
     for (auto& [name, file] : files)
     {
         std::string text = "// <auto-generated>\n// Generated by ComponentScanner from " + file.Header +
@@ -211,7 +218,7 @@ std::map<std::string, std::string> Emit(const ComponentMirrors& mirrors)
                 "using System.Runtime.InteropServices;\n\nnamespace GameEngine.Scripting\n{\n";
         file.Body.pop_back(); // the blank line after the last type
         text += file.Body + "}\n";
-        result[name] = std::move(text);
+        result.InsertOrAssign(name, std::move(text));
     }
     return result;
 }

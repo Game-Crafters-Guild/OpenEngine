@@ -1,11 +1,13 @@
 #pragma once
 
+#include "NavigationBounds.h"
 #include "Pathfinding/PathfindingTypes.h"
+#include "Types/FlatMap.h"
 #include "Types/Types.h"
 
 #include <memory>
+#include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace JobSystem
@@ -23,12 +25,16 @@ struct NavSurfaceTile;
 namespace GameEngine::PathfindingECS
 {
 
+struct NavigationGeometrySources;
+struct NavigationMeshGeometryInput;
 struct NavigationStaticGeometry;
+template <typename InputType, typename ResultType>
+class NavigationBackgroundJob;
 struct NavigationTerrainSource;
 struct NavigationTriangles;
 
-// A carving obstacle in world metres: a vertical cylinder of Radius about (X, Z) that cuts the
-// walkable ground whose surface lies between MinY and MaxY.
+// A carving obstacle in a bake: a vertical cylinder of Radius about (X, Z) that cuts the walkable ground
+// whose surface lies between MinY and MaxY, in meters, as offsets from the bake's chart origin.
 struct NavigationCarve
 {
     float32 X = 0.0f;
@@ -45,11 +51,9 @@ struct NavigationCarve
     }
 };
 
-// The hash of a tile's content, from the inputs a bake of it reads: the terrain lattice under the
-// tile's rectangle widened by the border, and the static sources and the carves overlapping that
-// rectangle (their vertex positions and their cylinders, in any gather order). Seeded with the
-// .navsurface format version; never fed a counter, a handle or an entity id, so two sessions agree
-// on unchanged ground.
+// The hash of what a bake of a tile reads, all in the chart's frame: the terrain lattice under the tile's
+// rectangle widened by the border, and the static sources and carves overlapping it, in any gather order.
+// Seeded with the .navsurface format version and fed no counter, handle or entity id: two sessions agree.
 uint64 NavigationTileContentHash(const NavigationTriangles& lattice, const NavigationStaticGeometry& geometry,
                                  const std::vector<NavigationCarve>& carves, float32 minX, float32 minZ, float32 maxX,
                                  float32 maxZ);
@@ -61,21 +65,35 @@ uint64 NavigationTileContentHash(const NavigationTriangles& lattice, const Navig
 // differs from the one they were baked with. Given the mesh's current tiles (SkipUnchangedTiles),
 // a tile whose content hash equals the one its current tile was built with is not built again.
 //
-// Threading: the main thread snapshots a tile's terrain lattice (the terrain's heightfield is
-// main-thread data) and submits a job that owns that snapshot, a shared reference to the immutable
-// static geometry and its own result. A job touches nothing else, so a bake destroyed with jobs in
-// flight simply abandons them; their results are freed with the last reference.
+// Threading: the main thread snapshots each tile's terrain lattice. Each job owns its snapshot and its result and
+// reads shared immutable geometry; a bake destroyed with jobs in flight abandons them, and its geometry job stops
+// at its next chunk.
 class NavigationMeshBake
 {
   public:
+    // `geometry` and `carves` are in `chart`'s frame: the geometry's origin is the chart's.
     NavigationMeshBake(const Pathfinding::NavMeshSettings& settings, const Pathfinding::NavMeshChart& chart,
                        std::vector<Pathfinding::NavTileKey> tiles,
                        std::shared_ptr<const NavigationStaticGeometry> geometry,
+                       std::shared_ptr<const std::vector<NavigationCarve>> carves, uint32 terrainStride);
+    // Builds the static geometry from `sources` as one Background job on `pool`; with no pool, here.
+    // No tile is submitted before TakeGeometry takes the result. With `requiredInside`, the job keeps no
+    // geometry unless an item touches those bounds.
+    NavigationMeshBake(const Pathfinding::NavMeshSettings& settings, const Pathfinding::NavMeshChart& chart,
+                       std::vector<Pathfinding::NavTileKey> tiles, NavigationGeometrySources sources,
+                       std::optional<NavigationBounds> requiredInside, JobSystem::WorkStealingThreadPool* pool,
                        std::shared_ptr<const std::vector<NavigationCarve>> carves, uint32 terrainStride);
     ~NavigationMeshBake();
 
     NavigationMeshBake(const NavigationMeshBake&) = delete;
     NavigationMeshBake& operator=(const NavigationMeshBake&) = delete;
+
+    // True when the job's result is held: the geometry given, or taken now from its finished job. False
+    // while the job runs. Rethrows what the build threw.
+    bool TakeGeometry();
+    // The static geometry the tiles read; null until TakeGeometry returns true, and null after it when no item
+    // touched the bounds the bake requires.
+    const std::shared_ptr<const NavigationStaticGeometry>& GetGeometry() const { return m_Geometry; }
 
     // Loads the tiles the first chart of `data`'s first profile holds instead of building them.
     void UseBakedTiles(std::shared_ptr<const Pathfinding::NavSurfaceData> data);
@@ -83,11 +101,11 @@ class NavigationMeshBake
     // with: their content did not change, so a rebuild would make the same bytes.
     void SkipUnchangedTiles(const Pathfinding::DetourNavMap& mesh);
 
-    // Snapshots and submits up to `maxTiles` more tiles, in list order. With no pool the jobs run
-    // here. False when the next tile reads terrain height not on the CPU yet (AppendTerrainLattice):
-    // `outWaitPoint` is where, and the same tile is tried again on the next call.
+    // Snapshots and submits up to `maxTiles` more tiles in list order, after TakeGeometry returned true; with no
+    // pool the jobs run here. False when the next tile reads terrain height not on the CPU yet: `outWaitPoint` is
+    // where, and the next call tries that tile again.
     bool SubmitTiles(const NavigationTerrainSource& terrain, JobSystem::WorkStealingThreadPool* pool, uint32 maxTiles,
-                     Mathematics::Vector3& outWaitPoint);
+                     Mathematics::WorldPosition& outWaitPoint);
 
     // Puts every finished tile into `map`, appending each tile's key to `outApplied`. False when a
     // tile failed to build or the mesh refused it: `outFailed` and `outError` name the first, and
@@ -108,6 +126,7 @@ class NavigationMeshBake
 
   private:
     struct TileJob;
+    using GeometryJob = NavigationBackgroundJob<NavigationMeshGeometryInput, std::shared_ptr<const NavigationStaticGeometry>>;
     // The job body: reads only `job`, writes only `job`.
     static void RunTileJob(TileJob& job);
 
@@ -115,6 +134,8 @@ class NavigationMeshBake
     Pathfinding::NavMeshChart m_Chart;
     std::vector<Pathfinding::NavTileKey> m_Tiles;
     std::shared_ptr<const NavigationStaticGeometry> m_Geometry;
+    // The static geometry's build while it runs; null once taken or when the geometry was given.
+    std::unique_ptr<GeometryJob> m_GeometryJob;
     std::shared_ptr<const std::vector<NavigationCarve>> m_Carves;
     uint32 m_TerrainStride = 1;
     uint32 m_NextTile = 0;
@@ -124,10 +145,9 @@ class NavigationMeshBake
     std::vector<Pathfinding::NavTileKey> m_StaleTiles;
     // The baked data and its tiles by key; the tiles point into the data, which this keeps alive.
     std::shared_ptr<const Pathfinding::NavSurfaceData> m_BakedData;
-    std::unordered_map<Pathfinding::NavTileKey, const Pathfinding::NavSurfaceTile*, Pathfinding::NavTileKeyHash>
-        m_BakedTiles;
+    FlatMap<Pathfinding::NavTileKey, const Pathfinding::NavSurfaceTile*, Pathfinding::NavTileKeyLess> m_BakedTiles;
     // The content hashes of the mesh's current tiles at this bake's keys (SkipUnchangedTiles).
-    std::unordered_map<Pathfinding::NavTileKey, uint64, Pathfinding::NavTileKeyHash> m_CurrentHashes;
+    FlatMap<Pathfinding::NavTileKey, uint64, Pathfinding::NavTileKeyLess> m_CurrentHashes;
 };
 
 } // namespace GameEngine::PathfindingECS

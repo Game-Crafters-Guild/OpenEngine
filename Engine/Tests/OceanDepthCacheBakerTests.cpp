@@ -31,7 +31,7 @@ bool SampleGround(const GameEngine::TerrainECS::SurfaceHeightQuery& query, GameE
                   GameEngine::float32 worldZ, GameEngine::float32& outY)
 {
     GameEngine::TerrainECS::SurfaceHeightSample sample;
-    if (!query.SampleHeight(GameEngine::Mathematics::Vector3{worldX, 0.0f, worldZ},
+    if (!query.SampleHeight(GameEngine::Mathematics::WorldPosition{worldX, 0.0, worldZ},
                             GameEngine::TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
         return false;
     outY = sample.Height;
@@ -165,7 +165,7 @@ TEST_F(OceanSceneTerrainBake, CenteredComposedTerrainCoversNegativeWorldCoordina
     TerrainECS::TerrainModifierSystem modifiers;
     modifiers.Update(World, 1.f / 60);
 
-    const auto query = TerrainECS::ResolveSurfaceHeightQuery(World, Mathematics::Vector3(-120.0f, 0.0f, -160.0f));
+    const auto query = TerrainECS::ResolveSurfaceHeightQuery(World, Mathematics::WorldPosition{-120.0, 0.0, -160.0});
     float height = 0;
     ASSERT_TRUE(SampleGround(query, -120, -160, height));
     ASSERT_NEAR(height, 1, 1e-4f);
@@ -269,9 +269,9 @@ TEST_F(OceanSceneTerrainBake, APagedTiledTerrainBakesItsFinestHeightWhereItsTile
         {
             const float wx = desc.OriginX + (x + .5f) * desc.SizeX / desc.Width;
             const float wz = desc.OriginZ + (z + .5f) * desc.SizeZ / desc.Height;
-            const float u = (wx - tiled.WorldOriginX - tileSize) / tileSize;
-            const float v = (wz - tiled.WorldOriginZ) / tileSize;
-            expected[z * desc.Width + x] = desc.SeaLevel - tile->Heightfield.SampleBilinear(u, v) * kTiledHeightScale;
+            const float u = (wx - tiled.Corner().Float32X() - tileSize) / tileSize;
+            const float v = (wz - tiled.Corner().Float32Z()) / tileSize;
+            expected[z * desc.Width + x] = desc.SeaLevel - tile->Heightfield().SampleBilinear(u, v) * kTiledHeightScale;
         }
     service.UnloadTile(paged.Tiled, {1, 0});
     const Mathematics::Vector3 camera(200, 50, 200);

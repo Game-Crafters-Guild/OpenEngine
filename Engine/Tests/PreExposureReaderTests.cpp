@@ -516,7 +516,7 @@ TEST_F(PreExposureReader, FogGlowThresholdsAndKarisWeightsAreAbsolute)
                 {"fogGlowFadeStart", 0.0f}, {"fogGlowFadeEnd", 0.2f}, {"fogGlowTintR", 1.0f}, {"fogGlowTintG", 1.0f},
                 {"fogGlowTintB", 1.0f}, {"fogGlowAntiFlicker", int32_t(1)}, {"antiFlickerStage", int32_t(1)}};
     run.UniformMembers = {{"ge_invProj", identity},
-                          {"ge_view", identity},
+                          {"ge_viewRel", identity},
                           {"intensity", {1.0f}},
                           {"density", {1.0f}},
                           {"maxOpacity", {1.0f}},
@@ -570,7 +570,8 @@ RigRun TaaRun(float current, float historyScale, bool upscale)
 
 TEST_F(PreExposureReader, TemporalAntiAliasingRescalesItsHistoryAndWeighsAbsoluteLuma)
 {
-    for (const auto& [shader, upscale] : {std::pair{"taa_resolve", false}, std::pair{"taa_resolve_upscale", true}})
+    for (const auto& [shader, upscale] : {std::pair{"taa_resolve", false}, std::pair{"taa_resolve_upscale", true},
+                                          std::pair{"taa_resolve_upscale_tile", true}})
     {
         auto at1 = Run(shader, TaaRun(1.0f, 1.0f, upscale));
         auto atP = Run(shader, AtPreExposure(TaaRun(kPreExposure, kPreviousPreExposure, upscale), kPreExposure,
@@ -664,8 +665,7 @@ constexpr std::array<float, 4> kFullViewport = {0.0f, 0.0f, 1.0f, 1.0f};
 void IdentityView(RigRun& run)
 {
     const std::vector<float> identity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    for (const char* m : {"ge_view", "ge_invView", "ge_proj", "ge_invProj", "ge_viewProj", "ge_prevViewProj",
-                          "prevInvViewProj"})
+    for (const char* m : {"ge_proj", "ge_invProj", "ge_viewRel", "ge_invViewRel", "ge_prevViewProjRel", "prevInvViewProj"})
         run.UniformMembers[m] = identity;
     run.UniformMembers["ge_depthTerms"] = {1.0f, 0.0f, 0.0f, 1.0f};
     run.UniformMembers["ge_viewRanges"] = {0.1f, 100.0f, 0.0f, 0.0f};

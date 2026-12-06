@@ -2,6 +2,9 @@
 
 #include "Engine/Rendering/VolumetricFogTypes.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/Vector4.h"
+#include "Types/Color.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,15 +17,8 @@ namespace GameEngine::Engine::Renderer
 struct VolumetricFogSettings
 {
     bool enabled = false;
+    // Global fog fills the view; local fog exists only inside the volumes of localVolumes.
     bool isGlobal = true;
-    bool localVolumeValid = false;
-    int32_t localVolumeShape = 0;
-    float localVolumeBlendDistance = 0.0f;
-    float localVolumeCenter[3] = {0.0f, 0.0f, 0.0f};
-    float localVolumeAxisX[3] = {1.0f, 0.0f, 0.0f};
-    float localVolumeAxisY[3] = {0.0f, 1.0f, 0.0f};
-    float localVolumeAxisZ[3] = {0.0f, 0.0f, 1.0f};
-    float localVolumeHalfExtents[3] = {0.5f, 0.5f, 0.5f};
 
     float maxDistance = 160.0f;
     uint32_t xyCellSizePixels = 8;
@@ -33,21 +29,21 @@ struct VolumetricFogSettings
     float baseHeight = 0.0f;
     float heightFalloff = 30.0f;
     float skyFade = 0.5f;
-    float albedo[3] = {0.82f, 0.78f, 0.72f};
-    float emission[3] = {0.0f, 0.0f, 0.0f};
+    ColorLinear albedo{0.82f, 0.78f, 0.72f};
+    ColorLinear emission{0.0f, 0.0f, 0.0f};
 
     float anisotropy = 0.35f;
     bool trackDirectionalLight = true;
     float sunIntensityScale = 1.0f;
-    float sunScatteringTint[3] = {1.0f, 0.78f, 0.52f};
-    float ambientScatteringTint[3] = {0.32f, 0.38f, 0.48f};
+    ColorLinear sunScatteringTint{1.0f, 0.78f, 0.52f};
+    ColorLinear ambientScatteringTint{0.32f, 0.38f, 0.48f};
 
     bool noiseEnabled = true;
     float noiseScale = 65.0f;
     float noiseStrength = 0.35f;
-    float noiseVelocity[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 noiseVelocity{0.0f, 0.0f, 0.0f};
     float noiseContrast = 1.25f;
-    float noiseChannelWeights[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    Mathematics::Vector4 noiseChannelWeights{1.0f, 0.0f, 0.0f, 0.0f};
     float densityThreshold = 0.0f;
     float densityThresholdSoftness = 0.15f;
 

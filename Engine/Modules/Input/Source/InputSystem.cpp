@@ -115,6 +115,8 @@ public:
     bool m_FrameMouseReleased[kMaxMouseButton] = {};
     std::vector<int> m_DirtyMouseButtons;
     Mathematics::Vector2 m_MousePosition;
+    Mathematics::Vector2 m_PlaySurfaceSize;
+    float m_PlaySurfacePixelsPerUnit = 0.0f;
     bool m_PointerInWindow = false;
     bool m_WindowFocused = false;
     // Accumulates only between two positions inside the window: a pointer
@@ -406,6 +408,19 @@ bool InputSystem::WasKeyReleased(KeyCode key) const {
 
 Mathematics::Vector2 InputSystem::GetMousePosition() const {
     return m_Impl->m_MousePosition;
+}
+
+void InputSystem::SetPlaySurface(Mathematics::Vector2 size, float pixelsPerUnit) {
+    m_Impl->m_PlaySurfaceSize = size;
+    m_Impl->m_PlaySurfacePixelsPerUnit = pixelsPerUnit;
+}
+
+Mathematics::Vector2 InputSystem::GetPlaySurfaceSize() const {
+    return m_Impl->m_PlaySurfaceSize;
+}
+
+float InputSystem::GetPlaySurfacePixelsPerUnit() const {
+    return m_Impl->m_PlaySurfacePixelsPerUnit;
 }
 
 bool InputSystem::IsPointerInWindow() const {

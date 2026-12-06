@@ -1,3 +1,4 @@
+#include "Mathematics/MatrixOps.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
@@ -31,17 +32,28 @@ class ShadowFilterComputeTest : public ::testing::Test
         std::array<float, 4> PlaneDy{};
         // Linear depth, max shadow distance, ranged (cascade) term, terrain term.
         std::array<float, 4> FadeDepth{0.0f, 1.0f, 0.0f, 0.0f};
+        // The authored fade fraction.
         std::array<float, 4> FadeControl{0.1f, 0.0f, 0.0f, 0.0f};
         // Shadow-UV change per screen pixel along x, disk radius in texels, tap count.
         std::array<float, 4> FootprintDx{0.0f, 0.0f, 1.0f, 32.0f};
         // Shadow-UV change per screen pixel along y, receiver depth change per pixel along x and y.
         std::array<float, 4> FootprintDy{};
+        // Receiver position (world), lift along the light (world units).
+        GameEngine::Mathematics::Vector4 ReceiverLift{};
+        // The receiver's move along a view ray before the lift (world).
+        GameEngine::Mathematics::Vector4 ReceiverMove{};
+        // Unit direction toward the light.
+        GameEngine::Mathematics::Vector4 LightDirection{0.0f, 1.0f, 0.0f, 0.0f};
+        // The light's view-projection.
+        GameEngine::Mathematics::Matrix4x4 LightViewProj;
     };
     // [0..3]: filtered, reference, normal bias, receiver-plane gradient error.
     // [4]: distance fade. [5]: GE_JoinTerrainAfterFade of FadeDepth's two terms.
     // [8]: the disk radius raised to the screen-pixel floor (texels).
     // [9]: the disk kernel's visibility at that radius. [10]: 1 where the floor binds.
-    using Result = std::array<float, 12>;
+    // [12]: the moved and lifted receiver's compare on layer 0. [14], [15]: the light-space depth of the moved and
+    // lifted receiver and of the receiver.
+    using Result = std::array<float, 16>;
 
     void SetUp() override
     {
@@ -147,7 +159,7 @@ class ShadowFilterComputeTest : public ::testing::Test
             commands->CopyBufferToTextureSubresource(upload, texture, 0, layer, width, height,
                 layer * width * height * sizeof(float));
         commands->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::CopyDest,
-                                                                 ResourceState::ShaderResource));
+                                                                 ResourceState::DepthSampled, 0u, 1u, 0u, 2u));
         commands->SetPipeline(m_Pipeline);
         commands->BindDescriptorSet(0, set, m_Pipeline);
         commands->Dispatch((static_cast<uint32_t>(queries.size()) + 63) / 64, 1, 1);
@@ -371,7 +383,8 @@ TEST_F(ShadowFilterComputeTest, DistanceFadeEndsShadowsSmoothlyAtMaxShadowDistan
             }
             if (depth >= maxDistance)
             {
-                EXPECT_EQ(fade, 1.0f) << "shadow survives past the distance at " << depth << " of " << maxDistance;
+                // Not exact at the edge: Vulkan permits an inexact division inside smoothstep.
+                EXPECT_NEAR(fade, 1.0f, 1e-6f) << "shadow survives past the distance at " << depth << " of " << maxDistance;
             }
             if (i > 0)
             {
@@ -443,7 +456,7 @@ TEST_F(ShadowFilterComputeTest, DistanceFadeEndsTheCascadeTermAndLeavesTheTerrai
                 << "the cascade term must fade by the band's weight: " << where;
         if (terrain == 1.0f && depth >= maxDistance)
         {
-            EXPECT_EQ(joined, 1.0f) << "a cascade-only shadow must be gone past the distance: " << where;
+            EXPECT_NEAR(joined, 1.0f, 1e-6f) << "a cascade-only shadow must be gone past the distance: " << where;
         }
         if (terrain == 1.0f && depth <= 0.9f * maxDistance)
         {
@@ -462,7 +475,7 @@ TEST_F(ShadowFilterComputeTest, DistanceFadeEndsTheCascadeTermAndLeavesTheTerrai
 
 // The 10-90 % rise of the disk kernel's visibility ([9]) over a sweep of steps + 1
 // results starting at `first`, sampled 1/16 px apart, in screen pixels.
-float EdgeWidthPixels(const std::vector<std::array<float, 12>>& results, size_t first, int steps)
+float EdgeWidthPixels(const std::vector<std::array<float, 16>>& results, size_t first, int steps)
 {
     int rise10 = -1;
     int rise90 = -1;
@@ -582,6 +595,70 @@ TEST_F(ShadowFilterComputeTest, FlooredDiskStaysLitOnASlopedReceiverAtAGrazingFo
         EXPECT_FLOAT_EQ(m_Results[i][8], 8.0f) << "the floor stops at 8 texels however grazing the view";
         EXPECT_EQ(m_Results[i][10], 1.0f) << "the floor binds on a quarter-texel disk";
         EXPECT_GE(m_Results[i][9], 0.99f) << "a lit sloped receiver must not shadow itself across the floored disk";
+    }
+}
+
+// The receiver reads the cascade where its move along a view ray and its lift toward the light take it: lit only past
+// the caster. With no move and no lift, its light-space depth is unchanged.
+TEST_F(ShadowFilterComputeTest, ReceiverLiftedTowardTheLightPastACasterReadsLit)
+{
+    using GameEngine::Mathematics::Matrix4x4;
+    using GameEngine::Mathematics::Vector3;
+    using GameEngine::Mathematics::Vector4;
+    constexpr float kSunHeight = 50.0f;
+    constexpr float kCasterHeight = 10.0f;
+    constexpr float kReceiverHeight = 5.0f;
+    const Matrix4x4 view = GameEngine::Mathematics::MakeLookAtLH(Vector3(0.0f, kSunHeight, 0.0f), Vector3(0.0f, 0.0f, 0.0f),
+                                                                 Vector3(0.0f, 0.0f, 1.0f));
+    const Matrix4x4 viewProj =
+        GameEngine::Mathematics::MakeOrthographicLH_ZO_ReverseZ(-10.0f, 10.0f, -10.0f, 10.0f, 0.1f, 100.0f) * view;
+    const Vector4 casterClip = viewProj.Transform(Vector4(0.0f, kCasterHeight, 0.0f, 1.0f));
+    const float casterDepth = casterClip.z / casterClip.w;
+    ASSERT_GT(casterDepth, 0.0f);
+    ASSERT_LT(casterDepth, 1.0f);
+
+    // A view ray that falls 3 m toward the light over 1.5 m across it.
+    const Vector3 rayMove(1.5f, 3.0f, 0.0f);
+    struct Case
+    {
+        float Height;
+        Vector3 Move;
+        float Lift;
+        float Expected;
+        const char* What;
+    };
+    const std::array<Case, 8> cases{{
+        {kReceiverHeight, Vector3(), 0.0f, 0.0f, "no lift: under the caster"},
+        {kReceiverHeight, Vector3(), 6.0f, 1.0f, "a lift of 6 m toward the light leaves the caster's shadow"},
+        {kReceiverHeight, Vector3(), 4.0f, 0.0f, "a lift of 4 m stays under the caster"},
+        {kReceiverHeight, Vector3(), -6.0f, 0.0f, "a negative lift moves away from the light"},
+        {kCasterHeight + 1.0f, Vector3(), 0.0f, 1.0f, "a receiver above the caster"},
+        {kReceiverHeight, rayMove, 3.0f, 1.0f, "moved 3 m up the view ray, then lifted 3 m: past the caster"},
+        {kReceiverHeight, rayMove, 0.0f, 0.0f, "moved 3 m up the view ray alone: under the caster"},
+        {kCasterHeight + 2.0f, rayMove * -1.0f, 0.0f, 0.0f, "a receiver above the caster moved under it"},
+    }};
+    std::vector<Query> queries;
+    for (const Case& c : cases)
+    {
+        Query q;
+        q.ReceiverLift = Vector4(0.0f, c.Height, 0.0f, c.Lift);
+        q.ReceiverMove = Vector4(c.Move.x, c.Move.y, c.Move.z, 0.0f);
+        q.LightViewProj = viewProj;
+        queries.push_back(q);
+    }
+    Dispatch(4, 4, std::vector<float>(32, casterDepth), queries);
+    ASSERT_EQ(m_Results.size(), queries.size());
+    for (size_t i = 0; i < cases.size(); ++i)
+    {
+        EXPECT_EQ(m_Results[i][12], cases[i].Expected) << cases[i].What;
+        if (cases[i].Lift == 0.0f && cases[i].Move.y == 0.0f)
+        {
+            EXPECT_EQ(m_Results[i][14], m_Results[i][15]) << "a lift of 0 moves the receiver: " << cases[i].What;
+        }
+        else
+        {
+            EXPECT_NE(m_Results[i][14], m_Results[i][15]) << "the receiver did not move: " << cases[i].What;
+        }
     }
 }
 } // namespace

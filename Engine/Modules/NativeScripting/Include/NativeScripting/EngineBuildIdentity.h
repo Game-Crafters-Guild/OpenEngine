@@ -18,6 +18,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace GameEngine
 {
@@ -32,6 +33,10 @@ namespace NativeScripting
 // on a platform that simply has no stamp. It is never empty on Windows: the PE
 // optional header always carries the fallback inputs.
 const std::string& EngineBuildIdentity();
+
+// The build configuration ("Debug", "DebugFast", "Release", ...) of the engine image this code
+// is linked into. Each configuration keeps its own native module cache (NativeModuleCacheDir).
+std::string_view EngineBuildConfiguration();
 
 // The raw link stamp of the binary file at `binary`, the bytes EngineBuildIdentity reads
 // from the mapped engine image: the CodeView GUID+age of a PE file (its optional-header

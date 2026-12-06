@@ -88,6 +88,17 @@ TEST(NineSliceMetaTests, RejectsEmptyAndMalformed)
     EXPECT_FALSE(ParseTextureNineSliceMeta("9s9,1,1,1,1,1,1,1,1,1,a,b,1", out)); // wrong schema id
 }
 
+TEST(NineSliceMetaTests, KeepsEmptyFieldsAndSpacesInTheirSlots)
+{
+    // An empty field keeps its slot, a space is not trimmed, and a trailing comma adds an ignored field.
+    NineSlice out;
+    ASSERT_TRUE(ParseTextureNineSliceMeta("9s2,1,10,10,90,90,10,10,90,90,, round,1,scale,", out));
+    EXPECT_EQ(out.FillX, NineSliceFill::Stretch);
+    EXPECT_EQ(out.FillY, NineSliceFill::Stretch);
+    EXPECT_TRUE(out.FillCenter);
+    EXPECT_EQ(out.CenterFill, NineSliceFill::Scale);
+}
+
 TEST(NineSliceMetaTests, DisabledParsesButReportsFalse)
 {
     NineSlice s = MakeShared(100, 100, 10, 10, 10, 10);

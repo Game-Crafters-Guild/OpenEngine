@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <unordered_set>
 
 namespace GameEngine::Engine::Renderer { using namespace ::GameEngine::Rendering; }
 
@@ -28,12 +27,12 @@ namespace Engine::Renderer
 namespace
 {
 
-GUID RuntimeMorphGuid(const GUID& modelGuid, uint64 worldId, ECS::EntityId entityId, uint32 meshId)
+GUID RuntimeMorphGuid(const GUID& modelGuid, uint64 worldId, ECS::EntityHandle entity, uint32 meshId)
 {
     return GUID::Derive(
         modelGuid,
         "morph/runtime/" + std::to_string(worldId) + "/" +
-            std::to_string(entityId) + "/" + std::to_string(meshId));
+            entity.ToString() + "/" + std::to_string(meshId));
 }
 
 // Resident-only lookup: never reaches disk, so it is safe under the registry's
@@ -45,17 +44,11 @@ ModelAsset* ResidentModelAsset(const GUID& modelGuid)
     return asset ? dynamic_cast<ModelAsset*>(asset.get()) : nullptr;
 }
 
-// Blocking resolve for a model that is not resident yet. MUST run outside the
-// registry's TableScope: it waits on asset IO, and the table mutex is shared
-// with every other registrar in this ECS wave, so holding it here would pin
-// them behind the load and weld an unenforced loader-acyclicity assumption into
-// the lock.
-void EnsureModelResident(const GUID& modelGuid)
+// Starts the load of a model that is not resident and does not wait for it.
+// This system runs on a job worker, and the load needs workers to finish.
+void RequestModelIfNotResident(const GUID& modelGuid)
 {
-    auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-    if (assetManager.GetAsset(modelGuid))
-        return;
-    assetManager.LoadAssetAsync(modelGuid).get();
+    (void)EngineCore::GetInstance().GetAssetManager().GetAssetOrRequestLoad(modelGuid);
 }
 
 bool AnyNonZeroWeight(const Components::MorphTargetWeights& weights, uint32 count)
@@ -145,13 +138,9 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 
     m_SeenEntities.clear();
 
-    // Stream in any model this pass will need BEFORE the registry scope exists.
-    // The pass below holds the registry's table mutex, which every registrar in
-    // this wave shares, so the one call here that can wait on disk has to happen
-    // outside it. A model still not resident afterwards is skipped by the pass
-    // and retried next frame — the same outcome an unloaded asset always had.
-    // The test resolver supplies models directly and never touches the asset
-    // manager, so it skips this pass entirely.
+    // Request every model before the registry scope: without a job system the
+    // load runs on this thread. The pass skips a model that is not resident and
+    // uses it on a later frame. The test resolver skips this request.
     if (!m_ModelResolverForTest)
     {
         world.Query<ECS::Read<Components::MeshRenderer>,
@@ -161,7 +150,7 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         {
             const GUID modelGuid = meshRenderer.modelAssetGuid.ToGuid();
             if (!modelGuid.IsNull())
-                EnsureModelResident(modelGuid);
+                RequestModelIfNotResident(modelGuid);
         });
     }
 
@@ -243,10 +232,10 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
             return;
         }
 
-        m_SeenEntities.push_back(entity.id);
+        m_SeenEntities.push_back(entity);
 
         Rendering::MeshGPUHandle runtimeHandle(morph.runtimeMeshGpuHandleId);
-        const GUID runtimeGuid = RuntimeMorphGuid(modelGuid, worldId, entity.id, meshRenderer.meshId);
+        const GUID runtimeGuid = RuntimeMorphGuid(modelGuid, worldId, entity, meshRenderer.meshId);
         const GUID previousRuntimeGuid = GUID::FromBytes(morph.runtimeModelGuid);
         const bool runtimeMissing = !runtimeHandle.IsValid() || !meshRegistry.Find(runtimeHandle);
         const bool runtimeGuidChanged = previousRuntimeGuid != runtimeGuid;
@@ -263,7 +252,7 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         runtimeHandle = meshRegistry.RegisterSubmesh({runtimeGuid, 0}, morphedMesh);
         if (!runtimeHandle.IsValid())
         {
-            Logger::Log::Warning("MorphTargetSystem: failed to upload morphed mesh for entity {}", entity.id);
+            Logger::Log::Warning("MorphTargetSystem: failed to upload morphed mesh for entity {}", entity.ToString());
             if (sourceHandle.IsValid())
                 AssignMeshGpuHandle(world, entity, meshRenderer, static_cast<uint64>(sourceHandle));
             ClearGuid(morph.runtimeModelGuid);
@@ -276,26 +265,20 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         AssignMeshGpuHandle(world, entity, meshRenderer, morph.runtimeMeshGpuHandleId);
         MarkWeightsApplied(morph, targetCount);
         WriteBounds(world, entity, localBounds, meshRegistry.Find(runtimeHandle));
-        m_RuntimeMeshes[entity.id] = {runtimeGuid};
+        m_RuntimeMeshes.InsertOrAssign(entity, {runtimeGuid});
     });
 
-    if (m_RuntimeMeshes.empty())
+    if (m_RuntimeMeshes.Empty())
         return;
 
-    std::unordered_set<ECS::EntityId> seen(m_SeenEntities.begin(), m_SeenEntities.end());
-    for (auto it = m_RuntimeMeshes.begin(); it != m_RuntimeMeshes.end();)
-    {
-        if (seen.find(it->first) == seen.end())
-        {
-            if (!it->second.runtimeGuid.IsNull())
-                meshRegistry.UnregisterSubmesh({it->second.runtimeGuid, 0});
-            it = m_RuntimeMeshes.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
+    std::sort(m_SeenEntities.begin(), m_SeenEntities.end());
+    m_RuntimeMeshes.EraseIf([this, &meshRegistry](ECS::EntityHandle entity, const RuntimeMeshRecord& record) {
+        if (std::binary_search(m_SeenEntities.begin(), m_SeenEntities.end(), entity))
+            return false;
+        if (!record.runtimeGuid.IsNull())
+            meshRegistry.UnregisterSubmesh({record.runtimeGuid, 0});
+        return true;
+    });
 }
 
 } // namespace Engine::Renderer

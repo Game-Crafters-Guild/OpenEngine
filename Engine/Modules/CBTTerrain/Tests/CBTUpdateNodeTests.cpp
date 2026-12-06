@@ -78,7 +78,7 @@ TextureHandle MakeShaderResourceHeight(IDevice& device, float value)
     cl->Begin();
     cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::Undefined,
                                                       ResourceState::CopyDest));
-    const float clearValue[4] = {value, 0.0f, 0.0f, 0.0f};
+    const GameEngine::ColorLinear clearValue(value, 0.0f, 0.0f, 0.0f);
     cl->ClearColorImageSubresource(tex, 0, 0, clearValue);
     cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::CopyDest,
                                                       ResourceState::ShaderResource));

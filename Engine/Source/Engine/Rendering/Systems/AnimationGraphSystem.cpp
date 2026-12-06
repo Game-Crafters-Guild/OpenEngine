@@ -333,7 +333,7 @@ void AnimationGraphSystem::Update(ECS::World& world, float32 deltaTime)
             animator.graphInstanceGuid = requested;
         }
 
-        CollectEntitiesInSubtree(world, rootEntity, m_Subtree);
+        CollectEntitiesInSubtree(world, rootEntity, m_ParentIndex, m_Subtree);
         for (ECS::EntityHandle entity : m_Subtree)
         {
             auto* animRef = world.GetComponent<AnimatorRef>(entity);

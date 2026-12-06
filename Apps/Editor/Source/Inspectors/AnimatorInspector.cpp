@@ -329,12 +329,12 @@ void RegisterAnimatorInspector()
             ctx.Parent, "Speed Scale", animator->speedScale, 0.0f, 3.0f,
             "Playback speed multiplier saved on the Animator");
         sourceSpeedSlider->SetStep(0.05f);
-        auto [previewSourceSpeed, commitSourceSpeed] =
+        auto sourceSpeedHandlers =
             InspectorDrag::MakeComponentInteractiveHandlers<Components::Animator, float>(
                 w, e, n, undo, "Change Animator Speed Scale",
                 [](Components::Animator& u, float v) { u.speedScale = v; }, {}, getWorld);
-        sourceSpeedSlider->SetOnValueChanging(std::move(previewSourceSpeed));
-        sourceSpeedSlider->SetOnValueChanged(std::move(commitSourceSpeed));
+        sourceSpeedSlider->SetOnValueChanging(std::move(sourceSpeedHandlers.Preview));
+        sourceSpeedSlider->SetOnValueChanged(std::move(sourceSpeedHandlers.Commit));
 
         TextField* rootNodeField = InspectorUI::AddTextRow(
             ctx.Parent,
@@ -366,12 +366,12 @@ void RegisterAnimatorInspector()
             ctx.Parent, "Blend Time", animator->blendSeconds, 0.0f, 5.0f,
             "Default crossfade duration for CrossFadeSeconds");
         blendSlider->SetStep(0.05f);
-        auto [previewBlendTime, commitBlendTime] =
+        auto blendTimeHandlers =
             InspectorDrag::MakeComponentInteractiveHandlers<Components::Animator, float>(
                 w, e, n, undo, "Change Animator Blend Time",
                 [](Components::Animator& u, float v) { u.blendSeconds = std::max(0.0f, v); }, {}, getWorld);
-        blendSlider->SetOnValueChanging(std::move(previewBlendTime));
-        blendSlider->SetOnValueChanged(std::move(commitBlendTime));
+        blendSlider->SetOnValueChanging(std::move(blendTimeHandlers.Preview));
+        blendSlider->SetOnValueChanged(std::move(blendTimeHandlers.Commit));
 
         // Embedded-clip dropdown: present only if the entity's model carries
         // any. Option values are embedded indices; picking records the model

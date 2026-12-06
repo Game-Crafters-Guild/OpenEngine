@@ -1,23 +1,21 @@
 #include "AssetDatabase/AssetStoreReconciler.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/FileIdentity.h"
 #include "FileSystem/FileSystem.h"
 
 #include "AssetCore/PathNormalization.h"
+#include "AssetCore/SnapshotFingerprint.h"
 #include "AssetCore/SubassetDeriveKeys.h"
 #include "AssetDatabase/AssetRecord.h"
 #include "AssetDatabase/IAssetDbCache.h"
 #include "AssetDatabase/IAssetStore.h"
 #include "AssetDatabase/RedirectChain.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
-#include <array>
-#include <cctype>
 #include <cstdint>
-#include <cstdio>
-#include <fstream>
 #include <functional>
 #include <optional>
 #include <string_view>
@@ -26,57 +24,11 @@
 #include <unordered_set>
 #include <vector>
 
-#ifdef PLATFORM_WINDOWS
-#include <windows.h>
-#else
-#include <sys/stat.h>
-#endif
-
 namespace GameEngine::AssetDatabase
 {
 
 namespace
 {
-
-static std::filesystem::path NormalizePathForMap(const std::filesystem::path& p)
-{
-    if (p.empty())
-        return p;
-    // Match the platform's native fs case behavior so m_PathToGuid lookups
-    // align with what the filesystem itself accepts:
-    //   - Linux: case-sensitive fs → preserve real case (lex-normalize only).
-    //   - Windows / macOS: case-insensitive fs → case-fold so "UI/theme.css"
-    //     and "ui/theme.css" hash to the same key, matching how fs::open
-    //     itself resolves them.
-    //
-    // Cross-platform GUID stability for path-derived identities is a
-    // separate concern handled at the GUID::Derive callsites (which apply
-    // NormalizeForRegistryKey explicitly). Splitting the two avoids the
-    // Phase 0a regression where casefolding at this layer produced paths
-    // that didn't exist on the case-sensitive Linux filesystem.
-    //
-    // F.8: skip the absolute() syscall when the input is already absolute.
-    std::error_code ec;
-    std::filesystem::path abs;
-    if (p.is_absolute())
-    {
-        abs = p;
-    }
-    else
-    {
-        abs = std::filesystem::absolute(p, ec);
-        if (ec)
-            abs = p;
-    }
-    if (FileSystem::IsCaseSensitive())
-        return abs.lexically_normal();
-    // UTF-8 safety: NormalizeForRegistryKey returns a UTF-8 string;
-    // construct the fs::path through char8_t* so Windows interprets the
-    // bytes as UTF-8 (not ACP) for non-ASCII paths.
-    const std::string s = AssetPaths::NormalizeForRegistryKey(abs);
-    const auto* u8data = reinterpret_cast<const char8_t*>(s.data());
-    return std::filesystem::path(u8data, u8data + s.size());
-}
 
 static std::filesystem::path ReconcilerTrimTrailingSeparators(std::filesystem::path p)
 {
@@ -101,14 +53,14 @@ static bool IsAssetsLeafDirectory(const std::filesystem::path& p)
     const std::filesystem::path trimmed = ReconcilerTrimTrailingSeparators(p);
     if (trimmed.empty())
         return false;
-    return ToLowerAscii(trimmed.filename().string()) == "assets";
+    return ToLowerAscii(PathToUtf8(trimmed.filename())) == "assets";
 }
 
 static bool StartsWithAssetsSegment(std::string canonicalPath)
 {
     canonicalPath = AssetPaths::CanonicalizeStorePath(std::move(canonicalPath));
 
-    if (canonicalPath.rfind("./", 0) == 0)
+    if (canonicalPath.starts_with("./"))
     {
         canonicalPath.erase(0, 2);
     }
@@ -130,7 +82,7 @@ static std::string StripLeadingAssetsSegment(std::string canonicalPath)
 {
     canonicalPath = AssetPaths::CanonicalizeStorePath(std::move(canonicalPath));
 
-    while (canonicalPath.rfind("./", 0) == 0)
+    while (canonicalPath.starts_with("./"))
     {
         canonicalPath.erase(0, 2);
     }
@@ -145,175 +97,6 @@ static std::string StripLeadingAssetsSegment(std::string canonicalPath)
         return canonicalPath.substr(7);
 
     return canonicalPath.substr(6);
-}
-
-static int64_t FileTimeToInt64(const std::filesystem::file_time_type& t)
-{
-    return static_cast<int64_t>(t.time_since_epoch().count());
-}
-
-static bool TryGetFileStats(const std::filesystem::path& path, int64_t& outSize, int64_t& outMtime)
-{
-    outSize = 0;
-    outMtime = 0;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec))
-    {
-        return false;
-    }
-    std::error_code ec2;
-    outMtime = FileTimeToInt64(std::filesystem::last_write_time(path, ec2));
-    std::error_code ec3;
-    outSize = static_cast<int64_t>(std::filesystem::file_size(path, ec3));
-    return true;
-}
-
-static std::string GetFileIdString(const std::filesystem::path& path)
-{
-#ifdef PLATFORM_WINDOWS
-    HANDLE h = CreateFileW(
-        path.wstring().c_str(),
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-
-    if (h == INVALID_HANDLE_VALUE)
-    {
-        return {};
-    }
-
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info))
-    {
-        CloseHandle(h);
-        return {};
-    }
-    CloseHandle(h);
-
-    const uint64_t fileIndex = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | static_cast<uint64_t>(info.nFileIndexLow);
-    const uint32_t vol = info.dwVolumeSerialNumber;
-    char buf[64]{};
-    std::snprintf(buf, sizeof(buf), "%08X-%016llX", vol, static_cast<unsigned long long>(fileIndex));
-    return std::string(buf);
-#else
-    struct stat st;
-    if (stat(path.string().c_str(), &st) != 0)
-    {
-        return {};
-    }
-    return std::to_string(static_cast<uint64_t>(st.st_dev)) + "-" + std::to_string(static_cast<uint64_t>(st.st_ino));
-#endif
-}
-
-static std::string HashToHex(uint64_t h)
-{
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "%016llX", static_cast<unsigned long long>(h));
-    return std::string(buf);
-}
-
-static std::string ComputePartialHash_Fnv1a64(const std::filesystem::path& path, size_t maxBytes, uint64_t sizeForMix)
-{
-    SharedFileReader in(path);
-    if (!in.IsOpen())
-        return {};
-
-    uint64_t h = 14695981039346656037ULL;
-    auto fnvStep = [&](uint8_t b)
-    {
-        h ^= static_cast<uint64_t>(b);
-        h *= 1099511628211ULL;
-    };
-
-    // Mix in file size (helps distinguish small collisions).
-    for (int i = 0; i < 8; ++i)
-    {
-        fnvStep(static_cast<uint8_t>((sizeForMix >> (i * 8)) & 0xFF));
-    }
-
-    std::vector<char> buf;
-    buf.resize(maxBytes);
-    const int64 got = in.Read(buf.data(), buf.size());
-    for (int64 i = 0; i < got; ++i)
-    {
-        fnvStep(static_cast<uint8_t>(buf[static_cast<size_t>(i)]));
-    }
-
-    return HashToHex(h);
-}
-
-/**
- * @brief Compute a sparse sampling hash for large files.
- *
- * Reads small samples from multiple positions in the file (start, 25%, 50%, 75%, end)
- * to create a distinctive fingerprint without reading the entire file.
- * Total I/O is ~20KB regardless of file size.
- *
- * @param path Path to the file
- * @param fileSize Size of the file in bytes
- * @return A hex string hash, or empty string on failure
- */
-static std::string ComputeSparseHash_Fnv1a64(const std::filesystem::path& path, int64_t fileSize)
-{
-    constexpr size_t kSampleSize = 4096;
-    constexpr size_t kNumSamples = 5;
-
-    if (fileSize <= 0)
-        return {};
-
-    SharedFileReader in(path);
-    if (!in.IsOpen())
-        return {};
-
-    // Compute sample offsets: start, 25%, 50%, 75%, end
-    const auto usize = static_cast<size_t>(fileSize);
-    std::array<size_t, kNumSamples> offsets = {
-        0,
-        usize / 4,
-        usize / 2,
-        (usize * 3) / 4,
-        usize > kSampleSize ? usize - kSampleSize : 0
-    };
-
-    uint64_t h = 14695981039346656037ULL;
-    auto fnvStep = [&](uint8_t b)
-    {
-        h ^= static_cast<uint64_t>(b);
-        h *= 1099511628211ULL;
-    };
-
-    // Mix in file size first.
-    for (int i = 0; i < 8; ++i)
-    {
-        fnvStep(static_cast<uint8_t>((static_cast<uint64_t>(fileSize) >> (i * 8)) & 0xFF));
-    }
-
-    // Mix in offset marker to distinguish samples at different positions.
-    std::vector<char> buf(kSampleSize);
-    for (size_t sampleIdx = 0; sampleIdx < kNumSamples; ++sampleIdx)
-    {
-        const size_t offset = offsets[sampleIdx];
-
-        // Mix in offset as a position marker.
-        for (int i = 0; i < 8; ++i)
-        {
-            fnvStep(static_cast<uint8_t>((offset >> (i * 8)) & 0xFF));
-        }
-
-        if (!in.SeekTo(offset))
-            continue;
-
-        const int64 got = in.Read(buf.data(), kSampleSize);
-        for (int64 i = 0; i < got; ++i)
-        {
-            fnvStep(static_cast<uint8_t>(buf[static_cast<size_t>(i)]));
-        }
-    }
-
-    return HashToHex(h);
 }
 
 static std::vector<std::filesystem::path> EnumerateAssetFilesOnDisk(const std::filesystem::path& root,
@@ -629,7 +412,7 @@ bool RecoverQuarantinedStoreRecords(const std::filesystem::path& assetRoot,
             continue;
 
         std::string canonicalRel;
-        if (AssetPaths::TryMakeCanonicalRelativePath(assetRoot, std::filesystem::path(rec.path), canonicalRel) &&
+        if (AssetPaths::TryMakeCanonicalRelativePath(assetRoot, PathFromUtf8(rec.path), canonicalRel) &&
             !canonicalRel.empty())
         {
             // Under this source's own root: re-admit with the path repaired
@@ -773,7 +556,7 @@ bool NormalizeLegacyStorePathsIfNeeded(const std::filesystem::path& assetRoot,
 
         // If the legacy path would resolve to "<assetRoot>/Assets/..." under the current
         // assetRoot, normalize it unless that legacy resolution actually exists on disk.
-        const std::filesystem::path absOld = NormalizePathForMap(root / std::filesystem::path(norm));
+        const std::filesystem::path absOld = AssetPaths::NormalizePathForMap(root / PathFromUtf8(norm));
 
         std::error_code ec;
         const bool oldExists = std::filesystem::exists(absOld, ec) && std::filesystem::is_regular_file(absOld, ec);
@@ -888,7 +671,7 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
         if (snapIt != snapshotDirMtimeByPath->end())
         {
             const std::filesystem::path absDir =
-                assetRoot / std::filesystem::path(dirKey);
+                assetRoot / PathFromUtf8(dirKey);
             std::error_code mtEc;
             const auto mtime = std::filesystem::last_write_time(absDir, mtEc);
             if (!mtEc)
@@ -947,7 +730,7 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
 
     for (const AssetRecord& rec : needsDiskCheck)
     {
-        const std::filesystem::path abs = NormalizePathForMap(assetRoot / std::filesystem::path(rec.path));
+        const std::filesystem::path abs = AssetPaths::NormalizePathForMap(assetRoot / PathFromUtf8(rec.path));
         std::error_code ec;
         const bool exists = std::filesystem::exists(abs, ec) && std::filesystem::is_regular_file(abs, ec);
         ++outStats.ExistenceChecks;
@@ -1180,7 +963,7 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
     // During reconciliation, we use a higher size limit for hash computation since this is
     // a one-time startup cost and we want to maximize GUID preservation for moved files.
     // Regular fingerprint updates still use the lower 256KB limit for performance.
-    constexpr int64_t kReconcileHashSizeLimit = 16 * 1024 * 1024; // 16MB
+    constexpr int64_t kReconcileHashSizeLimit = AssetCore::SnapshotFingerprint::kReconcilePrefixFormMaxFileBytes;
 
     std::vector<NewFile> newFiles;
     if (derived)
@@ -1234,8 +1017,16 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
 
             NewFile nf{};
             nf.canonicalRel = canonicalRel;
-            (void)TryGetFileStats(p, nf.size, nf.mtime);
-            nf.fileId = GetFileIdString(p);
+            if (std::optional<FileSystem::FileFacts> facts = FileSystem::ReadFileFacts(p))
+            {
+                nf.size = facts->Size;
+                nf.mtime = facts->WriteTime;
+                nf.fileId = std::move(facts->Id);
+            }
+            else
+            {
+                nf.fileId = ReadFileIdentity(p).ToString();
+            }
 
             // Block D: warm-start delta scan. If the snapshot has an entry
             // for this canonical path AND its (mtime, size, fileId) matches
@@ -1263,16 +1054,7 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
 
             if (!hashFromSnapshot)
             {
-                // Compute hash - use partial hash for smaller files, sparse sampling for larger.
-                if (nf.size <= kReconcileHashSizeLimit)
-                {
-                    nf.hash = ComputePartialHash_Fnv1a64(p, 64 * 1024, static_cast<uint64_t>(nf.size));
-                }
-                else
-                {
-                    // For large files, use sparse sampling (~20KB I/O regardless of file size).
-                    nf.hash = ComputeSparseHash_Fnv1a64(p, nf.size);
-                }
+                nf.hash = AssetCore::SnapshotFingerprint::ReadHash(p, nf.size, kReconcileHashSizeLimit);
             }
 
             newFiles.push_back(std::move(nf));
@@ -1311,12 +1093,11 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
     // and never heals. The tiers above it match bytes or OS file identity and
     // stay automatic.
     auto buildDirExtKey = [](std::string_view canonicalRel) -> std::string {
-        std::filesystem::path p((std::string(canonicalRel)));
-        std::string ext = p.extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const std::filesystem::path p = PathFromUtf8(canonicalRel);
+        const std::string ext = LowerCaseExtension(p);
         std::string parent;
         if (p.has_parent_path())
-            parent = p.parent_path().generic_string();
+            parent = PathToUtf8(p.parent_path());
         return parent + "|" + ext;
     };
     std::unordered_map<std::string, std::vector<GUID>> missingByDirExt;
@@ -1341,9 +1122,7 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
         // For large files without hash, use size + extension as fallback.
         if (fp.contentHash.empty() && fp.size > kReconcileHashSizeLimit)
         {
-            std::filesystem::path recPath(rec.path);
-            std::string ext = recPath.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const std::string ext = LowerCaseExtension(PathFromUtf8(rec.path));
             const std::string key = std::to_string(fp.size) + "|" + ext;
             missingBySizeExt[key].push_back(rec.guid);
         }
@@ -1428,9 +1207,7 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
         // hash computation failed (I/O errors). New files always have hashes.
         if (match.IsNull() && !ambiguous && nf.hash.empty() && nf.size > kReconcileHashSizeLimit)
         {
-            std::filesystem::path nfPath(nf.canonicalRel);
-            std::string ext = nfPath.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const std::string ext = LowerCaseExtension(PathFromUtf8(nf.canonicalRel));
             const std::string key = std::to_string(nf.size) + "|" + ext;
             auto it = missingBySizeExt.find(key);
             if (it != missingBySizeExt.end())

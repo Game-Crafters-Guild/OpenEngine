@@ -11,13 +11,14 @@
 #include "UI/Interaction/Selection.h"
 #include "UI/Interaction/DropTarget.h"
 #include "UI/VirtualizationCoordinator.h"
+#include "Types/FlatSet.h"
 #include "Types/Types.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,7 @@ float TreeFoldoutGlyphSizePxForTreeIconSize(float treeIconSizePx);
 
 class TreeView : public UIElement
               , public UI::Interaction::IDropTarget
+              , public UI::Interaction::IDragAutoScrollTarget
               , public IVirtualizedControl
 {
   public:
@@ -87,7 +89,7 @@ class TreeView : public UIElement
         // next update. Keep the OnPostLayout viewport-coalescing cache reset so the
         // next layout re-enqueues virtualization work.
         m_WindowCore.Reset();
-        m_LastViewportWPx = -1;
+        m_LastViewportW = -1.0f;
         m_LastViewportHPx = -1;
         m_TypeAheadRepeatKey = -1;
         m_TypeAheadLastKeyTime = {};
@@ -146,7 +148,7 @@ class TreeView : public UIElement
 
     // Options
     void SetShowRoot(bool v) { m_ShowRoot = v; }
-    bool IsExpanded(TreeId id) const { return m_Expanded.find(id) != m_Expanded.end(); }
+    bool IsExpanded(TreeId id) const { return m_Expanded.Contains(id); }
     void SetExpanded(TreeId id, bool expanded);
     void SetOnExpansionChanged(std::function<void(TreeId, bool isExpanded)> cb) { m_OnExpansionChanged = std::move(cb); }
     void SetOnScrollChanged(std::function<void(float scrollY)> cb) { m_OnScrollChanged = std::move(cb); }
@@ -219,7 +221,7 @@ class TreeView : public UIElement
     {
         return static_cast<size_t>(std::max(0, m_WindowCore.LastGuard().ItemCount));
     }
-    int GetLastViewportWPx() const { return m_LastViewportWPx; }
+    int GetLastViewportWPx() const { return static_cast<int>(std::lround(m_LastViewportW)); }
 
     struct DebugRowLayoutInfo
     {
@@ -264,12 +266,24 @@ class TreeView : public UIElement
     // builder (the builder receives the drag-source id since selection isn't committed yet).
     void SetSelectOnMouseUp(bool v) { m_SelectOnMouseUp = v; }
 
+    /// True by default. When false, a drop lands on the row under the pointer only: the hit test gives no
+    /// gap before or after a row and no drop line, as a tree in name order needs, where a place between
+    /// two rows means nothing. The space under the rows is empty space.
+    void SetDropsBetweenRows(bool enabled) { m_DropsBetweenRows = enabled; }
+
     // IDropTarget
     bool AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const override;
+    /// The top quarter of a row is the gap before it, the bottom quarter the gap after it, the rest the
+    /// row itself. The bottom quarter of an open row that shows children is the gap before its first child.
+    /// With SetDropsBetweenRows(false) the whole row is the row itself.
     bool HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out) const override;
     UI::Interaction::DropFeedback CanDrop(const UI::Interaction::DropRequest& request) const override;
     void PerformDrop(const UI::Interaction::DropRequest& request) override;
     void SetDropPreview(const UI::Interaction::DropPreviewState& state) override;
+
+    /// IDragAutoScrollTarget: a drag held near the top or bottom edge of the rows scrolls them
+    /// (ScrollView::ScrollTowardPointerNearEdge), so a drop can reach a row outside the view.
+    void AutoScrollDuringDrag(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed) override;
 
     // IVirtualizedControl (C-8 per-frame provider change pump).
     uint64_t ProviderChangeVersion() const override { return m_Provider ? m_Provider->GetChangeVersion() : 0; }
@@ -291,8 +305,30 @@ class TreeView : public UIElement
     void UnbindRow(int slot);
     void DestroyTailSlot();
     void UpdateVirtualization(VirtualizationCoordinator::Reason reason);
+    // Enqueues a DataChanged virtualization pass on the owning manager, or runs it now when the
+    // view has no manager.
+    void EnqueueDataChangedPass();
     void UpdateSelectionClasses();
     void UpdateDropPreviewClasses();
+    // Sets the moving and drop-onto classes of the bound `row` of `id`. The row a drop lands on is not
+    // dimmed as a moving row, so its mark shows at full strength.
+    void UpdateRowDragClasses(UIElement& row, TreeId id);
+    // The left padding of a row at `depth` before its foldout, in logical pixels.
+    float RowLeadingPx(int depth) const;
+    // The index in m_Flat of the first child shown under the row at `flatIndex`; -1 when the row is closed
+    // or has no children.
+    int FirstShownChildIndex(int flatIndex) const;
+    // The drop line of a gap before or after a row, in absolute logical pixels.
+    struct DropLine
+    {
+        float Left = 0.0f;
+        float Top = 0.0f;
+        float Right = 0.0f;
+    };
+    // The line for `hit` on the bound `row` (its `foldout`, at `flatIndex` in m_Flat): at the gap where the
+    // drop lands, from under the icons of the landing depth to the right edge of the rows in view.
+    DropLine DropLineAt(const UIElement& row, const UIElement& foldout, int flatIndex,
+                        const UI::Interaction::DropHit& hit) const;
 
     // Whether a row should render with the "selected" visual. Normally mirrors the selection
     // model, but while a drag is in flight from an unselected row it tentatively highlights the
@@ -302,6 +338,20 @@ class TreeView : public UIElement
     // Clear the transient drag-source highlight and repaint (no-op if not active). Called at every
     // gesture end that doesn't commit a selection (drag end, no-drag threshold cross, safety).
     void ClearDragHighlight();
+    // End a gesture at its release or at a cancel. EndRowPress drops the drag candidate, the
+    // pending selection, collapse and rename, and the press highlight; the icon and lock drags
+    // stop painting rows.
+    void EndRowPress();
+    // Marks the row of `id` as the source of the drag (0: none), on every bound slot.
+    void SetMovingRow(TreeId id);
+    // Fills m_MovingIds: the source row or the whole selection, each with its visible subtree.
+    void CollectMovingRows(TreeId sourceId);
+    // Whether the drag in progress moves the row of `id`.
+    bool IsRowMoving(TreeId id) const;
+    // Ends what the source of a drag shows: the press highlight and the moving mark.
+    void EndDragSource();
+    void EndIconDrag();
+    void EndLockDrag();
 
     void SetSubtreeExpanded(TreeId root, bool expanded);
 
@@ -423,9 +473,14 @@ class TreeView : public UIElement
     std::vector<int> m_ChangedSlotScratch;
 
     // OnPostLayout viewport-coalescing cache (independent of the core's guard):
-    // avoids re-enqueuing virtualization work every layout pass while idle.
-    int m_LastViewportWPx = -1;
+    // avoids re-enqueuing virtualization work every layout pass while idle. The
+    // width is exact, in logical px, because a bound row takes that exact width.
+    float m_LastViewportW = -1.0f;
     int m_LastViewportHPx = -1;
+    // The width of every bound row, in logical px: the clip viewport's width, or
+    // the content width when that is wider. It is not rounded, so a row's edges
+    // are the clip's edges and the paint snap puts both on the same device pixel.
+    float m_RowWidth = 0.0f;
 
     float m_RowHeight = 22.0f;
     float m_ChildIndentPx = 16.0f;
@@ -480,11 +535,18 @@ class TreeView : public UIElement
     bool m_SelectOnMouseUp = false;
     TreeId m_PendingSelectId = 0;
 
+    // False: a drop lands on the row under the pointer only (SetDropsBetweenRows).
+    bool m_DropsBetweenRows = true;
+
     // Transient drag-source highlight: while dragging a row that wasn't already selected, that row
     // shows the "selected" visual (without committing the model or swapping the inspector). Cleared
     // when the drag ends — a reorder commits the real selection, an EntityField drop reverts.
     bool m_DragHighlightActive = false;
     TreeId m_DragHighlightId = 0;
+    // The source row of a drag from this tree (0 = no drag), and the visible rows the drag moves, sorted.
+    // Each moving row carries the moving class until the drag ends.
+    TreeId m_MovingId = 0;
+    std::vector<TreeId> m_MovingIds;
 
     // Liveness token for the onDragEnded callback: the cross-window drag router owns the drag
     // session and can outlive this TreeView (e.g. the source window is closed mid-drag, destroying
@@ -504,18 +566,18 @@ class TreeView : public UIElement
 
     // Options/state
     bool m_ShowRoot = false;
-    std::set<TreeId> m_Expanded;
+    FlatSet<TreeId> m_Expanded;
     
     // Drag-to-toggle state for entity icons (enable/disable)
     bool m_IconDragging = false;
     bool m_IconDragTargetState = false; // The state to apply to all items (true = enable, false = disable)
-    std::set<TreeId> m_IconAppliedInCurrentDrag;
+    FlatSet<TreeId> m_IconAppliedInCurrentDrag;
 
     // Drag-to-toggle state for lock icons
     bool m_LockEnabled = false; // true only when SetOnLockClicked has been called
     bool m_LockDragging = false;
     bool m_LockDragTargetState = false;
-    std::set<TreeId> m_LockAppliedInCurrentDrag;
+    FlatSet<TreeId> m_LockAppliedInCurrentDrag;
 
     // Coalesce refresh requests that can arrive mid-frame (e.g. from editor change notifications).
     // We sometimes need a second virtualization pass after the UIManager has safely exited event

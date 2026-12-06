@@ -147,11 +147,6 @@
     },
     {
       "enabled": true,
-      "id": "HZBBuild",
-      "type": "HZBBuild"
-    },
-    {
-      "enabled": true,
       "id": "ScreenSpaceReflections",
       "input": "SceneColor",
       "output": "HDRSSSR",

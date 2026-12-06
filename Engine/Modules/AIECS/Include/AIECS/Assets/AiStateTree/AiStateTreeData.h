@@ -33,6 +33,14 @@ bool WriteAiStateTree(const AiStateTreeSource& source, std::string& outText, std
 /// `outError`: each refusal of ParseAiStateTreeSource and of CompileAiStateTree.
 bool ParseAiStateTree(std::string_view text, AiStateTreeData& out, std::string& outError);
 
+/// The keyword that a program file writes in a transition's "on" field for `trigger`, for example "condition". A
+/// signal row is an Event transition, and its keyword is "signal" (EventSignal tells it).
+std::string_view TriggerKeyword(AI::StateTreeTrigger trigger);
+
+/// The id of the signal that event `event` of `source` waits for; a null GUID when the event is the
+/// registered event EventNames[event].
+GUID EventSignal(const AiStateTreeSource& source, size_t event);
+
 /// Compiles `source.Definition` into `out` with AI::StateTreeProgram::Compile. A refusal names its state with
 /// StateRefusalName, so the log, the editor and a game's tools read the same text.
 bool CompileAiStateTree(const AiStateTreeSource& source, AI::StateTreeProgram& out, AI::StateTreeCompileError& outError);
@@ -44,5 +52,10 @@ std::string StateTitle(const AiStateTreeSource& source, size_t index);
 /// The name of state `index` of `source` in a refusal: "<name> (state <id>)", or "State <id>" when it has no
 /// name. `index` is an index of `source.Definition.States`.
 std::string StateRefusalName(const AiStateTreeSource& source, size_t index);
+
+/// The GameSDK macro that registers a name of `kind` ("input", "task", "condition" or "event"), for example
+/// "GE_REGISTER_AI_TASK". The refusal of an unregistered name and the Scribe panel's fix name it. `kind` must be
+/// one of the four.
+std::string_view RegistrationMacro(std::string_view kind);
 
 } // namespace GameEngine::AIECS

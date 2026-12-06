@@ -10,6 +10,7 @@
 #include "AssistantMode.h"
 #include "AssistantTools.h"
 
+#include "ECS/ECS.h"
 #include "Editor/Registries/DebugRequestGateRegistry.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -83,6 +84,26 @@ AssistantGate::SessionId OpenBound(AssistantGate& gate, AssistantMode mode, uint
     EXPECT_EQ(gate.Before(DebugRequestGateContext{"assistant_bind", clientId, &params}).Decision,
               DebugRequestDecision::Run);
     return session;
+}
+
+using Snapshot = Editor::UndoRedoService::SnapshotTarget::Snapshot;
+
+bool CaptureDragged(int* const& dragged, Snapshot& out)
+{
+    out.assign(1, static_cast<std::uint8_t>(*dragged));
+    return true;
+}
+
+bool ApplyDragged(int* const& dragged, const Snapshot& in)
+{
+    *dragged = in.front();
+    return true;
+}
+
+// The user's drag over a local int, which the test keeps alive for as long as the undo service.
+Editor::UndoRedoService::SnapshotTarget MakeDragTarget(int& dragged)
+{
+    return Editor::UndoRedoService::SnapshotTarget(&dragged, &CaptureDragged, &ApplyDragged);
 }
 } // namespace
 
@@ -221,9 +242,10 @@ TEST(AssistantGateTests, EveryToolHasAClassAnActionAndASubject)
         EXPECT_EQ(tool.Class == AssistantToolClass::Denied, !tool.DeniedReason.empty()) << tool.Name;
         EXPECT_TRUE(AssistantTools::Subject(tool.Name, nlohmann::json::object()).empty()) << tool.Name;
     }
-    const nlohmann::json setLight{{"entityId", 12}, {"component", "DirectionalLight"}, {"values", {{"Elevation", 12}}}};
+    const std::string light = ECS::EntityHandle(12, 1).ToString();
+    const nlohmann::json setLight{{"entityId", light}, {"component", "DirectionalLight"}, {"values", {{"Elevation", 12}}}};
     EXPECT_EQ(AssistantTools::Subject("mcp__editor_assistant__set_component", setLight),
-              "12 · DirectionalLight · Elevation 12");
+              light + " · DirectionalLight · Elevation 12");
     const std::vector<std::string> attached = AssistantTools::AttachedNames();
     EXPECT_EQ(std::find(attached.begin(), attached.end(), "undo"), attached.end());
     EXPECT_NE(std::find(attached.begin(), attached.end(), "input_text"), attached.end());
@@ -299,6 +321,7 @@ public:
     {
     }
     const char* GetName() const override { return "Set Light"; }
+    std::string GetTitle() const override { return "Sun: Intensity"; }
     void Do() override { ++m_Value; }
     void Undo() override { --m_Value; }
 
@@ -314,8 +337,9 @@ class BoundConnection
 public:
     static constexpr uint32_t kClient = 21;
 
-    explicit BoundConnection(AssistantMode mode)
-        : m_Gate([this] { return m_Now; })
+    // `undoConfig` sets the undo history's limit.
+    explicit BoundConnection(AssistantMode mode, Editor::UndoRedoService::Config undoConfig = {})
+        : Undo(undoConfig), m_Gate([this] { return m_Now; })
     {
         m_Registry.Register(m_Gate.AsDebugRequestGate());
         m_Session = OpenBound(m_Gate, mode, kClient);
@@ -370,7 +394,9 @@ std::function<void(Editor::UndoRedoService&)> TwoCommands(int& value)
     };
 }
 
-const nlohmann::json kSetLight{{"entityId", 12}, {"component", "DirectionalLight"}, {"values", {{"Elevation", 12}}}};
+// The text of the light entity that kSetLight names.
+const std::string kLight = ECS::EntityHandle(12, 1).ToString();
+const nlohmann::json kSetLight{{"entityId", kLight}, {"component", "DirectionalLight"}, {"values", {{"Elevation", 12}}}};
 } // namespace
 
 // An admitted edit is one undo step named for it, whatever its handler commits; the
@@ -382,12 +408,13 @@ TEST(AssistantGateTests, AnAdmittedEditIsOneNamedUndoStepWithItsIdInTheLedger)
     ASSERT_EQ(connection.Offer(101, "set_component", kSetLight, TwoCommands(value)), DebugRequestDecision::Run);
 
     ASSERT_EQ(connection.Undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(connection.Undo.PeekUndoName(), "Assistant: Set DirectionalLight (12)");
+    EXPECT_EQ(std::string(connection.Undo.GetUndoNameAt(connection.Undo.GetUndoCount() - 1)),
+              "Assistant: Set DirectionalLight (" + kLight + ")");
     const AssistantAction& action = connection.Action(101);
     EXPECT_EQ(action.State, AssistantActionState::Done);
     EXPECT_EQ(action.UndoEntryId, connection.Undo.GetUndoEntryIdAt(0));
-    EXPECT_EQ(action.UndoName, "Assistant: Set DirectionalLight (12)");
-    EXPECT_EQ(action.Subject, "12 · DirectionalLight · Elevation 12");
+    EXPECT_EQ(action.UndoName, "Assistant: Set DirectionalLight (" + kLight + ")");
+    EXPECT_EQ(action.Subject, kLight + " · DirectionalLight · Elevation 12");
     connection.Undo.Undo();
     EXPECT_EQ(value, 0) << "one undo takes back the whole call";
 }
@@ -405,7 +432,7 @@ TEST(AssistantGateTests, ARefusedThrowingOrEmptyCallLeavesNoStepAndNoOpenCompoun
               "set_component is not available in Read only: ask the user to switch the conversation to Auto.");
 
     connection.Gate().SetMode(connection.Session(), AssistantMode::Auto);
-    EXPECT_EQ(connection.Offer(202, "delete_entity", {{"entityId", 3}}, [](Editor::UndoRedoService&) {}),
+    EXPECT_EQ(connection.Offer(202, "delete_entity", {{"entityId", ECS::EntityHandle(3, 1).ToString()}}, [](Editor::UndoRedoService&) {}),
               DebugRequestDecision::Run);
     EXPECT_EQ(connection.Undo.GetUndoCount(), 0u);
     EXPECT_EQ(connection.Action(202).UndoEntryId, 0u);
@@ -417,7 +444,7 @@ TEST(AssistantGateTests, ARefusedThrowingOrEmptyCallLeavesNoStepAndNoOpenCompoun
                                   }),
                  std::runtime_error);
     ASSERT_EQ(connection.Undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(connection.Undo.PeekUndoName(), "Assistant: Create Entity (Lantern_01)");
+    EXPECT_STREQ(connection.Undo.GetUndoNameAt(connection.Undo.GetUndoCount() - 1), "Assistant: Create Entity (Lantern_01)");
     connection.Undo.Execute(std::make_unique<StepCommand>(value));
     EXPECT_EQ(connection.Undo.GetUndoCount(), 2u) << "the user's next edit is a step of its own, not inside a "
                                                       "compound the throw left open";
@@ -476,12 +503,9 @@ TEST(AssistantGateTests, AnAllowedCallThatWaitsForADragKeepsItsFirstWaitingBudge
     ASSERT_EQ(connection.Offer(801, "set_component", kSetLight, TwoCommands(value)), DebugRequestDecision::Park);
     connection.Pass(std::chrono::minutes(9));
     connection.Answer(801, AssistantAnswer::Allow);
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.Capture = [](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) {
-        out.assign(1, 0);
-        return true;
-    };
-    Editor::UndoRedoService::InteractiveEdit drag = connection.Undo.BeginInteractiveEdit("Move Rock_04", target);
+    int dragged = 0;
+    Editor::UndoRedoService::InteractiveEdit drag =
+        connection.Undo.BeginInteractiveEdit("Move Rock_04", MakeDragTarget(dragged));
     EXPECT_EQ(connection.Offer(801, "set_component", kSetLight, TwoCommands(value)), DebugRequestDecision::Park);
     EXPECT_EQ(connection.Action(801).WaitingFor, AssistantWaitReason::Edit);
     connection.Pass(std::chrono::seconds(61));
@@ -523,16 +547,8 @@ TEST(AssistantGateTests, AnEditDuringTheUsersDragWaitsForItsCommit)
 {
     BoundConnection connection(AssistantMode::Auto);
     int dragged = 0;
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.Capture = [&dragged](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) {
-        out.assign(1, static_cast<std::uint8_t>(dragged));
-        return true;
-    };
-    target.Apply = [&dragged](const Editor::UndoRedoService::SnapshotTarget::Snapshot& in) {
-        dragged = in.front();
-        return true;
-    };
-    Editor::UndoRedoService::InteractiveEdit drag = connection.Undo.BeginInteractiveEdit("Move Rock_04", target);
+    Editor::UndoRedoService::InteractiveEdit drag =
+        connection.Undo.BeginInteractiveEdit("Move Rock_04", MakeDragTarget(dragged));
     int value = 0;
 
     ASSERT_EQ(connection.Offer(601, "set_component", kSetLight, TwoCommands(value)), DebugRequestDecision::Park);
@@ -544,7 +560,7 @@ TEST(AssistantGateTests, AnEditDuringTheUsersDragWaitsForItsCommit)
     EXPECT_EQ(connection.Offer(601, "set_component", kSetLight, TwoCommands(value)), DebugRequestDecision::Run);
     ASSERT_EQ(connection.Undo.GetUndoCount(), 2u);
     EXPECT_STREQ(connection.Undo.GetUndoNameAt(0), "Move Rock_04");
-    EXPECT_STREQ(connection.Undo.GetUndoNameAt(1), "Assistant: Set DirectionalLight (12)");
+    EXPECT_EQ(std::string(connection.Undo.GetUndoNameAt(1)), "Assistant: Set DirectionalLight (" + kLight + ")");
 }
 
 namespace
@@ -579,7 +595,7 @@ TEST(AssistantGateTests, UndoThisTurnUndoesTheTurnsStepsNewestFirstAndRedoBrings
     EXPECT_EQ(DescribeTurn(connection, 1).Status, AssistantTurnUndo::State::Undone);
     EXPECT_EQ(value, 0);
     EXPECT_EQ(connection.Undo.GetUndoCount(), 0u);
-    EXPECT_STREQ(connection.Undo.PeekRedoName(), "Assistant: Set DirectionalLight (12)")
+    EXPECT_EQ(std::string(connection.Undo.GetRedoNameAt(0)), "Assistant: Set DirectionalLight (" + kLight + ")")
         << "undone newest first, so Redo starts from the turn's first step";
     const std::vector<AgentCallRowModel> rows = AgentCallRowModel::For(
         {}, connection.Gate().Ledger(connection.Session())->Actions(), 1, connection.Gate().UndoHistory());
@@ -604,7 +620,7 @@ TEST(AssistantGateTests, AUserStepOnTopDisablesUndoThisTurnAndNamesItUntilTheUse
 
     const AssistantTurnUndo blocked = DescribeTurn(connection, 1);
     EXPECT_EQ(blocked.Status, AssistantTurnUndo::State::Blocked);
-    EXPECT_EQ(blocked.Tooltip, "Your edit 'Set Light' came after this turn: undo it first, or use Undo History.");
+    EXPECT_EQ(blocked.Tooltip, "Your edit 'Sun: Intensity' came after this turn: undo it first, or use Undo History.");
     connection.Gate().RequestUndoTurn(connection.Session(), 1);
     connection.Gate().Update(&connection.Undo);
     EXPECT_EQ(connection.Undo.GetUndoCount(), 2u) << "the user's edit is never undone";
@@ -615,8 +631,7 @@ TEST(AssistantGateTests, AUserStepOnTopDisablesUndoThisTurnAndNamesItUntilTheUse
 
 TEST(AssistantGateTests, ATurnWhoseOldestStepWasTrimmedIsTooOldToUndoAsATurn)
 {
-    BoundConnection connection(AssistantMode::Auto);
-    connection.Undo = Editor::UndoRedoService(Editor::UndoRedoService::Config{2});
+    BoundConnection connection(AssistantMode::Auto, Editor::UndoRedoService::Config{2});
     int value = 0;
     ASSERT_EQ(connection.Offer(721, "create_entity", {{"name", "Lantern_01"}}, OneCommand(value)),
               DebugRequestDecision::Run);

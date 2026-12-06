@@ -20,7 +20,7 @@ paths:
 - Generic stays generic: a base class carries only what every subtype uses; engine UI core never special-cases a control type; a view does not know whether it is "primary" or in play mode.
 
 - A control is a class on the UI control base with its layout in XML and its styling in CSS, placed in the module that owns its use under that module's UI folder (`Controls`, `Inspectors`, `Panels` as the module needs) and registered through the registries. No imperative layout inside a panel, no control assembled from raw elements in place, no control filed under a hub. A control two modules share lives in the UI module's controls.
-- One editor design system: a badge, a pill, a notice row (text plus its fix as a button), a context-menu entry (label plus icon) and a pictured option are shared controls under `Engine/Modules/UI/Include/UI/Controls` or `Apps/Editor/Include/UI/Controls`, and a feature never styles its own. The same state reads the same in every panel: one pill color and one word for Added, for Removed, for an override. A shared control that lacks something gains it in its own change.
+- One editor design system: a badge, a pill, a notice row (text plus its fix as a button), a context-menu entry (label plus icon) and a pictured option are shared controls under `Engine/Modules/UI/Include/UI/Controls` or `Apps/Editor/Include/UI/Controls`, and a feature never styles its own. The same state reads the same in every panel: one pill color and one word for Added, for Removed, for an override. A shared control that lacks something gains it first, in a commit of its own (`CLAUDE.md`, Know what exists before you write).
 
 ## Understood without explanation
 

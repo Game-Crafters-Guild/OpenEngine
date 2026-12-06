@@ -60,10 +60,9 @@ uint32_t FlushPlanetHeightLayer(ECS::World& world, const std::filesystem::path& 
     if (!entity.IsValid() || !CBTTerrainECS::FindActiveTerrain(world, terrain) ||
         terrain.Domain != Components::TerrainDomain::Spherical)
         return 0;
-    const uint32 planet = entity.id;
-    if (!service.PlanetHeightLayerNeedsSave(planet))
+    if (!service.PlanetHeightLayerNeedsSave(entity))
         return 0;
-    const TerrainECS::TerrainService::PlanetPageOverlay* overlay = service.FindPlanetPageOverlay(planet);
+    const TerrainECS::TerrainService::PlanetPageOverlay* overlay = service.FindPlanetPageOverlay(entity);
     const uint64 version = overlay->SculptVersion;
     const bool empty = !overlay->Layer || overlay->Layer->Bytes() == 0u;
 
@@ -75,14 +74,19 @@ uint32_t FlushPlanetHeightLayer(ECS::World& world, const std::filesystem::path& 
         LowerCaseExtension(meta.Path) == kHeightLayerExtension)
         liveTarget = meta.Path;
     const bool hasExisting = !liveTarget.empty();
+    const std::filesystem::path stagedTarget =
+        hasExisting ? StagedZonePayloadPathFor(scenePath, guid, liveTarget) : std::filesystem::path{};
 
     if (staging)
     {
         // A backup never mints a file or changes the scene; an emptied sculpt waits for the next Save.
-        if (!hasExisting || empty || stagingLedger->StagedHeightLayerVersion == version)
+        const StagedZonePayload layer{guid, liveTarget};
+        if (stagedTarget.empty() || empty || stagingLedger->StagedHeightLayerVersion == version
+            || !RecordStagedZonePayloads(scenePath, std::span(&layer, 1)))
             return 0;
-        if (const std::string reason = PageStreaming::SaveHeightLayer(*overlay->Layer, StagedZonePayloadPathFor(liveTarget));
-            !reason.empty())
+        std::error_code ec;
+        std::filesystem::create_directories(stagedTarget.parent_path(), ec);
+        if (const std::string reason = PageStreaming::SaveHeightLayer(*overlay->Layer, stagedTarget); !reason.empty())
         {
             Logger::Log::Warning("The planet's height layer backup was not written: {}", reason);
             return 0;
@@ -99,10 +103,11 @@ uint32_t FlushPlanetHeightLayer(ECS::World& world, const std::filesystem::path& 
         if (hasExisting)
         {
             std::filesystem::remove(liveTarget, ec);
-            std::filesystem::remove(StagedZonePayloadPathFor(liveTarget), ec);
+            if (!stagedTarget.empty())
+                std::filesystem::remove(stagedTarget, ec);
         }
         SetHeightLayerReference(world, entity, GUID::Null(), notifications);
-        service.MarkPlanetHeightLayerSaved(planet, GUID::Null(), version);
+        service.MarkPlanetHeightLayerSaved(entity, GUID::Null(), version);
         return hasExisting ? 1u : 0u;
     }
 
@@ -120,18 +125,19 @@ uint32_t FlushPlanetHeightLayer(ECS::World& world, const std::filesystem::path& 
     }
     const auto saveEnd = std::chrono::steady_clock::now();
     // The live file supersedes a staged backup: a stale one would be offered after a later crash.
-    std::filesystem::remove(StagedZonePayloadPathFor(liveTarget), ec);
+    if (!stagedTarget.empty())
+        std::filesystem::remove(stagedTarget, ec);
 
     // The project resolves a file by its path-derived GUID: the reference takes that GUID.
     const auto registered = registry.RegisterAssetByPath(liveTarget);
     if (!registered.IsOk())
         Logger::Log::Warning("The planet's height layer {} was saved, but the project did not register it: the "
                              "Terrain's Height Layer keeps its earlier value and does not load this file",
-                             liveTarget.string());
+                             PathToUtf8(liveTarget));
     const GUID fileGuid = registered.IsOk() ? registered.Value() : guid;
     SetHeightLayerReference(world, entity, fileGuid, notifications);
-    service.MarkPlanetHeightLayerSaved(planet, fileGuid, version);
-    Logger::Log::Info("Planet height layer: wrote {} ({} KiB) in {:.1f} ms", liveTarget.filename().string(),
+    service.MarkPlanetHeightLayerSaved(entity, fileGuid, version);
+    Logger::Log::Info("Planet height layer: wrote {} ({} KiB) in {:.1f} ms", PathToUtf8(liveTarget.filename()),
                       std::filesystem::file_size(liveTarget, ec) / 1024u,
                       std::chrono::duration<float, std::milli>(saveEnd - saveStart).count());
     return 1;

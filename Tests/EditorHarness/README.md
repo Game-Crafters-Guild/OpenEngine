@@ -86,6 +86,7 @@ Each takes the same `GE_EDITOR_DEBUG_PORT` and runs on its own.
 | `project-startup.mjs` | Command-line project startup opens its configured scene without a save prompt; Import starts in the remembered parent folder. Takes `--scene=<path>` and `--parent=<path>` with the isolated fixture described in the script. |
 | `play-review-dismissal.mjs` | Entities created and deleted through the real Play snapshot and Undo paths; the review overlay renders, and pointer input afterwards lands. Asserts the rendered overlay, because `get_editor_state.modal` does not report it. |
 | `inspector-new-stack.mjs` | New Stack on an emitter that runs the default stack: the stack asset is written and assigned, the inspector rebuilds from a section's refresh callback once the asset loads, and the editor keeps answering. Red before the inspector deferred that rebuild (signal 11 in `InspectorPanel::TickSimulationRefresh`). Creates and deletes its own entity and undoes the created asset. |
+| `inspector-outside-enable.mjs` | A modifier switched off from the Terrain panel's row: the Inspector's section dot reads off at once, on after an undo and off after a redo. The same for another entity of a selection: its switch shows the mixed dash, on after an undo and the mixed dash after a redo. Red while the Inspector took every plain Commit for its entity as its own edit. Opens Window > Terrain when the panel is closed; creates and deletes its own terrain and two modifiers. |
 | `terrain-sculpt-roundtrip.mjs` | A brush edit on a live terrain reaches the heightfield, survives save and reopen, and comes back rendering — in both domains (planar `.tzone` sidecar, planet height layer `.gepage` sidecar; the planet arm reads the surface radius at the dab and the scene's unsaved state). Takes `--domain=planar\|spherical\|both` and `--keep`. |
 | `spline-path-drag.mjs` | One `simulate_mouse_drag` with a path draws an octagon with the spline tool and ends on its start; the stroke makes one spline, closed, with one knot per corner (on flat ground: terrain relief adds knots). Red before the drag took a path. Saves the scene to `--out=<folder>` (default the temp folder) to read the spline back, and deletes the spline. |
 
@@ -107,9 +108,14 @@ that isolates one feature. No script opens them automatically.
 ## Files
 
 - `harness.mjs` — the scenario runner.
-- `lib/ipc.mjs` — a minimal TCP IPC client, deliberately separate from the
-  `mcp/ge.mjs` CLI: the harness needs a client it can close deterministically
-  between scenarios. It carries no command list, so it cannot drift.
+- `lib/ipc.mjs` — the perf bench's TCP IPC client
+  (`Tools/Benchmarks/Rendering/perf-bench/ipc.mjs`) on the harness's port,
+  deliberately separate from the `mcp/ge.mjs` CLI: the harness needs a client it
+  can close deterministically between scenarios. It carries no command list, so
+  it cannot drift.
+- `lib/ipc.test.mjs` — tests of `lib/ipc.mjs` against a stand-in server on
+  127.0.0.1, with no editor: `node --test Tests/EditorHarness/lib/ipc.test.mjs`.
+  It is not registered with CTest.
 - `lib/pngdiff.mjs` — pure-JS PNG decoder and per-channel diff.
 - `lib/pngwrite.mjs` — solid-colour PNG encoder for generated fixtures.
 - `lib/helpers.mjs` — repo-root and editor-asset-root resolution, backup and

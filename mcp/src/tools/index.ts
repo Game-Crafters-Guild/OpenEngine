@@ -16,6 +16,7 @@ import { tools as renderSettings } from "./render-settings.js";
 import { tools as scene } from "./scene.js";
 import { tools as ui } from "./ui.js";
 import { tools as view } from "./view.js";
+import { tools as wind } from "./wind.js";
 import { tools as windowTools } from "./window.js";
 
 /**
@@ -26,6 +27,7 @@ export const allTools: readonly ToolDef[] = Object.freeze([
   ...editorState,
   ...scene,
   ...ground,
+  ...wind,
   ...ai,
   ...markups,
   ...animation,

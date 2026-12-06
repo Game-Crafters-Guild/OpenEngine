@@ -71,7 +71,7 @@ bool SampleGround(const GameEngine::TerrainECS::SurfaceHeightQuery& query, GameE
                   GameEngine::float32 worldZ, GameEngine::float32& outY)
 {
     GameEngine::TerrainECS::SurfaceHeightSample sample;
-    if (!query.SampleHeight(GameEngine::Mathematics::Vector3{worldX, 0.0f, worldZ},
+    if (!query.SampleHeight(GameEngine::Mathematics::WorldPosition{worldX, 0.0, worldZ},
                             GameEngine::TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
         return false;
     outY = sample.Height;
@@ -268,7 +268,7 @@ class WaterFillTermination : public ::testing::Test
             m_World.AddComponentImmediate(e, volume);
             Components::TerrainNoiseEffect fx{};
             fx.Blend = Components::TerrainModifierBlend::Add;
-            fx.Frequency = 5.0f;
+            fx.FeatureSize = 40.0f;
             fx.Amplitude = 2.0f;
             fx.Octaves = 4u;
             fx.Seed = 5u;
@@ -394,7 +394,7 @@ class WaterFillTermination : public ::testing::Test
         Repro repro;
         repro.Stations = BuildWaterStations();
 
-        const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, Vector3{});
+        const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, GameEngine::Mathematics::WorldPosition{});
         const float32 spacingX = terrain.LatticeSpacingX();
         const float32 spacingZ = terrain.LatticeSpacingZ();
         EXPECT_TRUE(terrain.IsValid());
@@ -413,8 +413,8 @@ class WaterFillTermination : public ::testing::Test
         }
         const float32 reach = std::max(0.0f, recipe.MaxHalfWidth);
         const float32 margin = reach + std::max(spacingX, spacingZ) * 2.0f;
-        const float32 originX = terrain.FootprintOriginX();
-        const float32 originZ = terrain.FootprintOriginZ();
+        const float32 originX = terrain.Footprint().X;
+        const float32 originZ = terrain.Footprint().Y;
         const int32 firstX = static_cast<int32>(std::floor((minX - margin - originX) / spacingX));
         const int32 lastX = static_cast<int32>(std::ceil((maxX + margin - originX) / spacingX));
         const int32 firstZ = static_cast<int32>(std::floor((minZ - margin - originZ) / spacingZ));
@@ -435,7 +435,7 @@ class WaterFillTermination : public ::testing::Test
             {
                 const float32 worldX = repro.Grid.WorldX(cx);
                 const uint32 index = repro.Grid.Index(cx, cz);
-                if (!terrain.ContainsXZ(worldX, worldZ) ||
+                if (!terrain.ContainsXZ({worldX, 0.0, worldZ}) ||
                     !SampleGround(terrain, worldX, worldZ, repro.Heights[index]))
                     repro.Heights[index] = 1.0e9f;
             }
@@ -448,7 +448,7 @@ class WaterFillTermination : public ::testing::Test
         params.FloorHeight = recipe.FloorHeight;
         repro.Field = SG::BuildSplineFillField(repro.Stations, repro.Grid, params);
 
-        repro.Run = BuildWaterFillRun(m_World, repro.Stations, recipe, GameEngine::Mathematics::Matrix4x4::Identity(),
+        repro.Run = BuildWaterFillRun(m_World, GameEngine::Mathematics::WorldPosition{}, repro.Stations, recipe, GameEngine::Mathematics::Matrix4x4::Identity(),
                                       /*single terrain*/ nullptr);
         return repro;
     }
@@ -868,7 +868,7 @@ TEST_F(WaterFillTermination, TheFillsGroundIsTheTerrainsOwnSamples)
 {
     BakeIslandTerrain();
 
-    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, Vector3{});
+    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(m_World, GameEngine::Mathematics::WorldPosition{});
     ASSERT_TRUE(terrain.IsValid());
     ASSERT_NE(terrain.WholeMap(), nullptr);
 
@@ -879,7 +879,7 @@ TEST_F(WaterFillTermination, TheFillsGroundIsTheTerrainsOwnSamples)
     const float32 spacingZ = terrain.LatticeSpacingZ();
     std::printf("\n[ground] heightfield %ux%u, spacing %.6f m, origin (%.3f, %.3f), "
                 "originY=%.3f, heightScale=%.3f\n",
-                width, height, spacingX, terrain.FootprintOriginX(), terrain.FootprintOriginZ(),
+                width, height, spacingX, terrain.Footprint().X, terrain.Footprint().Y,
                 terrain.OriginY(), terrain.HeightScale());
 
     // Every lattice corner the fill would read, against the array read the
@@ -889,8 +889,8 @@ TEST_F(WaterFillTermination, TheFillsGroundIsTheTerrainsOwnSamples)
     for (uint32 zi = 0; zi < height; ++zi)
         for (uint32 xi = 0; xi < width; ++xi)
         {
-            const float32 worldX = terrain.FootprintOriginX() + static_cast<float32>(xi) * spacingX;
-            const float32 worldZ = terrain.FootprintOriginZ() + static_cast<float32>(zi) * spacingZ;
+            const float32 worldX = terrain.Footprint().X + static_cast<float32>(xi) * spacingX;
+            const float32 worldZ = terrain.Footprint().Y + static_cast<float32>(zi) * spacingZ;
             float32 sampled;
             if (!SampleGround(terrain, worldX, worldZ, sampled))
                 continue;

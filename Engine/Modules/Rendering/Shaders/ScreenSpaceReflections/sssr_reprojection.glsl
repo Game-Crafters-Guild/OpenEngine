@@ -20,7 +20,7 @@ bool GE_SssrReprojectSurface(sampler2D motionTexture, vec2 uv, vec3 positionVS,
     }
     else
     {
-        vec4 clip = ge_prevViewProj * ge_invView * vec4(positionVS, 1.0);
+        vec4 clip = ge_prevViewProjRel * ge_invViewRel * vec4(positionVS, 1.0);
         if (!(clip.w > 1e-6)) return false;
         vec3 ndc = clip.xyz / clip.w;
         previousUv = GE_NdcToUv(ndc.xy + ge_taaJitter.zw);

@@ -50,7 +50,6 @@ class OceanSplineRaster
   public:
     // Returns true when the triangle set differs from the stored one.
     bool SetTriangles(std::vector<OceanRibbonTriangleGPU> triangles);
-    void RebaseOrigin(float x, float z, float y = 0);
     bool HasField(uint32 field) const
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
@@ -99,7 +98,7 @@ class OceanSplineRaster
     };
     // Triangle indices binned on a uniform XZ grid for the CPU queries: per cell
     // a (begin, count) pair, then the index lists in ascending triangle order.
-    // Rebuilt with the triangles; a rebase moves the origin with them.
+    // Rebuilt with the triangles.
     struct QueryGrid
     {
         float OriginX = 0, OriginZ = 0, CellSize = 1;
@@ -119,10 +118,10 @@ class OceanSplineRaster
     // Preorder BVH: branch records use A/B for min/max XYZ and Meta[1] for escape.
     std::vector<OceanRibbonTriangleGPU> m_UnderwaterTree;
     // XZ bounds (min x, min z, max x, max z) of the surface-carrying ribbons
-    // (flag 16), kept by SetTriangles and RebaseOrigin.
+    // (flag 16), kept by SetTriangles.
     Mathematics::Vector4 m_SurfaceBounds;
     bool m_HasSurfaceBounds = false;
-    // Same for the clip-field ribbons (flag 4), kept by SetTriangles and RebaseOrigin.
+    // Same for the clip-field ribbons (flag 4), kept by SetTriangles.
     Mathematics::Vector4 m_ClipBounds;
     bool m_HasClipBounds = false;
     std::array<Rendering::ComputePipelineId, 4> m_Pipelines{};

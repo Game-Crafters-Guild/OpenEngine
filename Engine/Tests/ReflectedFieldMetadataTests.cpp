@@ -1,5 +1,5 @@
-// The registry entries of the navigation, lens flare, UI document, cube LUT, DDGI and ocean
-// components: every field's kind, layout, flags, range, label, tooltip and enum names and labels, and the
+// The registry entries of the navigation, lens flare, UI document, cube LUT, DDGI, ground streaming
+// source and ocean components: every field's kind, layout, flags, range, label, tooltip and enum names and labels, and the
 // component's Add Component and save state, against a committed golden. A registration or a
 // marker that goes missing or changes a value fails here with the line that moved.
 // Regenerate only for an intended metadata change (GE_REFLECTED_METADATA_GOLDEN_REGEN=1).
@@ -27,6 +27,7 @@ namespace
 constexpr std::string_view kComponents[] = {
     "GameEngine::Components::CubeLutEffect",
     "GameEngine::Components::DDGIVolume",
+    "GameEngine::Components::GroundStreamingSource",
     "GameEngine::Components::LensFlareSource",
     "GameEngine::Components::NavigationAgent",
     "GameEngine::Components::NavigationSource",

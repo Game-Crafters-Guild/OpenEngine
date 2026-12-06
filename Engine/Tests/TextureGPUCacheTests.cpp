@@ -1,12 +1,11 @@
 // TextureService's GPU texture cache is reached from more than one thread, so it
 // owns its lock instead of documenting a contract the call sites do not keep.
 //
-// GetOrUpload resolves textures from the ECS extraction wave — TerrainExtraction,
-// OceanExtraction, LensFlareExtraction and EZTreeExtraction all call it, and
-// Systems.h:304 dispatches a wave's systems onto JobSystem workers — while the
-// render thread uploads, evicts and hot-swaps through the same map. As a bare
-// std::unordered_map that was a rehashing insert running under a concurrent
-// reader.
+// ECS extraction systems reach GetOrUpload, and SystemManager can fork a run of
+// two or more systems of one wave that are not exclusive onto JobSystem workers,
+// while the render thread uploads, evicts and hot-swaps through the same map. The
+// map is a FastHashMap under a std::shared_mutex: lookups take the shared
+// lock, and publishes, evictions and swaps take the exclusive one.
 //
 // These pin the structural property that a racy map cannot hold (every key that
 // was published is still present, and readers never miss a key that is), and the

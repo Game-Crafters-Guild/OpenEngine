@@ -6,6 +6,7 @@
 #include "AssetCore/AssetIgnoreRules.h"
 
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -104,6 +105,70 @@ TEST(AssetIgnoreRules, SignatureCoversToolOutputMarkers)
     EXPECT_NE(rules.Signature(), withDefaults);
 }
 
+TEST(AssetIgnoreRules, SignatureKeepsTheValueThatSnapshotsHold)
+{
+    // A snapshot saved by an earlier build holds the signature: these values are FNV-1a 64 of
+    // each rule's kind byte, its bytes and a zero byte, in the order that Signature reads them.
+    EXPECT_EQ(AssetIgnoreRules{}.Signature(), 667124315221780531ull);
+
+    AssetIgnoreRules dirName;
+    dirName.ignoredDirNamesLower.insert("x");
+    EXPECT_EQ(dirName.Signature(), 15991097557490676613ull);
+    AssetIgnoreRules fileName;
+    fileName.ignoredFileNamesLower.insert("x");
+    EXPECT_EQ(fileName.Signature(), 17746802007421387567ull);
+    AssetIgnoreRules extension;
+    extension.ignoredExtensionsLower.insert("x");
+    EXPECT_EQ(extension.Signature(), 15024899471937164642ull);
+    AssetIgnoreRules toolOutputName;
+    toolOutputName.toolOutputDirNamesLower.Insert("x");
+    EXPECT_EQ(toolOutputName.Signature(), 12018913742813848501ull);
+    AssetIgnoreRules marker;
+    marker.toolOutputMarkerFileNames.push_back("x");
+    EXPECT_EQ(marker.Signature(), 3869808391599198874ull);
+    AssetIgnoreRules prefix;
+    prefix.ignoredPrefixesLower.push_back("x");
+    EXPECT_EQ(prefix.Signature(), 8905695751885593779ull);
+    AssetIgnoreRules namePrefix;
+    namePrefix.ignoredDirNamePrefixesLower.push_back("x");
+    EXPECT_EQ(namePrefix.Signature(), 12117303241481303299ull);
+
+    // One rule in each kind pins the order in which Signature reads the kinds.
+    AssetIgnoreRules everyKind = dirName;
+    everyKind.ignoredFileNamesLower.insert("x");
+    everyKind.ignoredExtensionsLower.insert("x");
+    everyKind.toolOutputDirNamesLower.Insert("x");
+    everyKind.toolOutputMarkerFileNames.push_back("x");
+    everyKind.ignoredPrefixesLower.push_back("x");
+    everyKind.ignoredDirNamePrefixesLower.push_back("x");
+    EXPECT_EQ(everyKind.Signature(), 4466876521100225567ull);
+
+    // Bytes over 127 go in unsigned, and a set is read in unsigned byte order.
+    AssetIgnoreRules notAscii;
+    notAscii.ignoredPrefixesLower.push_back("kr\xC3\xA4uter/");
+    EXPECT_EQ(notAscii.Signature(), 2941486402351916454ull);
+    AssetIgnoreRules sortedNotAscii;
+    sortedNotAscii.ignoredDirNamesLower = {"z", "\xC3\xA4"};
+    EXPECT_EQ(sortedNotAscii.Signature(), 8613308460181324474ull);
+}
+
+TEST(AssetIgnoreRules, SignatureSeparatesWhereOneRuleEndsAndTheNextBegins)
+{
+    AssetIgnoreRules prefixesAbC;
+    prefixesAbC.ignoredPrefixesLower = {"ab", "c"};
+    AssetIgnoreRules prefixesABc;
+    prefixesABc.ignoredPrefixesLower = {"a", "bc"};
+    EXPECT_EQ(prefixesAbC.Signature(), 9797656555830981431ull);
+    EXPECT_EQ(prefixesABc.Signature(), 5553629522674616147ull);
+
+    AssetIgnoreRules dirNamesAbC;
+    dirNamesAbC.ignoredDirNamesLower = {"ab", "c"};
+    AssetIgnoreRules dirNamesABc;
+    dirNamesABc.ignoredDirNamesLower = {"a", "bc"};
+    EXPECT_EQ(dirNamesAbC.Signature(), 14245307897597699133ull);
+    EXPECT_EQ(dirNamesABc.Signature(), 1170573500564967517ull);
+}
+
 TEST(AssetIgnoreRules, PrefixRulesMatchAPathUnderADirectoryLinkAsTheWalkSpellsIt)
 {
     // A path under the root keeps the spelling of the walk. A directory link
@@ -121,5 +186,18 @@ TEST(AssetIgnoreRules, PrefixRulesMatchAPathUnderADirectoryLinkAsTheWalkSpellsIt
     rules.ignoredPrefixesLower.push_back("generated/");
     EXPECT_TRUE(rules.ShouldIgnoreFile(root / "Generated" / "Mesh.fbx", root));
     EXPECT_TRUE(rules.ShouldIgnoreDirectory(root / "Generated" / "Lods", root));
+    EXPECT_FALSE(rules.ShouldIgnoreFile(root / "Source" / "Mesh.fbx", root));
+}
+
+TEST(AssetIgnoreRules, PrefixRulesMatchAFolderWhoseNameIsNotAscii)
+{
+    // The walk compares the root-relative path as UTF-8, as the rules hold it. U+00E4 is in
+    // code page 1252, so a conversion through that code page gives other bytes.
+    const fs::path root = fs::temp_directory_path() / "Assets";
+    const fs::path folder = GameEngine::PathFromUtf8("Kr\xC3\xA4uter");
+    AssetIgnoreRules rules = AssetIgnoreRules::CreateDefault();
+    rules.ignoredPrefixesLower.push_back("kr\xC3\xA4uter/");
+    EXPECT_TRUE(rules.ShouldIgnoreFile(root / folder / "Mesh.fbx", root));
+    EXPECT_TRUE(rules.ShouldIgnoreDirectory(root / folder / "Lods", root));
     EXPECT_FALSE(rules.ShouldIgnoreFile(root / "Source" / "Mesh.fbx", root));
 }

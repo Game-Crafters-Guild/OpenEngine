@@ -6,6 +6,7 @@
 
 #include "Assets/HlodMemberGather.h"
 #include "Assets/ModelAsset.h"
+#include "Engine/Rendering/ModelMaterialBridge.h"
 
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
@@ -18,6 +19,8 @@
 #include "ECS/ECSTemplates.h" // World::AddComponent<T> bodies (component e.Set paths)
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+
+#include "ModelAssetFbxTestAccess.h"
 
 #include <gtest/gtest.h>
 
@@ -127,14 +130,15 @@ TEST(HlodMemberGather, GathersEligibleStaticMember) {
     EXPECT_EQ(m.ChosenLod, 2u); // LODCount()-1 for a 3-LOD mesh
     EXPECT_EQ(m.VertexCount, 3u);
     EXPECT_TRUE(m.CastsShadow);
-    EXPECT_FLOAT_EQ(m.WorldMatrix[12], 10.0f);
-    EXPECT_FLOAT_EQ(m.WorldMatrix[14], 20.0f);
-    // World AABB = local [0,2]x[0,1]x0 translated by (10,0,20).
-    EXPECT_FLOAT_EQ(m.WorldAabbMin[0], 10.0f);
-    EXPECT_FLOAT_EQ(m.WorldAabbMax[0], 12.0f);
-    EXPECT_FLOAT_EQ(m.WorldAabbMax[1], 1.0f);
+    EXPECT_EQ(m.Position, (Mathematics::WorldPosition{10.0, 0.0, 20.0}));
+    // The local bounds [0,2]x[0,1]x0, and in the frame at the origin they sit at (10,0,20).
+    const Mathematics::AABB bounds = m.LocalBounds.TransformToAABB(MemberFrameMatrix(m, Mathematics::WorldPosition{}).Data());
+    EXPECT_FLOAT_EQ(bounds.min.x, 10.0f);
+    EXPECT_FLOAT_EQ(bounds.max.x, 12.0f);
+    EXPECT_FLOAT_EQ(bounds.max.y, 1.0f);
+    EXPECT_FLOAT_EQ(bounds.min.z, 20.0f);
     EXPECT_EQ(gathered.Geometry[0], &bank.Models[modelGuid]->GetMesh(0));
-    EXPECT_EQ(gathered.Entities[0].id, e.GetHandle().id);
+    EXPECT_EQ(gathered.Entities[0], e.GetHandle());
     EXPECT_NE(m.MeshContentHash, 0ull);
     EXPECT_NE(m.MeshHandleKey, 0ull);
 }
@@ -244,4 +248,33 @@ TEST(HlodMemberGather, StableIdAndKeysAreDeterministic) {
     EXPECT_EQ(a.Members[0].StableId, b.Members[0].StableId);
     EXPECT_EQ(a.Members[0].MeshContentHash, b.Members[0].MeshContentHash);
     EXPECT_EQ(a.Members[0].MeshHandleKey, b.Members[0].MeshHandleKey);
+}
+
+// A member with no material of its own bakes with what it draws: its model's slot material, here the
+// material made from the file.
+TEST(HlodMemberGather, AFollowingMemberGathersItsModelsSlotMaterial) {
+    ECS::World world(nullptr);
+    ModelBank bank;
+    const GUID modelGuid = GUID::Derive(GUID::Null(), "model/Following");
+    auto model = std::make_unique<ModelAsset>(modelGuid, std::filesystem::path{});
+    ImportedMaterialData bark{};
+    bark.Name = "Bark";
+    ModelAssetFbxTestAccess::DemoteMasks(*model, {MakeTriangle()}, {bark}, {});
+    model->SetMeshesForTest({MakeTriangle()});
+    bank.Models[modelGuid] = std::move(model);
+
+    ECS::Entity e = world.Create();
+    e.Set(WorldAt(0.0f, 0.0f, 0.0f));
+    e.Set(UnitBounds());
+    MeshRenderer mr{};
+    mr.modelAssetGuid.Set(modelGuid);
+    e.Set(mr);
+    world.ProcessCommands();
+
+    const GatheredMembers gathered = GatherHlodMembers(world, bank.Resolver());
+
+    ASSERT_EQ(gathered.Members.size(), 1u);
+    EXPECT_EQ(gathered.Members[0].MaterialGuid,
+              Engine::Renderer::ModelMaterialBridge::DeriveMaterialGuid(modelGuid, 0));
+    EXPECT_EQ(gathered.SkippedNoMaterial, 0u);
 }

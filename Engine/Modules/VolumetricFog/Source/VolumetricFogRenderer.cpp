@@ -8,21 +8,26 @@
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Engine/Rendering/Pipeline/ViewExposureHistory.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
+#include "Engine/Rendering/ViewRegistry.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/Core/Pipeline/PipelineDescTranslator.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
-#include "Rendering/Core/ViewParamsLayout.h"
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Utils/TextureUploadHelpers.h"
 #include "Components/Rendering/Light.h"
 #include "Types/ColorUtils.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
@@ -52,7 +57,7 @@ bool VolumesModifyEmission(const std::vector<VolumetricFogLocalVolume>& volumes)
             continue;
         if (volume.densityMode == VolumetricFogDensityMode::Override)
             return true;
-        if (volume.emission[0] != 0.0f || volume.emission[1] != 0.0f || volume.emission[2] != 0.0f)
+        if (volume.emission.r != 0.0f || volume.emission.g != 0.0f || volume.emission.b != 0.0f)
             return true;
     }
     return false;
@@ -87,66 +92,50 @@ uint32_t DivCeil(uint32_t v, uint32_t d)
     return (v + d - 1u) / d;
 }
 
-uint32_t PcgHash(uint32_t v)
+// Writes `src` column-major into a matrix field of a GPU parameter struct.
+void CopyMatrix(float* dst, const Mathematics::Matrix4x4& src)
 {
-    v = v * 747796405u + 2891336453u;
-    uint32_t word = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
-    return (word >> 22u) ^ word;
+    std::memcpy(dst, src.Data(), sizeof(float) * 16);
 }
 
-void CopyMatrix(float* dst, const float* src)
+// The fog's base height relative to the origin of the camera's render origin sector, the frame the fog works in.
+float RelativeBaseHeight(const VolumetricFogSettings& settings, const CameraData& camera)
 {
-    std::memcpy(dst, src, sizeof(float) * 16);
+    const Mathematics::WorldPosition origin =
+        Mathematics::WorldPosition::FromSector(CameraRenderOriginSector(camera), Mathematics::Vector3{});
+    return static_cast<float>(static_cast<double>(settings.baseHeight) - origin.Y);
 }
 
-void MakeIdentity(float* dst)
+bool FogRayFromUv(const CameraData& camera, float u, float v, Mathematics::Vector3& ray)
 {
-    std::fill(dst, dst + 16, 0.0f);
-    dst[0] = dst[5] = dst[10] = dst[15] = 1.0f;
-}
+    const Mathematics::Matrix4x4 inv = Mathematics::Inverse(camera.viewProjRel);
 
-void TransformPoint(const float* m, const float in[4], float out[4])
-{
-    out[0] = m[0] * in[0] + m[4] * in[1] + m[8]  * in[2] + m[12] * in[3];
-    out[1] = m[1] * in[0] + m[5] * in[1] + m[9]  * in[2] + m[13] * in[3];
-    out[2] = m[2] * in[0] + m[6] * in[1] + m[10] * in[2] + m[14] * in[3];
-    out[3] = m[3] * in[0] + m[7] * in[1] + m[11] * in[2] + m[15] * in[3];
-}
-
-bool FogRayFromUv(const CameraData& camera, float u, float v, float ray[3])
-{
-    Mathematics::Matrix4x4 vp = camera.viewProj;
-    Mathematics::Matrix4x4 inv = Mathematics::Inverse(vp);
-
-    const float clip[4] = {u * 2.0f - 1.0f, (1.0f - v) * 2.0f - 1.0f, 0.0f, 1.0f};
-    float world[4]{};
-    TransformPoint(inv.Data(), clip, world);
-    if (std::abs(world[3]) <= 1.0e-6f)
+    const Mathematics::Vector4 clip(u * 2.0f - 1.0f, (1.0f - v) * 2.0f - 1.0f, 0.0f, 1.0f);
+    const Mathematics::Vector4 farPoint = inv.Transform(clip);
+    if (std::abs(farPoint.w) <= 1.0e-6f)
         return false;
 
-    const float invW = 1.0f / world[3];
-    ray[0] = world[0] * invW - camera.cameraPos.x;
-    ray[1] = world[1] * invW - camera.cameraPos.y;
-    ray[2] = world[2] * invW - camera.cameraPos.z;
-    const float len = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1] + ray[2] * ray[2]);
+    const float invW = 1.0f / farPoint.w;
+    ray = Mathematics::Vector3(farPoint.x * invW, farPoint.y * invW, farPoint.z * invW) -
+          CameraEyeRelativeToOrigin(camera);
+    const float len = ray.Length();
     if (len <= 1.0e-6f)
         return false;
-    const float invLen = 1.0f / len;
-    ray[0] *= invLen;
-    ray[1] *= invLen;
-    ray[2] *= invLen;
+    ray = ray * (1.0f / len);
     return true;
 }
 
 float EstimateVisibleFogLayerDistance(const VolumetricFogSettings& settings, const CameraData& camera)
 {
     const float heightFalloff = std::max(settings.heightFalloff, 0.01f);
+    const float baseHeight = RelativeBaseHeight(settings, camera);
+    const float eyeHeight = CameraEyeRelativeToOrigin(camera).y;
     const float layerHeights[] = {
-        settings.baseHeight,
-        settings.baseHeight + heightFalloff,
-        settings.baseHeight + heightFalloff * 3.0f,
+        baseHeight,
+        baseHeight + heightFalloff,
+        baseHeight + heightFalloff * 3.0f,
     };
-    const float uvSamples[][2] = {
+    const Mathematics::Vector2 uvSamples[] = {
         {0.50f, 0.50f},
         {0.50f, 0.68f},
         {0.50f, 0.86f},
@@ -155,16 +144,16 @@ float EstimateVisibleFogLayerDistance(const VolumetricFogSettings& settings, con
     };
 
     float maxDistance = 0.0f;
-    for (const auto& uv : uvSamples)
+    for (const Mathematics::Vector2& uv : uvSamples)
     {
-        float ray[3]{};
-        if (!FogRayFromUv(camera, uv[0], uv[1], ray))
+        Mathematics::Vector3 ray;
+        if (!FogRayFromUv(camera, uv.x, uv.y, ray))
             continue;
         for (float layerHeight : layerHeights)
         {
-            if (std::abs(ray[1]) <= 1.0e-5f)
+            if (std::abs(ray.y) <= 1.0e-5f)
                 continue;
-            const float t = (layerHeight - camera.cameraPos.y) / ray[1];
+            const float t = (layerHeight - eyeHeight) / ray.y;
             if (t > 0.0f)
                 maxDistance = std::max(maxDistance, t + heightFalloff * 6.0f);
         }
@@ -177,10 +166,17 @@ bool IsFogActive(const VolumetricFogSettings& settings)
     return settings.enabled && (settings.density > 0.0f || !settings.localVolumes.empty()) && settings.maxDistance > 0.0f;
 }
 
+// Two fog volume centers within 0.1 mm of each other, compared in double.
+bool NearPosition(const Mathematics::WorldPosition& a, const Mathematics::WorldPosition& b)
+{
+    constexpr double kTolerance = 0.0001;
+    return std::abs(a.X - b.X) <= kTolerance && std::abs(a.Y - b.Y) <= kTolerance && std::abs(a.Z - b.Z) <= kTolerance;
+}
+
 bool IsTemporalCompatible(const VolumetricFogSettings& a, const VolumetricFogSettings& b)
 {
     constexpr float eps = 0.0001f;
-    auto near3 = [](const float lhs[3], const float rhs[3]) {
+    auto near3 = [](const auto& lhs, const auto& rhs) {
         return std::abs(lhs[0] - rhs[0]) <= eps &&
                std::abs(lhs[1] - rhs[1]) <= eps &&
                std::abs(lhs[2] - rhs[2]) <= eps;
@@ -195,7 +191,7 @@ bool IsTemporalCompatible(const VolumetricFogSettings& a, const VolumetricFogSet
             av.shape != bv.shape ||
             av.densityMode != bv.densityMode ||
             av.gradientMode != bv.gradientMode ||
-            !near3(av.center, bv.center) ||
+            !NearPosition(av.center, bv.center) ||
             !near3(av.axisX, bv.axisX) ||
             !near3(av.axisY, bv.axisY) ||
             !near3(av.axisZ, bv.axisZ) ||
@@ -209,14 +205,6 @@ bool IsTemporalCompatible(const VolumetricFogSettings& a, const VolumetricFogSet
         }
     }
     return a.isGlobal == b.isGlobal &&
-           a.localVolumeValid == b.localVolumeValid &&
-           a.localVolumeShape == b.localVolumeShape &&
-           near3(a.localVolumeCenter, b.localVolumeCenter) &&
-           near3(a.localVolumeAxisX, b.localVolumeAxisX) &&
-           near3(a.localVolumeAxisY, b.localVolumeAxisY) &&
-           near3(a.localVolumeAxisZ, b.localVolumeAxisZ) &&
-           near3(a.localVolumeHalfExtents, b.localVolumeHalfExtents) &&
-           std::abs(a.localVolumeBlendDistance - b.localVolumeBlendDistance) <= eps &&
            a.xyCellSizePixels == b.xyCellSizePixels &&
            a.zSliceCount == b.zSliceCount &&
            std::abs(a.maxDistance - b.maxDistance) <= eps &&
@@ -230,7 +218,7 @@ float ComputeEffectiveMaxDistance(const VolumetricFogSettings& settings, const C
         return authoredMax;
 
     const float heightFalloff = std::max(settings.heightFalloff, 0.01f);
-    const float heightGap = std::abs(camera.cameraPos.y - settings.baseHeight);
+    const float heightGap = std::abs(CameraEyeRelativeToOrigin(camera).y - RelativeBaseHeight(settings, camera));
     const float layerReach = heightGap + heightFalloff * 10.0f;
     const float visibleLayerReach = EstimateVisibleFogLayerDistance(settings, camera);
     const float adaptiveCap = std::max(authoredMax * 64.0f, 65536.0f);
@@ -271,8 +259,7 @@ float SkyAmbientChannel(float dayHorizon, float nightHorizonTint, float nightSky
 
 ColorLinear ResolveFogAmbient(RenderServices& services, const VolumetricFogSettings& settings)
 {
-    ColorLinear ambient(
-        settings.ambientScatteringTint[0], settings.ambientScatteringTint[1], settings.ambientScatteringTint[2]);
+    ColorLinear ambient = settings.ambientScatteringTint;
 
     auto* skyFeature = services.GetFeature<SkyRenderFeature>();
     if (!skyFeature || !skyFeature->HasActiveSettings())
@@ -315,16 +302,9 @@ bool SunLightingChangedEnough(const ResolvedFogSun& history, const ResolvedFogSu
 
     const float oldColorScale = std::max(ColorUtils::LinearRec709Luminance(historyColor), 0.001f);
     const float newColorScale = std::max(ColorUtils::LinearRec709Luminance(sunColor), 0.001f);
-    const float oldChannels[3] = {historyColor.r, historyColor.g, historyColor.b};
-    const float newChannels[3] = {sunColor.r, sunColor.g, sunColor.b};
-    for (int i = 0; i < 3; ++i)
-    {
-        const float oldC = oldChannels[i] / oldColorScale;
-        const float newC = newChannels[i] / newColorScale;
-        if (std::abs(oldC - newC) > 0.25f)
-            return true;
-    }
-    return false;
+    return std::abs(historyColor.r / oldColorScale - sunColor.r / newColorScale) > 0.25f ||
+           std::abs(historyColor.g / oldColorScale - sunColor.g / newColorScale) > 0.25f ||
+           std::abs(historyColor.b / oldColorScale - sunColor.b / newColorScale) > 0.25f;
 }
 
 // Writes a pass's descriptor bindings, skipping any binding the pass's layout
@@ -400,11 +380,6 @@ struct alignas(16) VolumetricFogRenderer::FogGpuParams
     float albedoDensity[4];
     float emissionAnisotropy[4];
     float heightParams[4];
-    float localVolumeCenterShape[4];
-    float localVolumeAxisXHalfExtent[4];
-    float localVolumeAxisYHalfExtent[4];
-    float localVolumeAxisZHalfExtent[4];
-    float localVolumeParams[4];
     float noiseParams[4];
     float noiseVelocityTime[4];
     float noiseChannelWeights[4];
@@ -415,11 +390,24 @@ struct alignas(16) VolumetricFogRenderer::FogGpuParams
     float fogExtraParams[4];
     float prevViewProj[16];
     float prevCameraPos[4];
+    float noiseOriginPhase[4];
+    Mathematics::Vector4 iblUp;
 };
+
+VolumetricFogRenderer::VolumetricFogRenderer(ViewRegistry& views)
+    : m_ViewReleased(views.RegisterViewReleased([this](ViewId viewId) { ReleaseView(viewId); }))
+{
+}
 
 VolumetricFogRenderer::~VolumetricFogRenderer()
 {
     DestroyResources();
+}
+
+void VolumetricFogRenderer::ReleaseView(ViewId viewId)
+{
+    // The entry holds CPU state only: the fog's per-frame buffers come from the frame's upload ring.
+    m_PerView.Erase(viewId);
 }
 
 bool VolumetricFogRenderer::Initialize(IDevice* device)
@@ -468,9 +456,6 @@ bool VolumetricFogRenderer::Initialize(IDevice* device)
         {18, DescriptorType::CombinedImageSampler, 1, kComputeStage},
         {19, DescriptorType::StorageBuffer, 1, kComputeStage},
         {20, DescriptorType::CombinedImageSampler, 1, kComputeStage},
-        // The view parameters: the light cull and the lighting compose world light positions from the
-        // relative light buffer with the view's render origin.
-        {kViewParamsBinding, DescriptorType::UniformBuffer, 1, kComputeStage},
     };
 
     m_CompositeLayout.debugName = "VolumetricFog.Composite.Set0";
@@ -478,8 +463,8 @@ bool VolumetricFogRenderer::Initialize(IDevice* device)
         {0, DescriptorType::CombinedImageSampler, 1, kFragmentStage},
         {1, DescriptorType::CombinedImageSampler, 1, kFragmentStage},
         {2, DescriptorType::UniformBuffer, 1, kFragmentStage},
-        // Irradiance cube for the analytic far-fog in-scatter color (gated by
-        // iblEnabled; bound only when the IBL feature is live).
+        // Irradiance cube for the analytic far-fog in-scatter color, read only under iblEnabled. The black cube
+        // stands in without the IBL cube; with IBL initialized and no cube it is read and adds no light.
         {3, DescriptorType::CombinedImageSampler, 1, kFragmentStage},
         // The view's ExposureHistory: the in-scatter is stored at the pre-exposure P.
         {4, DescriptorType::StorageBuffer, 1, kFragmentStage},
@@ -488,25 +473,36 @@ bool VolumetricFogRenderer::Initialize(IDevice* device)
     return m_Initialized;
 }
 
+void VolumetricFogRenderer::OnDeviceRebuilt(IDevice* device)
+{
+    // The rebuild freed these slots already, so set the handles to empty and do not destroy them.
+    m_Device = device;
+    m_LinearClampSampler = {};
+    m_JitterAtlasSampler = {};
+    m_DensityNoiseSampler = {};
+    m_JitterAtlasTexture = {};
+    m_DensityNoiseTexture = {};
+    m_ZeroUniformBuffer = {};
+    m_ZeroStorageBuffer = {};
+    // The intern ids survive a rebuild, but Initialize makes the descs again: intern them from the new descs.
+    m_CullPipelineId = {};
+    m_MediaPipelineId = {};
+    m_LightingPipelineId = {};
+    m_FilterPipelineId = {};
+    m_IntegratePipelineId = {};
+    m_TemporalPipelineId = {};
+    m_CompositePipelineId = {};
+    m_Initialized = false;
+    m_InitAttempted = false;
+    // The pool makes the history textures again with no content.
+    for (const auto& [viewId, state] : m_PerView)
+        ResetHistory(viewId);
+}
+
 void VolumetricFogRenderer::DestroyResources()
 {
     if (m_Device)
     {
-        for (auto& [_, state] : m_PerView)
-        {
-            for (auto& buf : state.ubo)
-            {
-                if (buf.IsValid())
-                    m_Device->DestroyBuffer(buf);
-                buf = {};
-            }
-            for (auto& buf : state.localVolumeBuffer)
-            {
-                if (buf.IsValid())
-                    m_Device->DestroyBuffer(buf);
-                buf = {};
-            }
-        }
         if (m_LinearClampSampler.IsValid())
             m_Device->DestroySampler(m_LinearClampSampler);
         if (m_JitterAtlasSampler.IsValid())
@@ -529,7 +525,7 @@ void VolumetricFogRenderer::DestroyResources()
     m_DensityNoiseTexture = {};
     m_ZeroUniformBuffer = {};
     m_ZeroStorageBuffer = {};
-    m_PerView.clear();
+    m_PerView.Clear();
     m_Device = nullptr;
     m_Initialized = false;
 }
@@ -568,7 +564,7 @@ bool VolumetricFogRenderer::CreateJitterAtlasTexture()
             for (uint32_t x = 0; x < atlasSize; ++x)
             {
                 const uint32_t h =
-                    PcgHash(x * 1973u ^ y * 9277u ^ z * 26699u ^ 0x9E3779B9u);
+                    Hashing::PcgHash32(x * 1973u ^ y * 9277u ^ z * 26699u ^ 0x9E3779B9u);
                 const float whiteRank = static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
                 const float stratified =
                     Math::Fract((static_cast<float>(x * 13u + y * 17u + z * 19u) + 0.5f) / static_cast<float>(atlasSize) +
@@ -660,7 +656,7 @@ bool VolumetricFogRenderer::CreateDensityNoiseAtlasTexture()
                     uint32_t scale = 1u;
                     for (uint32_t octave = 0; octave < 4; ++octave)
                     {
-                        const uint32_t h = PcgHash(
+                        const uint32_t h = Hashing::PcgHash32(
                             ((x * scale + c * 11u) * 1973u) ^
                             ((y * scale + octave * 17u) * 9277u) ^
                             ((z * scale + c * 29u) * 26699u) ^
@@ -852,7 +848,7 @@ GraphicsPipelineId VolumetricFogRenderer::EnsureCompositePipeline(IDevice& devic
 
 void VolumetricFogRenderer::SetSettings(ViewId viewId, const VolumetricFogSettings& settings)
 {
-    auto& state = m_PerView[viewId];
+    PerViewState& state = m_PerView.GetOrInsert(viewId);
     const bool wasActive = IsFogActive(state.settings);
     const bool nowActive = IsFogActive(settings);
     const bool canUseTemporal = nowActive && settings.temporalEnabled && settings.temporalBlend > 0.0f;
@@ -866,8 +862,8 @@ void VolumetricFogRenderer::SetSettings(ViewId viewId, const VolumetricFogSettin
 
 const VolumetricFogSettings& VolumetricFogRenderer::GetSettings(ViewId viewId) const
 {
-    auto it = m_PerView.find(viewId);
-    return it != m_PerView.end() ? it->second.settings : m_DefaultSettings;
+    const PerViewState* state = m_PerView.Find(viewId);
+    return state ? state->settings : m_DefaultSettings;
 }
 
 void VolumetricFogRenderer::SetEnabled(ViewId viewId, bool enabled)
@@ -884,59 +880,24 @@ bool VolumetricFogRenderer::IsEnabled(ViewId viewId) const
 
 void VolumetricFogRenderer::ResetHistory(ViewId viewId)
 {
-    auto it = m_PerView.find(viewId);
-    if (it == m_PerView.end())
+    PerViewState* found = m_PerView.Find(viewId);
+    if (!found)
         return;
 
-    auto& state = it->second;
+    PerViewState& state = *found;
     state.historyValid = false;
     state.historyFrame = 0;
-    MakeIdentity(state.previousViewProj);
-    state.previousCameraPos[0] = 0.0f;
-    state.previousCameraPos[1] = 0.0f;
-    state.previousCameraPos[2] = 0.0f;
-    state.previousCameraPos[3] = 1.0f;
-}
-
-BufferHandle VolumetricFogRenderer::GetOrCreateUBO(PerViewState& state, uint32_t slot)
-{
-    slot %= IDevice::kMaxSupportedFramesInFlight;
-    if (!state.ubo[slot].IsValid())
-    {
-        BufferDesc bd{};
-        bd.size = sizeof(FogGpuParams);
-        bd.usage = static_cast<uint32_t>(BufferUsage::Uniform);
-        bd.memoryUsage = BufferMemoryUsage::Upload;
-        bd.flags = BufferCreateFlags::PersistentlyMapped;
-        bd.debugName = "VolumetricFog.Params";
-        state.ubo[slot] = m_Device->CreateBuffer(bd);
-    }
-    return state.ubo[slot];
-}
-
-BufferHandle VolumetricFogRenderer::GetOrCreateLocalVolumeBuffer(PerViewState& state, uint32_t slot)
-{
-    slot %= IDevice::kMaxSupportedFramesInFlight;
-    if (!state.localVolumeBuffer[slot].IsValid())
-    {
-        BufferDesc bd{};
-        bd.size = sizeof(FogLocalVolumeBufferGpu);
-        bd.usage = static_cast<uint32_t>(BufferUsage::Storage);
-        bd.memoryUsage = BufferMemoryUsage::Upload;
-        bd.flags = BufferCreateFlags::PersistentlyMapped;
-        bd.debugName = "VolumetricFog.LocalVolumeBuffer";
-        state.localVolumeBuffer[slot] = m_Device->CreateBuffer(bd);
-    }
-    return state.localVolumeBuffer[slot];
+    state.previousViewProjRel = Mathematics::Matrix4x4::Identity();
+    state.previousSector = {};
+    state.previousEye = Mathematics::WorldPosition{};
 }
 
 BufferHandle VolumetricFogRenderer::GetZeroUniformBuffer(IDevice* dev)
 {
     if (!m_ZeroUniformBuffer.IsValid() && dev)
     {
-        // Covers the largest uniform block it stands in for. Zero view parameters put the render origin at
-        // the world origin.
-        constexpr size_t kBytes = std::max(sizeof(ShadowDataGPU), sizeof(ViewParamsUBO));
+        // Covers the largest uniform block it stands in for: the cascade and the spot shadow data.
+        constexpr size_t kBytes = std::max(sizeof(ShadowDataGPU), sizeof(SpotShadowDataGPU));
         const std::vector<uint8_t> zero(kBytes, 0u);
         BufferDesc bd{};
         bd.size = kBytes;
@@ -948,16 +909,6 @@ BufferHandle VolumetricFogRenderer::GetZeroUniformBuffer(IDevice* dev)
         dev->UpdateBuffer(m_ZeroUniformBuffer, 0, kBytes, zero.data());
     }
     return m_ZeroUniformBuffer;
-}
-
-void VolumetricFogRenderer::BindViewParams(IDevice& dev, DescriptorSetHandle set,
-                                           const Pipeline::PipelineBufferBindingRG& viewParams)
-{
-    if (viewParams.IsValid())
-        dev.UpdateBufferBinding(set, kViewParamsBinding, viewParams.Buffer, static_cast<size_t>(viewParams.Offset),
-                                sizeof(ViewParamsUBO));
-    else
-        dev.UpdateBufferBinding(set, kViewParamsBinding, GetZeroUniformBuffer(&dev), 0, sizeof(ViewParamsUBO));
 }
 
 BufferHandle VolumetricFogRenderer::GetZeroStorageBuffer(IDevice* dev)
@@ -991,85 +942,77 @@ void VolumetricFogRenderer::FillParams(
     FogGpuParams& out) const
 {
     const auto& s = GetSettings(viewId);
-    Mathematics::Matrix4x4 vp = camera.viewProj;
-    Mathematics::Matrix4x4 inv = Mathematics::Inverse(vp);
-
-    CopyMatrix(out.invViewProj, inv.Data());
-    CopyMatrix(out.view, camera.view.Data());
-    out.cameraPos[0] = camera.cameraPos.x;
-    out.cameraPos[1] = camera.cameraPos.y;
-    out.cameraPos[2] = camera.cameraPos.z;
+    // The fog works relative to the view's render origin: its own unjittered matrices and eye in that
+    // frame, and every world-space term moved into it here, in double.
+    const Mathematics::Matrix4x4 inv = Mathematics::Inverse(camera.viewProjRel);
+    CopyMatrix(out.invViewProj, inv);
+    CopyMatrix(out.view, camera.viewRel);
+    const Mathematics::Vector3 eye = CameraEyeRelativeToOrigin(camera);
+    out.cameraPos[0] = eye.x;
+    out.cameraPos[1] = eye.y;
+    out.cameraPos[2] = eye.z;
     out.cameraPos[3] = 1.0f;
+    const Mathematics::WorldPosition origin =
+        Mathematics::WorldPosition::FromSector(CameraRenderOriginSector(camera), Mathematics::Vector3{});
 
-    auto stateIt = m_PerView.find(viewId);
-    const ResolvedFogSun sun = stateIt != m_PerView.end() ? stateIt->second.currentSun : ResolvedFogSun{};
+    const PerViewState* viewState = m_PerView.Find(viewId);
+    const ResolvedFogSun sun = viewState ? viewState->currentSun : ResolvedFogSun{};
     out.sunDirection[0] = sun.Direction.x;
     out.sunDirection[1] = sun.Direction.y;
     out.sunDirection[2] = sun.Direction.z;
     out.sunDirection[3] = 0.0f;
-    out.sunColor[0] = sun.Color.r * s.sunScatteringTint[0] * sun.Intensity;
-    out.sunColor[1] = sun.Color.g * s.sunScatteringTint[1] * sun.Intensity;
-    out.sunColor[2] = sun.Color.b * s.sunScatteringTint[2] * sun.Intensity;
+    out.sunColor[0] = sun.Color.r * s.sunScatteringTint.r * sun.Intensity;
+    out.sunColor[1] = sun.Color.g * s.sunScatteringTint.g * sun.Intensity;
+    out.sunColor[2] = sun.Color.b * s.sunScatteringTint.b * sun.Intensity;
     out.sunColor[3] = sun.Intensity;
     const ColorLinear ambient = ResolveFogAmbient(services, s);
     out.ambientColor[0] = ambient.r;
     out.ambientColor[1] = ambient.g;
     out.ambientColor[2] = ambient.b;
-    // When the engine-shared IBL cube is live, the lighting pass samples it for
-    // indirect in-scatter and uses .w as the intensity scale; otherwise the
-    // shader keeps the flat ambient fallback (see uDensityParams.w below).
+    // With the IBL cube live the fog lights its in-scatter from it, scaled by .w, else by the flat ambient
+    // (uDensityParams.w). The cube is on world axes: its sky and ground lie along the sky bake eye's up.
     float iblIntensity = 0.0f;
     bool iblEnabled = false;
+    Mathematics::Vector3 iblUp(0.0f, 1.0f, 0.0f);
     if (auto* ibl = services.GetFeature<ImageBasedLightingFeature>(); ibl && ibl->IsInitialized())
     {
         iblEnabled = true;
         iblIntensity = std::max(ibl->GetIblIntensity(), 0.0f);
+        iblUp = ibl->GetSkyBakeEyeUp();
     }
     out.ambientColor[3] = iblIntensity;
-    out.albedoDensity[0] = s.albedo[0];
-    out.albedoDensity[1] = s.albedo[1];
-    out.albedoDensity[2] = s.albedo[2];
+    out.iblUp = Mathematics::Vector4(iblUp.x, iblUp.y, iblUp.z, 0.0f);
+    out.albedoDensity[0] = s.albedo.r;
+    out.albedoDensity[1] = s.albedo.g;
+    out.albedoDensity[2] = s.albedo.b;
     out.albedoDensity[3] = std::max(s.density, 0.0f);
-    out.emissionAnisotropy[0] = s.emission[0];
-    out.emissionAnisotropy[1] = s.emission[1];
-    out.emissionAnisotropy[2] = s.emission[2];
+    out.emissionAnisotropy[0] = s.emission.r;
+    out.emissionAnisotropy[1] = s.emission.g;
+    out.emissionAnisotropy[2] = s.emission.b;
     out.emissionAnisotropy[3] = std::clamp(s.anisotropy, -0.95f, 0.95f);
-    out.heightParams[0] = s.baseHeight;
+    out.heightParams[0] = RelativeBaseHeight(s, camera);
     out.heightParams[1] = std::max(s.heightFalloff, 0.01f);
-    out.heightParams[2] = (stateIt != m_PerView.end() && stateIt->second.hasLocalFogLights) ? 1.0f : 0.0f;
+    out.heightParams[2] = (viewState && viewState->hasLocalFogLights) ? 1.0f : 0.0f;
     out.heightParams[3] = s.isGlobal ? 1.0f : 0.0f;
-    out.localVolumeCenterShape[0] = s.localVolumeCenter[0];
-    out.localVolumeCenterShape[1] = s.localVolumeCenter[1];
-    out.localVolumeCenterShape[2] = s.localVolumeCenter[2];
-    out.localVolumeCenterShape[3] = static_cast<float>(s.localVolumeShape);
-    out.localVolumeAxisXHalfExtent[0] = s.localVolumeAxisX[0];
-    out.localVolumeAxisXHalfExtent[1] = s.localVolumeAxisX[1];
-    out.localVolumeAxisXHalfExtent[2] = s.localVolumeAxisX[2];
-    out.localVolumeAxisXHalfExtent[3] = std::max(s.localVolumeHalfExtents[0], 0.001f);
-    out.localVolumeAxisYHalfExtent[0] = s.localVolumeAxisY[0];
-    out.localVolumeAxisYHalfExtent[1] = s.localVolumeAxisY[1];
-    out.localVolumeAxisYHalfExtent[2] = s.localVolumeAxisY[2];
-    out.localVolumeAxisYHalfExtent[3] = std::max(s.localVolumeHalfExtents[1], 0.001f);
-    out.localVolumeAxisZHalfExtent[0] = s.localVolumeAxisZ[0];
-    out.localVolumeAxisZHalfExtent[1] = s.localVolumeAxisZ[1];
-    out.localVolumeAxisZHalfExtent[2] = s.localVolumeAxisZ[2];
-    out.localVolumeAxisZHalfExtent[3] = std::max(s.localVolumeHalfExtents[2], 0.001f);
-    out.localVolumeParams[0] = std::max(s.localVolumeBlendDistance, 0.0f);
-    out.localVolumeParams[1] = (!s.isGlobal && s.localVolumeValid) ? 1.0f : 0.0f;
-    out.localVolumeParams[2] = Math::Clamp01(s.skyFade);
-    out.localVolumeParams[3] = 0.0f;
     out.noiseParams[0] = s.noiseEnabled ? 1.0f : 0.0f;
     out.noiseParams[1] = std::max(s.noiseScale, 0.01f);
     out.noiseParams[2] = Math::Clamp01(s.noiseStrength);
     out.noiseParams[3] = std::max(s.noiseContrast, 0.01f);
-    out.noiseVelocityTime[0] = s.noiseVelocity[0];
-    out.noiseVelocityTime[1] = s.noiseVelocity[1];
-    out.noiseVelocityTime[2] = s.noiseVelocity[2];
+    out.noiseVelocityTime[0] = s.noiseVelocity.x;
+    out.noiseVelocityTime[1] = s.noiseVelocity.y;
+    out.noiseVelocityTime[2] = s.noiseVelocity.z;
     out.noiseVelocityTime[3] = services.GetShaderAnimationTimeSeconds();
-    out.noiseChannelWeights[0] = std::max(s.noiseChannelWeights[0], 0.0f);
-    out.noiseChannelWeights[1] = std::max(s.noiseChannelWeights[1], 0.0f);
-    out.noiseChannelWeights[2] = std::max(s.noiseChannelWeights[2], 0.0f);
-    out.noiseChannelWeights[3] = std::max(s.noiseChannelWeights[3], 0.0f);
+    // The density noise repeats every unit of noise space, so the origin enters as its phase only.
+    const Mathematics::Vector3F64 noiseOrigin =
+        Mathematics::Vector3F64(origin.X, origin.Y, origin.Z) / static_cast<double>(out.noiseParams[1]);
+    out.noiseOriginPhase[0] = static_cast<float>(noiseOrigin.X - std::floor(noiseOrigin.X));
+    out.noiseOriginPhase[1] = static_cast<float>(noiseOrigin.Y - std::floor(noiseOrigin.Y));
+    out.noiseOriginPhase[2] = static_cast<float>(noiseOrigin.Z - std::floor(noiseOrigin.Z));
+    out.noiseOriginPhase[3] = 0.0f;
+    out.noiseChannelWeights[0] = std::max(s.noiseChannelWeights.x, 0.0f);
+    out.noiseChannelWeights[1] = std::max(s.noiseChannelWeights.y, 0.0f);
+    out.noiseChannelWeights[2] = std::max(s.noiseChannelWeights.z, 0.0f);
+    out.noiseChannelWeights[3] = std::max(s.noiseChannelWeights.w, 0.0f);
     out.densityParams[0] = Math::Clamp01(s.densityThreshold);
     out.densityParams[1] = std::max(s.densityThresholdSoftness, 0.0001f);
     out.densityParams[2] = IsOrthographicProjectionLH_ZO(camera.proj) ? 1.0f : 0.0f;
@@ -1083,32 +1026,37 @@ void VolumetricFogRenderer::FillParams(
     out.gridParams[2] = static_cast<float>(grid.slices);
     out.gridParams[3] = 1.0f / static_cast<float>(std::max(grid.slices, 1u));
     const uint64_t fogFrameIndex =
-        s.jitterMotion && stateIt != m_PerView.end() ? stateIt->second.frameCounter : 0ull;
+        s.jitterMotion && viewState ? viewState->frameCounter : 0ull;
     out.jitterParams[0] = static_cast<float>(fogFrameIndex & 1023ull);
-    const bool historyValid = stateIt != m_PerView.end() && stateIt->second.historyValid;
+    const bool historyValid = viewState && viewState->historyValid;
     out.jitterParams[1] = historyValid ? 1.0f : 0.0f;
     out.jitterParams[2] = static_cast<float>(std::max(renderWidth, 1u));
     out.jitterParams[3] = static_cast<float>(std::max(renderHeight, 1u));
     out.fogExtraParams[0] = s.compositeDepthBias;
     out.fogExtraParams[1] = s.shadowBias;
-    // .z reserved — glow runs as the shared post-fog multiscale pyramid (FogGlow*).
+    // .z is the sky fade, the far fog's feather into the sky (volumetric_fog_far.glsl).
     // .w says whether the emission grid carries anything the uniform does not.
-    out.fogExtraParams[2] = 0.0f;
+    out.fogExtraParams[2] = Math::Clamp01(s.skyFade);
     out.fogExtraParams[3] = VolumesModifyEmission(s.localVolumes) ? 1.0f : 0.0f;
     if (historyValid)
     {
-        CopyMatrix(out.prevViewProj, stateIt->second.previousViewProj);
-        out.prevCameraPos[0] = stateIt->second.previousCameraPos[0];
-        out.prevCameraPos[1] = stateIt->second.previousCameraPos[1];
-        out.prevCameraPos[2] = stateIt->second.previousCameraPos[2];
+        // The previous frame's matrix and eye are relative to its own sector: move them into this one.
+        const PerViewState& previous = *viewState;
+        CopyMatrix(out.prevViewProj,
+                   PostmultiplyTranslationBySectorDelta(previous.previousViewProjRel, previous.previousSector,
+                                                        CameraRenderOriginSector(camera)));
+        const Mathematics::Vector3 previousEye = ViewRelativePoint(camera, previous.previousEye);
+        out.prevCameraPos[0] = previousEye.x;
+        out.prevCameraPos[1] = previousEye.y;
+        out.prevCameraPos[2] = previousEye.z;
         out.prevCameraPos[3] = 1.0f;
     }
     else
     {
-        MakeIdentity(out.prevViewProj);
-        out.prevCameraPos[0] = camera.cameraPos.x;
-        out.prevCameraPos[1] = camera.cameraPos.y;
-        out.prevCameraPos[2] = camera.cameraPos.z;
+        CopyMatrix(out.prevViewProj, Mathematics::Matrix4x4::Identity());
+        out.prevCameraPos[0] = eye.x;
+        out.prevCameraPos[1] = eye.y;
+        out.prevCameraPos[2] = eye.z;
         out.prevCameraPos[3] = 1.0f;
     }
 }
@@ -1135,7 +1083,7 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     const uint32_t renderH = std::max(d.RenderHeight, 1u);
 
     // ── FillParams sequencing, AT DECLARATION (old AddPassesForView head) ──
-    auto& state = m_PerView[viewId];
+    PerViewState& state = m_PerView.GetOrInsert(viewId);
     const ResolvedFogSun sun = ResolveFogSunLighting(services, viewId, state.settings.trackDirectionalLight,
                                                      state.settings.sunIntensityScale, ResolvedFogSun{});
     state.hasLocalFogLights = HasActiveLocalFogLights(services, viewId);
@@ -1179,23 +1127,32 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     {
         const auto& src = state.settings.localVolumes[i];
         auto& dst = volumeGpu.volumes[i];
-        dst.centerShape[0] = src.center[0];
-        dst.centerShape[1] = src.center[1];
-        dst.centerShape[2] = src.center[2];
+        const Mathematics::Vector3 center = ViewRelativePoint(*camera, src.center);
+        dst.centerShape[0] = center.x;
+        dst.centerShape[1] = center.y;
+        dst.centerShape[2] = center.z;
         dst.centerShape[3] = static_cast<float>(src.shape);
         for (int c = 0; c < 3; ++c)
         {
             dst.axisXHalfExtent[c] = src.axisX[c];
             dst.axisYHalfExtent[c] = src.axisY[c];
             dst.axisZHalfExtent[c] = src.axisZ[c];
-            dst.albedo[c] = std::clamp(src.albedo[c], 0.0f, 8.0f);
-            dst.emission[c] = std::max(src.emission[c], 0.0f);
-            dst.gradientLow[c] = std::max(src.gradientLowTint[c], 0.0f);
-            dst.gradientHigh[c] = std::max(src.gradientHighTint[c], 0.0f);
         }
-        dst.axisXHalfExtent[3] = std::max(src.halfExtents[0], 0.001f);
-        dst.axisYHalfExtent[3] = std::max(src.halfExtents[1], 0.001f);
-        dst.axisZHalfExtent[3] = std::max(src.halfExtents[2], 0.001f);
+        dst.axisXHalfExtent[3] = std::max(src.halfExtents.x, 0.001f);
+        dst.axisYHalfExtent[3] = std::max(src.halfExtents.y, 0.001f);
+        dst.axisZHalfExtent[3] = std::max(src.halfExtents.z, 0.001f);
+        dst.albedo[0] = std::clamp(src.albedo.r, 0.0f, 8.0f);
+        dst.albedo[1] = std::clamp(src.albedo.g, 0.0f, 8.0f);
+        dst.albedo[2] = std::clamp(src.albedo.b, 0.0f, 8.0f);
+        dst.emission[0] = std::max(src.emission.r, 0.0f);
+        dst.emission[1] = std::max(src.emission.g, 0.0f);
+        dst.emission[2] = std::max(src.emission.b, 0.0f);
+        dst.gradientLow[0] = std::max(src.gradientLowTint.r, 0.0f);
+        dst.gradientLow[1] = std::max(src.gradientLowTint.g, 0.0f);
+        dst.gradientLow[2] = std::max(src.gradientLowTint.b, 0.0f);
+        dst.gradientHigh[0] = std::max(src.gradientHighTint.r, 0.0f);
+        dst.gradientHigh[1] = std::max(src.gradientHighTint.g, 0.0f);
+        dst.gradientHigh[2] = std::max(src.gradientHighTint.b, 0.0f);
         dst.params0[0] = std::max(src.blendDistance, 0.0f);
         dst.params0[1] = src.enabled ? std::max(src.weight, 0.0f) : 0.0f;
         dst.params0[2] = std::max(src.density, 0.0f);
@@ -1231,8 +1188,12 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     // Allocating it anyway costs a full rgba16f froxel grid every frame.
     const bool emissionGridActive = VolumesModifyEmission(state.settings.localVolumes);
     TextureDesc emissionDesc = gridDesc;
+    // The one-texel stand-in stays a 3D image: both shaders declare the emission 3D.
     if (!emissionGridActive)
+    {
         emissionDesc.width = emissionDesc.height = emissionDesc.depth = 1;
+        emissionDesc.flags = emissionDesc.flags | TextureCreateFlags::Volume;
+    }
     emissionDesc.debugName = "VolumetricFog.Emission";
     const auto emissionTex = d.Frame.CreateTexture((base + ".Emission").c_str(), emissionDesc);
     gridDesc.debugName = "VolumetricFog.Lighting";
@@ -1272,7 +1233,6 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     // full froxel grid, including empty space beyond opaque surface depth.
     const auto shadowDataB = d.ResolveBuffer(Pipeline::Names::Res::ShadowData);
     const auto lightB = d.ResolveBuffer(Pipeline::Names::Res::LightBuffer);
-    const auto viewParamsB = d.ResolveBuffer(Pipeline::Names::Res::ViewParams);
 
     // The cascade array via the consume-only accessor (valid only when a
     // cascade producer declared into this frame). NEVER import the feature's
@@ -1325,7 +1285,7 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
                 p.Write(fogLightIndices, RenderGraph::RGBufferWrite::Storage);
                 p.Write(fogLightClusters, RenderGraph::RGBufferWrite::Storage);
             },
-            [this, fogLightIndices, fogLightClusters, lightB, viewParamsB, uboBuf, uboOffset, cx, cy, cz]
+            [this, fogLightIndices, fogLightClusters, lightB, uboBuf, uboOffset, cx, cy, cz]
             (RenderGraph::RGContext& ctx)
             {
                 auto* dev = ctx.GetDevice();
@@ -1344,7 +1304,6 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
                 dev->UpdateStorageBufferBinding(ds, 6, ctx.GetBuffer(fogLightIndices), 0, 0);
                 dev->UpdateStorageBufferBinding(ds, 7, ctx.GetBuffer(fogLightClusters), 0, 0);
                 dev->UpdateStorageBufferBinding(ds, 8, lightB.Buffer, static_cast<size_t>(lightB.Offset), 0);
-                BindViewParams(*dev, ds, viewParamsB);
                 ctx.Cmd->SetPipeline(pipe);
                 ctx.Cmd->BindDescriptorSet(0, ds, pipe);
                 ctx.Cmd->Dispatch(cx, cy, cz);
@@ -1396,13 +1355,13 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     SamplerHandle shadowSampler{};
     if (auto* shadowFeature = services.GetFeature<ShadowMapRenderFeature>())
         shadowSampler = shadowFeature->GetShadowSampler();
-    // volumetric_fog_light.comp declares `sampler2DArrayShadow ge_shadowMapArray`
-    // at set 0 binding 5 statically, so binding 5 must be written on EVERY
-    // dispatch. On a frame with no cascade producer shadowArr is invalid, and a
-    // skipped write would leave the slot holding the recycled set's previous
-    // occupant. The engine's typed fallback reads fully lit (reverse-Z far), the
-    // same no-op answer the world pass binds.
+    if (!shadowSampler.IsValid())
+        shadowSampler = services.GetCascadeShadowSampler();
+    // The fog's shaders declare every binding, so a skipped write keeps the recycled set's previous occupant. Without
+    // a feature a stand-in fills its binding (the fallback cascade array, the black cube) that the zero shadow data or
+    // uDensityParams.w keeps unread; with IBL initialized and no cube, the fog reads the black cube, which adds no light.
     const TextureHandle shadowFallback = services.GetCascadeShadowFallbackTexture();
+    const TextureHandle missingIrradianceCube = services.Textures().GetDefaultBlackCubeTexture();
     const auto localShadows = services.GetLocalShadowInputsRG(d.Frame, viewId);
     const auto spotShadowSampler = services.GetSpotShadowSampler();
     const auto pointShadowSampler = services.GetPointShadowSampler();
@@ -1437,8 +1396,8 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
                 p.Read(iblIrradianceTex, RenderGraph::RGTextureRead::SampledCompute);
         },
         [this, lightingTex, mediaTex, emissionTex, shadowArr, shadowSampler, shadowFallback, iblIrradianceTex,
-         iblCubeSampler, uboBuf, uboOffset, volumeBuf, volumeOffset, shadowDataB, fogLightIndices,
-         fogLightClusters, lightB, viewParamsB, localShadows, spotShadowSampler,
+         iblCubeSampler, missingIrradianceCube, uboBuf, uboOffset, volumeBuf, volumeOffset, shadowDataB, fogLightIndices,
+         fogLightClusters, lightB, localShadows, spotShadowSampler,
          pointShadowSampler, spotShadowFallback, pointShadowFallback, gw, gh, gs](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
@@ -1474,15 +1433,13 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             auto shadowTex = shadowArr.IsValid() ? ctx.GetTexture(shadowArr) : TextureHandle{};
             if (!shadowTex.IsValid())
                 shadowTex = shadowFallback;
-            if (shadowTex.IsValid() && shadowSampler.IsValid())
-                w.CombinedImageSampler(5, shadowTex, shadowSampler);
+            w.CombinedImageSampler(5, shadowTex, shadowSampler);
 
-            if (iblIrradianceTex.IsValid() && iblCubeSampler.IsValid())
-            {
-                const auto iblTex = ctx.GetTexture(iblIrradianceTex);
-                if (iblTex.IsValid())
-                    w.CombinedImageSampler(14, iblTex, iblCubeSampler);
-            }
+            const auto iblTex = iblIrradianceTex.IsValid() ? ctx.GetTexture(iblIrradianceTex) : TextureHandle{};
+            if (iblTex.IsValid() && iblCubeSampler.IsValid())
+                w.CombinedImageSampler(14, iblTex, iblCubeSampler);
+            else
+                w.CombinedImageSampler(14, missingIrradianceCube, m_LinearClampSampler);
 
             const auto spotMap = localShadows.SpotMap.IsValid()
                 ? ctx.GetTexture(localShadows.SpotMap) : spotShadowFallback;
@@ -1506,7 +1463,6 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             w.StorageBuffer(8,
                 lightB.IsValid() ? lightB.Buffer : GetZeroStorageBuffer(dev),
                 lightB.IsValid() ? static_cast<size_t>(lightB.Offset) : 0, 0);
-            BindViewParams(*dev, ds, viewParamsB);
             w.CombinedImageSampler(11, m_JitterAtlasTexture, m_JitterAtlasSampler);
             w.StorageBuffer(12, volumeBuf, volumeOffset, sizeof(FogLocalVolumeBufferGpu));
             w.CombinedImageSampler(13, m_DensityNoiseTexture, m_DensityNoiseSampler);
@@ -1669,7 +1625,7 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             ops.Store = RenderGraph::RGStoreOp::Store;
             p.AttachColor(0, sceneColor, ops);
         },
-        [this, finalFogTex, depth, iblIrradianceTex, iblCubeSampler, uboBuf, uboOffset, renderW,
+        [this, finalFogTex, depth, iblIrradianceTex, iblCubeSampler, missingIrradianceCube, uboBuf, uboOffset, renderW,
          renderH, exposure](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
@@ -1693,12 +1649,11 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             w.CombinedImageSampler(1, depthPhysical, m_LinearClampSampler);
             w.UniformBuffer(2, uboBuf, uboOffset, sizeof(FogGpuParams));
             w.StorageBuffer(4, exposure.Buffer, exposure.Offset, exposure.Size);
-            if (iblIrradianceTex.IsValid() && iblCubeSampler.IsValid())
-            {
-                const auto iblTex = ctx.GetTexture(iblIrradianceTex);
-                if (iblTex.IsValid())
-                    w.CombinedImageSampler(3, iblTex, iblCubeSampler);
-            }
+            const auto iblTex = iblIrradianceTex.IsValid() ? ctx.GetTexture(iblIrradianceTex) : TextureHandle{};
+            if (iblTex.IsValid() && iblCubeSampler.IsValid())
+                w.CombinedImageSampler(3, iblTex, iblCubeSampler);
+            else
+                w.CombinedImageSampler(3, missingIrradianceCube, m_LinearClampSampler);
             cl->SetPipeline(pipe);
             cl->SetViewport(0.0f, 0.0f, static_cast<float>(renderW), static_cast<float>(renderH));
             cl->SetScissor(0, 0, renderW, renderH);
@@ -1714,11 +1669,9 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     // ── History/state commit, AT DECLARATION (declared == will run). Exec
     // lambdas stayed read-only above; the previous-VP / frame counter / history
     // validity move here. ──
-    CopyMatrix(state.previousViewProj, camera->viewProj.Data());
-    state.previousCameraPos[0] = camera->cameraPos.x;
-    state.previousCameraPos[1] = camera->cameraPos.y;
-    state.previousCameraPos[2] = camera->cameraPos.z;
-    state.previousCameraPos[3] = 1.0f;
+    state.previousViewProjRel = camera->viewProjRel;
+    state.previousSector = CameraRenderOriginSector(*camera);
+    state.previousEye = CameraEye(*camera);
     ++state.frameCounter;
     state.historyValid = temporalEnabled;
     if (temporalEnabled)

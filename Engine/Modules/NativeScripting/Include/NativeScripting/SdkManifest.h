@@ -22,7 +22,7 @@ namespace NativeScripting
 {
 
 // Load <sdkRoot>/nativescripting/manifest.txt into outConfig (engine-interface fields:
-// CMakeExe, Config, IncludeDirs, EngineImportLib, EngineBinary, MacOSDeploymentTarget, CompileDefinitions,
+// CMakeExe, Config, IncludeDirs, EngineImportLib, EngineBinary, MacOSDeploymentTarget, CompileDefinitions, CompileOptions,
 // SdkEntrySource, DotnetExe, ComponentScannerExe, DetectBase; plus EditorImportLib/EditorBinary/EditorIncludeDirs
 // when the editor's SDK staged them). Relative manifest paths are resolved
 // against sdkRoot. The user DLL's build config is mapped from the engine's config to a
@@ -34,13 +34,13 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
                      NativeBuildConfig& outConfig,
                      std::string& outError);
 
-// Resolve the dotnet executable for THIS machine: `recordedPath` (the SDK
-// manifest's dev-machine absolute path) when it exists, else $DOTNET_ROOT,
-// else $PATH, else the platform's standard install locations. Empty when
-// nothing resolves — callers own the "is dotnet required here" decision.
-// This is the single dotnet discovery the engine shares (SDK manifest
-// loading, packaged C# compile preflight, and — via DotnetHostCommand() —
-// every compile-server / script-build child process).
+/// The cmake of THIS machine: `recordedPath` (the SDK manifest's value, UTF-8) when it exists, else the first native
+/// cmake in a PATH folder, else the platform's CMake install folders; empty when none. It starts no process.
+std::filesystem::path ResolveCMakeExecutable(const std::string& recordedPath);
+
+/// The dotnet of THIS machine: `recordedPath` (the SDK manifest's value, UTF-8) when it exists, else $DOTNET_ROOT, else
+/// the first native dotnet in a PATH folder, else the platform's install folders; empty when none. The engine's one
+/// dotnet search (manifest load, packaging preflight, DotnetHostCommand); it starts no process.
 std::filesystem::path ResolveDotnetExecutable(const std::string& recordedPath);
 
 } // namespace NativeScripting

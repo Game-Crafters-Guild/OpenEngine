@@ -127,13 +127,6 @@ struct PostProcessSettings
     // Neutral by default: the display transform is a baseline of the pipeline, so a
     // volume-less world is rendered through a look too. A PostProcessVolume overrides it.
     int32   Look           = 0; // Components::Look as int32 (0 = Neutral)
-    // The night tint (Components::PostProcessVolume::NightTintStrength and NightTintColor): its strength
-    // and its hue as linear Rec.709 at luminance 1, which the extraction computes from the volume's color.
-    // The defaults match the volume's, so a volume-less world renders the same night.
-    float32 NightTintStrength = 1.0f;
-    float32 NightTintR     = 0.547f;
-    float32 NightTintG     = 0.879f;
-    float32 NightTintB     = 3.532f;
     // View-only, never blended and never reflected: the Tonemap node reads it directly.
     PostProcessViewOutput ViewOutput = PostProcessViewOutput::Look;
 
@@ -405,9 +398,9 @@ struct PostProcessSettings
     float32 ColorGradeSaturation   = 1.0f;
     // HSV hue rotation in degrees [-180, 180], applied after the corrector.
     float32 ColorGradeHueShift     = 0.0f;
-    // White balance temperature/tint, URP ranges [-100, 100] around 0 = neutral.
-    // Resolved to LMS gains in FillColorGradeParamsUBO (after volume blending, so
-    // blended temp/tint interpolate the authored values like Unity volumes do).
+    // White balance temperature/tint, [-100, 100] around 0 = neutral. Resolved to an
+    // RGB matrix in FillColorGradeParamsUBO after volume blending, so a blend
+    // interpolates the authored values.
     float32 ColorGradeTemperature  = 0.0f;
     float32 ColorGradeTint         = 0.0f;
     int32   ColorGradeInLog        = 1;
@@ -422,25 +415,9 @@ struct PostProcessSettings
 
     // Volumetric fog resolved from PostProcessVolume.
     float32 VolumetricFogIntensity = 0.0f;
+    // 1 when the dominant fog volume is global. A local volume's bounds reach the renderer on the
+    // local fog volume list (RenderServices::GetEffectiveVolumetricFogVolumes), not here.
     int32 VolumetricFogIsGlobal = 1;
-    int32 VolumetricFogVolumeShape = 0;
-    int32 VolumetricFogVolumeValid = 0;
-    float32 VolumetricFogVolumeBlendDistance = 0.0f;
-    float32 VolumetricFogVolumeCenterX = 0.0f;
-    float32 VolumetricFogVolumeCenterY = 0.0f;
-    float32 VolumetricFogVolumeCenterZ = 0.0f;
-    float32 VolumetricFogVolumeAxisXX = 1.0f;
-    float32 VolumetricFogVolumeAxisXY = 0.0f;
-    float32 VolumetricFogVolumeAxisXZ = 0.0f;
-    float32 VolumetricFogVolumeAxisYX = 0.0f;
-    float32 VolumetricFogVolumeAxisYY = 1.0f;
-    float32 VolumetricFogVolumeAxisYZ = 0.0f;
-    float32 VolumetricFogVolumeAxisZX = 0.0f;
-    float32 VolumetricFogVolumeAxisZY = 0.0f;
-    float32 VolumetricFogVolumeAxisZZ = 1.0f;
-    float32 VolumetricFogVolumeHalfExtentX = 0.5f;
-    float32 VolumetricFogVolumeHalfExtentY = 0.5f;
-    float32 VolumetricFogVolumeHalfExtentZ = 0.5f;
     float32 VolumetricFogMaxDistance = 160.0f;
     int32 VolumetricFogXYCellSizePixels = 8;
     int32 VolumetricFogZSliceCount = 128;

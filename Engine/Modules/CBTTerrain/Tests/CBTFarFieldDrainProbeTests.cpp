@@ -43,16 +43,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <memory>
 #include <vector>
 
 #include "CBTTerrain/CBTInstance.h"
 #include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
-#include "CBTTerrain/CBTNearBias.h"
 #include "CBTTestHarness.h"
-#include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/Core/CommandList.h"
 
@@ -63,8 +60,6 @@ using namespace GameEngine::Rendering;
 namespace
 {
 constexpr uint32_t kVertexWordsPerSlot = sizeof(CBTVertexData) / 4u; // 24 — S2a 96B layout (sector tail appended; corner/meta word offsets unchanged)
-constexpr double kScreenW = 1600.0;
-constexpr double kScreenH = 900.0;
 constexpr uint32_t kSphereBaseDepthLocal = 5u; // spherical base depth (mirror InitializeRoots)
 
 uint32_t HeapDepth(uint64_t h)
@@ -127,48 +122,21 @@ class CBTFarFieldDrainProbe : public ::testing::Test
         return h;
     }
 
-    // Her scene shape with the editor's shipped demand shaping (near-bias + demand-tuning + priority).
-    // Copied from CBTSaturationRetess::BuildHerParams so the probe drives the EXACT production demand
-    // model. altM = camera altitude above the surface; oblique look across the sub-camera point.
-    void BuildHerParams(CBTFrameParams& p, float radius, float altM, float splitPx, float mergePx)
+    // Her scene shape with the editor's shipped demand shaping (near-bias + demand-tuning + priority),
+    // so the probe drives the production demand model. altM = camera altitude above the surface;
+    // oblique look across the sub-camera point. The merge threshold is half of splitPx.
+    void BuildHerParams(CBTFrameParams& p, float radius, float altM, float splitPx)
     {
         using namespace GameEngine::Mathematics;
-        p = CBTFrameParams{};
-        p.PlanetParams[0] = radius;
-        p.PlanetParams[1] = 1250.0f; // relief amplitude (her mountains)
-        p.PlanetParams[2] = 6.0f;
-        p.PlanetParams[3] = 4.0f;
-        p.Screen[0] = static_cast<float>(kScreenW);
-        p.Screen[1] = static_cast<float>(kScreenH);
-        p.Screen[2] = splitPx;
-        p.Screen[3] = mergePx;
-        p.TerrainOrigin[2] = static_cast<float>(kSphereBaseDepthLocal + kMaxDecodeSubdiv); // maxDepth cap
         const Vector3 dir = Vector3(0.03f, 0.0f, 1.0f).Normalize();
         const Vector3 surf = dir * radius;
         const Vector3 tangent = Vector3::Cross(dir, Vector3(0, 1, 0)).Normalize();
         const Vector3 eye = surf + dir * altM - tangent * (altM * 1.4f);
-        const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.1f, 16.0f / 9.0f, 0.5f, 8000000.0f);
-        const Matrix4x4 vp = proj * MakeLookAtLH(eye, surf, dir);
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = eye.x;
-        p.CameraPos[1] = eye.y;
-        p.CameraPos[2] = eye.z;
-        p.CameraPos[3] = 1.0f;
-        const float camLen = std::sqrt(eye.x * eye.x + eye.y * eye.y + eye.z * eye.z);
-        const float altitude = std::max(camLen - radius, 1.0f);
-        const CBTNearBiasRadii nb = ComputeNearBiasRadii(altitude);
-        p.NearBias[0] = 1.0f;
-        p.NearBias[1] = nb.NearRadius;
-        p.NearBias[2] = nb.FarRadius;
-        p.NearBias[3] = kNearBiasMaxCoarsen;
-        p.DemandTuning[0] = 0.5f;
-        p.DemandTuning[1] = 0.9f;
-        p.DemandTuning[2] = 3.0f * splitPx;
-        p.DemandTuning[3] = 0.9f;
-        p.PriorityParams[0] = 1.0f;
-        p.PriorityParams[1] = 0.85f;
-        p.PriorityParams[2] = 48.0f;
-        p.PriorityParams[3] = 1.5f;
+        p = CBTFrameParams{};
+        WritePlanet(p, {radius, 1250.0f, 6.0f, 4u}); // relief amplitude 1250 m (her mountains)
+        WriteCameraFrame(p, {eye, surf, dir, 1.1f, 0.5f, 8000000.0f, splitPx, kSphereBaseDepthLocal + kMaxDecodeSubdiv});
+        WriteShippedSphereDemandShaping(p, 1.0f);
+        WriteShippedPriority(p);
     }
 
     // Descend from orbit to restAltM at TargetPixelError = splitPx. The abrupt descent leaves the same
@@ -182,7 +150,7 @@ class CBTFarFieldDrainProbe : public ::testing::Test
         for (int di = 0; di < 6; ++di)
         {
             CBTFrameParams p;
-            BuildHerParams(p, radius, descent[di], splitPx, splitPx * 0.5f);
+            BuildHerParams(p, radius, descent[di], splitPx);
             for (uint32_t f = 0; f < 40u; ++f)
             {
                 c.GateVertexEval = (frame == 0u) ? 0u : 1u;
@@ -229,7 +197,7 @@ TEST_F(CBTFarFieldDrainProbe, RoundsToDrainUnderStaticCoarsenDemand)
         // descent's final pose — it never moves for the rest of the probe. This is #620's TPE=1000
         // condition made concrete.
         CBTFrameParams p;
-        BuildHerParams(p, radius, 4000.0f, /*splitPx=*/2000.0f, /*mergePx=*/1000.0f);
+        BuildHerParams(p, radius, 4000.0f, /*splitPx=*/2000.0f);
 
         const CBTTessellationStats s0 = inst.ReadTessellationStats();
         const double occ0 = static_cast<double>(s0.LiveCount) / s0.PoolSize;
@@ -429,7 +397,7 @@ TEST_F(CBTFarFieldDrainProbe, BulkReseedIsConformingAndReentryIsBounded)
     // One inert-ish frame at the saturated pose to let Validate run over the reseeded base + repopulate
     // the counters (InitializeRoots itself does not run the update kernels).
     CBTFrameParams p;
-    BuildHerParams(p, radius, 4000.0f, 6.5f, 3.25f);
+    BuildHerParams(p, radius, 4000.0f, 6.5f);
     c.GateVertexEval = 0u;
     RunFrame(inst, c, p, frame++);
     const CBTTessellationStats sBase = inst.ReadTessellationStats();

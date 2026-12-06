@@ -147,7 +147,7 @@ void RegisterAudioInspector()
         }
 
         // Preview playback controls
-        auto previewEmitter = std::make_shared<Audio::AudioEmitterHandle>(Audio::INVALID_AUDIO_EMITTER_HANDLE);
+        auto previewEmitter = std::make_shared<Audio::AudioEmitterHandle>(Audio::AudioEmitterHandle{});
         auto previewLoop = std::make_shared<bool>(false);
         auto setAudioPreviewHandle = ctx.SetAudioPreviewHandle; // so panel can stop preview when selection changes
         const bool canPreviewAudio = []() -> bool
@@ -211,7 +211,7 @@ void RegisterAudioInspector()
             if (previewEmitter->IsValid())
             {
                 audioSys->Stop(*previewEmitter);
-                *previewEmitter = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+                *previewEmitter = Audio::AudioEmitterHandle{};
             }
 
             AssetRegistry& reg = assetManager.GetRegistry();
@@ -246,9 +246,9 @@ void RegisterAudioInspector()
                                     if (previewEmitter->IsValid())
                                     {
                                         audioSys->Stop(*previewEmitter);
-                                        *previewEmitter = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+                                        *previewEmitter = Audio::AudioEmitterHandle{};
                                         if (setAudioPreviewHandle)
-                                            setAudioPreviewHandle(Audio::INVALID_AUDIO_EMITTER_HANDLE);
+                                            setAudioPreviewHandle(Audio::AudioEmitterHandle{});
                                     } });
             root->AddChild(std::move(stopBtn));
         }

@@ -143,28 +143,6 @@ bool GUID::operator<(const GUID& other) const {
     return m_Data < other.m_Data;
 }
 
-} // namespace GameEngine
-
-namespace GameEngine {
-
-namespace {
-
-// FNV-1a over a byte sequence. Uses an explicit uint64_t accumulator (not size_t)
-// so the derived bits are identical on every platform — a 32-bit build must
-// produce the same GUID as the 64-bit editor, or cross-machine identity breaks.
-inline uint64_t FnvHash(const uint8* data, size_t length, uint64_t seed = 14695981039346656037ULL)
-{
-    uint64_t h = seed;
-    for (size_t i = 0; i < length; ++i)
-    {
-        h ^= static_cast<uint64_t>(data[i]);
-        h *= 1099511628211ULL; // FNV prime
-    }
-    return h;
-}
-
-} // anonymous namespace
-
 GUID GUID::Derive(const GUID& parent, const String& subKey) {
     // Deterministic derivation: FNV-1a over raw parent bytes + separator + subKey bytes.
     // Same inputs -> same output on every platform (explicit uint64_t accumulators).
@@ -176,20 +154,20 @@ GUID GUID::Derive(const GUID& parent, const String& subKey) {
     const auto& parentBytes = parent.GetData();
 
     // Lower 64 bits: FNV-1a over parentBytes || '|' || subKey.
-    uint64_t h1 = FnvHash(parentBytes.data(), kSize);
+    uint64_t lowerHash = Hashing::Fnv1a64(parentBytes.data(), kSize);
     const uint8 separator = '|';
-    h1 = FnvHash(&separator, 1, h1);
-    h1 = FnvHash(reinterpret_cast<const uint8*>(subKey.data()), subKey.size(), h1);
+    lowerHash = Hashing::Fnv1a64(&separator, sizeof(separator), lowerHash);
+    lowerHash = Hashing::Fnv1a64(subKey.data(), subKey.size(), lowerHash);
 
     // Upper 64 bits: the SplitMix64 output function of the lower hash, so the upper word
     // does not correlate with the lower one. Identity entropy is about 64 bits, which is
     // enough to prevent collisions at project asset counts.
-    uint64_t h2 = Hashing::SplitMix64(h1);
+    uint64_t upperHash = Hashing::SplitMix64(lowerHash);
 
     GUID::Data data{};
     for (int i = 0; i < 8; ++i) {
-        data[i]     = static_cast<uint8>((h1 >> (i * 8)) & 0xFF);
-        data[8 + i] = static_cast<uint8>((h2 >> (i * 8)) & 0xFF);
+        data[i]     = static_cast<uint8>((lowerHash >> (i * 8)) & 0xFF);
+        data[8 + i] = static_cast<uint8>((upperHash >> (i * 8)) & 0xFF);
     }
 
     // Set RFC4122-like bits for stability

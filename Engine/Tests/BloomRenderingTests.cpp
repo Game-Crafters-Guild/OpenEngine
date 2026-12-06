@@ -290,11 +290,10 @@ protected:
         m_Device->WaitForIdle();
         if (queries)
         {
-            QueryResult begin{}, end{};
-            Require(queries->GetTimestampResult(start, begin) && begin.Available &&
-                    queries->GetTimestampResult(finish, end) && end.Available && end.Value > begin.Value,
+            uint64_t ticks = 0;
+            Require(queries->GetTimestampSpanTicks(start, finish, ticks),
                     "GPU timing interval unavailable");
-            m_TimedGpuMs += queries->TimestampToMs(end.Value - begin.Value);
+            m_TimedGpuMs += queries->TimestampToMs(ticks);
         }
         m_Device->DestroyDescriptorSet(ds);
         return image;

@@ -4,7 +4,6 @@
 #include "PageStreaming/PageCache.h"
 #include "PageStreaming/PageLoader.h"
 #include "PageStreaming/PageSampleRect.h"
-#include "PageStreaming/PageStore/PageStoreCommit.h"
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
 
@@ -20,14 +19,9 @@
 #include <utility>
 #include <vector>
 
-namespace JobSystem
+namespace GameEngine::FileSystem
 {
-class WorkStealingThreadPool;
-}
-
-namespace GameEngine
-{
-class AssetIOService;
+class FileReadQueue;
 }
 
 namespace GameEngine::PageStreaming
@@ -63,19 +57,23 @@ struct PageResidencyBudget
 /// Each frame a stream's owner states the pages its level rule wants (Request). Update then:
 /// - drains the loads that finished (a failed read is logged once with its reason and retried with
 ///   a backoff; a page absent from its source is fetched again only when a change of one of its
-///   planes' PageStoreAccess can have made it readable: a Commit over a rect it reads, or a whole store);
-/// - orders every stream's wanted pages in one order, pinned first, then nearest, then coarsest,
+///   planes' PageStoreAccess can have made it readable: a Commit that names it, or a whole store);
+/// - orders every stream's wanted pages in one order, pinned first, then nearest, then coarsest, then
+///   by stream id and page (equal inputs give equal pages, whatever order the streams were configured in),
 ///   and keeps of each field only as many as its cache has slots (what it can place), so the
 ///   terrains of a field divide its slots by that order;
-/// - starts loads in that order up to the loads-in-flight budget, and gives the per-frame upload cap
-///   to the placeable loaded pages in that order;
+/// - starts loads up to the loads-in-flight budget: the fields that want loads divide the loads the CPU
+///   pages do not hold, and each starts up to its share first; then the rest, in the same order. Each
+///   field reloads its refreshed pages (Refresh) before its wanted pages, which it loads in the one order:
+///   a pinned page goes first inside its own field's share, not before another field's share;
+/// - gives the per-frame upload cap to the placeable loaded pages in that order;
 /// - trims the CPU pages to their budget (the larger of PageResidencyBudget::CpuBytes and the
 ///   placeable pages' bytes), least recently wanted first, never a placeable page. The trim runs only
 ///   when there is a page to drop, so it is an event, not a per-frame cost.
 /// - fetches the pages a stream's CPU readers keep (RequestCpu, design D3): the top page
 ///   synchronously when it is missing, so every walk down the pyramid ends on a page from the
 ///   first Update on; then the missing CPU window pages of the streams with one face synchronously,
-///   nearest first and in turn across streams, under the budget's page cap: the first while less
+///   nearest first and in turn across streams in stream id order, under the budget's page cap: the first while less
 ///   than kCpuSyncFetchDeadline has passed since the Update began, each later one only when the time
 ///   passed plus the last fetch's cost is under it (the clock is read before each fetch, so a fetch
 ///   that costs more than the last can still end past the deadline); the other CPU window pages
@@ -87,20 +85,22 @@ struct PageResidencyBudget
 /// over planes keeps them only until their upload. Every count it reports is edge-triggered, and a
 /// parked camera allocates nothing and, once its pages are resident and settled, walks no page.
 ///
-/// Main-thread only, except the load completions, which arrive on reader and job threads and are
-/// queued under a lock until the next Update.
+/// Main-thread only, except the load completions, which arrive on job threads and are queued under
+/// a lock until the next Update.
 class PageResidencyManager
 {
 public:
-    PageResidencyManager(JobSystem::WorkStealingThreadPool* pool, AssetIOService* io, const PageResidencyBudget& budget,
+    /// `reads`: the file read queue whose pool runs the loads (PageFetcher), or null for inline loads.
+    PageResidencyManager(FileSystem::FileReadQueue* reads, const PageResidencyBudget& budget,
                          PageFetchClock clock = &std::chrono::steady_clock::now);
     ~PageResidencyManager();
 
     PageResidencyManager(const PageResidencyManager&) = delete;
     PageResidencyManager& operator=(const PageResidencyManager&) = delete;
 
-    /// Starts (or restarts, emptying it) field `field`'s physical cache of `slotCount` slots, the
-    /// renderer's frames in flight and the arrival fade window. Its streams keep their loaded pages.
+    /// Starts (or restarts, emptying it) field `field`'s physical cache of `slotCount` slots, the renderer's frames
+    /// in flight and the arrival fade window. Its streams keep their loaded pages. A restart also empties the field's
+    /// arrival window (PageCache::Arrivals) and OpenWaits: each wanted page waits again from the next Update.
     void ConfigureField(uint32 field, uint32 slotCount, uint32 framesInFlight, float32 fadeSeconds);
 
     /// Starts (or restarts, dropping its pages) stream `stream` over `source` (its planes on one
@@ -128,9 +128,9 @@ public:
     /// thread, between Updates.
     bool FetchCpuPage(uint32 stream, const PageAddress& address);
 
-    /// Stream `stream`'s pages over level-0 samples `level0Rect` of face `face` changed in place; the owner applies
-    /// the change when it uploads a page. Each resident page of that face that reads the rect (at its source's margin:
-    /// GeneratedPagePlanes::MarginSamples, else the apron) reloads and is rewritten in its slot (PageCache::Rewrite) ahead of the wanted loads, keeping its old content until then: no hole opens.
+    /// Stream `stream`'s pages over level-0 samples `level0Rect` of face `face` changed in place (the owner applies it
+    /// at upload). Each resident page of that face that reads the rect (at GeneratedPagePlanes::MarginSamples, else the
+    /// apron) reloads before its field's wanted loads; its slot keeps the old content until PageCache::Rewrite.
     void Refresh(uint32 stream, uint8 face, const PageSampleRect& level0Rect);
     /// Stream `stream`, over planes, reads the planes of `source` from now on: another plane set on the same
     /// lattice. Its resident pages keep their slots and their old content until each reloads with the new
@@ -147,8 +147,21 @@ public:
     void Update(uint64 frameIndex, float32 deltaSeconds, bool teleport);
 
     /// Field `field`'s physical cache: every stream's assignments, uploads and transitions this
-    /// frame, each page tagged with its stream.
+    /// frame, each page tagged with its stream, and the field's page pool counts (PageCache::Counts).
+    /// The field must be configured (ConfigureField); a reader that can run before that uses FindFieldCache.
     const PageCache& FieldCache(uint32 field) const;
+    /// Field `field`'s physical cache, or null before ConfigureField(field).
+    const PageCache* FindFieldCache(uint32 field) const;
+    /// The wanted pages of field `field`'s streams that have no slot after the last Update, and the oldest of their
+    /// waits. Computed on each call: read it as FieldCache, on the thread that calls Update.
+    PageOpenWaits OpenWaits(uint32 field) const;
+    /// Records each wanted page's wait for a slot (OpenWaits, PageCache::Arrivals) while `record` is true. Off by
+    /// default: a game that reads no wait pays for none. On empties each field's window; each wanted page with no slot
+    /// waits from the next Update (a lower bound for one wanted before). Off drops the waits; the windows stay.
+    void RecordWaits(bool record);
+    bool RecordsWaits() const { return m_RecordWaits; }
+    /// The first Update that recorded waits since RecordWaits(true); none while off or before that Update.
+    std::optional<uint64> WaitsRecordedSince() const { return m_WaitsRecordedSince; }
     /// The loaded bytes of a page of stream `stream` on the CPU (its source's PayloadBytes; a height
     /// page's heights through HeightSamples), or null.
     const std::vector<uint8>* Bytes(uint32 stream, const PageAddress& address) const;
@@ -180,6 +193,16 @@ private:
     {
         uint64 RetryAtFrame = 0;
         uint32 Attempts = 0;
+    };
+
+    // A wanted page's wait for a slot in its field's pool: the frame and the clock reading it began at.
+    struct PageWait
+    {
+        PageAddress Address;
+        bool Waiting = false; // false while the page holds a slot
+        uint64 SinceFrame = 0;
+        std::chrono::steady_clock::time_point Since;
+        uint64 Rebuild = 0; // the last candidate rebuild that found the page wanted
     };
 
     struct Stream
@@ -220,6 +243,7 @@ private:
         std::vector<PageAddress> CpuChanges;
         uint64 CpuChangeCount = 0; // the number of the next change
         uint64 PagesProduced = 0;  // PagesProduced()
+        std::vector<PageWait> Waits; // every wanted page's wait, sorted by address (RestartWaits)
     };
 
     // A wanted page of some stream, in the one order across streams.
@@ -246,34 +270,79 @@ private:
     void FetchCpuNow(uint64 frameIndex, std::chrono::steady_clock::time_point start);
     void StartCpuLoads(uint64 frameIndex, bool pinned);
     void RebuildCandidates(uint64 lastFrame);
+    // Keeps the wait of each page `stream` still wants and adds one for each newly wanted page, waiting from this
+    // Update when it has no slot. A page it does not want has no wait. CountArrivals ends and restarts kept waits.
+    void RestartWaits(Stream& stream);
+    // Adds an arrival to `cache` for each waiting page it gave a slot this frame; a wanted page that lost its slot
+    // waits again from this Update.
+    void CountArrivals(PageCache& cache);
+    // The first Update since RecordWaits(true): each wanted page with no slot waits from this frame.
+    void StartWaits();
+    // The wait of page `address` in `waits` (sorted by address), or null.
+    static PageWait* FindWait(std::vector<PageWait>& waits, const PageAddress& address);
     void StartLoads(uint64 frameIndex);
+    // Marks each field with a refreshed page that is neither loaded nor in flight (FieldLoads::RefreshedPageWaits).
+    void FindFieldsWaitingForReloads();
+    // Marks each field with a wanted page that needs a load now (FieldLoads::WantedPageWaits). With fewer than three
+    // fields that may want loads, it marks each field that has candidates, without the walk.
+    void FindFieldsWaitingForLoads(uint64 frameIndex);
+    // Divides the loads in flight that the CPU pages do not hold among the fields that want loads (FieldLoads::Share).
+    // False when no field has a share: fewer than two fields want loads, or fewer loads than fields.
+    bool ShareLoads();
+    // Starts the refreshed pages' reloads, each field's up to its share when `withinShares`. False when the budget is
+    // spent.
+    bool StartStaleReloads(bool withinShares);
+    // Starts the wanted pages' loads in the one order, each field's up to its share when `withinShares`.
+    void StartWantedLoads(uint64 frameIndex, bool withinShares);
+    // True when wanted page `want` of `stream` has no bytes and no slot and may load now; else notes a retry's frame.
+    bool WantedPageNeedsLoad(const Stream& stream, const PageWant& want, uint64 frameIndex);
     void StartLoad(uint32 streamId, Stream& stream, const PageAddress& address, bool cpu);
     // True when field `field`'s placeable pages loaded or changed residency since its cache's last
     // Update, or that Update left one without a slot: its cache then updates, else it ticks.
     bool FieldChanged(uint32 field, const PageCache& cache) const;
     void AssignLoaded(uint64 frameIndex, float32 deltaSeconds, bool teleport);
+    // Gathers field `field`'s loaded or resident placeable pages (m_LoadedPlaceable) and counts in `cache` its wanted
+    // pages that do not reach it: over-asked, not loaded, or with no load started (PageWentWithout).
+    void GatherLoadedPlaceable(uint32 field, PageCache& cache, uint64 frameIndex);
     void RewriteRefreshed(uint32 field, PageCache& cache);
     void ReplaceSource(Stream& stream, PageSource source);
-    // Marks to reload and rewrite (Refresh) each resident page of `stream` that `commit` names, of
-    // face `face` only when set.
-    void MarkStale(uint32 streamId, Stream& stream, std::optional<uint8> face, const PageStoreCommit& commit);
-    // Fetches again each page of `stream` that is not resident and was read before the commit of
-    // m_ReadableCommits: a load in flight is dropped as it ends, a loaded page now.
+    // Marks to reload and rewrite (Refresh, ChangePlanes) each resident page of `stream` that reads
+    // `level0Rect`, of face `face` only when set.
+    void MarkStale(uint32 streamId, Stream& stream, std::optional<uint8> face, const PageSampleRect& level0Rect);
+    // Marks to reload and rewrite each resident page of `stream` in m_CommittedPages.
+    void MarkCommittedPagesStale(uint32 streamId, Stream& stream);
+    // Fetches again each page of `stream` in m_CommittedPages that is not resident and was read before
+    // the commit: a load in flight is dropped as it ends, a loaded page now.
     void DropOutdatedLoads(uint32 streamId, Stream& stream);
     void TrimCpuPages(uint64 frameIndex);
+    // Configured stream `id`: a stream the caller knows is configured.
+    Stream& StreamAt(uint32 id);
 
     PageResidencyBudget m_Budget;
     PageFetchClock m_Clock;
-    // Node-based on purpose: a CpuPageDirectory points at its stream's CpuDirectory and CpuChangeCount,
-    // so a Stream stays where it is while it lives.
-    std::unordered_map<uint32, Stream> m_Streams;
+    // In stream id order, so every walk of the streams takes them in one order. A Stream lives on the heap:
+    // a CpuPageDirectory points at its stream's CpuDirectory and CpuChangeCount.
+    FlatMap<uint32, std::unique_ptr<Stream>> m_Streams;
     std::unordered_map<uint32, PageCache> m_Fields;
     std::vector<PageWant> m_Stamped; // the request being compared, its pages tagged (reused)
     PageFetcher m_Fetcher;
     std::vector<FinishedPageFetch> m_Drained; // reused each frame
     std::vector<Candidate> m_Candidates;   // every stream's placeable pages, in the one order
-    std::unordered_map<uint32, uint32> m_Allowance; // per field: assignments its cache may make this frame
-    std::unordered_map<uint32, uint32> m_FieldPlaced; // per field: pages placed while rebuilding the order
+    FlatMap<uint32, uint32> m_Allowance;   // per field: assignments its cache may make this frame
+    FlatMap<uint32, uint32> m_FieldPlaced; // per field: pages placed while rebuilding the order
+    FlatMap<uint32, uint32> m_FieldWanted; // per field: its streams' wanted pages at the last rebuild
+    // A field's part of the loads in flight (StartLoads).
+    struct FieldLoads
+    {
+        uint32 InFlight = 0; // its streams' loads in flight, the CPU pages' apart
+        uint32 Share = 0;    // this Update: the loads in flight it may hold before the other fields' loads
+        // At the last candidate pass, a wanted page of it may need a load: found by the walk with three or more
+        // fields that may want loads, else the field has candidates.
+        bool WantedPageWaits = false;
+        bool RefreshedPageWaits = false; // this Update: a refreshed page of it is neither loaded nor in flight
+        bool LoadStarted = false;     // a load of it started since AssignLoaded last counted its withheld pages
+    };
+    FlatMap<uint32, FieldLoads> m_FieldLoads; // per configured field
     std::vector<PageWant> m_LoadedPlaceable;        // reused per field each frame
     // A loaded page the trim may drop, least recently wanted first.
     struct TrimCandidate
@@ -282,10 +351,12 @@ private:
         uint32 Stream = 0;
         PageAddress Address;
     };
+    // Least recently wanted first; equally recent pages by stream, then by page.
+    static bool TrimsBefore(const TrimCandidate& a, const TrimCandidate& b);
 
     std::vector<TrimCandidate> m_TrimOrder;                 // reused by the trim
     std::vector<CachedPage> m_UploadedPlanePages;           // the plane streams' uploads of the last Update
-    std::vector<PageStoreCommit> m_ReadableCommits;         // reused by RetryAbsentPages
+    std::vector<PageAddress> m_CommittedPages;              // reused by RetryAbsentPages
     std::vector<std::pair<uint64, uint32>> m_CpuOrder;      // reused by RequestCpu: (page key, place)
     std::vector<uint32> m_CpuFirst;                         // reused by RequestCpu: each page's first place
     bool m_CandidatesStale = false; // a stream was forgotten or restarted
@@ -295,6 +366,13 @@ private:
     uint32 m_Visits = 0;
     uint64 m_CpuBytes = 0;
     uint64 m_FrameIndex = 0; // the last Update's frame
+    std::chrono::steady_clock::time_point m_FrameStart; // the clock at the last Update's start
+    std::vector<PageWait> m_Waits;                      // reused by RestartWaits to merge in the new waits
+    std::vector<PageWait> m_NewWaits;                   // reused by RestartWaits: the waits of newly wanted pages
+    uint64 m_Rebuilds = 0;                              // the passes that found the wanted pages (RestartWaits)
+    bool m_RecordWaits = false;                         // RecordWaits
+    bool m_StartWaits = false;                          // RecordWaits(true) ran since the last Update
+    std::optional<uint64> m_WaitsRecordedSince;         // the first Update since RecordWaits(true)
     uint32 m_InFlightCount = 0;
     uint32 m_CpuInFlightCount = 0; // the loads in flight started for the CPU pages
     uint32 m_LoadsStarted = 0;

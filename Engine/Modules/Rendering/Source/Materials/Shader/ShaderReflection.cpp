@@ -104,6 +104,7 @@ static uint32_t ImageFormatToEngineFormat(SpvImageFormat f) {
         case SpvImageFormatRg32f:    return static_cast<uint32_t>(TextureFormat::R32G32_FLOAT);
         case SpvImageFormatRg16f:    return static_cast<uint32_t>(TextureFormat::R16G16_FLOAT);
         case SpvImageFormatR16f:     return static_cast<uint32_t>(TextureFormat::R16_FLOAT);
+        case SpvImageFormatR16:      return static_cast<uint32_t>(TextureFormat::R16_UNORM);
         case SpvImageFormatRgba8:    return static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
         case SpvImageFormatRgba16:   return static_cast<uint32_t>(TextureFormat::R16G16B16A16_UNORM);
         case SpvImageFormatR11fG11fB10f: return static_cast<uint32_t>(TextureFormat::R11G11B10_FLOAT);

@@ -95,6 +95,7 @@ TEST_F(SkeletonRuntimeUndoTests, DeletedRuntimeIsNotReissuedWhileUndoIsPending)
         << "the runtime a pending undo still references was freed";
 
     // Another model spawns while the delete is undoable.
+    store.ReclaimRetiredRuntimes();
     uint32_t intruderRuntime = 0;
     auto intruder = SpawnInstance(1, intruderRuntime);
     EXPECT_NE(intruderRuntime, runtimeId)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Rect.h"
 #include "Types/Types.h"
@@ -41,7 +42,7 @@ private:
 
     // Moves every planar terrain's cursor to now: true when a step it passed meets `reach`.
     bool ReadTerrainSteps(ECS::World& world, const Mathematics::AABB& reach);
-    bool ReadTerrainStep(const TerrainECS::SurfaceHeightQuery& query, uint32 entityId,
+    bool ReadTerrainStep(const TerrainECS::SurfaceHeightQuery& query, ECS::EntityHandle terrain,
                          const Mathematics::Rect& reachXZ);
 
     std::vector<TerrainCursor> m_Terrains;

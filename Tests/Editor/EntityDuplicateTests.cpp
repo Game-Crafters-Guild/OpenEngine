@@ -67,8 +67,12 @@
 #include "TerrainECS/Components/TerrainPlanetPageCollider.h"
 #include "TerrainECS/Systems/TerrainWorldHooks.h"
 #include "TerrainECS/TerrainService.h"
+#include "Types/HierarchicalBitSet.h"
 
+#include "SharedEditorEngineTest.h"
 #include "TestTempDir.h"
+
+using GameEngine::EditorTesting::SharedEditorEngineTest;
 
 using GameEngine::ECS::Entity;
 using GameEngine::ECS::EntityHandle;
@@ -94,6 +98,7 @@ using GameEngine::Engine::Renderer::SkeletonStore;
 
 using GameEngine::Editor::DeleteEntitiesCommand;
 using GameEngine::Editor::DuplicateEntitiesCommand;
+using GameEngine::Editor::NewEntitiesKind;
 using GameEngine::Editor::UndoRedoService;
 
 using GameEngine::Mathematics::Quaternion;
@@ -108,11 +113,14 @@ struct CreatedSplineEntity
     GameEngine::SplineECS::SplineHandle Spline;
 };
 
-class EntityDuplicateTests : public ::testing::Test
+// A duplicate writes prefab identities on the engine's main thread only, and the engine records that thread
+// when it starts. So every suite of this file runs on the shared editor engine.
+class EntityDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     static void SetUpTestSuite()
     {
+        SharedEditorEngineTest::SetUpTestSuite();
         if (!GameEngine::SplineECS::SplineService::IsInitialized())
             GameEngine::SplineECS::SplineService::Initialize();
     }
@@ -431,9 +439,9 @@ TEST_F(EntityDuplicateTests, DuplicateUndoRemovesClonesAndKeepsOriginalsIntact)
 
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", world, nullptr, dup.Clones,
+        "Duplicate Entity", NewEntitiesKind::Duplicated, world, nullptr, dup.Clones,
         std::function<void()>{}, std::function<void()>{}));
-    EXPECT_STREQ(svc.PeekUndoName(), "Duplicate Entity");
+    EXPECT_STREQ(svc.GetUndoNameAt(svc.GetUndoCount() - 1), "Duplicate Entity");
     // Committing an already-applied duplication must not mutate the world.
     EXPECT_EQ(CountEntities(*world), 4u);
 
@@ -449,7 +457,7 @@ TEST_F(EntityDuplicateTests, DuplicateUndoRemovesClonesAndKeepsOriginalsIntact)
     EXPECT_EQ(CaptureTransformBytes(*world, dup.OriginalChild), childBytesBefore);
     const auto* childParent = world->GetComponent<Parent>(dup.OriginalChild);
     ASSERT_NE(childParent, nullptr);
-    EXPECT_EQ(childParent->Entity.id, dup.OriginalRoot.id);
+    EXPECT_EQ(childParent->Entity, dup.OriginalRoot);
 }
 
 TEST_F(EntityDuplicateTests, DuplicateUndoRedoRevivesSameHandlesWithSameBytes)
@@ -465,7 +473,7 @@ TEST_F(EntityDuplicateTests, DuplicateUndoRedoRevivesSameHandlesWithSameBytes)
 
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", world, nullptr, dup.Clones,
+        "Duplicate Entity", NewEntitiesKind::Duplicated, world, nullptr, dup.Clones,
         std::function<void()>{}, std::function<void()>{}));
 
     svc.Undo();
@@ -495,17 +503,17 @@ TEST_F(EntityDuplicateTests, ParentedSubtreeCloneParentLinksSurviveUndoRedo)
     ASSERT_TRUE(dup.CloneRoot.IsValid());
 
     ASSERT_EQ(dup.Clones.size(), 2u);
-    const EntityHandle cloneChild = (dup.Clones[0].id == dup.CloneRoot.id) ? dup.Clones[1] : dup.Clones[0];
+    const EntityHandle cloneChild = (dup.Clones[0] == dup.CloneRoot) ? dup.Clones[1] : dup.Clones[0];
 
     {
         const auto* p = world->GetComponent<Parent>(cloneChild);
         ASSERT_NE(p, nullptr);
-        EXPECT_EQ(p->Entity.id, dup.CloneRoot.id);
+        EXPECT_EQ(p->Entity, dup.CloneRoot);
     }
 
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", world, nullptr, dup.Clones,
+        "Duplicate Entity", NewEntitiesKind::Duplicated, world, nullptr, dup.Clones,
         std::function<void()>{}, std::function<void()>{}));
 
     svc.Undo();
@@ -515,8 +523,8 @@ TEST_F(EntityDuplicateTests, ParentedSubtreeCloneParentLinksSurviveUndoRedo)
     ASSERT_TRUE(world->IsValid(dup.CloneRoot));
     const auto* p = world->GetComponent<Parent>(cloneChild);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(p->Entity.id, dup.CloneRoot.id);
-    EXPECT_NE(p->Entity.id, dup.OriginalRoot.id);
+    EXPECT_EQ(p->Entity, dup.CloneRoot);
+    EXPECT_NE(p->Entity, dup.OriginalRoot);
 }
 
 namespace
@@ -560,13 +568,13 @@ TEST_F(EntityDuplicateTests, DeleteSubtreeSkipsGeneratedChildren)
 
     const auto subtree = DeleteEntitiesCommand::CollectSubtree(*world, built.Placer);
     ASSERT_EQ(subtree.size(), 1u);
-    EXPECT_EQ(subtree[0].id, built.Placer.id);
+    EXPECT_EQ(subtree[0], built.Placer);
 
     // Selecting a generated piece directly still deletes that piece: only the
     // descent past a placer is filtered, never the requested root itself.
     const auto pieceSubtree = DeleteEntitiesCommand::CollectSubtree(*world, built.Pieces[0]);
     ASSERT_EQ(pieceSubtree.size(), 1u);
-    EXPECT_EQ(pieceSubtree[0].id, built.Pieces[0].id);
+    EXPECT_EQ(pieceSubtree[0], built.Pieces[0]);
 }
 
 // Duplicating a placer must produce a bare placer: its controller regenerates
@@ -582,13 +590,13 @@ TEST_F(EntityDuplicateTests, DuplicateSkipsGeneratedChildren)
     ASSERT_EQ(result.NewRoots.size(), 1u);
     const EntityHandle clone = result.NewRoots[0];
     ASSERT_TRUE(world->IsValid(clone));
-    EXPECT_NE(clone.id, built.Placer.id);
+    EXPECT_NE(clone, built.Placer);
 
     int clonedChildren = 0;
     world->Query<GameEngine::ECS::Read<Parent>>().Each(
         [&](EntityHandle, const Parent& p)
         {
-            if (p.Entity.id == clone.id)
+            if (p.Entity == clone)
                 ++clonedChildren;
         });
     EXPECT_EQ(clonedChildren, 0);
@@ -597,6 +605,42 @@ TEST_F(EntityDuplicateTests, DuplicateSkipsGeneratedChildren)
     // it does not destroy them.
     EXPECT_TRUE(world->IsValid(built.Pieces[0]));
     EXPECT_TRUE(world->IsValid(built.Pieces[1]));
+}
+
+// A selection of an entity and its grandchild, without the child between them, copies the entity's subtree once.
+TEST_F(EntityDuplicateTests, DuplicateOfAnEntityAndItsGrandchildCopiesTheSubtreeOnce)
+{
+    World* world = GetWorld();
+    const EntityHandle lamp = world->CreateEntity();
+    const EntityHandle bulb = world->CreateEntity();
+    world->AddComponentImmediate(bulb, Parent{lamp});
+    const EntityHandle filament = world->CreateEntity();
+    world->AddComponentImmediate(filament, Parent{bulb});
+
+    const auto result = GameEngine::Editor::DuplicateEntitySubtreeRoots(*world, std::vector<EntityHandle>{lamp, filament});
+    EXPECT_EQ(result.NewRoots.size(), 1u);
+}
+
+// A copy of "Spline (2)" is numbered from its stem "Spline"; "Lamp (Red)" ends in words in brackets and stays whole.
+TEST_F(EntityDuplicateTests, ADuplicateOfANumberedCopyIsNumberedFromItsStem)
+{
+    World* world = GetWorld();
+    const EntityHandle spline = world->CreateEntity();
+    world->AddComponentImmediate(spline, GameEngine::Components::MakeName("Spline"));
+    const EntityHandle copy = world->CreateEntity();
+    world->AddComponentImmediate(copy, GameEngine::Components::MakeName("Spline (2)"));
+    const EntityHandle lamp = world->CreateEntity();
+    world->AddComponentImmediate(lamp, GameEngine::Components::MakeName("Lamp (Red)"));
+
+    const auto copyOfCopy = GameEngine::Editor::DuplicateEntitySubtreeRoots(*world, std::vector<EntityHandle>{copy});
+    ASSERT_EQ(copyOfCopy.NewRoots.size(), 1u);
+    ASSERT_NE(world->GetComponent<Name>(copyOfCopy.NewRoots.front()), nullptr);
+    EXPECT_EQ(world->GetComponent<Name>(copyOfCopy.NewRoots.front())->View(), "Spline (1)");
+
+    const auto copyOfLamp = GameEngine::Editor::DuplicateEntitySubtreeRoots(*world, std::vector<EntityHandle>{lamp});
+    ASSERT_EQ(copyOfLamp.NewRoots.size(), 1u);
+    ASSERT_NE(world->GetComponent<Name>(copyOfLamp.NewRoots.front()), nullptr);
+    EXPECT_EQ(world->GetComponent<Name>(copyOfLamp.NewRoots.front())->View(), "Lamp (Red) (1)");
 }
 
 // The matching half of the CollectSubtree filter. Generated children are not captured, so
@@ -639,7 +683,7 @@ TEST_F(EntityDuplicateTests, InterleavedDuplicateDeleteUndoRedoSequence)
 
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", world, nullptr, dup.Clones,
+        "Duplicate Entity", NewEntitiesKind::Duplicated, world, nullptr, dup.Clones,
         std::function<void()>{}, std::function<void()>{}));
 
     // Delete the clone subtree as a second history entry.
@@ -689,7 +733,7 @@ TEST_F(EntityDuplicateTests, SelectionCallbacksFireAfterWorldMutation)
 
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", world, nullptr, dup.Clones,
+        "Duplicate Entity", NewEntitiesKind::Duplicated, world, nullptr, dup.Clones,
         [&]()
         {
             ++restoredCalls;
@@ -723,7 +767,7 @@ TEST_F(EntityDuplicateTests, SelectionCallbacksFireAfterWorldMutation)
 // produce a SECOND instance: its own runtime, so the two animate
 // independently, with the clone's entities sharing that one runtime exactly
 // as the original's entities share theirs.
-class SkinnedEntityDuplicateTests : public ::testing::Test
+class SkinnedEntityDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     void SetUp() override
@@ -735,7 +779,7 @@ protected:
         skel->SkinJointCount = 3;
         skel->JointNodes = {0, 1, 2};
 
-        // Mirrors the engine's hook (Engine/Source/Core/Engine.cpp): a live
+        // Mirrors the engine's hook (Engine/Source/Engine/Rendering/RenderWorldHooks.cpp): a live
         // SkeletonRef owns one reference, dropped when the component goes.
         m_World.RegisterOnRemove<SkeletonRef>([](SkeletonRef& ref) {
             if (ref.runtimeId != 0)
@@ -843,6 +887,7 @@ TEST_F(SkinnedEntityDuplicateTests, DeletingTheOriginalLeavesTheDuplicateIntact)
     EXPECT_EQ(store.GetRuntimeRefCount(cloneRuntime), 2u);
 
     // A spawn after the delete must not be handed the clone's live slot.
+    store.ReclaimRetiredRuntimes();
     const std::uint32_t intruder = store.CreateRuntime(m_SkelId);
     EXPECT_NE(intruder, cloneRuntime)
         << "the clone's runtime was on the free list while the clone still named it";
@@ -894,7 +939,7 @@ TEST_F(SkinnedEntityDuplicateTests, DuplicateUndoRedoCyclesKeepTheReferenceCount
 
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", &m_World, nullptr, clones,
+        "Duplicate Entity", NewEntitiesKind::Duplicated, &m_World, nullptr, clones,
         std::function<void()>{}, std::function<void()>{}));
 
     for (int cycle = 0; cycle < 3; ++cycle)
@@ -983,13 +1028,13 @@ void UndoADuplicationOf(World& world, EntityHandle cloneRoot)
 {
     UndoRedoService undo;
     undo.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", &world, nullptr,
+        "Duplicate Entity", NewEntitiesKind::Duplicated, &world, nullptr,
         DeleteEntitiesCommand::CollectSubtree(world, cloneRoot),
         std::function<void()>{}, std::function<void()>{}));
     undo.Undo();
 }
 
-class TerrainEntityDuplicateTests : public ::testing::Test
+class TerrainEntityDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     // Shared with TerrainEntityUndoResolutionTests in this binary, which also
@@ -1164,7 +1209,6 @@ TEST_F(TerrainEntityDuplicateTests, DuplicateDoesNotInheritTheSourcesHeightField
     shape.sizeZ = 256.0f;
     shape.heightScale = 64.0f;
     shape.lastBuiltVersion = 7;
-    shape.lastSeenVersion = 7;
     world.AddComponentImmediate(original, shape);
 
     const auto clone = DuplicateOne(world, original);
@@ -1206,8 +1250,7 @@ TEST_F(TerrainEntityDuplicateTests, DuplicateDoesNotInheritColliderPhysicsHandle
 
     const auto planetPageEntity = world.CreateEntity();
     TerrainPlanetPageCollider planetPage{};
-    planetPage.TerrainEntityIndex = 9;
-    planetPage.TerrainEntityVersion = 1;
+    planetPage.TerrainEntity = EntityHandle(9, 1);
     planetPage.Face = 4;
     planetPage.PageX = 21;
     planetPage.PageZ = 30;
@@ -1252,7 +1295,7 @@ TEST_F(TerrainEntityDuplicateTests, DuplicateDoesNotInheritColliderPhysicsHandle
 //
 // Runtime simulation systems are off in Edit mode, so the window is a duplicate
 // taken while a body is live — during Play or Paused, which Ctrl+D allows.
-class PhysicsEntityDuplicateTests : public ::testing::Test
+class PhysicsEntityDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     void SetUp() override
@@ -1268,7 +1311,7 @@ protected:
         settings.maxBodyPairs = 1024;
         settings.maxContactConstraints = 1024;
         settings.tempAllocatorBytes = 16u * 1024u * 1024u;
-        PhysicsWorldService::Initialize(settings);
+        PhysicsWorldService::Initialize(settings, nullptr);
     }
 
     void TearDown() override
@@ -1459,7 +1502,7 @@ TEST_F(PhysicsEntityDuplicateTests, DuplicateUndoRedoCyclesKeepTheBodyCountExact
     // Committed before any tick, exactly as Ctrl+D does it.
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", &m_World, nullptr, std::vector<EntityHandle>{clone},
+        "Duplicate Entity", NewEntitiesKind::Duplicated, &m_World, nullptr, std::vector<EntityHandle>{clone},
         std::function<void()>{}, std::function<void()>{}));
 
     RunInit();
@@ -1760,7 +1803,7 @@ TEST_F(PhysicsEntityDuplicateTests, DestroyingADuplicateUnderTheRemovalHookSpare
 // MeshGPURegistry and therefore an IDevice, which EditorTests has no business
 // creating. The registry consequence is established by reading
 // MorphTargetSystem.cpp, not by this test.
-class MorphEntityDuplicateTests : public ::testing::Test
+class MorphEntityDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     static void FillGuidBytes(std::uint8_t (&bytes)[16], std::uint8_t seed)
@@ -1870,67 +1913,53 @@ TEST_F(MorphEntityDuplicateTests, DuplicateKeepsItsWeightsAndSharedSourceMesh)
               0);
 }
 
-// MeshGPUData.instanceIndex names a GPUScene instance slot. The engine frees it
-// through RegisterOnRemove<MeshGPUData> (Engine/Source/Core/Engine.cpp,
-// ReleaseMeshGpuInstance) when the entity is destroyed, and GPUScene reissues
-// freed slots LIFO (GPUScene::AllocateInstanceSlot pops the free list's back),
-// so the slot a delete frees is the very next one a spawn is handed. The hook
-// only ever sees the LIVE component; DeleteEntitiesCommand's snapshot bytes are
-// what Undo replays, and extraction's one ownership test is
-// instanceIndex != 0xFFFFFFFF (RenderExtractionSystem's Op::Add gate) — a
-// replayed stale index is treated as owned and drives a slot that by then
-// belongs to someone else.
-//
-// SCOPE: these gates pin the command's restore contract at the component level.
-// They do NOT drive RenderExtractionSystem or a real GPUScene — those need an
-// IDevice, which EditorTests has no business creating. The slot lifecycle is
-// mirrored the way SkinnedEntityDuplicateTests mirrors the SkeletonRef hook: a
-// captureless OnRemove hook over a LIFO free list reproducing
-// AllocateInstanceSlot's reuse order, with the LIFO premise asserted in-test
-// rather than assumed.
-class MeshGpuDataEntityDeleteTests : public ::testing::Test
+// The engine frees the GPUScene slot of MeshGPUData.instanceIndex on remove (ReleaseMeshGpuInstance in
+// RenderWorldHooks.cpp), and GPUScene reissues the lowest free slot first, so Undo must not replay a stale index. These
+// tests stop at the component: a fixture hook mirrors the slot rule, because EditorTests creates no device.
+class MeshGpuDataEntityDeleteTests : public SharedEditorEngineTest
 {
 protected:
     static constexpr std::uint32_t kUnassigned = 0xFFFFFFFFu;
 
-    // GPUScene's slot lifecycle where these tests need it: fresh slots count
-    // up, freed slots are reissued LIFO (GPUScene.cpp, AllocateInstanceSlot /
-    // FreeInstanceSlot). FreeCount is the audit trail: every destroy of an
-    // assigned bridge must free exactly one slot, and nothing else may.
+    // The GPU scene's slot rule over its own free set: the lowest free slot first, else a fresh one.
+    // FreeCount counts every free; DoubleFrees counts a free of a free slot.
     struct SlotAllocator
     {
-        std::uint32_t NextFresh = 0;
-        std::vector<std::uint32_t> FreeSlots;
+        // Bit i is set while slot i is free.
+        GameEngine::HierarchicalBitSet Slots;
         std::uint32_t FreeCount = 0;
+        std::uint32_t DoubleFrees = 0;
 
         std::uint32_t Allocate()
         {
-            if (!FreeSlots.empty())
+            const std::uint32_t slot = Slots.FindLowestSet();
+            if (slot != GameEngine::HierarchicalBitSet::kNone)
             {
-                const std::uint32_t slot = FreeSlots.back();
-                FreeSlots.pop_back();
+                Slots.Reset(slot);
                 return slot;
             }
-            return NextFresh++;
+            Slots.PushBack();
+            return Slots.GetSize() - 1u;
         }
 
         void Free(std::uint32_t slot)
         {
-            FreeSlots.push_back(slot);
             ++FreeCount;
+            if (Slots.IsSet(slot))
+            {
+                ++DoubleFrees;
+                return;
+            }
+            Slots.Set(slot);
         }
     };
 
     void SetUp() override
     {
         s_Slots = &m_Slots;
-        // Mirrors the engine's hook (Engine/Source/Core/Engine.cpp,
-        // ReleaseMeshGpuInstance): destroying the entity frees the LIVE
-        // component's slot and sentinels it. RegisterOnRemove takes a plain
-        // function pointer, hence the fixture-static allocator. The null guard
-        // matters at fixture teardown: ~World fires the hook for entities still
-        // alive, and m_Slots (declared before m_World, so destroyed after)
-        // must be the only state it touches.
+        // Mirrors ReleaseMeshGpuInstance (RenderWorldHooks.cpp): a destroy frees the slot of the live component and sets
+        // the sentinel. RegisterOnRemove takes a plain function pointer, so the allocator is fixture-static. ~World fires
+        // the hook at teardown, so it touches only m_Slots, which is declared before m_World and outlives it.
         m_World.RegisterOnRemove<MeshGPUData>([](MeshGPUData& gpu) {
             if (gpu.instanceIndex == kUnassigned)
                 return;
@@ -2003,12 +2032,12 @@ TEST_F(MeshGpuDataEntityDeleteTests, UndoRevivesAnUnassignedBridgeNotTheFreedSlo
     ASSERT_FALSE(m_World.IsValid(entity)) << "the delete did not remove the entity";
     ASSERT_EQ(m_Slots.FreeCount, 1u) << "the destroy hook did not free the slot";
 
-    // The LIFO premise, asserted rather than assumed: the next spawn is handed
+    // The reuse premise, asserted rather than assumed: the next spawn is handed
     // exactly the slot the delete freed.
     const EntityHandle intruder = CreateRenderableEntity("Intruder");
     const std::uint32_t intruderSlot = ExtractOnce(intruder);
     ASSERT_EQ(intruderSlot, deletedSlot)
-        << "the fixture no longer reproduces GPUScene's LIFO reuse";
+        << "the fixture no longer reproduces GPUScene's slot reuse";
 
     cmd.Undo();
     ASSERT_TRUE(m_World.IsValid(entity)) << "undo did not revive the entity";
@@ -2031,13 +2060,8 @@ TEST_F(MeshGpuDataEntityDeleteTests, UndoRevivesAnUnassignedBridgeNotTheFreedSlo
     EXPECT_EQ(m_Slots.FreeCount, 1u) << "reviving freed something";
 }
 
-// Undo/redo/undo again: every destroy frees exactly one slot, every revive
-// restores an unassigned bridge, and re-extraction rebalances the books. The
-// slot INDEX may repeat across cycles — with no intruder the free list hands
-// the same one back — but only ever through a free/reallocate pair, which is
-// what FreeCount and the free-list size pin. Unfixed, the revived bridge keeps
-// its index without reclaiming it from the free list, and the next redo frees
-// it a second time — the double-free the size assertion catches.
+// Each destroy frees one slot and each revive restores an unassigned bridge; FreeCount,
+// the set count and DoubleFrees pin the books across cycles.
 TEST_F(MeshGpuDataEntityDeleteTests, DeleteUndoRedoCyclesKeepSlotAccountingExact)
 {
     const EntityHandle entity = CreateRenderableEntity("Extracted");
@@ -2063,7 +2087,7 @@ TEST_F(MeshGpuDataEntityDeleteTests, DeleteUndoRedoCyclesKeepSlotAccountingExact
             << "cycle " << cycle << ": undo alone changed the books";
 
         ASSERT_NE(ExtractOnce(entity), kUnassigned) << "cycle " << cycle;
-        EXPECT_TRUE(m_Slots.FreeSlots.empty())
+        EXPECT_EQ(m_Slots.Slots.GetSetCount(), 0u)
             << "cycle " << cycle << ": re-extraction left a freed slot unclaimed";
 
         svc.Redo();
@@ -2071,8 +2095,8 @@ TEST_F(MeshGpuDataEntityDeleteTests, DeleteUndoRedoCyclesKeepSlotAccountingExact
         ++expectedFrees;
         EXPECT_EQ(m_Slots.FreeCount, expectedFrees)
             << "cycle " << cycle << ": redo freed more or fewer than the one slot";
-        EXPECT_EQ(m_Slots.FreeSlots.size(), 1u)
-            << "cycle " << cycle << ": the same slot was freed twice";
+        EXPECT_EQ(m_Slots.DoubleFrees, 0u) << "cycle " << cycle << ": the same slot was freed twice";
+        EXPECT_EQ(m_Slots.Slots.GetSetCount(), 1u) << "cycle " << cycle << ": redo freed more than one slot";
     }
 }
 
@@ -2101,7 +2125,7 @@ TEST_F(MeshGpuDataEntityDeleteTests, DuplicateUndoRedoCyclesKeepSlotAccountingEx
     // Committed before the clone is extracted, exactly as Ctrl+D does it.
     UndoRedoService svc;
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-        "Duplicate Entity", &m_World, nullptr, std::vector<EntityHandle>{clone},
+        "Duplicate Entity", NewEntitiesKind::Duplicated, &m_World, nullptr, std::vector<EntityHandle>{clone},
         std::function<void()>{}, std::function<void()>{}));
 
     ASSERT_NE(ExtractOnce(clone), kUnassigned);
@@ -2122,7 +2146,7 @@ TEST_F(MeshGpuDataEntityDeleteTests, DuplicateUndoRedoCyclesKeepSlotAccountingEx
         ASSERT_EQ(revived->instanceIndex, kUnassigned)
             << "cycle " << cycle << ": redo revived a freed slot";
         ASSERT_NE(ExtractOnce(clone), kUnassigned) << "cycle " << cycle;
-        EXPECT_TRUE(m_Slots.FreeSlots.empty())
+        EXPECT_EQ(m_Slots.Slots.GetSetCount(), 0u)
             << "cycle " << cycle << ": re-extraction left a freed slot unclaimed";
     }
 
@@ -2133,7 +2157,7 @@ TEST_F(MeshGpuDataEntityDeleteTests, DuplicateUndoRedoCyclesKeepSlotAccountingEx
     EXPECT_EQ(m_Slots.FreeCount, expectedFrees) << "something other than the clone's destroys freed a slot";
 }
 
-class CharacterEntityDuplicateTests : public ::testing::Test
+class CharacterEntityDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     void SetUp() override
@@ -2149,7 +2173,7 @@ protected:
         settings.maxBodyPairs = 1024;
         settings.maxContactConstraints = 1024;
         settings.tempAllocatorBytes = 16u * 1024u * 1024u;
-        PhysicsWorldService::Initialize(settings);
+        PhysicsWorldService::Initialize(settings, nullptr);
     }
 
     void TearDown() override
@@ -2272,7 +2296,11 @@ TEST_F(CharacterEntityDuplicateTests, DeletingAProvisionedEntityFreesItsCharacte
     EXPECT_FLOAT_EQ(rebuilt->mass, massBefore) << "the scrub reset authoring data";
 }
 
-TEST(AnimatorGraphDuplicateTests, DuplicateDoesNotShareGraphStoreSlot)
+class AnimatorGraphDuplicateTests : public SharedEditorEngineTest
+{
+};
+
+TEST_F(AnimatorGraphDuplicateTests, DuplicateDoesNotShareGraphStoreSlot)
 {
     using GameEngine::Animation::AnimationEventCollectorStore;
     using GameEngine::Animation::AnimationGraphPlayer;
@@ -2318,7 +2346,7 @@ TEST(AnimatorGraphDuplicateTests, DuplicateDoesNotShareGraphStoreSlot)
 // SECOND group: the clone's entities name the cloned owner, their repaired
 // runtime carries that identity, and the shared resolver keeps that runtime
 // instead of regrouping the clone under the original or orphaning the repair.
-class ModelBackedSkinnedDuplicateTests : public ::testing::Test
+class ModelBackedSkinnedDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     void SetUp() override
@@ -2411,7 +2439,7 @@ TEST_F(ModelBackedSkinnedDuplicateTests, DuplicateOwnsItsOwnGroupThroughTheShare
         const auto* ref = m_World.GetComponent<SkeletonRef>(e);
         EXPECT_EQ(ref->instanceOwner, m_CloneRoot)
             << "a copied part still names the ORIGINAL owner; the resolver will regroup it there"
-            << " (owner=" << ref->instanceOwner.id << " original=" << m_Root.id << " clone=" << m_CloneRoot.id << ")";
+            << " (owner=" << ref->instanceOwner.ToString() << " original=" << m_Root.ToString() << " clone=" << m_CloneRoot.ToString() << ")";
         EXPECT_EQ(ref->runtimeGeneration, store.GetRuntimeGeneration(repaired))
             << "the copied generation names the original's allocation, not the repaired one";
     }
@@ -2449,7 +2477,7 @@ using GameEngine::SplineECS::SplineNode;
 
 // A junction record names the other member of its junction: a duplicate, a delete and its undo
 // keep every rule on its meeting (CopiedEntityRuntimeRefs::RepairSplineNetworkOverrides).
-class SplineNetworkDuplicateTests : public ::testing::Test
+class SplineNetworkDuplicateTests : public SharedEditorEngineTest
 {
 protected:
     void SetUp() override
@@ -2519,7 +2547,7 @@ protected:
         for (const SplineNode& node : SplineNetwork::Get().GetNodes(*m_World))
         {
             const bool pair = (node.Members[0] == a && node.Members[1] == b) || (node.Members[0] == b && node.Members[1] == a);
-            if (pair && std::hypot(node.Position.x - x, node.Position.z - z) <= 1.0f)
+            if (pair && std::hypot(node.Position.X - x, node.Position.Z - z) <= 1.0f)
                 return &node;
         }
         return nullptr;

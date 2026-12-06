@@ -1,6 +1,6 @@
 [scene name="P-600" version=1]
 ; P-600: a 600 km planet (radius 600000 m), its relief 4000 m of amplitude (up to
-; 6000 m either way), 2 samples a meter. The planet's center is the world origin.
+; 6000 m either way), 2 samples a meter. The planet's entity, its center, is at the world origin.
 ; The recorded poses: the camera's position and rotation (x, y, z, w), the scene view's yaw and
 ; pitch in degrees (world +Y up), and the relief height under an eye pose:
 ;   landing eye: position (0, 599399.518, 0), rotation (0, 0, 0, 1); yaw 0, pitch -5; relief -602.18 m

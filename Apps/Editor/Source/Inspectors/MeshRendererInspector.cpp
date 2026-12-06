@@ -203,11 +203,11 @@ static void AssignModelToMeshRenderer(ECS::World* world,
     if (!resources)
         return;
 
-    // Update MeshRenderer with GPU mesh handle and material GUID. Drag-drop
-    // reassigns the model, so the material follows the model (FromModel).
+    // Update MeshRenderer with the GPU mesh handle. Drag-drop reassigns the model, so
+    // the part's own material is cleared and the part follows the new model's slot.
     Components::MeshRenderer updated = *mr;
-    Engine::Renderer::PopulateMeshRenderer(updated, *resources, 0,
-                                           Engine::Renderer::MeshMaterialFill::FromModel);
+    Engine::Renderer::PopulateMeshRenderer(updated, *resources, 0);
+    updated.materialAssetGuid.Clear();
     world->AddComponentImmediate(entity, updated);
 
     // Ensure Transform exists (required for WorldTransform derivation).
@@ -317,7 +317,10 @@ static void BuildMeshRendererMaterialInspectorUI(const InspectorContext& ctx)
                     auto& assetMgr = EngineCore::GetInstance().GetAssetManager();
                     auto result = Editor::CreateDefaultMaterialFile(dir, "NewMaterial", undo, &assetMgr);
                     if (result.path.empty())
+                    {
+                        Editor::ReportFailedCreate("Material", dir);
                         return;
+                    }
 
                     // Resolve through AssetManager, which registers the just-created
                     // file when nothing has yet: a raw registry lookup finds nothing for
@@ -337,7 +340,7 @@ static void BuildMeshRendererMaterialInspectorUI(const InspectorContext& ctx)
                     if (undo)
                     {
                         auto target = MakeMultiComponentSnapshotTarget<Components::MeshRenderer>(
-                            w, e, extras, n, "Assign Material");
+                            w, e, extras, n);
                         edit.emplace(undo->BeginInteractiveEdit("Assign Material", std::move(target)));
                     }
 
@@ -429,7 +432,7 @@ static void BuildMeshRendererMaterialInspectorUI(const InspectorContext& ctx)
                 if (undo)
                 {
                     auto target = MakeMultiComponentSnapshotTarget<Components::MeshRenderer>(
-                        w, e, extras, n, "Assign Material");
+                        w, e, extras, n);
                     edit.emplace(undo->BeginInteractiveEdit("Assign Material", std::move(target)));
                 }
 
@@ -581,7 +584,7 @@ void RegisterMeshRendererInspector()
                     if (undo)
                     {
                         auto target = MakeMultiComponentSnapshotTarget<Components::MeshRenderer>(
-                            w, e, extras, n, "Assign Model");
+                            w, e, extras, n);
                         edit.emplace(undo->BeginInteractiveEdit("Assign Model", std::move(target)));
                     }
 
@@ -627,7 +630,7 @@ void RegisterMeshRendererInspector()
         // ---- Editable fields ----
         ECS::World* w = ctx.World; // used only by helpers that take World* parameter
         const ECS::ComponentTypeId rendererType = ECS::GetComponentTypeId<Components::MeshRenderer>();
-        IntField* meshId = InspectorDrag::AddComponentIntRowWithDrag<Components::MeshRenderer>(ctx.Parent, "MeshId", static_cast<int>(mr->meshId), w, e, n,
+        IntField* meshId = InspectorDrag::AddComponentIntRowWithDrag<Components::MeshRenderer>(ctx.Parent, "Mesh ID", static_cast<int>(mr->meshId), w, e, n,
             [](Components::MeshRenderer& u, int v) { u.meshId = static_cast<uint32>(std::max(0, v)); },
             "Submesh index within the model asset", extras);
         BindFieldRow(ctx, rendererType, InspectorUI::RowOfControl(meshId), "meshId");

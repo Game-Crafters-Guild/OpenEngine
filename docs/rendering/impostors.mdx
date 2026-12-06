@@ -1,0 +1,195 @@
+---
+title: Impostors
+description: Turn on Impostor on a model's LOD tab, read the state of its impostors and why a placement makes none, and build them into the game.
+---
+
+An impostor is a model baked from every direction into an atlas of views and drawn as one quad that faces the camera. It is made to draw the model at a distance, where its mesh levels cost more than the pixels they cover. Trees in a forest are the main use.
+
+In the editor, a placement whose impostor is baked draws the impostor when the model is small on screen: one quad of two triangles in place of the model's parts. A built game draws the model's mesh levels at every distance. The editor bakes the impostors that placements ask for, the model's **LOD** tab shows their state, and a build packs them into the game.
+
+## Turn on impostors for a model
+
+Select the model in the **Assets** panel, open its **LOD** tab, and set **Impostor** on. It is off by default. The switch is per model and does not follow **Use project defaults**.
+
+With the switch on, every placement of the model asks for its impostor, also a placement made before you set the switch. With it off, no placement of the model asks, and the impostors of the model leave its list; their files stay in the project's cache.
+
+A placement is what you make when you drag the model into a scene, or what a prefab saved from such a placement holds. The placement's root carries a hidden mark that names the model; the parts below the root that draw the model are the placement. A scene saves the mark. You do not add or edit it, and the Inspector does not show it.
+
+The editor bakes an impostor in the background over several frames, and nothing waits for it. A placement asks for its impostor again when a material, a texture, or the model it reads changes. The editor bakes only for the scene that is open.
+
+An impostor bakes when it is needed: when a placement of it comes near its switch size (below) in a **Scene** or **Game** view, that is, when the placement's bounding sphere is less than twice the switch size across. Until then an impostor with no file in the cache waits, and its state reads **Waiting to be seen far**; an impostor whose file is in the cache is used at once. When several impostors wait for a bake, the one whose placement is nearest to its switch size bakes first, so the trees in front of the camera finish first; an impostor that no view is near any more waits behind them. Once an impostor has started to bake, it bakes again after each change while the scene is open, wherever the views are. To bake a waiting impostor at once, select its row in the model's list and click **Bake now**.
+
+The cache keeps one file for each impostor. When an impostor's current file is baked, or is found in the cache, the editor deletes the impostor's other files; a bake that fails deletes nothing. An edit that you undo before its bake ends leaves no file: the bake stops, or its file is deleted when it is written. A file that another program holds open stays until the impostor's next bake.
+
+The atlas that the model's list shows is made in memory and is not saved. While a new bake runs, after a bake fails, and until the atlas of a new file is made, the list shows the atlas of the last good bake under **Last good bake**, with the views and size of that file, and the list counts the size of that file.
+
+## One impostor per set of materials
+
+An impostor is the model drawn with the materials of its parts. Two placements of one model that draw the same materials share one impostor. A placement that gives a part another material asks for a different impostor.
+
+The set has one material for each submesh of the model, in submesh order:
+
+- A part draws its own material. A part with no material of its own draws its model's slot material for its submesh.
+- A part that is off, and a part with **Shadow Casting** set to **Shadows Only**, does not count.
+- A submesh that no counted part draws is not in the impostor.
+
+## The size at which an impostor switches
+
+An impostor is for the sizes on screen at which the model's last LOD puts more than 0.25 triangles on each pixel it covers. The size at which it switches is the diameter, in pixels, of the model's bounding sphere on screen: `2 x sqrt(T / (pi x 0.25))`, where `T` is the triangle count of the last LOD of every submesh that the impostor draws. The impostor is used below that size, so the size follows the model's LODs, not a distance:
+
+| Last LOD | Used below | Views baked at | Impostor size |
+|---|---|---|---|
+| 500 triangles | 50 px | 64 px | about 3.3 MiB |
+| 1,874 triangles | 98 px | 128 px | about 13.3 MiB |
+| 4,000 triangles | 143 px | 256 px | about 53 MiB |
+
+The impostor bakes its views at its switch size rounded up to a power of two, from 32 to 256 px, so a model that switches small costs less memory. A model that switches above 256 px gets views of 256 px, and between 256 px and its switch size the impostor is drawn larger than its views. Fewer triangles in the last LOD give a smaller switch size and smaller views: change the model's LOD settings to move it. The size is in pixels of any view, so in a taller window the same model switches farther away.
+
+## When a placement draws its impostor
+
+A placement draws its impostor in a view when its bounding sphere on screen is smaller than two sizes: the size at which its last LOD reaches the project's **Triangle Density Limit**, and the size up to which the impostor matches the LODs that it replaces under **Impostor Match** (below). At the default Triangle Density Limit of 1.0, the example model of 1,874 triangles switches at about 49 px. The whole placement switches at once: its parts and its impostor do not draw together, except in the short fade between them, which dithers the pixels of the two sides as between two LODs. An **LOD Group** on the placement's root moves the size at which it switches with its **Bias**, but never above the size up to which the impostor matches. It does not change the LOD that a part draws: nearer than the switch, each part picks its LOD and is culled by its own bounds and its own **LOD Group**, as with **Impostor** off. The shadows near the impostors can still differ a little, because the impostors still count in the scene bounds that limit the shadow cascades, and in the depth that the **Close** shadow projection fits its cascades to.
+
+An impostor draws once its file is read and its material is ready. Until then, and while a larger Triangle Density Limit loads larger views, the placement draws its LODs. A placement also draws its LODs when its impostor is not baked, matches at no size, or is over the limit per model, when a part is hidden in the **Scene** view, and when, as the placement's impostor rows are made, a part lies outside the shape that the impostor shows. The rows are made when the scene's placements change, when a part's mesh renderer changes, and when an **LOD Group** changes. When a moved part makes placements that drew their impostor draw their LODs instead, the **Log** writes one Info line for each impostor. The line names the first such placement by its name in the Hierarchy, its entity and its position, and names the moved part, for example: "Impostors: "Oak 12" (entity 4127:1, at 12.0, 0.0, -40.5) draws its LODs at every distance, because its part "Leaves" was moved outside the impostor of its model. Move the part back to draw the impostor again." When one edit does this to more placements at once, the line gives the count of the others: "Impostors: "Oak 12" (entity 4127:1, at 12.0, 0.0, -40.5) and 2 more placements of its model draw their LODs at every distance, because a part was moved outside the impostor of the model. Move the parts back to draw the impostor again." A new bake does not bring a moved part back: the impostor shows the model as the model places its parts.
+
+Each pixel of the impostor is lit, and writes its depth, where its view ray meets the surface that the bake stored, inside the model's bounding sphere, and not at the quad. At every distance, fog, ambient occlusion and objects that stand inside the model's sphere see the model's shape. The web renderer keeps the quad's depth and lights the impostor at the quad.
+
+The impostor takes the sun's shadow from the same shadow map as the model's LODs, with the same filter, softness and fade. So a tree's crown shades itself, and a neighbor shades it, as they shade its LODs, and a change to the shadow settings changes both alike. Each pixel reads the shadow map at one point of the surface that the bake stored, moved toward the sun by one texel of the impostor's views. The impostor stores no shadow of its own: beyond the shadow distance it is lit as the model's LODs are.
+
+The impostor also casts the sun's shadow. Each cascade of the sun's shadow map decides for itself, and draws the impostor, turned to the sun, in place of the parts where two things hold: the placement is past its switch under the **Triangle Density Limit** in that cascade (**Shadow Caster Detail** lowers that limit in the shadow maps), and its bounding sphere is no wider than the impostor's match size counted in that cascade's texels. In a finer cascade, and where the density limit still keeps the LODs, the parts cast from their LODs. Both settings are in **Settings → Level of Detail**. So the ground under a far tree is shadowed as under its LODs, and a cascade that holds only impostors stays cached while the camera moves. In such a cascade a tree's shadow has the impostor's shape at the size of the cascade's texels, and it does not move with wind. Each texel of the shadow map holds one point of the surface that the impostor's views stored, as a texel of the LODs' shadow holds one point of a leaf, moved away from the sun by the same slope bias that every shadow caster takes. So where a cascade holds the impostor, a far crown shades itself about as much as under the shadow of its LODs, and its shadow on the ground has about the same amount, place and size. The impostor casts only where at least one part casts. On the web the parts cast at every distance.
+
+Where the shadow map is much finer than the impostor's views at the distance of the impostor, a crown lit by a sun behind the camera can look darker as an impostor than as its LODs. The shadow map then holds the shade that single leaves cast on each other, and one texel of the impostor's views covers several leaves, so the point that the pixel reads can lie among the leaves and not on the leaves in front. You see this on models that switch to their impostor near the camera, such as small bushes, and with a high **Shadow Resolution** or a short **Max Shadow Distance**. To make the two match there, make the shadow map coarser at that distance: a lower **Shadow Resolution** (**Project Settings**, **Directional Shadows**), a longer **Max Shadow Distance** on the scene's shadow settings, or **Stable Projection** on. Each of these also makes the shadows near the camera less sharp.
+
+A pixel of an impostor stands for many leaves or other small surfaces, whose normals point in different directions. The impostor lights such a pixel as its LODs light those surfaces together: the light from a lamp or the sun takes the mean of how much light each of the normals receives, read from how far the normals spread, and not the light of their mean direction alone. The impostor stores the mean of each texel's normals as a vector, so the GPU's filtering between texels and between view sizes averages the normals themselves, and a far crown is not lit as if its leaves faced the camera more than they do. The sky light is read the same way, from the direction of the normals' mean and from how far they spread. With an active DDGI volume, the sky light comes from the probes, and the spread of the normals is not read. Where a material with **Subsurface** on lets light through its leaves, the impostor adds that light, tinted by the leaves' base color, as its LODs do outside the shadow. Only an impostor whose materials let light through reads the map of that light.
+
+Each pixel of an impostor tests the coverage of its views against a per-pixel threshold, so the share of pixels that show a part equals the share of each pixel that the part covers. The edges of a far tree and its thin parts, such as a trunk thinner than a pixel, show as a fine dither instead of disappearing. Under **TAA**, at every render scale, and under **Temporal FXAA**, the threshold moves with each frame's jitter, so a pixel that a part covers by half shows the part in about half of the jitter phases, and the temporal filter blends those frames into a soft edge. Under every other anti-aliasing mode, and with none, the threshold does not move, and the edge keeps a fine, fixed dither.
+
+For scenes with far trees, use **TAA** or **Temporal FXAA**. Under **MSAA**, an impostor keeps or drops whole pixels, not single samples, so its edges and thin parts get none of the smoothing that MSAA gives the LODs: they keep the fixed dither, as with no anti-aliasing. Also under **TAA**, the trunk of a lone far tree draws thinner and paler than its LODs: the impostor keeps the trunk's area but spreads it over two to three pixels.
+
+What the impostor does not draw yet:
+
+- Shadows from lamps. A spot, area or point light's shadow comes from the parts' LODs at every distance; the impostor casts only the sun's shadow.
+- Animation. A placement with a skinned or animated part, or a part with blend shapes, draws its LODs.
+- A part moved after the rows were made. A part that you drag away from its tree keeps the tree's switch size until the rows are made again, measured at the part's new place, while the impostor stays at the tree. Until then, near the size at which the tree switches, the part can disappear or draw together with the impostor.
+- HLOD. Where an HLOD cluster covers impostor trees and shows its proxy, the trees' impostors draw over the proxy.
+- Global illumination. The light probes see the tree's parts at every distance, never the impostor.
+
+## The match check
+
+An impostor is baked from the LODs that the model draws where the impostor takes over. For each part, the bake takes the LOD that the part draws at that size in the Game view of the project's own LOD settings: **Mesh LOD Selection**, **Triangle Density Limit**, **LOD Error Budget** and **Skinned Budget Scale**, with the Game view's error budget when **Override Game View Budget** is on, and no **LOD Group** bias. That view is 1,080 pixels tall; its height changes the LOD only where an LOD switches at a fixed share of the screen, as authored LOD coverages do. The Scene view's own error budget, a view drawn at another height (another window height or render scale), and an LOD Group bias can draw another LOD there. For most models the bake takes the last LOD of each part; a part with few triangles can keep a finer LOD. The impostor keeps the base color, the coverage, the normal, the depth, the roughness and the ambient occlusion of those LODs' materials, how much the normals under each texel of a view spread, and the share of light that a material with **Subsurface** on lets through (its **Thickness**).
+
+These settings are part of each impostor's key. When you change one of them and the new value stays the same for a second, the editor asks again for each impostor that it holds for other settings, so dragging a slider asks once; an impostor whose file for the new settings is not in the cache bakes again. A built game reads the impostors that its build baked: they are baked for the project's settings, which the **High** preset of the player settings keeps. A game that a player sets to the **Medium** or **Low** quality preset, or to a larger **Level of detail** value, can draw its parts up to one LOD coarser at the switch than its impostor shows.
+
+When an impostor is baked, the editor checks it against the same LODs, because they are what the impostor replaces on screen. It draws both at a series of sizes, from about 1.4 times the switch size down to 24 px in steps of about 16%, from 82 directions: views spread over the whole sphere, a ring of views from about eye height, and the views from straight above and straight below. The check reads the impostor's coverage as the share of each pixel that the impostor keeps on screen, so a part that the impostor shows as a dither counts by its share, as it does in a frame. At each size it compares three things:
+
+- **The outline.** The share of covered pixels that the two images agree on, where an error under one pixel counts as none. A pixel is in the outline when at least three eighths of it is covered. It must be at least 90% under the Default preset (see **Impostor match** below).
+- **The brightness.** The mean base color of every pixel that each image covers at all, each pixel weighted by how much of it is covered, as a frame shows it. It may differ from the LODs by at most 3% under the Default preset.
+- **The thin parts.** The share of the LODs' thin parts, the pixels that they cover by half or less (a trunk or twig thinner than a pixel, the soft edge of a canopy), that the impostor keeps, where an error under one pixel counts as none. It must be at least 75% under the Default preset.
+
+At each size the check also measures the density: how much the impostor covers in all, against the LODs, as a canopy drawn denser or sparser than its leaves. The density difference is measured and kept with the impostor's file, and gates nothing: it does not change the size up to which an impostor is used.
+
+At the switch size it also compares a fourth thing:
+
+- **The lighting.** For a light from above, from the side, from below and from the camera, the diffuse light that the outline's pixels receive, as a share of full light: for the LODs, the mean over each pixel's surfaces of the light that each normal receives; for the impostor, the light that it computes from how far its normals spread, as it lights a frame. It may differ from the LODs by at most 10% of full light under the Default preset. The lighting check measures the diffuse light only: not the specular highlights, the sky light, the light through the leaves or the shadows. The lighting below the switch size is not measured.
+
+The impostor matches at the largest size at which it and every smaller size pass their checks. When that size is under the switch size, the impostor is used only below it, and the model's LODs draw between the two sizes. A failed lighting check at the switch size lets the impostor draw only below the next smaller size. The check measures no size at which the model is taller than 659 px, the height of the view that the check draws: when the switch size is above the largest size it checked, the impostor is used only below that largest size. When the smallest size fails, the impostor matches at no size, and the model draws its LODs; the impostor's file stays, with what the check measured. The check does not judge shadows, wind or a moving camera, and below 24 px nothing is checked.
+
+A failed outline usually means that the model has thin parts, such as twigs or wires, that the impostor loses where it blends the views of neighboring directions. A failed brightness means that the impostor's own draw is brighter or darker than its LODs, as a frame shows it; a material cannot change that, and only a looser preset lets the impostor draw. A failed thin-parts share means that the impostor loses parts thinner than a pixel, such as a trunk or a twig, that its LODs show; give those parts more width in the LODs that the impostor replaces, or choose a looser preset. A failed lighting check means that the light the impostor computes from how far the normals under each pixel spread differs from the light that the surfaces receive one by one; a looser preset lets the impostor draw at a larger size.
+
+## Impostor match
+
+**Settings → Level of Detail → Impostor Match** sets how closely an impostor must match the LODs that it replaces. It has three presets:
+
+| Preset | Outline | Brightness | Thin parts | Lighting | What it costs and what it gives |
+|---|---|---|---|---|---|
+| **Strict** | at least 93% | within 2% | at least 85% | within 6% | An impostor is used only up to the size at which it is a close match, so more models draw their LODs at a distance. The switch from LOD to impostor is the hardest to see, and far models cost the most triangles |
+| **Default** | at least 90% | within 3% | at least 75% | within 10% | The values that the match check above describes |
+| **Loose** | at least 85% | within 5% | at least 60% | within 15% | An impostor is used up to a larger size, and an impostor with **No match** under Default can match. Far models cost the fewest triangles, and the switch can show |
+
+The tolerance of one pixel is the same in every preset. A preset changes only the size up to which an impostor matches. It never makes an impostor switch above its switch size or above the size that the project's **Triangle Density Limit** gives.
+
+A change applies at once in the open scene and needs no new bake: each impostor's file holds the scores of every size, and the engine reads the match of the new preset from them. An impostor that the new preset lets draw at larger sizes loads larger views from its file; one that matches at no size under the new preset frees its GPU memory. The setting is saved with the project (`lodFarMatch` in `rendering` in `.Editor/ProjectSettings.json`, with the value `strict`, `default` or `loose`) and ships in `game.config`. A value that is not one of the three reads as Default, and the Log lists the three values.
+
+The model's list of impostors states each impostor's match under the preset in effect.
+
+## Memory
+
+An impostor uses GPU memory only while a placement in an open scene uses it. The file on disk keeps every view size that was baked, but the GPU gets only the view sizes that the impostor can show: up to the smaller of its match size and the size at which its last LOD reaches the project's **Triangle Density Limit**, rounded up to a power of two and at least 32 px. At the default limit of 1.0 triangle per pixel, the 1,874-triangle model above is used below about 49 px, so it uploads views of 64 px, about 4.0 MiB, in place of the 16.0 MiB of its views of 128 px. An impostor uploads three maps at one byte per texel each: base color with coverage, two components of the mean of the normals with depth and roughness, and ambient occlusion with the third component. An impostor whose materials let light through (**Subsurface** on) has a fourth map at half a byte per texel, the share of light that passes through, in its file and on the GPU; an impostor whose materials let no light through has none. The file of that model holds about 16.0 MiB. When the limit is 0, the density rule is off, an impostor never shows, and it uploads nothing.
+
+When no placement uses an impostor any more, its memory is freed. The engine's memory statistics show the GPU memory of the resident impostors as `Impostors.Maps`. An impostor is resident when its material is ready to draw: while it loads, the record does not count it yet, and while larger views replace its views, the record shows the earlier views.
+
+When its file does not read, for example after a change of the engine's impostor format, the impostor is not used and its placements draw their LODs. The **Log** names the model, its materials and the cause, for example "Impostors: the impostor of tree.glb with Bark.material and Leaves.material is not used, and its placements draw their LODs: the file does not read, because it is of another format. Bake the impostor again." When the bake ends, the impostor reads its new file.
+
+## The limit per model
+
+A model has at most 8 impostors. When the placements of a model use more than 8 sets of materials, the sets rank in this order:
+
+1. The sets that the scenes of the build place, the one with the most placements first. The build's scenes are the scene list of each platform; with no list, the project's startup scene.
+2. The sets that only other scenes place.
+
+Sets of equal rank go in a fixed order. The first 8 get impostors. The ranking reads only the project's content, so it gives the same impostors on every machine. A place frees only when no placement uses its materials. A failed impostor counts toward the model's 8 until its cause is fixed: the ranking does not depend on the bake, so fixing the cause never takes an impostor away from another set.
+
+The editor reads the build's scenes in the background. Until it has read them, the ranking puts every set in the fixed order, and the list says that the order is provisional.
+
+The editor ranks by the scene lists of every platform together. A build ranks by the scene list of the platform that it builds, so when one platform ships other scenes, its build can give impostors to other sets than the editor's list shows.
+
+## Impostors in a build
+
+When you build the game, the **Build** panel first bakes the impostors of the scenes that the platform ships, and the status line shows the progress ("Baking impostors for the build: 2 of 5..."). It reads those scenes and the prefabs that ship by an **Always** rule, finds each placement of a model whose **Impostor** switch is on, and ranks the sets of materials of each model by their placements, as the limit above says. It bakes only the impostors that a camera can see far: a placement can get far when some corner of the box around the positions of its scene's objects is far enough from it that the placement is smaller than its switch size, in the engine's reference view of 60 degrees over 1080 rows. A view with fewer rows or a wider field (a handheld screen, a wide first-person view) sees a placement below its switch size from nearer. A placement of a prefab that ships by an **Always** rule and that no scene places can always get far, because code can spawn it anywhere. An impostor whose current file is in the project's cache does not bake again. Then the build starts and packs the impostors beside the game's assets. A desktop build and a Steam Deck build pack impostors; a Web build packs none, so it bakes none and does not wait.
+
+- An impostor that **failed** to bake fails the build. The build's error names the model, its materials and the cause, for example: "The impostor of tree.glb with Bark.material and Leaves.material failed to bake: Material Leaves.material names a texture in its baseColor slot that is missing. Fix the cause, or set Impostor off on the model's LOD tab."
+- A model whose **Impostor** switch is on and that does not load fails the build. The error names the model.
+- A bake that does not end in 300 seconds fails the build. The error names the impostor.
+- An impostor with **No match** is not packed, because the model draws its LODs at every size. The build lists it, so the game logs nothing for it.
+- An impostor that no placement can see far is not baked or packed, also when its file is in the cache, so the build packs the same impostors on every machine. The build's warnings name each one, and the game logs one line for each: its placements draw their mesh levels at every distance. If a camera of the game goes farther from it, put an object at the farthest place that the camera goes in the scene, or ship the model's prefab by an **Always** rule, and build again.
+- An impostor whose parts draw no triangle at their last mesh level has no switch size, and fails the build at once with that cause.
+- **Cancel** sends no more bakes and ends the wait, and the build does not start. A bake that was already sent finishes in the background and stores its file in the project's cache. A file is written whole, so a cancelled build leaves no damaged impostor in the cache.
+
+The game reads the impostors of its placements from the build, and never bakes. Its **Log** gets one line each time the count changes, for example "Impostors: 4 in use: 3 read, 1 with no match, 0 never seen far, 0 missing", and one warning for each impostor that it cannot use. Such a placement draws its mesh levels:
+
+| Warning | The fix |
+|---|---|
+| The impostor of a model and its materials does not read, so its placements draw their mesh levels. Rebuild the content. | Build the game again. The file is missing, damaged, or from another build |
+| The list of built impostors does not read, so every placement draws its mesh levels. Rebuild the content. | Build the game again |
+| A combination of a model and its materials is not in the built content | The game made the combination at run time, for example a script that gives a part another material. Place the combination in a scene that the build ships, or keep the part's material |
+
+A prefab that ships by an **Always** ship rule, and that no shipped scene places, counts as one placement, so a prefab that only code spawns gets its impostor in the game. A prefab that only code spawns and that does not ship by an Always rule is not in the build at all.
+
+## The model's list of impostors
+
+Under the LOD rows of the **LOD** tab, **Impostors** lists the model's impostors. The first line gives how many impostors the model has and the most it can have ("3 impostors (8 at most)"), and the size of their files on disk; while only some have a file, it says how many ("3 impostors (8 at most), 2 baked, 21.4 MB"), and before any has one it gives no size. Each row shows its materials in full, with the state at their right; under them, how many placements use them and the size of the file; and on a line of its own, the size below which the match check lets the impostor replace the model (the **Triangle Density Limit** can lower the size at which it draws): "Used below 98 px" when it matches the LODs that it replaces at its switch size, "Used below 69 px (98 px when it matches the LODs it replaces)" when the match check limits it to a smaller size, "Used below 636 px (the largest size that the match check draws)" when its switch size is above the largest size that the check draws, and "Not used: no close match to the LODs it replaces at any size" when it matches at no size; then the state reads **No match**. The line is empty until the match check has a result. Hover a row to read each material by its submesh, what its size measures (the model's bounding sphere, across on screen), what lowers it, and why the match check limits it. Select a row to see its atlas, with its materials, its view size and its file size in the caption; for a limited impostor or one with no match, a notice above the atlas gives the reason and the fix. The notice of an impostor with no match names the **Impostor Match** preset whose limit it misses, and the nearest looser preset under which it matches, if one does. The fix of a failed outline or failed thin parts asks for more width on thin parts, such as twigs or wires, in the LODs that the impostor replaces; the notice of a failed brightness says that the impostor's own draw differs and names the looser preset only; the notice of a failed lighting check names the looser preset only. A failed impostor's row shows no switch size. When placements use a failed impostor, a line above the rows gives the cause; when none does, select its row to see the cause.
+
+| State | Meaning |
+|---|---|
+| **Baked** | The impostor is baked and stored in the project's cache |
+| **Waiting to be seen far** | The impostor has no file in the cache, and no placement of it has come near its switch size in a Scene or Game view yet. It bakes when one does, when a build needs it, or when you click **Bake now** under the list |
+| **Baking** | The bake is queued or runs, also after an asset that it reads changed, and while a material or a mesh that it reads loads |
+| **Waiting for textures** | A material's textures are not loaded yet. The bake starts when they are |
+| **Checking** | The bake is done, and the editor compares the impostor with the LODs that it replaces before it stores the impostor. The size below which the impostor is used is known when the check ends |
+| **No match** | The impostor is baked, but it matches the LODs that it replaces at no size, so the model draws its LODs. Select the row to read the measure and the fix |
+| **Failed** | The bake failed. The list gives the cause, for example a part's material that is missing, and says that the failed impostor counts toward the model's 8 until its cause is fixed |
+
+With no row, the first line says why:
+
+| Line | Meaning |
+|---|---|
+| **Impostor is off for this model.** | The switch is off |
+| **No placement of this model is in the open scene.** | The switch is on, and the open scene places the model nowhere |
+| **No impostor yet.** | Placements exist, but their parts are still loading, or none can make an impostor |
+
+## Why a placement makes no impostor
+
+Under the first line, the list has one line for each reason that stops placements from making an impostor, with the number of placements. For example: "2 placements cannot make an impostor: the Leaves submesh draws two materials. Give its parts the same material." The line's button selects the placement, or the first of them. Such a placement draws its mesh levels.
+
+| Reason | The fix |
+|---|---|
+| A node of a drawn submesh has no part, for example after a part was deleted | Restore the part, or turn off every part that draws that submesh |
+| A part of a drawn submesh draws no material | Give the part a material, or turn it off |
+| A submesh draws two materials: two parts draw it with different materials | Give its parts the same material |
+| Over the limit: 8 sets of materials of the model rank before this one | Use the materials of another placement of this model |
+| The impostor failed | The line gives the cause and its fix |
+
+When placements of a model enter one of these states, the **Log** gets one line for the model and the reason. The line gives how many placements entered the state, names the first of them, and names the parts of that placement that draw the submesh the reason names. While the state holds, it writes no more.
+
+## Parts outside a placed model
+
+A part that draws the model and has no root with the model's mark above it draws its mesh levels and never an impostor: a hierarchy built part by part, by code or by hand, or a scene saved before placements carried the mark. With the switch on, the list counts these parts on one line: "3 parts draw this model outside a placed model, so they draw their mesh levels. To use an impostor, drag the model into the scene again."

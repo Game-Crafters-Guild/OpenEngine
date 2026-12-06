@@ -55,16 +55,22 @@ class CBTResources
     bool IsReady() const { return m_Ready; }
     uint32_t GetPoolSize() const { return m_PoolSize; }
 
-    // The set a given kernel binds. Where every kernel shares one layout this is that one set
-    // whatever the index; where each kernel carries only its own bindings (see
-    // CBTKernelSet::KernelLayout) it is that kernel's matching set — WebGPU requires the bind
-    // group and the pipeline's layout to agree exactly.
-    Rendering::DescriptorSetHandle GetDescriptorSet(uint32_t kernelIndex = 0) const;
+    // The set that kernel `kernelIndex` binds in frame `frameCounter`: the shared set, or the kernel's own set where
+    // each kernel carries only its own bindings (CBTKernelSet::KernelLayout). Where a write needs a retired set
+    // (IDevice::DescriptorWriteNeedsRetiredSet), each frame slot has its own copy, and a frame binds the copy it writes.
+    Rendering::DescriptorSetHandle GetDescriptorSet(uint32_t frameCounter, uint32_t kernelIndex = 0) const;
     Rendering::BufferHandle GetBuffer(CBTBinding binding) const;
 
     // Byte size of a storage buffer (binding). 0 for an out-of-range binding. Used to
     // bound debug readbacks against the source.
     uint64_t GetBufferByteSize(CBTBinding binding) const;
+
+    /// Grows CBTBinding::IndicesVisible to the streams of `views` cull views (view k at word k * pool size);
+    /// never shrinks. Call it only for a table that this frame's update writes. False when the allocation
+    /// fails or failed before for `views` or fewer: the old buffer stays bound (GetCullViewStreams).
+    bool ProvisionCullViewStreams(uint32_t views);
+    /// The cull views whose streams CBTBinding::IndicesVisible holds (1 until ProvisionCullViewStreams grows it).
+    uint32_t GetCullViewStreams() const { return m_CullViewStreams; }
 
     // C3 indexed-indirect draw resources (not part of the kernel descriptor set —
     // consumed only by the graphics DrawIndexedIndirectCount). The identity index
@@ -98,7 +104,8 @@ class CBTResources
     // Classify (screen-space error) and VertexEval (displacement). Host-visible,
     // ring-buffered over kCBTFrameParamsRing frames. Write one slot per frame.
     Rendering::BufferHandle GetFrameParamsBuffer() const { return m_FrameParams; }
-    void UploadFrameParams(uint32_t frameCounter, const CBTFrameParams& params, const SphereEditRegions& sphereDirty);
+    void UploadFrameParams(uint32_t frameCounter, const CBTFrameParams& params, const SphereEditRegions& sphereDirty,
+                           const HeightChangeCells& heightCells);
 
     // C4 terrain height source (binding 15, a CBTTextureRingFor ring). Rebinds ONE
     // ring element — this frame's, per CBTFrameRingSlot — to the terrain's heightmap (or
@@ -125,9 +132,9 @@ class CBTResources
     // rebuilt before the draw reads it. False when the allocation fails or the arm builds no chain:
     // the previous buffer stays bound and the terrain draws its cached corners.
     bool ProvisionHeightChainWords(uint32_t words);
-    // The far-field normal chain (binding 25 on the compute set as one storage view per mip,
-    // cbt_NormalChain on the graphics set 2). A 1x1 placeholder until ProvisionNormalChain creates it for
-    // a lattice; the texture rests in ShaderResource between frames. Wide arm only, like the height chain.
+    // The far-field normal chain: binding 25 of the compute set (one storage view per mip) and cbt_NormalChain
+    // of the graphics set 2. A 1x1 placeholder until ProvisionNormalChain; wide arm only. It stays in GENERAL
+    // (sampledInGeneralLayout) because every kernel's pipeline uses binding 25, whose storage views name GENERAL.
     Rendering::TextureHandle GetNormalChainTexture() const { return m_NormalChain; }
     uint32_t GetNormalChainMips() const { return m_NormalChainMips; }
     // Creates the chain for a lattice of `samplesX` x `samplesZ` (CBTNormalChainTexels / Mips), replacing
@@ -150,6 +157,10 @@ class CBTResources
     // rewrites descriptor elements in-flight frames may still be sampling. Returns true when any
     // element actually changed.
     bool RebindTerrainSourcesToDefault();
+
+    // Call after a submit that binds a set outside a frame and is not waited. Where the sets ring by
+    // frame slot, the next write to a terrain-source binding then waits for that submit first.
+    void NoteSubmitOutsideAFrame() { m_UnframedSubmitPending = m_FrameSets > 1u; }
 
     // Monotonic version of the terrain-texture ring bindings (height/atlas/coarse). Bumped whenever
     // SetHeightSource/SetAtlasSource/SetCoarseSource actually change a slot, and by
@@ -188,6 +199,13 @@ class CBTResources
     Rendering::BufferHandle GetPageTableBuffer() const { return m_PageTable; }
     Rendering::TextureHandle GetDefaultAtlasHeightTexture() const { return m_DefaultAtlasHeight; }
     Rendering::TextureHandle GetDefaultAtlasCoarseTexture() const { return m_DefaultAtlasCoarse; }
+    // Every 1x1 default that a texture ring of the compute set holds (bindings 15, 18, 19 and 23) until a
+    // terrain binds its own. Each kernel samples them, so each must be cleared and in ShaderResource
+    // before the first dispatch. The page cache default is invalid on the narrow arm.
+    std::array<Rendering::TextureHandle, 4> GetDefaultSourceTextures() const
+    {
+        return {m_DefaultHeight, m_DefaultAtlasHeight, m_DefaultAtlasCoarse, m_DefaultPageCache};
+    }
     Rendering::BufferHandle GetAtlasRowsBuffer() const { return m_AtlasRows; }
 
     // Planet-shading surface params (plan §planet-shading) — a small host-visible ring the
@@ -210,12 +228,28 @@ class CBTResources
     bool CreateNormalChain(uint32_t width, uint32_t height, uint32_t mips);
     void DestroyNormalChain();
     void WriteDescriptorSet();
+    uint32_t SetsPerFrame() const;
+    // The m_Bound* entry that frame `frameCounter` writes.
+    uint32_t BoundSlot(uint32_t frameCounter) const { return frameCounter % m_BoundRing; }
+    Rendering::BufferHandle CreateDefaultPageTable();
+    void WriteOneSet(Rendering::DescriptorSetHandle set, const std::vector<uint32_t>& only, uint32_t frameSet);
+    // The texture that element `element` of a ring binding holds in copy `frameSet`.
+    Rendering::TextureHandle RingElementSource(const std::array<Rendering::TextureHandle, kCBTTextureRingMax>& bound,
+                                               Rendering::TextureHandle fallback, uint32_t frameSet,
+                                               uint32_t element) const;
+    // Rewrites the ring element of m_Bound* entry `boundSlot` of a terrain-source binding, in
+    // every set of its copy that binds it (the per-kernel sets, or the single shared set).
+    void UpdateTerrainSourceBinding(uint32_t binding, Rendering::TextureHandle texture,
+                                    uint32_t boundSlot);
 
     Rendering::IDevice* m_Device = nullptr;
     // Unwraps the device's wrapped frame slot so all kCBTFrameParamsRing elements rotate
     // (see AdvanceFrameCounter). Lives with the rings it indexes.
     Rendering::DeviceFrameCounter m_FrameCounter;
     uint32_t m_PoolSize = 0;
+    uint32_t m_CullViewStreams = 1u; // the cull views CBTBinding::IndicesVisible holds streams for
+    // The smallest stream count whose allocation failed; 0 when none failed since Initialize.
+    uint32_t m_RefusedCullViewStreams = 0u;
     std::array<Rendering::BufferHandle, kCBTBindingCount> m_Buffers{};
     Rendering::BufferHandle m_IdentityIndexBuffer{};
     Rendering::BufferHandle m_DrawCountBuffer{};
@@ -243,17 +277,17 @@ class CBTResources
     Rendering::TextureHandle m_DefaultPageCache{};   // 1x1 flat page cache (binding 23), wide arm only
     std::array<Rendering::TextureHandle, kCBTTextureRingMax> m_BoundPageCache{}; // per-ring-slot page cache (binding 23)
     uint32_t m_TextureRing = kCBTTextureRingMax; // elements the loaded kernels declare per texture
-    // One shared set where the device binds the whole family's storage buffers in one
-    // stage; one set per kernel where it cannot (CBTKernelSet::UsesPerKernelLayouts).
-    Rendering::DescriptorSetHandle m_DescriptorSet{};
-    std::vector<Rendering::DescriptorSetHandle> m_KernelSets;
+    // m_FrameSets copies, copy by copy, of the sets of one frame: one shared set, or one set per kernel
+    // (CBTKernelSet::UsesPerKernelLayouts), whose bindings m_KernelSetBindings holds; empty for the shared set.
+    std::vector<Rendering::DescriptorSetHandle> m_Sets;
     std::vector<std::vector<uint32_t>> m_KernelSetBindings;
-    Rendering::BufferHandle CreateDefaultPageTable();
-    void WriteOneSet(Rendering::DescriptorSetHandle set, const std::vector<uint32_t>& only);
-    // Rewrites one ring element of a terrain-source binding in every set that
-    // binds it (the per-kernel sets, or the single shared set).
-    void UpdateTerrainSourceBinding(uint32_t binding, Rendering::TextureHandle texture,
-                                    uint32_t slot);
+    // Copies of the sets: 1, or kCBTFrameParamsRing where a write needs a retired set. A frame
+    // then writes and binds copy CBTFrameRingSlot(frameCounter), last used a full ring before.
+    uint32_t m_FrameSets = 1u;
+    // Entries of each m_Bound* array in use: one per element that a frame can write.
+    uint32_t m_BoundRing = kCBTTextureRingMax;
+    // A submit outside a frame still uses a copy of the sets. See NoteSubmitOutsideAFrame.
+    bool m_UnframedSubmitPending = false;
     Rendering::BufferHandle m_Readback{};
     uint64_t m_ReadbackSize = 0;
     uint64_t m_PersistentBytes = 0;

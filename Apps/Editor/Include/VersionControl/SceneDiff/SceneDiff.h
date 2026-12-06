@@ -69,10 +69,9 @@ std::vector<SceneObjectDiff> BuildSceneDiff(std::string_view originalContent,
 // an empty vector when no provider/base primitive is available or the file is
 // ignored. Intended for in-place editor decorations as well as the Diff panel.
 //
-// Reading the base revision spawns a provider process (git show), so the result
-// is memoized on the scene file's size and write time. Editor decoration paths
-// may therefore call this per selection change and per property commit; only an
-// actual save re-reads the baseline.
+// A base read spawns a provider process, so every result, an empty one too, is
+// memoized on the active provider, the file's size and write time, and its
+// status. Decoration paths may call this per selection change and per commit.
 std::vector<SceneObjectDiff> LoadVersionControlledSceneDiff(const std::filesystem::path& scenePath);
 
 // Drops the memoized baselines. Required whenever the base revision itself can

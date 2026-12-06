@@ -1,0 +1,32 @@
+---
+title: Animation graphs
+description: Playing an animation graph on an entity with the Animator, its root motion, and when the graph plays.
+sidebar:
+  order: 8
+---
+
+An animation graph is a `.animgraph` asset: a tree of nodes, such as clip players, blends, blend spaces and state machines, that gives a pose each frame. An Animator plays a graph on its entity when the Animator's source is Graph.
+
+## Play a graph on an entity
+
+:::steps
+
+1. Add an Animator to the root entity of the character.
+2. In the Animator's **Graph** field, pick a `.animgraph` asset. The Animator's source becomes Graph.
+3. Keep **Active** on.
+
+:::
+
+The `AnimationGraph` system starts the graph on the first frame that it sees the Animator. Then it evaluates the graph each frame. The graph's time moves with the game time, times the Animator's **Speed Scale**.
+
+## Root motion
+
+**Apply Root Motion** shows for an Animator whose source is Graph. When it is on, the travel of bone 0 of the pose moves the entity, in the entity's own space. For a glTF model, bone 0 is node 0 of the file, which is not always the root joint of the skeleton. With an enabled Character Controller on the entity, the horizontal part of the travel becomes the controller's velocity for that frame. Without one, the travel moves the entity's Transform. The first frame of a graph gives no travel, because root motion compares each pose with the pose of the frame before it.
+
+## When a graph plays
+
+A graph plays in Play mode and in a built game. While a scene is open for editing, the editor does not run the `AnimationGraph` system. The graph then does not animate the character, root motion does not move it, and a save writes the position that you set.
+
+Play starts each graph at its beginning. Pause stops the graph's time, and Resume plays the graph on. Stop puts the entity back where it was before Play.
+
+The Animation Graph panel shows the active state of a graph that plays, in Play mode and while the game is paused.

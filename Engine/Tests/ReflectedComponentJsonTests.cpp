@@ -15,7 +15,9 @@
 // binary compiles, so read -> write -> ok is a live IPC probe, not a unit test. These pin the
 // half that decides whether such a round-trip is expressible at all.
 
+#include "Components/Spline/SplineFence.h"
 #include "Components/Terrain/TerrainGrass.h"
+#include "Components/Transform.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentRegistry.h"
 #include "ECS/Reflection.h"
@@ -72,6 +74,18 @@ bool IsLowerEqual(std::string_view a, std::string_view b)
 }
 
 } // namespace
+
+// Transform's position and basis dump as their numbers; a position that a float cannot hold keeps its doubles.
+TEST(ReflectedComponentJson, TransformDumpsItsPositionAndBasisAsNumbers)
+{
+    const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("Transform");
+    ASSERT_NE(typeId, 0u) << "Transform has no field table: this suite needs Engine's generated reflection";
+    Components::Transform transform;
+    transform.Position = Mathematics::WorldPosition{1000000000.25, 2.0, 3.0};
+    const std::string text = DumpComponent(typeId, &transform);
+    EXPECT_NE(text.find("1000000000.25"), std::string::npos) << text;
+    EXPECT_EQ(text.find("null"), std::string::npos) << text;
+}
 
 // An unset AssetRef<> used to dump as 32 zero hex digits, which is not a value any writer reads
 // back: it parses as neither a GUID nor an asset path, so feeding a DEFAULT component's own read
@@ -132,6 +146,42 @@ TEST(ReflectedComponentJson, EnumFieldEmitsItsEnumeratorName)
     EXPECT_NE(DumpComponent(typeId, &grass).find("\"RenderMode\":\"Blend\""), std::string::npos);
 }
 
+// The generated registration gives Transform.Position the world position type, so the debug port reads it as
+// [x, y, z] in doubles, the form set_component takes back, and not as opaque bytes.
+TEST(ReflectedComponentJson, TransformPositionDumpsAsThreeDoubles)
+{
+    const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("Transform");
+    ASSERT_NE(typeId, 0u) << "Transform is not reflected in this binary.";
+
+    Components::Transform transform{};
+    transform.Position = Mathematics::WorldPosition{300000.5, 2.0, -7.25};
+    const std::string dumped = DumpComponent(typeId, &transform);
+    EXPECT_NE(dumped.find("\"Position\":[300000.5,2,-7.25]"), std::string::npos) << "dump was: " << dumped;
+}
+
+// A reflected array of structures emits a JSON array of objects with each element's field names
+// and decoded values, matching the form set_component accepts back.
+TEST(ReflectedComponentJson, StructArrayEmitsObjectsWithFieldAndEnumNames)
+{
+    const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("SplineFence");
+    ASSERT_NE(typeId, 0u);
+
+    Components::SplineFence fence{};
+    fence.Parts[0] = {Components::ModelRef{GUID("1a2b3c4d-5e6f-7081-9203-a4b5c6d7e8f9")},
+                      Components::SplineFencePartKind::Post};
+    fence.Parts[1] = {Components::ModelRef{}, Components::SplineFencePartKind::Span};
+    fence.Overrides[0] = {2u, 1u, Components::SplineSpanOverrideKind::Gate, 0u};
+
+    const std::string dumped = DumpComponent(typeId, &fence);
+    EXPECT_NE(dumped.find("\"Parts\":[{\"Mesh\":\"1a2b3c4d5e6f70819203a4b5c6d7e8f9\",\"Kind\":\"Post\"},"
+                          "{\"Mesh\":\"\",\"Kind\":\"Span\"},{\"Mesh\":\"\",\"Kind\":\"None\"}"),
+              std::string::npos)
+        << dumped;
+    EXPECT_NE(dumped.find("\"Overrides\":[{\"PointIndex\":2,\"SpanOrdinal\":1,\"Kind\":\"Gate\",\"PoolSlot\":0}"),
+              std::string::npos)
+        << dumped;
+}
+
 // A field whose type has no JSON form dumps as {"size", "data"}, not a bare hex string. At 16
 // bytes a bare hex string is indistinguishable from a GUID, and a 32-hex-character one is
 // indistinguishable from the GUID form this same dump emits for asset refs.
@@ -152,9 +202,12 @@ TEST(ReflectedComponentJson, OpaqueFieldSelfDescribes)
         std::string dumped;
         for (const ECS::FieldInfo& f : fields)
         {
-            // Opaque == no element size. String has one (1) and is emitted as text, so it is
-            // already excluded here rather than by name.
+            // Opaque == no element size and no resolved struct-array layout. String has element
+            // size 1 and resolved struct arrays emit JSON arrays of objects.
             if (ECS::FieldElementSize(f.Type) != 0)
+                continue;
+            ECS::StructArrayLayout structLayout;
+            if (ECS::ComponentFieldRegistry::ResolveStructArray(f, structLayout))
                 continue;
             if (dumped.empty())
                 dumped = DumpComponent(typeId, zeros.data());

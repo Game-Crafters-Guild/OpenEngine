@@ -48,10 +48,18 @@ struct ModelRenderResources
     GUID modelGuid;
     const ModelAsset* modelAsset = nullptr;
     std::vector<Rendering::MeshGPUHandle> meshHandles;
-    // Read-only and shared: a spawn of a resident model shares the list the mesh
-    // registry keeps for it. Every load sets it; the list is empty for a model with no material.
-    std::shared_ptr<const std::vector<ConvertedModelMaterial>> materials;
+    // Read-only and shared with the mesh registry, which keeps it for the model. Every load sets it.
+    std::shared_ptr<const Rendering::ModelMaterialState> materialState;
 };
+
+// The material each slot of the model draws, one GUID per file material in file order: the
+// material asset its slot table assigns, else the material made from the file.
+std::vector<GUID> ResolveModelSlotMaterials(const GUID& modelGuid, const ModelAsset& model);
+
+// The material `mr` draws: its own, else the follow material of its submesh's entry; null when
+// neither exists. Lock-free like MeshGPURegistry::Find: call it outside an ECS wave, or inside
+// one under a TableScope.
+GUID DrawnMaterialGuid(const Rendering::MeshGPURegistry& registry, const Components::MeshRenderer& mr);
 
 // Load a model asset by GUID, register its GPU meshes and converted materials.
 // Returns nullopt (with warning log) if the asset fails to load or isn't a ModelAsset.
@@ -74,12 +82,9 @@ JobSystem::TaskHandle ParseModelSurfacesOffThread(RenderServices& rs, const Asse
 // file on this thread. Invalid for an asset that is not a MaterialAsset (a model-derived material).
 JobSystem::TaskHandle ParseMaterialSurfacesOffThread(RenderServices& rs, const Asset& loadedAsset);
 
-// Same as `RegisterModelRenderResources` but only registers (and uploads
-// textures for) the material slot that `submeshIndex` references. Use when
-// you know only one submesh of the model will be placed (e.g. drag-drop in
-// the inspector). The returned `materials` vector still lists every model
-// material slot so `PopulateMeshRenderer` can index correctly; the others
-// are simply not pushed into MaterialRegistry / GPU texture storage.
+// Same as `RegisterModelRenderResources` but registers only the slot material that
+// `submeshIndex` draws, for a placement of that one submesh (the inspector's model drop).
+// The material state still covers every slot.
 std::optional<ModelRenderResources> RegisterModelRenderResourcesForSubmesh(
     RenderServices& rs, const GUID& modelGuid, uint32 submeshIndex);
 
@@ -100,26 +105,12 @@ uint32 ResolveSubmeshIndex(const GUID& modelGuid, const ModelAsset& model,
 const Rendering::MeshGPUEntry* FindRendererMeshEntry(const Rendering::MeshGPURegistry& registry,
                                                      const Components::MeshRenderer& mr);
 
-// Policy for how PopulateMeshRenderer sets MeshRenderer.materialAssetGuid.
-enum class MeshMaterialFill
-{
-    // Overwrite the material with the submesh's embedded model material. Used by
-    // authoring flows (drag-drop instantiation, inspector model assignment) where
-    // assigning the model implies taking the model's own material.
-    FromModel,
-    // Keep an already-set explicit material; fill from the embedded model material
-    // only when the MeshRenderer carries none. Used by the scene-load resolve pass
-    // (a deserialized material must win over the model's per-submesh default) and
-    // by the spline piece binder (a recipe's override material seeds the field).
-    PreserveExplicit,
-};
-
-// Populate a MeshRenderer's GPU fields from registered resources for a given submesh.
-// Always sets meshGpuHandleId and modelAssetGuid; the material follows `materialFill`.
+// Populate a MeshRenderer's GPU fields from registered resources for a given submesh: sets
+// meshGpuHandleId and modelAssetGuid. The material is the part's own and is never written: a
+// part with no material draws its submesh's FollowMaterial.
 void PopulateMeshRenderer(Components::MeshRenderer& mr,
                           const ModelRenderResources& resources,
-                          uint32 submeshIndex,
-                          MeshMaterialFill materialFill);
+                          uint32 submeshIndex);
 
 // Compute the enclosing bounding sphere from the model asset's aggregate bounding box.
 // Returns a default LocalBounds if the asset has no meshes.
@@ -142,7 +133,7 @@ void BindChangedMeshRenderers(ECS::World& world, RenderServices& rs, ECS::Change
 
 // True while the editor's scene-open build (SceneBuildPump) is mid-resolve. It is
 // the only setter; the engine's SceneResolveService never sets it.
-// BindChangedMeshRenderers and the skeleton binder hold their changes while it is set.
+// BindChangedMeshRenderers, the skeleton binder and FarPlacementResults hold their changes while it is set.
 bool IsSceneBuildPumpActive();
 
 // One entity to resolve: a MeshRenderer carrying a model GUID but no GPU handle.
@@ -171,9 +162,9 @@ void ResolveOneModelEntity(ECS::World& world, RenderServices& rs, ECS::EntityHan
 void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::EntityHandle entity,
                                const ModelRenderResources& resources);
 
-// Collect the standalone .material GUIDs referenced by MeshRenderers that are not
-// yet in the runtime MaterialRegistry (model-embedded materials are already
-// registered by the model resolve, so run this AFTER the model pass to skip them).
+// The .material GUIDs that MeshRenderers draw (their own, else their model's slot material)
+// and that the MaterialRegistry does not hold yet. Run it after the model pass, which
+// registers the models' own materials.
 std::vector<GUID> CollectStandaloneMaterialGuids(ECS::World& world, RenderServices& rs);
 
 // Load and register one standalone .material asset, waiting for it when it is not

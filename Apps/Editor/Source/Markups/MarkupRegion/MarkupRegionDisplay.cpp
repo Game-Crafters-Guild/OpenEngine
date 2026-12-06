@@ -14,7 +14,7 @@
 #include "MarkupECS/MarkupRegionArea.h"
 #include "MarkupECS/MarkupRegionBoolean.h"
 #include "Mathematics/Matrix4x4.h"
-#include "Mathematics/Ray.h"
+#include "Mathematics/WorldRay.h"
 #include "Ocean/OceanSeaLevel.h"
 #include "Markups/MarkupEditorBridge.h"
 #include "Picking/ScenePick.h"
@@ -28,13 +28,13 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace GameEngine::Editor
 {
 
 using Mathematics::Vector2;
 using Mathematics::Vector3;
+using Mathematics::WorldPosition;
 
 namespace
 {
@@ -52,12 +52,13 @@ bool WorldHasTerrain(ECS::World& world)
     return hasTerrain;
 }
 
-// The terrain's height under world (x, z), the terrain only: nullopt off every terrain.
-std::optional<float32> ProbeTerrainHeight(ECS::World& world, const Vector2& xz)
+// The terrain's world height under the world column (x, z) of `column`, the terrain only: nullopt
+// off every terrain.
+std::optional<float64> ProbeTerrainHeight(ECS::World& world, const WorldPosition& column)
 {
-    Mathematics::Ray3D ray;
-    ray.origin = Vector3(xz.x, kTerrainProbeTop, xz.y);
-    ray.direction = Vector3(0.0f, -1.0f, 0.0f);
+    Mathematics::WorldRay ray;
+    ray.Origin = WorldPosition{column.X, kTerrainProbeTop, column.Z};
+    ray.Direction = Vector3(0.0f, -1.0f, 0.0f);
     Scene::PickOptions options;
     options.IncludeMeshes = false;
     options.IncludePrimitives = false;
@@ -65,21 +66,27 @@ std::optional<float32> ProbeTerrainHeight(ECS::World& world, const Vector2& xz)
     const Scene::PickResult result = Picking::PickScene(ray, world, options);
     if (!result.Hit)
         return std::nullopt;
-    return result.Best.Point.y;
+    return result.Best.Point.Y;
 }
 
-// The outline's ground samples: the spline sampled as the drape samples it (kDrapeSampleStepMetres
-// along its world length, at most kDrapeMaxSamples), each standing on the terrain under it
-// (ProbeTerrainHeight) and lifted `surfaceLift`. The drape's own conform ray starts a
-// fixed height above the outline, whose knots stand at the region's label point, so a hill taller
-// than that inside the region would hold the ray's start. A miss holds the nearest measured height
-// (HoldSurfaceAcrossGaps); an outline with none keeps its placed height.
-std::vector<Vector3> SampleRegionOutlineGround(ECS::World& world, const Spline::SplineData& data,
-                                               const Mathematics::Matrix4x4& worldMatrix, bool hasTerrain,
-                                               float32 surfaceLift)
+// The terrain's height under (x, z) of `anchor`'s frame, in that frame.
+std::optional<float32> ProbeFrameHeight(ECS::World& world, const WorldPosition& anchor, const Vector2& xz)
+{
+    const std::optional<float64> height = ProbeTerrainHeight(world, anchor + Vector3(xz.x, 0.0f, xz.y));
+    if (!height)
+        return std::nullopt;
+    return static_cast<float32>(*height - anchor.Y);
+}
+
+// The outline's ground samples in `anchor`'s frame, at the drape's spacing, each on the terrain under
+// it and lifted `surfaceLift`. A miss holds the nearest measured height; an outline with none keeps
+// its placed height.
+std::vector<Vector3> SampleRegionOutlineGround(ECS::World& world, const WorldPosition& anchor,
+                                               const Spline::SplineData& data, const Mathematics::Matrix4x4& frameMatrix,
+                                               bool hasTerrain, float32 surfaceLift)
 {
     std::vector<Vector3> outline;
-    const float32 worldLength = WorldCenterlineLength(data.TotalArcLength, worldMatrix);
+    const float32 worldLength = WorldCenterlineLength(data.TotalArcLength, frameMatrix);
     if (data.TotalArcLength <= 0.0f || !std::isfinite(worldLength))
         return outline;
     const float32 cappedLength =
@@ -94,10 +101,10 @@ std::vector<Vector3> SampleRegionOutlineGround(ECS::World& world, const Spline::
     for (const Spline::SplineFrame& frame : frames)
     {
         CenterSample& sample = samples.emplace_back();
-        sample.Pos = worldMatrix.TransformPoint(frame.Position);
+        sample.Pos = frameMatrix.TransformPoint(frame.Position);
         sample.Normal = Vector3(0.0f, 1.0f, 0.0f);
         const std::optional<float32> ground =
-            hasTerrain ? ProbeTerrainHeight(world, Vector2(sample.Pos.x, sample.Pos.z)) : std::nullopt;
+            hasTerrain ? ProbeFrameHeight(world, anchor, Vector2(sample.Pos.x, sample.Pos.z)) : std::nullopt;
         sample.SurfaceValid = ground.has_value();
         if (ground)
             sample.Pos.y = *ground;
@@ -110,8 +117,8 @@ std::vector<Vector3> SampleRegionOutlineGround(ECS::World& world, const Spline::
     return outline;
 }
 
-// The footprints of the members that cut (Exclude) or extend (Include) `region`'s area; none for a
-// path, and none for a member skipped (deleted, or no longer a mark-up with a shape).
+// The footprints of the members that cut (Exclude) or extend (Include) `region`'s area, in the
+// base's frame; none for a path, and none for a member skipped.
 struct MemberFootprints
 {
     std::vector<MarkupECS::MarkupFootprint> Includes;
@@ -128,35 +135,38 @@ MemberFootprints ReadMemberFootprints(const ECS::World& world, ECS::EntityHandle
     {
         if (member.Footprint)
             (member.Mode == Components::MarkupMemberMode::Exclude ? footprints.Excludes : footprints.Includes)
-                .push_back(*member.Footprint);
+                .push_back(member.Footprint->InFrameOf(area->GetBase().Anchor));
     }
     return footprints;
 }
 
-// The ground of one region: its area's ground samples (the outline's, cut and extended by its
-// members) and the lid's sampler, the terrain's height under each point lifted `surfaceLift` and
-// raised to the sea level.
+// The ground of one region in the frame of `key.Anchor`: its area's ground samples (the outline's,
+// cut and extended by its members) and the lid's sampler, the terrain's height under each point
+// lifted `surfaceLift` and raised to the sea level.
 MarkupECS::MarkupRegionGround BuildRegionGround(ECS::World& world, ECS::EntityHandle region,
                                                 const Spline::SplineData& data,
-                                                const Mathematics::Matrix4x4& worldMatrix,
+                                                const MarkupECS::MarkupRegionGroundKey& key,
                                                 const MarkupRegionFrameGround& frameGround, float32 surfaceLift)
 {
     GE_CPU_PROFILE_SCOPE("Markups.RegionGround");
     const bool hasTerrain = WorldHasTerrain(world);
-    std::vector<Vector3> outline = SampleRegionOutlineGround(world, data, worldMatrix, hasTerrain, surfaceLift);
+    const WorldPosition& anchor = key.Anchor;
+    const float32 seaLevel = static_cast<float32>(frameGround.SeaLevel - anchor.Y);
+    std::vector<Vector3> outline =
+        SampleRegionOutlineGround(world, anchor, data, key.FrameMatrix, hasTerrain, surfaceLift);
     float32 mean = 0.0f;
     for (Vector3& point : outline)
     {
-        point.y = std::max(point.y, frameGround.SeaLevel);
+        point.y = std::max(point.y, seaLevel);
         mean += point.y;
     }
     mean = outline.empty() ? 0.0f : mean / static_cast<float32>(outline.size());
     // A lid point off the terrain takes the outline's mean height.
-    const SplineGeometry::GroundSampler groundAt = [&world, &frameGround, hasTerrain, mean,
+    const SplineGeometry::GroundSampler groundAt = [&world, &anchor, seaLevel, hasTerrain, mean,
                                                      surfaceLift](const Vector2& xz) {
-        const std::optional<float32> ground = hasTerrain ? ProbeTerrainHeight(world, xz) : std::nullopt;
+        const std::optional<float32> ground = hasTerrain ? ProbeFrameHeight(world, anchor, xz) : std::nullopt;
         const float32 height = ground ? *ground + surfaceLift : mean;
-        return std::max(height, frameGround.SeaLevel);
+        return std::max(height, seaLevel);
     };
     const MemberFootprints members = ReadMemberFootprints(world, region);
     if (members.Includes.empty() && members.Excludes.empty())
@@ -176,17 +186,20 @@ float32 ResolveMarkupSeaLevel(ECS::World& world)
 {
     bool found = false;
     float32 seaLevel = Components::kNoTerrainSeaLevel;
-    world
-        .Query<ECS::Read<Components::OceanSurface>, ECS::Optional<Components::Transform>,
-               ECS::Optional<Components::WorldTransform>>()
-        .Each([&found, &seaLevel](ECS::EntityHandle, const Components::OceanSurface& ocean,
-                                  const Components::Transform* transform,
-                                  const Components::WorldTransform* worldTransform) {
-            if (found)
-                return;
-            found = true;
-            seaLevel = Ocean::ResolveOceanSeaLevel(ocean, transform, worldTransform);
-        });
+    if (Ocean::HasOceanWater(world))
+    {
+        world
+            .Query<ECS::Read<Components::OceanSurface>, ECS::Optional<Components::Transform>,
+                   ECS::Optional<Components::WorldTransform>>()
+            .Each([&found, &seaLevel](ECS::EntityHandle, const Components::OceanSurface& ocean,
+                                      const Components::Transform* transform,
+                                      const Components::WorldTransform* worldTransform) {
+                if (found)
+                    return;
+                found = true;
+                seaLevel = Ocean::ResolveOceanSeaLevel(ocean, transform, worldTransform);
+            });
+    }
     if (found)
         return seaLevel;
     world.Query<ECS::Read<Components::Terrain>>().Each([&seaLevel](ECS::EntityHandle, const Components::Terrain& terrain) {
@@ -225,9 +238,9 @@ const MarkupECS::MarkupRegionDisplayCache::Entry* ResolveMarkupRegionDisplay(
     key.SplineIndex = spline->SplineDataIndex;
     key.SplineGeneration = spline->SplineDataGeneration;
     key.SplineVersion = data->Version;
-    const Mathematics::Matrix4x4 worldMatrix =
-        placed->ToMatrix4x4(placed->GetPosition() - Mathematics::WorldPosition{});
-    std::memcpy(key.Matrix, worldMatrix.Data(), sizeof(key.Matrix));
+    const Components::WorldTransform::Frame placement = placed->ToFrame();
+    key.Anchor = placement.Anchor;
+    key.FrameMatrix = placement.Matrix;
     key.SeaLevel = frameGround.SeaLevel;
     key.GroundRevision = frameGround.GroundRevision;
     if (component)
@@ -243,7 +256,7 @@ const MarkupECS::MarkupRegionDisplayCache::Entry* ResolveMarkupRegionDisplay(
         return MarkupECS::ReadMarkupFootprintKey(world, member);
     };
     return &cache.Resolve(region, key, component ? component->ExtrudeHeight : 0.0f, frame, readMember, [&]() {
-        return BuildRegionGround(world, region, *data, worldMatrix, frameGround, surfaceLift);
+        return BuildRegionGround(world, region, *data, key, frameGround, surfaceLift);
     });
 }
 
@@ -258,11 +271,14 @@ const MarkupECS::MarkupRegionDisplayCache::Entry* ResolveMarkupDisplayNow(ECS::W
     return display && !display->Ground.Outline.empty() ? display : nullptr;
 }
 
-std::optional<float32> MarkupTerrainHeightAt(ECS::World& world, const Vector2& xz)
+std::optional<float32> MarkupTerrainHeightAt(ECS::World& world, const WorldPosition& column)
 {
     if (!WorldHasTerrain(world))
         return std::nullopt;
-    return ProbeTerrainHeight(world, xz);
+    const std::optional<float64> height = ProbeTerrainHeight(world, column);
+    if (!height)
+        return std::nullopt;
+    return static_cast<float32>(*height);
 }
 
 } // namespace GameEngine::Editor

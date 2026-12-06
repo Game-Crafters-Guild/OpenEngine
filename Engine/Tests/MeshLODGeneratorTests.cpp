@@ -19,11 +19,16 @@
 #include <map>
 #include <memory>
 #include <numbers>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include "StagedTestPaths.h"
+
+#if defined(GE_HAVE_MESHOPTIMIZER)
+#include <meshoptimizer.h>
+#endif
 
 using namespace GameEngine;
 
@@ -2227,6 +2232,51 @@ TEST(AuthoredLodImport, NoSuffixIsNoOp) {
     EXPECT_FALSE(meshes[1].HasAuthoredLODs());
 }
 
+// The suffix matches in any letter case, and leading zeros name the same level.
+TEST(AuthoredLodImport, SuffixReadsAnyLetterCaseAndLeadingZeros) {
+    Vector<Mesh> meshes;
+    meshes.push_back(MakeNamedTriMesh("Crate_lod00", 4u));
+    meshes.push_back(MakeNamedTriMesh("Crate_Lod001", 3u));
+    meshes.push_back(MakeNamedTriMesh("crate_LOD2", 3u));
+
+    EXPECT_EQ(ConsumeLodSuffixFamilies(meshes), 2u);
+    ASSERT_EQ(meshes.size(), 1u);
+    EXPECT_EQ(meshes[0].Name, "Crate");
+    EXPECT_EQ(meshes[0].ExtraLODs.size(), 2u);
+}
+
+// "_LOD" with no digit after it is part of a bare base name.
+TEST(AuthoredLodImport, LodWithoutDigitsIsPartOfTheBaseName) {
+    Vector<Mesh> meshes;
+    meshes.push_back(MakeNamedTriMesh("Pipe_LOD", 4u));
+    meshes.push_back(MakeNamedTriMesh("Pipe_LOD_LOD1", 3u));
+
+    EXPECT_EQ(ConsumeLodSuffixFamilies(meshes), 1u);
+    ASSERT_EQ(meshes.size(), 1u);
+    EXPECT_EQ(meshes[0].Name, "Pipe_LOD");
+    EXPECT_EQ(meshes[0].ExtraLODs.size(), 1u);
+}
+
+// A name with no room for "_LOD" before its digits is a bare base: digits only, a
+// name shorter than the suffix, and the empty name, which "_LOD1" names as its base.
+TEST(AuthoredLodImport, NameWithoutRoomForTheSuffixIsABareBase) {
+    Vector<Mesh> meshes;
+    meshes.push_back(MakeNamedTriMesh("42", 4u));
+    meshes.push_back(MakeNamedTriMesh("42_LOD1", 3u));
+    meshes.push_back(MakeNamedTriMesh("LOD1", 4u));
+    meshes.push_back(MakeNamedTriMesh("LOD1_lod1", 3u));
+    meshes.push_back(MakeNamedTriMesh("", 4u));
+    meshes.push_back(MakeNamedTriMesh("_LOD1", 3u));
+
+    EXPECT_EQ(ConsumeLodSuffixFamilies(meshes), 3u);
+    ASSERT_EQ(meshes.size(), 3u);
+    EXPECT_EQ(meshes[0].Name, "42");
+    EXPECT_EQ(meshes[1].Name, "LOD1");
+    EXPECT_EQ(meshes[2].Name, "");
+    for (const Mesh& mesh : meshes)
+        EXPECT_EQ(mesh.ExtraLODs.size(), 1u) << mesh.Name;
+}
+
 // A consumed chain has no meshopt error, so its thresholds must reproduce the
 // default descending table via the explicit authored provenance bit
 // (amendment #13), NOT the coverage ceiling that all-zero-error would produce
@@ -2369,6 +2419,20 @@ TEST(AuthoredLodImport, FoldSlotSourceReactsToContentAndRef) {
     EXPECT_EQ(base, FoldLodSlotSource(0u, a, 0x1111u)); // deterministic
     // Adding a second slot changes the running fold (slot removal -> reverts).
     EXPECT_NE(base, FoldLodSlotSource(base, b, 0x3333u));
+}
+
+// The slot source hash is FNV-1a over the GUID text, then over the 8 bytes of the content hash.
+// The values go into the cooked-LOD cache key. A different value makes every model with a
+// LOD slot miss its cooked LODs.
+TEST(AuthoredLodImport, FoldSlotSourceKeepsItsValues) {
+    const GUID first(String("3f2504e0-4f89-41d3-9a0c-0305e82c3301"));
+    const GUID second(String("6ba7b810-9dad-41d1-80b4-00c04fd430c8"));
+    ASSERT_EQ(first.ToString(), "3f2504e0-4f89-41d3-9a0c-0305e82c3301");
+    ASSERT_EQ(second.ToString(), "6ba7b810-9dad-41d1-80b4-00c04fd430c8");
+
+    const uint64 oneSlot = FoldLodSlotSource(0u, first, 4369u);
+    EXPECT_EQ(oneSlot, 12502808172532801418ull);
+    EXPECT_EQ(FoldLodSlotSource(oneSlot, second, 13107u), 17059817904684918812ull);
 }
 
 // The real file-based fixture: a glTF whose three meshes (Cube / Cube_LOD1 /
@@ -2728,7 +2792,7 @@ TEST(FbxLodCoverage, RelativeIsPercentageOverHundred) {
 }
 
 TEST(FbxLodCoverage, WorldDistanceMatchesRuntimeMetric) {
-    const float projScaleY = 1.0f / std::tan(kLodRefVerticalFovDegrees * 0.5f *
+    const float projScaleY = 1.0f / std::tan(Rendering::kLodRefVerticalFovDegrees * 0.5f *
                                              std::numbers::pi_v<float> / 180.0f);
     const float radius = 2.0f, unitScale = 0.5f, dist = 8.0f;
     const float expected = radius * projScaleY / (dist * unitScale);
@@ -2738,6 +2802,13 @@ TEST(FbxLodCoverage, WorldDistanceMatchesRuntimeMetric) {
     EXPECT_GT(FbxLodSwitchCoverage(4.0f, false, radius, unitScale),
               FbxLodSwitchCoverage(8.0f, false, radius, unitScale));
     EXPECT_LT(FbxLodSwitchCoverage(-1.0f, false, radius, unitScale), 0.0f); // degenerate
+}
+
+// The world-distance coverage is exact: the same float operations as the literal formula.
+TEST(FbxLodCoverage, WorldDistanceIsExact) {
+    const float projScaleY = 1.0f / std::tan(60.0f * 0.5f * (std::numbers::pi_v<float> / 180.0f));
+    EXPECT_EQ(FbxLodSwitchCoverage(8.0f, /*relative=*/false, 2.0f, 0.5f),
+              2.0f * projScaleY / (8.0f * 0.5f));
 }
 
 TEST(FbxLodGroupAssembly, RelativeChainWithCoverage) {
@@ -2818,6 +2889,177 @@ TEST(MeshLODGenerator, ModelMeshHashesMatchTheMeshesAfterTheLoadAndAfterARegener
     ASSERT_NE(regenerated, loaded) << "the regeneration did not change the mesh";
     const std::span<const uint64> hashes = model.GetMeshContentHashes();
     EXPECT_TRUE(hashes.empty() || hashes[0] == regenerated) << "the model holds the hash of its old mesh";
+}
+
+namespace {
+
+// A shuffled triangle list misses the post-transform cache on most corners; an ordered grid
+// misses on fewer than one corner per triangle (meshopt_analyzeVertexCache, FIFO of 16).
+constexpr float kOrderedCacheMissRatioBound = 1.0f;
+constexpr unsigned int kAnalyzedCacheSize = 16;
+
+void ShuffleTriangles(Vector<uint32>& indices, uint32 seed) {
+    Vector<std::array<uint32, 3>> triangles(indices.size() / 3);
+    for (size_t t = 0; t < triangles.size(); ++t)
+        triangles[t] = {indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]};
+    std::shuffle(triangles.begin(), triangles.end(), std::mt19937(seed));
+    for (size_t t = 0; t < triangles.size(); ++t)
+        std::copy(triangles[t].begin(), triangles[t].end(), indices.begin() + t * 3);
+}
+
+// Each triangle rotated to start at its smallest index (winding kept), then sorted.
+Vector<std::array<uint32, 3>> SortedTriangles(const Vector<uint32>& indices) {
+    Vector<std::array<uint32, 3>> triangles(indices.size() / 3);
+    for (size_t t = 0; t < triangles.size(); ++t) {
+        std::array<uint32, 3> triangle{indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]};
+        std::rotate(triangle.begin(), std::min_element(triangle.begin(), triangle.end()), triangle.end());
+        triangles[t] = triangle;
+    }
+    std::sort(triangles.begin(), triangles.end());
+    return triangles;
+}
+
+#if defined(GE_HAVE_MESHOPTIMIZER)
+float CacheMissRatio(const Vector<uint32>& indices, size_t vertexCount) {
+    return meshopt_analyzeVertexCache(indices.data(), indices.size(), vertexCount,
+                                      kAnalyzedCacheSize, 0, 0).acmr;
+}
+#endif
+
+} // namespace
+
+// The model load ships LOD0, every generated level and every authored level in vertex-cache
+// order, with the same triangles it parsed or generated.
+TEST(MeshLODGenerator, ModelLoadShipsEveryLevelInVertexCacheOrder) {
+#if !defined(GE_HAVE_MESHOPTIMIZER)
+    GTEST_SKIP() << "meshoptimizer not compiled in";
+#else
+    const LODImportSettings previous = GetLODImportSettings();
+    struct Restore { LODImportSettings Value; ~Restore() { SetLODImportSettings(Value); } } restore{previous};
+    LODImportSettings settings;
+    settings.AutoGenerateOnImport = true;
+    SetLODImportSettings(settings);
+
+    Mesh generated = MakeGridPlane(64);
+    ShuffleTriangles(generated.Indices, 1u);
+
+    // An authored chain: an own-vertex level and an index-only level over the lower half of LOD0.
+    Mesh authored = MakeGridPlane(48);
+    const size_t lowerHalfIndexCount = authored.Indices.size() / 6 * 3;
+    Vector<uint32> lowerHalf(authored.Indices.begin(), authored.Indices.begin() + lowerHalfIndexCount);
+    ShuffleTriangles(authored.Indices, 2u);
+    Mesh ownLevel = MakeGridPlane(24);
+    ShuffleTriangles(ownLevel.Indices, 3u);
+    ShuffleTriangles(lowerHalf, 4u);
+    authored.ExtraLODs = {ownLevel.Indices, lowerHalf};
+    authored.ExtraLODVertices = {ownLevel.Vertices, {}};
+    authored.AuthoredLODs = true;
+
+    for (const Mesh* mesh : {&generated, &authored}) {
+        ASSERT_GT(CacheMissRatio(mesh->Indices, mesh->Vertices.size()), kOrderedCacheMissRatioBound)
+            << "the fixture is not shuffled";
+    }
+    Mesh expectedGenerated = generated;
+    ASSERT_GT(GenerateMeshLODsInto(expectedGenerated, settings.Config), 1u);
+    const Mesh expectedAuthored = authored;
+
+    ModelAsset model(GUID::Generate(), "shuffled.fbx");
+    model.SetMeshesForTest({generated, authored});
+    model.PostLoad();
+
+    const Mesh& shippedGenerated = model.GetMesh(0);
+    EXPECT_LE(CacheMissRatio(shippedGenerated.Indices, shippedGenerated.Vertices.size()),
+              kOrderedCacheMissRatioBound) << "LOD0 of a generated chain";
+    EXPECT_EQ(SortedTriangles(shippedGenerated.Indices), SortedTriangles(generated.Indices));
+    ASSERT_EQ(shippedGenerated.ExtraLODs.size(), expectedGenerated.ExtraLODs.size());
+    for (size_t level = 0; level < shippedGenerated.ExtraLODs.size(); ++level) {
+        const Vector<uint32>& shipped = shippedGenerated.ExtraLODs[level];
+        const bool ownVertices = level < shippedGenerated.ExtraLODVertices.size() &&
+                                 !shippedGenerated.ExtraLODVertices[level].empty();
+        if (!ownVertices) {
+            EXPECT_LE(CacheMissRatio(shipped, shippedGenerated.Vertices.size()), kOrderedCacheMissRatioBound)
+                << "generated level " << level + 1;
+        }
+        EXPECT_EQ(SortedTriangles(shipped), SortedTriangles(expectedGenerated.ExtraLODs[level]))
+            << "generated level " << level + 1;
+    }
+
+    const Mesh& shippedAuthored = model.GetMesh(1);
+    EXPECT_LE(CacheMissRatio(shippedAuthored.Indices, shippedAuthored.Vertices.size()),
+              kOrderedCacheMissRatioBound) << "LOD0 of an authored chain";
+    EXPECT_EQ(SortedTriangles(shippedAuthored.Indices), SortedTriangles(expectedAuthored.Indices));
+    ASSERT_EQ(shippedAuthored.ExtraLODs.size(), 2u);
+    EXPECT_LE(CacheMissRatio(shippedAuthored.ExtraLODs[0], shippedAuthored.ExtraLODVertices[0].size()),
+              kOrderedCacheMissRatioBound) << "authored own-vertex level";
+    EXPECT_LE(CacheMissRatio(shippedAuthored.ExtraLODs[1], shippedAuthored.Vertices.size()),
+              kOrderedCacheMissRatioBound) << "authored index-only level";
+    for (size_t level = 0; level < 2; ++level) {
+        EXPECT_EQ(SortedTriangles(shippedAuthored.ExtraLODs[level]),
+                  SortedTriangles(expectedAuthored.ExtraLODs[level])) << "authored level " << level + 1;
+    }
+    EXPECT_EQ(shippedAuthored.ExtraLODVertices[0].size(), expectedAuthored.ExtraLODVertices[0].size());
+#endif
+}
+
+// ModelAsset::GenerateLODs ships its levels in vertex-cache order on every path that calls it:
+// the build's cook (Load, then CookLODCache, no PostLoad), Reimport LODs and the inspector.
+TEST(MeshLODGenerator, LevelsAModelGeneratesShipInVertexCacheOrder) {
+#if !defined(GE_HAVE_MESHOPTIMIZER)
+    GTEST_SKIP() << "meshoptimizer not compiled in";
+#else
+    Mesh shuffled = MakeGridPlane(64);
+    ShuffleTriangles(shuffled.Indices, 6u);
+    ASSERT_GT(CacheMissRatio(shuffled.Indices, shuffled.Vertices.size()), kOrderedCacheMissRatioBound)
+        << "the fixture is not shuffled";
+    ModelAsset model(GUID::Generate(), "regenerated.fbx");
+    model.SetMeshesForTest({shuffled});
+    ASSERT_GT(model.GenerateLODs(MeshLODConfig{}, /*generateSkinned=*/false), 1u);
+
+    const Mesh& regenerated = model.GetMesh(0);
+    size_t checkedLevels = 0;
+    for (size_t level = 0; level < regenerated.ExtraLODs.size(); ++level) {
+        const bool ownVertices = level < regenerated.ExtraLODVertices.size() &&
+                                 !regenerated.ExtraLODVertices[level].empty();
+        if (ownVertices)
+            continue;
+        EXPECT_LE(CacheMissRatio(regenerated.ExtraLODs[level], regenerated.Vertices.size()),
+                  kOrderedCacheMissRatioBound) << "regenerated level " << level + 1;
+        ++checkedLevels;
+    }
+    EXPECT_GT(checkedLevels, 0u) << "no index-only level was checked";
+#endif
+}
+
+// A Blend submesh can depend on its authored triangle order, so the import keeps it; an opaque
+// submesh beside it with its own material record is ordered.
+TEST(MeshLODGenerator, BlendSubmeshKeepsItsAuthoredTriangleOrder) {
+#if !defined(GE_HAVE_MESHOPTIMIZER)
+    GTEST_SKIP() << "meshoptimizer not compiled in";
+#else
+    Mesh blended = MakeGridPlane(32);
+    ShuffleTriangles(blended.Indices, 5u);
+    blended.ExtraLODs = {blended.Indices};
+    blended.AuthoredLODs = true;
+    blended.MaterialIndex = 1;
+    const Mesh authored = blended;
+
+    Mesh opaque = MakeGridPlane(32);
+    ShuffleTriangles(opaque.Indices, 7u);
+    opaque.MaterialIndex = 0;
+    const Mesh parsedOpaque = opaque;
+
+    Vector<ImportedMaterialData> materials(2);
+    materials[0].AlphaMode = AlphaMode::Opaque;
+    materials[1].AlphaMode = AlphaMode::Blend;
+    Vector<Mesh> meshes{blended, opaque};
+    OrderShippedLevelsForVertexCache(meshes, materials);
+
+    EXPECT_EQ(meshes[0].Indices, authored.Indices);
+    EXPECT_EQ(meshes[0].ExtraLODs, authored.ExtraLODs);
+    EXPECT_LE(CacheMissRatio(meshes[1].Indices, meshes[1].Vertices.size()), kOrderedCacheMissRatioBound)
+        << "the opaque submesh";
+    EXPECT_EQ(SortedTriangles(meshes[1].Indices), SortedTriangles(parsedOpaque.Indices));
+#endif
 }
 
 TEST(FbxLodGroupAssembly, DegenerateDistanceFallsBackToDefaultTable) {

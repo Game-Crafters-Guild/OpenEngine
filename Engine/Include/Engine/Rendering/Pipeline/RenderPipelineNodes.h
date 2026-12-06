@@ -3,6 +3,7 @@
 #include "ECS/ModuleRegistration.h"
 #include "Engine/Rendering/Pipeline/PipelineFrameResources.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Types/FlatMap.h"
 
 #include <functional>
 #include <cstdint>
@@ -11,7 +12,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -75,7 +75,8 @@ struct ViewDeclare
     Rendering::RenderGraph::RGTexture ViewResolve{};
     // The MSAA resolve's second output for bloom (Names::View::BloomSampleDelta); invalid = none.
     Rendering::RenderGraph::RGTexture ViewBloomSampleDelta{};
-    Rendering::RenderGraph::RGTexture ViewDepthResolved{}; // aliases ViewDepth until DepthResolve publishes
+    // One sample: ViewDepth until a DepthResolve node publishes. None under MSAA until a DepthResolve node publishes.
+    Rendering::RenderGraph::RGTexture ViewDepthResolved{};
     // Names::View::OccluderDepthResolved, or ViewDepthResolved where nothing published it (no
     // DepthResolve yet, so no non-occluding heads are in the view depth either).
     Rendering::RenderGraph::RGTexture ViewOccluderDepthResolved{};
@@ -112,6 +113,9 @@ struct ViewDeclare
     PipelineBufferBindingRG ResolveBuffer(std::string_view ref) const;
     void PublishTexture(std::string_view name, Rendering::RenderGraph::RGTexture t);
     void PublishBuffer(std::string_view name, const PipelineBufferBindingRG& b);
+    // Publishes `b` for `viewId`, a view this node draws that runs no pipeline of its own (a planar mirror):
+    // that view's passes bind it as they bind a view's own published buffers.
+    void PublishBufferForView(Rendering::ViewId viewId, std::string_view name, const PipelineBufferBindingRG& b);
     // Records that `t` holds this view's scene colour stored at its pre-exposure P, for a texture
     // the node creates itself (a temporal history, a scene grab): readers of absolute values, such
     // as the editor's resource capture, then divide it by P. Blueprint textures say so in the
@@ -132,15 +136,24 @@ struct ViewDeclare
     // and perf-CSV name contracts depend on identical names across the cutover).
     const std::string& PassName(const char* suffix = "") const;
 
+    /// The view's kept resource name `<prefix><view id><suffix>`, built at its first use. The reference stays valid
+    /// until the view is released or the blueprint changes. Only a declare that the pipeline made can ask (asserted).
+    const std::string& ViewName(std::string_view prefix, std::string_view suffix = {}) const;
+
+    /// The views this graph declares the per-view nodes for this frame, in declaration order: each is
+    /// rendered by the pipeline and not paused. A node that does once-per-frame work for every view of
+    /// its graph (the CBT terrain's cull) reads them here. Empty outside a pipeline Declare.
+    std::span<const Rendering::ViewId> DeclaredViews() const;
+
   private:
     friend class RenderPipelineInstance;
     RenderPipelineInstance* m_Instance = nullptr;
     uint32_t m_NodeIdx = 0;
 };
 
-// The scope of IRenderPipelineNode::RequestPausedViewPipelines: one view that draws no world
-// (ViewDesc::worldPaused). Built fresh per view each paused frame.
-struct PausedViewPrewarm
+// The scope of IRenderPipelineNode::RequestPipelinesAhead: one view, paused (ViewDesc::worldPaused)
+// or live. Built fresh per view for each request.
+struct ViewPipelinesAhead
 {
     Engine::Renderer::RenderServices& Services;
     const Rendering::ViewDesc& View;
@@ -162,11 +175,26 @@ struct PausedViewPrewarm
     // does, after the MSAA-off collapse into the resolve target. Empty for a formatless target.
     std::optional<Rendering::PipelineFormatKey> WorldColorTargetsKey() const;
 
+    // The sample count of the view's depth target as the live frame declares it (View.Depth); 1 without one.
+    uint32_t DepthSampleCount() const;
+
+    // True when the view's live frame published or materialized the buffer `name` in its declare. Always
+    // false for a paused view: its hook runs before its nodes declare.
+    bool PublishesBuffer(std::string_view name) const;
+
+    // True when the view's live frame published or materialized the texture `name` in its declare. Always
+    // false for a paused view: its hook runs before its nodes declare.
+    bool PublishesTexture(std::string_view name) const;
+
+    // Asks for the pipeline of the MSAA colour resolve (Rendering::Passes::AddMsaaColorResolvePassRG) at
+    // the key of its targets when the view's live frame can resolve View.Color into View.Resolve.
+    void RequestMsaaColorResolvePipeline() const;
+
   private:
     friend class RenderPipelineInstance;
-    PausedViewPrewarm(Engine::Renderer::RenderServices& services, const Rendering::ViewDesc& view, uint32_t renderWidth,
-                      uint32_t renderHeight, const Rendering::RenderGraph::RGFrame& frame, const ViewTargetsRG& targets,
-                      const RenderPipelineInstance& instance)
+    ViewPipelinesAhead(Engine::Renderer::RenderServices& services, const Rendering::ViewDesc& view, uint32_t renderWidth,
+                       uint32_t renderHeight, const Rendering::RenderGraph::RGFrame& frame, const ViewTargetsRG& targets,
+                       const RenderPipelineInstance& instance)
         : Services(services), View(view), RenderWidth(renderWidth), RenderHeight(renderHeight), m_Frame(frame),
           m_Targets(targets), m_Instance(instance)
     {
@@ -203,10 +231,10 @@ class IRenderPipelineNode
     // runs for a paused view (ViewDesc::worldPaused) too, and reads only Services, Frame and View.
     virtual bool DeclaresForPausedView() const { return false; }
 
-    // Runs for each paused view of a per-view node, every paused frame. The node asks the device
-    // (IDevice::Request*Pipeline) for the pipelines its passes bind in the view's first live frame, so
-    // they build on the prewarm workers during the pause. A warm or building pipeline costs one lookup.
-    virtual void RequestPausedViewPipelines(const PausedViewPrewarm& /*prewarm*/) {}
+    // Runs for each paused view of a per-view node every paused frame, and for a live view when its
+    // passes change, only on a device that builds requests off the calling thread. The node asks the
+    // device (IDevice::Request*Pipeline) for the pipelines its passes bind in the view's next record.
+    virtual void RequestPipelinesAhead(const ViewPipelinesAhead& /*ahead*/) {}
 
     // Whether this node wants PostProcessVolume settings applied to its push
     // constants via shader reflection. Set by "ppOverrides": true in the node JSON.
@@ -218,11 +246,24 @@ class IRenderPipelineNode
 
 using RenderPipelineNodeFactory = std::function<std::unique_ptr<IRenderPipelineNode>()>;
 
+// A reference map whose entries a node writes when its access map marks them
+// (ParsePipelineBindingAccess). A Write usage, or an object value (a fill such
+// as "uniformWrites"), writes the entry's resource and does not read it.
+struct RenderPipelineWriteAccessKeys
+{
+    // The reference map, for example "buffers".
+    std::string RefMapKey;
+    // The access maps, in order: the node reads only the first one the pass holds.
+    std::vector<std::string> AccessMapKeys;
+    // True when the node declares a ReadWrite usage as a write; else as a read only.
+    bool ReadWriteWrites = false;
+};
+
 // The JSON keys through which a node type references and publishes pipeline
 // resources. Blueprint validation resolves every reference against the builtin
-// view names, the declared resources and the names passes publish, so a type
-// that registers no fields gets no reference checks and publishes nothing a
-// downstream pass could name.
+// view names, the declared resources and the names passes publish. A type that
+// registers no fields gets no reference checks, and the compiler counts it as
+// writing every resource name its JSON holds: its writes are unknown.
 struct RenderPipelineNodeResourceFields
 {
     // Keys whose string value names one resource.
@@ -234,8 +275,11 @@ struct RenderPipelineNodeResourceFields
     // {jsonKey, defaultName}: the key's value is published, or defaultName when
     // the key is absent (an empty default publishes only when the key is set).
     std::vector<std::pair<std::string, std::string>> PublishKeys;
-    // Names the node publishes regardless of its JSON.
+    // Names the node publishes regardless of its JSON. Every pass of the type publishes them, so
+    // several passes may publish one: the duplicate-publish warning counts each name once per type.
     std::vector<std::string> StaticPublishNames;
+    // The reference-map entries the node writes, by their access maps.
+    std::vector<RenderPipelineWriteAccessKeys> WriteAccessKeys;
 };
 
 struct RenderPipelineNodeTypeInfo
@@ -268,6 +312,7 @@ class RenderPipelineNodeRegistry
     // image.
     bool Register(const std::string& type, RenderPipelineNodeFactory factory, bool perView,
                   RenderPipelineNodeResourceFields resourceFields = {}, bool feedsDepthPrepass = false);
+    // The pointer stays valid until the next Register, RetireSupersededModuleNodes or PurgeModuleNodes.
     const RenderPipelineNodeTypeInfo* Find(const std::string& type) const;
     std::vector<std::string> GetRegisteredTypes() const;
 
@@ -295,7 +340,7 @@ class RenderPipelineNodeRegistry
     bool HasModuleNodes(std::string_view moduleId) const;
 
   private:
-    std::unordered_map<std::string, RenderPipelineNodeTypeInfo> m_Types;
+    FlatMap<std::string, RenderPipelineNodeTypeInfo> m_Types;
 };
 
 } // namespace GameEngine::Engine::Renderer::Pipeline

@@ -109,6 +109,10 @@ struct HeightFieldShapeDef
     uint32 SampleCount = 0;         // N for NxN grid
     Vector3 Offset{0.0f, 0.0f, 0.0f};
     Vector3 Scale{1.0f, 1.0f, 1.0f};
+    // The height band, in sample units, that the samples' source declares; none while HeightBandMin >= HeightBandMax.
+    // A grid whose samples all have one height encodes this band, so an in-place edit inside it fits.
+    float32 HeightBandMin = 0.0f;
+    float32 HeightBandMax = 0.0f;
 };
 
 /// A heightfield shape the backend built ahead of its registration

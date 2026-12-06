@@ -23,7 +23,8 @@ TEST(ShaderMetaJson, UnsignedMaskSurvivesPackagingAndBothLayoutPaths) {
 
     DescriptorSetMeta set{};
     set.Bindings.push_back(restored);
-    auto material = MaterialBuilder::BuildSetLayout(set);
+    DescriptorSetLayoutDesc material{};
+    MaterialBuilder::FillSetLayout(set, material);
     ASSERT_EQ(material.bindings.size(), 1u);
     EXPECT_TRUE(material.bindings[0].imageIsUnsignedInteger);
 
@@ -219,4 +220,22 @@ TEST(ShaderMetaJson, RoundTripDeclaredProperties) {
 
     // A meta without declarations stays byte-identical to the pre-declaration schema.
     EXPECT_FALSE(json(ShaderMeta{}).contains("declaredProperties"));
+}
+
+// The JSON meta writes a declared default as an array of its four components in order, and
+// reads the array back into the same components.
+TEST(ShaderMetaJson, ADeclaredDefaultIsAnArrayOfFourComponentsInOrder) {
+    ShaderProperty offset{};
+    offset.Name = "offset";
+    offset.Type = ShaderPropertyType::Vec4;
+    offset.Default = {0.25f, -2.0f, 8.5f, 1.0f};
+
+    const json written = offset;
+    EXPECT_EQ(written.at("default").dump(), "[0.25,-2.0,8.5,1.0]");
+
+    const ShaderProperty read = json::parse(R"({"default":[0.5,-4.0,16.0,0.125]})").get<ShaderProperty>();
+    EXPECT_EQ(read.Default[0], 0.5f);
+    EXPECT_EQ(read.Default[1], -4.0f);
+    EXPECT_EQ(read.Default[2], 16.0f);
+    EXPECT_EQ(read.Default[3], 0.125f);
 }

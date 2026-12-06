@@ -7,14 +7,18 @@
 #include "ECS/Entity.h"
 #include "ECSModules/Rendering/RenderingLoop.h"
 #include "Engine/Loading/SceneLoadInstantiated.h"
+#include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SceneResolveService.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "NativeScripting/UserSystemRegistry.h"
+#include "Scene/SceneEngineEmbedMaterializer.h"
 #include "SceneLoadState.h"
 #include "SplineRecipes/SplineRecipeSystem.h"
 
 #include <algorithm>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -43,7 +47,8 @@ std::string DescribeError(const Scene::SceneIOError& error)
 }
 
 // Runs on a job worker: the read uses no world, and the resolver's registry calls lock. An
-// "alias:path" reads the AssetManager's source list, which has no lock: mount no source during a read.
+// "alias:path" reads the AssetManager's source list, which has no lock: mount no source during a read. The
+// include bound reads the source roots that Begin held on the main thread.
 // The loader keeps the state until it sees ReadDone, so the job holds no reference to it.
 void ReadOnWorker(SceneLoadState& state)
 {
@@ -76,6 +81,46 @@ void ReleaseSceneScopedContent(ECS::World& world)
         recipes->ReleaseSceneScoped(world);
 }
 
+// A CancelAll() noted in the loader's world work, with the loads that were queued at the call.
+using NotedCancel = std::optional<std::vector<std::shared_ptr<SceneLoadState>>>;
+
+// Marks the loader's world work, in which component hooks run. End() returns the noted CancelAll(). On a
+// throw out of the work, the destructor moves the note to the loader's next tick: it cannot apply the
+// cancel, because a Cancelled handler can throw too.
+class WorldWorkScope
+{
+  public:
+    WorldWorkScope(bool& inWorldWork, NotedCancel& noted, NotedCancel& atNextTick)
+        : m_InWorldWork(inWorldWork), m_Noted(noted), m_AtNextTick(atNextTick)
+    {
+        m_InWorldWork = true;
+    }
+    ~WorldWorkScope()
+    {
+        if (!m_InWorldWork)
+            return;
+        m_InWorldWork = false;
+        if (!m_Noted)
+            return;
+        auto& next = m_AtNextTick ? *m_AtNextTick : m_AtNextTick.emplace();
+        std::ranges::move(*m_Noted, std::back_inserter(next));
+        m_Noted.reset();
+    }
+    WorldWorkScope(const WorldWorkScope&) = delete;
+    WorldWorkScope& operator=(const WorldWorkScope&) = delete;
+
+    NotedCancel End()
+    {
+        m_InWorldWork = false;
+        return std::exchange(m_Noted, std::nullopt);
+    }
+
+  private:
+    bool& m_InWorldWork;
+    NotedCancel& m_Noted;
+    NotedCancel& m_AtNextTick;
+};
+
 bool IsSingle(const std::shared_ptr<SceneLoadState>& state)
 {
     return state->Request.Mode == SceneLoadMode::Single;
@@ -83,6 +128,8 @@ bool IsSingle(const std::shared_ptr<SceneLoadState>& state)
 
 constexpr std::string_view kAnotherLoadInProgress =
     "another scene load is in progress: start the additive load after that load raises Revealed, Failed or Cancelled";
+constexpr std::string_view kCancelledByANewerLoad = "a newer load";
+constexpr std::string_view kCancelledByCancelAll = "CancelAll()";
 
 // Fails an Additive load that never started because another load was in progress. It began no
 // ticket, so the tracker counts nothing for it.
@@ -123,16 +170,50 @@ bool SceneLoader::IsLoading() const
     return m_Current != nullptr || !m_Queued.empty();
 }
 
+void SceneLoader::CancelAll()
+{
+    // The loads of a cancel that a throw left for the next tick were queued first.
+    std::vector<std::shared_ptr<SceneLoadState>> queued =
+        std::exchange(m_CancelAllAtNextTick, std::nullopt).value_or(std::vector<std::shared_ptr<SceneLoadState>>{});
+    std::ranges::move(m_Queued, std::back_inserter(queued));
+    m_Queued.clear();
+    if (!m_InWorldWork)
+    {
+        CancelCurrentAnd(std::move(queued));
+        return;
+    }
+    // A component hook calls it while the world is cleared or built: a cancel then would write the world
+    // under the hook's lock and empty the document that the instantiate reads. Instantiate applies it.
+    auto& noted = m_CancelAllAfterWorldWork ? *m_CancelAllAfterWorldWork : m_CancelAllAfterWorldWork.emplace();
+    std::ranges::move(queued, std::back_inserter(noted));
+}
+
+void SceneLoader::CancelCurrentAnd(std::vector<std::shared_ptr<SceneLoadState>> queued)
+{
+    // A load that a Cancelled handler requests is queued after these and starts as usual.
+    std::vector<std::shared_ptr<SceneLoadState>> cancelled = std::move(queued);
+    if (m_Current)
+    {
+        cancelled.insert(cancelled.begin(), EndCurrent());
+        ResumeWorldDrawing();
+    }
+    for (const std::shared_ptr<SceneLoadState>& state : cancelled)
+        Cancel(state, kCancelledByCancelAll);
+}
+
 void SceneLoader::Tick(Clock::time_point now, Microseconds gpuWait)
 {
     const Clock::time_point tickStart = Clock::now();
+    // A CancelAll() that a throw out of the world work left applies before a queued load starts.
+    if (NotedCancel noted = std::exchange(m_CancelAllAtNextTick, std::nullopt))
+        CancelCurrentAnd(std::move(*noted));
     // A cancelled load is released here, on the main thread, once its read has ended.
     std::erase_if(m_Draining,
                   [](const std::shared_ptr<SceneLoadState>& state) { return ReleaseDocumentIfReadEnded(*state); });
     if (!m_Queued.empty())
         StartQueued();
     if (m_Current)
-        Advance();
+        Advance(now);
     if (m_Current)
         UpdateProgress(now);
     if (m_Current && m_Current->ReadyToShow)
@@ -143,9 +224,9 @@ void SceneLoader::Tick(Clock::time_point now, Microseconds gpuWait)
 void SceneLoader::Shutdown()
 {
     m_Queued.clear();
-    if (m_Current && IsReadInFlight(*m_Current))
-        m_Draining.push_back(m_Current);
-    m_Current.reset();
+    m_CancelAllAtNextTick.reset();
+    if (const std::shared_ptr<SceneLoadState> current = EndCurrent(); current && IsReadInFlight(*current))
+        m_Draining.push_back(current);
     m_PausedCameras.clear();
     for (const std::shared_ptr<SceneLoadState>& state : m_Draining)
     {
@@ -184,13 +265,13 @@ void SceneLoader::StartQueued()
     // is true in their handlers. An Additive load starts only when no load is current.
     if (next)
     {
-        const std::shared_ptr<SceneLoadState> previous = std::exchange(m_Current, nullptr);
+        const std::shared_ptr<SceneLoadState> previous = EndCurrent();
         Begin(next);
         if (previous)
-            Cancel(previous);
+            Cancel(previous, kCancelledByANewerLoad);
     }
     for (const std::shared_ptr<SceneLoadState>& older : replaced)
-        Cancel(older);
+        Cancel(older, kCancelledByANewerLoad);
     for (const std::shared_ptr<SceneLoadState>& state : refused)
         Refuse(*state);
 }
@@ -202,6 +283,7 @@ void SceneLoader::Begin(const std::shared_ptr<SceneLoadState>& state)
     state->SceneFile = assetRoot / state->Request.Scene;
     state->Resolver = std::make_unique<Scene::AssetManagerSceneResolver>(
         engine.GetAssetManager(), assetRoot, Scene::AssetManagerSceneResolver::UnknownFile::AssignGuid);
+    state->Resolver->HoldSourceRoots();
     state->ReadOptions = {.AssetResolver = state->Resolver.get(),
                           .AssetRootOverride = assetRoot,
                           .ProjectRoot = engine.GetWorkspaceRoot()};
@@ -209,8 +291,8 @@ void SceneLoader::Begin(const std::shared_ptr<SceneLoadState>& state)
         m_ReadCategory.BeginWork(m_Tracker.Intern(state->SceneFile.generic_string()), 1.0);
     state->Current = SceneLoadState::Step::WaitingForScan;
     m_Current = state;
-    // A load with the switch takes over the pauses of the load that it replaces, so no frame draws the
-    // world between the two. A load without the switch resumes them.
+    // A load with the switch takes over the pauses of the load that it replaces, and pauses the cameras
+    // that it hid, so no frame shows the world between the two. A load without the switch resumes them.
     if (state->Request.PauseWorldDrawing)
         PauseWorldDrawing();
     else
@@ -218,7 +300,13 @@ void SceneLoader::Begin(const std::shared_ptr<SceneLoadState>& state)
     Logger::Log::Info("SceneLoad: loading '{}'", state->Request.Scene.generic_string());
 }
 
-void SceneLoader::Advance()
+std::shared_ptr<SceneLoadState> SceneLoader::EndCurrent()
+{
+    ShowWorld();
+    return std::exchange(m_Current, nullptr);
+}
+
+void SceneLoader::Advance(Clock::time_point now)
 {
     SceneLoadState& state = *m_Current;
     switch (state.Current)
@@ -252,13 +340,16 @@ void SceneLoader::Advance()
                 return;
             }
             // This snapshot covers a paused frame. The count starts with the snapshot of the next frame.
-            ResumeWorldDrawing();
-            Logger::Log::Info("SceneLoad: '{}' resumed world drawing {:.2f} s after Load",
-                              state.Request.Scene.generic_string(), SecondsSince(state.Started));
+            // The live frames draw the world, but the player sees it only from Revealed.
+            HideWorldUntilRevealed();
+            state.Resumed = now;
             state.Current = SceneLoadState::Step::WaitingForReadyFramesAfterResume;
+            // A log line is the last step: where the sinks run on this thread, a sink can end the load.
+            Logger::Log::Info("SceneLoad: '{}' resumed world drawing {:.2f} s after Load, hidden until revealed",
+                              state.Request.Scene.generic_string(), SecondsSince(state.Started));
             return;
         case SceneLoadState::Step::WaitingForReadyFramesAfterResume:
-            CountReadyFramesAfterResume();
+            CountReadyFramesAfterResume(now);
             return;
         default:
             return;
@@ -280,7 +371,10 @@ void SceneLoader::StartRead(const std::shared_ptr<SceneLoadState>& state)
 
 void SceneLoader::Instantiate()
 {
-    SceneLoadState& state = *m_Current;
+    // OnInstantiated and a user system's OnStart can end the load with CancelAll(): the hold keeps its
+    // state alive, and the loader then takes none of the load's later steps.
+    const std::shared_ptr<SceneLoadState> current = m_Current;
+    SceneLoadState& state = *current;
     auto& engine = EngineCore::GetInstance();
     ECS::World* world = engine.EnsurePrimaryWorld();
     if (!world)
@@ -294,13 +388,26 @@ void SceneLoader::Instantiate()
     ticket.Start();
     // An Additive load keeps the world, its tick and the generated content of the scene it shows.
     const bool additive = state.Request.Mode == SceneLoadMode::Additive;
-    if (!additive)
-        ReleaseSceneScopedContent(*world);
-    const Scene::SceneInstantiateResult result =
-        Scene::InstantiateSceneDocument(*world, state.Read.Document, {.ClearWorldFirst = !additive});
+    Scene::SceneInstantiateResult result;
+    NotedCancel cancelAll;
+    {
+        // Component hooks run in this work. A CancelAll() from one applies when the work returns.
+        WorldWorkScope worldWork(m_InWorldWork, m_CancelAllAfterWorldWork, m_CancelAllAtNextTick);
+        if (!additive)
+            ReleaseSceneScopedContent(*world);
+        // The materializer makes each material that the scene embeds a loaded asset.
+        Scene::SceneEngineEmbedMaterializer materializer(engine.GetAssetManager());
+        result = Scene::InstantiateSceneDocument(
+            *world, state.Read.Document, {.ClearWorldFirst = !additive, .EmbedMaterializer = &materializer});
+        cancelAll = worldWork.End();
+    }
     // The world keeps no reference into the document. Release it, so that a held operation does
     // not keep the parsed scene. Read.Timings stay for the log.
     state.Read.Document = {};
+    if (cancelAll)
+        CancelCurrentAnd(std::move(*cancelAll));
+    if (m_Current != current)
+        return;
     if (!result)
     {
         ticket = {}; // WorkTicket has no Fail: an abandoned ticket counts as failed
@@ -323,6 +430,9 @@ void SceneLoader::Instantiate()
     SceneLoadInstantiated instantiated(*world, result.Degradation);
     if (state.Request.OnInstantiated)
         state.Request.OnInstantiated(instantiated);
+    // A cancelled load abandons its ticket, which the tracker counts as failed.
+    if (m_Current != current)
+        return;
     if (instantiated.m_FailureReason)
     {
         ticket = {};
@@ -334,6 +444,8 @@ void SceneLoader::Instantiate()
     // A later load keeps the user systems that run: OnStart runs once per session.
     if (!NativeScripting::AreUserSystemsStarted(*world))
         NativeScripting::StartUserSystems(*world);
+    if (m_Current != current)
+        return;
     // A camera that OnInstantiated or a user system's OnStart made, such as the Player's default camera,
     // pauses with the others.
     if (state.Request.PauseWorldDrawing)
@@ -373,12 +485,45 @@ void SceneLoader::ResumeWorldDrawing()
     m_PausedCameras.clear();
 }
 
-void SceneLoader::CountReadyFramesAfterResume()
+void SceneLoader::HideWorldUntilRevealed()
+{
+    ResumeWorldDrawing();
+    EngineCore& engine = EngineCore::GetInstance();
+    ECS::World* world = engine.GetPrimaryWorld();
+    if (!world)
+        return;
+    m_HiddenWorld = world->GetWorldId();
+    if (Engine::Renderer::RenderServices* renderServices = engine.GetRenderServices())
+        renderServices->Views().SetActiveCameraViewsWorldHidden(*m_HiddenWorld, true);
+}
+
+void SceneLoader::ShowWorld()
+{
+    // Shutdown runs from the destructor too: with nothing hidden, the engine is not read.
+    if (!m_HiddenWorld)
+        return;
+    if (Engine::Renderer::RenderServices* renderServices = EngineCore::GetInstance().GetRenderServices())
+        renderServices->Views().SetActiveCameraViewsWorldHidden(*m_HiddenWorld, false);
+    m_HiddenWorld.reset();
+}
+
+void SceneLoader::CountReadyFramesAfterResume(Clock::time_point now)
 {
     SceneLoadState& state = *m_Current;
     state.ReadyFramesInARow = m_Tracker.IsReadyToShow() ? state.ReadyFramesInARow + 1 : 0;
     if (state.ReadyFramesInARow >= kReadyFramesAfterResume)
+    {
         state.ReadyToShow = true;
+        return;
+    }
+    if (std::chrono::duration<double>(now - state.Resumed).count() < kMaxSecondsToReadyAfterResume)
+        return;
+    // A feature that asks anew each frame never stalls the tracker, so the loader caps the hidden phase itself.
+    // The log line is the last step, as in Advance.
+    state.ReadyToShow = true;
+    Logger::Log::Error("SceneLoad: '{}' shows the world {:.1f} s after the resume though the load is not ready; "
+                       "holding: {}",
+                       state.Request.Scene.generic_string(), kMaxSecondsToReadyAfterResume, m_Tracker.Describe());
 }
 
 void SceneLoader::UpdateProgress(Clock::time_point now)
@@ -394,12 +539,16 @@ void SceneLoader::UpdateProgress(Clock::time_point now)
 
 void SceneLoader::UpdateReveal()
 {
-    SceneLoadState& state = *m_Current;
+    // A Ready handler can end the load with CancelAll(): the hold keeps its state alive until the check.
+    const std::shared_ptr<SceneLoadState> current = m_Current;
+    SceneLoadState& state = *current;
     if (state.Current != SceneLoadState::Step::WaitingForReveal)
     {
         // A Ready handler can call Reveal(): the check below sees it in this frame.
         state.Current = SceneLoadState::Step::WaitingForReveal;
         state.Ready.Invoke();
+        if (m_Current != current)
+            return;
     }
     if (state.Request.Reveal == SceneRevealPolicy::AtReady || state.RevealRequested)
         Reveal();
@@ -407,7 +556,8 @@ void SceneLoader::UpdateReveal()
 
 void SceneLoader::Reveal()
 {
-    const std::shared_ptr<SceneLoadState> state = std::exchange(m_Current, nullptr);
+    // The Revealed handlers see the world shown.
+    const std::shared_ptr<SceneLoadState> state = EndCurrent();
     state->Current = SceneLoadState::Step::Revealed;
     Logger::Log::Info("SceneLoad: '{}' revealed {:.2f} s after Load", state->Request.Scene.generic_string(),
                       SecondsSince(state->Started));
@@ -416,7 +566,7 @@ void SceneLoader::Reveal()
 
 void SceneLoader::Fail(std::string_view reason)
 {
-    const std::shared_ptr<SceneLoadState> state = std::exchange(m_Current, nullptr);
+    const std::shared_ptr<SceneLoadState> state = EndCurrent();
     state->Current = SceneLoadState::Step::Failed;
     // The world draws in the Failed handlers, so a game can pause it again behind its error screen.
     ResumeWorldDrawing();
@@ -425,7 +575,7 @@ void SceneLoader::Fail(std::string_view reason)
     state->Failed.Invoke(text);
 }
 
-void SceneLoader::Cancel(const std::shared_ptr<SceneLoadState>& state)
+void SceneLoader::Cancel(const std::shared_ptr<SceneLoadState>& state, std::string_view cause)
 {
     // A submitted read, queued or running, ends on its worker, and the loader keeps the state
     // until then. Otherwise no read job writes the state, and the load gives up its document and its
@@ -438,7 +588,7 @@ void SceneLoader::Cancel(const std::shared_ptr<SceneLoadState>& state)
         state->Read.Document = {};
     }
     state->Current = SceneLoadState::Step::Cancelled;
-    Logger::Log::Info("SceneLoad: '{}' cancelled by a newer load", state->Request.Scene.generic_string());
+    Logger::Log::Info("SceneLoad: '{}' cancelled by {}", state->Request.Scene.generic_string(), cause);
     state->Cancelled.Invoke();
 }
 

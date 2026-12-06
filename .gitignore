@@ -226,6 +226,7 @@ Crashes/
 PlayerRuntime/
 PlayerData/
 PlayerSettings.json
+!Engine/Scripting/engine-api/PlayerSettings.json
 Player.log
 Player_*.log
 Apps/Player/Runtime/
@@ -466,7 +467,6 @@ cmake-build-debug/*
 !.claude/skills/change-scrutiny/
 !.claude/skills/root-cause-debugging/
 !.claude/skills/empirical-validation/
-!.claude/skills/html-doc-format/
 !.claude/skills/writing-simplified-technical-english/
 !.claude/skills/coordinator/
 !.claude/skills/merge-main/
@@ -493,12 +493,11 @@ integration_test_assets/.Cache/
 # The FetchBlendTestSamples fixture download (optional .blend test samples)
 Tests/BlendSamples/
 
-# On-demand FBX fixtures (FetchFbxTestFixtures) + sidecars the editor
-# may regenerate next to them — store-licensed payload, never committed.
+# Optional FBX creatures placed by hand + the rig files that Edit rig
+# writes next to them — store-licensed payload, never committed.
 Engine/Assets/Models/FBXTest/*.fbx
 Engine/Assets/Models/FBXTest/*.humanoidrig.json
 Engine/Assets/Models/FBXTest/*.retargetmap.json
-Engine/Assets/Models/FBXTest/*.anim.json
 
 # Engine content lives in Engine/Assets; the repository root is never a project,
 # so a root Assets/ folder is refused.
@@ -527,7 +526,7 @@ Tests/UIReplay/out_*/
 # NativeScripting UserProjectGenerator output in the default player project —
 # machine-specific baked SDK path, regenerated on project open (same class as
 # the GameEngine.Scripts.csproj rule above)
-/Apps/Editor/Player/Assets/CMakeLists.txt
+/Apps/Editor/Player/CMakeLists.txt
 
 # Local desktop build inputs for isolated wasm builds (GE_WEB_SHADERPKG_DIR/GE_WEB_MATERIAL_COOK point here)
 /prereq/

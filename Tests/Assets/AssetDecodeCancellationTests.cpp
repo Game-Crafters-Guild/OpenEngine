@@ -13,6 +13,7 @@
 #include "Assets/AssetTasks.h"
 #include "Assets/MeshLODGenerator.h"
 #include "Assets/ModelAsset.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
@@ -155,11 +156,12 @@ class AssetDecodeCancellationSeamTest : public ::testing::Test
         WriteTestTga(m_Source, 128, 128);
 
         m_JobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_JobSystem);
         m_Manager = std::make_unique<AssetManager>();
         // The db file and cache root are the whole reason this fixture differs
         // from the other AssetManager fixtures: without them the registry has no
         // derived-cache root and TryLoadViaCook returns before it ever cooks.
-        ASSERT_TRUE(m_Manager->Initialize(m_Root, m_JobSystem.get(),
+        ASSERT_TRUE(m_Manager->Initialize(m_Root, m_ReadQueue.get(),
                                           m_Root / "AssetDatabase.assetdb",
                                           m_Root / ".Cache" / "AssetDatabase"));
         m_Manager->WaitForStartupScan();
@@ -172,6 +174,7 @@ class AssetDecodeCancellationSeamTest : public ::testing::Test
             m_Manager->Shutdown();
             m_Manager.reset();
         }
+        m_ReadQueue.reset();
         if (m_JobSystem)
         {
             m_JobSystem->Shutdown();
@@ -211,6 +214,7 @@ class AssetDecodeCancellationSeamTest : public ::testing::Test
     std::filesystem::path m_Root;
     std::filesystem::path m_Source;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_JobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Manager;
 };
 
@@ -289,8 +293,9 @@ class LodCacheCancellationTest : public ::testing::Test
         WriteGridObj(m_Source, 48);
 
         m_JobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_JobSystem);
         m_Manager = std::make_unique<AssetManager>();
-        ASSERT_TRUE(m_Manager->Initialize(m_Root, m_JobSystem.get(),
+        ASSERT_TRUE(m_Manager->Initialize(m_Root, m_ReadQueue.get(),
                                           m_Root / "AssetDatabase.assetdb",
                                           m_Root / ".Cache" / "AssetDatabase"));
         m_Manager->WaitForStartupScan();
@@ -312,6 +317,7 @@ class LodCacheCancellationTest : public ::testing::Test
             m_Manager->Shutdown();
             m_Manager.reset();
         }
+        m_ReadQueue.reset();
         if (m_JobSystem)
         {
             m_JobSystem->Shutdown();
@@ -359,6 +365,7 @@ class LodCacheCancellationTest : public ::testing::Test
     std::filesystem::path m_Root;
     std::filesystem::path m_Source;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_JobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Manager;
     LODImportSettings m_PreviousLodSettings;
 };

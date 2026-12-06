@@ -75,17 +75,3 @@ function(ge_add_allocation_hook_to_test_executables)
 endfunction()
 
 cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_add_allocation_hook_to_test_executables)
-
-# The hook replaces the global operator new in every test executable and, under
-# GE_DEBUG_INSTRUMENTATION, in the engine's images; mimalloc's override would be a second
-# definition in the same image.
-get_property(_ge_allocation_hook_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-if(ENABLE_MIMALLOC AND (BUILD_TESTING OR _ge_allocation_hook_multi_config OR
-                        CMAKE_BUILD_TYPE MATCHES "^(Debug|DebugFast)$"))
-    message(FATAL_ERROR
-        "ENABLE_MIMALLOC conflicts with the allocation counter's hook "
-        "(Engine/Modules/Memory/Include/Memory/AllocationHook.inl), which replaces operator new in every "
-        "test executable and in Debug and DebugFast engine images. Configure with "
-        "-DENABLE_MIMALLOC=OFF, or use mimalloc only in a single-configuration Release or "
-        "RelWithDebInfo build with BUILD_TESTING=OFF.")
-endif()

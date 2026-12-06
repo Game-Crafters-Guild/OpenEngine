@@ -81,8 +81,10 @@ void main()
 
     float hitDist = max(hit.z, 0.0); // 0 for misses/env fallback => virtual == receiver
     vec3 virtualVS = receiverVS + normalize(receiverVS) * hitDist;
-    vec3 virtualWS = (ge_invView * vec4(virtualVS, 1.0)).xyz;
-    vec4 virtualClip = ge_prevViewProj * vec4(virtualWS, 1.0);
+    // Points are rebuilt relative to the render origin (ge_invViewRel); prevInvViewProj and
+    // ge_prevViewProjRel use the same frame, so the reprojection stays precise at any distance.
+    vec3 virtualRel = (ge_invViewRel * vec4(virtualVS, 1.0)).xyz;
+    vec4 virtualClip = ge_prevViewProjRel * vec4(virtualRel, 1.0);
     vec3 virtualNdc = virtualClip.xyz / max(abs(virtualClip.w), 1e-7);
     vec2 virtualUv = GE_NdcToUv(virtualNdc.xy + ge_taaJitter.zw);
 
@@ -104,7 +106,7 @@ void main()
         if (hitProjectionValid && sssr.historyValid != 0u)
         {
             vec4 oldHitSurface = texelFetch(uSurfaceHistory, ivec2(oldHitUv * vec2(size)), 0);
-            vec3 hitNormalWS = normalize(mat3(ge_invView) * GE_DecodeNormalVS(
+            vec3 hitNormalWS = normalize(mat3(ge_invViewRel) * GE_DecodeNormalVS(
                 texelFetch(uNormalRoughness, ivec2(hit.xy * vec2(size)), 0)));
             hitProjectionValid = GE_SssrDepthHistoryValid(
                 GE_SssrDecodeHistoryDepth(oldHitSurface.a), LinearizeReverseZ(oldHitDepth, ge_depthTerms)) &&
@@ -120,13 +122,13 @@ void main()
             {
                 vec3 receiverPoint = previousReceiver.xyz / previousReceiver.w;
                 vec3 hitPoint = previousHit.xyz / previousHit.w;
-                vec3 planeNormal = normalize(mat3(ge_invView) *
+                vec3 planeNormal = normalize(mat3(ge_invViewRel) *
                     GE_DecodeNormalVS(texelFetch(uNormalRoughness, fetchPixel, 0)));
                 if (sssr.historyValid != 0u)
                     planeNormal = GE_OctDecode(texelFetch(uSurfaceHistory,
                         ivec2(receiverUv * vec2(size)), 0).rg);
                 vec3 mirroredHit = GE_SssrMirrorPoint(hitPoint, receiverPoint, planeNormal);
-                virtualClip = ge_prevViewProj * vec4(mirroredHit, 1.0);
+                virtualClip = ge_prevViewProjRel * vec4(mirroredHit, 1.0);
                 virtualUv = GE_NdcToUv(virtualClip.xy / max(virtualClip.w, 1e-6) + ge_taaJitter.zw);
                 expectedOldHitDistance = distance(hitPoint, receiverPoint);
             }
@@ -141,7 +143,7 @@ void main()
     // normals survive camera rotation; linear depth gives the same relative
     // disocclusion tolerance near and far. Never interpolate surface metadata
     // across silhouettes to manufacture a matching surface.
-    vec3 normalWS = normalize(mat3(ge_invView) *
+    vec3 normalWS = normalize(mat3(ge_invViewRel) *
         GE_DecodeNormalVS(texelFetch(uNormalRoughness, fetchPixel, 0)));
     bool receiverInBounds = all(greaterThan(receiverUv, vec2(0.0))) &&
                             all(lessThan(receiverUv, vec2(1.0)));

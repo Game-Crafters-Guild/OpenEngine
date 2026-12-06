@@ -15,7 +15,8 @@ namespace GameEngine {
 
 class AssetRegistry;
 class ByteBuffer;
-struct AssetDecodeInputs;
+struct AssetLoadState;
+struct AssetLoadStep;
 
 /**
  * @brief Texture format types
@@ -63,6 +64,23 @@ inline bool IsBlockCompressedTextureFormat(TextureFormat fmt)
     }
 }
 
+// The bytes of one 4x4 block of a block-compressed format; 0 for any other format.
+constexpr uint32 TextureFormatBlockBytes(TextureFormat fmt)
+{
+    switch (fmt)
+    {
+    case TextureFormat::BC1:
+    case TextureFormat::BC4:
+        return 8;
+    case TextureFormat::BC5:
+    case TextureFormat::BC6H:
+    case TextureFormat::BC7:
+        return 16;
+    default:
+        return 0;
+    }
+}
+
 // GPU transcode target for universal-container textures (KTX2 BasisU/UASTC).
 // The renderer sets this once at device init from the device's block-compression
 // caps; asset decode (worker threads) reads it when picking the libktx transcode
@@ -89,12 +107,9 @@ enum class TextureColorSpace : uint8 {
     Linear
 };
 
-// kTextureColorSpaceMetaKey (AssetDatabase KV, keyed by GUID) overrides the
-// extension-based color-space guess. Read/written via
-// AssetRegistry::TryGetMetaValue / SetMetaValue. Values: "auto" (use the guess),
-// "srgb", "linear". Set automatically on import for data textures (normal /
-// metallic-roughness / AO / ...) and editable in the texture inspector. The
-// engine reads it at upload time to pick *_SRGB vs *_UNORM.
+// kTextureColorSpaceMetaKey overrides the extension's color-space guess: "auto", "srgb" or "linear".
+// A material bind records "linear" for the session on a data texture; the texture inspector stores a
+// person's choice. The upload reads it (TryGetSessionOrStoredMetaValue) to pick *_SRGB or *_UNORM.
 
 // Shared extension default used before per-asset metadata overrides it.
 TextureColorSpace GuessTextureColorSpace(const std::string& extensionLower);
@@ -182,23 +197,11 @@ public:
     static void SetGpuTranscodeTarget(TextureGpuTranscodeTarget target);
     static TextureGpuTranscodeTarget GetGpuTranscodeTarget();
 
-    /** The cooked artifacts a load of `sourceBytes` adopts, in order, with their normal-variance companions, and
-     * the cook plan that names them, which its decode takes as it is (TryLoadViaCook); empty without the import cook.
-     * The AssetIOService reads them next to the source, so the decode adopts an artifact without reading the disk. */
-    static AssetDecodeInputs ResolveCookDecodeInputs(const AssetRegistry& registry, const GUID& guid,
-                                                     const String& extensionLower,
-                                                     std::span<const uint8> sourceBytes);
-
-    /** The decode inputs of a cook hit, resolved before `source` is read: the plan keys the artifacts by the
-     * source's content hash, read through a fixed buffer. When the AssetIOService reads every file named, it
-     * does not read the source, and the decode adopts the artifact. Empty unless the import cook applies. */
-    static AssetDecodeInputs ResolveCookHitDecodeInputs(const AssetRegistry& registry, const GUID& guid,
-                                                        const std::filesystem::path& source);
-
-    /** The normal-variance companion beside the packaged `payload` when the texture's settings call for one
-     * (LoadPackagedTexture), so the AssetIOService reads it with the payload; empty otherwise. */
-    static AssetDecodeInputs ResolvePackagedDecodeInputs(const AssetRegistry& registry, const GUID& guid,
-                                                         const std::filesystem::path& payload);
+    /** The next batch of reads of a texture load (AssetParser::NextLoadStep), from the files read so far. A cook
+     * reads the source's digest (only its facts when they equal its record's), then the artifacts that digest keys,
+     * and the source only on a miss; the decode gets the artifacts it adopts and the cook plan that names them. */
+    static AssetLoadStep NextLoadStep(const AssetMetadata& metadata, AssetLoadState& state,
+                                      const AssetRegistry& registry);
 
     /**
      * @brief Load texture from file
@@ -258,7 +261,7 @@ public:
     /**
      * @brief Get raw pixel data
      */
-    const uint8* GetPixelData() const { return m_PixelData; }
+    const uint8* GetPixelData() const { return m_PixelData.get(); }
 
     /**
      * @brief Get data size in bytes
@@ -432,7 +435,7 @@ private:
 	    uint32 m_Channels;
 	    TextureFormat m_Format;
 	    TextureColorSpace m_ColorSpace;
-	    uint8* m_PixelData;
+	    std::unique_ptr<uint8[]> m_PixelData;
 	    uint64 m_DataSize;
 	    bool m_HasMipmaps;
 	    bool m_SwizzleBaked = false;

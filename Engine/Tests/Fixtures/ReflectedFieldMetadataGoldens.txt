@@ -35,6 +35,8 @@ GameEngine::Components::DDGIVolume addable=1 doNotSerialize=0
   ConvergedSolve type=4 offset=112 size=4 category=0 flags=0 enum=Continuous:0,Throttle:1, tooltip=What the solve does once the probe field has settled. Continuous (default, matching the reference library) keeps spending the full per-tick ray budget. Throttle drops to a small patrol budget once nearly every probe texel has been steady for its full history, and restores the full budget within a few ticks of a lighting or geometry change. Costs one tiny reduction dispatch and readback per tick while on; gives most of the solve's GPU time back on a static scene.
   Cascades type=4 offset=116 size=4 category=0 flags=0 enum=SingleGrid:0,Cascaded2:1:Cascaded (2), tooltip=How many probe grids to run. Single Grid is the coarse lattice alone. Cascaded (2) adds a second, finer grid covering a smaller region centered on this volume, for closer-range indirect detail — roughly double the trace/blend/upload cost. Cascaded is the default, matching the reference library.
   FineCascadeExtentFraction type=10 offset=120 size=4 category=0 flags=0 range=0.05..0.9 tooltip=Fraction of this volume's extents the fine cascade covers (e.g. 0.35 = a sub-box 35% the size, centered the same). Clamped 0.05-0.9. Smaller = denser probes in a smaller region.
+GameEngine::Components::GroundStreamingSource addable=1 doNotSerialize=0
+  Radius type=10 offset=0 size=4 category=0 flags=0 range=0..256 tooltip=Meters around the entity that keep their ground collision. 0 keeps about half a terrain page on every side (64 m at 1 sample per meter), so a radius up to that adds nothing. A large radius can need more pages than the terrain keeps for sources; the source then keeps only the ground around its place, and the log says so. The terrain uses at most 256 m.
 GameEngine::Components::LensFlareSource addable=1 doNotSerialize=0
   Flare type=18 offset=0 size=16 category=33 flags=0
   SunMode type=1 offset=16 size=1 category=0 flags=0 tooltip=For a directional light, project the flare from the light direction as an infinite sun source. Positional distance and source-angle falloff are ignored.
@@ -44,17 +46,18 @@ GameEngine::Components::LensFlareSource addable=1 doNotSerialize=0
   Occlude type=1 offset=44 size=1 category=0 flags=0 tooltip=Fade the flare when scene geometry covers the source (depth probe).
   MaxDistanceOverride type=10 offset=48 size=4 category=0 flags=0 range=0..1000 tooltip=When above zero, replaces the definition's max distance for this source (distance fade, size falloff, and cull range).
 GameEngine::Components::NavigationAgent addable=1 doNotSerialize=0
-  Surface type=19 offset=0 size=4 category=0 flags=0 tooltip=The entity whose Navigation Surface the agent walks. Empty: the only surface in the scene.
-  Speed type=10 offset=4 size=4 category=0 flags=0 range=0..inf tooltip=Meters per second at full speed.
-  Acceleration type=10 offset=8 size=4 category=0 flags=0 range=0..inf tooltip=Meters per second squared: how fast the agent reaches its speed and turns.
-  StoppingDistance type=10 offset=12 size=4 category=0 flags=0 range=0..inf tooltip=Meters. The agent counts a corner of its path as reached this close to it.
-  Radius type=10 offset=16 size=4 category=0 flags=0 range=0.01..inf tooltip=Meters. The agent's size for avoidance and for the cells it holds on a grid.
-  Height type=10 offset=20 size=4 category=0 flags=0 range=0.01..inf tooltip=Meters. How far above and below the agent a path looks for the surface.
-  SmoothPaths type=1 offset=24 size=1 category=0 flags=0 tooltip=Cut the corners of a grid path where the way between them is clear.
-  AvoidanceQuality type=6 offset=25 size=1 category=0 flags=0 range=0..3 tooltip=0 to 3. Higher looks at more ways around other agents and costs more.
-  SeparationWeight type=10 offset=28 size=4 category=0 flags=0 range=0..inf tooltip=How strongly the agent keeps apart from agents near it.
-  ReplanInterval type=10 offset=32 size=4 category=0 flags=0 range=0..inf tooltip=Seconds between solves of a path the agent walks, so it follows changes on the way. 0: solve once.
-  AgentId type=8 offset=36 size=4 category=0 flags=5
+  Surface type=19 offset=0 size=8 category=0 flags=0 tooltip=The entity whose Navigation Surface the agent walks. Empty: the only surface in the scene.
+  Speed type=10 offset=8 size=4 category=0 flags=0 range=0..inf tooltip=Meters per second at full speed.
+  Acceleration type=10 offset=12 size=4 category=0 flags=0 range=0..inf tooltip=Meters per second squared: how fast the agent reaches its speed and changes its direction.
+  TurnSpeed type=10 offset=16 size=4 category=0 flags=0 range=0..inf tooltip=Degrees per second. How fast the agent turns about up to face the way it moves. 0: navigation does not turn it.
+  StoppingDistance type=10 offset=20 size=4 category=0 flags=0 range=0..inf tooltip=Meters. The agent counts a corner of its path as reached this close to it.
+  Radius type=10 offset=24 size=4 category=0 flags=0 range=0.01..inf tooltip=Meters. The agent's size for avoidance and for the cells it holds on a grid.
+  Height type=10 offset=28 size=4 category=0 flags=0 range=0.01..inf tooltip=Meters. How far above and below the agent a path looks for the surface.
+  SmoothPaths type=1 offset=32 size=1 category=0 flags=0 tooltip=Cut the corners of a grid path where the way between them is clear.
+  AvoidanceQuality type=6 offset=33 size=1 category=0 flags=0 range=0..3 tooltip=0 to 3. Higher looks at more ways around other agents and costs more.
+  SeparationWeight type=10 offset=36 size=4 category=0 flags=0 range=0..inf tooltip=How strongly the agent keeps apart from agents near it.
+  ReplanInterval type=10 offset=40 size=4 category=0 flags=0 range=0..inf tooltip=Seconds between solves of a path the agent walks, so it follows changes on the way. 0: solve once.
+  AgentId type=8 offset=44 size=4 category=0 flags=5
 GameEngine::Components::NavigationSource addable=1 doNotSerialize=0
   Policy type=6 offset=0 size=1 category=0 flags=0 enum=Auto:0,Include:1,Exclude:2, tooltip=Whether the navigation bake reads this entity's mesh and the meshes of its children that set no policy of their own. Auto: when neither it nor a parent moves. Include: always, where it stands when the bake runs; a child that moves on its own needs its own Include. Exclude: never; colliders still bake.
 GameEngine::Components::NavigationSurface addable=1 doNotSerialize=0
@@ -75,7 +78,7 @@ GameEngine::Components::NavigationSurface addable=1 doNotSerialize=0
   OwnerWorldId type=9 offset=96 size=8 category=0 flags=5
   BakeRequested type=1 offset=104 size=1 category=0 flags=5
   BakePhase type=6 offset=105 size=1 category=0 flags=5 enum=NotBaked:0,Waiting:1,Baking:2,Baked:3,Failed:4,
-  BakeFailure type=6 offset=106 size=1 category=0 flags=5 enum=None:0,NoGeometry:1,SphericalTerrain:2,TooLarge:3,TileBuild:4,GridBuild:5,
+  BakeFailure type=6 offset=106 size=1 category=0 flags=5 enum=None:0,NoGeometry:1,SphericalTerrain:2,TooLarge:3,TileBuild:4,GridBuild:5,GeometryBuild:6,RefusedSettings:7,
   BakeWait type=6 offset=107 size=1 category=0 flags=5 enum=TerrainPage:0,TerrainData:1,Model:2,BakedData:3,SplineRecipes:4,
   SettingsChanged type=1 offset=108 size=1 category=0 flags=5
   MapHoldsBake type=1 offset=109 size=1 category=0 flags=5
@@ -91,8 +94,8 @@ GameEngine::Components::NavigationSurface addable=1 doNotSerialize=0
   TilesBuilt type=8 offset=156 size=4 category=0 flags=5
   BlockingTileX type=4 offset=160 size=4 category=0 flags=5
   BlockingTileZ type=4 offset=164 size=4 category=0 flags=5
-  BlockingPoint type=13 offset=168 size=12 category=0 flags=5
-  BlockingModel type=18 offset=180 size=16 category=3 flags=5
+  BlockingPoint type=23 offset=168 size=24 category=0 flags=5
+  BlockingModel type=18 offset=192 size=16 category=3 flags=5
 GameEngine::Components::OceanAlbedoSource addable=1 doNotSerialize=0
   ExtentX type=10 offset=0 size=4 category=0 flags=0 range=0..500
   ExtentZ type=10 offset=4 size=4 category=0 flags=0 range=0..500
@@ -112,27 +115,25 @@ GameEngine::Components::OceanClipSource addable=1 doNotSerialize=0
   Feather type=10 offset=12 size=4 category=0 flags=0 range=0..200
 GameEngine::Components::OceanDepthCacheSource addable=1 doNotSerialize=0
   UseWhenStale type=1 offset=0 size=1 category=0 flags=0
-  Path type=20 offset=1 size=260 category=0 flags=0
-  CacheAsset type=18 offset=261 size=16 category=23 flags=0
-  SourceRevision type=8 offset=280 size=4 category=0 flags=0
-  BakedRevision type=8 offset=284 size=4 category=0 flags=0
-  CacheRevision type=8 offset=288 size=4 category=0 flags=0
-  BakeWidth type=8 offset=292 size=4 category=0 flags=0
-  BakeHeight type=8 offset=296 size=4 category=0 flags=0
-  SourceLayers type=22 offset=300 size=4 category=0 flags=0
-  BakeOnlyMeshDepthContributors type=1 offset=304 size=1 category=0 flags=0
-  BakeLoadMissingAssets type=1 offset=305 size=1 category=0 flags=0
-  BakeIncludeDisabledRenderers type=1 offset=306 size=1 category=0 flags=0
-  BakeIncludeSkinnedMeshes type=1 offset=307 size=1 category=0 flags=0
-  BakeIncludeTerrainHeightfields type=1 offset=308 size=1 category=0 flags=0
-  BakeOriginX type=10 offset=312 size=4 category=0 flags=0 range=-1e+05..1e+05
-  BakeOriginZ type=10 offset=316 size=4 category=0 flags=0 range=-1e+05..1e+05
-  BakeSizeX type=10 offset=320 size=4 category=0 flags=0 range=1..1e+05
-  BakeSizeZ type=10 offset=324 size=4 category=0 flags=0 range=1..1e+05
-  BakeSeaLevel type=10 offset=328 size=4 category=0 flags=0 range=-10000..10000
-  BakeDeepWaterDepth type=10 offset=332 size=4 category=0 flags=0 range=1..1e+05
-  StreamRadius type=10 offset=336 size=4 category=0 flags=0 range=0..1e+05
-  StreamPriority type=8 offset=340 size=4 category=0 flags=0
+  CacheAsset type=18 offset=1 size=16 category=23 flags=0
+  SourceRevision type=8 offset=20 size=4 category=0 flags=0
+  BakedRevision type=8 offset=24 size=4 category=0 flags=0
+  BakeWidth type=8 offset=28 size=4 category=0 flags=0
+  BakeHeight type=8 offset=32 size=4 category=0 flags=0
+  SourceLayers type=22 offset=36 size=4 category=0 flags=0
+  BakeOnlyMeshDepthContributors type=1 offset=40 size=1 category=0 flags=0
+  BakeLoadMissingAssets type=1 offset=41 size=1 category=0 flags=0
+  BakeIncludeDisabledRenderers type=1 offset=42 size=1 category=0 flags=0
+  BakeIncludeSkinnedMeshes type=1 offset=43 size=1 category=0 flags=0
+  BakeIncludeTerrainHeightfields type=1 offset=44 size=1 category=0 flags=0
+  BakeOriginX type=10 offset=48 size=4 category=0 flags=0 range=-1e+05..1e+05
+  BakeOriginZ type=10 offset=52 size=4 category=0 flags=0 range=-1e+05..1e+05
+  BakeSizeX type=10 offset=56 size=4 category=0 flags=0 range=1..1e+05
+  BakeSizeZ type=10 offset=60 size=4 category=0 flags=0 range=1..1e+05
+  BakeSeaLevel type=10 offset=64 size=4 category=0 flags=0 range=-10000..10000
+  BakeDeepWaterDepth type=10 offset=68 size=4 category=0 flags=0 range=1..1e+05
+  StreamRadius type=10 offset=72 size=4 category=0 flags=0 range=0..1e+05
+  StreamPriority type=8 offset=76 size=4 category=0 flags=0
 GameEngine::Components::OceanDepthContributor addable=1 doNotSerialize=0
   ExtentX type=10 offset=0 size=4 category=0 flags=0 range=0..500
   ExtentZ type=10 offset=4 size=4 category=0 flags=0 range=0..500
@@ -165,6 +166,7 @@ GameEngine::Components::OceanPolygonWaterBody addable=1 doNotSerialize=0
   PointX type=10 offset=4 size=32 category=0 flags=0 range=-2000..2000
   PointZ type=10 offset=36 size=32 category=0 flags=0 range=-2000..2000
   ConfineSurface type=1 offset=68 size=1 category=0 flags=0
+  Drawn type=1 offset=69 size=1 category=0 flags=0 tooltip=Off hides this water from every view. Height queries, buoyancy and the ocean's bounds stay.
   ClipFeather type=10 offset=72 size=4 category=0 flags=0 range=0..200
   UnderwaterVolume type=1 offset=76 size=1 category=0 flags=0
   UnderwaterDepth type=10 offset=80 size=4 category=0 flags=0 range=0..500
@@ -344,7 +346,7 @@ GameEngine::Components::OceanSurface addable=1 doNotSerialize=0
   ClipSurface type=1 offset=514 size=1 category=0 flags=0 tooltip=Enables clip sources that cut holes or restore regions in the ocean surface.
   DefaultClippingState type=10 offset=516 size=4 category=0 flags=0 range=0..1 tooltip=Default clip value outside clip sources. 0 keeps water solid; 1 clips it away.
   Albedo type=1 offset=520 size=1 category=0 flags=0 tooltip=Enables albedo sources that paint color onto the water surface.
-  IntersectionFoamDepth type=10 offset=524 size=4 category=0 flags=0 range=0.01..10 tooltip=Screen-space depth range used to form foam where water meets opaque geometry.
+  IntersectionFoamDepth type=10 offset=524 size=4 category=0 flags=0 range=0.01..10 tooltip=Depth range in meters over which foam forms where water meets opaque geometry; where the line is thinner than a pixel, each pixel shows the line's average.
   IntersectionFoamStrength type=10 offset=528 size=4 category=0 flags=0 range=0..5 tooltip=Intensity multiplier for the foam where water meets geometry.
   FoamNormalStrength type=10 offset=532 size=4 category=0 flags=0 range=0..2 tooltip=Relief of textured foam. Zero keeps foam flat. Only used with a foam texture.
   FoamBubbleCoverage type=10 offset=536 size=4 category=0 flags=0 range=0..1 tooltip=Amount of submerged bubbles drawn under textured foam. Only used with a foam texture.
@@ -367,6 +369,7 @@ GameEngine::Components::OceanWaterBody addable=1 doNotSerialize=0
   ExtentX type=10 offset=0 size=4 category=0 flags=0 range=0..2000 tooltip=Half the body's width in meters along world X, measured from the entity origin; the water spans twice this.
   ExtentZ type=10 offset=4 size=4 category=0 flags=0 range=0..2000 tooltip=Half the body's length in meters along world Z, measured from the entity origin; the water spans twice this.
   ConfineSurface type=1 offset=8 size=1 category=0 flags=0 tooltip=Draw ocean water only inside this body. The coarsest clip level covers all authored water; nearer levels refine the shoreline.
+  Drawn type=1 offset=9 size=1 category=0 flags=0 tooltip=Off hides this water from every view. Height queries, buoyancy and the ocean's bounds stay.
   ClipFeather type=10 offset=12 size=4 category=0 flags=0 range=0..200
   UnderwaterVolume type=1 offset=16 size=1 category=0 flags=0
   UnderwaterDepth type=10 offset=20 size=4 category=0 flags=0 range=0..500

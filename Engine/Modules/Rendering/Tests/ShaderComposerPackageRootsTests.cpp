@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Materials/MaterialDocument.h"
@@ -19,13 +20,16 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "Source/Materials/Shader/ShaderSourceCache.h"
 #include "TestUtils.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace GameEngine;
@@ -634,3 +638,303 @@ TEST(ShaderComposerPackageRoots, EZTreeRealShadersComposeAndCompileFromPackageRo
     EXPECT_EQ(result.composedVertexSource.find("/Packages/"), std::string::npos);
 }
 #endif // EZTREE_PACKAGE_SHADERS_DIR
+
+namespace
+{
+// The exact text of a resolved path, with a known prefix spelled as a token so that a golden
+// holds on every machine. Not normalized: two spellings of one file are different answers.
+struct PrefixToken
+{
+    std::string Prefix;
+    const char* Token;
+};
+
+std::string Spelling(const fs::path& resolved, const std::vector<PrefixToken>& tokens)
+{
+    std::string text = resolved.generic_string();
+    for (const PrefixToken& token : tokens)
+    {
+        if (!token.Prefix.empty() && text.starts_with(token.Prefix))
+            return token.Token + text.substr(token.Prefix.size());
+    }
+    return text;
+}
+
+// A tree with a file under each kind of search root, and a context that searches them.
+struct ReferenceTree
+{
+    TempTree Tree{"ge_shader_reference_forms"};
+    fs::path MaterialDir = Tree.Root / "Material";
+    MaterialBuildContext Context{};
+
+    ReferenceTree()
+    {
+        Context.ProjectRoots = {Tree.Root / "Project"};
+        Context.PackageShaderDirs = {Tree.Root / "PkgA" / "Shaders", Tree.Root / "PkgB" / "Shaders"};
+        Context.AdapterShaderDir = Tree.Root / "Engine" / "Shaders";
+        WriteTextFile(MaterialDir / "Surfaces/local.glsl", "// material\n");
+        WriteTextFile(MaterialDir / "Surfaces/dup.glsl", "// material\n");
+        WriteTextFile(Tree.Root / "Project/Surfaces/project.glsl", "// project\n");
+        WriteTextFile(Tree.Root / "PkgA/Shaders/Surfaces/pkg.glsl", "// package a\n");
+        WriteTextFile(Tree.Root / "PkgB/Shaders/Surfaces/pkg.glsl", "// package b\n");
+        WriteTextFile(Tree.Root / "PkgB/Shaders/Surfaces/pkgb_only.glsl", "// package b\n");
+        WriteTextFile(Tree.Root / "Engine/Shaders/Surfaces/engine.glsl", "// engine\n");
+        WriteTextFile(Tree.Root / "Engine/Shaders/Surfaces/dup.glsl", "// engine\n");
+        WriteTextFile(Tree.Root / "Engine/Shaders/Surfaces/Mixed_Case.glsl", "// engine\n");
+        WriteTextFile(Tree.Root / "Engine/Other/keep.txt", "");
+        WriteTextFile(Tree.Root / "Shared/up.glsl", "// shared\n");
+    }
+};
+
+struct ReferenceRow
+{
+    std::string Reference;
+    fs::path MaterialDir;
+    const MaterialBuildContext* Context;
+    std::string Golden;
+};
+} // namespace
+
+// Each form a reference takes resolves to the exact text of its golden. The text is not
+// normalized: two spellings of one file are two answers.
+TEST(ShaderReferenceForms, EachFormResolvesToItsGoldenSpelling)
+{
+    ReferenceTree tree;
+    const fs::path& root = tree.Tree.Root;
+    const MaterialBuildContext& ctx = tree.Context;
+
+    // Roots spelled with dot segments: the search finds the files through them.
+    MaterialBuildContext dotted = ctx;
+    dotted.PackageShaderDirs = {root / "PkgA" / "." / "Shaders", root / "PkgB" / "Shaders"};
+    dotted.AdapterShaderDir = root / "Engine" / "Other" / ".." / "Shaders";
+
+    // A root relative to the working directory: the candidate is relative and takes its absolute
+    // form from the working directory.
+    const fs::path relativeRoot = root.lexically_relative(fs::current_path());
+    MaterialBuildContext relative{};
+    relative.AdapterShaderDir = relativeRoot / "Engine" / "Shaders";
+
+    // A wrong-case reference finds the engine file only where the volume folds case.
+    std::error_code ec;
+    const bool foldsCase = fs::exists(root / "ENGINE/SHADERS/SURFACES/MIXED_CASE.GLSL", ec);
+    // fs::absolute removes dot segments on Windows (GetFullPathNameW) and keeps them on macOS and Linux.
+    const bool absoluteNormalizes = fs::absolute(root / "x" / ".." / "y") == root / "y";
+
+    std::vector<ReferenceRow> rows{
+        {"Surfaces/local.glsl", tree.MaterialDir, &ctx, "<tree>/Material/Surfaces/local.glsl"},
+        {"Surfaces/dup.glsl", tree.MaterialDir, &ctx, "<tree>/Material/Surfaces/dup.glsl"},
+        {"Surfaces/dup.glsl", fs::path{}, &ctx, "<tree>/Engine/Shaders/Surfaces/dup.glsl"},
+        {"Surfaces/project.glsl", tree.MaterialDir, &ctx, "<tree>/Project/Surfaces/project.glsl"},
+        {"Surfaces/pkg.glsl", tree.MaterialDir, &ctx, "<tree>/PkgA/Shaders/Surfaces/pkg.glsl"},
+        {"Surfaces/pkgb_only.glsl", tree.MaterialDir, &ctx, "<tree>/PkgB/Shaders/Surfaces/pkgb_only.glsl"},
+        {"./Surfaces/../Surfaces/engine.glsl", tree.MaterialDir, &ctx, "<tree>/Engine/Shaders/Surfaces/engine.glsl"},
+        {"../Shared/up.glsl", tree.MaterialDir, &ctx, "<tree>/Shared/up.glsl"},
+        {"Surfaces/missing.glsl", tree.MaterialDir, &ctx, "<tree>/Material/Surfaces/missing.glsl"},
+        {"Surfaces/missing.glsl", fs::path{}, &ctx, "<tree>/Engine/Shaders/Surfaces/missing.glsl"},
+        {"./Surfaces/../missing.glsl", tree.MaterialDir, &ctx, "<tree>/Material/missing.glsl"},
+        {(root / "Engine/Shaders/Surfaces/engine.glsl").string(), tree.MaterialDir, &ctx,
+         "<tree>/Engine/Shaders/Surfaces/engine.glsl"},
+        {(root / "Engine/Other/../Shaders/Surfaces/engine.glsl").string(), tree.MaterialDir, &ctx,
+         absoluteNormalizes ? "<tree>/Engine/Shaders/Surfaces/engine.glsl"
+                            : "<tree>/Engine/Other/../Shaders/Surfaces/engine.glsl"},
+        {(root / "Nowhere/x.glsl").string(), tree.MaterialDir, &ctx, "<tree>/Nowhere/x.glsl"},
+        {"Surfaces/engine.glsl", fs::path{}, &dotted, "<tree>/Engine/Shaders/Surfaces/engine.glsl"},
+        {"Surfaces/pkg.glsl", fs::path{}, &dotted, "<tree>/PkgA/Shaders/Surfaces/pkg.glsl"},
+        {"surfaces/mixed_case.GLSL", tree.MaterialDir, &ctx,
+         foldsCase ? "<tree>/Engine/Shaders/surfaces/mixed_case.GLSL" : "<tree>/Material/surfaces/mixed_case.GLSL"},
+    };
+    // Empty where the temporary folder is on another drive than the working directory (Windows).
+    if (!relativeRoot.empty())
+    {
+        const std::string relativePrefix = absoluteNormalizes ? "<tree>" : "<cwd>/<rel>";
+        rows.push_back({"Surfaces/engine.glsl", fs::path{}, &relative, relativePrefix + "/Engine/Shaders/Surfaces/engine.glsl"});
+        rows.push_back(
+            {"Surfaces/local.glsl", relativeRoot / "Material", &relative, relativePrefix + "/Material/Surfaces/local.glsl"});
+    }
+    // A doubled separator, a trailing separator and an empty reference.
+    rows.push_back({"Surfaces//engine.glsl", tree.MaterialDir, &ctx, "<tree>/Engine/Shaders/Surfaces/engine.glsl"});
+    rows.push_back({(root / "Engine").string() + "//Shaders/Surfaces/engine.glsl", tree.MaterialDir, &ctx,
+                    absoluteNormalizes ? "<tree>/Engine/Shaders/Surfaces/engine.glsl"
+                                       : "<tree>/Engine//Shaders/Surfaces/engine.glsl"});
+    rows.push_back({"Surfaces/", tree.MaterialDir, &ctx, "<tree>/Material/Surfaces/"});
+    rows.push_back({"", tree.MaterialDir, &ctx, "<tree>/Material/"});
+    // The first package holds a file whose name differs from the reference only in case.
+    WriteTextFile(root / "PkgA/Shaders/Surfaces/Shadowed.glsl", "// package a\n");
+    WriteTextFile(root / "PkgB/Shaders/Surfaces/shadowed.glsl", "// package b\n");
+    rows.push_back({"Surfaces/shadowed.glsl", fs::path{}, &ctx,
+                    foldsCase ? "<tree>/PkgA/Shaders/Surfaces/shadowed.glsl"
+                              : "<tree>/PkgB/Shaders/Surfaces/shadowed.glsl"});
+    // A root reached through a directory link keeps the text of the link.
+    const fs::path linkRoot = root / "LinkToPkgB";
+    fs::create_directory_symlink(root / "PkgB" / "Shaders", linkRoot, ec);
+    MaterialBuildContext linked = ctx;
+    linked.PackageShaderDirs = {linkRoot};
+    if (!ec)
+        rows.push_back({"Surfaces/pkgb_only.glsl", fs::path{}, &linked, "<tree>/LinkToPkgB/Surfaces/pkgb_only.glsl"});
+
+    const std::vector<PrefixToken> tokens{{root.generic_string(), "<tree>"},
+                                          {(fs::current_path() / relativeRoot).generic_string(), "<cwd>/<rel>"}};
+    for (const ReferenceRow& row : rows)
+    {
+        const fs::path resolved = ShaderComposer::ResolveShaderReference(row.Reference, row.MaterialDir, *row.Context);
+        EXPECT_EQ(Spelling(resolved, tokens), row.Golden)
+            << row.Reference << " from '" << row.MaterialDir.generic_string() << "'";
+    }
+}
+
+// Contexts with the same number of roots but other roots, a context changed between two
+// resolves and a resolve on a new thread each search their own roots.
+TEST(ShaderReferenceForms, EachResolveSearchesTheRootsOfItsOwnContext)
+{
+    ReferenceTree tree;
+    const fs::path& root = tree.Tree.Root;
+    WriteTextFile(root / "Engine2/Shaders/Surfaces/engine.glsl", "// second engine\n");
+    MaterialBuildContext second = tree.Context;
+    second.AdapterShaderDir = root / "Engine2" / "Shaders";
+    const fs::path inFirst = root / "Engine/Shaders/Surfaces/engine.glsl";
+    const fs::path inSecond = root / "Engine2/Shaders/Surfaces/engine.glsl";
+    const std::string reference = "Surfaces/engine.glsl";
+
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(reference, {}, tree.Context), inFirst);
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(reference, {}, second), inSecond);
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(reference, {}, tree.Context), inFirst);
+
+    MaterialBuildContext changed = tree.Context;
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(reference, {}, changed), inFirst);
+    changed.AdapterShaderDir = second.AdapterShaderDir;
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(reference, {}, changed), inSecond);
+
+    // The same count of roots with the packages swapped, then with another project root.
+    const std::string inPackages = "Surfaces/pkg.glsl";
+    MaterialBuildContext swapped = tree.Context;
+    std::swap(swapped.PackageShaderDirs[0], swapped.PackageShaderDirs[1]);
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(inPackages, {}, tree.Context), root / "PkgA/Shaders" / inPackages);
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(inPackages, {}, swapped), root / "PkgB/Shaders" / inPackages);
+    WriteTextFile(root / "Project2" / inPackages, "// second project\n");
+    MaterialBuildContext otherProject = tree.Context;
+    otherProject.ProjectRoots = {root / "Project2"};
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(inPackages, {}, otherProject), root / "Project2" / inPackages);
+
+    fs::path onOtherThread;
+    std::thread worker([&] { onOtherThread = ShaderComposer::ResolveShaderReference(reference, {}, second); });
+    worker.join();
+    EXPECT_EQ(onOtherThread, inSecond);
+}
+
+#if defined(_WIN32)
+// On Windows the memo signature of a root that is not valid UTF-16 throws. A second resolve with
+// those roots throws again or searches them: it never answers from the roots of the resolve before.
+TEST(ShaderReferenceForms, AResolveAfterAFailedRootListSearchesItsOwnRoots)
+{
+    ReferenceTree tree;
+    const fs::path& root = tree.Tree.Root;
+    WriteTextFile(root / "Engine2/Shaders/Surfaces/engine.glsl", "// second engine\n");
+    std::wstring unpairedName = L"Pkg";
+    unpairedName.push_back(static_cast<wchar_t>(0xD800));
+    MaterialBuildContext unconvertible = tree.Context;
+    unconvertible.PackageShaderDirs = {root / unpairedName};
+    unconvertible.AdapterShaderDir = root / "Engine2" / "Shaders";
+    const std::string reference = "Surfaces/engine.glsl";
+
+    EXPECT_EQ(ShaderComposer::ResolveShaderReference(reference, {}, tree.Context),
+              root / "Engine/Shaders/Surfaces/engine.glsl");
+    EXPECT_ANY_THROW(ShaderComposer::ResolveShaderReference(reference, {}, unconvertible));
+    try
+    {
+        EXPECT_EQ(ShaderComposer::ResolveShaderReference(reference, {}, unconvertible),
+                  root / "Engine2/Shaders/Surfaces/engine.glsl");
+    }
+    catch (const std::exception&)
+    {
+        SUCCEED() << "the second resolve threw again";
+    }
+}
+#endif
+
+#if !defined(_WIN32)
+namespace
+{
+// The requests of one resolve of a held reference; the resolve must give `answer`.
+std::uint64_t ResolveRequests(const std::string& reference, const fs::path& dir, const MaterialBuildContext& ctx,
+                              const fs::path& answer)
+{
+    const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
+    const fs::path resolved = ShaderComposer::ResolveShaderReference(reference, dir, ctx);
+    const std::uint64_t requests = count.Count();
+    EXPECT_EQ(resolved, answer);
+    return requests;
+}
+
+// The requests of the cache's own lookup of a held reference (ShaderSourceCache::Resolve).
+std::uint64_t CacheLookupRequests(const std::string& reference, const fs::path& dir, const MaterialBuildContext& ctx)
+{
+    std::vector<fs::path> roots = ctx.ProjectRoots;
+    roots.insert(roots.end(), ctx.PackageShaderDirs.begin(), ctx.PackageShaderDirs.end());
+    roots.push_back(ctx.AdapterShaderDir);
+    const std::string signature = ShaderSourceCache::MakeRootsSignature(roots);
+    const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
+    const ShaderSourceCache::ResolutionPtr resolution =
+        ShaderSourceCache::Get().Resolve(dir, roots, signature, reference);
+    const std::uint64_t requests = count.Count();
+    EXPECT_NE(resolution, nullptr);
+    return requests;
+}
+
+// A resolve whose answer the cache holds asks for memory only for the cache's lookup and the
+// path it returns.
+void ExpectHeldReferenceRequests()
+{
+    // Roots, a directory and a reference longer than the small-string capacity, as a project's are.
+    TempTree tree("ge_shader_reference_requests");
+    MaterialBuildContext ctx{};
+    ctx.ProjectRoots = {tree.Root / "ProjectWithALongName" / "Assets"};
+    ctx.PackageShaderDirs = {tree.Root / "Packages" / "package_number_0" / "Shaders",
+                             tree.Root / "Packages" / "package_number_1" / "Shaders"};
+    ctx.AdapterShaderDir = tree.Root / "Engine" / "Shaders";
+    const std::string reference = "Surfaces/a_surface_with_a_long_name.glsl";
+    WriteTextFile(ctx.AdapterShaderDir / reference, "// surface\n");
+    const fs::path materialDir = tree.Root / "Materials" / "AMaterialWithALongName";
+    fs::create_directories(materialDir);
+
+    // The first resolves probe the files; the cache holds their answers. The first surface
+    // resolve of the process also makes its held default surface name.
+    const fs::path answer = ShaderComposer::ResolveShaderReference(reference, fs::path{}, ctx);
+    ASSERT_EQ(answer, ctx.AdapterShaderDir / reference);
+    ASSERT_EQ(ShaderComposer::ResolveShaderReference(reference, materialDir, ctx), answer);
+    ASSERT_EQ(ShaderComposer::ResolveSurfaceShaderPath(reference, fs::path{}, ctx), answer);
+
+    const std::uint64_t known = ResolveRequests(reference, fs::path{}, ctx, answer);
+    const std::uint64_t again = ResolveRequests(reference, fs::path{}, ctx, answer);
+    const std::uint64_t withDirectory = ResolveRequests(reference, materialDir, ctx, answer);
+    std::uint64_t surface = 0;
+    {
+        const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
+        const fs::path resolved = ShaderComposer::ResolveSurfaceShaderPath(reference, fs::path{}, ctx);
+        surface = count.Count();
+        EXPECT_EQ(resolved, answer);
+    }
+    const std::uint64_t lookup = CacheLookupRequests(reference, fs::path{}, ctx);
+    const std::uint64_t lookupWithDirectory = CacheLookupRequests(reference, materialDir, ctx);
+    constexpr std::uint64_t kReturnedPath = 1;
+    EXPECT_EQ(known, lookup + kReturnedPath) << "a held reference";
+    EXPECT_EQ(again, lookup + kReturnedPath) << "the same reference again";
+    EXPECT_EQ(withDirectory, lookupWithDirectory + kReturnedPath) << "a held reference from a material directory";
+    EXPECT_EQ(surface, lookup + kReturnedPath) << "an authored surface";
+    ::testing::Test::RecordProperty("RequestsHeld", std::to_string(known));
+    ::testing::Test::RecordProperty("RequestsAgain", std::to_string(again));
+    ::testing::Test::RecordProperty("RequestsWithDirectory", std::to_string(withDirectory));
+    ::testing::Test::RecordProperty("RequestsSurface", std::to_string(surface));
+    ::testing::Test::RecordProperty("CacheLookup", std::to_string(lookup));
+    ::testing::Test::RecordProperty("CacheLookupWithDirectory", std::to_string(lookupWithDirectory));
+}
+} // namespace
+#endif
+
+TEST(ShaderReferenceRequests, AHeldReferenceAsksOnlyForTheCacheLookupAndThePathItReturns)
+{
+#if !defined(_WIN32)
+    ExpectHeldReferenceRequests();
+#else
+    GTEST_SKIP() << "On Windows the answer keeps the spelling of fs::absolute, which asks for its own buffers.";
+#endif
+}

@@ -8,7 +8,6 @@
 #include "TerrainGrass/TerrainGrassClamps.h"
 
 #include <cctype>
-#include <cstdio>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -17,13 +16,6 @@ namespace GameEngine::Scene
 {
 namespace
 {
-
-static std::string FormatFloat(float v)
-{
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
-    return buf;
-}
 
 static void SerializeGuid(std::vector<std::string>& outLines,
                           std::string_view property,
@@ -56,52 +48,6 @@ static bool ParseGuid(std::string_view value, GUID& outGuid, std::string* outErr
 
     outGuid = guidText.empty() ? GUID::Null() : GUID(guidText);
     return true;
-}
-
-static bool ParseF32(std::string_view value, float32& out, std::string* outError)
-{
-    SceneValue v{};
-    if (!ParseValue(value, v, outError))
-        return false;
-    if (v.Kind == SceneValueKind::Float)
-    {
-        out = static_cast<float32>(v.FloatValue);
-        return true;
-    }
-    if (v.Kind == SceneValueKind::Int)
-    {
-        out = static_cast<float32>(v.IntValue);
-        return true;
-    }
-    if (outError)
-        *outError = "Expected a numeric value";
-    return false;
-}
-
-static bool ParseU32(std::string_view value, uint32& out, std::string* outError)
-{
-    SceneValue v{};
-    if (!ParseValue(value, v, outError))
-        return false;
-    if (v.Kind == SceneValueKind::Int)
-    {
-        if (v.IntValue < 0 || v.IntValue > 0xFFFFFFFFll)
-        {
-            if (outError)
-                *outError = "Value out of range for uint32";
-            return false;
-        }
-        out = static_cast<uint32>(v.IntValue);
-        return true;
-    }
-    if (v.Kind == SceneValueKind::Float)
-    {
-        out = static_cast<uint32>(v.FloatValue);
-        return true;
-    }
-    if (outError)
-        *outError = "Expected an integer value";
-    return false;
 }
 
 static bool ParseBool(std::string_view value, bool& out, std::string* outError)
@@ -254,65 +200,64 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainGrass c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainGrass>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainGrass>(entity));
 
         if (property == "rendermode") { if (!ParseRenderMode(value, c.RenderMode, outError)) return false; }
         else if (property == "preset") { if (!ParsePreset(value, c.Preset, outError)) return false; }
-        else if (property == "bladespersquaremeter") { if (!ParseF32(value, c.BladesPerSquareMeter, outError)) return false; }
-        else if (property == "range") { if (!ParseF32(value, c.Range, outError)) return false; }
-        else if (property == "densityfalloff") { if (!ParseF32(value, c.DensityFalloff, outError)) return false; }
-        else if (property == "farthinning") { if (!ParseF32(value, c.FarThinning, outError)) return false; }
-        else if (property == "placementseed") { if (!ParseF32(value, c.PlacementSeed, outError)) return false; }
-        else if (property == "clumpsize") { if (!ParseF32(value, c.ClumpSize, outError)) return false; }
-        else if (property == "clumpheightvariance") { if (!ParseF32(value, c.ClumpHeightVariance, outError)) return false; }
-        else if (property == "clumpalignment") { if (!ParseF32(value, c.ClumpAlignment, outError)) return false; }
-        else if (property == "clumptaper") { if (!ParseF32(value, c.ClumpTaper, outError)) return false; }
-        else if (property == "bladeheight") { if (!ParseF32(value, c.BladeHeight, outError)) return false; }
-        else if (property == "bladewidth") { if (!ParseF32(value, c.BladeWidth, outError)) return false; }
-        else if (property == "bladetilt") { if (!ParseF32(value, c.BladeTilt, outError)) return false; }
-        else if (property == "bladebend") { if (!ParseF32(value, c.BladeBend, outError)) return false; }
-        else if (property == "bladetwist") { if (!ParseF32(value, c.BladeTwist, outError)) return false; }
-        else if (property == "bladetaperstart") { if (!ParseF32(value, c.BladeTaperStart, outError)) return false; }
-        else if (property == "tuftfan") { if (!ParseF32(value, c.TuftFan, outError)) return false; }
-        else if (property == "bladesegments") { if (!ParseU32(value, c.BladeSegments, outError)) return false; }
-        else if (property == "randomscale") { if (!ParseF32(value, c.RandomScale, outError)) return false; }
-        else if (property == "layerindex") { if (!ParseU32(value, c.LayerIndex, outError)) return false; }
-        else if (property == "maskthreshold") { if (!ParseF32(value, c.MaskThreshold, outError)) return false; }
-        else if (property == "winddirection") { if (!ParseF32(value, c.WindDirection, outError)) return false; }
-        else if (property == "windgustspeed") { if (!ParseF32(value, c.WindGustSpeed, outError)) return false; }
-        else if (property == "windgustscale") { if (!ParseF32(value, c.WindGustScale, outError)) return false; }
-        else if (property == "windstrength") { if (!ParseF32(value, c.WindStrength, outError)) return false; }
-        else if (property == "windrestinglean") { if (!ParseF32(value, c.WindRestingLean, outError)) return false; }
-        else if (property == "windflutteramount") { if (!ParseF32(value, c.WindFlutterAmount, outError)) return false; }
-        else if (property == "windflutterspeed") { if (!ParseF32(value, c.WindFlutterSpeed, outError)) return false; }
-        else if (property == "windseed") { if (!ParseF32(value, c.WindSeed, outError)) return false; }
-        else if (property == "brightness") { if (!ParseF32(value, c.Brightness, outError)) return false; }
-        else if (property == "randombrightness") { if (!ParseF32(value, c.RandomBrightness, outError)) return false; }
-        else if (property == "huevariation") { if (!ParseF32(value, c.HueVariation, outError)) return false; }
-        else if (property == "rootfadestart") { if (!ParseF32(value, c.RootFadeStart, outError)) return false; }
-        else if (property == "rootfadeend") { if (!ParseF32(value, c.RootFadeEnd, outError)) return false; }
-        else if (property == "groundingstrength") { if (!ParseF32(value, c.GroundingStrength, outError)) return false; }
-        else if (property == "groundtintheight") { if (!ParseF32(value, c.GroundTintHeight, outError)) return false; }
-        else if (property == "canopyshade") { if (!ParseF32(value, c.CanopyShade, outError)) return false; }
-        else if (property == "grounddarkening") { if (!ParseF32(value, c.GroundDarkening, outError)) return false; }
-        else if (property == "translucency") { if (!ParseF32(value, c.Translucency, outError)) return false; }
+        else if (property == "bladespersquaremeter") { if (!ParseFiniteFloat(value, c.BladesPerSquareMeter, outError)) return false; }
+        else if (property == "range") { if (!ParseFiniteFloat(value, c.Range, outError)) return false; }
+        else if (property == "densityfalloff") { if (!ParseFiniteFloat(value, c.DensityFalloff, outError)) return false; }
+        else if (property == "farthinning") { if (!ParseFiniteFloat(value, c.FarThinning, outError)) return false; }
+        else if (property == "placementseed") { if (!ParseFloat(value, c.PlacementSeed, outError)) return false; }
+        else if (property == "clumpsize") { if (!ParseFiniteFloat(value, c.ClumpSize, outError)) return false; }
+        else if (property == "clumpheightvariance") { if (!ParseFiniteFloat(value, c.ClumpHeightVariance, outError)) return false; }
+        else if (property == "clumpalignment") { if (!ParseFiniteFloat(value, c.ClumpAlignment, outError)) return false; }
+        else if (property == "clumptaper") { if (!ParseFiniteFloat(value, c.ClumpTaper, outError)) return false; }
+        else if (property == "bladeheight") { if (!ParseFiniteFloat(value, c.BladeHeight, outError)) return false; }
+        else if (property == "bladewidth") { if (!ParseFiniteFloat(value, c.BladeWidth, outError)) return false; }
+        else if (property == "bladetilt") { if (!ParseFiniteFloat(value, c.BladeTilt, outError)) return false; }
+        else if (property == "bladebend") { if (!ParseFiniteFloat(value, c.BladeBend, outError)) return false; }
+        else if (property == "bladetwist") { if (!ParseFiniteFloat(value, c.BladeTwist, outError)) return false; }
+        else if (property == "bladetaperstart") { if (!ParseFiniteFloat(value, c.BladeTaperStart, outError)) return false; }
+        else if (property == "tuftfan") { if (!ParseFiniteFloat(value, c.TuftFan, outError)) return false; }
+        else if (property == "bladesegments") { if (!ParseInteger(value, c.BladeSegments, outError)) return false; }
+        else if (property == "randomscale") { if (!ParseFiniteFloat(value, c.RandomScale, outError)) return false; }
+        else if (property == "layerindex") { if (!ParseInteger(value, c.LayerIndex, outError)) return false; }
+        else if (property == "maskthreshold") { if (!ParseFiniteFloat(value, c.MaskThreshold, outError)) return false; }
+        else if (property == "winddirection") { if (!ParseFloat(value, c.WindDirection, outError)) return false; }
+        else if (property == "windgustspeed") { if (!ParseFiniteFloat(value, c.WindGustSpeed, outError)) return false; }
+        else if (property == "windgustscale") { if (!ParseFiniteFloat(value, c.WindGustScale, outError)) return false; }
+        else if (property == "windstrength") { if (!ParseFiniteFloat(value, c.WindStrength, outError)) return false; }
+        else if (property == "windrestinglean") { if (!ParseFloat(value, c.WindRestingLean, outError)) return false; }
+        else if (property == "windflutteramount") { if (!ParseFiniteFloat(value, c.WindFlutterAmount, outError)) return false; }
+        else if (property == "windflutterspeed") { if (!ParseFiniteFloat(value, c.WindFlutterSpeed, outError)) return false; }
+        else if (property == "windseed") { if (!ParseFloat(value, c.WindSeed, outError)) return false; }
+        else if (property == "brightness") { if (!ParseFiniteFloat(value, c.Brightness, outError)) return false; }
+        else if (property == "randombrightness") { if (!ParseFiniteFloat(value, c.RandomBrightness, outError)) return false; }
+        else if (property == "huevariation") { if (!ParseFiniteFloat(value, c.HueVariation, outError)) return false; }
+        else if (property == "rootfadestart") { if (!ParseFiniteFloat(value, c.RootFadeStart, outError)) return false; }
+        else if (property == "rootfadeend") { if (!ParseFiniteFloat(value, c.RootFadeEnd, outError)) return false; }
+        else if (property == "groundingstrength") { if (!ParseFiniteFloat(value, c.GroundingStrength, outError)) return false; }
+        else if (property == "groundtintheight") { if (!ParseFiniteFloat(value, c.GroundTintHeight, outError)) return false; }
+        else if (property == "canopyshade") { if (!ParseFiniteFloat(value, c.CanopyShade, outError)) return false; }
+        else if (property == "grounddarkening") { if (!ParseFiniteFloat(value, c.GroundDarkening, outError)) return false; }
+        else if (property == "translucency") { if (!ParseFiniteFloat(value, c.Translucency, outError)) return false; }
         else if (property == "texturegrass") { if (!ParseBool(value, c.TextureGrass, outError)) return false; }
-        else if (property == "texturecardspersquaremeter") { if (!ParseF32(value, c.TextureCardsPerSquareMeter, outError)) return false; }
-        else if (property == "texturesize") { if (!ParseF32(value, c.TextureSize, outError)) return false; }
+        else if (property == "texturecardspersquaremeter") { if (!ParseFiniteFloat(value, c.TextureCardsPerSquareMeter, outError)) return false; }
+        else if (property == "texturesize") { if (!ParseFiniteFloat(value, c.TextureSize, outError)) return false; }
         else if (property == "usesplatrootcolor") { if (!ParseBool(value, c.UseSplatRootColor, outError)) return false; }
-        else if (property == "rootcolor") { if (!ParseU32(value, c.RootColor, outError)) return false; }
-        else if (property == "tipcolor") { if (!ParseU32(value, c.TipColor, outError)) return false; }
-        else if (property == "backlightcolor") { if (!ParseU32(value, c.BacklightColor, outError)) return false; }
-        else if (property == "soilcolor") { if (!ParseU32(value, c.SoilColor, outError)) return false; }
+        else if (property == "rootcolor") { if (!ParseInteger(value, c.RootColor, outError)) return false; }
+        else if (property == "tipcolor") { if (!ParseInteger(value, c.TipColor, outError)) return false; }
+        else if (property == "backlightcolor") { if (!ParseInteger(value, c.BacklightColor, outError)) return false; }
+        else if (property == "soilcolor") { if (!ParseInteger(value, c.SoilColor, outError)) return false; }
         else if (property == "albedotexture") { GUID g{}; if (!ParseGuid(value, g, outError)) return false; c.AlbedoTextureAssetGuid.Set(g); }
         else if (property == "alphatexture") { GUID g{}; if (!ParseGuid(value, g, outError)) return false; c.AlphaTextureAssetGuid.Set(g); }
         else if (property == "normaltexture") { GUID g{}; if (!ParseGuid(value, g, outError)) return false; c.NormalTextureAssetGuid.Set(g); }
-        else if (property == "atlascolumns") { if (!ParseU32(value, c.AtlasColumns, outError)) return false; }
-        else if (property == "atlasrows") { if (!ParseU32(value, c.AtlasRows, outError)) return false; }
-        else if (property == "atlastilecount") { if (!ParseU32(value, c.AtlasTileCount, outError)) return false; }
-        else if (property == "alphacutoff") { if (!ParseF32(value, c.AlphaCutoff, outError)) return false; }
-        else if (property == "normalstrength") { if (!ParseF32(value, c.NormalStrength, outError)) return false; }
+        else if (property == "atlascolumns") { if (!ParseInteger(value, c.AtlasColumns, outError)) return false; }
+        else if (property == "atlasrows") { if (!ParseInteger(value, c.AtlasRows, outError)) return false; }
+        else if (property == "atlastilecount") { if (!ParseInteger(value, c.AtlasTileCount, outError)) return false; }
+        else if (property == "alphacutoff") { if (!ParseFiniteFloat(value, c.AlphaCutoff, outError)) return false; }
+        else if (property == "normalstrength") { if (!ParseFiniteFloat(value, c.NormalStrength, outError)) return false; }
         else
         {
             return ReportUnknownField(ctx, GetComponentName(), property, outError);

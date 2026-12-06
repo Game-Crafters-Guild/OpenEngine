@@ -93,49 +93,57 @@ TEST(TerrainSizingNotice, DetailIsQuotedInMetersPerSample)
                          "2 m per sample"));
 }
 
+// A terrain whose height pyramid is pinned whole has every page loaded: all of it is at full detail, with no
+// coarse fallback.
 TEST(TerrainSizingNotice, AFullyResidentTerrainSaysAllOfItIsAtFullDetail)
+{
+    const TerrainSizingPlan plan = DeriveTerrainSizingPlan(512.0f, 512.0f, 1.0f);
+    const std::string text = DescribeTerrainResidency(plan);
+
+    ASSERT_TRUE(plan.FullyResident());
+    ASSERT_EQ(plan.PinnedHeightPages, plan.HeightPages) << "this platform streams the pyramid";
+    EXPECT_TRUE(Contains(text, "full detail")) << text;
+    EXPECT_TRUE(Contains(text, "MiB")) << text;
+    EXPECT_FALSE(Contains(text, "coarse heights")) << text;
+}
+
+// A 2048 m terrain at 1 sample per meter holds its whole texture, but its 341-page pyramid streams past the
+// desktop's 128-page pin cap: the notice names the coarse heights and does not also claim full detail.
+TEST(TerrainSizingNotice, ATerrainWhosePyramidStreamsDoesNotClaimFullDetail)
 {
     const TerrainSizingPlan plan = DeriveTerrainSizingPlan(2048.0f, 2048.0f, 1.0f);
     const std::string text = DescribeTerrainResidency(plan);
 
-    ASSERT_TRUE(plan.FullyResident());
-    EXPECT_TRUE(Contains(text, "full detail")) << text;
-    EXPECT_TRUE(Contains(text, "MiB")) << text;
-    EXPECT_FALSE(Contains(text, "falls back")) << text;
+    ASSERT_LT(plan.PinnedHeightPages, plan.HeightPages) << "this platform pins the whole pyramid";
+    RecordProperty("notice", text);
+    EXPECT_TRUE(Contains(text, "coarse heights kept in GPU memory")) << text;
+    EXPECT_FALSE(Contains(text, "full detail")) << text;
 }
 
 // Engaging the atlas is NOT the same thing as losing detail. One metre past the unified ceiling
-// (4097 m at 2 samples/m) the slot budget still covers all 81 tiles, so the terrain streams but
-// nothing is coarse — and the notice must not tell the author their distant ground reads smooth
-// when there is no far field at all.
-TEST(TerrainSizingNotice, AFullyResidentAtlasDoesNotClaimAnythingFallsBack)
+// (4097 m at 2 samples/m) the slot budget still covers all 81 tiles, so the notice states every
+// tile and no window of a subset. Its pyramid streams, so it does not claim full detail.
+TEST(TerrainSizingNotice, AFullyResidentAtlasStatesEveryTileAndNoWindow)
 {
     const TerrainSizingPlan plan = DeriveTerrainSizingPlan(4097.0f, 4097.0f, 2.0f);
     const std::string text = DescribeTerrainResidency(plan);
 
     ASSERT_EQ(plan.Source, TerrainHeightSource::Atlas) << "one metre past the ceiling";
     ASSERT_TRUE(plan.FullyResident()) << "81 tiles, 81 slots";
-
-    // Assert the CONTRADICTION is absent, not the bare phrase "falls back": the correct wording
-    // legitimately contains those two words as a negation ("Nothing falls back to the coarse
-    // field"), so a substring test on them fails for the same reason it would pass.
-    EXPECT_FALSE(Contains(text, "Beyond the window"))
-        << "there is no outside at this size — " << text;
-    EXPECT_FALSE(Contains(text, "reads smooth rather than detailed")) << text;
+    ASSERT_LT(plan.PinnedHeightPages, plan.HeightPages) << "this platform pins the whole pyramid";
     EXPECT_TRUE(Contains(text, "all 81 tiles")) << text;
-    EXPECT_TRUE(Contains(text, "Nothing falls back")) << text;
+    EXPECT_FALSE(Contains(text, "full detail")) << text;
+    EXPECT_FALSE(Contains(text, "window")) << "there is no outside at this size: " << text;
 
-    // CONTROL: the partially-resident wording must still say the opposite, or the assertions
-    // above would hold for a notice that simply never mentions the far field.
-    const std::string island =
-        DescribeTerrainResidency(DeriveTerrainSizingPlan(8192.0f, 8192.0f, 2.0f));
-    EXPECT_TRUE(Contains(island, "Beyond the window")) << island;
-    EXPECT_FALSE(Contains(island, "Nothing falls back")) << island;
+    // CONTROL: the partially-resident wording states its window, or the assertion above would hold
+    // for a notice that never mentions one.
+    const std::string island = DescribeTerrainResidency(DeriveTerrainSizingPlan(8192.0f, 8192.0f, 2.0f));
+    EXPECT_TRUE(Contains(island, "window")) << island;
 }
 
-// THE CALL the notice exists to surface: past the unified ceiling most of an island is coarse,
-// and the author has to know that before they commit to the size.
-TEST(TerrainSizingNotice, AnIslandScaleTerrainStatesTheCoarseFarFieldItFallsBackTo)
+// THE CALL the notice exists to surface: past the unified ceiling most of an island streams, and the
+// author has to know what it shows where no finer page is loaded before they commit to the size.
+TEST(TerrainSizingNotice, AnIslandScaleTerrainStatesThePinnedPagesItFallsBackTo)
 {
     const TerrainSizingPlan plan = DeriveTerrainSizingPlan(8192.0f, 8192.0f, 2.0f);
     const std::string text = DescribeTerrainResidency(plan);
@@ -143,10 +151,22 @@ TEST(TerrainSizingNotice, AnIslandScaleTerrainStatesTheCoarseFarFieldItFallsBack
     ASSERT_EQ(plan.Source, TerrainHeightSource::Atlas);
     ASSERT_FALSE(plan.FullyResident());
     EXPECT_TRUE(Contains(text, "of 256 tiles")) << text;
-    EXPECT_TRUE(Contains(text, "falls back")) << text;
-    // 8192 m over a 128-texel coarse field spanning the whole terrain = 8192/127.
-    EXPECT_TRUE(Contains(text, "64.5 m per texel"))
+    EXPECT_FALSE(Contains(text, "full detail")) << text;
+    // A 0.5 m pyramid pins level 5 and the levels above it: 0.5 x 2^5 = 16 m.
+    EXPECT_TRUE(Contains(text, "one sample every 16 m"))
         << "the far-field density must be stated as a number, not implied: " << text;
+}
+
+// Issue 2971: the notice states the far field the terrain draws, its pinned height pages, by the terrain's own
+// sides: 16 m per sample for a 16 km by 1 km terrain at 4 samples per meter, not the 126 m of a square field
+// over its longer side.
+TEST(TerrainSizingNotice, ALongNarrowTerrainStatesThePinnedPagesOfItsOwnSides)
+{
+    const std::string text = DescribeTerrainResidency(DeriveTerrainSizingPlan(16000.0f, 1000.0f, 4.0f));
+
+    RecordProperty("notice", text);
+    EXPECT_TRUE(Contains(text, "one sample every 16 m, in 1.0 MiB")) << text;
+    EXPECT_FALSE(Contains(text, "126")) << text;
 }
 
 TEST(TerrainSizingNotice, ADegenerateTerrainProducesNoWordingRatherThanNonsense)

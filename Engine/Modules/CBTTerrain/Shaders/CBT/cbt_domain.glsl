@@ -109,10 +109,9 @@ void CBT_SphereRootCorners(uint rootIndex, out vec3 c0, out vec3 c1, out vec3 c2
 // below 2^40). The CBTKernelWideVectorOps test (CBTTerrainTests) fails on any such op in the
 // compiled blobs.
 #if defined(CBT_DECODE_INT64) || defined(CBT_DECODE_INT32)
-vec2 CBT_PlanarBaryToUV(uint rootIndex, CBT_BVEC3 bary, float invScale)
+// The exact unit-square numerators of a planar corner: uv = (numU, numV) / 2^numSubdiv.
+void CBT_PlanarBaryToNumerators(uint rootIndex, CBT_BVEC3 bary, out CBT_BINT numU, out CBT_BINT numV)
 {
-    CBT_BINT numU;
-    CBT_BINT numV;
     if ((rootIndex & 1u) == 0u)
     {
         numU = bary.x;
@@ -123,6 +122,13 @@ vec2 CBT_PlanarBaryToUV(uint rootIndex, CBT_BVEC3 bary, float invScale)
         numU = bary.y + bary.z;
         numV = bary.x + bary.y;
     }
+}
+
+vec2 CBT_PlanarBaryToUV(uint rootIndex, CBT_BVEC3 bary, float invScale)
+{
+    CBT_BINT numU;
+    CBT_BINT numV;
+    CBT_PlanarBaryToNumerators(rootIndex, bary, numU, numV);
     return vec2(float(numU) * invScale, float(numV) * invScale);
 }
 #endif // CBT_DECODE_INT64 || CBT_DECODE_INT32
@@ -263,10 +269,8 @@ vec2 CBT_FaceUVFromCube(uint face, vec3 cubePos)
     return vec2(uu > 0.0 ? dot(rel, du) / uu : 0.0, vv > 0.0 ? dot(rel, dv) / vv : 0.0);
 }
 
-// World direction -> the cube face it projects onto (dominant axis) + face-local UV. Mirror
-// of WorldDirToFaceUV (CBTSphereFaceMap.h): the fragment self-derives (face, uv) from
-// normalize(positionWS) so it can sample the sculpt atlas by DIRECTION (seam-free — two
-// pixels straddling a cube edge sample the same directions). face = axis*2 + (positive?0:1).
+// Direction from the planet's center -> cube face (dominant axis; face = axis*2 + (positive?0:1)) and face-local
+// UV. Mirror of WorldDirToFaceUV (CBTSphereFaceMap.h): sampling by direction keeps a cube edge seam-free.
 void CBT_WorldDirToFaceUV(vec3 d, out uint face, out vec2 uv)
 {
     vec3 ad = abs(d);

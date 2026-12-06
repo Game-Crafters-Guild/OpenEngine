@@ -2,13 +2,16 @@
 
 #include "ECS/ECS.h"
 #include "ECS/ModuleRegistration.h"
+#include "Mathematics/Vector2.h"
 #include "PluginAPI/EnginePlugin.h"
 #include "Platform/ContextMenu.h"
 #include "Rendering/Core/Handle.h"
+#include "Types/FlatMap.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +25,7 @@ class UIElement;
 namespace GameEngine::Editor
 {
 class EditorChangeNotifications;
+class EditorModuleRegistries;
 class UndoRedoService;
 
 struct HierarchyContextMenuContext
@@ -65,8 +69,8 @@ struct SelectionMaskPart
     bool AllowSkinning = false;
     Rendering::TextureHandle AlphaTexture{}; // valid handle enables alpha-tested masking
     float AlphaCutoff = 0.5f;
-    float UvScale[2] = {1.0f, 1.0f};
-    float UvOffset[2] = {0.0f, 0.0f};
+    Mathematics::Vector2 UvScale{1.0f, 1.0f};
+    Mathematics::Vector2 UvOffset{0.0f, 0.0f};
     float WindStrength[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float WindParams[4] = {0.0f, 1.0f, 1.0f, 0.0f};
     float WindSeed = 0.0f;
@@ -141,13 +145,21 @@ public:
     void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
 
 private:
+    friend class EditorModuleRegistries;
+
     EditorPluginRegistry() = default;
+
+    /// Drops every plugin stamped with `{moduleId, generation}` before an aborted module image is
+    /// unmapped, without calling virtual methods on the dropped plugin. Returns the count purged.
+    std::size_t PurgeModulePlugins(std::string_view moduleId, std::uint64_t generation);
 
     // Registration + the module stamp active when it was made (mirrors
     // Plugins::EnginePluginRegistry::Entry).
     struct Entry
     {
         IEditorPlugin* Plugin = nullptr;
+        // Copied at registration: a purge reads the id without a call into the plugin.
+        std::string PluginId;
         ECS::ModuleRegistrationStamp Module;
     };
 
@@ -159,7 +171,7 @@ private:
     // enabled-and-contributing list the per-entity outline dispatch iterates.
     // mutable: filled lazily from const accessors on the main thread — the
     // same single-thread contract as registration.
-    mutable std::map<std::string, bool, std::less<>> m_EnabledCache;
+    mutable FlatMap<std::string, bool> m_EnabledCache;
     mutable std::vector<IEditorPlugin*> m_MaskContributors;
     mutable bool m_MaskContributorsDirty = true;
     // Editor-kind package modules load after the editor's one-time inspector

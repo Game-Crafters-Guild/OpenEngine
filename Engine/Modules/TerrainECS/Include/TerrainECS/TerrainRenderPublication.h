@@ -59,7 +59,7 @@ inline uint32 CountLiveTerrains(ECS::World& world)
 inline uint64 DrawOrderKey(const Components::Terrain& terrain, ECS::EntityHandle entity)
 {
     const uint64 frame = terrain.DrawOrderFrame != 0 ? terrain.DrawOrderFrame : std::numeric_limits<uint32>::max();
-    return (frame << 32) | entity.index;
+    return (frame << 32) | entity.Index;
 }
 
 // The drawn terrain among the terrains CountLiveTerrains counts; invalid when there is none. In a

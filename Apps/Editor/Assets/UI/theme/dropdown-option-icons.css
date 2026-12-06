@@ -1,21 +1,6 @@
-/* Which image each dropdown option icon class means.
- *
- * Sole authority for the option artwork: a field declares the class beside the
- * option's value and label (Dropdown::Option::iconClass, EnumEntry::iconClass)
- * and the cascade paints it. Nothing in C++ names an image file. No dropdown
- * host reads these rules back today; one that had to — a platform menu, whose
- * rows the cascade cannot reach — could, the way the panel launcher already
- * does, through UIStyleQuery::ResolveClassBackgroundImageUrl.
- *
- * One stem per option: the class is `dropdown-icon--<stem>` and the file is
- * `<stem>.svg`, so the mapping needs no lookup. The slot's size, spacing and
- * tint live with the control in widgets.css (.dropdown-header-icon,
- * .dropdown-item-icon) — this file carries only what differs per option, which
- * is the image.
- *
- * DropdownOptionIconsTests asserts every class declared by a shipped field has
- * a rule here, that every rule names a file that exists, and that the stem on
- * both sides of a rule is the same. */
+/* The image of each option icon class. A dropdown field, or a list row that shows the same value, declares the
+   class; only this sheet names the file, and the control's own sheet sets the size and the tint. A rule under
+   Icons/Dropdown names the file of its own stem; a rule may name an editor icon outside that folder, never a copy. */
 
 .dropdown-icon--light-directional {
 	background-image: url("editor:Icons/Dropdown/light-directional.svg");
@@ -67,4 +52,34 @@
 
 .dropdown-icon--exposure-auto {
 	background-image: url("editor:Icons/Dropdown/exposure-auto.svg");
+}
+
+/* The shape of a terrain modifier, a brushed area and the base of a terrain.
+   Rectangle and Circle are footprints seen from above. */
+.dropdown-icon--terrain-shape-rectangle {
+	background-image: url("editor:Icons/Dropdown/terrain-shape-rectangle.svg");
+}
+
+.dropdown-icon--terrain-shape-circle {
+	background-image: url("editor:Icons/Dropdown/terrain-shape-circle.svg");
+}
+
+.dropdown-icon--terrain-shape-spline-path {
+	background-image: url("editor:Icons/GizmoSpline.svg");
+}
+
+.dropdown-icon--terrain-shape-spline-area {
+	background-image: url("editor:Icons/markup-region.svg");
+}
+
+.dropdown-icon--terrain-shape-global {
+	background-image: url("editor:Icons/global.svg");
+}
+
+.dropdown-icon--terrain-shape-painted {
+	background-image: url("editor:Icons/brush.svg");
+}
+
+.dropdown-icon--terrain-shape-base {
+	background-image: url("editor:Icons/Dropdown/terrain-shape-base.svg");
 }

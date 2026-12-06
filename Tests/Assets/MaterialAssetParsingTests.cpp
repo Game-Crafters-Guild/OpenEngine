@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -211,6 +214,48 @@ TEST(MaterialAssetParsing, RefusesUnreadableJsonNamingThePlaceOrTheField)
         BytesOf(R"({"schemaVersion": 3, "textures": {")" + longKey + R"(": {"guid": 5}}})")));
     EXPECT_TRUE(ErrorsContain(longKeyed, R"('textures.a\nb)" + std::string(52, 'k') +
                                              "'... (217 bytes) is a number; write it as a string"));
+}
+
+// A property value that a material cannot hold is refused with the property named, so no load
+// gives a document without it and no save writes the file without it.
+TEST(MaterialAssetParsing, RefusesAPropertyValueThatAMaterialCannotHold)
+{
+    struct Case
+    {
+        std::string Key;
+        std::string Value;
+        std::string Refusal;
+    };
+    const std::string forms = "write it as true or false, a number or an array of numbers";
+    const std::string floatRange = "write it as a number from -3.4e+38 to 3.4e+38";
+    const std::string wholeRange = "write it as a whole number from -2147483648 to 2147483647";
+    const std::string pastFloat = std::format("{}", 2.0 * std::numeric_limits<float>::max());
+    const std::string pastInt32 = std::format("{}", std::int64_t{std::numeric_limits<std::int32_t>::max()} + 1);
+    const std::string belowInt32 = std::format("{}", std::int64_t{std::numeric_limits<std::int32_t>::min()} - 1);
+    const std::string pastInt64 = std::format("{}", std::numeric_limits<std::uint64_t>::max());
+    const Case cases[] = {
+        {"enableTransmission", R"("true")", "'properties.enableTransmission' is a string; " + forms},
+        {"enableTransmission", "null", "'properties.enableTransmission' is null; " + forms},
+        {"enableTransmission", "{}", "'properties.enableTransmission' is an object; " + forms},
+        {"baseColor", R"([1, "0.5", 0.25, 1])", "'properties.baseColor[1]' is a string; write it as a number"},
+        {"metallic", pastFloat, "'properties.metallic' is a number; " + floatRange},
+        {"baseColor", "[1, " + pastFloat + ", 0.25, 1]", "'properties.baseColor[1]' is a number; " + floatRange},
+        {"layerIndex", pastInt32, "'properties.layerIndex' is a number; " + wholeRange},
+        {"layerIndex", belowInt32, "'properties.layerIndex' is a number; " + wholeRange},
+        {"layerIndex", pastInt64, "'properties.layerIndex' is a number; " + wholeRange},
+    };
+    for (const Case& testCase : cases)
+    {
+        SCOPED_TRACE(testCase.Key + ": " + testCase.Value);
+        MaterialAsset material(GUID{}, "Materials/Mistyped.material");
+        const bool loaded = material.LoadFromData(BytesOf(
+            R"({"schemaVersion": 3, "lightingModel": "StandardPBR", "properties": {"roughness": 0.5, ")" +
+            testCase.Key + "\": " + testCase.Value + "}}"));
+        const nlohmann::json saved = SerializeMaterialDocument(material.GetDocument());
+        const nlohmann::json::json_pointer property("/properties/" + testCase.Key);
+        EXPECT_FALSE(loaded) << "a save writes " << saved.value(property, nlohmann::json()).dump();
+        EXPECT_TRUE(ErrorsContain(material, testCase.Refusal)) << material.GetErrors().size() << " errors";
+    }
 }
 
 // A .material is parsed straight from the bytes it was read into: the whitespace an editor leaves

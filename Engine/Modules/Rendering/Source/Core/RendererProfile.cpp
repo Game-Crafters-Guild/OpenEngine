@@ -43,6 +43,7 @@ RendererProfile RendererProfile::FromCapabilities(const RenderingDeviceCapabilit
         std::clamp(caps.maxSamplerAnisotropy, 1.0f, kMaterialSamplerAnisotropy);
     profile.UseInterpolationFunctions = caps.supportsInterpolationFunctions;
     profile.UseClipDistance = caps.supportsShaderClipDistance;
+    profile.UseFragmentQuadOperations = caps.supportsFragmentQuadOperations;
     return profile;
 }
 
@@ -58,6 +59,8 @@ void RendererProfile::LogResolved() const
     Logger::Log::Info("  material anisotropy   : {}x", MaterialSamplerAnisotropy);
     Logger::Log::Info("  interpolation funcs   : {}", UseInterpolationFunctions ? "on" : "off");
     Logger::Log::Info("  clip distance         : {}", UseClipDistance ? "on" : "off");
+    Logger::Log::Info("  fragment quad ops     : {}{}", UseFragmentQuadOperations ? "on" : "off",
+                      UseFragmentQuadOperations && !IsCompat() ? " (a pixel quad shares the soft shadow search)" : "");
 }
 
 bool ApplyForceCompatOverride(RenderingDeviceCapabilities& caps)
@@ -73,10 +76,14 @@ bool ApplyForceCompatOverride(RenderingDeviceCapabilities& caps)
     caps.supportsBufferDeviceAddress = false;
     caps.supportsDrawIndirectCountNative = false;
     caps.supportsShaderInt64 = false;
+    // WGSL has no 64-bit float type.
+    caps.supportsShaderFloat64 = false;
     // WGSL has no interpolate-at-offset builtin.
     caps.supportsInterpolationFunctions = false;
     // Clip distances are an optional WebGPU feature.
     caps.supportsShaderClipDistance = false;
+    // WGSL subgroups are an optional WebGPU feature that the WebGPU device does not request.
+    caps.supportsFragmentQuadOperations = false;
     caps.supportsMeshShaders = false;
     caps.supportsRayTracing = false;
     caps.supportsRayQuery = false;
@@ -99,7 +106,7 @@ bool ApplyForceCompatOverride(RenderingDeviceCapabilities& caps)
 
     Logger::Log::Warning(
         "GE_FORCE_COMPAT=1: device capabilities clamped to the WebGPU-class "
-        "compatibility subset (bindless/BDA/indirect-count/int64/mesh/RT off, "
+        "compatibility subset (bindless/BDA/indirect-count/int64/float64/mesh/RT off, "
         "storage-buffer binding size {} MB)",
         caps.maxStorageBufferBindingSize >> 20);
     return true;

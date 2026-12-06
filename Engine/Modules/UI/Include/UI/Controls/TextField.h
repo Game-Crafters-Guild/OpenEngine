@@ -5,7 +5,6 @@
 #include "UI/Controls/BaseField.h"
 #include "UI/Controls/Label.h"
 #include "UI/ITextMeasurable.h"
-#include <atomic>
 #include <vector>
 #include <chrono>
 #include <cstdint>
@@ -30,7 +29,7 @@ namespace GameEngine
 class TextInput : public BaseField, public ITextMeasurable
 {
   public:
-    TextInput() { m_TextMeasurable = this; }
+    TextInput() { SetTextMeasurable(this); }
 
     // Provide intrinsic text measurement so UIManager/Yoga can size text
     // editors without special-casing TextInput in UIManager.
@@ -47,6 +46,10 @@ class TextInput : public BaseField, public ITextMeasurable
     // render path, the layout measure and the debug tree all read this, never GetValue().
     const std::string& GetTextContent() const override { return m_Masked ? MaskedText() : GetValue(); }
     TextInput* GetAsTextInput() override { return this; }
+
+    /** Replaces the text and moves the caret to the end with no selection when the text changes. */
+    void SetValue(const std::string& value) override;
+    void SetValueWithoutNotify(const std::string& value) override;
 
     /** Masked: the field draws one U+2022 per code point of the value, copy and cut do nothing
         and a double click selects the whole value. The value, the caret and the selection keep
@@ -98,12 +101,54 @@ class TextInput : public BaseField, public ITextMeasurable
     /** Select all text in the field (selection 0..length, caret at end). */
     void SelectAll();
 
-    // Callback invoked when an editing session is committed or cancelled
-    // (Enter, Escape or blur after a change). Used by typed fields to perform
-    // a final resolve step and fire ValueChanged.
-    void SetOnCommit(const std::function<void()>& cb) { m_OnCommit = cb; }
+    // The whole text while the input shows the short form its field set (SetShortForm).
+    const std::string* GetWholeTextOfShortForm() const override
+    {
+        return !m_ShortFormWhole.empty() && GetValue() == m_ShortFormShown ? &m_ShortFormWhole : nullptr;
+    }
+
+    // How far the text at rest starts left of the content box, into the left padding, in logical px: the lead its
+    // field's fit chose for the text the input shows now (SetRestLead); 0 for any other text.
+    float GetRestLeadPx() const { return m_RestLeadPx > 0.0f && GetValue() == m_RestLeadText ? m_RestLeadPx : 0.0f; }
 
   private:
+    template <typename> friend class TextFieldBase;
+
+    // The field shows `shown` as a short or cut form of `whole`. Empty texts clear it. A later text
+    // that is not `shown` gives no whole text, so a mixed dash or an editing text never shows one.
+    void SetShortForm(std::string shown, std::string whole)
+    {
+        m_ShortFormShown = std::move(shown);
+        m_ShortFormWhole = std::move(whole);
+    }
+    std::string m_ShortFormShown;
+    std::string m_ShortFormWhole;
+
+    // The field's fit starts `text` `leadPx` logical px left of the content box. A later text that is not `text`, such
+    // as an editing text, starts at the content box.
+    void SetRestLead(std::string text, float leadPx)
+    {
+        m_RestLeadText = std::move(text);
+        m_RestLeadPx = leadPx;
+    }
+    std::string m_RestLeadText;
+    float m_RestLeadPx = 0.0f;
+
+    // How an editing session ended: Enter or focus loss confirms the text, Escape cancels it.
+    enum class EditEnd : std::uint8_t
+    {
+        Confirm,
+        Cancel,
+    };
+
+    // The typed field's commit step: runs when an editing session ends by Enter, Escape or blur.
+    void SetOnCommit(const std::function<void(EditEnd)>& cb) { m_OnCommit = cb; }
+
+    /** The current text becomes the text that Escape restores. An open editing session stays open, so
+        Enter and blur still commit. A typed field calls this when its host sets the value during an edit,
+        except for a write-back from the field's own ValueChanging. */
+    void TakeCurrentTextAsEditingStart() { m_OriginalValue = GetValue(); }
+
     // caret/selection in UTF-8 byte indices
     int m_CaretIndex = 0;
 
@@ -128,12 +173,12 @@ class TextInput : public BaseField, public ITextMeasurable
     mutable UI::CaretForceVisibleDeadline m_CaretForceVisible;
 
     // Editing session state used for Escape-to-cancel and commit-on-blur/Enter.
-    // m_OriginalValue captures the value when focus was gained; m_IsEditing
-    // tracks whether an edit session is active.
+    // m_OriginalValue is the text Escape restores: the text at the focus gain, at the first edit, or after a
+    // host write that is not made from the typed value's ValueChanging; m_IsEditing tracks an active session.
     std::string m_OriginalValue;
     bool m_IsEditing = false;
 
-    std::function<void()> m_OnCommit;
+    std::function<void(EditEnd)> m_OnCommit;
 
     // Cached shaping-aware measurement (metrics + caret map) for the current value.
     // This avoids repeated HarfBuzz/FreeType work when UI geometry is rebuilt for
@@ -173,6 +218,9 @@ class TextInput : public BaseField, public ITextMeasurable
     void AnchorSelectionForExtend();
 
     void ClearSelection();
+    bool DeleteSelection(std::string& text);
+    void ApplyHostWrite(const std::string& value, bool notify);
+    void ResetCaretToEnd();
 
     // Zero-copy pointer hit-testing geometry, built from the same
     // physical-px shaping the render path uses so caret clicks land on the
@@ -209,6 +257,14 @@ enum class SuffixRole
     Unit,    // a unit glyph beside the value ("%", "px"), drawn faint (default)
     Caption, // a word that reads the value ("(north)", "(21 June)"), drawn as readable text
 };
+
+namespace UI::Detail
+{
+// The next number for the id of a field's text input (TextFieldBase::ConfigureEditorIdentity). Defined in
+// TextField.cpp: a static member of the class template is one copy per module on Windows, so two modules would
+// give the same id to two inputs of one window.
+int NextEditorIdNumber();
+} // namespace UI::Detail
 
 // Generic typed field backed by a TextInput. This bridges between textual
 // editing and a typed value T via parse/format/filter functions.
@@ -316,10 +372,24 @@ class TextFieldBase : public Field<T>
         SyncPlaceholderVisibility();
     }
 
-    // Forward commit notification (Enter / Escape / blur) to the inner TextInput.
-    void SetOnCommit(const std::function<void()>& cb)
+    /** Runs when an edit of the text ends by Enter, Escape or focus loss, after the field sends ValueChanged.
+        GetValue() is the committed value, after Escape the start value. It does not run when nothing was edited,
+        when the cancel callback takes an Escape, or when an edit that started mixed ends on the mixed dash. */
+    void SetOnCommit(std::function<void()> onCommit) { m_OnCommit = std::move(onCommit); }
+
+    /** Runs in place of ValueChanged and the commit callback when an edit ends at its start: Escape after typing,
+        or an edit that started mixed and ends on the dash on a field with a commit callback. The field then holds
+        the start value and mixed state; the host puts back what its previews wrote. Without it, ValueChanged runs. */
+    void SetOnCancel(std::function<void()> onCancel) { m_OnCancel = std::move(onCancel); }
+
+    /** Cancels an edit that a host gesture previewed through this field (an inspector label drag): runs the cancel
+        callback. Returns false when there is none; the caller then commits the start value. */
+    bool NotifyCancelled()
     {
-        if (m_Text) m_Text->SetOnCommit(cb);
+        if (!m_OnCancel)
+            return false;
+        m_OnCancel();
+        return true;
     }
 
     // Configure what value empty text should preview while editing and what
@@ -337,9 +407,13 @@ class TextFieldBase : public Field<T>
         m_Mixed = false;
         m_SuppressCallbacks = true;
         Field<T>::SetValue(v);
+        if (!m_NotifyingTypedValue)
+        {
+            m_EditStartValue = this->m_Value;
+            m_EditStartedMixed = false;
+        }
 
-        if (m_Format)
-            WriteEditorText(m_Format(this->m_Value));
+        WriteHostValueText();
         m_SuppressCallbacks = false;
         RestoreCaptionIfItDescribesTheValue();
     }
@@ -349,21 +423,25 @@ class TextFieldBase : public Field<T>
         m_Mixed = false;
         m_SuppressCallbacks = true;
         Field<T>::SetValueWithoutNotify(v);
+        if (!m_NotifyingTypedValue)
+        {
+            m_EditStartValue = this->m_Value;
+            m_EditStartedMixed = false;
+        }
         RestoreCaptionIfItDescribesTheValue();
-        if (m_Format)
-            WriteEditorText(m_Format(this->m_Value));
+        WriteHostValueText();
         m_SuppressCallbacks = false;
     }
 
-    // Show an indeterminate "mixed" placeholder for multi-selection where the
-    // selected objects disagree on this field. The underlying value is kept, so
-    // editing the field clears the mixed state and commits normally; finalizing
-    // WITHOUT editing keeps it mixed and commits nothing (no placeholder leaks in
-    // as a value). The drawer sets the value first, then calls this.
+    // Shows the mixed dash of a multi-selection whose values differ; the drawer sets the value first. The value
+    // stays. An edit that commits a value ends the mixed state; a focus without an edit, an edit that ends on a refused
+    // text, or one that ends on the dash on a field with a commit callback, leaves it mixed and commits nothing.
     void SetMixed()
     {
         m_Mixed = true;
-        SetTextSuppressed("\xE2\x80\x94");  // U+2014 em dash
+        if (!m_NotifyingTypedValue)
+            m_EditStartedMixed = true;
+        SetTextSuppressed(kMixedText);
     }
 
     bool IsMixed() const { return m_Mixed; }
@@ -389,7 +467,15 @@ class TextFieldBase : public Field<T>
             // back on the same text the session started from.
             if (focused && !m_Mixed && m_EditFormat)
                 SetTextSuppressed(m_EditFormat(this->m_Value));
+            if (focused)
+            {
+                m_EditStartValue = this->m_Value;
+                m_HasEditStartValue = true;
+                m_EditStartedMixed = m_Mixed;
+            }
             m_Text->OnFocusChanged(focused);
+            if (!focused)
+                m_HasEditStartValue = false;
             // Blur without an edit skips the commit path entirely; restore
             // the display formatting either way (no-op when commit already
             // reformatted).
@@ -534,10 +620,7 @@ class TextFieldBase : public Field<T>
             return;
 
         if (!idPrefix.empty() && editor->GetId().empty())
-        {
-            int id = s_NextEditorId.fetch_add(1, std::memory_order_relaxed);
-            editor->SetId(idPrefix + std::to_string(id));
-        }
+            editor->SetId(idPrefix + std::to_string(UI::Detail::NextEditorIdNumber()));
 
         if (!editorClass.empty())
         {
@@ -558,6 +641,21 @@ class TextFieldBase : public Field<T>
     {
         static const std::string kEmpty;
         return m_Text ? m_Text->GetValue() : kEmpty;
+    }
+
+    // The editor shows `shown` as a short or cut form of `whole`, and hover over it shows `whole`.
+    // Empty texts clear it.
+    void SetEditorShortForm(std::string shown, std::string whole)
+    {
+        if (m_Text)
+            m_Text->SetShortForm(std::move(shown), std::move(whole));
+    }
+
+    // The editor starts `text` at rest `leadPx` logical px left of its content box (NumberDisplayFit::GetLeadPx).
+    void SetEditorRestLead(std::string text, float leadPx)
+    {
+        if (m_Text)
+            m_Text->SetRestLead(std::move(text), leadPx);
     }
 
   private:
@@ -618,18 +716,55 @@ class TextFieldBase : public Field<T>
             m_Suffix->AddClass("field-suffix");
         }
     }
+    static constexpr char kMixedText[] = "\xE2\x80\x94";  // U+2014 em dash
     bool m_SuppressCallbacks = false;
     bool m_Mixed = false;
+    // The mixed state that an edit ends at when it commits nothing: set at the focus gain, then by each host write that is
+    // not a write-back (SetMixed sets it, a value write clears it). Typing ends m_Mixed and not this flag; a commit clears it.
+    bool m_EditStartedMixed = false;
     bool m_SelectsAllOnMouseFocus = true;
     std::function<void()> m_OnEnter;
+    std::function<void()> m_OnCommit;
+    std::function<void()> m_OnCancel;
     ParseFunction m_Parse;
     FormatFunction m_Format;
     FormatFunction m_EditFormat;
     FilterFunction m_Filter;
     T m_EmptyPreview{};
     T m_EmptyCommit{};
+    // The value an edit starts from: the focus gain, the last commit, or a host write that is not a write-back.
+    // A refused final text restores it; Escape restores its editing text, the same value when that text parses back
+    // exactly (with fixed decimals, the rounded value). Without a focus session a refused text keeps the value.
+    T m_EditStartValue{};
+    bool m_HasEditStartValue = false;
+    // True while the ValueChanging of a typed value runs. A host write then is a write-back: it follows the edit and
+    // moves neither the start value nor the text Escape restores.
+    bool m_NotifyingTypedValue = false;
 
-    inline static std::atomic<int> s_NextEditorId{0};
+    // The editor shows a value the host set. During a focus session that text is also the text Escape restores,
+    // except for a write-back.
+    void WriteHostValueText()
+    {
+        if (!m_Format)
+            return;
+        WriteEditorText(m_Format(this->m_Value));
+        if (m_Text && m_HasEditStartValue && !m_NotifyingTypedValue)
+            m_Text->TakeCurrentTextAsEditingStart();
+    }
+
+    // Sends ValueChanging for a typed value. The guard puts back the flag's earlier value, so a handler that throws or
+    // a nested call leaves the flag as it was.
+    void NotifyTypedValueChanging()
+    {
+        struct RestoreOnExit
+        {
+            bool& Flag;
+            bool Earlier;
+            ~RestoreOnExit() { Flag = Earlier; }
+        } restore{m_NotifyingTypedValue, m_NotifyingTypedValue};
+        m_NotifyingTypedValue = true;
+        this->NotifyValueChanging();
+    }
 
     // Write the editor's text without echoing value-change callbacks back
     // into the typed field — the idiom for programmatic text sync.
@@ -693,8 +828,8 @@ class TextFieldBase : public Field<T>
                                        { OnTextEditingChanged(); });
             m_Text->SetOnValueChanged([this](const std::string&)
                                       { OnTextEditingChanged(); });
-            m_Text->SetOnCommit([this]()
-                                { OnTextCommit(); });
+            m_Text->SetOnCommit([this](TextInput::EditEnd end)
+                                { OnTextCommit(end); });
         }
     }
 
@@ -739,11 +874,11 @@ class TextFieldBase : public Field<T>
         {
             this->m_Value = newValue;
             this->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
-            this->NotifyValueChanging();
+            NotifyTypedValueChanging();
         }
     }
 
-    void OnTextCommit()
+    void OnTextCommit(TextInput::EditEnd end)
     {
         if (m_SuppressCallbacks || !m_Text)
             return;
@@ -756,10 +891,22 @@ class TextFieldBase : public Field<T>
         if (m_Mixed)
             return;
 
+        // An edit ends at its start on an Escape that the cancel callback takes, or when it started mixed and ends on
+        // the dash. Any other Escape commits the restored text below.
+        const bool cancelTaken = end == TextInput::EditEnd::Cancel && m_OnCancel;
+        const bool endsOnTheDash = m_EditStartedMixed && m_OnCommit && m_Text->GetValue() == kMixedText;
+        if (cancelTaken || endsOnTheDash)
+        {
+            ReturnToEditStart();
+            return;
+        }
+
         std::string raw = m_Text->GetValue();
         std::string filtered = m_Filter ? m_Filter(raw, true) : raw;
 
-        T resolved = this->m_Value;
+        // Typing previews each partial text that parses (OnTextEditingChanged); a refused final text
+        // restores the value the edit started from, not the last partial text.
+        T resolved = m_HasEditStartValue ? m_EditStartValue : this->m_Value;
         bool hasResolved = false;
 
         if (!filtered.empty())
@@ -780,8 +927,17 @@ class TextFieldBase : public Field<T>
             hasResolved = true;
         }
 
+        // A refused text commits no value: an edit that started mixed ends at its start, as Escape does.
+        if (!hasResolved && m_EditStartedMixed)
+        {
+            ReturnToEditStart();
+            return;
+        }
+
         m_SuppressCallbacks = true;
         this->m_Value = resolved;
+        m_EditStartValue = resolved;
+        m_EditStartedMixed = false;
         if (m_Text)
         {
             std::string display;
@@ -800,6 +956,25 @@ class TextFieldBase : public Field<T>
             HideCaptionWhileEditing(false);
 
         this->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
+        this->NotifyValueChanged();
+        if (m_OnCommit)
+            m_OnCommit();
+    }
+
+    // Ends an edit at the value and the mixed state that it started from; the commit callback does not run. The
+    // cancel callback lets the host put back each object's own value; without it, ValueChanged closes the preview.
+    void ReturnToEditStart()
+    {
+        this->m_Value = m_EditStartValue;
+        if (m_EditStartedMixed)
+            SetMixed();
+        HideCaptionWhileEditing(false);
+        this->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
+        if (m_OnCancel)
+        {
+            m_OnCancel();
+            return;
+        }
         this->NotifyValueChanged();
     }
 };

@@ -1,5 +1,7 @@
 #include "Rendering/Passes/CubeLutPreviewSources.h"
 
+#include "Mathematics/Vector3.h"
+
 #include <cmath>
 
 namespace GameEngine::Rendering::Passes
@@ -20,13 +22,13 @@ constexpr uint32_t kProbeMargin = 8;
 constexpr uint32_t kProbePatchWidth =
     (kProbeBlockWidth - 2u * kProbeMargin) / static_cast<uint32_t>(kCubeLutPreviewProbeStops.size());
 
-constexpr std::array<float, 3> kRec709Luma{0.2126f, 0.7152f, 0.0722f};
+constexpr Mathematics::Vector3 kRec709Luma{0.2126f, 0.7152f, 0.0722f};
 
-void SetTexel(std::vector<float>& texels, uint32_t x, const std::array<float, 3>& rgb)
+void SetTexel(std::vector<float>& texels, uint32_t x, const ColorLinear& rgb)
 {
-    texels[x * 4u + 0u] = rgb[0];
-    texels[x * 4u + 1u] = rgb[1];
-    texels[x * 4u + 2u] = rgb[2];
+    texels[x * 4u + 0u] = rgb.r;
+    texels[x * 4u + 1u] = rgb.g;
+    texels[x * 4u + 2u] = rgb.b;
     texels[x * 4u + 3u] = 1.0f;
 }
 
@@ -42,12 +44,12 @@ uint32_t CubeLutPreviewSourceWidth(CubeLutPreviewSource source)
                                                 : kProbeBlockWidth * static_cast<uint32_t>(kCubeLutPreviewProbes.size());
 }
 
-std::array<float, 3> CubeLutPreviewProbeValue(size_t probe, size_t stop)
+ColorLinear CubeLutPreviewProbeValue(size_t probe, size_t stop)
 {
-    const std::array<float, 3>& c = kCubeLutPreviewProbes[probe].Color;
-    const float luma = c[0] * kRec709Luma[0] + c[1] * kRec709Luma[1] + c[2] * kRec709Luma[2];
+    const ColorLinear& c = kCubeLutPreviewProbes[probe].Color;
+    const float luma = c.r * kRec709Luma[0] + c.g * kRec709Luma[1] + c.b * kRec709Luma[2];
     const float scale = kMidGray * std::exp2(kCubeLutPreviewProbeStops[stop]) / luma;
-    return {c[0] * scale, c[1] * scale, c[2] * scale};
+    return {c.r * scale, c.g * scale, c.b * scale};
 }
 
 uint32_t CubeLutPreviewProbePatchCenter(size_t probe, size_t stop)
@@ -74,7 +76,7 @@ std::vector<float> MakeCubeLutPreviewSourceTexels(CubeLutPreviewSource source)
     for (size_t probe = 0; probe < kCubeLutPreviewProbes.size(); ++probe)
         for (size_t stop = 0; stop < kCubeLutPreviewProbeStops.size(); ++stop)
         {
-            const std::array<float, 3> value = CubeLutPreviewProbeValue(probe, stop);
+            const ColorLinear value = CubeLutPreviewProbeValue(probe, stop);
             const uint32_t begin = PatchBegin(probe, stop);
             for (uint32_t x = begin; x < begin + kProbePatchWidth; ++x)
                 SetTexel(texels, x, value);

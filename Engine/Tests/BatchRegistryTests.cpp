@@ -230,7 +230,7 @@ TEST_F(GPUSceneBatchRegistryTest, SlotReuseRetracksNewTenant)
     const uint32_t first = m_Scene->AddInstance(MakeInstance(4u, 40u));
     m_Scene->RemoveInstance(first);
 
-    // LIFO free list hands the same slot to the next Add.
+    // The lowest free slot goes to the next Add.
     const uint32_t second = m_Scene->AddInstance(MakeInstance(5u, 50u));
     EXPECT_EQ(second, first);
 

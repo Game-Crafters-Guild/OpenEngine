@@ -2,6 +2,7 @@
 
 #include "Assets/AssetManager.h"
 #include "Core/Application.h"
+#include "Events/Event.h"
 #include "JobSystem/TaskHandle.h"
 #include "Scripting/ScriptManager.h"
 #include "Types/Types.h"
@@ -25,6 +26,15 @@ namespace GameEngine
 {
 class SceneLoader;
 class SceneLoadTracker;
+struct EngineCoreScheduleTestAccess;
+namespace FileSystem
+{
+class FileReadQueue;
+}
+namespace Settings
+{
+class PlayerSettings;
+}
 
 namespace Input
 {
@@ -33,6 +43,11 @@ class InputSystem;
 namespace ECS
 {
 class World;
+class SystemScheduleBuilder;
+}
+namespace AIECS
+{
+class AiProgramLoader;
 }
 namespace Scene
 {
@@ -292,6 +307,13 @@ class EngineCore
      */
     JobSystem::JobChannel& GetStartupChannel() { return *m_StartupChannel; }
 
+    /**
+     * @brief The file read queue on the job system's blocking threads, for
+     * reads that wait on the disk (the terrain page stores' pages). Null
+     * outside Initialize and Shutdown.
+     */
+    FileSystem::FileReadQueue* GetFileReadQueue() { return m_FileReadQueue.get(); }
+
     // Native C++ user-script hot-reload manager. Null until EngineCore::Initialize runs.
     // The editor uses it to point the watcher at a project and surface build results.
     NativeScripting::NativeScriptManager* GetNativeScriptManager() { return m_NativeScriptManager.get(); }
@@ -303,6 +325,10 @@ class EngineCore
     // True when the latest build of a native module that ships with the game failed
     // (NativeScriptManager::AnyShippedModuleBuildFailed); false before Initialize. Main thread only.
     bool HasFailedNativeModuleBuild() const;
+
+    // True when the project has native scripts and no built module of them was found to load
+    // (NativeScriptManager::ProjectHasUnbuiltScripts); false before Initialize. Main thread only.
+    bool ProjectHasUnbuiltScripts() const;
 
     /**
      * @brief Get the resolved workspace root (absolute, normalized).
@@ -367,11 +393,9 @@ class EngineCore
      */
     static EngineCore& GetInstance();
 
-    /// Enable the engine-owned rendering loop and its shared system schedule. A null
-    /// `renderServices` (a headless host) runs the schedule with no render work: every
-    /// system skips what needs a device. Data only a render-side system produces is then
-    /// missing: terrain height (no terrain collider), ocean buoyancy, and the skeleton
-    /// binding of scene-loaded skinned meshes.
+    /// Enable the engine-owned rendering loop and its shared system schedule. A null `renderServices` (a headless host)
+    /// runs every system with no render work, so terrain height (no terrain collider), ocean buoyancy and the skeleton
+    /// binding of scene-loaded skinned meshes are missing. A `renderServices` with no device also runs every system.
     bool EnableRenderingLoop(Engine::Renderer::RenderServices* renderServices);
     void DisableRenderingLoop();
     // Non-owning access to the RenderServices instance currently driving the engine-managed rendering loop (if enabled).
@@ -382,6 +406,9 @@ class EngineCore
     /// The one way to replace the scene a game shows (docs/scripting/scene-loader.mdx).
     /// Lives as long as the engine instance.
     SceneLoader& GetSceneLoader() { return *m_SceneLoader; }
+    /// The player's quality and display settings a game's settings screen changes
+    /// (docs/scripting/player-settings.mdx). Lives as long as the engine instance.
+    Settings::PlayerSettings& GetPlayerSettings() { return *m_PlayerSettings; }
     // Control whether Engine::Update automatically steps the rendering loop.
     // Default is true; tools like the Editor can disable this and drive the
     // rendering loop explicitly at a more appropriate point in their frame.
@@ -417,6 +444,16 @@ class EngineCore
     void DisableRenderingHotReload();
 
   private:
+    // The schedule tests add the module systems through EngineCoreScheduleTestAccess.
+    friend struct ::GameEngine::EngineCoreScheduleTestAccess;
+
+    // Adds the systems of the engine's modules to the rendering loop's schedule, after the rendering module's
+    // own: audio when `audioSystem` is not null, physics, terrain, ocean, lens flares, video textures, splines,
+    // navigation, the spatial grid, wind and AI. EnableRenderingLoop adds the plugins after them.
+    static void AddModuleSystemsToSchedule(ECS::SystemScheduleBuilder& schedule,
+                                           Engine::Renderer::RenderServices* renderServices,
+                                           Audio::AudioSystem* audioSystem);
+
     // Points the terrain service's height page stores at this run's location (the
     // build's terrain containers, the project workspace's .Cache, or none). Called when
     // the world services start and whenever the workspace root changes.
@@ -468,6 +505,7 @@ class EngineCore
     // Resolved key roots (computed during Initialize()).
     std::filesystem::path m_WorkspaceRoot;
     bool m_WorkspaceRootIsFallback = false;
+    std::filesystem::path m_BundledShaderCacheRoot; // Empty when the runtime ships no shader cache.
 
     // Non-owning pointer to the current Application's InputSystem.
     Input::InputSystem* m_InputSystem = nullptr;
@@ -481,8 +519,11 @@ class EngineCore
     UniquePtr<AssetManager> m_AssetManager;
     // Built after the AssetManager and destroyed before it: it listens for changed files.
     UniquePtr<Scene::PrefabLibrary> m_PrefabLibrary;
+    // Built after the AssetManager and destroyed before it: it holds asset loads.
+    UniquePtr<AIECS::AiProgramLoader> m_AiProgramLoader;
     UniquePtr<SceneLoadTracker> m_SceneLoadTracker;
     UniquePtr<SceneLoader> m_SceneLoader; // reports to m_SceneLoadTracker
+    UniquePtr<Settings::PlayerSettings> m_PlayerSettings;
     // Engine-managed rendering loop state
     UniquePtr<Engine::Renderer::RenderingLoop> m_RenderingLoop;
     bool m_RenderingLoopEnabled = false;
@@ -498,10 +539,12 @@ class EngineCore
 
     // Native C++ user-script hot-reload manager (watches .cpp/.h/.hpp; builds land in C10+).
     UniquePtr<NativeScripting::NativeScriptManager> m_NativeScriptManager;
+    EventSubscription m_ModulePurgeSubscription;
 
     // The "Engine startup" channel (GetStartupChannel); created by Initialize after the
     // job system, destroyed by Shutdown (and a failed Initialize) before it.
     UniquePtr<JobSystem::JobChannel> m_StartupChannel;
+    UniquePtr<FileSystem::FileReadQueue> m_FileReadQueue; // after m_JobSystem, reset before it
     // SetStartupJobsHook's hook: called once by the next Initialize, then cleared.
     std::function<void(JobSystem::JobChannel&)> m_StartupJobsHook;
 

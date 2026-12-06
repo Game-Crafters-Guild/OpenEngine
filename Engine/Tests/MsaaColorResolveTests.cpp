@@ -7,6 +7,7 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Mathematics/HalfFloat.h"
+#include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/PassPhase.h"
@@ -40,6 +41,9 @@ constexpr uint32_t kMaxSamples = 8;
 constexpr uint32_t kForcedSamples = 4; // every Apple GPU and Mesa lavapipe stop at 4x
 constexpr float kBright = 25.0f; // the helmet's white metal face against the sky, in sky units
 constexpr float kDim = 1.0f;
+// A view's metered exposure and the pre-exposure its color was drawn with.
+constexpr float kMeteredExposure = 0.5f;
+constexpr float kPreExposure = 2.0f;
 
 // The Neutral look on a grey (tonemap.frag's TonemapNeutral): the curve the resolve inverts for a view
 // with no look of its own, at exposure 1.
@@ -307,9 +311,7 @@ class MsaaColorResolveTest : public testing::TestWithParam<uint32_t>
             {
                 RenderGraph::RGAttachmentOps ops{};
                 ops.Load = RenderGraph::RGLoadOp::Clear;
-                for (int c = 0; c < 3; ++c)
-                    ops.Clear.Color[c] = value;
-                ops.Clear.Color[3] = 1.0f;
+                ops.Clear.Color = ColorLinear(value, value, value, 1.0f);
                 p.AttachColor(0, color, ops);
             },
             [probe](RenderGraph::RGContext& ctx)
@@ -337,6 +339,24 @@ class MsaaColorResolveTest : public testing::TestWithParam<uint32_t>
     std::shared_ptr<RGReadbackTicket> DeclareReadback(const char* name)
     {
         return RequestTextureReadbackRG(m_Device.get(), *m_Frame, m_Resolve, name);
+    }
+
+    // Uploads this frame's view buffers: default view parameters and a metered exposure history.
+    bool UploadViewBuffers(Passes::MsaaResolveViewBuffers& view)
+    {
+        const auto viewParams = m_Frame->AllocUpload<ViewParamsUBO>();
+        const auto exposure = m_Frame->AllocUpload<ExposureReadbackFeature::State>();
+        if (!viewParams.Valid() || !exposure.Valid())
+            return false;
+        *viewParams.Ptr = ViewParamsUBO{};
+        *exposure.Ptr = {kMeteredExposure, 1u, kPreExposure, kPreExposure};
+        view.ViewParams.Buffer = viewParams.Buffer;
+        view.ViewParams.Offset = viewParams.Offset;
+        view.ViewParams.Size = sizeof(ViewParamsUBO);
+        view.ExposureHistory.Buffer = exposure.Buffer;
+        view.ExposureHistory.Offset = exposure.Offset;
+        view.ExposureHistory.Size = sizeof(ExposureReadbackFeature::State);
+        return true;
     }
 
     std::shared_ptr<RGReadbackTicket> DeclareDeltaReadback(const char* name)
@@ -367,7 +387,8 @@ class MsaaColorResolveTest : public testing::TestWithParam<uint32_t>
             why = "the package has no vs/fs stage";
             return false;
         }
-        DescriptorSetLayoutDesc layout{};
+        // The pass reads the layout when the frame executes, so the fixture keeps it.
+        DescriptorSetLayoutDesc& layout = m_OceanLayout;
         layout.debugName = "MsaaResolve.Ocean.Set0";
         layout.bindings = {{0, DescriptorType::CombinedImageSampler, 1, kShaderStageFragment}};
         ApplyMetaImageShapeToLayout(package.meta, layout);
@@ -391,7 +412,7 @@ class MsaaColorResolveTest : public testing::TestWithParam<uint32_t>
         desc.Name = "MsaaResolve.Ocean";
         desc.Phase = PassPhase::kWorldRender;
         desc.Pipeline = pipelineId;
-        desc.Layout = layout;
+        desc.Layout = &layout;
         desc.Textures = {&input, 1};
         desc.Target = m_Resolve;
         desc.Ops.Load = RenderGraph::RGLoadOp::DontCare;
@@ -427,6 +448,7 @@ class MsaaColorResolveTest : public testing::TestWithParam<uint32_t>
     PipelineHandle m_Probe{};
     PipelineHandle m_ColoredProbe{};
     SamplerHandle m_OceanSampler{};
+    DescriptorSetLayoutDesc m_OceanLayout{};
     RenderGraph::RGTexture m_Color{};
     RenderGraph::RGTexture m_Resolve{};
     RenderGraph::RGTexture m_BloomSampleDelta{};
@@ -525,8 +547,6 @@ TEST_P(MsaaColorResolveTest, EachPixelShowsTheMeanLightOfItsSamplesUnderTheViews
 {
     constexpr ColorLinear kColored(100.0f, 50.0f, 20.0f);
     constexpr float kGrey = 4.0f;
-    constexpr float kMeteredExposure = 0.5f;
-    constexpr float kPreExposure = 2.0f;
     constexpr float kScale = kMeteredExposure / kPreExposure;
     constexpr Look kLooks[] = {Look::Neutral, Look::Filmic, Look::Photographic, Look::None};
     // In sRGB-encoded 8-bit levels; the fitted curve's error adds to the half-float rounding.
@@ -608,6 +628,47 @@ TEST_P(MsaaColorResolveTest, EachPixelShowsTheMeanLightOfItsSamplesUnderTheViews
         }
         EXPECT_FLOAT_EQ(RedAt(image, 3 * kSize / 4, kSize / 2), kGrey) << "a flat pixel resolves to its value";
     }
+}
+
+// In a steady frame, a resolve keeps a pointer to the device's kept layout: its declaration builds and copies
+// no set layout and asks the heap nothing. The first frame builds the device's resources and sizes the graph.
+TEST_P(MsaaColorResolveTest, AResolveDeclaredAgainBuildsAndCopiesNoSetLayout)
+{
+    DeclareSamples(kDim, true);
+    Passes::MsaaResolveViewBuffers view{};
+    ASSERT_TRUE(UploadViewBuffers(view));
+    ASSERT_TRUE(Passes::AddMsaaColorResolvePassRG(*m_Frame, m_Color, m_Resolve, {}, view, "MsaaResolve.First").IsValid());
+    const auto firstTicket = DeclareReadback("MsaaResolve.FirstReadback");
+    Execute();
+    ViewReadbackResult firstImage{};
+    ASSERT_TRUE(Read(firstTicket, firstImage));
+
+    m_Frame->BeginFrame(1);
+    m_Color = m_Frame->ImportPersistentTexture("MsaaResolve.Color", ColorDesc(m_Samples, 0));
+    m_Resolve = m_Frame->ImportPersistentTexture("MsaaResolve.Resolve",
+                                                 ColorDesc(1, static_cast<uint32_t>(TextureUsage::TransferSrc)));
+    DeclareSamples(kDim, true);
+    ASSERT_TRUE(UploadViewBuffers(view));
+    bool declared = false;
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope declare(Memory::CountWindow::ThisThread);
+        declared =
+            Passes::AddMsaaColorResolvePassRG(*m_Frame, m_Color, m_Resolve, {}, view, "MsaaResolve.Again").IsValid();
+        requests = declare.Count();
+    }
+    ASSERT_TRUE(declared);
+    std::printf("[ count ] %ux resolve declared again: %llu heap requests\n", m_Samples,
+                static_cast<unsigned long long>(requests));
+    EXPECT_EQ(requests, 0u) << m_Samples << "x: the declaration copied a set layout";
+
+    const auto ticket = DeclareReadback("MsaaResolve.AgainReadback");
+    Execute();
+    ViewReadbackResult image{};
+    ASSERT_TRUE(Read(ticket, image));
+    const float firstFlat = RedAt(firstImage, 3 * kSize / 4, kSize / 2);
+    EXPECT_GT(firstFlat, 0.0f) << "the first resolve wrote its target";
+    EXPECT_FLOAT_EQ(RedAt(image, 3 * kSize / 4, kSize / 2), firstFlat) << "the resolve declared again draws the same";
 }
 
 INSTANTIATE_TEST_SUITE_P(SampleCaps, MsaaColorResolveTest, testing::Values(kMaxSamples, kForcedSamples), SampleCapName);

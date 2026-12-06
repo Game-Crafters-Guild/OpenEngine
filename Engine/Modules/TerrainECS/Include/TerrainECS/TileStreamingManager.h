@@ -1,31 +1,27 @@
 #pragma once
 
+#include "TerrainECS/StreamingConfig.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainECS/TileCompose.h"
 #include "Terrain/Heightfield.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
+#include "JobSystem/CoalescedJobs.h"
+#include "Mathematics/WorldPosition.h"
 #include "JobSystem/TaskHandle.h"
+#include "Types/FlatMap.h"
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace JobSystem { class WorkStealingThreadPool; }
 
 namespace GameEngine::TerrainECS
 {
-
-// Configuration for the tile streaming system.
-struct StreamingConfig
-{
-    float32 IntegrationBudgetMs = 1.0f;    // Max main-thread time per frame for tile integration
-    float32 TeleportThreshold = 2000.0f;   // Camera distance jump that triggers teleport mode
-    uint32 MaxConcurrentJobs = 8;          // Max simultaneous tile generation jobs
-    float32 IntegrationBudgetMsTeleport = 4.0f; // Higher budget during teleport for fast coarse loading
-    uint32 CoarseResolution = 129;         // Coarse LOD heightfield resolution
-    float32 UnloadHysteresis = 1.5f;       // Unload radius = streaming radius * this
-};
 
 // State machine for each tile in the streaming pipeline.
 enum class TileState : uint8
@@ -63,18 +59,21 @@ inline Mathematics::Vector3 TilePriorityViewDirectionXZ(const Mathematics::Matri
     return Mathematics::Vector3{view[0][2], 0.0f, view[2][2]};
 }
 
-// Tile is "in front" when camera-to-tile dots the XZ look. A zero look
-// (no camera yet) treats every tile as in front so streaming still proceeds.
-inline bool TileIsInFrontOfCameraXZ(float tileCenterX, float tileCenterZ,
-                                    float camX, float camZ,
-                                    const Mathematics::Vector3& viewDirection)
+// A tile is "in front" when the offset from the camera to the tile center dots the XZ look. A zero
+// look (no camera yet) treats every tile as in front so streaming still proceeds.
+inline bool TileIsInFrontOfCameraXZ(float32 toTileX, float32 toTileZ, const Mathematics::Vector3& viewDirection)
 {
     if (viewDirection.x == 0.0f && viewDirection.z == 0.0f)
         return true;
-    const float toTileX = tileCenterX - camX;
-    const float toTileZ = tileCenterZ - camZ;
     return (toTileX * viewDirection.x + toTileZ * viewDirection.z) > 0.0f;
 }
+
+// The terrain component's values that the Full and Coarse jobs read, besides the tile set's own.
+struct TileComposeTerrainValues
+{
+    float32 HeightScale = kHeightScaleNotSet; ///< Any finite value, 0 included. ComposeTile refuses it not set.
+    float32 WorldOriginY = 0.0f;              ///< The terrain's world Y.
+};
 
 // Self-contained buffer for tile data generated off-thread.
 // Job threads write exclusively to this struct — never to TerrainService state.
@@ -82,6 +81,14 @@ struct TileGenerationResult
 {
     TileCoord Coord;
     TileState CompletedStage = TileState::Idle;
+
+    // With compose inputs, a Full job writes the whole tile here in place of the stage outputs below, and a Coarse job
+    // composes its Splatmap. Each writes the keys it composed under, a Full job also the tile's HeightfieldVersion: the
+    // integrate shows a compose only while they hold.
+    bool Composed = false;
+    ComposedTile ComposedMaps;
+    ModifierBakeKeys ComposedKeys;
+    uint64 ComposedOverHeightfieldVersion = 0;
 
     // Stage 1 output: coarse heightfield
     Terrain::HeightfieldData CoarseHeightfield;
@@ -99,6 +106,8 @@ struct TileGenerationResult
     std::vector<uint8> Normalmap;
     uint32 NormalmapWidth = 0;
     uint32 NormalmapHeight = 0;
+    // The component's height scale that a base-only Full job made Normalmap with.
+    float32 NormalmapHeightScale = kHeightScaleNotSet;
 
     float32 MinHeight = 0.0f;
     float32 MaxHeight = 0.0f;
@@ -111,8 +120,8 @@ struct TileGenerationResult
 // splat/normal) that the extraction system patches into the unified GPU textures on
 // the graphics queue (C8: no per-tile textures, no transfer-queue uploads).
 //
-// Each tiled terrain streams through its own state (trackers, results queue, job budget,
-// teleport detection), keyed by its handle's slot index, so terrains sharing tile
+// Each tiled terrain streams through its own state (trackers, results queue, job budget),
+// keyed by its handle's slot index, so terrains sharing tile
 // coordinates never see each other's results. The job budget and the integration budget
 // apply per terrain.
 class TileStreamingManager
@@ -124,18 +133,29 @@ public:
 
     // Called once per frame for each tiled terrain from TerrainExtractionSystem::Update.
     // Evaluates priorities, dispatches jobs, integrates completed tiles
-    // (budget-limited), detects teleportation, and unloads distant tiles.
+    // (budget-limited), applies teleport mode from CameraTeleportWindow, and unloads distant tiles.
+    // cameraEyes are the views' exact eyes: the tile range and each camera-to-tile offset come from
+    // them in double, and each offset is rounded once.
     // viewDirection is the primary camera's forward vector (XZ only, for
     // frustum-aware priority — tiles in front of the camera load first).
     // Returns the tiles this call integrated; the reference stays valid until the next
-    // Update or Forget for the same terrain.
+    // Update or Forget of any terrain, which can move every terrain's state.
+    // Every job reads the component's height scale from `terrainValues`. A change of that scale makes the normal of
+    // every Full tile and the stand-in of every Coarse tile again on the job system, a few tiles a frame, in streaming
+    // priority order; each tile keeps its old normal until then. `deltaTime` is unscaled frame time.
+    // With `composeTiles` and the set's gathered stack, a Full job composes its tile from that stack and the tile turns
+    // Full with its modifiers applied, and a Coarse job composes its coarse splat. Without, the jobs fill the base only and
+    // the modifier system composes the tile. `teleportActive` is the frame's camera-cut window state.
     const std::vector<TileCoord>& Update(TiledTerrainHandle tiledHandle,
                                          TiledTerrainData& tiled,
                                          TerrainService& service,
-                                         const std::vector<Mathematics::Vector3>& cameraPositions,
+                                         std::span<const Mathematics::WorldPosition> cameraEyes,
                                          Mathematics::Vector3 viewDirection,
                                          float32 streamingRadius,
-                                         float32 deltaTime);
+                                         float32 deltaTime,
+                                         const TileComposeTerrainValues& terrainValues,
+                                         bool composeTiles,
+                                         bool teleportActive);
 
     // Cancel one terrain's pending jobs and drop its streaming state (re-provision or
     // teardown of the terrain in that slot). Jobs already running finish into a results
@@ -164,6 +184,8 @@ private:
         JobSystem::TaskHandle ActiveJob;
         std::shared_ptr<TileGenerationResult> Result;
         uint64 LastAccessFrame = 0;
+        // A composed result of this tile came under keys that moved: its next Full job fills the base only.
+        bool FullJobFillsBaseOnly = false;
     };
 
     // Completed results queue. Written by job threads, read by main thread.
@@ -176,29 +198,76 @@ private:
         std::vector<std::shared_ptr<TileGenerationResult>> Results;
     };
 
+    // A tile's shading that a remake job made from the tile's shared heights at the stream's NormalsHeightScale. A
+    // Full tile's is its normal with no neighbor, the interior of the normal a Full job makes; the extraction makes the
+    // border ring from the neighbors when it packs the tile. A Coarse tile's is its stand-in, with no Normalmap.
+    struct RemadeTileNormal
+    {
+        uint64 HeightfieldVersion = 0; // The version of the heights the job read
+        std::vector<uint8> Normalmap;
+        uint32 NormalmapWidth = 0;
+        uint32 NormalmapHeight = 0;
+        std::shared_ptr<const CoarseTileStandIn> CoarseStandIn;
+    };
+    // At most one remake job a tile; a request while one runs waits, and the newest request wins.
+    using NormalRemakeJobs = JobSystem::CoalescedJobs<TileCoord, RemadeTileNormal>;
+
     // The streaming state of one tiled terrain.
     struct TerrainStream
     {
         // The terrain this state streams; a different generation in the same slot is a new terrain.
         TiledTerrainHandle Handle;
-        std::unordered_map<TileCoord, TileTracker, TileCoordHash> Trackers;
+        FlatMap<TileCoord, TileTracker> Trackers;
         std::shared_ptr<CompletedQueue> Completed = std::make_shared<CompletedQueue>();
+        // Set when the stream's jobs are cancelled. A running full job reads it between row bands of its compose and
+        // stops, so that the pool's join at shutdown does not wait for a tile that nobody will read.
+        std::shared_ptr<std::atomic<bool>> CancelRequested = std::make_shared<std::atomic<bool>>(false);
+
+        // The inputs this terrain's Full and Coarse jobs compose with, shared by the jobs, and the keys of their stack.
+        // Null when the modifier system composes the tiles. Made again when the stack, its keys or the values change.
+        std::shared_ptr<const ModifierBakeInputs> ComposeInputs;
+        ModifierBakeKeys ComposeKeys;
 
         // Tiles integrated by the latest Update.
         std::vector<TileCoord> IntegratedThisFrame;
 
-        // Teleportation state.
-        Mathematics::Vector3 LastCameraPosition{0, 0, 0};
+        // This frame's teleport mode from CameraTeleportWindow, kept to log when it changes.
         bool TeleportModeActive = false;
-        uint32 TeleportCooldownFrames = 0;
 
         uint64 FrameCounter = 0;
         float32 LastIntegrationTimeMs = 0.0f;
+        // The jobs that can still deliver a result: a job is counted from its submit until the integrate takes its
+        // result, or until a Cancel that stops it before it runs.
         uint32 ActiveJobCount = 0;
+
+        // The height scale of the newest Update and the unscaled time it has held, counted up to NormalRemakeQuietTime.
+        float32 NormalsHeightScale = kHeightScaleNotSet;
+        std::chrono::duration<float32> TimeAtNormalsHeightScale{0.0f};
+        // The tiles whose normal (a Coarse tile: its stand-in) is of another scale, to their heights version when they
+        // were marked. The scan drops a tile that its own load or an edit made current.
+        FlatMap<TileCoord, uint64> NormalRemakesDue;
+        // True when a due tile can be free to start since the last scan: a mark, a new due tile, a job that ended with
+        // no result, a dropped result, a tile past the start cap, or a tile whose upload was due. Else no tile can start.
+        bool NormalRemakeScanWanted = false;
+        // Behind a pointer: the jobs object cannot move, and a new terrain in the slot assigns a new stream.
+        std::unique_ptr<NormalRemakeJobs> NormalRemakes = std::make_unique<NormalRemakeJobs>();
+        // Remade normals that the per-frame budget did not take yet.
+        FlatMap<TileCoord, RemadeTileNormal> RemadeNormalsWaiting;
+        // The remakes to start or take, in streaming priority order; kept to reuse its capacity.
+        std::vector<std::pair<TileStreamingPriority, TileCoord>> RemakeOrder;
+
+        // The job count and the Full tiles of the last GE_TERRAIN_TILE_DEBUG jobs line, sorted.
+        uint32 LoggedJobCount = 0;
+        std::vector<TileCoord> LoggedFullTiles;
     };
 
-    // Cancel every job of the stream that has not started yet.
-    static void CancelPendingJobs(TerrainStream& stream);
+    // Cancels the tracker's job if it has not started. A running job stays counted and delivers its result, except a
+    // full compose that CancelJobs stops through the stream's flag: that compose delivers no result.
+    static void CancelJob(TerrainStream& stream, TileTracker& tracker);
+
+    // Cancels every job of the stream that has not started, and stops its running full composes at their next row band.
+    // A stopped compose publishes no result. A running coarse job or base-only full job runs to its end.
+    static void CancelJobs(TerrainStream& stream);
 
     // Cancel every terrain's pending jobs and drop all streaming state (destruction).
     void CancelAll();
@@ -206,47 +275,78 @@ private:
     // ---- Priority evaluation ----
     void EvaluateTilePriorities(TerrainStream& stream,
                                 const TiledTerrainData& tiled,
-                                const std::vector<Mathematics::Vector3>& cameraPositions,
+                                std::span<const Mathematics::WorldPosition> cameraEyes,
                                 Mathematics::Vector3 viewDirection,
                                 float32 streamingRadius);
 
+    // Keeps stream.ComposeInputs for this update: null without `composeTiles` or without the set's gathered stack.
+    static void RefreshComposeInputs(TerrainStream& stream, const TiledTerrainData& tiled,
+                                     const TileComposeTerrainValues& terrainValues, bool composeTiles);
+
     // ---- Job dispatch ----
-    void DispatchPendingJobs(TerrainStream& stream, const TiledTerrainData& tiled);
+    // `heightScale` is the component's height scale of this update.
+    void DispatchPendingJobs(TerrainStream& stream, const TiledTerrainData& tiled, float32 heightScale);
 
     void DispatchCoarseJob(TerrainStream& stream,
                            const TiledTerrainData& tiled,
                            TileTracker& tracker,
-                           TileCoord coord);
+                           TileCoord coord,
+                           float32 heightScale);
 
     void DispatchFullJob(TerrainStream& stream,
                          const TiledTerrainData& tiled,
                          TileTracker& tracker,
-                         TileCoord coord);
+                         TileCoord coord,
+                         float32 heightScale);
 
     // ---- Main-thread integration (budget-limited) ----
     void IntegrateCompletedTiles(TerrainStream& stream,
                                  TiledTerrainData& tiled,
-                                 TerrainService& service);
+                                 TerrainService& service,
+                                 float32 heightScale);
 
-    // ---- Teleportation detection ----
-    void DetectTeleportation(TerrainStream& stream,
-                             const std::vector<Mathematics::Vector3>& cameraPositions,
-                             float32 deltaTime);
+    // ---- Normal remakes after a height scale edit ----
+    // Marks every tile's normal not current when `heightScale` changes, takes remade normals into their tiles (at most
+    // NormalRemakesTakenPerFrame, in streaming priority order, each marked for one whole upload), and starts remake
+    // jobs once the scale held NormalRemakeQuietTime and a due tile can be free to start. A tile that waits keeps the
+    // normal it shows.
+    void RemakeNormalsAtHeightScale(TerrainStream& stream, TiledTerrainData& tiled, float32 heightScale,
+                                    float32 deltaTime);
+    static void MarkNormalsNotCurrent(TerrainStream& stream, TiledTerrainData& tiled, float32 heightScale);
+    void TakeRemadeNormals(TerrainStream& stream, TiledTerrainData& tiled, uint32 maxTaken);
+    void StartNormalRemakes(TerrainStream& stream, TiledTerrainData& tiled, float32 heightScale);
+    // Frees a taken tile's former normal or stand-in on a pool worker, not on the calling thread.
+    void ReleaseOnPool(RemadeTileNormal&& spent);
+    // The streaming priority of `coord`; a tile with no tracker comes last.
+    static TileStreamingPriority RemakePriority(const TerrainStream& stream, TileCoord coord);
+    // The bodies of the remake jobs: each runs on a pool worker and reads only its arguments.
+    static RemadeTileNormal RemakeTileNormal(const Terrain::HeightfieldData& heights, float32 tileWorldSize,
+                                             float32 heightScale, uint64 heightfieldVersion);
+    static RemadeTileNormal RemakeCoarseStandIn(const Terrain::HeightfieldData& coarseHeights,
+                                                const std::vector<uint8>& coarseSplat, uint32 coarseSplatDim,
+                                                uint32 tileRes, float32 tileWorldSize, float32 heightScale,
+                                                uint64 heightfieldVersion);
+
+    // ---- Teleport mode handling ----
     static void HandleTeleportMode(TerrainStream& stream,
                                    const TiledTerrainData& tiled,
-                                   const std::vector<Mathematics::Vector3>& cameraPositions,
+                                   std::span<const Mathematics::WorldPosition> cameraEyes,
                                    float32 streamingRadius);
 
     // ---- Tile unloading ----
     void UnloadDistantTiles(TerrainStream& stream,
                             TiledTerrainData& tiled,
                             TerrainService& service,
-                            const std::vector<Mathematics::Vector3>& cameraPositions,
+                            std::span<const Mathematics::WorldPosition> cameraEyes,
                             float32 streamingRadius);
+
+    // ---- GE_TERRAIN_TILE_DEBUG ----
+    // Prints the jobs line when the job count or the set of Full tiles differs from the last line.
+    static void LogJobsInFlight(TerrainStream& stream, const TiledTerrainData& tiled);
 
     // ---- State ----
     // Keyed by TiledTerrainHandle::Index; TerrainStream::Handle tells a recycled slot apart.
-    std::unordered_map<uint32, TerrainStream> m_Streams;
+    FlatMap<uint32, TerrainStream> m_Streams;
 
     // Dependencies.
     StreamingConfig m_Config;

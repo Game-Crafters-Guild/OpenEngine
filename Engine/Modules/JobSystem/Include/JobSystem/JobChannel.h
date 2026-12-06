@@ -58,8 +58,8 @@ struct JobChannelDesc
  *    another channel's job needs a free blocking thread for that job, which
  *    holds only while the pool's budget covers the sum of the registered
  *    channels' caps; below that, the waiter can hold the last thread and the
- *    job it waits on never starts. On the threaded web build (budget 1) no
- *    channel job may wait on another channel's job. The pool's shutdown order
+ *    job it waits on never starts. On the threaded web build the budget is
+ *    below that sum, so there no channel job may wait on another channel's job. The pool's shutdown order
  *    releases both kinds of wait.
  *  - The cap bounds concurrency until the pool's shutdown gate; it is not a
  *    lock. No consumer may use a cap of 1 as mutual exclusion over shared

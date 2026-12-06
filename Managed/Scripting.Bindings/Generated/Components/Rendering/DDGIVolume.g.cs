@@ -31,7 +31,7 @@ namespace GameEngine.Scripting
 
     /// <summary>
     /// Where the probe grid's CENTRE comes from. Manual is the authored transform: GI exists exactly where the volume was placed, and nothing moves it. FollowCamera re-centres the grid on the active camera each frame, so a scene gets GI without anyone placing a volume at all. A followed grid is sized by FollowRange and FollowHeightFraction, not by the transform's scale.
-    /// FollowCamera snaps the centre to whole probe cells (see DDGIProbeFeature::SnapCentreToProbeGrid). Sub-cell camera motion therefore moves no probe at all, which is what keeps a following grid from re-converging every frame.
+    /// FollowCamera snaps the centre to whole probe cells (see DDGIProbeFeature::SnapToProbeGrid). Sub-cell camera motion therefore moves no probe at all, which is what keeps a following grid from re-converging every frame.
     /// </summary>
     public enum DDGIVolumeFit : int
     {

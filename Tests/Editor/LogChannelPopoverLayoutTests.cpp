@@ -15,6 +15,7 @@
 #include "UI/Controls/Scrollbar.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/Toggle.h"
+#include "UI/Internal/DropdownAccess.h"
 #include "UI/UIElement.h"
 
 #include <cstdint>
@@ -203,11 +204,10 @@ TEST(LogChannelPopoverLayout, TheLongestLevelItemKeepsOneLine)
     ASSERT_EQ(coreLevel->GetSelectedLabel(), "Default (Debug)");
     coreLevel->OpenMenuUi();
     layout.Settle();
-    UIElement* items = coreLevel->GetItemsContainer();
-    ASSERT_NE(items, nullptr);
-    ASSERT_GE(items->GetChildren().size(), 2u);
-    const float defaultHeight = items->GetChildren()[0]->GetLayoutHeight();
+    const std::vector<GameEngine::Label*>& rows = GameEngine::DropdownAccess::ItemRows(*coreLevel);
+    ASSERT_GE(rows.size(), 2u);
+    const float defaultHeight = rows[0]->GetLayoutHeight();
     ASSERT_GT(defaultHeight, 0.0f) << "the level list did not lay out";
-    EXPECT_NEAR(defaultHeight, items->GetChildren()[1]->GetLayoutHeight(), kLayoutTolerancePx)
+    EXPECT_NEAR(defaultHeight, rows[1]->GetLayoutHeight(), kLayoutTolerancePx)
         << "the Default item wraps to a second line";
 }

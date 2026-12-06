@@ -1,5 +1,5 @@
 // The state tree: the four child policies, the order of the checks, the exit reasons, timeouts in ticks,
-// the together joins, the modifiers, the reload by stable id and the determinism rule.
+// the together joins, the modifiers, the reload by stable id, the move of a step and the determinism rule.
 #include "AI/StateTree/StateTreeCompileError.h"
 #include "AI/StateTree/StateTreeDefinition.h"
 #include "AI/StateTree/StateTreeHost.h"
@@ -388,6 +388,119 @@ TEST(StateTreeInterpreter, AReloadKeepsTheStatesWhoseStableIdsRemain)
     EXPECT_EQ(interpreter.GetActivePath()[1].EnteredTick, 0u) << "the kept state keeps its time";
 }
 
+// A kind is an index in one program; the reload compares the task ids that the host gives the kinds.
+TEST(StateTreeInterpreter, AReloadComparesTheTaskIdsOfAKeptStateAndNotTheKinds)
+{
+    Definition before;
+    before.States = {MakeState(1, Definition::kNoParent, {0})};
+    before.TaskKinds = {{.Id = 7}};
+    Definition otherTask = before;
+    otherTask.TaskKinds = {{.Id = 9}};
+    Definition sameTaskOtherKind = before;
+    sameTaskOtherKind.States[0].Tasks = {1};
+    sameTaskOtherKind.TaskKinds = {{.Id = 3}, {.Id = 7}};
+    const StateTreeProgram oldProgram = Compile(before);
+    TestHost host;
+
+    TestAgent replaced;
+    replaced.Start(oldProgram, host.Bind(), 1, 1, 0);
+    host.Log.clear();
+    replaced.Remap(oldProgram, Compile(otherTask), host.Bind(), 5);
+    EXPECT_EQ(host.Log, (std::vector<std::string>{"-0:Reloaded", "+0"})) << "the same kind runs another task";
+
+    TestAgent kept;
+    kept.Start(oldProgram, host.Bind(), 1, 1, 0);
+    host.Log.clear();
+    kept.Remap(oldProgram, Compile(sameTaskOtherKind), host.Bind(), 5);
+    EXPECT_TRUE(host.Log.empty()) << "another kind runs the same task";
+}
+
+// A parent and its child both run other tasks after the reload: all old tasks exit, the deepest first, before a new
+// task enters, the root first, because the new task memory can overlap the old.
+TEST(StateTreeInterpreter, AReloadExitsAllOldTasksBeforeANewTaskEnters)
+{
+    Definition before;
+    before.States = {MakeState(1, Definition::kNoParent, {0}), MakeState(2, 1, {1})};
+    before.TaskKinds = {{.Id = 7}, {.Id = 8}};
+    Definition after = before;
+    after.TaskKinds = {{.Id = 9}, {.Id = 10}};
+    const StateTreeProgram oldProgram = Compile(before);
+    TestHost host;
+    TestAgent interpreter;
+    interpreter.Start(oldProgram, host.Bind(), 1, 1, 0);
+    host.Log.clear();
+
+    interpreter.Remap(oldProgram, Compile(after), host.Bind(), 5);
+
+    EXPECT_EQ(host.Log, (std::vector<std::string>{"-1:Reloaded", "-0:Reloaded", "+0", "+1"}));
+}
+
+// The uses of one state run together or one after another, so each gets its own range, also two uses of one kind.
+TEST(StateTreeInterpreter, TheUsesOfOneStateGetTheirOwnTaskMemory)
+{
+    Definition definition;
+    definition.States = {MakeState(1, Definition::kNoParent, {0, 0, 1})};
+    definition.TaskKinds = {{.Id = 0, .MemoryCells = 2}, {.Id = 1, .MemoryCells = 1}};
+    const StateTreeProgram program = Compile(definition);
+
+    const std::span<const StateTreeProgram::Task> tasks = program.GetTasks();
+    ASSERT_EQ(tasks.size(), 3u);
+    EXPECT_EQ(tasks[0].MemoryOffset, 0u);
+    EXPECT_EQ(tasks[1].MemoryOffset, 2u);
+    EXPECT_EQ(tasks[2].MemoryOffset, 4u);
+    EXPECT_EQ(tasks[2].MemoryCells, 1u);
+    EXPECT_EQ(program.GetTaskMemoryCellCount(), 5u);
+}
+
+// Siblings are never active together and share their ranges; a child's range follows its parent's, which is active
+// with it. The agent keeps the most that one path from the root takes.
+TEST(StateTreeInterpreter, SiblingsShareTaskMemoryAndAChildFollowsItsParent)
+{
+    Definition definition;
+    definition.States = {MakeState(1, Definition::kNoParent, {0}), MakeState(2, 1, {0}), MakeState(3, 1, {1, 1}),
+                         MakeState(4, 2, {0})};
+    definition.TaskKinds = {{.Id = 0, .MemoryCells = 2}, {.Id = 1, .MemoryCells = 1}};
+    const StateTreeProgram program = Compile(definition);
+
+    // Program order: 1, 2, 3, 4; the tasks follow it.
+    const std::span<const StateTreeProgram::Task> tasks = program.GetTasks();
+    ASSERT_EQ(tasks.size(), 5u);
+    EXPECT_EQ(tasks[0].MemoryOffset, 0u) << "the root";
+    EXPECT_EQ(tasks[1].MemoryOffset, 2u) << "state 2 follows the root";
+    EXPECT_EQ(tasks[2].MemoryOffset, 2u) << "state 3 shares the cells of its sibling 2";
+    EXPECT_EQ(tasks[3].MemoryOffset, 3u);
+    EXPECT_EQ(tasks[4].MemoryOffset, 4u) << "state 4 follows its parent 2";
+    EXPECT_EQ(program.GetTaskMemoryCellCount(), 6u);
+}
+
+// A kept state whose task memory moves to other cells starts its tasks again; one whose memory stays keeps them.
+TEST(StateTreeInterpreter, AReloadStartsTheTasksOfAKeptStateWhoseTaskMemoryMoved)
+{
+    Definition before;
+    before.States = {MakeState(1, Definition::kNoParent), MakeState(2, 1, {0})};
+    before.TaskKinds = {{.Id = 0, .MemoryCells = 1}, {.Id = 1, .MemoryCells = 3}};
+    // A sibling with more memory: the agent keeps 3 cells, and state 2's cell is 3 from the end, not 1.
+    Definition moved = before;
+    moved.States.push_back(MakeState(3, 1, {1}));
+    // A task in front of state 2 on its path: state 2's offset grows with the total, so its cell stays.
+    Definition stays = before;
+    stays.States[0].Tasks = {0};
+    const StateTreeProgram oldProgram = Compile(before);
+    TestHost host;
+
+    TestAgent restarted;
+    restarted.Start(oldProgram, host.Bind(), 1, 1, 0);
+    host.Log.clear();
+    restarted.Remap(oldProgram, Compile(moved), host.Bind(), 5);
+    EXPECT_EQ(host.Log, (std::vector<std::string>{"-0:Reloaded", "+0"}));
+
+    TestAgent kept;
+    kept.Start(oldProgram, host.Bind(), 1, 1, 0);
+    host.Log.clear();
+    kept.Remap(oldProgram, Compile(stays), host.Bind(), 5);
+    EXPECT_EQ(host.Log, (std::vector<std::string>{"+0"})) << "only the root's new task enters";
+}
+
 TEST(StateTreeInterpreter, StopAndRemapRefuseAPathOfAnotherProgram)
 {
     Definition deep;
@@ -409,6 +522,119 @@ TEST(StateTreeInterpreter, StopAndRemapRefuseAPathOfAnotherProgram)
     EXPECT_FALSE(remapped.Remap(flatProgram, flatProgram, host.Bind(), 4));
     EXPECT_EQ(PathIds(remapped, flatProgram), (std::vector<uint32>{1}));
     EXPECT_EQ(host.Log, (std::vector<std::string>{"+5"})) << "no task of the path exits";
+}
+
+// A transition that fires is the move, also when an AbortIf started the completion that fired it.
+TEST(StateTreeInterpreter, TheMoveNamesTheTransitionThatFired)
+{
+    Definition definition;
+    definition.States = {MakeState(1, Definition::kNoParent), MakeState(2, 1, {2}), MakeState(3, 1, {3}),
+                         MakeState(4, 1, {4})};
+    definition.States[1].Transitions = {OnCondition(0, 4), OnCondition(1, 3)};
+    definition.States[2].Modifiers = {{StateTreeModifierKind::AbortIf, 2, 0}};
+    definition.States[2].Transitions = {{StateTreeTrigger::Completion, StateTreeCompletion::Failed, kStateTreeNone, 0, 2}};
+    const StateTreeProgram program = Compile(definition);
+    const uint16 second = program.FindState(2);
+    const uint16 third = program.FindState(3);
+    TestHost host;
+    TestAgent interpreter;
+    interpreter.Start(program, host.Bind(), 1, 1, 0);
+
+    host.Conditions[1] = true;
+    interpreter.Step(program, host.Bind(), 1);
+    const StateTreeMove byCondition = interpreter.Interpreter.GetMove();
+    EXPECT_EQ(byCondition.Cause, StateTreeMoveCause::Transition);
+    EXPECT_EQ(byCondition.Source, second);
+    EXPECT_EQ(byCondition.Target, third);
+    EXPECT_EQ(byCondition.Transition, program.GetStates()[second].FirstTransition + 1);
+    EXPECT_EQ(byCondition.Result, Status::Running);
+
+    host.Conditions = {false, false, true};
+    interpreter.Step(program, host.Bind(), 2);
+    const StateTreeMove byAbort = interpreter.Interpreter.GetMove();
+    EXPECT_EQ(PathIds(interpreter, program), (std::vector<uint32>{1, 2}));
+    EXPECT_EQ(byAbort.Cause, StateTreeMoveCause::Transition);
+    EXPECT_EQ(byAbort.Source, third);
+    EXPECT_EQ(byAbort.Target, second);
+    EXPECT_EQ(byAbort.Transition, program.GetStates()[third].FirstTransition);
+    EXPECT_EQ(byAbort.Result, Status::Failed);
+}
+
+// With no transition, the move names its cause; a step that changes nothing keeps the move since Bind.
+TEST(StateTreeInterpreter, TheMoveNamesTheCauseWhenNoTransitionFired)
+{
+    Definition sequence;
+    sequence.States = {MakeState(1, Definition::kNoParent, {}, StateTreePolicy::Sequence), MakeState(2, 1, {2}),
+                       MakeState(3, 1, {3})};
+    sequence.States[2].Modifiers = {{StateTreeModifierKind::AbortIf, 0, 0}};
+    const StateTreeProgram program = Compile(sequence);
+    TestHost host;
+    TestAgent interpreter;
+    interpreter.Start(program, host.Bind(), 1, 1, 0);
+    EXPECT_EQ(interpreter.Interpreter.GetMove().Cause, StateTreeMoveCause::Start);
+    EXPECT_EQ(interpreter.Interpreter.GetMove().Target, 0);
+    interpreter.Step(program, host.Bind(), 1);
+    EXPECT_EQ(interpreter.Interpreter.GetMove().Cause, StateTreeMoveCause::Start) << "the step changed nothing";
+    interpreter.Interpreter.Bind(interpreter.State, interpreter.ReadyTicks, 1, 1);
+    interpreter.Step(program, host.Bind(), 2);
+    EXPECT_EQ(interpreter.Interpreter.GetMove().Cause, StateTreeMoveCause::None);
+
+    host.Results[2] = Status::Succeeded;
+    interpreter.Step(program, host.Bind(), 3);
+    const StateTreeMove completed = interpreter.Interpreter.GetMove();
+    EXPECT_EQ(completed.Cause, StateTreeMoveCause::Completed);
+    EXPECT_EQ(completed.Source, program.FindState(2));
+    EXPECT_EQ(completed.Target, program.FindState(3));
+    EXPECT_EQ(completed.Transition, kStateTreeNone);
+    EXPECT_EQ(completed.Result, Status::Succeeded);
+
+    host.Conditions[0] = true;
+    interpreter.Step(program, host.Bind(), 4);
+    const StateTreeMove aborted = interpreter.Interpreter.GetMove();
+    EXPECT_EQ(aborted.Cause, StateTreeMoveCause::AbortIf);
+    EXPECT_EQ(aborted.Source, program.FindState(3));
+    EXPECT_EQ(aborted.Target, kStateTreeNone);
+    EXPECT_EQ(aborted.Result, Status::Failed);
+
+    Definition repeated;
+    repeated.States = {MakeState(1, Definition::kNoParent), MakeState(2, 1, {5})};
+    repeated.States[1].Modifiers = {{StateTreeModifierKind::Repeat, kStateTreeNone, 1}};
+    const StateTreeProgram repeatProgram = Compile(repeated);
+    host.Results[5] = Status::Succeeded;
+    TestAgent repeater;
+    repeater.Start(repeatProgram, host.Bind(), 1, 1, 0);
+    repeater.Step(repeatProgram, host.Bind(), 1);
+    const StateTreeMove again = repeater.Interpreter.GetMove();
+    EXPECT_EQ(again.Cause, StateTreeMoveCause::Completed);
+    EXPECT_EQ(again.Source, repeatProgram.FindState(2));
+    EXPECT_EQ(again.Target, repeatProgram.FindState(2)) << "a Repeat runs its state again";
+    EXPECT_EQ(again.Result, Status::Succeeded);
+
+    Definition utility;
+    utility.States = {MakeState(1, Definition::kNoParent, {}, StateTreePolicy::Utility), MakeState(2, 1, {2}),
+                      MakeState(3, 1, {3})};
+    utility.States[0].Utility = OneColumnPerChild(2);
+    const StateTreeProgram utilityProgram = Compile(utility);
+    host.Columns = {0.3f, 0.6f};
+    TestAgent chooser;
+    chooser.Start(utilityProgram, host.Bind(), 1, 1, 0);
+    host.Columns = {0.9f, 0.6f};
+    chooser.Step(utilityProgram, host.Bind(), 1);
+    EXPECT_EQ(chooser.Interpreter.GetMove().Cause, StateTreeMoveCause::Utility);
+    EXPECT_EQ(chooser.Interpreter.GetMove().Source, 0);
+    EXPECT_EQ(chooser.Interpreter.GetMove().Target, utilityProgram.FindState(2));
+
+    Definition waiting;
+    waiting.States = {MakeState(1, Definition::kNoParent), MakeState(2, 1, {2})};
+    waiting.States[1].EnterCondition = 1;
+    const StateTreeProgram waitingProgram = Compile(waiting);
+    TestAgent idle;
+    idle.Start(waitingProgram, host.Bind(), 1, 1, 0);
+    host.Conditions[1] = true;
+    idle.Step(waitingProgram, host.Bind(), 1);
+    EXPECT_EQ(idle.Interpreter.GetMove().Cause, StateTreeMoveCause::Choice);
+    EXPECT_EQ(idle.Interpreter.GetMove().Source, 0);
+    EXPECT_EQ(idle.Interpreter.GetMove().Target, waitingProgram.FindState(2));
 }
 
 TEST(StateTreeInterpreter, TwoInterpretersWithOneProgramAndOneInputTakeOnePath)

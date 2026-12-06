@@ -71,7 +71,7 @@ struct PrefabTemplate
     // spawn of this generation copies through it.
     ECS::ClonePlan Plan;
 
-    // Every file the build read, Path first, then its nested prefabs and variant bases: a change
+    // Every file the build read, Path first, then its nested prefabs, variant bases and included files: a change
     // to any of them rebuilds the template.
     std::vector<std::filesystem::path> Files;
 
@@ -184,12 +184,5 @@ class PrefabLibrary
     mutable std::mutex m_NotResidentMutex;
     mutable FastHashSet<GUID> m_ReportedNotResident;
 };
-
-// Gives every outermost instance of the prefab of `after` in `world` the change from the generation
-// `before` to `after`: the fields and components it does not override, the children the prefab gained
-// and the children it lost. Returns true when an instance changed. Defined with the override edits
-// (PrefabOverrideEdits.cpp).
-bool PropagatePrefabGeneration(ECS::World& world, PrefabLibrary& library, const PrefabTemplate& before,
-                               const PrefabTemplate& after);
 
 } // namespace GameEngine::Scene

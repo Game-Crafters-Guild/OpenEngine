@@ -13,7 +13,9 @@
 #include <string_view>
 #include <vector>
 
+#include "Inspectors/Vector3Row.h"
 #include "Logger/Logger.h"
+#include "Types/FormatNumber.h"
 #include "UI/AssetField.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/Controls/Dropdown.h"
@@ -72,6 +74,42 @@ inline UIElement* AddFieldContainer(UIElement* row)
     UIElement* raw = field.get();
     row->AddChild(std::move(field));
     return raw;
+}
+
+/// A row and the three-axis field it holds (AddVector3Row).
+template <typename TField>
+struct Vector3RowParts
+{
+    UIElement* Row = nullptr;
+    TField* Field = nullptr;
+};
+
+/// A row of a caption and a three-axis field (Vector3Field, WorldPositionField) that puts the field under its caption
+/// when the field cannot show its values beside it (Vector3Row). The row owns `field`.
+template <typename TField>
+Vector3RowParts<TField> AddVector3Row(UIElement* parent, const std::string& text, const char* tooltip,
+                                      std::unique_ptr<TField> field)
+{
+    if (!parent || !field)
+        return {};
+    auto row = std::make_unique<Vector3Row>();
+    row->AddClass("inspector-row");
+    Vector3Row* rowRaw = row.get();
+    parent->AddChild(std::move(row));
+    Label* label = AddLabel(rowRaw, text, tooltip);
+    UIElement* cell = AddFieldContainer(rowRaw);
+    TField* fieldRaw = field.get();
+    cell->AddChild(std::move(field));
+    rowRaw->Bind(label->GetParent(), cell, fieldRaw);
+    return {rowRaw, fieldRaw};
+}
+
+/// Stylesheet setting the Inspector's row gap, indent, and label width custom properties on `.inspector-panel`.
+inline std::string InspectorRowStylesheet(float indentPx, float gapPx, float labelWidthPercent)
+{
+    return ".inspector-panel { --inspector-row-gap: " + FormatFixed(gapPx, 0) +
+           "px; --inspector-row-indent: " + FormatFixed(indentPx, 0) +
+           "px; --inspector-label-width: " + FormatFixed(labelWidthPercent, 0) + "%; }";
 }
 
 // The label of `row`: a direct inspector-field-label child, or the inspector-label in its label cell. Null when the
@@ -220,9 +258,11 @@ inline void DisableRow(UIElement* row, const char* reason = nullptr)
     SetRowLabelsTooltip(row, reason);
 }
 
-inline FloatField* AddFloat(UIElement* parent, float value)
+// A FloatField by default; DoubleField for a float64 value.
+template <typename RealField = FloatField>
+inline RealField* AddFloat(UIElement* parent, typename RealField::ValueType value)
 {
-    auto field = std::make_unique<FloatField>();
+    auto field = std::make_unique<RealField>();
     auto* raw = field.get();
     raw->SetValue(value);
     parent->AddChild(std::move(field));
@@ -468,6 +508,24 @@ inline Label* AddTextBlock(UIElement* parent, const std::string& text, const cha
     return shown;
 }
 
+// A row that shows a value the user cannot edit: the label cell, then the value as text across the whole value column,
+// where the text of the field inputs starts. A value too long for the column wraps; it is never cut. Each tooltip
+// holds the full text that the short label or value leaves out. Returns the value, or null when `parent` is null.
+inline Label* AddReadoutRow(UIElement* parent, const std::string& labelText, const char* labelTooltip,
+                            const std::string& value, const char* valueTooltip)
+{
+    UIElement* row = AddRow(parent);
+    if (!row)
+        return nullptr;
+    AddLabel(row, labelText, labelTooltip);
+    UIElement* field = AddFieldContainer(row);
+    field->AddClass("inspector-field-readout");
+    Label* shown = AddTextBlock(field, value);
+    if (valueTooltip && valueTooltip[0] != '\0')
+        shown->SetTooltip(valueTooltip);
+    return shown;
+}
+
 inline void AddSelectableTextBlock(UIElement* parent, const std::string& text, const char* cssClass = "inspector-text")
 {
     if (!parent)
@@ -503,12 +561,11 @@ inline void AddSourceFileRow(UIElement* parent, const std::filesystem::path& sou
 
 // Explanatory copy in the panel's info-card treatment. A card reads as a note ABOUT the rows near
 // it, which is what this kind of text is; loose text reads as one more row and competes with the
-// controls it explains. Use AddLine for a plain line and AddNotice for a state or a problem.
-inline void AddInfoCard(UIElement* parent, const std::string& text)
+// controls it explains. Use AddLine for a plain line and AddNotice for a state or a problem. Returns the
+// card, or null when `parent` is null.
+inline EditorUI::CollapsibleInfoCard* AddInfoCard(UIElement* parent, const std::string& text)
 {
-    if (!parent)
-        return;
-    parent->AddChild(std::make_unique<EditorUI::CollapsibleInfoCard>(text));
+    return AddControl(parent, std::make_unique<EditorUI::CollapsibleInfoCard>(text));
 }
 
 // A full-width row for `control`, a preview of what the rows around it set, such as a recipe's

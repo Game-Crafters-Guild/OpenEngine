@@ -7,31 +7,9 @@
 namespace GameEngine::TerrainECS
 {
 
-// ---- The default surface rule rows ------------------------------------------
-//
-// The rows a new terrain's global rules modifier carries. They are an ORDINARY
-// authored value, not machinery: the modifier that holds them is deletable, the
-// editor shows these rows in the condition widget, and every number below is a
-// one-line edit there. Nothing re-creates them.
-//
-// SLOPE IS AUTHORED IN DEGREES, deliberately, and this is the trap the choice
-// avoids. The normalized slope domain (`1 - max(N.y, 0)`) is taken off a
-// heightfield whose samples are normalized to [0,1] but differenced over METRE
-// spacing, so a threshold in it is divided by the terrain's HeightScale and means
-// a different real angle on every terrain: a band that reads as 33.6 degrees at
-// HeightScale 1 sits at 88.6 at HeightScale 60, where no ground reaches it and
-// the row silently paints nothing. On a measured 512 m terrain the steepest texel
-// reaches 0.000129 in that domain against a 0.1667 threshold — a 1292x shortfall.
-// SlopeDegrees has no such dependence, and these rows are placed against a
-// MEASURED distribution (TerrainDefaultSurfaceRulesTests asserts every band still
-// falls inside it). The snow row is placed in meters from the terrain's own
-// height range, for the scale reason given on its constants.
-//
-// ROW ORDER IS LOAD-BEARING. CompositeSplatTexel renormalizes as each row lands,
-// so where two rows are both live the LATER one dominates. The order is base
-// coverage first, then accents, then the cap: grass, dirt, rock, snow. Reordering
-// the rows in the widget changes the surface — that is the intended control, not
-// a hazard to design around.
+// ---- The default surface rule rows: an authored value of a terrain's global rules modifier ----
+// Slope is in degrees: a band in the normalized slope domain scales with HeightScale and means another angle on
+// each terrain. Order matters: a row that takes the sum past 1 scales the texel down, so earlier rows lose share.
 
 // Slope bands, in degrees from horizontal. Placed against the MEASURED slope
 // distribution of a 512 m terrain (TerrainDefaultSurfaceRulesTests prints it):

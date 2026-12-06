@@ -11,12 +11,9 @@
 
 namespace GameEngine
 {
-/// The user's own Claude Code login, run as `claude -p` with the stream-json output:
-/// no built-in tools and no permission prompts; the only MCP server is the editor's,
-/// when the turn attaches it (AgentTurnRequest::Tools), so a turn is a conversation
-/// plus, at most, the editor's own tools. `system/init` reports the session id and the
-/// model that answers, `stream_event` text deltas stream the reply, `result` ends the turn
-/// with Claude Code's accounting.
+/// The user's own Claude Code login, run as `claude -p` with stream-json output and no permission
+/// prompts. A turn holds at most the editor's own tools, and Read in the working folders when it
+/// names a project image (TurnArguments).
 class ClaudeSessionProvider final : public CliSessionProvider
 {
 public:
@@ -34,21 +31,37 @@ public:
     using CliSessionProvider::CliSessionProvider;
 
     std::string_view Id() const override { return kId; }
+    /// A local session's capabilities; it sends images (TurnInput) and opens those of the project itself.
+    ProviderCapabilities Capabilities() const override;
 
     /// The sessions under `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/` for the
     /// working directory (CliSessionFiles::ReadClaudeSessions).
     CliSessionList ListSessions(const CancelToken& cancel) const override;
 
-    /// The arguments of one turn: the fixed flags, `--resume <SessionId>` when the
-    /// request continues a session, `--mcp-config <file>` and `--allowedTools` naming
-    /// each `mcp__<server>__<tool>` when it attaches the editor's tools, `--model
-    /// <Model>` and `--effort <Effort>` when it names them and `--append-system-prompt
-    /// <SystemPrompt>` when it has one. A resumed session takes them too: each turn is a
-    /// process of its own, so a change applies from the next turn.
+    /// The fixed flags, then the flags the request needs (images, resume, Read and its bound, tools,
+    /// model, effort, system prompt). Each turn is a process of its own and takes its own flags.
     std::vector<std::string> TurnArguments(const AgentTurnRequest& request) const override;
+    /// The prompt's text; with images, one stream-json user message that holds the tag of each image,
+    /// the image block of each image that goes as bytes, then the text (ClaudeUserContent).
+    std::string TurnInput(const AgentTurnRequest& request) const override;
+    /// The first image of the project whose file does not hold what was added
+    /// (PromptFiles::ProjectImageRefusal), else a stdin message over the Claude API's request limit.
+    std::string TurnRefusal(const AgentTurnRequest& request, std::string_view input) const override;
 
 private:
     std::string_view DisplayName() const override { return "Claude Code"; }
+    std::string_view ProgramName() const override { return "claude"; }
+    /// The native installer's `~/.local/bin`, the older `~/.claude/local`, the package-manager
+    /// folders, and npm's folder on Windows (its command script, listed refused).
+    std::vector<std::filesystem::path> InstallFolders(const SearchRoots& roots) const override;
+    /// A version line at or above kMinimumVersion fits.
+    std::string VersionRefusal(const CommandOutput& output) const override;
+    /// "Claude Code 2.1.290", as the page names a version everywhere.
+    std::string CandidateVersion(const CommandOutput& output) const override;
+    /// The Claude desktop app, by the folders it installs to.
+    std::string OtherAppAt(std::string_view path) const override;
+    /// The turn names an image of the project by its path, so the session opens it with Read.
+    bool OpensImages(const AgentTurnRequest& request) const;
     void ReadLine(std::string_view line, TurnState& turn) const override;
     /// A `stream_event` record: its text delta, if it carries one.
     static void ReadTextDelta(const nlohmann::json& record, TurnState& turn);
@@ -66,6 +79,7 @@ private:
     SetupStep CheckLogin(const CancelToken& cancel, SetupSurface surface) const override;
     std::string ProgramToPick() const override;
     std::string InstallSource() const override;
+    std::string InstallProgramText() const override;
     /// The desktop app, for a silent program or one under the app's install folders.
     std::string DesktopAppHint(bool printedNothing) const override;
 };

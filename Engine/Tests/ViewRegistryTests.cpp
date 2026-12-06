@@ -3,11 +3,21 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/Camera.h"
 #include "Components/Transform.h"
+#include "EngineLogCapture.h"
+#include "Mathematics/Angle.h"
 #include "Mathematics/MatrixOps.h"
 #include "Rendering/Camera/CameraDerivation.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "Rendering/Core/HzbCullingStrategy.h"
+#include "Rendering/Core/NoneCullingStrategy.h"
 #include "TerrainECS/TerrainRenderedViews.h"
 #include "TestCameraEye.h"
+#include "ViewRegistryTestAccess.h"
+
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -39,6 +49,74 @@ TEST(ViewRegistryTests, GetViewsIterationOrderIsAllocationOrder)
     EXPECT_EQ(views[0].id, v1);
     EXPECT_EQ(views[1].id, v3);
     EXPECT_EQ(views[2].id, v4);
+}
+
+namespace
+{
+// The registry's entry for `camera`, or null when it has none.
+const CameraInfo* FindCameraInfo(const ViewRegistry& views, CameraId camera)
+{
+    const auto& cameras = views.GetCameras();
+    const auto it = std::find_if(cameras.begin(), cameras.end(), [camera](const CameraInfo& c) { return c.id == camera; });
+    return it == cameras.end() ? nullptr : &*it;
+}
+} // namespace
+
+// The registry keeps its own copy of a debug name: pass names and Vulkan labels read a view's debug
+// name after the caller's string has changed or gone.
+TEST(ViewRegistryTests, AViewAndACameraKeepTheDebugNameTheyWereGiven)
+{
+    RenderServices rs;
+    const std::string given(40, 'a');
+    std::string callersName = given;
+    const CameraId cam = rs.Views().AllocateCamera(callersName.c_str());
+    const ViewId view = rs.Views().AllocateView(callersName.c_str(), cam);
+    std::fill(callersName.begin(), callersName.end(), 'b');
+
+    const CameraInfo* camera = FindCameraInfo(rs.Views(), cam);
+    ASSERT_NE(camera, nullptr);
+    EXPECT_STREQ(camera->debugName, given.c_str());
+    const ViewDesc* desc = rs.Views().FindViewDesc(view);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_STREQ(desc->debugName, given.c_str());
+}
+
+// A view or a camera allocated without a debug name keeps a null debugName.
+TEST(ViewRegistryTests, AViewAndACameraGivenNoDebugNameHaveNone)
+{
+    RenderServices rs;
+    const CameraId unnamedCam = rs.Views().AllocateCamera(nullptr);
+    const ViewId unnamed = rs.Views().AllocateView(nullptr, unnamedCam);
+
+    const CameraInfo* camera = FindCameraInfo(rs.Views(), unnamedCam);
+    ASSERT_NE(camera, nullptr);
+    EXPECT_EQ(camera->debugName, nullptr);
+    const ViewDesc* desc = rs.Views().FindViewDesc(unnamed);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(desc->debugName, nullptr);
+}
+
+// A released view or camera drops its kept debug name; the names of the others stay.
+TEST(ViewRegistryTests, AReleasedViewAndCameraDropTheirDebugNames)
+{
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const CameraId releasedCam = rs.Views().AllocateCamera("releasedCam");
+    const ViewId view = rs.Views().AllocateView("view", cam);
+    const ViewId releasedView = rs.Views().AllocateView("releasedView", cam);
+    ASSERT_TRUE(ViewRegistryTestAccess::KeepsViewNameOf(rs.Views(), releasedView)) << "precondition: the name is kept";
+    ASSERT_TRUE(ViewRegistryTestAccess::KeepsCameraNameOf(rs.Views(), releasedCam)) << "precondition: the name is kept";
+
+    ASSERT_TRUE(rs.Views().ReleaseView(releasedView));
+    ASSERT_TRUE(rs.Views().ReleaseCamera(releasedCam));
+
+    EXPECT_FALSE(ViewRegistryTestAccess::KeepsViewNameOf(rs.Views(), releasedView))
+        << "the released view's debug name stays in the registry";
+    EXPECT_FALSE(ViewRegistryTestAccess::KeepsCameraNameOf(rs.Views(), releasedCam))
+        << "the released camera's debug name stays in the registry";
+    EXPECT_TRUE(ViewRegistryTestAccess::KeepsViewNameOf(rs.Views(), view)) << "the release erased another view's name";
+    EXPECT_TRUE(ViewRegistryTestAccess::KeepsCameraNameOf(rs.Views(), cam))
+        << "the release erased another camera's name";
 }
 
 // L5(b): ReleaseCamera refuses while a view still references the camera, and
@@ -113,18 +191,79 @@ TEST(ViewRegistryTests, ReleaseViewIsIdempotentAndDropsPerViewState)
     EXPECT_FALSE(rs.Views().GetViewLetterbox(view).active) << "per-view knob defaults after release";
 }
 
-// L5(d) — A1 extension (S1): ReleaseView additionally erases the per-view
-// override maps that historically leaked (insert-only), and fires the view-
-// released callback exactly once per successful release. After release the
-// post-process override for the (now-defunct) view is gone, so the effective
-// settings fall back to the world value. Double-release is a no-op that does
-// not fire the callback.
-TEST(ViewRegistryTests, ReleaseViewErasesOverridesAndFiresCallbackOnce)
+namespace
+{
+ViewLetterbox ActiveLetterbox(uint32_t width, uint32_t height)
+{
+    ViewLetterbox box{};
+    box.active = true;
+    box.y = 4;
+    box.width = width;
+    box.height = height;
+    return box;
+}
+} // namespace
+
+// The world passes set an active letterbox as their viewport, and a viewport needs a width and a height:
+// the registry stores an active box with no area as inactive. It logs one error for the view until the view
+// gets a box with an area or an inactive box.
+TEST(ViewRegistryTests, AnActiveLetterboxWithNoAreaIsStoredInactiveWithOneErrorUntilABoxIsAccepted)
+{
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const ViewId view = rs.Views().AllocateView("view", cam);
+    rs.Views().SetViewLetterbox(view, ActiveLetterbox(640, 360));
+    ASSERT_TRUE(rs.Views().GetViewLetterbox(view).active) << "control: a box with an area is stored";
+
+    std::vector<std::string> errors;
+    std::vector<ViewLetterbox> stored;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+        Logger::Log::Error("ViewRegistryTests: the capture sees this error");
+        for (const ViewLetterbox& empty : {ActiveLetterbox(0, 0), ActiveLetterbox(0, 360), ActiveLetterbox(640, 0)})
+        {
+            rs.Views().SetViewLetterbox(view, empty);
+            stored.push_back(rs.Views().GetViewLetterbox(view));
+        }
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(errors, "the capture sees this error"), 1u) << "control: the capture is live";
+    EXPECT_EQ(TestLog::CountLinesContaining(errors, "SetViewLetterbox"), 1u) << "three refused calls in a row log one error";
+    EXPECT_EQ(TestLog::CountLinesContaining(errors, "('view')"), 1u) << "the error names the view";
+    for (const ViewLetterbox& box : stored)
+    {
+        EXPECT_FALSE(box.active) << "an active " << box.width << " x " << box.height << " box is stored inactive";
+        EXPECT_EQ(box.width * box.height, 0u);
+    }
+
+    std::vector<std::string> later;
+    ViewLetterbox accepted{};
+    {
+        const TestLog::ScopedEngineLogCapture capture(&later, Logger::LogLevel::Error);
+        Logger::Log::Error("ViewRegistryTests: the capture sees this error");
+        rs.Views().SetViewLetterbox(view, ActiveLetterbox(640, 360));
+        accepted = rs.Views().GetViewLetterbox(view);
+        rs.Views().SetViewLetterbox(view, ActiveLetterbox(0, 0));
+        rs.Views().SetViewLetterbox(view, ViewLetterbox{});
+        rs.Views().SetViewLetterbox(view, ActiveLetterbox(0, 0));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(later, "the capture sees this error"), 1u) << "control: the capture is live";
+    EXPECT_EQ(TestLog::CountLinesContaining(later, "SetViewLetterbox"), 2u)
+        << "a box with an area, and an inactive box, each let the next refused call log again";
+    EXPECT_TRUE(accepted.active) << "a later box with an area is accepted";
+    EXPECT_EQ(accepted.width, 640u);
+    EXPECT_EQ(accepted.height, 360u);
+}
+
+// ReleaseView erases the view's post-process override, so the effective settings fall back to the world value,
+// and calls the view-released handler once. A double release is a no-op that calls no handler.
+TEST(ViewRegistryTests, ReleaseViewErasesOverridesAndCallsTheHandlerOnce)
 {
     RenderServices rs;
 
     int releaseCount = 0;
-    rs.Views().SetViewReleasedCallback([&](ViewId) { ++releaseCount; });
+    const ScopedSubscription subscription = rs.Views().RegisterViewReleased([&](ViewId) { ++releaseCount; });
 
     const uint64_t worldId = 7ull;
     PostProcessSettings worldPp{};
@@ -141,7 +280,7 @@ TEST(ViewRegistryTests, ReleaseViewErasesOverridesAndFiresCallbackOnce)
         << "per-view override wins while set";
 
     EXPECT_TRUE(rs.Views().ReleaseView(view)) << "first release succeeds";
-    EXPECT_EQ(releaseCount, 1) << "released callback fires exactly once on success";
+    EXPECT_EQ(releaseCount, 1) << "the released handler runs exactly once on success";
 
     // A1: the post-process override was erased with the rest of the per-view
     // state, so the effective settings fall back to the world value.
@@ -149,7 +288,107 @@ TEST(ViewRegistryTests, ReleaseViewErasesOverridesAndFiresCallbackOnce)
         << "per-view post-process override erased on release (A1)";
 
     EXPECT_FALSE(rs.Views().ReleaseView(view)) << "double-release is a no-op";
-    EXPECT_EQ(releaseCount, 1) << "double-release does not fire the callback";
+    EXPECT_EQ(releaseCount, 1) << "double-release calls no handler";
+}
+
+// Two owners of per-view state each hear one release, in registration order, after the
+// registry has torn the view down.
+TEST(ViewRegistryTests, EveryViewReleasedHandlerIsCalledOncePerRelease)
+{
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const ViewId view = rs.Views().AllocateView("view", cam);
+
+    std::vector<int> calls;
+    bool descriptorGone = true;
+    const ScopedSubscription first = rs.Views().RegisterViewReleased([&](ViewId released) {
+        EXPECT_EQ(released, view);
+        descriptorGone = descriptorGone && rs.Views().FindViewDesc(released) == nullptr;
+        calls.push_back(1);
+    });
+    const ScopedSubscription second = rs.Views().RegisterViewReleased([&](ViewId released) {
+        EXPECT_EQ(released, view);
+        calls.push_back(2);
+    });
+
+    ASSERT_TRUE(rs.Views().ReleaseView(view));
+    EXPECT_EQ(calls, (std::vector<int>{1, 2})) << "each handler once, in registration order";
+    EXPECT_TRUE(descriptorGone) << "the handler runs after the registry's teardown of the view";
+
+    EXPECT_FALSE(rs.Views().ReleaseView(view));
+    EXPECT_EQ(calls.size(), 2u) << "a double release calls no handler";
+}
+
+// A dropped subscription is not called; the others still are.
+TEST(ViewRegistryTests, DroppedViewReleasedSubscriptionIsNotCalled)
+{
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const ViewId view = rs.Views().AllocateView("view", cam);
+
+    int dropped = 0;
+    int kept = 0;
+    ScopedSubscription droppedSubscription = rs.Views().RegisterViewReleased([&](ViewId) { ++dropped; });
+    const ScopedSubscription keptSubscription = rs.Views().RegisterViewReleased([&](ViewId) { ++kept; });
+    droppedSubscription.Reset();
+
+    ASSERT_TRUE(rs.Views().ReleaseView(view));
+    EXPECT_EQ(dropped, 0);
+    EXPECT_EQ(kept, 1);
+}
+
+// A handler may drop its own subscription, or a later one, inside its call: the handler that
+// runs is not destroyed under itself, and a handler dropped before its turn is not called.
+TEST(ViewRegistryTests, ViewReleasedHandlerCanDropSubscriptionsInsideItsCall)
+{
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const ViewId first = rs.Views().AllocateView("first", cam);
+    const ViewId second = rs.Views().AllocateView("second", cam);
+
+    int selfDropCalls = 0;
+    int laterCalls = 0;
+    int lastCalls = 0;
+    ScopedSubscription selfDrop;
+    ScopedSubscription later;
+    selfDrop = rs.Views().RegisterViewReleased([&, marker = std::make_shared<int>(7)](ViewId) {
+        ++selfDropCalls;
+        selfDrop.Reset();
+        later.Reset();
+        EXPECT_EQ(*marker, 7) << "the running handler's captures outlive its own unregister";
+    });
+    later = rs.Views().RegisterViewReleased([&](ViewId) { ++laterCalls; });
+    const ScopedSubscription last = rs.Views().RegisterViewReleased([&](ViewId) { ++lastCalls; });
+
+    ASSERT_TRUE(rs.Views().ReleaseView(first));
+    EXPECT_EQ(selfDropCalls, 1);
+    EXPECT_EQ(laterCalls, 0) << "dropped before its turn";
+    EXPECT_EQ(lastCalls, 1) << "a handler after the dropped ones still runs";
+
+    ASSERT_TRUE(rs.Views().ReleaseView(second));
+    EXPECT_EQ(selfDropCalls, 1) << "a self-dropped handler is not called again";
+    EXPECT_EQ(lastCalls, 2);
+}
+
+// A handler registered while a release runs is called from the next release, not from the running one.
+TEST(ViewRegistryTests, AViewReleasedHandlerRegisteredDuringAReleaseRunsFromTheNextRelease)
+{
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const ViewId first = rs.Views().AllocateView("first", cam);
+    const ViewId second = rs.Views().AllocateView("second", cam);
+
+    std::vector<ViewId> lateCalls;
+    ScopedSubscription late;
+    const ScopedSubscription registrar = rs.Views().RegisterViewReleased([&](ViewId) {
+        if (!late)
+            late = rs.Views().RegisterViewReleased([&](ViewId released) { lateCalls.push_back(released); });
+    });
+
+    ASSERT_TRUE(rs.Views().ReleaseView(first));
+    EXPECT_TRUE(lateCalls.empty()) << "a handler registered during a release misses that release";
+    ASSERT_TRUE(rs.Views().ReleaseView(second));
+    EXPECT_EQ(lateCalls, (std::vector<ViewId>{second}));
 }
 
 // L5(e): an OnDemand view starts expired — ActiveRenderLayerMask() is 0 until
@@ -313,6 +552,44 @@ TEST(ViewRegistryTests, ACameraWithWorldDrawingPausedPausesItsGameView)
     EXPECT_EQ(rs.Views().FindViewDesc(view)->ActiveRenderLayerMask(), camera.params.VisibleLayers);
 }
 
+// A hidden world stays hidden in every Game View of the world whatever camera becomes active, also in
+// a view that starts to follow the world later. A view that does not follow a camera, or that follows
+// another world, keeps showing its world.
+TEST(ViewRegistryTests, AHiddenWorldIsHiddenInEveryGameViewThatFollowsItsActiveCamera)
+{
+    constexpr uint64 kWorld = 7;
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const ViewId game = rs.Views().AllocateView("Game View", cam, ViewPurpose::Game, ViewParticipation::OnDemand);
+    const ViewId scene = rs.Views().AllocateView("Scene View", cam);
+    rs.Views().SetViewWorldId(scene, kWorld);
+    Camera first{};
+    DeclareGameCameraView(rs.Views(), game, &first);
+    rs.Views().SetViewWorldId(game, kWorld);
+
+    rs.Views().SetActiveCameraViewsWorldHidden(kWorld, true);
+    EXPECT_TRUE(rs.Views().FindViewDesc(game)->worldHidden);
+    EXPECT_NE(rs.Views().FindViewDesc(game)->ActiveRenderLayerMask(), RenderLayerMask::None())
+        << "a hidden view draws its world";
+    EXPECT_FALSE(rs.Views().FindViewDesc(scene)->worldHidden);
+
+    Camera second{};
+    DeclareGameCameraView(rs.Views(), game, &second);
+    EXPECT_TRUE(rs.Views().FindViewDesc(game)->worldHidden) << "a camera made active while hidden shows no world";
+    const ViewId later = rs.Views().AllocateView("Later Game View", cam, ViewPurpose::Game, ViewParticipation::OnDemand);
+    DeclareGameCameraView(rs.Views(), later, &second);
+    rs.Views().SetViewWorldId(later, kWorld);
+    EXPECT_TRUE(rs.Views().FindViewDesc(later)->worldHidden) << "a view that follows the world later is hidden too";
+    const ViewId other = rs.Views().AllocateView("Other Game View", cam, ViewPurpose::Game, ViewParticipation::OnDemand);
+    DeclareGameCameraView(rs.Views(), other, &second);
+    rs.Views().SetViewWorldId(other, kWorld + 1);
+    EXPECT_FALSE(rs.Views().FindViewDesc(other)->worldHidden) << "a Game View of another world shows its world";
+
+    rs.Views().SetActiveCameraViewsWorldHidden(kWorld, false);
+    EXPECT_FALSE(rs.Views().FindViewDesc(game)->worldHidden);
+    EXPECT_FALSE(rs.Views().FindViewDesc(later)->worldHidden);
+}
+
 namespace
 {
 // A view of `purpose` drawing world `worldId` through its own new camera; returns that camera.
@@ -415,6 +692,44 @@ TEST(ViewRegistryTests, AParkedViewIsNotRenderedTwoFramesAfterItsLastRequest)
     EXPECT_FALSE(rs.Views().FindViewDesc(offPipeline)->RenderedByPipeline()) << "the pipeline skips this view";
 }
 
+// A view draws its world only when it has a camera and an active layer. A paused view has no
+// active layer, whatever its layer mask holds.
+TEST(ViewRegistryTests, AViewDrawsItsWorldOnlyWithACameraAndAnActiveLayer)
+{
+    ViewDesc noCamera{};
+    noCamera.cameraId = 0;
+    EXPECT_FALSE(noCamera.DrawsWorld()) << "a view without a camera has no frustum";
+
+    ViewDesc noLayer{};
+    noLayer.cameraId = 1;
+    noLayer.renderLayerMask = RenderLayerMask::None();
+    EXPECT_FALSE(noLayer.DrawsWorld()) << "a view on no layer draws only its clear";
+
+    ViewDesc paused{};
+    paused.cameraId = 1;
+    paused.worldPaused = true;
+    EXPECT_FALSE(paused.DrawsWorld()) << "a paused view draws only its clear";
+
+    ViewDesc both{};
+    both.cameraId = 1;
+    EXPECT_TRUE(both.DrawsWorld()) << "a view with a camera on every layer draws its world";
+}
+
+// A view of world 7 draws world 7 and not world 8. A view of world 0 draws every world, and a caller
+// that asks for world 0 matches every view.
+TEST(ViewRegistryTests, AViewDrawsItsOwnWorldOrEveryWorldWithWorldIdZero)
+{
+    ViewDesc ofSeven{};
+    ofSeven.worldId = 7;
+    EXPECT_TRUE(ofSeven.DrawsWorldId(7));
+    EXPECT_FALSE(ofSeven.DrawsWorldId(8)) << "a view of another world";
+    EXPECT_TRUE(ofSeven.DrawsWorldId(0)) << "world 0 asks for every view";
+
+    ViewDesc ofEvery{};
+    ofEvery.worldId = 0;
+    EXPECT_TRUE(ofEvery.DrawsWorldId(8)) << "a view with world id 0 draws every world";
+}
+
 namespace
 {
 // A view whose camera stands at `eye` and looks along +Z.
@@ -426,6 +741,7 @@ ViewId AddViewAt(RenderServices& rs, const char* name, ViewPurpose purpose, View
     data.view = Mathematics::MakeLookAtLH(eye, eye + Mathematics::Vector3{0.0f, 0.0f, 1.0f},
                                           Mathematics::Vector3{0.0f, 1.0f, 0.0f});
     data.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0f, 1.5f, 0.5f, 100.0f);
+    data.cameraPos = Mathematics::Vector4{eye.x, eye.y, eye.z, 0.0f};
     rs.Views().SetCameraData(camera, ::GameEngine::Tests::TestCameraWithEye(data), {0.5f, 100.0f});
     return rs.Views().AllocateView(name, camera, purpose, participation);
 }
@@ -451,10 +767,42 @@ TEST(ViewRegistryTests, TheTerrainCollectsOnlyTheRenderedSceneView)
         rs.Views().BeginFrame();
     }
 
-    const TerrainECS::TerrainRenderedViews rendered = TerrainECS::TerrainRenderedViews::Collect(rs.Views());
-    ASSERT_EQ(rendered.CameraPositions.size(), 1u) << "the parked view and the view off the pipeline request no page";
-    EXPECT_NEAR(rendered.CameraPositions[0].y, 1000.0f, 1e-3f);
-    EXPECT_EQ(rendered.PageCameras.size(), 1u);
+    TerrainECS::TerrainRenderedViews rendered;
+    rendered.Collect(rs.Views(), 0);
+    ASSERT_EQ(rendered.PageCameras.size(), 1u) << "the parked view and the view off the pipeline request no page";
+    EXPECT_NEAR(rendered.PageCameras[0].Position.Y, 1000.0, 1e-3);
+    EXPECT_EQ(rendered.CameraEyes.size(), 1u);
+}
+
+// The terrain streams around each view's exact eye: 300 km out, a turned view whose eye is not a 32-bit
+// value is collected within 1 mm of its eye.
+TEST(ViewRegistryTests, TheTerrainCollectsTheExactEyeOfAView300KilometersOut)
+{
+    RenderServices rs;
+    const Mathematics::WorldPosition eye{299519.99, 120.0, 300000.01};
+    const Mathematics::Vector3 eye32 = eye - Mathematics::WorldPosition{};
+    CameraData data{};
+    data.view = Mathematics::MakeLookAtLH(eye32, eye32 + Mathematics::Vector3{0.6f, -0.2f, 0.8f},
+                                          Mathematics::Vector3{0.0f, 1.0f, 0.0f});
+    data.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0f, 1.5f, 0.5f, 100.0f);
+    data.viewProj = data.proj * data.view;
+    SetCameraEye(data, eye);
+    const CameraId camera = rs.Views().AllocateCamera("far");
+    rs.Views().SetCameraData(camera, data, {0.5f, 100.0f});
+    rs.Views().AllocateView("far", camera, ViewPurpose::Game);
+    rs.Views().BeginFrame();
+    rs.Views().BeginFrame();
+
+    TerrainECS::TerrainRenderedViews rendered;
+    rendered.Collect(rs.Views(), 0);
+    ASSERT_EQ(rendered.CameraEyes.size(), 1u);
+    EXPECT_NEAR(rendered.CameraEyes[0].X, eye.X, 1e-3);
+    EXPECT_NEAR(rendered.CameraEyes[0].Y, eye.Y, 1e-3);
+    EXPECT_NEAR(rendered.CameraEyes[0].Z, eye.Z, 1e-3);
+    // The 32-bit point of the surface pages' wedges is that eye rounded once.
+    ASSERT_EQ(rendered.PageCameras.size(), 1u);
+    const Mathematics::Vector3 rounded = rendered.CameraEyes[0] - Mathematics::WorldPosition{};
+    EXPECT_EQ(rendered.PageCameras[0].Position, Mathematics::WorldPosition::FromVector3(rounded));
 }
 
 // A game with two views the pipeline renders (a split screen) requests terrain pages for both.
@@ -468,6 +816,110 @@ TEST(ViewRegistryTests, TwoAlwaysViewsAreBothRendered)
 
     EXPECT_TRUE(rs.Views().FindViewDesc(left)->RenderedByPipeline());
     EXPECT_TRUE(rs.Views().FindViewDesc(right)->RenderedByPipeline());
+}
+
+// The terrain collects only the views that draw its world's terrain: of an armed Scene View of the scene, a
+// bookmark preview of the scene, a thumbnail view of its own world and an armed capture view on every world, it
+// collects the cameras of the Scene View and the bookmark preview.
+TEST(ViewRegistryTests, TheTerrainCollectsTheScenePreviewButNoThumbnailAndNoCaptureView)
+{
+    constexpr uint64 kSceneWorld = 7;
+    constexpr uint64 kThumbnailWorld = 8;
+    RenderServices rs;
+    const ViewId scene =
+        AddViewAt(rs, "Scene View", ViewPurpose::EditorScene, ViewParticipation::OnDemand, {0.0f, 1000.0f, 0.0f});
+    rs.Views().SetViewWorldId(scene, kSceneWorld);
+    // As the bookmark preview sets its view up: a preview of the scene's world.
+    const ViewId bookmark = AddViewAt(rs, "Bookmark Preview", ViewPurpose::EditorPreview, ViewParticipation::OnDemand,
+                                      {0.0f, 500.0f, 0.0f});
+    rs.Views().SetViewWorldId(bookmark, kSceneWorld);
+    // As the model thumbnail sets its view up: a preview of its own world that the pipeline switch keeps on.
+    const ViewId thumbnail = AddViewAt(rs, "Editor Model Thumbnail View", ViewPurpose::EditorPreview,
+                                       ViewParticipation::OnDemand, {100.0f, 5.0f, 0.0f});
+    rs.Views().SetViewWorldId(thumbnail, kThumbnailWorld);
+    // As the far representation bake sets its view up: a capture with no world id.
+    const ViewId capture =
+        AddViewAt(rs, "FarBake.View", ViewPurpose::UtilityCapture, ViewParticipation::OnDemand, {200.0f, 5.0f, 0.0f});
+
+    rs.Views().RequestViewFrame(scene);
+    rs.Views().RequestViewFrame(bookmark);
+    rs.Views().RequestViewFrame(thumbnail);
+    rs.Views().RequestViewFrame(capture);
+    rs.Views().BeginFrame();
+
+    TerrainECS::TerrainRenderedViews rendered;
+    rendered.Collect(rs.Views(), kSceneWorld);
+    ASSERT_EQ(rendered.CameraEyes.size(), 2u)
+        << "the bookmark preview requests no terrain page, or a thumbnail or a capture view requests some";
+    EXPECT_NEAR(rendered.CameraEyes[0].Y, 1000.0, 1e-3);
+    EXPECT_NEAR(rendered.CameraEyes[1].Y, 500.0, 1e-3);
+    EXPECT_EQ(rendered.PageCameras.size(), 2u);
+}
+
+// The terrain streams out to the far clip that the camera's owner set: a reverse-Z camera that clips at 5 km
+// gives a far clip of 5 km, past the 1 km default.
+TEST(ViewRegistryTests, TheTerrainFarClipIsTheCamerasCullingRange)
+{
+    constexpr float32 kFar = 5000.0f;
+    RenderServices rs;
+    const CameraId camera = rs.Views().AllocateCamera("far clip");
+    CameraData data{};
+    data.view = Mathematics::MakeLookAtLH(Mathematics::Vector3{}, Mathematics::Vector3{0.0f, 0.0f, 1.0f},
+                                          Mathematics::Vector3{0.0f, 1.0f, 0.0f});
+    data.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0f, 1.5f, 0.5f, kFar);
+    rs.Views().SetCameraData(camera, ::GameEngine::Tests::TestCameraWithEye(data), {0.5f, kFar});
+    rs.Views().AllocateView("far clip", camera, ViewPurpose::Game);
+    rs.Views().BeginFrame();
+
+    TerrainECS::TerrainRenderedViews rendered;
+    rendered.Collect(rs.Views(), 0);
+    ASSERT_EQ(rendered.CameraEyes.size(), 1u);
+    EXPECT_EQ(rendered.MaxFarClip, kFar);
+}
+
+// A refill of the terrain's views keeps nothing of the last views: a 5 km view 300 km out that looks off +Z sets
+// every field away from its default; with that view off the pipeline, every field is its default again.
+TEST(ViewRegistryTests, ARefillOfTheTerrainViewsKeepsNothingOfTheLastViews)
+{
+    constexpr float32 kFar = 5000.0f;
+    RenderServices rs;
+    const Mathematics::WorldPosition eye{299519.99, 120.0, 300000.01};
+    const Mathematics::Vector3 eye32 = eye - Mathematics::WorldPosition{};
+    CameraData data{};
+    data.view = Mathematics::MakeLookAtLH(eye32, eye32 + Mathematics::Vector3{0.6f, -0.2f, 0.8f},
+                                          Mathematics::Vector3{0.0f, 1.0f, 0.0f});
+    data.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0f, 1.5f, 0.5f, kFar);
+    data.viewProj = data.proj * data.view;
+    SetCameraEye(data, eye);
+    const CameraId camera = rs.Views().AllocateCamera("far");
+    rs.Views().SetCameraData(camera, data, {0.5f, kFar});
+    const ViewId view = rs.Views().AllocateView("far", camera, ViewPurpose::Game);
+    rs.Views().BeginFrame();
+    TerrainECS::TerrainRenderedViews rendered;
+    rendered.Collect(rs.Views(), 0);
+    const TerrainECS::TerrainRenderedViews defaults;
+    ASSERT_EQ(rendered.CameraEyes.size(), 1u);
+    ASSERT_EQ(rendered.ViewIds.size(), 1u);
+    ASSERT_EQ(rendered.PageCameras.size(), 1u);
+    ASSERT_NE(rendered.Direction.x, defaults.Direction.x);
+    ASSERT_NE(rendered.Direction.z, defaults.Direction.z);
+    ASSERT_NE(rendered.MaxFarClip, defaults.MaxFarClip);
+    ASSERT_NE(rendered.PageFocalScale, defaults.PageFocalScale);
+    ASSERT_NE(rendered.RenderOriginSector, defaults.RenderOriginSector);
+
+    rs.Views().SetViewActiveRenderPipeline(view, false);
+    rs.Views().BeginFrame();
+    rendered.Collect(rs.Views(), 0);
+    EXPECT_EQ(rendered.CameraEyes.size(), 0u);
+    EXPECT_EQ(rendered.ViewIds.size(), 0u);
+    EXPECT_EQ(rendered.PageCameras.size(), 0u);
+    EXPECT_EQ(rendered.Direction.x, defaults.Direction.x);
+    EXPECT_EQ(rendered.Direction.y, defaults.Direction.y);
+    EXPECT_EQ(rendered.Direction.z, defaults.Direction.z);
+    EXPECT_EQ(rendered.MaxFarClip, defaults.MaxFarClip);
+    EXPECT_EQ(rendered.PageFocalScale, defaults.PageFocalScale);
+    EXPECT_EQ(rendered.RenderOriginSector.x, defaults.RenderOriginSector.x);
+    EXPECT_EQ(rendered.RenderOriginSector.z, defaults.RenderOriginSector.z);
 }
 
 // The derived near and culling range are the ranges the owner set, not values read from the
@@ -514,7 +966,65 @@ TEST(ViewRegistryTests, ACameraAt125KmMovingATenthOfAMeterPerSecondMovesOnEveryF
         rs.Views().SetCameraData(camera, active.ToCameraData(1.0f), active.ToCameraRanges());
         const float32 translationX = rs.Views().ResolveCameraData(view).viewRel[3][0];
         if (frame > 0)
+        {
             EXPECT_NE(translationX, previousTranslationX) << "frame " << frame;
+        }
         previousTranslationX = translationX;
+    }
+}
+
+// A view that sets a strategy of the kind it holds, as a host does each frame, selects nothing new: the
+// handlers hear a strategy only when the view held none or one of another type.
+TEST(ViewRegistryTests, ACullingStrategyOfTheKindTheViewHoldsCallsNoHandler)
+{
+    RenderServices rs;
+    int selections = 0;
+    const ScopedSubscription subscription =
+        rs.Views().RegisterCullingStrategySelected([&selections](const ICullingStrategy&) { ++selections; });
+    const ViewId view = rs.Views().AllocateView("view", rs.Views().AllocateCamera("cam"));
+
+    rs.Views().SetViewCullingStrategy(view, std::make_shared<HzbCullingStrategy>());
+    rs.Views().SetViewCullingStrategy(view, std::make_shared<HzbCullingStrategy>());
+    EXPECT_EQ(selections, 1) << "a second occlusion strategy is the kind the view holds";
+    rs.Views().SetViewCullingStrategy(view, std::make_shared<NoneCullingStrategy>());
+    EXPECT_EQ(selections, 2) << "another type is a new selection";
+    rs.Views().SetViewCullingStrategy(view, nullptr);
+    rs.Views().SetViewCullingStrategy(view, std::make_shared<HzbCullingStrategy>());
+    EXPECT_EQ(selections, 3) << "a view of the default strategy selects again";
+}
+
+// A turned game camera gives back the eye it was set with, bit for bit, through the registry's record and its
+// copy: near the origin, in a sector above it and 300 km out. The surface pages' wedges read that eye rounded once.
+TEST(ViewRegistryTests, EveryCopyOfACameraCarriesTheEyeItWasSetWith)
+{
+    const Mathematics::Quaternion rotation =
+        Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3{0.0f, 1.0f, 0.0f}, Mathematics::ToRadians(30.0f)) *
+        Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3{1.0f, 0.0f, 0.0f}, Mathematics::ToRadians(-20.0f));
+    const Mathematics::WorldPosition eyes[] = {{300.0001, 2.0, -40.0}, {12.37, 600.21, -19.83},
+                                               {300012.37, 6.21, 299980.13}};
+    for (const Mathematics::WorldPosition& eye : eyes)
+    {
+        RenderServices rs;
+        const CameraId camera = rs.Views().AllocateCamera("camera");
+        const ViewId view = rs.Views().AllocateView("view", camera, ViewPurpose::EditorScene);
+        const Components::Transform pose =
+            Components::Transform::FromTRS(eye, rotation, Mathematics::Vector3{1.0f, 1.0f, 1.0f});
+        Camera active{};
+        active.SetPose(pose.ToMatrix4x4(Mathematics::Vector3{}), eye);
+        rs.Views().SetCameraData(camera, active.ToCameraData(1.5f), active.ToCameraRanges());
+        rs.Views().BeginFrame();
+
+        const Mathematics::WorldPosition resolved = CameraEye(rs.Views().ResolveCameraData(view));
+        const Mathematics::WorldPosition stored = CameraEye(*rs.Views().FindCameraData(camera));
+        EXPECT_EQ(resolved, eye) << "eye x " << eye.X;
+        EXPECT_EQ(stored, eye) << "eye x " << eye.X;
+
+        const CameraData& data = *rs.Views().FindCameraData(camera);
+        TerrainECS::TerrainRenderedViews rendered;
+        rendered.Collect(rs.Views(), 0);
+        ASSERT_EQ(rendered.PageCameras.size(), 1u);
+        const Mathematics::Vector3 cameraPos{data.cameraPos.x, data.cameraPos.y, data.cameraPos.z};
+        EXPECT_EQ(rendered.PageCameras[0].Position, Mathematics::WorldPosition::FromVector3(cameraPos))
+            << "eye x " << eye.X;
     }
 }

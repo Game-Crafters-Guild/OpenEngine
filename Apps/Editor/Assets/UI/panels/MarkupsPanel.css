@@ -230,7 +230,6 @@
 	gap: 6px;
 }
 
-/* The way back to the status color, beside the color row's swatch: a bare glyph. */
 /* The reset glyph on the theme's icon button (.icon-button sizes and plates it). */
 .markup-inspector-color-reset {
 	background-image: url("editor:Icons/ResetReload.svg");
@@ -296,8 +295,11 @@
 	background-position: center;
 }
 
-.markups-eye-off {
-	opacity: 0.35;
+/* A hidden mark-up's eye shows the eye-off glyph. The glyph tells the state, and the hidden row's own
+   opacity (.markups-row-hidden) already dims it. The rule names the eye's classes to outrank the
+   glyph rule above (0,4,0). */
+.button.icon-button.markups-eye.markups-eye-off {
+	background-image: url("editor:Icons/eye-off.svg");
 }
 
 .markups-empty {

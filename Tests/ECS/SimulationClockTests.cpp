@@ -4,13 +4,17 @@
 
 #include <gtest/gtest.h>
 
+#include "ECS/ECSTemplates.h"
 #include "ECS/SimulationClock.h"
 #include "ECS/SystemScheduling.h"
 #include "ECS/Systems.h"
 #include "ECS/World.h"
+#include "TestComponents.h"
 
 #include <algorithm>
+#include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -76,6 +80,102 @@ size_t LastIndexOf(const std::vector<RunRecord>& log, const std::string& id)
             return i - 1;
     return log.size();
 }
+
+// Counts its visits to each entity with Temporary and asks to destroy the entity.
+class DestroyTemporarySystem : public ISystem
+{
+public:
+    static constexpr SystemCadence Cadence = SystemCadence::Simulation;
+    explicit DestroyTemporarySystem(int* visits) : m_Visits(visits) {}
+    void Update(World& world, float32) override
+    {
+        world.Query<Read<test::Temporary>>().Each([this, &world](EntityHandle entity, const test::Temporary&) {
+            ++*m_Visits;
+            world.DestroyEntity(entity);
+        });
+    }
+    const char* GetName() const override { return "DestroyTemporary"; }
+
+private:
+    int* m_Visits;
+};
+
+// Counts its visits to each entity with Temporary and asks to remove the Temporary.
+class RemoveTemporarySystem : public ISystem
+{
+public:
+    static constexpr SystemCadence Cadence = SystemCadence::Simulation;
+    explicit RemoveTemporarySystem(int* visits) : m_Visits(visits) {}
+    void Update(World& world, float32) override
+    {
+        world.Query<Read<test::Temporary>>().Each([this, &world](EntityHandle entity, const test::Temporary&) {
+            ++*m_Visits;
+            world.RemoveComponent<test::Temporary>(entity);
+        });
+    }
+    const char* GetName() const override { return "RemoveTemporary"; }
+
+private:
+    int* m_Visits;
+};
+
+// Records how many entities with Temporary each step sees, then spawns one more.
+class SpawnTemporarySystem : public ISystem
+{
+public:
+    static constexpr SystemCadence Cadence = SystemCadence::Simulation;
+    explicit SpawnTemporarySystem(std::vector<size_t>* seen) : m_Seen(seen) {}
+    void Update(World& world, float32) override
+    {
+        m_Seen->push_back(world.Query<Read<test::Temporary>>().Count());
+        world.AddComponent(world.CreateEntity(), test::Temporary{});
+    }
+    const char* GetName() const override { return "SpawnTemporary"; }
+
+private:
+    std::vector<size_t>* m_Seen;
+};
+
+// Records how many entities with Temporary each step sees.
+class CountTemporarySystem : public ISystem
+{
+public:
+    static constexpr SystemCadence Cadence = SystemCadence::Simulation;
+    explicit CountTemporarySystem(std::vector<size_t>* seen) : m_Seen(seen) {}
+    void Update(World& world, float32) override { m_Seen->push_back(world.Query<Read<test::Temporary>>().Count()); }
+    const char* GetName() const override { return "CountTemporary"; }
+
+private:
+    std::vector<size_t>* m_Seen;
+};
+
+// A Frame system that asks to destroy each entity with Temporary.
+class FrameDestroyTemporarySystem : public ISystem
+{
+public:
+    void Update(World& world, float32) override
+    {
+        world.Query<Read<test::Temporary>>().Each(
+            [&world](EntityHandle entity, const test::Temporary&) { world.DestroyEntity(entity); });
+    }
+    const char* GetName() const override { return "FrameDestroyTemporary"; }
+};
+
+// Adds the Simulation system T to `manager`: through a plan, or on the flat path with no plan.
+template <typename T, typename Arg>
+void AddSimulationSystem(SystemManager& manager, bool planned, Arg arg)
+{
+    if (!planned)
+    {
+        manager.AddSystem<T>(arg);
+        return;
+    }
+    SystemScheduleBuilder builder;
+    builder.Add<T>("Step", SystemPhase::Early, 0, {}, arg);
+    builder.BuildAndRegisterWithWaves(manager);
+}
+
+constexpr float32 kThreeStepFrame = 3.0f / 60.0f;
 } // namespace
 
 TEST(SimulationClock, StepsAreTheWholeStepsTheFrameDeltasHold)
@@ -196,6 +296,79 @@ TEST(SimulationClock, TimeScaleMultipliesTheFrameDelta)
     EXPECT_EQ(clock.GetStepsThisFrame(), 2u);
 }
 
+TEST(SimulationClock, InfiniteOrNaNScaleOrStepIsRefusedAndTheClockStepsOn)
+{
+    SimulationClock clock;
+    for (const float64 value : {std::numeric_limits<float64>::infinity(), std::numeric_limits<float64>::quiet_NaN()})
+    {
+        EXPECT_FALSE(clock.SetTimeScale(value)) << value;
+        EXPECT_EQ(clock.GetTimeScale(), 1.0) << value;
+        EXPECT_FALSE(clock.SetFixedDeltaSeconds(value)) << value;
+        EXPECT_EQ(clock.GetFixedDeltaSeconds(), kStep) << value;
+    }
+    clock.Advance(kStep * 2.5);
+    EXPECT_EQ(clock.GetStepsThisFrame(), 2u);
+    EXPECT_NEAR(clock.GetAlpha(), 0.5f, 1.0e-6f);
+    clock.Advance(kStep * 0.5);
+    EXPECT_EQ(clock.GetStepsThisFrame(), 1u);
+}
+
+TEST(SimulationClock, PausedClockRunsNoStepAndKeepsTheTickTheAlphaAndTheTimeScale)
+{
+    SimulationClock clock;
+    clock.SetTimeScale(2.0);
+    clock.Advance(kStep * 0.75);
+    ASSERT_TRUE(clock.BeginStep());
+    ASSERT_FALSE(clock.BeginStep());
+    clock.Pause(SimulationClock::PauseSource::Game);
+    EXPECT_TRUE(clock.IsPaused());
+    EXPECT_EQ(clock.GetTimeScale(), 2.0);
+    clock.Advance(kStep * 3.0);
+    EXPECT_EQ(clock.GetStepsThisFrame(), 0u);
+    EXPECT_FALSE(clock.BeginStep());
+    EXPECT_EQ(clock.GetTick(), 1u);
+    EXPECT_NEAR(clock.GetAlpha(), 0.5f, 1.0e-6f);
+}
+
+TEST(SimulationClock, ResumedClockRunsAtTheTimeScaleFromBeforeThePause)
+{
+    SimulationClock clock;
+    clock.SetTimeScale(2.0);
+    clock.Pause(SimulationClock::PauseSource::Game);
+    clock.Advance(kStep);
+    EXPECT_EQ(clock.GetStepsThisFrame(), 0u);
+    clock.Resume(SimulationClock::PauseSource::Game);
+    EXPECT_FALSE(clock.IsPaused());
+    clock.Advance(kStep);
+    EXPECT_EQ(clock.GetStepsThisFrame(), 2u);
+
+    // The pause is not counted: one Resume ends it after two Pause calls.
+    clock.Pause(SimulationClock::PauseSource::Game);
+    clock.Pause(SimulationClock::PauseSource::Game);
+    clock.Resume(SimulationClock::PauseSource::Game);
+    EXPECT_FALSE(clock.IsPaused());
+}
+
+// The game and the editor pause the clock each with its own request: one cannot resume the other's.
+TEST(SimulationClock, ClockStaysPausedUntilEverySourceResumes)
+{
+    for (const auto [first, second] : {std::pair{SimulationClock::PauseSource::Game, SimulationClock::PauseSource::Editor},
+                                       std::pair{SimulationClock::PauseSource::Editor, SimulationClock::PauseSource::Game}})
+    {
+        SimulationClock clock;
+        clock.Pause(first);
+        clock.Pause(second);
+        clock.Resume(first);
+        EXPECT_TRUE(clock.IsPaused());
+        clock.Advance(kStep);
+        EXPECT_EQ(clock.GetStepsThisFrame(), 0u);
+        clock.Resume(second);
+        EXPECT_FALSE(clock.IsPaused());
+        clock.Advance(kStep);
+        EXPECT_EQ(clock.GetStepsThisFrame(), 1u);
+    }
+}
+
 TEST(SimulationClock, SameFrameDeltasGiveTheSameTicks)
 {
     const std::vector<float64> deltas{0.016, 0.0331, 0.0072, 0.3, 0.0, 0.0169, 0.05, 0.001};
@@ -314,6 +487,113 @@ TEST(SimulationCadence, UnplannedSimulationSystemRunsOncePerStep)
     EXPECT_EQ(Count(log, "Frame"), 1);
 }
 
+// A destroy that a step asks for takes effect before the next step: the system visits the
+// entity once in a frame of 3 steps, and the entity is gone at the end of the frame.
+TEST(SimulationCadence, DestroyInAStepTakesEffectBeforeTheNextStep)
+{
+    for (const bool planned : {true, false})
+    {
+        SCOPED_TRACE(planned ? "planned" : "flat");
+        World world(nullptr);
+        SystemManager manager;
+        int visits = 0;
+        AddSimulationSystem<DestroyTemporarySystem>(manager, planned, &visits);
+        const EntityHandle entity = world.CreateHandle(test::Temporary{});
+
+        manager.Update(world, kThreeStepFrame);
+        EXPECT_EQ(world.GetSimulationClock().GetStepsThisFrame(), 3u);
+        EXPECT_EQ(visits, 1);
+        EXPECT_FALSE(world.IsValid(entity));
+    }
+}
+
+// A component remove that a step asks for takes effect before the next step.
+TEST(SimulationCadence, RemoveInAStepTakesEffectBeforeTheNextStep)
+{
+    for (const bool planned : {true, false})
+    {
+        SCOPED_TRACE(planned ? "planned" : "flat");
+        World world(nullptr);
+        SystemManager manager;
+        int visits = 0;
+        AddSimulationSystem<RemoveTemporarySystem>(manager, planned, &visits);
+        const EntityHandle entity = world.CreateHandle(test::Temporary{});
+
+        manager.Update(world, kThreeStepFrame);
+        EXPECT_EQ(visits, 1);
+        EXPECT_TRUE(world.IsValid(entity));
+        EXPECT_FALSE(world.HasComponent<test::Temporary>(entity));
+    }
+}
+
+// A component add that a step asks for takes effect before the next step: each step sees the
+// entities of the steps before it, and the frame ends with one entity per step.
+TEST(SimulationCadence, SpawnInAStepIsSeenByTheNextStep)
+{
+    for (const bool planned : {true, false})
+    {
+        SCOPED_TRACE(planned ? "planned" : "flat");
+        World world(nullptr);
+        SystemManager manager;
+        std::vector<size_t> seen;
+        AddSimulationSystem<SpawnTemporarySystem>(manager, planned, &seen);
+
+        manager.Update(world, kThreeStepFrame);
+        EXPECT_EQ(seen, (std::vector<size_t>{0u, 1u, 2u}));
+        EXPECT_EQ(world.Query<Read<test::Temporary>>().Count(), 3u);
+    }
+}
+
+// A Frame system after the simulation block keeps the frame boundary: its deferred destroy
+// waits for the next flush of the world.
+TEST(SimulationCadence, FrameSystemChangeAfterTheStepsWaitsForTheNextFlush)
+{
+    for (const bool planned : {true, false})
+    {
+        SCOPED_TRACE(planned ? "planned" : "flat");
+        World world(nullptr);
+        SystemManager manager;
+        std::vector<RunRecord> log;
+        if (planned)
+        {
+            SystemScheduleBuilder builder;
+            builder.Add<SimulationRecordingSystem>("Step", SystemPhase::Early, 0, {}, &log, "Step");
+            builder.Add<FrameDestroyTemporarySystem>("Destroy", SystemPhase::Early, 0, {"Step"});
+            builder.BuildAndRegisterWithWaves(manager);
+        }
+        else
+        {
+            manager.AddSystem<SimulationRecordingSystem>(&log, "Step");
+            manager.AddSystem<FrameDestroyTemporarySystem>();
+        }
+        const EntityHandle entity = world.CreateHandle(test::Temporary{});
+
+        manager.Update(world, kThreeStepFrame);
+        EXPECT_EQ(Count(log, "Step"), 3);
+        EXPECT_TRUE(world.IsValid(entity));
+
+        world.ProcessCommands();
+        EXPECT_FALSE(world.IsValid(entity));
+    }
+}
+
+// A Frame system before the simulation block: its deferred destroy takes effect at the end of
+// the first step, so the later steps do not see the entity.
+TEST(SimulationCadence, FrameSystemChangeBeforeTheStepsTakesEffectAfterTheFirstStep)
+{
+    World world(nullptr);
+    SystemManager manager;
+    std::vector<size_t> seen;
+    SystemScheduleBuilder builder;
+    builder.Add<FrameDestroyTemporarySystem>("Destroy", SystemPhase::Early, 0, {});
+    builder.Add<CountTemporarySystem>("Count", SystemPhase::Early, 0, {"Destroy"}, &seen);
+    builder.BuildAndRegisterWithWaves(manager);
+    world.CreateHandle(test::Temporary{});
+
+    manager.Update(world, kThreeStepFrame);
+    EXPECT_EQ(seen, (std::vector<size_t>{1u, 0u, 0u}));
+}
+
 // A Gameplay Frame system gets the clock's frame seconds: 0 while paused, at most a quarter second
 // after a hitch. A Real Frame system gets the frame delta.
 TEST(SystemTime, GameplaySystemGetsTheClockFrameSecondsAndRealSystemTheFrameDelta)
@@ -338,4 +618,33 @@ TEST(SystemTime, GameplaySystemGetsTheClockFrameSecondsAndRealSystemTheFrameDelt
     ASSERT_EQ(log.size(), 2u);
     for (const RunRecord& run : log)
         EXPECT_FLOAT_EQ(run.DeltaTime, run.Id == "Gameplay" ? 0.25f : 1.0f) << run.Id << " after a hitch";
+
+    log.clear();
+    world.GetSimulationClock().Pause(SimulationClock::PauseSource::Game);
+    manager.Update(world, 0.1f);
+    ASSERT_EQ(log.size(), 2u);
+    for (const RunRecord& run : log)
+        EXPECT_FLOAT_EQ(run.DeltaTime, run.Id == "Gameplay" ? 0.0f : 0.1f) << run.Id << " while the game pauses";
+}
+
+TEST(SimulationClock, GameplayDeltaClampsHitchesScalesAndZeroesWhilePaused)
+{
+    SimulationClock clock;
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(0.016), 0.016);
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(-0.05), 0.0);
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(1.0), SimulationClock::kMaxFrameDeltaSeconds);
+
+    ASSERT_TRUE(clock.SetTimeScale(0.5));
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(0.016), 0.008);
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(1.0), SimulationClock::kMaxFrameDeltaSeconds * 0.5);
+
+    ASSERT_TRUE(clock.SetTimeScale(0.0));
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(0.016), 0.0);
+
+    ASSERT_TRUE(clock.SetTimeScale(2.0));
+    clock.Pause(SimulationClock::PauseSource::Game);
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(0.016), 0.0);
+    clock.Resume(SimulationClock::PauseSource::Game);
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(0.016), 0.032);
+    EXPECT_DOUBLE_EQ(clock.ComputeGameplayDeltaSeconds(1.0), SimulationClock::kMaxFrameDeltaSeconds * 2.0);
 }

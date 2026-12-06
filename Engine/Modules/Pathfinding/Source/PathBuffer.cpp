@@ -6,7 +6,7 @@
 namespace GameEngine::Pathfinding
 {
 
-PathHandle PathBuffer::AllocatePath(const PathPoint* points, uint32 count)
+PathHandle PathBuffer::AllocatePath(const Mathematics::WorldPosition* points, uint32 count)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
 
@@ -60,7 +60,7 @@ uint32 PathBuffer::GetPointCount(PathHandle handle) const
     return static_cast<uint32>(entry.Points.size());
 }
 
-uint32 PathBuffer::CopyPoints(PathHandle handle, PathPoint* outBuffer, uint32 bufferCapacity) const
+uint32 PathBuffer::CopyPoints(PathHandle handle, Mathematics::WorldPosition* outBuffer, uint32 bufferCapacity) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
 
@@ -73,23 +73,23 @@ uint32 PathBuffer::CopyPoints(PathHandle handle, PathPoint* outBuffer, uint32 bu
 
     uint32 count = static_cast<uint32>(entry.Points.size());
     uint32 toCopy = (count < bufferCapacity) ? count : bufferCapacity;
-    std::memcpy(outBuffer, entry.Points.data(), toCopy * sizeof(PathPoint));
+    std::memcpy(outBuffer, entry.Points.data(), toCopy * sizeof(Mathematics::WorldPosition));
     return toCopy;
 }
 
-PathPoint PathBuffer::GetPoint(PathHandle handle, uint32 index) const
+Mathematics::WorldPosition PathBuffer::GetPoint(PathHandle handle, uint32 index) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
 
     if (handle.Index >= m_Entries.size())
-        return PathPoint{0.0f, 0.0f, 0.0f};
+        return Mathematics::WorldPosition{};
 
     const Entry& entry = m_Entries[handle.Index];
     if (entry.Generation != handle.Generation || !entry.Active)
-        return PathPoint{0.0f, 0.0f, 0.0f};
+        return Mathematics::WorldPosition{};
 
     if (index >= entry.Points.size())
-        return PathPoint{0.0f, 0.0f, 0.0f};
+        return Mathematics::WorldPosition{};
 
     return entry.Points[index];
 }

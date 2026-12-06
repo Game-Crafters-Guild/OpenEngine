@@ -2,6 +2,12 @@
 
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 
+namespace GameEngine::Engine::Renderer
+{
+struct HeightFogParamsUBO;
+struct PostProcessSettings;
+} // namespace GameEngine::Engine::Renderer
+
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
 
@@ -19,6 +25,12 @@ class HeightFogParamsUploadNode final : public IRenderPipelineNode
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void DeclareForView(ViewDeclare& d) override;
+
+    /// Fills the HeightFogParams of `post` for a view drawn from `camera` (null: the world origin's frame), lit
+    /// by the sun of `sunViewId`. A view drawn without a pipeline of its own (a planar mirror) uses it with the
+    /// settings of the view it serves.
+    static void Build(RenderServices& services, Rendering::ViewId sunViewId, const PostProcessSettings& post,
+                      const Rendering::CameraData* camera, HeightFogParamsUBO& out);
 
   private:
     std::string m_Id;

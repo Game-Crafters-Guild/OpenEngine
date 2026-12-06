@@ -3,7 +3,9 @@ title: The night sky
 description: How the physical sky lights a night with the moon, how the moon's phase follows its cycle, what the night sky's own glow adds, how the stars are drawn, and how exposure shows the result.
 ---
 
-At night the physical sky uses physical values, as it does by day. The moon is a second light source in the sky. It lights the atmosphere from its own direction, and it lights the ground through the directional light that the sky drives. A clear night without a moon keeps the natural glow of the night sky. Exposure decides how bright the result looks.
+At night the physical sky uses physical values, as it does by day, except for the color of the moon's light ([The moon's light](#the-moons-light)). The moon is a second light source in the sky. It lights the atmosphere from its own direction, and it lights the ground through the directional light that the sky drives. A clear night without a moon keeps the natural glow of the night sky. Exposure decides how bright the result looks.
+
+On a planet, the sky reads its night at the ground under the main camera (the Game view's camera when there is one, else the Scene View's). The main camera is on a planet when the terrain whose surface is nearest the camera is that planet and the camera is not deeper inside it than its lowest ground; any other camera gets the flat sky ([exposure](exposure.mdx#the-two-meters)). Its colors and its stars follow the sun's height above that ground, not above the world's up axis. The sky keeps its hour at the planet's top, the point on world +Y over the planet's center. The sky inspector's sun card describes the sun for a camera at the main camera's place: its height above the horizon the camera sees (the Day Cycle window shows the same height), "straight overhead" and "directly below you" for the ground under the camera, and at noon the side the sun is on there. Where the sun is under the camera's horizon while it still lights the planet's top, the card says that no direct sunlight reaches the ground there, then where the sun stands at the top and what it gives. The card's day, noon and moon lines and the **Over the day** graph give the day and the night at the planet's top, and say so. When the sky's **Time of Day** puts the sun at noon over the planet's top, the far side of the planet shows midnight. A sky that follows a linked light reads the light's height the same way. The **Sun Tint** keys read the sun over the horizon the camera sees, so a camera high above ground at dusk keeps the day's sun color.
 
 To see the night at another hour while you work, scrub the time of day in the [Day Cycle window](day-cycle-profiles.mdx#the-scrub-previews-the-time-of-day): the Scene View follows the scrub, and the scene keeps its own **Time of Day**.
 
@@ -17,7 +19,9 @@ The moon uses this value in three places:
 - The linked directional light. At night the light that the sky drives comes from the moon's direction, with the moon's illuminance for the phase.
 - The moon's disk. The disk has the surface brightness of the real moon. A full moon 33 degrees up averages about 3,300 cd/m² over its face (measured), and bright highlands reach about 8,500 cd/m². **Moon size** makes the disk larger or smaller, as a telephoto lens does. It does not change the disk's brightness or the moon's light. So a full or quarter moon shows in the day sky, as the real moon does.
 
-The moon's light is slightly warmer than sunlight, because the lunar surface reflects red light better than blue light. Dimming the sun does not change the moon.
+The moon's light is a cool blue-white. This color is artistic: it gives the night its blue. The light has the same luminance as the moon's disk, so the color does not change how bright the night is. The ground, the clouds, the moonlit sky, the sky light, the fog and the water take their night color from this light. A fire or a lamp keeps its own color, and the sun's twilight keeps its own color. The air reddens the moon's light near the horizon, so at moonrise the light is still red-orange.
+
+The moon's disk keeps the color of the real moon, slightly warmer than sunlight, because the lunar surface reflects red light better than blue light. So the glow around the moon is cooler than the disk. Dimming the sun does not change the moon.
 
 ## The moon's phase
 
@@ -58,7 +62,7 @@ Some terms model the sky, some depend on who looks at it, and some are a look:
 
 - **The sky (physical).** The count law of the star field, each star's flux, the extinction along the star, the visibility threshold against the sky behind it, and the twinkle's amount by airmass.
 - **Seen by.** Camera, the default, draws every star in its own color, with no glare. Eye draws the stars as an eye used to the dark sees them: the glare around a bright star (CIE 146) and faint stars fading to white. Both use the eye's visibility threshold; Limit sets how many stars show.
-- **The look (artistic).** The compression, the glow, the spikes, the core's scale, the sparkle shape, the twinkle rate and the night tint.
+- **The look (artistic).** The compression, the glow, the spikes, the core's scale, the sparkle shape and the twinkle rate.
 
 The engine ships the **Vivid** look, seen by a camera, as its default. Vivid is artistic. The **Physical** preset is one pick away: it sets every artistic setting to its physical value.
 
@@ -68,6 +72,8 @@ The engine ships the **Vivid** look, seen by a camera, as its default. Vivid is 
 - **Color.** Each star has the color of its temperature, reddened by the air near the horizon. With **Seen by: Eye**, faint stars fade to white, as the eye's rod vision sees them: a star brighter than magnitude 3.5 keeps its full color, and the color fades to white between magnitude 3.5 and magnitude 5.5. With **Seen by: Camera**, every star keeps its color. The highlight compression does not change the color.
 - **Visibility.** The eye sees a fainter star against a darker sky. The engine uses the eye's threshold for a point of light against a background (Schaefer 1993): the limiting magnitude is the setting's value under a moonless sky, about 4 under a full-moon sky, and about -4 in daylight. The engine reads the sky behind each star, so at dusk the bright stars come out first, and near the moon fewer stars show.
 - **Twinkle.** Stars near the horizon twinkle (scintillation). Stars overhead stay steady.
+
+How much of a star's color shows on screen depends on the look: the **Photographic** look keeps more of it than the **Neutral** look.
 
 ## Star settings
 
@@ -88,14 +94,14 @@ The star settings are on the **Sky Environment** component, in the inspector's *
 
 ## Star presets
 
-The **Preset** list sets the star settings and the night tint together, with one pick and one undo step. Each preset shows the same patch of the night sky in that look, its name, and one line:
+The **Preset** list sets the star settings with one pick and one undo step. Each preset shows the same patch of the night sky in that look, its name, and one line:
 
-- **Vivid** (the default, artistic): a dark site's star count, the brightest stars glowing with four thin diffraction spikes two to three glow radii long, a tighter core, and the full navy night tint.
-- **Restrained**: Vivid without the spikes, with the physical core, a soft round glow (0.8) around the bright stars and half the night tint. The glow is what tells it from Physical.
-- **Classic**: every star is a four-pointed sparkle, with a soft glow (0.8) and half the night tint.
-- **Physical**: every artistic setting at its neutral value (highlights 1, no glow, no spikes, core 1, the Point shape, no tint). It sets the limit to 6.5, the naked eye's limit, so fewer faint stars show, and the twinkle rate to 12, its top.
+- **Vivid** (the default, artistic): a dark site's star count, the brightest stars glowing with four thin diffraction spikes two to three glow radii long, and a tighter core.
+- **Restrained**: Vivid without the spikes, with the physical core, and a soft round glow (0.8) around the bright stars. The glow is what tells it from Physical.
+- **Classic**: every star is a four-pointed sparkle, with a soft glow (0.8).
+- **Physical**: every artistic setting at its neutral value (highlights 1, no glow, no spikes, core 1, the Point shape). It sets the limit to 6.5, the naked eye's limit, so fewer faint stars show, and the twinkle rate to 12, its top.
 
-The presets do not change **Seen by**, the sky's exposure trim or any other sky setting. Physical with the default **Seen by: Camera** is the sky as a camera records it. The field shows the preset that the star settings and the night tint match. After you change a star setting or the night tint by hand, the field reads **Custom**. When only the night tint differs from every preset, the row says so under the field. Custom is not in the list: pick a preset to go back to one. The night tint is on each global **Post Process Volume**, and a preset sets it on all of them. If the world has no global Post Process Volume, the row says so, and a preset sets the star settings only. Add a global Post Process Volume to control the night tint.
+The presets do not change **Seen by**, the sky's exposure trim or any other sky setting. Physical with the default **Seen by: Camera** is the sky as a camera records it. The field shows the preset that the star settings match. After you change a star setting by hand, the field reads **Custom**. Custom is not in the list: pick a preset to go back to one.
 
 ## Falling stars
 
@@ -110,34 +116,15 @@ A falling star (a meteor) is one of the night sky's stars that moves: the same b
 | Show falling stars | `FallingStarsEnabled` | On | Draws falling stars at night, where the stars show. |
 | Interval (seconds) | `FallingStarIntervalSeconds` | 5 | The average time between two falling stars anywhere in the sky, in seconds. The range is 0.5 to 600. At the default of 5, a 60-degree view tilted up 20 degrees or more shows about one every 15 to 25 seconds, and a level view about one every 45 seconds. A clear night shows about one every 5 minutes, a strong meteor shower about one every 40 seconds. At most four falling stars are in the sky at the same time. |
 
-## The night tint
-
-The night tint is an artistic setting on the **Post Process Volume**. It gives a night image the blue color that films use for night scenes.
-
-- **Strength** sets how much the tint acts. 0 turns the tint off (physical). 1 gives the dark sky exactly the color's hue. The default is 1, the Vivid look, an artistic choice. A world without a global Post Process Volume uses the default.
-- **Color** sets the hue of the tint. Pick it with the color picker. Only the hue is used: the engine keeps the image's brightness. The engine applies the tint after the look, so the dark sky shows this hue exactly. The default is a navy blue.
-- In a scene file, the keys are `nightTintStrength` and `nightTintColor`. Each channel of `nightTintColor` is 0 to 1.
-
-The tint follows what the camera meters, before **Auto Min EV** and the **Compensation Curve**. It has its full effect on a scene that meters darker than 0.005 cd/m² and none on a scene that meters brighter than 0.05 cd/m²: a full moon (about 0.009 cd/m²) takes most of it; a room lit by a lamp (about 0.3 cd/m²), a dusk and a day take none.
-
-In a night image, the tint changes the dark sky and keeps the stars' color:
-
-- The star pass records the light that the stars add to each pixel. A pixel of sky that the stars make at least 1.5 times as bright as the sky alone keeps its color. Between 1.1 and 1.5 times, it keeps part of its color.
-- So the bright stars and their glows keep the stars' color. A faint star whose pixels stand less than 1.5 times above the sky behind them takes part of the tint.
-- The sky next to a building, a tree or terrain takes the tint up to its edge, and so does geometry in front of the stars.
-- The bright parts of a moonlit scene keep their color: the moon, a lit window. The tint acts in full on surfaces under 0.5 cd/m² (moonlight puts less than 0.1 cd/m² on the ground) and not at all above 2 cd/m². This is the scene's own brightness, before the exposure, so the exposure compensation curve and **Auto Min EV** do not change which surfaces take the tint.
-
-How much of a star's color shows on screen also depends on the look: the **Photographic** look keeps more of it than the **Neutral** look.
-
 ## Exposure at night
 
 A physical night is very dark compared to a day. A full moon lights the ground with less than one millionth of the sun's light. The camera's exposure decides what the picture shows:
 
-- Auto exposure meters the night and its **Compensation Curve** keeps it dark: by default a full moon is shown 2.5 stops under its metered exposure, so the ground sits about 4 stops under middle gray, the moon reads bright and the stars stand out. A moonless night reads below the **Auto Min EV** floor of -7, so it is held at the floor and shows darker still, with the stars on the night sky's glow.
+- Auto exposure meters the night and its **Compensation Curve** keeps it dark: by default a full moon is shown 2.5 stops under its metered exposure, so the ground sits about 4 stops under middle gray, the moon reads bright and the stars stand out. A moonless night reads below the **Auto Min** floor of -7, so it is held at the floor and shows darker still, with the stars on the night sky's glow.
 - The stars do not take the **Compensation Curve**: they keep the brightness the metered exposure gives them while the curve darkens the sky around them.
 - Under a full moon the sky is bright enough that the eye's threshold leaves only the brighter stars (about magnitude 4 and brighter), and fewer still near the moon; a moonless night shows the full star field.
 - The **Lights** meter reads a full moon at about EV100 -4 and a moonless night near -12.
 - The **Picture** meter, a game camera's default, reads the ground and the sky, not the stars. On the Basic 3D template it reads a full moon at 21:00 at EV100 -4.3 and a moonless night at -10.7.
-- A game camera and the Scene View share the floor (**Auto Min EV** -7) and the curve: the Scene View takes the scene's main camera's. The Scene View meters the Lights by default, so its night can sit a stop or so away from the Game View's.
+- A game camera and the Scene View share the floor (**Auto Min** -7) and the curve: the Scene View takes the scene's main camera's. The Scene View meters the Lights by default, so its night can sit a stop or so away from the Game View's.
 
 See [Exposure](exposure.mdx#the-scene-views-exposure).

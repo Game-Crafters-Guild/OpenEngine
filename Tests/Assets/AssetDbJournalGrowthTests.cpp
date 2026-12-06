@@ -577,11 +577,9 @@ TEST(AssetDbJournalGrowth, UnchangedProjectRescanLeavesTheStoreClean)
     JobSystem::WorkStealingThreadPool pool(2);
     AssetRegistry reg;
     ASSERT_TRUE(reg.Initialize(root, &pool));
-    {
-        // Drain the Initialize-kicked startup scan so the registry is quiet.
-        auto scan = reg.ScanDirectoryAsync(root, true);
-        (void)scan.get();
-    }
+    // Initialize starts the startup scan on the pool. Wait for it here: a second scan does not, and
+    // the startup scan's late writes would mark the store dirty after the save below.
+    reg.WaitForStartupScan();
     ASSERT_TRUE(reg.SaveToFile({}));
 
     auto pinned = reg.ProjectSourcePinned();
@@ -599,7 +597,7 @@ TEST(AssetDbJournalGrowth, UnchangedProjectRescanLeavesTheStoreClean)
     // being filtered upstream.
     {
         auto scan = reg.ScanDirectoryAsync(root, true);
-        EXPECT_GE(scan.get(), kFileCount) << "rescan skipped the register fan-in";
+        EXPECT_GE(scan.get().RegisteredCount, kFileCount) << "rescan skipped the register fan-in";
     }
     EXPECT_FALSE(pinned->StoreDirty.load(std::memory_order_relaxed))
         << "an unchanged rescan dirtied the project store";
@@ -611,7 +609,7 @@ TEST(AssetDbJournalGrowth, UnchangedProjectRescanLeavesTheStoreClean)
     WriteTextFile(root / "d.txt", "D");
     {
         auto scan = reg.ScanDirectoryAsync(root, true);
-        EXPECT_GE(scan.get(), kFileCount + 1);
+        EXPECT_GE(scan.get().RegisteredCount, kFileCount + 1);
     }
     EXPECT_TRUE(pinned->StoreDirty.load(std::memory_order_relaxed))
         << "a new file did not dirty the store";
@@ -634,10 +632,7 @@ TEST(AssetDbJournalGrowth, IdenticalMetadataReregistrationLeavesTheStoreClean)
     JobSystem::WorkStealingThreadPool pool(2);
     AssetRegistry reg;
     ASSERT_TRUE(reg.Initialize(root, &pool));
-    {
-        auto scan = reg.ScanDirectoryAsync(root, true);
-        (void)scan.get();
-    }
+    reg.WaitForStartupScan();
 
     AssetMetadata md{};
     md.Guid = reg.GetOrCreateAssetGUID(assetPath);

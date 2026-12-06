@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -38,6 +39,9 @@ namespace GameEngine.Scripting
         [DllImport(kLib, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_GameUI_FindElement(ulong entityId,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string id, out ulong outInstanceId);
+
+        [DllImport(kLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_GameUI_FindPointerTargetAt(float x, float y, out ulong outInstanceId);
 
         // Element layer — instance id and nothing else.
         [DllImport(kLib, CallingConvention = CallingConvention.Cdecl)]
@@ -264,14 +268,34 @@ namespace GameEngine.Scripting
         /// element while it lives, so state on a subclass of yours survives re-resolution.
         /// </para>
         /// <para>
-        /// entityId == 0 searches every mounted document and resolves a shared id to the lowest
-        /// owning entity id, so the winner is stable. Pass the owning UIDocument entity to scope
-        /// the search to one subtree.
+        /// <see cref="Entity.None"/>, the default, searches every mounted document and resolves a
+        /// shared id to the lowest owning entity id, so the winner is stable. Pass the owning
+        /// UIDocument entity to scope the search to one subtree.
         /// </para>
         /// </summary>
-        public static Element? FindElement(string elementId, ulong entityId = 0)
+        public static Element? FindElement(string elementId, Entity document = default)
         {
-            if (GE_GameUI_FindElement(entityId, elementId ?? string.Empty, out ulong instanceId) != 0)
+            if (GE_GameUI_FindElement(document.Bits, elementId ?? string.Empty, out ulong instanceId) != 0)
+                return null;
+            return ElementRegistry.Resolve(instanceId);
+        }
+
+        /// <summary>
+        /// The element of the game UI that takes the pointer at <paramref name="position"/>: the topmost
+        /// element there whose <c>pointer-events</c> is not <c>none</c>, by the same rule as the hover and
+        /// the clicks. Null over open screen, outside every UI document, and when nothing there takes the pointer.
+        /// </summary>
+        /// <remarks>
+        /// <paramref name="position"/> is in UI pixels from the top-left corner of the game UI, the space of
+        /// <see cref="Element.TryGetRect"/>, and is read against the last layout. It is for a point that is
+        /// not the mouse, such as a gamepad cursor or a ray that hits a UI surface:
+        /// <c>Input.GetMousePosition()</c> is in the host's units, not UI pixels. While a popup is open, a
+        /// point outside it finds nothing. The wrapper is the same instance <see cref="FindElement"/>
+        /// returns for the element.
+        /// </remarks>
+        public static Element? FindPointerTargetAt(Vector2 position)
+        {
+            if (GE_GameUI_FindPointerTargetAt(position.X, position.Y, out ulong instanceId) != 0)
                 return null;
             return ElementRegistry.Resolve(instanceId);
         }

@@ -7,6 +7,7 @@ add_library(Terrain OBJECT
     Source/CDLODQuadtree.cpp
     Source/CDLODSelection.cpp
     Source/TerrainNoiseStack.cpp
+    Source/TerrainNoiseFrame.cpp
 )
 
 target_compile_features(Terrain PUBLIC cxx_std_20)
@@ -23,6 +24,8 @@ target_link_libraries(Terrain
         Types
         Mathematics
         Logger
+        # Noise::NoiseAnchorCells2D in TerrainNoiseFrame.h, and the lattice coordinate of the value noise.
+        Noise
 )
 
 # Image: the 16-bit PNG heightmap decode.

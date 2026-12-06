@@ -35,3 +35,18 @@ TEST(SceneHierarchyReportTests, AChildUnderASwitchedOffParentReportsItsDerivedSt
     EXPECT_TRUE(childNode.value("enabled", false)) << "the child's own state is on";
     EXPECT_FALSE(childNode.value("enabledInHierarchy", true)) << "it is inactive through its parent";
 }
+
+// Each node names its entity by the handle's text, the form every tool takes back.
+TEST(SceneHierarchyReportTests, ANodeNamesItsEntityByTheHandlesText)
+{
+    ECS::World world(nullptr);
+    const ECS::EntityHandle root = world.CreateHandle(Components::Transform{});
+    const ECS::EntityHandle child = world.CreateHandle(Components::Transform{});
+    world.AddComponentImmediate<Components::Parent>(child, Components::Parent{root});
+
+    const nlohmann::json report = Editor::DescribeSceneHierarchy(world);
+    ASSERT_EQ(report["entities"].size(), 1u);
+    EXPECT_EQ(report["entities"][0]["id"], root.ToString());
+    ASSERT_EQ(report["entities"][0]["children"].size(), 1u);
+    EXPECT_EQ(report["entities"][0]["children"][0]["id"], child.ToString());
+}

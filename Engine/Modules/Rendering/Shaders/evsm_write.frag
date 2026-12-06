@@ -12,8 +12,8 @@ void main()
 {
     // R32 moments: allow larger k to exaggerate EVSM bound when desired.
     // Reverse-Z: gl_FragCoord.z has occluders near 1.0; un-reverse so the EVSM moments
-    // are stored in forward-Z form. The read side (pbr_forward.frag EVSM block) must
-    // un-reverse the receiver depth (1.0 - shadowDepth) to compute its reference.
+    // are stored in forward-Z form. A reader must un-reverse the receiver depth
+    // (1.0 - shadowDepth) to compute its reference.
     float k = clamp(u.f0.w, 1.0, 80.0);
     float z = clamp(1.0 - gl_FragCoord.z, 0.0001, 0.9999);
     // Debug: when i0.y != 0, write linear depth to visualize shadow content (shared packing with PBR ShadowSettings)

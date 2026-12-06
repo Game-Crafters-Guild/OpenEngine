@@ -21,6 +21,8 @@
 #include "SharedHeadlessDevice.h"
 #include "TestCameraEye.h"
 
+#include <algorithm>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -112,6 +114,8 @@ struct PassDepthDecl
     bool CopySamplesViewDepth = false;
     bool CopySamplesDepthResolved = false;
     bool CopyBeforeLatePass = false;
+    // The single-sample view depth copies (View.DepthResolved) the pass samples, by name.
+    std::vector<std::string> SampledDepthCopies;
 };
 
 // The depth attachment the named pass declared, if any, plus whether the same resource is also
@@ -161,7 +165,10 @@ PassDepthDecl CollectDepthDecl(const RenderGraph::RGFrame& frame,
 /// The view requests clearDepth and the blueprint declares NO depth prepass on purpose: that is
 /// the arrangement in which an unguarded transmissive pass would CLEAR the opaque depth it is
 /// supposed to test against.
-PassDepthDecl DeclareTransmissiveWorld(Rendering::IDevice* device, uint32_t samples)
+/// `colourPassDepthWriter` adds a DepthResolve before the world pass and a forward draw that writes its own
+/// depth in the world pass, as opaque grass does by default.
+PassDepthDecl DeclareTransmissiveWorld(Rendering::IDevice* device, uint32_t samples,
+                                       bool colourPassDepthWriter = false)
 {
     PassDepthDecl out{};
     RenderServices rs;
@@ -187,7 +194,8 @@ PassDepthDecl DeclareTransmissiveWorld(Rendering::IDevice* device, uint32_t samp
     if (!registry.Register("WorldRender", [] { return std::make_unique<Nodes::WorldRenderNode>(); },
                            true)
         || !registry.Register("TransmissiveRender",
-                              [] { return std::make_unique<Nodes::TransmissivePassNode>(); }, true))
+                              [] { return std::make_unique<Nodes::TransmissivePassNode>(); }, true)
+        || !registry.Register("DepthResolve", [] { return std::make_unique<Nodes::DepthResolveNode>(); }, true))
     {
         rs.Shutdown();
         return out;
@@ -195,6 +203,16 @@ PassDepthDecl DeclareTransmissiveWorld(Rendering::IDevice* device, uint32_t samp
 
     RenderPipelineBlueprint bp;
     bp.pipelineName = "TransmissiveDepthTest";
+    if (colourPassDepthWriter)
+    {
+        RenderPipelineBlueprint::Pass p;
+        p.id = "DepthResolve";
+        p.type = "DepthResolve";
+        p.enabled = true;
+        p.perView = true;
+        p.passJson = R"({"id":"DepthResolve","type":"DepthResolve"})";
+        bp.passes.push_back(p);
+    }
     {
         RenderPipelineBlueprint::Pass p;
         p.id = "World";
@@ -250,14 +268,25 @@ PassDepthDecl DeclareTransmissiveWorld(Rendering::IDevice* device, uint32_t samp
     rec.renderLayerMask = GameEngine::Rendering::RenderLayerMask::Default();
     rs.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&rec, 1u));
     rs.BuildWorldBatchKeys();
+    if (colourPassDepthWriter)
+        rs.EmitForwardCommand(viewId, DrawCommand{}, ForwardDrawDepth::ColourPass);
 
     const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, resolve}};
     const std::vector<Rendering::ViewDesc> views(rs.Views().GetViews().begin(),
                                                  rs.Views().GetViews().end());
     instance.Declare(frame, targets, views);
 
-    out = CollectDepthDecl(frame, GameEngine::Testing::RGQuery::DeclaredIds(
-                                      frame.Graph(), Subtree{"TransmissiveRenderEntities"}));
+    const std::vector<RenderGraph::RGPassId> glassPasses = GameEngine::Testing::RGQuery::DeclaredIds(
+        frame.Graph(), Subtree{"TransmissiveRenderEntities"});
+    out = CollectDepthDecl(frame, glassPasses);
+    for (const RenderGraph::RGAccessRecord& a : frame.Graph().Accesses())
+    {
+        const char* name = frame.Graph().ResourceName(a.Resource);
+        if (name && std::string(name).find("DepthResolved") != std::string::npos &&
+            !RenderGraph::IsWrite(a.Access) &&
+            std::find(glassPasses.begin(), glassPasses.end(), a.Pass) != glassPasses.end())
+            out.SampledDepthCopies.push_back(name);
+    }
 
     frame.MarkOutput(samples > 1u ? resolve : color);
     frame.Execute();
@@ -604,6 +633,24 @@ TEST(TransmissiveDepthAttachmentTests, AttachesOpaqueDepthReadOnlyWhenSampleCoun
         << "a read-only attach preserves contents and records no attachment write";
 }
 
+// Under MSAA the glass occludes in its shader against View.DepthResolved. A forward draw that writes its own depth
+// in the world pass (opaque grass without a prepass head) is not in the copy taken after the prepass, so the glass
+// samples the copy the pipeline takes again after the world pass; else glass behind a blade draws over it.
+TEST(TransmissiveDepthAttachmentTests, GlassUnderMsaaOccludesAgainstTheDepthCopiedAfterTheWorldPass)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    const PassDepthDecl d = DeclareTransmissiveWorld(device, /*samples=*/4u, /*colourPassDepthWriter=*/true);
+    ASSERT_TRUE(d.PassDeclared);
+    EXPECT_FALSE(d.AttachedDepth) << "under MSAA the occlusion is the shader's compare";
+    ASSERT_FALSE(d.SampledDepthCopies.empty()) << "the glass must sample a single-sample copy of the view depth";
+    for (const std::string& copy : d.SampledDepthCopies)
+        EXPECT_NE(copy.find("AfterColourPass"), std::string::npos)
+            << copy << " is not the copy taken after the world pass, so it lacks the world pass's own depth";
+}
+
 // The reason the attach is conditional rather than unconditional. Under MSAA the pass composites
 // into the RESOLVED single-sample colour, and DeriveFormatKey takes the sample count from ANY
 // attachment > 1 — so binding the MSAA depth would build the pipeline multisampled against a
@@ -682,8 +729,8 @@ TEST(TransmissiveDepthAttachmentTests, LateTransparentSamplesTheDepthItAttachesR
 // cannot share a pass with. It attaches a 1-sample D32 copy instead, read-only and loaded, written
 // before it by a pass that samples the multisampled view depth itself, so the copy holds everything
 // the opaque passes wrote by then — terrain, grass and the ocean as well as the prepass. That holds
-// with or without a DepthResolve node: View.DepthResolved, resolved right after the prepass, is never
-// the source.
+// with or without a DepthResolve node: View.DepthResolved, copied before the ocean draws, is never the
+// source.
 TEST(TransmissiveDepthAttachmentTests, LateTransparentAttachesACopyOfTheViewDepthUnderMsaa)
 {
     auto* device = SharedHeadlessDevice();
@@ -704,7 +751,7 @@ TEST(TransmissiveDepthAttachmentTests, LateTransparentAttachesACopyOfTheViewDept
         EXPECT_TRUE(d.CopyWritesAttachedDepth) << "nothing writes the depth the late pass tests against";
         EXPECT_TRUE(d.CopySamplesViewDepth) << "the copy must read the multisampled view depth";
         EXPECT_FALSE(d.CopySamplesDepthResolved)
-            << "View.DepthResolved is resolved after the prepass and misses terrain, grass and the ocean";
+            << "View.DepthResolved is copied before the ocean draws and misses it";
         EXPECT_TRUE(d.CopyBeforeLatePass);
     }
 }

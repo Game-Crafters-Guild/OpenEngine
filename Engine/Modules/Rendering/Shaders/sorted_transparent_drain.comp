@@ -96,6 +96,7 @@ layout(push_constant) uniform DrainPC
     vec3 uCameraForward; // normalized view forward
     uint uRunCount;      // number of runs (contiguous slot regions)
     ivec3 uOriginSector; // the view's render origin sector; each center is composed against it
+    uint uPad0;          // ends the block on vec3's 16-byte alignment, as MSL does
 };
 
 shared uvec2 sKeys[kCapacity];
@@ -136,8 +137,9 @@ void main()
             const SortedTransparentRecord rec = records[i];
             const uint instanceIndex = rec.instanceIndex;
             const vec3 center = ge_SectorRelativePoint(instances[instanceIndex].boundingCenter,
-                                                       instances[instanceIndex].sectorPacked0,
-                                                       instances[instanceIndex].sectorPacked1, uOriginSector);
+                                                       ge_UnpackInstanceSector(instances[instanceIndex].sectorPacked0,
+                                                                               instances[instanceIndex].sectorPacked1),
+                                                       uOriginSector);
             const float viewDepth = dot(center - uCameraPos, uCameraForward);
             sKeys[i] = MakeSortedTransparentKey(viewDepth, rec.runSlot, i);
             sVals[i] = i;

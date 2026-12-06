@@ -2,6 +2,7 @@
 #include <atomic>
 
 #include "AbiHandles.h"
+#include "Core/ApplicationPaths.h"
 #include "Core/DebugMetrics.h"
 #include "Core/Engine.h"
 #include "DllEngineBootstrap.h"
@@ -37,7 +38,7 @@ static void PurgeTokenCacheForDomain(uint64_t domain)
     g_tokenByDomainAndName.erase(domain);
 }
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
 static std::atomic<int> g_dbgQueryExportCount{0};
 static std::atomic<int> g_dbgInvokeByTokenCount{0};
 static std::atomic<int> g_dbgInvokeNameSlowCount{0};
@@ -77,12 +78,13 @@ static GE_Result EnsureEngineInitialized()
     return GameEngine::DllBootstrap::EnsureEngineInitialized();
 }
 
+// The trace goes beside the executable, as the host's trace does, and never into the working directory.
 static void SA_DebugWrite(const char* msg)
 {
 #if defined(GE_VERBOSE)
     try
     {
-        auto p = std::filesystem::current_path() / "scriptingabi-debug.txt";
+        const std::filesystem::path p = GameEngine::ApplicationPaths::GetExecutableDirectory() / "scriptingabi-debug.txt";
         std::ofstream ofs(p, std::ios::app | std::ios::out);
         ofs << msg << "\n";
     }
@@ -293,7 +295,7 @@ static GE_Result EnsureClrInitialized()
     return GE_Result_Ok;
 }
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
 namespace GameEngine
 {
 GE_API void ResetNativeLoggerBridgeForTests()
@@ -1010,7 +1012,7 @@ extern "C"
                 return GE_Result_Ok;
             }
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
             g_dbgInvokeNameSlowCount.fetch_add(1);
 #endif
             // 1) Query token and cache it, then invoke by token
@@ -1094,7 +1096,7 @@ extern "C"
             {
                 dom2 = clr.GetCurrentRuntimeDomainId();
             }
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
             g_dbgQueryExportCount.fetch_add(1);
 #endif
             if (g_cbQueryExport)
@@ -1142,7 +1144,7 @@ extern "C"
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 rc = clr.InvokeByToken(domain, token, outResult);
             }
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
             if (rc == 0)
                 g_dbgInvokeByTokenCount.fetch_add(1);
 #endif
@@ -1222,13 +1224,9 @@ extern "C"
         }
     }
 
-    // Phase 1 (Engine SHARED): renamed from GE_PreloadAssemblyContext to break the
-    // Engine.dll ↔ GameEngine.Native.dll link cycle. Engine.dll now exports a thin
-    // GE_PreloadAssemblyContext dispatcher (Engine/Source/HotReloadNativeStubs.cpp)
-    // whose function pointer is installed via the auto-register at the bottom of
-    // this file. The body below stays as-is; only the symbol name changes (no
-    // GE_API decoration = file-internal linkage = not exported from
-    // GameEngine.Native.dll).
+    // Not exported from GameEngine.Native.dll. Engine.dll exports GE_PreloadAssemblyContext
+    // (Engine/Source/HotReloadNativeStubs.cpp), and the auto-register at the end of this file
+    // installs this function as its target, so Engine.dll does not link to GameEngine.Native.dll.
     static GE_Result GE_CDECL Impl_PreloadAssemblyContext(const char* assemblyPathUtf8, uint32_t pathLen)
     {
         try

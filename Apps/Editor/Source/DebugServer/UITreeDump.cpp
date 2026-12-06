@@ -55,6 +55,10 @@ json BuildNode(UIElement* element, int depth, const UITreeDumpOptions& options,
         node["cls"] = std::move(joined);
     }
 
+    // A check reads whether a button can be pressed: a disabled element says so.
+    if (!element->IsEnabled())
+        node["disabled"] = true;
+
     std::string text = element->GetTextContent();
     if (!text.empty())
     {

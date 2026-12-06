@@ -15,7 +15,7 @@ The file names tasks and inputs. It does not hold code. Game code registers each
 | `minimumTicks` | whole number | 0 | The AI ticks an active option holds against a challenger of the same rank. |
 | `noiseMargin` | number | 0 | The options within this value of the best score share a seeded draw. At 0, the best score wins. |
 | `cooldownCell` | whole number | none | The first agent cell that holds the tick each option is ready again. Required when an option has `cooldownTicks`. |
-| `entityCells` | list of whole numbers | empty | The agent cells that hold an `ECS::EntityHandle`. A scene save writes these cells as entity references, and a load points them at the loaded entities. A cell is a whole number from 0 to 63, a cell of `AiCellsLarge`: the asset and `CompileProgram` refuse a cell of 64 or more. |
+| `entityCells` | list of whole numbers | empty | The first cell of each pair of agent cells that hold an `ECS::EntityHandle` (`AIECS::WriteEntityCells`). A scene save writes each pair as one entity reference, and a load points it at the loaded entity. A first cell is a whole number from 0 to 62, so that both cells are cells of `AiCellsLarge`. Two pairs cannot share a cell, so the first cells of two entities are 2 or more apart. A pair cannot share a cell with the cooldown cells, which are one cell for each option from `cooldownCell`. The asset and `CompileProgram` refuse a first cell of 63 or more, two pairs that share a cell, and a pair that shares a cell with the cooldown cells. |
 | `options` | list | empty | The options, in index order. A tie goes to the lower index. |
 | `presets` | list | empty | The difficulty presets. |
 
@@ -23,7 +23,7 @@ An option has these fields:
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `task` | name | required | The registered task that the option runs. |
+| `task` | name | required | The registered task that the option runs. The option runs it with the defaults of its [arguments](./ai-state-trees.mdx#arguments); a task with an argument that has no default is refused here, and so is a [C# task](../scripting/ai-names-in-csharp.mdx#a-task): run it from a state-tree program. |
 | `weight` | number | 1 | The option's score is its weight times the product of its considerations. |
 | `rank` | 0 to 255 | 0 | A higher rank wins over any score of a lower rank. |
 | `cooldownTicks` | whole number | 0 | The AI ticks after the option stops before it can be chosen again. |
@@ -63,12 +63,15 @@ Register the tasks and inputs first. Then load the asset, compile its data, and 
 #include "AIECS/Assets/AiOptionSetAsset.h"
 #include "AIECS/Assets/AiOptionSetData.h"
 
-const std::shared_ptr<const AIECS::AiOptionSetData> data = optionSetAsset->GetData();
-const uint16 program = AIECS::AiRegistry::Get().CompileProgram(*data);
-const AIECS::AiDifficultyPreset* preset = data->FindPreset("Normal");
+const uint16 program = AIECS::AiRegistry::Get().LoadProgram(optionSetAsset);
+const AIECS::AiDifficultyPreset* preset = optionSetAsset->GetData()->FindPreset("Normal");
 
 agent.Program = program;
 agent.Cadence = preset ? preset->CadenceTicks : agent.Cadence;
 ```
 
-`CompileProgram` returns `AiAgent::kNoProgram` when the file names a task or an input that no module registered. Its error lists the names that are registered. After you edit the file, compile the new data again to get a program with the new values.
+`LoadProgram` compiles the asset's data with `CompileProgram`, and the registry keeps the asset. `CompileProgram` returns `AiAgent::kNoProgram` when the file names a task or an input that no loaded code registers, also a name that a reload or a failed load of its module removed. Its error names the GameSDK macro that registers the name, and the registered names of that kind when there are any. A program that you compile from data with `CompileProgram` has no asset and does not reload.
+
+## Reload a running program
+
+When you save an `.aioptions` file of a program from `LoadProgram`, or of a program that a scene names, the next AI tick of each world moves the running agents of that world to the new options. An agent keeps its active option when the new file has an option at the same index with the same task: the task does not exit or start again, and the agent then chooses with the new values as at each decision. Else the task of the active option exits with `Reloaded`, and the agent chooses an option in the same AI tick, at any cadence. The task also exits with `Reloaded` when the agent's cells cannot hold the new file's cooldown cells; the agent then does not decide, and the log names the cells it needs. A running cooldown stays with the position of its option in the list: when you insert an option before it, the cooldown moves to the option that now has that position, until the cooldown ends. A file that does not compile logs one error, and the agents keep the program they run.

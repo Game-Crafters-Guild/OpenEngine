@@ -13,7 +13,7 @@
 // EnqueueWorkBatch / Run / Submit(F&&)):
 //   ParallelFor helper          16B  (RunBlock* + the lane's unstarted counter*)
 //   ParallelFor run block      ≤128B (one slab; static_assert in ParallelForCore.cpp)
-//   Run() queue visit           16B  (TaggedQueueVisit: TaggedJobs* + the lane's unstarted counter*)
+//   Run() queue visit           24B  (TaggedQueueVisit: TaggedJobs* + the lane's unstarted counter* + its lane)
 //   JobCounter::Job<F>          16B + sizeof(F), and one bool more (padded to
 //                               F's alignment) under GE_DEBUG_INSTRUMENTATION;
 //                               typical Run captures ≤64B

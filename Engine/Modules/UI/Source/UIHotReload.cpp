@@ -15,7 +15,7 @@
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/UIElement.h"
 #include "UI/UITemplateNode.h"
-#include "UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "UI/UIManager.h"
 
 #include <algorithm>
@@ -496,7 +496,7 @@ void DispatchLayoutReconciled(UIElement& target)
 } // namespace
 
 UIHotReload::UIHotReload(UIManager& owner, AssetManager& assets)
-    : m_Owner(&owner), m_Assets(&assets)
+    : m_Owner(&owner), m_Assets(&assets), m_LastSweptTreeGeneration(owner.GetTreeStructureGeneration())
 {
     InstallAssetEventCallback();
 }
@@ -575,6 +575,9 @@ void UIHotReload::UninstallAssetEventCallback()
 
 void UIHotReload::ReleaseDestroyedSubtreeBindings()
 {
+    m_LayoutBindings.erase(std::remove_if(m_LayoutBindings.begin(), m_LayoutBindings.end(),
+        [](const LayoutBinding& binding) { return !binding.target.Get(); }),
+        m_LayoutBindings.end());
     m_StyleBindings.erase(std::remove_if(m_StyleBindings.begin(), m_StyleBindings.end(),
         [](const StyleBinding& binding)
         { return binding.mode == StyleBindMode::Subtree && !binding.target.Get(); }), m_StyleBindings.end());
@@ -607,12 +610,15 @@ void UIHotReload::Pump()
         std::sort(v.begin(), v.end());
         v.erase(std::unique(v.begin(), v.end()), v.end());
     };
-    // A destroyed panel's binding still holds its prior snapshots. Bindings are
-    // only read when a style event arrives, so release them then (and on
-    // registration) rather than scanning every frame: a closed panel's rules
-    // outlive it until the next style event, and no longer.
-    if (!stylesReady.empty() || !stylesReloaded.empty() || !stylesFailed.empty() || !stylesModified.empty())
+    // Sweep bindings whose target was destroyed when the UI tree changes or a reload
+    // event arrives, avoiding a per-frame scan on steady frames.
+    const uint64 treeGen = m_Owner ? m_Owner->GetTreeStructureGeneration() : m_LastSweptTreeGeneration;
+    if (treeGen != m_LastSweptTreeGeneration || !layouts.empty() || !layoutsModified.empty() ||
+        !stylesReady.empty() || !stylesReloaded.empty() || !stylesFailed.empty() || !stylesModified.empty())
+    {
         ReleaseDestroyedSubtreeBindings();
+        m_LastSweptTreeGeneration = treeGen;
+    }
     dedupe(layouts);
     dedupe(stylesReady);
     dedupe(stylesReloaded);
@@ -794,6 +800,8 @@ uint64 UIHotReload::RegisterLayoutBinding(const GUID& layoutGuid, UIElement* tar
         return 0;
     }
 
+    ReleaseDestroyedSubtreeBindings();
+
     // Replace any prior binding for this target (layout roots can be reloaded/replaced).
     // Reuse the prior binding's id so the binding identity is STABLE across a layout
     // SWAP: ReconcileChildren stamps every child it creates with the binding id and
@@ -807,7 +815,7 @@ uint64 UIHotReload::RegisterLayoutBinding(const GUID& layoutGuid, UIElement* tar
     std::string carriedRootId;
     for (const auto& existing : m_LayoutBindings)
     {
-        if (existing.target == target)
+        if (existing.target.Get() == target)
         {
             reuseBindingId = existing.bindingId;
             // Carry the prior layout's applied root classes and id so ApplyLayoutReload can
@@ -820,12 +828,12 @@ uint64 UIHotReload::RegisterLayoutBinding(const GUID& layoutGuid, UIElement* tar
     m_LayoutBindings.erase(
         std::remove_if(m_LayoutBindings.begin(), m_LayoutBindings.end(),
                        [target](const LayoutBinding& b)
-                       { return b.target == target; }),
+                       { return b.target.Get() == target; }),
         m_LayoutBindings.end());
 
     LayoutBinding b{};
     b.layoutGuid = layoutGuid;
-    b.target = target;
+    b.target = UIElement::MakeWeakRef(target);
     b.targetInstanceId = target->GetInstanceId();
     b.bindingId = reuseBindingId != kUnboundBindingId ? reuseBindingId : m_NextBindingId++;
     b.appliedRootClasses = std::move(carriedRootClasses);
@@ -852,7 +860,7 @@ void UIHotReload::ApplyLayoutRootAttributes(UIElement& target, const UITemplateN
 {
     for (LayoutBinding& binding : m_LayoutBindings)
     {
-        if (binding.target == &target)
+        if (binding.target.Get() == &target)
         {
             ApplyRootAttributes(binding, target, layoutRoot);
             return;
@@ -931,6 +939,11 @@ void UIHotReload::ApplyLayoutReload(const GUID& layoutGuid)
     for (auto it = m_LayoutBindings.begin(); it != m_LayoutBindings.end();)
     {
         LayoutBinding& b = *it;
+        if (!b.target.Get())
+        {
+            it = m_LayoutBindings.erase(it);
+            continue;
+        }
         if (b.layoutGuid != layoutGuid)
         {
             ++it;
@@ -942,13 +955,11 @@ void UIHotReload::ApplyLayoutReload(const GUID& layoutGuid)
         UIElement* target = FindByInstanceId(liveRoot, b.targetInstanceId);
         if (!target)
         {
-            // Target may be temporarily unreachable from the root (e.g., a dock panel
-            // not currently mounted). Keep the binding so it can apply when the
-            // subtree becomes active again.
+            // Target is still alive but temporarily unreachable from the root (e.g., an
+            // inactive dock panel). Keep the binding so it applies when mounted again.
             ++it;
             continue;
         }
-        b.target = target; // cache
 
         if (b.mode == LayoutBindMode::ReconcileSelf)
         {

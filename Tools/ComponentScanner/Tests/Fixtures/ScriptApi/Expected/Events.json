@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "Events",
-  "hash": "0xef94213466acca13",
+  "hash": "0xaa2c2d48f1cc33fd",
   "constants": [],
   "enums": [],
   "events": [
@@ -31,7 +31,7 @@
       "header": "Events/EventsScriptApi.h",
       "line": 12,
       "doc": "Two bodies touched.",
-      "size": 24,
+      "size": 32,
       "align": 4,
       "fields": [
         {
@@ -42,12 +42,12 @@
         {
           "name": "other",
           "kind": "Entity",
-          "offset": 4
+          "offset": 8
         },
         {
           "name": "point",
           "kind": "Vec3",
-          "offset": 8,
+          "offset": 16,
           "default": [
             "0",
             "0",
@@ -57,7 +57,7 @@
         {
           "name": "impulse",
           "kind": "Float",
-          "offset": 20,
+          "offset": 28,
           "default": "0"
         }
       ]

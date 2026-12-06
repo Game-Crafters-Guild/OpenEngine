@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 using GameEngine.ECS;
+using GameEngine.ECS.Internal;
 using GameEngine.Interop;
 
 namespace GameEngine.Scripting
@@ -15,71 +16,71 @@ namespace GameEngine.Scripting
     /// </summary>
     public static class AnimatorApi
     {
-        public static void PlayState(WorldHandle world, uint entityId, string animationName)
+        public static void PlayState(WorldHandle world, Entity entity, string animationName)
         {
             byte[] utf8 = Encode(animationName);
-            int rc = Native.PlayStateOnEntity(world.Handle, entityId, utf8, (uint)utf8.Length);
+            int rc = Native.PlayStateOnEntity(world.Handle, entity.Bits, utf8, (uint)utf8.Length);
             ThrowIfFailed(rc, "PlayState");
         }
 
-        public static void PlayState(WorldHandle world, uint entityId, Guid clipGuid)
+        public static void PlayState(WorldHandle world, Entity entity, Guid clipGuid)
         {
-            int rc = Native.PlayStateClipOnEntity(world.Handle, entityId, clipGuid.ToByteArray());
+            int rc = Native.PlayStateClipOnEntity(world.Handle, entity.Bits, clipGuid.ToByteArray());
             ThrowIfFailed(rc, "PlayState");
         }
 
-        public static void CrossFadeSeconds(WorldHandle world, uint entityId, string animationName, float blendSeconds)
+        public static void CrossFadeSeconds(WorldHandle world, Entity entity, string animationName, float blendSeconds)
         {
             byte[] utf8 = Encode(animationName);
-            int rc = Native.CrossFadeSecondsOnEntity(world.Handle, entityId, utf8, (uint)utf8.Length, blendSeconds);
+            int rc = Native.CrossFadeSecondsOnEntity(world.Handle, entity.Bits, utf8, (uint)utf8.Length, blendSeconds);
             ThrowIfFailed(rc, "CrossFadeSeconds");
         }
 
-        public static void CrossFadeSeconds(WorldHandle world, uint entityId, Guid clipGuid, float blendSeconds)
+        public static void CrossFadeSeconds(WorldHandle world, Entity entity, Guid clipGuid, float blendSeconds)
         {
-            int rc = Native.CrossFadeSecondsClipOnEntity(world.Handle, entityId, clipGuid.ToByteArray(), blendSeconds);
+            int rc = Native.CrossFadeSecondsClipOnEntity(world.Handle, entity.Bits, clipGuid.ToByteArray(), blendSeconds);
             ThrowIfFailed(rc, "CrossFadeSeconds");
         }
 
-        public static void Pause(WorldHandle world, uint entityId)
+        public static void Pause(WorldHandle world, Entity entity)
         {
-            ThrowIfFailed(Native.PauseOnEntity(world.Handle, entityId), "Pause");
+            ThrowIfFailed(Native.PauseOnEntity(world.Handle, entity.Bits), "Pause");
         }
 
-        public static void Stop(WorldHandle world, uint entityId)
+        public static void Stop(WorldHandle world, Entity entity)
         {
-            ThrowIfFailed(Native.StopOnEntity(world.Handle, entityId), "Stop");
+            ThrowIfFailed(Native.StopOnEntity(world.Handle, entity.Bits), "Stop");
         }
 
-        public static void Seek(WorldHandle world, uint entityId, float timeSeconds)
+        public static void Seek(WorldHandle world, Entity entity, float timeSeconds)
         {
-            ThrowIfFailed(Native.SeekOnEntity(world.Handle, entityId, timeSeconds), "Seek");
+            ThrowIfFailed(Native.SeekOnEntity(world.Handle, entity.Bits, timeSeconds), "Seek");
         }
 
-        public static void PlayGraph(WorldHandle world, uint entityId, Guid graphGuid)
+        public static void PlayGraph(WorldHandle world, Entity entity, Guid graphGuid)
         {
-            int rc = Native.PlayGraphOnEntity(world.Handle, entityId, graphGuid.ToByteArray());
+            int rc = Native.PlayGraphOnEntity(world.Handle, entity.Bits, graphGuid.ToByteArray());
             ThrowIfFailed(rc, "PlayGraph");
         }
 
-        public static void SetFloat(WorldHandle world, uint entityId, string name, float value)
+        public static void SetFloat(WorldHandle world, Entity entity, string name, float value)
         {
             byte[] utf8 = Encode(name);
-            int rc = Native.SetFloatOnEntity(world.Handle, entityId, utf8, (uint)utf8.Length, value);
+            int rc = Native.SetFloatOnEntity(world.Handle, entity.Bits, utf8, (uint)utf8.Length, value);
             ThrowIfFailed(rc, "SetFloat");
         }
 
-        public static void SetBool(WorldHandle world, uint entityId, string name, bool value)
+        public static void SetBool(WorldHandle world, Entity entity, string name, bool value)
         {
             byte[] utf8 = Encode(name);
-            int rc = Native.SetBoolOnEntity(world.Handle, entityId, utf8, (uint)utf8.Length, value ? 1 : 0);
+            int rc = Native.SetBoolOnEntity(world.Handle, entity.Bits, utf8, (uint)utf8.Length, value ? 1 : 0);
             ThrowIfFailed(rc, "SetBool");
         }
 
-        public static void SetTrigger(WorldHandle world, uint entityId, string name)
+        public static void SetTrigger(WorldHandle world, Entity entity, string name)
         {
             byte[] utf8 = Encode(name);
-            int rc = Native.SetTriggerOnEntity(world.Handle, entityId, utf8, (uint)utf8.Length);
+            int rc = Native.SetTriggerOnEntity(world.Handle, entity.Bits, utf8, (uint)utf8.Length);
             ThrowIfFailed(rc, "SetTrigger");
         }
 
@@ -95,14 +96,14 @@ namespace GameEngine.Scripting
         /// <exception cref="InvalidOperationException">
         /// The entity is not alive or has no Animator, or the call came from a thread the engine does not schedule.
         /// </exception>
-        public static int PollEvents(WorldHandle world, uint entityId, Span<AnimationEventRecord> buffer)
+        public static int PollEvents(WorldHandle world, Entity entity, Span<AnimationEventRecord> buffer)
         {
             int count;
             int rc;
             unsafe
             {
                 fixed (AnimationEventRecord* records = buffer)
-                    rc = Native.PollEventsOnEntity(world.Handle, entityId, records, buffer.Length, out count);
+                    rc = Native.PollEventsOnEntity(world.Handle, entity.Bits, records, buffer.Length, out count);
             }
             if (rc == (int)NativeResult.Fail)
                 throw new InvalidOperationException(
@@ -122,17 +123,8 @@ namespace GameEngine.Scripting
 
         private static void ThrowIfFailed(int rc, string op)
         {
-            if (rc != 0)
+            if (rc != (int)NativeResult.Ok)
                 throw new InvalidOperationException($"Animator {op} failed: {(NativeResult)rc}");
-        }
-
-        private enum NativeResult
-        {
-            Ok = 0,
-            Fail = -1,
-            InvalidArg = -2,
-            NotFound = -3,
-            NotInitialized = -4
         }
 
         private static class Native

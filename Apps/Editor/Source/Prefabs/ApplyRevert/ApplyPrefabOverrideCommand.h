@@ -35,10 +35,14 @@ class ApplyPrefabOverrideCommand final : public IEditorCommand
   public:
     /// Applies `targets` with one write per prefab file and names the step `name`. Null, with `outError` stating
     /// the cause, when nothing was written. A command with `outError` set covers the files written before the
-    /// write that failed.
+    /// write that failed. `outForgottenRecords` gets the records that the apply drops beyond `targets`
+    /// (Scene::ApplyPrefabOverrides).
+    /// The caller announces the first write; the command announces its undo and redo.
     static std::unique_ptr<ApplyPrefabOverrideCommand> Create(ECS::World& world, EditorChangeNotifications* notifications,
                                                               std::span<const Scene::PrefabOverrideTarget> targets,
-                                                              std::string name, std::string& outError);
+                                                              std::string name,
+                                                              std::vector<Scene::PrefabOverrideTarget>& outForgottenRecords,
+                                                              std::string& outError);
 
     const char* GetName() const override { return m_Name.c_str(); }
     const char* GetTypeName() const override { return "ApplyPrefabOverrideCommand"; }

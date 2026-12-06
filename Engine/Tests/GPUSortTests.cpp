@@ -1,6 +1,6 @@
 // GPU sort coverage for the sorted transparent path (transparency-scale S1/S2).
 //
-// Three layers:
+// Four layers:
 //  1. CPU cross-checks on the 64-bit key packing (SortedTransparentKey.h) — the
 //     monotonic float transform, back-to-front ordering, and the deterministic
 //     index tiebreak that keeps equal-depth draws flicker-free (Risk 4 / F4).
@@ -8,7 +8,9 @@
 //     crafted key/value array, asserting the GPU result is byte-identical to a
 //     CPU std::sort of the same pairs — the "GPU sort matches the CPU sort"
 //     ship-gate, exercised on real hardware.
-//  3. A device-backed dispatch of the fused runtime drain
+//  3. A host-only read of the drain shader's reflected push block, compared by
+//     member name with SortedTransparentDrainPC (SortedTransparentDrainPushBlock.h).
+//  4. A device-backed dispatch of the fused runtime drain
 //     (sorted_transparent_drain.comp): crafted records + GPUInstance centres in,
 //     per-run VkDrawIndexedIndirectCommand streams out, asserting the GPU
 //     stream is byte-identical to the CPU twin (BuildSortedTransparentCpuOrder)
@@ -17,21 +19,25 @@
 
 #include <gtest/gtest.h>
 
+#include "Engine/Rendering/SortedTransparentDrainPushBlock.h"
 #include "Engine/Rendering/SortedTransparentKey.h"
 #include "Engine/Rendering/SortedTransparentRuns.h"
 
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/NamedPushConstantWriter.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 
 #include "TestDeviceHelper.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <memory_resource>
 #include <random>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -269,20 +275,42 @@ TEST_F(GPUSortComputeTest, MatchesCpuSortBackToFront)
     }
 }
 
+// --- Drain push block (sorted_transparent_drain.comp) ------------------------
+
+// The engine pushes sizeof(SortedTransparentDrainPC) bytes from offset 0, so the
+// reflected block and the C++ struct must agree on the size and on the offset of
+// each member. Reads the package only: no device and no dispatch.
+TEST(SortedTransparentDrainPushBlock, MatchesTheShaderBlockByMemberName)
+{
+    ShaderPackage pkg{};
+    std::string err;
+    ASSERT_TRUE(LoadShaderPkg("Shaders/sorted_transparent_drain.shaderpkg", ShaderSourceKind::SpirV, pkg, &err))
+        << err;
+    ASSERT_EQ(pkg.meta.PushConstants.size(), 1u);
+    const NamedPushConstantWriter block(pkg.meta, pkg.meta.PushConstants[0].Id);
+    ASSERT_TRUE(block.IsValid());
+    EXPECT_EQ(block.GetRangeSize(), sizeof(R::SortedTransparentDrainPC));
+
+    const std::pair<const char*, size_t> members[] = {
+        {"uCameraPos", offsetof(R::SortedTransparentDrainPC, CameraPos)},
+        {"uLiveCount", offsetof(R::SortedTransparentDrainPC, LiveCount)},
+        {"uCameraForward", offsetof(R::SortedTransparentDrainPC, CameraForward)},
+        {"uRunCount", offsetof(R::SortedTransparentDrainPC, RunCount)},
+        {"uOriginSector", offsetof(R::SortedTransparentDrainPC, OriginSector)},
+        {"uPad0", offsetof(R::SortedTransparentDrainPC, Pad0)},
+    };
+    for (const auto& [name, offset] : members)
+    {
+        const auto reflected = block.GetOffsetAndSize(name);
+        ASSERT_TRUE(reflected.has_value()) << "the shader block has no member " << name;
+        EXPECT_EQ(reflected->first, offset) << name;
+    }
+}
+
 // --- Device-backed fused drain (sorted_transparent_drain.comp) ---------------
 
 namespace
 {
-// Mirrors the drain shader's DrainPC block.
-struct DrainPC
-{
-    float CameraPos[3];
-    uint32_t LiveCount;
-    float CameraForward[3];
-    uint32_t RunCount;
-};
-static_assert(sizeof(DrainPC) == 32);
-
 constexpr uint32_t kArgsStride = 5u; // uints per VkDrawIndexedIndirectCommand
 constexpr uint32_t kArgsSentinel = 0xDEADBEEFu;
 
@@ -315,7 +343,7 @@ class GPUDrainComputeTest : public ::testing::Test
         ComputePipelineDesc cd{};
         cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(itCs->second);
         cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_Layout));
-        cd.PushConstants.Size = sizeof(DrainPC);
+        cd.PushConstants.Size = sizeof(R::SortedTransparentDrainPC);
         cd.PushConstants.StageMask = kShaderStageCompute;
         cd.DebugName = "SortedTransparentDrainTest";
         const auto id = m_Device->InternComputePipeline(cd);
@@ -428,11 +456,10 @@ class GPUDrainComputeTest : public ::testing::Test
         m_Device->UpdateStorageBufferBinding(ds, 4, indirBuf, 0, 0);
         m_Device->UpdateStorageBufferBinding(ds, 5, runCountsBuf, 0, 0);
 
-        DrainPC pc{};
-        pc.CameraPos[0] = pc.CameraPos[1] = pc.CameraPos[2] = 0.0f;
+        R::SortedTransparentDrainPC pc{};
+        pc.CameraPos = Vector3(0.0f, 0.0f, 0.0f);
         pc.LiveCount = liveCount;
-        pc.CameraForward[0] = pc.CameraForward[1] = 0.0f;
-        pc.CameraForward[2] = 1.0f;
+        pc.CameraForward = Vector3(0.0f, 0.0f, 1.0f);
         pc.RunCount = runCount;
 
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);

@@ -158,7 +158,8 @@ TEST(AiStateTreeData, TheWriterWritesWhatTheParserReads)
     }
 }
 
-// A file holds only finite numbers: the writer refuses NaN and infinity and names the state and the field.
+// A file holds only finite numbers: the writer refuses NaN and infinity and names the field and the state, by its
+// name and id like a compile refusal, or by its id alone when the state has no name.
 TEST(AiStateTreeData, TheWriterRefusesANumberThatIsNotFinite)
 {
     AIECS::AiStateTreeSource source;
@@ -168,8 +169,12 @@ TEST(AiStateTreeData, TheWriterRefusesANumberThatIsNotFinite)
     {
         source.Definition.States[1].Weight = weight;
         std::string text;
+        source.States[1].Name.clear();
         EXPECT_FALSE(AIECS::WriteAiStateTree(source, text, error));
-        EXPECT_EQ(error, "state 2: 'weight' is not a finite number. Write a finite number such as 1.0.");
+        EXPECT_EQ(error, "State 2: 'weight' is not a finite number. Write a finite number such as 1.0.");
+        source.States[1].Name = "Patrol";
+        EXPECT_FALSE(AIECS::WriteAiStateTree(source, text, error));
+        EXPECT_EQ(error, "Patrol (state 2): 'weight' is not a finite number. Write a finite number such as 1.0.");
     }
 }
 
@@ -252,4 +257,66 @@ TEST(AiStateTreeData, EachTransitionAndModifierKindTakesItsOwnFields)
     EXPECT_FALSE(AIECS::ParseAiStateTree(R"({ "root": { "id": 1, "transitions": [ { "to": 1, "on": "timeout" } ] } })",
                                          data, error));
     EXPECT_NE(error.find("a 'timeout' needs the field 'ticks'"), std::string::npos) << error;
+    EXPECT_FALSE(AIECS::ParseAiStateTree(R"({ "root": { "id": 1, "transitions": [ { "to": 1, "on": "signal" } ] } })",
+                                         data, error));
+    EXPECT_NE(error.find("a 'signal' needs the field 'signal'"), std::string::npos) << error;
+    EXPECT_FALSE(AIECS::ParseAiStateTree(
+        R"({ "root": { "id": 1, "transitions": [ { "to": 1, "on": "event", "event": "Horn", "signal": "6b0d7c4e-2f1a-4c3b-9e8d-1a2b3c4d5e6f" } ] } })",
+        data, error));
+    EXPECT_NE(error.find("a 'event' does not use the field 'signal'"), std::string::npos) << error;
+    EXPECT_FALSE(AIECS::ParseAiStateTree(
+        R"({ "root": { "id": 1, "transitions": [ { "to": 1, "on": "signal", "signal": "Gate entered" } ] } })", data,
+        error));
+    EXPECT_NE(error.find("transitions[0].signal: the value is not the id of a signal"), std::string::npos) << error;
+    EXPECT_FALSE(AIECS::ParseAiStateTree(R"({ "root": { "id": 1, "transitions": [ { "to": 1, "on": "sent" } ] } })",
+                                         data, error));
+    EXPECT_NE(error.find("condition, completion, timeout, event, signal"), std::string::npos) << error;
+}
+
+// A signal row is an event of the program whose name is empty and whose signal id the source keeps; it compiles to
+// an event transition and writes back as a signal row.
+TEST(AiStateTreeData, ASignalRowIsAnEventOfTheProgramThatWritesBackWithItsSignalId)
+{
+    constexpr const char* text = R"({ "root": { "id": 1,
+      "transitions": [ { "to": 2, "on": "event", "event": "Horn" },
+                       { "to": 2, "on": "signal", "signal": "6b0d7c4e-2f1a-4c3b-9e8d-1a2b3c4d5e6f" } ],
+      "children": [ { "id": 2, "transitions": [
+        { "to": 1, "on": "signal", "signal": "6b0d7c4e-2f1a-4c3b-9e8d-1a2b3c4d5e6f" } ] } ] } })";
+    AIECS::AiStateTreeData data;
+    std::string error;
+    ASSERT_TRUE(AIECS::ParseAiStateTree(text, data, error)) << error;
+
+    EXPECT_EQ(data.Source.EventNames, (std::vector<std::string>{"Horn", ""}));
+    EXPECT_TRUE(AIECS::EventSignal(data.Source, 0).IsNull());
+    EXPECT_EQ(AIECS::EventSignal(data.Source, 1), GUID("6b0d7c4e-2f1a-4c3b-9e8d-1a2b3c4d5e6f"));
+    const AI::StateTreeDefinition::Transition& signal = data.Source.Definition.States[0].Transitions[1];
+    EXPECT_EQ(signal.Trigger, AI::StateTreeTrigger::Event);
+    EXPECT_EQ(signal.Event, 1);
+    EXPECT_EQ(data.Source.Definition.States[1].Transitions[0].Event, 1);
+    EXPECT_EQ(AIECS::Json::parse(WriteText(data.Source)), AIECS::Json::parse(text));
+}
+
+// The keyword of each trigger is the word that the parser reads back to that trigger.
+TEST(AiStateTreeData, TriggerKeywordIsTheWordTheParserReads)
+{
+    struct TriggerCase
+    {
+        AI::StateTreeTrigger Trigger;
+        // The other fields that a transition of the trigger needs.
+        std::string Fields;
+    };
+    const TriggerCase cases[] = {{AI::StateTreeTrigger::Condition, R"(, "condition": "Seen")"},
+                                 {AI::StateTreeTrigger::Completion, ""},
+                                 {AI::StateTreeTrigger::Timeout, R"(, "ticks": 5)"},
+                                 {AI::StateTreeTrigger::Event, R"(, "event": "Ping")"}};
+    for (const TriggerCase& triggerCase : cases)
+    {
+        const std::string keyword(AIECS::TriggerKeyword(triggerCase.Trigger));
+        const std::string text = R"({ "root": { "id": 1, "children": [ { "id": 2, "transitions": [ { "to": 1, "on": ")" +
+                                 keyword + "\"" + triggerCase.Fields + " } ] } ] } }";
+        AIECS::AiStateTreeSource source;
+        std::string error;
+        ASSERT_TRUE(AIECS::ParseAiStateTreeSource(text, source, error)) << keyword << ": " << error;
+        EXPECT_EQ(source.Definition.States[1].Transitions[0].Trigger, triggerCase.Trigger) << keyword;
+    }
 }

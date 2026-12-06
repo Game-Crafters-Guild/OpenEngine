@@ -92,6 +92,13 @@ public:
                                       ShaderProgramCompileResult& out,
                                       std::string* outError = nullptr);
 
+    // The content key CompileProgramToCache names its cache folder with, computed from the same
+    // inputs and by the same code, without a compile: the key format and target, and per stage its
+    // stage, language, entry point, defines, source bytes and the content of its #include closure.
+    // Reads the sources; compiles nothing. False with `outError` set when a source cannot be read.
+    static bool ComputeProgramKey(const ShaderProgramCompileRequest& req, std::string& outKey,
+                                  std::string* outError = nullptr);
+
     // Whether this process may compile shader source. False on builds without a
     // shader compiler (wasm), where every program must come from a pre-cooked
     // cache. Turning it off on a build that HAS one reproduces that runtime

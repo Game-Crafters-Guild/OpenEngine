@@ -147,7 +147,15 @@ layout(std140, set = 2, binding = 7) uniform GrassDrawParamsBuffer
 #include "Includes/bindless_textures.glsl"
 #endif
 #include "TerrainGrass/grass_clump.glsl"
-#include "TerrainGrass/grass_wind_volumes.glsl"
+#include "TerrainGrass/grass_blade_wind.glsl"
+
+// One wind record per slot of the instance pool, written this frame by terrain_grass_wind.comp.
+// Declared nameless, so reflection reports the block name.
+layout(std430, set = 2, binding = 8) readonly buffer TerrainGrassBladeWind
+{
+    GrassBladeWind grassBladeWinds[];
+};
+
 // CBT_LatticeTextureUV: where the unified height and normal maps are read for a terrain UV.
 #include "CBT/cbt_atlas.glsl"
 
@@ -169,44 +177,6 @@ float hash11(float p)
     return fract(p);
 }
 
-vec3 permute3(vec3 x)
-{
-    return mod(((x * 34.0) + 1.0) * x, 289.0);
-}
-
-float snoise(vec2 v)
-{
-    const vec4 C = vec4(0.211324865405187, 0.366025403784439,
-                       -0.577350269189626, 0.024390243902439);
-    vec2 i = floor(v + dot(v, C.yy));
-    vec2 x0 = v - i + dot(i, C.xx);
-    vec2 i1 = (x0.x > x0.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
-    vec4 x12 = x0.xyxy + C.xxzz;
-    x12.xy -= i1;
-
-    i = mod(i, 289.0);
-    vec3 p = permute3(permute3(i.y + vec3(0.0, i1.y, 1.0))
-        + i.x + vec3(0.0, i1.x, 1.0));
-
-    vec3 m = max(0.5 - vec3(dot(x0, x0), dot(x12.xy, x12.xy),
-        dot(x12.zw, x12.zw)), 0.0);
-    m = m * m;
-    m = m * m;
-
-    vec3 x = 2.0 * fract(p * C.www) - 1.0;
-    vec3 h = abs(x) - 0.5;
-    vec3 ox = floor(x + 0.5);
-    vec3 a0 = x - ox;
-    m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
-
-    vec3 g;
-    g.x = a0.x * x0.x + h.x * x0.y;
-    g.yz = a0.yz * x12.xz + h.yz * x12.yw;
-    return 130.0 * dot(m, g);
-}
-
-const mat2 kWindRot = mat2(0.86, 0.50, -0.50, 0.86) * 1.93;
-
 // Mirror of kGrassLod1RadiusFraction in TerrainGrass/GrassPlacementModel.h: LOD 1 begins at this
 // fraction of the FITTED range, and the surface's far-LOD colour blend ramps from there to that
 // same range. Fitted, not authored, on both sides: the CPU derives GrassPlacementPlan::
@@ -220,89 +190,6 @@ const float kGrassLeanJitter = 0.3;
 // The largest tilt a blade takes at its root once its tuft's fan is added: past it the base lies on
 // the ground. Mirror of Components::kMaxTerrainGrassBladeTilt.
 const float kGrassMaxBladeTilt = 1.2;
-
-// The authored per-terrain wind seed as a noise-domain offset, in the SCALED domain each field
-// samples in. Every noise field in the wind path takes it, so two terrains authored with different
-// seeds get uncorrelated gusts, cross-deflection and flutter instead of one field in common. A
-// field that skipped it would be byte-identical on every terrain and quietly pin the others to it.
-// Seed 0 is the unoffset field.
-// The literals carry the `f` suffix because this block is lifted verbatim into the host tests: an
-// unsuffixed literal is a float in GLSL but a double in C++, where it narrows and MSVC's C4244
-// turns it into a build error (GlslShim.h).
-// GE_SHARED_WIND_SEED_OFFSET_BEGIN
-vec2 windSeedOffset(float seed)
-{
-    return vec2(seed * 31.7f, seed * -17.3f);
-}
-// GE_SHARED_WIND_SEED_OFFSET_END
-
-float sfbm(vec2 p)
-{
-    uint terrainIdx = grassInstances[uint(gl_InstanceIndex)].TerrainIndex;
-    TerrainParamsEntry tp = terrains[terrainIdx];
-    p += windSeedOffset(tp.GrassWindSeed);
-    float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 4; ++i)
-    {
-        v += a * snoise(p);
-        p = kWindRot * p;
-        a *= 0.5;
-    }
-    return v * 0.5 + 0.5;
-}
-
-struct WindField
-{
-    vec2 dir;
-    float strength;
-    float detail;
-};
-
-// Cross-wind deflection of the authored direction by the field's cross noise. `flow` advects the
-// noise, so vec2(0) samples the unadvected field — the flowing variant's flow == 0 slice. It
-// varies with position and never with time; at any other instant the flowing field has translated
-// away from it.
-vec2 windDeflectedDir(vec2 dir, vec2 p, float gustScale, vec2 flow, float seed)
-{
-    float cross = snoise(p * gustScale * 1.7 - flow * 0.85 + vec2(-31.0, 23.0)
-                         + windSeedOffset(seed));
-    vec2 crossDir = vec2(-dir.y, dir.x);
-    return normalize(dir + crossDir * (cross * 0.55));
-}
-
-// timeSeconds is the endpoint's animation clock (inst.deformationTimeSeconds), whose per-frame
-// advance is capped (Time.cpp). Wall time must never drive wind: a stalled frame loop would resume
-// by rendering the whole elapsed phase gap in a single frame, and a captured frame's wind would
-// not be part of the capture.
-WindField sampleWindField(TerrainParamsEntry tp, vec2 p, float timeSeconds)
-{
-    vec2 dir = vec2(cos(tp.GrassWindDirection), sin(tp.GrassWindDirection));
-    vec2 flow = dir * (timeSeconds * tp.GrassWindGustSpeed);
-
-    float gustScale = max(tp.GrassWindGustScale, 0.0001);
-    float broad = sfbm(p * gustScale - flow);
-    float detail = snoise(p * gustScale * 3.1 - flow * 1.7 + vec2(17.0, -9.0)
-                          + windSeedOffset(tp.GrassWindSeed));
-
-    WindField w;
-    w.dir = windDeflectedDir(dir, p, gustScale, flow, tp.GrassWindSeed);
-    w.strength = clamp(0.28 + broad * 0.62 + detail * 0.10, 0.0, 1.0);
-    w.detail = detail;
-    return w;
-}
-
-// The RESTING lean direction: the authored direction deflected by the same cross noise the wind
-// field uses, sampled UNADVECTED (flow = 0), so it varies per position but never per frame. The
-// resting pose must not ride the animated field: with WindStrength authored to zero the field
-// still flows, and a static-magnitude lean along a flowing direction is frame-to-frame churn on
-// every blade (the ~11%-of-pixels shimmer this replaced).
-vec2 restingLeanDir(TerrainParamsEntry tp, vec2 p)
-{
-    vec2 dir = vec2(cos(tp.GrassWindDirection), sin(tp.GrassWindDirection));
-    return windDeflectedDir(dir, p, max(tp.GrassWindGustScale, 0.0001), vec2(0.0),
-                            tp.GrassWindSeed);
-}
 
 // A unified height or normal map read at a terrain UV: those maps are terrain lattices
 // (CBT_LatticeTextureUV), so the blade's root follows the surface the terrain draws.
@@ -377,7 +264,7 @@ const float kGrassFoldFadePixels1 = 8.0f;
 
 struct GrassBladeVertex
 {
-    vec3 Position;          // world position of this vertex
+    vec3 Position;          // position of this vertex, in the frame of the root
     vec3 Tangent;           // unit spine direction at this height
     vec3 Normal;            // unit folded shading normal at this vertex's edge (unflipped)
 };
@@ -440,7 +327,7 @@ struct GrassBladeFloor
     float MinHalfWidth;  // half-width that projects to the pixel floor at the root facing; 0 = none
     float MaxExpansion;  // ceiling on the widening, a multiple of the blade's own half-width
     float RootPixels;    // projected width in pixels of the whole authored leaf at the root facing; 0 = unknown
-    vec3 CameraPos;      // world
+    vec3 CameraPos;      // the eye, in the frame of the root
 };
 
 // Projected pixels of the vertex's face against the root's: |side x view| is how far a side
@@ -509,6 +396,23 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
 {
     uint instanceIdx = uint(gl_InstanceIndex);
     GrassBladeInstance blade = grassInstances[instanceIdx];
+    // The draw covers every reserved slot, and placement writes a rejected candidate as a blade of zero height
+    // and width. Such a blade has no area, so put every vertex on one point and skip the terrain, wind and
+    // noise reads. The condition reads only instance data, so every pass puts the blade on the same point.
+    if (blade.BladeHeight <= 0.0 && blade.BladeWidth <= 0.0)
+    {
+        v.position = vec3(blade.WorldX, blade.RootY, blade.WorldZ);
+        v.normal = vec3(0.0, 1.0, 0.0);
+        v.uv0 = vec2(0.0);
+        v.custom0 = vec4(0.0);
+        vGrassCoverage = 0.0;
+#if defined(GE_COMPAT_PROFILE)
+        vGrassWindStrength = 0.0;
+#else
+        vGrassBlade = vec4(0.0);
+#endif
+        return;
+    }
     uint terrainIdx = blade.TerrainIndex;
     TerrainParamsEntry tp = terrains[terrainIdx];
 
@@ -538,14 +442,9 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     uint shape = blade.BladeShape;
     vec3 sideDir = tangentPlaneDir(vec3(cos(blade.Yaw), 0.0, sin(blade.Yaw)), terrainNormal);
 
-    tp = grassApplyWindVolumes(tp, vec3(worldX, rootY, worldZ));
-    // Every tier samples the animated field: the wind is what makes a meadow read as a meadow, and
-    // a distance band that holds a constant lean instead reads as a painted backdrop behind the
-    // grass that moves. The field is sampled at the blade ROOT, so it is one value per blade and
-    // the far tier's reduced blade already pays it over half as many vertices. Volumes modify the
-    // terrain entry first so direction, gust, and lean all see the same resolved wind.
-    WindField wind = sampleWindField(tp, vec2(worldX, worldZ), inst.deformationTimeSeconds);
-    vec2 leanDirStatic = restingLeanDir(tp, vec2(worldX, worldZ));
+    // The wind at the blade's root, resolved once per frame by terrain_grass_wind.comp. Every tier
+    // reads the animated wind: a distance band with a constant lean reads as a painted backdrop.
+    GrassBladeWind bladeWind = grassBladeWinds[instanceIdx];
 
     float bladeHeight = max(0.0, blade.BladeHeight);
     // The whole leaf's width at its base (a card's edge for a textured card).
@@ -562,26 +461,13 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
         bladeHeight = max(bladeWidth, 0.001);
     float width = texturedCard ? 0.5 * bladeWidth
                                : GrassBladeHalfWidth(bladeWidth, bladeHeight, tp.GrassBladeTaperStart, t);
-    float flutterPhase =
-        snoise(vec2(worldX, worldZ) * 0.37 + windSeedOffset(tp.GrassWindSeed)
-               + inst.deformationTimeSeconds * max(0.0, tp.GrassWindFlutterSpeed));
-    float windStrength = max(0.0, tp.GrassWindStrength) * 0.45;
-    // Flutter rides the ANIMATED field direction, so it must carry the authored strength or a
-    // meadow at WindStrength 0 still animates at the component's non-zero default FlutterAmount.
-    // Same gate as the surface's wind shading: identity at strength >= 1, zero at 0.
-    float windGate = clamp(tp.GrassWindStrength, 0.0, 1.0);
+    float windGate = bladeWind.Gate;
     // Per-blade ±4% lean variation from data that is a pure function of the blade's site.
     // NEVER from gl_InstanceIndex: the compacted slot a blade lands in is reallocated by a
     // subgroup atomicAdd every frame, so anything derived from it re-rolls per frame and reads
     // as field-wide jitter on a static camera.
     float bladeLean = mix(0.96, 1.04, hash11(r + blade.Yaw * 0.37));
-    // Lean composed as a VECTOR: the resting pose along the static per-site direction, the wind
-    // and flutter response along the animated field direction. A scalar sum applied along the
-    // animated direction would swing the resting pose with the field and double-count the gusts.
-    // Zero resolved wind keeps grass still, including inside calm volumes.
-    vec2 leanVec = leanDirStatic * tp.GrassWindRestingLean
-        + wind.dir * (wind.strength * windStrength
-                      + tp.GrassWindFlutterAmount * windGate * (wind.detail + flutterPhase * 0.35));
+    vec2 leanVec = bladeWind.Lean;
     float leanMag = length(leanVec);
 
     // The blade's own shape, from its site: tilt and bend about the authored values, a twist in
@@ -615,14 +501,18 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // plane toward the wind as its share of the sum grows.
     vec2 planeVec = shapeLean + leanVec;
     float planeLen = length(planeVec);
-    vec2 leanDir2 = planeLen > 0.0001 ? planeVec / planeLen : leanDirStatic;
+    vec2 leanDir2 = planeLen > 0.0001 ? planeVec / planeLen : GrassBladeWindRestDir(bladeWind);
     vec3 bendDir = tangentPlaneDir(vec3(leanDir2.x, 0.0, leanDir2.y), terrainNormal);
     // The wind bends the blade on top of its shape. The sign of a backward gust lives in the
     // direction, so the magnitude clamp keeps only an upper bound.
     float bend = min(bendShape + leanMag * bladeLean, 1.15);
     tilt = GrassBladeCappedTilt(min(tilt, kGrassMaxBladeTilt), bend);
 
-    vec3 root = vec3(worldX, rootY, worldZ) + terrainNormal * kGrassRootEmbed;
+    // The blade is built relative to the render origin, the frame of the relative eye, and moved back to
+    // world meters for the adapter. The origin is a whole sector, exact in fp32 and zero in sector (0,0,0).
+    vec3 originWorld = GE_RenderOriginWorld();
+    vec3 eyeRel = GE_CameraEyeRel();
+    vec3 root = vec3(worldX, rootY, worldZ) + terrainNormal * kGrassRootEmbed - originWorld;
     // Hold the blade to a minimum projected width, per vertex, inside GrassBuildBladeVertex: the
     // floor lifts the TAPERED width where it has gone sub-pixel, rescaled by how far that vertex's
     // twisted face is turned toward the camera. The expansion ceiling is a multiple of the same
@@ -632,7 +522,7 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     pixelFloor.MinHalfWidth = minWidth;
     pixelFloor.MaxExpansion = kGrassMaxWidthExpansion;
     pixelFloor.RootPixels = minWidthScale > 0.0 ? kGrassMinPixelWidth / minWidthScale : 0.0;
-    pixelFloor.CameraPos = Cam.uCameraPos.xyz;
+    pixelFloor.CameraPos = eyeRel;
     GrassBladeVertex bladeVertex = GrassBuildBladeVertex(root, terrainNormal, bendDir, sideDir, tilt,
                                                          bend, twistRadians, t, bladeHeight,
                                                          aBlade.x, width, pixelFloor);
@@ -652,12 +542,12 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // slots to nothing. The band is derived from the range rather than being its own knob, so there
     // is one distance control on this component, not two that can disagree — and it is the FITTED
     // range, the same one the compute used, not the authored ceiling.
-    float dist = distance(Cam.uCameraPos.xz, root.xz);
+    float dist = distance(eyeRel.xz, root.xz);
     float fieldRange = max(tp.GrassRange * GrassDraw.RangeFitScale, 1.0);
     float lodStart = fieldRange * kGrassLod1RadiusFraction;
     float farLodTerm = 1.0 - smoothstep(lodStart, max(lodStart + 1.0, fieldRange), dist);
 
-    v.position = bladeVertex.Position;
+    v.position = bladeVertex.Position + originWorld;
     v.normal = bladeVertex.Normal;
     v.uv0 = vec2(t, aBlade.x * 0.5 + 0.5);
     // Three of the four components carry packed payloads — grass_clump.glsl owns the whole
@@ -669,7 +559,7 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // would reintroduce exactly the base-versus-ground mismatch the settle exists to remove. It is
     // also the FOOT's normal that the surface wants, which is constant along a blade; a fragment
     // resample would drift with the bend.
-    v.custom0 = vec4(GrassPackFarLodAndGust(farLodTerm, wind.strength),
+    v.custom0 = vec4(GrassPackFarLodAndGust(farLodTerm, GrassBladeWindGust(bladeWind)),
                      r,
                      GrassPackTerrainNormal(terrainNormal),
                      GrassPackTerrainAndClump(terrainIdx, GrassClumpCodeFromFlags(blade.Flags)));

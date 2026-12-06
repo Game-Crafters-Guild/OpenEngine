@@ -1,42 +1,19 @@
 #version 460
-// terrain_height_bake.comp — GPU-resident planar terrain HEIGHT (slice 1) + NORMAL (slice 2) +
-// SPLAT (slice 3) bake, one source, three entry variants selected by the KERNEL_NORMAL /
-// KERNEL_SPLAT defines (three runtime compiles → three pipelines with their own descriptor
-// layouts).
-//
-// HEIGHT (default): one thread per dirty tile-local sample. Derive world XZ, evaluate the base
-// value-noise fill then the priority-sorted modifier stack (Noise / Flatten in slice 1), and
-// imageStore the normalized height into the atlas height slot — writing THROUGH the same
-// CBT_AtlasSlotTexel addressing the sampler reads (cbt_atlas.glsl). The 1-texel apron is
-// evaluated at its neighbour-continuation WORLD position (not a duplicated edge), so the normal
-// pass's central-difference at a slot edge is bit-equal across adjacent tiles (seamless).
-//
-// NORMAL (KERNEL_NORMAL): a second pass over the same rect central-differences the just-baked
-// height atlas (interior + apron) at world scale — the exact GenerateNormalmapRegionFromHeightfield
-// derivation — and imageStores the packed RG16F normal (n.x, n.z) into the normal atlas slot.
-// It reads the height image the height pass wrote (an image barrier orders them, not a fence).
-//
-// SPLAT (KERNEL_SPLAT): a third pass over the same rect composites the authored SURFACE RULE rows
-// onto an all-zero base (the GPU mirror of ResetSplatmap) in the same order ApplySplatModifiers
-// walks them, measuring slope and altitude off the baked height (altitude in meters above the
-// terrain's base). The rows are the ONLY thing that places material here. Reads the same height
-// image (shares the post-height memory barrier with the normal pass; the two are independent).
-// Painted splat content (PaintLayer/PaintZone/spline paint) stays
-// CPU: the dispatch is gated OFF for a bake carrying paint, which keeps the last CPU-composited
-// splat until settle.
-//
-// Bit-parity with the CPU is off the table at ULP scale; parity is bounded by epsilon and pinned
-// by GPU-vs-itself hash-stability + boundary-bit-equality oracles (design §5, Risk 1 + §Risk 2).
-//
-// Compiled at runtime via ShaderCompileService; #includes cbt_atlas.glsl as a sibling.
+// The GPU bake of planar terrain into the atlas slots: height (default), KERNEL_NORMAL, and the splat passes
+// KERNEL_SPLAT_WEIGHTS, KERNEL_SPLAT_ROWS and KERNEL_SPLAT. The height pass bakes one value for each sample that two
+// tiles share (LatticeSample). The CPU bake matches within epsilon, not bit for bit.
 
 #include "cbt_atlas.glsl"
+#include "cbt_world_frame.glsl"
+#include "Includes/instance_sector.glsl"
 
-// The surface-rule types + maths, shared with the CPU bake through a parity test that compiles the
-// marked blocks as C++. Only the SPLAT variant binds the row/condition buffers; the height variant
-// takes the same file for its gradient-noise basis, which is one definition here rather than two
-// mirrors of the same CPU function drifting apart.
-#ifdef KERNEL_SPLAT
+#if defined(KERNEL_SPLAT_WEIGHTS) || defined(KERNEL_SPLAT_ROWS) || defined(KERNEL_SPLAT)
+#define GE_SPLAT_PASS
+#endif
+
+// The surface rule types and math, shared with the CPU bake: a parity test compiles the marked blocks as C++.
+// The height variant uses the file for its gradient noise basis; only the splat variants that read rows bind the buffers.
+#if defined(KERNEL_SPLAT_WEIGHTS) || defined(KERNEL_SPLAT)
 #define GE_SURFACE_RULES_BIND_BUFFERS
 #endif
 #include "terrain_surface_rules.glsl"
@@ -49,8 +26,6 @@ layout(push_constant) uniform PushConstants
     int  RectMinZ;
     uint RectW;      // rect width  in samples (maxX - minX + 1)
     uint RectH;      // rect height in samples
-    float OriginX;   // tile world origin (XZ)
-    float OriginZ;
     float TileSize;  // tile world size (square)
     float HeightScale;
     float BaseFreq;  // the base value noise's stack (Terrain::TerrainNoiseStack)
@@ -60,23 +35,43 @@ layout(push_constant) uniform PushConstants
     uint  Slot;      // atlas slot for this tile
     uint  ModifierCount;
     uint  TileRes;   // interior samples per tile axis
-    uint  SlotStride;
     uint  SlotsPerRow;
-    uint  SurfaceRuleCount; // authored rule rows to composite — SPLAT kernel only
-    // The TERRAIN entity's world Y, not the tile's (OriginX/OriginZ are the tile's). A sample is
-    // read back as `normalized * HeightScale + TerrainOriginY`, so a world-space flatten target
-    // is measured against it. Mirrors NormalizedHeightForWorldY in TerrainModifierSystem.h.
+    uint  SurfaceRuleCount; // authored rule rows to composite — splat kernels only
+    // The TERRAIN entity's world Y. A sample is read back as `normalized * HeightScale + TerrainOriginY`, so a
+    // world-space flatten target is measured against it. Mirrors NormalizedHeightForWorldY in TerrainModifierSystem.h.
     float TerrainOriginY;
     float BaseAmplitude; // the base stack's Amplitude (Terrain::TerrainNoiseStack)
+    int   TileX;         // the tile's place in the terrain's tile grid
+    int   TileZ;
+    uint  TilesX;        // the grid's tiles on each axis
+    uint  TilesZ;
+    float TerrainOriginX; // the terrain's origin (XZ) in its bake frame: tile t starts at TerrainOrigin + t * TileSize
+    float TerrainOriginZ;
+    float NoiseAnchorX;   // the bake frame's anchor (XZ); the origins above are in that frame
+    float NoiseAnchorZ;
+    // The tile's first sample in world meters, exact, as a sector plus an offset from the sector's origin
+    // (GpuSectorSplit). A sample past the near band reads a row in the row's own frame from it.
+    int   ExactSectorX;
+    int   ExactSectorZ;
+    float ExactLocalX;
+    float ExactLocalZ;
+    // The next tile's first sample (this tile's last), split the same way: its sector less ExactSector, X in the low
+    // EXACT_END_SECTOR_STEP_BITS bits and Z in the high ones, and its offsets from that sector's origin.
+    uint  ExactEndSectorSteps;
+    float ExactEndLocalX;
+    float ExactEndLocalZ;
 } pc;
 
-// Slot-atlas params from the push (shared by all three kernels; the texel resolve uses only
+// Mirror kExactEndSectorStepBits in TerrainGpuBake.h.
+const uint EXACT_END_SECTOR_STEP_BITS = 16u;
+
+// Slot-atlas params from the push (shared by every kernel; the texel resolve uses only
 // TileRes / SlotStride / SlotsPerRow).
 CBTAtlasParams MakeAtlasParams()
 {
     CBTAtlasParams ap;
     ap.TileRes = pc.TileRes;
-    ap.SlotStride = pc.SlotStride;
+    ap.SlotStride = pc.TileRes + 2u * CBT_ATLAS_APRON;
     ap.SlotsPerRow = pc.SlotsPerRow;
     ap.AtlasDim = 0u;
     ap.TilesPerAxisX = 0u;
@@ -84,155 +79,28 @@ CBTAtlasParams MakeAtlasParams()
     return ap;
 }
 
-#ifdef KERNEL_NORMAL
-// ============================ NORMAL derive (slice 2) ============================
-layout(r32f,  set = 0, binding = 0) uniform readonly  image2D gAtlasHeightRead;
-layout(rg16f, set = 0, binding = 1) uniform writeonly image2D gAtlasNormalStorage;
-
-float LoadH(CBTAtlasParams ap, int sx, int sz)
+// Tile t's sample s is lattice sample t * TileInterior() + s on each axis.
+int TileInterior()
 {
-    return imageLoad(gAtlasHeightRead, CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap)).r;
+    return int(pc.TileRes) - 1;
 }
 
-void main()
+// The distance between two adjacent samples, in meters.
+float SampleSpacing()
 {
-    uint total = pc.RectW * pc.RectH;
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= total)
-        return;
-
-    int sx = pc.RectMinX + int(idx % pc.RectW);
-    int sz = pc.RectMinZ + int(idx / pc.RectW);
-
-    CBTAtlasParams ap = MakeAtlasParams();
-
-    // World-scale spacing (mirror GenerateNormalmapRegionFromHeightfield): divide by
-    // heightScale so the central-difference gradient reflects actual world-space height.
-    float hs = max(pc.HeightScale, 0.001);
-    float denom = float(pc.TileRes > 1u ? int(pc.TileRes) - 1 : 1) * hs;
-    float spacingX = pc.TileSize / denom;
-    float spacingZ = pc.TileSize / denom;
-
-    float hL = LoadH(ap, sx - 1, sz);   // apron at a slot edge = neighbour continuation
-    float hR = LoadH(ap, sx + 1, sz);
-    float hD = LoadH(ap, sx, sz - 1);
-    float hU = LoadH(ap, sx, sz + 1);
-    float dx = (hR - hL) / (spacingX * 2.0);
-    float dz = (hU - hD) / (spacingZ * 2.0);
-    vec3 n = normalize(vec3(-dx, 1.0, -dz));
-
-    ivec2 texel = CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap);
-    vec4 pk = vec4(n.x, n.z, 0.0, 0.0);   // RG16F = (normal.x, normal.z); Y reconstructed on read
-    imageStore(gAtlasNormalStorage, texel, pk);
-
-    // Normal apron: duplicate the interior edge into the 1-texel apron (clamp-sample straddle
-    // guard). The shared edge is already seamless, so a duplicate is exact here.
-    int lastX = int(pc.TileRes) - 1;
-    bool eL = (sx == 0), eR = (sx == lastX), eD = (sz == 0), eU = (sz == lastX);
-    if (eL) imageStore(gAtlasNormalStorage, texel + ivec2(-1, 0), pk);
-    if (eR) imageStore(gAtlasNormalStorage, texel + ivec2( 1, 0), pk);
-    if (eD) imageStore(gAtlasNormalStorage, texel + ivec2( 0,-1), pk);
-    if (eU) imageStore(gAtlasNormalStorage, texel + ivec2( 0, 1), pk);
-    if (eL && eD) imageStore(gAtlasNormalStorage, texel + ivec2(-1,-1), pk);
-    if (eR && eD) imageStore(gAtlasNormalStorage, texel + ivec2( 1,-1), pk);
-    if (eL && eU) imageStore(gAtlasNormalStorage, texel + ivec2(-1, 1), pk);
-    if (eR && eU) imageStore(gAtlasNormalStorage, texel + ivec2( 1, 1), pk);
+    return pc.TileSize / float(TileInterior());
 }
 
-#elif defined(KERNEL_SPLAT)
-// ============================ SPLAT derive (slice 3) ============================
-layout(r32f,  set = 0, binding = 0) uniform readonly  image2D gAtlasHeightRead;
-layout(rgba8, set = 0, binding = 1) uniform writeonly image2D gAtlasSplatStorage;
+#if !defined(KERNEL_NORMAL) && !defined(KERNEL_SPLAT_ROWS) && !defined(KERNEL_SPLAT)
+// ============================ Height evaluation ============================
+// The height kernel bakes with it, and the splat weights pass reads with it the heights past the
+// tile's edge.
 
-float LoadH(CBTAtlasParams ap, int sx, int sz)
-{
-    return imageLoad(gAtlasHeightRead, CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap)).r;
-}
-
-// HeightfieldData::ComputeNormal: central-difference slope with a TILE-LOCAL edge clamp
-// (max/min into [0, TileRes-1]), at world spacing TileSize/(TileRes-1) — deliberately NOT
-// divided by heightScale (unlike the shading normal), so the surface rules can recover the true
-// surface angle in degrees from all three components. Clamping to the interior (NOT reading the
-// neighbour-continuation apron) is what keeps the splat byte-identical to the per-tile CPU
-// derivation at a slot edge — the inverse of the normal pass's apron-continuation contract (#508).
-vec3 SplatNormal(CBTAtlasParams ap, int sx, int sz, float spacing)
-{
-    int last = int(pc.TileRes) - 1;
-    int xm = max(sx - 1, 0);
-    int xp = min(sx + 1, last);
-    int zm = max(sz - 1, 0);
-    int zp = min(sz + 1, last);
-    float hL = LoadH(ap, xm, sz);
-    float hR = LoadH(ap, xp, sz);
-    float hD = LoadH(ap, sx, zm);
-    float hU = LoadH(ap, sx, zp);
-    float dx = (hR - hL) / (spacing * float(xp - xm));
-    float dz = (hU - hD) / (spacing * float(zp - zm));
-    vec3 n = vec3(-dx, 1.0, -dz);
-    float len = sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
-    if (len > 0.0)
-        n /= len;
-    return n;
-}
-
-void main()
-{
-    uint total = pc.RectW * pc.RectH;
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= total)
-        return;
-
-    int sx = pc.RectMinX + int(idx % pc.RectW);
-    int sz = pc.RectMinZ + int(idx / pc.RectW);
-
-    CBTAtlasParams ap = MakeAtlasParams();
-
-    float spacing = pc.TileSize / float(pc.TileRes - 1u);
-    vec3 normal = SplatNormal(ap, sx, sz, spacing);
-    float sampleH = LoadH(ap, sx, sz);
-
-    // The unbaked base, mirroring the CPU's ResetSplatmap: ALL ZERO, in byte units. Zero is not
-    // "no data" — the surface resolves an all-zero texel to channel 0 — and it is the only base
-    // the rows can composite onto faithfully, because GE_CompositeSplatTexel with Replace off
-    // adds then renormalizes, so a channel-0-full base would cap any row targeting another
-    // channel at 50%.
-    vec4 bytes = vec4(0.0);
-
-    // Authored SURFACE RULE rows composite onto that base, in buffer order — which the packer
-    // built as (modifier priority, then effect stack order), the same order ApplySplatModifiers
-    // walks. The CPU composites through BYTES (each row reads back what the previous row wrote),
-    // which is why the rows run before the normalize below.
-    if (pc.SurfaceRuleCount > 0u)
-    {
-        float worldX = pc.OriginX + float(sx) * spacing;
-        float worldZ = pc.OriginZ + float(sz) * spacing;
-        GESurfaceRuleSample rs = GE_MakeSurfaceRuleSample(normal.x, normal.y, normal.z, sampleH,
-                                                          pc.HeightScale, worldX, worldZ);
-        for (uint r = 0u; r < pc.SurfaceRuleCount; ++r)
-            bytes = GE_ApplySurfaceRuleRow(bytes, r, rs);
-    }
-
-    vec4 pk = bytes / 255.0;
-    ivec2 texel = CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap);
-    imageStore(gAtlasSplatStorage, texel, pk);
-
-    // Splat apron: duplicate the interior edge into the 1-texel apron (clamp-sample straddle
-    // guard), matching the normal pass. The CPU splat is per-tile edge-clamped, so the tile-edge
-    // weight IS the natural apron fill (no neighbour continuation, unlike the height apron).
-    int lastX = int(pc.TileRes) - 1;
-    bool eL = (sx == 0), eR = (sx == lastX), eD = (sz == 0), eU = (sz == lastX);
-    if (eL) imageStore(gAtlasSplatStorage, texel + ivec2(-1, 0), pk);
-    if (eR) imageStore(gAtlasSplatStorage, texel + ivec2( 1, 0), pk);
-    if (eD) imageStore(gAtlasSplatStorage, texel + ivec2( 0,-1), pk);
-    if (eU) imageStore(gAtlasSplatStorage, texel + ivec2( 0, 1), pk);
-    if (eL && eD) imageStore(gAtlasSplatStorage, texel + ivec2(-1,-1), pk);
-    if (eR && eD) imageStore(gAtlasSplatStorage, texel + ivec2( 1,-1), pk);
-    if (eL && eU) imageStore(gAtlasSplatStorage, texel + ivec2(-1, 1), pk);
-    if (eR && eU) imageStore(gAtlasSplatStorage, texel + ivec2( 1, 1), pk);
-}
-
+#ifdef KERNEL_SPLAT_WEIGHTS
+#define GE_MODIFIER_BINDING 4
 #else
-// ============================ HEIGHT bake (slice 1) ============================
+#define GE_MODIFIER_BINDING 0
+#endif
 
 // Modifier type ids (mirror TerrainGpuBake.h ModifierGpuType).
 const uint MOD_FLATTEN = 0u;
@@ -263,20 +131,20 @@ struct ModifierGpu
     uint Octaves;
     vec4 CenterYaw;      // x=worldX, y=worldZ, z=yawRadians, w=unused
     vec4 ExtentsFalloff; // x=radius, y=rectHalfX, z=rectHalfZ, w=falloff
-    vec4 NoiseParams;    // noise: x=frequency,y=amplitude,z=lacunarity,w=persistence;
+    vec4 NoiseParams;    // noise: x=cycles per meter (1 / Feature Size), y=amplitude, z=lacunarity, w=persistence;
                          // flatten: x=target height, WORLD Y (pc.TerrainOriginY comes off here)
     uint  Seed;
     float BlendSmoothing; // SmoothMin/SmoothMax blend radius, metres of height
-    uint  Pad0;
+    uint  HasOwnFrame;    // 1 when OwnCenter and OwnSector hold the modifier's own frame
     uint  Pad1;
+    vec2  OwnCenter;      // the center in the modifier's own frame
+    ivec2 OwnSector;      // that frame's sector: its anchor is OwnSector * CBT_SECTOR_SIZE
 };
 
-layout(std430, set = 0, binding = 0) readonly buffer ModifierBuffer
+layout(std430, set = 0, binding = GE_MODIFIER_BINDING) readonly buffer ModifierBuffer
 {
     ModifierGpu Items[];
 } gModifiers;
-
-layout(r32f, set = 0, binding = 1) uniform writeonly image2D gAtlasHeightStorage;
 
 // ---- Base fill: value noise (mirror Heightfield.cpp NoiseHash / SmoothNoise). ----
 float BaseNoiseHash(int x, int z, uint seed)
@@ -287,18 +155,22 @@ float BaseNoiseHash(int x, int z, uint seed)
     return float(h & 0x7FFFFFFFu) / float(0x7FFFFFFF);
 }
 
-float BaseSmoothNoise(float x, float z, uint seed)
+float BaseSmoothNoise(GENoiseLatticeCoordinate c, uint seed)
 {
-    int ix = int(floor(x));
-    int iz = int(floor(z));
-    float fx = x - float(ix);
-    float fz = z - float(iz);
+    GENoiseLatticeAxis axisX = GE_LocateLatticeAxis(c.BaseCellX, c.OffsetX);
+    GENoiseLatticeAxis axisZ = GE_LocateLatticeAxis(c.BaseCellZ, c.OffsetZ);
+    int ix = axisX.Cell;
+    int iz = axisZ.Cell;
+    int ix1 = int(uint(ix) + 1u);
+    int iz1 = int(uint(iz) + 1u);
+    float fx = axisX.Fraction;
+    float fz = axisZ.Fraction;
     float sx = fx * fx * (3.0 - 2.0 * fx);
     float sz = fz * fz * (3.0 - 2.0 * fz);
-    float n00 = BaseNoiseHash(ix,     iz,     seed);
-    float n10 = BaseNoiseHash(ix + 1, iz,     seed);
-    float n01 = BaseNoiseHash(ix,     iz + 1, seed);
-    float n11 = BaseNoiseHash(ix + 1, iz + 1, seed);
+    float n00 = BaseNoiseHash(ix,  iz,  seed);
+    float n10 = BaseNoiseHash(ix1, iz,  seed);
+    float n01 = BaseNoiseHash(ix,  iz1, seed);
+    float n11 = BaseNoiseHash(ix1, iz1, seed);
     float nx0 = n00 + sx * (n10 - n00);
     float nx1 = n01 + sx * (n11 - n01);
     return nx0 + sz * (nx1 - nx0);
@@ -309,7 +181,9 @@ float BaseSmoothNoise(float x, float z, uint seed)
 const uint kBaseDetailOctaves = 5u;
 const float kBaseLargeOctaveGrowth = 1.41421356;
 
-float BaseFill(float wx, float wz, float freq0, float gain, uint octaves, uint seed, float amplitude)
+// The point is the frame's anchor plus the position in the frame: each octave reads its lattice coordinate.
+float BaseFill(float anchorX, float anchorZ, float wx, float wz, float freq0, float gain, uint octaves, uint seed,
+               float amplitude)
 {
     uint largeOctaves = octaves > kBaseDetailOctaves ? octaves - kBaseDetailOctaves : 0u;
     float amp = 1.0;
@@ -322,9 +196,7 @@ float BaseFill(float wx, float wz, float freq0, float gain, uint octaves, uint s
     {
         if (o == largeOctaves)
             amp = 1.0;
-        float nx = wx * freq;
-        float nz = wz * freq;
-        value += BaseSmoothNoise(nx, nz, seed + o) * amp;
+        value += BaseSmoothNoise(GE_NoiseLatticeCoordinate(anchorX, anchorZ, wx, wz, freq), seed + o) * amp;
         freq *= 2.0;
         if (o < largeOctaves)
         {
@@ -342,7 +214,7 @@ float BaseFill(float wx, float wz, float freq0, float gain, uint octaves, uint s
 // the one C++ definition the height bake and the surface rules both sum, so a change to the
 // basis cannot land on one arm only. Only the fBM sum lives here — it is the height modifier's,
 // and the rules deliberately take a single octave.
-float FBMNoise2D(float x, float z, float frequency, float amplitude,
+float FBMNoise2D(float anchorX, float anchorZ, float x, float z, float frequency, float amplitude,
                  uint octaves, uint seed, float lacunarity, float persistence)
 {
     float value = 0.0;
@@ -350,7 +222,7 @@ float FBMNoise2D(float x, float z, float frequency, float amplitude,
     float amp = amplitude;
     for (uint i = 0u; i < octaves; ++i)
     {
-        value += GE_GradientNoise2D(x * freq, z * freq, seed + i * 31u) * amp;
+        value += GE_GradientNoise2D(GE_NoiseLatticeCoordinate(anchorX, anchorZ, x, z, freq), seed + i * 31u) * amp;
         freq *= lacunarity;
         amp *= persistence;
     }
@@ -409,8 +281,9 @@ float ComputeWeight(uint shape, vec2 center, float yaw,
     }
     else // rectangle
     {
-        float c = cos(-yaw);
-        float s = sin(-yaw);
+        // The sample in the entity's frame: +yaw sends +Z toward +X (YawRotation::ToLocal).
+        float c = cos(yaw);
+        float s = sin(yaw);
         float lx = abs(c * dx - s * dz);
         float lz = abs(s * dx + c * dz);
         distFromEdge = min(rectHalfX - lx, rectHalfZ - lz);
@@ -425,23 +298,114 @@ float ComputeWeight(uint shape, vec2 center, float yaw,
     return 1.0;
 }
 
-// Evaluate the normalized height at tile-local sample (sx, sz) — the exact base fill + modifier
-// stack the CPU BakeTiledRegion runs. Valid for sx/sz outside [0, TileRes-1] too (the apron):
-// the noise + modifiers are world-space, so an apron sample equals the neighbour's continuation.
-float EvalHeight(int sx, int sz)
+// One lattice sample of the bake: its position in the terrain's bake frame (32 bits), and its exact world position as
+// a sector and the offset from that sector's origin, which stays small.
+struct BakeSample
 {
-    float spacing = pc.TileSize / float(pc.TileRes - 1u);
-    float wx = pc.OriginX + float(sx) * spacing;
-    float wz = pc.OriginZ + float(sz) * spacing;
+    vec2 Frame;
+    ivec2 ExactSector;
+    vec2 ExactLocal;
+};
 
-    float h = BaseFill(wx, wz, pc.BaseFreq, pc.BaseGain, pc.BaseOctaves, pc.BaseSeed, pc.BaseAmplitude);
+// The position of `point` in the own frame of sector `ownSector` (mirror SampleFrameOf past the near band), on X and Z.
+// ge_SectorRelativePoint subtracts the sectors as integers: no far value enters the float math, which a compiler may
+// reassociate (a float sum of two anchors and a center rounds to the frame's 32-bit step again).
+vec2 OwnFramePosition(ivec2 ownSector, BakeSample point)
+{
+    return ge_SectorRelativePoint(vec3(point.ExactLocal.x, 0.0, point.ExactLocal.y),
+                                  ivec3(point.ExactSector.x, 0, point.ExactSector.y),
+                                  ivec3(ownSector.x, 0, ownSector.y)).xz;
+}
+
+// The tile that owns lattice sample `latticeSample` on an axis of `tiles` tiles: a shared sample belongs to the later
+// tile (mirror OwnerTilePositions).
+int OwnerTile(int latticeSample, uint tiles)
+{
+    return min(latticeSample / TileInterior(), int(tiles) - 1);
+}
+
+// The bake-frame position of tile-local sample `s` on one axis, placed from the tile that owns it (mirror
+// OwnerTilePositions), so two tiles give a shared sample one value. The tile's corner is TileWorldOrigin, which the
+// CPU computes with no fused multiply-add: for a sample that this tile owns the value is that of its own corner.
+float OwnerSamplePosition(int s, int tile, uint tiles, float terrainOrigin)
+{
+    int latticeSample = tile * TileInterior() + s;
+    int owner = OwnerTile(latticeSample, tiles);
+    precise float ownerOrigin = terrainOrigin + float(owner) * pc.TileSize;
+    return ownerOrigin + float(latticeSample - owner * TileInterior()) * SampleSpacing();
+}
+
+// One axis of a sample's exact world position: a sector and the offset from its origin.
+struct ExactAxis
+{
+    int Sector;
+    float Local;
+};
+
+// The exact position of tile-local sample `s` on one axis, from the split of the nearer tile boundary: `next` within
+// one sample of the tile's last sample, else `first`; a sample farther past the edge moves `first` by whole tiles to
+// its owner. OwnerTileExactPositions places a sample from its owner's exact corner, not from a boundary's split.
+ExactAxis SampleExactAxis(int s, int tile, uint tiles, ExactAxis first, ExactAxis next)
+{
+    int interior = TileInterior();
+    ExactAxis from = first;
+    int offset = s;
+    if (abs(s - interior) <= 1)
+    {
+        from = next;
+        offset = s - interior;
+    }
+    else if (s < -1 || s > interior + 1)
+    {
+        int latticeSample = tile * interior + s;
+        int owner = OwnerTile(latticeSample, tiles);
+        from.Local = first.Local + float(owner - tile) * pc.TileSize;
+        offset = latticeSample - owner * interior;
+    }
+    return ExactAxis(from.Sector, from.Local + float(offset) * SampleSpacing());
+}
+
+// Tile-local sample (sx, sz), the apron and the splat window included: its frame position from the tile that owns it
+// and its exact position from the splits of this tile's and the next tile's first samples.
+BakeSample LatticeSample(int sx, int sz)
+{
+    uint stepMask = (1u << EXACT_END_SECTOR_STEP_BITS) - 1u;
+    ExactAxis x = SampleExactAxis(sx, pc.TileX, pc.TilesX, ExactAxis(pc.ExactSectorX, pc.ExactLocalX),
+                                  ExactAxis(pc.ExactSectorX + int(pc.ExactEndSectorSteps & stepMask), pc.ExactEndLocalX));
+    ExactAxis z = SampleExactAxis(sz, pc.TileZ, pc.TilesZ, ExactAxis(pc.ExactSectorZ, pc.ExactLocalZ),
+                                  ExactAxis(pc.ExactSectorZ + int(pc.ExactEndSectorSteps >> EXACT_END_SECTOR_STEP_BITS),
+                                            pc.ExactEndLocalZ));
+    BakeSample point;
+    point.Frame = vec2(OwnerSamplePosition(sx, pc.TileX, pc.TilesX, pc.TerrainOriginX),
+                       OwnerSamplePosition(sz, pc.TileZ, pc.TilesZ, pc.TerrainOriginZ));
+    point.ExactSector = ivec2(x.Sector, z.Sector);
+    point.ExactLocal = vec2(x.Local, z.Local);
+    return point;
+}
+
+// The normalized height at `point` — the exact base fill + modifier stack the CPU BakeTiledRegion runs. The base noise
+// reads the frame position, so a position past the tile's edge gives the neighbor's own height there. A modifier reads
+// the frame position inside the near band and its own frame past it, as the CPU bake does (SampleFrameOf).
+float EvalHeightAt(BakeSample point)
+{
+    float wx = point.Frame.x;
+    float wz = point.Frame.y;
+    // The noise is world-anchored: it reads the frame's anchor and the frame position without rounding their sum,
+    // as the CPU bake does.
+    float h = BaseFill(pc.NoiseAnchorX, pc.NoiseAnchorZ, wx, wz, pc.BaseFreq, pc.BaseGain, pc.BaseOctaves, pc.BaseSeed,
+                       pc.BaseAmplitude);
+    bool inBand = CBT_InNearBand(point.Frame);
 
     for (uint m = 0u; m < pc.ModifierCount; ++m)
     {
         ModifierGpu mod = gModifiers.Items[m];
-        float w = ComputeWeight(mod.Shape, mod.CenterYaw.xy, mod.CenterYaw.z,
+        bool ownFrame = !inBand && mod.HasOwnFrame != 0u;
+        vec2 p = ownFrame ? OwnFramePosition(mod.OwnSector, point) : point.Frame;
+        vec2 center = ownFrame ? mod.OwnCenter : mod.CenterYaw.xy;
+        vec2 noiseAnchor = ownFrame ? vec2(mod.OwnSector) * CBT_SECTOR_SIZE : vec2(pc.NoiseAnchorX, pc.NoiseAnchorZ);
+        float w = ComputeWeight(mod.Shape, center, mod.CenterYaw.z,
                                 mod.ExtentsFalloff.x, mod.ExtentsFalloff.y,
-                                mod.ExtentsFalloff.z, mod.ExtentsFalloff.w, wx, wz);
+                                mod.ExtentsFalloff.z, mod.ExtentsFalloff.w, p.x, p.y);
         if (w <= 0.0)
             continue;
 
@@ -457,9 +421,10 @@ float EvalHeight(int sx, int sz)
         }
         else // MOD_NOISE
         {
+            // The row's frequency is the CPU bake's own float: world meters times cycles per meter.
             uint seed = mod.Seed != 0u ? mod.Seed : 12345u;
-            float noiseVal = FBMNoise2D(wx, wz,
-                mod.NoiseParams.x / pc.TileSize,
+            float noiseVal = FBMNoise2D(noiseAnchor.x, noiseAnchor.y, p.x, p.y,
+                mod.NoiseParams.x,
                 mod.NoiseParams.y / pc.HeightScale,
                 mod.Octaves, seed, mod.NoiseParams.z, mod.NoiseParams.w);
             h = BlendHeight(h, noiseVal, w, mod.Blend, smoothingNorm);
@@ -468,25 +433,331 @@ float EvalHeight(int sx, int sz)
     return h;
 }
 
+// The normalized height at tile-local sample (sx, sz), the apron included (LatticeSample).
+float EvalHeight(int sx, int sz)
+{
+    return EvalHeightAt(LatticeSample(sx, sz));
+}
+#endif
+
+#ifdef KERNEL_NORMAL
+// ============================ NORMAL derive (slice 2) ============================
+layout(r32f,  set = 0, binding = 0) uniform readonly  image2D gAtlasHeightRead;
+layout(rg16f, set = 0, binding = 1) uniform writeonly image2D gAtlasNormalStorage;
+
+float LoadH(CBTAtlasParams ap, int sx, int sz)
+{
+    return imageLoad(gAtlasHeightRead, CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap)).r;
+}
+
 void main()
 {
     uint total = pc.RectW * pc.RectH;
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= total)
+    uint invocation = gl_GlobalInvocationID.x;
+    if (invocation >= total)
         return;
 
-    int sx = pc.RectMinX + int(idx % pc.RectW);
-    int sz = pc.RectMinZ + int(idx / pc.RectW);
+    int sx = pc.RectMinX + int(invocation % pc.RectW);
+    int sz = pc.RectMinZ + int(invocation / pc.RectW);
+
+    CBTAtlasParams ap = MakeAtlasParams();
+
+    // World-scale spacing (mirror GenerateNormalmapRegionFromHeightfield): divide by
+    // heightScale so the central-difference gradient reflects actual world-space height.
+    float hs = max(pc.HeightScale, 0.001);
+    float denom = float(pc.TileRes > 1u ? int(pc.TileRes) - 1 : 1) * hs;
+    float spacingX = pc.TileSize / denom;
+    float spacingZ = pc.TileSize / denom;
+
+    float hL = LoadH(ap, sx - 1, sz);   // apron at a slot edge = neighbor continuation
+    float hR = LoadH(ap, sx + 1, sz);
+    float hD = LoadH(ap, sx, sz - 1);
+    float hU = LoadH(ap, sx, sz + 1);
+    float dx = (hR - hL) / (spacingX * 2.0);
+    float dz = (hU - hD) / (spacingZ * 2.0);
+    vec3 n = normalize(vec3(-dx, 1.0, -dz));
+
+    ivec2 texel = CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap);
+    vec4 pk = vec4(n.x, n.z, 0.0, 0.0);   // RG16F = (normal.x, normal.z); Y reconstructed on read
+    imageStore(gAtlasNormalStorage, texel, pk);
+
+    // Normal apron: duplicate the interior edge into the 1-texel apron (clamp-sample straddle
+    // guard). The shared edge is already seamless, so a duplicate is exact here.
+    int lastX = TileInterior();
+    bool eL = (sx == 0), eR = (sx == lastX), eD = (sz == 0), eU = (sz == lastX);
+    if (eL) imageStore(gAtlasNormalStorage, texel + ivec2(-1, 0), pk);
+    if (eR) imageStore(gAtlasNormalStorage, texel + ivec2( 1, 0), pk);
+    if (eD) imageStore(gAtlasNormalStorage, texel + ivec2( 0,-1), pk);
+    if (eU) imageStore(gAtlasNormalStorage, texel + ivec2( 0, 1), pk);
+    if (eL && eD) imageStore(gAtlasNormalStorage, texel + ivec2(-1,-1), pk);
+    if (eR && eD) imageStore(gAtlasNormalStorage, texel + ivec2( 1,-1), pk);
+    if (eL && eU) imageStore(gAtlasNormalStorage, texel + ivec2(-1, 1), pk);
+    if (eR && eU) imageStore(gAtlasNormalStorage, texel + ivec2( 1, 1), pk);
+}
+
+#elif defined(GE_SPLAT_PASS)
+// ============================ SPLAT derive (slice 3) ============================
+layout(r32f,  set = 0, binding = 0) uniform readonly  image2D gAtlasHeightRead;
+layout(rgba8, set = 0, binding = 1) uniform writeonly image2D gAtlasSplatStorage;
+
+// Every row's condition weight at each sample of the window, row by row: [rule][window z][window x].
+layout(std430, set = 0, binding = 5) buffer SplatWeightBuffer
+{
+    float Items[];
+} gSplatWeights;
+
+// Every row's box row sum at each column of the rect on each row of the window, as (low, high)
+// words of a 64-bit sum: [rule][window z][rect x].
+layout(std430, set = 0, binding = 6) buffer SplatRowSumBuffer
+{
+    uvec2 Items[];
+} gSplatRowSums;
+
+// The samples a splat dispatch measures, tile-local (mirror GpuSplatBakePasses::WindowOf): the rect grown by
+// the box radius and clipped to the terrain's lattice.
+struct SplatWindow
+{
+    int MinX;
+    int MinZ;
+    int Width;
+    int Height;
+    int Radius;
+};
+
+// The terrain's lattice in tile-local samples: from -TileX * interior to (TilesX - TileX) * interior.
+int LatticeMinX() { return -pc.TileX * TileInterior(); }
+int LatticeMinZ() { return -pc.TileZ * TileInterior(); }
+int LatticeMaxX() { return (int(pc.TilesX) - pc.TileX) * TileInterior(); }
+int LatticeMaxZ() { return (int(pc.TilesZ) - pc.TileZ) * TileInterior(); }
+
+SplatWindow MakeSplatWindow()
+{
+    SplatWindow window;
+    window.Radius = int(GE_SurfaceRuleBorderRadius(SampleSpacing()));
+    window.MinX = max(pc.RectMinX - window.Radius, LatticeMinX());
+    window.MinZ = max(pc.RectMinZ - window.Radius, LatticeMinZ());
+    window.Width = min(pc.RectMinX + int(pc.RectW) - 1 + window.Radius, LatticeMaxX()) - window.MinX + 1;
+    window.Height = min(pc.RectMinZ + int(pc.RectH) - 1 + window.Radius, LatticeMaxZ()) - window.MinZ + 1;
+    return window;
+}
+
+// The box radius at tile-local sample `s` on an axis whose lattice runs from `lo` to `hi`
+// (SurfaceRuleBoxRadiusAt): the box shrinks only at the terrain's edge.
+int BoxReach(int s, int lo, int hi, int radius)
+{
+    return min(radius, min(s - lo, hi - s));
+}
+
+// The sum (low, high) plus `value`.
+uvec2 AddBits(uvec2 sum, uint value)
+{
+    uint carry;
+    sum.x = uaddCarry(sum.x, value, carry);
+    sum.y += carry;
+    return sum;
+}
+
+uvec2 AddSums(uvec2 sum, uvec2 value)
+{
+    uint carry;
+    sum.x = uaddCarry(sum.x, value.x, carry);
+    sum.y += value.y + carry;
+    return sum;
+}
+
+#ifdef KERNEL_SPLAT_WEIGHTS
+float LoadH(CBTAtlasParams ap, int sx, int sz)
+{
+    return imageLoad(gAtlasHeightRead, CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap)).r;
+}
+
+// The baked height inside the tile; past its edge, the height at the sample's world position.
+float SplatHeight(CBTAtlasParams ap, int sx, int sz)
+{
+    int last = TileInterior();
+    if (sx >= 0 && sx <= last && sz >= 0 && sz <= last)
+        return LoadH(ap, sx, sz);
+    return EvalHeightAt(LatticeSample(sx, sz));
+}
+
+// The scope weight of rule row `rule` at `point`: the frame position inside the near band, the volume's own frame past
+// it (mirror RuleRowWeights::MeasureRow through SampleFrameOf).
+float RuleAreaWeight(GESurfaceRule rule, BakeSample point)
+{
+    if (CBT_InNearBand(point.Frame) || rule.HasOwnFrame == 0u)
+        return GE_SurfaceRuleShapeWeight(rule, point.Frame.x, point.Frame.y);
+    vec2 p = OwnFramePosition(ivec2(rule.OwnSectorX, rule.OwnSectorZ), point);
+    rule.CenterX = rule.OwnCenterX;
+    rule.CenterZ = rule.OwnCenterZ;
+    return GE_SurfaceRuleShapeWeight(rule, p.x, p.y);
+}
+
+// HeightfieldData::ComputeNormal over the lattice at world spacing, not divided by heightScale, so the rules get
+// the true slope angle in degrees. It reads across a tile's edge and clamps only at the terrain's edge.
+vec3 SplatNormal(CBTAtlasParams ap, int sx, int sz, float spacing)
+{
+    int xm = max(sx - 1, LatticeMinX());
+    int xp = min(sx + 1, LatticeMaxX());
+    int zm = max(sz - 1, LatticeMinZ());
+    int zp = min(sz + 1, LatticeMaxZ());
+    float hL = SplatHeight(ap, xm, sz);
+    float hR = SplatHeight(ap, xp, sz);
+    float hD = SplatHeight(ap, sx, zm);
+    float hU = SplatHeight(ap, sx, zp);
+    float dx = (hR - hL) / (spacing * float(xp - xm));
+    float dz = (hU - hD) / (spacing * float(zp - zm));
+    vec3 n = vec3(-dx, 1.0, -dz);
+    float len = sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+    if (len > 0.0)
+        n /= len;
+    return n;
+}
+
+void main()
+{
+    SplatWindow window = MakeSplatWindow();
+    uint total = uint(window.Width) * uint(window.Height);
+    uint invocation = gl_GlobalInvocationID.x;
+    if (invocation >= total)
+        return;
+
+    int bx = window.MinX + int(invocation % uint(window.Width));
+    int bz = window.MinZ + int(invocation / uint(window.Width));
+    CBTAtlasParams ap = MakeAtlasParams();
+    vec3 normal = SplatNormal(ap, bx, bz, SampleSpacing());
+    BakeSample point = LatticeSample(bx, bz);
+    // The sample's frame X and Z feed the rule noise, with the frame's anchor, as the CPU splat reads them.
+    GESurfaceRuleSample rs = GE_MakeSurfaceRuleSample(normal.x, normal.y, normal.z, SplatHeight(ap, bx, bz),
+                                                      pc.HeightScale, pc.NoiseAnchorX, pc.NoiseAnchorZ, point.Frame.x,
+                                                      point.Frame.y);
+    // The volume's shape weight goes into the box with the conditions, so a rule area's edge is a border.
+    for (uint r = 0u; r < pc.SurfaceRuleCount; ++r)
+        gSplatWeights.Items[r * total + invocation] =
+            GE_EvaluateSurfaceRuleWeight(r, rs) * RuleAreaWeight(gSurfaceRules.Items[r], point);
+}
+
+#elif defined(KERNEL_SPLAT_ROWS)
+void main()
+{
+    SplatWindow window = MakeSplatWindow();
+    uint total = pc.RectW * uint(window.Height);
+    uint invocation = gl_GlobalInvocationID.x;
+    if (invocation >= total)
+        return;
+
+    int column = int(invocation % pc.RectW);
+    int row = int(invocation / pc.RectW);
+    int sx = pc.RectMinX + column;
+    int reachX = BoxReach(sx, LatticeMinX(), LatticeMaxX(), window.Radius);
+    uint plane = uint(window.Width) * uint(window.Height);
+    uint first = uint(row) * uint(window.Width) + uint(sx - reachX - window.MinX);
+    for (uint r = 0u; r < pc.SurfaceRuleCount; ++r)
+    {
+        uvec2 sum = uvec2(0u);
+        for (int dx = 0; dx <= 2 * reachX; ++dx)
+            sum = AddBits(sum, GE_SurfaceRuleBoxWeightBits(gSplatWeights.Items[r * plane + first + uint(dx)]));
+        gSplatRowSums.Items[r * total + invocation] = sum;
+    }
+}
+
+#else // KERNEL_SPLAT
+// The mean of a box of (2 reachX + 1) x (2 reachZ + 1) weights whose bits sum to `sum` (mirror
+// SurfaceRuleBoxMean).
+float BoxMean(uvec2 sum, int reachX, int reachZ)
+{
+    float count = float(2 * reachX + 1) * float(2 * reachZ + 1);
+    return (float(sum.y) * GE_SURFACE_RULE_BOX_HIGH_WORD_SCALE + float(sum.x)) / (count * GE_SURFACE_RULE_BOX_WEIGHT_SCALE);
+}
+
+void main()
+{
+    uint total = pc.RectW * pc.RectH;
+    uint invocation = gl_GlobalInvocationID.x;
+    if (invocation >= total)
+        return;
+
+    int column = int(invocation % pc.RectW);
+    int sx = pc.RectMinX + column;
+    int sz = pc.RectMinZ + int(invocation / pc.RectW);
+
+    CBTAtlasParams ap = MakeAtlasParams();
+    // The unbaked base is all zero in byte units, as the CPU's ResetSplatmap makes it. The surface reads zero as
+    // channel 0, and a row adds its weight, so a base with channel 0 full would cap a row of another channel at 50%.
+    vec4 bytes = vec4(0.0);
+
+    // The rows composite onto the base in buffer order (modifier priority, then effect stack order), as in
+    // ApplySplatModifiers. Each row reads the bytes the row before it wrote, so the rows run before the normalize.
+    if (pc.SurfaceRuleCount > 0u)
+    {
+        SplatWindow window = MakeSplatWindow();
+        int reachX = BoxReach(sx, LatticeMinX(), LatticeMaxX(), window.Radius);
+        int reachZ = BoxReach(sz, LatticeMinZ(), LatticeMaxZ(), window.Radius);
+        uint plane = uint(window.Width) * uint(window.Height);
+        uint rowPlane = pc.RectW * uint(window.Height);
+        for (uint r = 0u; r < pc.SurfaceRuleCount; ++r)
+        {
+            float boxWeight;
+            // A box of one sample is the sample itself, unquantized.
+            if (reachX == 0 && reachZ == 0)
+            {
+                boxWeight = gSplatWeights.Items[r * plane + uint(sz - window.MinZ) * uint(window.Width) + uint(sx - window.MinX)];
+            }
+            else
+            {
+                uvec2 sum = uvec2(0u);
+                for (int dz = -reachZ; dz <= reachZ; ++dz)
+                    sum = AddSums(sum, gSplatRowSums.Items[r * rowPlane + uint(sz + dz - window.MinZ) * pc.RectW +
+                                                           uint(column)]);
+                boxWeight = BoxMean(sum, reachX, reachZ);
+            }
+            bytes = GE_ApplySurfaceRuleRow(bytes, r, boxWeight);
+        }
+    }
+    bytes = GE_FillSplatRemainder(bytes);
+
+    vec4 pk = bytes / 255.0;
+    ivec2 texel = CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap);
+    imageStore(gAtlasSplatStorage, texel, pk);
+
+    // Splat apron: duplicate the interior edge into the 1-texel apron (clamp-sample straddle
+    // guard), matching the normal pass. The sampler reads the apron only to absorb the bilinear
+    // straddle at a slot edge.
+    int lastX = TileInterior();
+    bool eL = (sx == 0), eR = (sx == lastX), eD = (sz == 0), eU = (sz == lastX);
+    if (eL) imageStore(gAtlasSplatStorage, texel + ivec2(-1, 0), pk);
+    if (eR) imageStore(gAtlasSplatStorage, texel + ivec2( 1, 0), pk);
+    if (eD) imageStore(gAtlasSplatStorage, texel + ivec2( 0,-1), pk);
+    if (eU) imageStore(gAtlasSplatStorage, texel + ivec2( 0, 1), pk);
+    if (eL && eD) imageStore(gAtlasSplatStorage, texel + ivec2(-1,-1), pk);
+    if (eR && eD) imageStore(gAtlasSplatStorage, texel + ivec2( 1,-1), pk);
+    if (eL && eU) imageStore(gAtlasSplatStorage, texel + ivec2(-1, 1), pk);
+    if (eR && eU) imageStore(gAtlasSplatStorage, texel + ivec2( 1, 1), pk);
+}
+#endif
+
+#else
+// ============================ HEIGHT bake (slice 1) ============================
+
+layout(r32f, set = 0, binding = 1) uniform writeonly image2D gAtlasHeightStorage;
+
+void main()
+{
+    uint total = pc.RectW * pc.RectH;
+    uint invocation = gl_GlobalInvocationID.x;
+    if (invocation >= total)
+        return;
+
+    int sx = pc.RectMinX + int(invocation % pc.RectW);
+    int sz = pc.RectMinZ + int(invocation / pc.RectW);
 
     CBTAtlasParams ap = MakeAtlasParams();
     float h = EvalHeight(sx, sz);
     ivec2 texel = CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap);
     imageStore(gAtlasHeightStorage, texel, vec4(h, 0.0, 0.0, 0.0));
 
-    // World-eval apron (slice-2): the apron holds the height at the neighbour-continuation world
-    // position (deterministic, == the adjacent tile's edge content), so the normal pass's
-    // central-diff at a slot edge is bit-equal across tiles (seamless), not a one-sided clamp.
-    int lastX = int(pc.TileRes) - 1;
+    // World-eval apron: the apron holds the neighbor's own height at the sample past the edge, so the normal pass's
+    // central difference at a slot edge reads the neighbor's terrain, not a one-sided clamp.
+    int lastX = TileInterior();
     bool eL = (sx == 0), eR = (sx == lastX), eD = (sz == 0), eU = (sz == lastX);
     if (eL) imageStore(gAtlasHeightStorage, texel + ivec2(-1, 0), vec4(EvalHeight(sx - 1, sz)));
     if (eR) imageStore(gAtlasHeightStorage, texel + ivec2( 1, 0), vec4(EvalHeight(sx + 1, sz)));

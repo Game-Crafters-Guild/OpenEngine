@@ -15,9 +15,11 @@
 #include <gtest/gtest.h>
 
 #include "Engine/Rendering/DDGICameraIdleGate.h"
+#include "Engine/Rendering/DDGIEligibleView.h"
 #include "Engine/Rendering/ViewRegistry.h"
 #include "TestCameraEye.h"
 
+#include <bit>
 #include <cmath>
 
 using GameEngine::Engine::Renderer::DDGICameraIdleGate;
@@ -32,7 +34,7 @@ namespace
 // The poses carry no projection, so the cameras carry no ranges.
 constexpr GameEngine::Rendering::CameraRanges kNoRanges{};
 
-// Identity view matrix at a given world position. The gate reads cameraPos for
+// Identity view matrix at a given world position. The gate reads the stored eye for
 // translation and the view matrix's 3x3 basis for orientation.
 CameraData PoseAt(float x, float y, float z)
 {
@@ -168,4 +170,69 @@ TEST(DDGICameraIdleGateTests, VolumeWorldScopesWhichViewsCount)
     gate.UpdateAndIsMoving(registry, kVolumeWorld, kWellPastDebounceSeconds);
     registry.SetCameraData(camera, ::GameEngine::Tests::TestCameraWithEye(PoseAt(0.0f, 0.0f, 5.0f)), kNoRanges);
     EXPECT_FALSE(gate.UpdateAndIsMoving(registry, kVolumeWorld, 0.016f));
+}
+
+namespace
+{
+
+// A camera whose stored eye is `eye` while its 32-bit cameraPos stays at the origin, so a reader of cameraPos and
+// a reader of the stored eye see different positions.
+CameraData EyeWithStaleCameraPos(const GameEngine::Mathematics::WorldPosition& eye)
+{
+    CameraData data = PoseAt(0.0f, 0.0f, 0.0f);
+    GameEngine::Engine::Renderer::SetCameraEye(data, eye);
+    data.cameraPos.x = 0.0f;
+    data.cameraPos.y = 0.0f;
+    data.cameraPos.z = 0.0f;
+    return data;
+}
+
+GameEngine::uint32 Bits(float value)
+{
+    return std::bit_cast<GameEngine::uint32>(value);
+}
+
+// An eye near the origin and one 300 km out, where one fp32 step is 31.25 mm.
+const GameEngine::Mathematics::WorldPosition kEyes[] = {{12.3456789, 1.75, -3.141592653589793},
+                                                        {300000.0123456789, 3.25, -299999.98765432}};
+
+}  // namespace
+
+// The followed position is the stored eye rounded once to fp32, the bits SetCameraEye writes to cameraPos.
+TEST(DDGICameraIdleGateTests, TheFollowedPositionIsTheStoredEyeRoundedOnce)
+{
+    for (const GameEngine::Mathematics::WorldPosition& eye : kEyes)
+    {
+        ViewRegistry registry;
+        const CameraId camera = registry.AllocateCamera("Test.FollowCamera");
+        registry.AllocateView("Test.FollowView", camera, ViewPurpose::Game);
+        registry.SetCameraData(camera, EyeWithStaleCameraPos(eye), kNoRanges);
+
+        GameEngine::Engine::Renderer::DDGIFollowCameraTracker tracker;
+        GameEngine::Mathematics::Vector3 position{};
+        ASSERT_TRUE(tracker.Update(registry, /*worldId*/ 0, position));
+        EXPECT_EQ(Bits(position.x), Bits(static_cast<float>(eye.X)));
+        EXPECT_EQ(Bits(position.y), Bits(static_cast<float>(eye.Y)));
+        EXPECT_EQ(Bits(position.z), Bits(static_cast<float>(eye.Z)));
+    }
+}
+
+// The gate measures motion on the stored eye: a stale cameraPos neither arms it nor hides a moved eye.
+TEST(DDGICameraIdleGateTests, TheGateMeasuresTheStoredEye)
+{
+    for (const GameEngine::Mathematics::WorldPosition& eye : kEyes)
+    {
+        GateFixture f;
+        f.Registry.SetCameraData(f.Camera, EyeWithStaleCameraPos(eye), kNoRanges);
+        f.Settle();
+
+        CameraData staleMoved = EyeWithStaleCameraPos(eye);
+        staleMoved.cameraPos.x = 5.0f;
+        f.Registry.SetCameraData(f.Camera, staleMoved, kNoRanges);
+        EXPECT_FALSE(f.Tick(kWellPastDebounceSeconds)) << "eye x " << eye.X;
+
+        const GameEngine::Mathematics::WorldPosition movedEye{eye.X + 1.0, eye.Y, eye.Z};
+        f.Registry.SetCameraData(f.Camera, EyeWithStaleCameraPos(movedEye), kNoRanges);
+        EXPECT_TRUE(f.Tick(0.016f)) << "eye x " << eye.X;
+    }
 }

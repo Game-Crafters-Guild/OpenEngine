@@ -16,13 +16,19 @@
 
 #include "EngineTestShaderSetup.h"
 #include "Mathematics/HalfFloat.h"
+#include "Mathematics/Interpolation.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
+#include "Rendering/Sky/SkyIrradianceTable.h"
+#include "Rendering/Sky/SkyPlanet.h"
 #include "Rendering/Sky/SkyRenderer.h"
 #include "Rendering/Sky/SkySystemConfig.h"
+#include "Rendering/Sky/SkyViewLutAltitude.h"
+#include "Types/ColorUtils.h"
 
+#include "SkyEyeFrameReference.h"
 #include "TestDeviceHelper.h"
 
 #include <algorithm>
@@ -373,6 +379,12 @@ class SkyAtmosphereLutReferenceTest : public ::testing::Test
         m_MsLookupPipe = MakePipeline("sky_multiscatter_lookup_probe", m_MsLookupLayout,
                                       {{0, DescriptorType::CombinedImageSampler}, {1, DescriptorType::StorageBuffer}},
                                       sizeof(float) * 4u);
+        m_TablePipe = MakePipeline("sky_irradiance_table", m_TableLayout,
+                                   {{0, DescriptorType::StorageBuffer},
+                                    {1, DescriptorType::CombinedImageSampler},
+                                    {2, DescriptorType::UniformBuffer},
+                                    {4, DescriptorType::CombinedImageSampler}},
+                                   0);
 
         SamplerDesc sd{};
         sd.minFilter = 1;
@@ -623,6 +635,41 @@ class SkyAtmosphereLutReferenceTest : public ::testing::Test
         return ReadBack(m_SkyView, kSkyViewSize, kSkyViewSize, kSkyViewFormat);
     }
 
+    // Runs sky_irradiance_table.comp over the multiscatter-lit sky for its first `heights` rows and
+    // returns its cells; the cells of the rows it does not run are 0.
+    SkyIrradianceTable RunSkyIrradianceTable(uint32_t heights = kSkyIrradianceTableHeights)
+    {
+        constexpr size_t kBytes = sizeof(float) * 4u * kSkyIrradianceTableCells;
+        BufferDesc bd{};
+        bd.size = kBytes;
+        bd.usage = static_cast<uint32_t>(BufferUsage::Storage) | static_cast<uint32_t>(BufferUsage::TransferDst);
+        bd.memoryUsage = BufferMemoryUsage::Readback;
+        bd.flags = BufferCreateFlags::PersistentlyMapped;
+        bd.debugName = "SkyIrradianceTable";
+        const BufferHandle data = m_Device->CreateBuffer(bd);
+        m_Buffers.push_back(data);
+        const DescriptorSetHandle ds = MakeSet(m_TableLayout);
+        m_Device->UpdateStorageBufferBinding(ds, 0, data, 0, kBytes);
+        m_Device->UpdateCombinedImageSamplerBinding(ds, 1, m_Transmittance, m_Sampler);
+        m_Device->UpdateBufferBinding(ds, 2, m_AtmoUbo, 0, sizeof(AtmosphereParametersGPU));
+        m_Device->UpdateCombinedImageSamplerBinding(ds, 4, m_Multiscatter, m_Sampler);
+        Submit([&](CommandList& cl) {
+            cl.SetPipeline(m_TablePipe);
+            cl.BindDescriptorSet(0, ds, m_TablePipe);
+            cl.Dispatch(kSkyIrradianceTableEntries, heights, 1u);
+        });
+        std::array<float, 4u * kSkyIrradianceTableCells> raw{};
+        const void* mapped = m_Device->MapBuffer(data);
+        EXPECT_NE(mapped, nullptr);
+        if (mapped)
+            std::memcpy(raw.data(), mapped, kBytes);
+        m_Device->UnmapBuffer(data);
+        SkyIrradianceTable table{};
+        for (uint32_t i = 0; i < heights * kSkyIrradianceTableEntries; ++i)
+            table[i] = ColorLinear(raw[i * 4u + 0], raw[i * 4u + 1], raw[i * 4u + 2]);
+        return table;
+    }
+
     // The transmittance LUT read through GE_SkyTransmittanceToTop at each (r, mu).
     std::vector<Rgb> LookUpTransmittance(const std::vector<std::array<double, 2>>& queries)
     {
@@ -686,6 +733,8 @@ class SkyAtmosphereLutReferenceTest : public ::testing::Test
     PipelineHandle m_SkyViewPipe{};
     PipelineHandle m_LookupPipe{};
     PipelineHandle m_MsLookupPipe{};
+    DescriptorSetLayoutDesc m_TableLayout{};
+    PipelineHandle m_TablePipe{};
     SamplerHandle m_Sampler{};
     TextureHandle m_Transmittance{};
     TextureHandle m_Multiscatter{};
@@ -724,6 +773,64 @@ double WorstRatioError(const Rgb& actual, const Rgb& expected)
     for (int c = 0; c < 3; ++c)
         worst = std::max(worst, std::fabs(actual[c] / expected[c] - 1.0));
     return worst;
+}
+
+// The sine of the elevation at sky-view LUT row edge v (the inverse of SkyViewRowAtElevation's map).
+double SkyViewRowEdgeSine(double v)
+{
+    const double s = v * 2.0 - 1.0;
+    return std::sin((s < 0.0 ? -1.0 : 1.0) * s * s * 0.5 * kPi);
+}
+
+// The irradiance on a level face from the sky-view LUT's upper hemisphere: each texel's radiance times
+// its cos-weighted solid angle, daz * (sin^2 el1 - sin^2 el0) / 2. The rows from v = 0.5 up start at
+// local elevation 0 at any eye height (GE_SkyViewLutUvToDir does not depend on the height).
+Rgb IntegrateSkyViewIrradiance(const std::vector<Rgb>& skyView)
+{
+    Rgb irradiance{0.0, 0.0, 0.0};
+    const double azimuthStep = 2.0 * kPi / kSkyViewSize;
+    for (uint32_t y = kSkyViewSize / 2u; y < kSkyViewSize; ++y)
+    {
+        const double sin0 = SkyViewRowEdgeSine(static_cast<double>(y) / kSkyViewSize);
+        const double sin1 = SkyViewRowEdgeSine(static_cast<double>(y + 1u) / kSkyViewSize);
+        const double weight = azimuthStep * (sin1 * sin1 - sin0 * sin0) * 0.5;
+        for (uint32_t x = 0; x < kSkyViewSize; ++x)
+            for (int c = 0; c < 3; ++c)
+                irradiance[c] += skyView[static_cast<size_t>(y) * kSkyViewSize + x][c] * weight;
+    }
+    return irradiance;
+}
+
+// The sun cosine entry `index` of the sky irradiance table holds.
+float SkyIrradianceTableSunCosine(uint32_t index)
+{
+    const float t = static_cast<float>(index) / static_cast<float>(kSkyIrradianceTableEntries - 1u);
+    const float s = -kSkyIrradianceSunCosineFloorRoot + t * (1.0f + kSkyIrradianceSunCosineFloorRoot);
+    return s * std::abs(s);
+}
+
+ColorLinear LerpRgb(const ColorLinear& a, const ColorLinear& b, float t)
+{
+    return ColorLinear(Math::Lerp(a.r, b.r, t), Math::Lerp(a.g, b.g, t), Math::Lerp(a.b, b.b, t));
+}
+
+// The table at sun cosine `sunCosine` and height `heightShare` (the height over the atmosphere's
+// thickness), bilinear as ibl.glsl reads it, clamped to the table's ends.
+ColorLinear SampleSkyIrradianceTable(const SkyIrradianceTable& table, float sunCosine, float heightShare)
+{
+    const float s = std::copysign(std::sqrt(std::abs(sunCosine)), sunCosine);
+    const float position = Math::Clamp01((s + kSkyIrradianceSunCosineFloorRoot) /
+                                         (1.0f + kSkyIrradianceSunCosineFloorRoot)) *
+                           static_cast<float>(kSkyIrradianceTableEntries - 1u);
+    const uint32_t lower = std::min(static_cast<uint32_t>(position), kSkyIrradianceTableEntries - 2u);
+    const float f = position - static_cast<float>(lower);
+    const float rowPosition =
+        std::sqrt(Math::Clamp01(heightShare)) * static_cast<float>(kSkyIrradianceTableHeights - 1u);
+    const uint32_t row = std::min(static_cast<uint32_t>(rowPosition), kSkyIrradianceTableHeights - 2u);
+    const float g = rowPosition - static_cast<float>(row);
+    const uint32_t nearCell = row * kSkyIrradianceTableEntries + lower;
+    const uint32_t farCell = nearCell + kSkyIrradianceTableEntries;
+    return LerpRgb(LerpRgb(table[nearCell], table[nearCell + 1u], f), LerpRgb(table[farCell], table[farCell + 1u], f), g);
 }
 
 } // namespace
@@ -910,8 +1017,8 @@ TEST_F(SkyAtmosphereLutReferenceTest, TheSkyViewRadianceMatchesTheIntegralWithMu
 }
 
 // The moon lights the night sky as the sun lights the day, from its own direction through the same
-// transmittance, phases and multiple scattering, in the moon's colour (SkySystemConfig::moonColor,
-// sunlight off a surface redder than grey). The sun 30 degrees under contributes nothing, so the night sky toward the
+// transmittance, phases and multiple scattering, in the colour of the moon's light
+// (SkySystemConfig::moonColor). The sun 30 degrees under contributes nothing, so the night sky toward the
 // moon at the horizon and 10 degrees up is the moon's integral alone.
 TEST_F(SkyAtmosphereLutReferenceTest, TheMoonLightsTheNightSkyFromItsOwnDirection)
 {
@@ -919,16 +1026,16 @@ TEST_F(SkyAtmosphereLutReferenceTest, TheMoonLightsTheNightSkyFromItsOwnDirectio
     SunDirection(-30.0, sun);
     const double moonElevation = 40.0 * kPi / 180.0;
     const double moon[3] = {-std::cos(moonElevation), std::sin(moonElevation), 0.0};
-    const Rendering::SkySystemConfig config{};
-    const float moonColor[3] = {config.moonColor.r, config.moonColor.g, config.moonColor.b};
+    const ColorLinear moonColor = Rendering::SkySystemConfig{}.moonColor;
     const std::vector<Rgb> lut = RunSkyView(sun, true, kCameraHeight, 1.0f, moon);
     for (const uint32_t row : {kSkyViewSize / 2u, SkyViewRowAtElevation(10.0)})
     {
         double dir[3];
         SkyViewTexelDirection(m_Atmo, 0u, row, dir);
         Rgb expected = SkyRadiance(m_Atmo, dir, moon, 4096, true);
-        for (int c = 0; c < 3; ++c)
-            expected[c] *= moonColor[c];
+        expected[0] *= moonColor.r;
+        expected[1] *= moonColor.g;
+        expected[2] *= moonColor.b;
         const Rgb& actual = lut[static_cast<size_t>(row) * kSkyViewSize];
         EXPECT_LT(WorstRatioError(actual, expected), 0.03)
             << "row " << row << ": LUT " << Describe(actual) << ", the moon's integral " << Describe(expected);
@@ -1117,4 +1224,729 @@ TEST_F(SkyAtmosphereLutReferenceTest, ANightRadianceBelowTheHalfFloatFloorReadsB
     EXPECT_EQ(outside, 0u) << outside << " of " << day.size() << " texels are more than 1 % off; the worst, texel "
                            << worstTexel << ", is " << worst * 100.0 << " % off: read " << Describe(night[worstTexel])
                            << ". The zenith reads " << Describe(zenith) << " for " << kNightZenithRadiance;
+}
+
+// The sky irradiance table is the sky-view LUT's upper hemisphere integrated against the cosine:
+// at three sun heights (near 5, 30 and 70 degrees) each channel is within 10 % of the LUT's integral
+// for a camera at the table's 1 m lift.
+TEST_F(SkyAtmosphereLutReferenceTest, TheSkyIrradianceTableIsTheSkyViewIntegratedOverTheUpperHemisphere)
+{
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    for (const double elevationDegrees : {5.0, 30.0, 70.0})
+    {
+        const double target = std::sin(elevationDegrees * kPi / 180.0);
+        uint32_t entry = 0u;
+        for (uint32_t i = 1; i < kSkyIrradianceTableEntries; ++i)
+            if (std::fabs(SkyIrradianceTableSunCosine(i) - target) <
+                std::fabs(SkyIrradianceTableSunCosine(entry) - target))
+                entry = i;
+        const double mu = SkyIrradianceTableSunCosine(entry);
+        const double sunDir[3] = {std::sqrt(1.0 - mu * mu), mu, 0.0};
+        const Rgb expected = IntegrateSkyViewIrradiance(RunSkyView(sunDir, true, 1.0));
+        const Rgb actual{table[entry].r, table[entry].g, table[entry].b};
+        EXPECT_LT(WorstRatioError(actual, expected), 0.10)
+            << "entry " << entry << " (sun cosine " << mu << ") reads " << Describe(actual) << ", the LUT's integral is "
+            << Describe(expected);
+    }
+}
+
+// The table's light grows with the sun's height, and with the sun 20 degrees under the horizon it is
+// the planet's shadow: no more than 1e-4 of the noon light.
+TEST_F(SkyAtmosphereLutReferenceTest, TheSkyIrradianceTableGrowsWithTheSunAndIsDarkAtItsLowestEntry)
+{
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    for (uint32_t i = 1; i < kSkyIrradianceTableEntries; ++i)
+        EXPECT_GE(ColorUtils::LinearRec709Luminance(table[i]), ColorUtils::LinearRec709Luminance(table[i - 1u]))
+            << "entry " << i << " (sun cosine " << SkyIrradianceTableSunCosine(i) << ")";
+    const float noon = ColorUtils::LinearRec709Luminance(table[kSkyIrradianceTableEntries - 1u]);
+    EXPECT_GT(noon, 0.0f);
+    EXPECT_LE(ColorUtils::LinearRec709Luminance(table.front()), 1.0e-4f * noon)
+        << "the lowest entry (sun cosine " << SkyIrradianceTableSunCosine(0u) << ") reads "
+        << ColorUtils::LinearRec709Luminance(table.front());
+}
+
+// The lighting cubes as sky_capture_cube.frag bakes them: the sky over the bake eye's zenith along
+// the eye's up, and under the horizon the ground lit by the world sun as the eye sees it.
+namespace
+{
+// The capture's ground, in the cubes' units (E / pi): albedo times the sky's irradiance only.
+constexpr float kBakeGroundAlbedo = 0.3f;
+// The irradiance convolution reads a box-blurred mip, so the near-horizon samples of the +Y lobe
+// carry this share of the ground's radiance.
+constexpr float kBakeGroundLeak = 0.01f;
+struct SkyLightBake
+{
+    const char* Name;
+    ColorLinear CubeUp;      // the irradiance cube at +Y
+    ColorLinear CubeGrazing; // the prefilter cube at a grazing reflection: half sky, half ground
+    float SunCosine = 1.0f;  // the sun's cosine at the bake eye: the environment block's column holds the table at it
+    float HeightShare = 0.0f; // the bake eye's height over the atmosphere's thickness
+};
+
+ColorLinear Scaled(const ColorLinear& c, float s)
+{
+    return ColorLinear(c.r * s, c.g * s, c.b * s);
+}
+
+ColorLinear Sum(const ColorLinear& a, const ColorLinear& b)
+{
+    return ColorLinear(a.r + b.r, a.g + b.g, a.b + b.b);
+}
+
+// The sun cosine sky_capture_cube.frag lights its ground with: the world sun at the bake eye's up.
+float CaptureGroundSunCosine(const Mathematics::Vector3& sunWS, const Mathematics::Vector3& eyeUpWS)
+{
+    return Mathematics::Vector3::Dot(sunWS, eyeUpWS.NormalizeOr(Mathematics::Vector3(0.0f, 1.0f, 0.0f)));
+}
+
+// A bake for an eye whose up makes `eyeAngleDegrees` with the sun.
+SkyLightBake BakeAt(const char* name, const SkyIrradianceTable& irradiance, const Mathematics::Vector3& sunWS,
+                    float eyeAngleDegrees)
+{
+    const Mathematics::Vector3 side =
+        Mathematics::Vector3::Cross(sunWS, Mathematics::Vector3(1.0f, 0.0f, 0.0f)).NormalizeOr(Mathematics::Vector3(0.0f, 0.0f, 1.0f));
+    const float angle = static_cast<float>(eyeAngleDegrees * kPi / 180.0);
+    const Mathematics::Vector3 eyeUp = (sunWS * std::cos(angle) + side * std::sin(angle)).NormalizeOr(sunWS);
+    const ColorLinear sky = SampleSkyIrradianceTable(irradiance, Mathematics::Vector3::Dot(eyeUp, sunWS), 0.0f);
+    const ColorLinear ground =
+        Scaled(SampleSkyIrradianceTable(irradiance, CaptureGroundSunCosine(sunWS, eyeUp), 0.0f), kBakeGroundAlbedo);
+    return {name, Sum(sky, Scaled(ground, kBakeGroundLeak)), Scaled(Sum(sky, ground), 0.5f),
+            Mathematics::Vector3::Dot(eyeUp, sunWS)};
+}
+
+// The table's term at sun cosine `mu` and height share `heightShare` for a direction with `upShare`: the ground
+// row blended into the height's row by the up share (GE_SkyLightTarget, GE_SkyLightBakeTarget).
+ColorLinear SkyLightTerm(const SkyIrradianceTable& irradiance, float mu, float heightShare, float upShare)
+{
+    const ColorLinear ground = SampleSkyIrradianceTable(irradiance, mu, 0.0f);
+    const ColorLinear height = SampleSkyIrradianceTable(irradiance, mu, heightShare);
+    return ColorLinear(ground.r + (height.r - ground.r) * upShare, ground.g + (height.g - ground.g) * upShare,
+                       ground.b + (height.b - ground.b) * upShare);
+}
+
+// sky_light.glsl's kSkyLightTermMin: the least a channel of the bake eye's term divides by.
+constexpr float kSkyLightTermMin = 1.0e-30f;
+
+// One channel of GE_SkyLightShaped: the read times the point's term over the bake eye's term and the floor's share,
+// at most kSkyLightShapeMax times the point's term.
+float ShapedChannel(float read, float target, float held, float floorShare)
+{
+    return std::min(read * (target / std::max(held, kSkyLightTermMin)) * floorShare, kSkyLightShapeMax * target);
+}
+
+// sky_light.glsl's sky light (GE_SkyLightShaped) at sun cosine `mu`, height share `heightShare` and up share
+// `upShare`: a cube read times the point's term over the bake eye's term, the bake eye's term at least the floor in
+// luminance, at most kSkyLightShapeMax times the point's term; with the cubes under the floor, the point's term.
+ColorLinear ShadedSkyLight(const SkyIrradianceTable& irradiance, const SkyLightBake& bake, const ColorLinear& read,
+                           float mu, float heightShare, float upShare)
+{
+    const ColorLinear target = SkyLightTerm(irradiance, mu, heightShare, upShare);
+    const ColorLinear held = SkyLightTerm(irradiance, bake.SunCosine, bake.HeightShare, upShare);
+    const float floorLuminance = SkyLightCubeFloorLuminance(irradiance);
+    if (ColorUtils::LinearRec709Luminance(bake.CubeUp) < floorLuminance)
+        return target;
+    const float floorShare = std::min(ColorUtils::LinearRec709Luminance(held) / floorLuminance, 1.0f);
+    return ColorLinear(ShapedChannel(read.r, target.r, held.r, floorShare),
+                       ShapedChannel(read.g, target.g, held.g, floorShare),
+                       ShapedChannel(read.b, target.b, held.b, floorShare));
+}
+
+// Meters: sky_irradiance_table.comp's eyes sit this far over each row's height (GE_SKY_IRRADIANCE_TABLE_LIFT).
+constexpr float kTableLiftMeters = 1.0f;
+
+// One channel of GE_SkyLightLifted: the read plus the read times the point's term over the bake's term, less 1, times
+// the floor's share of the bake term's luminance.
+float LiftedChannel(float read, float target, float baked, float floorShare)
+{
+    return read +
+           read * std::min((target - baked) / std::max(baked, kSkyLightTermMin) * floorShare, kSkyLightShapeMax - 1.0f);
+}
+
+// sky_light.glsl's sky light on a flat planet at sun cosine `mu`, `heightMeters` over the sea level and up share
+// `upShare`: the cubes, baked `bakeMeters` over the sea level, lifted by the table from the bake's height
+// to the point's.
+ColorLinear LiftedSkyLight(const SkyIrradianceTable& irradiance, const ColorLinear& read, float mu, float heightMeters,
+                           float bakeMeters, float thickness, float upShare)
+{
+    const ColorLinear target = SkyLightTerm(irradiance, mu, (heightMeters - kTableLiftMeters) / thickness, upShare);
+    const ColorLinear baked = SkyLightTerm(irradiance, mu, (bakeMeters - kTableLiftMeters) / thickness, upShare);
+    const float floorShare =
+        std::min(ColorUtils::LinearRec709Luminance(baked) / SkyLightCubeFloorLuminance(irradiance), 1.0f);
+    return ColorLinear(LiftedChannel(read.r, target.r, baked.r, floorShare),
+                       LiftedChannel(read.g, target.g, baked.g, floorShare),
+                       LiftedChannel(read.b, target.b, baked.b, floorShare));
+}
+
+// The height over the sea level, in meters, the flat planet's lighting bakes at for a camera over a
+// ground `groundMeters` high: the surface eye's y.
+float FlatBakeMeters(float groundMeters)
+{
+    const SkyPlanet flat;
+    const float bakeAltitude = SkyLightingBakeAltitude(groundMeters, 0.0f);
+    return ResolveSurfaceSkyViewLutEye(Mathematics::Vector3(-7300.0f, groundMeters + 135.0f, -600.0f), flat,
+                                       bakeAltitude)
+        .Position.y;
+}
+} // namespace
+
+// With the bake eye over the day side, square to the sun or over the night side, a day-limb point
+// (sun 5 degrees up) takes within 15 % of its own sun angle's sky light, and under a night bake its
+// grazing reflection too; a night point (sun 30 degrees under) takes under 5 % of the day-limb light.
+TEST_F(SkyAtmosphereLutReferenceTest, TheSkyLightOfAPointFollowsItsOwnSunAngleWhereverTheCubesWereBaked)
+{
+    // The cubes' units: a sun of radiance 10 under an exposure trim of -2 EV.
+    const SkyIrradianceTable irradiance =
+        SkyLightIrradianceTable(RunSkyIrradianceTable(), ColorLinear(2.5f, 2.5f, 2.5f));
+    const Mathematics::Vector3 sunWS = Mathematics::Vector3(0.2f, 0.9f, 0.4f).NormalizeOr(Mathematics::Vector3(0.0f, 1.0f, 0.0f));
+    const SkyLightBake bakes[] = {
+        BakeAt("over the day side", irradiance, sunWS, 30.0f),
+        BakeAt("square to the sun", irradiance, sunWS, 90.0f),
+        BakeAt("over the night side", irradiance, sunWS, 180.0f),
+    };
+    const float dayLimb = std::sin(static_cast<float>(5.0 * kPi / 180.0));
+    const float nightPoint = -0.5f;
+    const float expected = ColorUtils::LinearRec709Luminance(SampleSkyIrradianceTable(irradiance, dayLimb, 0.0f));
+    ASSERT_GT(expected, 0.0f);
+    for (const SkyLightBake& bake : bakes)
+    {
+        const float limb = ColorUtils::LinearRec709Luminance(ShadedSkyLight(irradiance, bake, bake.CubeUp, dayLimb, 0.0f, 1.0f));
+        const float night =
+            ColorUtils::LinearRec709Luminance(ShadedSkyLight(irradiance, bake, bake.CubeUp, nightPoint, 0.0f, 1.0f));
+        EXPECT_NEAR(limb / expected, 1.0f, 0.15f)
+            << "bake " << bake.Name << ": the day-limb point reads " << limb << ", its own sun angle gives " << expected;
+        EXPECT_LT(night, 0.05f * limb) << "bake " << bake.Name << ": the night point reads " << night
+                                       << ", the day-limb point " << limb;
+    }
+    const SkyLightBake& nightBake = bakes[2];
+    const float nightBakeGrazing =
+        ColorUtils::LinearRec709Luminance(ShadedSkyLight(irradiance, nightBake, nightBake.CubeGrazing, dayLimb, 0.0f, 1.0f));
+    EXPECT_NEAR(nightBakeGrazing / expected, 1.0f, 0.15f)
+        << "bake over the night side: the cubes' sky is dark, so the grazing reflection is the flat term; it reads "
+        << nightBakeGrazing << ", the flat term " << expected;
+}
+
+// Each height row of the table is the sky-view LUT's upper hemisphere at that row's height, integrated
+// against the cosine: at rows 1, 3 and 5 (2, 18 and 51 km) and three sun heights (near 5, 30 and 70
+// degrees) each channel is within 10 % of the LUT's integral for a camera at the row's eye.
+TEST_F(SkyAtmosphereLutReferenceTest, EachHeightRowOfTheSkyIrradianceTableIsTheSkyViewIntegratedAtItsHeight)
+{
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    const double thickness = m_Atmo.TopRadius - m_Atmo.PlanetRadius;
+    for (const uint32_t row : {1u, 3u, 5u})
+    {
+        const double share = static_cast<double>(row) / (kSkyIrradianceTableHeights - 1u);
+        const double eyeHeight = 1.0 + thickness * share * share;
+        for (const uint32_t entry : {17u, 24u, 29u})
+        {
+            const double mu = SkyIrradianceTableSunCosine(entry);
+            const double sunDir[3] = {std::sqrt(1.0 - mu * mu), mu, 0.0};
+            const Rgb expected = IntegrateSkyViewIrradiance(RunSkyView(sunDir, true, eyeHeight));
+            const ColorLinear& cell = table[row * kSkyIrradianceTableEntries + entry];
+            const Rgb actual{cell.r, cell.g, cell.b};
+            EXPECT_LT(WorstRatioError(actual, expected), 0.10)
+                << "row " << row << " (" << eyeHeight << " m), sun cosine " << mu << ": the table reads "
+                << Describe(actual) << ", the LUT's integral is " << Describe(expected);
+        }
+    }
+}
+
+// The table's ground row is the table a ground-only bake writes, bit for bit: sea-level ground keeps
+// its light. At height 0 the shaded light is the ground row's for every direction.
+TEST_F(SkyAtmosphereLutReferenceTest, TheGroundRowIsTheGroundOnlyTableAndHoldsTheLightAtHeightZero)
+{
+    const SkyIrradianceTable groundOnly = RunSkyIrradianceTable(1u);
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    for (uint32_t i = 0; i < kSkyIrradianceTableEntries; ++i)
+        EXPECT_EQ(table[i], groundOnly[i]) << "entry " << i;
+    const SkyIrradianceTable irradiance = SkyLightIrradianceTable(table, ColorLinear(2.5f, 2.5f, 2.5f));
+    const SkyLightBake bake = BakeAt("over the day side", irradiance, Mathematics::Vector3(0.0f, 1.0f, 0.0f), 30.0f);
+    for (const float mu : {-0.1f, 0.26f, 0.5f, 1.0f})
+    {
+        const ColorLinear up = ShadedSkyLight(irradiance, bake, bake.CubeGrazing, mu, 0.0f, 1.0f);
+        for (const float upShare : {0.0f, 0.5f})
+            EXPECT_EQ(ShadedSkyLight(irradiance, bake, bake.CubeGrazing, mu, 0.0f, upShare), up)
+                << "sun cosine " << mu << ", up share " << upShare;
+    }
+}
+
+// At the bake eye a sphere's planet light is the plain light for every normal while the bake eye's term's luminance
+// is over the night floor, also where the cubes and the table disagree (up to 14 % at a 1 degree sun). Under the
+// floor one factor scales the three channels; with the cubes' own luminance under it, the light is the table's term.
+TEST_F(SkyAtmosphereLutReferenceTest, AtTheBakeEyeThePlanetLightIsThePlainLightUnlessTheCubesAreNight)
+{
+    const SkyIrradianceTable irradiance =
+        SkyLightIrradianceTable(RunSkyIrradianceTable(), ColorLinear(2.5f, 2.5f, 2.5f));
+    const float thickness = static_cast<float>(m_Atmo.TopRadius - m_Atmo.PlanetRadius);
+    const float floorLuminance = SkyLightCubeFloorLuminance(irradiance);
+    // The cubes' read over the table's term, per channel: the disagreement at P-600's equator and its reverse.
+    const ColorLinear disagreements[] = {ColorLinear(1.0f / 0.856f, 1.0f / 0.919f, 1.0f / 0.989f),
+                                         ColorLinear(0.8f, 1.1f, 1.3f)};
+    const float degree = static_cast<float>(kPi / 180.0);
+    bool reachedTheFloor = false;
+    for (const float mu : {std::sin(-6.0f * degree), std::sin(-5.76f * degree), std::sin(-5.74f * degree),
+                           std::sin(-5.7f * degree), std::sin(-5.5f * degree), std::sin(-4.0f * degree),
+                           std::sin(-2.0f * degree), std::sin(1.0f * degree), std::sin(5.0f * degree), 0.5f, 1.0f})
+        for (const float bakeMeters : {0.0f, 1088.0f, 20000.0f})
+            for (const ColorLinear& disagreement : disagreements)
+            {
+                SkyLightBake bake{"the bake eye", ColorLinear{}, ColorLinear{}, mu,
+                                  (bakeMeters - kTableLiftMeters) / thickness};
+                const ColorLinear held = SkyLightTerm(irradiance, mu, bake.HeightShare, 1.0f);
+                bake.CubeUp = ColorLinear(held.r * disagreement.r, held.g * disagreement.g, held.b * disagreement.b);
+                if (bakeMeters == 1088.0f && &disagreement == &disagreements[0])
+                {
+                    std::ostringstream key;
+                    key << "BakeTermAtSunCosine" << mu;
+                    std::ostringstream value;
+                    value << held.r << ", " << held.g << ", " << held.b << " (luminance "
+                          << ColorUtils::LinearRec709Luminance(held) << ", floor " << floorLuminance << ")";
+                    RecordProperty(key.str(), value.str());
+                }
+                const bool nightSky = ColorUtils::LinearRec709Luminance(bake.CubeUp) < floorLuminance;
+                for (int step = 0; step <= 10; ++step)
+                {
+                    const float upShare = static_cast<float>(step) / 10.0f;
+                    // The cubes' read for a normal with this up share: the table's term there, off by the
+                    // disagreement, in a shape that grows toward the zenith.
+                    const ColorLinear term = SkyLightTerm(irradiance, mu, bake.HeightShare, upShare);
+                    const float shape = 0.5f + upShare;
+                    const ColorLinear plain(term.r * disagreement.r * shape, term.g * disagreement.g * shape,
+                                            term.b * disagreement.b * shape);
+                    const ColorLinear planet = ShadedSkyLight(irradiance, bake, plain, mu, bake.HeightShare, upShare);
+                    const float floorShare = std::min(ColorUtils::LinearRec709Luminance(term) / floorLuminance, 1.0f);
+                    reachedTheFloor = reachedTheFloor || (!nightSky && floorShare < 1.0f);
+                    const ColorLinear expected = nightSky ? term : Scaled(plain, floorShare);
+                    for (float ColorLinear::*channel : {&ColorLinear::r, &ColorLinear::g, &ColorLinear::b})
+                        EXPECT_NEAR(planet.*channel, expected.*channel, 1.0e-6f * expected.*channel)
+                            << "sun cosine " << mu << ", bake " << bakeMeters << " m, up share " << upShare
+                            << (nightSky ? ", night sky" : "");
+                }
+            }
+    EXPECT_TRUE(reachedTheFloor) << "no case has the bake eye's term under the floor with cubes that are not night";
+}
+
+// A flat planet's lift is the cubes times the point's term over the bake term in every channel while the bake term's
+// luminance is over the night floor, also where one channel of it is under the floor (the sun 5.5 degrees down).
+TEST_F(SkyAtmosphereLutReferenceTest, AFlatPlanetsLiftKeepsEachChannelsRatioOverTheFloor)
+{
+    const SkyIrradianceTable irradiance =
+        SkyLightIrradianceTable(RunSkyIrradianceTable(), ColorLinear(2.5f, 2.5f, 2.5f));
+    const float thickness = static_cast<float>(m_Atmo.TopRadius - m_Atmo.PlanetRadius);
+    const float floorLuminance = SkyLightCubeFloorLuminance(irradiance);
+    const float degree = static_cast<float>(kPi / 180.0);
+    const ColorLinear read(0.004f, 0.006f, 0.009f);
+    bool reachedAChannelUnderTheFloor = false;
+    for (const float mu : {std::sin(-5.5f * degree), std::sin(-4.0f * degree), std::sin(1.0f * degree)})
+        for (const float bakeMeters : {0.0f, 1088.0f})
+            for (const float pointMeters : {bakeMeters + 50.0f, bakeMeters + 400.0f})
+                for (int step = 0; step <= 10; ++step)
+                {
+                    const float upShare = static_cast<float>(step) / 10.0f;
+                    const ColorLinear target =
+                        SkyLightTerm(irradiance, mu, (pointMeters - kTableLiftMeters) / thickness, upShare);
+                    const ColorLinear baked =
+                        SkyLightTerm(irradiance, mu, (bakeMeters - kTableLiftMeters) / thickness, upShare);
+                    if (ColorUtils::LinearRec709Luminance(baked) < floorLuminance)
+                        continue;
+                    reachedAChannelUnderTheFloor = reachedAChannelUnderTheFloor ||
+                                                   std::min({baked.r, baked.g, baked.b}) < floorLuminance;
+                    const ColorLinear lifted =
+                        LiftedSkyLight(irradiance, read, mu, pointMeters, bakeMeters, thickness, upShare);
+                    const ColorLinear expected(read.r * std::min(target.r / baked.r, kSkyLightShapeMax),
+                                               read.g * std::min(target.g / baked.g, kSkyLightShapeMax),
+                                               read.b * std::min(target.b / baked.b, kSkyLightShapeMax));
+                    for (float ColorLinear::*channel : {&ColorLinear::r, &ColorLinear::g, &ColorLinear::b})
+                        EXPECT_NEAR(lifted.*channel, expected.*channel, 1.0e-5f * expected.*channel)
+                            << "sun cosine " << mu << ", bake " << bakeMeters << " m, point " << pointMeters
+                            << " m, up share " << upShare;
+                }
+    EXPECT_TRUE(reachedAChannelUnderTheFloor) << "no case has a channel of the bake term under the floor";
+}
+
+// At twilight (the table's sun entries 13 to 16, the sun 0.4 to 3.1 degrees up) each channel of the ground row
+// and of row 1 is within 10 % of the LUT's integral. Records each error, and the error of the ratio of two
+// adjacent entries: the planet light away from the bake eye is the cubes times such a ratio.
+TEST_F(SkyAtmosphereLutReferenceTest, AtTwilightTheTableIsTheSkyViewIntegrated)
+{
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    const double thickness = m_Atmo.TopRadius - m_Atmo.PlanetRadius;
+    for (const uint32_t row : {0u, 1u})
+    {
+        const double share = static_cast<double>(row) / (kSkyIrradianceTableHeights - 1u);
+        const double eyeHeight = 1.0 + thickness * share * share;
+        std::optional<Rgb> previousError;
+        for (uint32_t entry = 13u; entry <= 16u; ++entry)
+        {
+            const double mu = SkyIrradianceTableSunCosine(entry);
+            const double sunDir[3] = {std::sqrt(1.0 - mu * mu), mu, 0.0};
+            const Rgb expected = IntegrateSkyViewIrradiance(RunSkyView(sunDir, true, eyeHeight));
+            const ColorLinear& cell = table[row * kSkyIrradianceTableEntries + entry];
+            const Rgb actual{cell.r, cell.g, cell.b};
+            const Rgb error{actual[0] / expected[0] - 1.0, actual[1] / expected[1] - 1.0, actual[2] / expected[2] - 1.0};
+            EXPECT_LT(WorstRatioError(actual, expected), 0.10)
+                << "row " << row << ", entry " << entry << " (sun cosine " << mu << "): the table reads "
+                << Describe(actual) << ", the LUT's integral is " << Describe(expected);
+            std::ostringstream key;
+            key << "Row" << row << "Entry" << entry << "Error";
+            RecordProperty(key.str(), Describe(error));
+            if (previousError)
+            {
+                const Rgb ratioError{(1.0 + error[0]) / (1.0 + (*previousError)[0]) - 1.0,
+                                     (1.0 + error[1]) / (1.0 + (*previousError)[1]) - 1.0,
+                                     (1.0 + error[2]) / (1.0 + (*previousError)[2]) - 1.0};
+                std::ostringstream ratioKey;
+                ratioKey << "Row" << row << "Entry" << entry - 1u << "To" << entry << "RatioError";
+                RecordProperty(ratioKey.str(), Describe(ratioError));
+            }
+            previousError = error;
+        }
+    }
+}
+
+// A face at height takes the table at its own height on its up side and the ground row on its down
+// side, monotonic between: at 10 km the up face has less sky light than the ground's, at 100 km (the
+// atmosphere's top) almost none. Records the up face at 1, 3 and 8 km over the ground's.
+TEST_F(SkyAtmosphereLutReferenceTest, AFaceAtHeightTakesItsHeightsSkyOnItsUpSideAndTheGroundsOnItsDownSide)
+{
+    const SkyIrradianceTable irradiance =
+        SkyLightIrradianceTable(RunSkyIrradianceTable(), ColorLinear(2.5f, 2.5f, 2.5f));
+    const SkyLightBake bake = BakeAt("over the day side", irradiance, Mathematics::Vector3(0.0f, 1.0f, 0.0f), 30.0f);
+    // A cube that holds the table's light at the bake eye, so the faces read the table alone.
+    const ColorLinear held = SampleSkyIrradianceTable(irradiance, bake.SunCosine, bake.HeightShare);
+    const float thickness = static_cast<float>(m_Atmo.TopRadius - m_Atmo.PlanetRadius);
+    const float mu = 0.5f;
+    const float groundUp = ColorUtils::LinearRec709Luminance(SampleSkyIrradianceTable(irradiance, mu, 0.0f));
+    ASSERT_GT(groundUp, 0.0f);
+    for (const float heightMeters : {10.0e3f, 100.0e3f})
+    {
+        const float share = heightMeters / thickness;
+        const float own = ColorUtils::LinearRec709Luminance(SampleSkyIrradianceTable(irradiance, mu, share));
+        const float up = ColorUtils::LinearRec709Luminance(ShadedSkyLight(irradiance, bake, held, mu, share, 1.0f));
+        const float down = ColorUtils::LinearRec709Luminance(ShadedSkyLight(irradiance, bake, held, mu, share, 0.0f));
+        EXPECT_NEAR(up, own, 1.0e-4f * groundUp) << heightMeters << " m: the up face reads " << up << ", its row " << own;
+        EXPECT_NEAR(down / groundUp, 1.0f, 1.0e-4f) << heightMeters << " m: the down face reads " << down;
+        float previous = down;
+        for (int step = 1; step <= 10; ++step)
+        {
+            const float upShare = static_cast<float>(step) / 10.0f;
+            const float blended =
+                ColorUtils::LinearRec709Luminance(ShadedSkyLight(irradiance, bake, held, mu, share, upShare));
+            EXPECT_LE(blended, previous * (1.0f + 1.0e-5f)) << heightMeters << " m, up share " << upShare;
+            previous = blended;
+        }
+        if (heightMeters < thickness)
+            EXPECT_GT(own, 0.0f) << heightMeters << " m";
+        EXPECT_LT(own, (heightMeters < thickness ? 0.9f : 1.0e-3f) * groundUp) << heightMeters << " m reads " << own;
+    }
+    const float lowMu = std::sin(static_cast<float>(15.0 * kPi / 180.0));
+    for (const float sunMu : {1.0f, lowMu})
+    {
+        const float ground = ColorUtils::LinearRec709Luminance(SampleSkyIrradianceTable(irradiance, sunMu, 0.0f));
+        for (const float heightMeters : {1.0e3f, 3.0e3f, 8.0e3f})
+        {
+            const float atHeight = ColorUtils::LinearRec709Luminance(
+                SampleSkyIrradianceTable(irradiance, sunMu, heightMeters / thickness));
+            std::ostringstream key;
+            key << "UpFaceOverGround_mu" << std::fixed << std::setprecision(3) << sunMu << "_"
+                << std::setprecision(0) << heightMeters << "m";
+            std::ostringstream value;
+            value << std::setprecision(4) << atHeight / ground;
+            RecordProperty(key.str(), value.str());
+        }
+    }
+}
+
+// A flat planet's column (SkyIrradianceColumnAt) holds each height row at the frame's sun cosine as the
+// sky light read the row per pixel (SampleSkyIrradianceTable at the row's own height), at entries, between
+// entries and past both ends of the table.
+TEST_F(SkyAtmosphereLutReferenceTest, AFlatPlanetsColumnIsTheTablesRowsAtTheSunCosine)
+{
+    const SkyIrradianceTable irradiance =
+        SkyLightIrradianceTable(RunSkyIrradianceTable(), ColorLinear(2.5f, 2.5f, 2.5f));
+    for (const float mu : {-0.5f, -0.1f, 0.01f, SkyIrradianceTableSunCosine(17u), 0.26f, 0.5f, 1.0f})
+    {
+        const SkyIrradianceColumn column = SkyIrradianceColumnAt(irradiance, mu);
+        for (uint32_t row = 0; row < kSkyIrradianceTableHeights; ++row)
+        {
+            const float rowShare = static_cast<float>(row) / static_cast<float>(kSkyIrradianceTableHeights - 1u);
+            const ColorLinear expected = SampleSkyIrradianceTable(irradiance, mu, rowShare * rowShare);
+            for (float ColorLinear::*channel : {&ColorLinear::r, &ColorLinear::g, &ColorLinear::b})
+                EXPECT_NEAR(column[row].*channel, expected.*channel, 1.0e-6f * std::abs(expected.*channel))
+                    << "sun cosine " << mu << ", row " << row;
+        }
+    }
+}
+
+// A flat planet's ground at or under the table's lift keeps the cubes' read bit for bit, at every sun
+// angle and for every direction.
+TEST_F(SkyAtmosphereLutReferenceTest, AFlatPlanetsGroundAtSeaLevelKeepsTheCubesBitForBit)
+{
+    const SkyIrradianceTable irradiance =
+        SkyLightIrradianceTable(RunSkyIrradianceTable(), ColorLinear(2.5f, 2.5f, 2.5f));
+    const SkyLightBake bake = BakeAt("over the day side", irradiance, Mathematics::Vector3(0.0f, 1.0f, 0.0f), 30.0f);
+    const float thickness = static_cast<float>(m_Atmo.TopRadius - m_Atmo.PlanetRadius);
+    for (const float mu : {-0.1f, 0.26f, 0.5f, 1.0f})
+        for (const float heightMeters : {-3.0f, 0.0f, 0.5f, kTableLiftMeters})
+            for (const float upShare : {0.0f, 0.5f, 1.0f})
+                for (const ColorLinear& read : {bake.CubeUp, bake.CubeGrazing})
+                    EXPECT_EQ(LiftedSkyLight(irradiance, read, mu, heightMeters, 0.0f, thickness, upShare), read)
+                        << "sun cosine " << mu << ", " << heightMeters << " m, up share " << upShare;
+}
+
+// A flat planet's ground at 1.9 km: its up face, under cubes baked at the sea level, reads the table at
+// 1.9 km (between rows 0 and 1), within 10 % of the sky view integrated at 1.9 km. Records the sea-level
+// sky over that height's: the light the ground takes without the height read.
+TEST_F(SkyAtmosphereLutReferenceTest, AFlatPlanetsGroundAt1900MetersTakesTheSkyLightOfThatHeight)
+{
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    const float thickness = static_cast<float>(m_Atmo.TopRadius - m_Atmo.PlanetRadius);
+    constexpr float kGroundMeters = 1900.0f;
+    for (const uint32_t entry : {17u, 24u, 29u})
+    {
+        const float mu = SkyIrradianceTableSunCosine(entry);
+        const ColorLinear seaLevel = SampleSkyIrradianceTable(table, mu, 0.0f);
+        const ColorLinear own = SampleSkyIrradianceTable(table, mu, (kGroundMeters - kTableLiftMeters) / thickness);
+        const ColorLinear up = LiftedSkyLight(table, seaLevel, mu, kGroundMeters, 0.0f, thickness, 1.0f);
+        EXPECT_LT(WorstRatioError(Rgb{up.r, up.g, up.b}, Rgb{own.r, own.g, own.b}), 1.0e-5)
+            << "sun cosine " << mu << ": the up face reads " << Describe(Rgb{up.r, up.g, up.b}) << ", the table at "
+            << kGroundMeters << " m " << Describe(Rgb{own.r, own.g, own.b});
+        const double sunDir[3] = {std::sqrt(1.0 - static_cast<double>(mu) * mu), mu, 0.0};
+        const Rgb expected = IntegrateSkyViewIrradiance(RunSkyView(sunDir, true, kGroundMeters));
+        EXPECT_LT(WorstRatioError(Rgb{own.r, own.g, own.b}, expected), 0.10)
+            << "sun cosine " << mu << ": the table at " << kGroundMeters << " m reads "
+            << Describe(Rgb{own.r, own.g, own.b}) << ", the LUT's integral is " << Describe(expected);
+        std::ostringstream key;
+        key << "FlatGround1900mSeaLevelOverOwn_mu" << std::fixed << std::setprecision(3) << mu;
+        std::ostringstream value;
+        value << std::setprecision(4)
+              << ColorUtils::LinearRec709Luminance(seaLevel) / ColorUtils::LinearRec709Luminance(own);
+        RecordProperty(key.str(), value.str());
+    }
+}
+
+// Over the Showcase lake (1,838 m) the lighting bakes at the lake's bake height. A point at that height
+// reads the cubes bit for bit, at every sun angle and for every direction.
+TEST_F(SkyAtmosphereLutReferenceTest, APointAtTheBakesHeightReadsTheCubesBitForBit)
+{
+    const SkyIrradianceTable irradiance =
+        SkyLightIrradianceTable(RunSkyIrradianceTable(), ColorLinear(2.5f, 2.5f, 2.5f));
+    const SkyLightBake bake = BakeAt("over the day side", irradiance, Mathematics::Vector3(0.0f, 1.0f, 0.0f), 30.0f);
+    const float thickness = static_cast<float>(m_Atmo.TopRadius - m_Atmo.PlanetRadius);
+    constexpr float kLakeMeters = 1838.0f;
+    const float bakeMeters = FlatBakeMeters(kLakeMeters);
+    const float pointMeters = SkyLightingBakeAltitude(kLakeMeters, 0.0f);
+    ASSERT_GT(pointMeters, 0.0f) << "the lake bakes at the sea level; the check is void";
+    for (const float mu : {-0.1f, 0.26f, 0.5f, 1.0f})
+        for (const float upShare : {0.0f, 0.5f, 1.0f})
+            for (const ColorLinear& read : {bake.CubeUp, bake.CubeGrazing})
+                EXPECT_EQ(LiftedSkyLight(irradiance, read, mu, pointMeters, bakeMeters, thickness, upShare), read)
+                    << "sun cosine " << mu << ", up share " << upShare << ": the bake stands at " << bakeMeters
+                    << " m, the point at " << pointMeters << " m";
+}
+
+namespace
+{
+Rgb ToRgb(const ColorLinear& c)
+{
+    return Rgb{c.r, c.g, c.b};
+}
+
+ColorLinear ToColor(const Rgb& c)
+{
+    return ColorLinear(static_cast<float>(c[0]), static_cast<float>(c[1]), static_cast<float>(c[2]));
+}
+} // namespace
+
+namespace
+{
+// The sky-view texels a mirror `mirrorMeters` high reflects: toward the sun's glow (5 degrees from the
+// sun) and toward the horizon opposite the sun.
+std::array<size_t, 2> MirrorTexels(const Atmosphere& atmo, const double sun[3], double mirrorMeters)
+{
+    size_t glow = 0u;
+    double glowMiss = 1.0e9;
+    const uint32_t horizonRow = SkyViewRowAtElevation(2.0);
+    size_t antiSun = static_cast<size_t>(horizonRow) * kSkyViewSize;
+    double antiSunCosine = 2.0;
+    for (uint32_t y = 0u; y < kSkyViewSize; ++y)
+        for (uint32_t x = 0u; x < kSkyViewSize; ++x)
+        {
+            double dir[3];
+            SkyViewTexelDirection(atmo, x, y, dir, mirrorMeters);
+            const double cosine = dir[0] * sun[0] + dir[1] * sun[1] + dir[2] * sun[2];
+            const size_t index = static_cast<size_t>(y) * kSkyViewSize + x;
+            const double miss = std::fabs(std::acos(std::clamp(cosine, -1.0, 1.0)) * 180.0 / kPi - 5.0);
+            if (dir[1] > 0.02 && miss < glowMiss)
+            {
+                glowMiss = miss;
+                glow = index;
+            }
+            if (y == horizonRow && cosine < antiSunCosine)
+            {
+                antiSunCosine = cosine;
+                antiSun = index;
+            }
+        }
+    return {glow, antiSun};
+}
+
+// The share of the up hemisphere in the sky light toward sky-view texel `index` seen from `mirrorMeters`.
+float MirrorUpShare(const Atmosphere& atmo, size_t index, double mirrorMeters)
+{
+    double dir[3];
+    SkyViewTexelDirection(atmo, static_cast<uint32_t>(index % kSkyViewSize), static_cast<uint32_t>(index / kSkyViewSize),
+                          dir, mirrorMeters);
+    return static_cast<float>(0.5 + 0.5 * dir[1]);
+}
+} // namespace
+
+// At the worst gap from the bake (half a step plus the margin), the cubes lifted to a mirror read within
+// 3 % of the mirror's own sky toward the sun's glow and the anti-sun horizon: sea level and 1,838 m, sun
+// cosine 0.08 and 0.41. Records the error per meter of gap.
+TEST_F(SkyAtmosphereLutReferenceTest, AMirrorAtTheWorstGapFromTheBakeReflectsItsOwnSky)
+{
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    const float thickness = static_cast<float>(m_Atmo.TopRadius - m_Atmo.PlanetRadius);
+    constexpr float kLakeMeters = 1838.0f;
+    const float gap = 0.5f * kSkyLightingBakeStepMeters + kSkyLightingBakeMarginMeters;
+    RecordProperty("MirrorWorstGapMeters", std::to_string(gap));
+    for (const double mu : {0.08, 0.41})
+    {
+        double sun[3];
+        SunDirection(std::asin(mu) * 180.0 / kPi, sun);
+        const float sunCosine = static_cast<float>(mu);
+        for (const float groundMeters : {0.0f, kLakeMeters})
+        {
+            const float bakeMeters = FlatBakeMeters(groundMeters);
+            const std::vector<Rgb> baked = RunSkyView(sun, true, std::max<double>(bakeMeters, kCameraHeight));
+            for (const float side : {1.0f, -1.0f})
+            {
+                const float mirrorMeters = bakeMeters + side * gap;
+                if (mirrorMeters < 0.0f)
+                    continue;
+                const std::vector<Rgb> own = RunSkyView(sun, true, std::max<double>(mirrorMeters, kCameraHeight));
+                const std::array<size_t, 2> texels = MirrorTexels(m_Atmo, sun, mirrorMeters);
+                for (size_t t = 0u; t < texels.size(); ++t)
+                {
+                    const size_t index = texels[t];
+                    const float upShare = MirrorUpShare(m_Atmo, index, mirrorMeters);
+                    const Rgb atBake = ToRgb(LiftedSkyLight(table, ToColor(baked[index]), sunCosine, mirrorMeters,
+                                                            bakeMeters, thickness, upShare));
+                    const double error = WorstRatioError(atBake, own[index]);
+                    const char* name = t == 0u ? "glow" : "antisun";
+                    EXPECT_LT(error, 0.03) << name << ", sun cosine " << mu << ": baked at " << bakeMeters
+                                           << " m, the mirror at " << mirrorMeters << " m reads " << Describe(atBake)
+                                           << ", the sky at the mirror " << Describe(own[index]);
+                    std::ostringstream key;
+                    key << "MirrorErrorPerMeter_ground" << static_cast<int>(groundMeters) << "_"
+                        << (side > 0.0f ? "above" : "below") << "_" << name << "_mu" << std::fixed
+                        << std::setprecision(2) << mu;
+                    std::ostringstream value;
+                    value << std::setprecision(4) << error / gap;
+                    RecordProperty(key.str(), value.str());
+                }
+            }
+        }
+
+        const std::vector<Rgb> seaLevel = RunSkyView(sun, true, kCameraHeight);
+        const std::vector<Rgb> lake = RunSkyView(sun, true, kLakeMeters);
+        const std::array<size_t, 2> texels = MirrorTexels(m_Atmo, sun, kLakeMeters);
+        for (size_t t = 0u; t < texels.size(); ++t)
+        {
+            const size_t index = texels[t];
+            const float upShare = MirrorUpShare(m_Atmo, index, kLakeMeters);
+            const Rgb atSeaLevel = ToRgb(
+                LiftedSkyLight(table, ToColor(seaLevel[index]), sunCosine, kLakeMeters, 0.0f, thickness, upShare));
+            std::ostringstream key;
+            key << "LakeMirrorSeaLevelBakeMiss_" << (t == 0u ? "glow" : "antisun") << "_mu" << std::fixed
+                << std::setprecision(2) << mu;
+            std::ostringstream value;
+            value << std::setprecision(4) << WorstRatioError(atSeaLevel, lake[index]);
+            RecordProperty(key.str(), value.str());
+        }
+    }
+}
+
+namespace
+{
+using SkyLightFrame = std::array<Mathematics::Vector3, 3>;
+
+// `v` turned by the shortest arc from the unit `from` to the unit `to` (sky_light.glsl GE_SkyLightTurn).
+Mathematics::Vector3 TurnByShortestArc(const Mathematics::Vector3& v, const Mathematics::Vector3& from,
+                                       const Mathematics::Vector3& to)
+{
+    const Mathematics::Vector3 axis = Mathematics::Vector3::Cross(from, to);
+    const float cosine = Mathematics::Vector3::Dot(from, to);
+    return v * cosine + Mathematics::Vector3::Cross(axis, v) +
+           axis * (Mathematics::Vector3::Dot(axis, v) / std::max(1.0f + cosine, 1.0e-6f));
+}
+
+// The frame a point reads the sky in: the eye's east, up and north, turned by the shortest arc from the
+// eye's up to the point's (GE_SkyLightToCube turns the direction, and the cubes hold the eye's sky on that frame).
+SkyLightFrame PointFrame(const Mathematics::Vector3& eyeUp, const Mathematics::Vector3& up)
+{
+    const GameEngine::Tests::SkyEyeFrame eye = GameEngine::Tests::ResolveSkyEyeFrame(eyeUp);
+    return {TurnByShortestArc(eye.East, eyeUp, up), up, TurnByShortestArc(eye.North, eyeUp, up)};
+}
+
+// The rotation angle, in radians, between two frames.
+float FrameTurn(const SkyLightFrame& a, const SkyLightFrame& b)
+{
+    float trace = 0.0f;
+    for (int i = 0; i < 3; ++i)
+        trace += Mathematics::Vector3::Dot(a[i], b[i]);
+    return std::acos(std::clamp((trace - 1.0f) * 0.5f, -1.0f, 1.0f));
+}
+} // namespace
+
+// The frame a point reads the cubes in turns smoothly over every point within 80 degrees of the bake
+// eye, for eyes at the +Y top, beside the +Z pole and between: between points 0.25 degrees apart it
+// never turns by more than twice that step.
+TEST(SkyLightPointFrame, TurnsSmoothlyOverEveryPointAroundTheBakeEye)
+{
+    const Mathematics::Vector3 eyes[] = {
+        Mathematics::Vector3(0.0f, 1.0f, 0.0f),
+        Mathematics::Vector3(0.0f, 0.17f, 0.985f).NormalizeOr(Mathematics::Vector3(0.0f, 0.0f, 1.0f)),
+        Mathematics::Vector3(0.3f, 0.8f, 0.5f).NormalizeOr(Mathematics::Vector3(0.0f, 1.0f, 0.0f)),
+    };
+    const float step = static_cast<float>(0.25 * kPi / 180.0);
+    for (const Mathematics::Vector3& eyeUp : eyes)
+    {
+        const Mathematics::Vector3 side = Mathematics::Vector3::Cross(eyeUp, Mathematics::Vector3(0.6f, 0.0f, 0.8f))
+                                              .NormalizeOr(Mathematics::Vector3(1.0f, 0.0f, 0.0f));
+        const Mathematics::Vector3 other = Mathematics::Vector3::Cross(side, eyeUp);
+        constexpr int kAzimuths = 1440; // 0.25 degrees: no ring step is longer than `step`
+        std::vector<SkyLightFrame> ring(kAzimuths, PointFrame(eyeUp, eyeUp));
+        float worst = 0.0f;
+        for (int i = 1; i <= 320; ++i)
+        {
+            const float angle = step * static_cast<float>(i);
+            for (int k = 0; k < kAzimuths; ++k)
+            {
+                const float azimuth = static_cast<float>(2.0 * kPi * k / kAzimuths);
+                const Mathematics::Vector3 toward = side * std::cos(azimuth) + other * std::sin(azimuth);
+                const Mathematics::Vector3 up = (eyeUp * std::cos(angle) + toward * std::sin(angle)).NormalizeOr(eyeUp);
+                const SkyLightFrame frame = PointFrame(eyeUp, up);
+                worst = std::max(worst, FrameTurn(ring[k], frame));
+                if (k > 0)
+                    worst = std::max(worst, FrameTurn(ring[k - 1], frame));
+                ring[k] = frame;
+            }
+        }
+        EXPECT_LE(worst, 2.0f * step) << "eye up (" << eyeUp.x << ", " << eyeUp.y << ", " << eyeUp.z
+                                      << "): the frame turns " << worst * 180.0f / static_cast<float>(kPi)
+                                      << " degrees in one step";
+    }
+}
+
+// At a low sun the table is redder than at noon, since the low sun's light crosses more air.
+TEST_F(SkyAtmosphereLutReferenceTest, TheSkyIrradianceTableIsRedderAtALowSun)
+{
+    const SkyIrradianceTable table = RunSkyIrradianceTable();
+    const ColorLinear noon = table[kSkyIrradianceTableEntries - 1u];
+    const ColorLinear low = SampleSkyIrradianceTable(table, std::sin(static_cast<float>(2.0 * kPi / 180.0)), 0.0f);
+    ASSERT_GT(low.b, 0.0f);
+    ASSERT_GT(noon.b, 0.0f);
+    EXPECT_GT(low.r / low.b, noon.r / noon.b) << "the sky at a sun 2 degrees up reads " << low.r << ", " << low.g
+                                               << ", " << low.b;
 }

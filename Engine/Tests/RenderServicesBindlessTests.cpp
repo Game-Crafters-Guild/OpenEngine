@@ -217,11 +217,11 @@ TEST_F(RenderServicesBindlessTest, DiscardTextureDeferred_DoesNotAffectOtherText
 
 // --- Concurrent registration ---
 //
-// GetBindlessIndex is reached from ECS extraction workers: the extraction wave
-// levelizes TerrainExtraction and RenderExtraction together, and SystemManager
-// dispatches a multi-system wave onto the JobSystem (ECS/Systems.h:314/322). Two
-// workers therefore register concurrently, and the losing registration must be
-// retired on the render thread rather than from the worker that lost.
+// GetBindlessIndex is reached from ECS extraction systems, and SystemManager can
+// fork a run of two or more systems of one wave that are not exclusive onto
+// JobSystem workers. Two workers can therefore register concurrently, and the
+// losing registration must be retired on the render thread rather than from the
+// worker that lost.
 
 // Every racer on one key must observe the single winning index — the loser's
 // slot is never handed out.

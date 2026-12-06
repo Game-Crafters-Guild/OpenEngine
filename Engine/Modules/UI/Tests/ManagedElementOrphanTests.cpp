@@ -13,7 +13,7 @@
 // These arms drive the native half with stub callbacks standing in for the managed runtime,
 // which is what lets them run in UITests rather than needing a live CoreCLR.
 
-#include "../Source/UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Scripting/ManagedElementTypes.h"

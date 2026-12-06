@@ -3,8 +3,8 @@
 #include "Logger/Logger.h"
 #include "Scripting/CoreCLRHost.h"
 #include "Scripting/PathResolver.h"
+#include "Types/Fnv1a.h"
 
-#include <cstring>
 #include <filesystem>
 
 namespace GameEngine::Editor
@@ -55,54 +55,39 @@ ScriptMenuRegistry& ScriptMenuRegistry::Get()
 
 void ScriptMenuRegistry::ReplaceFromSnapshot(const EditorMenuItemNative* items, uint32_t count)
 {
-    auto fnv1a64_append = [](uint64_t h, const void* data, size_t len) -> uint64_t
-    {
-        const uint8_t* p = static_cast<const uint8_t*>(data);
-        constexpr uint64_t kPrime = 1099511628211ull;
-        for (size_t i = 0; i < len; ++i)
-        {
-            h ^= (uint64_t)p[i];
-            h *= kPrime;
-        }
-        return h;
-    };
-    auto fnv1a64_u32 = [&](uint64_t h, uint32_t v) -> uint64_t { return fnv1a64_append(h, &v, sizeof(v)); };
-    auto fnv1a64_u64 = [&](uint64_t h, uint64_t v) -> uint64_t { return fnv1a64_append(h, &v, sizeof(v)); };
-
     // Compute per-kind fingerprints from the raw snapshot first (avoids unnecessary rebuilds).
-    constexpr uint64_t kOffset = 14695981039346656037ull;
-    uint64_t fpToolbar = kOffset;
-    uint64_t fpContext = kOffset;
+    uint64_t fpToolbar = Hashing::kFnv1a64OffsetBasis;
+    uint64_t fpContext = Hashing::kFnv1a64OffsetBasis;
     uint64_t dom = 0;
     if (items && count > 0)
     {
         dom = items[0].domainId;
-        fpToolbar = fnv1a64_u64(fpToolbar, dom);
-        fpContext = fnv1a64_u64(fpContext, dom);
-        fpToolbar = fnv1a64_u32(fpToolbar, count);
-        fpContext = fnv1a64_u32(fpContext, count);
+        fpToolbar = Hashing::Fnv1a64Value(fpToolbar, dom);
+        fpContext = Hashing::Fnv1a64Value(fpContext, dom);
+        fpToolbar = Hashing::Fnv1a64Value(fpToolbar, count);
+        fpContext = Hashing::Fnv1a64Value(fpContext, count);
 
         for (uint32_t i = 0; i < count; ++i)
         {
             const EditorMenuItemNative& it = items[i];
             const uint32_t kind = it.kind;
             uint64_t& h = (static_cast<ScriptMenuKind>(kind) == ScriptMenuKind::Toolbar) ? fpToolbar : fpContext;
-            h = fnv1a64_u64(h, it.domainId);
-            h = fnv1a64_u32(h, it.kind);
-            h = fnv1a64_u32(h, it.targetsMask);
-            h = fnv1a64_u32(h, static_cast<uint32_t>(it.priority));
+            h = Hashing::Fnv1a64Value(h, it.domainId);
+            h = Hashing::Fnv1a64Value(h, it.kind);
+            h = Hashing::Fnv1a64Value(h, it.targetsMask);
+            h = Hashing::Fnv1a64Value(h, static_cast<uint32_t>(it.priority));
             if (it.pathUtf8 && it.pathLen > 0)
-                h = fnv1a64_append(h, it.pathUtf8, it.pathLen);
-            h = fnv1a64_u32(h, it.pathLen);
+                h = Hashing::Fnv1a64(it.pathUtf8, it.pathLen, h);
+            h = Hashing::Fnv1a64Value(h, it.pathLen);
             if (it.methodUtf8 && it.methodLen > 0)
-                h = fnv1a64_append(h, it.methodUtf8, it.methodLen);
-            h = fnv1a64_u32(h, it.methodLen);
+                h = Hashing::Fnv1a64(it.methodUtf8, it.methodLen, h);
+            h = Hashing::Fnv1a64Value(h, it.methodLen);
         }
     }
     else
     {
-        fpToolbar = fnv1a64_u32(fpToolbar, count);
-        fpContext = fnv1a64_u32(fpContext, count);
+        fpToolbar = Hashing::Fnv1a64Value(fpToolbar, count);
+        fpContext = Hashing::Fnv1a64Value(fpContext, count);
     }
 
     bool toolbarChanged = true;
@@ -122,11 +107,11 @@ void ScriptMenuRegistry::ReplaceFromSnapshot(const EditorMenuItemNative* items, 
 
     std::vector<ScriptToolbarMenuItem> toolbar;
     std::vector<ScriptContextMenuItem> context;
-    std::unordered_map<uint32_t, std::pair<uint64_t, std::string>> bindings;
+    FlatMap<uint32_t, std::pair<uint64_t, std::string>> bindings;
 
     toolbar.reserve(count);
     context.reserve(count);
-    bindings.reserve(count);
+    bindings.Reserve(count);
 
     if (items && count > 0)
     {
@@ -163,7 +148,7 @@ void ScriptMenuRegistry::ReplaceFromSnapshot(const EditorMenuItemNative* items, 
                 ti.path = path;
                 ti.method = method;
                 ti.priority = it.priority;
-                bindings[ti.commandId] = std::make_pair(ti.domainId, ti.method);
+                bindings.InsertOrAssign(ti.commandId, std::make_pair(ti.domainId, ti.method));
                 toolbar.push_back(std::move(ti));
             }
             else if (kind == ScriptMenuKind::Context)
@@ -175,7 +160,7 @@ void ScriptMenuRegistry::ReplaceFromSnapshot(const EditorMenuItemNative* items, 
                 ci.path = path;
                 ci.method = method;
                 ci.priority = it.priority;
-                bindings[ci.commandId] = std::make_pair(ci.domainId, ci.method);
+                bindings.InsertOrAssign(ci.commandId, std::make_pair(ci.domainId, ci.method));
                 context.push_back(std::move(ci));
             }
         }
@@ -186,7 +171,7 @@ void ScriptMenuRegistry::ReplaceFromSnapshot(const EditorMenuItemNative* items, 
         m_CurrentDomainId = dom;
         m_ToolbarItems.swap(toolbar);
         m_ContextItems.swap(context);
-        m_CommandBindings.swap(bindings);
+        m_CommandBindings = std::move(bindings);
         if (toolbarChanged)
             m_ToolbarDirty.store(true, std::memory_order_release);
     }
@@ -216,13 +201,13 @@ std::vector<ScriptContextMenuItem> ScriptMenuRegistry::GetContextItems(uint32_t 
 bool ScriptMenuRegistry::TryResolveCommand(uint32_t commandId, uint64_t& outDomainId, std::string& outMethodFqn) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    auto it = m_CommandBindings.find(commandId);
-    if (it == m_CommandBindings.end())
+    const std::pair<uint64_t, std::string>* binding = m_CommandBindings.Find(commandId);
+    if (!binding)
     {
         return false;
     }
-    outDomainId = it->second.first;
-    outMethodFqn = it->second.second;
+    outDomainId = binding->first;
+    outMethodFqn = binding->second;
     return true;
 }
 

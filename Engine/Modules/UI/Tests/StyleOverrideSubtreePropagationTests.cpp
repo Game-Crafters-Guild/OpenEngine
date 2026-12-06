@@ -20,8 +20,8 @@
 //
 // NO EXPLICIT MarkDirty ANYWHERE IN THE SPECIMENS, and that is the whole point.
 // ZeroRectDirtyGateTests.cpp next door mutates through the same override API but
-// always follows with MarkDirty(StyleDirty | VisualDirty), which reaches
-// kLayoutAffecting and forces the full regen that hides this defect. These tests
+// always follows with MarkDirty(StyleDirty | VisualDirty), whose cascade asks
+// for the full regen that hides this defect. These tests
 // exercise the path the editor's own mutate-only call sites take.
 //
 // ONE ARM PER FIXTURE, for the reason ZeroRectDirtyGateTests states:
@@ -171,7 +171,7 @@ TEST(StyleOverrideSubtreePropagation, ControlAnExplicitStyleMarkReachesTheChild)
     fx.Pump();
 
     EXPECT_NEAR(fx.ChildOpacityOr(-1.0f), kFadedOpacity, 0.001f)
-        << "with a layout-affecting mark the full regen runs and the child follows";
+        << "the cascade that consumes the style mark asks for the full regen, and the child follows";
 }
 
 // The specimen. Identical to the control except that nothing marks the element

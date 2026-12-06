@@ -172,15 +172,6 @@ uint32_t CountNonConformingEdges(const std::vector<CubeTri>& tris)
     return bad;
 }
 
-CBTFrameParams SphereParams(float radius, float reliefAmp, float reliefFreq)
-{
-    CBTFrameParams p{};
-    p.PlanetParams[0] = radius;
-    p.PlanetParams[1] = reliefAmp;
-    p.PlanetParams[2] = reliefFreq;
-    return p;
-}
-
 // Build a valid sphere HeapID for `rootIndex` at numSubdiv = subdiv, with the given LEB path
 // bits. Root r sits at heap id (1 << kSphereBaseDepth) + r; the path bits append below it.
 // Lets the CPU decode oracle drive depths far beyond what a pool-bounded GPU refinement can
@@ -452,7 +443,9 @@ TEST_F(CBTSphereDomainTest, SeedsTwentyFourRoots)
     CBTClassifyDesc inert{};
     inert.Mode = kClassifyDepthTarget;
     inert.TargetDepth = kSphereBaseDepth;
-    RunFrame(instance, inert, SphereParams(1000.0f, 0.0f, 4.0f), 0);
+    CBTFrameParams params{};
+    WritePlanet(params, {1000.0f, 0.0f, 4.0f, 0u});
+    RunFrame(instance, inert, params, 0);
 
     auto readback = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
     readback->Begin();
@@ -481,7 +474,8 @@ TEST_F(CBTSphereDomainTest, GatedVertexEvalIsQuiescent)
     refine.Mode = kClassifyDepthTarget;
     refine.FocusRoot = kFocusRootAll;
     refine.TargetDepth = kSphereBaseDepth + 6u; // 24 * 2^6 = 1536 leaves — a non-trivial pool
-    const CBTFrameParams p = SphereParams(1000.0f, 60.0f, 6.0f);
+    CBTFrameParams p{};
+    WritePlanet(p, {1000.0f, 60.0f, 6.0f, 0u});
 
     // Frame 0: force a full-pool eval (gate off) so every root's corners are seeded.
     refine.GateVertexEval = 0u;
@@ -520,16 +514,12 @@ TEST_F(CBTSphereDomainTest, CrossFaceConformityScreenSpace)
     // Camera just outside the surface, looking at the planet centre: the near face
     // refines deep, the horizon faces stay coarse -> cross-face depth transitions.
     const Vector3 eye(0.0f, 0.0f, -(radius + 60.0f));
-    const Matrix4x4 view = MakeLookAtLH(eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f));
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 1.0f, 100000.0f);
-    const Matrix4x4 vp = proj * view;
 
-    CBTFrameParams p = SphereParams(radius, 8.0f, 5.0f);
+    CBTFrameParams p{};
+    WritePlanet(p, {radius, 8.0f, 5.0f, 0u});
     // Origin inactive (RenderOriginSector default 0): viewProjRel == the world viewProj.
-    std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-    p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
-    p.Screen[0] = 1600.0f; p.Screen[1] = 900.0f; p.Screen[2] = 20.0f; p.Screen[3] = 10.0f;
-    p.TerrainOrigin[2] = static_cast<float>(kSphereBaseDepth + 10u); // max depth cap
+    WriteCameraFrame(p, {eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), 1.2f, 1.0f, 100000.0f, 20.0f,
+                         kSphereBaseDepth + 10u});
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;
@@ -557,7 +547,8 @@ TEST_F(CBTSphereDomainTest, CrossFaceConformityFocusedSweep)
     ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
     ASSERT_TRUE(instance.InitializeRoots(kDomainSpherical));
 
-    const CBTFrameParams params = SphereParams(500.0f, 0.0f, 4.0f);
+    CBTFrameParams params{};
+    WritePlanet(params, {500.0f, 0.0f, 4.0f, 0u});
     uint32_t frame = 0;
     for (uint32_t focus = 0; focus < 6u; ++focus) // one root per cube face
     {
@@ -593,8 +584,10 @@ TEST_F(CBTSphereDomainTest, CornersLandOnSphereShell)
     refine.Mode = kClassifyDepthTarget;
     refine.FocusRoot = kFocusRootAll;
     refine.TargetDepth = kSphereBaseDepth + 4u;
+    CBTFrameParams params{};
+    WritePlanet(params, {radius, amp, 5.0f, 0u});
     for (uint32_t f = 0; f < 8u; ++f)
-        RunFrame(instance, refine, SphereParams(radius, amp, 5.0f), f);
+        RunFrame(instance, refine, params, f);
 
     constexpr uint32_t kSlots = 4096u;
     const auto heap = instance.DebugReadWords(CBTBinding::HeapID, kSlots * 2u);
@@ -609,9 +602,7 @@ TEST_F(CBTSphereDomainTest, CornersLandOnSphereShell)
             continue;
         for (uint32_t corner = 0; corner < 3u; ++corner)
         {
-            double xyz[3];
-            ReadCornerWorld(verts, slot, corner, xyz);
-            const float len = static_cast<float>(std::sqrt(xyz[0] * xyz[0] + xyz[1] * xyz[1] + xyz[2] * xyz[2]));
+            const float len = static_cast<float>(ReadCornerWorld(verts, slot, corner).ExactOffsetFrom({}).Length());
             ASSERT_GE(len, radius - maxRelief) << "corner inside the shell (slot " << slot << ")";
             ASSERT_LE(len, radius + maxRelief) << "corner outside the shell (slot " << slot << ")";
             ++checked;
@@ -633,8 +624,10 @@ TEST_F(CBTSphereDomainTest, WindingUniformOnSphere)
     refine.Mode = kClassifyDepthTarget;
     refine.FocusRoot = 0u;
     refine.TargetDepth = kSphereBaseDepth + 6u;
+    CBTFrameParams params{};
+    WritePlanet(params, {500.0f, 0.0f, 4.0f, 0u});
     for (uint32_t f = 0; f < 12u; ++f)
-        RunFrame(instance, refine, SphereParams(500.0f, 0.0f, 4.0f), f);
+        RunFrame(instance, refine, params, f);
 
     const std::vector<CubeTri> tris = ReadLiveCubeTris(instance, 4096u);
     ASSERT_GT(tris.size(), 32u);
@@ -823,12 +816,10 @@ TEST_F(CBTSphereDomainTest, ScreenSpaceExtendedCapConformsAndLandsOnShell)
     ASSERT_TRUE(instance.InitializeRoots(kDomainSpherical));
 
     const float radius = 2000.0f;
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, 20000.0f);
 
-    CBTFrameParams p = SphereParams(radius, 0.0f, 5.0f); // relief 0 -> corners land exactly on R
-    p.Screen[0] = 1600.0f; p.Screen[1] = 900.0f; p.Screen[2] = 16.0f; p.Screen[3] = 8.0f;
+    CBTFrameParams p{};
+    WritePlanet(p, {radius, 0.0f, 5.0f, 0u}); // relief 0 -> corners land exactly on R
     const uint32_t capDepth = kSphereBaseDepth + kMaxDecodeSubdiv; // baseDepth + 40
-    p.TerrainOrigin[2] = static_cast<float>(capDepth);
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;
@@ -844,11 +835,8 @@ TEST_F(CBTSphereDomainTest, ScreenSpaceExtendedCapConformsAndLandsOnShell)
     for (uint32_t f = 0; f < kFrames; ++f)
     {
         const float alt = std::max(1.0f, 300.0f * std::pow(0.95f, static_cast<float>(f)));
-        const Vector3 eye(0.0f, 0.0f, -(radius + alt));
-        const Matrix4x4 vp =
-            proj * MakeLookAtLH(eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f));
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+        WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(radius + alt)), Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+                             1.2f, 0.05f, 20000.0f, 16.0f, capDepth});
         RunFrame(instance, classify, p, f);
     }
 
@@ -905,9 +893,7 @@ TEST_F(CBTSphereDomainTest, ScreenSpaceExtendedCapConformsAndLandsOnShell)
             continue;
         for (uint32_t corner = 0; corner < 3u; ++corner)
         {
-            double xyz[3];
-            ReadCornerWorld(verts, slot, corner, xyz);
-            const float len = static_cast<float>(std::sqrt(xyz[0] * xyz[0] + xyz[1] * xyz[1] + xyz[2] * xyz[2]));
+            const float len = static_cast<float>(ReadCornerWorld(verts, slot, corner).ExactOffsetFrom({}).Length());
             ASSERT_NEAR(len, radius, 1.0f) << "extended-depth corner off the shell (slot " << slot << ")";
             ++checked;
         }
@@ -930,7 +916,6 @@ TEST_F(CBTSphereDomainTest, TargetPixelErrorCostCurveAtSurfacePose)
     const float radius = 2000.0f;
     const float amp = 60.0f, freq = 6.0f; // the default planet relief
     const float finalAlt = 150.0f;        // a realistic sculpt / inspection distance
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, 20000.0f);
     const uint32_t cap = kSphereBaseDepth + kMaxDecodeSubdiv;
 
     struct Row
@@ -939,7 +924,7 @@ TEST_F(CBTSphereDomainTest, TargetPixelErrorCostCurveAtSurfacePose)
         uint32_t Live;
         double MinEdge, MedEdge, MaxEdge;
         uint32_t MaxNumSubdiv;
-        int Overflow;
+        int64_t RefusedNeed; // the refused split need summed over every update
         uint32_t Bad;
     };
     std::vector<Row> rows;
@@ -950,28 +935,23 @@ TEST_F(CBTSphereDomainTest, TargetPixelErrorCostCurveAtSurfacePose)
         ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
         ASSERT_TRUE(instance.InitializeRoots(kDomainSpherical));
 
-        CBTFrameParams p = SphereParams(radius, amp, freq);
-        p.PlanetParams[3] = 3.0f; // octaves (the default)
-        p.Screen[0] = 1600.0f;
-        p.Screen[1] = 900.0f;
-        p.Screen[2] = tpe;        // split threshold
-        p.Screen[3] = tpe * 0.5f; // merge threshold (the shipped hysteresis band)
-        p.TerrainOrigin[2] = static_cast<float>(cap);
+        CBTFrameParams p{};
+        WritePlanet(p, {radius, amp, freq, 3u}); // octaves 3, one below the shipped 4
 
         CBTClassifyDesc classify{};
         classify.Mode = kClassifyScreenSpace;
         classify.TargetDepth = cap;
 
         constexpr uint32_t kFrames = 180u;
+        int64_t refusedNeed = 0;
         for (uint32_t f = 0; f < kFrames; ++f)
         {
             const float alt = std::max(finalAlt, 300.0f * std::pow(0.95f, static_cast<float>(f)));
-            const Vector3 eye(0.0f, 0.0f, -(radius + alt));
-            const Matrix4x4 vp =
-                proj * MakeLookAtLH(eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f));
-            std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-            p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+            // tpe is the split threshold; the merge threshold is half of it (the shipped hysteresis band).
+            WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(radius + alt)), Vector3(0.0f, 0.0f, 0.0f),
+                                 Vector3(0.0f, 1.0f, 0.0f), 1.2f, 0.05f, 20000.0f, tpe, cap});
             RunFrame(instance, classify, p, f);
+            refusedNeed += instance.ReadWorkQueueCounter(kWQSplitRefusedNeed);
         }
 
         const auto heap = instance.DebugReadWords(CBTBinding::HeapID, kDefaultBisectorPoolSize * 2u);
@@ -987,11 +967,9 @@ TEST_F(CBTSphereDomainTest, TargetPixelErrorCostCurveAtSurfacePose)
             const uint64_t hid =
                 static_cast<uint64_t>(heap[slot * 2u]) | (static_cast<uint64_t>(heap[slot * 2u + 1u]) << 32);
             maxND = std::max(maxND, HeapDepth(hid) - kSphereBaseDepth);
-            double c0[3], c2[3];
-            ReadCornerWorld(verts, slot, 0u, c0);
-            ReadCornerWorld(verts, slot, 2u, c2); // the LEB split edge is (c0,c2)
-            const double dx = c0[0] - c2[0], dy = c0[1] - c2[1], dz = c0[2] - c2[2];
-            edges.push_back(std::sqrt(dx * dx + dy * dy + dz * dz));
+            const GameEngine::Mathematics::WorldPosition c0 = ReadCornerWorld(verts, slot, 0u);
+            const GameEngine::Mathematics::WorldPosition c2 = ReadCornerWorld(verts, slot, 2u); // the LEB split edge
+            edges.push_back(c0.ExactOffsetFrom(c2).Length());
             ++live;
         }
         std::sort(edges.begin(), edges.end());
@@ -1004,14 +982,14 @@ TEST_F(CBTSphereDomainTest, TargetPixelErrorCostCurveAtSurfacePose)
         row.MedEdge = edges.empty() ? 0.0 : edges[edges.size() / 2u];
         row.MaxEdge = edges.empty() ? 0.0 : edges.back();
         row.MaxNumSubdiv = maxND;
-        row.Overflow = instance.ReadWorkQueueCounter(kWQOverflowCounter);
+        row.RefusedNeed = refusedNeed;
         row.Bad = CountNonConformingEdges(tris);
         rows.push_back(row);
 
         std::printf("[tpe-cost] R=2000 alt=%.0fm TPE=%.1f -> live=%u (%.1f%% of pool) minEdge=%.2fm "
-                    "medEdge=%.2fm maxEdge=%.1fm maxNumSubdiv=%u overflow=%d nonConforming=%u\n",
+                    "medEdge=%.2fm maxEdge=%.1fm maxNumSubdiv=%u refusedNeed=%lld nonConforming=%u\n",
                     finalAlt, tpe, live, 100.0 * static_cast<double>(live) / kDefaultBisectorPoolSize,
-                    row.MinEdge, row.MedEdge, row.MaxEdge, maxND, row.Overflow, row.Bad);
+                    row.MinEdge, row.MedEdge, row.MaxEdge, maxND, static_cast<long long>(row.RefusedNeed), row.Bad);
 
         EXPECT_EQ(row.Bad, 0u) << "cross-face T-junction at TPE=" << tpe << " (conformity must hold under any load)";
         EXPECT_EQ(instance.ReadValidationErrorCount(), 0u) << "validation error at TPE=" << tpe;
@@ -1030,8 +1008,8 @@ TEST_F(CBTSphereDomainTest, TargetPixelErrorCostCurveAtSurfacePose)
     // Coarse TPE un-saturates the surface pose and drops ~no splits — the frozen floor is gone.
     EXPECT_LT(coarse.Live, kDefaultBisectorPoolSize * 4u / 5u)
         << "TPE 16 still saturates the pool at 150 m — the demand fix did not un-freeze the surface pose";
-    EXPECT_LT(coarse.Overflow, static_cast<int>(kDefaultBisectorPoolSize))
-        << "TPE 16 still drops splits steadily — the visibility/area demand cure is ineffective";
+    EXPECT_LT(coarse.RefusedNeed, static_cast<int64_t>(kDefaultBisectorPoolSize))
+        << "TPE 16 still refuses splits steadily — the visibility/area demand cure is ineffective";
     // The median facet is metres (not the ~33 m frozen floor) at every TPE, and conformity holds.
     for (const Row& r : rows)
     {
@@ -1043,10 +1021,10 @@ TEST_F(CBTSphereDomainTest, TargetPixelErrorCostCurveAtSurfacePose)
     EXPECT_LT(finest.MinEdge, coarse.MinEdge * 0.6)
         << "the minimum facet does not get finer with TPE — detail is still pool-frozen, not TPE-bound";
     std::printf("[tpe-cost] CONCLUSION (post reference-parity demand fix): surface pose no longer "
-                "pool-frozen — TPE 16 un-saturates (%.1f%%, overflow %d) and median facet is %.2f m "
+                "pool-frozen — TPE 16 un-saturates (%.1f%%, refused need %lld) and median facet is %.2f m "
                 "(was ~33 m frozen); min facet tracks TPE (%.2f m @2 vs %.2f m @16).\n",
-                100.0 * static_cast<double>(coarse.Live) / kDefaultBisectorPoolSize, coarse.Overflow,
-                coarse.MedEdge, finest.MinEdge, coarse.MinEdge);
+                100.0 * static_cast<double>(coarse.Live) / kDefaultBisectorPoolSize,
+                static_cast<long long>(coarse.RefusedNeed), coarse.MedEdge, finest.MinEdge, coarse.MinEdge);
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,11 +1062,9 @@ PoolScan ScanLivePool(CBTInstance& instance)
         const uint64_t hid =
             static_cast<uint64_t>(heap[slot * 2u]) | (static_cast<uint64_t>(heap[slot * 2u + 1u]) << 32);
         s.MaxNumSubdiv = std::max(s.MaxNumSubdiv, HeapDepth(hid) - kSphereBaseDepth);
-        double c0[3], c2[3];
-        ReadCornerWorld(verts, slot, 0u, c0);
-        ReadCornerWorld(verts, slot, 2u, c2); // the LEB split edge is (c0,c2)
-        const double dx = c0[0] - c2[0], dy = c0[1] - c2[1], dz = c0[2] - c2[2];
-        const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const GameEngine::Mathematics::WorldPosition c0 = ReadCornerWorld(verts, slot, 0u);
+        const GameEngine::Mathematics::WorldPosition c2 = ReadCornerWorld(verts, slot, 2u); // the LEB split edge
+        const double len = c0.ExactOffsetFrom(c2).Length();
         ++s.Live; // occupancy counts every live slot
         // Skip just-split bisectors whose CurrentVertex is still zero (edge == 0) — VertexEval has
         // not run on them yet, so they are unevaluated transients, not real geometry. Including them
@@ -1121,19 +1097,15 @@ PoolScan ScanNearPatch(CBTInstance& instance, const std::array<double, 3>& cente
     {
         if (heap[slot * 2u] == 0u && heap[slot * 2u + 1u] == 0u)
             continue;
-        double c0[3], c2[3];
-        ReadCornerWorld(verts, slot, 0u, c0);
-        ReadCornerWorld(verts, slot, 2u, c2); // the LEB split edge is (c0,c2)
-        const double mx = 0.5 * (c0[0] + c2[0]);
-        const double my = 0.5 * (c0[1] + c2[1]);
-        const double mz = 0.5 * (c0[2] + c2[2]);
+        const GameEngine::Mathematics::WorldPosition c0 = ReadCornerWorld(verts, slot, 0u);
+        const GameEngine::Mathematics::WorldPosition c2 = ReadCornerWorld(verts, slot, 2u); // the LEB split edge
+        const double mx = 0.5 * (c0.X + c2.X);
+        const double my = 0.5 * (c0.Y + c2.Y);
+        const double mz = 0.5 * (c0.Z + c2.Z);
         const double dx = mx - center[0], dy = my - center[1], dz = mz - center[2];
         if (dx * dx + dy * dy + dz * dz > r2)
             continue;
-        const double ex = c0[0] - c2[0];
-        const double ey = c0[1] - c2[1];
-        const double ez = c0[2] - c2[2];
-        const double len = std::sqrt(ex * ex + ey * ey + ez * ez);
+        const double len = c0.ExactOffsetFrom(c2).Length();
         const uint64_t hid =
             static_cast<uint64_t>(heap[slot * 2u]) | (static_cast<uint64_t>(heap[slot * 2u + 1u]) << 32);
         s.MaxNumSubdiv = std::max(s.MaxNumSubdiv, HeapDepth(hid) - kSphereBaseDepth);
@@ -1163,17 +1135,10 @@ std::vector<DescentRow> CBTSphereDomainTest::RunAltitudeDescent(float radius,
     // The frustum test rejects geometry beyond the far plane, so far must contain the whole planet
     // as seen from orbit: cam sits at radius+startAlt from the centre, the far limb at 2*radius+alt.
     const float farPlane = 3.0f * radius + 2.0f * startAlt;
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, farPlane);
     const uint32_t cap = kSphereBaseDepth + std::min(cfg.CapSubdiv, kMaxDecodeSubdiv);
 
-    CBTFrameParams p = SphereParams(radius, amp, freq);
-    p.PlanetParams[3] = 4.0f; // octaves (the shipped default)
-    p.Screen[0] = 1600.0f;
-    p.Screen[1] = 900.0f;
-    p.Screen[2] = 8.0f; // the shipped default TPE (split threshold px)
-    p.Screen[3] = 4.0f; // merge threshold
-    p.TerrainOrigin[2] = static_cast<float>(cap);
-    ApplyDemandTuning(p, cfg);
+    CBTFrameParams p{};
+    WritePlanet(p, {radius, amp, freq, 4u}); // octaves 4 (the shipped default)
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;
@@ -1188,11 +1153,10 @@ std::vector<DescentRow> CBTSphereDomainTest::RunAltitudeDescent(float radius,
     for (uint32_t f = 0; f < 700u && nextCp < checkpoints.size(); ++f)
     {
         const float alt = std::max(4.0f, startAlt * std::pow(0.97f, static_cast<float>(f)));
-        const Vector3 eye(0.0f, 0.0f, -(radius + alt));
-        const Matrix4x4 vp =
-            proj * MakeLookAtLH(eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f));
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+        // The shipped default TPE (8 px split threshold); the demand tuning reads it.
+        WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(radius + alt)), Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+                             1.2f, 0.05f, farPlane, 8.0f, cap});
+        ApplyDemandTuning(p, cfg);
         RunFrame(instance, classify, p, f);
 
         if (alt <= checkpoints[nextCp])
@@ -1231,28 +1195,19 @@ CostRow CBTSphereDomainTest::RunCostProbe(float radius, float finalAlt, const ch
     const float amp = 60.0f, freq = 6.0f;
     const float startAlt = std::max(300.0f, finalAlt * 2.0f);
     const float farPlane = 3.0f * radius + 2.0f * startAlt;
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, farPlane);
     const uint32_t cap = kSphereBaseDepth + std::min(cfg.CapSubdiv, kMaxDecodeSubdiv);
 
-    CBTFrameParams p = SphereParams(radius, amp, freq);
-    p.PlanetParams[3] = 4.0f;
-    p.Screen[0] = 1600.0f;
-    p.Screen[1] = 900.0f;
-    p.Screen[2] = 8.0f;
-    p.Screen[3] = 4.0f;
-    p.TerrainOrigin[2] = static_cast<float>(cap);
-    ApplyDemandTuning(p, cfg);
+    CBTFrameParams p{};
+    WritePlanet(p, {radius, amp, freq, 4u});
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;
     classify.TargetDepth = cap;
 
     auto poseAt = [&](float alt) {
-        const Vector3 eye(0.0f, 0.0f, -(radius + alt));
-        const Matrix4x4 vp =
-            proj * MakeLookAtLH(eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f));
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+        WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(radius + alt)), Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+                             1.2f, 0.05f, farPlane, 8.0f, cap});
+        ApplyDemandTuning(p, cfg);
     };
 
     // Graded descent startAlt -> finalAlt, timing the tail as the CHANGING-frame cost.
@@ -1382,18 +1337,11 @@ GrazingRow CBTSphereDomainTest::RunGrazingProbe(float radius, float alt, const c
     const float startAlt = std::max(alt * 6.0f, 60.0f);
     const float farPlane = 3.0f * radius + 2.0f * startAlt;
     const float fovY = 1.2f;
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(fovY, 16.0f / 9.0f, 0.05f, farPlane);
     const uint32_t cap = kSphereBaseDepth + std::min(cfg.CapSubdiv, kMaxDecodeSubdiv);
     constexpr float kGrazePitch = 0.03f; // ~1.7 deg below horizontal — a true grazing walk look
 
-    CBTFrameParams p = SphereParams(radius, 0.0f, 5.0f);
-    p.PlanetParams[3] = 4.0f;
-    p.Screen[0] = 1600.0f;
-    p.Screen[1] = 900.0f;
-    p.Screen[2] = 8.0f;
-    p.Screen[3] = 4.0f;
-    p.TerrainOrigin[2] = static_cast<float>(cap);
-    ApplyDemandTuning(p, cfg);
+    CBTFrameParams p{};
+    WritePlanet(p, {radius, 0.0f, 5.0f, 4u});
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;
@@ -1407,9 +1355,8 @@ GrazingRow CBTSphereDomainTest::RunGrazingProbe(float radius, float alt, const c
 
     auto poseAt = [&](float a) {
         const Vector3 eye(0.0f, 0.0f, -(radius + a));
-        const Matrix4x4 vp = proj * MakeLookAtLH(eye, eye + dirCenter, upLocal);
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+        WriteCameraFrame(p, {eye, eye + dirCenter, upLocal, fovY, 0.05f, farPlane, 8.0f, cap});
+        ApplyDemandTuning(p, cfg);
     };
 
     // Graded descent startAlt -> alt (a cold grazing close-up mis-saturates breadth-first), then hold.
@@ -1485,16 +1432,11 @@ RotationRow CBTSphereDomainTest::RunRotationChurn(float radius, float alt, const
 
     const float startAlt = std::max(alt * 6.0f, 60.0f);
     const float farPlane = 3.0f * radius + 2.0f * startAlt;
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, farPlane);
     const uint32_t cap = kSphereBaseDepth + std::min(cfg.CapSubdiv, kMaxDecodeSubdiv);
     constexpr float kGrazePitch = 0.14f;
 
-    CBTFrameParams p = SphereParams(radius, 0.0f, 5.0f);
-    p.PlanetParams[3] = 4.0f;
-    p.Screen[0] = 1600.0f; p.Screen[1] = 900.0f;
-    p.Screen[2] = 8.0f; p.Screen[3] = 4.0f;
-    p.TerrainOrigin[2] = static_cast<float>(cap);
-    ApplyDemandTuning(p, cfg);
+    CBTFrameParams p{};
+    WritePlanet(p, {radius, 0.0f, 5.0f, 4u});
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;
@@ -1506,9 +1448,8 @@ RotationRow CBTSphereDomainTest::RunRotationChurn(float radius, float alt, const
         const Vector3 e(0.0f, 0.0f, -(radius + a));
         const Vector3 t(std::cos(yaw), std::sin(yaw), 0.0f); // tangent rotated about the local up (Z)
         const Vector3 d = (t * std::cos(kGrazePitch) + Vector3(0.0f, 0.0f, 1.0f) * std::sin(kGrazePitch)).Normalize();
-        const Matrix4x4 vp = proj * MakeLookAtLH(e, e + d, upLocal);
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = e.x; p.CameraPos[1] = e.y; p.CameraPos[2] = e.z; p.CameraPos[3] = 1.0f;
+        WriteCameraFrame(p, {e, e + d, upLocal, 1.2f, 0.05f, farPlane, 8.0f, cap});
+        ApplyDemandTuning(p, cfg);
     };
 
     // Graded grazing descent to alt, yaw 0, then hold to converge.
@@ -1549,9 +1490,7 @@ RotationRow CBTSphereDomainTest::RunRotationChurn(float radius, float alt, const
         const float step = std::max(alt * 0.5f, 2.0f) * static_cast<float>(f + 1u);
         const Vector3 e = eye + tFwd * step;
         const Vector3 d = (tFwd * std::cos(kGrazePitch) + Vector3(0.0f, 0.0f, 1.0f) * std::sin(kGrazePitch)).Normalize();
-        const Matrix4x4 vp = proj * MakeLookAtLH(e, e + d, upLocal);
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = e.x; p.CameraPos[1] = e.y; p.CameraPos[2] = e.z; p.CameraPos[3] = 1.0f;
+        WriteCameraFrame(p, {e, e + d, upLocal, 1.2f, 0.05f, farPlane, 8.0f, cap});
         RunFrame(instance, classify, p, kApproach + 300u + f);
         transSplitSum += instance.ReadWorkQueueCounter(kWQSplitCounter);
         transSimpSum += instance.ReadWorkQueueCounter(kWQSimplifyClassCounter);
@@ -1779,10 +1718,8 @@ TEST_F(CBTSphereDomainTest, RotationChurnR20k)
 TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
 {
     using namespace GameEngine::Mathematics;
-    const float radius = 2000.0f;
-    const float amp = 60.0f, freq = 6.0f; // the default planet relief
-    const float finalAlt = 150.0f;        // the shipped sculpt/inspect pose
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, 20000.0f);
+    const float radius = kShippedTestPlanet.RadiusM;
+    const float finalAlt = 150.0f; // the shipped sculpt/inspect pose
     const uint32_t cap = kSphereBaseDepth + kMaxDecodeSubdiv;
     // Surface hit directly under the camera (camera on -Z, looking at the centre): the mean-sphere
     // nadir point. The near disc is measured about it. 100 m per the design's ~100 m near disc.
@@ -1793,7 +1730,8 @@ TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
     // alternating submissions in one wall-clock window — instead of two windows ~4 s apart.
     struct Result
     {
-        PoolScan Near; PoolScan Whole; int Overflow; uint32_t Bad; uint32_t ValErr;
+        // RefusedNeed: the refused split need summed over every update of the arm.
+        PoolScan Near; PoolScan Whole; int64_t RefusedNeed; uint32_t Bad; uint32_t ValErr;
         std::unique_ptr<CBTInstance> Inst; CBTFrameParams Params{}; CBTClassifyDesc Classify{};
     };
     auto converge = [&](bool biasOn) -> Result {
@@ -1803,12 +1741,8 @@ TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
         EXPECT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
         EXPECT_TRUE(instance.InitializeRoots(kDomainSpherical));
 
-        CBTFrameParams p = SphereParams(radius, amp, freq);
-        p.PlanetParams[3] = 4.0f; // octaves (the shipped default)
-        p.Screen[0] = 1600.0f; p.Screen[1] = 900.0f;
-        p.Screen[2] = 8.0f;    // the shipped default TPE (split threshold px)
-        p.Screen[3] = 4.0f;    // merge threshold
-        p.TerrainOrigin[2] = static_cast<float>(cap);
+        CBTFrameParams p{};
+        WritePlanet(p, kShippedTestPlanet);
         if (biasOn)
         {
             // Radii calibrated to this pose: the 100 m near disc (camera distance 150-180 m) sits
@@ -1826,11 +1760,9 @@ TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
         classify.TargetDepth = cap;
 
         auto poseAt = [&](float alt) {
-            const Vector3 eye(0.0f, 0.0f, -(radius + alt));
-            const Matrix4x4 vp =
-                proj * MakeLookAtLH(eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f));
-            std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-            p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+            // The shipped default TPE: an 8 px split threshold.
+            WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(radius + alt)), Vector3(0.0f, 0.0f, 0.0f),
+                                 Vector3(0.0f, 1.0f, 0.0f), 1.2f, 0.05f, 20000.0f, 8.0f, cap});
         };
 
         // Graded descent 300 -> 150 m (a cold close-up mis-saturates before it can grade), then hold
@@ -1840,14 +1772,17 @@ TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
         {
             poseAt(std::max(finalAlt, 300.0f * std::pow(0.96f, static_cast<float>(f))));
             RunFrame(instance, classify, p, f);
+            result.RefusedNeed += instance.ReadWorkQueueCounter(kWQSplitRefusedNeed);
         }
         poseAt(finalAlt);
         for (uint32_t f = 0; f < 64u; ++f)
+        {
             RunFrame(instance, classify, p, kDescend + f);
+            result.RefusedNeed += instance.ReadWorkQueueCounter(kWQSplitRefusedNeed);
+        }
 
         result.Near = ScanNearPatch(instance, nadir, kNearDiscM);
         result.Whole = ScanLivePool(instance);
-        result.Overflow = instance.ReadWorkQueueCounter(kWQOverflowCounter);
         const std::vector<CubeTri> tris = ReadLiveCubeTris(instance, kDefaultBisectorPoolSize);
         result.Bad = CountNonConformingEdges(tris);
         result.ValErr = instance.ReadValidationErrorCount();
@@ -1900,14 +1835,14 @@ TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
     }
 
     std::printf("[view-priority] OFF near(<%.0fm): live=%u medEdge=%.2fm maxND=%u | whole live=%u "
-                "(%.1f%%) medEdge=%.2fm overflow=%d nonConf=%u | quiescentMinMs=%.3f\n",
+                "(%.1f%%) medEdge=%.2fm refusedNeed=%lld nonConf=%u | quiescentMinMs=%.3f\n",
                 kNearDiscM, off.Near.Live, off.Near.MedEdge, off.Near.MaxNumSubdiv, off.Whole.Live,
-                100.0 * off.Whole.Live / kDefaultBisectorPoolSize, off.Whole.MedEdge, off.Overflow,
+                100.0 * off.Whole.Live / kDefaultBisectorPoolSize, off.Whole.MedEdge, static_cast<long long>(off.RefusedNeed),
                 off.Bad, offQuiescentMinMs);
     std::printf("[view-priority] ON  near(<%.0fm): live=%u medEdge=%.2fm maxND=%u | whole live=%u "
-                "(%.1f%%) medEdge=%.2fm overflow=%d nonConf=%u | quiescentMinMs=%.3f\n",
+                "(%.1f%%) medEdge=%.2fm refusedNeed=%lld nonConf=%u | quiescentMinMs=%.3f\n",
                 kNearDiscM, on.Near.Live, on.Near.MedEdge, on.Near.MaxNumSubdiv, on.Whole.Live,
-                100.0 * on.Whole.Live / kDefaultBisectorPoolSize, on.Whole.MedEdge, on.Overflow,
+                100.0 * on.Whole.Live / kDefaultBisectorPoolSize, on.Whole.MedEdge, static_cast<long long>(on.RefusedNeed),
                 on.Bad, onQuiescentMinMs);
 
     // The near disc must hold enough facets to make the median meaningful, both ways.
@@ -1935,11 +1870,11 @@ TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
     EXPECT_LT(on.Whole.Live, kDefaultBisectorPoolSize * 3u / 4u)
         << "the near-bias re-saturated the un-saturated pose";
     // S2 is neutral at an un-saturated pool (its ramp never engages): the whole-pool median and the
-    // dropped-split count match ON vs OFF within noise, so the bias neither helps nor harms here.
+    // refused split need match ON vs OFF within noise, so the bias neither helps nor harms here.
     EXPECT_NEAR(on.Whole.MedEdge, off.Whole.MedEdge, 0.5)
         << "near-bias changed the whole-pool median at an un-saturated pose (ramp wrongly engaged)";
-    EXPECT_LE(on.Overflow, static_cast<int>(off.Overflow * 1.2 + 200000))
-        << "view-priority raised dropped-split overflow meaningfully (gate 2 failed)";
+    EXPECT_LE(on.RefusedNeed, static_cast<int64_t>(off.RefusedNeed * 1.2 + 200000))
+        << "view-priority raised the refused split need meaningfully (gate 2 failed)";
     // Gate 4 — quiescent CBT.Update cost within noise of the OFF baseline (the added Classify work
     // is negligible next to the whole-pool sweep kernels). Loose bound: even paired min-of-N is noisy
     // on this shared box, so this only catches a gross regression (healthy paired ratio ~1.0, a real
@@ -1957,10 +1892,8 @@ TEST_F(CBTSphereDomainTest, ViewPriorityNearPatchAtSurfacePose)
 TEST_F(CBTSphereDomainTest, ViewPriorityUnsaturatedIsUnchanged)
 {
     using namespace GameEngine::Mathematics;
-    const float radius = 2000.0f;
-    const float amp = 60.0f, freq = 6.0f;
+    const float radius = kShippedTestPlanet.RadiusM;
     const float holdAlt = 4000.0f; // ~33% occupancy on R=2000 — well below the contention ramp floor
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, 40000.0f);
     const uint32_t cap = kSphereBaseDepth + kMaxDecodeSubdiv;
 
     auto converge = [&](bool biasOn) -> PoolScan {
@@ -1968,11 +1901,8 @@ TEST_F(CBTSphereDomainTest, ViewPriorityUnsaturatedIsUnchanged)
         EXPECT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
         EXPECT_TRUE(instance.InitializeRoots(kDomainSpherical));
 
-        CBTFrameParams p = SphereParams(radius, amp, freq);
-        p.PlanetParams[3] = 4.0f;
-        p.Screen[0] = 1600.0f; p.Screen[1] = 900.0f;
-        p.Screen[2] = 8.0f; p.Screen[3] = 4.0f;
-        p.TerrainOrigin[2] = static_cast<float>(cap);
+        CBTFrameParams p{};
+        WritePlanet(p, kShippedTestPlanet);
         if (biasOn)
         {
             p.NearBias[0] = 1.0f;   // enabled — but the occupancy gate keeps it inert at 33%
@@ -1986,11 +1916,8 @@ TEST_F(CBTSphereDomainTest, ViewPriorityUnsaturatedIsUnchanged)
         classify.TargetDepth = cap;
 
         auto poseAt = [&](float alt) {
-            const Vector3 eye(0.0f, 0.0f, -(radius + alt));
-            const Matrix4x4 vp =
-                proj * MakeLookAtLH(eye, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f));
-            std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-            p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+            WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(radius + alt)), Vector3(0.0f, 0.0f, 0.0f),
+                                 Vector3(0.0f, 1.0f, 0.0f), 1.2f, 0.05f, 40000.0f, 8.0f, cap});
         };
 
         // Graded descent 8000 -> 4000 m; occupancy stays below the ramp floor throughout, so the
@@ -2166,8 +2093,8 @@ TEST_F(CBTSphereDomainTest, EarthWalkingPoseFacetFloorPinnedByDecodeCap)
 
     const uint32_t cap = kSphereBaseDepth + capSub;
     const float radiusF = static_cast<float>(kEarthR);
-    CBTFrameParams p = SphereParams(radiusF, 0.0f, 5.0f); // clean sphere (relief 0), like the grazing probes
-    p.PlanetParams[3] = 4.0f;
+    CBTFrameParams p{};
+    WritePlanet(p, {radiusF, 0.0f, 5.0f, 4u}); // clean sphere (relief 0), like the grazing probes
     p.Screen[0] = 1600.0f;
     p.Screen[1] = 900.0f;
     p.Screen[2] = 8.0f;
@@ -2198,7 +2125,7 @@ TEST_F(CBTSphereDomainTest, EarthWalkingPoseFacetFloorPinnedByDecodeCap)
         const Vector3 eyeRel(0.0f, 0.0f, static_cast<float>(eyeZ - originZ)); // small: fp32-precise
         const Matrix4x4 vp = proj * MakeLookAtLH(eyeRel, eyeRel + dirCenter, upLocal);
         std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = 0.0f; // PLANET-CENTER space (horizon cull wants true radii)
+        p.CameraPos[0] = 0.0f; // world space; this test's planet is at the origin
         p.CameraPos[1] = 0.0f;
         p.CameraPos[2] = static_cast<float>(eyeZ);
         p.CameraPos[3] = 1.0f;
@@ -2280,8 +2207,8 @@ TEST_F(CBTSphereDomainTest, EarthWalkingPoseDeepDecodeClearsWalkingBar)
 
     const uint32_t cap = kSphereBaseDepth + capSub;
     const float radiusF = static_cast<float>(kEarthR);
-    CBTFrameParams p = SphereParams(radiusF, 0.0f, 5.0f); // clean sphere (relief 0), as the OFF twin
-    p.PlanetParams[3] = 4.0f;
+    CBTFrameParams p{};
+    WritePlanet(p, {radiusF, 0.0f, 5.0f, 4u}); // clean sphere (relief 0), as the OFF twin
     p.Screen[0] = 1600.0f;
     p.Screen[1] = 900.0f;
     p.Screen[2] = 8.0f;
@@ -2310,7 +2237,7 @@ TEST_F(CBTSphereDomainTest, EarthWalkingPoseDeepDecodeClearsWalkingBar)
         const Vector3 eyeRel(0.0f, 0.0f, static_cast<float>(eyeZ - originZ)); // small: fp32-precise
         const Matrix4x4 vp = proj * MakeLookAtLH(eyeRel, eyeRel + dirCenter, upLocal);
         std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = 0.0f; // PLANET-CENTER space (horizon cull wants true radii)
+        p.CameraPos[0] = 0.0f; // world space; this test's planet is at the origin
         p.CameraPos[1] = 0.0f;
         p.CameraPos[2] = static_cast<float>(eyeZ);
         p.CameraPos[3] = 1.0f;
@@ -2349,9 +2276,11 @@ TEST_F(CBTSphereDomainTest, EarthWalkingPoseDeepDecodeClearsWalkingBar)
     // (min under the shared box's noise, the RunCostProbe convention).
     CBTClassifyDesc quiescent = classify;
     quiescent.GateVertexEval = 1u;
-    const CBTTessellationStats statsBefore = instance.ReadTessellationStats();
     double quiesMinMs = 1e30, quiesSumMs = 0.0;
     constexpr uint32_t kTimed = 30u;
+    // The refused split need over the timed window: the approach refuses splits while it converges at a
+    // 50-level descent, but the converged pose must refuse none.
+    int64_t refusedQuiescent = 0;
     for (uint32_t f = 0; f < kTimed; ++f)
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -2360,22 +2289,19 @@ TEST_F(CBTSphereDomainTest, EarthWalkingPoseDeepDecodeClearsWalkingBar)
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         quiesMinMs = std::min(quiesMinMs, ms);
         quiesSumMs += ms;
+        refusedQuiescent += instance.ReadWorkQueueCounter(kWQSplitRefusedNeed);
     }
     const CBTTessellationStats stats = instance.ReadTessellationStats();
-    // Steady-state dropped splits over the timed window (cumulative overflow includes the
-    // approach's convergence churn, which is expected at a 50-level descent; what must be
-    // ~0 is the converged pose's rate — the RunCostProbe DroppedOverQuiescent convention).
-    const int overflowQuiescent = stats.OverflowTotal - statsBefore.OverflowTotal;
 
     std::printf("[earth-pose-deep] R=%.4g alt=%.1fm cap(sd=%u,floor=%.3fm) live=%u occ=%.1f%% "
                 "feetMed=%.3fm feetMin=%.3fm feetMaxND=%u aheadMed=%.3fm wholeMed=%.3fm "
-                "maxND=%u nonConf=%u overflowTotal=%d overflowQuiescent=%d "
+                "maxND=%u nonConf=%u overflowTotal=%d refusedQuiescent=%lld "
                 "quiescentMs(min)=%.3f (mean %.3f)\n",
                 kEarthR, kAlt, capSub, capFloor, whole.Live, occ, feet.MedEdge, feet.MinEdge,
                 feet.MaxNumSubdiv, ahead.MedEdge, whole.MedEdge, whole.MaxNumSubdiv, bad,
-                stats.OverflowTotal, overflowQuiescent, quiesMinMs, quiesSumMs / kTimed);
-    EXPECT_EQ(overflowQuiescent, 0)
-        << "converged Earth walking pose still drops splits — demand not screen-bounded at "
+                stats.OverflowTotal, static_cast<long long>(refusedQuiescent), quiesMinMs, quiesSumMs / kTimed);
+    EXPECT_EQ(refusedQuiescent, 0)
+        << "converged Earth walking pose still refuses splits — demand not screen-bounded at "
            "the deep cap";
 
     // THE PRODUCT GATE: sub-half-metre facets under the feet at Earth radius (was 12.15 m).

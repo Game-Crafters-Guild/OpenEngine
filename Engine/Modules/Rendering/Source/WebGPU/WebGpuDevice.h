@@ -13,9 +13,11 @@
 // the capability struct, so the compatibility renderer profile never asks.
 
 #include "Rendering/Core/CommandList.h"
+#include "GenerationalVector/GenerationalVector.hpp"
 #include "WebGpuQueryPool.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/WebGpuPushConstantRing.h"
+#include "Types/Types.h"
 
 #include <webgpu/webgpu.h>
 
@@ -26,7 +28,6 @@
 #include <functional>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -275,9 +276,7 @@ class WebGpuDevice : public IDevice
     TextureHandle GetCurrentSwapchainImageHandle() override;
     TextureFormat GetSwapchainTextureFormat() const override;
 
-    // Managers: WebGPU tracks resource hazards itself and has no query-pool
-    // wiring in this slice.
-    ResourceManager* GetResourceManager() override { return nullptr; }
+    // GPU timestamp queries; null when the adapter has no timestamp queries.
     IQueryPool* GetQueryPool() override { return m_QueryPool.get(); }
 
     // Texture introspection
@@ -413,6 +412,9 @@ class WebGpuDevice : public IDevice
 
     static void OnUncapturedError(WGPUDevice const* device, WGPUErrorType type, WGPUStringView message,
                                   void* userdata1, void* userdata2);
+    // The errors that OnUncapturedError received on this thread. wgpu-native reports an error inside the
+    // call that caused it, so CreateShaderModule refuses a module when this count changes during its call.
+    static inline thread_local uint64_t s_UncapturedErrorsOnThisThread = 0;
     static void OnDeviceLost(WGPUDevice const* device, WGPUDeviceLostReason reason, WGPUStringView message,
                              void* userdata1, void* userdata2);
 
@@ -453,7 +455,8 @@ class WebGpuDevice : public IDevice
     GenerationalVector<WebGpuTextureView> m_TextureViews;
     GenerationalVector<WebGpuSampler> m_Samplers;
     GenerationalVector<WebGpuPipeline> m_Pipelines;
-    GenerationalVector<WebGpuDescriptorSet> m_DescriptorSets;
+    // 32-bit generation so transient descriptor sets reuse slots across long sessions.
+    ::GenerationalVector::GenerationalVector<WebGpuDescriptorSet> m_DescriptorSets;
 
     // Transient descriptor sets, bucketed by the frame slot they were created
     // in. BeginFrame destroys the current slot's bucket — those sets are
@@ -463,7 +466,7 @@ class WebGpuDevice : public IDevice
     std::array<std::vector<DescriptorSetHandle>, kFramesInFlight> m_TransientDescriptorSets;
 
     // Interned engine layout id -> bind-group layout (+1 each).
-    std::unordered_map<uint32_t, WGPUBindGroupLayout> m_BindGroupLayouts;
+    FastHashMap<uint32_t, WGPUBindGroupLayout> m_BindGroupLayouts;
 
     // Push-constant emulation objects (owned, +1 each; browser path).
     WGPUBindGroupLayout m_EmptyBindGroupLayout = nullptr;

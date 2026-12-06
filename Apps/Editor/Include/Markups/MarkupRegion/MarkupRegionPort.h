@@ -3,7 +3,6 @@
 #include "Components/Markup/Markup.h"
 #include "Components/Transform.h"
 #include "ECS/ECS.h"
-#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Spline/SplineTypes.h"
@@ -28,9 +27,17 @@ namespace GameEngine::Editor
 // parameters, writing its outline and members, and the region parts of the answers. Each
 // reader returns the refusal text, naming the fix, or nullopt.
 
+// A region's outline on the ground: [x, z] knots in meters from Frame. ReadRegionOutline sets Frame to the
+// origin of the first knot's sector, so each knot it reads keeps its place far from the world origin.
+struct RegionOutline
+{
+    Mathematics::WorldPosition Frame{};
+    std::vector<Mathematics::Vector2> Knots;
+};
+
 // `outline`: 3 to 256 [x, z] (or [x, y, z], y ignored) points in world meters, in order
-// around the area, no two edges crossing, enclosing an area.
-std::optional<std::string> ReadRegionOutline(const nlohmann::json& value, std::vector<Mathematics::Vector2>& out);
+// around the area, no two edges crossing, enclosing an area. The numbers are read in double.
+std::optional<std::string> ReadRegionOutline(const nlohmann::json& value, RegionOutline& out);
 // `type`: "linear" (the knots drawn exactly) or "smooth" (Catmull-Rom).
 std::optional<std::string> ReadRegionType(const nlohmann::json& value, Spline::SplineType& out);
 // A region's height range, in meters (MarkupRegion::ExtrudeHeight).
@@ -48,29 +55,26 @@ std::optional<std::string> ReadRegionMembers(const ECS::World& world, ECS::Entit
                                              const nlohmann::json& value,
                                              std::vector<Components::MarkupRegionMember>& out);
 // `exclusions`: polygons, each an outline as ReadRegionOutline reads one.
-std::optional<std::string> ReadExclusions(const nlohmann::json& value,
-                                          std::vector<std::vector<Mathematics::Vector2>>& out);
+std::optional<std::string> ReadExclusions(const nlohmann::json& value, std::vector<RegionOutline>& out);
 
-// Where a new region over `knots` (world x, z) stands: at their label point
-// (MarkupECS::RegionLabelPoint) at height `groundY` (the ground there, so the drape's conform rays,
-// which start a fixed height above the outline, find the ground), unrotated and unscaled in the
-// world, its local transform relative to a parent placed by `parentWorld` (the identity for a root).
+// Where a new region over `outline` stands: at its label point (MarkupECS::RegionLabelPoint), at the ground
+// height `groundY` (the drape's conform rays start a fixed height above the outline), unrotated and unscaled,
+// its local transform relative to a parent at the world pose `parent` (null for a root).
 struct RegionPlacement
 {
     Components::Transform Local;
     Components::WorldTransform World;
 };
-RegionPlacement NewRegionPlacement(std::span<const Mathematics::Vector2> knots,
-                                   const Mathematics::Matrix4x4& parentWorld, float32 groundY);
-// Makes `entity`, placed by `transform` (local) and `worldMatrix`, a region: its closed spline
-// of `type` holds `knots` (world x, z) entity-local, knot radius 0, and its MarkupRegion has
-// `extrudeHeight` and no members. The entity's WorldTransform is set to `worldMatrix`, so the
-// area reads right before the next transform pass.
-void AddRegionParts(ECS::World& world, ECS::EntityHandle entity, const Mathematics::Matrix4x4& worldMatrix,
-                    std::span<const Mathematics::Vector2> knots, Spline::SplineType type, float32 extrudeHeight);
-// Replaces the region's knots with `knots` (world x, z) placed by its current placement, and
-// its type when `type` is set; empty `knots` keeps the knots. The entity stays where it is.
-void RewriteRegionOutline(ECS::World& world, ECS::EntityHandle region, std::span<const Mathematics::Vector2> knots,
+RegionPlacement NewRegionPlacement(const RegionOutline& outline, const Components::WorldTransform* parent,
+                                   float64 groundY);
+// Makes `entity`, placed at the world pose `placement`, a region: a closed spline of `type` through the knots
+// of `outline`, entity-local, knot radius 0, and a MarkupRegion of `extrudeHeight` with no members. The
+// WorldTransform is set to `placement`, so the area reads right before the next transform pass.
+void AddRegionParts(ECS::World& world, ECS::EntityHandle entity, const Components::WorldTransform& placement,
+                    const RegionOutline& outline, Spline::SplineType type, float32 extrudeHeight);
+// Replaces the region's knots with the knots of `outline` placed by its current pose, and its
+// type when `type` is set; an outline with no knots keeps the knots. The entity stays where it is.
+void RewriteRegionOutline(ECS::World& world, ECS::EntityHandle region, const RegionOutline& outline,
                           std::optional<Spline::SplineType> type);
 // Writes `members` as the region's member list (at most kMaxRegionMembers).
 void SetRegionMembers(ECS::World& world, ECS::EntityHandle region,
@@ -80,7 +84,7 @@ void SetRegionMembers(ECS::World& world, ECS::EntityHandle region,
 // clamped to the region's range. None for anything but a box (a sphere has no corners to keep).
 struct BoxRegionShape
 {
-    std::vector<Mathematics::Vector2> Knots;
+    RegionOutline Outline;
     float32 ExtrudeHeight = 0.0f;
 };
 std::optional<BoxRegionShape> BoxAsRegion(const ECS::World& world, ECS::EntityHandle entity);
@@ -89,14 +93,18 @@ std::optional<BoxRegionShape> BoxAsRegion(const ECS::World& world, ECS::EntityHa
 // while its outline is not a ring.
 struct RegionExtent
 {
-    Mathematics::Vector3 Center{}; // the label point at the entity's height
+    Mathematics::WorldPosition Center{}; // the label point at the entity's height
     float32 Radius = 0.0f;         // of the circle around Center holding the ring
 };
 std::optional<RegionExtent> ReadRegionExtent(const ECS::World& world, ECS::EntityHandle region);
 
-// The matrix that places the entity in the world: its WorldTransform, or before the first
-// transform pass its local Transform; the identity for an entity with neither.
-Mathematics::Matrix4x4 MarkupPlacement(const ECS::World& world, ECS::EntityHandle entity);
+// The frame that places the entity in the world: WorldTransform::ToFrame of its MarkupPose.
+Components::WorldTransform::Frame MarkupPlacementFrame(const ECS::World& world, ECS::EntityHandle entity);
+// The exact world pose of the entity: its WorldTransform, or before the first transform pass its local
+// Transform; the identity pose for an entity with neither.
+Components::WorldTransform MarkupPose(const ECS::World& world, ECS::EntityHandle entity);
+// The world pose of a root entity that its local `transform` places.
+Components::WorldTransform RootPose(const Components::Transform& transform);
 
 // markup_get's `shape` for a region: {shape: "region", outline, knots, type, extrudeHeight,
 // area, perimeter, bounds, members}; markup_get adds its groundRange, which reads the display.

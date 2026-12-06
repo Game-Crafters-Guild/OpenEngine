@@ -1,6 +1,7 @@
 // The Tick and PollEventsAndTick contract that external frame drivers rely on: exit stops
 // both without a frame, each call runs one frame, the update may use frame memory, and a frame
-// waits on the CPU only when GE_FRAME_CAP or SetFrameRateCap asks for a limiter.
+// waits on the CPU only when GE_FRAME_CAP, SetFrameRateCap or a paced headless fixed frame rate
+// asks for a limiter.
 
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -89,11 +90,22 @@ private:
     bool m_HadPrevious = false;
 };
 
+// How CountFramesHeldByTheLimiter sets up its application: by default a windowed,
+// variable-step one, as a Player with a window runs.
+struct LimiterRunSetup
+{
+    bool Headless = false;
+    bool HeadlessUnpaced = false;
+    double FixedFps = 0.0; // 0: no fixed frame rate
+};
+
 // Ticks `frames` frames of a non-editor application, as the Player runs, and
 // counts the frames the frame-rate limiter held with a CPU wait. The frames do
 // no work, so a limiter at any ordinary rate holds them. Before the first frame,
 // the application gets each of `frameRateCaps` in order through SetFrameRateCap.
-int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_list<double> frameRateCaps)
+// `deltaTimes`, when given, receives each frame's delta.
+int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_list<double> frameRateCaps,
+                                const LimiterRunSetup& setup = {}, std::vector<double>* deltaTimes = nullptr)
 {
     const fs::path tempRoot = fs::temp_directory_path() / "ge_application_frame_cap_test";
     fs::create_directories(tempRoot / "Assets");
@@ -110,6 +122,8 @@ int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_l
     cfg.WorkspaceDirectory = tempRoot.string();
     cfg.AssetDirectory = "Assets";
     cfg.EnableEditor = false;
+    cfg.Headless = setup.Headless;
+    cfg.HeadlessUnpaced = setup.HeadlessUnpaced;
 
     int held = 0;
     {
@@ -117,11 +131,15 @@ int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_l
         EXPECT_TRUE(app.Initialize());
         for (const double cap : frameRateCaps)
             app.SetFrameRateCap(cap);
+        if (setup.FixedFps > 0.0)
+            app.SetFixedFrameRate(setup.FixedFps);
         for (int frame = 0; frame < frames; ++frame)
         {
             app.Tick();
             if (app.GetLastFramePhaseTimings().SleepMs > 0.0)
                 ++held;
+            if (deltaTimes)
+                deltaTimes->push_back(app.GetDeltaTime());
         }
         app.Shutdown();
     }
@@ -291,4 +309,32 @@ TEST(ApplicationTick, AFrameRateCapHoldsTheFrameUntilRemoved)
         << "SetFrameRateCap(30) must hold frames that do no work";
     EXPECT_EQ(CountFramesHeldByTheLimiter("TickContract.FrameRateCapRemoved", 5, {30.0, 0.0}), 0)
         << "SetFrameRateCap(0) must remove the cap";
+}
+
+// A headless fixed frame rate holds each frame to real time. HeadlessUnpaced
+// removes that wait, and every frame still advances by exactly the fixed step,
+// so an unpaced run steps the same deltas as a paced run of as many frames.
+TEST(ApplicationTick, AnUnpacedHeadlessRunStepsTheFixedDeltaWithoutTheWait)
+{
+    ScopedFrameCapEnv frameCap(nullptr);
+    constexpr int kFrames = 5;
+    constexpr double kFixedFps = 30.0;
+
+    std::vector<double> pacedDeltas;
+    EXPECT_GT(CountFramesHeldByTheLimiter("TickContract.HeadlessPaced", kFrames, {},
+                                          {.Headless = true, .FixedFps = kFixedFps}, &pacedDeltas),
+              0)
+        << "a headless fixed frame rate must hold frames that do no work";
+
+    std::vector<double> unpacedDeltas;
+    EXPECT_EQ(CountFramesHeldByTheLimiter("TickContract.HeadlessUnpaced", kFrames, {},
+                                          {.Headless = true, .HeadlessUnpaced = true, .FixedFps = kFixedFps},
+                                          &unpacedDeltas),
+              0)
+        << "HeadlessUnpaced must not hold a frame";
+
+    ASSERT_EQ(unpacedDeltas.size(), static_cast<size_t>(kFrames));
+    for (const double delta : unpacedDeltas)
+        EXPECT_DOUBLE_EQ(delta, 1.0 / kFixedFps) << "an unpaced frame must advance by the fixed step";
+    EXPECT_EQ(unpacedDeltas, pacedDeltas) << "an unpaced run must step the same deltas as a paced run";
 }

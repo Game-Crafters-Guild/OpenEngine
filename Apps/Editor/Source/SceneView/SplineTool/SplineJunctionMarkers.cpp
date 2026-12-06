@@ -78,7 +78,7 @@ Vector3 FirstMemberForward(const SplineNode& node)
 
 struct GlyphFrame
 {
-    Vector3 Center;
+    GizmoPoint Center;
     // Along the first member's arm, and across it, in the marker's plane; unit length.
     Vector3 Along;
     Vector3 Across;
@@ -226,9 +226,11 @@ void SplineJunctionMarkers::Render(GizmoRenderContext& context, const ECS::World
     const bool lineSmart = constantScreen && smartDistance;
     const float32 thickness = settings.GetKnotThickness();
     const SplineSnapPreview& snap = state.SnapPreview();
+    // The spline network and the snap hold exact world positions: each draws in the view's frame.
+    const GizmoPoint snapPoint = context.ToDrawFrame(snap.Point);
     const float32 snapRadius =
         snap.Target.IsValid()
-            ? MarkerRadius(ComputeSplineScreenScale(context, snap.Point, constantScreen, smartDistance))
+            ? MarkerRadius(ComputeSplineScreenScale(context, snapPoint, constantScreen, smartDistance))
             : 0.0f;
 
     if (const SplineECS::SplineNetwork* network = SplineECS::SplineNetwork::TryGet())
@@ -259,10 +261,11 @@ void SplineJunctionMarkers::Render(GizmoRenderContext& context, const ECS::World
             const Color& color = heightsDiffer ? kHeightsDifferColor : settling ? kAttachColor : kJoinedColor;
             const float32 lineThickness =
                 node.Id == m_HoveredNodeId ? thickness * kEmphasisThicknessScale : thickness;
-            const Vector3 normal = SplineCirclePlaneNormal(context, node.Position);
+            const GizmoPoint center = context.ToDrawFrame(node.Position);
+            const Vector3 normal = SplineCirclePlaneNormal(context, center);
             const float32 radius =
-                MarkerRadius(ComputeSplineScreenScale(context, node.Position, constantScreen, smartDistance));
-            GlyphFrame frame{node.Position, FirstMemberForward(node), {}, radius * kGlyphScale};
+                MarkerRadius(ComputeSplineScreenScale(context, center, constantScreen, smartDistance));
+            GlyphFrame frame{center, FirstMemberForward(node), {}, radius * kGlyphScale};
             frame.Across = Vector3::Cross(normal, frame.Along);
             if (frame.Across.LengthSquared() > 1e-8f)
                 frame.Across = frame.Across * (1.0f / frame.Across.Length());
@@ -279,24 +282,25 @@ void SplineJunctionMarkers::Render(GizmoRenderContext& context, const ECS::World
         return;
     // The snap ring draws with the handles, so the selected spline's band does not dim it.
     GizmoDepthModeScope depthScope(context, GizmoDepthMode::Handle);
-    const Vector3 normal = SplineCirclePlaneNormal(context, snap.Point);
+    const Vector3 normal = SplineCirclePlaneNormal(context, snapPoint);
     const float32 ringThickness = thickness * kEmphasisThicknessScale;
-    DrawThickWireCircle(context, snap.Point, normal, snapRadius, kBackingColor, ringThickness + kBackingExtraThickness,
+    DrawThickWireCircle(context, snapPoint, normal, snapRadius, kBackingColor, ringThickness + kBackingExtraThickness,
                         constantScreen, lineSmart);
-    DrawThickWireCircle(context, snap.Point, normal, snapRadius, kAttachColor, ringThickness, constantScreen,
+    DrawThickWireCircle(context, snapPoint, normal, snapRadius, kAttachColor, ringThickness, constantScreen,
                         lineSmart);
 }
 
-void SplineJunctionMarkers::UpdateHover(const ECS::World& world, const GizmoRay& ray)
+void SplineJunctionMarkers::UpdateHover(const ECS::World& world, const ScenePointerEvent& event)
 {
-    m_HoverRay = ray;
+    m_HoverRay = event.AnchorRay;
+    m_HoverAnchor = event.Anchor;
     m_HasHoverRay = true;
     RefreshHover(world);
 }
 
 void SplineJunctionMarkers::RefreshHover(const ECS::World& world)
 {
-    m_HoveredNodeId = m_HasHoverRay ? Pick(world, m_HoverRay) : 0u;
+    m_HoveredNodeId = m_HasHoverRay ? Pick(world, m_HoverRay, m_HoverAnchor) : 0u;
     const SplineECS::SplineNetwork* network = SplineECS::SplineNetwork::TryGet();
     const SplineNode* node = network ? network->FindNode(world, m_HoveredNodeId) : nullptr;
     if (!node)
@@ -314,7 +318,8 @@ void SplineJunctionMarkers::RefreshHover(const ECS::World& world)
     m_HasHoverText = true;
 }
 
-uint32 SplineJunctionMarkers::Pick(const ECS::World& world, const GizmoRay& ray)
+uint32 SplineJunctionMarkers::Pick(const ECS::World& world, const GizmoRay& ray,
+                                   const Mathematics::WorldPosition& anchor)
 {
     const SplineECS::SplineNetwork* network = SplineECS::SplineNetwork::TryGet();
     if (!network)
@@ -324,9 +329,11 @@ uint32 SplineJunctionMarkers::Pick(const ECS::World& world, const GizmoRay& ray)
     m_PickSpheres.clear();
     for (const SplineNode& node : nodes)
     {
-        const float32 scale = PickScreenScale(ray, node.Position, settings.GetConstantScreenSize(),
+        // The hover ray is an offset from its anchor: the node narrows to the same frame.
+        const Vector3 position = node.Position - anchor;
+        const float32 scale = PickScreenScale(ray, position, settings.GetConstantScreenSize(),
                                               settings.GetSmartDistanceScaling());
-        m_PickSpheres.push_back({node.Position, MarkerRadius(scale)});
+        m_PickSpheres.push_back({position, MarkerRadius(scale)});
     }
     const std::optional<std::size_t> picked = PickNearestGizmoIcon(ray, m_PickSpheres);
     return picked ? nodes[*picked].Id : 0u;

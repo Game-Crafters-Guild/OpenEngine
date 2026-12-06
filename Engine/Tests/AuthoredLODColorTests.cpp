@@ -269,7 +269,6 @@ TEST(AuthoredLODColours, HlodBakesChosenOwnLevelRgbAndAlphaAndSharedLevelBase) {
         Hlod::MergeMember member{};
         member.Source = &mesh; member.ChosenLod = level;
         member.MaterialGuid = GUID::Derive(GUID::Null(), "leaves");
-        member.Transform[0] = member.Transform[5] = member.Transform[10] = member.Transform[15] = 1.0f;
         auto result = Hlod::MergeClusterMembers(std::span(&member, 1));
         ASSERT_EQ(result.Submeshes.size(), 1u);
         EXPECT_EQ(result.Submeshes[0].Color0, level < 2 ? mesh.Color0 : mesh.ExtraLODColor0[level - 1]);
@@ -435,7 +434,7 @@ TEST_F(AuthoredColourGPU, ForcedIndexedLodsFetchPositionUvAndRgbaThroughRealVert
         pass.colorTargetCount = 2; pass.colorTargets[0] = color; pass.colorTargets[1] = position;
         for (int i = 0; i < 2; ++i) {
             pass.clearColor[i] = true; pass.colorStoreOp[i] = RenderPassDesc::StoreOp::Store;
-            std::fill_n(pass.clearColorValue[i], 4, -1.0f);
+            pass.clearColorValue[i] = ColorLinear(-1.0f, -1.0f, -1.0f, -1.0f);
         }
         cmd->BeginRenderPass(pass);
         cmd->SetViewport(0, 0, 16, 1); cmd->SetScissor(0, 0, 16, 1);
@@ -540,10 +539,10 @@ TEST(AuthoredLODColours, OwnVertexStreamSupportIsTheSingleRuleUploadAndTheInspec
 
 // An FBX LOD group stores its levels as node children, and lod_levels only
 // promises to run parallel to that child order. Real exports do write them out
-// of order — the Farmlands trees store LOD1, LOD2, LOD0 — so taking the stored
+// of order — some exported trees store LOD1, LOD2, LOD0 — so taking the stored
 // order as the level order renders a tree that gets denser as it recedes.
 TEST(AuthoredLODOrder, LevelOrderComesFromGroupDataNotChildOrder) {
-    // Child order LOD1, LOD2, LOD0, as the Farmlands trees store it.
+    // Child order LOD1, LOD2, LOD0, as such an exported tree stores it.
     const Vector<uint32> storedOrder{0u, 1u, 2u};
 
     Vector<FbxLodGroupChild> byDistance(3);
@@ -635,23 +634,23 @@ TEST(AuthoredLODOrder, NameOrderedGroupDoesNotInheritSyntheticSwitchDistances) {
 // A multi-material LOD-group node names its submeshes "<node>_<part>", so when
 // the node carries the level tag the tag sits in the middle. Deriving the level
 // order changes WHICH child is the base, which changes that tag — and scenes
-// bind these renderers by name. The game's Lakeside scenes address these trees
-// as "..._LOD1_<part>" because the file stored LOD1 first; the same submesh now
-// imports as "..._LOD0_<part>" and must still resolve, or every leaves entity
+// bind these renderers by name. Scenes address these trees as "..._LOD1_<part>"
+// because the file stored LOD1 first; the same submesh imports as
+// "..._LOD0_<part>" and must still resolve, or every leaves entity
 // silently falls back to submesh 0 and draws bark.
 TEST(AuthoredLODOrder, RenamedBaseSubmeshStillResolvesForNameBoundRenderers) {
     using namespace GameEngine::Components;
-    const std::string_view authored = "SM_Farm_GenTree_A_FullTree_01_LOD1_1"; // as shipped scenes store it
-    const std::string_view imported = "SM_Farm_GenTree_A_FullTree_01_LOD0_1"; // as the fixed import exposes it
+    const std::string_view authored = "Tree_A_01_LOD1_1"; // as a scene stores it
+    const std::string_view imported = "Tree_A_01_LOD0_1"; // as the import exposes it
     EXPECT_EQ(HashMeshName(authored), HashMeshName(imported));
 
     // The part index still separates bark from leaves.
-    EXPECT_NE(HashMeshName(imported), HashMeshName("SM_Farm_GenTree_A_FullTree_01_LOD0_0"));
-    EXPECT_NE(HashMeshName(authored), HashMeshName("SM_Farm_GenTree_A_FullTree_01_LOD1_0"));
+    EXPECT_NE(HashMeshName(imported), HashMeshName("Tree_A_01_LOD0_0"));
+    EXPECT_NE(HashMeshName(authored), HashMeshName("Tree_A_01_LOD1_0"));
 
     // A group already stored in order keeps binding (the Sapling case).
-    EXPECT_EQ(HashMeshName("SM_Farm_GenTree_Sapling_01_LOD0_1"),
-              HashMeshName("SM_Farm_GenTree_Sapling_01_LOD0_1"));
+    EXPECT_EQ(HashMeshName("Sapling_01_LOD0_1"),
+              HashMeshName("Sapling_01_LOD0_1"));
 
     // A TRAILING _LOD<N> is still not folded: these are distinct siblings.
     EXPECT_NE(HashMeshName("Torso"), HashMeshName("Torso_LOD1"));
@@ -660,12 +659,12 @@ TEST(AuthoredLODOrder, RenamedBaseSubmeshStillResolvesForNameBoundRenderers) {
     EXPECT_EQ(HashMeshName("Tree_0"), HashMeshName("tree_0")); // case still folds
 }
 
-// Two of the shipped Farmlands groups (A_Young, B_Young) carry finite percentage
-// thresholds 4 and 2 alongside the same inverted child order, so the distances
-// are usable and agree with the file's mistake. A `_LOD<N>` on a node is what a
-// person typed; the positional thresholds are what the exporter emitted around
-// whatever order it chose. Names therefore win a disagreement, and the distances
-// that lost must not seed switch coverages.
+// Two tree groups of one exported file carry finite percentage thresholds 4 and
+// 2 alongside the same inverted child order, so the distances are usable and
+// agree with the file's mistake. A `_LOD<N>` on a node is what a person typed;
+// the positional thresholds are what the exporter emitted around whatever order
+// it chose. Names therefore win a disagreement, and the distances that lost must
+// not seed switch coverages.
 TEST(AuthoredLODOrder, LevelNamesOutrankSwitchDistancesThatContradictThem) {
     Vector<FbxLodGroupChild> young(3);
     young[0].SwitchDistance = 100.0f; young[0].Name = "Young_LOD1"; // ufbx's synthetic level-0 entry

@@ -100,6 +100,20 @@ TEST(RGTransientPool, StableShapeReachesSteadyStateWithNoGrowthOver1000Frames)
     EXPECT_GT(bytes, 0u);
 }
 
+// A one-texel volume is a 3D image and a one-texel 2D texture is not: the pool never gives one for the other.
+TEST(RGTransientPool, KeepsAOneTexelVolumeApartFromAOneTexel2DTexture)
+{
+    RG_REQUIRE_DEVICE(dev);
+    RGTransientPool pool(dev.get());
+    TextureDesc volume = Tex(1, 1);
+    volume.flags = TextureCreateFlags::Volume;
+    const TextureHandle h0 = pool.AcquireTexture(volume, 0);
+    pool.ReleaseFrame(0);
+    const TextureHandle h1 = pool.AcquireTexture(Tex(1, 1), 1);
+    EXPECT_TRUE(h0.IsValid());
+    EXPECT_NE(h0, h1) << "a 2D texture reused the volume's entry";
+}
+
 TEST(RGTransientPool, EvictsEntriesIdleBeyondMaxIdleFrames)
 {
     RG_REQUIRE_DEVICE(dev);
@@ -330,6 +344,42 @@ TEST(RGResourcePool, DeviceRebuildDropReportsFresh)
     // path skip the arm) and this goes red.
 }
 
+// A buffer's content key is 0 when the pool makes the buffer (first use, realloc, age-out, device rebuild)
+// and holds the set value while frames import the buffer.
+TEST(RGResourcePool, ABufferContentKeyLivesAndDiesWithItsRecord)
+{
+    RG_REQUIRE_DEVICE(dev);
+    RGResourcePool pool(dev.get());
+    constexpr uint64_t kKey = 0x5EEDu;
+    constexpr uint64_t kMaxIdleFrames = 5;
+    pool.GetOrCreateBuffer("View0.Mean", Buf(16), 0);
+    EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), 0u) << "a new buffer holds nothing a writer named";
+    EXPECT_EQ(pool.GetBufferContentKey("Unknown"), 0u);
+
+    pool.SetBufferContentKey("View0.Mean", kKey);
+    for (uint64_t frame = 1; frame <= kMaxIdleFrames + 2; ++frame)
+    {
+        pool.GetOrCreateBuffer("View0.Mean", Buf(16), frame);
+        pool.TickPoolElements(frame, kMaxIdleFrames, /*framesInFlight=*/2);
+    }
+    EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), kKey) << "an imported buffer keeps its key";
+
+    pool.GetOrCreateBuffer("View0.Mean", Buf(32), kMaxIdleFrames + 3);
+    EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), 0u) << "a realloc drops the contents and the key";
+
+    pool.SetBufferContentKey("View0.Mean", kKey);
+    for (uint64_t frame = kMaxIdleFrames + 4; frame <= 3 * kMaxIdleFrames + 4; ++frame)
+        pool.TickPoolElements(frame, kMaxIdleFrames, /*framesInFlight=*/2);
+    ASSERT_EQ(pool.Size(), 0u) << "precondition: the entry aged out";
+    pool.GetOrCreateBuffer("View0.Mean", Buf(32), 3 * kMaxIdleFrames + 5);
+    EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), 0u) << "an aged-out buffer comes back without its key";
+
+    pool.SetBufferContentKey("View0.Mean", kKey);
+    pool.DropAllAfterDeviceRebuild();
+    pool.GetOrCreateBuffer("View0.Mean", Buf(32), 3 * kMaxIdleFrames + 6);
+    EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), 0u) << "a device rebuild drops the key";
+}
+
 TEST(RGResourcePool, StateCarriesAcrossFramesOnReuseAndResetsOnRealloc)
 {
     RG_REQUIRE_DEVICE(dev);
@@ -453,6 +503,47 @@ TEST(RGResourcePool, MipViewsOfAnArrayImageAreCreatedPerMip)
     for (uint32_t mip = 1; mip < 7; ++mip)
         EXPECT_NE(views[mip], views[mip - 1]) << "each mip gets its own view";
     EXPECT_EQ(pool.GetOrCreateMipView(h, 3), views[3]) << "array mip views cache like 2D ones";
+}
+
+// A pass that declares one layer binds a view of that layer only. Each layer gets its own cached
+// view beside the whole-level view, and a realloc releases them with the image.
+TEST(RGResourcePool, LayerViewsOfAnArrayImageAreCachedPerLayerAndDieWithTheImage)
+{
+    RG_REQUIRE_DEVICE(dev);
+    RGResourcePool pool(dev.get());
+    TextureDesc desc = MipChainTex(64, 64, 2);
+    desc.arrayLayers = 4;
+    const TextureHandle h = pool.GetOrCreateTexture("MsmMoments", desc, 0);
+    const TextureViewHandle whole = pool.GetOrCreateMipView(h, 0);
+    ASSERT_TRUE(whole.IsValid());
+
+    std::vector<TextureViewHandle> layerViews;
+    for (uint32_t layer = 0; layer < 4; ++layer)
+    {
+        layerViews.push_back(pool.GetOrCreateMipView(h, 0, layer));
+        ASSERT_TRUE(layerViews.back().IsValid()) << "layer " << layer << " has no view";
+        EXPECT_NE(layerViews.back(), whole) << "a layer view is not the whole-level view";
+    }
+    for (uint32_t layer = 1; layer < 4; ++layer)
+        EXPECT_NE(layerViews[layer], layerViews[layer - 1]) << "each layer gets its own view";
+    EXPECT_EQ(pool.GetOrCreateMipView(h, 0, 2), layerViews[2]) << "a layer view is cached";
+    EXPECT_EQ(pool.GetOrCreateMipView(h, 0), whole) << "the whole-level view keeps its slot";
+    EXPECT_NE(pool.GetOrCreateMipView(h, 1), layerViews[3]) << "the next mip's whole-level view is not a layer view";
+    EXPECT_FALSE(pool.GetOrCreateMipView(h, 0, 4).IsValid()) << "a layer past the array";
+
+    desc.width = 32;
+    const TextureHandle h1 = pool.GetOrCreateTexture("MsmMoments", desc, 1);
+    ASSERT_NE(h1, h);
+    EXPECT_FALSE(pool.GetOrCreateMipView(h, 0, 2).IsValid()) << "the old image's layer views go with it";
+    const TextureViewHandle fresh = pool.GetOrCreateMipView(h1, 0, 2);
+    ASSERT_TRUE(fresh.IsValid());
+    EXPECT_NE(fresh, layerViews[2]) << "the new image gets new layer views";
+
+    // The retire window closes: the old image's six views (two whole levels, four layers) go with it.
+    const size_t destroysBeforeRetire = dev->GetResourcePoolStats().deferredTextureViews;
+    pool.TickPoolElements(/*frame=*/3, /*maxIdle=*/100, /*framesInFlight=*/2);
+    EXPECT_EQ(dev->GetResourcePoolStats().deferredTextureViews, destroysBeforeRetire + 6u)
+        << "the retire did not release the old image's views";
 }
 
 TEST(RGResourcePool, MipViewsAreStableAcrossFramesForAnUnchangedPhysical)

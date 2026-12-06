@@ -70,6 +70,30 @@ TEST(SpatialGridBuildTests, AnotherInputOrderGivesTheSameHits)
     }
 }
 
+// Two ids that differ only above bit 31 name two movers: both come back whole, in ascending id, and
+// the filter ignores one of them by its whole id.
+TEST(SpatialGridBuildTests, AnIdKeepsAll64Bits)
+{
+    constexpr uint64 kLow = 7u;
+    constexpr uint64 kHigh = (uint64{5} << 32) | kLow;
+    std::vector<GridMover> movers(2);
+    movers[0].Position = {0.0, 0.0, 0.0};
+    movers[0].Id = kLow;
+    movers[1].Position = {1.0, 0.0, 0.0};
+    movers[1].Id = kHigh;
+    Grid grid(16.0);
+    grid.Build(movers);
+
+    std::array<GridHit, 2> hits{};
+    ASSERT_EQ(grid.Sphere({0.0, 0.0, 0.0}, 4.0, GridFilter{}, hits), 2u);
+    EXPECT_EQ(hits[0].Id, kLow);
+    EXPECT_EQ(hits[1].Id, kHigh);
+    GridFilter ignoreHigh;
+    ignoreHigh.IgnoreId = kHigh;
+    ASSERT_EQ(grid.Sphere({0.0, 0.0, 0.0}, 4.0, ignoreHigh, hits), 1u);
+    EXPECT_EQ(hits[0].Id, kLow);
+}
+
 // Every query kind gives the same id sequence for movers given in ascending id and in a shuffled order.
 TEST(SpatialGridBuildTests, ShuffledInputGivesTheSameIdSequenceForEveryQueryKind)
 {
@@ -167,9 +191,9 @@ std::vector<GridMover> MakeLevelWithWitness(std::span<const Mathematics::WorldPo
     return movers;
 }
 
-std::vector<uint32> IdsOf(const std::vector<GridHit>& hits, uint32 count)
+std::vector<uint64> IdsOf(const std::vector<GridHit>& hits, uint32 count)
 {
-    std::vector<uint32> ids(count);
+    std::vector<uint64> ids(count);
     for (uint32 i = 0; i < count; ++i)
         ids[i] = hits[i].Id;
     return ids;
@@ -177,7 +201,7 @@ std::vector<uint32> IdsOf(const std::vector<GridHit>& hits, uint32 count)
 
 // The ids that the sphere of 4 m at (16, 16, 16) finds in a level of `count` movers after the witness moved to
 // its center with no build. The sphere covers 8 cells of 16 m. Before the move, the hits equal a scan.
-std::vector<uint32> SphereIdsAfterTheWitnessMoved(uint32 count)
+std::vector<uint64> SphereIdsAfterTheWitnessMoved(uint32 count)
 {
     const Mathematics::WorldPosition center{16.0, 16.0, 16.0};
     constexpr float64 kRadius = 4.0;
@@ -185,7 +209,7 @@ std::vector<uint32> SphereIdsAfterTheWitnessMoved(uint32 count)
     const std::vector<GridMover> movers = MakeLevelWithWitness(inSphere, count);
     Grid grid(16.0);
     grid.Build(movers);
-    std::vector<uint32> scan;
+    std::vector<uint64> scan;
     for (const GridMover& mover : movers)
     {
         if (OverlapsSphere(center, kRadius, mover.Position, mover.Radius))
@@ -200,7 +224,7 @@ std::vector<uint32> SphereIdsAfterTheWitnessMoved(uint32 count)
 // The ids, nearest the start first, that a sphere of 1 m swept from (8, 8, 8) to (40, 8, 8) finds in a level of
 // `count` movers after the witness moved onto the segment with no build. The segment covers 3 cells of 16 m.
 // Before the move, the hits equal a scan: the movers on the segment are in ascending id along it.
-std::vector<uint32> SegmentIdsAfterTheWitnessMoved(uint32 count)
+std::vector<uint64> SegmentIdsAfterTheWitnessMoved(uint32 count)
 {
     const Mathematics::WorldPosition start{8.0, 8.0, 8.0};
     const Mathematics::WorldPosition end{40.0, 8.0, 8.0};
@@ -209,7 +233,7 @@ std::vector<uint32> SegmentIdsAfterTheWitnessMoved(uint32 count)
     const std::vector<GridMover> movers = MakeLevelWithWitness(onSegment, count);
     Grid grid(16.0);
     grid.Build(movers);
-    std::vector<uint32> scan;
+    std::vector<uint64> scan;
     for (const GridMover& mover : movers)
     {
         float64 alongSquared = 0.0;
@@ -226,15 +250,15 @@ std::vector<uint32> SegmentIdsAfterTheWitnessMoved(uint32 count)
 // another cell, so the query does not find it.
 TEST(SpatialGridBuildTests, AQueryReadsItsCellsInALevelWithFourMoversForEachCell)
 {
-    EXPECT_EQ(SphereIdsAfterTheWitnessMoved(32u), (std::vector<uint32>{0u, 1u, 2u}));
-    EXPECT_EQ(SegmentIdsAfterTheWitnessMoved(12u), (std::vector<uint32>{0u, 1u, 2u}));
+    EXPECT_EQ(SphereIdsAfterTheWitnessMoved(32u), (std::vector<uint64>{0u, 1u, 2u}));
+    EXPECT_EQ(SegmentIdsAfterTheWitnessMoved(12u), (std::vector<uint64>{0u, 1u, 2u}));
 }
 
 // One mover fewer: the query tests every mover of the level, and finds the witness at its place in the order.
 TEST(SpatialGridBuildTests, AQueryTestsEveryMoverOfALevelWithFewerThanFourForEachCell)
 {
-    EXPECT_EQ(SphereIdsAfterTheWitnessMoved(31u), (std::vector<uint32>{0u, 1u, 2u, kWitnessId}));
-    EXPECT_EQ(SegmentIdsAfterTheWitnessMoved(11u), (std::vector<uint32>{0u, 1u, kWitnessId, 2u}));
+    EXPECT_EQ(SphereIdsAfterTheWitnessMoved(31u), (std::vector<uint64>{0u, 1u, 2u, kWitnessId}));
+    EXPECT_EQ(SegmentIdsAfterTheWitnessMoved(11u), (std::vector<uint64>{0u, 1u, kWitnessId, 2u}));
 }
 
 } // namespace

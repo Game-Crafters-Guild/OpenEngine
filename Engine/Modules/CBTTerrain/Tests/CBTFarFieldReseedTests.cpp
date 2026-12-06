@@ -38,12 +38,10 @@
 #include "CBTTerrain/CBTInstance.h"
 #include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
-#include "CBTTerrain/CBTNearBias.h"
 #include "CBTTerrain/CBTPlanetShading.h" // SphereCornerOccluded, kReliefEnvelope (CPU horizon mirror)
 #include "CBTTerrain/CBTSphereRoots.h"
 #include "CBTTerrain/FarFieldReseedDetector.h"
 #include "CBTTestHarness.h"
-#include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/Core/CommandList.h"
 
@@ -56,8 +54,6 @@ namespace
 {
 // S2a 96B CBTVertexData (sector tail appended; corner word offsets unchanged).
 constexpr uint32_t kVertexWordsPerSlot = sizeof(CBTVertexData) / 4u; // 24
-constexpr double kScreenW = 1600.0;
-constexpr double kScreenH = 900.0;
 constexpr uint32_t kSphereBaseDepthLocal = 5u;
 const Vector3 kDescentDir(0.03f, 0.0f, 1.0f);  // her oblique +Z pose
 const Vector3 kAwayDir(0.03f, 0.0f, -1.0f);    // the antipodal look-away (+Z goes behind the horizon)
@@ -135,45 +131,16 @@ class CBTFarFieldReseedProbe : public ::testing::Test
         return surf + dir * altM - tangent * (altM * 1.4f);
     }
 
-    void BuildHerParams(CBTFrameParams& p, float radius, float altM, float splitPx, float mergePx,
-                        Vector3 lookDir = kDescentDir)
+    // Her planet seen from HerEye, with the shipped demand shaping. The merge threshold is half of splitPx.
+    void BuildHerParams(CBTFrameParams& p, float radius, float altM, float splitPx, Vector3 lookDir = kDescentDir)
     {
-        using namespace GameEngine::Mathematics;
-        p = CBTFrameParams{};
-        p.PlanetParams[0] = radius;
-        p.PlanetParams[1] = 1250.0f;
-        p.PlanetParams[2] = 6.0f;
-        p.PlanetParams[3] = 4.0f;
-        p.Screen[0] = static_cast<float>(kScreenW);
-        p.Screen[1] = static_cast<float>(kScreenH);
-        p.Screen[2] = splitPx;
-        p.Screen[3] = mergePx;
-        p.TerrainOrigin[2] = static_cast<float>(kSphereBaseDepthLocal + kMaxDecodeSubdiv);
         const Vector3 dir = lookDir.Normalize();
-        const Vector3 surf = dir * radius;
-        const Vector3 eye = HerEye(radius, altM, lookDir);
-        const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.1f, 16.0f / 9.0f, 0.5f, 8000000.0f);
-        const Matrix4x4 vp = proj * MakeLookAtLH(eye, surf, dir);
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = eye.x;
-        p.CameraPos[1] = eye.y;
-        p.CameraPos[2] = eye.z;
-        p.CameraPos[3] = 1.0f;
-        const float camLen = std::sqrt(eye.x * eye.x + eye.y * eye.y + eye.z * eye.z);
-        const float altitude = std::max(camLen - radius, 1.0f);
-        const CBTNearBiasRadii nb = ComputeNearBiasRadii(altitude);
-        p.NearBias[0] = 1.0f;
-        p.NearBias[1] = nb.NearRadius;
-        p.NearBias[2] = nb.FarRadius;
-        p.NearBias[3] = kNearBiasMaxCoarsen;
-        p.DemandTuning[0] = 0.5f;
-        p.DemandTuning[1] = 0.9f;
-        p.DemandTuning[2] = 3.0f * splitPx;
-        p.DemandTuning[3] = 0.9f;
-        p.PriorityParams[0] = 1.0f;
-        p.PriorityParams[1] = 0.85f;
-        p.PriorityParams[2] = 48.0f;
-        p.PriorityParams[3] = 1.5f;
+        p = CBTFrameParams{};
+        WritePlanet(p, {radius, 1250.0f, 6.0f, 4u});
+        WriteCameraFrame(p, {HerEye(radius, altM, lookDir), dir * radius, dir, 1.1f, 0.5f, 8000000.0f, splitPx,
+                             kSphereBaseDepthLocal + kMaxDecodeSubdiv});
+        WriteShippedSphereDemandShaping(p, 1.0f);
+        WriteShippedPriority(p);
     }
 
     uint32_t DescendToSaturation(CBTInstance& inst, CBTClassifyDesc& c, float radius, float restAltM,
@@ -184,7 +151,7 @@ class CBTFarFieldReseedProbe : public ::testing::Test
         for (int di = 0; di < 6; ++di)
         {
             CBTFrameParams p;
-            BuildHerParams(p, radius, descent[di], splitPx, splitPx * 0.5f,lookDir);
+            BuildHerParams(p, radius, descent[di], splitPx, lookDir);
             for (uint32_t f = 0; f < 40u; ++f)
             {
                 c.GateVertexEval = (frame == 0u) ? 0u : 1u;
@@ -283,7 +250,7 @@ TEST_F(CBTFarFieldReseedProbe, RegionFreeOfRefinedFaceIsConforming)
     // Validate the freed state by running one update at the AWAY pose (so the freed face is not
     // immediately re-refined) — the tree must be conforming through the free AND the next update.
     CBTFrameParams p;
-    BuildHerParams(p, radius, 4000.0f, 6.5f, 3.25f,kAwayDir);
+    BuildHerParams(p, radius, 4000.0f, 6.5f, kAwayDir);
     c.GateVertexEval = 0u;
     RunFrame(inst, c, p, frame++);
     const uint32_t valErrors = ValidationErrors(inst);
@@ -331,7 +298,7 @@ TEST_F(CBTFarFieldReseedProbe, FreedRegionReentryRebuildsConforming)
     inst.RegionFreeToBase(refinedMask);
     // Settle one away-frame, then look back at the freed face and rebuild.
     CBTFrameParams pa;
-    BuildHerParams(pa, radius, 4000.0f, 6.5f, 3.25f,kAwayDir);
+    BuildHerParams(pa, radius, 4000.0f, 6.5f, kAwayDir);
     c.GateVertexEval = 0u;
     RunFrame(inst, c, pa, frame++);
     const CBTTessellationStats sFreed = inst.ReadTessellationStats();
@@ -339,7 +306,7 @@ TEST_F(CBTFarFieldReseedProbe, FreedRegionReentryRebuildsConforming)
     for (uint32_t f = 0; f < 40u; ++f, ++frame)
     {
         CBTFrameParams p;
-        BuildHerParams(p, radius, 4000.0f, 6.5f, 3.25f,kDescentDir); // look back
+        BuildHerParams(p, radius, 4000.0f, 6.5f, kDescentDir); // look back
         c.GateVertexEval = 1u;
         RunFrame(inst, c, p, frame);
     }
@@ -409,7 +376,7 @@ TEST_F(CBTFarFieldReseedProbe, HorizonInvisibleFarFieldIsNotStranded)
     for (uint32_t f = 0; f < 60u; ++f, ++frame)
     {
         CBTFrameParams p;
-        BuildHerParams(p, radius, 4000.0f, 6.5f, 3.25f,kAwayDir);
+        BuildHerParams(p, radius, 4000.0f, 6.5f, kAwayDir);
         c.GateVertexEval = 1u;
         RunFrame(inst, c, p, frame);
     }

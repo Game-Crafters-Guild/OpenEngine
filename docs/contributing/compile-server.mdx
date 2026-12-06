@@ -11,7 +11,10 @@ This page describes the cross-platform compile server used by the Editor and too
   - Built as `GameEngine.CompileServerHost.dll` for .NET 10.
   - Repository build output: `Managed/CompileServerHost/bin/<Config>/net10.0/GameEngine.CompileServerHost.dll`, where `<Config>` is the selected build configuration (for example, `DebugFast`).
   - The editor stages the host under the same `Managed/CompileServerHost/bin/<Config>/net10.0` layout beside the application. macOS app bundles use `Contents/Resources`.
-  - Native discovery checks bundle resources, then searches upward from the current working directory and executable directory. At each location it prefers its own configuration, then probes `DebugFast`, `RelWithDebInfo`, `Debug`, `Release`, and `MinSizeRel`. `CompileServerHost.dll` is accepted as a legacy filename. There is no single shared Debug-only output.
+  - The native client starts only the host staged beside the application: `Managed/CompileServerHost/bin/<Config>/net10.0` under the executable's folder, or under `Contents/Resources` in a macOS app bundle. It prefers its own configuration, then probes `DebugFast`, `RelWithDebInfo`, `Debug`, `Release`, and `MinSizeRel`. It never searches the working directory or a parent folder. When the host is not there, the error names the folder it searched; build the Editor target again to stage the host.
+  - On Windows the client starts the host only through an absolute `dotnet` path, taken from `DOTNET_ROOT`, then `PATH`, then the standard install folder. When it finds none, or only a relative path, it starts nothing and the error says to install the .NET SDK or set `DOTNET_ROOT` to an absolute folder.
+  - On macOS and Linux the client starts the staged apphost `GameEngine.CompileServerHost`, else the host through the `dotnet` it found, when that path is absolute. It never looks up a program by name. When it has neither, it starts nothing and the error names both paths and says to build the Editor target or set `DOTNET_ROOT`.
+  - A test executable that starts a host gets the host staged beside it by its build (`StageTestCompileServerHost`).
 - **Native client:** `GameEngine::CompileServerClient` + `PipeTransport` (`Engine/Source/Jobs`).
   - Used by scripting / Editor to offload C# compilation to a long-lived Roslyn process.
 - **Smoke tests:** `EngineCompileServerSmokeTests` (GTest target).
@@ -125,12 +128,13 @@ Semantics:
   - `AllowUnsafe` permits `unsafe` blocks and pointer types.
   - `ImplicitUsings` adds the global usings of `Microsoft.NET.Sdk`: `System`, `System.Collections.Generic`, `System.IO`, `System.Linq`, `System.Net.Http`, `System.Threading`, `System.Threading.Tasks`.
   - `Nullable` enables the nullable context, so nullable warnings such as `CS8602` are reported. It changes diagnostics only, never whether a compile succeeds.
-  - Adding a request field changes the protocol, so `CompileServerVersion.txt` moves with it: the editor then recycles a running host from before the field instead of sending it a request it would partly ignore.
+  - A change to what the server accepts or emits (a request field, the compiler package, the language version) moves `CompileServerVersion.txt`: the editor then recycles a running host from an older build, which another process on the same workspace may share, instead of sending it a request it would refuse or partly ignore.
 
 ### Language settings for script authors
 
 Project scripts, editor scripts, and the C# modules of packages all compile with the same settings, whether the editor compiles them live, you build the generated `.csproj` with `dotnet build`, or a ship-optimized export compiles them ahead of time:
 
+- The language version is C# 14, the default of `dotnet build` for a `net10.0` project, so C# 14 features such as extension members compile.
 - `unsafe` code is allowed.
 - The implicit usings listed above are in scope, so `List<T>`, `File`, `Task`, or LINQ need no `using` directive.
   - A type of your own with the same name as a type in those namespaces (`Path`, `Timer`, `Task`, `Thread`, `Lock`) is ambiguous (`CS0104`) in a file that imports its namespace with a `using` directive. Qualify the name (`MyGame.Nav.Path`) or add an alias in that file (`using Path = MyGame.Nav.Path;`).

@@ -180,6 +180,8 @@ bool StateTreeProgram::Compile(const StateTreeDefinition& definition, StateTreeP
     for (uint32 index = 0; index < definitionOf.size(); ++index)
         programIndexOf[definitionOf[index]] = static_cast<uint16>(index);
 
+    // The end of the task memory of each state's uses; a parent comes before its children.
+    std::vector<uint32> memoryEnds(out.m_States.size());
     for (uint32 index = 0; index < out.m_States.size(); ++index)
     {
         const StateTreeDefinition::State& source = states[definitionOf[index]];
@@ -201,8 +203,23 @@ bool StateTreeProgram::Compile(const StateTreeDefinition& definition, StateTreeP
 
         state.FirstTask = static_cast<uint16>(out.m_Tasks.size());
         state.TaskCount = static_cast<uint16>(source.Tasks.size());
+        // The memory of a state follows its parent's: its ancestors are active with it, and its siblings never are.
+        uint32 memoryEnd = index == 0 ? 0 : memoryEnds[state.Parent];
         for (uint16 kind : source.Tasks)
-            out.m_Tasks.push_back({kind, static_cast<uint16>(index)});
+        {
+            const StateTreeDefinition::TaskKind entry =
+                kind < definition.TaskKinds.size() ? definition.TaskKinds[kind] : StateTreeDefinition::TaskKind{kind};
+            out.m_Tasks.push_back(
+                {kind, static_cast<uint16>(index), entry.Id, static_cast<uint16>(memoryEnd), entry.MemoryCells});
+            memoryEnd += entry.MemoryCells;
+        }
+        if (memoryEnd > std::numeric_limits<uint16>::max())
+            return Refuse(outError,
+                          where + ": the tasks on the path to this state keep " + std::to_string(memoryEnd) +
+                              " cells of memory; the limit is 65535. Give the tasks fewer memory cells.",
+                          source.Id, StateTreeCompileItem::Task);
+        memoryEnds[index] = memoryEnd;
+        out.m_TaskMemoryCellCount = std::max(out.m_TaskMemoryCellCount, static_cast<uint16>(memoryEnd));
 
         state.FirstTransition = static_cast<uint16>(out.m_Transitions.size());
         state.TransitionCount = static_cast<uint16>(source.Transitions.size());
@@ -264,6 +281,23 @@ uint16 StateTreeProgram::FindState(uint32 stableId) const
     const auto it = std::lower_bound(m_StatesById.begin(), m_StatesById.end(),
                                      std::pair<uint32, uint16>{stableId, 0});
     return it != m_StatesById.end() && it->first == stableId ? it->second : kStateTreeNone;
+}
+
+uint16 StateTreeProgram::GetRepeatCount(uint16 state) const
+{
+    const State& entry = m_States[state];
+    for (const StateTreeModifier& modifier : GetModifiers().subspan(entry.FirstModifier, entry.ModifierCount))
+    {
+        if (modifier.Kind == StateTreeModifierKind::Repeat)
+            return static_cast<uint16>(modifier.Value);
+    }
+    return 0;
+}
+
+uint32 StateTreeProgram::GetAllTasksMask(uint16 state) const
+{
+    const uint16 taskCount = m_States[state].TaskCount;
+    return taskCount >= kMaxTasksPerState ? ~uint32{0} : (uint32{1} << taskCount) - 1u;
 }
 
 } // namespace GameEngine::AI

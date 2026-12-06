@@ -3,7 +3,6 @@ cmake_minimum_required(VERSION 3.20)
 project(FileWatcher LANGUAGES CXX)
 
 set(FILEWATCHER_SOURCES
-    Source/FileIdentity.cpp
     Source/FileWatcher.cpp
 )
 if(NOT WIN32)
@@ -15,7 +14,7 @@ add_library(FileWatcher OBJECT ${FILEWATCHER_SOURCES})
 
 target_compile_features(FileWatcher PUBLIC cxx_std_20)
 
-# Public headers: FileWatcher/FileWatcher.h and FileWatcher/FileIdentity.h.
+# Public header: FileWatcher/FileWatcher.h, which includes FileSystem/FileIdentity.h.
 # Engine/Include is PUBLIC as well: FileWatcher.cpp reads Platform/Thread.h
 # from it, and NativeScripting reaches its Engine headers through this
 # re-export. Engine's public headers include FileWatcher/FileWatcher.h
@@ -35,7 +34,7 @@ else()
 endif()
 
 target_link_libraries(FileWatcher
-    PUBLIC Logger Types
+    PUBLIC Logger Types FileSystemCore
 )
 
 if(APPLE)

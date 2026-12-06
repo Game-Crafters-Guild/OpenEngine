@@ -24,9 +24,12 @@
 // ItsSubtree pins that second branch so the two cannot be confused.
 
 #include "IsolatedUIFixture.h"
+#include "TestTempDir.h"
 
 #include "UI/Controls/ScrollView.h"
+#include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/Registration/ElementRegistration.h"
+#include "UI/StyleProperties.h"
 #include "UI/UIPrimitive.h"
 
 #include <filesystem>
@@ -331,34 +334,13 @@ TEST(ZeroSizeSubtree, ShadowedBoxOutsideTheAmbientClipIsStillNotCulled)
 
 // --- The drain path -------------------------------------------------------
 //
-// The full DFS is only one of the walks that has to know which subtrees the
-// emit path enters. Two more restate the same gate so they can decide which
-// elements to queue for the sparse primitive drain (TranslateLayoutSubtree and
-// MarkSubtreeForDrainReEmit, UIManager_Layout.cpp). Fixing the DFS alone leaves
-// a zero-size element's descendants emitted once and then frozen: their baked
-// primitives never follow the element when a scroll translates its rect,
-// because the walk that queues the re-emit stops at the zero-size ancestor.
+// TranslateLayoutSubtree (UIManager_Layout.cpp) asks the emit walk's gate which
+// elements to queue for the drain. If it stops at a zero-size ancestor, the
+// descendants' primitives do not follow a scroll that moves their rects.
 //
-// A headless layout change cannot reach this frame type — a class or `top`
-// change re-solves Yoga and full-regens, which re-emits everything and hides
-// the divergence. Scroll translation is the one path that moves committed
-// rects on a pure drain frame, so the fixture below is a ScrollView.
-//
-// COVERAGE, STATED HONESTLY. The test below covers TranslateLayoutSubtree only.
-// Reverting that walk's gate on its own fails it; reverting the OTHER walk's
-// gate (MarkSubtreeForDrainReEmit) on its own leaves the whole suite green, so
-// that site is fixed by shared predicate and by inspection, not by a test.
-//
-// It is not for want of trying. MarkSubtreeForDrainReEmit is reached only from
-// the SIZE-change branch of ApplyLayoutOverrideRects, and it opens by returning
-// early whenever a full regen is already pending. A headless size change made
-// through UI::Layout::SetAbsolutePosition sets exactly that: measured on a
-// move-and-resize patch frame built for this purpose, DrainItems was 0 and the
-// child's primitive tracked its rect identically with the gate fixed and with
-// it reverted. A fixture that discriminates has to reach the branch while no
-// regen is pending, which is the state a virtualized control is in mid-scroll
-// and which nothing in the headless harness reproduces yet. Filed as #783;
-// until then this comment, not a passing test, is the claim.
+// A class or `top` change re-solves Yoga and full-regens, which re-emits
+// everything and hides the divergence. A scroll moves committed rects on a pure
+// drain frame, so the fixture below is a ScrollView.
 
 namespace
 {
@@ -497,7 +479,7 @@ TEST(ZeroSizeSubtree, ZeroSizeParentsChildFollowsAScrollDrain)
     ASSERT_NEAR(fx.Sv->GetScrollY(), kScrollPx, 0.5f) << "content must have scrolled";
 
     // Instrument check: a full regen would re-emit every element from the DFS
-    // and make both assertions below pass whatever the mark walks did. Pin the
+    // and make both assertions below pass whatever the drain marks did. Pin the
     // frame as a genuine drain frame before reading anything off it.
     UIManager::UpdateProfileFrame prof{};
     ASSERT_TRUE(fx.Ui->GetLastUpdateProfileFrame(prof));
@@ -523,4 +505,142 @@ TEST(ZeroSizeSubtree, ZeroSizeParentsChildFollowsAScrollDrain)
     ASSERT_NE(zeroPrimAfter, nullptr);
     EXPECT_NEAR(zeroPrimAfter->Y, zeroBaseY - kScrollPx, 0.5f)
         << "a zero-size parent must not freeze its child's primitives on drain frames";
+}
+
+namespace
+{
+
+constexpr float kCellTopPx = 20.0f;
+constexpr float kPatchMovePx = 30.0f;
+constexpr float kPatchedWidthPx = 140.0f;
+
+// The override-patch specimen: an absolutely positioned cell (the layout-override
+// shape a virtualized control uses) that holds the same zero-height box and sized
+// control as the scroll fixture.
+struct OverridePatchFixture
+{
+    // Holds the style sheet; removed when the fixture is destroyed.
+    TestUtils::ScopedTempDir TempDir{TestUtils::MakeUniqueTempDirectory("ui_zero_size_override_patch")};
+    // Destroyed after the UIManager of this fixture frees its buffers.
+    SharedDeviceReleaseRetirement ReleaseRetirement;
+    Rendering::IDevice* Dev = nullptr;
+    std::unique_ptr<UIManager> Ui;
+    std::unique_ptr<UiRgHarness> Rg;
+    UIElement* Cell = nullptr;
+    UIElement* ZeroChild = nullptr;
+    UIElement* SizedChild = nullptr;
+
+    bool Init()
+    {
+        Dev = SharedHeadlessDevice();
+        if (!Dev)
+            return false;
+
+        UIRegistration::RegisterBuiltInControls();
+
+        auto root = std::make_unique<UIElement>();
+        root->SetId("root");
+        auto cell = std::make_unique<UIElement>();
+        Cell = cell.get();
+        cell->SetId("cell");
+        cell->AddClass("cell");
+        UI::Layout::SetAbsolutePosition(*cell, Mathematics::Rect{0.0f, kCellTopPx, 120.0f, 80.0f});
+
+        auto zeroBox = std::make_unique<UIElement>();
+        zeroBox->AddClass("zerobox");
+        auto zeroChild = std::make_unique<UIElement>();
+        ZeroChild = zeroChild.get();
+        zeroChild->AddClass("inner");
+        zeroBox->AddChild(std::move(zeroChild));
+        cell->AddChild(std::move(zeroBox));
+
+        auto sizedBox = std::make_unique<UIElement>();
+        sizedBox->AddClass("sizedbox");
+        auto sizedChild = std::make_unique<UIElement>();
+        SizedChild = sizedChild.get();
+        sizedChild->AddClass("inner");
+        sizedBox->AddChild(std::move(sizedChild));
+        cell->AddChild(std::move(sizedBox));
+
+        root->AddChild(std::move(cell));
+
+        Ui = std::make_unique<UIManager>(Dev);
+        Ui->SetRoot(std::move(root));
+        Ui->SetUpdateProfilingEnabled(true);
+
+        const auto css = TempDir.Path() / "patch.css";
+        {
+            std::ofstream f(css);
+            f << "#root { position: relative; width: 220px; height: 240px; }\n"
+                 ".cell { display: flex; flex-direction: column; background-color: #202020; }\n"
+                 ".zerobox { display: flex; flex-direction: column; width: 100px; height: 0px; "
+                 "overflow: visible; flex-shrink: 0; }\n"
+                 ".sizedbox { display: flex; flex-direction: column; width: 100px; height: 24px; "
+                 "overflow: visible; flex-shrink: 0; }\n"
+                 ".inner { width: 100px; height: 24px; background-color: #808080; flex-shrink: 0; }\n";
+        }
+        if (!Ui->AttachStyleFromFile(css.string()))
+            return false;
+
+        Rg = std::make_unique<UiRgHarness>(Dev);
+        for (int i = 0; i < 3; ++i)
+            Pump();
+        return true;
+    }
+
+    void Pump()
+    {
+        Ui->Update(0.016f, /*interactive=*/true);
+        DriveUiRender(*Ui, *Rg);
+    }
+
+    ~OverridePatchFixture()
+    {
+        Rg.reset();
+        Ui.reset();
+    }
+};
+
+} // namespace
+
+// A cell that moves and resizes in one override patch is drawn at its new rect,
+// with its whole subtree. The size write has paint impact, so nothing but the
+// patch itself asks for the full regen that re-emits the subtree.
+TEST(ZeroSizeSubtree, AResizingOverridePatchDrawsTheCellAndItsSubtreeAtTheNewRect)
+{
+    OverridePatchFixture fx;
+    if (!fx.Init())
+        GTEST_SKIP() << "no headless GPU device";
+
+    const UI::UIPrimitive* zeroPrimBefore = fx.Ui->PeekPrimitiveForTesting(*fx.ZeroChild, 0);
+    ASSERT_NE(zeroPrimBefore, nullptr) << "the zero-height box's child must emit before the patch";
+    const UI::UIPrimitive* sizedPrimBefore = fx.Ui->PeekPrimitiveForTesting(*fx.SizedChild, 0);
+    ASSERT_NE(sizedPrimBefore, nullptr);
+    const float zeroBaseY = zeroPrimBefore->Y;
+    const float sizedBaseY = sizedPrimBefore->Y;
+    const float cellBaseY = fx.Cell->GetLayoutY();
+
+    fx.Cell->Style().SetPositionOnlyPx(0.0f, kCellTopPx + kPatchMovePx);
+    fx.Cell->Style().SetById(Style::Width.id, StyleValue{StyleLength::Px(kPatchedWidthPx)},
+                             StyleImpact::Visual);
+    fx.Pump();
+
+    // Instrument check: the patch moved and resized the committed rect.
+    ASSERT_FLOAT_EQ(fx.Cell->GetLayoutWidth(), kPatchedWidthPx) << "the size branch did not run";
+    ASSERT_NEAR(fx.Cell->GetLayoutY(), cellBaseY + kPatchMovePx, 0.5f);
+
+    const UI::UIPrimitive* cellPrim = fx.Ui->PeekPrimitiveForTesting(*fx.Cell, 0);
+    ASSERT_NE(cellPrim, nullptr);
+    EXPECT_FLOAT_EQ(cellPrim->W, kPatchedWidthPx) << "the cell is drawn at its old width";
+    EXPECT_NEAR(cellPrim->Y, cellBaseY + kPatchMovePx, 0.5f) << "the cell is drawn at its old place";
+
+    const UI::UIPrimitive* sizedPrimAfter = fx.Ui->PeekPrimitiveForTesting(*fx.SizedChild, 0);
+    ASSERT_NE(sizedPrimAfter, nullptr);
+    EXPECT_NEAR(sizedPrimAfter->Y, sizedBaseY + kPatchMovePx, 0.5f)
+        << "the cell's row is drawn at its old place";
+
+    const UI::UIPrimitive* zeroPrimAfter = fx.Ui->PeekPrimitiveForTesting(*fx.ZeroChild, 0);
+    ASSERT_NE(zeroPrimAfter, nullptr);
+    EXPECT_NEAR(zeroPrimAfter->Y, zeroBaseY + kPatchMovePx, 0.5f)
+        << "a zero-size box's child is drawn at its old place";
 }

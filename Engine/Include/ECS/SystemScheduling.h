@@ -153,7 +153,7 @@ public:
                 {
                     return m.InstallSystem(
                         std::make_unique<Detail::NamedSystem<T>>(scheduledName, a...), replaceIndex,
-                        CadenceOf<T>(), TimeOf<T>());
+                        CadenceOf<T>(), TimeOf<T>(), RunsInOf<T>());
                 },
                 args);
         };

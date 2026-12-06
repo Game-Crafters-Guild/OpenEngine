@@ -66,7 +66,7 @@ enum class MaterialKeyword : uint64_t
     MotionVectors      = 1ull << 30, // Pass keyword (set per draw by the producer that writes the motion target): the vertex stage evaluates the vertex modifier at BOTH deformation endpoints — this frame's InstanceData and ge_PreviousEndpoint()'s — projects the previous one through its unjittered view-projection (set-0 b45) and emits that clip position packed into free components of locations 0/2/15, so the variant takes no varying location beyond the 16 every other variant stays inside; the fragment stage recovers the current endpoint from gl_FragCoord, runs the depth-only coverage discard and writes the viewport-space motion delta to ONE colour target instead of shading. Only meaningful alongside a vertex-modifier keyword: a rigid surface's motion comes from the mover lane. Mutually exclusive with DepthOnlyFragment and DepthOnlyTransmissionColor (different attachment shapes; the adapter refuses both by name) and it drops SSSRNormalRoughness, which describes the shading path's G-buffer. Without the keyword neither endpoint nor output is in the SPIR-V and the variant is bit-identical to the pre-motion shader
     Parallax           = 1ull << 31, // Relief march, per material and never authored: ApplyParallaxKeyword (MaterialKeywordDerivation.h) derives it from a bound heightMap on a surface that declares one. The standard surface runs Includes/parallax_occlusion.glsl and samples every map at the displaced UV with explicit gradients. Only the shading shapes and the depth-offset prepass march (GE_PARALLAX_MARCH); the other depth-only shapes, the motion and the glass-tint shapes decide coverage on the polygon. Without the keyword none of it is in the SPIR-V and the variant is bit-identical to the pre-parallax shader
     ParallaxStepsView  = 1ull << 32, // Pass keyword, a debug view (set on the world pass of a Scene View whose Parallax steps view is on; NarrowColorPassKeywords drops it for every material without Parallax, so only the marching variants recompile): the shading path draws the height samples its view march and self-shadow took (Includes/parallax_steps_view.glsl), a palette colour at the lit colour's luminance, in place of the lit colour. Never cooked or prewarmed. Without the keyword none of it is in the SPIR-V and the variant is bit-identical to the pre-view shader
-    ParallaxDepthOffset = 1ull << 33, // Pass keyword, set per draw (ChooseDepthHeadPipeline and the world pass, WorldPassReliefDepthKeywords; never for a material without Parallax, never under the compatibility profile): the variant writes the depth of the relief hit along the view ray, layout(depth_less) gl_FragDepth, clamp(z', 0, z). The camera prepass sets it with DepthOnlyFragment; the world pass sets it on the colour pass when no prepass wrote this view's depth (the exact writer), or with ParallaxDepthTolerance when the depth it wrote cannot be read. Shadow cascades never set it: the flat polygon casts. Without the keyword neither depth_less nor gl_FragDepth is in the SPIR-V and the variant is bit-identical to the pre-offset shader
+    ParallaxDepthOffset = 1ull << 33, // Pass keyword, set per draw (ChooseDepthHeadPipeline and the world pass, WorldPassReliefDepthKeywords; never for a material without Parallax or SurfaceShadesAlongRay, never under the compatibility profile): the variant writes the depth of the relief hit along the view ray, layout(depth_less) gl_FragDepth, clamp(z', 0, z). The camera prepass sets it with DepthOnlyFragment; the world pass sets it on the colour pass when no prepass wrote this view's depth (the exact writer), or with ParallaxDepthTolerance when the depth it wrote cannot be read. A directional cascade sets it only with DirectionalCascade, for a material shaded along the view ray; every other shadow pass and material casts the flat polygon. Without the keyword neither depth_less nor gl_FragDepth is in the SPIR-V and the variant is bit-identical to the pre-offset shader
     ParallaxDepthFromPrepass = 1ull << 34, // Pass keyword, the colour pass of a parallax material after a camera prepass that wrote the relief depth, with that depth attached read-only: the variant does not march. It reads the depth the prepass wrote at its pixel (ge_prepassDepth, set-0 b49), rebuilds the relief hit from it (Includes/parallax_depth.glsl), and discards where that depth is something else in front of the relief. It tests at the depth it read (layout(depth_less) gl_FragDepth, one value per pixel as the prepass wrote it) and its pipeline writes no depth. Both passes agree on the hit by construction
     ParallaxPrepassDepthMultisample = 1ull << 35, // Pass keyword, beside ParallaxDepthFromPrepass when the depth is multisampled: ge_prepassDepth is a sampler2DMS and the hit comes from the farthest covered sample, the one the relief wrote
     ParallaxDepthTolerance = 1ull << 36, // Pass keyword, beside ParallaxDepthOffset on the colour pass of a view whose prepass wrote the relief depth but whose world pass keeps depth writable, so it cannot read it (forward contributors that draw no prepass depth): the colour variant marches, writes no depth (its pipeline's depth write is off) and tests at min(z, z' + margin), one march step of depth plus 2^-20 relative, so a march that lands a step from the prepass's leaves no hole
@@ -80,6 +80,11 @@ enum class MaterialKeyword : uint64_t
     VolumetricClouds   = 1ull << 44, // Pass keyword (set on the late transparents of a view whose volumetric clouds composited this frame, drawn after that composite; NarrowColorPassKeywords keeps it only for blended materials): a blended surface beyond the clouds' mean distance at its pixel takes the clouds' transmittance on its contribution, so the clouds stand in front of it (Includes/forward_fog.glsl: ge_volumetricClouds at set-0 b57). A nearer surface is drawn over the clouds. Without the keyword neither binding nor test is in the SPIR-V
     SurfaceInputsAtPixelCenter = 1ull << 45, // Per material, set by the engine code that registers it (the CBT terrain): the forward adapter interpolates the surface inputs at the pixel center instead of the centroid (GE_SURFACE_INPUTS_AT_PIXEL_CENTER). Set for a surface whose inputs are continuous across its triangles: a partly covered MSAA pixel then reads its fields at the same place as a covered one
     UV1Crossfade       = 1ull << 46, // Per material (enableUV1Crossfade): a mesh with a second UV and a vertex color mixes the albedo, metallic-roughness, occlusion and normal maps sampled at uv1 by the vertex alpha (GE_UV1_CROSSFADE). The vertex alpha is then a weight, not an opacity. The spline paving's seam bands set it
+    SkyLightSphere     = 1ull << 47, // Pass keyword (set on the colour passes that carry IBL in a view of a spherical planet whose share of the planet light is over 0: its camera more than 125 m over the ground, ImageBasedLightingFeature::DecideSkyLightPassKeyword; the share, ge_skyLight.x of the per-view block, mixes the plain light into it under 250 m): the shading variant compiles the sphere's sky light (Includes/sky_light.glsl: the point's frame, the table rows, the night sky) and declares the table at the end of the environment block. The variant compiles no flat planet's sky light. Never set with SkyLightFlatHeight
+    SkyLightFlatHeight = 1ull << 48, // Pass keyword (set on the colour passes that carry IBL while the environment block holds a flat planet's sky light, that is while its SkyEnvironment turns IblHeightCorrection on, ImageBasedLightingFeature::DecideSkyLightPassKeyword): the shading variant compiles the flat planet's sky light by height (Includes/sky_light.glsl: the height column) and declares the sky light fields of the environment block. Without it or SkyLightSphere the variant reads the cubes as they are and declares the block without any sky light field
+    SurfaceCapture     = 1ull << 49, // Pass keyword (set only by the far representation's bake, FarRepresentationBaker): the colour variant writes the surface's own channels to three targets instead of shading (GE_SURFACE_CAPTURE): base colour and coverage, the normal and the depth from the view's front, and roughness, metallic, occlusion and the transmission share. It runs the material's EvaluateSurface, its alpha test and the two-sided flip of the shading path, and no lighting: the variant composes without FORWARD_PLUS, HAS_SHADOWS, GE_IBL_ENABLED, GTAO, DDGI, the shadow masks, the SSSR G-buffer and the fog, whatever the material and the pass carry. Mutually exclusive with DepthOnlyFragment, MotionVectors and DepthOnlyTransmissionColor (the adapter refuses each pair by name)
+    SurfaceShadesAlongRay = 1ull << 50, // Per material, set by the engine code that registers it (the far form's material, FarFormMaterial): the surface's shaded point lies behind its polygon on the view ray, and the surface reports the distance as SurfaceOutput.depthOffset (GE_SURFACE_SHADES_ALONG_RAY). The material writes that depth as a parallax material writes its relief's (WritesReliefDepth: the depth-offset prepass, the exact colour writer, the tolerant colour test), and its shading variants light, shadow and fog the shaded point instead of the polygon. It never reads the prepass's depth and draws no deformation motion: the camera's motion over the written depth is its motion. Without the keyword none of it is in the SPIR-V
+    DirectionalCascade = 1ull << 51, // Pass keyword, set per draw by ChooseDepthHeadPipeline on the directional shadow cascade head of a material shaded along the view ray (SurfaceShadesAlongRay), with DepthOnlyFragment and ParallaxDepthOffset, never under the compatibility profile: the pass binds identity view and projection and the cascade's orthographic light view-projection in Cam.uVPRel, so the surface takes its axes and the adapter its depth scale from Cam.uVPRel (GE_DIRECTIONAL_CASCADE). The far form's card turns to the light and writes the depth of its stored surface, pushed away from the light. Without the keyword none of it is in the SPIR-V
 };
 
 inline constexpr MaterialKeyword operator|(MaterialKeyword a, MaterialKeyword b)
@@ -198,6 +203,206 @@ inline void ApplyCustomVertexShaderClamp(ShaderVariantKey& key)
                          | MaterialKeyword::HasVertexOutputMod;
 }
 
+// The define of each vertex attribute set, in emission order. A row emits when the key has every flag of its mask.
+struct VertexAttributeDefine
+{
+    VertexAttributeFlags Flags;
+    std::string_view Name;
+};
+inline constexpr auto kVertexAttributeDefines = std::to_array<VertexAttributeDefine>({
+    {VertexAttributeFlags::HasPosition, "HAS_POSITION"},
+    {VertexAttributeFlags::HasNormal, "HAS_NORMAL"},
+    {VertexAttributeFlags::HasUV0, "HAS_UV0"},
+    {VertexAttributeFlags::HasTangent, "HAS_TANGENT"},
+    {VertexAttributeFlags::HasUV1, "HAS_UV1"},
+    {VertexAttributeFlags::HasUV2, "HAS_UV2"},
+    {VertexAttributeFlags::HasUV3, "HAS_UV3"},
+    {VertexAttributeFlags::HasUV4, "HAS_UV4"},
+    {VertexAttributeFlags::HasUV5, "HAS_UV5"},
+    {VertexAttributeFlags::HasUV6, "HAS_UV6"},
+    {VertexAttributeFlags::HasUV7, "HAS_UV7"},
+    {VertexAttributeFlags::HasColor, "HAS_COLOR"},
+    {VertexAttributeFlags::Skinned, "SKINNED"},
+    {VertexAttributeFlags::HasJoints1 | VertexAttributeFlags::HasWeights1, "SKINNED_8"},
+});
+
+// The keys that drop a keyword's define. A key that shades nothing (a depth-only, a motion or a surface-capture key)
+// has no shading outputs, so it drops the Shading rows. A surface-capture key lights nothing, so it also drops the
+// Lighting rows.
+enum class MaterialDefineScope : uint8_t
+{
+    Always,
+    Shading,
+    Lighting,
+};
+
+// The define of each material keyword, in emission order; a keyword can have more than one row.
+struct MaterialKeywordDefine
+{
+    MaterialKeyword Keyword;
+    std::string_view Name;
+    MaterialDefineScope Scope = MaterialDefineScope::Always;
+};
+inline constexpr auto kMaterialKeywordDefines = std::to_array<MaterialKeywordDefine>({
+    {MaterialKeyword::AlphaTest, "ALPHA_TEST"},
+    {MaterialKeyword::AlphaBlend, "GE_ALPHA_BLEND"},
+    {MaterialKeyword::Instanced, "GE_INSTANCED"},
+    {MaterialKeyword::HasVertexMod, "HAS_VERTEX_MODIFIER"},
+    {MaterialKeyword::HasVertexOutputMod, "HAS_VERTEX_OUTPUT_MODIFIER"},
+    {MaterialKeyword::HasVertexOutputMod, "HAS_NORMAL"}, // the output modifier always writes a normal
+    {MaterialKeyword::ProceduralVertexOutput, "GE_PROCEDURAL_VERTEX_OUTPUT"},
+    {MaterialKeyword::ForwardPlus, "FORWARD_PLUS", MaterialDefineScope::Lighting},
+    {MaterialKeyword::Shadows, "HAS_SHADOWS", MaterialDefineScope::Lighting},
+    {MaterialKeyword::IBL, "GE_IBL_ENABLED", MaterialDefineScope::Lighting},
+    {MaterialKeyword::ClearCoat, "GE_CLEARCOAT_ENABLED"},
+    {MaterialKeyword::Sheen, "GE_SHEEN_ENABLED"},
+    {MaterialKeyword::Anisotropy, "GE_ANISOTROPY_ENABLED"},
+    {MaterialKeyword::Subsurface, "GE_SUBSURFACE_ENABLED"},
+    {MaterialKeyword::DiffuseTransmission, "GE_DIFFUSE_TRANSMISSION_ENABLED"},
+    {MaterialKeyword::SurfaceInputsAtPixelCenter, "GE_SURFACE_INPUTS_AT_PIXEL_CENTER"},
+    {MaterialKeyword::SurfaceShadesAlongRay, "GE_SURFACE_SHADES_ALONG_RAY"},
+    {MaterialKeyword::DirectionalCascade, "GE_DIRECTIONAL_CASCADE"},
+    {MaterialKeyword::DepthOnlyFragment, "GE_DEPTH_ONLY_FRAGMENT"},
+    {MaterialKeyword::Transmission, "GE_TRANSMISSION_ENABLED"},
+    {MaterialKeyword::SceneColorGrab, "GE_SCENECOLOR_GRAB"},
+    {MaterialKeyword::TransmissionThick, "GE_TRANSMISSION_THICK"},
+    {MaterialKeyword::DepthOnlyTransmissionColor, "GE_GLASS_SHADOW_COLOR"},
+    {MaterialKeyword::GTAO, "GE_GTAO_ENABLED", MaterialDefineScope::Lighting},
+    {MaterialKeyword::RTShadowMask, "GE_RT_SHADOW_MASK_ENABLED", MaterialDefineScope::Lighting},
+    {MaterialKeyword::ScreenSpaceShadows, "GE_SCREEN_SPACE_SHADOWS_ENABLED", MaterialDefineScope::Lighting},
+    // The SSSR G-buffer outputs sit beside the shading output.
+    {MaterialKeyword::SSSRNormalRoughness, "GE_SSSR_NORMAL_ROUGHNESS", MaterialDefineScope::Shading},
+    {MaterialKeyword::Iridescence, "GE_IRIDESCENCE_ENABLED"},
+    {MaterialKeyword::Fuzz, "GE_FUZZ_ENABLED"},
+    {MaterialKeyword::CoatNormal, "GE_COAT_NORMAL_ENABLED"},
+    {MaterialKeyword::UV1Crossfade, "GE_UV1_CROSSFADE"},
+    {MaterialKeyword::CustomVertexShader, "CUSTOM_VERTEX_SHADER"},
+    {MaterialKeyword::LodCrossfade, "GE_LOD_CROSSFADE"},
+    {MaterialKeyword::DDGI, "GE_DDGI_ENABLED", MaterialDefineScope::Lighting},
+    {MaterialKeyword::MotionVectors, "GE_MOTION_VECTORS"},
+    {MaterialKeyword::SurfaceCapture, "GE_SURFACE_CAPTURE"},
+    {MaterialKeyword::Parallax, "GE_PARALLAX_ENABLED"},
+    {MaterialKeyword::ParallaxStepsView, "GE_PARALLAX_STEPS_VIEW_ENABLED"},
+    {MaterialKeyword::ParallaxDepthOffset, "GE_PARALLAX_DEPTH_OFFSET"},
+    {MaterialKeyword::ParallaxDepthFromPrepass, "GE_PARALLAX_DEPTH_FROM_PREPASS"},
+    {MaterialKeyword::ParallaxPrepassDepthMultisample, "GE_PARALLAX_PREPASS_DEPTH_MULTISAMPLE"},
+    {MaterialKeyword::ParallaxDepthTolerance, "GE_PARALLAX_DEPTH_TOLERANCE"},
+    {MaterialKeyword::HeightFog, "GE_HEIGHT_FOG", MaterialDefineScope::Shading},
+    {MaterialKeyword::VolumetricFog, "GE_VOLUMETRIC_FOG_FORWARD", MaterialDefineScope::Shading},
+    {MaterialKeyword::VolumetricClouds, "GE_CLOUDS_IN_FRONT", MaterialDefineScope::Shading},
+    {MaterialKeyword::SkyLightSphere, "GE_SKY_LIGHT_SPHERE", MaterialDefineScope::Shading},
+    {MaterialKeyword::SkyLightFlatHeight, "GE_SKY_LIGHT_FLAT_HEIGHT", MaterialDefineScope::Shading},
+    {MaterialKeyword::PremultipliedBlend, "GE_BLEND_PREMULTIPLIED"},
+    {MaterialKeyword::AdditiveBlend, "GE_BLEND_ADDITIVE"},
+    {MaterialKeyword::MultiplyBlend, "GE_BLEND_MULTIPLY"},
+    {MaterialKeyword::UnfoggedBlend, "GE_BLEND_UNFOGGED"},
+});
+
+// The defines that the device's capabilities select (ShaderProfileDefines.h). GenerateDefines adds each one only to
+// the keys that read it.
+inline constexpr std::string_view kCompatProfileDefine = "GE_COMPAT_PROFILE";
+inline constexpr std::string_view kInterpolationFunctionsDefine = "GE_INTERPOLATION_FUNCTIONS";
+inline constexpr std::string_view kClipDistanceDefine = "GE_CLIP_DISTANCE";
+inline constexpr std::string_view kFragmentQuadOperationsDefine = "GE_FRAGMENT_QUAD_OPERATIONS";
+inline constexpr auto kDeviceDefines = std::to_array<std::string_view>(
+    {kCompatProfileDefine, kInterpolationFunctionsDefine, kClipDistanceDefine, kFragmentQuadOperationsDefine});
+
+// The device shader inputs: the capabilities whose define reaches only the keys that read it (the compat profile's
+// reaches every key). A mask holds one bit for each: the inputs a key reads, or the inputs a device has.
+using DeviceShaderInputMask = uint8_t;
+inline constexpr DeviceShaderInputMask kInterpolationFunctionsInput = 1u << 0;
+inline constexpr DeviceShaderInputMask kClipDistancesInput = 1u << 1;
+inline constexpr DeviceShaderInputMask kFragmentQuadOperationsInput = 1u << 2;
+
+struct DeviceShaderInput
+{
+    DeviceShaderInputMask Bit;
+    std::string_view Define;
+    // The capability as a log line names it.
+    std::string_view Capability;
+};
+
+// In the order GenerateDefines adds their defines.
+inline constexpr auto kDeviceShaderInputs = std::to_array<DeviceShaderInput>({
+    {kInterpolationFunctionsInput, kInterpolationFunctionsDefine, "interpolation functions"},
+    {kClipDistancesInput, kClipDistanceDefine, "clip distances"},
+    {kFragmentQuadOperationsInput, kFragmentQuadOperationsDefine, "fragment quad operations"},
+});
+
+// The device shader inputs this process's device has. None under the compat profile, which composes without them.
+inline DeviceShaderInputMask AvailableDeviceShaderInputs()
+{
+    if (IsCompatShaderProfile())
+        return 0;
+    return static_cast<DeviceShaderInputMask>(
+        (AreInterpolationFunctionsAvailable() ? kInterpolationFunctionsInput : 0) |
+        (AreClipDistancesAvailable() ? kClipDistancesInput : 0) |
+        (AreFragmentQuadOperationsAvailable() ? kFragmentQuadOperationsInput : 0));
+}
+
+// The capabilities of the inputs in `inputs`, named for a log line: "clip distances and fragment quad operations".
+inline std::string DeviceShaderInputNames(DeviceShaderInputMask inputs)
+{
+    std::vector<std::string_view> names;
+    for (const DeviceShaderInput& input : kDeviceShaderInputs)
+    {
+        if (inputs & input.Bit)
+            names.push_back(input.Capability);
+    }
+    return Join(names, ", ", " and ");
+}
+
+// A key that shades nothing: a depth-only, a motion-vector or a surface-capture shape.
+inline bool ShadesNothing(const ShaderVariantKey& key)
+{
+    return HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyFragment)
+        || HasKeyword(key.materialKeywords, MaterialKeyword::MotionVectors)
+        || HasKeyword(key.materialKeywords, MaterialKeyword::SurfaceCapture);
+}
+
+// The device shader inputs whose define `key` takes on a device that has them. Each reaches only the keys whose
+// shaders read it, so every other program, and its on-disk cache entry, stays the same on any device.
+inline DeviceShaderInputMask DeviceShaderInputsReadBy(const ShaderVariantKey& key)
+{
+    const bool shadesNothing = ShadesNothing(key);
+    const bool depthOffsetPrepass = HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyFragment) &&
+                                    HasKeyword(key.materialKeywords, MaterialKeyword::ParallaxDepthOffset);
+    // Interpolation functions: only the relief footprint reads them, so the keys that march: a Parallax key in a
+    // shading shape or in the depth-offset prepass shape (Includes/surface_io.glsl names it GE_PARALLAX_MARCH).
+    const bool marchesParallax = HasKeyword(key.materialKeywords, MaterialKeyword::Parallax) &&
+                                 (!shadesNothing || depthOffsetPrepass) &&
+                                 !HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyTransmissionColor);
+    // Clip distances: only the procedural vertex modifiers read them (the terrain clips at its authored edge).
+    const bool clipsAtItsEdge = HasKeyword(key.materialKeywords, MaterialKeyword::CustomVertexShader);
+    // Fragment quad operations: only the shadow filter reads them (a pixel quad shares the soft shadow search).
+    const bool filtersShadows = HasKeyword(key.materialKeywords, MaterialKeyword::Shadows) && !shadesNothing;
+    return static_cast<DeviceShaderInputMask>((marchesParallax ? kInterpolationFunctionsInput : 0) |
+                                              (clipsAtItsEdge ? kClipDistancesInput : 0) |
+                                              (filtersShadows ? kFragmentQuadOperationsInput : 0));
+}
+
+// The device-wide defines `key` takes on this device, in the order GenerateDefines adds them: the compat profile's on
+// every key, or else the define of each device shader input that the key reads and the device has. The program index
+// keys an entry by them, so a device without an input still finds each cooked program that does not read it.
+inline std::vector<std::string_view> DeviceDefines(const ShaderVariantKey& key)
+{
+    // The compat profile selects the fixed material texture bindings and the derivative/LOD fallbacks that the
+    // WebGPU-class target needs (Includes/compat_profile.glsl).
+    if (IsCompatShaderProfile())
+        return {kCompatProfileDefine};
+    const auto taken = static_cast<DeviceShaderInputMask>(DeviceShaderInputsReadBy(key) & AvailableDeviceShaderInputs());
+    std::vector<std::string_view> defines;
+    for (const DeviceShaderInput& input : kDeviceShaderInputs)
+    {
+        if (taken & input.Bit)
+            defines.push_back(input.Define);
+    }
+    return defines;
+}
+
+// The lighting model's define: this prefix, then the model's name in upper snake case.
+inline constexpr std::string_view kLightingModelDefinePrefix = "LIGHTING_MODEL_";
+
 // Generate preprocessor #define strings for a variant key.
 // `lightingModelName` is the original string (e.g. "StandardPBR") used to
 // produce the LIGHTING_MODEL_* define. It must correspond to the StringId
@@ -206,168 +411,29 @@ inline std::vector<std::string> GenerateDefines(const ShaderVariantKey& key,
                                                 const std::string& lightingModelName)
 {
     std::vector<std::string> defs;
-
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasPosition))
-        defs.push_back("HAS_POSITION");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasNormal))
-        defs.push_back("HAS_NORMAL");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV0))
-        defs.push_back("HAS_UV0");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasTangent))
-        defs.push_back("HAS_TANGENT");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV1))
-        defs.push_back("HAS_UV1");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV2))
-        defs.push_back("HAS_UV2");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV3))
-        defs.push_back("HAS_UV3");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV4))
-        defs.push_back("HAS_UV4");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV5))
-        defs.push_back("HAS_UV5");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV6))
-        defs.push_back("HAS_UV6");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasUV7))
-        defs.push_back("HAS_UV7");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasColor))
-        defs.push_back("HAS_COLOR");
-    if (IsSkinned(key.vertexFlags))
-        defs.push_back("SKINNED");
-    if (HasFlag(key.vertexFlags, VertexAttributeFlags::HasJoints1)
-        && HasFlag(key.vertexFlags, VertexAttributeFlags::HasWeights1))
-        defs.push_back("SKINNED_8");
-
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::AlphaTest))
-        defs.push_back("ALPHA_TEST");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::AlphaBlend))
-        defs.push_back("GE_ALPHA_BLEND");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Instanced))
-        defs.push_back("GE_INSTANCED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexMod))
-        defs.push_back("HAS_VERTEX_MODIFIER");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::HasVertexOutputMod))
+    for (const VertexAttributeDefine& entry : kVertexAttributeDefines)
     {
-        defs.push_back("HAS_VERTEX_OUTPUT_MODIFIER");
-        defs.push_back("HAS_NORMAL"); // output modifier guarantees normal output
+        if (HasFlag(key.vertexFlags, entry.Flags))
+            defs.emplace_back(entry.Name);
     }
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ProceduralVertexOutput))
-        defs.push_back("GE_PROCEDURAL_VERTEX_OUTPUT");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ForwardPlus))
-        defs.push_back("FORWARD_PLUS");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Shadows))
-        defs.push_back("HAS_SHADOWS");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::IBL))
-        defs.push_back("GE_IBL_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ClearCoat))
-        defs.push_back("GE_CLEARCOAT_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Sheen))
-        defs.push_back("GE_SHEEN_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Anisotropy))
-        defs.push_back("GE_ANISOTROPY_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Subsurface))
-        defs.push_back("GE_SUBSURFACE_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::DiffuseTransmission))
-        defs.push_back("GE_DIFFUSE_TRANSMISSION_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::SurfaceInputsAtPixelCenter))
-        defs.push_back("GE_SURFACE_INPUTS_AT_PIXEL_CENTER");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyFragment))
-        defs.push_back("GE_DEPTH_ONLY_FRAGMENT");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Transmission))
-        defs.push_back("GE_TRANSMISSION_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::SceneColorGrab))
-        defs.push_back("GE_SCENECOLOR_GRAB");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::TransmissionThick))
-        defs.push_back("GE_TRANSMISSION_THICK");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyTransmissionColor))
-        defs.push_back("GE_GLASS_SHADOW_COLOR");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::GTAO))
-        defs.push_back("GE_GTAO_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::RTShadowMask))
-        defs.push_back("GE_RT_SHADOW_MASK_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ScreenSpaceShadows))
-        defs.push_back("GE_SCREEN_SPACE_SHADOWS_ENABLED");
-    // The SSSR G-buffer is a property of the SHADING path: its three outputs sit
-    // beside the shading output at locations 1..3, inside the same guard. A
-    // variant that shades nothing declares none of them — the depth/shadow
-    // coverage variant attaches no colour target, the motion variant attaches the
-    // payload alone — so the pass-wide keyword names outputs the program does not
-    // have, and composing it fails on an undeclared identifier. The world pass ORs
-    // the keyword onto every key for a view with reflections active
-    // (WorldRenderNode.cpp), which is how it reaches a key that shades nothing.
-    // Dropping it here is what makes such a key compose the same program as the
-    // same key without it.
-    const bool shadesNothing = HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyFragment)
-                            || HasKeyword(key.materialKeywords, MaterialKeyword::MotionVectors);
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::SSSRNormalRoughness) && !shadesNothing)
-        defs.push_back("GE_SSSR_NORMAL_ROUGHNESS");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Iridescence))
-        defs.push_back("GE_IRIDESCENCE_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Fuzz))
-        defs.push_back("GE_FUZZ_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::CoatNormal))
-        defs.push_back("GE_COAT_NORMAL_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::UV1Crossfade))
-        defs.push_back("GE_UV1_CROSSFADE");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::CustomVertexShader))
-        defs.push_back("CUSTOM_VERTEX_SHADER");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::LodCrossfade))
-        defs.push_back("GE_LOD_CROSSFADE");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::DDGI))
-        defs.push_back("GE_DDGI_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::MotionVectors))
-        defs.push_back("GE_MOTION_VECTORS");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::Parallax))
-        defs.push_back("GE_PARALLAX_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ParallaxStepsView))
-        defs.push_back("GE_PARALLAX_STEPS_VIEW_ENABLED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ParallaxDepthOffset))
-        defs.push_back("GE_PARALLAX_DEPTH_OFFSET");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ParallaxDepthFromPrepass))
-        defs.push_back("GE_PARALLAX_DEPTH_FROM_PREPASS");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ParallaxPrepassDepthMultisample))
-        defs.push_back("GE_PARALLAX_PREPASS_DEPTH_MULTISAMPLE");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::ParallaxDepthTolerance))
-        defs.push_back("GE_PARALLAX_DEPTH_TOLERANCE");
-    // The fog is a property of the shading path, like the SSSR G-buffer above: a key that shades
-    // nothing composes the same program with or without it.
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::HeightFog) && !shadesNothing)
-        defs.push_back("GE_HEIGHT_FOG");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::VolumetricFog) && !shadesNothing)
-        defs.push_back("GE_VOLUMETRIC_FOG_FORWARD");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::VolumetricClouds) && !shadesNothing)
-        defs.push_back("GE_CLOUDS_IN_FRONT");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::PremultipliedBlend))
-        defs.push_back("GE_BLEND_PREMULTIPLIED");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::AdditiveBlend))
-        defs.push_back("GE_BLEND_ADDITIVE");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::MultiplyBlend))
-        defs.push_back("GE_BLEND_MULTIPLY");
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::UnfoggedBlend))
-        defs.push_back("GE_BLEND_UNFOGGED");
 
-    defs.push_back("LIGHTING_MODEL_" + ToUpperSnakeCase(lightingModelName));
+    // The world pass ORs its pass keywords onto every key of a view (WorldRenderNode.cpp). A key that shades nothing
+    // drops the shading-only ones, so it composes the same program as the same key without them. A surface capture
+    // also lights nothing, so it drops the lighting inputs and binds none of their resources.
+    const bool capturesSurface = HasKeyword(key.materialKeywords, MaterialKeyword::SurfaceCapture);
+    const bool shadesNothing = ShadesNothing(key);
+    for (const MaterialKeywordDefine& entry : kMaterialKeywordDefines)
+    {
+        const bool dropped = (entry.Scope == MaterialDefineScope::Shading && shadesNothing)
+                          || (entry.Scope == MaterialDefineScope::Lighting && capturesSurface);
+        if (HasKeyword(key.materialKeywords, entry.Keyword) && !dropped)
+            defs.emplace_back(entry.Name);
+    }
 
-    // Device-wide, not per-material: the compat profile selects the fixed
-    // material texture bindings and the derivative/LOD fallbacks that the
-    // WebGPU-class target needs (Includes/compat_profile.glsl).
-    if (IsCompatShaderProfile())
-        defs.push_back("GE_COMPAT_PROFILE");
-    // Device-wide as well. Only the relief footprint reads it, so it reaches only the keys that march:
-    // a Parallax key in a shading shape or in the depth-offset prepass shape, the condition
-    // Includes/surface_io.glsl names GE_PARALLAX_MARCH. Every other program's defines, and its on-disk
-    // cache entry, stay the same on any device.
-    const bool depthOffsetPrepass = HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyFragment) &&
-                                    HasKeyword(key.materialKeywords, MaterialKeyword::ParallaxDepthOffset);
-    const bool marchesParallax = HasKeyword(key.materialKeywords, MaterialKeyword::Parallax) &&
-                                 (!shadesNothing || depthOffsetPrepass) &&
-                                 !HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyTransmissionColor);
-    if (marchesParallax && AreInterpolationFunctionsAvailable() && !IsCompatShaderProfile())
-        defs.push_back("GE_INTERPOLATION_FUNCTIONS");
-    // Device-wide too, and only the procedural vertex modifiers read it (the terrain clips at its
-    // authored edge), so it reaches only CustomVertexShader keys.
-    if (HasKeyword(key.materialKeywords, MaterialKeyword::CustomVertexShader) && AreClipDistancesAvailable() &&
-        !IsCompatShaderProfile())
-        defs.push_back("GE_CLIP_DISTANCE");
+    defs.push_back(std::string(kLightingModelDefinePrefix) + ToUpperSnakeCase(lightingModelName));
+
+    for (const std::string_view define : DeviceDefines(key))
+        defs.emplace_back(define);
 
     return defs;
 }

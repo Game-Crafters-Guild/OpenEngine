@@ -4,9 +4,9 @@
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -17,14 +17,7 @@ namespace
 {
 namespace fs = std::filesystem;
 
-// The interpreter that runs shadercook.py. Overridable so a host whose default
-// python3 is not the one with the toolchain can point at the right one.
-const char* PythonInterpreter()
-{
-    if (const char* env = std::getenv("GE_PYTHON"))
-        return env;
-    return "python3";
-}
+constexpr const char* kPythonFix = "install Python 3 or set GE_PYTHON to its path";
 
 bool WriteTextFile(const fs::path& path, const std::string& text, std::string& outError)
 {
@@ -33,7 +26,7 @@ bool WriteTextFile(const fs::path& path, const std::string& text, std::string& o
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out.is_open())
     {
-        outError = "cannot write " + path.string();
+        outError = "cannot write " + PathToUtf8(path);
         return false;
     }
     out << text;
@@ -45,16 +38,16 @@ bool ReadBytes(const fs::path& path, std::vector<uint8_t>& out, std::string& out
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open())
     {
-        outError = "cannot read " + path.string();
+        outError = "cannot read " + PathToUtf8(path);
         return false;
     }
     out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     return true;
 }
 
-// One stage through shadercook.py. The stage is inferred from the extension,
-// so the scratch file must carry .vert / .frag.
-bool CookStage(const WebWgslCookRequest& request, const std::string& stageKey,
+// One stage through shadercook.py, started by `interpreter`. The stage is inferred from the
+// extension, so the scratch file must carry .vert / .frag.
+bool CookStage(const WebWgslCookRequest& request, const fs::path& interpreter, const std::string& stageKey,
                const std::string& source, const char* extension,
                std::vector<uint8_t>& outWgsl, std::string& outError)
 {
@@ -64,9 +57,9 @@ bool CookStage(const WebWgslCookRequest& request, const std::string& stageKey,
         return false;
 
     std::vector<std::string> arguments;
-    arguments.push_back(request.ShaderCookScript.string());
+    arguments.push_back(PathToUtf8(request.ShaderCookScript));
     arguments.emplace_back("--out-dir");
-    arguments.push_back(request.ScratchDir.string());
+    arguments.push_back(PathToUtf8(request.ScratchDir));
     for (const std::string& define : request.Defines)
     {
         arguments.emplace_back("-D");
@@ -75,25 +68,26 @@ bool CookStage(const WebWgslCookRequest& request, const std::string& stageKey,
     for (const fs::path& root : request.IncludeRoots)
     {
         arguments.emplace_back("-I");
-        arguments.push_back(root.string());
+        arguments.push_back(PathToUtf8(root));
     }
-    arguments.push_back(sourcePath.string());
+    arguments.push_back(PathToUtf8(sourcePath));
 
     // RunProcessCaptured spawns the interpreter directly and merges its stderr
     // into the captured output: no shell parses this line, and the chain's
     // rejections (glslc, naga, tint) all arrive on stderr, where a cook failure
     // is only actionable with that text attached.
-    const std::string interpreter = PythonInterpreter();
-    const ShellProcessResult run = RunProcessCaptured(interpreter, arguments);
+    const ShellProcessResult run = RunProcessCaptured(PathToUtf8(interpreter), arguments);
     if (run.exitCode != 0)
     {
         // Name the composed source: the chain's diagnostics carry line numbers
         // into a file that only exists in the scratch dir. Name the interpreter
-        // too: a failure with no captured output is the interpreter never
-        // starting, and GE_PYTHON is the override that fixes that.
-        outError = "WGSL cook failed for stage '" + stageKey + "' (" + sourcePath.string()
-                   + "), interpreter '" + interpreter + "' exit "
-                   + std::to_string(run.exitCode) + ":\n" + run.output;
+        // too: no output can mean that it did not start, and then the message gives the fix.
+        const std::string details =
+            run.output.empty() ? std::string("No output. If the interpreter did not start, ") + kPythonFix + "."
+                               : run.output;
+        outError = "WGSL cook failed for stage '" + stageKey + "' (" + PathToUtf8(sourcePath)
+                   + "), interpreter '" + PathToUtf8(interpreter) + "' exit "
+                   + std::to_string(run.exitCode) + ":\n" + details;
         return false;
     }
     return ReadBytes(request.ScratchDir / (stem + ".wgsl"), outWgsl, outError);
@@ -103,11 +97,18 @@ bool CookStage(const WebWgslCookRequest& request, const std::string& stageKey,
 
 bool CookWebWgslIntoPackage(const WebWgslCookRequest& request, std::string& outError)
 {
+    const PythonExecutableSearch python = FindPythonExecutable();
+    if (python.Executable.empty())
+    {
+        outError = "Cannot run " + PathToUtf8(request.ShaderCookScript.filename()) + ": " + python.Error;
+        return false;
+    }
+
     std::vector<uint8_t> vertexWgsl;
     std::vector<uint8_t> fragmentWgsl;
-    if (!CookStage(request, "vs", request.VertexSource, ".vert", vertexWgsl, outError))
+    if (!CookStage(request, python.Executable, "vs", request.VertexSource, ".vert", vertexWgsl, outError))
         return false;
-    if (!CookStage(request, "fs", request.FragmentSource, ".frag", fragmentWgsl, outError))
+    if (!CookStage(request, python.Executable, "fs", request.FragmentSource, ".frag", fragmentWgsl, outError))
         return false;
 
     // SPIR-V: the package is rewritten with its own SPIR-V chunks intact and

@@ -1,6 +1,6 @@
 ---
 title: Surface rules
-description: How the Surface Rules effect paints terrain materials by slope, height, noise and latitude, how rule sets replace the rows, and how undo restores them.
+description: How the Surface Rules effect paints terrain materials by slope, height, latitude, and noise, how you add, open, and move rules, how a rule set replaces the rules, and how undo restores them.
 ---
 
 The **Surface Rules** effect paints the materials of a terrain from the shape of the ground. Each rule names a material and the conditions where it applies: rock on steep ground, snow on high ground, grass on gentle ground. You add the effect to a terrain volume with **Add Effect**. A new terrain gets a Surface Rules effect with a default set of rules.
@@ -9,15 +9,45 @@ The **Surface Rules** effect paints the materials of a terrain from the shape of
 
 A rule has a **Material**, a **Mode** and a **Strength**:
 
-- **Blend** adds the rule's weight to its material, and the weights of all materials are then scaled to a sum of 1. **Replace** moves every material toward the rule's material: where the weight is full, the ground is that material alone.
+- **Blend** adds the rule's weight to its material. When the weights of all materials add up to more than 1, they are scaled to a sum of 1. Where they add up to less than 1, the first material fills the rest: a rule at half weight on bare ground gives half its material and half the first material. **Replace** moves every material toward the rule's material: where the weight is full, the ground is that material alone.
 - **Strength** scales the rule's weight, from 0 to 1.
 
-A rule applies where all of its conditions apply: the weights of its conditions multiply. A rule with no condition applies everywhere. Click **Add Condition** to add a condition, and **Add Rule** to add a rule.
+A rule applies where all of its conditions apply: the weights of its conditions multiply. A rule with no condition applies everywhere. To add a condition, open the rule's menu (the button at the right of its heading, or a right-click on the heading) and click **Add Condition**.
+
+## The rule list
+
+The rules show as a list, one row per rule, in the order they apply: a later rule applies over an earlier one. Each row says its place, its material, and where it applies, for example **3. Polar Snow · latitude 70° to 90°**. A rule with no condition says **everywhere**.
+
+- Click a row to open the rule and edit it. Click it again to close it.
+- Drag a row up or down to move the rule. A line shows where the rule lands. The rule's menu also has **Move Up** and **Move Down**.
+- Each move is one undo step.
+
+## Add Rule
+
+**Add Rule**, above the list, opens a picker with two groups:
+
+- **Add one rule**: **Empty rule** (a rule with no condition, which covers the whole volume until you give it one), and ready-made rules. The new rule goes at the bottom of the list, open, so that you can edit it at once.
+- **Start from a rule set**: the rule sets for the terrain type (see [Rule sets](#rule-sets)).
+
+Type in the picker to search, or choose a group in the filter at the right of the search field.
+
+| Ready-made rule | Terrain | Rule |
+|---|---|---|
+| Snow at the poles | Planet | Snow from 70° of latitude to each pole, fading in over 8°. |
+| Rock on steep ground | Flat and planet | Rock from 57° of slope, fading in over 25°. |
+
+To add a polar snow rule to a planet's rules, click **Add Rule**, then **Snow at the poles**. On a planet, the rules are saved but do not paint (see the note below).
 
 Each condition has a **Measures** value, a **Band** and a **Feather**:
 
 - The **Band** is the range of the measure where the condition has full weight.
-- The **Feather** is the width past each edge of the band where the weight falls to 0. A feather of 0 is a hard edge. **Feather Shape** sets the falloff curve: **Linear** or **Smoothstep**.
+- The **Feather** is the width past each edge of the band where the weight falls to 0, in the unit of the measure. A new condition starts with a feather of a tenth of its measure's domain: 9° for **Slope (degrees)** or a latitude, 0.1 for **Noise** or **Slope (0-1 raw)**, a tenth of the height range for a height. **Feather Shape** sets the falloff curve: **Linear** or **Smoothstep**.
+
+Every border between materials is also about 2 meters wide on the ground, at every number of height samples per meter. The engine takes the weight of a rule at a height sample as the average weight of the samples up to 1 meter around it. This matters where the measure changes fast: at a sharp crease the slope can jump past a whole feather between two neighboring height samples. On smooth ground the average is the same as the weight at the point, so a border does not move. A feather of 0 gives a border of this width. The edge of a rule's area is a border too: with a falloff of 0 it also spreads over about 2 meters. On a planet, the average reaches at most 3 samples on each side, so where the samples of a planet are 1/4 meter apart or closer, its borders are narrower.
+
+:::tip[Narrow features]
+A rule cannot make a feature that is narrower than about 2 meters. A strip that a rule makes 1 meter wide shows as a pale band about 3.5 meters wide, at about 60 percent of its material, and a feather of 0 does not make it sharp again. On a terrain with many height samples per meter, a feature that a rule makes narrower than 2 meters does not keep a border of its own. To make a sharp, narrow feature, such as a path or a thin line of rock, paint it with a paint layer. A painted strip keeps its width.
+:::
 
 ## Measures
 
@@ -26,20 +56,20 @@ Each condition has a **Measures** value, a **Band** and a **Feather**:
 | Slope (degrees) | The angle of the ground from horizontal. Use this measure to author slope. | 0° (flat) to 90° (vertical) |
 | Slope (0-1 raw) | 1 minus the cosine of the ground's angle from horizontal: 0 on flat ground, 1 on a vertical face. On a planet, flat ground faces the local up. It is not an angle: on a flat terrain the terrain's **Height Scale** changes it. | 0 to 1 |
 | Height (meters) | On a flat terrain, the meters above the terrain's base. On a planet, the meters above the planet's radius: below 0 in the lowlands. The band does not move when the terrain entity moves. | The terrain's height range |
+| Latitude (degrees) | The angle from the equator: 0° at the equator, 90° at each pole. The poles are on the planet's up axis (+Y in the planet's space), so a rotated planet rotates its poles. Only a planet lists this measure: the list reads the kind of the terrain that carries the effect. | 0° to 90° |
 | Noise | Value noise from 0 to 1, with its own frequency and seed. It breaks up the bands that the other measures make. | 0 to 1 |
-| Latitude (degrees) | The angle from the equator: 0° at the equator, 90° at each pole. The poles are on the planet's up axis (+Y in the planet's space), so a rotated planet rotates its poles. Only a planet lists this measure. | 0° to 90° |
 
-The rules section shows the height range of the terrain under the rules. A rule whose Latitude band runs from 60° or more to 90° has the word "Polar" before its material in its heading, for example **Polar Snow**.
+The rules section shows the height range of the terrain under the rules. A rule whose Latitude band runs from 60° or more to 90° has the word "Polar" before its material in its row, for example **Polar Snow**.
 
 :::note
-On a planet, the Surface Rules effect does not paint. The Inspector shows the notice "Surface rules do not paint a planet." The rows are saved with the scene. Shape a planet's ground with the Noise, Flatten and Stamp effects or with Sculpt zones.
+On a planet, the Surface Rules effect does not paint. The Inspector shows the notice "Surface rules do not paint a planet." The rules are saved with the scene. Shape a planet's ground with the Noise, Flatten and Stamp effects or with Sculpt zones.
 
-A planet's ground uses the planet's default rows: grass in the lowlands, dirt and snow with height, and rock on steep ground. The engine makes the material weights and the ground normal of the ground near the camera from the planet's height, and it makes them again when you sculpt. Until the ground near the camera is ready, that ground shows the first material.
+A planet's ground uses the planet's default rules: grass in the lowlands, dirt and snow with height, and rock on steep ground. The engine makes the material weights and the ground normal of the ground near the camera from the planet's height, and it makes them again when you sculpt. Until the ground near the camera is ready, that ground shows the first material.
 :::
 
 ## Rule sets
 
-The control **Replace rules with...**, under **Add Rule**, lists the rule sets for the terrain type. Its tooltip describes each rule set.
+**Add Rule** lists the rule sets for the terrain type in its group **Start from a rule set**, each with its description. When the effect has rules, the description of each rule set starts with **Replaces all rules**.
 
 | Terrain | Rule set | Rules |
 |---|---|---|
@@ -49,10 +79,20 @@ The control **Replace rules with...**, under **Add Rule**, lists the rule sets f
 | Planet | Ice Moon | Snow everywhere, rock on steep ground. |
 | Planet | Barren | Rock everywhere, dirt in gentle lowlands. |
 
-When you select a rule set, it replaces every rule of the effect. The other fields of the effect stay. The rule set places its height bands in the terrain's height range. On a planet, the height range comes from the planet's relief.
+A rule set replaces every rule of the effect. When the effect has rules, the editor asks first, for example "Replace rules with Temperate?": **Replace Rules** replaces them, **Cancel** keeps them. When the effect has no rule, the rule set applies at once. The other fields of the effect stay. The rule set places its height bands in the terrain's height range. On a planet, the height range comes from the planet's relief.
 
 ## Undo
 
-Replacing the rules is one undo step, named "Replace rules with" and the rule set's name. One undo restores the rules that you had before.
+Adding a rule, moving a rule, and starting from a rule set are each one undo step. The rule set's step has the rule set's name, for example "Start from Temperate rules". One undo restores the rules that you had before.
 
-The default rules of a new terrain follow the terrain's height range: when the range changes (a new heightmap or a new source), the bands move with it. When you edit a rule or replace the rules, the rules are yours and stay where you put them.
+## Default rules
+
+The default rules of a new terrain follow the terrain's height range: when the range changes, the bands move with it. On a flat terrain the height range is the lowest and highest point of the terrain's ground with everything that shapes it: its source (a heightmap, a noise or a height function), its Height Scale, its modifier volumes and its sculpting. The engine reads that ground on a grid over the whole terrain, so the parts of the terrain that load as the camera moves do not change the range, and the bands stay in place while you move through the scene. When you add, move, change, switch on or off, or remove a modifier volume, or sculpt, the engine reads the ground again in the background and the bands move to the new range a moment later. While you drag a volume, the bands follow the drag. When you edit a rule or replace the rules, the rules are yours and stay where you put them.
+
+The grid uses the terrain's own samples, at most 513 of them along the terrain's longer side. At one sample a meter its spacing is 1 m on a terrain of 512 m, 4 m on 2 km, 16 m on 8 km and 64 m on 32 km. A peak or a pit narrower than the spacing can be missed, by at most the rise of the ground over half the spacing along each axis. Paint, color and grass effects do not change the height, so they do not change the range.
+
+The default snow band starts at 85 percent of the height range and fades in over 15 percent of it. The range is the single lowest and highest point, so one tall peak or one deep pit moves the band on the whole terrain.
+
+To put the snow at another height, edit the height condition of the **Snow** rule: for example, raise its lowest height to keep snow off the lower slopes of raised ground, or lower it to put snow on summits that the band does not reach. The rule is then yours and stays where you put it.
+
+While the rules are the default rules, the scene file holds only the line `TerrainSurfaceRulesEffect.provisionedDefaults = true` for them, and no rule lines. When the scene opens, the engine places the default rules from the terrain's height range. After you edit a rule or replace the rules, a save writes the rule lines.

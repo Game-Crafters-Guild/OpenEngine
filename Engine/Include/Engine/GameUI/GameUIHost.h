@@ -67,11 +67,16 @@ class GameUIHost
     // current subtree set.
     bool SyncDocuments(ECS::World* world);
 
-    // No pointer is over the surface any more: cancel the gesture from the host's
-    // own button state and leave hover. A held primary press then waits for its
-    // release, so call this when that release still reaches the host (the
-    // window keeps reporting it); otherwise call CancelPointer(Released).
+    /// The pointer left the surface, and the window keeps reporting its moves and releases
+    /// (the platform holds the pointer for the window that has a button down). A press in
+    /// flight goes on until its release, and a release outside the surface then ends the
+    /// hover; with no press, hover leaves the surface now.
     void OnPointerLeave();
+
+    /// Cancel the gesture from the host's own button state and leave hover: the UI it
+    /// reached is gone. A held primary press then waits for its release, so call this when
+    /// that release still reaches the host; otherwise call CancelPointer(Released).
+    void CancelGesture();
 
     // Pointer delivery, in composite-target pixels, with synchronous dispatch
     // and no render or layout tick needed.
@@ -238,11 +243,14 @@ class GameUIHost
     // cursor.
     bool PointerTreeReplacedUnderPress() const;
 
-    // The pointer stream ended for this surface (Game View viewport exit). Unlike a
-    // window leave in the editor chrome — where the OS keeps delivering moves and the
-    // real release to a captured element — no further pointer sample will ever reach
-    // this UIManager, so an in-flight press of any button has to be terminated here.
-    void PointerLeftSurface();
+    // The pointer stream ended for this surface (the Game View hidden, rebound or
+    // destroyed). Unlike a pointer that leaves the surface, no further sample and no
+    // release will reach this UIManager, so a press of any button ends here.
+    void EndPointerStream();
+
+    // A release that ended the press outside the surface completes the leave that the
+    // press held back: the hover goes and Update drops to its passive path.
+    void LeaveIfReleasedOutside();
 
     // Per-frame UI tick. extentW/H size the layout to the composite target.
     void Update(float deltaTime, uint32_t extentW, uint32_t extentH);
@@ -276,7 +284,7 @@ class GameUIHost
         uint64_t SeenFrame = 0;     // mark-and-sweep for removal
     };
 
-    using SubtreeMap = std::unordered_map<uint64_t /*EntityId*/, SubtreeState>;
+    using SubtreeMap = std::unordered_map<uint64_t /* EntityHandle::Bits() */, SubtreeState>;
 
     void RemoveSubtree(uint64_t entityId);
 
@@ -310,6 +318,7 @@ class GameUIHost
     uint64_t m_FrameCounter = 0;
     uint64_t m_BindGeneration = 0;
     float m_PointerX=0.0f, m_PointerY=0.0f;
+    uint32_t m_ExtentW = 0, m_ExtentH = 0; // the last laid-out composite extent, in the pointer's pixels
     bool m_Interactive = false;   // true while a pointer is over the host (set by a move or a button, cleared on leave); drives Update's interactive flag
     bool m_PrimaryDown = false;   // last primary-button state, to emit edge events
     bool m_PointerWasOver = false; // last frame had a pointer; clears hover on the over→off edge

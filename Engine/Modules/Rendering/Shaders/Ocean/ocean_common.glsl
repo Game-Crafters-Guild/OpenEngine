@@ -9,6 +9,7 @@
 #define GE_OCEAN_COMMON_GLSL
 
 #include "Ocean/ocean_cascade_common.glsl"
+#include "Water/water_optics.glsl"
 
 const float GE_OCEAN_GRAVITY = 9.81;
 const int   GE_OCEAN_MAX_GERSTNER = 16;
@@ -16,6 +17,8 @@ const int   GE_OCEAN_MAX_GERSTNER = 16;
 // FFT cascade count — must match GE_FFT_CASCADES (ocean_fft_common.glsl) and
 // CASCADE_COUNT in C++. Each cascade c is a tileable 0.5*2^c m displacement patch.
 const int   GE_OCEAN_FFT_CASCADES = 16;
+// Detail normal tile levels with a pattern offset (kOceanDetailNormalLevels in C++); the tile of level n is 8 * 2^n.
+const int   GE_OCEAN_DETAIL_NORMAL_LEVELS = 16;
 
 // Legacy analytic wave layout. Kept in the SSBO tail for binary compatibility;
 // the runtime ocean shape is FFT-driven.
@@ -27,7 +30,7 @@ struct GerstnerWaveGPU
     float Wavelength;
     float Steepness;
     float Speed;
-    float Pad0;
+    float SectorPhase; // radians: the wave's phase at the origin of the reader's sector
     float Pad1;
 };
 
@@ -92,7 +95,7 @@ layout(std430, set = 2, binding = 1) readonly buffer OceanParamsBuffer
     // extinction; w = screen-space refraction distortion strength. Lane B:
     // x = grab-available flag (1 = sample the scene grab; 0 = opaque),
     // y = grab depth-matched flag, then the shallow clarity window (meters of
-    // view-ray path, and the fog scale at the surface; see OceanShallowFogScale).
+    // view-ray path, and the fog scale at the surface; see WaterShallowFogScale).
     // Lane C: x = falloff start distance, y = end distance (0 = auto),
     // z = falloff power, w = mode (0 exponential, 1 linear, 2 smooth).
     vec4  uDepthFogRefraction; // rgb = DepthFogDensity, a = RefractionStrength
@@ -172,16 +175,32 @@ layout(std430, set = 2, binding = 1) readonly buffer OceanParamsBuffer
     float uMaxHorizontalDisplacement;
     float uMaxVerticalDisplacement;
     float uRespectShallowAttenuation;
-    // Surface geometry lane. Cells per ring tile side (ocean_ring_layout.glsl).
+    // Surface geometry lane. Cells per ring tile side (ocean_ring_layout.glsl), and the eye the rings
+    // follow: X and Z relative to the view's sector origin, Y in world meters.
     float uRingCellsPerTile;
-    float uWaveOriginOffsetX;
-    float uWaveOriginOffsetZ;
-    float uGeometryPad0;
+    float uRingEyeX;
+    float uRingEyeY;
+    float uRingEyeZ;
+    // The view's sector frame: the ring snap phase, and the FFT pattern offset that every FFT read adds
+    // to its point relative to the view's sector. Both 0 at sector X and Z 0.
+    vec2  uRingSnapPhase;
+    vec2  uPatternOffset;
     // Foam material detail, mirror of OceanParamsGPU.
     float uFoamNormalStrength;
     float uFoamBubbleCoverage;
     float uFoamBubbleParallax;
     float uFoamRoughness;
+    // The view's pattern frame (WriteOceanPatternFrame): each pattern that is not the FFT adds the
+    // view's sector origin, reduced by that pattern's own period, to its point. All 0 at sector X and Z 0.
+    vec3  uDetailRipplePhase;          // rad per analytic ripple (WaterDetailNormal)
+    float uPatternFramePad0;
+    vec4  uMaterialEdgePhase;          // rad per edge-warp term (OceanMaterialEdgeWarp)
+    vec4  uCausticsOffset;             // UV modulo 1: xy the first caustics layer, zw the second
+    vec2  uCausticsDistortionOffset;   // UV modulo 1 of the caustics distortion sample
+    vec2  uPatternFramePad1;
+    vec2  uDetailNormalOffset[GE_OCEAN_DETAIL_NORMAL_LEVELS]; // UV modulo 1 of the detail tile 8 * 2^level
+    vec2  uFoamTextureOffset[6];       // UV modulo 1 per foam read (kWaterFoam*)
+    vec4  uFoamCellOffset[8];          // per untextured foam read, macro then micro: xy cells, zw fraction
     GerstnerWaveGPU uWaves[];
 };
 
@@ -378,15 +397,84 @@ float OceanSampleSeabedDepthAtScale(vec2 worldXZ, float minTexelSize)
 #endif // GE_COMPAT_PROFILE
 }
 
-// Shallow clarity window: the factor the surface scales its depth-fog alpha by.
-// Over the first uShallowClarityDistance meters of view-ray path through the
-// water it rises from uShallowClarityFloor to 1, so the seabed and its caustics
-// stay readable in shallow water whatever the density; past it the fog is
-// unscaled. Seen from below the surface (underBelow = 1) there is no window.
-float OceanShallowFogScale(float waterDist, float underBelow)
+// The planar capture's radiance per unit of reflection weight. The sample is premultiplied (the capture
+// clears to alpha 0, an opaque draw writes 1), so its rgb already carries its coverage. `cover` is the
+// share of the reflected environment it hides; a strength above 1 brightens the objects.
+vec3 OceanPlanarReflectionRadiance(vec4 planar, float strength, out float cover)
 {
-    float shallowClarity = smoothstep(0.0, uShallowClarityDistance, waterDist);
-    return mix(mix(uShallowClarityFloor, 1.0, shallowClarity), 1.0, underBelow);
+    cover = clamp(planar.a * strength, 0.0, max(strength, 1.0));
+    return planar.rgb * max(strength, 0.0);
+}
+
+// The relative slack of OceanMirrorTexelsOverWater: float error, and the wave height between a texel and the fragment.
+const float kOceanMirrorWaterDepthSlack = 0.005;
+
+// Which of four planar-capture texels lie over water in the main view (1) or over land (0), from the linear eye
+// depths on each texel's ray: of the opaque surface, and of the water plane (0 or less: the ray misses the plane).
+// Over land the opaque surface is in front of the plane, and the texel holds the scene behind the shore.
+vec4 OceanMirrorTexelsOverWater(vec4 opaqueEyeDepth, vec4 waterEyeDepth)
+{
+    return vec4(greaterThan(waterEyeDepth, vec4(0.0))) *
+           vec4(greaterThanEqual(opaqueEyeDepth, waterEyeDepth * (1.0 - kOceanMirrorWaterDepthSlack)));
+}
+
+// One view ray's terms, affine in (NDC x, NDC y, raw depth, 1): the view-space z, the w of the inverse projection,
+// and the height over the eye (`upView` is the world up in view space). A point of the ray is (x, y, z) / w.
+struct OceanRayTerms
+{
+    vec4 Z;
+    vec4 W;
+    vec4 Up;
+};
+
+OceanRayTerms OceanMakeRayTerms(mat4 inverseProjection, vec3 upView)
+{
+    OceanRayTerms terms;
+    terms.Z = vec4(inverseProjection[0].z, inverseProjection[1].z, inverseProjection[2].z, inverseProjection[3].z);
+    terms.W = vec4(inverseProjection[0].w, inverseProjection[1].w, inverseProjection[2].w, inverseProjection[3].w);
+    terms.Up = vec4(dot(upView, inverseProjection[0].xyz), dot(upView, inverseProjection[1].xyz),
+                    dot(upView, inverseProjection[2].xyz), dot(upView, inverseProjection[3].xyz));
+    return terms;
+}
+
+// The screen-UV offset of the raster jittered by `jitterNdc` from the unjittered raster. NDC y points up and screen
+// V points down.
+vec2 OceanJitterScreenOffset(vec2 jitterNdc)
+{
+    return jitterNdc * vec2(0.5, -0.5);
+}
+
+// The screen UV of a point in the unjittered raster, from its screen UV in the raster jittered by `jitterNdc`.
+vec2 OceanUnjitteredScreenUV(vec2 jitteredScreenUV, vec2 jitterNdc)
+{
+    return jitteredScreenUV - OceanJitterScreenOffset(jitterNdc);
+}
+
+// The UV that gathers the 2x2 screen pixels nearest `screenUV` from a depth target of `depthSize` pixels.
+vec2 OceanDepthGatherUV(vec2 screenUV, vec2 depthSize)
+{
+    return (floor(screenUV * depthSize - 0.5) + 1.0) / depthSize;
+}
+
+// 1 when the main view sees water at all four screen pixels nearest `screenUV`, else 0. `gatheredRawDepth` holds
+// their raw depths in textureGather order (x0 y1, x1 y1, x1 y0, x0 y0), y down the screen. Each pixel uses its own
+// ray: the linear eye depth of its opaque surface against that of the water plane at `waterHeightOverEye` over the eye.
+float OceanScreenPixelsOverWater(vec2 screenUV, vec2 depthSize, vec4 gatheredRawDepth, OceanRayTerms terms,
+                                 float waterHeightOverEye)
+{
+    vec2 corner = floor(screenUV * depthSize - 0.5);
+    vec2 ndc0 = vec2((corner.x + 0.5) / depthSize.x * 2.0 - 1.0, 1.0 - 2.0 * (corner.y + 0.5) / depthSize.y);
+    vec2 ndc1 = ndc0 + vec2(2.0, -2.0) / depthSize;
+    vec4 ndcX = vec4(ndc0.x, ndc1.x, ndc1.x, ndc0.x);
+    vec4 ndcY = vec4(ndc1.y, ndc1.y, ndc0.y, ndc0.y);
+    vec4 z = terms.Z.x * ndcX + terms.Z.y * ndcY + terms.Z.z * gatheredRawDepth + terms.Z.w;
+    vec4 w = terms.W.x * ndcX + terms.W.y * ndcY + terms.W.z * gatheredRawDepth + terms.W.w;
+    vec4 up = terms.Up.x * ndcX + terms.Up.y * ndcY + terms.Up.z * gatheredRawDepth + terms.Up.w;
+    vec4 opaqueEye = abs(z / w);
+    // On one ray the eye depth is proportional to the height over the eye, so the plane's eye depth is a ratio.
+    vec4 waterEye = opaqueEye * waterHeightOverEye * w / up;
+    vec4 overWater = OceanMirrorTexelsOverWater(opaqueEye, waterEye);
+    return min(min(overWater.x, overWater.y), min(overWater.z, overWater.w));
 }
 
 // The water's ambient light: the procedural sky dome desaturated toward its
@@ -400,11 +488,6 @@ vec3 OceanSkyAmbient()
     const float kOceanAmbientDesat = 0.6;
     float ambientLum = dot(skyAmbient, vec3(0.2126, 0.7152, 0.0722));
     return mix(skyAmbient, vec3(ambientLum), kOceanAmbientDesat);
-}
-
-vec3 OceanBlendIblAmbient(vec3 fallbackAmbient, vec3 irradiance, float iblIntensity)
-{
-    return mix(fallbackAmbient, irradiance * iblIntensity, clamp(iblIntensity, 0.0, 1.0));
 }
 
 // Weight of the finer of two cascades at cascade UV `uv`: 1 inside, fading to 0
@@ -459,7 +542,8 @@ float OceanSampleSeabedDepth(vec2 worldXZ)
 // dilate/stretch the web on the refracted background. Returns a per-channel
 // factor centred on 1.0 (multiply into the refracted scene colour). Returns 1.0
 // (no change) when the caustics texture is unavailable.
-//   worldXZ   = the surface fragment's world XZ (proxy for the seabed footprint)
+//   worldXZ   = the surface fragment's XZ relative to the view's sector (proxy for the seabed footprint);
+//               uCausticsOffset and uCausticsDistortionOffset add the sector origin
 //   depthDist = view path length through water to the seabed (meters)
 //   sunDir    = unit vector toward the sun
 vec3 OceanCaustics(vec2 worldXZ, float depthDist, vec3 sunDir)
@@ -485,7 +569,7 @@ vec3 OceanCaustics(vec2 worldXZ, float depthDist, vec3 sunDir)
     vec2 distort = vec2(0.0);
     if (uCausticsTextureAvailable == 0u)
     {
-        vec2 distUV = worldXZ / max(uCausticsDistortionScale, 1e-3);
+        vec2 distUV = worldXZ / max(uCausticsDistortionScale, 1e-3) + uCausticsDistortionOffset;
         vec2 caustN = texture(uOceanCaustics, distUV).rg * 2.0 - 1.0;
         distort = caustN * uCausticsDistortionStrength;
     }
@@ -498,8 +582,8 @@ vec3 OceanCaustics(vec2 worldXZ, float depthDist, vec3 sunDir)
     // Two scrolling samples at slightly different scales/phases (the reference
     // overlaps two lookups of the same web so the focus shimmers rather than
     // sliding rigidly). Read the B channel — the caustic intensity.
-    vec2 uv1 = basePos * invScale + vec2(0.044 * t + 17.16, -0.169 * t) + 1.30 * distort;
-    vec2 uv2 = 1.37 * basePos * invScale + vec2(0.248 * t, 0.117 * t) + 1.77 * distort;
+    vec2 uv1 = (basePos * invScale + vec2(0.044 * t + 17.16, -0.169 * t) + 1.30 * distort) + uCausticsOffset.xy;
+    vec2 uv2 = (1.37 * basePos * invScale + vec2(0.248 * t, 0.117 * t) + 1.77 * distort) + uCausticsOffset.zw;
     float a = textureLod(uOceanCaustics, uv1, mip).b;
     float b = textureLod(uOceanCaustics, uv2, mip).b;
 
@@ -729,6 +813,13 @@ vec4 OceanSampleWaveMask(vec2 worldXZ)
 #endif // GE_COMPAT_PROFILE
 }
 
+// The UV of an FFT tile of `worldSize` meters at `point`, a point relative to the view's sector: the
+// pattern offset is added last, so the tile reads the pattern of the world point (0 at sector X and Z 0).
+vec2 OceanFFTPatternUV(vec2 point, float worldSize)
+{
+    return point / worldSize + fract(uPatternOffset / worldSize);
+}
+
 float OceanDisplacementBandWeight(float worldSize, float minWorldSize)
 {
     if (minWorldSize <= 1e-4)
@@ -745,15 +836,11 @@ float OceanFFTMaxWavelength(uint cascade, uint cascadeCount)
     return (cascade + 1u == cascadeCount) ? worldSize : worldSize * 0.25;
 }
 
-// Sum the FFT displacement cascades at a world XZ point, optionally dropping
-// cascades whose represented wavelengths are below a stable world-space
-// footprint. The raw form is still available for exact height queries; render
-// shading/geometry can pass a minimum wave size so sub-pixel FFT bands do not
-// shimmer when the camera moves.
-vec3 OceanSampleDisplacementFilteredAniso(vec2 worldXZ, float minHorizontalWorldSize, float minVerticalWorldSize)
+// Sum the FFT displacement cascades at `pointXZ`, relative to the view's sector (OceanFFTPatternUV). The render
+// passes a minimum wave size so sub-pixel bands do not shimmer as the camera moves; 0 keeps every cascade.
+vec3 OceanSampleDisplacementFilteredAniso(vec2 pointXZ, float minHorizontalWorldSize, float minVerticalWorldSize)
 {
     vec3 disp = vec3(0.0);
-    vec2 phaseXZ = worldXZ + vec2(uWaveOriginOffsetX, uWaveOriginOffsetZ);
     uint count = min(uFFTCascadeCount, uint(GE_OCEAN_FFT_CASCADES));
     for (uint c = 0u; c < count; ++c)
     {
@@ -763,7 +850,7 @@ vec3 OceanSampleDisplacementFilteredAniso(vec2 worldXZ, float minHorizontalWorld
         float vBand = OceanDisplacementBandWeight(maxWavelength, minVerticalWorldSize);
         if (max(hBand, vBand) <= 1e-4)
             continue;
-        vec2 uv = phaseXZ / worldSize;
+        vec2 uv = OceanFFTPatternUV(pointXZ, worldSize);
         vec3 d = textureLod(uOceanDisplacement, vec3(uv, float(c)), 0.0).xyz;
         disp += vec3(d.x * hBand, d.y * vBand, d.z * hBand);
     }
@@ -858,7 +945,7 @@ vec4 OceanSampleLocalFFTMask(vec2 worldXZ, uint page)
 #endif // GE_COMPAT_PROFILE
 }
 
-vec3 OceanSampleLocalFFTDisplacementFilteredAniso(vec2 worldXZ,
+vec3 OceanSampleLocalFFTDisplacementFilteredAniso(vec2 pointXZ,
                                                   uint stream,
                                                   float minHorizontalWorldSize,
                                                   float minVerticalWorldSize)
@@ -867,7 +954,6 @@ vec3 OceanSampleLocalFFTDisplacementFilteredAniso(vec2 worldXZ,
     return vec3(0.0);
 #else
     vec3 disp = vec3(0.0);
-    vec2 phaseXZ = worldXZ + vec2(uWaveOriginOffsetX, uWaveOriginOffsetZ);
     uint count = min(uFFTCascadeCount, uint(GE_OCEAN_FFT_CASCADES));
     for (uint c = 0u; c < count; ++c)
     {
@@ -877,7 +963,7 @@ vec3 OceanSampleLocalFFTDisplacementFilteredAniso(vec2 worldXZ,
         float vBand = OceanDisplacementBandWeight(maxWavelength, minVerticalWorldSize);
         if (max(hBand, vBand) <= 1e-4)
             continue;
-        vec2 uv = phaseXZ / worldSize;
+        vec2 uv = OceanFFTPatternUV(pointXZ, worldSize);
         vec3 local = vec3(0.0);
         if (stream == 0u)
             local = textureLod(uOceanLocalDisplacement0, vec3(uv, float(c)), 0.0).xyz;
@@ -990,17 +1076,15 @@ vec3 OceanShapeDisplacement(vec2 worldXZ)
     return OceanShapeDisplacementFiltered(worldXZ, 0.0);
 }
 
-// Analytic Gerstner surface used by explicitly-authored Gerstner oceans and as
-// the device/query fallback when FFT data is unavailable. It consumes the same
-// wave-mask and local-height cascade as the FFT path so bounded water overrides
-// remain coherent across both representations.
-void EvaluateGerstner(vec2 worldXZ, out vec3 outPos, out vec3 outNormal, out float outFoam)
+// The analytic Gerstner surface at `pointXZ`, relative to the view's sector; each wave adds its SectorPhase
+// last. It draws authored Gerstner oceans and the surface before the FFT is ready, and it reads the wave mask
+// and the local heights as the FFT path does, so bounded water overrides hold on both paths.
+void EvaluateGerstner(vec2 pointXZ, out vec3 outPos, out vec3 outNormal, out float outFoam)
 {
-    vec2 phaseXZ = worldXZ + vec2(uWaveOriginOffsetX, uWaveOriginOffsetZ);
-    vec3 pos = vec3(worldXZ.x, uSeaLevel, worldXZ.y);
+    vec3 pos = vec3(pointXZ.x, uSeaLevel, pointXZ.y);
     vec3 tangent = vec3(1.0, 0.0, 0.0);
     vec3 binormal = vec3(0.0, 0.0, 1.0);
-    vec4 waveMask = OceanSampleWaveMask(worldXZ);
+    vec4 waveMask = OceanSampleWaveMask(pointXZ);
 
     float jacobian = 1.0;
     uint count = min(uGerstnerWaveCount, uint(GE_OCEAN_MAX_GERSTNER));
@@ -1017,7 +1101,7 @@ void EvaluateGerstner(vec2 worldXZ, out vec3 outPos, out vec3 outNormal, out flo
         float q = w.Steepness * uChoppyScale * waveMask.y;
         float amp = w.Amplitude * waveMask.x;
 
-        float phase = k * dot(dir, phaseXZ) + uTime * wf;
+        float phase = (k * dot(dir, pointXZ) + uTime * wf) + w.SectorPhase;
         float s = sin(phase);
         float co = cos(phase);
         float wa = wf * amp;
@@ -1038,10 +1122,10 @@ void EvaluateGerstner(vec2 worldXZ, out vec3 outPos, out vec3 outNormal, out flo
     if (abs(waveMask.z) > 1e-5)
     {
         const float e = 0.5;
-        float hL = OceanSampleWaveMask(worldXZ - vec2(e, 0.0)).z;
-        float hR = OceanSampleWaveMask(worldXZ + vec2(e, 0.0)).z;
-        float hD = OceanSampleWaveMask(worldXZ - vec2(0.0, e)).z;
-        float hU = OceanSampleWaveMask(worldXZ + vec2(0.0, e)).z;
+        float hL = OceanSampleWaveMask(pointXZ - vec2(e, 0.0)).z;
+        float hR = OceanSampleWaveMask(pointXZ + vec2(e, 0.0)).z;
+        float hD = OceanSampleWaveMask(pointXZ - vec2(0.0, e)).z;
+        float hU = OceanSampleWaveMask(pointXZ + vec2(0.0, e)).z;
         tangent.y += (hR - hL) / (2.0 * e);
         binormal.y += (hU - hD) / (2.0 * e);
     }
@@ -1049,29 +1133,6 @@ void EvaluateGerstner(vec2 worldXZ, out vec3 outPos, out vec3 outNormal, out flo
     outPos = pos;
     outNormal = normalize(cross(binormal, tangent));
     outFoam = clamp(1.0 - jacobian, 0.0, 1.0);
-}
-
-// Cheap per-pixel high-frequency normal detail (analytic micro-ripples). Adds
-// the fine surface sparkle that a full FFT spectrum would provide, without any
-// texture. Returns a tangent-space-ish perturbation normal (Y up).
-vec3 OceanDetailNormal(vec2 worldXZ, float time)
-{
-    worldXZ += vec2(uWaveOriginOffsetX, uWaveOriginOffsetZ);
-    const vec2 d1 = vec2(0.80, 0.60);
-    const vec2 d2 = vec2(-0.50, 0.86);
-    const vec2 d3 = vec2(0.20, -0.98);
-    const float k1 = 1.30, k2 = 2.10, k3 = 3.70;
-    const float a1 = 0.060, a2 = 0.040, a3 = 0.022;
-
-    float p1 = dot(d1, worldXZ) * k1 + time * 1.7;
-    float p2 = dot(d2, worldXZ) * k2 + time * 2.3;
-    float p3 = dot(d3, worldXZ) * k3 + time * 3.1;
-
-    // slope = d/dXZ of sum(a*sin(phase)) = sum(a*k*cos(phase)*dir)
-    vec2 slope = a1 * k1 * cos(p1) * d1
-               + a2 * k2 * cos(p2) * d2
-               + a3 * k3 * cos(p3) * d3;
-    return normalize(vec3(-slope.x, 1.0, -slope.y));
 }
 
 #endif // GE_OCEAN_COMMON_GLSL

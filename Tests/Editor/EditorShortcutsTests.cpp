@@ -5,6 +5,8 @@
 #include "EditorContextMenu/DirectoryMenuEditItems.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
 #include "EditorInputActions.h"
+#include "SceneView/SceneViewport/SceneViewCameraGesture.h"
+#include "Terrain/TerrainBrush/TerrainBrushSettings.h"
 #include "UI/Controls/ItemSizeSlider.h"
 #include "UI/Interaction/ItemResizeGesture.h"
 #include "UI/UIEvents.h"
@@ -402,6 +404,45 @@ TEST(EditorShortcutsBindings, HierarchyKeysNameTheEntityEditCommands)
     EXPECT_EQ(Editor::HierarchyEntityCommandForKey(Input::kKeyCode_Enter, 0), 0u);
 #endif
 }
+
+// The Scribe outline's key map, through the catalog's defaults: Delete removes the selected state, as Delete deletes
+// the selected entity in the Hierarchy. Shift+Delete does not.
+TEST(EditorShortcutsBindings, DeleteRemovesTheSelectedStateInTheScribeOutline)
+{
+    ScopedCatalogDefaultBindings defaults;
+    EXPECT_TRUE(Editor::MatchesCatalogShortcut("Scribe", "Remove State", Input::kKeyCode_Delete, 0));
+    EXPECT_FALSE(Editor::MatchesCatalogShortcut("Scribe", "Remove State", Input::kKeyCode_Delete, Input::kModShift));
+}
+
+TEST(EditorShortcutsBindings, TheTerrainBrushRowsNameTheKeysTheBrushTakesAndTheCameraRowsTheKeysTheViewSteps)
+{
+    using Settings = Editor::SceneTools::TerrainBrushSettings;
+    struct Row
+    {
+        const char* Name;
+        char Key;
+    };
+    const Row rows[] = {
+        {"Raise", Settings::kRaiseKey},          {"Lower", Settings::kLowerKey},
+        {"Paint", Settings::kPaintKey},          {"Smaller Radius", Settings::kSmallerKey},
+        {"Larger Radius", Settings::kLargerKey}, {"Weaker", Settings::kWeakerKey},
+        {"Stronger", Settings::kStrongerKey},
+    };
+    for (const Row& row : rows)
+    {
+        SCOPED_TRACE(row.Name);
+        const ShortcutCatalogEntry* entry = FindCatalogEntry("Terrain Brush", row.Name);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->defaultKey, static_cast<int>(row.Key));
+        EXPECT_EQ(entry->defaultMods, 0);
+        EXPECT_TRUE(entry->readOnly) << "the brush reads its keys from TerrainBrushSettings, not from the catalog";
+    }
+    const ShortcutCatalogEntry* back = FindCatalogEntry("Scene View", "Previous Camera View");
+    const ShortcutCatalogEntry* forward = FindCatalogEntry("Scene View", "Next Camera View");
+    ASSERT_NE(back, nullptr);
+    ASSERT_NE(forward, nullptr);
+    EXPECT_EQ(back->defaultKey, SceneViewCameraGesture::kPreviousViewKey);
+    EXPECT_EQ(forward->defaultKey, SceneViewCameraGesture::kNextViewKey);}
 
 TEST(EditorShortcutsBindings, StoredBareWheelCannotReplaceItemResizeDefaults)
 {

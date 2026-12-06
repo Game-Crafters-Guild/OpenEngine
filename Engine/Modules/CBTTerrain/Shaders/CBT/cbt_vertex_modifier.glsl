@@ -9,7 +9,7 @@
 // index buffer, so gl_VertexIndex walks 0..(3*visibleBisectors-1). Each run of three
 // consecutive vertex ids is one bisector triangle:
 //   triangle = gl_VertexIndex / 3     -> bisector slot via IndicesVisible[triangle]
-//   corner   = gl_VertexIndex % 3     -> which of the LEB corners (0,1,2)
+//   corner   = CBT_DrawnCorner(gl_VertexIndex % 3, planet) -> the stored LEB corner (reversed on a planet)
 //
 // C4: the compute VertexEval already displaced each corner to its real WORLD
 // position (height sampled from the SAME terrain heightmap CDLOD samples) and stored
@@ -41,6 +41,24 @@ uint CBT_InstanceFlags(uint terrainFlags)
 }
 // GE_SHARED_CBT_INSTANCE_FLAGS_END
 
+// GE_SHARED_CBT_DRAWN_CORNER_BEGIN
+// The stored LEB corner that draw corner `corner` reads. A planar facet's corners face the rasterizer
+// from above the ground, a planet facet's corners face it from the planet's center: the planet draws
+// them in reverse, so every facet is front-facing from outside the ground and the draw culls back faces.
+uint CBT_DrawnCorner(uint corner, bool planet)
+{
+    return planet ? 2u - corner : corner;
+}
+
+// The world position the height chain takes for a planar corner: `pos` in the world store, and
+// sector x GE_SECTOR_SIZE + `pos` in the (sector, local) store, whose height rides sector 0. A corner that
+// both stores hold gives one position in each, so it draws at one height.
+vec3 CBT_DrawnCornerChainPosition(vec3 pos, vec3 sector, bool deep)
+{
+    return deep ? sector * GE_SECTOR_SIZE + pos : pos;
+}
+// GE_SHARED_CBT_DRAWN_CORNER_END
+
 #if defined(CBT_DRAW_HEIGHT_CHAIN)
 // The height a planar corner at world `pos` and terrain `uv` draws at: the chain level of its distance
 // from the CBT camera, or the cached height `pos.y` where the rule asks for level 0, the chain is off
@@ -67,10 +85,10 @@ void ModifyVertex(inout VertexOutput v, inout InstanceData inst)
 
     uint vid = uint(gl_VertexIndex);
     uint triangle = vid / 3u;
-    uint corner = vid - triangle * 3u;
-
     uint slot = gIdxVis.IndicesVisible[triangle];
     CBTVertexData vd = gVertex.Vertex[slot];
+    // meta.w is -1 on a planet facet (the sentinel cbt_surface.glsl reads) and a texture index on a planar one.
+    uint corner = CBT_DrawnCorner(vid - triangle * 3u, vd.meta.w < -0.5);
 
     // This vertex's position + terrain UV (corner.w = uv.x, meta[k] = uv.y). The compute
     // VertexEval already displaced the position (height baked in). The per-pixel normal is
@@ -87,15 +105,19 @@ void ModifyVertex(inout VertexOutput v, inout InstanceData inst)
     // deepTag 1: pos is the SECTOR-LOCAL offset and v.sector holds the corner's integer sector,
     // so the adapter projects through GE_ClipFromSectorLocal (fp32-precise at Earth magnitude).
     v.position = pos;
-    if (vd.deepTag.x != 0u)
+    bool deep = vd.deepTag.x != 0u;
+    if (deep)
     {
         v.sector = CBT_UnpackCornerSector(packedSector);
         v.useSector = true;
     }
 #if defined(CBT_DRAW_HEIGHT_CHAIN)
-    else
+    // A world-store corner and a planar (sector, local) corner (meta.w is not the planet's -1) take the chain at
+    // their world position, as Classify's drawn-facet cull does.
+    if (!deep || vd.meta.w > -0.5)
     {
-        v.position.y = CBT_DrawnCornerHeight(pos, uv);
+        vec3 sector = deep ? vec3(v.sector) : vec3(0.0);
+        v.position.y = CBT_DrawnCornerHeight(CBT_DrawnCornerChainPosition(pos, sector, deep), uv);
     }
 #endif
     v.normal = vec3(0.0, 1.0, 0.0);              // placeholder; the surface samples the normalmap

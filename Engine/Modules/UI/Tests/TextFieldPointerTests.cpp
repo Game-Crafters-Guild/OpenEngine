@@ -49,16 +49,16 @@ static float ComputeTextBaseX(float x, float padL)
 
 TEST(TextInputTests, IgnoresNonTextControlCharacters)
 {
-    TextInput tf;
-    tf.SetValue("A");
-    tf.OnFocusChanged(true);
+    TextInput textInput;
+    textInput.SetValue("A");
+    textInput.OnFocusChanged(true);
 
-    tf.OnChar(0x04u); // Ctrl+D on Windows can arrive as EOT through WM_CHAR.
-    EXPECT_EQ(tf.GetValue(), "A");
-    EXPECT_EQ(tf.GetCaretIndex(), 0);
+    textInput.OnChar(0x04u); // Ctrl+D on Windows can arrive as EOT through WM_CHAR.
+    EXPECT_EQ(textInput.GetValue(), "A");
+    EXPECT_EQ(textInput.GetCaretIndex(), 1);
 
-    tf.OnChar(static_cast<unsigned int>('B'));
-    EXPECT_EQ(tf.GetValue(), "BA");
+    textInput.OnChar(static_cast<unsigned int>('B'));
+    EXPECT_EQ(textInput.GetValue(), "AB");
 }
 
 // Test that clicking at each caret boundary position places caret correctly.

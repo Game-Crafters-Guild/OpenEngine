@@ -1,9 +1,16 @@
 #include "CBTTerrainECS/CBTTerrainMaterial.h"
 
+#include "Engine/Rendering/MaterialSystem.h"
+#include "Engine/Rendering/RenderServices.h"
+
 namespace GameEngine::CBTTerrainECS
 {
 
+using Engine::Renderer::Material;
+using Engine::Renderer::PipelineVariantCache;
+using Engine::Renderer::RenderServices;
 using Rendering::MaterialKeyword;
+using Rendering::VertexAttributeFlags;
 
 const GUID& CBTTerrainMaterialGuid()
 {
@@ -21,11 +28,8 @@ MaterialDocument BuildCBTTerrainMaterialDocument()
     // Fully-procedural geometry: no vertex buffer. The clamp turns this into
     // CustomVertexShader | HasVertexOutputMod and forces vertexFlags = None.
     doc.customVertexShader = true;
-    // Double-sided so the LEB triangles survive the negative-viewport-Y CCW->CW
-    // flip regardless of the emitted corner order (plan §8 C3 winding acceptance):
-    // cullMode = None (MaterialSystem sets it from IsDoubleSided). C4 can tighten
-    // to single-sided once the winding is pinned.
-    doc.doubleSided = true;
+    // One-sided: the vertex modifier draws every facet front-facing from outside the ground
+    // (CBT_DrawnCorner), so the pipelines cull back faces and nothing of the ground draws from below it.
     doc.alphaMode = MaterialAlphaMode::Opaque;
     return doc;
 }
@@ -36,6 +40,14 @@ MaterialKeyword CBTTerrainMaterialKeywords()
     // the terrain's fields are continuous across its facets (cbt_surface.glsl refuses the centroid).
     return MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL |
            MaterialKeyword::SurfaceInputsAtPixelCenter;
+}
+
+const PipelineVariantCache::VariantServeUnit* FindOrRequestCBTPrepassHead(RenderServices& rs, const Material& material,
+                                                                          VertexAttributeFlags vertexFlags,
+                                                                          MaterialKeyword headKeywords)
+{
+    return rs.Materials().Variants().FindOrRequestPrepassVariant(
+        material, vertexFlags, Rendering::PrimitiveTopology::TriangleList, headKeywords, rs.GetFrontFace());
 }
 
 } // namespace GameEngine::CBTTerrainECS

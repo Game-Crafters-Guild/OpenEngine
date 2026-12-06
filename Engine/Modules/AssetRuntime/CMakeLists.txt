@@ -56,6 +56,7 @@ target_include_directories(AssetRuntime
 	        ${CMAKE_SOURCE_DIR}/Engine/Modules/Animation/Include
 	    PRIVATE
 	        Source
+	        ${CMAKE_SOURCE_DIR}/Engine/Modules/Audio/Include
 	        ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Include
 	        ${CMAKE_SOURCE_DIR}/Engine/Modules/UI/Include
 	        ${CMAKE_SOURCE_DIR}/Engine/Modules/Mathematics/Include

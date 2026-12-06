@@ -246,6 +246,7 @@ void MeshGPURegistry::Shutdown()
     // below). Entries themselves carry only suballocation offsets +
     // metadata, no GPU handles of their own.
     m_KeyToHandle.clear();
+    m_DerivedRows.clear();
     m_ModelHandles.clear();
     m_ModelMaterials.Clear();
     m_Entries.Clear();
@@ -316,11 +317,8 @@ std::vector<MeshGPUHandle> MeshGPURegistry::RegisterModelMeshes(
     TableScope scope(*this);
 
     // Fast path: already registered?
-    auto itModel = m_ModelHandles.find(assetGuid);
-    if (itModel != m_ModelHandles.end())
-    {
-        return itModel->second;
-    }
+    if (const auto registered = m_ModelHandles.find(assetGuid); registered != m_ModelHandles.end())
+        return registered->second;
 
     using Clock = std::chrono::high_resolution_clock;
     const auto tStart = Clock::now();
@@ -336,7 +334,7 @@ std::vector<MeshGPUHandle> MeshGPURegistry::RegisterModelMeshes(
         handles.push_back(h);
     }
 
-    m_ModelHandles[assetGuid] = handles;
+    m_ModelHandles.insert_or_assign(assetGuid, handles);
 
     const double totalMs = std::chrono::duration<double, std::milli>(Clock::now() - tStart).count();
     uint32_t totalVerts = 0;
@@ -349,28 +347,50 @@ std::vector<MeshGPUHandle> MeshGPURegistry::RegisterModelMeshes(
     return handles;
 }
 
-std::shared_ptr<const MeshGPURegistry::ModelMaterialList> MeshGPURegistry::FindModelMaterials(
-    const GUID& assetGuid) const
+std::shared_ptr<const ModelMaterialState> MeshGPURegistry::FindModelMaterials(const GUID& assetGuid) const
 {
     TableScope scope(*this);
-    const auto* materials = m_ModelMaterials.Find(assetGuid);
-    return materials ? *materials : nullptr;
+    const auto* state = m_ModelMaterials.Find(assetGuid);
+    return state ? *state : nullptr;
 }
 
-void MeshGPURegistry::KeepModelMaterials(const GUID& assetGuid,
-                                         std::shared_ptr<const ModelMaterialList> materials)
+void MeshGPURegistry::KeepModelMaterials(const GUID& assetGuid, std::shared_ptr<const ModelMaterialState> state)
 {
     TableScope scope(*this);
-    // A model unregistered since its spawn keeps nothing: its next spawn registers again.
-    if (!m_ModelHandles.contains(assetGuid))
+    // A model unregistered since its registration keeps nothing: its next registration builds the state again.
+    if (!state || !m_ModelHandles.contains(assetGuid))
         return;
-    m_ModelMaterials.InsertOrAssign(assetGuid, std::move(materials));
+
+    // The first write onto an entry is not a change: no part has drawn that entry's follow material yet.
+    bool followChanged = false;
+    for (uint32_t submesh = 0; submesh < state->FollowMaterials.size(); ++submesh)
+    {
+        const auto found = m_KeyToHandle.find(MeshGPUKey{assetGuid, submesh});
+        if (found == m_KeyToHandle.end())
+            continue;
+        MeshGPUEntry* entry = m_Entries.Get(Handle(static_cast<Detail::HandleType>(found->second)));
+        if (!entry)
+            continue;
+        const GUID& follow = state->FollowMaterials[submesh];
+        if (entry->FollowMaterialKept && entry->FollowMaterial == follow)
+            continue;
+        followChanged = followChanged || entry->FollowMaterialKept;
+        entry->FollowMaterial = follow;
+        entry->FollowMaterialKept = true;
+    }
+    m_ModelMaterials.InsertOrAssign(assetGuid, std::move(state));
+
+    // Announced last, with no registry state touched afterward: a re-entrant subscriber may mutate the containers.
+    if (followChanged)
+        NotifyUnregister(assetGuid);
 }
 
 // Build the std430 GPUMesh SSBO row from an uploaded entry. lodIndexOffset[0]/
 // lodIndexCount[0] mirror the legacy indexOffset/indexCount so non-LOD consumers
 // keep working; draw_command_scatter.comp selects a LOD and emits that range.
-static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMode)
+// A derived row (`derived` set) carries its own sphere, far terms and far quad bit; the rest is its source's.
+static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMode,
+                               const MeshGPURowOverride* derived = nullptr)
 {
     static_assert(MeshGPUEntry::kMaxEntryLODs == kMaxMeshLODs,
                   "MeshGPUEntry LOD capacity must match GPUMesh LOD capacity");
@@ -455,6 +475,19 @@ static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMo
         if (row.lodFlags != 0u && skinned)
             row.lodFlags |= kGPUMeshLodTightClassBit;
     }
+    if (derived)
+    {
+        // A derived row with no sphere of its own keeps its source's sphere and level scale.
+        if (derived->BoundingRadius > 0.0f)
+        {
+            row.boundingCenter = derived->BoundingCenter;
+            row.boundingRadius = derived->BoundingRadius;
+            row.lodCoverageScale = entry.lodReferenceRadius / derived->BoundingRadius;
+        }
+        row.farTerms = derived->FarTerms;
+        if (derived->FarQuad)
+            row.lodFlags |= kGPUMeshLodFarQuadBit;
+    }
     return row;
 }
 
@@ -505,10 +538,10 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
     TableScope scope(*this);
 
     // Dedup: already registered?
-    auto it = m_KeyToHandle.find(key);
-    if (it != m_KeyToHandle.end())
+    if (const auto registered = m_KeyToHandle.find(key); registered != m_KeyToHandle.end())
     {
-        Handle raw(static_cast<Detail::HandleType>(it->second));
+        const MeshGPUHandle registeredHandle = registered->second;
+        Handle raw(static_cast<Detail::HandleType>(registeredHandle));
         MeshGPUEntry* existing = m_Entries.Get(raw);
         if (existing && existing->contentHash == contentHash)
         {
@@ -518,7 +551,7 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
                 existing->cpuMesh = std::make_shared<Mesh>(mesh);
                 ++m_ContentRevision;
             }
-            return it->second;
+            return registeredHandle;
         }
         if (existing)
         {
@@ -532,6 +565,8 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
             updated.contentHash = ContentHashForUploadedEntry(updated, contentHash);
             updated.cpuMesh = retainCpuMesh ? std::make_shared<Mesh>(mesh)
                                                       : existing->cpuMesh;
+            updated.FollowMaterial = existing->FollowMaterial;
+            updated.FollowMaterialKept = existing->FollowMaterialKept;
 
             const bool needRow = m_GPUScene && updated.indexCount > 0;
             bool freedGpuRow = false;
@@ -553,7 +588,8 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
 
             *existing = std::move(updated);
             ++m_ContentRevision;
-            const MeshGPUHandle handle = it->second;
+            const MeshGPUHandle handle = registeredHandle;
+            RefreshDerivedRows(handle);
 
             // Valid -> sentinel: the handle stays live but its GPU mesh row
             // was just freed, and a later AddMesh may hand that row to a
@@ -562,9 +598,9 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
             // fires it) — emit the same event here so the empty-content
             // re-register shape can't leave them referencing a recycled row.
             // Notified after the entry update so subscribers observe the
-            // sentinel state, and after copying the handle out of the map:
-            // a re-entrant subscriber (register of a new key, unregister of
-            // this one) can mutate m_KeyToHandle and invalidate the iterator.
+            // sentinel state, from the handle copied out of the map: a
+            // re-entrant subscriber (register of a new key, unregister of
+            // this one) can change m_KeyToHandle and move its entries.
             if (freedGpuRow)
                 NotifyUnregister(key.assetGuid);
             return handle;
@@ -586,7 +622,7 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
     Handle raw = m_Entries.Create(std::move(entry));
     MeshGPUHandle handle(static_cast<Detail::HandleType>(raw));
 
-    m_KeyToHandle[key] = handle;
+    m_KeyToHandle.insert_or_assign(key, handle);
     ++m_ContentRevision;
     m_ModelHandles[key.assetGuid].push_back(handle);
     return handle;
@@ -596,13 +632,14 @@ bool MeshGPURegistry::UnregisterSubmesh(const MeshGPUKey& key)
 {
     TableScope scope(*this);
 
-    auto it = m_KeyToHandle.find(key);
-    if (it == m_KeyToHandle.end())
+    const auto registered = m_KeyToHandle.find(key);
+    if (registered == m_KeyToHandle.end())
         return false;
 
-    const MeshGPUHandle handle = it->second;
+    const MeshGPUHandle handle = registered->second;
     Handle raw(static_cast<Detail::HandleType>(handle));
     bool freedGpuRow = false;
+    DropDerivedRows(std::span<const MeshGPUHandle>(&handle, 1u));
     if (MeshGPUEntry* entry = m_Entries.Get(raw))
     {
         if (m_GPUScene && entry->gpuMeshIndex != ~0u)
@@ -615,18 +652,17 @@ bool MeshGPURegistry::UnregisterSubmesh(const MeshGPUKey& key)
         m_Entries.Destroy(raw);
     }
 
-    m_KeyToHandle.erase(it);
+    m_KeyToHandle.erase(key);
     ++m_ContentRevision;
 
-    auto itModel = m_ModelHandles.find(key.assetGuid);
-    if (itModel != m_ModelHandles.end())
+    if (const auto model = m_ModelHandles.find(key.assetGuid); model != m_ModelHandles.end())
     {
-        auto& handles = itModel->second;
+        std::vector<MeshGPUHandle>& handles = model->second;
         handles.erase(std::remove(handles.begin(), handles.end(), handle), handles.end());
         if (handles.empty())
         {
             m_ModelMaterials.Erase(key.assetGuid);
-            m_ModelHandles.erase(itModel);
+            m_ModelHandles.erase(model);
         }
     }
 
@@ -642,6 +678,111 @@ bool MeshGPURegistry::UnregisterSubmesh(const MeshGPUKey& key)
     return true;
 }
 
+GPUMesh MeshGPURegistry::BuildRow(const MeshGPUEntry& entry, LodSelectionMode mode, const MeshGPURowOverride& derived)
+{
+    return BuildGpuMeshRow(entry, mode, &derived);
+}
+
+MeshGPUHandle MeshGPURegistry::AcquireDerivedRow(MeshGPUHandle source, const MeshGPURowOverride& row)
+{
+    TableScope scope(*this);
+
+    for (DerivedRow& derived : m_DerivedRows)
+        if (derived.Source == source && derived.Row == row)
+        {
+            ++derived.Holders;
+            return derived.Handle;
+        }
+    const MeshGPUEntry* sourceEntry = Find(source);
+    if (!m_GPUScene || !sourceEntry || sourceEntry->gpuMeshIndex == ~0u || FindDerivedOverride(source))
+        return {};
+    const auto keyed = std::find_if(m_KeyToHandle.begin(), m_KeyToHandle.end(),
+                                    [source](const auto& entry) { return entry.second == source; });
+    if (keyed == m_KeyToHandle.end())
+        return {};
+
+    MeshGPUEntry copy = *sourceEntry;
+    copy.gpuMeshIndex = m_GPUScene->AddMesh(BuildGpuMeshRow(copy, m_LodSelectionMode, &row));
+    const Handle raw = m_Entries.Create(std::move(copy));
+    const MeshGPUHandle handle(static_cast<Detail::HandleType>(raw));
+    m_DerivedRows.push_back({source, row, handle, 1u, keyed->first});
+    ++m_ContentRevision;
+    return handle;
+}
+
+void MeshGPURegistry::ReleaseDerivedRow(MeshGPUHandle derived)
+{
+    TableScope scope(*this);
+
+    const auto it = std::find_if(m_DerivedRows.begin(), m_DerivedRows.end(),
+                                 [derived](const DerivedRow& row) { return row.Handle == derived; });
+    if (it == m_DerivedRows.end() || --it->Holders > 0u)
+        return;
+    FreeDerivedRowEntry(derived);
+    m_DerivedRows.erase(it);
+}
+
+void MeshGPURegistry::FreeDerivedRowEntry(MeshGPUHandle derived)
+{
+    const Handle raw(static_cast<Detail::HandleType>(derived));
+    if (const MeshGPUEntry* entry = m_Entries.Get(raw); entry && m_GPUScene && entry->gpuMeshIndex != ~0u)
+        m_GPUScene->RemoveMesh(entry->gpuMeshIndex);
+    m_Entries.Destroy(raw);
+    ++m_ContentRevision;
+}
+
+bool MeshGPURegistry::CarriesFarTerms(MeshGPUHandle handle) const
+{
+    TableScope scope(*this);
+    const MeshGPURowOverride* row = FindDerivedOverride(handle);
+    return row != nullptr && row->FarTerms != 0u;
+}
+
+const MeshGPURowOverride* MeshGPURegistry::FindDerivedOverride(MeshGPUHandle handle) const
+{
+    for (const DerivedRow& derived : m_DerivedRows)
+        if (derived.Handle == handle)
+            return &derived.Row;
+    return nullptr;
+}
+
+void MeshGPURegistry::RefreshDerivedRows(MeshGPUHandle source)
+{
+    const MeshGPUEntry* sourceEntry = Find(source);
+    if (!sourceEntry)
+        return;
+    for (const DerivedRow& derived : m_DerivedRows)
+    {
+        MeshGPUEntry* entry = derived.Source == source
+                                  ? m_Entries.Get(Handle(static_cast<Detail::HandleType>(derived.Handle)))
+                                  : nullptr;
+        if (!entry)
+            continue;
+        const uint32_t gpuMeshIndex = entry->gpuMeshIndex;
+        *entry = *sourceEntry;
+        entry->gpuMeshIndex = gpuMeshIndex;
+        if (m_GPUScene && gpuMeshIndex != ~0u)
+            m_GPUScene->UpdateMesh(gpuMeshIndex, entry->indexCount > 0u
+                                                     ? BuildGpuMeshRow(*entry, m_LodSelectionMode, &derived.Row)
+                                                     : GPUMesh{});
+        ++m_ContentRevision;
+    }
+}
+
+void MeshGPURegistry::DropDerivedRows(std::span<const MeshGPUHandle> sources)
+{
+    for (auto it = m_DerivedRows.begin(); it != m_DerivedRows.end();)
+    {
+        if (std::find(sources.begin(), sources.end(), it->Source) == sources.end())
+        {
+            ++it;
+            continue;
+        }
+        FreeDerivedRowEntry(it->Handle);
+        it = m_DerivedRows.erase(it);
+    }
+}
+
 const MeshGPUEntry* MeshGPURegistry::Find(MeshGPUHandle handle) const
 {
 #if GE_DEBUG_INSTRUMENTATION
@@ -655,18 +796,16 @@ const MeshGPUEntry* MeshGPURegistry::FindByKey(const MeshGPUKey& key) const
 {
     TableScope scope(*this);
 
-    auto it = m_KeyToHandle.find(key);
-    if (it == m_KeyToHandle.end())
-        return nullptr;
-    return Find(it->second);
+    const auto registered = m_KeyToHandle.find(key);
+    return registered != m_KeyToHandle.end() ? Find(registered->second) : nullptr;
 }
 
 MeshGPUHandle MeshGPURegistry::FindHandle(const MeshGPUKey& key) const
 {
     TableScope scope(*this);
 
-    auto it = m_KeyToHandle.find(key);
-    return (it != m_KeyToHandle.end()) ? it->second : MeshGPUHandle{};
+    const auto registered = m_KeyToHandle.find(key);
+    return registered != m_KeyToHandle.end() ? registered->second : MeshGPUHandle{};
 }
 
 size_t MeshGPURegistry::SetLodSelectionMode(LodSelectionMode mode)
@@ -683,10 +822,11 @@ size_t MeshGPURegistry::SetLodSelectionMode(LodSelectionMode mode)
     // differ, and the row is rebuilt from the entry rather than patched, so the
     // rest is reproduced identically and the mesh table keeps its indices.
     size_t rewritten = 0;
-    m_Entries.ForEach([&](auto /*handle*/, const MeshGPUEntry& entry) {
+    m_Entries.ForEach([&](auto handle, const MeshGPUEntry& entry) {
         if (entry.gpuMeshIndex == ~0u)
             return;
-        m_GPUScene->UpdateMesh(entry.gpuMeshIndex, BuildGpuMeshRow(entry, mode));
+        const MeshGPUHandle meshHandle(static_cast<Detail::HandleType>(handle));
+        m_GPUScene->UpdateMesh(entry.gpuMeshIndex, BuildGpuMeshRow(entry, mode, FindDerivedOverride(meshHandle)));
         ++rewritten;
     });
     return rewritten;
@@ -879,21 +1019,22 @@ std::vector<MeshGPUHandle> MeshGPURegistry::GetModelHandles(const GUID& assetGui
 {
     TableScope scope(*this);
 
-    auto it = m_ModelHandles.find(assetGuid);
-    if (it != m_ModelHandles.end())
-        return it->second;
-    return {};
+    const auto handles = m_ModelHandles.find(assetGuid);
+    return handles != m_ModelHandles.end() ? handles->second : std::vector<MeshGPUHandle>{};
 }
 
 void MeshGPURegistry::UnregisterModel(const GUID& assetGuid)
 {
     TableScope scope(*this);
 
-    auto itModel = m_ModelHandles.find(assetGuid);
-    if (itModel == m_ModelHandles.end())
+    // The model map is not changed until the erase below, so this reference stays valid through the loop.
+    const auto model = m_ModelHandles.find(assetGuid);
+    if (model == m_ModelHandles.end())
         return;
+    const std::vector<MeshGPUHandle>* modelHandles = &model->second;
 
-    for (MeshGPUHandle handle : itModel->second)
+    DropDerivedRows(*modelHandles);
+    for (MeshGPUHandle handle : *modelHandles)
     {
         Handle raw(static_cast<Detail::HandleType>(handle));
         if (MeshGPUEntry* entry = m_Entries.Get(raw))
@@ -921,7 +1062,7 @@ void MeshGPURegistry::UnregisterModel(const GUID& assetGuid)
     }
 
     m_ModelMaterials.Erase(assetGuid);
-    m_ModelHandles.erase(itModel);
+    m_ModelHandles.erase(assetGuid);
 
     ++m_ContentRevision;
 
@@ -936,7 +1077,7 @@ MeshGPUReloadReport MeshGPURegistry::ReloadModelMeshes(const GUID& assetGuid, co
 
     MeshGPUReloadReport report{};
 
-    if (m_ModelHandles.find(assetGuid) == m_ModelHandles.end())
+    if (!m_ModelHandles.contains(assetGuid))
         return report; // never registered: nothing resident to refresh
 
     // The reloaded model can carry other materials: its next spawn converts and
@@ -1006,7 +1147,7 @@ MeshGPUReloadReport MeshGPURegistry::ReloadModelMeshes(const GUID& assetGuid, co
     if (handles.empty())
         m_ModelHandles.erase(assetGuid);
     else
-        m_ModelHandles[assetGuid] = std::move(handles);
+        m_ModelHandles.insert_or_assign(assetGuid, std::move(handles));
 
     // Same contract as UnregisterModel: announce last, with no registry state
     // touched afterward. A model whose every submesh was byte-identical changed
@@ -1144,6 +1285,8 @@ MeshGPUReprovisionReport MeshGPURegistry::ReprovisionAfterDeviceRebuild(
         }
         fresh.cpuMesh     = std::move(keepCpuMesh);
         fresh.contentHash = keepContentHash;
+        fresh.FollowMaterial = entry->FollowMaterial;
+        fresh.FollowMaterialKept = entry->FollowMaterialKept;
 
         // Restore the GPUScene row IN PLACE at its original index so GPUInstance
         // .meshIndex references stay valid (F9). AddMesh only when the entry had no
@@ -1183,6 +1326,14 @@ MeshGPUReprovisionReport MeshGPURegistry::ReprovisionAfterDeviceRebuild(
             }
         }
     }
+
+    // A derived row shares its source's buffers: it takes the source's new or tombstoned geometry.
+    std::vector<MeshGPUHandle> sources;
+    for (const DerivedRow& derived : m_DerivedRows)
+        if (std::find(sources.begin(), sources.end(), derived.Source) == sources.end())
+            sources.push_back(derived.Source);
+    for (const MeshGPUHandle source : sources)
+        RefreshDerivedRows(source);
 
     return report;
 }
@@ -1271,7 +1422,7 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
 
     MeshGPUEntry entry{};
 
-    if (!m_Device || mesh.Vertices.empty())
+    if (!m_Device)
         return entry;
 
     static_assert(MeshGPUEntry::kMaxEntryLODs == MeshLODConfig::kMaxLODs);
@@ -1288,64 +1439,15 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
         Logger::Log::Warning("MeshGPURegistry: mesh '{}': {}; admitted {} levels.",
             mesh.Name, reason, geometry.LevelCount);
     }
-    if (geometry.LevelCount == 0)
+    const VertexAttributeFlags flags = MeshVertexFlags(mesh, geometry);
+    if (flags == VertexAttributeFlags::None)
         return entry;
-
-    // Determine vertex attribute flags from the mesh data.
-    VertexAttributeFlags flags = VertexAttributeFlags::HasPosition;
-
-    // Check tangents.
-    bool hasTangent = false;
-    for (const auto& v : mesh.Vertices)
+    if (mesh.HasColor0() && !HasFlag(flags, VertexAttributeFlags::HasColor))
     {
-        if (v.Tangent[0] != 0.0f || v.Tangent[1] != 0.0f || v.Tangent[2] != 0.0f)
-        {
-            hasTangent = true;
-            break;
-        }
+        Logger::Log::Warning(
+            "MeshGPURegistry: mesh '{}' has a non-finite vertex color stream; uploading it "
+            "without vertex colors, so shading reads the default white.", mesh.Name);
     }
-    if (hasTangent)
-        flags |= VertexAttributeFlags::HasTangent;
-    // A refused own-vertex chain still draws LOD0. Do not publish a non-finite
-    // base stream into that fallback's colour/alpha calculation; HasColor0()
-    // already rejects a stream whose length does not match the vertex count.
-    if (mesh.HasColor0())
-    {
-        if (std::all_of(mesh.Color0.begin(), mesh.Color0.end(),
-                        [](float value) { return std::isfinite(value); }))
-        {
-            flags |= VertexAttributeFlags::HasColor;
-        }
-        else
-        {
-            Logger::Log::Warning(
-                "MeshGPURegistry: mesh '{}' has a non-finite vertex color stream; uploading it "
-                "without vertex colors, so shading reads the default white.", mesh.Name);
-        }
-    }
-    if (mesh.HasTexCoords1())
-        flags |= VertexAttributeFlags::HasUV1;
-    for (size_t i = 0; i < kExtraUvFlags.size(); ++i)
-    {
-        if (i < mesh.ExtraTexCoords.size()
-            && mesh.ExtraTexCoords[i].size() == mesh.Vertices.size() * 2)
-        {
-            flags |= kExtraUvFlags[i];
-        }
-    }
-
-    // Check skinning data.
-    if (mesh.IsSkinned())
-        flags |= VertexAttributeFlags::Skinned;
-    if (mesh.HasSkinning1())
-        flags |= VertexAttributeFlags::HasJoints1 | VertexAttributeFlags::HasWeights1;
-
-    // Always include Normal and UV0 in the core VB so the interleaved stride
-    // matches the StandardMesh shader variant (all composed shaders are compiled
-    // with Position + Normal + UV0). Meshes that lack normals or UVs get
-    // zero-filled data, which is visually correct (flat-shaded, no UVs).
-    flags |= VertexAttributeFlags::HasNormal;
-    flags |= VertexAttributeFlags::HasUV0;
 
     entry.vertexFlags = flags;
     entry.topology = ToRenderingTopology(mesh.PrimitiveTopology);
@@ -1365,6 +1467,7 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     const bool authoredChain = mesh.HasAuthoredLODs();
     const uint32_t lodCount = geometry.LevelCount;
     const bool hasColour = HasFlag(flags, VertexAttributeFlags::HasColor);
+    const bool hasTangent = HasFlag(flags, VertexAttributeFlags::HasTangent);
 
     // The vertex blocks in upload order: LOD0's block, then the block of each own-vertex level.
     std::array<UploadVertexBlock, MeshGPUEntry::kMaxEntryLODs> vertexBlocks{};
@@ -2081,21 +2184,39 @@ void MeshGPURegistry::ReleaseEntryToBucket(MeshGPUEntry& entry)
     }
 }
 
+OptionalStreamBinds CollectOptionalStreamBinds(VertexAttributeFlags drawVertexFlags,
+                                               const MeshGPUEntryBindings& bindings)
+{
+    OptionalStreamBinds binds;
+    if (HasFlag(drawVertexFlags, VertexAttributeFlags::HasTangent))
+        binds.Items[binds.Count++] = {bindings.tangentVB, 1u};
+    if (HasFlag(drawVertexFlags, VertexAttributeFlags::HasColor))
+        binds.Items[binds.Count++] = {bindings.colorVB, 2u};
+    if (HasFlag(drawVertexFlags, VertexAttributeFlags::HasUV1))
+        binds.Items[binds.Count++] = {bindings.uv1VB, 3u};
+    for (uint32_t i = 0; i < bindings.extraUvVB.size(); ++i)
+    {
+        const auto uvFlag = static_cast<VertexAttributeFlags>(static_cast<uint32_t>(VertexAttributeFlags::HasUV2) << i);
+        if (HasFlag(drawVertexFlags, uvFlag))
+            binds.Items[binds.Count++] = {bindings.extraUvVB[i], 8u + i};
+    }
+    return binds;
+}
+
 VertexAttributeFlags BoundStreamVertexFlags(const MeshGPUEntry& entry, const MeshGPUEntryBindings& bindings,
                                             bool ignoreVertexColor)
 {
-    VertexAttributeFlags flags = entry.vertexFlags;
+    VertexAttributeFlags flags = MaterialVertexFlags(entry.vertexFlags, ignoreVertexColor);
     if (!bindings.tangentVB.IsValid())
         flags &= ~VertexAttributeFlags::HasTangent;
-    if (ignoreVertexColor || !bindings.colorVB.IsValid())
+    if (!bindings.colorVB.IsValid())
         flags &= ~VertexAttributeFlags::HasColor;
     if (!bindings.uv1VB.IsValid())
         flags &= ~VertexAttributeFlags::HasUV1;
-    for (size_t i = 0; i < bindings.extraUvVB.size(); ++i)
+    for (size_t i = 0; i < kExtraUvFlags.size(); ++i)
     {
-        const auto uvFlag = static_cast<VertexAttributeFlags>(static_cast<uint32_t>(VertexAttributeFlags::HasUV2) << i);
         if (!bindings.extraUvVB[i].IsValid())
-            flags &= ~uvFlag;
+            flags &= ~kExtraUvFlags[i];
     }
     if (!bindings.jointsVB.IsValid())
         flags &= ~VertexAttributeFlags::HasJoints;
@@ -2105,6 +2226,60 @@ VertexAttributeFlags BoundStreamVertexFlags(const MeshGPUEntry& entry, const Mes
         flags &= ~VertexAttributeFlags::HasJoints1;
     if (!bindings.weights1VB.IsValid())
         flags &= ~VertexAttributeFlags::HasWeights1;
+    return flags;
+}
+
+VertexAttributeFlags MaterialVertexFlags(VertexAttributeFlags flags, bool ignoreVertexColor)
+{
+    return ignoreVertexColor ? flags & ~VertexAttributeFlags::HasColor : flags;
+}
+
+VertexAttributeFlags MeshVertexFlags(const Mesh& mesh, const MeshLODGeometry& geometry)
+{
+    if (geometry.LevelCount == 0)
+        return VertexAttributeFlags::None;
+    VertexAttributeFlags flags = VertexAttributeFlags::HasPosition;
+
+    bool hasTangent = false;
+    for (const Vertex& vertex : mesh.Vertices)
+    {
+        if (vertex.Tangent[0] != 0.0f || vertex.Tangent[1] != 0.0f || vertex.Tangent[2] != 0.0f)
+        {
+            hasTangent = true;
+            break;
+        }
+    }
+    if (hasTangent)
+        flags |= VertexAttributeFlags::HasTangent;
+    // A refused own-vertex chain still draws LOD0. Do not publish a non-finite
+    // base stream into that fallback's colour/alpha calculation; HasColor0()
+    // already rejects a stream whose length does not match the vertex count.
+    if (mesh.HasColor0()
+        && std::all_of(mesh.Color0.begin(), mesh.Color0.end(),
+                       [](float value) { return std::isfinite(value); }))
+    {
+        flags |= VertexAttributeFlags::HasColor;
+    }
+    if (mesh.HasTexCoords1())
+        flags |= VertexAttributeFlags::HasUV1;
+    for (size_t uvIndex = 0; uvIndex < kExtraUvFlags.size(); ++uvIndex)
+    {
+        if (uvIndex < mesh.ExtraTexCoords.size()
+            && mesh.ExtraTexCoords[uvIndex].size() == mesh.Vertices.size() * 2)
+        {
+            flags |= kExtraUvFlags[uvIndex];
+        }
+    }
+
+    if (mesh.IsSkinned())
+        flags |= VertexAttributeFlags::Skinned;
+    if (mesh.HasSkinning1())
+        flags |= VertexAttributeFlags::HasJoints1 | VertexAttributeFlags::HasWeights1;
+
+    // Normal and UV0 are always in the core vertex buffer, so its stride matches the StandardMesh variant that every
+    // composed shader compiles with. A mesh without normals or UVs gets zeros there: flat shading, no UVs.
+    flags |= VertexAttributeFlags::HasNormal;
+    flags |= VertexAttributeFlags::HasUV0;
     return flags;
 }
 

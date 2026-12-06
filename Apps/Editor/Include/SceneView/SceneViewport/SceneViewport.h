@@ -5,10 +5,12 @@
 #include "SceneView/SceneViewport/SceneViewportMeasureSettings.h"
 
 #include "Mathematics/Vector2.h"
-#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "UI/Interaction/DropTarget.h"
 #include "UI/UIElement.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace GameEngine::ECS
@@ -27,15 +29,14 @@ class Label;
 class SceneViewHoverPill;
 class SceneViewMeasureOverlay;
 class SceneViewRulerOverlay;
+class SceneViewportDrop;
 class ViewportRotationGizmo;
 struct SceneViewHoverPillLabels;
 
-/// One Scene View pane, declared as `<SceneViewport slot="top" />`: the image of its bound controller's view
-/// with its overlays. Edits go through the binding, so a pane on a second world edits that world.
-/// The pane takes its own pointer and key input and acts on the bound controller; the binding's host gets
-/// the actions that span panes (SceneViewportHost). A bound pane is in the live list (SceneViewportRegistry).
+/// One Scene View pane: the image of its bound controller's view with its overlays. It edits through its binding,
+/// gives its host the actions that span panes, and is the drop target for assets dragged over it.
 /// Main thread only.
-class SceneViewport final : public UIElement
+class SceneViewport final : public UIElement, public UI::Interaction::IDropTarget
 {
 public:
     SceneViewport();
@@ -48,7 +49,7 @@ public:
 
     /// Sets the controller, the undo service, the change notifications and the dirty callback the pane edits through.
     /// The rotation gizmo, the ruler and the measure overlay read the controller. A pane with a controller joins the
-    /// live list.
+    /// live list. The drag preview of the previous binding is cleared first, in its own world.
     void Bind(const SceneViewportBinding& binding);
     const SceneViewportBinding& GetBinding() const { return m_Binding; }
     /// The bound controller's world, or null while the pane has no controller.
@@ -111,6 +112,16 @@ public:
     /// not drive its camera.
     bool Tick(float deltaSeconds, Input::InputSystem* input, bool consumeInput);
 
+    /// IDropTarget: the pane's asset drop (SceneViewportDrop) in the bound world, at the drag position in this pane.
+    bool AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const override;
+    bool HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out) const override;
+    UI::Interaction::DropFeedback CanDrop(const UI::Interaction::DropRequest& request) const override;
+    void PerformDrop(const UI::Interaction::DropRequest& request) override;
+    void SetDropPreview(const UI::Interaction::DropPreviewState& state) override;
+    /// Replaces an online asset's drag preview with its model once the early download has landed. The editor
+    /// calls it once per frame for each live pane. Returns true when files moved into the project's assets.
+    bool PollDragPreviewDownload();
+
 private:
     void OnMouseDown(UIEvent& ev);
     void OnMouseUp(UIEvent& ev);
@@ -156,17 +167,19 @@ private:
     // The pointer inside the pane, in pixels from the pane's top-left corner.
     bool m_PointerInside = false;
     Mathematics::Vector2 m_PointerLocal;
-    // The measure drag: its ends in world units.
+    // The measure drag: its ends as exact world positions.
     SceneViewportMeasureSettings m_MeasureSettings;
     bool m_MeasureDragActive = false;
     bool m_MeasureDragIs2D = false;
-    Mathematics::Vector3 m_MeasureDragStart;
-    Mathematics::Vector3 m_MeasureDragEnd;
+    Mathematics::WorldPosition m_MeasureDragStart;
+    Mathematics::WorldPosition m_MeasureDragEnd;
     Label* m_Label = nullptr; // not owned
     SceneViewHoverPill* m_HoverPill = nullptr; // not owned
     SceneViewMeasureOverlay* m_MeasureOverlay = nullptr; // not owned
     SceneViewRulerOverlay* m_RulerOverlay = nullptr; // not owned
     ViewportRotationGizmo* m_RotationGizmo = nullptr; // not owned
+    // Declared last, so it is destroyed first: it removes its preview through the binding.
+    std::unique_ptr<SceneViewportDrop> m_Drop;
 };
 
 } // namespace GameEngine

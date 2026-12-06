@@ -23,7 +23,7 @@ namespace GameEngine.Scripting
     /// <summary>
     /// One override, keyed by the node it rides on: the other member and the arc length of the node along each member, in world meters from that member's start (modulo the loop on a closed member). The spline network re-keys both arc lengths on every match.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
     [BuiltInComponent("GameEngine::Components::SplineNetworkOverride")]
     public partial struct SplineNetworkOverride
     {
@@ -38,13 +38,13 @@ namespace GameEngine.Scripting
         [FieldOffset(0)]
         public Entity Other;
 
-        [FieldOffset(4)]
+        [FieldOffset(8)]
         public float ArcLengthMetres;
 
-        [FieldOffset(8)]
+        [FieldOffset(12)]
         public float OtherArcLengthMetres;
 
-        [FieldOffset(12)]
+        [FieldOffset(16)]
         private SplineNodeRule m_Rule;
         public SplineNodeRule Rule
         {
@@ -60,14 +60,14 @@ namespace GameEngine.Scripting
             private byte m_Element;
         }
 
-        [FieldOffset(13)]
+        [FieldOffset(17)]
         private _PadArray m__Pad;
     }
 
     /// <summary>
     /// The authored topology of a network member: per-node rules, looked up on either member of the node. Every slot whose Rule is not None is one record, in any order. Nodes are derived and never saved; these records are the only saved network state. A record no node matches is held, kept here with its last keys and reported, never moved to another node. A filled slot writes one scene line per member ("Records3.Rule = AtGrade"); an empty table writes none.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 512)]
+    [StructLayout(LayoutKind.Explicit, Size = 640)]
     [BuiltInComponent("GameEngine::Components::SplineNetworkOverrides")]
     public partial struct SplineNetworkOverrides : IComponent
     {

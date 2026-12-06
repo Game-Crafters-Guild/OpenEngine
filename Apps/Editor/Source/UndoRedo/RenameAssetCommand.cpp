@@ -4,6 +4,7 @@
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/ExpectedAssetWrite.h"
 #include "Assets/MaterialAsset.h"
 #include "Core/Engine.h"
 #include "Engine/Rendering/MaterialCompiler.h"
@@ -41,6 +42,17 @@ bool DestinationOccupied(const std::filesystem::path& from, const std::filesyste
                          "already exists",
                          from.string(), to.string());
     return true;
+}
+
+bool MoveOnDisk(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    if (!ec)
+        return true;
+    Logger::Log::Warning("RenameAssetCommand: failed to rename '{}' to '{}': {}", from.string(), to.string(),
+                         ec.message());
+    return false;
 }
 
 } // namespace
@@ -124,24 +136,19 @@ bool RenameAssetCommand::RenameOne(const std::filesystem::path& from, const std:
     if (DestinationOccupied(from, to))
         return false;
 
-    std::error_code ec;
-    std::filesystem::rename(from, to, ec);
-    if (ec)
-    {
-        Logger::Log::Warning("RenameAssetCommand: failed to rename '{}' to '{}': {}", from.string(),
-                             to.string(), ec.message());
+    if (!m_Assets)
+        return MoveOnDisk(from, to);
+
+    // Announced before the move, so the watcher's notice of it is this move arriving and is dropped:
+    // the call below applies the move, and the report sends its change notice.
+    ExpectedAssetWrite move = m_Assets->ExpectWritesUnder(to);
+    if (!MoveOnDisk(from, to))
         return false;
-    }
 
     // A folder keeps the GUIDs of the assets under it; a folder with no registered asset has
     // nothing to rebind.
-    if (std::filesystem::is_directory(to, ec))
-    {
-        if (m_Assets)
-            (void)m_Assets->RenameAssetPath(from, to);
-        return true;
-    }
-    if (m_Assets && !m_Assets->RenameAssetPath(from, to))
+    std::error_code ec;
+    if (!m_Assets->RenameAssetPath(from, to) && !std::filesystem::is_directory(to, ec))
     {
         // Not a registered asset (or it crossed a source root): rebind by path so
         // the new name is at least known to the registry.
@@ -149,6 +156,7 @@ bool RenameAssetCommand::RenameOne(const std::filesystem::path& from, const std:
         (void)registry.TryUnregisterAssetByPath(from);
         (void)registry.RegisterAsset(to);
     }
+    move.Report(to);
     return true;
 }
 

@@ -4,11 +4,11 @@
 
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Core/Engine.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Core/Device.h"

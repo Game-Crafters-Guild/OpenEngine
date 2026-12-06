@@ -32,10 +32,10 @@ class RenderGraphTickRegistryTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = MakeHeadlessDevice();
-        if (!m_Device)
+        GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+        if (!device)
             GTEST_SKIP() << "no Vulkan device available";
-        m_Harness = std::make_unique<UiRgHarness>(m_Device.get());
+        m_Harness = std::make_unique<UiRgHarness>(device);
     }
 
     /// Runs one drain against a fresh frame and returns the window id used.
@@ -47,7 +47,6 @@ class RenderGraphTickRegistryTest : public ::testing::Test
         registry.TickAll(windowId, nullptr, frame);
     }
 
-    std::unique_ptr<GameEngine::Rendering::IDevice> m_Device;
     std::unique_ptr<UiRgHarness> m_Harness;
 };
 

@@ -427,7 +427,7 @@ void PublishControllerImageRG(SceneViewRenderCoordinator::EditorWindowContext* c
         // declaration.
         const Engine::Renderer::ViewFinalizeResult finalized =
             Engine::Renderer::DeclareViewFinalize(
-                frame, out.Out, rs->GetPipelineOutputSpaceRG(), name,
+                frame, out.Out, out.Out, rs->GetPipelineOutputSpaceRG(), name,
                 Engine::Renderer::ResolveViewDebandThresholdLsb(rs),
                 presentedFormat, /*hostRefusal=*/false);
         const auto& finalDesc =

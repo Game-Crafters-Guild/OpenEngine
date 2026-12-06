@@ -1,12 +1,13 @@
 #pragma once
 
+#include "AssetCore/AssetTypes.h"
 #include "Assets/AudioAsset.h"
 #include "Assets/ParserRegistry.h"
 
 namespace GameEngine
 {
 
-// Audio Asset Parser - handles .wav, .mp3, .ogg, etc.
+// Audio asset parser for the registered audio extensions.
 class AudioAssetParser final : public AssetParser
 {
   public:
@@ -14,7 +15,7 @@ class AudioAssetParser final : public AssetParser
 
     std::vector<std::string> GetSupportedExtensions() const override
     {
-        return {".wav", ".mp3", ".ogg", ".flac", ".aac"};
+        return GetDefaultExtensionsForAssetType(AssetType::Audio);
     }
 
     AssetParseResult Parse(const AssetMetadata& metadata, [[maybe_unused]] AssetManager& assetManager) override

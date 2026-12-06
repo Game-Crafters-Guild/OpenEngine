@@ -14,7 +14,7 @@ constexpr const char* kCompensationPrefix = "Pipeline.AutoExposure.Compensation.
 
 PipelineBufferBindingRG ResolveViewExposureCompensation(ViewDeclare& d)
 {
-    const std::string name = std::string(kCompensationPrefix) + std::to_string(static_cast<uint32_t>(d.View.id));
+    const std::string& name = d.ViewName(kCompensationPrefix);
     Rendering::BufferDesc desc{};
     desc.size = kViewExposureCompensationBytes;
     desc.usage = static_cast<uint32_t>(Rendering::BufferUsage::Storage) |

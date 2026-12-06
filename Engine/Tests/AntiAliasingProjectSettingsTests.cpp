@@ -33,6 +33,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -279,7 +280,7 @@ TEST_F(AntiAliasingProjectSettingsTest, TheWriterIsTheReadersInverseForEveryStor
     // one is saved.
     for (const char* body : {R"({})", R"({"msaa": "off"})", R"({"msaa": "8"})",
                              R"({"aaMode": "off"})", R"({"aaMode": "taa", "msaa": "2"})",
-                             R"({"aaMode": "msaa", "msaa": "auto"})"})
+                             R"({"aaMode": "msaa", "msaa": "auto"})", R"({"drawWorldAtFullDensity": true})"})
     {
         const gr::AntiAliasingProjectSettings first = ReadRendering(body);
         nlohmann::json rendering = nlohmann::json::object();
@@ -289,6 +290,7 @@ TEST_F(AntiAliasingProjectSettingsTest, TheWriterIsTheReadersInverseForEveryStor
 
         EXPECT_EQ(second.ModeChosen, first.ModeChosen) << body;
         EXPECT_EQ(second.AAMode, first.AAMode) << body;
+        EXPECT_EQ(second.DrawWorldAtFullDensity, first.DrawWorldAtFullDensity) << body;
         // The count is a stored choice only under a stored mode. An unchosen
         // project's count is inert — the ladder supplies mode and count
         // together — so it is written away with the mode rather than left
@@ -436,7 +438,8 @@ TEST_F(AntiAliasingProjectSettingsTest, ShipChainCarriesTheChoiceFromProjectFile
 {
     // Hop 1: authored in the project the way the editor leaves it.
     AuthorProjectSettings(R"({"aaMode": "msaa", "msaa": "2", "fxaaQuality": "fast",
-                              "taaRenderScale": 0.75, "drsMode": "fixed"})");
+                              "taaRenderScale": 0.75, "drsMode": "fixed",
+                              "drawWorldAtFullDensity": true})");
 
     // Hop 2: the cook (BuildPipeline::WriteGameConfig) reads the project file.
     GameConfig cooked;
@@ -462,6 +465,8 @@ TEST_F(AntiAliasingProjectSettingsTest, ShipChainCarriesTheChoiceFromProjectFile
         EXPECT_EQ(rendering["aaMode"].get<std::string>(), "msaa");
         EXPECT_EQ(rendering["msaa"].get<std::string>(), "2");
         EXPECT_EQ(rendering["fxaaQuality"].get<std::string>(), "fast");
+        ASSERT_TRUE(rendering.contains("drawWorldAtFullDensity"));
+        EXPECT_TRUE(rendering["drawWorldAtFullDensity"].get<bool>());
     }
 
     const GameConfig shipped = GameEngine::LoadGameConfig(GameConfigPath());
@@ -472,6 +477,10 @@ TEST_F(AntiAliasingProjectSettingsTest, ShipChainCarriesTheChoiceFromProjectFile
     EXPECT_EQ(rs.GetDefaultAntiAliasingMode(), AntiAliasingMode::MSAA);
     EXPECT_EQ(rs.GetDefaultMSAASampleCount(), 2u);
     EXPECT_EQ(rs.GetFxaaQuality(), er::FxaaQuality::Fast);
+    constexpr gr::ViewId kView = 1u;
+    rs.SetPixelDensity(2.0f);
+    EXPECT_FLOAT_EQ(rs.ResolveViewRenderScale(kView), rs.GetDefaultRenderScale())
+        << "full density: a 2x screen draws the world at every pixel";
 }
 
 TEST_F(AntiAliasingProjectSettingsTest, ShipChainResolvesTheLadderForAGameConfigThatNamesNoMode)
@@ -516,6 +525,44 @@ TEST_F(AntiAliasingProjectSettingsTest, AGameConfigWithNoRenderingObjectStillRes
     const er::ResolvedAntiAliasing expected = er::ResolveDefaultAntiAliasing({});
     EXPECT_EQ(rs.GetDefaultAntiAliasingMode(), expected.Mode);
     EXPECT_EQ(rs.GetDefaultMSAASampleCount(), expected.SampleCount);
+}
+
+// At density 3, Off raises the dynamic minimum to 0.25 x 3 = 0.75, moved up to the 0.02 ladder's rung 0.76. On draws
+// every pixel, so the minimum is the game's 0.50. ApplyTo sets the range before the density choice, so each re-apply
+// on one renderer checks that the next tick sets the range again for the choice the project ships.
+TEST_F(AntiAliasingProjectSettingsTest, TheShippedDensityChoiceSetsTheDynamicMinimumAfterTheNextTick)
+{
+    constexpr GameEngine::Rendering::ViewId kView = 7u;
+    constexpr float kDensity = 3.0f;
+    RenderServices rs;
+    rs.SetPixelDensity(kDensity);
+    er::DynamicResolutionConfig fastResponse{};
+    fastResponse.DwellSeconds = 0.05f;
+    fastResponse.MinUsefulSavingFraction = 0.0f;
+    rs.SetDynamicResolutionConfig(fastResponse);
+
+    std::uint64_t epoch = 1;
+    for (const bool fullDensity : {true, false, true, false})
+    {
+        const auto settings = ReadRendering(std::string(R"({"drsMode": "dynamic", "drsTargetFps": 100, )") +
+                                            R"("drawWorldAtFullDensity": )" + (fullDensity ? "true}" : "false}"));
+        ASSERT_EQ(settings.ScaleMode, er::DynamicResolutionMode::Dynamic);
+        settings.ApplyTo(rs);
+        ASSERT_EQ(rs.GetDynamicResolutionMode(), er::DynamicResolutionMode::Dynamic);
+
+        // 50 ms against the 10 ms target drives the controller to its minimum.
+        er::DynamicResolutionSample heavy{};
+        heavy.GpuMs = 50.0f;
+        heavy.Valid = true;
+        for (int tick = 0; tick < 120; ++tick)
+            rs.UpdateDynamicResolution(heavy, 0.1f, epoch++);
+
+        ASSERT_TRUE(rs.GetDynamicResolutionStats().SaturatedLow) << fullDensity;
+        const float minimum = fullDensity ? 0.50f : 0.76f;
+        const float divisor = fullDensity ? 1.0f : kDensity;
+        EXPECT_NEAR(rs.GetDefaultRenderScale(), minimum, 1e-4f) << fullDensity;
+        EXPECT_FLOAT_EQ(rs.ResolveViewRenderScale(kView) * divisor, rs.GetDefaultRenderScale()) << fullDensity;
+    }
 }
 
 } // namespace

@@ -101,14 +101,28 @@ public:
     PathBuffer& GetPathBuffer();
     const PathBuffer& GetPathBuffer() const;
 
-    // Crowd manager for Detour-based obstacle avoidance
-    CrowdManager& GetCrowdManager();
+    /// The started crowd of the mesh `handle` names; null for a grid map, a stale handle or a crowd not
+    /// started. Valid until RemoveMap frees the map. Shut it down before DetourNavMap::Initialize
+    /// replaces the mesh.
+    CrowdManager* GetCrowd(NavMapHandle handle);
+    /// The crowd of the mesh `handle` names, started for `maxAgents` agents when it is not started;
+    /// null where GetCrowd is null for the map, or when the start fails.
+    CrowdManager* StartCrowd(NavMapHandle handle, uint32 maxAgents);
+    /// Removes `agent`, added under `crowdGeneration`, from the crowd of the mesh `map`, and shuts the
+    /// crowd down when it holds no agent. A handle of another generation names a slot that another
+    /// agent may hold: nothing is removed.
+    void RemoveCrowdAgent(NavMapHandle map, uint32 crowdGeneration, CrowdAgentHandle agent);
+    /// Steps every crowd that holds an agent by `deltaTime` seconds, in one pass over the map table.
+    void UpdateCrowds(float32 deltaTime);
 
 private:
     enum class MapType : uint8 { Grid, DetourNavMesh };
     struct MapEntry
     {
         std::unique_ptr<INavigationMap> Map;
+        // Made by the first StartCrowd of a mesh map and kept, also while shut down, until RemoveMap;
+        // its generation counts on across its starts. Null for a grid map.
+        std::unique_ptr<CrowdManager> Crowd;
         MapType Type = MapType::Grid;
         bool Active = false;
         uint32 Generation = 0;
@@ -140,7 +154,6 @@ private:
     uint32 m_NextLinkGeneration = 1;
 
     PathBuffer m_PathBuffer;
-    CrowdManager m_CrowdManager;
     std::unique_ptr<AStarSolverPool> m_GridSolvers;
 
     // Nonzero while SolveGridPaths runs. Raised before the first solve starts;

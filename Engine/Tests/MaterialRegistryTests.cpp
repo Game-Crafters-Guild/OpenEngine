@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "Assets/ModelAsset.h"
+#include "Engine/Rendering/MaterialDeformationClassify.h"
 #include "Engine/Rendering/MaterialDepthClassify.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialPrewarmVariants.h"
@@ -16,6 +17,7 @@
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
@@ -31,6 +33,7 @@
 #include <filesystem>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -63,6 +66,51 @@ TEST(MaterialPrewarmVariantsTest, IncludesBaseColorDepthAndSkinnedLayouts)
     EXPECT_EQ(std::count_if(keys.begin(), keys.end(), [](const auto& key) {
         return (key.vertexFlags & VertexAttributeFlags::Skinned) != VertexAttributeFlags::None;
     }), 12);
+}
+
+// The entity depth recorder fetches instances through the instanced path in every pass, so the depth heads the
+// warm-up asks for carry Instanced also under a world pass that draws without it.
+TEST(MaterialPrewarmVariantsTest, DepthHeadsCarryInstancedUnderAWorldPassWithoutIt)
+{
+    ShaderVariantKey base{};
+    base.vertexFlags = VertexAttributeFlags::StandardMesh;
+    base.lightingModel = HashStringId("StandardPBR");
+    base.materialKeywords = MaterialKeyword::AlphaTest;
+    const auto keys = MaterialPrewarmVariantKeys(base, MaterialKeyword::ForwardPlus, false, MaterialAlphaMode::Mask);
+    const auto isDepthHead = [](const ShaderVariantKey& key)
+    { return HasKeyword(key.materialKeywords, MaterialKeyword::DepthOnlyFragment); };
+    ASSERT_GT(std::count_if(keys.begin(), keys.end(), isDepthHead), 0);
+    for (const auto& key : keys)
+        if (isDepthHead(key))
+            EXPECT_TRUE(HasKeyword(key.materialKeywords, MaterialKeyword::Instanced))
+                << "depth key 0x" << std::hex << static_cast<uint64_t>(key.materialKeywords)
+                << " draws without the instance fetch";
+}
+
+// A spherical planet's views draw the planet light (SkyLightSphere) or the plain light, so its world pass warms
+// every colour key with and without SkyLightSphere. A flat planet's world pass warms no SkyLightSphere key.
+TEST(MaterialPrewarmVariantsTest, ASphericalPlanetWarmsThePlanetAndThePlainLight)
+{
+    ShaderVariantKey base{};
+    base.lightingModel = HashStringId("StandardPBR");
+    const auto color = MaterialKeyword::ForwardPlus | MaterialKeyword::IBL | MaterialKeyword::Instanced;
+    const auto isPlanet = [](const ShaderVariantKey& key) { return HasKeyword(key.materialKeywords, MaterialKeyword::SkyLightSphere); };
+
+    const auto sphere = MaterialPrewarmVariantKeys(base, color | MaterialKeyword::SkyLightSphere, false,
+                                                   MaterialAlphaMode::Opaque);
+    EXPECT_GT(std::count_if(sphere.begin(), sphere.end(), isPlanet), 0);
+    for (const ShaderVariantKey& key : sphere)
+    {
+        if (!isPlanet(key))
+            continue;
+        ShaderVariantKey plain = key;
+        plain.materialKeywords = key.materialKeywords & ~MaterialKeyword::SkyLightSphere;
+        EXPECT_NE(std::find(sphere.begin(), sphere.end(), plain), sphere.end()) << "a planet key has no plain twin";
+    }
+
+    const auto flat = MaterialPrewarmVariantKeys(base, color | MaterialKeyword::SkyLightFlatHeight, false,
+                                                 MaterialAlphaMode::Opaque);
+    EXPECT_EQ(std::count_if(flat.begin(), flat.end(), isPlanet), 0);
 }
 
 TEST(MaterialPrewarmVariantsTest, GlassIncludesGrabVariants)
@@ -255,6 +303,62 @@ TEST(MaterialPrewarmVariantsTest, IncludesAssetPreviewPassVariants)
     EXPECT_EQ(countWithKeywords(modifiedKeys, MaterialKeyword::HasVertexMod | kAssetPreviewPassKeywords), 4);
 }
 
+// Each pass drawn without a prepass is warmed on every layout, with the relief that a parallax material
+// marches there and with its crossfading tail.
+TEST(MaterialPrewarmVariantsTest, APassWithoutPrepassWarmsItsHeadAndTailOnEveryLayout)
+{
+    ShaderVariantKey base{};
+    base.vertexFlags = VertexAttributeFlags::StandardMesh;
+    base.materialKeywords = MaterialKeyword::Parallax;
+    const MaterialKeyword mirror = MaterialKeyword::Instanced | MaterialKeyword::IBL | MaterialKeyword::HeightFog;
+    const MaterialKeyword passes[] = {kAssetPreviewPassKeywords, mirror};
+    const auto keys =
+        MaterialPrewarmVariantKeys(base, MaterialKeyword::ForwardPlus | MaterialKeyword::IBL | MaterialKeyword::Instanced,
+                                   false, MaterialAlphaMode::Opaque, false, kPrewarmMeshLayouts, passes);
+    const MaterialKeyword head =
+        mirror | MaterialKeyword::Parallax |
+        WorldPassReliefDepthKeywords(MaterialKeyword::Parallax, MaterialAlphaMode::Opaque, ReliefDepthSource::NoPrepass);
+    for (const VertexAttributeFlags layout : kPrewarmMeshLayouts)
+    {
+        ShaderVariantKey key = base;
+        key.vertexFlags = layout;
+        key.materialKeywords = head;
+        EXPECT_NE(std::find(keys.begin(), keys.end(), key), keys.end()) << "vertex flags " << static_cast<uint32_t>(layout);
+        key.materialKeywords = head | MaterialKeyword::LodCrossfade;
+        EXPECT_NE(std::find(keys.begin(), keys.end(), key), keys.end())
+            << "crossfade, vertex flags " << static_cast<uint32_t>(layout);
+    }
+}
+
+// The default list of passes drawn without a prepass is the asset preview alone: the keys and their order
+// equal those of a call that names it.
+TEST(MaterialPrewarmVariantsTest, TheDefaultPassesWithoutPrepassAreThePreviewAlone)
+{
+    const MaterialKeyword world = MaterialKeyword::ForwardPlus | MaterialKeyword::IBL | MaterialKeyword::Instanced;
+    const MaterialKeyword preview[] = {kAssetPreviewPassKeywords};
+    struct Base
+    {
+        MaterialKeyword Keywords;
+        MaterialAlphaMode AlphaMode;
+        bool CustomVertexShader;
+    };
+    const Base bases[] = {{MaterialKeyword::None, MaterialAlphaMode::Opaque, false},
+                          {MaterialKeyword::AlphaTest, MaterialAlphaMode::Mask, false},
+                          {MaterialKeyword::Parallax, MaterialAlphaMode::Opaque, false},
+                          {MaterialKeyword::None, MaterialAlphaMode::Opaque, true}};
+    for (const Base& entry : bases)
+    {
+        ShaderVariantKey base{};
+        base.vertexFlags = VertexAttributeFlags::StandardMesh;
+        base.materialKeywords = entry.Keywords;
+        EXPECT_EQ(MaterialPrewarmVariantKeys(base, world, entry.CustomVertexShader, entry.AlphaMode),
+                  MaterialPrewarmVariantKeys(base, world, entry.CustomVertexShader, entry.AlphaMode, false,
+                                             kPrewarmMeshLayouts, preview))
+            << "keywords " << static_cast<uint64_t>(entry.Keywords) << ", custom vertex shader "
+            << entry.CustomVertexShader;
+    }
+}
+
 // A LOD transition draws its fading tail with LodCrossfade in both the colour pass
 // (the pass keywords plus LodCrossfade) and the depth prepass (DepthOnlyFragment
 // plus LodCrossfade over the tangent-stripped layout), skinned meshes included;
@@ -316,6 +420,33 @@ TEST(MaterialPrewarmVariantsTest, MaskIncludesCoverageDepthVariant)
     }
 }
 
+// The far form's card (a masked material shaded along the view ray) writes its stored surface's depth in a directional
+// cascade, with the keyword that turns it to the light. A spot or point shadow, a parallax material in a cascade and the
+// compatibility profile keep the masked polygon.
+TEST(MaterialPrewarmVariantsTest, OnlyADirectionalCascadeHeadOfASurfaceShadedAlongTheRayWritesItsDepth)
+{
+    const MaterialKeyword pass = MaterialKeyword::Instanced;
+    const MaterialKeyword masked = pass | MaterialKeyword::DepthOnlyFragment;
+    const DepthSegmentPipelineChoice cascade =
+        ChooseDepthHeadPipeline(pass, DepthPassType::ShadowCascade, true, false, true, true, true);
+    EXPECT_EQ(cascade.Keywords,
+              masked | MaterialKeyword::ParallaxDepthOffset | MaterialKeyword::DirectionalCascade);
+    EXPECT_FALSE(cascade.UseSharedDepth);
+    for (const DepthPassType other : {DepthPassType::SpotShadow, DepthPassType::PointShadow, DepthPassType::AreaShadow})
+        EXPECT_EQ(ChooseDepthHeadPipeline(pass, other, true, false, true, true, true).Keywords, masked)
+            << static_cast<int>(other);
+    EXPECT_EQ(ChooseDepthHeadPipeline(pass, DepthPassType::ShadowCascade, true, false, true, true, false).Keywords,
+              masked)
+        << "a parallax material casts its polygon";
+    EXPECT_EQ(ChooseDepthHeadPipeline(pass, DepthPassType::Prepass, true, false, true, true, true).Keywords,
+              masked | MaterialKeyword::ParallaxDepthOffset)
+        << "the camera prepass writes the depth without the cascade keyword";
+    TestSupport::ScopedCompatShaderProfile compat;
+    EXPECT_EQ(ChooseDepthHeadPipeline(pass, DepthPassType::ShadowCascade, true, false, false, true, true).Keywords,
+              masked)
+        << "the compatibility profile casts the masked polygon";
+}
+
 // A parallax material's camera prepass head marches the relief and writes its depth, off the
 // shared depth pipeline; the shadow cascades keep the polygon on the shared pipeline, so the flat
 // polygon casts and the depth class does not change. Its crossfade tail keeps the relief's depth.
@@ -323,7 +454,7 @@ TEST(MaterialPrewarmVariantsTest, OnlyTheCameraPrepassWritesTheReliefDepth)
 {
     const MaterialKeyword pass = MaterialKeyword::Instanced;
     const DepthSegmentPipelineChoice prepass =
-        ChooseDepthHeadPipeline(pass, DepthPassType::Prepass, false, false, true, true);
+        ChooseDepthHeadPipeline(pass, DepthPassType::Prepass, false, false, true, true, /*shadesAlongRay=*/false);
     EXPECT_EQ(prepass.Keywords,
               MaterialKeyword::Instanced | MaterialKeyword::DepthOnlyFragment | MaterialKeyword::ParallaxDepthOffset);
     EXPECT_TRUE(prepass.ComposesFragment);
@@ -334,19 +465,21 @@ TEST(MaterialPrewarmVariantsTest, OnlyTheCameraPrepassWritesTheReliefDepth)
 
     for (const DepthPassType cascade : {DepthPassType::ShadowCascade, DepthPassType::SpotShadow})
     {
-        const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(pass, cascade, false, false, true, true);
+        const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(pass, cascade, false, false, true, true,
+                                                                        /*shadesAlongRay=*/false);
         EXPECT_EQ(head.Keywords, pass) << static_cast<int>(cascade);
         EXPECT_TRUE(head.UseSharedDepth) << static_cast<int>(cascade);
         EXPECT_FALSE(head.ComposesFragment) << static_cast<int>(cascade);
     }
     const DepthSegmentPipelineChoice flat =
-        ChooseDepthHeadPipeline(pass | MaterialKeyword::ParallaxDepthOffset, DepthPassType::Prepass, false, false, true, false);
+        ChooseDepthHeadPipeline(pass | MaterialKeyword::ParallaxDepthOffset, DepthPassType::Prepass, false, false, true, false,
+                                /*shadesAlongRay=*/false);
     EXPECT_EQ(flat.Keywords, pass) << "a material that does not march never carries the relief's depth";
     EXPECT_TRUE(flat.UseSharedDepth);
     {
         TestSupport::ScopedCompatShaderProfile compat;
         const DepthSegmentPipelineChoice head =
-            ChooseDepthHeadPipeline(pass, DepthPassType::Prepass, false, false, false, true);
+            ChooseDepthHeadPipeline(pass, DepthPassType::Prepass, false, false, false, true, /*shadesAlongRay=*/false);
         EXPECT_FALSE(HasKeyword(head.Keywords, MaterialKeyword::ParallaxDepthOffset))
             << "a compat key never carries the relief's depth";
     }
@@ -426,6 +559,84 @@ TEST(MaterialPrewarmVariantsTest, TheColourPassReadsThePrepassReliefDepthWhereIt
     EXPECT_FALSE(ColorVariantWritesDepth(false, pass | offset)) << "an authored zWrite off stays off";
 }
 
+// A surface shaded along the view ray (the far form's quad) writes its depth as a parallax material does, but never
+// reads the prepass's: after any prepass its colour pass computes its point again and tests at it with the tolerance.
+// Its variants keep those keywords and drop the prepass read, and it draws no deformation motion.
+TEST(MaterialPrewarmVariantsTest, ASurfaceShadedAlongTheRayTestsAtItsOwnDepthAfterThePrepass)
+{
+    const MaterialKeyword alongRay = MaterialKeyword::SurfaceShadesAlongRay | MaterialKeyword::AlphaTest |
+                                     MaterialKeyword::HasVertexMod;
+    const MaterialKeyword tolerant = MaterialKeyword::ParallaxDepthOffset | MaterialKeyword::ParallaxDepthTolerance;
+    EXPECT_TRUE(WritesReliefDepth(alongRay));
+    EXPECT_EQ(WorldPassReliefDepthKeywords(alongRay, MaterialAlphaMode::Mask, ReliefDepthSource::NoPrepass),
+              MaterialKeyword::ParallaxDepthOffset);
+    for (const ReliefDepthSource source : {ReliefDepthSource::PrepassReadable,
+                                           ReliefDepthSource::PrepassReadableMultisample,
+                                           ReliefDepthSource::PrepassUnreadable})
+        EXPECT_EQ(WorldPassReliefDepthKeywords(alongRay, MaterialAlphaMode::Mask, source), tolerant)
+            << static_cast<int>(source);
+    EXPECT_FALSE(ColorTestsPrepassCoverage(alongRay, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassReadable, true))
+        << "the prepass writes another depth than the polygon's";
+
+    const MaterialKeyword pass = MaterialKeyword::Instanced | MaterialKeyword::ParallaxStepsView | tolerant |
+                                 MaterialKeyword::ParallaxDepthFromPrepass;
+    EXPECT_EQ(NarrowColorPassKeywords(alongRay, pass), MaterialKeyword::Instanced | tolerant);
+
+    Material quad = Material::TestFactory::Create(GUID::Generate(), "AlongRayMotionProbe", 32u);
+    ShaderVariantKey key{};
+    key.materialKeywords = alongRay;
+    Material::TestFactory::SetVariantKey(quad, key);
+    Material::TestFactory::SetAlphaMode(quad, MaterialAlphaMode::Mask);
+    EXPECT_FALSE(SupportsDeformationMotion(quad)) << "its pixels reproject from the depth it writes";
+    key.materialKeywords = MaterialKeyword::AlphaTest | MaterialKeyword::HasVertexMod;
+    Material::TestFactory::SetVariantKey(quad, key);
+    EXPECT_TRUE(SupportsDeformationMotion(quad)) << "the same material without the keyword draws its motion";
+}
+
+// A Mask head's colour draw after a prepass whose depth it attaches read-only, single-sampled or
+// multisampled, may test Equal against the coverage the prepass wrote.
+TEST(MaterialPrewarmVariantsTest, AMaskHeadAfterAReadablePrepassMayTestThePrepassCoverage)
+{
+    const MaterialKeyword mask = MaterialKeyword::AlphaTest;
+    EXPECT_TRUE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassReadable, true));
+    EXPECT_TRUE(
+        ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassReadableMultisample, true));
+}
+
+// Every other draw tests nearer-or-equal: an opaque or a blended material, a view without a prepass, a pass
+// that writes depth (a forward draw writes its own), an authored depth test off, glass (the prepass does not
+// draw it), a parallax head (the prepass writes the relief's depth), and the compatibility profile.
+TEST(MaterialPrewarmVariantsTest, OnlyAMaskHeadAfterAReadablePrepassTestsThePrepassCoverage)
+{
+    const MaterialKeyword mask = MaterialKeyword::AlphaTest;
+    const ReliefDepthSource readable = ReliefDepthSource::PrepassReadable;
+    EXPECT_FALSE(ColorTestsPrepassCoverage(MaterialKeyword::None, MaterialAlphaMode::Opaque, readable, true));
+    EXPECT_FALSE(ColorTestsPrepassCoverage(MaterialKeyword::AlphaBlend, MaterialAlphaMode::Blend, readable, true));
+    EXPECT_FALSE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::NoPrepass, true));
+    EXPECT_FALSE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassUnreadable, true));
+    EXPECT_FALSE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, readable, false));
+    EXPECT_FALSE(
+        ColorTestsPrepassCoverage(mask | MaterialKeyword::Transmission, MaterialAlphaMode::Mask, readable, true));
+    EXPECT_FALSE(ColorTestsPrepassCoverage(mask | MaterialKeyword::Parallax, MaterialAlphaMode::Mask, readable, true));
+    TestSupport::ScopedCompatShaderProfile compat;
+    EXPECT_FALSE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, readable, true));
+}
+
+// The decision asks for the prepass heads' pipelines with the formats the prepass records with: its depth
+// alone, at the depth's sample count. A depth whose format is not declared gives none, so no head tests Equal.
+TEST(MaterialPrewarmVariantsTest, TheCameraPrepassFormatsAreItsDepthAlone)
+{
+    const std::optional<PipelineFormatKey> multisampled = CameraPrepassFormatKey(TextureFormat::D32_FLOAT, 4u);
+    ASSERT_TRUE(multisampled.has_value());
+    EXPECT_EQ(multisampled->DepthFormat, TextureFormat::D32_FLOAT);
+    EXPECT_EQ(uint32_t{multisampled->ColorCount}, 0u);
+    EXPECT_EQ(uint32_t{multisampled->RasterizationSamples}, 4u);
+    const std::optional<PipelineFormatKey> single = CameraPrepassFormatKey(TextureFormat::D32_FLOAT, 1u);
+    ASSERT_TRUE(single.has_value());
+    EXPECT_EQ(uint32_t{single->RasterizationSamples}, 1u);
+    EXPECT_FALSE(CameraPrepassFormatKey(TextureFormat{}, 1u).has_value());
+}
+
 // The prepass head that writes the relief's depth keeps the colour pass's tangent stream, which the depth layout
 // strips: it marches from the colour pass's tangent frame. Every other depth head keeps the stripped layout.
 TEST(MaterialPrewarmVariantsTest, TheReliefPrepassHeadKeepsTheTangentStream)
@@ -443,10 +654,12 @@ TEST(MaterialPrewarmVariantsTest, TheReliefPrepassHeadKeepsTheTangentStream)
               stripped)
         << "a cutout head";
     const DepthSegmentPipelineChoice head =
-        ChooseDepthHeadPipeline(MaterialKeyword::Instanced, DepthPassType::Prepass, false, false, true, true);
+        ChooseDepthHeadPipeline(MaterialKeyword::Instanced, DepthPassType::Prepass, false, false, true, true,
+                                /*shadesAlongRay=*/false);
     EXPECT_EQ(DepthHeadVertexFlags(stripped, colorPass, false, false, head.Keywords), colorPass);
     const DepthSegmentPipelineChoice cascade =
-        ChooseDepthHeadPipeline(MaterialKeyword::Instanced, DepthPassType::ShadowCascade, false, false, true, true);
+        ChooseDepthHeadPipeline(MaterialKeyword::Instanced, DepthPassType::ShadowCascade, false, false, true, true,
+                                /*shadesAlongRay=*/false);
     EXPECT_EQ(DepthHeadVertexFlags(stripped, colorPass, false, false, cascade.Keywords), stripped)
         << "the flat polygon casts";
 }
@@ -470,16 +683,38 @@ TEST(MaterialPrewarmVariantsTest, AVertexModifiedMaterialsDepthHeadsReadTheColor
                 DepthPassReadsVertexColor(pass, alphaTest ? MaterialAlphaMode::Mask : MaterialAlphaMode::Opaque);
             EXPECT_EQ(readsVertexColor, alphaTest) << "pass " << static_cast<int>(pass);
             const DepthSegmentPipelineChoice head =
-                ChooseDepthHeadPipeline(MaterialKeyword::Instanced, pass, alphaTest, true, true, false);
+                ChooseDepthHeadPipeline(MaterialKeyword::Instanced, pass, alphaTest, true, true, false,
+                                        /*shadesAlongRay=*/false);
             EXPECT_EQ(DepthHeadVertexFlags(stripped, colorPass, true, readsVertexColor, head.Keywords), colorPass)
                 << "pass " << static_cast<int>(pass) << ", alpha test " << alphaTest;
             const DepthSegmentPipelineChoice plain =
-                ChooseDepthHeadPipeline(MaterialKeyword::Instanced, pass, alphaTest, false, true, false);
+                ChooseDepthHeadPipeline(MaterialKeyword::Instanced, pass, alphaTest, false, true, false,
+                                        /*shadesAlongRay=*/false);
             const VertexAttributeFlags plainLayout =
                 alphaTest ? stripped | VertexAttributeFlags::HasColor : stripped;
             EXPECT_EQ(DepthHeadVertexFlags(stripped, colorPass, false, readsVertexColor, plain.Keywords), plainLayout)
                 << "pass " << static_cast<int>(pass) << ", alpha test " << alphaTest;
         }
+    }
+}
+
+// A material whose modifier has a zero envelope still runs it in its colour pass. The camera prepass, whose
+// depth the colour pass tests for equality, draws it on its own program; every other opaque depth pass draws
+// it on the shared program. A deforming modifier takes its own program in every pass, a plain material none.
+TEST(MaterialPrewarmVariantsTest, OnlyTheCameraPrepassRunsAZeroEnvelopeModifier)
+{
+    for (const DepthPassType pass : {DepthPassType::Prepass, DepthPassType::ShadowCascade, DepthPassType::AreaShadow,
+                                     DepthPassType::SpotShadow, DepthPassType::PointShadow})
+    {
+        const auto sharedFor = [pass](bool hasVertexModifier, bool deformsVertices) {
+            return ChooseDepthHeadPipeline(MaterialKeyword::Instanced, pass, false,
+                                           DepthPassRunsVertexModifier(pass, hasVertexModifier, deformsVertices),
+                                           true, false, /*shadesAlongRay=*/false)
+                .UseSharedDepth;
+        };
+        EXPECT_EQ(sharedFor(true, false), pass != DepthPassType::Prepass) << "pass " << static_cast<int>(pass);
+        EXPECT_FALSE(sharedFor(true, true)) << "pass " << static_cast<int>(pass);
+        EXPECT_TRUE(sharedFor(false, false)) << "pass " << static_cast<int>(pass);
     }
 }
 
@@ -574,8 +809,9 @@ TEST(MaterialPrewarmVariantsTest, AVertexModifiedMaterialWarmsTheDepthHeadsItDra
     for (const DepthPassType pass : {DepthPassType::Prepass, DepthPassType::ShadowCascade})
     {
         const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
-            MaterialKeyword::Instanced, pass, true, true, pass != DepthPassType::Prepass || PrepassSharedDepthEnabled(),
-            false);
+            MaterialKeyword::Instanced, pass, true, true,
+            DepthPassOffersSharedDepth(pass, StrippedDepthVertexFlags(base.vertexFlags), false), false,
+            /*shadesAlongRay=*/false);
         for (const VertexAttributeFlags colorLayout : {base.vertexFlags, tangentLayout})
         {
             ShaderVariantKey drawn = base;
@@ -609,7 +845,8 @@ TEST(MaterialPrewarmVariantsTest, AMaskHeadReadsTheColorStreamItsColourPassReads
         const bool reads = DepthPassReadsVertexColor(pass, MaterialAlphaMode::Mask);
         ASSERT_TRUE(reads) << "pass " << static_cast<int>(pass);
         const DepthSegmentPipelineChoice head =
-            ChooseDepthHeadPipeline(MaterialKeyword::Instanced, pass, true, false, true, false);
+            ChooseDepthHeadPipeline(MaterialKeyword::Instanced, pass, true, false, true, false,
+                                    /*shadesAlongRay=*/false);
         EXPECT_EQ(DepthHeadVertexFlags(stripped, colorPass, false, reads, head.Keywords),
                   stripped | VertexAttributeFlags::HasColor)
             << "pass " << static_cast<int>(pass);
@@ -619,7 +856,8 @@ TEST(MaterialPrewarmVariantsTest, AMaskHeadReadsTheColorStreamItsColourPassReads
     }
     // The relief prepass head of a Mask material keeps both streams it reads.
     const DepthSegmentPipelineChoice relief =
-        ChooseDepthHeadPipeline(MaterialKeyword::Instanced, DepthPassType::Prepass, true, false, true, true);
+        ChooseDepthHeadPipeline(MaterialKeyword::Instanced, DepthPassType::Prepass, true, false, true, true,
+                                /*shadesAlongRay=*/false);
     EXPECT_EQ(DepthHeadVertexFlags(stripped, colorPass, false, true, relief.Keywords),
               stripped | VertexAttributeFlags::HasColor | VertexAttributeFlags::HasTangent);
 
@@ -635,8 +873,9 @@ TEST(MaterialPrewarmVariantsTest, AMaskHeadReadsTheColorStreamItsColourPassReads
     for (const DepthPassType pass : {DepthPassType::Prepass, DepthPassType::ShadowCascade})
     {
         const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
-            MaterialKeyword::Instanced, pass, true, false, pass != DepthPassType::Prepass || PrepassSharedDepthEnabled(),
-            false);
+            MaterialKeyword::Instanced, pass, true, false,
+            DepthPassOffersSharedDepth(pass, StrippedDepthVertexFlags(base.vertexFlags), false), false,
+            /*shadesAlongRay=*/false);
         for (const VertexAttributeFlags colorLayout : warmedLayouts)
         {
             ShaderVariantKey drawn = base;
@@ -676,8 +915,9 @@ TEST(MaterialPrewarmVariantsTest, AVertexColourMaskWarmsTheDepthHeadsItDrawsBesi
     for (const DepthPassType pass : {DepthPassType::Prepass, DepthPassType::ShadowCascade})
     {
         const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
-            MaterialKeyword::Instanced, pass, true, false, pass != DepthPassType::Prepass || PrepassSharedDepthEnabled(),
-            false);
+            MaterialKeyword::Instanced, pass, true, false,
+            DepthPassOffersSharedDepth(pass, StrippedDepthVertexFlags(base.vertexFlags), false), false,
+            /*shadesAlongRay=*/false);
         ASSERT_FALSE(head.UseSharedDepth) << "a Mask head runs its coverage fragment, pass " << static_cast<int>(pass);
         for (const VertexAttributeFlags warmed : warmedLayouts)
         {
@@ -1023,9 +1263,43 @@ TEST_F(MaterialRegistryTest, RenderServicesOwnsRegistry)
     rs.Shutdown();
 }
 
-// B1 regression: re-registering an existing GUID must propagate new property
-// values from the document. Previously the second Register short-circuited,
-// silently dropping any edits to .material files on hot-reload.
+// The drawn-state generation moves when a material that records may already draw changes what they read from it,
+// and stays where it is when a material registers for the first time or registers again unchanged.
+TEST_F(MaterialRegistryTest, DrawnStateGenerationMovesOnlyForAMaterialThatRecordsMayDraw)
+{
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(m_device.get()));
+    MaterialSystem& materials = rs.Materials();
+    const GUID guid = GUID::Generate();
+    MaterialDocument doc = MakeTestPBRDocument();
+
+    uint64_t generation = materials.DrawnStateGeneration();
+    Material* mat = materials.RegisterMaterialFromDocument(guid, doc);
+    ASSERT_NE(mat, nullptr);
+    EXPECT_EQ(materials.DrawnStateGeneration(), generation) << "a first registration";
+    ASSERT_EQ(materials.RegisterMaterialFromDocument(guid, doc), mat);
+    EXPECT_EQ(materials.DrawnStateGeneration(), generation) << "the same document again";
+
+    doc.doubleSided = true;
+    ASSERT_EQ(materials.RegisterMaterialFromDocument(guid, doc), mat);
+    ASSERT_EQ(materials.GetMaterialDepthClass(mat->GetGpuSceneMaterialIndex()),
+              MaterialDepthClass::EligibleDoubleSided);
+    EXPECT_GT(materials.DrawnStateGeneration(), generation) << "a new depth class of an existing index";
+
+    generation = materials.DrawnStateGeneration();
+    materials.Registry().Unregister(guid);
+    EXPECT_GT(materials.DrawnStateGeneration(), generation) << "a freed index";
+
+    generation = materials.DrawnStateGeneration();
+    ASSERT_NE(materials.RegisterMaterialFromDocument(GUID::Generate(), MakeTestPBRDocument("Reuse")), nullptr);
+    EXPECT_EQ(materials.DrawnStateGeneration(), generation) << "a first registration on a freed index";
+
+    rs.Shutdown();
+    EXPECT_GT(materials.DrawnStateGeneration(), generation) << "a reset";
+}
+
+// A registration of an existing GUID takes the new property values of the document,
+// so a hot reload of a .material file keeps its edits.
 TEST_F(MaterialRegistryTest, Register_ExistingGuid_RefreshesPropertiesFromDocument)
 {
     GUID guid = GUID::Generate();
@@ -1068,8 +1342,8 @@ TEST_F(MaterialRegistryTest, Register_ExistingGuid_RefreshesPropertiesFromDocume
     EXPECT_TRUE(matSecond->IsDoubleSided());
 }
 
-// B1 regression: removing a property from the document must revert the slot
-// to its default value, not retain the previous override.
+// A property removed from the document reverts its slot to the default value,
+// not to the previous override.
 TEST_F(MaterialRegistryTest, Register_ExistingGuid_RevertsRemovedPropertiesToDefaults)
 {
     GUID guid = GUID::Generate();
@@ -1094,6 +1368,25 @@ TEST_F(MaterialRegistryTest, Register_ExistingGuid_RevertsRemovedPropertiesToDef
     EXPECT_NEAR(bc[3], 1.0f, 1e-5f);
     EXPECT_NEAR(same->GetFloat("metallic"_sid), 0.0f, 1e-5f);
     EXPECT_NEAR(same->GetFloat("roughness"_sid), 0.5f, 1e-5f);
+}
+
+// A runtime material registered again with another document (a tree part whose authored
+// material finished loading) takes that document's name; an unnamed document keeps the name.
+TEST_F(MaterialRegistryTest, Register_ExistingGuid_TakesTheNameOfANamedDocument)
+{
+    const GUID guid = GUID::Generate();
+    Material* mat = m_registry.Register(guid, MakeTestPBRDocument());
+    ASSERT_NE(mat, nullptr);
+
+    MaterialDocument renamed = MakeTestPBRDocument();
+    renamed.materialName = "Renamed";
+    ASSERT_EQ(m_registry.Register(guid, renamed), mat);
+    EXPECT_EQ(mat->GetName(), "Renamed");
+
+    MaterialDocument unnamed = MakeTestPBRDocument();
+    unnamed.materialName.clear();
+    ASSERT_EQ(m_registry.Register(guid, unnamed), mat);
+    EXPECT_EQ(mat->GetName(), "Renamed");
 }
 
 // The triplanar lanes are wired by NAME in Register()'s property table; the

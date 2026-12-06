@@ -1,14 +1,24 @@
 #pragma once
 
+#include "Rendering/Materials/MaterialBuildContext.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace GameEngine
 {
+namespace Rendering
+{
+struct WorldPassViewReach;
+enum class VertexAttributeFlags : uint32_t;
+}
+enum class MaterialAlphaMode : uint32_t;
 
 /// MaterialVariantCook beside this executable, or empty when it is missing. The Editor build
 /// stages it into `<bin>/Tools` (ge_set_output_tools), a sibling of the Apps/ tree the Editor is
@@ -22,6 +32,11 @@ struct MaterialCookScanRoot
     std::filesystem::path Path;
     std::string Alias;
 };
+
+/// The roots the material cook names its materials under (MaterialSourceIdentityKey): `project` as "project",
+/// then each of `scanRoots` under its alias. The export names a shipped material under the same roots.
+std::vector<Rendering::MaterialBuildContext::AssetSourceRoot> MaterialCookAssetSourceRoots(
+    const std::filesystem::path& project, std::span<const MaterialCookScanRoot> scanRoots);
 
 /// What a desktop export's material cook reads and where it writes.
 struct DesktopMaterialCookInputs
@@ -42,7 +57,47 @@ struct DesktopMaterialCookInputs
     /// The cook's own cache. It persists between exports, so an unchanged material is not
     /// compiled again; the export ships only the packages the cook names.
     std::filesystem::path Cache;
+    /// The world passes the project reaches (WriteWorldPassViewReach). The cook adds their rows to its
+    /// table. Empty when the export could not read them: the cook then cooks its table only.
+    std::filesystem::path WorldPassReach;
+    /// The (material, vertex layout) pairs the shipped meshes draw (ReadMeshLayoutPairsFile). The cook makes each
+    /// pair's rows. Empty when the export wrote no pairs: the cook then cooks the fixed layouts only.
+    std::filesystem::path MeshLayouts;
 };
+
+/// The enabled world passes of the render graph `graphJson`, each with the effects that the staged scenes and
+/// prefabs can turn on in its views. `components` are the component names of those scenes and prefabs
+/// (AssetCollector::CollectComponentNames). Empty when the graph does not parse or has no enabled world pass.
+std::vector<Rendering::WorldPassViewReach> ReadWorldPassViewReach(std::string_view graphJson,
+                                                                  const std::unordered_set<std::string>& components);
+
+/// Writes `reaches` to `path`, one line for each world pass, in the form ReadWorldPassViewReachFile reads.
+/// False, with `error` naming the file, when it cannot be written.
+bool WriteWorldPassViewReach(const std::filesystem::path& path,
+                             const std::vector<Rendering::WorldPassViewReach>& reaches, std::string& error);
+
+/// The reaches in `path` (WriteWorldPassViewReach). Clears `error` first. Empty, with `error` naming the file,
+/// the line and the fix, when the file cannot be read or a line does not parse.
+std::vector<Rendering::WorldPassViewReach> ReadWorldPassViewReachFile(const std::filesystem::path& path,
+                                                                      std::string& error);
+
+/// A material and a vertex layout a shipped mesh draws it with that no layout of kPrewarmMeshLayouts is.
+struct MeshLayoutPair
+{
+    std::string Material;
+    Rendering::VertexAttributeFlags Layout{};
+    auto operator<=>(const MeshLayoutPair&) const = default;
+};
+
+/// The name of the cook's stand-in for a material embedded in a model, one per alpha mode: "engine-default-pbr",
+/// "engine-default-pbr-mask" or "engine-default-pbr-blend". The export's pairs and the cook's targets both take it.
+/// No identity key has this form: each holds a '/'.
+std::string ImportedMeshMaterialName(MaterialAlphaMode alphaMode);
+
+/// The pairs in `path`, one "<layout in hexadecimal>\t<material>" line for each, as the export writes them. Clears
+/// `error` first. Empty, with `error` naming the file, the line and the fix, when the file cannot be read or a line
+/// does not parse.
+std::vector<MeshLayoutPair> ReadMeshLayoutPairsFile(const std::filesystem::path& path, std::string& error);
 
 /// The command line of a desktop cook of `inputs`, every cooked variant verified as a runtime
 /// without a compiler resolves it.
@@ -73,12 +128,17 @@ struct MaterialCookFailure
 /// cache holds the record of the last cook into that cache. The cook writes it after its last row, also
 /// when rows failed. A record with no rows is a cook of no material; no file is a cook that stopped
 /// before its rows. Its first line is `material-cook-record`, then one tab-separated row per line:
-/// `package <path>` or `failed <material> <variant> <reason>`, UTF-8.
+/// `package <path>`, `failed <material> <variant> <reason>`, `world-pass-reach <path>` or `mesh-layouts <path>`,
+/// UTF-8.
 struct MaterialCookRecord
 {
     /// The shader packages to ship, each once.
     std::vector<std::filesystem::path> Packages;
     std::vector<MaterialCookFailure> Failures;
+    /// The world pass reach file the cook was given (--world-pass-reach). Empty when it was given none.
+    std::filesystem::path WorldPassReach;
+    /// The mesh layout pairs file the cook was given (--mesh-layouts). Empty when it was given none.
+    std::filesystem::path MeshLayouts;
 };
 
 /// Writes `record` (`cook-record.txt`) into `cookCache`, each package once, through a

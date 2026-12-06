@@ -1,9 +1,12 @@
+#include "GizmoTestCamera.h"
 #include "SceneView/SceneViewGizmos.h"
 #include <gtest/gtest.h>
 #include <cmath>
 
 using namespace GameEngine::Editor::SceneTools;
+using GameEngine::Editor::TestStubs::MakeGizmoTestCamera;
 using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::WorldPosition;
 
 namespace
 {
@@ -14,8 +17,8 @@ TEST(GizmoEllipse, SkewedNonuniformBasisPreservesItsLocalCircle)
 {
     constexpr GameEngine::Rendering::ViewId kView = 9071;
     ResetGizmoLineGroups(kView);
-    GizmoRenderContext context(kView, 0);
-    context.DrawWireEllipse({4, 5, 7}, {2, 0, 0}, {1, 3, 0}, kWhite);
+    GizmoRenderContext context(kView, 0, MakeGizmoTestCamera());
+    context.DrawWireEllipse(context.ToDrawFrame(WorldPosition{4, 5, 7}), {2, 0, 0}, {1, 3, 0}, kWhite);
     const auto* groups = GetGizmoLineGroups(kView);
     ASSERT_NE(groups, nullptr);
     ASSERT_EQ(groups->size(), 1u);
@@ -37,9 +40,9 @@ TEST(GizmoEllipse, WireCircleRemainsInItsAuthoredPlane)
 {
     constexpr GameEngine::Rendering::ViewId kView = 9072;
     ResetGizmoLineGroups(kView);
-    GizmoRenderContext context(kView, 0);
+    GizmoRenderContext context(kView, 0, MakeGizmoTestCamera());
     const Vector3 center{4, 5, 6}, normal{1, 2, 3};
-    context.DrawWireCircle(center, normal, 2, kWhite);
+    context.DrawWireCircle(context.ToDrawFrame(WorldPosition::FromVector3(center)), normal, 2, kWhite);
     const auto* groups = GetGizmoLineGroups(kView);
     ASSERT_NE(groups, nullptr);
     ASSERT_EQ(groups->size(), 1u);
@@ -59,8 +62,8 @@ TEST(GizmoEllipse, CollapsedAxisProducesFiniteFlatGeometry)
 {
     constexpr GameEngine::Rendering::ViewId kView = 9073;
     ResetGizmoLineGroups(kView);
-    GizmoRenderContext context(kView, 0);
-    context.DrawWireEllipse({1, 2, 3}, {2, 0, 0}, {}, kWhite);
+    GizmoRenderContext context(kView, 0, MakeGizmoTestCamera());
+    context.DrawWireEllipse(context.ToDrawFrame(WorldPosition{1, 2, 3}), {2, 0, 0}, {}, kWhite);
     const auto* groups = GetGizmoLineGroups(kView);
     ASSERT_NE(groups, nullptr);
     ASSERT_EQ(groups->size(), 1u);

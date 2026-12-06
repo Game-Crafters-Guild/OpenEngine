@@ -10,6 +10,7 @@ inline std::unique_ptr<GameEngine::Rendering::IDevice> CreateVulkanDeviceFast()
     desc.preferredAPI = GameEngine::Rendering::GraphicsAPI::Vulkan;
     desc.enableDebugLayer = false;
     desc.enableDynamicRendering = true;
+    desc.allowFaultInjectionFromEnvironment = true;
 
     auto device = GameEngine::Rendering::DeviceFactory::CreateDevice(desc);
     if (!device || !device->Initialize(desc))

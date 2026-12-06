@@ -2,7 +2,6 @@
 #include "Logger/Logger.h"
 #include "Platform/Capabilities.h"
 #include "Types/PathUtils.h"
-#include "Types/StringUtils.h"
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -18,71 +17,36 @@ namespace
 thread_local FileWatchSubscription::SubscriptionId t_InvokingSubscription =
     FileWatchSubscription::kInvalidSubscriptionId;
 
-static std::filesystem::path MakeAbsoluteLexical(const std::filesystem::path& p)
+static std::filesystem::path MakeAbsoluteLexical(const std::filesystem::path& path)
 {
-    if (p.empty())
+    if (path.empty())
         return {};
-    std::error_code ec;
-    std::filesystem::path abs = std::filesystem::absolute(p, ec);
-    if (ec)
-        abs = p;
-    return abs.lexically_normal();
+    std::error_code error;
+    std::filesystem::path absolutePath = std::filesystem::absolute(path, error);
+    if (error)
+        absolutePath = path;
+    absolutePath = absolutePath.lexically_normal();
+    // A trailing separator names the same folder: "Tests/" and "Tests" get one watcher.
+    if (!absolutePath.has_filename() && absolutePath.has_relative_path())
+        absolutePath = absolutePath.parent_path();
+    return absolutePath;
 }
 
-/// Normalize a directory path into a stable map key.
-/// On Windows, file systems are case-insensitive, so multiple callers may pass
-/// the same physical directory with different casing (e.g. "C:\Dev\..." vs
-/// "c:\dev\...").  Using a case-folded key avoids creating duplicate OS
-/// watchers and the resulting event storms.
-static std::string NormalizeWatcherKey(const std::filesystem::path& directory)
+/// Absolute, lexically normalized native path, lower-cased in ASCII on Windows and macOS.
+/// Keys DirectoryWatcher entries and normalizes FilePattern and event paths.
+static std::filesystem::path NormalizeForMatching(const std::filesystem::path& path)
 {
-    std::filesystem::path abs = MakeAbsoluteLexical(directory);
-#ifdef _WIN32
-    return ToLowerAscii(abs.string());
-#else
-    return abs.string();
-#endif
-}
-
-/// Absolute + lexically-normal form, case-folded on Windows. Used for
-/// cached comparison paths (FilePattern::NormalizedDirectory, and the
-/// one-shot normalization of event paths in OnFileChanged).
-static std::filesystem::path NormalizeForMatching(const std::filesystem::path& p)
-{
-    if (p.empty())
+    if (path.empty())
         return {};
-    std::filesystem::path abs = MakeAbsoluteLexical(p);
-#ifdef _WIN32
-    return std::filesystem::path(ToLowerAscii(abs.string()));
-#else
-    return abs;
-#endif
+    return FoldPathCaseForCompare(MakeAbsoluteLexical(path));
 }
 
-/// Is `ancestor` a strict ancestor of `descendant` (purely lexical)?
-/// Both paths must be pre-normalized to absolute-lexical form.
-///
-/// On Windows, paths are case-insensitive: `/Assets/` must be recognized as
-/// an ancestor of `/assets/Sub/`. `lexically_relative` is case-sensitive, so
-/// we case-fold both inputs on Windows to match NormalizeWatcherKey's
-/// behavior — otherwise mixed-case subscriptions would bypass both reuse
-/// and consolidation and silently create duplicate OS watchers.
+/// True when `ancestor` is a strict ancestor of `descendant` (purely lexical).
+/// Both paths must already be normalized by NormalizeForMatching.
 static bool IsStrictAncestor(const std::filesystem::path& ancestor,
                              const std::filesystem::path& descendant)
 {
-#ifdef _WIN32
-    const std::filesystem::path ancLower(ToLowerAscii(ancestor.string()));
-    const std::filesystem::path descLower(ToLowerAscii(descendant.string()));
-    const auto rel = descLower.lexically_relative(ancLower);
-#else
-    const auto rel = descendant.lexically_relative(ancestor);
-#endif
-    const auto s = rel.generic_string();
-    // Empty or ".." prefix means descendant is outside/equal-to ancestor.
-    // "." means equal — not a STRICT ancestor.
-    if (s.empty() || s == ".")
-        return false;
-    return s.rfind("..", 0) != 0;
+    return !RelativePathUnderRoot(descendant, ancestor).empty();
 }
 } // namespace
 
@@ -112,9 +76,10 @@ bool FilePattern::MatchesNormalized(const std::filesystem::path& absFile) const 
     if (absFile.empty() || NormalizedDirectory.empty())
         return false;
 
+    // Both paths are already normal, so this is the element test of RelativePathUnderRoot without its two
+    // lexically_normal calls: a name that starts with two dots is inside, and only a ".." element walks out.
     const std::filesystem::path relativePath = absFile.lexically_relative(NormalizedDirectory);
-    const std::string relStr = relativePath.generic_string();
-    if (relStr.empty() || relStr == "." || relStr.rfind("..", 0) == 0) {
+    if (relativePath.empty() || relativePath == "." || *relativePath.begin() == "..") {
         return false; // File is outside the directory (or cannot be expressed relative)
     }
 
@@ -134,7 +99,7 @@ bool FilePattern::MatchesNormalized(const std::filesystem::path& absFile) const 
     }
 
     // Check filename pattern
-    std::string filename = absFile.filename().string();
+    std::string filename = PathToUtf8(absFile.filename());
     if (!std::regex_match(filename, FilenamePattern)) {
         return false;
     }
@@ -228,7 +193,7 @@ FileWatchSubscription FileWatchingService::Subscribe(const FilePattern& pattern,
         // Get or create watcher for this directory. May reuse an ancestor's
         // recursive watcher or consolidate existing descendant watchers under
         // a new one — OwningWatcherKey records the actual owner for cleanup.
-        std::string ownerKey;
+        std::filesystem::path ownerKey;
         auto* watcher = GetOrCreateWatcher(pattern.Directory, pattern.Recursive,
                                            ownerKey, deferredStops);
         if (watcher) {
@@ -247,7 +212,7 @@ FileWatchSubscription FileWatchingService::Subscribe(const FilePattern& pattern,
         }
 
         Logger::Log::Debug("FileWatchingService: Subscription {} created for directory: {}",
-                    id, pattern.Directory.string());
+                    id, PathToUtf8(pattern.Directory));
 
         CollectWatchersToStop(deferredStops);
     }
@@ -300,11 +265,11 @@ bool FileWatchingService::StartWatching() {
     uint32 failed = 0;
     for (auto& [path, watcher] : m_Watchers) {
         if (!watcher->Watcher->StartWatching(watcher->Directory, watcher->Recursive)) {
-            Logger::Log::Error("FileWatchingService: Failed to start watching directory: {}", path);
+            Logger::Log::Error("FileWatchingService: Failed to start watching directory: {}", PathToUtf8(path));
             ++failed;
         } else {
             // Per-directory success; the summary below carries the count.
-            Logger::Log::Debug("FileWatchingService: Started watching directory: {}", path);
+            Logger::Log::Debug("FileWatchingService: Started watching directory: {}", PathToUtf8(path));
             ++started;
         }
     }
@@ -424,9 +389,9 @@ void FileWatchingService::Unsubscribe(SubscriptionId id) {
 
         // Fall back to the pattern directory for robustness, though
         // OwningWatcherKey should always be populated.
-        std::string ownerKey = subscription->OwningWatcherKey;
+        std::filesystem::path ownerKey = subscription->OwningWatcherKey;
         if (ownerKey.empty())
-            ownerKey = NormalizeWatcherKey(subscription->Pattern.Directory);
+            ownerKey = NormalizeForMatching(subscription->Pattern.Directory);
 
         m_Subscriptions.erase(it);
         m_Stats.TotalSubscriptions--;
@@ -442,7 +407,7 @@ void FileWatchingService::Unsubscribe(SubscriptionId id) {
             if (subscriptions.empty()) {
                 toStop.push_back(std::move(watcherIt->second));
                 m_Watchers.erase(watcherIt);
-                Logger::Log::Debug("FileWatchingService: Removed empty watcher: {}", ownerKey);
+                Logger::Log::Debug("FileWatchingService: Removed empty watcher: {}", PathToUtf8(ownerKey));
             }
         }
 
@@ -579,15 +544,15 @@ void FileWatchingService::OnFileChanged(const FileChangeEvent& event) {
     }
 
     Logger::Log::Debug("FileWatchingService: Processed file change event for {} ({} subscriptions, {}ms)",
-                       event.Path.string(), matchedCount, processingTime.count());
+                       PathToUtf8(event.Path), matchedCount, processingTime.count());
 }
 
 FileWatchingService::DirectoryWatcher* FileWatchingService::GetOrCreateWatcher(
     const std::filesystem::path& directory, bool recursive,
-    std::string& outOwnerKey,
+    std::filesystem::path& outOwnerKey,
     std::vector<std::unique_ptr<DirectoryWatcher>>& outDeferredStops) {
 
-    const std::string key = NormalizeWatcherKey(directory);
+    const std::filesystem::path key = NormalizeForMatching(directory);
 
     // 1) Exact-match reuse — same directory, same OS watcher.
     if (auto it = m_Watchers.find(key); it != m_Watchers.end()) {
@@ -595,31 +560,26 @@ FileWatchingService::DirectoryWatcher* FileWatchingService::GetOrCreateWatcher(
         return it->second.get();
     }
 
-    // 2) Ancestor reuse — if a recursive watcher already covers this
-    //    directory, reuse it. FilePattern::Matches per subscription filters
-    //    events to the subscription's scope, so sharing one OS watcher
-    //    across subscribers with overlapping subtrees is safe.
-    const std::filesystem::path newAbs = MakeAbsoluteLexical(directory);
-    for (auto& [existingKey, w] : m_Watchers) {
-        if (!w->Recursive) continue;
-        const std::filesystem::path existingAbs = MakeAbsoluteLexical(w->Directory);
-        if (IsStrictAncestor(existingAbs, newAbs)) {
+    // 2) Ancestor reuse — a recursive watcher already covers this directory.
+    // FilePattern::Matches per subscription filters events to each scope.
+    for (auto& [existingKey, existingWatcher] : m_Watchers) {
+        if (!existingWatcher->Recursive) continue;
+        if (IsStrictAncestor(existingKey, key)) {
             Logger::Log::Debug("FileWatchingService: Reusing ancestor watcher '{}' for directory: {}",
-                               existingKey, directory.string());
+                               PathToUtf8(existingKey), PathToUtf8(directory));
             outOwnerKey = existingKey;
-            return w.get();
+            return existingWatcher.get();
         }
     }
 
     // 3) Consolidation: a recursive subscription makes the watchers under this
     //    directory redundant. Their subscriptions move to the new watcher, and the
     //    caller parks the absorbed watchers (see CollectWatchersToStop).
-    std::vector<std::string> toAbsorb;
+    std::vector<std::filesystem::path> toAbsorb;
     if (recursive) {
-        for (auto& [existingKey, w] : m_Watchers) {
-            const std::filesystem::path existingAbs = MakeAbsoluteLexical(w->Directory);
-            if (IsStrictAncestor(newAbs, existingAbs)) {
-                toAbsorb.push_back(existingKey);
+        for (const auto& entry : m_Watchers) {
+            if (IsStrictAncestor(key, entry.first)) {
+                toAbsorb.push_back(entry.first);
             }
         }
     }
@@ -639,31 +599,31 @@ FileWatchingService::DirectoryWatcher* FileWatchingService::GetOrCreateWatcher(
     //    hand the absorbed watchers' unique_ptrs off to the caller to stop
     //    outside the lock.
     std::vector<SubscriptionId> rehomed;
-    for (const auto& k : toAbsorb) {
-        auto it = m_Watchers.find(k);
+    for (const std::filesystem::path& absorbedKey : toAbsorb) {
+        auto it = m_Watchers.find(absorbedKey);
         if (it == m_Watchers.end()) continue;
-        for (auto id : it->second->Subscriptions) {
-            watcher->Subscriptions.push_back(id);
-            rehomed.push_back(id);
+        for (SubscriptionId subscriptionId : it->second->Subscriptions) {
+            watcher->Subscriptions.push_back(subscriptionId);
+            rehomed.push_back(subscriptionId);
         }
         outDeferredStops.push_back(std::move(it->second));
         m_Watchers.erase(it);
         Logger::Log::Debug("FileWatchingService: Consolidated watcher '{}' into '{}'",
-                           k, key);
+                           PathToUtf8(absorbedKey), PathToUtf8(key));
     }
 
     DirectoryWatcher* result = watcher.get();
-    m_Watchers[key] = std::move(watcher);
+    m_Watchers.emplace(key, std::move(watcher));
 
     // 6) Update rehomed subscriptions' OwningWatcherKey so future
     //    Unsubscribes locate them on the consolidated watcher.
-    for (SubscriptionId id : rehomed) {
-        if (auto sit = m_Subscriptions.find(id); sit != m_Subscriptions.end()) {
+    for (SubscriptionId subscriptionId : rehomed) {
+        if (auto sit = m_Subscriptions.find(subscriptionId); sit != m_Subscriptions.end()) {
             sit->second->OwningWatcherKey = key;
         }
     }
 
-    Logger::Log::Debug("FileWatchingService: Created watcher for directory: {}", directory.string());
+    Logger::Log::Debug("FileWatchingService: Created watcher for directory: {}", PathToUtf8(directory));
 
     outOwnerKey = key;
     return result;

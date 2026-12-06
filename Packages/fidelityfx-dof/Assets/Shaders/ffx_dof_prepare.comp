@@ -12,11 +12,13 @@ layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uHalfColorCoc;
 
 layout(set = 0, binding = 3, std140) uniform ViewParamsBlock
 {
-    mat4 ge_invProj;
-    mat4 ge_view;
-    vec4 ge_depthTerms;
-    vec4 ge_viewRanges;
-    vec4 ge_cameraPosWS;
+#define GE_VP_MAT4(name) mat4 name;
+#define GE_VP_VEC4(name) vec4 name;
+#define GE_VIEWPARAMS_CORE_ONLY 1
+#include "Includes/view_params_fields.glsl"
+#undef GE_VIEWPARAMS_CORE_ONLY
+#undef GE_VP_VEC4
+#undef GE_VP_MAT4
 } ViewParams;
 
 #include "Includes/reverse_z.glsl"

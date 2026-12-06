@@ -1,9 +1,16 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include "Rendering/Core/Device.h"
+#include "Types/ParseNumber.h"
+#include "Types/StringUtils.h"
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -222,6 +229,271 @@ inline BufferResidencyPolicy ResolveBufferResidencyPolicy(
         break;
     }
     return policy;
+}
+
+/**
+ * @brief The memory property flags that VMA requires, prefers and avoids for one buffer.
+ */
+struct MemoryTypePreferences
+{
+    VkMemoryPropertyFlags Required = 0;
+    VkMemoryPropertyFlags Preferred = 0;
+    VkMemoryPropertyFlags NotPreferred = 0;
+};
+
+/// The preferences that FindMemoryPreferences (vk_mem_alloc.h) derives from a policy. Like VMA, it reads
+/// device access from the final VkBufferUsageFlags. The policy never sets ALLOW_TRANSFER_INSTEAD.
+inline MemoryTypePreferences ResolveMemoryTypePreferences(const BufferResidencyPolicy& policy,
+                                                          VkBufferUsageFlags vkUsage)
+{
+    constexpr VkBufferUsageFlags kTransferOnly = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const bool deviceAccess = (vkUsage & ~kTransferOnly) != 0;
+    const bool preferDevice = policy.Usage == VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    const bool preferHost = policy.Usage == VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+
+    MemoryTypePreferences preferences{};
+    if ((policy.Flags & VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT) != 0)
+    {
+        preferences.Required |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        preferences.Preferred |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
+    else if ((policy.Flags & VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT) != 0)
+    {
+        preferences.Required |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        preferences.NotPreferred |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        // With device access, only a host preference turns DEVICE_LOCAL away.
+        // Without it, only a device preference asks for DEVICE_LOCAL.
+        const bool wantDeviceLocal = deviceAccess ? !preferHost : preferDevice;
+        if (wantDeviceLocal)
+            preferences.Preferred |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        else
+            preferences.NotPreferred |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    }
+    else if (preferHost)
+    {
+        preferences.NotPreferred |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    }
+    else
+    {
+        preferences.Preferred |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    }
+    preferences.NotPreferred |= VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    return preferences;
+}
+
+/// Cost of a memory type that lacks a required flag. VMA never selects such a type.
+inline constexpr uint32_t kUnusableMemoryTypeCost = UINT32_MAX;
+
+/// VMA's cost of one memory type: the preferred flags it lacks plus the not-preferred flags it has.
+inline uint32_t MemoryTypeCost(const MemoryTypePreferences& preferences, VkMemoryPropertyFlags typeFlags)
+{
+    if ((preferences.Required & ~typeFlags) != 0)
+        return kUnusableMemoryTypeCost;
+    return static_cast<uint32_t>(std::popcount(preferences.Preferred & ~typeFlags) +
+                                 std::popcount(typeFlags & preferences.NotPreferred));
+}
+
+/**
+ * @brief Where one buffer landed against where VMA tried to put it first.
+ */
+struct BufferPlacement
+{
+    /// The type that VMA tries first: the lowest cost, and the lowest index on a tie.
+    uint32_t FirstChoiceType = UINT32_MAX;
+    uint32_t ReceivedType = UINT32_MAX;
+    /// Preferred flags that the received type does not have.
+    VkMemoryPropertyFlags MissedPreferred = 0;
+    /// Not-preferred flags that the received type has.
+    VkMemoryPropertyFlags UnwantedPresent = 0;
+    /// True when the received type costs more than the first choice: the first choice was full or refused.
+    bool Spilled = false;
+};
+
+/// The received type against VMA's first choice among `memoryTypeBits` (VkMemoryRequirements), less the
+/// DEVICE_COHERENT_AMD types that VMA removes. The device's best type is never a spill, also when it
+/// lacks a preferred flag.
+inline BufferPlacement ClassifyBufferPlacement(const VkPhysicalDeviceMemoryProperties& memoryProperties,
+                                               uint32_t memoryTypeBits,
+                                               const MemoryTypePreferences& preferences,
+                                               uint32_t receivedType)
+{
+    BufferPlacement placement{};
+    placement.ReceivedType = receivedType;
+    const uint32_t typeCount = std::min<uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+    if (receivedType >= typeCount)
+        return placement;
+
+    uint32_t firstChoiceCost = kUnusableMemoryTypeCost;
+    for (uint32_t type = 0; type < typeCount; ++type)
+    {
+        const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[type].propertyFlags;
+        if ((memoryTypeBits & (1u << type)) == 0 || (flags & VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD) != 0)
+            continue;
+        const uint32_t cost = MemoryTypeCost(preferences, flags);
+        if (cost < firstChoiceCost)
+        {
+            firstChoiceCost = cost;
+            placement.FirstChoiceType = type;
+        }
+    }
+
+    const VkMemoryPropertyFlags received = memoryProperties.memoryTypes[receivedType].propertyFlags;
+    placement.MissedPreferred = preferences.Preferred & ~received;
+    placement.UnwantedPresent = preferences.NotPreferred & received;
+    placement.Spilled = MemoryTypeCost(preferences, received) > firstChoiceCost;
+    return placement;
+}
+
+/// "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT" for a property mask; "none" for 0.
+inline std::string FormatMemoryPropertyFlags(VkMemoryPropertyFlags flags)
+{
+    struct Bit
+    {
+        VkMemoryPropertyFlags Value;
+        const char* Name;
+    };
+    static constexpr Bit kBits[] = {
+        {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "DEVICE_LOCAL"},
+        {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, "HOST_VISIBLE"},
+        {VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, "HOST_COHERENT"},
+        {VK_MEMORY_PROPERTY_HOST_CACHED_BIT, "HOST_CACHED"},
+        {VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, "LAZILY_ALLOCATED"},
+        {VK_MEMORY_PROPERTY_PROTECTED_BIT, "PROTECTED"},
+        {VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD, "DEVICE_COHERENT_AMD"},
+        {VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD, "DEVICE_UNCACHED_AMD"},
+    };
+    std::vector<std::string_view> names;
+    for (const Bit& bit : kBits)
+    {
+        if ((flags & bit.Value) != 0)
+            names.push_back(bit.Name);
+    }
+    return names.empty() ? std::string("none") : Join(names, "|");
+}
+
+/// What GE_VK_HOST_WINDOW makes the device report about its host-visible device-local window.
+struct HostWindowEmulation
+{
+    enum class Kind : uint8_t
+    {
+        /// The window the device declares.
+        Device,
+        /// A separate window of WindowBytes: buffers fill it, then spill.
+        Size,
+        /// No window: no buffer gets host-visible device-local memory.
+        None,
+    };
+    Kind EmulationKind = Kind::Device;
+    /// Kind::Size only.
+    uint64_t WindowBytes = 0;
+};
+
+/// The largest window GE_VK_HOST_WINDOW takes, in MiB (1 TiB).
+inline constexpr uint64_t kMaxEmulatedHostWindowMebibytes = 1ull << 20;
+inline constexpr uint64_t kBytesPerMebibyte = 1024ull * 1024ull;
+
+/// Parse GE_VK_HOST_WINDOW: unset, empty or "device"; "none"; or a window size in MiB from 1 to
+/// kMaxEmulatedHostWindowMebibytes, for example "214". Empty optional for any other value.
+inline std::optional<HostWindowEmulation> ParseHostWindowEmulation(const char* envValue)
+{
+    const std::string_view value = envValue != nullptr ? std::string_view(envValue) : std::string_view();
+    if (value.empty() || value == "device")
+        return HostWindowEmulation{};
+    if (value == "none")
+        return HostWindowEmulation{HostWindowEmulation::Kind::None, 0};
+    const std::optional<uint64_t> mebibytes = ParseUnsigned(value);
+    if (!mebibytes.has_value() || *mebibytes == 0 || *mebibytes > kMaxEmulatedHostWindowMebibytes)
+        return std::nullopt;
+    return HostWindowEmulation{HostWindowEmulation::Kind::Size, *mebibytes * kBytesPerMebibyte};
+}
+
+/// The resolved state for the device's log line: "device", "none" or the size, for example "214 MiB".
+inline std::string DescribeHostWindowEmulation(const HostWindowEmulation& emulation)
+{
+    switch (emulation.EmulationKind)
+    {
+    case HostWindowEmulation::Kind::Device:
+        return "device";
+    case HostWindowEmulation::Kind::Size:
+        return FormatMebibytes(emulation.WindowBytes);
+    case HostWindowEmulation::Kind::None:
+        return "none";
+    }
+    return "device";
+}
+
+/// The topology the residency policy reads under an emulation. Device returns the topology unchanged.
+inline DeviceMemoryTopology EmulateHostWindow(DeviceMemoryTopology topology, const HostWindowEmulation& emulation)
+{
+    if (emulation.EmulationKind == HostWindowEmulation::Kind::Size)
+        topology.largestHostVisibleDeviceLocalHeapBytes =
+            std::min(topology.largestHostVisibleDeviceLocalHeapBytes, emulation.WindowBytes);
+    else if (emulation.EmulationKind == HostWindowEmulation::Kind::None)
+        topology.largestHostVisibleDeviceLocalHeapBytes = 0;
+    return topology;
+}
+
+/// One bit per memory type that is both DEVICE_LOCAL and HOST_VISIBLE: the window's types.
+inline uint32_t HostWindowMemoryTypeBits(const VkPhysicalDeviceMemoryProperties& memoryProperties)
+{
+    constexpr VkMemoryPropertyFlags kWindow = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    uint32_t bits = 0;
+    const uint32_t typeCount = std::min<uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+    for (uint32_t type = 0; type < typeCount; ++type)
+    {
+        if ((memoryProperties.memoryTypes[type].propertyFlags & kWindow) == kWindow)
+            bits |= 1u << type;
+    }
+    return bits;
+}
+
+/// True when the device has host-visible memory outside its window to spill to. On unified memory,
+/// or when every host-visible type is in the window, refusing the window would refuse every mapped buffer.
+inline bool HostWindowCanBeEmulated(const DeviceMemoryTopology& topology,
+                                    const VkPhysicalDeviceMemoryProperties& memoryProperties)
+{
+    if (topology.isUnifiedMemory)
+        return false;
+    const uint32_t windowBits = HostWindowMemoryTypeBits(memoryProperties);
+    const uint32_t typeCount = std::min<uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+    for (uint32_t type = 0; type < typeCount; ++type)
+    {
+        const bool hostVisible =
+            (memoryProperties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        if (hostVisible && (windowBits & (1u << type)) == 0)
+            return true;
+    }
+    return false;
+}
+
+/// VmaAllocationCreateInfo::memoryTypeBits for one buffer. Device gives 0, VMA's "every type". Size removes
+/// the window's types once the buffer would take the window past WindowBytes. None always removes them.
+inline uint32_t EmulatedMemoryTypeBits(const HostWindowEmulation& emulation,
+                                       uint32_t windowTypeBits,
+                                       uint64_t windowBytesInUse,
+                                       uint64_t requestBytes)
+{
+    switch (emulation.EmulationKind)
+    {
+    case HostWindowEmulation::Kind::Device:
+        return 0;
+    case HostWindowEmulation::Kind::Size:
+        return windowBytesInUse + requestBytes > emulation.WindowBytes ? ~windowTypeBits : 0;
+    case HostWindowEmulation::Kind::None:
+        return ~windowTypeBits;
+    }
+    return 0;
+}
+
+/// Why a placement is a spill: "preferred DEVICE_LOCAL not met", "not-preferred HOST_CACHED present", or both.
+inline std::string DescribeBufferSpill(const BufferPlacement& placement)
+{
+    std::vector<std::string> reasons;
+    if (placement.MissedPreferred != 0)
+        reasons.push_back("preferred " + FormatMemoryPropertyFlags(placement.MissedPreferred) + " not met");
+    if (placement.UnwantedPresent != 0)
+        reasons.push_back("not-preferred " + FormatMemoryPropertyFlags(placement.UnwantedPresent) + " present");
+    return Join(reasons, "; ");
 }
 
 } // namespace GameEngine::Rendering

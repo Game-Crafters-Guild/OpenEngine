@@ -3,18 +3,16 @@
 #include "VCSIntegration/VCSPathKey.h"
 #include "LoreJsonEvents.h"
 #include "Logger/Logger.h"
-
-#include <nlohmann/json.hpp>
+#include "Platform/Shell.h"
+#include "Types/StringUtils.h"
 
 #include <filesystem>
 #include <fstream>
-#include <thread>
 #include <chrono>
 #include <sstream>
-#include <algorithm>
-#include <cstdlib>
-#include <atomic>
 #include <random>
+
+#include <nlohmann/json.hpp>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -31,24 +29,18 @@ constexpr const char* kMetadataDirNames[] = {".lore", ".urc"};
 constexpr const char* kEventStatusFile = "repositoryStatusFile";
 constexpr const char* kEventStatusRevision = "repositoryStatusRevision";
 
-std::string TrimCopy(const std::string& s)
-{
-    size_t start = s.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos)
-        return "";
-    size_t end = s.find_last_not_of(" \t\r\n");
-    return s.substr(start, end - start + 1);
-}
+// The bytes that ReadConfig trims at each end of a config.toml line, key and value.
+constexpr std::string_view kConfigSpaceBytes = " \t\r\n";
 
 // Strip surrounding quotes from a TOML string value.
-std::string Unquote(std::string s)
+std::string Unquote(std::string_view text)
 {
-    s = TrimCopy(s);
-    if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front())
+    text = TrimAnyOfView(text, kConfigSpaceBytes);
+    if (text.size() >= 2 && (text.front() == '"' || text.front() == '\'') && text.back() == text.front())
     {
-        s = s.substr(1, s.size() - 2);
+        text = text.substr(1, text.size() - 2);
     }
-    return s;
+    return std::string(text);
 }
 
 std::string FormatBranchLabel(const LoreRevisionHeader& header)
@@ -109,7 +101,7 @@ bool LoreIntegration::Initialize(const std::filesystem::path& projectRoot,
 
         if (m_LoreExecutable.empty())
         {
-            Logger::Log::Warning("Lore executable not found. Lore integration disabled.");
+            Logger::Log::Warning("Lore was not found in a PATH folder or in its install folder, so the Lore integration is off. Install Lore, put the folder of lore.exe on PATH, or set the full path of lore.exe in the version control settings.");
             m_IsAvailable = false;
             return false;
         }
@@ -225,7 +217,7 @@ void LoreIntegration::ReadConfig()
     std::string line;
     while (std::getline(configFile, line))
     {
-        std::string trimmed = TrimCopy(line);
+        const std::string_view trimmed = TrimAnyOfView(line, kConfigSpaceBytes);
         if (trimmed.empty() || trimmed[0] == '#')
             continue;
         if (trimmed[0] == '[')
@@ -235,7 +227,7 @@ void LoreIntegration::ReadConfig()
         if (eqPos == std::string::npos)
             continue;
 
-        std::string key = TrimCopy(trimmed.substr(0, eqPos));
+        const std::string_view key = TrimAnyOfView(trimmed.substr(0, eqPos), kConfigSpaceBytes);
         std::string value = Unquote(trimmed.substr(eqPos + 1));
 
         if (key == "remote_url")
@@ -258,7 +250,7 @@ bool LoreIntegration::TryGetRepositoryRelativePath(const std::filesystem::path& 
         return false;
 
     std::string key = relPath.generic_string();
-    if (key == "." || key.rfind("..", 0) == 0)
+    if (key == "." || key.starts_with(".."))
         return false;
 
     outRelativePath = std::move(key);
@@ -276,7 +268,7 @@ VCSFileStatus LoreIntegration::GetFileStatus(const std::filesystem::path& filePa
     // canonical path resolution in TryGetRepositoryRelativePath.
     const auto relative = VCS::RepoRelative(filePath, m_RepositoryRoot);
     std::string key = relative.generic_string();
-    if (key.empty() || key == "." || key.rfind("..", 0) == 0)
+    if (key.empty() || key == "." || key.starts_with(".."))
     {
         return VCSFileStatus::Unversioned;
     }
@@ -597,7 +589,7 @@ void LoreIntegration::UpdateStatusCache()
         return;
     }
 
-    std::unordered_map<std::string, VCSFileStatus> statuses;
+    FastHashMap<std::string, VCSFileStatus> statuses;
     std::string branchLabel;
     for (const auto& event : ParseLoreJsonEvents(result.output))
     {
@@ -699,9 +691,8 @@ bool LoreIntegration::OpenDiff(const std::filesystem::path& filePath,
             baseFile << base;
         }
 #ifdef _WIN32
-        std::string command = "start \"\" \"" + externalDiffTool.string() + "\" \"" +
-                              basePath.string() + "\" \"" + filePath.string() + "\"";
-        system(command.c_str());
+        // No shell reads the arguments, so each path reaches the tool whole.
+        Platform::LaunchDetached(externalDiffTool, {basePath.string(), filePath.string()});
 #else
         pid_t pid = fork();
         if (pid == 0)

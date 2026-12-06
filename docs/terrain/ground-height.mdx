@@ -3,11 +3,13 @@ title: Ground height
 description: Read the terrain's height at a world point from native C++, with the level that answered, the finest flag, and how to get the finest height before you place something.
 ---
 
-`TerrainECS::ResolveSurfaceHeightQuery` in `TerrainECS/SurfaceHeightQuery.h` gives the height query of the terrain under a world point. `SampleHeight` reads the height there in world meters. Use it on the main thread, and resolve the query again after the next height-page update: the query is a view of the terrain's pages. +Y is up.
+`TerrainECS::ResolveSurfaceHeightQuery` in `TerrainECS/SurfaceHeightQuery.h` gives the height query of the terrain under a world point. `SampleHeight` reads the height there in world meters. Both take the point as a `Mathematics::WorldPosition`, three doubles. An entity's transform gives one with `GetPosition()`; a point you hold as a `Vector3` becomes one with `WorldPosition::FromVector3`. On a planar terrain the query subtracts the terrain's minimum corner from the point in double, so a point far from the world origin is not rounded to 32 bits before it reaches the terrain. The position on the terrain's sample grid is also a double; only the fraction between two samples is a 32-bit value. So the height is within 1 mm of the exact height at any distance from the corner, and the ground ends where the drawn ground ends. The drawn ground far from the corner does not have this precision yet; a later step gives it the same precision. On a planet, the direction from the planet's center is a 32-bit value. Use the query on the main thread, and resolve it again after the next height-page update: the query is a view of the terrain's pages. +Y is up.
+
+A planar terrain bakes its modifiers, its base and its color map in a frame of its own. When the terrain's center is more than 16,384 m from the world origin on an axis, the frame's origin on that axis is the 1,024 m sector of the center, so a flatten, a stamp, a zone, a spline cut or a color zone lands within 0.12 mm of where you put it on a terrain up to 4 km wide, at any distance. Within 16,384 m of the origin the frame is the world, and the bake keeps 32-bit world positions there. Ground more than 16,384 m from the frame's origin, as near the far edge of a very large terrain centered near the origin, measures each modifier from the 1,024 m sector of the modifier's own position, or from the world origin for a modifier within 16,384 m of it. A flatten, a stamp, a noise effect, a sculpt zone, a paint, the area of a surface rule, a color zone, a Color effect or a grass region there that reaches tens of meters from its position, as the tests measure, lands within 0.74 mm of where you put it at any distance, or within 2.07 mm for a modifier within 16,384 m of the origin. A modifier that reaches farther also rounds its 32-bit distance from each sample, and that error grows with the reach; no bound is measured for it. A spline modifier measures its points from the sector of its entity, so a spline point far from its entity keeps the 32-bit precision of its distance from the entity. Ground within 16,384 m of the frame's origin keeps the terrain's 32-bit corner. When the corner is not an exact 32-bit value, a modifier there lands up to half a 32-bit step of the corner from where you put it on each axis (15.6 mm for a corner up to 524,288 m from the origin), and the ground moves by that much where it crosses 16,384 m. Two terrains that meet with different frames agree at their shared edge within the slope times 0.49 mm. A noise base, a noise effect and a noise condition of a surface rule read the frame's origin and the position in the frame without rounding their sum, so on a terrain with a frame of its own the noise is within 0.25 mm of the exact position, or one part in eight million of the noise's cell size where that is larger. A terrain centered within 16,384 m of the origin keeps the 32-bit world position.
 
 ```cpp title="Put a spawn point on the ground at (x, z)"
 using namespace GameEngine::TerrainECS;
-const Mathematics::Vector3 point(x, 0.0f, z);
+const Mathematics::WorldPosition point{x, 0.0, z};
 SurfaceHeightSample ground;
 bool onGround = ResolveSurfaceHeightQuery(world, point).SampleHeight(point, SurfaceHeightPolicy::RequireFinest, ground);
 if (!onGround && FetchFinestSurfaceHeightPage(world, point))
@@ -17,7 +19,7 @@ if (!onGround && FetchFinestSurfaceHeightPage(world, point))
 
 ## The answer
 
-A streamed terrain keeps its finest height pages on the CPU only near the cameras and the physics bodies. Farther away, a coarser level answers. Each answer, a `SurfaceHeightSample`, tells you where it came from:
+A streamed terrain keeps its finest height pages on the CPU, with their ground colliders, only near the cameras, the ground streaming sources, the dynamic physics bodies and the characters. Farther away, a coarser level answers, and a physics ray there meets no terrain. A terrain serves sources, dynamic bodies and characters in about 62 separate places on desktop and 31 on Steam Deck; points that stand together count as one place, and a place where a camera already keeps the finest height costs nothing. The terrain serves the sources first, in at most a quarter of those places (about 15 on desktop and 7 on Steam Deck), then the bodies and characters, the places nearest a camera first in each. Past that count, a point whose place does not fit in the pages that are left reads a coarser level and has no ground collider, so a body or character there falls through. The log says how many and on which terrain, in one line for the sources and one for the bodies and characters. Each answer, a `SurfaceHeightSample`, tells you where it came from:
 
 | Field | Meaning |
 |---|---|
@@ -27,6 +29,56 @@ A streamed terrain keeps its finest height pages on the CPU only near the camera
 
 A coarse height can be tens of meters away from the finest one: a coarse level averages the relief that is shorter than its sample spacing. Do not put a camera, an entity or a collider on a `Coarse` answer.
 
+## Ground collision at a place
+
+A kinematic body makes no contact with static ground, so the terrain does not keep ground under it by itself. Add a Ground Streaming Source to an entity that has a transform where a game needs ground collision away from every camera: on a kinematic body that casts rays for its ground, at a place where a game casts rays far from the cameras, or at a spawn point some frames before the spawn. Each streamed terrain, flat or a planet, then keeps its finest pages and their colliders around the entity, wherever it moves. A switched-off entity asks for nothing.
+
+In the editor, add it from Add Component under Physics. It is saved with the scene. Its one field:
+
+| Field | Meaning |
+|---|---|
+| `Radius` | Meters around the entity that keep their ground collision, from 0 to 256. 0, the default, keeps about half a terrain page on every side (64 m at 1 sample per meter), so a radius up to that adds nothing. The terrain uses a larger value as 256 m and says so in the log. |
+
+A larger radius costs more of the pages that the terrain keeps for sources: at 1 sample per meter, a radius of 150 m takes up to 16 pages, and the sources share about 62 pages on desktop and 31 on Steam Deck. A source whose radius needs more pages than are left keeps only the ground around its place, as with a radius of 0, and the log says that its radius was cut. At 1 sample per meter a radius of 256 m does not fit on Steam Deck; at a finer sample spacing, smaller radii do not fit either.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Keep ground collision 150 m around a far spawn point"
+using namespace GameEngine;
+const ECS::EntityHandle spawn = world.CreateEntity();
+Components::WorldTransform place;
+place.Position = Mathematics::WorldPosition{x, 0.0, z};
+world.AddComponent(spawn, place);
+world.AddComponent(spawn, Components::GroundStreamingSource{.Radius = 150.0f});
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Keep ground collision 150 m around a far spawn point"
+WorldHandle world = Ecs.PrimaryWorld;
+uint spawn = world.CreateEmptyEntity("Spawn ground");
+Transform place = Transform.Identity;
+place.Position = new WorldPosition { X = x, Y = 0.0, Z = z };
+ComponentType<Transform>.Set(in world, spawn, in place);
+var source = new GroundStreamingSource { Radius = 150.0f };
+ComponentType<GroundStreamingSource>.Set(in world, spawn, in source);
+```
+
+::::
+:::::
+
+A page under a new source collides a few frames after it asks: the page loads, then its collider is built.
+
+A ray that meets no terrain does not tell you whether the place has no ground or has no collider yet. To tell, sample the height there with `AcceptCoarse`: a `Coarse` answer means that the place has no ground collider yet.
+
+## Fast bodies and a new source
+
+A dynamic body that moves more than half a page in a quarter of a second (64 m at 1 sample per meter, 256 m/s) also gets the finest pages where it will be a quarter of a second ahead, and halfway there, after every other place, so it does not reach ground that has no collider yet.
+
+When a terrain's height source changes (its base, its heightmap, its sample count), the colliders of the old height stay until the new colliders under them are built; then the bodies over them settle on the new ground.
+
 ## The policy
 
 Each call names what it does with a coarse answer:
@@ -34,10 +86,12 @@ Each call names what it does with a coarse answer:
 - `AcceptCoarse` returns the coarse answer with `Detail` set to `Coarse`. Use it for a pick, a ring drawn on the ground or a skyline, which follow what is drawn.
 - `RequireFinest` returns false for a coarse answer, as for a point with no height yet. Use it for a precision check or a bake that waits for the finest page.
 
-`SampleHeight` returns false outside the terrain, and inside it while the terrain has no height yet (its height store is still cooking). `ContainsXZ` tells the two apart: inside the footprint, a false answer means wait.
+`SampleHeight` returns false outside the terrain, and inside it while the terrain has no height yet (its height store is still cooking). `ContainsXZ(point)`, which reads the X and Z of the same `WorldPosition`, tells the two apart: inside the footprint, a false answer means wait.
 
 ## The finest height for a placement
 
 `FetchFinestSurfaceHeightPage` loads the finest page under a point now, on the main thread, and returns whether the page is then on the CPU. Resolve the query again after it: the answer there is then `Finest`. Each call reads one finest page (130 x 130 height samples) from the cooked height store on disk and decodes it (a generated terrain evaluates the page instead), and the frame waits for it. Call it for the points you place on, not for a whole region. It returns false on a planet and on a terrain that does not stream its height.
+
+A bake that waits for the finest height instead of loading it asks `SurfaceHeightQuery::FinestPageAt(point, pageX, pageZ)` for the finest page under a point: the page a false `RequireFinest` answer there waits on. It returns false outside the footprint, on a terrain that does not stream its height, and while the terrain's pages have no source yet. `RequestSurfaceHeightWindow(point)` keeps the finest pages around the point on the CPU at the next height-page update; call it on each frame the bake waits.
 
 `Scene::RaycastScene` does the same for a terrain hit: a hit on a coarse page loads the finest page under it and casts again (see [Scene raycast](../scripting/scene-raycast.mdx)). The debug port's `sample_ground_height` loads the finest page under each point it samples, up to 64 pages a call, and reports `level` and `finest` for each point. Its `note` counts the coarse answers past the 64 loads (ask again) apart from those where the height store has no finest page (asking again gives the same answer).

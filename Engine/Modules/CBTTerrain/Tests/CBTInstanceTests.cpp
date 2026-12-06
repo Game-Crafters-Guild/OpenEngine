@@ -12,8 +12,10 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "CBTTerrain/CBTInstance.h"
@@ -105,6 +107,106 @@ class CBTInstanceTest : public ::testing::Test
     CBTKernelSet m_KernelSet;
 };
 
+// The same fixture on a device without descriptor buffers, so that every descriptor write is
+// vkUpdateDescriptorSets. The validation layer counts its errors instead of aborting at the first one.
+class CBTInstanceClassicDescriptors : public CBTInstanceTest
+{
+  protected:
+    void SetUp() override
+    {
+        SetHeadlessEnv();
+        SetEnvVar("GE_VK_USE_DESCRIPTOR_BUFFER", "0");
+        SetEnvVar("GE_VK_VALIDATION_ASSERT", "0");
+        DeviceDesc desc{};
+        desc.preferredAPI = GraphicsAPI::Vulkan;
+        desc.enableDynamicRendering = true;
+        desc.enableDebugLayer = true;
+        m_Device = DeviceFactory::CreateDevice(desc);
+        if (!m_Device || !m_Device->Initialize(desc))
+            GTEST_SKIP() << "no headless Vulkan device";
+        if (!m_Device->GetValidationStats().Enabled)
+            GTEST_SKIP() << "VK_LAYER_KHRONOS_validation is not installed";
+        ASSERT_FALSE(m_Device->IsDescriptorBufferEnabled())
+            << "GE_VK_USE_DESCRIPTOR_BUFFER=0 did not take effect; the test would write no descriptor set";
+        if (!m_Device->GetCapabilities().supportsShaderInt64)
+            GTEST_SKIP() << "device lacks shaderInt64";
+        if (!m_KernelSet.Initialize(*m_Device, ShaderOutputDir()))
+            GTEST_SKIP() << "cbt_kernels.comp.spv missing (glslc unavailable at build)";
+    }
+    void TearDown() override
+    {
+        CBTInstanceTest::TearDown();
+        UnsetEnvVar("GE_VK_USE_DESCRIPTOR_BUFFER");
+        UnsetEnvVar("GE_VK_VALIDATION_ASSERT");
+    }
+};
+
+// Each frame binds a new height source and is submitted without a wait, after a roots submit that
+// is not waited either. No source write may reach a set that a pending submit uses
+// (VUID-vkUpdateDescriptorSets-None-03047), and each frame must sample its own source.
+TEST_F(CBTInstanceClassicDescriptors, EachFrameInFlightSamplesItsOwnHeightSource)
+{
+    constexpr uint32_t kCornerWords = 12u; // the three corners of a slot, (x, height, z, u) each
+    constexpr uint32_t kHeightWord = 1u;   // the height of corner 0
+    const size_t frameBytes = kCornerWords * sizeof(uint32_t);
+    // Frame f samples a 1x1 source that holds f + 1.
+    std::array<TextureHandle, kCBTFrameParamsRing> sources{};
+    for (uint32_t frame = 0; frame < kCBTFrameParamsRing; ++frame)
+    {
+        sources[frame] = MakeR32Texture(*m_Device, 1u, 1u, {static_cast<float>(frame + 1u)}, "CBT.Test.FrameHeight");
+        ASSERT_TRUE(sources[frame].IsValid());
+    }
+    const BufferHandle readback =
+        m_Device->CreateReadbackBuffer(frameBytes * kCBTFrameParamsRing, "CBT.Test.FrameHeights");
+    ASSERT_TRUE(readback.IsValid());
+
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(instance.InitializeRoots());
+    CBTFrameParams params = CBTIdentityFrameParams();
+    params.TerrainSize[2] = 1.0f; // a corner's height is the texel of its frame's source
+    const BufferHandle vertices = instance.GetResources().GetBuffer(CBTBinding::CurrentVertex);
+    std::vector<std::unique_ptr<CommandList>> pending;
+    for (uint32_t frame = 0; frame < kCBTFrameParamsRing; ++frame)
+    {
+        instance.SetHeightSource(frame, sources[frame]);
+        auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        instance.RecordUpdate(*cl, CBTInertClassify(), params, frame);
+        cl->Barrier(ResourceBarrier::CreateBufferBarrier(vertices, ResourceState::UnorderedAccess,
+                                                         ResourceState::CopySource));
+        cl->CopyBuffer(vertices, readback, frameBytes, 0, frame * frameBytes);
+        cl->Barrier(ResourceBarrier::CreateBufferBarrier(vertices, ResourceState::CopySource,
+                                                         ResourceState::UnorderedAccess));
+        cl->End();
+        std::vector<CommandList*> lists{cl.get()};
+        m_Device->ExecuteCommandLists(lists);
+        pending.push_back(std::move(cl));
+    }
+    m_Device->WaitForIdle();
+
+    const auto* mapped = static_cast<const uint8_t*>(m_Device->MapBuffer(readback));
+    ASSERT_NE(mapped, nullptr);
+    for (uint32_t frame = 0; frame < kCBTFrameParamsRing; ++frame)
+    {
+        float height = 0.0f;
+        std::memcpy(&height, mapped + frame * frameBytes + kHeightWord * sizeof(uint32_t), sizeof(float));
+        EXPECT_EQ(height, static_cast<float>(frame + 1u)) << "frame " << frame << " sampled another frame's source";
+    }
+    m_Device->UnmapBuffer(readback);
+
+    const ValidationStats validation = m_Device->GetValidationStats();
+    for (const ValidationVuidStat& entry : validation.Vuids)
+        std::printf("[classic-descriptors] %s x%llu: %s\n", entry.Vuid.c_str(),
+                    static_cast<unsigned long long>(entry.Count), entry.FirstMessage.c_str());
+    EXPECT_EQ(validation.ErrorCount, 0u);
+
+    instance.Shutdown();
+    m_Device->DestroyBuffer(readback);
+    for (const TextureHandle source : sources)
+        m_Device->DestroyTexture(source);
+}
+
 // In-place re-provision safety at the instance level: RefreshTerrainSources retires the graphics
 // work already submitted and drops the retired heightmap from every ring element, advancing the
 // source generation — after a live update bound the heightmap into the ring. This is the
@@ -116,7 +218,9 @@ TEST_F(CBTInstanceTest, RefreshTerrainSourcesDropsRetiredHeightmapAfterUpdate)
     ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
     ASSERT_TRUE(instance.InitializeRoots());
 
-    const TextureHandle retired = MakeR32Texture(*m_Device, 4, 4, {}, "ReproInstanceHeightmap");
+    // Uploaded, so the heightmap is in ShaderResource before the update samples it.
+    const TextureHandle retired =
+        MakeR32Texture(*m_Device, 4, 4, std::vector<float>(4u * 4u, 0.0f), "ReproInstanceHeightmap");
     ASSERT_TRUE(retired.IsValid());
 
     // Bind the heightmap into the ring the way BuildFrameParams does, then run an update so the
@@ -172,6 +276,24 @@ TEST_F(CBTInstanceTest, InertUpdateIsStableAcrossFrames)
         EXPECT_EQ(ReadSumTreeRoot(instance), kRootHalfedgeCount)
             << "sum-tree root != live count at frame " << frame;
     }
+}
+
+// The wide arm writes Validate's stamps: the link error count reads as errors over the live count at the update
+// tail, and Kernel_Reset and Kernel_Validate stamp the same neighbor read parity. The fixture runs the wide arm only.
+TEST_F(CBTInstanceTest, ValidateWritesTheLinkDenominatorAndParityOnTheWideArm)
+{
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(instance.InitializeRoots());
+    ASSERT_TRUE(instance.ValidatesEachUpdate());
+    for (uint32_t frame = 0; frame < 3u; ++frame)
+        RunUpdate(*m_Device, instance, Refine(0u, kDefaultBaseDepth + 3u), frame);
+    const uint32_t live = ReadSumTreeRoot(instance);
+    ASSERT_GT(live, kRootHalfedgeCount);
+    EXPECT_EQ(instance.ReadValidationCounter(kValidationLiveDenominator), live);
+    const uint32_t resetParity = instance.ReadValidationCounter(kValidationResetParity);
+    EXPECT_NE(resetParity, 0u) << "Kernel_Reset did not stamp its parity";
+    EXPECT_EQ(resetParity, instance.ReadValidationCounter(kValidationTailParity));
 }
 
 // Drives the split path: refine root 0's subtree to a target depth. The chain
@@ -624,7 +746,7 @@ void DispatchSingleKernel(IDevice& device, CBTKernelSet& kernels, CBTInstance& i
     cl->Begin();
     const PipelineHandle pipe = kernels.GetPipeline(kernel);
     cl->SetPipeline(pipe);
-    cl->BindDescriptorSet(0, instance.GetResources().GetDescriptorSet(), pipe);
+    cl->BindDescriptorSet(0, instance.GetResources().GetDescriptorSet(pc.FrameIndex), pipe);
     cl->SetPushConstants(pc);
     cl->Dispatch(1, 1, 1); // Reset / PrepareIndirect are singleton kernels
     cl->End();
@@ -644,25 +766,26 @@ CBTPushConstants DefaultPlanarPush()
 }
 } // namespace
 
-TEST_F(CBTInstanceTest, OverflowTelemetrySaturatesUnderConcurrentRollbacks)
+TEST_F(CBTInstanceTest, TelemetrySaturatesUnderConcurrentIncrements)
 {
     CBTInstance instance;
     ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
     ASSERT_TRUE(instance.InitializeRoots());
     const auto queue = instance.GetResources().GetBuffer(CBTBinding::WorkQueue);
-    // All 64 queued requests name root zero and fail their reservation. Start just below the
-    // signed limit so one workgroup crosses it concurrently; another workgroup must stay capped.
-    PoisonWord(*m_Device, queue, WQSplitQueueOffset(kDefaultBisectorPoolSize), 0u,
+    // All 64 queued allocations name root zero with a RIGHT_DOUBLE pattern, so each counts one
+    // RIGHT_DOUBLE allocation. Start just below the signed limit so one workgroup crosses it concurrently.
+    PoisonWord(*m_Device, queue, WQAllocateQueueOffset(kDefaultBisectorPoolSize), 0u,
                kComputeWorkgroupSize);
-    PoisonWord(*m_Device, queue, kWQSplitCounter, kComputeWorkgroupSize);
-    PoisonWord(*m_Device, queue, kWQFreeCount, 0u);
-    PoisonWord(*m_Device, queue, kWQOverflowCounter, 0x7FFFFFFEu);
+    PoisonWord(*m_Device, queue, kWQAllocateCounter, kComputeWorkgroupSize);
+    PoisonWord(*m_Device, instance.GetResources().GetBuffer(CBTBinding::BisectorData),
+               static_cast<uint32_t>(offsetof(CBTBisectorData, SubdivisionPattern) / sizeof(uint32_t)),
+               kRightDoubleSplit);
+    PoisonWord(*m_Device, queue, kWQRightDoubleCounter, 0x7FFFFFFEu);
     for (uint32_t pass = 0; pass < 2u; ++pass)
     {
-        DispatchSingleKernel(*m_Device, m_KernelSet, instance, CBTKernel::Split,
+        DispatchSingleKernel(*m_Device, m_KernelSet, instance, CBTKernel::Allocate,
                              DefaultPlanarPush());
-        EXPECT_EQ(instance.ReadTessellationStats().OverflowTotal, 0x7FFFFFFF);
-        EXPECT_EQ(instance.ReadWorkQueueCounter(kWQFreeCount), 0);
+        EXPECT_EQ(instance.ReadWorkQueueCounter(kWQRightDoubleCounter), 0x7FFFFFFF);
     }
 }
 
@@ -738,15 +861,13 @@ TEST_F(CBTInstanceTest, ReseedIgnoresPoisonedDeadPayloadAcrossDomains)
         {
             for (uint32_t corner = 0; corner < 3u; ++corner)
             {
-                double xyz[3];
-                ReadCornerWorld(vertices, slot, corner, xyz);
-                for (double coordinate : xyz)
+                const GameEngine::Mathematics::WorldPosition xyz = ReadCornerWorld(vertices, slot, corner);
+                for (double coordinate : {xyz.X, xyz.Y, xyz.Z})
                     EXPECT_TRUE(std::isfinite(coordinate));
                 if (domain == kDomainSpherical)
-                    EXPECT_NEAR(std::sqrt(xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2]),
-                                50.0, 0.01);
+                    EXPECT_NEAR(xyz.ExactOffsetFrom({}).Length(), 50.0, 0.01);
                 else
-                    EXPECT_EQ(xyz[1], 0.0);
+                    EXPECT_EQ(xyz.Y, 0.0);
             }
         }
         classify.TargetDepth = base;
@@ -825,7 +946,7 @@ TEST_F(CBTInstanceTest, GatedVertexEvalUsesCompactModifiedStream)
     PoisonWord(*m_Device, resources.GetBuffer(CBTBinding::IndirectDraw),
                kDrawStreamModified * kDrawStreamStride, 3u);
     PoisonWord(*m_Device, resources.GetBuffer(CBTBinding::WorkQueue), kWQVertexEvalCounter, 0u);
-    resources.UploadFrameParams(0u, CBTIdentityFrameParams(), SphereEditRegions{});
+    resources.UploadFrameParams(0u, CBTIdentityFrameParams(), SphereEditRegions{}, HeightChangeCells{});
     CBTPushConstants pc = DefaultPlanarPush();
     pc.GateVertexEval = 1u;
     DispatchSingleKernel(*m_Device, m_KernelSet, instance, CBTKernel::VertexEval, pc);
@@ -858,7 +979,7 @@ void DispatchReduce(IDevice& device, CBTKernelSet& kernels, CBTInstance& instanc
     {
         const PipelineHandle pipe = kernels.GetPipeline(kernel);
         cl->SetPipeline(pipe);
-        cl->BindDescriptorSet(0, instance.GetResources().GetDescriptorSet(), pipe);
+        cl->BindDescriptorSet(0, instance.GetResources().GetDescriptorSet(pc.FrameIndex), pipe);
         cl->SetPushConstants(pc);
         cl->Dispatch(groups, 1, 1);
         for (const ResourceBarrier& barrier : barriers)
@@ -929,6 +1050,22 @@ TEST_F(CBTInstanceTest, ReduceSumsTheBitfieldAtEveryNode)
     }
     EXPECT_EQ(wrong, 0u) << "of " << expected.size() << " nodes";
     EXPECT_GT(expected[0], 0u);
+}
+
+// A dispatch before InitializeRoots binds the default height, atlas and page-cache sources before any write to them.
+// Each must already be in the layout its classic descriptor names.
+TEST_F(CBTInstanceClassicDescriptors, ADispatchBeforeTheRootsFindsTheDefaultSourcesInTheirDescriptorsLayouts)
+{
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    DispatchReduce(*m_Device, m_KernelSet, instance);
+
+    const ValidationStats validation = m_Device->GetValidationStats();
+    for (const ValidationVuidStat& entry : validation.Vuids)
+        std::printf("[classic-descriptors] %s x%llu: %s\n", entry.Vuid.c_str(),
+                    static_cast<unsigned long long>(entry.Count), entry.FirstMessage.c_str());
+    EXPECT_EQ(validation.ErrorCount, 0u);
+    instance.Shutdown();
 }
 
 // First-load TDR hardening: Kernel_Reset seeds dispatch slot 0 from the sum-tree root

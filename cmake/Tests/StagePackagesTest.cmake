@@ -23,7 +23,7 @@ function(stage)
         COMMAND ${CMAKE_COMMAND}
                 -DSRC=${_src} -DDST=${_dst} -DMANIFEST_DIR=${WORK}/manifests
                 -DAUTHORING_ROOT_FILE=${WORK}/EnginePackageAuthoringRoot.txt
-                -DPREBUILT_DIR=${_prebuilt}
+                -DPREBUILT_DIR=${_prebuilt} -DPREBUILT_ROOTS=alpha/Binaries
                 -P ${SCRIPT}
         COMMAND_ERROR_IS_FATAL ANY)
 endfunction()
@@ -75,7 +75,7 @@ execute_process(
     COMMAND ${CMAKE_COMMAND}
             -DSRC=${_src} -DDST=Packages -DMANIFEST_DIR=${WORK}/manifests
             -DAUTHORING_ROOT_FILE=${WORK}/EnginePackageAuthoringRoot.txt
-            -DPREBUILT_DIR=${_prebuilt}
+            -DPREBUILT_DIR=${_prebuilt} -DPREBUILT_ROOTS=alpha/Binaries
             -P ${SCRIPT}
     WORKING_DIRECTORY "${_cwd}"
     COMMAND_ERROR_IS_FATAL ANY)
@@ -90,7 +90,7 @@ execute_process(
     COMMAND ${CMAKE_COMMAND}
             -DSRC=${_src} -DDST=${_other}/NotPackages -DMANIFEST_DIR=${WORK}/manifests
             -DAUTHORING_ROOT_FILE=${WORK}/EnginePackageAuthoringRoot.txt
-            -DPREBUILT_DIR=${_prebuilt}
+            -DPREBUILT_DIR=${_prebuilt} -DPREBUILT_ROOTS=alpha/Binaries
             -P ${SCRIPT}
     RESULT_VARIABLE _other_result OUTPUT_QUIET ERROR_QUIET)
 if(_other_result EQUAL 0 OR NOT EXISTS "${_other}/EnginePackages/keep.txt"

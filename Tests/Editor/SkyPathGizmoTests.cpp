@@ -10,6 +10,7 @@
 #include "Mathematics/Vector3.h"
 #include "SceneView/ComponentGizmoRegistry.h"
 #include "SceneView/SceneViewGizmos.h"
+#include "GizmoTestCamera.h"
 #include "Sky/SkyPathGizmo.h"
 #include "Types/Color.h"
 
@@ -31,7 +32,8 @@ constexpr Rendering::CameraId kCameraId = 11;
 std::vector<float> DrawnVertices(const ECS::World& world, ECS::EntityHandle entity)
 {
     const Mathematics::Vector3 camera(0.0f, 0.0f, -10.0f);
-    GizmoRenderContext context(kViewId, kCameraId, &camera);
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera(eye), &eye);
     ResetGizmoLineGroups(kViewId);
     ResetGizmoTriangleGroups(kViewId);
     ComponentGizmoRegistry::Get().Draw(context, world, entity);
@@ -55,7 +57,8 @@ TEST(SkyPathGizmo, EveryStrokeHasAHaloBeneathItAndTheLayerIsHandedBack)
     world.AddComponentImmediate(sky, Components::WorldTransform{});
 
     const Mathematics::Vector3 camera(0.0f, 0.0f, -10.0f);
-    GizmoRenderContext context(kViewId, kCameraId, &camera);
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera(eye), &eye);
     ResetGizmoTriangleGroups(kViewId);
     ComponentGizmoRegistry::Get().Draw(context, world, sky);
     const auto* groups = GetGizmoTriangleGroups(kViewId);
@@ -75,7 +78,7 @@ TEST(SkyPathGizmo, EveryStrokeHasAHaloBeneathItAndTheLayerIsHandedBack)
     const Mathematics::Vector3 probe[3] = {
         Mathematics::Vector3(0.0f, 0.0f, 0.0f), Mathematics::Vector3(1.0f, 0.0f, 0.0f), Mathematics::Vector3(0.0f, 1.0f, 0.0f)};
     const Color probeColor(0.25f, 0.5f, 0.75f, 1.0f);
-    context.DrawTriangles(probe, 3, probeColor);
+    context.DrawTriangles(context.ToDrawFrame(Mathematics::WorldPosition{}), probe, 3, probeColor);
     EXPECT_EQ(GetGizmoTriangleGroups(kViewId)->back().layer, 0);
 }
 
@@ -113,7 +116,8 @@ TEST(SkyPathGizmo, TheAxisShaftKeepsItsWidthAlongItsLength)
     world.AddComponentImmediate(entity, Components::WorldTransform{});
 
     const Mathematics::Vector3 camera(0.0f, 0.0f, -10.0f);
-    GizmoRenderContext context(kViewId, kCameraId, &camera);
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera(eye), &eye);
     ResetGizmoTriangleGroups(kViewId);
     ComponentGizmoRegistry::Get().Draw(context, world, entity);
     const auto* groups = GetGizmoTriangleGroups(kViewId);

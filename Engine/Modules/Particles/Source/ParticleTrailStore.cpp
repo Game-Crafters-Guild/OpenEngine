@@ -20,6 +20,12 @@ void ParticleTrailStore::Configure(uint32 trails, uint32 pointsPerTrail)
     Clear();
 }
 
+void ParticleTrailStore::Translate(const Mathematics::Vector3& offset)
+{
+    for (auto& point : m_Points)
+        point.Position = point.Position + offset;
+}
+
 void ParticleTrailStore::Clear()
 {
     m_FreeSlots.clear();

@@ -34,6 +34,7 @@
 #include "Rendering/Core/RenderGraph/RGTransientPool.h"
 #include "Rendering/Core/RenderGraph/RGUploadRing.h"
 #include "Rendering/Core/ReverseZ.h"
+#include "Types/Color.h"
 
 #include <cassert>
 #include <chrono>
@@ -41,6 +42,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -124,7 +126,8 @@ enum class RGStoreOp : uint8_t
 };
 struct RGClearValue
 {
-    float Color[4] = {0, 0, 0, 0};
+    // All zero, alpha too: a color clear that sets no value relies on it.
+    ColorLinear Color{0.0f, 0.0f, 0.0f, 0.0f};
     float Depth = ReverseZ::kClearFar;
     uint32_t Stencil = 0;
 };
@@ -178,6 +181,9 @@ class RGPassBuilder
     void Read(RGAccelerationStructure as);
     void Write(RGAccelerationStructure as);
 
+    // Each attached texture must state the attachment's usage: RenderTarget for a color or color resolve
+    // target, DepthStencil for a depth or depth resolve target. Without it one error names the pass, and
+    // the pass is not declared: Compile culls it. An outside import attaches: the graph does not know its usage.
     void AttachColor(uint32_t slot, RGTexture t, const RGAttachmentOps& ops = {},
                      RGRange range = RGRange::All());
     void AttachColorResolve(uint32_t slot, RGTexture msaa, RGTexture resolve,
@@ -206,8 +212,15 @@ class RGPassBuilder
     // flag is inert when the parallel-record window is off (serial fallback).
     void RecordInSecondary();
 
+    /// Reserves this pass's commit of a content key into `b` (RGContext::CommitContentKey). The pass declares its
+    /// Write of `b` first, and `b` is an ImportPersistentBuffer import; anything else asserts and reserves nothing.
+    void CommitsContentKey(RGBuffer b);
+
   private:
     friend class RGFrame;
+    // False, with one error, when the texture's usage lacks `required`; the pass is then refused.
+    bool AcceptsAttachment(RGResourceId texture, TextureUsage required);
+
     RGFrame* m_Frame = nullptr;
     RGPassId m_Pass = kInvalidId;
 };
@@ -228,16 +241,11 @@ class RGContext
     RGPassId CurrentPass() const { return m_Pass; }
     IDevice* GetDevice() const;
 
-    // Single-mip view of a POOL-IMPORTED texture, for passes that bind one mip
-    // level at a time (mip-chain compute) — 2D for a single-layer image, 2D
-    // array covering every layer for an array image. The persistent pool owns the
-    // view and releases it with the image, so a pass asks per use and must NOT
-    // cache the handle across frames: a pass-side cache cannot see the
-    // desc-change realloc or idle age-out that kills the image underneath it,
-    // and one cache shared by several views destroys views the current frame is
-    // still binding. Returns an invalid handle for transient or externally
-    // imported textures, whose lifetime the pool does not track.
-    TextureViewHandle GetOrCreatePooledMipView(RGTexture t, uint32_t mip) const;
+    /// A view of one mip of a POOL-IMPORTED texture: every layer, or only `layer` for a pass that declares one.
+    /// Ask per use and keep no handle across frames; invalid for a transient or external texture.
+    /// The handle dies with the image (a desc-change realloc, an idle age-out); a named layer asserts a view.
+    TextureViewHandle GetOrCreatePooledMipView(RGTexture t, uint32_t mip,
+                                               uint32_t layer = RGResourcePool::kEveryLayer) const;
 
     // Pipeline variants keyed by this pass's attachment formats + sample count
     // (the device-owned PipelineCache does the caching; RenderGraph only derives the
@@ -251,6 +259,12 @@ class RGContext
     // flags come from the bound pipeline's layout.
     void SetPipelineAuto(GraphicsPipelineId id) const;
     void SetPipelineAuto(ComputePipelineId id) const;
+
+    /// Commits the content key of `b` behind the record's write of `b`, for a commit that the pass reserved with
+    /// RGPassBuilder::CommitsContentKey (else asserts and does nothing). The pool takes it once the frame executes;
+    /// a pass that records no commit leaves the buffer's key as it was. Safe on a record worker: it writes only this
+    /// pass's slot.
+    void CommitContentKey(RGBuffer b, uint64_t key) const;
 
     // Starts the producer `scope` (a static name with no dot, as DrawProducerRegistry::ScopeNames holds) up to
     // the next call or the pass end; nullptr ends it. With pipeline statistics on, each scope gets a profiler
@@ -336,15 +350,15 @@ class RGFrame
     // Logical→physical queue remap. Same-physical runs collapse into one
     // submission recorded and submitted on that physical family; cross-queue
     // semaphores/QFOT scope rewrites only apply across PHYSICAL queues.
-    // DEFAULT IS COLLAPSED (kSingleQueueMap): one graphics submission per
-    // frame — the design default; async compute is a deliberate opt-in via
-    // kIdentityQueueMap (or a custom map) per frame driver. Tests pinning
-    // true-async shapes set identity explicitly.
+    // A new RGFrame is collapsed (kSingleQueueMap): one graphics submission per
+    // frame. MakeWindowRGFrame, the editor's and the Player's frame stream, sets
+    // kIdentityQueueMap when the device has a separate compute family, unless
+    // GE_ASYNC_COMPUTE is off. Tests that pin true-async shapes set identity explicitly.
     void SetPhysicalQueueMap(const uint8_t physicalOfLogical[3]);
 
-    // All logical queues aliased onto the graphics family (the default).
+    // All logical queues aliased onto the graphics family (a new RGFrame's map).
     static constexpr uint8_t kSingleQueueMap[3] = {0, 0, 0};
-    // True async: each logical queue on its own family (opt-in).
+    // True async: each logical queue on its own family (MakeWindowRGFrame's map when compute has a separate family).
     static constexpr uint8_t kIdentityQueueMap[3] = {0, 1, 2};
 
     void BeginFrame(uint64_t frameIndex);
@@ -391,6 +405,11 @@ class RGFrame
     // target they write each frame.
     void MarkPersistentTextureInitialized(RGTexture t);
 
+    /// The content key of this frame's ImportPersistentBuffer import: what the buffer holds, as the last pass that
+    /// committed a key into it named it (RGPassBuilder::CommitsContentKey, RGContext::CommitContentKey). 0 for a
+    /// fresh buffer (first use, realloc, age-out, device rebuild) and for a resource that is not a pool import.
+    uint64_t PersistentBufferContentKey(RGBuffer b) const;
+
     // Transfer usage the texture's physical must carry beyond what this
     // frame's declared copies derive: for a copy the graph cannot see when the
     // physical is realized — a graph-external consumer capturing this texture
@@ -421,11 +440,10 @@ class RGFrame
     void AddBufferZeroInit(RGBuffer b, const char* passName);
 
     // Externally-owned physical (swapchain image, UI-owned target). The caller
-    // supplies the texture's CURRENT state truthfully. `format` feeds the
-    // pipeline format key when the texture is used as an attachment; Unknown
-    // falls back to a device query at key-build time (Vulkan backend supports
-    // it). Typed deliberately — a positional mips/layers argument cannot land
-    // in the format slot.
+    // supplies the texture's CURRENT state truthfully. When `format` is Unknown,
+    // import queries the device's texture format and stores it on the descriptor.
+    // Typed deliberately — a positional mips/layers argument cannot land in the
+    // format slot.
     // External imports DEDUP BY PHYSICAL HANDLE within a frame: re-importing
     // the same handle returns the SAME resource (first import's declaration
     // wins; a conflicting redeclaration logs in debug). Two ids for one
@@ -484,6 +502,16 @@ class RGFrame
     void AddOrderingEdge(RGPass before, RGPass after)
     {
         m_Graph.AddOrderingEdge(before.Id, after.Id);
+    }
+
+    // `count` default-initialized elements in the graph's arena (0 gives an empty span); write each before reading it.
+    // The array lives until the graph's next BeginFrame: a pass's execute closure may capture the span by value, and
+    // nothing holds it across frames. The arena runs no destructor.
+    template <class T>
+        requires std::is_trivially_destructible_v<T>
+    std::span<T> AllocateArrayForOverwrite(size_t count)
+    {
+        return m_Graph.Arena().AllocateArrayForOverwrite<T>(count);
     }
 
     // CPU-written per-frame data: sub-allocate from the single upload ring.
@@ -626,6 +654,8 @@ class RGFrame
         // that decision, so a second de-duplication rule cannot disagree with
         // the payload's total.
         bool SpanCounted = false;
+        // False when this pass ran on a queue family that cannot write timestamps.
+        bool QueueSupportsTimestamps = true;
     };
     // The draws of one producer inside one pass, in a frame with pipeline statistics on. The
     // pass row's counters include the scope's counters. A scope span is not counted in
@@ -660,11 +690,8 @@ class RGFrame
     {
         uint32_t InvalidQueryIndices = 0; // pool cap exceeded at write time
         uint32_t ReadFailures = 0;        // result unavailable at resolve
-        // end < begin on the raw timestamp pair, which is only the measurement
-        // where the backend has no per-unit accounting for the span
-        // (PipelinePoint). Under EncoderSpan the per-unit sum is what is
-        // measured and each unit is clamped on its own, so encoders the GPU ran
-        // out of order do not land here. Discarded.
+        // Raw timestamp pairs where end < begin when the backend has no span-tick
+        // accounting of its own. Discarded.
         uint32_t NonMonotonic = 0;
         uint32_t ResolvedPasses = 0;
         // Passes whose span duplicates a measurement another pass already
@@ -677,6 +704,10 @@ class RGFrame
         // the GPU, so this is an upper bound on the frame's GPU cost, never a
         // busy total.
         double DistinctSpanGpuMs = 0.0;
+        // FrameIndex() of the frame that recorded these passes. A resolve of an empty slot keeps the
+        // last stats, so a reader that takes each frame once compares this value. Profiling off
+        // resets it to 0.
+        uint64_t Frame = 0;
     };
     // CONSTRAINT: one profiled RGFrame per device frame stream. The pending
     // ring keys on the GLOBAL device frame index, which multi-window editors
@@ -706,7 +737,7 @@ class RGFrame
         std::vector<RGPassTiming> Passes; // in scheduled submission order (the order passes ran)
         std::vector<RGScopeTiming> Scopes; // in record order; each pass's scopes are contiguous
         std::vector<RGSkippedPass> Skipped; // in declare order
-        RGProfilingResolveStats ResolveStats;
+        RGProfilingResolveStats ResolveStats; // ResolveStats.Frame is the frame that recorded the rows
     };
     RGProfilingSnapshot LastFrameProfiling() const;
     // A feature that skips a pass this frame names it, so the profiled frame reports the pass
@@ -778,7 +809,10 @@ class RGFrame
         RGPassBuilder b;
         b.m_Frame = this;
         b.m_Pass = id;
+        m_DeclaringPassRefused = false;
         setup(b);
+        if (m_DeclaringPassRefused)
+            DiscardRefusedPass(id);
         // Decision (b): templated placement-new into the frame arena — the
         // concrete closure type, never std::function (no per-pass heap).
         using F = std::decay_t<ExecFn>;
@@ -792,6 +826,11 @@ class RGFrame
     {
         (*static_cast<F*>(fn))(ctx);
     }
+
+    // Removes what a refused pass declared, so Compile culls it and its execute step never runs.
+    void DiscardRefusedPass(RGPassId pass);
+    // Set by RGPassBuilder when an attach of the pass in setup is refused.
+    bool m_DeclaringPassRefused = false;
 
     uint64_t PhysicalOf(RGResourceId id) const
     {
@@ -893,6 +932,19 @@ class RGFrame
     // arm set so the next importer re-schedules the fill.
     std::vector<RGResourceId> m_ZeroInitBufferIds;
     std::vector<RGResourceId> m_InitializedTextureIds;
+    // One slot for each commit a pass reserved (RGPassBuilder::CommitsContentKey). Appended only at the declare,
+    // so a record writes its own slot with no lock; Execute hands each committed key to the pool by the
+    // zero-fill's rule. BeginFrame clears it and keeps its capacity.
+    struct ContentKeySlot
+    {
+        RGPassId Pass = kInvalidId;
+        RGResourceId Buffer = kInvalidId;
+        uint64_t Key = 0;
+        bool Committed = false;
+    };
+    std::vector<ContentKeySlot> m_ContentKeySlots;
+    // True for this frame's ImportPersistentBuffer import of `id`.
+    bool IsPersistentBufferImport(RGResourceId id) const;
     // RequireTransferUsage's statements for this frame, joined to the derived
     // transfer usage at Execute: transients realize with it, pool imports
     // carry it to their next materialization.
@@ -917,7 +969,7 @@ class RGFrame
     SemaphoreHandle m_QueueTimelines[kQueueCount]{};
     bool m_TimelineCreated[kQueueCount] = {false, false, false};
     uint64_t m_LastSignaled[kQueueCount] = {0, 0, 0}; // per physical queue (WaitForPendingWork)
-    uint8_t m_PhysicalQueueOf[3] = {0, 0, 0}; // kSingleQueueMap (the design default)
+    uint8_t m_PhysicalQueueOf[3] = {0, 0, 0}; // kSingleQueueMap until SetPhysicalQueueMap
     FrameStats m_Stats;
     // Profiling state. m_ProfilingCurrent is record-thread-only; pending slots
     // are keyed by the DEVICE frame index (the query pool's latency ring);
@@ -936,6 +988,7 @@ class RGFrame
         std::vector<RGScopeTiming> Scopes;
         std::vector<RGStatisticsSegment> Segments;
         std::vector<RGSkippedPass> Skipped;
+        uint64_t Frame = 0; // FrameIndex() of the frame that recorded the rows
     };
     void AddProfilerRemainderRows(RGProfilingPending& pending);
     // The scope state of the pass being recorded. Armed only for an inline pass with a
@@ -975,6 +1028,10 @@ class RGFrame
     std::vector<CommandList*> m_ScratchSubmitLists;
     std::vector<std::pair<SemaphoreHandle, uint64_t>> m_ScratchWaits;
     std::vector<std::pair<SemaphoreHandle, uint64_t>> m_ScratchSignals;
+    // Transfer usage each resource's physical must carry, indexed by resource id (Execute).
+    std::vector<uint32_t> m_ScratchTransferUsage;
+    // Per pass id: 1 when the pass declares an indirect read (sets RenderPassDesc::mayDrawIndirectCount).
+    std::vector<uint8_t> m_ScratchPassReadsIndirect;
 
     // ── A2.4-P0-R parallel record ──
     // Injected per-frame by the host; empty ⇒ serial fallback.

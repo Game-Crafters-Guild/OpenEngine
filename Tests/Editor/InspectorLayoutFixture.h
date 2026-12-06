@@ -3,6 +3,7 @@
 // A real UIManager over the editor's own stylesheets, so a measurement is the editor's layout and
 // not a restatement of a test's own CSS. Shared by the inspector layout tests.
 
+#include "SharedHeadlessDevice.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
@@ -13,8 +14,10 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace InspectorLayoutTesting
@@ -40,6 +43,33 @@ inline GameEngine::StyleOrigin SheetOrigin(const std::string& path)
     return path.starts_with(GE_UI_MODULE_SOURCE_DIR) ? GameEngine::StyleOrigin::Control : GameEngine::StyleOrigin::Author;
 }
 
+// Reads, parses, and attaches each editor or UI-module control stylesheet in order, writing the
+// first failure into `diagnostic`.
+inline bool AddEditorSheets(GameEngine::UIManager& ui, std::span<const std::string_view> sheetPaths,
+                            std::string& diagnostic)
+{
+    for (const std::string_view pathView : sheetPaths)
+    {
+        const std::string sheetPath(pathView);
+        const std::string css = ReadEditorFile(sheetPath);
+        if (css.empty())
+        {
+            diagnostic = "stylesheet did not read: " + sheetPath;
+            return false;
+        }
+        GameEngine::Stylesheet sheet{};
+        if (!GameEngine::UIParsing::CSSParser::ParseStylesFromString(css, sheet))
+        {
+            diagnostic = "stylesheet did not parse: " + sheetPath;
+            return false;
+        }
+        sheet.SourceName = sheetPath;
+        sheet.Origin = SheetOrigin(sheetPath);
+        ui.AddStylesheet(std::make_shared<const GameEngine::Stylesheet>(std::move(sheet)));
+    }
+    return true;
+}
+
 inline GameEngine::UIElement* FindByClass(GameEngine::UIElement* root, const std::string& className)
 {
     if (!root)
@@ -56,6 +86,9 @@ inline GameEngine::UIElement* FindByClass(GameEngine::UIElement* root, const std
 
 struct InspectorLayoutFixture
 {
+    // First member: destroyed last, after the UIManager released its buffers.
+    SharedDeviceReleaseRetirement ReleaseRetirement;
+
     // Wide enough that a header row has slack to give its title, and tall enough that nothing a
     // test lays out is scrolled out of layout.
     uint32_t ViewportW = 800;
@@ -68,41 +101,28 @@ struct InspectorLayoutFixture
     // The asset manager of the UI manager, for a panel that binds its layout file; null for none.
     GameEngine::AssetManager* Assets = nullptr;
 
-    std::unique_ptr<GameEngine::Rendering::IDevice> Device;
+    GameEngine::Rendering::IDevice* Device = nullptr;
     std::unique_ptr<GameEngine::UIManager> Ui;
     std::string Diagnostic;
 
     bool Build(std::unique_ptr<GameEngine::UIElement> root)
     {
-        Device = MakeHeadlessDevice();
+        Device = SharedHeadlessDevice();
         if (!Device)
         {
             Diagnostic = "no Vulkan device";
             return false;
         }
-        Ui = std::make_unique<GameEngine::UIManager>(Device.get(), Assets);
+        Ui = std::make_unique<GameEngine::UIManager>(Device, Assets);
         Ui->SetLayoutSizeOverride(ViewportW, ViewportH);
 
-        std::vector<std::string> sheets{"Assets/UI/theme/tokens.css", "Assets/UI/theme/core.css", "Assets/UI/theme/inspector.css"};
-        sheets.insert(sheets.end(), ExtraSheets.begin(), ExtraSheets.end());
-        for (const std::string& sheetPath : sheets)
-        {
-            const std::string css = ReadEditorFile(sheetPath);
-            if (css.empty())
-            {
-                Diagnostic = "stylesheet did not read: " + sheetPath;
-                return false;
-            }
-            GameEngine::Stylesheet sheet{};
-            if (!GameEngine::UIParsing::CSSParser::ParseStylesFromString(css, sheet))
-            {
-                Diagnostic = "stylesheet did not parse: " + sheetPath;
-                return false;
-            }
-            sheet.SourceName = sheetPath;
-            sheet.Origin = SheetOrigin(sheetPath);
-            Ui->AddStylesheet(std::make_shared<const GameEngine::Stylesheet>(std::move(sheet)));
-        }
+        std::vector<std::string_view> sheets{"Assets/UI/theme/tokens.css", "Assets/UI/theme/core.css",
+                                             "Assets/UI/theme/inspector.css"};
+        sheets.reserve(sheets.size() + ExtraSheets.size());
+        for (const std::string& extraSheet : ExtraSheets)
+            sheets.emplace_back(extraSheet);
+        if (!AddEditorSheets(*Ui, sheets, Diagnostic))
+            return false;
 
         // Editor controls inherit their font from the dock root. A bare fixture root
         // otherwise uses the engine's initial font, changing intrinsic sizes and wrapping.
@@ -115,6 +135,14 @@ struct InspectorLayoutFixture
         for (int i = 0; i < kSettleFrames; ++i)
             Ui->Update(kFrameSeconds, /*interactive=*/true);
         return true;
+    }
+
+    // Solves the built tree once in a viewport `viewportW` px wide: one style pass, one layout and its post-layout.
+    void SolveAtWidth(uint32_t viewportW)
+    {
+        ViewportW = viewportW;
+        Ui->SetLayoutSizeOverride(ViewportW, ViewportH);
+        Ui->Update(kFrameSeconds, /*interactive=*/true);
     }
 
 private:

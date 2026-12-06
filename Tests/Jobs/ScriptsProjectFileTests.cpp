@@ -9,10 +9,13 @@
 #include "../../Engine/Source/Scripting/ScriptPackageRestoreInternal.h"
 #include "../../Engine/Source/Scripting/ScriptsProjectFileInternal.h"
 
+#include "TestTempDir.h"
+
 #include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -177,6 +180,73 @@ TEST(ScriptsProjectFile, PackageIdsAndVersionsAreValidated)
     EXPECT_FALSE(ScriptsProjectFile::IsValidPackageVersion("1.0\" />"));
 }
 
+namespace
+{
+bool IsAsciiLetterOrDigitByte(int byte)
+{
+    return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9');
+}
+
+bool IsOneOf(char c, std::string_view characters)
+{
+    return characters.find(c) != std::string_view::npos;
+}
+
+// True when ReconcileEngineImports adds the engine props import to a project whose one other Import names `project`.
+bool ReconcileAddsThePropsImport(const std::string& project)
+{
+    std::string text = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <Import Project=\"" + project +
+                       "\" />\n  <Import Project=\"GameEngine.Scripts.Engine.targets\" />\n</Project>\n";
+    return ScriptsProjectFile::ReconcileEngineImports(text).PropsImportAdded;
+}
+} // namespace
+
+// Every byte value: an id starts with an ASCII letter, digit or '_' and goes on with those, '.' or '-'; a version is
+// ASCII letters, digits and the range marks. A byte over 127 is none of them.
+TEST(ScriptsProjectFile, PackageIdAndVersionCharactersAreAsciiLettersDigitsAndTheirMarks)
+{
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        const bool letterOrDigit = IsAsciiLetterOrDigitByte(byte);
+        EXPECT_EQ(ScriptsProjectFile::IsValidPackageId(std::string(1, c) + "a"), letterOrDigit || c == '_') << byte;
+        EXPECT_EQ(ScriptsProjectFile::IsValidPackageId(std::string("a") + c), letterOrDigit || IsOneOf(c, "._-"))
+            << byte;
+        EXPECT_EQ(ScriptsProjectFile::IsValidPackageVersion(std::string("1") + c),
+                  letterOrDigit || IsOneOf(c, ".-+*,[]() "))
+            << byte;
+    }
+}
+
+// Every byte value after a package tag's name: a letter, a digit, '_', '-', '.' or ':' makes a longer name, so the
+// element is not a PackageReference; '>' closes the tag before its Include; any other byte ends the name.
+TEST(ScriptsProjectFile, APackageTagNameEndsAtTheFirstByteThatIsNotANameCharacter)
+{
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        const std::string text = std::string("<Project>\n  <PackageReference") + c +
+                                 " Include=\"X\" Version=\"1.0\" />\n</Project>\n";
+        const bool continuesTheName = IsAsciiLetterOrDigitByte(byte) || IsOneOf(c, "_-.:");
+        EXPECT_EQ(ScriptsProjectFile::ReadPackageReferences(text).size(), (continuesTheName || c == '>') ? 0u : 1u)
+            << byte;
+    }
+}
+
+// An Import names the engine props when the file name is the whole Project value or its last part after '/', '\'
+// or ')'; a value that only ends with the name, or is shorter than it, is another file, and the import is added.
+TEST(ScriptsProjectFile, AnImportNamesTheEnginePropsOnlyAsTheLastPartOfItsPath)
+{
+    const std::string fileName = "GameEngine.Scripts.Engine.props";
+    EXPECT_FALSE(ReconcileAddsThePropsImport(fileName));
+    EXPECT_FALSE(ReconcileAddsThePropsImport("Engine/" + fileName));
+    EXPECT_FALSE(ReconcileAddsThePropsImport("Engine\\" + fileName));
+    EXPECT_FALSE(ReconcileAddsThePropsImport("$(EngineDir)" + fileName));
+    EXPECT_TRUE(ReconcileAddsThePropsImport("My" + fileName));
+    EXPECT_TRUE(ReconcileAddsThePropsImport(fileName + ".user"));
+    EXPECT_TRUE(ReconcileAddsThePropsImport("Engine.props"));
+}
+
 TEST(ScriptPackageRestore, ReadsTheRuntimeAssembliesOfTheTarget)
 {
     const std::string assets = R"({
@@ -250,26 +320,27 @@ TEST(ScriptPackageRestore, NativeAssetsAreNamedInAWarning)
 // framework's, and turn a ProjectReference into a warning that names it and the fix.
 TEST(ScriptPackageRestore, EvaluatedReferencesKeepOnlyTheProjectsOwnFiles)
 {
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "GE_ScriptPackageRestore_References";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptPackageRestore_References"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::create_directories(dir / "lib", ec);
+    std::filesystem::create_directories(workspaceRoot / "lib", ec);
     {
-        std::ofstream(dir / "lib" / "Local.dll", std::ios::binary) << "MZ";
+        std::ofstream(workspaceRoot / "lib" / "Local.dll", std::ios::binary) << "MZ";
     }
-    const std::string projectDir = (dir / "").string();
+    const std::string projectDir = (workspaceRoot / "").string();
     const nlohmann::json evaluation = {
         {"Items",
          {{"Reference",
            {{{"Identity", "Local"},
              {"HintPath", "lib/Local.dll"},
-             {"DefiningProjectFullPath", (dir / "GameEngine.Scripts.csproj").string()},
+             {"DefiningProjectFullPath", (workspaceRoot / "GameEngine.Scripts.csproj").string()},
              {"DefiningProjectDirectory", projectDir}},
             {{"Identity", "GameEngine.Core"},
              {"HintPath", "C:/Engine/GameEngine.Core.dll"},
-             {"DefiningProjectFullPath", (dir / "GameEngine.Scripts.Engine.props").string()},
+             {"DefiningProjectFullPath", (workspaceRoot / "GameEngine.Scripts.Engine.props").string()},
              {"DefiningProjectDirectory", projectDir}},
             {{"Identity", "System.Xml"},
-             {"DefiningProjectFullPath", (dir / "GameEngine.Scripts.csproj").string()},
+             {"DefiningProjectFullPath", (workspaceRoot / "GameEngine.Scripts.csproj").string()},
              {"DefiningProjectDirectory", projectDir}}}},
           {"ProjectReference", {{{"Identity", "../Tools/Tools.csproj"}, {"FullPath", "C:/Tools/Tools.csproj"}}}}}}};
     std::vector<std::filesystem::path> references;
@@ -277,39 +348,35 @@ TEST(ScriptPackageRestore, EvaluatedReferencesKeepOnlyTheProjectsOwnFiles)
     std::string error;
     ASSERT_TRUE(ReadEvaluatedReferences(evaluation.dump(), references, warnings, error)) << error;
     ASSERT_EQ(references.size(), 1u);
-    EXPECT_EQ(references[0], (dir / "lib" / "Local.dll").lexically_normal());
+    EXPECT_EQ(references[0], (workspaceRoot / "lib" / "Local.dll").lexically_normal());
     ASSERT_EQ(warnings.size(), 1u);
     EXPECT_NE(warnings[0].find("C:/Tools/Tools.csproj"), std::string::npos) << warnings[0];
     EXPECT_NE(warnings[0].find("add a Reference to its output assembly"), std::string::npos) << warnings[0];
 
-    std::filesystem::remove(dir / "lib" / "Local.dll", ec);
+    std::filesystem::remove(workspaceRoot / "lib" / "Local.dll", ec);
     references.clear();
     EXPECT_FALSE(ReadEvaluatedReferences(evaluation.dump(), references, warnings, error));
     EXPECT_NE(error.find("Local.dll"), std::string::npos) << error;
-    std::filesystem::remove_all(dir, ec);
 }
 
 // A restore the compile cancels stops, and the compile error says why.
 TEST(ScriptPackageRestore, ACancelledRestoreStopsWithItsMessage)
 {
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "GE_ScriptPackageRestore_Cancel";
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptPackageRestore_Cancel"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::string text = ScriptsProjectFile::NewProjectText();
     ScriptsProjectFile::SetPackageReference(text, {"GeTestCancelled", "1.0.0"});
     {
-        std::ofstream(dir / "GameEngine.Scripts.csproj", std::ios::binary) << text;
+        std::ofstream(workspaceRoot / "GameEngine.Scripts.csproj", std::ios::binary) << text;
         // One empty local source, so a restore that is not stopped never reaches the network.
-        std::ofstream(dir / "nuget.config", std::ios::binary)
+        std::ofstream(workspaceRoot / "nuget.config", std::ios::binary)
             << "<configuration><packageSources><clear /><add key=\"local\" value=\"feed\" /></packageSources>"
                "</configuration>\n";
     }
     const std::atomic<bool> cancelled{true};
     const ScriptPackageRestoreResult result =
-        RestoreScriptPackages(dir / "GameEngine.Scripts.csproj", dir / "Dependencies", "", &cancelled);
+        RestoreScriptPackages(workspaceRoot / "GameEngine.Scripts.csproj", workspaceRoot / "Dependencies", "", &cancelled);
     EXPECT_FALSE(result.Success);
     EXPECT_TRUE(result.Stopped) << "a stop by a newer compile is logged as information, not as an error";
     EXPECT_NE(result.Error.find("was stopped: a newer compile replaced this one"), std::string::npos) << result.Error;
-    std::filesystem::remove_all(dir, ec);
 }

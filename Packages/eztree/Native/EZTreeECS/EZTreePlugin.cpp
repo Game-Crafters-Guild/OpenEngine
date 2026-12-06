@@ -2,11 +2,14 @@
 
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentRegistry.h"
+#include "ECS/World.h"
 #include "EZTree/EZTreeOptions.h"
 #include "EZTreeECS/Components/EZTreeComponent.h"
 #include "EZTreeECS/EZTreeService.h"
+#include "EZTreeECS/Systems/EZTreeWorldHooks.h"
 #include "EZTreeECS/Systems/RegisterEZTreeSystems.h"
 #include "PluginAPI/EnginePlugin.h"
+#include "Types/FlatMap.h"
 
 namespace GameEngine::EZTreeECS
 {
@@ -44,6 +47,11 @@ public:
 
     void RegisterSceneSchemas() override;
 
+    void RegisterWorldHooks(ECS::World& world) override
+    {
+        m_WorldHookSubscriptions.InsertOrAssign(world.GetWorldId(), RegisterEZTreeWorldHooks(world));
+    }
+
     void AddSystemsToSchedule(ECS::SystemScheduleBuilder& builder,
                               Plugins::EnginePluginContext& context) override
     {
@@ -57,8 +65,13 @@ public:
 
     void OnRuntimeShutdown() override
     {
+        m_WorldHookSubscriptions.Clear();
         EZTreeService::Get().Shutdown();
     }
+
+private:
+    // One entry per world registered with RegisterWorldHooks (only the primary world in production); cleared in OnRuntimeShutdown.
+    FlatMap<uint64, EZTreeWorldHookSubscriptions> m_WorldHookSubscriptions;
 };
 
 EZTreeEnginePlugin& GetPlugin()

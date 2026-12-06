@@ -3,7 +3,7 @@
 // Internal helpers shared by per-parser ExtractDependencies implementations.
 // Keep tiny and inline-able — these run on the asset-scan hot path.
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <algorithm>
 #include <filesystem>

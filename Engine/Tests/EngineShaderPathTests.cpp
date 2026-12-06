@@ -220,6 +220,23 @@ TEST_F(EngineShaderPath, WithoutARebuildActionTheLoadersReportOnlyTheMismatch)
     EXPECT_EQ(computeError, "parse failed: " + mismatch);
 }
 
+TEST_F(EngineShaderPath, AComputeStageLoadSaysAPackageWasNotFoundAndATruncatedOneIsDamaged)
+{
+    std::string missing;
+    EXPECT_TRUE(R::LoadComputeStageBytes("Shaders/encode_srgb.shaderpkg", R::ShaderSourceKind::SpirV,
+                                         [](const char*) { return std::vector<uint8_t>{}; }, &missing)
+                    .empty());
+    EXPECT_NE(missing.find("shader package 'Shaders/encode_srgb.shaderpkg' was not found"), std::string::npos)
+        << missing;
+    EXPECT_EQ(missing.find("truncated"), std::string::npos) << missing;
+
+    std::string truncated;
+    EXPECT_TRUE(R::LoadComputeStageBytes("Shaders/encode_srgb.shaderpkg", R::ShaderSourceKind::SpirV,
+                                         [](const char*) { return std::vector<uint8_t>(4, 0); }, &truncated)
+                    .empty());
+    EXPECT_NE(truncated.find("shaderpkg header truncated"), std::string::npos) << truncated;
+}
+
 TEST_F(EngineShaderPath, ShaderReflectIsNamedWhereTheBuildStagedIt)
 {
     VersionOnePackage("Project", "RenderPipelines/Shaders/custom.shaderpkg");

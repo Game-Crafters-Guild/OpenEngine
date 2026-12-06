@@ -4,10 +4,12 @@
 
 #include "AssetCore/GUID.h"
 #include "Rendering/Core/Handle.h"
+#include "Types/Types.h"
 
 #include <mutex>
 #include <shared_mutex>
-#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace GameEngine
 {
@@ -16,16 +18,16 @@ namespace Engine::Renderer
 
 // The GUID -> GPU TextureHandle map behind TextureService::GetOrUpload.
 //
-// Threading: the ECS extraction wave resolves textures on JobSystem workers
-// (TerrainExtraction, OceanExtraction, LensFlareExtraction and EZTreeExtraction
-// all reach GetOrUpload) while the render thread uploads, evicts and hot-swaps
-// through the same map. Read-mostly by construction: an entry is written once on
+// Threading: ECS extraction systems reach GetOrUpload, and SystemManager can fork
+// a run of two or more systems of one wave that are not exclusive onto JobSystem
+// workers, while the render thread uploads, evicts and hot-swaps through the same
+// map. Read-mostly by construction: an entry is written once on
 // first touch and then read every frame, so lookups take a shared lock and only
 // first-touch publishes, evictions and hot-reload swaps take the exclusive one.
 //
 // The map is private and every operation locks, so a caller cannot reach the
-// storage unsynchronized — which is the property that a bare std::unordered_map
-// could not hold.
+// storage unsynchronized — which is the property that a bare map member could
+// not hold.
 class TextureGPUCache
 {
   public:
@@ -94,12 +96,19 @@ class TextureGPUCache
 
     // Move the entries out and leave the cache empty, so shutdown can destroy
     // the textures without holding the lock across IDevice calls.
-    std::unordered_map<GUID, Entry> Take()
+    FastHashMap<GUID, Entry> Take()
     {
         std::unique_lock lock(m_Mutex);
-        std::unordered_map<GUID, Entry> taken;
+        FastHashMap<GUID, Entry> taken;
         taken.swap(m_Map);
         return taken;
+    }
+
+    // A copy of every entry, so a debug list can ask the device about each one without the lock.
+    std::vector<std::pair<GUID, Entry>> Snapshot() const
+    {
+        std::shared_lock lock(m_Mutex);
+        return {m_Map.begin(), m_Map.end()};
     }
 
     // Drop every entry without destroying anything (the handles are already dead
@@ -112,7 +121,7 @@ class TextureGPUCache
 
   private:
     mutable std::shared_mutex m_Mutex;
-    std::unordered_map<GUID, Entry> m_Map;
+    FastHashMap<GUID, Entry> m_Map;
 };
 
 } // namespace Engine::Renderer

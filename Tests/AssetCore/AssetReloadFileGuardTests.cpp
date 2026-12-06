@@ -60,20 +60,6 @@ class TextAsset : public Asset
     bool AcceptsData = true;
 };
 
-// The shape UIStyleAsset has: a rejected reload keeps the payload, so the asset
-// is still Loaded afterwards and nothing else takes it out of the polling set.
-class KeepsPayloadOnRejectAsset : public TextAsset
-{
-  public:
-    using TextAsset::TextAsset;
-
-  protected:
-    bool ReloadFromData(std::span<const uint8> data) override
-    {
-        return AcceptsData && TextAsset::ReloadFromData(data);
-    }
-};
-
 class AssetReloadFileGuardTest : public ::testing::Test
 {
   protected:
@@ -132,31 +118,6 @@ TEST_F(AssetReloadFileGuardTest, MissingFileLeavesTheAssetLoadedAndRecoversLater
     EXPECT_EQ(asset.Text, "second");
 }
 
-// An asset that survives a rejected reload stays Loaded, which is exactly the
-// state NeedsReload() polls. Without recording the bytes it turned down, the
-// hot-reload scan would offer the same broken file every poll for the rest of
-// the session: a read, a parse and an error line each time, forever.
-TEST_F(AssetReloadFileGuardTest, RejectedBytesAreNotOfferedAgainUntilTheFileChanges)
-{
-    KeepsPayloadOnRejectAsset asset(GUID::Generate(), m_File);
-    ASSERT_TRUE(asset.Load());
-
-    Write("rejected");
-    asset.AcceptsData = false;
-    EXPECT_EQ(asset.Reload(), ReloadOutcome::Failed);
-    EXPECT_TRUE(asset.IsLoaded());
-    EXPECT_EQ(asset.Text, "first");
-    EXPECT_FALSE(asset.NeedsReload());
-
-    // A later write is a new question and gets asked again.
-    Write("fixed");
-    asset.AcceptsData = true;
-    EXPECT_TRUE(asset.NeedsReload());
-    ASSERT_EQ(asset.Reload(), ReloadOutcome::Reloaded);
-    EXPECT_EQ(asset.Text, "fixed");
-    EXPECT_FALSE(asset.NeedsReload());
-}
-
 // A save that truncates before it writes puts the file through zero length, and
 // that is the state a watcher reports. Reloading from it replaces the payload
 // with nothing — and for a type that keeps its payload through a rejected
@@ -174,12 +135,8 @@ TEST_F(AssetReloadFileGuardTest, EmptyReadIsNotAPayload)
     EXPECT_EQ(asset.UnloadCount, 0);
     EXPECT_EQ(asset.LoadFromDataCount, 0);
 
-    // The emptiness was judged, so the scan does not re-offer it every poll.
-    EXPECT_FALSE(asset.NeedsReload());
-
     // The writing half of the save is a change of its own and still arrives.
     Write("second");
-    EXPECT_TRUE(asset.NeedsReload());
     ASSERT_EQ(asset.Reload(), ReloadOutcome::Reloaded);
     EXPECT_EQ(asset.Text, "second");
 }

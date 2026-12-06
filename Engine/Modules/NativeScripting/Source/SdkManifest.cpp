@@ -1,14 +1,16 @@
 #include "NativeScripting/SdkManifest.h"
 
-#include "ExecutablePathScan.h" // FindExecutableOnPath (fork-free $PATH scan)
 #include "Logger/Logger.h"
+#include "Platform/Process.h" // FindNativeProgramOnPath
+#include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
-#include <algorithm>
-#include <cctype>
+#include <array>
 #include <cstdlib>
 #include <fstream>
-#include <map>
-#include <sstream>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -19,63 +21,74 @@ namespace NativeScripting
 namespace
 {
 // Parse a key=value text file: trims whitespace, skips blank lines and '#' comments.
-std::map<std::string, std::string> ParseKeyValue(const std::filesystem::path& path)
+FlatMap<std::string, std::string> ParseKeyValue(const std::filesystem::path& path)
 {
-    std::map<std::string, std::string> kv;
+    FlatMap<std::string, std::string> keyValues;
     std::ifstream in(path);
     if (!in)
-        return kv;
+        return keyValues;
     std::string line;
     while (std::getline(in, line))
     {
-        const auto trim = [](std::string s) {
-            const auto notSpace = [](unsigned char c) { return !std::isspace(c); };
-            s.erase(s.begin(), std::find_if(s.begin(), s.end(), notSpace));
-            s.erase(std::find_if(s.rbegin(), s.rend(), notSpace).base(), s.end());
-            return s;
-        };
-        line = trim(line);
-        if (line.empty() || line[0] == '#')
+        const std::string_view entry = TrimWhitespaceView(line);
+        if (entry.empty() || entry.front() == '#')
             continue;
-        const auto eq = line.find('=');
-        if (eq == std::string::npos)
+        const std::size_t equals = entry.find('=');
+        if (equals == std::string_view::npos)
             continue;
-        kv[trim(line.substr(0, eq))] = trim(line.substr(eq + 1));
+        keyValues.InsertOrAssign(std::string(TrimWhitespaceView(entry.substr(0, equals))),
+                                 std::string(TrimWhitespaceView(entry.substr(equals + 1))));
     }
-    return kv;
+    return keyValues;
 }
 
-// Split a ';'-delimited list (skipping empties), e.g. CMake's INTERFACE_COMPILE_DEFINITIONS.
-void AppendSemicolonList(const std::string& value, std::vector<std::string>& out)
+// The cmake programs of the CMake installers' default folders, in search order.
+#if defined(_WIN32)
+constexpr std::array<const char*, 2> kCMakeInstallLocations = {
+    "C:\\Program Files\\CMake\\bin\\cmake.exe",
+    "C:\\Program Files (x86)\\CMake\\bin\\cmake.exe",
+};
+#else
+constexpr std::array<const char*, 3> kCMakeInstallLocations = {
+    "/opt/homebrew/bin/cmake",
+    "/usr/local/bin/cmake",
+    "/Applications/CMake.app/Contents/bin/cmake",
+};
+#endif
+
+// The dotnet programs of the .NET installers' default folders, in search order.
+#if defined(_WIN32)
+constexpr std::array<const char*, 2> kDotnetInstallLocations = {
+    "C:\\Program Files\\dotnet\\dotnet.exe",
+    "C:\\Program Files (x86)\\dotnet\\dotnet.exe",
+};
+#else
+constexpr std::array<const char*, 3> kDotnetInstallLocations = {
+    "/usr/local/share/dotnet/dotnet",
+    "/opt/homebrew/bin/dotnet",
+    "/usr/local/bin/dotnet",
+};
+#endif
+
+// The recorded path when it names an existing file, else empty. A line of the manifest can hold any bytes:
+// a value that is not UTF-8 names no file.
+std::filesystem::path ExistingRecordedPath(const std::string& recordedPath)
 {
-    std::stringstream ss(value);
-    std::string item;
-    while (std::getline(ss, item, ';'))
-        if (!item.empty())
-            out.push_back(item);
-}
-
-// Resolve a build tool (cmake/dotnet) for THIS machine. The manifest records the dev
-// machine's absolute path; on a teammate's machine that path won't exist, so fall back
-// to $PATH and common install locations. Returns empty if nothing resolves (callers
-// decide whether the tool is required).
-std::filesystem::path ResolveBuildTool(const std::string& manifestValue,
-                                       const char* toolName,
-                                       const std::vector<const char*>& commonLocations)
-{
-    std::error_code ec;
-    if (!manifestValue.empty() && std::filesystem::exists(manifestValue, ec))
-        return manifestValue;
-
-    if (std::filesystem::path found = FindExecutableOnPath(toolName); !found.empty())
-        return found;
-
-    for (const char* loc : commonLocations)
-        if (std::filesystem::exists(loc, ec))
-            return std::filesystem::path(loc);
-
+    std::error_code error;
+    if (const std::optional<std::filesystem::path> recorded = PathFromUtf8IfValid(recordedPath);
+        recorded && !recorded->empty() && std::filesystem::exists(*recorded, error))
+        return *recorded;
     return {};
 }
+
+// Append the non-empty fields of a ';'-delimited list, e.g. CMake's INTERFACE_COMPILE_DEFINITIONS.
+void AppendSemicolonList(std::string_view value, std::vector<std::string>& out)
+{
+    for (const std::string_view item : Split(value, ';'))
+        if (!item.empty())
+            out.emplace_back(item);
+}
+
 } // namespace
 
 bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
@@ -83,26 +96,24 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
                      std::string& outError)
 {
     const std::filesystem::path manifest = sdkRoot / "nativescripting" / "manifest.txt";
-    std::error_code ec;
-    if (!std::filesystem::exists(manifest, ec))
+    std::error_code error;
+    if (!std::filesystem::exists(manifest, error))
     {
-        outError = "SDK manifest not found at " + manifest.string();
+        outError = "SDK manifest not found at " + PathToUtf8(manifest);
         return false;
     }
 
-    const std::map<std::string, std::string> kv = ParseKeyValue(manifest);
-    const auto get = [&](const char* key) -> std::string {
-        const auto it = kv.find(key);
-        return it == kv.end() ? std::string{} : it->second;
+    const FlatMap<std::string, std::string> keyValues = ParseKeyValue(manifest);
+    const auto get = [&keyValues](const char* key) -> std::string {
+        const std::string* value = keyValues.Find(key);
+        return value ? *value : std::string{};
     };
 
     // Resolve the essential build inputs (relative to the SDK root). Missing any of these
     // means we cannot build a user DLL at all. cmake is recorded as the dev machine's
     // absolute path; resolve it for THIS machine (PATH / common locations), and fall back
-    // to a bare name (the shell resolves it) so a build can still be attempted.
-    outConfig.CMakeExe = ResolveBuildTool(get("cmake"), "cmake",
-                                          {"/opt/homebrew/bin/cmake", "/usr/local/bin/cmake",
-                                           "/Applications/CMake.app/Contents/bin/cmake"});
+    // to a bare name (the process start searches PATH for it) so a build can still be attempted.
+    outConfig.CMakeExe = ResolveCMakeExecutable(get("cmake"));
     if (outConfig.CMakeExe.empty())
         outConfig.CMakeExe = "cmake";
     const std::string includeDir = get("includedir");
@@ -131,11 +142,19 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
     outConfig.EngineImportLib = sdkRoot / importLib;
     outConfig.EngineBinary = sdkRoot / engineBinary;
     outConfig.SdkEntrySource = sdkRoot / get("sdkentry");
+    // A failed build names the stamp script and the build lock tool when they are not on disk
+    // (NativeScriptManager::BuildOnly).
+    const std::string stampScript = get("stampscript");
+    outConfig.StampScript = stampScript.empty() ? std::filesystem::path{} : (sdkRoot / stampScript);
+    const std::string buildLockTool = get("buildlock");
+    outConfig.BuildLockTool = buildLockTool.empty() ? std::filesystem::path{} : (sdkRoot / buildLockTool);
 
     // Compile definitions: the engine's public interface defs + the always-on globals.
     outConfig.CompileDefinitions.clear();
     AppendSemicolonList(get("defs"), outConfig.CompileDefinitions);
     AppendSemicolonList(get("globaldefs"), outConfig.CompileDefinitions);
+    outConfig.CompileOptions.clear();
+    AppendSemicolonList(get("options"), outConfig.CompileOptions);
 
     // Map the engine's config to a CRT-compatible standalone config for the user DLL.
     // Only Debug uses the MSVC debug CRT (/MDd, iterator-debug); DebugFast/Release/
@@ -177,12 +196,28 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
     return true;
 }
 
+std::filesystem::path ResolveCMakeExecutable(const std::string& recordedPath)
+{
+    if (std::filesystem::path recorded = ExistingRecordedPath(recordedPath); !recorded.empty())
+        return recorded;
+
+    if (std::filesystem::path found = Platform::FindNativeProgramOnPath("cmake"); !found.empty())
+        return found;
+
+    std::error_code error;
+    for (const char* location : kCMakeInstallLocations)
+        if (std::filesystem::exists(location, error))
+            return std::filesystem::path(location);
+
+    return {};
+}
+
 std::filesystem::path ResolveDotnetExecutable(const std::string& recordedPath)
 {
-    std::error_code ec;
-    if (!recordedPath.empty() && std::filesystem::exists(recordedPath, ec))
-        return recordedPath;
+    if (std::filesystem::path recorded = ExistingRecordedPath(recordedPath); !recorded.empty())
+        return recorded;
 
+    std::error_code error;
     // DOTNET_ROOT is the .NET host's own install-root override. On machines
     // where PATH lacks dotnet (agent/CI shells, Finder/Dock launches) it is
     // the one explicit signal, so it outranks the PATH scan.
@@ -193,11 +228,11 @@ std::filesystem::path ResolveDotnetExecutable(const std::string& recordedPath)
 #else
         const std::filesystem::path candidate = std::filesystem::path(dotnetRoot) / "dotnet";
 #endif
-        if (std::filesystem::exists(candidate, ec))
+        if (std::filesystem::exists(candidate, error))
             return candidate;
     }
 
-    if (std::filesystem::path found = FindExecutableOnPath("dotnet"); !found.empty())
+    if (std::filesystem::path found = Platform::FindNativeProgramOnPath("dotnet"); !found.empty())
         return found;
 
 #if defined(_WIN32)
@@ -208,23 +243,13 @@ std::filesystem::path ResolveDotnetExecutable(const std::string& recordedPath)
         {
             const std::filesystem::path candidate =
                 std::filesystem::path(programFiles) / "dotnet" / "dotnet.exe";
-            if (std::filesystem::exists(candidate, ec))
+            if (std::filesystem::exists(candidate, error))
                 return candidate;
         }
-    const std::vector<const char*> commonLocations = {
-        "C:\\Program Files\\dotnet\\dotnet.exe",
-        "C:\\Program Files (x86)\\dotnet\\dotnet.exe",
-    };
-#else
-    const std::vector<const char*> commonLocations = {
-        "/usr/local/share/dotnet/dotnet",
-        "/opt/homebrew/bin/dotnet",
-        "/usr/local/bin/dotnet",
-    };
 #endif
-    for (const char* loc : commonLocations)
-        if (std::filesystem::exists(loc, ec))
-            return std::filesystem::path(loc);
+    for (const char* location : kDotnetInstallLocations)
+        if (std::filesystem::exists(location, error))
+            return std::filesystem::path(location);
 
     return {};
 }

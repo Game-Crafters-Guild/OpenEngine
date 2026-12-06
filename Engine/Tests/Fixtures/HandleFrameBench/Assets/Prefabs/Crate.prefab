@@ -1,0 +1,26 @@
+[prefab version=1]
+
+[entity id="root"]
+Name.value = "Crate"
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Lookdev/studio_pedestal.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+PhysicsBody.enabled = true
+PhysicsBody.motionType = 2
+PhysicsBody.mass = 1
+PhysicsBody.allowSleep = false
+PhysicsBody.startAwake = true
+PhysicsCollider.enabled = true
+BoxColliderShape.enabled = true
+BoxColliderShape.halfExtentsX = 0.5
+BoxColliderShape.halfExtentsY = 0.5
+BoxColliderShape.halfExtentsZ = 0.5
+OceanBuoyancy.BuoyancyStrength = 20
+OceanBuoyancy.ProbeRadius = 0.5
+OceanBuoyancy.Draft = 0.5
+OceanWaterInteraction.Radius = 0.5
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)

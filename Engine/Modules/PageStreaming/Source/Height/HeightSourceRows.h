@@ -19,14 +19,17 @@ namespace GameEngine::PageStreaming
 class HeightSourceRows
 {
 public:
-    /// Opens `source`, reading through `io` when given. Returns an empty string, else the reason.
-    std::string Open(const HeightCookSource& source, AssetIOService* io);
+    /// Opens `source`, reading on `reads` when given. Returns an empty string, else the reason.
+    std::string Open(const HeightCookSource& source, FileSystem::FileReadQueue* reads);
 
     /// Starts reading rows [firstRow, firstRow + rowCount). One band is outstanding at a time.
     void RequestRows(uint32 firstRow, uint32 rowCount);
 
     /// Waits for the requested rows and writes them to `out` (rowCount * SamplesX floats).
     bool TakeRows(float32* out);
+
+    /// The reason the last failed read of a raw source failed, or empty.
+    std::string ReadError() const;
 
 private:
     HeightCookSource m_Source;

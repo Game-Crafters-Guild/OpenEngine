@@ -5,6 +5,7 @@
 #include "AIECS/Components/AiCells/AiCellsMedium.h"
 #include "AIECS/Components/AiCells/AiCellsSmall.h"
 #include "AIECS/Components/AiClock.h"
+#include "AIECS/Components/AiEntityParameters.h"
 #include "AIECS/Components/AiGroup.h"
 #include "AIECS/Components/AiPathTrace.h"
 #include "AIECS/Components/AiStateTree.h"
@@ -19,6 +20,7 @@ namespace GameEngine::ECS
     GE_INSTANTIATE_ENGINE_COMPONENT(Components::AiCellsMedium);
     GE_INSTANTIATE_ENGINE_COMPONENT(Components::AiCellsSmall);
     GE_INSTANTIATE_ENGINE_COMPONENT(Components::AiClock);
+    GE_INSTANTIATE_ENGINE_COMPONENT(Components::AiEntityParameters);
     GE_INSTANTIATE_ENGINE_COMPONENT(Components::AiGroup);
     GE_INSTANTIATE_ENGINE_COMPONENT(Components::AiPathTrace);
     GE_INSTANTIATE_ENGINE_COMPONENT(Components::AiStateTree);

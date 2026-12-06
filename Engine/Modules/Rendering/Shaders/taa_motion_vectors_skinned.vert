@@ -19,6 +19,11 @@ layout(location = 0) in vec3 aPosition;
 // streams bind unchanged.
 layout(location = 6) in uvec4 aJoints;
 layout(location = 7) in vec4 aWeights;
+#ifdef SKINNED_8
+// The second influence set of an eight-influence mesh (taa_motion_vectors_skinned8).
+layout(location = 8) in uvec4 aJoints1;
+layout(location = 9) in vec4 aWeights1;
+#endif
 
 #include "Includes/taa_motion_vectors_common.glsl"
 
@@ -41,10 +46,15 @@ void main()
     GPUInstance inst = ge_instances[pc.uInstanceSlot];
 
     // Current pose: the SAME blend the world pass used (ge_ApplyBonePalette's
-    // position math), so the raster position lands bit-exact on the prepass
-    // depth this pass tests against.
+    // position math, or ge_BlendBonePaletteRows8 for eight influences), so the
+    // raster position lands on the prepass depth this pass tests against.
+#ifdef SKINNED_8
+    vec3 currLocal = ge_ApplyBonePalettePosition8(aPosition, aJoints, aWeights, aJoints1, aWeights1,
+                                                  inst.skinPaletteOffset);
+#else
     vec3 currLocal =
         ge_ApplyBonePalettePosition(aPosition, aJoints, aWeights, inst.skinPaletteOffset);
+#endif
 
     // Previous pose. With no pose last frame (spawn, animation start, no
     // previous ring) the previous atlas holds nothing that belongs to this
@@ -56,8 +66,13 @@ void main()
     vec3 prevLocal = currLocal;
     if (pc.uPrevPaletteOffset != GE_NO_PREV_SKIN_PALETTE)
     {
+#ifdef SKINNED_8
+        prevLocal = ge_ApplyPrevBonePalettePosition8(aPosition, aJoints, aWeights, aJoints1,
+                                                     aWeights1, pc.uPrevPaletteOffset);
+#else
         prevLocal =
             ge_ApplyPrevBonePalettePosition(aPosition, aJoints, aWeights, pc.uPrevPaletteOffset);
+#endif
     }
 
     ge_TaaMVEmit(currLocal, prevLocal);

@@ -38,8 +38,9 @@ bool VolumetricFogNode::Initialize(std::string nodeId, std::string nodeJson, std
 void VolumetricFogNode::Declare(RenderPipelineInstance& instance,
                                 const PipelineDeclareContext& ctx)
 {
-    auto& feature = instance.GetRenderServices().EnsureFeature<VolumetricFogRenderer>();
-    auto* device = instance.GetRenderServices().GetDevice();
+    RenderServices& services = instance.GetRenderServices();
+    auto& feature = services.EnsureFeature<VolumetricFogRenderer>(services.Views());
+    auto* device = services.GetDevice();
     if (!feature.IsInitialized() && !feature.InitializeFailed() && device)
     {
         if (!feature.Initialize(device))
@@ -75,7 +76,6 @@ void VolumetricFogNode::DeclareForView(ViewDeclare& d)
     {
         settings.density = 0.0f;
         settings.isGlobal = true;
-        settings.localVolumeValid = false;
     }
     settings.enabled = settings.enabled || !settings.localVolumes.empty();
     feature->SetSettings(d.View.id, settings);

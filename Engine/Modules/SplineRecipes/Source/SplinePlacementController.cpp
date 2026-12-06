@@ -24,6 +24,7 @@
 #include "Spline/SplineData.h"
 #include "Spline/SplineEvaluator.h"
 #include "SplineECS/SplineService.h"
+#include "SplineSurfaceConformInternal.h"
 #include "Types/Fnv1a.h"
 
 #include <algorithm>
@@ -52,7 +53,9 @@ SplinePlacementController::Candidate SplinePlacementController::MakeCandidate(EC
     candidate.Recipe = placement;
     candidate.SplineDataIndex = spline.SplineDataIndex;
     candidate.SplineDataGeneration = spline.SplineDataGeneration;
-    candidate.WorldMatrix = transform.ToMatrix4x4(transform.GetPosition() - Mathematics::WorldPosition{});
+    // The frame of the anchor: 0 within 16,384 m of the origin keeps the 32-bit world values.
+    candidate.Anchor = transform.GetPosition().FrameAnchor();
+    candidate.FrameMatrix = transform.ToMatrix4x4(transform.GetPosition() - candidate.Anchor);
     return candidate;
 }
 
@@ -107,12 +110,13 @@ void SplinePlacementController::Update(ECS::World& world,
 
     for (const Candidate& candidate : candidates)
     {
-        PlacementState& state = m_States.GetOrInsert(candidate.Entity.id);
+        PlacementState& state = m_States.GetOrInsert(candidate.Entity);
         state.VisitStamp = m_VisitStamp;
 
         ObservedState current;
         current.Spline = ObserveSpline(*splineService, candidate.SplineDataIndex,
-                                       candidate.SplineDataGeneration, candidate.WorldMatrix);
+                                       candidate.SplineDataGeneration, candidate.Anchor,
+                                       candidate.FrameMatrix);
         current.Recipe = candidate.Recipe;
         // Conforming is this recipe's only ground read — it has no width fit.
         const bool conforms =
@@ -133,22 +137,23 @@ void SplinePlacementController::Update(ECS::World& world,
                         [&world](ECS::EntityHandle t) { return world.IsValid(t); });
         if (conforms && state.RunSpline != current.Spline)
         {
-            state.RunBounds = RunWorldBounds(*splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
-                                             candidate.WorldMatrix);
+            state.RunBounds = RunFrameBounds(*splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
+                                             candidate.FrameMatrix);
             state.RunSpline = current.Spline;
         }
         // Only the terrains near this run can hold its first build. A Scene conform also reads
         // the meshes under the run, so they join its surface term.
         const ConformSurfaceReadiness surfaceReadiness =
-            conforms ? ConformSurfaceState(world, state.RunBounds) : ConformSurfaceReadiness::NoSurface;
+            conforms ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor, state.RunBounds))
+                     : ConformSurfaceReadiness::NoSurface;
         if (conforms && candidate.Recipe.ConformTarget == Components::SplineConformTarget::Scene)
         {
-            RefreshSceneConformDigest(world, *sceneTlas, state.RunBounds, state.SceneDigest);
+            RefreshSceneConformDigest(world, *sceneTlas, candidate.Anchor, state.RunBounds, state.SceneDigest);
             current.SurfaceRevision = Hashing::Fnv1a64(&state.SceneDigest.Value, sizeof(state.SceneDigest.Value),
                                                        current.SurfaceRevision);
         }
         if (!state.Gate.ShouldRebuild(current, tilesAlive, surfaceReadiness, conforms, deltaSeconds,
-                                      candidate.Entity.id))
+                                      candidate.Entity))
         {
             const BuildState waiting = StateWhileGateWaits(state.Gate, current);
             states.Set(candidate.Entity, waiting,
@@ -168,7 +173,7 @@ void SplinePlacementController::Update(ECS::World& world,
     }
 
     // Retire tiles whose recipe entity no longer matches the query.
-    m_States.EraseIf([&](uint32, PlacementState& state)
+    m_States.EraseIf([&](ECS::EntityHandle, PlacementState& state)
     {
         if (state.VisitStamp == m_VisitStamp)
             return false;
@@ -183,7 +188,7 @@ void SplinePlacementController::Update(ECS::World& world,
 void SplinePlacementController::Shutdown(ECS::World& world)
 {
     bool worldDirty = false;
-    for (auto& [entityId, state] : m_States)
+    for (auto& [entity, state] : m_States)
         worldDirty |= RetireTiles(world, state);
     m_States.Clear();
     if (worldDirty)
@@ -287,7 +292,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
             Logger::Log::Warning(
                 "SplinePlacement: straight-pool model(s) {} failed to load — placement for "
                 "entity {} is idle until the mesh references are fixed",
-                failedGuids, candidate.Entity.id);
+                failedGuids, candidate.Entity.ToString());
             state.LoadFailureLogged = true;
         }
         return RetireTiles(world, state);
@@ -295,12 +300,12 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     state.LoadFailureLogged = false;
 
     // The spline entity's world transform: SampleUniform frames are entity-local.
-    const Mathematics::Matrix4x4& worldM = candidate.WorldMatrix;
-    const Vector3 worldOrigin = worldM.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
+    const Mathematics::Matrix4x4& placerFrame = candidate.FrameMatrix;
+    const Vector3 frameOrigin = placerFrame.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
 
     // Tiles are children of this entity, so their Transform is parent-local
-    // while everything below lays out in world space (Placement/PieceEntity.h).
-    const Mathematics::Matrix4x4 invPlacerWorld = SplineLayout::InvertPlacerWorld(candidate.WorldMatrix.Data());
+    // while everything below lays out in the build frame (SplineLayout/PieceEntity.h).
+    const Mathematics::Matrix4x4 invPlacerFrame = SplineLayout::InvertPlacerWorld(candidate.FrameMatrix);
 
     // Everything runtime-only is invisible to conform rays.
     const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
@@ -330,7 +335,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     // edge-on, and the clamp report tells the author the ground is that steep,
     // but the pile-up itself is inherent to spacing by draped length and is not
     // fixed here — the bent-strip work is where it goes away.
-    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(arcLength, worldM);
+    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(arcLength, placerFrame);
     const bool overCenterlineBudget = worldArcLength > SplineLayout::kMaxCenterlineLengthMetres;
     if (overCenterlineBudget && !state.CenterlineBudgetLogged)
     {
@@ -338,7 +343,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
             "SplinePlacement: entity {} has a {:.0f} m centerline, past the {:.0f} m drape "
             "budget — the {:.2f} m sampling step coarsens beyond it, so the drape measures "
             "short and tile spacing there is approximate",
-            candidate.Entity.id, worldArcLength, SplineLayout::kMaxCenterlineLengthMetres,
+            candidate.Entity.ToString(), worldArcLength, SplineLayout::kMaxCenterlineLengthMetres,
             SplineLayout::kCenterlineStepMetres);
     }
     state.CenterlineBudgetLogged = overCenterlineBudget;
@@ -354,9 +359,9 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     center.reserve(localFrames.size());
     for (const Spline::SplineFrame& frame : localFrames)
     {
-        Vector3 pos = worldM.TransformPoint(frame.Position);
+        Vector3 pos = placerFrame.TransformPoint(frame.Position);
         const Vector3 worldTangent =
-            SplineLayout::NormalizedOrFallback(worldM.TransformPoint(frame.Forward) - worldOrigin,
+            SplineLayout::NormalizedOrFallback(placerFrame.TransformPoint(frame.Forward) - frameOrigin,
                                  Vector3(0.0f, 0.0f, 1.0f));
         // Ground-plane travel direction; vertical tangents fall back to +Z.
         const Vector3 forward = SplineLayout::NormalizedOrFallback(Vector3(worldTangent.x, 0.0f, worldTangent.z),
@@ -380,7 +385,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
             // AND lateral roll.
             Vector3 hit;
             Vector3 hitNormal;
-            if (ConformRayDown(world, pos, ignore, hit, &hitNormal, &conformMisses,
+            if (ConformRayDown(world, candidate.Anchor, pos, ignore, hit, &hitNormal, &conformMisses,
                                recipe.ConformTarget))
             {
                 sample.Pos.y = hit.y;
@@ -423,12 +428,13 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
         // the dense polyline is a chord approximation, and interpolating it
         // cuts every kerb, berm and crest that falls between two samples.
         const Components::SplineConformTarget conformTarget = recipe.ConformTarget;
-        layout.Probe = [&world, &ignore, &conformMisses, conformTarget](
+        const Mathematics::WorldPosition anchor = candidate.Anchor;
+        layout.Probe = [&world, &ignore, &conformMisses, conformTarget, anchor](
                            const Vector3& at, float32& outAltitude, Vector3& outNormal)
         {
             Vector3 hit;
             Vector3 hitNormal;
-            if (!ConformRayDown(world, at, ignore, hit, &hitNormal, &conformMisses, conformTarget))
+            if (!ConformRayDown(world, anchor, at, ignore, hit, &hitNormal, &conformMisses, conformTarget))
                 return false;
             outAltitude = hit.y;
             outNormal = hitNormal;
@@ -439,10 +445,10 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     // Every conform ray for this rebuild has now been cast (the centerline drape plus
     // BuildTilePoses' per-station probes), so the tally is complete. Reported before the
     // empty-layout return so a spline that missed the ground entirely still says so.
-    if (HoldForPendingBvh(conformMisses, candidate.Entity.id, state.Hold))
+    if (HoldForPendingBvh(conformMisses, candidate.Entity, state.Hold))
         return false;
-    ReportConformMisses(conformMisses, candidate.Entity.id, state.LoggedConformMisses);
-    ReportTiltClamp(tiltClamp, candidate.Entity.id, recipe.MaxTiltDegrees,
+    ReportConformMisses(conformMisses, candidate.Entity, state.LoggedConformMisses);
+    ReportTiltClamp(tiltClamp, candidate.Entity, recipe.MaxTiltDegrees,
                     state.LoggedTiltClamps);
     if (poses.empty())
         return RetireTiles(world, state);
@@ -510,7 +516,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
         for (size_t i = 0; i < poses.size(); ++i)
         {
             if (auto* t = world.GetComponentForWrite<Components::Transform>(state.Tiles[i]))
-                SplineLayout::WriteParentLocalPose(*t, invPlacerWorld, poses[i], pieceAxis, 1.0f);
+                SplineLayout::WriteParentLocalPose(*t, invPlacerFrame, poses[i], pieceAxis, 1.0f);
         }
         return false;
     }
@@ -523,7 +529,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
         const PoolPiece& piece = pieces[picks[i]];
         ECS::Entity tile = world.Create();
         Components::Transform transform{};
-        SplineLayout::WriteParentLocalPose(transform, invPlacerWorld, poses[i], pieceAxis, 1.0f);
+        SplineLayout::WriteParentLocalPose(transform, invPlacerFrame, poses[i], pieceAxis, 1.0f);
         tile.Set(transform);
         tile.Set(piece.Renderer);
         tile.Set(piece.Bounds);

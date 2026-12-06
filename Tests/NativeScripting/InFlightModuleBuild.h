@@ -10,6 +10,8 @@
 // The completion is counted only after `onCompletion` returns.
 
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "NativeScripting/BuildCacheRecord.h"
+#include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
 
@@ -39,7 +41,8 @@ enum class ModuleKind
 class InFlightModuleBuild
 {
 public:
-    // `sourceDir` gets one source file; `cacheDir` holds NativeScripts/{build,active};
+    // `sourceDir` gets one source file; `cacheDir` holds the module cache of the running
+    // configuration (NativeModuleCacheDir) with its build and active folders;
     // `scratchDir` holds the file that blocks the generated-project directory.
     InFlightModuleBuild(const std::filesystem::path& sourceDir, const std::filesystem::path& cacheDir,
                         const std::filesystem::path& scratchDir, const std::string& moduleName,
@@ -55,8 +58,9 @@ public:
         NativeBuildConfig config;
         config.SourceDir = sourceDir;
         config.ProjectDir = scratchDir / "not-a-directory" / "project";
-        config.BuildDir = cacheDir / "NativeScripts" / "build";
-        config.ActiveDir = cacheDir / "NativeScripts" / "active";
+        const std::filesystem::path moduleCache = NativeModuleCacheDir(cacheDir, EngineBuildConfiguration());
+        config.BuildDir = moduleCache / "build";
+        config.ActiveDir = moduleCache / "active";
         config.ModuleName = moduleName;
         if (kind == ModuleKind::EditorOnly)
             config.EditorImportLib = scratchDir / "EditorSDK.lib"; // absent file: only the kind matters

@@ -172,6 +172,30 @@ TEST(ECSBenchmark, MovementSystem_1M) {
     printf("\n  [BENCH] Movement System 1M (p += v*dt):  %7.2f ms avg (%d runs)\n", totalMs / RUNS, RUNS);
 }
 
+// More entities than a 20-bit handle holds: a world of 4,000,000 movers. Reported, not judged.
+TEST(ECSBenchmark, MovementSystem_4M) {
+    constexpr size_t N = 4'000'000;
+    constexpr float dt = 0.016f;
+
+    World w(nullptr);
+    w.RegisterComponents<Position, Velocity>();
+    ASSERT_EQ((w.CreateBatchHandle<Position, Velocity>(N, Position{0.f, 0.f, 0.f}, Velocity{1.f, 2.f, 3.f}).size()), N);
+
+    auto q = w.Query<Position, Velocity>();
+    constexpr int RUNS = 10;
+    double totalMs = 0.0;
+    for (int r = 0; r < RUNS; ++r) {
+        auto start = Clock::now();
+        q.Each([](EntityHandle, Position& p, Velocity& v) {
+            p.x += v.x * dt; p.y += v.y * dt; p.z += v.z * dt;
+        });
+        totalMs += ToMs(Clock::now() - start);
+    }
+
+    EXPECT_EQ(w.GetEntityCount(), N);
+    printf("\n  [BENCH] Movement System 4M (p += v*dt):  %7.2f ms avg (%d runs)\n", totalMs / RUNS, RUNS);
+}
+
 // ============================================================================
 // Benchmark 3b: Batch Movement via BatchEach
 // Compares: Each (per-entity callback) vs BatchEach (raw pointer batch loop).
@@ -864,6 +888,20 @@ TEST(ECSBenchmark, EntityCreation_1M) {
     }
 }
 
+// More entities than a 20-bit handle holds: 4,000,000 single creates. Reported, not judged.
+TEST(ECSBenchmark, EntityCreation_4M) {
+    constexpr size_t N = 4'000'000;
+    WorldConfig cfg; cfg.ExpectedEntityCount = N;
+    World w(cfg, nullptr);
+    w.RegisterComponents<Position, Velocity>();
+    auto t0 = Clock::now();
+    for (size_t i = 0; i < N; ++i) {
+        w.CreateHandle(Position{static_cast<float>(i), 0.f, 0.f}, Velocity{1.f, 1.f, 1.f});
+    }
+    printf("\n  [BENCH] Create Individual 4M (2 comp): %6.1f ms\n", ToMs(Clock::now() - t0));
+    EXPECT_EQ(w.GetEntityCount(), N);
+}
+
 TEST(ECSBenchmark, EntityDestruction_1M) {
     constexpr size_t N = 1'000'000;
     World w(nullptr);
@@ -1059,6 +1097,111 @@ TEST(ECSBenchmark, CachedQuerySlice_64K) {
     EXPECT_EQ(totalIds, N * static_cast<size_t>(RUNS));
     printf("\n  [BENCH] CachedQuery sliced pass 64K (4096/slice): %7.3f ms avg over %d runs\n",
            ms / RUNS, RUNS);
+}
+
+// ============================================================================
+// Entity handle paths. These benchmarks call the public API only and read no
+// field of a handle, so the same source compiles at every handle width.
+// ============================================================================
+
+// Returns the sum of Position::x over the valid handles, in the order of `handles`.
+static double SumPositionXByHandle(const World& world, const std::vector<EntityHandle>& handles) {
+    double sum = 0.0;
+    for (EntityHandle handle : handles) {
+        if (world.IsValid(handle)) {
+            sum += world.GetComponent<Position>(handle)->x;
+        }
+    }
+    return sum;
+}
+
+// Returns the count of valid handles in one pass over the handle column.
+static size_t CountValidHandles(Query<Position>& query) {
+    size_t valid = 0;
+    query.Each([&valid](EntityHandle handle, const Position&) { valid += handle.IsValid() ? 1u : 0u; });
+    return valid;
+}
+
+// Lookup by handle in a shuffled order: IsValid and one component read for
+// each handle. The shuffle makes each lookup read a slot record and a chunk
+// row that the previous lookup did not touch.
+TEST(ECSBenchmark, HandleLookup_1M) {
+    constexpr size_t kEntityCount = 1'000'000;
+    constexpr int kWarmPasses = 3;
+    constexpr int kTimedRuns = 10;
+    constexpr uint32_t kShuffleSeed = 42;
+    // Entity i holds x = i, so only a pass that reads every component gets this sum.
+    // Each x is exact in a float under 2^24, and the sum is exact in a double.
+    constexpr double kExpectedSum = static_cast<double>(kEntityCount) * static_cast<double>(kEntityCount - 1) / 2.0;
+
+    World world(nullptr);
+    world.RegisterComponents<Position>();
+    auto handles = world.CreateBatchHandle<Position>(kEntityCount, Position{0.f, 0.f, 0.f});
+    ASSERT_EQ(handles.size(), kEntityCount);
+    for (size_t i = 0; i < kEntityCount; ++i) {
+        world.GetComponentForWrite<Position>(handles[i])->x = static_cast<float>(i);
+    }
+    std::mt19937 shuffleGenerator(kShuffleSeed);
+    std::shuffle(handles.begin(), handles.end(), shuffleGenerator);
+
+    for (int i = 0; i < kWarmPasses; ++i) EXPECT_EQ(SumPositionXByHandle(world, handles), kExpectedSum);
+    std::vector<double> samples; samples.reserve(kTimedRuns);
+    for (int r = 0; r < kTimedRuns; ++r) {
+        auto t0 = Clock::now();
+        const double sum = SumPositionXByHandle(world, handles);
+        samples.push_back(ToMs(Clock::now() - t0));
+        EXPECT_EQ(sum, kExpectedSum);
+    }
+    std::sort(samples.begin(), samples.end());
+    printf("\n  [BENCH] Handle lookup 1M (shuffled, IsValid + 1 read): median=%6.2f ms  min=%6.2f ms\n",
+           samples[kTimedRuns/2], samples.front());
+}
+
+// One pass that reads the handle column of every chunk and no component.
+TEST(ECSBenchmark, EachWithEntity_1M) {
+    constexpr size_t kEntityCount = 1'000'000;
+    constexpr int kWarmPasses = 3;
+    constexpr int kTimedRuns = 10;
+    World world(nullptr);
+    world.RegisterComponents<Position>();
+    world.CreateBatchHandle<Position>(kEntityCount, Position{0.f, 0.f, 0.f});
+    auto query = world.Query<Position>();
+
+    for (int i = 0; i < kWarmPasses; ++i) EXPECT_EQ(CountValidHandles(query), kEntityCount);
+    std::vector<double> samples; samples.reserve(kTimedRuns);
+    for (int r = 0; r < kTimedRuns; ++r) {
+        auto t0 = Clock::now();
+        const size_t valid = CountValidHandles(query);
+        samples.push_back(ToMs(Clock::now() - t0));
+        EXPECT_EQ(valid, kEntityCount);
+    }
+    std::sort(samples.begin(), samples.end());
+    printf("\n  [BENCH] Each with entity 1M (handle column only): median=%6.2f ms  min=%6.2f ms\n",
+           samples[kTimedRuns/2], samples.front());
+}
+
+// Single creates of an entity with no component, in a world with the default
+// ExpectedEntityCount, so the slot table grows inside the timed part. Each run
+// uses a new world; the world's destruction is outside the timed part.
+TEST(ECSBenchmark, SlotTableGrowth_1M) {
+    constexpr size_t kEntityCount = 1'000'000;
+    constexpr int kTimedRuns = 5;
+    ASSERT_LT(WorldConfig{}.ExpectedEntityCount, kEntityCount)
+        << "The default reserve must be under kEntityCount, or no growth is timed";
+
+    std::vector<double> samples; samples.reserve(kTimedRuns);
+    for (int r = 0; r < kTimedRuns; ++r) {
+        World world(nullptr);
+        auto t0 = Clock::now();
+        for (size_t i = 0; i < kEntityCount; ++i) {
+            world.CreateEntity();
+        }
+        samples.push_back(ToMs(Clock::now() - t0));
+        EXPECT_EQ(world.GetEntityCount(), kEntityCount);
+    }
+    std::sort(samples.begin(), samples.end());
+    printf("\n  [BENCH] Slot table growth 1M (single creates, default reserve): median=%6.1f ms  min=%6.1f ms\n",
+           samples[kTimedRuns/2], samples.front());
 }
 
 // World-construction memory cost of per-thread command buffers. Buffers are

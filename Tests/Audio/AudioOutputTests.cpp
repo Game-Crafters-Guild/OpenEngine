@@ -2,25 +2,29 @@
 // Both outputs run one case: a voice starts, plays, ends and is reaped on the device clock.
 // Voices play at volume 0, except in the Silent-only case.
 
-#include <gtest/gtest.h>
-
 #include "AudioTestTone.h"
+#include "EngineLogCapture.h"
+#include "TestEnvVar.h"
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AudioAsset.h"
 #include "Audio/AudioSystem.h"
-#include "Core/EngineLoggerBridge.h"
-#include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
-#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using GameEngine::AssetManager;
 using GameEngine::AudioAsset;
@@ -33,45 +37,43 @@ namespace
 constexpr float kDt = 0.016f;
 // The tone is 0.5 s; a voice is reaped, and a meter rises, well inside this.
 constexpr std::chrono::seconds kTimeout{5};
+constexpr std::string_view kCaptureProbe = "AudioOutputTests log-capture probe";
 
-// Every log line since the process first asked. Log::AddSink owns the sink, so the
-// lines are shared_ptr-owned and the one sink serves every test.
-struct LogLines
+struct EnvironmentInitResult
 {
-    std::mutex Mutex;
+    bool Initialized = false;
     std::vector<std::string> Lines;
-
-    bool Contains(const std::string& needle)
-    {
-        Logger::Log::Flush();
-        std::lock_guard lock(Mutex);
-        for (const std::string& line : Lines)
-        {
-            if (line.find(needle) != std::string::npos)
-                return true;
-        }
-        return false;
-    }
 };
 
-std::shared_ptr<LogLines> ProcessLog()
+bool RunAsksForSilentAudio()
 {
-    static const std::shared_ptr<LogLines> log = []
+    const char* value = std::getenv("GE_AUDIO_OUTPUT");
+    if (!value || value[0] == '\0')
+        return false;
+    return GameEngine::EqualsIgnoreCase(GameEngine::TrimWhitespaceView(value), "silent");
+}
+
+EnvironmentInitResult InitializeWithEnvironment(Audio::AudioOutput configured,
+                                                std::string_view environmentValue)
+{
+    EnvironmentInitResult result;
+    const GameEngine::Testing::ScopedEnvVar environment("GE_AUDIO_OUTPUT", environmentValue);
     {
-        // The audio module logs through Engine.dll's Logger state; adopt it, or the capture reads nothing.
-        Logger::Log::RedirectToSharedState(GameEngine::GetEngineLoggerState());
-        Logger::Log::Initialize({});
-        auto lines = std::make_shared<LogLines>();
-        auto sink = std::make_unique<Logger::CallbackSink>();
-        sink->RegisterCallback([lines](const Logger::LogMessage& message)
-                               {
-                                   std::lock_guard lock(lines->Mutex);
-                                   lines->Lines.push_back(message.Message);
-                               });
-        Logger::Log::AddSink(std::move(sink));
-        return lines;
-    }();
-    return log;
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&result.Lines, Logger::LogLevel::Info);
+        Logger::Log::Info("{}", kCaptureProbe);
+        Logger::Log::Flush();
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, kCaptureProbe), 1u)
+            << "the log capture is not receiving Info-level engine lines";
+        result.Lines.clear();
+
+        AssetManager assets;
+        Audio::AudioSystem audio(assets);
+        Audio::AudioSystemConfig config{};
+        config.output = configured;
+        result.Initialized = audio.Initialize(config);
+        Logger::Log::Flush();
+    }
+    return result;
 }
 
 } // namespace
@@ -81,7 +83,8 @@ class AudioOutputHarness : public ::testing::Test
 protected:
     void Start(Audio::AudioOutput output)
     {
-        m_Log = ProcessLog();
+        m_LogLines.clear();
+        m_LogCapture.emplace(&m_LogLines, Logger::LogLevel::Info);
         m_Assets = std::make_unique<AssetManager>();
         m_Audio = std::make_unique<Audio::AudioSystem>(*m_Assets);
 
@@ -102,6 +105,16 @@ protected:
     {
         if (m_Audio)
             m_Audio->SetOutputCaptureCallback(nullptr);
+        m_Audio.reset();
+        m_Clip.reset();
+        m_Assets.reset();
+        m_LogCapture.reset();
+    }
+
+    bool LogContains(std::string_view needle) const
+    {
+        Logger::Log::Flush();
+        return GameEngine::TestLog::CountLinesContaining(m_LogLines, needle) > 0u;
     }
 
     // Steps the system at the frame cadence until `done` holds; false on timeout.
@@ -119,7 +132,9 @@ protected:
         return true;
     }
 
-    std::shared_ptr<LogLines> m_Log;
+    // Declared before m_LogCapture so the sink tears down before the vector it writes into.
+    std::vector<std::string> m_LogLines;
+    std::optional<GameEngine::TestLog::ScopedEngineLogCapture> m_LogCapture;
     std::unique_ptr<AssetManager> m_Assets;
     std::unique_ptr<Audio::AudioSystem> m_Audio;
     std::shared_ptr<AudioAsset> m_Clip;
@@ -145,7 +160,7 @@ TEST_P(AudioOutputTest, AVoiceStartsPlaysToItsEndAndIsReaped)
     EXPECT_TRUE(m_Audio->IsPlaying(voice));
     EXPECT_EQ(m_Audio->GetAliveVoiceCount(), 1u);
 
-    EXPECT_TRUE(UpdateUntil([&] { return !m_Audio->IsAlive(voice); })) << "the voice never reached its end";
+    EXPECT_TRUE(UpdateUntil([this, voice] { return !m_Audio->IsAlive(voice); })) << "the voice never reached its end";
     EXPECT_FALSE(m_Audio->IsPlaying(voice));
     EXPECT_EQ(m_Audio->GetAliveVoiceCount(), 0u);
     EXPECT_GT(m_CapturedFrames.load(std::memory_order_relaxed), 0u) << "the output callback never ran";
@@ -166,7 +181,7 @@ protected:
 // the full-volume voice starts, so a regression to the device fails without a sound.
 TEST_F(SilentAudioOutputTest, MixesOnTheNullBackendAndTheMeterReadsTheSignal)
 {
-    ASSERT_TRUE(m_Log->Contains("Miniaudio backend initialized (backend=Null"));
+    ASSERT_TRUE(LogContains("Miniaudio backend initialized (backend=Null"));
 
     Audio::PlayOptions options{};
     options.loop = true;
@@ -174,7 +189,7 @@ TEST_F(SilentAudioOutputTest, MixesOnTheNullBackendAndTheMeterReadsTheSignal)
     const Audio::AudioEmitterHandle voice = m_Audio->Play2D(m_ClipHandle, options);
     ASSERT_TRUE(voice.IsValid());
 
-    EXPECT_TRUE(UpdateUntil([&] { return m_Audio->GetBusMeterLevel(0) > 0.0f; }))
+    EXPECT_TRUE(UpdateUntil([this] { return m_Audio->GetBusMeterLevel(0) > 0.0f; }))
         << "the master meter never saw the mixed signal";
     m_Audio->Stop(voice);
 }
@@ -182,4 +197,81 @@ TEST_F(SilentAudioOutputTest, MixesOnTheNullBackendAndTheMeterReadsTheSignal)
 TEST(AudioSystemConfigDefaults, TheDefaultOutputIsSilent)
 {
     EXPECT_EQ(Audio::AudioSystemConfig{}.output, Audio::AudioOutput::Silent);
+}
+
+TEST(AudioOutputEnvironment, SilentForcesNullBackendOverDeviceConfig)
+{
+    for (const std::string_view value : {"silent", " Silent\r"})
+    {
+        const EnvironmentInitResult result = InitializeWithEnvironment(Audio::AudioOutput::Device, value);
+        ASSERT_TRUE(result.Initialized) << value;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "Audio: output Silent"), 1u) << value;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "Miniaudio backend initialized (backend=Null"),
+                  1u)
+            << value;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "is not an audio output"), 0u) << value;
+    }
+}
+
+TEST(AudioOutputEnvironment, DeviceAndUnsetKeepConfiguredSilentOutput)
+{
+    for (const std::string_view value : {"", "device", " Device\n", "silent"})
+    {
+        const EnvironmentInitResult result = InitializeWithEnvironment(Audio::AudioOutput::Silent, value);
+        ASSERT_TRUE(result.Initialized) << value;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "Audio: output Silent"), 1u) << value;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "Miniaudio backend initialized (backend=Null"),
+                  1u)
+            << value;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "is not an audio output"), 0u) << value;
+    }
+}
+
+TEST(AudioOutputEnvironment, DeviceEnvironmentKeepsDeviceConfig)
+{
+    if (RunAsksForSilentAudio())
+        GTEST_SKIP() << "the run asks for no audio device";
+
+    const EnvironmentInitResult result = InitializeWithEnvironment(Audio::AudioOutput::Device, "device");
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "Audio: output Silent"), 0u);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "is not an audio output"), 0u);
+    if (result.Initialized)
+    {
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, "Miniaudio backend initialized (backend=Null"),
+                  0u);
+    }
+}
+
+TEST(AudioOutputEnvironment, UnrecognizedValueWarnsOnceAndKeepsSilentConfig)
+{
+    for (const std::string_view invalidValue : {"mute", "   "})
+    {
+        const EnvironmentInitResult silentResult = InitializeWithEnvironment(Audio::AudioOutput::Silent, invalidValue);
+        ASSERT_TRUE(silentResult.Initialized) << invalidValue;
+        const std::string expectedNotice = "GE_AUDIO_OUTPUT='" + std::string(invalidValue) + "'";
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(silentResult.Lines, expectedNotice), 1u) << invalidValue;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(silentResult.Lines, "Recognized values: silent, device"),
+                  1u)
+            << invalidValue;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(silentResult.Lines,
+                                                            "Miniaudio backend initialized (backend=Null"),
+                  1u)
+            << invalidValue;
+    }
+}
+
+TEST(AudioOutputEnvironment, UnrecognizedValueWarnsOnceAndKeepsDeviceConfig)
+{
+    if (RunAsksForSilentAudio())
+        GTEST_SKIP() << "the run asks for no audio device";
+
+    const EnvironmentInitResult deviceResult = InitializeWithEnvironment(Audio::AudioOutput::Device, "mute");
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(deviceResult.Lines, "GE_AUDIO_OUTPUT='mute'"), 1u);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(deviceResult.Lines, "Audio: output Silent"), 0u);
+    if (deviceResult.Initialized)
+    {
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(deviceResult.Lines,
+                                                            "Miniaudio backend initialized (backend=Null"),
+                  0u);
+    }
 }

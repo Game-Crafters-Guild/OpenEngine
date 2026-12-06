@@ -1,11 +1,13 @@
 #pragma once
 
-// Which draws write a parallax material's relief depth, which read it, and how (parallax design, D7 to
-// D9). The depth recorder, the world pass, the colour variant cache and the warm-up all decide through
-// these, so the variants warmed are the ones drawn.
+// Which draws write the depth of a parallax relief or of a surface shaded along the view ray, which read it,
+// and how (parallax design, D7 to D9). The depth recorder, the world pass, the colour variant cache and the
+// warm-up all decide through these, so the variants warmed are the ones drawn.
 //
-// The camera prepass owns the relief's depth: it marches and writes the hit. A colour pass that can read
-// that depth rebuilds the hit from it instead of marching again, so both agree by construction.
+// The camera prepass owns the relief's depth: it writes the hit. A marching colour pass that can read that
+// depth rebuilds the hit from it; a surface shaded along the view ray tests at its own point with a tolerance.
+//
+// ColorDepthTest: how a color variant tests the prepass's depth, nearer-or-equal or Equal.
 
 #include "Rendering/Materials/MaterialAlphaMode.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
@@ -14,14 +16,17 @@
 
 namespace GameEngine::Engine::Renderer
 {
-// Parallax materials write their relief's depth in the camera prepass and the world pass
-// (GE_PARALLAX_DEPTH_OFFSET=0 disables it, for triage and for timing it against the polygon's depth).
+// Whether materials write their relief's depth (WritesReliefDepth). GE_PARALLAX_DEPTH_OFFSET=0 turns it off for
+// parallax materials and for surfaces shaded along the view ray, which then shade and write depth at the polygon.
 bool ParallaxDepthOffsetEnabled();
 
-// Whether a material whose own keywords are `materialKeywords` writes its relief's depth.
+// Whether a material whose own keywords are `materialKeywords` writes its relief's depth: a parallax material, or a
+// surface shaded along the view ray (SurfaceShadesAlongRay, the far form's quad).
 inline bool WritesReliefDepth(Rendering::MaterialKeyword materialKeywords)
 {
-    return ParallaxDepthOffsetEnabled() && Rendering::HasKeyword(materialKeywords, Rendering::MaterialKeyword::Parallax);
+    return ParallaxDepthOffsetEnabled() &&
+           (Rendering::HasKeyword(materialKeywords, Rendering::MaterialKeyword::Parallax) ||
+            Rendering::HasKeyword(materialKeywords, Rendering::MaterialKeyword::SurfaceShadesAlongRay));
 }
 
 // Where a world pass's colour draws find the relief depth.
@@ -30,7 +35,7 @@ enum class ReliefDepthSource : uint8_t
     NoPrepass,                  // no prepass wrote this view's depth: the colour pass writes it
     PrepassUnreadable,          // a prepass wrote it, but the pass attaches depth writable (a forward
                                 // draw that writes its own depth, ForwardDrawDepth::ColourPass, such as
-                                // terrain or grass before its head's pipeline is built), so it cannot
+                                // opaque grass, or terrain before its head's pipeline is built), so it cannot
                                 // also sample it: the colour pass marches and tests with a tolerance,
                                 // writing nothing
     PrepassReadable,            // a prepass wrote it and the pass attaches it read-only, single-sampled
@@ -49,9 +54,9 @@ inline ReliefDepthSource WorldPassReliefDepthSource(bool depthPrepassWroteThisDe
     return depthSampleCount > 1u ? ReliefDepthSource::PrepassReadableMultisample : ReliefDepthSource::PrepassReadable;
 }
 
-// The relief-depth pass keywords the world pass adds to one material's colour draw. Opaque and Mask
-// parallax materials only: a Blend or a transmissive one writes no depth, and a depth-exporting variant
-// would give up early depth testing for nothing.
+// The relief-depth pass keywords the world pass adds to one Opaque or Mask material's colour draw (a Blend or a
+// transmissive one writes no depth). Only the relief march rebuilds its hit from the prepass's depth; a surface
+// shaded along the view ray computes its point again and tests at it with the tolerance.
 inline Rendering::MaterialKeyword WorldPassReliefDepthKeywords(Rendering::MaterialKeyword materialKeywords,
                                                                MaterialAlphaMode alphaMode, ReliefDepthSource source)
 {
@@ -59,6 +64,8 @@ inline Rendering::MaterialKeyword WorldPassReliefDepthKeywords(Rendering::Materi
     if (!WritesReliefDepth(materialKeywords) || alphaMode == MaterialAlphaMode::Blend ||
         Rendering::HasKeyword(materialKeywords, MaterialKeyword::Transmission))
         return MaterialKeyword::None;
+    if (!Rendering::HasKeyword(materialKeywords, MaterialKeyword::Parallax) && source != ReliefDepthSource::NoPrepass)
+        return MaterialKeyword::ParallaxDepthOffset | MaterialKeyword::ParallaxDepthTolerance;
     switch (source)
     {
     case ReliefDepthSource::PrepassReadable:
@@ -94,4 +101,11 @@ inline bool ColorVariantWritesDepth(bool materialWritesDepth, Rendering::Materia
            !Rendering::HasKeyword(passKeywords, Rendering::MaterialKeyword::ParallaxDepthFromPrepass) &&
            !Rendering::HasKeyword(passKeywords, Rendering::MaterialKeyword::ParallaxDepthTolerance);
 }
+
+// How a color variant's pipeline tests depth. Pipeline state only: both use the same shader.
+enum class ColorDepthTest : uint8_t
+{
+    Material,       // the material pipeline's own test and depth write
+    EqualToPrepass, // Equal, no depth write: a Mask head the camera prepass drew (PrepassDrawsMaskHead)
+};
 } // namespace GameEngine::Engine::Renderer

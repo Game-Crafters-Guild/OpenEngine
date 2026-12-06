@@ -10,6 +10,7 @@
 #include "ECS/World.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Measure/MeasureComponent.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/Light.h"
@@ -22,6 +23,7 @@
 #include "Editor/Entities/EditorComponentTraits.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 #include "SceneView/LightGizmo.h"
+#include "SceneView/MeasureSceneGizmo.h"
 #include "SceneView/SceneViewProjection.h"
 #include "SplineECS/SplineService.h"
 #include "Input/InputSystem.h"
@@ -39,7 +41,8 @@
 #include "Picking/ScenePick.h"
 #include "Types/Color.h"
 #include "Types/ColorUtils.h"
-#include "UndoRedo/MultiEntityComponentSnapshot.h"
+#include "UndoRedo/History/HistoryComponentTargets.h"
+#include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
 #include <cmath>
@@ -90,16 +93,16 @@ constexpr float kRotateScreenBase    = 0.09375f; // rotate ring radius (diameter
 // Hold S while dragging the rotate gizmo to snap applied rotation to 45° steps.
 constexpr float kRotateGizmoSnapIncrementRad = GameEngine::Mathematics::Pi * 0.25f;
 
-inline float ComputeEffectiveGizmoDistance(const TransformTool* owner,
-                                           const Mathematics::Vector3& pivot,
-                                           const Mathematics::Vector3& camPos)
+// The distance that sizes a constant-screen gizmo, from the offset from the pivot to the camera.
+inline float ComputeEffectiveGizmoDistance(const TransformTool* owner, const Mathematics::Vector3& cameraFromPivot)
 {
     if (owner && owner->HasOrthoHeight())
     {
         return owner->GetOrthoHeight() * kOrthoEffectiveDistanceFactor;
     }
-    return (camPos - pivot).Length();
+    return cameraFromPivot.Length();
 }
+
 constexpr float kDefaultAxisThickness = 3.0f; // a bit thicker for better visibility
 constexpr float kAxisPickRadius = 0.15f;      // world-space picking radius for translate axes
 // Translate axis pick-tube radius as a fraction of the on-screen axis length.
@@ -176,145 +179,6 @@ const GizmoAxisDirections kWorldAxisDirections = {
     Vector3(0.0f, 1.0f, 0.0f),
     Vector3(0.0f, 0.0f, 1.0f)};
 
-struct TRS
-{
-    Vector3 position;
-    Quaternion rotation;
-    Vector3 scale{1.0f, 1.0f, 1.0f};
-};
-
-inline TRS IdentityTRS()
-{
-    return TRS{};
-}
-
-inline TRS GetLocalTRS(Entity& e)
-{
-    TRS t = IdentityTRS();
-    if (const Transform* xf = e.Get<Transform>())
-    {
-        t.position = xf->GetPosition() - Mathematics::WorldPosition{};
-        t.rotation = xf->GetRotation();
-        t.scale = xf->GetScale();
-    }
-    return t;
-}
-
-inline TRS CombineTRS(const TRS& parent, const TRS& local)
-{
-    TRS out{};
-    // Scale
-    out.scale = Vector3(
-        parent.scale.x * local.scale.x,
-        parent.scale.y * local.scale.y,
-        parent.scale.z * local.scale.z);
-
-    // Rotation: compose in the same space as the engine matrices.
-    out.rotation = parent.rotation * local.rotation;
-
-    // Position: match FromTRS / TransformHierarchySystem.
-    //   worldPos = parentPos + R(parentRot) * (parentScale * localPos)
-    Vector3 scaledLocal(
-        local.position.x * parent.scale.x,
-        local.position.y * parent.scale.y,
-        local.position.z * parent.scale.z);
-    Vector3 rotated = parent.rotation.Rotate(scaledLocal);
-    out.position = parent.position + rotated;
-
-    return out;
-}
-
-inline TRS ComputeWorldTRSForEntity(World* world, EntityHandle handle)
-{
-    if (!world)
-    {
-        return IdentityTRS();
-    }
-
-    if (!handle.IsValid())
-    {
-        return IdentityTRS();
-    }
-
-    // Reconstruct world TRS from the local Transform + Parent hierarchy.
-    //
-    // We intentionally *do not* rely on the cached WorldTransform here,
-    // because the editor applies local transform deltas in response to
-    // pointer events, while the WorldTransform component is updated later
-    // by TransformHierarchySystem. Using WorldTransform would therefore lag
-    // one frame behind the gizmo interactions, causing rotation deltas to
-    // be applied on top of an out-of-date world orientation.
-    Entity e(world, handle);
-    if (!e.IsValid())
-    {
-        return IdentityTRS();
-    }
-
-    TRS local = GetLocalTRS(e);
-
-    if (auto* parentComp = e.Get<Parent>())
-    {
-        TRS parentWorld = ComputeWorldTRSForEntity(world, parentComp->Entity);
-        return CombineTRS(parentWorld, local);
-    }
-
-    // No valid parent: world == local
-    return local;
-}
-
-inline void GetParentWorldTRS(World* world,
-                              EntityHandle handle,
-                              Vector3& outPos,
-                              Quaternion& outRot,
-                              Vector3& outScale)
-{
-    TRS identity = IdentityTRS();
-    outPos = identity.position;
-    outRot = identity.rotation;
-    outScale = identity.scale;
-
-    if (!world)
-    {
-        return;
-    }
-
-    Entity e(world, handle);
-    if (!e.IsValid())
-    {
-        return;
-    }
-
-    auto* parentComp = e.Get<Parent>();
-    if (!parentComp)
-    {
-        return; // identity parent
-    }
-
-    TRS parentWorld = ComputeWorldTRSForEntity(world, parentComp->Entity);
-    outPos = parentWorld.position;
-    outRot = parentWorld.rotation;
-    outScale = parentWorld.scale;
-}
-
-inline Vector3 ComputeLocalPositionFromWorld(const Vector3& worldPos,
-                                              const Vector3& parentPos,
-                                              const Quaternion& parentRot,
-                                              const Vector3& parentScale)
-{
-    // Undo parent translation
-    Vector3 delta = worldPos - parentPos;
-
-    // Undo parent rotation.
-    //   parentScale * localPos = R(parentRot^-1) * deltaWorld
-    Vector3 unrotated = parentRot.Conjugated().Rotate(delta);
-
-    // Undo parent scale (component-wise, safe against zeros)
-    return Vector3(
-        (parentScale.x != 0.0f) ? (unrotated.x / parentScale.x) : unrotated.x,
-        (parentScale.y != 0.0f) ? (unrotated.y / parentScale.y) : unrotated.y,
-        (parentScale.z != 0.0f) ? (unrotated.z / parentScale.z) : unrotated.z);
-}
-
 inline bool HasAncestorInSet(World* world,
                              EntityHandle entity,
                              const std::vector<EntityHandle>& candidates)
@@ -338,7 +202,9 @@ inline bool HasAncestorInSet(World* world,
     return false;
 }
 
-inline bool TryBuildWorldMatrixForEntity(World* world, EntityHandle entity, Mathematics::Matrix4x4& outMatrix)
+// The entity's world matrix with its translation as an offset from `anchor`.
+inline bool TryBuildWorldMatrixForEntity(World* world, EntityHandle entity, const Mathematics::WorldPosition& anchor,
+                                         Mathematics::Matrix4x4& outMatrix)
 {
     if (!world || !entity.IsValid() || !world->IsValid(entity))
         return false;
@@ -350,33 +216,21 @@ inline bool TryBuildWorldMatrixForEntity(World* world, EntityHandle entity, Math
     }
     else if (world->GetComponent<Transform>(entity))
     {
-        const TRS worldTrs = ComputeWorldTRSForEntity(world, entity);
-        const Transform pose = Transform::FromTRS(Mathematics::WorldPosition::FromVector3(worldTrs.position),
-                                                  worldTrs.rotation, worldTrs.scale);
-        worldXf.Position = pose.Position;
-        worldXf.Basis = pose.Basis;
+        worldXf = ComputeWorldPose(*world, entity);
     }
     else
     {
         return false;
     }
 
-    outMatrix = worldXf.ToMatrix4x4(worldXf.GetPosition() - Mathematics::WorldPosition{});
+    outMatrix = worldXf.ToMatrix4x4(worldXf.GetPosition() - anchor);
     return true;
 }
 
-inline bool TryGetEntityWorldPosition(World* world, EntityHandle entity, Vector3& outPosition)
-{
-    Mathematics::Matrix4x4 matrix;
-    if (!TryBuildWorldMatrixForEntity(world, entity, matrix))
-        return false;
-
-    const auto& translation = matrix[3];
-    outPosition = Vector3(translation.x, translation.y, translation.z);
-    return true;
-}
-
-inline bool TryComputeMeasureEndpointCenterForEntity(World* world, EntityHandle entity, Vector3& outPivot)
+// The center of a measure's two ends as an offset from `anchor`. An end reads its Transform chain, so the center
+// is current after a turn of the root in the same call; an end with no Transform reads its WorldTransform.
+inline bool TryComputeMeasureEndpointCenterForEntity(World* world, EntityHandle entity,
+                                                     const Mathematics::WorldPosition& anchor, Vector3& outPivot)
 {
     if (!world || !entity.IsValid() || !world->IsValid(entity))
         return false;
@@ -385,25 +239,25 @@ inline bool TryComputeMeasureEndpointCenterForEntity(World* world, EntityHandle 
     if (!measure || !Entity(world, entity).IsEnabled<Components::MeasureComponent>())
         return false;
 
-    Vector3 start(measure->Start[0], measure->Start[1], measure->Start[2]);
-    Vector3 end(measure->End[0], measure->End[1], measure->End[2]);
+    // An end with no entity keeps its saved point.
+    Mathematics::WorldPosition start = measure->Start;
+    Mathematics::WorldPosition end = measure->End;
+    (void)MeasureSceneGizmo::EndWorldPosition(*world, MeasureSceneGizmo::EndEntity(*world, *measure, 1u), start);
+    (void)MeasureSceneGizmo::EndWorldPosition(*world, MeasureSceneGizmo::EndEntity(*world, *measure, 2u), end);
 
-    if (measure->StartEntity.IsValid() && world->IsValid(measure->StartEntity))
-        (void)TryGetEntityWorldPosition(world, measure->StartEntity, start);
-    if (measure->EndEntity.IsValid() && world->IsValid(measure->EndEntity))
-        (void)TryGetEntityWorldPosition(world, measure->EndEntity, end);
-
-    outPivot = (start + end) * 0.5f;
+    outPivot = ((start - anchor) + (end - anchor)) * 0.5f;
     return true;
 }
 
-inline bool TryComputeEditorPivotForEntity(World* world, EntityHandle entity, Vector3& outPivot)
+// The gizmo pivot of the entity as an offset from `anchor`.
+inline bool TryComputeEditorPivotForEntity(World* world, EntityHandle entity, const Mathematics::WorldPosition& anchor,
+                                           Vector3& outPivot)
 {
     Mathematics::Matrix4x4 worldMatrix;
-    if (!TryBuildWorldMatrixForEntity(world, entity, worldMatrix))
+    if (!TryBuildWorldMatrixForEntity(world, entity, anchor, worldMatrix))
         return false;
 
-    if (TryComputeMeasureEndpointCenterForEntity(world, entity, outPivot))
+    if (TryComputeMeasureEndpointCenterForEntity(world, entity, anchor, outPivot))
         return true;
 
     Vector3 localPivot(0.0f, 0.0f, 0.0f);
@@ -471,17 +325,11 @@ inline bool TryComputeEditorPivotForEntity(World* world, EntityHandle entity, Ve
     return true;
 }
 
-inline void PreviewWorldTransform(ECS::World* world,
-                                  ECS::EntityHandle entity,
-                                  const Vector3& worldPos,
-                                  const Quaternion& worldRot,
-                                  const Vector3& worldScale)
+inline void PreviewWorldTransform(ECS::World* world, ECS::EntityHandle entity, const WorldTransform& worldPose)
 {
     if (!world || !entity.IsValid() || !world->IsValid(entity))
         return;
 
-    const Transform worldPose =
-        Transform::FromTRS(Mathematics::WorldPosition::FromVector3(worldPos), worldRot, worldScale);
     WorldTransform preview{};
     if (const auto* existing = world->GetComponent<WorldTransform>(entity))
         preview = *existing;
@@ -500,7 +348,7 @@ inline void PreviewWorldTransform(ECS::World* world,
 
 inline bool MoveEntityWorldPositionPreservingRotationScale(ECS::World* world,
                                                            ECS::EntityHandle entity,
-                                                           const Vector3& newWorldPos)
+                                                           const Mathematics::WorldPosition& newWorldPos)
 {
     if (!world || !entity.IsValid() || !world->IsValid(entity))
         return false;
@@ -509,30 +357,25 @@ inline bool MoveEntityWorldPositionPreservingRotationScale(ECS::World* world,
     if (!transform)
         return false;
 
-    TRS worldTrs = ComputeWorldTRSForEntity(world, entity);
-    Vector3 parentPos;
-    Quaternion parentRot;
-    Vector3 parentScale{1.0f, 1.0f, 1.0f};
-    GetParentWorldTRS(world, entity, parentPos, parentRot, parentScale);
-
-    const Vector3 newLocalPos = ComputeLocalPositionFromWorld(newWorldPos,
-                                                              parentPos,
-                                                              parentRot,
-                                                              parentScale);
-    const Transform updated = Transform::FromTRS(Mathematics::WorldPosition::FromVector3(newLocalPos),
-                                                 transform->GetRotation(),
-                                                 transform->GetScale());
+    Transform updated = *transform;
+    updated.Position = LocalPositionUnder(ComputeParentWorldPose(*world, entity), newWorldPos);
     {
         GE_CPU_PROFILE_SCOPE("ECS.AddComponentImmediate.Transform");
         world->AddComponentImmediate(entity, updated);
     }
-    PreviewWorldTransform(world, entity, newWorldPos, worldTrs.rotation, worldTrs.scale);
+    PreviewWorldTransform(world, entity, ComputeWorldPose(*world, entity));
     return true;
+}
+
+// `basis` turned by `turn`: the rotation basis of FromTRS times `basis`, so a shear or a mirror turns with it.
+inline Mathematics::Matrix3x3 TurnedBasis(const Quaternion& turn, const Mathematics::Matrix3x3& basis)
+{
+    return Transform::FromTRS(Mathematics::WorldPosition{}, turn, Vector3(1.0f, 1.0f, 1.0f)).Basis * basis;
 }
 
 } // namespace
 
-void TransformTranslateGizmo::SetPivot(const Vector3& position)
+void TransformTranslateGizmo::SetPivot(const Mathematics::WorldPosition& position)
 {
     m_Pivot = position;
 }
@@ -586,6 +429,7 @@ void TransformTranslateGizmo::Render(GizmoRenderContext& context)
     float screenScale = 1.0f; // Scale factor for world-space sizes to maintain screen appearance
     const bool constantSize = m_Owner && m_Owner->GetConstantScreenSize();
     const bool editor2D = context.IsEditor2DMode() || (m_Owner && m_Owner->IsIn2DMode());
+    const GizmoPoint origin = context.ToDrawFrame(m_Pivot);
     if (constantSize && context.HasCameraWorldPosition())
     {
         // Compute size directly from camera position for zero-latency response.
@@ -594,7 +438,7 @@ void TransformTranslateGizmo::Render(GizmoRenderContext& context)
         // stays at a constant pixel size regardless of scroll zoom / pixel
         // scale changes.
         const float distance =
-            ComputeEffectiveGizmoDistance(m_Owner, m_Pivot, *context.GetCameraWorldPosition());
+            ComputeEffectiveGizmoDistance(m_Owner, context.ToDrawFrame(*context.GetCameraWorldPosition()) - origin);
         const float gizmoScale = m_Owner->GetTranslateGizmoScale();
         axisLength = std::max(0.1f, distance * kTranslateScreenBase * gizmoScale);
         screenScale = axisLength / kDefaultAxisLength;
@@ -624,8 +468,6 @@ void TransformTranslateGizmo::Render(GizmoRenderContext& context)
     const Color& xColor = xHighlighted ? kAxisXHighlightColor : kAxisXColor;
     const Color& yColor = yHighlighted ? kAxisYHighlightColor : kAxisYColor;
     const Color& zColor = zHighlighted ? kAxisZHighlightColor : kAxisZColor;
-
-    const Vector3 origin = m_Pivot;
 
     // Get axis directions from owner so that translation respects the
     // current axis space (World vs Local). In World space the gizmo aligns
@@ -663,15 +505,15 @@ void TransformTranslateGizmo::Render(GizmoRenderContext& context)
             // Quad corners using axis directions: origin, +A, +A+B, +B.
             const Vector3 edgeA = axisDirs[plane] * planeExtent;
             const Vector3 edgeB = axisDirs[(plane + 1u) % 3u] * planeExtent;
-            const Vector3 bl = origin;
-            const Vector3 br = origin + edgeA;
-            const Vector3 tr = origin + edgeA + edgeB;
-            const Vector3 tl = origin + edgeB;
+            const GizmoPoint bl = origin;
+            const GizmoPoint br = origin + edgeA;
+            const GizmoPoint tr = origin + edgeA + edgeB;
+            const GizmoPoint tl = origin + edgeB;
 
             // Front face, then the back face with opposite winding.
-            const Vector3 front[6] = {bl, br, tr, bl, tr, tl};
+            const GizmoPoint front[6] = {bl, br, tr, bl, tr, tl};
             context.DrawTriangles(front, 6u, fillColor);
-            const Vector3 back[6] = {bl, tr, br, bl, tl, tr};
+            const GizmoPoint back[6] = {bl, tr, br, bl, tl, tr};
             context.DrawTriangles(back, 6u, fillColor);
 
             // Edges as lines, more opaque than the fill.
@@ -697,8 +539,8 @@ void TransformTranslateGizmo::Render(GizmoRenderContext& context)
     for (std::uint32_t axis = 0; axis < axisCount; ++axis)
     {
         const Color& color = *axisColors[axis];
-        const Vector3 shaftEnd = origin + axisDirs[axis] * shaftLength;
-        const Vector3 tip = origin + axisDirs[axis] * axisLength;
+        const GizmoPoint shaftEnd = origin + axisDirs[axis] * shaftLength;
+        const GizmoPoint tip = origin + axisDirs[axis] * axisLength;
 
         if (!lineOnlyMode)
         {
@@ -730,8 +572,11 @@ void TransformTranslateGizmo::Render(GizmoRenderContext& context)
     }
 }
 
-GizmoHitResult TransformTranslateGizmo::HitTest(const GizmoRay& ray)
+GizmoHitResult TransformTranslateGizmo::HitTest(const ScenePointerEvent& event)
 {
+    const GizmoRay& ray = event.AnchorRay;
+    // The pivot as an offset from the anchor of the pointer event, the frame of its AnchorRay.
+    const Vector3 pivot = m_Pivot - event.Anchor;
     GizmoHitResult result{};
 
     if (!m_Owner)
@@ -748,7 +593,7 @@ GizmoHitResult TransformTranslateGizmo::HitTest(const GizmoRay& ray)
     float axisLength = m_AxisLength;
     if (m_Owner->GetConstantScreenSize())
     {
-        const float distance = ComputeEffectiveGizmoDistance(m_Owner, m_Pivot, ray.origin);
+        const float distance = ComputeEffectiveGizmoDistance(m_Owner, ray.origin - pivot);
         const float gizmoScale = m_Owner->GetTranslateGizmoScale();
         axisLength = std::max(0.1f, distance * kTranslateScreenBase * gizmoScale);
     }
@@ -759,7 +604,7 @@ GizmoHitResult TransformTranslateGizmo::HitTest(const GizmoRay& ray)
     GizmoAxisDirections axisDirs = kWorldAxisDirections;
     m_Owner->GetAxisDirections(axisDirs);
 
-    const Vector3 origin = m_Pivot;
+    const Vector3 origin = pivot;
 
     bool hasHit = false;
     GizmoHit bestHit = {};
@@ -931,6 +776,8 @@ GizmoHitResult TransformTranslateGizmo::HitTest(const GizmoRay& ray)
 bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
                                                  const GizmoHit& hit)
 {
+    // The pivot as an offset from the anchor of the pointer event, the frame of its AnchorRay.
+    const Vector3 pivot = m_Pivot - event.Anchor;
     if (!m_Owner)
     {
         return false;
@@ -962,14 +809,14 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             GizmoAxisDirections axisDirs = kWorldAxisDirections;
             m_Owner->GetAxisDirections(axisDirs);
 
-            m_DragOrigin = m_Pivot;
+            m_DragOrigin = pivot;
             m_DragAxis = axisDirs[axis];
 
             float rayT = 0.0f;
             float lineT = 0.0f;
             Vector3 onAxis;
 
-            if (!ProjectRayOntoLine(event.ray, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
+            if (!ProjectRayOntoLine(event.AnchorRay, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
             {
                 return false;
             }
@@ -1012,7 +859,7 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
 
             float rayT = 0.0f;
             Vector3 hitPoint;
-            if (!Mathematics::IntersectRayPlane(event.ray, m_Pivot, normal, rayT, hitPoint))
+            if (!Mathematics::IntersectRayPlane(event.AnchorRay, pivot, normal, rayT, hitPoint))
             {
                 return false;
             }
@@ -1024,7 +871,7 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             m_IsDragging = true;
             m_DragKind = GizmoHitKind::Plane;
             m_ActivePlane = plane;
-            m_PlaneOrigin = m_Pivot;
+            m_PlaneOrigin = pivot;
             m_PlaneNormal = normal;
             m_LastPlanePoint = hitPoint;
             m_Owner->BeginTransformEdit("Transform Translate");
@@ -1047,7 +894,7 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             float lineT = 0.0f;
             Vector3 onAxis;
 
-            if (!ProjectRayOntoLine(event.ray, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
+            if (!ProjectRayOntoLine(event.AnchorRay, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
             {
                 return true; // keep ownership of drag even if projection fails
             }
@@ -1073,7 +920,7 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
         {
             float rayT = 0.0f;
             Vector3 hitPoint;
-            if (!Mathematics::IntersectRayPlane(event.ray, m_PlaneOrigin, m_PlaneNormal, rayT, hitPoint))
+            if (!Mathematics::IntersectRayPlane(event.AnchorRay, m_PlaneOrigin, m_PlaneNormal, rayT, hitPoint))
             {
                 return true; // nearly parallel; keep drag but do not move
             }
@@ -1114,7 +961,7 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
     return false;
 }
 
-void TransformRotateGizmo::SetPivot(const Vector3& position)
+void TransformRotateGizmo::SetPivot(const Mathematics::WorldPosition& position)
 {
     m_Pivot = position;
 }
@@ -1151,7 +998,7 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
     // full strength.
     GizmoDepthModeScope depthScope(context, GizmoDepthMode::Handle);
 
-    const Vector3 center = m_Pivot;
+    const GizmoPoint center = context.ToDrawFrame(m_Pivot);
 
     // Compute radius - use constant screen size if enabled
     float radius = m_Radius;
@@ -1160,7 +1007,7 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
     if (constantSize && context.HasCameraWorldPosition())
     {
         const float distance =
-            ComputeEffectiveGizmoDistance(m_Owner, m_Pivot, *context.GetCameraWorldPosition());
+            ComputeEffectiveGizmoDistance(m_Owner, context.ToDrawFrame(*context.GetCameraWorldPosition()) - center);
 
         const float gizmoScale = m_Owner->GetRotateGizmoScale();
         radius = std::max(0.2f, distance * kRotateScreenBase * gizmoScale);
@@ -1202,11 +1049,8 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
     // ring we draw it in full (the swept-sector feedback reads better against a
     // complete ring), so culling only applies to the idle/hover display.
     const bool hasCullCamPos = enhanced && context.HasCameraWorldPosition();
-    Vector3 cullCamPos;
-    if (hasCullCamPos)
-    {
-        cullCamPos = *context.GetCameraWorldPosition();
-    }
+    // The eye in the drawn frame; the center, and not read, without a cull camera.
+    const GizmoPoint cullCamPos = hasCullCamPos ? context.ToDrawFrame(*context.GetCameraWorldPosition()) : center;
 
     // Get axis directions from owner (world or local space).
     GizmoAxisDirections axisDirs = kWorldAxisDirections;
@@ -1258,8 +1102,8 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
                 if (Vector3::Dot(md, cdir) < -0.24f)
                     continue;
             }
-            const Vector3 p0 = center + (tangent * c0 + bitangent * s0) * circleRadius;
-            const Vector3 p1 = center + (tangent * c1 + bitangent * s1) * circleRadius;
+            const GizmoPoint p0 = center + (tangent * c0 + bitangent * s0) * circleRadius;
+            const GizmoPoint p1 = center + (tangent * c1 + bitangent * s1) * circleRadius;
             context.DrawColoredLine(p0, p1, color, lineWidth);
         }
     };
@@ -1351,7 +1195,7 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
             const float snapTotal = std::round(m_TotalAngleDelta / step) * step;
             endAngleForLine = m_StartAngle + snapTotal;
         }
-        const Vector3 currentEndPoint = computePointOnRing(endAngleForLine, endLineRadius);
+        const GizmoPoint currentEndPoint = computePointOnRing(endAngleForLine, endLineRadius);
         const Color endLineColor(1.0f, 1.0f, 1.0f, 1.0f);
         context.DrawColoredLine(center, currentEndPoint, endLineColor, rotateThickness);
 
@@ -1392,7 +1236,7 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
 
             // Start line: from center to the beginning of the sector, tinted
             // by the active axis colour.
-            const Vector3 startPoint = computePointOnRing(startAngle, arcRadius);
+            const GizmoPoint startPoint = computePointOnRing(startAngle, arcRadius);
             const Color startLineColor(activeColor.r * 0.9f, activeColor.g * 0.9f, activeColor.b * 0.9f, 1.0f);
             context.DrawColoredLine(center, startPoint, startLineColor, rotateThickness * 0.75f);
 
@@ -1407,14 +1251,14 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
                 float a0 = startAngle + signedDisplayed * t0;
                 float a1 = startAngle + signedDisplayed * t1;
 
-                const Vector3 p0 = computePointOnRing(a0, arcRadius);
-                const Vector3 p1 = computePointOnRing(a1, arcRadius);
+                const GizmoPoint p0 = computePointOnRing(a0, arcRadius);
+                const GizmoPoint p1 = computePointOnRing(a1, arcRadius);
 
                 // Front face triangle (center, p0, p1), then the back face for
                 // double-sided visibility.
-                const Vector3 front[3] = {center, p0, p1};
+                const GizmoPoint front[3] = {center, p0, p1};
                 context.DrawTriangles(front, 3u, fillColor);
-                const Vector3 back[3] = {center, p1, p0};
+                const GizmoPoint back[3] = {center, p1, p0};
                 context.DrawTriangles(back, 3u, fillColor);
             }
         }
@@ -1448,8 +1292,8 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
             while (u < outerGuideR - 1.0e-4f)
             {
                 const float u1 = std::min(u + dashLen, outerGuideR);
-                const Vector3 p0 = center + dir * u;
-                const Vector3 p1 = center + dir * u1;
+                const GizmoPoint p0 = center + dir * u;
+                const GizmoPoint p1 = center + dir * u1;
                 context.DrawColoredLine(p0, p1, color, thick);
                 u = u1 + gapLen;
             }
@@ -1472,8 +1316,8 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
                 const bool isHighlight = (highlightSpoke >= 0 && n == highlightSpoke);
                 if (isHighlight)
                 {
-                    const Vector3 p0 = center + dir * innerGuideR;
-                    const Vector3 p1 = center + dir * outerGuideR;
+                    const GizmoPoint p0 = center + dir * innerGuideR;
+                    const GizmoPoint p1 = center + dir * outerGuideR;
                     context.DrawColoredLine(p0, p1, snapHighlightColor, guideThickness * 2.0f);
                 }
                 else
@@ -1493,8 +1337,11 @@ void TransformRotateGizmo::Render(GizmoRenderContext& context)
     }
 }
 
-GizmoHitResult TransformRotateGizmo::HitTest(const GizmoRay& ray)
+GizmoHitResult TransformRotateGizmo::HitTest(const ScenePointerEvent& event)
 {
+    const GizmoRay& ray = event.AnchorRay;
+    // The pivot as an offset from the anchor of the pointer event, the frame of its AnchorRay.
+    const Vector3 pivot = m_Pivot - event.Anchor;
     GizmoHitResult result{};
 
     if (!m_Owner)
@@ -1507,13 +1354,13 @@ GizmoHitResult TransformRotateGizmo::HitTest(const GizmoRay& ray)
         return result;
     }
 
-    const Vector3& center = m_Pivot;
+    const Vector3& center = pivot;
 
     // Compute radius - use constant screen size if enabled (same logic as Render)
     float radius = m_Radius;
     if (m_Owner->GetConstantScreenSize())
     {
-        const float distance = ComputeEffectiveGizmoDistance(m_Owner, m_Pivot, ray.origin);
+        const float distance = ComputeEffectiveGizmoDistance(m_Owner, ray.origin - pivot);
         const float gizmoScale = m_Owner->GetRotateGizmoScale();
         radius = std::max(0.2f, distance * kRotateScreenBase * gizmoScale);
     }
@@ -1668,6 +1515,8 @@ GizmoHitResult TransformRotateGizmo::HitTest(const GizmoRay& ray)
 bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
                                               const GizmoHit& hit)
 {
+    // The pivot as an offset from the anchor of the pointer event, the frame of its AnchorRay.
+    const Vector3 pivot = m_Pivot - event.Anchor;
     if (!m_Owner)
     {
         return false;
@@ -1708,9 +1557,9 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             // Screen-space ring: rotate around the camera forward axis. The
             // (right, up) frame measures the angle directly in screen space, so
             // it is never edge-on and needs no fallback.
-            normal = event.cameraForward;
-            tangent = event.cameraRight;
-            bitangent = event.cameraUp;
+            normal = event.CameraForward;
+            tangent = event.CameraRight;
+            bitangent = event.CameraUp;
         }
         else
         {
@@ -1739,10 +1588,10 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             // bitangent=in-view-perp) frame; the Move handler then maps
             // perpendicular screen displacement linearly to angle.
             constexpr float kEdgeOnDragThreshold = 0.1f;
-            const float denom = Vector3::Dot(event.ray.direction, normal);
+            const float denom = Vector3::Dot(event.AnchorRay.direction, normal);
             if (std::abs(denom) < kEdgeOnDragThreshold)
             {
-                const Vector3& viewDir = event.ray.direction;
+                const Vector3& viewDir = event.AnchorRay.direction;
                 Vector3 silhouette = Vector3::Cross(normal, viewDir);
                 const float silLen = silhouette.Length();
                 if (silLen < 1e-5f)
@@ -1769,11 +1618,11 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
 
         // Intersection plane: the rotation plane for normal rings, or a
         // camera-facing plane for the edge-on fallback (-viewDir).
-        const Vector3 planeNormal = edgeOn ? (event.ray.direction * -1.0f) : normal;
+        const Vector3 planeNormal = edgeOn ? (event.AnchorRay.direction * -1.0f) : normal;
 
         float rayT = 0.0f;
         Vector3 hitPoint;
-        if (!Mathematics::IntersectRayPlane(event.ray, m_Pivot, planeNormal, rayT, hitPoint))
+        if (!Mathematics::IntersectRayPlane(event.AnchorRay, pivot, planeNormal, rayT, hitPoint))
         {
             return false;
         }
@@ -1782,7 +1631,7 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             return false;
         }
 
-        const Vector3 v = hitPoint - m_Pivot;
+        const Vector3 v = hitPoint - pivot;
         const float x = Vector3::Dot(v, tangent);
         const float y = Vector3::Dot(v, bitangent);
 
@@ -1790,7 +1639,7 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
         float dragRadius = m_Radius;
         if (m_Owner->GetConstantScreenSize())
         {
-            const float distance = ComputeEffectiveGizmoDistance(m_Owner, m_Pivot, event.ray.origin);
+            const float distance = ComputeEffectiveGizmoDistance(m_Owner, event.AnchorRay.origin - pivot);
             dragRadius = std::max(0.2f, distance * kRotateScreenBase * m_Owner->GetRotateGizmoScale());
         }
 
@@ -1835,7 +1684,7 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
 
         float rayT = 0.0f;
         Vector3 hitPoint;
-        if (!Mathematics::IntersectRayPlane(event.ray, m_Pivot, m_PlaneNormal, rayT, hitPoint))
+        if (!Mathematics::IntersectRayPlane(event.AnchorRay, pivot, m_PlaneNormal, rayT, hitPoint))
         {
             return true;
         }
@@ -1844,7 +1693,7 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             return true;
         }
 
-        const Vector3 v = hitPoint - m_Pivot;
+        const Vector3 v = hitPoint - pivot;
         const float x = Vector3::Dot(v, m_Tangent);
         const float y = Vector3::Dot(v, m_Bitangent);
 
@@ -1936,7 +1785,7 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
     return false;
 }
 
-void TransformScaleGizmo::SetPivot(const Vector3& position)
+void TransformScaleGizmo::SetPivot(const Mathematics::WorldPosition& position)
 {
     m_Pivot = position;
 }
@@ -1968,10 +1817,11 @@ void TransformScaleGizmo::Render(GizmoRenderContext& context)
     // Compute axis length - use constant screen size if enabled
     float axisLength = m_AxisLength;
     const bool constantSize = m_Owner && m_Owner->GetConstantScreenSize();
+    const GizmoPoint origin = context.ToDrawFrame(m_Pivot);
     if (constantSize && context.HasCameraWorldPosition())
     {
         const float distance =
-            ComputeEffectiveGizmoDistance(m_Owner, m_Pivot, *context.GetCameraWorldPosition());
+            ComputeEffectiveGizmoDistance(m_Owner, context.ToDrawFrame(*context.GetCameraWorldPosition()) - origin);
 
         const float gizmoScale = m_Owner->GetScaleGizmoScale();
         axisLength = std::max(0.1f, distance * kScaleScreenBase * gizmoScale);
@@ -2009,8 +1859,6 @@ void TransformScaleGizmo::Render(GizmoRenderContext& context)
     const Color& centerColor = centerHighlighted ? kUniformScaleHandleHighlightColor
                                                  : kUniformScaleHandleColor;
 
-    const Vector3 origin = m_Pivot;
-
     GizmoAxisDirections axisDirs = kWorldAxisDirections;
     if (m_Owner)
     {
@@ -2025,7 +1873,7 @@ void TransformScaleGizmo::Render(GizmoRenderContext& context)
     for (std::uint32_t axis = 0; axis < 3u; ++axis)
     {
         const Color& color = *axisColors[axis];
-        const Vector3 end = origin + axisDirs[axis] * axisLength;
+        const GizmoPoint end = origin + axisDirs[axis] * axisLength;
         context.DrawColoredLine(origin, end, color, axisLineWidth);
         context.DrawSolidOrientedBox(end, handleHalfExtents, axisDirs, color);
     }
@@ -2035,8 +1883,11 @@ void TransformScaleGizmo::Render(GizmoRenderContext& context)
     context.DrawSolidOrientedBox(origin, centerHalfExtents, axisDirs, centerColor);
 }
 
-GizmoHitResult TransformScaleGizmo::HitTest(const GizmoRay& ray)
+GizmoHitResult TransformScaleGizmo::HitTest(const ScenePointerEvent& event)
 {
+    const GizmoRay& ray = event.AnchorRay;
+    // The pivot as an offset from the anchor of the pointer event, the frame of its AnchorRay.
+    const Vector3 pivot = m_Pivot - event.Anchor;
     GizmoHitResult result{};
 
     if (!m_Owner)
@@ -2053,7 +1904,7 @@ GizmoHitResult TransformScaleGizmo::HitTest(const GizmoRay& ray)
     float axisLength = m_AxisLength;
     if (m_Owner->GetConstantScreenSize())
     {
-        const float distance = ComputeEffectiveGizmoDistance(m_Owner, m_Pivot, ray.origin);
+        const float distance = ComputeEffectiveGizmoDistance(m_Owner, ray.origin - pivot);
         const float gizmoScale = m_Owner->GetScaleGizmoScale();
         axisLength = std::max(0.1f, distance * kScaleScreenBase * gizmoScale);
     }
@@ -2061,7 +1912,7 @@ GizmoHitResult TransformScaleGizmo::HitTest(const GizmoRay& ray)
     const float handleSize = axisLength * kScaleHandleSizeFraction;
     const float centerSize = axisLength * kScaleCenterHandleSizeFraction;
 
-    const Vector3 origin = m_Pivot;
+    const Vector3 origin = pivot;
 
     GizmoAxisDirections axisDirs = kWorldAxisDirections;
     m_Owner->GetAxisDirections(axisDirs);
@@ -2165,6 +2016,8 @@ GizmoHitResult TransformScaleGizmo::HitTest(const GizmoRay& ray)
 bool TransformScaleGizmo::HandlePointerEvent(const ScenePointerEvent& event,
                                              const GizmoHit& hit)
 {
+    // The pivot as an offset from the anchor of the pointer event, the frame of its AnchorRay.
+    const Vector3 pivot = m_Pivot - event.Anchor;
     if (!m_Owner)
     {
         return false;
@@ -2201,7 +2054,7 @@ bool TransformScaleGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             // Axis scaling handle. Use the same axis directions as the gizmo
             // visuals so the drag direction matches the rendered scale handle.
             // Respects World/Local toggle.
-            m_DragOrigin = m_Pivot;
+            m_DragOrigin = pivot;
 
             GizmoAxisDirections axisDirs = kWorldAxisDirections;
             m_Owner->GetAxisDirections(axisDirs);
@@ -2217,7 +2070,7 @@ bool TransformScaleGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             float rayT = 0.0f;
             float lineT = 0.0f;
             Vector3 onAxis;
-            if (!ProjectRayOntoLine(event.ray, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
+            if (!ProjectRayOntoLine(event.AnchorRay, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
             {
                 m_IsDragging = false;
                 return false;
@@ -2258,7 +2111,7 @@ bool TransformScaleGizmo::HandlePointerEvent(const ScenePointerEvent& event,
             float rayT = 0.0f;
             float lineT = 0.0f;
             Vector3 onAxis;
-            if (!ProjectRayOntoLine(event.ray, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
+            if (!ProjectRayOntoLine(event.AnchorRay, m_DragOrigin, m_DragAxis, rayT, lineT, onAxis))
             {
                 return true;
             }
@@ -2364,7 +2217,7 @@ bool TransformScaleGizmo::HandlePointerEvent(const ScenePointerEvent& event,
 
 TransformTool::TransformTool(GameEngine::ECS::World& world) : m_World(&world)
 {
-    const Vector3 origin(0.0f, 0.0f, 0.0f);
+    const Mathematics::WorldPosition origin{};
     m_TranslateGizmo.SetPivot(origin);
     m_TranslateGizmo.SetAxisLength(kDefaultAxisLength);
     m_TranslateGizmo.SetOwner(this);
@@ -2503,7 +2356,7 @@ void TransformTool::OnPointerEvent(const ScenePointerEvent& event)
             continue;
         }
 
-        GizmoHitResult hitResult = gizmo->HitTest(event.ray);
+        GizmoHitResult hitResult = gizmo->HitTest(event);
         if (!hitResult.hit)
         {
             continue;
@@ -2567,11 +2420,11 @@ void TransformTool::OnPointerEvent(const ScenePointerEvent& event)
     m_HoverHit = newHoverHit;
 }
 
-void TransformTool::OnKeyEvent(const SceneKeyEvent& event)
+bool TransformTool::OnKeyEvent(const SceneKeyEvent& event)
 {
     // Toggle World/Local via the Shortcuts catalog binding.
     if (!event.pressed)
-        return;
+        return false;
 
     int mods = 0;
     if (event.shift)
@@ -2581,14 +2434,14 @@ void TransformTool::OnKeyEvent(const SceneKeyEvent& event)
     if (event.alt)
         mods |= Input::kModAlt;
 
-    if (Editor::MatchesCatalogShortcut("Transform Tool", "Toggle World/Local",
-                                       static_cast<int>(event.keyCode), mods))
-    {
-        if (m_AxisSpace == TransformAxisSpace::World)
-            SetAxisSpace(TransformAxisSpace::Local);
-        else
-            SetAxisSpace(TransformAxisSpace::World);
-    }
+    if (!Editor::MatchesCatalogShortcut("Transform Tool", "Toggle World/Local",
+                                        static_cast<int>(event.keyCode), mods))
+        return false;
+    if (m_AxisSpace == TransformAxisSpace::World)
+        SetAxisSpace(TransformAxisSpace::Local);
+    else
+        SetAxisSpace(TransformAxisSpace::World);
+    return true;
 }
 
 void TransformTool::GatherGizmos(GizmoCollector& collector)
@@ -2644,7 +2497,7 @@ void TransformTool::SetAxisSpace(TransformAxisSpace space)
         m_OnAxisSpaceChanged(m_AxisSpace);
 }
 
-void TransformTool::SetPivot(const Vector3& position)
+void TransformTool::SetPivot(const Mathematics::WorldPosition& position)
 {
     m_TranslateGizmo.SetPivot(position);
     m_RotateGizmo.SetPivot(position);
@@ -2657,6 +2510,11 @@ void TransformTool::ClearPivot()
     m_HasPivot = false;
 }
 
+Mathematics::WorldPosition TransformTool::PointerAnchor() const
+{
+    return m_PointerAnchorSource ? m_PointerAnchorSource() : Mathematics::WorldPosition{};
+}
+
 bool TransformTool::GetAxisDirections(GizmoAxisDirections& outAxisDirs) const
 {
     // Start from canonical world axes. This guarantees a sensible default
@@ -2664,7 +2522,7 @@ bool TransformTool::GetAxisDirections(GizmoAxisDirections& outAxisDirs) const
     outAxisDirs = kWorldAxisDirections;
 
     // - World  : canonical world basis.
-    // - Local  : axes rotated by the entity's world rotation.
+    // - Local  : axes rotated by the entity's chain rotation (ComputeChainRotation).
     // ApplyRotationDelta turns about the same axes, so a ring turns the target
     // about the axis it is drawn around.
     if (m_AxisSpace == TransformAxisSpace::World || !m_TargetEntity.IsValid())
@@ -2678,11 +2536,9 @@ bool TransformTool::GetAxisDirections(GizmoAxisDirections& outAxisDirs) const
         return false;
     }
 
-    // Use the same world TRS reconstruction as the gizmo application code so
-    // that the visual axes always match the transform being edited, even
+    // The same chain rotation as the gizmo edits, so the axes match the transform being edited, even
     // within the same frame.
-    TRS worldTrs = ComputeWorldTRSForEntity(world, m_TargetEntity);
-    Quaternion worldRot = worldTrs.rotation;
+    Quaternion worldRot = ComputeChainRotation(*world, m_TargetEntity);
     // FromTRS is LH: matrix * v == worldRot.Rotate(v). Gizmo axes follow that.
     Quaternion visualRot = worldRot;
     for (std::uint32_t axis = 0; axis < 3u; ++axis)
@@ -2810,14 +2666,15 @@ void TransformTool::RefreshPivotFromTargetEntity()
         return;
     }
 
-    Vector3 pivotWorld{};
-    if (!TryComputeEditorPivotForEntity(world, m_TargetEntity, pivotWorld))
+    const Mathematics::WorldPosition anchor = PointerAnchor();
+    Vector3 pivotOffset{};
+    if (!TryComputeEditorPivotForEntity(world, m_TargetEntity, anchor, pivotOffset))
     {
         ClearPivot();
         return;
     }
 
-    SetPivot(pivotWorld);
+    SetPivot(anchor + pivotOffset);
 }
 
 bool TransformTool::RefreshPivotFromExternalPointTarget()
@@ -2825,7 +2682,7 @@ bool TransformTool::RefreshPivotFromExternalPointTarget()
     if (!HasExternalPointTarget())
         return false;
 
-    Vector3 pivot(0.0f, 0.0f, 0.0f);
+    Mathematics::WorldPosition pivot{};
     if (!m_ExternalPointTarget.GetWorldPosition(pivot))
     {
         ClearExternalPointTarget();
@@ -2889,7 +2746,7 @@ void TransformTool::BeginTransformEdit(const char* name)
     EditorChangeNotifications* notifications = m_ChangeNotifications;
 
     UndoRedoService::SnapshotTarget target =
-        MultiEntityUndo::MakeComponentSnapshotTarget(world, targets, typeId, notifications, label);
+        MultiEntityUndo::MakeComponentSnapshotTarget(world, targets, typeId, notifications);
 
     if (!m_UndoRedo)
         return; // no undo service (a private preview world): edits apply directly
@@ -2953,6 +2810,8 @@ std::vector<GameEngine::ECS::EntityHandle> TransformTool::GetTransformEditTarget
 void TransformTool::ClearTransformDragBaselines()
 {
     m_TransformDragBaselines.clear();
+    m_DragTurn = Quaternion{};
+    m_DragScaleFactors = Vector3(1.0f, 1.0f, 1.0f);
 }
 
 void TransformTool::EnsureTransformDragBaselines(GameEngine::ECS::World* world)
@@ -2970,15 +2829,10 @@ void TransformTool::EnsureTransformDragBaselines(GameEngine::ECS::World* world)
 
         TransformDragBaseline base{};
         base.entity = entity;
-        base.localPos = t->GetPosition() - Mathematics::WorldPosition{};
-        base.localRot = t->GetRotation();
-        base.localScale = t->GetScale();
-
-        TRS worldTrs = ComputeWorldTRSForEntity(world, entity);
-        base.worldPos = worldTrs.position;
-        base.worldRot = worldTrs.rotation;
-        base.worldScale = worldTrs.scale;
-        GetParentWorldTRS(world, entity, base.parentPos, base.parentRot, base.parentScale);
+        base.localTransform = *t;
+        base.worldPose = ComputeWorldPose(*world, entity);
+        base.worldRot = ComputeChainRotation(*world, entity);
+        base.parentPose = ComputeParentWorldPose(*world, entity);
         m_TransformDragBaselines.push_back(base);
     }
 }
@@ -3005,41 +2859,54 @@ void TransformTool::ApplyTranslationDelta(const Vector3& deltaWorld)
         return;
     }
 
-    auto apply = [&]()
+    if (m_ActiveEdit)
     {
-        EnsureTransformDragBaselines(world);
-        if (m_TransformDragBaselines.empty())
-            return;
+        m_ActiveEdit.Preview([this, world, &deltaWorld]() { ApplyTranslationStep(world, deltaWorld); });
+    }
+    else
+    {
+        ApplyTranslationStep(world, deltaWorld);
+    }
+}
 
-        const TransformDragBaseline* primaryBase = nullptr;
-        for (const auto& base : m_TransformDragBaselines)
+void TransformTool::ApplyTranslationStep(GameEngine::ECS::World* world, const Vector3& deltaWorld)
+{
+    EnsureTransformDragBaselines(world);
+    if (m_TransformDragBaselines.empty())
+        return;
+
+    const TransformDragBaseline* primaryBase = nullptr;
+    for (const auto& base : m_TransformDragBaselines)
+    {
+        if (base.entity == m_TargetEntity)
         {
-            if (base.entity == m_TargetEntity)
-            {
-                primaryBase = &base;
-                break;
-            }
+            primaryBase = &base;
+            break;
         }
-        if (!primaryBase)
-            primaryBase = &m_TransformDragBaselines.front();
+    }
+    if (!primaryBase)
+        primaryBase = &m_TransformDragBaselines.front();
 
-        if (!m_TranslateCache.valid)
-        {
-            m_TranslateCache.startPivotWorld = m_HasPivot ? m_TranslateGizmo.GetPivot() : primaryBase->worldPos;
-        }
-        m_TranslateCache.valid = true;
-        m_TranslateCache.accumulatedWorldDelta = m_TranslateCache.accumulatedWorldDelta + deltaWorld;
+    if (!m_TranslateCache.valid)
+    {
+        m_TranslateCache.startPivotWorld =
+            m_HasPivot ? m_TranslateGizmo.GetPivot() : primaryBase->worldPose.GetPosition();
+    }
+    m_TranslateCache.valid = true;
+    m_TranslateCache.accumulatedWorldDelta = m_TranslateCache.accumulatedWorldDelta + deltaWorld;
 
-        Vector3 newWorldPos = primaryBase->worldPos + m_TranslateCache.accumulatedWorldDelta;
-        m_TranslateCache.worldPos = newWorldPos;
+    // The drag's float delta adds to the double start position, so a far entity moves by the delta exactly.
+    const Mathematics::WorldPosition& primaryStart = primaryBase->worldPose.Position;
+    Mathematics::WorldPosition newWorldPos = primaryStart + m_TranslateCache.accumulatedWorldDelta;
 
-        // Snap to grid when enabled.
-        if (m_SnapEnabled && m_SnapSize > 0.0f)
-        {
-            newWorldPos.x = std::round(newWorldPos.x / m_SnapSize) * m_SnapSize;
-            newWorldPos.y = std::round(newWorldPos.y / m_SnapSize) * m_SnapSize;
-            newWorldPos.z = std::round(newWorldPos.z / m_SnapSize) * m_SnapSize;
-        }
+    // Snap to grid when enabled.
+    if (m_SnapEnabled && m_SnapSize > 0.0f)
+    {
+        const float64 snap = m_SnapSize;
+        newWorldPos.X = std::round(newWorldPos.X / snap) * snap;
+        newWorldPos.Y = std::round(newWorldPos.Y / snap) * snap;
+        newWorldPos.Z = std::round(newWorldPos.Z / snap) * snap;
+    }
 
     const bool trace = IsFrameTraceEnabled();
     if (trace)
@@ -3049,58 +2916,46 @@ void TransformTool::ApplyTranslationDelta(const Vector3& deltaWorld)
             "[FrameTrace] frame={} phase=TransformTool.ApplyTranslationDelta worldPosBefore=({},{},{}) "
             "deltaWorld=({},{},{}) worldPosAfter=({},{},{})",
             gpuSceneFrameIndex,
-            m_TranslateCache.worldPos.x, m_TranslateCache.worldPos.y, m_TranslateCache.worldPos.z,
+            primaryStart.X, primaryStart.Y, primaryStart.Z,
             deltaWorld.x, deltaWorld.y, deltaWorld.z,
-            newWorldPos.x, newWorldPos.y, newWorldPos.z);
+            newWorldPos.X, newWorldPos.Y, newWorldPos.Z);
     }
 
-        const Vector3 appliedWorldDelta = newWorldPos - primaryBase->worldPos;
-        for (const auto& base : m_TransformDragBaselines)
+    // The gizmo pivot moves by this delta. Each entity's target adds the delta in double.
+    const Vector3 appliedWorldDelta = newWorldPos - primaryStart;
+    for (const auto& base : m_TransformDragBaselines)
+    {
+        WorldTransform target = base.worldPose;
+        target.Position = Editor::MoveWithPrimary(base.worldPose.Position, primaryStart, newWorldPos);
+
+        (void)Editor::TeleportPhysicsBody(world, base.entity, target.Position, base.worldRot);
+
+        // A move writes only the position, so the start basis stays as it is.
+        Transform updated = base.localTransform;
+        updated.Position = LocalPositionUnder(base.parentPose, target.Position);
         {
-            const Vector3 targetWorldPos = base.worldPos + appliedWorldDelta;
-            const Vector3 newLocalPos = ComputeLocalPositionFromWorld(targetWorldPos,
-                                                                      base.parentPos,
-                                                                      base.parentRot,
-                                                                      base.parentScale);
-
-            (void)Editor::TeleportPhysicsBody(world, base.entity, targetWorldPos, base.worldRot);
-
-            Transform updated = Transform::FromTRS(Mathematics::WorldPosition::FromVector3(newLocalPos),
-                                                   base.localRot, base.localScale);
-            {
-                GE_CPU_PROFILE_SCOPE("ECS.AddComponentImmediate.Transform");
-                world->AddComponentImmediate(base.entity, updated);
-            }
-            PreviewWorldTransform(world, base.entity, targetWorldPos, base.worldRot, base.worldScale);
+            GE_CPU_PROFILE_SCOPE("ECS.AddComponentImmediate.Transform");
+            world->AddComponentImmediate(base.entity, updated);
         }
-
-        // Keep all gizmo pivots in sync with the same world-space point that
-        // render gizmos use. For splines this is the first local control point
-        // transformed by the current WorldTransform preview, so the root gizmo
-        // and rendered curve cannot drift apart during a drag.
-        Vector3 newPivotWorld = m_TranslateCache.startPivotWorld + appliedWorldDelta;
-        const auto* splineAnchor = world->GetComponent<Components::SplineComponent>(m_TargetEntity);
-        const bool hasRenderedAnchor =
-            (splineAnchor && ECS::Entity(world, m_TargetEntity).IsEnabled<Components::SplineComponent>()) ||
-            world->GetComponent<Components::MeasureComponent>(m_TargetEntity) ||
-            world->GetComponent<LocalBounds>(m_TargetEntity);
-        Vector3 recomputedPivotWorld{};
-        if (hasRenderedAnchor && TryComputeEditorPivotForEntity(world, m_TargetEntity, recomputedPivotWorld))
-            newPivotWorld = recomputedPivotWorld;
-        m_TranslateGizmo.SetPivot(newPivotWorld);
-        m_RotateGizmo.SetPivot(newPivotWorld);
-        m_ScaleGizmo.SetPivot(newPivotWorld);
-        m_HasPivot = true;
-    };
-
-    if (m_ActiveEdit)
-    {
-        m_ActiveEdit.Preview(apply);
+        PreviewWorldTransform(world, base.entity, target);
     }
-    else
-    {
-        apply();
-    }
+
+    // The three gizmo pivots go to the point where the gizmos draw. For a spline, this is the first local control
+    // point through the WorldTransform preview, so the root gizmo and the drawn curve stay together during a drag.
+    Mathematics::WorldPosition newPivotWorld = m_TranslateCache.startPivotWorld + appliedWorldDelta;
+    const auto* splineAnchor = world->GetComponent<Components::SplineComponent>(m_TargetEntity);
+    const bool hasRenderedAnchor =
+        (splineAnchor && ECS::Entity(world, m_TargetEntity).IsEnabled<Components::SplineComponent>()) ||
+        world->GetComponent<Components::MeasureComponent>(m_TargetEntity) ||
+        world->GetComponent<LocalBounds>(m_TargetEntity);
+    const Mathematics::WorldPosition anchor = PointerAnchor();
+    Vector3 recomputedPivot{};
+    if (hasRenderedAnchor && TryComputeEditorPivotForEntity(world, m_TargetEntity, anchor, recomputedPivot))
+        newPivotWorld = anchor + recomputedPivot;
+    m_TranslateGizmo.SetPivot(newPivotWorld);
+    m_RotateGizmo.SetPivot(newPivotWorld);
+    m_ScaleGizmo.SetPivot(newPivotWorld);
+    m_HasPivot = true;
 }
 
 float TransformTool::GetRotateSnapIncrementRad() const
@@ -3134,7 +2989,7 @@ void TransformTool::ApplyRotationDelta(std::uint32_t axisIndex, float deltaRadia
         }
         // Local axis space: rotate around the entity's local axes, expressed in
         // world space via the current world rotation.
-        const Quaternion worldRot = ComputeWorldTRSForEntity(world, m_TargetEntity).rotation;
+        const Quaternion worldRot = ComputeChainRotation(*world, m_TargetEntity);
         const Vector3 worldAxis = worldRot.Rotate(worldIndexAxis);
         const float lenSq = worldAxis.LengthSquared();
         if (lenSq > 1.0e-8f)
@@ -3173,84 +3028,75 @@ void TransformTool::ApplyRotationDeltaWorldAxis(const Vector3& worldAxis, float 
         return;
     }
 
-    auto apply = [&]()
-    {
-        const std::vector<GameEngine::ECS::EntityHandle> targets = GetTransformEditTargets(world);
-        if (targets.empty())
-            return;
-
-        TRS worldTrs = ComputeWorldTRSForEntity(world, m_TargetEntity);
-        Vector3 pivotWorld = worldTrs.position;
-        const bool measurePivot =
-            TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, pivotWorld);
-
-        Quaternion deltaRot = Quaternion::FromAxisAngle(axis, deltaRadians);
-
-        for (const auto& entity : targets)
-        {
-            TRS entityWorldTrs = ComputeWorldTRSForEntity(world, entity);
-            Vector3 entityWorldPos = entityWorldTrs.position;
-            Quaternion entityWorldRot = entityWorldTrs.rotation;
-            Quaternion newWorldRot = (deltaRot * entityWorldRot).Normalized();
-
-            Vector3 parentPos;
-            Quaternion parentRot;
-            Vector3 parentScale{1.0f, 1.0f, 1.0f};
-            GetParentWorldTRS(world, entity, parentPos, parentRot, parentScale);
-
-            Vector3 newLocalPos = ComputeLocalPositionFromWorld(entityWorldPos,
-                                                                 parentPos,
-                                                                 parentRot,
-                                                                 parentScale);
-
-            if (auto* t = world->GetComponent<Transform>(entity))
-            {
-                Vector3 localScale = t->GetScale();
-                Quaternion parentInvRot = parentRot.Conjugated();
-                Quaternion localRot = (parentInvRot * newWorldRot).Normalized();
-
-                Transform updated =
-                    Transform::FromTRS(Mathematics::WorldPosition::FromVector3(newLocalPos), localRot, localScale);
-                {
-                    GE_CPU_PROFILE_SCOPE("ECS.AddComponentImmediate.Transform");
-                    world->AddComponentImmediate(entity, updated);
-                }
-            }
-
-            (void)Editor::TeleportPhysicsBody(world, entity, entityWorldPos, newWorldRot);
-        }
-
-        if (measurePivot)
-        {
-            Vector3 newMeasureCenter{};
-            if (TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, newMeasureCenter))
-            {
-                const Vector3 offset = pivotWorld - newMeasureCenter;
-                if (offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f)
-                {
-                    const TRS updatedTargetTrs = ComputeWorldTRSForEntity(world, m_TargetEntity);
-                    (void)MoveEntityWorldPositionPreservingRotationScale(
-                        world, m_TargetEntity, updatedTargetTrs.position + offset);
-                }
-            }
-        }
-
-        Vector3 updatedPivot = pivotWorld;
-        (void)TryComputeEditorPivotForEntity(world, m_TargetEntity, updatedPivot);
-        m_TranslateGizmo.SetPivot(updatedPivot);
-        m_RotateGizmo.SetPivot(updatedPivot);
-        m_ScaleGizmo.SetPivot(updatedPivot);
-        m_HasPivot = true;
-    };
-
     if (m_ActiveEdit)
     {
-        m_ActiveEdit.Preview(apply);
+        m_ActiveEdit.Preview([this, world, &axis, deltaRadians]() { ApplyRotationStep(world, axis, deltaRadians); });
     }
     else
     {
-        apply();
+        ApplyRotationStep(world, axis, deltaRadians);
     }
+}
+
+void TransformTool::ApplyRotationStep(GameEngine::ECS::World* world, const Vector3& axis, float deltaRadians)
+{
+    EnsureTransformDragBaselines(world);
+    if (m_TransformDragBaselines.empty())
+        return;
+
+    const Mathematics::WorldPosition anchor = PointerAnchor();
+    Vector3 pivotWorld = ComputeWorldPose(*world, m_TargetEntity).GetPosition() - anchor;
+    const bool measurePivot =
+        TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, anchor, pivotWorld);
+
+    // Each step turns the start basis by the whole turn of the drag, so the steps add no error.
+    m_DragTurn = (Quaternion::FromAxisAngle(axis, deltaRadians) * m_DragTurn).Normalized();
+
+    for (const auto& base : m_TransformDragBaselines)
+    {
+        const WorldTransform entityPose = ComputeWorldPose(*world, base.entity);
+        const Quaternion newWorldRot = (m_DragTurn * base.worldRot).Normalized();
+
+        // Each entity turns about its own origin, so its local position does not change. The turn goes into the
+        // frame of the parent's chain rotation and turns the whole start basis, so a shear or a mirror turns too.
+        if (auto* t = world->GetComponent<Transform>(base.entity))
+        {
+            const Parent* parent = world->GetComponent<Parent>(base.entity);
+            const Quaternion parentRot =
+                ComputeChainRotation(*world, parent ? parent->Entity : GameEngine::ECS::EntityHandle{});
+            const Quaternion localTurn = (parentRot.Conjugated() * m_DragTurn * parentRot).Normalized();
+
+            Transform updated = *t;
+            updated.Basis = TurnedBasis(localTurn, base.localTransform.Basis);
+            {
+                GE_CPU_PROFILE_SCOPE("ECS.AddComponentImmediate.Transform");
+                world->AddComponentImmediate(base.entity, updated);
+            }
+        }
+
+        (void)Editor::TeleportPhysicsBody(world, base.entity, entityPose.GetPosition(), newWorldRot);
+    }
+
+    if (measurePivot)
+    {
+        Vector3 newMeasureCenter{};
+        if (TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, anchor, newMeasureCenter))
+        {
+            const Vector3 offset = pivotWorld - newMeasureCenter;
+            if (offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f)
+            {
+                (void)MoveEntityWorldPositionPreservingRotationScale(
+                    world, m_TargetEntity, ComputeWorldPose(*world, m_TargetEntity).GetPosition() + offset);
+            }
+        }
+    }
+
+    Vector3 updatedPivot = pivotWorld;
+    (void)TryComputeEditorPivotForEntity(world, m_TargetEntity, anchor, updatedPivot);
+    m_TranslateGizmo.SetPivot(anchor + updatedPivot);
+    m_RotateGizmo.SetPivot(anchor + updatedPivot);
+    m_ScaleGizmo.SetPivot(anchor + updatedPivot);
+    m_HasPivot = true;
 }
 
 void TransformTool::ApplyScaleDelta(const Vector3& deltaScale)
@@ -3268,76 +3114,78 @@ void TransformTool::ApplyScaleDelta(const Vector3& deltaScale)
         return;
     }
 
-    auto apply = [&]()
-    {
-        const std::vector<GameEngine::ECS::EntityHandle> targets = GetTransformEditTargets(world);
-        if (targets.empty())
-            return;
-
-        Vector3 pivotWorld{};
-        const bool measurePivot =
-            TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, pivotWorld);
-
-        for (const auto& entity : targets)
-        {
-            auto* t = world->GetComponent<Transform>(entity);
-            if (!t)
-                continue;
-
-            const Mathematics::WorldPosition localPos = t->GetPosition();
-            Quaternion localRot = t->GetRotation();
-            Vector3 localScale = t->GetScale();
-
-            Vector3 newScale(
-                localScale.x * deltaScale.x,
-                localScale.y * deltaScale.y,
-                localScale.z * deltaScale.z);
-
-            Transform updated = Transform::FromTRS(localPos, localRot, newScale);
-            {
-                GE_CPU_PROFILE_SCOPE("ECS.AddComponentImmediate.Transform");
-                world->AddComponentImmediate(entity, updated);
-            }
-
-            if (auto* body = world->GetComponentForWrite<PhysicsBody>(entity))
-            {
-                body->initialized = false;
-                body->hasPrevPhysicsTransform = false;
-            }
-        }
-
-        if (measurePivot)
-        {
-            Vector3 newMeasureCenter{};
-            if (TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, newMeasureCenter))
-            {
-                const Vector3 offset = pivotWorld - newMeasureCenter;
-                if (offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f)
-                {
-                    const TRS updatedTargetTrs = ComputeWorldTRSForEntity(world, m_TargetEntity);
-                    (void)MoveEntityWorldPositionPreservingRotationScale(
-                        world, m_TargetEntity, updatedTargetTrs.position + offset);
-                }
-            }
-        }
-
-        Vector3 updatedPivot{};
-        if (!TryComputeEditorPivotForEntity(world, m_TargetEntity, updatedPivot))
-            updatedPivot = ComputeWorldTRSForEntity(world, m_TargetEntity).position;
-        m_TranslateGizmo.SetPivot(updatedPivot);
-        m_RotateGizmo.SetPivot(updatedPivot);
-        m_ScaleGizmo.SetPivot(updatedPivot);
-        m_HasPivot = true;
-    };
-
     if (m_ActiveEdit)
     {
-        m_ActiveEdit.Preview(apply);
+        m_ActiveEdit.Preview([this, world, &deltaScale]() { ApplyScaleStep(world, deltaScale); });
     }
     else
     {
-        apply();
+        ApplyScaleStep(world, deltaScale);
     }
+}
+
+void TransformTool::ApplyScaleStep(GameEngine::ECS::World* world, const Vector3& deltaScale)
+{
+    EnsureTransformDragBaselines(world);
+    if (m_TransformDragBaselines.empty())
+        return;
+
+    const Mathematics::WorldPosition anchor = PointerAnchor();
+    Vector3 pivotWorld{};
+    const bool measurePivot =
+        TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, anchor, pivotWorld);
+
+    // Each step scales the start basis by the whole factors of the drag, so the steps add no error.
+    m_DragScaleFactors = Vector3(m_DragScaleFactors.x * deltaScale.x, m_DragScaleFactors.y * deltaScale.y,
+                                 m_DragScaleFactors.z * deltaScale.z);
+
+    for (const auto& base : m_TransformDragBaselines)
+    {
+        auto* t = world->GetComponent<Transform>(base.entity);
+        if (!t)
+            continue;
+
+        // Handle k scales local column k in both axis spaces. The columns keep their directions, so a shear or a
+        // mirror stays.
+        const Vector3 startScale = base.localTransform.GetScale();
+        const Vector3 newScale(startScale.x * m_DragScaleFactors.x, startScale.y * m_DragScaleFactors.y,
+                               startScale.z * m_DragScaleFactors.z);
+
+        Transform updated = *t;
+        updated.Basis = Editor::BasisWithScale(base.localTransform.Basis, newScale);
+        {
+            GE_CPU_PROFILE_SCOPE("ECS.AddComponentImmediate.Transform");
+            world->AddComponentImmediate(base.entity, updated);
+        }
+
+        if (auto* body = world->GetComponentForWrite<PhysicsBody>(base.entity))
+        {
+            body->initialized = false;
+            body->hasPrevPhysicsTransform = false;
+        }
+    }
+
+    if (measurePivot)
+    {
+        Vector3 newMeasureCenter{};
+        if (TryComputeMeasureEndpointCenterForEntity(world, m_TargetEntity, anchor, newMeasureCenter))
+        {
+            const Vector3 offset = pivotWorld - newMeasureCenter;
+            if (offset.x != 0.0f || offset.y != 0.0f || offset.z != 0.0f)
+            {
+                (void)MoveEntityWorldPositionPreservingRotationScale(
+                    world, m_TargetEntity, ComputeWorldPose(*world, m_TargetEntity).GetPosition() + offset);
+            }
+        }
+    }
+
+    Vector3 updatedPivot{};
+    if (!TryComputeEditorPivotForEntity(world, m_TargetEntity, anchor, updatedPivot))
+        updatedPivot = ComputeWorldPose(*world, m_TargetEntity).GetPosition() - anchor;
+    m_TranslateGizmo.SetPivot(anchor + updatedPivot);
+    m_RotateGizmo.SetPivot(anchor + updatedPivot);
+    m_ScaleGizmo.SetPivot(anchor + updatedPivot);
+    m_HasPivot = true;
 }
 
 void TransformTool::PerformEntityPick(const ScenePointerEvent& event)
@@ -3346,7 +3194,7 @@ void TransformTool::PerformEntityPick(const ScenePointerEvent& event)
         m_ScenePick(event, /*clearOnMiss=*/true);
 }
 
-void TransformTool::UpdateGizmoSizeForCamera(const Vector3& cameraPos, float baseSizeMultiplier)
+void TransformTool::UpdateGizmoSizeForCamera(const Mathematics::WorldPosition& cameraPos, float baseSizeMultiplier)
 {
     if (!m_ConstantScreenSize || !m_HasPivot)
         return;
@@ -3371,13 +3219,13 @@ void TransformTool::BeginDirectEntityDragArm(const ScenePointerEvent& event)
     if (!m_HasPivot)
         return;
 
-    m_DirectDragPlaneOrigin = m_TranslateGizmo.GetPivot();
+    m_DirectDragPlaneOrigin = m_TranslateGizmo.GetPivot() - event.Anchor;
 
-    Vector3 normal = event.cameraForward;
+    Vector3 normal = event.CameraForward;
     float normalLenSq = Vector3::Dot(normal, normal);
     if (normalLenSq < 1.0e-8f)
     {
-        normal = Vector3(-event.ray.direction.x, -event.ray.direction.y, -event.ray.direction.z);
+        normal = Vector3(-event.AnchorRay.direction.x, -event.AnchorRay.direction.y, -event.AnchorRay.direction.z);
         normalLenSq = Vector3::Dot(normal, normal);
     }
     if (normalLenSq < 1.0e-8f)
@@ -3389,7 +3237,7 @@ void TransformTool::BeginDirectEntityDragArm(const ScenePointerEvent& event)
     float rayT = 0.0f;
     Vector3 hit;
     const bool hitInFront =
-        GameEngine::Mathematics::IntersectRayPlane(event.ray, m_DirectDragPlaneOrigin, m_DirectDragPlaneNormal,
+        GameEngine::Mathematics::IntersectRayPlane(event.AnchorRay, m_DirectDragPlaneOrigin, m_DirectDragPlaneNormal,
                                                    rayT, hit) &&
         rayT >= 0.0f;
     m_DirectDragLastPoint = hitInFront ? hit : m_DirectDragPlaneOrigin;
@@ -3407,7 +3255,7 @@ void TransformTool::UpdateDirectEntityDrag(const ScenePointerEvent& event)
 
     float rayT = 0.0f;
     Vector3 hit;
-    if (!GameEngine::Mathematics::IntersectRayPlane(event.ray, m_DirectDragPlaneOrigin, m_DirectDragPlaneNormal,
+    if (!GameEngine::Mathematics::IntersectRayPlane(event.AnchorRay, m_DirectDragPlaneOrigin, m_DirectDragPlaneNormal,
                                                     rayT, hit) ||
         rayT < 0.0f)
         return;
@@ -3476,13 +3324,14 @@ void TransformTool::BeginMarqueeArm(const ScenePointerEvent& event)
         m_MarqueeShape = (settings.GetMarqueeShape() == Editor::MarqueeShape::Lasso) ? 1 : 0;
     }
     m_LassoPoints.clear();
+    m_MarqueeGizmo.SetAnchor(event.Anchor);
 
     // Build a click plane perpendicular to the camera view forward so a
     // rectangle drawn in this plane's u/v basis projects as a screen-aligned
     // rectangle regardless of which off-center pixel the pointer sits on.
-    const Vector3& ro = event.ray.origin;
+    const Vector3& ro = event.AnchorRay.origin;
 
-    Vector3 fwd = event.cameraForward;
+    Vector3 fwd = event.CameraForward;
     const float fLenSq = Vector3::Dot(fwd, fwd);
     if (fLenSq < 1.0e-8f)
     {
@@ -3490,22 +3339,22 @@ void TransformTool::BeginMarqueeArm(const ScenePointerEvent& event)
         return;
     }
     fwd = fwd * (1.0f / std::sqrt(fLenSq));
-    Vector3 n = fwd * -1.0f;
+    Vector3 planeNormal = fwd * -1.0f;
 
     // Plane point: a fixed view-space depth in front of the camera.
     const Vector3 planePoint = ro + fwd * 50.0f;
 
     // Project the down pointer ray onto this plane to anchor the start.
     float rayT = 0.0f;
-    if (!Mathematics::IntersectRayPlane(event.ray, planePoint, n, rayT, m_MarqueeStart) || rayT < 0.0f)
+    if (!Mathematics::IntersectRayPlane(event.AnchorRay, planePoint, planeNormal, rayT, m_MarqueeStart) || rayT < 0.0f)
     {
         m_MarqueeArmed = false;
         return;
     }
     m_MarqueeCurrent = m_MarqueeStart;
 
-    BuildPlaneBasis(n, m_MarqueePlaneU, m_MarqueePlaneV);
-    m_MarqueePlaneNormal = n;
+    BuildPlaneBasis(planeNormal, m_MarqueePlaneU, m_MarqueePlaneV);
+    m_MarqueePlaneNormal = planeNormal;
 }
 
 void TransformTool::UpdateMarquee(const ScenePointerEvent& event)
@@ -3541,7 +3390,7 @@ void TransformTool::UpdateMarquee(const ScenePointerEvent& event)
     // corner in world space.
     float rayT = 0.0f;
     Vector3 hit;
-    if (!GameEngine::Mathematics::IntersectRayPlane(event.ray, m_MarqueeStart, m_MarqueePlaneNormal, rayT, hit) ||
+    if (!GameEngine::Mathematics::IntersectRayPlane(event.AnchorRay, m_MarqueeStart, m_MarqueePlaneNormal, rayT, hit) ||
         rayT < 0.0f)
         return;
     m_MarqueeCurrent = hit;
@@ -3608,7 +3457,7 @@ void TransformTool::CollectMarqueePicks(std::vector<GameEngine::ECS::EntityHandl
 
         const GameEngine::Mathematics::BoundingBox kDefault{};
         const auto box = (bounds ? bounds->Box : kDefault).TransformToAABB(
-            worldXf.ToMatrix4x4(worldXf.GetPosition() - Mathematics::WorldPosition{}).Data());
+            worldXf.ToMatrix4x4(worldXf.GetPosition() - ev.Anchor).Data());
 
         Mathematics::Vector2 corners[8];
         int   cornerCount = 0;
@@ -3620,7 +3469,7 @@ void TransformTool::CollectMarqueePicks(std::vector<GameEngine::ECS::EntityHandl
         for (const Vector3& corner : box.Corners())
         {
             Mathematics::Vector2 screen;
-            if (!ProjectWorldToView(ev, corner, screen))
+            if (!ProjectWorldToView(ev, ev.Anchor + corner, screen))
                 continue;
             corners[cornerCount] = screen;
             ++cornerCount;

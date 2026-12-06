@@ -1,0 +1,10 @@
+<!-- FarFormStatusView (Apps/Editor/Include/Inspectors/FarRepresentation/FarForm/FarFormStatusView.h): the notice that
+     gives the cause of a failure, and the atlas preview with its caption. The ids are the contract with
+     FarFormStatusView.cpp. -->
+<UIElement class="far-form-status inspector-columns">
+  <UIElement id="far-form-notice-slot" class="far-form-notice-slot" />
+  <UIElement id="far-form-preview-box" class="far-form-preview-box">
+    <UIElement id="far-form-preview" class="far-form-preview" />
+    <Label id="far-form-preview-caption" class="inspector-field-caption far-form-preview-caption" />
+  </UIElement>
+</UIElement>

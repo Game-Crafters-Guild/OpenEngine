@@ -1,6 +1,7 @@
 #include "StructParser.h"
 
 #include "Lexical.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <string>
@@ -312,7 +313,7 @@ bool HasTopLevelAssign(std::string_view s)
 // lone identifier ("Foo") before '{' with no preceding type is a nested type.
 bool LooksLikeMemberInitializer(std::string_view head)
 {
-    const std::string_view t = TrimView(head);
+    const std::string_view t = TrimAnyOfView(head, kWhiteSpace);
     if (t.empty())
         return false;
 
@@ -329,11 +330,11 @@ std::string StripAccessSpecifiers(std::string_view s)
     std::string_view t = s;
     while (true)
     {
-        const std::string_view trimmed = TrimView(t);
+        const std::string_view trimmed = TrimAnyOfView(t, kWhiteSpace);
         std::size_t len = 0;
         for (std::string_view specifier : {std::string_view("public"), std::string_view("private"), std::string_view("protected")})
         {
-            if (StartsWith(trimmed, specifier))
+            if (trimmed.starts_with(specifier))
             {
                 std::size_t k = specifier.size();
                 while (k < trimmed.size() && IsWhiteSpace(trimmed[k]))
@@ -347,7 +348,7 @@ std::string StripAccessSpecifiers(std::string_view s)
             break;
         t = trimmed.substr(len);
     }
-    return Trim(t);
+    return std::string(TrimAnyOfView(t, kWhiteSpace));
 }
 
 // ALL_CAPS with underscores/digits, length >= 4, at least one underscore, starting with a
@@ -395,16 +396,16 @@ std::optional<FieldDecl> ParseDeclarator(std::string_view chunk, const std::stri
 {
     outTypePrefix = knownType ? *knownType : "";
 
-    const std::string_view c = TrimView(chunk);
+    const std::string_view c = TrimAnyOfView(chunk, kWhiteSpace);
     if (c.empty())
         return std::nullopt;
 
     // Cut off the initializer at a top-level '='; an array '[' stays, it is part of the name.
     const std::size_t eq = IndexOfTopLevel(c, '=');
-    const std::string declPart = eq != kNoMatch ? Trim(c.substr(0, eq)) : std::string(c);
+    const std::string declPart = eq != kNoMatch ? std::string(TrimAnyOfView(c.substr(0, eq), kWhiteSpace)) : std::string(c);
 
     const std::size_t bracket = declPart.find('[');
-    const std::string beforeBracket = bracket != std::string::npos ? Trim(std::string_view(declPart).substr(0, bracket)) : declPart;
+    const std::string beforeBracket = bracket != std::string::npos ? std::string(TrimAnyOfView(std::string_view(declPart).substr(0, bracket), kWhiteSpace)) : declPart;
 
     // The name is the last identifier in beforeBracket; the type is everything before it.
     const std::vector<std::string> tokens = TokenizeDeclarator(beforeBracket);
@@ -412,14 +413,14 @@ std::optional<FieldDecl> ParseDeclarator(std::string_view chunk, const std::stri
         return std::nullopt;
 
     const std::string& name = tokens.back();
-    if (!IsIdentifier(name))
+    if (!IsAsciiIdentifier(name))
         return std::nullopt;
 
     if (!knownType)
     {
         const std::size_t nameIdx = beforeBracket.rfind(name);
         outTypePrefix = (nameIdx != std::string::npos && nameIdx > 0)
-                            ? Trim(std::string_view(beforeBracket).substr(0, nameIdx))
+                            ? std::string(TrimAnyOfView(std::string_view(beforeBracket).substr(0, nameIdx), kWhiteSpace))
                             : "";
         // A bare single token with no type ("Enabled" alone) is not a field.
         if (outTypePrefix.empty() && tokens.size() < 2)
@@ -446,10 +447,10 @@ std::optional<FieldDecl> ParseDeclarator(std::string_view chunk, const std::stri
     {
         const std::size_t close = declPart.rfind(']');
         if (close != std::string::npos && close > bracket)
-            arrayExtent = Trim(std::string_view(declPart).substr(bracket + 1, close - bracket - 1));
+            arrayExtent = std::string(TrimAnyOfView(std::string_view(declPart).substr(bracket + 1, close - bracket - 1), kWhiteSpace));
     }
 
-    return FieldDecl{Trim(effectiveType), name, declLine, endLine, arrayExtent};
+    return FieldDecl{std::string(TrimAnyOfView(effectiveType, kWhiteSpace)), name, declLine, endLine, arrayExtent};
 }
 
 // The initializer of one declarator as written: the text after a top-level '=', or a brace
@@ -457,9 +458,9 @@ std::optional<FieldDecl> ParseDeclarator(std::string_view chunk, const std::stri
 std::optional<std::string> InitializerText(std::string_view rawDeclarator)
 {
     if (const std::size_t eq = IndexOfTopLevel(rawDeclarator, '='); eq != kNoMatch)
-        return Trim(rawDeclarator.substr(eq + 1));
+        return std::string(TrimAnyOfView(rawDeclarator.substr(eq + 1), kWhiteSpace));
     if (const std::size_t brace = rawDeclarator.find('{'); brace != std::string_view::npos)
-        return Trim(rawDeclarator.substr(brace));
+        return std::string(TrimAnyOfView(rawDeclarator.substr(brace), kWhiteSpace));
     return std::nullopt;
 }
 
@@ -482,7 +483,7 @@ void ExtractDeclarators(std::string_view s, std::string_view raw, ParsedStruct& 
         return;
 
     // No type prefix means there was no real type.
-    if (TrimView(typePrefix).empty())
+    if (TrimAnyOfView(typePrefix, kWhiteSpace).empty())
         return;
 
     firstField->Initializer = initializerOf(0);
@@ -503,7 +504,7 @@ void ExtractDeclarators(std::string_view s, std::string_view raw, ParsedStruct& 
 // the statement's source text, initializers included.
 void ProcessStatement(std::string_view statement, std::string_view raw, ParsedStruct& ps, int startLine, int endLine)
 {
-    std::string s = Trim(statement);
+    std::string s(TrimAnyOfView(statement, kWhiteSpace));
     if (s.empty())
         return;
 
@@ -752,7 +753,7 @@ void ParseScope(std::string_view src, std::size_t start, std::size_t end, int de
                 }
                 ps.Namespace = qualified;
                 ps.DeclLine = LineNumberAt(src, p);
-                ps.Bases = Trim(bases);
+                ps.Bases = std::string(TrimAnyOfView(bases, kWhiteSpace));
                 ExtractFields(src, bodyOpen + 1, bodyClose, ps);
                 results.push_back(std::move(ps));
             }

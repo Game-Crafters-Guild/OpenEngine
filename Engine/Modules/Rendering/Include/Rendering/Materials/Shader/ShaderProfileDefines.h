@@ -35,10 +35,16 @@ void SetInterpolationFunctionsAvailable(bool available);
 bool AreClipDistancesAvailable();
 void SetClipDistancesAvailable(bool available);
 
+// Whether the device runs subgroup quad and ballot operations in fragment shaders. Device-wide, set like
+// the clip distances, off until a device says otherwise. Where it is on, the lanes of a pixel quad share
+// the soft shadow filter's blocker search.
+bool AreFragmentQuadOperationsAvailable();
+void SetFragmentQuadOperationsAvailable(bool available);
+
 // Sets every shader compile input a renderer profile decides (the compat profile, the interpolation
-// functions, the clip distances) together. The runtime passes the profile its device resolved; an
-// offline cook passes the profile of the device class it cooks for, so each cooked program carries the
-// defines that class's runtime composes and the runtime finds it under the same cache key.
+// functions, the clip distances, the fragment quad operations) together. The runtime passes the profile
+// its device resolved; an offline cook passes the profile of the device class it cooks for, so each cooked
+// program carries the defines that class's runtime composes and the runtime finds it under the same cache key.
 void ApplyShaderCompileProfile(const RendererProfile& profile);
 
 } // namespace Rendering

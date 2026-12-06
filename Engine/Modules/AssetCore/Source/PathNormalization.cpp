@@ -1,8 +1,12 @@
 #include "AssetCore/PathNormalization.h"
 
+#include "Types/PathUtils.h"
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <system_error>
+#include <type_traits>
 #include <vector>
 #include <utf8proc.h>
 
@@ -51,7 +55,61 @@ std::string Utf8NfcCasefold(std::string_view input)
 // part of the canonical form so cross-platform paths hash identically.
 void NormalizeSeparators(std::string& s)
 {
-    std::replace(s.begin(), s.end(), '\\', '/');
+    std::replace(s.begin(), s.end(), kWindowsPathSeparator, '/');
+}
+
+// The first code unit that is not ASCII. A key folds the units below it here and gives the rest to utf8proc.
+constexpr int kFirstNonAsciiUnit = 0x80;
+
+// Fold one ASCII unit of a key: a backslash becomes '/', and A to Z become lower case when `foldCase` is true.
+char FoldKeyUnit(char c, bool foldCase)
+{
+    if (c == kWindowsPathSeparator)
+        return '/';
+    if (foldCase && c >= 'A' && c <= 'Z')
+        return static_cast<char>(c + ('a' - 'A'));
+    return c;
+}
+
+// True when a path segment is a name: not empty, not "." and not "..".
+bool IsNameSegment(std::string_view segment)
+{
+    return !segment.empty() && segment != "." && segment != "..";
+}
+
+// The length of a drive such as "c:" at the start of a key. Windows reads it as a root name, so "c:./a" has a "."
+// segment there, which lexically_normal removes.
+constexpr size_t kDriveRootLength = 2;
+
+// True when `path` starts with a drive such as "c:".
+bool StartsWithDrive(std::string_view path)
+{
+    return path.size() >= kDriveRootLength && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':';
+}
+
+// True when `key`, with '/' separators, is ASCII and lexically normal on every platform, so lexically_normal() and
+// the UTF-8 round trip give it back unchanged. A drive, a '/', or both in that order can come first; each segment is
+// a name.
+bool IsNormalAsciiKey(std::string_view key)
+{
+    for (char unit : key)
+    {
+        if (static_cast<unsigned char>(unit) >= kFirstNonAsciiUnit)
+            return false;
+    }
+    if (StartsWithDrive(key))
+        key.remove_prefix(kDriveRootLength);
+    if (!key.empty() && key.front() == '/')
+        key.remove_prefix(1);
+    while (true)
+    {
+        const size_t separator = key.find('/');
+        if (!IsNameSegment(key.substr(0, separator)))
+            return false;
+        if (separator == std::string_view::npos)
+            return true;
+        key.remove_prefix(separator + 1);
+    }
 }
 
 // Case-fold + separator-normalize, without any lexical path processing.
@@ -72,22 +130,60 @@ std::string FoldAndNormalizeSeparators(std::string_view input)
     folded.reserve(input.size());
     for (char c : input)
     {
-        if (static_cast<unsigned char>(c) >= 0x80)
+        if (static_cast<unsigned char>(c) >= kFirstNonAsciiUnit)
         {
             folded = Utf8NfcCasefold(input);
             NormalizeSeparators(folded);
             return folded;
         }
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c + ('a' - 'A'));
-        else if (c == '\\')
-            c = '/';
-        folded.push_back(c);
+        folded.push_back(FoldKeyUnit(c, true));
     }
     return folded;
 }
 
+// The room of each stack key of the canonical relative path. A longer root or path takes the element walk.
+constexpr size_t kStackPathKeyLength = 512;
+
+// True when the normal ASCII key `path` is strictly inside the normal ASCII key `lowerCaseRoot`: the first units of
+// `path` in lower case are `lowerCaseRoot`, and a '/' comes after them.
+bool IsInsideNormalRoot(std::string_view lowerCaseRoot, std::string_view path)
+{
+    if (path.size() <= lowerCaseRoot.size() || path[lowerCaseRoot.size()] != '/')
+        return false;
+    for (size_t position = 0; position < lowerCaseRoot.size(); ++position)
+    {
+        if (FoldKeyUnit(path[position], true) != lowerCaseRoot[position])
+            return false;
+    }
+    return true;
+}
+
 } // namespace
+
+std::string_view TryWriteNormalPathKey(const std::filesystem::path& path, bool foldCase, std::span<char> buffer)
+{
+    using Unit = std::make_unsigned_t<std::filesystem::path::value_type>;
+    constexpr bool kBackslashSeparates = std::filesystem::path::preferred_separator == kWindowsPathSeparator;
+    const std::filesystem::path::string_type& native = path.native();
+    if (native.empty() || native.size() > buffer.size() || !path.is_absolute())
+        return {};
+    for (size_t position = 0; position < native.size(); ++position)
+    {
+        // The bound is checked on the whole unit, before it narrows to one byte.
+        const Unit unit = static_cast<Unit>(native[position]);
+        if (unit >= kFirstNonAsciiUnit)
+            return {};
+        const char narrowUnit = static_cast<char>(unit);
+        if constexpr (!kBackslashSeparates)
+        {
+            if (narrowUnit == kWindowsPathSeparator)
+                return {};
+        }
+        buffer[position] = FoldKeyUnit(narrowUnit, foldCase);
+    }
+    const std::string_view key(buffer.data(), native.size());
+    return IsNormalAsciiKey(key) ? key : std::string_view();
+}
 
 std::string CaseFoldUtf8(std::string_view utf8)
 {
@@ -99,22 +195,13 @@ std::string NormalizeForRegistryKey(std::string_view utf8Path)
     if (utf8Path.empty())
         return std::string();
 
-    const std::string folded = FoldAndNormalizeSeparators(utf8Path);
+    std::string folded = FoldAndNormalizeSeparators(utf8Path);
+    if (IsNormalAsciiKey(folded))
+        return folded;
 
-    // Apply lexically_normal via std::filesystem to collapse "." and ".." segments
-    // and redundant separators. UTF-8 must be preserved end-to-end:
-    //
-    //  - Construct from char8_t* (not narrow char*) so the path's internal
-    //    encoding goes through the standard UTF-8 → UTF-16 conversion on
-    //    Windows rather than being interpreted via the active code page.
-    //  - Read back via generic_u8string() (not generic_string()) so the wide
-    //    internal form is converted back to UTF-8, not narrow ACP. ACP would
-    //    throw on characters outside the host's code page (e.g. Cyrillic on a
-    //    Western-1252 host) — that would defeat the cross-platform guarantee.
-    const auto* u8data = reinterpret_cast<const char8_t*>(folded.data());
-    std::filesystem::path p(u8data, u8data + folded.size());
-    const std::u8string canonical = p.lexically_normal().generic_u8string();
-    return std::string(reinterpret_cast<const char*>(canonical.data()), canonical.size());
+    // lexically_normal collapses "." and ".." segments and redundant separators. The path is made from UTF-8 and read
+    // back as UTF-8, so the active code page of Windows does not change or refuse a name that is not ASCII.
+    return PathToUtf8(PathFromUtf8(folded).lexically_normal());
 }
 
 std::string NormalizeForRegistryKey(const std::filesystem::path& path)
@@ -122,11 +209,34 @@ std::string NormalizeForRegistryKey(const std::filesystem::path& path)
     if (path.empty())
         return std::string();
 
-    // generic_u8string returns UTF-8 with forward slashes. On Windows this
-    // crosses the wide-string boundary correctly; on POSIX it's a no-op.
+#if defined(_WIN32)
+    // generic_u8string converts the wide units to UTF-8 with '/' separators. PathToUtf8 would
+    // copy the result once more.
     const std::u8string u8 = path.generic_u8string();
-    std::string_view view(reinterpret_cast<const char*>(u8.data()), u8.size());
-    return NormalizeForRegistryKey(view);
+    return NormalizeForRegistryKey(std::string_view(reinterpret_cast<const char*>(u8.data()), u8.size()));
+#else
+    // The units of a path are its UTF-8 bytes, and the key reads them in place.
+    return NormalizeForRegistryKey(std::string_view(path.native()));
+#endif
+}
+
+std::filesystem::path NormalizeForRegistryMap(const std::filesystem::path& path)
+{
+    if constexpr (kDefaultVolumeLetterCase == PathLetterCase::Kept)
+        return path.lexically_normal();
+    else
+        return PathFromUtf8(NormalizeForRegistryKey(path));
+}
+
+std::filesystem::path NormalizePathForMap(const std::filesystem::path& path)
+{
+    if (path.empty())
+        return path;
+    if (path.is_absolute())
+        return NormalizeForRegistryMap(path);
+    std::error_code ec;
+    const std::filesystem::path absolute = std::filesystem::absolute(path, ec);
+    return NormalizeForRegistryMap(ec ? path : absolute);
 }
 
 std::filesystem::path NormalizeMountRoot(const std::filesystem::path& path)
@@ -160,7 +270,7 @@ std::string CanonicalizeStorePath(std::string s)
 {
     for (auto& c : s)
     {
-        if (c == '\\')
+        if (c == kWindowsPathSeparator)
             c = '/';
     }
     while (s.size() >= 2 && s[0] == '.' && s[1] == '/')
@@ -184,6 +294,20 @@ bool TryMakeCanonicalRelativePath(const std::filesystem::path& assetRoot,
     outCanonical.clear();
     if (assetRoot.empty() || assetPath.empty())
         return false;
+
+    // An absolute, ASCII, lexically normal root and path need no element walk: their elements are the segments of
+    // their keys. The result is the path's own tail after the root, and it is the only memory request.
+    std::array<char, kStackPathKeyLength> rootBuffer;
+    std::array<char, kStackPathKeyLength> pathBuffer;
+    const std::string_view rootKey = TryWriteNormalPathKey(assetRoot, true, rootBuffer);
+    const std::string_view pathKey = TryWriteNormalPathKey(assetPath, false, pathBuffer);
+    if (!rootKey.empty() && !pathKey.empty())
+    {
+        if (!IsInsideNormalRoot(rootKey, pathKey))
+            return false;
+        outCanonical.assign(pathKey.substr(rootKey.size() + 1));
+        return true;
+    }
 
     // Skip the fs::absolute syscall when the input is already absolute — source
     // roots always are, and so are the registry-normalized paths on the hot path.
@@ -247,10 +371,7 @@ bool IsAbsoluteStorePath(std::string_view canonicalPath)
         return false;
     if (canonicalPath.front() == '/')
         return true;
-    return canonicalPath.size() >= 3 &&
-           std::isalpha(static_cast<unsigned char>(canonicalPath[0])) &&
-           canonicalPath[1] == ':' &&
-           canonicalPath[2] == '/';
+    return StartsWithDrive(canonicalPath) && canonicalPath.substr(kDriveRootLength).starts_with('/');
 }
 
 } // namespace GameEngine::AssetPaths

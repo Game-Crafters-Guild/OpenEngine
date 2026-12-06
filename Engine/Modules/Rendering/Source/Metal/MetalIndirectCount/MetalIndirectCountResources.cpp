@@ -256,15 +256,20 @@ MTL::IndirectCommandBuffer* MetalIndirectCountResources::CreateCommandPage(uint3
     // Untracked: the translate kernel writes commands through a resource id,
     // which the hazard tracker never sees; the command lists order the writes
     // and the executions with fences instead.
-    MTL::IndirectCommandBuffer* page = m_Device->newIndirectCommandBuffer(
-        m_CommandPageDesc, commandCapacity,
-        MTL::ResourceStorageModePrivate | MTL::ResourceHazardTrackingModeUntracked);
+    MTL::IndirectCommandBuffer* page = nullptr;
+    if (m_CommandPagesMade.load(std::memory_order_relaxed) < m_CommandPageLimit.load(std::memory_order_relaxed))
+    {
+        page = m_Device->newIndirectCommandBuffer(m_CommandPageDesc, commandCapacity,
+                                                  MTL::ResourceStorageModePrivate |
+                                                      MTL::ResourceHazardTrackingModeUntracked);
+    }
     if (page == nullptr)
     {
         Logger::Log::Error("MetalIndirectCountResources: indirect command buffer allocation failed ({} commands)",
                            commandCapacity);
         return nullptr;
     }
+    m_CommandPagesMade.fetch_add(1, std::memory_order_relaxed);
     page->setLabel(NS::String::string("GE Indirect Count Commands", NS::UTF8StringEncoding));
     MakeResident(page);
     return page;
@@ -272,16 +277,26 @@ MTL::IndirectCommandBuffer* MetalIndirectCountResources::CreateCommandPage(uint3
 
 MTL::Buffer* MetalIndirectCountResources::CreateUploadPage(size_t bytes)
 {
-    MTL::Buffer* page =
-        m_Device->newBuffer(bytes, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
+    MTL::Buffer* page = nullptr;
+    if (m_UploadPagesMade.load(std::memory_order_relaxed) < m_UploadPageLimit.load(std::memory_order_relaxed))
+    {
+        page = m_Device->newBuffer(bytes, MTL::ResourceStorageModeShared | MTL::ResourceHazardTrackingModeUntracked);
+    }
     if (page == nullptr)
     {
         Logger::Log::Error("MetalIndirectCountResources: upload page allocation failed ({} bytes)", bytes);
         return nullptr;
     }
+    m_UploadPagesMade.fetch_add(1, std::memory_order_relaxed);
     page->setLabel(NS::String::string("GE Indirect Count Tables", NS::UTF8StringEncoding));
     MakeResident(page);
     return page;
+}
+
+void MetalIndirectCountResources::SetPageLimitsForTests(const PageLimits& limits)
+{
+    m_CommandPageLimit.store(limits.CommandPages, std::memory_order_relaxed);
+    m_UploadPageLimit.store(limits.UploadPages, std::memory_order_relaxed);
 }
 
 void MetalIndirectCountResources::MakeResident(const MTL::Allocation* allocation)

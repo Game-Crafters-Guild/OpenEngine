@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Terrain/TerrainTypes.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 
 #include <cstddef>
@@ -11,17 +12,19 @@
 namespace GameEngine::Terrain
 {
 
+class TerrainNoiseFrame;
 struct TerrainNoiseStack;
 
-/// The world-space base noise at one position, in [0, stack.BandTop()]: the stack's fractal value noise, which every
-/// world-space fill writes (FillRegionWithNoiseWorldSpace).
+/// The world-space base noise at `point` of `frame`, in [0, frame.Stack().BandTop()]: the stack's fractal value
+/// noise, which every world-space fill writes (FillRegionWithNoiseWorldSpace). Each octave reads the frame's
+/// anchor cells and the point without rounding their sum to 32 bits; x is world X, y is world Z.
 ///
 /// An octave whose lattice cell (1 / its frequency, in meters) is shorter than
 /// `minResolvedCellMeters` is replaced by its mean (0.5 of its amplitude) instead of being
 /// evaluated: the band limit a coarser lattice samples at (its cell at least twice the lattice
 /// spacing), which keeps the mean height of every level equal. 0 evaluates every octave, the
 /// full-detail value the fills write, bit for bit.
-float32 SampleWorldSpaceNoise(float32 worldX, float32 worldZ, const TerrainNoiseStack& stack,
+float32 SampleWorldSpaceNoise(const TerrainNoiseFrame& frame, Mathematics::Vector2 point,
                               float32 minResolvedCellMeters = 0.0f);
 
 /// A PNG heightmap's grid, from its header.
@@ -68,6 +71,9 @@ public:
 
     // Sample at normalized UV in [0,1]. Bilinear interpolation.
     float32 SampleBilinear(float32 u, float32 v) const;
+    // The bilinear sample at sample texelX plus fractionX along X and texelZ plus fractionZ along Z. Each
+    // tap clamps to the field, so a texel outside the field reads the edge sample.
+    float32 SampleBilinearTexel(int32 texelX, float32 fractionX, int32 texelZ, float32 fractionZ) const;
 
     // ---- Normal computation ----
 
@@ -128,10 +134,12 @@ public:
     /// Fills only the samples in [minX, maxX] x [minZ, maxZ] (inclusive, clamped) with
     /// SampleWorldSpaceNoise at each sample's world position, so a region fill is an exact
     /// subset of a full fill.
+    /// @param anchorX, anchorZ In meters: the origin of the frame that the field's origin is in. The noise
+    ///        reads the anchor and the sample position without rounding their sum. 0 for a field in world 32 bits.
     /// @param minResolvedCellMeters In meters: an octave whose cell is shorter is replaced by its
     ///        mean (SampleWorldSpaceNoise). 0 for a full-detail fill; twice the sample spacing for
     ///        a coarse field that must not alias.
-    void FillRegionWithNoiseWorldSpace(const TerrainNoiseStack& stack,
+    void FillRegionWithNoiseWorldSpace(const TerrainNoiseStack& stack, float32 anchorX, float32 anchorZ,
                                        float32 worldOriginX, float32 worldOriginZ,
                                        float32 worldSizeX, float32 worldSizeZ,
                                        int32 minX, int32 minZ, int32 maxX, int32 maxZ,

@@ -2,8 +2,8 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
-#include "Assets/ModelAsset.h"
 #include "Core/Engine.h"
+#include "Engine/Build/GameConfig.h"
 #include "Types/Fnv1a.h"
 
 #include <nlohmann/json.hpp>
@@ -38,8 +38,8 @@ bool ReadFbxMetaBool(const std::filesystem::path& assetPath, const char* key, bo
     return !(value == "0" || value == "false" || value == "False");
 }
 
-void ReadFbxMetaBakeRotation(const std::filesystem::path& assetPath, float out[3]) {
-    out[0] = out[1] = out[2] = 0.0f;
+void ReadFbxMetaBakeRotation(const std::filesystem::path& assetPath, Mathematics::Vector3& out) {
+    out = Mathematics::Vector3();
     if (assetPath.empty())
         return;
     AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
@@ -64,11 +64,7 @@ void ReadFbxMetaBakeRotation(const std::filesystem::path& assetPath, float out[3
             ++p;
     }
     if (n == 3)
-    {
-        out[0] = parsed[0];
-        out[1] = parsed[1];
-        out[2] = parsed[2];
-    }
+        out = Mathematics::Vector3(parsed[0], parsed[1], parsed[2]);
 }
 
 void ReadFbxMetaCsvBool3(const std::filesystem::path& assetPath, const char* key, bool out[3],
@@ -170,8 +166,7 @@ FbxLoaderOptions LoadProjectFbxLoaderOptions() {
     if (workspaceRoot.empty())
         return FbxLoaderOptions{};
 
-    const std::filesystem::path settingsPath =
-        (workspaceRoot / ".Editor" / "ProjectSettings.json").lexically_normal();
+    const std::filesystem::path settingsPath = ProjectSettingsFilePath(workspaceRoot);
 
     // A missing file stats with both sentinels distinct from any real file.
     constexpr int64_t kMissingStamp = -1;
@@ -236,26 +231,9 @@ FbxLoaderOptions ResolveFbxLoaderOptions(const std::filesystem::path& assetPath)
     // invert every FBX, including ones that already face +Z.
     ReadFbxMetaBakeRotation(assetPath, options.Axis.BakeRotationDeg);
     ReadFbxMetaBakeRotationAxes(assetPath, options.Axis.BakeRotationAxisEnabled);
-    EnsureFbxMirrorAxesMeta(assetPath);
     ReadFbxMetaCsvBool3(assetPath, FbxLoaderOptions::kMirrorAxesKey,
                         options.Axis.MirrorAxis, true, false, false);
     return options;
-}
-
-void EnsureFbxMirrorAxesMeta(const std::filesystem::path& assetPath)
-{
-    if (assetPath.empty())
-        return;
-    if (!ModelAsset::UsesAxisImportOptions(ModelAsset::FormatFromPath(assetPath)))
-        return;
-    AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
-    if (!assetManager)
-        return;
-    auto& registry = assetManager->GetRegistry();
-    std::string existing;
-    if (registry.TryGetMetaValue(assetPath, FbxLoaderOptions::kMirrorAxesKey, existing))
-        return;
-    registry.SetMetaValue(assetPath, FbxLoaderOptions::kMirrorAxesKey, "1,0,0");
 }
 
 uint64 HashFbxLoaderOptions(const FbxLoaderOptions& options) {
@@ -265,8 +243,7 @@ uint64 HashFbxLoaderOptions(const FbxLoaderOptions& options) {
     h = Hashing::Fnv1a64Value(h, static_cast<uint8>(options.AdjustPivots));
     h = Hashing::Fnv1a64Value(h, static_cast<uint8>(options.PreserveGeometryTransforms));
     h = Hashing::Fnv1a64Value(h, static_cast<uint8>(options.ImportEmbeddedTextures));
-    float bake[3];
-    options.Axis.EffectiveBakeRotationDeg(bake);
+    const Mathematics::Vector3 bake = options.Axis.EffectiveBakeRotationDeg();
     for (int i = 0; i < 3; ++i)
     {
         h = Hashing::Fnv1a64Value(h, static_cast<uint8>(options.Axis.BakeRotationAxisEnabled[i]));
@@ -279,7 +256,7 @@ uint64 HashFbxLoaderOptions(const FbxLoaderOptions& options) {
     h = Hashing::Fnv1a64Value(h, kFbxImportGeometryVersion);
     // Guarantee non-zero so the caller can use 0 as the "no parse options"
     // sentinel; only the (astronomically unlikely) hash-to-zero case is remapped.
-    return h ? h : 0x9E3779B97F4A7C15ull;
+    return h ? h : Hashing::kGoldenRatio64;
 }
 
 } // namespace GameEngine

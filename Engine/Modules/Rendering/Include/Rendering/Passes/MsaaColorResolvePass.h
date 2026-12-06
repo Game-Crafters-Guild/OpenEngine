@@ -24,4 +24,18 @@ RenderGraph::RGPass AddMsaaColorResolvePassRG(RenderGraph::RGFrame& frame, Rende
                                               RenderGraph::RGTexture resolved, RenderGraph::RGTexture bloomSampleDelta,
                                               const MsaaResolveViewBuffers& view, const char* passName);
 
+/// True when AddMsaaColorResolvePassRG can resolve a colour target of `colorFormat` and `colorSamples` into a
+/// target of `resolvedFormat` and `resolvedSamples`: the colour is multisampled, the target has one sample and the
+/// same format.
+constexpr bool CanResolveMsaaColor(TextureFormat colorFormat, uint32_t colorSamples, TextureFormat resolvedFormat,
+                                   uint32_t resolvedSamples)
+{
+    return colorSamples > 1u && resolvedSamples == 1u && colorFormat == resolvedFormat;
+}
+
+/// Asks the device for the pipeline that AddMsaaColorResolvePassRG binds for a resolve into a target of
+/// `resolvedFormat`, at the key of the pass's targets, so the pass's first record waits on no build.
+/// @param withBloomSampleDelta True when the pass also gets a bloomSampleDelta target of `resolvedFormat`.
+void RequestMsaaColorResolvePipeline(IDevice& device, TextureFormat resolvedFormat, bool withBloomSampleDelta);
+
 } // namespace GameEngine::Rendering::Passes

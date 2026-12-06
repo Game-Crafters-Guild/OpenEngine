@@ -73,3 +73,18 @@ TEST(RenderPipelineAsset, ReportsJsonParseErrors)
     EXPECT_FALSE(a.GetErrors().empty());
 }
 
+// The source hash is FNV-1a over the bytes of the text from the start value 1469598103934665603. The load sets it
+// before the parse, so a text that does not parse has one too.
+TEST(RenderPipelineAsset, SourceHashKeepsItsValues)
+{
+    RenderPipelineAsset a(GUID::Generate(), "Assets/RenderPipelines/Test.rendergraph");
+    EXPECT_TRUE(a.LoadFromData(Bytes(R"({"schemaVersion": 2, "passes": []})")));
+    EXPECT_EQ(a.GetSourceHash(), 13327149633241398611ull);
+
+    EXPECT_FALSE(a.LoadFromData(Bytes("{\"pipelineName\": \"caf\xc3\xa9\", \"x\": \"\xff\x80\"}")));
+    EXPECT_EQ(a.GetSourceHash(), 14269065977046992451ull) << "bytes over 127";
+
+    a.Unload();
+    EXPECT_EQ(a.GetSourceHash(), 0u);
+}
+

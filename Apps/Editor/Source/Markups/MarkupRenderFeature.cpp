@@ -1,14 +1,13 @@
 #include "Markups/MarkupRenderFeature.h"
 
 #include "ECS/World.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Markups/MarkupEditorBridge.h"
 #include "MarkupECS/MarkupRegionMesh.h"
 #include "Mathematics/Matrix4x4.h"
-#include "Mathematics/Vector4.h"
 #include "Rendering/Camera/CameraTypes.h"
-#include "Rendering/Common/Frustum.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/PassPhase.h"
@@ -20,6 +19,7 @@
 #include "SceneView/SceneViewGizmos.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <string>
 
@@ -37,14 +37,18 @@ constexpr uint32_t kCameraBinding = 5;
 // markup_glow's scene depth (the contact line): set 0, binding 1.
 constexpr uint32_t kSceneDepthBinding = 1;
 
-// markup_glow's push constants (Shaders/markup_glow.vert, .frag).
+// The GPU boundary: markup_glow's push constants (Shaders/markup_glow.vert, .frag), a mat4 and
+// three vec4. 112 bytes, under the 128 that every device gives.
 struct GlowPush
 {
-    float Model[16];
-    float Color[4];
-    float Rim[4];
+    Mathematics::Matrix4x4 Model;
+    ColorSRGB Color;
+    Mathematics::Vector4 Rim;
+    Mathematics::Vector4 Eye; // xyz = the eye relative to the render origin (CameraEyeRelativeToOrigin)
 };
-static_assert(sizeof(GlowPush) == 96, "GlowPush must match markup_glow's push constant block");
+static_assert(sizeof(GlowPush) == 112, "GlowPush must match markup_glow's push constant block");
+static_assert(offsetof(GlowPush, Color) == 64 && offsetof(GlowPush, Rim) == 80 && offsetof(GlowPush, Eye) == 96,
+              "GlowPush must match markup_glow's push constant block");
 
 // The stages of the glow package at `path` for `kind`; false when the package is missing (logged).
 bool LoadGlowShaderBytes(const char* path, ShaderSourceKind kind, std::vector<uint8_t>& outVs,
@@ -128,31 +132,36 @@ PipelineDesc BuildGlowPipelineDesc(const std::vector<uint8_t>& vs, const std::ve
     return desc;
 }
 
-// A region's draw: its display's mesh in world space, its rim along the top edge.
-MarkupRenderFeature::Draw MakeRegionDraw(const MarkupDrawItem& item)
+// Writes the place of `anchor` relative to `camera`'s render origin plus `frameOffset` into the
+// translation of `model`.
+void SetModelTranslation(Mathematics::Matrix4x4& model, const Rendering::CameraData& camera,
+                         const Mathematics::WorldPosition& anchor, const Mathematics::Vector3& frameOffset)
+{
+    const Mathematics::Vector3 translation = Engine::Renderer::ViewRelativePoint(camera, anchor) + frameOffset;
+    model[3] = glm::vec4(translation.x, translation.y, translation.z, 1.0f);
+}
+
+// A region's draw: its display's mesh placed in the render origin's frame, its rim along
+// the top edge.
+MarkupRenderFeature::Draw MakeRegionDraw(const MarkupDrawItem& item, const Rendering::CameraData& camera)
 {
     MarkupRenderFeature::Draw draw;
-    for (int axis = 0; axis < 4; ++axis)
-        draw.Model[axis * 5] = 1.0f;
-    const std::array<float32, 3> rgb = item.Hovered ? MarkupHoverRgb(item.Rgb) : item.Rgb;
-    draw.Color[0] = rgb[0];
-    draw.Color[1] = rgb[1];
-    draw.Color[2] = rgb[2];
-    draw.Color[3] = item.Hovered ? MarkupRenderFeature::kHoveredBodyAlpha : MarkupRenderFeature::kBodyAlpha;
-    draw.Rim[0] = MarkupRenderFeature::kRimPower;
-    draw.Rim[1] = item.Selected ? MarkupRenderFeature::kSelectedRimGain : 1.0f;
-    draw.Rim[2] = MarkupRenderFeature::kRimBudget;
-    draw.Rim[3] = 2.0f;
+    SetModelTranslation(draw.Model, camera, item.Volume.Anchor, Mathematics::Vector3(0.0f, 0.0f, 0.0f));
+    draw.Color = item.Hovered ? MarkupHoverColor(item.DisplayColor) : item.DisplayColor;
+    draw.Color.a = item.Hovered ? MarkupRenderFeature::kHoveredBodyAlpha : MarkupRenderFeature::kBodyAlpha;
+    draw.Rim = Mathematics::Vector4(MarkupRenderFeature::kRimPower,
+                                    item.Selected ? MarkupRenderFeature::kSelectedRimGain : 1.0f,
+                                    MarkupRenderFeature::kRimBudget, 2.0f);
     draw.VertexCount = static_cast<std::uint32_t>(item.Region->Mesh.Vertices.size());
     draw.Region = item.Region;
     draw.RegionEntity = item.Entity;
     return draw;
 }
 
-MarkupRenderFeature::Draw MakeDraw(const MarkupDrawItem& item)
+MarkupRenderFeature::Draw MakeDraw(const MarkupDrawItem& item, const Rendering::CameraData& camera)
 {
     if (item.Region)
-        return MakeRegionDraw(item);
+        return MakeRegionDraw(item, camera);
     MarkupRenderFeature::Draw draw;
     const MarkupWorldVolume& volume = item.Volume;
     // A mirrored transform (axes with a negative determinant) would wind every triangle
@@ -167,26 +176,17 @@ MarkupRenderFeature::Draw MakeDraw(const MarkupDrawItem& item)
         const float sign = axis == 2 ? handedness : 1.0f;
         const Mathematics::Vector3 column =
             volume.Axes[axis] * (volume.HalfExtents[static_cast<std::size_t>(axis)] * sign);
-        draw.Model[axis * 4 + 0] = column.x;
-        draw.Model[axis * 4 + 1] = column.y;
-        draw.Model[axis * 4 + 2] = column.z;
+        draw.Model[axis] = glm::vec4(column.x, column.y, column.z, 0.0f);
     }
-    draw.Model[12] = volume.Center.x;
-    draw.Model[13] = volume.Center.y;
-    draw.Model[14] = volume.Center.z;
-    draw.Model[15] = 1.0f;
+    SetModelTranslation(draw.Model, camera, volume.Anchor, volume.FrameCenter);
     // A hovered mark-up lifts its body, the same on a box and a sphere; a selected one reads by
     // its stronger rim (and the gizmo's doubled outline) at the resting body.
-    const std::array<float32, 3> rgb = item.Hovered ? MarkupHoverRgb(item.Rgb) : item.Rgb;
-    draw.Color[0] = rgb[0];
-    draw.Color[1] = rgb[1];
-    draw.Color[2] = rgb[2];
-    draw.Color[3] = item.Hovered ? MarkupRenderFeature::kHoveredBodyAlpha : MarkupRenderFeature::kBodyAlpha;
+    draw.Color = item.Hovered ? MarkupHoverColor(item.DisplayColor) : item.DisplayColor;
+    draw.Color.a = item.Hovered ? MarkupRenderFeature::kHoveredBodyAlpha : MarkupRenderFeature::kBodyAlpha;
     const bool sphere = volume.Shape == Components::MarkupVolumeShape::Sphere;
-    draw.Rim[0] = MarkupRenderFeature::kRimPower;
-    draw.Rim[1] = item.Selected ? MarkupRenderFeature::kSelectedRimGain : 1.0f;
-    draw.Rim[2] = MarkupRenderFeature::kRimBudget;
-    draw.Rim[3] = sphere ? 1.0f : 0.0f;
+    draw.Rim = Mathematics::Vector4(MarkupRenderFeature::kRimPower,
+                                    item.Selected ? MarkupRenderFeature::kSelectedRimGain : 1.0f,
+                                    MarkupRenderFeature::kRimBudget, sphere ? 1.0f : 0.0f);
     draw.VertexCount = sphere ? MarkupRenderFeature::kSphereVertexCount : MarkupRenderFeature::kBoxVertexCount;
     return draw;
 }
@@ -203,6 +203,7 @@ struct GlowPassRecord
     SamplerHandle SceneDepthSampler; // texelFetch ignores it; the combined binding needs one
     BufferHandle CameraBuffer;
     uint64_t CameraOffset = 0;
+    Mathematics::Vector3 Eye; // relative to the render origin
     std::vector<MarkupRenderFeature::Draw> Draws;
     uint32_t Width = 0;
     uint32_t Height = 0;
@@ -254,12 +255,9 @@ struct GlowPassRecord
             }
             if (mesh)
                 commands.SetVertexBuffer(draw.MeshBuffer, 0);
-            GlowPush push{};
-            std::copy(std::begin(draw.Model), std::end(draw.Model), push.Model);
-            std::copy(std::begin(draw.Color), std::end(draw.Color), push.Color);
-            std::copy(std::begin(draw.Rim), std::end(draw.Rim), push.Rim);
-            push.Color[3] *= dim;
-            push.Rim[2] *= dim;
+            GlowPush push{draw.Model, draw.Color, draw.Rim, Mathematics::Vector4(Eye.x, Eye.y, Eye.z, 0.0f)};
+            push.Color.a *= dim;
+            push.Rim.z *= dim;
             commands.SetPushConstants(push);
             commands.Draw(draw.VertexCount, 1u, mesh ? draw.FirstVertex : 0u, 0u);
         }
@@ -275,7 +273,8 @@ MarkupRenderFeature* MarkupRenderFeature::Ensure(Engine::Renderer::RenderService
     return &services.EnsureFeature<MarkupRenderFeature>();
 }
 
-void MarkupRenderFeature::BuildDraws(std::span<const MarkupDrawItem> items, std::size_t bodies, std::vector<Draw>& draws)
+void MarkupRenderFeature::BuildDraws(std::span<const MarkupDrawItem> items, std::size_t bodies,
+                                     const Rendering::CameraData& camera, std::vector<Draw>& draws)
 {
     draws.clear();
     m_Order.clear();
@@ -289,7 +288,7 @@ void MarkupRenderFeature::BuildDraws(std::span<const MarkupDrawItem> items, std:
     std::sort(m_Order.begin(), m_Order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     draws.reserve(m_Order.size());
     for (const auto& [distanceSq, index] : m_Order)
-        draws.push_back(MakeDraw(items[index]));
+        draws.push_back(MakeDraw(items[index], camera));
 }
 
 bool MarkupRenderFeature::EnsurePipelines(IDevice& device)
@@ -363,12 +362,10 @@ bool MarkupRenderFeature::DeclareView(RenderGraph::RGFrame& frame, RenderGraph::
     if (device)
         m_RegionBuffers.Collect(*device, frameNumber,
                                 (world.GetWorldId() << 32) ^ world.GetLifecycleResetGeneration());
-    const Mathematics::Vector3 cameraPos(camera.cameraPos.x, camera.cameraPos.y, camera.cameraPos.z);
-    Mathematics::Vector4 frustumPlanes[6];
-    ExtractFrustumPlanes(camera.viewProj, frustumPlanes);
-    m_Bodies = CollectMarkupDrawItems(world, bridge, bridge.GetHighlight(), cameraPos, frustumPlanes, frameNumber,
-                                      m_Items, m_ExcludedScratch);
-    BuildDraws(m_Items, m_Bodies, m_Draws);
+    const MarkupViewFrustum frustum = MarkupViewFrustumOf(camera);
+    m_Bodies = CollectMarkupDrawItems(world, bridge, bridge.GetHighlight(), Engine::Renderer::CameraEye(camera),
+                                      &frustum, frameNumber, m_Items, m_ExcludedScratch);
+    BuildDraws(m_Items, m_Bodies, camera, m_Draws);
     // The hand gate: no body in view, no pass.
     if (m_Draws.empty())
         return false;
@@ -403,6 +400,7 @@ bool MarkupRenderFeature::DeclareView(RenderGraph::RGFrame& frame, RenderGraph::
     record.Layout = m_GlowLayout;
     record.CameraBuffer = cameraAlloc.Buffer;
     record.CameraOffset = cameraAlloc.Offset;
+    record.Eye = Engine::Renderer::CameraEyeRelativeToOrigin(camera);
     record.Draws = m_Draws;
 
     TextureDesc target{};
@@ -446,7 +444,7 @@ bool MarkupRenderFeature::DeclareView(RenderGraph::RGFrame& frame, RenderGraph::
     compositePass.Name = "SV.MarkupGlow_Composite";
     compositePass.Phase = kOverlayPhase;
     compositePass.Pipeline = m_CompositePipeline;
-    compositePass.Layout = m_CompositeLayout;
+    compositePass.Layout = &m_CompositeLayout;
     compositePass.Textures = std::span(&glowInput, 1);
     compositePass.Target = output;
     compositePass.Ops.Load = RenderGraph::RGLoadOp::Load; // over the scene
@@ -480,7 +478,7 @@ bool MarkupRenderFeature::RegionBuffers::Place(IDevice& device, RenderGraph::RGF
         draw.FirstVertex = static_cast<std::uint32_t>(alloc.Offset / kRegionVertexStride);
         return true;
     }
-    Owned& owned = m_Owned.GetOrInsert(draw.RegionEntity.id);
+    Owned& owned = m_Owned.GetOrInsert(draw.RegionEntity);
     if (!owned.Buffer.IsValid() || owned.MeshRevision != display.MeshRevision)
     {
         if (owned.Buffer.IsValid())
@@ -506,7 +504,7 @@ void MarkupRenderFeature::RegionBuffers::Collect(IDevice& device, std::uint64_t 
 {
     const bool worldChanged = worldKey != m_WorldKey;
     m_WorldKey = worldKey;
-    m_Owned.EraseIf([&](std::uint32_t, const Owned& owned) {
+    m_Owned.EraseIf([&](ECS::EntityHandle, const Owned& owned) {
         if (!worldChanged &&
             frameNumber <= owned.LastUsedFrame + MarkupECS::MarkupRegionDisplayCache::kEvictAfterFrames)
             return false;

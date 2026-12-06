@@ -17,8 +17,8 @@ layout(set = 0, binding = 2) uniform sampler3D uDetailNoise;
 
 layout(set = 0, binding = 3, std140) uniform ViewParamsBlock
 {
-    // Full 464 B ViewParams block (ge_prevViewProj/ge_invView drive the
-    // temporal reprojection). Relative include path into the Rendering module.
+    // The whole ViewParams block: the march reads the relative frame (the eye
+    // and the render origin). Relative include path into the Rendering module.
 #define GE_VP_MAT4(name) mat4 name;
 #define GE_VP_VEC4(name) vec4 name;
 #include "../../Rendering/Shaders/Includes/view_params_fields.glsl"
@@ -26,6 +26,7 @@ layout(set = 0, binding = 3, std140) uniform ViewParamsBlock
 #undef GE_VP_MAT4
 } ViewParams;
 #include "../../Rendering/Shaders/Includes/reverse_z.glsl"
+#include "../../Rendering/Shaders/Includes/view_origin.glsl"
 
 layout(set = 0, binding = 4, std140) uniform CloudParamsBlock
 {
@@ -71,6 +72,14 @@ layout(set = 0, binding = 4, std140) uniform CloudParamsBlock
     float sunColorB;
     float sunIntensity;
     float historyWeight;
+    // The noise coordinates of this view's render origin, per noise volume, reduced to one tile in double on
+    // the CPU (FillVolumetricCloudsNoiseOrigin). Zero in sector (0,0,0).
+    float shapeOriginX;
+    float shapeOriginY;
+    float shapeOriginZ;
+    float detailOriginX;
+    float detailOriginY;
+    float detailOriginZ;
 } CloudParams;
 
 #if defined(GE_COMPAT_PROFILE)
@@ -112,6 +121,13 @@ const float kWorldWind = 1000.0;
 float Remap(float v, float minOld, float maxOld, float minNew, float maxNew)
 {
     return minNew + (v - minOld) * (maxNew - minNew) / (maxOld - minOld);
+}
+
+// Positions in this pass are relative to the view's render origin, the frame of ge_cameraPosRel. The floor of
+// the layer in that frame; in sector (0,0,0) it is the authored altitude, bit for bit.
+float CloudFloorRel()
+{
+    return CloudParams.altitude - GE_ViewOriginOf(ViewParams.ge_renderOrigin).y;
 }
 
 // The cloud volume is a vertical cylinder (a disc in XZ, a slab in Y) centered
@@ -185,28 +201,30 @@ float InterleavedGradientNoise(vec2 pixel)
 }
 
 
+// rayPos is relative to the render origin.
 float SampleDensity(vec3 rayPos)
 {
+    // Mirror of kVolumetricCloudsNoiseFrequency (VolumetricCloudsParamsUBO.h): noise tiles per meter at CloudScale 1.
     const float kBaseScale = 1.0 / 1000.0;
     const float kOffsetSpeed = 1.0 / 100.0;
 
     float thickness = max(CloudParams.thickness, 1.0);
     float radius = max(CloudParams.radius, 1.0);
-    vec2 centerXZ = ViewParams.ge_cameraPosWS.xz;
+    vec2 centerXZ = ViewParams.ge_cameraPosRel.xz;
 
     float time = pc.shaderAnimationTime * kUnityTimeXScale * CloudParams.timeScale;
-    // Sampled in WORLD space: the disc follows the viewer, the cloud shapes
-    // do not, so flying through the layer moves you past clouds instead of
+    // Anchored to the world: the relative position plus the noise coordinates of the render origin. The disc
+    // follows the viewer, the cloud shapes do not, so flying through the layer moves you past clouds instead of
     // dragging them along.
-    vec3 uvw = rayPos * kBaseScale * CloudParams.cloudScale;
     vec3 shapeOffset = vec3(CloudParams.shapeOffsetX, CloudParams.shapeOffsetY, CloudParams.shapeOffsetZ);
+    vec3 shapeOrigin = vec3(CloudParams.shapeOriginX, CloudParams.shapeOriginY, CloudParams.shapeOriginZ);
     // Wind is a WORLD-space drift (kWorldWind converts the animation clock to
     // world units) folded into the sample position at the same scale as the
     // position itself, so changing CloudScale resizes the clouds without also
     // changing how fast they travel.
     vec3 windShape = vec3(time, time * 0.1, time * 0.2) * CloudParams.baseSpeed * kWorldWind;
     vec3 shapeSamplePos = (rayPos + windShape) * kBaseScale * CloudParams.cloudScale +
-                          shapeOffset * kOffsetSpeed;
+                          shapeOffset * kOffsetSpeed + shapeOrigin;
 
     // Radial falloff toward the rim of the disc, over its outer fifth — the
     // round counterpart of upstream's fixed 50-unit box-edge fade, and what
@@ -216,7 +234,7 @@ float SampleDensity(vec3 rayPos)
 
     float gMin = 0.2;
     float gMax = 0.7;
-    float heightPercent = (rayPos.y - CloudParams.altitude) / thickness;
+    float heightPercent = (rayPos.y - CloudFloorRel()) / thickness;
     float heightGradient = clamp(Remap(heightPercent, 0.0, gMin, 0.0, 1.0), 0.0, 1.0) *
                            clamp(Remap(heightPercent, 1.0, gMax, 0.0, 1.0), 0.0, 1.0);
     heightGradient *= edgeWeight;
@@ -240,9 +258,10 @@ float SampleDensity(vec3 rayPos)
     {
         vec3 detailOffset = vec3(CloudParams.detailOffsetX, CloudParams.detailOffsetY, CloudParams.detailOffsetZ);
         vec3 windDetail = vec3(time * 0.4, -time, time * 0.1) * CloudParams.detailSpeed * kWorldWind;
+        vec3 detailOrigin = vec3(CloudParams.detailOriginX, CloudParams.detailOriginY, CloudParams.detailOriginZ);
         vec3 detailSamplePos = (rayPos + windDetail) * kBaseScale * CloudParams.cloudScale *
                                    CloudParams.detailNoiseScale +
-                               detailOffset * kOffsetSpeed;
+                               detailOffset * kOffsetSpeed + detailOrigin;
         vec3 detailNoise = textureLod(uDetailNoise, detailSamplePos, 0.0).rgb;
 #if defined(GE_COMPAT_PROFILE)
         for (int channel = 0; channel < 3; ++channel)
@@ -266,14 +285,15 @@ float SampleDensity(vec3 rayPos)
     return 0.0;
 }
 
-// Proportion of sunlight reaching the given point through the cloud volume.
+// Proportion of sunlight reaching the given point (relative to the render origin) through the cloud volume.
 float LightMarch(vec3 position, vec3 dirToLight)
 {
+    float floorRel = CloudFloorRel();
     float dstInsideVolume = RayCloudVolumeDst(position, dirToLight,
-                                              ViewParams.ge_cameraPosWS.xz,
+                                              ViewParams.ge_cameraPosRel.xz,
                                               max(CloudParams.radius, 1.0),
-                                              CloudParams.altitude,
-                                              CloudParams.altitude + max(CloudParams.thickness, 1.0)).y;
+                                              floorRel,
+                                              floorRel + max(CloudParams.thickness, 1.0)).y;
 
     int steps = max(CloudParams.numStepsLight, 1);
     float stepSize = dstInsideVolume / float(steps);
@@ -306,12 +326,13 @@ void main()
     float sceneDst = sky ? 1e12 : length(pV.xyz);
 
     vec3 viewDirV = normalize(pV.xyz);
-    vec3 rayDir = normalize(mat3(ViewParams.ge_invView) * viewDirV);
-    vec3 rayOrigin = ViewParams.ge_cameraPosWS.xyz;
+    vec3 rayDir = normalize(mat3(ViewParams.ge_invViewRel) * viewDirV);
+    vec3 rayOrigin = ViewParams.ge_cameraPosRel.xyz;
 
-    vec2 rayToVolume = RayCloudVolumeDst(rayOrigin, rayDir, ViewParams.ge_cameraPosWS.xz,
-                                         max(CloudParams.radius, 1.0), CloudParams.altitude,
-                                         CloudParams.altitude + max(CloudParams.thickness, 1.0));
+    float floorRel = CloudFloorRel();
+    vec2 rayToVolume = RayCloudVolumeDst(rayOrigin, rayDir, ViewParams.ge_cameraPosRel.xz,
+                                         max(CloudParams.radius, 1.0), floorRel,
+                                         floorRel + max(CloudParams.thickness, 1.0));
     float dstToVolume = rayToVolume.x;
     float dstInsideVolume = rayToVolume.y;
     vec3 entryPoint = rayOrigin + rayDir * dstToVolume;

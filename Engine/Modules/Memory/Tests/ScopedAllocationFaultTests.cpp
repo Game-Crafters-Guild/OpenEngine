@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <memory>
 #include <new>
 
 namespace
@@ -13,6 +14,7 @@ namespace
 using GameEngine::Memory::AllocationCountScope;
 using GameEngine::Memory::CountWindow;
 using GameEngine::Memory::Testing::FaultRepeat;
+using GameEngine::Memory::Testing::ObserveAllocation;
 using GameEngine::Memory::Testing::ScopedAllocationFault;
 
 constexpr std::size_t kMatchBytes = 48;
@@ -70,4 +72,23 @@ TEST(ScopedAllocationFaultTests, ADeniedNothrowAllocationReturnsNullAndIsNotCoun
 
     EXPECT_EQ(memory, nullptr);
     EXPECT_EQ(allocations.Count(), 0u);
+}
+
+// An allocation that a test makes only to meet a fault, and that nothing reads, meets the fault
+// when the test observes its block. Without the observation an optimizer can remove the
+// allocate and deallocate pair, and the fault never fires.
+TEST(ScopedAllocationFaultTests, AnObservedAllocationThatNothingReadsMeetsTheFault)
+{
+    std::allocator<std::byte> allocator;
+    ScopedAllocationFault fault{kMatchBytes, 1, FaultRepeat::Once};
+    try
+    {
+        std::byte* const block = allocator.allocate(kMatchBytes);
+        ObserveAllocation(block);
+        allocator.deallocate(block, kMatchBytes);
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    EXPECT_TRUE(fault.Fired());
 }

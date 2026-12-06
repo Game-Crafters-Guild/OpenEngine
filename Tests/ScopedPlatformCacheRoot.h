@@ -1,8 +1,7 @@
 #pragma once
-// Points the platform cache directory (VulkanPipelineCache::GetPlatformCacheDirectory and
-// whatever else keys off the same variable) at a scratch tree for the object's lifetime and
-// restores the variable afterwards, so a device under test never reads or writes the
-// user's real pipeline cache.
+// Points the user cache folder (ApplicationPaths::GetUserCacheDirectory, and so the Player's
+// pipeline cache folder) at a scratch tree for the object's lifetime and restores the variable
+// afterwards, so a device under test never reads or writes the user's real pipeline cache.
 
 #include "TestEnvVar.h"
 

@@ -97,41 +97,41 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_asset_status(uint32_t handle)
     return static_cast<int32_t>(status);
 }
 
-/// Instantiates a Ready model under `parent` (kInvalidEntity for a root); returns its root
-/// entity, which carries a LocalBounds enclosing the model, or kInvalidEntity.
-EMSCRIPTEN_KEEPALIVE uint32_t ge_instantiate_model(uint32_t handle, uint32_t parentId)
+/// Instantiates a Ready model under `parent` (kNoEntity for a root); returns its root
+/// entity, which carries a LocalBounds enclosing the model, or kNoEntity.
+EMSCRIPTEN_KEEPALIVE uint64_t ge_instantiate_model(uint32_t handle, uint64_t parentId)
 {
     const AbiCallScope scope("ge_instantiate_model");
     if (scope.Refused())
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     if (RefuseWhileQueryRuns("ge_instantiate_model"))
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     constexpr const char* kCall = "ge_instantiate_model";
     ECS::World* world = WorldForCall(kCall);
     if (!world)
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     WebLibraryApplication* application = GetRunningApplication();
     Engine::Renderer::RenderServices* renderServices = application ? application->GetRenderServices() : nullptr;
     if (!renderServices)
     {
         SetLastError("{} needs the renderer that ge_create brings up.", kCall);
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     }
     ECS::EntityHandle parent;
-    if (parentId != ECS::kInvalidEntity && !ResolveEntity(*world, parentId, kCall, parent))
-        return ECS::kInvalidEntity;
+    if (parentId != kNoEntity && !ResolveEntity(*world, parentId, kCall, parent))
+        return kNoEntity;
 
     GUID guid;
     const SharedPtr<Asset> asset = g_Loads.GetAsset(handle, guid);
     if (!asset)
     {
         SetLastError("{}: load {} is not Ready; poll ge_asset_status until it is.", kCall, handle);
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     }
     if (asset->GetType() != AssetType::Model)
     {
         SetLastError("{}: load {} is not a model; only glTF and GLB files instantiate.", kCall, handle);
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     }
     const auto& model = static_cast<const ModelAsset&>(*asset);
     const std::string rootName = std::filesystem::path(asset->GetPath()).stem().string();
@@ -141,11 +141,11 @@ EMSCRIPTEN_KEEPALIVE uint32_t ge_instantiate_model(uint32_t handle, uint32_t par
     {
         SetLastError("{}: the engine could not create the model's entities; the browser console has its log.",
                      kCall);
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     }
     if (parent.IsValid() && !SetEntityParent(*world, created.rootEntity, parent, kCall))
-        return ECS::kInvalidEntity;
-    return created.rootEntity.id;
+        return kNoEntity;
+    return created.rootEntity.Bits();
 }
 
 /// Sets the emission of an instantiated model's materials to `strength` times the brightness its

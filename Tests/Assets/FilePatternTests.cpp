@@ -10,9 +10,11 @@
 #include <functional>
 #include <future>
 #include <optional>
+#include <string>
 #include <thread>
 #include "Assets/FileWatchingService.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 using namespace GameEngine;
 
@@ -21,6 +23,8 @@ namespace
 constexpr auto kEventDeadline = std::chrono::seconds(10);
 // Lets the test thread enter a blocking call before another thread releases it.
 constexpr auto kGateDelay = std::chrono::milliseconds(200);
+// A directory name with a letter that no Windows single-byte code page holds, spelled by its code point.
+constexpr std::u8string_view kNameTheCodePageCannotHold = u8"folder_\u0D05";
 
 /// Rewrites @p file until @p done holds or kEventDeadline passes. One write can
 /// be lost to the watcher's arming window, so a single write would decide by luck.
@@ -82,6 +86,33 @@ TEST(FilePattern, RegexFilter)
     EXPECT_TRUE(pat.Matches(base / "Foo.dll"));
     EXPECT_FALSE(pat.Matches(base / "123.dll"));
     EXPECT_FALSE(pat.Matches(base / "Bar.pdb"));
+}
+
+// On Windows, path::string() converts through the active code page and throws for a name that the
+// code page cannot hold. A pattern reads names as UTF-8, so it matches a path under such a name.
+TEST(FilePattern, MatchesAPathUnderANameTheCodePageCannotHold)
+{
+    namespace fs = std::filesystem;
+    const fs::path base = fs::current_path() / "FilePatternTestRoot";
+    const fs::path named = base / fs::path(kNameTheCodePageCannotHold);
+
+    FilePattern pat(base, ".*", {".txt"}, true);
+
+    EXPECT_TRUE(pat.Matches(named / "a.txt"));
+    EXPECT_TRUE(pat.Matches(base / (fs::path(kNameTheCodePageCannotHold) += ".txt")));
+    EXPECT_FALSE(pat.Matches(named / "a.exe"));
+}
+
+// A name that starts with two dots is a name, not a step up to the parent, so the file is inside.
+TEST(FilePattern, MatchesAFileWhoseNameStartsWithTwoDots)
+{
+    namespace fs = std::filesystem;
+    const fs::path base = fs::current_path() / "FilePatternTestRoot";
+
+    FilePattern pat(base, ".*", {".txt"}, true);
+
+    EXPECT_TRUE(pat.Matches(base / "..probe.txt"));
+    EXPECT_FALSE(pat.Matches(base / ".." / "probe.txt"));
 }
 
 // The reason an empty directory is refused at Subscribe: relative-path
@@ -197,11 +228,12 @@ TEST(FileWatchingService, OneUnwatchableDirectoryDoesNotDisableTheRest)
     fs::remove_all(good, ec);
 }
 
-TEST(FileWatchingService, CaseVariantSubscriptionsShareSingleWatcherOnWindows)
+// The watcher keys fold letter case where the platform's default volume ignores it (Windows and macOS), so two
+// spellings of one folder share one watcher there.
+TEST(FileWatchingService, CaseVariantSubscriptionsShareSingleWatcherWhereTheDefaultVolumeIgnoresCase)
 {
-#ifndef _WIN32
-    GTEST_SKIP() << "Windows-only watcher key normalization behavior";
-#else
+    if (kDefaultVolumeLetterCase == PathLetterCase::Kept)
+        GTEST_SKIP() << "the platform's default volume tells letter cases apart, so the watcher keys keep them";
     namespace fs = std::filesystem;
 
     FileWatchingService& service = FileWatchingService::GetInstance();
@@ -233,7 +265,290 @@ TEST(FileWatchingService, CaseVariantSubscriptionsShareSingleWatcherOnWindows)
     EXPECT_EQ(after.TotalDirectories, before.TotalDirectories);
 
     fs::remove_all(root, ec);
+}
+
+// The service matches each change on the watch thread, and it keys a subscription and finds the watcher of
+// its ancestor by their paths. A name that the code page cannot hold must not stop these or end the process.
+TEST(FileWatchingService, AChangeUnderANameTheCodePageCannotHoldReachesItsSubscribers)
+{
+    namespace fs = std::filesystem;
+
+    FileWatchingService& service = FileWatchingService::GetInstance();
+    service.StopWatching();
+
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_filewatcher_codepage")};
+    const fs::path named = root.Path() / fs::path(kNameTheCodePageCannotHold);
+    ASSERT_TRUE(fs::create_directory(named));
+
+    std::atomic<int> rootCalls{0};
+    std::atomic<int> namedCalls{0};
+    {
+        const FileWatchSubscription rootSub = service.Subscribe(
+            FilePattern(root.Path(), ".*", {".txt"}, true), [&rootCalls](const FileChangeEvent&) { rootCalls.fetch_add(1); });
+        EXPECT_TRUE(service.StartWatching());
+        EXPECT_TRUE(RewriteUntil(named / "probe.txt", [&rootCalls] { return rootCalls.load() > 0; }))
+            << "the root's subscription heard no change in the named directory";
+
+        // The named directory is under the root, so its subscription uses the root's watcher.
+        const FileWatchSubscription namedSub = service.Subscribe(
+            FilePattern(named, ".*", {".txt"}, true), [&namedCalls](const FileChangeEvent&) { namedCalls.fetch_add(1); });
+        EXPECT_TRUE(RewriteUntil(named / "probe.txt", [&namedCalls] { return namedCalls.load() > 0; }))
+            << "the named directory's subscription heard no change";
+        service.StopWatching();
+    }
+}
+
+#ifdef _WIN32
+// The watch thread matches each change by its text, and a name that is not valid UTF-16 reaches that match.
+// The thread keeps running, and the subscriber gets the event under the name's native path.
+TEST(FileWatchingService, AChangeUnderANameThatIsNotValidUtf16ReachesItsSubscriber)
+{
+    namespace fs = std::filesystem;
+    constexpr wchar_t kHighSurrogate = 0xD83D;
+
+    FileWatchingService& service = FileWatchingService::GetInstance();
+    service.StopWatching();
+
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_filewatcher_utf16")};
+    std::wstring name = L"folder_";
+    name += kHighSurrogate;
+    const fs::path named = root.Path() / name;
+    ASSERT_TRUE(fs::create_directory(named));
+
+    std::atomic<bool> heardNamed{false};
+    {
+        const FileWatchSubscription rootSub = service.Subscribe(
+            FilePattern(root.Path(), ".*", {".txt"}, true), [&heardNamed, &named](const FileChangeEvent& event) {
+                if (event.Path.parent_path().filename() == named.filename())
+                    heardNamed.store(true);
+            });
+        EXPECT_TRUE(service.StartWatching());
+        EXPECT_TRUE(RewriteUntil(named / "probe.txt", [&heardNamed] { return heardNamed.load(); }))
+            << "the root's subscription heard no change in the folder under its native name";
+        service.StopWatching();
+    }
+}
+
+// Sibling folders that differ only in unpaired UTF-16 units (or U+FFFD) get distinct watcher keys,
+// do not cross-match each other's events, and do not falsely match as ancestors.
+TEST(FileWatchingService, SiblingFoldersDifferingOnlyInUnpairedUtf16UnitsGetSeparateWatchers)
+{
+    namespace fs = std::filesystem;
+    constexpr wchar_t kFirstHighSurrogate = 0xD800;
+    constexpr wchar_t kSecondHighSurrogate = 0xD801;
+    constexpr wchar_t kReplacementCharacter = 0xFFFD;
+
+    FileWatchingService& service = FileWatchingService::GetInstance();
+    service.StopWatching();
+    const auto before = service.GetStats();
+
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_filewatcher_utf16_siblings")};
+    std::wstring firstName = L"folder_";
+    firstName += kFirstHighSurrogate;
+    std::wstring firstUpperName = L"FOLDER_";
+    firstUpperName += kFirstHighSurrogate;
+    std::wstring secondName = L"folder_";
+    secondName += kSecondHighSurrogate;
+    std::wstring replacementName = L"folder_";
+    replacementName += kReplacementCharacter;
+
+    const fs::path firstDir = root.Path() / firstName;
+    const fs::path firstDirUpper = root.Path() / firstUpperName;
+    const fs::path secondDir = root.Path() / secondName;
+    const fs::path secondSubDir = secondDir / L"sub";
+    const fs::path replacementDir = root.Path() / replacementName;
+    ASSERT_TRUE(fs::create_directory(firstDir));
+    ASSERT_TRUE(fs::create_directories(secondSubDir));
+    ASSERT_TRUE(fs::create_directory(replacementDir));
+
+    // Pattern matching must keep each sibling isolated.
+    const FilePattern firstPattern(firstDir, ".*", {".txt"}, true);
+    const FilePattern secondPattern(secondDir, ".*", {".txt"}, true);
+    const FilePattern replacementPattern(replacementDir, ".*", {".txt"}, true);
+    EXPECT_TRUE(firstPattern.Matches(firstDir / "only_first.txt"));
+    EXPECT_FALSE(firstPattern.Matches(secondDir / "only_second.txt"));
+    EXPECT_FALSE(firstPattern.Matches(replacementDir / "only_replacement.txt"));
+    EXPECT_TRUE(secondPattern.Matches(secondDir / "only_second.txt"));
+    EXPECT_FALSE(secondPattern.Matches(firstDir / "only_first.txt"));
+    EXPECT_TRUE(replacementPattern.Matches(replacementDir / "only_replacement.txt"));
+    EXPECT_FALSE(replacementPattern.Matches(firstDir / "only_first.txt"));
+
+    // Ancestor reuse must not mistake a child of the second sibling for a child of the first,
+    // while case-variant spellings of the first sibling still share one watcher.
+    {
+        const FileWatchSubscription firstSub =
+            service.Subscribe(firstPattern, [](const FileChangeEvent&) {});
+        const FileWatchSubscription firstUpperSub =
+            service.Subscribe(FilePattern(firstDirUpper, ".*", {".txt"}, true), [](const FileChangeEvent&) {});
+        EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 1)
+            << "case variants of the same unpaired-surrogate folder must still share one watcher";
+
+        const FileWatchSubscription secondSubChild =
+            service.Subscribe(FilePattern(secondSubDir, ".*", {".txt"}, true), [](const FileChangeEvent&) {});
+        EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 2)
+            << "a subfolder of the second sibling must not reuse the first sibling's recursive watcher";
+    }
+    EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories);
+
+    // Live watching: each sibling gets its own watcher and receives only its own file changes.
+    std::atomic<bool> heardFirst{false};
+    std::atomic<bool> heardSecond{false};
+    std::atomic<bool> heardReplacement{false};
+    std::atomic<bool> wrongFirst{false};
+    std::atomic<bool> wrongSecond{false};
+    std::atomic<bool> wrongReplacement{false};
+    {
+        const FileWatchSubscription firstSub = service.Subscribe(
+            firstPattern,
+            [&heardFirst, &wrongFirst](const FileChangeEvent& event) {
+                if (event.Path.filename() == L"only_first.txt")
+                    heardFirst.store(true);
+                else
+                    wrongFirst.store(true);
+            });
+        const FileWatchSubscription secondSub = service.Subscribe(
+            secondPattern,
+            [&heardSecond, &wrongSecond](const FileChangeEvent& event) {
+                if (event.Path.filename() == L"only_second.txt")
+                    heardSecond.store(true);
+                else
+                    wrongSecond.store(true);
+            });
+        const FileWatchSubscription replacementSub = service.Subscribe(
+            replacementPattern,
+            [&heardReplacement, &wrongReplacement](const FileChangeEvent& event) {
+                if (event.Path.filename() == L"only_replacement.txt")
+                    heardReplacement.store(true);
+                else
+                    wrongReplacement.store(true);
+            });
+
+        const auto mid = service.GetStats();
+        EXPECT_EQ(mid.TotalSubscriptions, before.TotalSubscriptions + 3);
+        EXPECT_EQ(mid.TotalDirectories, before.TotalDirectories + 3)
+            << "each sibling folder must get its own directory watcher";
+
+        ASSERT_TRUE(service.StartWatching());
+        EXPECT_TRUE(RewriteUntil(secondDir / "only_second.txt", [&heardSecond] { return heardSecond.load(); }))
+            << "the second sibling's subscriber heard no change";
+        EXPECT_TRUE(RewriteUntil(firstDir / "only_first.txt", [&heardFirst] { return heardFirst.load(); }))
+            << "the first sibling's subscriber heard no change";
+        EXPECT_TRUE(RewriteUntil(replacementDir / "only_replacement.txt",
+                                 [&heardReplacement] { return heardReplacement.load(); }))
+            << "the replacement-character sibling's subscriber heard no change";
+
+        // Recursive consolidation under root merges all three watchers without breaking isolation.
+        const FileWatchSubscription rootSub =
+            service.Subscribe(FilePattern(root.Path(), ".*", {".txt"}, true), [](const FileChangeEvent&) {});
+        EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 1);
+
+        heardFirst.store(false);
+        heardSecond.store(false);
+        EXPECT_TRUE(RewriteUntil(firstDir / "only_first.txt", [&heardFirst] { return heardFirst.load(); }))
+            << "the first sibling stopped receiving changes after root consolidation";
+        EXPECT_TRUE(RewriteUntil(secondDir / "only_second.txt", [&heardSecond] { return heardSecond.load(); }))
+            << "the second sibling stopped receiving changes after root consolidation";
+
+        service.StopWatching();
+    }
+
+    EXPECT_FALSE(wrongFirst.load()) << "the first sibling's subscriber received another folder's event";
+    EXPECT_FALSE(wrongSecond.load()) << "the second sibling's subscriber received another folder's event";
+    EXPECT_FALSE(wrongReplacement.load()) << "the replacement-character subscriber received another folder's event";
+    EXPECT_EQ(service.GetStats().TotalSubscriptions, before.TotalSubscriptions);
+    EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories);
+}
+#else
+// Native paths whose names differ only in non-UTF-8 bytes (or U+FFFD) get distinct watcher keys,
+// keep pattern matching and ancestor checks isolated, and consolidate cleanly under their parent.
+TEST(FileWatchingService, SiblingFoldersWithDistinctNonUtf8NativeBytesGetSeparateWatchers)
+{
+    namespace fs = std::filesystem;
+
+    FileWatchingService& service = FileWatchingService::GetInstance();
+    service.StopWatching();
+    const auto before = service.GetStats();
+
+    const fs::path root = fs::current_path() / "ge_filewatcher_nonutf8_siblings";
+    const fs::path firstDir = root / std::string("folder_\x80");
+    const fs::path firstSubDir = firstDir / "sub";
+    const fs::path secondDir = root / std::string("folder_\x81");
+    const fs::path secondSubDir = secondDir / "sub";
+    const fs::path replacementDir = root / std::string("folder_\xEF\xBF\xBD");
+
+    const FilePattern firstPattern(firstDir, ".*", {".txt"}, true);
+    const FilePattern secondPattern(secondDir, ".*", {".txt"}, true);
+    const FilePattern replacementPattern(replacementDir, ".*", {".txt"}, true);
+    EXPECT_TRUE(firstPattern.Matches(firstDir / "probe.txt"));
+    EXPECT_FALSE(firstPattern.Matches(secondDir / "probe.txt"));
+    EXPECT_FALSE(firstPattern.Matches(replacementDir / "probe.txt"));
+    EXPECT_TRUE(secondPattern.Matches(secondDir / "probe.txt"));
+    EXPECT_FALSE(secondPattern.Matches(firstDir / "probe.txt"));
+    EXPECT_TRUE(replacementPattern.Matches(replacementDir / "probe.txt"));
+    EXPECT_FALSE(replacementPattern.Matches(firstDir / "probe.txt"));
+
+    {
+        const FileWatchSubscription firstSub = service.Subscribe(firstPattern, [](const FileChangeEvent&) {});
+        const FileWatchSubscription firstChildSub =
+            service.Subscribe(FilePattern(firstSubDir, ".*", {".txt"}, true), [](const FileChangeEvent&) {});
+        EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 1)
+            << "a subfolder of the first sibling should reuse the first sibling's recursive watcher";
+
+        const FileWatchSubscription secondChildSub =
+            service.Subscribe(FilePattern(secondSubDir, ".*", {".txt"}, true), [](const FileChangeEvent&) {});
+        EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 2)
+            << "a subfolder of the second sibling must not reuse the first sibling's recursive watcher";
+    }
+    EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories);
+
+    {
+        const FileWatchSubscription firstSub = service.Subscribe(firstPattern, [](const FileChangeEvent&) {});
+        const FileWatchSubscription secondSub = service.Subscribe(secondPattern, [](const FileChangeEvent&) {});
+        const FileWatchSubscription replacementSub =
+            service.Subscribe(replacementPattern, [](const FileChangeEvent&) {});
+
+        const auto mid = service.GetStats();
+        EXPECT_EQ(mid.TotalSubscriptions, before.TotalSubscriptions + 3);
+        EXPECT_EQ(mid.TotalDirectories, before.TotalDirectories + 3)
+            << "each sibling folder must get its own directory watcher";
+
+        const FileWatchSubscription rootSub =
+            service.Subscribe(FilePattern(root, ".*", {".txt"}, true), [](const FileChangeEvent&) {});
+        EXPECT_EQ(service.GetStats().TotalSubscriptions, before.TotalSubscriptions + 4);
+        EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 1)
+            << "a recursive parent subscription should consolidate all three sibling watchers";
+    }
+
+    const auto after = service.GetStats();
+    EXPECT_EQ(after.TotalSubscriptions, before.TotalSubscriptions);
+    EXPECT_EQ(after.TotalDirectories, before.TotalDirectories);
+}
 #endif
+
+// A directory whose name starts with two dots is inside its parent, so its subscription reuses the
+// watcher of a recursive subscription on the parent.
+TEST(FileWatchingService, ADirectoryWhoseNameStartsWithTwoDotsReusesItsParentsWatcher)
+{
+    namespace fs = std::filesystem;
+
+    FileWatchingService& service = FileWatchingService::GetInstance();
+    service.StopWatching();
+
+    const auto before = service.GetStats();
+
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_filewatcher_two_dots")};
+    const fs::path child = root.Path() / "..nested";
+    ASSERT_TRUE(fs::create_directory(child));
+
+    {
+        const FileWatchSubscription parentSub =
+            service.Subscribe(FilePattern(root.Path(), ".*", {}, true), [](const FileChangeEvent&) {});
+        const FileWatchSubscription childSub =
+            service.Subscribe(FilePattern(child, ".*", {}, true), [](const FileChangeEvent&) {});
+
+        EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 1)
+            << "the subscription on the child made a watcher of its own";
+    }
 }
 
 TEST(FileWatchingService, SubscribingUnderRecursiveAncestorReusesWatcher)
@@ -269,11 +584,37 @@ TEST(FileWatchingService, SubscribingUnderRecursiveAncestorReusesWatcher)
     fs::remove_all(root, ec);
 }
 
-TEST(FileWatchingService, MixedCaseAncestorReusesWatcherOnWindows)
+TEST(FileWatchingService, ARootWithATrailingSeparatorSharesTheWatcherOfTheSameRoot)
 {
-#ifndef _WIN32
-    GTEST_SKIP() << "Windows-only path case insensitivity";
-#else
+    namespace fs = std::filesystem;
+
+    FileWatchingService& service = FileWatchingService::GetInstance();
+    service.StopWatching();
+
+    const auto before = service.GetStats();
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_filewatcher_trailing_separator");
+    {
+        // Each watcher of a folder delivers every event, so two would report each change twice.
+        auto plain = service.Subscribe(FilePattern(root, ".*", {}, true), [](const FileChangeEvent&) {});
+        auto withSeparator =
+            service.Subscribe(FilePattern(root / "", ".*", {}, true), [](const FileChangeEvent&) {});
+
+        const auto mid = service.GetStats();
+        EXPECT_EQ(mid.TotalSubscriptions, before.TotalSubscriptions + 2);
+        EXPECT_EQ(mid.TotalDirectories, before.TotalDirectories + 1)
+            << "the root with a trailing separator got a second watcher";
+    }
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// Where the platform's default volume ignores letter case (Windows and macOS), a folder spelled with its ancestor in
+// another case is under that ancestor, so it reuses the ancestor's recursive watcher.
+TEST(FileWatchingService, MixedCaseAncestorReusesWatcherWhereTheDefaultVolumeIgnoresCase)
+{
+    if (kDefaultVolumeLetterCase == PathLetterCase::Kept)
+        GTEST_SKIP() << "the platform's default volume tells letter cases apart, so the ancestor is another folder";
     namespace fs = std::filesystem;
 
     FileWatchingService& service = FileWatchingService::GetInstance();
@@ -297,7 +638,7 @@ TEST(FileWatchingService, MixedCaseAncestorReusesWatcherOnWindows)
         auto subParent = service.Subscribe(FilePattern(rootUpper, ".*", {}, true),
                                            [](const FileChangeEvent&) {});
         // Child subscription with LOWERCASED ancestor portion.
-        // Windows treats these as the same tree; IsStrictAncestor must agree.
+        // The default volume treats these as the same tree; IsStrictAncestor must agree.
         auto subChild = service.Subscribe(FilePattern(rootLowerChild, ".*", {}, true),
                                           [](const FileChangeEvent&) {});
 
@@ -307,7 +648,6 @@ TEST(FileWatchingService, MixedCaseAncestorReusesWatcherOnWindows)
     }
 
     fs::remove_all(rootUpper, ec);
-#endif
 }
 
 TEST(FileWatchingService, RecursiveParentConsolidatesExistingDescendantWatchers)

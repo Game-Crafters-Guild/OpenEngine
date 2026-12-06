@@ -6,8 +6,10 @@
 #include "CBTTerrain/CBTLayout.h"      // kClassifyScreenSpace, kFocusRootAll
 #include "CBTTerrain/CBTSphereFaceMap.h" // SphereEditRegions (per-face dirty drain)
 #include "CBTTerrainECS/TerrainProvisioning.h" // ResolveTerrainMaxDepth (auto MaxDepth)
+#include "Components/Name.h"
 #include "Components/Terrain/Terrain.h"    // Components::Terrain (domain + tuning + handles)
 #include "Components/Terrain/TerrainPlanetRelief.h" // Components::TerrainPlanetRelief (base relief)
+#include "Components/Transform.h" // Components::WorldTransform (the planet's center)
 #include "Engine/Rendering/RenderServices.h"
 #include "Mathematics/Interpolation.h"
 #include "Terrain/TerrainTypes.h" // TerrainNeedsTiling (a tiled terrain keeps its lattice cap)
@@ -99,6 +101,7 @@ void CBTUpdateSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     GE_CPU_PROFILE_SCOPE("Terrain.CBTUpdateSystem");
     if (!m_RenderServices)
         return;
+    const TerrainECS::TerrainService::CallerScope caller(TerrainECS::TerrainService::TryGet(), "CBTUpdate");
 
     auto& feature = m_RenderServices->EnsureFeature<CBTRenderFeature>();
 
@@ -154,8 +157,9 @@ void CBTUpdateSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         if (auto* service = TerrainECS::TerrainService::TryGet())
         {
             const float32 texel = tuning.SamplesPerMeter > 0.0f ? 1.0f / tuning.SamplesPerMeter : 0.0f;
-            service->EnsurePlanetHeightLayerLoaded(currentPlanet.id,
-                                                   TerrainECS::PlanetFaceSamples(tuning.PlanetRadius, texel),
+            const auto* name = world.GetComponent<Components::Name>(currentPlanet);
+            service->EnsurePlanetHeightLayerLoaded(currentPlanet, name ? name->View() : std::string_view{},
+                                                   TerrainECS::PlanetFaceSamples(tuning.PlanetRadius, texel), texel,
                                                    tuning.HeightLayerGuid.ToGuid());
         }
 
@@ -209,8 +213,8 @@ void CBTUpdateSystem::Update(ECS::World& world, float32 /*deltaTime*/)
             {
                 auto* terrainFeature =
                     m_RenderServices->GetFeature<TerrainECS::TerrainRenderFeature>();
-                ConsumeUnifiedTiledDirtyRegion(terrainFeature, feature.GetUpdateRecordCount(),
-                                               tuning, classify);
+                ConsumeTiledHeightChanges(terrainFeature, feature.GetUpdateRecordCount(),
+                                          tuning, classify);
             }
             else
             {
@@ -220,7 +224,11 @@ void CBTUpdateSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     }
     domain.DomainMode = spherical ? CBTTerrain::kDomainSpherical : CBTTerrain::kDomainPlanar;
     domain.PlanetRadius = tuning.PlanetRadius;
-    domain.PlanetEntity = currentPlanet.id;
+    domain.PlanetEntity = currentPlanet;
+    // The planet's center is its entity's exact world position, as the query and the colliders read it.
+    if (currentPlanet.IsValid())
+        if (const auto* planetTransform = world.GetComponent<Components::WorldTransform>(currentPlanet))
+            domain.PlanetCenter = planetTransform->GetPosition();
     domain.ReliefAmplitude = relief.Amplitude;
     domain.ReliefFrequency = relief.Frequency;
     // Clamp octaves like MaxDepth: the count drives an unbounded per-vertex/per-pixel GPU loop,
@@ -415,10 +423,11 @@ void CBTUpdateSystem::ConsumeDirtyRegion(ECS::World& world, uint64 updateRecordC
     // reclassify without the pad. The log's Max is exclusive, so the raw upper edge is MaxX/W.
     const float invW = 1.0f / static_cast<float>(width);
     const float invH = 1.0f / static_cast<float>(height);
-    classify.DirtyMinU = Math::Clamp01((static_cast<float>(region.MinX) - 1.0f) * invW);
-    classify.DirtyMinV = Math::Clamp01((static_cast<float>(region.MinZ) - 1.0f) * invH);
-    classify.DirtyMaxU = Math::Clamp01((static_cast<float>(region.MaxX) + 1.0f) * invW);
-    classify.DirtyMaxV = Math::Clamp01((static_cast<float>(region.MaxZ) + 1.0f) * invH);
+    classify.TexelCells.Mark(Mathematics::Rect::FromEdges(
+        (static_cast<float>(region.MinX) - 1.0f) * invW,
+        (static_cast<float>(region.MinZ) - 1.0f) * invH,
+        (static_cast<float>(region.MaxX) + 1.0f) * invW,
+        (static_cast<float>(region.MaxZ) + 1.0f) * invH));
 
     // Mark the rect in-flight at the current heightfield version; do NOT commit the
     // cursor until a later frame confirms an update recorded it (above).
@@ -427,18 +436,17 @@ void CBTUpdateSystem::ConsumeDirtyRegion(ECS::World& world, uint64 updateRecordC
     cursor.InFlightRecordCount = updateRecordCount;
 }
 
-void CBTUpdateSystem::ConsumeUnifiedTiledDirtyRegion(TerrainECS::TerrainRenderFeature* feature,
-                                                     uint64 updateRecordCount,
-                                                     const Components::Terrain& tuning,
-                                                     CBTTerrain::CBTClassifyDesc& classify)
+void CBTUpdateSystem::ConsumeTiledHeightChanges(TerrainECS::TerrainRenderFeature* feature,
+                                                uint64 updateRecordCount,
+                                                const Components::Terrain& tuning,
+                                                CBTTerrain::CBTClassifyDesc& classify)
 {
     // The unified textures are keyed by the tiled terrain's GLOBAL GPU handle — the same
     // handle the region uploads (TerrainExtractionSystem) and BuildFrameParams' bound
     // heightmap use, so a rect drained here maps to exactly the texture VertexEval samples.
     auto* service = TerrainECS::TerrainService::TryGet();
 
-    float minU = 0.0f, minV = 0.0f, maxU = 0.0f, maxV = 0.0f;
-    bool taken = false;
+    CBTTerrain::HeightChangeSets taken;
     if (feature && service)
     {
         TerrainECS::TiledTerrainHandle tiledHandle{tuning.TiledTerrainHandle,
@@ -448,82 +456,43 @@ void CBTUpdateSystem::ConsumeUnifiedTiledDirtyRegion(TerrainECS::TerrainRenderFe
             TerrainECS::TerrainHandle globalGpuHandle{tiled->GlobalGpuHandleIndex,
                                                       tiled->GlobalGpuHandleGeneration};
             uint64 version = 0;
-            taken = feature->TakeUnifiedHeightDirtyRect(globalGpuHandle, minU, minV, maxU, maxV,
-                                                        version);
+            feature->TakeHeightChanges(globalGpuHandle, taken, version);
         }
     }
 
-    // Run the discipline even when nothing was drained (taken == false) so an
-    // unconfirmed pending rect from a prior frame re-arms or commits on schedule.
-    ConsumeUnifiedDirtyRect(taken, minU, minV, maxU, maxV, updateRecordCount, classify);
+    // Run the discipline even when nothing was drained so unconfirmed pending changes
+    // from a prior frame re-arm or commit on schedule.
+    ConsumeHeightChanges(taken, updateRecordCount, classify);
 }
 
-void CBTUpdateSystem::ConsumeUnifiedDirtyRect(bool takenHasRect, float minU, float minV, float maxU,
-                                              float maxV, uint64 updateRecordCount,
-                                              CBTTerrain::CBTClassifyDesc& classify)
+void CBTUpdateSystem::ConsumeHeightChanges(const CBTTerrain::HeightChangeSets& taken, uint64 updateRecordCount,
+                                           CBTTerrain::CBTClassifyDesc& classify)
 {
-    // Confirm: a CBT.Update recorded the rect we pushed last time (the feature's record
-    // count advanced past what we saw), so the streamed region reached the GPU — drop the
-    // pending union. Otherwise the update never ran (no scene view / instance not ready):
-    // hold the union and re-arm below.
-    //
-    // Confirmation keys off the update being DECLARED, not the region copy having landed.
-    // On a SINGLE-graph frame (the shipping game / editor-scene view) the copy (TerrainUpload)
-    // and VertexEval (CBT.Update) run in that one graph, and CBTRenderNode::DeclareForView adds
-    // an ordering edge from the copy's pass to the update's, so a committed rect is always
-    // sampled post-copy. The phase does not carry that: the copy declares no access the update
-    // shares, so it forms a scheduling component of one and without the edge the scheduler is
-    // free to emit the update's whole component ahead of it. The one hazard left is a MULTI-
-    // graph frame where TerrainUpload's once-per-frame flush is claimed by graph A while
-    // CBT.Update is claimed by graph B and B submits before A: VertexEval then samples pre-
-    // copy texels yet this commits the (one-shot streamed) rect -> frozen stale. The reviewer
-    // could not confirm that interleaving is reachable, it needs no new machinery for the
-    // shipping path, and the C5 edit path shares the exact same upload+read-edge machinery
-    // (self-healing there only because brush drags re-dirty every frame). The precondition —
-    // the upload flush and CBT.Update landing in different graphs — is now caught by a loud
-    // tripwire at the CBT.Update claim site (CBTRenderNode::DeclareForView, via
-    // TerrainRenderFeature::HeightmapUploadClaimedInOtherGraph), so a future change that
-    // splits them fails loudly instead of silently committing against pre-copy texels.
-    if (m_UnifiedInFlight && updateRecordCount != m_UnifiedInFlightRecordCount)
+    // A CBT.Update recorded since the last push (the record count moved) confirms the pending changes: drop them.
+    // Otherwise the update did not run (no scene view, or the instance is not ready): hold them and push them again.
+    // DeclareForView orders the height copy before the update in one graph and logs an error once if two claim them.
+    if (m_HeightChangesInFlight && updateRecordCount != m_HeightChangesInFlightRecordCount)
     {
-        m_UnifiedInFlight = false;
-        m_UnifiedPendingHasRect = false;
+        m_HeightChangesInFlight = false;
+        m_PendingHeightChanges.Clear();
     }
 
-    // Union this frame's freshly-drained upload rect into the pending region.
-    if (takenHasRect)
-    {
-        if (!m_UnifiedPendingHasRect)
-        {
-            m_UnifiedPendingMinU = minU;
-            m_UnifiedPendingMinV = minV;
-            m_UnifiedPendingMaxU = maxU;
-            m_UnifiedPendingMaxV = maxV;
-            m_UnifiedPendingHasRect = true;
-        }
-        else
-        {
-            m_UnifiedPendingMinU = std::min(m_UnifiedPendingMinU, minU);
-            m_UnifiedPendingMinV = std::min(m_UnifiedPendingMinV, minV);
-            m_UnifiedPendingMaxU = std::max(m_UnifiedPendingMaxU, maxU);
-            m_UnifiedPendingMaxV = std::max(m_UnifiedPendingMaxV, maxV);
-        }
-    }
+    // OR this frame's freshly drained changes into the pending changes, each set into its own.
+    m_PendingHeightChanges.TexelCells.Unite(taken.TexelCells);
+    m_PendingHeightChanges.PageCells.Unite(taken.PageCells);
 
-    // Quiescent: nothing pending -> leave the dirty rect empty so Classify's
+    // Quiescent: nothing pending -> leave the dirty cells empty so Classify's
     // reclassification branch is skipped (the idle-zero-work invariant).
-    if (!m_UnifiedPendingHasRect)
+    if (!m_PendingHeightChanges.AnyCellMarked())
         return;
 
-    classify.DirtyMinU = m_UnifiedPendingMinU;
-    classify.DirtyMinV = m_UnifiedPendingMinV;
-    classify.DirtyMaxU = m_UnifiedPendingMaxU;
-    classify.DirtyMaxV = m_UnifiedPendingMaxV;
+    classify.TexelCells = m_PendingHeightChanges.TexelCells;
+    classify.PageCells = m_PendingHeightChanges.PageCells;
 
-    // Mark the rect in-flight at the current record count; hold it until a later frame
-    // confirms an update recorded it (above).
-    m_UnifiedInFlight = true;
-    m_UnifiedInFlightRecordCount = updateRecordCount;
+    // Mark the changes in-flight at the current record count; hold them until a later frame
+    // confirms an update recorded them (above).
+    m_HeightChangesInFlight = true;
+    m_HeightChangesInFlightRecordCount = updateRecordCount;
 }
 
 } // namespace GameEngine::CBTTerrainECS

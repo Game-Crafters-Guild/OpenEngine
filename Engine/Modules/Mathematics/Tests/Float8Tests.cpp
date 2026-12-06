@@ -35,13 +35,15 @@ std::uint32_t Next(std::uint32_t& state)
 }
 
 // Operands that reach every rounding case: random bit patterns (all exponents, subnormals, NaN and
-// infinity), then the zeros, the extremes and values near 1.
+// infinity), then the zeros, the extremes and values near 1. The +0 at index 4 makes the rotation of
+// LanesThatDifferFromScalar pair the zeros in both orders: (+0, -0) in lane 0 and (-0, +0) in lane 1.
 std::vector<float> Operands()
 {
     std::vector<float> values = {0.0f,
                                  -0.0f,
                                  1.0f,
                                  -1.0f,
+                                 0.0f,
                                  std::numeric_limits<float>::denorm_min(),
                                  std::numeric_limits<float>::min(),
                                  std::numeric_limits<float>::max(),
@@ -77,6 +79,13 @@ Lanes Stored(Lanes8 value)
 float FlipSignWhereLowBitSet(float value, float bits)
 {
     return std::bit_cast<float>(std::bit_cast<std::uint32_t>(value) ^ (std::bit_cast<std::uint32_t>(bits) << 31u));
+}
+
+// The scalar `holds ? a : b`, selected on the bit patterns. +0 and -0 compare equal, so `+0 <= -0` holds and
+// gives +0. MSVC /O2 compiles the float form `a <= b ? a : b` as a min instruction, which gives -0 there.
+float SelectBits(bool holds, float a, float b)
+{
+    return std::bit_cast<float>(holds ? std::bit_cast<std::uint32_t>(a) : std::bit_cast<std::uint32_t>(b));
 }
 
 // The lanes of each operation of Lanes8 against the scalar operation; the count of lanes that differ.
@@ -119,15 +128,15 @@ std::uint32_t LanesThatDifferFromScalar()
             mismatches += SameBits(flipped[lane], FlipSignWhereLowBitSet(a[lane], b[lane])) ? 0u : 1u;
             mismatches += SameBits(loaded[lane], a[lane]) ? 0u : 1u;
             mismatches += SameBits(broadcast[lane], a[0]) ? 0u : 1u;
-            mismatches += SameBits(less[lane], a[lane] < b[lane] ? a[lane] : b[lane]) ? 0u : 1u;
-            mismatches += SameBits(lessOrEqual[lane], a[lane] <= b[lane] ? a[lane] : b[lane]) ? 0u : 1u;
-            mismatches += SameBits(greater[lane], a[lane] > b[lane] ? a[lane] : b[lane]) ? 0u : 1u;
-            mismatches += SameBits(greaterOrEqual[lane], a[lane] >= b[lane] ? a[lane] : b[lane]) ? 0u : 1u;
+            mismatches += SameBits(less[lane], SelectBits(a[lane] < b[lane], a[lane], b[lane])) ? 0u : 1u;
+            mismatches += SameBits(lessOrEqual[lane], SelectBits(a[lane] <= b[lane], a[lane], b[lane])) ? 0u : 1u;
+            mismatches += SameBits(greater[lane], SelectBits(a[lane] > b[lane], a[lane], b[lane])) ? 0u : 1u;
+            mismatches += SameBits(greaterOrEqual[lane], SelectBits(a[lane] >= b[lane], a[lane], b[lane])) ? 0u : 1u;
             const float same = a[lane];
-            mismatches += SameBits(lessSelf[lane], a[lane] < same ? a[lane] : b[lane]) ? 0u : 1u;
-            mismatches += SameBits(lessOrEqualSelf[lane], a[lane] <= same ? a[lane] : b[lane]) ? 0u : 1u;
-            mismatches += SameBits(greaterSelf[lane], a[lane] > same ? a[lane] : b[lane]) ? 0u : 1u;
-            mismatches += SameBits(greaterOrEqualSelf[lane], a[lane] >= same ? a[lane] : b[lane]) ? 0u : 1u;
+            mismatches += SameBits(lessSelf[lane], SelectBits(a[lane] < same, a[lane], b[lane])) ? 0u : 1u;
+            mismatches += SameBits(lessOrEqualSelf[lane], SelectBits(a[lane] <= same, a[lane], b[lane])) ? 0u : 1u;
+            mismatches += SameBits(greaterSelf[lane], SelectBits(a[lane] > same, a[lane], b[lane])) ? 0u : 1u;
+            mismatches += SameBits(greaterOrEqualSelf[lane], SelectBits(a[lane] >= same, a[lane], b[lane])) ? 0u : 1u;
             anyLess = anyLess || a[lane] < b[lane];
         }
         mismatches += (la < lb).Any() == anyLess ? 0u : 1u;

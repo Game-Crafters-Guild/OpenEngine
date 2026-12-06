@@ -41,8 +41,8 @@
 // scheduler never dequeues.
 //
 // Config sweep is interleaved round-robin (rep-major) per the measurement
-// law: box drift lands on every config equally; ambient whole-box CPU is
-// logged per cell block. Full matrix runs only with
+// law: box drift lands on every config equally; the machine's busy CPU
+// share, the bench's own threads included, is logged per cell block. Full matrix runs only with
 // GE_BACKPRESSURE_BENCH_FULL=1 (~2-4 min); the default in-suite run is a
 // bounded smoke that pins correctness (counts exact under flood) without
 // gating on wall time.
@@ -56,6 +56,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -68,16 +69,10 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "TestComponents.h"
+#include "Types/FormatNumber.h"
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
+// This header includes windows.h on Windows: it comes after the headers whose names windows.h can redefine.
+#include "Jobs/TestPlatform.h"
 
 using namespace GameEngine::ECS;
 using namespace GameEngine::ECS::test;
@@ -91,40 +86,27 @@ void BusyWaitUs(int64_t us)
     const auto deadline = SteadyClock::now() + std::chrono::microseconds(us);
     while (SteadyClock::now() < deadline)
     {
-#ifdef _WIN32
         YieldProcessor();
-#else
-        std::this_thread::yield();
-#endif
     }
 }
 
-double AmbientBusyPercentSince(uint64_t& idlePrev, uint64_t& kernelPrev, uint64_t& userPrev)
+// The busy share of the whole machine between two samples, in percent of its hardware threads; the bench's own
+// threads count too. It is off by up to one counter tick per hardware thread over the interval, so on a full machine a
+// short block can read over 100. Empty when a machine counter was not read or did not move forward.
+std::optional<double> MachineBusyPercentBetween(const GameEngine::Tests::CpuTimeSample& from,
+                                                const GameEngine::Tests::CpuTimeSample& to)
 {
-#ifdef _WIN32
-    FILETIME idleFt{}, kernelFt{}, userFt{};
-    GetSystemTimes(&idleFt, &kernelFt, &userFt);
-    auto toU64 = [](const FILETIME& ft) {
-        ULARGE_INTEGER u;
-        u.LowPart = ft.dwLowDateTime;
-        u.HighPart = ft.dwHighDateTime;
-        return static_cast<uint64_t>(u.QuadPart);
-    };
-    const uint64_t idle = toU64(idleFt), kernel = toU64(kernelFt), user = toU64(userFt);
-    const double di = static_cast<double>(idle - idlePrev);
-    const double dk = static_cast<double>(kernel - kernelPrev);
-    const double du = static_cast<double>(user - userPrev);
-    idlePrev = idle;
-    kernelPrev = kernel;
-    userPrev = user;
-    const double total = dk + du;
-    return total > 0.0 ? 100.0 * (total - di) / total : 0.0;
-#else
-    (void)idlePrev;
-    (void)kernelPrev;
-    (void)userPrev;
-    return -1.0;
-#endif
+    const double seconds = std::chrono::duration<double>(to.WallTime - from.WallTime).count();
+    if (!from.MachineBusySeconds.has_value() || !to.MachineBusySeconds.has_value() || seconds <= 0.0)
+    {
+        return std::nullopt;
+    }
+    const double busySeconds = *to.MachineBusySeconds - *from.MachineBusySeconds;
+    if (busySeconds <= 0.0)
+    {
+        return std::nullopt;
+    }
+    return 100.0 * busySeconds / (seconds * static_cast<double>(GameEngine::Tests::HardwareThreads()));
 }
 
 // Two producer threads hold the Normal lane at ~target queued 20us tasks —
@@ -493,8 +475,7 @@ void RunMatrix(bool fullMatrix)
                 bool blockStarved = false;
                 double starvedCallUs = 0.0;
 
-                uint64_t idlePrev = 0, kernelPrev = 0, userPrev = 0;
-                AmbientBusyPercentSince(idlePrev, kernelPrev, userPrev); // prime
+                const GameEngine::Tests::CpuTimeSample blockStart = GameEngine::Tests::SampleCpuTimes();
 
                 // Interleaved config sweep: rep-major round-robin so box
                 // drift lands on every config equally.
@@ -537,8 +518,10 @@ void RunMatrix(bool fullMatrix)
                     }
                 }
 
-                const double ambient =
-                    AmbientBusyPercentSince(idlePrev, kernelPrev, userPrev);
+                const std::optional<double> machineBusy =
+                    MachineBusyPercentBetween(blockStart, GameEngine::Tests::SampleCpuTimes());
+                const std::string machineBusyText =
+                    machineBusy.has_value() ? GameEngine::FormatFixedPlaces(*machineBusy, 1) + "%" : "not measured";
 
                 if (blockStarved)
                 {
@@ -556,11 +539,11 @@ void RunMatrix(bool fullMatrix)
                         CellStats& s = stats[c];
                         std::printf("[bpbench] size=%d shape=%s regime=%-9s config=%-10s "
                                     "median=%9.1fus p99=%9.1fus engaged=%zu/%zu avgQ=%zu "
-                                    "ambient=%.1f%%\n",
+                                    "machineBusy=%s\n",
                                     entityCount, workerShape ? "worker" : "external",
                                     regime.Name, configs[c].Name, Median(s.SamplesUs),
                                     P99(s.SamplesUs), s.EngagedCalls, s.Calls,
-                                    s.Calls ? s.QueueSum / s.Calls : 0, ambient);
+                                    s.Calls ? s.QueueSum / s.Calls : 0, machineBusyText.c_str());
                     }
                 }
                 std::fflush(stdout);

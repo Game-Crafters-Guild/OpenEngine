@@ -1,7 +1,7 @@
 #pragma once
 
 #include "UI/UIElement.h"
-#include "UI/ViewOverlay.h"
+#include "UI/ViewOverlay/ViewOverlay.h"
 
 #include <chrono>
 #include <cstdint>

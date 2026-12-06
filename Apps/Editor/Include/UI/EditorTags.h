@@ -20,8 +20,13 @@ std::vector<EditorTagDefinition> GetDefaults();
 // Load from current project preferences; returns defaults if no project, missing or invalid.
 std::vector<EditorTagDefinition> Load();
 
-// Save to current project preferences. Returns false if no project open.
-bool Save(const std::vector<EditorTagDefinition>& tags);
+// Save to current project preferences. False when no project is open or the settings file cannot be
+// written; `outError`, when given, then holds the reason.
+bool Save(const std::vector<EditorTagDefinition>& tags, std::string* outError = nullptr);
+
+// Save, and when it is refused, log one error that names `action` (such as "add the tag 'Red'"), the reason and the
+// fix. Nothing was changed then.
+bool SaveOrLog(const std::vector<EditorTagDefinition>& tags, const std::string& action);
 
 } // namespace EditorTags
 

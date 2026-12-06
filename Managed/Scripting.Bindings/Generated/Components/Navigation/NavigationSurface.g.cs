@@ -43,9 +43,11 @@ namespace GameEngine.Scripting
         TooLarge = 3,
         TileBuild = 4,
         GridBuild = 5,
+        GeometryBuild = 6,
+        RefusedSettings = 7,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 200)]
+    [StructLayout(LayoutKind.Explicit, Size = 208)]
     [BuiltInComponent("GameEngine::Components::NavigationSurface")]
     public partial struct NavigationSurface : IComponent
     {
@@ -171,9 +173,9 @@ namespace GameEngine.Scripting
         private int m_BlockingTileZ;
 
         [FieldOffset(168)]
-        private Vector3 m_BlockingPoint;
+        private WorldPosition m_BlockingPoint;
 
-        [FieldOffset(180)]
+        [FieldOffset(192)]
         private AssetGuid m_BlockingModel;
     }
 }

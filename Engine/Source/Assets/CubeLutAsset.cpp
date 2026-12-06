@@ -1,6 +1,6 @@
 #include "Assets/CubeLutAsset.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Rendering/Utils/CubeLut/CubeLutFileParser.h"
 

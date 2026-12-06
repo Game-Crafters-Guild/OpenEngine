@@ -1,19 +1,34 @@
 #pragma once
 #include "ECS/ECS.h"
-#include "Mathematics/Rect.h"
+#include "Mathematics/WorldPosition.h"
 #include "Pathfinding/NavigationWorld.h"
+#include "PathfindingECS/NavigationDirtyBox.h"
+#include "Types/Color.h"
 #include <memory>
 #include <mutex>
-#include <utility>
 #include <vector>
 
 namespace GameEngine::PathfindingECS
 {
 
+/// The navigation debug drawing of one frame. The line points are exact world positions. The triangle
+/// points are the Pathfinding debug mesh's 32-bit world values, widened. The editor's debug gizmo
+/// narrows each point into the view's frame.
 struct NavDebugData
 {
-    struct Line { float32 X1, Y1, Z1, X2, Y2, Z2; float32 R, G, B, A; };
-    struct Triangle { float32 X1, Y1, Z1, X2, Y2, Z2, X3, Y3, Z3; float32 R, G, B, A; };
+    struct Line
+    {
+        Mathematics::WorldPosition From;
+        Mathematics::WorldPosition To;
+        Color DrawColor;
+    };
+    struct Triangle
+    {
+        Mathematics::WorldPosition A;
+        Mathematics::WorldPosition B;
+        Mathematics::WorldPosition C;
+        Color DrawColor;
+    };
 
     // Cached: regenerated only when grid topology changes
     std::vector<Line> CachedLines;
@@ -50,7 +65,6 @@ struct NavDebugData
 };
 
 // Instance class that owns the navigation world and debug data.
-// Can be used directly for multi-world scenarios in the future.
 class NavigationServiceInstance
 {
 public:
@@ -67,7 +81,6 @@ private:
 };
 
 // Static singleton API (delegates to a global NavigationServiceInstance).
-// Kept for backward compatibility - all existing code continues to work.
 class NavigationService
 {
 public:
@@ -79,12 +92,11 @@ public:
     static uint64 GetGeneration();
     static NavDebugData& GetDebugData();
 
-    // The boxes Navigation::MarkDirty queued, in world metres (X along world X, Y along world Z), by
-    // the world and the surface entity they name, until NavigationSurfaceSystem takes its world's.
-    // Main thread only. Does nothing before Initialize.
-    static void QueueDirtyBox(uint64 worldId, ECS::EntityHandle surface, const Mathematics::Rect& box);
+    // The boxes Navigation::MarkDirty queued, by the world they name, until NavigationSurfaceSystem
+    // takes its world's. Main thread only. Does nothing before Initialize.
+    static void QueueDirtyBox(uint64 worldId, const NavigationDirtyBox& box);
     // Moves every box queued for `worldId` into `out`.
-    static void TakeDirtyBoxes(uint64 worldId, std::vector<std::pair<ECS::EntityHandle, Mathematics::Rect>>& out);
+    static void TakeDirtyBoxes(uint64 worldId, std::vector<NavigationDirtyBox>& out);
 
 private:
     static std::unique_ptr<NavigationServiceInstance> s_Instance;

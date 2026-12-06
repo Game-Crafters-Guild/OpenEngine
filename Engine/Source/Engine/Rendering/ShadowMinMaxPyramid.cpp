@@ -61,13 +61,13 @@ Rendering::RenderGraph::RGTexture ShadowMinMaxPyramid::Declare(
 {
     namespace RG = Rendering::RenderGraph;
 
-    // Drop this view's entry up front so EVERY decline path below leaves it at
-    // 0 — a stale count outlives a switch away from PCSS and would be published
-    // into the UBO as a pyramid that is not there. The frame stamp written on
-    // success covers the declines this function never sees at all: a view whose
-    // directional light stops casting is not declared here, so it cannot clear
-    // itself, and only the stamp makes that entry read as absent.
-    m_PyramidByView.erase(viewId);
+    // Reset this view's state first, so every decline below reads as no pyramid; the entry and its names stay.
+    // The stamp written on success covers a view this function never sees (its light stops casting).
+    if (ViewPyramid* kept = m_PyramidByView.Find(viewId))
+    {
+        kept->Stamp = {};
+        kept->State = {};
+    }
 
     // Structural gate: nothing declared, no resource, no dispatch. The A/B this
     // pyramid exists to win is only meaningful if its "off" arm is free.
@@ -119,10 +119,14 @@ Rendering::RenderGraph::RGTexture ShadowMinMaxPyramid::Declare(
     // which is invalid rather than merely wrong-looking. Same reason
     // ImportShadowMapArrayRG sets it on the cascade depth array.
     td.flags = Rendering::TextureCreateFlags::ForceArrayView;
-    const std::string poolName =
-        "ShadowMinMaxPyramid.View" + std::to_string(static_cast<uint32_t>(viewId));
-    td.debugName = poolName.c_str();
-    const RG::RGTexture pyramid = frame.ImportPersistentTexture(poolName.c_str(), td);
+    ViewPyramid& entry = m_PyramidByView.GetOrInsert(viewId);
+    if (entry.PoolName.empty())
+        entry.PoolName = "ShadowMinMaxPyramid.View" + std::to_string(static_cast<uint32_t>(viewId));
+    for (uint32_t level = static_cast<uint32_t>(entry.LevelPassNames.size()); level < levels; ++level)
+        entry.LevelPassNames.push_back("ShadowMinMaxPyramid.Level" + std::to_string(level) + "[View#" +
+                                       std::to_string(static_cast<uint32_t>(viewId)) + "]");
+    td.debugName = entry.PoolName.c_str();
+    const RG::RGTexture pyramid = frame.ImportPersistentTexture(entry.PoolName.c_str(), td);
     if (!pyramid.IsValid())
         return {};
 
@@ -132,11 +136,10 @@ Rendering::RenderGraph::RGTexture ShadowMinMaxPyramid::Declare(
     for (uint32_t level = 0u; level < levels; ++level)
     {
         const uint32_t dstExtent = std::max(1u, baseExtent >> level);
-        DeclareLevelPass(frame, cascadeDepth, pyramid, viewId, layers, level, dstExtent,
-                         dstExtent);
+        DeclareLevelPass(frame, cascadeDepth, pyramid, entry.LevelPassNames[level].c_str(), layers,
+                         level, dstExtent, dstExtent);
     }
 
-    ViewPyramid& entry = m_PyramidByView[viewId];
     entry.Stamp.Stamp(frame);
     entry.State.Physical = frame.PhysicalTexture(pyramid);
     entry.State.Levels = static_cast<int>(levels);
@@ -147,15 +150,15 @@ Rendering::RenderGraph::RGTexture ShadowMinMaxPyramid::Declare(
 ShadowMinMaxPyramid::FrameState ShadowMinMaxPyramid::StateFor(
     Rendering::ViewId viewId, const Rendering::RenderGraph::RGFrame& frame) const
 {
-    const auto it = m_PyramidByView.find(viewId);
-    if (it == m_PyramidByView.end() || !it->second.Stamp.IsFor(frame))
+    const ViewPyramid* entry = m_PyramidByView.Find(viewId);
+    if (!entry || !entry->Stamp.IsFor(frame))
         return {};
-    return it->second.State;
+    return entry->State;
 }
 
 void ShadowMinMaxPyramid::OnDeviceRebuilt()
 {
-    m_PyramidByView.clear();
+    m_PyramidByView.Clear();
     // The load is one-shot, so clearing the attempt flag is what lets the next
     // Declare rebuild the pipeline, the reflected layout and the sampler against
     // the new device. Nothing is destroyed here: the rebuild already freed them
@@ -168,10 +171,15 @@ void ShadowMinMaxPyramid::OnDeviceRebuilt()
     m_Sampler = {};
 }
 
+void ShadowMinMaxPyramid::ReleaseView(Rendering::ViewId viewId)
+{
+    m_PyramidByView.Erase(viewId);
+}
+
 void ShadowMinMaxPyramid::DeclareLevelPass(Rendering::RenderGraph::RGFrame& frame,
                                            Rendering::RenderGraph::RGTexture cascadeDepth,
                                            Rendering::RenderGraph::RGTexture pyramid,
-                                           Rendering::ViewId viewId, uint32_t layers,
+                                           const char* passName, uint32_t layers,
                                            uint32_t level, uint32_t dstWidth, uint32_t dstHeight)
 {
     namespace RG = Rendering::RenderGraph;
@@ -189,11 +197,8 @@ void ShadowMinMaxPyramid::DeclareLevelPass(Rendering::RenderGraph::RGFrame& fram
     const uint32_t gx = (dstWidth + kWorkgroupSize - 1u) / kWorkgroupSize;
     const uint32_t gy = (dstHeight + kWorkgroupSize - 1u) / kWorkgroupSize;
 
-    const std::string passName = "ShadowMinMaxPyramid.Level" + std::to_string(level) + "[View#" +
-                                 std::to_string(static_cast<uint32_t>(viewId)) + "]";
-
     frame.AddComputePass(
-        passName.c_str(), Rendering::PassPhase::kDefault,
+        passName, Rendering::PassPhase::kDefault,
         [&](RG::RGPassBuilder& p)
         {
             // Declared ranges match what the pass's DESCRIPTORS reach, not just

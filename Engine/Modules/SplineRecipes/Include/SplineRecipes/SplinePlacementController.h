@@ -89,7 +89,9 @@ private:
         Components::SplinePlacement Recipe{};
         uint32 SplineDataIndex = 0;
         uint32 SplineDataGeneration = 0;
-        Mathematics::Matrix4x4 WorldMatrix;
+        // The placer's frame: its anchor (WorldPosition::FrameAnchor) and its matrix relative to the anchor.
+        Mathematics::WorldPosition Anchor{};
+        Mathematics::Matrix4x4 FrameMatrix;
     };
 
     // Returns true when tiles were spawned or destroyed (caller flushes the
@@ -102,7 +104,7 @@ private:
                  const Candidate& candidate, PlacementState& state);
     static bool RetireTiles(ECS::World& world, PlacementState& state);
 
-    FlatMap<uint32, PlacementState> m_States; // key: spline entity id
+    FlatMap<ECS::EntityHandle, PlacementState> m_States; // key: spline entity
     Engine::Renderer::ModelResolveCache m_ModelCache;
     OverrideMaterialCache m_OverrideMaterials;
     uint64 m_VisitStamp = 0;

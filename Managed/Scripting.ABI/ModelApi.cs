@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using GameEngine.ECS.Internal;
 
 namespace GameEngine.Scripting
 {
@@ -63,15 +64,6 @@ namespace GameEngine.Scripting
                     "ModelApi.GetExtras failed; the engine log names the cause.");
             if (rc != (int)NativeResult.Ok)
                 throw new InvalidOperationException($"ModelApi.GetExtras failed: {(NativeResult)rc}");
-        }
-
-        private enum NativeResult
-        {
-            Ok = 0,
-            Fail = -1,
-            InvalidArg = -2,
-            NotFound = -3,
-            NotInitialized = -4
         }
 
         private static class Native

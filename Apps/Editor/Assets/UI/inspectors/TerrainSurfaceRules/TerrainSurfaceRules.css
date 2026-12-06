@@ -1,0 +1,19 @@
+/* A condition's heading inside an open rule: a dark plate, lighter in weight than a rule's bar, so
+   the conditions of a long rule do not read as the next rule. */
+.terrain-rule-condition-header {
+    background-color: var(--ui_color_bg_plate);
+}
+
+.terrain-rule-condition-header:hover {
+    background-color: var(--ui_color_bg_item_hover);
+}
+
+/* The weight strip under a band slider. Its plot box is the slider's track: the slider reaches 3 px
+   past its field cell (theme/slider.css) and insets its track by 7 px (kInspectorSliderTrackPaddingPx). */
+.terrain-rule-weight-profile {
+    flex-grow: 1;
+    height: 26px;
+    min-height: 26px;
+    margin-left: 4px;
+    margin-right: 7px;
+}

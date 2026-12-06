@@ -30,10 +30,9 @@ namespace Demo
     // would still be attached to a live button. The label's baked "-- / --" placeholder becoming
     // "100 / 100" is direct proof this system ran.
     //
-    // Managed GameSystems tick in the editor's play mode (PlayModeManager drives the managed
-    // OnTick) AND in the standalone Player: PlayerNeedsManagedSystemBridge is
-    // `useNativeAOT || !config.disableClr`, so a CoreCLR Player registers ManagedSystemBridge too
-    // (Engine/Source/Engine/Build/PackagedGameLayout.cpp).
+    // ManagedSystemBridge ticks this system in the frame's system pass, in the editor's Play and
+    // in a Player. A CoreCLR Player adds the bridge too (PlayerNeedsManagedSystemBridge in
+    // Engine/Source/Engine/Build/PackagedGameLayout.cpp).
     public class HpBarSystem : GameSystem
     {
         private const int kLowHealthPercent = 50;

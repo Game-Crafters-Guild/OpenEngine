@@ -3,12 +3,12 @@
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include "Types/StringUtils.h"
 
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <array>
 #include <cctype>
 #include <fstream>
@@ -74,7 +74,7 @@ AssetRenameValidation ValidateAssetRename(const std::string& newName, const std:
     if (newName.empty())
         return {false, "Name can't be empty"};
 
-    const bool allSpace = std::all_of(newName.begin(), newName.end(), [](unsigned char c) { return std::isspace(c); });
+    const bool allSpace = TrimWhitespaceView(newName).empty();
     if (allSpace)
         return {false, "Name can't be only spaces"};
 
@@ -151,7 +151,8 @@ namespace
 {
 
 // Applies `edit` to the material document and writes it back; false when the file is
-// unreadable, not a JSON object, or `edit` declined to change it.
+// unreadable, not a JSON object, `edit` declined to change it, or the write fails. A failed
+// write keeps the file as it was.
 bool RewriteMaterialDocument(const std::filesystem::path& materialPath,
                              const std::function<bool(nlohmann::json&)>& edit)
 {
@@ -163,13 +164,11 @@ bool RewriteMaterialDocument(const std::filesystem::path& materialPath,
     if (!doc.is_object() || !edit(doc))
         return false;
 
-    std::ofstream out(materialPath, std::ios::binary | std::ios::trunc);
-    if (!out.is_open())
+    if (!FileSystem::ReplaceFileContents(materialPath, doc.dump(2) + "\n"))
     {
-        Logger::Log::Warning("AssetRename: cannot rewrite '{}'", materialPath.string());
+        Logger::Log::Warning("AssetRename: cannot rewrite '{}'. It is unchanged.", materialPath.string());
         return false;
     }
-    out << doc.dump(2) << "\n";
     return true;
 }
 

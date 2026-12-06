@@ -59,6 +59,28 @@ using GameEngine::GlslShim::sqrt;
 #include "GrassFloorThinningExtracted.h"
 } // namespace GrassFloorThinningShader
 
+// The shipped packing of the blade wind record (grass_blade_wind.glsl): the wind kernel packs, the
+// vertex stage unpacks.
+namespace GrassBladeWindShader
+{
+using namespace GameEngine::GlslShim;
+using GameEngine::GlslShim::clamp;
+using GameEngine::GlslShim::cos;
+using GameEngine::GlslShim::floor;
+using GameEngine::GlslShim::fract;
+using GameEngine::GlslShim::sin;
+using GameEngine::TerrainGrass::kGrassGustLevels;
+#include "GrassBladeWindExtracted.h"
+} // namespace GrassBladeWindShader
+
+// The shipped wind dispatch map (grass_placement.glsl): the plan kernel writes the group count, the wind
+// kernel maps each invocation to its slot.
+namespace GrassWindDispatchShader
+{
+using namespace GameEngine::GlslShim;
+#include "GrassWindDispatchExtracted.h"
+} // namespace GrassWindDispatchShader
+
 namespace GameEngine::TerrainGrass
 {
 namespace
@@ -1167,6 +1189,27 @@ std::string ReadShaderSource(const std::string& name)
     return StripComments(ReadShaderSourceRaw(name));
 }
 
+// The body of the function that `signature` opens, from its first '{' up to the matching '}'.
+// Empty when the signature is absent or the body does not close.
+std::string FunctionBody(const std::string& src, const std::string& signature)
+{
+    const size_t start = src.find(signature);
+    if (start == std::string::npos)
+        return {};
+    const size_t open = src.find('{', start);
+    if (open == std::string::npos)
+        return {};
+    int depth = 0;
+    for (size_t close = open; close < src.size(); ++close)
+    {
+        if (src[close] == '{')
+            ++depth;
+        else if (src[close] == '}' && --depth == 0)
+            return src.substr(open, close - open);
+    }
+    return {};
+}
+
 // The argument text of every call to `callee(`, brace-matched so nested calls come back whole.
 std::vector<std::string> CallArguments(const std::string& src, const std::string& callee)
 {
@@ -1197,8 +1240,8 @@ std::vector<std::string> CallArguments(const std::string& src, const std::string
 
 bool MentionsInstanceSlot(const std::string& text)
 {
-    return text.find("gl_InstanceIndex") != std::string::npos ||
-           text.find("instanceIdx") != std::string::npos;
+    return text.find("gl_InstanceIndex") != std::string::npos || text.find("instanceIdx") != std::string::npos ||
+           text.find("gl_GlobalInvocationID") != std::string::npos || text.find("slot") != std::string::npos;
 }
 
 } // namespace
@@ -1238,9 +1281,11 @@ TEST(GrassShaderSitePurity, ThePlacementComputeNeverSeedsFromAnInstanceSlot)
 TEST(GrassShaderSitePurity, NoHashInTheVertexModifierIsSeededFromTheInstanceSlot)
 {
     const std::string src = ReadShaderSource("terrain_grass_vertex_modifier.glsl");
+    // The wind noise runs in the wind kernel, one invocation per slot: the same rule holds there.
+    const std::string windPath = ReadShaderSource("grass_wind.glsl") + ReadShaderSource("terrain_grass_wind.comp");
 
     const std::vector<std::string> hashArgs = CallArguments(src, "hash11");
-    const std::vector<std::string> noiseArgs = CallArguments(src, "snoise");
+    const std::vector<std::string> noiseArgs = CallArguments(windPath, "snoise");
     // Positive controls: a scanner that matched nothing would pass every assertion below.
     ASSERT_FALSE(hashArgs.empty()) << "found no hash11 call sites - the scan is not working";
     ASSERT_FALSE(noiseArgs.empty()) << "found no snoise call sites - the scan is not working";
@@ -1261,30 +1306,70 @@ TEST(GrassShaderSitePurity, NoHashInTheVertexModifierIsSeededFromTheInstanceSlot
            "has changed and its scan needs revisiting";
 }
 
-// Wind phase must come from the ENGINE animation clock and from nothing else, and it must reach the
-// modifier as its endpoint argument (inst.deformationTimeSeconds, stamped by the vertex adapter from
-// Light.uTimeParams.x) rather than through the per-view global: a global cannot be evaluated at a
-// second endpoint, which is what motion vectors for deformed geometry need. That clock's per-frame
-// advance is capped (Time.cpp kMaxAnimationDeltaSeconds), which is what bounds the phase a stalled
-// frame loop can render in a single resume frame; a second, wall-derived clock summed alongside it
-// is unreachable by the cap and also double-rates every authored speed. The wall clock this pins out
-// arrived as a `uTimeSeconds` field in a grass-owned uniform block.
-TEST(GrassWindClock, WindTimeComesOnlyFromTheEngineAnimationClock)
+// The draws cover every reserved slot, and a rejected candidate keeps its slot as a blade of zero
+// height and width. ModifyVertex must leave such a blade before it reads the terrain, the wind or
+// the noise, or each empty slot costs a real blade's vertex work in the prepass and the colour pass.
+TEST(GrassEmptySlot, TheModifierLeavesAZeroBladeBeforeAnyTerrainWindOrNoiseRead)
+{
+    const std::string body =
+        FunctionBody(ReadShaderSource("terrain_grass_vertex_modifier.glsl"), "void ModifyVertex(");
+    ASSERT_FALSE(body.empty()) << "the vertex modifier has no ModifyVertex body that closes";
+
+    std::smatch zeroBlade;
+    const std::regex zeroBladeTest(
+        R"(if\s*\(\s*blade\.BladeHeight\s*<=\s*0\.0\s*&&\s*blade\.BladeWidth\s*<=\s*0\.0\s*\))");
+    ASSERT_TRUE(std::regex_search(body, zeroBlade, zeroBladeTest)) << "ModifyVertex does not test for a zero blade";
+    const size_t test = static_cast<size_t>(zeroBlade.position(0));
+    const size_t leave = body.find("return;", test);
+    ASSERT_NE(leave, std::string::npos) << "the zero-blade test is not followed by a return";
+    EXPECT_LT(body.find("grassInstances["), test) << "the zero-blade test runs before the blade is read";
+    // Every vertex of the blade gets the same point: nothing on the way out reads the vertex attribute.
+    EXPECT_EQ(body.substr(test, leave - test).find("aBlade"), std::string::npos);
+
+    for (const char* work : {"terrains[", "sampleHeight01(", "sampleTerrainNormalWS(", "grassBladeWinds[",
+                             "GrassBuildBladeVertex("})
+    {
+        const size_t at = body.find(work);
+        // Positive control: the order check below passes for a call that the body does not make.
+        ASSERT_NE(at, std::string::npos) << "ModifyVertex does not call " << work;
+        EXPECT_LT(leave, at) << work << " runs before the zero-blade return, so an empty slot pays for it";
+    }
+
+    // The wind kernel leaves the same blade before it resolves any wind.
+    const std::string kernel = FunctionBody(ReadShaderSource("terrain_grass_wind.comp"), "void main(");
+    ASSERT_TRUE(std::regex_search(kernel, zeroBlade, zeroBladeTest)) << "the wind kernel does not test for a zero blade";
+    const size_t kernelTest = static_cast<size_t>(zeroBlade.position(0));
+    const size_t kernelLeave = kernel.find("return;", kernelTest);
+    const size_t resolve = kernel.find("GrassResolveBladeWind(");
+    ASSERT_NE(resolve, std::string::npos) << "the wind kernel does not resolve the wind";
+    EXPECT_LT(kernelLeave, resolve) << "the wind kernel resolves the wind of an empty slot";
+}
+
+// The wind kernel resolves the wind once per blade per frame at the view's animation clock, which the node
+// passes in. The vertex stage reads the record and samples no wind and no clock. A second clock from wall
+// time (a `uTimeSeconds` field) would skip the clock's cap and double every authored speed.
+TEST(GrassWindClock, TheWindKernelResolvesTheWindAtTheViewClockAndTheVertexStageReadsIt)
 {
     const std::string modifier = ReadShaderSource("terrain_grass_vertex_modifier.glsl");
-    // Positive controls: prove the file was read, survived the comment strip, and still contains
-    // the wind path this test is about, before trusting any file's silence below.
+    const std::string kernel = ReadShaderSource("terrain_grass_wind.comp");
+    // Positive controls: prove the files were read and survived the comment strip.
     ASSERT_GT(modifier.size(), 200u) << "the vertex modifier read back empty or stripped to nothing";
-    ASSERT_NE(modifier.find("sampleWindField"), std::string::npos)
-        << "the vertex modifier no longer samples a wind field - this test's premise has changed";
-    EXPECT_NE(modifier.find("inst.deformationTimeSeconds"), std::string::npos)
-        << "the vertex modifier reads no endpoint deformation clock at all";
-    EXPECT_EQ(modifier.find("Light.uTimeParams"), std::string::npos)
-        << "the vertex modifier reads the per-view global clock, which cannot be evaluated at a "
-           "second endpoint";
+    ASSERT_GT(kernel.size(), 200u) << "the wind kernel read back empty or stripped to nothing";
+    EXPECT_NE(StripWhitespace(kernel).find("GrassResolveBladeWind(tp,vec2(blade.WorldX,blade.WorldZ),"
+                                           "GrassBladeDrawnRootY(blade,tp),WindParams.TimeSeconds)"),
+              std::string::npos)
+        << "the wind kernel does not resolve the blade's wind at the clock its params carry";
+    EXPECT_NE(modifier.find("grassBladeWinds[instanceIdx]"), std::string::npos)
+        << "the vertex modifier does not read the blade's wind record";
+    for (const char* work : {"sampleWindField", "restingLeanDir", "snoise", "grassApplyWindVolumes",
+                             "deformationTimeSeconds", "Light.uTimeParams"})
+        EXPECT_EQ(modifier.find(work), std::string::npos) << "the vertex modifier still evaluates " << work;
+    EXPECT_EQ(kernel.find("Light.uTimeParams"), std::string::npos)
+        << "the wind kernel reads the light block's clock instead of its own params";
 
     for (const char* name : {"terrain_grass_vertex_modifier.glsl", "terrain_grass_surface.glsl",
-                             "terrain_grass_place.comp", "grass_placement.glsl", "grass_clump.glsl"})
+                             "terrain_grass_place.comp", "grass_placement.glsl", "grass_clump.glsl",
+                             "grass_wind.glsl", "grass_blade_wind.glsl", "terrain_grass_wind.comp"})
     {
         const std::string src = ReadShaderSource(name);
         ASSERT_GT(src.size(), 200u) << name << " read back empty, truncated, or stripped to nothing";
@@ -1789,6 +1874,36 @@ TEST(GrassClumpModel, TheFarLodAndGustLaneRoundTripsWithinAnOutputLevel)
     EXPECT_EQ(GrassUnpackFarLodBits(GrassPackFarLodAndGustBits(0.0f, 1.0f)), 0.0f);
 }
 
+// The vertex stage packs the gust it reads from the blade wind record into custom0.x. The record keeps
+// the gust at the custom0 level, so custom0 gets the same bits as from the gust the kernel resolved.
+// The resting lean direction is used only where the lean plane has no direction; it stays within one step.
+TEST(GrassClumpModel, TheBladeWindRecordGivesTheVertexStageTheGustBitsAndTheRestDirectionWithinAStep)
+{
+    using GrassBladeWindShader::GrassBladeWind;
+    for (int i = 0; i <= 200000; ++i)
+    {
+        const float32 gust = static_cast<float32>(i) / 200000.0f;
+        GrassBladeWind wind{};
+        wind.GustAndRestDir = GrassBladeWindShader::GrassPackBladeWindGustAndRestDir(gust, {1.0f, 0.0f});
+        for (const float32 farLod : {0.0f, 0.37f, 1.0f})
+            ASSERT_EQ(GrassPackFarLodAndGustBits(farLod, GrassBladeWindShader::GrassBladeWindGust(wind)),
+                      GrassPackFarLodAndGustBits(farLod, gust))
+                << "gust " << gust;
+    }
+    constexpr float32 kTwoPi = 6.28318530718f;
+    constexpr float32 kAngleStep = kTwoPi / 65536.0f;
+    for (int i = 0; i < 3600; ++i)
+    {
+        const float32 angle = kTwoPi * static_cast<float32>(i) / 3600.0f - 0.5f * kTwoPi;
+        GrassBladeWind wind{};
+        wind.GustAndRestDir =
+            GrassBladeWindShader::GrassPackBladeWindGustAndRestDir(0.5f, {std::cos(angle), std::sin(angle)});
+        const auto dir = GrassBladeWindShader::GrassBladeWindRestDir(wind);
+        const float32 error = std::fabs(std::remainder(std::atan2(dir.y, dir.x) - angle, kTwoPi));
+        ASSERT_LE(error, 0.5f * kAngleStep + 1e-6f) << "angle " << angle;
+    }
+}
+
 // custom0.z carries the ground's own normal at the blade's foot, which is what the blade's grounded
 // end shades on. FLAT terrain must decode to EXACTLY (0, 1, 0): a settle target a fraction off
 // vertical is the defect this lane exists to remove, and it costs the most under a low sun.
@@ -1840,6 +1955,48 @@ TEST(GrassClumpModel, TheTerrainNormalLaneIsExactlyVerticalOnFlatGround)
     EXPECT_EQ(GrassUnpackTerrainNormalZBits(GrassPackTerrainNormalBits(1.0f, 0.0f)), 0.0f);
     EXPECT_EQ(GrassUnpackTerrainNormalXBits(GrassPackTerrainNormalBits(0.0f, 1.0f)), 0.0f);
     EXPECT_TRUE(std::isnormal(GrassPackedCustomAsFloat(GrassPackTerrainNormalBits(1.0f, 1.0f))));
+}
+
+// The wind dispatch covers exactly the slots of the two draw ranges, each once: LOD 0 fills the pool up from
+// slot 0 and LOD 1 down from the top (terrain_grass_plan.comp). An empty view dispatches no workgroup.
+TEST(GrassWindDispatch, TheWindRunsOncePerSlotOfTheTwoDrawRangesAndOnNoOtherSlot)
+{
+    using namespace GrassWindDispatchShader;
+    constexpr uint32 kCapacity = 300u;
+    struct Ranges
+    {
+        uint32 Count0;
+        uint32 Count1;
+    };
+    for (const Ranges ranges : {Ranges{0u, 0u}, Ranges{37u, 0u}, Ranges{0u, 64u}, Ranges{100u, 129u},
+                                Ranges{kCapacity - 1u, 1u}})
+    {
+        const uint32 first1 = kCapacity - ranges.Count1;
+        const uint32 covered = ranges.Count0 + ranges.Count1;
+        const uint32 groups = GrassWindGroupCount(covered);
+        const uint32 invocations = groups * kGrassWindWorkgroupSize;
+        EXPECT_GE(invocations, covered);
+        EXPECT_LT(invocations, covered + kGrassWindWorkgroupSize) << "the dispatch has a workgroup with no covered slot";
+
+        std::vector<uint32> visits(kCapacity, 0u);
+        for (uint32 index = 0; index < invocations; ++index)
+        {
+            const uint32 slot = GrassWindCoveredSlot(index, 0u, ranges.Count0, first1, ranges.Count1);
+            if (index >= covered)
+            {
+                EXPECT_EQ(slot, kGrassWindNoSlot) << "invocation " << index << " past the ranges has a slot";
+                continue;
+            }
+            ASSERT_LT(slot, kCapacity) << "invocation " << index;
+            ++visits[slot];
+        }
+        for (uint32 slot = 0; slot < kCapacity; ++slot)
+        {
+            const bool inRange = slot < ranges.Count0 || slot >= first1;
+            EXPECT_EQ(visits[slot], inRange ? 1u : 0u)
+                << "slot " << slot << " of ranges " << ranges.Count0 << " + " << ranges.Count1;
+        }
+    }
 }
 
 } // namespace GameEngine::TerrainGrass

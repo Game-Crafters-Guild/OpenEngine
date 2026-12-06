@@ -3,7 +3,7 @@
 
 #include "Ocean/ocean_common.glsl"
 
-// Evaluates the surface's shallow clarity window (OceanShallowFogScale) from the
+// Evaluates the surface's shallow clarity window (WaterShallowFogScale) from the
 // uploaded OceanParamsBuffer at the given view-ray path lengths, beside the same
 // window written with literal constants (8 m, floor 0.22). A test holds the
 // default upload to the literal form bit for bit above water (underBelow 0) and
@@ -28,11 +28,11 @@ void main()
     for (int i = 0; i < 8; ++i)
     {
         float waterDist = paths[i];
-        scale[i] = OceanShallowFogScale(waterDist, underBelow[0]);
+        scale[i] = WaterShallowFogScale(waterDist, underBelow[0], uShallowClarityDistance, uShallowClarityFloor);
         float shallowClarity = smoothstep(0.0, 8.0, waterDist);
         legacy[i] = mix(mix(0.22, 1.0, shallowClarity), 1.0, underBelow[0]);
     }
-    seenFromBelow = OceanShallowFogScale(paths[0], underBelow[1]);
+    seenFromBelow = WaterShallowFogScale(paths[0], underBelow[1], uShallowClarityDistance, uShallowClarityFloor);
     // The lane's flags and its neighbours, read through the same block, prove
     // the window's two floats sit where the CPU wrote them and moved nothing.
     neighbours[0] = float(uRefractionFlags.x + 2u * uRefractionFlags.y);

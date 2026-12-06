@@ -60,10 +60,6 @@ public:
         m_SplineBounds[3] = maxZ;
     }
 
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        m_Clip.RebaseOrigin(shiftX, shiftZ);
-    }
     bool Initialize(::GameEngine::Rendering::IDevice* device);
     // The dispatch's pipeline, interned by Initialize.
     ::GameEngine::Rendering::ComputePipelineId GetPipelineId() const { return m_Pipe; }
@@ -91,6 +87,8 @@ public:
     ::GameEngine::Rendering::TextureHandle GetClipTexture() const { return m_Clip.GetTexture(); }
     ::GameEngine::Rendering::SamplerHandle GetClipSampler() const { return m_Sampler; }
     const OceanCascadeLayoutGPU& GetLayout() const { return m_Clip.GetLayout(); }
+    // The layout moved into the frame of `anchor` (OceanCascadeArray::LayoutInAnchor).
+    OceanCascadeLayoutGPU LayoutInAnchor(const OceanAnchor& anchor) const { return m_Clip.LayoutInAnchor(anchor); }
     // RG import of the clip cascade at its resting state (see OceanCascadeArray::ImportRG).
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportRG(
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
@@ -117,7 +115,7 @@ public:
     // Anchor the coarsest layer over every clip source this frame and snap the
     // finer layers to the camera (call once per frame at schedule time, before the
     // contributor binds the clip texture). Returns true when the bake must run.
-    bool BeginFrame(float cameraX, float cameraZ);
+    bool BeginFrame(const OceanSnapEye& eye);
     bool NeedsDispatch() const { return m_DispatchDirty; }
 
     // Per-frame clip-source list. Replaces the prior frame's set.

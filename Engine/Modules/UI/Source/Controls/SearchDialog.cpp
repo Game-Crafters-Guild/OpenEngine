@@ -727,6 +727,11 @@ void SearchDialog::BuildStructure()
         if (children.size() < 2)
             return;
 
+        if (item->IsAction)
+            cell->AddClass("search-result-action");
+        else
+            cell->RemoveClass("search-result-action");
+
         // Icon element — strip stale icon classes/backgrounds from cell reuse.
         UIElement* iconEl = children[0].get();
         BindSearchResultIcon(*iconEl, item->Icon, m_ResultIconSize);
@@ -1136,11 +1141,7 @@ void SearchDialog::SelectHighlighted()
                            : m_ResultsList->GetSelectedIndex();
     if (index >= 0 && index < static_cast<int>(m_Results.size()))
     {
-        const auto& item = m_Results[index];
-        if (!m_ShouldCloseOnResult || m_ShouldCloseOnResult())
-            Close();
-        if (m_OnResult)
-            m_OnResult(item);
+        ActivateResult(m_Results[index]);
         return;
     }
     // Nothing highlighted in a dialog that highlights nothing before a query: Enter closes it.
@@ -1160,13 +1161,38 @@ void SearchDialog::OnItemActivated(uint64_t id)
     {
         if (item.Id == id)
         {
-            if (!m_ShouldCloseOnResult || m_ShouldCloseOnResult())
-                Close();
-            if (m_OnResult)
-                m_OnResult(item);
+            ActivateResult(item);
             return;
         }
     }
+}
+
+void SearchDialog::ActivateResult(const SearchResultItem& item)
+{
+    if (item.IsAction)
+    {
+        RunAction(item);
+        return;
+    }
+    if (!m_ShouldCloseOnResult || m_ShouldCloseOnResult())
+        Close();
+    if (m_OnResult)
+        m_OnResult(item);
+}
+
+// Takes the row by value: the new search clears the results it came from.
+void SearchDialog::RunAction(SearchResultItem action)
+{
+    if (!m_Open || !m_Provider)
+        return;
+    m_Provider->RunAction(action);
+    if (m_SearchBar)
+        m_SearchBar->SetPlaceholder(m_Provider->GetPlaceholderText());
+    FocusSearchField();
+    ClearResults();
+    // The new list preselects the initial selection again, as at the opening.
+    m_InitialSelectionPending = m_InitialSelectionId != 0;
+    OnQueryChanged(m_SearchField->GetValue());
 }
 
 } // namespace GameEngine

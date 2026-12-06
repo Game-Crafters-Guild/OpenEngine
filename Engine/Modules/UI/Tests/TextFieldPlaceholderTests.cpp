@@ -5,6 +5,9 @@
 #include <gtest/gtest.h>
 
 #include "Input/KeyCodes.h"
+#include "Logger/CallbackSink.h"
+#include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/SearchFieldWithFilter.h"
 #include "UI/Controls/TextField.h"
@@ -12,6 +15,8 @@
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/UIElement.h"
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -91,6 +96,60 @@ TEST(TextFieldPlaceholderTests, SearchFieldWithFilterShowsItsHintOnItsField)
     EXPECT_FALSE(IsShown(*placeholder));
     search.SetValue("");
     EXPECT_TRUE(IsShown(*placeholder));
+}
+
+TEST(TextFieldPlaceholderTests, ALayoutDeclaresASearchFieldWithItsFieldAndHint)
+{
+    const auto root = ParseLayout(
+        R"(<uielement><SearchFieldWithFilter id="bar" fieldid="query" placeholder="Find assets" /></uielement>)");
+    ASSERT_NE(root, nullptr);
+    auto* search = dynamic_cast<SearchFieldWithFilter*>(root->FindById("bar"_sid));
+    ASSERT_NE(search, nullptr) << "the layout tag does not create the shared search field";
+    EXPECT_EQ(root->FindById("query"_sid), search->GetField()) << "fieldid does not name the query field";
+
+    Label* placeholder = FindPlaceholder(*search->GetField());
+    ASSERT_NE(placeholder, nullptr) << "the placeholder attribute gives the query field no hint";
+    EXPECT_EQ(placeholder->GetText(), "Find assets");
+    EXPECT_TRUE(IsShown(*placeholder));
+}
+
+TEST(TextFieldPlaceholderTests, ALayoutSearchFieldWithoutAPlaceholderShowsTheSearchHint)
+{
+    const auto root = ParseLayout(R"(<uielement><SearchFieldWithFilter id="bar" fieldid="query" /></uielement>)");
+    ASSERT_NE(root, nullptr);
+    auto* search = dynamic_cast<SearchFieldWithFilter*>(root->FindById("bar"_sid));
+    ASSERT_NE(search, nullptr);
+
+    Label* placeholder = FindPlaceholder(*search->GetField());
+    ASSERT_NE(placeholder, nullptr) << "a search field without a placeholder attribute shows no hint";
+    EXPECT_EQ(placeholder->GetText(), "Search");
+    EXPECT_TRUE(IsShown(*placeholder));
+}
+
+TEST(TextFieldPlaceholderTests, ALayoutSearchFieldWithoutAFieldIdLogsOneWarningThatNamesTheFix)
+{
+    Logger::Log::Initialize({});
+    auto sink = std::make_unique<Logger::CallbackSink>();
+    Logger::CallbackSink* sinkPointer = sink.get();
+    auto warnings = std::make_shared<std::atomic<int>>(0);
+    const std::uint64_t callbackId = sinkPointer->RegisterCallback(
+        [warnings](const Logger::LogMessage& message)
+        {
+            // The registry keys tags in lower case, as the parser reads them.
+            if (ToLowerAscii(message.Message).find("searchfieldwithfilter") != std::string::npos &&
+                message.Message.find("'bar'") != std::string::npos &&
+                message.Message.find("fieldid=") != std::string::npos)
+                warnings->fetch_add(1);
+        });
+    Logger::Log::AddSink(std::move(sink));
+
+    const auto root = ParseLayout(R"(<uielement><SearchFieldWithFilter id="bar" placeholder="Search" /></uielement>)");
+    Logger::Log::Flush();
+    sinkPointer->UnregisterCallback(callbackId);
+
+    ASSERT_NE(root, nullptr);
+    EXPECT_NE(dynamic_cast<SearchFieldWithFilter*>(root->FindById("bar"_sid)), nullptr);
+    EXPECT_EQ(warnings->load(), 1);
 }
 
 TEST(TextFieldPlaceholderTests, SetPlaceholderNamesTheHintAndEmptyHidesIt)

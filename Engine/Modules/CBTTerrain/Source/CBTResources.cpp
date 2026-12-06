@@ -10,6 +10,7 @@
 #include "Logger/Logger.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstring>
 
 namespace GameEngine::CBTTerrain
@@ -51,6 +52,16 @@ BufferSpec SpecFor(CBTBinding binding, uint32_t p)
     case CBTBinding::Validation:      return {kValidationWords * 4u, 0, "CBT.Validation"};
     default:                          return {0, 0, "CBT.Unknown"};
     }
+}
+
+// The debug name of copy `frameSet` of the sets, so that a capture shows which copy a dispatch binds.
+const char* DescriptorSetName(uint32_t frameSets, uint32_t frameSet)
+{
+    static constexpr auto kCopyNames =
+        std::to_array<const char*>({"CBT.DescriptorSet.FrameSlot0", "CBT.DescriptorSet.FrameSlot1",
+                                    "CBT.DescriptorSet.FrameSlot2", "CBT.DescriptorSet.FrameSlot3"});
+    static_assert(kCopyNames.size() == kCBTFrameParamsRing, "one name for each copy of the sets");
+    return frameSets == 1u ? "CBT.DescriptorSet" : kCopyNames[frameSet];
 }
 } // namespace
 
@@ -129,7 +140,7 @@ bool CBTResources::Initialize(IDevice& device, const CBTKernelSet& kernelSet, ui
     // transition happen in CBTInstance::InitializeRoots (which owns command lists).
     {
         BufferDesc ubo{};
-        ubo.size = static_cast<size_t>(kCBTFrameParamsRing) * sizeof(CBTFrameParams);
+        ubo.size = static_cast<size_t>(kCBTFrameParamsRing) * kCBTFrameSlotBytes;
         ubo.usage = static_cast<uint32_t>(BufferUsage::Uniform);
         ubo.memoryUsage = BufferMemoryUsage::Upload;
         ubo.persistent = true;
@@ -143,6 +154,9 @@ bool CBTResources::Initialize(IDevice& device, const CBTKernelSet& kernelSet, ui
         td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource) |
                    static_cast<uint32_t>(TextureUsage::TransferDst);
         td.persistent = true;
+        // A draw or a dispatch can sample the default sources before InitializeRoots clears them, so each is created
+        // in the layout its descriptor claims.
+        td.initialState = ResourceState::ShaderResource;
         td.debugName = "CBT.DefaultHeight";
         m_DefaultHeight = device.CreateTexture(td);
         for (auto& slot : m_BoundHeight)
@@ -219,6 +233,7 @@ bool CBTResources::Initialize(IDevice& device, const CBTKernelSet& kernelSet, ui
         atd.usage = static_cast<uint32_t>(TextureUsage::ShaderResource) |
                     static_cast<uint32_t>(TextureUsage::TransferDst);
         atd.persistent = true;
+        atd.initialState = ResourceState::ShaderResource;
         atd.debugName = "CBT.DefaultAtlasHeight";
         m_DefaultAtlasHeight = device.CreateTexture(atd);
         atd.debugName = "CBT.DefaultAtlasCoarse";
@@ -313,6 +328,7 @@ bool CBTResources::Initialize(IDevice& device, const CBTKernelSet& kernelSet, ui
         pcd.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
         pcd.usage = static_cast<uint32_t>(TextureUsage::ShaderResource) | static_cast<uint32_t>(TextureUsage::TransferDst);
         pcd.persistent = true;
+        pcd.initialState = ResourceState::ShaderResource;
         pcd.debugName = "CBT.DefaultPageCache";
         m_DefaultPageCache = device.CreateTexture(pcd);
         if (!m_DefaultPageTable.IsValid() || !m_DefaultPageCache.IsValid())
@@ -326,48 +342,49 @@ bool CBTResources::Initialize(IDevice& device, const CBTKernelSet& kernelSet, ui
     }
 
     m_TextureRing = CBTTextureRingFor(kernelSet.IsNarrowHeap());
+    m_FrameSets = device.DescriptorWriteNeedsRetiredSet() ? kCBTFrameParamsRing : 1u;
+    m_BoundRing = std::max(m_FrameSets, m_TextureRing);
+    // One set per kernel, each matching that kernel's filtered layout, where the shared
+    // layout exceeds the device's per-stage storage-buffer budget: a set must match its
+    // pipeline's layout exactly.
+    std::vector<Rendering::DescriptorSetLayoutDesc> layouts;
     if (kernelSet.UsesPerKernelLayouts())
     {
-        // One set per kernel, each matching that kernel's filtered layout: the shared
-        // layout exceeds the device's per-stage storage-buffer budget, and a set must
-        // match its pipeline's layout exactly.
-        m_KernelSets.resize(kCBTKernelCount);
         m_KernelSetBindings.resize(kCBTKernelCount);
-    }
-    for (uint32_t k = 0; k < static_cast<uint32_t>(m_KernelSets.size()); ++k)
-    {
-        const Rendering::DescriptorSetLayoutDesc* layout = kernelSet.KernelLayout(k);
-        if (layout == nullptr)
+        for (uint32_t k = 0; k < kCBTKernelCount; ++k)
         {
-            Logger::Log::Error("CBTResources: kernel {} has no layout", k);
-            Shutdown();
-            return false;
+            const Rendering::DescriptorSetLayoutDesc* layout = kernelSet.KernelLayout(k);
+            if (layout == nullptr)
+            {
+                Logger::Log::Error("CBTResources: kernel {} has no layout", k);
+                Shutdown();
+                return false;
+            }
+            layouts.push_back(*layout);
+            m_KernelSetBindings[k].reserve(layout->bindings.size());
+            for (const auto& b : layout->bindings)
+                m_KernelSetBindings[k].push_back(b.binding);
         }
-        DescriptorSetDesc dsDesc{};
-        dsDesc.layout = *layout;
-        dsDesc.debugName = "CBT.DescriptorSet";
-        m_KernelSets[k] = device.CreateDescriptorSet(dsDesc);
-        if (!m_KernelSets[k].IsValid())
-        {
-            Logger::Log::Error("CBTResources: failed to create descriptor set for kernel {}", k);
-            Shutdown();
-            return false;
-        }
-        m_KernelSetBindings[k].reserve(layout->bindings.size());
-        for (const auto& b : layout->bindings)
-            m_KernelSetBindings[k].push_back(b.binding);
     }
-    if (m_KernelSets.empty())
+    else
     {
-        DescriptorSetDesc dsDesc{};
-        dsDesc.layout = CBTKernelSet::MakeDescriptorSetLayout(kernelSet.IsNarrowHeap());
-        dsDesc.debugName = "CBT.DescriptorSet";
-        m_DescriptorSet = device.CreateDescriptorSet(dsDesc);
-        if (!m_DescriptorSet.IsValid())
+        layouts.push_back(CBTKernelSet::MakeDescriptorSetLayout(kernelSet.IsNarrowHeap()));
+    }
+    m_Sets.reserve(static_cast<size_t>(m_FrameSets) * layouts.size());
+    for (uint32_t frameSet = 0; frameSet < m_FrameSets; ++frameSet)
+    {
+        for (const Rendering::DescriptorSetLayoutDesc& layout : layouts)
         {
-            Logger::Log::Error("CBTResources: failed to create descriptor set");
-            Shutdown();
-            return false;
+            DescriptorSetDesc dsDesc{};
+            dsDesc.layout = layout;
+            dsDesc.debugName = DescriptorSetName(m_FrameSets, frameSet);
+            m_Sets.push_back(device.CreateDescriptorSet(dsDesc));
+            if (!m_Sets.back().IsValid())
+            {
+                Logger::Log::Error("CBTResources: failed to create descriptor set {}", m_Sets.size() - 1u);
+                Shutdown();
+                return false;
+            }
         }
     }
     WriteDescriptorSet();
@@ -378,29 +395,47 @@ bool CBTResources::Initialize(IDevice& device, const CBTKernelSet& kernelSet, ui
     return true;
 }
 
-Rendering::DescriptorSetHandle CBTResources::GetDescriptorSet(uint32_t kernelIndex) const
+uint32_t CBTResources::SetsPerFrame() const
 {
-    if (m_KernelSets.empty())
-        return m_DescriptorSet;
-    return kernelIndex < m_KernelSets.size() ? m_KernelSets[kernelIndex]
-                                             : Rendering::DescriptorSetHandle{};
+    return m_KernelSetBindings.empty() ? 1u : static_cast<uint32_t>(m_KernelSetBindings.size());
+}
+
+Rendering::DescriptorSetHandle CBTResources::GetDescriptorSet(uint32_t frameCounter, uint32_t kernelIndex) const
+{
+    const uint32_t perFrame = SetsPerFrame();
+    const uint32_t index = perFrame == 1u ? 0u : kernelIndex;
+    if (index >= perFrame || m_Sets.empty())
+        return {};
+    const uint32_t frameSet = m_FrameSets > 1u ? CBTFrameRingSlot(frameCounter) : 0u;
+    return m_Sets[static_cast<size_t>(frameSet) * perFrame + index];
 }
 
 void CBTResources::WriteDescriptorSet()
 {
-    if (m_KernelSets.empty())
+    static const std::vector<uint32_t> kEveryBinding;
+    const uint32_t perFrame = SetsPerFrame();
+    for (size_t i = 0; i < m_Sets.size(); ++i)
     {
-        WriteOneSet(m_DescriptorSet, {});
-        return;
+        const uint32_t kernel = static_cast<uint32_t>(i % perFrame);
+        WriteOneSet(m_Sets[i], m_KernelSetBindings.empty() ? kEveryBinding : m_KernelSetBindings[kernel],
+                    static_cast<uint32_t>(i / perFrame));
     }
-    for (size_t k = 0; k < m_KernelSets.size(); ++k)
-        WriteOneSet(m_KernelSets[k], m_KernelSetBindings[k]);
+}
+
+Rendering::TextureHandle CBTResources::RingElementSource(
+    const std::array<Rendering::TextureHandle, kCBTTextureRingMax>& bound, Rendering::TextureHandle fallback,
+    uint32_t frameSet, uint32_t element) const
+{
+    if (m_FrameSets == 1u)
+        return bound[element];
+    // A frame reads only its own element of its own copy. The other elements stay on the default.
+    return element == frameSet % m_TextureRing ? bound[frameSet] : fallback;
 }
 
 // `only` empty means "this set carries every binding"; otherwise a binding absent from it belongs
 // to a different kernel's layout and writing it would not match the set.
 void CBTResources::WriteOneSet(Rendering::DescriptorSetHandle set,
-                               const std::vector<uint32_t>& only)
+                               const std::vector<uint32_t>& only, uint32_t frameSet)
 {
     const auto has = [&](uint32_t b) {
         return only.empty() || std::find(only.begin(), only.end(), b) != only.end();
@@ -414,24 +449,27 @@ void CBTResources::WriteOneSet(Rendering::DescriptorSetHandle set,
     // Binding 14: the whole params UBO ring (the shader indexes it by frame slot).
     if (has(kCBTFrameParamsBinding))
         m_Device->UpdateBufferBinding(set, kCBTFrameParamsBinding, m_FrameParams, 0,
-                                  static_cast<size_t>(kCBTFrameParamsRing) * sizeof(CBTFrameParams));
+                                  static_cast<size_t>(kCBTFrameParamsRing) * kCBTFrameSlotBytes);
     // Binding 15: every element starts on the flat default until SetHeightSource rebinds
     // a frame slot to a real heightmap. One element where the ring is collapsed.
     for (uint32_t slot = 0; slot < m_TextureRing && has(kCBTHeightTextureBinding); ++slot)
-        m_Device->UpdateCombinedImageSamplerBinding(set, kCBTHeightTextureBinding,
-                                                    m_BoundHeight[slot], m_HeightSampler, slot);
+        m_Device->UpdateCombinedImageSamplerBinding(
+            set, kCBTHeightTextureBinding, RingElementSource(m_BoundHeight, m_DefaultHeight, frameSet, slot),
+            m_HeightSampler, slot);
     // Binding 17: the whole atlas indirection ring SSBO (the shader indexes it by frame slot).
     if (has(kCBTAtlasRowsBinding))
         m_Device->UpdateStorageBufferBinding(set, kCBTAtlasRowsBinding, m_AtlasRows, 0, 0);
     // Binding 18: every element starts on the flat default until SetAtlasSource rebinds
     // a frame slot to a real atlas texture.
     for (uint32_t slot = 0; slot < m_TextureRing && has(kCBTAtlasHeightBinding); ++slot)
-        m_Device->UpdateCombinedImageSamplerBinding(set, kCBTAtlasHeightBinding,
-                                                    m_BoundAtlasHeight[slot], m_HeightSampler, slot);
+        m_Device->UpdateCombinedImageSamplerBinding(
+            set, kCBTAtlasHeightBinding,
+            RingElementSource(m_BoundAtlasHeight, m_DefaultAtlasHeight, frameSet, slot), m_HeightSampler, slot);
     // Binding 19: the coarse fallback field, default until SetCoarseSource rebinds it.
     for (uint32_t slot = 0; slot < m_TextureRing && has(kCBTAtlasCoarseBinding); ++slot)
-        m_Device->UpdateCombinedImageSamplerBinding(set, kCBTAtlasCoarseBinding,
-                                                    m_BoundAtlasCoarse[slot], m_HeightSampler, slot);
+        m_Device->UpdateCombinedImageSamplerBinding(
+            set, kCBTAtlasCoarseBinding,
+            RingElementSource(m_BoundAtlasCoarse, m_DefaultAtlasCoarse, frameSet, slot), m_HeightSampler, slot);
     // Binding 21: the height-range pyramid (wide arm only; the narrow layouts do not carry it).
     if (has(kCBTHeightRangeBinding) && m_HeightRange.IsValid())
         m_Device->UpdateStorageBufferBinding(set, kCBTHeightRangeBinding, m_HeightRange, 0, 0);
@@ -439,8 +477,9 @@ void CBTResources::WriteOneSet(Rendering::DescriptorSetHandle set,
     if (has(kCBTPageTableBinding) && m_PageTable.IsValid())
         m_Device->UpdateStorageBufferBinding(set, kCBTPageTableBinding, m_PageTable, 0, 0);
     for (uint32_t slot = 0; slot < m_TextureRing && has(kCBTPageCacheBinding) && m_DefaultPageCache.IsValid(); ++slot)
-        m_Device->UpdateCombinedImageSamplerBinding(set, kCBTPageCacheBinding, m_BoundPageCache[slot],
-                                                    m_HeightSampler, slot);
+        m_Device->UpdateCombinedImageSamplerBinding(
+            set, kCBTPageCacheBinding, RingElementSource(m_BoundPageCache, m_DefaultPageCache, frameSet, slot),
+            m_HeightSampler, slot);
     // Binding 24: the prefiltered height chain (wide arm only, like 21).
     if (has(kCBTHeightChainBinding) && m_HeightRange.IsValid() && m_HeightChain.IsValid())
         m_Device->UpdateStorageBufferBinding(set, kCBTHeightChainBinding, m_HeightChain, 0, 0);
@@ -451,19 +490,30 @@ void CBTResources::WriteOneSet(Rendering::DescriptorSetHandle set,
 }
 
 void CBTResources::UploadFrameParams(uint32_t frameCounter, const CBTFrameParams& params,
-                                     const SphereEditRegions& sphereDirty)
+                                     const SphereEditRegions& sphereDirty, const HeightChangeCells& heightCells)
 {
     if (!m_FrameParams.IsValid())
         return;
+    // The residual is the rounding remainder of the 32-bit corner. A larger value means the two corners name different
+    // terrains: set both with SetPlanarTerrainCorner from one TerrainCorner.
+    assert(std::abs(params.TerrainCornerResidual.x) <=
+               PlanarCornerResidualBound(params.TerrainOrigin[0], params.TerrainSize[0]) &&
+           std::abs(params.TerrainCornerResidual.y) <=
+               PlanarCornerResidualBound(params.TerrainOrigin[1], params.TerrainSize[1]) &&
+           "TerrainCornerResidual is larger than the rounding of the 32-bit corner TerrainOrigin");
     const uint32_t slot = CBTFrameRingSlot(frameCounter);
     void* mapped = m_Device->MapBuffer(m_FrameParams);
     if (!mapped)
         return;
-    auto* dst = reinterpret_cast<CBTFrameParams*>(static_cast<uint8_t*>(mapped) +
-                                                  static_cast<size_t>(slot) * sizeof(CBTFrameParams));
+    uint8_t* slotBytes = static_cast<uint8_t*>(mapped) + static_cast<size_t>(slot) * kCBTFrameSlotBytes;
+    auto* dst = reinterpret_cast<CBTFrameParams*>(slotBytes);
     std::memcpy(dst, &params, sizeof(CBTFrameParams));
+    // Classify reads the cells only under a planar rect with area, so a frame without one skips the copy.
+    if (heightCells.HasArea())
+        std::memcpy(slotBytes + sizeof(CBTFrameParams), heightCells.Words().data(),
+                    kHeightChangeWords * sizeof(uint32_t));
     // The first word of this frame's page tables travels with the frame that reads it (CBT_PageRingBase).
-    dst->PageParams[kCBTPageRingBaseLane] = static_cast<float>(m_PageTableBaseWord);
+    dst->PageParams[kCBTPageRingBaseLane] = m_PageTableBaseWord;
     for (Mathematics::Vector4& rect : dst->SphereDirty)
         rect = Mathematics::Vector4{};
     for (uint32_t i = 0; i < sphereDirty.Count; ++i)
@@ -502,9 +552,9 @@ bool CBTResources::ProvisionHeightChainWords(uint32_t words)
                            static_cast<uint64_t>(words) * sizeof(uint32_t) / 1024u);
         return false;
     }
-    // The compute sets are shared by every frame slot and rewritten in place, and the draw binds the
-    // buffer by handle: wait for the previous graphics users before replacing it, without changing the
-    // device-wide idle state during render-graph declaration.
+    // Every copy of the compute sets is rewritten in place below, and the draw binds the buffer by handle:
+    // wait for the previous graphics users before replacing it, without changing the device-wide idle
+    // state during render-graph declaration.
     m_Device->WaitGpuSyncToken(m_Device->LastGraphicsSubmissionToken());
     m_Device->DestroyBuffer(m_HeightChain);
     m_PersistentBytes -= static_cast<uint64_t>(m_HeightChainWords) * sizeof(uint32_t);
@@ -526,6 +576,7 @@ bool CBTResources::CreateNormalChain(uint32_t width, uint32_t height, uint32_t m
     td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource) | static_cast<uint32_t>(TextureUsage::UnorderedAccess) |
                static_cast<uint32_t>(TextureUsage::TransferSrc); // TransferSrc: readback for the tests and the debug server
     td.persistent = true;
+    td.sampledInGeneralLayout = true; // GetNormalChainTexture says why
     td.debugName = "CBT.NormalChain";
     const TextureHandle texture = m_Device->CreateTexture(td);
     if (!texture.IsValid())
@@ -545,10 +596,10 @@ bool CBTResources::CreateNormalChain(uint32_t width, uint32_t height, uint32_t m
             return false;
         }
     }
-    // Rest it in ShaderResource, the state the render graph imports it in every frame.
+    // Rest it in GENERAL (UnorderedAccess), the state the render graph imports it in every frame.
     auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
     cl->Begin();
-    cl->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::Undefined, ResourceState::ShaderResource, 0u, mips));
+    cl->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::Undefined, ResourceState::UnorderedAccess, 0u, mips));
     cl->End();
     std::vector<CommandList*> lists{cl.get()};
     m_Device->ExecuteCommandLists(lists);
@@ -584,7 +635,7 @@ bool CBTResources::ProvisionNormalChain(uint32_t samplesX, uint32_t samplesZ)
         return false;
     if (lattice == m_NormalChainLattice)
         return true;
-    // The descriptor sets are shared by every frame slot and the surface binds the texture by handle:
+    // Every copy of the sets is rewritten in place below, and the surface binds the texture by handle:
     // wait for the previous graphics users before replacing it (as ProvisionHeightChainWords).
     m_Device->WaitGpuSyncToken(m_Device->LastGraphicsSubmissionToken());
     DestroyNormalChain();
@@ -629,35 +680,29 @@ void CBTResources::UploadSurfaceParams(uint32_t frameCounter, const CBTSurfacePa
     m_Device->UnmapBuffer(m_SurfaceParams);
 }
 
-// Rewrite one ring element of a terrain-source binding in every set that binds it.
-// On the web build each kernel binds its OWN set (bind groups must match the
-// kernel's exact layout), so a runtime rebind must fan out — writing only
-// m_DescriptorSet updates a set no web kernel binds, and VertexEval keeps
-// sampling whatever the set held at creation (the flat default: terrain uploads
-// land in the texture yet the terrain renders flat, with no validation error).
-// The backend drops writes to bindings a set's layout does not declare, so the
-// fan-out is safe for kernels without the binding.
+// The write goes to every set of one copy: on the web build each kernel binds its own set, and
+// a set that is not written keeps the flat default with no validation error. The backend drops
+// a write to a binding that a set's layout does not declare.
 void CBTResources::UpdateTerrainSourceBinding(uint32_t binding, Rendering::TextureHandle texture,
-                                              uint32_t slot)
+                                              uint32_t boundSlot)
 {
-    if (m_KernelSets.empty())
+    const uint32_t perFrame = SetsPerFrame();
+    const size_t first = static_cast<size_t>(boundSlot % m_FrameSets) * perFrame;
+    const uint32_t element = boundSlot % m_TextureRing;
+    if (m_UnframedSubmitPending)
     {
-        m_Device->UpdateCombinedImageSamplerBinding(m_DescriptorSet, binding, texture,
-                                                    m_HeightSampler, slot);
-        return;
+        m_Device->WaitGpuSyncToken(m_Device->LastGraphicsSubmissionToken());
+        m_UnframedSubmitPending = false;
     }
-    for (const auto& set : m_KernelSets)
-    {
-        if (set.IsValid())
-            m_Device->UpdateCombinedImageSamplerBinding(set, binding, texture, m_HeightSampler, slot);
-    }
+    for (size_t i = first; i < first + perFrame && i < m_Sets.size(); ++i)
+        m_Device->UpdateCombinedImageSamplerBinding(m_Sets[i], binding, texture, m_HeightSampler, element);
 }
 
 void CBTResources::SetHeightSource(uint32_t frameCounter, Rendering::TextureHandle texture)
 {
     if (!m_Ready)
         return;
-    const uint32_t slot = CBTTextureRingSlot(frameCounter, m_TextureRing);
+    const uint32_t slot = BoundSlot(frameCounter);
     const Rendering::TextureHandle target = texture.IsValid() ? texture : m_DefaultHeight;
     if (target == m_BoundHeight[slot])
         return; // unchanged — nothing to rewrite in this frame's element
@@ -670,7 +715,7 @@ Rendering::TextureHandle CBTResources::GetBoundHeightSource(uint32_t frameCounte
 {
     if (!m_Ready)
         return {};
-    const Rendering::TextureHandle bound = m_BoundHeight[CBTTextureRingSlot(frameCounter, m_TextureRing)];
+    const Rendering::TextureHandle bound = m_BoundHeight[BoundSlot(frameCounter)];
     return bound.IsValid() ? bound : m_DefaultHeight;
 }
 
@@ -678,7 +723,7 @@ void CBTResources::SetAtlasSource(uint32_t frameCounter, Rendering::TextureHandl
 {
     if (!m_Ready)
         return;
-    const uint32_t slot = CBTTextureRingSlot(frameCounter, m_TextureRing);
+    const uint32_t slot = BoundSlot(frameCounter);
     const Rendering::TextureHandle target = atlasTexture.IsValid() ? atlasTexture : m_DefaultAtlasHeight;
     if (target == m_BoundAtlasHeight[slot])
         return; // unchanged — nothing to rewrite in this frame's element
@@ -691,7 +736,7 @@ void CBTResources::SetCoarseSource(uint32_t frameCounter, Rendering::TextureHand
 {
     if (!m_Ready)
         return;
-    const uint32_t slot = CBTTextureRingSlot(frameCounter, m_TextureRing);
+    const uint32_t slot = BoundSlot(frameCounter);
     const Rendering::TextureHandle target = coarseTexture.IsValid() ? coarseTexture : m_DefaultAtlasCoarse;
     if (target == m_BoundAtlasCoarse[slot])
         return;
@@ -704,7 +749,7 @@ void CBTResources::SetPageCacheSource(uint32_t frameCounter, Rendering::TextureH
 {
     if (!m_Ready || !m_DefaultPageCache.IsValid())
         return;
-    const uint32_t slot = CBTTextureRingSlot(frameCounter, m_TextureRing);
+    const uint32_t slot = BoundSlot(frameCounter);
     const Rendering::TextureHandle target = cacheTexture.IsValid() ? cacheTexture : m_DefaultPageCache;
     if (target == m_BoundPageCache[slot])
         return;
@@ -739,8 +784,8 @@ void CBTResources::SetPageTable(Rendering::BufferHandle ring, uint32_t firstWord
     m_PageTableBaseWord = ring.IsValid() ? firstWord : 0u;
     if (target == m_PageTable)
         return;
-    // The descriptor sets are shared by every frame slot and rewritten in place below. Wait for their
-    // previous graphics users before the binding changes, without changing the device-wide idle state.
+    // Every copy of the sets is rewritten in place below. Wait for their previous graphics users before
+    // the binding changes, without changing the device-wide idle state.
     m_Device->WaitGpuSyncToken(m_Device->LastGraphicsSubmissionToken());
     m_PageTable = target;
     WriteDescriptorSet();
@@ -754,7 +799,7 @@ bool CBTResources::RebindTerrainSourcesToDefault()
     auto rebindRing = [&](std::array<Rendering::TextureHandle, kCBTTextureRingMax>& ring,
                           Rendering::TextureHandle def, uint32_t binding)
     {
-        for (uint32_t slot = 0; slot < m_TextureRing; ++slot)
+        for (uint32_t slot = 0; slot < m_BoundRing; ++slot)
         {
             if (ring[slot] == def)
                 continue; // already the default — leave the descriptor untouched
@@ -820,9 +865,11 @@ void CBTResources::Shutdown()
 {
     if (m_Device)
     {
-        if (m_DescriptorSet.IsValid())
-            m_Device->DestroyDescriptorSet(m_DescriptorSet);
-        m_DescriptorSet = {};
+        for (Rendering::DescriptorSetHandle set : m_Sets)
+        {
+            if (set.IsValid())
+                m_Device->DestroyDescriptorSet(set);
+        }
         for (auto& b : m_Buffers)
         {
             if (b.IsValid())
@@ -884,8 +931,13 @@ void CBTResources::Shutdown()
         m_Readback = {};
     }
     m_PoolSize = 0;
+    m_CullViewStreams = 1u;
+    m_RefusedCullViewStreams = 0u;
     m_PersistentBytes = 0;
     m_ReadbackSize = 0;
+    m_Sets.clear();
+    m_KernelSetBindings.clear();
+    m_UnframedSubmitPending = false;
     m_Ready = false;
     m_Device = nullptr;
 }
@@ -896,7 +948,9 @@ void CBTResources::ReprovisionAfterDeviceRebuild()
     // rebuild teardown, so calling Destroy* here would re-enter destruction on dead
     // handles. Nulling m_Device additionally makes the Shutdown() that Initialize()
     // runs first a no-op, so the re-bring-up cannot resurrect that path.
-    m_DescriptorSet = {};
+    m_Sets.clear();
+    m_KernelSetBindings.clear();
+    m_UnframedSubmitPending = false;
     for (auto& b : m_Buffers)
         b = {};
     m_IdentityIndexBuffer = {};
@@ -926,6 +980,8 @@ void CBTResources::ReprovisionAfterDeviceRebuild()
     m_HeightSampler = {};
     m_Readback = {};
     m_PoolSize = 0;
+    m_CullViewStreams = 1u;
+    m_RefusedCullViewStreams = 0u;
     m_PersistentBytes = 0;
     m_ReadbackSize = 0;
     m_Ready = false;
@@ -947,7 +1003,45 @@ uint64_t CBTResources::GetBufferByteSize(CBTBinding binding) const
     const uint32_t idx = static_cast<uint32_t>(binding);
     if (idx >= kCBTBindingCount)
         return 0;
-    return SpecFor(binding, m_PoolSize).bytes;
+    const uint64_t bytes = SpecFor(binding, m_PoolSize).bytes;
+    return binding == CBTBinding::IndicesVisible ? bytes * m_CullViewStreams : bytes;
+}
+
+bool CBTResources::ProvisionCullViewStreams(uint32_t views)
+{
+    assert(views >= 1u && views <= kCBTMaxCullViews && "a cull-view table holds 1 to kCBTMaxCullViews views");
+    if (!m_Ready)
+        return false;
+    if (views <= m_CullViewStreams)
+        return true;
+    // A refused size is not tried again until the resources are made again: the views past the streams
+    // that fit draw every leaf.
+    if (m_RefusedCullViewStreams != 0u && views >= m_RefusedCullViewStreams)
+        return false;
+    const uint64_t streamBytes = SpecFor(CBTBinding::IndicesVisible, m_PoolSize).bytes;
+    // Create first: a refused allocation leaves the previous buffer, and the sets that point at it.
+    const BufferHandle next = CreateStorageBuffer(streamBytes * views, 0u, "CBT.IndicesVisible");
+    if (!next.IsValid())
+    {
+        m_RefusedCullViewStreams = views;
+        Logger::Log::Error("CBTResources: failed to grow the visible streams to {} views ({} MiB in total); the "
+                           "views past {} draw every leaf of the tree",
+                           views, streamBytes * views / (1024u * 1024u), m_CullViewStreams);
+        return false;
+    }
+    // The draw binds the buffer by handle: wait for its previous graphics users before the swap. The
+    // caller grows the streams only for a table that is new in this frame's params, so this frame's
+    // update writes every listed stream before a draw reads it.
+    m_Device->WaitGpuSyncToken(m_Device->LastGraphicsSubmissionToken());
+    BufferHandle& streams = m_Buffers[static_cast<uint32_t>(CBTBinding::IndicesVisible)];
+    m_Device->DestroyBuffer(streams);
+    streams = next;
+    m_PersistentBytes += streamBytes * (views - m_CullViewStreams);
+    m_CullViewStreams = views;
+    WriteDescriptorSet();
+    Logger::Log::Info("CBTResources: visible streams grown to {} views ({} MiB in total)", views,
+                      streamBytes * views / (1024u * 1024u));
+    return true;
 }
 
 } // namespace GameEngine::CBTTerrain

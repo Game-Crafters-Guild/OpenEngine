@@ -44,11 +44,13 @@ bool DepthUpsamplePass::LoadVariant(IDevice& device, const char* package, const 
     DynamicStateInfo dyn{};
     dyn.states = {DynamicState::Viewport, DynamicState::Scissor};
     gd.DynamicState = dyn;
-    out.Set0Layout = DescriptorSetLayoutDesc{};
+    out.Set0Desc = DescriptorSetDesc{};
+    out.Set0Desc.transient = true;
+    out.Set0Desc.debugName = "DepthUpsample.Set0";
     auto patchLayout = [&out](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
     {
         if (setIndex == 0)
-            out.Set0Layout = dsl;
+            out.Set0Desc.layout = dsl;
     };
     std::string err;
     MaterialHelper::ApplyShaderMetaToGraphicsDesc(device, *out.Meta, gd, MaterialBuilder::MergeMode::Auto,
@@ -107,11 +109,7 @@ void DepthUpsamplePass::Declare(RenderGraph::RGFrame& frame,
                             static_cast<float>(outHeight));
             cl->SetScissor(0, 0, outWidth, outHeight);
 
-            DescriptorSetDesc dsDesc{};
-            dsDesc.layout = variant.Set0Layout;
-            dsDesc.transient = true;
-            dsDesc.debugName = "DepthUpsample.Set0";
-            auto ds = dev->CreateDescriptorSet(dsDesc);
+            auto ds = dev->CreateDescriptorSet(variant.Set0Desc);
             {
                 NamedDescriptorWriter wd(dev, ds, *variant.Meta, 0);
                 if (!wd.TryAddCombinedImageSampler("uDepth", depthTex, m_Sampler))

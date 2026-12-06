@@ -248,11 +248,16 @@ namespace GameEngine.Scripting
 
         public static Result CommitSave(string slot) => (Result)GE_Platform_CommitSave(slot);
 
+        /// <returns><see cref="Result.IOError"/> when the provider could not store the change (call again to store it),
+        /// or when the stored achievements cannot be read and nothing changed.</returns>
         public static Result UnlockAchievement(string id) => (Result)GE_Platform_UnlockAchievement(id);
 
+        /// <returns><see cref="Result.IOError"/> when the provider could not store the change (call again to store it),
+        /// or when the stored achievements cannot be read and nothing changed.</returns>
         public static Result SetAchievementProgress(string id, uint current, uint target)
             => (Result)GE_Platform_SetAchievementProgress(id, current, target);
 
+        /// <returns><see cref="Result.IOError"/> when the stored achievements cannot be read.</returns>
         public static Result GetAchievementState(string id, out AchievementState state)
         {
             var result = (Result)GE_Platform_GetAchievementState(id, out var unlocked, out var current, out var target);

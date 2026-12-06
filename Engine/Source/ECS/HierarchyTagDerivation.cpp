@@ -28,8 +28,6 @@ bool HierarchyTagDerivation<TSelf, TDerived>::BindIfNeeded(World& world)
     // Every pass has to see the rows the enable model hides: they are classified too.
     m_ParentQuery.emplace(&world);
     m_ParentQuery->IncludeDisabled();
-    m_ParentChangeQuery.emplace(&world);
-    m_ParentChangeQuery->IncludeDisabled();
     m_SelfQuery.emplace(&world);
     m_SelfQuery->IncludeDisabled();
     m_TaggedQuery.emplace(&world);
@@ -45,8 +43,7 @@ bool HierarchyTagDerivation<TSelf, TDerived>::HasParentColumnChange(uint64 entry
     {
         if (!m_ParentGateValid)
             m_ParentGate.LastRunVersion = 0; // see everything once
-        m_ParentChangeQuery->Changed<Parent>(m_ParentGate);
-        m_ParentChangeQuery->BatchEach([&](const Parent*, std::size_t) { changed = true; });
+        changed = m_ParentQuery->ColumnChangedSince<Parent>(m_ParentGate);
     }
     else
     {
@@ -64,9 +61,9 @@ template <class TSelf, class TDerived>
 typename HierarchyTagDerivation<TSelf, TDerived>::EntityState*
 HierarchyTagDerivation<TSelf, TDerived>::FindState(EntityHandle entity)
 {
-    if (!entity.IsValid() || entity.index >= m_States.size())
+    if (!entity.IsValid() || entity.Index >= m_States.size())
         return nullptr;
-    EntityState& state = m_States[entity.index];
+    EntityState& state = m_States[entity.Index];
     if (state.Stamp != m_RunStamp || state.Entity != entity)
         return nullptr;
     return &state;
@@ -76,7 +73,7 @@ template <class TSelf, class TDerived>
 typename HierarchyTagDerivation<TSelf, TDerived>::EntityState&
 HierarchyTagDerivation<TSelf, TDerived>::TouchState(EntityHandle entity)
 {
-    EntityState& state = m_States[entity.index];
+    EntityState& state = m_States[entity.Index];
     if (state.Stamp != m_RunStamp || state.Entity != entity)
     {
         state.Stamp = m_RunStamp;
@@ -147,7 +144,7 @@ bool HierarchyTagDerivation<TSelf, TDerived>::ResolveInherited(EntityHandle enti
         if ((state->Flags & kVisiting) != 0)
             break; // a Parent cycle: the entity that closed it counts as a root
         state->Flags |= kVisiting;
-        m_Chain.push_back(current.index);
+        m_Chain.push_back(current.Index);
         if ((state->Flags & kSelfTagged) != 0)
         {
             inherited = true;

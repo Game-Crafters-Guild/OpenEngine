@@ -1,55 +1,164 @@
 ---
 title: Scene raycast
-description: Cast a ray against the rendered scene (the meshes, the built-in primitives and the terrain) from native C++, with the options, the hit, meshes still preparing their picking data, and the thread rule.
+description: Cast a ray against the rendered scene (the meshes, the built-in primitives and the terrain) from a C# script or native C++, with the options, the hit, the inputs a cast refuses, the cost, and the thread rule.
 ---
 
-`Scene::RaycastScene` in `Scene/SceneRaycast.h` casts a world-space ray against what the scene draws: every entity with a `WorldTransform` and a `MeshRenderer`, and the terrain. It answers with the triangle it hits, not with a physics body, so it works outside play mode and on meshes that have no collider. For a ray against the physics world, use [Physics from scripts](physics-from-scripts.mdx). +Y is up.
+A scene raycast casts a world-space ray against what the scene draws: every entity with a `WorldTransform` and a `MeshRenderer`, and the terrain. It answers with the surface it hits, not with a physics body, so it works on meshes that have no collider. For a ray against the physics world, use [Physics from scripts](physics-from-scripts.mdx#cast-a-ray). +Y is up.
 
-Give the ray a unit direction. The raycast does not normalize it, and every distance (`MaxDistance` and the hit's `Distance`) is in units of the direction's length: meters when the direction has length 1.
+A C# script calls `Scene.RayCast` and `Scene.RayCastAll` in `GameEngine.Scripting`. A native C++ script calls the same functions in `Scene/SceneScriptApi.h`, or `Scene::RaycastScene` in `Scene/SceneRaycast.h` for every option (see [The native call](#the-native-call)).
 
-```cpp
+## Cast a ray
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Scene/SceneScriptApi.h"
+bool RayCast(ECS::World& world, Mathematics::WorldPosition origin, Mathematics::Vector3 direction, SceneHit& hit,
+             float maxDistance = 1000.0f, std::uint32_t renderLayers = kAllRenderLayers, bool includeTerrain = true);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+public static bool RayCast(WorldPosition origin, Vector3 direction, out SceneHit hit, float maxDistance = 1000f,
+                           uint renderLayers = Scene.AllRenderLayers, bool includeTerrain = true);
+```
+
+::::
+:::::
+
+`RayCast` finds the nearest hit along the ray within `maxDistance` meters. It returns false when the ray hits nothing. The direction does not have to be of length 1.
+
+- Only renderers on a render layer of `renderLayers` are hit. These are render layers, the layers a camera draws, not the collision layers of `Physics.RayCast`. Give the `Bits` of a `RenderLayerMask`, such as `RenderLayers.Find("Props").Bits`. The mask does not apply to the terrain.
+- Set `includeTerrain` to false to cast against the renderers only.
+- Disabled entities are not hit.
+
+`SceneHit` holds the `Entity` that draws the surface, the hit `Point`, the `Normal` of the face there, the `Distance` from the origin in meters, and the `Kind` of surface: `Mesh` (a mesh of a model), `Primitive` (a built-in cube, sphere, capsule or plane) or `Terrain`. After a miss, `hit` holds the defaults: `Entity.None`, a zero point, a normal of +Y, and the kind `None`.
+
+The entity is the one that has the `MeshRenderer`. In a model or a prefab, that is a child entity, not the root that your script placed. To find the object that was hit, follow the `Parent` component of the entity up to an entity that your script knows, such as one in a list of the units that it spawned.
+
+The origin and the point are `WorldPosition` values. The ray starts at the exact origin, so far from the world origin a hit keeps the precision that it has near the world origin; [Far from the world origin](#far-from-the-world-origin) gives the limits.
+
+```csharp title="Put a marker on the ground under a point"
+WorldPosition above = point + new Vector3(0f, 100f, 0f);
+if (Scene.RayCast(above, -Vector3.UnitY, out SceneHit ground, maxDistance: 200f))
+    PlaceMarker(ground.Point, ground.Normal);
+```
+
+`point` and `PlaceMarker` stand for your own code.
+
+## Find every hit along a ray
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Scene/SceneScriptApi.h"
+std::int32_t RayCastAll(ECS::World& world, Mathematics::WorldPosition origin, Mathematics::Vector3 direction,
+                        std::span<SceneHit> hits, float maxDistance = 1000.0f,
+                        std::uint32_t renderLayers = kAllRenderLayers, bool includeTerrain = true);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+public static int RayCastAll(WorldPosition origin, Vector3 direction, Span<SceneHit> hits, float maxDistance = 1000f,
+                             uint renderLayers = Scene.AllRenderLayers, bool includeTerrain = true);
+```
+
+::::
+:::::
+
+You give the buffer, and the call writes a `SceneHit` for every hit along the ray within `maxDistance` into it, nearest first. Each renderer gives one hit, where the ray first meets it. The terrain gives at most its nearest hit. The direction, `renderLayers` and `includeTerrain` work as for `RayCast`.
+
+The call returns the number of hits there are. When that number is more than the buffer holds, the buffer gets the nearest hits that fit, and the number tells you the size of the buffer that holds all of them. An empty buffer asks for the number only.
+
+```csharp title="Every renderer between the camera and the player"
+Span<SceneHit> hits = stackalloc SceneHit[8];
+Vector3 toPlayer = playerPosition - cameraPosition;
+float reach = toPlayer.Length() - playerRadius; // stop short of the player's own mesh
+int count = reach > 0f ? Scene.RayCastAll(cameraPosition, toPlayer, hits, maxDistance: reach, includeTerrain: false) : 0;
+for (int i = 0; i < Math.Min(count, hits.Length); i++)
+    FadeOut(hits[i].Entity);
+```
+
+The ray stops `playerRadius` short of the player's position, so the player's own mesh is not in the list. `playerPosition`, `cameraPosition`, `playerRadius` and `FadeOut` stand for your own code.
+
+## Inputs a cast refuses
+
+`RayCast` returns false, with `hit` at its defaults as after a miss, and `RayCastAll` returns 0 and writes nothing into `hits`, when:
+
+- the origin or the direction has a NaN or infinite component;
+- the origin is more than about 2.2e12 m (2.2 billion kilometers) from the world origin on an axis;
+- the direction is too short or too long to normalize in float: its length is below about 1e-19 or above about 1.8e19;
+- `maxDistance` is zero, negative, NaN or infinite.
+
+## The hit
+
+A mesh and the terrain at the same distance (within 1e-5 of the distance, 1 mm at 100 m) answer with the mesh, in both calls: a mesh laid flush on the ground, such as a road or a floor plate, is what was put on top of it. On a slope of a large planet the ground can answer first; [Far from the world origin](#far-from-the-world-origin) says why. A ray that starts inside a mesh hits the mesh's far face, from the inside. The normal is perpendicular to the face that was hit, also when the entity is scaled by different amounts along its axes.
+
+## The picking data of a mesh, and the cost
+
+A mesh of 256 triangles or more is tested through a bounding volume hierarchy, its picking data. The data is not made when the mesh loads. The script calls answer exactly on every cast: the first ray that reaches the box of such a mesh makes its data first, on the main thread, and the ray then tests the mesh. That costs one build, or one load from the project's cache, for each mesh, once, and again after the model is reloaded. Later rays reuse the data.
+
+A ray that hits the terrain where only a coarse page of its heights is loaded reads the finest page there on the main thread before it answers. A script that casts many rays each frame over far terrain pays for those reads on the main thread.
+
+## The native call
+
+`Scene::RaycastScene` in `Scene/SceneRaycast.h` takes a `Mathematics::WorldRay` and a `PickOptions`, and gives every option of the scene raycast. The ray has an `Origin` and a `Direction`. The origin is a `Mathematics::WorldPosition`, three doubles: an entity's transform gives one with `GetPosition()`, and a point you hold as a `Vector3` becomes one with `WorldPosition::FromVector3`. Give the ray a unit direction. The raycast does not normalize it, and every distance (`MaxDistance` and the hit's `Distance`) is in units of the direction's length: meters when the direction has length 1. A ray whose origin is more than about 2.2e12 m from the world origin on an axis (`WorldPosition::IsInSectorRange` is false) gives no hit, from `RaycastScene` and from `RaycastSceneAll`.
+
+By default the native call does not wait for the picking data of a mesh. The first ray that reaches the mesh starts a job that builds the data, or loads it from the cache. Until the job finishes, the mesh gives no hit, the ray can hit what is behind it, and the result has `MeshBvhPending` set. Set `WaitForMeshBvh` to get the exact answer at once, as the script calls do.
+
+```cpp title="Measure the ground height under a point"
 #include "Scene/SceneRaycast.h"
 
-GameEngine::Mathematics::Ray3D ray;
-ray.origin = GameEngine::Mathematics::Vector3(x, 100.0f, z);
-ray.direction = GameEngine::Mathematics::Vector3(0.0f, -1.0f, 0.0f);
+using namespace GameEngine;
 
-GameEngine::Scene::PickOptions options;
+const Mathematics::WorldRay ray{Mathematics::WorldPosition{x, 100.0, z}, Mathematics::Vector3(0.0f, -1.0f, 0.0f)};
+
+Scene::PickOptions options;
 options.MaxDistance = 1000.0f;
-const GameEngine::Scene::PickResult result = GameEngine::Scene::RaycastScene(ray, world, options);
+const Scene::PickResult result = Scene::RaycastScene(ray, world, options);
 if (result.MeshBvhPending)
     return; // ask again next frame: a mesh on the ray is still preparing its picking data
 if (result.Hit)
-    groundHeight = result.Best.Point.y;
+    groundHeight = result.Best.Point.Y;
 ```
 
-`RaycastSceneAll` fills a list with every hit along the ray, front to back. The terrain gives at most its nearest hit. It returns true when a mesh on the ray is still preparing its picking data and gave no hit, so the list may change on a later frame.
+Code that holds a 32-bit `Mathematics::Ray3D` casts it as `Mathematics::WorldRay{Mathematics::WorldPosition::FromVector3(ray.origin), ray.direction}`.
 
-## Options
+`RaycastSceneAll` fills a list with every hit along the ray, front to back. The terrain gives at most its nearest hit. It returns true when a mesh on the ray is still preparing its picking data and gave no hit, so the list may change on a later frame.
 
 | Field | Default | What it does |
 | --- | --- | --- |
 | `IncludeMeshes` | true | Test the meshes of model assets. |
 | `IncludePrimitives` | true | Test the built-in primitives (cube, sphere, capsule, plane). |
 | `IncludeTerrain` | true | Test the terrain. |
-| `IncludeBoundsFallback` | false | A renderer with no CPU mesh, or a mesh still preparing its picking data, answers with the top of its world box. Turn it on for a click that selects an object; leave it off when the hit becomes data, such as a height to place an object on. |
+| `IncludeBoundsFallback` | false | A renderer with no CPU mesh, or a mesh still preparing its picking data, answers with the point where the ray enters its world box. A ray that starts inside the box answers at its own origin. Turn it on for a click that selects an object; leave it off when the hit becomes data, such as a height to place an object on. |
 | `IncludeDisabled` | false | Test disabled entities too. |
 | `LayerMask` | all layers | Test only renderers on these render layers. |
 | `MaxDistance` | infinity | The farthest hit, in units of the direction's length. |
 | `IgnoreEntities` | empty | Entities the ray passes through, such as the object being placed. |
 | `RestrictToEntity` | none | Test this entity's mesh and nothing else. |
 | `WaitForSceneTlas` | true | Bring the scene's spatial index up to date before the ray, which blocks while it refits after something moved. |
+| `WaitForMeshBvh` | false | Make the picking data of a mesh on the calling thread when the ray reaches a mesh whose data is not ready, so the answer is exact and never `MeshBvhPending`. |
 
-## The hit
+`PickResult::Hit` says whether anything was hit, and `Best` is the nearest hit. A `PickHit` carries the entity, its `Kind` (`Mesh`, `Primitive`, `Terrain` or `Bounds`), the world position `Point` (a `WorldPosition`), the normal, and the distance along the ray. `hit.Point - ray.Origin` is the offset from the ray's origin to the hit as a `Vector3`. A mesh or primitive hit also carries the submesh, the triangle index and the barycentric coordinates. With `IncludeBoundsFallback` on, a mesh still preparing its picking data answers with its box, and that hit has `MeshBvhPending` set.
 
-`PickResult::Hit` says whether anything was hit, and `Best` is the nearest hit. A `PickHit` carries the entity, its `Kind` (`Mesh`, `Primitive`, `Terrain` or `Bounds`), the world position and normal, and the distance along the ray. A mesh or primitive hit also carries the submesh, the triangle index and the barycentric coordinates. The normal is perpendicular to the face that was hit, also when the entity is scaled by different amounts along its axes.
+The spline recipes hold this way: a recipe whose ground is a mesh still preparing its picking data keeps its previous pieces and builds when the data is ready.
 
-A mesh and the terrain at the same distance (within 1e-5 of the distance, 1 mm at 100 m) answer with the mesh, in both calls: a mesh laid flush on the ground, such as a road or a floor plate, is what was put on top of it. A ray that starts inside a mesh hits the mesh's far face, from the inside.
+## Far from the world origin
 
-## Meshes still preparing their picking data
+The raycast tests each mesh, and marches each planar terrain, relative to the ray's origin, and the scene's spatial index, which finds the meshes along the ray, holds each box relative to the center of its 1,024 m world sector. So at any distance from the world origin, the distance and the point of a mesh hit keep the precision of the ray's own reach (about 1 micrometer at 10 m), and a hit on a planar terrain lands as close to the ground as it does at the world origin. Pass the origin as you hold it: a `Vector3` that held it first has already rounded it, by up to 16 mm at 300 km.
 
-A mesh of 256 triangles or more is tested through a bounding volume hierarchy, its picking data. The first ray that reaches the mesh starts a job that builds the data, or loads it from the project's cache, and the ray does not wait for it. Until the job finishes, the mesh gives no hit and the result has `MeshBvhPending` set when the mesh was nearer than every hit. Treat that result as "not known yet" and cast again on a later frame. With `IncludeBoundsFallback` on, the mesh answers with its box instead, and that hit has `MeshBvhPending` set. The spline recipes hold this way: a recipe whose ground is a mesh still preparing its picking data keeps its previous pieces and builds when the data is ready.
+A ray reaches any distance: it finds a mesh 1,100 km away, with the hit's `Distance` within 0.25 m, as a flight or space game needs for a far ship. The index tests the sectors that the ray passes through in order along the ray, so `RaycastScene` stops searching in the sector of the nearest hit. A mesh that moves into a sector is found there at once, also when it moved only a short way across the sector's edge. A mesh whose box covers more than 64 sectors (several kilometers across, such as a large ground or water plane) is tested for every ray.
+
+Two parts of the raycast do not have this precision:
+
+- The spatial index tests each box in 32-bit coordinates relative to the box's sector, from the ray's origin rounded relative to that sector. Within about 16 km of the ray's origin, a ray finds a mesh it passes 1 mm inside of. Farther along the ray this margin grows with the distance, to about 16 mm at 300 km. The index's distances along the ray can be off by more: about 2.5 mm at 16 km and 6 cm at 300 km. So `MaxDistance` can drop a mesh whose surface lies that close inside it, and `RaycastScene` can answer with the farther of two surfaces of different entities that are that close along the ray. A mesh whose box covers more than 64 sectors is tested relative to the sector that holds its center, so for it these figures apply at the distance from the ray's origin to that center. A ray with `RestrictToEntity` does not use the index.
+- A hit on a planet's ground is solved in double around the planet's center, the position of the planet's entity, from the ray's exact origin, and its `Distance` is measured from that origin, as a mesh hit's is: for a planet near the world origin, a ray from 10 m above the ground of a planet of an Earth radius lands within 1 mm of the ground that it reads. The raycast reads the ground's height in the direction of the hit from the planet's center rounded to 32 bits, which is up to about 0.2 m from the exact direction along the ground on each axis at an Earth radius (9 mm at 300 km). On a slope the height can be off by the slope times that distance, so there the rule that a mesh laid flush on the ground answers before the ground does not hold, and the ground can answer first.
 
 ## Thread rule
 
-Call the raycast on the main thread. It reads the live world and the CPU meshes of resident models, which a hot reload changes there.
+Call the raycast on the main thread. It reads the live world and the CPU meshes of resident models, which a hot reload changes there. A C# call from another thread, such as `Task.Run`, a timer or a job, throws `EngineCallException`.

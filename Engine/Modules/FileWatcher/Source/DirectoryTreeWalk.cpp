@@ -42,13 +42,18 @@ DirectoryTreeWalk::~DirectoryTreeWalk()
     Close();
 }
 
-void DirectoryTreeWalk::Begin(const std::filesystem::path& root)
+void DirectoryTreeWalk::Begin(const std::filesystem::path& root, std::string_view under)
 {
     Close();
     m_PathText.assign(root.native());
     m_RelativeStart = m_PathText.size();
     if (!m_PathText.empty() && m_PathText.back() != '/')
         ++m_RelativeStart;
+    if (!under.empty())
+    {
+        AppendSeparatorIfNeeded();
+        m_PathText.append(under);
+    }
     m_CurrentType = EntryType::Other;
     Descend();
 }

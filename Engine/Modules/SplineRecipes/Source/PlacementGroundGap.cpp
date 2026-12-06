@@ -36,8 +36,12 @@ Vector3 HalfAxis(const Mathematics::Matrix4x4& worldMatrix, int32 column, float3
 
 void MeasurePieceGroundGap(const TerrainECS::SurfaceHeightQuery& ground,
                            const Mathematics::BoundingBox& localBox,
-                           const Mathematics::Matrix4x4& worldMatrix, PieceGroundGap& out)
+                           const Components::WorldTransform& transform, PieceGroundGap& out)
 {
+    // The underside is built in offsets from the piece's exact position; each probe's ground is read
+    // at the position plus its offset, added in double.
+    const Mathematics::WorldPosition position = transform.GetPosition();
+    const Mathematics::Matrix4x4 worldMatrix = transform.ToMatrix4x4(Vector3{});
     out.Status = GroundGapStatus::NoGroundSampled;
     out.UndersideCenterY = 0.0f;
     out.Probes = {};
@@ -86,27 +90,29 @@ void MeasurePieceGroundGap(const TerrainECS::SurfaceHeightQuery& ground,
         undersideCenter, undersideCenter - halfX - halfZ, undersideCenter + halfX - halfZ,
         undersideCenter - halfX + halfZ, undersideCenter + halfX + halfZ};
 
-    out.UndersideCenterY = undersideCenter.y;
+    out.UndersideCenterY = static_cast<float32>(position.Y + undersideCenter.y);
     out.ProbesRequested = kGroundGapProbeCount;
 
     float32 minGap = std::numeric_limits<float32>::max();
     float32 maxGap = std::numeric_limits<float32>::lowest();
     for (uint32 i = 0u; i < kGroundGapProbeCount; ++i)
     {
+        const Mathematics::WorldPosition point = position + probePoints[i];
+        const Vector3 reported = point - Mathematics::WorldPosition{};
         GroundGapProbe& probe = out.Probes[i];
-        probe.X = probePoints[i].x;
-        probe.Z = probePoints[i].z;
-        probe.UndersideY = probePoints[i].y;
+        probe.X = reported.x;
+        probe.Z = reported.z;
+        probe.UndersideY = reported.y;
 
         // A gap is a precision reading: a coarse level's height would report a gap the drawn ground
         // does not have, so a probe without the finest height there is left unsampled.
         TerrainECS::SurfaceHeightSample sample;
-        if (!ground.SampleHeight(Mathematics::Vector3(probe.X, 0.0f, probe.Z),
+        if (!ground.SampleHeight(Mathematics::WorldPosition{point.X, 0.0, point.Z},
                                  TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
             continue;
 
         probe.GroundY = sample.Height;
-        probe.Gap = probe.UndersideY - sample.Height;
+        probe.Gap = static_cast<float32>(point.Y - static_cast<float64>(sample.Height));
         probe.Sampled = true;
         minGap = std::min(minGap, probe.Gap);
         maxGap = std::max(maxGap, probe.Gap);
@@ -141,9 +147,7 @@ void MeasureRouteGroundGaps(ECS::World& world, ECS::EntityHandle route,
 
         PieceGroundGap gap{};
         gap.Piece = child;
-        MeasurePieceGroundGap(ground, bounds->Box,
-                              worldTransform->ToMatrix4x4(worldTransform->GetPosition() - Mathematics::WorldPosition{}),
-                              gap);
+        MeasurePieceGroundGap(ground, bounds->Box, *worldTransform, gap);
         out.push_back(gap);
     }
 }

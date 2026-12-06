@@ -166,6 +166,18 @@ TEST(RuntimeDependencyStaging, PerConfigCandidatesAndLibPrefixSatisfyOneEntry)
     EXPECT_TRUE(fs::exists(dirs.Dest / "libEngine.so", ec));
 }
 
+// A file name matches a candidate in any letter case, the "lib" prefix too.
+TEST(RuntimeDependencyStaging, ACandidateMatchesAFileNameInAnyLetterCase)
+{
+    StagingDirs dirs("ge_rds_letter_case");
+    Touch(dirs.Source / "LIBFoo.dll");
+    constexpr RuntimeDependency kEntries[] = {{"Foo", "foo", true}};
+
+    ASSERT_TRUE(StageCuratedDependencySet({dirs.Source}, dirs.Dest, kEntries, dirs.Errors))
+        << (dirs.Errors.empty() ? "" : dirs.Errors.front());
+    EXPECT_TRUE(fs::exists(dirs.Dest / "LIBFoo.dll"));
+}
+
 TEST(RuntimeDependencyStaging, ManagedAssembliesShipWithSidecarsAndWithoutEditorOnly)
 {
     StagingDirs dirs("ge_rds_managed");
@@ -450,9 +462,9 @@ TEST(RuntimeDependencyStaging, VcpkgBinDirsDebugFlavorRequiresDebugBin)
 
 TEST(RuntimeDependencyStaging, ReleaseOnlyPortsStageThroughTrailingReleaseBin)
 {
-    // Post-drop layout, modeled on the real x64-windows tree: kept ports keep a
-    // debug variant under debug/bin; the ten release-only ports exist solely
-    // under bin, with release file names.
+    // The real x64-windows layout: kept ports have a debug variant under debug/bin, release-only
+    // ports exist only under bin. libpng is release-only there; this fixture also puts
+    // libpng16d.dll in debug/bin, so one debug-first entry has a file in each directory.
     StagingDirs dirs("ge_rds_release_only");
     FakeVcpkgTree tree(dirs.Root);
     const fs::path sdkRuntime = dirs.Root / "sdk-runtime";
@@ -460,7 +472,7 @@ TEST(RuntimeDependencyStaging, ReleaseOnlyPortsStageThroughTrailingReleaseBin)
     for (const char* name : {"Engine.dll", "GameEngine.Native.dll", "nethost.dll"})
         Touch(sdkRuntime / name);
     for (const char* name : {"glfw3.dll", "lexbor.dll", "utf8proc.dll", "tinyexpr.dll", "thorvg-1.dll",
-                             "meshoptimizer.dll", "ktx.dll", "mimalloc-debug.dll", "mimalloc-redirect.dll"})
+                             "meshoptimizer.dll", "ktx.dll", "libpng16d.dll"})
         Touch(tree.DebugBin / name);
     WriteFile(tree.DebugBin / "pugixml.dll", "debug-flavor");
     WriteFile(tree.DebugBin / "shaderc_shared.dll", "debug-flavor-shaderc");
@@ -468,7 +480,6 @@ TEST(RuntimeDependencyStaging, ReleaseOnlyPortsStageThroughTrailingReleaseBin)
     for (const char* name : {"freetype.dll", "harfbuzz.dll", "zstd.dll", "z.dll", "sqlite3.dll",
                              "libpng16.dll", "brotlicommon.dll", "brotlidec.dll", "bz2.dll", "libcurl.dll",
                              "avutil-60.dll", "avcodec-62.dll", "avformat-62.dll", "swscale-9.dll",
-                             "mimalloc.dll", "mimalloc-redirect.dll",
                              // Release-bin junk the exact candidates must keep excluding.
                              "harfbuzz-subset.dll", "brotlienc.dll"})
         Touch(tree.ReleaseBin / name);
@@ -514,10 +525,10 @@ TEST(RuntimeDependencyStaging, ReleaseOnlyPortsStageThroughTrailingReleaseBin)
         << "shaderc_shared ships under one name in both flavors: debug/bin must win";
     EXPECT_EQ(ReadFile(dirs.Dest / "DirectXTex.dll"), "debug-flavor-directxtex")
         << "DirectXTex ships under one name in both flavors: debug/bin must win";
-    EXPECT_TRUE(fs::exists(dirs.Dest / "mimalloc-debug.dll", ec))
+    EXPECT_TRUE(fs::exists(dirs.Dest / "libpng16d.dll", ec))
         << "debug-first candidate order must pick the debug variant across mixed dirs";
-    EXPECT_FALSE(fs::exists(dirs.Dest / "mimalloc.dll", ec))
-        << "the release mimalloc must not ship into a debug-CRT package";
+    EXPECT_FALSE(fs::exists(dirs.Dest / "libpng16.dll", ec))
+        << "the release libpng must not ship into a debug-CRT package";
     for (const char* junk : {"harfbuzz-subset.dll", "brotlienc.dll"})
         EXPECT_FALSE(fs::exists(dirs.Dest / junk, ec)) << "junk must not ship: " << junk;
 }

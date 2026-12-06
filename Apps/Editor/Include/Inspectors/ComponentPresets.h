@@ -5,9 +5,11 @@
 // creates. One owner for all four answers, so the picker cannot list a preset
 // the command does not build, and no consumer restates the set.
 
+#include "Components/Name.h"
 #include "ECS/ECS.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -124,13 +126,25 @@ struct TerrainAreaPresetAdditions
     ECS::ComponentTypeId AddedEffectTypeId = 0;
 };
 
-/// Add the modifier volume that owns the region, then `area`'s effect stacked
-/// above any effects already on the entity.
+/// Add the modifier volume that owns the region, then `area`'s effect stacked above any effects
+/// already on the entity, with its starting values. `firstAdd` is as SetEffectStartingValues says.
 TerrainAreaPresetAdditions ApplyTerrainAreaPreset(ECS::World& world, ECS::EntityHandle entity,
-                                                  const TerrainAreaPreset& area);
+                                                  const TerrainAreaPreset& area,
+                                                  std::vector<uint8_t>& firstAdd);
+
+/// Sets the starting values on `effect`, just added to `entity` at `stackOrder`; the Add Component preset and
+/// Add Effect call it, and a script's AddComponent and a loaded scene keep the defaults. An empty `firstAdd`
+/// gets the effect's bytes; a filled one (a redo) is written back, so a later brush or terrain does not change it.
+void SetEffectStartingValues(ECS::World& world, ECS::EntityHandle entity, ECS::ComponentTypeId effect,
+                             int32 stackOrder, std::vector<uint8_t>& firstAdd);
 
 /// The undo-stack and menu name for `p`.
 const char* PresetUndoDisplayName(ComponentPreset p);
+
+/// Names `entity` for `p` when its name is still kEmptyEntityName. Returns the name it had, for
+/// the undo of the preset to restore, or nothing when the name stays.
+std::optional<Components::Name> NameEntityForPreset(ECS::World& world, ECS::EntityHandle entity,
+                                                    ComponentPreset p);
 
 /// The components `p` creates — what the picker draws its icon from and what
 /// the inspector scrolls to after an add.

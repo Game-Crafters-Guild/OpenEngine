@@ -11,6 +11,8 @@
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTableCache.h"
 
+#include <cctype>
+#include <clocale>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -211,6 +213,78 @@ TEST(ShaderPropertyGrammar, MalformedRangeUnknownAttributeAndBadTokenAreErrors)
     EXPECT_TRUE(ParseDeclaredProperties(Surface("// @property float 9lives\n")).Rejected());
     EXPECT_TRUE(ParseDeclaredProperties(Surface("// @property enum e default=A\n")).Rejected());
     EXPECT_TRUE(ParseDeclaredProperties(Surface("// @property float a hdr\n")).Rejected());
+}
+
+// Every byte as the first and as a later byte of a name, in the "C" locale. The tag reader splits a line at the space
+// bytes, at '=' and at a leading quote, so those bytes never reach the name test and are left out.
+TEST(ShaderPropertyGrammar, APropertyNameIsAnAsciiIdentifierInTheCLocale)
+{
+    ASSERT_STREQ(std::setlocale(LC_CTYPE, nullptr), "C");
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        if (std::isspace(byte) || c == '=' || c == '"' || c == '\'')
+            continue;
+        const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        const bool digit = c >= '0' && c <= '9';
+        for (const std::string& name : {std::string(1, c) + "a", std::string("a") + c})
+        {
+            const bool identifier = letter || c == '_' || (digit && name[0] == 'a');
+            const auto t = ParseDeclaredProperties(Surface("// @property float " + name + "\n"));
+            if (identifier)
+            {
+                EXPECT_FALSE(t.Rejected()) << "byte " << byte << ": " << Errors(t);
+                EXPECT_NE(t.Find(name), nullptr) << "byte " << byte;
+            }
+            else
+            {
+                ASSERT_TRUE(t.Rejected()) << "byte " << byte;
+                EXPECT_NE(t.Errors[0].Message.find("is not a valid GLSL identifier"), std::string::npos)
+                    << "byte " << byte << ": " << Errors(t);
+            }
+        }
+    }
+}
+
+// A name with a Latin-1 letter is refused in a Latin-1 locale too: a GLSL name is ASCII.
+TEST(ShaderPropertyGrammar, ANameWithALatin1LetterIsRefusedInALatin1Locale)
+{
+    const std::string previous = std::setlocale(LC_CTYPE, nullptr);
+    bool latin1 = false;
+    for (const char* name : {"en_US.ISO8859-1", "en_US.ISO-8859-1", ".1252"})
+        if (!latin1 && std::setlocale(LC_CTYPE, name) != nullptr)
+            latin1 = true;
+    const auto t = ParseDeclaredProperties(Surface("// @property float caf\xE9\n// @property float \xE9t\xE9\n"));
+    std::setlocale(LC_CTYPE, previous.c_str());
+    if (!latin1)
+        GTEST_SKIP() << "this machine has no Latin-1 locale";
+    ASSERT_EQ(t.Errors.size(), 2u) << Errors(t);
+    for (const auto& error : t.Errors)
+        EXPECT_NE(error.Message.find("is not a valid GLSL identifier"), std::string::npos) << Errors(t);
+}
+
+TEST(ShaderPropertyGrammar, ReservedPrefixesAreErrorsInTheirOwnCase)
+{
+    for (const char* name : {"ge_secret", "GE_secret", "gl_secret"})
+    {
+        const auto t = ParseDeclaredProperties(Surface(std::string("// @property float ") + name + "\n"));
+        ASSERT_TRUE(t.Rejected()) << name;
+        EXPECT_NE(t.Errors[0].Message.find("reserved prefix"), std::string::npos) << name;
+    }
+    for (const char* name : {"Ge_secret", "gL_secret", "ge", "glow"})
+        EXPECT_FALSE(ParseDeclaredProperties(Surface(std::string("// @property float ") + name + "\n")).Rejected())
+            << name;
+}
+
+// Lines count from 1 across CRLF ends and blank lines, and a last line without a line end is read.
+TEST(ShaderPropertyGrammar, DeclarationsKeepTheirLineNumbersAcrossCrLfAndBlankLines)
+{
+    const auto t = ParseDeclaredProperties(Surface(
+        "\r\n// @property float a\r\n\n\n// @property flaot b\r\n\r\n// @property float c"));
+    ASSERT_EQ(t.Errors.size(), 1u) << Errors(t);
+    EXPECT_EQ(t.Errors[0].Line, 5u);
+    EXPECT_EQ(Prop(t, "a").SourceLine, 2u);
+    EXPECT_EQ(Prop(t, "c").SourceLine, 7u);
 }
 
 TEST(ShaderPropertyGrammar, AnEmptyDefaultIsOneComponentThatIsNotANumber)
@@ -471,6 +545,56 @@ TEST(ShaderDeformationEnvelope, ScaledByReachesLaneNamesOnlyOnAnUndeclaredSurfac
     const ShaderPropertyTable declared = BuildShaderPropertyTable(
         {Surface("// @property float roughness default=0.5\n"), Modifier(modifier)});
     EXPECT_FALSE(declared.DeformationEnvelope.Usable());
+}
+
+// scaledBy names an ASCII identifier: a letter or '_' first, then letters, digits and '_'.
+TEST(ShaderDeformationEnvelope, ScaledByIsAnAsciiIdentifierAfterTheExactKey)
+{
+    const ShaderPropertyTable read = BuildShaderPropertyTable(
+        {Surface("// @property float _wind2 default=0.5\n"),
+         Modifier("// @deformationEnvelope 0.5 scaledBy=_wind2\n")});
+    EXPECT_TRUE(read.DeformationEnvelope.Usable()) << read.DeformationEnvelope.Refusal;
+    EXPECT_EQ(read.DeformationEnvelope.ScaledBy, "_wind2");
+
+    for (const char* clause : {"scaledBy=2wind", "scaledBy=w\xC3\xA9", "scaledby=wind"})
+    {
+        SCOPED_TRACE(clause);
+        const ShaderPropertyTable t = BuildShaderPropertyTable(
+            {Surface("// @property float wind default=0.5\n"),
+             Modifier(std::string("// @deformationEnvelope 0.5 ") + clause + "\n")});
+        EXPECT_FALSE(t.DeformationEnvelope.Usable());
+        EXPECT_NE(t.DeformationEnvelope.Refusal.find("is not a distance in meters"), std::string::npos)
+            << t.DeformationEnvelope.Refusal;
+    }
+}
+
+// The declaration's text drops space, tab and CR at its ends and keeps \v and \f; the refusal quotes that text.
+TEST(ShaderDeformationEnvelope, RefusalQuotesTheTextWithoutSpaceTabOrCrAtItsEnds)
+{
+    const ShaderPropertyTable kept =
+        BuildShaderPropertyTable({Surface(""), Modifier("// @deformationEnvelope \v-0.3\f \t\r\n")});
+    EXPECT_NE(kept.DeformationEnvelope.Refusal.find("'@deformationEnvelope \v-0.3\f'"), std::string::npos)
+        << kept.DeformationEnvelope.Refusal;
+
+    const ShaderPropertyTable dropped =
+        BuildShaderPropertyTable({Surface(""), Modifier("// @deformationEnvelope \t -0.3 \t\r\n")});
+    EXPECT_NE(dropped.DeformationEnvelope.Refusal.find("'@deformationEnvelope -0.3'"), std::string::npos)
+        << dropped.DeformationEnvelope.Refusal;
+}
+
+TEST(ShaderDeformationEnvelope, ReadsCrLfLinesAndALastLineWithoutLineEnd)
+{
+    const ShaderPropertyTable crLf = BuildShaderPropertyTable(
+        {Surface(""), Modifier("// header\r\n// @deformationEnvelope 0.5\r\n// tail")});
+    EXPECT_TRUE(crLf.DeformationEnvelope.Usable()) << crLf.DeformationEnvelope.Refusal;
+    EXPECT_FLOAT_EQ(crLf.DeformationEnvelope.Meters, 0.5f);
+    EXPECT_EQ(crLf.DeformationEnvelope.SourceLine, 2u);
+
+    const ShaderPropertyTable lastLine =
+        BuildShaderPropertyTable({Surface(""), Modifier("// header\n// @deformationEnvelope 0.75")});
+    EXPECT_TRUE(lastLine.DeformationEnvelope.Usable()) << lastLine.DeformationEnvelope.Refusal;
+    EXPECT_FLOAT_EQ(lastLine.DeformationEnvelope.Meters, 0.75f);
+    EXPECT_EQ(lastLine.DeformationEnvelope.SourceLine, 2u);
 }
 
 namespace

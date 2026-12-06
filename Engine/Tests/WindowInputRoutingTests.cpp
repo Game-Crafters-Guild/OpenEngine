@@ -21,6 +21,7 @@
 #include "UI/UIManager.h"
 #include "UIRgTestHarness.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -1242,6 +1243,178 @@ TEST(WindowInputRoutingTests, HostReservedChordsSkipTheGameplaySink)
     EXPECT_FALSE(runtime.IsKeyDown(Input::kKeyCode_P));
 }
 
+namespace
+{
+// The editor during play: a title-bar menu button that Tab can reach, and the Game View
+// viewport with the keyboard focus that Play gives it.
+void AttachMenuButtonAndFocusedViewport(RouterFixture& f)
+{
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto menu = std::make_unique<Button>();
+    menu->SetId("title-bar-menu");
+    root->AddChild(std::move(menu));
+    auto viewport = std::make_unique<UIElement>();
+    viewport->SetId("GameViewViewport");
+    root->AddChild(std::move(viewport));
+    f.ui->SetRoot(std::move(root));
+    f.ui->SetFocusById("GameViewViewport");
+}
+
+// The surface the editor resolves while the Game View holds the keyboard.
+void UseGameplaySinkHoldingTheKeyboard(RouterFixture& f, Input::IRawInputSink& sink)
+{
+    WindowInputRouterConfig::PlaySurface surface;
+    surface.gameplaySink = &sink;
+    surface.holdsKeyboard = true;
+    f.UsePlaySurface(std::move(surface));
+}
+
+void TapKey(const WindowInputRouterConfig& config, int key, int mods)
+{
+    WindowInputRouter::RouteKey(config, key, Input::kKeyActionPress, mods);
+    WindowInputRouter::RouteKey(config, key, Input::kKeyActionRelease, mods);
+}
+} // namespace
+
+// A game that binds Tab gets each Tab and Shift+Tab while its view holds the keyboard, and the
+// editor's focus stays on the view, so the next key reaches the game too.
+TEST(WindowInputRoutingTests, TabTheGameBindsIsTheGamesWhileItsViewHoldsTheKeyboard)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    AttachMenuButtonAndFocusedViewport(f);
+    Input::InputSystem runtime{Input::SinkRole::Gameplay};
+    ClaimByBinding(runtime, Input::kKeyCode_Tab);
+    runtime.BindKey(kGameplayContext, Input::HashInput("Test.Gameplay.Forward"),
+                    {Input::DeviceType::Keyboard, Input::kKeyCode_W, 1.0f});
+    UseGameplaySinkHoldingTheKeyboard(f, runtime);
+
+    const int tabMods[] = {0, static_cast<int>(Input::kModShift)};
+    for (const int mods : tabMods)
+    {
+        SCOPED_TRACE(testing::Message() << "mods=" << mods);
+        TapKey(f.config, Input::kKeyCode_Tab, mods);
+        runtime.Update(0.016f);
+        f.input.Update(0.016f);
+        EXPECT_TRUE(runtime.WasKeyPressed(Input::kKeyCode_Tab)) << "the game's Tab action saw no press";
+        EXPECT_FALSE(f.input.WasKeyPressed(Input::kKeyCode_Tab)) << "the editor also saw the Tab the game took";
+        EXPECT_EQ(f.ui->GetFocusedElementId(), "GameViewViewport") << "Tab moved the editor's focus";
+    }
+
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_W, Input::kKeyActionPress, 0);
+    runtime.Update(0.016f);
+    EXPECT_TRUE(runtime.IsKeyDown(Input::kKeyCode_W)) << "the key after Tab did not reach the game";
+}
+
+// A Tab the game leaves is still the editor's: its focus moves, once the game has passed on it.
+TEST(WindowInputRoutingTests, TabTheGameLeavesMovesTheEditorFocusWhileItsViewHoldsTheKeyboard)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    AttachMenuButtonAndFocusedViewport(f);
+    RecordingSink runtime;
+    UseGameplaySinkHoldingTheKeyboard(f, runtime);
+
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_Tab, Input::kKeyActionPress, 0);
+    EXPECT_EQ(runtime.events, (std::vector<std::string>{"k" + std::to_string(Input::kKeyCode_Tab) + ":1"}))
+        << "the game was not asked first";
+    EXPECT_EQ(f.ui->GetFocusedElementId(), "title-bar-menu");
+}
+
+// With no play surface, or one that does not hold the keyboard, chrome is asked first and Tab
+// moves the editor's focus, whatever the game binds.
+TEST(WindowInputRoutingTests, TabMovesTheEditorFocusFirstWhenNoViewHoldsTheKeyboard)
+{
+    for (const bool playing : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << "playing=" << playing);
+        RouterFixture f;
+        if (!f.Init())
+        {
+            GTEST_SKIP() << "Device init failed";
+        }
+
+        AttachMenuButtonAndFocusedViewport(f);
+        Input::InputSystem runtime{Input::SinkRole::Gameplay};
+        ClaimByBinding(runtime, Input::kKeyCode_Tab);
+        if (playing)
+            f.UseGameplaySink(runtime);
+
+        TapKey(f.config, Input::kKeyCode_Tab, 0);
+        runtime.Update(0.016f);
+        EXPECT_EQ(f.ui->GetFocusedElementId(), "title-bar-menu");
+        EXPECT_FALSE(runtime.WasKeyPressed(Input::kKeyCode_Tab));
+    }
+}
+
+// The editor keeps its reserved chords while the view holds the keyboard: the game is skipped
+// for them, and they reach the editor's actions.
+TEST(WindowInputRoutingTests, HostReservedChordsStayTheEditorsWhileTheViewHoldsTheKeyboard)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    AttachMenuButtonAndFocusedViewport(f);
+    ReserveForHost(f.input, Input::kKeyCode_P, Input::kModControl);
+    Input::InputSystem runtime{Input::SinkRole::Gameplay};
+    ClaimByBinding(runtime, Input::kKeyCode_P);
+    UseGameplaySinkHoldingTheKeyboard(f, runtime);
+
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_P, Input::kKeyActionPress, Input::kModControl);
+    f.input.Update(0.016f);
+    runtime.Update(0.016f);
+    EXPECT_TRUE(f.input.WasActionTriggered(kHostShortcut));
+    EXPECT_FALSE(runtime.IsKeyDown(Input::kKeyCode_P));
+}
+
+// A modifier pressed while an editor field has the keyboard and released after the view takes it
+// comes up everywhere: the release reaches chrome after the game, so no Shift stays held.
+TEST(WindowInputRoutingTests, AModifierReleasedAfterTheViewTakesTheKeyboardComesUpInEveryStage)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto field = std::make_unique<TextField>();
+    field->SetId("field");
+    root->AddChild(std::move(field));
+    f.ui->SetRoot(std::move(root));
+    f.ui->SetFocusById("field");
+
+    RecordingSink runtime;
+    WindowInputRouterConfig::PlaySurface surface;
+    surface.gameplaySink = &runtime;
+    f.UsePlaySurface(surface);
+
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_LeftShift, Input::kKeyActionPress, Input::kModShift);
+    ASSERT_NE(f.ui->GetModifierKeys() & Input::kModShift, 0) << "precondition: the editor holds Shift";
+
+    surface.holdsKeyboard = true;
+    f.UsePlaySurface(surface);
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_LeftShift, Input::kKeyActionRelease, 0);
+
+    EXPECT_EQ(f.ui->GetModifierKeys() & Input::kModShift, 0) << "the editor still holds Shift";
+    const std::string release = "k" + std::to_string(Input::kKeyCode_LeftShift) + ":0";
+    EXPECT_NE(std::find(runtime.events.begin(), runtime.events.end(), release), runtime.events.end())
+        << "the game did not see the release";
+}
+
 // A focused field that acts on the chord keeps it from the host's reservation
 // and from the game; only the release travels on.
 TEST(WindowInputRoutingTests, AChordTheUiActsOnReachesNeitherTheHostNorTheGame)
@@ -2250,6 +2423,75 @@ TEST(WindowInputRoutingTests, AHoveredUnfocusedHudButtonLeavesTheGameplayKeyAlon
     EXPECT_TRUE(gameplay.IsKeyDown(Input::kKeyCode_Space)) << "the jump belongs to the game";
 }
 
+// While its view holds the keyboard, the game's own UI is asked first, as in the Player: a focused
+// HUD control keeps Tab, and neither the game's action nor the editor's focus sees it.
+TEST(WindowInputRoutingTests, AFocusedHudControlTakesTabBeforeTheGameWhileTheViewHoldsTheKeyboard)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    AttachMenuButtonAndFocusedViewport(f);
+    HudButtonSurface hud;
+    ASSERT_TRUE(MakeHoveredHudButton(hud, f.device.get(), "router_hud_tab_button.css"));
+    hud.Ui()->SetFocusById("damage-btn");
+    Input::InputSystem gameplay{Input::SinkRole::Gameplay};
+    ClaimByBinding(gameplay, Input::kKeyCode_Tab);
+    WindowInputRouterConfig::PlaySurface surface;
+    surface.gameUi = hud.host.get();
+    surface.gameplaySink = &gameplay;
+    surface.holdsKeyboard = true;
+    f.UsePlaySurface(std::move(surface));
+
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_Tab, Input::kKeyActionPress, 0);
+    gameplay.Update(0.016f);
+
+    EXPECT_EQ(hud.Ui()->GetFocusedElementId(), "damage-btn") << "the HUD control lost the focus";
+    EXPECT_FALSE(gameplay.WasKeyPressed(Input::kKeyCode_Tab)) << "the game got the Tab the HUD took";
+    EXPECT_EQ(f.ui->GetFocusedElementId(), "GameViewViewport") << "the editor's focus moved";
+}
+
+// While the view holds the keyboard, a character goes to a focused HUD field before an editor
+// element that handles text, as its key does.
+TEST(WindowInputRoutingTests, ACharacterReachesTheFocusedHudFieldFirstWhileTheViewHoldsTheKeyboard)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    int chromeText = 0;
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    root->RegisterEventHandler(kEventTextInput, [&chromeText](UIEvent& e) {
+        ++chromeText;
+        e.Stop();
+    });
+    auto viewport = std::make_unique<UIElement>();
+    viewport->SetId("GameViewViewport");
+    root->AddChild(std::move(viewport));
+    f.ui->SetRoot(std::move(root));
+    f.ui->SetFocusById("GameViewViewport");
+
+    HudSurface hud;
+    ASSERT_TRUE(MakeHud(hud, f.device.get()));
+    hud.Focus();
+    RecordingSink gameplay;
+    WindowInputRouterConfig::PlaySurface surface;
+    surface.gameUi = hud.host.get();
+    surface.gameplaySink = &gameplay;
+    surface.holdsKeyboard = true;
+    f.UsePlaySurface(std::move(surface));
+
+    EXPECT_TRUE(WindowInputRouter::RouteChar(f.config, 'w'));
+    EXPECT_EQ(hud.textEvents, 1) << "the focused HUD field did not get the character";
+    EXPECT_EQ(chromeText, 0) << "the editor element got the character first";
+    EXPECT_TRUE(gameplay.events.empty()) << "the game got a character the HUD took";
+}
+
 // Decided by order alone: chrome is asked first, so an editor field left focused
 // keeps its typing even while a HUD field is also focused. There is no
 // arbitration API, and the HUD is never even asked.
@@ -2501,9 +2743,8 @@ TEST(WindowInputRoutingTests, AClickTheHudTakesIsNotAlsoTheGames)
         << "the release is never consumed, and must leave no button held anywhere";
 }
 
-// A right press on the HUD, then the pointer leaves the window and the release
-// is not reported to it. The leave cancels the press whatever its button, so
-// the next left click on the HUD button is a click.
+// A right press on the HUD, then the pointer leaves the window, where the window
+// still reports the release. The next left click on the HUD button is a click.
 TEST(WindowInputRoutingTests, ALeaveDuringARightPressDoesNotEatTheNextClick)
 {
     RouterFixture f;
@@ -2521,12 +2762,204 @@ TEST(WindowInputRoutingTests, ALeaveDuringARightPressDoesNotEatTheNextClick)
     ASSERT_EQ(hud.Ui()->GetHoveredElement(), hud.button) << "the router's move never reached the HUD";
     WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Right, /*pressed=*/true, 0);
     WindowInputRouter::RouteCursorEnter(f.config, /*entered=*/false);
+    WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, -20.0f, 120.0f);
+    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Right, /*pressed=*/false, 0);
 
     WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, 150.0f, 120.0f);
     SettleHud(*hud.host);
     WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/true, 0);
     WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/false, 0);
     EXPECT_EQ(hud.clicks, 1) << "the right press left the HUD's pressed latch set";
+}
+
+// The window holds the pointer for the pressed HUD button: a press that leaves
+// the window and comes back is still the button's, and its release is a click.
+TEST(WindowInputRoutingTests, AHudPressThatLeavesTheWindowAndComesBackIsAClick)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    HudButtonSurface hud;
+    ASSERT_TRUE(MakeHudButton(hud, f.device.get(), "router_player_hud_capture_return.css"));
+    UsePlayerSurface(f, *hud.host, /*toSurfacePixels=*/1.0f);
+
+    WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, 150.0f, 120.0f);
+    SettleHud(*hud.host);
+    ASSERT_EQ(hud.Ui()->GetHoveredElement(), hud.button) << "the router's move never reached the HUD";
+    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/true, 0);
+    WindowInputRouter::RouteCursorEnter(f.config, /*entered=*/false);
+    WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, -20.0f, 120.0f);
+    SettleHud(*hud.host);
+    WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, 150.0f, 120.0f);
+    SettleHud(*hud.host);
+    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_EQ(hud.clicks, 1) << "the leave ended the press, so its release was not the button's";
+}
+
+// The same press released outside the window is not a click, and leaves no
+// press behind: the next click on the button is one.
+TEST(WindowInputRoutingTests, AHudPressReleasedOutsideTheWindowIsNotAClick)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    HudButtonSurface hud;
+    ASSERT_TRUE(MakeHudButton(hud, f.device.get(), "router_player_hud_capture_outside.css"));
+    UsePlayerSurface(f, *hud.host, /*toSurfacePixels=*/1.0f);
+
+    WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, 150.0f, 120.0f);
+    SettleHud(*hud.host);
+    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/true, 0);
+    WindowInputRouter::RouteCursorEnter(f.config, /*entered=*/false);
+    WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, -20.0f, 120.0f);
+    SettleHud(*hud.host);
+    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_EQ(hud.clicks, 0);
+    EXPECT_FALSE(hud.Ui()->IsMouseCaptured()) << "the release outside did not end the press";
+
+    WindowInputRouter::RouteMouseMove(f.config, /*window=*/nullptr, 150.0f, 120.0f);
+    SettleHud(*hud.host);
+    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/true, 0);
+    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_EQ(hud.clicks, 1);
+}
+
+namespace
+{
+// The chrome half of the editor during play: an element in the place of the Game View
+// viewport at (100, 50, 400 x 200). Like GameViewPanel's viewport, it takes the editor
+// pointer for every press and takes the focus; its capture asks no Escape cancel.
+bool AttachGameViewStandIn(RouterFixture& f)
+{
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto viewOwned = std::make_unique<UIElement>();
+    UIElement* view = viewOwned.get();
+    view->SetId("game-view");
+    view->RegisterEventHandler(kEventMouseDown,
+                               [view](UIEvent& press)
+                               {
+                                   press.Capture(view);
+                                   view->GetOwnerManager()->SetFocusById(view->GetId());
+                               });
+    root->AddChild(std::move(viewOwned));
+    f.ui->SetRoot(std::move(root));
+
+    const auto css = std::filesystem::temp_directory_path() / "router_game_view_stand_in.css";
+    {
+        std::ofstream out(css);
+        out << R"(
+#root { position: relative; width: 600px; height: 400px; }
+#game-view { position: absolute; left: 100px; top: 50px; width: 400px; height: 200px; }
+)";
+    }
+    if (!f.ui->AttachStyleFromFile(css.string()))
+        return false;
+    f.ui->Update(0.0f, /*interactive=*/false);
+    return true;
+}
+
+// A HUD of the Game View's size with one slider at (20, 40, 160 x 20), at value 0.25.
+Slider* AttachHudSlider(GameUIHost& hud)
+{
+    UIManager* ui = hud.GetUIManager();
+    if (!ui)
+        return nullptr;
+    auto root = std::make_unique<UIElement>();
+    root->SetId("hud-root");
+    auto sliderOwned = std::make_unique<Slider>();
+    Slider* slider = sliderOwned.get();
+    slider->SetId("volume");
+    root->AddChild(std::move(sliderOwned));
+    ui->SetRoot(std::move(root));
+
+    const auto css = std::filesystem::temp_directory_path() / "router_game_view_hud_slider.css";
+    {
+        std::ofstream out(css);
+        out << R"(
+#hud-root { position: relative; width: 400px; height: 200px; }
+#volume { position: absolute; left: 20px; top: 40px; width: 160px; height: 20px; }
+)";
+    }
+    if (!ui->AttachStyleFromFile(css.string()))
+        return nullptr;
+    ui->Update(0.0f, /*interactive=*/false);
+    slider->SetValueWithoutNotify(0.25f);
+    return slider;
+}
+} // namespace
+
+// Escape during a Game View drag, through the router's key stages as the editor's main
+// window runs them in windowed play. Chrome is asked first and holds the view's capture
+// for the press; that capture asks no Escape cancel, so the key reaches the HUD slider.
+TEST(WindowInputRoutingTests, EscapeDuringAGameViewDragReachesTheHudSliderPastTheViewsCapture)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    ASSERT_TRUE(AttachGameViewStandIn(f));
+    GameUIHost hud(f.device.get(), /*assetManager=*/nullptr, /*jobSystem=*/nullptr);
+    Slider* volume = AttachHudSlider(hud);
+    ASSERT_NE(volume, nullptr);
+    int changed = 0;
+    float lastChanged = -1.0f;
+    int cancels = 0;
+    volume->SetOnValueChanged([&changed, &lastChanged](const float& value) {
+        ++changed;
+        lastChanged = value;
+    });
+    volume->RegisterEventHandler(kEventMouseCancel, [&cancels](UIEvent&) { ++cancels; });
+
+    // A game that binds Escape: the slider must take it first.
+    Input::InputSystem gameplay{Input::SinkRole::Gameplay};
+    ClaimByBinding(gameplay, Input::kKeyCode_Escape);
+    WindowInputRouterConfig::PlaySurface surface;
+    surface.gameUi = &hud;
+    surface.gameplaySink = &gameplay;
+    f.UsePlaySurface(std::move(surface));
+
+    // Press in the view over the slider's track and drag toward its high end. The chrome
+    // positions are window pixels; the HUD gets the same points in its own pixels.
+    f.ui->OnMouseMove(200.0f, 140.0f);
+    f.ui->Update(0.0f, /*interactive=*/true);
+    f.ui->OnMouseButton(Input::kMouseButton_Left, true);
+    hud.OnMouseMove({100.0f, 50.0f});
+    SettleHud(hud);
+    hud.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/true, 0);
+    hud.OnMouseMove({160.0f, 50.0f});
+    SettleHud(hud);
+    // Out of the view past its right edge, the button still held.
+    f.ui->OnMouseMove(560.0f, 100.0f);
+    f.ui->Update(0.0f, /*interactive=*/true);
+    hud.OnMouseMove({460.0f, 50.0f});
+    SettleHud(hud);
+    ASSERT_TRUE(f.ui->IsMouseCaptured()) << "the view did not hold the editor pointer for its press";
+    ASSERT_EQ(volume->GetValue(), 1.0f) << "the drag stopped at the view's edge, so Escape proves nothing";
+
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_Escape, Input::kKeyActionPress, 0);
+    gameplay.Update(0.016f);
+    f.input.Update(0.016f);
+
+    EXPECT_EQ(volume->GetValue(), 0.25f) << "Escape did not reach the HUD slider past the view's capture";
+    EXPECT_EQ(cancels, 1);
+    EXPECT_FALSE(gameplay.IsKeyDown(Input::kKeyCode_Escape)) << "the Escape the slider took also reached the game";
+    EXPECT_FALSE(f.input.IsKeyDown(Input::kKeyCode_Escape)) << "the Escape the slider took also reached the editor";
+    EXPECT_TRUE(f.ui->IsMouseCaptured()) << "Escape ended the view's hold on the editor pointer before the release";
+
+    f.ui->OnMouseButton(Input::kMouseButton_Left, false);
+    hud.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_FALSE(f.ui->IsMouseCaptured());
+    EXPECT_EQ(changed, 1) << "the cancel announces the start value once, and the release adds nothing";
+    EXPECT_EQ(lastChanged, 0.25f);
 }
 
 // A click's modifier mask is live platform state and the only report of a

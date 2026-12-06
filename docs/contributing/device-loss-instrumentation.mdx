@@ -78,7 +78,7 @@ The retrieval is a two-call protocol and `VK_INCOMPLETE` has three independent c
 
 :::
 
-If the extension is unavailable, or the loss was synthesized (fault injection or the hung-escalation cap, neither of which puts the device in the *lost* state that `vkGetDeviceFaultInfoEXT` requires), the loss path says so explicitly rather than printing nothing. An absent report is never mistaken for a clean one.
+If the extension is unavailable, or the driver did not report the loss (fault injection, the hung-escalation cap, or a queue timeline that reads more than one past its last submitted value, none of which proves the *lost* state that `vkGetDeviceFaultInfoEXT` requires), the loss path says so explicitly rather than printing nothing. An absent report is never mistaken for a clean one.
 
 ### GPU-AV buffer-content checks — `GE_VK_GPU_AV=1`
 

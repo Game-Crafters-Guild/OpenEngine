@@ -38,6 +38,7 @@
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Types/StringId.h"
+#include "Types/Types.h"
 
 #include <array>
 #include <atomic>
@@ -45,7 +46,6 @@
 #include <cstdint>
 #include <shared_mutex>
 #include <span>
-#include <unordered_map>
 
 namespace GameEngine::Rendering
 {
@@ -77,11 +77,9 @@ class MaterialBinder
     // context. Returns a stateful context the caller threads through every
     // BindMaterialForDraw call inside the pass.
     //
-    // `passInstanceIndex` disambiguates multiple instances of the same logical
-    // pass that share (view, keywords, layout) but bind distinct per-pass
-    // resources — shadow cascades pass their cascade index; depth prepass and
-    // forward pass 0. Routes through the per-pass descriptor-set cache key so
-    // each instance gets its own cached set.
+    // `passInstanceIndex` is part of the per-pass set's cache key: passes that share (view, keywords, layout) but
+    // bind their own per-pass resources need different values. Depth passes pass DepthPassInstanceIndex, world
+    // passes WorldPassInstanceIndex, and a pass that runs once a view passes 0.
     PassBindingContext BeginPass(
         ::GameEngine::Rendering::CommandList& cmd,
         ::GameEngine::Rendering::ViewId view,
@@ -273,13 +271,9 @@ class MaterialBinder
     // those sets; the binder never builds one from reflected bindings.
     static bool IsCompatMaterialTextureSet(const ::GameEngine::Rendering::DescriptorSetMeta& setMeta);
 
-    // Per-pass cache key — pass scope plus the layout hash so two passes
-    // sharing a layout collapse to one cached handle. PassInstanceIndex
-    // disambiguates instances of the same logical pass that bind distinct
-    // per-pass resources (shadow cascades 0..N-1 reuse the same view+keywords
-    // but write a different Cam UBO into the set, and depth-prepass vs.
-    // shadow-cascade-0 encode passType in the high bits so they don't
-    // collide despite both nominally using cascadeIndex=0).
+    // Per-pass cache key: pass scope plus the layout hash, so two passes that share a layout share one set.
+    // PassInstanceIndex separates passes that share view, keywords and layout but bind their own per-pass
+    // resources (DepthPassInstanceIndex, WorldPassInstanceIndex).
     //
     // CACHE SNAPSHOT SEMANTICS: a hit serves the descriptor set built from
     // the FIRST draw's pass.PassResources snapshot at this (key) tuple. If
@@ -352,9 +346,10 @@ class MaterialBinder
     // to N record workers and cold-inserted per (view, keywords, layout,
     // passInstance). Lookups take a shared_lock on an L1 miss; the cold insert
     // takes a unique_lock. OnBeginFrame's clear stays serial (frame boundary).
-    std::unordered_map<PerPassCacheKey,
-                       ::GameEngine::Rendering::DescriptorSetHandle,
-                       PerPassCacheKeyHash> m_PerPassCache;
+    // A flat map: its clear keeps its storage, so a steady frame inserts without memory requests.
+    FastHashMap<PerPassCacheKey,
+                ::GameEngine::Rendering::DescriptorSetHandle,
+                PerPassCacheKeyHash> m_PerPassCache;
     mutable std::shared_mutex m_PerPassCacheMutex;
 
     // Hands out the epoch values that stamp L1 slots. Strictly increasing and

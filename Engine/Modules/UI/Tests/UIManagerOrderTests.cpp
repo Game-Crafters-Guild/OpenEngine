@@ -30,6 +30,7 @@
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/Dropdown.h"
+#include "UI/Internal/DropdownAccess.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/Toggle.h"
 #include "UI/Controls/Checkbox.h"
@@ -2600,12 +2601,10 @@ TEST(UIManagerStylesheetTests, CheckedPseudoClassTracksCheckedState)
 		EXPECT_FALSE(upperClicked);
 	}
 	
-// NOTE: This test exercises a simplified dropdown-like overlay scenario without
-// involving the full Dropdown control implementation, to avoid test fragility
-// around font/text measurement details. It still validates that an absolutely
-// positioned popup with a higher z-index wins hit-testing over a background
-// element that occupies the same screen space.
-TEST(UIManagerOrderTests, DropdownLikePopupRespectsZIndexOverBackground)
+// A simplified dropdown without the Dropdown control, so that text measurement
+// cannot change the result. The list is on the dropdown overlay layer, as the
+// control puts it, so it paints over #under and takes the press there.
+TEST(UIManagerOrderTests, DropdownLikePopupOnItsOverlayLayerTakesThePressOverBackground)
 	{
 		auto* dev = SharedHeadlessDevice();
 		if (!dev)
@@ -2635,10 +2634,8 @@ TEST(UIManagerOrderTests, DropdownLikePopupRespectsZIndexOverBackground)
 		UIManager ui(dev);
 		ui.SetRoot(std::move(root));
 
-	// Attach a stylesheet that mirrors the Editor's dropdown styling in a
-	// simplified form: the popup (.dropdown-items) is absolutely positioned
-	// with a high z-index so it should render above #under. We give the popup
-	// explicit size so we don't depend on Yoga/text sizing.
+	// The editor's dropdown styling in a simplified form, with an explicit size
+	// for the popup so that text sizing cannot change the layout.
 	Stylesheet sheet{};
 	const std::string css = R"(
 	#root {
@@ -2698,6 +2695,7 @@ TEST(UIManagerOrderTests, DropdownLikePopupRespectsZIndexOverBackground)
 		}
 	}
 	ASSERT_NE(items, nullptr);
+	items->SetOverlayLayer(OverlayLayer::Dropdown);
 
 	// First layout + geometry pass.
 	ui.Update(0.0f, /*interactive=*/false);
@@ -2746,8 +2744,7 @@ TEST(UIManagerOrderTests, DropdownLikePopupRespectsZIndexOverBackground)
 	ui.OnMouseButton(0, true);
 	ui.Update(0.0f, /*interactive=*/true);
 
-	// The popup overlay should win hit-testing over the background due to its
-	// higher z-index.
+	// The overlay paints after the main tree, so the popup takes the press.
 	EXPECT_TRUE(popupClicked);
 		EXPECT_FALSE(underClicked);
 	}
@@ -3362,7 +3359,7 @@ TEST(UIManagerOrderTests, DropdownPopupClickDoesNotMoveUnderlyingSlider)
 			
 			    UIElement* itemsBefore = dd->GetItemsContainer();
 			    ASSERT_NE(itemsBefore, nullptr);
-			    EXPECT_EQ(itemsBefore->GetChildren().size(), (size_t)3);
+			    EXPECT_EQ(DropdownAccess::ItemRows(*dd).size(), (size_t)3);
 			
 			    // Reload template: add one more option.
 			    const std::string xml2 = R"(<uielement id='root'>
@@ -3396,7 +3393,7 @@ TEST(UIManagerOrderTests, DropdownPopupClickDoesNotMoveUnderlyingSlider)
 			
 			    UIElement* itemsAfter = dd2->GetItemsContainer();
 			    ASSERT_NE(itemsAfter, nullptr);
-			    EXPECT_EQ(itemsAfter->GetChildren().size(), (size_t)4);
+			    EXPECT_EQ(DropdownAccess::ItemRows(*dd2).size(), (size_t)4);
 			}
 
 			// Regression: absolute override rects must set position edges so Yoga

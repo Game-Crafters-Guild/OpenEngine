@@ -146,14 +146,15 @@ void main()
         return;
     }
     vec3 position = GE_GtaoPosition(uv, raw);
-    vec3 normal = normalize(transpose(mat3(ge_view)) * GE_GtaoNormal(uDepth, uv, position));
+    vec3 normal = normalize(transpose(mat3(ge_viewRel)) * GE_GtaoNormal(uDepth, uv, position));
     vec4 result = current;
     float samples = 1.0;
     uint run = 0u;
     if (pc.historyValid != 0u)
     {
-        vec4 world = ge_invView * vec4(position, 1.0);
-        vec4 previous = ge_prevViewProj * world;
+        // Relative to the render origin, so the reprojection is precise at any distance.
+        vec4 relative = ge_invViewRel * vec4(position, 1.0);
+        vec4 previous = ge_prevViewProjRel * relative;
         if (previous.w > 1e-6)
         {
             vec3 ndc = previous.xyz / previous.w;

@@ -253,6 +253,7 @@ TEST_F(ModelSkeletonPersistence, StaleSameSlotRemovalCannotReleaseAnotherActor)
     ResolveSkinnedMeshAnimation(world, Assets);
     const auto stale = *world.GetComponent<SkeletonRef>(a);
     world.DestroyEntityImmediate(a);
+    store.ReclaimRetiredRuntimes();
     const auto nextOwner = Entity(world, "new-owner");
     const auto b = Part(world, "new-part", nextOwner);
     ResolveSkinnedMeshAnimation(world, Assets);
@@ -301,6 +302,7 @@ TEST_F(ModelSkeletonPersistence, RawResetCannotBorrowOrReleaseAnotherWorldsReiss
     const auto snapshot = original.SerializeWorld();
     const auto generation = original.GetLifecycleResetGeneration();
     original.Clear();
+    store.ReclaimRetiredRuntimes();
 
     ECS::World other;
     Hooks(other);

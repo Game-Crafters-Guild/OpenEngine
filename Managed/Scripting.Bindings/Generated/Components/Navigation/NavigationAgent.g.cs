@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 
 namespace GameEngine.Scripting
 {
-    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    [StructLayout(LayoutKind.Explicit, Size = 48)]
     [BuiltInComponent("GameEngine::Components::NavigationAgent")]
     public partial struct NavigationAgent : IComponent
     {
@@ -26,34 +26,37 @@ namespace GameEngine.Scripting
         [FieldOffset(0)]
         public Entity Surface;
 
-        [FieldOffset(4)]
+        [FieldOffset(8)]
         public float Speed;
 
-        [FieldOffset(8)]
+        [FieldOffset(12)]
         public float Acceleration;
 
-        [FieldOffset(12)]
-        public float StoppingDistance;
-
         [FieldOffset(16)]
-        public float Radius;
+        public float TurnSpeed;
 
         [FieldOffset(20)]
-        public float Height;
+        public float StoppingDistance;
 
         [FieldOffset(24)]
-        public bool SmoothPaths;
-
-        [FieldOffset(25)]
-        public byte AvoidanceQuality;
+        public float Radius;
 
         [FieldOffset(28)]
-        public float SeparationWeight;
+        public float Height;
 
         [FieldOffset(32)]
-        public float ReplanInterval;
+        public bool SmoothPaths;
+
+        [FieldOffset(33)]
+        public byte AvoidanceQuality;
 
         [FieldOffset(36)]
+        public float SeparationWeight;
+
+        [FieldOffset(40)]
+        public float ReplanInterval;
+
+        [FieldOffset(44)]
         private uint m_AgentId;
     }
 }

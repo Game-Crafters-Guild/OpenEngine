@@ -1,6 +1,8 @@
 #include "Assets/AssetManager.h"
 #include "AssetPathSyntax.h"
 
+#include "Audio/AudioDecoderConfig.h"
+
 #include "Assets/AssetDbProfiler.h"
 #include "Assets/AssetDecodeGate.h"
 #include "Assets/AssetIOService.h"
@@ -12,9 +14,12 @@
 #include "Assets/CoreAssetRegistrations.h"
 #include "AssetCore/PathNormalization.h"
 #include "Core/CpuProfiler.h"
+#include "FileSystem/FileReadQueue.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 
 namespace GameEngine
@@ -26,9 +31,6 @@ using AssetPathSyntax::NormalizeAssetSourceAlias;
 using AssetPathSyntax::IsValidAssetSourceAlias;
 using AssetPathSyntax::NormalizeRelativeAssetPath;
 using AssetPathSyntax::TrySplitAssetSourcePrefix;
-
-constexpr auto kTimestampReloadCheckInterval = std::chrono::milliseconds(100);
-constexpr size_t kMaxTimestampReloadChecksPerUpdate = 8;
 
 // How long an eject may wait on loads that never complete before it says so.
 // Long enough that a genuinely slow decode (a large texture cook) is not
@@ -60,9 +62,9 @@ static std::string NormalizePathForCompare(const std::filesystem::path& p)
         return {};
     std::error_code ec;
     std::filesystem::path abs = std::filesystem::absolute(p, ec).lexically_normal();
-    std::string s = abs.generic_string();
+    std::string s = PathToUtf8(abs);
 #ifdef _WIN32
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    s = ToLowerAscii(s);
 #endif
     return s;
 }
@@ -79,7 +81,7 @@ static bool PathIsWithinRoot(const std::filesystem::path& root, const std::files
         return true;
     if (!normRoot.empty() && normRoot.back() != '/')
         normRoot.push_back('/');
-    return normPath.rfind(normRoot, 0) == 0;
+    return normPath.starts_with(normRoot);
 }
 
 } // namespace
@@ -129,6 +131,12 @@ bool AssetManager::IsAssetSupportedForLoad(const AssetMetadata& metadata, String
         {
             *outReason = "";
         }
+        else if (const std::string_view unsupportedAudio =
+                     Audio::FindUnsupportedAudioExtensionFormat(metadata.Extension);
+                 !unsupportedAudio.empty())
+        {
+            *outReason = Audio::FormatUnsupportedAudioMessage(metadata.Name, metadata.Path, unsupportedAudio);
+        }
         else
         {
             *outReason =
@@ -166,6 +174,9 @@ void AssetManager::MarkLoadSuppressed(const GUID& guid, const AssetMetadata& met
 
     bool first = false;
     {
+        std::lock_guard<std::mutex> inFlightLock(m_InFlightMutex);
+        if (LoadInFlightReadReplacedBytes(guid))
+            return;
         std::lock_guard<std::mutex> lk(m_SuppressedLoadMutex);
         auto it = m_SuppressedLoads.find(guid);
         if (it == m_SuppressedLoads.end())
@@ -205,6 +216,9 @@ void AssetManager::MarkLoadFailed(const GUID& guid)
     AssetMetadata metadata{};
     m_Registry.TryGetAssetMetadata(guid, metadata);
     {
+        std::lock_guard<std::mutex> inFlightLock(m_InFlightMutex);
+        if (LoadInFlightReadReplacedBytes(guid))
+            return;
         std::lock_guard<std::mutex> lk(m_SuppressedLoadMutex);
         SuppressedLoadInfo info{};
         info.extension = metadata.Extension;
@@ -276,7 +290,7 @@ AssetManager::~AssetManager()
 // Infrastructure-only Initialize
 // ------------------------------------------------------------------
 
-bool AssetManager::Initialize(JobSystem::WorkStealingThreadPool* jobSystem)
+bool AssetManager::Initialize(FileSystem::FileReadQueue* fileReadQueue)
 {
     if (m_Initialized)
     {
@@ -285,11 +299,11 @@ bool AssetManager::Initialize(JobSystem::WorkStealingThreadPool* jobSystem)
     }
 
     Logger::Log::Info("Initializing Asset Manager (infrastructure) with {} job system",
-                      jobSystem ? "async" : "sync");
+                      fileReadQueue ? "async" : "sync");
 
     m_AssetSources.clear();
     m_SuppressedLoads.clear();
-    m_JobSystem = jobSystem;
+    m_JobSystem = fileReadQueue ? &fileReadQueue->Pool() : nullptr;
 
     // Initialize parser registry
     if (!m_ParserRegistry.Initialize())
@@ -322,7 +336,7 @@ bool AssetManager::Initialize(JobSystem::WorkStealingThreadPool* jobSystem)
     if (m_JobSystem)
     {
         m_IOService = std::make_unique<AssetIOService>();
-        m_IOService->Start(*m_JobSystem);
+        m_IOService->Start(*fileReadQueue);
         // Inline mode has no gate and no workers to spread to: cooks encode on their own thread.
         if (std::shared_ptr<AssetDecodeGate> gate = m_IOService->GetDecodeGate())
             m_TextureCookWorkers = std::make_unique<TextureCookWorkers>(*m_JobSystem, std::move(gate));
@@ -378,11 +392,11 @@ void ReportInlineReloadOutcome(ReloadOutcome outcome, const Asset& asset, const 
 } // namespace
 
 bool AssetManager::Initialize(const std::filesystem::path& assetRoot,
-                              JobSystem::WorkStealingThreadPool* jobSystem,
+                              FileSystem::FileReadQueue* fileReadQueue,
                               const std::filesystem::path& authoritativeDbFile,
                               const std::filesystem::path& cacheRoot)
 {
-    if (!Initialize(jobSystem))
+    if (!Initialize(fileReadQueue))
         return false;
 
     const std::filesystem::path normalizedRoot = AssetPaths::NormalizeMountRoot(assetRoot);
@@ -495,10 +509,10 @@ void AssetManager::Shutdown()
         }
     }
 
-    // Stop the blocking-read front-end BEFORE the engine's JobSystem pool
-    // shuts down: reads still queued are abandoned with their promises
-    // resolved, reads already claimed run to completion, and the reader
-    // threads are joined here. Loads are handed to the coordinator inline on
+    // Stop the read front-end BEFORE the engine's JobSystem pool
+    // shuts down: reads still queued and chains that wait for a job are taken
+    // back with their promises resolved, and chain steps that run now complete.
+    // Loads are handed to the coordinator inline on
     // the submitting caller's thread (no internal producer to stop first), so
     // this Stop() is the submission gate: a LoadAsset racing it fails its
     // request inline on the stopped service and resolves its promise on the
@@ -510,16 +524,9 @@ void AssetManager::Shutdown()
         m_IOService->Stop();
     }
 
-    // Drain the decode jobs. They and their completion callbacks capture this
-    // AssetManager raw, and the engine destroys the manager BEFORE the
-    // JobSystem pool (Engine.cpp teardown order) — so nothing referencing the
-    // manager may remain in the pool when Shutdown returns. The readers are
-    // joined and only they submit decode jobs, so no new decode can appear:
-    // cancel every in-flight decode (queued ones die on the spot and resolve
-    // their waiters inline), then wait out the survivors — bounded by the few
-    // decodes actually running. Completion callbacks resolve the shared
-    // promise as their final touch of manager state, so a resolved future
-    // means that load is done with `this`.
+    // The decode jobs and their callbacks hold this manager raw, and the pool outlives the manager. Only chains
+    // submit decode jobs, and Stop has ended or taken back every chain: cancel each decode in flight, then wait
+    // for each future. A callback resolves its future as its last use of the manager.
     {
         struct PendingLoad
         {
@@ -563,11 +570,8 @@ void AssetManager::Shutdown()
     // application: the editor destroys its UI before the engine shuts down.
     m_PendingEjects.clear();
 
-    // Wait out reload pipelines still in flight: their read/decode callbacks
-    // capture this manager raw, and the engine destroys the manager before
-    // the JobSystem pool. Bounded: the readers are already joined (each
-    // queued reload read resolved through OnFailure), and every submitted
-    // reload decode job's first act under its set cancel flag is to bail out.
+    // The reload callbacks hold this manager raw, and the pool outlives the manager. The wait is bounded: Stop
+    // failed each queued reload read, and a reload decode job with its cancel flag set returns at once.
     {
         std::unique_lock<std::mutex> lk(m_ReloadDrainMutex);
         m_ReloadDrainCv.wait(lk, [this]
@@ -790,16 +794,18 @@ std::vector<AssetSourceDesc> AssetManager::GetRegisteredSources() const
     return out;
 }
 
-std::filesystem::path AssetManager::GetSourceRoot(std::string_view sourceAlias) const
+const std::filesystem::path& AssetManager::GetSourceRoot(std::string_view sourceAlias) const
 {
-    const std::string normalizedAlias = NormalizeAssetSourceAlias(sourceAlias);
+    static const std::filesystem::path kNoSourceRoot;
+    // RegisterSource stores the alias trimmed and in lower case, so this compare in place finds it with no copy.
+    const std::string_view alias = TrimWhitespaceView(sourceAlias);
 
     for (const auto& entry : m_AssetSources)
     {
-        if (entry.Desc.Alias == normalizedAlias)
+        if (EqualsIgnoreCase(entry.Desc.Alias, alias))
             return entry.Desc.Root;
     }
-    return {};
+    return kNoSourceRoot;
 }
 
 std::string AssetManager::GetSourceAliasForPath(const std::filesystem::path& assetPath) const
@@ -995,11 +1001,24 @@ void AssetManager::FinishEject(const PendingSourceEject& eject)
         }
     }
 
-    // 4. Remove from m_LoadedAssets.
+    // 4. Remove from m_LoadedAssets, with the assets each one published. The instances are
+    //    released after the lock.
+    Vector<SharedPtr<Asset>> erased;
     {
         std::unique_lock<std::shared_mutex> lk(m_LoadedAssetsMutex);
         for (const auto& guid : guids)
-            m_LoadedAssets.erase(guid);
+        {
+            const auto it = m_LoadedAssets.find(guid);
+            if (it == m_LoadedAssets.end())
+                continue;
+            SharedPtr<Asset> instance = std::move(it->second.Instance);
+            m_LoadedAssets.erase(it);
+            if (!instance)
+                continue;
+            for (SharedPtr<Asset>& published : ErasePublishedAssetsLocked(*instance))
+                erased.push_back(std::move(published));
+            erased.push_back(std::move(instance));
+        }
     }
 
     // 5. Remove from m_SuppressedLoads.
@@ -1199,10 +1218,10 @@ std::filesystem::path AssetManager::ResolveAssetPath(const std::filesystem::path
         return ResolveAssetPath(prefixedRelativeAssetPath, prefixedAlias);
     }
 
-    // E4: memoized implicit resolution. The fallthrough below costs one
-    // fs::exists per source per call; hot callers (CSS @import, texture
-    // references) resolve the same relative paths repeatedly.
-    const std::string memoKey = assetPath.generic_string();
+    // Memoized implicit resolution: the lookup below probes the file system once per source, and hot callers
+    // (CSS @import, texture references) resolve the same relative paths repeatedly. The key is the path's
+    // UTF-8 text, made in one copy.
+    const std::u8string memoKey = assetPath.generic_u8string();
     {
         std::shared_lock<std::shared_mutex> lk(m_ResolveMemoMutex);
         auto it = m_ResolveMemo.find(memoKey);
@@ -1288,7 +1307,7 @@ std::filesystem::path AssetManager::ResolveAssetPath(const std::filesystem::path
         Logger::Log::Warning("AssetManager: unknown asset source alias '{}' for '{}' "
                              "(further misses for this alias are not logged)",
                              normalizedAlias,
-                             assetPath.string());
+                             PathToUtf8(assetPath));
     }
     return {};
 }
@@ -1345,10 +1364,9 @@ GUID AssetManager::ResolveAssetGuid(const std::filesystem::path& assetPath)
     if (resolvedAssetPath.empty())
         return GUID::Null();
 
-    if (!m_Registry.IsAssetRegistered(resolvedAssetPath))
-    {
-        (void)m_Registry.RegisterAsset(resolvedAssetPath);
-    }
+    if (const GUID registered = m_Registry.GetAssetGUID(resolvedAssetPath); !registered.IsNull())
+        return registered;
+    (void)m_Registry.RegisterAsset(resolvedAssetPath);
     return m_Registry.GetAssetGUID(resolvedAssetPath);
 }
 
@@ -1394,21 +1412,33 @@ GUID AssetManager::ResolveAssetGuidFromReference(const std::filesystem::path& as
 
 void AssetManager::ReportAssetNotInBuild(std::string_view assetId)
 {
+    // Outside a packaged game no string is made.
     if (!m_ContentIsPackaged)
+        return;
+    WarnNotInBuildOnce(NotInBuildId(std::in_place_type<std::string>, assetId));
+}
+
+void AssetManager::WarnNotInBuildOnce(const NotInBuildId& id)
+{
+    const GUID* guid = std::get_if<GUID>(&id);
+    if (!m_ContentIsPackaged || (guid && guid->IsNull()))
         return;
     {
         std::lock_guard<std::mutex> lock(m_NotInBuildWarnMutex);
-        if (!m_NotInBuildWarned.emplace(assetId).second)
+        // Find first: the set's insert stores the value before it looks for a duplicate.
+        if (m_NotInBuildWarned.contains(id))
             return;
+        m_NotInBuildWarned.insert(id);
     }
+    const std::string text = guid ? std::string(guid->ToString()) : std::get<std::string>(id);
     Logger::Log::Warning("asset {} is not in this build: reference it from a scene or material in the build, "
                          "or list it under runtimeAssets in the package's package.json",
-                         assetId);
+                         text);
 }
 
 AssetFuture AssetManager::LoadAssetAsync(const GUID& requestedGuid, AssetLoadPriority priority)
 {
-    const GUID guid = m_Registry.ResolveGuid(requestedGuid);
+    const GUID guid = m_Registry.ResolveRecordGuid(requestedGuid);
 
     // Fast path: already loaded. Point lookups of m_LoadedAssets go through
     // GetLoadedAsset so the map lock stays inside it and can never span the
@@ -1469,8 +1499,7 @@ AssetFuture AssetManager::LoadAssetAsync(const GUID& requestedGuid, AssetLoadPri
         AssetMetadata metadata{};
         if (!m_Registry.TryGetAssetMetadata(guid, metadata))
         {
-            if (!guid.IsNull())
-                ReportAssetNotInBuild(guid.ToString());
+            WarnNotInBuildOnce(guid);
             // Fail + erase the entry, firing any dedupe joiner's callbacks.
             ResolveAndEraseInFlight(guid, nullptr);
             std::promise<SharedPtr<Asset>> p;
@@ -1554,7 +1583,7 @@ AssetLoadHandle AssetManager::LoadAsset(const std::filesystem::path& assetPath,
     const GUID guid = ResolveAssetGuid(assetPath);
     if (guid.IsNull())
     {
-        ReportAssetNotInBuild(assetPath.generic_string());
+        ReportAssetNotInBuild(PathToUtf8(assetPath));
         if (callback)
         {
             callback(Result<SharedPtr<Asset>, AssetError>(AssetError::Missing));
@@ -1572,7 +1601,7 @@ AssetLoadHandle AssetManager::LoadAsset(const std::filesystem::path& assetPath,
     const GUID guid = ResolveAssetGuid(assetPath, sourceAlias);
     if (guid.IsNull())
     {
-        ReportAssetNotInBuild(assetPath.generic_string());
+        ReportAssetNotInBuild(PathToUtf8(assetPath));
         if (callback)
         {
             callback(Result<SharedPtr<Asset>, AssetError>(AssetError::Missing));
@@ -1584,6 +1613,8 @@ AssetLoadHandle AssetManager::LoadAsset(const std::filesystem::path& assetPath,
 
 AssetLoadHandle AssetManager::LoadAsset(const AssetLoadRequest& request)
 {
+    const GUID guid = m_Registry.ResolveRecordGuid(request.AssetGuid);
+
     // Fast path: already loaded. The lookup owns the map lock and releases it
     // before CreateLoadHandle runs: that path re-reads the map (GetLoadedAsset)
     // and invokes the caller's callback, and m_LoadedAssetsMutex must be held
@@ -1593,20 +1624,20 @@ AssetLoadHandle AssetManager::LoadAsset(const AssetLoadRequest& request)
     // never clears. Firing the callback outside the lock also matches the
     // completion path (FirePendingLoadCallbacks), so a callback behaves the same
     // whether or not the asset was already cached.
-    if (SharedPtr<Asset> cached = GetLoadedAsset(request.AssetGuid, request.Residency == AssetResidency::Pinned))
+    if (SharedPtr<Asset> cached = GetLoadedAsset(guid, request.Residency == AssetResidency::Pinned))
     {
         // Provide a ready shared_future
         std::promise<SharedPtr<Asset>> p;
         p.set_value(std::move(cached));
-        return CreateLoadHandle(request.AssetGuid, request.OnComplete, p.get_future().share());
+        return CreateLoadHandle(guid, request.OnComplete, p.get_future().share());
     }
 
     // Short-circuit if this GUID already failed or is unsupported.
-    if (IsLoadSuppressed(request.AssetGuid))
+    if (IsLoadSuppressed(guid))
     {
         std::promise<SharedPtr<Asset>> p;
         p.set_value(nullptr);
-        return CreateLoadHandle(request.AssetGuid, request.OnComplete, p.get_future().share());
+        return CreateLoadHandle(guid, request.OnComplete, p.get_future().share());
     }
 
     // Dedupe: join or create a new in-flight entry
@@ -1614,7 +1645,7 @@ AssetLoadHandle AssetManager::LoadAsset(const AssetLoadRequest& request)
     bool created = false;
     {
         std::lock_guard<std::mutex> inflightLock(m_InFlightMutex);
-        auto it = m_InFlight.find(request.AssetGuid);
+        auto it = m_InFlight.find(guid);
         if (it != m_InFlight.end())
         {
             // Escalate priority if possible
@@ -1640,7 +1671,7 @@ AssetLoadHandle AssetManager::LoadAsset(const AssetLoadRequest& request)
             entry.CancelRequested = std::make_shared<std::atomic<bool>>(false);
             entry.Transient = request.Residency == AssetResidency::Transient;
             sharedFut = entry.Future;
-            m_InFlight.emplace(request.AssetGuid, std::move(entry));
+            m_InFlight.emplace(guid, std::move(entry));
             created = true;
         }
     }
@@ -1649,28 +1680,27 @@ AssetLoadHandle AssetManager::LoadAsset(const AssetLoadRequest& request)
     if (created)
     {
         AssetMetadata metadata{};
-        if (!m_Registry.TryGetAssetMetadata(request.AssetGuid, metadata))
+        if (!m_Registry.TryGetAssetMetadata(guid, metadata))
         {
-            if (!request.AssetGuid.IsNull())
-                ReportAssetNotInBuild(request.AssetGuid.ToString());
+            WarnNotInBuildOnce(guid);
             // Fail + erase the entry, firing any dedupe joiner's callbacks.
-            ResolveAndEraseInFlight(request.AssetGuid, nullptr);
+            ResolveAndEraseInFlight(guid, nullptr);
             // Return handle with a ready future for error
             std::promise<SharedPtr<Asset>> p;
             p.set_value(nullptr);
-            return CreateLoadHandle(request.AssetGuid, request.OnComplete, p.get_future().share());
+            return CreateLoadHandle(guid, request.OnComplete, p.get_future().share());
         }
 
         // Avoid building a full pipeline when we know the asset cannot be created.
         String unsupportedReason;
         if (!IsAssetSupportedForLoad(metadata, &unsupportedReason))
         {
-            MarkLoadSuppressed(request.AssetGuid, metadata, unsupportedReason);
-            ResolveAndEraseInFlight(request.AssetGuid, nullptr);
+            MarkLoadSuppressed(guid, metadata, unsupportedReason);
+            ResolveAndEraseInFlight(guid, nullptr);
 
             std::promise<SharedPtr<Asset>> p;
             p.set_value(nullptr);
-            return CreateLoadHandle(request.AssetGuid, request.OnComplete, p.get_future().share());
+            return CreateLoadHandle(guid, request.OnComplete, p.get_future().share());
         }
 
         // Read final priority and promise, mark submitted
@@ -1680,7 +1710,7 @@ AssetLoadHandle AssetManager::LoadAsset(const AssetLoadRequest& request)
         std::shared_ptr<std::atomic<bool>> cancelFlag;
         {
             std::lock_guard<std::mutex> inflightLock(m_InFlightMutex);
-            auto& e = m_InFlight[request.AssetGuid];
+            auto& e = m_InFlight[guid];
             e.Submitted = true;
             finalPriority = e.Priority;
             promise = e.Promise;
@@ -1707,16 +1737,16 @@ AssetLoadHandle AssetManager::LoadAsset(const AssetLoadRequest& request)
             }
             if (!result)
             {
-                MarkLoadFailed(request.AssetGuid);
+                MarkLoadFailed(guid);
             }
             // Resolve + erase the entry (firing any dedupe joiner's callbacks);
             // uses the entry's own promise/Completed (same shared_ptrs grabbed above).
-            ResolveAndEraseInFlight(request.AssetGuid, result);
+            ResolveAndEraseInFlight(guid, result);
         }
     }
 
     // Return a handle that shares the same future and wires the callback appropriately
-    return CreateLoadHandle(request.AssetGuid, request.OnComplete, sharedFut);
+    return CreateLoadHandle(guid, request.OnComplete, sharedFut);
 }
 
 std::future<void> AssetManager::UnloadAssetAsync(const GUID& guid)
@@ -1729,14 +1759,7 @@ std::future<void> AssetManager::UnloadAssetAsync(const GUID& guid)
     // If no job system available, unload synchronously
     if (!m_JobSystem)
     {
-        std::unique_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
-        auto it = m_LoadedAssets.find(guid);
-        if (it != m_LoadedAssets.end())
-        {
-            it->second.Instance->Unload();
-            m_LoadedAssets.erase(it);
-            Logger::Log::Debug("Unloaded asset: {}", guid.ToString());
-        }
+        UnregisterLoadedAsset(guid);
 
         std::promise<void> promise;
         promise.set_value();
@@ -1754,11 +1777,12 @@ std::future<void> AssetManager::UnloadAssetAsync(const GUID& guid)
 
 bool AssetManager::ReleaseTransientAsset(const GUID& requestedGuid)
 {
-    const GUID guid = m_Registry.ResolveGuid(requestedGuid);
+    const GUID guid = m_Registry.ResolveRecordGuid(requestedGuid);
     // A reload in flight still adopts its payload into this instance.
     if (IsReloadInFlight(guid))
         return false;
     SharedPtr<Asset> released;
+    Vector<SharedPtr<Asset>> published;
     {
         // The exclusive lock orders this check after every GetAsset that
         // pinned the asset.
@@ -1768,12 +1792,15 @@ bool AssetManager::ReleaseTransientAsset(const GUID& requestedGuid)
             return false;
         released = std::move(it->second.Instance);
         m_LoadedAssets.erase(it);
+        published = ErasePublishedAssetsLocked(*released);
     }
 
     const AssetType type = released->GetType();
     const std::string path = released->GetPath().string();
     released->Unload();
     UpdateMemoryStatsIncremental(released, false);
+    for (const SharedPtr<Asset>& asset : published)
+        UpdateMemoryStatsIncremental(asset, false);
     released.reset();
     DispatchWithRedirectSources(AssetEvents::AssetUnloaded(guid, type, path));
     return true;
@@ -1781,7 +1808,7 @@ bool AssetManager::ReleaseTransientAsset(const GUID& requestedGuid)
 
 SharedPtr<Asset> AssetManager::GetAsset(const GUID& requestedGuid) const
 {
-    const GUID guid = m_Registry.ResolveGuid(requestedGuid);
+    const GUID guid = m_Registry.ResolveRecordGuid(requestedGuid);
     AssetDbProfiler::LockScope profileLock(AssetDbProfiler::IsOnMainThread()
         ? AssetDbProfiler::Bucket::LockLoadedAssetsMain
         : AssetDbProfiler::Bucket::LockLoadedAssetsWorker);
@@ -1794,9 +1821,29 @@ SharedPtr<Asset> AssetManager::GetAsset(const GUID& requestedGuid) const
     return it->second.Instance;
 }
 
+AssetRequestResult AssetManager::GetAssetOrRequestLoad(const GUID& requestedGuid, AssetLoadPriority priority)
+{
+    // The manager keeps a loaded asset and its failure under the GUID that holds its record.
+    const GUID guid = m_Registry.ResolveRecordGuid(requestedGuid);
+    if (SharedPtr<Asset> resident = GetAsset(guid))
+        return {std::move(resident), AssetRequestState::Resident};
+    // A frame system asks every frame. An id that cannot load gets its answer from
+    // the failure record or the registry: no future, no in-flight entry, no heap request.
+    if (IsLoadSuppressed(guid))
+        return {nullptr, AssetRequestState::CannotLoad};
+    // The registry's answer for LoadAssetAsync's metadata lookup, with no copy.
+    if (!m_Registry.HasAssetMetadata(guid))
+    {
+        WarnNotInBuildOnce(guid);
+        return {nullptr, AssetRequestState::CannotLoad};
+    }
+    (void)LoadAssetAsync(guid, priority);
+    return {nullptr, AssetRequestState::Loading};
+}
+
 bool AssetManager::IsAssetLoaded(const GUID& requestedGuid) const
 {
-    const GUID guid = m_Registry.ResolveGuid(requestedGuid);
+    const GUID guid = m_Registry.ResolveRecordGuid(requestedGuid);
     AssetDbProfiler::LockScope profileLock(AssetDbProfiler::IsOnMainThread()
         ? AssetDbProfiler::Bucket::LockLoadedAssetsMain
         : AssetDbProfiler::Bucket::LockLoadedAssetsWorker);
@@ -1808,12 +1855,6 @@ bool AssetManager::IsAssetLoaded(const GUID& requestedGuid) const
 void AssetManager::SetHotReloadEnabled(bool enabled)
 {
     m_HotReloadEnabled = enabled;
-    if (enabled)
-    {
-        m_LastTimestampReloadCheck = {};
-        m_TimestampReloadScanList.clear();
-        m_TimestampReloadScanIndex = 0;
-    }
     // File watching is provided by FileWatchingService. We keep the subscription active
     // and only toggle whether change events schedule reloads of loaded assets.
     Logger::Log::Info("Asset hot reloading {}", enabled ? "enabled" : "disabled");
@@ -1973,6 +2014,40 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
 
     const std::string normalizedHint = NormalizeAssetSourceAlias(sourceAliasHint);
 
+    // A source root's ignore file is no asset: its change makes the registry apply the rules again.
+    // A rename between it and another file also applies the other file's side: a removal or a create.
+    const bool pathIsIgnoreFile = EqualsIgnoreCase(PathToUtf8(event.Path.filename()), ".assetignore");
+    const bool oldPathIsIgnoreFile =
+        !event.OldPath.empty() && EqualsIgnoreCase(PathToUtf8(event.OldPath.filename()), ".assetignore");
+    if (pathIsIgnoreFile || oldPathIsIgnoreFile)
+    {
+        const bool renamed = event.Type == FileChangeType::Renamed && !event.OldPath.empty();
+        if (renamed && !oldPathIsIgnoreFile)
+        {
+            FileChangeEvent removal = event;
+            removal.Type = FileChangeType::Deleted;
+            removal.Path = event.OldPath;
+            removal.OldPath.clear();
+            ApplyFileChange(removal, sourceAliasHint);
+        }
+        // A rename that only changes the capitals of the name leaves the file in place.
+        const bool sameFile =
+            oldPathIsIgnoreFile && pathIsIgnoreFile && event.OldPath.parent_path() == event.Path.parent_path();
+        if (oldPathIsIgnoreFile && !sameFile)
+            ApplyIgnoreFileChange(event.OldPath, AssetRegistry::IgnoreFileEdit::Removed);
+        if (pathIsIgnoreFile)
+            ApplyIgnoreFileChange(event.Path, event.Type == FileChangeType::Deleted ? AssetRegistry::IgnoreFileEdit::Removed
+                                                                                    : AssetRegistry::IgnoreFileEdit::Written);
+        if (renamed && !pathIsIgnoreFile)
+        {
+            FileChangeEvent creation = event;
+            creation.Type = FileChangeType::Created;
+            creation.OldPath.clear();
+            ApplyFileChange(creation, sourceAliasHint);
+        }
+        return;
+    }
+
     // Skip the authoritative DB and internal/cache files to prevent recursive processing / feedback loops.
     const auto IsIgnoredPath = [](const std::filesystem::path& p) -> bool
     {
@@ -1989,7 +2064,7 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
             return true;
 
         // Derived/cache folders (best-effort; note that FileWatcher also excludes these).
-        std::string s = p.generic_string();
+        std::string s = PathToUtf8(p);
         std::replace(s.begin(), s.end(), '\\', '/');
         if (s.find("/.Cache/") != std::string::npos)
             return true;
@@ -2058,10 +2133,14 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
         return {};
     };
 
-    auto registerWithBestAlias = [&](const std::filesystem::path& p) -> GUID
+    // A notice does not change the GUID of a registered path. After a rename the record keeps its
+    // GUID for the session, and a registration would move it to the GUID the new path derives.
+    auto findOrRegisterWithBestAlias = [&](const std::filesystem::path& p) -> GUID
     {
         if (p.empty())
             return GUID::Null();
+        if (const GUID registered = m_Registry.GetAssetGUID(p); !registered.IsNull())
+            return registered;
 
         const std::string alias = inferRegistrationAlias(p);
         if (!alias.empty())
@@ -2082,7 +2161,7 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
     {
         if (IsRegularFile(event.Path))
         {
-            guid = registerWithBestAlias(event.Path);
+            guid = findOrRegisterWithBestAlias(event.Path);
         }
         break;
     }
@@ -2090,7 +2169,7 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
     {
         if (IsRegularFile(event.Path))
         {
-            guid = registerWithBestAlias(event.Path);
+            guid = findOrRegisterWithBestAlias(event.Path);
             (void)m_Registry.TryUpdateFilesystemMetadata(event.Path);
         }
         break;
@@ -2124,7 +2203,7 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
                 // future loads have identity in the asset database.
                 if (IsRegularFile(event.Path))
                 {
-                    guid = registerWithBestAlias(event.Path);
+                    guid = findOrRegisterWithBestAlias(event.Path);
                 }
             }
         }
@@ -2133,19 +2212,56 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
             // Best-effort fallback: treat as create+delete without GUID preservation.
             if (IsRegularFile(event.Path))
             {
-                guid = registerWithBestAlias(event.Path);
+                guid = findOrRegisterWithBestAlias(event.Path);
             }
         }
         break;
     }
     }
 
+    AnnounceFileChange(guid, event);
+}
+
+void AssetManager::ApplyIgnoreFileChange(const std::filesystem::path& ignoreFile, AssetRegistry::IgnoreFileEdit edit)
+{
+    // Another root's file is read only at its mount (see ReloadProjectIgnoreRules).
+    if (AssetPaths::NormalizeForRegistryKey(ignoreFile.parent_path()) !=
+        AssetPaths::NormalizeForRegistryKey(m_Registry.GetAssetRoot()))
+        return;
+
+    const AssetRegistry::IgnoreRulesChange change = m_Registry.ReloadProjectIgnoreRules(edit);
+    FileChangeEvent event;
+    event.Timestamp = std::filesystem::file_time_type::clock::now();
+    event.Type = FileChangeType::Deleted;
+    for (const AssetRegistry::IgnoreRulesAsset& asset : change.Removed)
+    {
+        event.Path = asset.Path;
+        AnnounceFileChange(asset.Guid, event);
+    }
+    event.Type = FileChangeType::Created;
+    for (const AssetRegistry::IgnoreRulesAsset& asset : change.Added)
+    {
+        event.Path = asset.Path;
+        AnnounceFileChange(asset.Guid, event);
+    }
+}
+
+void AssetManager::AnnounceFileChange(const GUID& guid, const FileChangeEvent& event)
+{
     // Dispatch an event for the changed asset itself (if registered).
     if (!guid.IsNull())
     {
-        // Any on-disk change can make a previously unsupported asset become supported
-        // (e.g., rename changes extension), so clear the suppression cache.
-        ClearLoadSuppressed(guid);
+        // A load in flight can have read the bytes that the change replaced. Mark it and
+        // clear the record under one hold: a failure of that load is then not recorded
+        // and loads again (LoadAgainIfChangedDuringLoad).
+        {
+            std::lock_guard<std::mutex> lock(m_InFlightMutex);
+            if (auto it = m_InFlight.find(guid); it != m_InFlight.end())
+                it->second.ChangedDuringLoad = true;
+            // Any on-disk change can make a previously unsupported asset become supported
+            // (e.g., rename changes extension), so clear the suppression cache.
+            ClearLoadSuppressed(guid);
+        }
 
         // Determine asset type for this change.
         //
@@ -2193,9 +2309,7 @@ void AssetManager::ApplyFileChange(const FileChangeEvent& event, std::string_vie
     // If a shader source file changed, schedule reload of any loaded shader programs that reference it.
     std::vector<GUID> dependentShaderPrograms;
     {
-        std::string ext = event.Path.extension().string();
-        for (auto& c : ext)
-            c = (char)std::tolower((unsigned char)c);
+        const std::string ext = LowerCaseExtension(event.Path);
         const bool isShaderSource =
             (ext == ".glsl" || ext == ".hlsl" || ext == ".vert" || ext == ".frag" || ext == ".comp" || ext == ".geom");
 
@@ -2278,7 +2392,6 @@ void AssetManager::CheckForReloads()
     {
         GUID Guid;
         SharedPtr<Asset> AssetPtr;
-        const char* Reason = "watch";
     };
 
     // Ensure the thread-local AssetManager context is set so that asset Load()
@@ -2334,7 +2447,7 @@ void AssetManager::CheckForReloads()
                 for (const auto& guid : deferred)
                     m_PendingReloads.insert(guid);
             }
-            std::unordered_set<GUID> deferredSet(deferred.begin(), deferred.end());
+            FastHashSet<GUID> deferredSet(deferred.begin(), deferred.end());
             toReload.erase(std::remove_if(toReload.begin(), toReload.end(),
                                           [&deferredSet](const GUID& g)
                                           { return deferredSet.find(g) != deferredSet.end(); }),
@@ -2345,71 +2458,23 @@ void AssetManager::CheckForReloads()
     if (!toReload.empty())
         FilesChanged.Invoke(toReload);
 
-    std::vector<GUID> timestampCandidates;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - m_LastTimestampReloadCheck >= kTimestampReloadCheckInterval)
-    {
-        m_LastTimestampReloadCheck = now;
+    // A removed asset has no file to read: its listeners heard of the removal above, and a
+    // reload would only fail. Each mark names the GUID that the registry holds, never a redirect.
+    std::erase_if(toReload, [this](const GUID& guid) { return !m_Registry.IsAssetRegistered(guid); });
 
-        if (m_TimestampReloadScanIndex >= m_TimestampReloadScanList.size())
-        {
-            m_TimestampReloadScanList.clear();
-            m_TimestampReloadScanIndex = 0;
-
-            std::shared_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
-            m_TimestampReloadScanList.reserve(m_LoadedAssets.size());
-            for (const auto& [guid, entry] : m_LoadedAssets)
-            {
-                const auto& asset = entry.Instance;
-                if (asset)
-                    m_TimestampReloadScanList.push_back(guid);
-            }
-        }
-
-        const size_t remaining = m_TimestampReloadScanList.size() - m_TimestampReloadScanIndex;
-        const size_t batchSize = std::min(kMaxTimestampReloadChecksPerUpdate, remaining);
-        timestampCandidates.reserve(batchSize);
-        for (size_t i = 0; i < batchSize; ++i)
-        {
-            timestampCandidates.push_back(m_TimestampReloadScanList[m_TimestampReloadScanIndex++]);
-        }
-    }
-
-    // Snapshot assets under the map lock, then run NeedsReload()/Reload() with
-    // no AssetManager lock held. Those paths touch the filesystem and execute
-    // asset-specific code, so keeping them outside the lock prevents the hot
-    // reload poll from blocking normal asset lookups and callback re-entry.
+    // Only a change that a watcher or a writer reported reloads an asset: no file is read here.
+    // Snapshot the assets under the map lock, then run Reload() with no AssetManager lock held,
+    // so asset-specific code does not block normal lookups and callback re-entry.
     std::vector<ReloadCandidate> reloadCandidates;
-    std::unordered_set<GUID> scheduled;
-    scheduled.reserve(toReload.size() + timestampCandidates.size());
     {
         std::shared_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
-
+        FastHashSet<GUID> scheduled;
+        scheduled.reserve(toReload.size());
         for (const auto& guid : toReload)
         {
             auto it = m_LoadedAssets.find(guid);
             if (it != m_LoadedAssets.end() && it->second.Instance && scheduled.insert(guid).second)
-                reloadCandidates.push_back({guid, it->second.Instance, "watch"});
-        }
-
-        std::vector<ReloadCandidate> needsReloadChecks;
-        needsReloadChecks.reserve(timestampCandidates.size());
-        for (const auto& guid : timestampCandidates)
-        {
-            if (scheduled.find(guid) != scheduled.end())
-                continue;
-
-            auto it = m_LoadedAssets.find(guid);
-            if (it != m_LoadedAssets.end() && it->second.Instance)
-                needsReloadChecks.push_back({guid, it->second.Instance, "timestamp"});
-        }
-
-        lock.unlock();
-
-        for (auto& candidate : needsReloadChecks)
-        {
-            if (candidate.AssetPtr->NeedsReload() && scheduled.insert(candidate.Guid).second)
-                reloadCandidates.push_back(std::move(candidate));
+                reloadCandidates.push_back({guid, it->second.Instance});
         }
     }
 
@@ -2417,19 +2482,17 @@ void AssetManager::CheckForReloads()
     {
         const auto& guid = candidate.Guid;
         const auto& asset = candidate.AssetPtr;
-        const bool watchReason = std::string_view(candidate.Reason) == "watch";
 
         // Assets that support it reload through the async pipeline: read +
         // decode on workers, in-place payload adopt on the main thread (next
         // DrainCompletedReloads). Everything else keeps the inline path.
         if (m_IOService && asset->SupportsAsyncReload())
         {
-            StartAsyncReload(guid, asset, watchReason);
+            StartAsyncReload(guid, asset, /*watchReason=*/true);
             continue;
         }
 
-        Logger::Log::Info("{} asset: {}", watchReason ? "Hot-reloading" : "Auto-reloading",
-                          asset->GetPath().string());
+        Logger::Log::Info("Hot-reloading asset: {}", asset->GetPath().string());
         // Reload() runs inline on this (main) thread: file re-read + decode + GPU
         // re-upload all land in this frame. One log line per reload event so the
         // stall each reload causes is visible in the editor log.
@@ -2447,11 +2510,16 @@ void AssetManager::CheckForReloads()
 
 void AssetManager::DispatchWithRedirectSources(AssetEvent event)
 {
-    // GetAsset resolves redirects, so a consumer may hold an asset under a redirect source while
-    // every event names it by the GUID it resolved to. The sources ride the event so an
-    // invalidator reaches them without knowing redirects exist. Empty, at the cost of one atomic
-    // load, in a project without redirects.
-    event.RedirectSources = m_Registry.FindRedirectsTo(event.AssetGuid);
+    // A consumer may hold the asset under any GUID that names it, so the event carries them all.
+    // After a rename the event names the record's GUID, which redirects to the GUID that
+    // ResolveGuid gives a cache; the sources of that end include the record's GUID.
+    const GUID chainEnd = m_Registry.ResolveGuid(event.AssetGuid);
+    event.RedirectSources = m_Registry.FindRedirectsTo(chainEnd);
+    if (chainEnd != event.AssetGuid)
+    {
+        std::erase(event.RedirectSources, event.AssetGuid);
+        event.RedirectSources.push_back(chainEnd);
+    }
     m_EventDispatcher.DispatchEvent(event);
 }
 
@@ -2475,13 +2543,9 @@ void AssetManager::StartAsyncReload(const GUID& guid, const SharedPtr<Asset>& as
         auto [it, inserted] = m_ActiveReloads.try_emplace(guid);
         if (!inserted)
         {
-            // A reload is already in flight. Until its swap lands (which is
-            // what refreshes the asset's recorded mtime), the timestamp poll
-            // re-notices the same content version every tick — restarting on
-            // those marks would cancel the in-flight decode forever. Only
-            // genuinely newer bytes supersede a watch/timestamp mark. Explicit
-            // RequestAsyncReload (inspector kv, cook settings) must restart
-            // even when the file mtime is unchanged.
+            // A reload is in flight: a watcher can report the same write again before its swap lands,
+            // and a restart on that mark cancels the decode. Only newer bytes supersede a watch mark;
+            // an explicit RequestAsyncReload restarts even when the file time is unchanged.
             if (!restartSameMtime && currentMtime <= it->second.SubmittedMtime)
                 return;
             supersededFlag = it->second.CancelRequested;
@@ -2531,8 +2595,7 @@ void AssetManager::StartAsyncReload(const GUID& guid, const SharedPtr<Asset>& as
         FinishReloadJob();
         return staged;
     };
-    request.ResolveDecodeInputs = MakeDecodeInputResolver(*this, metadata);
-    request.ResolveDecodeInputsWithoutBytes = MakeDecodeInputWithoutBytesResolver(*this, metadata);
+    request.NextLoadStep = MakeLoadStep(*this, metadata);
     request.OnFailure = [this, guid, cancelFlag, generation, submitTime](const String& error)
     {
         if (!cancelFlag->load(std::memory_order_acquire))
@@ -2547,8 +2610,9 @@ void AssetManager::StartAsyncReload(const GUID& guid, const SharedPtr<Asset>& as
     m_IOService->SubmitRead(std::move(request));
 }
 
-bool AssetManager::RequestAsyncReload(const GUID& guid, AssetLoadPriority priority)
+bool AssetManager::RequestAsyncReload(const GUID& requestedGuid, AssetLoadPriority priority)
 {
+    const GUID guid = m_Registry.ResolveRecordGuid(requestedGuid);
     // A first load still in flight may already have read the settings this request is
     // about, and there is nothing resident to reload yet, so the request waits for the load
     // (StartReloadsRequestedDuringLoad). Checked before the loaded map: a load registers its
@@ -2740,12 +2804,7 @@ std::future<SharedPtr<Asset>> AssetManager::LoadAssetSynchronous(const AssetMeta
 
         asset->PostLoad();
 
-        const bool transient = IsInFlightLoadTransient(metadata.Guid);
-        {
-            const GUID key = m_Registry.ResolveSessionAlias(metadata.Guid);
-            std::unique_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
-            m_LoadedAssets.insert_or_assign(key, LoadedAssetEntry{asset, transient});
-        }
+        StoreLoadedAsset(metadata.Guid, asset, IsInFlightLoadTransient(metadata.Guid));
 
         Logger::Log::Debug("Loaded asset synchronously: {}", metadata.Name);
 
@@ -2785,15 +2844,22 @@ std::future<Vector<SharedPtr<Asset>>> AssetManager::LoadAssetsSequential(const V
 
 void AssetManager::RegisterLoadedAsset(const GUID& guid, SharedPtr<Asset> asset)
 {
-    // E5: a decode pipeline launched before a remap registers with the GUID
-    // it captured; resolve so the asset lands under the current identity.
-    // Once a new file has claimed the captured GUID this stores the old
-    // document under the re-claimed primary (see OnGuidRemapped).
-    const GUID key = m_Registry.ResolveSessionAlias(guid);
     // Residency is decided before the asset becomes visible; after this it can
     // only be pinned (a pinned request that joins the load later is pinned by
     // the load's completion).
     const bool transient = IsInFlightLoadTransient(guid);
+    StoreLoadedAsset(guid, asset, transient);
+
+    // Update memory statistics incrementally (lock-free)
+    UpdateMemoryStatsIncremental(asset, true);
+}
+
+void AssetManager::StoreLoadedAsset(const GUID& guid, const SharedPtr<Asset>& asset, bool transient)
+{
+    // Once a new file has claimed the captured GUID, this stores the old
+    // document under the re-claimed primary (see OnGuidRemapped).
+    uint64 remapCount = m_GuidRemapCount.load(std::memory_order_acquire);
+    const GUID key = m_Registry.ResolveSessionAlias(guid);
     {
         AssetDbProfiler::LockScope profileLock(AssetDbProfiler::IsOnMainThread()
             ? AssetDbProfiler::Bucket::LockLoadedAssetsMain
@@ -2801,15 +2867,37 @@ void AssetManager::RegisterLoadedAsset(const GUID& guid, SharedPtr<Asset> asset)
         std::unique_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
         profileLock.OnAcquired();
         m_LoadedAssets.insert_or_assign(key, LoadedAssetEntry{asset, transient});
+        if (m_GuidRemapCount.load(std::memory_order_relaxed) == remapCount)
+            return;
     }
 
-    // Update memory statistics incrementally (lock-free)
-    UpdateMemoryStatsIncremental(asset, true);
+    // A remap ran during the store: read the alias of the key again until no remap runs between
+    // that read and the count check under the lock, then move this entry to it. A heal remap
+    // writes no alias, so an entry inserted after its re-key stays under the re-claimed GUID.
+    for (;;)
+    {
+        remapCount = m_GuidRemapCount.load(std::memory_order_acquire);
+        const GUID current = m_Registry.ResolveSessionAlias(key);
+        std::unique_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
+        const auto it = m_LoadedAssets.find(key);
+        if (it == m_LoadedAssets.end() || it->second.Instance != asset)
+            return;
+        if (m_GuidRemapCount.load(std::memory_order_relaxed) != remapCount)
+            continue;
+        if (current != key)
+        {
+            LoadedAssetEntry entry = std::move(it->second);
+            m_LoadedAssets.erase(it);
+            m_LoadedAssets.insert_or_assign(current, std::move(entry));
+        }
+        return;
+    }
 }
 
 void AssetManager::UnregisterLoadedAsset(const GUID& guid)
 {
     SharedPtr<Asset> removedAsset;
+    Vector<SharedPtr<Asset>> published;
 
     {
         std::unique_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
@@ -2817,8 +2905,9 @@ void AssetManager::UnregisterLoadedAsset(const GUID& guid)
         if (it != m_LoadedAssets.end())
         {
             removedAsset = it->second.Instance;
-            removedAsset->Unload();
             m_LoadedAssets.erase(it);
+            published = ErasePublishedAssetsLocked(*removedAsset);
+            removedAsset->Unload();
         }
     }
 
@@ -2827,6 +2916,36 @@ void AssetManager::UnregisterLoadedAsset(const GUID& guid)
     {
         UpdateMemoryStatsIncremental(removedAsset, false);
     }
+    for (const SharedPtr<Asset>& asset : published)
+        UpdateMemoryStatsIncremental(asset, false);
+}
+
+void AssetManager::RetireLoadedAsset(const GUID& guid)
+{
+    SharedPtr<Asset> retired;
+    {
+        std::unique_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
+        const auto it = m_LoadedAssets.find(m_Registry.ResolveSessionAlias(guid));
+        if (it == m_LoadedAssets.end())
+            return;
+        retired = std::move(it->second.Instance);
+        m_LoadedAssets.erase(it);
+    }
+    UpdateMemoryStatsIncremental(retired, false);
+}
+
+Vector<SharedPtr<Asset>> AssetManager::ErasePublishedAssetsLocked(const Asset& owner)
+{
+    Vector<SharedPtr<Asset>> erased;
+    for (const GUID& published : owner.GetPublishedAssetGuids())
+    {
+        const auto it = m_LoadedAssets.find(m_Registry.ResolveSessionAlias(published));
+        if (it == m_LoadedAssets.end())
+            continue;
+        erased.push_back(std::move(it->second.Instance));
+        m_LoadedAssets.erase(it);
+    }
+    return erased;
 }
 
 // ========================================
@@ -2846,11 +2965,8 @@ bool AssetManager::RenameAssetPath(const std::filesystem::path& oldPath, const s
     if (std::filesystem::is_directory(newPath, ec))
     {
         bool movedAny = false;
-        for (std::filesystem::recursive_directory_iterator it(newPath, ec), end; !ec && it != end; it.increment(ec))
-        {
-            if (it->is_regular_file(ec))
-                movedAny |= RenameAssetPath(oldPath / it->path().lexically_relative(newPath), it->path());
-        }
+        for (const std::filesystem::path& file : FileSystem::ListFilesUnder(newPath))
+            movedAny |= RenameAssetPath(oldPath / file.lexically_relative(newPath), file);
         return movedAny;
     }
 
@@ -2866,6 +2982,34 @@ bool AssetManager::RenameAssetPath(const std::filesystem::path& oldPath, const s
         asset->SetName(metadata.Name);
     }
     return true;
+}
+
+void AssetManager::UnregisterAssetPath(const std::filesystem::path& path)
+{
+    // A relative path is read against the project root, as the registry reads it.
+    const std::filesystem::path target = path.is_relative() ? m_Registry.GetAssetRoot() / path : path;
+    if (!target.is_absolute())
+    {
+        Logger::Log::Error("UnregisterAssetPath: '{}' is relative and no project is open; pass an absolute path",
+                           path.string());
+        return;
+    }
+
+    // The same drive as the watcher's report of a deletion, while the files still exist.
+    std::vector<std::filesystem::path> removed;
+    std::error_code ec;
+    if (std::filesystem::is_directory(target, ec))
+        removed = FileSystem::ListFilesUnder(target);
+    removed.push_back(target);
+
+    FileChangeEvent event;
+    event.Type = FileChangeType::Deleted;
+    event.Timestamp = std::filesystem::file_time_type::clock::now();
+    for (const std::filesystem::path& file : removed)
+    {
+        event.Path = file;
+        ApplyFileChange(event);
+    }
 }
 
 ReloadOutcome AssetManager::ReloadAssetNow(const GUID& guid)
@@ -3027,6 +3171,9 @@ void AssetManager::SubmitInFlightLoad(const AssetMetadata& metadata, AssetLoadPr
     // Exactly one of the two callbacks fires per pipeline (coordinator
     // contract), including read failures, decode-job cancellation at pool
     // shutdown, and AssetIOService teardown — so the promise cannot strand.
+    // A failed load that a change notice marked hands its entry to a new pipeline
+    // (LoadAgainIfChangedDuringLoad). The hand-over is the callback's last act, so
+    // a resolved future still means that the callback is done with manager state.
     // In both callbacks the promise resolution is deliberately LAST:
     // AssetManager::Shutdown waits on the in-flight futures as its
     // no-decode-touches-a-dead-manager guarantee, so a resolved future must
@@ -3037,11 +3184,14 @@ void AssetManager::SubmitInFlightLoad(const AssetMetadata& metadata, AssetLoadPr
         {
             SharedPtr<Asset> asset;
             const bool got = completedHandle.TryGetResult(asset);
-            if ((!got || !asset) && !cancelRequested->load(std::memory_order_acquire))
-            {
+            const bool failed = (!got || !asset) && !cancelRequested->load(std::memory_order_acquire);
+            if (failed)
                 MarkLoadFailed(guid);
-            }
-            ErasedInFlightLoad erased = EraseInFlightLoadGeneration(guid, completed);
+            // One hold reads the change mark and ends or keeps the entry. A change notice after
+            // that hold finds no entry, or marks the new load that the kept entry runs.
+            ErasedInFlightLoad erased = EraseInFlightLoadGeneration(guid, completed, failed);
+            if (LoadAgainIfChangedDuringLoad(guid, completed, promise, cancelRequested, erased))
+                return;
             // A pinned request that joined after registration pins the asset
             // before any requester receives it.
             if (got && asset && !erased.Transient)
@@ -3059,14 +3209,17 @@ void AssetManager::SubmitInFlightLoad(const AssetMetadata& metadata, AssetLoadPr
         },
         [this, guid, promise, completed, cancelRequested](const String& error)
         {
-            if (!cancelRequested->load(std::memory_order_acquire))
+            const bool failed = !cancelRequested->load(std::memory_order_acquire);
+            if (failed)
             {
                 if (error.empty())
                     MarkLoadFailed(guid);
                 else
                     MarkLoadSuppressed(guid, error);
             }
-            ErasedInFlightLoad erased = EraseInFlightLoadGeneration(guid, completed);
+            ErasedInFlightLoad erased = EraseInFlightLoadGeneration(guid, completed, failed);
+            if (LoadAgainIfChangedDuringLoad(guid, completed, promise, cancelRequested, erased))
+                return;
             const bool setNow = (completed ? !completed->exchange(true) : true);
             if (setNow && promise)
                 promise->set_value(nullptr);
@@ -3075,29 +3228,72 @@ void AssetManager::SubmitInFlightLoad(const AssetMetadata& metadata, AssetLoadPr
 }
 
 AssetManager::ErasedInFlightLoad AssetManager::EraseInFlightLoadGeneration(
-    const GUID& guid, const std::shared_ptr<std::atomic<bool>>& completed)
+    const GUID& guid, const std::shared_ptr<std::atomic<bool>>& completed, bool failed)
 {
     ErasedInFlightLoad erased;
     std::lock_guard<std::mutex> lock(m_InFlightMutex);
-    auto it = m_InFlight.find(guid);
-    if (it == m_InFlight.end() || it->second.Completed != completed)
+    auto it = FindInFlightGeneration(guid, completed);
+    if (it == m_InFlight.end())
+        return erased;
+    // The new load takes the mark: a failure with no later change notice is then recorded.
+    if (failed && it->second.ChangedDuringLoad)
     {
-        // A remap can move the entry, and a new file can reclaim its old GUID.
-        // The generation token stays with the load across both identity changes.
-        it = completed ? std::find_if(m_InFlight.begin(), m_InFlight.end(),
-                                     [&completed](const auto& entry)
-                                     { return entry.second.Completed == completed; })
-                       : m_InFlight.end();
+        it->second.ChangedDuringLoad = false;
+        erased.LoadAgain = true;
+        erased.CurrentGuid = it->first;
+        erased.Priority = it->second.Priority;
+        return erased;
     }
-    if (it != m_InFlight.end())
-    {
-        // Return callbacks to the caller for delivery after the promise settles,
-        // outside this lock. A replacement generation keeps its own callbacks.
-        erased.Callbacks = std::move(it->second.Callbacks);
-        erased.Transient = it->second.Transient;
-        m_InFlight.erase(it);
-    }
+    // Return callbacks to the caller for delivery after the promise settles,
+    // outside this lock. A replacement generation keeps its own callbacks.
+    erased.Callbacks = std::move(it->second.Callbacks);
+    erased.Transient = it->second.Transient;
+    m_InFlight.erase(it);
     return erased;
+}
+
+auto AssetManager::FindInFlightGeneration(const GUID& guid, const std::shared_ptr<std::atomic<bool>>& completed)
+    -> decltype(m_InFlight)::iterator
+{
+    auto it = m_InFlight.find(guid);
+    if (it != m_InFlight.end() && it->second.Completed == completed)
+        return it;
+    // A remap can move the entry, and a new file can reclaim its old GUID.
+    // The generation token stays with the load across both identity changes.
+    if (!completed)
+        return m_InFlight.end();
+    return std::find_if(m_InFlight.begin(), m_InFlight.end(),
+                        [&completed](const auto& entry) { return entry.second.Completed == completed; });
+}
+
+bool AssetManager::LoadInFlightReadReplacedBytes(const GUID& guid) const
+{
+    auto it = m_InFlight.find(guid);
+    return it != m_InFlight.end() && it->second.ChangedDuringLoad;
+}
+
+bool AssetManager::LoadAgainIfChangedDuringLoad(const GUID& guid, const std::shared_ptr<std::atomic<bool>>& completed,
+                                                const decltype(InFlightEntry::Promise)& promise,
+                                                const decltype(InFlightEntry::CancelRequested)& cancelRequested,
+                                                ErasedInFlightLoad& erased)
+{
+    while (erased.LoadAgain)
+    {
+        AssetMetadata metadata{};
+        if (m_Registry.TryGetAssetMetadata(erased.CurrentGuid, metadata))
+        {
+            // A writer finds the mark by the GUID it knows. After a remap moved the entry,
+            // the failure of the bytes from before the change is recorded under the old GUID.
+            if (erased.CurrentGuid != guid)
+                ClearLoadSuppressed(guid);
+            SubmitInFlightLoad(metadata, erased.Priority, promise, completed, cancelRequested);
+            return true;
+        }
+        // With no metadata the load ends as failed. If a change notice marked the entry
+        // again since the last hold, the erase keeps it for one more pass.
+        erased = EraseInFlightLoadGeneration(guid, completed, true);
+    }
+    return false;
 }
 
 bool AssetManager::IsInFlightLoadTransient(const GUID& guid) const
@@ -3186,6 +3382,7 @@ void AssetManager::OnGuidRemapped(const GUID& oldGuid, const GUID& newGuid, cons
     // Re-key the loaded-asset map under its own lock.
     {
         std::unique_lock<std::shared_mutex> lock(m_LoadedAssetsMutex);
+        m_GuidRemapCount.fetch_add(1, std::memory_order_release);
         auto it = m_LoadedAssets.find(oldGuid);
         if (it != m_LoadedAssets.end())
         {
@@ -3210,10 +3407,7 @@ void AssetManager::OnGuidRemapped(const GUID& oldGuid, const GUID& newGuid, cons
             m_InFlight.emplace(newGuid, std::move(entry));
         }
         if (auto requested = m_ReloadsRequestedDuringLoad.extract(oldGuid))
-        {
-            requested.key() = newGuid;
-            m_ReloadsRequestedDuringLoad.insert(std::move(requested));
-        }
+            m_ReloadsRequestedDuringLoad.try_emplace(newGuid, requested->second);
     }
 
     // Pending reloads + suppression follow the identity.

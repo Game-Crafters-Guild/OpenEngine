@@ -1,6 +1,7 @@
 #include "SplineLayout/FenceLayout.h"
 
 #include "Components/Spline/SplinePoolSelection.h"
+#include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
 #include "SplineLayout/PieceBasis.h"
 #include "SplineLayout/SeamShear.h"
@@ -49,8 +50,6 @@ const V3 kWorldUp(0.0f, 1.0f, 0.0f);
 // was to be laid on carries no usable direction at all.
 const V3 kWorldForward(0.0f, 0.0f, 1.0f);
 
-float32 VectorLength(const V3& v) { return std::sqrt(V3::Dot(v, v)); }
-
 std::string Metres(float32 v)
 {
     char buf[32];
@@ -81,9 +80,8 @@ CenterSample SampleAtIndex(const std::vector<CenterSample>& center, float32 u)
     const size_t lo = std::min(static_cast<size_t>(clamped), center.size() - 2u);
     const float32 t = clamped - static_cast<float32>(lo);
     CenterSample out;
-    out.Pos = center[lo].Pos + (center[lo + 1u].Pos - center[lo].Pos) * t;
-    out.Normal = NormalizedOrFallback(
-        center[lo].Normal + (center[lo + 1u].Normal - center[lo].Normal) * t, kWorldUp);
+    out.Pos = Mathematics::Lerp(center[lo].Pos, center[lo + 1u].Pos, t);
+    out.Normal = NormalizedOrFallback(Mathematics::Lerp(center[lo].Normal, center[lo + 1u].Normal, t), kWorldUp);
     out.SurfaceValid = true;
     return out;
 }
@@ -111,7 +109,7 @@ float32 PolylineLength(const std::vector<CenterSample>& samples)
 {
     float32 total = 0.0f;
     for (size_t i = 1; i < samples.size(); ++i)
-        total += VectorLength(samples[i].Pos - samples[i - 1u].Pos);
+        total += (samples[i].Pos - samples[i - 1u].Pos).Length();
     return total;
 }
 
@@ -445,7 +443,7 @@ TilePose MakeSpanPose(const TilePose& a, const TilePose& b, Components::SplineSp
     // stepped, or one that borrowed its roll — is laid along the chord and
     // covers all of it; a sheared one carries its rise in the shear instead, so
     // its length answers for the run ACROSS the station up and nothing else.
-    float32 spanLength = VectorLength(delta);
+    float32 spanLength = delta.Length();
 
     // A span standing on end has no roll of its own to keep: every up
     // perpendicular to a vertical forward is horizontal, so deriving the up
@@ -483,7 +481,7 @@ TilePose MakeSpanPose(const TilePose& a, const TilePose& b, Components::SplineSp
         // it already does for the seam shear.
         const float32 rise = V3::Dot(delta, upAverage);
         const V3 along = delta - upAverage * rise;
-        const float32 alongLength = VectorLength(along);
+        const float32 alongLength = along.Length();
         const V3 alongDirection = NormalizedOrFallback(along, forward);
         pose.Up = upAverage;
         pose.Right = NormalizedOrFallback(V3::Cross(pose.Up, alongDirection), a.Right);
@@ -510,7 +508,7 @@ TilePose MakeSpanPose(const TilePose& a, const TilePose& b, Components::SplineSp
 
     outLengthScale = spanLength / std::max(piece.Length(), kMinPieceLengthMetres);
 
-    pose.Base = from + (to - from) * 0.5f;
+    pose.Base = Mathematics::Lerp(from, to, 0.5f);
     PlaceSpanPivot(pose, piece, plantMode, outLengthScale);
     return pose;
 }
@@ -817,7 +815,7 @@ void BuildCrestAxis(const Run& run, Components::SplineSpanGrade grade, CrestAxis
             V3 to;
             SpanEndBases(run.Poses[k - 1u], run.Poses[k], grade, from, to);
             const float32 spanDrape =
-                (run.Stations[k] - run.Stations[k - 1u]) - VectorLength(to - from);
+                (run.Stations[k] - run.Stations[k - 1u]) - (to - from).Length();
             if (std::abs(spanDrape) > kMinRunLengthMetres)
                 drape += spanDrape;
         }
@@ -1296,7 +1294,7 @@ bool CrestPoseOnRun(const Run& run, const CrestAxis& axis, const FenceLayoutPara
         pose.Forward = pose.Forward * -1.0f;
     pose.Right = NormalizedOrFallback(V3::Cross(span.Up, pose.Forward), span.Right);
     pose.Up = NormalizedOrFallback(V3::Cross(pose.Forward, pose.Right), span.Up);
-    pose.Base = from + (to - from) * u +
+    pose.Base = Mathematics::Lerp(from, to, u) +
                 span.Up * SpanTopAboveBase(SpanPieceOf(run, index, params), params.PlantMode);
     const PieceBasis basis = MakePieceBasis(pose, piece.Axis());
     pose.Position = pose.Base - basis.LocalX * piece.Center.x - basis.LocalZ * piece.Center.z;
@@ -1748,8 +1746,8 @@ FenceLayoutResult BuildFenceLayout(const std::vector<CenterSample>& center,
     }
 
     // ---- Pass D2: span frames. --------------------------------------------
-    // Resolved before emit because the bury check needs the pose that is
-    // actually placed, not the post-to-post line it used to assume.
+    // Resolved before emit because the bury check reads the pose that is
+    // actually placed.
     for (Run& run : runs)
     {
         const size_t spanCount =
@@ -1783,8 +1781,8 @@ FenceLayoutResult BuildFenceLayout(const std::vector<CenterSample>& center,
     uint32 stationIndex = 0;
     uint32 spanIndex = 0;
     uint32 pieceBudget = params.MaxPieces;
-    // Two different cuts, two latches: sharing one let whichever fired first
-    // silence the other, and they are not the same problem.
+    // Two different cuts, two latches: each cut is reported once, and one
+    // cut never silences the other.
     bool budgetReported = false;
     bool truncationReported = false;
     bool shortRunReported = false;
@@ -1894,7 +1892,7 @@ FenceLayoutResult BuildFenceLayout(const std::vector<CenterSample>& center,
 
         // Buried spans: the run's own draped samples are already dense, so
         // checking whether the ground rises past what a span is planted for is
-        // nearly free. Reporting it is v1; forcing a station at the bump is not.
+        // nearly free. The check reports a bump; it does not add a station there.
         //
         // The line comes from the SPAN'S OWN POSE and its own pool piece, not
         // from the line between its two posts. A span that borrowed its roll
@@ -1913,7 +1911,7 @@ FenceLayoutResult BuildFenceLayout(const std::vector<CenterSample>& center,
         V3 worstPos(0.0f, 0.0f, 0.0f);
         for (size_t i = 1; i + 1u < run.Samples.size(); ++i)
         {
-            cumulative += VectorLength(run.Samples[i].Pos - run.Samples[i - 1u].Pos);
+            cumulative += (run.Samples[i].Pos - run.Samples[i - 1u].Pos).Length();
             const auto upper = std::upper_bound(run.Stations.begin(), run.Stations.end(), cumulative);
             if (upper == run.Stations.begin() || upper == run.Stations.end())
                 continue;

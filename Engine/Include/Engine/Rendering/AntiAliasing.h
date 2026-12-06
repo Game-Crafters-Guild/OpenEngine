@@ -89,6 +89,15 @@ struct ResolvedAntiAliasing
 // AA-chain cost slice; the report itself is not in the tree).
 inline constexpr uint32 kDefaultMsaaSampleCount = 4u;
 
+/// The sample count a device with `deviceMaxSamples` can create: `samples` halved until it is at
+/// most the maximum, and never below 1.
+constexpr uint32 CapMsaaSampleCount(uint32 samples, uint32 deviceMaxSamples)
+{
+    while (samples > deviceMaxSamples && samples > 1u)
+        samples /= 2u;
+    return samples;
+}
+
 // The device inputs the anti-aliasing default reads (Rendering::Capabilities).
 // A default-constructed value means "no device answered": MaxMsaaSamples 0 is a
 // count no live backend reports, since Vulkan and Metal both floor it at 1.

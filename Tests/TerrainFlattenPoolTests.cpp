@@ -2421,7 +2421,7 @@ TEST(TerrainEffectPool, PooledNoiseCrossfadesInsteadOfDoublingTheRoughness)
             const auto addPad = [&world, arm](float32 x, float32 priority, const char* name) {
                 const auto e = AddPadVolume(world, x, 0.0f, kPadRadius, priority);
                 Components::TerrainNoiseEffect fx{};
-                fx.Frequency = 8.0f;
+                fx.FeatureSize = 32.0f;
                 fx.Amplitude = 5.0f;
                 fx.Octaves = 3;
                 fx.Seed = 4242u;
@@ -2560,7 +2560,7 @@ TEST(TerrainEffectPoolClaim, APooledHeightOffsetStopsAtClaimedGroundOnlyWhenItRe
 TEST(TerrainEffectPoolClaim, APooledNoiseStopsAtClaimedGroundOnlyWhenItRespectsClaims)
 {
     const auto init = [](Components::TerrainNoiseEffect& fx) {
-        fx.Frequency = 8.0f;
+        fx.FeatureSize = 32.0f;
         fx.Amplitude = 5.0f;
         fx.Octaves = 3;
         fx.Seed = 4242u;
@@ -2628,7 +2628,7 @@ TEST(TerrainEffectPool, TwoKindsSharingAPoolNameDoNotAverageTogether)
 
             const auto noiseEntity = AddPadVolume(world, 0.0f, 0.0f, kPadRadius, 20.0f);
             Components::TerrainNoiseEffect noise{};
-            noise.Frequency = 8.0f;
+            noise.FeatureSize = 32.0f;
             noise.Amplitude = 5.0f;
             noise.Octaves = 3;
             noise.Seed = 4242u;
@@ -2716,7 +2716,7 @@ TEST(TerrainEffectPoolContracts, EditingANoisePoolGroupReBakes)
     const auto addPad = [&world](float32 x, float32 priority) {
         const auto e = AddPadVolume(world, x, 0.0f, kPadRadius, priority);
         Components::TerrainNoiseEffect fx{};
-        fx.Frequency = 8.0f;
+        fx.FeatureSize = 32.0f;
         fx.Amplitude = 5.0f;
         fx.Octaves = 3;
         fx.Seed = 4242u;

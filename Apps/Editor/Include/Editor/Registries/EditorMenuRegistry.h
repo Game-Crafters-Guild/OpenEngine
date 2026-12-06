@@ -3,16 +3,19 @@
 #include "ECS/ModuleRegistration.h"
 #include "Types/ScopedSubscription.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Editor
 {
+class EditorModuleRegistries;
 
 // What a package module registers to add a native toolbar menu item — the
 // native sibling of the script-driven ScriptMenuRegistry items. Path is a
@@ -44,16 +47,49 @@ struct EditorMenuItemSnapshot
     bool SeparatorBefore = false;
 };
 
-// What a module registers to add an item to the Assets panel's folder context
-// menu. Path is the item's place in that menu ("Generate Thumbnails", or
-// "Submenu/Item"); Action receives the folder the menu was opened on. Icon is
-// an editor icon path (EditorIcons), empty for none.
+/// What a folder menu item's Action did. It has no default: an Action returns one of the three factories, so an item
+/// cannot report a failed create, or hide one, by leaving a field at its default.
+class EditorDirectoryItemOutcome
+{
+  public:
+    /// The item wrote `file` in the folder; the Assets panel selects it and starts its rename. An empty `file` is a
+    /// failed create, so an item can pass on the path of a create function that returns an empty path on a failure.
+    static EditorDirectoryItemOutcome Created(std::filesystem::path file)
+    {
+        const bool failed = file.empty();
+        return EditorDirectoryItemOutcome(std::move(file), failed);
+    }
+    /// The item did its work and has no file to show, for example because it queued work.
+    static EditorDirectoryItemOutcome NoFile() { return EditorDirectoryItemOutcome({}, false); }
+    /// The item had to write a file and wrote none. The Assets panel tells the user that the item was not created in
+    /// the folder and that the Log has the details; the item logs the cause and the fix as an error.
+    static EditorDirectoryItemOutcome CreateFailed() { return EditorDirectoryItemOutcome({}, true); }
+
+    /// The file to show; empty after NoFile and after a failed create.
+    const std::filesystem::path& GetCreatedFile() const { return m_CreatedFile; }
+    /// True after CreateFailed and after Created with an empty path: the panel then reports the failed create.
+    bool IsCreateFailed() const { return m_CreateFailed; }
+
+  private:
+    EditorDirectoryItemOutcome(std::filesystem::path createdFile, bool createFailed)
+        : m_CreatedFile(std::move(createdFile)), m_CreateFailed(createFailed)
+    {
+    }
+
+    std::filesystem::path m_CreatedFile;
+    bool m_CreateFailed;
+};
+
+/// An item of the Assets panel's folder context menu. Path is its place there ("Item" or "Submenu/Item"); Icon is an
+/// EditorIcons path or empty. Action receives the folder the menu was opened on and returns what it did.
 struct EditorDirectoryMenuItemDescriptor
 {
     std::string Path;
-    int32_t Priority = 0; // the folder menu sorts by (priority, path); built-in rows sit at 0
+    // The folder menu sorts by (priority, path). The built-in Create rows sit at -1100 to -954, the other rows at 0
+    // and 50.
+    int32_t Priority = 0;
     std::string Icon;
-    std::function<void(const std::filesystem::path& folder)> Action;
+    std::function<EditorDirectoryItemOutcome(const std::filesystem::path& folder)> Action;
 };
 
 // Snapshot row the folder context menu consumes; the registry assigns the ids.
@@ -107,9 +143,14 @@ public:
     // keeps its command id, like a toolbar item.
     void RegisterDirectoryMenuItem(EditorDirectoryMenuItemDescriptor descriptor);
     std::vector<EditorDirectoryMenuItemSnapshot> DirectoryMenuSnapshot() const;
-    // Runs the folder item registered under commandId on `folder`. Returns
-    // false when the id is not a registered folder item.
-    bool TryInvokeDirectoryItem(uint32_t commandId, const std::filesystem::path& folder) const;
+    // Runs the folder item registered under commandId on `folder`. The file of a Created outcome goes
+    // to `revealCreated`; a failed create sends the item's Path and `folder` to `reportCreateFailed`.
+    // Either callback may be empty. Returns false when the id is not a registered folder item.
+    bool TryInvokeDirectoryItem(
+        uint32_t commandId, const std::filesystem::path& folder,
+        const std::function<void(const std::filesystem::path& created)>& revealCreated,
+        const std::function<void(std::string_view itemPath, const std::filesystem::path& folder)>& reportCreateFailed)
+        const;
 
     // Fixed-id commands. A same-id registration replaces forward, like a
     // same-Path menu item. Ids inside the native menu range are rejected
@@ -130,7 +171,13 @@ public:
     void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
 
 private:
+    friend class EditorModuleRegistries;
+
     EditorMenuRegistry() = default;
+
+    /// Drops every toolbar item, folder item and command stamped with `{moduleId, generation}`
+    /// before an aborted module image is unmapped. Command ids stay reserved in place.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
 
     struct Entry
     {

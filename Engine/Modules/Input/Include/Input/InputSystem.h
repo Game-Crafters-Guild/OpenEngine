@@ -227,6 +227,12 @@ class InputSystem : public IRawInputSink
     // than on the position: the origin is where a pointer the platform never
     // placed would otherwise be read, and a game edge-scrolls toward it.
     Mathematics::Vector2 GetMousePosition() const;
+    // The play surface, set by the host whenever it changes: its width and height in the
+    // space of GetMousePosition(), and the pixels the host draws per unit of that space.
+    // The size is (0,0) and the pixels per unit 0 until the host sets them.
+    void SetPlaySurface(Mathematics::Vector2 size, float pixelsPerUnit);
+    Mathematics::Vector2 GetPlaySurfaceSize() const;
+    float GetPlaySurfacePixelsPerUnit() const;
     // True from the first move that reaches this sink until the pointer leaves
     // the window, and again from the next move. The platform keeps delivering
     // moves while a button is held, so a drag that crosses the window edge stays

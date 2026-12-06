@@ -26,8 +26,8 @@ float FogSceneDistance(vec2 uv, ivec2 depthSize)
 {
     ivec2 px = ivec2(clamp(uv * vec2(depthSize), vec2(0.0), vec2(depthSize - ivec2(1))));
     float rawDepth = texelFetch(uDepth, px, 0).r;
-    vec3 worldPos = FogWorldFromDepth(uv, rawDepth);
-    return max(FogViewDistanceFromWorld(uv, worldPos) + fog.uFogExtraParams.x, 0.0);
+    vec3 positionRel = FogRelativePositionFromDepth(uv, rawDepth);
+    return max(FogViewDistanceFromRelativePosition(uv, positionRel) + fog.uFogExtraParams.x, 0.0);
 }
 
 vec4 FogBilateralIntegrated(vec2 uv, float centerSlice01, float centerDistance, ivec2 depthSize)

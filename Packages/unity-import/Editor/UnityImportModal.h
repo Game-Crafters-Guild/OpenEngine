@@ -28,7 +28,7 @@ struct UnityImportOutput {
 struct UnityImportSceneResult {
     std::string Name;
     std::string Output;              // absolute path in the tmp stage
-    std::string RemappedOutput;      // absolute path after the move into Assets
+    std::filesystem::path RemappedOutput; // absolute path after the move into Assets
     std::vector<std::string> Dropped; // honest-drop entries ("kind: detail")
     long long Entities = 0;
     long long ResolvedMeshes = 0;

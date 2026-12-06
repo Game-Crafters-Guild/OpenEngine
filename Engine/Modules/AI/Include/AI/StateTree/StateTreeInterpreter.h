@@ -36,11 +36,15 @@ public:
               uint32 tick);
     /// Moves the agent from `oldProgram` to `newProgram`. The path keeps each state, from the root down, whose
     /// stable id is in the new program under the same parent; the states below exit with Reloaded. A kept state
-    /// whose task kinds changed exits its running tasks with Reloaded and starts its tasks again. The bound cells
+    /// whose join, task ids (StateTreeProgram::Task::Id) or task memory places changed exits its running tasks with
+    /// Reloaded and starts its tasks again, after all exits and the end of the cooldowns. The bound cells
     /// hold the cooldown slots of both programs: the exits write the old slots, then all bound cells are reset.
     /// @return false when the path has a state that `oldProgram` does not have: no task exits, the root starts.
     bool Remap(const StateTreeProgram& oldProgram, const StateTreeProgram& newProgram, const StateTreeHost& host,
                uint32 tick);
+    /// Ends the cooldowns of an agent whose program changed from one with `oldSlots` cooldown slots to one with
+    /// `newSlots`: clears the last max(oldSlots, newSlots) of `cells`, at most all of them. Remap and a game load call it.
+    static void EndCooldowns(std::span<uint32> cells, uint16 oldSlots, uint16 newSlots);
     /// Exits the running tasks of the path with Preempted, the deepest state first, and empties the path.
     /// `program` is the program the path belongs to. Writes no cooldown cell. A path with a state that
     /// `program` does not have exits no task and is emptied.
@@ -58,6 +62,8 @@ public:
         assert(m_State != nullptr && "StateTreeInterpreter: call Bind first");
         return m_State->Result;
     }
+    /// The last rule of Start or Step that changed the path since Bind; Cause None when none did. Remap writes no move.
+    const StateTreeMove& GetMove() const { return m_Move; }
 
 private:
     void PushState(const StateTreeProgram& program, const StateTreeHost& host, uint16 state, uint32 tick);
@@ -82,6 +88,7 @@ private:
                   uint32 tick);
 
     StateTreeState* m_State = nullptr;
+    StateTreeMove m_Move;
     // Per cooldown slot: the first tick its state can be entered again.
     std::span<uint32> m_ReadyTicks;
     uint64 m_Agent = 0;

@@ -1,9 +1,13 @@
 #include "UIRgTestHarness.h"
+#include "../Source/Parsers/Markdown/MarkdownParser.h"
+#include "../Source/Parsers/Markdown/MarkdownSyntax.h"
 
 #include "Assets/AssetManager.h"
 #include "Core/ApplicationPaths.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Text/FontAtlas.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/MarkdownText.h"
 #include "UI/Controls/ScrollView.h"
@@ -74,7 +78,8 @@ public:
         fs::create_directories(projectRoot, ec);
 
         m_Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
-        if (!m_Assets.Initialize(projectRoot, m_Pool.get(), scratch / "AssetDatabase.assetdb",
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_Pool);
+        if (!m_Assets.Initialize(projectRoot, m_ReadQueue.get(), scratch / "AssetDatabase.assetdb",
                                  scratch / ".Cache" / "AssetDatabase"))
         {
             *why = "AssetManager init failed";
@@ -148,6 +153,7 @@ private:
     SharedDeviceReleaseRetirement m_ReleaseRetirement;
     Rendering::IDevice* m_Device = nullptr;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     AssetManager m_Assets;
     std::unique_ptr<UiRgHarness> m_Rg;
     std::unique_ptr<UIManager> m_Ui;
@@ -377,4 +383,166 @@ TEST(MarkdownTextLayoutTests, WordsKeepTheSpaceBetweenThem)
     EXPECT_GT(spaced->GetLayoutWidth(), bare->GetLayoutWidth() + 2.0f) << "the label holds its space";
     EXPECT_GE(next->GetLayoutX() - spaced->GetLayoutX(), bare->GetLayoutWidth() + 2.0f)
         << "the next word starts a space after this one";
+}
+
+// A grouped number joined by no-break spaces stays one unbroken label, and a long path breaks at
+// its slashes and hyphens rather than inside a folder name.
+TEST(MarkdownTextLayoutTests, GroupedNumberWithNoBreakSpacesStaysWholeAndPathBreaksAtSlash)
+{
+    MarkdownLayoutFixture fixture;
+    if (std::string why; !fixture.Init(&why))
+        GTEST_SKIP() << why;
+    const std::string count =
+        std::string("(1,269") + kNoBreakSpace + "of" + kNoBreakSpace + "3,969" + kNoBreakSpace + "tiles)";
+    const std::string path =
+        "Assets/Scenes/WorldDistricts/NorthernHarborWaterfront/NavigationBakes/"
+        "NorthernHarborWaterfrontDistrict-952960b5.navsurface";
+    fixture.Text().SetMarkdown("- \"Northern Harbor Plaza Waterfront Nav\" " + count + "\n\nWritten to \"" + path +
+                               "\" now.");
+    fixture.Settle();
+
+    const Label* countLabel = FindLabel(fixture.Text(), count);
+    ASSERT_NE(countLabel, nullptr) << "thousands commas split the no-break tile count across labels";
+    const Label* written = FindLabel(fixture.Text(), "Written ");
+    ASSERT_NE(written, nullptr);
+    const float lineHeight = written->GetLayoutHeight();
+    EXPECT_LT(countLabel->GetLayoutHeight(), 1.5f * lineHeight) << "the tile count wrapped inside itself";
+
+    const Label* bakesSegment = FindLabel(fixture.Text(), "NavigationBakes/");
+    const Label* districtSegment = FindLabel(fixture.Text(), "NorthernHarborWaterfrontDistrict-");
+    ASSERT_NE(bakesSegment, nullptr);
+    ASSERT_NE(districtSegment, nullptr);
+    EXPECT_LT(bakesSegment->GetLayoutHeight(), 1.5f * lineHeight) << "a folder segment wrapped mid-word";
+    EXPECT_LT(districtSegment->GetLayoutHeight(), 1.5f * lineHeight) << "a hyphen-ended segment wrapped mid-word";
+}
+
+// A period inside a file name or version token stays attached rather than splitting the extension
+// or minor version onto the next line, while slashes and hyphens remain valid break points.
+TEST(MarkdownTextLayoutTests, PeriodDoesNotSplitFileExtensionOrVersionName)
+{
+    MarkdownLayoutFixture fixture;
+    if (std::string why; !fixture.Init(&why))
+        GTEST_SKIP() << why;
+
+    const std::string path =
+        "Assets/Scenes/WorldDistricts/NorthernHarborWaterfront/NavigationBakes/"
+        "NorthernHarborWaterfrontDistrict-8748b8ee-0831-4109-abcb-a5ea63b302ab.navsurface";
+    fixture.Text().SetMarkdown(
+        "Written to \"" + path + "\". Check \"Dock v2.1 Nav\" and NorthernHarbor-Dock-v2.1-Nav now.");
+    fixture.Settle();
+
+    const Label* written = FindLabel(fixture.Text(), "Written ");
+    ASSERT_NE(written, nullptr);
+    const float lineHeight = written->GetLayoutHeight();
+
+    const Label* extensionPart = FindLabel(fixture.Text(), "a5ea63b302ab.navsurface\".");
+    ASSERT_NE(extensionPart, nullptr) << "period split the file extension away from its file name";
+    EXPECT_EQ(FindLabel(fixture.Text(), "a5ea63b302ab."), nullptr);
+    EXPECT_LT(extensionPart->GetLayoutHeight(), 1.5f * lineHeight);
+
+    EXPECT_NE(FindLabel(fixture.Text(), "NavigationBakes/"), nullptr) << "slash break point stayed active";
+    EXPECT_NE(FindLabel(fixture.Text(), "abcb-"), nullptr) << "hyphen break point stayed active";
+
+    const Label* shortVersion = FindLabel(fixture.Text(), "v2.1 ");
+    ASSERT_NE(shortVersion, nullptr) << "version token inside \"Dock v2.1 Nav\" broke across labels";
+    EXPECT_LT(shortVersion->GetLayoutHeight(), 1.5f * lineHeight);
+
+    const Label* longVersionPart = FindLabel(fixture.Text(), "v2.1-");
+    ASSERT_NE(longVersionPart, nullptr) << "period split version token inside a long hyphenated name";
+    EXPECT_EQ(FindLabel(fixture.Text(), "v2."), nullptr);
+    EXPECT_LT(longVersionPart->GetLayoutHeight(), 1.5f * lineHeight);
+}
+
+namespace
+{
+
+void CollectPlainWordText(const UIElement& element, std::string& out, bool& sawStyledOrBreak)
+{
+    if (element.HasClass("markdown-strong") || element.HasClass(MarkdownText::kEmphasisClass) ||
+        element.HasClass("markdown-code") || element.HasClass("markdown-link") || element.HasClass("markdown-break"))
+        sawStyledOrBreak = true;
+    if (const auto* label = dynamic_cast<const Label*>(&element); label && label->HasClass("markdown-word"))
+    {
+        out += label->GetText();
+        return;
+    }
+    for (const auto& child : element.GetChildren())
+        if (child)
+            CollectPlainWordText(*child, out, sawStyledOrBreak);
+}
+
+void ExpectPlainRoundTrip(std::string_view raw, std::string_view expectedText)
+{
+    const std::string escaped = EscapeMarkdownInline(raw);
+    const UIParsing::MarkdownDocument parsed = UIParsing::MarkdownParser::Parse(escaped);
+    ASSERT_EQ(parsed.Blocks.size(), 1u) << "raw=" << raw << " escaped=" << escaped;
+    EXPECT_EQ(parsed.Blocks[0].Kind, UIParsing::MarkdownBlockKind::Paragraph) << "raw=" << raw;
+    ASSERT_EQ(parsed.Blocks[0].Inlines.size(), 1u) << "raw=" << raw << " escaped=" << escaped;
+    const UIParsing::MarkdownSpan& span = parsed.Blocks[0].Inlines[0];
+    EXPECT_EQ(span.Text, expectedText) << "raw=" << raw << " escaped=" << escaped;
+    EXPECT_FALSE(span.Strong) << "raw=" << raw;
+    EXPECT_FALSE(span.Emphasis) << "raw=" << raw;
+    EXPECT_FALSE(span.Code) << "raw=" << raw;
+    EXPECT_TRUE(span.Url.empty()) << "raw=" << raw;
+
+    MarkdownText control;
+    control.SetMarkdown(escaped);
+    ASSERT_EQ(control.GetChildren().size(), 1u) << "raw=" << raw;
+    std::string rendered;
+    bool sawStyledOrBreak = false;
+    CollectPlainWordText(control, rendered, sawStyledOrBreak);
+    EXPECT_EQ(rendered, expectedText) << "raw=" << raw;
+    EXPECT_FALSE(sawStyledOrBreak) << "raw=" << raw << " escaped=" << escaped;
+}
+
+} // namespace
+
+// Every character in the inline parser's syntax starter table (plus ':' for bare web addresses and
+// '|' for table cells) round-trips verbatim through EscapeMarkdownInline, MarkdownParser, and
+// MarkdownText without triggering emphasis, code spans, links, or line breaks.
+TEST(MarkdownTextLayoutTests, EscapeMarkdownInlineRoundTripsEverySyntaxCharacter)
+{
+    for (const char syntaxChar : UIParsing::kInlineSyntaxStartChars)
+    {
+        if (syntaxChar == '\n')
+        {
+            ExpectPlainRoundTrip("alpha\nbeta", "alpha beta");
+            ExpectPlainRoundTrip("alpha\r\nbeta", "alpha beta");
+            ExpectPlainRoundTrip("alpha\rbeta", "alpha beta");
+            continue;
+        }
+        if (syntaxChar == 'h')
+        {
+            ExpectPlainRoundTrip("http://example.com/path", "http://example.com/path");
+            ExpectPlainRoundTrip("https://example.com/path", "https://example.com/path");
+            continue;
+        }
+        const std::string doubled = std::string("a ") + syntaxChar + "word" + syntaxChar + " b";
+        ExpectPlainRoundTrip(doubled, doubled);
+        const std::string paired = std::string("a ") + syntaxChar + syntaxChar + "word" + syntaxChar + syntaxChar + " b";
+        ExpectPlainRoundTrip(paired, paired);
+    }
+
+    const std::vector<std::string> composites = {
+        "*em* **strong** _em_ __strong__ `code`",
+        "[label](https://example.com) ![alt](https://example.com)",
+        "<https://example.com> <mailto:user@example.com>",
+        "C:\\Projects\\Harbor_01\\*Nav*\\file.navsurface",
+        "colA | colB | colC",
+    };
+    for (const std::string& sample : composites)
+        ExpectPlainRoundTrip(sample, sample);
+
+    const std::string plainName = "Harbor's Dock-v2.1/Nav.navsurface";
+    EXPECT_EQ(EscapeMarkdownInline(plainName), plainName);
+    ExpectPlainRoundTrip(plainName, plainName);
+
+    const UIParsing::MarkdownDocument tableDoc =
+        UIParsing::MarkdownParser::Parse("| Name |\n|---|\n| " + EscapeMarkdownInline("colA | colB") + " |");
+    ASSERT_EQ(tableDoc.Blocks.size(), 1u);
+    ASSERT_EQ(tableDoc.Blocks[0].Kind, UIParsing::MarkdownBlockKind::Table);
+    ASSERT_EQ(tableDoc.Blocks[0].Rows.size(), 2u);
+    ASSERT_EQ(tableDoc.Blocks[0].Rows[1].size(), 1u);
+    ASSERT_EQ(tableDoc.Blocks[0].Rows[1][0].size(), 1u);
+    EXPECT_EQ(tableDoc.Blocks[0].Rows[1][0][0].Text, "colA | colB");
 }

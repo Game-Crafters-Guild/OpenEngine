@@ -45,6 +45,13 @@ AxisHeaderBar::AxisHeaderBar()
             e.Stop();
         }
     });
+    RegisterEventHandler(kEventMouseCancel, [this](UIEvent& e) {
+        if (m_Resizing)
+        {
+            CancelResize();
+            e.Stop();
+        }
+    });
 }
 
 void AxisHeaderBar::SetAxis(AxisModel* axis)
@@ -159,6 +166,7 @@ void AxisHeaderBar::BeginResize(int trackIndex, UIEvent& e)
     m_ResizeIndex     = trackIndex;
     m_ResizeStartPos  = AxisPos(e);
     m_ResizeStartSize = tracks[trackIndex].Size;
+    m_ResizePressSize = m_ResizeStartSize;
     e.Capture(this);
 }
 
@@ -198,6 +206,20 @@ void AxisHeaderBar::EndResize()
     m_ResizeIndex = -1;
     if (m_OnResizeCommit)
         m_OnResizeCommit();
+}
+
+void AxisHeaderBar::CancelResize()
+{
+    // The track goes back to its size from the press. The commit in EndResize applies it to the body.
+    if (m_Axis && m_ResizeIndex >= 0 && m_ResizeIndex < static_cast<int>(m_Axis->Tracks().size()))
+    {
+        m_Axis->Tracks()[m_ResizeIndex].Size = m_ResizePressSize;
+        ApplyTrackSizes(this, *m_Axis);
+        if (m_OnResize)
+            m_OnResize();
+        RequestRelayout();
+    }
+    EndResize();
 }
 
 void AxisHeaderBar::SetSortIndicator(StringId key, SortDirection dir)

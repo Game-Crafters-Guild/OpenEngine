@@ -9,6 +9,9 @@
 // The registry is a process singleton, so every test uses unique CategoryIds.
 
 #include "Editor/Settings/EditorSettingsRegistry.h"
+#include "Editor/Settings/SettingsCategoryOpener.h"
+#include "Editor/Settings/SettingsRowVisibility.h"
+#include "UI/UIElement.h"
 
 // A custom row hands back a UIElement, and building one here needs the
 // complete type the registry header only forward-declares.
@@ -18,6 +21,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -206,4 +210,38 @@ TEST(EditorSdkSettingsRegistryTests, ObserverReplaysExistingRegistrations)
     EXPECT_EQ(seen.front(), "settingsTestLive");
 
     registry.SetRegistrationObserver({});
+}
+
+// A package's "Set up..." reaches the editor's opener with the category id; with no opener set
+// (no editor), showing a category does nothing.
+TEST(EditorSdkSettingsRegistryTests, ShowCategoryReachesTheOpenerTheEditorSet)
+{
+    auto& registry = ed::EditorSettingsRegistry::Get();
+    registry.ShowCategory("settingsTestShowBeforeOpener");
+
+    std::vector<std::string> opened;
+    ed::SetSettingsCategoryOpener([&opened](std::string_view categoryId) { opened.emplace_back(categoryId); });
+    registry.ShowCategory("settingsTestShow");
+    ed::SetSettingsCategoryOpener({});
+    registry.ShowCategory("settingsTestShowAfterOpener");
+
+    EXPECT_EQ(opened, std::vector<std::string>{"settingsTestShow"});
+}
+
+// A row's IsVisible hides the row and shows it again while its page stays open.
+TEST(SettingsRowVisibilityTest, ApplyHidesAndShowsATrackedRowAsItsConditionChanges)
+{
+    GameEngine::UIElement row;
+    bool visible = false;
+    GameEngine::Editor::SettingsRowVisibility rows;
+    rows.Track(&row, [&visible]() { return visible; });
+    EXPECT_TRUE(row.HasClass("hidden")) << "a hidden row is hidden before the first poll";
+
+    visible = true;
+    rows.Apply();
+    EXPECT_FALSE(row.HasClass("hidden"));
+
+    visible = false;
+    rows.Apply();
+    EXPECT_TRUE(row.HasClass("hidden"));
 }

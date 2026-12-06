@@ -30,6 +30,7 @@
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Engine/Rendering/ShadowMinMaxPyramid.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <regex>
@@ -104,6 +105,50 @@ std::string ShadowPcssDecisionsSource()
                                        "Engine/Modules/Rendering/Shaders/Includes/shadow_pcss_decisions.glsl";
     return StripLineComments(ReadTextFile(path));
 #endif
+}
+
+// The search a pixel quad shares, which shadow_sampling.glsl includes.
+std::string ShadowQuadSearchSource()
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    return {};
+#else
+    const std::filesystem::path path = std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                                       "Engine/Modules/Rendering/Shaders/Includes/shadow_quad_search.glsl";
+    return StripLineComments(ReadTextFile(path));
+#endif
+}
+
+// The compute probe that checks the PCSS early-outs against the full filter.
+std::string ShadowPcssProbeSource()
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    return {};
+#else
+    const std::filesystem::path path = std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                                       "Engine/Modules/Rendering/Shaders/shadow_pcss_probe.comp";
+    return StripLineComments(ReadTextFile(path));
+#endif
+}
+
+// The shared PCSS exit calls in `text` in order, each with its arguments and no
+// whitespace. A pyramid read keeps only its radius, its last argument.
+std::vector<std::string> PcssExitCalls(const std::string& text)
+{
+    const std::string flat = std::regex_replace(text, std::regex(R"(\s+)"), "");
+    const std::regex call(R"((GE_PcssKernelCapTexels|GE_PcssQueryVerdict|GE_PcssPyramidMinMax|PyramidMinMax))"
+                          R"(\(([^()]*)\))");
+    std::vector<std::string> calls;
+    for (auto it = std::sregex_iterator(flat.begin(), flat.end(), call); it != std::sregex_iterator(); ++it)
+    {
+        const std::string name = (*it)[1].str();
+        const std::string args = (*it)[2].str();
+        if (name.find("PyramidMinMax") != std::string::npos)
+            calls.push_back("read(" + args.substr(args.rfind(',') + 1) + ")");
+        else
+            calls.push_back(name + "(" + args + ")");
+    }
+    return calls;
 }
 
 // The cross-cascade blend band every cascade lookup with a blend shares.
@@ -435,19 +480,93 @@ TEST(PcssLitExitContract, LitOnlyFromTheKernelProof)
     const auto poisson = src.find("if (quality == 2)", pcss);
     ASSERT_NE(poisson, std::string::npos);
     const std::string block = src.substr(pcss, poisson - pcss);
-    const auto proof = block.find("GE_PcssKernelProvesLit(");
-    ASSERT_NE(proof, std::string::npos);
     // Any spelling of a constant-one return: 1, 1.0, 1.0f, with any spacing.
     const std::regex litReturn(R"(return\s+1(\.0*)?f?\s*;)");
     std::vector<size_t> litReturns;
     for (auto it = std::sregex_iterator(block.begin(), block.end(), litReturn);
          it != std::sregex_iterator(); ++it)
         litReturns.push_back(static_cast<size_t>(it->position()));
-    ASSERT_EQ(litReturns.size(), 1u) << "exactly one lit return in the PCSS path";
-    EXPECT_GT(litReturns[0], proof) << "the lit return follows the kernel proof";
+    ASSERT_EQ(litReturns.size(), 1u) << "one lit return in the PCSS path";
+    const auto litVerdict = block.rfind("if (verdict == kPcssQueryLit)", litReturns[0]);
+    ASSERT_NE(litVerdict, std::string::npos) << "the lit return follows the pyramid's lit verdict";
+    EXPECT_EQ(block.find("return", litVerdict), litReturns[0]);
+    // The one shadowed return follows the pyramid's shadowed verdict.
+    const std::regex zeroReturn(R"(return\s+0(\.0*)?f?\s*;)");
+    std::smatch zero;
+    ASSERT_TRUE(std::regex_search(block, zero, zeroReturn)) << "a shadowed return in the PCSS path";
+    EXPECT_EQ(std::distance(std::sregex_iterator(block.begin(), block.end(), zeroReturn), std::sregex_iterator()), 1);
+    const auto shadowed = block.rfind("if (verdict == kPcssQueryShadowed)", static_cast<size_t>(zero.position()));
+    ASSERT_NE(shadowed, std::string::npos) << "the shadowed return follows the pyramid's shadowed verdict";
+    EXPECT_EQ(block.find("return", shadowed), static_cast<size_t>(zero.position()));
+    // The verdict comes only from the pyramid query.
+    const std::regex assignment(R"(verdict\s*=\s*([A-Za-z_]+))");
+    for (auto it = std::sregex_iterator(block.begin(), block.end(), assignment); it != std::sregex_iterator(); ++it)
+        EXPECT_TRUE((*it)[1] == "kPcssQueryUndecided" || (*it)[1] == "GE_PcssQueryVerdict") << it->str();
     const auto search = block.find("GE_BlockerSearch(");
     ASSERT_NE(search, std::string::npos);
-    EXPECT_GT(search, litReturns[0]) << "the search runs only once the proof failed";
+    EXPECT_GT(search, litReturns[0]) << "the search runs only once every proof failed";
+    // The search a pixel quad shares runs where today's search runs: after both early returns.
+    const auto quadSearch = block.find("GE_QuadBlockerSearch(");
+    ASSERT_NE(quadSearch, std::string::npos);
+    EXPECT_GT(quadSearch, litReturns[0]) << "a lane with the lit verdict runs none of the shared search";
+    EXPECT_GT(quadSearch, static_cast<size_t>(zero.position()))
+        << "a lane with the shadowed verdict runs none of the shared search";
+
+    // A query is lit only through the kernel proof.
+    const std::string decisions = ShadowPcssDecisionsSource();
+    const auto verdictStart = decisions.find("int GE_PcssQueryVerdict(");
+    ASSERT_NE(verdictStart, std::string::npos);
+    const std::string verdict = decisions.substr(verdictStart, decisions.find("\n}", verdictStart) - verdictStart);
+    const auto proof = verdict.find("GE_PcssKernelProvesLit(");
+    const auto lit = verdict.find("return kPcssQueryLit;");
+    ASSERT_NE(proof, std::string::npos);
+    ASSERT_NE(lit, std::string::npos);
+    EXPECT_GT(lit, proof) << "the lit verdict follows the kernel proof";
+    EXPECT_EQ(verdict.find("return kPcssQueryLit;", lit + 1), std::string::npos) << "one lit verdict";
+}
+
+// The probe runs the shared search's loop, not the shipped call to it. A lane shares the search only with the
+// active lanes on its own cascade, at the PCSS rotation of its own pixel, and reads the cascade's raw depth.
+TEST(PcssLitExitContract, QuadSearchSharesOnlyOneCascadeAtThePcssRotation)
+{
+    const std::regex space(R"(\s+)");
+    const std::string src = std::regex_replace(ShadowSamplingSource(), space, "");
+    const std::string quad = std::regex_replace(ShadowQuadSearchSource(), space, "");
+    ASSERT_FALSE(quad.empty());
+    EXPECT_NE(src.find("returnGE_QuadSearchAverageBlocker(GE_QuadSearchLanes(uint(cascadeIdx)),"
+                       "GE_PoissonRotation(screenPos,shadowUV,vec2(texSize)),rawSource,texSize,"),
+              std::string::npos);
+    EXPECT_NE(src.find("GE_QuadSearchDepth(intdepthSource,ivec2texel){returnGE_PcssRawDepth(depthSource,texel);}"),
+              std::string::npos);
+    EXPECT_NE(quad.find("GE_QuadSearchLanes(uintsearchKey){"
+                        "returnGE_QuadSearchLanesAmong(searchKey,GE_QuadActiveLanes());}"),
+              std::string::npos);
+}
+
+// ShadowPcssDecisionTest checks the early-out against the full filter through
+// the probe, so the probe makes the PCSS branch's own exit calls: the same shared
+// decisions, in the same order, with the same arguments.
+TEST(PcssLitExitContract, ProbeMakesTheSameExitCallsAsTheBranch)
+{
+    const std::string src = ShadowSamplingSource();
+    const std::string probe = ShadowPcssProbeSource();
+    ASSERT_FALSE(src.empty());
+    ASSERT_FALSE(probe.empty());
+    const auto pcss = src.find("if (quality == 3 && int(ge_shadowDebug.y) != 0)");
+    ASSERT_NE(pcss, std::string::npos);
+    const auto search = src.find("GE_BlockerSearch(", pcss);
+    ASSERT_NE(search, std::string::npos);
+    const auto earlyOut = probe.find("int EarlyOut(");
+    ASSERT_NE(earlyOut, std::string::npos);
+    // The probe's query margin is a field parameter; the branch's is the constant.
+    const std::string probeExits = std::regex_replace(probe.substr(earlyOut, probe.find("\n}", earlyOut) - earlyOut),
+                                                      std::regex(R"(f\.queryMargin)"), "kPcssPyramidQueryMargin");
+    const std::vector<std::string> branchCalls = PcssExitCalls(src.substr(pcss, search - pcss));
+    EXPECT_EQ(PcssExitCalls(probeExits), branchCalls);
+    EXPECT_EQ(std::count_if(branchCalls.begin(), branchCalls.end(),
+                            [](const std::string& c) { return c.rfind("GE_PcssQueryVerdict(", 0) == 0; }),
+              1)
+        << "one pyramid query, one verdict";
 }
 
 // The lit proof is safe only over the widest kernel the filter can pick, so the
@@ -551,6 +670,136 @@ TEST(ShadowDistanceFadeContract, ContactTermSharesTheCascadeBand)
     // One definition of the band: a second literal drifts from the first.
     EXPECT_EQ(src.find("ge_shadowParams.w * 0.9"), std::string::npos)
         << "the fade band must come from GE_ShadowDistanceFade only";
+}
+
+// ── The receive inputs of a surface lit along the view ray ──
+//
+// A move along the view ray and a lift toward the light move only the point that reads the cascades and the tint.
+// Both default to 0 and are read only under `#ifdef GE_LIT_ALONG_RAY`.
+
+namespace
+{
+std::string AdapterForwardSource()
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    return {};
+#else
+    const std::filesystem::path path = std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                                       "Engine/Modules/Rendering/Shaders/Adapters/adapter_forward.glsl";
+    return StripLineComments(ReadTextFile(path));
+#endif
+}
+
+// The innermost preprocessor condition that holds at `offset` in `source`, prefixed with "#else " in an else branch.
+std::string InnermostCondition(const std::string& source, std::size_t offset)
+{
+    std::vector<std::string> conditions;
+    std::istringstream lines(source.substr(0, offset));
+    std::string line;
+    while (std::getline(lines, line))
+    {
+        const std::size_t first = line.find_first_not_of(" \t");
+        if (first == std::string::npos || line[first] != '#')
+            continue;
+        std::string directive = line.substr(first);
+        directive.erase(directive.find_last_not_of(" \t\r") + 1);
+        if (directive.rfind("#if", 0) == 0)
+            conditions.push_back(directive);
+        else if (directive.rfind("#el", 0) == 0 && !conditions.empty())
+            conditions.back() = "#else " + conditions.back();
+        else if (directive.rfind("#endif", 0) == 0 && !conditions.empty())
+            conditions.pop_back();
+    }
+    return conditions.empty() ? std::string{} : conditions.back();
+}
+} // namespace
+
+TEST(ShadowReceiveInputsContract, OnlySurfacesLitAlongTheRayReadTheInputsAndTheirDefaultsAreNeutral)
+{
+    const std::string src = ShadowSamplingSource();
+    ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+    EXPECT_NE(src.find("float ge_shadowReceiverLift = 0.0;"), std::string::npos) << "the default is no lift";
+    EXPECT_NE(src.find("vec3 ge_shadowReceiverOffset = vec3(0.0);"), std::string::npos) << "the default is no move";
+    EXPECT_EQ(src.find("ge_shadowReceiverSelf"), std::string::npos) << "the shared receive has no self term";
+    EXPECT_EQ(src.find("GE_JoinSelfAndTerrainAfterFade"), std::string::npos) << "the shared receive has no self join";
+    const std::regex input(R"(ge_shadowReceiver(Lift|Offset)\b)");
+    std::size_t reads = 0;
+    for (auto it = std::sregex_iterator(src.begin(), src.end(), input); it != std::sregex_iterator(); ++it, ++reads)
+    {
+        const std::size_t at = static_cast<std::size_t>(it->position());
+        const std::size_t lineStart = src.rfind('\n', at) + 1;
+        EXPECT_EQ(InnermostCondition(src, at), "#ifdef GE_LIT_ALONG_RAY")
+            << src.substr(lineStart, src.find('\n', at) - lineStart);
+    }
+    EXPECT_GE(reads, 5u) << "two declarations, the lift's two reads and the move's one";
+}
+
+// The forward adapter hands the surface's two outputs to the shadow receive after it moves vPosRel to the shaded point:
+// the lift as it is, and the move along the view ray as a world offset away from the eye (viewDirWS points to the eye).
+TEST(ShadowReceiveInputsContract, TheForwardAdapterHandsTheSurfacesReceiverToTheShadowReceive)
+{
+    const std::string adapter = AdapterForwardSource();
+    ASSERT_FALSE(adapter.empty()) << "adapter_forward.glsl not found via GE_RENDERER_REPO_ROOT";
+    const auto shaded = adapter.find("vPosRel -= si.viewDirWS * so.depthOffset;");
+    const auto lift = adapter.find("ge_shadowReceiverLift = so.shadowReceiverLift;");
+    const auto offset = adapter.find("ge_shadowReceiverOffset = -si.viewDirWS * so.shadowReceiverAlongRay;");
+    ASSERT_NE(shaded, std::string::npos);
+    ASSERT_NE(lift, std::string::npos) << "the adapter does not hand the lift over";
+    ASSERT_NE(offset, std::string::npos) << "the adapter does not hand the move along the view ray over";
+    EXPECT_LT(shaded, lift);
+    EXPECT_LT(shaded, offset);
+    for (const std::size_t at : {lift, offset})
+        EXPECT_EQ(InnermostCondition(adapter, at), "#ifdef HAS_SHADOWS");
+}
+
+TEST(ShadowReceiveInputsContract, TheMovedAndLiftedReceiverReadsTheCascadesAndTheShadedPointKeepsTheRest)
+{
+    const std::string src = ShadowSamplingSource();
+    ASSERT_FALSE(src.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+    const auto sampler = src.find("float GE_SampleShadow(");
+    ASSERT_NE(sampler, std::string::npos);
+    const std::string body = src.substr(sampler, src.find("bool GE_GetShadowDebugColor(", sampler) - sampler);
+    const auto at = [&body](const char* text)
+    {
+        const auto position = body.find(text);
+        EXPECT_NE(position, std::string::npos) << text;
+        return position;
+    };
+
+    // The lifted receiver offsets along the light; the receiver then moves along the view ray and along the light. The
+    // cascades and the tint read there.
+    const auto liftedNormal = at("if (ge_shadowReceiverLift > 0.0)\n        normalWS = lightDirWS;");
+    const auto normalBias = at("float normalBias = GE_ShadowNormalBiasWorld(");
+    const auto offset = at("vec3 biasedPos = posWS + normalWS * normalBias;");
+    const auto moved = at("biasedPos = GE_ShadowLiftAlongLight(biasedPos + ge_shadowReceiverOffset, lightDirWS, "
+                          "ge_shadowReceiverLift);");
+    EXPECT_LT(liftedNormal, normalBias);
+    EXPECT_LT(offset, moved);
+    EXPECT_LT(moved, at("GE_SampleCascade(biasedPos, cascadeIdx, screenPos, receiverDx, receiverDy)"));
+    EXPECT_LT(moved, at("GE_SampleCascadeTint(biasedPos, cascadeIdx)"));
+
+    // The cascade choice, the blend weight, the fade and the terrain term read the shaded point and its depth.
+    EXPECT_LT(at("if (linearDepth < ge_shadowSplits[i])"), moved);
+    EXPECT_LT(at("cascadeWeight = smoothstep(0.0, 1.0, distToSplit / blendBand);"), moved);
+    EXPECT_NE(body.find("float distanceFade = GE_ShadowDistanceFade(linearDepth, ge_shadowParams.w, "
+                        "ge_shadowFilterParams.y);"),
+              std::string::npos);
+    EXPECT_EQ(body.find("GE_TerrainShadow(biasedPos"), std::string::npos) << "the terrain term reads at posWS";
+    EXPECT_EQ(body.find("ge_shadowReceiverOffset", body.find('\n', moved)), std::string::npos)
+        << "only the cascade read and the tint read take the moved receiver";
+    EXPECT_EQ(body.find("ge_shadowReceiverOffset"), body.find("ge_shadowReceiverOffset", moved))
+        << "nothing before the cascade read takes the moved receiver";
+
+    // Every surface joins the terrain after the fade in one way, after the cascade blend and before the contact term.
+    const auto blend = at("mix(nextShadow, shadow, cascadeWeight)");
+    const auto gate = at("if (shadow > 0.0 || distanceFade > 0.0)");
+    const auto join = at("shadow = GE_JoinTerrainAfterFade(shadow, GE_TerrainShadow(posWS, maxPenumbraWorld), "
+                         "linearDepth, ge_shadowParams.w, ge_shadowFilterParams.y);");
+    EXPECT_LT(blend, gate);
+    EXPECT_LT(gate, join);
+    EXPECT_EQ(body.find("GE_JoinTerrainAfterFade(", body.find('\n', join)), std::string::npos)
+        << "one join for every surface";
+    EXPECT_LT(join, at("shadow = GE_ScreenSpaceShadow(shadow, linearDepth, screenPos);"));
 }
 
 // ── Cross-cascade blend band ──

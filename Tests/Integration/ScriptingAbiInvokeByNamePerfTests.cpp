@@ -11,9 +11,8 @@ static std::vector<uint8_t> ReadAllNamePerf(const std::filesystem::path& p) {
     return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
-TEST(ScriptingAbi_Perf, InvokeByNameThroughput_DebugOnly)
+TEST(ScriptingAbi_Perf, InvokeByNameThroughput)
 {
-#ifndef NDEBUG
     // Prepare assembly bytes
     std::filesystem::path dllPath = GameEngine::Tests::DomainRoutingTestDll();
     ASSERT_TRUE(std::filesystem::exists(dllPath));
@@ -33,8 +32,5 @@ TEST(ScriptingAbi_Perf, InvokeByNameThroughput_DebugOnly)
     auto end = std::chrono::high_resolution_clock::now();
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
     SUCCEED() << "InvokeByNameThroughput ran " << kIterations << " calls in " << ms << " ms";
-#else
-    GTEST_SKIP() << "Perf test is Debug-only";
-#endif
 }
 

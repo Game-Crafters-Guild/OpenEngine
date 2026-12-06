@@ -22,6 +22,9 @@ enum class ForwardEmitPurpose : uint8_t
 {
     World,
     ReflectionProbeCapture,
+    // A hidden view that mirrors its declaring view across a water plane. It runs no pipeline, so a
+    // producer that draws only from a pipeline node draws here only through its forward emit.
+    PlanarReflection,
 };
 
 // Identifies the type of depth pass invoking a registered depth emit callback.

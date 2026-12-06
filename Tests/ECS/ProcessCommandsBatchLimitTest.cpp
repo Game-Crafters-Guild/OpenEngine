@@ -4,12 +4,18 @@
 // command is ever lost when the cap is hit. Regression for the loop that
 // evaluated TryPop before the cap check and silently discarded the popped
 // command -- one lost per non-empty buffer once a batch was capped.
+// It also pins that a steady frame's ProcessCommands allocates nothing, and
+// that one call drains every thread's buffer once, in index order.
 #include <gtest/gtest.h>
 #include "ECS/World.h"
 #include "ECS/Entity.h"
+#include "ECS/ECSTemplates.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Memory/AllocationCountScope.h"
 
+#include <numeric>
 #include <thread>
+#include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::ECS;
@@ -21,6 +27,15 @@ Command MakeCreate() {
     cmd.type = Command::CREATE_ENTITY;
     return cmd;
 }
+
+// The index of the thread, and so of the command buffer, that queued the add.
+struct DrainedBuffer {
+    uint32_t Index = 0;
+};
+
+std::vector<uint32_t> s_DrainedBuffers;
+
+void RecordDrainedBuffer(DrainedBuffer& buffer) { s_DrainedBuffers.push_back(buffer.Index); }
 
 } // namespace
 
@@ -61,4 +76,51 @@ TEST(ProcessCommandsBatchLimit, NoCommandLostAcrossCappedBatches) {
     // Steady state: nothing left to execute.
     world.ProcessCommands();
     EXPECT_EQ(world.GetEntityCount(), kMainCommands + kWorkerCommands);
+}
+
+// The drain reads the buffer pointers 32 at a time. With more buffers than two reads hold,
+// one call drains every buffer once, in the order the threads registered them.
+TEST(ProcessCommandsBatchLimit, DrainVisitsEveryBufferOnceInIndexOrder) {
+    constexpr uint32_t kBuffers = 65;
+    World world(nullptr);
+    s_DrainedBuffers.clear();
+    world.RegisterOnAdd<DrainedBuffer>(RecordDrainedBuffer);
+
+    std::vector<EntityHandle> units(kBuffers);
+    for (EntityHandle& unit : units)
+        unit = world.CreateEntity();
+    for (uint32_t bufferIndex = 0; bufferIndex < kBuffers; ++bufferIndex) {
+        std::thread worker([&world, &units, bufferIndex] {
+            world.AddComponent(units[bufferIndex], DrainedBuffer{bufferIndex});
+        });
+        worker.join();
+    }
+
+    world.ProcessCommands();
+
+    std::vector<uint32_t> expected(kBuffers);
+    std::iota(expected.begin(), expected.end(), 0u);
+    EXPECT_EQ(s_DrainedBuffers, expected);
+}
+
+// The engine drains the primary world once in each frame. A thread's command
+// buffer lives as long as the world, so the drain must not allocate for it.
+TEST(ProcessCommandsBatchLimit, SteadyFrameDrainAllocatesNothing) {
+    constexpr int kWarmUpFrames = 4;
+    constexpr int kFrames = 64;
+    World world(nullptr);
+
+    uint64_t steadyAllocations = 0;
+    for (int frame = 0; frame < kFrames; ++frame) {
+        const EntityHandle unit = world.CreateEntity();
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        world.DestroyEntity(unit);
+        world.ProcessCommands();
+        world.ProcessCommands();
+        if (frame >= kWarmUpFrames)
+            steadyAllocations += scope.Count();
+    }
+
+    EXPECT_EQ(steadyAllocations, 0u);
+    EXPECT_EQ(world.GetEntityCount(), 0u);
 }

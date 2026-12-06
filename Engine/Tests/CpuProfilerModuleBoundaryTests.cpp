@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "Core/CpuProfiler.h"
-#include "Mathematics/Ray.h"
+#include "Mathematics/WorldRay.h"
 #include "Scene/SceneTlas.h"
 #include "Scene/TlasInstance.h"
 
@@ -58,9 +58,7 @@ bool TreeContains(const std::vector<CpuProfiler::TreeRow>& tree, std::string_vie
 GameEngine::uint32 RunEngineSideScope()
 {
     GameEngine::Scene::SceneTlas tlas;
-    GameEngine::Mathematics::Ray3D ray{};
-    ray.origin = {0.0f, 0.0f, 0.0f};
-    ray.direction = {0.0f, 0.0f, 1.0f};
+    const GameEngine::Mathematics::WorldRay ray{GameEngine::Mathematics::WorldPosition{}, {0.0f, 0.0f, 1.0f}};
     auto visit = [](const GameEngine::Scene::TlasInstance&, GameEngine::float32, GameEngine::float32)
     { return true; };
     return tlas.TraverseRay(ray, {}, visit);

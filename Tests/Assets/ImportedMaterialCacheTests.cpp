@@ -9,6 +9,7 @@
 #include "Assets/AssetRegistry.h"
 #include "Assets/ImportedMaterialCache.h"
 #include "Assets/ModelAsset.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
@@ -165,8 +166,9 @@ TEST(ImportedMaterialCache, ModelLoadRecordsItsMaterialsOnceInTheDerivedCache)
     const fs::path databaseFile = root / "AssetDatabase.assetdb";
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root / "Assets", &pool, databaseFile, root / ".Cache" / "AssetDatabase"));
+    ASSERT_TRUE(assets.Initialize(root / "Assets", &readQueue, databaseFile, root / ".Cache" / "AssetDatabase"));
     assets.GetRegistry().WaitForStartupScan();
     ASSERT_TRUE(assets.GetRegistry().RegisterAsset(modelPath));
     const GUID modelGuid = assets.GetRegistry().GetAssetGUID(modelPath);
@@ -223,8 +225,9 @@ TEST(ImportedMaterialCache, PackagedGameModelLoadRecordsNothing)
     const std::vector<std::string> shipped = listTree();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root / "Assets", &pool, root / "AssetDatabase.assetdb",
+    ASSERT_TRUE(assets.Initialize(root / "Assets", &readQueue, root / "AssetDatabase.assetdb",
                                   root / ".Cache" / "AssetDatabase"));
     ASSERT_EQ(assets.GetRegistry().GetAssetGUID(modelPath), modelGuid);
 

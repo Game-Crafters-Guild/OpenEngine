@@ -31,15 +31,21 @@ float ParticleWingMask(vec2 uv)
 
 void ModifyVertex(inout VertexOutput v, InstanceData inst)
 {
+    // The center and the corners are local to the particle's sector; the adapter projects them
+    // through GE_ClipFromSectorLocal. centerRel is the center relative to the render origin, the
+    // frame of the relative eye.
     vec3 center = inst.modelMatrix[3].xyz;
-    vec3 cameraRight = vec3(Cam.uV[0][0], Cam.uV[1][0], Cam.uV[2][0]);
-    vec3 cameraUp = vec3(Cam.uV[0][1], Cam.uV[1][1], Cam.uV[2][1]);
-    vec3 towardCamera = -vec3(Cam.uV[0][2], Cam.uV[1][2], Cam.uV[2][2]);
+    vec3 centerRel = vec3(inst.sector - Cam.uRenderOriginSector.xyz) * GE_SECTOR_SIZE + center;
+    v.sector = inst.sector;
+    v.useSector = true;
+    vec3 cameraRight = vec3(Cam.uVRel[0][0], Cam.uVRel[1][0], Cam.uVRel[2][0]);
+    vec3 cameraUp = vec3(Cam.uVRel[0][1], Cam.uVRel[1][1], Cam.uVRel[2][1]);
+    vec3 towardCamera = -vec3(Cam.uVRel[0][2], Cam.uVRel[1][2], Cam.uVRel[2][2]);
     float width = length(inst.modelMatrix[0].xyz);
     float height = length(inst.modelMatrix[1].xyz);
     vec3 velocity = inst.particleVelocityAngle.xyz;
     uint alignment = inst.particleAlignment;
-    vec3 toEye = Cam.uCameraPos.xyz - center;
+    vec3 toEye = GE_CameraEyeRel() - centerRel;
 
     v.uv0 = aUV0;
     v.custom0 = inst.custom0;
@@ -53,10 +59,10 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     {
         float t = aPosition.z + 0.5;
         vec3 tangent = t < 0.5 ? inst.modelMatrix[0].xyz : inst.modelMatrix[1].xyz;
-        vec3 side = ParticleSafeUnit(cross(towardCamera, tangent), cameraRight);
+        vec3 side = GE_SafeUnit(cross(towardCamera, tangent), cameraRight);
         v.position = center + velocity * (t - 0.5) + side * (aPosition.x * length(tangent));
         v.normal = towardCamera;
-        v.particleBasis = mat3(side, ParticleSafeUnit(velocity, cameraUp), towardCamera);
+        v.particleBasis = mat3(side, GE_SafeUnit(velocity, cameraUp), towardCamera);
         v.uv0 = vec2(mix(inst.particleAnimation.x, inst.particleAnimation.y, t), aUV0.x * inst.particleAnimation.z);
         v.custom0.a *= mix(inst.particleTrailAlpha.x, inst.particleTrailAlpha.y, t);
         v.particleAnimation.y = 0.0;
@@ -85,10 +91,10 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
             v.position += GE_ParticleWingDisplacement(inst.modelMatrix[1].xyz, Light.uTimeParams.x,
                 inst.particleIndex, Props.wingSpeed, vec2(Props.wingMin, Props.wingMax), wingMask);
         }
-        v.normal = ParticleSafeUnit(transpose(inverse(basis)) * aNormal, towardCamera);
-        v.particleBasis = mat3(ParticleSafeUnit(basis[0], cameraRight),
-                               ParticleSafeUnit(basis[1], cameraUp),
-                               ParticleSafeUnit(basis[2], towardCamera));
+        v.normal = GE_SafeUnit(transpose(inverse(basis)) * aNormal, towardCamera);
+        v.particleBasis = mat3(GE_SafeUnit(basis[0], cameraRight),
+                               GE_SafeUnit(basis[1], cameraUp),
+                               GE_SafeUnit(basis[2], towardCamera));
     }
     else
     {
@@ -101,7 +107,7 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
         // collapse onto the centre and it rasterizes nothing. The extent multiplies the corner offsets
         // by exactly 1 otherwise, so a sprite outside the fade lands on the same pixels as without it.
         float nearFade = GE_ParticleFadesNearCamera(alignment, inst.particleAnimation.z)
-            ? GE_ParticleNearFade((Cam.uV * vec4(center, 1.0)).xyz, 0.5 * length(vec2(width, height)), ge_viewRanges.x)
+            ? GE_ParticleNearFade((Cam.uVRel * vec4(centerRel, 1.0)).xyz, 0.5 * length(vec2(width, height)), ge_viewRanges.x)
             : 1.0;
         v.custom0.a *= nearFade;
         v.particleNearFade = nearFade;

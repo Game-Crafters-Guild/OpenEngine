@@ -16,18 +16,23 @@ namespace GameEngine::TerrainECS
 //
 // This calls the lattice DIRECTLY where the bake calls FBMNoise2D(..., 1.0f, 1, seed, ...).
 // The two are bit-identical rather than merely equivalent: at octaves = 1 the fBM loop runs
-// exactly one iteration, so it reduces to `GradientNoise2D(x*frequency, z*frequency, seed)`
+// exactly one iteration, so it reduces to `GradientNoise2D(coordinate at frequency, seed)`
 // scaled by 1.0f — and multiplying a float by 1.0f is the identity for every value, NaN and
 // the infinities included.
+//
+// `point` is the texel in its bake frame, and `anchorCells` the frame anchor's split at
+// `frequency` (NoiseAnchorCells2D::Split; value-initialized for the anchor 0), split once a row.
 //
 // The basis itself is shared (Engine/Modules/Noise) because three things must agree on it to
 // the bit: this bake, the GPU height kernel's mirror in terrain_height_bake.comp, and the GPU
 // splat kernel's mirror in terrain_surface_rules.glsl. Swept against the GLSL mirror by
 // TerrainSurfaceRuleGpuParity.NoiseFieldMatchesExactly.
-inline float32 SurfaceRuleNoiseSample(float32 worldX, float32 worldZ, float32 frequency,
-                                      uint32 seed)
+inline float32 SurfaceRuleNoiseSample(const Noise::NoiseAnchorCells2D& anchorCells, Mathematics::Vector2 point,
+                                      float32 frequency, uint32 seed)
 {
-    return Math::Clamp01(Math::MulAdd(0.5f, Noise::GradientNoise2D(worldX * frequency, worldZ * frequency, seed), 0.5f));
+    const Noise::NoiseLatticeCoordinate2D coordinate =
+        Noise::NoiseLatticeCoordinate2D::FromAnchorCells(anchorCells, point, frequency);
+    return Math::Clamp01(Math::MulAdd(0.5f, Noise::GradientNoise2D(coordinate, seed), 0.5f));
 }
 
 // The planet's Noise field: the same contract (one octave, unit amplitude, [0, 1]) as 3D

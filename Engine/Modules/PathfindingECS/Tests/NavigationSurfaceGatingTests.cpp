@@ -10,6 +10,7 @@
 #include "NavigationTestSurfaces.h"
 #include "Assets/AssetManager.h"
 #include "Assets/FileWatchingService.h"
+#include "Assets/ModelAsset.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Spline/SplineExtrude.h"
@@ -78,7 +79,7 @@ protected:
         return surface;
     }
 
-    static Components::WorldTransform MakeWorldTransform(float32 x, float32 y, float32 z)
+    static Components::WorldTransform MakeWorldTransform(float64 x, float64 y, float64 z)
     {
         Components::WorldTransform wt{};
         wt.Position = Mathematics::WorldPosition{x, y, z};
@@ -146,9 +147,9 @@ TEST_F(NavigationSurfaceGatingTest, SurfaceBakesAroundItsPlacedPositionOnceWorld
     auto* gridMap = GridOf(entity);
     ASSERT_NE(gridMap, nullptr);
     const auto& settings = gridMap->GetSettings();
-    EXPECT_FLOAT_EQ(settings.OriginX, kPlacedX - 0.5f * kGridWidth * kCellSize);
-    EXPECT_FLOAT_EQ(settings.OriginY, kPlacedY - 1.0f);
-    EXPECT_FLOAT_EQ(settings.OriginZ, kPlacedZ - 0.5f * kGridDepth * kCellSize);
+    EXPECT_DOUBLE_EQ(settings.Origin.X, kPlacedX - 0.5f * kGridWidth * kCellSize);
+    EXPECT_DOUBLE_EQ(settings.Origin.Y, kPlacedY - 1.0f);
+    EXPECT_DOUBLE_EQ(settings.Origin.Z, kPlacedZ - 0.5f * kGridDepth * kCellSize);
 }
 
 // With no recipe system running, a spline recipe stays unbuilt: the bake waits while the scene
@@ -189,8 +190,8 @@ TEST_F(NavigationSurfaceGatingTest, SurfaceWithoutAnyTransformBakesAroundTheWorl
 
     auto* gridMap = GridOf(entity);
     ASSERT_NE(gridMap, nullptr);
-    EXPECT_FLOAT_EQ(gridMap->GetSettings().OriginX, -0.5f * kGridWidth * kCellSize);
-    EXPECT_FLOAT_EQ(gridMap->GetSettings().OriginZ, -0.5f * kGridDepth * kCellSize);
+    EXPECT_DOUBLE_EQ(gridMap->GetSettings().Origin.X, -0.5f * kGridWidth * kCellSize);
+    EXPECT_DOUBLE_EQ(gridMap->GetSettings().Origin.Z, -0.5f * kGridDepth * kCellSize);
 }
 
 // Loading a scene re-applies the component's properties to an entity that may already own a map.
@@ -309,6 +310,49 @@ TEST_F(NavigationSurfaceGatingTest, NonPositiveObstacleRadiusBlocksNothing)
 
     EXPECT_FALSE(gridMap->IsCellDynamicBlocked(4, 4))
         << "a zero-radius obstacle blocked its own cell";
+}
+
+// An obstacle of radius 0.5 m on a 0.5 m grid blocks the same cells with the level at the origin and
+// 300 km out. The far corner is 6.8 mm short of 300 km and the obstacle 4 mm short of a cell edge, so a
+// 32-bit world value of either, 31.25 mm apart there, puts the obstacle in the next cell.
+TEST_F(NavigationSurfaceGatingTest, AnObstacle300KilometersOutBlocksTheSameCellsAsAtTheOrigin)
+{
+    constexpr float64 kFar = 300000.0 - 7.0 / 1024.0;
+    constexpr uint32 kCells = 16;
+    std::vector<std::vector<uint8>> blocked;
+    for (const float64 offset : {0.0, kFar})
+    {
+        world = std::make_unique<ECS::World>();
+        RegisterNavigationWorldHooks(*world);
+        auto ground = Testing::CreateGroundPlane(*world);
+        ground.Set(MakeWorldTransform(offset, 0.0, offset));
+        auto gridEntity = world->Create();
+        Components::NavigationSurface surface = MakeGridSurface();
+        surface.CellSize = 0.5f;
+        surface.Extent = {0.25f * kCells, 1.0f, 0.25f * kCells};
+        gridEntity.Set(surface);
+        gridEntity.Set(MakeWorldTransform(offset, 0.0, offset));
+        world->ProcessCommands();
+        RunBuild();
+        ASSERT_NE(GridOf(gridEntity), nullptr);
+
+        // 4.996 m from the grid's corner on X and Z: inside cell 9, 4 mm short of cell 10.
+        auto obstacleEntity = world->Create();
+        Components::NavigationObstacle obstacle{};
+        obstacle.Radius = 0.5f;
+        obstacleEntity.Set(obstacle);
+        obstacleEntity.Set(MakeWorldTransform(offset + 0.996, 0.0, offset + 0.996));
+        world->ProcessCommands();
+        RunBuild();
+
+        std::vector<uint8> cells;
+        for (uint32 z = 0; z < kCells; ++z)
+            for (uint32 x = 0; x < kCells; ++x)
+                cells.push_back(GridOf(gridEntity)->IsCellDynamicBlocked(x, z) ? 1 : 0);
+        EXPECT_TRUE(GridOf(gridEntity)->IsCellDynamicBlocked(9, 9)) << "offset " << offset;
+        blocked.push_back(cells);
+    }
+    EXPECT_EQ(blocked[0], blocked[1]);
 }
 
 // The .navgrid watch covers the project asset root. With no asset
@@ -452,6 +496,29 @@ protected:
         out << "navgrid probe revision " << revision;
     }
 
+    // Writes an 8 m floor quad of two triangles as an .obj under the asset root and registers it. Nothing
+    // loads it. Returns its GUID, null when the registry refuses the file.
+    GUID RegisterFloorModel() const
+    {
+        const std::filesystem::path floorPath = assetRoot / "NavigationFloor.obj";
+        {
+            std::ofstream out(floorPath, std::ios::binary);
+            out << "v -4 0 -4\nv 4 0 -4\nv 4 0 4\nv -4 0 4\nf 1 3 2\nf 1 4 3\n";
+        }
+        const auto registered = engine->GetAssetManager().GetRegistry().RegisterAssetByPath(floorPath);
+        return registered.IsOk() ? registered.Value() : GUID::Null();
+    }
+
+    // A mesh renderer that shows `model` at the origin.
+    void CreateModelRenderer(const GUID& model)
+    {
+        auto renderer = world->Create();
+        Components::MeshRenderer meshRenderer{};
+        meshRenderer.modelAssetGuid.Set(model);
+        renderer.Set(meshRenderer);
+        renderer.Set(Components::WorldTransform{});
+    }
+
     std::filesystem::path testDir;
     std::filesystem::path originalCwd;
     std::filesystem::path assetRoot;
@@ -523,22 +590,12 @@ TEST_F(NavigationAssetWatchTest, BakeWaitsForAModelStillLoadingAndThenReadsIt)
     world = std::make_unique<ECS::World>();
     RegisterNavigationWorldHooks(*world);
 
-    const std::filesystem::path floorPath = assetRoot / "NavigationFloor.obj";
-    {
-        std::ofstream out(floorPath, std::ios::binary);
-        out << "v -4 0 -4\nv 4 0 -4\nv 4 0 4\nv -4 0 4\nf 1 3 2\nf 1 4 3\n";
-    }
+    const GUID model = RegisterFloorModel();
+    ASSERT_FALSE(model.IsNull());
     AssetManager& assets = engine->GetAssetManager();
-    const auto registered = assets.GetRegistry().RegisterAssetByPath(floorPath);
-    ASSERT_TRUE(registered.IsOk());
-    const GUID model = registered.Value();
     ASSERT_FALSE(assets.IsAssetLoaded(model));
 
-    auto renderer = world->Create();
-    Components::MeshRenderer meshRenderer{};
-    meshRenderer.modelAssetGuid.Set(model);
-    renderer.Set(meshRenderer);
-    renderer.Set(Components::WorldTransform{});
+    CreateModelRenderer(model);
     auto entity = world->Create();
     Components::NavigationSurface surface{};
     surface.Mode = Components::NavigationSurfaceMode::Grid;
@@ -567,6 +624,32 @@ TEST_F(NavigationAssetWatchTest, BakeWaitsForAModelStillLoadingAndThenReadsIt)
     const auto& baked = *entity.Get<Components::NavigationSurface>();
     EXPECT_EQ(baked.BakePhase, Components::NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(baked);
     EXPECT_TRUE(assets.IsAssetLoaded(model));
+}
+
+// A reload replaces a model's meshes on the main thread. So the snapshot, which the update runs, copies a model's
+// mesh and leaves no pointer into the asset for the job that builds the triangles.
+TEST_F(NavigationAssetWatchTest, TheSnapshotCopiesAModelsMesh)
+{
+    world = std::make_unique<ECS::World>();
+    RegisterNavigationWorldHooks(*world);
+    const GUID model = RegisterFloorModel();
+    ASSERT_FALSE(model.IsNull());
+    AssetFuture load = engine->GetAssetManager().LoadAssetAsync(model);
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(20)), std::future_status::ready);
+    const auto asset = load.get();
+    ASSERT_NE(asset, nullptr);
+    ASSERT_EQ(asset->GetType(), AssetType::Model);
+    const auto& floor = static_cast<const ModelAsset&>(*asset);
+    ASSERT_EQ(floor.GetMeshCount(), 1u);
+    ASSERT_FALSE(floor.GetMesh(0).Vertices.empty());
+    CreateModelRenderer(model);
+    world->ProcessCommands();
+
+    const NavigationGeometrySources sources = SnapshotNavigationGeometrySources(*world, nullptr);
+    ASSERT_EQ(sources.Instances.size(), 1u);
+    ASSERT_EQ(sources.Meshes.size(), 1u);
+    EXPECT_EQ(sources.Meshes[0].InPlace, nullptr) << "the job that builds the triangles would read the asset's mesh";
+    EXPECT_EQ(sources.Meshes[0].Triangles.VertexCount(), floor.GetMesh(0).Vertices.size());
 }
 
 // A generated mesh (a spline chunk) has no asset behind it, so a bake never waits for its model.

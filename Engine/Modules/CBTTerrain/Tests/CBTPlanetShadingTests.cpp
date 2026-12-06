@@ -14,6 +14,7 @@
 #include "CBTTerrain/CBTPlanetShading.h"
 #include "CBTTerrain/CBTSphereFaceMap.h"
 #include "CBTTerrain/CBTSphereRoots.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Mathematics/Angle.h"
 #include "Mathematics/Vector3.h"
 #include "Types/Color.h"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <random>
 #include <span>
 #include <string>
@@ -40,6 +42,7 @@ using GameEngine::ColorLinear;
 using GameEngine::ColorUtils::LinearRec709Luminance;
 using GameEngine::Mathematics::ToDegrees;
 using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::Vector3F64;
 
 // The displaced sphere surface point for a (not-necessarily-unit) direction — normalize,
 // displace by the multi-octave relief along it. The geometric-normal oracle differences it.
@@ -322,8 +325,9 @@ TEST(RefinePlanetHit, ConstantHeightLandsOnInflatedSphere)
     EXPECT_NEAR(baseP.Length(), radius, 0.5f);
 
     auto heightFn = [bump](float, float, float) { return bump; };
-    ASSERT_TRUE(RefinePlanetHit(o, d, radius, heightFn, t));
-    const Vector3 p = o + d * t;
+    double refinedT = t;
+    ASSERT_TRUE(RefinePlanetHit(Vector3F64(o), Vector3F64(d), radius, heightFn, refinedT));
+    const Vector3 p = o + d * static_cast<float>(refinedT);
 
     EXPECT_NEAR(p.Length(), radius + bump, 0.5f);                   // lands on the displaced surface
     EXPECT_GT(std::fabs(p.Length() - baseP.Length()), 100.0f);      // moved well off the base sphere
@@ -349,8 +353,9 @@ TEST(RefinePlanetHit, TracksReliefSurface)
     auto heightFn = [&](float dx, float dy, float dz) {
         return PlanetRelief(dx, dy, dz, amp, freq, oct);
     };
-    ASSERT_TRUE(RefinePlanetHit(o, d, radius, heightFn, t));
-    const Vector3 p = o + d * t;
+    double refinedT = t;
+    ASSERT_TRUE(RefinePlanetHit(Vector3F64(o), Vector3F64(d), radius, heightFn, refinedT));
+    const Vector3 p = o + d * static_cast<float>(refinedT);
     const Vector3 dir = p.Normalize();
     const float refinedResidual =
         std::fabs(p.Length() - (radius + PlanetRelief(dir.x, dir.y, dir.z, amp, freq, oct)));
@@ -364,10 +369,10 @@ TEST(RefinePlanetHit, RejectsNonPositiveRadius)
 {
     const Vector3 o{0.0f, 0.0f, -100.0f};
     const Vector3 d = Vector3(0.0f, 0.0f, 1.0f).Normalize();
-    float t = 42.0f;
+    double t = 42.0;
     auto heightFn = [](float, float, float) { return 0.0f; };
-    EXPECT_FALSE(RefinePlanetHit(o, d, 0.0f, heightFn, t));
-    EXPECT_FLOAT_EQ(t, 42.0f);
+    EXPECT_FALSE(RefinePlanetHit(Vector3F64(o), Vector3F64(d), 0.0, heightFn, t));
+    EXPECT_EQ(t, 42.0);
 }
 
 // --- Untextured-fallback layer variation (round-8e: purple grass / cliff banding fixes) ----------
@@ -401,6 +406,14 @@ std::vector<Vector3> VariationSamplePositions()
         pts.push_back({dir.x * 50000.0f + lat, dir.y * 50000.0f + y, dir.z * 50000.0f});
     }
     return pts;
+}
+
+// One axis of a point in the given cell of the eight around a lattice corner. A cell below the corner
+// on the axis (its bit set in cell) is reached by the nearest float under the corner.
+float CoordinateInCell(float cornerCoordinate, uint32_t cell, uint32_t axisBit)
+{
+    return (cell & axisBit) != 0u ? std::nextafter(cornerCoordinate, -std::numeric_limits<float>::infinity())
+                                  : cornerCoordinate;
 }
 } // namespace
 
@@ -458,6 +471,68 @@ TEST(CBTPlanetShading, LayerVariationFadesToFlatTintWithFootprint)
     }
     EXPECT_NEAR(deviation((kVariationFadeHi + 0.05f) * cell), 0.0f, 1e-5f)
         << "past the fade band the variation must be exactly the flat tint";
+}
+
+// Eight cells share a lattice corner. The variation noise reads one value at the corner from each of
+// them, so it has no step across a cell face: near zero, in the thousands and at negative coordinates.
+TEST(CBTPlanetShading, LayerVariationNoiseReadsOneValueAtACornerFromEachOfItsEightCells)
+{
+    const std::array<Vector3, 4> corners = {Vector3{0.0f, 0.0f, 0.0f}, Vector3{4183.0f, 2207.0f, -3591.0f},
+                                            Vector3{-7701.0f, -42.0f, -5003.0f}, Vector3{8191.0f, -8191.0f, 1.0f}};
+    for (const Vector3& corner : corners)
+    {
+        const float atCorner = VariationValueNoise(corner.x, corner.y, corner.z);
+        for (uint32_t cell = 0; cell < 8u; ++cell)
+        {
+            const float x = CoordinateInCell(corner.x, cell, 1u), y = CoordinateInCell(corner.y, cell, 2u),
+                        z = CoordinateInCell(corner.z, cell, 4u);
+            // The smoothstep weight at one float step u from the corner is off by at most 3u^2 per axis.
+            const float step = std::max({corner.x - x, corner.y - y, corner.z - z});
+            ASSERT_LT(step, 1e-3f) << "the point must be the nearest float to the corner, not a cell away";
+            const float tolerance = 9.0f * step * step + 1e-6f;
+            EXPECT_NEAR(VariationValueNoise(x, y, z), atCorner, tolerance)
+                << std::format("corner ({}, {}, {}) read from cell {}", corner.x, corner.y, corner.z, cell);
+        }
+    }
+}
+
+// Neighbor lattice corners keep distinct values at planet coordinates (millions of cells): the corner
+// is hashed as an integer, so no float rounding folds two corners onto one value.
+TEST(CBTPlanetShading, LayerVariationNoiseGivesNeighborCornersDistinctValuesInTheMillions)
+{
+    constexpr int kCornerCount = 64;
+    for (const float firstX : {4000000.0f, -4000000.0f, 16000000.0f})
+    {
+        std::vector<float> values;
+        for (int i = 0; i < kCornerCount; ++i)
+            values.push_back(VariationValueNoise(firstX + static_cast<float>(i), -3000001.0f, 1250003.0f));
+        std::ranges::sort(values);
+        const auto distinct = std::ranges::distance(values.begin(), std::ranges::unique(values).begin());
+        EXPECT_EQ(distinct, kCornerCount) << std::format("corners from x = {}", firstX);
+    }
+}
+
+// The ground's variation reads the fragment's point from the planet's center, and CBT_MaterialAlbedo passes
+// that point on, so one planet shows one pattern wherever its entity stands. Keyed on the world position, the
+// same planet at (8192, 0, -4096) reads other noise cells than at the origin.
+TEST(CBTPlanetShading, GroundVariationReadsThePointFromThePlanetsCenter)
+{
+    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
+    GameEngine::String src;
+    ASSERT_TRUE(GameEngine::ReadFileTextShared(path, src)) << "cannot read " << path;
+    EXPECT_NE(src.find("const vec3 planetLocal = sIn.positionWS - gCbtSurf.Params.PlanetCenter.xyz;"),
+              std::string::npos)
+        << "the planet-local point is the fragment from the planet's center";
+    EXPECT_NE(src.find("CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, planetLocal, pixelFootprintWS)"), std::string::npos)
+        << "the ground's albedo keys its variation on the planet-local point";
+    EXPECT_EQ(src.find("CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, sIn.positionWS"), std::string::npos)
+        << "the ground's albedo keys its variation on the world position";
+
+    const std::string albedoPath = std::string(RENDERING_SHADER_INCLUDES_DIR) + "/terrain_material_albedo.glsl";
+    GameEngine::String albedo;
+    ASSERT_TRUE(GameEngine::ReadFileTextShared(albedoPath, albedo)) << "cannot read " << albedoPath;
+    EXPECT_NE(albedo.find("return CBT_ApplyMaterialVariation(tint, variationPos, mat, footprintWS);"), std::string::npos)
+        << "CBT_MaterialAlbedo keys the variation on another point than the one its caller passes";
 }
 
 namespace

@@ -5,12 +5,14 @@
 #endif
 
 #include "Rendering/Common/Utils.h"
+#include "Rendering/Core/Device.h"
 #include "StagedTestPaths.h"
 
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Rendering::Tests
@@ -47,10 +49,17 @@ inline std::filesystem::path ResolveShaderFile(const std::filesystem::path& name
     return std::filesystem::path(RENDERING_SOURCE_DIR) / "Shaders" / name;
 }
 
+// A stock shader has the name the engine gives it, relative to the staged build
+// root ("Shaders/copy.shaderpkg" is the package that CompileShaderPkgs writes).
+// A bare name ("triangle.vert.spv") is a test shader in the shader output folder.
 inline std::filesystem::path TestShaderPathResolver(const std::filesystem::path& relativePath)
 {
     namespace fs = std::filesystem;
     std::error_code ec;
+
+    auto staged = TestPaths::StagedRoot() / relativePath;
+    if (fs::exists(staged, ec))
+        return staged;
 
     auto resolved = ResolveShaderFile(relativePath);
     if (fs::exists(resolved, ec))
@@ -121,6 +130,31 @@ inline bool ReadSpirvWords(const char* name, std::vector<uint32_t>& out)
     out.resize(bytes.size() / 4);
     std::memcpy(out.data(), bytes.data(), bytes.size());
     return true;
+}
+
+// A compute pipeline with one storage buffer at set 0, binding 0, from a compiled kernel.
+// Returns an invalid handle when the kernel is missing or the device refuses it.
+inline PipelineHandle CreateStorageComputePipeline(IDevice& device, const char* spvName, const char* debugName)
+{
+    std::vector<uint8_t> code = ReadSpirvBytes(spvName);
+    if (code.empty())
+        return {};
+
+    DescriptorBinding binding{};
+    binding.binding = 0;
+    binding.type = DescriptorType::StorageBuffer;
+    binding.count = 1;
+    binding.shaderStages = kShaderStageCompute;
+    DescriptorSetLayoutDesc setLayout{};
+    setLayout.bindings.push_back(binding);
+    setLayout.debugName = debugName;
+
+    PipelineDesc description{};
+    description.type = PipelineType::Compute;
+    description.computeShader = std::move(code);
+    description.debugName = debugName;
+    description.descriptorSetLayouts.push_back(setLayout);
+    return device.CreatePipeline(description);
 }
 
 } // namespace GameEngine::Rendering::Tests

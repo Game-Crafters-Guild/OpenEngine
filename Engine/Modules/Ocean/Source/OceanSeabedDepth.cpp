@@ -67,23 +67,24 @@ struct DepthCacheAtlasPage
     uint32 Height = 0;
 };
 
-bool PackDepthCacheAtlas(const OceanDepthCacheAsset* caches, uint32 count,
+bool PackDepthCacheAtlas(std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches,
                          std::vector<DepthCacheAtlasPage>& outPages,
                          uint32& outWidth, uint32& outHeight)
 {
     outPages.clear();
     outWidth = 0;
     outHeight = 0;
-    if (!caches || count == 0 || count > kMaxOceanSavedDepthCachePages)
+    const uint32 count = static_cast<uint32>(caches.size());
+    if (count == 0 || count > kMaxOceanSavedDepthCachePages)
         return false;
 
     uint64 totalArea = 0;
     uint32 maxWidth = 0;
     for (uint32 i = 0; i < count; ++i)
     {
-        if (!caches[i].IsValid())
+        if (!caches[i]->IsValid())
             continue;
-        const auto& desc = caches[i].GetDesc();
+        const auto& desc = caches[i]->GetDesc();
         if (desc.Width > kMaxDepthCacheAtlasResolution ||
             desc.Height > kMaxDepthCacheAtlasResolution)
         {
@@ -106,9 +107,9 @@ bool PackDepthCacheAtlas(const OceanDepthCacheAsset* caches, uint32 count,
     outPages.reserve(count);
     for (uint32 i = 0; i < count; ++i)
     {
-        if (!caches[i].IsValid())
+        if (!caches[i]->IsValid())
             continue;
-        const auto& desc = caches[i].GetDesc();
+        const auto& desc = caches[i]->GetDesc();
         if (cursorX != 0 && cursorX + desc.Width > targetWidth)
         {
             cursorX = 0;
@@ -238,9 +239,9 @@ bool OceanSeabedDepth::Initialize(IDevice* device)
     return true;
 }
 
-bool OceanSeabedDepth::BeginFrame(float cameraX, float cameraZ)
+bool OceanSeabedDepth::BeginFrame(const OceanSnapEye& eye)
 {
-    const bool snapped = m_Depth.SnapToCamera(cameraX, cameraZ);
+    const bool snapped = m_Depth.SnapToCamera(eye);
     std::lock_guard<std::mutex> lock(m_ParamsMutex);
     if (snapped)
         m_DispatchDirty = true;
@@ -293,7 +294,7 @@ void OceanSeabedDepth::SetSeabeds(const OceanSeabedGPU* seabeds, uint32 count,
 
 void OceanSeabedDepth::ApplySavedDepthCacheParamsLocked()
 {
-    if (!m_HasSavedDepthCache || !m_SavedDepthCache.IsValid())
+    if (!m_HasSavedDepthCache || !m_SavedDepthCache || !m_SavedDepthCache->IsValid())
     {
         m_Params.SavedDepthCacheAvailable = 0;
         m_Params.SavedDepthCachePageCount = 0;
@@ -310,7 +311,7 @@ void OceanSeabedDepth::ApplySavedDepthCacheParamsLocked()
         return;
     }
 
-    const OceanDepthCacheAssetDesc& desc = m_SavedDepthCache.GetDesc();
+    const OceanDepthCacheAssetDesc& desc = m_SavedDepthCache->GetDesc();
     m_Params.SavedDepthCacheAvailable = 1;
     if (m_Params.SavedDepthCachePageCount > kMaxOceanSavedDepthCachePages)
         m_Params.SavedDepthCachePageCount = kMaxOceanSavedDepthCachePages;
@@ -349,31 +350,31 @@ bool OceanSeabedDepth::UploadSavedDepthCacheTextureLocked(const OceanDepthCacheA
     return true;
 }
 
-bool OceanSeabedDepth::UploadSavedDepthCacheAtlasLocked(const OceanDepthCacheAsset* caches,
-                                                        uint32 count)
+bool OceanSeabedDepth::UploadSavedDepthCacheAtlasLocked(
+    std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches)
 {
     if (!m_Device)
         return true;
-    if (!caches || count == 0 || count > kMaxOceanSavedDepthCachePages)
+    if (caches.empty() || caches.size() > kMaxOceanSavedDepthCachePages)
         return false;
 
     std::vector<DepthCacheAtlasPage> pages;
     uint32 atlasWidth = 0;
     uint32 atlasHeight = 0;
-    if (!PackDepthCacheAtlas(caches, count, pages, atlasWidth, atlasHeight))
+    if (!PackDepthCacheAtlas(caches, pages, atlasWidth, atlasHeight))
         return false;
     if (pages.empty())
         return false;
 
     float32 deep = 60000.0f;
     for (const DepthCacheAtlasPage& page : pages)
-        deep = std::max(deep, caches[page.CacheIndex].GetDesc().DeepWaterDepth);
+        deep = std::max(deep, caches[page.CacheIndex]->GetDesc().DeepWaterDepth);
 
     std::vector<float32> atlas(static_cast<size_t>(atlasWidth) * atlasHeight, deep);
     for (const DepthCacheAtlasPage& page : pages)
     {
-        const auto& desc = caches[page.CacheIndex].GetDesc();
-        const auto& depths = caches[page.CacheIndex].GetDepths();
+        const auto& desc = caches[page.CacheIndex]->GetDesc();
+        const auto& depths = caches[page.CacheIndex]->GetDepths();
         for (uint32 y = 0; y < page.Height; ++y)
         {
             const size_t dst = (static_cast<size_t>(page.Y + y) * atlasWidth) + page.X;
@@ -401,7 +402,7 @@ bool OceanSeabedDepth::UploadSavedDepthCacheAtlasLocked(const OceanDepthCacheAss
     for (uint32 i = 0; i < m_Params.SavedDepthCachePageCount; ++i)
     {
         const DepthCacheAtlasPage& page = pages[i];
-        const auto& desc = caches[page.CacheIndex].GetDesc();
+        const auto& desc = caches[page.CacheIndex]->GetDesc();
         OceanSavedDepthCachePageGPU& gpuPage = m_Params.SavedDepthCachePages[i];
         gpuPage.OriginSize[0] = desc.OriginX;
         gpuPage.OriginSize[1] = desc.OriginZ;
@@ -419,61 +420,41 @@ bool OceanSeabedDepth::UploadSavedDepthCacheAtlasLocked(const OceanDepthCacheAss
     return true;
 }
 
-bool OceanSeabedDepth::SetSavedDepthCache(const OceanDepthCacheAsset& cache)
+bool OceanSeabedDepth::SetSavedDepthCache(std::shared_ptr<const OceanDepthCacheAsset> cache)
 {
-    if (!cache.IsValid())
+    if (!cache || !cache->IsValid())
         return false;
 
     std::lock_guard<std::mutex> lock(m_ParamsMutex);
-    if (!UploadSavedDepthCacheTextureLocked(cache))
+    if (!UploadSavedDepthCacheTextureLocked(*cache))
     {
         m_HasSavedDepthCache = false;
         m_SavedDepthCaches.clear();
-        m_SavedDepthCachePaths.clear();
-        m_FailedSavedDepthCachePaths.clear();
-        m_SavedDepthCacheWriteTimes.clear();
-        m_FailedSavedDepthCacheWriteTimes.clear();
-        m_SavedDepthCacheSourceRevisions.clear();
-        m_SavedDepthCacheBakedRevisions.clear();
-        m_SavedDepthCacheRevisions.clear();
-        m_FailedSavedDepthCacheSourceRevisions.clear();
-        m_FailedSavedDepthCacheBakedRevisions.clear();
-        m_FailedSavedDepthCacheRevisions.clear();
+        m_SavedDepthCacheSet.clear();
+        m_SavedDepthCacheSetHeld = false;
         ApplySavedDepthCacheParamsLocked();
         m_DispatchDirty = true;
         return false;
     }
 
-    m_SavedDepthCache = cache;
-    m_SavedDepthCaches.clear();
-    m_SavedDepthCaches.push_back(cache);
-    m_SavedDepthCachePaths.clear();
-    m_FailedSavedDepthCachePaths.clear();
-    m_SavedDepthCacheWriteTimes.clear();
-    m_FailedSavedDepthCacheWriteTimes.clear();
-    m_SavedDepthCacheSourceRevisions.clear();
-    m_SavedDepthCacheBakedRevisions.clear();
-    m_SavedDepthCacheRevisions.clear();
-    m_FailedSavedDepthCacheSourceRevisions.clear();
-    m_FailedSavedDepthCacheBakedRevisions.clear();
-    m_FailedSavedDepthCacheRevisions.clear();
+    m_SavedDepthCaches.assign(1, cache);
+    m_SavedDepthCache = std::move(cache);
+    m_SavedDepthCacheSet.clear();
+    m_SavedDepthCacheSetHeld = false;
     m_HasSavedDepthCache = true;
     ApplySavedDepthCacheParamsLocked();
     m_DispatchDirty = true;
     return true;
 }
 
-bool OceanSeabedDepth::SetSavedDepthCaches(const OceanDepthCacheAsset* caches, uint32 count)
+bool OceanSeabedDepth::SetSavedDepthCaches(std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches)
 {
-    if (!caches || count == 0)
-        return false;
-
-    std::vector<OceanDepthCacheAsset> validCaches;
-    validCaches.reserve(count);
-    for (uint32 i = 0; i < count; ++i)
+    std::vector<std::shared_ptr<const OceanDepthCacheAsset>> validCaches;
+    validCaches.reserve(caches.size());
+    for (const std::shared_ptr<const OceanDepthCacheAsset>& cache : caches)
     {
-        if (caches[i].IsValid())
-            validCaches.push_back(caches[i]);
+        if (cache && cache->IsValid())
+            validCaches.push_back(cache);
     }
     if (validCaches.empty())
         return false;
@@ -481,7 +462,7 @@ bool OceanSeabedDepth::SetSavedDepthCaches(const OceanDepthCacheAsset* caches, u
     if (validCaches.size() <= kMaxOceanSavedDepthCachePages)
     {
         std::lock_guard<std::mutex> lock(m_ParamsMutex);
-        if (!UploadSavedDepthCacheAtlasLocked(validCaches.data(), static_cast<uint32>(validCaches.size())))
+        if (!UploadSavedDepthCacheAtlasLocked(validCaches))
         {
             ClearSavedDepthCacheLocked();
             return false;
@@ -489,171 +470,79 @@ bool OceanSeabedDepth::SetSavedDepthCaches(const OceanDepthCacheAsset* caches, u
 
         m_SavedDepthCache = validCaches.front();
         m_SavedDepthCaches = std::move(validCaches);
-        m_SavedDepthCachePaths.clear();
-        m_FailedSavedDepthCachePaths.clear();
-        m_SavedDepthCacheWriteTimes.clear();
-        m_FailedSavedDepthCacheWriteTimes.clear();
-        m_SavedDepthCacheSourceRevisions.clear();
-        m_SavedDepthCacheBakedRevisions.clear();
-        m_SavedDepthCacheRevisions.clear();
-        m_FailedSavedDepthCacheSourceRevisions.clear();
-        m_FailedSavedDepthCacheBakedRevisions.clear();
-        m_FailedSavedDepthCacheRevisions.clear();
+        m_SavedDepthCacheSet.clear();
+        m_SavedDepthCacheSetHeld = false;
         m_HasSavedDepthCache = true;
         ApplySavedDepthCacheParamsLocked();
         m_DispatchDirty = true;
         return true;
     }
 
-    OceanDepthCacheAsset composed;
-    if (!ComposeOceanDepthCaches(validCaches.data(), static_cast<uint32>(validCaches.size()), composed))
-        return false;
-    if (!SetSavedDepthCache(composed))
+    // More caches than atlas pages: they are composed into one cache. The composer reads the caches from one
+    // array, so this path holds a copy of each while it composes.
+    auto composed = std::make_shared<OceanDepthCacheAsset>();
+    {
+        std::vector<OceanDepthCacheAsset> copies;
+        copies.reserve(validCaches.size());
+        for (const std::shared_ptr<const OceanDepthCacheAsset>& cache : validCaches)
+            copies.push_back(*cache);
+        if (!ComposeOceanDepthCaches(copies.data(), static_cast<uint32>(copies.size()), *composed))
+            return false;
+    }
+    if (!SetSavedDepthCache(std::move(composed)))
         return false;
     std::lock_guard<std::mutex> lock(m_ParamsMutex);
     m_SavedDepthCaches.clear();
     return true;
 }
 
-bool OceanSeabedDepth::LoadSavedDepthCacheFromFile(const std::filesystem::path& path)
+namespace
 {
-    OceanSavedDepthCacheSource source{};
-    source.Path = path;
-    return LoadSavedDepthCaches(&source, 1);
-}
-
-bool OceanSeabedDepth::LoadSavedDepthCachesFromFiles(const std::filesystem::path* paths, uint32 count)
+// True when the non-null entries of `caches`, in order, are the entries of `held`.
+bool SameNonNullSet(std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches,
+                    const std::vector<std::shared_ptr<const OceanDepthCacheAsset>>& held)
 {
-    if (!paths || count == 0)
+    size_t next = 0;
+    for (const std::shared_ptr<const OceanDepthCacheAsset>& cache : caches)
     {
-        ClearSavedDepthCache();
-        return false;
-    }
-
-    std::vector<OceanSavedDepthCacheSource> sources;
-    sources.reserve(count);
-    for (uint32 i = 0; i < count; ++i)
-    {
-        OceanSavedDepthCacheSource source{};
-        source.Path = paths[i];
-        sources.push_back(std::move(source));
-    }
-    return LoadSavedDepthCaches(sources.data(), static_cast<uint32>(sources.size()));
-}
-
-bool OceanSeabedDepth::LoadSavedDepthCaches(const OceanSavedDepthCacheSource* sources, uint32 count)
-{
-    if (!sources || count == 0)
-    {
-        ClearSavedDepthCache();
-        return false;
-    }
-
-    std::vector<fs::path> filteredPaths;
-    std::vector<uint32> sourceRevisions;
-    std::vector<uint32> bakedRevisions;
-    std::vector<uint32> cacheRevisions;
-    filteredPaths.reserve(count);
-    sourceRevisions.reserve(count);
-    bakedRevisions.reserve(count);
-    cacheRevisions.reserve(count);
-    for (uint32 i = 0; i < count; ++i)
-    {
-        if (sources[i].Path.empty())
+        if (!cache)
             continue;
-        if (!sources[i].UseWhenStale && sources[i].SourceRevision != sources[i].BakedRevision)
-            continue;
-        filteredPaths.push_back(sources[i].Path);
-        sourceRevisions.push_back(sources[i].SourceRevision);
-        bakedRevisions.push_back(sources[i].BakedRevision);
-        cacheRevisions.push_back(sources[i].CacheRevision);
+        if (next == held.size() || held[next] != cache)
+            return false;
+        ++next;
     }
-    if (filteredPaths.empty())
+    return next == held.size();
+}
+} // namespace
+
+bool OceanSeabedDepth::SetSavedDepthCacheSet(std::span<const std::shared_ptr<const OceanDepthCacheAsset>> caches)
+{
+    {
+        // The held set is compared in place, so a steady frame allocates nothing.
+        std::lock_guard<std::mutex> lock(m_ParamsMutex);
+        if (m_SavedDepthCacheSetHeld && SameNonNullSet(caches, m_SavedDepthCacheSet))
+            return m_HasSavedDepthCache;
+    }
+    std::vector<std::shared_ptr<const OceanDepthCacheAsset>> set;
+    set.reserve(caches.size());
+    for (const std::shared_ptr<const OceanDepthCacheAsset>& cache : caches)
+    {
+        if (cache)
+            set.push_back(cache);
+    }
+    // The seabed holds the loaded data through its shared pointers and copies no depths.
+    const bool applied = !set.empty() && SetSavedDepthCaches(set);
+    if (!applied)
     {
         ClearSavedDepthCache();
-        return false;
+        if (!set.empty())
+            Logger::Log::Warning("OceanSeabedDepth: failed to upload saved depth cache set");
     }
-
-    std::vector<fs::file_time_type> writeTimes;
-    writeTimes.reserve(filteredPaths.size());
-    bool allWriteTimesValid = true;
-    for (const fs::path& p : filteredPaths)
-    {
-        std::error_code timeEc;
-        fs::file_time_type writeTime = fs::last_write_time(p, timeEc);
-        if (timeEc)
-        {
-            writeTime = {};
-            allWriteTimesValid = false;
-        }
-        writeTimes.push_back(writeTime);
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(m_ParamsMutex);
-        if (m_HasSavedDepthCache && filteredPaths == m_SavedDepthCachePaths &&
-            allWriteTimesValid && writeTimes == m_SavedDepthCacheWriteTimes &&
-            sourceRevisions == m_SavedDepthCacheSourceRevisions &&
-            bakedRevisions == m_SavedDepthCacheBakedRevisions &&
-            cacheRevisions == m_SavedDepthCacheRevisions)
-            return true;
-        if (!m_FailedSavedDepthCachePaths.empty() && filteredPaths == m_FailedSavedDepthCachePaths &&
-            writeTimes == m_FailedSavedDepthCacheWriteTimes &&
-            sourceRevisions == m_FailedSavedDepthCacheSourceRevisions &&
-            bakedRevisions == m_FailedSavedDepthCacheBakedRevisions &&
-            cacheRevisions == m_FailedSavedDepthCacheRevisions)
-            return false;
-    }
-
-    std::vector<OceanDepthCacheAsset> caches;
-    caches.reserve(filteredPaths.size());
-    for (const fs::path& p : filteredPaths)
-    {
-        OceanDepthCacheAsset cache;
-        std::string error;
-        if (!cache.LoadBinary(p, &error))
-        {
-            std::lock_guard<std::mutex> lock(m_ParamsMutex);
-            if (filteredPaths == m_SavedDepthCachePaths)
-                ClearSavedDepthCacheLocked();
-            m_FailedSavedDepthCachePaths = filteredPaths;
-            m_FailedSavedDepthCacheWriteTimes = writeTimes;
-            m_FailedSavedDepthCacheSourceRevisions = sourceRevisions;
-            m_FailedSavedDepthCacheBakedRevisions = bakedRevisions;
-            m_FailedSavedDepthCacheRevisions = cacheRevisions;
-            Logger::Log::Warning("OceanSeabedDepth: failed to load saved depth cache '{}': {}",
-                                 p.string(), error);
-            return false;
-        }
-        caches.push_back(std::move(cache));
-    }
-
-    if (!SetSavedDepthCaches(caches.data(), static_cast<uint32>(caches.size())))
-    {
-        std::lock_guard<std::mutex> lock(m_ParamsMutex);
-        if (filteredPaths == m_SavedDepthCachePaths)
-            ClearSavedDepthCacheLocked();
-        m_FailedSavedDepthCachePaths = filteredPaths;
-        m_FailedSavedDepthCacheWriteTimes = writeTimes;
-        m_FailedSavedDepthCacheSourceRevisions = sourceRevisions;
-        m_FailedSavedDepthCacheBakedRevisions = bakedRevisions;
-        m_FailedSavedDepthCacheRevisions = cacheRevisions;
-        Logger::Log::Warning("OceanSeabedDepth: failed to upload saved depth cache set");
-        return false;
-    }
-
+    // The set is held also when it failed, so the next update does not try the same set again.
     std::lock_guard<std::mutex> lock(m_ParamsMutex);
-    m_SavedDepthCachePaths = std::move(filteredPaths);
-    m_SavedDepthCacheWriteTimes = std::move(writeTimes);
-    m_SavedDepthCacheSourceRevisions = std::move(sourceRevisions);
-    m_SavedDepthCacheBakedRevisions = std::move(bakedRevisions);
-    m_SavedDepthCacheRevisions = std::move(cacheRevisions);
-    m_FailedSavedDepthCachePaths.clear();
-    m_FailedSavedDepthCacheWriteTimes.clear();
-    m_FailedSavedDepthCacheSourceRevisions.clear();
-    m_FailedSavedDepthCacheBakedRevisions.clear();
-    m_FailedSavedDepthCacheRevisions.clear();
-    return true;
+    m_SavedDepthCacheSet = std::move(set);
+    m_SavedDepthCacheSetHeld = true;
+    return applied;
 }
 
 void OceanSeabedDepth::ClearSavedDepthCacheLocked()
@@ -661,16 +550,8 @@ void OceanSeabedDepth::ClearSavedDepthCacheLocked()
     const bool hadSavedDepth = m_HasSavedDepthCache || m_SavedDepthTexture.IsValid();
     m_SavedDepthCache = {};
     m_SavedDepthCaches.clear();
-    m_SavedDepthCachePaths.clear();
-    m_FailedSavedDepthCachePaths.clear();
-    m_SavedDepthCacheWriteTimes.clear();
-    m_FailedSavedDepthCacheWriteTimes.clear();
-    m_SavedDepthCacheSourceRevisions.clear();
-    m_SavedDepthCacheBakedRevisions.clear();
-    m_SavedDepthCacheRevisions.clear();
-    m_FailedSavedDepthCacheSourceRevisions.clear();
-    m_FailedSavedDepthCacheBakedRevisions.clear();
-    m_FailedSavedDepthCacheRevisions.clear();
+    m_SavedDepthCacheSet.clear();
+    m_SavedDepthCacheSetHeld = false;
     m_HasSavedDepthCache = false;
     ApplySavedDepthCacheParamsLocked();
     if (hadSavedDepth)
@@ -766,8 +647,8 @@ void OceanSeabedDepth::ClearRasterDepthCapture()
 bool OceanSeabedDepth::SampleDepth(float worldX, float worldZ, float& outDepth) const
 {
     OceanSeabedDepthParamsGPU params{};
-    std::vector<OceanDepthCacheAsset> savedCaches;
-    OceanDepthCacheAsset savedCache;
+    std::vector<std::shared_ptr<const OceanDepthCacheAsset>> savedCaches;
+    std::shared_ptr<const OceanDepthCacheAsset> savedCache;
     {
         std::lock_guard<std::mutex> lock(m_ParamsMutex);
         params = m_Params;
@@ -782,18 +663,18 @@ bool OceanSeabedDepth::SampleDepth(float worldX, float worldZ, float& outDepth) 
     float32 depth = kDeepWater;
     if (!savedCaches.empty())
     {
-        for (const OceanDepthCacheAsset& cache : savedCaches)
+        for (const std::shared_ptr<const OceanDepthCacheAsset>& cache : savedCaches)
         {
             float32 savedDepth = 0.0f;
-            if (cache.SampleDepth(worldX, worldZ, savedDepth))
+            if (cache->SampleDepth(worldX, worldZ, savedDepth))
                 depth = std::min(depth, std::clamp(savedDepth, 0.0f,
-                                                   cache.GetDesc().DeepWaterDepth));
+                                                   cache->GetDesc().DeepWaterDepth));
         }
     }
-    else
+    else if (savedCache)
     {
         float32 savedDepth = 0.0f;
-        if (savedCache.SampleDepth(worldX, worldZ, savedDepth))
+        if (savedCache->SampleDepth(worldX, worldZ, savedDepth))
             depth = std::min(depth, std::clamp(savedDepth, 0.0f,
                                                params.SavedDepthCacheInvSizeDeep[2]));
     }

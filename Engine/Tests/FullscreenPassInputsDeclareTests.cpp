@@ -1,6 +1,7 @@
 // AddFullscreenPass's input caps. The widest caller, the ocean's underwater overlay with shadowed god rays,
 // binds six buffers (params, shadow data, ViewParams, ribbons, materials, ExposureHistory). Over a cap the
-// pass is refused whole. Part of RenderPipelineDeclareTests.
+// pass is refused whole, and so is a pass with no set 0 layout. Part of RenderPipelineDeclareTests.
+#include "EngineLogCapture.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGFullscreen.h"
@@ -14,6 +15,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace GameEngine::Rendering;
@@ -30,6 +32,8 @@ struct FullscreenInputsFrame
     std::unique_ptr<RenderGraph::RGTransientPool> Transient;
     std::unique_ptr<RenderGraph::RGUploadRing> Ring;
     std::unique_ptr<RenderGraph::RGFrame> Frame;
+    // The set 0 layout a declaration borrows; the frame does not execute, so its bindings do not matter.
+    DescriptorSetLayoutDesc Layout{};
 
     bool Up()
     {
@@ -45,7 +49,8 @@ struct FullscreenInputsFrame
     }
 
     // `count` buffer inputs, each declaring a read of its own persistent storage buffer.
-    RenderGraph::RGPass Declare(uint32_t count, std::set<std::string>& outBufferNames)
+    RenderGraph::RGPass Declare(uint32_t count, const DescriptorSetLayoutDesc* layout,
+                                std::set<std::string>& outBufferNames)
     {
         TextureDesc td{};
         td.width = td.height = 4;
@@ -72,6 +77,7 @@ struct FullscreenInputsFrame
         }
         RenderGraph::RGFullscreenDesc desc{};
         desc.Name = "FPI.Pass";
+        desc.Layout = layout;
         desc.Target = target;
         desc.Buffers = inputs;
         desc.Ops.Load = RenderGraph::RGLoadOp::DontCare;
@@ -95,6 +101,13 @@ struct FullscreenInputsFrame
         Device->WaitForIdle();
     }
 };
+
+// The copy pass keeps the layout it picks until the frame executes, so a temporary layout must not bind.
+static_assert(!std::is_invocable_v<decltype(&RenderGraph::AddCopyPass), RenderGraph::RGFrame&, RenderGraph::RGTexture,
+                                   RenderGraph::RGTexture, const char*, int32_t, GraphicsPipelineId,
+                                   GraphicsPipelineId, DescriptorSetLayoutDesc, DescriptorSetLayoutDesc,
+                                   SamplerHandle, uint32_t, uint32_t>,
+              "AddCopyPass takes its layouts by pointer");
 } // namespace
 
 TEST(FullscreenPassInputs, TheUnderwaterOverlaysSixBuffersAreAllDeclared)
@@ -105,7 +118,7 @@ TEST(FullscreenPassInputs, TheUnderwaterOverlaysSixBuffersAreAllDeclared)
     ASSERT_GE(RenderGraph::kMaxFullscreenBufferInputs, kUnderwaterShadowedBufferInputs)
         << "the cap must hold the underwater overlay's shadowed inputs";
     std::set<std::string> read;
-    const RenderGraph::RGPass pass = f.Declare(kUnderwaterShadowedBufferInputs, read);
+    const RenderGraph::RGPass pass = f.Declare(kUnderwaterShadowedBufferInputs, &f.Layout, read);
     EXPECT_TRUE(pass.IsValid());
     EXPECT_EQ(read.size(), kUnderwaterShadowedBufferInputs) << "every buffer input declares its read";
     f.Down();
@@ -117,8 +130,30 @@ TEST(FullscreenPassInputs, ADeclarationOverTheCapIsRefusedWhole)
     if (!f.Up())
         GTEST_SKIP() << "No Vulkan device available";
     std::set<std::string> read;
-    const RenderGraph::RGPass pass = f.Declare(RenderGraph::kMaxFullscreenBufferInputs + 1, read);
+    const RenderGraph::RGPass pass = f.Declare(RenderGraph::kMaxFullscreenBufferInputs + 1, &f.Layout, read);
     EXPECT_FALSE(pass.IsValid()) << "over the cap no pass is declared";
     EXPECT_TRUE(read.empty()) << "no input of a refused pass is half-declared";
+    f.Down();
+}
+
+// A pass with no set 0 layout could bind nothing and draw nothing; it is refused at declare, loudly.
+TEST(FullscreenPassInputs, ADeclarationWithNoLayoutIsRefusedWithOneError)
+{
+    FullscreenInputsFrame f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    std::vector<std::string> log;
+    std::set<std::string> read;
+    RenderGraph::RGPass pass{};
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&log, Logger::LogLevel::Error);
+        pass = f.Declare(1, nullptr, read);
+        Logger::Log::Flush();
+    }
+    EXPECT_FALSE(pass.IsValid()) << "a pass with no layout is not declared";
+    EXPECT_TRUE(read.empty()) << "no input of a refused pass is half-declared";
+    ASSERT_EQ(log.size(), 1u) << "one error for the refused declaration";
+    EXPECT_NE(log[0].find("FPI.Pass"), std::string::npos) << log[0];
+    EXPECT_NE(log[0].find("layout"), std::string::npos) << log[0];
     f.Down();
 }

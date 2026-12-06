@@ -14,8 +14,9 @@ namespace GameEngine {
  * (TextureCookWorkers) both take their slot from.
  *
  * The frame's ECS waves run on the same pool, and a running decode or band cannot
- * be preempted, so the gate bounds what runs rather than what is queued. Every
- * slot is one pool worker busy with asset work:
+ * be preempted. A decode takes its slot when a reader claims its load, before it
+ * is queued, and a band when it starts: the gate bounds the decodes queued or
+ * running and the bands that run. Every slot is one pool worker for asset work:
  *  - at most MaxWorkers() slots are taken: all but two of the pool's workers, which
  *    keeps two free for the frame, and one slot for a pool of two workers or fewer,
  *    which keeps fewer than two free. A GE_ASSET_DECODE_MAX override replaces the

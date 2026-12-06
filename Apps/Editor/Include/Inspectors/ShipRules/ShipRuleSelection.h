@@ -25,9 +25,9 @@ struct ShipRuleSelection
         std::string RelativePath; ///< Canonical, relative to the asset root.
         bool IsFolder = false;
         bool NeverShips = false;       ///< Not game content (AssetCollector::IsShippableContent).
-        std::optional<ShipRule> Own;   ///< The asset's kv rule, or the folder's own file.
+        std::optional<ShipRule> Own;   ///< The asset's kv rule, or the folder's own record.
         bool OwnIsValid = true;        ///< False when the stored kv text is not a rule.
-        ShipRules::Resolved Inherited; ///< The rule of the folder files above the item.
+        ShipRules::Resolved Inherited; ///< The rule of the folder records above the item.
     };
 
     /// What the row shows.
@@ -44,19 +44,17 @@ struct ShipRuleSelection
     static constexpr ShipRule kChoices[] = {ShipRule::Inferred, ShipRule::Always, ShipRule::Never};
 
     /// Reads `paths`, and registers a file the registry does not hold yet (a file made this session).
-    /// False when a path is outside `assetRoot`, is the root itself, or is a file that is not an asset:
+    /// False when a path is outside `assetRoot`, is the root itself, is a file that is not an asset, or is held
+    /// by a source mounted inside `assetRoot` (the export reads only the rules of the source rooted there):
     /// the selection then has no row.
     static bool TryRead(AssetManager& assets, const std::filesystem::path& assetRoot,
                         std::span<const std::filesystem::path> paths, ShipRuleSelection& outSelection);
-
-    /// The name the row shows for `rule`: "Inferred", "Always" or "Never".
-    static std::string Label(ShipRule rule);
 
     /// The row's state, for example "Always (from Data/)" for an asset that inherits Always from Data/.
     State Describe() const;
 
     std::vector<Item> Items;
-    std::vector<std::string> Errors; ///< Folder files above the selection that are not valid.
+    std::vector<std::string> Errors; ///< Folder records of the source that are not valid.
 };
 
 } // namespace GameEngine::Editor

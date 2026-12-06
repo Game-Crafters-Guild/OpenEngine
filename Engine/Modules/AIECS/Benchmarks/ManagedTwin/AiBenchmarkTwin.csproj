@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The managed twin of AiTickBenchmark's twin input, registered as a game's C# input registers. AIECS/CMakeLists.txt
+       builds it and copies its output folder beside the benchmark, which loads it from its own folder. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RollForward>Minor</RollForward>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\..\Managed\Scripting.ABI\GameEngine.Scripting.ABI.csproj" />
+  </ItemGroup>
+</Project>

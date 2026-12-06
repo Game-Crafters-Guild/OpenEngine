@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 
 namespace GameEngine.Scripting
 {
-    [StructLayout(LayoutKind.Explicit, Size = 4)]
+    [StructLayout(LayoutKind.Explicit, Size = 8)]
     [BuiltInComponent("GameEngine::Components::Parent")]
     public readonly partial struct Parent : IComponent
     {

@@ -52,16 +52,16 @@ struct Sample
 // level plane by more than kSweepCornerDeflectionDegrees across it. A welded
 // loop's point 0 reads its incoming tangent at the loop's end.
 [[nodiscard]] bool TurnsAtPoint(const Spline::SplineData& data, uint32 point,
-                                const Mathematics::Matrix4x4& placerWorld)
+                                const Mathematics::Matrix4x4& placerFrame)
 {
     const uint32 segments = data.GetSegmentCount();
     const float32 parameter = static_cast<float32>(point) / static_cast<float32>(segments);
     const float32 probe = kTangentProbeSegments / static_cast<float32>(segments);
     const float32 before = point == 0u ? 1.0f - probe : parameter - probe;
-    const Vector3 origin = placerWorld.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
+    const Vector3 origin = placerFrame.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
     const auto levelTangent = [&](float32 t)
     {
-        const Vector3 world = placerWorld.TransformPoint(Spline::Evaluate(data, t).Forward) - origin;
+        const Vector3 world = placerFrame.TransformPoint(Spline::Evaluate(data, t).Forward) - origin;
         return SplineLayout::NormalizedOrFallback(Vector3(world.x, 0.0f, world.z), Vector3(0.0f, 0.0f, 1.0f));
     };
     const float32 cosine = std::clamp(Vector3::Dot(levelTangent(before), levelTangent(parameter + probe)),
@@ -72,14 +72,14 @@ struct Sample
 // Put a sample on every interior authored point that is a corner — all of a
 // Linear spline's, and a smooth spline's where its tangent turns (TurnsAtPoint)
 // — or on every interior point when `everyPoint` asks.
-void InsertPointSamples(const Spline::SplineData& data, const Mathematics::Matrix4x4& placerWorld,
+void InsertPointSamples(const Spline::SplineData& data, const Mathematics::Matrix4x4& placerFrame,
                         bool corners, bool everyPoint, std::vector<Sample>& samples)
 {
     const bool linear = data.Type == Spline::SplineType::Linear;
     const uint32 segments = data.GetSegmentCount();
     for (uint32 point = 1; point < segments; ++point)
     {
-        const bool corner = corners && (linear || TurnsAtPoint(data, point, placerWorld));
+        const bool corner = corners && (linear || TurnsAtPoint(data, point, placerFrame));
         if (!corner && !everyPoint)
             continue;
         const float32 parameter = static_cast<float32>(point) / static_cast<float32>(segments);
@@ -117,7 +117,7 @@ void InsertPointSamples(const Spline::SplineData& data, const Mathematics::Matri
 // stands further than that from the chord's own midpoint. `halvingsLeft` bounds
 // the depth, and so the samples one interval can mint.
 void AppendSagittaSamples(const Spline::SplineData& data,
-                          const Mathematics::Matrix4x4& placerWorld, const Sample& from,
+                          const Mathematics::Matrix4x4& placerFrame, const Sample& from,
                           const Sample& to, uint32 halvingsLeft, std::vector<Sample>& out)
 {
     if (halvingsLeft == 0u)
@@ -125,22 +125,22 @@ void AppendSagittaSamples(const Spline::SplineData& data,
     Sample middle;
     middle.LocalDistance = (from.LocalDistance + to.LocalDistance) * 0.5f;
     middle.Frame = Spline::EvaluateAtDistance(data, middle.LocalDistance);
-    const Vector3 chordMiddle = (placerWorld.TransformPoint(from.Frame.Position) +
-                                 placerWorld.TransformPoint(to.Frame.Position)) * 0.5f;
+    const Vector3 chordMiddle = (placerFrame.TransformPoint(from.Frame.Position) +
+                                 placerFrame.TransformPoint(to.Frame.Position)) * 0.5f;
     const float32 deviation =
-        Length(placerWorld.TransformPoint(middle.Frame.Position) - chordMiddle);
+        Length(placerFrame.TransformPoint(middle.Frame.Position) - chordMiddle);
     if (!(deviation > kSweepSagittaMetres))
         return;
     middle.Parameter = Spline::DistanceToParametric(data, middle.LocalDistance);
     middle.Probed = false;
-    AppendSagittaSamples(data, placerWorld, from, middle, halvingsLeft - 1u, out);
+    AppendSagittaSamples(data, placerFrame, from, middle, halvingsLeft - 1u, out);
     out.push_back(middle);
-    AppendSagittaSamples(data, placerWorld, middle, to, halvingsLeft - 1u, out);
+    AppendSagittaSamples(data, placerFrame, middle, to, halvingsLeft - 1u, out);
 }
 
 // Split every drape interval whose chord strays from the curve by more than
 // the sagitta.
-void InsertSagittaSamples(const Spline::SplineData& data, const Mathematics::Matrix4x4& placerWorld,
+void InsertSagittaSamples(const Spline::SplineData& data, const Mathematics::Matrix4x4& placerFrame,
                           std::vector<Sample>& samples)
 {
     std::vector<Sample> dense;
@@ -148,7 +148,7 @@ void InsertSagittaSamples(const Spline::SplineData& data, const Mathematics::Mat
     for (size_t i = 0; i + 1u < samples.size(); ++i)
     {
         dense.push_back(samples[i]);
-        AppendSagittaSamples(data, placerWorld, samples[i], samples[i + 1u],
+        AppendSagittaSamples(data, placerFrame, samples[i], samples[i + 1u],
                              kMaxSagittaHalvings, dense);
     }
     dense.push_back(samples.back());
@@ -269,7 +269,7 @@ SweepShape SweepShapeForExtrude()
 }
 
 SweepSamples SampleSweepCenterline(const Spline::SplineData& data, uint32 sampleCount,
-                                   const Mathematics::Matrix4x4& placerWorld,
+                                   const Mathematics::Matrix4x4& placerFrame,
                                    const SweepShape& shape)
 {
     std::vector<Spline::SplineFrame> uniform;
@@ -307,14 +307,14 @@ SweepSamples SampleSweepCenterline(const Spline::SplineData& data, uint32 sample
             Spline::DistanceToParametric(data, static_cast<float32>(i) * spacing);
     }
     if (pointSamples)
-        InsertPointSamples(data, placerWorld, corners, shape.StationAtPoints, samples);
+        InsertPointSamples(data, placerFrame, corners, shape.StationAtPoints, samples);
     if (followCurve)
-        InsertSagittaSamples(data, placerWorld, samples);
+        InsertSagittaSamples(data, placerFrame, samples);
 
     // A welded loop's seam is a corner like any other: its first sample and
     // its last both stand on point 0.
     if (corners && shape.CloseLoop && data.IsEffectivelyClosed() &&
-        (linear || TurnsAtPoint(data, 0u, placerWorld)))
+        (linear || TurnsAtPoint(data, 0u, placerFrame)))
         samples.front().CornerPoint = 0;
 
     out.Frames.reserve(samples.size());
@@ -334,12 +334,12 @@ SweepSamples SampleSweepCenterline(const Spline::SplineData& data, uint32 sample
     return out;
 }
 
-void DrapeInsertedSamples(const SweepSamples& samples, const Mathematics::Matrix4x4& placerWorld,
+void DrapeInsertedSamples(const SweepSamples& samples, const Mathematics::Matrix4x4& placerFrame,
                           std::span<SplineLayout::CenterSample> center)
 {
     const size_t count = center.size();
     const auto authoredHeight = [&](size_t i)
-    { return placerWorld.TransformPoint(samples.Frames[i].Position).y; };
+    { return placerFrame.TransformPoint(samples.Frames[i].Position).y; };
 
     size_t before = count;
     for (size_t i = 0; i < count; ++i)
@@ -373,16 +373,16 @@ void DrapeInsertedSamples(const SweepSamples& samples, const Mathematics::Matrix
 
 SweepStationStream BuildSweepStations(const Spline::SplineData& data, const SweepSamples& samples,
                                       std::span<const SplineLayout::CenterSample> center,
-                                      const Mathematics::Matrix4x4& invPlacerWorld,
+                                      const Mathematics::Matrix4x4& invPlacerFrame,
                                       float32 nominalHalfWidth,
-                                      SG::SplineProfileScale widthScale, bool worldStations,
+                                      SG::SplineProfileScale widthScale, bool frameStations,
                                       const SweepShape& shape)
 {
     const Vector3 worldUp(0.0f, 1.0f, 0.0f);
-    const Vector3 invOrigin = invPlacerWorld.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
+    const Vector3 invOrigin = invPlacerFrame.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
     const auto toLocalDirection = [&](const Vector3& worldDirection)
     {
-        return SplineLayout::NormalizedOrFallback(invPlacerWorld.TransformPoint(worldDirection) - invOrigin,
+        return SplineLayout::NormalizedOrFallback(invPlacerFrame.TransformPoint(worldDirection) - invOrigin,
                                     Vector3(0.0f, 0.0f, 1.0f));
     };
 
@@ -391,8 +391,8 @@ SweepStationStream BuildSweepStations(const Spline::SplineData& data, const Swee
     std::vector<float32>& worldDistance = stream.WorldDistance;
     stations.resize(center.size());
     worldDistance.assign(center.size(), 0.0f);
-    if (worldStations)
-        stream.World.resize(center.size());
+    if (frameStations)
+        stream.Frame.resize(center.size());
     for (size_t i = 0; i < center.size(); ++i)
     {
         if (i > 0u)
@@ -409,18 +409,18 @@ SweepStationStream BuildSweepStations(const Spline::SplineData& data, const Swee
             Vector3::Cross(worldUp, Vector3(worldForward.x, 0.0f, worldForward.z)), Vector3(1.0f, 0.0f, 0.0f));
 
         SG::SplineStripStation& station = stations[i];
-        station.Position = invPlacerWorld.TransformPoint(center[i].Pos);
+        station.Position = invPlacerFrame.TransformPoint(center[i].Pos);
         station.Forward = toLocalDirection(worldForward);
         station.Right = toLocalDirection(worldRight);
         station.Up = Vector3::Cross(station.Forward, station.Right);
-        if (worldStations)
+        if (frameStations)
         {
-            SG::SplineStripStation& worldStation = stream.World[i];
-            worldStation.Position = center[i].Pos;
-            worldStation.Forward = worldForward;
-            worldStation.Right = worldRight;
-            worldStation.Up = Vector3::Cross(worldForward, worldRight);
-            worldStation.Distance = worldDistance[i];
+            SG::SplineStripStation& frameStation = stream.Frame[i];
+            frameStation.Position = center[i].Pos;
+            frameStation.Forward = worldForward;
+            frameStation.Right = worldRight;
+            frameStation.Up = Vector3::Cross(worldForward, worldRight);
+            frameStation.Distance = worldDistance[i];
         }
         else
         {
@@ -441,7 +441,7 @@ SweepStationStream BuildSweepStations(const Spline::SplineData& data, const Swee
         station.Distance = worldDistance[i];
     }
 
-    if (worldStations)
+    if (frameStations)
         return stream;
     const Vector3 localUp = toLocalDirection(worldUp);
 
@@ -454,7 +454,7 @@ SweepStationStream BuildSweepStations(const Spline::SplineData& data, const Swee
         // A normal maps to local space through the inverse transpose of the
         // local-to-world matrix (its transpose, as world-to-local is inverse),
         // so a non-uniformly scaled placer keeps the ground's slope right.
-        const float32* inverse = invPlacerWorld.Data();
+        const float32* inverse = invPlacerFrame.Data();
         const glm::mat3 worldToLocal(inverse[0], inverse[1], inverse[2], inverse[4], inverse[5],
                                      inverse[6], inverse[8], inverse[9], inverse[10]);
         const glm::mat3 normalToLocal = glm::transpose(glm::inverse(worldToLocal));

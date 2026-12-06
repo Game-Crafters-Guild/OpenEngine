@@ -1,6 +1,6 @@
 ---
 title: Material properties and emission
-description: How gameplay code reads and writes a runtime material's properties, how a standard surface emits light in nits, how each importer maps emission, and the emissive exposure weight.
+description: How gameplay code reads and writes a runtime material's properties, how a standard surface emits light in nits, how each importer maps emission, the emissive exposure weight, and how a blended material joins what is behind it.
 ---
 
 How gameplay code reads and writes a runtime material's properties, and how a standard surface emits light: its units, and how each importer maps its files onto it. Writing the surface shader a `.material` names is covered in [Your first surface shader](surface-shader-authoring.mdx).
@@ -91,7 +91,7 @@ A standard surface emits `emissiveMap x emissive x emissionLuminance`, in the sh
 
 ### Emissive exposure weight
 
-A physical emitter in nits goes through the view's exposure like every other light, so auto exposure that adapts to a bright scene darkens it: a lamp at 203 nits reads as white at night and almost black at noon. `emissiveExposureWeight` (the inspector's Emissive Exposure Weight, 0 to 1) sets how far a standard surface's emission follows the exposure. The emission reaching the tone mapper is the emission times `exposureweight`:
+A physical emitter in nits goes through the view's exposure like every other light, so auto exposure that adapts to a bright scene darkens it: a lamp at 203 nits reads as white at night and almost black at noon. `emissiveExposureWeight` (the inspector's Emissive Exposure Weight, 0 to 1) sets how far a standard surface's emission follows the exposure. After the exposure, the tone mapper receives the emission times `exposure^weight`, where `exposure` is the view's linear exposure scale:
 
 - **1**, the default, is physical: the emission brightens and darkens with exposure like every light.
 - **0** shows the emission at its authored brightness whatever the exposure: a 203-nit sign reads as reference white at noon and at night. Use it for signs, screens, glows, and stylized lamps that must stay readable.
@@ -99,4 +99,42 @@ A physical emitter in nits goes through the view's exposure like every other lig
 
 The weight changes how the surface itself looks, not the light it casts: global illumination (DDGI) sees the emission at its nits at every weight, so a weight-0 sign lights its surroundings as a real emitter of that brightness. Reflection probes store it the same way: a weight-0 emitter's reflections and bounce stay physical, so wherever screen-space reflection misses, its reflection on a glossy floor follows the exposure like a physical emitter's: in daylight it all but disappears while the sign holds, and at night it brightens with the exposure. The surface reads the view's exposure from the previous frame's metering, one frame behind the tone mapper, so during fast adaptation a weight-0 emitter can lag the exposure by a frame. On the first frame a view meters, no metered value exists yet: the surface divides by the view's static exposure while the tone mapper already applies the metered one, so a weight-0 emitter can dip or flash for that one frame.
 
-Auto exposure meters what is on screen, and the meter today sees the displayed value: an emitter with a weight below 1 enters the histogram at its exposure-divided brightness, so its contribution moves against the exposure instead of with it. A small sign does not matter, but one that fills much of the view pulls the exposure for everything else further than a physical emitter of the same displayed brightness would: in a measured scene, a weight-0 card filling half the view at noon drove the exposure to the camera's darkest limit (EV 18) where the same card at weight 1 brightened it by 2.2 stops, and one filling 85 % of the view at night ran the exposure from its brightest limit (**Auto Min EV**) to its darkest, leaving everything but the card black. The meter settles without oscillating, and it lets go: once the emitter stops filling the view the exposure returns to where it was. A close-up of a screen or a cockpit full of displays is that case. How the meter should treat them (leave them out, meter them at their physical value, or meter only the part the weight lets through) is planned for evaluation after the release. The weight is a material parameter, not a keyword, and compiles no extra shader variants. Every importer brings emission in at weight 1, `KHR_materials_emissive_strength` included: showing an emitter whatever the exposure is a choice made in the material.
+Auto exposure meters what is on screen, and the meter today sees the displayed value: an emitter with a weight below 1 enters the histogram at its exposure-divided brightness, so its contribution moves against the exposure instead of with it. A small sign does not matter, but one that fills much of the view pulls the exposure for everything else further than a physical emitter of the same displayed brightness would: in a measured scene, a weight-0 card filling half the view at noon drove the exposure to the camera's darkest limit (EV 18) where the same card at weight 1 brightened it by 2.2 stops, and one filling 85 % of the view at night ran the exposure from its brightest limit (**Auto Min**) to its darkest, leaving everything but the card black. The meter settles without oscillating, and it lets go: once the emitter stops filling the view the exposure returns to where it was. A close-up of a screen or a cockpit full of displays is that case. How the meter should treat them (leave them out, meter them at their physical value, or meter only the part the weight lets through) is planned for evaluation after the release. The weight is a material parameter, not a keyword, and compiles no extra shader variants. Every importer brings emission in at weight 1, `KHR_materials_emissive_strength` included: showing an emitter whatever the exposure is a choice made in the material.
+
+## Blend
+
+A material with **Alpha Mode** set to **Blend** joins its color to what is behind it. The **Blend** row under **Render State** in the material inspector sets how. Picking an option sets **Alpha Mode** to **Blend**, and Undo takes back both in one step. Each option in the list says what it does. While **Alpha Mode** is not **Blend**, a note under the row says that a mesh does not use the blend. Particles use it whatever **Alpha Mode** says.
+
+| Option | What it does to what is behind it | Use it for |
+|---|---|---|
+| **Alpha** (the default) | Hides it as far as the opacity goes. | Smoke, dust, decals, and most see-through surfaces. |
+| **Premultiplied** | Like **Alpha**, and adds the color at full strength. The color must already be multiplied by the opacity. | Textures saved with color already multiplied by opacity, such as fire and smoke in one texture. |
+| **Additive** | Adds the color, scaled by the opacity. It only makes the pixels brighter. | Flames, sparks, glows, and magic effects. |
+
+A blended mesh draws after opaque geometry and does not write depth unless the file sets `"zWrite": true`. In the main view, the shipped render pipelines sort blended meshes back to front by their distance from the camera. Reflections and probe captures draw them unsorted. Additive surfaces give the same result in any order.
+
+A particle renderer has no blend of its own. It takes the blend of the material that its **Material** field names, whatever that material's **Alpha Mode** is. Particles without a material use **Alpha**. To make an additive flame, set **Blend** to **Additive** on the flame's material. The renderer's **Draw Order** sets the order in which its particles draw.
+
+### The blend block
+
+The option is the `blend` block of the `.material` file. **Alpha** writes no block. The other options write only the factor that differs from the default:
+
+```jsonc title="An additive material"
+{
+  "alphaMode": "Blend",
+  "blend": { "dstColor": "One" }   // Premultiplied is { "srcColor": "One" }
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `srcColor` | `SrcAlpha` | The factor for the surface's color. |
+| `dstColor` | `OneMinusSrcAlpha` | The factor for the color behind it. |
+| `colorOp` | `Add` | How the two colors join. |
+| `srcAlpha` | `One` | The factor for the surface's alpha. |
+| `dstAlpha` | `OneMinusSrcAlpha` | The factor for the alpha behind it. |
+| `alphaOp` | `Add` | How the two alphas join. |
+
+A factor is one of `Zero`, `One`, `SrcColor`, `OneMinusSrcColor`, `DstColor`, `OneMinusDstColor`, `SrcAlpha`, `OneMinusSrcAlpha`, `DstAlpha`, `OneMinusDstAlpha`, `ConstantColor`, `OneMinusConstantColor`, `ConstantAlpha`, `OneMinusConstantAlpha`, or `AlphaSaturate`. An operation is one of `Add`, `Subtract`, `ReverseSubtract`, `Min`, or `Max`. A key that is not in the block keeps its default. A name that the engine does not know keeps the default too. A mesh uses the block only when `alphaMode` is `Blend`.
+
+A block that matches no option shows as **Custom** in the inspector, with its keys in a notice under the row. The inspector does not change a Custom block. Other edits in the inspector keep it as the file holds it. To change a Custom block, edit the file, or pick an option to replace it.

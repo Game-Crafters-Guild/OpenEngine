@@ -21,15 +21,12 @@
 // through RaycastPlanet, leaving the combined cast reachable only once the planet case is
 // ruled out.
 //
-// TerrainBrushTool.cpp is in no test target (its dependency cone pulls in the undo service,
-// change notifications and zone authoring) and Scene::RaycastActivePlanet reaches
-// RenderServices through the Engine singleton, so this contract has no reachable behavioural
-// seam. It is locked at the source level, the way PanelDefaultTabIconTests locks the panel
-// tab-icon defaults.
+// The tool reads the world through its SceneViewController, which no test builds, so this test
+// reads the order of the calls in the source, as PanelDefaultTabIconTests does for tab icons.
 TEST(TerrainPickingRay, SphereBrushCursorCastsThroughTheBrushsOwnPlanetRaycast)
 {
     const std::filesystem::path brushSource = std::filesystem::path(GE_EDITOR_SOURCE_DIR) /
-                                              "Source" / "Terrain" / "TerrainBrushTool.cpp";
+                                              "Source" / "Terrain" / "TerrainBrush" / "TerrainBrushTool.cpp";
     std::ifstream in(brushSource, std::ios::binary);
     ASSERT_TRUE(in.good()) << "cannot read " << brushSource.string();
     std::ostringstream buffer;

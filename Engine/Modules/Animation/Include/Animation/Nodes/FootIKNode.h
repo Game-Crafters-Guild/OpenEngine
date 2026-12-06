@@ -22,13 +22,17 @@ struct FootIKLeg
     Mathematics::Vector3 FootOffset{0.0f, 0.0f, 0.0f};
 };
 
-// Raycast result provided by the caller each frame. FootIK does not perform raycasts itself,
-// keeping the animation system decoupled from physics.
+/// The ground under one foot, from a ray cast that the caller makes each frame (C++ only). FootIKNode casts no rays.
+/// `Position` is in the skeleton's root space: MeshRootWorld times `LocalPositionUnder(meshPose, hit)`; for a mesh
+/// node with no transform, `LocalPositionUnder(meshPose, hit) - WorldPosition{}`. Bones above a foot need scale 1.
 struct FootIKGroundResult
 {
     bool Hit = false;
+    /// The ground point in the skeleton's root space, in meters: a small value at any distance from the world origin.
     Mathematics::Vector3 Position{0.0f, 0.0f, 0.0f};
+    /// The node does not read this field.
     Mathematics::Vector3 Normal{0.0f, 1.0f, 0.0f};
+    /// The node does not read this field.
     float Distance = 0.0f;
 };
 
@@ -42,7 +46,8 @@ public:
 
     void AddLeg(const FootIKLeg& leg);
 
-    // Must be called each frame before Evaluate with raycast results for each leg.
+    /// Sets the ground under leg `legIndex` (C++ only). The result stays until the next call; call it each frame,
+    /// for each leg, before the animation graph system evaluates.
     void SetGroundResult(uint32_t legIndex, const FootIKGroundResult& result);
 
     void SetHipBoneIndex(uint32_t hipBone);

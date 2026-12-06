@@ -46,22 +46,22 @@ vec3 FogRayOriginFromUv(vec2 uv)
     return nearPoint.xyz / max(nearPoint.w, 1.0e-6);
 }
 
-vec3 FogWorldFromUvDistance(vec2 uv, float distanceToCamera)
+vec3 FogRelativePositionFromUvDistance(vec2 uv, float distanceToCamera)
 {
     return FogRayOriginFromUv(uv) + FogWorldRayFromUv(uv) * distanceToCamera;
 }
 
-vec3 FogWorldFromDepth(vec2 uv, float rawDepth)
+vec3 FogRelativePositionFromDepth(vec2 uv, float rawDepth)
 {
     vec4 p = GE_VOLUMETRIC_FOG.uInvViewProj * vec4(FogUvToNdc(uv), rawDepth, 1.0);
     return p.xyz / max(p.w, 1.0e-6);
 }
 
-float FogViewDistanceFromWorld(vec2 uv, vec3 worldPos)
+float FogViewDistanceFromRelativePosition(vec2 uv, vec3 positionRel)
 {
     if (GE_VOLUMETRIC_FOG.uDensityParams.z > 0.5)
-        return max(dot(worldPos - FogRayOriginFromUv(uv), FogWorldRayFromUv(uv)), 0.0);
-    return length(worldPos - GE_VOLUMETRIC_FOG.uCameraPos.xyz);
+        return max(dot(positionRel - FogRayOriginFromUv(uv), FogWorldRayFromUv(uv)), 0.0);
+    return length(positionRel - GE_VOLUMETRIC_FOG.uCameraPos.xyz);
 }
 
 #endif // GE_VOLUMETRIC_FOG_VIEW_GLSL

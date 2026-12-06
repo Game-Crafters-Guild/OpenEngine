@@ -23,15 +23,10 @@ namespace GameEngine
 /// EXCEED the device's pacing rather than match it — see
 /// FrameBufferAllocator::BeginFrame for the rule.
 ///
-/// Every slot binds something: an empty snapshot writes one zero record, and a
-/// slot whose upload failed binds a shared zero-record buffer with a count of 0,
-/// so a mapping failure degrades to "no volumes" instead of removing the grass.
+/// Every slot binds a buffer: its own upload, or the shared zero record (count 0) that Initialize creates.
 ///
-/// Threading: Upload runs on the extraction tick, right after the terrain feature
-/// publishes the params slot; Buffer/Count are read by render features later in
-/// the same frame through that slot. Extraction and render-graph declaration are
-/// ordered by joining extraction workers before render-graph declaration,
-/// the same ordering the params ring relies on.
+/// Threading: Initialize runs at feature start and device rebuild, Upload on the extraction tick;
+/// render features read Buffer and Count after the extraction workers join.
 class GrassWindVolumeRing
 {
 public:
@@ -40,14 +35,18 @@ public:
     static constexpr uint32 kSlots =
         GameEngine::Rendering::IDevice::kMaxSupportedFramesInFlight + 1u;
 
+    // Creates the shared zero-record buffer so Buffer(slot) is valid on a live device
+    // before any upload runs.
+    void Initialize(Rendering::IDevice& device);
     void Upload(Rendering::IDevice& device, uint32 slot,
                 const Rendering::WindVolumeGPU* volumes, uint32 count);
     void Destroy(Rendering::IDevice& device);
     // After an in-place device rebuild: the buffers died with the old device. Forgets them
-    // without destroying them; the next Upload recreates them.
+    // without destroying them; the caller then calls Initialize to recreate the zero record.
     void ForgetAfterDeviceRebuild();
 
-    /// Valid after the first Upload; the descriptor range is Count * sizeof(WindVolumeGPU),
+    /// Valid after Initialize on a live device; returns the slot's uploaded buffer or
+    /// the shared zero-record buffer. The descriptor range is Count * sizeof(WindVolumeGPU),
     /// at least one record.
     Rendering::BufferHandle Buffer(uint32 slot) const;
     uint32 Count(uint32 slot) const { return m_Elements[slot % kSlots].Count; }

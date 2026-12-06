@@ -53,17 +53,20 @@ float ResolveViewDebandThresholdLsb(RenderServices* services)
 
 ViewFinalizeResult DeclareViewFinalize(::GameEngine::Rendering::RenderGraph::RGFrame& frame,
                                        ::GameEngine::Rendering::RenderGraph::RGTexture viewColor,
+                                       ::GameEngine::Rendering::RenderGraph::RGTexture presentTarget,
                                        ::GameEngine::UI::UITextureSpace pipelineSpace,
                                        const char* viewName, float volumeDebandThresholdLsb,
                                        ::GameEngine::Rendering::TextureFormat presentedFormat,
                                        bool hostRefusal)
 {
     const ViewFinalizeResult declined{viewColor, pipelineSpace};
-    if (hostRefusal || !viewColor.IsValid() || !ViewFinalizeEligible(frame.Device()))
+    if (hostRefusal || !viewColor.IsValid() || !presentTarget.IsValid() ||
+        !ViewFinalizeEligible(frame.Device()))
         return declined;
 
     const auto& srcDesc = frame.Graph().ResourceDesc(viewColor.Id);
-    if (srcDesc.Width == 0 || srcDesc.Height == 0)
+    const auto& presentDesc = frame.Graph().ResourceDesc(presentTarget.Id);
+    if (srcDesc.Width == 0 || srcDesc.Height == 0 || presentDesc.Width == 0 || presentDesc.Height == 0)
         return declined;
 
     // Same format as the view's own colour. F16 carries encoded, dithered [0,1]
@@ -72,8 +75,8 @@ ViewFinalizeResult DeclareViewFinalize(::GameEngine::Rendering::RenderGraph::RGF
     // would have reached directly, and the finalize needs no format change. That
     // also means a monitor move never has to recreate a view's target.
     ::GameEngine::Rendering::TextureDesc td{};
-    td.width = srcDesc.Width;
-    td.height = srcDesc.Height;
+    td.width = presentDesc.Width;
+    td.height = presentDesc.Height;
     td.depth = 1;
     td.mipLevels = 1;
     td.arrayLayers = 1;

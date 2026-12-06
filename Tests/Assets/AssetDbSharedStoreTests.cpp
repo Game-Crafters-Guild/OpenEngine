@@ -4,10 +4,6 @@
 // safe — the write lock excludes, a refused write keeps its deltas for the
 // retry, and a write re-reads the file and merges rather than publishing a view
 // this process has held since mount.
-//
-// ScopedFileLock.h pulls <windows.h>, whose ::GUID would make an unqualified
-// GUID ambiguous under a using-directive, so this file qualifies its engine
-// names instead of importing the namespace.
 
 #include "FileSystem/ScopedFileLock.h"
 

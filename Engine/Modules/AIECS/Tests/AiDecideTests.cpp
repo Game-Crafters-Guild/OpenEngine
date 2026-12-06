@@ -68,8 +68,8 @@ void ApplyEat(ECS::World& world, ECS::EntityHandle, const AIECS::AiCommand& comm
 // Option 0 eats with a score equal to the hunger; option 1 idles at a flat 0.5.
 uint16 MakeProgram(AIECS::AiRegistry& registry)
 {
-    g_EatCommand = registry.RegisterCommand(&ApplyEat);
-    const uint16 hunger = registry.RegisterInput(&ReadHunger, AIECS::AiInputThreading::CallingThread);
+    g_EatCommand = registry.RegisterCommand(&ApplyEat, {});
+    const uint16 hunger = registry.RegisterInput(&ReadHunger, AIECS::AiCallThreading::CallingThread);
     const uint16 eat = registry.RegisterTask({nullptr, &TickEat, nullptr});
     const uint16 idle = registry.RegisterTask({nullptr, &TickIdle, nullptr});
 
@@ -83,7 +83,7 @@ uint16 MakeProgram(AIECS::AiRegistry& registry)
 }
 
 // The targets of the record commands, in the order AiApplySystem applies them.
-std::vector<uint32> g_Applied;
+std::vector<ECS::EntityHandle> g_Applied;
 uint16 g_RecordCommand = 0;
 constexpr uint16 kUnregisteredCommand = 7;
 constexpr uint16 kSecondUnregisteredCommand = 9;
@@ -107,7 +107,7 @@ AIECS::AiTaskStatus TickUnregistered(AIECS::AiTaskContext& context)
 
 void ApplyRecord(ECS::World&, ECS::EntityHandle, const AIECS::AiCommand& command)
 {
-    g_Applied.push_back(command.Target.id);
+    g_Applied.push_back(command.Target);
 }
 
 // A program with one option that always runs `task`.
@@ -205,7 +205,7 @@ TEST(AiDecideTests, AgentWithNoProgramIsSkipped)
 TEST(AiDecideTests, UnregisteredCommandTypeIsRefused)
 {
     AIECS::AiRegistry registry;
-    g_RecordCommand = registry.RegisterCommand(&ApplyRecord);
+    g_RecordCommand = registry.RegisterCommand(&ApplyRecord, {});
     Components::AiAgent agent;
     agent.Program = MakeSingleTaskProgram(registry, registry.RegisterTask({nullptr, &TickUnregistered, nullptr}));
     AIECS::AiTestWorld test(registry, 1);
@@ -229,7 +229,7 @@ TEST(AiDecideTests, UnregisteredCommandTypeIsRefused)
 TEST(AiDecideTests, ApplyRunsInEntityOrderAcrossPrograms)
 {
     AIECS::AiRegistry registry;
-    g_RecordCommand = registry.RegisterCommand(&ApplyRecord);
+    g_RecordCommand = registry.RegisterCommand(&ApplyRecord, {});
     const uint16 task = registry.RegisterTask({nullptr, &TickRecord, nullptr});
     Components::AiAgent first;
     first.Program = MakeSingleTaskProgram(registry, task);
@@ -244,7 +244,7 @@ TEST(AiDecideTests, ApplyRunsInEntityOrderAcrossPrograms)
 
     StepOneAiTick(registry, world);
 
-    EXPECT_EQ(g_Applied, (std::vector<uint32>{a.id, b.id, c.id, d.id}));
+    EXPECT_EQ(g_Applied, (std::vector<ECS::EntityHandle>{a, b, c, d}));
 }
 
 // At 60 steps per second and 20 AI ticks per second, three steps make one AI tick. Each agent
@@ -283,6 +283,35 @@ TEST(AiDecideTests, TwoAgentsDecideAndApplyOncePerAiTick)
     manager.Update(world, static_cast<float32>(3.0 * ECS::SimulationClock::kDefaultFixedDeltaSeconds));
     EXPECT_EQ(world.GetComponent<TestMeals>(hungry)->Count, 2);
     EXPECT_EQ(world.GetComponent<TestMeals>(full)->Count, 0);
+}
+
+// The AI systems run only in Play: while the manager runs no Play-only system, as in the editor's edit mode, no AI
+// tick, decision or command happens. When the Play-only systems run, the agent ticks, decides and eats.
+TEST(AiDecideTests, AnAgentTicksDecidesAndAppliesOnlyWhilePlayOnlySystemsRun)
+{
+    AIECS::AiRegistry registry;
+    Components::AiAgent agent;
+    agent.Program = MakeProgram(registry);
+    ECS::World world;
+    const ECS::EntityHandle hungry = world.Create(agent, TestHunger{0.9f}, TestMeals{}).GetHandle();
+    ECS::SystemScheduleBuilder builder;
+    registry.AddSystemsToSchedule(builder);
+    ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager, ECS::ScheduleCompleteness::Complete);
+    const float32 oneAiTick = static_cast<float32>(3.0 * ECS::SimulationClock::kDefaultFixedDeltaSeconds);
+
+    manager.SetRunPlayOnlySystems(false);
+    manager.Update(world, oneAiTick);
+    EXPECT_EQ(world.GetSingleton<Components::AiClock>(), nullptr) << "an AI tick ran";
+    EXPECT_EQ(world.GetComponent<Components::AiAgent>(hungry)->NextTick, 0u) << "the agent decided";
+    EXPECT_EQ(world.GetComponent<TestMeals>(hungry)->Count, 0) << "a command was applied";
+
+    manager.SetRunPlayOnlySystems(true);
+    manager.Update(world, oneAiTick);
+    const Components::AiClock* clock = world.GetSingleton<Components::AiClock>();
+    ASSERT_NE(clock, nullptr) << "no AI tick ran";
+    EXPECT_GT(world.GetComponent<Components::AiAgent>(hungry)->NextTick, 0u) << "the agent did not decide";
+    EXPECT_EQ(world.GetComponent<TestMeals>(hungry)->Count, 1) << "the command was not applied";
 }
 
 // An agent whose program id is not registered is skipped like kNoProgram, with one error.
@@ -396,13 +425,13 @@ TEST(AiDecideTests, CadenceSpreadsFirstDecisionsByEntityIndex)
 
     test.Step(1);
     for (const ECS::EntityHandle agent : agents)
-        EXPECT_EQ(CountDecisions(test.GetWorld(), agent), agent.index % 4 == 0 ? 1u : 0u) << agent.index;
+        EXPECT_EQ(CountDecisions(test.GetWorld(), agent), agent.Index % 4 == 0 ? 1u : 0u) << agent.Index;
     test.Step(3);
     for (const ECS::EntityHandle agent : agents)
-        EXPECT_EQ(CountDecisions(test.GetWorld(), agent), 1u) << agent.index;
+        EXPECT_EQ(CountDecisions(test.GetWorld(), agent), 1u) << agent.Index;
     test.Step(4);
     for (const ECS::EntityHandle agent : agents)
-        EXPECT_EQ(CountDecisions(test.GetWorld(), agent), 2u) << agent.index;
+        EXPECT_EQ(CountDecisions(test.GetWorld(), agent), 2u) << agent.Index;
 }
 
 // A woken agent decides on the next AI tick, whatever its cadence, and then keeps its cadence.
@@ -541,8 +570,8 @@ TEST(AiDecideTests, InputsRunOnTheThreadTheirRegistrationNames)
     constexpr uint32 kAgentCount = 1000;
     AIECS::AiRegistry registry;
     AIECS::AiProgram program;
-    program.ColumnInputs = {registry.RegisterInput(&ReadOnJobs, AIECS::AiInputThreading::JobThreads),
-                            registry.RegisterInput(&ReadOnCallingThread, AIECS::AiInputThreading::CallingThread)};
+    program.ColumnInputs = {registry.RegisterInput(&ReadOnJobs, AIECS::AiCallThreading::JobThreads),
+                            registry.RegisterInput(&ReadOnCallingThread, AIECS::AiCallThreading::CallingThread)};
     program.Options.Options.push_back({.Action = registry.RegisterTask({nullptr, &TickIdle, nullptr})});
     const uint16 programId = registry.AddProgram(std::move(program));
     JobSystem::WorkStealingThreadPool jobs(2);
@@ -567,10 +596,10 @@ TEST(AiDecideTests, CallingThreadInputsReachEachAgentAcrossChunks)
 {
     constexpr uint32 kAgentCount = 200;
     AIECS::AiRegistry registry;
-    g_EatCommand = registry.RegisterCommand(&ApplyEat);
+    g_EatCommand = registry.RegisterCommand(&ApplyEat, {});
     AIECS::AiProgram program;
-    program.ColumnInputs = {registry.RegisterInput(&ReadOne, AIECS::AiInputThreading::CallingThread),
-                            registry.RegisterInput(&ReadHunger, AIECS::AiInputThreading::CallingThread)};
+    program.ColumnInputs = {registry.RegisterInput(&ReadOne, AIECS::AiCallThreading::CallingThread),
+                            registry.RegisterInput(&ReadHunger, AIECS::AiCallThreading::CallingThread)};
     program.Options.Curves.push_back(AI::ResponseCurve::FromPreset(AI::CurvePreset::Linear, 1.0f, 0.5f));
     program.Options.Considerations.push_back({0.0f, 1.0f, 1, 0});
     program.Options.Options.push_back({1.0f, 0, 1, registry.RegisterTask({nullptr, &TickEat, nullptr}), 0});
@@ -624,7 +653,7 @@ TEST(AiDecideTests, AgentWhoseCellsCannotHoldTheCooldownsIsSkippedWithOneError)
     }
     EXPECT_EQ(TestLog::CountLinesContaining(lines, "cells cannot hold"), 2u);
     for (const ECS::EntityHandle skipped : {small, otherSmall, none})
-        EXPECT_EQ(CountDecisions(world, skipped), 0u) << skipped.index;
+        EXPECT_EQ(CountDecisions(world, skipped), 0u) << skipped.Index;
     EXPECT_EQ(CountDecisions(world, medium), 3u);
 }
 
@@ -633,8 +662,8 @@ TEST(AiDecideTests, AgentWhoseCellsCannotHoldTheCooldownsIsSkippedWithOneError)
 TEST(AiDecideTests, OrdersOfAnAgentDestroyedByAnEarlierOrderAreSkipped)
 {
     AIECS::AiRegistry registry;
-    g_RecordCommand = registry.RegisterCommand(&ApplyRecord);
-    g_DestroyCommand = registry.RegisterCommand(&ApplyDestroy);
+    g_RecordCommand = registry.RegisterCommand(&ApplyRecord, {});
+    g_DestroyCommand = registry.RegisterCommand(&ApplyDestroy, {});
     Components::AiAgent destroyed;
     destroyed.Program = MakeSingleTaskProgram(registry, registry.RegisterTask({nullptr, &TickDestroyThenRecord, nullptr}));
     Components::AiAgent recorded;
@@ -646,5 +675,5 @@ TEST(AiDecideTests, OrdersOfAnAgentDestroyedByAnEarlierOrderAreSkipped)
 
     test.Step(1);
 
-    EXPECT_EQ(g_Applied, std::vector<uint32>{survivor.id});
+    EXPECT_EQ(g_Applied, std::vector<ECS::EntityHandle>{survivor});
 }

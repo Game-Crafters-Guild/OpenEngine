@@ -1,24 +1,23 @@
 #include "Engine/Build/TexturePackageCook.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "AssetDatabase/AssetDatabasePaths.h"
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/AssetManager.h"
 #include "Assets/MaterialAsset.h"
+#include "Assets/ModelAssetLoadFbx.h"
 #include "Assets/PackagedTexturePayload.h"
 #include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include "TerrainECS/Scene/TerrainSceneSchemas.h"
 #include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
-#include <cctype>
 #include <fstream>
-#include <map>
 #include <optional>
-#include <unordered_set>
 
 namespace GameEngine
 {
@@ -74,7 +73,7 @@ bool PublishArtifact(const fs::path& destination, std::span<const uint8> bytes, 
     fs::create_directories(destination.parent_path(), directoryError);
     if (directoryError)
     {
-        error = "Could not create the cooked texture folder " + destination.parent_path().string() + ": " +
+        error = "Could not create the cooked texture folder " + PathToUtf8(destination.parent_path()) + ": " +
                 directoryError.message();
         return false;
     }
@@ -89,19 +88,19 @@ bool PublishArtifact(const fs::path& destination, std::span<const uint8> bytes, 
         std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
         if (!stream || !stream.write(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
         {
-            error = "Could not write cooked texture: " + temporary.string();
+            error = "Could not write cooked texture: " + PathToUtf8(temporary);
             return false;
         }
         stream.close();
         if (stream.fail())
         {
-            error = "Could not finish cooked texture: " + temporary.string();
+            error = "Could not finish cooked texture: " + PathToUtf8(temporary);
             return false;
         }
     }
     if (!FileSystem::PublishFile(temporary, destination))
     {
-        error = "Could not publish cooked texture: " + destination.string();
+        error = "Could not publish cooked texture: " + PathToUtf8(destination);
         return false;
     }
     return true;
@@ -109,16 +108,25 @@ bool PublishArtifact(const fs::path& destination, std::span<const uint8> bytes, 
 
 // The textures a packaged scene or prefab names as a terrain heightmap. TerrainService reads
 // their 16-bit source by path, so these sources ship. The field follows an entity section ('.')
-// or a prefab override's address ('/').
-FlatSet<GUID> CollectTerrainHeightmapTextures(const AssetManifest& manifest, const AssetRegistry& registry)
+// or a prefab override's address ('/'). The edges are the ones the collection read from each file, so the
+// result does not depend on the derived cache. Returns false, with `error` naming the file, for a scene or
+// prefab entry that has no edge record.
+bool CollectTerrainHeightmapTextures(const AssetManifest& manifest, FlatSet<GUID>& heightmaps, std::string& error)
 {
     const std::string_view field = Scene::kTerrainHeightmapSceneField;
-    FlatSet<GUID> heightmaps;
     for (const auto& entry : manifest.entries)
     {
         if (entry.type != AssetType::Scene && entry.type != AssetType::Prefab)
             continue;
-        for (const DepEdge& edge : registry.GetResolvedDependencyEdges(entry.guid))
+        if (!entry.dependencyEdges)
+        {
+            error = PathToUtf8(entry.sourcePath) +
+                    ": the build has no record of the assets that this scene or prefab uses, so it cannot tell "
+                    "which terrain heightmap sources to ship. A build step that adds a scene or prefab to the "
+                    "build's assets must set the entry's dependencyEdges from AssetRegistry::RefreshDependencyEdges.";
+            return false;
+        }
+        for (const DepEdge& edge : *entry.dependencyEdges)
         {
             const std::string_view locator = edge.FieldLocator;
             if (edge.Target.IsNull() || locator.size() <= field.size() || !EndsWithIgnoreCase(locator, field))
@@ -128,7 +136,7 @@ FlatSet<GUID> CollectTerrainHeightmapTextures(const AssetManifest& manifest, con
                 heightmaps.Insert(edge.Target);
         }
     }
-    return heightmaps;
+    return true;
 }
 
 // The companion first, so a published parent always has its companion beside it.
@@ -153,18 +161,61 @@ TextureCookUsage WidenBoundUsages(unsigned boundUsages)
             usage = WidenTextureCookUsage(*usage, candidate);
     return usage.value_or(TextureCookUsage::Auto);
 }
+
+// The slots that bind one texture: one bit per usage, and the lowest cutoff of the Mask materials
+// that read it as opacity, so the result does not depend on the manifest order.
+struct BoundTexture
+{
+    unsigned Usages = 0;
+    std::optional<float> MaskCutoff;
+};
+
+// A texture in the manifest that a material map of a model in the manifest names: the slot it fills (empty for a
+// map that fills none) and whether the load reads its source.
+struct ModelTextureSlot
+{
+    GUID Texture;
+    std::string Slot;
+    bool ReadsSource = false;
+};
+
+// One row for each material map of a model in `manifest` that names a texture of `manifest`
+// (FbxImport::ListTextureFileUses). The import reads each model file again.
+std::vector<ModelTextureSlot> CollectModelTextureSlots(const AssetManifest& manifest, const AssetRegistry& registry)
+{
+    FlatSet<GUID> textures;
+    for (const auto& entry : manifest.entries)
+        if (entry.type == AssetType::Texture) textures.Insert(entry.guid);
+    std::vector<ModelTextureSlot> rows;
+    for (const auto& entry : manifest.entries)
+    {
+        if (entry.type != AssetType::Model) continue;
+        for (auto& use : FbxImport::ListTextureFileUses(entry.sourcePath))
+        {
+            if (use.OutsideProject) continue; // The load does not read a file outside the project.
+            const GUID guid = registry.ResolveGuid(registry.GetAssetGUID(use.Path));
+            if (!guid.IsNull() && textures.Contains(guid))
+                rows.push_back({guid, use.FillsSlot ? std::move(use.Map) : std::string{}, use.ReadsSource});
+        }
+    }
+    return rows;
+}
 }
 
-std::unordered_map<GUID, TextureCookUsage> CollectPackagedTextureUsages(
+FlatMap<GUID, PackagedTextureBinding> CollectPackagedTextureBindings(
     const fs::path& contentRoot, const AssetManifest& manifest, const AssetManager& manager)
 {
-    std::unordered_map<GUID, unsigned> bindings;
-    std::unordered_map<GUID, const AssetManifestEntry*> textures;
+    FlatMap<GUID, BoundTexture> bindings;
+    FlatMap<GUID, const AssetManifestEntry*> textures;
     for (const auto& entry : manifest.entries)
-        if (entry.type == AssetType::Texture && !entry.guid.IsNull()) textures.emplace(entry.guid, &entry);
+    {
+        if (entry.type != AssetType::Texture || entry.guid.IsNull()) continue;
+        const AssetManifestEntry*& first = textures.GetOrInsert(entry.guid);
+        if (!first) first = &entry;
+    }
     const auto findTexture = [&textures](const GUID& guid) -> const AssetManifestEntry* {
-        const auto found = textures.find(guid);
-        return found == textures.end() ? nullptr : found->second;
+        const auto* const* found = textures.Find(guid);
+        return found ? *found : nullptr;
     };
     for (const auto& entry : manifest.entries)
     {
@@ -182,9 +233,10 @@ std::unordered_map<GUID, TextureCookUsage> CollectPackagedTextureUsages(
         }
         if (!loaded)
         {
-            Logger::Log::Warning("Build: Cannot classify texture bindings from material '{}'", entry.outputPath.string());
+            Logger::Log::Warning("Build: Cannot classify texture bindings from material '{}'", PathToUtf8(entry.outputPath));
             continue;
         }
+        const std::optional<float> maskCutoff = material.GetDocument().MaskCutoff();
         for (const auto& [slot, reference] : material.GetDocument().textures)
         {
             if (reference.empty() || reference.starts_with("__embedded:")) continue;
@@ -206,21 +258,73 @@ std::unordered_map<GUID, TextureCookUsage> CollectPackagedTextureUsages(
             if (!texture || texture->type != AssetType::Texture)
             {
                 Logger::Log::Warning("Build: Unresolved texture binding '{}' in material '{}' slot '{}'", reference,
-                                     entry.outputPath.string(), slot);
+                                     PathToUtf8(entry.outputPath), slot);
                 continue;
             }
-            bindings[guid] |= 1u << static_cast<unsigned>(TextureCookUsageForMaterialSlot(HashStringId(slot)));
+            const StringId slotName = HashStringId(slot);
+            BoundTexture& bound = bindings.GetOrInsert(guid);
+            bound.Usages |= 1u << static_cast<unsigned>(TextureCookUsageForMaterialSlot(slotName));
+            if (maskCutoff && IsOpacityTextureSlot(slotName))
+                bound.MaskCutoff = std::min(bound.MaskCutoff.value_or(*maskCutoff), *maskCutoff);
         }
     }
-    std::unordered_map<GUID, TextureCookUsage> usages;
-    for (const auto& [guid, mask] : bindings)
-        usages[guid] = WidenBoundUsages(mask);
-    return usages;
+    // A model's own material slots classify the texture files that its importer reads. A map
+    // that fills no material slot (an FBX opacity map) adds no usage.
+    for (const auto& row : CollectModelTextureSlots(manifest, manager.GetRegistry()))
+    {
+        if (!row.Slot.empty())
+            bindings.GetOrInsert(row.Texture).Usages |=
+                1u << static_cast<unsigned>(TextureCookUsageForMaterialSlot(HashStringId(row.Slot)));
+    }
+    FlatMap<GUID, PackagedTextureBinding> result;
+    result.Reserve(bindings.Size());
+    for (const auto& [guid, bound] : bindings)
+        result.InsertOrAssign(guid, {WidenBoundUsages(bound.Usages), bound.MaskCutoff});
+    return result;
 }
 
-void StageTextureImportMetadata(const AssetRegistry& registry, const AssetManifestEntry& entry,
-                                TextureCookUsage materialUsage, AssetDatabase::AssetRecord& record)
+namespace
 {
+// Reads one staged metadata value, as ResolveTextureCookInputs's reader does.
+bool ReadStagedMetadata(const AssetDatabase::AssetRecord& record, const char* key, std::string& value)
+{
+    const auto found = record.kv.find(key);
+    if (found == record.kv.end())
+        return false;
+    value = found->second;
+    return true;
+}
+
+// Stores the Mask coverage default with the lowest cutoff of the stored default and the exported
+// Mask materials; drops a stored default that no exported Mask material reads.
+void StageMaskedTextureCoverage(const AssetManifestEntry& entry, const PackagedTextureBinding& binding,
+                                AssetDatabase::AssetRecord& record)
+{
+    if (!binding.MaskCutoff)
+    {
+        const auto stored = record.kv.find(kTextureAlphaCoverageMetaKey);
+        if (stored != record.kv.end() && stored->second == kTextureAlphaCoverageDefault)
+        {
+            record.kv.erase(stored);
+            record.kv.erase(kTextureAlphaCutoffMetaKey);
+        }
+        return;
+    }
+    const std::optional<float> cutoff = MaskedTextureCoverageCutoff(
+        LowerCaseExtension(entry.outputPath),
+        [&record](const char* key, std::string& value) { return ReadStagedMetadata(record, key, value); },
+        *binding.MaskCutoff);
+    if (!cutoff)
+        return;
+    record.kv[kTextureAlphaCoverageMetaKey] = kTextureAlphaCoverageDefault;
+    record.kv[kTextureAlphaCutoffMetaKey] = TextureAlphaCutoffMetaValue(*cutoff);
+}
+} // namespace
+
+void StageTextureImportMetadata(const AssetRegistry& registry, const AssetManifestEntry& entry,
+                                const PackagedTextureBinding& binding, AssetDatabase::AssetRecord& record)
+{
+    TextureCookUsage materialUsage = binding.Usage;
     std::string value;
     for (const auto& key : kRuntimeAssetMetadataKeys)
         if (key.Type == AssetType::Texture && registry.TryGetMetaValue(entry.sourcePath, key.Name, value))
@@ -239,6 +343,9 @@ void StageTextureImportMetadata(const AssetRegistry& registry, const AssetManife
     const bool explicitColor = color != record.kv.end() && ParseTextureColorSpaceMeta(color->second, authoredColor);
     if (!explicitColor && IsLinearTextureUsage(materialUsage))
         record.kv[kTextureColorSpaceMetaKey] = TextureColorSpaceMetaValue(TextureColorSpace::Linear);
+    // The coverage default follows the editor's rule: only where the source infers import settings.
+    if (registry.GetDerivedArtifactPolicy(entry.guid).InfersTextureImportSettings)
+        StageMaskedTextureCoverage(entry, binding, record);
 }
 
 bool StagePackagedTextureCooks(const fs::path& contentRoot,
@@ -253,25 +360,30 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
     stats = {};
     error.clear();
     const auto cancelled = [&] { return cancelRequested && cancelRequested(); };
-    std::map<fs::path, std::unique_ptr<AssetDatabase::AssetStore_TextJsonl>> stores;
-    std::unordered_set<std::string> staged;
+    FlatMap<fs::path, std::unique_ptr<AssetDatabase::AssetStore_TextJsonl>> stores;
+    FlatSet<std::string> staged;
     std::vector<fs::path> replacedSources;
-    const FlatSet<GUID> terrainHeightmaps = CollectTerrainHeightmapTextures(manifest, sourceRegistry);
+    FlatSet<GUID> terrainHeightmaps;
+    if (!CollectTerrainHeightmapTextures(manifest, terrainHeightmaps, error))
+        return false;
+    // An FBX model loads its textures as payloads. The sources of the files it decodes (alpha merge inputs) and of
+    // the files it finds only by a directory search, which reads the disk, ship beside the payload.
+    FlatSet<GUID> modelReadSources;
+    for (const auto& row : CollectModelTextureSlots(manifest, sourceRegistry))
+        if (row.ReadsSource) modelReadSources.Insert(row.Texture);
     try
     {
         for (const auto& entry : manifest.entries)
         {
             if (cancelled()) { error = kTextureCookCancelledError; return false; }
-            std::string extension = entry.outputPath.extension().string();
-            std::transform(extension.begin(), extension.end(), extension.begin(),
-                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const std::string extension = LowerCaseExtension(entry.outputPath);
             if (!IsTextureCookSourceExtension(extension))
                 continue; // DDS/KTX/SVG retain their existing native loading paths.
             if (entry.type != AssetType::Texture || entry.guid.IsNull())
             {
                 ++stats.SkippedTextures;
                 Logger::Log::Warning("Build: Texture '{}' has no registered texture identity; shipping raw pixels without a prebuilt cook",
-                                     entry.outputPath.string());
+                                     PathToUtf8(entry.outputPath));
                 continue;
             }
 
@@ -279,7 +391,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
                 entry.sourceAlias != kAssetSourceAliasProject && entry.sourceAlias != kAssetSourceAliasEditor;
             const fs::path mountRoot = package ? contentRoot / "Packages" / entry.sourceAlias : contentRoot;
             const fs::path assetRoot = mountRoot / "Assets";
-            auto& store = stores[mountRoot];
+            auto& store = stores.GetOrInsert(mountRoot);
             if (!store)
             {
                 store = std::make_unique<AssetDatabase::AssetStore_TextJsonl>(manifestParsePool);
@@ -289,13 +401,13 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
             AssetDatabase::AssetRecord record;
             if (!store->TryGetAsset(entry.guid, record))
             {
-                error = "Texture missing from staged asset manifest: " + entry.outputPath.string();
+                error = "Texture missing from staged asset manifest: " + PathToUtf8(entry.outputPath);
                 return false;
             }
             const fs::path source = (assetRoot / record.path).lexically_normal();
             if (source != (contentRoot / entry.outputPath).lexically_normal())
             {
-                error = "Texture manifest path disagrees with staged asset: " + entry.outputPath.string();
+                error = "Texture manifest path disagrees with staged asset: " + PathToUtf8(entry.outputPath);
                 return false;
             }
             TextureCookInputs inputs;
@@ -307,7 +419,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
                     return true;
                 }, inputs, error))
             {
-                error = "Invalid texture import policy for '" + entry.outputPath.string() + "': " + error;
+                error = "Invalid texture import policy for '" + PathToUtf8(entry.outputPath) + "': " + error;
                 return false;
             }
             // No material binds an unclassified texture, so a reader can open its source by path
@@ -318,7 +430,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
             {
                 ++stats.UnclassifiedTextures;
                 Logger::Log::Warning("Build: Texture '{}' has unresolved or conflicting material usage; Auto keeps uncompressed pixels. Set per-texture Usage or Compression to override",
-                                     entry.outputPath.string());
+                                     PathToUtf8(entry.outputPath));
             }
             const bool hdr = extension == ".hdr";
             // One form per texture: every target this export serves samples BC (Windows,
@@ -332,7 +444,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
             ByteBuffer sourceBytes;
             if (!ReadFileBytesShared(source, sourceBytes) || sourceBytes.Size() == 0)
             {
-                error = "Could not read staged texture: " + source.string();
+                error = "Could not read staged texture: " + PathToUtf8(source);
                 return false;
             }
             const uint64 sourceHash = ComputeTextureCookSourceHash(sourceBytes.Data(), sourceBytes.Size());
@@ -349,7 +461,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
             // side encodes a texture the other already has. A mount the editor does not cook
             // into (a mounted package) is only read. Creation permission must not choose a path.
             const auto destination = mountRoot / AssetDatabase::kTextureCacheDirectoryName / filename;
-            if (staged.insert(destination.generic_string()).second)
+            if (staged.Insert(PathToUtf8(destination)))
             {
                 const auto cacheRoot = sourceRegistry.TryGetCacheRoot(entry.guid);
                 const bool sourceCooks = cacheRoot && sourceRegistry.GetDerivedArtifactPolicy(entry.guid).CooksOnMiss;
@@ -366,15 +478,15 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
                         ReadArtifactPair(sourceCacheFile, withCompanion, output, inputs, hdr, cooked, companion);
                 if (!reused)
                 {
-                    Logger::Log::Info("Build: Baking texture '{}' ({})", entry.outputPath.string(), filename);
+                    Logger::Log::Info("Build: Baking texture '{}' ({})", PathToUtf8(entry.outputPath), filename);
                     std::vector<uint8> encoded;
                     std::vector<uint8> encodedCompanion;
-                    if (!CookTexture(sourceBytes.Data(), sourceBytes.Size(), source.string(), extension,
+                    if (!CookTexture(sourceBytes.Data(), sourceBytes.Size(), PathToUtf8(source), extension,
                                      inputs, output, encoded, error, cancelRequested,
                                      encodeWorkers, &encodedCompanion))
                     {
                         if (error != kTextureCookCancelledError)
-                            error = "Texture bake failed for '" + entry.outputPath.string() + "': " + error;
+                            error = "Texture bake failed for '" + PathToUtf8(entry.outputPath) + "': " + error;
                         return false;
                     }
                     cooked = ByteBuffer::CopyOf(encoded);
@@ -382,7 +494,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
                     if (!ValidArtifact(cooked, output, inputs, hdr) ||
                         (withCompanion && !ValidVarianceCompanion(companion)))
                     {
-                        error = "Cooked texture failed validation: " + entry.outputPath.string();
+                        error = "Cooked texture failed validation: " + PathToUtf8(entry.outputPath);
                         return false;
                     }
                 }
@@ -398,7 +510,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
                         RemoveSupersededTextureCookArtifacts(sourceCacheFile, entry.guid, output);
                     else
                         Logger::Log::Warning("Build: {}; the editor cooks '{}' again on its next load",
-                                             cacheError, entry.outputPath.string());
+                                             cacheError, PathToUtf8(entry.outputPath));
                 }
                 ++stats.Artifacts;
                 stats.ReusedArtifacts += reused ? 1 : 0;
@@ -406,7 +518,7 @@ bool StagePackagedTextureCooks(const fs::path& contentRoot,
             }
             if (!store->UpsertAsset(record, &error))
                 return false;
-            if (!unclassified && !terrainHeightmaps.Contains(entry.guid))
+            if (!unclassified && !terrainHeightmaps.Contains(entry.guid) && !modelReadSources.Contains(entry.guid))
                 replacedSources.push_back(source);
         }
         if (cancelled()) { error = kTextureCookCancelledError; return false; }

@@ -391,6 +391,7 @@ function(ge_stage_runtime_dependencies target_name)
         "set(GE_RUNTIME_DEPS_DEST_DIR \"${_ge_dest_dir}\")\n"
         "set(GE_RUNTIME_DEPS_SEARCH_DIRS \"${_ge_search_dirs}\")\n"
         "set(GE_RUNTIME_DEPS_VERBOSE OFF)\n"
+        "set(GE_RUNTIME_DEPS_LOCK_DIR \"${_ge_stage_dir}\")\n"
         "include(\"${CMAKE_SOURCE_DIR}/cmake/StageRuntimeDependencies.cmake\")\n"
   )
   file(GENERATE
@@ -480,5 +481,87 @@ function(ge_stage_test_asset target_name source relative_dest)
   set_target_properties(${_ge_stage_target} PROPERTIES
     FOLDER "Staging"
     GE_STAGE_SOURCE "${source}")
+  add_dependencies(${target_name} ${_ge_stage_target})
+endfunction()
+
+# Stage one source directory as a pruned mirror at relative_dest under a target's
+# runtime layout directory; every target sharing that destination must stage through
+# this helper. Runs on every build; the first build without a manifest clears relative_dest once.
+function(ge_stage_test_directory target_name source_dir relative_dest)
+  if(NOT TARGET ${target_name})
+    message(FATAL_ERROR "ge_stage_test_directory: target not found: ${target_name}")
+  endif()
+  if("${source_dir}" STREQUAL "")
+    message(FATAL_ERROR "ge_stage_test_directory: source_dir must not be empty")
+  endif()
+  get_filename_component(_ge_source_abs "${source_dir}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(NOT IS_DIRECTORY "${_ge_source_abs}")
+    message(FATAL_ERROR "ge_stage_test_directory: source directory not found: ${source_dir}")
+  endif()
+  get_target_property(_ge_layout_dir ${target_name} GE_RUNTIME_LAYOUT_DIR)
+  if(NOT _ge_layout_dir)
+    message(FATAL_ERROR
+      "ge_stage_test_directory: ${target_name} has no runtime layout directory; call ge_set_output_* first")
+  endif()
+  get_target_property(_ge_is_bundle ${target_name} MACOSX_BUNDLE)
+  if(_ge_is_bundle)
+    message(FATAL_ERROR
+      "ge_stage_test_directory: ${target_name} is an app bundle; stage its resources with the bundle's own rules")
+  endif()
+  get_target_property(_ge_layout_out_dir ${target_name} GE_RUNTIME_LAYOUT_OUTPUT_DIR)
+
+  if("${relative_dest}" STREQUAL "")
+    message(FATAL_ERROR
+      "ge_stage_test_directory: relative_dest must not be empty; pass a subdirectory path under the target's runtime layout directory")
+  endif()
+  if(IS_ABSOLUTE "${relative_dest}"
+     OR "${relative_dest}" MATCHES "^[/\\\\]"
+     OR "${relative_dest}" MATCHES "^[A-Za-z]:")
+    message(FATAL_ERROR
+      "ge_stage_test_directory: relative_dest must be a relative path under the target's runtime layout directory, got '${relative_dest}'; remove the leading root or drive prefix")
+  endif()
+  string(REPLACE "\\" "/" _ge_rel_dest "${relative_dest}")
+  string(REGEX REPLACE "/+" "/" _ge_rel_dest "${_ge_rel_dest}")
+  string(REGEX REPLACE "/+$" "" _ge_rel_dest "${_ge_rel_dest}")
+  if(_ge_rel_dest STREQUAL "" OR _ge_rel_dest MATCHES "(^|/)\\.\\.?(/|$)")
+    message(FATAL_ERROR
+      "ge_stage_test_directory: relative_dest must not contain '.' or '..' segments, got '${relative_dest}'; pass a normalized relative subdirectory path")
+  endif()
+
+  string(MAKE_C_IDENTIFIER "${_ge_layout_dir}/${_ge_rel_dest}" _ge_dest_key)
+  set(_ge_stage_target "StageTestDir_${_ge_dest_key}")
+
+  if(TARGET ${_ge_stage_target})
+    get_target_property(_ge_recorded_source ${_ge_stage_target} GE_STAGE_SOURCE)
+    if(NOT _ge_recorded_source STREQUAL _ge_source_abs)
+      message(FATAL_ERROR
+        "ge_stage_test_directory: ${_ge_layout_dir}/${_ge_rel_dest} is already staged from ${_ge_recorded_source}; "
+        "${target_name} asked for ${_ge_source_abs}")
+    endif()
+    add_dependencies(${target_name} ${_ge_stage_target})
+    return()
+  endif()
+
+  set(_ge_dest "${_ge_layout_out_dir}/${_ge_rel_dest}")
+  set(_ge_prune_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PruneStagedMirrorOrphans.cmake")
+  if(CMAKE_CONFIGURATION_TYPES OR CMAKE_BUILD_TYPE)
+    set(_ge_manifest_dir "${CMAKE_BINARY_DIR}/stage-stamps/$<CONFIG>/mirror-manifests")
+  else()
+    set(_ge_manifest_dir "${CMAKE_BINARY_DIR}/stage-stamps/mirror-manifests")
+  endif()
+
+  add_custom_target(${_ge_stage_target}
+    COMMAND "${CMAKE_COMMAND}"
+      "-DSRC=${_ge_source_abs}"
+      "-DDST=${_ge_dest}"
+      "-DMANIFEST_DIR=${_ge_manifest_dir}"
+      "-DSTAGE_EXCLUSIVE=ON"
+      -P "${_ge_prune_script}"
+    COMMENT "Staging test directory ${_ge_layout_dir}/${_ge_rel_dest}"
+    VERBATIM
+  )
+  set_target_properties(${_ge_stage_target} PROPERTIES
+    FOLDER "Staging"
+    GE_STAGE_SOURCE "${_ge_source_abs}")
   add_dependencies(${target_name} ${_ge_stage_target})
 endfunction()

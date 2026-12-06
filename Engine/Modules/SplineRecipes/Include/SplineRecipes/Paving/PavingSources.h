@@ -5,6 +5,7 @@
 #include "ECS/ECS.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/WorldPosition.h"
 #include "SplineRecipes/Paving/PavingPlan.h"
 #include "SplineRecipes/Paving/PavingStatus.h"
 #include "SplineRecipes/SplineRebuildGate.h"
@@ -24,7 +25,7 @@ namespace GameEngine::SplineRecipes
 // A spline the paving reads, as the rebuild gate observes it.
 struct PavingSplineObservation
 {
-    uint32 Entity = 0;
+    ECS::EntityHandle Entity{};
     SplineObservedInputs Spline{};
     // The strip it sweeps (SplineExtrude), if any: the top of the strip sets the road's width.
     std::optional<Components::SplineExtrude> Strip;
@@ -38,7 +39,8 @@ struct PavingCandidate
     ECS::EntityHandle Entity{};
     Components::SplinePaving Authored{};
     Components::SplinePaving Recipe{};
-    Mathematics::Matrix4x4 WorldMatrix;
+    // Its placement in the build frame of its group (PavingGroup::Anchor).
+    Mathematics::Matrix4x4 FrameMatrix;
     // The junctions it does not pave and the members that are gone, in the words the author reads,
     // each stating the fix.
     std::vector<std::string> Notices;
@@ -47,23 +49,40 @@ struct PavingCandidate
     std::vector<PavingJunctionStatus> Junctions;
 };
 
-// Every paving of a world with its source for the plan, in entity order.
+// The pavings that can meet, which the plan joins: one build frame for all of them. Pavings whose ground can
+// overlap (an Area's outline, and each junction it paves out to kPavedArmReachMeters, widened by the widest road arm
+// there, the curb and the mouth) are in one group, and every group whose anchor is the origin is one group.
+struct PavingGroup
+{
+    // On each axis 0 when a member's WorldPosition::FrameAnchor is 0 there, so a paving within
+    // kNearOriginFrameMeters of the origin keeps its 32-bit world values; else the FrameAnchor of the center of
+    // the members' ground.
+    Mathematics::WorldPosition Anchor{};
+    // Its candidates and sources: PavingWorld::Candidates and Sources from First, Count of each.
+    uint32 First = 0;
+    uint32 Count = 0;
+    // The rank keys of every road a junction arm of the group reads, each once; read at Full depth only.
+    std::vector<PavingRank> RoadRanks;
+    // The highest point of every spline the group read, in meters in its frame: a conform ray starts above it.
+    float32 CeilingY = 0.0f;
+    // The bounds of every spline the group read, in its frame: the ground a rebuild reads lies in them.
+    Mathematics::AABB Bounds = Mathematics::AABB::Empty();
+};
+
+// Every paving of a world with its source for the plan, group by group; in a group, in the order the world
+// gives them. Every position of a group's candidates and sources is in the build frame of its anchor.
 struct PavingWorld
 {
+    // Ordered by the first paving of each.
+    std::vector<PavingGroup> Groups;
     std::vector<PavingCandidate> Candidates;
     std::vector<PavingSource> Sources;
     // Every spline a source read (its own, the roads of its junctions, its Exclude members), by
-    // entity id, each once: what a rebuild depends on besides the recipes and the ground.
+    // entity, each once: what a rebuild depends on besides the recipes and the ground.
     std::vector<PavingSplineObservation> Splines;
-    // The rank keys of every road a junction arm reads, each once; read at Full depth only.
-    std::vector<PavingRank> RoadRanks;
     // Every junction a source read, as (id << 8) | (kind << 1) | split level, in reading order: a
     // junction gained, lost or split changes it.
     std::vector<uint64> Junctions;
-    // The highest point of every spline read, in world meters: a conform ray starts above it.
-    float32 CeilingY = 0.0f;
-    // The world bounds of every spline read: the ground a rebuild reads lies in them.
-    Mathematics::AABB Bounds = Mathematics::AABB::Empty();
 };
 
 // How much GatherPavings reads.
@@ -75,7 +94,7 @@ enum class PavingGatherDepth : uint8
     Full,
 };
 
-// The pavings on network members (SplineNetworkMember) of `world`: on an Area, its outline and
+// The pavings on network members (SplineNetworkMember) of `world`, in groups that can meet: on an Area, its outline and
 // the arms of every road that enters it; on a Road, the arms of every road that crosses it or ends
 // on it. A junction whose heights differ (SplineNode::IsSplitLevel) is not paved and is reported,
 // except a road that enters an area that grades its ground: the ground meets the road at its height.

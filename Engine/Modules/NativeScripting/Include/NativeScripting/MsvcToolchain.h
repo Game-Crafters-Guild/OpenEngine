@@ -4,9 +4,9 @@
 // captured MSVC environment so warm rebuilds avoid re-running vcvars.
 //
 // Windows: locates a Ninja executable (PATH → Visual Studio bundled → none) and captures
-// the MSVC environment from vcvars64.bat once into a cached .bat, so the Ninja build can
-// prepend it (cl.exe needs INCLUDE/LIB/PATH). Other platforms: Ninja-on-PATH only (the
-// compiler environment is ambient), no env batch.
+// the MSVC environment from vcvars64.bat once into a cached .bat, whose variables the build
+// and the NativeAOT publish read as environment edits (cl.exe needs INCLUDE/LIB/PATH).
+// Other platforms: Ninja-on-PATH only (the compiler environment is ambient), no env batch.
 //
 // Warmed ASYNCHRONOUSLY at manager init (vswhere + vcvars take a couple seconds), so it is
 // ready before the first user build. Until it is ready — or if no Ninja / MSVC env is
@@ -17,8 +17,10 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "JobSystem/TaskHandle.h"
+#include "Platform/Process.h" // EnvironmentEdit
 
 namespace JobSystem
 {
@@ -45,6 +47,12 @@ public:
     // True once detection completed AND a usable Ninja (+ MSVC env on Windows) was found.
     bool NinjaReady() const { return m_NinjaReady.load(std::memory_order_acquire); }
 
+    // True when no detection runs: it completed (found or not), or none started. Does not wait.
+    bool DetectionFinished() const
+    {
+        return !m_WarmStarted.load(std::memory_order_acquire) || m_DetectionComplete.load(std::memory_order_acquire);
+    }
+
     // Block (on a build job, never the UI thread) until the one-time async detection
     // finishes, up to `timeout`. Returns NinjaReady(). If no warm was started (no job system,
     // e.g. tests) it returns immediately. This closes the startup race where the first user
@@ -59,6 +67,10 @@ public:
 
     std::filesystem::path NinjaExe() const;
     std::filesystem::path EnvBatch() const; // empty on non-Windows
+
+    // The edits that give a child process the captured MSVC environment, read from EnvBatch() as the native script
+    // build reads them (ReadEnvBatchEdits). Empty on non-Windows and before a capture.
+    std::vector<Platform::EnvironmentEdit> CompilerEnvironment() const;
 
 private:
     void Detect(std::filesystem::path cacheDir); // the "MSVC detection" job; on POSIX without a job system, the caller's thread

@@ -127,7 +127,7 @@ struct SplinePaving
     return paving.GroundAuthority == SplineGroundAuthority::Auto ? SplineGroundAuthority::Owns : paving.GroundAuthority;
 }
 
-static_assert(sizeof(SplinePavingMember) == 8, "SplinePavingMember is a 4-byte handle and a mode, padded");
+static_assert(sizeof(SplinePavingMember) == 12, "SplinePavingMember is an 8-byte handle and a mode, padded");
 static_assert(std::is_trivially_copyable_v<SplinePaving>, "SplinePaving must be trivially copyable for ECS storage");
 static_assert(std::is_standard_layout_v<SplinePaving>, "SplinePaving must be standard layout for ECS storage");
 

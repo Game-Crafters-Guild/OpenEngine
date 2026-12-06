@@ -270,7 +270,7 @@ void Foldout::OnEvent(UIEvent& e)
 
     if (e.Id == kEventMouseCancel)
     {
-        // Press abandoned (pointer left the surface): disarm without toggling.
+        // Press ended without a release: disarm without toggling.
         if (m_Header)
             m_Header->RemoveClass("pressed");
         m_Armed = false;

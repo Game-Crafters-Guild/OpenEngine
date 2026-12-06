@@ -6,6 +6,7 @@
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 
+#include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 
 #include <GLFW/glfw3.h>
@@ -20,6 +21,7 @@
 #include "Rendering/Passes/SRGBEncodePass.h"
 #include <span>
 
+#include "Mathematics/Angle.h"
 #include "Mathematics/MatrixOps.h"
 #include "Rendering/Camera/CameraTypes.h"
 
@@ -45,10 +47,11 @@
 #include "PhysicsECS/Components/PhysicsColliderOwner.h"
 #include "PhysicsECS/Components/SphereColliderShape.h"
 
+#include "Types/Fnv1a.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -61,25 +64,6 @@ struct AppState
     bool quitRequested = false;
     bool resetRequested = false;
 };
-
-static uint32_t HashU32(uint32_t x)
-{
-    // Small avalanching hash (good enough for demo jitter).
-    x ^= x >> 16;
-    x *= 0x7feb352dU;
-    x ^= x >> 15;
-    x *= 0x846ca68bU;
-    x ^= x >> 16;
-    return x;
-}
-
-static float RandSigned01(uint32_t seed)
-{
-    // [-1, +1]
-    const uint32_t h = HashU32(seed);
-    const float t = static_cast<float>(h & 0x00FFFFFFu) / static_cast<float>(0x00FFFFFFu);
-    return (t * 2.0f) - 1.0f;
-}
 
 static void LogLowestSphere(const char* tag,
                             GameEngine::ECS::World& world,
@@ -103,7 +87,7 @@ static void LogLowestSphere(const char* tag,
         if (!t || !pb)
             continue;
 
-        const float yLocal = t->GetPosition().y;
+        const float yLocal = static_cast<float>(t->GetPosition().Y);
         if (yLocal < minLocalY)
         {
             minLocalY = yLocal;
@@ -119,7 +103,7 @@ static void LogLowestSphere(const char* tag,
 
     if (minE.IsValid() && std::isfinite(minLocalY))
     {
-        Logger::Log::Info("[Demo] {} lowest sphere entity={} localMinY={} physMinY={}", tag, minE.id, minLocalY, minPhysY);
+        Logger::Log::Info("[Demo] {} lowest sphere entity={} localMinY={} physMinY={}", tag, minE.ToString(), minLocalY, minPhysY);
     }
 }
 
@@ -144,11 +128,10 @@ static GroundEntities CreateGround(GameEngine::ECS::World& world)
     // NOTE: Physics also uses a box; we align the top face at y = 0.
     constexpr float kThickness = 0.2f;
     Mathematics::Vector3 p{0.0f, -kThickness * 0.5f, 0.0f};
-    // Use identity rotation. (Previously we rotated 180° around X, but that
-    // flips child transforms in the hierarchy and makes demo authoring confusing.)
+    // Identity rotation: a rotated ground flips the child transforms.
     Mathematics::Quaternion r{};
     Mathematics::Vector3 s{50.0f, kThickness, 50.0f};
-    Transform t = Transform::FromTRS(p, r, s);
+    Transform t = Transform::FromTRS(Mathematics::WorldPosition::FromVector3(p), r, s);
     world.AddComponentImmediate(e, t);
 
     MeshRenderer mr{};
@@ -210,7 +193,7 @@ static GroundEntities CreateGround(GameEngine::ECS::World& world)
         const float lsy = kWorldPostSY / s.y;
         const float lsz = kWorldPostSZ / s.z;
 
-        Transform local = Transform::FromTRS(Mathematics::Vector3{lx, ly, lz}, Mathematics::Quaternion{}, Mathematics::Vector3{lsx, lsy, lsz});
+        Transform local = Transform::FromTRS(Mathematics::WorldPosition::FromVector3(Mathematics::Vector3{lx, ly, lz}), Mathematics::Quaternion{}, Mathematics::Vector3{lsx, lsy, lsz});
         world.AddComponentImmediate(c, local);
 
         // Visualize the post (otherwise it's physics-only and you won't see it).
@@ -250,6 +233,7 @@ static std::vector<GameEngine::ECS::EntityHandle> CreateSpheres(GameEngine::ECS:
     const float spacing = 1.25f;
     const float startY = 10.0f;
     const float radius = 0.5f;
+    constexpr uint64 kJitterSeed = 0x9E3779B9u;
 
     for (int z = 0; z < countZ; ++z)
     {
@@ -264,7 +248,7 @@ static std::vector<GameEngine::ECS::EntityHandle> CreateSpheres(GameEngine::ECS:
             Mathematics::Vector3 p{fx, startY + z * 0.25f, fz};
             Mathematics::Quaternion r{};
             Mathematics::Vector3 s{1.0f, 1.0f, 1.0f};
-            Transform t = Transform::FromTRS(p, r, s);
+            Transform t = Transform::FromTRS(Mathematics::WorldPosition::FromVector3(p), r, s);
             world.AddComponentImmediate(e, t);
 
             MeshRenderer mr{};
@@ -276,16 +260,16 @@ static std::vector<GameEngine::ECS::EntityHandle> CreateSpheres(GameEngine::ECS:
             pb.motionType = GameEngine::Physics::MotionType::Dynamic;
             pb.mass = 1.0f;
             pb.startAwake = true;
-        pb.material.friction = 0.7f;
-        pb.material.restitution = 0.6f; // ~5x bounce vs prior 0.1
+            pb.material.friction = 0.7f;
+            pb.material.restitution = 0.6f;
 
             pb.continuousCollision = true;
 
             // Deterministic "noise": a touch of sideways speed + spin so spheres
             // don't bounce perfectly straight up and will roll in varied directions.
-            const uint32_t seed = (static_cast<uint32_t>(x) * 73856093u) ^ (static_cast<uint32_t>(z) * 19349663u) ^ 0x9e3779b9u;
-            const float rx = RandSigned01(seed ^ 0xA2C2A2C2u);
-            const float rz = RandSigned01(seed ^ 0xC3D3C3D3u);
+            const uint64 sphereIndex = static_cast<uint64>(z) * static_cast<uint64>(countX) + static_cast<uint64>(x);
+            const float rx = Hashing::UnitDraw(kJitterSeed, sphereIndex, 0, 0) * 2.0f - 1.0f;
+            const float rz = Hashing::UnitDraw(kJitterSeed, sphereIndex, 0, 1) * 2.0f - 1.0f;
             pb.linearVelocityX = rx * 0.35f;
             pb.linearVelocityZ = rz * 0.35f;
             pb.angularVelocityX = rz * 18.0f;
@@ -370,17 +354,14 @@ int main()
 
     glfwSetErrorCallback([](int code, const char* desc)
                          { Logger::Log::Error("[GLFW] {}: {}", code, (desc ? desc : "")); });
-    if (glfwInit() != GLFW_TRUE)
-    {
-        Logger::Log::Error("glfwInit() failed");
+    if (!Platform::Window::Initialize())
         return 1;
-    }
 
     Platform::Window window;
     if (!window.Create({.Title = "Physics Falling Spheres Demo (R = Reset, Esc = Quit)", .Width = 1280, .Height = 720}))
     {
         Logger::Log::Error("Failed to create window");
-        glfwTerminate();
+        Platform::Window::Terminate();
         return 1;
     }
     window.Show();
@@ -392,9 +373,7 @@ int main()
     // surface here.
     window.SetKeyHandler([&](int key, int action, int /*mods*/)
                          {
-                             // GLFW action: 1 = press, 2 = repeat, 0 = release
-                             const bool pressed = (action == 1);
-                             if (!pressed)
+                             if (action != GameEngine::Input::kKeyActionPress)
                                  return;
                              if (key == GameEngine::Input::kKeyCode_Escape)
                                  state.quitRequested = true;
@@ -451,7 +430,7 @@ int main()
     // Physics world instance
     Physics::PhysicsWorldSettings physCfg{};
     physCfg.gravity = Physics::Vector3(0.0f, -9.81f, 0.0f);
-    PhysicsECS::PhysicsWorldService::Initialize(physCfg);
+    PhysicsECS::PhysicsWorldService::Initialize(physCfg, nullptr);
 
     // Scene content
     GroundEntities groundEnts = CreateGround(world);
@@ -550,7 +529,7 @@ int main()
         const Mathematics::Matrix4x4 view = Mathematics::MakeLookAtLH(eye, at, up);
         constexpr Rendering::CameraRanges kCameraRanges{0.1f, 200.0f};
         const Mathematics::Matrix4x4 proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(
-            60.0f * (3.14159265358979323846f / 180.0f), aspect, kCameraRanges.Near, kCameraRanges.CullingRange);
+            Mathematics::ToRadians(60.0f), aspect, kCameraRanges.Near, kCameraRanges.CullingRange);
         const Mathematics::Matrix4x4 viewProj = proj * view;
 
         Rendering::CameraData cd{};
@@ -624,7 +603,7 @@ int main()
                 const auto* mg = world.GetComponent<GameEngine::Components::MeshGPUData>(groundEnts.post);
                 const uint32 inst = mg ? mg->instanceIndex : 0xFFFFFFFFu;
                 Logger::Log::Info("[Demo] Post entity={} worldPos=({}, {}, {}) instanceIndex={}",
-                                  groundEnts.post.id,
+                                  groundEnts.post.ToString(),
                                   wx,
                                   wy,
                                   wz,
@@ -632,7 +611,7 @@ int main()
             }
             else
             {
-                Logger::Log::Warning("[Demo] Post entity={} missing WorldTransform", groundEnts.post.id);
+                Logger::Log::Warning("[Demo] Post entity={} missing WorldTransform", groundEnts.post.ToString());
             }
         }
 
@@ -700,7 +679,7 @@ int main()
     PhysicsECS::PhysicsWorldService::Shutdown();
     renderCtx.Shutdown();
     window.Destroy();
-    glfwTerminate();
+    Platform::Window::Terminate();
     return 0;
 }
 

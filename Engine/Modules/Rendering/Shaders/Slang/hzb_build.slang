@@ -13,7 +13,12 @@ module hzb_build;
 
 import ge_types;
 
+// HZB_BUILD_FROM_DEPTH: the mip-0 build samples the view depth, which has no storage usage.
+#ifdef HZB_BUILD_FROM_DEPTH
+[[vk::binding(0, 0)]] Sampler2D<float> uSrc;
+#else
 [[vk::binding(0, 0)]] [format("r32f")] RTexture2DFloat uSrc;
+#endif
 [[vk::binding(1, 0)]] [format("r32f")] WTexture2DFloat uDst;
 
 struct HzbPC
@@ -30,7 +35,11 @@ HzbPC pc;
 
 float LoadClamped(int2 c, int2 maxCoord)
 {
+#ifdef HZB_BUILD_FROM_DEPTH
+    return uSrc.Load(int3(clamp(c, int2(0), maxCoord), 0));
+#else
     return uSrc.Load(clamp(c, int2(0), maxCoord));
+#endif
 }
 
 [shader("compute")]

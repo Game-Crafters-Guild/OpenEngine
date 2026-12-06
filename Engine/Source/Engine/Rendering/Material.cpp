@@ -6,6 +6,7 @@
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
+#include "Types/FlatSet.h"
 
 #include <atomic>
 #include <algorithm>
@@ -184,12 +185,15 @@ void Material::SetTexture(StringId name, Rendering::TextureHandle tex)
     // Same-value early-out: per-frame rebinds (video textures re-asserting
     // their override, document re-application) must not dirty UBO slots or
     // bust the PackMaterialSSBO skip.
-    auto [it, inserted] = m_Textures.try_emplace(name, tex);
-    if (!inserted)
+    if (Rendering::TextureHandle* bound = m_Textures.Find(name))
     {
-        if (it->second == tex && m_AwaitedTextureSlots == awaitedBefore)
+        if (*bound == tex && m_AwaitedTextureSlots == awaitedBefore)
             return;
-        it->second = tex;
+        *bound = tex;
+    }
+    else
+    {
+        m_Textures.InsertOrAssign(name, tex);
     }
     MarkDirty();
 }
@@ -202,9 +206,9 @@ void Material::MarkTextureAwaited(StringId name)
     //
     // The slot keeps an entry in the binding map, empty while it waits: the
     // hot-reload sweep finds the slots to revert there (GetTextureBindings).
-    const auto [it, inserted] = m_Textures.try_emplace(name, Rendering::TextureHandle{});
-    bool changed = inserted || it->second.IsValid();
-    it->second = Rendering::TextureHandle{};
+    const Rendering::TextureHandle* bound = m_Textures.Find(name);
+    bool changed = !bound || bound->IsValid();
+    m_Textures.InsertOrAssign(name, Rendering::TextureHandle{});
     if (const uint32_t ordinal = ResolveTextureSlotOrdinal(name); ordinal < kTextureSlotArraySize)
     {
         const uint32_t bit = 1u << ordinal;
@@ -237,8 +241,8 @@ SlotDefaultTexture Material::GetAwaitedTextureDefault(uint32_t slotOrdinal) cons
 
 Rendering::TextureHandle Material::GetTexture(StringId name) const
 {
-    auto it = m_Textures.find(name);
-    return (it != m_Textures.end()) ? it->second : Rendering::TextureHandle{};
+    const Rendering::TextureHandle* bound = m_Textures.Find(name);
+    return bound ? *bound : Rendering::TextureHandle{};
 }
 
 Rendering::TextureHandle Material::GetTextureForSlot(uint32_t slotOrdinal) const
@@ -264,9 +268,9 @@ uint32_t Material::ResolveTextureSlotOrdinal(StringId name) const
     // on the standard surface ordinal 6 is heightMap, and the ladder would route a
     // stale roughnessMap key onto it. Legacy surfaces have an empty map and fall
     // through to TextureSlotFromName.
-    if (auto it = m_UserTextureSlotMap.find(name); it != m_UserTextureSlotMap.end())
-        return it->second;
-    if (!m_UserTextureSlotMap.empty())
+    if (const uint8_t* ordinal = m_UserTextureSlotMap.Find(name))
+        return *ordinal;
+    if (!m_UserTextureSlotMap.Empty())
         return kTextureSlotArraySize;
     const TextureSlot slot = TextureSlotFromName(name);
     return (slot == TextureSlot::kCount) ? kTextureSlotArraySize : static_cast<uint32_t>(slot);
@@ -283,7 +287,7 @@ void Material::SetDeformationEnvelope(const Rendering::DeformationEnvelopeDeclar
 void Material::SetDeclaredProperties(std::shared_ptr<const Rendering::ShaderPropertyTable> table)
 {
     m_DeclaredProperties = std::move(table);
-    m_PropertyLayouts.clear();
+    m_PropertyLayouts.Clear();
     // Rebuild the block from scratch, then dirty only if the bytes moved: the
     // per-frame re-registration path replays this for unchanged documents.
     const size_t blockBytes = std::min<size_t>(kMaterialParamBlockBytes, m_CpuCache.size());
@@ -296,7 +300,7 @@ void Material::SetDeclaredProperties(std::shared_ptr<const Rendering::ShaderProp
         {
             if (!p.HasLane)
                 continue;
-            m_PropertyLayouts[HashStringId(p.Name)] = {p.ByteOffset, p.ByteSize};
+            m_PropertyLayouts.InsertOrAssign(HashStringId(p.Name), {p.ByteOffset, p.ByteSize});
             WriteDeclaredComponents(p, p.Default.data(), p.ComponentCount());
         }
         for (const auto& [name, value] : m_AuthoredProperties)
@@ -382,16 +386,17 @@ void Material::SetTextureSlotMap(std::vector<std::pair<std::string, uint8_t>> sl
     // content (IsTextureAwaited by name reads through it). Re-registration
     // installs the same map every time; that replay is no edit.
     const auto previousSlotMap = std::move(m_UserTextureSlotMap);
-    m_UserTextureSlotMap.clear();
-    m_UserTextureSlotMap.reserve(slots.size());
+    m_UserTextureSlotMap.Clear();
+    m_UserTextureSlotMap.Reserve(slots.size());
     m_UserTextureSlotNames.clear();
     m_UserTextureSlotNames.reserve(slots.size());
     for (auto& [name, ordinal] : slots)
     {
-        m_UserTextureSlotMap[HashStringId(name)] = ordinal;
+        m_UserTextureSlotMap.InsertOrAssign(HashStringId(name), ordinal);
         m_UserTextureSlotNames.push_back(std::move(name));
     }
-    if (m_UserTextureSlotMap != previousSlotMap)
+    // Both maps are sorted by key, so equal ranges mean equal maps.
+    if (!std::ranges::equal(m_UserTextureSlotMap, previousSlotMap))
         MarkDirty();
 
     // The map arrives AFTER registration seeded the ladder, so the user ordinals
@@ -404,7 +409,7 @@ void Material::SetTextureSlotMap(std::vector<std::pair<std::string, uint8_t>> sl
     {
         if (!IsUserOwnedSlot(name, ordinal))
             continue;
-        if (const auto it = m_Textures.find(name); it != m_Textures.end() && it->second.IsValid())
+        if (const Rendering::TextureHandle* bound = m_Textures.Find(name); bound && bound->IsValid())
             continue;
         if (m_BindlessTextureIndices[ordinal] == m_DefaultWhiteIndex)
             continue;
@@ -477,12 +482,12 @@ void Material::PruneTextureKeyWarnings(const std::unordered_map<std::string, std
 {
     if (m_WarnedUnknownTextureKeys.empty())
         return;
-    std::unordered_set<StringId> documentKeys;
-    documentKeys.reserve(documentTextures.size());
+    FlatSet<StringId> documentKeys;
+    documentKeys.Reserve(documentTextures.size());
     for (const auto& [name, _] : documentTextures)
-        documentKeys.insert(HashStringId(name));
+        documentKeys.Insert(HashStringId(name));
     std::erase_if(m_WarnedUnknownTextureKeys,
-                  [&](StringId key) { return documentKeys.find(key) == documentKeys.end(); });
+                  [&documentKeys](StringId key) { return !documentKeys.Contains(key); });
 }
 
 void Material::SetBindlessTextureIndex(StringId name, uint32_t descriptorIndex)
@@ -643,8 +648,7 @@ void Material::InitCache(uint32_t sizeBytes)
 
 const Material::PropertyLayout* Material::FindProperty(StringId name) const
 {
-    auto it = m_PropertyLayouts.find(name);
-    return (it != m_PropertyLayouts.end()) ? &it->second : nullptr;
+    return m_PropertyLayouts.Find(name);
 }
 
 Rendering::GraphicsPipelineId Material::GetGraphicsPipelineIdForFlags(
@@ -655,8 +659,8 @@ Rendering::GraphicsPipelineId Material::GetGraphicsPipelineIdForFlags(
 
     {
         std::lock_guard lock(*m_PerFlagsIdMutex);
-        if (auto it = m_PerFlagsId.find(flags); it != m_PerFlagsId.end())
-            return it->second;
+        if (const Rendering::GraphicsPipelineId* cached = m_PerFlagsId.Find(flags))
+            return *cached;
     }
 
     const Rendering::GraphicsPipelineDesc* baseDesc =
@@ -671,7 +675,8 @@ Rendering::GraphicsPipelineId Material::GetGraphicsPipelineIdForFlags(
 
     {
         std::lock_guard lock(*m_PerFlagsIdMutex);
-        m_PerFlagsId.emplace(flags, variantId);
+        if (!m_PerFlagsId.Contains(flags))
+            m_PerFlagsId.InsertOrAssign(flags, variantId);
     }
     return variantId;
 }

@@ -525,3 +525,107 @@ TEST(SearchDialogTests, PanelClickDoesNotClose)
 
     EXPECT_TRUE(dialog.IsOpen());
 }
+
+// ---- Action rows ----
+
+// A provider whose last row is the action "Show all (3)" until the action runs.
+class ActionRowProvider : public TestSearchProvider
+{
+public:
+    ActionRowProvider()
+    {
+        std::vector<SearchResultItem> items = MakeTestItems(2);
+        SearchResultItem action;
+        action.Id = 99;
+        action.Label = "Show all (3)";
+        action.IsAction = true;
+        items.push_back(std::move(action));
+        SetItems(std::move(items));
+    }
+
+    void RunAction(const SearchResultItem& action) override
+    {
+        m_RanAction = action.Label;
+        SetItems(MakeTestItems(3));
+        SetPlaceholder("Search all");
+    }
+
+    std::string m_RanAction;
+};
+
+// Enter on an action row runs the provider's step instead of picking the row: the dialog stays
+// open and searches again, and nothing is picked.
+TEST(SearchDialogTests, AnActionRowRunsItsStepKeepsTheDialogOpenAndSearchesAgain)
+{
+    ActionRowProvider provider;
+    SearchDialog dialog;
+    dialog.SetProvider(&provider);
+    int picked = 0;
+    dialog.SetOnResult([&picked](const SearchResultItem&) { ++picked; });
+    dialog.Show();
+    const int searches = provider.m_SearchCount;
+
+    SendKey(dialog, Input::kKeyCode_Down);
+    SendKey(dialog, Input::kKeyCode_Down);
+    SendKey(dialog, Input::kKeyCode_Enter);
+
+    EXPECT_EQ(provider.m_RanAction, "Show all (3)");
+    EXPECT_EQ(picked, 0);
+    EXPECT_TRUE(dialog.IsOpen());
+    EXPECT_EQ(provider.m_SearchCount, searches + 1) << "the dialog does not search again after the step";
+}
+
+// Enter on a result row still picks it and closes the dialog.
+TEST(SearchDialogTests, AResultRowBesideAnActionRowIsPickedAsBefore)
+{
+    ActionRowProvider provider;
+    SearchDialog dialog;
+    dialog.SetProvider(&provider);
+    SearchItemId chosen = 0;
+    dialog.SetOnResult([&chosen](const SearchResultItem& item) { chosen = item.Id; });
+    dialog.Show();
+
+    SendKey(dialog, Input::kKeyCode_Enter);
+
+    EXPECT_EQ(chosen, 1u);
+    EXPECT_TRUE(provider.m_RanAction.empty());
+    EXPECT_FALSE(dialog.IsOpen());
+}
+
+// After an action row runs, the dialog preselects the field's current value again, as at the opening.
+TEST(SearchDialogTests, AnActionRowKeepsTheCurrentValuePreselected)
+{
+    ActionRowProvider provider;
+    SearchDialog dialog;
+    dialog.SetProvider(&provider);
+    SearchItemId chosen = 0;
+    dialog.SetOnResult([&chosen](const SearchResultItem& item) { chosen = item.Id; });
+    dialog.SetInitialSelection(2);
+    dialog.Show();
+
+    SendKey(dialog, Input::kKeyCode_Down);
+    SendKey(dialog, Input::kKeyCode_Enter);
+    ASSERT_EQ(provider.m_RanAction, "Show all (3)");
+    SendKey(dialog, Input::kKeyCode_Enter);
+
+    EXPECT_EQ(chosen, 2u);
+}
+
+// After an action row runs, the search field shows the provider's placeholder for the new list.
+TEST(SearchDialogTests, AnActionRowShowsTheProvidersNewPlaceholder)
+{
+    ActionRowProvider provider;
+    SearchDialog dialog;
+    dialog.SetProvider(&provider);
+    dialog.Show();
+    auto* placeholder = dynamic_cast<Label*>(FindFirstWithClass(&dialog, "field-placeholder"));
+    ASSERT_NE(placeholder, nullptr);
+    ASSERT_EQ(placeholder->GetText(), "Test search...");
+
+    SendKey(dialog, Input::kKeyCode_Down);
+    SendKey(dialog, Input::kKeyCode_Down);
+    SendKey(dialog, Input::kKeyCode_Enter);
+
+    ASSERT_EQ(provider.m_RanAction, "Show all (3)");
+    EXPECT_EQ(placeholder->GetText(), "Search all");
+}

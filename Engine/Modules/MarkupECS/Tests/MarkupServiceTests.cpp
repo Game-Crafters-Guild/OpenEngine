@@ -116,10 +116,10 @@ TEST_F(MarkupServiceTest, NotesAreDormantAfterADeleteFoundOnReviveAndNeverInheri
 
     World.DestroyEntityImmediate(lake);
     ECS::EntityHandle reused = World.CreateEntity();
-    for (int attempt = 0; attempt < 4096 && reused.index != lake.index; ++attempt)
+    for (int attempt = 0; attempt < 4096 && reused.Index != lake.Index; ++attempt)
         reused = World.CreateEntity();
-    ASSERT_EQ(reused.index, lake.index);
-    ASSERT_NE(reused.version, lake.version);
+    ASSERT_EQ(reused.Index, lake.Index);
+    ASSERT_NE(reused.Version, lake.Version);
     EXPECT_EQ(Service.FindNotes(World, reused), nullptr);
 }
 
@@ -178,7 +178,7 @@ TEST_F(MarkupServiceTest, AWorldResetOrANewWorldStartsWithNoNotes)
 
     World.Clear();
     const ECS::EntityHandle next = CreateMarkup();
-    ASSERT_EQ(next.id, lake.id);
+    ASSERT_EQ(next, lake);
     EXPECT_EQ(Service.FindNotes(World, next), nullptr);
     EXPECT_EQ(Service.GetRevision(World), 0u);
     EXPECT_TRUE(Service.GetMarkups(World).empty());

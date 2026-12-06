@@ -5,9 +5,10 @@
 #include "ReflectedModel.h"
 #include "SourceFiles.h"
 
+#include "Types/FlatSet.h"
+
 #include <algorithm>
 #include <iterator>
-#include <set>
 
 namespace GameEngine::ComponentScanner
 {
@@ -85,17 +86,17 @@ void ApiDraftReader::ReadModule(const fs::path& moduleDir)
     // Every Include/<Module>/*ScriptApi.h, in name order.
     std::vector<fs::path> apiHeaders;
     for (fs::directory_iterator it(includeDir / moduleName, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
-        if (it->is_regular_file(ec) && EndsWith(Utf8(it->path().filename()), kApiHeaderSuffix))
+        if (it->is_regular_file(ec) && Utf8(it->path().filename()).ends_with(kApiHeaderSuffix))
             apiHeaders.push_back(it->path());
     std::sort(apiHeaders.begin(), apiHeaders.end(),
               [](const fs::path& a, const fs::path& b)
               { return Utf8(a.filename()) < Utf8(b.filename()); });
 
-    std::set<std::string> apiHeaderPaths;
+    FlatSet<std::string> apiHeaderPaths;
     for (const fs::path& header : apiHeaders)
-        apiHeaderPaths.insert(Utf8(FullPath(header)));
+        apiHeaderPaths.Insert(Utf8(FullPath(header)));
     for (const fs::path& file : ListFiles(includeDir, AnyFile))
-        if (apiHeaderPaths.count(Utf8(FullPath(file))) == 0)
+        if (!apiHeaderPaths.Contains(Utf8(FullPath(file))))
             RefuseStrayMarkers(file, "a script marker outside a " + moduleName + " script API header",
                                "move the declaration to Include/" + moduleName + "/" + moduleName + std::string(kApiHeaderSuffix) +
                                    " (or another Include/" + moduleName + "/*" + std::string(kApiHeaderSuffix) +
@@ -116,13 +117,13 @@ void ApiDraftReader::ReadModule(const fs::path& moduleDir)
                    "rename the header, for example to " + moduleName + std::string(kApiHeaderSuffix));
             continue;
         }
-        if (const auto other = m_ModuleIncludes.find(scriptModule); other != m_ModuleIncludes.end())
+        if (const std::string* other = m_ModuleIncludes.Find(scriptModule))
         {
-            Refuse(Utf8(path), 1, "the script module `" + scriptModule + "` is already declared by " + other->second,
+            Refuse(Utf8(path), 1, "the script module `" + scriptModule + "` is already declared by " + *other,
                    "rename one of the headers: each <Name>ScriptApi.h is the <Name> script module");
             continue;
         }
-        m_ModuleIncludes.emplace(scriptModule, include);
+        m_ModuleIncludes.InsertOrAssign(scriptModule, include);
 
         auto module = std::make_unique<ModuleDraft>();
         module->Name = scriptModule;
@@ -151,8 +152,8 @@ void ApiDraftReader::ReadDrafts(ModuleDraft& module, std::size_t headerIndex)
     const std::vector<LineCondition> conditions = ApiMarkerLines::ConditionsByLine(lines);
     const std::vector<LineMarkers> markers = ApiMarkerLines::MarkersByLine(lines, conditions);
 
-    std::set<int> attached;
-    std::set<int> declarations;
+    FlatSet<int> attached;
+    FlatSet<int> declarations;
     for (int line = 1; line <= lineCount; ++line)
     {
         const LineMarkers& here = markers[static_cast<std::size_t>(line)];
@@ -161,7 +162,7 @@ void ApiDraftReader::ReadDrafts(ModuleDraft& module, std::size_t headerIndex)
                    "use one of the markers: " + ApiMarkerLines::MarkerList());
         if (here.DocMarker)
         {
-            attached.insert(line);
+            attached.Insert(line);
             Refuse(header.File, line, "a marker on a `///` line is documentation", "write the marker on its own `//` line");
         }
         if (std::none_of(here.Markers.begin(), here.Markers.end(), IsPrimary))
@@ -173,27 +174,28 @@ void ApiDraftReader::ReadDrafts(ModuleDraft& module, std::size_t headerIndex)
             declLine = line + 1;
             while (declLine <= lineCount && markers[static_cast<std::size_t>(declLine)].CommentOnly)
                 ++declLine;
-            if (declLine > lineCount || TrimView(lines[static_cast<std::size_t>(declLine - 1)]).empty())
+            if (declLine > lineCount || TrimAnyOfView(lines[static_cast<std::size_t>(declLine - 1)], kWhiteSpace).empty())
             {
-                attached.insert(line);
+                attached.Insert(line);
                 Refuse(header.File, line, "the marker has no declaration directly below it: a blank line ends the run",
                        "put the marker on the line directly above the declaration, or delete it");
                 continue;
             }
         }
-        if (!declarations.insert(declLine).second)
+        if (!declarations.Insert(declLine))
             continue;
 
         std::vector<int> run{declLine};
         for (int above = declLine - 1; above >= 1 && markers[static_cast<std::size_t>(above)].CommentOnly; --above)
             run.push_back(above);
         std::sort(run.begin(), run.end());
-        attached.insert(run.begin(), run.end());
+        for (const int runLine : run)
+            attached.Insert(runLine);
         ReadDeclaration(module, headerIndex, declLine, run, markers, conditions);
     }
 
     for (int line = 1; line <= lineCount; ++line)
-        if (!markers[static_cast<std::size_t>(line)].Markers.empty() && attached.count(line) == 0)
+        if (!markers[static_cast<std::size_t>(line)].Markers.empty() && !attached.Contains(line))
             Refuse(header.File, line, "the marker attaches to no declaration",
                    "put it in the comment lines directly above a declaration marked @ge-script, or delete it");
 }
@@ -342,7 +344,7 @@ void ApiDraftReader::ReadDeclaration(ModuleDraft& module, std::size_t headerInde
         if (has(Marker::Try) || has(Marker::EngineThread) || has(Marker::AnyThread))
             return Refuse(header.File, declLine, "an event takes no @ge-script-try or thread marker: its delivery names its thread",
                           "remove the marker");
-        if (StartsWith(function->Name, "Subscribe") && function->Name.size() > 9)
+        if (function->Name.starts_with("Subscribe") && function->Name.size() > 9)
         {
             draft.Kind = DraftKind::Subscribe;
             const auto delivery = std::find_if(std::begin(kDeliveries), std::end(kDeliveries),
@@ -354,7 +356,7 @@ void ApiDraftReader::ReadDeclaration(ModuleDraft& module, std::size_t headerInde
                               "write `// @ge-script-event PhysicsStep` or `// @ge-script-event UiEventRouting`");
             draft.Delivery = delivery->second;
         }
-        else if (StartsWith(function->Name, "Unsubscribe") && function->Name.size() > 11)
+        else if (function->Name.starts_with("Unsubscribe") && function->Name.size() > 11)
         {
             draft.Kind = DraftKind::Unsubscribe;
             if (eventPayload)

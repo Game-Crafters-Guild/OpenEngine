@@ -53,11 +53,11 @@ struct TransformParts
     glm::vec3 Scale{1.0f};
 };
 
-// Splits a column-major affine transform without shear. False when an axis has collapsed, which leaves
-// no rotation to recover.
-bool SplitTransform(const float* m, TransformParts& parts)
+// Splits an affine transform without shear. False when an axis has collapsed, which leaves no rotation
+// to recover.
+bool SplitTransform(const Mathematics::Matrix4x4& transform, TransformParts& parts)
 {
-    glm::vec3 axes[3] = {{m[0], m[1], m[2]}, {m[4], m[5], m[6]}, {m[8], m[9], m[10]}};
+    glm::vec3 axes[3] = {glm::vec3(transform[0]), glm::vec3(transform[1]), glm::vec3(transform[2])};
     for (int axis = 0; axis < 3; ++axis)
     {
         parts.Scale[axis] = glm::length(axes[axis]);
@@ -71,23 +71,23 @@ bool SplitTransform(const float* m, TransformParts& parts)
         axes[0] = -axes[0];
     }
     parts.Rotation = glm::quat_cast(glm::mat3(axes[0], axes[1], axes[2]));
-    parts.Translation = {m[12], m[13], m[14]};
+    parts.Translation = glm::vec3(transform[3]);
     return true;
 }
 
 // The emitter's scale in world units per emitter unit: its longest axis.
-float EmitterScale(const float* m)
+float EmitterScale(const Mathematics::Matrix4x4& transform)
 {
-    const float longest = std::max({glm::length(glm::vec3(m[0], m[1], m[2])), glm::length(glm::vec3(m[4], m[5], m[6])),
-                                    glm::length(glm::vec3(m[8], m[9], m[10]))});
+    const float longest =
+        std::max({glm::length(glm::vec3(transform[0])), glm::length(glm::vec3(transform[1])), glm::length(glm::vec3(transform[2]))});
     return std::max(longest, kSmallestScale);
 }
-constexpr std::array<float, 16> kIdentityTransform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+const Mathematics::Matrix4x4 kIdentityTransform = Mathematics::Matrix4x4::Identity();
 
-// Column-major world transform of the emitter; a null transform is the identity.
-const float* EmitterTransform(const ParticleSimulationInput& input)
+// World transform of the emitter; a null transform is the identity.
+const Mathematics::Matrix4x4& EmitterTransform(const ParticleSimulationInput& input)
 {
-    return input.Transform ? input.Transform : kIdentityTransform.data();
+    return input.Transform ? *input.Transform : kIdentityTransform;
 }
 
 enum ParticleFlag : uint8
@@ -235,40 +235,75 @@ double ParticleRuntime::TickDuration(const ParticleSimulationInput& input) const
 
 void ParticleRuntime::UpdateFrame(const ParticleSimulationInput& input)
 {
+    MoveOrigin(input);
+    m_Frame.SimulationOrigin = m_SimulationOrigin;
     SetFrameTransform(EmitterTransform(input));
     m_Frame.LocalSpace = input.LocalSpace;
     m_Frame.Planar = input.Planar;
     m_Frame.Seed = m_Seed;
     m_Frame.Elapsed = m_Elapsed;
     m_Collision = input.Collision;
+    if (!input.Emitting)
+    {
+        // Emission restarts from its beginning when the emitter is switched back on, also after an off
+        // frame that ran no tick.
+        m_EmissionAge = 0.0;
+        m_SpawnAccumulator = 0.0;
+        std::fill(m_EmissionState.begin(), m_EmissionState.end(), 0.0);
+    }
 }
 
-void ParticleRuntime::SetFrameTransform(const float* m)
+// Keeps every stored position at its world place when the origin moves, with one float add per
+// position. Positions in emitter-local space do not move.
+void ParticleRuntime::MoveOrigin(const ParticleSimulationInput& input)
 {
-    m_Frame.Axis[0] = {m[0], m[1], m[2]};
-    m_Frame.Axis[1] = {m[4], m[5], m[6]};
-    m_Frame.Axis[2] = {m[8], m[9], m[10]};
-    m_Frame.Origin = {m[12], m[13], m[14]};
+    if (input.SimulationOrigin == m_SimulationOrigin)
+        return;
+    const Vector3 offset = m_SimulationOrigin - input.SimulationOrigin;
+    m_SimulationOrigin = input.SimulationOrigin;
+    if (!input.LocalSpace)
+    {
+        constexpr ParticleChannel kPositionChannels[] = {ParticleChannel::Position, ParticleChannel::PreviousPosition,
+                                                         ParticleChannel::BirthPosition, ParticleChannel::EntryPosition};
+        for (const auto channel : kPositionChannels)
+        {
+            if (!m_Channels.Has(channel))
+                continue;
+            for (auto& position : m_Channels.Get<Vector3>(channel).first(m_Channels.Count()))
+                position = position + offset;
+        }
+    }
+    m_Trails.Translate(offset);
+    for (auto& request : m_Requests)
+        request.Position = request.Position + offset;
+    m_TickOrigin = m_TickOrigin + offset;
+    m_PreviousTransform[3] += glm::vec4(offset.x, offset.y, offset.z, 0.0f);
+}
+
+void ParticleRuntime::SetFrameTransform(const Mathematics::Matrix4x4& transform)
+{
+    m_Frame.Axis[0] = {transform[0].x, transform[0].y, transform[0].z};
+    m_Frame.Axis[1] = {transform[1].x, transform[1].y, transform[1].z};
+    m_Frame.Axis[2] = {transform[2].x, transform[2].y, transform[2].z};
+    m_Frame.Origin = {transform[3].x, transform[3].y, transform[3].z};
     // The inverse is taken once per frame here; processors never invert per particle.
-    const glm::mat3 linear(m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]);
+    const glm::mat3 linear(transform.GetGLM());
     m_Frame.Invertible = std::fabs(glm::determinant(linear)) >= kSingularDeterminant;
     const glm::mat3 inverse = m_Frame.Invertible ? glm::inverse(linear) : glm::mat3(1.0f);
     for (int column = 0; column < 3; ++column)
         m_Frame.InverseAxis[column] = {inverse[column][0], inverse[column][1], inverse[column][2]};
 }
 
-void ParticleRuntime::SetFrameBetweenFrames(const float* current, double fraction)
+void ParticleRuntime::SetFrameBetweenFrames(const Mathematics::Matrix4x4& current, double fraction)
 {
     const float t = static_cast<float>(std::clamp(fraction, 0.0, 1.0));
-    std::array<float, 16> between{};
     TransformParts from;
     TransformParts to;
-    if (!SplitTransform(m_PreviousTransform.data(), from) || !SplitTransform(current, to))
+    if (!SplitTransform(m_PreviousTransform, from) || !SplitTransform(current, to))
     {
         // A collapsed axis has no rotation to turn through: blend the matrices themselves.
-        for (size_t element = 0; element < between.size(); ++element)
-            between[element] = m_PreviousTransform[element] + (current[element] - m_PreviousTransform[element]) * t;
-        SetFrameTransform(between.data());
+        const glm::mat4& previous = m_PreviousTransform.GetGLM();
+        SetFrameTransform(Mathematics::Matrix4x4(previous + (current.GetGLM() - previous) * t));
         return;
     }
     // Position moves in a straight line, rotation turns at a constant rate along the shorter arc and
@@ -277,23 +312,16 @@ void ParticleRuntime::SetFrameBetweenFrames(const float* current, double fractio
     const glm::mat3 linear = glm::mat3_cast(rotation);
     const glm::vec3 scale = glm::mix(from.Scale, to.Scale, t);
     const glm::vec3 translation = glm::mix(from.Translation, to.Translation, t);
+    Mathematics::Matrix4x4 between;
     for (int axis = 0; axis < 3; ++axis)
-    {
-        const glm::vec3 column = linear[axis] * scale[axis];
-        between[axis * 4 + 0] = column.x;
-        between[axis * 4 + 1] = column.y;
-        between[axis * 4 + 2] = column.z;
-    }
-    between[12] = translation.x;
-    between[13] = translation.y;
-    between[14] = translation.z;
-    between[15] = 1.0f;
-    SetFrameTransform(between.data());
+        between[axis] = glm::vec4(linear[axis] * scale[axis], 0.0f);
+    between[3] = glm::vec4(translation, 1.0f);
+    SetFrameTransform(between);
 }
 
 void ParticleRuntime::RestartMotion(const ParticleSimulationInput& input)
 {
-    std::copy_n(EmitterTransform(input), m_PreviousTransform.size(), m_PreviousTransform.begin());
+    m_PreviousTransform = EmitterTransform(input);
     m_TickOrigin = m_Frame.Origin;
 }
 
@@ -358,18 +386,21 @@ void ParticleRuntime::Advance(const ParticleSimulationInput& input, double delta
         RestartMotion(input);
         return;
     }
-    if (!std::isfinite(deltaTime) || deltaTime <= 0.0)
-        return;
     const double speed = std::isfinite(input.SpeedScale) ? std::max(0.0, input.SpeedScale) : 1.0;
-    if (speed == 0.0)
+    if (!std::isfinite(deltaTime) || deltaTime <= 0.0 || speed == 0.0)
+    {
+        // Paused time does not pass: a move made in it is not motion, so the emitter runs again at rest
+        // where it is and lays no particles along the move.
+        RestartMotion(input);
         return;
-    const float* current = EmitterTransform(input);
-    const Vector3 previousOrigin{m_PreviousTransform[12], m_PreviousTransform[13], m_PreviousTransform[14]};
+    }
+    const Mathematics::Matrix4x4& current = EmitterTransform(input);
+    const Vector3 previousOrigin{m_PreviousTransform[3].x, m_PreviousTransform[3].y, m_PreviousTransform[3].z};
     // A jump no emitter makes in one frame (a pooled effect placed again, an owner that respawned) is
     // a teleport: the frame's particles start at the new place with the emitter at rest.
     if ((m_Frame.Origin - previousOrigin).Length() > kTeleportDistance * EmitterScale(current))
         RestartMotion(input);
-    const Vector3 startOrigin{m_PreviousTransform[12], m_PreviousTransform[13], m_PreviousTransform[14]};
+    const Vector3 startOrigin{m_PreviousTransform[3].x, m_PreviousTransform[3].y, m_PreviousTransform[3].z};
     m_Frame.Velocity = (m_Frame.Origin - startOrigin) * static_cast<float>(1.0 / deltaTime);
     const double scaled = std::min(deltaTime * speed, kMaxFrameTime);
     // Each tick sees the emitter where it was when that tick ended, between the previous frame's
@@ -386,7 +417,7 @@ void ParticleRuntime::Advance(const ParticleSimulationInput& input, double delta
             Tick(input, static_cast<float>(accepted / steps));
         }
         SetFrameTransform(current);
-        std::copy_n(current, m_PreviousTransform.size(), m_PreviousTransform.begin());
+        m_PreviousTransform = current;
         m_StepsLastFrame = steps;
         m_DroppedTime += scaled - accepted;
         m_Accumulator = 0.0;
@@ -404,7 +435,11 @@ void ParticleRuntime::Advance(const ParticleSimulationInput& input, double delta
         Tick(input, static_cast<float>(tick));
     }
     SetFrameTransform(current);
-    std::copy_n(current, m_PreviousTransform.size(), m_PreviousTransform.begin());
+    m_PreviousTransform = current;
+    // An emitter that does not emit lays no particles along its move, also when no tick ends the frame:
+    // the next tick's particles spread from where it emits again.
+    if (!input.Emitting)
+        m_TickOrigin = m_Frame.Origin;
     m_StepsLastFrame = steps;
     m_DroppedTime += std::max(0.0, available - steps) * tick;
     m_Accumulator = std::max(0.0, m_Accumulator - available * tick);
@@ -843,13 +878,7 @@ void ParticleRuntime::Spawn(const ParticleSimulationInput& input, float dt)
     }
     m_Requests.clear();
     if (!input.Emitting)
-    {
-        // Emission restarts from its beginning when the emitter is switched back on.
-        m_EmissionAge = 0.0;
-        m_SpawnAccumulator = 0.0;
-        std::fill(m_EmissionState.begin(), m_EmissionState.end(), 0.0);
         return;
-    }
     const uint32 wanted = EmissionCount(dt);
     m_EmissionAge += dt;
     const uint32 room = limit - std::min(limit, m_Channels.Count());

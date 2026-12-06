@@ -3,6 +3,7 @@
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector2.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace GameEngine::Ocean
@@ -44,6 +45,12 @@ struct PatchSkirts
 };
 
 constexpr uint32 kGeometryLodCount = 8u;
+// GE_OCEAN_RING_MIN_ROOT_SCALE and GE_OCEAN_RING_OCTAVE_BIAS of ocean_ring_layout.glsl.
+constexpr float32 kRingMinRootScale = 20.0f;
+constexpr float32 kRingOctaveBias = 1.0e-4f;
+// The minimum cells per tile and the coarse cell (twice the snap width) of ocean_ring_layout.glsl.
+constexpr float32 kRingMinCellsPerTile = 8.0f;
+constexpr float32 kRingCoarseCellsPerGridCell = 4.0f;
 constexpr float32 kHorizonSkirtMultiplier = 4.0f;
 
 bool IsSidePatch(PatchType type)
@@ -213,6 +220,18 @@ void AppendLod(OceanRingMesh& mesh, uint32 lod, uint32 cellsPerTile)
 }
 
 } // namespace
+
+float32 OceanRingSnapPeriod(float32 patchExtent, float32 cellsPerTile, float32 eyeHeightAboveSea)
+{
+    const float32 outermostLodScale = std::exp2(static_cast<float32>(kGeometryLodCount - 1u));
+    const float32 baseTileScale =
+        std::max(patchExtent * 5.0f / std::exp2(static_cast<float32>(kGeometryLodCount)), 1.0f);
+    const float32 viewerHeight = std::max(std::abs(eyeHeightAboveSea), kRingMinRootScale);
+    const float32 octave = std::floor(std::log2(viewerHeight / baseTileScale) + kRingOctaveBias);
+    const float32 rootScaleAbove = baseTileScale * std::exp2(octave + 1.0f);
+    const float32 cells = std::max(cellsPerTile, kRingMinCellsPerTile);
+    return kRingCoarseCellsPerGridCell * ((rootScaleAbove * outermostLodScale) / cells);
+}
 
 OceanRingMesh BuildOceanRingMesh(uint32 cellsPerTile)
 {

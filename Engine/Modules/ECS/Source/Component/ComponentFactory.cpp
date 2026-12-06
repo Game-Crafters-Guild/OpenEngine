@@ -1,35 +1,34 @@
 #include "ECS/Component/ComponentFactory.h"
 
 #include "ECS/ECSTemplates.h"  // complete World — RegisterDefaultBytes's creator calls World::SetComponentBytesImmediate
+#include "Types/FlatMap.h"
 
 #include <cstdint>
-#include <unordered_map>
 
 namespace GameEngine {
 namespace ECS {
 
 namespace {
-std::unordered_map<ComponentTypeId, ComponentFactory::CreateFn>& Creators()
+FlatMap<ComponentTypeId, ComponentFactory::CreateFn>& Creators()
 {
-    static std::unordered_map<ComponentTypeId, ComponentFactory::CreateFn> creators;
+    static FlatMap<ComponentTypeId, ComponentFactory::CreateFn> creators;
     return creators;
 }
 
-// Default-value byte snapshots, keyed by type id. Single source of truth: both the
-// bytes-creator closure and GetDefaultBytes read from here, so a reload that re-registers
-// with a new size is reflected everywhere.
-std::unordered_map<ComponentTypeId, std::vector<std::uint8_t>>& DefaultBytesMap()
+// Default bytes by type id. GetDefaultBytes and Create read them here; each creator holds its
+// own copy, and a reload replaces the creator with its copy.
+FlatMap<ComponentTypeId, std::vector<std::uint8_t>>& DefaultBytesMap()
 {
-    static std::unordered_map<ComponentTypeId, std::vector<std::uint8_t>> bytes;
+    static FlatMap<ComponentTypeId, std::vector<std::uint8_t>> bytes;
     return bytes;
 }
 
 // Kept apart from the creators: a derivation registers from its component's own translation
 // unit, in whatever order static initialisation runs relative to the reflection registration
 // that installs the creator.
-std::unordered_map<ComponentTypeId, ComponentFactory::DeriveDefaultsFn>& Derivations()
+FlatMap<ComponentTypeId, ComponentFactory::DeriveDefaultsFn>& Derivations()
 {
-    static std::unordered_map<ComponentTypeId, ComponentFactory::DeriveDefaultsFn> derivations;
+    static FlatMap<ComponentTypeId, ComponentFactory::DeriveDefaultsFn> derivations;
     return derivations;
 }
 } // namespace
@@ -37,7 +36,7 @@ std::unordered_map<ComponentTypeId, ComponentFactory::DeriveDefaultsFn>& Derivat
 void ComponentFactory::Register(ComponentTypeId typeId, CreateFn create)
 {
     if (create)
-        Creators()[typeId] = std::move(create);
+        Creators().InsertOrAssign(typeId, std::move(create));
 }
 
 void ComponentFactory::RegisterDefaultBytes(ComponentTypeId typeId, const void* defaultBytes, std::size_t size,
@@ -47,42 +46,43 @@ void ComponentFactory::RegisterDefaultBytes(ComponentTypeId typeId, const void* 
         return;
 
     const auto* first = static_cast<const std::uint8_t*>(defaultBytes);
-    DefaultBytesMap()[typeId].assign(first, first + size);
+    std::vector<std::uint8_t>& stored = DefaultBytesMap().GetOrInsert(typeId);
+    stored.assign(first, first + size);
 
-    // The Add Component menu only lists components with a creator. `addable` controls menu
-    // visibility, NOT whether the default bytes are recorded — the bytes are always stored so
-    // hot-reload migration can run on hidden (NO_ADD) components too. The creator is built here,
-    // where World is complete, so the registering user TU never needs AddComponentImmediate<T>;
-    // it captures the bytes by value (re-registered with fresh bytes on reload).
-    // SetComponentBytesImmediate performs the same archetype move + OnAdd/OnSet hooks as a
-    // typed add for trivially-copyable components.
+    // The creator copies the bytes; a reload registers it again with the new bytes.
     if (addable)
     {
-        Creators()[typeId] = [typeId, bytes = DefaultBytesMap()[typeId]](World& world, EntityHandle entity) {
-            world.SetComponentBytesImmediate(entity, typeId, bytes.data(), bytes.size());
-        };
+        Creators().InsertOrAssign(typeId, [typeId, bytes = stored](World& world, EntityHandle entity) {
+            return world.SetComponentBytesImmediate(entity, typeId, bytes.data(), bytes.size());
+        });
     }
 }
 
 bool ComponentFactory::GetDefaultBytes(ComponentTypeId typeId, std::vector<std::uint8_t>& out)
 {
-    const auto it = DefaultBytesMap().find(typeId);
-    if (it == DefaultBytesMap().end())
+    const std::vector<std::uint8_t>* bytes = DefaultBytesMap().Find(typeId);
+    if (!bytes)
         return false;
-    out = it->second;
+    out = *bytes;
     return true;
+}
+
+std::size_t ComponentFactory::GetDefaultByteSize(ComponentTypeId typeId)
+{
+    const std::vector<std::uint8_t>* bytes = DefaultBytesMap().Find(typeId);
+    return bytes ? bytes->size() : 0;
 }
 
 void ComponentFactory::RegisterDerivedDefaults(ComponentTypeId typeId, DeriveDefaultsFn derive)
 {
     if (derive)
-        Derivations()[typeId] = std::move(derive);
+        Derivations().InsertOrAssign(typeId, std::move(derive));
 }
 
 std::vector<ComponentTypeId> ComponentFactory::DefaultByteTypes()
 {
     std::vector<ComponentTypeId> types;
-    types.reserve(DefaultBytesMap().size());
+    types.reserve(DefaultBytesMap().Size());
     for (const auto& [typeId, bytes] : DefaultBytesMap())
         types.push_back(typeId);
     return types;
@@ -90,43 +90,47 @@ std::vector<ComponentTypeId> ComponentFactory::DefaultByteTypes()
 
 bool ComponentFactory::Create(World& world, EntityHandle entity, ComponentTypeId typeId)
 {
-    if (const auto derivation = Derivations().find(typeId); derivation != Derivations().end())
+    if (const DeriveDefaultsFn* derivation = Derivations().Find(typeId))
     {
         std::vector<std::uint8_t> bytes;
         if (GetDefaultBytes(typeId, bytes))
         {
-            derivation->second(world, entity, std::span<std::uint8_t>(bytes));
+            (*derivation)(world, entity, std::span<std::uint8_t>(bytes));
             return world.SetComponentBytesImmediate(entity, typeId, bytes.data(), bytes.size());
         }
     }
 
-    const auto it = Creators().find(typeId);
-    if (it != Creators().end() && it->second)
-    {
-        it->second(world, entity);
-        return true;
-    }
+    const CreateFn* create = Creators().Find(typeId);
+    if (create && *create)
+        return (*create)(world, entity);
 
-    const auto defaultIt = DefaultBytesMap().find(typeId);
-    if (defaultIt == DefaultBytesMap().end())
+    const std::vector<std::uint8_t>* bytes = DefaultBytesMap().Find(typeId);
+    if (!bytes)
         return false;
 
-    const auto& bytes = defaultIt->second;
-    return world.SetComponentBytesImmediate(entity, typeId, bytes.data(), bytes.size());
+    // The call gets the buffer's address: an insert into the map moves the vector, not its buffer.
+    return world.SetComponentBytesImmediate(entity, typeId, bytes->data(), bytes->size());
 }
 
 bool ComponentFactory::Has(ComponentTypeId typeId)
 {
-    return Creators().contains(typeId) || DefaultBytesMap().contains(typeId);
+    return Creators().Contains(typeId) || DefaultBytesMap().Contains(typeId);
 }
 
 std::vector<ComponentTypeId> ComponentFactory::RegisteredTypes()
 {
     std::vector<ComponentTypeId> types;
-    types.reserve(Creators().size());
+    types.reserve(Creators().Size());
     for (const auto& [typeId, fn] : Creators())
         types.push_back(typeId);
     return types;
+}
+
+void ComponentFactory::UnregisterForTests(ComponentTypeId typeId)
+{
+    Creators().Erase(typeId);
+    DefaultBytesMap().Erase(typeId);
+    Derivations().Erase(typeId);
 }
 
 } // namespace ECS

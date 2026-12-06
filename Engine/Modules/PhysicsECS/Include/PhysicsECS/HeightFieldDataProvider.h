@@ -2,6 +2,7 @@
 
 #include "Types/Types.h"
 
+#include <span>
 #include <vector>
 
 namespace GameEngine::Components
@@ -10,14 +11,10 @@ struct HeightFieldColliderShape;
 struct WorldTransform;
 } // namespace GameEngine::Components
 
-namespace GameEngine::Mathematics
-{
-struct AABB;
-} // namespace GameEngine::Mathematics
-
 namespace GameEngine::Physics
 {
 class PhysicsWorld;
+struct WorldBox;
 } // namespace GameEngine::Physics
 
 namespace GameEngine::PhysicsECS
@@ -41,6 +38,11 @@ struct HeightFieldData
     int32 regionMinZ = 0;
     int32 regionMaxX = 0;
     int32 regionMaxZ = 0;
+
+    // The height band, in sample units, that the samples' source declares; none while heightBandMin >= heightBandMax.
+    // A body built over a flat grid encodes this band, so the first in-place edit inside it fits.
+    float32 heightBandMin = 0.0f;
+    float32 heightBandMax = 0.0f;
 };
 
 // Callback type for resolving heightfield data from a handle.
@@ -57,19 +59,19 @@ using HeightFieldDataProvider = HeightFieldData(*)(uint32 handle, uint32 generat
 void SetHeightFieldDataProvider(HeightFieldDataProvider provider);
 HeightFieldDataProvider GetHeightFieldDataProvider();
 
-/// The world-space box of sample region [minX, maxX] x [minZ, maxZ] of a heightfield collider of
-/// `sampleCount` samples a side, between raw heights `minRawHeight` and `maxRawHeight`: the region's
-/// local box through the body's full world matrix, padded so a body resting on the region overlaps it.
-/// The box to wake sleeping bodies in when the ground under them changes or goes.
-Mathematics::AABB HeightFieldRegionWorldBox(const Components::WorldTransform& wt,
+/// The padded world box of sample region [minX, maxX] x [minZ, maxZ] of a heightfield collider of `sampleCount`
+/// samples a side, between raw heights `minRawHeight` and `maxRawHeight`, exact at the collider's world position.
+/// Wake the sleeping bodies in it when the ground under them changes or goes.
+Physics::WorldBox HeightFieldRegionWorldBox(const Components::WorldTransform& wt,
                                             const Components::HeightFieldColliderShape& shape, uint32 sampleCount,
                                             int32 minX, int32 minZ, int32 maxX, int32 maxZ, float32 minRawHeight,
                                             float32 maxRawHeight);
 
-/// Wakes the dynamic bodies in `wakeBox`. A body whose bottom is under the heightfield's surface below its
-/// center is buried (a heightfield has no caves): it moves up along the heightfield's up axis until its
-/// bottom is the contact distance over the surface. Call it when this heightfield replaces the ground.
+/// Wakes the dynamic bodies in `wakeBox` and moves each body that `samples` bury (a heightfield has no caves) up the
+/// heightfield's up axis to the contact distance over the surface. `samples` are the `sampleCount` x `sampleCount`
+/// raw heights the heightfield's body is built from. Call it when this heightfield replaces the ground.
 void SettleBodiesOnHeightField(Physics::PhysicsWorld& physicsWorld, const Components::WorldTransform& wt,
-                               const Components::HeightFieldColliderShape& shape, const Mathematics::AABB& wakeBox);
+                               const Components::HeightFieldColliderShape& shape, std::span<const float32> samples,
+                               uint32 sampleCount, const Physics::WorldBox& wakeBox);
 
 } // namespace GameEngine::PhysicsECS

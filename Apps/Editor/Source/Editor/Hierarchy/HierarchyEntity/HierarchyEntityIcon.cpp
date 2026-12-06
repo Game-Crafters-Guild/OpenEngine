@@ -20,6 +20,7 @@
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
 #include "Components/Video/VideoTextureComponent.h"
+#include "Core/CpuProfiler.h"
 #include "ECS/Components.h"
 #include "ECS/ECSTemplates.h"
 #include "EditorContext.h"
@@ -29,6 +30,7 @@
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "PhysicsECS/Components/PhysicsWorldSettingsComponent.h"
 #include "Thumbnails/IThumbnailProvider.h"
+#include "Types/FlatSet.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
@@ -117,16 +119,47 @@ static void ApplyModelThumbSaturationOverride(UIElement& titleEl)
         titleEl.Style().Set(Style::BackgroundImageSaturation, 1.0f);
 }
 
-static bool IsMeasureEndpointEntity(ECS::World& world, ECS::EntityHandle handle)
+// The start and end entities of every measure in one world. A measure gets its endpoints when it is
+// added, so the set is current until the world's structure moves; it is read again only then.
+class MeasureEndpointSet
 {
-    bool found = false;
-    world.Query<ECS::Read<Components::MeasureComponent>>()
-        .IncludeDisabled()
-        .Each([&](ECS::EntityHandle, const Components::MeasureComponent& measure)
-              {
-            if (measure.StartEntity == handle || measure.EndEntity == handle)
-                found = true; });
-    return found;
+  public:
+    bool Contains(ECS::World& world, ECS::EntityHandle entity)
+    {
+        const std::size_t version = world.GetStructuralChangeVersion();
+        if (!m_Read || world.GetWorldId() != m_WorldId || version != m_Version)
+            Read(world, version);
+        return m_Endpoints.Contains(entity);
+    }
+
+  private:
+    void Read(ECS::World& world, std::size_t version)
+    {
+        GE_CPU_PROFILE_SCOPE("HierarchyEntityIcon.ReadMeasureEndpoints");
+        m_Endpoints.Clear();
+        world.Query<ECS::Read<Components::MeasureComponent>>()
+            .IncludeDisabled()
+            .Each([this](ECS::EntityHandle, const Components::MeasureComponent& measure)
+                  {
+                m_Endpoints.Insert(measure.StartEntity);
+                m_Endpoints.Insert(measure.EndEntity); });
+        m_WorldId = world.GetWorldId();
+        m_Version = version;
+        m_Read = true;
+    }
+
+    FlatSet<ECS::EntityHandle> m_Endpoints;
+    std::uint64_t m_WorldId = 0;
+    std::size_t m_Version = 0;
+    bool m_Read = false;
+};
+
+bool IsMeasureEndpointEntity(ECS::World& world, ECS::EntityHandle handle)
+{
+    // One set serves every caller: rows and icons bind on the main thread, and the set reads again
+    // for another world or structural version.
+    static MeasureEndpointSet s_Endpoints;
+    return s_Endpoints.Contains(world, handle);
 }
 
 } // namespace

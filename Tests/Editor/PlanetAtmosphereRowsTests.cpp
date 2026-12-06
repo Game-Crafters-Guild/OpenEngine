@@ -16,12 +16,15 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/EnumField.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextField.h"
 #include "UI/UIElement.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <string>
@@ -32,16 +35,7 @@ using namespace GameEngine;
 namespace
 {
 
-template<typename T>
-T* FindFirst(UIElement& element)
-{
-    if (auto* found = dynamic_cast<T*>(&element))
-        return found;
-    for (const auto& child : element.GetChildren())
-        if (T* found = FindFirst<T>(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 // The inspector row whose label reads `text`: the row is the label's cell's parent.
 // A dropdown's selected text is a Label too, so the search skips dropdowns.
@@ -60,7 +54,7 @@ UIElement* FindRow(UIElement& element, const std::string& text)
 // The field's caption: the label inside it whose text starts with "= ".
 std::string CaptionOf(UIElement& element)
 {
-    if (auto* label = dynamic_cast<Label*>(&element); label && label->GetText().rfind("= ", 0) == 0)
+    if (auto* label = dynamic_cast<Label*>(&element); label && label->GetText().starts_with("= "))
         return label->GetText();
     for (const auto& child : element.GetChildren())
         if (std::string caption = CaptionOf(*child); !caption.empty())
@@ -201,6 +195,26 @@ TEST_F(PlanetAtmosphereRowsTest, MetersModeEditsTheMetersWithTheShareCaptionAsOn
     EXPECT_EQ(undo.GetUndoCount(), 1u);
     undo.Undo();
     EXPECT_FLOAT_EQ(Stored().AtmosphereHeight, 300.0f);
+}
+
+TEST_F(PlanetAtmosphereRowsTest, EscapeAfterTypingKeepsTheHeightAndItsCaptionAndAddsNoStep)
+{
+    Build(Components::TerrainAtmosphereMode::HeightMeters);
+    UIElement* row = FindRow(parent, "Height (m)");
+    ASSERT_NE(row, nullptr);
+    TextInput* text = FindFirst<TextInput>(*row);
+    ASSERT_NE(text, nullptr);
+    text->OnFocusChanged(true);
+    text->OnKey(Input::kKeyCode_A, Input::kModControl, nullptr);
+    for (const char letter : std::string("60"))
+        text->OnChar(static_cast<unsigned int>(letter));
+    ASSERT_FLOAT_EQ(Stored().AtmosphereHeight, 60.0f) << "typing previews the height";
+
+    text->OnKey(Input::kKeyCode_Escape, 0, nullptr);
+
+    EXPECT_FLOAT_EQ(Stored().AtmosphereHeight, 300.0f);
+    EXPECT_EQ(CaptionOf(*row), "= 0.15 of radius");
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
 }
 
 // A mode change stores the current height in the new unit, so the sky keeps its look, and rebuilds the rows.

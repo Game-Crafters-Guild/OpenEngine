@@ -175,23 +175,23 @@ bool Separated(const std::array<Vector3, 8>& cornersA, const std::array<Vector4,
 
 } // namespace
 
-bool PointShadowLightVisible(const Vector3& lightPositionWS, float range,
+bool PointShadowLightVisible(const Vector3& lightPosition, float range,
                              const PointShadowCameraCull& cam)
 {
     // Camera-relative rebase (Earth-scale precision): test the range sphere in
     // camera-local space so the sphere-vs-plane distances stay small-magnitude at
     // planetary coordinates instead of losing the fp32 mantissa to big·big
     // cancellation. Translation-invariant — identical near the origin.
-    const Vector3 lightRel{lightPositionWS.x - cam.CameraPosition.x,
-                           lightPositionWS.y - cam.CameraPosition.y,
-                           lightPositionWS.z - cam.CameraPosition.z};
+    const Vector3 lightRel{lightPosition.x - cam.CameraPosition.x,
+                           lightPosition.y - cam.CameraPosition.y,
+                           lightPosition.z - cam.CameraPosition.z};
     std::array<Vector4, 6> planesRel{};
     for (uint32_t i = 0; i < 6; ++i)
         planesRel[i] = RebasePlane(cam.FrustumPlanes[i], cam.CameraPosition);
     return Rendering::TestSphereFrustum(lightRel, range, planesRel.data());
 }
 
-uint8_t ComputePointShadowFaceMask(const Vector3& lightPositionWS, float range,
+uint8_t ComputePointShadowFaceMask(const Vector3& lightPosition, float range,
                                    const PointShadowCameraCull& cam)
 {
     constexpr uint8_t kAllFaces = 0x3Fu;
@@ -201,9 +201,9 @@ uint8_t ComputePointShadowFaceMask(const Vector3& lightPositionWS, float range,
     // frustum corners/planes — is shifted by the camera position so the tests run
     // at camera-local magnitude. SAT is translation-invariant, so this is a no-op
     // near the origin and kills the fp32 cancellation at 1e6+ m coordinates.
-    const Vector3 lightRel{lightPositionWS.x - cam.CameraPosition.x,
-                           lightPositionWS.y - cam.CameraPosition.y,
-                           lightPositionWS.z - cam.CameraPosition.z};
+    const Vector3 lightRel{lightPosition.x - cam.CameraPosition.x,
+                           lightPosition.y - cam.CameraPosition.y,
+                           lightPosition.z - cam.CameraPosition.z};
 
     // Camera inside the light's range volume: fragments immediately around the
     // camera can fall on any cube face — keep all six (the "light surrounding

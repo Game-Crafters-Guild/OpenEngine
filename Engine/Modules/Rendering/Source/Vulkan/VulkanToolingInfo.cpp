@@ -8,6 +8,9 @@
 namespace GameEngine {
 namespace Rendering {
 
+// PurposeBits holds VkToolPurposeFlags unchanged, so the engine's validation bit is Vulkan's.
+static_assert(AttachedGraphicsTool::kValidationPurposeBit == static_cast<uint32_t>(VK_TOOL_PURPOSE_VALIDATION_BIT));
+
 namespace
 {
 // Fixed-size scratch for one formatted numeric field.
@@ -44,13 +47,13 @@ std::string DescribeToolPurposes(VkToolPurposeFlags purposes)
         const char*        Name;
     };
     static constexpr PurposeName kPurposeNames[] = {
-        {VK_TOOL_PURPOSE_VALIDATION_BIT,          "VALIDATION"},
-        {VK_TOOL_PURPOSE_PROFILING_BIT,           "PROFILING"},
-        {VK_TOOL_PURPOSE_TRACING_BIT,             "TRACING"},
-        {VK_TOOL_PURPOSE_ADDITIONAL_FEATURES_BIT, "ADDITIONAL_FEATURES"},
-        {VK_TOOL_PURPOSE_MODIFYING_FEATURES_BIT,  "MODIFYING_FEATURES"},
-        {VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT, "DEBUG_REPORTING"},
-        {VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT,   "DEBUG_MARKERS"},
+        {AttachedGraphicsTool::kValidationPurposeBit, "VALIDATION"},
+        {VK_TOOL_PURPOSE_PROFILING_BIT,               "PROFILING"},
+        {VK_TOOL_PURPOSE_TRACING_BIT,                 "TRACING"},
+        {VK_TOOL_PURPOSE_ADDITIONAL_FEATURES_BIT,     "ADDITIONAL_FEATURES"},
+        {VK_TOOL_PURPOSE_MODIFYING_FEATURES_BIT,      "MODIFYING_FEATURES"},
+        {VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT,     "DEBUG_REPORTING"},
+        {VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT,       "DEBUG_MARKERS"},
     };
 
     std::string        out;

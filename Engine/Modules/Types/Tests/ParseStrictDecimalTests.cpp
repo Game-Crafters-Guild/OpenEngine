@@ -1,5 +1,8 @@
 #include <Types/ParseNumber.h>
+#include <Types/FormatNumber.h>
 
+#include <cmath>
+#include <format>
 #include <limits>
 
 #include <gtest/gtest.h>
@@ -96,11 +99,36 @@ TEST(ParseStrictDecimalFloat, ReadsAStrictDecimalThatAFloatHolds)
 
 TEST(ParseStrictDecimalFloat, RefusesWhatParseStrictDecimalRefusesAndPastTheFloatRange)
 {
-    for (const char* text : {"0x10", "inf", "nan", "1.5px", "", "3.5e38", "-1e39", "1e300"})
+    for (const char* text : {"0x10", "inf", "nan", "1.5px", "", "3.5e38", "-1e39", "1e300", "3.4028236e38"})
     {
         float value = -12345.0f;
         EXPECT_FALSE(GameEngine::ParseStrictDecimalFloat(text, value)) << text;
         EXPECT_EQ(-12345.0f, value) << text;
+    }
+}
+
+// The float range ends half a unit in the last place above the largest float: text just below it reads the
+// largest float, with either sign, and text from it on is refused.
+TEST(ParseStrictDecimalFloat, TheRangeEndsHalfAUnitAboveTheLargestFloat)
+{
+    constexpr double kFirstOverflow = static_cast<double>(std::numeric_limits<float>::max()) + 0x1p103;
+    const double lastAccepted = std::nextafter(kFirstOverflow, 0.0);
+    for (const double value : {lastAccepted, -lastAccepted})
+    {
+        float parsed = 0.0f;
+        ASSERT_TRUE(GameEngine::ParseStrictDecimalFloat(std::format("{}", value), parsed)) << value;
+        EXPECT_EQ(std::fabs(parsed), std::numeric_limits<float>::max());
+        EXPECT_TRUE(GameEngine::RoundsToFiniteFloat(value));
+    }
+    float limitText = 0.0f;
+    ASSERT_TRUE(GameEngine::ParseStrictDecimalFloat("-3.4028235e+38", limitText));
+    EXPECT_EQ(limitText, std::numeric_limits<float>::lowest());
+    for (const double value : {kFirstOverflow, -kFirstOverflow})
+    {
+        float parsed = -7.0f;
+        EXPECT_FALSE(GameEngine::ParseStrictDecimalFloat(std::format("{}", value), parsed)) << value;
+        EXPECT_EQ(parsed, -7.0f);
+        EXPECT_FALSE(GameEngine::RoundsToFiniteFloat(value));
     }
 }
 
@@ -134,4 +162,14 @@ TEST(ParseNumber, AcceptsSubnormals)
     EXPECT_EQ(-std::numeric_limits<double>::denorm_min(), doubleValue);
     EXPECT_EQ(std::numeric_limits<float>::denorm_min(), GameEngine::ParseFloat("1e-45"));
     EXPECT_EQ(std::numeric_limits<double>::denorm_min(), GameEngine::ParseDouble("5e-324"));
+}
+
+TEST(ParseNumber, RemoveThousandsSpacesTakesOnlyWellFormedGroups)
+{
+    EXPECT_EQ(GameEngine::RemoveThousandsSpaces("-300 000.0001"), "-300000.0001");
+    EXPECT_EQ(GameEngine::RemoveThousandsSpaces(" 1 234 567 "), "1234567");
+    EXPECT_EQ(GameEngine::RemoveThousandsSpaces("30 00"), "30 00");
+    EXPECT_EQ(GameEngine::RemoveThousandsSpaces("1 2345"), "1 2345");
+    EXPECT_EQ(GameEngine::RemoveThousandsSpaces("12.5"), "12.5");
+    EXPECT_EQ(GameEngine::RemoveThousandsSpaces(GameEngine::InsertThousandsSpaces("-299000.0003")), "-299000.0003");
 }

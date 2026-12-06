@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "Types/FlatMap.h"
 #include "Types/ScopedSubscription.h"
 #include "AssetCore/GUID.h"
 #include "SceneBvh/ThreadedBvhPool.h"
@@ -44,6 +45,11 @@ class DDGIMaterialMapAtlas;
 /// renderer draws, and that geometry already bounces and occludes indirect light:
 /// tracing the proxy as well would count it twice.
 bool DDGITracesInstance(const Rendering::GPUInstance& instance);
+
+/// The mesh index whose plan slot an instance of `meshIndex` traces: a derived mesh row
+/// (MeshGPURegistry::AcquireDerivedRow) draws its source's geometry, so it takes its source's index from
+/// `sourceByDerivedIndex` (MeshGPURegistry::ForEachDerivedRowSource); every other row takes its own.
+uint32_t DDGIPlanMeshIndex(const FlatMap<uint32_t, uint32_t>& sourceByDerivedIndex, uint32_t meshIndex);
 
 // CPU-built scene geometry for the DDGI SOFTWARE trace lane
 // (Shaders/ddgi_trace_sw.comp) — the portable counterpart of

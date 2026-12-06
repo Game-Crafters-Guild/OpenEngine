@@ -15,12 +15,11 @@
 #include "Assets/AudioAsset.h"
 #include "Audio/AudioSystem.h"
 
+#include "AudioOutputProbe.h"
 #include "AudioTestTone.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -48,26 +47,6 @@ constexpr auto kPollInterval = std::chrono::milliseconds(5);
 // latest device block's peak when it is louder than the held value, and zero otherwise.
 constexpr float kMeterReleaseDt = 1.0f;
 constexpr Audio::AudioBusId kMasterBus = 0;
-
-// Written from the audio thread, read from the test thread.
-struct OutputProbe
-{
-    std::atomic<std::uint64_t> Blocks{0};
-    std::atomic<float> MaxPeak{0.0f};
-
-    void OnBlock(const float* samples, std::uint32_t frameCount, std::uint32_t channels)
-    {
-        float peak = 0.0f;
-        const std::uint64_t count = static_cast<std::uint64_t>(frameCount) * channels;
-        for (std::uint64_t i = 0; i < count; ++i)
-            peak = std::max(peak, std::fabs(samples[i]));
-        float previous = MaxPeak.load(std::memory_order_relaxed);
-        while (peak > previous && !MaxPeak.compare_exchange_weak(previous, peak, std::memory_order_relaxed))
-        {
-        }
-        Blocks.fetch_add(1, std::memory_order_release);
-    }
-};
 
 } // namespace
 
@@ -121,18 +100,7 @@ protected:
         return voice;
     }
 
-    bool WaitForBlocks(std::uint64_t count)
-    {
-        const std::uint64_t target = m_Probe.Blocks.load(std::memory_order_acquire) + count;
-        const auto deadline = std::chrono::steady_clock::now() + kBlockWaitTimeout;
-        while (m_Probe.Blocks.load(std::memory_order_acquire) < target)
-        {
-            if (std::chrono::steady_clock::now() > deadline)
-                return false;
-            std::this_thread::sleep_for(kPollInterval);
-        }
-        return true;
-    }
+    bool WaitForBlocks(std::uint64_t count) { return m_Probe.WaitForBlocks(count, kBlockWaitTimeout); }
 
     // Peak of the full mix the capture tap saw over kMeasureBlocks blocks mixed after the
     // current state took effect. Negative when the device stopped delivering blocks.
@@ -168,7 +136,7 @@ protected:
     // callback while m_Assets is alive), then assets.
     std::unique_ptr<AssetManager> m_Assets;
     std::unique_ptr<Audio::AudioSystem> m_Audio;
-    OutputProbe m_Probe;
+    AudioTestSupport::OutputProbe m_Probe;
     GUID m_ClipGuid;
     std::shared_ptr<AudioAsset> m_Clip;
 };

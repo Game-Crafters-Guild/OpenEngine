@@ -1,10 +1,12 @@
 #pragma once
 
+#include "AssetCore/DataAsset.h"
 #include "Ocean/OceanCollisionProvider.h"
 #include "Types/Types.h"
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace GameEngine::Ocean
 {
@@ -78,7 +80,27 @@ public:
 
     bool Validate(std::string* error = nullptr) const;
     bool SaveJson(const std::filesystem::path& path, std::string* error = nullptr) const;
-    bool LoadJson(const std::filesystem::path& path, std::string* error = nullptr);
+    // Reads the settings from the text of a .oceansettings file; false with the reason when it is not valid.
+    bool ParseJson(std::string_view text, std::string* error = nullptr);
 };
+
+} // namespace GameEngine::Ocean
+
+template <>
+struct GameEngine::DataAssetFormat<GameEngine::Ocean::OceanSettingsAsset>
+{
+    static constexpr AssetType kType = AssetType::OceanSettings;
+    static constexpr const char* kNoun = "Ocean settings";
+    static bool Parse(std::span<const uint8> bytes, Ocean::OceanSettingsAsset& settings, std::string& error)
+    {
+        return settings.ParseJson(DataAssetText(bytes), &error);
+    }
+};
+
+namespace GameEngine::Ocean
+{
+
+/// An ocean settings asset (<name>.oceansettings). The asset manager parses it in its load and reload.
+using OceanSettings = DataAsset<OceanSettingsAsset>;
 
 } // namespace GameEngine::Ocean

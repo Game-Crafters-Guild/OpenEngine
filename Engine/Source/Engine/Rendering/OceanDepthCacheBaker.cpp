@@ -162,13 +162,13 @@ void CollectSceneTerrainSources(ECS::World& world,
 bool SampleTerrainFloors(float32 worldX, float32 worldZ, float32& outFloorY, void* userData)
 {
     auto* context = static_cast<TerrainBakeContext*>(userData);
-    const Mathematics::Vector3 point(worldX, 0.0f, worldZ);
+    const Mathematics::WorldPosition point{worldX, 0.0, worldZ};
     bool found = false;
     bool unsampled = false;
     float32 highestFloor = std::numeric_limits<float32>::lowest();
     for (TerrainBakeSource& source : context->Terrains)
     {
-        if (!source.Query.ContainsXZ(worldX, worldZ))
+        if (!source.Query.ContainsXZ(point))
             continue;
         TerrainECS::SurfaceHeightSample sample;
         constexpr TerrainECS::SurfaceHeightPolicy kFinest = TerrainECS::SurfaceHeightPolicy::RequireFinest;
@@ -323,19 +323,6 @@ bool BakeOceanDepthCacheFromSceneMeshes(ECS::World& world,
 
     return Ocean::ComposeOceanDepthCaches(
         partialCaches.data(), static_cast<uint32>(partialCaches.size()), outCache, error);
-}
-
-bool SaveOceanDepthCacheFromSceneMeshes(ECS::World& world,
-                                        const Ocean::OceanDepthCacheBakeDesc& desc,
-                                        const OceanSceneDepthBakeOptions& options,
-                                        const std::filesystem::path& path,
-                                        OceanSceneDepthBakeStats* outStats,
-                                        std::string* error)
-{
-    Ocean::OceanDepthCacheAsset cache;
-    if (!BakeOceanDepthCacheFromSceneMeshes(world, desc, options, cache, outStats, error))
-        return false;
-    return cache.SaveBinary(path, error);
 }
 
 } // namespace GameEngine::Engine::Renderer

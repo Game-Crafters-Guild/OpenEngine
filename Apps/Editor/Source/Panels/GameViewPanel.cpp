@@ -10,17 +10,39 @@
 #include "UI/Assets/UILayoutAsset.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/Controls/Label.h"
+#include "UI/Layout/Docking.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 #include "UI/UiDispatcher.h"
-#include "UI/ViewOverlayHost.h"
+#include "UI/ViewOverlay/ViewOverlayHost.h"
 #include "UI/StyleProperties.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace GameEngine
 {
+namespace
+{
+// True while the viewport holds the editor pointer for a press. The manager keeps the
+// capture by element id, and the viewport's id is unique in its panel.
+bool ViewportHoldsPointer(const UIElement& viewport)
+{
+    const UIManager* ui = viewport.GetOwnerManager();
+    return ui && ui->IsMouseCaptured() && !viewport.GetId().empty() && ui->GetCaptureId() == viewport.GetId();
+}
+
+// The viewport takes the editor pointer for the whole press, as the Scene View does. A
+// captured press moves no focus at its release, so the press gives the viewport the focus
+// here: the view then holds the keyboard, and keys during play reach the game first.
+void HoldPointerForPress(UIElement& viewport, UIEvent& press)
+{
+    press.Capture(&viewport);
+    if (UIManager* ui = viewport.GetOwnerManager())
+        ui->SetFocusById(viewport.GetId());
+}
+} // namespace
 
 GameViewPanel::GameViewPanel()
     : DockPanel("Game View")
@@ -46,6 +68,16 @@ GameViewPanel::~GameViewPanel()
 
     ClearViewportPointerHandlers();
     CancelViewportPointer();
+}
+
+bool GameViewPanel::HoldsKeyboard() const
+{
+    const UIElement* viewport = m_PointerViewport.Get();
+    const UIManager* ui = viewport ? viewport->GetOwnerManager() : nullptr;
+    if (!ui || viewport->GetId().empty() || ui->GetFocusedElementId() != viewport->GetId())
+        return false;
+    // An editor element that holds the pointer (a slider drag) keeps its keys, Escape among them.
+    return !ui->IsMouseCaptured() || ui->GetCaptureId() == viewport->GetId();
 }
 
 void GameViewPanel::ClearViewportPointerHandlers()
@@ -351,19 +383,19 @@ void GameViewPanel::RegisterViewportPointerHandlers(UIElement& viewport)
         return;
     UIElement* const element = &viewport; // outlives the handlers it owns
     m_PointerViewport = UIElement::MakeWeakRef(element);
-    // UIEvent x/y are window-global UI coords. Store the pointer NORMALIZED to the
-    // viewport rect (0..1); the controller scales by the game render extent. This
-    // is robust to DPI and to the render target not being 1:1 with the viewport
-    // element (the HUD is laid out in render-target pixels, not viewport pixels).
+    // UIEvent x/y are window-global UI coords; the pointer goes on normalized to the viewport
+    // rect (0..1), and the controller scales it by the game render extent. While the viewport
+    // holds the pointer for a press, a position outside the rect still reaches the game UI.
     auto forward = [this, element](const UIEvent& e) {
         const float vpW = std::max(1.0f, element->GetLayoutWidth());
         const float vpH = std::max(1.0f, element->GetLayoutHeight());
         const float x = (e.X - element->GetLayoutX()) / vpW;
         const float y = (e.Y - element->GetLayoutY()) / vpH;
-        if (!(x >= 0.0f && x < 1.0f && y >= 0.0f && y < 1.0f))
-            CancelViewportPointer();
-        else
+        const bool inside = x >= 0.0f && x < 1.0f && y >= 0.0f && y < 1.0f;
+        if (inside || (std::isfinite(x) && std::isfinite(y) && ViewportHoldsPointer(*element)))
             ForwardViewportPointer(true, x, y, e.Mods);
+        else
+            CancelViewportPointer();
     };
     try
     {
@@ -372,7 +404,8 @@ void GameViewPanel::RegisterViewportPointerHandlers(UIElement& viewport)
         // Every button edge is forwarded with its index. The edge's own position goes first,
         // so the host hit-tests the press or release where it happened, not where the last
         // move left the pointer.
-        m_PointerTokens[2] = element->RegisterEventHandler(kEventMouseDown, [this, forward](UIEvent& e) {
+        m_PointerTokens[2] = element->RegisterEventHandler(kEventMouseDown, [this, element, forward](UIEvent& e) {
+            HoldPointerForPress(*element, e);
             forward(e);
             ForwardViewportButton(e.Button, true, e.Mods);
         });
@@ -418,6 +451,11 @@ void GameViewPanel::SetNoCameraOverlayVisible(bool visible)
             .Set(Style::Opacity, 0.0f)
             .Set(Style::PointerEvents, false);
     }
+}
+
+GameViewPanel* GameViewPanel::FindDocked(const DockingManager& docking)
+{
+    return dynamic_cast<GameViewPanel*>(docking.GetPanel(EditorPanelIds::GameView));
 }
 
 } // namespace GameEngine

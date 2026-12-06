@@ -6,8 +6,8 @@
 // full-project FBX/thumbnail import storm -> flood of callback-loads). Each
 // LoadAsset(guid, callback) submits a "futureWaitTask" that blocks on the decode
 // future (AssetManager::CreateLoadHandle, the inner lambda's fut.get()); the
-// decode itself is submitted to the SAME pool by an IO reader thread
-// (AssetIOService::SubmitRead -> m_JobSystem->Submit). When more callback-loads
+// decode itself is submitted to the SAME pool by the load's chain step
+// (AssetIOService::SubmitRead -> SubmitChainDecode). When more callback-loads
 // than pool workers are in flight, the futureWaitTasks saturate every worker and
 // the decode producers starve in the queue -> the loads never complete.
 //
@@ -29,6 +29,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h" // AssetSourceDesc
 #include "AssetCore/GUID.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include <atomic>
@@ -80,6 +81,7 @@ struct WarmAssetFixture
 
     std::filesystem::path Dir;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> ReadQueue;
     std::unique_ptr<AssetManager> Assets;
     std::vector<GUID> Guids;
 
@@ -89,12 +91,14 @@ struct WarmAssetFixture
     void Leak()
     {
         (void)Assets.release();
+        (void)ReadQueue.release();
         (void)Pool.release();
     }
 
     void Teardown()
     {
         Assets.reset();
+        ReadQueue.reset();
         Pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(Dir, ec);
@@ -113,8 +117,9 @@ bool BuildWarmFixture(WarmAssetFixture& fx, int count, std::chrono::seconds time
     const std::vector<std::filesystem::path> paths = WriteBinaryAssets(fx.Dir, count);
 
     fx.Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(WarmAssetFixture::kPoolWorkers);
+    fx.ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*fx.Pool);
     fx.Assets = std::make_unique<AssetManager>();
-    if (!fx.Assets->Initialize(fx.Pool.get()))
+    if (!fx.Assets->Initialize(fx.ReadQueue.get()))
         return false;
 
     AssetSourceDesc source;
@@ -170,8 +175,9 @@ TEST(AssetLoadPoolStarvation, ConcurrentCallbackLoadsDoNotStarveTinyPool)
     const std::vector<std::filesystem::path> assetPaths = WriteBinaryAssets(assetDir, kLoadCount);
 
     auto pool = std::make_unique<JobSystem::WorkStealingThreadPool>(kPoolWorkers);
+    auto readQueue = std::make_unique<FileSystem::FileReadQueue>(*pool);
     auto assets = std::make_unique<AssetManager>();
-    ASSERT_TRUE(assets->Initialize(pool.get()));
+    ASSERT_TRUE(assets->Initialize(readQueue.get()));
 
     AssetSourceDesc source;
     source.Alias = "starve";
@@ -209,11 +215,8 @@ TEST(AssetLoadPoolStarvation, ConcurrentCallbackLoadsDoNotStarveTinyPool)
             AssetLoadPriority::High));
     }
 
-    // Pre-fix: the futureWaitTasks (submitted synchronously here) grab all pool
-    // workers and block on decode futures; the decodes (submitted afterward by IO
-    // reader threads) starve -> `completed` stalls and this loop exhausts the
-    // timeout. Post-fix: callbacks fire on decode completion -> completed reaches
-    // kLoadCount well before the deadline.
+    // A load's callback runs when its decode completes and holds no pool worker while it waits, so the decodes
+    // that the AssetIOService submits find a worker and `completed` reaches kLoadCount before the deadline.
     const auto deadline = std::chrono::steady_clock::now() + kTimeout;
     while (completed.load(std::memory_order_acquire) < kLoadCount &&
            std::chrono::steady_clock::now() < deadline)
@@ -235,6 +238,7 @@ TEST(AssetLoadPoolStarvation, ConcurrentCallbackLoadsDoNotStarveTinyPool)
         // waits on in-flight loads, and joining the pool joins idle workers.
         handles.clear();
         assets.reset();
+        readQueue.reset();
         pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(assetDir, ec);
@@ -247,6 +251,7 @@ TEST(AssetLoadPoolStarvation, ConcurrentCallbackLoadsDoNotStarveTinyPool)
         // failure is reported and the process moves on; the OS reaps the parked
         // threads at exit. (Temp dir is left behind; it is a unique scratch path.)
         (void)assets.release();
+        (void)readQueue.release();
         (void)pool.release();
     }
 }

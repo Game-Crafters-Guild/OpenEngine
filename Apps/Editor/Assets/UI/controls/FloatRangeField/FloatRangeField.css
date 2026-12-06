@@ -1,0 +1,17 @@
+/* The two values share the width of the row in equal parts; the word "to" keeps its width between them. */
+.float-range-field-group {
+	flex-direction: row;
+	align-items: center;
+	gap: 6px;
+}
+
+.float-range-field-value {
+	flex: 1 1 0%;
+	min-width: 0;
+}
+
+.float-range-field-to {
+	flex-shrink: 0;
+	white-space: nowrap;
+	color: var(--ui_color_text_dim);
+}

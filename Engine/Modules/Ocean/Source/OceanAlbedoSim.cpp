@@ -109,9 +109,9 @@ bool OceanAlbedoSim::Initialize(IDevice* device)
     return true;
 }
 
-bool OceanAlbedoSim::BeginFrame(float cameraX, float cameraZ)
+bool OceanAlbedoSim::BeginFrame(const OceanSnapEye& eye)
 {
-    if (m_Albedo.SnapToCamera(cameraX, cameraZ))
+    if (m_Albedo.SnapToCamera(eye))
         m_DispatchDirty = true;
     return m_DispatchDirty;
 }

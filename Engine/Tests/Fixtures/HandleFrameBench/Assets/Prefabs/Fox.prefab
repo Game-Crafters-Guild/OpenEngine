@@ -1,0 +1,16 @@
+[prefab version=1]
+
+[entity id="root"]
+Name.value = "Fox"
+MeshRenderer.meshAsset = [path="Models/Fox/Fox.glb"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Animator.active = true
+Animator.loop = true
+Animator.source = "Clip"
+Animator.assignedAnimation = "Walk"
+Animator.autoPlayOnEnterPlayMode = true
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 1, 0, 0)
+Transform.scale = (0.025, 0.025, 0.025)

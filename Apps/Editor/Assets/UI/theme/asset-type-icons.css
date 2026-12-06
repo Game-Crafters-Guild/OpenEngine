@@ -1,0 +1,62 @@
+/* The editor's glyph for a file of each asset type. An element shows one when it has the class
+   `asset-type-icon` and the type's class from AssetSearchProvider::GetIconClassForType, or `icon-folder`
+   for a folder. The element sets its own size. Each rule is the base class plus the type's class, so the
+   same type classes elsewhere (the search dialog's colored squares) keep their look. */
+
+.asset-type-icon {
+	background-size: contain;
+	background-repeat: no-repeat;
+	background-position: center;
+	background-image-tint: var(--ui_icon_tint_standard);
+}
+
+/* A file whose type the editor does not know, such as Markdown or plain text: a page. */
+.asset-type-icon.icon-unknown {
+	background-image: url("editor:Icons/document.svg");
+}
+
+.asset-type-icon.icon-folder {
+	background-image: url("editor:Icons/folder.svg");
+}
+
+.asset-type-icon.icon-texture {
+	background-image: url("editor:Icons/image.svg");
+}
+
+/* Code: the set's white stroke glyph, which the Settings tree also uses. The Assets panel's codeicon.svg is
+   a gray fill that reads under 3:1 on an item's ground at 16 px. */
+.asset-type-icon.icon-script {
+	background-image: url("editor:Icons/SettingsScript.svg");
+}
+
+.asset-type-icon.icon-shader {
+	background-image: url("editor:Icons/SettingsScript.svg");
+}
+
+.asset-type-icon.icon-scene {
+	background-image: url("editor:Icons/sceneicon.svg");
+}
+
+.asset-type-icon.icon-material {
+	background-image: url("editor:Icons/material.svg");
+}
+
+.asset-type-icon.icon-model {
+	background-image: url("editor:Icons/3d.svg");
+}
+
+.asset-type-icon.icon-animation {
+	background-image: url("editor:Icons/film.svg");
+}
+
+.asset-type-icon.icon-audio {
+	background-image: url("editor:Icons/music-note-icon@32px.svg");
+}
+
+/* The prefab glyph has its own color (theme/tokens.css), so it is not tinted grey. */
+.asset-type-icon.icon-prefab {
+	background-image: url("editor:Icons/PrefabAsset.svg");
+	background-image-tint: var(--ui_color_text_bright);
+}
+
+/* `icon-font` has no glyph in the editor's icon set and shows none. */

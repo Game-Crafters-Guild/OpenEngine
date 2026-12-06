@@ -2,9 +2,10 @@
 
 #include "Lexical.h"
 
-#include <map>
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -27,12 +28,12 @@ namespace MarkerAttachment
 // acceptable since the marker convention is a // line comment.
 inline bool IsBlankOrCommentLine(std::string_view line)
 {
-    const std::string_view t = Lexical::TrimView(line);
+    const std::string_view t = TrimAnyOfView(line, Lexical::kWhiteSpace);
     if (t.empty())
         return true;
-    if (Lexical::StartsWith(t, "//"))
+    if (t.starts_with("//"))
         return true;
-    return Lexical::StartsWith(t, "/*") && Lexical::EndsWith(t, "*/");
+    return t.starts_with("/*") && t.ends_with("*/");
 }
 
 // The marker line, if any, within the contiguous comment/blank run immediately above
@@ -54,17 +55,17 @@ std::optional<int> InPrecedingCommentRun(const std::vector<std::string>& lines, 
 // The line of the struct-level marker ("// @ge-no-add") that attaches to the struct whose
 // declaration head sits on `declLine`: the declaration line itself, or a line of the contiguous
 // comment/blank run immediately preceding it.
-inline std::optional<int> StructMarkerLine(const std::vector<std::string>& lines, int declLine, const std::set<int>& markerLines)
+inline std::optional<int> StructMarkerLine(const std::vector<std::string>& lines, int declLine, const FlatSet<int>& markerLines)
 {
-    if (declLine < 1 || markerLines.empty())
+    if (declLine < 1 || markerLines.Empty())
         return std::nullopt;
-    if (markerLines.count(declLine) != 0)
+    if (markerLines.Contains(declLine))
         return declLine;
-    return InPrecedingCommentRun(lines, declLine, [&](int line) { return markerLines.count(line) != 0; });
+    return InPrecedingCommentRun(lines, declLine, [&](int line) { return markerLines.Contains(line); });
 }
 
 // True when a struct-level marker attaches to the struct whose declaration head sits on `declLine`.
-inline bool StructMarkerAttached(const std::vector<std::string>& lines, int declLine, const std::set<int>& markerLines)
+inline bool StructMarkerAttached(const std::vector<std::string>& lines, int declLine, const FlatSet<int>& markerLines)
 {
     return StructMarkerLine(lines, declLine, markerLines).has_value();
 }
@@ -73,35 +74,35 @@ inline bool StructMarkerAttached(const std::vector<std::string>& lines, int decl
 // whose declaration spans lines [declLine, endLine]: anywhere within that range (a trailing
 // "// @ge-..." on the field's line, including the line of a multi-line initializer's
 // terminating ';'), or on the preceding comment/blank run.
-inline bool FieldMarkerAttached(const std::vector<std::string>& lines, int declLine, int endLine, const std::set<int>& markerLines)
+inline bool FieldMarkerAttached(const std::vector<std::string>& lines, int declLine, int endLine, const FlatSet<int>& markerLines)
 {
-    if (markerLines.empty() || declLine < 1)
+    if (markerLines.Empty() || declLine < 1)
         return false;
 
     const int last = endLine >= declLine ? endLine : declLine;
     for (int line = declLine; line <= last; ++line)
-        if (markerLines.count(line) != 0)
+        if (markerLines.Contains(line))
             return true;
 
-    return InPrecedingCommentRun(lines, declLine, [&](int line) { return markerLines.count(line) != 0; }).has_value();
+    return InPrecedingCommentRun(lines, declLine, [&](int line) { return markerLines.Contains(line); }).has_value();
 }
 
 // The field-level marker payload ("// @ge-tooltip Text", "// @ge-range 0 1") attached to a
 // field, using the same line-range / preceding-comment-run rules as FieldMarkerAttached.
 template <typename TValue>
 std::optional<TValue> FieldValueMarkerAttached(const std::vector<std::string>& lines, int declLine, int endLine,
-                                               const std::map<int, TValue>& markerLines)
+                                               const FlatMap<int, TValue>& markerLines)
 {
-    if (markerLines.empty() || declLine < 1)
+    if (markerLines.Empty() || declLine < 1)
         return std::nullopt;
 
     const int last = endLine >= declLine ? endLine : declLine;
     for (int line = declLine; line <= last; ++line)
-        if (auto it = markerLines.find(line); it != markerLines.end())
-            return it->second;
+        if (const TValue* value = markerLines.Find(line))
+            return *value;
 
-    if (std::optional<int> line = InPrecedingCommentRun(lines, declLine, [&](int l) { return markerLines.count(l) != 0; }))
-        return markerLines.at(*line);
+    if (std::optional<int> line = InPrecedingCommentRun(lines, declLine, [&](int l) { return markerLines.Contains(l); }))
+        return *markerLines.Find(*line);
     return std::nullopt;
 }
 

@@ -13,9 +13,6 @@
 namespace GameEngine::ComponentScanner::NumberFormat
 {
 
-using Lexical::IsAsciiDigit;
-using Lexical::Trim;
-using Lexical::TrimView;
 namespace
 {
 
@@ -46,9 +43,9 @@ LiteralStatus ParseCanonicalNumber(const std::string& text, Number& value)
 
 bool IsIntegerLiteral(std::string_view text)
 {
-    std::string_view t = TrimView(text);
+    std::string_view t = TrimAnyOfView(text, Lexical::kWhiteSpace);
     if (!t.empty() && t[0] == '-')
-        t = TrimView(t.substr(1));
+        t = TrimAnyOfView(t.substr(1), Lexical::kWhiteSpace);
     while (!t.empty() && (t.back() == 'u' || t.back() == 'U' || t.back() == 'l' || t.back() == 'L'))
         t.remove_suffix(1);
     if (t.empty())
@@ -61,9 +58,9 @@ bool IsIntegerLiteral(std::string_view text)
 
 bool IsFloatLiteral(std::string_view text)
 {
-    std::string_view t = TrimView(text);
+    std::string_view t = TrimAnyOfView(text, Lexical::kWhiteSpace);
     if (!t.empty() && t[0] == '-')
-        t = TrimView(t.substr(1));
+        t = TrimAnyOfView(t.substr(1), Lexical::kWhiteSpace);
     if (!t.empty() && (t.back() == 'f' || t.back() == 'F'))
         t.remove_suffix(1);
     if (t.empty())
@@ -96,7 +93,7 @@ bool IsFloatLiteral(std::string_view text)
 
 std::optional<double> ParseDouble(std::string_view text)
 {
-    std::string_view s = Lexical::TrimView(text);
+    std::string_view s = TrimAnyOfView(text, Lexical::kWhiteSpace);
     if (s.empty())
         return std::nullopt;
 
@@ -111,7 +108,7 @@ std::optional<double> ParseDouble(std::string_view text)
     // would accept.
     std::size_t i = 0;
     std::size_t mantissaDigits = 0;
-    while (i < s.size() && Lexical::IsAsciiDigit(s[i]))
+    while (i < s.size() && IsAsciiDigit(s[i]))
     {
         ++i;
         ++mantissaDigits;
@@ -119,7 +116,7 @@ std::optional<double> ParseDouble(std::string_view text)
     if (i < s.size() && s[i] == '.')
     {
         ++i;
-        while (i < s.size() && Lexical::IsAsciiDigit(s[i]))
+        while (i < s.size() && IsAsciiDigit(s[i]))
         {
             ++i;
             ++mantissaDigits;
@@ -133,7 +130,7 @@ std::optional<double> ParseDouble(std::string_view text)
         if (i < s.size() && (s[i] == '+' || s[i] == '-'))
             ++i;
         std::size_t exponentDigits = 0;
-        while (i < s.size() && Lexical::IsAsciiDigit(s[i]))
+        while (i < s.size() && IsAsciiDigit(s[i]))
         {
             ++i;
             ++exponentDigits;
@@ -226,10 +223,10 @@ CanonicalNumber CanonicalInteger(std::string_view literal)
 {
     if (!IsIntegerLiteral(literal))
         return {};
-    std::string_view t = TrimView(literal);
+    std::string_view t = TrimAnyOfView(literal, Lexical::kWhiteSpace);
     const bool negative = !t.empty() && t[0] == '-';
     if (negative)
-        t = TrimView(t.substr(1));
+        t = TrimAnyOfView(t.substr(1), Lexical::kWhiteSpace);
     while (!t.empty() && (t.back() == 'u' || t.back() == 'U' || t.back() == 'l' || t.back() == 'L'))
         t.remove_suffix(1);
     const bool hex = t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
@@ -254,7 +251,7 @@ CanonicalNumber CanonicalFloat(std::string_view literal)
     }
     else if (IsFloatLiteral(literal))
     {
-        t = Trim(literal);
+        t = std::string(TrimAnyOfView(literal, Lexical::kWhiteSpace));
         if (t.back() == 'f' || t.back() == 'F')
             t.pop_back();
     }
@@ -273,7 +270,7 @@ CanonicalNumber CanonicalFloat(std::string_view literal)
 
 CanonicalNumber CanonicalDouble(std::string_view literal)
 {
-    std::string t = Trim(literal);
+    std::string t(TrimAnyOfView(literal, Lexical::kWhiteSpace));
     if (const CanonicalNumber integer = CanonicalInteger(t); integer.Status != LiteralStatus::NotALiteral)
     {
         if (integer.Status == LiteralStatus::OutOfRange)

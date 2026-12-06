@@ -1,9 +1,9 @@
 #include "Engine/Rendering/Pipeline/Nodes/FullscreenShaderNode.h"
 
 #include "Core/Engine.h"
+#include "Engine/Rendering/Pipeline/PipelineEnumTables.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
-#include "Engine/Rendering/Pipeline/ViewExposureCompensation.h"
 #include "Engine/Rendering/Pipeline/ViewExposureHistory.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
@@ -21,17 +21,20 @@
 #include "Rendering/Passes/TonemapPass.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Materials/Shader/ShaderMetaValidation.h"
+#include "Types/FlatSet.h"
+#include "Types/InlineVector.h"
 #include "Types/StringId.h"
 
 #include <algorithm>
 #include <limits>
 #include <atomic>
+#include <cassert>
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <nlohmann/json.hpp>
-#include <unordered_set>
 
 namespace GameEngine::Engine::Renderer { using namespace ::GameEngine::Rendering; }
 
@@ -47,11 +50,22 @@ class FullscreenShaderNodeRenderer
   public:
     struct PassCustomization
     {
+        struct SampledTexture
+        {
+            const std::string* Binding = nullptr; // A string of the node.
+            RenderGraph::RGTexture Texture{};
+        };
+        struct FloatPushConstant
+        {
+            const std::string* Name = nullptr; // A string of the node.
+            float Value = 0.0f;
+        };
+
         RenderGraph::RGTexture Output{};
         // Textures the pass samples besides its declared inputs: its own output from an earlier
         // frame (a temporal history), so they hold what the output holds.
-        std::vector<std::pair<std::string, RenderGraph::RGTexture>> SampledTextures;
-        std::vector<std::pair<std::string, float>> FloatPushConstants;
+        InlineVector<SampledTexture, 1> SampledTextures;
+        InlineVector<FloatPushConstant, 1> FloatPushConstants;
     };
 
     using PassCustomizer = std::function<bool(
@@ -72,12 +86,66 @@ class FullscreenShaderNodeRenderer
     {
         return node.m_Id;
     }
+
+#if GE_DEBUG_INSTRUMENTATION
+    // Where the names a pass record points to live. An insert into their containers moves or shifts
+    // them, so the pass checks at execute that this storage is the one it saw at declare.
+    struct NameStorage
+    {
+        const std::string* InputNames = nullptr;
+        std::size_t InputNameCount = 0;
+        const std::string* BufferNames = nullptr;
+        std::size_t BufferNameCount = 0;
+        const std::string* AssetTextureNames = nullptr;
+        std::size_t AssetTextureCount = 0;
+        bool operator==(const NameStorage&) const = default;
+    };
+    static NameStorage NameStorageOf(const FullscreenShaderNode& node)
+    {
+        const auto& assets = node.m_AssetTextures;
+        return {node.m_InputNames.data(), node.m_InputNames.size(), node.m_BufferNames.data(),
+                node.m_BufferNames.size(), assets.Empty() ? nullptr : &assets.begin()->first, assets.Size()};
+    }
+#endif
 };
 
 } // namespace Detail
 
 namespace
 {
+// The bindings and graph edges of one fullscreen pass. A name points into a string of the node.
+// Past the inline count a list moves to one heap block.
+struct TextureBinding
+{
+    const std::string* Name = nullptr;
+    Rendering::TextureHandle Texture{};
+};
+struct BufferBinding
+{
+    const std::string* Name = nullptr;
+    Rendering::BufferHandle Buffer{};
+    uint64_t Offset = 0;
+    uint64_t Size = 0;
+};
+struct TextureEdge
+{
+    RenderGraph::RGTexture Texture{};
+    bool IsWrite = false;
+};
+struct BufferEdge
+{
+    RenderGraph::RGBuffer Buffer{};
+    bool IsWrite = false;
+    RenderGraph::RGBufferRead ReadAccess = RenderGraph::RGBufferRead::Storage;
+};
+// The largest fullscreen nodes of the engine's pipelines bind 8 textures, or 4 buffers.
+constexpr std::size_t kInlinePassTextures = 8;
+constexpr std::size_t kInlinePassBuffers = 4;
+using TextureBindingList = InlineVector<TextureBinding, kInlinePassTextures>;
+using TextureEdgeList = InlineVector<TextureEdge, kInlinePassTextures>;
+using BufferBindingList = InlineVector<BufferBinding, kInlinePassBuffers>;
+using BufferEdgeList = InlineVector<BufferEdge, kInlinePassBuffers>;
+
 // The textures only RenderServices can provide, by the shader binding name a node lists in
 // "serviceTextures". The bind and the refusal of an unlisted one both read this table.
 enum class ServiceTexture : uint8_t
@@ -120,6 +188,13 @@ bool IsGateInactive(const PostProcessSettings& settings, const std::string& gate
     float value = 1.0f;
     return settings.TryReadField(gate, value) && std::abs(value) <= kSkipEpsilon;
 }
+
+// An outside import counts as attachable: the graph does not know its usage. Any other texture
+// must state RenderTarget, as RGPassBuilder::AttachColor requires.
+bool IsColorAttachable(const RenderGraph::RGResourceDesc& desc)
+{
+    return desc.UsageNotStated || (desc.Usage & static_cast<uint32_t>(TextureUsage::RenderTarget)) != 0u;
+}
 } // namespace
 
 FullscreenShaderNode::~FullscreenShaderNode()
@@ -138,7 +213,7 @@ FullscreenShaderNode::~FullscreenShaderNode()
         }
     }
     m_BasePipelineId = {};
-    m_Set0Layout = {};
+    m_Set0Desc.layout = {};
     m_ShaderMeta.reset();
     m_Device = nullptr;
 }
@@ -147,21 +222,21 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
 {
     m_Id = std::move(nodeId);
     m_Json = std::move(nodeJson);
-    m_Inputs.clear();
-    m_InputGates.clear();
+    m_Inputs.Clear();
+    m_InputGates.Clear();
     m_OptionalInputs.clear();
-    m_AssetTextures.clear();
-    m_InputUsages.clear();
-    m_Buffers.clear();
-    m_BufferUsages.clear();
-    m_Samplers.clear();
+    m_AssetTextures.Clear();
+    m_InputUsages.Clear();
+    m_Buffers.Clear();
+    m_BufferUsages.Clear();
+    m_Samplers.Clear();
     m_OutputRef = Names::View::Resolve;
     m_ShaderPkg.clear();
     m_RequiredPackage.clear();
     m_VsBytes.clear();
     m_FsBytes.clear();
     m_BasePipelineId = {};
-    m_Set0Layout = {};
+    m_Set0Desc.layout = {};
     m_ShaderMeta.reset();
     m_PipelineDebugName.clear();
     m_AlphaBlend = false;
@@ -203,7 +278,7 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
             {
                 if (!it.value().is_string())
                     continue;
-                m_Inputs[it.key()] = it.value().get<std::string>();
+                m_Inputs.InsertOrAssign(it.key(), it.value().get<std::string>());
             }
         }
         if (j.contains("assetTextures") && j["assetTextures"].is_object())
@@ -211,7 +286,7 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
             for (auto it = j["assetTextures"].begin(); it != j["assetTextures"].end(); ++it)
             {
                 if (it.value().is_string())
-                    m_AssetTextures[it.key()] = it.value().get<std::string>();
+                    m_AssetTextures.InsertOrAssign(it.key(), it.value().get<std::string>());
             }
         }
         if (j.contains("inputUsages") && j["inputUsages"].is_object())
@@ -220,7 +295,7 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
             {
                 if (!it.value().is_string())
                     continue;
-                m_InputUsages[it.key()] = it.value().get<std::string>();
+                m_InputUsages.InsertOrAssign(it.key(), it.value().get<std::string>());
             }
         }
 
@@ -230,7 +305,7 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
             {
                 if (!it.value().is_string())
                     continue;
-                m_Samplers[it.key()] = it.value().get<std::string>();
+                m_Samplers.InsertOrAssign(it.key(), it.value().get<std::string>());
             }
         }
 
@@ -240,7 +315,7 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
             {
                 if (!it.value().is_string())
                     continue;
-                m_Buffers[it.key()] = it.value().get<std::string>();
+                m_Buffers.InsertOrAssign(it.key(), it.value().get<std::string>());
             }
         }
         if (j.contains("bufferUsages") && j["bufferUsages"].is_object())
@@ -249,7 +324,7 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
             {
                 if (!it.value().is_string())
                     continue;
-                m_BufferUsages[it.key()] = it.value().get<std::string>();
+                m_BufferUsages.InsertOrAssign(it.key(), it.value().get<std::string>());
             }
         }
 
@@ -352,7 +427,7 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
             for (auto it = j["inputGates"].begin(); it != j["inputGates"].end(); ++it)
             {
                 if (it.value().is_string())
-                    m_InputGates.emplace(it.key(), it.value().get<std::string>());
+                    m_InputGates.InsertOrAssign(it.key(), it.value().get<std::string>());
             }
         }
 
@@ -395,10 +470,10 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
     }
 
     // Pre-build stable name arrays for zero-copy lambda captures.
-    m_InputNames.reserve(m_Inputs.size());
+    m_InputNames.reserve(m_Inputs.Size());
     for (const auto& in : m_Inputs)
         m_InputNames.push_back(in.first);
-    m_BufferNames.reserve(m_Buffers.size());
+    m_BufferNames.reserve(m_Buffers.Size());
     for (const auto& in : m_Buffers)
         m_BufferNames.push_back(in.first);
 
@@ -414,7 +489,7 @@ bool TemporalFullscreenShaderNode::Initialize(std::string nodeId, std::string no
 
     m_HistoryBinding.clear();
     m_HistoryValidPushConstant.clear();
-    m_History.clear();
+    m_History.Clear();
     try
     {
         const auto j = nlohmann::json::parse(temporalJson);
@@ -479,8 +554,7 @@ void TemporalFullscreenShaderNode::DeclareForView(ViewDeclare& d)
             if (outputDesc.SampleCount != 1)
             {
                 if (!m_HistoryValidPushConstant.empty())
-                    customization.FloatPushConstants.emplace_back(
-                        m_HistoryValidPushConstant, 0.0f);
+                    customization.FloatPushConstants.PushBack({&m_HistoryValidPushConstant, 0.0f});
                 return true;
             }
 
@@ -498,7 +572,7 @@ void TemporalFullscreenShaderNode::DeclareForView(ViewDeclare& d)
             const uint32_t viewId = static_cast<uint32_t>(d.View.id);
             const uint64_t worldId = d.View.worldId;
             const uint64_t frameIndex = d.Frame.FrameIndex();
-            auto& history = m_History[viewId];
+            auto& history = m_History.GetOrInsert(viewId);
             const uint32_t parity = static_cast<uint32_t>(history.HistoryFrame & 1ull);
             Rendering::TextureDesc historyDesc{};
             historyDesc.width = outputDesc.Width;
@@ -514,16 +588,17 @@ void TemporalFullscreenShaderNode::DeclareForView(ViewDeclare& d)
             historyDesc.persistent = true;
             historyDesc.debugName = "Fullscreen.TemporalHistory";
 
-            const std::string historyBase =
-                "Pipeline.Fullscreen." + Detail::FullscreenShaderNodeRenderer::NodeId(*this) +
-                ".History.View" +
-                std::to_string(viewId);
-            RenderGraph::RGTexture historyWrite = d.Frame.ImportPersistentTexture(
-                (historyBase + "." + std::to_string(parity)).c_str(), historyDesc);
+            if (history.TextureNames[0].empty())
+            {
+                for (uint32_t slot = 0; slot < 2; ++slot)
+                    history.TextureNames[slot] = std::format("Pipeline.Fullscreen.{}.History.View{}.{}",
+                                                             Detail::FullscreenShaderNodeRenderer::NodeId(*this), viewId, slot);
+            }
+            RenderGraph::RGTexture historyWrite =
+                d.Frame.ImportPersistentTexture(history.TextureNames[parity].c_str(), historyDesc);
             bool historyReadFresh = false;
             RenderGraph::RGTexture historyRead = d.Frame.ImportPersistentTexture(
-                (historyBase + "." + std::to_string(parity ^ 1u)).c_str(), historyDesc,
-                &historyReadFresh);
+                history.TextureNames[parity ^ 1u].c_str(), historyDesc, &historyReadFresh);
             const bool historyValid = ComputeHistoryValid(
                 history.HistoryFrame, history.LastWrittenFrame, frameIndex, history.Width,
                 history.Height, outputDesc.Width, outputDesc.Height, history.WorldId, worldId,
@@ -531,8 +606,7 @@ void TemporalFullscreenShaderNode::DeclareForView(ViewDeclare& d)
             if (!historyRead.IsValid() || !historyWrite.IsValid())
             {
                 if (!m_HistoryValidPushConstant.empty())
-                    customization.FloatPushConstants.emplace_back(
-                        m_HistoryValidPushConstant, 0.0f);
+                    customization.FloatPushConstants.PushBack({&m_HistoryValidPushConstant, 0.0f});
                 history.LastWrittenFrame = std::numeric_limits<uint64_t>::max();
                 history.HistoryFrame = 0;
             }
@@ -540,11 +614,11 @@ void TemporalFullscreenShaderNode::DeclareForView(ViewDeclare& d)
             {
                 if (!m_HistoryValidPushConstant.empty())
                 {
-                    customization.FloatPushConstants.emplace_back(
-                        m_HistoryValidPushConstant, historyValid ? 1.0f : 0.0f);
+                    customization.FloatPushConstants.PushBack(
+                        {&m_HistoryValidPushConstant, historyValid ? 1.0f : 0.0f});
                 }
                 customization.Output = historyWrite;
-                customization.SampledTextures.emplace_back(m_HistoryBinding, historyRead);
+                customization.SampledTextures.PushBack({&m_HistoryBinding, historyRead});
                 // The renderer declares the pass unconditionally once this
                 // customization is accepted, and its fullscreen draw covers
                 // every texel of this parity's history: discharge the pool's
@@ -580,7 +654,7 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
             m_LinearRepeatSampler = {};
         }
         m_BasePipelineId = {};
-        m_Set0Layout = {};
+        m_Set0Desc.layout = {};
         m_ShaderMeta.reset();
     }
     m_Device = device;
@@ -709,15 +783,13 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
                 }
             }
 
-            // Apply meta to the typed desc: builds + interns set layouts and
-            // populates push constants. The patch callback snapshots set-0
-            // for draw-time descriptor allocation. DB-eligibility is now set
-            // by the Vulkan backend at layout-create time (see
-            // VulkanDevice.cpp:11908) so no per-callsite flip is needed.
-            m_Set0Layout = Rendering::DescriptorSetLayoutDesc{};
+            // Apply the meta to the typed desc: it interns the set layouts and fills the push constants. The patch
+            // callback keeps the set-0 layout for each draw. The Vulkan backend decides descriptor-buffer use when it
+            // creates a layout, so this node sets no flag.
+            m_Set0Desc.layout = {};
             auto patchLayout = [this](uint32_t setIndex, GameEngine::Rendering::DescriptorSetLayoutDesc& dsl) {
                 if (setIndex == 0)
-                    m_Set0Layout = dsl;
+                    m_Set0Desc.layout = dsl;
             };
 
             std::string err;
@@ -735,9 +807,9 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
             }
 
             // Validate that declared node inputs exist in the shader's set0 bindings (by name).
-            if (!m_LoggedMissingBindings && !m_Inputs.empty())
+            if (!m_LoggedMissingBindings && !m_Inputs.Empty())
             {
-                std::unordered_set<std::string> set0Names;
+                FlatSet<std::string> set0Names;
                 for (const auto& s : m_ShaderMeta->Sets)
                 {
                     if (s.Set != 0)
@@ -745,21 +817,21 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
                     for (const auto& b : s.Bindings)
                     {
                         if (!b.Name.empty())
-                            set0Names.insert(b.Name);
+                            set0Names.Insert(b.Name);
                     }
                     break;
                 }
                 std::vector<std::string> missing;
                 for (const auto& in : m_Inputs)
                 {
-                    if (set0Names.find(in.first) == set0Names.end())
+                    if (!set0Names.Contains(in.first))
                     {
                         missing.push_back(in.first);
                     }
                 }
                 for (const auto& in : m_AssetTextures)
                 {
-                    if (set0Names.find(in.first) == set0Names.end())
+                    if (!set0Names.Contains(in.first))
                         missing.push_back(in.first);
                 }
                 if (!missing.empty())
@@ -780,9 +852,9 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
                 }
             }
 
-            if (!m_LoggedMissingBufferBindings && !m_Buffers.empty())
+            if (!m_LoggedMissingBufferBindings && !m_Buffers.Empty())
             {
-                std::unordered_set<std::string> set0Names;
+                FlatSet<std::string> set0Names;
                 for (const auto& s : m_ShaderMeta->Sets)
                 {
                     if (s.Set != 0)
@@ -790,14 +862,14 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
                     for (const auto& b : s.Bindings)
                     {
                         if (!b.Name.empty())
-                            set0Names.insert(b.Name);
+                            set0Names.Insert(b.Name);
                     }
                     break;
                 }
                 std::vector<std::string> missing;
                 for (const auto& in : m_Buffers)
                 {
-                    if (set0Names.find(in.first) == set0Names.end())
+                    if (!set0Names.Contains(in.first))
                         missing.push_back(in.first);
                 }
                 if (!missing.empty())
@@ -824,10 +896,12 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
 }
 
 GameEngine::Rendering::SamplerHandle
-FullscreenShaderNode::SamplerForPreset(const std::string& preset) const
+FullscreenShaderNode::SamplerForPreset(std::string_view preset) const
 {
-    const std::string p = ToLowerAscii(preset);
-    if (p == "linearrepeat" || p == "linear_repeat" || p == "repeat" || p == "wrap")
+    if (EqualsIgnoreCase(preset, "linearrepeat") ||
+        EqualsIgnoreCase(preset, "linear_repeat") ||
+        EqualsIgnoreCase(preset, "repeat") ||
+        EqualsIgnoreCase(preset, "wrap"))
         return m_LinearRepeatSampler.IsValid() ? m_LinearRepeatSampler : m_LinearClampSampler;
     return m_LinearClampSampler;
 }
@@ -842,38 +916,42 @@ void FullscreenShaderNode::Declare(RenderPipelineInstance& instance,
     EnsureCachedResources(m_RenderServices->GetDevice());
 }
 
-void FullscreenShaderNode::RequestPausedViewPipelines(const PausedViewPrewarm& prewarm)
+void FullscreenShaderNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
     // The gates of the live declare (Detail::FullscreenShaderNodeRenderer::Declare): with a missing
     // package, shader or service texture, or skipWhen fields that all hold, the node draws nothing.
-    if (!m_RequiredPackage.empty() && !prewarm.Services.IsPackageAvailable(m_RequiredPackage))
+    if (!m_RequiredPackage.empty() && !ahead.Services.IsPackageAvailable(m_RequiredPackage))
         return;
-    EnsureCachedResources(prewarm.Services.GetDevice());
+    EnsureCachedResources(ahead.Services.GetDevice());
     if (!m_Device || !m_BasePipelineId.IsValid() ||
         !Detail::FullscreenShaderNodeRenderer::MissingServiceTextures(*this).empty())
         return;
     if (Detail::FullscreenShaderNodeRenderer::IsSkippedBy(
-            *this, Detail::FullscreenShaderNodeRenderer::ViewSettings(*this, prewarm.Services, prewarm.View.id,
-                                                                      prewarm.View.worldId, prewarm.RenderHeight)))
+            *this, Detail::FullscreenShaderNodeRenderer::ViewSettings(*this, ahead.Services, ahead.View.id,
+                                                                      ahead.View.worldId, ahead.RenderHeight)))
         return;
-    if (const std::optional<GameEngine::Rendering::PipelineFormatKey> key = prewarm.SingleColorTargetKey(m_OutputRef))
+    if (const std::optional<GameEngine::Rendering::PipelineFormatKey> key = ahead.SingleColorTargetKey(m_OutputRef))
         m_Device->RequestGraphicsPipeline(m_BasePipelineId, *key);
+    // A draw into a multisampled View.Color is resolved after the node's last pass.
+    if (m_OutputRef == Names::View::Color)
+        ahead.RequestMsaaColorResolvePipeline();
 }
 
 bool FullscreenShaderNode::HasPassthroughSource() const
 {
-    return !m_PassthroughInputName.empty() || m_Inputs.size() == 1;
+    return !m_PassthroughInputName.empty() || m_Inputs.Size() == 1;
 }
 
 void FullscreenShaderNode::StitchThrough(ViewDeclare& d)
 {
-    std::string srcRef;
+    // A view of the node's own input ref. ResolveTexture reads it before anything changes m_Inputs.
+    std::string_view srcRef;
     if (!m_PassthroughInputName.empty())
     {
-        if (auto it = m_Inputs.find(m_PassthroughInputName); it != m_Inputs.end())
-            srcRef = it->second;
+        if (const std::string* ref = m_Inputs.Find(m_PassthroughInputName))
+            srcRef = *ref;
     }
-    else if (m_Inputs.size() == 1)
+    else if (m_Inputs.Size() == 1)
     {
         // Every single-input stage passes its sole input through — the old
         // graph auto-detected exactly this (the generic implicit rule).
@@ -887,7 +965,7 @@ void FullscreenShaderNode::StitchThrough(ViewDeclare& d)
             Logger::Log::Warning(
                 "RenderPipeline FullscreenShader '{}': skipped with {} inputs and no "
                 "passthroughInput — output '{}' is not threaded this frame",
-                m_Id, m_Inputs.size(), m_OutputRef);
+                m_Id, m_Inputs.Size(), m_OutputRef);
         }
         return;
     }
@@ -1090,7 +1168,10 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
     // everything downstream, or (when the output is the smaller of the two) a
     // downscale of the finished image. Running the stage performs the resample
     // the extents ask for.
-    if (node.m_ElideWhenIdentity && node.m_Inputs.size() == 1 && !node.m_AlphaBlend &&
+    //
+    // An input that is not a render target is not an identity either: hosts
+    // attach the published image as a color target.
+    if (node.m_ElideWhenIdentity && node.m_Inputs.Size() == 1 && !node.m_AlphaBlend &&
         node.m_BlendMode == FullscreenShaderNode::BlendMode::Disabled)
     {
         const RenderGraph::RGTexture in = d.ResolveTexture(node.m_Inputs.begin()->second);
@@ -1104,7 +1185,7 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
             const bool sameExtent =
                 !out.IsValid() || (d.Frame.Graph().ResourceDesc(out.Id).Width == inDesc.Width &&
                                    d.Frame.Graph().ResourceDesc(out.Id).Height == inDesc.Height);
-            if (sameExtent)
+            if (sameExtent && IsColorAttachable(inDesc))
             {
                 d.PublishTexture(node.m_OutputRef, in);
                 return;
@@ -1112,37 +1193,23 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
         }
     }
 
-    // Inputs/buffers resolved AT DECLARATION; an unresolved ref declines the
-    // stage (stitch keeps the chain alive). Physicals captured by value —
-    // chain textures are pool imports, so they exist at declaration.
-    struct TexBind
-    {
-        std::string Name;
-        Rendering::TextureHandle Tex;
-    };
-    struct BufBind
-    {
-        std::string Name;
-        Rendering::BufferHandle Buf;
-        uint64_t Offset = 0;
-        uint64_t Size = 0;
-    };
-    std::vector<TexBind> texBinds;
-    texBinds.reserve(node.m_InputNames.size());
-    std::vector<std::pair<RenderGraph::RGTexture, bool>> texEdges; // (texture, isWrite)
+    // Inputs and buffers resolve at declaration; an unresolved ref declines the stage (stitch keeps the chain
+    // alive). Physicals are captured by value: chain textures are pool imports. A binding name points into a
+    // string of the node, which the pass record already refers to.
+    TextureBindingList textureBindings;
+    TextureEdgeList textureEdges;
     for (const auto& name : node.m_InputNames)
     {
-        if (auto gate = node.m_InputGates.find(name);
-            gate != node.m_InputGates.end() && IsGateInactive(settings, gate->second))
+        if (const std::string* gate = node.m_InputGates.Find(name); gate && IsGateInactive(settings, *gate))
         {
-            texBinds.push_back({name, services->Textures().GetDefaultBlackTexture()});
+            textureBindings.PushBack({&name, services->Textures().GetDefaultBlackTexture()});
             continue;
         }
-        const RenderGraph::RGTexture t = d.ResolveTexture(node.m_Inputs[name]);
+        const RenderGraph::RGTexture t = d.ResolveTexture(*node.m_Inputs.Find(name));
         if (!t.IsValid() &&
             std::find(node.m_OptionalInputs.begin(), node.m_OptionalInputs.end(), name) != node.m_OptionalInputs.end())
         {
-            texBinds.push_back({name, services->Textures().GetDefaultBlackTexture()});
+            textureBindings.PushBack({&name, services->Textures().GetDefaultBlackTexture()});
             continue;
         }
         if (!t.IsValid())
@@ -1153,56 +1220,48 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                 Logger::Log::Warning(
                     "RenderPipeline FullscreenShader '{}': input '{}' ref '{}' did not resolve "
                     "— stage skipped (chain threads through)",
-                    node.m_Id, name, node.m_Inputs[name]);
+                    node.m_Id, name, *node.m_Inputs.Find(name));
             }
             node.StitchThrough(d);
             return;
         }
+        // A StorageReadWrite input is declared as a sampled read.
         bool isWrite = false;
-        if (auto itU = node.m_InputUsages.find(name); itU != node.m_InputUsages.end())
-            isWrite = (itU->second == "StorageWrite" || itU->second == "storageWrite");
-        // A multisampled Sampled input cannot bind to the stage's sampler2D —
-        // declaring would sample MSAA memory through a non-MS descriptor
-        // (undefined). Decline + stitch keeps the chain alive and diagnosable;
-        // a real resolve-capable fallback is the follow-up.
-        if (!isWrite && d.Frame.Graph().ResourceDesc(t.Id).SampleCount > 1)
+        if (const std::string* usage = node.m_InputUsages.Find(name))
+            isWrite = ParsePipelineBindingAccess(*usage) == PipelineBindingAccess::Write;
+        // A declined stage stitches, so the chain stays alive.
+        if (Detail::DeclinesSampledInputOfOtherSampleClass(
+                d.Frame.Graph().ResourceDesc(t.Id).SampleCount, Detail::IsMultisampledBinding(node.m_ShaderMeta.get(), name),
+                isWrite, node.m_LoggedMultisampledInput, "FullscreenShader", node.m_Id, name,
+                "the stage is skipped and the chain threads through"))
         {
-            if (!node.m_LoggedMultisampledInput)
-            {
-                node.m_LoggedMultisampledInput = true;
-                Logger::Log::Warning(
-                    "RenderPipeline FullscreenShader '{}': input '{}' is multisampled — "
-                    "stage skipped (chain threads through; no resolve-capable fallback yet)",
-                    node.m_Id, name);
-            }
             node.StitchThrough(d);
             return;
         }
-        texEdges.push_back({t, isWrite});
-        texBinds.push_back({name, d.Frame.PhysicalTexture(t)});
+        textureEdges.PushBack({t, isWrite});
+        textureBindings.PushBack({&name, d.Frame.PhysicalTexture(t)});
     }
 
     // Asset textures are ordinary descriptors, not render-graph resources.
     // Resolve them after package availability gating so a disabled package
     // never probes its unmounted source.
     GameEngine::AssetManager* assets = GameEngine::EngineCore::GetInstance().TryGetAssetManager();
-    if (!node.m_AssetTextures.empty() && assets)
+    if (!node.m_AssetTextures.Empty() && assets)
     {
         for (const auto& [name, path] : node.m_AssetTextures)
         {
             const GUID guid = assets->ResolveAssetGuid(path);
             const Rendering::TextureHandle texture = services->Textures().GetOrUpload(guid);
             if (texture.IsValid())
-                texBinds.push_back({name, texture});
+                textureBindings.PushBack({&name, texture});
         }
     }
 
-    std::vector<BufBind> bufBinds;
-    bufBinds.reserve(node.m_BufferNames.size());
-    std::vector<std::pair<RenderGraph::RGBuffer, bool>> bufEdges; // (buffer, isWrite)
+    BufferBindingList bufferBindings;
+    BufferEdgeList bufferEdges;
     for (const auto& name : node.m_BufferNames)
     {
-        const PipelineBufferBindingRG b = d.ResolveBuffer(node.m_Buffers[name]);
+        const PipelineBufferBindingRG b = d.ResolveBuffer(*node.m_Buffers.Find(name));
         if (!b.IsValid())
         {
             if (!node.m_LoggedMissingBufferBindings)
@@ -1211,39 +1270,27 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                 Logger::Log::Warning(
                     "RenderPipeline FullscreenShader '{}': buffer '{}' ref '{}' did not resolve "
                     "— stage skipped (chain threads through)",
-                    node.m_Id, name, node.m_Buffers[name]);
+                    node.m_Id, name, *node.m_Buffers.Find(name));
             }
             node.StitchThrough(d);
             return;
         }
         if (b.Graph.IsValid())
         {
+            // A StorageReadWrite buffer is declared as a read.
             bool isWrite = false;
-            if (auto itU = node.m_BufferUsages.find(name); itU != node.m_BufferUsages.end())
-                isWrite = (itU->second == "StorageWrite" || itU->second == "storageWrite");
-            bufEdges.push_back({b.Graph, isWrite});
+            if (const std::string* usage = node.m_BufferUsages.Find(name))
+                isWrite = ParsePipelineBindingAccess(*usage) == PipelineBindingAccess::Write;
+            RenderGraph::RGBufferRead readAccess = RenderGraph::RGBufferRead::Storage;
+            uint32_t binding = 0;
+            Rendering::DescriptorType dtype{};
+            if (!isWrite && node.m_ShaderMeta &&
+                Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, name, binding, dtype) &&
+                dtype == Rendering::DescriptorType::UniformBuffer)
+                readAccess = RenderGraph::RGBufferRead::Uniform;
+            bufferEdges.PushBack({b.Graph, isWrite, readAccess});
         }
-        bufBinds.push_back({name, b.Buffer, b.Offset, b.Size});
-    }
-    // The view's exposure compensation state is a per-view input the engine provides, like the view's
-    // exposure: a shader that declares uCompensation (Includes/exposure_compensation.glsl) reads it
-    // without a pipeline entry, while the view's Auto exposure resolves it. Otherwise the binding takes
-    // the placeholder, which reads as not written.
-    if (settings.IsAutoExposureActive())
-    {
-        constexpr const char* kCompensationBinding = "uCompensation";
-        uint32_t binding = 0;
-        Rendering::DescriptorType dtype{};
-        if (node.m_ShaderMeta && node.m_Buffers.find(kCompensationBinding) == node.m_Buffers.end() &&
-            Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, kCompensationBinding, binding, dtype))
-        {
-            const PipelineBufferBindingRG compensation = ResolveViewExposureCompensation(d);
-            if (compensation.IsValid())
-            {
-                bufEdges.push_back({compensation.Graph, false});
-                bufBinds.push_back({kCompensationBinding, compensation.Buffer, compensation.Offset, compensation.Size});
-            }
-        }
+        bufferBindings.PushBack({&name, b.Buffer, b.Offset, b.Size});
     }
 
     // Output resolved LAST: a declined stage never materializes a pool
@@ -1267,9 +1314,9 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
     // graph would silently merge (the combined access takes the write layout)
     // — reachable when chain threading desynchronizes a ping-pong pair.
     // Decline + stitch; only Sampled (non-write) inputs participate.
-    for (const auto& [t, isWrite] : texEdges)
+    for (const TextureEdge& edge : textureEdges)
     {
-        if (isWrite || t.Id != out.Id)
+        if (edge.IsWrite || edge.Texture.Id != out.Id)
             continue;
         if (!node.m_LoggedSelfReferentialOutput)
         {
@@ -1292,12 +1339,12 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
         node.StitchThrough(d);
         return;
     }
-    for (const auto& [binding, texture] : customization.SampledTextures)
+    for (const PassCustomization::SampledTexture& sampled : customization.SampledTextures)
     {
-        if (!texture.IsValid())
+        if (!sampled.Texture.IsValid())
             continue;
-        texEdges.push_back({texture, false});
-        texBinds.push_back({binding, d.Frame.PhysicalTexture(texture)});
+        textureEdges.PushBack({sampled.Texture, false});
+        textureBindings.PushBack({sampled.Binding, d.Frame.PhysicalTexture(sampled.Texture)});
     }
     const RenderGraph::RGTexture passOutput =
         customization.Output.IsValid() ? customization.Output : out;
@@ -1310,7 +1357,8 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
         od.SampleCount > 1)
     {
         const RenderGraph::RGResourceDesc rd = d.Frame.Graph().ResourceDesc(d.ViewResolve.Id);
-        if (rd.SampleCount == 1 && rd.Format == od.Format)
+        if (Passes::CanResolveMsaaColor(static_cast<Rendering::TextureFormat>(od.Format), od.SampleCount,
+                                        static_cast<Rendering::TextureFormat>(rd.Format), rd.SampleCount))
         {
             resolvePair = d.ViewResolve;
         }
@@ -1408,8 +1456,8 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
         pdesc.format = od.Format;
         pdesc.usage = static_cast<uint32_t>(Rendering::TextureUsage::RenderTarget |
                                             Rendering::TextureUsage::ShaderResource);
-        const std::string pingAName = d.PassName(".PingA");
-        const std::string pingBName = d.PassName(".PingB");
+        const std::string& pingAName = d.PassName(".PingA");
+        const std::string& pingBName = d.PassName(".PingB");
         pdesc.debugName = pingAName.c_str();
         ping[0] = d.Frame.CreateTexture(pingAName.c_str(), pdesc);
         pdesc.debugName = pingBName.c_str();
@@ -1423,8 +1471,8 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
     if (d.IsPreExposed(out))
     {
         d.MarkPreExposed(passOutput);
-        for (const auto& [binding, texture] : customization.SampledTextures)
-            d.MarkPreExposed(texture);
+        for (const PassCustomization::SampledTexture& sampled : customization.SampledTextures)
+            d.MarkPreExposed(sampled.Texture);
         d.MarkPreExposed(ping[0]);
         d.MarkPreExposed(ping[1]);
     }
@@ -1439,30 +1487,28 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
         const RenderGraph::RGTexture finalOut = passOutput;
         const RenderGraph::RGTexture segOut = finalSeg ? finalOut : ping[seg & 1];
 
-        std::vector<TexBind> segTexBinds = texBinds;
+        TextureBindingList segmentTextureBindings = textureBindings;
         if (seg > 0)
-            segTexBinds[sceneColorIdx].Tex = d.Frame.PhysicalTexture(segSrc);
+            segmentTextureBindings[sceneColorIdx].Texture = d.Frame.PhysicalTexture(segSrc);
 
         d.Frame.AddPass(
             d.PassName(kSegSuffix[seg]).c_str(), Rendering::PassPhase::kPostProcess,
             [&](RenderGraph::RGPassBuilder& p)
             {
-                for (size_t i = 0; i < texEdges.size(); ++i)
+                for (size_t i = 0; i < textureEdges.Size(); ++i)
                 {
-                    auto [t, isWrite] = texEdges[i];
-                    if (seg > 0 && i == sceneColorIdx)
-                        t = segSrc;
-                    if (isWrite)
+                    const RenderGraph::RGTexture t = (seg > 0 && i == sceneColorIdx) ? segSrc : textureEdges[i].Texture;
+                    if (textureEdges[i].IsWrite)
                         p.Write(t, RenderGraph::RGTextureWrite::Storage);
                     else
                         p.Read(t, RenderGraph::RGTextureRead::Sampled);
                 }
-                for (const auto& [b, isWrite] : bufEdges)
+                for (const BufferEdge& edge : bufferEdges)
                 {
-                    if (isWrite)
-                        p.Write(b, RenderGraph::RGBufferWrite::Storage);
+                    if (edge.IsWrite)
+                        p.Write(edge.Buffer, RenderGraph::RGBufferWrite::Storage);
                     else
-                        p.Read(b, RenderGraph::RGBufferRead::Storage);
+                        p.Read(edge.Buffer, edge.ReadAccess);
                 }
 
                 RenderGraph::RGAttachmentOps ops{};
@@ -1476,11 +1522,18 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                 ops.Store = RenderGraph::RGStoreOp::Store;
                 p.AttachColor(0, segOut, ops);
             },
-            [&node, texBinds = std::move(segTexBinds), bufBinds, settings, cubeLut, bloomLensDirt,
-             shaderAnimationTime, floatPushConstants = customization.FloatPushConstants,
+            [&node, textureBindings = std::move(segmentTextureBindings), bufferBindings, settings, cubeLut,
+             bloomLensDirt, shaderAnimationTime, floatPushConstants = customization.FloatPushConstants,
+#if GE_DEBUG_INSTRUMENTATION
+             declaredNameStorage = NameStorageOf(node),
+#endif
              outW, outH](
                 RenderGraph::RGContext& ctx)
             {
+#if GE_DEBUG_INSTRUMENTATION
+                assert(declaredNameStorage == NameStorageOf(node) &&
+                       "FullscreenShader: a binding name container changed between declare and execute");
+#endif
                 auto* cl = ctx.Cmd;
                 auto* device = ctx.GetDevice();
                 if (!cl || !device || !node.m_BasePipelineId.IsValid())
@@ -1490,12 +1543,10 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                     return;
                 cl->SetPipeline(pipe);
 
-                // Push constants: JSON defaults, the Tonemap outEncoding block
-                // (verbatim — the single-terminal-OETF invariant), then the
-                // reflection-driven PP fields from the DECLARATION-captured
-                // settings (skip gate and shader inputs always agree).
-                if (node.m_ShaderMeta && !node.m_ShaderMeta->PushConstants.empty() &&
-                    (!node.m_PushConstantDefaults.empty() || node.m_PPOverrides))
+                // The block is pushed whenever the shader declares one: the JSON defaults, the Tonemap output
+                // encoding, then the post-process fields of the settings that the declare captured. A member that
+                // gets no value is zero.
+                if (node.m_ShaderMeta && !node.m_ShaderMeta->PushConstants.empty())
                 {
                     Rendering::NamedPushConstantWriter pcw(*node.m_ShaderMeta,
                                                            node.m_ShaderMeta->PushConstants[0].Name);
@@ -1534,9 +1585,9 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                             if (settings.ViewOutput == PostProcessViewOutput::NoLook)
                                 pcw.Add("look", Passes::kTonemapNoLookArm);
                         }
-                        for (const auto& [name, value] : floatPushConstants)
+                        for (const PassCustomization::FloatPushConstant& constant : floatPushConstants)
                         {
-                            pcw.Add(name, value);
+                            pcw.Add(*constant.Name, constant.Value);
                         }
 
                         pcw.Flush(cl);
@@ -1548,61 +1599,53 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                 cl->SetViewport(0.0f, 0.0f, (float)outW, (float)outH);
                 cl->SetScissor(0, 0, (int)outW, (int)outH);
 
-                if (node.m_ShaderMeta && !node.m_Set0Layout.bindings.empty())
+                if (node.m_ShaderMeta && !node.m_Set0Desc.layout.bindings.empty())
                 {
-                    Rendering::DescriptorSetDesc ds0{};
-                    ds0.layout = node.m_Set0Layout;
-                    ds0.transient = true;
-                    ds0.debugName = "Pipeline.FullscreenShader.Set0";
-                    auto set0 = device->CreateDescriptorSet(ds0);
+                    auto set0 = device->CreateDescriptorSet(node.m_Set0Desc);
 
                     // Track which reflected set0 bindings we actually write so the
                     // unwired remainder can be safely defaulted below.
-                    std::unordered_set<uint32_t> writtenBindings;
+                    Detail::WrittenSet0Bindings writtenBindings;
 
                     uint32_t binding = 0;
                     Rendering::DescriptorType dtype{};
-                    for (const auto& bb : bufBinds)
+                    for (const auto& bb : bufferBindings)
                     {
-                        if (!bb.Buf.IsValid())
+                        if (!bb.Buffer.IsValid())
                             continue;
-                        if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, bb.Name, binding, dtype))
+                        if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, *bb.Name, binding, dtype))
                         {
-                            if (dtype == Rendering::DescriptorType::StorageBuffer ||
-                                dtype == Rendering::DescriptorType::UniformBuffer)
+                            if (dtype == Rendering::DescriptorType::StorageBuffer)
                             {
-                                Rendering::DescriptorSetUpdate u{};
-                                u.binding = binding;
-                                u.type = dtype;
-                                u.buffers = {bb.Buf};
-                                // Ring-backed bindings live at a nonzero offset
-                                // inside the shared upload buffer — the old
-                                // whole-buffer update would bind the wrong data.
-                                if (bb.Offset != 0 || bb.Size != 0)
-                                {
-                                    u.bufferOffsets = {static_cast<size_t>(bb.Offset)};
-                                    u.bufferRanges = {static_cast<size_t>(bb.Size)};
-                                }
-                                device->UpdateDescriptorSet(set0, u);
-                                writtenBindings.insert(binding);
+                                device->UpdateStorageBufferBinding(set0, binding, bb.Buffer,
+                                                                   static_cast<size_t>(bb.Offset),
+                                                                   static_cast<size_t>(bb.Size));
+                                writtenBindings.PushBack(binding);
+                            }
+                            else if (dtype == Rendering::DescriptorType::UniformBuffer)
+                            {
+                                device->UpdateBufferBinding(set0, binding, bb.Buffer,
+                                                            static_cast<size_t>(bb.Offset),
+                                                            static_cast<size_t>(bb.Size));
+                                writtenBindings.PushBack(binding);
                             }
                         }
                     }
 
                     Rendering::NamedDescriptorWriter wdesc(device, set0, *node.m_ShaderMeta, 0);
-                    for (const auto& tb : texBinds)
+                    for (const auto& tb : textureBindings)
                     {
-                        if (!tb.Tex.IsValid() || !wdesc.Has(tb.Name))
+                        if (!tb.Texture.IsValid() || !wdesc.Has(*tb.Name))
                             continue;
-                        std::string samplerPreset;
-                        if (auto it = node.m_Samplers.find(tb.Name); it != node.m_Samplers.end())
-                            samplerPreset = it->second;
+                        std::string_view samplerPreset;
+                        if (const std::string* preset = node.m_Samplers.Find(*tb.Name))
+                            samplerPreset = *preset;
                         const auto sampler = node.SamplerForPreset(samplerPreset);
                         if (sampler.IsValid())
                         {
-                            wdesc.AddCombinedImageSampler(tb.Name, tb.Tex, sampler);
-                            if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, tb.Name, binding, dtype))
-                                writtenBindings.insert(binding);
+                            wdesc.AddCombinedImageSampler(*tb.Name, tb.Texture, sampler);
+                            if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, *tb.Name, binding, dtype))
+                                writtenBindings.PushBack(binding);
                         }
                     }
                     for (const auto& svc : node.m_ServiceTextureBindings)
@@ -1629,7 +1672,7 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                         {
                             wdesc.AddCombinedImageSampler(svc, svcTex, node.m_LinearClampSampler);
                             if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, svc, binding, dtype))
-                                writtenBindings.insert(binding);
+                                writtenBindings.PushBack(binding);
                         }
                     }
                     // tonemap.frag's ACES 2 tier tables: engine-owned static
@@ -1645,7 +1688,7 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                             wdesc.AddStorageBuffer("Aces2Tables", aces2Tables, 0,
                                                    Rendering::Passes::GetAces2TablesBufferBytes());
                             if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, "Aces2Tables", binding, dtype))
-                                writtenBindings.insert(binding);
+                                writtenBindings.PushBack(binding);
                         }
                     }
                     wdesc.Flush();
@@ -1661,7 +1704,7 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                         node.m_RenderServices ? node.m_RenderServices->Textures().GetDefaultBlackTexture()
                                          : Rendering::TextureHandle{};
                     Detail::DefaultFillUnwrittenSet0Bindings(
-                        device, set0, node.m_Set0Layout, *node.m_ShaderMeta, writtenBindings, defaultBuffer,
+                        device, set0, node.m_Set0Desc.layout, *node.m_ShaderMeta, writtenBindings, defaultBuffer,
                         defaultTexture, node.m_LinearClampSampler, node.m_Id, node.m_LoggedDefaultedBindings);
 
                     cl->BindDescriptorSet(0, set0, pipe);

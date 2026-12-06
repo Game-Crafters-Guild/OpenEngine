@@ -14,10 +14,10 @@ namespace GameEngine
 namespace
 {
 constexpr std::array<const char*, 4> kAxes = {"x", "y", "z", "w"};
-// Arguments that name an entity by its id.
+// Arguments that name an entity by its text.
 constexpr std::string_view kEntityArgument = "entityId";
 // The argument create_entity names its entity with; the link replaces it once the editor
-// answered with the entity's id.
+// answered with the entity's text.
 constexpr std::string_view kCreatedName = "name";
 
 void Append(AgentCallPieces& to, const AgentCallPieces& pieces)
@@ -25,14 +25,13 @@ void Append(AgentCallPieces& to, const AgentCallPieces& pieces)
     to.insert(to.end(), pieces.begin(), pieces.end());
 }
 
-std::optional<uint32_t> EntityIdOf(const nlohmann::json& value)
+// The entity a tool argument or answer names: the handle's text (EntityHandle::Parse) of an entity.
+std::optional<ECS::EntityHandle> EntityOf(const nlohmann::json& value)
 {
-    if (!value.is_number_unsigned() && !value.is_number_integer())
+    if (!value.is_string())
         return std::nullopt;
-    const int64_t id = value.get<int64_t>();
-    if (id < 0 || id > 0xFFFFFFFFll)
-        return std::nullopt;
-    return static_cast<uint32_t>(id);
+    const std::optional<ECS::EntityHandle> entity = ECS::EntityHandle::Parse(value.get_ref<const std::string&>());
+    return entity && entity->IsValid() ? entity : std::nullopt;
 }
 
 // A scalar as words: strings bare, numbers as rows show them, anything else as JSON.
@@ -49,8 +48,8 @@ std::string ScalarText(const nlohmann::json& value)
 AgentCallPieces ValuePieces(std::string_view key, const nlohmann::json& value)
 {
     if (key == kEntityArgument)
-        if (const std::optional<uint32_t> id = EntityIdOf(value))
-            return {AgentCallPiece::Entity(*id)};
+        if (const std::optional<ECS::EntityHandle> entity = EntityOf(value))
+            return {AgentCallPiece::Entity(*entity)};
     if (const std::optional<std::vector<double>> vector = AgentCallVector(value))
         return {AgentCallPiece::VectorOf(*vector)};
     if (!value.is_object())
@@ -67,8 +66,8 @@ AgentCallPieces ValuePieces(std::string_view key, const nlohmann::json& value)
 }
 
 // The entity create_entity made, from the editor's answer ({"ok": true, "result":
-// {"entityId": N}}); nullopt before the answer, for a refusal, or for a cut one.
-std::optional<uint32_t> CreatedEntity(const AssistantAction& action)
+// {"entityId": "5123:1"}}); nullopt before the answer, for a refusal, or for a cut one.
+std::optional<ECS::EntityHandle> CreatedEntity(const AssistantAction& action)
 {
     if (action.Tool != "create_entity" || action.Result.empty())
         return std::nullopt;
@@ -79,10 +78,11 @@ std::optional<uint32_t> CreatedEntity(const AssistantAction& action)
     if (result == response.end() || !result->is_object())
         return std::nullopt;
     const auto id = result->find(kEntityArgument);
-    return id == result->end() ? std::nullopt : EntityIdOf(*id);
+    return id == result->end() ? std::nullopt : EntityOf(*id);
 }
 
-AgentCallPieces Summary(std::string_view tool, const nlohmann::json& arguments, std::optional<uint32_t> created)
+AgentCallPieces Summary(std::string_view tool, const nlohmann::json& arguments,
+                        std::optional<ECS::EntityHandle> created)
 {
     const AssistantTool* row = AssistantTools::Find(tool);
     AgentCallPieces pieces;
@@ -127,14 +127,14 @@ void JsonLines(const nlohmann::json& value, const std::string& indent, AgentCall
     const std::string inner = indent + "  ";
     for (const auto& [key, item] : value.items())
     {
-        AgentCallPieces itemLine{AgentCallPiece{AgentCallPiece::Kind::Indent, inner, 0, {}}};
+        AgentCallPieces itemLine{AgentCallPiece{AgentCallPiece::Kind::Indent, inner, {}, {}}};
         if (object)
             itemLine.push_back(AgentCallPiece::MutedWords(key + ":"));
         JsonLines(item, inner, std::move(itemLine), lines);
     }
     AgentCallPieces close;
     if (!indent.empty())
-        close.push_back(AgentCallPiece{AgentCallPiece::Kind::Indent, indent, 0, {}});
+        close.push_back(AgentCallPiece{AgentCallPiece::Kind::Indent, indent, {}, {}});
     close.push_back(AgentCallPiece::Words(object ? "}" : "]"));
     lines.push_back(std::move(close));
 }
@@ -142,22 +142,22 @@ void JsonLines(const nlohmann::json& value, const std::string& indent, AgentCall
 
 AgentCallPiece AgentCallPiece::Words(std::string text)
 {
-    return {Kind::Text, std::move(text), 0, {}};
+    return {Kind::Text, std::move(text), {}, {}};
 }
 
 AgentCallPiece AgentCallPiece::MutedWords(std::string text)
 {
-    return {Kind::Muted, std::move(text), 0, {}};
+    return {Kind::Muted, std::move(text), {}, {}};
 }
 
-AgentCallPiece AgentCallPiece::Entity(uint32_t id)
+AgentCallPiece AgentCallPiece::Entity(ECS::EntityHandle entity)
 {
-    return {Kind::Entity, {}, id, {}};
+    return {Kind::Entity, {}, entity, {}};
 }
 
 AgentCallPiece AgentCallPiece::VectorOf(std::vector<double> components)
 {
-    return {Kind::Vector, {}, 0, std::move(components)};
+    return {Kind::Vector, {}, {}, std::move(components)};
 }
 
 std::string AgentCallPiecesText(const AgentCallPieces& pieces)
@@ -175,7 +175,7 @@ std::string AgentCallPiecesText(const AgentCallPieces& pieces)
             text += piece.Text;
             break;
         case AgentCallPiece::Kind::Entity:
-            text += "#" + std::to_string(piece.EntityId);
+            text += piece.Handle.ToString();
             break;
         case AgentCallPiece::Kind::Vector:
             for (size_t axis = 0; axis < piece.Components.size(); ++axis)

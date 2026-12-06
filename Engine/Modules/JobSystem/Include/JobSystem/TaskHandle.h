@@ -133,9 +133,17 @@ public:
 
     /**
      * @brief Check if task has failed
-     * @return True if task failed or was cancelled
+     * @return True if the body threw, or a dependency failed and its failure
+     *         cascaded to this task. False for an empty or a canceled handle.
      */
     bool HasFailed() const;
+
+    /**
+     * @brief Check if task was canceled
+     * @return True if Cancel(), a cancel cascade, the destruction of its JobChannel
+     *         or pool shutdown stopped the task before its body ran. False for an empty handle.
+     */
+    bool IsCancelled() const;
 
     /**
      * @brief Get error message if task failed
@@ -192,8 +200,9 @@ public:
     void OnComplete(Function<void(const TaskHandle&)> callback);
 
     /**
-     * @brief Register callback for task failure
-     * @param callback Function to call when task fails
+     * @brief Register callback for task failure or cancellation
+     * @param callback Function to call when task fails or is canceled; the
+     *        message is empty for a canceled task
      */
     void OnFailure(Function<void(const String&)> callback);
 

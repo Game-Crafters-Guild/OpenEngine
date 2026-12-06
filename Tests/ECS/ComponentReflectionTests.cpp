@@ -9,15 +9,19 @@
 
 #include "ECS/Reflection.h"
 #include "ECS/ReflectionJson.h"
+#include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h"  // Register / Get / SetFieldFlags
+#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ECS.h"            // EntityHandle (complete) for offsetof/sizeof
 #include "ECS/Entity.h"         // World + Entity for the handler-integration test
 #include "ECS/World.h"
 #include "ECS/ECSTemplates.h"   // World::AddComponent<T> implementations for JsonProbe
 #include "Types/Color.h"
+#include "Types/ParseNumber.h"
 #include <utility> // std::as_const
-#include "Components/MathReflectionTraits.h"  // Vector2/3/4 + Quaternion field traits
+#include "Components/MathReflectionTraits.h"  // Vector2/3/4, Quaternion and WorldPosition field traits
 #include "Components/RenderLayerMaskReflectionTraits.h"  // Rendering::RenderLayerMask field trait
+#include "Mathematics/WorldPosition.h"
 
 #include "Components/Rendering/Camera.h"
 #include "Components/Rendering/Light.h"
@@ -25,6 +29,10 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -99,6 +107,14 @@ struct LayerReflectProbe
     std::uint32_t                          Plain;
 };
 GE_REFLECT(LayerReflectProbe, Layers, Plain);
+
+// A world position, mapped via Components/MathReflectionTraits.h.
+struct WorldPositionReflectProbe
+{
+    GameEngine::Mathematics::WorldPosition Anchor;
+    float                                  After;
+};
+GE_REFLECT(WorldPositionReflectProbe, Anchor, After);
 
 GE_REFLECT(GameEngine::Components::Camera,
     Perspective, FovY, OrthographicSize, NearZ, FarZ, VisibleLayers,
@@ -250,7 +266,7 @@ TEST(ComponentReflectionTests, ProbeFieldTableShapeAndTypes)
         {"Triple", FieldTypeId::Float, 12},
         {"Label", FieldTypeId::String, 16},
         {"Tint", FieldTypeId::Color, 16},
-        {"Owner", FieldTypeId::EntityHandle, 4},
+        {"Owner", FieldTypeId::EntityHandle, 8},
         {"Position", FieldTypeId::Vec3, 12},
         {"Matrix", FieldTypeId::Float, 64},
     };
@@ -301,6 +317,46 @@ TEST(ComponentReflectionTests, RenderLayerMaskMapsToItsOwnFieldType)
                                 GameEngine::Rendering::RenderLayerMask::FromLayer(2),
                             7u};
     EXPECT_EQ(ComponentToJson(probe), R"({"Layers":6,"Plain":7})");
+}
+
+// A world position is its own field type, one 24-byte element of three doubles, not opaque bytes.
+TEST(ComponentReflectionTests, WorldPositionMapsToItsOwnFieldType)
+{
+    const auto fields = GetReflectedFields<WorldPositionReflectProbe>();
+    ASSERT_EQ(fields.size(), 2u);
+    EXPECT_EQ(fields[0].Type, FieldTypeId::WorldPosition);
+    EXPECT_EQ(fields[0].Size, 24u);
+    EXPECT_EQ(FieldElementSize(fields[0].Type), 24u);
+    EXPECT_EQ(fields[1].Type, FieldTypeId::Float);
+}
+
+// Its JSON is [x, y, z]: each number reads back as the same double, to the last bit, 300 km out.
+TEST(ComponentReflectionTests, WorldPositionDumpsAsThreeExactDoubles)
+{
+    WorldPositionReflectProbe probe{};
+    probe.Anchor = {std::nextafter(300000.0, 1.0e9), -2.5, 300000.123456789};
+    const std::string json = ComponentToJson(probe);
+
+    const std::string prefix = R"({"Anchor":[)";
+    ASSERT_EQ(json.rfind(prefix, 0), 0u) << json;
+    const char* cursor = json.data() + prefix.size();
+    const char* end = json.data() + json.size();
+    const double expected[] = {probe.Anchor.X, probe.Anchor.Y, probe.Anchor.Z};
+    for (std::size_t axis = 0; axis < std::size(expected); ++axis)
+    {
+        double read = 0.0;
+        std::size_t consumed = 0;
+        ASSERT_EQ(GameEngine::ParseDouble(std::string_view(cursor, static_cast<std::size_t>(end - cursor)), read, consumed),
+                  GameEngine::ParseNumberStatus::Ok)
+            << json;
+        const char* next = cursor + consumed;
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(read), std::bit_cast<std::uint64_t>(expected[axis]))
+            << "axis " << axis << " in " << json;
+        ASSERT_LT(next, end) << json;
+        EXPECT_EQ(*next, axis + 1 < std::size(expected) ? ',' : ']') << json;
+        cursor = next + 1;
+    }
+    EXPECT_EQ(std::string(cursor), R"(,"After":0})");
 }
 
 TEST(ComponentReflectionTests, FieldFlagsRegisterAndApply)
@@ -394,7 +450,8 @@ TEST(ComponentReflectionTests, RealComponentsReflectCorrectly)
         ASSERT_EQ(f.size(), 1u);
         EXPECT_EQ(f[0].Name, "Entity");
         EXPECT_EQ(f[0].Type, FieldTypeId::EntityHandle);
-        EXPECT_EQ(f[0].Size, 4u);
+        EXPECT_EQ(f[0].Size, 8u);
+        EXPECT_EQ(FieldElementSize(FieldTypeId::EntityHandle), 8u);
     }
 }
 
@@ -499,33 +556,37 @@ TEST(ComponentReflectionTests, NonFiniteFloatsBecomeNull)
     EXPECT_NE(json.find("\"F\":null"), std::string::npos) << json;  // not "inf"
 }
 
-// A reflected EntityHandle field carries no liveness of its own. EntityHandle::IsValid
-// only tests the kInvalidEntity sentinel, so a field left ZEROED by a raw byte path
-// (memset, a snapshot restore into zeroed storage, a writer that stores an unchecked id)
-// PASSES it while naming no entity: World bumps a slot's version before minting the
-// handle, so (index 0, version 0) can never exist. Any writer accepting an entity id
-// from outside must therefore ask the World, not the handle.
-TEST(ComponentReflectionTests, ZeroedEntityHandleLooksValidButNamesNoEntity)
+// A field left zeroed by a raw byte path (memset, a snapshot restore into zeroed storage, a
+// component that a script sends as zeroed bytes) names no entity: a slot issues versions from 1,
+// so the zero handle is the invalid handle, and the handle alone rejects it.
+TEST(ComponentReflectionTests, AZeroedEntityHandleIsTheInvalidHandle)
 {
     World world;
+    const auto zeroed = std::bit_cast<EntityHandle>(std::array<std::byte, sizeof(EntityHandle)>{});
 
-    const EntityHandle sentinel{};
-    const EntityHandle zeroed{0u};
+    EXPECT_FALSE(zeroed.IsValid());
+    EXPECT_EQ(zeroed, EntityHandle{});
+    EXPECT_EQ(EntityHandle{}.Bits(), 0u);
+    EXPECT_FALSE(EntityHandle(5, 0).IsValid()) << "index 5 with version 0 names no entity";
 
-    EXPECT_FALSE(sentinel.IsValid()) << "the default-constructed handle IS the sentinel";
-    EXPECT_TRUE(zeroed.IsValid())
-        << "a zeroed id is not the sentinel, so the handle alone cannot reject it";
-    EXPECT_FALSE(world.IsValid(zeroed)) << "yet no entity is ever minted at (index 0, version 0)";
+    // The first entity takes index 0 with version 1, so it is not the zero handle.
+    const EntityHandle first = world.CreateEntity();
+    EXPECT_EQ(first.Index, 0u);
+    EXPECT_TRUE(first.IsValid());
+    EXPECT_NE(first, zeroed);
+}
 
-    // The first entity really does take index 0 — and is still not the zeroed handle.
-    Entity first = world.Create();
-    world.ProcessCommands();
-    const EntityHandle firstHandle = first.GetHandle();
+// A reflected entity field that names no entity writes null, the form set_component reads
+// back as "no entity"; a field that names one writes its text, the form set_component reads.
+TEST(ComponentReflectionTests, JsonWritesNullForAnEntityFieldWithNoEntity)
+{
+    JsonEdgeProbe unset{};
+    EXPECT_NE(ComponentToJson(unset).find("\"Ref\":null"), std::string::npos) << ComponentToJson(unset);
 
-    EXPECT_TRUE(world.IsValid(firstHandle));
-    EXPECT_EQ(firstHandle.index, 0u) << "index 0 is a real, reachable slot";
-    EXPECT_GE(firstHandle.version, 1u) << "versions are minted from 1, which is what saves us";
-    EXPECT_NE(firstHandle.id, zeroed.id);
+    JsonEdgeProbe set{};
+    set.Ref = EntityHandle(5, 1);
+    EXPECT_NE(ComponentToJson(set).find("\"Ref\":\"" + set.Ref.ToString() + "\""), std::string::npos)
+        << ComponentToJson(set);
 }
 
 // End-to-end: the reflection path is actually wired into the component handler's
@@ -545,17 +606,16 @@ TEST(ComponentReflectionTests, HandlerJsonUsesReflectionWhenAvailable)
     // surface (entity metadata is World-private).
     ASSERT_TRUE(archetype->HasTable());
     auto chunks = std::as_const(*archetype).GetTable().GetChunks();
-    uint16_t chunkIdx = 0, idxInChunk = 0;
+    EntityLocation location;
     bool found = false;
-    for (uint16_t c = 0; c < chunks.size() && !found; ++c)
+    for (uint32_t c = 0; c < chunks.size() && !found; ++c)
     {
         const EntityHandle* handles = chunks[c].GetEntityHandles();
-        for (uint16_t i = 0; i < chunks[c].GetCount(); ++i)
+        for (uint32_t i = 0; i < chunks[c].GetCount(); ++i)
         {
             if (handles[i] == entity.GetHandle())
             {
-                chunkIdx = c;
-                idxInChunk = i;
+                location = EntityLocation{c, i};
                 found = true;
                 break;
             }
@@ -565,7 +625,7 @@ TEST(ComponentReflectionTests, HandlerJsonUsesReflectionWhenAvailable)
 
     auto* handler = ComponentRegistry::GetHandler(GetComponentTypeId<JsonProbe>());
     ASSERT_NE(handler, nullptr);
-    const std::string json = handler->GetComponentAsJson(archetype, chunkIdx, idxInChunk);
+    const std::string json = handler->GetComponentAsJson(archetype, location);
 
     EXPECT_NE(json.find("\"On\":true"), std::string::npos) << json;
     EXPECT_NE(json.find("\"Count\":-7"), std::string::npos) << json;
@@ -576,4 +636,232 @@ TEST(ComponentReflectionTests, VersionDefaultsToZeroAndCanBeSet)
 {
     EXPECT_EQ(GetReflectionVersion<ReflectProbe>(), 0u);
     EXPECT_EQ(GetReflectionVersion<VersionedProbe>(), 7u);
+}
+
+// FieldTypeName spells each kind as its enumerator; the web library's FieldKind and the debug
+// server's refusals read these names.
+TEST(ComponentReflectionTests, FieldTypeNameSpellsEveryKindAsItsEnumerator)
+{
+    constexpr std::array<std::string_view, 24> kNames{
+        "Unknown", "Bool",  "Int8",  "Int16", "Int32", "Int64", "UInt8",     "UInt16",       "UInt32", "UInt64", "Float",
+        "Double",  "Vec2",  "Vec3",  "Vec4",  "Quat",  "Mat4",  "Color",     "AssetGuid",    "EntityHandle",
+        "String",  "Bytes", "RenderLayerMask", "WorldPosition"};
+    for (std::size_t id = 0; id < kNames.size(); ++id)
+        EXPECT_EQ(FieldTypeName(static_cast<FieldTypeId>(id)), kNames[id]) << "FieldTypeId " << id;
+    EXPECT_EQ(FieldTypeName(static_cast<FieldTypeId>(kNames.size())), "Unknown");
+}
+
+namespace FieldBytesEqualProbe
+{
+struct PaddedArrayElement
+{
+    std::uint8_t Tag = 1;
+    std::uint32_t Value = 2;
+    std::uint8_t Flag = 3;
+};
+
+struct PaddedElementArrayOwner
+{
+    std::uint32_t Header = 7;
+    PaddedArrayElement Items[2]{};
+};
+
+struct ScriptPartialBlob
+{
+    float PublicSpeed = 1.0f;
+    std::int32_t PrivateState = 0;
+};
+
+struct ScopedProbeRegistration
+{
+    ComponentTypeId TypeId = 0;
+
+    ~ScopedProbeRegistration()
+    {
+        if (TypeId == 0)
+            return;
+        ComponentFieldRegistry::UnregisterForTests(TypeId);
+        ComponentFactory::UnregisterForTests(TypeId);
+        ComponentRegistry::UnregisterComponentForTests(TypeId);
+    }
+};
+} // namespace FieldBytesEqualProbe
+
+GE_REFLECT(FieldBytesEqualProbe::PaddedArrayElement, Tag, Value, Flag);
+GE_REFLECT(FieldBytesEqualProbe::PaddedElementArrayOwner, Header, Items);
+
+// A blob component's field table only covers public plain fields, so any byte change outside those fields differs.
+TEST(ComponentReflectionTests, ComponentFieldBytesEqualComparesWholeBytesForBlobComponents)
+{
+    using FieldBytesEqualProbe::ScopedProbeRegistration;
+    using FieldBytesEqualProbe::ScriptPartialBlob;
+
+    constexpr const char* kBlobName = "Probe.ScriptPartialBlobBytesEqual";
+    const ComponentTypeId blobType = ComponentRegistry::RegisterBlobComponent(kBlobName, sizeof(ScriptPartialBlob));
+    ASSERT_NE(blobType, 0u);
+    const ScopedProbeRegistration cleanup{blobType};
+    const FieldInfo partialFields[] = {
+        FieldInfo{"PublicSpeed", static_cast<std::uint32_t>(offsetof(ScriptPartialBlob, PublicSpeed)),
+                  sizeof(ScriptPartialBlob::PublicSpeed), FieldTypeId::Float},
+    };
+    ComponentFieldRegistry::RegisterOwned(blobType, partialFields, kBlobName);
+
+    std::vector<std::uint8_t> before(sizeof(ScriptPartialBlob), 0u);
+    std::vector<std::uint8_t> after = before;
+    EXPECT_TRUE(ComponentFieldBytesEqual(blobType, before, after));
+
+    const std::size_t privateOffset = offsetof(ScriptPartialBlob, PrivateState);
+    after[privateOffset] = 0x5Au;
+    EXPECT_FALSE(ComponentFieldBytesEqual(blobType, before, after));
+}
+
+// Element structs only register reflection and default bytes (not ComponentRegistry); padding inside elements is ignored.
+TEST(ComponentReflectionTests, ComponentFieldBytesEqualResolvesStructArrayStrideFromDefaultBytes)
+{
+    using FieldBytesEqualProbe::PaddedArrayElement;
+    using FieldBytesEqualProbe::PaddedElementArrayOwner;
+    using FieldBytesEqualProbe::ScopedProbeRegistration;
+
+    constexpr std::size_t kElementInteriorStart =
+        offsetof(PaddedArrayElement, Tag) + sizeof(PaddedArrayElement::Tag);
+    constexpr std::size_t kElementInteriorEnd = offsetof(PaddedArrayElement, Value);
+    constexpr std::size_t kElementTailStart =
+        offsetof(PaddedArrayElement, Flag) + sizeof(PaddedArrayElement::Flag);
+    ASSERT_LT(kElementInteriorStart, kElementInteriorEnd);
+    ASSERT_LT(kElementTailStart, sizeof(PaddedArrayElement));
+
+    const ComponentTypeId elementType = GetComponentTypeId<PaddedArrayElement>();
+    const ComponentTypeId ownerType = GetComponentTypeId<PaddedElementArrayOwner>();
+    ASSERT_EQ(ComponentRegistry::GetComponentInfo(elementType), nullptr);
+    const ScopedProbeRegistration elementCleanup{elementType};
+    const ScopedProbeRegistration ownerCleanup{ownerType};
+
+    ComponentFieldRegistry::Register(elementType, GetReflectedFields<PaddedArrayElement>(),
+                                     ComponentTypeName<PaddedArrayElement>());
+    const PaddedArrayElement elementDefaults{};
+    ComponentFactory::RegisterDefaultBytes(elementType, &elementDefaults, sizeof(elementDefaults), false);
+
+    ComponentFieldRegistry::Register(ownerType, GetReflectedFields<PaddedElementArrayOwner>(),
+                                     ComponentTypeName<PaddedElementArrayOwner>());
+    const PaddedElementArrayOwner ownerDefaults{};
+    ComponentFactory::RegisterDefaultBytes(ownerType, &ownerDefaults, sizeof(ownerDefaults), false);
+
+    constexpr std::uint8_t kPaddingMask = 0xA5u;
+    std::vector<std::uint8_t> before(sizeof(PaddedElementArrayOwner), 0u);
+    std::memcpy(before.data(), &ownerDefaults, sizeof(ownerDefaults));
+    std::vector<std::uint8_t> afterPaddingOnly = before;
+
+    const std::size_t itemsOffset = offsetof(PaddedElementArrayOwner, Items);
+    for (std::size_t offset = kElementInteriorStart; offset < kElementInteriorEnd; ++offset)
+        afterPaddingOnly[itemsOffset + offset] ^= kPaddingMask;
+    for (std::size_t offset = kElementTailStart; offset < sizeof(PaddedArrayElement); ++offset)
+        afterPaddingOnly[itemsOffset + sizeof(PaddedArrayElement) + offset] ^= kPaddingMask;
+    EXPECT_TRUE(ComponentFieldBytesEqual(ownerType, before, afterPaddingOnly));
+
+    std::vector<std::uint8_t> afterFieldChange = afterPaddingOnly;
+    afterFieldChange[itemsOffset + sizeof(PaddedArrayElement) + offsetof(PaddedArrayElement, Flag)] ^= 0x01u;
+    EXPECT_FALSE(ComponentFieldBytesEqual(ownerType, before, afterFieldChange));
+}
+
+// ResolveStructArray reports element fields, stride and count for valid struct arrays and rejects incomplete layouts.
+TEST(ComponentReflectionTests, ResolveStructArrayValidatesLayoutAndRejectsInvalidFields)
+{
+    using FieldBytesEqualProbe::PaddedArrayElement;
+    using FieldBytesEqualProbe::PaddedElementArrayOwner;
+    using FieldBytesEqualProbe::ScopedProbeRegistration;
+
+    const ComponentTypeId elementType = GetComponentTypeId<PaddedArrayElement>();
+    const ScopedProbeRegistration elementCleanup{elementType};
+    const auto ownerFields = GetReflectedFields<PaddedElementArrayOwner>();
+    const FieldInfo* headerField = FindField(ownerFields, "Header");
+    const FieldInfo* itemsField = FindField(ownerFields, "Items");
+    ASSERT_NE(headerField, nullptr);
+    ASSERT_NE(itemsField, nullptr);
+    ASSERT_EQ(headerField->ElementStruct, 0u);
+    ASSERT_EQ(itemsField->ElementStruct, elementType);
+
+    StructArrayLayout layout;
+    // ElementStruct == 0 is not a struct array.
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(*headerField, layout));
+    EXPECT_EQ(ComponentFactory::GetDefaultByteSize(elementType), 0u);
+
+    // Missing field table (default bytes alone).
+    const PaddedArrayElement elementDefaults{};
+    ComponentFactory::RegisterDefaultBytes(elementType, &elementDefaults, sizeof(elementDefaults), false);
+    EXPECT_EQ(ComponentFactory::GetDefaultByteSize(elementType), sizeof(PaddedArrayElement));
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(*itemsField, layout));
+
+    // Empty field table with default bytes must be refused: zero fields would drop all element bytes as padding.
+    ComponentFieldRegistry::Register(elementType, {}, ComponentTypeName<PaddedArrayElement>());
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(*itemsField, layout));
+
+    // Missing default bytes (field table alone).
+    ComponentFactory::UnregisterForTests(elementType);
+    ComponentFieldRegistry::Register(elementType, GetReflectedFields<PaddedArrayElement>(),
+                                     ComponentTypeName<PaddedArrayElement>());
+    EXPECT_EQ(ComponentFactory::GetDefaultByteSize(elementType), 0u);
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(*itemsField, layout));
+
+    // Complete element registration resolves stride, count and element fields.
+    ComponentFactory::RegisterDefaultBytes(elementType, &elementDefaults, sizeof(elementDefaults), false);
+    ASSERT_TRUE(ComponentFieldRegistry::ResolveStructArray(*itemsField, layout));
+    EXPECT_EQ(layout.Stride, sizeof(PaddedArrayElement));
+    EXPECT_EQ(layout.Count, 2u);
+    EXPECT_EQ(layout.ElementFields.size(), 3u);
+
+    // Zero size, sub-stride size and non-multiple size are rejected.
+    FieldInfo badSizeField = *itemsField;
+    badSizeField.Size = 0u;
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(badSizeField, layout));
+    badSizeField.Size = static_cast<std::uint32_t>(sizeof(PaddedArrayElement) - 1u);
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(badSizeField, layout));
+    badSizeField.Size = static_cast<std::uint32_t>(sizeof(PaddedArrayElement) + 1u);
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(badSizeField, layout));
+}
+
+struct StructArrayReflectEntry
+{
+    std::uint32_t Code = 0;
+    bool Active = false;
+};
+GE_REFLECT(StructArrayReflectEntry, Code, Active);
+
+struct StructArrayReflectOwner
+{
+    StructArrayReflectEntry Entries[3] = {};
+    std::uint32_t Scalar = 0;
+};
+GE_REFLECT(StructArrayReflectOwner, Entries, Scalar);
+
+TEST(ComponentReflectionTests, ResolveStructArrayAndJsonDumpCoverRegisteredStructArrays)
+{
+    const auto fields = GetReflectedFields<StructArrayReflectOwner>();
+    StructArrayLayout layout;
+    // Before registration, the struct array has no resolved layout and dumps as opaque bytes.
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(fields[0], layout));
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(fields[1], layout));
+
+    const ComponentTypeId entryType = GetComponentTypeId<StructArrayReflectEntry>();
+    const FieldBytesEqualProbe::ScopedProbeRegistration entryCleanup{entryType};
+    const StructArrayReflectEntry entryDefaults{};
+    ComponentFieldRegistry::Register(entryType, Reflection<StructArrayReflectEntry>::Fields,
+                                     ComponentTypeName<StructArrayReflectEntry>());
+    ComponentFactory::RegisterDefaultBytes(entryType, &entryDefaults, sizeof(entryDefaults), false);
+
+    ASSERT_TRUE(ComponentFieldRegistry::ResolveStructArray(fields[0], layout));
+    EXPECT_EQ(layout.ElementFields.size(), 2u);
+    EXPECT_EQ(layout.Stride, sizeof(StructArrayReflectEntry));
+    EXPECT_EQ(layout.Count, 3u);
+
+    FieldInfo misaligned = fields[0];
+    misaligned.Size += 1;
+    EXPECT_FALSE(ComponentFieldRegistry::ResolveStructArray(misaligned, layout));
+
+    StructArrayReflectOwner owner{};
+    owner.Entries[0] = {4u, true};
+    owner.Entries[2] = {9u, false};
+    owner.Scalar = 7u;
+    EXPECT_EQ(ComponentToJson(owner),
+              R"({"Entries":[{"Code":4,"Active":true},{"Code":0,"Active":false},)"
+              R"({"Code":9,"Active":false}],"Scalar":7})");
 }

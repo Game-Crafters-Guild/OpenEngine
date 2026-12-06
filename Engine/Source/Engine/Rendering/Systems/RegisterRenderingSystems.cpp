@@ -13,6 +13,7 @@
 #include "ECSModules/Rendering/Systems/RigidAnimationSystem.h"
 #include "ECSModules/Rendering/Systems/SkinningUploadSystem.h"
 #include "ECSModules/Rendering/Systems/MorphTargetSystem.h"
+#include "ECSModules/Rendering/Systems/TransformHierarchyLateSystem.h"
 #include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
 #include "ECSModules/Rendering/Systems/HLODSelectSystem.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
@@ -23,15 +24,44 @@
 #include "ECSModules/Rendering/Systems/AmbientLightSystem.h"
 #include "ECSModules/Rendering/Systems/DDGIVolumeSystem.h"
 #include "ECSModules/Rendering/Systems/ReflectionProbeSystem.h"
+#include "Engine/Rendering/FarRepresentation/FarPlacementSystem.h"
 
 #include "ECS/DisabledInHierarchySystem.h"
 #include "ECS/SceneViewHiddenInHierarchySystem.h"
 #include "Scripting/NativePostSimulationSystem.h"
 
+#include <memory>
+#include <utility>
+
 namespace GameEngine { namespace Engine::Renderer {
 
 using ::GameEngine::Particles::ParticleWorldState;
 using ::GameEngine::Particles::ParticleSimulationSystem;
+
+namespace
+{
+constexpr const char* kHierarchy = "TransformHierarchy";
+constexpr const char* kHierarchyLate = "TransformHierarchyLate";
+} // namespace
+
+void AddTransformHierarchyToSchedule(ECS::SystemScheduleBuilder& schedule,
+                                     std::vector<ECS::SystemDependency> hierarchyDependencies)
+{
+    using namespace ECS;
+
+    const auto slot = std::make_shared<TransformHierarchySlot>();
+    schedule.Add<TransformHierarchySystem>(kHierarchy, SystemPhase::Extraction, 1, std::move(hierarchyDependencies),
+                                           slot);
+    // After the optional writers that move a root after the hierarchy; a system that must see this frame's
+    // movement depends on kHierarchyLate. Buoyancy writes no transform; the edge orders the late pass, and so
+    // its readers, after it.
+    schedule.Add<TransformHierarchyLateSystem>(kHierarchyLate, SystemPhase::Extraction, 6,
+                                               {kHierarchy, OptionalDependency("NavigationPoseBlendSystem"),
+                                                OptionalDependency("PhysicsWriteback"),
+                                                OptionalDependency("CharacterControllerWriteback"),
+                                                OptionalDependency("OceanBuoyancy")},
+                                               slot);
+}
 
 void AddRenderingSystemsToSchedule(ECS::SystemScheduleBuilder& schedule, RenderServices* renderServices)
 {
@@ -49,10 +79,10 @@ void AddRenderingSystemsToSchedule(ECS::SystemScheduleBuilder& schedule, RenderS
     constexpr const char* kRigidAnim = "RigidAnimation";
     constexpr const char* kSkin = "SkinningUpload";
     constexpr const char* kMorph = "MorphTarget";
-    constexpr const char* kHierarchy = "TransformHierarchy";
     constexpr const char* kHlodSelect = "HLODSelect";
     constexpr const char* kExtract = "RenderExtraction";
     constexpr const char* kNativePostSimulation = "NativePostSimulation";
+    constexpr const char* kFarPlacement = "FarPlacement";
     constexpr const char* kCamera = "Camera";
     constexpr const char* kSkyEnv = "SkyEnvironment";
     constexpr const char* kAmbientLight = "AmbientLight";
@@ -92,35 +122,26 @@ void AddRenderingSystemsToSchedule(ECS::SystemScheduleBuilder& schedule, RenderS
 
     // After the sky too: the sky turns its driven sun light, and that rotation reaches this frame's
     // WorldTransform here.
-    schedule.Add<TransformHierarchySystem>(
-        kHierarchy, SystemPhase::Extraction, 1,
-        {kTimelinePlayback, kAnim, kCurve, kRigidAnim, kSkin, kGamepadCamera, kSkyEnv});
+    AddTransformHierarchyToSchedule(schedule,
+                                    {kTimelinePlayback, kAnim, kCurve, kRigidAnim, kSkin, kGamepadCamera, kSkyEnv});
     schedule.Add<MorphTargetSystem>(kMorph, SystemPhase::Extraction, 2, {kHierarchy}, renderServices);
 
     // HLOD residency switch: evicts/re-admits cluster members vs their proxy so
     // extraction (which it forces onto the full lane on a flip) sees the winning
-    // set. Ordered after the hierarchy (needs current WorldTransforms) and before
-    // extraction (kExtract depends on it).
+    // set. Ordered after the hierarchy and before extraction (kExtract depends on it).
+    // The children of a root that a writer moves later are composed after it, by kHierarchyLate.
     schedule.Add<HLODSelectSystem>(kHlodSelect, SystemPhase::Extraction, 5, {kHierarchy}, renderServices);
-
-    // The systems that write WorldTransform after the hierarchy. The wave
-    // solver orders by declared edges only (phase and order sort within a
-    // wave), so anything that must see this frame's movement names them.
-    // Each is optional: a runtime without that module still builds.
-    const auto afterMovementWriters = [](std::vector<SystemDependency> deps) {
-        deps.push_back(OptionalDependency("NavigationMovementSystem"));
-        deps.push_back(OptionalDependency("PhysicsWriteback"));
-        deps.push_back(OptionalDependency("CharacterControllerWriteback"));
-        deps.push_back(OptionalDependency("OceanBuoyancy"));
-        return deps;
-    };
 
     // Game presentation derives from the movement completed in this engine
     // tick. Exclusivity pins arbitrary user-world access to the caller thread
     // and joins the wave around it. Camera/terrain preparation stays earlier:
     // physics consumes that terrain.
     schedule.Add<NativePostSimulationSystem>(kNativePostSimulation, SystemPhase::Extraction, 6,
-        afterMovementWriters({kHierarchy, kMorph, kHlodSelect}), renderServices);
+        {kHierarchyLate, kMorph, kHlodSelect}, renderServices);
+
+    // The far placement results see the placements that this tick's game code made, and are current before
+    // extraction reads them.
+    schedule.Add<FarPlacementSystem>(kFarPlacement, SystemPhase::Extraction, 6, {kNativePostSimulation}, renderServices);
 
     // Extraction reads this frame's WorldTransforms, so it runs after the
     // movement writers and after the native hook that derives presentation
@@ -134,10 +155,10 @@ void AddRenderingSystemsToSchedule(ECS::SystemScheduleBuilder& schedule, RenderS
     auto particles = std::make_shared<ParticleWorldState>();
     particles->Assets = EngineCore::GetInstance().TryGetAssetManager();
     schedule.Add<ParticleSimulationSystem>("ParticleSimulation", SystemPhase::Extraction, 6,
-        afterMovementWriters({kHierarchy, kNativePostSimulation}), particles);
+        {kHierarchyLate, kNativePostSimulation}, particles);
     schedule.Add<RenderExtractionSystem>(kExtract, SystemPhase::Extraction, 6,
-        afterMovementWriters({kHierarchy, kMorph, kHlodSelect, kNativePostSimulation,
-                              "ParticleSimulation", kSkyEnv}), renderServices, particles);
+        {kHierarchyLate, kMorph, kHlodSelect, kNativePostSimulation, kFarPlacement, "ParticleSimulation", kSkyEnv},
+        renderServices, particles);
 
     // The scene TLAS has no per-frame system: its consumers bring it current
     // on demand (Scene/SceneTlas.h, RequestCurrent).

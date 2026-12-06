@@ -65,8 +65,6 @@ enum class SplineFencePartKind : uint8
 
 // One part of a fence: a mesh and the role it plays. A part without a mesh
 // places nothing.
-//
-// @ge-no-add
 struct SplineFencePart
 {
     ModelRef Mesh;
@@ -95,8 +93,6 @@ enum class SplineSpanOverrideKind : uint8
 // One authored "this span is a gate" or "this span is that part". It names the span
 // by its authored point and its place in that segment, not by distance, so it
 // survives a knot drag. Overrides live on the fence, not on the spline.
-//
-// @ge-no-add
 struct SplineSpanOverride
 {
     uint32 PointIndex = 0;  // authored point that opens the segment

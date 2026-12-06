@@ -2,19 +2,11 @@
 
 #include "Includes/screen_position.glsl"
 #include "Includes/sky_composite.glsl"
+#include "Includes/sky_eye_frame.glsl"
 
-// IBL environment capture: bakes the SAME atmospheric sky the user sees on screen
-// (sky_render.frag) into a cube face, MINUS the bright discs (sun / moon / stars).
-// The directional light owns the sun's specular highlight; a baked disk fireflies
-// the low-res prefilter. So this samples the atmospheric sky-view LUT (with
-// multiscatter) exactly like sky_render.frag, layers the shared ground /
-// below-horizon / night composite, and stops.
-//
-// Per-face camera basis (cameraRight/Up/Forward) is supplied by the CPU; the
-// fragment reconstructs a 90-degree-FOV ray per face (matches the old analytic
-// cube capture's projection so the six faces tile the sphere seamlessly). The
-// capture still excludes the bright discs, but it does sample transmittance: the
-// ground bounce below the horizon needs the sun's attenuation down to the surface.
+// One face of the IBL environment cube, on world axes: the sky the dome draws (sky_render.frag) without the
+// sun, moon and stars, plus the ground bounce. The CPU gives the face's basis (kEnvironmentCubeFaces, EnvironmentCubeFaces.h);
+// a world-fixed sky (gradient, skybox) is baked by the world direction, the atmosphere on the bake eye's frame.
 
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 oColor;
@@ -42,6 +34,7 @@ layout(set = 0, binding = 0) uniform SkyUBO
     vec4  gradientSkyTop;     // .rgb = scene-linear top color; .w >= 0.5 -> bake the gradient
     vec4  gradientSkyHorizon;
     vec4  gradientSkyBottom;
+    vec3  bakeEyeUpWS;        float bakeEyePad; // the bake eye's unit world up: +Y on a flat planet
 } uSky;
 
 // Sky-view LUT (azimuth/elevation mapping, planet-local east/up/north frame)
@@ -99,23 +92,14 @@ void main()
         dirView.y * uSky.cameraUpWS +
         (-dirView.z) * uSky.cameraForwardWS);
 
-    // The east/north/up frame of sky_render.frag, so the UV indexes the LUT the
-    // same way. The capture's eye is the origin on top of the planet: up is +Y.
-    vec3 planetCenter = vec3(0.0, -uAtmos.planetRadius, 0.0);
-    vec3 camPos       = uSky.cameraPositionWS;
-    float camR        = length(camPos - planetCenter);
-    vec3 up           = (camPos - planetCenter) / max(camR, 1e-5);
-
-    float viewZenithCos = dot(dirWS, up);
-
-    // Gradient sky: bake the SAME stylized gradient the on-screen dome shows, so the diffuse
-    // irradiance + specular prefilter derive from it. No sun disc / atmosphere composite.
+    // Gradient sky: the dome's stylized gradient, fixed to the world, by the world direction.
     if (uSky.gradientSkyTop.w >= 0.5)
     {
         oColor = vec4(GradientSkyColor(dirWS) * exp2(uSky.exposureEV), 1.0);
         return;
     }
 
+    // Skybox: fixed to the world, by the world direction, as the dome draws it.
     float hdriIntensity = uSky.moonUboPad2;
     if (hdriIntensity >= 0.0)
     {
@@ -125,17 +109,26 @@ void main()
         return;
     }
 
-    vec3 northRef = vec3(0.0, 0.0, 1.0);
-    if (abs(dot(northRef, up)) > 0.98)
-        northRef = vec3(1.0, 0.0, 0.0);
-    vec3 east = normalize(cross(up, northRef));
-    vec3 north = normalize(cross(east, up));
+    // The atmosphere is on the bake eye's east, up and north (GE_SkyEyeFrame, the LUT's frame): dLocal is the
+    // cube's direction on that frame. On a flat planet the up is +Y and dLocal is dirWS.
+    vec3 bakeEyeUp = normalize(uSky.bakeEyeUpWS);
+    vec3 east;
+    vec3 north;
+    GE_SkyEyeFrame(bakeEyeUp, east, north);
+    vec3 dLocal = vec3(dot(dirWS, east), dot(dirWS, bakeEyeUp), dot(dirWS, north));
+
+    // On the eye's frame the capture's eye is the origin on top of the planet: up is +Y.
+    vec3 planetCenter = vec3(0.0, -uAtmos.planetRadius, 0.0);
+    vec3 camPos       = uSky.cameraPositionWS;
+    float camR        = length(camPos - planetCenter);
+    vec3 up           = (camPos - planetCenter) / max(camR, 1e-5);
+
+    float viewZenithCos = dot(dLocal, up);
 
     // Sky-view LUT height (matches Config::skyViewLutHeight); clamp the warped
     // elevation to a half-texel inset so the poles never read past the edge row.
     const float kSkyViewLutHeight = 256.0;
 
-    vec3 dLocal = vec3(dot(dirWS, east), dot(dirWS, up), dot(dirWS, north));
     vec2 skyUv = GE_SkyDirToViewLutUv(dLocal);
     skyUv.y = clamp(skyUv.y, 0.5 / kSkyViewLutHeight, 1.0 - 0.5 / kSkyViewLutHeight);
     vec3 skyColor = texture(uSkyViewLUT, skyUv).rgb;
@@ -149,7 +142,7 @@ void main()
     // the low-res specular prefilter never fireflies off a baked highlight.
     float nightAmount = clamp(uSky.nightSkyBlend, 0.0, 1.0);
     bool applyStylizedGround = (uAtmos.belowHorizonMode == 2u);
-    skyColor = GE_ApplySkyGroundAndNight(skyColor, dirWS, viewZenithCos, nightAmount,
+    skyColor = GE_ApplySkyGroundAndNight(skyColor, dLocal, viewZenithCos, nightAmount,
                                          applyStylizedGround,
                                          uAtmos.groundAlbedo, uAtmos.groundBrightness,
                                          uAtmos.groundNightColor, uAtmos.belowHorizonDarkness,
@@ -168,15 +161,18 @@ void main()
     // surface's cosine-weighted hemisphere lies below the horizon, which neither the
     // AmbientTintGround slot (weight max(-N.y,0) == 0 there) nor IblLowerHemisphereDarkness
     // (smoothstep(0,0.25,-N.y) == 0 there) can reach.
+    // The ground is lit for the world sun as the bake eye sees it, dark under a night-side eye.
     if (uAtmos.belowHorizonMode != 2u && viewZenithCos < 0.005)
     {
+        vec3 sunWS = normalize(uSky.sunDirectionWS);
+        vec3 sunLocal = vec3(dot(sunWS, east), dot(sunWS, bakeEyeUp), dot(sunWS, north));
         skyColor = GE_CompositeGroundFloor(skyColor, uTransLUT,
                                            GE_SkyDiffuseMeanRadiance(uSkyViewLUT, kSkyViewLutHeight),
-                                           camPos, dirWS, planetCenter, uAtmos.planetRadius,
+                                           camPos, dLocal, planetCenter, uAtmos.planetRadius,
                                            uAtmos.atmosphereRadius, camR,
                                            viewZenithCos,
                                            uAtmos.groundAlbedo, uAtmos.groundBrightness,
-                                           normalize(uSky.sunDirectionWS),
+                                           sunLocal,
                                            uSky.sunColor, uSky.sunIntensity,
                                            uAtmos.betaRayleigh, uAtmos.rayleighScaleHeight,
                                            uAtmos.groundHazeStrength,

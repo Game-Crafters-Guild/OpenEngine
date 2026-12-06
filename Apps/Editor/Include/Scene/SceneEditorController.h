@@ -1,10 +1,13 @@
 #pragma once
 
+#include "Scene/SceneBackupRecovery.h"
 #include "Scene/SceneDocumentManager.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneLoadFailure.h"
+#include "ECS/ChangeFilter.h"
 #include "Types/ScopedSubscription.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -38,6 +41,7 @@ namespace Editor
 class UndoRedoService;
 class EditorChangeNotifications;
 class SceneDocumentManager;
+struct SceneWorldSnapshot;
 
 class SceneEditorController
 {
@@ -110,8 +114,14 @@ class SceneEditorController
     bool SaveActiveSceneAs(const std::filesystem::path& scenePath, std::string* outError,
                            DegradedSavePolicy degradedPolicy = DegradedSavePolicy::Refuse);
 
-    // Periodic auto-save to `<name>.backup.scene` (see settings). Call from EditorApplication::Update.
+    // Periodic autosave to the scene's folder in the project's `.Editor/Backups` folder (see settings).
+    // Call from EditorApplication::Update.
+    // When another file holds that name, autosave keeps it and shows one notice for the opened scene.
     void TickAutoSave(float deltaSeconds, bool inhibitWhileNotEditing);
+    // The auto-save preferences. The controller reads them from the editor preferences when it
+    // attaches; the tick reads no file, so the settings page reports each change here.
+    void SetAutoSaveEnabled(bool enabled);
+    void SetAutoSaveIntervalSeconds(double seconds);
 
     /// If the active scene document is dirty, asks "Save before <action>?" (action: "quitting",
     /// "opening another project"); otherwise invokes `proceed` immediately. When the user Saves
@@ -122,16 +132,18 @@ class SceneEditorController
     void PromptSaveBefore(const std::string& action, std::function<void(bool changesDiscarded)> proceed,
                           std::function<void()> canceled);
 
-    // Clean close of the active document (normal exit, scene switch): delete its
-    // autosave staging — the `.backup.scene` and any staged `.tzone.backup`
-    // siblings — so the next open of this scene sees no recovery prompt. Only a
-    // crash skips this, which is exactly what recovery staging is for. Called on
-    // scene switch and from the destructor; no-op for untitled documents.
+    // Clean close of the active document (scene switch, a resolved quit): delete its backup folder, so the next open
+    // of this scene shows no recovery prompt. Call it while the engine is alive: the folder is found through the
+    // asset registry. No-op for an untitled document.
     void CleanupBackupsForCleanClose();
 
-    // Snapshot helpers (used by undo/redo and Play Mode).
-    std::vector<std::uint8_t> CaptureWorldSnapshot() const;
-    bool ApplyWorldSnapshot(const std::vector<std::uint8_t>& snapshot) const;
+    // Quit teardown of the active document while the engine is alive: resolves autosave backups before
+    // cancelling any in-flight scene build so build-pump assets release before EngineCore::Shutdown.
+    void ShutdownForQuit(bool unsavedChangesDiscarded);
+
+    // The world snapshot that Play takes at entry and puts back at Stop (SceneDocumentManager).
+    SceneWorldSnapshot CaptureWorldSnapshot() const;
+    bool ApplyWorldSnapshot(const SceneWorldSnapshot& snapshot);
 
     std::optional<std::filesystem::path> GetActiveScenePath() const;
     std::optional<std::string> GetActiveSceneDisplayName() const;
@@ -170,12 +182,12 @@ class SceneEditorController
 
     bool IsAnyModalOpen() const;
     // "" when no scene modal is visible, else saveChanges | saveAs | restoreBackup | revertScene |
-    // loadFailed.
+    // loadFailed | notice.
     std::string GetActiveModalKind() const;
     // Automation: answer the visible scene modal by choice name —
     // saveChanges: save | dontSave | cancel; restoreBackup: restore | discard;
     // saveAs: cancel only (Save needs the name field + overwrite flow);
-    // revertScene: confirm | cancel; loadFailed: ok.
+    // revertScene: confirm | cancel; loadFailed: ok; notice: ok.
     // Returns false with *outError when no modal is visible or the choice
     // doesn't apply to it.
     bool RespondToActiveModal(const std::string& choice, std::string* outError);
@@ -227,11 +239,20 @@ class SceneEditorController
         Kind kind = Kind::None;
         std::filesystem::path path;
         OpenRestorePolicy restorePolicy = OpenRestorePolicy::Prompt;
+        // False for an open that a Restore or Discard without a prompt queued: it shows no orphan prompt.
+        bool offersOrphanBackups = true;
         // The user already chose Don't Save for the action this open completes.
         bool outgoingChangesDiscarded = false;
+        // Staged payloads that the Restore which queued this open did not promote. A recovery
+        // prompt that this open shows counts them; every other open has none.
+        std::vector<std::filesystem::path> unpromotedPayloads;
     };
 
     void Execute(const PendingAction& a);
+    // Clean close at quit only when unsaved work was resolved (no unsaved changes, or Don't Save set
+    // `unsavedChangesDiscarded`). A quit that asked nobody (device-loss Restart/Exit, debug-port
+    // shutdown, a tool's exit) keeps the backups so the next open offers to restore the work.
+    void CleanupBackupsForQuit(bool unsavedChangesDiscarded);
     // A replace-open that failed AFTER World::Clear leaves an undo stack whose
     // entries name a world that no longer exists. Called on the failure branch
     // of both replace-open paths; no-op for a failure that never reached the
@@ -261,11 +282,38 @@ class SceneEditorController
     // the project-relative file:line, and what is in the world now. Called on
     // the failure branch of every open path.
     void ShowLoadFailure(LoadFailureKind kind, const OutgoingWorld& outgoing);
+    // Shows `text` under `title` in the one-button notice, for a Scene View notice that no Scene View can show.
+    void ShowNoticeDialog(const std::string& title, const std::string& text);
+    // Shows why the user's Save or Save As stopped, from the document's record. A refused save
+    // leaves no record and shows nothing here. Called on the failure branch of every save command.
+    void ShowSaveFailure();
+    // Opens the blocking write-failure notice modal when the last save recorded sidecar write
+    // failures. When `onDismiss` is non-empty, the notice says that the action goes on, and closing
+    // it runs `onDismiss` once. Returns true when the blocking notice was opened.
+    bool ShowSaveFailureWarnings(std::function<void()> onDismiss = {});
+    // Runs the action that a Save As inside a save-before-action flow held until the save ended:
+    // the pending scene change, then the caller's proceed.
+    void RunActionHeldBySaveAs(const std::optional<PendingAction>& nextAction, const std::function<void()>& proceed);
+    // Surfaces warnings after a completed Save or Save As: opens the notice modal when a sidecar
+    // write failed, or shows a Scene View notice (falling back to a notice dialog when no Scene
+    // View is on screen) when optional data was skipped.
+    void ShowSaveWarnings();
+    // Opens the save-before-action dialog and arms the change gate that refreshes it while open.
+    void ShowSaveBeforeActionPrompt(const std::string& title, std::string baseMessage);
+    // Refreshes an open save-before-action modal when navigation-bake status changes or finishes.
+    void RefreshSaveBeforeActionPrompt();
     void PromptIfDirtyThen(PendingAction next);
     // Show the "Restore unsaved changes?" prompt for a scene whose open found
-    // crash-recovery staging. The chosen resolution re-queues as a pending
-    // action (opens never run inside UI callbacks).
-    void BeginRecoveryPrompt(const std::filesystem::path& scenePath);
+    // crash-recovery staging; `unpromotedPayloads` are the files an earlier Restore could
+    // not restore. The chosen resolution re-queues as a pending action.
+    void BeginRecoveryPrompt(const std::filesystem::path& scenePath,
+                             const std::vector<std::filesystem::path>& unpromotedPayloads);
+    // Shows the prompt for one backup whose scene is not in the project, if no other prompt is open.
+    // Each backup is offered once in a session; the next one waits for the next open.
+    void BeginOrphanBackupPrompt();
+    // A restore that writes the scene shows the "Changes restored" notice. A restore that leaves files kept
+    // shows the "Changes not restored" notice, and the next open offers the backup again.
+    void ResolveOfferedOrphanBackup(const OrphanSceneBackup& orphan, SceneBackupChoice choice);
     void RequestLoadScene();
     void DoSave();
     // Save that has already cleared (or does not need) the degraded-document guard.
@@ -283,7 +331,11 @@ class SceneEditorController
     // manual entry points so the refusal surfaces where the user acted; the
     // document's own guard is what makes the refusal binding.
     bool RefuseSaveDuringPlay(std::string* outError) const;
-    void PollAutoSavePreferences();
+    void LoadAutoSavePreferences();
+    // One notice and one log line of an autosave problem for each opened scene, not for each tick, until
+    // `reportedFor` is cleared. While another scene dialog is open, a later tick reports it.
+    void ReportAutoSaveProblem(std::filesystem::path& reportedFor, const std::filesystem::path& scenePath,
+                               const std::string& title, const std::string& text);
     void AddRecentScenePath(const std::filesystem::path& path) const;
 
     ECS::World* m_World = nullptr; // not owned
@@ -299,11 +351,25 @@ class SceneEditorController
     SaveSceneAsModal* m_SaveAsModal = nullptr; // owned by UI tree
     RestoreSceneBackupModal* m_RecoveryModal = nullptr; // owned by UI tree
     ConfirmActionModal* m_RevertConfirmModal = nullptr; // owned by UI tree
-    ConfirmActionModal* m_LoadFailedModal = nullptr; // owned by UI tree; notice mode
+    // The editor's one-button notice: a failed scene load, and a Scene View notice when no Scene View is on screen.
+    ConfirmActionModal* m_NoticeModal = nullptr; // owned by UI tree; notice mode
+    bool m_NoticeIsLoadFailure = false;
 
     std::optional<PendingAction> m_Pending;
     std::optional<PendingAction> m_AfterPrompt;
     bool m_IgnoreDirtyForNextPending = false;
+
+    // Live state of an open save-before-action dialog so navigation-bake changes refresh it in place.
+    struct ActiveSavePrompt
+    {
+        std::string BaseMessage;
+        std::string RenderedMessage;
+        std::string SaveLabel;
+        ECS::ChangeGate NavigationSurfaceGate{};
+        std::size_t NavigationSurfaceCount = 0;
+        uint64_t NavigationBakeStateDigest = 0;
+    };
+    std::optional<ActiveSavePrompt> m_ActiveSavePrompt;
 
     // Web scene-persistence prompts. Auto-save only runs once a scene has a file
     // (TickAutoSave gates on HasScenePath), so on web New Scene names the scene up
@@ -318,11 +384,16 @@ class SceneEditorController
 
     // Backup scene consumed by the next OpenRecovered pending action.
     std::filesystem::path m_RecoveredBackupScenePath;
+    // The orphan backups offered in this session: each one is offered once.
+    std::vector<std::filesystem::path> m_OfferedOrphanBackups;
 
     float m_AutoSaveAccumSeconds = 0.0f;
-    float m_AutoSavePrefsPollAccum = 0.0f;
     bool m_AutoSaveEnabledCached = true;
     float m_AutoSaveIntervalCachedSec = 120.0f;
+    // The scene whose autosave refusal was reported. Cleared when the scene closes or autosave resumes.
+    std::filesystem::path m_AutoSaveRefusalReportedFor;
+    // The scene whose failed backup write was reported. Cleared when the scene closes or a backup is written.
+    std::filesystem::path m_AutoSaveFailureReportedFor;
 
     std::function<void(const std::filesystem::path&)> m_OnAfterSave;
 

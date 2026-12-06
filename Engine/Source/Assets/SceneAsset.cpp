@@ -1,6 +1,6 @@
 #include "Assets/SceneAsset.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 
 #include <filesystem>

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Types/Types.h"
 
 #include <array>
@@ -9,7 +10,8 @@ namespace GameEngine::Components
 {
 
 /// An entity that decides with an AI program. Every tick count is in AI ticks (AiClock::Tick).
-/// AiDecideSystem writes it; a game sets Program and Cadence, and sets RestartRequested to restart the program.
+/// AiDecideSystem writes it; a game sets Program, Cadence, Group and DecideWithGroup, and sets RestartRequested to
+/// restart the program.
 struct AiAgent
 {
     static constexpr uint32 kMaxPathDepth = 8;
@@ -21,7 +23,8 @@ struct AiAgent
     static constexpr uint16 kStateTreeProgramBit = 0x8000;
 
     /// The AI tick of the next decision. The first decision comes at the entity index modulo
-    /// Cadence, so a population spreads its decisions over the ticks.
+    /// Cadence, so a population spreads its decisions over the ticks. With DecideWithGroup, the
+    /// decisions come on the ticks of the group (AiGroup::TickKey).
     uint32 NextTick = 0;
     /// The AI tick the active state started; for a state-tree program, the deepest active state.
     uint32 EnteredTick = 0;
@@ -32,7 +35,7 @@ struct AiAgent
     /// A copy of an agent keeps its seed: set DrawSeed to 0 on the copy to give it its own.
     uint32 DrawSeed = 0;
     /// The program's id in AIECS::AiRegistry, or kNoProgram. kStateTreeProgramBit is set for a state-tree
-    /// program; such an agent also needs the AiStateTree component.
+    /// program; AiTickSystem then gives the agent its AiStateTree before its first decision.
     uint16 Program = kNoProgram;
     /// The AI ticks between two decisions; 0 counts as 1. AiDecideSystem keeps NextTick at most
     /// Cadence ticks ahead, so a lower Cadence applies from the next AI tick.
@@ -48,13 +51,20 @@ struct AiAgent
     /// decision clears it. Call Wake as well to make the decision come on the next AI tick, not at the cadence.
     /// A scene save does not keep it.
     bool RestartRequested : 1 = false;
+    /// Set it on the few agents that must read one state of the world: they decide on the AI ticks of Group
+    /// (AiGroup::TickKey modulo Cadence), so their load is not spread over the ticks. A scene save keeps it.
+    bool DecideWithGroup : 1 = false;
     /// The program that ActivePath belongs to, or kNoProgram when no path runs. The engine writes it; a game never
     /// does. When it differs from Program, the next decision exits the path with the tasks of this program
     /// and starts Program.
     uint16 PathProgram = kNoProgram;
+    /// The group entity of the agent, or an invalid handle for none. The agent gets the AI events addressed to
+    /// the group. A scene save keeps it as a reference to the group entity.
+    ECS::EntityHandle Group;
 
     /// Makes the agent decide on the next AI tick, whatever its cadence; after that decision it
-    /// decides every Cadence ticks again. Call it from the main thread, for example from a command.
+    /// decides every Cadence ticks again, on the ticks of its group with DecideWithGroup. Call it
+    /// from the main thread, for example from a command.
     void Wake()
     {
         NextTick = 0;

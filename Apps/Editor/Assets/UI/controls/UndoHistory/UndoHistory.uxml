@@ -1,0 +1,13 @@
+<UIElement class="undo-history-panel">
+  <UIElement class="undo-history-header">
+    <Button id="HistoryUndo" text="Undo" class="secondary" />
+    <Button id="HistoryRedo" text="Redo" class="secondary" />
+  </UIElement>
+  <ScrollView id="HistoryScroll" class="undo-history-scroll">
+    <UIElement id="HistoryList" class="undo-history-list" />
+  </ScrollView>
+  <UIElement class="undo-history-footer">
+    <Label id="HistoryCount" class="undo-history-count" />
+    <Button id="HistoryClear" text="Clear" class="secondary" />
+  </UIElement>
+</UIElement>

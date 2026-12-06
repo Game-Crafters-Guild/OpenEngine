@@ -1,0 +1,148 @@
+/* TerrainBrushBar (Apps/Editor/Include/Terrain/TerrainBrush/TerrainBrushBar.h).
+ *
+ * The Terrain Brush's bar along the top of the Scene View, in the view overlay layer
+ * (controls/ViewOverlay/ViewOverlayLayer.css). The layer takes no pointer input; the bar does.
+ * Its groups wrap whole onto the next line and never shrink below their content; the bar's narrower forms
+ * hide words, and the host (ViewOverlayHost) shows the form that keeps the most of the state, in the layer's
+ * column or at a free place.
+ */
+
+/* A plate like the transient notice's, over the view. */
+.terrain-brush-bar {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	justify-content: center;
+	align-items: center;
+	column-gap: 12px;
+	row-gap: 6px;
+	max-width: 100%;
+	margin: 0 0 6px 0;
+	padding: 5px 10px;
+	border-radius: var(--ui_radius_md);
+	border-width: 1px;
+	border-color: var(--ui_color_border);
+	background-color: var(--ui_color_bg_plate);
+	box-shadow: var(--ui_shadow_floating_plate);
+	pointer-events: auto;
+}
+
+/* The plate while it shows the state line alone: a label of the view, in the look of the view's own labels
+   (SceneViewport.css, .scene-viewport-label), so it does not read as a tooltip or a control. */
+.terrain-brush-bar.terrain-brush-bar-state-only {
+	flex-wrap: nowrap;
+	padding: 3px 7px;
+	border-width: 0;
+	border-radius: 4px;
+	background-color: var(--ui_color_viewport_label_background);
+	box-shadow: none;
+}
+
+.terrain-brush-bar-state-only .terrain-brush-bar-state {
+	color: var(--ui_color_text_bright);
+}
+
+/* Raise, Lower and Paint: segmented buttons (controls/Button.css) on the segmented plate. */
+.terrain-brush-bar-modes {
+	flex: 0 0 auto;
+	display: flex;
+	flex-direction: row;
+	gap: 2px;
+	padding: 2px;
+	border-radius: var(--ui_radius_md);
+	background-color: var(--ui_color_segmented_plate);
+}
+
+/* A mode button is as wide as its text: the plate has no width of its own to share out. */
+.terrain-brush-bar-mode {
+	flex: 0 0 auto;
+	min-width: 64px;
+}
+
+/* A caption, then its control and its unit, as wide as its content. */
+.terrain-brush-bar-group {
+	flex: 0 0 auto;
+	display: flex;
+	flex-direction: row;
+	align-items: center;
+	column-gap: 4px;
+}
+
+.terrain-brush-bar-caption {
+	flex: 0 0 auto;
+	color: var(--ui_color_text_secondary);
+	font-size: var(--ui_font_size_small);
+	white-space: nowrap;
+}
+
+/* A step button: a minus or a plus glyph. */
+.terrain-brush-bar-step {
+	flex: 0 0 auto;
+	min-width: 24px;
+	width: 24px;
+	padding: 0;
+}
+
+.terrain-brush-bar-value {
+	flex: 0 0 auto;
+	width: 52px;
+}
+
+.terrain-brush-bar-unit {
+	flex: 0 0 auto;
+	color: var(--ui_color_text_secondary);
+	font-size: var(--ui_font_size_small);
+	white-space: nowrap;
+}
+
+.terrain-brush-bar-material {
+	flex: 0 0 auto;
+	width: 110px;
+}
+
+/* The narrowest forms' one line: the brush's state, which the brush keys change. */
+.terrain-brush-bar-state {
+	flex: 0 0 auto;
+	color: var(--ui_color_text);
+	font-size: var(--ui_font_size_small);
+	white-space: nowrap;
+}
+
+/* The target list: the modifier the next stroke writes. One width whatever it names, so the plate stays put while
+   the ring moves; it has the bar's second line to itself. The tooltip holds a shortened name whole. */
+.terrain-brush-bar-target {
+	flex: 0 0 auto;
+	width: 300px;
+}
+
+/* The bar's narrowest form: the list shares its line with Material in a narrow Scene View. */
+.terrain-brush-bar-target.terrain-brush-bar-target-narrow {
+	width: 172px;
+}
+
+/* On a planet the list is off and names the planet: as wide as its text. */
+.terrain-brush-bar-target:disabled {
+	width: auto;
+	min-width: 0px;
+}
+
+/* The popup is at least this wide, so the Auto row's line wraps in a few lines and the popup stays in a narrow
+   Scene View; it is wider where the header is. */
+.dropdown-items.terrain-brush-bar-target-items {
+	min-width: 260px;
+}
+
+/* A pinned modifier's header: the pin mark before its name. */
+.dropdown-header-label.terrain-brush-bar-target-pinned {
+	padding-left: 18px;
+	background-image: url("editor:Icons/pin.svg");
+	background-repeat: no-repeat;
+	background-size: 12px 12px;
+	background-position: 0px 50%;
+	background-image-tint: var(--ui_icon_tint_standard);
+}
+
+/* An armed New: the next stroke makes a new modifier, in the accent the New row has. */
+.dropdown-header-label.terrain-brush-bar-target-armed {
+	color: var(--ui_color_accent_blue_hover);
+}

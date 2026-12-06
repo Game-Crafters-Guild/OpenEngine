@@ -41,10 +41,12 @@ class SplineExtrudeController
 public:
     // Rebuilds every extrude whose inputs changed once the edit settles (a trim change at once), and
     // retires the chunks of a recipe entity that is gone. A road's strip skips the arc length in its
-    // `roadTrims`; a road in `heldRoads` (sorted ids) keeps its pieces while its region waits.
+    // `roadTrims`; a road in `heldRoads` or `pendingRoads` (sorted handles) keeps its pieces while
+    // its region holds for picking data or finishes an in-flight paving build.
     void Update(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
                 float32 deltaSeconds, RecipeBuildStates& states, const PavingRoadTrims& roadTrims,
-                std::span<const uint32> heldRoads);
+                std::span<const ECS::EntityHandle> heldRoads,
+                std::span<const ECS::EntityHandle> pendingRoads);
 
     // Releases every chunk mesh and destroys every chunk entity. Run it against the outgoing world before a
     // clear: the registry does not refcount, and World::Clear restarts entity versions. Update guards the
@@ -128,7 +130,9 @@ private:
         bool RetiredProfile = false;
         uint32 SplineDataIndex = 0;
         uint32 SplineDataGeneration = 0;
-        Mathematics::Matrix4x4 WorldMatrix;
+        // The placer's frame: its anchor (WorldPosition::FrameAnchor) and its matrix relative to the anchor.
+        Mathematics::WorldPosition Anchor{};
+        Mathematics::Matrix4x4 FrameMatrix;
     };
 
     // The candidate of one recipe entity, copied out of the query.
@@ -164,7 +168,7 @@ private:
     // (SplineChunkCommit::DropAfterWorldReset).
     void DropStateAfterWorldReset(Engine::Renderer::RenderServices* renderServices);
 
-    FlatMap<uint32, ExtrudeState> m_States; // key: spline entity id
+    FlatMap<ECS::EntityHandle, ExtrudeState> m_States; // key: spline entity
     uint64 m_VisitStamp = 0;
     std::vector<PendingConformTarget> m_PendingTargets;
     bool m_PendingTargetsCollected = false;

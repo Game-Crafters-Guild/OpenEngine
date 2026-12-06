@@ -3,14 +3,18 @@
 #include "GridRegions.h"
 #include "HexGridHelpers.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Angle.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector2.h"
 #include "PathSmoother.h"
 #include "Pathfinding/PathBuffer.h"
+#include "Types/GeometricReserve.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <queue>
 
 namespace GameEngine::Pathfinding
@@ -68,10 +72,10 @@ float32 PointSegmentDistanceSq(float32 x, float32 z, float32 ax, float32 az, flo
 bool SegmentTouchesRectangle(float32 ax, float32 az, float32 bx, float32 bz, const CellRectangle& rectangle)
 {
     float32 enter = 0.0f, leave = 1.0f;
-    const float32 delta[2] = {bx - ax, bz - az};
-    const float32 start[2] = {ax, az};
-    const float32 low[2] = {rectangle.MinX, rectangle.MinZ};
-    const float32 high[2] = {rectangle.MaxX, rectangle.MaxZ};
+    const Mathematics::Vector2 delta(bx - ax, bz - az);
+    const Mathematics::Vector2 start(ax, az);
+    const Mathematics::Vector2 low(rectangle.MinX, rectangle.MinZ);
+    const Mathematics::Vector2 high(rectangle.MaxX, rectangle.MaxZ);
     for (uint32 axis = 0; axis < 2; ++axis)
     {
         if (delta[axis] == 0.0f)
@@ -106,6 +110,19 @@ float32 SegmentRectangleDistanceSq(float32 ax, float32 az, float32 bx, float32 b
                      PointSegmentDistanceSq(rectangle.MaxX, rectangle.MaxZ, ax, az, bx, bz)});
 }
 
+// The footprint of `radius` in cells: none within half a cell or for NaN. Width + Depth cells reach past every
+// edge, so a larger radius, or one that no cell count holds, takes that count and no cell is clear for it.
+uint32 FootprintCells(const GridSettings& settings, float32 radius)
+{
+    if (!(radius > settings.CellSize * 0.5f))
+        return 0;
+    const uint32 pastEveryEdge = settings.Width + settings.Depth;
+    uint32 cells = 0;
+    if (!Math::TryCeilToInteger(radius / settings.CellSize, cells))
+        return pastEveryEdge;
+    return std::min(cells, pastEveryEdge);
+}
+
 } // namespace
 
 GridMap::ReadView::ReadView(const GridMap& map)
@@ -116,6 +133,124 @@ GridMap::ReadView::ReadView(const GridMap& map)
     , m_DynamicBlocked(map.m_DynamicBlocked.data())
     , m_Reservations(map.m_Reservations.data())
 {
+}
+
+void GridMap::ReadView::GetNeighbors(uint32 cellIndex, uint32* outNeighbors, float32* outBaseCosts, uint32& outCount) const
+{
+    outCount = 0;
+    uint32 cx = 0, cz = 0;
+    CellFromIndex(cellIndex, cx, cz);
+
+    if (m_Settings.Type == GridType::Square)
+    {
+        // Cardinals first (indices 0-3), then diagonals (indices 4-7).
+        static constexpr float32 kDiagonalCost = std::numbers::sqrt2_v<float32>;
+        static constexpr int32 dx[] = {0, 0, 1, -1, 1, -1, 1, -1};
+        static constexpr int32 dz[] = {-1, 1, 0, 0, -1, -1, 1, 1};
+        static constexpr float32 costs[] = {1.0f, 1.0f, 1.0f, 1.0f, kDiagonalCost, kDiagonalCost, kDiagonalCost, kDiagonalCost};
+        // For each diagonal, the two cardinal neighbors that must be walkable
+        // to prevent corner-cutting through blocked cells.
+        // Diagonal (1,-1) needs (1,0)[idx 2] and (0,-1)[idx 0]
+        // Diagonal (-1,-1) needs (-1,0)[idx 3] and (0,-1)[idx 0]
+        // Diagonal (1,1) needs (1,0)[idx 2] and (0,1)[idx 1]
+        // Diagonal (-1,1) needs (-1,0)[idx 3] and (0,1)[idx 1]
+        static constexpr uint32 diagCardinalA[] = {2, 3, 2, 3};
+        static constexpr uint32 diagCardinalB[] = {0, 0, 1, 1};
+
+        // Track which cardinal directions are walkable for the corner-cut check.
+        bool cardinalWalkable[4] = {false, false, false, false};
+
+        // Add cardinal neighbors (always eligible)
+        for (uint32 i = 0; i < 4; ++i)
+        {
+            const int32 nx = static_cast<int32>(cx) + dx[i];
+            const int32 nz = static_cast<int32>(cz) + dz[i];
+            if (nx >= 0 && nx < static_cast<int32>(m_Settings.Width) &&
+                nz >= 0 && nz < static_cast<int32>(m_Settings.Depth))
+            {
+                cardinalWalkable[i] = !IsCellBlocked(static_cast<uint32>(nx), static_cast<uint32>(nz));
+                outNeighbors[outCount] = CellIndex(static_cast<uint32>(nx), static_cast<uint32>(nz));
+                outBaseCosts[outCount] = costs[i];
+                ++outCount;
+            }
+        }
+
+        // Add diagonal neighbors only if both adjacent cardinal cells are walkable.
+        for (uint32 i = 4; i < 8; ++i)
+        {
+            const uint32 diagIdx = i - 4;
+            if (!cardinalWalkable[diagCardinalA[diagIdx]] || !cardinalWalkable[diagCardinalB[diagIdx]])
+                continue;
+
+            const int32 nx = static_cast<int32>(cx) + dx[i];
+            const int32 nz = static_cast<int32>(cz) + dz[i];
+            if (nx >= 0 && nx < static_cast<int32>(m_Settings.Width) &&
+                nz >= 0 && nz < static_cast<int32>(m_Settings.Depth))
+            {
+                outNeighbors[outCount] = CellIndex(static_cast<uint32>(nx), static_cast<uint32>(nz));
+                outBaseCosts[outCount] = costs[i];
+                ++outCount;
+            }
+        }
+    }
+    else
+    {
+        int32 dx[6], dz[6];
+        uint32 hexCount = 0;
+        HexGrid::GetNeighborOffsets(cz, dx, dz, hexCount);
+
+        for (uint32 i = 0; i < hexCount; ++i)
+        {
+            const int32 nx = static_cast<int32>(cx) + dx[i];
+            const int32 nz = static_cast<int32>(cz) + dz[i];
+            if (nx >= 0 && nx < static_cast<int32>(m_Settings.Width) &&
+                nz >= 0 && nz < static_cast<int32>(m_Settings.Depth))
+            {
+                outNeighbors[outCount] = CellIndex(static_cast<uint32>(nx), static_cast<uint32>(nz));
+                outBaseCosts[outCount] = 1.0f;
+                ++outCount;
+            }
+        }
+    }
+}
+
+bool GridMap::ReadView::IsStepWithinLimits(float32 fromHeight, uint32 cellX, uint32 cellZ, float32 baseCost) const
+{
+    const float32 heightDiff = std::abs(GetCellLocalHeight(cellX, cellZ) - fromHeight);
+    if (heightDiff > m_Settings.MaxStepHeight)
+        return false;
+    const float32 horizontalDist = baseCost * m_Settings.CellSize;
+    return horizontalDist <= 0.0f || Mathematics::ToDegrees(std::atan2(heightDiff, horizontalDist)) <= m_Settings.MaxSlope;
+}
+
+uint32 GridMap::ReadView::GetWalkableNeighbors(uint32 cellIndex, uint32 agentCellRadius, std::span<uint32, 8> outNeighbors,
+                                               std::span<float32, 8> outBaseCosts) const
+{
+    uint32 neighbors[8];
+    float32 baseCosts[8];
+    uint32 neighborCount = 0;
+    GetNeighbors(cellIndex, neighbors, baseCosts, neighborCount);
+    uint32 cellX = 0, cellZ = 0;
+    CellFromIndex(cellIndex, cellX, cellZ);
+    const float32 height = GetCellLocalHeight(cellX, cellZ);
+    uint32 count = 0;
+    for (uint32 slot = 0; slot < neighborCount; ++slot)
+    {
+        uint32 nx = 0, nz = 0;
+        CellFromIndex(neighbors[slot], nx, nz);
+        if (!IsFootprintClear(nx, nz, agentCellRadius) || !IsStepWithinLimits(height, nx, nz, baseCosts[slot]))
+            continue;
+        outNeighbors[count] = neighbors[slot];
+        outBaseCosts[count] = baseCosts[slot];
+        ++count;
+    }
+    return count;
+}
+
+uint32 GridMap::GetWalkableNeighbors(uint32 cellIndex, uint32 agentCellRadius, std::span<uint32, 8> outNeighbors,
+                                     std::span<float32, 8> outBaseCosts) const
+{
+    return ReadView(*this).GetWalkableNeighbors(cellIndex, agentCellRadius, outNeighbors, outBaseCosts);
 }
 
 GridMap::GridMap(const GridSettings& settings)
@@ -131,9 +266,10 @@ GridMap::GridMap(const GridSettings& settings)
         Logger::Log::Error("[GridMap] Depth is 0, defaulting to 1");
         m_Settings.Depth = 1;
     }
-    if (m_Settings.CellSize <= 0.0f)
+    if (!(m_Settings.CellSize > 0.0f && std::isfinite(m_Settings.CellSize)))
     {
-        Logger::Log::Error("[GridMap] CellSize is {} (must be > 0), defaulting to 1.0", m_Settings.CellSize);
+        Logger::Log::Error("[GridMap] CellSize is {} (must be positive and finite), defaulting to 1.0",
+                           m_Settings.CellSize);
         m_Settings.CellSize = 1.0f;
     }
 
@@ -266,20 +402,20 @@ void GridMap::SetCellBlocked(uint32 cellX, uint32 cellZ, bool blocked)
     ++m_TopologyVersion;
 }
 
-float32 GridMap::GetCellHeight(uint32 cellX, uint32 cellZ) const
+float32 GridMap::GetCellLocalHeight(uint32 cellX, uint32 cellZ) const
 {
-    return ReadView(*this).GetCellHeight(cellX, cellZ);
+    return ReadView(*this).GetCellLocalHeight(cellX, cellZ);
 }
 
-void GridMap::SetCellHeight(uint32 cellX, uint32 cellZ, float32 height)
+void GridMap::SetCellLocalHeight(uint32 cellX, uint32 cellZ, float32 localHeight)
 {
     AssertNoPathSolveWindow();
     if (!IsValidCell(cellX, cellZ))
         return;
     float32& cell = m_Heights[CellIndex(cellX, cellZ)];
-    if (cell != height)
+    if (cell != localHeight)
         m_RegionsCurrent.store(false, std::memory_order_relaxed);
-    cell = height;
+    cell = localHeight;
     ++m_TopologyVersion;
 }
 
@@ -304,28 +440,58 @@ bool GridMap::IsCellDynamicBlocked(uint32 cellX, uint32 cellZ) const
     return m_DynamicBlocked[CellIndex(cellX, cellZ)] != 0;
 }
 
-void GridMap::ReserveCell(uint32 cellX, uint32 cellZ, uint32 agentId, float32 expirationTime,
-                          bool occupancy)
+void GridMap::ReserveCell(uint32 cellX, uint32 cellZ, uint32 agentId, CellStamp stamp, float32 currentTime,
+                          float32 expirationTime)
 {
     AssertNoPathSolveWindow();
     if (!IsValidCell(cellX, cellZ))
         return;
+    const bool occupancy = stamp != CellStamp::Lookahead;
+    const bool standing = stamp == CellStamp::StandingBody;
     std::unique_lock lock(m_ReservationMutex);
     const uint32 index = CellIndex(cellX, cellZ);
     auto& reservation = m_Reservations[index];
     const bool sameOwner = reservation.AgentId == agentId;
+    // A cell holds one stamp: a lookahead stamp never takes another agent's live body.
+    if (!occupancy && !sameOwner && reservation.Occupancy != 0 && reservation.IsActive(currentTime))
+        return;
     reservation.AgentId = agentId;
     reservation.ExpirationTime = expirationTime;
     if (sameOwner)
         reservation.Occupancy = (reservation.Occupancy != 0 || occupancy) ? 1 : 0;
     else
         reservation.Occupancy = occupancy ? 1 : 0;
+    if (occupancy || !sameOwner)
+        reservation.Standing = standing ? 1 : 0;
     if (agentId == 0)
         return;
 
-    auto& cells = m_AgentCells[agentId];
+    auto agentCells = m_AgentCells.find(agentId);
+    if (agentCells == m_AgentCells.end())
+        agentCells = AddAgentCells(agentId);
+    auto& cells = agentCells->second;
     if (std::find(cells.begin(), cells.end(), index) == cells.end())
         cells.PushBack(index);
+}
+
+GridMap::AgentCellsMap::iterator GridMap::AddAgentCells(uint32 agentId)
+{
+    if (m_FreeAgentCells.empty())
+    {
+        const auto added = m_AgentCells.try_emplace(agentId).first;
+        ReserveGeometric(m_FreeAgentCells, m_AgentCells.size());
+        return added;
+    }
+    AgentCellsMap::node_type node = std::move(m_FreeAgentCells.back());
+    m_FreeAgentCells.pop_back();
+    node.key() = agentId;
+    return m_AgentCells.insert(std::move(node)).position;
+}
+
+void GridMap::ReleaseAgentCells(AgentCellsMap::iterator agentCells)
+{
+    agentCells->second.Clear();
+    m_FreeAgentCells.push_back(m_AgentCells.extract(agentCells));
 }
 
 void GridMap::ClearCellReservation(uint32 cellX, uint32 cellZ)
@@ -364,7 +530,7 @@ void GridMap::ClearReservationsForAgent(uint32 agentId)
             m_Reservations[index].Occupancy = 0;
         }
     }
-    m_AgentCells.erase(it);
+    ReleaseAgentCells(it);
 }
 
 void GridMap::ClearExpiredReservations(float32 currentTime)
@@ -392,10 +558,10 @@ void GridMap::ClearExpiredReservations(float32 currentTime)
             cells[write++] = index;
         }
         cells.Resize(write, 0u);
+        const auto next = std::next(it);
         if (cells.Empty())
-            it = m_AgentCells.erase(it);
-        else
-            ++it;
+            ReleaseAgentCells(it);
+        it = next;
     }
 
     // Orphans (cleared from a list without zeroing, or stolen then abandoned).
@@ -427,34 +593,32 @@ uint32 GridMap::GetReservedAgentCount() const
     return static_cast<uint32>(m_AgentCells.size());
 }
 
-bool GridMap::ReadView::WorldToCell(float32 worldX, float32 worldZ, uint32& outCellX, uint32& outCellZ) const
+bool GridMap::ReadView::LocalToCell(const Mathematics::Vector3& local, uint32& outCellX, uint32& outCellZ) const
 {
     if (m_Settings.Type == GridType::Square)
     {
-        const float32 localX = worldX - m_Settings.OriginX;
-        const float32 localZ = worldZ - m_Settings.OriginZ;
-
-        if (localX < 0.0f || localZ < 0.0f)
+        // The range test runs on the floored floats before the cast: NaN, the infinities and values that no
+        // uint32 holds fail it. 2^32 is exact as a float. The grid's bounds are then compared as integers.
+        constexpr float32 kUint32Bound = 4294967296.0f;
+        const float32 cellX = std::floor(local.x / m_Settings.CellSize);
+        const float32 cellZ = std::floor(local.z / m_Settings.CellSize);
+        if (!(cellX >= 0.0f && cellX < kUint32Bound && cellZ >= 0.0f && cellZ < kUint32Bound))
             return false;
 
-        const int32 cellX = static_cast<int32>(std::floor(localX / m_Settings.CellSize));
-        const int32 cellZ = static_cast<int32>(std::floor(localZ / m_Settings.CellSize));
-
-        if (cellX < 0 || cellX >= static_cast<int32>(m_Settings.Width) ||
-            cellZ < 0 || cellZ >= static_cast<int32>(m_Settings.Depth))
-        {
+        const uint32 column = static_cast<uint32>(cellX);
+        const uint32 row = static_cast<uint32>(cellZ);
+        if (column >= m_Settings.Width || row >= m_Settings.Depth)
             return false;
-        }
 
-        outCellX = static_cast<uint32>(cellX);
-        outCellZ = static_cast<uint32>(cellZ);
+        outCellX = column;
+        outCellZ = row;
         return true;
     }
     else
     {
         int32 col = 0, row = 0;
-        HexGrid::WorldToHex(worldX, worldZ, m_Settings.CellSize,
-                            m_Settings.OriginX, m_Settings.OriginZ, col, row);
+        if (!HexGrid::LocalToHex(local.x, local.z, m_Settings.CellSize, col, row))
+            return false;
 
         if (col < 0 || col >= static_cast<int32>(m_Settings.Width) ||
             row < 0 || row >= static_cast<int32>(m_Settings.Depth))
@@ -468,35 +632,34 @@ bool GridMap::ReadView::WorldToCell(float32 worldX, float32 worldZ, uint32& outC
     }
 }
 
-void GridMap::ReadView::CellToWorld(uint32 cellX, uint32 cellZ, float32& outWorldX, float32& outWorldZ) const
+Mathematics::Vector3 GridMap::ReadView::CellCenter(uint32 cellX, uint32 cellZ) const
 {
+    Mathematics::Vector3 center(0.0f, GetCellLocalHeight(cellX, cellZ), 0.0f);
     if (m_Settings.Type == GridType::Square)
     {
-        outWorldX = m_Settings.OriginX + (static_cast<float32>(cellX) + 0.5f) * m_Settings.CellSize;
-        outWorldZ = m_Settings.OriginZ + (static_cast<float32>(cellZ) + 0.5f) * m_Settings.CellSize;
+        center.x = (static_cast<float32>(cellX) + 0.5f) * m_Settings.CellSize;
+        center.z = (static_cast<float32>(cellZ) + 0.5f) * m_Settings.CellSize;
     }
     else
     {
-        HexGrid::HexToWorld(cellX, cellZ, m_Settings.CellSize,
-                            m_Settings.OriginX, m_Settings.OriginZ, outWorldX, outWorldZ);
+        HexGrid::HexToLocal(cellX, cellZ, m_Settings.CellSize, center.x, center.z);
     }
+    return center;
 }
 
-bool GridMap::WorldToCell(float32 worldX, float32 worldZ, uint32& outCellX, uint32& outCellZ) const
+bool GridMap::LocalToCell(const Mathematics::Vector3& local, uint32& outCellX, uint32& outCellZ) const
 {
-    return ReadView(*this).WorldToCell(worldX, worldZ, outCellX, outCellZ);
+    return ReadView(*this).LocalToCell(local, outCellX, outCellZ);
 }
 
-void GridMap::CellToWorld(uint32 cellX, uint32 cellZ, float32& outWorldX, float32& outWorldZ) const
+Mathematics::Vector3 GridMap::CellCenter(uint32 cellX, uint32 cellZ) const
 {
-    ReadView(*this).CellToWorld(cellX, cellZ, outWorldX, outWorldZ);
+    return ReadView(*this).CellCenter(cellX, cellZ);
 }
 
 uint32 GridMap::FootprintRadiusInCells(float32 agentRadius) const
 {
-    if (agentRadius <= m_Settings.CellSize * 0.5f)
-        return 0;
-    return static_cast<uint32>(std::ceil(agentRadius / m_Settings.CellSize));
+    return FootprintCells(m_Settings, agentRadius);
 }
 
 uint32 GridMap::GetNeighborCells(uint32 cellX, uint32 cellZ,
@@ -552,7 +715,7 @@ PathStatus GridMap::FindPath(const PathRequest& request, PathBuffer& pathBuffer,
 PathStatus GridMap::FindPath(const PathRequest& request, AStarSolver& solver, PathBuffer& pathBuffer,
                              PathHandle& outPath) const
 {
-    std::vector<PathPoint> worldPoints;
+    std::vector<Mathematics::WorldPosition> worldPoints;
     GridSolveRecord record;
     PathStatus status = PathStatus::Failed;
     {
@@ -565,7 +728,7 @@ PathStatus GridMap::FindPath(const PathRequest& request, AStarSolver& solver, Pa
 }
 
 PathStatus GridMap::FindPathPoints(const PathRequest& request, AStarSolver& solver,
-                                   std::vector<PathPoint>& outPoints, GridSolveRecord& outRecord) const
+                                   std::vector<Mathematics::WorldPosition>& outPoints, GridSolveRecord& outRecord) const
 {
     outPoints.clear();
     outRecord = GridSolveRecord{};
@@ -573,20 +736,17 @@ PathStatus GridMap::FindPathPoints(const PathRequest& request, AStarSolver& solv
     uint32 startCellX = 0, startCellZ = 0;
     uint32 endCellX = 0, endCellZ = 0;
 
-    if (!view.WorldToCell(request.StartX, request.StartZ, startCellX, startCellZ))
+    const Mathematics::Vector3 start = view.GetSettings().ToLocal(request.Start);
+    const Mathematics::Vector3 end = view.GetSettings().ToLocal(request.End);
+    if (!view.LocalToCell(start, startCellX, startCellZ))
         return PathStatus::Failed;
-    if (!view.WorldToCell(request.EndX, request.EndZ, endCellX, endCellZ))
+    if (!view.LocalToCell(end, endCellX, endCellZ))
         return PathStatus::Failed;
 
     const uint32 startIndex = view.CellIndex(startCellX, startCellZ);
     const uint32 endIndex = view.CellIndex(endCellX, endCellZ);
 
-    uint32 agentCellRadius = 0;
-    const float32 cellSize = view.GetSettings().CellSize;
-    if (request.AgentRadius > cellSize * 0.5f)
-    {
-        agentCellRadius = static_cast<uint32>(std::ceil(request.AgentRadius / cellSize));
-    }
+    const uint32 agentCellRadius = FootprintCells(view.GetSettings(), request.AgentRadius);
     outRecord.StartX = startCellX;
     outRecord.StartZ = startCellZ;
     outRecord.GoalX = endCellX;
@@ -605,59 +765,60 @@ PathStatus GridMap::FindPathPoints(const PathRequest& request, AStarSolver& solv
     {
         uint32 cx = 0, cz = 0;
         view.CellFromIndex(cellIndex, cx, cz);
-
-        float32 worldX = 0.0f, worldZ = 0.0f;
-        view.CellToWorld(cx, cz, worldX, worldZ);
-
-        PathPoint point;
-        point.X = worldX;
-        point.Y = view.GetCellHeight(cx, cz);
-        point.Z = worldZ;
-        outPoints.push_back(point);
+        outPoints.push_back(view.GetSettings().ToWorld(view.CellCenter(cx, cz)));
     }
     // The solve reached the walkable end cell, so the path ends at the requested point inside it.
     // The cells between keep their centers.
-    outPoints.back().X = request.EndX;
-    outPoints.back().Z = request.EndZ;
+    outPoints.back().X = request.End.X;
+    outPoints.back().Z = request.End.Z;
 
     if (request.SmoothPath && outPoints.size() > 2)
     {
-        PathSmoother::Smooth(view, outPoints, request.AgentRadius);
+        PathSmoother::Smooth(view, outPoints, request.AgentRadius, request.ExcludeAgentId, request.CurrentTime);
     }
 
     return PathStatus::Complete;
 }
 
 // Reads only the blocked arrays, as Raycast does.
-bool GridMap::IsPointNavigable(float32 x, float32 /*y*/, float32 z, float32 radius) const
+bool GridMap::IsPointNavigable(const Mathematics::WorldPosition& point, float32 radius) const
 {
-    return ReadView(*this).IsSegmentClear(x, z, x, z, radius);
+    const Mathematics::Vector3 at = m_Settings.ToLocal(point);
+    return ReadView(*this).IsSegmentClear(at, at, radius);
 }
 
-bool GridMap::GetClosestNavigablePoint(float32 x, float32 /*y*/, float32 z,
-                                        float32 searchRadius,
-                                        float32& outX, float32& outY, float32& outZ) const
+bool GridMap::GetClosestNavigablePoint(const Mathematics::WorldPosition& point, float32 searchRadius,
+                                       Mathematics::WorldPosition& outPoint) const
 {
     uint32 startCellX = 0, startCellZ = 0;
+    Mathematics::Vector3 clamped = m_Settings.ToLocal(point);
 
     // Clamp the query point to grid bounds for the BFS start
-    float32 clampedX = std::max(m_Settings.OriginX, std::min(x, m_Settings.OriginX + m_Settings.Width * m_Settings.CellSize - 0.01f));
-    float32 clampedZ = std::max(m_Settings.OriginZ, std::min(z, m_Settings.OriginZ + m_Settings.Depth * m_Settings.CellSize - 0.01f));
+    clamped.x = std::max(0.0f, std::min(clamped.x, m_Settings.Width * m_Settings.CellSize - 0.01f));
+    clamped.z = std::max(0.0f, std::min(clamped.z, m_Settings.Depth * m_Settings.CellSize - 0.01f));
 
-    if (!WorldToCell(clampedX, clampedZ, startCellX, startCellZ))
+    if (!LocalToCell(clamped, startCellX, startCellZ))
         return false;
 
     // If the start cell is navigable, return its center
     if (!IsCellBlocked(startCellX, startCellZ))
     {
-        CellToWorld(startCellX, startCellZ, outX, outZ);
-        outY = GetCellHeight(startCellX, startCellZ);
+        outPoint = m_Settings.ToWorld(CellCenter(startCellX, startCellZ));
         return true;
     }
 
     // BFS spiral outward using a bounded visited set (only allocate within search region)
-    const uint32 maxRadius = static_cast<uint32>(std::ceil(searchRadius / m_Settings.CellSize));
-    const uint32 maxRadiusSq = maxRadius * maxRadius;
+    // Width + Depth cells reach every cell: a larger search radius, or one that no cell count holds, takes that
+    // count. A NaN or negative search radius searches nothing.
+    const uint32 wholeGrid = m_Settings.Width + m_Settings.Depth;
+    const float32 searchCells = searchRadius / m_Settings.CellSize;
+    if (std::isnan(searchCells))
+        return false;
+    uint32 maxRadius = 0;
+    if (!Math::TryCeilToInteger(std::min(searchCells, static_cast<float32>(wholeGrid)), maxRadius))
+        return false;
+    // Squares in uint64: a uint32 square wraps from 65536 cells.
+    const uint64 maxRadiusSq = static_cast<uint64>(maxRadius) * maxRadius;
 
     // Compute BFS region bounds clamped to grid
     const uint32 minBfsX = (startCellX > maxRadius) ? (startCellX - maxRadius) : 0;
@@ -706,13 +867,12 @@ bool GridMap::GetClosestNavigablePoint(float32 x, float32 /*y*/, float32 z,
             // Circular distance check (squared cell distance)
             const uint32 dx = (unx > startCellX) ? (unx - startCellX) : (startCellX - unx);
             const uint32 dz = (unz > startCellZ) ? (unz - startCellZ) : (startCellZ - unz);
-            if (dx * dx + dz * dz > maxRadiusSq)
+            if (static_cast<uint64>(dx) * dx + static_cast<uint64>(dz) * dz > maxRadiusSq)
                 continue;
 
             if (!IsCellBlocked(unx, unz))
             {
-                CellToWorld(unx, unz, outX, outZ);
-                outY = GetCellHeight(unx, unz);
+                outPoint = m_Settings.ToWorld(CellCenter(unx, unz));
                 return true;
             }
 
@@ -725,72 +885,91 @@ bool GridMap::GetClosestNavigablePoint(float32 x, float32 /*y*/, float32 z,
 
 // Reads only the blocked and height arrays, which no writer touches inside a
 // path-solve window, so it needs no window of its own.
-bool GridMap::Raycast(float32 startX, float32 /*startY*/, float32 startZ,
-                      float32 endX, float32 /*endY*/, float32 endZ,
-                      float32& hitX, float32& hitY, float32& hitZ) const
+bool GridMap::Raycast(const Mathematics::WorldPosition& start, const Mathematics::WorldPosition& end,
+                      Mathematics::WorldPosition& outHit) const
 {
-    return ReadView(*this).Raycast(startX, startZ, endX, endZ, hitX, hitY, hitZ);
+    Mathematics::Vector3 hit;
+    if (!ReadView(*this).Raycast(m_Settings.ToLocal(start), m_Settings.ToLocal(end), hit))
+        return false;
+    outHit = m_Settings.ToWorld(hit);
+    return true;
 }
 
-bool GridMap::IsSegmentClear(float32 startX, float32 startZ, float32 endX, float32 endZ,
+bool GridMap::IsSegmentClear(const Mathematics::Vector3& start, const Mathematics::Vector3& end,
                              float32 radius, const CellRange* openCells) const
 {
-    return ReadView(*this).IsSegmentClear(startX, startZ, endX, endZ, radius, openCells);
+    return ReadView(*this).IsSegmentClear(start, end, radius, openCells);
 }
 
-bool GridMap::ReadView::IsSegmentClear(float32 startX, float32 startZ, float32 endX, float32 endZ,
+bool GridMap::ReadView::IsSegmentClear(const Mathematics::Vector3& start, const Mathematics::Vector3& end,
                                         float32 radius, const CellRange* openCells) const
 {
     assert((radius > 0.0f || openCells == nullptr) && "GridMap: Raycast's line test has no open cells");
     uint32 cellX = 0, cellZ = 0;
-    if (!WorldToCell(startX, startZ, cellX, cellZ))
+    if (!LocalToCell(start, cellX, cellZ))
         return false;
     if (IsCellBlocked(cellX, cellZ) &&
         !(openCells && openCells->Contains(static_cast<int32>(cellX), static_cast<int32>(cellZ))))
         return false;
     if (radius <= 0.0f)
     {
-        float32 hitX = 0.0f, hitY = 0.0f, hitZ = 0.0f;
-        return !Raycast(startX, startZ, endX, endZ, hitX, hitY, hitZ);
+        // Off the grid counts as blocked at every radius. Raycast answers no hit for an end that LocalToCell
+        // refuses, so test the end here.
+        if (!LocalToCell(end, cellX, cellZ))
+            return false;
+        Mathematics::Vector3 hit;
+        return !Raycast(start, end, hit);
     }
+    // No cell holds an end that is not finite. Test it here: std::min and std::max below drop a NaN.
+    if (!std::isfinite(end.x) || !std::isfinite(end.z))
+        return false;
 
-    // Cell (x, z) is the rectangle WorldToCell maps to it: centred on CellToWorld, a cell wide and a
+    // Cell (x, z) is the rectangle LocalToCell maps to it: centred on CellCenter, a cell wide and a
     // row apart, odd rows of a hex grid shifted by `oddRowShift`. Off the grid counts as blocked,
     // except inside `openCells`.
-    float32 firstX = 0.0f, firstZ = 0.0f, nextRowX = 0.0f, nextRowZ = 0.0f;
-    CellToWorld(0, 0, firstX, firstZ);
-    CellToWorld(0, 1, nextRowX, nextRowZ);
+    const Mathematics::Vector3 first = CellCenter(0, 0);
+    const Mathematics::Vector3 nextRow = CellCenter(0, 1);
     const float32 cellSize = m_Settings.CellSize;
-    const float32 rowSpacing = nextRowZ - firstZ;
-    const float32 oddRowShift = nextRowX - firstX;
+    const float32 rowSpacing = nextRow.z - first.z;
+    const float32 oddRowShift = nextRow.x - first.x;
     const float32 radiusSq = radius * radius;
-    const float32 deltaZ = endZ - startZ;
+    const float32 deltaZ = end.z - start.z;
 
-    const int32 firstRow = static_cast<int32>(std::floor((std::min(startZ, endZ) - radius - m_Settings.OriginZ) / rowSpacing));
-    const int32 lastRow = static_cast<int32>(std::floor((std::max(startZ, endZ) + radius - m_Settings.OriginZ) / rowSpacing));
+    // A disc that reaches a row or a column past the int32 range touches cells off the grid that no
+    // CellRange holds, so the segment is not clear.
+    int32 firstRow = 0, lastRow = 0;
+    if (!FloorToCellIndex((std::min(start.z, end.z) - radius) / rowSpacing, firstRow) ||
+        !FloorToCellIndex((std::max(start.z, end.z) + radius) / rowSpacing, lastRow))
+    {
+        return false;
+    }
     for (int32 row = firstRow; row <= lastRow; ++row)
     {
         // The stretch of the segment within `radius` of the row's band, widened by `radius` along X:
         // every cell of the row the swept disc can reach lies under it.
-        const float32 bandMinZ = m_Settings.OriginZ + static_cast<float32>(row) * rowSpacing - radius;
+        const float32 bandMinZ = static_cast<float32>(row) * rowSpacing - radius;
         const float32 bandMaxZ = bandMinZ + rowSpacing + 2.0f * radius;
         float32 enter = 0.0f, leave = 1.0f;
         if (deltaZ != 0.0f)
         {
-            enter = std::max(0.0f, std::min((bandMinZ - startZ) / deltaZ, (bandMaxZ - startZ) / deltaZ));
-            leave = std::min(1.0f, std::max((bandMinZ - startZ) / deltaZ, (bandMaxZ - startZ) / deltaZ));
+            enter = std::max(0.0f, std::min((bandMinZ - start.z) / deltaZ, (bandMaxZ - start.z) / deltaZ));
+            leave = std::min(1.0f, std::max((bandMinZ - start.z) / deltaZ, (bandMaxZ - start.z) / deltaZ));
         }
-        else if (startZ < bandMinZ || startZ > bandMaxZ)
+        else if (start.z < bandMinZ || start.z > bandMaxZ)
         {
             continue;
         }
         if (enter > leave)
             continue;
-        const float32 enterX = startX + (endX - startX) * enter;
-        const float32 leaveX = startX + (endX - startX) * leave;
+        const float32 enterX = start.x + (end.x - start.x) * enter;
+        const float32 leaveX = start.x + (end.x - start.x) * leave;
         const float32 shift = (row & 1) != 0 ? oddRowShift : 0.0f;
-        const int32 firstColumn = static_cast<int32>(std::floor((std::min(enterX, leaveX) - radius - m_Settings.OriginX - shift) / cellSize));
-        const int32 lastColumn = static_cast<int32>(std::floor((std::max(enterX, leaveX) + radius - m_Settings.OriginX - shift) / cellSize));
+        int32 firstColumn = 0, lastColumn = 0;
+        if (!FloorToCellIndex((std::min(enterX, leaveX) - radius - shift) / cellSize, firstColumn) ||
+            !FloorToCellIndex((std::max(enterX, leaveX) + radius - shift) / cellSize, lastColumn))
+        {
+            return false;
+        }
 
         for (int32 column = firstColumn; column <= lastColumn; ++column)
         {
@@ -801,26 +980,26 @@ bool GridMap::ReadView::IsSegmentClear(float32 startX, float32 startZ, float32 e
             if (onGrid && !IsCellBlocked(static_cast<uint32>(column), static_cast<uint32>(row)))
                 continue;
             CellRectangle cell;
-            cell.MinX = m_Settings.OriginX + shift + static_cast<float32>(column) * cellSize;
+            cell.MinX = shift + static_cast<float32>(column) * cellSize;
             cell.MaxX = cell.MinX + cellSize;
-            cell.MinZ = m_Settings.OriginZ + static_cast<float32>(row) * rowSpacing;
+            cell.MinZ = static_cast<float32>(row) * rowSpacing;
             cell.MaxZ = cell.MinZ + rowSpacing;
-            if (SegmentRectangleDistanceSq(startX, startZ, endX, endZ, cell) < radiusSq)
+            if (SegmentRectangleDistanceSq(start.x, start.z, end.x, end.z, cell) < radiusSq)
                 return false;
         }
     }
     return true;
 }
 
-bool GridMap::ReadView::Raycast(float32 startX, float32 startZ, float32 endX, float32 endZ,
-                                float32& hitX, float32& hitY, float32& hitZ) const
+bool GridMap::ReadView::Raycast(const Mathematics::Vector3& start, const Mathematics::Vector3& end,
+                                Mathematics::Vector3& outHit) const
 {
     uint32 startCellX = 0, startCellZ = 0;
     uint32 endCellX = 0, endCellZ = 0;
 
-    if (!WorldToCell(startX, startZ, startCellX, startCellZ))
+    if (!LocalToCell(start, startCellX, startCellZ))
         return false;
-    if (!WorldToCell(endX, endZ, endCellX, endCellZ))
+    if (!LocalToCell(end, endCellX, endCellZ))
         return false;
 
     // Bresenham line algorithm
@@ -845,8 +1024,7 @@ bool GridMap::ReadView::Raycast(float32 startX, float32 startZ, float32 endX, fl
 
             if (IsCellBlocked(ux, uz))
             {
-                CellToWorld(ux, uz, hitX, hitZ);
-                hitY = GetCellHeight(ux, uz);
+                outHit = CellCenter(ux, uz);
                 return true;
             }
         }
@@ -876,8 +1054,7 @@ bool GridMap::ReadView::Raycast(float32 startX, float32 startZ, float32 endX, fl
                 if (x0 >= 0 && x0 < static_cast<int32>(m_Settings.Width) &&
                     z0 >= 0 && z0 < static_cast<int32>(m_Settings.Depth))
                 {
-                    CellToWorld(static_cast<uint32>(x0), static_cast<uint32>(z0), hitX, hitZ);
-                    hitY = GetCellHeight(static_cast<uint32>(x0), static_cast<uint32>(z0));
+                    outHit = CellCenter(static_cast<uint32>(x0), static_cast<uint32>(z0));
                     return true;
                 }
             }

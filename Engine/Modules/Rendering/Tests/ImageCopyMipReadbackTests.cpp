@@ -36,7 +36,7 @@ TEST(ImageCopyMipReadback, CopyNonZeroMipToBufferIsRed) {
     auto cl = dev->CreateCommandList(IDevice::QueueType::Graphics);
     ASSERT_TRUE(cl);
     cl->Begin();
-    const float red[4] = {1.f,0.f,0.f,1.f};
+    const GameEngine::ColorLinear red(1.0f, 0.0f, 0.0f, 1.0f);
     cl->ClearColorImageSubresource(tex, mip, 0, red);
     // Diagnostic toggle available: set GE_DEBUG_BLIT_READBACK=1 to use blit+copy path inside the implementation
     cl->CopyTextureSubresourceToBuffer(tex, mip, 0, rb, w, h, 0, 0, 0, 0);

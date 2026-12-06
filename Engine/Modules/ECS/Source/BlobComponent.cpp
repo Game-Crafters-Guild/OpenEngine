@@ -15,15 +15,15 @@ BlobComponentHandler::BlobComponentHandler(ComponentTypeId typeId, std::string n
 {
 }
 
-void BlobComponentHandler::CopyComponent(Archetype* from, uint16_t fromChunk, uint16_t fromIdx,
-                                         Archetype* to, uint16_t toChunk, uint16_t toIdx)
+void BlobComponentHandler::CopyComponent(Archetype* from, EntityLocation fromLocation, Archetype* to,
+                                         EntityLocation toLocation)
 {
     if (!from || !to || m_SizeBytes == 0)
         return;
-    const void* src = from->GetComponentRawAt(fromChunk, fromIdx, m_TypeId);
+    const void* src = from->GetComponentRawAt(fromLocation, m_TypeId);
     if (!src)
         return;
-    to->SetComponentRawAt(toChunk, toIdx, m_TypeId, src, m_SizeBytes);
+    to->SetComponentRawAt(toLocation, m_TypeId, src, m_SizeBytes);
 }
 
 void BlobComponentHandler::AddComponentFromData(World* world, EntityHandle entity, std::span<const uint8_t> data)
@@ -40,11 +40,11 @@ void BlobComponentHandler::RemoveComponent(World* world, EntityHandle entity)
     (void)world->RemoveComponentByTypeIdImmediate(entity, m_TypeId);
 }
 
-std::vector<uint8_t> BlobComponentHandler::SerializeComponent(Archetype* archetype, uint16_t chunkIdx, uint16_t idxInChunk)
+std::vector<uint8_t> BlobComponentHandler::SerializeComponent(Archetype* archetype, EntityLocation location)
 {
     if (!archetype || m_SizeBytes == 0)
         return {};
-    const void* src = archetype->GetComponentRawAt(chunkIdx, idxInChunk, m_TypeId);
+    const void* src = archetype->GetComponentRawAt(location, m_TypeId);
     if (!src)
         return {};
     std::vector<uint8_t> out(m_SizeBytes);
@@ -52,9 +52,9 @@ std::vector<uint8_t> BlobComponentHandler::SerializeComponent(Archetype* archety
     return out;
 }
 
-std::string BlobComponentHandler::GetComponentAsJson(Archetype* archetype, uint16_t chunkIdx, uint16_t idxInChunk)
+std::string BlobComponentHandler::GetComponentAsJson(Archetype* archetype, EntityLocation location)
 {
-    auto bytes = SerializeComponent(archetype, chunkIdx, idxInChunk);
+    auto bytes = SerializeComponent(archetype, location);
     std::ostringstream json;
     json << "{";
     json << "\"type\":\"" << m_Name << "\",";

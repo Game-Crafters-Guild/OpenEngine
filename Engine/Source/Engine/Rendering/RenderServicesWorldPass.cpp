@@ -7,6 +7,7 @@
 #include "Engine/Rendering/IRenderFeature.h"
 
 #include "Core/DebugMetrics.h"
+#include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/ParallaxReliefDepth.h"
 #include "Engine/Rendering/DrawStreamLookupKey.h"
 #include "Engine/Rendering/Material.h"
@@ -15,8 +16,11 @@
 #include "Engine/Rendering/PropCoverageFloor.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
+#include "Rendering/Core/GPUInstanceWorldKey.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
 #include "Rendering/Materials/MaterialBuildService.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/MaterialBuilder.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
@@ -72,6 +76,7 @@
 #include "Rendering/Common/MatrixUtils.h"
 
 #include "Rendering/Core/ThreadingUtils.h"
+#include "StickyGeometryBinder.h"
 
 #include <algorithm>
 #include <array>
@@ -106,21 +111,6 @@ namespace
 Rendering::PrimitiveTopology ContributorTopology(const Rendering::MeshGPUEntry* entry)
 {
     return entry ? entry->topology : Rendering::PrimitiveTopology::TriangleList;
-}
-
-// Keywords the colour-variant cache is addressed with. The world pass JSON
-// always carries Instanced (GPU-scene mesh draws fetch instance data); OR-ing
-// that bit onto a mesh-free contributor misses the cooked row
-// MaterialVariantCook emits without it (CBT/ocean/grass are not GE_INSTANCED)
-// and the cooked-only runtime has nothing to intern but the 1-output base.
-Rendering::MaterialKeyword ContributorColorKeywords(Rendering::MaterialKeyword passKeywords,
-                                                    Rendering::MaterialKeyword commandKeywords,
-                                                    bool meshBacked)
-{
-    Rendering::MaterialKeyword keywords = passKeywords | commandKeywords;
-    if (!meshBacked)
-        keywords = keywords & ~Rendering::MaterialKeyword::Instanced;
-    return keywords;
 }
 
 // The DDGI atlases and probe state a world pass samples through the bindings
@@ -162,6 +152,21 @@ void AttachExtraColors(RenderGraph::RGPassBuilder& p, const RenderServices::Worl
     }
 }
 
+// A phase-A extra color target as the recover pass attaches it. It loads what phase A stored and stores
+// it again; a target that phase A discarded stays discarded. It never resolves: phase A's resolve wrote the
+// single-sample target, and a second resolve would overwrite it from samples that phase A did not store.
+RenderServices::WorldPassTargetsRG::ExtraColorAttachment RecoverExtraColor(
+    const RenderServices::WorldPassTargetsRG::ExtraColorAttachment& phaseA)
+{
+    RenderServices::WorldPassTargetsRG::ExtraColorAttachment recover{};
+    recover.Location = phaseA.Location;
+    recover.Texture = phaseA.Texture;
+    const bool kept = phaseA.Ops.Store == RenderGraph::RGStoreOp::Store && !phaseA.Resolve.IsValid();
+    recover.Ops.Load = kept ? RenderGraph::RGLoadOp::Load : RenderGraph::RGLoadOp::DontCare;
+    recover.Ops.Store = kept ? RenderGraph::RGStoreOp::Store : RenderGraph::RGStoreOp::DontCare;
+    return recover;
+}
+
 // The reads the forward fog's textures need (forward_fog.glsl): the sky backdrop, bound on every pass
 // (BuildPassResourcesRG), and the froxel volume on VolumetricFog-keyword passes.
 void DeclareForwardFogReads(RenderGraph::RGPassBuilder& p, const RenderServices::WorldPassTargetsRG& targets,
@@ -184,19 +189,12 @@ void BindVolumetricFogVolume(RenderGraph::RGContext& ctx, RenderGraph::RGTexture
     if (!volume.IsValid())
         return;
     if (const TextureHandle texture = ctx.GetTexture(volume); texture.IsValid())
-        res.Textures.push_back({HashStringId("ge_volumetricFog"), texture, sampler});
+        res.Textures.PushBack({HashStringId("ge_volumetricFog"), texture, sampler});
 }
 
-// --- Distant-prop coverage census (GE_PROP_CENSUS=1; diagnostic, default off) ---
-// Answers "how many frustum-visible instances would a scatter coverage floor
-// cull?" — the sizing evidence that decides whether that cull machinery is
-// worth building for a scene (2026-07-20 ElvenRealm verdict: no, 0.01-0.20%
-// at the gate poses). CPU twin of the scatter's coverage math
-// (PropCoverageFloor.h::CoverageNdc — unbiased, pre-lodBias). World-space
-// frustum test only: the camera-relative origin refinement is skipped, which
-// is exact at sector-0 scenes and a diagnostic approximation elsewhere; the
-// count also ignores HZB occlusion, so it upper-bounds the scatter's actual
-// candidate set on occlusion-culled views.
+// The prop coverage census (GE_PROP_CENSUS=1, a diagnostic, off by default): how many frustum-visible instances a
+// scatter coverage floor would cull. It reads Rendering::LodProjection::Coverage with no bias and no HZB occlusion,
+// so its count is an upper bound of the scatter's candidates.
 bool PropCensusEnabled()
 {
     static const bool kEnabled = []
@@ -211,8 +209,8 @@ void LogPropCoverageCensus(const Rendering::GPUScene& gpuScene,
                            const Rendering::CameraData& cam, uint32_t viewId,
                            uint32_t viewportW, uint32_t viewportH, uint32_t worldKey)
 {
-    const float projScaleY = (cam.cameraPos.w == 1.0f) ? 0.0f : std::abs(cam.proj[1][1]);
-    if (projScaleY <= 0.0f || viewportH == 0u)
+    const Rendering::LodProjection projection = ViewLodPolicy::Projection(cam);
+    if (projection.ScaleY <= 0.0f || viewportH == 0u)
         return;
 
     // The census runs in the frame of the camera's render origin sector: viewProjRel planes,
@@ -231,7 +229,7 @@ void LogPropCoverageCensus(const Rendering::GPUScene& gpuScene,
     {
         if (inst.meshIndex == 0xFFFFFFFFu)
             continue; // tombstone
-        if (worldKey != 0u && ((inst.flags >> 16u) & 0xFFFFu) != worldKey)
+        if (worldKey != 0u && Rendering::UnpackWorldKey16(inst.flags) != worldKey)
             continue;
         const Rendering::Vector3 center = Rendering::SectorLocalPointRelativeTo(
             inst.boundingCenter, inst.sectorPacked[0], inst.sectorPacked[1], originSector);
@@ -242,7 +240,7 @@ void LogPropCoverageCensus(const Rendering::GPUScene& gpuScene,
         const float dy   = eye.y - center.y;
         const float dz   = eye.z - center.z;
         const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-        const float covNdc = Rendering::CoverageNdc(inst.boundingRadius, projScaleY, dist);
+        const float covNdc = projection.Coverage(inst.boundingRadius, dist);
         // The recommended floor's candidate set (base threshold + the band top).
         if (covNdc < floorNdc)
             ++subFloor;
@@ -332,6 +330,32 @@ Passes::MsaaResolveViewBuffers PipelineMsaaResolveViewBuffers(const Pipeline::Re
     return Pipeline::MsaaResolveViewBuffersFor(viewParams, exposureHistory, placeholder);
 }
 
+// Inserts or replaces the texture entry of `name` in `resources`; the last call for a name wins.
+void UpsertPassTexture(ResolvedPassResources& resources, StringId name, Rendering::TextureHandle handle,
+                       Rendering::SamplerHandle sampler)
+{
+    if (!handle.IsValid() || !sampler.IsValid())
+        return;
+    for (ResolvedPassResources::TextureEntry& entry : resources.Textures)
+    {
+        if (entry.Name == name)
+        {
+            entry = {name, handle, sampler};
+            return;
+        }
+    }
+    resources.Textures.PushBack({name, handle, sampler});
+}
+
+// Whether the colour draw of `key` reads the relief depth the prepass wrote (ParallaxDepthFromPrepass).
+bool ColorDrawReadsPrepassReliefDepth(const WorldDrawBuilder::BatchKey& key, ReliefDepthSource source)
+{
+    return key.material != nullptr &&
+           Rendering::HasKeyword(WorldPassReliefDepthKeywords(key.material->GetVariantKey().materialKeywords,
+                                                              key.material->GetAlphaMode(), source),
+                                 Rendering::MaterialKeyword::ParallaxDepthFromPrepass);
+}
+
 } // namespace
 
 ResolvedPassResources RenderServices::BuildPassResourcesRG(
@@ -347,51 +371,17 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
     ResolvedPassResources resources;
     if (!m_Device)
         return resources;
-    // Pre-size to the worst-case full-keyword path: avoids growth reallocations and amortizes
-    // the per-insert linear dedup scans (every depth/world pass declaration builds this table).
-    resources.Buffers.reserve(24);
-    resources.Textures.reserve(16);
-
-    // Same upsert semantics as ResolvePassResources: last add wins per name.
-    auto add = [&](StringId nameId, BufferHandle h, uint64_t offset = 0, uint64_t size = 0)
-    {
-        if (!h.IsValid())
-            return;
-        for (auto& e : resources.Buffers)
-        {
-            if (e.Name == nameId)
-            {
-                e = {nameId, h, offset, size};
-                return;
-            }
-        }
-        resources.Buffers.push_back({nameId, h, offset, size});
-    };
-    auto addTexture = [&](StringId nameId, TextureHandle texture, SamplerHandle sampler)
-    {
-        if (!texture.IsValid() || !sampler.IsValid())
-            return;
-        for (auto& e : resources.Textures)
-        {
-            if (e.Name == nameId)
-            {
-                e = {nameId, texture, sampler};
-                return;
-            }
-        }
-        resources.Textures.push_back({nameId, texture, sampler});
-    };
 
     for (const auto& [nameId, buf] : m_FallbackBuffers)
-        add(nameId, buf);
+        UpsertPassBuffer(resources, nameId, buf);
 
     if (const auto* pv = m_ViewRegistry.FindPerView(viewId))
     {
         const auto lightBuffer = pv->CurrentLightBuffer();
         if (lightBuffer.IsValid())
         {
-            add(HashStringId("LightUBO"), lightBuffer);
-            add(HashStringId("Light"),    lightBuffer);
+            UpsertPassBuffer(resources, HashStringId("LightUBO"), lightBuffer);
+            UpsertPassBuffer(resources, HashStringId("Light"),    lightBuffer);
         }
     }
 
@@ -404,12 +394,12 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
     // at that arm's declaration; the entry exists only when the arm declared).
     if (vfr && vfr->AreaShadowData.Valid())
     {
-        add(HashStringId("AreaShadowData"), vfr->AreaShadowData.Buffer,
+        UpsertPassBuffer(resources, HashStringId("AreaShadowData"), vfr->AreaShadowData.Buffer,
             vfr->AreaShadowData.Offset, sizeof(AreaShadowDataGPU));
     }
     if (vfr && vfr->SpotShadowData.Valid())
     {
-        add(HashStringId("SpotShadowData"), vfr->SpotShadowData.Buffer,
+        UpsertPassBuffer(resources, HashStringId("SpotShadowData"), vfr->SpotShadowData.Buffer,
             vfr->SpotShadowData.Offset, sizeof(SpotShadowDataGPU));
     }
     // MotionParams: the motion variant's per-view block, written at the
@@ -418,7 +408,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
     // run, so the binding exists on every draw either way.
     if (vfr && vfr->DeformationMotion.Valid())
     {
-        add(HashStringId(kDeformationMotionParamsName), vfr->DeformationMotion.Buffer,
+        UpsertPassBuffer(resources, HashStringId(kDeformationMotionParamsName), vfr->DeformationMotion.Buffer,
             vfr->DeformationMotion.Offset, sizeof(DeformationMotionParamsGPU));
     }
     // MotionHistory: the scatter's per-instance rendered level and phase
@@ -431,12 +421,12 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
         const auto history =
             m_DrawStreamBuilder->GetRenderedHistoryForRead(static_cast<uint32_t>(viewId));
         if (history.IsValid())
-            add(HashStringId("MotionHistory"), history.Buffer, 0, history.Bytes);
+            UpsertPassBuffer(resources, HashStringId("MotionHistory"), history.Buffer, 0, history.Bytes);
     }
     if (vfr && vfr->PointShadowData.Valid())
     {
         // M1: variable-length std430 slot array (budget * sizeof(PointShadowSlotGPU)).
-        add(HashStringId("PointShadowData"), vfr->PointShadowData.Buffer,
+        UpsertPassBuffer(resources, HashStringId("PointShadowData"), vfr->PointShadowData.Buffer,
             vfr->PointShadowData.Offset, vfr->PointShadowData.Bytes);
     }
 
@@ -446,23 +436,29 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
     // ViewParams names, before MaterialParams/Cam. Upload allocs arrive as
     // {Buffer, Offset, Size}; device-local pool imports as whole-buffer
     // physicals.
+    // The shadow views' ViewParams enter no table here: BuildShadowPassResources binds them in its own.
     if (auto* instance = m_FrameOrchestrator.PipelineInstanceForFrame(frame))
     {
         if (const auto* fr = instance->FrameResourcesFor(&frame))
         {
             fr->ForEachBufferBinding(
-                viewId, [&](StringId nameId, const Pipeline::PipelineBufferBindingRG& b)
-                { add(nameId, b.Buffer, b.Offset, b.Size); });
+                viewId,
+                [&resources](StringId nameId, const Pipeline::PipelineBufferBindingRG& binding)
+                {
+                    constexpr StringId kShadowViewParams = HashStringId(Pipeline::Names::Res::ShadowViewParams);
+                    if (nameId != kShadowViewParams)
+                        UpsertPassBuffer(resources, nameId, binding.Buffer, binding.Offset, binding.Size);
+                });
         }
     }
 
     if (const auto materialParams = m_MaterialSystem.PackedMaterialParams();
         materialParams.Buffer.IsValid())
-        add(HashStringId("MaterialParams"), materialParams.Buffer,
+        UpsertPassBuffer(resources, HashStringId("MaterialParams"), materialParams.Buffer,
             materialParams.Offset, materialParams.Size);
 
     if (auto paletteBuf = GetSkinPaletteAtlas().GetBuffer(); paletteBuf.IsValid())
-        add(HashStringId("BonePaletteAtlas"), paletteBuf);
+        UpsertPassBuffer(resources, HashStringId("BonePaletteAtlas"), paletteBuf);
 
     // Compatibility profile: the vertex stage reads GPUScene instances through a
     // set-0 SSBO instead of a device address, by way of this view's instance
@@ -472,14 +468,14 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
     if (m_Profile.IsCompat())
     {
         if (auto* gpuScene = GetGPUScene(); gpuScene && gpuScene->GetInstanceBuffer().IsValid())
-            add(HashStringId("GPUInstances"), gpuScene->GetInstanceBuffer());
+            UpsertPassBuffer(resources, HashStringId("GPUInstances"), gpuScene->GetInstanceBuffer());
         const ViewFrameRG::UploadedBuffer list = UploadCompatInstanceList(frame, viewId);
         if (list.Valid())
-            add(HashStringId(CpuDrawStreamBuilder::kIndexListBindingName), list.Buffer, list.Offset, list.Bytes);
+            UpsertPassBuffer(resources, HashStringId(CpuDrawStreamBuilder::kIndexListBindingName), list.Buffer, list.Offset, list.Bytes);
     }
 
     if (camBuf.IsValid())
-        add(HashStringId("Cam"), camBuf, camOffset, sizeof(CameraData));
+        UpsertPassBuffer(resources, HashStringId("Cam"), camBuf, camOffset, sizeof(CameraData));
 
     {
         // ge_sceneDepth: prefer the single-sample resolved depth so materials
@@ -501,16 +497,19 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
         TextureHandle sceneDepth = m_AreaShadowFallbackTexture;
         if (targets)
         {
+            // The attachment stands in only when it is an import: a multisampled view without a
+            // DepthResolve node has no View.DepthResolved, and the late transparents' attachment is
+            // then their own one-sample copy, a transient, so they keep the fallback.
             const Rendering::RenderGraph::RGTexture depthTex =
                 targets->DepthResolved.IsValid() ? targets->DepthResolved : targets->Depth;
-            if (depthTex.IsValid())
+            if (depthTex.IsValid() && frame.Graph().IsImported(depthTex.Id))
             {
                 const TextureHandle viewDepth = frame.PhysicalTexture(depthTex);
                 if (viewDepth.IsValid())
                     sceneDepth = viewDepth;
             }
         }
-        addTexture(HashStringId("ge_sceneDepth"), sceneDepth,
+        UpsertPassTexture(resources, HashStringId("ge_sceneDepth"), sceneDepth,
                    m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp));
     }
 
@@ -529,7 +528,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             if (viewGtao.IsValid())
                 gtao = viewGtao;
         }
-        addTexture(HashStringId("ge_gtao"), gtao,
+        UpsertPassTexture(resources, HashStringId("ge_gtao"), gtao,
                    m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp));
     }
 
@@ -546,7 +545,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             if (viewBackdrop.IsValid())
                 backdrop = viewBackdrop;
         }
-        addTexture(HashStringId("ge_skyBackdrop"), backdrop,
+        UpsertPassTexture(resources, HashStringId("ge_skyBackdrop"), backdrop,
                    m_Textures->GetSampler(Rendering::SamplerPreset::LinearRepeat));
     }
 
@@ -562,7 +561,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             irradiance = ibl->GetIrradianceCube();
             cubeSampler = ibl->GetCubeSampler();
         }
-        addTexture(HashStringId("ge_volumetricFogIrradiance"), irradiance, cubeSampler);
+        UpsertPassTexture(resources, HashStringId("ge_volumetricFogIrradiance"), irradiance, cubeSampler);
     }
 
     // ge_volumetricClouds: the view's resolved clouds (a pool texture of the graph), for the blended
@@ -570,7 +569,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
     if (HasKeyword(passKeywords, MaterialKeyword::VolumetricClouds) && targets && targets->VolumetricClouds.IsValid())
     {
         const TextureHandle clouds = frame.PhysicalTexture(targets->VolumetricClouds);
-        addTexture(HashStringId("ge_volumetricClouds"), clouds.IsValid() ? clouds : m_Textures->GetDefaultWhiteTexture(),
+        UpsertPassTexture(resources, HashStringId("ge_volumetricClouds"), clouds.IsValid() ? clouds : m_Textures->GetDefaultWhiteTexture(),
                    m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp));
     }
 
@@ -589,7 +588,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             if (viewMask.IsValid())
                 mask = viewMask;
         }
-        addTexture(HashStringId("ge_rtShadowMask"), mask,
+        UpsertPassTexture(resources, HashStringId("ge_rtShadowMask"), mask,
                    m_Textures->GetSampler(Rendering::SamplerPreset::PointClamp));
     }
 
@@ -598,22 +597,24 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
     {
         // R32_UINT: the keyword is armed only after the service has validated
         // this physical import. A normalized-colour fallback is not type-compatible.
-        addTexture(HashStringId("ge_screenSpaceShadowMask"),
+        UpsertPassTexture(resources, HashStringId("ge_screenSpaceShadowMask"),
                    frame.PhysicalTexture(vfr->ScreenSpaceShadowMask),
                    m_Textures->GetSampler(Rendering::SamplerPreset::PointClamp));
     }
 
-    // ge_sceneColor: the post-opaque scene-colour grab the transmissive pass refracts. Bound
-    // only on SceneColorGrab-keyword passes (the dedicated transmissive pass, and only when the
-    // grab actually ran), so non-glass / inline variants never declare or expect binding 22. The
-    // fallback is a 1x1 black COLOUR texture (type/layout-compatible with the sampler2D), never the
-    // live SceneColor — it just keeps the descriptor valid defensively.
+    // ge_sceneColor: the scene-colour grab the pass declares a sampled read of (WorldPassTargetsRG::SceneGrab).
+    // Bound only on SceneColorGrab-keyword passes, so other variants never declare binding 22. The 1x1 black
+    // fallback keeps the descriptor valid when the target has no physical texture.
     if (HasKeyword(passKeywords, MaterialKeyword::SceneColorGrab))
     {
         TextureHandle sceneColor = m_Textures->GetDefaultBlackTexture();
-        if (m_TransmissionSceneGrab && m_TransmissionSceneGrab->GetGrabTexture().IsValid())
-            sceneColor = m_TransmissionSceneGrab->GetGrabTexture();
-        addTexture(HashStringId("ge_sceneColor"), sceneColor,
+        if (targets && targets->SceneGrab.IsValid())
+        {
+            const TextureHandle grab = frame.PhysicalTexture(targets->SceneGrab);
+            if (grab.IsValid())
+                sceneColor = grab;
+        }
+        UpsertPassTexture(resources, HashStringId("ge_sceneColor"), sceneColor,
                    m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp));
     }
 
@@ -693,11 +694,11 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             shadowSampler = GetCascadeShadowSampler();
         if (shadowTex.IsValid() && shadowSampler.IsValid())
         {
-            addTexture(kShadowMapName, shadowTex, shadowSampler);
+            UpsertPassTexture(resources, kShadowMapName, shadowTex, shadowSampler);
             // The compat profile's raw-depth read of the same array (PCSS's blocker
             // search, DPCF), a samplerless texture: the sampler is carriage only.
             if (Rendering::IsCompatShaderProfile())
-                addTexture(HashStringId("ge_shadowMapRaw"), shadowTex, shadowSampler);
+                UpsertPassTexture(resources, HashStringId("ge_shadowMapRaw"), shadowTex, shadowSampler);
         }
         else
         {
@@ -716,10 +717,10 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
 
         if (feature && feature->IsInitialized())
         {
-            auto momentsTex = feature->GetMsmMomentsTextureForBinding(viewId);
+            auto momentsTex = feature->GetMsmMomentsTextureForBinding(viewId, frame);
             auto momentsSampler = feature->GetMsmSampler();
             if (momentsTex.IsValid() && momentsSampler.IsValid())
-                addTexture(kShadowMomentsName, momentsTex, momentsSampler);
+                UpsertPassTexture(resources, kShadowMomentsName, momentsTex, momentsSampler);
         }
 
         // Glass transmittance cascade (translucent shadows). The real per-cascade tint
@@ -733,7 +734,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
         if (!tintTex.IsValid())
             tintTex = m_TransmittanceShadowFallback;
         if (tintTex.IsValid())
-            addTexture(kTransmittanceName, tintTex,
+            UpsertPassTexture(resources, kTransmittanceName, tintTex,
                        m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp));
 
         TextureHandle areaShadowTex{};
@@ -743,10 +744,10 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             areaShadowTex = m_AreaShadowFallbackTexture;
         auto areaShadowSampler = GetAreaShadowSampler();
         if (areaShadowTex.IsValid() && areaShadowSampler.IsValid())
-            addTexture(kAreaShadowMapName, areaShadowTex, areaShadowSampler);
+            UpsertPassTexture(resources, kAreaShadowMapName, areaShadowTex, areaShadowSampler);
         auto areaShadowRawSampler = GetAreaShadowRawSampler();
         if (areaShadowTex.IsValid() && areaShadowRawSampler.IsValid())
-            addTexture(kAreaShadowMapRawName, areaShadowTex, areaShadowRawSampler);
+            UpsertPassTexture(resources, kAreaShadowMapRawName, areaShadowTex, areaShadowRawSampler);
 
         TextureHandle spotShadowTex{};
         if (vfr && vfr->SpotShadowMap.IsValid())
@@ -755,7 +756,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             spotShadowTex = m_AreaShadowFallbackTexture;
         auto spotShadowSampler = GetSpotShadowSampler();
         if (spotShadowTex.IsValid() && spotShadowSampler.IsValid())
-            addTexture(kSpotShadowMapName, spotShadowTex, spotShadowSampler);
+            UpsertPassTexture(resources, kSpotShadowMapName, spotShadowTex, spotShadowSampler);
 
         TextureHandle pointShadowTex{};
         if (vfr && vfr->PointShadowMap.IsValid())
@@ -764,12 +765,12 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             pointShadowTex = m_PointShadowFallbackTexture;
         auto pointShadowSampler = GetPointShadowSampler();
         if (pointShadowTex.IsValid() && pointShadowSampler.IsValid())
-            addTexture(kPointShadowMapName, pointShadowTex, pointShadowSampler);
+            UpsertPassTexture(resources, kPointShadowMapName, pointShadowTex, pointShadowSampler);
     }
 
     // Image-based lighting: bind the engine-shared environment cubes + BRDF LUT +
     // EnvData UBO by their reflected GLSL names (see ibl.glsl). The feature seeds
-    // always-valid ambient-fallback cubes in Initialize, so addTexture's
+    // always-valid ambient-fallback cubes in Initialize, so UpsertPassTexture's
     // invalid-handle early-out only skips before the feature is initialized (the
     // IBLGen node initializes it ahead of the world pass). The EnvData reflected
     // name is the instance "Env"; a zero-filled "Env" fallback (registered with
@@ -794,19 +795,19 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
                                              ? m_FallbackBuffers[HashStringId("Env")]
                                              : ibl->UploadEnvData(m_Device);
 
-            addTexture(HashStringId("ge_irradianceCube"), ibl->GetIrradianceCube(), ibl->GetCubeSampler());
-            addTexture(HashStringId("ge_prefilterCube"), ibl->GetPrefilterCube(), ibl->GetCubeSampler());
-            addTexture(HashStringId("ge_brdfLUT"), ibl->GetBrdfLut(), ibl->GetLutSampler());
+            UpsertPassTexture(resources, HashStringId("ge_irradianceCube"), ibl->GetIrradianceCube(), ibl->GetCubeSampler());
+            UpsertPassTexture(resources, HashStringId("ge_prefilterCube"), ibl->GetPrefilterCube(), ibl->GetCubeSampler());
+            UpsertPassTexture(resources, HashStringId("ge_brdfLUT"), ibl->GetBrdfLut(), ibl->GetLutSampler());
             // Compat-profile spellings: ibl.glsl's compat arm declares the trio
             // as separate images over one standalone sampler (WebGPU's
             // per-stage sampler budget). Registered unconditionally — the
             // binder resolves by reflected name, so the unused spelling is
             // never consumed.
-            addTexture(HashStringId("ge_irradianceCubeTex"), ibl->GetIrradianceCube(), ibl->GetCubeSampler());
-            addTexture(HashStringId("ge_prefilterCubeTex"), ibl->GetPrefilterCube(), ibl->GetCubeSampler());
-            addTexture(HashStringId("ge_brdfLUTTex"), ibl->GetBrdfLut(), ibl->GetCubeSampler());
-            addTexture(HashStringId("ge_iblSampler"), ibl->GetBrdfLut(), ibl->GetCubeSampler());
-            add(HashStringId("Env"), envData);
+            UpsertPassTexture(resources, HashStringId("ge_irradianceCubeTex"), ibl->GetIrradianceCube(), ibl->GetCubeSampler());
+            UpsertPassTexture(resources, HashStringId("ge_prefilterCubeTex"), ibl->GetPrefilterCube(), ibl->GetCubeSampler());
+            UpsertPassTexture(resources, HashStringId("ge_brdfLUTTex"), ibl->GetBrdfLut(), ibl->GetCubeSampler());
+            UpsertPassTexture(resources, HashStringId("ge_iblSampler"), ibl->GetBrdfLut(), ibl->GetCubeSampler());
+            UpsertPassBuffer(resources, HashStringId("Env"), envData);
         }
     }
 
@@ -837,20 +838,20 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             }
             else
                 atlasSampler = m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp);
-            addTexture(HashStringId("ge_ddgiIrradianceAtlas"), atlas, atlasSampler);
-            addTexture(HashStringId("ge_ddgiDepthAtlas"), depthAtlas, atlasSampler);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiIrradianceAtlas"), atlas, atlasSampler);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiDepthAtlas"), depthAtlas, atlasSampler);
             // Reflected bindings resolve by the UBO's INSTANCE name (e.g.
             // "Env" for `uniform EnvDataUBO { ... } Env;` above), not its
             // block type name — MaterialBinder.cpp keys off b.Name, which
             // SPIRV-Reflect surfaces as the instance name. ddgi_probes.glsl
             // declares `uniform DDGIVolumeData { ... } DDGIVolume;` — the
             // reflected name is "DDGIVolume".
-            add(HashStringId("DDGIVolume"), volumeData);
+            UpsertPassBuffer(resources, HashStringId("DDGIVolume"), volumeData);
             // Unconditional: an unbound storage buffer is not a dimmer frame,
             // it is MaterialBinder dropping every draw in the world pass.
             // GetProbeStateBinding always yields a bindable buffer.
             const auto probeState = ddgi->GetProbeStateBinding();
-            add(HashStringId("DDGIProbeStateRO"), probeState.Buffer, 0, probeState.Bytes);
+            UpsertPassBuffer(resources, HashStringId("DDGIProbeStateRO"), probeState.Buffer, 0, probeState.Bytes);
 
             // M5 fine cascade (C1) — same fallback contract as C0 above: the
             // keyword's descriptor layout always grows these four bindings
@@ -869,15 +870,15 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
             }
             else
                 atlasSamplerFine = m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp);
-            addTexture(HashStringId("ge_ddgiIrradianceAtlasFine"), atlasFine, atlasSamplerFine);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiIrradianceAtlasFine"), atlasFine, atlasSamplerFine);
             // Same instance-vs-block-name fix as C0 above — ddgi_probes.glsl
             // declares `uniform DDGIVolumeDataFine { ... } DDGIVolumeFine;`.
-            add(HashStringId("DDGIVolumeFine"), volumeDataFine);
-            addTexture(HashStringId("ge_ddgiDepthAtlasFine"), depthAtlasFine, atlasSamplerFine);
+            UpsertPassBuffer(resources, HashStringId("DDGIVolumeFine"), volumeDataFine);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiDepthAtlasFine"), depthAtlasFine, atlasSamplerFine);
             // C1's grid is only allocated while EnableFineCascade is on, but
             // b36 is declared either way — same unconditional bind as C0.
             const auto probeStateFine = ddgi->GetProbeStateBindingFine();
-            add(HashStringId("DDGIProbeStateFineRO"), probeStateFine.Buffer, 0, probeStateFine.Bytes);
+            UpsertPassBuffer(resources, HashStringId("DDGIProbeStateFineRO"), probeStateFine.Buffer, 0, probeStateFine.Bytes);
 
             // Reflection lobes (C0 at b37/b38, C1 at b39/b40) — same fallback
             // contract: the keyword's descriptor layout always declares all
@@ -894,7 +895,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
                 roughAtlas = ddgi->GetRoughAtlas();
             else
                 roughAtlasSampler = reflectionFallbackSampler;
-            addTexture(HashStringId("ge_ddgiRoughAtlas"), roughAtlas, roughAtlasSampler);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiRoughAtlas"), roughAtlas, roughAtlasSampler);
 
             TextureHandle glossyAtlas = m_Textures->GetDefaultBlackTexture();
             SamplerHandle glossyAtlasSampler = ddgiAtlasSampler;
@@ -902,7 +903,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
                 glossyAtlas = ddgi->GetGlossyAtlas();
             else
                 glossyAtlasSampler = reflectionFallbackSampler;
-            addTexture(HashStringId("ge_ddgiGlossyAtlas"), glossyAtlas, glossyAtlasSampler);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiGlossyAtlas"), glossyAtlas, glossyAtlasSampler);
 
             TextureHandle roughAtlasFine = m_Textures->GetDefaultBlackTexture();
             SamplerHandle roughAtlasFineSampler = ddgiAtlasSampler;
@@ -910,7 +911,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
                 roughAtlasFine = ddgi->GetRoughAtlasFine();
             else
                 roughAtlasFineSampler = reflectionFallbackSampler;
-            addTexture(HashStringId("ge_ddgiRoughAtlasFine"), roughAtlasFine, roughAtlasFineSampler);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiRoughAtlasFine"), roughAtlasFine, roughAtlasFineSampler);
 
             TextureHandle glossyAtlasFine = m_Textures->GetDefaultBlackTexture();
             SamplerHandle glossyAtlasFineSampler = ddgiAtlasSampler;
@@ -918,7 +919,7 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
                 glossyAtlasFine = ddgi->GetGlossyAtlasFine();
             else
                 glossyAtlasFineSampler = reflectionFallbackSampler;
-            addTexture(HashStringId("ge_ddgiGlossyAtlasFine"), glossyAtlasFine, glossyAtlasFineSampler);
+            UpsertPassTexture(resources, HashStringId("ge_ddgiGlossyAtlasFine"), glossyAtlasFine, glossyAtlasFineSampler);
 
             // Scaled glossy-resolve outputs (b41/b42, Includes/ibl.glsl).
             // Same fallback contract as the atlases above: the DDGI keyword's
@@ -945,21 +946,21 @@ ResolvedPassResources RenderServices::BuildPassResourcesRG(
                     resolveIrradiance = irrPhys;
                 }
             }
-            addTexture(HashStringId("ge_ddgiResolveRough"), resolveRough,
+            UpsertPassTexture(resources, HashStringId("ge_ddgiResolveRough"), resolveRough,
                        reflectionFallbackSampler);
-            addTexture(HashStringId("ge_ddgiResolveGlossy"), resolveGlossy,
+            UpsertPassTexture(resources, HashStringId("ge_ddgiResolveGlossy"), resolveGlossy,
                        reflectionFallbackSampler);
-            addTexture(HashStringId("ge_ddgiResolveIrradiance"), resolveIrradiance,
+            UpsertPassTexture(resources, HashStringId("ge_ddgiResolveIrradiance"), resolveIrradiance,
                        reflectionFallbackSampler);
             // Compat spellings: the WebGPU profile declares these as separate texture2D
             // images over the shared ge_iblSampler (ibl.glsl), so their reflected names carry
             // the Tex suffix. Both spellings are registered; the binder writes only the one the
             // active variant declares, exactly as the IBL trio does above.
-            addTexture(HashStringId("ge_ddgiResolveRoughTex"), resolveRough,
+            UpsertPassTexture(resources, HashStringId("ge_ddgiResolveRoughTex"), resolveRough,
                        reflectionFallbackSampler);
-            addTexture(HashStringId("ge_ddgiResolveGlossyTex"), resolveGlossy,
+            UpsertPassTexture(resources, HashStringId("ge_ddgiResolveGlossyTex"), resolveGlossy,
                        reflectionFallbackSampler);
-            addTexture(HashStringId("ge_ddgiResolveIrradianceTex"), resolveIrradiance,
+            UpsertPassTexture(resources, HashStringId("ge_ddgiResolveIrradianceTex"), resolveIrradiance,
                        reflectionFallbackSampler);
         }
     }
@@ -994,7 +995,7 @@ SceneColorGrab& RenderServices::GetOrCreateTransmissionSceneGrab()
 {
     if (!m_TransmissionSceneGrab)
         m_TransmissionSceneGrab =
-            std::make_unique<SceneColorGrab>("View.EffectiveColor", "Transmission_SceneGrab");
+            std::make_unique<SceneColorGrab>("Transmission_SceneGrab");
     return *m_TransmissionSceneGrab;
 }
 
@@ -1011,9 +1012,93 @@ RenderServices::WorldPassRG RenderServices::AddWorldColorRecoverPassForView(
     Rendering::RenderGraph::RGFrame& frame, ViewId viewId,
     const WorldPassTargetsRG& targets, MaterialKeyword passKeywords, WorldPassDrawScope scope)
 {
-    return AddWorldPassImpl(frame, viewId, targets, passKeywords, scope,
+    assert(targets.ExtraColorCount == 0 &&
+           "the recover pass attaches the extra color targets of phase A; pass none to it");
+    WorldPassTargetsRG recoverTargets = targets;
+    if (const ViewFrameRG* phaseA = FindViewFrameRGFor(frame, viewId))
+    {
+        for (uint32_t i = 0; i < phaseA->WorldExtraColorCount; ++i)
+        {
+            const WorldPassTargetsRG::ExtraColorAttachment recover = RecoverExtraColor(phaseA->WorldExtraColor[i]);
+            recoverTargets.AddExtraColor(recover.Location, recover.Texture, recover.Ops);
+        }
+    }
+    return AddWorldPassImpl(frame, viewId, recoverTargets, passKeywords, scope,
                             Rendering::GPUDrawStreamBuilder::SlicePhase::B,
                             Rendering::GPUDrawStreamBuilder::kCascadeIndexNone);
+}
+
+namespace
+{
+// The first word of a world pass name's key in m_WorldPassNames: the slice in bits 8..15, the flags in bits 2..4 and
+// the kind in bits 0..1. The fields do not overlap.
+constexpr uint64_t kWorldPassNameSliceShift = 8;
+constexpr uint64_t kWorldPassNameRecoverBit = 1u << 2;
+constexpr uint64_t kWorldPassNameNonOccludingBit = 1u << 3;
+constexpr uint64_t kWorldPassNameTransmissiveOnlyBit = 1u << 4;
+// The second word of a forward pass name's key in m_ForwardPassNames: the pass or its color resolve.
+constexpr uint64_t kForwardPassNameWord = 0;
+constexpr uint64_t kForwardColorResolveNameWord = 1;
+} // namespace
+
+void RenderServices::BuildWorldPassName(std::string& name, const ViewDesc& view, const WorldPassNameVariant& variant)
+{
+    name = variant.IsTransmissiveOnly ? "Transmissive" : "";
+    name += variant.Kind == WorldPassNameKind::DepthPrepass ? "DepthPrepass[" : "RenderEntities[";
+    name += view.debugName && view.debugName[0] != '\0' ? view.debugName : "View";
+    name += "#" + std::to_string(static_cast<uint32_t>(view.id)) + "]";
+    if (variant.SliceCascadeIndex != Rendering::GPUDrawStreamBuilder::kCascadeIndexNone)
+        name += ".Slice" + std::to_string(static_cast<uint32_t>(variant.SliceCascadeIndex));
+    if (variant.IsRecover)
+        name += "B";
+    if (variant.IsNonOccluding)
+        name += "NonOccluding";
+    if (variant.Kind == WorldPassNameKind::ColorResolve)
+        name += ".ColorResolve";
+}
+
+const std::string& RenderServices::WorldPassName(const ViewDesc& view, const WorldPassNameVariant& variant)
+{
+    static_assert(static_cast<uint64_t>(WorldPassNameKind::Count) <= kWorldPassNameRecoverBit,
+                  "the key of a kept world pass name holds the WorldPassNameKind in bits 0..1: a fifth kind needs a "
+                  "wider kind field, and the flags and the slice move up");
+    const uint64_t key = (static_cast<uint64_t>(variant.SliceCascadeIndex) << kWorldPassNameSliceShift) |
+                         (variant.IsRecover ? kWorldPassNameRecoverBit : 0u) |
+                         (variant.IsNonOccluding ? kWorldPassNameNonOccludingBit : 0u) |
+                         (variant.IsTransmissiveOnly ? kWorldPassNameTransmissiveOnlyBit : 0u) |
+                         static_cast<uint64_t>(variant.Kind);
+    return m_WorldPassNames.GetOrBuild(view.id, {key, 0},
+                                       [&view, &variant](std::string& name) { BuildWorldPassName(name, view, variant); });
+}
+
+namespace
+{
+// Writes "<passName>[<view>#<id>]" into the empty `name`.
+void BuildForwardPassName(std::string& name, const ViewDesc& view, std::string_view passName)
+{
+    name = passName;
+    name += "[";
+    name += view.debugName && view.debugName[0] != '\0' ? view.debugName : "View";
+    name += "#" + std::to_string(static_cast<uint32_t>(view.id)) + "]";
+}
+} // namespace
+
+RenderServices::ForwardPassNames RenderServices::KeptForwardPassNames(const ViewDesc& view, std::string_view passName)
+{
+    const StringId passNameId = HashStringId(passName);
+    const std::string& pass = m_ForwardPassNames.GetOrBuild(
+        view.id, {passNameId, kForwardPassNameWord},
+        [&view, passName](std::string& name) { BuildForwardPassName(name, view, passName); });
+    const std::string& colorResolve = m_ForwardPassNames.GetOrBuild(
+        view.id, {passNameId, kForwardColorResolveNameWord},
+        [&pass](std::string& name) { name = pass + ".ColorResolve"; });
+    return {pass, colorResolve};
+}
+
+void RenderServices::ReleaseWorldPassNames(ViewId viewId)
+{
+    m_WorldPassNames.EraseView(viewId);
+    m_ForwardPassNames.EraseView(viewId);
 }
 
 RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
@@ -1062,20 +1147,11 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
          !hasForwardContributors))
         return result;
 
-    std::string passName = "RenderEntities[";
-    if (view->debugName && view->debugName[0] != '\0')
-        passName += view->debugName;
-    else
-        passName += "View";
-    passName += "#";
-    passName += std::to_string(static_cast<uint32_t>(viewId));
-    passName += "]";
-    if (sliceCascadeIndex != Rendering::GPUDrawStreamBuilder::kCascadeIndexNone)
-        passName += ".Slice" + std::to_string(static_cast<uint32_t>(sliceCascadeIndex));
-    if (scope == WorldPassDrawScope::TransmissiveOnly)
-        passName = "Transmissive" + passName;
-    if (isRecover)
-        passName += "B";
+    WorldPassNameVariant nameVariant{};
+    nameVariant.IsRecover = isRecover;
+    nameVariant.IsTransmissiveOnly = scope == WorldPassDrawScope::TransmissiveOnly;
+    nameVariant.SliceCascadeIndex = sliceCascadeIndex;
+    const std::string& passName = WorldPassName(*view, nameVariant);
 
     // Shadow array: CONSUME-only — the SAME resource id the cascade arm
     // imported and attached earlier this frame (contract order), so the Read
@@ -1090,27 +1166,6 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
     auto& vfr = ViewFrameRGFor(frame, viewId);
     const RenderGraph::RGTexture shadowArr =
         (wantsShadows && vfr.ShadowMapArray.IsValid()) ? vfr.ShadowMapArray : RenderGraph::RGTexture{};
-
-    // MSM moments: dedup FALLBACK import (feature-owned physical). On MSM4
-    // frames the producer node (ShadowMapNode) owns the import and
-    // handle-dedup lands both sites on one id (RGFrame FindImport) — this arm
-    // only creates the resource when the producer declared nothing this frame
-    // (PCSS frames: nothing writes, so declared ShaderResource is truthful).
-    // On producer frames the world's all-layer Sampled read below is the edge
-    // that homogenizes written layers back to ShaderReadOnly.
-    if (auto* feature = GetFeature<ShadowMapRenderFeature>();
-        wantsShadows && feature && feature->IsInitialized() && !vfr.MsmMoments.IsValid())
-    {
-        if (auto momentsTex = feature->GetMsmMomentsTexture(viewId); momentsTex.IsValid())
-        {
-            const auto& cfg = feature->GetConfig();
-            const std::string momentsName =
-                "MsmMoments.View" + std::to_string(static_cast<uint32_t>(viewId));
-            vfr.MsmMoments = frame.ImportExternalTexture(
-                momentsName.c_str(), momentsTex, Rendering::ResourceState::ShaderResource,
-                Rendering::TextureFormat::R16G16B16A16_UNORM, 1, cfg.NumCascades);
-        }
-    }
 
     // IBL bake outputs: import the engine-shared cubes the keyword-IBL world draw
     // samples. Dedup-by-handle lands these on the SAME ids the IBLGen bake's writes
@@ -1142,6 +1197,13 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
     // not arm it (and the phase-A pass already published the blackboard).
     if (!isRecover)
         vfr.WorldDeclared = true;
+    // The recover pass pairs with the view's own opaque world pass and attaches its extra color targets.
+    if (!isRecover && scope != WorldPassDrawScope::TransmissiveOnly &&
+        sliceCascadeIndex == Rendering::GPUDrawStreamBuilder::kCascadeIndexNone)
+    {
+        vfr.WorldExtraColor = targets.ExtraColor;
+        vfr.WorldExtraColorCount = targets.ExtraColorCount;
+    }
 
     // Depth-clear suppression + read-only depth: the RenderGraph prepass is declared
     // only when it runs and always clears, so the old prepassWillExecute
@@ -1179,7 +1241,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
 
     // A parallax material's colour draw reads the relief depth the prepass wrote, from the depth it
     // attaches read-only (ge_prepassDepth), and rebuilds the hit instead of marching again. The read is
-    // declared only when a parallax material is in view.
+    // declared only when such a draw is in view.
     const ReliefDepthSource reliefDepthSource = WorldPassReliefDepthSource(
         hasDepthPrepass, depthReadOnly && scope != WorldPassDrawScope::TransmissiveOnly,
         targets.Depth.IsValid() ? frame.Graph().ResourceDesc(targets.Depth.Id).SampleCount : 1u);
@@ -1187,13 +1249,12 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
         (reliefDepthSource == ReliefDepthSource::PrepassReadable ||
          reliefDepthSource == ReliefDepthSource::PrepassReadableMultisample) &&
         std::any_of(entityBatchKeys.begin(), entityBatchKeys.end(),
-                    [](const WorldDrawBuilder::BatchKey& key)
-                    { return key.material && WritesReliefDepth(key.material->GetVariantKey().materialKeywords); });
+                    [reliefDepthSource](const WorldDrawBuilder::BatchKey& key)
+                    { return ColorDrawReadsPrepassReliefDepth(key, reliefDepthSource); });
 
     // Recover loads the phase-A colour (additive) — treat it as already
     // initialized so the attach below takes the Load branch, never Clear.
-    const bool colorAlreadyInit =
-        isRecover || m_ViewRegistry.IsViewColorInitialized(viewId) || m_ViewRegistry.IsViewSkyBackdropScheduled(viewId);
+    const bool colorAlreadyInit = isRecover || m_ViewRegistry.IsViewSkyBackdropScheduled(viewId);
 
     // MSAA resolve three-way, decided from declared descs (old: TryGetTextureDesc).
     bool canResolveColor = false;
@@ -1210,7 +1271,9 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                 // A resolve target of another format is the wrong target for
                 // this color: render to the MSAA color only rather than
                 // resolve into it.
-                if (colorDesc.Format == resolveDesc.Format)
+                if (Rendering::Passes::CanResolveMsaaColor(
+                        static_cast<Rendering::TextureFormat>(colorDesc.Format), colorDesc.SampleCount,
+                        static_cast<Rendering::TextureFormat>(resolveDesc.Format), resolveDesc.SampleCount))
                     canResolveColor = true;
                 else
                 {
@@ -1249,9 +1312,8 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
     // (read at next frame's scatter registration; see PerViewResources).
     if (viewportH != 0u)
         m_ViewRegistry.PerView(viewId).WorldViewportHeight = viewportH;
-    // Publish the color attachment's sample count the same way (grass reads it
-    // at next frame's forward emit to pick alpha-to-coverage vs screen-door
-    // dither; one frame stale across an MSAA toggle, self-heals).
+    // Sample count of the world pass's color attachment; 0 until the view's first world pass.
+    // RecordPausedViewWarmKeys reads it as "the view drew".
     if (targets.Color.IsValid())
         m_ViewRegistry.PerView(viewId).WorldColorSampleCount =
             frame.Graph().ResourceDesc(targets.Color.Id).SampleCount;
@@ -1304,8 +1366,8 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
     // fade code. Setting it view-wide would put that discard into every head
     // draw and every forward contributor — terrain, grass and ocean take the
     // full GetWorldPassKeywords set and have no mesh LOD chain to fade. The
-    // depth prepass reaches the same conclusion independently: it narrows this
-    // set to the Instanced bit and then adds LodCrossfade back per tail segment
+    // depth prepass reaches the same conclusion independently: its entity heads
+    // start from kEntityDepthPassKeywords and add LodCrossfade per tail segment
     // (DepthDrawRecorder), so its dither and this pass's are the same test on
     // the same records.
 
@@ -1317,6 +1379,19 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
         m_ViewRegistry.PerView(viewId).WorldPassKeywords = passKeywords;
     if (!isRecover && scope == WorldPassDrawScope::All)
         m_ViewRegistry.PerView(viewId).DeclaredWorldPassKeywords = passKeywords;
+
+    // Asked here, before either pass records. This depth is the prepass's own (hasDepthPrepass), and the
+    // prepass records with its formats and the entity depth keywords.
+    FlatSet<uint64_t> prepassTestedHeads;
+    if (hasDepthPrepass)
+    {
+        const RenderGraph::RGResourceDesc& depthDesc = frame.Graph().ResourceDesc(targets.Depth.Id);
+        if (const std::optional<Rendering::PipelineFormatKey> prepassFormats = CameraPrepassFormatKey(
+                static_cast<Rendering::TextureFormat>(depthDesc.Format), depthDesc.SampleCount))
+            prepassTestedHeads = MaskHeadsTestingPrepassCoverage(
+                entityBatchKeys, reliefDepthSource, GetMeshGPURegistry(), m_MaterialSystem.Variants(),
+                *prepassFormats, m_FrontFace);
+    }
 
     // Coverage census (GE_PROP_CENSUS; throttled). Declaration-time: extraction
     // is complete and this pass's scatter snapshot was captured from the same
@@ -1409,7 +1484,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
             // before this world sample (the binding alone forms no producer->consumer edge).
             if (vfr.TransmittanceShadowArray.IsValid())
                 p.Read(vfr.TransmittanceShadowArray, RenderGraph::RGTextureRead::Sampled);
-            if (vfr.MsmMoments.IsValid())
+            if (wantsShadows && vfr.MsmMoments.IsValid())
                 p.Read(vfr.MsmMoments, RenderGraph::RGTextureRead::Sampled);
             // RT shadow-mask: the declared read forms the compute->fragment
             // (StorageWrite->Sampled) edge that orders the ray-query mask pass
@@ -1516,10 +1591,15 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                 {
                     fr->ForEachBufferBinding(
                         viewId,
-                        [&](StringId, const Pipeline::PipelineBufferBindingRG& b)
+                        [&p](StringId nameId, const Pipeline::PipelineBufferBindingRG& b)
                         {
                             if (b.Graph.IsValid())
-                                p.Read(b.Graph, RenderGraph::RGBufferRead::Storage);
+                            {
+                                constexpr StringId kHeightFogParams =
+                                    HashStringId(Pipeline::Names::Res::HeightFogParams);
+                                p.Read(b.Graph, nameId == kHeightFogParams ? RenderGraph::RGBufferRead::Uniform
+                                                                           : RenderGraph::RGBufferRead::Storage);
+                            }
                         });
                 }
             }
@@ -1533,11 +1613,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                     scope != WorldPassDrawScope::TransmissiveOnly)
                 {
                     col.Load = RenderGraph::RGLoadOp::Clear;
-                    const ColorLinear& clearColor = view->targets.clearColorValue;
-                    col.Clear.Color[0] = clearColor.r;
-                    col.Clear.Color[1] = clearColor.g;
-                    col.Clear.Color[2] = clearColor.b;
-                    col.Clear.Color[3] = clearColor.a;
+                    col.Clear.Color = view->targets.clearColorValue;
                 }
                 else
                 {
@@ -1575,6 +1651,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
         },
         [this, viewId, passKeywords, reliefDepthSource, scope, viewportW, viewportH, letterbox, flipViewportY, phase,
          sliceCascadeIndex, fwdCommands = std::move(forwardSnapshot),
+         prepassTestedHeads = std::move(prepassTestedHeads),
          prepassDepth, prepassDepthSampler, volumetricFog, volumetricFogSampler,
          res = std::move(resources)](RenderGraph::RGContext& ctx) mutable
         {
@@ -1647,7 +1724,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
             if (prepassDepth.IsValid())
             {
                 if (const TextureHandle depth = ctx.GetTexture(prepassDepth); depth.IsValid())
-                    res.Textures.push_back({HashStringId("ge_prepassDepth"), depth, prepassDepthSampler});
+                    res.Textures.PushBack({HashStringId("ge_prepassDepth"), depth, prepassDepthSampler});
             }
             BindVolumetricFogVolume(ctx, volumetricFog, volumetricFogSampler, res);
             [[maybe_unused]] const uint64_t uploadedCompatListBytes = UploadedCompatInstanceListBytes(res);
@@ -1661,31 +1738,13 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
             // GE_DRAW_ATTRIBUTION: indirect-count draws this pass issued
             // (the headline consolidation number; per-group when active).
             uint32_t attribDrawsIssued = 0;
+            // The command slots this pass's indirect-count draws reserve, added to the app frame at scope exit.
+            Rendering::IndirectSlotStats::Tally slotTally(
+                m_DrawStreamBuilder ? &m_DrawStreamBuilder->IndirectSlots() : nullptr,
+                scope == WorldPassDrawScope::TransmissiveOnly ? "color-transmissive" : "color",
+                static_cast<uint32_t>(viewId), sliceCascadeIndex, static_cast<uint8_t>(phase));
 
-            // Per-pass VB/IB sticky trackers (slots 0-5 cached; higher slots
-            // always rebind — preserved quirk from the old arm).
-            Rendering::BufferHandle boundVbSlot[6]{};
-            Rendering::BufferHandle boundIb{};
-            Rendering::IndexType boundIbType = Rendering::IndexType::Uint16;
-            bool boundIbInit = false;
-            auto setVbSticky = [&](Rendering::BufferHandle want, uint32_t slot)
-            {
-                if (want.IsValid() && (slot >= 6 || boundVbSlot[slot] != want))
-                {
-                    cl->SetVertexBuffer(want, slot);
-                    if (slot < 6) boundVbSlot[slot] = want;
-                }
-            };
-            auto setIbSticky = [&](Rendering::BufferHandle want, Rendering::IndexType type)
-            {
-                if (want.IsValid() && (!boundIbInit || boundIb != want || boundIbType != type))
-                {
-                    cl->SetIndexBuffer(want, type);
-                    boundIb = want;
-                    boundIbType = type;
-                    boundIbInit = true;
-                }
-            };
+            StickyGeometryBinder geometryBinder(*cl);
 
             // One indirect draw per (Material, mesh) batch via the bucketer-
             // written slot — or per (class, pool group) under draw
@@ -1785,6 +1844,9 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                 const Rendering::MaterialKeyword entityKeywords =
                     WorldEntityColorKeywords(passKeywords, material->GetVariantKey().materialKeywords,
                                              material->GetAlphaMode(), reliefDepthSource);
+                // A head the prepass draws this frame tests Equal against its depth (MaskHeadsTestingPrepassCoverage).
+                const bool headTestsPrepassCoverage =
+                    prepassTestedHeads.Contains(MaskHeadId(key.materialIndex, key.meshIndex));
 
                 // Compatibility profile: no GPU scatter and no device addresses.
                 // The CPU draw stream's frustum-culled instance list replaces
@@ -1803,7 +1865,8 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                            "the view's instance list was rebuilt after its first pass declared");
 
                     auto [p, ve] = m_MaterialSystem.Variants().GetOrCompileColorVariant(
-                        *material, effectiveFlags, entry->topology, entityKeywords, m_FrontFace, ctx);
+                        *material, effectiveFlags, entry->topology, entityKeywords, m_FrontFace,
+                        ColorDepthTest::Material, ctx);
                     if (!p.IsValid())
                     {
                         LogMeshDrawSkipDiagnostic(
@@ -1813,17 +1876,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                         return;
                     }
 
-                    setVbSticky(entryBindings.coreVB,    0);
-                    setVbSticky(entryBindings.tangentVB, 1);
-                    setVbSticky(entryBindings.colorVB,   2);
-                    setVbSticky(entryBindings.uv1VB,     3);
-                    setVbSticky(entryBindings.jointsVB,  4);
-                    setVbSticky(entryBindings.weightsVB, 5);
-                    setVbSticky(entryBindings.joints1VB,  6);
-                    setVbSticky(entryBindings.weights1VB, 7);
-                    for (uint32_t i = 0; i < entryBindings.extraUvVB.size(); ++i)
-                        setVbSticky(entryBindings.extraUvVB[i], 8u + i);
-                    setIbSticky(entryBindings.indexBuffer, static_cast<IndexType>(entry->indexType));
+                    geometryBinder.BindMesh(effectiveFlags, entryBindings);
 
                     // firstInstance stays 0: it does not reach gl_InstanceIndex
                     // through SPIRV-Cross/Metal, so the list offset is the push
@@ -1906,17 +1959,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                 Engine::Renderer::DrawBindings drawBindings{};
                 drawBindings.PushConstants = pcBytes;
 
-                setVbSticky(entryBindings.coreVB,    0);
-                setVbSticky(entryBindings.tangentVB, 1);
-                setVbSticky(entryBindings.colorVB,   2);
-                setVbSticky(entryBindings.uv1VB,     3);
-                setVbSticky(entryBindings.jointsVB,  4);
-                setVbSticky(entryBindings.weightsVB, 5);
-                setVbSticky(entryBindings.joints1VB,  6);
-                setVbSticky(entryBindings.weights1VB, 7);
-                for (uint32_t i = 0; i < entryBindings.extraUvVB.size(); ++i)
-                    setVbSticky(entryBindings.extraUvVB[i], 8u + i);
-                setIbSticky(entryBindings.indexBuffer, static_cast<IndexType>(entry->indexType));
+                geometryBinder.BindMesh(effectiveFlags, entryBindings);
 
                 // Draw one segment: compile the color variant for its winding
                 // (mirrored instances flip relative to the view base) and its
@@ -1937,27 +1980,29 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                     const Rendering::MaterialKeyword segmentKeywords =
                         crossfading ? (entityKeywords | Rendering::MaterialKeyword::LodCrossfade)
                                     : entityKeywords;
+                    // Equal only on a head segment of the base winding, the one the prepass head was asked for.
+                    // A tail keeps nearer-or-equal: the prepass skips a tail while its dither variant compiles.
+                    const ColorDepthTest headDepthTest =
+                        headTestsPrepassCoverage && winding == m_FrontFace ? ColorDepthTest::EqualToPrepass
+                                                                           : ColorDepthTest::Material;
+                    const ColorDepthTest segmentDepthTest = crossfading ? ColorDepthTest::Material : headDepthTest;
                     auto variant = m_MaterialSystem.Variants().GetOrCompileColorVariant(
-                        *material, effectiveFlags, entry->topology, segmentKeywords, winding, ctx);
+                        *material, effectiveFlags, entry->topology, segmentKeywords, winding, segmentDepthTest, ctx);
+                    if (!variant.first.IsValid() && segmentDepthTest == ColorDepthTest::EqualToPrepass)
+                    {
+                        // The Equal pipeline is still building: the nearer-or-equal one gives the same pixels.
+                        variant = m_MaterialSystem.Variants().GetOrCompileColorVariant(
+                            *material, effectiveFlags, entry->topology, segmentKeywords, winding,
+                            ColorDepthTest::Material, ctx);
+                    }
                     if (!variant.first.IsValid() && crossfading)
                     {
-                        // Cold LodCrossfade variant: the miss enqueued an async
-                        // compile and would otherwise skip this draw. A fading
-                        // instance writes NO head record, so skipping its tail
-                        // removes it from colour entirely — it vanishes for the
-                        // whole compile window. Fall back to the head variant,
-                        // which this pass already draws and is therefore warm:
-                        // the indirection word's index mask is unconditional
-                        // (lod_crossfade.glsl), so the transform and mesh are
-                        // correct and only the dither is absent. Both levels then
-                        // draw solid, and each still passes the depth its own
-                        // dither half wrote in the prepass, so coverage stays
-                        // complete and the cost is overdraw plus a pop — a
-                        // quality degradation, where a vanish is a correctness
-                        // break.
+                        // A fading instance has no head record, so a skipped cold tail vanishes. It takes the
+                        // nearer-or-equal head, which this pass draws, or for an Equal head, which the scene warm and
+                        // the first Equal miss request. Both levels then draw solid: overdraw and a pop, no hole.
                         variant = m_MaterialSystem.Variants().GetOrCompileColorVariant(
                             *material, effectiveFlags, entry->topology, entityKeywords, winding,
-                            ctx);
+                            ColorDepthTest::Material, ctx);
                     }
                     auto [p, ve] = variant;
                     if (!p.IsValid())
@@ -1997,6 +2042,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                         cmdOffset,
                         countOffset);
                     ++attribDrawsIssued;
+                    slotTally.Add(maxDrawCount);
                 };
 
                 // Segments(): head AND crossfade tail, per parity — the same
@@ -2035,19 +2081,20 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                 Rendering::PipelineHandle resolvedPipe{};
                 if (cmd.InternedPipeline.IsValid())
                     resolvedPipe = ctx.GetOrCreatePipelineVariant(cmd.InternedPipeline);
+                const bool usedInternedPipeline = resolvedPipe.IsValid();
                 const Rendering::ShaderMeta* variantMeta = cmd.PipelineMeta;
                 std::span<const Rendering::DescriptorSetLayoutId> pipelineSetLayouts;
-                if (!resolvedPipe.IsValid())
+                if (!usedInternedPipeline)
                 {
                     const Rendering::MaterialKeyword contributorKeywords =
-                        ContributorColorKeywords(passKeywords, cmd.PassKeywords,
-                                                 meshEntry != nullptr);
+                        Rendering::ContributorColorKeywords(passKeywords, cmd.PassKeywords,
+                                                            meshEntry != nullptr);
                     // Contributor draws are explicit DrawCommands, not the
                     // GPU-driven parity-split batches, so they always use the
                     // view's base winding.
                     auto [p, ve] = m_MaterialSystem.Variants().GetOrCompileColorVariant(
                         *material, effectiveFlags, ContributorTopology(meshEntry),
-                        contributorKeywords, m_FrontFace, ctx);
+                        contributorKeywords, m_FrontFace, ColorDepthTest::Material, ctx);
                     resolvedPipe = p;
                     if (ve)
                     {
@@ -2058,32 +2105,23 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                 if (!resolvedPipe.IsValid())
                     return;
 
+                const Rendering::VertexAttributeFlags bindFlags =
+                    usedInternedPipeline ? cmd.VertexFlags : effectiveFlags;
                 if (meshEntry)
                 {
-                    setVbSticky(meshBindings.coreVB,    0);
-                    setVbSticky(meshBindings.tangentVB, 1);
-                    setVbSticky(meshBindings.colorVB,   2);
-                    setVbSticky(meshBindings.uv1VB,     3);
-                    setVbSticky(meshBindings.jointsVB,  4);
-                    setVbSticky(meshBindings.weightsVB, 5);
-                    setVbSticky(meshBindings.joints1VB,  6);
-                    setVbSticky(meshBindings.weights1VB, 7);
-                    for (uint32_t i = 0; i < meshBindings.extraUvVB.size(); ++i)
-                        setVbSticky(meshBindings.extraUvVB[i], 8u + i);
-                    setIbSticky(meshBindings.indexBuffer,
-                                static_cast<IndexType>(meshEntry->indexType));
+                    geometryBinder.BindMesh(bindFlags, meshBindings);
                 }
                 else
                 {
-                    setVbSticky(cmd.Geometry.AltGeom.VB, 0);
-                    setIbSticky(cmd.Geometry.AltGeom.IB, cmd.Geometry.AltGeom.IndexType);
+                    geometryBinder.BindVertexBuffer(cmd.Geometry.AltGeom.VB, Rendering::VertexBinding::Core);
+                    geometryBinder.BindIndexBuffer(cmd.Geometry.AltGeom.IB, cmd.Geometry.AltGeom.IndexType);
                 }
 
                 // Empty SetLayouts span: the binder's conservative clear fires
                 // once per contributor pipeline change (at most once per frame
                 // for pinned-pipeline contributors).
                 const auto bound = binder.BindMaterialForDraw(
-                    pass, *material, effectiveFlags, cmd.Bindings, resolvedPipe,
+                    pass, *material, bindFlags, cmd.Bindings, resolvedPipe,
                     variantMeta, /*pipelineSetCount=*/0, pipelineSetLayouts);
                 if (!bound.IsValid())
                     return;
@@ -2097,6 +2135,7 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
                         cmd.IndirectStride,
                         cmd.IndirectCommandOffset,
                         cmd.IndirectCountOffset);
+                    slotTally.Add(cmd.IndirectMaxDrawCount);
                 }
                 else if (cmd.SubDraws.empty())
                 {
@@ -2125,7 +2164,9 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
             // The recorders do the lookup, the consolidation and the draw guards.
             const std::span<const uint32_t> meshGroups = runEntityDraws
                 ? MeshPoolGroupSpanForDraws() : std::span<const uint32_t>{};
-            FlatSet<uint64_t> drawnGroups;
+            // Reused per thread (safe under secondary parallel recording) so steady frames do not reallocate.
+            thread_local FlatSet<uint64_t> drawnGroups;
+            drawnGroups.Clear();
             if (!meshGroups.empty())
                 drawnGroups.Reserve(entityKeys.size());
             const DrawProducerRegistry::ScopeNameTable& producerNames = DrawProducerRegistry::ScopeNames();
@@ -2164,8 +2205,9 @@ RenderServices::WorldPassRG RenderServices::AddWorldPassImpl(
     {
         const Rendering::Passes::MsaaResolveViewBuffers resolveView = PipelineMsaaResolveViewBuffers(
             m_FrameOrchestrator.PipelineInstanceForFrame(frame), frame, viewId, m_DefaultPlaceholderBuffer);
+        nameVariant.Kind = WorldPassNameKind::ColorResolve;
         Rendering::Passes::AddMsaaColorResolvePassRG(frame, targets.Color, targets.Resolve, targets.BloomSampleDelta,
-                                                     resolveView, (passName + ".ColorResolve").c_str());
+                                                     resolveView, WorldPassName(*view, nameVariant).c_str());
     }
     return result;
 }
@@ -2212,7 +2254,9 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
         if (resolveDesc.SampleCount == 1u)
         {
             if (colorDesc.SampleCount > 1u)
-                canResolveColor = colorDesc.Format == resolveDesc.Format;
+                canResolveColor = Rendering::Passes::CanResolveMsaaColor(
+                    static_cast<Rendering::TextureFormat>(colorDesc.Format), colorDesc.SampleCount,
+                    static_cast<Rendering::TextureFormat>(resolveDesc.Format), resolveDesc.SampleCount);
             else if (targets.ResolveFromPipeline)
                 collapseToResolve = true;
         }
@@ -2250,15 +2294,11 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
     const SamplerHandle volumetricFogSampler = m_Textures->GetSampler(Rendering::SamplerPreset::LinearClamp);
 
     std::vector<DrawCommand> passCommands(commands.begin(), commands.end());
-    std::string debugName = passName && passName[0] != '\0' ? passName : "ForwardCommands";
-    debugName += "[";
-    debugName += view->debugName && view->debugName[0] != '\0' ? view->debugName : "View";
-    debugName += "#";
-    debugName += std::to_string(static_cast<uint32_t>(viewId));
-    debugName += "]";
+    const ForwardPassNames names =
+        KeptForwardPassNames(*view, passName && passName[0] != '\0' ? passName : "ForwardCommands");
 
     const RenderGraph::RGPass drawPass = frame.AddPass(
-        debugName.c_str(), Rendering::PassPhase::kWorldRender,
+        names.Pass.c_str(), Rendering::PassPhase::kWorldRender,
         [&](RenderGraph::RGPassBuilder& p)
         {
             if (shadowArr.IsValid())
@@ -2273,7 +2313,7 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
             // before this world sample (the binding alone forms no producer->consumer edge).
             if (vfr.TransmittanceShadowArray.IsValid())
                 p.Read(vfr.TransmittanceShadowArray, RenderGraph::RGTextureRead::Sampled);
-            if (vfr.MsmMoments.IsValid())
+            if (wantsShadows && vfr.MsmMoments.IsValid())
                 p.Read(vfr.MsmMoments, RenderGraph::RGTextureRead::Sampled);
             // RT shadow-mask: same compute->fragment ordering edge as the
             // entity world pass — forward contributors sample the same mask.
@@ -2358,10 +2398,15 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
                 {
                     fr->ForEachBufferBinding(
                         viewId,
-                        [&](StringId, const Pipeline::PipelineBufferBindingRG& b)
+                        [&p](StringId nameId, const Pipeline::PipelineBufferBindingRG& b)
                         {
                             if (b.Graph.IsValid())
-                                p.Read(b.Graph, RenderGraph::RGBufferRead::Storage);
+                            {
+                                constexpr StringId kHeightFogParams =
+                                    HashStringId(Pipeline::Names::Res::HeightFogParams);
+                                p.Read(b.Graph, nameId == kHeightFogParams ? RenderGraph::RGBufferRead::Uniform
+                                                                           : RenderGraph::RGBufferRead::Storage);
+                            }
                         });
                 }
             }
@@ -2428,30 +2473,13 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
             const auto& meshRegistry = GetMeshGPURegistry();
             auto& binder = Materials().Binder();
             auto pass = binder.BeginPass(*cl, viewId, ctx, passKeywords, std::move(res), 0);
+            // The command slots this pass's indirect-count draws reserve, added to the app frame at scope exit.
+            Rendering::IndirectSlotStats::Tally slotTally(
+                m_DrawStreamBuilder ? &m_DrawStreamBuilder->IndirectSlots() : nullptr, "forward",
+                static_cast<uint32_t>(viewId), Rendering::GPUDrawStreamBuilder::kCascadeIndexNone,
+                static_cast<uint8_t>(Rendering::GPUDrawStreamBuilder::SlicePhase::A));
 
-            Rendering::BufferHandle boundVbSlot[6]{};
-            Rendering::BufferHandle boundIb{};
-            Rendering::IndexType boundIbType = Rendering::IndexType::Uint16;
-            bool boundIbInit = false;
-            auto setVbSticky = [&](Rendering::BufferHandle want, uint32_t slot)
-            {
-                if (want.IsValid() && (slot >= 6 || boundVbSlot[slot] != want))
-                {
-                    cl->SetVertexBuffer(want, slot);
-                    if (slot < 6)
-                        boundVbSlot[slot] = want;
-                }
-            };
-            auto setIbSticky = [&](Rendering::BufferHandle want, Rendering::IndexType type)
-            {
-                if (want.IsValid() && (!boundIbInit || boundIb != want || boundIbType != type))
-                {
-                    cl->SetIndexBuffer(want, type);
-                    boundIb = want;
-                    boundIbType = type;
-                    boundIbInit = true;
-                }
-            };
+            StickyGeometryBinder geometryBinder(*cl);
 
             for (const DrawCommand& cmd : passCommands)
             {
@@ -2476,17 +2504,18 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
                 Rendering::PipelineHandle resolvedPipe{};
                 if (cmd.InternedPipeline.IsValid())
                     resolvedPipe = ctx.GetOrCreatePipelineVariant(cmd.InternedPipeline);
+                const bool usedInternedPipeline = resolvedPipe.IsValid();
                 const Rendering::ShaderMeta* variantMeta = cmd.PipelineMeta;
                 std::span<const Rendering::DescriptorSetLayoutId> pipelineSetLayouts;
-                if (!resolvedPipe.IsValid())
+                if (!usedInternedPipeline)
                 {
                     const Rendering::MaterialKeyword contributorKeywords =
-                        ContributorColorKeywords(passKeywords, cmd.PassKeywords,
-                                                 meshEntry != nullptr);
+                        Rendering::ContributorColorKeywords(passKeywords, cmd.PassKeywords,
+                                                            meshEntry != nullptr);
                     // Contributor draws use the view's base winding (not parity-split).
                     auto [p, ve] = m_MaterialSystem.Variants().GetOrCompileColorVariant(
                         *material, effectiveFlags, ContributorTopology(meshEntry),
-                        contributorKeywords, m_FrontFace, ctx);
+                        contributorKeywords, m_FrontFace, ColorDepthTest::Material, ctx);
                     resolvedPipe = p;
                     if (ve)
                     {
@@ -2497,29 +2526,20 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
                 if (!resolvedPipe.IsValid())
                     continue;
 
+                const Rendering::VertexAttributeFlags bindFlags =
+                    usedInternedPipeline ? cmd.VertexFlags : effectiveFlags;
                 if (meshEntry)
                 {
-                    setVbSticky(meshBindings.coreVB,    0);
-                    setVbSticky(meshBindings.tangentVB, 1);
-                    setVbSticky(meshBindings.colorVB,   2);
-                    setVbSticky(meshBindings.uv1VB,     3);
-                    setVbSticky(meshBindings.jointsVB,  4);
-                    setVbSticky(meshBindings.weightsVB, 5);
-                    setVbSticky(meshBindings.joints1VB,  6);
-                    setVbSticky(meshBindings.weights1VB, 7);
-                    for (uint32_t i = 0; i < meshBindings.extraUvVB.size(); ++i)
-                        setVbSticky(meshBindings.extraUvVB[i], 8u + i);
-                    setIbSticky(meshBindings.indexBuffer,
-                                static_cast<Rendering::IndexType>(meshEntry->indexType));
+                    geometryBinder.BindMesh(bindFlags, meshBindings);
                 }
                 else
                 {
-                    setVbSticky(cmd.Geometry.AltGeom.VB, 0);
-                    setIbSticky(cmd.Geometry.AltGeom.IB, cmd.Geometry.AltGeom.IndexType);
+                    geometryBinder.BindVertexBuffer(cmd.Geometry.AltGeom.VB, Rendering::VertexBinding::Core);
+                    geometryBinder.BindIndexBuffer(cmd.Geometry.AltGeom.IB, cmd.Geometry.AltGeom.IndexType);
                 }
 
                 const auto bound = binder.BindMaterialForDraw(
-                    pass, *material, effectiveFlags, cmd.Bindings, resolvedPipe,
+                    pass, *material, bindFlags, cmd.Bindings, resolvedPipe,
                     variantMeta, /*pipelineSetCount=*/0, pipelineSetLayouts);
                 if (!bound.IsValid())
                     continue;
@@ -2533,6 +2553,7 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
                         cmd.IndirectStride,
                         cmd.IndirectCommandOffset,
                         cmd.IndirectCountOffset);
+                    slotTally.Add(cmd.IndirectMaxDrawCount);
                 }
                 else if (cmd.SubDraws.empty())
                 {
@@ -2566,7 +2587,7 @@ Rendering::RenderGraph::RGPass RenderServices::AddForwardCommandPassForView(
         const Rendering::Passes::MsaaResolveViewBuffers resolveView = PipelineMsaaResolveViewBuffers(
             m_FrameOrchestrator.PipelineInstanceForFrame(frame), frame, viewId, m_DefaultPlaceholderBuffer);
         Rendering::Passes::AddMsaaColorResolvePassRG(frame, targets.Color, targets.Resolve, targets.BloomSampleDelta,
-                                                     resolveView, (debugName + ".ColorResolve").c_str());
+                                                     resolveView, names.ColorResolve.c_str());
     }
     return drawPass;
 }

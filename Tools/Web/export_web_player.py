@@ -36,8 +36,10 @@ What it does, in order:
      into the shader cache the runtime probes. --verify is always on: a variant
      that only resolves with a compiler present is not a variant this runtime
      can draw.
-  5. Packs the staged tree into content.gepak + shaders.gepak, emits
-     player-manifest.json, and copies the player template and serve.py.
+  5. Packs the staged tree into content.gepak + shaders.gepak (the content
+     archive, written and checked by ContentArchiveTool from the folder of
+     --material-cook), emits player-manifest.json, and copies the player
+     template and serve.py.
 
 The dist is the unit of deployment; the staging tree is an implementation
 detail and is written under --out/.staging so a failed export is inspectable.
@@ -80,7 +82,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import builtin_shader_cook  # noqa: E402
-import gepak  # noqa: E402
+import content_archive  # noqa: E402
 
 kRepoRoot = Path(__file__).resolve().parents[2]
 
@@ -239,23 +241,17 @@ def SplitStagedFiles(staging: Path) -> tuple[list[str], list[str]]:
     return content, shaders
 
 
-def WritePack(staging: Path, outDir: Path, name: str, role: str,
+def WritePack(archiveTool: Path, staging: Path, outDir: Path, name: str, role: str,
               relativePaths: list[str]) -> dict:
-    image = gepak.PackDirectory(staging, relativePaths)
-
-    # Round-trip every pack before it ships: a writer/reader disagreement, a
-    # path that escapes the root, or a truncated entry is caught here rather
-    # than as an empty frame in a browser.
-    roundTripped = gepak.Unpack(image)
-    if [entry.Path for entry in roundTripped] != sorted(relativePaths):
-        raise ExportError(f"{name}: round-trip lost or reordered entries")
-    for entry in roundTripped:
-        if entry.Data != (staging / entry.Path).read_bytes():
-            raise ExportError(f"{name}: round-trip corrupted {entry.Path}")
-
-    (outDir / name).write_bytes(image)
+    content_archive.Pack(archiveTool, staging, relativePaths, outDir / name)
+    # The Player's reader opens the pack and reads every file before it ships, so
+    # a refused pack fails the export, not the page.
+    content_archive.Check(archiveTool, outDir / name)
+    image = (outDir / name).read_bytes()
+    # The Player compares the files it unpacks with this count, so it is the archive's own count.
+    entries = len(content_archive.Paths(archiveTool, outDir / name))
     return {"role": role, "file": name, "bytes": len(image),
-            "entries": len(relativePaths), "fnv1a64": f"0x{gepak.Fnv1a64(image):016x}"}
+            "entries": entries, "fnv1a64": f"0x{content_archive.Fnv1a64(image):016x}"}
 
 
 def CopyTemplate(template: Path, outDir: Path) -> None:
@@ -275,6 +271,7 @@ def CopyTemplate(template: Path, outDir: Path) -> None:
 def Export(args: argparse.Namespace) -> None:
     outDir: Path = args.out
     staging = outDir / ".staging"
+    archiveTool = content_archive.FindToolBeside(args.material_cook)
     if outDir.exists():
         shutil.rmtree(outDir)
     staging.mkdir(parents=True)
@@ -297,8 +294,8 @@ def Export(args: argparse.Namespace) -> None:
 
     contentFiles, shaderFiles = SplitStagedFiles(staging)
     manifestPacks = [
-        WritePack(staging, outDir, kContentPackName, "content", contentFiles),
-        WritePack(staging, outDir, kShaderPackName, "shaders", shaderFiles),
+        WritePack(archiveTool, staging, outDir, kContentPackName, "content", contentFiles),
+        WritePack(archiveTool, staging, outDir, kShaderPackName, "shaders", shaderFiles),
     ]
 
     gameConfig = json.loads((staging / "game.config").read_text())
@@ -339,7 +336,8 @@ def main() -> int:
     parser.add_argument("--shaderpkg-dir", type=Path, required=True,
                         help="desktop build's Shaders/ dir (SPIR-V .shaderpkg + reflection)")
     parser.add_argument("--material-cook", type=Path, required=True,
-                        help="path to the built MaterialVariantCook")
+                        help="path to the built MaterialVariantCook; its folder also holds the "
+                             "ContentArchiveTool that writes the packs")
     parser.add_argument("--game-config", type=Path,
                         help="game.config to ship instead of the project's own; the editor "
                              "supplies one derived from its build settings")
@@ -354,7 +352,7 @@ def main() -> int:
 
     try:
         Export(args)
-    except (ExportError, RuntimeError) as error:
+    except (ExportError, content_archive.ContentArchiveError, RuntimeError) as error:
         print(f"export: {error}", file=sys.stderr)
         return 1
     return 0

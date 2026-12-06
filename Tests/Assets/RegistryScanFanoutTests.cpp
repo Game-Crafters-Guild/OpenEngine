@@ -1,6 +1,6 @@
 // The registry scan's stages: a unit (256 files) that throws reaches the scan's
-// future as that exception, through the stage's own promise, never as an
-// abandoned promise. No stage holds a worker while the stage before it runs.
+// future as Failed with the exception's text, never as an abandoned promise.
+// No stage holds a worker while the stage before it runs.
 
 #include <gtest/gtest.h>
 
@@ -119,7 +119,7 @@ TEST(RegistryScan, WorkerIsNotParkedOnTheScanFuture)
     registry.SetParserRegistry(&parsers);
 
     // No early return until Open: a held stage stops the registry and the pool from stopping.
-    std::future<size_t> scan = registry.ScanDirectoryAsync(root.Path(), true);
+    std::future<AssetScanResult> scan = registry.ScanDirectoryAsync(root.Path(), true);
     const bool held = parser->WaitUntilHeld(kTimeout);
     EXPECT_TRUE(held) << "the metadata stage did not reach the parser";
     if (held)
@@ -132,7 +132,8 @@ TEST(RegistryScan, WorkerIsNotParkedOnTheScanFuture)
     parser->Open();
 
     ASSERT_EQ(scan.wait_for(std::chrono::seconds(60)), std::future_status::ready);
-    EXPECT_NO_THROW((void)scan.get());
+    const AssetScanResult result = scan.get();
+    EXPECT_EQ(result.Status, AssetScanStatus::Complete) << result.Error;
 
     registry.SetParserRegistry(nullptr);
     registry.Shutdown();
@@ -157,22 +158,47 @@ TEST(RegistryScan, AChunkThatThrowsResolvesTheStagePromise)
     ASSERT_TRUE(registry.Initialize(&pool));
     registry.SetParserRegistry(&parsers);
 
-    std::future<size_t> scan = registry.ScanDirectoryAsync(root.Path(), true);
+    std::future<AssetScanResult> scan = registry.ScanDirectoryAsync(root.Path(), true);
     ASSERT_EQ(scan.wait_for(std::chrono::seconds(60)), std::future_status::ready);
-    try
-    {
-        (void)scan.get();
-        ADD_FAILURE() << "the scan completed although a file's metadata extraction threw";
-    }
-    catch (const ScanProbeFailure& e)
-    {
-        EXPECT_STREQ(e.what(), "scan probe failed on throws_here.scanprobe");
-    }
-    catch (const std::exception& e)
-    {
-        ADD_FAILURE() << "the scan ended with \"" << e.what() << "\" in place of the unit's exception";
-    }
+    const AssetScanResult result = scan.get();
+    EXPECT_EQ(result.Status, AssetScanStatus::Failed)
+        << "the scan did not report a failure although a file's metadata extraction threw";
+    EXPECT_EQ(result.Error, "scan probe failed on throws_here.scanprobe");
 
     registry.SetParserRegistry(nullptr);
     registry.Shutdown();
+}
+
+// The pool's only worker is held, so the scan is still queued when the
+// registry shuts down. The scan starts after the stop and its future reports
+// Cancelled, not an error (a web build has no exceptions to carry one).
+TEST(RegistryScan, AScanQueuedAtShutdownReportsCancelled)
+{
+    constexpr std::chrono::seconds kTimeout{10};
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_registry_scan_queued"));
+    WriteFile(root.Path() / "probe.scanhold");
+
+    // Declared before the pool: the pool runs the hold at its stop, so the gate must outlive it.
+    std::promise<void> open;
+    const std::shared_future<void> gate = open.get_future().share();
+    std::promise<void> holding;
+    std::future<void> held = holding.get_future();
+    JobSystem::WorkStealingThreadPool pool(1);
+    pool.EnqueueWork([gate, &holding] {
+        holding.set_value();
+        gate.wait();
+    });
+
+    // No early return until Open: a held worker stops the pool from stopping.
+    EXPECT_EQ(held.wait_for(kTimeout), std::future_status::ready) << "the worker did not take the hold";
+    AssetRegistry registry;
+    EXPECT_TRUE(registry.Initialize(&pool));
+    std::future<AssetScanResult> scan = registry.ScanDirectoryAsync(root.Path(), true);
+    registry.Shutdown();
+    open.set_value();
+
+    ASSERT_EQ(scan.wait_for(kTimeout), std::future_status::ready);
+    const AssetScanResult result = scan.get();
+    EXPECT_EQ(result.Status, AssetScanStatus::Cancelled) << result.Error;
+    EXPECT_EQ(result.RegisteredCount, 0u);
 }

@@ -17,6 +17,7 @@
 #include "Rendering/Core/Device.h"
 #include "UIRgTestHarness.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "AssetCore/AssetEvents.h"
 
 #include <gtest/gtest.h>
@@ -76,6 +77,17 @@ static void SaveStyle(AssetManager& assets, const std::filesystem::path& path, c
     assets.Update();
 }
 
+UIElement* MountScreen(UIManager& ui, const UILayoutAsset& layout, const UIStyleAsset& style)
+{
+    auto screen = std::make_unique<UIElement>();
+    UIElement* raw = screen.get();
+    ui.GetRootElement()->AddChild(std::move(screen));
+    EXPECT_TRUE(ui.BindLayoutToSubtreeChildrenFromAsset(raw, layout));
+    EXPECT_TRUE(ui.AttachStyleToSubtreeFromAsset(raw, style));
+    ui.Update(0.0f, false);
+    return raw;
+}
+
 } // namespace
 
 // Basic smoke test: a UIStyle that imports another style should not crash ApplyStyleReload
@@ -102,8 +114,9 @@ TEST(UIHotReloadTests, ImportGraphTraversal_NoCrash)
 	std::filesystem::create_directories(assetRoot);
 
 	JobSystem::WorkStealingThreadPool pool(2);
+	FileSystem::FileReadQueue readQueue{pool};
 	AssetManager assets;
-	ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+	ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
 	// Create two styles: A imports B.
 	auto pathB = MakeTempCss("style_b.css", "#root { color: red; }\n");
@@ -165,8 +178,9 @@ TEST(UIHotReloadTests, AssetSaveReloadsStyleAndAppliesOnNextUpdate)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     // Create a style that controls root width.
     auto pathA = MakeTempCss("style_modified.css", "#root { width: 100px; height: 20px; }\n");
@@ -222,8 +236,9 @@ TEST_P(SharedStylesheetReloadTests, ManagersObserveOneCommitAndKeepCachedRulesAl
     };
     write("red");
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
     assets.WaitForStartupScan();
     ASSERT_TRUE(assets.GetRegistry().RegisterAsset(path));
     const GUID guid = assets.GetRegistry().GetAssetGUID(path);
@@ -315,8 +330,9 @@ TEST_P(StylesheetCascadeReloadTests, SnapshotAdoptionPreservesImportOrderAndDeta
     auto dev = MakeHeadlessDevice();
     ASSERT_NE(dev, nullptr);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(directory.Path, &pool));
+    ASSERT_TRUE(assets.Initialize(directory.Path, &readQueue));
     assets.WaitForStartupScan();
     const GUID leafGuid = assets.GetRegistry().GetAssetGUID(leafPath);
     const GUID themeGuid = assets.GetRegistry().GetAssetGUID(themePath);
@@ -434,8 +450,9 @@ TEST(UIHotReloadTests, ClosedPanelsDoNotAccumulateStylesheetSnapshotsWithoutStyl
     auto dev = MakeHeadlessDevice();
     ASSERT_NE(dev, nullptr);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(directory.Path, &pool));
+    ASSERT_TRUE(assets.Initialize(directory.Path, &readQueue));
     assets.WaitForStartupScan();
     const GUID styleGuid = assets.GetRegistry().GetAssetGUID(stylePath);
     ASSERT_FALSE(styleGuid.IsNull());
@@ -469,8 +486,9 @@ TEST(UIHotReloadTests, SharedGlobalImportsKeepTheirEstablishedSlots)
     auto dev = MakeHeadlessDevice();
     ASSERT_NE(dev, nullptr);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(directory.Path, &pool));
+    ASSERT_TRUE(assets.Initialize(directory.Path, &readQueue));
     assets.WaitForStartupScan();
     const auto load = [&](const std::filesystem::path& path)
     {
@@ -542,8 +560,9 @@ TEST(UIHotReloadTests, AssetReloadedEventAppliesStyleOnNextUpdate)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto pathA = MakeTempCss("style_reloaded.css", "#root { width: 110px; height: 20px; }\n");
     auto& reg = assets.GetRegistry();
@@ -600,8 +619,9 @@ TEST(UIHotReloadTests, ImportedLeaf_ModifiedUpdatesMountedSubtreeNextUpdate)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     // Create theme + imported tokens file.
     auto pathTokens = MakeTempCss("tokens_leaf.css", ":root { --ui_color_text: #E5E5E5; }\n");
@@ -696,9 +716,10 @@ TEST(UIHotReloadTests, ImportedLeaf_ModifiedStillPropagatesAfterProjectRebind)
     }
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
     ASSERT_TRUE(assets.Initialize(root / "ProjectA" / "Assets",
-                                  &pool,
+                                  &readQueue,
                                   root / "ProjectA" / "AssetDatabase.assetdb",
                                   root / "ProjectA" / ".Cache" / "AssetDatabase"));
 
@@ -806,8 +827,9 @@ TEST(UIHotReloadTests, AssetModifiedEventReloadsLayoutAndReconcilesOnNextUpdate)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     // Create a minimal layout with a Label whose inner text we can observe.
     auto pathLayout = MakeTempUxml("layout_modified.uxml",
@@ -908,8 +930,9 @@ TEST(UIHotReloadTests, TextureAssetReloadedEvictsBackgroundCache)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     // Use a placeholder GUID via path registration. The file does not need to
     // exist on disk for this test; we only need a stable registry entry whose
@@ -961,8 +984,9 @@ TEST(UIHotReloadTests, TextureAssetModifiedEvictsBackgroundCache)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto pngPath = assetRoot / "icon.png";
     {
@@ -1010,8 +1034,9 @@ TEST(UIHotReloadTests, FontAssetReloadedEvictsFontAtlasMapping)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto fontPath = assetRoot / "TestFont.ttf";
     {
@@ -1062,8 +1087,9 @@ TEST(UIHotReloadTests, LateLoadingImportRebuildsImporterCascade)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     // Theme @imports tokens. Create both files up front; we'll simulate the
     // "leaf was missing" case by emitting AssetLoaded for the leaf AFTER the
@@ -1150,8 +1176,9 @@ TEST(UIHotReloadTests, FoldoutExpandedSurvivesLayoutReload)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto pathLayout = MakeTempUxml("foldout_layout.uxml",
                                    "<UIElement id=\"root\">\n"
@@ -1214,8 +1241,9 @@ TEST(UIHotReloadTests, AccordionItemExpandedSurvivesLayoutReload)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto pathLayout = MakeTempUxml("accord_layout.uxml",
                                    "<UIElement id=\"root\">\n"
@@ -1275,8 +1303,9 @@ TEST(UIHotReloadTests, TextFieldValueSurvivesLayoutReload)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto pathLayout = MakeTempUxml("tf_layout.uxml",
                                    "<UIElement id=\"root\">\n"
@@ -1380,8 +1409,9 @@ TEST(UIHotReloadTests, ReconcileReplacesWhenOnlyTheTagDiffers)
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_tag_identity_replace_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto path = MakeTagIdentityUxml("tag_identity_replace.uxml",
                                     "<UIElement id=\"root\">\n"
@@ -1444,8 +1474,9 @@ TEST(UIHotReloadTests, ReconcilePreservesAnElementWhoseTagIsUnchanged)
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_tag_identity_preserve_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     // An UNREGISTERED tag: the case an orphaned element is in once its factory has gone
     // away. It must reconcile against itself and keep its children, not be rebuilt.
@@ -1521,8 +1552,9 @@ TEST(UIHotReloadTests, ReconcileAnnouncesToTheBoundTargetAfterReplacingElements)
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_reconcile_event_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     const auto pathA = MakeTagIdentityUxml("reconcile_event_a.uxml",
                                            "<UIElement id=\"root\">\n"
@@ -1641,8 +1673,9 @@ TEST(UIHotReloadTests, ChildrenBindingGivesTheTargetTheLayoutRootId)
     auto assetRoot = std::filesystem::temp_directory_path() / "ui_children_binding_root_id_assets";
     std::filesystem::create_directories(assetRoot);
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     const auto pathWithId = MakeTagIdentityUxml("root_id_with_id.uxml",
                                                 "<UIElement id=\"build-hud\" class=\"build-hud\">\n"
@@ -1716,8 +1749,9 @@ TEST(UIHotReloadTests, MidWriteSaveNeverCostsTheSubtreeItsStyle)
     std::filesystem::create_directories(assetRoot);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(assetRoot, &pool));
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
 
     auto path = MakeTempCss("style_midwrite.css", ".panel { width: 100px; height: 20px; }\n");
     auto& reg = assets.GetRegistry();
@@ -1793,9 +1827,10 @@ TEST(UIHotReloadTests, ControlOwnedStylesResistProjectShadowing)
     for (bool mounted : {false, true})
     {
         JobSystem::WorkStealingThreadPool pool(2);
+        FileSystem::FileReadQueue readQueue{pool};
         AssetManager assets;
         const auto state = root / (mounted ? "mounted" : "standalone");
-        ASSERT_TRUE(assets.Initialize(root / "project", &pool, state / "assets.assetdb", state / "cache"));
+        ASSERT_TRUE(assets.Initialize(root / "project", &readQueue, state / "assets.assetdb", state / "cache"));
         if (mounted)
         {
             AssetSourceDesc source{};
@@ -1858,8 +1893,9 @@ TEST(UIHotReloadTests, ControlSheetLosesEqualSpecificityTieToHostSheetAcrossRelo
     std::ofstream(controlPath) << ".probe { width: 50px; height: 10px; }\n";
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root.Path / "project", &pool, root.Path / "state/assets.assetdb",
+    ASSERT_TRUE(assets.Initialize(root.Path / "project", &readQueue, root.Path / "state/assets.assetdb",
                                   root.Path / "state/cache"));
     AssetSourceDesc editorSource{};
     editorSource.Alias = std::string(kAssetSourceAliasEditor);
@@ -1905,4 +1941,129 @@ TEST(UIHotReloadTests, ControlSheetLosesEqualSpecificityTieToHostSheetAcrossRelo
     DriveUiRender(ui, rg);
     EXPECT_NEAR(probeRaw->GetLayoutHeight(), 30.0f, 1.0f) << "the rebuilt control sheet does not style the element";
     EXPECT_NEAR(probeRaw->GetLayoutWidth(), 120.0f, 1.0f) << "the rebuilt control sheet won a tie against the host sheet";
+}
+
+namespace GameEngine
+{
+struct UIHotReloadTestAccess
+{
+    static size_t LayoutBindingCount(const UIManager& ui)
+    {
+        return ui.m_HotReload ? ui.m_HotReload->m_LayoutBindings.size() : 0u;
+    }
+
+    static size_t StyleBindingCount(const UIManager& ui)
+    {
+        return ui.m_HotReload ? ui.m_HotReload->m_StyleBindings.size() : 0u;
+    }
+
+    static size_t AppliedRootClassCount(const UIManager& ui)
+    {
+        if (!ui.m_HotReload)
+            return 0u;
+        size_t total = 0u;
+        for (const auto& binding : ui.m_HotReload->m_LayoutBindings)
+            total += binding.appliedRootClasses.size();
+        return total;
+    }
+};
+} // namespace GameEngine
+
+// Repeated menu-to-mission screen swaps leave UIHotReload with only live screens'
+// bindings and root classes, while a live detached panel keeps its binding.
+TEST(UIHotReloadTests, ClosedScreensLeaveNoLayoutBindingsOrRootAttributesBehind)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "No device";
+    UIRegistration::RegisterBuiltInControls();
+
+    TemporaryStyleDirectory directory;
+    const auto menuLayoutPath = directory.Path / "menu.uxml";
+    const auto missionLayoutPath = directory.Path / "mission.uxml";
+    const auto menuStylePath = directory.Path / "menu.css";
+    const auto missionStylePath = directory.Path / "mission.css";
+    std::ofstream(menuLayoutPath) << "<UIElement id=\"menu-root\" class=\"menu-screen fullscreen-menu\">\n"
+                                  << "  <UIElement id=\"menu-play\"/>\n"
+                                  << "</UIElement>\n";
+    std::ofstream(missionLayoutPath) << "<UIElement id=\"mission-root\" class=\"mission-hud combat-overlay\">\n"
+                                     << "  <UIElement id=\"mission-bar\"/>\n"
+                                     << "</UIElement>\n";
+    std::ofstream(menuStylePath) << ".menu-screen { width: 100px; }\n";
+    std::ofstream(missionStylePath) << ".mission-hud { width: 200px; }\n";
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(directory.Path, &readQueue));
+    assets.WaitForStartupScan();
+
+    auto& reg = assets.GetRegistry();
+    const GUID menuLayoutGuid = reg.GetAssetGUID(menuLayoutPath);
+    const GUID missionLayoutGuid = reg.GetAssetGUID(missionLayoutPath);
+    const GUID menuStyleGuid = reg.GetAssetGUID(menuStylePath);
+    const GUID missionStyleGuid = reg.GetAssetGUID(missionStylePath);
+    ASSERT_FALSE(menuLayoutGuid.IsNull());
+    ASSERT_FALSE(missionLayoutGuid.IsNull());
+    ASSERT_FALSE(menuStyleGuid.IsNull());
+    ASSERT_FALSE(missionStyleGuid.IsNull());
+
+    auto menuLayoutAsset = assets.LoadAssetAsync(menuLayoutGuid, AssetLoadPriority::Normal).get();
+    auto missionLayoutAsset = assets.LoadAssetAsync(missionLayoutGuid, AssetLoadPriority::Normal).get();
+    auto menuStyleAsset = assets.LoadAssetAsync(menuStyleGuid, AssetLoadPriority::Normal).get();
+    auto missionStyleAsset = assets.LoadAssetAsync(missionStyleGuid, AssetLoadPriority::Normal).get();
+    auto* menuLayout = dynamic_cast<UILayoutAsset*>(menuLayoutAsset.get());
+    auto* missionLayout = dynamic_cast<UILayoutAsset*>(missionLayoutAsset.get());
+    auto* menuStyle = dynamic_cast<UIStyleAsset*>(menuStyleAsset.get());
+    auto* missionStyle = dynamic_cast<UIStyleAsset*>(missionStyleAsset.get());
+    ASSERT_NE(menuLayout, nullptr);
+    ASSERT_NE(missionLayout, nullptr);
+    ASSERT_NE(menuStyle, nullptr);
+    ASSERT_NE(missionStyle, nullptr);
+
+    UIManager ui(dev.get(), &assets);
+    ui.SetRoot(std::make_unique<UIElement>());
+
+    // Keep one live detached panel across the rounds to verify WeakRef pruning does not
+    // drop bindings for detached-but-alive dock panels.
+    auto detachedPanel = std::make_unique<UIElement>();
+    ASSERT_TRUE(ui.BindLayoutToSubtreeChildrenFromAsset(detachedPanel.get(), *menuLayout));
+
+    UIElement* menu = MountScreen(ui, *menuLayout, *menuStyle);
+    const size_t baselineLayouts = GameEngine::UIHotReloadTestAccess::LayoutBindingCount(ui);
+    const size_t baselineStyles = GameEngine::UIHotReloadTestAccess::StyleBindingCount(ui);
+    const size_t baselineClasses = GameEngine::UIHotReloadTestAccess::AppliedRootClassCount(ui);
+    ASSERT_EQ(baselineLayouts, 2u); // detachedPanel + live menu
+    ASSERT_EQ(baselineStyles, 1u);
+    ASSERT_EQ(baselineClasses, 4u); // 2 classes on detachedPanel + 2 on menu
+
+    for (int round = 0; round < 5; ++round)
+    {
+        // Mount the mission screens before closing the menu (and mount the returning menu
+        // before closing the mission) so the allocator does not immediately hand back the
+        // dead screen's heap address, matching a real scene transition.
+        UIElement* missionHud = MountScreen(ui, *missionLayout, *missionStyle);
+        UIElement* missionOverlay = MountScreen(ui, *missionLayout, *missionStyle);
+        ui.GetRootElement()->RemoveChild(menu);
+        ui.Update(0.0f, false);
+
+        menu = MountScreen(ui, *menuLayout, *menuStyle);
+        ui.GetRootElement()->RemoveChild(missionHud);
+        ui.GetRootElement()->RemoveChild(missionOverlay);
+        ui.Update(0.0f, false);
+    }
+
+    EXPECT_EQ(GameEngine::UIHotReloadTestAccess::LayoutBindingCount(ui), baselineLayouts)
+        << "closed screens left dead layout bindings in UIHotReload";
+    EXPECT_EQ(GameEngine::UIHotReloadTestAccess::StyleBindingCount(ui), baselineStyles)
+        << "closed screens left dead style bindings in UIHotReload";
+    EXPECT_EQ(GameEngine::UIHotReloadTestAccess::AppliedRootClassCount(ui), baselineClasses)
+        << "closed screens left applied root class entries behind";
+
+    // Closing the final live screen leaves only the live detached panel's binding.
+    ui.GetRootElement()->RemoveChild(menu);
+    ui.Update(0.0f, false);
+    EXPECT_EQ(GameEngine::UIHotReloadTestAccess::LayoutBindingCount(ui), 1u);
+    EXPECT_EQ(GameEngine::UIHotReloadTestAccess::StyleBindingCount(ui), 0u);
+    EXPECT_EQ(GameEngine::UIHotReloadTestAccess::AppliedRootClassCount(ui), 2u);
 }

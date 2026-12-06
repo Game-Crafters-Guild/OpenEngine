@@ -2,13 +2,15 @@
 // engine's own memory (design: workbench designs/web/web-api.md 3.4). One ge_query_next_chunk
 // call serves a chunk of entities; the page reads and writes their fields as typed arrays.
 
-import type { ComponentType, Entity, FloatColumn, Query, QueryChunk } from '../opengine.js';
+import type { ComponentType, DoubleColumn, Entity, FloatColumn, Query, QueryChunk } from '../opengine.js';
 import { kOk, type EntityId, type FieldKind } from './abi.js';
 import type { Bridge } from './bridge.js';
 import { OpenEngineError } from './errors.js';
-import type { ComponentInfo } from './reflection.js';
+import type { ComponentInfo, FieldInfo } from './reflection.js';
 
 const kFloatKinds = new Set<FieldKind>(['Float', 'Vec2', 'Vec3', 'Vec4', 'Quat', 'Color', 'Mat4']);
+// A WorldPosition is three doubles, so it reads as a double column too.
+const kDoubleKinds = new Set<FieldKind>(['Double', 'WorldPosition']);
 /** The most components one query takes (the module's limit, ge_query_begin). */
 export const kMaxQueryColumns = 16;
 /** Bytes of the block a query's calls use: type ids, strides, column addresses, the count. */
@@ -109,30 +111,55 @@ class ChunkImpl implements QueryChunk {
             throw new OpenEngineError('InvalidArgument', `chunk.entity takes 0 to ${this.count - 1}; got ${String(index)}.`);
         }
         const heap = this.m_Owner.bridge.abi.HEAPU8;
-        return this.m_Owner.entityFor(new Uint32Array(heap.buffer, this.m_Addresses[0], this.count)[index]);
+        return this.m_Owner.entityFor(new BigUint64Array(heap.buffer, this.m_Addresses[0], this.count)[index]);
     }
 
     floats(component: ComponentType, fieldName: string): FloatColumn {
-        const at = this.m_Columns.findIndex((c) => c.info.name === component.name);
-        if (at < 0) {
-            const names = this.m_Columns.map((c) => c.info.name).join(', ');
-            throw new OpenEngineError('InvalidArgument', `This query's components are ${names}; ${component.name} is not one of them.`);
-        }
-        const { info, write, stride } = this.m_Columns[at];
-        const field = this.m_Owner.bridge.reflection.field(info, fieldName);
+        const { info, write, stride, field, address } = this.column(component, fieldName);
         if (!kFloatKinds.has(field.kind)) {
+            const instead = kDoubleKinds.has(field.kind) ? `Use chunk.doubles(${info.name}, '${field.jsName}')` : `Use entity.get(${info.name})`;
             throw new OpenEngineError('InvalidArgument',
-                `chunk.floats reads float fields; ${info.name}.${field.jsName} is ${field.kind}. Use entity.get(${info.name}) for it.`);
+                `chunk.floats reads float fields; ${info.name}.${field.jsName} is ${field.kind}. ${instead} for it.`);
         }
         if (stride % 4 !== 0 || field.offset % 4 !== 0) {
             throw new OpenEngineError('InvalidArgument', `${info.name} is not laid out in whole floats; use entity.get(${info.name}) for it.`);
         }
         const heap = this.m_Owner.bridge.abi.HEAPU8;
-        const address = this.m_Addresses[1 + at];
         const bytes = this.count * stride;
         const values = write
             ? new Float32Array(heap.buffer, address, bytes / 4)
             : new Float32Array(heap.buffer.slice(address, address + bytes));
         return { values, offset: field.offset / 4, stride: stride / 4 };
+    }
+
+    doubles(component: ComponentType, fieldName: string): DoubleColumn {
+        const { info, write, stride, field, address } = this.column(component, fieldName);
+        if (!kDoubleKinds.has(field.kind)) {
+            const instead = kFloatKinds.has(field.kind) ? `Use chunk.floats(${info.name}, '${field.jsName}')` : `Use entity.get(${info.name})`;
+            throw new OpenEngineError('InvalidArgument',
+                `chunk.doubles reads double fields; ${info.name}.${field.jsName} is ${field.kind}. ${instead} for it.`);
+        }
+        // A Float64Array over the engine's memory needs an address on an 8-byte boundary.
+        if (stride % 8 !== 0 || field.offset % 8 !== 0 || (write && address % 8 !== 0)) {
+            throw new OpenEngineError('InvalidArgument', `${info.name} is not laid out in whole doubles; use entity.get(${info.name}) for it.`);
+        }
+        const heap = this.m_Owner.bridge.abi.HEAPU8;
+        const bytes = this.count * stride;
+        const values = write
+            ? new Float64Array(heap.buffer, address, bytes / 8)
+            : new Float64Array(heap.buffer.slice(address, address + bytes));
+        return { values, offset: field.offset / 8, stride: stride / 8 };
+    }
+
+    /** The query's column for `component`, the reflected field and the column's address in this chunk. */
+    private column(component: ComponentType, fieldName: string): Column & { field: FieldInfo; address: number } {
+        const at = this.m_Columns.findIndex((c) => c.info.name === component.name);
+        if (at < 0) {
+            const names = this.m_Columns.map((c) => c.info.name).join(', ');
+            throw new OpenEngineError('InvalidArgument', `This query's components are ${names}; ${component.name} is not one of them.`);
+        }
+        const column = this.m_Columns[at];
+        const field = this.m_Owner.bridge.reflection.field(column.info, fieldName);
+        return { ...column, field, address: this.m_Addresses[1 + at] };
     }
 }

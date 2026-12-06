@@ -77,8 +77,8 @@ Transform.scale = (1.2, 0.02, 1.2)
 ; ---- Target character -----------------------------------------------------
 ; Set the model and the Animator clip. The first time the clip plays, the
 ; auto-bootstrap:
-;   1. imports <yourMesh>.humanoidrig.json (T-pose bind -> identity retarget pose)
-;   2. imports <yourClip>.humanoidrig.json (T-pose bind -> identity)
+;   1. takes the rig that your mesh's model keeps (T-pose bind -> identity retarget pose)
+;   2. takes the rig that your clip's model keeps (T-pose bind -> identity)
 ;   3. loads or creates <Source>_to_<Target>.retargetmap.json next to the model
 ;   4. adds a HumanoidRetargeterComponent that uses it
 

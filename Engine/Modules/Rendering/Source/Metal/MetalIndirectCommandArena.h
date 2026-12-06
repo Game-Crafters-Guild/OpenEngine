@@ -49,15 +49,17 @@ class MetalIndirectCommandArena
     MetalIndirectCommandArena(const MetalIndirectCommandArena&) = delete;
     MetalIndirectCommandArena& operator=(const MetalIndirectCommandArena&) = delete;
 
-    // Between one and `count` consecutive commands in one page: what is left
-    // of the current page, else a new or reused page. Grows the arena when
-    // needed.
+    // Between one and `count` consecutive commands in one page: what is left of the current page, else a new
+    // or reused page. Grows the arena when needed. After Metal refuses a page, no new page of that kind is
+    // tried until ReuseCommands or Reset.
     CommandRange AllocateCommands(uint32_t count);
-    // Makes every command page free again for the next pass.
+    // Makes every command page free again for the next pass and clears both
+    // refusals.
     void ReuseCommands();
-    // `bytes` of 16-byte-aligned shared memory; grows the arena when needed.
+    // `bytes` of 16-byte-aligned shared memory; grows the arena as
+    // AllocateCommands does.
     UploadRange AllocateUpload(size_t bytes);
-    // Frees everything; the GPU no longer reads the arena.
+    // Makes every page free again for reuse. Call it only after the GPU finishes with the arena.
     void Reset();
 
   private:
@@ -78,6 +80,9 @@ class MetalIndirectCommandArena
     size_t m_CurrentCommandPage = 0;
     std::vector<UploadPage> m_UploadPages;
     size_t m_CurrentUploadPage = 0;
+    // Metal refused a page of this kind in this pass: no new one is tried.
+    bool m_CommandPageRefused = false;
+    bool m_UploadPageRefused = false;
 };
 
 } // namespace Rendering

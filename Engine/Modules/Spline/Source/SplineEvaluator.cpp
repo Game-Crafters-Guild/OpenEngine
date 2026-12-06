@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace GameEngine::Spline
 {
@@ -83,7 +84,7 @@ V3 EvaluateSegment(const SplineData& spline, uint32 segIndex, float32 t)
     switch (spline.Type)
     {
     case SplineType::Linear:
-        return p1 + (p2 - p1) * t;
+        return Mathematics::Lerp(p1, p2, t);
 
     case SplineType::CubicBezier:
         return Math::CubicBezier(p0, p1, p2, p3, t);
@@ -101,38 +102,25 @@ V3 EvaluateSegmentTangent(const SplineData& spline, uint32 segIndex, float32 t)
     V3 p0, p1, p2, p3;
     GetSegmentPoints(spline, segIndex, p0, p1, p2, p3);
 
-    V3 tangent;
-    switch (spline.Type)
+    if (spline.Type == SplineType::CubicBezier)
     {
-    case SplineType::Linear:
-        tangent = p2 - p1;
-        break;
-
-    case SplineType::CubicBezier:
-        tangent = Math::CubicBezierTangent(p0, p1, p2, p3, t);
-        break;
-
-    case SplineType::CatmullRom:
-    default:
-        tangent = Math::CatmullRomTangent(p0, p1, p2, p3, t);
-        break;
+        if (const std::optional<V3> direction = Math::CubicBezierDirection(p0, p1, p2, p3, t))
+            return *direction;
+        return V3{0.0f, 0.0f, 1.0f};
     }
 
-    // Coincident consecutive points (a double-added point) and zero Bezier
-    // handles at an exact segment end give a zero raw tangent; the threshold
-    // term catches those, and catches NaN with them because NaN compares false
-    // against every bound. The finite term is what catches the other half:
-    // garbage control points whose squared length is infinite pass a threshold
-    // test honestly, and glm::normalize is unguarded, so they would come back
-    // as NaN where a component was infinite and as a zero vector where finite
-    // components merely overflowed when squared. The evaluator is stateless —
-    // there is no previous frame's tangent to reuse — so fall back to the
-    // engine's canonical +Z forward.
-    const float32 tangentLenSq = V3::Dot(tangent, tangent);
-    if (!std::isfinite(tangentLenSq) || tangentLenSq < kMinTangentLengthSq)
-        return V3{0.0f, 0.0f, 1.0f};
+    const V3 tangent = (spline.Type == SplineType::Linear)
+        ? (p2 - p1)
+        : Math::CatmullRomTangent(p0, p1, p2, p3, t);
 
-    return tangent.Normalize();
+    // Reject non-finite or vanishing squared lengths before normalizing:
+    // overflowing finite coordinates square to infinity and normalize to zero.
+    const float32 tangentLenSq = V3::Dot(tangent, tangent);
+    if (std::isfinite(tangentLenSq) && tangentLenSq >= kMinTangentLengthSq)
+        return tangent.Normalize();
+
+    // Coincident points or non-finite inputs have no curve direction: fall back to +Z.
+    return V3{0.0f, 0.0f, 1.0f};
 }
 
 // Interpolate radius between two points.
@@ -160,7 +148,7 @@ V3 LerpRotation(const SplineData& spline, uint32 segIndex, float32 t)
     const uint32 n = static_cast<uint32>(pts.size());
     uint32 i0 = segIndex;
     uint32 i1 = spline.IsEffectivelyClosed() ? ((segIndex + 1) % n) : std::min(segIndex + 1, n - 1);
-    return pts[i0].Rotation + (pts[i1].Rotation - pts[i0].Rotation) * t;
+    return Mathematics::Lerp(pts[i0].Rotation, pts[i1].Rotation, t);
 }
 
 V3 LerpScale(const SplineData& spline, uint32 segIndex, float32 t)
@@ -169,7 +157,7 @@ V3 LerpScale(const SplineData& spline, uint32 segIndex, float32 t)
     const uint32 n = static_cast<uint32>(pts.size());
     uint32 i0 = segIndex;
     uint32 i1 = spline.IsEffectivelyClosed() ? ((segIndex + 1) % n) : std::min(segIndex + 1, n - 1);
-    return pts[i0].Scale + (pts[i1].Scale - pts[i0].Scale) * t;
+    return Mathematics::Lerp(pts[i0].Scale, pts[i1].Scale, t);
 }
 
 // Build an oriented frame from a forward direction and roll. `forward` must be

@@ -15,7 +15,7 @@ Every shader source the pack's program index names that a third-party port cover
 editor ship, and the port table's shipped marks agree with the index.
 
     python3 Tools/Web/engine_pack.py --out C:/scratch/opengine-core.gepak --build-tree build/vs2026-x64-local
-    python3 Tools/Web/test_engine_pack.py --pack C:/scratch/opengine-core.gepak
+    python3 Tools/Web/test_engine_pack.py --pack C:/scratch/opengine-core.gepak --build-tree build/vs2026-x64-local
 
 `--program-index <cache>/program-index.bin` checks only the notices of a cooked cache that is
 not in a pack (the web editor's). The index names a source as `engine/<path>` (the engine
@@ -36,15 +36,17 @@ import json
 import re
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from typing import NamedTuple
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_web_package  # noqa: E402
 import builtin_shader_cook  # noqa: E402
 import engine_pack  # noqa: E402
-import gepak  # noqa: E402
+import content_archive  # noqa: E402
 import test_build_web_package as ports  # noqa: E402
 
 
@@ -100,7 +102,20 @@ def ShaderPkgChunk(package: bytes, name: str) -> bytes | None:
 kPrivateTextureTransformRows = re.compile(r"\bvar \w+: array<vec4<f32>, 8>;")
 
 
-def PrivateTextureTransformCopies(entries: list[gepak.PackEntry]) -> list[str]:
+class PackedFile(NamedTuple):
+    Path: str
+    Data: bytes
+
+
+def PackedFiles(archiveTool: Path, pack: Path) -> list[PackedFile]:
+    """Every file of `pack`, read through the archive's reader."""
+    with tempfile.TemporaryDirectory(prefix="test_engine_pack_") as scratch:
+        content_archive.Unpack(archiveTool, pack, Path(scratch))
+        return [PackedFile(path, (Path(scratch) / path).read_bytes())
+                for path in content_archive.Paths(archiveTool, pack)]
+
+
+def PrivateTextureTransformCopies(entries: list[PackedFile]) -> list[str]:
     """The cooked variants whose fragment stage copies texture transform rows per pixel, one message each."""
     problems = []
     for entry in entries:
@@ -113,7 +128,7 @@ def PrivateTextureTransformCopies(entries: list[gepak.PackEntry]) -> list[str]:
     return problems
 
 
-def MissingRenderScaleCrossing(entries: list[gepak.PackEntry]) -> list[str]:
+def MissingRenderScaleCrossing(entries: list[PackedFile]) -> list[str]:
     """The pipeline lacks the pass a camera's render scale crosses back to the display through."""
     pipeline = next((entry for entry in entries if entry.Path == engine_pack.kPipeline.as_posix()), None)
     if pipeline is None:
@@ -127,7 +142,7 @@ def MissingRenderScaleCrossing(entries: list[gepak.PackEntry]) -> list[str]:
 
 kProgramIndexPath = ".workspace/.Cache/Shaders/program-index.bin"
 # kShaderProgramIndexVersion (ShaderProgramIndex.h): the layout ProgramIndexSources reads.
-kProgramIndexVersion = 3
+kProgramIndexVersion = 4
 
 
 def ProgramIndexSources(index: bytes) -> list[str]:
@@ -136,7 +151,7 @@ def ProgramIndexSources(index: bytes) -> list[str]:
     if magic != b"GEPRGIDX" or version != kProgramIndexVersion:
         raise ValueError(f"not a version {kProgramIndexVersion} program index (magic {magic!r}, version "
                          f"{version}): read the layout ShaderProgramIndex.cpp writes")
-    offset = 16 + inputsLength
+    offset = 16 + inputsLength + 1  # the compile inputs, then the cook's device shader inputs (one byte)
     (count,) = struct.unpack_from("<Q", index, offset)
     offset += 8
     identities = []
@@ -197,7 +212,7 @@ def ProgramIndexFixture(identities: list[str], version: int = kProgramIndexVersi
     def String(text: str) -> bytes:
         return struct.pack("<I", len(text)) + text.encode("utf-8")
     sources = b"".join(String(identity) + struct.pack("<Q", 0) for identity in identities)
-    return (b"GEPRGIDX" + struct.pack("<I", version) + String("inputs") + struct.pack("<Q", len(identities))
+    return (b"GEPRGIDX" + struct.pack("<I", version) + String("inputs") + b"\x00" + struct.pack("<Q", len(identities))
             + sources + struct.pack("<Q", 0))
 
 
@@ -257,6 +272,8 @@ def main() -> int:
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--pack", type=Path, help="a built opengine-core.gepak")
     inputs.add_argument("--program-index", type=Path, help="a cooked cache's program-index.bin")
+    parser.add_argument("--build-tree", type=Path,
+                        help="with --pack: the desktop build whose ContentArchiveTool reads the pack")
     parser.add_argument("--source-root", type=SourceRoot, action="append", default=[], metavar="ALIAS=DIR",
                         help="the repository folder a source alias of the index names")
     args, remaining = parser.parse_known_args()
@@ -283,7 +300,13 @@ def main() -> int:
     if len(layout) < 10 or not any(required for _, required in layout):
         print(f"FAIL: engine_pack.py's docstring layout did not parse ({len(layout)} patterns)")
         return 1
-    entries = gepak.Unpack(args.pack.read_bytes())
+    if args.build_tree is None:
+        parser.error("--pack needs --build-tree: its ContentArchiveTool reads the pack")
+    try:
+        entries = PackedFiles(content_archive.FindTool(args.build_tree, "ContentArchiveTool"), args.pack)
+    except content_archive.ContentArchiveError as error:
+        print(f"FAIL: {error}")
+        return 1
     paths = sorted(entry.Path for entry in entries)
     problems = (CheckPack(paths, layout) + MissingPackages(paths) + PrivateTextureTransformCopies(entries)
                 + MissingRenderScaleCrossing(entries))

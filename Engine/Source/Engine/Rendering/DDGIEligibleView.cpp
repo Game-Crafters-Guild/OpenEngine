@@ -1,5 +1,6 @@
 #include "Engine/Rendering/DDGIEligibleView.h"
 
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ViewRegistry.h"
 
 #include <algorithm>
@@ -15,7 +16,7 @@ constexpr float kFollowMotionEpsilonSq = 1.0e-7f;
 
 bool IsDDGIEligibleView(const Rendering::ViewDesc& view, uint64 worldId)
 {
-    if (view.cameraId == 0 || view.ActiveRenderLayerMask() == Rendering::RenderLayerMask::None())
+    if (!view.DrawsWorld())
         return false;
     if (view.purpose != Rendering::ViewPurpose::Game && view.purpose != Rendering::ViewPurpose::EditorScene)
         return false;
@@ -41,7 +42,8 @@ bool DDGIFollowCameraTracker::Update(const ViewRegistry& views, uint64 worldId,
         if (cam == nullptr)
             continue;
 
-        const Mathematics::Vector3 pos(cam->cameraPos.x, cam->cameraPos.y, cam->cameraPos.z);
+        // The stored eye rounded once to fp32 in world meters, the bits of cameraPos.
+        const Mathematics::Vector3 pos = CameraEye(*cam) - Mathematics::WorldPosition{};
         const bool isGame = view.purpose == Rendering::ViewPurpose::Game;
         if (!found || (isGame && !foundIsGame))
         {

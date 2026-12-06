@@ -3,6 +3,7 @@
 #include "Editor/Settings/SettingsStore.h"
 #include "Engine/UI/FontResolver.h"
 #include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIStyle.h"
 #include "UI/UIManager.h"
@@ -141,17 +142,6 @@ static std::string TrimAscii(std::string_view s)
     return std::string(s.substr(b, e - b));
 }
 
-static std::string StripQuotesFamily(std::string t)
-{
-    t = TrimAscii(t);
-    if (t.size() >= 2)
-    {
-        if ((t.front() == '"' && t.back() == '"') || (t.front() == '\'' && t.back() == '\''))
-            return TrimAscii(std::string_view(t).substr(1, t.size() - 2));
-    }
-    return t;
-}
-
 static std::vector<std::string> SplitFontFamilyCss(const std::string& css)
 {
     std::vector<std::string> out;
@@ -210,7 +200,7 @@ static std::optional<std::string> FirstConcreteFamilyForProbe(const std::string&
 {
     for (const std::string& rawTok : SplitFontFamilyCss(cssStack))
     {
-        const std::string display = StripQuotesFamily(rawTok);
+        const std::string display(UnquotedTextView(rawTok));
         const std::string norm = GameEngine::Engine::UI::FontFamilyIndex::NormalizeKey(display);
         if (IsSkippableFamilyTokenKey(norm))
             continue;
@@ -276,7 +266,7 @@ std::vector<std::string> GetScriptFontFamilyStack(const std::string& scriptFontP
 
     std::vector<std::string> families;
     for (const std::string& token : SplitFontFamilyCss(css))
-        families.push_back(StripQuotesFamily(token));
+        families.emplace_back(UnquotedTextView(token));
     return families;
 }
 

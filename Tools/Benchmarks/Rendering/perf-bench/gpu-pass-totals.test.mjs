@@ -36,6 +36,17 @@ test('group totals average over the window and never exceed the distinct total',
     assert.ok(culling <= meanDistinct);
 });
 
+test('a pass that runs in some samples adds 0 ms for the samples without it', () => {
+    // Ten samples; the pass runs in one of them for 5 ms. A sample whose profiler
+    // read failed carries no GPU frame and is not part of the window.
+    const samples = [sample([pass('GPUCulling.A', 5.0, false, true)], 5.0)];
+    for (let i = 0; i < 9; ++i) samples.push(sample([], 0));
+    samples.push({ gpu: { error: 'profiler not armed' } });
+    const means = reducePassTimings(samples);
+    assert.equal(groupGpuMs(means, 'GPUCulling.'), 0.5);
+    assert.equal(means.find(p => p.name === 'GPUCulling.A').gpuSpanMs, 0.5);
+});
+
 test('an encoder shared across two groups is charged to its counted pass only', () => {
     const samples = [
         sample([pass('GPUCulling.Last', 0.4, true, true), pass('GPUDrawStream.First', 0.4, true, false)], 0.4),

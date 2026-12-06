@@ -1,5 +1,5 @@
 #include "Panels/Script/ScriptErrorsPanel.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "Core/Engine.h"
 #include "Editor/EditorPaths.h"

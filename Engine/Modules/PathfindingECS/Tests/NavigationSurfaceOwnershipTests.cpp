@@ -420,7 +420,7 @@ TEST_F(NavigationSurfaceOwnershipTest, MovementBeforeRebakeDoesNotExpireForeignR
     const auto unrelated = RecreateService(Handle(*world->GetComponent<Surface>(entity)));
     auto* sentinel = NavigationService::Get().GetGridMap(unrelated);
     ASSERT_NE(sentinel, nullptr);
-    sentinel->ReserveCell(4, 5, 117, .5f);
+    sentinel->ReserveCell(4, 5, 117, Pathfinding::CellStamp::Lookahead, 0.0f, .5f);
     NavigationMovementSystem movement;
     movement.Update(*world, 1);
     EXPECT_EQ(sentinel->GetCellReservation(4, 5).AgentId, 117u);
@@ -432,7 +432,7 @@ TEST_F(NavigationSurfaceOwnershipTest, MovementStillExpiresCurrentOwnerReservati
     const auto entity = Make(*world);
     auto* map = ResolveNavigationSurfaceGrid(*world, *world->GetComponent<Surface>(entity));
     ASSERT_NE(map, nullptr);
-    map->ReserveCell(4, 5, 117, .5f);
+    map->ReserveCell(4, 5, 117, Pathfinding::CellStamp::Lookahead, 0.0f, .5f);
     NavigationMovementSystem movement;
     movement.Update(*world, 1);
     EXPECT_EQ(map->GetCellReservation(4, 5).AgentId, 0u);

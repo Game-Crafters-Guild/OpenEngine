@@ -6,6 +6,7 @@
 #include "Mathematics/MulAdd.h"
 #include "Mathematics/Matrix3x3.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/WorldPosition.h"
@@ -35,9 +36,10 @@ struct Transform
     // Structure, not a feature: an entity's placement has no off state.
     static constexpr bool NotToggleable = true;
 
-    // Meters, relative to the parent. The bottom row is always 0, 0, 0, 1.
+    // The bottom row of the affine matrix is always 0, 0, 0, 1.
+    // @ge-tooltip Meters, relative to the parent.
     Mathematics::WorldPosition Position;
-    // Rotation times scale, column-major.
+    // @ge-tooltip Rotation times scale, nine floats, column-major.
     Mathematics::Matrix3x3 Basis;
     // Zero, so a byte compare of two transforms compares defined bytes.
     uint32 Padding = 0u;  // @ge-hidden
@@ -54,15 +56,12 @@ struct Transform
         return transform;
     }
 
-    /// The transform of an affine 4x4 matrix: its 3x3 and its translation, which widens exactly.
-    /// A projective matrix (a bottom row more than 1e-5 from 0, 0, 0, 1) asserts: apply a projection after the transform.
+    /// The transform of an affine 4x4 matrix: its 3x3 and its translation, which widens exactly. A projective matrix
+    /// (Mathematics::HasAffineBottomRow is false) asserts: apply a projection after the transform. Other values are
+    /// copied as they are, so a caller that takes the matrix from a script checks Mathematics::IsAffine first.
     static Transform FromMatrix4x4(const Mathematics::Matrix4x4& matrix)
     {
-        // A matrix read from a file carries rounding. C# Transform.FromMatrix4x4 uses the same value.
-        constexpr float kAffineTolerance = 1e-5f;
-        [[maybe_unused]] const bool affine = std::abs(matrix[0][3]) <= kAffineTolerance && std::abs(matrix[1][3]) <= kAffineTolerance &&
-                                             std::abs(matrix[2][3]) <= kAffineTolerance && std::abs(matrix[3][3] - 1.0f) <= kAffineTolerance;
-        assert(affine && "Transform::FromMatrix4x4 takes an affine matrix: its bottom row is not 0, 0, 0, 1. Build the transform with FromTRS, or apply the projection after the transform.");
+        assert(Mathematics::HasAffineBottomRow(matrix) && "Transform::FromMatrix4x4 takes an affine matrix: its bottom row is not 0, 0, 0, 1. Build the transform with FromTRS, or apply the projection after the transform.");
         Transform transform;
         transform.Basis = Mathematics::Matrix3x3(glm::mat3(matrix.GetGLM()));
         transform.Position = Mathematics::WorldPosition::FromVector3(Vector3(glm::vec3(matrix[3])));
@@ -258,7 +257,8 @@ static_assert(sizeof(Transform) == 64);
 // the recommended path because the hierarchy auto-bumps Version on actual
 // content change (memcmp-gated).
 //
-// DIRECT WRITERS (rare; today: PhysicsWritebackSystem, NavigationMovementSystem,
+// DIRECT WRITERS (rare; today: PhysicsWritebackSystem,
+// CharacterControllerWritebackSystem, NavigationPoseBlendSystem,
 // GamepadCameraControllerSystem, editor tools) must call
 // Components::BumpWorldTransform(world, entity, wt)
 // (Components/TransformDirtyFeed.h) after mutating the pose bytes — it bumps
@@ -266,7 +266,9 @@ static_assert(sizeof(Transform) == 64);
 // the two cannot fork. A bare `++wt.Version;` bump keeps Version-polling
 // consumers working but silently starves feed consumers (extraction's
 // patch lane). Audit any new direct writer
-// against this contract.
+// against this contract. A direct writer that runs after TransformHierarchy
+// is also an optional edge of TransformHierarchyLate, which composes the
+// children of the roots it moved in the same frame.
 //
 // A THIRD channel is the per-(chunk, column) write grant that Changed<WorldTransform> consumers filter on. A
 // Write<WorldTransform> query visit or GetComponentForWrite issues it. A writer through a pointer it got some
@@ -296,10 +298,30 @@ struct WorldTransform
 
     Mathematics::WorldPosition GetPosition() const { return Position; }
 
+    /// A pose in the frame of an anchor: Matrix places the basis at the position relative to Anchor.
+    struct Frame
+    {
+        Mathematics::WorldPosition Anchor;
+        Mathematics::Matrix4x4 Matrix;
+    };
+
+    /// Whether this component holds the entity's world pose. `hasTransform` tells if the entity has a
+    /// Transform. Version 0 beside a Transform means TransformHierarchySystem has not resolved the
+    /// pose yet, so the function returns false; else it returns true. Inline: one branch, no lookup.
+    bool HoldsPose(bool hasTransform) const { return Version != 0u || !hasTransform; }
+
     /// The 4x4 matrix of the basis with `translation`; the caller chooses the 32-bit translation.
     Mathematics::Matrix4x4 ToMatrix4x4(const Vector3& translation) const
     {
         return Mathematics::Matrix4x4::FromBasis(Basis, translation);
+    }
+
+    /// The pose in the frame of WorldPosition::FrameAnchor of its position. Near the origin the anchor
+    /// is 0 and Matrix is the 32-bit world matrix; far out Matrix holds meters from the sector origin.
+    Frame ToFrame() const
+    {
+        const Mathematics::WorldPosition anchor = Position.FrameAnchor();
+        return Frame{anchor, ToMatrix4x4(Position - anchor)};
     }
 };
 static_assert(sizeof(WorldTransform) == 64);
@@ -328,6 +350,16 @@ inline void ComposeWorldPose(const WorldTransform& parent, const Transform& loca
         q.X + Math::MulAdd(float64(a[6]), p.Z, Math::MulAdd(float64(a[3]), p.Y, float64(a[0]) * p.X)),
         q.Y + Math::MulAdd(float64(a[7]), p.Z, Math::MulAdd(float64(a[4]), p.Y, float64(a[1]) * p.X)),
         q.Z + Math::MulAdd(float64(a[8]), p.Z, Math::MulAdd(float64(a[5]), p.Y, float64(a[2]) * p.X))};
+}
+
+// The local position that ComposeWorldPose puts at `world` under `parent`, in double: the inverse basis
+// times the offset from the parent. A parent basis with a zero determinant gives the offset itself.
+inline Mathematics::WorldPosition LocalPositionUnder(const WorldTransform& parent, const Mathematics::WorldPosition& world)
+{
+    const glm::dvec3 offset(world.X - parent.Position.X, world.Y - parent.Position.Y, world.Z - parent.Position.Z);
+    const glm::dmat3 basis(parent.Basis.GetGLM());
+    const glm::dvec3 local = glm::determinant(basis) == 0.0 ? offset : glm::inverse(basis) * offset;
+    return Mathematics::WorldPosition{local.x, local.y, local.z};
 }
 
 // Helper utilities for quaternion  Euler angle conversions (degrees, XYZ = roll, pitch, yaw).

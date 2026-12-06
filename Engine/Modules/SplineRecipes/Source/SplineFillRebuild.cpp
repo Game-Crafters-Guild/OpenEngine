@@ -36,7 +36,7 @@ constexpr float32 kOutsideFootprintHeight = 1.0e9f;
 
 // The tiled data of the terrain ResolveSurfaceHeightQuery reads at `point` (FindSurfaceHeightTerrain,
 // when it is planar and tiled), or null.
-const TerrainECS::TiledTerrainData* FindQueriedTiledTerrain(ECS::World& world, const Mathematics::Vector3& point)
+const TerrainECS::TiledTerrainData* FindQueriedTiledTerrain(ECS::World& world, const Mathematics::WorldPosition& point)
 {
     TerrainECS::TerrainService* service = TerrainECS::TerrainService::TryGet();
     const Components::Terrain* terrain = TerrainECS::FindSurfaceHeightTerrain(world, point).Terrain;
@@ -46,23 +46,34 @@ const TerrainECS::TiledTerrainData* FindQueriedTiledTerrain(ECS::World& world, c
         TerrainECS::TiledTerrainHandle{terrain->TiledTerrainHandle, terrain->TiledTerrainGeneration});
 }
 
+// The world meters of lattice sample `index` on one axis, where `frameValue` is that sample in the build frame of
+// `anchor`. On an axis whose anchor is 0 it is the 32-bit frame value, so a build near the origin keeps its bits.
+// Else it is the exact corner plus whole steps, so a sample on the footprint's edge stays inside the footprint.
+float64 LatticeSampleWorld(float64 anchor, float32 frameValue, float64 exactCorner, int32 index, float32 spacing)
+{
+    if (anchor == 0.0)
+        return frameValue;
+    return exactCorner + static_cast<float64>(index) * static_cast<float64>(spacing);
+}
+
 } // namespace
 
 WaterFillRun BuildWaterFillRun(ECS::World& world,
-                               std::span<const SG::SplineStripStation> worldStations,
+                               const Mathematics::WorldPosition& anchor,
+                               std::span<const SG::SplineStripStation> frameStations,
                                const Components::SplineExtrude& recipe,
-                               const Mathematics::Matrix4x4& placerWorldMatrix,
+                               const Mathematics::Matrix4x4& placerFrameMatrix,
                                const TerrainECS::TerrainModifierSystem* modifierSystem)
 {
     WaterFillRun run;
-    if (worldStations.empty())
+    if (frameStations.empty())
         return run;
 
-    float32 minX = worldStations.front().Position.x;
+    float32 minX = frameStations.front().Position.x;
     float32 maxX = minX;
-    float32 minZ = worldStations.front().Position.z;
+    float32 minZ = frameStations.front().Position.z;
     float32 maxZ = minZ;
-    for (const SG::SplineStripStation& station : worldStations)
+    for (const SG::SplineStripStation& station : frameStations)
     {
         minX = std::min(minX, station.Position.x);
         maxX = std::max(maxX, station.Position.x);
@@ -70,7 +81,8 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
         maxZ = std::max(maxZ, station.Position.z);
     }
     // The terrain under the center of the run's XZ bounds is the ground the whole run fills against.
-    const Mathematics::Vector3 runCenter((minX + maxX) * 0.5f, worldStations.front().Position.y, (minZ + maxZ) * 0.5f);
+    const Mathematics::WorldPosition runCenter =
+        anchor + Vector3((minX + maxX) * 0.5f, frameStations.front().Position.y, (minZ + maxZ) * 0.5f);
     const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(world, runCenter);
     const TerrainECS::TiledTerrainData* tiled = terrain.IsValid() ? FindQueriedTiledTerrain(world, runCenter) : nullptr;
     // A tiled terrain's grid sits on its TILE lattice, the lattice ComposeTiledGroundBlock addresses. A
@@ -109,8 +121,10 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
     // one-cell margin, which is what the field's stamp halo needs to interpolate
     // the corridor boundary instead of collapsing it onto a lattice line.
     const float32 margin = reach + std::max(spacingX, spacingZ) * 2.0f;
-    const float32 originX = tileLattice ? tiled->WorldOriginX : terrain.FootprintOriginX();
-    const float32 originZ = tileLattice ? tiled->WorldOriginZ : terrain.FootprintOriginZ();
+    // The lattice's corner in the build frame: with the anchor 0, the terrain's 32-bit corner.
+    const TerrainECS::TerrainCorner& latticeCorner = tileLattice ? tiled->Corner() : terrain.Corner();
+    const float32 originX = latticeCorner.FrameX(anchor);
+    const float32 originZ = latticeCorner.FrameZ(anchor);
     const int32 firstX = static_cast<int32>(std::floor((minX - margin - originX) / spacingX));
     const int32 lastX = static_cast<int32>(std::ceil((maxX + margin - originX) / spacingX));
     const int32 firstZ = static_cast<int32>(std::floor((minZ - margin - originZ) / spacingZ));
@@ -147,31 +161,35 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
         tileLattice && modifierSystem->ComposeTiledGroundBlock(*tiled, terrain.HeightScale(), terrain.OriginY(),
                                                                firstX, firstZ, grid.CountX, grid.CountZ, composed);
 
+    // A height is a world height: in the frame it is that minus the anchor's height, exact with the anchor 0.
+    const float32 anchorY = static_cast<float32>(anchor.Y);
     std::vector<float32> heights(static_cast<size_t>(grid.CountX) * grid.CountZ, 0.0f);
     for (uint32 cz = 0; cz < grid.CountZ; ++cz)
     {
-        const float32 worldZ = grid.WorldZ(cz);
+        const float64 worldZ = LatticeSampleWorld(anchor.Z, grid.WorldZ(cz), latticeCorner.ExactZ(),
+                                                  firstZ + static_cast<int32>(cz), spacingZ);
         for (uint32 cx = 0; cx < grid.CountX; ++cx)
         {
-            const float32 worldX = grid.WorldX(cx);
+            const float64 worldX = LatticeSampleWorld(anchor.X, grid.WorldX(cx), latticeCorner.ExactX(),
+                                                      firstX + static_cast<int32>(cx), spacingX);
             const uint32 index = grid.Index(cx, cz);
-            if (!terrain.ContainsXZ(worldX, worldZ))
+            const Mathematics::WorldPosition corner{worldX, 0.0, worldZ};
+            if (!terrain.ContainsXZ(corner))
             {
                 heights[index] = kOutsideFootprintHeight;
                 continue;
             }
             if (composedWindow)
             {
-                heights[index] = terrain.OriginY() + composed[index] * terrain.HeightScale();
+                heights[index] = terrain.OriginY() + composed[index] * terrain.HeightScale() - anchorY;
                 continue;
             }
             // A fill floods the ground as drawn up close, so it takes only the finest height
             // (RequireFinest). A corner without it (a page not on the CPU yet, or a height store
             // still cooking) bounds the surface like a bank, as the edge of the world does.
             TerrainECS::SurfaceHeightSample sample;
-            heights[index] = terrain.SampleHeight(Mathematics::Vector3(worldX, 0.0f, worldZ),
-                                                  TerrainECS::SurfaceHeightPolicy::RequireFinest, sample)
-                                 ? sample.Height
+            heights[index] = terrain.SampleHeight(corner, TerrainECS::SurfaceHeightPolicy::RequireFinest, sample)
+                                 ? sample.Height - anchorY
                                  : kOutsideFootprintHeight;
         }
     }
@@ -185,7 +203,7 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
     // WINDOW budget here aliases the two guards, and since wet corners are a
     // subset of the window the water guard could then never fire.
 
-    const SG::SplineFillResult field = SG::BuildSplineFillField(worldStations, grid, params);
+    const SG::SplineFillResult field = SG::BuildSplineFillField(frameStations, grid, params);
     run.Diagnostics = field.Diagnostics;
 
     if (field.Diagnostics.ExceededBudget)
@@ -207,14 +225,14 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
     // The loop therefore transforms Position, Normal and Tangent and leaves uv0
     // alone: a placer scale must not rescale a depth the shader reads in metres.
 
-    const Mathematics::Matrix4x4 invPlacerWorld = SplineLayout::InvertPlacerWorld(placerWorldMatrix.Data());
-    const Vector3 invOrigin = invPlacerWorld.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
+    const Mathematics::Matrix4x4 invPlacerFrame = SplineLayout::InvertPlacerWorld(placerFrameMatrix);
+    const Vector3 invOrigin = invPlacerFrame.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
     // Directions map through the inverse world matrix and are normalized
     // INDIVIDUALLY, the same treatment — and the same accepted degradation under
     // a non-uniform placer scale — the swept path documents for its frames.
     const auto toLocalDirection = [&](const Vector3& worldDirection)
     {
-        return SplineLayout::NormalizedOrFallback(invPlacerWorld.TransformPoint(worldDirection) - invOrigin,
+        return SplineLayout::NormalizedOrFallback(invPlacerFrame.TransformPoint(worldDirection) - invOrigin,
                                     Vector3(0.0f, 1.0f, 0.0f));
     };
 
@@ -223,7 +241,7 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
     for (const SG::SplineFillChunkRange& range : ranges)
     {
         SG::SplineFillMesh mesh =
-            SG::BuildSplineFillMesh(field, grid, worldStations, range, meshParams);
+            SG::BuildSplineFillMesh(field, grid, frameStations, range, meshParams);
         if (mesh.IsValid())
         {
             bool first = true;
@@ -231,7 +249,7 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
             Vector3 maxBounds{};
             for (SG::SplineVertex& vertex : mesh.Vertices)
             {
-                vertex.Position = invPlacerWorld.TransformPoint(vertex.Position);
+                vertex.Position = invPlacerFrame.TransformPoint(vertex.Position);
                 vertex.Normal = toLocalDirection(vertex.Normal);
                 const Vector3 tangent =
                     toLocalDirection(Vector3(vertex.Tangent.x, vertex.Tangent.y, vertex.Tangent.z));
@@ -265,7 +283,7 @@ WaterFillRun BuildWaterFillRun(ECS::World& world,
     return run;
 }
 
-void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
+void ReportWaterFillDiagnostics(const WaterFillRun& run, ECS::EntityHandle entity,
                                 SG::SplineFillDiagnostics& lastReported,
                                 WaterFillOutcome& lastOutcome)
 {
@@ -288,7 +306,7 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
             "fill against. The fill reads the heightfield directly, so a mesh-built channel is "
             "not seen: put the run over terrain, or switch WidthMode to Channel and author a "
             "width.",
-            entityId);
+            entity.ToString());
         return;
     case WaterFillOutcome::SampleWindowTooLarge:
         // Deliberately NOT the OverBudget message. This refusal happens before a
@@ -302,7 +320,7 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
             "read {} ground samples in one window against a budget of {} — it built NOTHING "
             "rather than a coarser surface. Max Half Width does not move this; the run's own "
             "extent does. Split the run into shorter spline entities.",
-            entityId, run.WindowSizeX, run.WindowSizeZ, run.WindowCorners,
+            entity.ToString(), run.WindowSizeX, run.WindowSizeZ, run.WindowCorners,
             kMaxFillWindowCorners);
         return;
     case WaterFillOutcome::OverBudget:
@@ -310,7 +328,7 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
             "SplineExtrude: entity {} flooded more than the water fill's cell budget, so it "
             "built NOTHING rather than a coarser surface. Reduce Max Half Width — it is the "
             "bound on how far the water may spread — or raise the bed.",
-            entityId);
+            entity.ToString());
         return;
     case WaterFillOutcome::NoRegion:
         // Two different failures reach this outcome and they take OPPOSITE
@@ -324,13 +342,13 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
                 "than itself — worst overshoot {:.2f} m, and {} sample(s) never saw a bank at "
                 "all inside Max Half Width. Give the channel banks, or raise Max Half Width "
                 "until the real ones are inside it.",
-                entityId, d.MaxOverBankMetres, d.UnseenBankCorners);
+                entity.ToString(), d.MaxOverBankMetres, d.UnseenBankCorners);
         else
             Logger::Log::Warning(
                 "SplineExtrude: entity {} found no water to fill: the bed is not below the "
                 "waterline at any of its {} station(s). Carve the channel deeper, or raise "
                 "Vertical Offset so the surface sits above the bed.",
-                entityId, d.Seeds);
+                entity.ToString(), d.Seeds);
         return;
     case WaterFillOutcome::Built:
         break;
@@ -342,7 +360,7 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
             "SplineExtrude: entity {} has bed at or above the waterline at {} of {} stations, "
             "first at ({:.2f}, {:.2f}, {:.2f}) — the water does not reach there. Carve deeper "
             "along that stretch, or raise Vertical Offset.",
-            entityId, d.DrySeeds, d.Seeds, d.FirstDrySeed.x, d.FirstDrySeed.y, d.FirstDrySeed.z);
+            entity.ToString(), d.DrySeeds, d.Seeds, d.FirstDrySeed.x, d.FirstDrySeed.y, d.FirstDrySeed.z);
     }
     if (d.OverBankCorners > 0u)
     {
@@ -351,7 +369,7 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
             "sample(s), worst {:.2f} m at ({:.2f}, {:.2f}) — {:.1f} m along the run — so the "
             "surface stops at the bank instead: water does not stand over ground it could flow "
             "across. Carve the channel deeper there, or lower Vertical Offset.",
-            entityId, d.OverBankCorners, d.MaxOverBankMetres, d.WorstOverBank.X,
+            entity.ToString(), d.OverBankCorners, d.MaxOverBankMetres, d.WorstOverBank.X,
             d.WorstOverBank.Z, d.WorstOverBank.ArcDistance);
     }
     if (d.UnseenBankCorners > 0u)
@@ -361,16 +379,16 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
             "({:.2f}, {:.2f}) — {:.1f} m along the run: the water's way out ran past Max Half "
             "Width, so the fill has no evidence anything holds it there and left it out. Raise "
             "Max Half Width until the banks are inside it.",
-            entityId, d.UnseenBankCorners, d.WorstUnseenBank.X, d.WorstUnseenBank.Z,
+            entity.ToString(), d.UnseenBankCorners, d.WorstUnseenBank.X, d.WorstUnseenBank.Z,
             d.WorstUnseenBank.ArcDistance);
     }
     if (d.WaterlineRiseMetres > SG::kWaterlineRiseToleranceMetres)
     {
         Logger::Log::Warning(
             "SplineExtrude: entity {} has a waterline that RISES {:.2f} m going downstream, at "
-            "{:.1f} m along the run. Water does not flow uphill: check the centreline's "
+            "{:.1f} m along the run. Water does not flow uphill: check the centerline's "
             "altitudes there. The surface is built as authored rather than clamped.",
-            entityId, d.WaterlineRiseMetres, d.WaterlineRiseAtArc);
+            entity.ToString(), d.WaterlineRiseMetres, d.WaterlineRiseAtArc);
     }
     if (d.SealedPocketCorners > 0u)
     {
@@ -378,14 +396,14 @@ void ReportWaterFillDiagnostics(const WaterFillRun& run, uint32 entityId,
             "SplineExtrude: entity {} enclosed {} dry sample(s) on every side and filled them — "
             "the banks dip below the waterline there, but water cannot drain through water. The "
             "same dip at the region's edge would still take a bite out of it.",
-            entityId, d.SealedPocketCorners);
+            entity.ToString(), d.SealedPocketCorners);
     }
     if (d.MedialStepMetres > 0.25f)
     {
         Logger::Log::Debug(
             "SplineExtrude: entity {} filled one pool that its run enters twice; the surface "
             "steps {:.2f} m down the middle, which is the along-run drop between the two legs.",
-            entityId, d.MedialStepMetres);
+            entity.ToString(), d.MedialStepMetres);
     }
 }
 

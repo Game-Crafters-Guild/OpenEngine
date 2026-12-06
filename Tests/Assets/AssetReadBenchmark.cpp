@@ -1,7 +1,7 @@
 // Opt-in read-cost benchmark: every test is DISABLED_ and no gate runs one. Per file size, a test prints the
 // cost of a read into a ByteBuffer beside the same read into a zero-filled std::vector. Quote only a Release
 // number. Run: AssetPerformanceBenchmarks --gtest_also_run_disabled_tests --gtest_filter='AssetReadBenchmark.*'
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "TestTempDir.h"
 #include "Types/ByteBuffer.h"
 
@@ -112,7 +112,7 @@ TEST(AssetReadBenchmark, DISABLED_WholeFileReadBesideAZeroFilledVector)
     }
 }
 
-// A seek and a read of the whole file, the pattern of ReadFileRange and SourceRangeReader.
+// A seek and a read of the whole file, the pattern of FileReadQueue's range read.
 TEST(AssetReadBenchmark, DISABLED_RangeReadBesideAZeroFilledVector)
 {
     const TestUtils::ScopedTempDir dir(TestUtils::MakeUniqueTempDirectory("ge_asset_read_range"));

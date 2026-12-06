@@ -152,6 +152,24 @@ TEST_F(AssetErrorHandlingTest, ModelAsset_EmptyData_LoadFailure) {
     EXPECT_EQ(modelAsset.GetState(), AssetState::Failed);
 }
 
+// A model of an unknown format names its extension in UTF-8 with the ASCII letters in lower case; a byte over 127
+// is kept. The name is never converted to the code page, so a name that the code page cannot hold reads too.
+TEST_F(AssetErrorHandlingTest, ModelAsset_UnknownFormat_NamesItsExtensionInAsciiLowerCase) {
+    const std::vector<uint8_t> data = {'n', 'o', 't', ' ', 'a', ' ', 'm', 'o', 'd', 'e', 'l'};
+
+    ModelAsset upper(GUID::Generate(), testDir / "MODEL.XYZ");
+    EXPECT_FALSE(upper.LoadFromData(data));
+    EXPECT_EQ(upper.GetLoadFailure(), "the format '.xyz' is not a model format this engine reads");
+
+    ModelAsset accented(GUID::Generate(), testDir / std::filesystem::path(u8"model.XYÉZ"));
+    EXPECT_FALSE(accented.LoadFromData(data));
+    EXPECT_EQ(accented.GetLoadFailure(), "the format '.xy\xC3\x89z' is not a model format this engine reads");
+
+    ModelAsset cyrillic(GUID::Generate(), testDir / std::filesystem::path(u8"model.ЖЖ"));
+    EXPECT_FALSE(cyrillic.LoadFromData(data));
+    EXPECT_EQ(cyrillic.GetLoadFailure(), "the format '.\xD0\x96\xD0\x96' is not a model format this engine reads");
+}
+
 TEST_F(AssetErrorHandlingTest, BinaryAsset_EmptyData_LoadSuccess) {
     // BinaryAsset should handle empty data gracefully
     std::vector<uint8_t> emptyData;

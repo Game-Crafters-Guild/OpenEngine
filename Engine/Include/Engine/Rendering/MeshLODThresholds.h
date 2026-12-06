@@ -7,11 +7,12 @@
 // per-view pixel budget. For LOD k+1 with achieved simplify error e (meshopt
 // error, normalized to the mesh's max AABB axis; attribute deviation and the
 // chart-amalgamation / silhouette tripwires fold in via max — see
-// MeshLODGenerator.cpp), the projected error in pixels at distance d is
+// MeshLODGenerator.cpp), the projected error in pixels at clip w d is
 //
 //   errPx = e * maxExtent * (projScaleY / d) * viewportH / 2
 //
-// The scatter already computes coverage = boundingRadius * projScaleY / d, so
+// where d is the distance in a perspective view and 1 in an orthographic view.
+// The scatter computes coverage = boundingRadius * projScaleY / d, so
 // the scan's "stay at LOD k" test (errPx of LOD k+1 still EXCEEDS the budget)
 // becomes a plain coverage comparison:
 //
@@ -51,9 +52,14 @@
 // precedes a near-lossless SSE slot, silently promoting the next COARSER
 // level — a quality loss and a two-level pop, not a conservative fallback.
 
+#include "Mathematics/Angle.h"
+#include "Rendering/Core/LodSelectConstants.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
+#include <numbers>
 #include <string_view>
 
 namespace GameEngine
@@ -158,8 +164,8 @@ inline constexpr float kLodErrorFloor[] = {0.04f, 0.10f, 0.20f, 0.20f};
 // any LOD may engage under the tuned default table. With the floor in place no
 // default-budget cook reaches it; it guards custom budgets. Deliberately NOT
 // applied to coverage-space slots: authored coverages were never ceiling-capped
-// and must stay byte-identical.
-inline constexpr float kLodThresholdCeil = 0.5f;
+// and must stay byte-identical. Shared with the scatter through LodSelectConstants.h.
+inline constexpr float kLodThresholdCeil = static_cast<float>(GE_LOD_THRESHOLD_CEIL);
 // Cap for slots that switch INTO a sloppy level. Sloppy errors are on a
 // different scale, so those slots fall back to defaultThresholds — but the
 // generator's skip-unemittable-levels rule can land a sloppy level in an
@@ -191,8 +197,9 @@ inline constexpr float kLodThresholdCeil = 0.5f;
 // poses (SloppyCapValuePinnedAtSalienceFloor pins the contract).
 inline constexpr float kLodSloppyThresholdCap = 0.03f;
 // Strict-descend clamp step: a slot that is not strictly below its predecessor
-// is pulled down to predecessor * this factor (keeps values positive).
-inline constexpr float kLodThresholdDescendFactor = 0.5f;
+// is pulled down to predecessor * this factor (keeps values positive). Shared with
+// the scatter through LodSelectConstants.h.
+inline constexpr float kLodThresholdDescendFactor = static_cast<float>(GE_LOD_THRESHOLD_DESCEND_FACTOR);
 
 // --- Per-view SSE scale ------------------------------------------------------
 
@@ -237,9 +244,18 @@ inline constexpr float kDefaultLodErrorBudgetPx = 10.0f;
 // soldier switch at ~152 px. This multiplier is the per-class-floor ask
 // expressed in the same budget mechanism.
 inline constexpr float kDefaultLodSkinnedBudgetScale = 0.75f;
-// Per-view viewport height fallback for the first frame(s) of a view, before
-// its world pass has published a render-target height.
+// The rows of the LOD reference view, and the height of a real view before its world pass publishes a render-target
+// height.
 inline constexpr uint32_t kLodSseFallbackViewportH = 1080u;
+// The vertical field of the LOD reference view, where no real view exists: the engine's default camera. A switch that
+// a distance states (an FBX LOD group) converts to coverage in it; a real view uses its own field.
+inline constexpr float kLodRefVerticalFovDegrees = 60.0f;
+
+// |proj[1][1]| of the LOD reference view: 1 / tan of half its vertical field.
+inline float LodRefProjScaleY()
+{
+    return 1.0f / std::tan(Mathematics::ToRadians(kLodRefVerticalFovDegrees) * 0.5f);
+}
 
 // The per-view factor that converts an SSE-normalized threshold into the
 // view's coverage space: effectiveCoverage = threshold * this. Passed to the
@@ -332,6 +348,21 @@ inline constexpr float ResolveLodBudgetPx(float globalBudgetPx,
     const float percent =
         std::clamp(classOverride.BudgetPercent, kMinLodBudgetPercent, kMaxLodBudgetPercent);
     return globalBudgetPx * (percent / 100.0f);
+}
+
+// --- Triangle density ---------------------------------------------------------
+
+// The density rule: a level of T triangles may draw while T / (pi * r^2) <= D, where r is the radius of its
+// projected bounding sphere in pixels. D is the budget in triangles per covered pixel; this is the High tier's.
+inline constexpr float kLodDensityBudgetHigh = 0.25f;
+
+// The diameter in pixels of the projected bounding sphere below which `triangles` exceed `densityBudget`:
+// 2 * sqrt(triangles / (pi * densityBudget)). 0 when there are no triangles or the budget is not positive.
+inline float LodDensityDiameterPx(std::uint64_t triangles, float densityBudget)
+{
+    if (triangles == 0u || densityBudget <= 0.0f)
+        return 0.0f;
+    return static_cast<float>(2.0 * std::sqrt(static_cast<double>(triangles) / (std::numbers::pi * densityBudget)));
 }
 
 // --- Derivation ---------------------------------------------------------------

@@ -1947,12 +1947,16 @@ public:
 		enum Flag
 		{
 			BLK_MODIFIED = (1 << 0),
+			BLK_CONVERTED = (1 << 1), // link allocated m_newBlock in the memory layout of the block's struct
+			BLK_POINTER_ARRAY = (1 << 2), // link copied the block (struct Link) into m_newBlock as the file holds it
+			BLK_LINKED = (1 << 3), // link set m_newTypeId to the struct in memory of the block's file struct
 		};
 
 		MemoryChunk* m_next, *m_prev;
 		Chunk        m_chunk;
 		void*        m_block;
 		void*        m_newBlock;
+		void*        m_fileBlock; // a converted pointer array as the file holds it, freed with the file
 
 
 		FBTuint8     m_flag;
@@ -2392,7 +2396,8 @@ public:
 		MISSING     = (1 << 0),
 		MISALIGNED  = (1 << 1),
 		SKIP        = (1 << 2),
-		NEED_CAST	= (1 << 3)
+		NEED_CAST	= (1 << 3),
+		PAST_LENGTH = (1 << 4)  // a member ends past the struct's length
 	};
 
 
@@ -2487,8 +2492,8 @@ private:
 	TypeFinder m_typeFinder;
 
 	void putMember(FBTtype* cp, fbtStruct* off, FBTtype nr, FBTuint32& cof, FBTuint32 depth, fbtStruct::Keys& keys);
-	void compile(FBTtype i, FBTtype nr, fbtStruct* off, FBTuint32& cof, FBTuint32 depth, fbtStruct::Keys& keys);
-	void compile(void);
+	bool compile(FBTtype i, FBTtype nr, fbtStruct* off, FBTuint32& cof, FBTuint32 depth, FBTuint32& flattened, fbtStruct::Keys& keys);
+	bool compile(void);
 	bool sikp(const FBTuint32& type);
 
 };
@@ -2605,6 +2610,8 @@ fbtFile::~fbtFile()
 			//printf("free m_newBlock: 0x%x\n", node->m_newBlock);fflush(stdout);
 			fbtFree(node->m_newBlock);
 		}
+		if (node->m_fileBlock)
+			fbtFree(node->m_fileBlock);
 
 		tnd  = node;
 		node = node->m_next;
@@ -2916,7 +2923,7 @@ int fbtFile::parseStreamImpl(fbtStream* stream, bool suppressHeaderWarning)
 			if ((status = link()) != FS_OK)
 			{
 				FBT_LINK_FAILED;
-				return FS_LINK_FAILED;
+				return status;
 			}
 			break;
 		}
@@ -3151,6 +3158,10 @@ void castValue(FBTsize* srcPtr, FBTsize* dstPtr, FBT_PRIM_TYPE srctp, FBT_PRIM_T
 }
 
 
+// The most bytes link converts one block into: count times the struct's length
+// in memory, a 32-bit product that this bound keeps from wrapping.
+static const FBTuint64 fbtMaxBlockBytes = 0x7FFFFFFF;
+
 int fbtFile::link(void)
 {
 	fbtBinTables::OffsM::Pointer md = m_memory->m_offs.ptr();
@@ -3170,7 +3181,13 @@ int fbtFile::link(void)
 	MemoryChunk* node;
 	for (node = (MemoryChunk*)m_chunks.first; node; node = node->m_next)
 	{
-		if (node->m_chunk.m_typeid > m_file->m_strcNr || !( fd[node->m_chunk.m_typeid]->m_link))
+		if (node->m_chunk.m_typeid >= m_file->m_strcNr)
+		{
+			fbtPrintf("A block names struct %u, past the %u structs of the file!\n",
+				node->m_chunk.m_typeid, m_file->m_strcNr);
+			return FS_INV_READ;
+		}
+		if (!( fd[node->m_chunk.m_typeid]->m_link))
 			continue;
 
 		fbtStruct* fs, *ms;
@@ -3178,6 +3195,7 @@ int fbtFile::link(void)
 		ms = fs->m_link;
 
 		node->m_newTypeId = ms->m_strcId;
+		node->m_flag |= MemoryChunk::BLK_LINKED;
 
 		if (m_memory->m_type[ms->m_key.k16[0]].m_typeId == hk)
 		{
@@ -3192,12 +3210,39 @@ int fbtFile::link(void)
 			}
 
 			fbtMemcpy(node->m_newBlock, node->m_block, totSize);
+			node->m_flag |= MemoryChunk::BLK_POINTER_ARRAY;
 			continue;
 		}
 
 
 		if (skip(m_memory->m_type[ms->m_key.k16[0]].m_typeId))
 			continue;
+
+		// Loop 2 reads m_nr elements of the file struct from m_block, which
+		// holds m_chunk.m_len bytes until this loop replaces the length.
+		if (fs->m_flag & fbtStruct::PAST_LENGTH)
+		{
+			fbtPrintf("Struct %s has a member that ends past its length!\n", m_file->getStructType(fs));
+			return FS_INV_READ;
+		}
+		if (fs->m_len == 0 && node->m_chunk.m_nr != 0)
+		{
+			fbtPrintf("A block states %u elements of struct %s, which has no length!\n",
+				node->m_chunk.m_nr, m_file->getStructType(fs));
+			return FS_INV_READ;
+		}
+		if ((FBTuint64)node->m_chunk.m_nr * (FBTuint64)fs->m_len > (FBTuint64)node->m_chunk.m_len)
+		{
+			fbtPrintf("A block of struct %s holds more than its length (%u elements, %u bytes)!\n",
+				m_file->getStructType(fs), node->m_chunk.m_nr, node->m_chunk.m_len);
+			return FS_INV_READ;
+		}
+		if ((FBTuint64)node->m_chunk.m_nr * (FBTuint64)ms->m_len > fbtMaxBlockBytes)
+		{
+			fbtPrintf("A block of struct %s needs more than %u bytes in memory (%u elements)!\n",
+				m_file->getStructType(fs), (unsigned)fbtMaxBlockBytes, node->m_chunk.m_nr);
+			return FS_INV_READ;
+		}
 
 
 		FBTsize totSize = (node->m_chunk.m_nr * ms->m_len);
@@ -3213,6 +3258,7 @@ int fbtFile::link(void)
 			FBT_MALLOC_FAILED;
 			return FS_BAD_ALLOC;
 		}
+		node->m_flag |= MemoryChunk::BLK_CONVERTED;
 
 
 
@@ -3226,7 +3272,11 @@ int fbtFile::link(void)
 
 	for (node = (MemoryChunk*)m_chunks.first; node; node = node->m_next)
 	{
-		if (node->m_newTypeId > m_memory->m_strcNr)
+		// An unlinked block has no struct in memory: its m_newTypeId names no
+		// struct, and this loop neither converts nor frees its new block.
+		if (!(node->m_flag & MemoryChunk::BLK_LINKED))
+			continue;
+		if (node->m_newTypeId >= m_memory->m_strcNr)
 			continue;
 
 
@@ -3275,13 +3325,29 @@ int fbtFile::link(void)
 
 				if (nameD.m_ptrCount > 0)
 				{
-					if ((*srcPtr))
+					// The file member holds an address only when its name is a
+					// pointer, in a slot fps bytes wide. Else the pointer stays null.
+					if (nameS.m_ptrCount == 0)
+						continue;
+					const FBTsize firstSlot = fps == 4 ? (FBTsize)*(FBTuint32*)srcPtr : (FBTsize)*(FBTuint64*)srcPtr;
+					if (firstSlot)
 					{
 						if (nameD.m_ptrCount  > 1)
 						{
-							MemoryChunk* bin = findBlock((FBTsize)(*srcPtr));
+							MemoryChunk* bin = findBlock(firstSlot);
 							if (bin)
 							{
+								// A pointer array is a block that loop 1 copied as the file holds
+								// it, or an unlinked block. A converted block holds structs.
+								if (bin->m_flag & MemoryChunk::BLK_CONVERTED)
+								{
+									fbtPrintf("A pointer to pointers names a block of struct elements!\n");
+									return FS_INV_READ;
+								}
+								// Loop 2 frees the new block of a linked block that loop 1
+								// skipped, so the pointer stays null.
+								if ((bin->m_flag & MemoryChunk::BLK_LINKED) && !(bin->m_flag & MemoryChunk::BLK_POINTER_ARRAY))
+									continue;
 								if (bin->m_flag & MemoryChunk::BLK_MODIFIED)
 									(*dstPtr) = (FBTsize)bin->m_newBlock;
 								else
@@ -3291,6 +3357,11 @@ int fbtFile::link(void)
 
 
 									FBTsize* nptr = (FBTsize*)fbtMalloc(total * mps);
+									if (!nptr)
+									{
+										FBT_MALLOC_FAILED;
+										return FS_BAD_ALLOC;
+									}
 									fbtMemset(nptr, 0, total * mps);
 
 									// always use 32 bit, then offset + 2 for 64 bit (Old pointers are sorted in this mannor)
@@ -3305,7 +3376,9 @@ int fbtFile::link(void)
 									bin->m_chunk.m_len = total * mps;
 									bin->m_flag |= MemoryChunk::BLK_MODIFIED;
 
-									fbtFree(bin->m_newBlock);
+									// findPtr gave out the copy as the file holds it, also to the
+									// loop above: it stays allocated until the file is destroyed.
+									bin->m_fileBlock = bin->m_newBlock;
 									bin->m_newBlock = nptr;
 								}
 							}
@@ -3351,27 +3424,38 @@ int fbtFile::link(void)
 
 					FBT_PRIM_TYPE stp = FBT_PRIM_UNKNOWN, dtp  = FBT_PRIM_UNKNOWN;
 
+					// The cast and swap paths read each source element through
+					// tmpBuf, so a number type longer than tmpBuf is corrupt.
+					FBTbyte tmpBuf[8] = {0, };
 					if (needCast || needSwap)
 					{
 						stp = fbtGetPrimType(srcStrc->m_val.k32[0]);
 						dtp = fbtGetPrimType(dstStrc->m_val.k32[0]);
 
 						FBT_ASSERT(fbtIsNumberType(stp) && fbtIsNumberType(dtp) && stp != dtp);
+
+						if (srcElmSize > sizeof(tmpBuf))
+						{
+							fbtPrintf("Struct %s has a number member of %u bytes, more than %u!\n",
+								m_file->getStructType(cs->m_link), (unsigned)srcElmSize, (unsigned)sizeof(tmpBuf));
+							return FS_INV_READ;
+						}
 					}
 
 					FBTsize alen = fbtMin(nameS.m_arraySize, nameD.m_arraySize);
 					FBTsize elen = fbtMin(srcElmSize, dstElmSize);
 
-					FBTbyte tmpBuf[8] = {0, };
 					FBTsize i;
 					for (i = 0; i < alen; i++)
 					{
 						FBTbyte* tmp = srcBPtr;
-						if (needSwap)
+						if (needCast || needSwap)
 						{
 							tmp = tmpBuf;
 							fbtMemcpy(tmpBuf, srcBPtr, srcElmSize);
-
+						}
+						if (needSwap)
+						{
 							if (stp == FBT_PRIM_SHORT || stp == FBT_PRIM_USHORT) 
 								fbtSwap16((FBTuint16*)tmpBuf, 1);
 							else if (stp >= FBT_PRIM_INT && stp <= FBT_PRIM_FLOAT) 
@@ -4359,6 +4443,16 @@ static const char* fbtTableStringEnd(const char* cp, const char* end)
 // length in the type-length table is 16 bits, so no member holds more.
 static const int fbtMaxArrayElements = 0xFFFF;
 
+// The deepest compile follows struct members held by value. Blender's types
+// nest at most 4 deep (the built-in tables and the test samples); a struct
+// that holds itself nests without end.
+static const FBTuint32 fbtMaxStructNesting = 32;
+
+// The most elements and members compile flattens for all structs of one table.
+// The built-in tables flatten to 27936 (957 structs), the test samples to at
+// most 27166.
+static const FBTuint32 fbtMaxFlatMembers = 1u << 17;
+
 
 bool fbtBinTables::read(const void* ptr, const FBTsize& len, bool swap)
 {
@@ -4651,20 +4745,26 @@ bool fbtBinTables::read(const void* ptr, const FBTsize& len, bool swap)
 		return false;
 	}
 
-	compile();
-	return true;
+	return compile();
 }
 
 
-void fbtBinTables::compile(FBTtype i, FBTtype nr, fbtStruct* off, FBTuint32& cof, FBTuint32 depth, fbtStruct::Keys& keys)
+bool fbtBinTables::compile(FBTtype i, FBTtype nr, fbtStruct* off, FBTuint32& cof, FBTuint32 depth, FBTuint32& flattened, fbtStruct::Keys& keys)
 {
 	FBTuint32 e, l, a, oof, ol;
 	FBTuint16 f = m_strc[0][0];
 
-	if (i > m_strcNr)
+	if (i >= m_strcNr)
 	{
 		fbtPrintf("Missing recursive type\n");
-		return;
+		return true;
+	}
+
+	if (depth > fbtMaxStructNesting)
+	{
+		fbtPrintf("Bin table struct %s nests structs by value more than %u deep, or holds itself!\n",
+			m_type[off->m_key.k16[0]].m_name, fbtMaxStructNesting);
+		return false;
 	}
 
 
@@ -4680,6 +4780,14 @@ void fbtBinTables::compile(FBTtype i, FBTtype nr, fbtStruct* off, FBTuint32& cof
 		l = strc[1];
 		strc += 2;
 
+		flattened += 1 + l;
+		if (flattened > fbtMaxFlatMembers)
+		{
+			fbtPrintf("Bin table flattens to more than %u members at struct %s!\n",
+				fbtMaxFlatMembers, m_type[off->m_key.k16[0]].m_name);
+			return false;
+		}
+
 		for (e = 0; e < l; e++, strc += 2)
 		{
 			if (strc[0] >= f && m_name[strc[1]].m_ptrCount == 0)
@@ -4687,7 +4795,8 @@ void fbtBinTables::compile(FBTtype i, FBTtype nr, fbtStruct* off, FBTuint32& cof
                 fbtKey64 k = {{m_type[strc[0]].m_typeId, m_name[strc[1]].m_nameId}};
 				keys.push_back(k);
 
-				compile(m_type[strc[0]].m_strcId, m_name[strc[1]].m_arraySize, off, cof, depth+1, keys);
+				if (!compile(m_type[strc[0]].m_strcId, m_name[strc[1]].m_arraySize, off, cof, depth+1, flattened, keys))
+					return false;
 
 				keys.pop_back();
 			}
@@ -4697,24 +4806,26 @@ void fbtBinTables::compile(FBTtype i, FBTtype nr, fbtStruct* off, FBTuint32& cof
 
 		if ((cof - oof) != ol)
 			fbtPrintf("Build ==> invalid offset (%i)(%i:%i)\n", a, (cof - oof), ol);
-	
+
 	}
+	return true;
 }
 
 
 
 
-void fbtBinTables::compile(void)
+bool fbtBinTables::compile(void)
 {
 	m_offs.reserve(fbtMaxTable);
 
 	if (!m_strc || m_strcNr <= 0)
 	{
 		fbtPrintf("Build ==> No structurs.");
-		return;
+		return false;
 	}
 
-	FBTuint32 i, cof = 0, depth;
+	// One budget for the whole table: each struct adds what it flattens to.
+	FBTuint32 i, cof = 0, depth, flattened = 0;
 	FBTuint16 f = m_strc[0][0], e, memberCount;
 
 	fbtStruct::Keys emptyKeys;
@@ -4742,6 +4853,13 @@ void fbtBinTables::compile(void)
 		m_offs.push_back(off);
 
 		memberCount = strc[1];
+		flattened += memberCount;
+		if (flattened > fbtMaxFlatMembers)
+		{
+			fbtPrintf("Bin table flattens to more than %u members at struct %s!\n",
+				fbtMaxFlatMembers, m_type[strcType].m_name);
+			return false;
+		}
 
 		strc += 2;
 		off->m_members.reserve(fbtMaxMember);
@@ -4753,7 +4871,8 @@ void fbtBinTables::compile(void)
 				fbtStruct::Keys keys;
                 fbtKey64 k = {{m_type[strc[0]].m_typeId, m_name[strc[1]].m_nameId}};
 				keys.push_back(k);
-				compile(m_type[strc[0]].m_strcId, m_name[strc[1]].m_arraySize, off, cof, depth+1, keys);				
+				if (!compile(m_type[strc[0]].m_strcId, m_name[strc[1]].m_arraySize, off, cof, depth+1, flattened, keys))
+					return false;
 			}
 			else
 				putMember(strc, off, 0, cof, 0, emptyKeys);
@@ -4766,6 +4885,7 @@ void fbtBinTables::compile(void)
 		}
 
 	}
+	return true;
 }
 
 void fbtBinTables::putMember(FBTtype* cp, fbtStruct* off, FBTtype nr, FBTuint32& cof, FBTuint32 depth, fbtStruct::Keys& keys)
@@ -4781,7 +4901,12 @@ void fbtBinTables::putMember(FBTtype* cp, fbtStruct* off, FBTtype nr, FBTuint32&
 	nof.m_dp         = depth;
 	nof.m_link       = 0;
 	nof.m_flag       = fbtStruct::CAN_LINK;
-	nof.m_len        = (m_name[cp[1]].m_ptrCount ? m_ptr : m_tlen[cp[0]]) * m_name[cp[1]].m_arraySize;
+	// Both factors are at most 65535: the product fits 32 unsigned bits, but can
+	// pass the signed m_len. Such a member ends past its struct, which is marked.
+	const FBTuint64 len = (FBTuint64)(m_name[cp[1]].m_ptrCount ? m_ptr : m_tlen[cp[0]]) * (FBTuint64)m_name[cp[1]].m_arraySize;
+	if ((FBTuint64)cof + len > (FBTuint64)off->m_len)
+		off->m_flag |= fbtStruct::PAST_LENGTH;
+	nof.m_len        = (FBTint32)len;
 	nof.m_keyChain   = keys;
 	off->m_members.push_back(nof);
 	cof += nof.m_len;
@@ -5132,7 +5257,7 @@ int fbtBlend::writeData(fbtStream* stream)
 
 	for (MemoryChunk* node = (MemoryChunk*)m_chunks.first; node; node = node->m_next)
 	{
-		if (node->m_newTypeId > m_memory->m_strcNr)
+		if (node->m_newTypeId >= m_memory->m_strcNr)
 			continue;
 		if (!node->m_newBlock)
 			continue;

@@ -2,6 +2,7 @@
 
 #include "Engine/Rendering/FogSunLightingResolver.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/VolumetricCloudsParamsUBO.h"
 
@@ -50,6 +51,9 @@ void VolumetricCloudsParamsUploadNode::DeclareForView(ViewDeclare& d)
 
     VolumetricCloudsParamsUBO ubo{};
     FillVolumetricCloudsParamsUBO(pp, ubo);
+    // The march works relative to the view's render origin, the sector of the view parameters' relative frame.
+    if (const CameraData* camera = d.Services.Views().FindCameraData(d.View.cameraId))
+        FillVolumetricCloudsNoiseOrigin(CameraRenderOriginSector(*camera), ubo);
 
     // The cloud sun always tracks the primary directional light, with the sky
     // sun as fallback (ResolveFogSunLighting's chain). The resolved

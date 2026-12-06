@@ -31,7 +31,7 @@ namespace GameEngine.Scripting
         StoneCourse = 3,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 8)]
+    [StructLayout(LayoutKind.Explicit, Size = 12)]
     [BuiltInComponent("GameEngine::Components::SplinePavingMember")]
     public partial struct SplinePavingMember
     {
@@ -46,7 +46,7 @@ namespace GameEngine.Scripting
         [FieldOffset(0)]
         public Entity Entity;
 
-        [FieldOffset(4)]
+        [FieldOffset(8)]
         private SplinePavingMemberMode m_Mode;
         public SplinePavingMemberMode Mode
         {
@@ -62,11 +62,11 @@ namespace GameEngine.Scripting
             private byte m_Element;
         }
 
-        [FieldOffset(5)]
+        [FieldOffset(9)]
         private _PadArray m__Pad;
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 224)]
+    [StructLayout(LayoutKind.Explicit, Size = 288)]
     [BuiltInComponent("GameEngine::Components::SplinePaving")]
     public partial struct SplinePaving : IComponent
     {
@@ -90,25 +90,25 @@ namespace GameEngine.Scripting
         [FieldOffset(4)]
         public MembersArray Members;
 
-        [FieldOffset(132)]
+        [FieldOffset(196)]
         public AssetGuid Material;
 
-        [FieldOffset(148)]
+        [FieldOffset(212)]
         public uint Seed;
 
-        [FieldOffset(152)]
+        [FieldOffset(216)]
         public float BorderWidth;
 
-        [FieldOffset(156)]
+        [FieldOffset(220)]
         public float BorderHeight;
 
-        [FieldOffset(160)]
+        [FieldOffset(224)]
         public float MouthRadius;
 
-        [FieldOffset(164)]
+        [FieldOffset(228)]
         public AssetGuid BorderMaterial;
 
-        [FieldOffset(180)]
+        [FieldOffset(244)]
         private SplineWallCorner m_BorderCorner;
         public SplineWallCorner BorderCorner
         {
@@ -118,7 +118,7 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "SplinePaving.BorderCorner is Miter or Round.");
         }
 
-        [FieldOffset(184)]
+        [FieldOffset(248)]
         private SplineGroundAuthority m_GroundAuthority;
         public SplineGroundAuthority GroundAuthority
         {
@@ -128,7 +128,7 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "SplinePaving.GroundAuthority is Auto, None, Grades or Owns.");
         }
 
-        [FieldOffset(188)]
+        [FieldOffset(252)]
         private SplineConformTarget m_ConformTarget;
         public SplineConformTarget ConformTarget
         {
@@ -138,7 +138,7 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "SplinePaving.ConformTarget is Scene or TerrainOnly.");
         }
 
-        [FieldOffset(192)]
+        [FieldOffset(256)]
         private SplinePavingMouth m_Mouth;
         public SplinePavingMouth Mouth
         {
@@ -148,7 +148,7 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "SplinePaving.Mouth is Straight or Flared.");
         }
 
-        [FieldOffset(193)]
+        [FieldOffset(257)]
         private SplinePavingSeam m_Seam;
         public SplinePavingSeam Seam
         {
@@ -158,19 +158,19 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "SplinePaving.Seam is HardCut, Blend, JointLine or StoneCourse.");
         }
 
-        [FieldOffset(196)]
+        [FieldOffset(260)]
         public float SeamBandTiles;
 
-        [FieldOffset(200)]
+        [FieldOffset(264)]
         public float SeamCourseWidth;
 
-        [FieldOffset(204)]
+        [FieldOffset(268)]
         public AssetGuid SeamCourseMaterial;
 
-        [FieldOffset(220)]
+        [FieldOffset(284)]
         public bool CastShadows;
 
-        [FieldOffset(221)]
+        [FieldOffset(285)]
         public bool ReceiveShadows;
     }
 }

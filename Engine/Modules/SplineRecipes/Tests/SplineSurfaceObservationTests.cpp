@@ -20,6 +20,8 @@
 
 #include <atomic>
 #include <thread>
+#include <utility>
+#include <vector>
 
 using namespace GameEngine;
 using Components::ReadsSurface;
@@ -147,7 +149,7 @@ struct DeferState
                bool surfaceSettled, float32 deltaSeconds = 1.0f / 60.0f)
     {
         return DeferFirstBuild(readiness, readsSurface, appliedOnce, surfaceSettled, deltaSeconds,
-                               /*entityId*/ 7u, Seconds, Warned);
+                               GameEngine::ECS::EntityHandle{7u, 1u}, Seconds, Warned);
     }
 };
 
@@ -319,7 +321,7 @@ uint64 DigestWhenCurrent(ECS::World& world, const Mathematics::AABB& run)
     Scene::SceneTlas& tlas = Scene::GetSceneTlas(world);
     tlas.WaitCurrent(world);
     SplineRecipes::SceneConformDigest digest;
-    SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest);
+    SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest);
     return digest.Value;
 }
 
@@ -380,7 +382,7 @@ TEST(SplineSceneConformDigest, WalksTheSceneOnlyWhenTheSceneTlasChanges)
     for (int frame = 0; frame < kFrames; ++frame)
     {
         tlas.RequestCurrent(world);
-        walks += SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest) ? 1 : 0;
+        walks += SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest) ? 1 : 0;
     }
     EXPECT_EQ(walks, 1) << "a frame with no change to the scene walked it";
     const uint64 atRest = digest.Value;
@@ -392,7 +394,7 @@ TEST(SplineSceneConformDigest, WalksTheSceneOnlyWhenTheSceneTlasChanges)
     for (int frame = 0; frame < kFrames; ++frame)
     {
         tlas.RequestCurrent(world);
-        walks += SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest) ? 1 : 0;
+        walks += SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest) ? 1 : 0;
     }
     EXPECT_EQ(walks, 1) << "a mesh move did not walk the scene once";
     EXPECT_NE(digest.Value, atRest) << "the walk after the move did not see it";
@@ -410,13 +412,13 @@ TEST(SplineSceneConformDigest, WalksTheSceneOnceWhenTheRunGrows)
     Scene::SceneTlas& tlas = Scene::GetSceneTlas(world);
     tlas.WaitCurrent(world);
     SplineRecipes::SceneConformDigest digest;
-    ASSERT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest));
+    ASSERT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest));
     const uint64 versionAtRest = digest.TlasVersion;
 
     run.Expand(Mathematics::Vector3(60.0f, 0.0f, 0.0f));
-    EXPECT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest))
+    EXPECT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest))
         << "a run that grew did not walk the scene";
-    EXPECT_FALSE(SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest))
+    EXPECT_FALSE(SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest))
         << "the same run walked the scene twice";
     EXPECT_EQ(digest.TlasVersion, versionAtRest) << "the scene TLAS changed, so the check proves nothing";
     EXPECT_EQ(digest.RunBounds, run);
@@ -437,7 +439,7 @@ TEST(SplineSceneConformDigest, WalksNothingWhileTheSceneTlasIsUpdating)
     Scene::SceneTlas& tlas = Scene::GetSceneTlas(world);
     tlas.WaitCurrent(world);
     SplineRecipes::SceneConformDigest digest;
-    ASSERT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest));
+    ASSERT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest));
     const uint64 versionAtRest = digest.TlasVersion;
 
     auto* propTransform = world.GetComponentForWrite<Components::WorldTransform>(prop);
@@ -447,15 +449,71 @@ TEST(SplineSceneConformDigest, WalksNothingWhileTheSceneTlasIsUpdating)
     {
         WorkerBlocker blocker(pool);
         tlas.RequestCurrent(world);
-        EXPECT_FALSE(SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest))
+        EXPECT_FALSE(SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest))
             << "the digest walked the scene while its TLAS was updating";
         EXPECT_TRUE(tlas.IsWorkInFlightForTesting()) << "the refit did not stay in flight, so the check proves nothing";
         EXPECT_EQ(digest.TlasVersion, versionAtRest);
     }
     while (tlas.IsWorkInFlightForTesting())
         std::this_thread::yield();
-    EXPECT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, run, digest))
+    EXPECT_TRUE(SplineRecipes::RefreshSceneConformDigest(world, tlas, GameEngine::Mathematics::WorldPosition{}, run, digest))
         << "the walk did not run after the work landed";
     EXPECT_NE(digest.TlasVersion, versionAtRest);
     Scene::ReleaseSceneTlas(world);
+}
+
+namespace
+{
+
+using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::WorldPosition;
+
+// What a model pending near one chunk does to it: whether the chunk waits, and whether the wait still holds.
+struct ModelHoldOutcome
+{
+    bool Waits = false;
+    bool StillHeld = false;
+};
+
+// One chunk of a run 24 m along +X from `start`, built in the frame of start's anchor, and a model that is
+// still loading at `start` + `offset`.
+ModelHoldOutcome HoldOfOneChunk(const WorldPosition& start, const Vector3& offset)
+{
+    const WorldPosition anchor = start.FrameAnchor();
+    const Vector3 frameStart = start - anchor;
+    std::vector<GameEngine::SplineLayout::CenterSample> center;
+    for (float32 x = 0.0f; x <= 24.0f; x += 2.0f)
+        center.push_back({frameStart + Vector3(x, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f)});
+    const std::vector<std::pair<uint32, uint32>> chunks{{0u, static_cast<uint32>(center.size() - 1u)}};
+    const std::vector<SplineRecipes::PendingConformTarget> targets{{start + offset, GUID::Generate(), false}};
+    SplineRecipes::ChunkModelHold hold;
+    const std::vector<bool> waits =
+        SplineRecipes::HoldChunksForPendingModels(center, chunks, targets, anchor,
+                                                  GameEngine::ECS::EntityHandle::FromBits(1u), hold);
+    return {waits.front(), waits.front() && !SplineRecipes::ChunkModelHoldReleases(hold, targets)};
+}
+
+// 30 m beside the middle of the run: inside kConformHoldMarginMetres of it.
+const Vector3 kBesideTheRun{12.0f, 0.0f, 30.0f};
+// 100 m past the end of the run: outside the margin.
+const Vector3 kPastTheRun{124.0f, 0.0f, 0.0f};
+
+} // namespace
+
+TEST(SplineConformModelHold, AModelLoadingBesideARunNearTheOriginHoldsItsChunkAndOneFarPastItDoesNot)
+{
+    const WorldPosition start{5.0, 0.0, -3.0};
+    const ModelHoldOutcome beside = HoldOfOneChunk(start, kBesideTheRun);
+    EXPECT_TRUE(beside.Waits);
+    EXPECT_TRUE(beside.StillHeld);
+    EXPECT_FALSE(HoldOfOneChunk(start, kPastTheRun).Waits);
+}
+
+TEST(SplineConformModelHold, AModelLoadingBesideARunFarOutHoldsItsChunkAndOneFarPastItDoesNot)
+{
+    const WorldPosition start{300000.012, 0.0, 299999.987};
+    const ModelHoldOutcome beside = HoldOfOneChunk(start, kBesideTheRun);
+    EXPECT_TRUE(beside.Waits) << "the hold compared the world target with the frame bounds";
+    EXPECT_TRUE(beside.StillHeld) << "the release compared the world target with the frame bounds";
+    EXPECT_FALSE(HoldOfOneChunk(start, kPastTheRun).Waits);
 }

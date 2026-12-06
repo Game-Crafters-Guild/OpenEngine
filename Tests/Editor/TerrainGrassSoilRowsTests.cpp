@@ -20,6 +20,7 @@
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UIElementSearch.h"
 
 #include <cstdint>
 #include <optional>
@@ -31,25 +32,8 @@ using Components::TerrainGrass;
 namespace
 {
 
-Label* FindLabel(UIElement& element, const std::string& text)
-{
-    if (auto* label = dynamic_cast<Label*>(&element); label && label->GetText() == text)
-        return label;
-    for (const auto& child : element.GetChildren())
-        if (Label* found = FindLabel(*child, text))
-            return found;
-    return nullptr;
-}
-
-FloatField* FindFloatField(UIElement& element)
-{
-    if (auto* field = dynamic_cast<FloatField*>(&element))
-        return field;
-    for (const auto& child : element.GetChildren())
-        if (FloatField* found = FindFloatField(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
+using EditorTesting::FindLabel;
 
 class TerrainGrassSoilRowsTest : public ::testing::Test
 {
@@ -91,7 +75,7 @@ protected:
         Label* label = FindLabel(parent, text);
         if (!label || !label->GetParent() || !label->GetParent()->GetParent())
             return nullptr;
-        return FindFloatField(*label->GetParent()->GetParent());
+        return FindFirst<FloatField>(*label->GetParent()->GetParent());
     }
 
     const TerrainGrass& Grass() const { return *world.GetComponent<TerrainGrass>(entity); }

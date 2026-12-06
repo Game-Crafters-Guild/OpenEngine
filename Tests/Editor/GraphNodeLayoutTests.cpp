@@ -985,6 +985,28 @@ TEST(GraphNodeLayoutTests, NodePortLabelsAbbreviateButTooltipsKeepFullNames)
         << "the tooltip keeps the full name";
 }
 
+// A word of a long port name matches a table word in any ASCII letter case and shows the table's
+// short form. A byte over 127 matches no letter.
+TEST(GraphNodeLayoutTests, PortLabelWordsMatchTheTableInAnyLetterCase)
+{
+    using GraphPortLabels::AbbreviateForNode;
+
+    EXPECT_EQ(AbbreviateForNode("cycle seconds"), "cycle Sec");
+    EXPECT_EQ(AbbreviateForNode("POSITION SMOOTHING"), "Pos Smooth");
+    EXPECT_EQ(AbbreviateForNode("Blend dURATION"), "Blend Dur");
+    EXPECT_EQ(AbbreviateForNode("Rotation Second\xD3"), "Rot Second\xD3");
+}
+
+// A long port name is cut at each space: spaces between and after its words stay where they are,
+// and spaces before its first word are dropped.
+TEST(GraphNodeLayoutTests, LongPortLabelsKeepTheSpacesAfterTheirFirstWord)
+{
+    using GraphPortLabels::AbbreviateForNode;
+
+    EXPECT_EQ(AbbreviateForNode("Position  Smoothing "), "Pos  Smooth ");
+    EXPECT_EQ(AbbreviateForNode("  Rotation Seconds"), "Rot Sec");
+}
+
 // A port with no display name reads its id as words, acronyms kept whole.
 TEST(GraphNodeLayoutTests, PortWithoutDisplayNameReadsItsIdAsWords)
 {
@@ -993,6 +1015,17 @@ TEST(GraphNodeLayoutTests, PortWithoutDisplayNameReadsItsIdAsWords)
     EXPECT_EQ(GraphNodeMetrics::PortDisplayLabel(port), "World UV Scale");
     port.DisplayName = "Scale";
     EXPECT_EQ(GraphNodeMetrics::PortDisplayLabel(port), "Scale");
+}
+
+// A parameter text is a vector only in the form "vecN(...)" with N from 2 to 4. Text of that shape
+// with another prefix stays text: other letters, an upper-case letter or a byte over 127.
+TEST(GraphNodeLayoutTests, VectorTextNeedsTheVecPrefix)
+{
+    EXPECT_EQ(GraphNodeMetrics::VecTextComponentCount("vec3(1, 2, 3)"), 3);
+    EXPECT_EQ(GraphNodeMetrics::VecTextComponentCount("vec2()"), 2);
+    EXPECT_EQ(GraphNodeMetrics::VecTextComponentCount("abc3(1, 2, 3)"), 0);
+    EXPECT_EQ(GraphNodeMetrics::VecTextComponentCount("Vec3(1, 2, 3)"), 0);
+    EXPECT_EQ(GraphNodeMetrics::VecTextComponentCount("\xF6" "ec3(1, 2, 3)"), 0);
 }
 
 TEST(GraphNodeLayoutTests, StackedFloatBoxesShareTheMostConstrainedWidth)

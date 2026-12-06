@@ -22,6 +22,13 @@ struct EnginePublicTypeLayout
     /// itself and pass having measured nothing.
     bool NDebugDefined;
 
+    /// _DEBUG state of the translation unit that produced the sizes below.
+    /// On non-MSVC toolchains the two probes also flip _DEBUG so any public
+    /// header that gates a data member on _DEBUG instead of
+    /// GE_DEBUG_INSTRUMENTATION fails here. On MSVC _DEBUG selects the CRT
+    /// flavor and cannot be toggled per translation unit.
+    bool DebugMacroDefined;
+
     std::size_t RenderServices;
     std::size_t MeshGPURegistry;
     std::size_t MaterialBinder;
@@ -30,6 +37,8 @@ struct EnginePublicTypeLayout
     std::size_t WorkStealingThreadPool;
     std::size_t TaskDependencyGraph;
     std::size_t ApplicationConfig;
+    std::size_t UIManager;
+    std::size_t UiDispatcher;
 };
 
 /// Measured with NDEBUG defined (a shipping game's configuration).

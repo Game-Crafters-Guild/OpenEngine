@@ -1,19 +1,20 @@
-// Editor teardown is a no-heartbeat window: nothing calls NotifyAlive between
-// the last frame and process exit. These tests lock the three parts of
-// watching it — the watchdog's shutdown clock, the capture policy that keeps
-// the diagnostic from suspending a main thread mid-teardown, and main.cpp
-// keeping the watchdog alive across Application::Shutdown — and the job
-// system's occupancy in a frame stall's report, which teardown reports leave
-// out because teardown destroys the pool.
+// The hang watchdog's reports: the teardown clock, main.cpp keeping the watchdog alive across
+// Application::Shutdown, the job system's occupancy in a frame stall's report, and the stack
+// capture, which must not wait on a lock that the watched thread holds.
 
 #include <gtest/gtest.h>
 
 #include "Diagnostics/MainThreadHangWatchdog.h"
+#include "Engine/Build/CancellableShellProcess.h"
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Logger/Backtrace.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Platform/Shell.h"
+#include "Types/PathUtils.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,8 +24,13 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -75,6 +81,7 @@ class WatchdogLogCapture
                     return;
                 std::lock_guard<std::mutex> lock(m_Mutex);
                 m_Lines.push_back(message.Message);
+                m_Arrived.notify_all();
             });
     }
 
@@ -87,10 +94,25 @@ class WatchdogLogCapture
         return m_Lines;
     }
 
+    // Waits until a collected line holds `text`, at most `bound`. It does not flush the logger, so a
+    // thread that holds a lock the logger's thread can need may call it.
+    bool WaitForLine(std::string_view text, std::chrono::milliseconds bound) const
+    {
+        std::unique_lock<std::mutex> lock(m_Mutex);
+        return m_Arrived.wait_for(lock, bound, [this, text] { return HasLine(text); });
+    }
+
   private:
+    bool HasLine(std::string_view text) const
+    {
+        return std::any_of(m_Lines.begin(), m_Lines.end(),
+                           [text](const std::string& line) { return line.find(text) != std::string::npos; });
+    }
+
     Logger::CallbackSink* m_Sink = nullptr;
     std::uint64_t m_CallbackId = 0;
     mutable std::mutex m_Mutex;
+    mutable std::condition_variable m_Arrived;
     std::vector<std::string> m_Lines;
 };
 
@@ -137,14 +159,245 @@ struct GateOpener
     ~GateOpener() { Target.Open(); }
 };
 
-// The stall report, wherever it sits among banner lines.
-std::string FindStallLine(const std::vector<std::string>& lines)
+// The first line that holds `text`, or an empty string.
+std::string FindLine(const std::vector<std::string>& lines, std::string_view text)
 {
     for (const std::string& line : lines)
-        if (line.find("unresponsive") != std::string::npos)
+        if (line.find(text) != std::string::npos)
             return line;
     return {};
 }
+
+// The text that only the stall line of a report holds. The stack line holds "unresponsive" too.
+constexpr std::string_view kStallLineText = "main thread unresponsive for";
+
+// The stall report, wherever it sits among banner lines.
+std::string FindStallLine(const std::vector<std::string>& lines)
+{
+    return FindLine(lines, kStallLineText);
+}
+
+#ifdef _WIN32
+
+// The line that holds the stack of the first stall report.
+std::string FindStackLine(const std::vector<std::string>& lines)
+{
+    return FindLine(lines, "main-thread stack");
+}
+
+// A stall of this length holds its lock for several polls of the watchdog past the report threshold.
+constexpr std::chrono::milliseconds kLockedStall{2000};
+// A watchdog that does not report, or does not resume the watched thread, in this time is stuck.
+constexpr std::chrono::seconds kStuckBound{20};
+// The watchdog's thread needs the heap and the loader to start. A test that takes one of them waits
+// this long first, so the thread is in its loop when the stall starts.
+constexpr std::chrono::milliseconds kWatchdogStartSettle{500};
+// More stack than the watchdog copies: kStackCopyBytes in MainThreadHangWatchdog.cpp.
+constexpr size_t kDeeperThanTheStackCopy = 512 * 1024;
+// More frames than a report keeps: kMaxStackFrames in MainThreadHangWatchdog.cpp.
+constexpr int kMoreFramesThanAReportKeeps = 60;
+// The line a report ends with when it has more frames than it keeps, and when the stack is deeper
+// than the copy. Each bound has its own line.
+constexpr std::string_view kFrameBoundLine = "a report keeps the innermost 48 frames";
+constexpr std::string_view kCopyBoundLine = "KiB that a capture copies";
+// The loader test's body runs in a child process. The body ends its own process when it is not over
+// after kLoaderBodyBound, and the test stops a child that is still alive after kLoaderChildWait.
+constexpr std::chrono::seconds kLoaderBodyBound{45};
+constexpr std::chrono::seconds kLoaderChildWait{60};
+constexpr UINT kLoaderBodyBoundExitCode = 86;
+
+void SetCaptureTestThresholds()
+{
+    SetEnvVar("GE_HANG_WATCHDOG", "1");
+    SetEnvVar("GE_HANG_WATCHDOG_MS", "300");
+    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "");
+}
+
+// A capture that does not resume the watched thread would hang the test. This resumes the thread
+// after kStuckBound, so the test fails instead. Its thread makes system calls only: the watched
+// thread can own the heap lock, and an allocation would wait on that lock.
+class SuspendedThreadRescue
+{
+  public:
+    // Call on the watched thread, before it takes the lock it stalls under.
+    SuspendedThreadRescue()
+    {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &m_Watched, 0, FALSE,
+                        DUPLICATE_SAME_ACCESS);
+        m_Started = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_StallEnded = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_Thread = std::thread(&SuspendedThreadRescue::Run, this);
+        WaitForSingleObject(m_Started, INFINITE);
+    }
+
+    ~SuspendedThreadRescue()
+    {
+        EndStall();
+        CloseHandle(m_StallEnded);
+        CloseHandle(m_Started);
+        CloseHandle(m_Watched);
+    }
+
+    SuspendedThreadRescue(const SuspendedThreadRescue&) = delete;
+    SuspendedThreadRescue& operator=(const SuspendedThreadRescue&) = delete;
+
+    // The watched thread calls this when its stall is over. Returns true when the bound passed first.
+    bool EndStall()
+    {
+        SetEvent(m_StallEnded);
+        if (m_Thread.joinable())
+            m_Thread.join();
+        return m_BoundPassed;
+    }
+
+    // The suspend count the watched thread had when the bound passed: 1 when a capture left it suspended.
+    DWORD SuspendCountAtBound() const { return m_SuspendCountAtBound; }
+
+  private:
+    void Run()
+    {
+        SetEvent(m_Started);
+        const auto boundMs = static_cast<DWORD>(std::chrono::milliseconds(kStuckBound).count());
+        if (WaitForSingleObject(m_StallEnded, boundMs) != WAIT_TIMEOUT)
+            return;
+        m_BoundPassed = true;
+        m_SuspendCountAtBound = ResumeThread(m_Watched);
+    }
+
+    HANDLE m_Watched = nullptr;
+    HANDLE m_Started = nullptr;
+    HANDLE m_StallEnded = nullptr;
+    // Written by the rescue thread, read after the join.
+    bool m_BoundPassed = false;
+    DWORD m_SuspendCountAtBound = 0;
+    std::thread m_Thread;
+};
+
+// Ends this process when the object is still alive `bound` after its construction. The loader test's
+// body holds one, so its child process ends within that bound even when the parent died. Its thread
+// makes system calls only.
+class ProcessEndBound
+{
+  public:
+    explicit ProcessEndBound(std::chrono::milliseconds bound)
+        : m_BoundMs(static_cast<DWORD>(bound.count()))
+    {
+        m_Released = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_Thread = std::thread(&ProcessEndBound::Run, this);
+    }
+
+    ~ProcessEndBound()
+    {
+        SetEvent(m_Released);
+        m_Thread.join();
+        CloseHandle(m_Released);
+    }
+
+    ProcessEndBound(const ProcessEndBound&) = delete;
+    ProcessEndBound& operator=(const ProcessEndBound&) = delete;
+
+  private:
+    void Run()
+    {
+        if (WaitForSingleObject(m_Released, m_BoundMs) == WAIT_TIMEOUT)
+            TerminateProcess(GetCurrentProcess(), kLoaderBodyBoundExitCode);
+    }
+
+    DWORD m_BoundMs = 0;
+    HANDLE m_Released = nullptr;
+    std::thread m_Thread;
+};
+
+std::string DescribeStuckStall(const SuspendedThreadRescue& rescue)
+{
+    return "the watched thread did not end its stall in " + std::to_string(kStuckBound.count()) +
+           " s and was resumed by the test; its suspend count was " + std::to_string(rescue.SuspendCountAtBound()) +
+           " (1: a capture left it suspended)";
+}
+
+// The functions below stay in the stack of the thread that a capture test watches. Each has its own
+// code, so the linker keeps each at its own address.
+__declspec(noinline) void StallWhileThisThreadOwnsTheHeapLock()
+{
+    const HANDLE heap = GetProcessHeap();
+    HeapLock(heap);
+    std::this_thread::sleep_for(kLockedStall);
+    HeapUnlock(heap);
+}
+
+__declspec(noinline) int WalkProbeInner(const WatchdogLogCapture& capture)
+{
+    return capture.WaitForLine(kStallLineText, kStuckBound) ? 1 : 0;
+}
+
+__declspec(noinline) int WalkProbeMiddle(const WatchdogLogCapture& capture)
+{
+    return 2 + WalkProbeInner(capture);
+}
+
+__declspec(noinline) int WalkProbeOuter(const WatchdogLogCapture& capture)
+{
+    return 4 + WalkProbeMiddle(capture);
+}
+
+__declspec(noinline) int WalkProbeDeepOuter(const WatchdogLogCapture& capture)
+{
+    volatile char deepFrame[kDeeperThanTheStackCopy];
+    deepFrame[0] = 8;
+    deepFrame[kDeeperThanTheStackCopy - 1] = 8;
+    return deepFrame[0] + WalkProbeMiddle(capture);
+}
+
+// One frame for each level. Each level reads its own local after the call returns, so the compiler
+// cannot turn the recursion into a loop.
+__declspec(noinline) int WalkProbeRecursion(const WatchdogLogCapture& capture, int depth)
+{
+    volatile int reported = depth == 0 ? WalkProbeInner(capture) : WalkProbeRecursion(capture, depth - 1);
+    return reported;
+}
+
+__declspec(noinline) int WalkProbeDeepRecursion(const WatchdogLogCapture& capture)
+{
+    volatile char deepFrame[kDeeperThanTheStackCopy];
+    deepFrame[0] = 8;
+    deepFrame[kDeeperThanTheStackCopy - 1] = 8;
+    return deepFrame[0] + WalkProbeRecursion(capture, kMoreFramesThanAReportKeeps);
+}
+
+// The loader's notice of a library load, from ntdll's LdrRegisterDllNotification. It comes on the
+// loading thread before the loader links the library: that thread is the loader's load owner, and a
+// load on another thread waits for it.
+constexpr ULONG kLoaderNoticeLoaded = 1;
+using LoaderNotice = void(CALLBACK*)(ULONG reason, const void* data, void* context);
+using RegisterLoaderNotice = LONG(NTAPI*)(ULONG flags, LoaderNotice notice, void* context, void** cookie);
+using UnregisterLoaderNotice = LONG(NTAPI*)(void* cookie);
+
+struct LoaderStall
+{
+    const WatchdogLogCapture* Capture = nullptr;
+    DWORD WatchedThreadId = 0;
+    // The watched thread got the notice.
+    bool Entered = false;
+    // The stall report came while the watched thread was inside the loader.
+    bool ReportedInside = false;
+};
+
+void CALLBACK StallInsideTheLoader(ULONG reason, const void*, void* context)
+{
+    LoaderStall& stall = *static_cast<LoaderStall*>(context);
+    if (reason != kLoaderNoticeLoaded || GetCurrentThreadId() != stall.WatchedThreadId || stall.Entered)
+        return;
+    stall.Entered = true;
+    stall.ReportedInside = stall.Capture->WaitForLine(kStallLineText, kStuckBound);
+}
+
+// A library with no work of its own, staged beside this executable.
+std::filesystem::path LoaderProbePath()
+{
+    return GameEngine::Platform::GetExecutablePath().parent_path() / "HangWatchdogLoaderProbe.dll";
+}
+
+#endif // _WIN32
 
 } // namespace
 
@@ -157,7 +410,6 @@ TEST(MainThreadHangWatchdogTest, ShutdownWatchReportsAStalledTeardown)
     SetEnvVar("GE_HANG_WATCHDOG", "1");
     SetEnvVar("GE_HANG_WATCHDOG_MS", "100000");
     SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "400");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_STACKS", "");
 
     WatchdogLogCapture capture;
     ScopedWatchdog watchdog;
@@ -174,83 +426,11 @@ TEST(MainThreadHangWatchdogTest, ShutdownWatchReportsAStalledTeardown)
 
     const std::vector<std::string> lines = capture.Lines();
     ASSERT_FALSE(lines.empty()) << "teardown stall went unreported";
-    EXPECT_NE(lines.front().find("unresponsive"), std::string::npos) << lines.front();
+    EXPECT_NE(lines.front().find(kStallLineText), std::string::npos) << lines.front();
     EXPECT_NE(lines.front().find("phase: shutdown"), std::string::npos) << lines.front();
 }
 
-// A teardown report must not suspend the main thread by default. The capture
-// runs dbghelp inside the suspend window, and dbghelp allocates and touches the
-// loader: freezing a main thread that holds the CRT heap or loader lock — which
-// teardown does constantly — deadlocks the diagnostic against the shutdown it
-// is watching. So the default report carries no stack, and says how to get one.
-TEST(MainThreadHangWatchdogTest, TeardownStackCaptureIsOffUnlessArmed)
-{
-#ifndef _WIN32
-    GTEST_SKIP() << "in-process stack capture is implemented only under _WIN32 "
-                    "(MainThreadHangWatchdog.cpp); off Windows the stall report "
-                    "carries no stack and has no capture to arm";
-#endif
-    SetEnvVar("GE_HANG_WATCHDOG", "1");
-    SetEnvVar("GE_HANG_WATCHDOG_MS", "100000");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "400");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_STACKS", "");
-
-    WatchdogLogCapture capture;
-    ScopedWatchdog watchdog;
-    MainThreadHangWatchdog::NotifyAlive();
-    MainThreadHangWatchdog::BeginShutdownWatch();
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-    MainThreadHangWatchdog::Stop();
-
-    const std::string stall = FindStallLine(capture.Lines());
-    ASSERT_FALSE(stall.empty()) << "teardown stall went unreported";
-    EXPECT_EQ(stall.find("main-thread stack:"), std::string::npos)
-        << "teardown suspended the main thread by default: " << stall;
-    EXPECT_NE(stall.find("GE_HANG_WATCHDOG_SHUTDOWN_STACKS=1"), std::string::npos)
-        << "the report does not say how to get a stack: " << stall;
-}
-
-// Armed, the capture is back — and says so, naming the deadlock it risks. An
-// opt-in hazard that arms silently is the same defect as one that is on by
-// default: nobody reading the log knows the diagnostic can be the cause.
-TEST(MainThreadHangWatchdogTest, ArmedTeardownCaptureNamesItsHazard)
-{
-#ifndef _WIN32
-    GTEST_SKIP() << "in-process stack capture is implemented only under _WIN32 "
-                    "(MainThreadHangWatchdog.cpp); off Windows the stall report "
-                    "carries no stack and has no capture to arm";
-#endif
-    SetEnvVar("GE_HANG_WATCHDOG", "1");
-    SetEnvVar("GE_HANG_WATCHDOG_MS", "100000");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "400");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_STACKS", "1");
-
-    WatchdogLogCapture capture;
-    ScopedWatchdog watchdog;
-    MainThreadHangWatchdog::NotifyAlive();
-    MainThreadHangWatchdog::BeginShutdownWatch();
-
-    const std::vector<std::string> armLines = capture.Lines();
-    ASSERT_FALSE(armLines.empty()) << "arming the teardown capture logged nothing";
-    EXPECT_NE(armLines.front().find("GE_HANG_WATCHDOG_SHUTDOWN_STACKS=1"),
-              std::string::npos)
-        << armLines.front();
-    EXPECT_NE(armLines.front().find("deadlock"), std::string::npos)
-        << "the arming line does not name the hazard: " << armLines.front();
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-    MainThreadHangWatchdog::Stop();
-
-    const std::string stall = FindStallLine(capture.Lines());
-    ASSERT_FALSE(stall.empty()) << "teardown stall went unreported";
-    EXPECT_NE(stall.find("main-thread stack:"), std::string::npos)
-        << "armed, but no stack captured: " << stall;
-
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_STACKS", "");
-}
-
-// The other side of the same switch: a healthy shutdown is silent. Teardown is
+// The other side of the shutdown clock: a healthy shutdown is silent. Teardown is
 // seconds of heartbeat-free work, so the frame threshold would report every
 // quit as a hang — BeginShutdownWatch has to move off it, not just relabel the
 // phase.
@@ -259,7 +439,6 @@ TEST(MainThreadHangWatchdogTest, HealthyTeardownIsSilentUnderTheDefaultThreshold
     SetEnvVar("GE_HANG_WATCHDOG", "1");
     SetEnvVar("GE_HANG_WATCHDOG_MS", "300");
     SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_STACKS", "");
 
     WatchdogLogCapture capture;
     ScopedWatchdog watchdog;
@@ -302,7 +481,6 @@ TEST(MainThreadHangWatchdogTest, StallReportNamesWhatEachJobSystemThreadRuns)
     SetEnvVar("GE_HANG_WATCHDOG", "1");
     SetEnvVar("GE_HANG_WATCHDOG_MS", "300");
     SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_STACKS", "");
 
     Gate gate;
     JobSystem::WorkStealingThreadPool pool(2);
@@ -350,7 +528,6 @@ TEST(MainThreadHangWatchdogTest, TeardownReportLeavesTheJobSystemOut)
     SetEnvVar("GE_HANG_WATCHDOG", "1");
     SetEnvVar("GE_HANG_WATCHDOG_MS", "100000");
     SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "400");
-    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_STACKS", "");
 
     JobSystem::WorkStealingThreadPool pool(1);
     WatchdogLogCapture capture;
@@ -366,3 +543,230 @@ TEST(MainThreadHangWatchdogTest, TeardownReportLeavesTheJobSystemOut)
     EXPECT_EQ(stall.find("job system threads:"), std::string::npos)
         << "a teardown report read the job system: " << stall;
 }
+
+// The stack capture exists on Windows only: MainThreadHangWatchdog.cpp.
+#ifdef _WIN32
+
+// A teardown stall is reported with the main thread's stack, as a frame stall is.
+TEST(MainThreadHangWatchdogTest, TeardownStallReportCarriesTheStack)
+{
+    SetEnvVar("GE_HANG_WATCHDOG", "1");
+    SetEnvVar("GE_HANG_WATCHDOG_MS", "100000");
+    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "400");
+
+    WatchdogLogCapture capture;
+    {
+        ScopedWatchdog watchdog;
+        MainThreadHangWatchdog::NotifyAlive();
+        MainThreadHangWatchdog::BeginShutdownWatch();
+        EXPECT_TRUE(capture.WaitForLine("phase: shutdown", kStuckBound)) << "teardown stall went unreported";
+    }
+
+    const std::string stack = FindStackLine(capture.Lines());
+    EXPECT_NE(stack.find("TestBody"), std::string::npos) << "the teardown report has no stack: " << stack;
+}
+
+// The capture walks a copy of the stack after the thread runs again. The copy must give the frames
+// that the thread had: the innermost first, out to the test body.
+TEST(MainThreadHangWatchdogTest, CaptureNamesTheCallChainOfTheStalledThread)
+{
+    SetCaptureTestThresholds();
+
+    WatchdogLogCapture capture;
+    {
+        ScopedWatchdog watchdog;
+        MainThreadHangWatchdog::NotifyAlive();
+        EXPECT_EQ(WalkProbeOuter(capture), 7) << "the stall went unreported";
+    }
+
+    const std::string stack = FindStackLine(capture.Lines());
+    const size_t inner = stack.find("WalkProbeInner");
+    const size_t middle = stack.find("WalkProbeMiddle");
+    const size_t outer = stack.find("WalkProbeOuter");
+    const size_t body = stack.find("TestBody");
+    ASSERT_NE(inner, std::string::npos) << stack;
+    ASSERT_NE(middle, std::string::npos) << stack;
+    ASSERT_NE(outer, std::string::npos) << stack;
+    ASSERT_NE(body, std::string::npos) << stack;
+    EXPECT_LT(inner, middle) << stack;
+    EXPECT_LT(middle, outer) << stack;
+    EXPECT_LT(outer, body) << stack;
+    EXPECT_EQ(stack.find("outer frames cut"), std::string::npos) << stack;
+}
+
+// The copy has a size bound. A stack deeper than the bound keeps its inner frames, loses the outer
+// ones, and the report says so.
+TEST(MainThreadHangWatchdogTest, CaptureOfAStackDeeperThanTheCopyKeepsTheInnerFrames)
+{
+    SetCaptureTestThresholds();
+
+    WatchdogLogCapture capture;
+    {
+        ScopedWatchdog watchdog;
+        MainThreadHangWatchdog::NotifyAlive();
+        EXPECT_EQ(WalkProbeDeepOuter(capture), 11) << "the stall went unreported";
+    }
+
+    const std::string stack = FindStackLine(capture.Lines());
+    const size_t inner = stack.find("WalkProbeInner");
+    const size_t middle = stack.find("WalkProbeMiddle");
+    ASSERT_NE(inner, std::string::npos) << stack;
+    ASSERT_NE(middle, std::string::npos) << stack;
+    EXPECT_LT(inner, middle) << stack;
+    EXPECT_EQ(stack.find("TestBody"), std::string::npos) << "a frame from above the copy: " << stack;
+    EXPECT_NE(stack.find(kCopyBoundLine), std::string::npos) << "the report does not say that the copy cut it: " << stack;
+    EXPECT_EQ(stack.find(kFrameBoundLine), std::string::npos) << stack;
+}
+
+// A report keeps a bounded count of frames. A stack with more frames keeps its inner frames, and the
+// report says that the frame bound cut it. The copy holds the whole stack, so its line is absent.
+TEST(MainThreadHangWatchdogTest, CaptureOfMoreFramesThanAReportKeepsSaysSo)
+{
+    SetCaptureTestThresholds();
+
+    WatchdogLogCapture capture;
+    {
+        ScopedWatchdog watchdog;
+        MainThreadHangWatchdog::NotifyAlive();
+        EXPECT_EQ(WalkProbeRecursion(capture, kMoreFramesThanAReportKeeps), 1) << "the stall went unreported";
+    }
+
+    const std::string stack = FindStackLine(capture.Lines());
+    EXPECT_NE(stack.find("WalkProbeInner"), std::string::npos) << stack;
+    EXPECT_NE(stack.find("WalkProbeRecursion"), std::string::npos) << stack;
+    EXPECT_EQ(stack.find("TestBody"), std::string::npos) << "a frame from beyond the frame bound: " << stack;
+    EXPECT_NE(stack.find(kFrameBoundLine), std::string::npos) << "the report does not say that the frame bound cut it: " << stack;
+    EXPECT_EQ(stack.find(kCopyBoundLine), std::string::npos) << stack;
+}
+
+// A stack that has more frames than a report keeps and is deeper than the copy gets both lines.
+TEST(MainThreadHangWatchdogTest, CaptureCutByBothBoundsSaysBoth)
+{
+    SetCaptureTestThresholds();
+
+    WatchdogLogCapture capture;
+    {
+        ScopedWatchdog watchdog;
+        MainThreadHangWatchdog::NotifyAlive();
+        EXPECT_EQ(WalkProbeDeepRecursion(capture), 9) << "the stall went unreported";
+    }
+
+    const std::string stack = FindStackLine(capture.Lines());
+    EXPECT_NE(stack.find("WalkProbeInner"), std::string::npos) << stack;
+    EXPECT_NE(stack.find(kFrameBoundLine), std::string::npos) << "the report does not say that the frame bound cut it: " << stack;
+    EXPECT_NE(stack.find(kCopyBoundLine), std::string::npos) << "the report does not say that the copy cut it: " << stack;
+}
+
+// The watched thread owns the process heap's lock for its whole stall, and every allocation of the
+// watchdog waits for that lock. The capture must show the thread where it holds the lock, and must
+// not leave it suspended.
+TEST(MainThreadHangWatchdogTest, CaptureShowsAThreadThatOwnsTheHeapLock)
+{
+    SetCaptureTestThresholds();
+
+    WatchdogLogCapture capture;
+    SuspendedThreadRescue rescue;
+    bool stuck = false;
+    {
+        ScopedWatchdog watchdog;
+        std::this_thread::sleep_for(kWatchdogStartSettle);
+        MainThreadHangWatchdog::NotifyAlive();
+        StallWhileThisThreadOwnsTheHeapLock();
+        stuck = rescue.EndStall();
+    }
+
+    EXPECT_FALSE(stuck) << DescribeStuckStall(rescue);
+    const std::string stack = FindStackLine(capture.Lines());
+    EXPECT_NE(stack.find("StallWhileThisThreadOwnsTheHeapLock"), std::string::npos)
+        << "the capture does not show the thread while it owned the heap lock: " << stack;
+}
+
+// The body of StallInsideTheLoaderIsReportedWhileItLasts, which runs it in a child process. The stall
+// must be reported while it lasts, with the stack after it, and the capture must not leave the
+// thread suspended.
+TEST(MainThreadHangWatchdogTest, DISABLED_StallInsideTheLoaderInANewProcess)
+{
+    ProcessEndBound processEndBound(kLoaderBodyBound);
+    SetCaptureTestThresholds();
+
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto registerNotice =
+        reinterpret_cast<RegisterLoaderNotice>(reinterpret_cast<void*>(GetProcAddress(ntdll, "LdrRegisterDllNotification")));
+    const auto unregisterNotice =
+        reinterpret_cast<UnregisterLoaderNotice>(reinterpret_cast<void*>(GetProcAddress(ntdll, "LdrUnregisterDllNotification")));
+    ASSERT_NE(registerNotice, nullptr);
+    ASSERT_NE(unregisterNotice, nullptr);
+
+    WatchdogLogCapture capture;
+    LoaderStall stall{.Capture = &capture, .WatchedThreadId = GetCurrentThreadId()};
+    void* cookie = nullptr;
+    ASSERT_EQ(registerNotice(0, StallInsideTheLoader, &stall, &cookie), 0);
+
+    const std::filesystem::path probePath = LoaderProbePath();
+    SuspendedThreadRescue rescue;
+    HMODULE probe = nullptr;
+    bool stuck = false;
+    {
+        ScopedWatchdog watchdog;
+        std::this_thread::sleep_for(kWatchdogStartSettle);
+        MainThreadHangWatchdog::NotifyAlive();
+        probe = LoadLibraryW(probePath.c_str());
+        stuck = rescue.EndStall();
+    }
+    unregisterNotice(cookie);
+    ASSERT_NE(probe, nullptr) << "cannot load " << probePath.string();
+    FreeLibrary(probe);
+
+    ASSERT_TRUE(stall.Entered) << "the loader gave no notice of the load on the watched thread";
+    EXPECT_FALSE(stuck) << DescribeStuckStall(rescue);
+    EXPECT_TRUE(stall.ReportedInside) << "no stall report while the watched thread was inside the loader";
+    const std::string stack = FindStackLine(capture.Lines());
+    EXPECT_NE(stack.find("StallInsideTheLoader"), std::string::npos)
+        << "the capture does not show the thread inside the loader: " << stack;
+}
+
+// The watched thread stalls inside LoadLibraryW as the loader's load owner, the state in which a
+// library load on another thread waits for it. DbgHelp loads a library only at its first walk through
+// a module, so the body runs in a new process, where no capture ran before it.
+TEST(MainThreadHangWatchdogTest, StallInsideTheLoaderIsReportedWhileItLasts)
+{
+    const GameEngine::ShellProcessResult child = GameEngine::RunProcessCaptured(
+        GameEngine::PathToUtf8(GameEngine::Platform::GetExecutablePath()),
+        {"--gtest_filter=MainThreadHangWatchdogTest.DISABLED_StallInsideTheLoaderInANewProcess",
+         "--gtest_also_run_disabled_tests"},
+        kLoaderChildWait);
+
+    const bool passed = !child.cancelled && child.exitCode == 0 &&
+                        child.output.find("[  PASSED  ] 1 test") != std::string::npos;
+    EXPECT_TRUE(passed) << "the body failed in its child process (exit code " << child.exitCode
+                        << (child.cancelled ? ", stopped at the bound of the wait" : "") << "); its output:\n"
+                        << child.output;
+}
+
+// An Error log's backtrace holds Logger::DbgHelpMutex() on the thread that logs. A thread that
+// stalls while it holds that mutex must be reported while the stall lasts, with the stack after it.
+TEST(MainThreadHangWatchdogTest, StallUnderTheDbgHelpMutexIsReportedWhileItLasts)
+{
+    SetCaptureTestThresholds();
+
+    WatchdogLogCapture capture;
+    SuspendedThreadRescue rescue;
+    bool reportedWhileHeld = false;
+    bool stuck = false;
+    {
+        ScopedWatchdog watchdog;
+        MainThreadHangWatchdog::NotifyAlive();
+        {
+            std::lock_guard<std::mutex> dbghelpLock(Logger::DbgHelpMutex());
+            reportedWhileHeld = capture.WaitForLine(kStallLineText, kStuckBound);
+        }
+        stuck = rescue.EndStall();
+    }
+
+    EXPECT_FALSE(stuck) << DescribeStuckStall(rescue);
+    EXPECT_TRUE(reportedWhileHeld) << "no stall report while the watched thread held the DbgHelp mutex";
+    const std::string stack = FindStackLine(capture.Lines());
+    EXPECT_NE(stack.find("TestBody"), std::string::npos) << "the report has no stack: " << stack;
+}
+
+#endif // _WIN32

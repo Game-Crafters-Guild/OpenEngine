@@ -1,0 +1,36 @@
+#version 450
+// Test-only: the height fog in front of one sector-local sample per invocation, as the forward adapter takes it
+// (GE_EvaluateForwardFog, forward_fog.glsl), with the view parameters and the HeightFogParams block the
+// production upload nodes wrote. results[i] = (in-scatter, transmittance).
+layout(local_size_x = 1) in;
+
+#include "Includes/view_params.glsl"
+#define GE_HEIGHT_FOG 1
+#include "Includes/forward_fog.glsl"
+
+struct ProbeSample
+{
+    vec4 sectorLocal; // xyz = the position in its instance sector, meters
+    ivec4 sector;     // xyz = the instance sector
+    vec4 direction;   // unused here: every relative-frame probe shares the struct
+};
+
+layout(set = 0, binding = 10, std430) readonly buffer ProbeSamples
+{
+    ProbeSample samples[];
+};
+
+layout(set = 0, binding = 11, std430) writeonly buffer ProbeResults
+{
+    vec4 results[];
+};
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    ProbeSample s = samples[i];
+    ivec3 originSector = ivec3(ge_renderOrigin.xyz);
+    vec3 posRel = vec3(s.sector.xyz - originSector) * ge_renderOrigin.w + s.sectorLocal.xyz;
+    GE_ForwardFog fog = GE_EvaluateForwardFog(posRel, vec2(0.5));
+    results[i] = vec4(fog.Scattering, fog.Transmittance);
+}

@@ -74,7 +74,7 @@ void KeepPastOutline(PavingApproach& approach, std::span<const Vector2> outline)
 
 bool PavingApproach::operator==(const PavingApproach& other) const
 {
-    if (!(Owner == other.Owner) || Road != other.Road || HalfWidths != other.HalfWidths
+    if (!(Owner == other.Owner) || Road != other.Road || HalfWidths != other.HalfWidths || !(Anchor == other.Anchor)
         || Points.size() != other.Points.size())
         return false;
     // memcmp takes no null pointer, even for zero bytes.
@@ -85,7 +85,6 @@ PavingApproach BuildPavingApproach(const SG::PavedArm& arm, const SG::PavedArmSt
                                    const SG::GroundSampler& ground, std::span<const Vector2> outline)
 {
     PavingApproach approach;
-    approach.Road = arm.Road;
     const float32 toStop = ArcDelta(stop.NodeDistance, stop.StopDistance, arm.RoadLoopMeters);
     if (arm.Stations.empty() || toStop == 0.0f)
         return approach;

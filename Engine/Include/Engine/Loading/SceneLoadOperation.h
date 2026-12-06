@@ -45,7 +45,8 @@ class SceneLoadOperation
     /// Raised in the frame of Ready for SceneRevealPolicy::AtReady, and after Reveal() for
     /// SceneRevealPolicy::WhenGameReleases.
     Event<>& Revealed() const;
-    /// A newer SceneLoadMode::Single load replaced this one before it was revealed.
+    /// A newer SceneLoadMode::Single load replaced this one, or SceneLoader::CancelAll() ended it,
+    /// before it was revealed.
     Event<>& Cancelled() const;
     /// The load stopped with the reason: the scene could not be read (the world that was
     /// shown is untouched), could not be instantiated, or OnInstantiated refused it. An

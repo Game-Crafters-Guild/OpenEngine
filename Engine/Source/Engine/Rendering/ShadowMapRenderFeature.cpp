@@ -2,6 +2,7 @@
 #include "Engine/Rendering/CameraUtils.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
 
 #include "Logger/Logger.h"
 #include "Rendering/Camera/CameraDerivation.h"
@@ -9,6 +10,7 @@
 #include "Rendering/Core/BindlessResourceManager.h"
 #include "Rendering/Core/GPUCulling.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/RendererProfile.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector4.h"
@@ -32,6 +34,7 @@ using namespace ::GameEngine::Rendering;
 using Mathematics::AABB;
 using Mathematics::Matrix4x4;
 using Mathematics::Vector3;
+using Mathematics::Vector3Int;
 using Mathematics::Vector4;
 
 // Pull light position back by this factor (in units of bounding radius)
@@ -98,11 +101,9 @@ static constexpr float kExtentShrinkHysteresis = 0.85f;
 // the coverage test forces a refit. Costs the same fraction in worldPerTexel
 // (measured A/B against the per-frame refit baseline); buys tens of frames of
 // byte-stable fit under typical orbit/fly speeds.
-// Caster footprint drift allowance, as a fraction of the cascade half-extent
-// (= half the NDC range). While frozen, the fresh footprint may drift this far
-// outside the capture-time footprint; the cull adds the SAME fraction
-// (converted to world units) to its slack, so every caster the drifted
-// footprint can receive shadows from is present in the retained layer.
+// Footprint drift band, in light NDC (a fraction of the half extent). The cull
+// adds this slack to the frozen caster footprint. A frozen fit refits when a
+// fresh side or a frozen side lies more than this band past the other.
 static constexpr float kFreezeFootprintDriftFraction = 0.10f;
 // LOD drift bound: refit when the camera has travelled further than this
 // fraction of the cascade's far slice distance (floored for near cascades)
@@ -133,15 +134,14 @@ bool IsCasterReductionEnabled()
 // NDC corners in LH [1,0] reverse-Z depth: z=1 near, z=0 far.
 void ExtractFrustumCornersWS(const Matrix4x4& invViewProj, Vector3 outCorners[8])
 {
-    static constexpr float ndcCorners[8][4] = {
+    const Vector4 ndcCorners[8] = {
         {-1, -1, 1, 1}, { 1, -1, 1, 1}, { 1,  1, 1, 1}, {-1,  1, 1, 1}, // near (reverse-Z: z=1)
         {-1, -1, 0, 1}, { 1, -1, 0, 1}, { 1,  1, 0, 1}, {-1,  1, 0, 1}, // far  (reverse-Z: z=0)
     };
 
     for (int i = 0; i < 8; ++i)
     {
-        Vector4 ndc{ndcCorners[i][0], ndcCorners[i][1], ndcCorners[i][2], ndcCorners[i][3]};
-        Vector4 ws = invViewProj.Transform(ndc);
+        Vector4 ws = invViewProj.Transform(ndcCorners[i]);
         float invW = 1.0f / ws.w;
         outCorners[i] = Vector3{ws.x * invW, ws.y * invW, ws.z * invW};
     }
@@ -191,17 +191,14 @@ Vector3 CascadeLightUp(const Vector3& lightDirection)
     return std::abs(Vector3::Dot(lightDirection, up)) > 0.99f ? Vector3{0.0f, 0.0f, 1.0f} : up;
 }
 
-// Light-NDC XY rectangle {xMin, yMin, xMax, yMax} of a light-space box under
+// Light-NDC XY rectangle (xMin, yMin, xMax, yMax) in (x, y, z, w) of a light-space box under
 // a cascade fit centred at (centerXLS, centerYLS) with `halfExtent`: exact up
 // to the half-texel clip-translation snap the fit applies afterwards.
-void LightSpaceBoxToNdc(const AABB& box, float centerXLS, float centerYLS, float halfExtent,
-                        float outRect[4])
+Vector4 LightSpaceBoxToNdc(const AABB& box, float centerXLS, float centerYLS, float halfExtent)
 {
     const float invHalf = 1.0f / std::max(halfExtent, 1e-6f);
-    outRect[0] = (box.min.x - centerXLS) * invHalf;
-    outRect[1] = (box.min.y - centerYLS) * invHalf;
-    outRect[2] = (box.max.x - centerXLS) * invHalf;
-    outRect[3] = (box.max.y - centerYLS) * invHalf;
+    return Vector4{(box.min.x - centerXLS) * invHalf, (box.min.y - centerYLS) * invHalf,
+                   (box.max.x - centerXLS) * invHalf, (box.max.y - centerYLS) * invHalf};
 }
 
 } // namespace
@@ -246,20 +243,18 @@ ShadowMapRenderFeature::ShadowMapRenderFeature()
 
 ShadowMapRenderFeature::~ShadowMapRenderFeature()
 {
+    // No release may reach ReleaseView while the textures below are destroyed.
+    m_ViewReleased.Reset();
     if (m_Device)
     {
         if (m_ShadowSampler.IsValid())
             m_Device->DestroySampler(m_ShadowSampler);
         if (m_MsmSampler.IsValid())
             m_Device->DestroySampler(m_MsmSampler);
-        for (auto& [viewId, tex] : m_MsmMomentsByView)
-        {
-            if (tex.IsValid())
-                m_Device->DestroyTexture(tex);
-        }
         if (m_MsmMomentsStub.IsValid())
             m_Device->DestroyTexture(m_MsmMomentsStub);
         m_SdsmRingRG.Destroy(m_Device);
+        DestroyStaticLayerVerifyRings(m_Device);
         for (auto& [viewId, adopted] : m_ShadowMapByView)
         {
             // Pool-owned physicals (RenderGraph adopt) are destroyed by the pool.
@@ -280,6 +275,10 @@ bool ShadowMapRenderFeature::Initialize(Rendering::IDevice* device, const Cascad
     if (m_ProjectResolutionOverride.has_value())
         m_Config.Resolution = *m_ProjectResolutionOverride;
     m_Config.NumCascades = std::min(config.NumCascades, kMaxShadowCascades);
+    // A kept layer needs the layer copy; the class ranges exist only on the GPU-driven path.
+    const auto& caps = device->GetCapabilities();
+    m_DeviceKeepsStaticCasterLayers =
+        caps.supportsTextureLayerCopy && Rendering::RendererProfile::FromCapabilities(caps).UseGpuDrivenDraws;
 
     // Create depth comparison sampler for hardware PCF (shared across views).
     m_ShadowSampler = device->CreateSampler(Rendering::SamplerDesc::ShadowComparePCF("ShadowCascadePCF"));
@@ -335,7 +334,6 @@ void ShadowMapRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     m_ShadowMapByView.clear();
     m_PoolOwnedShadowMapViews.clear();
     m_MsmMomentsByView.clear();
-    m_MsmMomentsDimsByView.clear();
     m_CachedFrameData.clear();
     // The RG SDSM readback ring's slots are persistently-mapped buffers the
     // rebuild freed; their cached mapped pointers dangle (same UAF class as the
@@ -343,6 +341,7 @@ void ShadowMapRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     // re-creates + re-maps them; buffer destroys inside are generational
     // no-ops on the dead handles.
     m_SdsmRingRG.Destroy(device);
+    DestroyStaticLayerVerifyRings(device);
     m_PcssBindlessByView.clear();
     // Same for the pyramid's slots — the indices name descriptors in a bindless
     // set that no longer exists, and the pooled physical they viewed died with
@@ -391,11 +390,35 @@ void ShadowMapRenderFeature::OnFrameSubmittedRG(Rendering::RenderGraph::RGFrame&
                                                      const Rendering::IDevice::GpuSyncToken& token)
 {
     m_SdsmRingRG.OnFrameSubmitted(frame, token);
+    for (const auto& rings : m_StaticLayerVerifyRings)
+        if (rings)
+            rings->OnFrameSubmitted(frame, token);
 }
 
 void ShadowMapRenderFeature::OnFrameStreamRetiredRG(Rendering::RenderGraph::RGFrame& frame)
 {
     m_SdsmRingRG.OnFrameStreamRetired(frame);
+    for (const auto& rings : m_StaticLayerVerifyRings)
+        if (rings)
+            rings->OnFrameStreamRetired(frame);
+}
+
+void ShadowMapRenderFeature::SetVerifyStaticCasterLayersForTests(bool enabled)
+{
+    m_VerifyStaticCasterLayers = enabled;
+    // Off frees the readback slots.
+    if (!enabled)
+        DestroyStaticLayerVerifyRings(m_Device);
+}
+
+void ShadowMapRenderFeature::DestroyStaticLayerVerifyRings(Rendering::IDevice* device)
+{
+    for (auto& rings : m_StaticLayerVerifyRings)
+    {
+        if (rings)
+            rings->Destroy(device);
+        rings.reset();
+    }
 }
 
 bool ShadowMapRenderFeature::TryResolveSdsmRG(Rendering::ViewId viewId, ShadowReceiverReadback& out)
@@ -535,6 +558,11 @@ float ShadowMapRenderFeature::CascadeHalfExtentForTexel(const CascadedShadowConf
                                                         uint32_t cascadeIndex)
 {
     return 0.5f * static_cast<float>(config.Resolution) * CascadeTexelSize(config, cascadeIndex);
+}
+
+float ShadowMapRenderFeature::WorldPerTexel(float orthoHalfExtent, uint32_t resolution)
+{
+    return resolution != 0u ? 2.0f * orthoHalfExtent / static_cast<float>(resolution) : 0.0f;
 }
 
 float ShadowMapRenderFeature::SliceBoundingSphereRadius(float nearDist, float farDist,
@@ -716,11 +744,7 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
     // LightVP stays world-space for the world-space caster culling in
     // OnScheduleCulling, which tolerates ULP(|eye|) (its slack is in meters).
     const Matrix4x4& cameraViewProjRel = camera.viewProjRel;
-    const Mathematics::Vector3Int cameraSector = CameraRenderOriginSector(camera);
-    const int32 originSector[3] = {cameraSector.x, cameraSector.y, cameraSector.z};
-    result.RenderOriginSector[0] = originSector[0];
-    result.RenderOriginSector[1] = originSector[1];
-    result.RenderOriginSector[2] = originSector[2];
+    result.RenderOriginSector = CameraRenderOriginSector(camera);
 
     // Inverse of the origin-relative camera VP, for extracting frustum corners.
     const Matrix4x4 invViewProjRel = Mathematics::Inverse(cameraViewProjRel);
@@ -740,7 +764,7 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
     const float frustumRange = farPlane - nearPlane;
     const bool freeze = m_FitFreezeEnabled;
     const Vector3 ldNorm = lightDir.Normalize();
-    const Vector3 camPos{camera.cameraPos.x, camera.cameraPos.y, camera.cameraPos.z};
+    const Mathematics::WorldPosition eye = CameraEye(camera);
     ShadowReceiverMeasurement::Context currentCamera{};
     SetShadowReceiverCamera(camera, IsOrthographicProjectionLH_ZO(camera.proj), currentCamera);
     const float cascade0Start =
@@ -756,14 +780,9 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
                                                 measuredToCurrent)
             ? &measuredToCurrent
             : nullptr;
-    // The eye, render-origin-relative: the sun glare looks the cascades up there.
-    const Vector3 eyeRel{
-        static_cast<float>(static_cast<double>(camera.cameraPos.x) -
-                           static_cast<double>(result.RenderOriginSector[0]) * Mathematics::kWorldSectorSize),
-        static_cast<float>(static_cast<double>(camera.cameraPos.y) -
-                           static_cast<double>(result.RenderOriginSector[1]) * Mathematics::kWorldSectorSize),
-        static_cast<float>(static_cast<double>(camera.cameraPos.z) -
-                           static_cast<double>(result.RenderOriginSector[2]) * Mathematics::kWorldSectorSize)};
+    // The eye, render-origin-relative: the sun glare looks the cascades up there, and the GPU LOD
+    // selection of a cascade slice reads it with the sector.
+    const Vector3 eyeRel = CameraEyeRelativeToOrigin(camera);
     for (uint32_t c = 0; c < m_Config.NumCascades; ++c)
     {
         float cascadeNear = ((c == 0 ? cascade0Start : result.SplitDistances[c - 1]) - nearPlane) /
@@ -846,7 +865,7 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
         const float sliceFarDist = result.SplitDistances[c];
         CascadeFit fit;
         if (frozen && frozen->Valid &&
-            CanReuseFrozenCascadeFit(*frozen, bounds, ldNorm, camPos, c, m_Config.Resolution,
+            CanReuseFrozenCascadeFit(*frozen, bounds, ldNorm, eye, c, m_Config.Resolution,
                                      result.RenderOriginSector, footprintApplies,
                                      m_Config.Projection))
         {
@@ -862,19 +881,17 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
             {
                 frozen->Fit = fit;
                 frozen->LightDir = ldNorm;
-                frozen->CameraPos = camPos;
-                frozen->CullCameraViewProj = camera.viewProj;
-                frozen->LodCameraPos = camera.cameraPos;
-                frozen->LodProjScaleY = std::abs(camera.proj[1][1]);
+                frozen->CameraPos = eye;
+                frozen->CullCameraViewProj = camera.viewProjRel;
+                frozen->LodCameraPos = eyeRel;
+                frozen->LodProjection = ViewLodPolicy::Projection(camera);
                 frozen->SliceFarDist = sliceFarDist;
-                frozen->Sector[0] = result.RenderOriginSector[0];
-                frozen->Sector[1] = result.RenderOriginSector[1];
-                frozen->Sector[2] = result.RenderOriginSector[2];
+                frozen->Sector = result.RenderOriginSector;
                 frozen->Resolution = m_Config.Resolution;
                 // Capture-time footprint through the new fit: the rectangle the
                 // cull tightens to while this record is reused.
-                LightSpaceBoxToNdc(bounds.CasterBox, fit.CenterXLS, fit.CenterYLS,
-                                   fit.OrthoHalfExtent, frozen->Footprint);
+                frozen->Footprint = LightSpaceBoxToNdc(bounds.CasterBox, fit.CenterXLS, fit.CenterYLS,
+                                                       fit.OrthoHalfExtent);
                 frozen->Valid = true;
             }
         }
@@ -888,17 +905,19 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
         if (frozen)
         {
             result.CullCameraViewProj[c] = frozen->CullCameraViewProj;
-            std::memcpy(result.CasterFootprint[c], frozen->Footprint, sizeof(frozen->Footprint));
+            result.CasterFootprint[c] = frozen->Footprint;
             result.LodCameraPos[c] = frozen->LodCameraPos;
-            result.LodProjScaleY[c] = frozen->LodProjScaleY;
+            result.LodOriginSector[c] = frozen->Sector;
+            result.LodProjection[c] = frozen->LodProjection;
         }
         else
         {
-            result.CullCameraViewProj[c] = camera.viewProj;
-            LightSpaceBoxToNdc(bounds.CasterBox, fit.CenterXLS, fit.CenterYLS, fit.OrthoHalfExtent,
-                               result.CasterFootprint[c]);
-            result.LodCameraPos[c] = camera.cameraPos;
-            result.LodProjScaleY[c] = std::abs(camera.proj[1][1]);
+            result.CullCameraViewProj[c] = camera.viewProjRel;
+            result.CasterFootprint[c] =
+                LightSpaceBoxToNdc(bounds.CasterBox, fit.CenterXLS, fit.CenterYLS, fit.OrthoHalfExtent);
+            result.LodCameraPos[c] = eyeRel;
+            result.LodOriginSector[c] = result.RenderOriginSector;
+            result.LodProjection[c] = ViewLodPolicy::Projection(camera);
         }
         result.CasterFootprintApplies[c] = footprintApplies;
     }
@@ -907,8 +926,8 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
 }
 
 bool ShadowMapRenderFeature::CanReuseFrozenCascadeFit(
-    const FrozenCascadeFit& frozen, const CascadeFitBounds& fresh, const Vector3& lightDir, const Vector3& cameraPos, uint32_t cascadeIndex, uint32_t resolution,
-    const int32 originSector[3], bool casterReduction, ShadowProjection projection)
+    const FrozenCascadeFit& frozen, const CascadeFitBounds& fresh, const Vector3& lightDir, const Mathematics::WorldPosition& cameraPos, uint32_t cascadeIndex, uint32_t resolution,
+    const Vector3Int& originSector, bool casterReduction, ShadowProjection projection)
 {
     if (!frozen.Valid || frozen.Resolution != resolution)
         return false;
@@ -918,8 +937,7 @@ bool ShadowMapRenderFeature::CanReuseFrozenCascadeFit(
     // the frame honest: the frozen fit's light-space internals below are
     // origin-relative, so they are only comparable against fresh bounds
     // rebased against the SAME origin.
-    if (frozen.Sector[0] != originSector[0] || frozen.Sector[1] != originSector[1] ||
-        frozen.Sector[2] != originSector[2])
+    if (frozen.Sector != originSector)
         return false;
     if (std::memcmp(&frozen.LightDir, &lightDir, 3 * sizeof(float)) != 0)
         return false;
@@ -974,26 +992,29 @@ bool ShadowMapRenderFeature::CanReuseFrozenCascadeFit(
             return false;
     }
 
-    // Footprint drift: the cull tightens to the capture-time footprint plus
-    // exactly kFreezeFootprintDriftFraction (in NDC = fraction of half-extent)
-    // of extra slack, so the fresh footprint may drift that far past it before
-    // casters could go missing.
+    // Footprint drift: a fresh side past the frozen side plus the band can lose
+    // casters, so it refits. A frozen side past the fresh side plus the band
+    // keeps casters that no receiver needs, so it refits too.
     if (casterReduction)
     {
-        float footprint[4];
-        LightSpaceBoxToNdc(fresh.CasterBox, frozen.Fit.CenterXLS, frozen.Fit.CenterYLS, he, footprint);
+        const Vector4 footprint =
+            LightSpaceBoxToNdc(fresh.CasterBox, frozen.Fit.CenterXLS, frozen.Fit.CenterYLS, he);
+        const Vector4& held = frozen.Footprint;
         const float allow = kFreezeFootprintDriftFraction;
-        if (footprint[0] < frozen.Footprint[0] - allow || footprint[1] < frozen.Footprint[1] - allow ||
-            footprint[2] > frozen.Footprint[2] + allow || footprint[3] > frozen.Footprint[3] + allow)
+        if (footprint.x < held.x - allow || footprint.y < held.y - allow || footprint.z > held.z + allow ||
+            footprint.w > held.w + allow)
+            return false;
+        if (held.x < footprint.x - allow || held.y < footprint.y - allow || held.z > footprint.z + allow ||
+            held.w > footprint.w + allow)
             return false;
     }
 
     // LOD drift: GPU LOD selection reads the frozen camera; bound the
     // distance error retained content can carry.
-    const float lodBound =
+    const float64 lodBound =
         std::max(kFreezeLodDriftFraction * frozen.SliceFarDist, kFreezeLodDriftMinWorld);
-    const Vector3 drift = cameraPos - frozen.CameraPos;
-    if (Vector3::Dot(drift, drift) > lodBound * lodBound)
+    const Mathematics::Vector3F64 drift = cameraPos.ExactOffsetFrom(frozen.CameraPos);
+    if (drift.LengthSquared() > lodBound * lodBound)
         return false;
 
     return true;
@@ -1030,15 +1051,15 @@ const ShadowReceiverMeasurement* ShadowMapRenderFeature::UsableReceivers(
 
 bool ShadowMapRenderFeature::MeasuredToCurrentLightSpace(const ShadowReceiverMeasurement& measured,
                                                         const Matrix4x4& lightRot,
-                                                        const int32 originSector[3],
+                                                        const Vector3Int& originSector,
                                                         Matrix4x4& out)
 {
     const ShadowReceiverMeasurement::Context& context = measured.Measured;
     const Matrix4x4 measuredRot = CascadeLightRotation(context.LightDirection);
     const bool sameLight = std::memcmp(measuredRot.Data(), lightRot.Data(), 16 * sizeof(float)) == 0;
-    const bool sameOrigin = context.RenderOriginSector[0] == originSector[0] &&
-                            context.RenderOriginSector[1] == originSector[1] &&
-                            context.RenderOriginSector[2] == originSector[2];
+    const bool sameOrigin = context.RenderOriginSector[0] == originSector.x &&
+                            context.RenderOriginSector[1] == originSector.y &&
+                            context.RenderOriginSector[2] == originSector.z;
     if (sameLight && sameOrigin)
         return false;
     // Measured light space -> positions relative to the measuring origin ->
@@ -1046,9 +1067,9 @@ bool ShadowMapRenderFeature::MeasuredToCurrentLightSpace(const ShadowReceiverMea
     // delta is an exact integer count of sectors.
     constexpr float kSectorSize = static_cast<float>(Mathematics::kWorldSectorSize);
     const Vector3 originShift{
-        static_cast<float>(context.RenderOriginSector[0] - originSector[0]) * kSectorSize,
-        static_cast<float>(context.RenderOriginSector[1] - originSector[1]) * kSectorSize,
-        static_cast<float>(context.RenderOriginSector[2] - originSector[2]) * kSectorSize};
+        static_cast<float>(context.RenderOriginSector[0] - originSector.x) * kSectorSize,
+        static_cast<float>(context.RenderOriginSector[1] - originSector.y) * kSectorSize,
+        static_cast<float>(context.RenderOriginSector[2] - originSector.z) * kSectorSize};
     out = lightRot * Mathematics::MakeTranslation(originShift) * Mathematics::Transpose(measuredRot);
     return true;
 }
@@ -1136,7 +1157,7 @@ void ShadowMapRenderFeature::HoldAirInFrontOfCascade0(const ShadowReceiverMeasur
 ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP(
     const CascadeFitBounds& bounds, const Vector3& lightDir,
     uint32_t resolution, Rendering::ViewId viewId, uint32_t cascadeIdx,
-    const int32 originSector[3], float worldTexelBase, float guardBandFraction)
+    const Vector3Int& originSector, float worldTexelBase, float guardBandFraction)
 {
     // Build the light view matrix orientation. lightDir points from light
     // toward scene; the shadow camera looks down +ld in light space.
@@ -1292,8 +1313,7 @@ ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP
     Matrix4x4 lightProj = Mathematics::MakeOrthographicLH_ZO_ReverseZ(
         -halfExtent, halfExtent, -halfExtent, halfExtent, 0.0f, depthRange);
 
-    const bool originActive =
-        originSector[0] != 0 || originSector[1] != 0 || originSector[2] != 0;
+    const bool originActive = originSector != Vector3Int{};
     Matrix4x4 lightVP;
     Matrix4x4 lightVPRel;
     if (originActive)
@@ -1310,9 +1330,9 @@ ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP
         // in OnScheduleCulling, which works on world geometry. Its translation
         // column inherits ULP(|eye|), 0.5 m at Earth radius, far above a shadow
         // texel: the caster planes and the receivers use the relative one.
-        const double originX = static_cast<double>(originSector[0]) * Mathematics::kWorldSectorSize;
-        const double originY = static_cast<double>(originSector[1]) * Mathematics::kWorldSectorSize;
-        const double originZ = static_cast<double>(originSector[2]) * Mathematics::kWorldSectorSize;
+        const double originX = static_cast<double>(originSector.x) * Mathematics::kWorldSectorSize;
+        const double originY = static_cast<double>(originSector.y) * Mathematics::kWorldSectorSize;
+        const double originZ = static_cast<double>(originSector.z) * Mathematics::kWorldSectorSize;
         lightVPRel = lightProj * MakeLightViewAtEye(lightRot, lightPosRel.x, lightPosRel.y,
                                                    lightPosRel.z);
         lightVP = lightProj * MakeLightViewAtEye(lightRot, lightPosRel.x + originX,
@@ -1345,7 +1365,7 @@ ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP
 void ShadowMapRenderFeature::SelectCascadeSamplingFit(const CascadeContentFit* fit,
                                                       const CascadeFrameData& frame,
                                                       uint32_t cascadeIndex, float resolution,
-                                                      float outShadowVP[16],
+                                                      Matrix4x4& outShadowVP,
                                                       float& outWorldPerTexel, float& outDepthSpan)
 {
     const CascadeContentFit* cf = (fit && fit->Valid) ? fit : nullptr;
@@ -1360,24 +1380,17 @@ void ShadowMapRenderFeature::SelectCascadeSamplingFit(const CascadeContentFit* f
         // planetary magnitude is coarser than a shadow texel (#660 shadow
         // follow-up). A sector step during the deferral window re-anchors it
         // with the delta exact in double from the integer sectors.
-        Matrix4x4 contentVPRel = cf->LightVPRel;
-        if (cf->Sector[0] != frame.RenderOriginSector[0] ||
-            cf->Sector[1] != frame.RenderOriginSector[1] ||
-            cf->Sector[2] != frame.RenderOriginSector[2])
-            RebaseTranslationColumnBySectorDelta(cf->LightVPRel.Data(), cf->Sector,
-                                                 frame.RenderOriginSector, contentVPRel.Data());
-        std::memcpy(outShadowVP, contentVPRel.Data(), 16 * sizeof(float));
+        outShadowVP = PostmultiplyTranslationBySectorDelta(cf->LightVPRel, cf->Sector, frame.RenderOriginSector);
     }
     else
     {
-        std::memcpy(outShadowVP, frame.LightVPRel[cascadeIndex].Data(), 16 * sizeof(float));
+        outShadowVP = frame.LightVPRel[cascadeIndex];
     }
-    // worldPerTexel is precomputed so the shader avoids a per-pixel divide;
-    // depthSpan converts an NDC-depth delta into a world-space delta (depth is
-    // linear under an orthographic projection). Both follow the content fit
-    // for the same reason the matrix does.
-    outWorldPerTexel =
-        (2.0f * (cf ? cf->OrthoHalfExtent : frame.OrthoHalfExtent[cascadeIndex])) / resolution;
+    // worldPerTexel saves the shader a per-pixel divide; depthSpan maps an NDC-depth delta to world
+    // space (depth is linear under an orthographic projection). Both follow the content fit, as the
+    // matrix does. A resolution of 0 gives a texel of 0, which the PCSS kernel width skips.
+    outWorldPerTexel = WorldPerTexel(cf ? cf->OrthoHalfExtent : frame.OrthoHalfExtent[cascadeIndex],
+                                     static_cast<uint32_t>(resolution));
     outDepthSpan = cf ? cf->DepthSpan : frame.DepthSpan[cascadeIndex];
 }
 
@@ -1394,7 +1407,7 @@ float ShadowMapRenderFeature::PcssWidestKernelTexels(Rendering::ViewId viewId,
     float widest = 1.0f;
     for (uint32_t i = 0; i < cascadeCount && i < kMaxShadowCascades; ++i)
     {
-        float shadowVP[16];
+        Matrix4x4 shadowVP;
         float worldPerTexel = 0.0f;
         float depthSpan = 0.0f;
         SelectCascadeSamplingFit(contentFits ? &(*contentFits)[i] : nullptr, frame, i, resolution,
@@ -1435,12 +1448,10 @@ ShadowFilterQuality ShadowMapRenderFeature::ResolveEffectiveFilterQuality(
 
     ShadowFilterQuality quality = ResolveRequestedFilterQuality(rs, viewId);
 
-    // MSM4 dispatches only with its moments texture allocated for this view;
-    // without it the descriptor at slot 10 could be sampled unbound, so the
-    // request falls through to the PCSS chain below. ShadowMapNode's
-    // AddMsmPassesForView allocates moments unconditionally during BuildForView,
-    // so by the time the world pass executes the same frame they exist.
-    if (quality == ShadowFilterQuality::MSM4 && !GetMsmMomentsTexture(viewId).IsValid())
+    // MSM4 shades from the frame after the view's first moments import: this resolve runs before the
+    // MSM node imports the array, so a first MSM4 frame, and the first frame back after a switch away,
+    // shade through the PCSS chain below.
+    if (quality == ShadowFilterQuality::MSM4 && !m_MsmMomentsByView.contains(viewId))
         quality = ShadowFilterQuality::PCSS;
 
     // PCSS and DPCF both read raw depth; without a way to, or on a device whose
@@ -1461,7 +1472,7 @@ void ShadowMapRenderFeature::BuildShadowDataGPU(const CascadeFrameData& cascadeF
                                                      uint32_t frameIndex,
                                                      ShadowDataGPU& out)
 {
-    std::memset(&out, 0, sizeof(ShadowDataGPU));
+    out = ShadowDataGPU{};
 
     // "No pyramid" is NEGATIVE, not zero — zero is a legal-looking bindless
     // index. Written before anything can publish a real one, so every path out
@@ -1511,21 +1522,23 @@ void ShadowMapRenderFeature::BuildShadowDataGPU(const CascadeFrameData& cascadeF
     out.shadowParams[3] = cascadeFrame.MaxShadowDistance;
 
     // Sampling an unwritten reverse-Z cascade array (depth 1.0) fully shadows
-    // the frame. If this frame declared no cascade pass and no layer has
-    // retained content, publish numCascades=0 so the shader fail-safe returns
-    // fully lit.
+    // the frame. When this frame declared no cascade pass, publish
+    // numCascades=0 unless a live cascade array holds retained content.
     if (rgFrame.FrameIndex() == m_CascadeDeclareFrameIndex &&
         m_DeclaredCascadePassesThisFrame == 0)
     {
         bool anyValidFit = false;
-        if (const auto it = m_CascadeContentFit.find(viewId); it != m_CascadeContentFit.end())
+        if (GetShadowMapTexture(viewId, rgFrame).IsValid())
         {
-            for (const CascadeContentFit& fit : it->second)
+            if (const auto it = m_CascadeContentFit.find(viewId); it != m_CascadeContentFit.end())
             {
-                if (fit.Valid)
+                for (const CascadeContentFit& fit : it->second)
                 {
-                    anyValidFit = true;
-                    break;
+                    if (fit.Valid)
+                    {
+                        anyValidFit = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1600,11 +1613,11 @@ void ShadowMapRenderFeature::BuildShadowDataGPU(const CascadeFrameData& cascadeF
                 }
             }
         }
-        else
+        else if (out.shadowParams[2] > 0.0f)
         {
-            // Bindless registration failed — fall through to Poisson. This is
-            // the one demotion ResolveEffectiveFilterQuality cannot predict, so
-            // a pyramid may already have been built for this frame.
+            // Bindless registration failed with active cascades — fall through to
+            // Poisson. Without cascades, keep PCSS/DPCF quality for the terrain's
+            // soft shadow edge.
             quality = static_cast<int>(ShadowFilterQuality::PoissonPCF);
         }
     }
@@ -1643,6 +1656,7 @@ ShadowMapRenderFeature::PublishedTerrainShadow& ShadowMapRenderFeature::TerrainS
 void ShadowMapRenderFeature::PublishTerrainShadowMap(ViewId viewId, uint64_t frameStamp,
                                                      const TerrainShadowMap& map, RenderServices& rs)
 {
+    TrackViewReleases(rs);
     PublishedTerrainShadow& entry = TerrainShadowEntry(viewId);
     entry.HasMap = true;
     entry.MapStamp = frameStamp;
@@ -1653,11 +1667,62 @@ void ShadowMapRenderFeature::PublishTerrainShadowMap(ViewId viewId, uint64_t fra
         WriteTerrainShadowMap(viewId, rs, frameStamp, *entry.Upload);
 }
 
-void ShadowMapRenderFeature::AttachShadowDataUpload(ViewId viewId, uint64_t frameStamp, ShadowDataGPU* upload)
+void ShadowMapRenderFeature::AttachShadowDataUpload(ViewId viewId, uint64_t frameStamp, ShadowDataGPU* upload,
+                                                    RenderServices& rs)
 {
+    TrackViewReleases(rs);
     PublishedTerrainShadow& entry = TerrainShadowEntry(viewId);
     entry.Upload = upload;
     entry.UploadStamp = frameStamp;
+}
+
+void ShadowMapRenderFeature::TrackViewReleases(RenderServices& rs)
+{
+    if (!m_ViewReleased)
+        m_ViewReleased = rs.Views().RegisterViewReleased([this, &rs](ViewId viewId) { ReleaseView(viewId, rs); });
+}
+
+void ShadowMapRenderFeature::ReleaseView(ViewId viewId, RenderServices& rs)
+{
+    const auto shadowMap = m_ShadowMapByView.find(viewId);
+    // Invalidate the bindless slots before their textures go: each slot names a view of one.
+    if (m_PcssBindlessByView.erase(viewId) != 0 && shadowMap != m_ShadowMapByView.end() &&
+        shadowMap->second.Physical.IsValid())
+        rs.Textures().InvalidateBindless(shadowMap->second.Physical);
+    if (const auto pyramid = m_PyramidBindlessByView.find(viewId); pyramid != m_PyramidBindlessByView.end())
+    {
+        rs.Textures().InvalidateBindless(pyramid->second.Physical);
+        m_PyramidBindlessByView.erase(pyramid);
+    }
+    if (shadowMap != m_ShadowMapByView.end())
+    {
+        if (shadowMap->second.Physical.IsValid() && !m_PoolOwnedShadowMapViews.contains(viewId))
+            m_Device->DestroyTexture(shadowMap->second.Physical);
+        m_ShadowMapByView.erase(shadowMap);
+    }
+    m_PoolOwnedShadowMapViews.erase(viewId);
+    m_MsmMomentsByView.erase(viewId);
+    m_SdsmRingRG.DestroyView(m_Device, viewId);
+    for (const auto& rings : m_StaticLayerVerifyRings)
+        if (rings)
+            rings->DestroyView(m_Device, viewId);
+
+    m_StaticCasterLayerByView.Erase(viewId);
+    std::erase_if(m_TerrainShadows, [viewId](const PublishedTerrainShadow& entry) { return entry.View == viewId; });
+    m_PointShadowDeclareState.erase(viewId);
+    m_MinMaxPyramid.ReleaseView(viewId);
+    m_CachedFrameData.erase(viewId);
+    m_CascadeShadowCache.ReleaseView(viewId);
+    m_CascadeContentFit.erase(viewId);
+    m_TintContentFit.erase(viewId);
+    m_MotionPlanByView.erase(viewId);
+    m_MotionScheduler.ReleaseView(viewId);
+    m_CascadeCacheLogCounter.erase(viewId);
+    m_PrevSnappedHalfExtent.erase(viewId);
+    m_SDSMBoundsByView.erase(viewId);
+    m_ShadowReceiversByView.erase(viewId);
+    m_ViewFits.erase(viewId);
+    m_FrozenFits.erase(viewId);
 }
 
 const TerrainShadowMap* ShadowMapRenderFeature::FindTerrainShadowMap(ViewId viewId,
@@ -1688,9 +1753,8 @@ void ShadowMapRenderFeature::WriteTerrainShadowMap(ViewId viewId, RenderServices
     out.terrainShadowGrid1 = grid.Grid1;
     out.terrainShadowGrid2 = grid.Grid2;
     out.terrainShadowGrid3 = grid.Grid3;
-    out.terrainShadowHeightSpan = grid.HeightSpan;
     out.terrainShadowSource[0] = map.MapBindlessIndex;
-    out.terrainShadowSource[1] = map.HeightBindlessIndex;
+    out.terrainShadowSource[1] = map.GroundBindlessIndex;
     out.terrainShadowSource[2] = 1u;
     out.terrainShadowSource[3] = map.MapSide;
     out.terrainShadowField[0] = map.FieldLitBindlessIndex;
@@ -1701,7 +1765,7 @@ ShadowMapRenderFeature::TerrainShadowGrid ShadowMapRenderFeature::TerrainShadowG
     const TerrainShadowMap& map, const Mathematics::WorldPosition& origin)
 {
     // The positions are rebased in double before the narrowing. The extent bounds "on the terrain";
-    // the height span places the grid and the height lookup.
+    // the height span places the grid.
     const double centerX = map.TerrainX + 0.5 * static_cast<double>(map.HeightSpanX);
     const double centerZ = map.TerrainZ + 0.5 * static_cast<double>(map.HeightSpanZ);
     TerrainShadowGrid grid;
@@ -1710,9 +1774,7 @@ ShadowMapRenderFeature::TerrainShadowGrid ShadowMapRenderFeature::TerrainShadowG
                                       static_cast<float>(map.TerrainZ - origin.Z));
     grid.Grid1 = Mathematics::Vector4(map.ExtentX, map.ExtentZ, map.SunX, map.SunZ);
     grid.Grid2 = Mathematics::Vector4(map.TanElevation, map.Texel, map.UMin, map.VMin);
-    grid.Grid3 = Mathematics::Vector4(map.SamplesU, map.SamplesV, static_cast<float>(map.BaseY - origin.Y),
-                                      map.HeightScale);
-    grid.HeightSpan = Mathematics::Vector4(map.HeightSpanX, map.HeightSpanZ, 0.0f, 0.0f);
+    grid.Grid3 = Mathematics::Vector4(map.SamplesU, map.SamplesV, static_cast<float>(map.BaseY - origin.Y), 0.0f);
     return grid;
 }
 
@@ -1783,10 +1845,28 @@ void ShadowMapRenderFeature::AdoptPooledShadowMap(Rendering::ViewId viewId,
     }
 }
 
-Rendering::TextureHandle ShadowMapRenderFeature::GetMsmMomentsTexture(Rendering::ViewId viewId) const
+Rendering::TextureHandle ShadowMapRenderFeature::GetMsmMomentsTexture(Rendering::ViewId viewId,
+                                                                      const RenderGraph::RGFrame& frame) const
 {
-    auto it = m_MsmMomentsByView.find(viewId);
-    return (it != m_MsmMomentsByView.end()) ? it->second : Rendering::TextureHandle{};
+    const auto it = m_MsmMomentsByView.find(viewId);
+    if (it == m_MsmMomentsByView.end() || !it->second.AdoptedFor.IsFor(frame))
+        return {};
+    return it->second.Physical;
+}
+
+void ShadowMapRenderFeature::AdoptPooledMsmMoments(Rendering::ViewId viewId, Rendering::TextureHandle physical,
+                                                   RenderGraph::RGFrame& frame)
+{
+    if (!physical.IsValid())
+    {
+        m_MsmMomentsByView.erase(viewId);
+        return;
+    }
+    AdoptedShadowMap& adopted = m_MsmMomentsByView[viewId];
+    adopted.Physical = physical;
+    adopted.AdoptedFor.Stamp(frame);
+    if (!m_MsmSampler.IsValid() && m_Device)
+        m_MsmSampler = m_Device->CreateSampler(Rendering::SamplerDesc::MaterialLinearClamp("MsmMomentsLinearClamp"));
 }
 
 // MSM4 moments storage. UNORM16 is the quality-preferred encoding; core
@@ -1804,12 +1884,8 @@ Rendering::TextureHandle ShadowMapRenderFeature::GetMsmMomentsStubTexture()
     if (!m_Device)
         return m_MsmMomentsStub;
 
-    // The sampler MUST exist whenever the stub is bound at slot 10 — the
-    // world-pass binding goes through UpdateCombinedImageSamplerBinding
-    // and skips the write if either is invalid (which would itself trip
-    // VUID-04007 territory). EnsureMsmMomentsForView only creates the
-    // sampler when allocating real moments, so when MSM4 is off and only
-    // the stub is in play the sampler also has to come from here.
+    // The stub at slot 10 needs the sampler too: the world-pass write skips an image without one.
+    // AdoptPooledMsmMoments makes the sampler only for an adopted array, so a stub-only view makes it here.
     if (!m_MsmSampler.IsValid())
     {
         m_MsmSampler = m_Device->CreateSampler(
@@ -1842,67 +1918,16 @@ Rendering::TextureHandle ShadowMapRenderFeature::GetMsmMomentsStubTexture()
 }
 
 Rendering::TextureHandle ShadowMapRenderFeature::GetMsmMomentsTextureForBinding(
-    Rendering::ViewId viewId)
+    Rendering::ViewId viewId, const RenderGraph::RGFrame& frame)
 {
-    auto live = GetMsmMomentsTexture(viewId);
+    auto live = GetMsmMomentsTexture(viewId, frame);
     if (live.IsValid())
         return live;
     return GetMsmMomentsStubTexture();
 }
 
-Rendering::TextureHandle ShadowMapRenderFeature::EnsureMsmMomentsForView(Rendering::ViewId viewId,
-                                                                              const RenderServices& rs,
-                                                                              bool* outRecreated)
+Rendering::TextureDesc ShadowMapRenderFeature::MsmMomentsDesc() const
 {
-    if (outRecreated)
-        *outRecreated = false;
-    if (!m_Device)
-        return {};
-
-    // Lazy allocation: only create the per-view full-size moments array
-    // when MSM4 is the active filter quality. When MSM4 is not active the
-    // pass setups early-return on an invalid handle, the RG culls the MSM
-    // write+blur passes via EnablePass(false), and the world pass's set-0
-    // binding 10 falls back to GetMsmMomentsStubTexture(). Avoids burning
-    // 32-128 MB per view (depending on MomentsResolution) when MSM4 isn't
-    // selected. Toggling FilterQuality back to MSM4 reallocates on the
-    // next EnsureMsmMomentsForView call.
-    if (ResolveRequestedFilterQuality(rs, viewId) != ShadowFilterQuality::MSM4)
-    {
-        // If MSM4 was previously active for this view, free the live
-        // moments texture so we don't keep paying the memory cost after
-        // toggling away. The stub stays around — it's tiny and shared.
-        auto liveIt = m_MsmMomentsByView.find(viewId);
-        if (liveIt != m_MsmMomentsByView.end() && liveIt->second.IsValid())
-        {
-            m_Device->DestroyTexture(liveIt->second);
-            m_MsmMomentsByView.erase(liveIt);
-            m_MsmMomentsDimsByView.erase(viewId);
-            if (outRecreated)
-                *outRecreated = true; // signal callers (ShadowMapNode)
-                                      // to drop their cached RG-import handle.
-        }
-        return {};
-    }
-
-    auto it = m_MsmMomentsByView.find(viewId);
-    auto dimsIt = m_MsmMomentsDimsByView.find(viewId);
-    if (it != m_MsmMomentsByView.end() && it->second.IsValid()
-        && dimsIt != m_MsmMomentsDimsByView.end()
-        && dimsIt->second.Resolution == m_Config.MomentsResolution
-        && dimsIt->second.NumCascades == m_Config.NumCascades)
-    {
-        return it->second;
-    }
-
-    // Stale or missing — destroy + recreate. Deferred-destroy via the device
-    // queue, erase parallel caches keyed off the texture handle.
-    if (it != m_MsmMomentsByView.end() && it->second.IsValid())
-    {
-        m_Device->DestroyTexture(it->second);
-        m_MsmMomentsByView.erase(it);
-    }
-
     Rendering::TextureDesc td{};
     td.width = m_Config.MomentsResolution;
     td.height = m_Config.MomentsResolution;
@@ -1919,27 +1944,7 @@ Rendering::TextureHandle ShadowMapRenderFeature::EnsureMsmMomentsForView(Renderi
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
     td.sampleCount = 1;
     td.flags = Rendering::TextureCreateFlags::ForceArrayView;
-    td.persistent = true;
-    td.initialState = Rendering::ResourceState::ShaderResource;
-    std::string debugName = "MsmMoments.View" + std::to_string(static_cast<uint32_t>(viewId));
-    td.debugName = debugName.c_str();
-
-    auto tex = m_Device->CreateTexture(td);
-    if (tex.IsValid())
-    {
-        m_MsmMomentsByView[viewId] = tex;
-        m_MsmMomentsDimsByView[viewId] = MomentsDims{m_Config.MomentsResolution, m_Config.NumCascades};
-        if (outRecreated)
-            *outRecreated = true;
-    }
-
-    // Linear-clamp sampler is shared across views; create-once.
-    if (!m_MsmSampler.IsValid())
-    {
-        m_MsmSampler = m_Device->CreateSampler(
-            Rendering::SamplerDesc::MaterialLinearClamp("MsmMomentsLinearClamp"));
-    }
-    return tex;
+    return td;
 }
 
 void ShadowMapRenderFeature::CacheFrameData(Rendering::ViewId viewId, const CascadeFrameData& data)
@@ -1951,6 +1956,32 @@ const CascadeFrameData* ShadowMapRenderFeature::GetCachedFrameData(Rendering::Vi
 {
     auto it = m_CachedFrameData.find(viewId);
     return (it != m_CachedFrameData.end()) ? &it->second : nullptr;
+}
+
+void ShadowMapRenderFeature::SetKeepStaticCasterLayersForTests(bool enabled)
+{
+    if (enabled == m_KeepStaticCasterLayers)
+        return;
+    m_KeepStaticCasterLayers = enabled;
+    // The change can come between a frame's slice registration and its declares. No layer kept before it
+    // is restored, and the next capture waits for a later frame.
+    m_CascadeShadowCache.DropStaticLayers(CascadeCacheDirtyCause::ConfigChanged);
+}
+
+bool ShadowMapRenderFeature::ViewKeepsStaticCasterLayer(const Rendering::ViewDesc& view) const
+{
+    return m_KeepStaticCasterLayers && m_DeviceKeepsStaticCasterLayers &&
+           m_Config.Resolution <= kMaxStaticCasterLayerResolution &&
+           view.purpose != Rendering::ViewPurpose::UtilityCapture &&
+           view.participation != Rendering::ViewParticipation::OnDemand;
+}
+
+bool ShadowMapRenderFeature::KeepsStaticCasterLayer(const Rendering::ViewDesc& view, uint32_t cascadeIndex) const
+{
+    if (!ViewKeepsStaticCasterLayer(view))
+        return false;
+    const CascadeFrameData* frameData = GetCachedFrameData(view.id);
+    return frameData && cascadeIndex < frameData->NumCascades;
 }
 
 const ShadowMapRenderFeature::PcssBindlessIndices*
@@ -2159,17 +2190,17 @@ void ShadowMapRenderFeature::BuildCascadeCasterCullPlanes(
 }
 
 void ShadowMapRenderFeature::TightenCascadeSidePlanes(const Matrix4x4& lightVP,
-                                                      const float footprintNdc[4],
+                                                      const Vector4& footprintNdc,
                                                       float orthoHalfExtent, float slackWorld,
                                                       Vector4 planes[6])
 {
     // Under an orthographic light, NDC.xy is an affine function of light-space
     // XY and independent of depth, so the footprint bounds the receivers it was
     // built from at every depth — the zero-false-cull core (correctness F9c).
-    float xMin = footprintNdc[0];
-    float yMin = footprintNdc[1];
-    float xMax = footprintNdc[2];
-    float yMax = footprintNdc[3];
+    float xMin = footprintNdc.x;
+    float yMin = footprintNdc.y;
+    float xMax = footprintNdc.z;
+    float yMax = footprintNdc.w;
 
     // Inflate by the world-space slack (NDC ±1 spans ±orthoHalfExtent world
     // units on both axes for the square ortho), then intersect with the
@@ -2323,12 +2354,9 @@ void ShadowMapRenderFeature::OnScheduleCulling(const FeatureCullingContext& ctx)
 
     for (const Rendering::ViewDesc& view : *ctx.Views)
     {
-        // ActiveRenderLayerMask() (not the raw renderLayerMask) so an OnDemand
-        // view that has lapsed out of participation this frame drops its shadow
-        // cascade culling too — matching the per-view frustum/HZB loop and the
-        // area/spot/point shadow gates. Without this a dormant scene view (e.g.
-        // a hidden editor quad pane) keeps dispatching fused-cascade culling.
-        if (view.cameraId == 0 || view.ActiveRenderLayerMask() == Rendering::RenderLayerMask::None())
+        // The same gate as the per-view culling loop: a lapsed OnDemand view or a
+        // paused view dispatches no cascade culling.
+        if (!view.DrawsWorld())
             continue;
 
         const Rendering::CameraInfo* camInfo = findCamera(view.cameraId);
@@ -2357,9 +2385,7 @@ void ShadowMapRenderFeature::OnScheduleCulling(const FeatureCullingContext& ctx)
         group.cameraForward   = camera.Forward;
         // The caster planes come from LightVPRel, relative to the origin of the fit's sector; the
         // kernel composes each caster center against that sector, so both stay small at any distance.
-        group.originSector = Mathematics::Vector3Int{frameData->RenderOriginSector[0],
-                                                     frameData->RenderOriginSector[1],
-                                                     frameData->RenderOriginSector[2]};
+        group.originSector = frameData->RenderOriginSector;
         group.nearPlane       = camera.NearPlane;
         group.farPlane        = camera.FarPlane;
         group.firstInstance   = 0;

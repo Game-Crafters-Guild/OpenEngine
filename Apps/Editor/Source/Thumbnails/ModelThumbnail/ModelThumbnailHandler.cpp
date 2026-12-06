@@ -90,7 +90,7 @@ ModelThumbnailHandler::ModelThumbnailHandler(AssetManager* assetManager,
                 [](const GUID& guid)
                 {
                     std::lock_guard lock(s_PublishedVariantGuidsMutex);
-                    s_PublishedVariantGuids.insert(guid);
+                    s_PublishedVariantGuids.Insert(guid);
                 });
     }
     // Mark thumbnails dirty on model hot-reload / file change.
@@ -220,15 +220,18 @@ void ModelThumbnailHandler::BeginFrame()
     // shows only baked tiles never creates a window, and the queue would grow
     // by one model per tile bind.
     if (s_Instance)
+    {
         s_Instance->ReleaseGridSlotsServedByPng();
-    s_MaterialPrewarmedThisFrame.clear();
+        s_Instance->ReleaseLaneRowsAfterSceneReplace();
+    }
+    s_MaterialPrewarmedThisFrame.Clear();
     s_AngleAdvancedThisFrame = false;
 
     {
-        std::unordered_set<GUID> published;
+        FlatSet<GUID> published;
         {
             std::lock_guard lock(s_PublishedVariantGuidsMutex);
-            published.swap(s_PublishedVariantGuids);
+            std::swap(published, s_PublishedVariantGuids);
         }
         // Already unique: the buffer dedupes on insert.
         for (const GUID& guid : published)
@@ -847,7 +850,7 @@ void ModelThumbnailHandler::ResetForProjectSwitch()
     m_BakeQueued.clear();
     m_BakeBatch = {};
     PublishFolderBakeReport();
-    m_EmptyCaptureRetried.clear();
+    m_EmptyCaptureRetried.Clear();
     // Lanes first: an import unloads only once no lane renders its model.
     for (auto& winPair : m_Windows)
     {
@@ -957,7 +960,7 @@ bool ModelThumbnailHandler::TryParseLensFlareGuidFromEngineName(const std::strin
                                                                 GUID& outGuid)
 {
     const size_t prefixLen = std::strlen(kEngineLensFlareThumbPrefix);
-    if (engineName.rfind(kEngineLensFlareThumbPrefix, 0) != 0)
+    if (!engineName.starts_with(kEngineLensFlareThumbPrefix))
         return false;
     const std::string suffix = engineName.substr(prefixLen);
     if (suffix.size() != GUID::kSize * 2)
@@ -976,15 +979,12 @@ bool ModelThumbnailHandler::TryParseMaterialGuidFromEngineName(const std::string
                                                                bool* outPreviewIblEnabled)
 {
     const size_t prefixLen = std::strlen(kEngineMaterialThumbPrefix);
-    if (engineName.rfind(kEngineMaterialThumbPrefix, 0) != 0)
+    if (!engineName.starts_with(kEngineMaterialThumbPrefix))
         return false;
 
     std::string suffix = engineName.substr(prefixLen);
     bool previewIblEnabled = true;
-    if (suffix.size() > std::strlen(kEngineMaterialNoIblSuffix) &&
-        suffix.compare(suffix.size() - std::strlen(kEngineMaterialNoIblSuffix),
-                       std::strlen(kEngineMaterialNoIblSuffix),
-                       kEngineMaterialNoIblSuffix) == 0)
+    if (suffix.ends_with(kEngineMaterialNoIblSuffix))
     {
         suffix.resize(suffix.size() - std::strlen(kEngineMaterialNoIblSuffix));
         previewIblEnabled = false;
@@ -1058,16 +1058,16 @@ void ModelThumbnailHandler::ResetLane(RenderLane& lane)
     TeardownSpawnedMaterial(lane);
     if (lane.world)
         lane.world->Clear();
-    lane.orbitRootEntity = ECS::EntityHandle::Invalid();
-    lane.keyLightEntity = ECS::EntityHandle::Invalid();
-    lane.ambientLightEntity = ECS::EntityHandle::Invalid();
+    lane.orbitRootEntity = ECS::EntityHandle{};
+    lane.keyLightEntity = ECS::EntityHandle{};
+    lane.ambientLightEntity = ECS::EntityHandle{};
     lane.isSpawnedMaterial = false;
     lane.spawnedMaterialGuid = GUID{};
     lane.spawnedMaterialShapeGuid = GUID{};
-    lane.primitiveEntity = ECS::EntityHandle::Invalid();
+    lane.primitiveEntity = ECS::EntityHandle{};
     lane.isSpawnedLensFlare = false;
     lane.spawnedLensFlareGuid = GUID{};
-    lane.lensFlareEntity = ECS::EntityHandle::Invalid();
+    lane.lensFlareEntity = ECS::EntityHandle{};
 
     // Ensure persistent submissions don't keep re-rendering after a switch.
     if (lane.viewId != 0 && m_RenderServices)
@@ -1298,12 +1298,12 @@ bool ModelThumbnailHandler::TryParseGuidFromEngineName(const std::string& engine
 {
     outListStatic = false;
     size_t prefixLen = std::strlen(kEngineThumbPrefix);
-    if (engineName.rfind(kEngineListThumbPrefix, 0) == 0)
+    if (engineName.starts_with(kEngineListThumbPrefix))
     {
         outListStatic = true;
         prefixLen = std::strlen(kEngineListThumbPrefix);
     }
-    else if (engineName.rfind(kEngineThumbPrefix, 0) != 0)
+    else if (!engineName.starts_with(kEngineThumbPrefix))
     {
         return false;
     }
@@ -1743,10 +1743,10 @@ void ModelThumbnailHandler::TickRenderRG(uint64_t windowId, Rendering::RenderGra
 
 void ModelThumbnailHandler::DrainPrewarmReadyMaterials()
 {
-    std::unordered_set<GUID> ready;
+    FlatSet<GUID> ready;
     {
         std::lock_guard lock(s_PrewarmReadyMaterialsMutex);
-        ready.swap(s_PrewarmReadyMaterials);
+        std::swap(ready, s_PrewarmReadyMaterials);
     }
     for (const GUID& guid : ready)
     {
@@ -2014,7 +2014,7 @@ std::string ModelThumbnailHandler::GetOrRequestMaterial(
     // and the load-trigger by frame so we don't queue three identical
     // JobSystem tasks for the same material. The set is cleared in
     // BeginFrame.
-    if (m_RenderServices && s_MaterialPrewarmedThisFrame.insert(guid).second)
+    if (m_RenderServices && s_MaterialPrewarmedThisFrame.Insert(guid))
     {
         if (auto cachedAsset = m_AssetManager->GetAsset(guid))
         {
@@ -2032,7 +2032,7 @@ std::string ModelThumbnailHandler::GetOrRequestMaterial(
                     if (!r.IsOk() || !r.Value())
                         return;
                     std::lock_guard lock(s_PrewarmReadyMaterialsMutex);
-                    s_PrewarmReadyMaterials.insert(guid);
+                    s_PrewarmReadyMaterials.Insert(guid);
                 });
         }
     }

@@ -1,4 +1,5 @@
 #include "TerrainECS/TerrainGrass/TerrainGrassField.h"
+#include "ModifierStack/TerrainModifierFootprint.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainRowBands.h"
 
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cmath>
 #include <vector>
 
@@ -73,36 +75,51 @@ bool AnyRegionDarkensGround(std::span<const ResolvedModifier> modifiers)
     return false;
 }
 
-// Compose rows z0..z1 (inclusive) of columns minX..maxX into the field's allocated pixels, and into its
-// darkening channel when that is allocated. Every texel is a pure function of its world position and
-// the ordered stack, and a band writes only its own rows, so bands may run concurrently and in any
-// order with byte-identical results.
+// Composes rows z0..z1 (inclusive) of columns minX..maxX into the pixels, and the darkening when held. A texel depends
+// only on its position and the ordered stack, and a band writes only its rows, so bands run in any order with the
+// same bytes. With no exact positions every texel evaluates at its frame value.
 ComposedRows ComposeGrassRows(TerrainGrassField& field, uint32 width, uint32 height, float32 sizeX,
-                              float32 sizeZ, float32 originX, float32 originZ,
-                              std::span<const ResolvedModifier> modifiers, int32 minX, int32 maxX, int32 z0,
-                              int32 z1)
+                              float32 sizeZ, float32 originX, float32 originZ, std::span<const float64> exactX,
+                              std::span<const float64> exactZ, std::span<const ResolvedModifier> modifiers,
+                              int32 minX, int32 maxX, int32 z0, int32 z1)
 {
     ComposedRows result;
     const bool darkening = !field.GroundDarkening.empty();
+    const bool exact = !exactX.empty();
     // The modifiers whose Z extent holds the current row, in stack order. A scene can hold hundreds
-    // of regions while a row crosses a few, so each texel tests only these for its X extent.
-    std::vector<const ResolvedModifier*> rowModifiers;
+    // of regions while a row crosses a few, so each texel tests only these for its X extent. A region
+    // whose box is inside the near band evaluates at the frame values with no test per texel.
+    struct RowModifier
+    {
+        const ResolvedModifier* Mod = nullptr;
+        bool InBand = true;
+    };
+    std::vector<RowModifier> rowModifiers;
     rowModifiers.reserve(modifiers.size());
     for (int32 z = z0; z <= z1; ++z)
     {
         const float32 worldZ = originZ + sizeZ * (static_cast<float32>(z) / (height - 1));
+        const float64 exactWorldZ = exact ? exactZ[static_cast<std::size_t>(z)] : 0.0;
         rowModifiers.clear();
         for (const auto& mod : modifiers)
-            if (mod.Enabled && !(worldZ < mod.BoundsMinZ || worldZ > mod.BoundsMaxZ)) rowModifiers.push_back(&mod);
+            if (mod.Enabled && !(worldZ < mod.BoundsMinZ || worldZ > mod.BoundsMaxZ))
+                rowModifiers.push_back(
+                    {&mod, !exact || BoxInNearBand(mod.BoundsMinX, mod.BoundsMinZ, mod.BoundsMaxX, mod.BoundsMaxZ)});
         for (int32 x = minX; x <= maxX; ++x)
         {
             const float32 worldX = originX + sizeX * (static_cast<float32>(x) / (width - 1));
             float32 heightScale = 1.0f, densityScale = 1.0f, darkeningScale = 1.0f;
-            for (const ResolvedModifier* row : rowModifiers)
+            for (const RowModifier& row : rowModifiers)
             {
-                const ResolvedModifier& mod = *row;
+                const ResolvedModifier& mod = *row.Mod;
                 if (worldX < mod.BoundsMinX || worldX > mod.BoundsMaxX) continue;
-                const float32 rawWeight = ComputeWeight(mod, worldX, worldZ);
+                float32 sampleX = worldX;
+                float32 sampleZ = worldZ;
+                const ResolvedModifier& evaluated =
+                    row.InBand ? mod
+                               : SampleFrameOf(mod, worldX, worldZ, exactX[static_cast<std::size_t>(x)], exactWorldZ,
+                                               sampleX, sampleZ);
+                const float32 rawWeight = ComputeWeight(evaluated, sampleX, sampleZ);
                 const float32 linearWeight = std::isfinite(rawWeight) ? Math::Clamp01(rawWeight) : 0.0f;
                 if (linearWeight <= 0) continue;
                 const float32 weight = GrassRegionEase(linearWeight);
@@ -143,6 +160,7 @@ ComposedRows ComposeGrassRows(TerrainGrassField& field, uint32 width, uint32 hei
 
 void ComposeTerrainGrassField(TerrainGrassField& field, uint32 width, uint32 height,
                               float32 sizeX, float32 sizeZ, float32 originX, float32 originZ,
+                              std::span<const float64> exactX, std::span<const float64> exactZ,
                               std::span<const ResolvedModifier> modifiers,
                               int32 minX, int32 minZ, int32 maxX, int32 maxZ,
                               JobSystem::WorkStealingThreadPool* jobs)
@@ -150,6 +168,8 @@ void ComposeTerrainGrassField(TerrainGrassField& field, uint32 width, uint32 hei
     if (width < 2 || height < 2 || !std::isfinite(sizeX) || !std::isfinite(sizeZ)
         || !std::isfinite(originX) || !std::isfinite(originZ)
         || sizeX <= 0 || sizeZ <= 0) return;
+    assert((exactX.empty() && exactZ.empty() && LatticeInNearBand(originX, originZ, sizeX, sizeZ))
+           || (exactX.size() == width && exactZ.size() == height));
     const bool firstComposition = !field.Initialized;
     const bool resized = field.Width != width || field.Height != height;
     bool changed = resized && field.IsActive();
@@ -225,11 +245,11 @@ void ComposeTerrainGrassField(TerrainGrassField& field, uint32 width, uint32 hei
         // walk in another order. Each band adds its own totals once.
         ComposedTotals totals;
         const BakeBandRegion rect{minX, minZ, maxX, maxZ};
-        RunRowBands(jobs, {&rect, 1},
-                    [&field, &totals, width, height, sizeX, sizeZ, originX, originZ, modifiers](
+        RunRowBands(jobs, {&rect, 1}, kBakeBandRows, ShortLastBand::Kept,
+                    [&field, &totals, width, height, sizeX, sizeZ, originX, originZ, exactX, exactZ, modifiers](
                         std::size_t, int32 x0, int32 x1, int32 z0, int32 z1) {
-                        totals.Add(ComposeGrassRows(field, width, height, sizeX, sizeZ, originX, originZ, modifiers,
-                                                    x0, x1, z0, z1));
+                        totals.Add(ComposeGrassRows(field, width, height, sizeX, sizeZ, originX, originZ, exactX,
+                                                    exactZ, modifiers, x0, x1, z0, z1));
                     });
         field.NonNeutralTexels =
             static_cast<uint64>(static_cast<int64>(field.NonNeutralTexels) + totals.NonNeutralDelta.load());

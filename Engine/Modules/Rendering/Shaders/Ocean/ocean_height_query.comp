@@ -22,8 +22,8 @@ layout(std140, set = 0, binding = 0) uniform OceanHeightQueryParams
 {
     uint  uResolution;      // N texels per axis
     uint  uFFTCascadeCount; // active FFT cascades to sum
-    float uOriginX;         // tile min-corner world X
-    float uOriginZ;         // tile min-corner world Z
+    float uOriginX;         // tile min-corner X, relative to the anchor origin
+    float uOriginZ;         // tile min-corner Z, relative to the anchor origin
 
     float uTexelSize;       // meters per texel
     float uSeaLevel;
@@ -31,8 +31,8 @@ layout(std140, set = 0, binding = 0) uniform OceanHeightQueryParams
     float uMaxHorizontal;   // |disp.xz| clamp (meters)
 
     float uMaxVertical;     // |disp.y| clamp (meters)
-    float uWaveOriginOffsetX;
-    float uWaveOriginOffsetZ;
+    float uPatternOffsetX;  // the anchor origin modulo the FFT pattern period (meters)
+    float uPatternOffsetZ;
     float uPad2;
 };
 
@@ -42,17 +42,19 @@ layout(std430, set = 0, binding = 2) GE_STORAGE_WRITEONLY buffer Displacements {
 // FFT cascade count cap (mirror of ocean_common.glsl GE_OCEAN_FFT_CASCADES).
 const int GE_HEIGHT_FFT_CASCADES = 16;
 
-// Sum the FFT displacement cascades at a world XZ point (tileable / Repeat wrap).
-// Mirrors OceanSampleDisplacement's world-space direct FFT sum.
-vec3 SampleDisplacement(vec2 worldXZ, uint count)
+// Sum the FFT displacement cascades at a point of the anchor frame (tileable / Repeat wrap).
+// Mirrors OceanSampleDisplacement's direct FFT sum. The anchor's pattern offset is added last,
+// so at anchor (0,0) the coordinate is the world coordinate.
+vec3 SampleDisplacement(vec2 anchorXZ, uint count)
 {
-    worldXZ += vec2(uWaveOriginOffsetX, uWaveOriginOffsetZ);
     vec3 disp = vec3(0.0);
+    vec2 patternOffset = vec2(uPatternOffsetX, uPatternOffsetZ);
     uint n = min(count, uint(GE_HEIGHT_FFT_CASCADES));
     for (uint c = 0u; c < n; ++c)
     {
         float worldSize = 0.5 * float(1u << c);
-        disp += textureLod(uOceanDisplacement, vec3(worldXZ / worldSize, float(c)), 0.0).xyz;
+        vec2 uv = anchorXZ / worldSize + fract(patternOffset / worldSize);
+        disp += textureLod(uOceanDisplacement, vec3(uv, float(c)), 0.0).xyz;
     }
     return disp;
 }
@@ -63,7 +65,7 @@ void main()
     if (id.x >= uResolution || id.y >= uResolution)
         return;
 
-    // World XZ this texel queries (its center).
+    // The anchor-frame XZ this texel queries (its center).
     const vec2 q = vec2(uOriginX, uOriginZ) + (vec2(id) + 0.5) * uTexelSize;
 
     // Invert the horizontal displacement: find p such that p + disp.xz(p) = q so

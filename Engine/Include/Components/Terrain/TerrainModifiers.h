@@ -31,7 +31,7 @@ enum class TerrainModifierShape : uint8
 // strokes sit atop the existing modifier stack ("read baked, write offset" is
 // exact only while the sculpt zone is effectively topmost — design §3.2).
 //
-// The payload's DataVersion and per-stroke dirty rect live in the TerrainService
+// The payload's DataVersion and its dirty texel log live in the TerrainService
 // zone-payload store (keyed by the payload GUID), not on the component: a brush
 // stroke mutates the payload, never any ECS component field.
 

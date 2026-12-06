@@ -93,7 +93,7 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
         if (clouds != Rendering::MaterialKeyword::None)
             lateTargets.VolumetricClouds = d.ResolveTexture(m_CloudsRef);
         lateTargets.Resolve = {};
-        lateTargets.DepthResolved = d.ViewDepthResolved;
+        lateTargets.DepthResolved = d.ResolveTexture(Names::View::DepthResolved);
         lateTargets.ResolveFromPipeline = false;
         // The view depth is attached when it matches the colour's sample count and extent: a
         // multisampled depth beside a 1-sample colour makes DeriveFormatKey report the whole
@@ -125,7 +125,7 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
                     m_DeclinedLateDepthByView[viewKey] = spec;
                     Logger::Log::Debug(
                         "TransmissiveRender(view {}): late transparents have NO depth test — the "
-                        "view depth ({} samples, {}x{}) cannot share a pass with the colour they "
+                        "view depth ({} samples, {}x{}) cannot share a pass with the color they "
                         "composite into ({} samples, {}x{}). Smoke and ocean spray will draw over "
                         "geometry that occludes them.",
                         viewKey, depthDesc.SampleCount, depthDesc.Width, depthDesc.Height,
@@ -144,9 +144,9 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
         // as the world pass; IBL alone silently drops point and spot lights.
         // The fog by their own distance: the height fog, and the volumetric fog when this node draws
         // after its composite (the volume is published then).
-        const Rendering::MaterialKeyword lateKeywords = (m_PassKeywords & kLateTransparentKeywords) |
-                                                        HeightFogPassKeyword(d) | VolumetricFogPassKeyword(d) |
-                                                        clouds;
+        const Rendering::MaterialKeyword lateKeywords =
+            (m_PassKeywords & kLateTransparentKeywords) | HeightFogPassKeyword(d) | VolumetricFogPassKeyword(d) |
+            clouds | DecideViewSkyLightKeyword(d.Services, d.View, m_PassKeywords & kLateTransparentKeywords);
         // Read-only: these contributors test depth and never own it. The producer is
         // registered writesDepth=false (RenderExtractionSystem), and a ReadWrite attach would
         // declare a depth WRITE the graph would then order every later depth reader against.
@@ -166,17 +166,17 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
     if (!effectiveColor.IsValid())
         return;
 
-    // Grab the lit-opaque scene colour (post-world) BEFORE the transmissive pass so the glass
-    // refracts it screen-space. The grab reads View.EffectiveColor (ordering it after the world
-    // pass); the transmissive pass writes the same colour (ordering it after the grab). When the
-    // grab declines (e.g. a multisampled source) the SceneColorGrab keyword is dropped and the
-    // glass compiles the env-cube refraction fallback instead.
-    auto& grab = d.Services.GetOrCreateTransmissionSceneGrab();
-    const bool grabReady = grab.DeclareForView(d, static_cast<uint32_t>(d.Frame.FrameIndex()));
+    // Grab the lit opaque colour before the glass draws: the grab reads View.EffectiveColor after the world pass,
+    // and the glass pass writes it after the grab. When the grab declines (SceneColorGrab::DeclareForView), the
+    // glass compiles without the SceneColorGrab keyword and refracts the environment cube.
+    const Rendering::RenderGraph::RGTexture grab =
+        d.Services.GetOrCreateTransmissionSceneGrab().DeclareForView(d, effectiveColor);
+    const bool grabReady = grab.IsValid();
 
     // The glass's own radiance takes the fog by its own distance; the grab already carries the fog of
     // what is behind it (forward_fog.glsl).
-    Rendering::MaterialKeyword keywords = m_PassKeywords | HeightFogPassKeyword(d) | VolumetricFogPassKeyword(d);
+    Rendering::MaterialKeyword keywords = m_PassKeywords | HeightFogPassKeyword(d) | VolumetricFogPassKeyword(d) |
+                                          DecideViewSkyLightKeyword(d.Services, d.View, m_PassKeywords);
     if (grabReady)
         keywords |= Rendering::MaterialKeyword::SceneColorGrab;
 
@@ -189,17 +189,12 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
     // depthTest=on with GreaterOrEqual (reverse-Z); the attachment is the only thing that turns
     // the test on.
     //
-    // Attach only when the depth matches the colour's sample count and extent. A multisampled
-    // depth beside the 1-sample resolved colour makes DeriveFormatKey report the whole pass as
-    // multisampled and trips the SetPipeline sample-count assert. Under MSAA this pass stays
-    // attachment-less and glass falls back to the in-shader compare against ge_sceneDepth
-    // (adapter_forward.glsl), View.DepthResolved, which is resolved after the prepass. The late
-    // transparents above make their own single-sample copy of the full view depth. DepthResolved is
-    // published either way so BuildPassResourcesRG binds ge_sceneDepth for that fallback and for
-    // the grab's refraction depth-texel test.
+    // The depth attaches only at the colour's sample count and extent; under MSAA glass compares in the
+    // shader against ge_sceneDepth, bound from View.DepthResolved. A multisampled view with no
+    // DepthResolve node has no View.DepthResolved, and ge_sceneDepth keeps its far fallback.
     Engine::Renderer::RenderServices::WorldPassTargetsRG t{};
     t.Color = effectiveColor;
-    t.DepthResolved = d.ViewDepthResolved;
+    t.DepthResolved = d.ResolveTexture(Names::View::DepthResolved);
     t.SkyBackdrop = d.ResolveTexture(Names::Res::SkyBackdrop);
     t.VolumetricFog = d.ResolveTexture(Names::Res::VolumetricFog);
     if (d.ViewDepth.IsValid())
@@ -215,7 +210,7 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
     // the screen-space reflection slices, so the reflections leave its pixels alone.
     if (grabReady)
     {
-        t.SceneGrab = grab.GetGrabTextureRG();
+        t.SceneGrab = grab;
         keywords |= ReflectionsProvider::ContributeTransmissivePassTargets(d, t);
     }
     d.Services.AddWorldPassForView(
@@ -226,12 +221,9 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
 Rendering::RenderGraph::RGTexture TransmissivePassNode::DeclareLateDepthCopy(
     ViewDeclare& d, const Rendering::RenderGraph::RGResourceDesc& colorDesc)
 {
-    // The source is the multisampled view depth as it stands when this pass runs, so the copy
-    // holds everything the opaque passes wrote — the prepass, terrain, grass, the ocean and the
-    // world pass — as the single-sample path's direct attach does. Sample 0 of each pixel: the
-    // sample every single-sample reader of the view depth takes. View.DepthResolved is not the
-    // source: it is resolved right after the prepass. The copy needs the same extent; a view
-    // whose depth differs in extent has no copy and its late transparents no depth test.
+    // The multisampled view depth as it stands now, sample 0 of each pixel: it holds every opaque pass,
+    // the ocean included, which View.DepthResolved (copied before the ocean) does not. A view whose depth
+    // differs in extent has no copy, and its late transparents get no depth test.
     const RenderGraph::RGTexture source = d.ViewDepth;
     const auto& sourceDesc = d.Frame.Graph().ResourceDesc(source.Id);
     if (sourceDesc.SampleCount <= 1u || sourceDesc.Width != colorDesc.Width ||

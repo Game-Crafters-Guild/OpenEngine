@@ -11,15 +11,19 @@
 
 #include "Engine/Rendering/DepthPassTypes.h" // DepthOnlyPassParamsRG (+ RGContext, GPUDrawStreamBuilder, IDevice, CullModeFlags)
 #include "Engine/Rendering/DrawCommand.h"
+#include "Engine/Rendering/ParallaxReliefDepth.h"
+#include "Engine/Rendering/WorldDrawBuilder.h"
 #include "Rendering/Materials/MaterialAlphaMode.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 
+#include <cassert>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <span>
-#include <unordered_set>
 
 namespace GameEngine
 {
@@ -27,54 +31,36 @@ namespace Rendering
 {
 class GPUScene;
 class MeshGPURegistry;
+struct MeshGPUEntry;
+struct MeshGPUEntryBindings;
 } // namespace Rendering
 
 namespace Engine::Renderer
 {
 class CpuDrawStreamBuilder;
-class WorldDrawBuilder;
+class Material;
+class PipelineVariantCache;
 class MaterialSystem;
 class ViewRegistry;
+enum class DepthUnderDrawKind : uint8_t; // CascadeShadowCache.h
 
-// Exec→declare under-draw feedback (cascade static-shadow cache correctness).
-// RecordDepthOnlyPass has silent skip paths that drop draws the always-render
-// pipeline would simply re-record next frame: the async depth-variant publish
-// gate (depth-pipeline-invalid / material-bind-invalid), the M2a shadow-walk
-// early-out on a frames-stale survivor readback (the pass already CLEARED the
-// layer), and the async-content gates (material-null / mesh-entry-missing /
-// mesh-not-drawable / drawstream-pipeline-invalid). Under
-// GE_SHADOW_STATIC_CACHE such a frame must never become a settled cache
-// baseline — the recorder Marks (view, passType, sliceIndex) whenever one of
-// those paths fires, and the cascade declare sites Consume the mark next
-// declare as a dirty cause, restoring always-render's one-frame self-heal
-// exactly. exec(N) strictly precedes declare(N+1) (fork-join joins before
-// RGFrame::Execute returns), so Consume never races a Mark for the same frame;
-// the mutex covers the parallel-record workers within one exec. Marks are
-// exceptional-path only — the lock is cold.
+// Cascade depth passes mark each slice they did not fully draw (publish gates, missing GPU content, the
+// empty-slice walk-skip); the cascade declare consumes the mark on the next frame. The exec of frame N
+// ends before the declare of N+1; the mutex covers the parallel record workers of one exec.
 class DepthUnderDrawTracker
 {
   public:
-    void Mark(uint32_t viewId, uint8_t passType, uint32_t sliceIndex)
-    {
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        m_Marks.insert(Key(viewId, passType, sliceIndex));
-    }
-    bool Consume(uint32_t viewId, uint8_t passType, uint32_t sliceIndex)
-    {
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        return m_Marks.erase(Key(viewId, passType, sliceIndex)) != 0;
-    }
+    // A slice keeps the highest kind marked on it: MissedDraws outranks EmptySlice.
+    void Mark(uint32_t viewId, uint8_t passType, uint32_t sliceIndex, DepthUnderDrawKind kind);
+    // None when the slice has no mark.
+    DepthUnderDrawKind Consume(uint32_t viewId, uint8_t passType, uint32_t sliceIndex);
     // Non-consuming probe for the motion round-robin plan phase, which needs
     // every slot's would-be dirty cause BEFORE the declare sites Consume.
-    bool Peek(uint32_t viewId, uint8_t passType, uint32_t sliceIndex) const
-    {
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        return m_Marks.count(Key(viewId, passType, sliceIndex)) != 0;
-    }
+    DepthUnderDrawKind Peek(uint32_t viewId, uint8_t passType, uint32_t sliceIndex) const;
     void Reset()
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        m_Marks.clear();
+        m_Marks.Clear();
     }
 
   private:
@@ -84,7 +70,7 @@ class DepthUnderDrawTracker
                (static_cast<uint64_t>(passType) << 24) | (sliceIndex & 0xFFFFFFu);
     }
     mutable std::mutex m_Mutex;
-    std::unordered_set<uint64_t> m_Marks;
+    FlatMap<uint64_t, DepthUnderDrawKind> m_Marks;
 };
 
 // The complete dependency surface of the depth-draw executor, resolved as
@@ -181,11 +167,14 @@ inline Rendering::VertexAttributeFlags StrippedDepthVertexFlags(Rendering::Verte
                      VertexAttributeFlags::HasUV5 | VertexAttributeFlags::HasUV6 | VertexAttributeFlags::HasUV7);
 }
 
-// The pass keywords every depth pass starts from: the GPU-driven vertex fetch (Instanced) when the
-// view's world pass draws instanced, and nothing else, since lighting keywords are fragment-stage only.
-// A forward producer's camera-prepass head starts from the same set, so its vertex stage is the colour
-// draw's own.
-inline Rendering::MaterialKeyword DepthPassKeywords(const std::optional<Rendering::MaterialKeyword>& worldPassKeywords)
+// The pass keywords every entity depth head starts from. The recorder fetches instances through the
+// instanced path in both draw streams, so a head without Instanced reads the wrong push constants.
+inline constexpr Rendering::MaterialKeyword kEntityDepthPassKeywords = Rendering::MaterialKeyword::Instanced;
+
+// The pass keywords a forward producer's camera-prepass head starts from: Instanced when the view's
+// world pass draws instanced, else none. The head's vertex stage is then the colour draw's own.
+inline Rendering::MaterialKeyword ForwardProducerPrepassKeywords(
+    const std::optional<Rendering::MaterialKeyword>& worldPassKeywords)
 {
     return worldPassKeywords && Rendering::HasKeyword(*worldPassKeywords, Rendering::MaterialKeyword::Instanced)
                ? Rendering::MaterialKeyword::Instanced
@@ -208,6 +197,23 @@ inline Rendering::MaterialKeyword DepthPassKeywords(const std::optional<Renderin
 inline bool DepthPassReadsVertexColor(DepthPassType passType, MaterialAlphaMode alphaMode)
 {
     return alphaMode == MaterialAlphaMode::Mask && passType != DepthPassType::TransmittanceCascade;
+}
+
+// The name a depth pass reports under in the draw attribution log and the indirect-slot tally.
+inline const char* DepthPassTag(DepthPassType passType)
+{
+    switch (passType)
+    {
+    case DepthPassType::ShadowCascade:        return "depth-cascade";
+    case DepthPassType::AreaShadow:           return "depth-area";
+    case DepthPassType::SpotShadow:           return "depth-spot";
+    case DepthPassType::PointShadow:          return "depth-point";
+    case DepthPassType::TransmittanceCascade: return "depth-tint";
+    case DepthPassType::DeformationMotion:    return "deformation-motion";
+    case DepthPassType::Prepass:              return "depth-prepass";
+    case DepthPassType::Count:                break;
+    }
+    return "depth-unknown";
 }
 
 // The vertex layout one depth head draws with. The rule: a depth or shadow draw's layout carries every
@@ -364,25 +370,28 @@ inline DepthPassMaterialFilter FilterDepthPassMaterial(DepthPassType passType,
 // `sharedDepthOffered`: the pass may draw on the material-independent shared
 // depth pipeline (the shadow families; the camera prepass unless disabled or
 // the mesh is SKINNED_8; never under the compatibility profile). The shared
-// pipeline has no fragment stage and no modifier, so a Mask material, a
-// vertex-modified one (the modifier must run in every depth pass or the visible
-// mesh and its depth diverge), the motion pass and the tint pass all take the
-// per-material variant.
+// pipeline has no fragment stage and no modifier, so a Mask material, one whose
+// modifier runs in the pass (`runsVertexModifier`, DepthPassRunsVertexModifier),
+// the motion pass and the tint pass all take the per-material variant.
 //
-// `writesReliefDepth`: the draw's material writes its relief's depth
-// (WritesReliefDepth, ParallaxReliefDepth.h). The camera prepass is the one
-// depth pass whose keywords carry ParallaxDepthOffset: its head then composes the
-// fragment that marches the relief and writes the hit's depth (DepthOnlyFragment |
-// ParallaxDepthOffset), off the shared pipeline. Every other pass keeps the
-// polygon, so the flat polygon casts and the depth class is unchanged
-// (ClassifyMaterialDepthClass). The compatibility profile never writes it.
+// `writesReliefDepth` (WritesReliefDepth): the camera prepass head composes the fragment that writes the relief's depth
+// (DepthOnlyFragment | ParallaxDepthOffset), and so does a directional cascade head when `shadesAlongRay` (with
+// DirectionalCascade). Every other head casts the flat polygon; the compatibility profile never writes the depth.
+// A depth pass runs the material's vertex modifier in the camera prepass or where MaterialDeformsVertices holds. A far
+// quad is masked, so each of its depth heads runs its own program and modifier.
+inline bool DepthPassRunsVertexModifier(DepthPassType passType, bool hasVertexModifier, bool deformsVertices)
+{
+    return passType == DepthPassType::Prepass ? hasVertexModifier : deformsVertices;
+}
+
 inline DepthSegmentPipelineChoice ChooseDepthHeadPipeline(
     Rendering::MaterialKeyword passKeywords, DepthPassType passType, bool alphaTest,
-    bool vertexModified, bool sharedDepthOffered, bool writesReliefDepth)
+    bool runsVertexModifier, bool sharedDepthOffered, bool writesReliefDepth, bool shadesAlongRay)
 {
     const bool motion = passType == DepthPassType::DeformationMotion;
     const bool tint = passType == DepthPassType::TransmittanceCascade;
-    const bool depthOffset = writesReliefDepth && passType == DepthPassType::Prepass &&
+    const bool cascadeAlongRay = shadesAlongRay && passType == DepthPassType::ShadowCascade;
+    const bool depthOffset = writesReliefDepth && (passType == DepthPassType::Prepass || cascadeAlongRay) &&
                              !Rendering::IsCompatShaderProfile();
     DepthSegmentPipelineChoice choice{};
     choice.Keywords = passKeywords & ~Rendering::MaterialKeyword::ParallaxDepthOffset;
@@ -394,15 +403,91 @@ inline DepthSegmentPipelineChoice ChooseDepthHeadPipeline(
         choice.Keywords |= Rendering::MaterialKeyword::DepthOnlyFragment;
     if (depthOffset)
         choice.Keywords |= Rendering::MaterialKeyword::ParallaxDepthOffset;
+    if (depthOffset && cascadeAlongRay)
+        choice.Keywords |= Rendering::MaterialKeyword::DirectionalCascade;
     choice.ComposesFragment = motion || tint || alphaTest || depthOffset;
     choice.UseSharedDepth =
-        sharedDepthOffered && !motion && !tint && !alphaTest && !vertexModified && !depthOffset;
+        sharedDepthOffered && !motion && !tint && !alphaTest && !runsVertexModifier && !depthOffset;
     return choice;
 }
+
+// The key of a depth pass's per-pass descriptor set: PassType in the high 16 bits, SliceIndex in
+// the low bits, for every pass type. Two passes of one type in one view that bind different
+// cameras must carry different SliceIndex values.
+inline uint32_t DepthPassInstanceIndex(const DepthOnlyPassParamsRG& params)
+{
+    assert(params.SliceIndex < (1u << 16));
+    return (static_cast<uint32_t>(params.PassType) << 16) | params.SliceIndex;
+}
+
+// Whether a Mask head's color draw may test Equal against the prepass's depth: the pass attaches it read-only,
+// the material tests depth and the prepass writes the material's coverage at the polygon's depth.
+// The draw also needs PrepassDrawsMaskHead this frame; every other draw tests nearer-or-equal.
+inline bool ColorTestsPrepassCoverage(Rendering::MaterialKeyword materialKeywords, MaterialAlphaMode alphaMode,
+                                      ReliefDepthSource source, bool depthTested)
+{
+    using Rendering::MaterialKeyword;
+    const bool readsPrepassDepth =
+        source == ReliefDepthSource::PrepassReadable || source == ReliefDepthSource::PrepassReadableMultisample;
+    if (!readsPrepassDepth || !depthTested || alphaMode != MaterialAlphaMode::Mask ||
+        !Rendering::HasKeyword(materialKeywords, MaterialKeyword::AlphaTest) || Rendering::IsCompatShaderProfile())
+        return false;
+    const bool transmissive = Rendering::HasKeyword(materialKeywords, MaterialKeyword::Transmission);
+    if (FilterDepthPassMaterial(DepthPassType::Prepass, alphaMode, transmissive) != DepthPassMaterialFilter::Draws)
+        return false;
+    // A relief head writes another depth than the polygon's.
+    const DepthSegmentPipelineChoice head =
+        ChooseDepthHeadPipeline(kEntityDepthPassKeywords, DepthPassType::Prepass, /*alphaTest=*/true,
+                                /*runsVertexModifier=*/false, /*sharedDepthOffered=*/false,
+                                WritesReliefDepth(materialKeywords), /*shadesAlongRay=*/false);
+    return !head.UseSharedDepth && head.Keywords == (kEntityDepthPassKeywords | MaterialKeyword::DepthOnlyFragment);
+}
+
+// The pipeline one entity batch's head draws with in a depth pass: the choice and the vertex layouts the
+// recorder binds. The recorder and PrepassDrawsMaskHead both take it from here.
+struct EntityDepthHead
+{
+    DepthSegmentPipelineChoice Choice;
+    Rendering::VertexAttributeFlags DepthVertexFlags{}; // the stripped layout, which the shared pipeline reads
+    Rendering::VertexAttributeFlags DrawVertexFlags{};  // the layout the head's own program reads
+};
+EntityDepthHead ChooseEntityDepthHead(const Material& material, const Rendering::MeshGPUEntry& entry,
+                                      const Rendering::MeshGPUEntryBindings& bindings, DepthPassType passType,
+                                      Rendering::MaterialKeyword passKeywords, bool cpuDrawStream);
+
+// Whether the camera prepass draws this Mask head this frame with the given winding: its own program is
+// published and its pipeline is built for the prepass's formats. Requests what is missing, as the
+// prepass's own draw would.
+bool PrepassDrawsMaskHead(const Material& material, const Rendering::MeshGPUEntry& entry,
+                          const Rendering::MeshGPUEntryBindings& bindings,
+                          const Rendering::PipelineFormatKey& prepassFormats, Rendering::FrontFace winding,
+                          PipelineVariantCache& variants);
+
+// The formats the camera prepass records with: its one attachment is the depth (AddWorldDepthPrepassForView).
+// None for a depth whose format the declaration does not know (a formatless import).
+std::optional<Rendering::PipelineFormatKey> CameraPrepassFormatKey(Rendering::TextureFormat depthFormat,
+                                                                   uint32_t sampleCount);
+
+// One entity batch in the set MaskHeadsTestingPrepassCoverage returns.
+uint64_t MaskHeadId(uint32_t materialIndex, uint32_t meshIndex);
+
+// The Mask heads of a view whose color draw tests Equal against the prepass's depth this frame: the decision
+// takes them (ColorTestsPrepassCoverage) and the prepass draws them with `winding` (PrepassDrawsMaskHead).
+FlatSet<uint64_t> MaskHeadsTestingPrepassCoverage(std::span<const WorldDrawBuilder::BatchKey> keys,
+                                                  ReliefDepthSource source, const Rendering::MeshGPURegistry& meshes,
+                                                  PipelineVariantCache& variants,
+                                                  const Rendering::PipelineFormatKey& prepassFormats,
+                                                  Rendering::FrontFace winding);
 
 // The camera prepass may draw eligible heads on the shared depth pipeline
 // (GE_PREPASS_SHARED_DEPTH=0 disables it for triage).
 bool PrepassSharedDepthEnabled();
+
+// True when `passType` may draw a head of depth layout `depthVertexFlags` on the shared depth pipeline: each
+// shadow pass, and the camera prepass when enabled and the layout has four influences at most. Never on the CPU
+// draw stream. The recorder and the prewarm both read it.
+bool DepthPassOffersSharedDepth(DepthPassType passType, Rendering::VertexAttributeFlags depthVertexFlags,
+                                bool cpuDrawStream);
 
 // Record the depth/shadow draws for one declared depth-only pass. params arrives
 // by value (moved from the exec lambda); the services bundle by const-ref.

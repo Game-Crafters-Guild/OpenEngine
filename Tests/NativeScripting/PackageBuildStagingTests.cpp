@@ -13,6 +13,7 @@
 #include "Assets/AssetRegistry.h"
 #include "Assets/Packages/PackagesIndex.h"
 #include "NativeScripting/BuildCacheRecord.h"
+#include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "NativeScripting/PrebuiltModuleBinaries.h"
@@ -122,9 +123,9 @@ struct StagingFixture
     void WriteNativeBuild(const ResolvedPackage& package, const std::string& moduleName,
                           const char* abiDigest)
     {
-        const fs::path buildDir = package.RootDir / ".Cache" / "NativeScripts" / "build";
-        const fs::path dll =
-            package.RootDir / ".Cache" / "NativeScripts" / "active" / (moduleName + "_1a2b3c4d.dll");
+        const fs::path cache = ns::NativeModuleCacheDir(package.RootDir / ".Cache", ns::EngineBuildConfiguration());
+        const fs::path buildDir = cache / "build";
+        const fs::path dll = cache / "active" / (moduleName + "_1a2b3c4d.dll");
         WriteBytes(dll, "fake package module bytes");
         ASSERT_TRUE(ns::WriteBuildCacheRecord(
             buildDir, ns::BuildCacheRecord{"fulldigest", dll.generic_string(), abiDigest}));
@@ -166,7 +167,7 @@ TEST(PackageBuildStaging, NativeModuleStagesUnderPackageAliasWithRelativeRecord)
 
 // Git packages: the module's writable cache is the package cache's
 // .derived/<entry> sibling (the entry itself is immutable), so staging must
-// read the editor build from <CacheDir>/NativeScripts — not from a .Cache
+// read the editor build from the cache in <CacheDir> — not from a .Cache
 // inside the entry payload.
 TEST(PackageBuildStaging, GitModuleStagesFromDerivedCacheDir)
 {
@@ -179,8 +180,9 @@ TEST(PackageBuildStaging, GitModuleStagesFromDerivedCacheDir)
     PackageCodeModule module = MakeModule(package, PackageModuleRecord::ModuleLang::Cpp, "OceanPack");
     module.CacheDir = fx.Root / "cache" / ".derived" / "ocean-pack@1.0.0-abcabcabcabc";
 
-    const fs::path buildDir = module.CacheDir / "NativeScripts" / "build";
-    const fs::path dll = module.CacheDir / "NativeScripts" / "active" / "OceanPack_1a2b3c4d.dll";
+    const fs::path cache = ns::NativeModuleCacheDir(module.CacheDir, ns::EngineBuildConfiguration());
+    const fs::path buildDir = cache / "build";
+    const fs::path dll = cache / "active" / "OceanPack_1a2b3c4d.dll";
     WriteBytes(dll, "fake git module bytes");
     ASSERT_TRUE(ns::WriteBuildCacheRecord(
         buildDir, ns::BuildCacheRecord{"fulldigest", dll.generic_string(), kEngineAbi}));

@@ -25,18 +25,9 @@ struct ParsedScene
     std::unordered_map<std::string, ParsedObject> Objects;
 };
 
-std::string_view Trim(std::string_view value)
-{
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
-        value.remove_prefix(1);
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
-        value.remove_suffix(1);
-    return value;
-}
-
 std::string Unquote(std::string_view value)
 {
-    value = Trim(value);
+    value = TrimWhitespaceView(value);
     if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
         value = value.substr(1, value.size() - 2);
     return std::string(value);
@@ -82,8 +73,8 @@ ParsedScene Parse(std::string_view content)
         size_t end = content.find('\n', cursor);
         if (end == std::string_view::npos)
             end = content.size();
-        // Trim already drops the CR of a CRLF line ending.
-        std::string_view line = Trim(content.substr(cursor, end - cursor));
+        // TrimWhitespaceView already drops the CR of a CRLF line ending.
+        std::string_view line = TrimWhitespaceView(content.substr(cursor, end - cursor));
 
         // A leading '[' is unambiguous: property lines always start with their
         // key. A truncated header still opens its section — folding it into the
@@ -133,8 +124,8 @@ ParsedScene Parse(std::string_view content)
             const size_t equals = line.find('=');
             if (equals != std::string_view::npos)
             {
-                const std::string key(Trim(line.substr(0, equals)));
-                const std::string value(Trim(line.substr(equals + 1)));
+                const std::string key(TrimWhitespaceView(line.substr(0, equals)));
+                const std::string value(TrimWhitespaceView(line.substr(equals + 1)));
                 if (!current->Properties.contains(key))
                     current->PropertyOrder.push_back(key);
                 current->Properties[key] = value;

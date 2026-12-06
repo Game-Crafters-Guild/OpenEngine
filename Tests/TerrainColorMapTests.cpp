@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "TerrainZoneTexelTestAccess.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainGrass.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
@@ -9,6 +10,9 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Mathematics/Interpolation.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "SplineECS/SplineService.h"
 #include "TerrainECS/TerrainColorMap/TerrainColorMap.h"
 #include "TerrainECS/TerrainColorMap/TerrainColorMapBaker.h"
@@ -16,8 +20,10 @@
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
+#include "ModifierStack/TerrainModifierStack/TerrainModifierStackFrames.h" // TerrainECS/Source
 #include "TerrainColorMap/TerrainColorMapCompose.h"
 #include "Types/Color.h"
+#include "Types/ColorUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -28,10 +34,16 @@
 
 namespace GameEngine::TerrainECS
 {
-// The tiled terrains a baker holds state for: the ones its last update reached.
 struct TerrainColorMapBakerTestAccess
 {
-    static std::size_t TrackedTiledTerrains(const TerrainColorMapBaker& baker) { return baker.m_Tiled.size(); }
+    // The tiled terrains a baker holds state for: the ones its last update reached.
+    static std::size_t TrackedTiledTerrains(const TerrainColorMapBaker& baker) { return baker.m_Tiled.Size(); }
+
+    // The inputs stamp that the baker keeps for its first tiled terrain; 0 when it keeps none.
+    static uint64 KeptTiledStamp(const TerrainColorMapBaker& baker)
+    {
+        return baker.m_Tiled.Empty() ? 0 : baker.m_Tiled.begin()->second.Stamp;
+    }
 };
 } // namespace GameEngine::TerrainECS
 
@@ -43,10 +55,7 @@ using namespace GameEngine::TerrainECS;
 // The soil the grass writes: TerrainGrass::SoilColor's default, linear (0.10, 0.075, 0.045).
 ColorLinear DefaultSoil()
 {
-    const uint32 argb = Components::TerrainGrass{}.SoilColor;
-    return ColorSRGB::FromSRGB255(static_cast<uint8>(argb >> 16), static_cast<uint8>(argb >> 8),
-                                  static_cast<uint8>(argb))
-        .ToLinear();
+    return ColorUtils::ArgbToLinear(Components::TerrainGrass{}.SoilColor);
 }
 
 TerrainColorGroundWrite SoilWrite(float32 amount)
@@ -83,13 +92,34 @@ const uint8* TexelAt(const TerrainColorMap& map, uint32 x, uint32 z)
     return map.Pixels.data() + (static_cast<size_t>(z) * map.Width + x) * kTerrainColorMapChannels;
 }
 
-void ExpectTexel(const TerrainColorMap& map, uint32 x, uint32 z, const float32 (&premultiplied)[3], float32 weight)
+float32 TexelAlpha(const TerrainColorMap& map, uint32 x, uint32 z)
+{
+    return static_cast<float32>(TexelAt(map, x, z)[3]);
+}
+
+// The alpha of `map` at the fractional texel position (texelX, texelZ), filtered bilinearly between the
+// four texels around it.
+float32 BilinearAlphaAt(const TerrainColorMap& map, float32 texelX, float32 texelZ)
+{
+    const uint32 x0 = static_cast<uint32>(texelX);
+    const uint32 z0 = static_cast<uint32>(texelZ);
+    const uint32 x1 = std::min(x0 + 1, map.Width - 1);
+    const uint32 z1 = std::min(z0 + 1, map.Height - 1);
+    const float32 weightX = texelX - static_cast<float32>(x0);
+    const float32 weightZ = texelZ - static_cast<float32>(z0);
+    const float32 top = Math::Lerp(TexelAlpha(map, x0, z0), TexelAlpha(map, x1, z0), weightX);
+    const float32 bottom = Math::Lerp(TexelAlpha(map, x0, z1), TexelAlpha(map, x1, z1), weightX);
+    return Math::Lerp(top, bottom, weightZ);
+}
+
+// The texel holds the straight `color` at `weight`, stored premultiplied: rgb the color times the weight, a the weight.
+void ExpectTexel(const TerrainColorMap& map, uint32 x, uint32 z, const ColorLinear& color, float32 weight)
 {
     ASSERT_TRUE(map.IsActive());
     const uint8* t = TexelAt(map, x, z);
-    EXPECT_EQ(t[0], EncodeLinearToSrgbByte(premultiplied[0])) << x << "," << z;
-    EXPECT_EQ(t[1], EncodeLinearToSrgbByte(premultiplied[1])) << x << "," << z;
-    EXPECT_EQ(t[2], EncodeLinearToSrgbByte(premultiplied[2])) << x << "," << z;
+    EXPECT_EQ(t[0], EncodeLinearToSrgbByte(color.r * weight)) << x << "," << z;
+    EXPECT_EQ(t[1], EncodeLinearToSrgbByte(color.g * weight)) << x << "," << z;
+    EXPECT_EQ(t[2], EncodeLinearToSrgbByte(color.b * weight)) << x << "," << z;
     EXPECT_EQ(t[3], static_cast<uint8>(std::lround(weight * 255.0f))) << x << "," << z;
 }
 
@@ -100,15 +130,15 @@ struct ZoneFixture
     std::vector<float32> Payload;
     ResolvedModifier Zone{};
 
-    ZoneFixture(const float32 (&left)[3], float32 weight)
+    ZoneFixture(const ColorLinear& left, float32 weight)
     {
         Payload.assign(2 * 2 * kZonePayloadColorChannels, 0.0f);
         for (uint32 z = 0; z < 2; ++z)
         {
             float32* t = &Payload[(static_cast<size_t>(z) * 2) * kZonePayloadColorChannels];
-            t[0] = left[0];
-            t[1] = left[1];
-            t[2] = left[2];
+            t[0] = left.r;
+            t[1] = left.g;
+            t[2] = left.b;
             t[3] = weight;
         }
         Zone.ModType = ResolvedModifier::Type::ColorZone;
@@ -119,9 +149,7 @@ struct ZoneFixture
         Zone.RectHalfX = Zone.RectHalfZ = 1.0f;
         Zone.Falloff = 0.0f;
         Zone.Priority = 1000.0f;
-        Zone.ColorZone.Color = Payload.data();
-        Zone.ColorZone.Width = 2;
-        Zone.ColorZone.Height = 2;
+        Zone.ZoneTexels = TestZoneTexels::ViewOfRows(ZonePayloadFormat::ColorRGBA32F, 2, 2, Payload);
         Zone.BoundsMinX = Zone.BoundsMinZ = -1.0f;
         Zone.BoundsMaxX = Zone.BoundsMaxZ = 1.0f;
     }
@@ -136,10 +164,9 @@ TEST(TerrainColorMap, AFullFieldTexelTakesTheSoilAtTheAmount)
     TerrainColorMap map;
     ComposeTerrainColorMap(map, lattice.Inputs);
     const ColorLinear soil = DefaultSoil();
-    const float32 expected[3] = {soil.r * 0.55f, soil.g * 0.55f, soil.b * 0.55f};
     for (uint32 z = 0; z < 3; ++z)
         for (uint32 x = 0; x < 3; ++x)
-            ExpectTexel(map, x, z, expected, 0.55f);
+            ExpectTexel(map, x, z, soil, 0.55f);
 }
 
 // The weight follows the field coverage and the region scales: half the density writes half the
@@ -159,12 +186,9 @@ TEST(TerrainColorMap, TheWriteFollowsTheFieldCoverageAndTheRegionScale)
     ComposeTerrainColorMap(map, lattice.Inputs);
     const ColorLinear soil = DefaultSoil();
     const float32 halfWeight = 0.8f * (128.0f / 255.0f);
-    const float32 half[3] = {soil.r * halfWeight, soil.g * halfWeight, soil.b * halfWeight};
-    ExpectTexel(map, 0, 0, half, halfWeight);
-    const float32 full[3] = {soil.r * 0.8f, soil.g * 0.8f, soil.b * 0.8f};
-    ExpectTexel(map, 1, 1, full, 0.8f);
-    const float32 none[3] = {0.0f, 0.0f, 0.0f};
-    ExpectTexel(map, 2, 2, none, 0.0f);
+    ExpectTexel(map, 0, 0, soil, halfWeight);
+    ExpectTexel(map, 1, 1, soil, 0.8f);
+    ExpectTexel(map, 2, 2, soil, 0.0f);
 }
 
 // A colour zone composes over the ground write: at full weight its colour replaces the soil.
@@ -172,7 +196,7 @@ TEST(TerrainColorMap, AZoneComposesOverTheGroundWrite)
 {
     Lattice lattice;
     lattice.Inputs.Write = SoilWrite(0.55f);
-    const float32 red[3] = {1.0f, 0.0f, 0.0f};
+    const ColorLinear red(1.0f, 0.0f, 0.0f);
     ZoneFixture zone(red, 1.0f);
     // Both payload columns written, so the whole zone is red at full weight.
     for (size_t i = 0; i < zone.Payload.size(); i += kZonePayloadColorChannels)
@@ -180,6 +204,7 @@ TEST(TerrainColorMap, AZoneComposesOverTheGroundWrite)
         zone.Payload[i + 0] = 1.0f;
         zone.Payload[i + 3] = 1.0f;
     }
+    zone.Zone.ZoneTexels = TestZoneTexels::ViewOfRows(ZonePayloadFormat::ColorRGBA32F, 2, 2, zone.Payload);
     lattice.Inputs.Zones = std::span<const ResolvedModifier>(&zone.Zone, 1);
     TerrainColorMap map;
     ComposeTerrainColorMap(map, lattice.Inputs);
@@ -192,14 +217,33 @@ TEST(TerrainColorMap, AZoneComposesOverTheGroundWrite)
 TEST(TerrainColorMap, TheMidpointOfAWrittenAndAnUnwrittenTexelIsTheHalfMix)
 {
     Lattice lattice;
-    const float32 color[3] = {0.6f, 0.3f, 0.1f};
+    const ColorLinear color(0.6f, 0.3f, 0.1f);
     ZoneFixture zone(color, 1.0f);
     lattice.Inputs.Zones = std::span<const ResolvedModifier>(&zone.Zone, 1);
     TerrainColorMap map;
     ComposeTerrainColorMap(map, lattice.Inputs);
     // (1, 1) is world (0, 0): payload u = 0.5, halfway between the columns.
-    const float32 half[3] = {0.3f, 0.15f, 0.05f};
-    ExpectTexel(map, 1, 1, half, 0.5f);
+    ExpectTexel(map, 1, 1, color, 0.5f);
+}
+
+// A zone turned +90 degrees about +Y: +Z turns toward +X, so its written left column (local -X) lies
+// at world +Z and its empty right column at world -Z. The falloff keeps both edge texels at full
+// weight.
+TEST(TerrainColorMap, ATurnedZoneTurnsWithItsEntity)
+{
+    Lattice lattice;
+    const ColorLinear color(0.6f, 0.3f, 0.1f);
+    ZoneFixture zone(color, 1.0f);
+    zone.Zone.YawRadians = 1.57079632679f;
+    zone.Zone.Falloff = 1.0f;
+    zone.Zone.BoundsMinX = zone.Zone.BoundsMinZ = -2.0f;
+    zone.Zone.BoundsMaxX = zone.Zone.BoundsMaxZ = 2.0f;
+    lattice.Inputs.Zones = std::span<const ResolvedModifier>(&zone.Zone, 1);
+    TerrainColorMap map;
+    ComposeTerrainColorMap(map, lattice.Inputs);
+    // (1, 2) is world (0, +1), the left column; (1, 0) is world (0, -1), the right column.
+    ExpectTexel(map, 1, 2, color, 1.0f);
+    ExpectTexel(map, 1, 0, color, 0.0f);
 }
 
 // The composite needs no division: over a texel nothing has written, at any weight including 0, it
@@ -208,10 +252,9 @@ TEST(TerrainColorMap, ACompositeOverAnEmptyTexelIsFinite)
 {
     for (const float32 weight : {0.0f, 1e-30f, 0.5f, 1.0f})
     {
-        float32 texel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const float32 color[3] = {0.2f * weight, 0.4f * weight, 0.6f * weight};
-        CompositePremultipliedOver(texel, color, weight);
-        for (const float32 channel : texel)
+        Mathematics::Vector4 texel(0.0f, 0.0f, 0.0f, 0.0f);
+        CompositePremultipliedOver(texel, Mathematics::Vector4(0.2f, 0.4f, 0.6f, 1.0f) * weight);
+        for (const float32 channel : {texel.x, texel.y, texel.z, texel.w})
             EXPECT_TRUE(std::isfinite(channel)) << weight;
         EXPECT_FLOAT_EQ(texel[3], weight);
     }
@@ -296,6 +339,29 @@ protected:
         Components::TerrainGrass grass{};
         grass.GroundDarkening = amount;
         World.AddComponentImmediate<Components::TerrainGrass>(TerrainEntity, grass);
+    }
+
+    // Makes an atlas-backed tiled terrain of 9,216 m x 1,024 m and puts it on a new terrain entity in place of
+    // the untiled terrain of SetUp. Returns its handle.
+    TiledTerrainHandle MakeTiledTerrain()
+    {
+        TiledTerrainConfig config{};
+        config.WorldSizeX = 9216;
+        config.WorldSizeZ = 1024;
+        config.HeightScale = 32;
+        config.SamplesPerMeter = 1;
+        const TiledTerrainHandle handle = TerrainService::Get().CreateTiledTerrain(config);
+        World.DestroyEntityImmediate(TerrainEntity);
+        TerrainEntity = World.CreateEntity();
+        Components::Terrain terrain{};
+        terrain.SizeX = 9216;
+        terrain.SizeZ = 1024;
+        terrain.HeightScale = 32;
+        terrain.TiledTerrainHandle = handle.Index;
+        terrain.TiledTerrainGeneration = handle.Generation;
+        World.AddComponentImmediate<Components::Terrain>(TerrainEntity, terrain);
+        World.AddComponentImmediate<Components::WorldTransform>(TerrainEntity, {});
+        return handle;
     }
 
     uint8 AlphaAt(float32 x, float32 z) const
@@ -389,10 +455,10 @@ TEST_F(TerrainColorMapBake, AColorZoneReachesTheMap)
 {
     TerrainZonePayload payload;
     payload.Allocate(ZonePayloadFormat::ColorRGBA32F, 9, 9);
-    for (size_t i = 0; i < payload.Color.size(); i += kZonePayloadColorChannels)
+    for (size_t i = 0; i < (payload.TexelCount() * kZonePayloadColorChannels); i += kZonePayloadColorChannels)
     {
-        payload.Color[i + 0] = 1.0f;
-        payload.Color[i + 3] = 1.0f;
+        TestZoneTexels::Color(payload, i + 0) = 1.0f;
+        TestZoneTexels::Color(payload, i + 3) = 1.0f;
     }
     const GUID guid = GUID::Generate();
     TerrainService::Get().SeedZonePayloadForTests(guid, std::move(payload));
@@ -456,7 +522,7 @@ TEST_F(TerrainColorMapBake, AColorAreaAloneWritesItsColorAtItsStrength)
     World.AddComponentImmediate<Components::TerrainColorEffect>(region, color);
     World.AddComponentImmediate<Components::WorldTransform>(region, {});
     Tick();
-    ExpectTexel(Data->ColorMap, 32, 32, {0.5f, 0.5f, 0.5f}, 0.5f);
+    ExpectTexel(Data->ColorMap, 32, 32, {1.0f, 1.0f, 1.0f}, 0.5f);
     EXPECT_EQ(AlphaAt(40, 40), 0) << "outside the volume nothing is written";
     const auto groundVersion = Data->HeightfieldVersion;
     World.GetComponentForWrite<Components::TerrainColorEffect>(region)->Strength = 1.0f;
@@ -500,24 +566,9 @@ TEST_F(TerrainColorMapBake, TheHigherPriorityColorEffectComposesLast)
 TEST_F(TerrainColorMapBake, TheCoarseMapIsContinuousWithAResidentTilesMap)
 {
     auto& service = TerrainService::Get();
-    TiledTerrainConfig config{};
-    config.WorldSizeX = 9216;
-    config.WorldSizeZ = 1024;
-    config.HeightScale = 32;
-    config.SamplesPerMeter = 1;
-    const auto handle = service.CreateTiledTerrain(config);
+    const TiledTerrainHandle handle = MakeTiledTerrain();
     auto* tiled = service.GetTiledTerrainData(handle);
     ASSERT_NE(tiled, nullptr);
-    World.DestroyEntityImmediate(TerrainEntity);
-    TerrainEntity = World.CreateEntity();
-    Components::Terrain terrain{};
-    terrain.SizeX = 9216;
-    terrain.SizeZ = 1024;
-    terrain.HeightScale = 32;
-    terrain.TiledTerrainHandle = handle.Index;
-    terrain.TiledTerrainGeneration = handle.Generation;
-    World.AddComponentImmediate<Components::Terrain>(TerrainEntity, terrain);
-    World.AddComponentImmediate<Components::WorldTransform>(TerrainEntity, {});
     AddGrass(0.55f);
     auto* tile = service.LoadTile(handle, {3, 0});
     ASSERT_NE(tile, nullptr);
@@ -541,32 +592,25 @@ TEST_F(TerrainColorMapBake, TheCoarseMapIsContinuousWithAResidentTilesMap)
     const TerrainColorMap& coarse = tiled->ColorCoarseMap;
     ASSERT_TRUE(coarse.IsActive());
 
-    const float32 ox = -4608.0f, oz = -512.0f;
+    const float32 originX = -4608.0f;
+    const float32 originZ = -512.0f;
     const float32 tileSize = tiled->Config.TileWorldSize;
-    const float32 tileX = ox + 3.0f * tileSize;
+    const float32 tileX = originX + 3.0f * tileSize;
     const TerrainColorMap& own = tile->ColorMap;
-    const auto ownAlphaAt = [&](float32 x, float32 z) {
-        const float32 fx = std::clamp((x - tileX) / tileSize, 0.0f, 1.0f) * static_cast<float32>(own.Width - 1);
-        const float32 fz = std::clamp((z - oz) / tileSize, 0.0f, 1.0f) * static_cast<float32>(own.Height - 1);
-        const uint32 x0 = static_cast<uint32>(fx), z0 = static_cast<uint32>(fz);
-        const uint32 x1 = std::min(x0 + 1, own.Width - 1), z1 = std::min(z0 + 1, own.Height - 1);
-        const auto a = [&](uint32 ix, uint32 iz) { return static_cast<float32>(TexelAt(own, ix, iz)[3]); };
-        const float32 tx = fx - static_cast<float32>(x0), tz = fz - static_cast<float32>(z0);
-        const float32 top = a(x0, z0) + (a(x1, z0) - a(x0, z0)) * tx;
-        const float32 bottom = a(x0, z1) + (a(x1, z1) - a(x0, z1)) * tx;
-        return top + (bottom - top) * tz;
-    };
     uint32 compared = 0, varied = 0;
-    for (uint32 j = 0; j < coarse.Height; ++j)
-        for (uint32 i = 0; i < coarse.Width; ++i)
+    for (uint32 row = 0; row < coarse.Height; ++row)
+        for (uint32 column = 0; column < coarse.Width; ++column)
         {
-            const float32 x = ox + 9216.0f * static_cast<float32>(i) / static_cast<float32>(coarse.Width - 1);
-            const float32 z = oz + 1024.0f * static_cast<float32>(j) / static_cast<float32>(coarse.Height - 1);
+            const float32 x =
+                originX + 9216.0f * static_cast<float32>(column) / static_cast<float32>(coarse.Width - 1);
+            const float32 z = originZ + 1024.0f * static_cast<float32>(row) / static_cast<float32>(coarse.Height - 1);
             if (x < tileX || x > tileX + tileSize)
                 continue;
-            const float32 coarseAlpha = TexelAt(coarse, i, j)[3];
-            const float32 ownAlpha = ownAlphaAt(x, z);
-            EXPECT_NEAR(coarseAlpha, ownAlpha, 6.0f) << "coarse texel " << i << "," << j << " at x " << x;
+            const float32 coarseAlpha = TexelAt(coarse, column, row)[3];
+            const float32 ownAlpha =
+                BilinearAlphaAt(own, Math::Clamp01((x - tileX) / tileSize) * static_cast<float32>(own.Width - 1),
+                                Math::Clamp01((z - originZ) / tileSize) * static_cast<float32>(own.Height - 1));
+            EXPECT_NEAR(coarseAlpha, ownAlpha, 6.0f) << "coarse texel " << column << "," << row << " at x " << x;
             ++compared;
             varied += ownAlpha < 135.0f ? 1u : 0u;
         }
@@ -616,11 +660,56 @@ TEST_F(TerrainColorMapBake, ATiledTerrainThatGoesAwayLeavesNoState)
     World.AddComponentImmediate<Components::Terrain>(entity, terrain);
     World.AddComponentImmediate<Components::WorldTransform>(entity, {});
     TerrainColorMapBaker baker;
-    baker.Update(World, service, {}, 0);
+    TerrainModifierStackFrames frames;
+    frames.Reset(std::make_shared<const ModifierStack>(), 0);
+    baker.Update(World, service, frames);
     EXPECT_EQ(TerrainColorMapBakerTestAccess::TrackedTiledTerrains(baker), 1u);
     World.DestroyEntityImmediate(entity);
-    baker.Update(World, service, {}, 0);
+    baker.Update(World, service, frames);
     EXPECT_EQ(TerrainColorMapBakerTestAccess::TrackedTiledTerrains(baker), 0u);
+}
+
+// An update of a tiled terrain whose resident tiles have their maps asks for no new memory. The baker keeps
+// its list of terrains and its state of each terrain from one update to the next, so its kept stamp is the
+// stamp of the terrain's coarse map.
+TEST_F(TerrainColorMapBake, ASteadyUpdateOfATiledTerrainAsksForNoMemory)
+{
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0
+    GTEST_SKIP() << "the count needs a standard library that makes no request for an empty container";
+#endif
+    auto& service = TerrainService::Get();
+    const TiledTerrainHandle handle = MakeTiledTerrain();
+    const TiledTerrainData* tiled = service.GetTiledTerrainData(handle);
+    ASSERT_NE(tiled, nullptr);
+    AddGrass(0.55f);
+    std::vector<TerrainTileData*> tiles;
+    for (int32 x = 2; x <= 4; ++x)
+    {
+        tiles.push_back(service.LoadTile(handle, {x, 0}));
+        ASSERT_NE(tiles.back(), nullptr);
+        tiles.back()->LodState = TileLodState::Full;
+    }
+    TerrainColorMapBaker baker;
+    TerrainModifierStackFrames frames;
+    frames.Reset(std::make_shared<const ModifierStack>(), 0);
+    baker.Update(World, service, frames);
+    baker.Update(World, service, frames);
+    for (const TerrainTileData* tile : tiles)
+        ASSERT_TRUE(tile->ColorMap.IsActive()) << "a resident tile composed no map, so the update measures nothing";
+
+    uint64 requests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        baker.Update(World, service, frames);
+        requests = scope.Count();
+    }
+    const uint64 keptStamp = TerrainColorMapBakerTestAccess::KeptTiledStamp(baker);
+    EXPECT_NE(keptStamp, 0u) << "the baker kept no state of the tiled terrain";
+    EXPECT_EQ(keptStamp, tiled->ColorCoarseMap.InputsStamp)
+        << "the next update composes the coarse map again because its kept stamp differs";
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u);
 }
 
 } // namespace

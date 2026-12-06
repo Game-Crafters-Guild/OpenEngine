@@ -13,8 +13,12 @@
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUScene.h"
 
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "TestDeviceHelper.h"
 
+#include <algorithm>
+#include <string>
 #include <vector>
 
 using namespace GameEngine;
@@ -154,6 +158,7 @@ TEST_F(MeshPoolGroupPlanTest, IdsAreStableAndAppendOnlyAcrossRefresh)
     EXPECT_EQ(plan.GroupOf(meshA), groupA);
     EXPECT_NE(plan.GroupOf(meshB), groupA);
     EXPECT_EQ(plan.GroupCount(), 2u);
+    EXPECT_EQ(plan.LiveGroupCount(), 2u) << "the live census counts the appended group";
 }
 
 // Renderer-core cannot include the engine-layer plan header, so the absent
@@ -244,6 +249,38 @@ TEST_F(MeshPoolGroupPlanTest, OrderedRanksAreDenseGroupContiguousAndInverseConsi
     // The inverse is group-sorted (runs never interleave).
     for (size_t i = 1; i < inverse.size(); ++i)
         EXPECT_LE(inverse[i - 1], inverse[i]);
+}
+
+// A Refresh over an unchanged registry refills the plan in the storage of the last Refresh, so it asks for no
+// memory, and its three spans equal those of a fresh plan after the same Refresh.
+TEST_F(MeshPoolGroupPlanTest, ARefreshOfAnUnchangedRegistryAsksForNoMemory)
+{
+    RegisterMesh(0, MakeTriangle(false, false));
+    RegisterMesh(1, MakeTriangle(true, false));
+    RegisterMesh(2, MakeTriangle(false, false));
+    RegisterMesh(3, MakeTriangle(true, false));
+
+    MeshPoolGroupPlan plan;
+    plan.Refresh(m_Registry, MeshTableCount());
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope refresh(Memory::CountWindow::ThisThread);
+        plan.Refresh(m_Registry, MeshTableCount());
+        requests = refresh.Count();
+    }
+    MeshPoolGroupPlan fresh;
+    fresh.Refresh(m_Registry, MeshTableCount());
+
+    ASSERT_EQ(plan.OrderedToGroupSpan().size(), 4u) << "control: the four meshes are live";
+    EXPECT_TRUE(std::ranges::equal(plan.MeshToGroupSpan(), fresh.MeshToGroupSpan()));
+    EXPECT_TRUE(std::ranges::equal(plan.MeshToOrderedSpan(), fresh.MeshToOrderedSpan()));
+    EXPECT_TRUE(std::ranges::equal(plan.OrderedToGroupSpan(), fresh.OrderedToGroupSpan()));
+    EXPECT_EQ(plan.LiveGroupCount(), 2u) << "the live census: two pool groups";
+    EXPECT_EQ(plan.LiveGroupCount(), fresh.LiveGroupCount());
+    RecordProperty("SecondRefreshRequests", std::to_string(requests));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u) << "a Refresh over an unchanged registry asked for " << requests << " allocations";
 }
 
 } // namespace

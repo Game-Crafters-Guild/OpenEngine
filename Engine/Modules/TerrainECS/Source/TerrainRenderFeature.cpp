@@ -1,4 +1,5 @@
 #include "TerrainECS/TerrainRenderFeature.h"
+#include "GpuSplatBakePasses.h"
 #include "Mathematics/Interpolation.h"
 #include "TerrainECS/TerrainAtlas.h"
 #include "TerrainECS/TerrainColorMap/TerrainColorMap.h"
@@ -9,6 +10,7 @@
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Core/ApplicationPaths.h"
+#include "Core/CpuProfiler.h"
 #include "Logger/Logger.h"
 
 #include <algorithm>
@@ -27,55 +29,83 @@ namespace
 // diagnostic fires. A pipeline that declares the pass flushes on its first declared frame, so
 // this only has to outlast startup ordering (extraction runs ahead of the first graph declare).
 constexpr uint32 kUploadPassAbsentFrameLimit = 8;
+
+// The device keeps each released resource alive until the frames in flight that can read it end.
+void DestroyIfValid(Rendering::IDevice& device, Rendering::BufferHandle buffer)
+{
+    if (buffer.IsValid())
+        device.DestroyBuffer(buffer);
+}
+
+void DestroyIfValid(Rendering::IDevice& device, Rendering::TextureHandle texture)
+{
+    if (texture.IsValid())
+        device.DestroyTexture(texture);
+}
+
+void DestroyIfValid(Rendering::IDevice& device, Rendering::TextureViewHandle view)
+{
+    if (view.IsValid())
+        device.DestroyTextureView(view);
+}
+
+void DestroyIfValid(Rendering::IDevice& device, Rendering::SamplerHandle sampler)
+{
+    if (sampler.IsValid())
+        device.DestroySampler(sampler);
+}
 } // namespace
 
+TerrainRenderFeature::TerrainRenderFeature() = default;
+
+// The feature owns every resource it releases here; no other class destroys them. RenderServices
+// destroys its features before the device, so the device is still live.
 TerrainRenderFeature::~TerrainRenderFeature()
 {
-    if (m_Device)
-        m_GrassWindVolumes.Destroy(*m_Device);
-    // Flush any remaining deferred buffer destroys.
-    for (auto& dd : m_DeferredDestroys)
-    {
-        if (m_Device && dd.Buffer.IsValid())
-            m_Device->DestroyBuffer(dd.Buffer);
-    }
-    m_DeferredDestroys.clear();
+    if (!m_Device)
+        return;
+    Rendering::IDevice& device = *m_Device;
 
-    // Flush any remaining deferred texture destroys.
-    for (auto& dd : m_DeferredTextureDestroys)
-    {
-        if (m_Device && dd.Texture.IsValid())
-            m_Device->DestroyTexture(dd.Texture);
-    }
-    m_DeferredTextureDestroys.clear();
+    m_GrassWindVolumes.Destroy(device);
+    for (const DeferredBufferDestroy& retired : m_DeferredDestroys)
+        DestroyIfValid(device, retired.Buffer);
+    for (const DeferredTextureDestroy& retired : m_DeferredTextureDestroys)
+        DestroyIfValid(device, retired.Texture);
+    for (const DeferredViewDestroy& retired : m_DeferredViewDestroys)
+        DestroyIfValid(device, retired.View);
+    for (const PendingTextureUpload& upload : m_PendingUploads)
+        DestroyIfValid(device, upload.StagingBuffer);
+    for (const PendingReadback& readback : m_PendingReadbacks)
+        DestroyIfValid(device, readback.Buffer);
 
-    // Release unflushed pending upload staging buffers.
-    for (auto& upload : m_PendingUploads)
-    {
-        if (m_Device && upload.StagingBuffer.IsValid())
-            m_Device->DestroyBuffer(upload.StagingBuffer);
-    }
-    m_PendingUploads.clear();
+    for (const std::vector<TextureEntry>* entries : TerrainTextureSets())
+        for (const TextureEntry& entry : *entries)
+            DestroyTextureEntry(device, entry);
+    for (const auto& field : m_Fields)
+        for (const std::vector<TextureEntry>& entries : field)
+            for (const TextureEntry& entry : entries)
+                DestroyTextureEntry(device, entry);
 
-    // Destroy any remaining heightmap textures still held by the feature.
-    for (auto& entry : m_Heightmaps)
+    for (uint32 frameSlot = 0; frameSlot < kMaxFrames; ++frameSlot)
     {
-        if (m_Device && entry.Texture.IsValid())
-            m_Device->DestroyTexture(entry.Texture);
+        DestroyIfValid(device, m_TerrainParamsSSBO[frameSlot]);
+        DestroyIfValid(device, m_TerrainMaterialTableSSBO[frameSlot]);
     }
-    m_Heightmaps.clear();
+    DestroyIfValid(device, m_HeightmapSampler);
+    DestroyIfValid(device, m_LayerSampler);
+}
 
-    // Destroy any remaining splatmap textures still held by the feature.
-    for (auto& entry : m_Splatmaps)
-    {
-        if (m_Device && entry.Texture.IsValid())
-            m_Device->DestroyTexture(entry.Texture);
-    }
-    m_Splatmaps.clear();
-    for (auto& field : m_Fields)
-        for (auto& entries : field)
-            for (auto& entry : entries)
-                if (m_Device && entry.Texture.IsValid()) m_Device->DestroyTexture(entry.Texture);
+std::array<std::vector<TerrainRenderFeature::TextureEntry>*, TerrainRenderFeature::kTerrainTextureSetCount>
+TerrainRenderFeature::TerrainTextureSets()
+{
+    return {&m_Heightmaps,  &m_Splatmaps,    &m_Normalmaps,       &m_AtlasHeights,     &m_AtlasCoarse,
+            &m_AtlasSplats, &m_AtlasNormals, &m_AtlasSplatCoarse, &m_AtlasNormalCoarse};
+}
+
+void TerrainRenderFeature::DestroyTextureEntry(Rendering::IDevice& device, const TextureEntry& entry)
+{
+    DestroyIfValid(device, entry.StorageView);
+    DestroyIfValid(device, entry.Texture);
 }
 
 void TerrainRenderFeature::DeferBufferDestroy(Rendering::BufferHandle buf)
@@ -127,6 +157,33 @@ void TerrainRenderFeature::CopyLastTerrainParamsAndMaterialBytes(std::vector<uin
     materials.assign(m_LastTerrainMaterialBytes.begin(), m_LastTerrainMaterialBytes.end());
 }
 
+namespace
+{
+// Clears every device handle and bindless index of a described terrain; the description stays.
+void ForgetTextureHandles(TerrainInstanceInfo& terrain)
+{
+    terrain.HeightmapTexture = {};
+    terrain.HeightmapBindlessIndex = 0;
+    terrain.SplatmapTexture = {};
+    terrain.SplatmapBindlessIndex = 0;
+    terrain.NormalmapBindlessIndex = 0;
+    terrain.AtlasHeightTexture = {};
+    terrain.AtlasCoarseTexture = {};
+    terrain.AtlasSplatBindlessIndex = 0;
+    terrain.AtlasNormalBindlessIndex = 0;
+    terrain.AtlasSplatCoarseBindlessIndex = 0;
+    terrain.AtlasNormalCoarseBindlessIndex = 0;
+    terrain.AtlasHeightBindlessIndex = 0;
+    terrain.AtlasCoarseBindlessIndex = 0;
+    terrain.AtlasGrassBindlessIndex = 0;
+    terrain.AtlasGrassCoarseBindlessIndex = 0;
+    terrain.GrassControlBindlessIndex = 0;
+    terrain.ColorMapBindlessIndex = 0;
+    terrain.AtlasColorBindlessIndex = 0;
+    terrain.AtlasColorCoarseBindlessIndex = 0;
+}
+} // namespace
+
 void TerrainRenderFeature::ReleaseTerrainResources(TerrainHandle handle)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
@@ -139,18 +196,21 @@ void TerrainRenderFeature::ReleaseTerrainResources(TerrainHandle handle)
 
     // The unified maps, the Phase E atlas height + coarse fields, and the atlas splat/normal surface
     // sources + their coarse fields share the terrain's lifetime.
-    for (std::vector<TextureEntry>* vec :
-         {&m_Heightmaps, &m_Splatmaps, &m_Normalmaps, &m_AtlasHeights, &m_AtlasCoarse, &m_AtlasSplats,
-          &m_AtlasNormals, &m_AtlasSplatCoarse, &m_AtlasNormalCoarse})
+    for (std::vector<TextureEntry>* vec : TerrainTextureSets())
     {
         if (handle.Index < vec->size())
             RetireTextureEntry((*vec)[handle.Index]);
     }
+    // The drawn-terrain list names the retired textures until the next extraction publishes it. A reader
+    // (the CBT draw) must not bind them after the quarantine frees them.
+    for (TerrainInstanceInfo& terrain : m_ActiveTerrains)
+        if (terrain.Handle.Index == handle.Index)
+            ForgetTextureHandles(terrain);
 
     // Drop any accumulated dirty rect so a reused slot starts clean (a stale rect would
     // otherwise flag the new terrain's bisectors on its first frame).
-    if (handle.Index < m_UnifiedHeightDirty.size())
-        m_UnifiedHeightDirty[handle.Index] = UnifiedDirtyRect{};
+    if (handle.Index < m_HeightChanges.size())
+        m_HeightChanges[handle.Index] = HeightChangeAccumulator{};
 
     // Retire any pending GPU height-bake work targeting this slot. The atlas textures the
     // bakes dispatch into and the readbacks copy out of are retired above, and the slot index
@@ -214,41 +274,19 @@ void TerrainRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     std::lock_guard<std::mutex> lock(m_Mutex);
     m_Device = device;
 
-    for (std::vector<TextureEntry>* entries :
-         {&m_Heightmaps, &m_Splatmaps, &m_Normalmaps, &m_AtlasHeights, &m_AtlasCoarse, &m_AtlasSplats,
-          &m_AtlasNormals, &m_AtlasSplatCoarse, &m_AtlasNormalCoarse})
+    for (std::vector<TextureEntry>* entries : TerrainTextureSets())
         for (TextureEntry& entry : *entries)
             entry = TextureEntry{};
     for (auto& field : m_Fields)
         for (auto& entries : field)
             for (TextureEntry& entry : entries)
                 entry = TextureEntry{};
-    m_UnifiedHeightDirty.clear();
+    m_HeightChanges.clear();
     m_CompatLayerTextures = {};
     // The terrains stay described; only their device handles go (the extraction republishes
     // them with live ones once it has uploaded again).
     for (TerrainInstanceInfo& terrain : m_ActiveTerrains)
-    {
-        terrain.HeightmapTexture = {};
-        terrain.HeightmapBindlessIndex = 0;
-        terrain.SplatmapTexture = {};
-        terrain.SplatmapBindlessIndex = 0;
-        terrain.NormalmapBindlessIndex = 0;
-        terrain.AtlasHeightTexture = {};
-        terrain.AtlasCoarseTexture = {};
-        terrain.AtlasSplatBindlessIndex = 0;
-        terrain.AtlasNormalBindlessIndex = 0;
-        terrain.AtlasSplatCoarseBindlessIndex = 0;
-        terrain.AtlasNormalCoarseBindlessIndex = 0;
-        terrain.AtlasHeightBindlessIndex = 0;
-        terrain.AtlasCoarseBindlessIndex = 0;
-        terrain.AtlasGrassBindlessIndex = 0;
-        terrain.AtlasGrassCoarseBindlessIndex = 0;
-        terrain.GrassControlBindlessIndex = 0;
-        terrain.ColorMapBindlessIndex = 0;
-        terrain.AtlasColorBindlessIndex = 0;
-        terrain.AtlasColorCoarseBindlessIndex = 0;
-    }
+        ForgetTextureHandles(terrain);
 
     // Work queued against the dead resources, and the quarantine of resources already freed.
     m_DeferredDestroys.clear();
@@ -274,13 +312,14 @@ void TerrainRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     m_GrassWindVolumes.ForgetAfterDeviceRebuild();
     m_GpuBakePipeline = {};
     m_GpuNormalPipeline = {};
-    m_GpuSplatPipeline = {};
+    m_GpuSplatBake.reset();
     m_GpuBakePipelineAttempted = false;
 
-    // What Initialize creates: the samplers and the always-bound material tables.
+    // What Initialize creates: the samplers, the always-bound material tables, and the wind zero record.
     CreateSamplers(device);
     for (uint32 fi = 0; fi < kMaxFrames; ++fi)
         EnsureMaterialTableBuffer(fi, Terrain::kTerrainLayerRoleCount);
+    m_GrassWindVolumes.Initialize(*device);
 
     // The grass and the CBT renderer key caches on these; the extraction re-uploads on the last.
     m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
@@ -368,14 +407,13 @@ bool TerrainRenderFeature::Initialize(Rendering::IDevice* device)
     // when we know how many terrains exist. Heightmap/splatmap/normalmap
     // textures are created lazily on their first upload.
     //
-    // The material table is NOT lazy: both terrain surfaces declare it on set 2, and an
-    // unprovided set-2 buffer resolves to a null descriptor — a device fault, not a blank
-    // material. One zero-filled minimum table per ring element makes the handle valid from
-    // here on, whatever order provisioning and the first extraction happen in.
+    // Not lazy: both terrain surfaces declare the material table on set 2, and an unset set-2 buffer is a
+    // null descriptor (a device fault). The wind volume ring's zero record is made here for the same reason.
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
         for (uint32 fi = 0; fi < kMaxFrames; ++fi)
             EnsureMaterialTableBuffer(fi, Terrain::kTerrainLayerRoleCount);
+        m_GrassWindVolumes.Initialize(*device);
     }
 
     m_Initialized = true;
@@ -434,6 +472,9 @@ void TerrainRenderFeature::UploadHeightmap(TerrainHandle handle,
         desc.usage = static_cast<uint32>(Rendering::TextureUsage::ShaderResource |
                                          Rendering::TextureUsage::TransferDst |
                                          Rendering::TextureUsage::TransferSrc);
+        // A reader that takes the raw handle is not held back until the queued upload has run (GetHeightmapTexture:
+        // the grass's vertex stage binds it), so the heightmap is created in the layout a sampled descriptor claims.
+        desc.initialState = Rendering::ResourceState::ShaderResource;
         desc.debugName = "Terrain_Heightmap";
         entry.Texture = m_Device->CreateTexture(desc);
         MarkAwaitingGpuInit(entry.Texture);
@@ -771,11 +812,8 @@ void TerrainRenderFeature::UploadHeightmapRegion(TerrainHandle handle, const flo
     if (!entry.Texture.IsValid() || dstX + srcW > entry.Width || dstY + srcH > entry.Height)
         return;
     // Flag the CBT bisectors overlapping this streamed / re-baked region for VertexEval
-    // re-sampling (drained by CBTUpdateSystem). Gated on the same API as QueueRegionUpload
-    // (Vulkan-only; the D3D12 tiled draw is a stub), so the rect only accrues where a copy
-    // actually lands — an idle / other-API frame stays empty (the quiescence law).
-    if (m_Device->GetAPI() != Rendering::GraphicsAPI::DirectX12)
-        AccumulateUnifiedHeightDirty(handle, dstX, dstY, srcW, srcH, entry.Width, entry.Height);
+    // re-sampling (drained by CBTUpdateSystem).
+    MarkHeightChangeTexels(handle, dstX, dstY, srcW, srcH, entry.Width, entry.Height);
     QueueRegionUpload(entry.Texture, reinterpret_cast<const uint8*>(src), srcW, srcH,
                       sizeof(float32), dstX, dstY, "Terrain_UnifiedHeightmap_Region");
 }
@@ -1298,46 +1336,38 @@ bool TerrainRenderFeature::TryGetUnifiedGrassMaps(Rendering::TextureHandle& heig
     return true;
 }
 
-void TerrainRenderFeature::AccumulateAtlasHeightDirtyUV(TerrainHandle handle, float32 minU,
-                                                        float32 minV, float32 maxU, float32 maxV)
+void TerrainRenderFeature::MarkHeightChangeUV(TerrainHandle handle, float32 minU,
+                                              float32 minV, float32 maxU, float32 maxV)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    if (handle.Index >= m_UnifiedHeightDirty.size())
-        m_UnifiedHeightDirty.resize(handle.Index + 1);
-    auto& d = m_UnifiedHeightDirty[handle.Index];
-    const float32 u0 = Math::Clamp01(minU);
-    const float32 v0 = Math::Clamp01(minV);
-    const float32 u1 = Math::Clamp01(maxU);
-    const float32 v1 = Math::Clamp01(maxV);
-    if (!d.HasRect)
-    {
-        d.MinU = u0;
-        d.MinV = v0;
-        d.MaxU = u1;
-        d.MaxV = v1;
-        d.HasRect = true;
-    }
-    else
-    {
-        d.MinU = std::min(d.MinU, u0);
-        d.MinV = std::min(d.MinV, v0);
-        d.MaxU = std::max(d.MaxU, u1);
-        d.MaxV = std::max(d.MaxV, v1);
-    }
-    ++d.Version;
+    if (handle.Index >= m_HeightChanges.size())
+        m_HeightChanges.resize(handle.Index + 1);
+    HeightChangeAccumulator& changes = m_HeightChanges[handle.Index];
+    changes.Changes.TexelCells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
+    ++changes.Version;
+}
+
+void TerrainRenderFeature::AccumulateHeightChanges(TerrainHandle handle, const CBTTerrain::HeightChangeCells& cells)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    if (handle.Index >= m_HeightChanges.size())
+        m_HeightChanges.resize(handle.Index + 1);
+    HeightChangeAccumulator& changes = m_HeightChanges[handle.Index];
+    changes.Changes.PageCells.Unite(cells);
+    ++changes.Version;
 }
 
 // ---- Unified-texture height dirty-region accumulator ----
 
-void TerrainRenderFeature::AccumulateUnifiedHeightDirty(TerrainHandle handle, uint32 dstX,
-                                                        uint32 dstY, uint32 srcW, uint32 srcH,
-                                                        uint32 texW, uint32 texH)
+void TerrainRenderFeature::MarkHeightChangeTexels(TerrainHandle handle, uint32 dstX,
+                                                  uint32 dstY, uint32 srcW, uint32 srcH,
+                                                  uint32 texW, uint32 texH)
 {
     if (texW == 0u || texH == 0u)
         return;
-    if (handle.Index >= m_UnifiedHeightDirty.size())
-        m_UnifiedHeightDirty.resize(handle.Index + 1);
-    auto& d = m_UnifiedHeightDirty[handle.Index];
+    if (handle.Index >= m_HeightChanges.size())
+        m_HeightChanges.resize(handle.Index + 1);
+    HeightChangeAccumulator& changes = m_HeightChanges[handle.Index];
 
     // Texel rect -> UV [0,1], padded ONE texel on each side before clamping. CBT samples
     // the height via linear-clamp filtering, so texels [dstX, dstX+srcW-1] influence every
@@ -1353,64 +1383,36 @@ void TerrainRenderFeature::AccumulateUnifiedHeightDirty(TerrainHandle handle, ui
     const float32 v0 = Math::Clamp01((static_cast<float32>(dstY) - 1.0f) * invH);
     const float32 u1 = Math::Clamp01((static_cast<float32>(dstX + srcW) + 1.0f) * invW);
     const float32 v1 = Math::Clamp01((static_cast<float32>(dstY + srcH) + 1.0f) * invH);
-
-    if (!d.HasRect)
-    {
-        d.MinU = u0;
-        d.MinV = v0;
-        d.MaxU = u1;
-        d.MaxV = v1;
-        d.HasRect = true;
-    }
-    else
-    {
-        d.MinU = std::min(d.MinU, u0);
-        d.MinV = std::min(d.MinV, v0);
-        d.MaxU = std::max(d.MaxU, u1);
-        d.MaxV = std::max(d.MaxV, v1);
-    }
-    ++d.Version;
+    changes.Changes.TexelCells.Mark(Mathematics::Rect::FromEdges(u0, v0, u1, v1));
+    ++changes.Version;
 }
 
-bool TerrainRenderFeature::TakeUnifiedHeightDirtyRect(TerrainHandle handle, float32& minU,
-                                                      float32& minV, float32& maxU, float32& maxV,
-                                                      uint64& version)
+bool TerrainRenderFeature::TakeHeightChanges(TerrainHandle handle, CBTTerrain::HeightChangeSets& changes,
+                                             uint64& version)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    if (handle.Index >= m_UnifiedHeightDirty.size())
+    if (handle.Index >= m_HeightChanges.size())
         return false;
-    auto& d = m_UnifiedHeightDirty[handle.Index];
-    version = d.Version;
-    if (!d.HasRect)
+    HeightChangeAccumulator& accumulated = m_HeightChanges[handle.Index];
+    version = accumulated.Version;
+    if (!accumulated.Changes.AnyCellMarked())
         return false;
-    minU = d.MinU;
-    minV = d.MinV;
-    maxU = d.MaxU;
-    maxV = d.MaxV;
-    // Drain: reset to the inverted-empty sentinel (Version stays monotonic).
-    d.MinU = 1.0f;
-    d.MinV = 1.0f;
-    d.MaxU = 0.0f;
-    d.MaxV = 0.0f;
-    d.HasRect = false;
+    changes = accumulated.Changes;
+    accumulated.Changes.Clear(); // the version stays monotonic
     return true;
 }
 
-bool TerrainRenderFeature::PeekUnifiedHeightDirtyRect(TerrainHandle handle, float32& minU,
-                                                      float32& minV, float32& maxU, float32& maxV,
-                                                      uint64& version) const
+bool TerrainRenderFeature::PeekHeightChanges(TerrainHandle handle, CBTTerrain::HeightChangeSets& changes,
+                                             uint64& version) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    if (handle.Index >= m_UnifiedHeightDirty.size())
+    if (handle.Index >= m_HeightChanges.size())
         return false;
-    const auto& d = m_UnifiedHeightDirty[handle.Index];
-    version = d.Version;
-    if (!d.HasRect)
+    const HeightChangeAccumulator& accumulated = m_HeightChanges[handle.Index];
+    version = accumulated.Version;
+    if (!accumulated.Changes.AnyCellMarked())
         return false;
-    minU = d.MinU;
-    minV = d.MinV;
-    maxU = d.MaxU;
-    maxV = d.MaxV;
+    changes = accumulated.Changes;
     return true;
 }
 
@@ -1467,16 +1469,9 @@ void TerrainRenderFeature::QueueBandUpload(Rendering::TextureHandle texture,
     if (!texture.IsValid() || srcBytes == nullptr || width == 0 || height == 0)
         return;
 
-    // D3D12 requires a 256-aligned row pitch and 512-aligned source offset. The
-    // terrain formats do not satisfy this (a 2049-wide R32F row is 8196 B), so the
-    // D3D12 lane keeps the whole-texture path until a repack lane exists. Production
-    // runs Vulkan and D3D12 terrain indirect draws are stubs, so this only defers a
-    // future optimization, it does not change today's D3D12 behavior.
-    const bool d3d12 = m_Device->GetAPI() == Rendering::GraphicsAPI::DirectX12;
-
     uint32 dstRow = band.DstRow;
     uint32 rowCount = band.RowCount;
-    bool fullTexture = forceFullTexture || d3d12 || rowCount == 0 ||
+    bool fullTexture = forceFullTexture || rowCount == 0 ||
                        (dstRow == 0 && rowCount >= height);
     if (fullTexture)
     {
@@ -1497,11 +1492,10 @@ void TerrainRenderFeature::QueueBandUpload(Rendering::TextureHandle texture,
     // arm below is the production return, not a parallel one.
     const bool failStaging = std::exchange(m_FailNextStagingAllocation, false);
     auto staging = failStaging ? Rendering::BufferHandle{}
-                               : m_Device->CreateUploadBuffer(uploadSize, stagingName);
+                               : StageUpload(srcBytes + static_cast<size_t>(dstRow) * rowPitchBytes,
+                                             uploadSize, stagingName);
     if (!staging.IsValid())
         return;
-    m_Device->UpdateBuffer(staging, 0, uploadSize,
-                           srcBytes + static_cast<size_t>(dstRow) * rowPitchBytes);
 
     PendingTextureUpload pending{};
     pending.StagingBuffer = staging;
@@ -1526,18 +1520,11 @@ void TerrainRenderFeature::QueueRegionUpload(Rendering::TextureHandle texture,
     if (!texture.IsValid() || srcBytes == nullptr || srcW == 0 || srcH == 0)
         return;
 
-    // D3D12 requires 256-aligned row pitch / 512-aligned source offset that the
-    // terrain formats do not satisfy; the tiled render path is Vulkan-only today
-    // (D3D12 terrain indirect draws are stubs), so skip the sub-rect copy there.
-    if (m_Device->GetAPI() == Rendering::GraphicsAPI::DirectX12)
-        return;
-
     const size_t rowPitchBytes = static_cast<size_t>(srcW) * bytesPerTexel;
     const size_t uploadSize = static_cast<size_t>(srcH) * rowPitchBytes;
-    auto staging = m_Device->CreateUploadBuffer(uploadSize, stagingName);
+    auto staging = StageUpload(srcBytes, uploadSize, stagingName);
     if (!staging.IsValid())
         return;
-    m_Device->UpdateBuffer(staging, 0, uploadSize, srcBytes);
 
     PendingTextureUpload pending{};
     pending.StagingBuffer = staging;
@@ -1552,6 +1539,25 @@ void TerrainRenderFeature::QueueRegionUpload(Rendering::TextureHandle texture,
     // Grass placement samples this texture; the epoch is bumped where the copy is QUEUED so a
     // reader consulting it during this frame's declare already sees the change.
     m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+}
+
+Rendering::BufferHandle TerrainRenderFeature::StageUpload(const uint8* srcBytes, size_t bytes,
+                                                          const char* stagingName)
+{
+    Rendering::BufferHandle staging;
+    {
+        GE_CPU_PROFILE_SCOPE("Terrain.Upload.CreateBuffer");
+        staging = m_Device->CreateUploadBuffer(bytes, stagingName);
+    }
+    if (!staging.IsValid())
+        return staging;
+    {
+        GE_CPU_PROFILE_SCOPE("Terrain.Upload.CopyToBuffer");
+        m_Device->UpdateBuffer(staging, 0, bytes, srcBytes);
+    }
+    ++m_StagingTotals.BuffersCreated;
+    m_StagingTotals.BytesStaged += bytes;
+    return staging;
 }
 
 void TerrainRenderFeature::FlushPendingUploads(Rendering::CommandList* cl)
@@ -1574,8 +1580,7 @@ void TerrainRenderFeature::FlushPendingUploads(Rendering::CommandList* cl)
             continue;
         cl->Barrier(Rendering::ResourceBarrier::CreateTextureBarrier(
             tex, Rendering::ResourceState::Undefined, Rendering::ResourceState::CopyDest));
-        const float value[4] = {clear.Value, clear.Value, clear.Value, clear.Value};
-        cl->ClearColorImageSubresource(tex, 0, 0, value);
+        cl->ClearColorImageSubresource(tex, 0, 0, ColorLinear(clear.Value, clear.Value, clear.Value, clear.Value));
         cl->Barrier(Rendering::ResourceBarrier::CreateTextureBarrier(
             tex, Rendering::ResourceState::CopyDest, Rendering::ResourceState::ShaderResource));
         m_TexturesAwaitingGpuInit.erase(tex.id);
@@ -1880,22 +1885,6 @@ void TerrainRenderFeature::UploadTerrainParamsArray(std::span<const Terrain::Ter
 // GPU height bake (slice-1b, GE_TERRAIN_GPU_BAKE)
 // ---------------------------------------------------------------------------
 
-// ONE definition of the splat pass's descriptor layout: the pipeline is created from it and the
-// per-bake descriptor set is allocated against it, and a layout that disagrees with the pipeline
-// it is bound to is a validation error at dispatch time rather than at the edit that caused it.
-static Rendering::DescriptorSetLayoutDesc MakeSplatBakeLayoutDesc()
-{
-    Rendering::DescriptorSetLayoutDesc l;
-    l.debugName = "TerrainSplatBake_DSLayout";
-    l.bindings = {
-        {0, Rendering::DescriptorType::StorageImage, 1, Rendering::kShaderStageCompute, "AtlasHeightRead"},
-        {1, Rendering::DescriptorType::StorageImage, 1, Rendering::kShaderStageCompute, "AtlasSplatStorage"},
-        {2, Rendering::DescriptorType::StorageBuffer, 1, Rendering::kShaderStageCompute, "SurfaceRuleBuffer"},
-        {3, Rendering::DescriptorType::StorageBuffer, 1, Rendering::kShaderStageCompute, "SurfaceRuleConditionBuffer"},
-    };
-    return l;
-}
-
 bool TerrainRenderFeature::EnsureGpuBakePipeline()
 {
     if (m_GpuBakePipeline.IsValid())
@@ -1915,11 +1904,7 @@ bool TerrainRenderFeature::EnsureGpuBakePipeline()
         return false;
     }
 
-    Rendering::ShaderProgramCompileRequest req{};
-    req.debugName = "terrain_height_bake";
-    req.baseDirectory = shaderDir;
-    req.cacheRoot = fs::path(".Cache") / "Shaders";
-    req.includeDirs = {shaderDir};
+    Rendering::ShaderProgramCompileRequest req = GpuSplatBakePasses::BakeCompileRequest(shaderDir);
     req.stages = {{"cs", "terrain_height_bake.comp", "main", {}}};
     Rendering::ShaderProgramCompileResult result{};
     std::string err;
@@ -1991,36 +1976,14 @@ bool TerrainRenderFeature::EnsureGpuBakePipeline()
         Logger::Log::Warning("TerrainRenderFeature: normal bake shader compile failed: {}", nerr);
     }
 
-    // Splat-derive pipeline: same source, KERNEL_SPLAT variant. Layout: height atlas storage image
-    // (read) + RGBA8 splat atlas storage image (write) + the surface-rule row and condition
-    // buffers. Optional — the height/normal bake still works if this fails (the CPU splat regen at
-    // settle covers it).
-    Rendering::ShaderProgramCompileRequest sreq = req;
-    sreq.debugName = "terrain_splat_bake";
-    sreq.stages = {{"cs", "terrain_height_bake.comp", "main", {"KERNEL_SPLAT"}}};
-    Rendering::ShaderProgramCompileResult sresult{};
+    // Splat-derive pipelines: same source, the three splat variants on one layout. Optional — the
+    // height/normal bake still works if one fails (the CPU splat regen at settle covers it).
     std::string serr;
-    if (Rendering::ShaderCompileService::CompileProgramToCache(sreq, m_Device->PreferredShaderSource(), sresult, &serr))
-    {
-        auto itS = sresult.stageBytes.find("cs");
-        if (itS != sresult.stageBytes.end())
-        {
-            Rendering::DescriptorSetLayoutDesc slayout = MakeSplatBakeLayoutDesc();
-            Rendering::ComputePipelineDesc sd{};
-            sd.ComputeShader = std::make_shared<const std::vector<uint8>>(std::move(itS->second));
-            sd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(slayout));
-            sd.PushConstants.Size = sizeof(TerrainHeightBakePush);
-            sd.PushConstants.StageMask = Rendering::kShaderStageCompute;
-            sd.DebugName = "TerrainSplatBake_Pipeline";
-            m_GpuSplatPipeline = m_Device->GetOrCreateComputePipeline(m_Device->InternComputePipeline(sd));
-            if (m_GpuSplatPipeline.IsValid())
-                Logger::Log::Info("TerrainRenderFeature: GPU splat bake pipeline ready");
-        }
-    }
+    m_GpuSplatBake = std::make_unique<GpuSplatBakePasses>();
+    if (m_GpuSplatBake->Create(*m_Device, req, serr))
+        Logger::Log::Info("TerrainRenderFeature: GPU splat bake pipelines ready");
     else
-    {
-        Logger::Log::Warning("TerrainRenderFeature: splat bake shader compile failed: {}", serr);
-    }
+        Logger::Log::Warning("TerrainRenderFeature: splat bake pipeline failed, the CPU bakes the splat: {}", serr);
     return true;
 }
 
@@ -2046,6 +2009,17 @@ bool TerrainRenderFeature::HasPendingBakes() const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     return !m_PendingBakes.empty();
+}
+
+TerrainRenderFeature::GpuSplatBakeCounts TerrainRenderFeature::GetGpuSplatBakeCounts() const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    GpuSplatBakeCounts counts;
+    counts.TilesRecorded = m_GpuSplatTilesRecorded;
+    for (const PendingBake& bake : m_PendingBakes)
+        if (bake.SplatEligible)
+            counts.TilesPending += static_cast<uint32>(bake.Dispatches.size());
+    return counts;
 }
 
 void TerrainRenderFeature::SeedPendingReadbackForTests(TerrainHandle handle)
@@ -2074,6 +2048,12 @@ size_t TerrainRenderFeature::GetUnifiedTexturePeakBytes() const
     return m_UnifiedTextureBytesPeak;
 }
 
+TerrainRenderFeature::StagingTotals TerrainRenderFeature::GetStagingTotals() const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    return m_StagingTotals;
+}
+
 uint32 TerrainRenderFeature::GetReprovisionDrainFrameForTests() const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
@@ -2086,7 +2066,93 @@ void TerrainRenderFeature::FailNextStagingAllocationForTests()
     m_FailNextStagingAllocation = true;
 }
 
-void TerrainRenderFeature::FlushPendingBakes(Rendering::CommandList* cl)
+void TerrainRenderFeature::RecordGpuSplatBake(Rendering::CommandList* cl, const PendingBake& bake,
+                                              Rendering::TextureViewHandle heightView,
+                                              Rendering::TextureViewHandle splatView,
+                                              Rendering::BufferHandle modifierBuffer, size_t modifierBytes,
+                                              const SplatBakeScratch& scratch)
+{
+    // Surface rule rows + their conditions. Both buffers are allocated with >= 1 element so a
+    // rules-free bake still binds something (a zero-sized binding is invalid), and the kernels read
+    // neither when SurfaceRuleCount is 0.
+    const SurfaceRuleBindingSizes sizes =
+        ComputeSurfaceRuleBindingSizes(bake.SurfaceRules.size(), bake.SurfaceRuleConditions.size());
+    const GpuSplatBakePasses::ScratchBytes needed =
+        GpuSplatBakePasses::ScratchBytesOf(bake.Dispatches, sizes.KernelRuleCount);
+    if (!scratch.Weights.IsValid() || !scratch.RowSums.IsValid() || needed.Weights > scratch.WeightBytes ||
+        needed.RowSums > scratch.RowSumBytes)
+    {
+        if (!m_SplatScratchShortLogged)
+            Logger::Log::Warning("TerrainRenderFeature: the GPU splat bake needs {} weight bytes and {} row-sum bytes, "
+                                 "and the upload pass declared {} and {}; the CPU splat stands until settle. "
+                                 "Declare the scratch from PendingSplatBakeScratchBytes in the same frame as the flush.",
+                                 needed.Weights, needed.RowSums, scratch.WeightBytes, scratch.RowSumBytes);
+        m_SplatScratchShortLogged = true;
+        return;
+    }
+    Rendering::BufferHandle ruleBuf = m_Device->CreateUploadBuffer(sizes.RuleBytes, "TerrainSplatBake_SurfaceRules");
+    Rendering::BufferHandle condBuf =
+        m_Device->CreateUploadBuffer(sizes.ConditionBytes, "TerrainSplatBake_SurfaceRuleConditions");
+    if (ruleBuf.IsValid() && condBuf.IsValid())
+    {
+        if (sizes.RulesArePadding)
+        {
+            SurfaceRuleGpu zero{};
+            m_Device->UpdateBuffer(ruleBuf, 0, sizes.RuleBytes, &zero);
+        }
+        else
+        {
+            m_Device->UpdateBuffer(ruleBuf, 0, sizes.RuleBytes, bake.SurfaceRules.data());
+        }
+        if (sizes.ConditionsArePadding)
+        {
+            SurfaceRuleConditionGpu zero{};
+            m_Device->UpdateBuffer(condBuf, 0, sizes.ConditionBytes, &zero);
+        }
+        else
+        {
+            m_Device->UpdateBuffer(condBuf, 0, sizes.ConditionBytes, bake.SurfaceRuleConditions.data());
+        }
+
+        GpuSplatBakePasses::Bindings bindings;
+        bindings.Height = heightView;
+        bindings.Splat = splatView;
+        bindings.Rules = ruleBuf;
+        bindings.RuleBytes = sizes.RuleBytes;
+        bindings.Conditions = condBuf;
+        bindings.ConditionBytes = sizes.ConditionBytes;
+        bindings.Modifiers = modifierBuffer;
+        bindings.ModifierBytes = modifierBytes;
+        bindings.Weights = scratch.Weights;
+        bindings.WeightBytes = scratch.WeightBytes;
+        bindings.RowSums = scratch.RowSums;
+        bindings.RowSumBytes = scratch.RowSumBytes;
+        m_GpuSplatTilesRecorded +=
+            m_GpuSplatBake->Record(*m_Device, cl, bindings, bake.Dispatches, sizes.KernelRuleCount);
+    }
+    DeferBufferDestroy(ruleBuf);
+    DeferBufferDestroy(condBuf);
+}
+
+TerrainRenderFeature::SplatBakeScratch TerrainRenderFeature::PendingSplatBakeScratchBytes() const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    SplatBakeScratch bytes;
+    for (const PendingBake& bake : m_PendingBakes)
+    {
+        if (!bake.SplatEligible)
+            continue;
+        const SurfaceRuleBindingSizes sizes =
+            ComputeSurfaceRuleBindingSizes(bake.SurfaceRules.size(), bake.SurfaceRuleConditions.size());
+        const GpuSplatBakePasses::ScratchBytes needed =
+            GpuSplatBakePasses::ScratchBytesOf(bake.Dispatches, sizes.KernelRuleCount);
+        bytes.WeightBytes = std::max(bytes.WeightBytes, needed.Weights);
+        bytes.RowSumBytes = std::max(bytes.RowSumBytes, needed.RowSums);
+    }
+    return bytes;
+}
+
+void TerrainRenderFeature::FlushPendingBakes(Rendering::CommandList* cl, const SplatBakeScratch& scratch)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     if (!cl || m_PendingBakes.empty())
@@ -2115,7 +2181,6 @@ void TerrainRenderFeature::FlushPendingBakes(Rendering::CommandList* cl)
         };
         return l;
     }();
-    const Rendering::DescriptorSetLayoutDesc splatLayout = MakeSplatBakeLayoutDesc();
 
     for (auto& bake : m_PendingBakes)
     {
@@ -2184,19 +2249,14 @@ void TerrainRenderFeature::FlushPendingBakes(Rendering::CommandList* cl)
         // a writer the kernel has no twin for keeps the CPU splat until settle: paint of any kind
         // (no mask sampler, no zone payload) and a spline-shaped rules volume (no SDF).
         // Also gated on the pipeline + storage view existing.
-        const bool doSplat = m_GpuSplatPipeline.IsValid() && bake.SplatEligible &&
+        const bool doSplat = m_GpuSplatBake && m_GpuSplatBake->IsValid() && bake.SplatEligible &&
                              bake.Handle.Index < m_AtlasSplats.size() &&
                              m_AtlasSplats[bake.Handle.Index].Texture.IsValid() &&
                              m_AtlasSplats[bake.Handle.Index].StorageView.IsValid();
 
+        // It also orders this bake's splat scratch writes after the last bake's splat reads.
         if (doNormal || doSplat)
-        {
-            cl->Barrier(Rendering::ResourceBarrier::CreateMemoryBarrier(
-                static_cast<uint64>(Rendering::PipelineStageMask::ComputeShader),
-                static_cast<uint64>(Rendering::PipelineStageMask::ComputeShader),
-                static_cast<uint64>(Rendering::ResourceAccessMask::ShaderWrite),
-                static_cast<uint64>(Rendering::ResourceAccessMask::ShaderRead)));
-        }
+            GpuSplatBakePasses::OrderComputePasses(cl);
 
         if (doNormal)
         {
@@ -2234,69 +2294,7 @@ void TerrainRenderFeature::FlushPendingBakes(Rendering::CommandList* cl)
             cl->Barrier(Rendering::ResourceBarrier::CreateTextureBarrier(
                 splatEntry.Texture, Rendering::ResourceState::ShaderResource,
                 Rendering::ResourceState::UnorderedAccess));
-
-            // Surface rule rows + their conditions. Both buffers are allocated with >= 1 element
-            // so a rules-free bake still binds something (a zero-sized binding is invalid), and
-            // the kernel reads neither when SurfaceRuleCount is 0.
-            const SurfaceRuleBindingSizes sizes = ComputeSurfaceRuleBindingSizes(
-                bake.SurfaceRules.size(), bake.SurfaceRuleConditions.size());
-            const size_t ruleBytes = sizes.RuleBytes;
-            const size_t condBytes = sizes.ConditionBytes;
-            Rendering::BufferHandle ruleBuf =
-                m_Device->CreateUploadBuffer(ruleBytes, "TerrainSplatBake_SurfaceRules");
-            Rendering::BufferHandle condBuf =
-                m_Device->CreateUploadBuffer(condBytes, "TerrainSplatBake_SurfaceRuleConditions");
-            if (ruleBuf.IsValid() && condBuf.IsValid())
-            {
-                if (sizes.RulesArePadding)
-                {
-                    SurfaceRuleGpu zero{};
-                    m_Device->UpdateBuffer(ruleBuf, 0, ruleBytes, &zero);
-                }
-                else
-                {
-                    m_Device->UpdateBuffer(ruleBuf, 0, ruleBytes, bake.SurfaceRules.data());
-                }
-                if (sizes.ConditionsArePadding)
-                {
-                    SurfaceRuleConditionGpu zero{};
-                    m_Device->UpdateBuffer(condBuf, 0, condBytes, &zero);
-                }
-                else
-                {
-                    m_Device->UpdateBuffer(condBuf, 0, condBytes, bake.SurfaceRuleConditions.data());
-                }
-
-                Rendering::DescriptorSetDesc sds{};
-                sds.layout = splatLayout;
-                sds.transient = true;
-                sds.debugName = "TerrainSplatBake_DS";
-                Rendering::DescriptorSetHandle sset = m_Device->CreateDescriptorSet(sds);
-                m_Device->UpdateStorageImageBinding(sset, 0, atlas.StorageView);      // height read
-                m_Device->UpdateStorageImageBinding(sset, 1, splatEntry.StorageView); // splat write
-                m_Device->UpdateStorageBufferBinding(sset, 2, ruleBuf, 0, ruleBytes);
-                m_Device->UpdateStorageBufferBinding(sset, 3, condBuf, 0, condBytes);
-
-                cl->SetPipeline(m_GpuSplatPipeline);
-                cl->BindDescriptorSet(0, sset, m_GpuSplatPipeline);
-                for (const auto& disp : bake.Dispatches)
-                {
-                    // The splat kernel needs the rule row count; the rest of the push (rect + slot
-                    // + geometry) is shared with the height/normal passes.
-                    TerrainHeightBakePush sp = disp.Push;
-                    // The AUTHORED count, never the padded element count — see
-                    // SurfaceRuleBindingSizes for why those must not be conflated.
-                    sp.SurfaceRuleCount = sizes.KernelRuleCount;
-                    const uint32 total = sp.RectW * sp.RectH;
-                    if (total == 0)
-                        continue;
-                    cl->SetPushConstants(sp);
-                    cl->Dispatch((total + 63u) / 64u, 1u, 1u);
-                }
-            }
-            DeferBufferDestroy(ruleBuf);
-            DeferBufferDestroy(condBuf);
-
+            RecordGpuSplatBake(cl, bake, atlas.StorageView, splatEntry.StorageView, modBuf, modBytes, scratch);
             cl->Barrier(Rendering::ResourceBarrier::CreateTextureBarrier(
                 splatEntry.Texture, Rendering::ResourceState::UnorderedAccess,
                 Rendering::ResourceState::ShaderResource));
@@ -2317,11 +2315,11 @@ void TerrainRenderFeature::FlushPendingBakes(Rendering::CommandList* cl)
                 const TerrainHeightBakePush& p = disp.Push;
                 if (p.RectW == 0 || p.RectH == 0 || p.SlotsPerRow == 0)
                     continue;
-                const uint32 apron = (p.SlotStride - p.TileRes) / 2u;
+                const uint32 slotStride = AtlasSlotStride(p.TileRes);
                 const uint32 slotCol = p.Slot % p.SlotsPerRow;
                 const uint32 slotRow = p.Slot / p.SlotsPerRow;
-                const uint32 atlasX0 = slotCol * p.SlotStride + apron + static_cast<uint32>(p.RectMinX);
-                const uint32 atlasZ0 = slotRow * p.SlotStride + apron + static_cast<uint32>(p.RectMinZ);
+                const uint32 atlasX0 = slotCol * slotStride + kAtlasApron + static_cast<uint32>(p.RectMinX);
+                const uint32 atlasZ0 = slotRow * slotStride + kAtlasApron + static_cast<uint32>(p.RectMinZ);
                 const size_t rbBytes = static_cast<size_t>(p.RectW) * p.RectH * sizeof(float32);
                 Rendering::BufferHandle rbBuf =
                     m_Device->CreateReadbackBuffer(rbBytes, "TerrainHeightBake_Readback");

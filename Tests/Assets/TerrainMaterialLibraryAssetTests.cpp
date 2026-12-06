@@ -272,6 +272,32 @@ TEST(TerrainMaterialLibrary, EveryReferencedTextureBecomesADependencyEdge)
     std::filesystem::remove_all(dir, ec);
 }
 
+// The loader reads a texture field as a GUID only. A path in the field loads no texture, so it is no edge:
+// an export does not ship a file that nothing loads.
+TEST(TerrainMaterialLibrary, ATextureFieldThatIsNotAGuidIsNoDependencyEdge)
+{
+    const std::filesystem::path dir = MakeLibraryDir("ge_terrainmatlib_deps_path");
+    const std::filesystem::path path = dir / "island.terrainmatlib";
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << "{\"schemaVersion\":1,\"assetType\":\"TerrainMaterialLibrary\",\"materials\":["
+               "{\"slotId\":3,\"albedoTexture\":\"Textures/rock_albedo.png\"}]}";
+    }
+
+    AssetMetadata metadata{};
+    metadata.Guid = kLibraryGuid;
+    metadata.Path = path;
+    metadata.Type = AssetType::TerrainMaterialLibrary;
+
+    RecordingDepEdgeSink sink;
+    TerrainMaterialLibraryParser parser;
+    ASSERT_TRUE(parser.ExtractDependencies(kLibraryGuid, metadata, sink));
+    EXPECT_TRUE(sink.Edges.empty()) << "a path in a texture field is an edge, but the load reads GUIDs only";
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 // A file that is not JSON fails rather than loading as an empty library: an
 // empty library and a corrupt one look identical to every consumer, and one of
 // them should not silently repaint a terrain with fallback tints.

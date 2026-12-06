@@ -30,7 +30,7 @@
 //     constructors.
 
 #include "Components/ComponentRegistration.h"  // GE_REFLECT, GE_REGISTER_COMPONENT,
-                                                // RegisterReflectedComponent, the registries,
+                                                // RegisterReflectedTypedComponent, the registries,
                                                 // GetComponentTypeId, GetReflectedFields,
                                                 // ComponentTypeName, World, EntityHandle
 
@@ -81,7 +81,7 @@ GE_REGISTER_COMPONENT(gepr::CrossDllProbeStatic, A, B)
 namespace ge = GameEngine::ECS;
 
 // Register CrossDllProbeExplicit into both registries by calling straight into
-// Engine.dll's exported registry methods (the same calls RegisterReflectedComponent
+// Engine.dll's exported registry methods (the same calls RegisterReflectedTypedComponent
 // makes), and return the consteval type id this DLL computed for the type so the
 // host can cross-check identity stability across the DLL boundary.
 GE_NATIVE_PROBE_API std::uint64_t GE_NativeProbe_RegisterExplicit()
@@ -90,9 +90,9 @@ GE_NATIVE_PROBE_API std::uint64_t GE_NativeProbe_RegisterExplicit()
     ge::ComponentFieldRegistry::Register(id,
                                          ge::GetReflectedFields<gepr::CrossDllProbeExplicit>(),
                                          ge::ComponentTypeName<gepr::CrossDllProbeExplicit>());
-    // A no-op creator is enough to prove the factory registry is shared; it is
-    // never invoked in this test (no World is constructed).
-    ge::ComponentFactory::Register(id, [](ge::World&, ge::EntityHandle) {});
+    // A creator that adds nothing, and so returns false, is enough to prove the factory
+    // registry is shared; it is never invoked in this test (no World is constructed).
+    ge::ComponentFactory::Register(id, [](ge::World&, ge::EntityHandle) { return false; });
     return id;
 }
 

@@ -1,7 +1,8 @@
 #include "Assets/ModelAsset.h"
 #include "Assets/ImportedMaterialCache.h"
 #include "Assets/MeshLODGeometry.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/SharedFileRead.h"
 #include "AssetCore/SubassetDeriveKeys.h"
 #include "Assets/AnimationClip.h"
 #include "Assets/AssetDecodeCancellation.h"
@@ -12,10 +13,15 @@
 #include "Assets/AuthoredLodImport.h"
 #include "Assets/LodAssetSettings.h"
 #include "Assets/ModelAssetSettings.h"
+#include "ModelImageReference.h"
 #include "Assets/MeshLODCache.h"
 #include "Assets/MeshLODGenerator.h"
 #include "Logger/Logger.h"
 #include "Types/Fnv1a.h"
+#include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
+#include "Types/Types.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 
@@ -30,14 +36,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <sstream>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <cmath>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <system_error>
@@ -302,6 +307,30 @@ GUID ModelAsset::DeriveEmbeddedClipGuid(const GUID& modelGuid, uint32 animationI
     return GUID::Derive(modelGuid, EmbeddedClipDeriveKey(animationIndex));
 }
 
+GUID ModelAsset::DeriveHumanoidRigGuid(const GUID& modelGuid)
+{
+    return GUID::Derive(modelGuid, HumanoidRigDeriveKey());
+}
+
+Vector<GUID> ModelAsset::GetPublishedAssetGuids() const
+{
+    if (!m_HumanoidRig)
+        return {};
+    return {DeriveHumanoidRigGuid(GetGUID())};
+}
+
+std::shared_ptr<const Animation::HumanoidRig> ModelAsset::FindPublishedHumanoidRig(AssetManager& assetManager,
+                                                                                   const GUID& modelGuid)
+{
+    if (modelGuid.IsNull())
+        return nullptr;
+    // A loaded model publishes its rig under the GUID that holds the model's record. After a rename that is the
+    // old GUID until the session ends, so a reference by the old or the new GUID finds the same rig.
+    const GUID loadedModelGuid = assetManager.GetRegistry().ResolveRecordGuid(modelGuid);
+    return std::dynamic_pointer_cast<const Animation::HumanoidRig>(
+        assetManager.GetAsset(DeriveHumanoidRigGuid(loadedModelGuid)));
+}
+
 GUID ModelAsset::MintEmbeddedClipGuid(uint32 animationIndex)
 {
     const GUID clipGuid = DeriveEmbeddedClipGuid(GetGUID(), animationIndex);
@@ -371,13 +400,14 @@ bool ModelAsset::Load() {
     }
 
     SetState(AssetState::Loading);
-    Logger::Log::Debug("Loading model: {}", GetPath().string());
+    Logger::Log::Debug("Loading model: {}", PathToUtf8(GetPath()));
     // A synchronous load reads its own inputs; one nested in a decode must not take the
     // decode's (ScopedAssetDecodeInputFiles).
     const ScopedAssetDecodeInputFiles readsTheDisk(nullptr);
 
     if (!Exists()) {
-        Logger::Log::Error("Model file does not exist: {}", GetPath().string());
+        m_LoadFailure = "the file does not exist";
+        Logger::Log::Error("Model file does not exist: {}", PathToUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -385,7 +415,8 @@ bool ModelAsset::Load() {
     // Read file data
     ByteBuffer fileData;
     if (!ReadFileBytesShared(GetPath(), fileData)) {
-        Logger::Log::Error("Failed to read model file: {}", GetPath().string());
+        m_LoadFailure = "the file does not read";
+        Logger::Log::Error("Failed to read model file: {}", PathToUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -405,8 +436,10 @@ bool ModelAsset::LoadFromData(std::span<const uint8> data) {
 
     SetState(AssetState::Loading);
     Logger::Log::Info("Loading model from memory data: {}", GetName());
+    m_LoadFailure.clear();
 
     if (data.empty()) {
+        m_LoadFailure = "the file is empty";
         Logger::Log::Error("Empty model data provided");
         SetState(AssetState::Failed);
         return false;
@@ -429,9 +462,7 @@ bool ModelAsset::LoadFromData(std::span<const uint8> data) {
     m_AnimationNames.clear();
     m_EmbeddedClipGuids.clear();
 
-    String extension = GetExtension();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](char c) { return static_cast<char>(std::tolower(c)); });
+    const String extension = LowerCaseExtension(GetPath());
 
     m_Format = DetermineFormat(extension);
 
@@ -472,13 +503,14 @@ bool ModelAsset::LoadFromData(std::span<const uint8> data) {
             success = LoadFromBlendData(data, GetPath(), ResolveFbxLoaderOptions(GetPath()));
             break;
         default:
+            m_LoadFailure = "the format '" + extension + "' is not a model format this engine reads";
             Logger::Log::Error("Unsupported model format: {}", extension);
             SetState(AssetState::Failed);
             return false;
     }
-    // A reload writes the joint counts of the skeleton that live runtimes use.
+    // A reload writes the bones and joint counts of the skeleton that live runtimes and animation systems use.
     if (m_SkeletonId != 0)
-        Engine::Renderer::SkeletonStore::Instance().JointCountsWritten();
+        Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(m_SkeletonId);
 
     if (success) {
         // Fold `_LOD<N>` submesh families into authored LOD chains before bounds /
@@ -530,7 +562,10 @@ bool ModelAssetFbxTestAccess::Load(ModelAsset& asset, const Vector<uint8>& data,
     asset.m_HasAnimations = false;
     asset.m_AnimationNames.clear();
     asset.m_EmbeddedClipGuids.clear();
-    if (!asset.LoadFBX(data, asset.GetPath(), options))
+    const bool loaded = asset.LoadFBX(data, asset.GetPath(), options);
+    if (asset.m_SkeletonId != 0)
+        Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(asset.m_SkeletonId);
+    if (!loaded)
     {
         asset.SetState(AssetState::Failed);
         return false;
@@ -556,7 +591,10 @@ bool ModelAssetFbxTestAccess::LoadGltf(ModelAsset& asset, const Vector<uint8>& d
     asset.m_HasAnimations = false;
     asset.m_AnimationNames.clear();
     asset.m_EmbeddedClipGuids.clear();
-    if (!asset.LoadGLTF(data, options))
+    const bool loaded = asset.LoadGLTF(data, options);
+    if (asset.m_SkeletonId != 0)
+        Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(asset.m_SkeletonId);
+    if (!loaded)
     {
         asset.SetState(AssetState::Failed);
         return false;
@@ -585,7 +623,10 @@ bool ModelAssetFbxTestAccess::LoadBlend(ModelAsset& asset, const Vector<uint8>& 
     asset.m_HasAnimations = false;
     asset.m_AnimationNames.clear();
     asset.m_EmbeddedClipGuids.clear();
-    if (!asset.LoadFromBlendData(data, asset.GetPath(), options))
+    const bool loaded = asset.LoadFromBlendData(data, asset.GetPath(), options);
+    if (asset.m_SkeletonId != 0)
+        Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(asset.m_SkeletonId);
+    if (!loaded)
     {
         asset.SetState(AssetState::Failed);
         return false;
@@ -602,59 +643,8 @@ bool ModelAssetFbxTestAccess::LoadBlend(ModelAsset& asset, const Vector<uint8>& 
 
 namespace {
 
-// Return the sibling sidecar path for a model: `<dir>/<stem>.humanoidrig.json`.
-// e.g. `.../BusinessMale.fbx` -> `.../BusinessMale.humanoidrig.json`.
-std::filesystem::path SidecarPathForModel(const std::filesystem::path& modelPath)
-{
-    std::filesystem::path p = modelPath;
-    p.replace_extension(); // strip .fbx / .glb / etc.
-    p += ".humanoidrig.json";
-    return p;
-}
-
-// Missing, auto:true, or empty boneMap may be overwritten or deleted.
-// auto:false with mapped bones is preserved.
-bool SidecarIsReplaceable(const std::filesystem::path& sidecar, bool& outExists)
-{
-    std::error_code ec;
-    outExists = std::filesystem::exists(sidecar, ec) && !ec;
-    if (!outExists) return true;
-
-    String text;
-    if (!ReadFileTextShared(sidecar, text)) return false;
-
-    try {
-        nlohmann::json doc = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
-        if (doc.is_discarded()) return false;
-        const auto autoIt = doc.find("auto");
-        if (autoIt != doc.end() && autoIt->is_boolean() && autoIt->get<bool>())
-            return true;
-        const auto mapIt = doc.find("boneMap");
-        return mapIt != doc.end() && mapIt->is_array() && mapIt->empty();
-    } catch (...) {
-        return false;
-    }
-}
-
-void TryRemoveReplaceableSidecar(const std::filesystem::path& sidecar, std::string_view modelName)
-{
-    bool exists = false;
-    if (!SidecarIsReplaceable(sidecar, exists) || !exists)
-        return;
-    std::error_code ec;
-    std::filesystem::remove(sidecar, ec);
-    if (!ec)
-        Logger::Log::Info("ModelAsset[{}]: removed leftover humanoid sidecar '{}'",
-                          modelName, sidecar.string());
-}
-
-std::string HexU64(uint64 value)
-{
-    char buffer[17];
-    std::snprintf(buffer, sizeof(buffer), "%016llx",
-                  static_cast<unsigned long long>(value));
-    return std::string(buffer, 16);
-}
+// The hex digits of each half of a LOD cache key in a cache file's name: a 64-bit value, padded with zeros.
+constexpr int kLodCacheKeyHexDigits = 16;
 
 // Fold the explicit-slot source identity into the LOD config hash. Folded only
 // when non-zero (no slots), so the key is byte-identical to pre-C2a for every
@@ -688,8 +678,8 @@ std::optional<std::filesystem::path> EditorLodCacheFile(
         assetManager->GetRegistry().TryGetCacheRoot(guid);
     if (!cacheRoot)
         return std::nullopt;
-    const std::string name = guid.ToString() + "-" + HexU64(key.SourceHash) + "-" +
-                             HexU64(key.ConfigHash) + ".gelod";
+    const std::string name = guid.ToString() + "-" + FormatHex(key.SourceHash, kLodCacheKeyHexDigits) + "-" +
+                             FormatHex(key.ConfigHash, kLodCacheKeyHexDigits) + ".gelod";
     return *cacheRoot / "Lod" / name;
 }
 
@@ -705,6 +695,85 @@ std::filesystem::path PlayerLodCacheFile(AssetManager* assetManager, const GUID&
     if (root.empty())
         return {};
     return root / ".lod" / (guid.ToString() + ".gelod");
+}
+
+// The cooked LOD file of a model as the run reads it: from the mounted content, or from the disk when the
+// file is outside it. `error` keeps the content's reason for a file it cannot read, and its text for a file outside
+// it (the sign that the asset root and the mount root differ); a read or a missing file leaves `error` empty.
+LodCacheStatus ReadPlayerLodCache(const FileSystem::ContentSources& content, const std::filesystem::path& file,
+                                  Vector<Mesh>& meshes, std::string& error)
+{
+    std::vector<std::uint8_t> bytes;
+    switch (content.ReadFile(file, bytes, error))
+    {
+    case FileSystem::ContentSources::Read::Done:
+        return ReadLodCacheBytesInto(bytes, nullptr, meshes);
+    case FileSystem::ContentSources::Read::Outside:
+        return ReadLodCacheInto(file, nullptr, meshes);
+    case FileSystem::ContentSources::Read::Missing:
+        error.clear();
+        return LodCacheStatus::Missing;
+    case FileSystem::ContentSources::Read::Failed:
+        break;
+    }
+    return LodCacheStatus::Corrupt;
+}
+
+// Why a cooked LOD file was not used, for a message.
+std::string_view DescribeLodCacheMiss(LodCacheStatus status)
+{
+    switch (status)
+    {
+    case LodCacheStatus::Hit:
+        return "read";
+    case LodCacheStatus::Missing:
+        return "missing";
+    case LodCacheStatus::FormatMismatch:
+        return "of another format version";
+    case LodCacheStatus::KeyMismatch:
+        return "cooked for other settings";
+    case LodCacheStatus::StructureMismatch:
+        return "cooked for other geometry";
+    case LodCacheStatus::Corrupt:
+        return "damaged";
+    }
+    return "damaged";
+}
+
+// One error per model for the process: a model can load again in a session.
+void ReportEditedRigMissingOnce(const GUID& model, const std::filesystem::path& modelPath,
+                                const ModelAssetSettings& settings)
+{
+    static std::mutex s_ReportedMutex;
+    static FastHashSet<GUID> s_Reported;
+    {
+        std::lock_guard<std::mutex> lock(s_ReportedMutex);
+        if (!s_Reported.insert(model).second)
+            return;
+    }
+    Logger::Log::Error("ModelAsset '{}' has no humanoid rig: its {} names the edited rig '{}' (guid {}), which "
+                       "cannot load. Restore the rig file, or click Use automatic rig on the model's Rig tab.",
+                       PathToUtf8(modelPath), ModelAssetSettings::kHumanoidRigKey, settings.EditedHumanoidRigPath,
+                       settings.EditedHumanoidRig.ToString());
+}
+
+// One error per LOD cache file for the process: a model can load again in a run. The fix names what a player
+// does and what the game's developer does.
+void ReportShippedLodCacheUnreadOnce(const std::filesystem::path& modelPath, const std::filesystem::path& cacheFile,
+                                     LodCacheStatus status, const std::string& readError)
+{
+    static std::mutex s_ReportedMutex;
+    static FastHashSet<std::string> s_Reported;
+    const std::string cacheText = cacheFile.generic_string();
+    {
+        std::lock_guard<std::mutex> lock(s_ReportedMutex);
+        if (!s_Reported.insert(cacheText).second)
+            return;
+    }
+    Logger::Log::Error("ModelAsset '{}': its LOD cache '{}' in the game's content is {}{}, so the model draws without "
+                       "LODs. Verify or reinstall the game's files, or export the game again (developer).",
+                       modelPath.generic_string(), cacheText, DescribeLodCacheMiss(status),
+                       readError.empty() ? std::string() : " (" + readError + ")");
 }
 
 } // namespace
@@ -743,6 +812,8 @@ uint32 ModelAsset::GenerateLODs(const MeshLODConfig& config, bool generateSkinne
         }
         maxLods = std::max(maxLods, GenerateMeshLODsInto(mesh, config, &stats));
     }
+    // The cook, Reimport LODs and the inspector call this without a PostLoad after it.
+    OrderShippedLevelsForVertexCache(m_Meshes, m_Materials);
     CalculateBoundingBox(); // also covers the Editor's direct regeneration path
     const double lodMs = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - lodStart)
@@ -751,25 +822,13 @@ uint32 ModelAsset::GenerateLODs(const MeshLODConfig& config, bool generateSkinne
         "LOD gen: {} meshes -> {} LODs in {:.2f} ms ({} tris, {} shells refused, "
         "{} stream-skipped, {} lock-skipped) ({})",
         m_Meshes.size(), maxLods, lodMs, sourceTris, stats.ShellsRejected,
-        stats.ShellsSkippedForStreams, stats.LevelsSkippedWithLocks, GetPath().string());
+        stats.ShellsSkippedForStreams, stats.LevelsSkippedWithLocks, PathToUtf8(GetPath()));
     return maxLods;
 }
 
 uint64 ModelAsset::CookLODCache(const MeshLODConfig& config, bool generateSkinned,
                                 const std::filesystem::path& outFile) {
     GenerateLODs(config, generateSkinned);
-
-    bool anyLods = false;
-    for (const Mesh& mesh : m_Meshes) {
-        if (!mesh.ExtraLODs.empty()) {
-            anyLods = true;
-            break;
-        }
-    }
-    // No submesh reduced (all skinned-and-skipped, or too small): ship no
-    // sidecar. The Player then stays LOD0-only for this model, same as a miss.
-    if (!anyLods)
-        return 0;
 
     const LodCacheKey key{m_SourceContentHash,
                           FoldSlotSourceIntoConfigHash(
@@ -803,7 +862,7 @@ void ModelAsset::LoadOrGenerateLODs(AssetManager* assetManager,
             Logger::Log::Warning("ModelAsset[{}]: cooked LODs rejected ({}) — regenerating: {}",
                                  GetName(),
                                  status == LodCacheStatus::Corrupt ? "corrupt" : "geometry mismatch",
-                                 file.generic_string());
+                                 PathToUtf8(file));
     };
 
     // Editor iteration cache: name-encoded key means a source/config/version/
@@ -833,8 +892,17 @@ void ModelAsset::LoadOrGenerateLODs(AssetManager* assetManager,
     // compiled out.
     const std::filesystem::path playerFile = PlayerLodCacheFile(assetManager, GetGUID());
     if (!playerFile.empty()) {
-        const LodCacheStatus status = ReadLodCacheInto(playerFile, nullptr, m_Meshes);
+        const FileSystem::ContentSources& content = FileSystem::MountedContent();
+        std::string readError;
+        const LodCacheStatus status = ReadPlayerLodCache(content, playerFile, m_Meshes, readError);
         if (status == LodCacheStatus::Hit) {
+            CalculateBoundingBox();
+            return;
+        }
+        // The export cooks a cache for every LOD-enabled model, so in a shipped run a cache that does not
+        // read is a damaged install, never a reason to generate.
+        if (content.ReadsArchivesOnly()) {
+            ReportShippedLodCacheUnreadOnce(GetPath(), playerFile, status, readError);
             CalculateBoundingBox();
             return;
         }
@@ -844,8 +912,7 @@ void ModelAsset::LoadOrGenerateLODs(AssetManager* assetManager,
                               GetName());
     }
 
-    // No cooked file (absent / invalid / no mount): fall back to runtime
-    // generation, the Phase A behavior.
+    // A run that is not shipped generates the LODs a cooked file does not give.
     GenerateLODs(config, generateSkinned);
 }
 
@@ -870,6 +937,10 @@ void ModelAsset::PostLoad() {
     else
         CalculateBoundingBox(); // explicit slots also apply with generation disabled
 
+    // The LOD chain is final here, whether parsed, authored, cooked or generated. No cache holds
+    // LOD0 or an authored level, so this runs on every load.
+    OrderShippedLevelsForVertexCache(m_Meshes, m_Materials);
+
     // Footprint demotion of merge-inferred Mask must see the FINAL LOD set:
     // authored-slot and generated/cooked levels appended above draw triangles
     // the load-time mesh set never covered. Runs on both initial load and
@@ -891,89 +962,83 @@ void ModelAsset::PostLoad() {
             WriteImportedMaterialCache(*file, m_Materials);
     }
 
-    // Write the HumanoidRig sidecar that HumanoidRetargetSystem reads. Only a model with skin joints,
-    // a skinned mesh or an animation is a candidate: the loaders give a static model a node skeleton too.
-    // assets.model.rigKind=none opts the file out.
-    if (m_SkeletonId == 0) return;
+    // A raw test harness loads a model without an AssetManager: no rig.
+    m_HumanoidRig.reset();
+    if (assetMgr)
+        PublishHumanoidRig(*assetMgr);
+}
 
-    auto& skStore = ::GameEngine::Engine::Renderer::SkeletonStore::Instance();
-    const auto* skel = skStore.Get(m_SkeletonId);
-    if (!skel || skel->BoneCount == 0) return;
+// Nothing is written. A model with no rig retires the rig of an earlier load.
+void ModelAsset::PublishHumanoidRig(AssetManager& assetManager)
+{
+    const GUID rigGuid = DeriveHumanoidRigGuid(GetGUID());
+    std::shared_ptr<Animation::HumanoidRig> rig = WorkOutHumanoidRig(assetManager, rigGuid);
+    m_HumanoidRig = rig;
+    if (!rig)
+    {
+        assetManager.RetireLoadedAsset(rigGuid);
+        return;
+    }
+    assetManager.RegisterLoadedAsset(rigGuid, std::move(rig));
+}
+
+// Only a model with skin joints, a skinned mesh or an animation is a candidate: the loaders give a static
+// model a node skeleton too. assets.model.rigKind=none opts the model out.
+std::shared_ptr<Animation::HumanoidRig> ModelAsset::WorkOutHumanoidRig(AssetManager& assetManager,
+                                                                       const GUID& rigGuid) const
+{
+    if (m_SkeletonId == 0)
+        return nullptr;
+    const auto* skel = ::GameEngine::Engine::Renderer::SkeletonStore::Instance().Get(m_SkeletonId);
+    if (!skel || skel->BoneCount == 0)
+        return nullptr;
     const bool hasSkinnedMesh = std::any_of(m_Meshes.begin(), m_Meshes.end(),
                                             [](const Mesh& mesh) { return mesh.IsSkinned(); });
-    if (skel->SkinJointCount == 0 && !hasSkinnedMesh && !m_HasAnimations) return;
+    if (skel->SkinJointCount == 0 && !hasSkinnedMesh && !m_HasAnimations)
+        return nullptr;
 
-    AssetManager* assetManager = AssetManager::GetThreadCurrent();
-    if (!assetManager) {
-        // Out of asset-loading context (e.g. raw test harness loading a model
-        // without an AssetManager). Skip silently — the integration test
-        // harness wires AssetManager itself when it wants the sidecar.
-        return;
-    }
-
-    const ModelAssetSettings modelSettings = LoadModelAssetSettings(assetManager, GetPath());
+    const ModelAssetSettings modelSettings = LoadModelAssetSettings(&assetManager, GetPath());
     if (modelSettings.RigKind == ModelRigKind::NotHumanoid)
+        return nullptr;
+    if (!modelSettings.UnreadableHumanoidRigValue.empty())
+        Logger::Log::Warning("ModelAsset '{}': {} = '{}' is not an asset reference with a GUID "
+                             "([path=\"<rig file>\" guid=\"<rig file guid>\"]); the model uses its automatic rig",
+                             PathToUtf8(GetPath()), ModelAssetSettings::kHumanoidRigKey,
+                             modelSettings.UnreadableHumanoidRigValue);
+
+    if (!modelSettings.EditedHumanoidRig.IsNull())
     {
-        TryRemoveReplaceableSidecar(SidecarPathForModel(GetPath()), GetName());
-        return;
+        // An edited rig file replaces the automatic rig. The key finds the file by its GUID. Its values are
+        // published under the derived GUID; the file keeps its own record. A miss leaves the model with no rig.
+        AssetMetadata editedRecord;
+        std::filesystem::path edited;
+        if (assetManager.GetRegistry().TryGetAssetMetadata(modelSettings.EditedHumanoidRig, editedRecord))
+            edited = assetManager.ResolveAssetPath(editedRecord.Path);
+        auto loaded = std::make_shared<Animation::HumanoidRig>(rigGuid, edited);
+        if (edited.empty() || !loaded->Load() || loaded->GetState() != AssetState::Loaded)
+        {
+            ReportEditedRigMissingOnce(GetGUID(), GetPath(), modelSettings);
+            return nullptr;
+        }
+        return loaded;
     }
 
-    const auto profile = LoadRuntimeHumanoidProfile(*assetManager);
+    const auto profile = LoadRuntimeHumanoidProfile(assetManager);
     if (!profile)
     {
-        Logger::Log::Warning("ModelAsset[{}]: cannot load '{}' - humanoid sidecar not generated",
+        Logger::Log::Warning("ModelAsset[{}]: cannot load '{}' - no humanoid rig",
                              GetName(), kRuntimeHumanoidProfilePath);
-        return;
+        return nullptr;
     }
-    const GUID profileGuid = profile->GetGUID();
-
-    Animation::HumanoidRig rig(GUID(), std::filesystem::path{});
-    if (!Animation::AutoImportHumanoidRig(*skel, *profile, rig)) {
-        Logger::Log::Debug("ModelAsset[{}]: humanoid auto-import skipped", GetName());
-        TryRemoveReplaceableSidecar(SidecarPathForModel(GetPath()), GetName());
-        return;
-    }
-    rig.SetAutoGenerated(true);
-    rig.SetProfileRef(profileGuid);
-
-    const std::filesystem::path sidecar = SidecarPathForModel(GetPath());
-    bool sidecarExists = false;
-    const bool canWrite = SidecarIsReplaceable(sidecar, sidecarExists);
-    if (sidecarExists && !canWrite) {
-        Logger::Log::Info(
-            "ModelAsset[{}]: existing humanoid rig at '{}' is user-edited (auto=false); preserving",
-            GetName(), sidecar.string());
-        return;
-    }
-
-    // On one platform every import of an unchanged model derives the same
-    // sidecar bytes (another platform's float formatting differs in the last
-    // digits, so its sidecar is rewritten once: #2383). Rewriting identical
-    // bytes would only report a change to the file watcher (the Assets panel
-    // lists the folder again) and touch a committed file.
-    Vector<uint8> derived;
-    ByteBuffer existing;
-    const bool unchanged = sidecarExists && rig.SaveToData(derived) &&
-                           ReadFileBytesShared(sidecar, existing) && std::ranges::equal(existing, derived);
-    if (!unchanged)
+    auto automatic = std::make_shared<Animation::HumanoidRig>(rigGuid, std::filesystem::path{});
+    if (!Animation::AutoImportHumanoidRig(*skel, *profile, *automatic))
     {
-        if (!rig.SaveToPath(sidecar)) {
-            Logger::Log::Error(
-                "ModelAsset[{}]: failed to write humanoid sidecar '{}'",
-                GetName(), sidecar.string());
-            return;
-        }
-
-        Logger::Log::Info(
-            "ModelAsset[{}]: HumanoidRig auto-imported via heuristic ({} chains, {} bones mapped) -> {}",
-            GetName(), rig.Chains().size(), rig.BoneMap().size(), sidecar.string());
+        Logger::Log::Debug("ModelAsset[{}]: humanoid auto-import skipped", GetName());
+        return nullptr;
     }
-
-    // Register the new sidecar with the AssetManager so future GUID-based
-    // resolution finds it without waiting for a filesystem rescan. Best-
-    // effort: a missing source (e.g. raw test harness) just means the next
-    // scan will pick it up.
-    assetManager->ResolveAssetGuid(sidecar);
+    automatic->SetAutoGenerated(true);
+    automatic->SetProfileRef(profile->GetGUID());
+    return automatic;
 }
 
 static void CopySkeletonStoreEntry(uint32 dstId, uint32 srcId)
@@ -989,7 +1054,7 @@ static void CopySkeletonStoreEntry(uint32 dstId, uint32 srcId)
     if (!dst)
         return;
     *dst = *src;
-    store.JointCountsWritten();
+    store.SkeletonWritten(dstId);
 }
 
 bool ModelAsset::AdoptReloadedPayload(Asset& staged) {
@@ -1028,6 +1093,7 @@ bool ModelAsset::AdoptReloadedPayload(Asset& staged) {
     std::swap(m_EmbeddedClipGuids, other->m_EmbeddedClipGuids);
     std::swap(m_PendingRuntimeClips, other->m_PendingRuntimeClips);
     std::swap(m_SubassetDeriveKeys, other->m_SubassetDeriveKeys);
+    std::swap(m_HumanoidRig, other->m_HumanoidRig);
     for (int i = 0; i < 3; ++i) {
         std::swap(m_MinBounds[i], other->m_MinBounds[i]);
         std::swap(m_MaxBounds[i], other->m_MaxBounds[i]);
@@ -1072,6 +1138,7 @@ void ModelAsset::Unload() {
     m_EmbeddedClipGuids.clear();
     m_PendingRuntimeClips.clear();
     m_SubassetDeriveKeys.clear();
+    m_HumanoidRig.reset();
     // Keep m_SkeletonId. Reload() unloads and reloads this same instance;
     // RetainOrCreateSkeleton refills the same store slot so live SkeletonRefs
     // still skin the re-parsed rest/IBM. The store entry is not removed
@@ -1099,6 +1166,7 @@ bool ModelAsset::LoadOBJ(std::span<const uint8> data) {
 
     if (!warn.empty()) Logger::Log::Warning("tinyobj warn: {}", warn);
     if (!ret) {
+        m_LoadFailure = TrimWhitespace(err);
         Logger::Log::Error("tinyobj error: {}", err);
         return false;
     }
@@ -1216,10 +1284,7 @@ ModelFormat ModelAsset::DetermineFormat(const String& extension) {
 
 ModelFormat ModelAsset::FormatFromPath(const std::filesystem::path& path)
 {
-    String extension = path.extension().string();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return DetermineFormat(extension);
+    return DetermineFormat(LowerCaseExtension(path));
 }
 
 bool ModelAsset::UsesAxisImportOptions(ModelFormat format)
@@ -1309,6 +1374,29 @@ void ModelAsset::GetBoundingBox(float minBounds[3], float maxBounds[3]) const {
         minBounds[i] = m_MinBounds[i];
         maxBounds[i] = m_MaxBounds[i];
     }
+}
+
+// A tracked image is referenced as its asset, not copied into the model: its import settings then
+// apply, and one GPU texture serves every model that shares it.
+GUID ModelImport::FindTrackedImage(const std::filesystem::path& imagePath)
+{
+    AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
+    return assetManager ? assetManager->ResolveAssetGuid(imagePath) : GUID::Null();
+}
+
+bool ModelImport::IsTrackedImage(const std::filesystem::path& imagePath)
+{
+    const AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
+    return assetManager && imagePath.is_absolute() && assetManager->GetRegistry().IsAssetRegistered(imagePath);
+}
+
+std::string ModelImport::ImageTextureRef(const Vector<EmbeddedImage>& images, int index)
+{
+    if (index < 0)
+        return {};
+    if (static_cast<size_t>(index) < images.size() && !images[static_cast<size_t>(index)].AssetGuid.IsNull())
+        return images[static_cast<size_t>(index)].AssetGuid.ToString();
+    return kEmbeddedTexturePrefix + std::to_string(index);
 }
 
 } // namespace GameEngine

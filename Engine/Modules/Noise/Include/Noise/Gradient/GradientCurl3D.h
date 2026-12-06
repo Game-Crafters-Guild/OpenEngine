@@ -2,6 +2,7 @@
 
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
 #include "Noise/Gradient/GradientNoise3D.h"
 
 #include <array>
@@ -14,7 +15,7 @@
 // three seeded gradient-noise potentials, one per axis. The potentials use
 // quintic fade and an integer hash per lattice corner; their analytic
 // derivatives give the curl without finite differences. A sample is a pure
-// function of the point and the seed.
+// function of the point, the lattice offset and the seed.
 
 namespace GameEngine::Noise
 {
@@ -34,8 +35,9 @@ inline std::uint32_t Hash(std::uint32_t x)
     return x ^ (x >> 16);
 }
 
-/// The gradient of one seeded potential at `point`, in lattice units.
-inline Mathematics::Vector3 PotentialGradient(const Mathematics::Vector3& point, std::uint32_t seed)
+/// The gradient of one seeded potential at `point` plus whole cells `latticeOffset`, in lattice units.
+inline Mathematics::Vector3 PotentialGradient(const Mathematics::Vector3& point, const Mathematics::Vector3Int& latticeOffset,
+                                              std::uint32_t seed)
 {
     constexpr std::uint32_t kAxisPrimes[3] = {0x9e3779b9u, 0x85ebca6bu, 0xc2b2ae35u};
     std::uint32_t cell[3]{};
@@ -44,7 +46,7 @@ inline Mathematics::Vector3 PotentialGradient(const Mathematics::Vector3& point,
     {
         const float wrapped = Math::Wrap(point[axis], kPeriod);
         const float whole = std::floor(wrapped);
-        cell[axis] = static_cast<std::uint32_t>(whole);
+        cell[axis] = static_cast<std::uint32_t>(whole) + static_cast<std::uint32_t>(latticeOffset[axis]);
         fraction[axis] = wrapped - whole;
     }
     std::array<std::uint32_t, 8> cornerHashes;
@@ -59,11 +61,11 @@ inline Mathematics::Vector3 PotentialGradient(const Mathematics::Vector3& point,
 }
 } // namespace GradientCurl3DDetail
 
-/// The curl of three seeded gradient-noise potentials at `point`, in lattice units: one lattice
-/// cell per unit, so a caller sampling a world position scales it by the field's frequency first.
-/// The field is divergence-free, continuous across the 256-cell wrap, and its magnitude does not
-/// depend on the frequency the caller chose. A non-finite point gives zero.
-inline Mathematics::Vector3 GradientCurl3D(const Mathematics::Vector3& point, std::uint32_t seed)
+/// The divergence-free curl of three seeded gradient-noise potentials at `point` plus `latticeOffset` whole
+/// cells, in lattice units: a caller scales a world position by the field's frequency first. The field is
+/// continuous across the 256-cell wrap and does not grow with the frequency. A non-finite point gives zero.
+inline Mathematics::Vector3 GradientCurl3D(const Mathematics::Vector3& point, const Mathematics::Vector3Int& latticeOffset,
+                                           std::uint32_t seed)
 {
     if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z))
         return {};
@@ -74,8 +76,10 @@ inline Mathematics::Vector3 GradientCurl3D(const Mathematics::Vector3& point, st
         Mathematics::Vector3 rotated;
         for (std::uint32_t axis = 0; axis < 3; ++axis)
             rotated[axis] = point[(component + axis + 1) % 3];
+        const Mathematics::Vector3Int rotatedOffset(latticeOffset[(component + 1) % 3], latticeOffset[(component + 2) % 3],
+                                                    latticeOffset[component]);
         const auto gradient = GradientCurl3DDetail::PotentialGradient(
-            rotated, GradientCurl3DDetail::Hash(seed + component * 0x9e3779b9u));
+            rotated, rotatedOffset, GradientCurl3DDetail::Hash(seed + component * 0x9e3779b9u));
         for (std::uint32_t axis = 0; axis < 3; ++axis)
             potential[component][(component + axis + 1) % 3] = gradient[axis];
     }

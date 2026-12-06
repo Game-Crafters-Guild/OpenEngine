@@ -3,6 +3,9 @@
 #include "MetalShaderTranslator.h"
 
 #include "Logger/Logger.h"
+#include "Rendering/ShaderCache/ShaderCacheArchive.h"
+#include "../ShaderCache/ShaderCacheArchivePrivate.h"
+#include "Types/PathUtils.h"
 
 #include <Metal/Metal.hpp>
 
@@ -33,45 +36,57 @@ std::shared_ptr<const MetalShippedLibraries::Loaded> MetalShippedLibraries::Acqu
         return m_Loaded;
     m_Archive = archive;
     m_Loaded.reset();
-    const int file = open(archive.c_str(), O_RDONLY | O_CLOEXEC);
-    if (file < 0)
-        return nullptr;
     auto loaded = std::make_shared<Loaded>();
-    struct stat info{};
-    if (fstat(file, &info) == 0 && info.st_size > 0)
+    std::span<const uint8_t> bytes;
+    if (ShaderCacheArchiveServes(archive))
     {
-        void* mapping = mmap(nullptr, static_cast<size_t>(info.st_size), PROT_READ, MAP_PRIVATE, file, 0);
-        if (mapping != MAP_FAILED)
+        // A file in the content archive has no mapping: its bytes are held for the run.
+        if (!ReadShaderCacheFile(archive, loaded->Held))
+            return nullptr;
+        bytes = loaded->Held;
+    }
+    else
+    {
+        const int file = open(archive.c_str(), O_RDONLY | O_CLOEXEC);
+        if (file < 0)
+            return nullptr;
+        struct stat info{};
+        if (fstat(file, &info) == 0 && info.st_size > 0)
         {
-            loaded->Mapping = mapping;
-            loaded->Size = static_cast<size_t>(info.st_size);
+            void* mapping = mmap(nullptr, static_cast<size_t>(info.st_size), PROT_READ, MAP_PRIVATE, file, 0);
+            if (mapping != MAP_FAILED)
+            {
+                loaded->Mapping = mapping;
+                loaded->Size = static_cast<size_t>(info.st_size);
+            }
         }
+        close(file);
+        if (loaded->Mapping == nullptr && info.st_size > 0)
+        {
+            Logger::Log::Warning("MetalDevice: shipped libraries '{}' not used: the file cannot be mapped",
+                                 PathToUtf8(archive));
+            return nullptr;
+        }
+        bytes = std::span<const uint8_t>(static_cast<const uint8_t*>(loaded->Mapping), loaded->Size);
     }
-    close(file);
-    if (loaded->Mapping == nullptr && info.st_size > 0)
-    {
-        Logger::Log::Warning("MetalDevice: shipped libraries '{}' not used: the file cannot be mapped", archive.string());
-        return nullptr;
-    }
-    const std::span<const uint8_t> bytes(static_cast<const uint8_t*>(loaded->Mapping), loaded->Size);
     uint64_t archiveOptionsHash = 0;
     std::vector<MetalLibraryArchiveEntry> entries;
     std::string error;
     if (!ReadMetalLibraryArchive(bytes, archiveOptionsHash, entries, error))
     {
-        Logger::Log::Warning("MetalDevice: shipped libraries '{}' not used: {}", archive.string(), error);
+        Logger::Log::Warning("MetalDevice: shipped libraries '{}' not used: {}", PathToUtf8(archive), error);
         return nullptr;
     }
     if (archiveOptionsHash != optionsHash)
     {
         Logger::Log::Warning("MetalDevice: shipped libraries '{}' not used: built under other translator or "
                              "compile options; every stage compiles at run time",
-                             archive.string());
+                             PathToUtf8(archive));
         return nullptr;
     }
     for (const MetalLibraryArchiveEntry& entry : entries)
         loaded->Entries.InsertOrAssign(entry.Key, entry);
-    Logger::Log::Info("MetalDevice: {} shipped stage libraries in '{}'", entries.size(), archive.string());
+    Logger::Log::Info("MetalDevice: {} shipped stage libraries in '{}'", entries.size(), PathToUtf8(archive));
     m_Loaded = std::move(loaded);
     return m_Loaded;
 }

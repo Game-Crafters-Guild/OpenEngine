@@ -1062,7 +1062,7 @@ void PolyhavenDownloadManager::ProcessHDRISkyboxAssignment(const CompletedDownlo
     if (m_Context->OnSceneDirty)
         m_Context->OnSceneDirty();
 
-    Logger::Log::Info("Polyhaven: applied HDRI '{}' to skybox entity {}", dl.slug, static_cast<uint32_t>(skybox.index));
+    Logger::Log::Info("Polyhaven: applied HDRI '{}' to skybox entity {}", dl.slug, skybox.ToString());
 }
 
 bool PolyhavenDownloadManager::DownloadAllTextureMaps(const std::string& slug,
@@ -1188,7 +1188,7 @@ void PolyhavenDownloadManager::ProcessMultiTextureAssignment(const CompletedDown
 
                     Logger::Log::Info("Polyhaven: assigning {} map '{}' to slot '{}' on entity {}",
                         mapping.fileSuffix, filename, mapping.slotName,
-                        static_cast<uint32_t>(target.index));
+                        target.ToString());
                     assignedCount++;
                 }
                 break; // Only match one mapping per file
@@ -1199,7 +1199,7 @@ void PolyhavenDownloadManager::ProcessMultiTextureAssignment(const CompletedDown
     if (assignedCount > 0)
     {
         Logger::Log::Info("Polyhaven: assigned {} PBR texture maps for '{}' to entity {}",
-            assignedCount, dl.slug, static_cast<uint32_t>(target.index));
+            assignedCount, dl.slug, target.ToString());
 
         if (m_OnDownloadFinished)
             m_OnDownloadFinished();

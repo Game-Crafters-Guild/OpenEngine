@@ -5,12 +5,13 @@
 #include "ECS/ModuleRegistration.h"
 #include "Logger/Logger.h"
 #include "Scene/ReflectionSceneSchema.h"
+#include "Types/NearestName.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
-#include <cctype>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace GameEngine::Scene
 {
@@ -44,14 +45,6 @@ static std::mutex& SchemasMutex()
 {
     static std::mutex m;
     return m;
-}
-
-static std::string ToKey(std::string_view sv)
-{
-    std::string s(sv);
-    for (auto& ch : s)
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return s;
 }
 
 // Cache of synthesized reflection schemas, keyed by component type id. Entries are stable for the
@@ -88,7 +81,7 @@ static const ISceneComponentSchema* FindForComponentTypeLocked(ECS::ComponentTyp
         return nullptr;
     // A scene names a component without its qualifier ("::" native, "." managed): the component token
     // cannot hold a '.', because ParseComponentLine splits "Component.prop" at the first dot.
-    if (auto it = schemas.find(ToKey(UnqualifiedName(canon))); it != schemas.end())
+    if (auto it = schemas.find(ToLowerAscii(UnqualifiedName(canon))); it != schemas.end())
         return it->second.Schema.get();
     return nullptr;
 }
@@ -112,7 +105,7 @@ void SceneSchemaRegistry::Register(std::unique_ptr<ISceneComponentSchema> schema
 {
     if (!schema)
         return;
-    const std::string key = ToKey(schema->GetComponentName());
+    const std::string key = ToLowerAscii(schema->GetComponentName());
     if (key.empty())
         return;
 
@@ -187,7 +180,7 @@ const ISceneComponentSchema* SceneSchemaRegistry::Find(std::string_view componen
 {
     std::lock_guard<std::mutex> lk(SchemasMutex());
     auto& m = Schemas();
-    auto it = m.find(ToKey(componentName));
+    auto it = m.find(ToLowerAscii(componentName));
     if (it != m.end())
         return it->second.Schema.get();
 
@@ -208,7 +201,7 @@ const ISceneComponentSchema* SceneSchemaRegistry::Find(std::string_view componen
 bool SceneSchemaRegistry::HasRegistered(std::string_view componentName)
 {
     std::lock_guard<std::mutex> lk(SchemasMutex());
-    return Schemas().find(ToKey(componentName)) != Schemas().end();
+    return Schemas().find(ToLowerAscii(componentName)) != Schemas().end();
 }
 
 const ISceneComponentSchema* SceneSchemaRegistry::FindForComponentType(ECS::ComponentTypeId typeId)
@@ -221,7 +214,7 @@ ECS::ComponentTypeId SceneSchemaRegistry::ComponentTypeForSchema(const ISceneCom
 {
     if (const ECS::ComponentTypeId owned = schema.GetOwnedComponentType(); owned != 0)
         return owned;
-    const std::string key = ToKey(schema.GetComponentName());
+    const std::string key = ToLowerAscii(schema.GetComponentName());
     std::lock_guard<std::mutex> lk(SchemasMutex());
     auto& cache = TokenTypes();
     if (auto it = cache.find(key); it != cache.end())
@@ -260,6 +253,14 @@ std::string UnknownFieldMessage(std::string_view component, std::string_view fie
 {
     return std::string(component) + " has no field named '" + std::string(field) +
            "': delete the line or correct the spelling";
+}
+
+std::string NearestFieldSuffix(ECS::ComponentTypeId typeId, std::string_view name)
+{
+    std::vector<std::string_view> fieldNames;
+    for (const ECS::FieldInfo& field : ECS::ComponentFieldRegistry::Get(typeId))
+        fieldNames.push_back(field.Name);
+    return NearestNameSuffix(name, fieldNames);
 }
 
 bool ReportUnknownField(const SceneReadContext& ctx, std::string_view component, std::string_view field,

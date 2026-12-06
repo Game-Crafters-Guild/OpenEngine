@@ -97,10 +97,6 @@
       "platform": "windows"
     },
     {
-      "name": "mimalloc",
-      "platform": "!wasm32"
-    },
-    {
       "name": "curl",
       "platform": "!wasm32"
     },

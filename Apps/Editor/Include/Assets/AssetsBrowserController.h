@@ -5,20 +5,25 @@
 #include <memory>
 #include <filesystem>
 #include <functional>
+#include <string_view>
 #include <atomic>
 #include <mutex>
+#include <span>
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 #include "Assets/AssetsDataProviders.h" // brings in complete types for providers
 #include "UI/Interaction/Selection.h"
 #include "Assets/AssetRenameController.h"
 #include "VCSIntegration/VCSFileStatus.h"
 #include "Assets/FileWatchingService.h"
 #include "EditorContextMenu/EditorContextMenu.h"
+#include "Assets/CreatedFileSelectionJoin.h"
+#include "UndoRedo/History/HistoryGraph.h"
 #include <optional>
 #include "Assets/Polyhaven/PolyhavenService.h"
+#include "Types/FlatMap.h"
+#include "Types/StringHash.h"
 #include "Types/StringId.h"
+#include "Types/Types.h"
 
 namespace GameEngine {
 
@@ -33,6 +38,7 @@ class ThumbnailService; // or IconProvider; see docs naming discussion
 class SmartFolderController;
 struct EditorContext;
 namespace Editor { struct CodeAssetDescriptor; }
+namespace Editor { struct AssetsDropDestination; }
 namespace UI::Interaction { struct DropFeedback; struct DropRequest; }
 
 // Stable per-column keys for the Assets list TableView, shared by the panel (which builds
@@ -159,6 +165,10 @@ public:
     void NavigateToFolderSilent(const std::filesystem::path& folderPath);
     // Directly set grid/list selection from a set of asset paths (used by undo/redo).
     void SetSelectionFromPaths(const std::vector<std::filesystem::path>& paths);
+    // The undo step that the Assets panel's change to `selection` joins, 0 for none: the selection that the reveal
+    // of a file the folder menu created makes joins the create's step. Every selection change that the panel records
+    // ends the join.
+    Editor::HistoryGraph::NodeId TakeSelectionJoin(std::span<const std::filesystem::path> selection);
 
     // Inline rename of the file or folder at `assetPath` in whichever view is showing: its
     // name becomes an editor (Enter commits, Escape cancels). Renaming a surface
@@ -227,6 +237,10 @@ private:
     // Select, reveal and start renaming a file the user just created — the
     // file-manager convention for "name it now".
     void RevealCreatedAsset(const std::filesystem::path& createdPath);
+    // The end of a create of `what` from the folder menu: reveals `created`, or, when it is empty, tells the user
+    // that `what` was not created in `folder`.
+    void FinishCreateInFolder(std::string_view what, const std::filesystem::path& folder,
+                              const std::filesystem::path& created);
     // A rename requested before the item's cell exists (fresh directory load,
     // scroll-into-view) starts when the grid or list binds that item.
     void StartPendingRenameIfBound(const std::filesystem::path& boundPath);
@@ -247,6 +261,7 @@ private:
     std::unique_ptr<AssetsListDataProvider> m_ListProvider;
     AssetRenameController m_Rename;
     std::filesystem::path m_PendingRenamePath;
+    Editor::CreatedFileSelectionJoin m_CreatedFileSelectionJoin;
 
     // Selection models:
     // - Tree (folders) has its own selection.
@@ -302,19 +317,14 @@ private:
     void ClearAssetItemSelectionForDatasetSwitch();
     std::shared_ptr<void> HoldInspectorAssetFireSuppression();
 
-    // The folder a drop on a view lands in. Refusal is set, and Path empty, where the view takes no drop.
-    struct DropFolder
-    {
-        std::filesystem::path Path;
-        const char* Refusal = nullptr;
-    };
-    DropFolder ResolveTreeDropFolder(const UI::Interaction::DropRequest& request) const;
-    DropFolder ResolveGridDropFolder(const UI::Interaction::DropRequest& request) const;
-    DropFolder ResolveListDropFolder(const UI::Interaction::DropRequest& request) const;
+    // The folder a drop on each view lands in.
+    Editor::AssetsDropDestination ResolveTreeDropFolder(const UI::Interaction::DropRequest& request) const;
+    Editor::AssetsDropDestination ResolveGridDropFolder(const UI::Interaction::DropRequest& request) const;
+    Editor::AssetsDropDestination ResolveListDropFolder(const UI::Interaction::DropRequest& request) const;
     // Asset files move or copy into the folder; any other drag goes to its AssetsFolderDropRegistry acceptor.
     UI::Interaction::DropFeedback CanDropOnFolder(const UI::Interaction::DropRequest& request,
-                                                  const DropFolder& folder) const;
-    void PerformDropOnFolder(const UI::Interaction::DropRequest& request, const DropFolder& folder);
+                                                  const Editor::AssetsDropDestination& folder) const;
+    void PerformDropOnFolder(const UI::Interaction::DropRequest& request, const Editor::AssetsDropDestination& folder);
 
     // Phantom-row context-menu callback. Delegates the actual world walk +
     // schema-driven mutation to MissingAssetTracker (where ECS knowledge
@@ -380,8 +390,8 @@ private:
         std::filesystem::path path;
         std::string key;
     };
-    std::unordered_map<std::string, VCSFileStatus> m_VcsStatusCache;
-    std::unordered_set<std::string> m_VcsStatusQueued;
+    FastHashMap<std::string, VCSFileStatus, StringHash, std::equal_to<>> m_VcsStatusCache;
+    FastHashSet<std::string, StringHash, std::equal_to<>> m_VcsStatusQueued;
     std::vector<VcsStatusRequest> m_VcsStatusQueue;
     size_t m_VcsStatusQueueIndex = 0;
     std::atomic<bool> m_VcsStatusBatchPosted{false};
@@ -412,6 +422,12 @@ private:
                               const std::vector<std::filesystem::path>& imported);
     void HandleDirectoryAction(const std::filesystem::path& dir,
                                EditorContextMenu::DirectoryAction action);
+    // Runs the folder item registered under `commandId` on `folder` as one folder-menu action: a file it
+    // creates is revealed, a failed create is reported. False when the id is not a registered folder item.
+    bool RunRegisteredDirectoryItem(uint32_t commandId, const std::filesystem::path& folder);
+    Editor::HistoryGraph::NodeId CurrentUndoRevision() const;
+    // Lets the selection that the reveal of `created` makes join the create's step while the holder lives.
+    std::shared_ptr<void> HoldRevealSelectionJoin(const std::filesystem::path& created);
     void ImportFilesIntoDirectory(const std::filesystem::path& dir);
     void DeleteAssetPaths(const std::vector<std::filesystem::path>& paths);
     void CreateNewFolderInDirectory(const std::filesystem::path& dir);
@@ -462,7 +478,7 @@ private:
 
     // Helper to apply column widths to a list item cell
     // List view: store asset path per row for drag (replaces data-asset-path attribute)
-    std::unordered_map<UIElement*, std::string> m_ListRowPathMap;
+    FlatMap<UIElement*, std::string> m_ListRowPathMap;
 };
 
 } // namespace GameEngine

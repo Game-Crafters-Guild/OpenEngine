@@ -8,6 +8,10 @@
 // Retirement (SharedHeadlessDevice.h) runs at two points: fixture destruction, for fixtures
 // built in a loop inside one test, and every test's end, for the tests that build GPU
 // resources as locals of the test body.
+//
+// The environment's TearDown is the device's only teardown; no static object holds the device.
+// A static holder can run Shutdown after the engine statics it reads are destroyed, so a
+// process that exits inside a test leaves the device to the operating system.
 #include "SharedHeadlessDevice.h"
 
 #include "Rendering/Core/Device.h"
@@ -17,7 +21,7 @@
 namespace
 {
 
-std::unique_ptr<GameEngine::Rendering::IDevice> g_SharedDevice;
+GameEngine::Rendering::IDevice* g_SharedDevice = nullptr;
 bool g_SharedDeviceCreated = false;
 
 class SharedHeadlessDeviceEnvironment : public ::testing::Environment
@@ -28,8 +32,11 @@ class SharedHeadlessDeviceEnvironment : public ::testing::Environment
     void TearDown() override
     {
         if (g_SharedDevice)
+        {
             g_SharedDevice->Shutdown();
-        g_SharedDevice.reset();
+            delete g_SharedDevice;
+            g_SharedDevice = nullptr;
+        }
         g_SharedDeviceCreated = false;
     }
 };
@@ -75,9 +82,9 @@ GameEngine::Rendering::IDevice* SharedHeadlessDevice()
     if (!g_SharedDeviceCreated)
     {
         g_SharedDeviceCreated = true;
-        g_SharedDevice = MakeHeadlessDevice();
+        g_SharedDevice = MakeHeadlessDevice().release();
     }
-    return g_SharedDevice.get();
+    return g_SharedDevice;
 }
 
 // WaitForIdle is the device's retirement point outside a frame loop: it idles the queues

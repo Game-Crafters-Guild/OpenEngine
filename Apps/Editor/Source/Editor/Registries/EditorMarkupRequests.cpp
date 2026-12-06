@@ -48,18 +48,18 @@ MarkupRequestAnswer EditorMarkupRequests::List(const nlohmann::json& params) con
 
 MarkupRequestAnswer EditorMarkupRequests::Query(ECS::EntityHandle markup) const
 {
-    return Call(m_Handlers.Query, nlohmann::json{{"entityId", markup.id}});
+    return Call(m_Handlers.Query, nlohmann::json{{"entityId", markup.ToString()}});
 }
 
 MarkupRequestAnswer EditorMarkupRequests::Comment(ECS::EntityHandle markup, const std::string& text,
                                                   Components::MarkupAuthor author) const
 {
-    return Call(m_Handlers.Comment, nlohmann::json{{"entityId", markup.id}, {"text", text}, {"author", AuthorName(author)}});
+    return Call(m_Handlers.Comment, nlohmann::json{{"entityId", markup.ToString()}, {"text", text}, {"author", AuthorName(author)}});
 }
 
 MarkupRequestAnswer EditorMarkupRequests::Frame(ECS::EntityHandle markup) const
 {
-    return Call(m_Handlers.Frame, nlohmann::json{{"entityId", markup.id}});
+    return Call(m_Handlers.Frame, nlohmann::json{{"entityId", markup.ToString()}});
 }
 
 } // namespace GameEngine::Editor

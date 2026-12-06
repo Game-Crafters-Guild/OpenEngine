@@ -12,6 +12,7 @@
 namespace GameEngine::Mathematics
 {
 struct Vector3;
+struct Vector3F64;
 }
 
 namespace GameEngine::PageStreaming
@@ -194,14 +195,14 @@ float64 GnomonicFaceCoordinate(float64 equalAngle);
 /// for bit, and the face's first and last samples sit on its edges.
 float64 EqualAngleSampleCoordinate(uint32 index, uint32 samples);
 
-/// The unit direction from the planet's center of level-0 sample (x, z) of `face` of an
-/// EqualAngleCube store of `samples` samples a side. Each world axis is built from the face's
-/// axes in float64, so an edge sample has one direction, bit for bit, on both of its faces.
+/// The unit direction of level-0 sample (x, z) of `face` of a store of `samples` samples a side:
+/// GnomonicFaceDirection rounded once to 32 bits, so an edge sample has one direction, bit for bit, on both faces.
 Mathematics::Vector3 EqualAngleSampleDirection(uint8 face, uint32 x, uint32 z, uint32 samples);
 
-/// The unit direction of the point at gnomonic coordinates (alongX, alongZ) of `face`.
-/// EqualAngleSampleDirection calls it with the GnomonicFaceCoordinate of each sample coordinate.
-Mathematics::Vector3 GnomonicFaceDirection(uint8 face, float64 alongX, float64 alongZ);
+/// The unit direction of the point at gnomonic coordinates (alongX, alongZ) of `face`, in double.
+/// EqualAngleSampleDirection calls it with the GnomonicFaceCoordinate of each sample coordinate. A
+/// reader that makes page bytes rounds it once to 32 bits, so the bytes keep the format's directions.
+Mathematics::Vector3F64 GnomonicFaceDirection(uint8 face, float64 alongX, float64 alongZ);
 
 /// A point on a face of an EqualAngleCube store, in level-0 sample coordinates (between samples).
 struct PageFacePoint
@@ -211,10 +212,10 @@ struct PageFacePoint
     float64 Z = 0.0;
 };
 
-/// The point of direction `direction` (not zero, any length) on a store of `samples` samples a side:
-/// the face whose normal is nearest (the lowest face index on a tie), and X and Z in [0, samples - 1].
-/// The inverse of EqualAngleSampleDirection.
-PageFacePoint EqualAngleFacePointOf(const Mathematics::Vector3& direction, uint32 samples);
+/// The point of `direction` (not zero, any length) on a store of `samples` samples a side: the nearest
+/// face (the lowest index on a tie), X and Z in [0, samples - 1]. The inverse of EqualAngleSampleDirection.
+/// The direction is double, so a world-length offset at a planet's radius keeps its millimeters.
+PageFacePoint EqualAngleFacePointOf(const Mathematics::Vector3F64& direction, uint32 samples);
 
 /// The fixed header of a store. Units, ReferenceRadius and StepPerLevel describe a HeightSteps
 /// store and are zero on every other format.

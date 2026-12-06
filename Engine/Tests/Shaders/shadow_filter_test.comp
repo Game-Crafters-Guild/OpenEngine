@@ -14,9 +14,13 @@ struct Query
     vec4 planeDx; // UV/depth derivative, expected dz/du
     vec4 planeDy; // UV/depth derivative, expected dz/dv
     vec4 fadeDepth; // linear depth, max shadow distance, ranged (cascade) term, terrain term
-    vec4 fadeControl; // authored fade fraction, reserved
+    vec4 fadeControl; // authored fade fraction
     vec4 footprintDx; // shadow-UV change per screen pixel along x, disk radius (texels), taps
     vec4 footprintDy; // shadow-UV change per screen pixel along y, receiver depth change per pixel along x and y
+    vec4 receiverLift; // receiver position (world), lift along the light (world units)
+    vec4 receiverMove; // the receiver's move along a view ray before the lift (world), w unused
+    vec4 lightDirection; // unit direction toward the light
+    mat4 lightViewProj; // the light's view-projection, reverse-Z
 };
 layout(std430, set = 0, binding = 1) readonly buffer Queries { Query queries[]; };
 struct Result
@@ -24,6 +28,7 @@ struct Result
     vec4 filtering; // filtered, reference, bias, receiver-plane gradient error
     vec4 fade; // distance fade, the ranged and terrain terms joined after it
     vec4 footprint; // floored disk radius (texels), the disk kernel's visibility at that radius, floor binds
+    vec4 receive; // the moved and lifted receiver's compare on layer 0, unused, its and the receiver's light-space depth
 };
 layout(std430, set = 0, binding = 2) writeonly buffer Results { Result results[]; };
 
@@ -74,4 +79,14 @@ void main()
     }
     results[index].footprint = vec4(radius, disk / float(taps), floorBinds ? 1.0 : 0.0, 0.0);
 
+    // The receiver moved along a view ray and then lifted, as GE_SampleShadow moves the point that reads the cascades,
+    // projected as GE_CascadeShadowNDC and GE_CascadeShadowUV project it, one compare tap.
+    vec3 lifted = GE_ShadowLiftAlongLight(q.receiverLift.xyz + q.receiverMove.xyz, q.lightDirection.xyz,
+                                          q.receiverLift.w);
+    vec4 clip = q.lightViewProj * vec4(lifted, 1.0);
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 liftedUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    vec4 unliftedClip = q.lightViewProj * vec4(q.receiverLift.xyz, 1.0);
+    results[index].receive = vec4(texture(uShadow, vec4(liftedUV, 0.0, ndc.z)), 0.0, ndc.z,
+                                  unliftedClip.z / unliftedClip.w);
 }

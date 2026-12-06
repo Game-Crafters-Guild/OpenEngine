@@ -7,9 +7,12 @@
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialSsboLayout.h"
 #include "Engine/Rendering/PointShadowFaceCull.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ShadowFrameInfo.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Common/Frustum.h"
 #include "Rendering/Core/CullingStrategy.h"
@@ -27,32 +30,54 @@ namespace Engine::Renderer
 // 4x4 identity matrix for fallback transforms and camera UBOs.
 static const Mathematics::Matrix4x4 kIdentity4x4 = Mathematics::Matrix4x4::Identity();
 
-// One light's shadow slice of a view: the light's frustum and the slice's cull key.
+// Inserts or replaces the buffer entry of `name` in `resources`; the last call for a name wins.
+inline void UpsertPassBuffer(ResolvedPassResources& resources, StringId name, Rendering::BufferHandle handle,
+                             uint64_t offset = 0, uint64_t size = 0)
+{
+    if (!handle.IsValid())
+        return;
+    for (ResolvedPassResources::BufferEntry& entry : resources.Buffers)
+    {
+        if (entry.Name == name)
+        {
+            entry = {name, handle, offset, size};
+            return;
+        }
+    }
+    resources.Buffers.PushBack({name, handle, offset, size});
+}
+
+// One light's shadow slice of a view: the light's frustum and the slice's cull key. The matrices
+// are the light's world matrices; Position is the light's exact eye.
 struct ShadowSliceFrustum
 {
     uint8_t CascadeIndex = Rendering::kCullingCascadeIndexNone;
     Mathematics::Matrix4x4 ViewMatrix;
     Mathematics::Matrix4x4 ProjMatrix;
     Mathematics::Matrix4x4 ViewProjMatrix;
-    Mathematics::Vector3 Position;
+    Mathematics::WorldPosition Position;
     Mathematics::Vector3 Forward;
     float NearPlane = 0.1f;
     float FarPlane = 1000.0f;
 };
 
-// The culling context of a light's shadow slice (area, spot, a point-light face): the light's
-// frustum, and from the view's own context its id, candidate count, layers, Scene View eye bit,
-// frame, pipeline and scene. The slice culls in world space, from instance 0.
+// The culling context of a light's shadow slice (area, spot, a point-light face): the light's frustum relative
+// to the light's render origin sector (the sector the slice draws from), and the view's id, candidate count,
+// layers, Scene View eye bit, frame, pipeline and scene. In sector (0,0,0) it holds the world matrices.
 inline Rendering::ViewCullingContext MakeShadowSliceCullingContext(const Rendering::ViewCullingContext& view,
                                                                    const ShadowSliceFrustum& slice)
 {
+    const Mathematics::Vector3Int sector = ComputeRenderOriginSector(slice.Position);
     Rendering::ViewCullingContext ctx{};
     ctx.Id = view.Id;
     ctx.CascadeIndex = slice.CascadeIndex;
-    ctx.ViewMatrix = slice.ViewMatrix;
+    ctx.ViewMatrix = ComputeRebasedLightVP(slice.ViewMatrix, Mathematics::Matrix4x4::Identity(), slice.ViewMatrix,
+                                           slice.Position, sector);
     ctx.ProjMatrix = slice.ProjMatrix;
-    ctx.ViewProjMatrix = slice.ViewProjMatrix;
-    Rendering::ExtractFrustumPlanes(slice.ViewProjMatrix, ctx.FrustumPlanes);
+    ctx.ViewProjMatrix =
+        ComputeRebasedLightVP(slice.ViewMatrix, slice.ProjMatrix, slice.ViewProjMatrix, slice.Position, sector);
+    Rendering::ExtractFrustumPlanes(ctx.ViewProjMatrix, ctx.FrustumPlanes);
+    ctx.OriginSector = sector;
     ctx.CameraForward = slice.Forward;
     ctx.NearPlane = slice.NearPlane;
     ctx.FarPlane = slice.FarPlane;
@@ -132,7 +157,7 @@ inline constexpr float kPi = 3.14159265358979323846f;
 
 // slotFaceIndex == slot*6 + face (PointShadowSlotFaceLayer). One key per atlas
 // (slot, face); consumed by the GPU cull scheduler, the batch registration, and
-// the M2a survivor lookup (which passes DepthOnlyPassParamsRG::CascadeIndex, set
+// the M2a survivor lookup (which passes DepthOnlyPassParamsRG::SliceIndex, set
 // to the same slot*6+face).
 inline constexpr uint8_t PointShadowCullingIndex(uint32_t slotFaceIndex)
 {
@@ -164,12 +189,11 @@ void PopulatePointShadowGeometry(PointShadowFrameInfo& out, const Mathematics::W
 // NDC size scaled to a reference screen half-height — the atlas planner's tier +
 // importance input. Camera inside the sphere => a very large coverage.
 float PointShadowScreenCoverageRadiusPx(const ::GameEngine::Rendering::CameraData& camData,
-                                        const Mathematics::Vector3& lightPositionWS, float range);
+                                        const Mathematics::WorldPosition& lightPosition, float range);
 
-// Build the camera-side face-cull inputs for a view once, in full world space
-// (ResolveCameraData's view/proj), so the declaration path and the GPU cull
-// scheduler feed PopulatePointShadowGeometry identical data (design A10, no drift).
-// Returns nullopt for a degenerate camera (thumbnail before its first update).
+// The camera-side face-cull inputs of a view, relative to the camera's render origin sector (viewRel
+// and proj), built once so the declaration path and the GPU cull feed PopulatePointShadowGeometry the
+// same data. Returns nullopt for a degenerate camera (a thumbnail before its first update).
 std::optional<PointShadowCameraCull> MakePointShadowCullInputs(
     const ::GameEngine::Rendering::CameraData& camData, const ::GameEngine::Rendering::CameraRanges& ranges);
 

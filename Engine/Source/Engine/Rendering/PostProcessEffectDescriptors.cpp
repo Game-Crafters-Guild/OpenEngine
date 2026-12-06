@@ -364,7 +364,6 @@ constexpr EffectFieldIO kHeatDistortionIO[]{
 constexpr EffectFieldIO kVignetteIO[]{
     {.FieldName = "Intensity", .HasClamp = true, .ClampMin = 0.0f, .ClampMax = 1.0f},
     {.FieldName = "Smoothness", .HasClamp = true, .ClampMin = 0.0f, .ClampMax = 1.0f},
-    {.FieldName = "Color", .SplitRgb = true},
 };
 
 // The hand schema hard-failed the load on an out-of-table blendMode; the
@@ -882,24 +881,6 @@ constexpr EffectSettingsField kVolumetricCloudsSettings[]{
 constexpr EffectSettingsField kVolumetricFogSettings[]{
     PP_BLEND_IN(VolumetricFogIntensity, VolumetricFog),
     PP_BLEND_IN(VolumetricFogIsGlobal, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeShape, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeValid, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeBlendDistance, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeCenterX, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeCenterY, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeCenterZ, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisXX, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisXY, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisXZ, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisYX, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisYY, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisYZ, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisZX, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisZY, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeAxisZZ, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeHalfExtentX, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeHalfExtentY, VolumetricFog),
-    PP_BLEND_IN(VolumetricFogVolumeHalfExtentZ, VolumetricFog),
     PP_BLEND_IN(VolumetricFogMaxDistance, VolumetricFog),
     PP_BLEND_IN(VolumetricFogXYCellSizePixels, VolumetricFog),
     PP_BLEND_IN(VolumetricFogZSliceCount, VolumetricFog),
@@ -1520,9 +1501,9 @@ void RegisterBuiltInPostProcessEffectDescriptors()
                 out.Settings.VignetteIntensity  = Math::Clamp01(vig->Intensity);
                 out.Settings.VignetteSmoothness = Math::Clamp01(vig->Smoothness);
                 out.Settings.VignetteRounded    = vig->Rounded ? 1 : 0;
-                out.Settings.VignetteColorR     = vig->Color[0];
-                out.Settings.VignetteColorG     = vig->Color[1];
-                out.Settings.VignetteColorB     = vig->Color[2];
+                out.Settings.VignetteColorR     = Math::Clamp01(vig->Color.r);
+                out.Settings.VignetteColorG     = Math::Clamp01(vig->Color.g);
+                out.Settings.VignetteColorB     = Math::Clamp01(vig->Color.b);
                 out.Settings.VignetteStackOrder = vig->StackOrder;
             }
         },
@@ -1836,25 +1817,6 @@ void RegisterBuiltInPostProcessEffectDescriptors()
                 out.HasVolumetricFog = true;
                 out.Settings.VolumetricFogIntensity = std::max(fog->Intensity, 0.0f);
                 out.Settings.VolumetricFogIsGlobal = out.IsGlobal ? 1 : 0;
-                out.Settings.VolumetricFogVolumeShape = out.Shape;
-                out.Settings.VolumetricFogVolumeValid = (!out.IsGlobal && out.ValidSpatial) ? 1 : 0;
-                out.Settings.VolumetricFogVolumeBlendDistance = std::max(out.BlendDistance, 0.0f);
-                const Mathematics::Vector3 center = out.Center - Mathematics::WorldPosition{};
-                out.Settings.VolumetricFogVolumeCenterX = center.x;
-                out.Settings.VolumetricFogVolumeCenterY = center.y;
-                out.Settings.VolumetricFogVolumeCenterZ = center.z;
-                out.Settings.VolumetricFogVolumeAxisXX = out.AxisX[0];
-                out.Settings.VolumetricFogVolumeAxisXY = out.AxisX[1];
-                out.Settings.VolumetricFogVolumeAxisXZ = out.AxisX[2];
-                out.Settings.VolumetricFogVolumeAxisYX = out.AxisY[0];
-                out.Settings.VolumetricFogVolumeAxisYY = out.AxisY[1];
-                out.Settings.VolumetricFogVolumeAxisYZ = out.AxisY[2];
-                out.Settings.VolumetricFogVolumeAxisZX = out.AxisZ[0];
-                out.Settings.VolumetricFogVolumeAxisZY = out.AxisZ[1];
-                out.Settings.VolumetricFogVolumeAxisZZ = out.AxisZ[2];
-                out.Settings.VolumetricFogVolumeHalfExtentX = out.HalfExtents[0];
-                out.Settings.VolumetricFogVolumeHalfExtentY = out.HalfExtents[1];
-                out.Settings.VolumetricFogVolumeHalfExtentZ = out.HalfExtents[2];
                 out.Settings.VolumetricFogMaxDistance = std::max(fog->MaxDistance, 0.01f);
                 out.Settings.VolumetricFogXYCellSizePixels = std::max(fog->XYCellSizePixels, 1);
                 out.Settings.VolumetricFogZSliceCount = std::max(fog->ZSliceCount, 1);
@@ -1923,18 +1885,17 @@ void RegisterBuiltInPostProcessEffectDescriptors()
                 out.LocalFogVolume.weight = std::max(fog->Intensity, 0.0f) * std::max(out.BaseWeight, 0.0f);
                 out.LocalFogVolume.density = std::max(fog->Density, 0.0f);
                 out.LocalFogVolume.blendDistance = std::max(out.BlendDistance, 0.0f);
-                const Mathematics::Vector3 localCenter = out.Center - Mathematics::WorldPosition{};
-                out.LocalFogVolume.center[0] = localCenter.x;
-                out.LocalFogVolume.center[1] = localCenter.y;
-                out.LocalFogVolume.center[2] = localCenter.z;
-                std::memcpy(out.LocalFogVolume.axisX, out.AxisX, sizeof(out.AxisX));
-                std::memcpy(out.LocalFogVolume.axisY, out.AxisY, sizeof(out.AxisY));
-                std::memcpy(out.LocalFogVolume.axisZ, out.AxisZ, sizeof(out.AxisZ));
-                std::memcpy(out.LocalFogVolume.halfExtents, out.HalfExtents, sizeof(out.HalfExtents));
-                std::memcpy(out.LocalFogVolume.albedo, fog->Albedo, sizeof(out.LocalFogVolume.albedo));
-                std::memcpy(out.LocalFogVolume.emission, fog->Emission, sizeof(out.LocalFogVolume.emission));
-                std::memcpy(out.LocalFogVolume.gradientLowTint, fog->GradientLowTint, sizeof(out.LocalFogVolume.gradientLowTint));
-                std::memcpy(out.LocalFogVolume.gradientHighTint, fog->GradientHighTint, sizeof(out.LocalFogVolume.gradientHighTint));
+                out.LocalFogVolume.center = out.Center;
+                out.LocalFogVolume.axisX = Mathematics::Vector3(out.AxisX[0], out.AxisX[1], out.AxisX[2]);
+                out.LocalFogVolume.axisY = Mathematics::Vector3(out.AxisY[0], out.AxisY[1], out.AxisY[2]);
+                out.LocalFogVolume.axisZ = Mathematics::Vector3(out.AxisZ[0], out.AxisZ[1], out.AxisZ[2]);
+                out.LocalFogVolume.halfExtents = Mathematics::Vector3(out.HalfExtents[0], out.HalfExtents[1], out.HalfExtents[2]);
+                out.LocalFogVolume.albedo = ColorLinear(fog->Albedo[0], fog->Albedo[1], fog->Albedo[2]);
+                out.LocalFogVolume.emission = ColorLinear(fog->Emission[0], fog->Emission[1], fog->Emission[2]);
+                out.LocalFogVolume.gradientLowTint =
+                    ColorLinear(fog->GradientLowTint[0], fog->GradientLowTint[1], fog->GradientLowTint[2]);
+                out.LocalFogVolume.gradientHighTint =
+                    ColorLinear(fog->GradientHighTint[0], fog->GradientHighTint[1], fog->GradientHighTint[2]);
                 out.LocalFogVolume.gradientStrength = Math::Clamp01(fog->GradientStrength);
                 out.LocalFogVolume.densityThreshold = Math::Clamp01(fog->DensityThreshold);
                 out.LocalFogVolume.densityThresholdSoftness = std::max(fog->DensityThresholdSoftness, 0.0001f);
@@ -1947,9 +1908,6 @@ void RegisterBuiltInPostProcessEffectDescriptors()
             // per volume so a fog-less volume folds as no-fog.
             settings.VolumetricFogIntensity = 0.0f;
             settings.VolumetricFogIsGlobal = 1;
-            settings.VolumetricFogVolumeShape = 0;
-            settings.VolumetricFogVolumeValid = 0;
-            settings.VolumetricFogVolumeBlendDistance = 0.0f;
             settings.VolumetricFogDensity = 0.0f;
             settings.VolumetricFogTemporalEnabled = 0;
             settings.VolumetricFogTemporalBlend = 0.0f;

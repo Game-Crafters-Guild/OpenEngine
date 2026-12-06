@@ -1,4 +1,4 @@
-/* ViewOverlayHost (Apps/Editor/Include/UI/ViewOverlayHost.h).
+/* ViewOverlayHost (Apps/Editor/Include/UI/ViewOverlay/ViewOverlayHost.h).
  *
  * The overlay layer the host adds to every viewport a view panel publishes, and the banner look the
  * registered overlays share. The host requests this sheet for the layer's subtree, so nothing loads
@@ -8,17 +8,37 @@
 /* A column along the viewport's top edge, its overlays centered and stacked in registration order,
    so two overlays in it shown at once never cover each other. Elements a panel places by hand (the
    FPS label, the download pills, which stack under this column) are outside it. It takes no
-   pointer input: the viewport under it keeps every click. Its side margins keep it clear of the
-   view's corner controls (the tool column, the orientation gizmo) however narrow the view. */
+   pointer input: the viewport under it keeps every click. Its side margins are an orientation
+   gizmo's 80 px at 14 px from a corner and 8 px of clearance; the host moves its top below any
+   other control it would meet (a ruler). */
 .view-overlay-layer {
 	position: absolute;
 	top: 14px;
-	left: 96px;
-	right: 96px;
+	left: 102px;
+	right: 102px;
+	min-width: 0px;
 	display: flex;
 	flex-direction: column;
 	align-items: center;
 	pointer-events: none;
+}
+
+/* An overlay element the host places at a free place out of the column, at a position and a width it sets:
+   what the element shows lies at its left edge, as wide as its content. */
+.view-overlay-free {
+	position: absolute;
+	align-items: flex-start;
+}
+
+/* The host's hiding: an overlay element that fits no form anywhere in the view. */
+.view-overlay-unfit {
+	display: none;
+}
+
+/* An overlay element whose form the host has not judged yet: it lays out, so the host can judge it, but it does not
+   draw or take pointer input until then. */
+.view-overlay-unjudged {
+	visibility: hidden;
 }
 
 /* A one-line status pill. Its fixed width keeps a changing count from resizing it every frame;

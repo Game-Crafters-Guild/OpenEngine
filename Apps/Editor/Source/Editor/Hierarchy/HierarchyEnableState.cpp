@@ -44,14 +44,14 @@ class SetEntityEnabledCommand final : public IEditorCommand
     {
         for (const Entry& entry : m_Entries)
             Apply(entry.Entity, entry.WasEnabled);
-        NotifyWorldStructure(m_Notifications, m_World);
+        NotifyWorldStructure(m_Notifications, m_World, EditorChangeNotifications::StructureChange::EnableState);
     }
 
     void Redo() override
     {
         for (const Entry& entry : m_Entries)
             Apply(entry.Entity, m_Enabled);
-        NotifyWorldStructure(m_Notifications, m_World);
+        NotifyWorldStructure(m_Notifications, m_World, EditorChangeNotifications::StructureChange::EnableState);
     }
 
     // False when the selection holds no entity, or every one already has the clicked state.

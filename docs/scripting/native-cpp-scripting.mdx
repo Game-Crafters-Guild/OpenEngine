@@ -13,7 +13,7 @@ Native project scripts compile into a separate user module against the staged SD
 
 ## Project layout
 
-Put project headers and C++ sources under the project's `Assets` directory. The project module is named `UserScripts`. The editor generates its CMake project in `Assets/CMakeLists.txt`, builds under `.Cache/NativeScripts/build`, and loads versioned copies from `.Cache/NativeScripts/active`. Generated CMake content is owned by the generator and is overwritten when its inputs change.
+Put project headers and C++ sources under the project's `Assets` directory. The project module is named `UserScripts`. The editor generates its CMake project in `CMakeLists.txt` at the project root, with the IDE presets in `CMakeUserPresets.json` beside it (see [building from your IDE](#building-from-your-ide)), builds under `.Cache/NativeScripts/<configuration>/build`, and loads versioned copies from `.Cache/NativeScripts/<configuration>/active`, where `<configuration>` is the build configuration of the editor (for example `DebugFast` or `Release`). Each configuration keeps its own build, so an editor of another configuration finds its last build and compiles only what changed since then. A Player loads the build of its own configuration. Generated CMake content is owned by the generator and is overwritten when its inputs change. Save every source as UTF-8: the module and a Player built through the SDK read their sources as UTF-8 and store string literals as UTF-8 on any system code page.
 
 ```text title="A project's native script layout"
 MyGame/
@@ -22,13 +22,45 @@ MyGame/
       EnemyHealth.h
       DamageSystem.h
       DamageSystem.cpp
-    CMakeLists.txt                 # generated
+  CMakeLists.txt                  # generated
+  CMakeUserPresets.json           # generated: the IDE presets of the editor's build
   .Cache/NativeScripts/
-    build/                        # generated build and cache record
-    active/                       # loaded module copies
+    DebugFast/                    # one folder for each build configuration
+      build/                      # generated build and cache record
+      active/                     # loaded module copies
+        1a2b3c4d/                 # one folder for each build
+          UserScripts_1a2b3c4d.dll
+          UserScripts.pdb         # the debug data of this build
+        UserScripts.stamp         # names the newest build
+    Release/
+      build/
+      active/
 ```
 
-Packages declare their own native modules. Each package module has a separate generated project, build directory, and active directory in its writable derived cache. An Editor-kind module also links the EditorSDK. See the [package data model](../packages/package-data-model.mdx) for module declarations and source ownership.
+Each build of a module loads from a folder of its own under `active`, with its debug data beside the module (`UserScripts.pdb` on Windows). The module names its debug data by file name only. No later build writes the files of a folder: each build has its own image and its own debug data. An export ships the debug data of the module that it ships. After each load, the editor deletes the build folders that are not loaded, not in the build record, and not the newest build. On Windows, a folder whose module is still loaded stays whole.
+
+You can delete the folder of a configuration when no editor or Player has the project open. The editor of that configuration builds the modules again on the next open.
+
+Packages have their own native modules. Each package module has a separate generated project, build directory, and active directory for each build configuration in its writable derived cache. An Editor-kind module also links the EditorSDK. See the [package data model](../packages/package-data-model.mdx) for module declarations and source ownership.
+
+## Using the headers of another module
+
+The project's module includes the public headers of every enabled package that has runtime C++ sources. A package's C++ module includes the public headers of the packages in its `dependencies`, and of their dependencies. An include path starts at a public include folder of the package:
+
+```cpp title="Assets/Scripts/WaveRider.cpp"
+#include "Ocean/Wave.h" // Packages/ocean/Native/Include/Ocean/Wave.h
+```
+
+The package decides which folders are public. By default, the public include folder is the `Include` folder directly under the module root. [C++ headers that other modules include](../packages/package-data-model.mdx#c-headers-that-other-modules-include) gives the `publicInclude` key, the folder layout, and the message of a build that includes a header that is not public. The code of the package includes its own public headers by the same path.
+
+The modules do not link to each other. A module can use the types, constants, templates, inline functions, and components that the headers declare. It cannot call a function that is defined in a `.cpp` file of the other module.
+
+- An edit of a header of a package rebuilds the package module and every module that includes its public headers. All headers under the module root of the package are sources of the other modules, so an edit of a private header that a public header includes also rebuilds them.
+- An edit of a `.cpp` file of a package rebuilds and reloads the package module only.
+- A module does not load its new build while a module that it includes did not load its new build: the build failed, or the load refused it. It keeps its last loaded image, and the Log panel names the module that did not load: `Native module 'UserScripts' did not load its new build: module 'Ocean' of package 'ocean', which it includes, failed to build.` Fix the errors of that module, and both modules load together.
+- When the module that includes the headers fails its build, the package module still loads its new build. The other module keeps its last image, which was built against the older headers, until it builds. Its code can read the types that the modules share with the old layout. The Log panel shows a warning that names both modules, also when the package module loaded its new build in an earlier build or at the end of Play mode. Fix the errors before you enter Play mode.
+- An inline function with a `static` variable has one copy in each module. Two modules that call it use two different variables.
+- The project's own headers come first on the include path. A project header with the same path as a package header hides the package header.
 
 ## Your first component
 
@@ -51,7 +83,7 @@ The scanner does not run the preprocessor. It skips the lines of an `#if 0` bran
 
 ### Marker comments
 
-A component the component scanner registers takes marker comments that change how the editor and the build treat it: the engine's own components, and a component a game declares in a header as `struct EnemyHealth : ECS::ComponentBase` (`GameSDK/Component.h`). A marker is a `//` line comment. A struct marker sits on the line of the `struct` or in the comment lines directly above it. A field marker sits on the field's line or directly above it. Text after the marker is free.
+A component the component scanner registers takes marker comments that change how the editor and the build treat it: the engine's own components, and a component a game declares in a header as `struct EnemyHealth : ECS::ComponentBase` (`GameSDK/Component.h`). A marker is a `//` line comment that starts with the marker; one comment can hold several markers (`// [DoNotSerialize] @ge-readonly`). A comment that starts with other text is prose, and a marker word in it has no effect. Markers are lower case: `// @GE-hidden` is prose. A documentation comment (`///`, `///<`, `//!`, `//!<`) carries no marker: a marker in it has no effect, and the scan prints a warning. A struct marker sits on the line of the `struct` or in the comment lines directly above it. A field marker sits on the field's line or directly above it. Text after the marker is free, but a marker word in it also counts.
 
 ```cpp title="Component and field markers"
 #include <GameSDK/Component.h>
@@ -68,7 +100,7 @@ struct SpawnHint : ECS::ComponentBase {
 
 | Marker | On | Effect |
 |---|---|---|
-| `@ge-no-add` | struct | The component registers, loads and saves as usual but stays out of the Add Component menu. Use it for a component a tool or a system adds, where a hand-added one would be wrong. |
+| `@ge-no-add` | struct | The component registers, loads and saves as usual but stays out of the Add Component menu. Use it for a component a tool or a system adds, where a hand-added one would be wrong. A struct that a field of another component holds, as one value or as an array, is never offered in the menu, needs no marker, and the editor log counts such structs after each build. When a game needs both, hold an `ECS::EntityHandle` to a template entity instead of the copy, or register the held type with `GE_REGISTER_COMPONENT` (Explicit registration, below) instead of inheriting `ECS::ComponentBase`. |
 | `@ge-editor-only` | struct | The component loads, saves and shows in the editor as usual. A game export removes its lines from every scene and prefab it ships, so the shipped scene has no trace of it. The entity stays, with its other components and its children. Use it for annotations only the editor reads. |
 | `[DoNotSerialize]` | struct or field | Never saved or loaded: runtime state rebuilt every session. On a field, only that field. |
 | `@ge-readonly Writer` | struct | The engine owns the component, and `Writer` (the text after the marker) is the system that writes it. Its C# mirror is read-only, and a script's `ComponentType<T>.Set` is refused with an error that names the writer. |
@@ -80,7 +112,20 @@ struct SpawnHint : ECS::ComponentBase {
 | `@ge-label Text` | field or enumerator | The words the inspector shows for the field's row or for the enumerator in a dropdown, in place of the name split into words (`RaysPerProbe` reads "Rays Per Probe"); the text may be quoted. On an enumerator, put it on the enumerator's line or on the line above. The scene file and the C# mirror keep the C++ name. A label on a `@ge-hidden` field is ignored, with a build warning. |
 | `@ge-range Min [Max]` | float field | The inspector clamps edits to the range; without `Max` the range is open above. |
 
-A field that refers to an asset is an `AssetRef<AssetType::...>` (`Components/AssetRef.h`), for example `AssetRef<AssetType::Audio> Sound;`. The inspector shows an asset picker for that asset type, and a scene saves the asset's GUID. The scanner skips a component that has a pointer, a reference, a `std::` container or any other template type in a field, and the build output names the component and the field.
+A field that refers to an asset is an `AssetRef<AssetType::...>` (`Components/AssetRef.h`), for example `AssetRef<AssetType::Audio> Sound;`. The inspector shows an asset picker for that asset type, and a scene saves the asset's GUID.
+
+A field that holds a point in the world, far from the origin, is a `Mathematics::WorldPosition` (`Mathematics/WorldPosition.h`): three doubles in meters. In a C# component, use `GameEngine.Scripting.WorldPosition`. The inspector shows one number row for each axis, a scene saves the field as `(x, y, z)`, and the editor's debug port reads and writes it as `[x, y, z]`. Each form keeps every digit of the double, so a point 300 km out loads back at the same position.
+
+The scanner skips a component that has a pointer, a reference, a `std::` container or any other template type in a field, and the build output names the component and the field.
+
+A fixed-size array field saves as one line, with every element in order inside square brackets. Each element has the form that one field of its type has: a number, `true` or `false`, a vector or a color in parentheses.
+
+```text title="Array fields in a .scene file"
+EnemyPatrol.Weights = [0.5, 1, 1, 2]
+EnemyPatrol.Waypoints = [(0, 0, 4), (6, 0, 4), (6, 0, -2)]
+```
+
+A load reads the line only when it has the same number of elements as the array and every element reads as the array's type. When the number is different, or an element does not read as its type, the load report names the line and the two numbers or the position of the element, the field keeps its default, and the next save writes the line back as it is in the file. An array of asset references saves one line for each element that is set (`SpawnPool0 = [path="..." guid="..."]`), and an array of a reflected struct saves one line for each field of each element that is not at its default (`Rules1.Height = 2`). A component whose fields are all at values that save no line saves its name alone, so a load adds it with its defaults. A field of a type that has no form in a scene file is not saved: the first time the program writes the component, the log shows one warning that names the field.
 
 ### Explicit registration
 
@@ -137,6 +182,17 @@ The API, its contract and how the editor and the Player deliver input are in [Th
 
 The native script manager watches source changes and rebuilds the affected module. Build output and errors are reported through the editor's log. It validates the candidate module's ABI and toolchain fingerprint before accepting it. A failed build is not a successful reload: read the diagnostic before continuing.
 
+These files are watched:
+
+- Under the project's `Assets` folder and under the root of each package C++ module: every `.cpp`, `.cc`, `.cxx`, `.c`, `.h`, `.hpp`, `.hxx` and `.hh` file.
+- Under the root of each module that a module includes: every header. An edit of one of these headers rebuilds both modules. See [using the headers of another module](#using-the-headers-of-another-module).
+- Files and folders that the asset ignore rules skip are not watched. These include names that start with a dot (such as `.Cache`), build trees, and the folders and the file extensions that the root's `.assetignore` names.
+- `Source/main.*` and `Source/PlayerApplication.*` directly under the module's root are not watched. These are the Player's own sources: they compile into the Player, never into the module.
+
+The module's build skips the same files.
+
+A header that a module includes by a relative path out of these folders is not watched, and an edit of it does not rebuild the module. Include the headers of a package by their path from a public include folder of the package.
+
 Build duration depends on the source and toolchain. Component data restoration and module replacement have failure paths. Keep authored scenes saved rather than relying on a reload to preserve every live change.
 
 ### Play mode
@@ -155,13 +211,52 @@ Export from the editor's [game publishing workflow](../publishing/game-publishin
 
 The native gameplay module and the Player application have distinct source ownership. See [Desktop Player source ownership](../publishing/desktop-player-source-ownership.mdx) before adding a custom application entry point.
 
-## IDE integration
+## Building from your IDE
 
-The generated CMake project carries the SDK include directories, import libraries, and compile definitions. Engine-driven configuration passes the current `GAMEENGINE_SDK_DIR`. The generated file's baked path is a last-known-good IDE default. Let the editor regenerate the project after changing engine installations.
+Build in your IDE is the editor's build. The editor writes two files at the project root:
+
+| File | What it holds |
+|---|---|
+| `CMakeLists.txt` | The CMake project of the module: its sources and headers, the SDK include directories, import libraries, and compile definitions. |
+| `CMakeUserPresets.json` | One configure preset and one build preset, both named `editor`. They name the editor's own build tree (`.Cache/NativeScripts/<configuration>/build/ninja`), the Ninja generator, the build type of the editor's module build, the SDK, and the make program that takes turns with the editor. On Windows, the configure preset also holds the compiler environment of the editor, so the IDE compiles with the editor's compiler. |
+
+When the project has C++ sources under `Assets`, the editor checks `CMakeLists.txt` at each project open and each build. The editor checks `CMakeUserPresets.json` once at each project open, also when the project has no C++ sources. It writes a file only when the file is missing or its text differs from the text that the editor makes for the project at that check. It also writes `.Cache/NativeScripts/CMakeUserPresets.json.written`, which records what it wrote last. Each write goes to a temporary file beside its target (`<file>.<id>.tmp`), which then replaces the target. A crash can leave that temporary file behind, and the next write of the same file removes it first. Only a temporary file of that file's own name goes: a temporary file of a longer name that ends in it stays.
+
+Both root files hold paths of this computer. Keep them out of version control. For a project in git, add these lines to the `.gitignore` file at the project root. The leading `/` matches the files at the project root only.
+
+```text title=".gitignore at the project root"
+/CMakeLists.txt
+/CMakeUserPresets.json
+```
+
+If git already tracks either file, run `git rm --cached --ignore-unmatch CMakeLists.txt CMakeUserPresets.json` once at the project root.
+
+:::steps
+
+1. In the editor, select **Open In IDE** on a C++ source. The IDE opens the project root as a folder. You can also open the project root yourself.
+2. In the IDE, select the `editor` preset. Visual Studio, VS Code with its CMake extension, and CLion read CMake presets.
+3. Build. The running editor loads the result.
+
+:::
+
+What Build in the IDE does:
+
+- The IDE builds the tree that the editor builds and loads. No second build tree exists.
+- The IDE and the editor take turns. A build that starts while another build of the project runs shows `Another build of this project is running. This build starts when it ends.` and waits. On Windows, a configure that an IDE starts waits in the same way. On macOS and Linux, a configure that an IDE starts does not wait for a build: start it while no build of the project runs.
+- A save in the IDE starts the editor's build too. The editor's build waits for the IDE's build, finds no work left, and loads the module that the IDE built. When the editor is closed, the next project open loads what the IDE built, with no compile.
+- The component scanner is a step of the build. A component or a system that you add in a header registers whether the IDE or the editor builds.
+- A configure that does not come through the presets stops with `Build this project through the generated presets (CMakeUserPresets.json). This build did not start through them, so it cannot take turns with the editor.` A preset of your own builds another tree, which the editor does not load.
+- Both generated files carry the editor's marker: the first line of `CMakeLists.txt`, which starts with `# AUTO-GENERATED by NativeScripting UserProjectGenerator`, and an entry in the `vendor` object of `CMakeUserPresets.json`. A file of the same name without the marker is a file that you wrote, and the editor never replaces it. For a presets file without the marker, the Log names the file and the fix: move that file to another folder, and the editor writes its own at the next project open. When you edit the editor's presets file, the editor keeps it, and the Log says so. Delete the file to get the editor's presets again.
+- A project that must keep a `CMakeLists.txt` of its own at its root cannot build a native module until that file is moved. The build stops with a message that names the file: move that file to another folder, then build again.
+- Editors of two build configurations that open one project share the presets file. The editor that opened the project last names its build tree.
+- The presets need Ninja. Without Ninja, the editor builds with the default generator, writes no presets, and the Log says `Install Ninja (it comes with the CMake tools of Visual Studio) to build this project from an IDE.`
+
+The generated file's baked `GAMEENGINE_SDK_DIR` is a last-known-good default. The editor passes the current SDK on each configure that it starts. Let the editor write the files again after you change the engine installation.
 
 ## When things go wrong
 
 - **No native scripting:** check that the staged SDK manifest is present beside the editor and that the build log reports a usable toolchain.
 - **A component does not register:** put its tagged declaration in a header, or use explicit registration with the field list.
 - **A module is refused:** rebuild it against the matching engine and configuration. An ABI or fingerprint mismatch is not bypassed.
-- **A build fails:** inspect the compiler output under `.Cache/NativeScripts/build` and the editor log.
+- **Text outside ASCII shows wrong, or the build log shows warning C4828:** the source is saved in another encoding. Save it as UTF-8 and rebuild.
+- **A build fails:** inspect the compiler output under `.Cache/NativeScripts/<configuration>/build` and the editor log.

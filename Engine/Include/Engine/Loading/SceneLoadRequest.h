@@ -41,7 +41,8 @@ struct SceneLoadRequest
     SceneRevealPolicy Reveal = SceneRevealPolicy::AtReady;
     /// True: the loader pauses the primary world's cameras (Camera::WorldDrawingPaused) at the next frame boundary.
     /// It clears its own pauses at Failed, at Cancelled unless the newer load has the switch, and when the content is
-    /// ready, then waits for SceneLoader::kReadyFramesAfterResume ready frames. Keep an opaque cover up until Revealed.
+    /// ready. Then the world draws unseen until Revealed. The load is ready after kReadyFramesAfterResume ready frames,
+    /// or with one Error at kMaxSecondsToReadyAfterResume. The caller keeps no cover of its own to hide the world.
     bool PauseWorldDrawing = false;
 };
 } // namespace GameEngine

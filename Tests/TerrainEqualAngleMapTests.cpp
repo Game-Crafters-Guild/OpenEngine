@@ -1,16 +1,19 @@
 // The GPU equal-angle map (CBT_EqualAngleTexel) against the CPU map (PageStreaming::EqualAngleFaceCoordinate),
-// and the planet page point (CBT_PlanetPagePoint) through the page walk. The GLSL blocks compile here as C++
+// the planet page point (CBT_PlanetPagePoint) through the page walk, and the planar page point (CBT_PlanarPagePoint)
+// against the CPU lattice point (TerrainECS::PagePointAtCoordinate). The GLSL blocks compile here as C++
 // (ExtractShaderBlock.cmake, GlslShim.h) with contraction off, so the CPU runs the GPU's fp32 operations.
 
 #include <gtest/gtest.h>
 
 #include "GlslShim.h"
+#include "TerrainECS/PagedHeightSampler.h"
 #include "TerrainECS/PageTable.h"
 #include "Mathematics/CubeFaces.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "PageStreaming/PageTableEntry.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <random>
@@ -35,7 +38,6 @@ using GameEngine::GlslShim::clamp;
 using GameEngine::GlslShim::floor;
 using GameEngine::GlslShim::min;
 using GameEngine::GlslShim::uint;
-using std::fma;
 using std::ldexp;
 #include "PageResolveTypesExtracted.h"
 
@@ -247,6 +249,59 @@ TEST(PlanetPagePoint, AnInteriorPointIsItsFaceAndTheCpuMapTexelsAlongTheFaceAxes
     }
 }
 
+// The planar page point of the exact numerators is the CPU's lattice point of the exact coordinate, 300 km and
+// 600 km from the corner of a field of one sample a meter. There the 32-bit coordinate of CBT_PagePointAtUV is
+// off by up to 1/32 of a texel (31 mm).
+TEST(PlanarPagePoint, TheNumeratorPointIsTheCpuPointOfTheExactCoordinate)
+{
+    constexpr uint32_t kSamples = (1u << 20) + 1u;
+    constexpr double kFractionBound = 1.0 / 8388608.0; // 2^-23 of a texel
+    std::mt19937_64 random(0x9A6Eull);
+    uint32_t compared = 0;
+    for (const uint32_t numSubdiv : {30u, 36u, 40u})
+    {
+        const int64_t scale = int64_t(1) << numSubdiv;
+        for (const double fromCornerM : {300000.0, 600000.0})
+        {
+            const int64_t first = static_cast<int64_t>(fromCornerM / (kSamples - 1u) * static_cast<double>(scale));
+            for (uint32_t i = 0; i < 1024u; ++i)
+            {
+                const int64_t numU = first + static_cast<int64_t>(random() % static_cast<uint64_t>(scale >> 8));
+                const int64_t numV = scale - numU;
+                const double coordinateX =
+                    std::ldexp(static_cast<double>(numU), -static_cast<int>(numSubdiv)) * (kSamples - 1u);
+                const double coordinateZ =
+                    std::ldexp(static_cast<double>(numV), -static_cast<int>(numSubdiv)) * (kSamples - 1u);
+                const GameEngine::TerrainECS::PagePoint cpu =
+                    GameEngine::TerrainECS::PagePointAtCoordinate(coordinateX, coordinateZ, kSamples, kSamples);
+                const Shader::CBTPagePoint gpu = Shader::CBT_PlanarPagePoint(numU, numV, numSubdiv, kSamples, kSamples);
+                ASSERT_EQ(gpu.Face, 0u);
+                ASSERT_EQ(gpu.TexelX, cpu.TexelX) << "numSubdiv " << numSubdiv << " numU " << numU;
+                ASSERT_EQ(gpu.TexelZ, cpu.TexelZ) << "numSubdiv " << numSubdiv << " numV " << numV;
+                EXPECT_LE(std::abs(double(gpu.FractionX) - double(cpu.FractionX)), kFractionBound);
+                EXPECT_LE(std::abs(double(gpu.FractionZ) - double(cpu.FractionZ)), kFractionBound);
+                ++compared;
+            }
+        }
+    }
+    EXPECT_EQ(compared, 3u * 2u * 1024u);
+}
+
+// The terrain's far edge (numerator 2^numSubdiv) is the last sample with fraction 0.
+TEST(PlanarPagePoint, TheFarEdgeIsTheLastSample)
+{
+    constexpr uint32_t kSamples = 4097u;
+    for (const uint32_t numSubdiv : {0u, 12u, 40u})
+    {
+        const int64_t scale = int64_t(1) << numSubdiv;
+        const Shader::CBTPagePoint point = Shader::CBT_PlanarPagePoint(scale, 0, numSubdiv, kSamples, kSamples);
+        EXPECT_EQ(point.TexelX, kSamples - 1u);
+        EXPECT_EQ(point.FractionX, 0.0f);
+        EXPECT_EQ(point.TexelZ, 0u);
+        EXPECT_EQ(point.FractionZ, 0.0f);
+    }
+}
+
 TEST(EqualAngleMap, TheFaceEdgesAndCenterAreExact)
 {
     for (uint32_t samples : kFaceSamples)
@@ -262,4 +317,46 @@ TEST(EqualAngleMap, TheFaceEdgesAndCenterAreExact)
             EXPECT_EQ(high.Fraction, 0.0f);
             EXPECT_EQ(static_cast<double>(center.Texel) + center.Fraction, 0.5 * (samples - 1u));
         }
+}
+
+namespace
+{
+// The GLSL exact product against one fused multiply-add, which is what the CPU decode uses.
+void ExpectProductIsTheFusedProduct(float a, float b)
+{
+    const Shader::CBTDf product = Shader::CBT_DfTwoProd(a, b);
+    const float high = a * b;
+    const float low = std::fmaf(a, b, -high);
+    EXPECT_EQ(std::bit_cast<uint32_t>(product.Hi), std::bit_cast<uint32_t>(high)) << a << " * " << b;
+    EXPECT_EQ(std::bit_cast<uint32_t>(product.Lo), std::bit_cast<uint32_t>(low)) << a << " * " << b;
+}
+} // namespace
+
+// The GPU decode must equal the CPU decode bit for bit, and GLSL does not promise that fma() is
+// one fused operation. This pins the product on every machine, over the ranges the deep decode uses.
+TEST(DeepDecodeProduct, TheGlslProductIsTheFusedProductBitForBit)
+{
+    std::mt19937_64 random(0x5EEDull);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+    std::uniform_int_distribution<int64_t> numerator(-(int64_t(1) << 50), int64_t(1) << 50);
+    constexpr float kPlanetRadius = 6.4e6f;
+    constexpr float kCubicCoefficients[] = {0.02328246831893921f, -0.07874228805303574f, 0.14697904884815216f,
+                                            -0.27312028408050537f};
+    for (uint32_t i = 0; i < 20000u; ++i)
+    {
+        const float a = unit(random);
+        const float b = unit(random);
+        ExpectProductIsTheFusedProduct(a, b);
+        ExpectProductIsTheFusedProduct(a, b * kPlanetRadius);
+        ExpectProductIsTheFusedProduct(static_cast<float>(numerator(random)), std::ldexp(1.0f, -50));
+        ExpectProductIsTheFusedProduct(static_cast<float>(numerator(random)), a);
+        for (const float coefficient : kCubicCoefficients)
+            ExpectProductIsTheFusedProduct(a * a, coefficient);
+    }
+    for (const float sign : {1.0f, -1.0f})
+    {
+        ExpectProductIsTheFusedProduct(0.0f * sign, 1.5f);
+        ExpectProductIsTheFusedProduct(1.5f, 0.0f * sign);
+        ExpectProductIsTheFusedProduct(sign, kPlanetRadius);
+    }
 }

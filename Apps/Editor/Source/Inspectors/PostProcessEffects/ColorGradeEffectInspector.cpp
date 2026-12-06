@@ -16,16 +16,17 @@
 #include "UI/Controls/TextField.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
+#include "Types/Color.h"
 #include "Types/ColorUtils.h"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace GameEngine
@@ -49,12 +50,12 @@ struct Offset3
 // magnitude of one before saturation is applied. The selected hue therefore
 // raises at least one channel while lowering its complements, leaving the
 // separate Y/lightness control responsible for the common channel offset.
-void OffsetToHueSat(const float32 offset[3], float& hue, float& sat)
+void OffsetToHueSat(const Offset3& o, float& hue, float& sat)
 {
-    const float mean = (offset[0] + offset[1] + offset[2]) / 3.0f;
-    const float r = offset[0] - mean;
-    const float g = offset[1] - mean;
-    const float b = offset[2] - mean;
+    const float mean = (o.R + o.G + o.B) / 3.0f;
+    const float r = o.R - mean;
+    const float g = o.G - mean;
+    const float b = o.B - mean;
     const float peak = std::max({std::abs(r), std::abs(g), std::abs(b)});
     sat = Math::Clamp01(peak);
     if (peak <= 1e-6f)
@@ -94,12 +95,6 @@ void HueSatToOffset(float hue, float sat, float& or_, float& og, float& ob)
     ob = b * scale;
 }
 
-void OffsetToHueSat(const Offset3& o, float& hue, float& sat)
-{
-    const float32 a[3] = {o.R, o.G, o.B};
-    OffsetToHueSat(a, hue, sat);
-}
-
 Offset3 HueSatToOffset3(float hue, float sat)
 {
     Offset3 o;
@@ -107,13 +102,8 @@ Offset3 HueSatToOffset3(float hue, float sat)
     return o;
 }
 
-float ClampUnit(float v)
-{
-    return Math::Clamp01(v);
-}
-
-// Hex remains a conventional value-1 tint view of the balanced wheel vector.
-std::array<float, 3> OffsetToTint(const Offset3& o)
+// Hex is a conventional value-1 tint view of the balanced wheel vector.
+ColorSRGB OffsetToTint(const Offset3& o)
 {
     float hue = 0.0f;
     float sat = 0.0f;
@@ -129,49 +119,28 @@ std::array<float, 3> OffsetToTint(const Offset3& o)
 Offset3 TintToOffset(float r, float g, float b)
 {
     float h = 0.0f, s = 0.0f, v = 0.0f;
-    ColorUtils::RgbToHsv(ClampUnit(r), ClampUnit(g), ClampUnit(b), h, s, v);
+    ColorUtils::RgbToHsv(Math::Clamp01(r), Math::Clamp01(g), Math::Clamp01(b), h, s, v);
     return HueSatToOffset3(h, s);
 }
 
-std::string TintToHex(const std::array<float, 3>& tint)
+std::string TintToHex(const ColorSRGB& tint)
 {
-    auto to255 = [](float c) { return static_cast<int>(std::lround(ClampUnit(c) * 255.0f)); };
-    char buf[8];
-    std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", to255(tint[0]), to255(tint[1]), to255(tint[2]));
-    return buf;
+    auto to255 = [](float c) { return static_cast<std::uint32_t>(std::lround(Math::Clamp01(c) * 255.0f)); };
+    const std::uint32_t rgb = (to255(tint.r) << 16) | (to255(tint.g) << 8) | to255(tint.b);
+    return ColorUtils::FormatHexColor(rgb, ColorUtils::HexColorForm::Rgb);
 }
 
+// The field takes "#RRGGBB" or "RRGGBB" and ignores white space anywhere in the text.
 bool HexToTint(const std::string& text, float& r, float& g, float& b)
 {
-    std::string h;
-    for (char c : text)
-    {
-        if (!std::isspace(static_cast<unsigned char>(c)))
-            h.push_back(c);
-    }
-    if (!h.empty() && h[0] == '#')
-        h.erase(h.begin());
-    if (h.size() != 6)
+    std::string compact = text;
+    std::erase_if(compact, [](unsigned char c) { return std::isspace(c) != 0; });
+    const std::optional<std::uint32_t> argb = ColorUtils::ParseHexColor(compact, ColorUtils::HexColorForm::Rgb);
+    if (!argb)
         return false;
-
-    auto nibble = [](char c) -> int
-    {
-        if (c >= '0' && c <= '9') return c - '0';
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        return -1;
-    };
-
-    int n[6];
-    for (int i = 0; i < 6; ++i)
-    {
-        n[i] = nibble(h[static_cast<std::size_t>(i)]);
-        if (n[i] < 0)
-            return false;
-    }
-    r = static_cast<float>(n[0] * 16 + n[1]) / 255.0f;
-    g = static_cast<float>(n[2] * 16 + n[3]) / 255.0f;
-    b = static_cast<float>(n[4] * 16 + n[5]) / 255.0f;
+    r = static_cast<float>((*argb >> 16) & 0xFFu) / 255.0f;
+    g = static_cast<float>((*argb >> 8) & 0xFFu) / 255.0f;
+    b = static_cast<float>(*argb & 0xFFu) / 255.0f;
     return true;
 }
 
@@ -212,6 +181,7 @@ constexpr float kValueSliderMinWidthPx = 44.0f;
 // Y remains available through the Lightness slider directly above the row.
 constexpr float kYFieldMinInspectorWidthPx = 400.0f;
 
+using ReadColorFn = std::function<Offset3(const G&)>;
 using ApplyColorFn = std::function<void(G&, float, float, float)>;
 using ApplyLightnessFn = std::function<void(G&, float)>;
 
@@ -303,8 +273,8 @@ ChannelControl AddChannelField(UIElement* row, const char* letter, float initial
 // hex field all read/write the same band offset and stay in sync; a wheel drag
 // or a field edit is one coalesced undo entry.
 void BuildColorGradeBand(UIElement* parent, const char* title,
-                         const float32 offset[3], float lightness,
-                         ApplyColorFn applyColor, ApplyLightnessFn applyLightness,
+                         const G& grade, float lightness,
+                         ReadColorFn readColor, ApplyColorFn applyColor, ApplyLightnessFn applyLightness,
                          ECS::World* w, ECS::EntityHandle e,
                          Editor::EditorChangeNotifications* n, Editor::UndoRedoService* undo,
                          std::string colorEditName, std::string lightnessEditName)
@@ -312,6 +282,7 @@ void BuildColorGradeBand(UIElement* parent, const char* title,
     using namespace InspectorDrag;
 
     auto sync = std::make_shared<BandSync>();
+    const Offset3 initialOffset = readColor(grade);
 
     // One coalesced-undo lifecycle for the band color, shared by the wheel and the
     // numeric fields (only one gesture is ever live at a time). First preview begins
@@ -319,8 +290,9 @@ void BuildColorGradeBand(UIElement* parent, const char* title,
     auto colorHandlers = MakeComponentInteractiveHandlers<G, Offset3>(
         w, e, n, undo, colorEditName,
         [applyColor](G& u, Offset3 o) { applyColor(u, o.R, o.G, o.B); }, {});
-    std::function<void(Offset3)> colorPreview = std::move(colorHandlers.first);
-    std::function<void(Offset3)> colorCommit = std::move(colorHandlers.second);
+    std::function<void(Offset3)> colorPreview = std::move(colorHandlers.Preview);
+    std::function<void(Offset3)> colorCommit = std::move(colorHandlers.Commit);
+    std::function<void()> colorCancel = std::move(colorHandlers.Cancel);
 
     // Push helpers write controls WITHOUT firing their callbacks (SetHue/Saturation
     // and SetValueWithoutNotify are silent), so cross-control sync never recurses.
@@ -388,7 +360,7 @@ void BuildColorGradeBand(UIElement* parent, const char* title,
         .Set(Style::AlignSelf, AlignItems::Center);
     {
         float h0 = 0.0f, s0 = 0.0f;
-        OffsetToHueSat(offset, h0, s0);
+        OffsetToHueSat(initialOffset, h0, s0);
         wheel->SetHue(h0);
         wheel->SetSaturation(s0);
     }
@@ -399,8 +371,8 @@ void BuildColorGradeBand(UIElement* parent, const char* title,
     auto lightHandlers = MakeComponentInteractiveHandlers<G, float>(
         w, e, n, undo, lightnessEditName,
         [applyLightness](G& u, float v) { applyLightness(u, std::clamp(v, -1.0f, 1.0f)); }, {});
-    std::function<void(float)> lightPreview = std::move(lightHandlers.first);
-    std::function<void(float)> lightCommit = std::move(lightHandlers.second);
+    std::function<void(float)> lightPreview = std::move(lightHandlers.Preview);
+    std::function<void(float)> lightCommit = std::move(lightHandlers.Commit);
 
     auto valueRow = std::make_unique<UIElement>();
     valueRow->Style()
@@ -449,7 +421,6 @@ void BuildColorGradeBand(UIElement* parent, const char* title,
         .Set(Style::Display, DisplayMode::Flex)
         .Set(Style::FlexDir, FlexDirection::Row)
         .Set(Style::Gap, StyleLength::Px(kFieldGapPx));
-    const Offset3 initialOffset{offset[0], offset[1], offset[2]};
     const ChannelControl yControl = AddChannelField(rgbRow.get(), "Y", lightness, kYTooltip);
     const ChannelControl rControl = AddChannelField(rgbRow.get(), "R", initialOffset.R, kRgbTooltip);
     const ChannelControl gControl = AddChannelField(rgbRow.get(), "G", initialOffset.G, kRgbTooltip);
@@ -500,6 +471,15 @@ void BuildColorGradeBand(UIElement* parent, const char* title,
     {
         const Offset3 o = HueSatToOffset3(sync->Wheel->GetHue(), sync->Wheel->GetSaturation());
         colorCommit(o);
+    });
+    // Wheel cancel: the edit puts back the component from before the press and records no undo step;
+    // every control of the band then shows what the component stores. Without an undo service, Cancel is empty.
+    sync->Wheel->SetOnCancel([colorCancel, syncAll, readColor, w, e]()
+    {
+        if (colorCancel)
+            colorCancel();
+        if (const G* grade = w->GetComponent<G>(e))
+            syncAll(readColor(*grade));
     });
 
     // RGB field edit: preview while typing (move the puck + hex, leave the edited
@@ -661,15 +641,18 @@ void RegisterColorGradeEffectInspector()
         UIElement* bandRowRaw = bandRow.get();
         ctx.Parent->AddChild(std::move(bandRow));
 
-        BuildColorGradeBand(bandRowRaw, "Shadows", effect->ShadowsColor, effect->ShadowsLightness,
+        BuildColorGradeBand(bandRowRaw, "Shadows", *effect, effect->ShadowsLightness,
+            [](const G& u) { return Offset3{u.ShadowsColor[0], u.ShadowsColor[1], u.ShadowsColor[2]}; },
             [](G& u, float r, float g, float b) { u.ShadowsColor[0] = r; u.ShadowsColor[1] = g; u.ShadowsColor[2] = b; },
             [](G& u, float v) { u.ShadowsLightness = v; },
             w, e, n, undo, "Change Shadows Color", "Change Shadows Lightness");
-        BuildColorGradeBand(bandRowRaw, "Midtones", effect->MidtonesColor, effect->MidtonesLightness,
+        BuildColorGradeBand(bandRowRaw, "Midtones", *effect, effect->MidtonesLightness,
+            [](const G& u) { return Offset3{u.MidtonesColor[0], u.MidtonesColor[1], u.MidtonesColor[2]}; },
             [](G& u, float r, float g, float b) { u.MidtonesColor[0] = r; u.MidtonesColor[1] = g; u.MidtonesColor[2] = b; },
             [](G& u, float v) { u.MidtonesLightness = v; },
             w, e, n, undo, "Change Midtones Color", "Change Midtones Lightness");
-        BuildColorGradeBand(bandRowRaw, "Highlights", effect->HighlightsColor, effect->HighlightsLightness,
+        BuildColorGradeBand(bandRowRaw, "Highlights", *effect, effect->HighlightsLightness,
+            [](const G& u) { return Offset3{u.HighlightsColor[0], u.HighlightsColor[1], u.HighlightsColor[2]}; },
             [](G& u, float r, float g, float b) { u.HighlightsColor[0] = r; u.HighlightsColor[1] = g; u.HighlightsColor[2] = b; },
             [](G& u, float v) { u.HighlightsLightness = v; },
             w, e, n, undo, "Change Highlights Color", "Change Highlights Lightness");
@@ -678,23 +661,22 @@ void RegisterColorGradeEffectInspector()
         AddComponentFloatRowWithDrag<G>(ctx.Parent, "Contrast", effect->Contrast,
             w, e, n, undo, "Change Color Grade Contrast",
             [](G& u, float v) { u.Contrast = std::max(v, 0.0f); },
-            1.0f, "Global contrast about mid-grey in log space (1 = no change).", {}, 0.0f, 4.0f);
+            1.0f, "Global contrast about mid-gray in log space (1 = no change).", {}, 0.0f, 4.0f);
         AddComponentFloatRowWithDrag<G>(ctx.Parent, "Saturation", effect->Saturation,
             w, e, n, undo, "Change Color Grade Saturation",
             [](G& u, float v) { u.Saturation = std::max(v, 0.0f); },
             1.0f, "Global saturation (1 = source, 0 = grayscale).", {}, 0.0f, 4.0f);
 
-        // Zero-centered global sliders (URP ColorAdjustments/WhiteBalance model):
-        // hue shift closes the grade chain; temperature/tint resolve to von Kries
-        // LMS gains applied before the corrector.
+        // Zero-centered global sliders: hue shift closes the grade chain; temperature and tint
+        // resolve to one white balance matrix applied before the corrector.
         auto addCenteredSlider = [&](const char* label, float initial, float range,
                                      const char* editName, auto apply, const char* tooltip)
         {
             auto handlers = InspectorDrag::MakeComponentInteractiveHandlers<G, float>(
                 w, e, n, undo, editName, std::move(apply), {});
             const SliderWithFloatValueRow row = AddFloatSliderRow(ctx.Parent, label, initial, -range, range,
-                                                                  std::move(handlers.first),
-                                                                  std::move(handlers.second), tooltip);
+                                                                  std::move(handlers.Preview),
+                                                                  std::move(handlers.Commit), tooltip);
             row.Slider->SetCentered(true);
         };
         addCenteredSlider("Hue Shift", effect->HueShift, 180.0f, "Change Color Grade Hue Shift",
@@ -705,10 +687,10 @@ void RegisterColorGradeEffectInspector()
         wbTitle->Style().Set(Style::MarginTop, StyleLength::Px(kBandGapPx));
         addCenteredSlider("Temperature", effect->Temperature, 100.0f, "Change White Balance Temperature",
             [](G& u, float v) { u.Temperature = std::clamp(v, -100.0f, 100.0f); },
-            "Warms (+) or cools (-) the image toward the compensated white point.");
+            "Warms (+) or cools (-) the image. -100 removes the orange of a tungsten lamp, +100 the blue of skylight.");
         addCenteredSlider("Tint", effect->Tint, 100.0f, "Change White Balance Tint",
             [](G& u, float v) { u.Tint = std::clamp(v, -100.0f, 100.0f); },
-            "Compensates green (-) / magenta (+) along the axis orthogonal to temperature.");
+            "Pushes the image toward magenta (+) or green (-). With a cool Temperature, the magenta side stops early.");
 
         // Band ranges: where each tonal band lives on the encoded-log axis
         // (mid-grey ~0.41). Start <= end is enforced at write time by clamping
@@ -722,19 +704,19 @@ void RegisterColorGradeEffectInspector()
             auto handlers = InspectorDrag::MakeComponentInteractiveHandlers<G, float>(
                 w, e, n, undo, editName, std::move(apply), {});
             AddFloatSliderRow(ctx.Parent, label, initial, 0.0f, 1.0f,
-                              std::move(handlers.first), std::move(handlers.second), tooltip);
+                              std::move(handlers.Preview), std::move(handlers.Commit), tooltip);
         };
         addBandLimitSlider("Shadows Start", effect->ShadowsStart, "Change Shadows Start",
-            [](G& u, float v) { u.ShadowsStart = std::min(ClampUnit(v), u.ShadowsEnd); },
+            [](G& u, float v) { u.ShadowsStart = std::min(Math::Clamp01(v), u.ShadowsEnd); },
             "Encoded-log luminance where shadow weight starts fading (full weight below).");
         addBandLimitSlider("Shadows End", effect->ShadowsEnd, "Change Shadows End",
-            [](G& u, float v) { u.ShadowsEnd = std::max(ClampUnit(v), u.ShadowsStart); },
+            [](G& u, float v) { u.ShadowsEnd = std::max(Math::Clamp01(v), u.ShadowsStart); },
             "Encoded-log luminance where shadow weight reaches zero (midtones above).");
         addBandLimitSlider("Highlights Start", effect->HighlightsStart, "Change Highlights Start",
-            [](G& u, float v) { u.HighlightsStart = std::min(ClampUnit(v), u.HighlightsEnd); },
+            [](G& u, float v) { u.HighlightsStart = std::min(Math::Clamp01(v), u.HighlightsEnd); },
             "Encoded-log luminance where highlight weight starts rising (midtones below).");
         addBandLimitSlider("Highlights End", effect->HighlightsEnd, "Change Highlights End",
-            [](G& u, float v) { u.HighlightsEnd = std::max(ClampUnit(v), u.HighlightsStart); },
+            [](G& u, float v) { u.HighlightsEnd = std::max(Math::Clamp01(v), u.HighlightsStart); },
             "Encoded-log luminance where highlight weight reaches full strength.");
     };
 

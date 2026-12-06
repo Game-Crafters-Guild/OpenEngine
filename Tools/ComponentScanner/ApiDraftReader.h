@@ -3,8 +3,9 @@
 #include "ApiDraft.h"
 #include "ApiMarkerLines.h"
 
+#include "Types/FlatMap.h"
+
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -29,7 +30,7 @@ class ApiDraftReader
     std::vector<std::unique_ptr<ModuleDraft>> m_Modules;
     std::vector<ApiRefusal> m_Refusals;
     // The include path of the header that declares each script module, by module name.
-    std::map<std::string, std::string> m_ModuleIncludes;
+    FlatMap<std::string, std::string> m_ModuleIncludes;
 
     void Refuse(const std::string& file, int line, std::string problem, std::string fix);
     void Refuse(const HeaderSource& header, int line, const DeclarationProblem& problem);

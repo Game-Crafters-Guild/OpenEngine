@@ -50,16 +50,17 @@
 // earlier wave's failure.
 
 #include "JobSystem/ConcurrentQueue.h"
+#include "JobSystem/TaskTypes.h"
 #include "JobSystem/Types.h"
 #include "Logger/Logger.h"
 #include "Memory/FrameJoinedScope.h"
 
 #include <atomic>
 #include <cassert>
+#include <concepts>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 namespace JobSystem
@@ -164,6 +165,9 @@ class JobCounter
         virtual ~IJob() = default;
         virtual void Execute() = 0;
     };
+    // Every fork envelope is this base, the counter pointer and the closure (TaskSlabPool.h): a field here
+    // grows every envelope and sends the largest closures to the heap.
+    static_assert(sizeof(IJob) == sizeof(void*), "IJob holds its vtable pointer only");
 
     // Non-final: Run() wraps this in PooledEnvelope<Job<F>> (TaskSlabPool.h)
     // so the envelope allocates from the 128-byte slab freelist; the deleting
@@ -256,20 +260,9 @@ class JobCounter
     // queue no cache or slot takes is orphaned, and deleted once no holder
     // remains.
     //
-    // JobCount is the authoritative occupancy signal, maintained OUTSIDE the
-    // moodycamel queue: incremented by the producer BEFORE its enqueue (the
-    // F5 direction — over-count is the safe side; a producer whose enqueue
-    // FAILS un-counts its increment inside the same critical section and
-    // executes the envelope inline, see Run()), decremented by a consumer
-    // AFTER its successful dequeue. It exists because moodycamel's
-    // try_dequeue can fail spuriously while a committed element exists (the
-    // consumer-side overcommit race under concurrent consumers). The pool's
-    // own queues tolerate that via the workers' backstop re-poll; this
-    // queue's consumers stop at their first empty dequeue, so a spurious
-    // failure would end a visit early and strand its envelope forever (count
-    // never reaches zero, the waiter parks for good — observed live as an
-    // ECS sweep hang at 32 workers). RunOneTagged therefore retries until it either pops an
-    // envelope or can PROVE emptiness via JobCount == 0.
+    // JobCount: the jobs in the queue that no consumer has claimed. A Run
+    // raises it after its enqueue commits; a consumer claims a job by lowering
+    // it from above zero, and only then dequeues, so every claim has its job.
     struct TaggedJobs
     {
         // Two blocks to start with: the producer reuses the block ahead only when
@@ -295,11 +288,14 @@ class JobCounter
         static constexpr uint64 kOrphaned = uint64{1} << 63;
         static constexpr uint64 kHolderMask = ~kUserMask & ~kOrphaned;
         std::atomic<uint64> State{0};
-        // Visits published and not yet proven the queue empty, whichever
-        // counter occupies it. A Run the fork-task budget refuses publishes a
-        // visit only when this reads zero. Never reset on reuse: a pending
-        // visit drains the object for its next occupant too.
-        std::atomic<uint32> PendingVisits{0};
+        // Visits published and not yet proven the queue empty, whichever counter occupies it, one count for each
+        // lane (index: JobPriority). A refused Run publishes a visit only when its lane and the lanes dequeued before
+        // it count zero. Never reset on reuse: a pending visit drains the object for its next occupant too.
+        std::atomic<uint32> PendingVisits[kJobPriorityCount]{};
+        // The scheduling class of the thread that last called Run on the counter that uses this queue
+        // (Platform::GetCurrentThreadSchedulingClass). Run sets it before its enqueue, so a visit that dequeues a job
+        // reads that Run's class or a later one and runs the job at this class at least. It packs with PendingVisits.
+        std::atomic<int32> ForkSchedulingClass{0};
 
         ~TaggedJobs()
         {
@@ -386,34 +382,44 @@ class JobCounter
     // thread exit; thread_local state in JobCounter.cpp.
     struct ThreadTaggedJobs;
 
-    // Pops and executes ONE tagged envelope; returns false only when the
-    // queue is provably empty (JobCount == 0). Used by the pool-side visits
-    // and by participating waiters — the only two consumers of tagged tasks.
+#if GE_DEBUG_INSTRUMENTATION
+    // Debug-only test hooks of RunOneTagged, defined beside the pool's
+    // tagged-job hook (WorkStealingThreadPool.cpp): the call at
+    // TaggedJobPoint::ClaimedJob, and the count that
+    // WorkStealingThreadPool::GetFailedTakesOfClaimedJobsForTests reads.
+    static void AtClaimedJobForTests();
+    static void CountFailedTakeOfClaimedJobForTests();
+#endif
+
+    // Claims ONE tagged job and runs it; returns false when JobCount is zero.
+    // Visits and waiters, the only consumers, dequeue only after a claim, so a
+    // failed take of a claimed job is a stale read inside the queue: it reads again.
     //
-    // The retry loop terminates: JobCount > 0 implies a committed element
-    // (some retry succeeds once the concurrent operations hiding it retire),
-    // a producer mid-publish (its enqueue completes independently), or
-    // another consumer between its dequeue-success and its decrement (that
-    // decrement lands and the load observes zero). Each miss yields. The
-    // producer window (occupancy increment -> enqueue commit) is NOT a
-    // few-instruction gap: the enqueue can take a block allocation and the
-    // producer can be preempted arbitrarily inside it, so under adversarial
-    // scheduling this is a yield-spin bounded by producer progress, not by
-    // instruction count — it can burn cycles until the hidden element
-    // commits or the count drains, but it can never deadlock.
-    static bool RunOneTagged(TaggedJobs& jobs)
+    // RunOneTagged calls `beforeExecute` with the queue's ForkSchedulingClass just before the job runs.
+    template <std::invocable<int32> BeforeExecute>
+    static bool RunOneTagged(TaggedJobs& jobs, BeforeExecute&& beforeExecute)
     {
-        IJob* raw = nullptr;
-        while (!jobs.Queue.try_dequeue(raw))
+        size_t unclaimed = jobs.JobCount.load(std::memory_order_acquire);
+        do
         {
-            if (jobs.JobCount.load(std::memory_order_acquire) == 0)
+            if (unclaimed == 0)
             {
                 return false;
             }
-            std::this_thread::yield();
+        } while (!jobs.JobCount.compare_exchange_weak(unclaimed, unclaimed - 1, std::memory_order_acq_rel,
+                                                      std::memory_order_acquire));
+#if GE_DEBUG_INSTRUMENTATION
+        AtClaimedJobForTests();
+#endif
+        IJob* raw = nullptr;
+        while (!jobs.Queue.try_dequeue(raw))
+        {
+#if GE_DEBUG_INSTRUMENTATION
+            CountFailedTakeOfClaimedJobForTests();
+#endif
         }
-        jobs.JobCount.fetch_sub(1, std::memory_order_acq_rel);
         UniquePtr<IJob> owned(raw);
+        beforeExecute(jobs.ForkSchedulingClass.load(std::memory_order_relaxed));
         owned->Execute();
         return true;
     }

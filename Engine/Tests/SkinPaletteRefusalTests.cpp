@@ -14,6 +14,8 @@
 #include "Engine/Rendering/PerFrameWritePool.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkinPaletteAtlas.h"
+#include "EngineLogCapture.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 
@@ -396,4 +398,49 @@ TEST_F(SkinPaletteRefusalTest, RuntimesCreatedAfterTheFrameReserveAreNeverRefuse
     const float* markerBone = rows + markerAlloc.offsetInFloats;
     EXPECT_TRUE(std::equal(kMarkerRows, kMarkerRows + BonePaletteLayout::kFloatsPerBone, markerBone))
         << "a palette written before the growth is not at its offset after it";
+}
+
+// Multiple refused runtimes across consecutive frames report one episode warning at the atlas.
+TEST_F(SkinPaletteRefusalTest, MultipleRefusedRuntimesAcrossFramesLogOneAtlasWarningPerEpisode)
+{
+    SetBonePaletteCapacity(1);
+
+    const uint32_t runtimeA = MakeRuntime();
+    const uint32_t runtimeB = MakeRuntime();
+    const uint32_t runtimeC = MakeRuntime();
+    ASSERT_NE(runtimeA, 0u);
+    ASSERT_NE(runtimeB, 0u);
+    ASSERT_NE(runtimeC, 0u);
+
+    ECS::World world(nullptr);
+    world.Create().Set(Components::SkeletonRef{m_SkeletonId, runtimeA});
+    world.Create().Set(Components::SkeletonRef{m_SkeletonId, runtimeB});
+    world.Create().Set(Components::SkeletonRef{m_SkeletonId, runtimeC});
+    world.ProcessCommands();
+
+    SkinningUploadSystem uploadSystem(&m_RenderServices);
+    SkinPaletteAtlas& atlas = m_RenderServices.GetSkinPaletteAtlas();
+
+    std::vector<Logger::LogMessage> records;
+    TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+    Logger::Log::Warning("SkinPaletteRefusalTest sink live");
+
+    for (uint32_t frameIndex = 0; frameIndex < 2u; ++frameIndex)
+    {
+        BeginPaletteFrame(frameIndex);
+        uploadSystem.Update(world, kDt);
+        atlas.EndFrame();
+        EXPECT_EQ(atlas.GetCurrentFrameDroppedCount(), 2u);
+        EXPECT_EQ(atlas.GetCurrentFrameDroppedBones(), 2u * kTestJointCount);
+    }
+
+    Logger::Log::Flush();
+    const size_t atlasWarnings = static_cast<size_t>(std::count_if(
+        records.begin(), records.end(),
+        [](const Logger::LogMessage& record)
+        {
+            return record.Level == Logger::LogLevel::Warning &&
+                   record.Message.find("SkinPaletteAtlas:") != std::string::npos;
+        }));
+    EXPECT_EQ(atlasWarnings, 1u);
 }

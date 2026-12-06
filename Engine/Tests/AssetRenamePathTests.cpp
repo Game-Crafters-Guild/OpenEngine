@@ -7,6 +7,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "AssetCore/GUID.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include <atomic>
@@ -65,13 +66,15 @@ protected:
     {
         m_Dir = MakeUniqueTempDir();
         m_Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_Pool);
         m_Assets = std::make_unique<AssetManager>();
-        ASSERT_TRUE(m_Assets->Initialize(m_Pool.get()));
+        ASSERT_TRUE(m_Assets->Initialize(m_ReadQueue.get()));
     }
 
     void TearDown() override
     {
         m_Assets.reset();
+        m_ReadQueue.reset();
         m_Pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(m_Dir, ec);
@@ -90,6 +93,7 @@ protected:
 
     std::filesystem::path m_Dir;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Assets;
 };
 

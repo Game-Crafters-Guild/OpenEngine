@@ -76,7 +76,7 @@ const PavingStatus* RunningPavingStatus(ECS::EntityHandle entity)
 }
 
 // What a spline is, as the member list reads it: closed or open, a Road of the network or not,
-// and its points' bounds on the ground.
+// and its points' bounds on the ground, in the build frame of the paving it is read for.
 struct SplineShape
 {
     bool Live = false;
@@ -86,7 +86,7 @@ struct SplineShape
     Vector2 Max{std::numeric_limits<float32>::lowest(), std::numeric_limits<float32>::lowest()};
 };
 
-SplineShape ReadShape(const ECS::World& world, ECS::EntityHandle entity)
+SplineShape ReadShape(const ECS::World& world, ECS::EntityHandle entity, const Mathematics::WorldPosition& anchor)
 {
     SplineShape shape;
     const auto* spline = world.IsValid(entity) ? world.GetComponent<Components::SplineComponent>(entity) : nullptr;
@@ -102,11 +102,10 @@ SplineShape ReadShape(const ECS::World& world, ECS::EntityHandle entity)
     shape.Closed = data->IsEffectivelyClosed();
     const auto* member = world.GetComponent<Components::SplineNetworkMember>(entity);
     shape.Road = member && member->Kind == Components::SplineNetworkMemberKind::Road;
-    const Mathematics::Matrix4x4 worldMatrix =
-        transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{});
+    const Mathematics::Matrix4x4 frameMatrix = transform->ToMatrix4x4(transform->GetPosition() - anchor);
     for (const Spline::SplineControlPoint& point : data->Points)
     {
-        const Mathematics::Vector3 position = worldMatrix.TransformPoint(point.Position);
+        const Mathematics::Vector3 position = frameMatrix.TransformPoint(point.Position);
         shape.Min = Vector2(std::min(shape.Min.x, position.x), std::min(shape.Min.y, position.z));
         shape.Max = Vector2(std::max(shape.Max.x, position.x), std::max(shape.Max.y, position.z));
     }
@@ -164,12 +163,21 @@ auto IsMemberEntry(ECS::EntityHandle entity)
     return [entity](const SplinePavingMember& member) { return member.Entity == entity; };
 }
 
+// The build frame the member list reads shapes in: the paving's WorldPosition::FrameAnchor, so the shapes of
+// a far paving compare with their full precision.
+Mathematics::WorldPosition PavingFrameAnchorOf(const InspectorContext& ctx)
+{
+    const auto* transform = ctx.World->GetComponent<Components::WorldTransform>(ctx.Entity);
+    return transform ? transform->GetPosition().FrameAnchor() : Mathematics::WorldPosition{};
+}
+
 void AddMember(const InspectorContext& ctx, ECS::EntityHandle entity)
 {
     std::vector<SplinePavingMember> members = CurrentMembersOf(ctx);
     if (std::any_of(members.begin(), members.end(), IsMemberEntry(entity)))
         return;
-    const auto mode = static_cast<SplinePavingMemberMode>(ModesFor(ReadShape(*ctx.World, entity)).front().Value);
+    const SplineShape shape = ReadShape(*ctx.World, entity, PavingFrameAnchorOf(ctx));
+    const auto mode = static_cast<SplinePavingMemberMode>(ModesFor(shape).front().Value);
     members.push_back({entity, mode});
     CommitMembers(ctx, members, "Leave Out of Paving");
 }
@@ -205,9 +213,9 @@ std::string StateNote(const SplineShape& shape, const SplinePavingMember* member
 // The row of `entity`: a member (switched off) when `member` is set, else a spline the paving paves.
 // Only a member that offers two modes shows them.
 EditorUI::EntityMemberList::Row MemberRow(const ECS::World& world, ECS::EntityHandle entity,
-                                          const SplinePavingMember* member)
+                                          const SplinePavingMember* member, const Mathematics::WorldPosition& anchor)
 {
-    const SplineShape shape = ReadShape(world, entity);
+    const SplineShape shape = ReadShape(world, entity, anchor);
     EditorUI::EntityMemberList::Row row;
     row.Entity = entity;
     row.On = member == nullptr;
@@ -239,7 +247,7 @@ bool RowBefore(const EditorUI::EntityMemberList::Row& a, const EditorUI::EntityM
         return a.Live;
     if (a.Title != b.Title)
         return a.Title < b.Title;
-    return a.Entity.id < b.Entity.id;
+    return a.Entity < b.Entity;
 }
 
 // A switched-on road whose every junction here has heights that differ says that it is not paved.
@@ -287,20 +295,21 @@ EditorUI::EntityMemberList::Content CollectMemberRows(const InspectorContext& ct
     content.Text.MemberTooltip = "Switch on to pave it.";
     content.Text.CandidateTooltip = "Switch off to stop paving it.";
     const std::vector<SplinePavingMember> members = CurrentMembers(recipe);
+    const Mathematics::WorldPosition anchor = PavingFrameAnchorOf(ctx);
     if (members.size() >= Components::kMaxPavingMembers)
         content.AddRefusal = "A paving holds at most " + std::to_string(Components::kMaxPavingMembers) +
                              " left-out splines; pave one again first";
     for (const SplinePavingMember& member : members)
-        content.Rows.push_back(MemberRow(*ctx.World, member.Entity, &member));
+        content.Rows.push_back(MemberRow(*ctx.World, member.Entity, &member, anchor));
 
     if (status)
     {
         for (const PavingJunctionStatus& junction : status->Junctions)
             if (!Listed(ctx.Entity, content, junction.Road))
-                content.Rows.push_back(MemberRow(*ctx.World, junction.Road, nullptr));
+                content.Rows.push_back(MemberRow(*ctx.World, junction.Road, nullptr, anchor));
         NoteHeightsDiffer(content, *status);
     }
-    const SplineShape self = ReadShape(*ctx.World, ctx.Entity);
+    const SplineShape self = ReadShape(*ctx.World, ctx.Entity, anchor);
     if (!self.Live)
     {
         std::sort(content.Rows.begin(), content.Rows.end(), RowBefore);
@@ -310,9 +319,9 @@ EditorUI::EntityMemberList::Content CollectMemberRows(const InspectorContext& ct
         [&](ECS::EntityHandle entity, const Components::SplineComponent&) {
             if (Listed(ctx.Entity, content, entity))
                 return;
-            const SplineShape shape = ReadShape(*ctx.World, entity);
+            const SplineShape shape = ReadShape(*ctx.World, entity, anchor);
             if (shape.Live && shape.Closed && !shape.Road && Overlap(self, shape))
-                content.Rows.push_back(MemberRow(*ctx.World, entity, nullptr));
+                content.Rows.push_back(MemberRow(*ctx.World, entity, nullptr, anchor));
         });
     std::sort(content.Rows.begin(), content.Rows.end(), RowBefore);
     return content;

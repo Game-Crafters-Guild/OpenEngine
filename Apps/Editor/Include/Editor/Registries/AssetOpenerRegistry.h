@@ -1,5 +1,9 @@
 #pragma once
 
+#include "ECS/ModuleRegistration.h"
+
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -8,6 +12,7 @@
 
 namespace GameEngine::Editor
 {
+class EditorModuleRegistries;
 
 /// What the unit that owns an asset kind registers to open it: from an Assets browser double-click, a
 /// context-menu Open or an inspector Open button. The first opener in registration order that handles the
@@ -38,7 +43,22 @@ class AssetOpenerRegistry
     bool Open(const std::filesystem::path& path) const;
 
   private:
-    std::vector<AssetOpenerDescriptor> m_Openers; // registration order
+    friend class EditorModuleRegistries;
+
+    /// Drops every opener stamped with `{moduleId, generation}` before an aborted module image is
+    /// unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
+
+    /// Appends a description of every opener attributed to `moduleId`.
+    void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
+
+    struct Entry
+    {
+        AssetOpenerDescriptor Descriptor;
+        ECS::ModuleRegistrationStamp Module;
+    };
+
+    std::vector<Entry> m_Openers; // registration order
 };
 
 } // namespace GameEngine::Editor

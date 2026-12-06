@@ -73,22 +73,20 @@
 	border-radius: 3px;
 }
 
-/* The Hierarchy's hovered and selected rows (theme/views.css .tree .tree-item): the same plates, and the selected
-   plate also on a hovered row. */
+/* The hovered and selected plates of the Hierarchy's rows (theme/views.css .tree .tree-item), from the same tokens.
+   A hovered row that is selected keeps the selected plate. */
 .scribe-row:hover {
-	background-color: var(--ui_color_bg_hover_alt);
+	background-color: var(--ui_color_bg_row_hover);
 }
 
 .scribe-row.scribe-row-selected {
 	background-color: var(--ui_color_bg_selected);
 }
 
-.scribe-row-selected .scribe-row-text {
-	color: var(--ui_color_text_bright);
-}
-
-/* A row is one line, as a row of the Hierarchy (theme/views.css .tree-title): the name and the detail end in an
-   ellipsis where they do not fit, the badge keeps its place, and the row's tooltip gives the whole text. */
+/* A row is one line, as a row of the Hierarchy (theme/views.css .tree-title): the badge keeps its place, and the
+   row's tooltip gives the whole text. After each layout the panel cuts the detail at a word, or hides it when the
+   name does not fit beside it; only then does the name end in an ellipsis. On a transition to a missing state, the
+   name gives its room to the trigger down to the name's first word. */
 .scribe-row-kind {
 	flex-shrink: 0;
 	white-space: nowrap;
@@ -104,13 +102,21 @@
 	color: var(--ui_color_text);
 }
 
+/* Flex shrink weighs each item by its width, so a large factor makes the detail take the cut before the name in the
+   layout before the panel fits the texts again. */
 .scribe-row-detail {
-	flex-shrink: 1;
+	flex-shrink: 1000;
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	color: var(--ui_color_text_dim);
+}
+
+/* The trigger of a transition to a missing state: the names of such rows are the same, so the trigger keeps the width
+   that the panel gives it and the name takes the cut. This rule follows .scribe-row-detail, so it wins their tie. */
+.scribe-row-detail-kept {
+	flex-shrink: 0;
 }
 
 .scribe-row-state {
@@ -177,11 +183,39 @@
 	white-space: normal;
 }
 
-/* The path of the selected row, over its fields. */
+/* The fields of the selected row, or the hint to select one; the panel builds them from the program. */
+.scribe-details-fields {
+	flex-direction: column;
+	gap: 6px;
+}
+
+/* The path of the selected row, over its fields: the state that holds the row, the kind word in the rows' muted
+   .scribe-row-kind, and the row's name. A long path wraps between the words and inside a long name. */
 .scribe-details-heading {
+	flex-direction: row;
+	flex-wrap: wrap;
+	align-items: flex-start;
+	column-gap: 4px;
+}
+
+.scribe-details-heading-text {
+	flex-shrink: 1;
+	min-width: 0;
 	color: var(--ui_color_text_bright);
 	font-weight: 600;
 	white-space: normal;
+}
+
+/* A transition to a state that is not in the program names no state; its words take the warning tone. This rule
+   follows .scribe-row-text and .scribe-details-heading-text, so it wins their tie. */
+.scribe-row-missing {
+	color: var(--ui_color_warning_text);
+}
+
+/* The name of a selected row. The panel does not set it on a transition to a missing state, which keeps the warning
+   tone. This rule follows .scribe-row-text, so it wins their tie. */
+.scribe-row-text-selected {
+	color: var(--ui_color_text_bright);
 }
 
 /* A value that no field of this panel edits. */

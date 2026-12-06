@@ -166,18 +166,12 @@ uint32 AssembleMsftLodChains(Vector<Mesh>& meshes, const Vector<MsftLodGroup>& g
 // reference FOV — approximate). FBX groups sit below MSFT_lod but above the _LOD
 // suffix pass; running in LoadFBX (before ConsumeLodSuffixFamilies) enforces that.
 
-// Reference vertical FOV for the world-distance -> coverage approximation. Matches
-// the engine's default 60-degree camera (ModelAsset ImportedCameraData::FovY,
-// SkyRenderNode kDefaultHalfFovDeg). Runtime coverage uses the ACTUAL camera FOV,
-// so world-distance authored thresholds are approximate by construction (design R3).
-inline constexpr float kLodRefVerticalFovDegrees = 60.0f;
-
 // Convert one FBX LOD-group switch distance to an authored switch coverage, in the
 // same units ge_SelectLOD compares (coverage = worldRadius * projScaleY / dist):
 //   relative (screen-%): `switchDistance` in [0,100] -> switchDistance / 100.
 //   world distance:      worldRadius (engine units) * refProjScaleY /
-//                        (switchDistance * unitScale), refProjScaleY from the
-//                        reference FOV above.
+//                        (switchDistance * unitScale), refProjScaleY of the LOD
+//                        reference view (LodRefProjScaleY, MeshLODThresholds.h).
 // Returns a negative sentinel for a non-positive / out-of-range distance; the
 // caller then drops the group's coverage and falls back to the default table.
 float FbxLodSwitchCoverage(float switchDistance, bool relative, float worldRadius,

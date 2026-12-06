@@ -24,6 +24,12 @@ constexpr CompareOp kFarther = CompareOp::Less;
 /// The depth a depth attachment clears to: the far plane, so the first fragment anywhere wins.
 constexpr float kClearFar = 0.0f;
 
+/// The shadow casters' depth bias, the rasterizer's two factors: negative, so a caster moves away from the light,
+/// toward kClearFar. The constant counts steps of the depth format; the slope multiplies the polygon's largest depth
+/// change per texel. A caster that writes its own depth takes the slope rule in its shader: reverse_z.glsl holds it.
+constexpr float kShadowDepthBiasConstant = -1.25f;
+constexpr float kShadowDepthBiasSlope = -1.75f;
+
 } // namespace ReverseZ
 
 static_assert(DepthStencilState{}.depthCompareOp == ReverseZ::kNearerOrEqual,

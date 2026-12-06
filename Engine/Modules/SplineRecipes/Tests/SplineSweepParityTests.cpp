@@ -177,7 +177,7 @@ uint64 SweepDigest(Shape shape, SG::SplineProfileShape profileShape, bool sloped
     m[12] = 7.0f;
     m[13] = 2.0f;
     m[14] = -4.0f;
-    const Mathematics::Matrix4x4 invPlacerWorld = SplineLayout::InvertPlacerWorld(m);
+    const Mathematics::Matrix4x4 invPlacerWorld = SplineLayout::InvertPlacerWorld(placerWorld);
 
     const float32 worldArcLength =
         SplineLayout::WorldCenterlineLength(data.TotalArcLength, placerWorld);

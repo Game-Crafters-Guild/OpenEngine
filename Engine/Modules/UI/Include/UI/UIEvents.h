@@ -35,12 +35,9 @@ constexpr EventId HashEvent(std::string_view sv)
 //    ancestors receive their own events via the precomputed hover sets.
 inline constexpr EventId kEventMouseDown = HashEvent("UI.MouseDown");
 inline constexpr EventId kEventMouseUp = HashEvent("UI.MouseUp");
-// The in-flight press ended without a release (UIManager::CancelPress): the pointer stream ended
-// (the Game View viewport was left), or Escape or another button cancelled a locked drag.
-// Bubbles like MouseUp and carries the unknown-position sentinel in X/Y, because no
-// release position exists. A control that arms on MouseDown must disarm here and must
-// NOT activate. Deliberately NOT delivered as a MouseUp: subscribers reasonably read a
-// MouseUp as "the user released this", and many never look at the position.
+// The press ended without a release (UIManager::CancelPress); UIEvent::CancelCause says why. Bubbles like
+// MouseUp, with the unknown-position sentinel in X/Y. A control that arms on MouseDown disarms here and
+// does not activate. It is not a MouseUp, because subscribers read a MouseUp as a release.
 inline constexpr EventId kEventMouseCancel = HashEvent("UI.MouseCancel");
 inline constexpr EventId kEventMouseMove = HashEvent("UI.MouseMove");
 inline constexpr EventId kEventMouseEnter = HashEvent("UI.MouseEnter");
@@ -239,6 +236,16 @@ constexpr bool NamedEventIdsAreDistinct()
 }
 static_assert(NamedEventIdsAreDistinct(), "Named event ids must be distinct — each owns one handler-presence bit");
 
+// Why a press ended without a release (UI.MouseCancel). None on every other event.
+enum class PointerCancelCause : std::uint8_t
+{
+    None,
+    Escape,             // Escape during a locked drag, or during a capture that asked for it
+    CapturerDisabled,   // the capture element was disabled before the release
+    PointerStreamEnded, // the surface stopped receiving the pointer (its documents reset; in the editor also the Game View hidden or rebound)
+    OtherButton,        // another button pressed during a locked drag
+};
+
 struct UIEvent
 {
     EventId Id{0};
@@ -279,6 +286,7 @@ struct UIEvent
     std::string_view Text{};
 
     StylePropertyId TransitionProperty{StylePropertyId::Unknown}; // for UI.TransitionEnd
+    PointerCancelCause CancelCause{PointerCancelCause::None};     // for UI.MouseCancel
 
     UIElement* Target{nullptr};        // original hit element (or capture owner)
     UIElement* CurrentTarget{nullptr}; // element whose handlers are currently invoked

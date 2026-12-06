@@ -1,6 +1,6 @@
-// The planet's rule weights over a row of texels against the scalar weight, bit for bit: each condition
-// kind, rows of 0, 7, 8, 13 and 136 texels, on six faces and across their edges, with a NaN, a negative
-// zero, a denormal and a value past the domain among the measurements.
+// The planet's rule weights over a row of texels against the scalar weight, bit for bit: each kind, rows of 0 to
+// 136 texels, six faces and their edges, with NaN, negative zero, denormal and out-of-domain values. The planar
+// row form against the scalar weight on the same rows, with noise at one world X a texel and one world Z.
 
 #include <gtest/gtest.h>
 
@@ -11,7 +11,9 @@
 #include "TerrainECS/TerrainRuleNoise.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRuleEval.h"
 #include "TerrainSurface/TerrainSurfaceRuleRow.h"
+#include "TerrainTestHelpers.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -35,6 +37,9 @@ constexpr std::size_t kRowTexels = 136;
 // 13 is a full block of eight, then a short last block.
 constexpr std::array<std::size_t, 5> kRowLengths = {0, 7, 8, 13, kRowTexels};
 constexpr float32 kDegreesToRadians = std::numbers::pi_v<float32> / 180.0f;
+// A planar row's world X is the texel's planet X times this, so that it spans about 1.2 km; its world Z is one value.
+constexpr float32 kPlanarMetersPerPlanetMeter = 0.001f;
+constexpr float32 kPlanarWorldZ = 37.5f;
 
 Vector3 AxisVector(uint8 axis, float32 value)
 {
@@ -186,8 +191,26 @@ struct RowComparison
     uint32 Between = 0;
 };
 
-// Each rule of `kind` over each row of six faces at each row length, against the scalar weight of each texel.
-RowComparison CompareRowsWithTheScalarWeight(TerrainRuleConditionKind kind, float32 low, float32 high)
+// The scalar weight of texel `texel` of `row`: on the planet, or as a planar texel at world X `worldX`.
+float32 ScalarWeight(const TerrainSurfaceRule& rule, const RuleRow& row, std::size_t texel, bool planar, float32 worldX)
+{
+    if (planar)
+    {
+        TerrainRuleSample sample = row.Samples[texel];
+        sample.WorldX = worldX;
+        sample.WorldZ = kPlanarWorldZ;
+        return EvaluateTerrainSurfaceRuleWeight(rule, sample, TerrainTests::WorldRuleNoise);
+    }
+    const WorldPosition& position = row.Positions[texel];
+    return EvaluateTerrainSurfaceRuleWeight(rule, row.Samples[texel], [&position](float32, float32, float32 frequency, uint32 seed) {
+        return PlanetRuleNoiseSample(position, frequency, seed);
+    });
+}
+
+// Each rule of `kind` over each row of six faces at each row length, against the scalar weight of each
+// texel: the planet's row form, or the planar one when `planar`.
+RowComparison CompareRowsWithTheScalarWeight(TerrainRuleConditionKind kind, float32 low, float32 high,
+                                             bool planar = false)
 {
     RowComparison result;
     std::vector<RuleRow> rows;
@@ -197,18 +220,21 @@ RowComparison CompareRowsWithTheScalarWeight(TerrainRuleConditionKind kind, floa
         for (const RuleRow& row : rows)
             for (const std::size_t length : kRowLengths)
             {
+                std::vector<float32> worldX;
+                for (const WorldPosition& position : row.Positions)
+                    worldX.push_back(static_cast<float32>(position.X) * kPlanarMetersPerPlanetMeter);
                 // A sentinel past the row: the row form writes no weight past its length.
                 std::vector<float32> weights(length + 1u, -7.0f);
-                EvaluatePlanetSurfaceRuleWeightRow(rule, row.Planes(length), std::span(row.Positions).first(length),
-                                                   std::span(weights).first(length));
+                if (planar)
+                    EvaluatePlanarSurfaceRuleWeightRow(rule, row.Planes(length), std::span(worldX).first(length),
+                                                       kPlanarWorldZ, 0.0f, 0.0f, std::span(weights).first(length));
+                else
+                    EvaluatePlanetSurfaceRuleWeightRow(rule, row.Planes(length), std::span(row.Positions).first(length),
+                                                       std::span(weights).first(length));
                 result.Mismatches += SameBits(weights[length], -7.0f) ? 0u : 1u;
                 for (std::size_t i = 0; i < length; ++i)
                 {
-                    const WorldPosition& position = row.Positions[i];
-                    const float32 expected = EvaluateTerrainSurfaceRuleWeight(
-                        rule, row.Samples[i], [&position](float32, float32, float32 frequency, uint32 seed) {
-                            return PlanetRuleNoiseSample(position, frequency, seed);
-                        });
+                    const float32 expected = ScalarWeight(rule, row, i, planar, worldX[i]);
                     result.Mismatches += SameBits(weights[i], expected) ? 0u : 1u;
                     ++result.Compared;
                     result.Zero += expected == 0.0f ? 1u : 0u;
@@ -219,9 +245,9 @@ RowComparison CompareRowsWithTheScalarWeight(TerrainRuleConditionKind kind, floa
     return result;
 }
 
-void ExpectRowsHaveTheScalarBits(TerrainRuleConditionKind kind, float32 low, float32 high)
+void ExpectRowsHaveTheScalarBits(TerrainRuleConditionKind kind, float32 low, float32 high, bool planar = false)
 {
-    const RowComparison result = CompareRowsWithTheScalarWeight(kind, low, high);
+    const RowComparison result = CompareRowsWithTheScalarWeight(kind, low, high, planar);
     EXPECT_EQ(result.Mismatches, 0u) << "of " << result.Compared;
     // The rows reach the plateau, the ramps and the outside, so a wrong lane operation shows.
     EXPECT_GT(result.Zero, 0u);
@@ -254,6 +280,73 @@ TEST(PlanetSurfaceRuleWeightRow, ALatitudeRowHasTheBitsOfTheScalarWeight)
 TEST(PlanetSurfaceRuleWeightRow, ANoiseRowHasTheBitsOfTheScalarWeight)
 {
     ExpectRowsHaveTheScalarBits(TerrainRuleConditionKind::Noise, 0.0f, 1.0f);
+}
+
+TEST(PlanarSurfaceRuleWeightRow, ASlopeDegreesRowHasTheBitsOfTheScalarWeight)
+{
+    ExpectRowsHaveTheScalarBits(TerrainRuleConditionKind::SlopeDegrees, 0.0f, 90.0f, /*planar*/ true);
+}
+
+TEST(PlanarSurfaceRuleWeightRow, ANoiseRowHasTheBitsOfTheScalarWeight)
+{
+    ExpectRowsHaveTheScalarBits(TerrainRuleConditionKind::Noise, 0.0f, 1.0f, /*planar*/ true);
+}
+
+// A planar noise rule far from the origin keeps its millimeter detail: 1,001 texels 1 mm apart, in a frame anchored
+// near 100 km, 1,000 km and the Earth's radius, give distinct weights as they do at the origin. The band is the
+// point 0 and its feather is the noise's range [0, 1], so the weight is 1 minus the noise value.
+TEST(PlanarSurfaceRuleWeightRow, ANoiseRowFarFromTheOriginKeepsItsMillimeterDetail)
+{
+    constexpr std::size_t kTexels = 1001;
+    constexpr std::size_t kMinDistinct = 990;
+    TerrainRuleCondition noise =
+        Condition(TerrainRuleConditionKind::Noise, 0.0f, 0.0f, 1.0f, TerrainRuleFalloffCurve::ClampedLinear);
+    noise.NoiseFrequency = 1.0f;
+    const TerrainSurfaceRule rule = Rule(1.0f, std::array{noise});
+    const std::vector<float32> zeros(kTexels, 0.0f);
+    const TerrainRuleSampleRow planes{zeros, zeros, zeros, zeros};
+    std::vector<float32> worldX(kTexels);
+    for (std::size_t i = 0; i < kTexels; ++i)
+        worldX[i] = -0.5f + static_cast<float32>(i) * 0.001f;
+    for (const float32 anchor : {0.0f, 98.0f * 1024.0f, 977.0f * 1024.0f, 6222.0f * 1024.0f})
+    {
+        std::vector<float32> weights(kTexels);
+        EvaluatePlanarSurfaceRuleWeightRow(rule, planes, worldX, 0.25f, anchor, anchor, weights);
+        std::vector<float32> distinct = weights;
+        std::sort(distinct.begin(), distinct.end());
+        distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        EXPECT_GE(distinct.size(), kMinDistinct) << "anchor " << anchor << " m";
+    }
+}
+
+// A far planar row with two noise conditions of two frequencies reads each condition's own anchor cells: its
+// weight is the product of the two one-condition rows, bit for bit.
+TEST(PlanarSurfaceRuleWeightRow, AFarRowReadsEachNoiseConditionAtItsOwnFrequency)
+{
+    constexpr std::size_t kTexels = 64;
+    constexpr float32 kAnchor = 977.0f * 1024.0f;
+    TerrainRuleCondition coarse =
+        Condition(TerrainRuleConditionKind::Noise, 0.0f, 0.0f, 1.0f, TerrainRuleFalloffCurve::ClampedLinear);
+    coarse.NoiseFrequency = 1.0f / 37.0f;
+    TerrainRuleCondition fine = coarse;
+    fine.NoiseFrequency = 1.0f / 3.0f;
+    fine.NoiseSeed = 5u;
+    const std::vector<float32> zeros(kTexels, 0.0f);
+    const TerrainRuleSampleRow planes{zeros, zeros, zeros, zeros};
+    std::vector<float32> worldX(kTexels);
+    for (std::size_t i = 0; i < kTexels; ++i)
+        worldX[i] = -300.0f + static_cast<float32>(i) * 9.7f;
+    std::vector<float32> both(kTexels), coarseOnly(kTexels), fineOnly(kTexels);
+    EvaluatePlanarSurfaceRuleWeightRow(Rule(1.0f, std::array{coarse, fine}), planes, worldX, 41.5f, kAnchor, -kAnchor,
+                                       both);
+    EvaluatePlanarSurfaceRuleWeightRow(Rule(1.0f, std::array{coarse}), planes, worldX, 41.5f, kAnchor, -kAnchor,
+                                       coarseOnly);
+    EvaluatePlanarSurfaceRuleWeightRow(Rule(1.0f, std::array{fine}), planes, worldX, 41.5f, kAnchor, -kAnchor,
+                                       fineOnly);
+    uint32 mismatches = 0;
+    for (std::size_t i = 0; i < kTexels; ++i)
+        mismatches += SameBits(both[i], coarseOnly[i] * fineOnly[i]) ? 0u : 1u;
+    EXPECT_EQ(mismatches, 0u) << "of " << kTexels;
 }
 
 // A sample of some measurements has the bits of the full sample in each of them and 0 in the others, and

@@ -16,6 +16,7 @@
 #include "SceneView/SceneViewRenderCoordinator.h"
 #include "SceneView/SceneViewport/SceneViewHoverPill.h"
 #include "SceneView/SceneViewport/SceneViewHoverPillLabels.h"
+#include "SceneView/SceneViewport/SceneViewportDrop.h"
 #include "SceneView/SceneViewport/SceneViewportEdits.h"
 #include "SceneView/SceneViewport/SceneViewportHost.h"
 #include "SceneView/SceneViewport/SceneViewportRegistry.h"
@@ -44,11 +45,15 @@ constexpr const char* kLayoutAssetPath = "UI/controls/SceneViewport/SceneViewpor
 constexpr const char* kStyleAssetPath = "UI/controls/SceneViewport/SceneViewport.css";
 constexpr std::string_view kLabelId = "SceneViewViewportLabel";
 constexpr std::string_view kRulerOverlayId = "SceneViewRulerOverlay";
+constexpr std::string_view kRulerBandTopId = "SceneViewRulerBandTop";
+constexpr std::string_view kRulerBandLeftId = "SceneViewRulerBandLeft";
+constexpr std::string_view kRulerReadoutId = "SceneViewRulerReadout";
 constexpr std::string_view kMeasureOverlayId = "SceneViewMeasureOverlay";
 constexpr std::string_view kHoverPillId = "SceneViewHoverPill";
 constexpr std::string_view kRotationGizmoId = "ViewportRotationGizmo";
-constexpr std::array<std::string_view, 6> kRequiredIds = {
-    kLabelId, kRulerOverlayId, kMeasureOverlayId, kRotationGizmoId, "SceneViewHdrTestPatternOverlay", kHoverPillId};
+constexpr std::array<std::string_view, 9> kRequiredIds = {
+    kLabelId, kRulerOverlayId, kRulerBandTopId, kRulerBandLeftId, kRulerReadoutId, kMeasureOverlayId,
+    kRotationGizmoId, "SceneViewHdrTestPatternOverlay", kHoverPillId};
 
 /// The names one slot gives its pane: the id suffix of every child, the label's id suffix and the label's text.
 struct SlotNames
@@ -175,10 +180,9 @@ Editor::SceneTools::ScenePointerEvent MakePointerEvent(const UIElement& pane,
     toolEv.viewY = local.y;
     toolEv.viewW = pane.GetLayoutWidth();
     toolEv.viewH = pane.GetLayoutHeight();
-    toolEv.ray = controller.MakeGizmoRay(local.x, local.y, toolEv.viewW, toolEv.viewH);
-    controller.PopulatePointerCameraState(toolEv);
     toolEv.button = button;
     toolEv.phase = phase;
+    controller.PopulatePointerEvent(toolEv);
     Editor::SceneTools::PopulateScenePointerMods(toolEv, ev.Mods);
     return toolEv;
 }
@@ -194,31 +198,26 @@ Editor::SceneTools::SceneKeyEvent MakeKeyEvent(const UIEvent& ev, bool pressed)
     return keyEv;
 }
 
-/// A measure end in world units. A perspective view puts the end on the plane through the orbit pivot that
-/// faces the camera; a 2D or orthographic view uses the ray origin.
-Mathematics::Vector3 MeasurePointFromPointer(const SceneViewController& controller,
-                                             const Editor::SceneTools::ScenePointerEvent& ev)
+/// A measure end as an exact world position. A perspective view puts the end on the plane through the orbit pivot
+/// that faces the camera; a 2D or orthographic view uses the ray origin.
+Mathematics::WorldPosition MeasurePointFromPointer(const SceneViewController& controller,
+                                                   const Editor::SceneTools::ScenePointerEvent& ev)
 {
     if (controller.Is2DMode() || controller.IsOrthographic())
-        return ev.ray.origin;
-    const Mathematics::Vector3 planePoint = ev.cameraPos + ev.cameraForward * controller.GetCameraPose().Distance;
-    float t = 0.0f;
-    Mathematics::Vector3 hit;
-    if (Mathematics::IntersectRayPlane(ev.ray, planePoint, ev.cameraForward, t, hit))
-        return hit;
-    return ev.ray.origin;
+        return ev.Anchor + ev.AnchorRay.origin;
+    return Editor::SceneTools::PointerOnViewPlane(ev, controller.GetCameraPose().Distance);
 }
 
 /// The camera keys with no modifier conflict: [ and ] step the camera history, F frames the origin and
 /// Shift+F frames all. Returns true when `ev` is one of them.
 bool HandleCameraKey(SceneViewController& controller, const UIEvent& ev)
 {
-    if (ev.Mods == 0 && ev.Key == Input::kKeyCode_LeftBracket)
+    if (ev.Mods == 0 && ev.Key == SceneViewCameraGesture::kPreviousViewKey)
     {
         controller.StepCameraHistoryBack();
         return true;
     }
-    if (ev.Mods == 0 && ev.Key == Input::kKeyCode_RightBracket)
+    if (ev.Mods == 0 && ev.Key == SceneViewCameraGesture::kNextViewKey)
     {
         controller.StepCameraHistoryForward();
         return true;
@@ -261,6 +260,7 @@ std::string HoverPickText(const SceneViewController& controller)
 } // namespace
 
 SceneViewport::SceneViewport()
+    : m_Drop(std::make_unique<SceneViewportDrop>(*this))
 {
     RegisterEventHandler(kEventMouseDown, [this](UIEvent& ev) { OnMouseDown(ev); });
     RegisterEventHandler(kEventMouseUp, [this](UIEvent& ev) { OnMouseUp(ev); });
@@ -303,6 +303,10 @@ void SceneViewport::SetSlot(const std::string& slot)
     m_Label = dynamic_cast<Label*>(layout->FindById(HashStringId(kLabelId)));
     m_MeasureOverlay = dynamic_cast<SceneViewMeasureOverlay*>(layout->FindById(HashStringId(kMeasureOverlayId)));
     m_RulerOverlay = dynamic_cast<SceneViewRulerOverlay*>(layout->FindById(HashStringId(kRulerOverlayId)));
+    if (m_RulerOverlay)
+        m_RulerOverlay->SetParts(layout->FindById(HashStringId(kRulerBandTopId)),
+                                 layout->FindById(HashStringId(kRulerBandLeftId)),
+                                 dynamic_cast<Label*>(layout->FindById(HashStringId(kRulerReadoutId))));
     m_HoverPill = dynamic_cast<SceneViewHoverPill*>(layout->FindById(HashStringId(kHoverPillId)));
     m_RotationGizmo = dynamic_cast<ViewportRotationGizmo*>(layout->FindById(HashStringId(kRotationGizmoId)));
     if (m_RotationGizmo)
@@ -319,6 +323,8 @@ void SceneViewport::SetSlot(const std::string& slot)
 
 void SceneViewport::Bind(const SceneViewportBinding& binding)
 {
+    // The drag preview lives in the bound world: clear it while that binding is still the pane's.
+    m_Drop->SetDropPreview(UI::Interaction::DropPreviewState{});
     m_Binding = binding;
     if (binding.Controller && m_ImageName.empty())
         m_ImageName = std::string(kImageNamePrefix) + std::to_string(s_NextImageIndex++);
@@ -672,10 +678,17 @@ void SceneViewport::OnMouseUp(UIEvent& ev)
 void SceneViewport::OnMouseCancel(UIEvent& ev)
 {
     // The manager ended the press without a release. The drag ends as on a release, and
-    // FinishMeasureDragIfReleased then ends a measure drag.
+    // FinishMeasureDragIfReleased then ends a measure drag. The active tool gets the release at the
+    // last pointer position, so a tool's press (a brush stroke) ends too.
     m_CameraGesture.EndPress(ev.Button);
     if (!m_CameraGesture.Dragging)
         EndCameraDragTracking();
+    SceneViewController* controller = m_Binding.Controller;
+    if (!controller || ev.Button != kLeftButton || m_MeasureSettings.Enabled)
+        return;
+    using namespace Editor::SceneTools;
+    controller->GetToolContext().HandlePointerEvent(
+        MakePointerEvent(*this, *controller, m_PointerLocal, ev, PointerButton::Left, PointerPhase::Up));
 }
 
 void SceneViewport::OnMouseMove(UIEvent& ev)
@@ -805,13 +818,15 @@ void SceneViewport::OnKeyDown(UIEvent& ev)
     SceneViewController* controller = m_Binding.Controller;
     if (!controller)
         return;
-    // A camera gesture holds WASD and Shift for the camera: the camera keys wait for its end.
-    if (!m_CameraGesture.IsInteracting() && HandleCameraKey(*controller, ev))
+    // The active tool sees a key before the camera keys: a key it uses does not also move the camera.
+    if (controller->GetToolContext().HandleKeyEvent(MakeKeyEvent(ev, true)))
     {
         ev.Stop();
         return;
     }
-    controller->GetToolContext().HandleKeyEvent(MakeKeyEvent(ev, true));
+    // A camera gesture holds WASD and Shift for the camera: the camera keys wait for its end.
+    if (!m_CameraGesture.IsInteracting() && HandleCameraKey(*controller, ev))
+        ev.Stop();
 }
 
 void SceneViewport::OnKeyUp(UIEvent& ev)
@@ -926,6 +941,36 @@ void SceneViewport::FinishMeasureDrag(bool createEntity)
                                                          Editor::SceneViewSettings::Get().GetMeasureColor());
     if (entity.IsValid())
         m_Binding.Controller->OnEntityPicked(entity);
+}
+
+bool SceneViewport::AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const
+{
+    return m_Drop->AcceptsPayload(typeId);
+}
+
+bool SceneViewport::HitTestDropTarget(float x, float y, UI::Interaction::DropHit& out) const
+{
+    return m_Drop->HitTestDropTarget(x, y, out);
+}
+
+UI::Interaction::DropFeedback SceneViewport::CanDrop(const UI::Interaction::DropRequest& request) const
+{
+    return m_Drop->CanDrop(request);
+}
+
+void SceneViewport::PerformDrop(const UI::Interaction::DropRequest& request)
+{
+    m_Drop->PerformDrop(request);
+}
+
+void SceneViewport::SetDropPreview(const UI::Interaction::DropPreviewState& state)
+{
+    m_Drop->SetDropPreview(state);
+}
+
+bool SceneViewport::PollDragPreviewDownload()
+{
+    return m_Drop->PollDragPreviewDownload();
 }
 
 } // namespace GameEngine

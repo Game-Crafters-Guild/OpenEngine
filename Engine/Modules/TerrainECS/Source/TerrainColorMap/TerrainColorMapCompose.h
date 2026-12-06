@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Mathematics/Vector4.h"
 #include "Types/Types.h"
 
 #include <array>
@@ -9,10 +10,10 @@
 namespace GameEngine::TerrainECS
 {
 
-// Composite one premultiplied writer over a premultiplied texel: rgb' = colour + rgb x (1 - weight),
-// a' = weight + a x (1 - weight), with colour already times the weight. No division, so a texel
-// nothing has written (0, 0, 0, 0) composes to a finite result.
-void CompositePremultipliedOver(float32 (&texel)[4], const float32 (&premultipliedColor)[3], float32 weight);
+// Composite one premultiplied writer (xyz the color times the weight, w the weight) over a premultiplied texel:
+// rgb' = color + rgb x (1 - weight), a' = weight + a x (1 - weight). No division, so a texel nothing has written
+// (0, 0, 0, 0) composes to a finite result.
+void CompositePremultipliedOver(Mathematics::Vector4& texel, const Mathematics::Vector4& premultiplied);
 
 // The sRGB byte of a linear value in [0, 1]: what the RGBA8_SRGB image decodes back to linear.
 uint8 EncodeLinearToSrgbByte(float32 linear);

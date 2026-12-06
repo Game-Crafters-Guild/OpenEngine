@@ -1,5 +1,5 @@
 #include "UI/UIElement.h"
-#include "UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "UI/UiContext.h"
 #include "UI/UIManager.h"
 #include "UI/UIManagerRef.h"
@@ -326,19 +326,15 @@ UIElement::~UIElement()
     // destroyed. An element never outlives its manager with the owner still
     // set: ~UIManager detaches every survivor.
     if (m_OwnerManager &&
-        (m_PrimitiveRangeCap > 0 || m_ClipSlotIdx != 0xFFFFu || m_TransformSlotIdx != 0 ||
-         m_DrawOrderIdx != 0xFFFFFFFFu))
+        (m_RenderCache.PrimitiveRangeCap > 0 || m_RenderCache.ClipSlotIndex != 0xFFFFu ||
+         m_RenderCache.TransformSlotIndex != 0 || m_RenderCache.DrawOrderIndex != 0xFFFFFFFFu))
     {
         UIManagerFreeRenderSlots(m_OwnerManager, this);
     }
 
-    // Stage 5 Block A: tombstone any dirty-queue entries pointing at this
-    // element + erase any m_FocusWithinChain entry. m_InQueueFlags now
-    // includes the InFocusChain bit (set when RebuildFocusWithinChain
-    // adds the element to m_FocusWithinChain), so this single check
-    // covers both queue and focus-chain membership; flags == 0 skips the
-    // call entirely.
-    if (m_OwnerManager && m_InQueueFlags != 0)
+    // InQueueFlags covers the dirty queues and the focus-within chain, so one check decides
+    // whether the manager still holds a pointer to this element.
+    if (m_OwnerManager && m_RenderCache.InQueueFlags != 0)
     {
         UIManagerRemoveFromDirtyQueues(m_OwnerManager, this);
     }

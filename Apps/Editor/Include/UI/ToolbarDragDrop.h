@@ -1,12 +1,13 @@
 #pragma once
 
-#include "UI/UIElement.h"
-#include "UI/Controls/Button.h"
+#include "Types/FlatMap.h"
 #include "Types/StringId.h"
+#include "UI/Controls/Button.h"
+#include "UI/UIElement.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine::Editor
@@ -43,9 +44,7 @@ class ToolbarDragDrop
     void Setup(UIElement* ghostRoot, const std::vector<ContainerConfig>& containers,
                UIElement* searchRoot = nullptr);
 
-    void SetAccentColor(uint32_t argb) { m_AccentColor = argb; }
-
-    // Restore previously saved button order from SettingsStore.
+    // Restore saved button order from SettingsStore.
     // searchRoot must reach the containers (same rule as Setup).
     void LoadButtonOrder(UIElement* searchRoot, const std::vector<ContainerConfig>& containers);
 
@@ -85,7 +84,7 @@ class ToolbarDragDrop
         uint64_t ContainerInstanceId = 0; // 0: never taken; instance ids start at 1
         std::vector<std::string> Ids;
     };
-    std::unordered_map<std::string, DefaultOrder> m_DefaultOrders;
+    FlatMap<std::string, DefaultOrder> m_DefaultOrders;
 
     // Drag state. The containers are weak for the same reason as ResolvedContainer: a
     // hot reload in the middle of a drag, or before the posted drop action runs, can
@@ -100,7 +99,6 @@ class ToolbarDragDrop
     bool        m_DragActive             = false;
     float       m_DragStartX             = 0.0f;
     float       m_DragStartY             = 0.0f;
-    uint32_t    m_AccentColor            = 0xFF3A8FFF;
 
     // Expires with this object. The drop action posted on mouse-up holds it weakly and
     // runs only while it is live.

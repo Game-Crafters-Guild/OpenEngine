@@ -113,6 +113,14 @@ public:
             ReserveForAppend(t->PendingRemoved, count);
     }
 
+    // A create prepares its Added records before it takes a slot, so that a failure leaves
+    // no entity behind.
+    void PrepareAdded(ComponentTypeId typeId, std::size_t count)
+    {
+        if (TypeBuffers* t = Find(typeId))
+            ReserveForAppend(t->PendingAdded, count);
+    }
+
     void AppendAddedBatch(ComponentTypeId typeId, const EntityHandle* entities, std::size_t count)
     {
         TypeBuffers* t = Find(typeId);

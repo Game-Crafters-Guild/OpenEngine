@@ -551,6 +551,9 @@ void WebGpuDevice::PopulateCapabilities()
     caps.supportsRayQuery = false;
     caps.supportsWorkGraphs = false;
     caps.supportsVariableRateShading = false;
+    // The adapter can report "subgroups", but this device does not request it, and the compat profile composes
+    // no quad operations: each pixel runs its own soft shadow search.
+    caps.supportsFragmentQuadOperations = false;
     // WGPUBufferUsage_MapRead composes only with CopyDst, so no buffer can be
     // both a dispatch's storage target and CPU-mapped.
     caps.supportsMappableStorageBuffers = false;
@@ -581,6 +584,9 @@ void WebGpuDevice::PopulateCapabilities()
     caps.maxPerStageStorageBuffers = m_DeviceLimits.maxStorageBuffersPerShaderStage;
     caps.maxComputeWorkGroupSize = m_DeviceLimits.maxComputeInvocationsPerWorkgroup;
     caps.maxComputeSharedMemorySize = m_DeviceLimits.maxComputeWorkgroupStorageSize;
+    caps.maxTextureDimension2D = m_DeviceLimits.maxTextureDimension2D;
+    caps.maxTextureArrayLayers = m_DeviceLimits.maxTextureArrayLayers;
+    caps.maxTextureDimension3D = m_DeviceLimits.maxTextureDimension3D;
     // WebGPU core guarantees 4x MSAA only.
     caps.maxMSAASamples = 4;
     // WebGPU exposes no anisotropy limit: a trilinear sampler may request up to
@@ -636,6 +642,7 @@ void WebGpuDevice::PrintCapabilityReport() const
 void WebGpuDevice::OnUncapturedError(WGPUDevice const* /*device*/, WGPUErrorType type, WGPUStringView message,
                                      void* /*userdata1*/, void* /*userdata2*/)
 {
+    ++s_UncapturedErrorsOnThisThread;
     Logger::Log::Error("WebGPU error ({}): {}", static_cast<uint32_t>(type), WebGpu::ToString(message));
 }
 
@@ -676,7 +683,7 @@ void WebGpuDevice::Shutdown()
         m_WindowTargets.Clear();
         m_ActiveWindowTarget = WindowTargetHandle{};
 
-        m_DescriptorSets.ForEach([](Handle, WebGpuDescriptorSet& set) {
+        m_DescriptorSets.ForEach([](::GenerationalVector::Handle, WebGpuDescriptorSet& set) {
             if (set.bindGroup != nullptr)
             {
                 wgpuBindGroupRelease(set.bindGroup);

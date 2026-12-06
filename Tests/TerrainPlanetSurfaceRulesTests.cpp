@@ -6,6 +6,7 @@
 #include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/Terrain/TerrainSurfaceRules.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Transcendental.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
@@ -17,7 +18,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <numbers>
 #include <string_view>
 #include <vector>
@@ -170,9 +173,13 @@ TEST(TerrainPlanetSurfaceRules, ALatitudeRowPaintsThePolarBandAndNothingElse)
         {
             const float32 w = RowWeightAt(polar, latitude, longitude);
             if (std::abs(latitude) >= 70.01f)
+            {
                 EXPECT_FLOAT_EQ(w, 1.0f) << "lat " << latitude << " lon " << longitude;
+            }
             else if (std::abs(latitude) <= 61.99f)
+            {
                 EXPECT_EQ(w, 0.0f) << "lat " << latitude << " lon " << longitude;
+            }
         }
 }
 
@@ -206,6 +213,40 @@ TEST(TerrainPlanetSurfaceRules, SlopeIsMeasuredFromTheLocalUpAtAFaceCenterAndACu
         EXPECT_NEAR(sample.SlopeDegrees, 45.0f, 1e-2f);
         EXPECT_NEAR(sample.SlopeNormalized, 1.0f - std::cos(45.0f * kDegreesToRadians), 1e-5f);
     }
+}
+
+// The slope and the latitude come from Math::Atan2 in double, so a planet page has the same bits on
+// every platform: acos(c) is Atan2(sqrt((1 - c)(1 + c)), c), with c the cosine of the normal to the up.
+TEST(TerrainPlanetSurfaceRules, TheSlopeAndTheLatitudeHaveTheBitsOfTheEngineMath)
+{
+    uint32 slopeMismatches = 0;
+    uint32 latitudeMismatches = 0;
+    for (float32 latitude = -89.75f; latitude <= 90.0f; latitude += 0.5f)
+        for (float32 longitude = 0.0f; longitude < 360.0f; longitude += 7.5f)
+            for (float32 tilt = 0.0f; tilt <= 85.0f; tilt += 8.5f)
+            {
+                const Vector3 dir = DirectionAt(latitude, longitude);
+                const Vector3 normal = TiltedNormal(dir, tilt);
+                const WorldPosition position = PointAt(dir, kPlanetRadius + 17.25);
+                const TerrainRuleSample sample = MakePlanetRuleSample(position, normal, kPlanetRadius, kEveryMeasurement);
+
+                const float64 horizontal = std::sqrt(position.X * position.X + position.Z * position.Z);
+                const float64 radius = std::sqrt(horizontal * horizontal + position.Y * position.Y);
+                const float32 cosine = std::clamp(normal.x * static_cast<float32>(position.X / radius) +
+                                                      normal.y * static_cast<float32>(position.Y / radius) +
+                                                      normal.z * static_cast<float32>(position.Z / radius),
+                                                  -1.0f, 1.0f);
+                const float64 c = std::max(cosine, 0.0f);
+                const float32 slope =
+                    static_cast<float32>(Math::Atan2(std::sqrt((1.0 - c) * (1.0 + c)), c)) * kDegreesPerRadian;
+                const float32 lat =
+                    static_cast<float32>(Math::Atan2(std::abs(position.Y), horizontal)) * kDegreesPerRadian;
+                slopeMismatches += std::bit_cast<uint32>(sample.SlopeDegrees) == std::bit_cast<uint32>(slope) ? 0u : 1u;
+                latitudeMismatches +=
+                    std::bit_cast<uint32>(sample.LatitudeDegrees) == std::bit_cast<uint32>(lat) ? 0u : 1u;
+            }
+    EXPECT_EQ(slopeMismatches, 0u);
+    EXPECT_EQ(latitudeMismatches, 0u);
 }
 
 TEST(TerrainPlanetSurfaceRules, HeightIsMetersAboveTheReferenceRadius)
@@ -369,6 +410,34 @@ TEST(TerrainPlanetSurfaceRules, TheBarrenPresetHasDustOnlyOnGentleLowlands)
     EXPECT_NEAR(PresetAt("Barren", dir, -2000.0, 0.0f)[kDefaultDirtSlot], 1.0f, 1e-5f);
     EXPECT_NEAR(PresetAt("Barren", dir, -2000.0, 80.0f)[kDefaultRockSlot], 1.0f, 1e-5f) << "a steep lowland stays rock";
     EXPECT_NEAR(PresetAt("Barren", dir, 1000.0, 0.0f)[kDefaultRockSlot], 1.0f, 1e-5f);
+}
+
+// A ready-made rule is the row a rule set carries, so one rule added alone paints as it does in the set,
+// and only a rule that reads Latitude is kept to planets.
+TEST(TerrainPlanetSurfaceRules, TheReadyMadeRulesAreTheRuleSetsOwnRows)
+{
+    const TerrainHeightRangeMeters range = TestPlanetRange();
+    const TerrainSurfaceRulesEffect temperate = TerrainSurfaceRulePresets()[1].Make(range.Min, range.Max);
+    const TerrainSurfaceRulesEffect iceMoon = TerrainSurfaceRulePresets()[3].Make(range.Min, range.Max);
+    const auto templates = TerrainSurfaceRuleTemplates();
+    ASSERT_EQ(templates.size(), 2u);
+    EXPECT_EQ(templates[0].Name, "Snow at the poles");
+    EXPECT_EQ(templates[1].Name, "Rock on steep ground");
+
+    const TerrainSurfaceRule polar = templates[0].Make();
+    const TerrainSurfaceRule rock = templates[1].Make();
+    EXPECT_EQ(std::memcmp(&polar, &temperate.Rules[3], sizeof(TerrainSurfaceRule)), 0) << "not Temperate's polar row";
+    EXPECT_EQ(std::memcmp(&rock, &iceMoon.Rules[1], sizeof(TerrainSurfaceRule)), 0) << "not Ice Moon's cliff row";
+    for (const TerrainSurfaceRuleTemplate& entry : templates)
+    {
+        const TerrainSurfaceRule rule = entry.Make();
+        const bool readsLatitude = std::any_of(rule.Conditions, rule.Conditions + rule.ConditionCount,
+                                               [](const TerrainRuleCondition& condition) {
+                                                   return condition.Kind == TerrainRuleConditionKind::LatitudeDegrees;
+                                               });
+        EXPECT_EQ(entry.PlanetOnly, readsLatitude) << entry.Name;
+        EXPECT_FALSE(entry.Description.empty()) << entry.Name;
+    }
 }
 
 TEST(TerrainPlanetSurfaceRules, ThePlanetNoiseIsOneValueAtAPointInTheUnitRange)

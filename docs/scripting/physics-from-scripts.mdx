@@ -5,13 +5,13 @@ sidebar:
   order: 12
 ---
 
-A script reaches the physics world through the `Physics` class in `GameEngine.Scripting`, and reaches one entity's body through that entity's view, `entity.Physics`. A native C++ script calls the same functions in `PhysicsECS/PhysicsScriptApi.h`. Distances are in meters, velocities in meters per second, and impulses in newton seconds. +Y is up.
+A script reaches the physics world through the `Physics` class in `GameEngine.Scripting`, and reaches one entity's body through that entity's view, `entity.Physics`. The view is an extension property of `Entity` in `GameEngine.Scripting`: a file that reads it has `using GameEngine.Scripting;`, as every new-script template has. A native C++ script calls the same functions in `PhysicsECS/PhysicsScriptApi.h`. Distances are in meters, velocities in meters per second, and impulses in newton seconds. +Y is up.
 
 The physics world exists in play mode only. Outside play mode a ray cast returns false, a query for every body returns 0, a getter returns zero, and a setter does nothing. None of them throws.
 
 ## Entities
 
-`GameEngine.Entity` names an entity of the scene. It holds the engine's 32-bit entity id, so an id that a world call returns becomes an entity with `new Entity(id)`. `Entity.None` names no entity. A `default(Entity)` is the entity with id 0, which can be a real entity, so use `Entity.None` for "no entity".
+`GameEngine.Entity` names an entity of the scene. A world call that creates an entity returns it as an `Entity`, and a call that acts on an entity takes it. `Entity.None` names no entity, and it equals `default(Entity)`. [The Entity type](entity.mdx) says what a script can do with an entity.
 
 ## Cast a ray
 
@@ -35,7 +35,7 @@ public static bool RayCast(WorldPosition origin, Vector3 direction, out RayHit h
 ::::
 :::::
 
-`RayCast` finds the nearest body along the ray within `maxDistance`. It returns false when the ray hits nothing. The direction does not have to be of length 1. Only bodies on a layer of `layerMask` are hit. Trigger bodies stop the ray unless `ignoreTriggers` is true. [Physics queries](../physics/physics-queries.mdx#the-filter) tells how the filter works.
+`RayCast` finds the nearest body along the ray within `maxDistance`. It returns false when the ray hits nothing. The direction does not have to be of length 1. The call also returns false, with `hit` at its defaults, for an origin or a direction with a NaN or infinite component, for a direction too short or too long to normalize in float (shorter than about 1e-19 or longer than about 1.8e19), and for a `maxDistance` that is zero, negative, NaN or infinite. `RayCastAll` returns 0 for the same inputs. Only bodies on a layer of `layerMask` are hit. Trigger bodies stop the ray unless `ignoreTriggers` is true. [Physics queries](../physics/physics-queries.mdx#the-filter) tells how the filter works.
 
 `RayHit` holds the body's `Entity`, the hit `Point`, the surface `Normal` there, and the `Distance` from the origin. After a miss, `hit` holds the defaults: `Entity.None`, a zero point, and a normal of +Y.
 
@@ -114,7 +114,6 @@ The view of an entity reads and changes the velocity of the entity's `PhysicsBod
 | `AddImpulseAtPosition(impulse, position)` | The same at a point in world space (a `WorldPosition`), which also spins the body. |
 
 ```csharp title="Kick a ball"
-Entity ball = new Entity(ballId);
 ball.Physics.AddImpulse(new Vector3(0f, 2f, 5f));
 ```
 
@@ -161,8 +160,8 @@ public sealed class BrickScore : GameSystem
 
     public override void OnEnable()
     {
-        m_Brick = new Entity(BrickId);
-        m_Ball = new Entity(BallId);
+        m_Brick = FindBrick();
+        m_Ball = FindBall();
         m_Brick.Physics.ContactBegin += OnBrickHit;
     }
 
@@ -179,7 +178,7 @@ public sealed class BrickScore : GameSystem
 }
 ```
 
-`BrickId`, `BallId` and `AddScore` stand for your own code.
+`FindBrick`, `FindBall` and `AddScore` stand for your own code.
 
 The rules of an event:
 

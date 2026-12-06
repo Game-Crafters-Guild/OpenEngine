@@ -28,9 +28,7 @@ bool HasPathPrefix(const std::string& path, const std::string& prefix)
 {
     if (prefix.empty())
         return true;
-    if (path.size() < prefix.size())
-        return false;
-    if (path.compare(0, prefix.size(), prefix) != 0)
+    if (!path.starts_with(prefix))
         return false;
     // Require directory boundary: exact match, or next char is '/'.
     if (path.size() == prefix.size())

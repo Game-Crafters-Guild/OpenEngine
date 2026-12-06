@@ -65,6 +65,20 @@ protected:
     std::unique_ptr<FontAtlas> atlas;
 };
 
+class HostWriteTestTextArea : public TextArea
+{
+public:
+    void AddSecondaryCursor(int caret, int anchor = -1) const { AddExtraCursor(caret, anchor); }
+    size_t ExtraCursorCount() const { return m_ExtraCursors.size(); }
+    int TextValueChangeCount() const { return m_TextValueChangeCount; }
+
+protected:
+    void OnTextValueChanged() override { ++m_TextValueChangeCount; }
+
+private:
+    int m_TextValueChangeCount = 0;
+};
+
 } // namespace
 
 TEST(TextAreaInputTests, IgnoresNonTextControlCharacters)
@@ -126,6 +140,163 @@ TEST(TextAreaInputTests, SubmitModeEnterSubmitsAndShiftEnterBreaksTheLine)
     plain.SetSelection(1, 1);
     ASSERT_TRUE(plain.OnKey(Input::kKeyCode_Enter, 0, nullptr));
     EXPECT_EQ(plain.GetValue(), "a\n");
+}
+
+TEST(TextAreaInputTests, HostWriteMovesCaretToEndAndClearsSelectionAndExtraCursors)
+{
+    for (const bool notify : {false, true})
+    {
+        SCOPED_TRACE(notify ? "SetValue" : "SetValueWithoutNotify");
+
+        HostWriteTestTextArea area;
+        area.SetValue("alpha\nbeta");
+        area.SetSelection(1, 4);
+        area.AddSecondaryCursor(8, 6);
+        ASSERT_EQ(area.GetCaretIndex(), 4);
+        ASSERT_EQ(area.GetSelectionStart(), 1);
+        ASSERT_EQ(area.GetSelectionEnd(), 4);
+        ASSERT_EQ(area.ExtraCursorCount(), 1u);
+
+        if (notify)
+            area.SetValue("replacement text");
+        else
+            area.SetValueWithoutNotify("replacement text");
+
+        EXPECT_EQ(area.GetValue(), "replacement text");
+        EXPECT_EQ(area.GetCaretIndex(), 16);
+        EXPECT_EQ(area.GetSelectionStart(), -1);
+        EXPECT_EQ(area.GetSelectionEnd(), -1);
+        EXPECT_EQ(area.ExtraCursorCount(), 0u);
+        EXPECT_FALSE(area.OnKey(Input::kKeyCode_Escape, 0, nullptr));
+
+        ASSERT_TRUE(area.OnChar(static_cast<unsigned int>('!')));
+        EXPECT_EQ(area.GetValue(), "replacement text!");
+        EXPECT_EQ(area.GetCaretIndex(), 17);
+
+        // Shorter text clears selection and extra cursors and moves the caret to the new end.
+        area.SetSelection(5, 10);
+        area.AddSecondaryCursor(2, 1);
+        ASSERT_EQ(area.ExtraCursorCount(), 1u);
+        if (notify)
+            area.SetValue("hi");
+        else
+            area.SetValueWithoutNotify("hi");
+        EXPECT_EQ(area.GetCaretIndex(), 2);
+        EXPECT_EQ(area.GetSelectionStart(), -1);
+        EXPECT_EQ(area.GetSelectionEnd(), -1);
+        EXPECT_EQ(area.ExtraCursorCount(), 0u);
+
+        // Multi-byte UTF-8 text: byte 1 falls inside the first two-byte character.
+        area.SetValue("abc");
+        area.SetSelection(1, 2);
+        area.AddSecondaryCursor(3);
+        const std::string multiByte = "\xC3\xA9\xC3\xA9";
+        ASSERT_EQ(multiByte.size(), 4u);
+        if (notify)
+            area.SetValue(multiByte);
+        else
+            area.SetValueWithoutNotify(multiByte);
+        EXPECT_EQ(area.GetCaretIndex(), 4);
+        EXPECT_EQ(area.GetSelectionStart(), -1);
+        EXPECT_EQ(area.GetSelectionEnd(), -1);
+        EXPECT_EQ(area.ExtraCursorCount(), 0u);
+
+        ASSERT_TRUE(area.OnChar(static_cast<unsigned int>('!')));
+        EXPECT_EQ(area.GetValue(), multiByte + "!");
+        EXPECT_EQ(area.GetCaretIndex(), 5);
+
+        // Empty text puts the caret at byte 0 with no selection or extra cursors.
+        area.SetSelection(0, 5);
+        area.AddSecondaryCursor(2);
+        if (notify)
+            area.SetValue("");
+        else
+            area.SetValueWithoutNotify("");
+        EXPECT_EQ(area.GetCaretIndex(), 0);
+        EXPECT_EQ(area.GetSelectionStart(), -1);
+        EXPECT_EQ(area.GetSelectionEnd(), -1);
+        EXPECT_EQ(area.ExtraCursorCount(), 0u);
+    }
+}
+
+TEST(TextAreaInputTests, HostWriteOfIdenticalTextPreservesCaretSelectionAndExtraCursors)
+{
+    for (const bool notify : {false, true})
+    {
+        SCOPED_TRACE(notify ? "SetValue" : "SetValueWithoutNotify");
+
+        HostWriteTestTextArea area;
+        area.SetValue("hello\nworld");
+        const int changesBefore = area.TextValueChangeCount();
+        area.SetSelection(1, 4);
+        area.AddSecondaryCursor(8, 6);
+        ASSERT_EQ(area.GetCaretIndex(), 4);
+        ASSERT_EQ(area.ExtraCursorCount(), 1u);
+
+        if (notify)
+            area.SetValue("hello\nworld");
+        else
+            area.SetValueWithoutNotify("hello\nworld");
+
+        EXPECT_EQ(area.GetCaretIndex(), 4);
+        EXPECT_EQ(area.GetSelectionStart(), 1);
+        EXPECT_EQ(area.GetSelectionEnd(), 4);
+        EXPECT_EQ(area.ExtraCursorCount(), 1u);
+        EXPECT_EQ(area.TextValueChangeCount(), changesBefore);
+    }
+}
+
+TEST(TextAreaInputTests, MidTextEditingKeepsCaretPositionAcrossTypingKeysAndWriteBack)
+{
+    HostWriteTestTextArea area;
+    area.SetValue("1234");
+    const int initialChanges = area.TextValueChangeCount();
+    area.SetOnValueChanging([&area](const std::string& text) { area.SetValueWithoutNotify(text); });
+    area.SetSelection(1, 1);
+    ASSERT_EQ(area.GetCaretIndex(), 1);
+
+    ASSERT_TRUE(area.OnChar(static_cast<unsigned int>('5')));
+    EXPECT_EQ(area.GetValue(), "15234");
+    EXPECT_EQ(area.GetCaretIndex(), 2);
+
+    ASSERT_TRUE(area.OnChar(static_cast<unsigned int>('6')));
+    EXPECT_EQ(area.GetValue(), "156234");
+    EXPECT_EQ(area.GetCaretIndex(), 3);
+
+    ASSERT_TRUE(area.OnKey(Input::kKeyCode_Backspace, 0, nullptr));
+    EXPECT_EQ(area.GetValue(), "15234");
+    EXPECT_EQ(area.GetCaretIndex(), 2);
+
+    ASSERT_TRUE(area.OnKey(Input::kKeyCode_Delete, 0, nullptr));
+    EXPECT_EQ(area.GetValue(), "1534");
+    EXPECT_EQ(area.GetCaretIndex(), 2);
+
+    ASSERT_TRUE(area.OnKey(Input::kKeyCode_Enter, 0, nullptr));
+    EXPECT_EQ(area.GetValue(), "15\n34");
+    EXPECT_EQ(area.GetCaretIndex(), 3);
+
+    ASSERT_TRUE(area.OnKey(Input::kKeyCode_Backspace, 0, nullptr));
+    EXPECT_EQ(area.GetValue(), "1534");
+    EXPECT_EQ(area.GetCaretIndex(), 2);
+
+    UITesting::FixedScalePlatform platform(1.0f);
+    area.SetSelection(2, 3);
+    ASSERT_TRUE(area.OnKey(Input::kKeyCode_X, Input::kModControl, &platform));
+    EXPECT_EQ(area.GetValue(), "154");
+    EXPECT_EQ(area.GetCaretIndex(), 2);
+    EXPECT_EQ(platform.GetClipboardText(), "3");
+
+    platform.SetClipboardText("99");
+    ASSERT_TRUE(area.OnKey(Input::kKeyCode_V, Input::kModControl, &platform));
+    EXPECT_EQ(area.GetValue(), "15994");
+    EXPECT_EQ(area.GetCaretIndex(), 4);
+    EXPECT_EQ(area.TextValueChangeCount(), initialChanges + 8);
+
+    area.SetSelection(0, 0);
+    ASSERT_TRUE(area.OnKey(Input::kKeyCode_Backspace, 0, nullptr));
+    EXPECT_EQ(area.GetValue(), "15994");
+    EXPECT_EQ(area.GetCaretIndex(), 0);
+    EXPECT_EQ(area.TextValueChangeCount(), initialChanges + 8);
 }
 
 // =============================================================================

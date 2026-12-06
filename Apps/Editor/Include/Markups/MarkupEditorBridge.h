@@ -6,6 +6,10 @@
 #include "MarkupECS/MarkupRegionDisplayCache.h"
 #include "Markups/MarkupHighlightState.h"
 #include "Markups/MarkupRegion/MarkupRegionDisplay.h"
+#include "Mathematics/Matrix3x3.h"
+#include "Types/Color.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -16,7 +20,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine
@@ -194,39 +197,41 @@ private:
         bool operator==(const SeenMark&) const = default;
     };
 
-    using HandleSet = std::unordered_set<ECS::EntityHandle, ECS::EntityHandleHash>;
+    using HandleSet = FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash>;
 
     // One scene's saved state, by scene tag.
     struct SavedSceneState
     {
-        std::unordered_set<std::string> Hidden;
-        std::unordered_map<std::string, int64> Seen; // the last look's UpdatedUnix
+        FastHashSet<std::string, StringHash, std::equal_to<>> Hidden;
+        FastHashMap<std::string, int64, StringHash, std::equal_to<>> Seen; // the last look's UpdatedUnix
     };
 
     // What the edit rule compares a change against.
     struct EditBaseline
     {
-        float32 Matrix[16]{};
+        Mathematics::WorldPosition Position{};
+        Mathematics::Matrix3x3 Basis{glm::mat3(0.0f)}; // the placement's rotation times scale
         std::string Name;
         uint8 Shape = 0;
-        float32 Color[4]{};
+        ColorSRGB Color{0.0f, 0.0f, 0.0f, 0.0f}; // Markup::Color
         bool Region = false; // carries a MarkupRegion
     };
 
     // One world's state for its current lifecycle (a reset restarts its handles).
     struct WorldState
     {
-        std::unordered_map<ECS::EntityHandle, EditBaseline, ECS::EntityHandleHash> Baselines;
+        FastHashMap<ECS::EntityHandle, EditBaseline, ECS::EntityHandleHash> Baselines;
         uint64 HandleEpoch = 0;     // World::GetEntityHandleEpoch the state belongs to
         uint64 ResetGeneration = 0; // World::GetLifecycleResetGeneration the derived caches were read in
         HandleSet Hidden;
-        std::unordered_map<ECS::EntityHandle, SeenMark, ECS::EntityHandleHash> Seen;
+        FastHashMap<ECS::EntityHandle, SeenMark, ECS::EntityHandleHash> Seen;
         HandleSet Read; // handles whose saved state was read, or that were set this session
-        std::unordered_map<std::string, ECS::EntityHandle> TagOwners; // the handle a scene tag's saved state is
+        // The handle a scene tag's saved state is.
+        FastHashMap<std::string, ECS::EntityHandle, StringHash, std::equal_to<>> TagOwners;
         std::vector<ECS::EntityHandle> Unwritten; // changed before the file could key them
         // A duplicate's scene tag as copied from its original: not its own until a save
         // gives it another.
-        std::unordered_map<ECS::EntityHandle, std::string, ECS::EntityHandleHash> CopiedTags;
+        FastHashMap<ECS::EntityHandle, std::string, ECS::EntityHandleHash> CopiedTags;
         MarkupECS::MarkupRegionDisplayCache RegionDisplays;
         MarkupRegionFrameGround FrameGround;
         std::optional<uint64> FrameGroundFrame; // the frame FrameGround was read on
@@ -268,7 +273,7 @@ private:
     std::filesystem::path m_WorkspaceRoot;
     // Filled by the const readers too: the saved state is read per mark-up on first sight.
     mutable std::unordered_map<uint64, WorldState> m_Worlds; // by World::GetWorldId
-    mutable std::unordered_map<std::string, SavedSceneState> m_Saved; // by scene key
+    mutable FastHashMap<std::string, SavedSceneState, StringHash, std::equal_to<>> m_Saved; // by scene key
 
     // What the last CountUnseen counted against; any change counts again.
     struct UnseenCountKey

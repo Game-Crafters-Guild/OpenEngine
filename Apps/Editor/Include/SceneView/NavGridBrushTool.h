@@ -39,9 +39,7 @@ public:
     void Render(GizmoRenderContext& context) override;
 
     // Updated by the tool each frame
-    float BrushCenterX = 0.0f;
-    float BrushCenterY = 0.0f;
-    float BrushCenterZ = 0.0f;
+    Mathematics::WorldPosition BrushCenter{};
     uint32_t BrushRadius = 0; // 0 = single cell, 1 = 3x3, 2 = 5x5
     NavGridBrushMode Mode = NavGridBrushMode::Cost;
     bool Active = false;
@@ -56,7 +54,7 @@ public:
     void OnActivated() override;
     void OnDeactivated() override;
     void OnPointerEvent(const ScenePointerEvent& event) override;
-    void OnKeyEvent(const SceneKeyEvent& event) override;
+    bool OnKeyEvent(const SceneKeyEvent& event) override;
     void GatherGizmos(GizmoCollector& collector) override;
 
     // Save the current grid cost/blocked data to a .navgrid file via a native save dialog.
@@ -66,11 +64,11 @@ public:
     void SetUndoRedoService(Editor::UndoRedoService* undo) { m_UndoRedo = undo; }
 
 private:
-    // Raycast to find the grid cell under the mouse
-    bool RaycastToGrid(const GizmoRay& ray, float& outWorldX, float& outWorldZ, float& outWorldY);
+    // The exact point on the grid's plane under the pointer of `event`.
+    bool RaycastToGrid(const ScenePointerEvent& event, Mathematics::WorldPosition& outHit);
 
     // Paint cells within brush radius at the given world position
-    void PaintAtPosition(float worldX, float worldZ);
+    void PaintAtPosition(const Mathematics::WorldPosition& world);
 
     // Finalize the current paint stroke and push an undo command.
     void FinalizeStroke();

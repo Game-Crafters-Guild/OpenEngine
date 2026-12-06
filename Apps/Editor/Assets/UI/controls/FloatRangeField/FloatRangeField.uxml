@@ -1,0 +1,8 @@
+<!-- FloatRangeField (Apps/Editor/Include/UI/Controls/FloatRangeField.h): the first value, the word "to", then
+     the second value. The classes are the contract with FloatRangeField.cpp; FloatRangeField.css styles every
+     part. -->
+<UIElement class="float-range-field-group">
+  <FloatField class="float-range-field-value float-range-field-first" />
+  <Label class="float-range-field-to" text="to" />
+  <FloatField class="float-range-field-value float-range-field-second" />
+</UIElement>

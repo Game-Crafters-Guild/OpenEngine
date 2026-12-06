@@ -37,6 +37,7 @@ layout(set = 0, binding = 4) uniform sampler2D uHistory; // previous sharpened f
 
 layout(std140, set = 0, binding = 5) uniform FxaaResolveParams
 {
+    // Both matrices take positions relative to the render origin (ResolveTemporalReprojection).
     mat4 uInvViewProj;  // current frame, UNJITTERED (phase-stable reprojection)
     mat4 uPrevViewProj; // previous frame, UNJITTERED
     vec4 uExtent;       // xy = render size, zw = 1 / render size

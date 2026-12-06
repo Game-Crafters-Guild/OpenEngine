@@ -14,15 +14,18 @@
 #include "TerrainColorMap/TerrainColorMapCompose.h"
 #include "TerrainFieldUploader.h"
 #include "TerrainECS/TerrainColorMap/TerrainColorMap.h"
+#include "Mathematics/Vector2.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Materials/MaterialBuilder.h"
 #include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
+#include "../../../../Tests/TestTempDir.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -84,8 +87,7 @@ protected:
         if (!Device->Initialize(desc)) GTEST_SKIP() << "Vulkan unavailable";
         Feature = std::make_unique<TerrainRenderFeature>();
         ASSERT_TRUE(Feature->Initialize(Device.get()));
-        Cache = std::filesystem::temp_directory_path() / ("GrassRegionGpu-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
+        Cache = TestUtils::MakeUniqueTempDirectory("GrassRegionGpu");
     }
     void TearDown() override
     {
@@ -101,8 +103,7 @@ protected:
             Device->Shutdown();
         }
         std::error_code error;
-        if (!Cache.empty() && Cache.parent_path() == std::filesystem::temp_directory_path()
-            && Cache.filename().string().starts_with("GrassRegionGpu-"))
+        if (!Cache.empty())
             std::filesystem::remove_all(Cache, error);
     }
     BufferHandle Buffer(const void* data, size_t size, BufferUsage usage)
@@ -381,10 +382,10 @@ TEST_F(TerrainGrassRegionGpu, AdjacentComposedFieldsKeepEdgesThroughCoarseArriva
     const std::array<ResolvedModifier,1> modifiers{modifier};
     TiledTerrainData tiled{};
     tiled.GrassRegionsActive = true;
-    ComposeTerrainGrassField(tiled.GrassCoarseField,9,5,8,4,0,0,modifiers);
+    ComposeTerrainGrassField(tiled.GrassCoarseField,9,5,8,4,0,0,{},{},modifiers);
     auto left = std::make_unique<TerrainTileData>();
     left->LodState = TileLodState::Full;
-    ComposeTerrainGrassField(left->GrassField,5,5,4,4,0,0,modifiers);
+    ComposeTerrainGrassField(left->GrassField,5,5,4,4,0,0,{},{},modifiers);
     auto right = std::make_unique<TerrainTileData>();
     right->LodState = TileLodState::Coarse;
     // Arrival after modifiers: no per-tile field yet, so upload samples the
@@ -406,7 +407,7 @@ TEST_F(TerrainGrassRegionGpu, AdjacentComposedFieldsKeepEdgesThroughCoarseArriva
     checkEdges(read);
     auto& arrived=*tiled.Tiles.at(TileCoord{1,0});
     arrived.LodState=TileLodState::Full;
-    ComposeTerrainGrassField(arrived.GrassField,5,5,4,4,4,0,modifiers);
+    ComposeTerrainGrassField(arrived.GrassField,5,5,4,4,4,0,{},{},modifiers);
     ASSERT_TRUE(Uploader.UpdateAtlas(*Feature,Handle,tiled,geometry,rows,nullptr));
     read=ReadMap(TerrainFieldMap::Atlas,14,14);
     checkEdges(read);
@@ -501,7 +502,7 @@ class TerrainColorMapGpu : public TerrainGrassRegionGpu
 protected:
     // Samples `texture` at each UV with a linear clamp sampler in a compute stage and returns the
     // filtered RGBA, decoded as the surface reads it.
-    std::vector<std::array<float32, 4>> Sample(TextureHandle texture, const std::vector<std::array<float32, 2>>& uvs)
+    std::vector<Mathematics::Vector4> Sample(TextureHandle texture, const std::vector<Mathematics::Vector2>& uvs)
     {
         std::filesystem::create_directories(Cache);
         const auto source = Cache / "color_map_sample.comp";
@@ -535,9 +536,9 @@ protected:
         sampler.minFilter = sampler.magFilter = 1;
         sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = 2;
         Sampler = Device->CreateSampler(sampler);
-        std::vector<std::array<float32, 4>> values(uvs.size());
+        std::vector<Mathematics::Vector4> values(uvs.size());
         for (size_t i = 0; i < uvs.size(); ++i)
-            values[i] = {uvs[i][0], uvs[i][1], 0.0f, 0.0f};
+            values[i] = Mathematics::Vector4(uvs[i].x, uvs[i].y, 0.0f, 0.0f);
         const size_t bytes = values.size() * sizeof(values[0]);
         const auto buffer = Buffer(values.data(), bytes, BufferUsage::Storage);
         Device->UpdateImageBinding(DescriptorSet, 0, texture);
@@ -600,7 +601,7 @@ protected:
 TEST_F(TerrainColorMapGpu, TheMidpointOfAWrittenAndAnUnwrittenTexelIsTheHalfMix)
 {
     // 2 x 1: the left texel holds colour (0.6, 0.3, 0.1) at weight 0.8, the right one nothing.
-    const float32 color[3] = {0.6f, 0.3f, 0.1f};
+    const Mathematics::Vector3 color{0.6f, 0.3f, 0.1f};
     const float32 weight = 0.8f;
     TerrainColorMap map;
     map.Width = 2;
@@ -626,7 +627,7 @@ TEST_F(TerrainColorMapGpu, TheMidpointOfAWrittenAndAnUnwrittenTexelIsTheHalfMix)
     for (uint32 c = 0; c < 4; ++c)
         EXPECT_NEAR(samples[1][c], samples[0][c] * 0.5f, 2e-3f) << c;
     // So the ground reads the half mix: ground x (1 - a/2) + c a/2 = mix(ground, c, a/2).
-    const float32 ground[3] = {0.10f, 0.16f, 0.035f};
+    const Mathematics::Vector3 ground{0.10f, 0.16f, 0.035f};
     for (uint32 c = 0; c < 3; ++c)
     {
         const float32 applied = ground[c] * (1.0f - samples[1][3]) + samples[1][c];
@@ -704,6 +705,32 @@ TEST_F(TerrainColorMapGpu, AResampledTileMapBlendsItsColorInLinearLight)
     const uint8* mid = &atlas[(static_cast<size_t>(3) * geometry.AtlasDim + 3) * kTerrainColorMapChannels];
     EXPECT_EQ(mid[0], EncodeLinearToSrgbByte(0.5f));
     EXPECT_EQ(mid[3], 128) << "the weight is linear and filters as bytes";
+}
+
+// The fixture's SetUp, TearDown and shader cache folder, for a test of the fixture itself.
+class TerrainGrassRegionGpuAccess : public TerrainGrassRegionGpu
+{
+public:
+    using TerrainGrassRegionGpu::Cache;
+    using TerrainGrassRegionGpu::SetUp;
+    using TerrainGrassRegionGpu::TearDown;
+    void TestBody() override {}
+};
+
+// The temp folder of a test program ends in a separator, as the temp folder of macOS and Windows does.
+TEST(TerrainGrassRegionGpuTearDown, RemovesTheShaderCacheFolder)
+{
+    ASSERT_FALSE(std::filesystem::temp_directory_path().has_filename()) << "the temp folder ends in a separator";
+    TerrainGrassRegionGpuAccess fixture;
+    fixture.SetUp();
+    if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure())
+        return;
+    const std::filesystem::path cache = fixture.Cache;
+    std::filesystem::create_directories(cache / "cache");
+
+    fixture.TearDown();
+
+    EXPECT_FALSE(std::filesystem::exists(cache)) << cache;
 }
 
 } // namespace

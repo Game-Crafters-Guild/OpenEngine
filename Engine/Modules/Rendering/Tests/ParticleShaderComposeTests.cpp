@@ -2,13 +2,15 @@
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Core/Device.h"
+#include "Source/Materials/Shader/SpirvInstructions.h"
+#include "Types/FlatMap.h"
 #include "TestUtils.h"
 #include <algorithm>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
+#include <optional>
+#include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -117,11 +119,7 @@ struct RestoreProfile
     ~RestoreProfile() { SetCompatShaderProfile(original); }
 };
 
-// The SPIR-V opcodes the discard guard reads.
-constexpr uint32_t kOpEntryPoint = 15;
-constexpr uint32_t kOpFunction = 54;
-constexpr uint32_t kOpFunctionEnd = 56;
-constexpr uint32_t kOpFunctionCall = 57;
+// The SPIR-V discard opcodes and fragment execution model the discard guard reads.
 constexpr uint32_t kOpKill = 252;
 constexpr uint32_t kOpTerminateInvocation = 4416;
 constexpr uint32_t kExecutionModelFragment = 4;
@@ -132,17 +130,17 @@ constexpr uint32_t kExecutionModelFragment = 4;
 constexpr uint32_t kDerivativeReads[] = {87, 89, 91, 93, 305, 307, 309, 311, 105,
                                          207, 208, 209, 210, 211, 212, 213, 214, 215};
 
-using FunctionBodies = std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, std::vector<uint32_t>>>>;
+using FunctionBodies = FlatMap<uint32_t, std::vector<std::pair<uint32_t, std::vector<uint32_t>>>>;
 
 // The opcodes of `function` in program order, every call expanded in place.
 void Flatten(const FunctionBodies& functions, uint32_t function, int depth, std::vector<uint32_t>& opcodes)
 {
-    const auto found = functions.find(function);
-    if (found == functions.end() || depth > 64)
+    const auto* found = functions.Find(function);
+    if (found == nullptr || depth > 64)
         return;
-    for (const auto& [opcode, operands] : found->second)
+    for (const auto& [opcode, operands] : *found)
     {
-        if (opcode == kOpFunctionCall && operands.size() >= 3)
+        if (opcode == Spirv::kOpFunctionCall && operands.size() >= 3)
             Flatten(functions, operands[2], depth + 1, opcodes);
         else
             opcodes.push_back(opcode);
@@ -155,34 +153,48 @@ struct DiscardOrder
     int DerivativeReadsAfterFirstDiscard = 0;
 };
 
+struct FunctionBodyCollector
+{
+    FunctionBodies Functions;
+    uint32_t Entry = 0;
+    uint32_t Current = 0;
+
+    bool Visit(uint32_t opcode, std::span<const uint32_t> operands)
+    {
+        if (opcode == Spirv::kOpEntryPoint && operands.size() >= 2 && operands[0] == kExecutionModelFragment)
+            Entry = operands[1];
+        if (opcode == Spirv::kOpFunction && operands.size() >= 2)
+            Current = operands[1];
+        else if (opcode == Spirv::kOpFunctionEnd)
+            Current = 0;
+        else if (Current != 0)
+            Functions.GetOrInsert(Current).emplace_back(
+                opcode, std::vector<uint32_t>(operands.begin(), operands.end()));
+        return true;
+    }
+};
+
 // Reads a fragment stage's SPIR-V in program order from its entry point.
 DiscardOrder ReadDiscardOrder(const std::vector<uint8_t>& bytes)
 {
-    std::vector<uint32_t> words(bytes.size() / 4u);
-    std::memcpy(words.data(), bytes.data(), words.size() * 4u);
-    FunctionBodies functions;
-    uint32_t entry = 0;
-    uint32_t current = 0;
-    for (size_t at = 5; at < words.size();)
+    const std::optional<std::vector<uint32_t>> words = ReadSpirvWords(bytes);
+    if (!words)
     {
-        const uint32_t count = words[at] >> 16;
-        const uint32_t opcode = words[at] & 0xFFFFu;
-        if (count == 0 || at + count > words.size())
-            break;
-        std::vector<uint32_t> operands(words.begin() + static_cast<std::ptrdiff_t>(at + 1),
-                                       words.begin() + static_cast<std::ptrdiff_t>(at + count));
-        if (opcode == kOpEntryPoint && operands.size() >= 2 && operands[0] == kExecutionModelFragment)
-            entry = operands[1];
-        if (opcode == kOpFunction && operands.size() >= 2)
-            current = operands[1];
-        else if (opcode == kOpFunctionEnd)
-            current = 0;
-        else if (current != 0)
-            functions[current].emplace_back(opcode, std::move(operands));
-        at += count;
+        ADD_FAILURE() << "invalid SPIR-V header (" << bytes.size() << " bytes)";
+        return {};
+    }
+    FunctionBodyCollector collector;
+    const bool wellFormed =
+        ForEachSpirvInstruction(*words, [&collector](uint32_t opcode, std::span<const uint32_t> operands) {
+            return collector.Visit(opcode, operands);
+        });
+    if (!wellFormed)
+    {
+        ADD_FAILURE() << "malformed SPIR-V instruction stream";
+        return {};
     }
     std::vector<uint32_t> opcodes;
-    Flatten(functions, entry, 0, opcodes);
+    Flatten(collector.Functions, collector.Entry, 0, opcodes);
     DiscardOrder order;
     for (const uint32_t opcode : opcodes)
     {

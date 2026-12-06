@@ -136,15 +136,13 @@ namespace GameEngine.Editor.Managed
             catch { return -1; }
         }
 
+        /// <summary>Runs the [PlayModeTick] hooks. ManagedSystemBridge ticks the C# systems in the frame's system pass.</summary>
         public static int Tick(float deltaSeconds)
         {
             try
             {
                 try { EnsureBuilt(); }
                 catch (Exception ex) { LogTickError("hook discovery", ex); }
-
-                try { GameSystemRunner.Tick(deltaSeconds); }
-                catch (Exception ex) { LogTickError("GameSystemRunner.Tick", ex); }
 
                 foreach (var fn in s_ticks)
                 {

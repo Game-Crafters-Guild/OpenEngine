@@ -1,6 +1,6 @@
 // GPU resource lifetime: destruction is always deferred outside teardown.
 //
-// The device destroys buffers/textures/views/samplers by queueing them against
+// The device destroys buffers/textures/views/samplers/pipelines by queueing them against
 // the value each queue's next submit will signal, or against a frame slot's
 // fence on a device with no timeline semaphore. Nothing in the runtime bypasses
 // that. These tests pin the observable contract via IDevice::GetResourcePoolStats.
@@ -9,13 +9,19 @@
 
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
+#include "TestUtils.h"
+#include "Tests/ScopedEnvVar.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -23,6 +29,7 @@
 #include <vector>
 
 using namespace GameEngine::Rendering;
+using GameEngine::Rendering::Tests::CreateStorageComputePipeline;
 
 namespace
 {
@@ -42,6 +49,7 @@ std::unique_ptr<IDevice> MakeHeadlessDevice()
     DeviceDesc dd{};
     dd.preferredAPI = GraphicsAPI::Vulkan;
     dd.enableDynamicRendering = true;
+    dd.allowFaultInjectionFromEnvironment = true;
     auto dev = DeviceFactory::CreateDevice(dd);
     if (!dev || !dev->Initialize(dd))
     {
@@ -102,6 +110,21 @@ SamplerHandle MakeSampler(IDevice& dev)
     SamplerDesc sd{};
     return dev.CreateSampler(sd);
 }
+
+// Runs frames until the deferred buffer, texture and pipeline queues are back at `baseline`.
+bool RetireDeferredDestroys(IDevice& dev, const IDevice::ResourcePoolStats& baseline)
+{
+    constexpr int kMaxRetireFrames = 16;
+    for (int frame = 0; frame < kMaxRetireFrames; ++frame)
+    {
+        RunOneFrame(dev);
+        const IDevice::ResourcePoolStats stats = dev.GetResourcePoolStats();
+        if (stats.deferredBuffers <= baseline.deferredBuffers && stats.deferredTextures <= baseline.deferredTextures &&
+            stats.deferredPipelines <= baseline.deferredPipelines)
+            return true;
+    }
+    return false;
+}
 } // namespace
 
 // Destroying a resource used by an in-flight submission must outlive that
@@ -130,7 +153,7 @@ TEST(DeferredDestructionTimeline, DestroyAfterSubmit_IsGPUChronologicallySafe)
     rp.colorTargets[0] = tex;
     rp.colorTargetCount = 1;
     rp.clearColor[0] = true;
-    rp.clearColorValue[0][3] = 1.0f;
+    rp.clearColorValue[0].a = 1.0f;
     cl->BeginRenderPass(rp);
     cl->EndRenderPass();
     cl->End();
@@ -337,6 +360,93 @@ TEST(DeferredDestructionTimeline, ConcurrentDestroysQueueEveryHandle)
     dev->WaitForIdle();
 }
 
+// A destroyed pipeline reads as dead at once and leaves the retire list at a BeginFrame once
+// every queue has passed its tag, not only at a full drain.
+TEST(DeferredDestructionTimeline, DestroyedPipelineRetiresAtBeginFrame)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "no Vulkan device available";
+    }
+    RunOneFrame(*dev);
+    dev->WaitForIdle();
+
+    const PipelineHandle pipeline = CreateStorageComputePipeline(*dev, "minimal_test.comp.spv", "Retire.Compute");
+    ASSERT_TRUE(pipeline.IsValid());
+    const IDevice::ResourcePoolStats baseline = dev->GetResourcePoolStats();
+
+    dev->DestroyPipeline(pipeline);
+    EXPECT_FALSE(dev->IsPipelineAlive(pipeline));
+    ASSERT_EQ(dev->GetResourcePoolStats().deferredPipelines, baseline.deferredPipelines + 1u);
+
+    EXPECT_TRUE(RetireDeferredDestroys(*dev, baseline)) << "the destroyed pipeline did not retire";
+    dev->WaitForIdle();
+}
+
+namespace
+{
+// Signals `semaphore` to 1 from the transfer queue when `release` is ready, or after
+// kWatchdogTimeout, so that a `BeginFrame` that waits on the graphics queue ends.
+void ReleaseGraphicsQueue(IDevice& dev, SemaphoreHandle semaphore, std::future<void> release)
+{
+    constexpr std::chrono::seconds kWatchdogTimeout{10};
+    release.wait_for(kWatchdogTimeout);
+    auto signal = dev.CreateCommandList(IDevice::QueueType::Transfer);
+    if (!signal)
+        return;
+    signal->Begin();
+    signal->End();
+    dev.QueueSubmit(IDevice::QueueType::Transfer, {signal.get()}, {}, {{semaphore, 1}});
+}
+} // namespace
+
+// A BeginFrame while the graphics queue still runs earlier work keeps the destroyed pipeline:
+// the sweep retires it only after the GPU passes its tag. The graphics queue waits on a
+// semaphore that the transfer queue signals after the check.
+TEST(DeferredDestructionTimeline, DestroyedPipelineStaysWhileTheGpuIsBehind)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "no Vulkan device available";
+    }
+    if (dev->GetTransferQueueFamilyIndex() == dev->GetGraphicsQueueFamilyIndex())
+    {
+        GTEST_SKIP() << "needs a transfer queue family of its own to release the waiting graphics queue";
+    }
+    const SemaphoreHandle gate = dev->CreateTimelineSemaphore(0);
+    ASSERT_TRUE(gate.IsValid());
+    const PipelineHandle pipeline = CreateStorageComputePipeline(*dev, "minimal_test.comp.spv", "Behind.Compute");
+    ASSERT_TRUE(pipeline.IsValid());
+    const size_t before = dev->GetResourcePoolStats().deferredPipelines;
+
+    ASSERT_TRUE(dev->BeginFrame());
+    auto blocked = dev->CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_TRUE(blocked);
+    blocked->Begin();
+    blocked->SetPipeline(pipeline);
+    blocked->End();
+    ASSERT_TRUE(dev->QueueSubmit(IDevice::QueueType::Graphics, {blocked.get()}, {{gate, 1}}, {}));
+
+    std::promise<void> release;
+    std::thread releaser(ReleaseGraphicsQueue, std::ref(*dev), gate, release.get_future());
+
+    dev->DestroyPipeline(pipeline);
+    dev->Present();
+    const bool begun = dev->BeginFrame();
+    const size_t whileBehind = dev->GetResourcePoolStats().deferredPipelines;
+    release.set_value();
+    releaser.join();
+
+    EXPECT_TRUE(begun);
+    EXPECT_EQ(whileBehind, before + 1u) << "the sweep retired the pipeline before the GPU passed its tag";
+    dev->Present();
+    dev->WaitForIdle();
+    EXPECT_EQ(dev->GetResourcePoolStats().deferredPipelines, before);
+    dev->DestroySemaphore(gate);
+}
+
 // Upload staging buffers retire on the transfer timeline rather than on the
 // per-queue destroy tags, so they carry their own depth. This pins that depth as
 // an instrument: it must climb one entry per staged upload and return to its
@@ -481,6 +591,23 @@ TEST(DeferredDestructionTimeline, UpdateBufferStagingSizeIsPayloadNotOffset)
 
 namespace
 {
+// MoltenVK removes each destroyed VkBuffer by scanning live-buffer vectors in
+// MVKDevice::removeBuffer and MVKDeviceMemory::removeBuffer, so vkDestroyBuffer
+// scales with the live batch size and masks engine drain complexity.
+bool IsMoltenVkDriver(const IDevice& dev)
+{
+    const auto* vulkan = dynamic_cast<const VulkanDevice*>(&dev);
+    if (!vulkan || vulkan->GetVkPhysicalDevice() == VK_NULL_HANDLE)
+        return false;
+    VkPhysicalDeviceDriverProperties driverProperties{};
+    driverProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &driverProperties;
+    vkGetPhysicalDeviceProperties2(vulkan->GetVkPhysicalDevice(), &properties);
+    return driverProperties.driverID == VK_DRIVER_ID_MOLTENVK;
+}
+
 // Creates `count` buffers, destroys all of them in one frame and returns the
 // wall time of the frames that retire them. Returns no value when a create
 // fails or the retire does not finish in kMaxRetireFrames.
@@ -521,6 +648,10 @@ TEST(DeferredDestructionTimeline, BufferDestroyDrainIsLinearInBatchSize)
     {
         GTEST_SKIP() << "no Vulkan device available";
     }
+    if (IsMoltenVkDriver(*dev))
+    {
+        GTEST_SKIP() << "MoltenVK vkDestroyBuffer scans live-buffer vectors in O(N), masking engine drain scaling";
+    }
     RunOneFrame(*dev);
     dev->WaitForIdle();
 
@@ -552,4 +683,100 @@ TEST(DeferredDestructionTimeline, BufferDestroyDrainIsLinearInBatchSize)
                                   << smallSeconds << " s for " << kSmallBatch << " buffers, " << largeSeconds
                                   << " s for " << kLargeBatch << ")";
     dev->WaitForIdle();
+}
+
+// The byte readers are running totals of the allocator's buffer and image bytes. A create adds
+// its allocation's size, and the retire of its destroy subtracts exactly that size, also when
+// other allocations of other sizes stay live.
+TEST(DeferredDestructionTimeline, ByteTotalsDropByWhatEachRetiredResourceAdded)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "no Vulkan device available";
+    }
+    RunOneFrame(*dev);
+    dev->WaitForIdle();
+
+    constexpr std::array<size_t, 3> kBufferSizes{256u, 64u * 1024u, 1024u * 1024u};
+    constexpr std::array<uint32_t, 2> kTextureSides{4u, 256u};
+    constexpr size_t kBytesPerTexel = 4u;
+
+    const size_t bufferBytesBefore = dev->DebugGetBufferBytes();
+    const size_t textureBytesBefore = dev->DebugGetTextureBytes();
+    const size_t bufferCountBefore = dev->DebugGetBufferRegistryCount();
+    const size_t imageCountBefore = dev->DebugGetImageRegistryCount();
+
+    std::vector<BufferHandle> buffers;
+    std::vector<size_t> bufferBytesAdded;
+    for (const size_t size : kBufferSizes)
+    {
+        const size_t start = dev->DebugGetBufferBytes();
+        buffers.push_back(MakeDeviceLocalBuffer(*dev, size));
+        ASSERT_TRUE(buffers.back().IsValid());
+        bufferBytesAdded.push_back(dev->DebugGetBufferBytes() - start);
+        EXPECT_GE(bufferBytesAdded.back(), size) << "a " << size << " B buffer added less than its size";
+    }
+
+    std::vector<TextureHandle> textures;
+    for (const uint32_t side : kTextureSides)
+    {
+        TextureDesc td{};
+        td.width = side;
+        td.height = side;
+        td.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+        td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
+        const size_t start = dev->DebugGetTextureBytes();
+        textures.push_back(dev->CreateTexture(td));
+        ASSERT_TRUE(textures.back().IsValid());
+        const size_t added = dev->DebugGetTextureBytes() - start;
+        EXPECT_GE(added, static_cast<size_t>(side) * side * kBytesPerTexel)
+            << "a " << side << "x" << side << " texture added less than its texels";
+    }
+    EXPECT_EQ(dev->DebugGetBufferRegistryCount(), bufferCountBefore + kBufferSizes.size());
+    EXPECT_EQ(dev->DebugGetImageRegistryCount(), imageCountBefore + kTextureSides.size());
+
+    // The middle buffer goes first: the total drops by what that buffer added, not by another's size.
+    const IDevice::ResourcePoolStats baseline = dev->GetResourcePoolStats();
+    dev->DestroyBuffer(buffers[1]);
+    ASSERT_TRUE(RetireDeferredDestroys(*dev, baseline)) << "the destroy did not retire";
+    EXPECT_EQ(dev->DebugGetBufferBytes(), bufferBytesBefore + bufferBytesAdded[0] + bufferBytesAdded[2]);
+    EXPECT_EQ(dev->DebugGetBufferRegistryCount(), bufferCountBefore + kBufferSizes.size() - 1);
+    EXPECT_EQ(dev->DebugGetImageRegistryCount(), imageCountBefore + kTextureSides.size());
+
+    dev->DestroyBuffer(buffers[0]);
+    dev->DestroyBuffer(buffers[2]);
+    for (const TextureHandle texture : textures)
+        dev->DestroyTexture(texture);
+    ASSERT_TRUE(RetireDeferredDestroys(*dev, baseline)) << "the destroys did not retire";
+    EXPECT_EQ(dev->DebugGetBufferBytes(), bufferBytesBefore);
+    EXPECT_EQ(dev->DebugGetTextureBytes(), textureBytesBefore);
+    EXPECT_EQ(dev->DebugGetBufferRegistryCount(), bufferCountBefore);
+    EXPECT_EQ(dev->DebugGetImageRegistryCount(), imageCountBefore);
+    dev->WaitForIdle();
+}
+
+// A texture whose image view fails to create frees its image, so it leaves the image count and
+// the image bytes as they were.
+TEST(DeferredDestructionTimeline, FailedImageViewLeavesNoImageInTheTotals)
+{
+    constexpr const char* kFailingName = "FailedImageViewTexture";
+    const Tests::ScopedEnvVar failView("GE_VK_FORCE_IMAGE_VIEW_FAILURE", kFailingName);
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "no Vulkan device available";
+    }
+    const size_t imageCountBefore = dev->DebugGetImageRegistryCount();
+    const size_t textureBytesBefore = dev->DebugGetTextureBytes();
+
+    TextureDesc td{};
+    td.width = 64;
+    td.height = 64;
+    td.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
+    td.debugName = kFailingName;
+    EXPECT_FALSE(dev->CreateTexture(td).IsValid());
+    EXPECT_EQ(dev->DebugGetImageRegistryCount(), imageCountBefore);
+    EXPECT_EQ(dev->DebugGetTextureBytes(), textureBytesBefore);
 }

@@ -1,13 +1,17 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "EditorChangeNotifications.h"
+#include "Editor/Entities/EntityDisplayName.h"
 #include "Editor/Hierarchy/HierarchyReparent.h"
+#include "UndoRedo/History/HistoryValueFormatter.h"
 #include "UndoRedo/IEditorCommand.h"
 
 #include "Components/Hierarchy.h"
@@ -32,9 +36,11 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
     // The per-entity state a move changes; captured by the hierarchy helpers that perform the move.
     using EntityState = HierarchyEntityState;
 
+    /// `moved` holds the entities the user moved; `before` and `after` also hold the siblings the move renumbered.
     ReparentReorderEntitiesCommand(std::string name,
                                   ECS::World* world,
                                   EditorChangeNotifications* notifications,
+                                  std::span<const ECS::EntityHandle> moved,
                                   std::vector<EntityState> before,
                                   std::vector<EntityState> after)
         : m_Name(std::move(name))
@@ -43,9 +49,21 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
         , m_Before(std::move(before))
         , m_After(std::move(after))
     {
+        if (!m_World)
+            return;
+        m_Reparented = HistoryValueFormatter::ObjectList(EntityRootDisplayNames(*m_World, ReparentedEntities()));
+        m_Reordered = HistoryValueFormatter::ObjectList(EntityRootDisplayNames(*m_World, moved));
     }
 
     const char* GetName() const override { return m_Name.c_str(); }
+    /// "Reparented: Lamp" names the entities that have a new parent. A move that only reorders is
+    /// "Reordered: Lamp", named by the moved entities; with none, the name.
+    std::string GetTitle() const override
+    {
+        if (!m_Reparented.empty())
+            return "Reparented: " + m_Reparented;
+        return m_Reordered.empty() ? m_Name : "Reordered: " + m_Reordered;
+    }
     void Do() override { Redo(); }
 
     // Some Windows headers define `Undo` macros that also interfere with qualified enum values.
@@ -54,6 +72,23 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
     void Redo() override { ApplyStates(m_After, /*kind=*/EditorChangeNotifications::ChangeKind::Commit); }
 
   private:
+    // The entities whose parent differs between the states before and after the move.
+    std::vector<ECS::EntityHandle> ReparentedEntities() const
+    {
+        std::vector<ECS::EntityHandle> entities;
+        for (const EntityState& after : m_After)
+        {
+            const auto before = std::find_if(m_Before.begin(), m_Before.end(), [&after](const EntityState& state)
+                                             { return state.entity == after.entity; });
+            const ECS::EntityHandle oldParent = before != m_Before.end() && before->hadParent ? before->parent.Entity
+                                                                                              : ECS::EntityHandle{};
+            const ECS::EntityHandle newParent = after.hadParent ? after.parent.Entity : ECS::EntityHandle{};
+            if (oldParent != newParent)
+                entities.push_back(after.entity);
+        }
+        return entities;
+    }
+
     void ApplyStates(const std::vector<EntityState>& states, EditorChangeNotifications::ChangeKind kind)
     {
         if (!m_World)
@@ -97,6 +132,8 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
 
   private:
     std::string m_Name;
+    std::string m_Reparented;
+    std::string m_Reordered;
     ECS::World* m_World = nullptr;                       // not owned
     EditorChangeNotifications* m_Notifications = nullptr; // not owned
     std::vector<EntityState> m_Before;

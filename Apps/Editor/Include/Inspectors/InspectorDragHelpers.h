@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -42,13 +43,18 @@ namespace InspectorDrag
 struct DragState
 {
     Label* draggingLabel = nullptr;
-    FloatField* draggingFloatField = nullptr;
+    // A FloatField or a DoubleField, and the call that commits its value.
+    UIElement* draggingRealField = nullptr;
+    std::function<void()> notifyRealFieldChanged;
     IntField* draggingIntField = nullptr;
     Toggle* draggingToggle = nullptr;
     Slider* draggingSlider = nullptr;
     float dragStartX = 0.0f;
-    float dragStartFloatValue = 0.0f;
+    // The start value of a real field or a slider.
+    float64 dragStartRealValue = 0.0;
     int dragStartIntValue = 0;
+    // The number field showed the mixed dash when the drag began; a cancel shows it again.
+    bool dragStartMixed = false;
     bool dragDidMove = false;
 };
 
@@ -193,7 +199,8 @@ inline void ClearLabelDragState()
     }
     state.draggingSlider = nullptr;
     state.draggingToggle = nullptr;
-    state.draggingFloatField = nullptr;
+    state.draggingRealField = nullptr;
+    state.notifyRealFieldChanged = nullptr;
     state.draggingIntField = nullptr;
     state.dragDidMove = false;
 }
@@ -206,7 +213,7 @@ inline void FinalizeAndClearLabelDragState()
     auto& state = GetDragState();
     const bool didMove = state.dragDidMove;
     Slider* slider = state.draggingSlider;
-    FloatField* floatField = state.draggingFloatField;
+    std::function<void()> notifyRealField = state.draggingRealField ? state.notifyRealFieldChanged : nullptr;
     IntField* intField = state.draggingIntField;
     ClearLabelDragState();
 
@@ -214,8 +221,8 @@ inline void FinalizeAndClearLabelDragState()
     {
         if (slider)
             slider->NotifyValueChanged();
-        else if (floatField)
-            floatField->NotifyValueChanged();
+        else if (notifyRealField)
+            notifyRealField();
         else if (intField)
             intField->NotifyValueChanged();
     }
@@ -478,32 +485,44 @@ inline bool BeginLabelDragPastThreshold(UIElement* element, bool& dragBegun, flo
 }
 
 // Ends this label's drag on kEventMouseCancel (Escape or another button). A drag that moved the value
-// gets its start value back through restoreStartValue, and onChanged commits it once.
+// gets its start value back through restoreStartValue. When that returns false (the field's host takes no
+// cancel), onChanged commits the start value once.
 inline void CancelLabelDrag(UIEvent& e, const Label* label, bool dragDidMove,
-                            const std::function<void(const DragState& start)>& restoreStartValue,
+                            const std::function<bool(const DragState& start)>& restoreStartValue,
                             const std::function<void()>& onChanged)
 {
     if (GetDragState().draggingLabel != label)
         return;
     const DragState start = GetDragState();
     ClearLabelDragState();
-    if (dragDidMove)
-    {
-        restoreStartValue(start);
-        if (onChanged)
-            onChanged();
-    }
+    if (dragDidMove && !restoreStartValue(start) && onChanged)
+        onChanged();
     e.Stop();
 }
 
-// Set up drag-to-adjust on a label for a FloatField. Double-click on label resets to defaultValue.
-inline void SetupLabelDragFloat(Label* label, FloatField* field,
+// Puts a number field back at a cancelled drag's start value, and its dash when it was mixed, then hands the
+// cancel to the field's host. Returns false when the host takes no cancel.
+template <typename NumberField, typename Value>
+inline bool RestoreNumberFieldDragStart(NumberField* field, Value startValue, bool startMixed)
+{
+    field->SetValue(startValue);
+    if (startMixed)
+        field->SetMixed();
+    return field->NotifyCancelled();
+}
+
+// Set up drag-to-adjust on a label for a FloatField or a DoubleField. Double-click on label resets to defaultValue.
+// The field's None value stands outside [minValue, maxValue]: a reset to it is not clamped, and a drag
+// from it starts at the nearest end of the range.
+template <typename RealField>
+inline void SetupLabelDragFloat(Label* label, RealField* field,
                                 std::function<void()> onChanging = nullptr,
                                 std::function<void()> onChanged = nullptr,
-                                float defaultValue = 0.0f,
-                                float minValue = -std::numeric_limits<float>::infinity(),
-                                float maxValue = std::numeric_limits<float>::infinity())
+                                typename RealField::ValueType defaultValue = 0,
+                                typename RealField::ValueType minValue = -std::numeric_limits<typename RealField::ValueType>::infinity(),
+                                typename RealField::ValueType maxValue = std::numeric_limits<typename RealField::ValueType>::infinity())
 {
+    using Value = typename RealField::ValueType;
     if (IsLabelDragDisabled(label) || !field)
         return;
 
@@ -523,7 +542,8 @@ inline void SetupLabelDragFloat(Label* label, FloatField* field,
             auto now = std::chrono::steady_clock::now();
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - *lastClickTime);
             if (lastClickTime->time_since_epoch().count() != 0 && elapsed < GameEngine::Platform::GetDoubleClickInterval()) {
-                field->SetValue(std::clamp(defaultValue, minValue, maxValue));
+                field->SetValue(field->IsNoneValue(defaultValue) ? defaultValue
+                                                                 : std::clamp(defaultValue, minValue, maxValue));
                 if (onChanged) onChanged();
                 *lastClickTime = {};
                 e.Stop();
@@ -533,12 +553,14 @@ inline void SetupLabelDragFloat(Label* label, FloatField* field,
             *dragDidMove = false;
 
             state.draggingLabel = label;
-            state.draggingFloatField = field;
+            state.draggingRealField = field;
+            state.notifyRealFieldChanged = [field]() { field->NotifyValueChanged(); };
             state.draggingIntField = nullptr;
             state.draggingToggle = nullptr;
             state.draggingSlider = nullptr;
             state.dragStartX = e.X;
-            state.dragStartFloatValue = field->GetValue();
+            state.dragStartRealValue = field->GetValue();
+            state.dragStartMixed = field->IsMixed();
             state.dragDidMove = false;
             SetLabelDragHighlight(label, true);
             e.Capture(label);
@@ -553,21 +575,22 @@ inline void SetupLabelDragFloat(Label* label, FloatField* field,
             if (!mgr->IsMouseDown())
             {
                 const bool shouldCommit =
-                    state.draggingLabel && state.draggingFloatField == field && *dragDidMove && onChanged;
+                    state.draggingLabel && state.draggingRealField == field && *dragDidMove && onChanged;
                 ClearLabelDragState();
                 if (shouldCommit)
                     onChanged();
                 return;
             }
         }
-        if (state.draggingLabel && state.draggingFloatField == field) {
+        if (state.draggingLabel && state.draggingRealField == field) {
             float deltaX = e.X - state.dragStartX;
             if (!BeginLabelDragPastThreshold(label, *dragDidMove, deltaX)) {
                 e.Stop();
                 return;
             }
-            float newValue = state.dragStartFloatValue + deltaX * kInspectorDragFloatSensitivity;
-            newValue = std::clamp(newValue, minValue, maxValue);
+            const Value start = std::clamp(static_cast<Value>(state.dragStartRealValue), minValue, maxValue);
+            const Value newValue =
+                std::clamp(start + static_cast<Value>(deltaX * kInspectorDragFloatSensitivity), minValue, maxValue);
             field->SetValue(newValue);
             state.dragDidMove = true;
             if (onChanging) onChanging();
@@ -577,10 +600,11 @@ inline void SetupLabelDragFloat(Label* label, FloatField* field,
 
     label->RegisterEventHandler(kEventMouseUp, [label, field, onChanged, dragDidMove](UIEvent& e) {
         auto& state = GetDragState();
-        if (state.draggingLabel && state.draggingFloatField == field && e.Button == 0) {
+        if (state.draggingLabel && state.draggingRealField == field && e.Button == 0) {
             SetLabelDragHighlight(label, false);
             state.draggingLabel = nullptr;
-            state.draggingFloatField = nullptr;
+            state.draggingRealField = nullptr;
+            state.notifyRealFieldChanged = nullptr;
             state.dragDidMove = false;
 
             if (*dragDidMove) {
@@ -592,7 +616,11 @@ inline void SetupLabelDragFloat(Label* label, FloatField* field,
 
     label->RegisterEventHandler(kEventMouseCancel, [label, field, onChanged, dragDidMove](UIEvent& e) {
         CancelLabelDrag(e, label, *dragDidMove,
-                        [field](const DragState& start) { field->SetValue(start.dragStartFloatValue); }, onChanged);
+                        [field](const DragState& start) {
+                            return RestoreNumberFieldDragStart(field, static_cast<Value>(start.dragStartRealValue),
+                                                               start.dragStartMixed);
+                        },
+                        onChanged);
     });
 }
 
@@ -631,12 +659,14 @@ inline void SetupLabelDragInt(Label* label, IntField* field,
             *dragDidMove = false;
 
             state.draggingLabel = label;
-            state.draggingFloatField = nullptr;
+            state.draggingRealField = nullptr;
+            state.notifyRealFieldChanged = nullptr;
             state.draggingIntField = field;
             state.draggingToggle = nullptr;
             state.draggingSlider = nullptr;
             state.dragStartX = e.X;
             state.dragStartIntValue = field->GetValue();
+            state.dragStartMixed = field->IsMixed();
             state.dragDidMove = false;
             SetLabelDragHighlight(label, true);
             e.Capture(label);
@@ -690,7 +720,10 @@ inline void SetupLabelDragInt(Label* label, IntField* field,
 
     label->RegisterEventHandler(kEventMouseCancel, [label, field, onChanged, dragDidMove](UIEvent& e) {
         CancelLabelDrag(e, label, *dragDidMove,
-                        [field](const DragState& start) { field->SetValue(start.dragStartIntValue); }, onChanged);
+                        [field](const DragState& start) {
+                            return RestoreNumberFieldDragStart(field, start.dragStartIntValue, start.dragStartMixed);
+                        },
+                        onChanged);
     });
 }
 
@@ -713,7 +746,8 @@ inline void SetupLabelDragToggle(Label* label, Toggle* toggle,
             if (state.draggingLabel != nullptr)
                 FinalizeAndClearLabelDragState();
             state.draggingLabel = label;
-            state.draggingFloatField = nullptr;
+            state.draggingRealField = nullptr;
+            state.notifyRealFieldChanged = nullptr;
             state.draggingIntField = nullptr;
             state.draggingToggle = toggle;
             state.draggingSlider = nullptr;
@@ -761,6 +795,82 @@ inline void SetupLabelDragToggle(Label* label, Toggle* toggle,
     });
 }
 
+// The press on a slider's label: a double-click resets the slider to resetTo and commits; a single press starts
+// a drag from the slider's value and captures the pointer.
+inline void PressLabelDragSlider(UIEvent& e, Label* label, Slider* slider, float resetTo,
+                                 const std::function<void()>& onChanged,
+                                 std::chrono::steady_clock::time_point& lastClickTime, bool& dragDidMove)
+{
+    if (IsLabelDragTargetDisabled(slider) || e.Button != 0)
+        return;
+    auto& state = GetDragState();
+    if (state.draggingLabel != nullptr)
+        FinalizeAndClearLabelDragState();
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastClickTime);
+    if (lastClickTime.time_since_epoch().count() != 0 && elapsed < GameEngine::Platform::GetDoubleClickInterval())
+    {
+        slider->SetValueWithoutNotify(std::max(slider->GetMin(), std::min(slider->GetMax(), resetTo)));
+        slider->NotifyValueChanged();
+        if (onChanged)
+            onChanged();
+        lastClickTime = {};
+        e.Stop();
+        return;
+    }
+    lastClickTime = now;
+    dragDidMove = false;
+
+    state.draggingLabel = label;
+    state.draggingRealField = nullptr;
+    state.notifyRealFieldChanged = nullptr;
+    state.draggingIntField = nullptr;
+    state.draggingToggle = nullptr;
+    state.draggingSlider = slider;
+    state.dragStartX = e.X;
+    state.dragStartRealValue = slider->GetValue();
+    state.dragDidMove = false;
+    SetLabelDragHighlight(label, true);
+    e.Capture(label);
+    e.Stop();
+}
+
+// A pointer move during a slider's label drag: past the threshold it previews the value at the pointer. A move
+// with no button down (the release went to another element) ends the drag and commits a moved value.
+inline void MoveLabelDragSlider(UIEvent& e, Label* label, Slider* slider, const std::function<void()>& onChanging,
+                                bool& dragDidMove)
+{
+    // Value per pixel of a slider whose range is empty.
+    constexpr float kEmptyRangeSensitivity = 0.01f;
+    auto& state = GetDragState();
+    if (UIManager* manager = label->GetOwnerManager(); manager && !manager->IsMouseDown())
+    {
+        const bool shouldCommit = state.draggingLabel && state.draggingSlider == slider && dragDidMove;
+        ClearLabelDragState();
+        if (shouldCommit)
+            slider->NotifyValueChanged();
+        return;
+    }
+    if (!state.draggingLabel || state.draggingSlider != slider)
+        return;
+    const float deltaX = e.X - state.dragStartX;
+    if (!BeginLabelDragPastThreshold(label, dragDidMove, deltaX))
+    {
+        e.Stop();
+        return;
+    }
+    const float range = slider->GetMax() - slider->GetMin();
+    const float sensitivity = range > 0.0f ? range / kInspectorDragSliderPixelsPerFullRange : kEmptyRangeSensitivity;
+    const float newValue = static_cast<float>(state.dragStartRealValue) + deltaX * sensitivity;
+    slider->SetValueWithoutNotify(std::max(slider->GetMin(), std::min(slider->GetMax(), newValue)));
+    state.dragDidMove = true;
+    slider->NotifyValueChanging();
+    if (onChanging)
+        onChanging();
+    e.Stop();
+}
+
 // Set up drag on a label for a Slider: horizontal drag scrubs the value
 inline void SetupLabelDragSlider(Label* label, Slider* slider,
                                  std::function<void()> onChanging = nullptr,
@@ -776,73 +886,11 @@ inline void SetupLabelDragSlider(Label* label, Slider* slider,
     auto dragDidMove = std::make_shared<bool>(false);
 
     label->RegisterEventHandler(kEventMouseDown, [label, slider, resetTo, onChanged, lastClickTime, dragDidMove](UIEvent& e) {
-        if (IsLabelDragTargetDisabled(slider))
-            return;
-        if (e.Button == 0) {
-            auto& state = GetDragState();
-            if (state.draggingLabel != nullptr)
-                FinalizeAndClearLabelDragState();
-
-            auto now = std::chrono::steady_clock::now();
-            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - *lastClickTime);
-            if (lastClickTime->time_since_epoch().count() != 0 && elapsed < GameEngine::Platform::GetDoubleClickInterval()) {
-                const float clampedReset = std::max(slider->GetMin(), std::min(slider->GetMax(), resetTo));
-                slider->SetValueWithoutNotify(clampedReset);
-                slider->NotifyValueChanged();
-                if (onChanged) onChanged();
-                *lastClickTime = {};
-                e.Stop();
-                return;
-            }
-            *lastClickTime = now;
-            *dragDidMove = false;
-
-            state.draggingLabel = label;
-            state.draggingFloatField = nullptr;
-            state.draggingIntField = nullptr;
-            state.draggingToggle = nullptr;
-            state.draggingSlider = slider;
-            state.dragStartX = e.X;
-            state.dragStartFloatValue = slider->GetValue();
-            state.dragDidMove = false;
-            SetLabelDragHighlight(label, true);
-            e.Capture(label);
-            e.Stop();
-        }
+        PressLabelDragSlider(e, label, slider, resetTo, onChanged, *lastClickTime, *dragDidMove);
     });
 
     label->RegisterEventHandler(kEventMouseMove, [label, slider, onChanging, dragDidMove](UIEvent& e) {
-        auto& state = GetDragState();
-        // If mouse was released (e.g. MouseUp went to another element), clear and stop
-        if (UIManager* mgr = label->GetOwnerManager())
-        {
-            if (!mgr->IsMouseDown())
-            {
-                const bool shouldCommit =
-                    state.draggingLabel && state.draggingSlider == slider && *dragDidMove;
-                ClearLabelDragState();
-                if (shouldCommit)
-                    slider->NotifyValueChanged();
-                return;
-            }
-        }
-        if (state.draggingLabel && state.draggingSlider == slider) {
-            float deltaX = e.X - state.dragStartX;
-            if (!BeginLabelDragPastThreshold(label, *dragDidMove, deltaX)) {
-                e.Stop();
-                return;
-            }
-            float range = slider->GetMax() - slider->GetMin();
-            float sensitivity =
-                (range > 0.0f) ? (range / kInspectorDragSliderPixelsPerFullRange) : 0.01f;
-            float newValue = state.dragStartFloatValue + deltaX * sensitivity;
-            newValue = std::max(slider->GetMin(), std::min(slider->GetMax(), newValue));
-            slider->SetValueWithoutNotify(newValue);
-            state.dragDidMove = true;
-            slider->NotifyValueChanging();
-            if (onChanging) onChanging();
-            e.Stop();
-        }
+        MoveLabelDragSlider(e, label, slider, onChanging, *dragDidMove);
     });
 
     label->RegisterEventHandler(kEventMouseUp, [label, slider, onChanged, dragDidMove](UIEvent& e) {
@@ -863,8 +911,11 @@ inline void SetupLabelDragSlider(Label* label, Slider* slider,
         CancelLabelDrag(e, label, *dragDidMove,
                         [slider](const DragState& start)
                         {
-                            slider->SetValueWithoutNotify(start.dragStartFloatValue);
+                            slider->SetValueWithoutNotify(static_cast<float>(start.dragStartRealValue));
+                            if (slider->NotifyCancelled())
+                                return true;
                             slider->NotifyValueChanged();
+                            return false;
                         },
                         onChanged);
     });
@@ -874,44 +925,48 @@ inline void SetupLabelDragSlider(Label* label, Slider* slider,
 // Convenience helpers that create a complete row with label, field, and drag
 // ============================================================================
 
-// Create a row with a label and FloatField, with drag-to-adjust on the label.
-// defaultValue controls what double-clicking the label resets to; defaults to initial.
-template <typename ChangingFn, typename ChangedFn>
-inline FloatField* AddFloatRowWithDrag(UIElement* parent, const std::string& labelText,
-                                       float initial, ChangingFn&& onChanging, ChangedFn&& onChanged,
-                                       float defaultValue = std::numeric_limits<float>::quiet_NaN(),
-                                       const char* tooltip = nullptr,
-                                       float minValue = -std::numeric_limits<float>::infinity(),
-                                       float maxValue = std::numeric_limits<float>::infinity())
+// Create a row with a label and a FloatField (a DoubleField for RealField = DoubleField), with
+// drag-to-adjust on the label. defaultValue controls what double-clicking the label resets to; defaults to initial.
+// Edits are clamped to [minValue, maxValue], except the field's None value (RealNumberField::SetNoneValue).
+template <typename RealField = FloatField, typename ChangingFn, typename ChangedFn,
+          typename Value = typename RealField::ValueType>
+inline RealField* AddFloatRowWithDrag(UIElement* parent, const std::string& labelText,
+                                      std::type_identity_t<Value> initial, ChangingFn&& onChanging, ChangedFn&& onChanged,
+                                      std::type_identity_t<Value> defaultValue = std::numeric_limits<Value>::quiet_NaN(),
+                                      const char* tooltip = nullptr,
+                                      std::type_identity_t<Value> minValue = -std::numeric_limits<Value>::infinity(),
+                                      std::type_identity_t<Value> maxValue = std::numeric_limits<Value>::infinity())
 {
     UIElement* row = InspectorUI::AddRow(parent);
     Label* label = InspectorUI::AddLabel(row, labelText, tooltip);
     UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
-    FloatField* field = InspectorUI::AddFloat(fieldContainer, initial);
+    RealField* field = InspectorUI::AddFloat<RealField>(fieldContainer, initial);
     // Copy before forwarding: SetupLabelDragFloat needs its own live copies.
     // std::forward would move the lambdas into the field, leaving the originals in a
     // moved-from state (e.g. null shared_ptr captures) for the drag callbacks.
-    auto clampToRange = [field, minValue, maxValue](float value) {
-        const float clamped = std::clamp(value, minValue, maxValue);
+    auto clampToRange = [field, minValue, maxValue](Value value) {
+        if (field->IsNoneValue(value))
+            return value;
+        const Value clamped = std::clamp(value, minValue, maxValue);
         if (clamped != value)
             field->SetValueWithoutNotify(clamped);
         return clamped;
     };
-    std::function<void(float)> changingCopy = std::forward<ChangingFn>(onChanging);
-    std::function<void(float)> changedCopy = std::forward<ChangedFn>(onChanged);
+    std::function<void(Value)> changingCopy = std::forward<ChangingFn>(onChanging);
+    std::function<void(Value)> changedCopy = std::forward<ChangedFn>(onChanged);
     auto changingField = changingCopy;
     auto changedField = changedCopy;
     field->SetOnValueChanging(
-        [clampToRange, cb = std::move(changingField)](const float& value) mutable {
+        [clampToRange, cb = std::move(changingField)](const Value& value) mutable {
             if (cb)
                 cb(clampToRange(value));
         });
     field->SetOnValueChanged(
-        [clampToRange, cb = std::move(changedField)](const float& value) mutable {
+        [clampToRange, cb = std::move(changedField)](const Value& value) mutable {
             if (cb)
                 cb(clampToRange(value));
         });
-    const float resetTo = std::isnan(defaultValue) ? initial : defaultValue;
+    const Value resetTo = std::isnan(defaultValue) ? initial : defaultValue;
     SetupLabelDragFloat(label, field,
         [field, clampToRange, changingCopy = std::move(changingCopy)]() {
             if (changingCopy)

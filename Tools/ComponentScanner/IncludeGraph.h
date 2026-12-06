@@ -1,10 +1,11 @@
 #pragma once
 
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -54,9 +55,10 @@ class IncludeGraph
 
     std::vector<std::filesystem::path> m_IncludeRoots;
     // The names at the top level of each include root, by root index.
-    std::vector<std::set<std::string>> m_RootEntries;
-    std::map<std::string, std::optional<std::filesystem::path>> m_UnderRoots;
-    std::map<std::filesystem::path, std::unique_ptr<Node>> m_Nodes;
+    std::vector<FlatSet<std::string>> m_RootEntries;
+    FlatMap<std::string, std::optional<std::filesystem::path>> m_UnderRoots;
+    // Each Node is on the heap: Closure returns pointers into it, and an insert moves the entries.
+    FlatMap<std::filesystem::path, std::unique_ptr<Node>> m_Nodes;
 };
 
 } // namespace GameEngine::ComponentScanner

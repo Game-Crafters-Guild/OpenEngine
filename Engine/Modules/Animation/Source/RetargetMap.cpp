@@ -1,8 +1,10 @@
 #include "Animation/RetargetMap.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "Animation/Humanoid/HumanoidImport.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <format>
 #include <fstream>
@@ -94,8 +96,8 @@ bool RetargetMap::LoadFromData(std::span<const uint8> data)
 void RetargetMap::Unload()
 {
     m_Version = 0;
-    m_SourceRigRef = ::GameEngine::GUID();
-    m_TargetRigRef = ::GameEngine::GUID();
+    m_SourceModelRef = ::GameEngine::GUID();
+    m_TargetModelRef = ::GameEngine::GUID();
     m_ChainMap.clear();
     m_OpStack.clear();
     SetState(AssetState::Unloaded);
@@ -121,6 +123,21 @@ bool RetargetMap::SaveToPath(const std::filesystem::path& path) const
     return file.good();
 }
 
+std::shared_ptr<RetargetMap> RetargetMap::BuildDefault(const ::GameEngine::GUID& guid,
+                                                       const HumanoidRig& source,
+                                                       const ::GameEngine::GUID& sourceModel,
+                                                       const HumanoidRig& target,
+                                                       const ::GameEngine::GUID& targetModel)
+{
+    auto map = std::make_shared<RetargetMap>(guid, std::filesystem::path{});
+    AutoCreateRetargetMap(source, target, *map);
+    map->m_SourceModelRef = sourceModel;
+    map->m_TargetModelRef = targetModel;
+    map->m_Version = kSchemaVersion;
+    map->SetState(AssetState::Loaded);
+    return map;
+}
+
 bool RetargetMap::ParseJson(const std::string& text)
 {
     json doc;
@@ -135,18 +152,18 @@ bool RetargetMap::ParseJson(const std::string& text)
     {
         Logger::Log::Warning(
             "RetargetMap '{}' has version {} but engine supports up to {}; reading anyway",
-            GetPath().string(), m_Version, kSchemaVersion);
+            PathToUtf8(GetPath()), m_Version, kSchemaVersion);
     }
 
-    if (doc.contains("sourceRigRef") && doc["sourceRigRef"].is_string())
-        m_SourceRigRef = ::GameEngine::GUID(doc["sourceRigRef"].get<std::string>());
+    if (doc.contains("sourceModelRef") && doc["sourceModelRef"].is_string())
+        m_SourceModelRef = ::GameEngine::GUID(doc["sourceModelRef"].get<std::string>());
     else
-        m_SourceRigRef = ::GameEngine::GUID();
+        m_SourceModelRef = ::GameEngine::GUID();
 
-    if (doc.contains("targetRigRef") && doc["targetRigRef"].is_string())
-        m_TargetRigRef = ::GameEngine::GUID(doc["targetRigRef"].get<std::string>());
+    if (doc.contains("targetModelRef") && doc["targetModelRef"].is_string())
+        m_TargetModelRef = ::GameEngine::GUID(doc["targetModelRef"].get<std::string>());
     else
-        m_TargetRigRef = ::GameEngine::GUID();
+        m_TargetModelRef = ::GameEngine::GUID();
 
     m_ChainMap.clear();
     if (doc.contains("chainMap") && doc["chainMap"].is_array())
@@ -233,8 +250,8 @@ std::string RetargetMap::SerializeJson() const
 {
     json doc;
     doc["version"] = kSchemaVersion;
-    doc["sourceRigRef"] = m_SourceRigRef.ToString();
-    doc["targetRigRef"] = m_TargetRigRef.ToString();
+    doc["sourceModelRef"] = m_SourceModelRef.ToString();
+    doc["targetModelRef"] = m_TargetModelRef.ToString();
 
     json cm = json::array();
     for (const auto& cp : m_ChainMap)

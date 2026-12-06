@@ -20,6 +20,16 @@ struct Terrain;
 struct TerrainPlanetRelief;
 }
 
+namespace GameEngine::Mathematics
+{
+struct WorldPosition;
+}
+
+namespace GameEngine::ECS
+{
+struct EntityHandle;
+}
+
 namespace GameEngine::PageStreaming
 {
 struct GeneratedHeightLattice;
@@ -37,14 +47,15 @@ struct TerrainHandle;
 struct PageRequestCamera;
 
 /// The evaluated height lattice of a tiled terrain: its tile grid and the tile fill's noise or decoded
-/// heightmap. The height pages and the surface pages read it.
+/// heightmap. The height pages and the surface pages read it. A heightmap lattice has no Heightmap: the
+/// caller sets it from TerrainService::ResolveHeightmapMips.
 PageStreaming::GeneratedHeightLattice MakeGeneratedHeightLattice(const TiledTerrainData& tiled);
 
 /// The identity of a generated height lattice: equal for two lattices that make the same pages.
 uint64 GeneratedHeightIdentity(const PageStreaming::GeneratedHeightLattice& lattice);
 
-/// The height-source inputs of a tiled terrain and its page requests for `cameras` this frame: its
-/// CPU pages whenever TerrainHeightHasCpuPages says so, and its GPU pages too when
+/// The height-source inputs of a tiled terrain and its page requests for the exact eyes `cameras` this
+/// frame: its CPU pages whenever TerrainHeightHasCpuPages says so, and its GPU pages too when
 /// TerrainHeightIsPaged does and there is a view; its surface pages over the wedges of `views` when
 /// TerrainSurfaceIsPaged does. `renderTerrain` is the handle the CBT draws it
 /// with; `name` is the entity's name for the log lines (empty: its render index);
@@ -58,27 +69,25 @@ uint64 GeneratedHeightIdentity(const PageStreaming::GeneratedHeightLattice& latt
 void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice& device, TiledTerrainData& tiled,
                               const TiledRenderExtent& extent, const TerrainHandle& renderTerrain,
                               std::string_view name, float32 originY, float32 heightScale, float32 targetPixelError,
-                              std::span<const Mathematics::Vector3> cameras, std::span<const PageRequestCamera> views,
-                              float32 focalScale);
+                              std::span<const Mathematics::WorldPosition> cameras,
+                              std::span<const PageRequestCamera> views, float32 focalScale);
 
-/// Requests the height pages of planet entity `planet` at the world origin for world-space `cameras`, with
-/// its page colliders' windows around the dynamic bodies placed relative to `center`, its world position,
-/// and its surface pages over the view wedges of `views`, the same cameras with their directions.
-/// The wide arm draws the pages of render handle index `renderTerrain` (kNoRenderTerrain: none yet); the
-/// narrow arm streams them and draws the closed form. `focalScale` 0 requests none; an unrequested planet
-/// stops streaming.
-void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice& device, uint32 planet,
-                              const Mathematics::Vector3& center, uint32 renderTerrain, std::string_view name,
+/// Requests the pages of planet entity `planet` for the exact eyes `cameras` and its surface pages over
+/// `views`; `center` is its exact world position, which its query, its CPU windows and its page colliders
+/// read. With no camera or `focalScale` 0 the planet stays requested and requests no surface page.
+void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice& device, ECS::EntityHandle planet,
+                              const Mathematics::WorldPosition& center, uint32 renderTerrain, std::string_view name,
                               const Components::Terrain& terrain,
                               const Components::TerrainPlanetRelief& relief,
-                              std::span<const Mathematics::Vector3> cameras,
+                              std::span<const Mathematics::WorldPosition> cameras,
                               std::span<const PageRequestCamera> views, float32 focalScale);
 
 /// After every terrain's requests: one residency frame (a terrain not requested this frame stops
-/// being paged), its uploads and page tables published to `pages`, and the rects whose height
-/// changed source published into the CBT's dirty-rect accumulator of `terrainFeature`, a planet's
-/// into `service`'s sphere dirty union.
+/// being paged; `teleport` raises the per-frame upload cap to PageResidencyBudget::UploadsPerFrameTeleport),
+/// its uploads and page tables published to `pages`, and the rects whose height changed source
+/// published into the CBT's dirty-rect accumulator of `terrainFeature`, a planet's into `service`'s
+/// sphere dirty union.
 void UpdateHeightPages(TerrainService& service, TerrainRenderFeature& terrainFeature, TerrainPageFeature& pages,
-                       uint64 frameIndex, float32 deltaSeconds, uint32 framesInFlight);
+                       uint64 frameIndex, float32 deltaSeconds, bool teleport, uint32 framesInFlight);
 
 } // namespace GameEngine::TerrainECS

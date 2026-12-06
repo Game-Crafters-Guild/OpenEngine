@@ -31,9 +31,11 @@ void AddTerrainSystemsToSchedule(ECS::SystemScheduleBuilder& b,
     // TerrainExtraction reads WorldTransform (needs TransformHierarchy) and
     // camera positions from RenderServices (needs Camera). These were implicit
     // ordering dependencies under sequential execution; wave scheduling requires
-    // them to be explicit.
+    // them to be explicit. Its ground points read the physics world's body velocities,
+    // so it runs after PhysicsWorldBootstrap.
     b.Add<TerrainExtractionSystem>("TerrainExtraction", ECS::SystemPhase::Extraction, 1,
-                                   {"TerrainModifiers", "TransformHierarchy", "Camera"}, renderServices);
+                                   {"TerrainModifiers", "TransformHierarchy", "Camera", "PhysicsWorldBootstrap"},
+                                   renderServices);
     b.Add<TerrainPhysicsSystem>("TerrainPhysics", ECS::SystemPhase::Extraction, 2,
                                 {"PhysicsWorldBootstrap", "TerrainExtraction", "TerrainModifiers"});
 }

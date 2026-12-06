@@ -2,6 +2,7 @@
 
 #include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
+#include "Engine/Build/GameConfig.h"
 #include "Jobs/WorkspaceId.h"
 
 #include <system_error>
@@ -80,10 +81,10 @@ EditorProjectPaths GetEditorProjectPaths(const fs::path& workspaceRoot, const Ed
         out.projectEditorRoot = (root / ".Editor").lexically_normal();
         out.thumbnailsRoot = (out.projectEditorRoot / "Thumbnails").lexically_normal();
 
-        out.projectSettingsFile = (out.projectEditorRoot / "ProjectSettings.json").lexically_normal();
+        out.projectSettingsFile = GameEngine::ProjectSettingsFilePath(root);
 
         // Per-user per-project settings live outside the project, keyed by workspace id.
-        const std::string wid = GameEngine::WorkspaceId::Compute(root.string());
+        const std::string wid = GameEngine::WorkspaceId::Compute(root);
         out.userProjectSettingsFile = (global.projectsRoot / wid / "UserSettings.json").lexically_normal();
     }
 

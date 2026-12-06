@@ -132,7 +132,7 @@ TEST(OceanPresetOverrideValidatorTests, UnknownOverrideIsReportedOnceWhenItsBind
     validator.Validate(world);
     Logger::Log::Flush();
     ASSERT_EQ(lines.size(), 1u);
-    EXPECT_NE(lines[0].find("entity " + std::to_string(entity.id) + ":"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("entity " + entity.ToString() + ":"), std::string::npos) << lines[0];
     EXPECT_NE(lines[0].find(std::format("OceanPresetBinding.Overrides7.FieldIdentifier = {}",
                                         HashStringId("Surface.RemovedField"))),
               std::string::npos)

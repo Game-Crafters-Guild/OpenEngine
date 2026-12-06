@@ -22,6 +22,8 @@
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
+#include "Mathematics/Angle.h"
+#include "Mathematics/Interpolation.h"
 #include "Platform/Shell.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
@@ -31,9 +33,14 @@
 
 #include "TestDeviceHelper.h"
 
+#include "Types/ColorUtils.h"
+
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <numbers>
 #include <vector>
 
 using namespace GameEngine;
@@ -54,9 +61,12 @@ struct ProbePC
 {
     float fogScaleNightOffsetCount[4];
     float fogHorizonColor[4];
+    std::array<float, 4> fogHorizonMean{};
+    std::array<float, 4> elevationRangeDeg{};
     float skyExposureNight[4];
     float skyNightHorizonColor[4];
 };
+static_assert(sizeof(ProbePC) == 96, "ProbePC must match height_fog_sky_horizon_probe.comp push constants");
 
 PostProcessSettings SkyHorizonFog()
 {
@@ -242,7 +252,7 @@ class HeightFogSkyHorizonTest : public ::testing::Test
 
     // Two vec4 per direction: the fog's colour, then the sky's.
     std::vector<float> Probe(TextureHandle lut, const HeightFogParamsUBO& fog, const Rendering::SkySettings& sky,
-                             bool hdriSweep = false)
+                             int mode = 0, float startElevDeg = -40.4f, float endElevDeg = 40.4f)
     {
         ProbePC pc{};
         pc.fogScaleNightOffsetCount[0] = fog.skyHorizonScale;
@@ -253,9 +263,14 @@ class HeightFogSkyHorizonTest : public ::testing::Test
         pc.fogHorizonColor[1] = fog.skyHorizonColorG;
         pc.fogHorizonColor[2] = fog.skyHorizonColorB;
         pc.fogHorizonColor[3] = static_cast<float>(fog.colorSource);
+        pc.fogHorizonMean[0] = fog.skyHorizonMeanR;
+        pc.fogHorizonMean[1] = fog.skyHorizonMeanG;
+        pc.fogHorizonMean[2] = fog.skyHorizonMeanB;
+        pc.fogHorizonMean[3] = static_cast<float>(mode);
+        pc.elevationRangeDeg[0] = startElevDeg;
+        pc.elevationRangeDeg[1] = endElevDeg;
         pc.skyExposureNight[0] = sky.exposureEV;
         pc.skyExposureNight[1] = sky.nightSkyBlend;
-        pc.skyExposureNight[2] = hdriSweep ? 1.0f : 0.0f;
         pc.skyNightHorizonColor[0] = sky.nightSkyHorizonColor.r;
         pc.skyNightHorizonColor[1] = sky.nightSkyHorizonColor.g;
         pc.skyNightHorizonColor[2] = sky.nightSkyHorizonColor.b;
@@ -306,6 +321,10 @@ class HeightFogSkyHorizonTest : public ::testing::Test
         const Rendering::SkySettings sky = SkySettingsAt(hours);
         HeightFogParamsUBO fog{};
         Engine::Renderer::FillHeightFogSkyColor(SkyHorizonFog(), &sky, fog);
+        // Sentinel ring mean: any blend leakage within |y| <= 0.65 (out to +/-40.4 degrees) fails loudly.
+        fog.skyHorizonMeanR = 99.0f;
+        fog.skyHorizonMeanG = 99.0f;
+        fog.skyHorizonMeanB = 99.0f;
         ASSERT_EQ(fog.colorSource, static_cast<int32>(HeightFogColorSource::SkyViewLut))
             << "the default physical sky must hand the fog its backdrop at " << hours << " h";
 
@@ -336,6 +355,34 @@ class HeightFogSkyHorizonTest : public ::testing::Test
         }
         EXPECT_EQ(mismatched, 0u) << mismatched << " channels of " << kDirections
                                   << " directions differ from the sky at " << hours << " h";
+    }
+
+    struct RingStats
+    {
+        float MeanLuminance = 0.0f;
+        float Spread = 0.0f;
+        std::vector<float> Raw;
+    };
+
+    RingStats MeasureRing(TextureHandle lut, const HeightFogParamsUBO& fog, const Rendering::SkySettings& sky,
+                          float elevationDeg)
+    {
+        RingStats stats{};
+        stats.Raw = Probe(lut, fog, sky, /*mode=*/2, elevationDeg, elevationDeg);
+        float minLum = 1e30f;
+        float maxLum = -1e30f;
+        double sumLum = 0.0;
+        for (uint32_t directionIndex = 0; directionIndex < kDirections; ++directionIndex)
+        {
+            const float* color = &stats.Raw[directionIndex * 8u];
+            const float luminance = ColorUtils::LinearRec709Luminance(ColorLinear(color[0], color[1], color[2], 1.0f));
+            minLum = std::min(minLum, luminance);
+            maxLum = std::max(maxLum, luminance);
+            sumLum += luminance;
+        }
+        stats.MeanLuminance = static_cast<float>(sumLum / static_cast<double>(kDirections));
+        stats.Spread = maxLum - minLum;
+        return stats;
     }
 
     std::unique_ptr<IDevice> m_Device;
@@ -371,7 +418,7 @@ TEST_F(HeightFogSkyHorizonTest, HdriFogAveragesTheHorizonRowsDetail)
     HeightFogParamsUBO fog{};
     Engine::Renderer::FillHeightFogSkyColor(SkyHorizonFog(), &hdri, fog);
 
-    const std::vector<float> got = Probe(MakeStripedHdri(), fog, hdri, /*hdriSweep=*/true);
+    const std::vector<float> got = Probe(MakeStripedHdri(), fog, hdri, /*mode=*/1);
     ASSERT_EQ(got.size(), static_cast<size_t>(kDirections) * 8u);
     float largestStep = 0.0f;
     float sum = 0.0f;
@@ -384,6 +431,105 @@ TEST_F(HeightFogSkyHorizonTest, HdriFogAveragesTheHorizonRowsDetail)
     EXPECT_NEAR(sum / kDirections, 0.5f, 0.05f) << "the fog must carry the row's mean";
     EXPECT_LT(largestStep, 0.1f) << "neighbouring compass directions half a texel apart differ by "
                                  << largestStep << " on a row whose columns alternate 0 and 1";
+}
+
+// Inside the steep blend band (|y| in (0.65, 0.95), about 40.5 to 71.8 degrees above or below the
+// horizon), azimuthal spread shrinks by (1 - poleBlend), and both endpoints (|y| = 0.65 and 0.95)
+// are continuous in per-ray color and ring mean.
+TEST_F(HeightFogSkyHorizonTest, SteepViewsBlendSmoothlyIntoTheHorizonMeanWithoutSteps)
+{
+    std::vector<float> texels(static_cast<size_t>(kLutWidth) * kLutHeight * 4u, 0.0f);
+    for (uint32_t y = 0; y < kLutHeight; ++y)
+    {
+        for (uint32_t x = 0; x < kLutWidth; ++x)
+        {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kLutWidth);
+            const float azimuth = 2.0f * std::numbers::pi_v<float> * u;
+            float* texel = &texels[(static_cast<size_t>(y) * kLutWidth + x) * 4u];
+            texel[0] = 0.80f + 0.50f * std::cos(azimuth);
+            texel[1] = 0.55f + 0.25f * std::cos(azimuth - 0.8f);
+            texel[2] = 0.40f - 0.20f * std::cos(azimuth);
+            texel[3] = 1.0f;
+        }
+    }
+    const TextureHandle lut = MakeTexture(kLutWidth, kLutHeight, texels);
+
+    Rendering::SkySettings sky{};
+    sky.exposureEV = 0.0f;
+    sky.nightSkyBlend = 0.0f;
+    HeightFogParamsUBO fog{};
+    Engine::Renderer::FillHeightFogSkyColor(SkyHorizonFog(), &sky, fog);
+    fog.skyHorizonMeanR = 0.80f;
+    fog.skyHorizonMeanG = 0.55f;
+    fog.skyHorizonMeanB = 0.40f;
+
+    const RingStats horizon = MeasureRing(lut, fog, sky, 0.0f);
+    ASSERT_GT(horizon.Spread, 0.4f) << "horizon ring must vary strongly with azimuth";
+
+    // Below the blend start (30 deg and 40 deg): unblended horizon parity.
+    for (const float elevDeg : {-30.0f, -40.0f, 30.0f, 40.0f})
+    {
+        const RingStats ring = MeasureRing(lut, fog, sky, elevDeg);
+        EXPECT_NEAR(ring.Spread, horizon.Spread, 1e-3f) << "elevation " << elevDeg << " deg";
+        EXPECT_NEAR(ring.MeanLuminance, horizon.MeanLuminance, 1e-4f) << "elevation " << elevDeg << " deg";
+    }
+
+    // Inside the blend band: spread equals (1 - poleBlend) times unblended spread, and every ray
+    // matches mix(horizon, mean, poleBlend).
+    const ColorLinear mean(fog.skyHorizonMeanR, fog.skyHorizonMeanG, fog.skyHorizonMeanB, 1.0f);
+    for (const float elevDeg : {-48.0f, -55.0f, -65.0f, 55.0f})
+    {
+        const float absY = std::abs(std::sin(Mathematics::ToRadians(elevDeg)));
+        const float poleBlend = Math::SmoothStep(0.65f, 0.95f, absY);
+        ASSERT_GT(poleBlend, 0.1f);
+        ASSERT_LT(poleBlend, 0.98f);
+        const RingStats ring = MeasureRing(lut, fog, sky, elevDeg);
+        const float expectedSpread = (1.0f - poleBlend) * horizon.Spread;
+        EXPECT_LE(ring.Spread, expectedSpread + 1e-3f) << "elevation " << elevDeg << " deg";
+        EXPECT_NEAR(ring.Spread, expectedSpread, 2e-3f) << "elevation " << elevDeg << " deg";
+        EXPECT_NEAR(ring.MeanLuminance, horizon.MeanLuminance, 1e-3f) << "elevation " << elevDeg << " deg";
+        for (uint32_t directionIndex = 0; directionIndex < kDirections; ++directionIndex)
+        {
+            const float* fogColor = &ring.Raw[directionIndex * 8u];
+            const float* skyColor = &ring.Raw[directionIndex * 8u + 4u];
+            EXPECT_NEAR(fogColor[0], Math::Lerp(skyColor[0], mean.r, poleBlend), 1e-3f)
+                << "elevation " << elevDeg << " deg dir " << directionIndex << " ch 0";
+            EXPECT_NEAR(fogColor[1], Math::Lerp(skyColor[1], mean.g, poleBlend), 1e-3f)
+                << "elevation " << elevDeg << " deg dir " << directionIndex << " ch 1";
+            EXPECT_NEAR(fogColor[2], Math::Lerp(skyColor[2], mean.b, poleBlend), 1e-3f)
+                << "elevation " << elevDeg << " deg dir " << directionIndex << " ch 2";
+        }
+    }
+
+    // Continuity across |y| = 0.65 and |y| = 0.95 (both below and above the horizon): no jump.
+    const std::array<std::pair<float, float>, 4> boundaryPairs{{
+        {-40.39f, -40.69f}, // |y| = 0.648 -> 0.652
+        {-71.44f, -72.18f}, // |y| = 0.948 -> 0.952
+        {40.39f, 40.69f},
+        {71.44f, 72.18f},
+    }};
+    for (const auto& [beforeDeg, afterDeg] : boundaryPairs)
+    {
+        const RingStats before = MeasureRing(lut, fog, sky, beforeDeg);
+        const RingStats after = MeasureRing(lut, fog, sky, afterDeg);
+        EXPECT_NEAR(after.MeanLuminance, before.MeanLuminance, 1e-3f)
+            << "ring mean jumped across " << beforeDeg << " -> " << afterDeg << " deg";
+        float maxRayDelta = 0.0f;
+        for (uint32_t directionIndex = 0; directionIndex < kDirections; ++directionIndex)
+            for (int channel = 0; channel < 3; ++channel)
+                maxRayDelta = std::max(
+                    maxRayDelta, std::abs(after.Raw[directionIndex * 8u + channel] -
+                                          before.Raw[directionIndex * 8u + channel]));
+        EXPECT_LT(maxRayDelta, 2e-3f) << "ray color jumped across " << beforeDeg << " -> " << afterDeg << " deg";
+    }
+
+    // Inside the pure-mean cap (|y| >= 0.95): nadir and zenith collapse to one color.
+    for (const float elevDeg : {-75.0f, -89.0f, 89.0f})
+    {
+        const RingStats cap = MeasureRing(lut, fog, sky, elevDeg);
+        EXPECT_LT(cap.Spread, 1e-5f) << "elevation " << elevDeg << " deg";
+        EXPECT_NEAR(cap.MeanLuminance, horizon.MeanLuminance, 1e-4f) << "elevation " << elevDeg << " deg";
+    }
 }
 
 // The other backdrops: an HDRI is sampled with its rotation and intensity, a gradient and the

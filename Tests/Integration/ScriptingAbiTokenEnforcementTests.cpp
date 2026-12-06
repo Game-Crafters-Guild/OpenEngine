@@ -45,7 +45,7 @@ TEST(ScriptingAbi_TokenEnforcement, NameInvoke_CachesToken_ForSubsequentCalls)
     ASSERT_EQ(GE_ScriptsDomainCreateFromPackage(&entry, 1, GE_Pkg_Collectible, &dom), GE_Result_Ok);
     ASSERT_NE(dom, 0ull);
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     ASSERT_EQ(GE_Debug_ResetScriptingCounters(), 0);
 #endif
 
@@ -62,7 +62,7 @@ TEST(ScriptingAbi_TokenEnforcement, NameInvoke_CachesToken_ForSubsequentCalls)
     ASSERT_EQ(GE_Invoke(dom, "GameEngine.Scripts.ScriptsEntryPoint.IncrementAndGet", (uint32_t)strlen("GameEngine.Scripts.ScriptsEntryPoint.IncrementAndGet"), &res), GE_Result_Ok);
     EXPECT_EQ(res, 2);
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     int32_t byTok = GE_Debug_GetScriptingCounter(1);
     int32_t nameSlow = GE_Debug_GetScriptingCounter(2);
     EXPECT_GE(byTok, 1);     // token path must have been used at least once

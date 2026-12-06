@@ -572,6 +572,150 @@ TEST(UIScrollVirtualizationTests, TreeView_CollectBoundIdsReportsTheRowsItHolds)
     EXPECT_EQ(shrunk, rowIds());
 }
 
+// Refreshes the tree from its provider, inside an event dispatch when asked.
+static void RefreshTree(TreeView& tree, bool insideDispatch)
+{
+    if (insideDispatch)
+        UIElement::SetInEventDispatch(true);
+    tree.RefreshFromProvider();
+    if (insideDispatch)
+        UIElement::SetInEventDispatch(false);
+}
+
+// Runs the frames that drain a deferred refresh.
+static void SettleFrames(UIManager& ui)
+{
+    for (int i = 0; i < 3; ++i)
+        ui.Update(0.0f, /*interactive=*/false);
+}
+
+// A 500-row tree in a 900 px tall view, laid out and settled, so it holds many rows bound.
+struct SettledManyRootsTree
+{
+    ManyRootsTreeProvider Provider{500};
+    UIManager Ui;
+    TreeView* Tree = nullptr;
+
+    explicit SettledManyRootsTree(IDevice* device) : Ui(device)
+    {
+        auto root = std::make_unique<UIElement>();
+        auto owner = std::make_unique<TreeView>();
+        Tree = owner.get();
+        Tree->SetDataProvider(&Provider);
+        Tree->Style().Set(Style::Width, StyleLength::Px(320.0f)).Set(Style::Height, StyleLength::Px(900.0f));
+        root->AddChild(std::move(owner));
+        Ui.SetLayoutSizeOverride(400, 1000);
+        Ui.SetRoot(std::move(root));
+        Tree->RefreshFromProvider();
+        SettleFrames(Ui);
+    }
+
+    std::vector<TreeId> SortedBoundIds() const
+    {
+        std::vector<TreeId> ids;
+        Tree->CollectBoundIds(ids);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
+};
+
+// One item that the provider marks changed rebinds only that item's row, also when the refresh comes
+// from inside an event dispatch (a drag that previews a value into a tree): the deferred refresh
+// carries the change set and does not rebuild the flat list.
+TEST(UIScrollVirtualizationTests, TreeView_OneChangedItemInsideADispatchRebindsOnlyItsRow)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    SettledManyRootsTree view(dev);
+    const std::vector<TreeId> held = view.SortedBoundIds();
+    ASSERT_GT(held.size(), 1u) << "the view holds one row or none, so a full rebind is not told apart";
+    const TreeId changed = held[held.size() / 2];
+    std::vector<TreeId> rebound;
+    view.Tree->SetOnRowBound([&rebound](TreeId id, UIElement*) { rebound.push_back(id); });
+
+    view.Provider.MarkChanged(changed);
+    RefreshTree(*view.Tree, /*insideDispatch=*/false);
+    SettleFrames(view.Ui);
+    ASSERT_EQ(rebound, std::vector<TreeId>{changed}) << "outside a dispatch the change does not rebind one row";
+
+    rebound.clear();
+    view.Provider.MarkChanged(changed);
+    RefreshTree(*view.Tree, /*insideDispatch=*/true);
+    SettleFrames(view.Ui);
+    EXPECT_EQ(rebound, std::vector<TreeId>{changed})
+        << "inside a dispatch the change rebound " << rebound.size() << " rows of the " << held.size() << " held";
+}
+
+// Two items that the provider marks changed, each with its own refresh before one virtualization
+// pass, both rebind: the deferred refresh keeps every id it was given, in and out of a dispatch.
+TEST(UIScrollVirtualizationTests, TreeView_TwoRefreshesBeforeOnePassRebindBothChangedRows)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    SettledManyRootsTree view(dev);
+    const std::vector<TreeId> held = view.SortedBoundIds();
+    ASSERT_GT(held.size(), 2u) << "the view holds fewer than three rows";
+    const TreeId first = held[1];
+    const TreeId second = held[held.size() / 2];
+    std::vector<TreeId> rebound;
+    view.Tree->SetOnRowBound([&rebound](TreeId id, UIElement*) { rebound.push_back(id); });
+
+    for (const bool insideDispatch : {false, true})
+    {
+        SCOPED_TRACE(insideDispatch ? "inside a dispatch" : "outside a dispatch");
+        rebound.clear();
+        view.Provider.MarkChanged(first);
+        RefreshTree(*view.Tree, insideDispatch);
+        view.Provider.MarkChanged(second);
+        RefreshTree(*view.Tree, insideDispatch);
+        SettleFrames(view.Ui);
+        std::sort(rebound.begin(), rebound.end());
+        EXPECT_EQ(rebound, (std::vector<TreeId>{first, second})) << "a changed row did not rebind";
+    }
+}
+
+// A structure change that comes with a changed row inside an event dispatch rebuilds the flat list:
+// the new row is bound after one frame.
+TEST(UIScrollVirtualizationTests, TreeView_StructureChangeWithAChangedRowInsideADispatchShowsTheNewRow)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+
+    MutableTreeProvider provider({11, 12});
+    auto root = std::make_unique<UIElement>();
+    auto owner = std::make_unique<TreeView>();
+    TreeView* tree = owner.get();
+    tree->SetShowRoot(true);
+    tree->SetDataProvider(&provider);
+    tree->SetExpanded(1, true);
+    tree->Style().Set(Style::Width, StyleLength::Px(320.0f)).Set(Style::Height, StyleLength::Px(300.0f));
+    root->AddChild(std::move(owner));
+    UIManager ui(dev);
+    ui.SetLayoutSizeOverride(400, 400);
+    ui.SetRoot(std::move(root));
+    tree->RefreshFromProvider();
+    SettleFrames(ui);
+
+    provider.AddChild(13); // MarkStructureChanged
+    provider.MarkChanged(11);
+    RefreshTree(*tree, /*insideDispatch=*/true);
+    ui.Update(0.0f, /*interactive=*/false);
+    std::vector<TreeId> held;
+    tree->CollectBoundIds(held);
+    EXPECT_EQ(std::count(held.begin(), held.end(), TreeId{13}), 1) << "the new row is missing after one frame";
+}
+
 // FindBoundRow, FindBoundRowTitle and BoundIdOf answer for the rows the view holds bound only: once its
 // viewport has shrunk, the pooled rows it no longer binds answer no id, and an item it no longer shows
 // finds no row and no title.

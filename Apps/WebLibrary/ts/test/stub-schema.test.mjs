@@ -41,3 +41,14 @@ test('each field the stub reflects is a field of the engine component it stands 
         }
     }
 });
+
+test('the stub lays out Transform as the engine reflects it: the position a WorldPosition of three doubles, the basis in floats', () => {
+    // PageReflectionTests pins the engine's Transform page fields; the stub's must be the same.
+    const source = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../Tests/WebLibrary/PageReflectionTests.cpp'), 'utf8');
+    const body = /TransformGivesItsPositionAsAWorldPositionAndItsBasisAsFloats[\s\S]*?\n\}/.exec(source);
+    assert.ok(body, 'PageReflectionTests.cpp has no Transform fields test');
+    const engineFields = JSON.parse([...body[0].matchAll(/R"\((.*?)\)"/g)].map((match) => match[1]).join(''));
+    const stub = JSON.parse(new StubAbi().reflectionJson()).components.find((component) => component.name === 'Transform');
+    const pick = ({ name, tsName, kind, offset, size, count }) => ({ name, tsName, kind, offset, size, count });
+    assert.deepEqual(stub.fields.map(pick), engineFields);
+});

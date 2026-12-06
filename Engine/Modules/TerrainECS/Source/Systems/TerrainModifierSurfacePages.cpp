@@ -1,9 +1,13 @@
 // The surface page bake: the splat, normal, grass control and color of a surface page of any level,
 // made by the same passes as the tile bake (design page-streaming 3.8, the baked-page cache).
 
+#include "ModifierStack/TerrainModifierFootprint.h"
 #include "TerrainECS/TerrainModifierSystem.h"
+#include "TerrainRowBands.h"
+#include "TerrainSurface/TerrainRuleRowWeights/TerrainRuleRowWeights.h"
 
 #include "TerrainECS/TerrainSurface/TerrainSurfaceBakeInputs.h"
+#include "TerrainECS/TerrainSurface/TerrainSurfaceRuleEval.h"
 
 #include "TerrainECS/TerrainColorMap/TerrainColorMap.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassField.h"
@@ -36,27 +40,9 @@ uint32 ClampSample(int64 sample, uint32 samples)
     return static_cast<uint32>(std::clamp<int64>(sample, 0, static_cast<int64>(samples) - 1));
 }
 
-// The world position of each sample in [first, last] of `level` along one axis. Level-L sample s
-// is level-0 sample s * 2^L, placed from the tile that owns it: the tile bake's own expression, so
-// level 0 matches it bit for bit.
-std::vector<float32> OwnerTilePositions(uint32 first, uint32 last, uint32 level, uint32 tileSamples, uint32 tiles,
-                                        float32 terrainOrigin, float32 tileWorldSize)
-{
-    const uint64 interior = tileSamples - 1u;
-    const float32 spacing = tileWorldSize / static_cast<float32>(interior);
-    std::vector<float32> positions;
-    positions.reserve(last - first + 1u);
-    for (uint32 sample = first; sample <= last; ++sample)
-    {
-        const uint64 level0 = static_cast<uint64>(sample) << level;
-        const uint64 tile = std::min<uint64>(level0 / interior, tiles - 1u);
-        const float32 tileOrigin = TileWorldOrigin(terrainOrigin, static_cast<int32>(tile), tileWorldSize);
-        positions.push_back(tileOrigin + static_cast<float32>(level0 - tile * interior) * spacing);
-    }
-    return positions;
-}
-
-// The terrain samples under a page's stride, at least two a side, and their world positions.
+// The terrain samples under a page's stride, at least two a side, and their world positions. The exact positions
+// (OwnerTileExactPositions, as the splat page's) are empty when the lattice is inside the near band (LatticeInNearBand
+// of its first sample and its extent).
 struct PageLattice
 {
     int64 FirstX = 0;
@@ -67,6 +53,11 @@ struct PageLattice
     uint32 Height = 0;
     std::vector<float32> WorldX;
     std::vector<float32> WorldZ;
+    std::vector<float64> ExactX;
+    std::vector<float64> ExactZ;
+
+    float32 SizeX() const { return WorldX.back() - WorldX.front(); }
+    float32 SizeZ() const { return WorldZ.back() - WorldZ.front(); }
 };
 
 bool MakePageLattice(const TerrainSurfaceBakeInputs& inputs, const PageStreaming::PageAddress& address,
@@ -91,6 +82,15 @@ bool MakePageLattice(const TerrainSurfaceBakeInputs& inputs, const PageStreaming
                                         inputs.WorldOriginX, inputs.Config.TileWorldSize);
     lattice.WorldZ = OwnerTilePositions(lattice.Z0, z1, address.Level, tileH, inputs.Config.TilesPerAxisZ,
                                         inputs.WorldOriginZ, inputs.Config.TileWorldSize);
+    lattice.ExactX.clear();
+    lattice.ExactZ.clear();
+    if (!LatticeInNearBand(lattice.WorldX.front(), lattice.WorldZ.front(), lattice.SizeX(), lattice.SizeZ()))
+    {
+        lattice.ExactX = OwnerTileExactPositions(lattice.X0, x1, address.Level, tileW, inputs.Config.TilesPerAxisX,
+                                                 inputs.ExactCorner.X, inputs.Config.TileWorldSize);
+        lattice.ExactZ = OwnerTileExactPositions(lattice.Z0, z1, address.Level, tileH, inputs.Config.TilesPerAxisZ,
+                                                 inputs.ExactCorner.Z, inputs.Config.TileWorldSize);
+    }
     return true;
 }
 
@@ -98,9 +98,9 @@ bool MakePageLattice(const TerrainSurfaceBakeInputs& inputs, const PageStreaming
 void ComposeLatticeGrassField(const PageLattice& lattice, std::span<const ResolvedModifier> modifiers,
                               TerrainGrassField& field)
 {
-    ComposeTerrainGrassField(field, lattice.Width, lattice.Height, lattice.WorldX.back() - lattice.WorldX.front(),
-                             lattice.WorldZ.back() - lattice.WorldZ.front(), lattice.WorldX.front(),
-                             lattice.WorldZ.front(), modifiers);
+    ComposeTerrainGrassField(field, lattice.Width, lattice.Height, lattice.SizeX(), lattice.SizeZ(),
+                             lattice.WorldX.front(), lattice.WorldZ.front(), lattice.ExactX, lattice.ExactZ,
+                             modifiers);
 }
 
 // Copies `texels` (the lattice's samples, `channels` bytes each) to the page's stride. A stride
@@ -122,68 +122,46 @@ void CopyLatticeToStride(const PageLattice& lattice, const PageStreaming::PageSt
     }
 }
 
-// Copies `stack` into `out`. Each copy reads its own copy of its spline, rule rows, paint mask and
-// zone colors, kept in `inputs`. A stamp mask, a sculpt payload, a route and an area surface become null: the
-// surface bake reads them through the height overlay or not at all.
-void CopyBakeStack(std::span<const ResolvedModifier> stack, TerrainSurfaceBakeInputs& inputs,
-                   std::vector<ResolvedModifier>& out)
-{
-    out.assign(stack.begin(), stack.end());
-    for (ResolvedModifier& mod : out)
-    {
-        mod.Route = nullptr;
-        mod.AreaSurface = nullptr;
-        if (mod.ResolvedSpline)
-            mod.ResolvedSpline = &inputs.Splines.emplace_back(*mod.ResolvedSpline);
-        if (mod.ModType == ResolvedModifier::Type::PaintZone && mod.PaintZone.Mask)
-        {
-            const std::size_t texels = static_cast<std::size_t>(mod.PaintZone.Width) * mod.PaintZone.Height;
-            mod.PaintZone.Mask = inputs.PaintMasks.emplace_back(mod.PaintZone.Mask, mod.PaintZone.Mask + texels).data();
-        }
-        else if (mod.ModType == ResolvedModifier::Type::ColorZone && mod.ColorZone.Color)
-        {
-            const std::size_t floats = static_cast<std::size_t>(mod.ColorZone.Width) * mod.ColorZone.Height *
-                                       kZonePayloadColorChannels;
-            mod.ColorZone.Color = inputs.ZoneColors.emplace_back(mod.ColorZone.Color, mod.ColorZone.Color + floats).data();
-        }
-        else if (mod.ModType == ResolvedModifier::Type::SculptZone)
-            mod.SculptZone.Offsets = nullptr;
-        for (ResolvedEffect& effect : mod.Effects)
-        {
-            if (effect.EffectKind == ResolvedEffect::Kind::Rules && effect.Rules.Rules)
-                effect.Rules.Rules = inputs.RuleRows
-                                         .emplace_back(effect.Rules.Rules, effect.Rules.Rules + effect.Rules.RuleCount)
-                                         .data();
-            else if (effect.EffectKind == ResolvedEffect::Kind::Stamp)
-                effect.Stamp.MaskTexels = nullptr;
-        }
-    }
-}
-
 } // namespace
 
-PageStreaming::PageSampleRect SurfaceHeightRect(const PageStreaming::PageStoreLevel& level, uint32 pageX, uint32 pageZ,
-                                                PageStreaming::PageFieldFormat format)
+uint32 SurfaceHeightReach(PageStreaming::PageFieldFormat format, float32 spacingMeters)
 {
-    // One sample past the stride on each side: the slope of an apron texel reads it.
-    const int64 firstX = PageFirstSample(pageX, format) - 1;
-    const int64 firstZ = PageFirstSample(pageZ, format) - 1;
-    const int64 last = static_cast<int64>(PageStreaming::PageStrideTexels(format));
-    return PageStreaming::PageSampleRect{ClampSample(firstX, level.SamplesX), ClampSample(firstZ, level.SamplesZ),
-                                         ClampSample(firstX + last + 1, level.SamplesX),
-                                         ClampSample(firstZ + last + 1, level.SamplesZ)};
+    const bool readsSplat = format == PageStreaming::PageFieldFormat::Rgba8 ||
+                            format == PageStreaming::PageFieldFormat::Rgba8Srgb;
+    return readsSplat ? 1u + SurfaceRuleBorderRadius(spacingMeters) : 1u;
 }
 
-bool BakeSurfaceNormalPage(const TiledTerrainConfig& config, const PageStreaming::PageAddress& address,
-                           const PageStreaming::PageStoreLevel& level, const SurfaceHeightWindow& heights,
-                           std::vector<uint8>& outTexels)
+float32 SurfacePageSpacingMeters(const TiledTerrainConfig& config, uint32 level)
+{
+    const uint32 samples = std::max(config.TileConfig.HeightmapWidth, config.TileConfig.HeightmapHeight);
+    if (samples < 2u)
+        return 0.0f;
+    return static_cast<float32>(1u << level) * config.TileWorldSize / static_cast<float32>(samples - 1u);
+}
+
+PageStreaming::PageSampleRect SurfaceHeightRect(const PageStreaming::PageStoreLevel& level, uint32 pageX, uint32 pageZ,
+                                                PageStreaming::PageFieldFormat format, float32 spacingMeters)
+{
+    const int64 reach = static_cast<int64>(SurfaceHeightReach(format, spacingMeters));
+    const int64 firstX = PageFirstSample(pageX, format) - reach;
+    const int64 firstZ = PageFirstSample(pageZ, format) - reach;
+    const int64 last = static_cast<int64>(PageStreaming::PageStrideTexels(format)) - 1 + 2 * reach;
+    return PageStreaming::PageSampleRect{ClampSample(firstX, level.SamplesX), ClampSample(firstZ, level.SamplesZ),
+                                         ClampSample(firstX + last, level.SamplesX),
+                                         ClampSample(firstZ + last, level.SamplesZ)};
+}
+
+bool BakeSurfaceNormalPage(const TiledTerrainConfig& config, float32 heightScale,
+                           const PageStreaming::PageAddress& address, const PageStreaming::PageStoreLevel& level,
+                           const SurfaceHeightWindow& heights, std::vector<uint8>& outTexels)
 {
     constexpr PageStreaming::PageFieldFormat kFormat = PageStreaming::PageFieldFormat::Bc5;
     const uint32 tileW = config.TileConfig.HeightmapWidth;
     const uint32 tileH = config.TileConfig.HeightmapHeight;
     if (tileW < 2u || tileH < 2u || address.X >= level.PagesX || address.Z >= level.PagesZ)
         return false;
-    const PageStreaming::PageSampleRect rect = SurfaceHeightRect(level, address.X, address.Z, kFormat);
+    const PageStreaming::PageSampleRect rect =
+        SurfaceHeightRect(level, address.X, address.Z, kFormat, SurfacePageSpacingMeters(config, address.Level));
     if (heights.Rect.MinX != rect.MinX || heights.Rect.MinZ != rect.MinZ || heights.Rect.MaxX != rect.MaxX ||
         heights.Rect.MaxZ != rect.MaxZ ||
         heights.Heights.size() != static_cast<std::size_t>(rect.Width()) * rect.Height())
@@ -196,12 +174,12 @@ bool BakeSurfaceNormalPage(const TiledTerrainConfig& config, const PageStreaming
             field.SetSample(x, z, heights.Heights[static_cast<std::size_t>(z) * rect.Width() + x]);
 
     // GenerateNormalmapFromHeightfield's spacing in normalized height units, times the level's step.
-    const float32 heightScale = std::max(config.HeightScale, 0.001f);
+    const float32 normalHeightScale = std::max(heightScale, 0.001f);
     const float32 levelScale = static_cast<float32>(1u << address.Level);
     const float32 spacingX =
-        config.TileWorldSize / (static_cast<float32>(tileW - 1u) * heightScale) * levelScale;
+        config.TileWorldSize / (static_cast<float32>(tileW - 1u) * normalHeightScale) * levelScale;
     const float32 spacingZ =
-        config.TileWorldSize / (static_cast<float32>(tileH - 1u) * heightScale) * levelScale;
+        config.TileWorldSize / (static_cast<float32>(tileH - 1u) * normalHeightScale) * levelScale;
 
     // A stride sample outside the terrain takes the nearest sample inside it, as the store's
     // clamped edges do. At the terrain's edge the difference clamps, as a tile with no neighbor does.
@@ -234,10 +212,11 @@ bool TerrainModifierSystem::BakeSurfaceSplatPage(const TerrainSurfaceBakeInputs&
     const uint32 tileW = config.TileConfig.HeightmapWidth;
     const uint32 tileH = config.TileConfig.HeightmapHeight;
     if (tileW < 2u || tileH < 2u || config.TilesPerAxisX == 0u || config.TilesPerAxisZ == 0u ||
-        !inputs.ResidentSplatsBaked || pageX >= level.PagesX || pageZ >= level.PagesZ)
+        pageX >= level.PagesX || pageZ >= level.PagesZ)
         return false;
     constexpr PageStreaming::PageFieldFormat kFormat = PageStreaming::PageFieldFormat::Rgba8;
-    const PageStreaming::PageSampleRect rect = SurfaceHeightRect(level, pageX, pageZ, kFormat);
+    const PageStreaming::PageSampleRect rect =
+        SurfaceHeightRect(level, pageX, pageZ, kFormat, SurfacePageSpacingMeters(config, address.Level));
     if (heights.Rect.MinX != rect.MinX || heights.Rect.MinZ != rect.MinZ || heights.Rect.MaxX != rect.MaxX ||
         heights.Rect.MaxZ != rect.MaxZ ||
         heights.Heights.size() != static_cast<std::size_t>(rect.Width()) * rect.Height())
@@ -257,11 +236,17 @@ bool TerrainModifierSystem::BakeSurfaceSplatPage(const TerrainSurfaceBakeInputs&
                                         inputs.WorldOriginX, config.TileWorldSize);
     lattice.WorldZ = OwnerTilePositions(rect.MinZ, rect.MaxZ, address.Level, tileH, config.TilesPerAxisZ,
                                         inputs.WorldOriginZ, config.TileWorldSize);
+    lattice.ExactX = OwnerTileExactPositions(rect.MinX, rect.MaxX, address.Level, tileW, config.TilesPerAxisX,
+                                             inputs.ExactCorner.X, config.TileWorldSize);
+    lattice.ExactZ = OwnerTileExactPositions(rect.MinZ, rect.MaxZ, address.Level, tileH, config.TilesPerAxisZ,
+                                             inputs.ExactCorner.Z, config.TileWorldSize);
 
     // Zero is the unbaked base, as ResetSplatmap makes it.
     std::vector<uint8> splat(static_cast<std::size_t>(rect.Width()) * rect.Height() * 4u, 0u);
-    ApplySplatModifiers(splat, rect.Width(), rect.Height(), field, lattice, config.HeightScale, inputs.Splat, 0, 0, kRegionUnbounded, kRegionUnbounded,
-                        inputs.LayerClampWarnings, inputs.UnaddressableRulesWarnings);
+    RuleRowWeights rowWeights;
+    ApplySplatModifiers(splat, rect.Width(), rect.Height(), SurfaceRuleHeights{&field, &lattice, 0, 0}, lattice,
+                        inputs.SurfaceHeightScale, inputs.Stack->AppliedModifiers, 0, 0, kRegionUnbounded,
+                        kRegionUnbounded, rowWeights, inputs.LayerClampWarnings, inputs.UnaddressableRulesWarnings);
 
     // Cut the page's stride from the window. A stride sample outside the terrain takes the
     // nearest sample inside it, as the store's clamped edges do.
@@ -293,7 +278,7 @@ bool TerrainModifierSystem::BakeSurfaceGrassPage(const TerrainSurfaceBakeInputs&
     if (!MakePageLattice(inputs, address, level, kFormat, lattice))
         return false;
     TerrainGrassField field;
-    ComposeLatticeGrassField(lattice, inputs.Grass, field);
+    ComposeLatticeGrassField(lattice, inputs.Stack->GrassModifiers, field);
     const uint32 stride = PageStreaming::PageStrideTexels(kFormat);
     // A field with no pixels is neutral.
     if (field.Pixels.empty())
@@ -327,18 +312,20 @@ bool TerrainModifierSystem::BakeSurfaceColorPage(const TerrainSurfaceBakeInputs&
                     &splat[static_cast<std::size_t>(z) * lattice.Width * 4u]);
     }
     TerrainGrassField grass;
-    ComposeLatticeGrassField(lattice, inputs.Grass, grass);
+    ComposeLatticeGrassField(lattice, inputs.Stack->GrassModifiers, grass);
     TerrainColorComposeInputs compose;
     compose.Width = lattice.Width;
     compose.Height = lattice.Height;
     compose.OriginX = lattice.WorldX.front();
     compose.OriginZ = lattice.WorldZ.front();
-    compose.SizeX = lattice.WorldX.back() - lattice.WorldX.front();
-    compose.SizeZ = lattice.WorldZ.back() - lattice.WorldZ.front();
+    compose.SizeX = lattice.SizeX();
+    compose.SizeZ = lattice.SizeZ();
+    compose.ExactX = lattice.ExactX;
+    compose.ExactZ = lattice.ExactZ;
     compose.Splat = {splat.data(), lattice.Width, lattice.Height, true};
     compose.Grass = {&grass, compose.OriginX, compose.OriginZ, compose.SizeX, compose.SizeZ};
     compose.Write = inputs.GroundWrite;
-    compose.Zones = inputs.Color;
+    compose.Zones = inputs.Stack->ColorZones;
     TerrainColorMap map;
     ComposeTerrainColorMap(map, compose);
     // A map that no writer reaches holds no pixels: every texel is unwritten (0, 0, 0, 0).
@@ -352,17 +339,15 @@ bool TerrainModifierSystem::BakeSurfaceColorPage(const TerrainSurfaceBakeInputs&
 }
 
 std::shared_ptr<const TerrainSurfaceBakeInputs> TerrainModifierSystem::SnapshotSurfaceBake(
-    const TiledTerrainData& tiled, const TerrainColorGroundWrite& write) const
+    const TiledTerrainData& tiled, float32 heightScale, const TerrainColorGroundWrite& write) const
 {
     auto inputs = std::make_shared<TerrainSurfaceBakeInputs>();
-    inputs->Config = tiled.Config;
-    inputs->WorldOriginX = tiled.WorldOriginX;
-    inputs->WorldOriginZ = tiled.WorldOriginZ;
-    inputs->ResidentSplatsBaked = tiled.ResidentSplatsBaked;
+    // The page fill reads SurfaceHeightScale and no world Y, so the base inputs' scale stays not set and their Y
+    // stays 0, and ComposeTile refuses such inputs.
+    FillModifierBakeInputs(tiled.GetPlacement(), kHeightScaleNotSet, /*terrainOriginY*/ 0.0f, StackInFrameOf(tiled),
+                           *inputs);
+    inputs->SurfaceHeightScale = heightScale;
     inputs->GroundWrite = write;
-    CopyBakeStack(m_AppliedModifiers, *inputs, inputs->Splat);
-    CopyBakeStack(m_GrassModifiers, *inputs, inputs->Grass);
-    CopyBakeStack(m_ColorZones, *inputs, inputs->Color);
     return inputs;
 }
 

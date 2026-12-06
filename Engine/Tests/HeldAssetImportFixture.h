@@ -17,19 +17,17 @@
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "EngineTestShaderSetup.h"
+#include "ImportGate.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 #include "TemporaryWorkspaceEngineFixture.h"
 #include "TestDeviceHelper.h"
 
-#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <memory>
 #include <optional>
-#include <string>
 #include <thread>
 
 namespace GameEngine::Testing
@@ -49,49 +47,6 @@ inline constexpr const char* kHeldTriangleGltf =
 inline constexpr const char* kHeldMinimalMaterial =
     R"({"schemaVersion": 3, "materialName": "HeldMaterial", "lightingModel": "StandardPBR"})";
 
-// The release every held decode waits for, and how many decodes reached it.
-class ImportGate
-{
-  public:
-    ImportGate() : m_Gate(m_Release.get_future().share()) {}
-
-    void Hold()
-    {
-        m_Entered.fetch_add(1, std::memory_order_release);
-        m_Gate.wait();
-    }
-
-    void Release()
-    {
-        if (!m_Released.exchange(true))
-            m_Release.set_value();
-    }
-
-    bool IsReleased() const { return m_Released.load(std::memory_order_acquire); }
-    int Entered() const { return m_Entered.load(std::memory_order_acquire); }
-
-    // True once `count` decodes have reached the gate, within two seconds.
-    bool WaitForEntered(int count) const
-    {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (Entered() < count && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::yield();
-        return Entered() >= count;
-    }
-
-    // Releases the gate after `timeout` unless the test did first.
-    bool WaitForRelease(std::chrono::seconds timeout) const
-    {
-        return m_Gate.wait_for(timeout) == std::future_status::ready;
-    }
-
-  private:
-    std::promise<void> m_Release;
-    std::shared_future<void> m_Gate;
-    std::atomic<bool> m_Released{false};
-    std::atomic<int> m_Entered{0};
-};
-
 // A model whose decode waits at the gate. A skinned one gains a skeleton once
 // it has loaded, as a rigged import does.
 class HeldModelAsset final : public ModelAsset
@@ -104,13 +59,13 @@ class HeldModelAsset final : public ModelAsset
 
     bool Load() override
     {
-        m_Gate.Hold();
+        m_Gate.Hold(AssetType::Model);
         return Finish(!m_Fails && ModelAsset::Load());
     }
 
     bool LoadFromData(std::span<const uint8> data) override
     {
-        m_Gate.Hold();
+        m_Gate.Hold(AssetType::Model);
         return Finish(!m_Fails && ModelAsset::LoadFromData(data));
     }
 
@@ -143,13 +98,13 @@ class HeldMaterialAsset final : public MaterialAsset
 
     bool Load() override
     {
-        m_Gate.Hold();
+        m_Gate.Hold(AssetType::Material);
         return !m_Fails && MaterialAsset::Load();
     }
 
     bool LoadFromData(std::span<const uint8> data) override
     {
-        m_Gate.Hold();
+        m_Gate.Hold(AssetType::Material);
         return !m_Fails && MaterialAsset::LoadFromData(data);
     }
 

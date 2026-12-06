@@ -6,6 +6,7 @@
 #include "UI/UIManager.h"
 #include "UI/UIStyle.h"
 #include "Input/KeyCodes.h"
+#include "Mathematics/Interpolation.h"
 #include "Rendering/Text/FontAtlas.h"
 
 #include <algorithm>
@@ -17,6 +18,27 @@
 namespace GameEngine {
 
 namespace {
+
+// The band at the top and bottom of the clip viewport where a drag scrolls, the time the pointer stays in it
+// before the scroll starts, and the speed at the inner side of the band and at the edge of the view.
+constexpr float kDragAutoScrollEdgePx = 28.0f;
+constexpr std::chrono::duration<float> kDragAutoScrollDwell{0.35f};
+constexpr float kDragAutoScrollInnerSpeedPxPerSecond = 240.0f;
+constexpr float kDragAutoScrollEdgeSpeedPxPerSecond = 600.0f;
+// The longest time one step counts, so a stalled frame does not throw the rows in one jump.
+constexpr std::chrono::duration<float> kDragAutoScrollMaxStep{0.1f};
+// The time after the dwell in which the speed grows from zero to its full value.
+constexpr std::chrono::duration<float> kDragAutoScrollRamp{0.3f};
+
+// The time at full speed that scrolls as far as `pastDwell` of a hold with the ramp: the integral of a speed
+// that grows linearly over the ramp, then stays. A row at the edge stays under the pointer for a moment
+// after the dwell, so a user can still drop on it.
+float DragAutoScrollSecondsAtFullSpeed(std::chrono::duration<float> pastDwell)
+{
+    const float held = pastDwell.count();
+    const float ramp = kDragAutoScrollRamp.count();
+    return held < ramp ? held * held / (2.0f * ramp) : held - ramp / 2.0f;
+}
 
 // Internal layout elements for ScrollView. These enforce core behavior via
 // typed style overrides (no dependency on external theme CSS).
@@ -378,6 +400,55 @@ void ScrollView::EnsureYVisible(float contentY, float viewTop, float viewHeight)
     } else if (contentY > bottom) {
         SetScrollY(contentY - (viewTop + viewHeight));
     }
+}
+
+void ScrollView::ScrollTowardPointerNearEdge(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed) const
+{
+    // A zero elapsed time starts a new hold; a pointer outside the bands ends the hold.
+    const std::chrono::duration<float> step = std::min(elapsed, kDragAutoScrollMaxStep);
+    const std::chrono::duration<float> heldBefore = elapsed > elapsed.zero() ? m_DragEdgeHeld : elapsed.zero();
+    m_DragEdgeHeld = elapsed.zero();
+    if (!m_ClipViewport)
+        return;
+    const float left = m_ClipViewport->GetLayoutX();
+    const float top = m_ClipViewport->GetLayoutY();
+    const float width = m_ClipViewport->GetLayoutWidth();
+    const float height = m_ClipViewport->GetLayoutHeight();
+    if (!(height > 0.0f) || !(width > 0.0f))
+        return;
+    if (pointer.x < left || pointer.x >= left + width || pointer.y < top || pointer.y >= top + height)
+        return;
+
+    const float fromTop = pointer.y - top;
+    const float fromBottom = top + height - pointer.y;
+    float direction = 0.0f;
+    float fromEdge = 0.0f;
+    if (fromTop < kDragAutoScrollEdgePx)
+    {
+        direction = -1.0f;
+        fromEdge = fromTop;
+    }
+    else if (fromBottom < kDragAutoScrollEdgePx)
+    {
+        direction = 1.0f;
+        fromEdge = fromBottom;
+    }
+    else
+    {
+        return;
+    }
+
+    const std::chrono::duration<float> heldAfter = heldBefore + step;
+    m_DragEdgeHeld = heldAfter;
+    // Only the time past the dwell scrolls, so the distance does not depend on the frame steps.
+    const std::chrono::duration<float> pastDwellBefore = std::max(heldBefore - kDragAutoScrollDwell, elapsed.zero());
+    const std::chrono::duration<float> pastDwellAfter = std::max(heldAfter - kDragAutoScrollDwell, elapsed.zero());
+    const float depth = Math::Clamp01((kDragAutoScrollEdgePx - fromEdge) / kDragAutoScrollEdgePx);
+    const float speed = Math::Lerp(kDragAutoScrollInnerSpeedPxPerSecond, kDragAutoScrollEdgeSpeedPxPerSecond, depth);
+    const float distance =
+        speed * (DragAutoScrollSecondsAtFullSpeed(pastDwellAfter) - DragAutoScrollSecondsAtFullSpeed(pastDwellBefore));
+    if (distance > 0.0f)
+        ScrollBy(0.0f, direction * distance);
 }
 	
 	void ScrollView::OnEvent(UIEvent& e)

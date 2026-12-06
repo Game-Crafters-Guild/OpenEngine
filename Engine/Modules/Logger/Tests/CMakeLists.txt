@@ -89,6 +89,8 @@ if(WIN32)
     ge_set_target_runtime_output_dir(DbgHelpSearchPathProbe "Tests/DbgHelpSearchPathProbe")
     target_sources(LoggerAsyncTests PRIVATE DbgHelpSearchPathTests.cpp)
     add_dependencies(LoggerAsyncTests DbgHelpSearchPathProbe)
+    # The walk from a fault's context and the crash dump writer.
+    target_sources(LoggerAsyncTests PRIVATE CrashReportTests.cpp)
 endif()
 
 add_executable(LoggerChannelBenchmark LogChannelBenchmark.cpp)

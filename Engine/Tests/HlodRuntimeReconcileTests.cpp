@@ -37,6 +37,7 @@
 #include "Rendering/Camera/CameraTypes.h"
 #include "TestCameraEye.h"
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -110,11 +111,14 @@ Components::LocalBounds BoxBounds(float extent) {
 // The near and culling range of the CameraAt() cameras.
 constexpr Rendering::CameraRanges kCameraAtRanges{0.1f, 1000.0f};
 
-// A camera at (x,y,z) with an identity projection (projScaleY = proj[1][1] = 1).
+// A camera at (x,y,z) with a perspective clip w row (w = view z) and proj[1][1] = 1, so
+// coverage = radius / distance.
 Rendering::CameraData CameraAt(float x, float y, float z) {
     Rendering::CameraData cam{};
     cam.view = Mathematics::Matrix4x4::Identity();
     cam.proj = Mathematics::Matrix4x4::Identity();
+    cam.proj[2][3] = 1.0f;
+    cam.proj[3][3] = 0.0f;
     cam.viewProj = Mathematics::Matrix4x4::Identity();
     cam.cameraPos.x = x;
     cam.cameraPos.y = y;
@@ -127,16 +131,18 @@ std::filesystem::path TempPath(const char* name) {
     return std::filesystem::temp_directory_path() / name;
 }
 
-// One cell of `count` FAR statics, each a distinct model (r = 1 so the benefit
-// gate admits), tagged for stable reconcile. Placed around x0 so the cluster sits
-// far from the origin and a coverage test can drive a proxy switch.
-void SpawnCluster(ECS::World& world, ModelBank& bank, int count, float x0, const GUID& matGuid) {
+// One cell of `count` statics, each a distinct model (r = 1 so the benefit gate
+// admits), tagged for stable reconcile. Member i sits at `first` + (2 i, 0, 0).
+void SpawnCluster(ECS::World& world, ModelBank& bank, int count, const Mathematics::WorldPosition& first,
+                  const GUID& matGuid) {
     for (int i = 0; i < count; ++i) {
         const GUID modelGuid = GUID::Derive(GUID::Null(), "reconcile/model/" + std::to_string(i));
         const ModelAsset* model = bank.Add(modelGuid, 0x9000u + static_cast<uint64>(i));
         (void)model;
         ECS::Entity e = world.Create();
-        e.Set(WorldAt(x0 + static_cast<float>(i) * 2.0f, 0.0f, 0.0f));
+        Components::WorldTransform wt{};
+        wt.Position = Mathematics::WorldPosition{first.X + 2.0 * i, first.Y, first.Z};
+        e.Set(wt);
         e.Set(BoxBounds(1.0f));
         e.Set(Tag("member_" + std::to_string(i)));
         MeshRenderer mr{};
@@ -178,9 +184,9 @@ std::filesystem::path BakeAndReconcileWorld(RenderServices& rs, ECS::World& worl
 // Bake + reconcile a fresh world; returns the .gehlod path (caller removes it).
 std::filesystem::path BakeAndReconcile(RenderServices& rs, ECS::World& world, ModelBank& bank,
                                        Hlod::HlodRuntime& runtime, const GUID& matGuid,
-                                       float clusterX, const char* fileName) {
+                                       const Mathematics::WorldPosition& firstMember, const char* fileName) {
     AddVolume(world);
-    SpawnCluster(world, bank, kMemberCount, clusterX, matGuid);
+    SpawnCluster(world, bank, kMemberCount, firstMember, matGuid);
     world.ProcessCommands();
     return BakeAndReconcileWorld(rs, world, bank, runtime, fileName);
 }
@@ -207,7 +213,7 @@ void ExpectDestroyedMemberMakesClusterStale(Rendering::IDevice* device, bool par
     constexpr float kDt = 1.0f / 60.0f;
 
     AddVolume(*world);
-    SpawnCluster(*world, bank, kMemberCount, 0.0f, GUID::Derive(GUID::Null(), fileName));
+    SpawnCluster(*world, bank, kMemberCount, Mathematics::WorldPosition{}, GUID::Derive(GUID::Null(), fileName));
     world->ProcessCommands();
     const ECS::EntityHandle lone = FindTagged(*world, "member_0");
     ASSERT_TRUE(lone.IsValid());
@@ -267,7 +273,7 @@ TEST(HlodRuntimeReconcile, ReconcileSpawnsEvictedProxiesAndTagsMembers) {
 
     const GUID matGuid = GUID::Derive(GUID::Null(), "reconcile/material");
     const std::filesystem::path out =
-        BakeAndReconcile(rs, *world, bank, runtime, matGuid, 0.0f, "hlod_reconcile_spawn.gehlod");
+        BakeAndReconcile(rs, *world, bank, runtime, matGuid, Mathematics::WorldPosition{}, "hlod_reconcile_spawn.gehlod");
 
     ASSERT_EQ(runtime.GetClusters().size(), 1u);
     const Hlod::RuntimeCluster& cluster = runtime.GetClusters()[0];
@@ -383,7 +389,7 @@ TEST(HlodRuntimeReconcile, SelectSystemFlipsResidencyByCoverage) {
 
     const GUID matGuid = GUID::Derive(GUID::Null(), "reconcile/material2");
     const std::filesystem::path out =
-        BakeAndReconcile(rs, *world, bank, runtime, matGuid, 0.0f, "hlod_reconcile_flip.gehlod");
+        BakeAndReconcile(rs, *world, bank, runtime, matGuid, Mathematics::WorldPosition{}, "hlod_reconcile_flip.gehlod");
     ASSERT_EQ(runtime.GetClusters().size(), 1u);
 
     // A viewpoint camera the select system reads. Start it far so the cluster
@@ -454,7 +460,7 @@ TEST(HlodRuntimeReconcile, StaleConfigHashBakeIsRejectedAtReconcile) {
 
     const GUID matGuid = GUID::Derive(GUID::Null(), "reconcile/material4");
     const std::filesystem::path out = BakeAndReconcile(
-        rs, *world, bank, runtime, matGuid, 0.0f, "hlod_reconcile_staleconfig.gehlod");
+        rs, *world, bank, runtime, matGuid, Mathematics::WorldPosition{}, "hlod_reconcile_staleconfig.gehlod");
     ASSERT_EQ(runtime.GetClusters().size(), 1u) << "fresh bake must reconcile";
 
     // Re-key the bake as if it were produced under different cook semantics.
@@ -487,7 +493,7 @@ TEST(HlodRuntimeReconcile, MovedMemberFallsBackToMembersOnlyAndStaysStale) {
 
     const GUID matGuid = GUID::Derive(GUID::Null(), "reconcile/material3");
     const std::filesystem::path out =
-        BakeAndReconcile(rs, *world, bank, runtime, matGuid, 0.0f, "hlod_reconcile_stale.gehlod");
+        BakeAndReconcile(rs, *world, bank, runtime, matGuid, Mathematics::WorldPosition{}, "hlod_reconcile_stale.gehlod");
     ASSERT_EQ(runtime.GetClusters().size(), 1u);
 
     Rendering::CameraId cam = rs.Views().AllocateCamera("HlodStaleCam");
@@ -552,4 +558,112 @@ TEST(HlodRuntimeReconcile, DestroyedRootMemberMakesClusterStaleInStillScene) {
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     ExpectDestroyedMemberMakesClusterStale(device.get(), false, "hlod_reconcile_destroyed_root.gehlod");
+}
+
+namespace {
+
+// The first member of a cluster 300 km out: a point whose X and Z fall between two 32-bit steps.
+constexpr Mathematics::WorldPosition kFarFirstMember{300000.012, 2.0, 299999.987};
+
+// A first member 300 km out on a 32-bit step, so a move under half a step keeps its 32-bit value.
+constexpr Mathematics::WorldPosition kFarFirstMemberOnAStep{300000.0, 2.0, 300000.0};
+
+// Bake a cluster whose first member is at kFarFirstMemberOnAStep, move that member on X by `moveMeters`,
+// reconcile the same file again and return whether its cluster reads as stale.
+bool FarClusterIsStaleAfterMove(Rendering::IDevice* device, double moveMeters, const char* fileName) {
+    RenderServices rs;
+    if (!rs.Initialize(device)) {
+        ADD_FAILURE() << "render services did not initialize";
+        return false;
+    }
+    auto world = std::make_unique<ECS::World>(nullptr);
+    ModelBank bank;
+    Hlod::HlodRuntime& runtime = rs.GetHlodRuntime();
+    const std::filesystem::path out = BakeAndReconcile(rs, *world, bank, runtime, GUID::Derive(GUID::Null(), fileName),
+                                                       kFarFirstMemberOnAStep, fileName);
+    bool stale = false;
+    if (runtime.GetClusters().size() == 1u && !runtime.GetClusters()[0].Stale) {
+        world->GetComponentForWrite<WorldTransform>(FindTagged(*world, "member_0"))->Position.X += moveMeters;
+        runtime.ReconcileScene(*world, rs.GetMeshGPURegistry(), out, "test", bank.Resolver());
+        stale = runtime.GetClusters().size() == 1u && runtime.GetClusters()[0].Stale;
+    } else {
+        ADD_FAILURE() << "the fresh bake did not reconcile one fresh cluster";
+    }
+    runtime.Retire(*world, rs.GetMeshGPURegistry());
+    world.reset();
+    rs.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    return stale;
+}
+
+} // namespace
+
+// 300 km out a 32-bit world translation has a step of 31.25 mm, so a move from x = 300,000.000 to
+// 300,000.010 m must not hide in it.
+TEST(HlodRuntimeReconcile, FarMemberMovedTenMillimetersMakesItsClusterStale) {
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    EXPECT_TRUE(FarClusterIsStaleAfterMove(device.get(), 0.010, "hlod_reconcile_far_move.gehlod"))
+        << "a member moved by 10 mm at 300 km left its baked cluster fresh";
+}
+
+// A move under the stored precision (1/4096 m) must not make a reload stale.
+TEST(HlodRuntimeReconcile, FarMemberMovedUnderTheStoredPrecisionKeepsItsClusterFresh) {
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    EXPECT_FALSE(FarClusterIsStaleAfterMove(device.get(), 1.0e-6, "hlod_reconcile_far_jitter.gehlod"))
+        << "a member moved by 1 micrometer at 300 km made its cluster stale";
+}
+
+// The proxy at its placed position draws on its members' exact vertices 300 km out.
+TEST(HlodRuntimeReconcile, FarProxyDrawsOnItsMembersExactVertices) {
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    auto world = std::make_unique<ECS::World>(nullptr);
+    ModelBank bank;
+    Hlod::HlodRuntime& runtime = rs.GetHlodRuntime();
+    const std::filesystem::path out = BakeAndReconcile(rs, *world, bank, runtime,
+                                                       GUID::Derive(GUID::Null(), "reconcile/far-proxy"),
+                                                       kFarFirstMember, "hlod_reconcile_far_proxy.gehlod");
+    ASSERT_EQ(runtime.GetClusters().size(), 1u);
+    const Hlod::RuntimeCluster& cluster = runtime.GetClusters()[0];
+    ASSERT_EQ(cluster.Proxies.size(), 1u);
+
+    const Mesh box = MakeBox(1.0f);
+    std::vector<Mathematics::WorldPosition> exact;
+    for (ECS::EntityHandle member : cluster.Members) {
+        const Mathematics::WorldPosition position = world->GetComponent<WorldTransform>(member)->Position;
+        for (const Vertex& v : box.Vertices)
+            exact.push_back(position + Mathematics::Vector3{v.Position[0], v.Position[1], v.Position[2]});
+    }
+
+    Hlod::HlodBakedScene baked;
+    ASSERT_EQ(Hlod::ReadHlodCache(out, nullptr, baked), Hlod::HlodCacheStatus::Hit);
+    ASSERT_EQ(baked.Clusters.size(), 1u);
+    ASSERT_EQ(baked.Clusters[0].Submeshes.size(), 1u);
+    const Mathematics::WorldPosition proxyPosition = world->GetComponent<Transform>(cluster.Proxies[0])->Position;
+    double worst = 0.0;
+    for (const Vertex& v : baked.Clusters[0].Submeshes[0].Vertices) {
+        const Mathematics::WorldPosition drawn =
+            proxyPosition + Mathematics::Vector3{v.Position[0], v.Position[1], v.Position[2]};
+        double nearest = 1.0e30;
+        for (const Mathematics::WorldPosition& e : exact) {
+            nearest = std::min(nearest, drawn.ExactOffsetFrom(e).Length());
+        }
+        worst = std::max(worst, nearest);
+    }
+    EXPECT_LT(worst, 0.00025) << "a proxy vertex 300 km out is " << worst * 1000.0 << " mm from its member";
+
+    runtime.Retire(*world, rs.GetMeshGPURegistry());
+    world.reset();
+    rs.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
 }

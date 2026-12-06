@@ -1856,37 +1856,12 @@ namespace GameEngine.HotReload
                 string? editorPath = null;
                 try
                 {
-                    string baseDir = string.Empty;
-                    try { baseDir = AppContext.BaseDirectory; } catch { baseDir = string.Empty; }
-                    string cwd = string.Empty;
-                    try { cwd = Directory.GetCurrentDirectory(); } catch { cwd = string.Empty; }
-                    string procDir = string.Empty;
-                    try
+                    // Present only in the editor: a Player stages no editor assembly.
+                    foreach (var folder in StagedManagedFolders())
                     {
-                        var pp = Environment.ProcessPath;
-                        if (!string.IsNullOrEmpty(pp))
-                            procDir = Path.GetDirectoryName(pp) ?? string.Empty;
+                        var candidate = Path.Combine(folder, "GameEngine.Editor.dll");
+                        if (File.Exists(candidate)) { editorPath = candidate; break; }
                     }
-                    catch { procDir = string.Empty; }
-
-                    static string? TryResolveIn(string root, string fileName)
-                    {
-                        if (string.IsNullOrWhiteSpace(root))
-                            return null;
-                        try
-                        {
-                            var candidate = Path.Combine(root, fileName);
-                            if (File.Exists(candidate))
-                                return candidate;
-                        }
-                        catch { }
-                        return null;
-                    }
-
-                    editorPath =
-                        TryResolveIn(baseDir, "GameEngine.Editor.dll") ??
-                        TryResolveIn(procDir, "GameEngine.Editor.dll") ??
-                        TryResolveIn(cwd, "GameEngine.Editor.dll");
 
                     if (!string.IsNullOrEmpty(editorPath))
                     {
@@ -2966,6 +2941,29 @@ namespace GameEngine.HotReload
         };
 
         /// <summary>
+        /// The staged managed folders in probe order, never the working directory: this assembly's own folder
+        /// first (Contents/Resources/Managed in a macOS bundle), then the executable's folder and the base directory.
+        /// </summary>
+        private static IReadOnlyList<string> StagedManagedFolders()
+        {
+            var folders = new List<string>(3);
+            void Add(Func<string?> resolve)
+            {
+                try
+                {
+                    var folder = resolve();
+                    if (!string.IsNullOrWhiteSpace(folder) && !folders.Contains(folder!, StringComparer.Ordinal))
+                        folders.Add(folder!);
+                }
+                catch { }
+            }
+            Add(static () => Path.GetDirectoryName(typeof(HotReloadManager).Assembly.Location));
+            Add(static () => Path.GetDirectoryName(Environment.ProcessPath));
+            Add(static () => AppContext.BaseDirectory);
+            return folders;
+        }
+
+        /// <summary>
         /// Pre-loads all engine-shared assemblies into the default ALC so that collectible
         /// ALCs resolve them from Default (via returning null from Load). This guarantees
         /// type identity for GameSystem, IComponent, GameSystemRunner, etc. across ALCs.
@@ -2973,26 +2971,7 @@ namespace GameEngine.HotReload
         /// </summary>
         private static void EnsureSharedAssembliesInDefault()
         {
-            // Probe order matters: this assembly's own directory IS the staged managed
-            // directory wherever the platform puts it (Contents/Resources/Managed in a
-            // macOS bundle, next to the exe on Windows). Environment.ProcessPath points
-            // at the host executable's directory, which on macOS contains no managed
-            // DLLs — probing it first used to make this preload a silent no-op there.
-            var probeDirs = new List<string>();
-            void AddProbeDir(Func<string?> resolve)
-            {
-                try
-                {
-                    var dir = resolve();
-                    if (!string.IsNullOrWhiteSpace(dir) && !probeDirs.Contains(dir!, StringComparer.Ordinal))
-                        probeDirs.Add(dir!);
-                }
-                catch { }
-            }
-            AddProbeDir(static () => Path.GetDirectoryName(typeof(HotReloadManager).Assembly.Location));
-            AddProbeDir(static () => Path.GetDirectoryName(Environment.ProcessPath));
-            AddProbeDir(static () => AppContext.BaseDirectory);
-            AddProbeDir(static () => Directory.GetCurrentDirectory());
+            IReadOnlyList<string> probeDirs = StagedManagedFolders();
 
             if (probeDirs.Count == 0)
             {

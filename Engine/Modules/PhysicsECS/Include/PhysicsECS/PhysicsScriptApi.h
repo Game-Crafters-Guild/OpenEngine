@@ -65,8 +65,11 @@ struct TriggerEvent
 };
 
 /// Casts a ray and finds the nearest body it hits within maxDistance. False when it hits nothing, and
-/// outside play mode. The direction need not be of length 1. Only bodies on a layer of layerMask are
-/// hit; triggers are hit unless ignoreTriggers is true.
+/// outside play mode. The direction need not be of length 1. After a miss, hit holds its defaults. The
+/// call also returns false, with hit at its defaults, for a NaN or infinite origin or direction, a
+/// direction shorter than about 1e-19 or longer than about 1.8e19, and a maxDistance that is zero,
+/// negative, NaN or infinite. Only bodies on a layer of layerMask are hit; triggers are hit unless
+/// ignoreTriggers is true.
 // @ge-script @ge-script-try @ge-context
 bool RayCast(Physics::PhysicsWorld& physics, Mathematics::WorldPosition origin, Mathematics::Vector3 direction,
              RayHit& hit, float maxDistance = 1000.0f, std::uint32_t layerMask = kAllLayers,
@@ -75,8 +78,9 @@ bool RayCast(Physics::PhysicsWorld& physics, Mathematics::WorldPosition origin, 
 /// Casts a ray and writes every body it hits within maxDistance into hits, nearest first, each body once at
 /// its nearest hit. Returns the number of bodies the ray hits. When that is more than hits holds, the nearest
 /// ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks
-/// the number only. 0 outside play mode. The direction need not be of length 1. Only bodies on a layer of
-/// layerMask are hit; triggers are hit unless ignoreTriggers is true.
+/// the number only. 0 outside play mode, and 0 with nothing written for the inputs RayCast refuses. The
+/// direction need not be of length 1. Only bodies on a layer of layerMask are hit; triggers are hit unless
+/// ignoreTriggers is true.
 // @ge-script @ge-context
 std::int32_t RayCastAll(Physics::PhysicsWorld& physics, Mathematics::WorldPosition origin,
                         Mathematics::Vector3 direction, std::span<RayHit> hits, float maxDistance = 1000.0f, std::uint32_t layerMask = kAllLayers,

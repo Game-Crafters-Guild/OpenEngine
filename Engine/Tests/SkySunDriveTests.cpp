@@ -1,7 +1,6 @@
-// What a sky drives into its sun light when the illuminance comes from its own curve (the lux curve):
-// the Intensity, written in the light's unit; the colour as a hue; the moonlight at night; the sky's
-// own brightness reference; the fields handed back when a drive ends; and the seed a first switch
-// writes. Each runs SkyEnvironmentSystem::Update on a real World with headless RenderServices.
+// What a sky drives into its sun light: the Intensity and the color as a hue from the lux curve, the moonlight, the
+// brightness reference, the fields handed back, the seed of a first switch, the drive with no render services, and the
+// sky's place in the schedule. All but the seed and schedule tests run SkyEnvironmentSystem::Update on a real World.
 
 #include <gtest/gtest.h>
 
@@ -30,6 +29,7 @@
 #include "ECSModules/Rendering/Systems/ValueCurveSystem.h"
 #include "Rendering/Sky/AtmosphereTransmittance.h"
 #include "Rendering/Sky/SkySystem.h"
+#include "Rendering/Sky/SolarPath.h"
 #include "SkySunAnchorHarness.h"
 #include "Types/ColorUtils.h"
 
@@ -660,4 +660,114 @@ TEST(SkySunDrive, AnAuthoredRecordDoesNotCrossIntoTheNextScene)
     rig.Tick();
     EXPECT_NE(rig.Intensity(), 40000.0f) << "the first scene's authored Intensity reached the next scene's light";
     EXPECT_EQ(rig.Intensity(), reference);
+}
+
+namespace
+{
+// A sky linked to one directional light and ticked by a sky system with no render services, as a
+// headless Player builds it. The harness holds the world; its own system has render services and
+// is not ticked.
+struct NoRenderServicesRig
+{
+    SkySunAnchorHarness Rig;
+    Engine::Renderer::SkyEnvironmentSystem System{nullptr};
+    ECS::EntityHandle Sun;
+
+    explicit NoRenderServicesRig(Components::SkyEnvironment sky)
+    {
+        Sun = Rig.AddDirectional(kShippedSunLux, Components::LightUnit::Lux);
+        sky.SunLight = Sun;
+        Rig.SetSky(sky);
+    }
+
+    void Tick(float seconds) { System.Update(Rig.World, seconds); }
+
+    Components::Light Light() const { return *Rig.World.GetComponent<Components::Light>(Sun); }
+
+    // The unit direction toward the sun that the light shines from: the light shines along its +Z.
+    Mathematics::Vector3 TowardSun() const
+    {
+        const auto* transform = Rig.World.GetComponent<Components::Transform>(Sun);
+        return transform->GetRotation().Rotate(Mathematics::Vector3(0.0f, 0.0f, 1.0f)) * -1.0f;
+    }
+};
+
+// The unit direction toward the sun that the sky's own path gives at the hour of `sky`.
+Mathematics::Vector3 SkyPathSunDirection(const Components::SkyEnvironment& sky)
+{
+    return Rendering::SolarDirectionAtHour(Rendering::MakeSolarFrame(Components::SkySunPath::PathAngles(sky)),
+                                           sky.TimeOfDayHours);
+}
+} // namespace
+
+// A headless Player has no render services. One frame there turns the linked sun to the direction
+// that the sky's path gives for its hour.
+TEST(SkySunDrive, WithNoRenderServicesOneFrameTurnsTheSunToTheSkysDirection)
+{
+    NoRenderServicesRig rig(Components::SkyEnvironment{});
+    rig.Tick(0.0f);
+    const Mathematics::Vector3 expected = SkyPathSunDirection(rig.Rig.Sky());
+    ASSERT_GE(expected.y, Rendering::SunOnlyUpDot(Rendering::SkySystemConfig{})) << "the hour is in the handover; move it";
+    const Mathematics::Vector3 towardSun = rig.TowardSun();
+    EXPECT_NEAR(towardSun.x, expected.x, 1e-5f);
+    EXPECT_NEAR(towardSun.y, expected.y, 1e-5f);
+    EXPECT_NEAR(towardSun.z, expected.z, 1e-5f);
+}
+
+// With no render services the curve also sets the Intensity and the color of the light. By day the
+// Intensity is the curve's value, and the color is the hue of the sun's ground color at its elevation.
+TEST(SkySunDrive, WithNoRenderServicesTheCurveSetsTheLightsIntensityAndColor)
+{
+    Components::SkyEnvironment sky{};
+    sky.SunIlluminanceSource = Components::SkySunIlluminanceSource::Curve;
+    sky.SunIlluminanceCurve = FlatCurve(50000.0f);
+    NoRenderServicesRig rig(sky);
+    rig.Tick(0.0f);
+    const Components::SkyEnvironment now = rig.Rig.Sky();
+    const float sunUpDot = SkyPathSunDirection(now).y;
+    ASSERT_GE(sunUpDot, Rendering::SunOnlyUpDot(Rendering::SkySystemConfig{})) << "the hour is in the handover; move it";
+    const Components::Light light = rig.Light();
+    EXPECT_EQ(light.Intensity, SunDrive::CurveIlluminanceLux(now.SunIlluminanceCurve, now.TimeOfDayHours));
+    const ColorLinear ground =
+        Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), ColorLinear(1.0f, 1.0f, 1.0f), sunUpDot);
+    const float groundLuminance = ColorUtils::LinearRec709Luminance(ground);
+    EXPECT_NEAR(light.Color[0], ground.r / groundLuminance, 1e-5f);
+    EXPECT_NEAR(light.Color[1], ground.g / groundLuminance, 1e-5f);
+    EXPECT_NEAR(light.Color[2], ground.b / groundLuminance, 1e-5f);
+}
+
+// With no render services an animated time of day advances in each frame by 24 hours per
+// TimeOfDayCycleSeconds.
+TEST(SkySunDrive, WithNoRenderServicesAnAnimatedTimeOfDayAdvancesEachFrame)
+{
+    Components::SkyEnvironment sky{};
+    sky.AnimateTimeOfDay = true;
+    NoRenderServicesRig rig(sky);
+    constexpr float kFrameSeconds = 0.5f;
+    const float step = 24.0f / sky.TimeOfDayCycleSeconds * kFrameSeconds;
+    const float start = rig.Rig.Sky().TimeOfDayHours;
+    rig.Tick(kFrameSeconds);
+    const float first = rig.Rig.Sky().TimeOfDayHours;
+    rig.Tick(kFrameSeconds);
+    EXPECT_NEAR(first, start + step, 1e-5f);
+    EXPECT_NEAR(rig.Rig.Sky().TimeOfDayHours, first + step, 1e-5f);
+}
+
+// An HDRI skybox wins over the sky with or without render services. With none, a frame reads no render
+// services, writes nothing on the light and leaves the sky's hour where it was.
+TEST(SkySunDrive, WithNoRenderServicesAnHdriSkyboxLeavesTheSkyAndItsLightAsTheyWere)
+{
+    Components::SkyEnvironment sky{};
+    sky.AnimateTimeOfDay = true;
+    sky.SunIlluminanceSource = Components::SkySunIlluminanceSource::Curve;
+    sky.SunIlluminanceCurve = FlatCurve(50000.0f);
+    NoRenderServicesRig rig(sky);
+    Components::Skybox box{};
+    box.HDRIAssetGuid[0] = 'x';
+    rig.Rig.World.AddComponentImmediate(rig.Rig.World.CreateEntity(), box);
+    const uint64_t versions = LightAndTransformVersions(rig.Rig.World, rig.Sun);
+    const float hours = rig.Rig.Sky().TimeOfDayHours;
+    rig.Tick(0.5f);
+    EXPECT_EQ(LightAndTransformVersions(rig.Rig.World, rig.Sun), versions) << "the frame wrote the light";
+    EXPECT_EQ(rig.Rig.Sky().TimeOfDayHours, hours) << "the frame advanced the sky's hour";
 }

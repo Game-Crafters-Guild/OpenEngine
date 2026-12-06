@@ -157,7 +157,8 @@ void PrintSample(const char* name, const FrameSample& s, int frames)
     PrintBenchRow("  wall Update+Render (independent clock)", Summarize(s.Wall));
     std::printf("  %s: regen_skipped=%u/%d  drainFrames=%u  regenCause=0x%X  elements=%u\n", name,
                 s.Skipped, frames, s.DrainFrames, s.CauseOr, s.Elements);
-    std::printf("  %s: per-frame regenCause (0x1=StyleDirty MarkDirty, 0x40=HasActiveTransitions):",
+    std::printf("  %s: per-frame regenCause (0x1=layout or children mark, 0x40=HasActiveTransitions, "
+                "0x8000=Restyled):",
                 name);
     for (uint32_t c : s.CausePerFrame)
         std::printf(" 0x%X", c);

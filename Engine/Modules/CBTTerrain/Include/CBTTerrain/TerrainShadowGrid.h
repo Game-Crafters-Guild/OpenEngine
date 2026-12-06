@@ -3,6 +3,11 @@
 #include <cstdint>
 #include <optional>
 
+namespace GameEngine::Mathematics
+{
+struct Vector3;
+}
+
 namespace GameEngine::CBTTerrain
 {
 
@@ -68,7 +73,7 @@ float TerrainShadowTexel(const TerrainShadowExtent& extent);
 // atan(tanHalfAngle) (0: a point sun), or none when the sun casts no terrain shadow: at or below the
 // horizon, or within kTerrainShadowZenithDegrees of the zenith.
 std::optional<TerrainShadowGrid> ComputeTerrainShadowGrid(const TerrainShadowExtent& extent,
-                                                          const float towardSun[3], float tanHalfAngle);
+                                                          const Mathematics::Vector3& towardSun, float tanHalfAngle);
 
 // The lines whose samples read heights inside the terrain-UV rectangle [minU, maxU] x [minV, maxV]
 // (an edit's dirty rect): a sample's bilinear height reaches one lattice cell around it. Whole lines

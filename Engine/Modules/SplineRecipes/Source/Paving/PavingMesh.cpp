@@ -122,7 +122,7 @@ PavingLidParts BuildPavingLidMesh(const SplineGeometry::AreaGround& ground, std:
     parts.Courses.resize(roads.size());
     if (ground.LidPoints.empty() || ground.LidTriangles.size() < 3u)
         return parts;
-    const Mathematics::Matrix4x4 toLocal = SplineLayout::InvertPlacerWorld(ownerWorld.Data());
+    const Mathematics::Matrix4x4 toLocal = SplineLayout::InvertPlacerWorld(ownerWorld);
     const PavingOwnMapping own{GroundAxis(ownerWorld, 0, Vector2(1.0f, 0.0f)), GroundAxis(ownerWorld, 2, Vector2(0.0f, 1.0f)),
                                phase};
     LidPieces pieces = ClaimedPieces(ground, roads, outlines);

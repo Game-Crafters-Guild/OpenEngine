@@ -7,6 +7,13 @@
 #include <unordered_map>
 #include <cmath>
 
+#include "Components/Rendering/Light.h"
+#include "Components/Rendering/ReflectionProbe.h"
+#include "Components/Transform.h"
+#include "ECS/ECSTemplates.h"
+#include "ECS/Query.h"
+#include "ECS/World.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/VectorOps.h"
 
@@ -127,6 +134,36 @@ namespace
             }
         }
 
+        // Append the offsets from the render origin of `points` to a group's packed xyz vertex stream.
+        void AppendPoints(std::vector<float>& dst, const GizmoPoint* points, std::size_t count)
+        {
+            const std::size_t base = dst.size();
+            dst.resize(base + count * 3u);
+            float* out = dst.data() + base;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const Vector3& offset = points[i].FromRenderOrigin();
+                out[i * 3u + 0u] = offset.x;
+                out[i * 3u + 1u] = offset.y;
+                out[i * 3u + 2u] = offset.z;
+            }
+        }
+
+        // Append `base + offsets[i]`, added in 32 bits, to a group's packed xyz vertex stream.
+        void AppendOffsets(std::vector<float>& dst, const GizmoPoint& base, const Vector3* offsets, std::size_t count)
+        {
+            const std::size_t first = dst.size();
+            dst.resize(first + count * 3u);
+            float* out = dst.data() + first;
+            const Vector3& origin = base.FromRenderOrigin();
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                out[i * 3u + 0u] = origin.x + offsets[i].x;
+                out[i * 3u + 1u] = origin.y + offsets[i].y;
+                out[i * 3u + 2u] = origin.z + offsets[i].z;
+            }
+        }
+
         void AppendTriangle(std::vector<Vector3>& verts, const Vector3& a, const Vector3& b, const Vector3& c)
         {
             verts.push_back(a);
@@ -160,15 +197,12 @@ namespace
             4, 5, 5, 7, 7, 6, 6, 4,
             0, 4, 1, 5, 3, 7, 2, 6};
 
-        void DrawBoxEdges(GizmoRenderContext& context,
-                          const std::array<Vector3, 8>& corners,
-                          const Color& color,
-                          float thickness)
+        std::array<Vector3, kBoxEdgeCorners.size()> BoxEdges(const std::array<Vector3, 8>& corners)
         {
             std::array<Vector3, kBoxEdgeCorners.size()> edges;
             for (std::size_t i = 0; i < edges.size(); ++i)
                 edges[i] = corners[kBoxEdgeCorners[i]];
-            context.DrawColoredLines(edges.data(), edges.size() / 2u, color, thickness);
+            return edges;
         }
 }
 
@@ -260,16 +294,74 @@ const std::vector<GizmoLineGroup>* GetGizmoLineGroups(Rendering::ViewId viewId)
 		    return true;
 		}
 
-void GizmoRenderContext::DrawColoredLine(const Vector3& from,
-                                         const Vector3& to,
+GizmoRenderContext::GizmoRenderContext(Rendering::ViewId viewId,
+                                       Rendering::CameraId cameraId,
+                                       const Rendering::CameraData& camera,
+                                       const Mathematics::WorldPosition* cameraWorldPos,
+                                       const Vector3* cameraUp,
+                                       ECS::World* world)
+    : m_ViewId(viewId)
+    , m_CameraId(cameraId)
+    , m_World(world)
+    , m_Camera(camera)
+{
+    if (cameraWorldPos)
+    {
+        m_CameraWorldPos = *cameraWorldPos;
+        m_HasCameraWorldPos = true;
+    }
+    if (cameraUp)
+    {
+        m_CameraUp = *cameraUp;
+        m_HasCameraUp = true;
+    }
+}
+
+GizmoPoint GizmoRenderContext::ToDrawFrame(const Mathematics::WorldPosition& position) const
+{
+    return GizmoPoint(Engine::Renderer::ViewRelativePoint(m_Camera, position));
+}
+
+GizmoFrame GizmoRenderContext::ToDrawFrame(const Mathematics::WorldPosition& base,
+                                           const Mathematics::Matrix4x4& relativeToBase) const
+{
+    // The translation is the narrowed base plus the relative translation, added in 32 bits: for a relative matrix
+    // with no translation it is the narrowed base, the bits of the 32-bit world matrix in sector (0,0,0).
+    const Vector3 baseFromOrigin = Engine::Renderer::ViewRelativePoint(m_Camera, base);
+    Mathematics::Matrix4x4 toDrawFrame = relativeToBase;
+    toDrawFrame[3].x = baseFromOrigin.x + relativeToBase[3].x;
+    toDrawFrame[3].y = baseFromOrigin.y + relativeToBase[3].y;
+    toDrawFrame[3].z = baseFromOrigin.z + relativeToBase[3].z;
+    return GizmoFrame(toDrawFrame);
+}
+
+void GizmoRenderContext::AppendLineVertices(const Vector3* vertices,
+                                            std::size_t lineCount,
+                                            const Color& color,
+                                            float thickness)
+{
+    GizmoLineGroup& group = GetOrCreateGroup(m_ViewId, color, thickness, m_DepthMode);
+    AppendPositions(group.vertices, vertices, lineCount * 2u);
+}
+
+void GizmoRenderContext::AppendTriangleVertices(const Vector3* vertices,
+                                                std::size_t vertexCount,
+                                                const Color& color)
+{
+    GizmoTriangleGroup& group = GetOrCreateTriangleGroup(m_ViewId, color, m_TriangleLayer, m_DepthMode);
+    AppendPositions(group.vertices, vertices, vertexCount);
+}
+
+void GizmoRenderContext::DrawColoredLine(const GizmoPoint& from,
+                                         const GizmoPoint& to,
                                          const Color& color,
                                          float thickness)
 {
-    const Vector3 endpoints[2] = {from, to};
-    DrawColoredLines(endpoints, 1u, color, thickness);
+    const Vector3 endpoints[2] = {from.FromRenderOrigin(), to.FromRenderOrigin()};
+    AppendLineVertices(endpoints, 1u, color, thickness);
 }
 
-void GizmoRenderContext::DrawColoredLines(const Vector3* vertices,
+void GizmoRenderContext::DrawColoredLines(const GizmoPoint* vertices,
                                           std::size_t lineCount,
                                           const Color& color,
                                           float thickness)
@@ -280,10 +372,10 @@ void GizmoRenderContext::DrawColoredLines(const Vector3* vertices,
     }
 
     GizmoLineGroup& group = GetOrCreateGroup(m_ViewId, color, thickness, m_DepthMode);
-    AppendPositions(group.vertices, vertices, lineCount * 2u);
+    AppendPoints(group.vertices, vertices, lineCount * 2u);
 }
 
-void GizmoRenderContext::DrawTriangles(const Vector3* vertices,
+void GizmoRenderContext::DrawTriangles(const GizmoPoint* vertices,
                                        std::size_t vertexCount,
                                        const Color& color)
 {
@@ -293,22 +385,49 @@ void GizmoRenderContext::DrawTriangles(const Vector3* vertices,
     }
 
     GizmoTriangleGroup& group = GetOrCreateTriangleGroup(m_ViewId, color, m_TriangleLayer, m_DepthMode);
-    AppendPositions(group.vertices, vertices, vertexCount);
+    AppendPoints(group.vertices, vertices, vertexCount);
 }
 
-void GizmoRenderContext::DrawSolidBox(const Vector3& center,
+void GizmoRenderContext::DrawColoredLines(const GizmoPoint& base,
+                                          const Vector3* offsets,
+                                          std::size_t lineCount,
+                                          const Color& color,
+                                          float thickness)
+{
+    if (!offsets || lineCount == 0u)
+        return;
+
+    GizmoLineGroup& group = GetOrCreateGroup(m_ViewId, color, thickness, m_DepthMode);
+    AppendOffsets(group.vertices, base, offsets, lineCount * 2u);
+}
+
+void GizmoRenderContext::DrawTriangles(const GizmoPoint& base,
+                                       const Vector3* offsets,
+                                       std::size_t vertexCount,
+                                       const Color& color)
+{
+    if (!offsets || vertexCount < 3u)
+        return;
+
+    GizmoTriangleGroup& group = GetOrCreateTriangleGroup(m_ViewId, color, m_TriangleLayer, m_DepthMode);
+    AppendOffsets(group.vertices, base, offsets, vertexCount);
+}
+
+void GizmoRenderContext::DrawSolidBox(const GizmoPoint& centerPoint,
                                       const Vector3& halfExtents,
                                       const Color& color)
 {
+    const Vector3& center = centerPoint.FromRenderOrigin();
     const auto triangles = BoxTriangles(Mathematics::BoundingBox{center, halfExtents}.ToAABB().Corners());
-    DrawTriangles(triangles.data(), triangles.size(), color);
+    AppendTriangleVertices(triangles.data(), triangles.size(), color);
 }
 
-void GizmoRenderContext::DrawSolidOrientedBox(const Vector3& center,
+void GizmoRenderContext::DrawSolidOrientedBox(const GizmoPoint& centerPoint,
                                               const Vector3& halfExtents,
                                               const std::array<Vector3, 3>& axes,
                                               const Color& color)
 {
+    const Vector3& center = centerPoint.FromRenderOrigin();
     // Scale each axis by the corresponding half extent
     const Vector3 ax = axes[0] * halfExtents.x;
     const Vector3 ay = axes[1] * halfExtents.y;
@@ -327,16 +446,17 @@ void GizmoRenderContext::DrawSolidOrientedBox(const Vector3& center,
     };
 
     const auto triangles = BoxTriangles(v);
-    DrawTriangles(triangles.data(), triangles.size(), color);
+    AppendTriangleVertices(triangles.data(), triangles.size(), color);
 }
 
-void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
+void GizmoRenderContext::DrawSolidSphere(const GizmoPoint& centerPoint,
 	                                        float radius,
 	                                        const Color& color)
 	{
 	    if (radius <= 0.0f)
 	        return;
 
+	    const Vector3& center = centerPoint.FromRenderOrigin();
 	    constexpr int kLatSegments = 8;
 	    constexpr int kLonSegments = 16;
 	    const float cx = center.x;
@@ -383,17 +503,19 @@ void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
 	        }
 	    }
 
-	    DrawTriangles(verts.data(), verts.size(), color);
+	    AppendTriangleVertices(verts.data(), verts.size(), color);
 	}
 
-	void GizmoRenderContext::DrawSolidCylinder(const Vector3& start,
-	                                          const Vector3& end,
+	void GizmoRenderContext::DrawSolidCylinder(const GizmoPoint& startPoint,
+	                                          const GizmoPoint& endPoint,
 	                                          float radius,
 	                                          const Color& color)
 	{
 	    if (radius <= 0.0f)
 	        return;
 
+	    const Vector3& start = startPoint.FromRenderOrigin();
+	    const Vector3& end = endPoint.FromRenderOrigin();
 	    Vector3 axis = end - start;
 	    if (axis.LengthSquared() <= 0.0f)
 	        return;
@@ -428,17 +550,19 @@ void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
 	        AppendTriangle(verts, end,   q0, q1);
 	    }
 
-	    DrawTriangles(verts.data(), verts.size(), color);
+	    AppendTriangleVertices(verts.data(), verts.size(), color);
 	}
 
-	void GizmoRenderContext::DrawSolidCone(const Vector3& apex,
-	                                      const Vector3& baseCenter,
+	void GizmoRenderContext::DrawSolidCone(const GizmoPoint& apexPoint,
+	                                      const GizmoPoint& baseCenterPoint,
 	                                      float baseRadius,
 	                                      const Color& color)
 	{
 	    if (baseRadius <= 0.0f)
 	        return;
 
+	    const Vector3& apex = apexPoint.FromRenderOrigin();
+	    const Vector3& baseCenter = baseCenterPoint.FromRenderOrigin();
 	    Vector3 axis = baseCenter - apex;
 	    if (axis.LengthSquared() <= 0.0f)
 	        return;
@@ -468,10 +592,10 @@ void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
 	        AppendTriangle(verts, baseCenter, b1, b0);
 	    }
 
-	    DrawTriangles(verts.data(), verts.size(), color);
+	    AppendTriangleVertices(verts.data(), verts.size(), color);
 	}
 
-	void GizmoRenderContext::DrawSolidDisc(const Vector3& center,
+	void GizmoRenderContext::DrawSolidDisc(const GizmoPoint& centerPoint,
 	                                      const Vector3& normal,
 	                                      float radius,
 	                                      const Color& color)
@@ -479,6 +603,7 @@ void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
 	    if (radius <= 0.0f)
 	        return;
 
+	    const Vector3& center = centerPoint.FromRenderOrigin();
 	    Vector3 tangent;
 	    Vector3 bitangent;
 	    BuildPlaneBasis(normal.NormalizeOrZero(), tangent, bitangent);
@@ -497,18 +622,20 @@ void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
 	        AppendTriangle(verts, center, p0, p1);
 	    }
 
-	    DrawTriangles(verts.data(), verts.size(), color);
+	    AppendTriangleVertices(verts.data(), verts.size(), color);
 	}
 
-	void GizmoRenderContext::DrawWireBox(const Vector3& center,
+	void GizmoRenderContext::DrawWireBox(const GizmoPoint& center,
 	                                    const Vector3& halfExtents,
 	                                    const Color& color,
 	                                    float thickness)
 	{
-	    DrawBoxEdges(*this, Mathematics::BoundingBox{center, halfExtents}.ToAABB().Corners(), color, thickness);
+	    const auto edges =
+	        BoxEdges(Mathematics::BoundingBox{center.FromRenderOrigin(), halfExtents}.ToAABB().Corners());
+	    AppendLineVertices(edges.data(), edges.size() / 2u, color, thickness);
 	}
 
-	void GizmoRenderContext::DrawWireSphere(const Vector3& center,
+	void GizmoRenderContext::DrawWireSphere(const GizmoPoint& center,
 	                                       float radius,
 	                                       const Color& color,
 	                                       float thickness)
@@ -520,7 +647,7 @@ void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
 	                      Vector3(0.0f, 0.0f, 1.0f), Vector3(radius, radius, radius), color, thickness);
 	}
 
-	void GizmoRenderContext::DrawWireCircle(const Vector3& center,
+	void GizmoRenderContext::DrawWireCircle(const GizmoPoint& center,
 	                                       const Vector3& normal,
 	                                       float radius,
 	                                       const Color& color,
@@ -536,7 +663,7 @@ void GizmoRenderContext::DrawSolidSphere(const Vector3& center,
         DrawWireEllipse(center, tangent * radius, bitangent * radius, color, thickness);
 	}
 
-void GizmoRenderContext::DrawWireEllipse(const Vector3& center,
+void GizmoRenderContext::DrawWireEllipse(const GizmoPoint& center,
                                         const Vector3& radiusA,
                                         const Vector3& radiusB,
                                         const Color& color,
@@ -547,18 +674,19 @@ void GizmoRenderContext::DrawWireEllipse(const Vector3& center,
     DrawCircleInto(batch, center, radiusA, 1.0f, radiusB, 1.0f, kSegments);
 }
 
-void GizmoRenderContext::DrawSolidTorus(const Vector3& center,
+void GizmoRenderContext::DrawSolidTorus(const GizmoPoint& centerPoint,
                                         const Vector3& normal,
                                         float majorRadius,
                                         float tubeRadius,
                                         const Color& color,
                                         int ringSegments,
                                         int tubeSegments,
-                                        const Vector3* cullTowardCameraPos)
+                                        const GizmoPoint* cullTowardCameraPos)
 {
     if (majorRadius <= 0.0f || tubeRadius <= 0.0f)
         return;
 
+    const Vector3& center = centerPoint.FromRenderOrigin();
     const Vector3 n = normal.NormalizeOrZero();
     Vector3 tangent;
     Vector3 bitangent;
@@ -574,7 +702,7 @@ void GizmoRenderContext::DrawSolidTorus(const Vector3& center,
     Vector3 cullDir;
     if (cullTowardCameraPos)
     {
-        const Vector3 toCam = *cullTowardCameraPos - center;
+        const Vector3 toCam = cullTowardCameraPos->FromRenderOrigin() - center;
         cullDir = toCam - n * Vector3::Dot(toCam, n);
         const float cullLen = cullDir.Length();
         if (cullLen > 1.0e-4f)
@@ -630,42 +758,54 @@ void GizmoRenderContext::DrawSolidTorus(const Vector3& center,
         }
     }
 
-    DrawTriangles(verts.data(), verts.size(), color);
+    AppendTriangleVertices(verts.data(), verts.size(), color);
 }
 
-void GizmoRenderContext::DrawTransformedWireBox(const Vector3& localMin,
+void GizmoRenderContext::DrawTransformedWireBox(const GizmoFrame& frame,
+                                                const Vector3& localMin,
                                                 const Vector3& localMax,
-                                                const Mathematics::Matrix4x4& transform,
                                                 const Color& color,
                                                 float thickness)
 {
     std::array<Vector3, 8> corners = Mathematics::AABB{localMin, localMax}.Corners();
     for (Vector3& corner : corners)
-        corner = transform.TransformPoint(corner);
-    DrawBoxEdges(*this, corners, color, thickness);
+        corner = frame.TransformPoint(corner).FromRenderOrigin();
+    const auto edges = BoxEdges(corners);
+    AppendLineVertices(edges.data(), edges.size() / 2u, color, thickness);
 }
 
+namespace
+{
+// Point `index` of DrawCircleInto's ellipse; index `segments` closes it.
+GizmoPoint EllipsePoint(const GizmoPoint& center,
+                        const Mathematics::Vector3& axisA, float rA,
+                        const Mathematics::Vector3& axisB, float rB,
+                        int index, int segments)
+{
+    const float a = static_cast<float>(index) / static_cast<float>(segments) * 2.0f * kPi;
+    const float ca = std::cos(a) * rA;
+    const float sa = std::sin(a) * rB;
+    return center + axisA * ca + axisB * sa;
+}
+} // namespace
+
 void DrawCircleInto(GizmoLineBatch& batch,
-                    const Mathematics::Vector3& center,
+                    const GizmoPoint& center,
                     const Mathematics::Vector3& axisA, float rA,
                     const Mathematics::Vector3& axisB, float rB,
                     int segments)
 {
-    Mathematics::Vector3 prev;
-    for (int i = 0; i <= segments; ++i)
+    GizmoPoint prev = EllipsePoint(center, axisA, rA, axisB, rB, 0, segments);
+    for (int i = 1; i <= segments; ++i)
     {
-        const float a = static_cast<float>(i) / static_cast<float>(segments) * 2.0f * kPi;
-        const float ca = std::cos(a) * rA;
-        const float sa = std::sin(a) * rB;
-        const Mathematics::Vector3 p = center + axisA * ca + axisB * sa;
-        if (i > 0)
-            batch.AddLine(prev, p);
+        const GizmoPoint p = EllipsePoint(center, axisA, rA, axisB, rB, i, segments);
+        batch.AddLine(prev, p);
         prev = p;
     }
 }
 
 void DrawWireEllipsoid(GizmoRenderContext& context,
-                       const Mathematics::Vector3& center,
+                       const GizmoPoint& center,
                        const Mathematics::Vector3& axisX,
                        const Mathematics::Vector3& axisY,
                        const Mathematics::Vector3& axisZ,
@@ -680,15 +820,14 @@ void DrawWireEllipsoid(GizmoRenderContext& context,
     DrawCircleInto(batch, center, axisZ, radii.z, axisX, radii.x, segments);
 }
 
-void BuildBillboardBasis(const Mathematics::Vector3& pos,
-                         const Mathematics::Vector3& camPos,
+void BuildBillboardBasis(const Mathematics::Vector3& cameraFromIcon,
                          Mathematics::Vector3& right,
                          Mathematics::Vector3& up)
 {
     using Mathematics::Vector3;
     constexpr float kNearVerticalDot = 0.95f;
 
-    const Vector3 toCam = (camPos - pos).NormalizeOrZero();
+    const Vector3 toCam = cameraFromIcon.NormalizeOrZero();
     Vector3 worldUp(0.0f, 1.0f, 0.0f);
     if (std::fabs(Vector3::Dot(toCam, worldUp)) > kNearVerticalDot)
         worldUp = Vector3(1.0f, 0.0f, 0.0f);
@@ -697,9 +836,7 @@ void BuildBillboardBasis(const Mathematics::Vector3& pos,
     up = Vector3::Cross(toCam, right).NormalizeOrZero();
 }
 
-float ComputeGizmoIconWorldRadius(const Mathematics::Vector3& worldPos,
-                                  const Mathematics::Vector3& camPos,
-                                  float orthoHeight)
+float ComputeGizmoIconWorldRadius(const Mathematics::Vector3& iconFromCamera, float orthoHeight)
 {
     // Tuned by eye for typical Scene View FOVs.
     constexpr float kIconWorldFactor = 0.022f;
@@ -709,7 +846,7 @@ float ComputeGizmoIconWorldRadius(const Mathematics::Vector3& worldPos,
     if (orthoHeight > 0.0f)
         return orthoHeight * kIconWorldFactor * 0.5f;
 
-    const float dist = (worldPos - camPos).Length();
+    const float dist = iconFromCamera.Length();
     return std::clamp(dist * kIconWorldFactor, kIconMinWorld, kIconMaxWorld);
 }
 
@@ -729,6 +866,59 @@ std::optional<std::size_t> PickNearestGizmoIcon(const GizmoRay& ray,
         }
     }
     return nearest;
+}
+
+namespace
+{
+
+// Adds the icon of every entity with component `T` to `icons` and `entities`, its radius padded by `padding`.
+template <typename T>
+void CollectIconPickSpheres(ECS::World& world, const ScenePointerEvent& event, float orthoHeight, bool revealHidden,
+                            const std::function<bool(ECS::EntityHandle)>& isPickable, float padding,
+                            std::vector<GizmoIconPickSphere>& icons, std::vector<ECS::EntityHandle>& entities)
+{
+    auto query = world.Query<ECS::Read<Components::WorldTransform>, ECS::Read<T>>();
+    // The reveal modifier is what makes inactive entities pickable; without it
+    // the query never visits them, self-disabled or disabled by an ancestor.
+    if (revealHidden)
+        query.IncludeDisabled();
+    query.Each([&event, orthoHeight, revealHidden, &isPickable, padding, &icons, &entities](
+                   ECS::EntityHandle entity, const Components::WorldTransform& xf, const T&)
+    {
+        if (!revealHidden && isPickable && !isPickable(entity))
+            return;
+        const Mathematics::Vector3 center = xf.GetPosition() - event.Anchor;
+        const float radius = ComputeGizmoIconWorldRadius(center - event.CameraOffset, orthoHeight);
+        if (radius <= 0.0f)
+            return;
+        icons.push_back({center, radius * padding});
+        entities.push_back(entity);
+    });
+}
+
+} // namespace
+
+ECS::EntityHandle PickLightOrProbeIcon(ECS::World& world, const ScenePointerEvent& event, float orthoHeight,
+                                       bool revealHidden, const std::function<bool(ECS::EntityHandle)>& isPickable)
+{
+    // Each icon is picked through a sphere padded past its radius, so the
+    // icon's outer details (light rays, probe ring) stay clickable.
+    constexpr float kLightIconPadding = 1.1f;
+    constexpr float kProbeIconPadding = 1.15f;
+    std::vector<GizmoIconPickSphere> lightIcons;
+    std::vector<ECS::EntityHandle> lightEntities;
+    std::vector<GizmoIconPickSphere> probeIcons;
+    std::vector<ECS::EntityHandle> probeEntities;
+    CollectIconPickSpheres<Components::Light>(world, event, orthoHeight, revealHidden, isPickable, kLightIconPadding,
+                                              lightIcons, lightEntities);
+    CollectIconPickSpheres<Components::ReflectionProbe>(world, event, orthoHeight, revealHidden, isPickable,
+                                                        kProbeIconPadding, probeIcons, probeEntities);
+
+    if (const auto probe = PickNearestGizmoIcon(event.AnchorRay, probeIcons))
+        return probeEntities[*probe];
+    if (const auto light = PickNearestGizmoIcon(event.AnchorRay, lightIcons))
+        return lightEntities[*light];
+    return {};
 }
 
 } // namespace SceneTools

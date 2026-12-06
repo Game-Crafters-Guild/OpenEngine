@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <numeric>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -56,9 +57,6 @@ protected:
         m_Budget = GameEngine::Tests::ReadLatencyBudget();
     }
 
-    // True when the machine load skips the budgets. A test checks it after its correctness checks.
-    bool IsTooLoadedForBudgets() const { return m_Budget.Verdict == GameEngine::Tests::LatencyBudgetVerdict::Skip; }
-
     // Read in SetUp, before the test starts its pool.
     GameEngine::Tests::LatencyBudget m_Budget;
 
@@ -98,11 +96,9 @@ TEST_F(PerformanceRegressionTest, PureTaskExecutionPerformance) {
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
 
     EXPECT_EQ(counter.load(), numTasks);
-    if (IsTooLoadedForBudgets()) {
-        GTEST_SKIP() << m_Budget.Describe();
-    }
-    EXPECT_LT(static_cast<double>(duration.count()), m_Budget.Scale(kSubmitStorm10kBudgetMs))
-        << "cold Submit storm exceeded budget (basis: file header table); " << m_Budget.Describe();
+    // Basis: the file header table.
+    GameEngine::Tests::ExpectWithinBudget(static_cast<double>(duration.count()), kSubmitStorm10kBudgetMs, m_Budget,
+                                          "cold Submit storm ms");
 
     Logger::Log::Info("Pure task execution: {} tasks completed in {}ms", numTasks,
                       duration.count());
@@ -162,12 +158,10 @@ TEST_F(PerformanceRegressionTest, TaskLatencyDistribution) {
                       "p95={:.2f}us p99={:.2f}us",
                       numTasks, totalDuration.count(), avgLatency, p50, p95, p99);
 
-    if (IsTooLoadedForBudgets()) {
-        GTEST_SKIP() << m_Budget.Describe();
-    }
-    EXPECT_LT(avgLatency, m_Budget.Scale(kAvgSubmitLatencyBudgetUs)) << m_Budget.Describe();
-    EXPECT_LT(p95, m_Budget.Scale(kP95SubmitLatencyBudgetUs)) << m_Budget.Describe();
-    EXPECT_LT(static_cast<double>(totalDuration.count()), m_Budget.Scale(kLatencyRunBudgetMs)) << m_Budget.Describe();
+    GameEngine::Tests::ExpectWithinBudget(avgLatency, kAvgSubmitLatencyBudgetUs, m_Budget, "submit latency avg us");
+    GameEngine::Tests::ExpectWithinBudget(p95, kP95SubmitLatencyBudgetUs, m_Budget, "submit latency p95 us");
+    GameEngine::Tests::ExpectWithinBudget(static_cast<double>(totalDuration.count()), kLatencyRunBudgetMs, m_Budget,
+                                          "submit latency run ms");
 }
 
 /**
@@ -218,11 +212,9 @@ TEST_F(PerformanceRegressionTest, WarmSubmitStormThroughput) {
     Logger::Log::Info("Warm Submit storm: {} tasks completed in {}ms", kNumTasks,
                       duration.count());
 
-    if (IsTooLoadedForBudgets()) {
-        GTEST_SKIP() << m_Budget.Describe();
-    }
-    EXPECT_LT(static_cast<double>(duration.count()), m_Budget.Scale(kSubmitStorm10kBudgetMs))
-        << "warm Submit storm exceeded budget (basis: file header table); " << m_Budget.Describe();
+    // Basis: the file header table.
+    GameEngine::Tests::ExpectWithinBudget(static_cast<double>(duration.count()), kSubmitStorm10kBudgetMs, m_Budget,
+                                          "warm Submit storm ms");
 }
 
 /**
@@ -263,11 +255,9 @@ TEST_F(PerformanceRegressionTest, BatchPublicationThroughput) {
                       duration.count());
 
     EXPECT_EQ(counter.load(), kNumTasks);
-    if (IsTooLoadedForBudgets()) {
-        GTEST_SKIP() << m_Budget.Describe();
-    }
-    EXPECT_LT(static_cast<double>(duration.count()), m_Budget.Scale(kBatch10kBudgetMs))
-        << "EnqueueWorkBatch storm exceeded budget (basis: file header table); " << m_Budget.Describe();
+    // Basis: the file header table.
+    GameEngine::Tests::ExpectWithinBudget(static_cast<double>(duration.count()), kBatch10kBudgetMs, m_Budget,
+                                          "EnqueueWorkBatch storm ms");
 }
 
 /**
@@ -319,13 +309,10 @@ TEST_F(PerformanceRegressionTest, FireAndForgetVsTaskHandleComparison) {
                       fireAndForgetDuration.count());
 
     EXPECT_EQ(counter.load(), kNumTasks);
-    if (IsTooLoadedForBudgets()) {
-        GTEST_SKIP() << m_Budget.Describe();
-    }
-    EXPECT_LT(static_cast<double>(taskHandleDuration.count()), m_Budget.Scale(kSubmitStorm10kBudgetMs))
-        << m_Budget.Describe();
-    EXPECT_LT(static_cast<double>(fireAndForgetDuration.count()), m_Budget.Scale(kFireAndForget10kBudgetMs))
-        << m_Budget.Describe();
+    GameEngine::Tests::ExpectWithinBudget(static_cast<double>(taskHandleDuration.count()), kSubmitStorm10kBudgetMs,
+                                          m_Budget, "TaskHandle Submit storm ms");
+    GameEngine::Tests::ExpectWithinBudget(static_cast<double>(fireAndForgetDuration.count()),
+                                          kFireAndForget10kBudgetMs, m_Budget, "EnqueueWork storm ms");
 }
 
 /**
@@ -365,11 +352,10 @@ TEST_P(ThreadCountOptimizationTest, TaskExecutionWithVariableThreadCount) {
     Logger::Log::Info("Storm with {} threads: {} tasks completed in {}ms", threadCount, kNumTasks,
                       duration.count());
 
-    if (IsTooLoadedForBudgets()) {
-        GTEST_SKIP() << m_Budget.Describe();
-    }
-    EXPECT_LT(static_cast<double>(duration.count()), m_Budget.Scale(kPerWidthStorm10kBudgetMs))
-        << "width " << threadCount << " exceeded budget (basis: file header table); " << m_Budget.Describe();
+    // Basis: the file header table.
+    const std::string what = "storm ms at width " + std::to_string(threadCount);
+    GameEngine::Tests::ExpectWithinBudget(static_cast<double>(duration.count()), kPerWidthStorm10kBudgetMs, m_Budget,
+                                          what.c_str());
 }
 
 INSTANTIATE_TEST_SUITE_P(

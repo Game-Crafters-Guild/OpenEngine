@@ -117,18 +117,74 @@ buffer:
   uncompressed file), and a zero dimension divided by zero when a data
   block was linked.
 
-A file whose type tables are in bounds but whose data blocks or struct
-layout are corrupt can still fail after the tables are read (a block count
-past its length, a block's struct index at the struct count, a struct that
-contains itself): issue #4090.
+`fbtBinTables::compile` and `fbtFile::link` also differ, so a file whose
+type tables are in bounds but whose struct layout or data blocks are corrupt
+is refused with `FS_INV_READ` instead of read past a block or a buffer:
+
+- `compile` refuses a struct that nests structs by value more than
+  `fbtMaxStructNesting` deep (a struct that holds itself nests without end;
+  upstream recursed until the stack overflowed), and type tables whose
+  structs together flatten to more than `fbtMaxFlatMembers` elements and
+  members (one budget for the whole table). `compile` and `read` return the
+  result. `putMember` computes a member's length in 64 bits and marks the
+  struct `fbtStruct::PAST_LENGTH` when a member ends past the struct's
+  length.
+- `>=` replaces upstream's `>` in the struct index compare of `link` (both
+  loops), of `compile` and of `writeData`.
+- `link` refuses a block whose struct index is not less than the struct
+  count, a block of a struct marked `PAST_LENGTH`, a block whose count times
+  its file struct's length passes the bytes that were read, a block of a
+  struct of length zero that states a count, and a block whose count times
+  its struct's length in memory passes `fbtMaxBlockBytes`. Each refusal has
+  its own message.
+- `link` marks a block whose file struct its first loop links to a struct in
+  memory (`MemoryChunk::BLK_LINKED`), a block that it converts to the memory
+  layout (`MemoryChunk::BLK_CONVERTED`) and a block that it copies as a pointer
+  array (struct `Link`, `MemoryChunk::BLK_POINTER_ARRAY`). The second loop
+  converts and frees only linked blocks. A pointer-to-pointer member resolves
+  into a pointer array: a block that the first loop copied, or an unlinked
+  block (a file whose struct 0 has no struct in memory stores its pointer
+  arrays so). It refuses a converted block, and it stays null for a linked
+  block that the first loop skipped, whose new block the second loop frees.
+  Upstream read an unlinked block's unset struct id as struct 0 in the second
+  loop, so it could free an array that a pointer-to-pointer member held, and
+  it converted any block that such a member named, also a converted block
+  that other pointers already held.
+- When a pointer-to-pointer member converts a pointer array, `link` keeps the
+  first loop's copy in `MemoryChunk::m_fileBlock` and the destructor frees it.
+  No address that `link` gives out points to memory freed before the file
+  object: a pointer resolved before the conversion still reads the array as
+  the file holds it. Upstream freed that copy while other pointers held it.
+  `link` also checks the converted array's allocation (`FS_BAD_ALLOC`).
+- `link` leaves a pointer member null when the file member it is linked to is
+  not a pointer (`fbtLinkCompiler::find` links members by base name and type,
+  and the test samples hold such a member in `Panel`; upstream read an
+  address from the value), and reads a pointer's first slot at the file's
+  pointer width (upstream read 8 bytes from the 4-byte slot of a 32-bit file).
+- The cast path reads each source element through the 8-byte scratch buffer
+  that the swap path uses, and `link` refuses a number member longer than that
+  buffer (upstream copied the file's length into it on the swap path, and read
+  the cast straight from the source element).
+- `fbtFile::parseStreamImpl` returns `link`'s own status (`FS_BAD_ALLOC` or
+  `FS_INV_READ`) instead of `FS_LINK_FAILED`.
 
 `BlendSmokeParseTests` feeds junk, a truncated zstd blend, a gzip legacy
 blend, truncations of a minimal blend (raw and inside a valid gzip or zstd
 archive), type tables cut short inside their block, type tables with an
-index or an array dimension out of range, and a block longer than its file
-through the in-memory parse the model loader uses. Run it under the ASan
-preset (`vs2026-x64-local-asan`) as well to see an overread as a failure;
-its parse-time budget is relaxed there.
+index or an array dimension out of range, a block longer than its file, a
+data block whose count or struct index is out of range, whose struct is
+shorter than its members or of length zero, or whose size in memory passes
+the limit, a struct that holds itself, type tables that flatten past the
+budget, a number longer than the cast buffer, and a pointer to pointers
+into a block of structs, through the in-memory parse the model loader uses,
+and checks that a pointer member held as a value stays null, that a pointer
+to pointers into an unlinked block resolves, that every address into a
+converted pointer array stays allocated while the file lives, and that a
+pointer to pointers of a 32-bit file is read at the file's pointer width.
+Its sample sweep checks that each mesh and object with material slots holds
+its material array. Run it under the ASan preset (`vs2026-x64-local-asan`) as well to see an overread as a
+failure; its parse-time budget is relaxed there. `BlendModelLoadTests` loads
+one corrupt file through the model loader and checks the error's text.
 
 ## Why vendored, not vcpkg
 

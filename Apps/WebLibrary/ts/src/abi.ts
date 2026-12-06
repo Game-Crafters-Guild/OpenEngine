@@ -3,7 +3,8 @@
 // designs/web/web-api.md section 3.1).
 //
 // Shapes:
-// - Entities are the engine's 32-bit EntityHandle ids; kInvalidEntity means none.
+// - Entities are the engine's EntityHandle as its 64-bit Bits() value (the index in the low 32
+//   bits, the version in the high 32 bits), passed as bigint; kInvalidEntity means none.
 // - Component types are the 64-bit ComponentTypeId hashes ComponentFieldRegistry keys on,
 //   passed as bigint. Fields are indices into that type's registered field table, in the
 //   order ge_reflection_json lists them.
@@ -12,8 +13,9 @@
 //   the next ABI call.
 // - Field values cross as the field's bytes in module memory, `size` bytes as the reflection
 //   reports them, little-endian: Bool 1 byte; integers and Float/Double native; Vec2/3/4,
-//   Quat (x, y, z, w), Color (r, g, b, a) and Mat4 (column-major) as float32 runs; AssetGuid
-//   16 bytes; EntityHandle uint32; String a char array padded with NULs; a C array is its
+//   Quat (x, y, z, w), Color (r, g, b, a) and Mat4 (column-major) as float32 runs; WorldPosition
+//   (x, y, z in meters) as a float64 run; AssetGuid
+//   16 bytes; EntityHandle uint64; String a char array padded with NULs; a C array is its
 //   elements back to back. The facade reads and writes them through typed-array views on
 //   HEAPU8.buffer, re-read after every call because a heap growth replaces the buffer.
 // - Every call that can fail returns an error code (kOk on success) or, for calls that
@@ -34,8 +36,8 @@
 
 import type { TrackDownload } from './progress.js';
 
-/** The engine's 32-bit entity id. */
-export type EntityId = number;
+/** The engine's entity id: the handle's 64-bit Bits() value. It stays inside the facade: a page reads the entity's text. */
+export type EntityId = bigint;
 /** The 64-bit component type hash. */
 export type TypeId = bigint;
 /** The index of a field in its component's reflected field table. */
@@ -43,8 +45,13 @@ export type FieldId = number;
 /** A byte offset into the module's memory. */
 export type Ptr = number;
 
-/** ECS kInvalidEntity: no entity (ge_entity_parent's "make it a root"). */
-export const kInvalidEntity: EntityId = 0xffffffff;
+/** No entity: 0n, the engine's invalid entity handle (ge_entity_parent's "make it a root"). */
+export const kInvalidEntity: EntityId = 0n;
+
+/** The entity's text, "index:version" in decimal, as EntityHandle::ToString writes it. */
+export function entityText(id: EntityId): string {
+    return `${id & 0xffffffffn}:${id >> 32n}`;
+}
 /** The success code of every call that returns an error code. */
 export const kOk = 0;
 /** ge_load_asset's failure handle. */
@@ -123,7 +130,7 @@ export interface Abi {
     /** Destroys the entity and its children. */
     ge_entity_destroy(entity: EntityId): number;
     /**
-     * Writes the ids of the entity's direct children to `out` as uint32, at most `capacity` of
+     * Writes the ids of the entity's direct children to `out` as uint64, at most `capacity` of
      * them, and returns how many it has (more than `capacity`: call again with a larger buffer);
      * negative on failure.
      */
@@ -157,7 +164,7 @@ export interface Abi {
     ge_query_begin(readTypeIds: Ptr, readCount: number, writeTypeIds: Ptr, writeCount: number, outStrides: Ptr): number;
     /**
      * Advances the query to its next chunk: writes the address of the chunk's entity ids
-     * (uint32) and then each column's address (reads first, then writes) to `outColumns` as
+     * (uint64) and then each column's address (reads first, then writes) to `outColumns` as
      * uint32, and the chunk's entity count to `outCount`; returns 1. Returns 0, ending the query,
      * after the last chunk. A write column is the chunk's own memory and is marked written; a
      * read column must not be written.
@@ -192,7 +199,7 @@ export interface Abi {
 export type FieldKind =
     | 'Unknown' | 'Bool' | 'Int8' | 'Int16' | 'Int32' | 'Int64' | 'UInt8' | 'UInt16' | 'UInt32' | 'UInt64'
     | 'Float' | 'Double' | 'Vec2' | 'Vec3' | 'Vec4' | 'Quat' | 'Mat4' | 'Color' | 'AssetGuid'
-    | 'EntityHandle' | 'String' | 'Bytes';
+    | 'EntityHandle' | 'String' | 'Bytes' | 'WorldPosition';
 
 /**
  * ge_reflection_json's document: the live registry. Its components and fields are the ones the

@@ -1,7 +1,9 @@
 #pragma once
 
-// In-memory glTF binary files for tests: the GLB container, and a clip of one channel whose animation extras the
-// test chooses, read the way the importer reads a file (AnimationClip::LoadFromData).
+// In-memory glTF binary files for tests: buffer byte appenders, the GLB container, and a clip of one channel whose
+// animation extras the test chooses, read the way the importer reads a file (AnimationClip::LoadFromData).
+
+#include "Mathematics/Vector3.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +19,20 @@ namespace GameEngine::TestFiles
 inline void AppendUint32(std::string& bytes, uint32_t value)
 {
     bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+// Appends `value` to `bytes` in little-endian byte order for 16-bit glTF index buffers.
+inline void AppendUint16Bytes(std::string& bytes, uint16_t value)
+{
+    bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+// Appends the three float components of `value` to `bytes` in little-endian byte order for glTF VEC3 buffers.
+inline void AppendVector3Bytes(std::string& bytes, const Mathematics::Vector3& value)
+{
+    bytes.append(reinterpret_cast<const char*>(&value.x), sizeof(value.x));
+    bytes.append(reinterpret_cast<const char*>(&value.y), sizeof(value.y));
+    bytes.append(reinterpret_cast<const char*>(&value.z), sizeof(value.z));
 }
 
 // A GLB container of `json` and `bin`: the 12-byte header, the JSON chunk padded with spaces and the BIN

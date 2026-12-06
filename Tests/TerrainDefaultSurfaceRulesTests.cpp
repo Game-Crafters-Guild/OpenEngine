@@ -21,10 +21,13 @@
 #include "Components/Terrain/TerrainSurfaceRules.h"
 #include "Terrain/Heightfield.h"
 #include "TerrainECS/TerrainDefaultSurfaceRules.h"
+#include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainRuleNoise.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainSplatComposite.h"
+#include "TerrainSurface/TerrainRuleRowWeights/TerrainRuleRowWeights.h" // TerrainECS/Source
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRuleEval.h"
+#include "TerrainTestHelpers.h"
 
 #include <algorithm>
 #include <array>
@@ -109,9 +112,9 @@ std::array<uint32, 4> DominantCounts(const std::vector<uint8>& splat)
     return counts;
 }
 
-// The default rows baked over the same terrain, through the same evaluator and
-// the same compositor the bake uses (ApplySplatModifiers' inner loop), with a
-// volume weight of 1 everywhere — which is what Shape::Global resolves to.
+// The default rows baked over the same terrain as the bake does it (ApplySplatModifiers), with a
+// volume weight of 1 everywhere — which is what Shape::Global resolves to: each row's border box
+// weight (RuleRowWeights), the rows composited in order, the remainder filled.
 std::vector<uint8> BakeDefaultRules(const MeasuredTerrain& t)
 {
     // The range TerrainService::GetHeightRangeMeters reports for this terrain.
@@ -119,31 +122,31 @@ std::vector<uint8> BakeDefaultRules(const MeasuredTerrain& t)
     float32 maxH = t.MaxH;
     WidenToNominalHeightBand(minH, maxH, kNominalHeightBandTop);
     const auto rules = MakeDefaultTerrainSurfaceRules(minH * kIslandHeightScale, maxH * kIslandHeightScale);
-    std::vector<uint8> splat(static_cast<std::size_t>(kIslandDim) * kIslandDim * 4, 0u);
+    constexpr int32 kLast = static_cast<int32>(kIslandDim) - 1;
 
-    for (uint32 z = 0; z < kIslandDim; ++z)
+    RuleRowWeights rowWeights;
+    const SplatTexelLattice lattice =
+        MakeGridSplatLattice(0.0f, 0.0f, Mathematics::WorldPosition{}, kIslandWorldSize, kIslandWorldSize, kIslandDim,
+                             kIslandDim);
+    const SurfaceRuleHeights heights{&t.Heightfield, &lattice, 0, 0};
+    rowWeights.Begin(std::span<const Components::TerrainSurfaceRule>(rules.Rules, rules.RuleCount), heights,
+                     kIslandHeightScale, 0, 0, kLast, kLast, nullptr);
+
+    std::vector<uint8> splat(static_cast<std::size_t>(kIslandDim) * kIslandDim * 4u, 0u);
+    while (rowWeights.NextRow())
     {
-        const float32 worldZ = static_cast<float32>(z) * t.SpacingZ;
-        for (uint32 x = 0; x < kIslandDim; ++x)
+        const int32 z = rowWeights.RowZ();
+        for (int32 x = 0; x <= kLast; ++x)
         {
-            const float32 worldX = static_cast<float32>(x) * t.SpacingX;
-            const auto normal = t.Heightfield.ComputeNormal(static_cast<int32>(x),
-                                                            static_cast<int32>(z),
-                                                            t.SpacingX, t.SpacingZ);
-            const TerrainRuleSample sample = MakeTerrainRuleSample(
-                normal.x, normal.y, normal.z, t.Heightfield.GetSample(x, z),
-                kIslandHeightScale, worldX, worldZ);
-
-            uint8* pixel = &splat[(static_cast<std::size_t>(z) * kIslandDim + x) * 4];
+            uint8* pixel = &splat[(static_cast<std::size_t>(z) * kIslandDim + static_cast<std::size_t>(x)) * 4u];
             for (uint32 r = 0; r < rules.RuleCount; ++r)
             {
-                const float32 weight =
-                    EvaluateTerrainSurfaceRuleWeight(rules.Rules[r], sample, SurfaceRuleNoiseSample);
-                if (weight <= 0.0f)
-                    continue;
-                CompositeSplatTexel(pixel, rules.Rules[r].MaterialSlot, weight,
-                                    rules.Rules[r].Replace);
+                const std::span<const float32> row = rowWeights.Row(r);
+                if (!row.empty() && row[static_cast<std::size_t>(x)] > 0.0f)
+                    CompositeSplatTexel(pixel, rules.Rules[r].MaterialSlot, row[static_cast<std::size_t>(x)],
+                                        rules.Rules[r].Replace);
             }
+            FillSplatRemainder(pixel);
         }
     }
     return splat;
@@ -297,9 +300,9 @@ TEST(TerrainDefaultSurfaceRules, SnowRowIsInMetersAndReadsTheSameAtEveryHeightSc
             MakeTerrainRuleSample(0.0f, 1.0f, 0.0f, 1200.0f / heightScale, heightScale, 0.0f, 0.0f);
         const TerrainRuleSample valley =
             MakeTerrainRuleSample(0.0f, 1.0f, 0.0f, 300.0f / heightScale, heightScale, 0.0f, 0.0f);
-        EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], summit, SurfaceRuleNoiseSample), 1.0f)
+        EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], summit, TerrainTests::WorldRuleNoise), 1.0f)
             << "heightScale " << heightScale;
-        EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], valley, SurfaceRuleNoiseSample), 0.0f)
+        EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], valley, TerrainTests::WorldRuleNoise), 0.0f)
             << "heightScale " << heightScale;
     }
 }
@@ -312,6 +315,6 @@ TEST(TerrainDefaultSurfaceRules, SnowRowOnAMetersHeightmapStaysOffTheLowlands)
     const float32 heightScale = 1.0f;
     const TerrainRuleSample lowland = MakeTerrainRuleSample(0.0f, 1.0f, 0.0f, 50.0f, heightScale, 0.0f, 0.0f);
     const TerrainRuleSample summit = MakeTerrainRuleSample(0.0f, 1.0f, 0.0f, 295.0f, heightScale, 0.0f, 0.0f);
-    EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], lowland, SurfaceRuleNoiseSample), 0.0f);
-    EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], summit, SurfaceRuleNoiseSample), 1.0f);
+    EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], lowland, TerrainTests::WorldRuleNoise), 0.0f);
+    EXPECT_FLOAT_EQ(EvaluateTerrainSurfaceRuleWeight(rules.Rules[3], summit, TerrainTests::WorldRuleNoise), 1.0f);
 }

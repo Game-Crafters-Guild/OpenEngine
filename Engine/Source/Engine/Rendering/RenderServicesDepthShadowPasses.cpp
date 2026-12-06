@@ -5,6 +5,7 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Core/CpuProfiler.h"
 #include "Engine/Rendering/DepthDrawRecorder.h"
+#include "Engine/Rendering/Pipeline/DeformationMotionProducer.h"
 #include "Engine/Rendering/Pipeline/ViewMotionVectors.h"
 #include "Engine/Rendering/IRenderFeature.h"
 
@@ -29,8 +30,10 @@
 #include "Engine/Rendering/IEnvironmentSource.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 #include "Engine/Rendering/RetargetRenderFeature.h"
+#include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Logger/Logger.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/BindlessResourceManager.h"
@@ -54,6 +57,7 @@
 #include "Rendering/Utils/CubeLut/CubeLutFileParser.h"
 #include "Rendering/Utils/CubeLut/CubeLutGpuUpload.h"
 #include "Rendering/Core/NamedPushConstantWriter.h"
+#include "Types/FlatMap.h"
 #include "Types/StringId.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
@@ -65,17 +69,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cassert>
 #include <cstring>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include "RenderServicesDetail.h"
 
@@ -100,35 +102,6 @@ bool IsPointShadowCacheEnabled()
     return s_Enabled;
 }
 
-// L1a content signature: everything that makes a slot's cached depth stale
-// EXCEPT the committed tier and the global caster epoch (folded in by the
-// planner). Hashes the light's WORLD position + range + the 6-bit camera face
-// mask — never a camera-relative value (that would re-hash every camera move
-// and defeat the cache). FNV-1a over the raw float bits so an unmoved light
-// produces a byte-stable key frame to frame.
-uint64_t HashPointShadowContent(const Mathematics::Vector3& positionWS, float range, uint8_t faceMask, uint32_t renderLayerMask)
-{
-    constexpr uint64_t kFnvOffset = 14695981039346656037ull;
-    constexpr uint64_t kFnvPrime = 1099511628211ull;
-    uint64_t h = kFnvOffset;
-    const auto mix32 = [&](uint32_t v)
-    {
-        for (int byte = 0; byte < 4; ++byte)
-        {
-            h ^= (v >> (byte * 8)) & 0xFFu;
-            h *= kFnvPrime;
-        }
-    };
-    mix32(std::bit_cast<uint32_t>(positionWS.x));
-    mix32(std::bit_cast<uint32_t>(positionWS.y));
-    mix32(std::bit_cast<uint32_t>(positionWS.z));
-    mix32(std::bit_cast<uint32_t>(range));
-    mix32(renderLayerMask);
-    h ^= faceMask;
-    h *= kFnvPrime;
-    return h;
-}
-
 const char* PointShadowDirtyCauseName(PointShadowDirtyCause cause)
 {
     switch (cause)
@@ -151,7 +124,7 @@ const char* PointShadowDirtyCauseName(PointShadowDirtyCause cause)
 // scene logs once, then stays silent).
 void LogPointShadowCacheStats(Rendering::ViewId viewId,
                               const PointShadowAtlasPlanner::PlanResult& plan, uint32_t rendered,
-                              uint32_t cached, std::unordered_map<Rendering::ViewId, uint64_t>& logState)
+                              uint32_t cached, FlatMap<Rendering::ViewId, uint64_t>& logState)
 {
     constexpr size_t kCauseCount = static_cast<size_t>(PointShadowDirtyCause::CauseCount);
     std::array<uint32_t, kCauseCount> causes{};
@@ -167,10 +140,10 @@ void LogPointShadowCacheStats(Rendering::ViewId viewId,
     for (uint32_t count : causes)
         sig = sig * 1099511628211ull + count;
 
-    const auto [it, inserted] = logState.try_emplace(viewId, sig + 1u); // +1 => first call logs
-    if (!inserted && it->second == sig)
+    const uint64_t* loggedSig = logState.Find(viewId);
+    if (loggedSig && *loggedSig == sig)
         return;
-    it->second = sig;
+    logState.InsertOrAssign(viewId, sig);
     const uint32_t key = static_cast<uint32_t>(viewId);
 
     std::string causeStr;
@@ -187,6 +160,33 @@ void LogPointShadowCacheStats(Rendering::ViewId viewId,
     Logger::Log::Info("[PointShadow] view {}: rendered={} cached={}{}{}", key, rendered, cached,
                       causeStr.empty() ? "" : " | ", causeStr);
 }
+
+// The slots that `plan` renders and that a deforming caster of the view can reach.
+uint32_t FindRenderedSlotsReachedByDeformingCasters(const PointShadowAtlasPlanner::PlanResult& plan,
+                                                    std::span<const PointShadowAtlasPlanner::Candidate> candidates,
+                                                    std::span<const uint32_t> deformingCasters,
+                                                    std::span<const Rendering::GPUInstance> instances,
+                                                    std::span<const float> deformationMargins)
+{
+    std::array<PointShadowLightReach, kMaxPointShadowSlots> rendered{};
+    uint32_t renderedCount = 0;
+    for (uint32_t slot = 0; slot < plan.SlotCount; ++slot)
+    {
+        const PointShadowAtlasPlanner::SlotAssignment& assignment = plan.Slots[slot];
+        if (assignment.TileResolution == 0u || !assignment.NeedsRender)
+            continue;
+        const auto light = std::find_if(candidates.begin(), candidates.end(),
+                                        [&assignment](const PointShadowAtlasPlanner::Candidate& candidate)
+                                        { return candidate.SortId == assignment.SortId; });
+        if (light == candidates.end())
+            continue;
+        rendered[renderedCount++] = {slot, light->Influence};
+    }
+    if (renderedCount == 0u)
+        return 0u;
+    return FindSlotsReachedByDeformingCasters(deformingCasters, instances, deformationMargins,
+                                              std::span(rendered.data(), renderedCount));
+}
 } // namespace
 
 bool RenderServices::HasShadowCasters(Rendering::ViewId viewId) const
@@ -202,6 +202,12 @@ bool RenderServices::HasShadowCasters(Rendering::ViewId viewId) const
            HasDepthCommands(viewId, DepthPassType::PointShadow);
 }
 
+bool RenderServices::ViewNeedsPunctualShadowSlices(const Rendering::ViewDesc& view) const
+{
+    return view.RenderedByPipeline() && view.ActiveRenderLayerMask() != Rendering::RenderLayerMask::None() &&
+           HasShadowCasters(view.id);
+}
+
 bool RenderServices::ViewNeedsShadowCascadePasses(Rendering::ViewId viewId) const
 {
     for (const auto& v : m_ViewRegistry.GetViews())
@@ -215,7 +221,7 @@ bool RenderServices::ViewNeedsShadowCascadePasses(Rendering::ViewId viewId) cons
 FeatureDeclareContext RenderServices::MakeFeatureDeclareContext(
     Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
     uint32_t cascadeCount, uint32_t punctualResolution,
-    const float* directionalLightDirWS, std::function<std::string(const char*)> passName)
+    const float* directionalLightDirWS, const Pipeline::ViewDeclare* viewDeclare)
 {
     FeatureDeclareContext ctx;
     ctx.View = viewId;
@@ -242,10 +248,9 @@ FeatureDeclareContext RenderServices::MakeFeatureDeclareContext(
     ctx.HasTransmissiveCaster = HasTransmissiveCasterInView(viewId);
 
     // Punctual (area/spot/point) snapshots resolved ONCE per view and frame.
-    // Present only under the gate: active render layers + shadow casters + a
+    // Present only under the cull's gate (ViewNeedsPunctualShadowSlices) and a
     // valid light of that family. GetWorldLights is read once here.
-    if (const auto* view = m_ViewRegistry.FindViewDesc(viewId);
-        view && view->ActiveRenderLayerMask() != Rendering::RenderLayerMask::None() && HasShadowCasters(viewId))
+    if (const auto* view = m_ViewRegistry.FindViewDesc(viewId); view && ViewNeedsPunctualShadowSlices(*view))
     {
         const auto lights = GetWorldLights(view->worldId);
         if (auto area = BuildAreaShadowFrameInfo(lights); area.valid)
@@ -263,8 +268,14 @@ FeatureDeclareContext RenderServices::MakeFeatureDeclareContext(
         ctx.PointShadowBudget = m_PointShadowBudget;
     }
 
-    ctx.PassName = std::move(passName);
+    ctx.m_ViewDeclare = viewDeclare;
     return ctx;
+}
+
+const std::string& FeatureDeclareContext::PassName(const char* suffix) const
+{
+    assert(m_ViewDeclare && "PassName needs the node's view declaration: call it only when HasPassNames() is true");
+    return m_ViewDeclare->PassName(suffix);
 }
 
 SamplerHandle RenderServices::GetAreaShadowSampler()
@@ -356,6 +367,14 @@ Rendering::RenderGraph::RGTexture RenderServices::ImportShadowMapArrayRG(
     td.format = static_cast<uint32_t>(Rendering::TextureFormat::D32_FLOAT);
     td.usage = static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil)
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
+    // Each kept cascade's layer is copied to and from its static layer. The desc states it, so the
+    // first copy frame does not run on a physical without transfer usage.
+    const Rendering::ViewDesc* viewDesc = m_ViewRegistry.FindViewDesc(viewId);
+    const bool keepsStaticLayer = viewDesc && feature->ViewKeepsStaticCasterLayer(*viewDesc);
+    const uint32_t transferUsage = static_cast<uint32_t>(Rendering::TextureUsage::TransferSrc |
+                                                         Rendering::TextureUsage::TransferDst);
+    if (keepsStaticLayer)
+        td.usage |= transferUsage;
     td.sampleCount = 1;
     td.flags = Rendering::TextureCreateFlags::ForceArrayView;
     const std::string name =
@@ -395,8 +414,8 @@ Rendering::RenderGraph::RGTexture RenderServices::ImportTransmittanceShadowArray
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
     td.sampleCount = 1;
     td.flags = Rendering::TextureCreateFlags::ForceArrayView;
-    char name[32]; // stack buffer (no per-frame heap alloc); matches the cascade-pass naming
-    snprintf(name, sizeof(name), "GlassShadowTint.View%u", static_cast<uint32_t>(viewId));
+    char name[32]; // Stack buffer: no heap allocation per frame.
+    *std::format_to_n(name, sizeof(name) - 1, "GlassShadowTint.View{}", static_cast<uint32_t>(viewId)).out = '\0';
     td.debugName = name;
 
     vfr.TransmittanceShadowArray = frame.ImportPersistentTexture(name, td);
@@ -410,8 +429,19 @@ ResolvedPassResources RenderServices::BuildShadowPassResources(
     // Depth/shadow tables are keyword-less (no Shadows block) and have no world
     // targets — the narrow subset a shadow producer needs. Forwards to the
     // general private builder so the resolution logic stays in one place.
-    return BuildPassResourcesRG(frame, viewId, Rendering::MaterialKeyword::None, nullptr, camBuf,
-                                camOffset);
+    ResolvedPassResources resources =
+        BuildPassResourcesRG(frame, viewId, Rendering::MaterialKeyword::None, nullptr, camBuf, camOffset);
+    // A shadow view reads the view's parameters at the coverage threshold's phase 0 (Res::ShadowViewParams).
+    const auto* instance = m_FrameOrchestrator.PipelineInstanceForFrame(frame);
+    const auto* frameResources = instance ? instance->FrameResourcesFor(&frame) : nullptr;
+    if (frameResources == nullptr)
+        return resources;
+    const auto shadowViewParams =
+        frameResources->Buffers.find({viewId, Pipeline::Names::Res::ShadowViewParams});
+    if (shadowViewParams != frameResources->Buffers.end())
+        UpsertPassBuffer(resources, HashStringId(Pipeline::Names::Res::ViewParams), shadowViewParams->second.Buffer,
+                         shadowViewParams->second.Offset, shadowViewParams->second.Size);
+    return resources;
 }
 
 void RenderServices::PublishAreaShadow(ShadowDeclareSeam, Rendering::RenderGraph::RGFrame& frame,
@@ -452,22 +482,21 @@ void RenderServices::PublishPcssPyramid(ShadowDeclareSeam, Rendering::RenderGrap
     ViewFrameRGFor(frame, viewId).ShadowPcssPyramid = pyramid;
 }
 
+void RenderServices::PublishMsmMoments(ShadowDeclareSeam, Rendering::RenderGraph::RGFrame& frame,
+                                       Rendering::ViewId viewId, Rendering::RenderGraph::RGTexture moments)
+{
+    ViewFrameRGFor(frame, viewId).MsmMoments = moments;
+}
+
 void RenderServices::SetPointShadowBudget(uint32_t budget)
 {
     m_PointShadowBudget = std::clamp(budget, 1u, kMaxPointShadowSlots);
 }
 
-void RenderServices::NotifyShadowCasterContentChanged(
-    uint64 worldId, std::span<const ShadowCasterChangeSphere> changedCasterSpheres,
-    ShadowCasterChangeScope scope)
+void RenderServices::NotifySkinPaletteContentChanged(uint64 worldId)
 {
-    assert(scope == ShadowCasterChangeScope::Bounded || changedCasterSpheres.empty());
-    ShadowCasterChanges& changes = m_ShadowCasterChanges.GetOrInsert(worldId);
-    ++changes.Version;
-    changes.Scope = scope;
-    // The stored set explains exactly the advance to `Version`; the planner
-    // applies it only across that single step (any gap globalizes there).
-    changes.Spheres.assign(changedCasterSpheres.begin(), changedCasterSpheres.end());
+    m_SkinPaletteContentChanged = true;
+    m_ShadowCasterChanges.AddSkinPoseChange(worldId);
 }
 
 const RenderServices::PointShadowAssignment& RenderServices::EnsurePointShadowAssignment(
@@ -492,7 +521,7 @@ const RenderServices::PointShadowAssignment& RenderServices::EnsurePointShadowAs
     if (entry.WorldId != worldId)
     {
         if (entry.WorldId != 0)
-            m_PointShadowPlanners[viewId].Reset();
+            m_PointShadowPlanners.GetOrInsert(viewId).Reset();
         entry.WorldId = worldId;
     }
 
@@ -527,12 +556,13 @@ const RenderServices::PointShadowAssignment& RenderServices::EnsurePointShadowAs
         if (light.type == Components::LightType::Directional ||
             light.type == Components::LightType::Ambient)
             continue;
+        if (clusterableIndex >= kMaxClusteredLights)
+            break;
         const uint32_t cluster = clusterableIndex++;
         if (light.type != Components::LightType::Point || light.castsLight == 0 ||
             light.castsShadows == 0)
             continue;
 
-        const Mathematics::Vector3 pos = light.positionWS - Mathematics::WorldPosition{};
         Candidate c{};
         PopulatePointShadowGeometry(c.Geometry, light.positionWS, light.range, light.shadowResolutionTier, cluster,
                                     cull);
@@ -543,21 +573,18 @@ const RenderServices::PointShadowAssignment& RenderServices::EnsurePointShadowAs
         // No cull inputs (degenerate camera / thumbnail) => treat as maximally
         // important so the light is admitted and rendered at the top tier.
         c.Plan.CoverageRadiusPx =
-            cull ? PointShadowScreenCoverageRadiusPx(camData, pos, light.range)
+            cull ? PointShadowScreenCoverageRadiusPx(camData, light.positionWS, light.range)
                  : static_cast<float>(kPointAtlasTileResolution);
         c.Plan.ExplicitTier = light.shadowResolutionTier;
         c.Plan.InheritResolution = kPointAtlasTileResolution; // committed tier is never Inherit
         // L1a: the camera face mask is part of the cached key — a face becoming
         // visible must re-render the light (its layer was culled/never drawn).
         c.Plan.ContentHash =
-            HashPointShadowContent(pos, light.range, c.Geometry.faceMask,
+            HashPointShadowContent(light.positionWS, light.range, c.Geometry.faceMask,
                                    renderLayerMask.Bits);
-        // L1b: world-space influence sphere for caster-proximity keying (same
-        // world-space source as the content hash — never camera-relative).
-        c.Plan.InfluenceSphere[0] = pos.x;
-        c.Plan.InfluenceSphere[1] = pos.y;
-        c.Plan.InfluenceSphere[2] = pos.z;
-        c.Plan.InfluenceSphere[3] = light.range;
+        // L1b: the influence sphere for caster-proximity keying, at the exact
+        // position the content hash reads — never camera-relative.
+        c.Plan.Influence = {light.positionWS, light.range};
         candidates.push_back(std::move(c));
     }
     entry.SlotOfCluster.assign(clusterableIndex, -1);
@@ -577,11 +604,11 @@ const RenderServices::PointShadowAssignment& RenderServices::EnsurePointShadowAs
     {
         const uint64_t monotonicFrame =
             GetGPUScene() ? GetGPUScene()->GetFrameIndex() : 0u;
-        PointShadowAtlasLiveness& live = m_PointShadowAtlasLiveness[viewId];
+        PointShadowAtlasLiveness& live = m_PointShadowAtlasLiveness.GetOrInsert(viewId);
         const bool importGap = !live.EverActive || live.LastActiveFrame + 1u != monotonicFrame;
         const bool reallocated = live.LastBudget != m_PointShadowBudget;
         if (importGap || reallocated)
-            m_PointShadowPlanners[viewId].InvalidateRenderCache();
+            m_PointShadowPlanners.GetOrInsert(viewId).InvalidateRenderCache();
         live.EverActive = true;
         live.LastActiveFrame = monotonicFrame;
         live.LastBudget = m_PointShadowBudget;
@@ -593,7 +620,6 @@ const RenderServices::PointShadowAssignment& RenderServices::EnsurePointShadowAs
         planInputs.push_back(c.Plan);
 
     PointShadowAtlasPlanner::CacheInputs cache{};
-    cache.CasterEpoch = ShadowCasterContentVersion(worldId);
     cache.RefreshBudget = kDefaultPointShadowRefreshBudget;
     cache.Enabled = IsPointShadowCacheEnabled();
     // The LOD selection knobs the point-face slices will register with. The
@@ -604,14 +630,21 @@ const RenderServices::PointShadowAssignment& RenderServices::EnsurePointShadowAs
     // advance. The span aliases the per-world store, which the single-writer
     // discipline keeps stable for the rest of this frame; Plan() does not
     // retain it.
-    if (const ShadowCasterChanges* changes = m_ShadowCasterChanges.Find(worldId))
-    {
-        cache.ChangedCasters = changes->Spheres;
-        cache.Unattributed = changes->Scope != ShadowCasterChangeScope::Bounded;
-    }
+    cache.TakeCasterChanges(ReadShadowCasterChanges(worldId));
+    cache.DeformingCasterSet = m_WorldDrawBuilder.GetDeformingCasterSetHash(viewId);
+    cache.DeformationMarginRevision = m_MaterialSystem.MaterialDeformationMarginRevision();
 
-    const auto plan = m_PointShadowPlanners[viewId].Plan(
-        planInputs, m_PointShadowBudget, kDefaultPointShadowCooldownFrames, deviceFrame, cache);
+    PointShadowAtlasPlanner& planner = m_PointShadowPlanners.GetOrInsert(viewId);
+    const auto plan = planner.Plan(planInputs, m_PointShadowBudget, kDefaultPointShadowCooldownFrames,
+                                   deviceFrame, cache);
+    // Without a GPU scene no caster row can be read: every rendered slot keeps
+    // refreshing on sway.
+    const GPUScene* scene = GetGPUScene();
+    planner.RecordDeformingCasterReach(
+        scene ? FindRenderedSlotsReachedByDeformingCasters(
+                    plan, planInputs, m_WorldDrawBuilder.GetDeformingCasterInstances(viewId),
+                    scene->GetInstances(), m_MaterialSystem.MaterialDeformationMarginSpanAsLastCulled())
+              : ~0u);
 
     uint32_t renderedCount = 0;
     uint32_t cachedCount = 0;
@@ -739,23 +772,21 @@ Rendering::RenderGraph::RGPass RenderServices::AddDeformationMotionPassForView(
     // that differs by so much as the jitter offset would fail the test on the
     // silhouette. The payload takes the jitter back off in the fragment, from
     // the block below, rather than by rasterizing somewhere else.
+    const CameraData rasterCamera = m_ViewRegistry.ResolveJitteredCameraData(
+        viewId, frame.FrameIndex(), params.ViewportWidth, params.ViewportHeight);
     auto cam = frame.AllocUpload<CameraData>();
     if (cam.Valid())
-        *cam.Ptr = m_ViewRegistry.ResolveJitteredCameraData(
-            viewId, frame.FrameIndex(), params.ViewportWidth, params.ViewportHeight);
+        *cam.Ptr = rasterCamera;
 
-    // The per-view block both stages read. Its raster half is built here,
-    // from the viewport this pass is about to set and from the jitter the
-    // camera above was just frozen with — reading either anywhere else would
-    // let the fragment's reconstruction disagree with its own gl_FragCoord.
-    // A view whose endpoint pair is not differenceable produces no pass at
-    // all: the discontinuity policy is "no draw, and the sentinel stands",
-    // never a zero vector.
+    // The raster half of the block comes from this pass's viewport and camera
+    // (jitter, render-origin sector), so the payload agrees with gl_FragCoord.
+    // A view with no differenceable endpoint pair gets no pass: the sentinel stands.
     DeformationMotionRaster raster{};
     raster.Viewport = Mathematics::Rect{static_cast<float>(params.ViewportX),
                                         static_cast<float>(params.ViewportY),
                                         static_cast<float>(params.ViewportWidth),
                                         static_cast<float>(params.ViewportHeight)};
+    raster.RenderOriginSector = CameraRenderOriginSector(rasterCamera);
     if (const auto* antiAliasing = m_ViewRegistry.FindViewAntiAliasing(viewId);
         antiAliasing != nullptr && antiAliasing->Enabled)
     {
@@ -780,6 +811,8 @@ Rendering::RenderGraph::RGPass RenderServices::AddDeformationMotionPassForView(
 
     params.Resources = BuildPassResourcesRG(frame, viewId, Rendering::MaterialKeyword::None,
                                             nullptr, cam.Buffer, cam.Offset);
+    // Last frame's skin pose, read by the previous endpoint of a skinned deforming mesh.
+    Pipeline::BindDeformationMotionSkinHistory(endpoint.SkinHistory, params.Resources);
 
     return frame.AddPass(
         passName.c_str(), Rendering::PassPhase::kDefault,
@@ -793,14 +826,17 @@ Rendering::RenderGraph::RGPass RenderServices::AddDeformationMotionPassForView(
             colorOps.Load = clearTarget ? RenderGraph::RGLoadOp::Clear
                                         : RenderGraph::RGLoadOp::Load;
             colorOps.Store = RenderGraph::RGStoreOp::Store;
-            colorOps.Clear.Color[0] = Pipeline::kMotionVectorSentinelDelta;
-            colorOps.Clear.Color[1] = Pipeline::kMotionVectorSentinelDelta;
+            colorOps.Clear.Color = ColorLinear(Pipeline::kMotionVectorSentinelDelta,
+                                               Pipeline::kMotionVectorSentinelDelta, 0.0f, 0.0f);
             p.AttachColor(0, motionTarget, colorOps);
             RenderGraph::RGAttachmentOps depthOps{};
             depthOps.Load = RenderGraph::RGLoadOp::Load;
             p.AttachDepth(depth, depthOps, RenderGraph::RGDepthAccess::ReadOnly);
             if (m_FrameRG.For.IsFor(frame) && m_FrameRG.DrawStreamOrdering.IsValid())
                 p.Read(m_FrameRG.DrawStreamOrdering, RenderGraph::RGBufferRead::Indirect);
+            // The skinned draws read this frame's palette: the read orders the skinning before them.
+            if (m_FrameRG.For.IsFor(frame) && m_FrameRG.SkinPaletteAtlas.IsValid())
+                p.Read(m_FrameRG.SkinPaletteAtlas);
         },
         [this, params = std::move(params)](RenderGraph::RGContext& ctx) mutable
         { RecordDepthOnlyPass(ctx, std::move(params), MakeDepthDrawServices()); });
@@ -845,18 +881,11 @@ Rendering::RenderGraph::RGPass RenderServices::AddWorldDepthPrepassImpl(
             "suppression; declare producers BEFORE the world pass",
             viewId);
 
-    std::string passName = "DepthPrepass[";
-    if (view->debugName && view->debugName[0] != '\0')
-        passName += view->debugName;
-    else
-        passName += "View";
-    passName += "#";
-    passName += std::to_string(static_cast<uint32_t>(viewId));
-    passName += "]";
-    if (isRecover)
-        passName += "B";
-    if (isNonOccluding)
-        passName += "NonOccluding";
+    WorldPassNameVariant nameVariant{};
+    nameVariant.Kind = WorldPassNameKind::DepthPrepass;
+    nameVariant.IsRecover = isRecover;
+    nameVariant.IsNonOccluding = isNonOccluding;
+    const std::string& passName = WorldPassName(*view, nameVariant);
 
     DepthOnlyPassParamsRG params{};
     params.ViewId = viewId;
@@ -960,13 +989,9 @@ Rendering::RenderGraph::RGPass RenderServices::AddWorldDepthPrepassImpl(
     if (!isRecover)
     {
         const RenderGraph::RGResourceDesc& depthDesc = frame.Graph().ResourceDesc(depth.Id);
-        if (depthDesc.Format != 0u)
-        {
-            const RenderGraph::RGAttachmentKeyInput attachment{
-                0u, /*IsDepth=*/true, static_cast<Rendering::TextureFormat>(depthDesc.Format), depthDesc.SampleCount};
-            m_ViewRegistry.PerView(viewId).PrepassFormatKey =
-                RenderGraph::DeriveFormatKey(&attachment, 1u, Rendering::TextureFormat{});
-        }
+        if (const std::optional<Rendering::PipelineFormatKey> formats = CameraPrepassFormatKey(
+                static_cast<Rendering::TextureFormat>(depthDesc.Format), depthDesc.SampleCount))
+            m_ViewRegistry.PerView(viewId).PrepassFormatKey = *formats;
     }
     return pass;
 }

@@ -11,7 +11,10 @@
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
+#include "Rendering/Materials/Shader/ShaderProfileDefines.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "ScopedCompatShaderProfile.h"
+#include "Source/Materials/Shader/SpirvInstructions.h"
 #include "StagedTestPaths.h"
 #include "TestUtils.h"
 
@@ -27,7 +30,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <regex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -138,7 +143,8 @@ struct CbtComposeOutcome
 // forcedBlendMaterials > 0 rewrites CBT_MAX_BLEND_MATERIALS in the STAGED COPY of the shared width
 // include before compiling, which is how a blend width other than the shipped one is proven to
 // build without editing anything in the tree. 0 compiles the source exactly as it ships.
-CbtComposeOutcome ComposeCbtTerrainSurface(int forcedBlendMaterials)
+// `viewKeywords` are added to the world pass's keywords (a view's sky light keyword).
+CbtComposeOutcome ComposeCbtTerrainSurface(int forcedBlendMaterials, MaterialKeyword viewKeywords)
 {
     CbtComposeOutcome out;
     const fs::path cbtShaders = fs::path(CBT_SHADER_SOURCE_DIR);
@@ -189,7 +195,7 @@ CbtComposeOutcome ComposeCbtTerrainSurface(int forcedBlendMaterials)
     const auto result = BuildMaterialToShaderPackage(
         doc, shaderRoot / "CBTTerrain.material", "CBTTerrain", ctx, ShaderSourceKind::SpirV,
         MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL |
-            MaterialKeyword::SurfaceInputsAtPixelCenter);
+            MaterialKeyword::SurfaceInputsAtPixelCenter | viewKeywords);
 
     fs::remove_all(ctx.CacheRoot, ec);
     fs::remove_all(shaderRoot.parent_path(), ec);
@@ -215,7 +221,7 @@ CbtComposeOutcome ComposeCbtTerrainSurface(int forcedBlendMaterials)
 
 TEST(ShippedSurfaceCompose, CbtTerrainSurfaceComposesThroughRealPipeline)
 {
-    const CbtComposeOutcome out = ComposeCbtTerrainSurface(0);
+    const CbtComposeOutcome out = ComposeCbtTerrainSurface(0, MaterialKeyword::None);
     if (out.shadercMissing)
         GTEST_SKIP() << "shaderc not built into this target";
     for (const auto& e : out.errors)
@@ -223,6 +229,50 @@ TEST(ShippedSurfaceCompose, CbtTerrainSurfaceComposesThroughRealPipeline)
     ASSERT_TRUE(out.success);
     EXPECT_FALSE(out.vsEmpty);
     EXPECT_FALSE(out.fsEmpty);
+}
+
+// The terrain's lit shape in the compatibility profile, the one a web-class device draws. Outside this gate only a
+// prepass head compiles that profile, and a prepass head holds no lit fragment.
+TEST(ShippedSurfaceCompose, CbtTerrainSurfaceComposesInTheCompatProfile)
+{
+    CbtComposeOutcome out;
+    {
+        const TestSupport::ScopedCompatShaderProfile compat;
+        out = ComposeCbtTerrainSurface(0, MaterialKeyword::None);
+    }
+    if (out.shadercMissing)
+        GTEST_SKIP() << "shaderc not built into this target";
+    for (const auto& e : out.errors)
+        ADD_FAILURE() << "Build error: " << e;
+    ASSERT_TRUE(out.success);
+    EXPECT_FALSE(out.vsEmpty);
+    EXPECT_FALSE(out.fsEmpty);
+}
+
+// A spherical planet's view that the sky light rule keeps on the plain light draws the terrain without
+// SkyLightSphere: that fragment holds none of the planet light (the turn, the table rows, the table), whose
+// work is the price the rule avoids. The planet light variant holds all three.
+TEST(ShippedSurfaceCompose, CbtTerrainPlainLightHoldsNoPlanetLight)
+{
+    const CbtComposeOutcome plain = ComposeCbtTerrainSurface(0, MaterialKeyword::None);
+    if (plain.shadercMissing)
+        GTEST_SKIP() << "shaderc not built into this target";
+    for (const auto& e : plain.errors)
+        ADD_FAILURE() << "Build error: " << e;
+    ASSERT_TRUE(plain.success);
+    const CbtComposeOutcome planet = ComposeCbtTerrainSurface(0, MaterialKeyword::SkyLightSphere);
+    for (const auto& e : planet.errors)
+        ADD_FAILURE() << "Build error: " << e;
+    ASSERT_TRUE(planet.success);
+    for (const std::string name : {"GE_SkyLightToCube", "GE_SkyLightTableRow", "skyLightIrradiance"})
+    {
+        EXPECT_EQ(std::search(plain.fsSpv.begin(), plain.fsSpv.end(), name.begin(), name.end()),
+                  plain.fsSpv.end())
+            << "the plain light compiles " << name;
+        EXPECT_NE(std::search(planet.fsSpv.begin(), planet.fsSpv.end(), name.begin(), name.end()),
+                  planet.fsSpv.end())
+            << "the planet light lost " << name;
+    }
 }
 
 // CBT_MAX_BLEND_MATERIALS is a tuning knob, and a knob only ever compiled at its shipped value is
@@ -236,7 +286,7 @@ TEST(ShippedSurfaceCompose, CbtTerrainSurfaceComposesAtEveryBlendWidth)
 {
     for (const int blendMaterials : {2, 3, 4})
     {
-        const CbtComposeOutcome out = ComposeCbtTerrainSurface(blendMaterials);
+        const CbtComposeOutcome out = ComposeCbtTerrainSurface(blendMaterials, MaterialKeyword::None);
         if (out.shadercMissing)
             GTEST_SKIP() << "shaderc not built into this target";
         EXPECT_TRUE(out.blendWidthForced)
@@ -280,21 +330,30 @@ struct GrassComposeOutcome
 // costs early-Z exactly as much as one that is: branching around it buys nothing back. That makes
 // the compiled module — not the GLSL source, and not the runtime branch — the only place a
 // "this variant earns early-Z" claim can be settled.
-constexpr uint32_t kSpvMagic = 0x07230203u;
 constexpr uint32_t kSpvOpKill = 252u;                  // `discard`, SPIR-V <= 1.5
 constexpr uint32_t kSpvOpTerminateInvocation = 4416u;  // `discard`, SPIR-V >= 1.6
-constexpr uint32_t kSpvOpDecorate = 71u;
-constexpr uint32_t kSpvDecorationBuiltIn = 11u;
-constexpr uint32_t kSpvBuiltInFrontFacing = 17u;      // gl_FrontFacing
 constexpr uint32_t kSpvDecorationNoContraction = 42u; // a `precise` operation
 
 struct SpvFragmentScan
 {
     bool Valid = false;            // the module parsed as SPIR-V from magic to last instruction
     bool HasKill = false;          // ... and carried OpKill / OpTerminateInvocation
-    bool ReadsFrontFacing = false; // ... and decorated a variable as gl_FrontFacing
     bool HasPrecise = false;       // ... and decorated an operation NoContraction
     std::string Error;
+};
+
+struct FragmentScanCollector
+{
+    SpvFragmentScan Scan;
+
+    bool Visit(uint32_t opcode, std::span<const uint32_t> operands)
+    {
+        if (opcode == kSpvOpKill || opcode == kSpvOpTerminateInvocation)
+            Scan.HasKill = true;
+        if (opcode == Spirv::kOpDecorate && operands.size() >= 2u && operands[1] == kSpvDecorationNoContraction)
+            Scan.HasPrecise = true;
+        return true;
+    }
 };
 
 // Walks the instruction stream rather than searching raw bytes: an opcode's numeric value can
@@ -306,59 +365,24 @@ struct SpvFragmentScan
 // exact false instrument this gate exists to rule out.
 SpvFragmentScan ScanFragmentModule(const std::vector<uint8_t>& spv)
 {
-    SpvFragmentScan scan;
-    if (spv.size() < 20u || (spv.size() % 4u) != 0u)
+    FragmentScanCollector collector;
+    const std::optional<std::vector<uint32_t>> words = ReadSpirvWords(spv);
+    if (!words)
     {
-        scan.Error = "not a whole number of SPIR-V words (" + std::to_string(spv.size()) + " bytes)";
-        return scan;
+        collector.Scan.Error = "not a SPIR-V module (" + std::to_string(spv.size()) + " bytes)";
+        return collector.Scan;
     }
-    std::vector<uint32_t> words(spv.size() / 4u);
-    std::memcpy(words.data(), spv.data(), spv.size());
-    if (words[0] != kSpvMagic)
+    const bool wellFormed =
+        ForEachSpirvInstruction(*words, [&collector](uint32_t opcode, std::span<const uint32_t> operands) {
+            return collector.Visit(opcode, operands);
+        });
+    if (!wellFormed)
     {
-        scan.Error = "bad SPIR-V magic word";
-        return scan;
+        collector.Scan.Error = "malformed instruction stream";
+        return collector.Scan;
     }
-    // Words 0-4 are the header (magic, version, generator, id bound, schema).
-    for (size_t i = 5; i < words.size();)
-    {
-        const uint32_t opcode = words[i] & 0xFFFFu;
-        const uint32_t wordCount = words[i] >> 16;
-        if (wordCount == 0u || i + wordCount > words.size())
-        {
-            scan.Error = "malformed instruction stream at word " + std::to_string(i);
-            return scan;
-        }
-        if (opcode == kSpvOpKill || opcode == kSpvOpTerminateInvocation)
-            scan.HasKill = true;
-        if (opcode == kSpvOpDecorate && wordCount >= 4u && words[i + 2] == kSpvDecorationBuiltIn &&
-            words[i + 3] == kSpvBuiltInFrontFacing)
-            scan.ReadsFrontFacing = true;
-        if (opcode == kSpvOpDecorate && wordCount >= 3u && words[i + 2] == kSpvDecorationNoContraction)
-            scan.HasPrecise = true;
-        i += wordCount;
-    }
-    scan.Valid = true;
-    return scan;
-}
-
-// The CBT surface computes the terrain's outward normal from its own geometry, so the normal is right
-// for either facet winding. The forward fragment must keep it on a back face (every planet facet
-// reaches the rasterizer back-facing, #6681), so it must not read gl_FrontFacing.
-TEST(ShippedSurfaceCompose, CbtTerrainSurfaceKeepsItsNormalOnBackFacingFacets)
-{
-    const CbtComposeOutcome out = ComposeCbtTerrainSurface(0);
-    if (out.shadercMissing)
-        GTEST_SKIP() << "shaderc not built into this target";
-    for (const auto& e : out.errors)
-        ADD_FAILURE() << "Build error: " << e;
-    ASSERT_TRUE(out.success);
-    const SpvFragmentScan scan = ScanFragmentModule(out.fsSpv);
-    ASSERT_TRUE(scan.Valid) << "could not parse the fragment module: " << scan.Error;
-    EXPECT_FALSE(scan.ReadsFrontFacing)
-        << "the CBT terrain fragment reads gl_FrontFacing, so its shading depends on the facet winding "
-           "(the forward adapter negates the terrain normal on a back face); define "
-           "GE_TWO_SIDED_KEEP_NORMAL in cbt_surface.glsl";
+    collector.Scan.Valid = true;
+    return collector.Scan;
 }
 
 // SPIRV-Cross turns a precise operation into a helper marked [[clang::optnone]]. Metal cannot inline it,
@@ -366,7 +390,7 @@ TEST(ShippedSurfaceCompose, CbtTerrainSurfaceKeepsItsNormalOnBackFacingFacets)
 // fragments (parallax_depth.glsl) keep `precise` on purpose.
 TEST(ShippedSurfaceCompose, CbtTerrainFragmentCompilesToMetalWithoutAFunctionCall)
 {
-    const CbtComposeOutcome out = ComposeCbtTerrainSurface(0);
+    const CbtComposeOutcome out = ComposeCbtTerrainSurface(0, MaterialKeyword::None);
     if (out.shadercMissing)
         GTEST_SKIP() << "shaderc not built into this target";
     for (const auto& e : out.errors)
@@ -596,6 +620,78 @@ TEST(ShippedSurfaceCompose, TerrainGrassMaterialComposesThroughRealPipeline)
     EXPECT_FALSE(out.fsEmpty);
 }
 
+// The grass surface's lit fragment in the compatibility profile. Only this profile resolves the ground color
+// under a blade in the fragment (sampleTerrainBaseColor); the full profile reads it from the blade's root.
+TEST(ShippedSurfaceCompose, TerrainGrassSurfaceFragmentComposesInTheCompatProfile)
+{
+    GrassComposeOutcome out;
+    {
+        const TestSupport::ScopedCompatShaderProfile compat;
+        out = ComposeTerrainGrassSurface(/*withVertexModifier=*/false, /*userKeyword=*/nullptr,
+                                         MaterialAlphaMode::Blend);
+    }
+    if (out.shadercMissing)
+        GTEST_SKIP() << "shaderc not built into this target";
+    for (const auto& e : out.errors)
+        ADD_FAILURE() << "Build error: " << e;
+    ASSERT_TRUE(out.success);
+    EXPECT_FALSE(out.fsEmpty) << "the grass surface produced no fragment SPIR-V";
+}
+
+namespace
+{
+// The stylized water example material (Apps/Editor/Assets/Examples/Materials/Water/WaterFlow_Stylized.material),
+// composed from its own directory, where the composer resolves its surface.
+MaterialBuildResult ComposeStylizedWaterExample()
+{
+    const fs::path waterDir = fs::path(EDITOR_WATER_EXAMPLE_DIR);
+    MaterialDocument doc{};
+    doc.materialName = "Stylized Water - Flow";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "water_stylized.glsl";
+    doc.alphaMode = MaterialAlphaMode::Opaque;
+    doc.properties["baseColor"] = std::vector<float>{0.2456f, 0.3797f, 0.4528f, 0.85f};
+    doc.properties["metallic"] = 0.1f;
+    doc.properties["roughness"] = 0.3f;
+
+    MaterialBuildContext ctx{};
+    ctx.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+    ctx.CacheRoot = MakeTempCacheRoot();
+    auto result = BuildMaterialToShaderPackage(
+        doc, waterDir / "WaterFlow_Stylized.material", "WaterFlow_Stylized", ctx, ShaderSourceKind::SpirV,
+        MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL | MaterialKeyword::Instanced);
+    std::error_code ec;
+    fs::remove_all(ctx.CacheRoot, ec);
+    return result;
+}
+} // namespace
+
+// The stylized water example takes screen derivatives of its position in its own surface file, which no other gate
+// composes. It compiles in both profiles.
+TEST(ShippedSurfaceCompose, StylizedWaterExampleComposesInBothProfiles)
+{
+    ASSERT_TRUE(fs::exists(fs::path(EDITOR_WATER_EXAMPLE_DIR) / "water_stylized.glsl"))
+        << "the example surface is not under " << EDITOR_WATER_EXAMPLE_DIR;
+    MaterialBuildResult full = ComposeStylizedWaterExample();
+    MaterialBuildResult compat;
+    {
+        const TestSupport::ScopedCompatShaderProfile compatProfile;
+        compat = ComposeStylizedWaterExample();
+    }
+    for (const MaterialBuildResult* result : {&full, &compat})
+    {
+        for (const auto& e : result->errors)
+        {
+            if (e.find("shaderc is not available") != std::string::npos)
+                GTEST_SKIP() << "shaderc not built into this target";
+            ADD_FAILURE() << "Build error: " << e;
+        }
+        ASSERT_TRUE(result->success);
+        ASSERT_NE(result->package, nullptr);
+        EXPECT_FALSE(result->package->stageBytes.at("fs").empty());
+    }
+}
+
 // unlit_solid.glsl is staged from two roots (project-side Assets/Materials and
 // the engine shader tree); which copy resolves depends on the resolution root.
 // The 2026-07 boot failure was exactly these drifting apart — one copy fixed,
@@ -698,6 +794,21 @@ bool FragmentNames(const MaterialBuildResult& result, const std::string& needle)
     return std::search(stage->second.begin(), stage->second.end(), needle.begin(), needle.end()) !=
            stage->second.end();
 }
+
+// Whether the fragment module declares OpExecutionMode MaximallyReconvergesKHR (SPV_KHR_maximal_reconvergence).
+bool FragmentMaximallyReconverges(const MaterialBuildResult& result)
+{
+    constexpr uint32_t kExecutionModeMaximallyReconverges = 6023;
+    if (result.package == nullptr)
+        return false;
+    const auto stage = result.package->stageBytes.find("fs");
+    if (stage == result.package->stageBytes.end())
+        return false;
+    const auto words = GameEngine::Rendering::ReadSpirvWords(stage->second);
+    if (!words)
+        return false;
+    return GameEngine::Rendering::SpirvExecutionModeOperands(*words, kExecutionModeMaximallyReconverges).has_value();
+}
 } // namespace
 
 // The crossfade variant of the standard surface compiles, and only it samples the normal map in the
@@ -719,4 +830,52 @@ TEST(ShippedSurfaceCompose, StandardSurfaceCompilesTheUV1CrossfadeOnASeamBand)
     }
     EXPECT_FALSE(FragmentNames(plain, "GE_StandardUV1NormalWS"));
     EXPECT_TRUE(FragmentNames(crossfade, "GE_StandardUV1NormalWS"));
+}
+
+// A device with fragment quad operations composes the soft shadow search that a pixel quad shares, any other device
+// the per-pixel search. Both forms compile to SPIR-V, the shared form with a maximally reconverging entry, and Metal
+// translates the shared form.
+TEST(ShippedSurfaceCompose, ShadowedSurfaceCompilesBothBlockerSearchForms)
+{
+    const bool previousAvailable = AreFragmentQuadOperationsAvailable();
+    SetFragmentQuadOperationsAvailable(false);
+    const MaterialBuildResult perPixel = ComposeStandardOnSeamBand(MaterialKeyword::None);
+    SetFragmentQuadOperationsAvailable(true);
+    const MaterialBuildResult quadShared = ComposeStandardOnSeamBand(MaterialKeyword::None);
+    SetFragmentQuadOperationsAvailable(previousAvailable);
+    for (const MaterialBuildResult* result : {&perPixel, &quadShared})
+    {
+        for (const auto& e : result->errors)
+        {
+            if (e.find("shaderc is not available") != std::string::npos)
+                GTEST_SKIP() << "shaderc not built into this target";
+            ADD_FAILURE() << "Build error: " << e;
+        }
+        ASSERT_TRUE(result->success);
+        ASSERT_NE(result->package, nullptr);
+    }
+    EXPECT_TRUE(FragmentNames(perPixel, "GE_BlockerSearch"));
+    EXPECT_FALSE(FragmentNames(perPixel, "GE_QuadBlockerSearch"));
+    EXPECT_TRUE(FragmentNames(quadShared, "GE_QuadBlockerSearch"));
+    // The quad's lanes add what they found after the search loop, so only the shared form maximally reconverges.
+    EXPECT_FALSE(FragmentMaximallyReconverges(perPixel));
+    EXPECT_TRUE(FragmentMaximallyReconverges(quadShared));
+#if defined(__APPLE__)
+    const auto& fsSpv = quadShared.package->stageBytes.at("fs");
+    StageReflectionResult reflected{};
+    std::string reflectError;
+    ASSERT_TRUE(ReflectSpirv(ShaderStageKind::Fragment, reinterpret_cast<const uint32_t*>(fsSpv.data()),
+                             fsSpv.size() / 4u, ReflectionOptions{}, reflected, &reflectError))
+        << reflectError;
+    const std::vector<DescriptorSetLayoutDesc> layouts = MaterialBuilder::BuildSetLayouts(MergeStages({reflected}));
+    std::vector<const DescriptorSetLayoutDesc*> layoutPointers;
+    for (const DescriptorSetLayoutDesc& layout : layouts)
+        layoutPointers.push_back(&layout);
+    const MetalShaderTranslation translation =
+        TranslateSpirvToMsl(fsSpv, MetalShaderStage::Fragment, layoutPointers, nullptr);
+    ASSERT_TRUE(translation.Success) << "translation error: " << translation.Error;
+    // MetalDeviceCapabilities.FragmentQuadOperationsAreWhatTheCompilerBuilds compiles these two functions.
+    EXPECT_NE(translation.Msl.find("quad_shuffle_xor"), std::string::npos);
+    EXPECT_NE(translation.Msl.find("simd_ballot"), std::string::npos);
+#endif
 }

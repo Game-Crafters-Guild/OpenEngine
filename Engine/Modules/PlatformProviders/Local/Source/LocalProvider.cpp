@@ -7,17 +7,20 @@
 
 #include "Core/StandardPaths.h"
 #include "FileSystem/FileSystem.h"
+#include "Logger/Logger.h"
+#include "Types/FlatMap.h"
+#include "Types/ParseNumber.h"
+#include "Types/PathUtils.h"
 
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace
@@ -40,7 +43,11 @@ struct LocalProviderState
     bool SignedIn = false;
     std::filesystem::path SaveRoot;
     std::vector<std::string> Entitlements;
-    std::unordered_map<std::string, GE_PS_AchievementStateV1> Achievements;
+    GameEngine::FlatMap<std::string, GE_PS_AchievementStateV1> Achievements;
+    // True from a failed save until a save succeeds. Shutdown saves once more while it is true.
+    bool AchievementsUnsaved = false;
+    // True while the store exists but cannot be read. The achievement calls then return IOError.
+    bool AchievementsUnreadable = false;
 };
 
 LocalProviderState& State()
@@ -67,12 +74,6 @@ std::string_view ToView(GE_PS_Str str)
 GE_PS_Str ToStr(std::string_view view)
 {
     return GE_PS_Str{view.data(), static_cast<uint32_t>(view.size())};
-}
-
-std::filesystem::path ToPath(std::string_view utf8)
-{
-    return std::filesystem::path(
-        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
 }
 
 // Slot and file names form on-disk paths, so they are restricted to a strict
@@ -114,12 +115,23 @@ bool IsValidFile(std::string_view name)
 // restarts so play-mode sessions behave like a real platform. One line per
 // achievement: "<unlocked>|<current>|<target>|<id>" (id last — it may
 // contain '|').
-void LoadAchievements(LocalProviderState& state)
+std::filesystem::path AchievementsStorePath(const LocalProviderState& state)
 {
-    state.Achievements.clear();
-    std::ifstream stream(state.SaveRoot / kAchievementsFileName);
+    return state.SaveRoot / kAchievementsFileName;
+}
+
+// Returns false when the store exists but cannot be read. An unreadable store is not an empty
+// store: the map stays empty and nothing may save over the store.
+[[nodiscard]] bool LoadAchievements(LocalProviderState& state)
+{
+    state.Achievements.Clear();
+    const std::filesystem::path path = AchievementsStorePath(state);
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec)
+        return true;
+    std::ifstream stream(path);
     if (!stream)
-        return;
+        return false;
     std::string line;
     while (std::getline(stream, line))
     {
@@ -129,29 +141,50 @@ void LoadAchievements(LocalProviderState& state)
         for (uint32_t& field : fields)
         {
             const size_t separator = line.find('|', offset);
-            if (separator == std::string::npos)
+            const std::optional<uint64_t> value =
+                separator == std::string::npos
+                    ? std::nullopt
+                    : GameEngine::ParseUnsigned(std::string_view(line).substr(offset, separator - offset));
+            if (!value || *value > std::numeric_limits<uint32_t>::max())
             {
                 valid = false;
                 break;
             }
-            field = static_cast<uint32_t>(std::strtoul(line.c_str() + offset, nullptr, 10));
+            field = static_cast<uint32_t>(*value);
             offset = separator + 1;
         }
         if (!valid || offset >= line.size())
             continue;
-        state.Achievements[line.substr(offset)] =
-            GE_PS_AchievementStateV1{fields[0] != 0 ? 1 : 0, fields[1], fields[2]};
+        state.Achievements.InsertOrAssign(line.substr(offset),
+                                          GE_PS_AchievementStateV1{fields[0] != 0 ? 1 : 0, fields[1], fields[2]});
     }
+    if (!stream.bad())
+        return true;
+    state.Achievements.Clear();
+    return false;
 }
 
-// Writes the data to the temporary file. A failed write removes the file.
+// Reads the store again while it is unreadable. Returns false while it stays unreadable.
+[[nodiscard]] bool EnsureAchievementsLoaded(LocalProviderState& state)
+{
+    if (!state.AchievementsUnreadable)
+        return true;
+    if (!LoadAchievements(state))
+        return false;
+    state.AchievementsUnreadable = false;
+    return true;
+}
+
+// Writes the data to the temporary file and closes it. The check comes after the close, because
+// a buffered write can fail only at the close. A failed write removes the file.
 bool WriteTemporaryFile(const std::filesystem::path& path, const void* data, size_t size)
 {
     {
         std::ofstream stream(path, std::ios::binary | std::ios::trunc);
         if (stream && size > 0)
             stream.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-        if (stream)
+        stream.close();
+        if (!stream.fail())
             return true;
     }
     std::error_code ec;
@@ -159,7 +192,9 @@ bool WriteTemporaryFile(const std::filesystem::path& path, const void* data, siz
     return false;
 }
 
-void SaveAchievements(const LocalProviderState& state)
+// Writes every achievement through a temporary file, so a failed save keeps the earlier store.
+// The state keeps the change in memory. The next save and Shutdown write it again.
+[[nodiscard]] GE_PS_Result SaveAchievements(LocalProviderState& state)
 {
     std::ostringstream content;
     for (const auto& [id, achievement] : state.Achievements)
@@ -168,11 +203,24 @@ void SaveAchievements(const LocalProviderState& state)
                 << achievement.target << '|' << id << '\n';
     }
 
-    const std::filesystem::path finalPath = state.SaveRoot / kAchievementsFileName;
+    const std::filesystem::path finalPath = AchievementsStorePath(state);
     const std::filesystem::path tempPath = GameEngine::FileSystem::MakeTemporarySiblingPath(finalPath);
     const std::string data = content.str();
-    if (WriteTemporaryFile(tempPath, data.data(), data.size()))
-        GameEngine::FileSystem::PublishFile(tempPath, finalPath);
+    if (WriteTemporaryFile(tempPath, data.data(), data.size()) &&
+        GameEngine::FileSystem::PublishFile(tempPath, finalPath))
+    {
+        state.AchievementsUnsaved = false;
+        return GE_PS_Ok;
+    }
+    if (!state.AchievementsUnsaved)
+    {
+        LOG_WARNING("Local provider: could not save the achievements to '{}'. The provider saves them again at the "
+                    "next unlock or progress change and at shutdown. Make the save folder writable and free disk "
+                    "space.",
+                    GameEngine::PathToUtf8(finalPath));
+    }
+    state.AchievementsUnsaved = true;
+    return GE_PS_IOError;
 }
 
 // Removes the temporary files that a writer which stopped before its rename
@@ -199,7 +247,7 @@ GE_PS_Result Local_Initialize(const GE_PS_ConfigV1* config)
         return GE_PS_InvalidArgument;
 
     state.SaveRoot = saveRoot.empty() ? GameEngine::StandardPaths::GameSavesRoot(appName)
-                                      : ToPath(saveRoot);
+                                      : GameEngine::PathFromUtf8(saveRoot);
 
     std::error_code ec;
     std::filesystem::create_directories(state.SaveRoot, ec);
@@ -211,7 +259,13 @@ GE_PS_Result Local_Initialize(const GE_PS_ConfigV1* config)
     for (uint32_t i = 0; i < config->entitlementCount; ++i)
         state.Entitlements.emplace_back(ToView(config->entitlements[i]));
 
-    LoadAchievements(state);
+    state.AchievementsUnreadable = !LoadAchievements(state);
+    if (state.AchievementsUnreadable)
+    {
+        LOG_WARNING("Local provider: could not read the achievements in '{}'. The achievement calls return IOError "
+                    "until the file can be read. Close the program that holds the file, or give read access to it.",
+                    GameEngine::PathToUtf8(AchievementsStorePath(state)));
+    }
     state.SignedIn = true;
     state.Initialized = true;
     return GE_PS_Ok;
@@ -220,7 +274,13 @@ GE_PS_Result Local_Initialize(const GE_PS_ConfigV1* config)
 void Local_Shutdown(void)
 {
     const std::lock_guard<std::mutex> lock(StateMutex());
-    State() = LocalProviderState{};
+    LocalProviderState& state = State();
+    if (state.AchievementsUnsaved && SaveAchievements(state) != GE_PS_Ok)
+    {
+        LOG_WARNING("Local provider: the achievement changes that could not be saved to '{}' are lost.",
+                    GameEngine::PathToUtf8(AchievementsStorePath(state)));
+    }
+    state = LocalProviderState{};
 }
 
 void Local_Tick(void)
@@ -284,8 +344,7 @@ GE_PS_Result Local_ListSlots(GE_PS_StringSinkFn sink, void* userData)
     {
         if (!entry.is_directory())
             continue;
-        const std::u8string nameU8 = entry.path().filename().u8string();
-        const std::string name(reinterpret_cast<const char*>(nameU8.data()), nameU8.size());
+        const std::string name = GameEngine::PathToUtf8(entry.path().filename());
         if (IsValidSlot(name))
             sink(ToStr(name), userData);
     }
@@ -310,8 +369,7 @@ GE_PS_Result Local_ListFiles(GE_PS_Str slot, GE_PS_StringSinkFn sink, void* user
     {
         if (!entry.is_regular_file())
             continue;
-        const std::u8string nameU8 = entry.path().filename().u8string();
-        const std::string name(reinterpret_cast<const char*>(nameU8.data()), nameU8.size());
+        const std::string name = GameEngine::PathToUtf8(entry.path().filename());
         if (IsValidFile(name))
             sink(ToStr(name), userData);
     }
@@ -456,13 +514,14 @@ GE_PS_Result Local_UnlockAchievement(GE_PS_Str id)
     const std::string_view idView = ToView(id);
     if (idView.empty())
         return GE_PS_InvalidArgument;
+    if (!EnsureAchievementsLoaded(state))
+        return GE_PS_IOError;
 
-    GE_PS_AchievementStateV1& achievement = state.Achievements[std::string(idView)];
+    GE_PS_AchievementStateV1& achievement = state.Achievements.GetOrInsert(std::string(idView));
     achievement.unlocked = 1;
     if (achievement.target > 0)
         achievement.current = achievement.target;
-    SaveAchievements(state);
-    return GE_PS_Ok;
+    return SaveAchievements(state);
 }
 
 GE_PS_Result Local_SetAchievementProgress(GE_PS_Str id, uint32_t current, uint32_t target)
@@ -474,14 +533,15 @@ GE_PS_Result Local_SetAchievementProgress(GE_PS_Str id, uint32_t current, uint32
     const std::string_view idView = ToView(id);
     if (idView.empty() || target == 0)
         return GE_PS_InvalidArgument;
+    if (!EnsureAchievementsLoaded(state))
+        return GE_PS_IOError;
 
-    GE_PS_AchievementStateV1& achievement = state.Achievements[std::string(idView)];
+    GE_PS_AchievementStateV1& achievement = state.Achievements.GetOrInsert(std::string(idView));
     achievement.current = current;
     achievement.target = target;
     if (current >= target)
         achievement.unlocked = 1;
-    SaveAchievements(state);
-    return GE_PS_Ok;
+    return SaveAchievements(state);
 }
 
 GE_PS_Result Local_GetAchievementState(GE_PS_Str id, GE_PS_AchievementStateV1* outState)
@@ -493,12 +553,14 @@ GE_PS_Result Local_GetAchievementState(GE_PS_Str id, GE_PS_AchievementStateV1* o
     const std::string_view idView = ToView(id);
     if (idView.empty())
         return GE_PS_InvalidArgument;
+    if (!EnsureAchievementsLoaded(state))
+        return GE_PS_IOError;
 
     // Untouched achievements report a default (locked, zero progress) state
     // rather than NotFound — the provider has no achievement schema to
     // validate ids against.
-    const auto it = state.Achievements.find(std::string(idView));
-    *outState = it != state.Achievements.end() ? it->second : GE_PS_AchievementStateV1{};
+    const GE_PS_AchievementStateV1* const achievement = state.Achievements.Find(std::string(idView));
+    *outState = achievement != nullptr ? *achievement : GE_PS_AchievementStateV1{};
     return GE_PS_Ok;
 }
 

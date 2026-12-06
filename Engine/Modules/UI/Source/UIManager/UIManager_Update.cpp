@@ -1,5 +1,6 @@
 #include "UI/UIManager.h"
 #include "UIManager_Internal.h"
+#include "UIRenderCacheAccess.h"
 
 #include "UI/UIHotReload.h"
 #include "UI/TransitionEngine.h"
@@ -25,7 +26,7 @@
 #include "UI/Interaction/DragDrop/DragDropOverlay.h"
 #include "UI/Interaction/TooltipOverlay.h"
 #include "UI/UIElement.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 #include "Types/ColorUtils.h"
 #include "Types/Fnv1a.h"
@@ -54,6 +55,7 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
+#include <optional>
 
 #include <chrono>
 #include <deque>
@@ -89,6 +91,14 @@ using namespace GameEngine::Rendering::Geometry;
 using namespace GameEngine::UIParsing;
 using namespace GameEngine::Rendering::Text;
 
+
+using SolveReason = UIManager::UpdateProfileFrame::SolveReason;
+
+// The bit of one term of the layout solve decision, or 0 when the term is false.
+static uint32_t SolveReasonIf(bool term, SolveReason reason)
+{
+    return term ? static_cast<uint32_t>(reason) : 0u;
+}
 
 static constexpr bool kTextDebugOverlay = false; // disabled by default; enable when needed
 
@@ -174,7 +184,7 @@ void UIManager::Update(float deltaTime, bool interactive)
 {
     GE_CPU_PROFILE_SCOPE("UIManager.Update");
 
-#ifdef _DEBUG
+#if GE_DEBUG_INSTRUMENTATION
     // C-6: capture the UI thread at the first Update (construction may run
     // on a loader thread); AssertUiThread checks against it thereafter.
     if (!m_UiThreadCaptured)
@@ -390,15 +400,15 @@ void UIManager::Update(float deltaTime, bool interactive)
     // after a HUD is built.
     SettleAttachTransitions();
 
-    // Profile scope for the "PreBuild" phase, from the attach settle to the first BuildYoga.
-    // It ends before BuildYoga so the two are siblings in the call tree. It is not a `{}` block
-    // because later code uses the locals declared in this phase.
-    auto preBuildScope =
-        std::make_unique<::GameEngine::Profiling::ScopedCpuProfile>("UIManager.Update.PreBuild");
+    // Profile scope for the PreBuild phase, from the attach settle to the first BuildYoga. It ends
+    // before BuildYoga, so the two are siblings in the call tree. It is built in place, not as a `{}`
+    // block, because later code uses this phase's locals.
+    std::optional<::GameEngine::Profiling::ScopedCpuProfile> preBuildScope;
+    preBuildScope.emplace("UIManager.Update.PreBuild");
 
     // Harden hover/capture pointers: UI controls (inspector, virtualization, docking) may rebuild
     // large subtrees between frames. Never dereference stale UIElement* during CSS/style passes.
-    // Recover by instanceId (or id string for capture) if possible, otherwise clear safely.
+    // Recover by instanceId if possible, otherwise clear safely.
     {
         GE_CPU_PROFILE_SCOPE("UIManager.Update.HoverRecovery");
         UIElement* root = GetRootElement();
@@ -440,20 +450,8 @@ void UIManager::Update(float deltaTime, bool interactive)
 
             if (m_MouseCaptured)
             {
-                UIElement* cap = nullptr;
-                if (m_CaptureInstanceId != 0)
-                {
-                    cap = FindElementByInstanceId(m_CaptureInstanceId);
-                }
-                if (!cap && !m_CaptureId.empty())
-                {
-                    cap = root->FindById(HashStringId(m_CaptureId));
-                }
-                if (cap)
-                {
+                if (UIElement* cap = FindElementByInstanceId(m_CaptureInstanceId))
                     m_CaptureElement = cap;
-                    m_CaptureInstanceId = cap->GetInstanceId();
-                }
                 else
                 {
                     m_MouseCaptured = false;
@@ -719,25 +717,22 @@ void UIManager::Update(float deltaTime, bool interactive)
         ((dirtyNow & (UIElement::LayoutDirty | UIElement::ChildrenDirty)) != 0u);
 
     // Build Yoga tree and collect nodes for layout and event dispatch.
-    // The stylesheet tables below are static thread_local: they keep their capacity
-    // across frames.
+    // The frame's tables and build buffers below take their memory from this scope. Grow them only
+    // while it is the innermost scope: growth under a nested scope goes to the heap.
+    Memory::ScratchScope updateScratch;
+    std::pmr::memory_resource* const frameScratch = &updateScratch.Resource();
     // Flat-table layout for effective stylesheet sets (sheets + aligned rule indices).
     // All sheet and index pointers live in two contiguous flat buffers; each unique
     // set is a {offset, count} range into them.  Elements share sets by index,
     // avoiding per-element vector allocations entirely.
-    //
-    // PERF: static thread_local vectors retain capacity across frames, eliminating
-    // all heap allocations after the first heavy-path frame.
-    static thread_local std::vector<const Stylesheet*> flatSheets;
-    // Step 4: parallel-indexed handles. Mirrors flatSheets so the
-    // interner can be fed handle spans (it now stores keep-alives).
+    std::pmr::vector<const Stylesheet*> flatSheets{frameScratch};
+    // Handles parallel to flatSheets: they feed the interner and keep the sheets alive. This table stays
+    // a static thread_local, so the last frame's sheets live until the next Update: the rule-index cache
+    // keeps a raw Stylesheet* key after its sheet dies.
     static thread_local std::vector<StylesheetHandle> flatHandles;
-    static thread_local std::vector<const StylesheetRuleIndex*> flatIndices;
-    static thread_local std::vector<SheetSetRef> sheetSetRefs;
-    flatSheets.clear();
+    std::pmr::vector<const StylesheetRuleIndex*> flatIndices{frameScratch};
+    std::pmr::vector<SheetSetRef> sheetSetRefs{frameScratch};
     flatHandles.clear();
-    flatIndices.clear();
-    sheetSetRefs.clear();
 
     // Helper: look up a SheetSetRef by index (-1 = none).
     auto getSheetSpan = [&](int32_t idx) -> std::span<const Stylesheet* const>
@@ -763,10 +758,7 @@ void UIManager::Update(float deltaTime, bool interactive)
     // Track the set of stylesheets currently attached/active so we can
     // (a) cache dynamic pseudo-state analysis and
     // (b) avoid work when hover/focus changes cannot affect style.
-    //
-    // PERF: reuse the hash table across frames to avoid per-frame allocations.
-    static thread_local std::unordered_set<const Stylesheet*> analysisSheets;
-    analysisSheets.clear();
+    std::pmr::unordered_set<const Stylesheet*> analysisSheets{frameScratch};
     analysisSheets.reserve(m_GlobalStylesheets.size() + 32);
     uint64_t analysisSheetHash = 0;
 
@@ -787,8 +779,7 @@ void UIManager::Update(float deltaTime, bool interactive)
     // Stored as StylesheetHandles (shared_ptrs) so the Stylesheet objects remain alive
     // for the entire Update() frame even if m_GlobalStylesheets is modified mid-frame
     // (e.g. by a hot-reload ReplaceGlobalStylesheetBlock call during event dispatch).
-    static thread_local std::vector<StylesheetHandle> rootSheets;
-    rootSheets.clear();
+    std::pmr::vector<StylesheetHandle> rootSheets{frameScratch};
     for (const StylesheetHandle& styleHandle : m_GlobalStylesheets)
     {
         if (styleHandle)
@@ -839,24 +830,25 @@ void UIManager::Update(float deltaTime, bool interactive)
     // PERF: avoid std::function recursion overhead/allocations in this hot path.
     // Use a recursive lambda (Y-combinator style) instead.
 
-    // Thread-local containers needed by UpdateContext and layout helper methods.
-    // Declared here (before ctx) so they're in scope; static thread_local retains capacity.
+    // Containers needed by UpdateContext and layout helper methods, on the frame's scope.
     //
     // Stage 7 step 7.1/7.2: nodeIndexByYG / nodeIndexByElement /
     // nodesByInstanceId all removed. The first two were write-only;
     // virtualization drain (the only nodesByInstanceId reader) now resolves
     // via UIManager::FindElementByInstanceId (tree walk).
-    static thread_local std::vector<ScrollView*> scrollViews;
-    static thread_local std::vector<LayoutOverridePatchRec> layoutOverrideNodes;
+    std::pmr::vector<ScrollView*> scrollViews{frameScratch};
+    std::pmr::vector<LayoutOverridePatchRec> layoutOverrideNodes{frameScratch};
 
     // Reset the text measure pool for this frame (pool lives in UIManager_Layout.cpp).
     GetTextMeasureCtxUsed() = 0;
     TrimTextMeasureCtxPool();
 
-    // The hover chains live until Update returns. Only they use this scope.
-    Memory::ScratchScope hoverScratch;
-    std::pmr::vector<UIElement*> hoverLeft{&hoverScratch.Resource()};
-    std::pmr::vector<UIElement*> hoverEntered{&hoverScratch.Resource()};
+    // The hover chains, and the Yoga build's child stack and merged local-sheet sets.
+    std::pmr::vector<UIElement*> hoverLeft{frameScratch};
+    std::pmr::vector<UIElement*> hoverEntered{frameScratch};
+    std::pmr::vector<UILayout::YogaAdapter::ChildWithOrder> orderedChildren{frameScratch};
+    std::pmr::vector<const Stylesheet*> mergedSheets{frameScratch};
+    std::pmr::vector<StylesheetHandle> mergedHandles{frameScratch};
 
     // Construct UpdateContext for methods extracted from Update().
     // Must be after stylesheet setup (rootSheetSetIdx, forceGlobalStyle, etc. are set).
@@ -872,7 +864,8 @@ void UIManager::Update(float deltaTime, bool interactive)
         (uint32_t)std::lround((float)viewportH / contentScale),
         contentScale,
         GetTextMeasureCtxUsed(),
-        {}, false, nullptr, hoverLeft, hoverEntered, 0, false, false, runInteractive,
+        {}, false, nullptr, hoverLeft, hoverEntered, orderedChildren, mergedSheets, mergedHandles,
+        0, false, false, runInteractive,
         profEnabled, &prof
     };
 
@@ -1063,15 +1056,18 @@ void UIManager::Update(float deltaTime, bool interactive)
         ctx.activeTargetForYoga = ActiveTarget();
     }
 
-    const bool needInitialLayoutSolve =
-        viewportChanged ||
-        contentScaleChanged ||
-        relayoutRequestedPre ||
-        anyChildrenDirty ||
-        anyLayoutSignatureChanged ||
-        preSolveChildrenDirty ||
-        preSolveLayoutDirty ||
-        preSolveRelayoutRequested;
+    // The solve decision is the OR of its reason bits, so the profile names every term that asked.
+    const uint32_t solveReasons =
+        SolveReasonIf(viewportChanged, SolveReason::ViewportChanged) |
+        SolveReasonIf(contentScaleChanged, SolveReason::ContentScaleChanged) |
+        SolveReasonIf(relayoutRequestedPre, SolveReason::RelayoutRequested) |
+        SolveReasonIf(anyChildrenDirty, SolveReason::ChildrenChanged) |
+        SolveReasonIf(anyLayoutSignatureChanged, SolveReason::LayoutInputsChanged) |
+        SolveReasonIf(preSolveChildrenDirty, SolveReason::PreSolveChildrenChanged) |
+        SolveReasonIf(preSolveLayoutDirty, SolveReason::PreSolveLayoutChanged) |
+        SolveReasonIf(preSolveRelayoutRequested, SolveReason::PreSolveRelayoutRequested);
+    const bool needInitialLayoutSolve = solveReasons != 0u;
+    prof.SolveReasons = solveReasons;
 
     {
         ScopedSectionTimer _tSolve(profEnabled, &prof.SolveAndApplyMs);
@@ -1153,7 +1149,7 @@ void UIManager::Update(float deltaTime, bool interactive)
     {
         treeRebuiltThisFrame = true;
         const bool hadCaptureRebuild = m_MouseCaptured;
-        const std::string captureIdRebuild = m_CaptureId;
+        const uint64_t captureInstanceRebuild = m_CaptureInstanceId;
 
         // Tree mutated during event dispatch. Rebuild the Yoga view of the tree
         // using retained Yoga nodes (no per-frame create/free).
@@ -1166,7 +1162,7 @@ void UIManager::Update(float deltaTime, bool interactive)
         m_MouseCaptured = false;
         m_CaptureElement = nullptr;
         m_CaptureInstanceId = 0;
-        m_CaptureId = captureIdRebuild; // keep id so we can restore capture if possible
+        m_CaptureId.clear();
 
         // Rebuild Yoga tree using the current UI tree.
         // IMPORTANT: The decision to compute layout signatures was made at the start of Update,
@@ -1211,8 +1207,8 @@ void UIManager::Update(float deltaTime, bool interactive)
                 int tabIndex;
                 size_t domOrder;
             };
-            static thread_local std::vector<FocusCandidate> focusCandidatesRebuild;
-            focusCandidatesRebuild.clear();
+            Memory::ScratchScope focusScratch;
+            std::pmr::vector<FocusCandidate> focusCandidatesRebuild{&focusScratch.Resource()};
             // Tree walk (skipping display:none subtrees) collects focus
             // candidates in DFS order — domOrder mirrors the legacy
             // m_Nodes index for stable-sort ties.
@@ -1273,52 +1269,15 @@ void UIManager::Update(float deltaTime, bool interactive)
 
         // Post-rebuild rehover: re-derive m_Hovered from a fresh hit walk
         // because layout rects (and the elements themselves) may have moved.
-        // requirePointerEvents=false because some callers (legacy splitter
-        // capture restoration, in particular) rely on rehover snapping back
-        // to elements that have pointer-events disabled.
-        UIElement* newHoveredRebuild = IsMousePositionKnown()
-            ? HitTestTree(m_MouseX, m_MouseY, /*requirePointerEvents=*/false)
-            : nullptr;
+        UIElement* newHoveredRebuild = IsMousePositionKnown() ? FindPointerTargetAt(m_MouseX, m_MouseY) : nullptr;
         m_Hovered = newHoveredRebuild;
         m_HoveredInstanceId = newHoveredRebuild ? newHoveredRebuild->GetInstanceId() : 0;
 
-        // Restore capture if the captured element still exists. This prevents
-        // splitter drags from being interrupted by rebuilds (e.g., GridView column changes).
-        if (hadCaptureRebuild && m_MouseDown && !captureIdRebuild.empty())
-        {
-            UIElement* restored = nullptr;
-            auto findById = [&](auto& self, UIElement* el) -> void {
-                if (!el || restored) return;
-                if (el->GetId() == captureIdRebuild)
-                {
-                    restored = el;
-                    return;
-                }
-                for (const auto& ch : el->GetChildren())
-                    self(self, ch.get());
-                if (el->Kind() == UIElementKind::Mount)
-                    if (UIElement* tgt = static_cast<Mount*>(el)->GetTarget())
-                        self(self, tgt);
-            };
-            findById(findById, rootEl);
-            if (restored)
-            {
-                CaptureMouse(restored);
-            }
-            else
-            {
-                m_MouseCaptured = false;
-                m_CaptureElement = nullptr;
-                m_CaptureInstanceId = 0;
-                m_CaptureId.clear();
-            }
-        }
-        else
-        {
-            // If we cannot restore safely, clear capture state.
-            if (!hadCaptureRebuild)
-                m_CaptureId.clear();
-        }
+        // The capture stays with the instance that took it while that instance is in the tree. An element rebuilt
+        // with the same id is a new instance that holds none of the gesture's state, so the capture ends instead.
+        UIElement* restored = hadCaptureRebuild && m_MouseDown ? FindElementByInstanceId(captureInstanceRebuild) : nullptr;
+        if (restored)
+            CaptureMouse(restored);
         treeMutatedDuringEvents = false;
     }
 
@@ -1598,9 +1557,13 @@ void UIManager::Update(float deltaTime, bool interactive)
             {
                 double total = 0, sched = 0, build = 0, yoga = 0, post = 0, hit = 0, ev = 0, geo = 0, clean = 0;
                 uint32_t elems = 0;
+                uint32_t solvedFrames = 0;
+                uint32_t solveReasonsSeen = 0;
                 for (size_t i = m_UpdateProfilingHistory.size() - n; i < m_UpdateProfilingHistory.size(); ++i)
                 {
                     const auto& f = m_UpdateProfilingHistory[i];
+                    solvedFrames += f.SolveReasons != 0u ? 1u : 0u;
+                    solveReasonsSeen |= f.SolveReasons;
                     total += f.TotalMs;
                     sched += f.SchedulerMs;
                     build += f.BuildYogaMs;
@@ -1614,7 +1577,7 @@ void UIManager::Update(float deltaTime, bool interactive)
                 }
                 const double inv = 1.0 / (double)n;
                 Logger::Log::Info(
-                    "[UI] Update avg over {} frames (elements={}): total={:.3f}ms  sched={:.3f}ms  build={:.3f}ms  yoga={:.3f}ms  post={:.3f}ms  hit={:.3f}ms  events={:.3f}ms  geo={:.3f}ms  cleanup={:.3f}ms",
+                    "[UI] Update avg over {} frames (elements={}): total={:.3f}ms  sched={:.3f}ms  build={:.3f}ms  yoga={:.3f}ms  post={:.3f}ms  hit={:.3f}ms  events={:.3f}ms  geo={:.3f}ms  cleanup={:.3f}ms  solvedFrames={}  solveReasons={:#x}",
                     (uint32_t)n,
                     elems,
                     total * inv,
@@ -1625,7 +1588,9 @@ void UIManager::Update(float deltaTime, bool interactive)
                     hit * inv,
                     ev * inv,
                     geo * inv,
-                    clean * inv);
+                    clean * inv,
+                    solvedFrames,
+                    solveReasonsSeen);
             }
         }
     }
@@ -1688,6 +1653,9 @@ void UIManager::Update(float deltaTime, bool interactive)
     // unless something (e.g. TransitionEngine below) dirties styles again.
     m_ResolvedStylesDirty.store(true, std::memory_order_relaxed);
     ResolveStyles();
+    // The frame's profile was published above, before this walk ran.
+    if (profEnabled && !m_UpdateProfilingHistory.empty())
+        m_UpdateProfilingHistory.back().StyleResolveVisits = m_LastStyleResolveVisits;
 
     if (!m_TransitionEngine)
         m_TransitionEngine = std::make_unique<TransitionEngine>();
@@ -2112,7 +2080,7 @@ void UIManager::InvalidateDockspaceRenderState(UIElement* el)
     if (!el)
         return;
     FreeRenderSlots(el);
-    el->m_LastPrimitiveGenFrame = 0;
+    UIRenderCacheAccess::Cache(*el).LastPrimitiveGenFrame = 0;
     for (const auto& child : el->GetChildren())
         InvalidateDockspaceRenderState(child.get());
     if (UIElement* target = el->GetMountTarget())

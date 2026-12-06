@@ -45,7 +45,7 @@ private:
 
 // Marquee selection overlay. Drawn while the user is dragging out a rectangle
 // or lasso during scene-wide multi-select (TransformTool in Select mode).
-// Points are stored in world space on the click plane picked at drag start.
+// Points are offsets from the anchor (SetAnchor) on the click plane picked at drag start.
 class MarqueeGizmo : public IGizmo
 {
 public:
@@ -58,6 +58,8 @@ public:
     void SetRect(const Mathematics::Vector3& start, const Mathematics::Vector3& current,
                  const Mathematics::Vector3& planeU, const Mathematics::Vector3& planeV);
     void SetLasso(const std::vector<Mathematics::Vector3>& points);
+    // The point that the rectangle's and the lasso's points are offsets from.
+    void SetAnchor(const Mathematics::WorldPosition& anchor) { m_Anchor = anchor; }
 
     // Appearance: thickness in pixels.
     void SetColor(const Color& color) { m_Color = color; }
@@ -73,6 +75,7 @@ private:
     Mathematics::Vector3 m_PlaneU{1.0f, 0.0f, 0.0f};
     Mathematics::Vector3 m_PlaneV{0.0f, 1.0f, 0.0f};
     std::vector<Mathematics::Vector3> m_Lasso;
+    Mathematics::WorldPosition m_Anchor{};
     Color m_Color {1.0f, 1.0f, 0.2f, 1.0f};
     float m_Thickness = 2.0f;
 };
@@ -110,7 +113,7 @@ public:
     void OnDeactivated() override {}
 
     void OnPointerEvent(const ScenePointerEvent& event) override;
-    void OnKeyEvent(const SceneKeyEvent& event) override;
+    bool OnKeyEvent(const SceneKeyEvent& event) override;
 
     // SelectionTool itself does not contribute gizmos directly; the selection
     // overlay is provided by SelectionGizmo, which is registered as an

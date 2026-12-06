@@ -248,7 +248,7 @@ TEST(RenderingRecordCacheThreaded, PerPassDescriptorCacheConcurrentInsertsConver
                 pass.View      = v;
                 pass.FrameSlot = 0;
                 pass.Samples   = 1;
-                pass.PassResources.Buffers.push_back({HashStringId("Cam"), camBufs[v], 0, 0});
+                pass.PassResources.Buffers.PushBack({HashStringId("Cam"), camBufs[v], 0, 0});
                 results[t][v] = binder.BuildSetForBinding(pass, mat, 3, draw);
             }
     });
@@ -357,7 +357,7 @@ TEST(RenderingRecordCacheThreaded, BinderSetBuilderAndWarnMapsConcurrent)
                 pass.View      = v;
                 pass.FrameSlot = 0;
                 pass.Samples   = 1;
-                pass.PassResources.Buffers.push_back({HashStringId("Cam"), camBuf, 0, 0});
+                pass.PassResources.Buffers.PushBack({HashStringId("Cam"), camBuf, 0, 0});
 
                 // Per-pass cache path (via the override meta that BindMaterialForDraw walks).
                 resolved[t][v] = binder.BuildSetForBindingFromMeta(pass, mat, resolvable, draw);

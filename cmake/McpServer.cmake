@@ -36,22 +36,22 @@ function(ge_add_mcp_server_target)
     add_custom_target(McpServer DEPENDS "${server_entry}")
 endfunction()
 
-# The editor's AI Assistant runs the server from beside the editor executable
-# (<editor dir>/mcp/): the built dist/ and its production dependencies only. Staged
-# whenever the McpServer target builds; without that target the assistant's acting
-# modes say to build it. Call it from the directory that created McpServer.
-function(ge_stage_mcp_server_beside target)
+# Stages dist/ and its production dependencies in the staged content directory of the
+# AI Assistant's editor (ge_get_staged_content_dir). Call it from the directory that
+# created McpServer.
+function(ge_stage_mcp_server_for target)
     if(NOT TARGET McpServer)
         return()
     endif()
     find_program(mcp_npm NAMES npm.cmd npm PATHS ENV PATH NO_DEFAULT_PATH NO_CACHE)
     set(mcp_directory "${CMAKE_SOURCE_DIR}/mcp")
-    set(staged_directory "$<TARGET_FILE_DIR:${target}>/mcp")
+    ge_get_staged_content_dir(${target} content_directory)
+    set(staged_directory "${content_directory}/mcp")
     add_custom_command(TARGET McpServer POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${mcp_directory}/dist" "${staged_directory}/dist"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${mcp_directory}/package.json" "${mcp_directory}/package-lock.json" "${staged_directory}"
         COMMAND "${mcp_npm}" ci --prefix "${staged_directory}" --omit=dev --ignore-scripts --no-audit --no-fund
-        COMMENT "Staging the MCP server beside ${target}"
+        COMMENT "Staging the MCP server for ${target}"
         VERBATIM)
 endfunction()

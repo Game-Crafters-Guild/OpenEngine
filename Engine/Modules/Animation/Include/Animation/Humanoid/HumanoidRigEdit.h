@@ -40,13 +40,20 @@ void CaptureRetargetPoseFromPreview(HumanoidRig& rig,
                                     const std::vector<Mathematics::Quaternion>& localRotations,
                                     float epsilonDeg = 5.0f);
 
+/// True when `mapping` maps a later bone of its name, or another row of `rig` maps the same name.
+bool SourceNameRepeats(const HumanoidRig& rig, const HumanoidBoneMapping& mapping);
+
+/// Sets the occurrence of the `canonical` row and clears its cached index. False, and
+/// no write, when the rig has no such row or the row already holds `occurrence`.
+bool SetSourceBoneOccurrence(HumanoidRig& rig, HumanBone canonical, uint32 occurrence);
+
 // "Bake from clip frame N" — sample the supplied clip at `timeSeconds`,
 // produce per-bone local rotations from the clip's bone tracks (matched by
 // `SourceBoneName`), and write them into the rig's RetargetPoseRotation
 // slots. Bones not present in the clip retain their existing rotation.
 //
-// `skel` provides the runtime bone-name -> bone-index map used to resolve
-// each rig mapping's `SourceBoneName` to a clip track. Returns the number
+// `skel` resolves each mapping to its bone (name and occurrence); of the
+// tracks with that name, the one whose boneIndex is that bone wins. Returns the number
 // of mappings updated. The inspector builds the time slider against the
 // clip's duration and feeds the resulting time value here.
 int BakeRetargetPoseFromClipFrame(HumanoidRig& rig,

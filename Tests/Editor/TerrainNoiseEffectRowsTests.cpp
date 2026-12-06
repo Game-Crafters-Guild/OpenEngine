@@ -15,6 +15,7 @@
 #include "Components/Terrain/TerrainModifierVolume.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "Input/KeyCodes.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
@@ -25,10 +26,11 @@
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
+#include "UI/Controls/TextField.h"
 #include "UI/UIElement.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
-#include <cstring>
 #include <string>
 
 using namespace GameEngine;
@@ -67,25 +69,47 @@ const Label* FindLabel(const UIElement& element, const std::string& text)
     return nullptr;
 }
 
-// The first slider in `element`'s tree, or null.
-Slider* FindSlider(UIElement& element)
-{
-    if (auto* slider = dynamic_cast<Slider*>(&element))
-        return slider;
-    for (const auto& child : element.GetChildren())
-        if (Slider* found = FindSlider(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
-// The slider in the inspector row whose label reads `label`, or null.
-Slider* RowSlider(const UIElement& element, const std::string& label)
+// The inspector row whose label reads `label`, or null.
+UIElement* FindRow(const UIElement& element, const std::string& label)
 {
     const Label* rowLabel = FindLabel(element, label);
     UIElement* row = rowLabel ? rowLabel->GetParent() : nullptr;
     while (row && !row->HasClass("inspector-row"))
         row = row->GetParent();
-    return row ? FindSlider(*row) : nullptr;
+    return row;
+}
+
+// The slider in the inspector row whose label reads `label`, or null.
+Slider* RowSlider(const UIElement& element, const std::string& label)
+{
+    UIElement* row = FindRow(element, label);
+    return row ? FindFirst<Slider>(*row) : nullptr;
+}
+
+// Types `text` into the field of the row labeled `label` the way a keyboard does, then presses Enter.
+void TypeAndCommit(const UIElement& element, const std::string& label, const std::string& text)
+{
+    UIElement* row = FindRow(element, label);
+    ASSERT_NE(row, nullptr) << label;
+    TextInput* input = FindFirst<TextInput>(*row);
+    ASSERT_NE(input, nullptr) << label;
+    input->SetValue("");
+    for (const char c : text)
+        input->OnChar(static_cast<unsigned char>(c));
+    input->OnKey(Input::kKeyCode_Enter, 0, nullptr);
+}
+
+// The text of the first field suffix (a unit) under `element`, or empty.
+std::string SuffixText(const UIElement& element)
+{
+    if (const auto* label = dynamic_cast<const Label*>(&element); label && label->HasClass("field-suffix-slot"))
+        return label->GetText();
+    for (const auto& child : element.GetChildren())
+        if (std::string text = SuffixText(*child); !text.empty())
+            return text;
+    return {};
 }
 
 Dropdown* FindDropdown(UIElement& element, const std::string& id)
@@ -109,7 +133,6 @@ std::string AllText(const UIElement& element)
     return text;
 }
 
-// The text of every notice under `element`.
 // The shown button labeled `label` in `element`'s tree, or null.
 Button* FindButton(UIElement& element, const std::string& label)
 {
@@ -134,6 +157,7 @@ void Click(Button& button)
     UIElement::SetInEventDispatch(false);
 }
 
+// The text of every notice under `element`.
 std::string NoticeText(const UIElement& element)
 {
     if (dynamic_cast<const EditorUI::InspectorNotice*>(&element))
@@ -242,7 +266,7 @@ TEST_F(TerrainNoiseEffectRowsTest, GeneratedModeShowsTheNoisePresetAndHidesTheDi
     Dropdown* preset = FindDropdown(parent, "terrain-noise-preset");
     ASSERT_NE(preset, nullptr) << "a Generated noise shows no Noise Preset row";
     EXPECT_EQ(preset->GetSelectedLabel(), "Rugged");
-    EXPECT_FALSE(HasLabel(parent, "Frequency")) << "a Generated noise shows the Displace rows it does not read";
+    EXPECT_FALSE(HasLabel(parent, "Feature Size")) << "a Generated noise shows the Displace rows it does not read";
     EXPECT_EQ(NoticeText(parent), "") << "a Global volume over a Flat terrain shows a notice";
 }
 
@@ -251,7 +275,36 @@ TEST_F(TerrainNoiseEffectRowsTest, DisplaceModeShowsTheDisplaceRowsAndNoPreset)
     Build(Components::TerrainVolumeShape::Circle, Components::TerrainNoiseMode::Displace);
     ASSERT_NE(FindDropdown(parent, "terrain-noise-mode"), nullptr);
     EXPECT_EQ(FindDropdown(parent, "terrain-noise-preset"), nullptr);
-    EXPECT_TRUE(HasLabel(parent, "Frequency"));
+    EXPECT_TRUE(HasLabel(parent, "Feature Size"));
+}
+
+// The noise's size is a width in meters, and the row says so: its label, its unit and its tooltip.
+TEST_F(TerrainNoiseEffectRowsTest, TheFeatureSizeRowIsAWidthInMeters)
+{
+    Build(Components::TerrainVolumeShape::Circle, Components::TerrainNoiseMode::Displace);
+    const UIElement* row = FindRow(parent, "Feature Size");
+    ASSERT_NE(row, nullptr) << "a Displace noise shows no Feature Size row";
+    EXPECT_EQ(SuffixText(*row), "m");
+    EXPECT_EQ(LabelTooltip(parent, "Feature Size"),
+              "The width of the largest bumps, in meters. Each further octave makes the bumps Lacunarity times "
+              "smaller.");
+    const UIElement* amplitude = FindRow(parent, "Amplitude");
+    ASSERT_NE(amplitude, nullptr);
+    EXPECT_EQ(SuffixText(*amplitude), "m") << "the bump height reads in another unit than its width";
+}
+
+// A Feature Size edit is one undo step: Undo brings the size back, and Redo applies the edit again.
+TEST_F(TerrainNoiseEffectRowsTest, AFeatureSizeEditIsUndone)
+{
+    Build(Components::TerrainVolumeShape::Circle, Components::TerrainNoiseMode::Displace);
+    TypeAndCommit(parent, "Feature Size", "128");
+    ASSERT_EQ(world.GetComponent<Components::TerrainNoiseEffect>(entity)->FeatureSize, 128.0f);
+    EXPECT_EQ(undo.GetUndoCount(), 1u);
+    undo.Undo();
+    EXPECT_EQ(world.GetComponent<Components::TerrainNoiseEffect>(entity)->FeatureSize,
+              Components::TerrainNoiseEffect{}.FeatureSize);
+    undo.Redo();
+    EXPECT_EQ(world.GetComponent<Components::TerrainNoiseEffect>(entity)->FeatureSize, 128.0f);
 }
 
 TEST_F(TerrainNoiseEffectRowsTest, APresetPickWritesTheEffect)
@@ -332,8 +385,7 @@ TEST_F(TerrainNoiseEffectRowsTest, AGeneratedNoiseThatLosesNamesTheWinner)
     volume.Shape = Components::TerrainVolumeShape::Global;
     Components::TerrainNoiseEffect noise{};
     noise.Mode = Components::TerrainNoiseMode::Generated;
-    Components::Name name{};
-    std::strncpy(name.value, "Main Hills", sizeof(name.value) - 1);
+    const Components::Name name = Components::MakeName("Main Hills");
     world.Create(volume, noise, name);
     Build(Components::TerrainVolumeShape::Global, Components::TerrainNoiseMode::Generated);
     EXPECT_NE(NoticeText(parent).find("\"Main Hills\" (Priority 0) supplies the relief; only one Generated noise "
@@ -362,8 +414,7 @@ TEST_F(TerrainNoiseEffectRowsTest, TheLoserNoticeFollowsAnotherVolumeWithNoResel
     volume.Priority = 5.0f;
     Components::TerrainNoiseEffect noise{};
     noise.Mode = Components::TerrainNoiseMode::Generated;
-    Components::Name name{};
-    std::strncpy(name.value, "Terrain Noise B", sizeof(name.value) - 1);
+    const Components::Name name = Components::MakeName("Terrain Noise B");
     const ECS::EntityHandle other = world.Create(volume, noise, name).GetHandle();
     notifications.NotifyWorldStructureChanged({&world, Editor::EditorChangeNotifications::ChangeKind::Commit});
     EXPECT_NE(NoticeText(parent).find("\"Terrain Noise B\" (Priority 5) supplies the relief"), std::string::npos)
@@ -384,8 +435,7 @@ TEST_F(TerrainNoiseEffectRowsTest, TheBaseSectionNamesTheReliefSource)
     volume.Shape = Components::TerrainVolumeShape::Global;
     Components::TerrainNoiseEffect noise{};
     noise.Mode = Components::TerrainNoiseMode::Generated;
-    Components::Name name{};
-    std::strncpy(name.value, "Terrain Noise A", sizeof(name.value) - 1);
+    const Components::Name name = Components::MakeName("Terrain Noise A");
     const ECS::EntityHandle volumeEntity = world.Create(volume, noise, name).GetHandle();
 
     InspectorContext ctx;
@@ -415,8 +465,7 @@ TEST_F(TerrainNoiseEffectRowsTest, TheBaseSectionNamesTheWeightOfTheReliefSource
     volume.Weight = 0.5f;
     Components::TerrainNoiseEffect noise{};
     noise.Mode = Components::TerrainNoiseMode::Generated;
-    Components::Name name{};
-    std::strncpy(name.value, "Terrain Noise", sizeof(name.value) - 1);
+    const Components::Name name = Components::MakeName("Terrain Noise");
     world.Create(volume, noise, name);
 
     InspectorContext ctx;
@@ -442,7 +491,8 @@ TEST_F(TerrainNoiseEffectRowsTest, AddReliefMakesARollingVolumeThatTheBaseSectio
     ASSERT_NE(addRelief, nullptr) << NoticeText(parent);
 
     Click(*addRelief);
-    const ECS::EntityHandle volume = TerrainECS::FindGeneratedNoiseVolume(world);
+    const ECS::EntityHandle volume =
+        TerrainECS::FindGeneratedNoiseVolume(world, TerrainECS::GeneratedNoiseCandidates::SwitchedOn);
     ASSERT_TRUE(volume.IsValid()) << "Add Relief made no Generated noise";
     EXPECT_EQ(world.GetComponent<Components::TerrainNoiseEffect>(volume)->Preset, Components::TerrainNoisePreset::Rolling);
     EXPECT_EQ(undo.GetUndoCount(), 1u);
@@ -460,8 +510,7 @@ TEST_F(TerrainNoiseEffectRowsTest, TheBaseSectionNamesASkippedReliefVolumeAndThe
     Components::TerrainNoiseEffect noise{};
     noise.Mode = Components::TerrainNoiseMode::Generated;
     noise.Enabled = false;
-    Components::Name name{};
-    std::strncpy(name.value, "Terrain Noise", sizeof(name.value) - 1);
+    const Components::Name name = Components::MakeName("Terrain Noise");
     ECS::Entity volumeEntity = world.Create(volume, noise, name);
     const std::string effectLine = "\"Terrain Noise\" supplies no relief: its Noise effect is disabled.";
 

@@ -3,6 +3,7 @@
 #include "ECS/Systems.h"
 #include "Types/Types.h"
 #include "Engine/Rendering/AnimationSampling.h"
+#include "Engine/Rendering/ClipChannelBonesTable.h"
 
 #include <vector>
 
@@ -21,6 +22,7 @@ public:
 private:
     PoseSampleWorkspace m_Workspace;
     std::vector<float> m_NodeWorldMatrices; // retained between calls
+    ClipChannelBonesTable m_ChannelBones;   // the bone of each channel of each pair, bound once a pair
 };
 
 } // namespace Engine::Renderer

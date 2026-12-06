@@ -16,7 +16,7 @@
 // the world pass that shades this frame. It reads the previous frame's
 // forward-MRT normal instead (uPrevNormal, the SSR G-buffer slice the world
 // pass writes into the resolve's own per-view history), reprojected through
-// ge_prevViewProj and depth-tested against the previous resolve's stored
+// ge_prevViewProjRel and depth-tested against the previous resolve's stored
 // depth. A static reflector's normal is frame-invariant, so the one-frame
 // latency costs nothing there. Where no history is valid (first frame,
 // disocclusion, the previous world pass could not attach the slice) the
@@ -26,6 +26,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #include "Includes/view_params.glsl"  // ViewParams UBO, set 0 binding 7
+#include "Includes/view_origin.glsl"
 #include "Includes/ddgi_probes.glsl"  // DDGI consume bindings, set 0 b29-b40
 
 // 1-sample view depth at render extent (the prepass depth, resolved when the
@@ -67,20 +68,15 @@ const float kReprojectDepthTolerance = 0.02;
 
 // Same uv->NDC and unproject math as Includes/sssr_common.glsl's
 // GE_UvToNdc/GE_ViewPosition (negative-viewport Y flip folded into the NDC
-// mapping), taken to world space through ge_invView.
+// mapping), taken to the render origin's relative frame through ge_invViewRel.
 #include "Includes/ddgi_depth_normal.glsl"
 
-// The previous frame's shading normal at this surface, in world space, or
-// false when the history does not hold this surface. The slice stores the
-// normal in the previous VIEW's space; the previous view matrix is not in the
-// UBO, but proj * prevView == ge_prevViewProj (unjittered) and ge_invProj is
-// this frame's JITTERED inverse projection, so re-applying the current NDC
-// jitter (ge_taaJitter.xy, additive on x/y by w — AntiAliasing.h's
-// ApplyNdcJitter) between the two recovers prevView exactly; its rotation
-// is orthonormal, so the transpose takes the normal back to world space.
-bool PrevShadingNormalWS(vec3 posWS, out vec3 normalWS)
+// The previous frame's shading normal in world space at `posRel` (relative to the render origin), or false.
+// The slice holds it in the previous view space: ge_invProj, the current NDC jitter and ge_prevViewProjRel
+// recover that view's orthonormal rotation, whose transpose takes the normal to world space.
+bool PrevShadingNormalWS(vec3 posRel, out vec3 normalWS)
 {
-    vec4 prevClip = ge_prevViewProj * vec4(posWS, 1.0);
+    vec4 prevClip = ge_prevViewProjRel * vec4(posRel, 1.0);
     if (prevClip.w <= 1.0e-6)
         return false;
     vec3 prevNdc = prevClip.xyz / prevClip.w;
@@ -97,7 +93,7 @@ bool PrevShadingNormalWS(vec3 posWS, out vec3 normalWS)
     mat4 jitter = mat4(1.0);
     jitter[3][0] = ge_taaJitter.x;
     jitter[3][1] = ge_taaJitter.y;
-    mat3 prevViewRotation = mat3(ge_invProj * jitter * ge_prevViewProj);
+    mat3 prevViewRotation = mat3(ge_invProj * jitter * ge_prevViewProjRel);
     normalWS = normalize(transpose(prevViewRotation) * normalVSPrev);
     return true;
 }
@@ -132,17 +128,20 @@ void main()
         imageStore(uResolveIrradiance, pixel, vec4(0.0));
         return;
     }
-    vec3 posWS = GE_DDGIWorldPositionAt(uv, rawDepth, ge_invProj, ge_invView);
+    // The surface relative to the render origin: the normal, the view vector and the reprojection
+    // are precise at any distance. The probe grid takes the world position.
+    vec3 posRel = GE_DDGIPositionAt(uv, rawDepth, ge_invProj, ge_invViewRel);
+    vec3 posWS = posRel + GE_ViewOrigin();
 
-    vec3 toCamera = ge_cameraPosWS.xyz - posWS;
-    vec3 N = GE_DDGINormalFromDepth(uViewDepth, uv, rawDepth, posWS, toCamera, ge_invProj, ge_invView);
+    vec3 toCamera = ge_cameraPosRel.xyz - posRel;
+    vec3 N = GE_DDGINormalFromDepth(uViewDepth, uv, rawDepth, posRel, toCamera, ge_invProj, ge_invViewRel);
 
     // The shading normal wherever last frame's world pass wrote this surface;
     // a normal-mapped or back-facing (grazing, normal-map tilted past the
     // horizon) history sample keeps the geometric fallback, so the reflection
     // never comes from behind the surface.
     vec3 shadingN;
-    if (prevNormalValid != 0u && PrevShadingNormalWS(posWS, shadingN) &&
+    if (prevNormalValid != 0u && PrevShadingNormalWS(posRel, shadingN) &&
         dot(shadingN, toCamera) > 0.0)
         N = shadingN;
 

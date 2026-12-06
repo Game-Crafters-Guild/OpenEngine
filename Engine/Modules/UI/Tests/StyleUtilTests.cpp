@@ -43,3 +43,19 @@ TEST(StyleUtilTests, SetShownTogglesTheHiddenClass)
         EXPECT_EQ(element.GetClasses().size(), step.EndsHidden ? 2u : 1u) << "the class is held once";
     }
 }
+
+TEST(StyleUtilTests, ReplaceNumberedClassSwapsOnlyTheNumberedStep)
+{
+    UIElement element;
+    element.AddClass("modal-window");
+    element.AddClass("modal-window-480");
+    element.AddClass("modal-window-shadow");
+    ReplaceNumberedClass(element, "modal-window-", "modal-window-560");
+    EXPECT_TRUE(element.HasClass("modal-window-560"));
+    EXPECT_FALSE(element.HasClass("modal-window-480"));
+    EXPECT_TRUE(element.HasClass("modal-window")) << "the prefix alone is not a step";
+    EXPECT_TRUE(element.HasClass("modal-window-shadow")) << "a modifier with the prefix stays";
+
+    ReplaceNumberedClass(element, "modal-window-", "modal-window-560");
+    EXPECT_EQ(element.GetClasses().size(), 3u) << "the class is held once";
+}

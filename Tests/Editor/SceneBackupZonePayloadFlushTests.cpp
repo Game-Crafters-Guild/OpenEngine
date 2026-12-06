@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include "../TerrainZoneTexelTestAccess.h"
 #include "Scene/SceneBackupRecovery.h"
 #include "Scene/SceneDocumentManager.h"
+#include "Types/PathUtils.h"
 #include "Terrain/TerrainZonePayloadSaver.h"
 
 #include "AssetCore/Asset.h"
@@ -16,6 +18,7 @@
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainZonePayload.h"
 
+#include "SceneBackupTestFolders.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
@@ -32,11 +35,9 @@ using GameEngine::TerrainECS::TerrainService;
 using GameEngine::TerrainECS::TerrainZonePayload;
 using GameEngine::TerrainECS::ZonePayloadFormat;
 
-// The autosave backup path (SceneDocumentManager::SaveBackupCopy) stages dirty
-// zone payloads BACKUP-SIDE (`<live>.tzone.backup` siblings) — never the live
-// .tzone, which only explicit Save writes. These tests lock that contract plus
-// the #510 invariants that carry over: atomic temp+rename writes, and no
-// mint/ref-swap of an unsaved zone from the timer (F3).
+// SceneDocumentManager::SaveBackupCopy stages dirty zone payloads as `.tzone.backup` in the editor folder and
+// never writes the live .tzone: only Save does. The writes are atomic (temporary file, then rename), and the
+// timer never mints or swaps the reference of an unsaved zone.
 class SceneBackupZonePayloadFlushTests : public ::testing::Test
 {
 protected:
@@ -62,9 +63,18 @@ protected:
         std::filesystem::create_directories(m_Dir, ec);
     }
 
+    // Removes the scratch folder and the backups that autosave keeps for its scenes in the editor folder.
     void TearDown() override
     {
         std::error_code ec;
+        for (auto it = std::filesystem::directory_iterator(m_Dir, ec);
+             !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+        {
+            if (it->path().extension() == ".scene")
+                std::filesystem::remove_all(Editor::SceneBackupFolderFor(it->path()), ec);
+        }
+        ec.clear();
+        SceneBackupTests::RemoveBackupFoldersOfScratch(m_Dir);
         std::filesystem::remove_all(m_Dir, ec);
     }
 
@@ -82,7 +92,7 @@ protected:
 
         TerrainZonePayload p;
         p.Allocate(ZonePayloadFormat::SculptOffsetR32F, 8, 8);
-        std::fill(p.Offsets.begin(), p.Offsets.end(), fill);
+        TestZoneTexels::Fill<float32>(p, fill);
         TerrainService::Get().SetZonePayload(guid, std::move(p)); // sets NeedsSave
         return e;
     }
@@ -123,15 +133,15 @@ TEST_F(SceneBackupZonePayloadFlushTests, BackupStagesFileBackedButSkipsUnsavedZo
     // Zone A is already file-backed; zone B was created since the last Save.
     const GUID gA = GUID::Generate();
     const GUID gB = GUID::Generate();
-    const std::filesystem::path aTzone = RegisterFileBackedZone(gA, scenePath.stem().string());
+    const std::filesystem::path aTzone = RegisterFileBackedZone(gA, PathToUtf8(scenePath.stem()));
     MakeDirtyZone(world, gA, 1.0f);
     MakeDirtyZone(world, gB, 2.0f);
     ASSERT_TRUE(svc.GetZonePayload(gA)->NeedsSave);
     ASSERT_TRUE(svc.GetZonePayload(gB)->NeedsSave);
 
-    ASSERT_TRUE(doc.SaveBackupCopy());
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
 
-    const std::filesystem::path aStaged = Editor::StagedZonePayloadPathFor(aTzone);
+    const std::filesystem::path aStaged = Editor::StagedZonePayloadPathFor(scenePath, gA, aTzone);
     EXPECT_TRUE(std::filesystem::exists(aStaged)) << "backup stages the file-backed zone backup-side";
     EXPECT_FALSE(std::filesystem::exists(aTzone))
         << "the live .tzone is written ONLY by explicit Save — the timer must not touch it";
@@ -139,10 +149,32 @@ TEST_F(SceneBackupZonePayloadFlushTests, BackupStagesFileBackedButSkipsUnsavedZo
         << "staging must not clear NeedsSave: the next explicit Save still owns the live write";
     EXPECT_TRUE(svc.GetZonePayload(gB)->NeedsSave) << "backup must NOT mint an unsaved zone (F3)";
     const std::filesystem::path bTzone =
-        m_Dir / (scenePath.stem().string() + "_Zones") / (gB.ToString() + ".tzone");
+        m_Dir / (PathToUtf8(scenePath.stem()) + "_Zones") / (gB.ToString() + ".tzone");
     EXPECT_FALSE(std::filesystem::exists(bTzone)) << "no orphan .tzone minted from the timer";
-    EXPECT_FALSE(std::filesystem::exists(Editor::StagedZonePayloadPathFor(bTzone)))
+    EXPECT_FALSE(std::filesystem::exists(Editor::StagedZonePayloadPathFor(scenePath, gB, bTzone)))
         << "no staged sibling for an unsaved zone either";
+}
+
+// One backup tick stages every dirty file-backed zone, and the scene's recovery scan offers each of them.
+TEST_F(SceneBackupZonePayloadFlushTests, OneBackupStagesTwoZonesAndTheScanOffersBoth)
+{
+    World world;
+    Editor::SceneDocumentManager doc;
+    doc.SetWorld(&world);
+    const std::filesystem::path scenePath = m_Dir / "two_zones.scene";
+    ASSERT_TRUE(doc.SaveAs(scenePath));
+    const GUID gA = GUID::Generate();
+    const GUID gB = GUID::Generate();
+    const std::filesystem::path aTzone = RegisterFileBackedZone(gA, PathToUtf8(scenePath.stem()));
+    const std::filesystem::path bTzone = RegisterFileBackedZone(gB, PathToUtf8(scenePath.stem()));
+    MakeDirtyZone(world, gA, 1.0f);
+    MakeDirtyZone(world, gB, 2.0f);
+
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
+
+    EXPECT_TRUE(std::filesystem::exists(Editor::StagedZonePayloadPathFor(scenePath, gA, aTzone)));
+    EXPECT_TRUE(std::filesystem::exists(Editor::StagedZonePayloadPathFor(scenePath, gB, bTzone)));
+    EXPECT_EQ(Editor::ScanForSceneRecovery(scenePath).StagedPayloads.size(), 2u);
 }
 
 // F3 at the saver: BackupExistingOnly skips an unsaved zone; SaveMintAndSwap mints it.
@@ -201,7 +233,7 @@ TEST_F(SceneBackupZonePayloadFlushTests, InterruptedWritePreservesLastGoodBytes)
 
     // Simulate a crash mid-write: a temp exists with garbage, but the rename never ran.
     {
-        std::ofstream tmp(tzone.string() + ".tmp", std::ios::binary | std::ios::trunc);
+        std::ofstream tmp(PathFromUtf8(PathToUtf8(tzone) + ".99999999-1-1.tmp"), std::ios::binary | std::ios::trunc);
         const char garbage[] = {0x00, 0x01, 0x02, 0x03};
         tmp.write(garbage, sizeof(garbage));
     }
@@ -211,7 +243,7 @@ TEST_F(SceneBackupZonePayloadFlushTests, InterruptedWritePreservesLastGoodBytes)
     std::vector<uint8> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     TerrainZonePayload decoded;
     ASSERT_TRUE(TerrainECS::DecodeZonePayload(bytes.data(), bytes.size(), decoded));
-    ASSERT_FALSE(decoded.Offsets.empty());
-    EXPECT_FLOAT_EQ(decoded.Offsets[0], 5.0f) << "interrupted write did not corrupt the last save";
+    ASSERT_NE(TerrainECS::ZoneTexelTestAccess::Table(decoded), nullptr);
+    EXPECT_FLOAT_EQ(TestZoneTexels::Offset(decoded, 0), 5.0f) << "interrupted write did not corrupt the last save";
 }
 } // namespace

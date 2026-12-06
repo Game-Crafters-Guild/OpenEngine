@@ -90,6 +90,28 @@ float Combine(ParticleOperation operation, float base, float value)
     }
 }
 
+// Combine for one axis of a world point that the simulation keeps relative to `origin`. Set and
+// Multiply take the origin in double and round once; a zero origin gives Combine's bits.
+float CombineWorldAxis(ParticleOperation operation, float base, float value, double origin)
+{
+    switch (operation)
+    {
+    case ParticleOperation::Set:
+        return static_cast<float>(static_cast<double>(value) - origin);
+    case ParticleOperation::Add:
+        return base + value;
+    case ParticleOperation::Multiply:
+    default:
+        // (base + origin) * value - origin. A zero origin subtracts +0, which keeps base * value bit for bit.
+        return static_cast<float>(static_cast<double>(base) * value - (origin - origin * value));
+    }
+}
+
+double OriginAxis(const Mathematics::WorldPosition& origin, uint32 axis)
+{
+    return axis == 0 ? origin.X : (axis == 1 ? origin.Y : origin.Z);
+}
+
 ParticleChannelMask Channels(const void* parameters)
 {
     const auto& property = *static_cast<const Parameters*>(parameters);
@@ -112,7 +134,8 @@ std::span<const T> BasisOf(ParticleProcessorContext& context, const Parameters& 
 }
 
 // Position and velocity are combined in the space they are authored in: the basis is taken into
-// that space, combined component by component, and the result returned to simulation space.
+// that space, combined component by component, and the result returned to simulation space. A world
+// point here is relative to the simulation's origin.
 Vector3 ToAuthoredSpace(const ParticleEmitterFrame& frame, ParticleSpace space, bool point, const Vector3& value)
 {
     if (space == ParticleSpace::World && frame.LocalSpace)
@@ -139,6 +162,10 @@ void ExecuteVector(ParticleProcessorContext& context, const Parameters& property
     const auto base = BasisOf<Vector3>(context, property);
     const bool convert = (property.Space == ParticleSpace::World && context.Emitter.LocalSpace) ||
                          (property.Space == ParticleSpace::Local && !context.Emitter.LocalSpace);
+    // A world point is relative to the simulation's origin, so the origin takes part in the combine.
+    const bool worldPoint = point && (property.Space == ParticleSpace::World ||
+                                      (property.Space == ParticleSpace::Simulation && !context.Emitter.LocalSpace));
+    const Mathematics::WorldPosition& origin = context.Emitter.SimulationOrigin;
     for (size_t k = 0; k < context.Particles.size(); ++k)
     {
         const uint32 i = context.Particles[k];
@@ -146,7 +173,10 @@ void ExecuteVector(ParticleProcessorContext& context, const Parameters& property
         if (convert)
             authored = ToAuthoredSpace(context.Emitter, property.Space, point, authored);
         for (uint32 component = 0; component < 3; ++component)
-            authored[component] = Combine(property.Operation, authored[component], samples.Get(component, k));
+            authored[component] =
+                worldPoint ? CombineWorldAxis(property.Operation, authored[component], samples.Get(component, k),
+                                              OriginAxis(origin, component))
+                           : Combine(property.Operation, authored[component], samples.Get(component, k));
         out[i] = convert ? FromAuthoredSpace(context.Emitter, property.Space, point, authored) : authored;
     }
 }

@@ -35,6 +35,7 @@ std::string_view ApiKindName(ApiKind kind)
     case ApiKind::Record: return "Record";
     case ApiKind::Enum: return "Enum";
     case ApiKind::Handle: return "Handle";
+    case ApiKind::AssetGuid: return "AssetGuid";
     }
     return "Void";
 }

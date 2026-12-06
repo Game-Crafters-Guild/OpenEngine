@@ -31,6 +31,8 @@ layout(set = 0, binding = 0) uniform SkyUBO
     vec4  gradientSkyTop;    // .rgb = scene-linear top color; .w >= 0.5 -> render gradient sky
     vec4  gradientSkyHorizon;
     vec4  gradientSkyBottom;
+    vec4  starShape;    // read by the star billboard only
+    vec3  eyeRadialWS;  float eyeRadialPad; // the unit direction from the planet's center to the eye, the sky's up
 } uSky;
 
 layout(set = 0, binding = 1) uniform sampler2D uSkyViewLUT;
@@ -60,9 +62,7 @@ layout(set = 0, binding = 6, std140) uniform ViewParamsBlock
 {
 #define GE_VP_MAT4(name) mat4 name;
 #define GE_VP_VEC4(name) vec4 name;
-#define GE_VIEWPARAMS_CORE_ONLY 1
 #include "Includes/view_params_fields.glsl"
-#undef GE_VIEWPARAMS_CORE_ONLY
 #undef GE_VP_VEC4
 #undef GE_VP_MAT4
 } ViewParams;
@@ -86,10 +86,10 @@ vec4 SkyOutput(vec3 stored)
     vec2 ndc = vec2(vUV.x * 2.0 - 1.0, (1.0 - vUV.y) * 2.0 - 1.0);
     vec4 farPoint = ViewParams.ge_invProj * vec4(ndc, 0.0, 1.0);
     farPoint.xyz /= max(farPoint.w, 1e-6);
-    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_view)) * normalize(farPoint.xyz));
+    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_viewRel)) * normalize(farPoint.xyz));
     vec3 fogScattering;
     float fogTransmittance;
-    GE_HeightFogSky(ViewParams.ge_cameraPosWS.xyz, viewDirWS, ViewParams.ge_viewRanges.y, vUV, fogScattering,
+    GE_HeightFogSky(ViewParams.ge_cameraPosRel.xyz, viewDirWS, ViewParams.ge_viewRanges.y, vUV, fogScattering,
                     fogTransmittance);
     return vec4(stored * fogTransmittance + fogScattering * GE_PreExposure(), 1.0);
 }
@@ -147,8 +147,7 @@ vec3 TransmittanceAlongView(vec3 dirWS)
     vec3 planetCenter = uAtmos.planetCenter;
     vec3 camPos = uSky.cameraPositionWS;
     float r = length(camPos - planetCenter);
-    vec3 up = (camPos - planetCenter) / r;
-    float mu = clamp(dot(dirWS, up), -1.0, 1.0);
+    float mu = clamp(dot(dirWS, uSky.eyeRadialWS), -1.0, 1.0);
     return GE_SkyTransmittanceToTop(uTransLUT, r, mu, uAtmos.planetRadius, uAtmos.atmosphereRadius);
 }
 
@@ -166,9 +165,7 @@ vec3 SampleOrthoBackdropDirection(vec3 dirWS)
                hdriIntensity;
     }
 
-    vec3 planetCenter = uAtmos.planetCenter;
-    vec3 camPos = uSky.cameraPositionWS;
-    vec3 up = normalize(camPos - planetCenter);
+    vec3 up = uSky.eyeRadialWS;
 
     vec3 northRef = vec3(0.0, 0.0, 1.0);
     if (abs(dot(northRef, up)) > 0.98)
@@ -220,8 +217,7 @@ void RenderOrthoBackdrop(vec2 ndc)
     // Build a stable virtual horizon direction from the camera orientation.
     // Top/bottom views have a forward vector parallel to planet-up, so fall
     // back through the camera's up/right axes before using local north.
-    vec3 planetCenter = uAtmos.planetCenter;
-    vec3 planetUp = normalize(uSky.cameraPositionWS - planetCenter);
+    vec3 planetUp = uSky.eyeRadialWS;
     vec3 horizonDir = uSky.cameraForwardWS -
                       planetUp * dot(uSky.cameraForwardWS, planetUp);
     if (dot(horizonDir, horizonDir) < 1e-6)
@@ -403,7 +399,7 @@ void main()
     vec3 planetCenter = uAtmos.planetCenter;
     vec3 camPos       = uSky.cameraPositionWS;
     float camR        = length(camPos - planetCenter);
-    vec3 up           = (camPos - planetCenter) / max(camR, 1e-5);
+    vec3 up           = uSky.eyeRadialWS;
 
     float viewZenithCos = dot(dirWS, up);
 

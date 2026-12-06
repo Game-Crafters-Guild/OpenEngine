@@ -1,4 +1,5 @@
 #include "Core/EngineLoggerBridge.h"
+#include "Events/Event.h"
 #include "Logger/CallbackSink.h"
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/EngineBuildIdentity.h"
@@ -40,7 +41,7 @@ TEST_P(NativeModuleRejection, ReportsBeforeCleanupAndNotifiesAfterDetach)
     ASSERT_TRUE(fs::exists(dll));
     const auto root = fs::temp_directory_path() /
         ("ge_rejection_" + std::to_string(::GetCurrentProcessId()) + "_" + testCase.Name);
-    ASSERT_TRUE(ns::WriteBuildCacheRecord(root / "NativeScripts" / "build",
+    ASSERT_TRUE(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
         ns::BuildCacheRecord{"test", dll.generic_string(), "", ns::EngineBuildIdentity()}));
 
     Logger::Log::RedirectToSharedState(GameEngine::GetEngineLoggerState());
@@ -67,7 +68,8 @@ TEST_P(NativeModuleRejection, ReportsBeforeCleanupAndNotifiesAfterDetach)
         ASSERT_NE(configure, nullptr);
         configure(testCase.Mode, &detachCount);
     };
-    manager.SetModuleRegistrationPurgeHandler([&](std::string_view moduleId, std::uint64_t generation) {
+    const GameEngine::EventSubscription purgeSubscription = manager.AddModuleRegistrationPurgeHandler(
+        [&](std::string_view moduleId, std::uint64_t generation) {
         ++purgeCount;
         EXPECT_EQ(moduleId, "RejectionProbe");
         EXPECT_EQ(generation, 1u);

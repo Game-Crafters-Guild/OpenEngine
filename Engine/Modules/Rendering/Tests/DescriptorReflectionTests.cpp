@@ -124,7 +124,7 @@ TEST(ReflectionDriven, Draw_SampleTexture_1x1_NonZero)
         cl->Begin();
         cl->Barrier(ResourceBarrier::CreateTextureBarrier(src, ResourceState::Undefined, ResourceState::RenderTarget));
         RenderPassDesc rp{}; rp.colorTargets[0]=src; rp.colorTargetCount=1; rp.clearColor[0]=true;
-        rp.clearColorValue[0][0]=0.7f; rp.clearColorValue[0][1]=0.2f; rp.clearColorValue[0][2]=0.1f; rp.clearColorValue[0][3]=1.0f;
+        rp.clearColorValue[0] = GameEngine::ColorLinear(0.7f, 0.2f, 0.1f, 1.0f);
         rp.colorStoreOp[0]=RenderPassDesc::StoreOp::Store;
         cl->BeginRenderPass(rp);
         cl->SetViewport(0,0,1,1); cl->SetScissor(0,0,1,1);

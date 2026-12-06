@@ -49,6 +49,14 @@ std::vector<const MarkupAction*> MarkupActionRegistry::GetActions() const
     return actions;
 }
 
+std::size_t MarkupActionRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+    return std::erase_if(m_Actions, [moduleId, generation](const Entry& entry)
+                         { return entry.Module.Matches(moduleId, generation); });
+}
+
 void MarkupActionRegistry::AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const
 {
     if (moduleId.empty())

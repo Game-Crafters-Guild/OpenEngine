@@ -116,11 +116,34 @@ Current behavior:
 - `EndFrame()` clears dirty flags once culling work is scheduled.
 - Per-frame buffers (instances, the scatter-hot mirror, meshes, indirect-args) are created for each
   frame-in-flight slot, giving each in-flight frame its own stable view of scene data.
+- The far spheres (`GPUFarSphere`, 20 bytes per row: the far sphere and far bias that the scatter's far
+  decision reads for a row whose mesh row carries far terms) exist only once a row holds one
+  (`SetInstanceFarSphere`). From then on each slot has a far sphere buffer (`GetFarSphereBuffer()`)
+  at the slot's instance capacity, uploaded on the instance rows' dirty runs. The far rows write one
+  for every placement whose far form is resident, drawn or not. A scene in which no far form was ever
+  resident has no far sphere array and no such buffer; once made, the array stays until the scene
+  shuts down.
 - The instance buffers start at 16,384 rows. When the scene holds more rows than a slot's buffers,
-  `UpdateGPUBuffers()` replaces that slot's buffers with ones at the next power of two (at most the
-  `maxInstances` given to `Initialize`) and uploads the whole slot. Each slot grows on its own turn.
+  `UpdateGPUBuffers()` replaces that slot's buffers with ones at the next power of two (at most
+  `GetInstanceRowLimit()`) and uploads the whole slot. Each slot grows on its own turn.
   The old buffers go through the device's deferred destroy and are freed after the frames that read
   them complete.
+- `GetInstanceRowLimit()` is `GPUScene::kMaxInstanceRows` (2^24), lowered to the device's
+  storage-buffer binding range divided by `sizeof(GPUInstance)`. `AddInstance` returns
+  `GPUScene::kInvalidInstanceIndex` for a row past it, so `GetInstanceCount()`, which the culling
+  dispatches read, never passes the rows the buffers hold. The GPU scene logs the first refused row of
+  an episode. The episode ends only at a buffer update that finds room in a frame that refused no row, so
+  the order of a frame's frees and adds does not matter. The extraction counts the
+  refused renderers (`RefusedRowCount`).
+  A world that holds refused renderers has no slot for them, so every structural change runs the full
+  extraction pass instead of the delta pass.
+- `GetInstanceCount()` is one past the highest live row. A freed slot under it holds a tombstone, so
+  the index of every other row stays the same. `AddInstance` takes the lowest free slot, and a removal
+  drops the free slots at the end, so the count falls when the scene gets smaller.
+- The editor's thumbnail and preview worlds put their rows into the same GPU scene and stay alive
+  when the primary world's scene is replaced. After a replace, their host releases the rows of those
+  worlds that sit at or above the live row count (`ReleaseMeshGpuInstancesFrom`). The next extraction
+  adds them again at the lowest free slots, so the scan bound falls to the new scene's rows.
 
 **Key invariants:**
 
@@ -135,7 +158,8 @@ Current behavior:
 GPUScene uses true per-frame buffers for frame-in-flight safety:
 
 - `struct GPUSceneFrameResources { BufferHandle instanceBuffer; BufferHandle scatterHotBuffer;
-  BufferHandle meshBuffer; BufferHandle indirectArgsBuffer; uint32_t instanceCapacity; };`
+  BufferHandle farSphereBuffer; BufferHandle meshBuffer; BufferHandle indirectArgsBuffer;
+  uint32_t instanceCapacity; };`
 
 - `static constexpr uint32_t kMaxFramesInFlight = IDevice::kMaxSupportedFramesInFlight;`
   (the compile-time upper bound defined once on `IDevice`; runtime frame count is queried

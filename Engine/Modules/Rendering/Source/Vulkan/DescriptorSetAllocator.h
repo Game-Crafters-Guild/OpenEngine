@@ -47,10 +47,11 @@ public:
     // Reset only the transient pools associated with the provided frame index
     void BeginFrameReset(uint32_t frameIndex);
 
-    VkDescriptorSet AllocateTransient(VkDescriptorSetLayout layout, const char* debugName = nullptr);
-    VkDescriptorSet AllocatePersistent(VkDescriptorSetLayout layout, const char* debugName = nullptr);
+    // The caller names the returned set (VulkanDevice::SetVkObjectName).
+    VkDescriptorSet AllocateTransient(VkDescriptorSetLayout layout);
+    VkDescriptorSet AllocatePersistent(VkDescriptorSetLayout layout);
     // Allocate a persistent set from a pool with UPDATE_AFTER_BIND support.
-    VkDescriptorSet AllocatePersistentUpdateAfterBind(VkDescriptorSetLayout layout, const char* debugName = nullptr);
+    VkDescriptorSet AllocatePersistentUpdateAfterBind(VkDescriptorSetLayout layout);
     // Return a persistent set to the pool that made it. The caller makes sure that no GPU
     // work still reads the set. A set that this allocator did not hand out is ignored.
     void FreePersistent(VkDescriptorSet set);

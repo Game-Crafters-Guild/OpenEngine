@@ -47,6 +47,7 @@ inline MTL::PixelFormat ToMTLPixelFormat(TextureFormat format)
     case TextureFormat::R11G11B10_FLOAT:    return MTL::PixelFormatRG11B10Float;
     case TextureFormat::RGB10A2_UNORM:      return MTL::PixelFormatRGB10A2Unorm;
     case TextureFormat::R16_FLOAT:          return MTL::PixelFormatR16Float;
+    case TextureFormat::R16_UNORM:          return MTL::PixelFormatR16Unorm;
     case TextureFormat::R16G16_FLOAT:       return MTL::PixelFormatRG16Float;
     case TextureFormat::R32_FLOAT:          return MTL::PixelFormatR32Float;
     case TextureFormat::R32G32_FLOAT:       return MTL::PixelFormatRG32Float;
@@ -117,6 +118,11 @@ inline MTL::StoreAction ToMTLStoreAction(RenderPassDesc::StoreOp op)
     case RenderPassDesc::StoreOp::None:     return MTL::StoreActionStore;
     }
     return MTL::StoreActionDontCare;
+}
+
+inline MTL::ClearColor ToMTLClearColor(const ColorLinear& color)
+{
+    return MTL::ClearColor(color.r, color.g, color.b, color.a);
 }
 
 inline MTL::CompareFunction ToMTLCompareFunction(CompareOp op)
@@ -204,15 +210,11 @@ inline MTL::CullMode ToMTLCullMode(CullModeFlags cullMode)
 
 inline MTL::Winding ToMTLWinding(FrontFace frontFace)
 {
-    // The engine renders Y-up via a negative-height Vulkan viewport. That
-    // flip mirrors the framebuffer, which REVERSES the screen-space winding
-    // Vulkan evaluates front faces in. Metal's NDC is natively Y-up (no
-    // flip), so the same clip-space triangles arrive with the opposite
-    // on-screen winding — the mapping must invert to keep culling parity.
-    // (Verified empirically: with a 1:1 mapping every back-face-culled
-    // pipeline rasterized only back faces.)
-    return frontFace == FrontFace::CounterClockwise ? MTL::WindingClockwise
-                                                    : MTL::WindingCounterClockwise;
+    // One to one: Metal's Y-up clip space against a top-left framebuffer gives the
+    // same on-screen winding as the negative-height Vulkan viewport, so a front face
+    // means the same triangles on both backends.
+    return frontFace == FrontFace::CounterClockwise ? MTL::WindingCounterClockwise
+                                                    : MTL::WindingClockwise;
 }
 
 inline MTL::TriangleFillMode ToMTLFillMode(PolygonMode mode)

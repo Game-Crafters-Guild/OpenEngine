@@ -57,9 +57,14 @@ MetalIndirectCommandArena::CommandRange MetalIndirectCommandArena::AllocateComma
         }
         ++m_CurrentCommandPage;
     }
+    if (m_CommandPageRefused)
+    {
+        return CommandRange{};
+    }
     MTL::IndirectCommandBuffer* buffer = m_Resources.CreateCommandPage(kCommandPageCapacity);
     if (buffer == nullptr)
     {
+        m_CommandPageRefused = true;
         return CommandRange{};
     }
     const uint32_t taken = std::min(count, kCommandPageCapacity);
@@ -75,6 +80,8 @@ void MetalIndirectCommandArena::ReuseCommands()
         page.Used = 0;
     }
     m_CurrentCommandPage = 0;
+    m_CommandPageRefused = false;
+    m_UploadPageRefused = false;
 }
 
 MetalIndirectCommandArena::UploadRange MetalIndirectCommandArena::AllocateUpload(size_t bytes)
@@ -92,9 +99,14 @@ MetalIndirectCommandArena::UploadRange MetalIndirectCommandArena::AllocateUpload
         }
         ++m_CurrentUploadPage;
     }
+    if (m_UploadPageRefused)
+    {
+        return UploadRange{};
+    }
     MTL::Buffer* buffer = m_Resources.CreateUploadPage(std::max(kUploadPageBytes, alignedBytes));
     if (buffer == nullptr)
     {
+        m_UploadPageRefused = true;
         return UploadRange{};
     }
     m_UploadPages.push_back(UploadPage{buffer, alignedBytes});

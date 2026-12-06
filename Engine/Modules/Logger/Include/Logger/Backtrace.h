@@ -2,17 +2,20 @@
 
 #include <cstdint>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+struct _CONTEXT;
+#endif
 
 namespace Logger
 {
 
-// Process-wide mutex serializing every DbgHelp user (dbghelp.dll is
-// process-global and not thread-safe): CaptureBacktrace below, crash-dump
-// paths, and the editor's hang watchdog — which acquires it BEFORE suspending
-// the main thread so it can never freeze a thread mid-CaptureBacktrace and
-// then walk against dbghelp's half-mutated internal state.
+// Process-wide mutex of every DbgHelp user (dbghelp.dll is process-global and not thread-safe): CaptureBacktrace below
+// takes it, WriteCrashDump (CrashDump.h) only tries it, and the editor's hang watchdog takes it before it suspends the
+// main thread, so that it never walks against a DbgHelp state that is half changed.
 std::mutex& DbgHelpMutex();
 
 #if defined(_WIN32)
@@ -36,5 +39,12 @@ struct BacktraceFrame
 // skipFrames: number of top frames to drop (use to hide the logger/plumbing frames).
 // Thread-safe. Returns empty on unsupported platforms.
 std::vector<BacktraceFrame> CaptureBacktrace(int maxFrames = 32, int skipFrames = 0);
+
+#if defined(_WIN32)
+/// Writes the program counters of the stack that `context` holds into `frames`, from the innermost frame outward, and
+/// returns their count. It unwinds `context` in place with the unwind data of each module: no DbgHelp, no lock and no
+/// allocation, so a fault handler can call it. A walk that faults on a damaged stack returns the frames found before.
+int CaptureBacktraceFromContext(_CONTEXT& context, std::span<std::uint64_t> frames);
+#endif
 
 } // namespace Logger

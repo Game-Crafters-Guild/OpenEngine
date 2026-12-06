@@ -62,14 +62,19 @@ std::uint64_t ThisOsThreadId()
 #endif
 }
 
+/// The scratch entry of thread `threadId`, if it is registered.
+std::optional<StatsEntry> FindScratchOf(std::uint64_t threadId)
+{
+    for (const StatsEntry& entry : GameEngine::Memory::SnapshotStats())
+        if (entry.Kind == StatsKind::Scratch && entry.ThreadId == threadId)
+            return entry;
+    return std::nullopt;
+}
+
 /// This thread's scratch entry, if it has opened a scope.
 std::optional<StatsEntry> FindThisThreadsScratch()
 {
-    const std::uint64_t id = ThisOsThreadId();
-    for (const StatsEntry& entry : GameEngine::Memory::SnapshotStats())
-        if (entry.Kind == StatsKind::Scratch && entry.ThreadId == id)
-            return entry;
-    return std::nullopt;
+    return FindScratchOf(ThisOsThreadId());
 }
 
 void Fill(std::span<std::uint32_t> values, std::uint32_t seed)
@@ -277,15 +282,18 @@ TEST(ScratchScopeTests, OuterContainerGrowsWith300ScopesOpen)
     EXPECT_TRUE(Holds(grown, 42));
 }
 
-// A thread_local object constructed before the thread's first scope is destroyed after the
-// scratch state's exit sentinel; a scope its destructor opens finds the state gone.
+// A scope that a thread_local destructor opens runs before or after the scratch state's exit
+// sentinel: the order of the two destructors is the platform's. Both orders must be correct and
+// must free the state.
 namespace
 {
 struct LateScopeResult
 {
     std::atomic<bool> Ran{false};
     std::atomic<bool> Correct{false};
+    std::atomic<bool> ServedFromTheHeap{false};
     std::atomic<std::uint64_t> HeapAllocations{0};
+    std::atomic<std::uint64_t> ThreadId{0};
 };
 
 struct OpensAScopeAtThreadExit
@@ -297,25 +305,38 @@ struct OpensAScopeAtThreadExit
             return;
         AllocationCountScope count(CountWindow::ThisThread);
         bool correct = false;
+        bool servedFromTheHeap = false;
         {
             ScratchScope scratch;
             std::span<std::uint32_t> values = scratch.AllocateArrayForOverwrite<std::uint32_t>(256);
             Fill(values, 11);
             std::pmr::vector<std::uint32_t> grown{&scratch.Resource()};
             grown.assign(values.begin(), values.end());
-            correct = Holds(values, 11) && Holds(grown, 11) &&
-                      GameEngine::Memory::Detail::PeekScratchThread() == nullptr;
+            correct = Holds(values, 11) && Holds(grown, 11);
+            servedFromTheHeap = GameEngine::Memory::Detail::PeekScratchThread() == nullptr;
         }
         Result->HeapAllocations.store(count.Count(), std::memory_order_relaxed);
+        Result->ServedFromTheHeap.store(servedFromTheHeap, std::memory_order_relaxed);
+        Result->ThreadId.store(ThisOsThreadId(), std::memory_order_relaxed);
         Result->Correct.store(correct, std::memory_order_relaxed);
         Result->Ran.store(true, std::memory_order_release);
     }
 };
 
 thread_local OpensAScopeAtThreadExit t_OpensAScopeAtThreadExit;
+
+void ExpectTheLateScopeWasCorrectAndLeftNoState(const LateScopeResult& result)
+{
+    ASSERT_TRUE(result.Ran.load(std::memory_order_acquire));
+    EXPECT_TRUE(result.Correct.load());
+    // After the sentinel: the heap frame, the array and the vector's storage.
+    if (result.ServedFromTheHeap.load())
+        EXPECT_EQ(result.HeapAllocations.load(), 3u);
+    EXPECT_FALSE(FindScratchOf(result.ThreadId.load()).has_value()) << "the thread's scratch state outlived the thread";
+}
 } // namespace
 
-TEST(ScratchScopeTests, ScopeOpenedAfterThreadExitServesFromTheHeap)
+TEST(ScratchScopeTests, ScopeOpenedAtThreadExitIsCorrectAndFreesTheState)
 {
     LateScopeResult result;
     std::thread thread([&result] {
@@ -324,10 +345,16 @@ TEST(ScratchScopeTests, ScopeOpenedAfterThreadExitServesFromTheHeap)
         first.Allocate(64);
     });
     thread.join();
-    ASSERT_TRUE(result.Ran.load(std::memory_order_acquire));
-    EXPECT_TRUE(result.Correct.load());
-    // The heap frame, the array and the vector's storage.
-    EXPECT_EQ(result.HeapAllocations.load(), 3u);
+    ExpectTheLateScopeWasCorrectAndLeftNoState(result);
+}
+
+// The thread's only scope opens in a thread_local destructor: the exit sentinel must still run.
+TEST(ScratchScopeTests, FirstScopeOpenedAtThreadExitFreesTheState)
+{
+    LateScopeResult result;
+    std::thread thread([&result] { t_OpensAScopeAtThreadExit.Result = &result; });
+    thread.join();
+    ExpectTheLateScopeWasCorrectAndLeftNoState(result);
 }
 
 // Outermost scopes that each use more than 4 MiB keep their block: after warm-up, 2048 closes

@@ -54,14 +54,14 @@ class CachedQuery
     // absent, as the native Optional does.
     bool ArchetypeHasComponent(std::size_t archetypeIndex, ComponentTypeId typeId) const;
 
-    // Populate a scratch buffer with entity IDs (as uint32_t) for a given archetype
+    // Populate a scratch buffer with entity IDs (the handles' Bits()) for a given archetype
     // and chunk range. Returns pointer into the internal buffer and the count.
-    std::pair<uint32_t*, std::size_t> GetChunkEntityIds(std::size_t archetypeIndex,
+    std::pair<uint64_t*, std::size_t> GetChunkEntityIds(std::size_t archetypeIndex,
                                                         std::size_t chunkIndex);
 
     // Entity-offset-based entity ID access. Returns a slice of entity IDs starting
     // at entityOffset, up to maxCount. Uses the internal scratch buffer.
-    std::pair<uint32_t*, std::size_t> GetEntityIdSlice(std::size_t archetypeIndex,
+    std::pair<uint64_t*, std::size_t> GetEntityIdSlice(std::size_t archetypeIndex,
                                                        std::size_t entityOffset,
                                                        std::size_t maxCount);
 
@@ -81,7 +81,7 @@ class CachedQuery
     bool m_HasRefreshed = false;
     // Scratch buffer for entity IDs returned by GetChunkEntityIds.
     // Reused across calls to avoid per-call allocation.
-    std::vector<uint32_t> m_EntityIdScratch;
+    std::vector<uint64_t> m_EntityIdScratch;
 
     // Changed-filter state (M11): filtered type ids + per-archetype resolved
     // column indices, [archetypeIndex * m_ChangedTypes.size() + k] -> column

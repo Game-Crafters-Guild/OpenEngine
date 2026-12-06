@@ -119,6 +119,19 @@ Rendering::CameraData MakeCamera(const Pose& pose, const Lens& lens = {})
     return ::GameEngine::Tests::TestCameraWithEye(cam);
 }
 
+// A camera with `pose`'s rotation at an exact eye: the view translation is -R * eye in double, as the engine builds it.
+Rendering::CameraData MakeCameraAtEye(const Pose& pose, const WorldPosition& eye)
+{
+    Rendering::CameraData cam = MakeCamera(Pose{Vector3{}, pose.Forward});
+    const Vector3F64 translation = Renderer::ComputeRebasedViewTranslation(cam.view, eye, Vector3Int{});
+    cam.view[3][0] = static_cast<float>(translation.X);
+    cam.view[3][1] = static_cast<float>(translation.Y);
+    cam.view[3][2] = static_cast<float>(translation.Z);
+    cam.viewProj = cam.proj * cam.view;
+    Renderer::SetCameraEye(cam, eye);
+    return cam;
+}
+
 // A visible receiver: the nearest ground or tower hit along a grid ray.
 struct Receiver
 {
@@ -343,6 +356,27 @@ TEST(CascadeReceiverFit, Cascade0StartIsPulledInByTheCameraMotionSinceTheMeasure
                         CameraContext(Pose{measuredPose.Position + Vector3{500.0f, 0.0f, 0.0f},
                                            measuredPose.Forward})),
                     kNear);
+}
+
+// The motion bound reads the travel of the exact eye. A 10 mm move widens the bound by 10 mm and a still camera by
+// nothing, 300 km out, where one 32-bit step of a coordinate is 31.25 mm, as near the origin.
+TEST(CascadeReceiverFit, TheMotionBoundFarFromTheOriginIsTheExactEyesTravel)
+{
+    const Pose pose = RtsPose(Vector3{0.0f, 0.0f, 20.0f});
+    constexpr double kMove = 0.01;
+    constexpr float kDepth = 40.0f;
+    for (const WorldPosition& eye : {WorldPosition{300012.37, 47.83, 299980.13}, WorldPosition{12.37, 47.83, -19.87}})
+    {
+        ShadowReceiverMeasurement measured{};
+        Renderer::SetShadowReceiverCamera(MakeCameraAtEye(pose, eye), false, measured.Measured);
+        ShadowReceiverMeasurement::Context still{};
+        Renderer::SetShadowReceiverCamera(MakeCameraAtEye(pose, eye), false, still);
+        ShadowReceiverMeasurement::Context moved{};
+        Renderer::SetShadowReceiverCamera(MakeCameraAtEye(pose, WorldPosition{eye.X + kMove, eye.Y, eye.Z}), false,
+                                          moved);
+        EXPECT_EQ(Renderer::ShadowReceiverMotionBound(measured, kDepth, still), 0.0f) << "eye x " << eye.X;
+        EXPECT_NEAR(Renderer::ShadowReceiverMotionBound(measured, kDepth, moved), kMove, 1e-6) << "eye x " << eye.X;
+    }
 }
 
 TEST(CascadeReceiverFit, Cascade0StartsAtTheNearPlaneWithoutAMeasurementOrOutsideClose)
@@ -708,7 +742,7 @@ TEST(CascadeReceiverFit, TheCasterFootprintHoldsTheFiltersTexelReachAroundItsRec
         const float texel = 2.0f * fd.OrthoHalfExtent[c] / resolution;
         const float reach = worldReach + 20.0f * texel;
         marginDominated += 20.0f * texel > 0.6f ? 1u : 0u;
-        const float* rect = fd.CasterFootprint[c];
+        const Vector4& rect = fd.CasterFootprint[c];
         const float tolerance = 2.0f / resolution;
         float lo = 0.0f;
         float hi = 0.0f;
@@ -1054,7 +1088,7 @@ TEST(CascadeReceiverFit, EveryCascadeCullsCastersWithinAReceiversReachOfItsSlice
             SCOPED_TRACE(::testing::Message() << "cascade " << c);
             ASSERT_TRUE(fd.CasterFootprintApplies[c]);
             const float reach = worldReach + 20.0f * 2.0f * fd.OrthoHalfExtent[c] / resolution;
-            const float* rect = fd.CasterFootprint[c];
+            const Vector4& rect = fd.CasterFootprint[c];
             const float tolerance = 2.0f / resolution;
             uint32_t outside = 0;
             // The cascade's own depth range along the corner ray.
@@ -1203,5 +1237,195 @@ TEST(CascadeReceiverFit, BoxesHoldTheAirInFrontOfTheReceivers)
         for (uint32_t c = 0; c < fd.NumCascades; ++c)
             eyeHeld = eyeHeld || CascadeHolds(fd, c, test.View.Position);
         EXPECT_TRUE(eyeHeld) << "no cascade holds the eye";
+    }
+}
+
+namespace
+{
+
+// How far a frozen caster footprint side may lie from the fresh one, in light
+// NDC (a fraction of the half extent): kFreezeFootprintDriftFraction.
+constexpr float kFootprintDriftBand = 0.10f;
+
+// For each offset, a copy of every receiver moved that many metres along the
+// light-space y axis, at the same view depth.
+std::vector<Receiver> AlongLightY(const std::vector<Receiver>& receivers, std::initializer_list<float> offsets)
+{
+    const Vector4 axis = Transpose(ShadowMapRenderFeature::CascadeLightRotation(kLightDir))
+                             .Transform(Vector4{0.0f, 1.0f, 0.0f, 0.0f});
+    std::vector<Receiver> moved;
+    for (const float offset : offsets)
+    {
+        for (const Receiver& r : receivers)
+            moved.push_back(Receiver{r.Position + Vector3{axis.x, axis.y, axis.z} * offset, r.ViewDepth, r.ScreenX});
+    }
+    return moved;
+}
+
+CascadeFrameData FitToMeasurement(ShadowMapRenderFeature& feature, const Rendering::CameraData& cam,
+                                  const ShadowReceiverMeasurement& measured)
+{
+    ShadowMapRenderFeature::SDSMBounds sdsm{};
+    sdsm.nearDepth = measured.NearDepth;
+    sdsm.farDepth = kMaxShadowDistance;
+    sdsm.valid = true;
+    return feature.ComputeCascades(cam, kNear, kFar, kLightDir, &sdsm, 1, nullptr, &measured);
+}
+
+// Metres the served caster footprint of cascade c spans along light-space
+// axis 0 (x) or 1 (y).
+float FootprintSpan(const CascadeFrameData& fd, uint32_t c, uint32_t axis)
+{
+    return (fd.CasterFootprint[c][axis + 2] - fd.CasterFootprint[c][axis]) * fd.OrthoHalfExtent[c];
+}
+
+// Receivers cascade c serves whose light column lies outside its served
+// caster footprint: the cull would drop their casters.
+uint32_t ReceiversOutsideFootprint(const CascadeFrameData& fd, uint32_t c, const std::vector<Receiver>& receivers,
+                                   uint32_t resolution)
+{
+    float lo = 0.0f;
+    float hi = 0.0f;
+    CascadeDepthWindow(fd, c, lo, hi);
+    const Vector4& rect = fd.CasterFootprint[c];
+    const float tolerance = 2.0f / static_cast<float>(resolution);
+    uint32_t outside = 0;
+    for (const Receiver& r : receivers)
+    {
+        if (r.ViewDepth < lo || r.ViewDepth > hi)
+            continue;
+        const Vector4 clip = fd.LightVP[c].Transform(Vector4{r.Position.x, r.Position.y, r.Position.z, 1.0f});
+        const float x = clip.x / clip.w;
+        const float y = clip.y / clip.w;
+        if (x < rect[0] - tolerance || y < rect[1] - tolerance || x > rect[2] + tolerance ||
+            y > rect[3] + tolerance)
+            ++outside;
+    }
+    return outside;
+}
+
+} // namespace
+
+// The first measurement after a scene appears can hold receivers that the
+// settled view does not show. The frozen fit must drop their casters when the
+// receivers shrink and add casters when they grow, also along the shorter
+// side of the footprint, where the extent does not change.
+TEST(CascadeReceiverFit, AFrozenFitFollowsItsCasterFootprintWhenTheReceiversShrinkOrGrow)
+{
+    const Pose pose = RtsPose(Vector3{0.0f, 0.0f, 20.0f});
+    const Rendering::CameraData cam = MakeCamera(pose);
+    constexpr float kWidening = 16.0f;
+    const std::vector<Receiver> settledReceivers = CastReceivers(pose);
+    const std::vector<Receiver> wideReceivers = AlongLightY(settledReceivers, {-kWidening, 0.0f, kWidening});
+    const ShadowReceiverMeasurement settled = Measure(pose, settledReceivers);
+    const ShadowReceiverMeasurement wide = Measure(pose, wideReceivers);
+
+    // Without the freeze each fit culls to this frame's footprint.
+    ShadowMapRenderFeature live;
+    Configure(live);
+    live.SetFitFreezeEnabled(false);
+    const CascadeFrameData settledLive = FitToMeasurement(live, cam, settled);
+    const CascadeFrameData wideLive = FitToMeasurement(live, cam, wide);
+
+    ShadowMapRenderFeature feature;
+    Configure(feature);
+    feature.SetFitFreezeEnabled(true);
+    const uint32_t resolution = feature.GetConfig().Resolution;
+    const CascadeFrameData wideFirst = FitToMeasurement(feature, cam, wide);
+    CascadeFrameData shrunk{};
+    for (uint32_t f = 0; f < 3; ++f)
+        shrunk = FitToMeasurement(feature, cam, settled);
+    const CascadeFrameData grown = FitToMeasurement(feature, cam, wide);
+
+    for (uint32_t c = 1; c < shrunk.NumCascades; ++c)
+    {
+        SCOPED_TRACE(::testing::Message() << "cascade " << c);
+        ASSERT_TRUE(shrunk.CasterFootprintApplies[c]);
+        const float halfExtent = wideFirst.OrthoHalfExtent[c];
+        ASSERT_GT(FootprintSpan(wideLive, c, 1) - FootprintSpan(settledLive, c, 1),
+                  2.0f * kFootprintDriftBand * halfExtent)
+            << "the wide receivers must lie past the drift band on both sides";
+        // The extent holds, so only the footprint test can refit this cascade.
+        EXPECT_EQ(shrunk.OrthoHalfExtent[c], halfExtent);
+        const float tolerance = 1e-3f * halfExtent;
+        for (uint32_t axis = 0; axis < 2; ++axis)
+        {
+            EXPECT_NEAR(FootprintSpan(shrunk, c, axis), FootprintSpan(settledLive, c, axis), tolerance)
+                << "axis " << axis << " after the receivers shrank";
+            EXPECT_NEAR(FootprintSpan(grown, c, axis), FootprintSpan(wideLive, c, axis), tolerance)
+                << "axis " << axis << " after the receivers grew";
+        }
+        EXPECT_EQ(ReceiversOutsideFootprint(shrunk, c, settledReceivers, resolution), 0u);
+        EXPECT_EQ(ReceiversOutsideFootprint(grown, c, wideReceivers, resolution), 0u);
+    }
+}
+
+// A refit redraws the whole cascade. Receivers that widen or move by less than
+// the drift band keep the frozen fit and its footprint on every frame.
+TEST(CascadeReceiverFit, AFrozenFitHoldsWhileItsReceiversBreatheInsideTheDriftBand)
+{
+    const Pose pose = RtsPose(Vector3{0.0f, 0.0f, 20.0f});
+    const Rendering::CameraData cam = MakeCamera(pose);
+    const std::vector<Receiver> settledReceivers = CastReceivers(pose);
+    const ShadowReceiverMeasurement settled = Measure(pose, settledReceivers);
+
+    ShadowMapRenderFeature feature;
+    Configure(feature);
+    feature.SetFitFreezeEnabled(true);
+    const CascadeFrameData first = FitToMeasurement(feature, cam, settled);
+    float smallestHalfExtent = std::numeric_limits<float>::max();
+    for (uint32_t c = 1; c < first.NumCascades; ++c)
+        smallestHalfExtent = std::min(smallestHalfExtent, first.OrthoHalfExtent[c]);
+    const float step = 0.5f * kFootprintDriftBand * smallestHalfExtent;
+    const ShadowReceiverMeasurement breaths[] = {
+        Measure(pose, AlongLightY(settledReceivers, {-step, 0.0f, step})),
+        Measure(pose, AlongLightY(settledReceivers, {step})),
+        Measure(pose, AlongLightY(settledReceivers, {-step})),
+        settled,
+    };
+
+    for (uint32_t f = 0; f < 40; ++f)
+    {
+        const CascadeFrameData fd = FitToMeasurement(feature, cam, breaths[f % 4]);
+        for (uint32_t c = 1; c < fd.NumCascades; ++c)
+        {
+            EXPECT_EQ(0, std::memcmp(fd.LightVP[c].Data(), first.LightVP[c].Data(), 16 * sizeof(float)))
+                << "cascade " << c << " refits at frame " << f;
+            EXPECT_EQ(0, std::memcmp(&fd.CasterFootprint[c], &first.CasterFootprint[c], sizeof(Vector4)))
+                << "cascade " << c << " changes its footprint at frame " << f;
+        }
+    }
+}
+
+// Receivers that leave along light-space x, the longer side of the footprint,
+// also drop their casters from a frozen fit.
+TEST(CascadeReceiverFit, AFrozenFitDropsTheCastersOfReceiversThatLeaveAlongLightX)
+{
+    const Pose pose = RtsPose(Vector3{0.0f, 0.0f, 20.0f});
+    const Rendering::CameraData cam = MakeCamera(pose);
+    const std::vector<Receiver> settledReceivers = CastReceivers(pose);
+    const ShadowReceiverMeasurement settled = Measure(pose, settledReceivers);
+    ShadowMapRenderFeature live;
+    Configure(live);
+    live.SetFitFreezeEnabled(false);
+    const CascadeFrameData settledLive = FitToMeasurement(live, cam, settled);
+    const Vector4 axis = Transpose(ShadowMapRenderFeature::CascadeLightRotation(kLightDir))
+                             .Transform(Vector4{1.0f, 0.0f, 0.0f, 0.0f});
+    for (uint32_t c = 1; c < settledLive.NumCascades; ++c)
+    {
+        SCOPED_TRACE(::testing::Message() << "cascade " << c);
+        // Half a band past the drift band: the extent grows by one snap band at most.
+        const float shift = 1.5f * kFootprintDriftBand * settledLive.OrthoHalfExtent[c];
+        std::vector<Receiver> wideReceivers = settledReceivers;
+        for (const Receiver& r : settledReceivers)
+            wideReceivers.push_back(Receiver{r.Position + Vector3{axis.x, axis.y, axis.z} * shift, r.ViewDepth, r.ScreenX});
+        ShadowMapRenderFeature feature;
+        Configure(feature);
+        feature.SetFitFreezeEnabled(true);
+        const CascadeFrameData wideFirst = FitToMeasurement(feature, cam, Measure(pose, wideReceivers));
+        ASSERT_GT(FootprintSpan(wideFirst, c, 0) - FootprintSpan(settledLive, c, 0),
+                  kFootprintDriftBand * wideFirst.OrthoHalfExtent[c]);
+        const CascadeFrameData shrunk = FitToMeasurement(feature, cam, settled);
+        EXPECT_NEAR(FootprintSpan(shrunk, c, 0), FootprintSpan(settledLive, c, 0), 1e-3f * settledLive.OrthoHalfExtent[c]);
     }
 }

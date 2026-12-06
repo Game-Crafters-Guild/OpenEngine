@@ -1,5 +1,6 @@
 #include "Panels/BuildPanel.h"
 #include "Panels/BuildPanel/ExportRequirementsSection.h"
+#include "Panels/BuildPanel/StatusText.h"
 #include "Editor/Registries/BuildExporterRegistry.h"
 #include "Editor/Settings/BuildFolderDefaults.h"
 #include "Editor/Settings/BuildRenderPipelineSettings.h"
@@ -16,6 +17,7 @@
 #include "Engine/Build/ExportRequirements.h"
 #include "Engine/Build/GameConfig.h"
 #include "Engine/Build/PlayerBuildConfig.h"
+#include "FarRepresentation/FarRepresentationEditorService.h"
 #include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
 #include "Platform/Shell.h"
@@ -143,6 +145,7 @@ BuildPanel::~BuildPanel()
     // destructor blocks the main thread, so a plain wait would never return.
     if (m_Pipeline)
         m_Pipeline->RequestCancel();
+    CancelFarFormPreparation();
     if (m_BuildJob.IsValid())
         m_BuildJob.Wait();
 }
@@ -367,9 +370,11 @@ void BuildPanel::BuildUI()
     m_RequirementsSection = requirements.get();
     container->AddChild(std::move(requirements));
 
-    // Build status label
+    // Build status: the stylesheet keeps the line to one line with an ellipsis, and SetStatusText puts
+    // the whole message in its hover text.
     {
         auto statusLabel = std::make_unique<Label>();
+        statusLabel->SetId("build-panel-status");
         statusLabel->AddClass("build-panel-status-label");
         m_StatusLabel = statusLabel.get();
         container->AddChild(std::move(statusLabel));
@@ -841,27 +846,20 @@ static std::string LoadBuildIconForPlatform(const std::string& platformName)
     return iconPath;
 }
 
-// The refusal of a build with no scene: the list the platform reads, and a startup scene that is gone.
-static std::string DescribeMissingBuildScene(const std::string& platformName)
+// The refusal of a build with no scene, from the list the platform reads and the project's startup scene setting.
+static std::string RefuseBuildWithoutScene(const std::string& platformName)
 {
     const std::string sceneList = Editor::LoadBuildPlatformUseGlobalScenes(platformName)
                                       ? std::string("the Global scene list")
                                       : "the " + BuildPlatformDisplayName(platformName) + " scene list";
-    std::string message = "No scene to build. In Settings > Build, drop a scene on " + sceneList + ".";
     const auto& root = EngineCore::GetInstance().GetWorkspaceRoot();
     Editor::SettingsStore prefs = root.empty() ? Editor::OpenEditorPreferences() : Editor::OpenProjectSettings(root);
     std::string err;
     prefs.Load(&err);
     // LoadEffectiveBuildScenes logs the nested-key instruction on the same click, so this path puts it in the message only.
     const std::string nestedFix = Editor::DescribeNestedProjectStartupScene(prefs);
-    if (!nestedFix.empty())
-        return message + " " + nestedFix + ".";
-    const std::string startupScene = Editor::ReadProjectStartupScene(prefs);
-    if (!startupScene.empty())
-        message += " The project's startup scene '" + startupScene +
-                   "' is not a scene file in the Assets folder: correct " + Editor::kProjectStartupSceneKey +
-                   " in .Editor/ProjectSettings.json.";
-    return message;
+    return Editor::DescribeMissingBuildScene(sceneList, nestedFix,
+                                             nestedFix.empty() ? Editor::ReadProjectStartupScene(prefs) : std::string());
 }
 
 static bool RelativePathStartsWithParentTraversal(const std::filesystem::path& rel)
@@ -950,7 +948,7 @@ BuildSettings BuildPanel::GatherBuildSettings()
         if (plat.Enabled)
         {
             settings.platformName = plat.Name;
-            settings.scenes = Editor::LoadEffectiveBuildScenes(plat.Name);
+            settings.scenes = Editor::LoadEffectiveBuildScenes(plat.Name, wsRoot, engine.IsWorkspaceRootFallback());
             break;
         }
     }
@@ -958,7 +956,8 @@ BuildSettings BuildPanel::GatherBuildSettings()
     {
         // Fallback to first platform if none enabled.
         settings.platformName = m_Platforms[0].Name;
-        settings.scenes = Editor::LoadEffectiveBuildScenes(settings.platformName);
+        settings.scenes =
+            Editor::LoadEffectiveBuildScenes(settings.platformName, wsRoot, engine.IsWorkspaceRootFallback());
     }
 
     settings.applicationIconPath = LoadBuildIconForPlatform(settings.platformName);
@@ -986,82 +985,11 @@ BuildSettings BuildPanel::GatherBuildSettings()
     settings.editorSDKPath = ApplicationPaths::GetExecutableDirectory() / "SDK";
     settings.runtimeDepsPath = ApplicationPaths::GetExecutableDirectory();
 
-    // Player config derived from project settings.
+    // The game config the export ships: the project's settings, then the scene and pipeline this build ships.
     GameConfig& cfg = settings.playerConfig;
-    // Game name: the "build.gameName" project setting, else the project folder name,
-    // else a default. Drives the bundle/exe name, bundle identifier, and game.config.
-    {
-        std::string gameName;
-        auto prefs = wsRoot.empty() ? Editor::OpenEditorPreferences() : Editor::OpenProjectSettings(wsRoot);
-        std::string err;
-        prefs.Load(&err);
-        prefs.TryGetString("build.gameName", gameName);
-        if (gameName.empty() && !wsRoot.empty())
-            gameName = wsRoot.filename().string();
-        if (gameName.empty())
-            gameName = "My Game";
-        cfg.gameName = gameName;
-    }
+    cfg = LoadProjectGameConfig(wsRoot);
     cfg.startupScene = settings.scenes.empty() ? "" : settings.scenes[0];
     cfg.renderPipeline = settings.renderPipelinePath;
-    cfg.windowWidth = 1920;
-    cfg.windowHeight = 1080;
-    cfg.windowMode = LoadBuildPlayerWindowMode();
-    cfg.vsync = true;
-    {
-        auto prefs = wsRoot.empty() ? Editor::OpenEditorPreferences() : Editor::OpenProjectSettings(wsRoot);
-        std::string err;
-        (void)prefs.Load(&err);
-        const auto& rootJson = prefs.Json();
-        if (rootJson.is_object())
-        {
-            const auto itRendering = rootJson.find("rendering");
-            if (itRendering != rootJson.end() && itRendering->is_object())
-            {
-                const auto itHdr = itRendering->find("hdr");
-                if (itHdr != itRendering->end() && itHdr->is_object())
-                {
-                    const auto& hdr = *itHdr;
-                    if (hdr.contains("enabled") && hdr["enabled"].is_boolean())
-                        cfg.hdrEnabled = hdr["enabled"].get<bool>();
-                    if (hdr.contains("mode") && hdr["mode"].is_string())
-                        cfg.hdrMode = Rendering::HdrOutputModeFromString(hdr["mode"].get<std::string>());
-                    if (hdr.contains("swapchainBitDepth"))
-                    {
-                        if (hdr["swapchainBitDepth"].is_number_integer() && hdr["swapchainBitDepth"].get<int>() == 16)
-                            cfg.hdrSwapchainBitDepth = Rendering::HdrSwapchainBitDepth::Float16;
-                        else if (hdr["swapchainBitDepth"].is_string())
-                        {
-                            std::string bitDepth = ToLowerAscii(hdr["swapchainBitDepth"].get<std::string>());
-                            bitDepth.erase(std::remove_if(bitDepth.begin(), bitDepth.end(), [](char c) {
-                                return c == '-' || c == '_' || c == ' ';
-                            }), bitDepth.end());
-                            cfg.hdrSwapchainBitDepth = (bitDepth == "16" || bitDepth == "float16" || bitDepth == "fp16" || bitDepth == "rgba16f")
-                                                           ? Rendering::HdrSwapchainBitDepth::Float16
-                                                           : Rendering::HdrSwapchainBitDepth::Bit10;
-                        }
-                        else
-                            cfg.hdrSwapchainBitDepth = Rendering::HdrSwapchainBitDepth::Bit10;
-                    }
-                    if (hdr.contains("targetDisplay") && hdr["targetDisplay"].is_number_integer())
-                        cfg.hdrTargetDisplay = hdr["targetDisplay"].get<int>();
-                    if (hdr.contains("metadata") && hdr["metadata"].is_object())
-                    {
-                        const auto& metadata = hdr["metadata"];
-                        auto readFloat = [&](const char* key, float& outValue) {
-                            if (metadata.contains(key) && metadata[key].is_number())
-                                outValue = metadata[key].get<float>();
-                        };
-                        readFloat("maxMasteringLuminance", cfg.hdrStaticMetadata.maxMasteringLuminance);
-                        readFloat("minMasteringLuminance", cfg.hdrStaticMetadata.minMasteringLuminance);
-                        readFloat("maxContentLightLevel", cfg.hdrStaticMetadata.maxContentLightLevel);
-                        readFloat("maxFrameAverageLightLevel", cfg.hdrStaticMetadata.maxFrameAverageLightLevel);
-                        readFloat("paperWhiteNits", cfg.hdrStaticMetadata.paperWhiteNits);
-                    }
-                }
-            }
-        }
-    }
 
     // The executable owns custom application sources only. Gameplay native
     // sources elsewhere in Assets are built and staged as the user module.
@@ -1141,14 +1069,22 @@ BuildSettings BuildPanel::GatherBuildSettings()
     return settings;
 }
 
-void BuildPanel::OnBuildClicked()
+void BuildPanel::SetStatusText(const std::string& text)
+{
+    if (!m_StatusLabel)
+        return;
+    m_StatusLabel->SetText(text);
+    m_StatusLabel->SetTooltip(text);
+}
+
+std::string BuildPanel::OnBuildClicked()
 {
     // Atomically check-and-set to prevent race on rapid double-clicks.
     bool expected = false;
     if (!m_BuildRunning.compare_exchange_strong(expected, true))
     {
         Logger::Log::Warning("Build: A build is already in progress");
-        return;
+        return "A build is already running. Wait for it to end, or cancel it.";
     }
     {
         std::lock_guard<std::mutex> lock(m_ProgressMutex);
@@ -1175,12 +1111,15 @@ void BuildPanel::OnBuildClicked()
                                                                          : settings.outputDirectory;
     }
 
-    if (settings.scenes.empty())
+    // The panel refuses a build with no scene, and a build while the project's startup scan runs.
+    const std::string message =
+        settings.scenes.empty()
+            ? RefuseBuildWithoutScene(settings.platformName)
+            : Editor::DescribeStartupScanRefusal(EngineCore::GetInstance().GetAssetManager().GetRegistry());
+    if (!message.empty())
     {
-        const std::string message = DescribeMissingBuildScene(settings.platformName);
         Logger::Log::Error("Build: {}", message);
-        if (m_StatusLabel)
-            m_StatusLabel->SetText(message);
+        SetStatusText(message);
         {
             std::lock_guard<std::mutex> lock(m_ProgressMutex);
             m_LatestProgress.currentStage = BuildProgress::Stage::Failed;
@@ -1188,7 +1127,7 @@ void BuildPanel::OnBuildClicked()
             m_LatestProgress.errors.push_back(message);
             m_BuildRunning.store(false);
         }
-        return;
+        return message;
     }
 
     Logger::Log::Info("Build: Starting build for platform '{}' ({} scene(s))",
@@ -1230,6 +1169,46 @@ void BuildPanel::OnBuildClicked()
 
     m_Pipeline = std::make_unique<BuildPipeline>(EngineCore::GetInstance().GetNativeScriptManager());
 
+    // The impostors of the built scenes bake over editor frames, so the export starts once each baked or failed. An
+    // export that does not run BuildPipeline::Execute packs no impostor, so it bakes none and does not wait.
+    Editor::FarRepresentationEditorService* farForms = Editor::FarRepresentationEditorService::Find();
+    if (farForms && (!hasExporter || exporter.RunsBuildPipeline))
+    {
+        m_PreparingFarForms = true;
+        Vector<std::string> scenes(settings.scenes.begin(), settings.scenes.end());
+        farForms->PrepareBuild(
+            std::move(scenes), [this](const std::string& status) { ReportFarFormPreparation(status); },
+            [this, settings = std::move(settings), exporter = std::move(exporter),
+             hasExporter](Vector<FarFormBuildInput> baked) mutable
+            {
+                m_PreparingFarForms = false;
+                settings.farForms.assign(std::make_move_iterator(baked.begin()), std::make_move_iterator(baked.end()));
+                SubmitExport(std::move(settings), std::move(exporter), hasExporter);
+            });
+        return {};
+    }
+    SubmitExport(std::move(settings), std::move(exporter), hasExporter);
+    return {};
+}
+
+void BuildPanel::ReportFarFormPreparation(const std::string& status)
+{
+    BuildProgress progress;
+    progress.currentStage = BuildProgress::Stage::PreparingProject;
+    progress.statusMessage = status;
+    OnBuildProgress(progress);
+}
+
+void BuildPanel::CancelFarFormPreparation()
+{
+    if (!std::exchange(m_PreparingFarForms, false))
+        return;
+    if (Editor::FarRepresentationEditorService* farForms = Editor::FarRepresentationEditorService::Find())
+        farForms->CancelBuildPreparation();
+}
+
+void BuildPanel::SubmitExport(BuildSettings settings, Editor::BuildExporterDescriptor exporter, bool hasExporter)
+{
     if (!m_ExportChannel)
         m_ExportChannel = std::make_unique<JobSystem::JobChannel>(
             EngineCore::GetInstance().GetJobSystem(), JobSystem::JobChannelDesc{.Name = "Game export", .MaxRunning = 1});
@@ -1264,10 +1243,12 @@ void BuildPanel::OnBuildClicked()
         // triggered headless/via IPC still lands its diagnostics in the log
         // when the panel is closed and its posted actions are dropped.
         std::vector<std::string> buildWarnings, buildErrors;
+        std::string failedBuildText;
         {
             std::lock_guard<std::mutex> lock(m_ProgressMutex);
             buildWarnings = m_LatestProgress.warnings;
             buildErrors = m_LatestProgress.errors;
+            failedBuildText = Editor::DescribeFailedBuild(m_LatestProgress);
         }
         for (const auto& w : buildWarnings)
             Logger::Log::Warning("Build: {}", w);
@@ -1282,8 +1263,8 @@ void BuildPanel::OnBuildClicked()
 
         // Post UI update back to main thread (panel-only cosmetics; dropped
         // harmlessly if the panel closed mid-build).
-        this->PostAction([this, ok, cancelled,
-                          warningCount = buildWarnings.size()]() {
+        this->PostAction([this, ok, cancelled, warningCount = buildWarnings.size(),
+                          failedBuildText = std::move(failedBuildText)]() {
             UpdateBuildButtonState();
             UpdateRunningBuildDurations();
 
@@ -1299,18 +1280,12 @@ void BuildPanel::OnBuildClicked()
             }
             RebuildRows();
 
-            if (m_StatusLabel)
-            {
-                if (cancelled)
-                    m_StatusLabel->SetText("Build cancelled.");
-                else if (ok)
-                    m_StatusLabel->SetText(warningCount == 0
-                                               ? "Build complete!"
-                                               : ("Build complete with " +
-                                                  std::to_string(warningCount) + " warning(s) — see log."));
-                else
-                    m_StatusLabel->SetText("Build failed. Check log for details.");
-            }
+            if (cancelled)
+                SetStatusText("Build canceled.");
+            else if (ok)
+                SetStatusText(Editor::DescribeCompletedBuild(warningCount));
+            else
+                SetStatusText(failedBuildText);
         });
     });
 }
@@ -1345,9 +1320,7 @@ void BuildPanel::OnBuildProgress(const BuildProgress& progress)
         }
         RebuildRows();
 
-        // Update status label.
-        if (m_StatusLabel)
-            m_StatusLabel->SetText(p.statusMessage);
+        SetStatusText(p.statusMessage);
     });
 }
 
@@ -1398,9 +1371,9 @@ void BuildPanel::TriggerBuild()
     PostAction([this]() { OnBuildClicked(); });
 }
 
-void BuildPanel::TriggerBuildImmediate()
+std::string BuildPanel::TriggerBuildImmediate()
 {
-    OnBuildClicked();
+    return OnBuildClicked();
 }
 
 bool BuildPanel::SetOnlyEnabledPlatform(const std::string& platformName)
@@ -1438,10 +1411,26 @@ void BuildPanel::OnCancelClicked()
     if (m_Pipeline)
         m_Pipeline->RequestCancel();
 
-    PostAction([this]() {
-        if (m_StatusLabel)
-            m_StatusLabel->SetText("Cancelling build...");
-    });
+    // No export job runs while the impostors bake, so the build ends here.
+    if (m_PreparingFarForms)
+    {
+        CancelFarFormPreparation();
+        {
+            std::lock_guard<std::mutex> lock(m_ProgressMutex);
+            m_LatestProgress.cancelled = true;
+            m_BuildSucceeded = false;
+            m_BuildRunning.store(false);
+        }
+        Logger::Log::Info("Build: Cancelled by user");
+        for (auto& plat : m_Platforms)
+            plat.BuildRunning = false;
+        RebuildRows();
+        UpdateBuildButtonState();
+        SetStatusText("Build canceled.");
+        return;
+    }
+
+    PostAction([this]() { SetStatusText("Canceling build..."); });
 }
 
 void BuildPanel::UpdateBuildButtonState()
@@ -1452,43 +1441,6 @@ void BuildPanel::UpdateBuildButtonState()
         m_BuildButton->SetText("Cancel");
     else
         m_BuildButton->SetText("Build");
-}
-
-namespace
-{
-constexpr const char* kBuildPlayerWindowModePrefKey = "build.player.windowMode";
-
-Editor::SettingsStore OpenBuildPlayerSettingsStore()
-{
-    const auto& root = EngineCore::GetInstance().GetWorkspaceRoot();
-    if (!root.empty())
-        return Editor::OpenProjectSettings(root);
-    return Editor::OpenEditorPreferences();
-}
-} // namespace
-
-WindowMode LoadBuildPlayerWindowMode()
-{
-    std::string storedMode;
-    auto prefs = OpenBuildPlayerSettingsStore();
-    std::string err;
-    prefs.Load(&err);
-    if (!prefs.TryGetString(kBuildPlayerWindowModePrefKey, storedMode) || storedMode.empty())
-        return WindowMode::Windowed;
-
-    WindowMode parsed = WindowMode::Windowed;
-    if (TryParseWindowMode(storedMode, parsed))
-        return parsed;
-    return WindowMode::Windowed;
-}
-
-void SaveBuildPlayerWindowMode(WindowMode mode)
-{
-    auto prefs = OpenBuildPlayerSettingsStore();
-    std::string err;
-    prefs.Load(&err);
-    prefs.SetString(kBuildPlayerWindowModePrefKey, WindowModeToString(mode));
-    prefs.Save(&err);
 }
 
 } // namespace GameEngine

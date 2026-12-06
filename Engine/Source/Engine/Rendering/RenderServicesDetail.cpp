@@ -226,6 +226,7 @@ Rendering::SamplerPreset SamplerPresetFromMaterialFilter(MaterialTextureFilter f
     {
     case MaterialTextureFilter::Point:    return Rendering::SamplerPreset::PointRepeat;
     case MaterialTextureFilter::Bilinear: return Rendering::SamplerPreset::BilinearRepeat;
+    case MaterialTextureFilter::TrilinearIsotropic: return Rendering::SamplerPreset::LinearRepeatIsotropic;
     case MaterialTextureFilter::Trilinear:
     default:                              return Rendering::SamplerPreset::LinearRepeat;
     }
@@ -244,6 +245,8 @@ AreaShadowFrameInfo BuildAreaShadowFrameInfo(std::span<const ExtractedLight> lig
         {
             continue;
         }
+        if (clusterableIndex >= kMaxClusteredLights)
+            break;
 
         if (light.type == Components::LightType::Area &&
             light.castsLight != 0 &&
@@ -259,6 +262,8 @@ AreaShadowFrameInfo BuildAreaShadowFrameInfo(std::span<const ExtractedLight> lig
     if (!shadowLight)
         return out;
 
+    // The world matrices below hold the fp32 world eye. Every relative reader rebuilds the
+    // translation from the exact position (ComputeRebasedLightVP, SetCameraEye).
     const Mathematics::Vector3 pos = shadowLight->positionWS - Mathematics::WorldPosition{};
     Mathematics::Vector3 dir{
         shadowLight->directionWS[0],
@@ -331,6 +336,8 @@ SpotShadowFrameInfo BuildSpotShadowFrameInfo(std::span<const ExtractedLight> lig
         {
             continue;
         }
+        if (clusterableIndex >= kMaxClusteredLights)
+            break;
 
         if (light.type == Components::LightType::Spot &&
             light.castsLight != 0 &&
@@ -346,6 +353,8 @@ SpotShadowFrameInfo BuildSpotShadowFrameInfo(std::span<const ExtractedLight> lig
     if (!shadowLight)
         return out;
 
+    // The world matrices below hold the fp32 world eye. Every relative reader rebuilds the
+    // translation from the exact position (ComputeRebasedLightVP, SetCameraEye).
     const Mathematics::Vector3 pos = shadowLight->positionWS - Mathematics::WorldPosition{};
     Mathematics::Vector3 dir{
         shadowLight->directionWS[0],
@@ -389,6 +398,8 @@ void PopulatePointShadowGeometry(PointShadowFrameInfo& out, const Mathematics::W
     out.packedLightIndex = packedLightIndex;
     out.resolutionTier = tier;
 
+    // The world matrices below hold the fp32 world eye. Every relative reader rebuilds the
+    // translation from the exact position (ComputeRebasedLightVP, SetCameraEye).
     const Mathematics::Vector3 pos = positionWS - Mathematics::WorldPosition{};
     const float range = std::max(rawRange, kPointShadowNearPlane + 0.1f);
 
@@ -399,9 +410,11 @@ void PopulatePointShadowGeometry(PointShadowFrameInfo& out, const Mathematics::W
     // frustum downstream — never tightened to the camera.
     if (cull)
     {
-        if (!PointShadowLightVisible(pos, range, *cull))
+        const Mathematics::Vector3 cullPosition =
+            positionWS - Mathematics::WorldPosition::FromSector(cull->OriginSector, Mathematics::Vector3{});
+        if (!PointShadowLightVisible(cullPosition, range, *cull))
             return; // out.valid == false: no passes, light stays lit/unshadowed
-        out.faceMask = ComputePointShadowFaceMask(pos, range, *cull);
+        out.faceMask = ComputePointShadowFaceMask(cullPosition, range, *cull);
         if ((out.faceMask & kPointShadowAllFaces) == 0u)
             return; // every face culled -> no passes
     }
@@ -438,16 +451,14 @@ void PopulatePointShadowGeometry(PointShadowFrameInfo& out, const Mathematics::W
 }
 
 float PointShadowScreenCoverageRadiusPx(const ::GameEngine::Rendering::CameraData& camData,
-                                        const Mathematics::Vector3& lightPositionWS, float range)
+                                        const Mathematics::WorldPosition& lightPosition, float range)
 {
-    // Project the sphere's angular radius (range / distance) to NDC via the
-    // projection's vertical focal (proj m11 = cot(fovY/2) for perspective), then
-    // scale to a reference screen half-height so the planner's pixel thresholds
-    // are viewport-agnostic. Camera INSIDE the sphere => a very large coverage.
+    // The angular radius (range / distance, both points relative to the camera's render origin sector)
+    // times the vertical focal (proj m11), scaled to a reference half-height so the planner's pixel
+    // thresholds do not depend on the viewport. A camera inside the sphere gets a very large coverage.
     constexpr float kReferenceScreenHalfHeightPx = 540.0f; // half a 1080p view
-    const Mathematics::Vector3 camPos{camData.cameraPos.x, camData.cameraPos.y,
-                                      camData.cameraPos.z};
-    const float dist = std::max((lightPositionWS - camPos).Length(), 1e-3f);
+    const Mathematics::Vector3 light = ViewRelativePoint(camData, lightPosition);
+    const float dist = std::max((light - CameraEyeRelativeToOrigin(camData)).Length(), 1e-3f);
     const float focalY = std::fabs(camData.proj[1][1]);
     return (focalY * range / dist) * kReferenceScreenHalfHeightPx;
 }
@@ -460,25 +471,29 @@ std::optional<PointShadowCameraCull> MakePointShadowCullInputs(
     if (camData.proj[0][0] == 0.0f && camData.proj[1][1] == 0.0f)
         return std::nullopt;
 
+    // The camera relative to its render origin sector: viewRel in place of view. In sector
+    // (0,0,0) viewRel is a bit copy of view, so the inputs are the world inputs.
+    ::GameEngine::Rendering::CameraData relative = camData;
+    relative.view = camData.viewRel;
     const ::GameEngine::Rendering::CameraDerivedData cam =
-        ::GameEngine::Rendering::DeriveCameraData(camData, ranges);
+        ::GameEngine::Rendering::DeriveCameraData(relative, ranges);
 
     PointShadowCameraCull out{};
-    out.CameraPosition = cam.Position;
+    out.OriginSector = CameraRenderOriginSector(camData);
+    out.CameraPosition = CameraEyeRelativeToOrigin(camData);
     ::GameEngine::Rendering::ExtractFrustumPlanes(cam.ViewProjMatrix, out.FrustumPlanes.data());
 
-    // Reverse-Z NDC corners (z = 1 near, z = 0 far), back-projected to world.
+    // Reverse-Z NDC corners (z = 1 near, z = 0 far), back-projected to the relative frame.
     const Mathematics::Matrix4x4 invViewProj = Mathematics::Inverse(cam.ViewProjMatrix);
-    static constexpr float kNdc[8][4] = {
-        {-1, -1, 1, 1}, {1, -1, 1, 1}, {1, 1, 1, 1}, {-1, 1, 1, 1}, // near
-        {-1, -1, 0, 1}, {1, -1, 0, 1}, {1, 1, 0, 1}, {-1, 1, 0, 1}, // far
-    };
-    for (int i = 0; i < 8; ++i)
+    static const std::array<Mathematics::Vector4, 8> kNdcCorners = {{
+        {-1.0f, -1.0f, 1.0f, 1.0f}, {1.0f, -1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {-1.0f, 1.0f, 1.0f, 1.0f}, // near
+        {-1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, -1.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f, 1.0f}, {-1.0f, 1.0f, 0.0f, 1.0f}, // far
+    }};
+    for (size_t corner = 0; corner < kNdcCorners.size(); ++corner)
     {
-        const Mathematics::Vector4 ws =
-            invViewProj.Transform(Mathematics::Vector4{kNdc[i][0], kNdc[i][1], kNdc[i][2], kNdc[i][3]});
+        const Mathematics::Vector4 ws = invViewProj.Transform(kNdcCorners[corner]);
         const float invW = (ws.w != 0.0f) ? 1.0f / ws.w : 0.0f;
-        out.FrustumCorners[i] = Mathematics::Vector3{ws.x * invW, ws.y * invW, ws.z * invW};
+        out.FrustumCorners[corner] = Mathematics::Vector3{ws.x * invW, ws.y * invW, ws.z * invW};
     }
     return out;
 }

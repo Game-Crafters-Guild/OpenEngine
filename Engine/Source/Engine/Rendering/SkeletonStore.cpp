@@ -21,47 +21,49 @@ uint32 SkeletonStore::CreateSkeleton(uint32 boneCount) {
     data.Parent.resize(boneCount, -1);
     data.BindPose.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
     data.InverseBind.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
-    m_Skeletons.emplace_back(std::move(data));
-    m_SkeletonCount.store(m_Skeletons.size(), std::memory_order_release);
-    return static_cast<uint32>(m_Skeletons.size());
+    m_Skeletons.EmplaceBack(std::move(data));
+    return static_cast<uint32>(m_Skeletons.Size());
 }
 
-// Lock-free readers — safe during system updates.
-// Atomic loads on the size counters pair with release-stores in writers.
+// Lock-free readers: safe on any thread beside a create. GrowOnlyVector::At is null past the last
+// append and otherwise names a fully constructed entry. Id 0 names nothing.
 
 SkeletonData* SkeletonStore::Get(uint32 skeletonId) {
-    if (skeletonId == 0) return nullptr;
-    size_t idx = static_cast<size_t>(skeletonId - 1);
-    if (idx >= m_SkeletonCount.load(std::memory_order_acquire)) return nullptr;
-    return &m_Skeletons[idx];
+    SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
+    return entry ? &entry->Data : nullptr;
 }
 
 const SkeletonData* SkeletonStore::Get(uint32 skeletonId) const {
-    if (skeletonId == 0) return nullptr;
-    size_t idx = static_cast<size_t>(skeletonId - 1);
-    if (idx >= m_SkeletonCount.load(std::memory_order_acquire)) return nullptr;
-    return &m_Skeletons[idx];
+    const SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
+    return entry ? &entry->Data : nullptr;
+}
+
+uint64 SkeletonStore::GetSkeletonWriteStamp(uint32 skeletonId) const {
+    const SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
+    return entry ? entry->WriteStamp.load(std::memory_order_acquire) : 0;
 }
 
 uint32 SkeletonStore::GetCount() const {
-    return static_cast<uint32>(m_SkeletonCount.load(std::memory_order_acquire));
+    return static_cast<uint32>(m_Skeletons.Size());
 }
 
 void SkeletonStore::EnsureSizes(uint32 skeletonId, uint32 boneCount) {
     std::lock_guard lock(m_WriteMutex);
-    if (skeletonId == 0) return;
-    size_t idx = static_cast<size_t>(skeletonId - 1);
-    if (idx >= m_Skeletons.size()) return;
-    auto* sk = &m_Skeletons[idx];
-    if (sk->BoneCount != boneCount) {
-        sk->BoneCount = boneCount;
-        sk->Parent.resize(boneCount, -1);
-        sk->BindPose.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
-        sk->InverseBind.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
+    SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
+    if (entry == nullptr) return;
+    SkeletonData& sk = entry->Data;
+    if (sk.BoneCount != boneCount) {
+        sk.BoneCount = boneCount;
+        sk.Parent.resize(boneCount, -1);
+        sk.BindPose.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
+        sk.InverseBind.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
+        entry->WriteStamp.fetch_add(1, std::memory_order_release);
     }
 }
 
-void SkeletonStore::JointCountsWritten() {
+void SkeletonStore::SkeletonWritten(uint32 skeletonId) {
+    if (SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1)))
+        entry->WriteStamp.fetch_add(1, std::memory_order_release);
     m_PaletteBonesEpoch.fetch_add(1, std::memory_order_release);
 }
 
@@ -85,42 +87,35 @@ uint32 SkeletonStore::CreateRuntime(uint32 skeletonId)
 {
     std::lock_guard lock(m_WriteMutex);
 
-    if (skeletonId == 0) return 0;
-    size_t skelIdx = static_cast<size_t>(skeletonId - 1);
-    if (skelIdx >= m_Skeletons.size()) return 0;
-    auto* skel = &m_Skeletons[skelIdx];
+    const SkeletonData* skel = Get(skeletonId);
+    if (skel == nullptr) return 0;
 
     const uint64 generation = m_RuntimeCreateEpoch.fetch_add(1, std::memory_order_relaxed) + 1;
     m_PaletteBonesEpoch.fetch_add(1, std::memory_order_release);
 
     const uint32 jointCount = (skel->SkinJointCount > 0) ? skel->SkinJointCount : skel->BoneCount;
 
-    // Reuse a freed slot if available.
-    if (!m_FreeRuntimeIds.empty())
+    // A freed slot or a new one. Either is free (SkeletonId 0) until the release-store below.
+    uint32 runtimeId = 0;
+    if (m_FreeRuntimeIds.empty())
     {
-        uint32 reusedId = m_FreeRuntimeIds.back();
-        auto& entry = m_Runtimes[static_cast<size_t>(reusedId - 1)];
-        if (jointCount > 0)
-            InitIdentityPalette(entry.State, jointCount);
-        entry.State.Source = {};
-        entry.Generation = generation;
-        m_FreeRuntimeIds.pop_back();
-        entry.RefCount.store(1, std::memory_order_relaxed);
-        // Publish SkeletonId AFTER state is initialized so readers see valid data.
-        entry.SkeletonId.store(skeletonId, std::memory_order_release);
-        return reusedId;
+        m_Runtimes.EmplaceBack();
+        runtimeId = static_cast<uint32>(m_Runtimes.Size()); // 1-based
     }
-
-    RuntimeEntry entry{};
-    entry.Generation = generation;
-    entry.SkeletonId.store(skeletonId, std::memory_order_relaxed); // not yet visible to readers
-    entry.RefCount.store(1, std::memory_order_relaxed);
+    else
+    {
+        runtimeId = m_FreeRuntimeIds.back();
+        m_FreeRuntimeIds.pop_back();
+    }
+    auto& entry = *m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
     if (jointCount > 0)
         InitIdentityPalette(entry.State, jointCount);
-
-    m_Runtimes.emplace_back(std::move(entry));
-    m_RuntimeCount.store(m_Runtimes.size(), std::memory_order_release);
-    return static_cast<uint32>(m_Runtimes.size()); // 1-based
+    entry.State.Source = {};
+    entry.Generation.store(generation, std::memory_order_release);
+    entry.RefCount.store(1, std::memory_order_relaxed);
+    // Publish SkeletonId AFTER state is initialized so readers see valid data.
+    entry.SkeletonId.store(skeletonId, std::memory_order_release);
+    return runtimeId;
 }
 
 // Lock-free runtime readers.
@@ -128,32 +123,29 @@ uint32 SkeletonStore::CreateRuntime(uint32 skeletonId)
 SkeletonRuntimeState* SkeletonStore::GetRuntime(uint32 runtimeId)
 {
     if (runtimeId == 0) return nullptr;
-    const size_t idx = static_cast<size_t>(runtimeId - 1);
-    if (idx >= m_RuntimeCount.load(std::memory_order_acquire)) return nullptr;
-    if (m_Runtimes[idx].SkeletonId.load(std::memory_order_acquire) == 0) return nullptr; // freed
-    return &m_Runtimes[idx].State;
+    auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    if (entry == nullptr || entry->SkeletonId.load(std::memory_order_acquire) == 0) return nullptr; // none or freed
+    return &entry->State;
 }
 
 const SkeletonRuntimeState* SkeletonStore::GetRuntime(uint32 runtimeId) const
 {
     if (runtimeId == 0) return nullptr;
-    const size_t idx = static_cast<size_t>(runtimeId - 1);
-    if (idx >= m_RuntimeCount.load(std::memory_order_acquire)) return nullptr;
-    if (m_Runtimes[idx].SkeletonId.load(std::memory_order_acquire) == 0) return nullptr; // freed
-    return &m_Runtimes[idx].State;
+    const auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    if (entry == nullptr || entry->SkeletonId.load(std::memory_order_acquire) == 0) return nullptr; // none or freed
+    return &entry->State;
 }
 
 uint32 SkeletonStore::GetRuntimeSkeletonId(uint32 runtimeId) const
 {
     if (runtimeId == 0) return 0;
-    const size_t idx = static_cast<size_t>(runtimeId - 1);
-    if (idx >= m_RuntimeCount.load(std::memory_order_acquire)) return 0;
-    return m_Runtimes[idx].SkeletonId.load(std::memory_order_acquire);
+    const auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    return entry == nullptr ? 0 : entry->SkeletonId.load(std::memory_order_acquire);
 }
 
 size_t SkeletonStore::GetRuntimeHighWaterMark() const
 {
-    return m_RuntimeCount.load(std::memory_order_acquire);
+    return m_Runtimes.Size();
 }
 
 size_t SkeletonStore::GetLivePaletteBoneCount()
@@ -163,10 +155,10 @@ size_t SkeletonStore::GetLivePaletteBoneCount()
     if (epoch == m_SummedPaletteBonesEpoch)
         return m_SummedPaletteBones;
     size_t bones = 0;
-    const size_t count = m_RuntimeCount.load(std::memory_order_acquire);
+    const size_t count = m_Runtimes.Size();
     for (size_t i = 0; i < count; ++i)
     {
-        const SkeletonData* skeleton = Get(m_Runtimes[i].SkeletonId.load(std::memory_order_acquire));
+        const SkeletonData* skeleton = Get(m_Runtimes.At(i)->SkeletonId.load(std::memory_order_acquire));
         if (skeleton)
             bones += (skeleton->SkinJointCount > 0) ? skeleton->SkinJointCount : skeleton->BoneCount;
     }
@@ -178,80 +170,95 @@ size_t SkeletonStore::GetLivePaletteBoneCount()
 uint32 SkeletonStore::GetRuntimeRefCount(uint32 runtimeId) const
 {
     if (runtimeId == 0) return 0;
-    const size_t idx = static_cast<size_t>(runtimeId - 1);
-    if (idx >= m_RuntimeCount.load(std::memory_order_acquire)) return 0;
-    if (m_Runtimes[idx].SkeletonId.load(std::memory_order_acquire) == 0) return 0;
-    return m_Runtimes[idx].RefCount.load(std::memory_order_acquire);
+    const auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    if (entry == nullptr || entry->SkeletonId.load(std::memory_order_acquire) == 0) return 0;
+    return entry->RefCount.load(std::memory_order_acquire);
 }
 
 uint64 SkeletonStore::GetRuntimeGeneration(uint32 runtimeId) const
 {
     if (runtimeId == 0) return 0;
-    const size_t idx = static_cast<size_t>(runtimeId - 1);
-    if (idx >= m_RuntimeCount.load(std::memory_order_acquire)) return 0;
-    if (m_Runtimes[idx].SkeletonId.load(std::memory_order_acquire) == 0) return 0;
-    return m_Runtimes[idx].Generation;
+    const auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    if (entry == nullptr || entry->SkeletonId.load(std::memory_order_acquire) == 0) return 0;
+    return entry->Generation.load(std::memory_order_acquire);
 }
 
 bool SkeletonStore::RetainRuntime(uint32 runtimeId)
 {
     std::lock_guard lock(m_WriteMutex);
     if (runtimeId == 0) return false;
-    const size_t idx = static_cast<size_t>(runtimeId - 1);
-    if (idx >= m_Runtimes.size()) return false;
+    auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    if (entry == nullptr || entry->SkeletonId.load(std::memory_order_relaxed) == 0) return false; // none or free slot
 
-    auto& entry = m_Runtimes[idx];
-    if (entry.SkeletonId.load(std::memory_order_relaxed) == 0) return false; // free slot
-
-    entry.RefCount.fetch_add(1, std::memory_order_relaxed);
+    entry->RefCount.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
-void SkeletonStore::ReleaseRuntime(uint32 runtimeId)
+bool SkeletonStore::ReleaseRuntime(uint32 runtimeId, uint64 expectedGeneration)
 {
     std::lock_guard lock(m_WriteMutex);
-    if (runtimeId == 0) return;
-    const size_t idx = static_cast<size_t>(runtimeId - 1);
-    if (idx >= m_Runtimes.size()) return;
+    if (runtimeId == 0) return false;
+    auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    if (entry == nullptr || entry->SkeletonId.load(std::memory_order_relaxed) == 0)
+        return false; // none, retired or free
+    if (expectedGeneration != 0 && entry->Generation.load(std::memory_order_relaxed) != expectedGeneration)
+        return false;
 
-    auto& entry = m_Runtimes[idx];
-    if (entry.SkeletonId.load(std::memory_order_relaxed) == 0) return; // already freed
-
-    // Invariant: a live slot (SkeletonId != 0) always holds at least one
-    // reference, so the subtraction below cannot wrap.
-    const uint32 refs = entry.RefCount.load(std::memory_order_relaxed);
+    // A live slot (SkeletonId != 0) holds at least one reference.
+    const uint32 refs = entry->RefCount.load(std::memory_order_relaxed);
     if (refs > 1)
     {
-        entry.RefCount.store(refs - 1, std::memory_order_relaxed);
-        return; // a sibling SkeletonRef still names this runtime
+        entry->RefCount.store(refs - 1, std::memory_order_relaxed);
+        return true; // a sibling SkeletonRef still names this runtime
     }
-    entry.RefCount.store(0, std::memory_order_relaxed);
+    entry->RefCount.store(0, std::memory_order_relaxed);
 
-    // Mark as freed FIRST (release) so lock-free readers see 0 before
-    // we deallocate the state. Readers acquire-load SkeletonId and bail
-    // if 0, so they never touch the cleared CompactSkinMatrices.
-    entry.SkeletonId.store(0, std::memory_order_release);
-    entry.State.CompactSkinMatrices.clear();
-    entry.State.CompactSkinMatrices.shrink_to_fit();
-    entry.State.AtlasPaletteOffsetBones = 0;
-    // A recycled slot must not hand its next occupant this one's pose history.
-    entry.State.PrevAtlasPaletteOffsetBones = 0;
-    entry.State.PrevAtlasPaletteValid = false;
-    entry.State.AtlasPaletteWrittenThisFrame = false;
-    entry.State.Source = {};
-    m_FreeRuntimeIds.push_back(runtimeId);
+    // Publish SkeletonId 0 so new readers skip this slot, while leaving State and Generation
+    // intact for in-flight readers until ReclaimRetiredRuntimes runs at a frame boundary.
+    entry->SkeletonId.store(0, std::memory_order_release);
+    m_RetiredRuntimeIds.push_back(runtimeId);
+    m_RetiredRuntimeCount.fetch_add(1, std::memory_order_release);
     m_PaletteBonesEpoch.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+void SkeletonStore::ReclaimRetiredRuntimes()
+{
+    if (m_RetiredRuntimeCount.load(std::memory_order_acquire) == 0)
+        return;
+
+    std::lock_guard lock(m_WriteMutex);
+    if (m_RetiredRuntimeIds.empty())
+        return;
+
+    for (const uint32 runtimeId : m_RetiredRuntimeIds)
+    {
+        auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+        if (entry == nullptr)
+            continue;
+        entry->State.CompactSkinMatrices.clear();
+        entry->State.CompactSkinMatrices.shrink_to_fit();
+        entry->State.AtlasPaletteOffsetBones = 0;
+        // A recycled slot must not hand its next occupant this one's pose history.
+        entry->State.PrevAtlasPaletteOffsetBones = 0;
+        entry->State.PrevAtlasPaletteValid = false;
+        entry->State.AtlasPaletteWrittenThisFrame = false;
+        entry->State.Source = {};
+        entry->Generation.store(0, std::memory_order_relaxed);
+        m_FreeRuntimeIds.push_back(runtimeId);
+    }
+    m_RetiredRuntimeIds.clear();
+    m_RetiredRuntimeCount.store(0, std::memory_order_release);
 }
 
 void SkeletonStore::RollPaletteOffsets()
 {
-    // Lock-free like the other per-frame readers: this touches only the
-    // per-entry palette scalars, and structural modification is serialized
-    // against system ticks by the same contract GetRuntime() relies on.
-    const size_t count = m_RuntimeCount.load(std::memory_order_acquire);
+    // Lock-free like the other per-frame readers: touches only the palette scalars of live runtimes.
+    // Safe beside CreateRuntime and ReleaseRuntime; ReclaimRetiredRuntimes runs outside readers.
+    const size_t count = m_Runtimes.Size();
     for (size_t i = 0; i < count; ++i)
     {
-        auto& entry = m_Runtimes[i];
+        auto& entry = *m_Runtimes.At(i);
         if (entry.SkeletonId.load(std::memory_order_acquire) == 0)
             continue; // freed slot
         auto& state = entry.State;

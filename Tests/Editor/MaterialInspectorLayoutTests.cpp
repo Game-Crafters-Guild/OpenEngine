@@ -11,9 +11,13 @@
 #include <gtest/gtest.h>
 
 #include "InspectorLayoutFixture.h"
+#include "Engine/Rendering/Material.h"
+#include "Engine/Rendering/MaterialCompileSpec.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/MaterialInspectorSections.h"
+#include "Inspectors/MaterialKeyNotices/UndeclaredKeysNotice.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Types/StringId.h"
 #include "UI/AssetField.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
@@ -24,6 +28,7 @@
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -116,6 +121,7 @@ struct MaterialTree
     UIElement* doubleSidedRow = nullptr;
     Foldout* properties = nullptr;
     UIElement* notice = nullptr;
+    UIElement* plainLine = nullptr;
     Foldout* textures = nullptr;
     UIElement* textureRow = nullptr;
     UIElement* textureName = nullptr;
@@ -143,8 +149,8 @@ MaterialTree BuildMaterialSections(UIElement* root)
 
     t.properties = AddSection(root, "Properties", true);
     AddFloatRowWithDrag(t.properties->GetContentContainer(), "Metallic", 0.0f, [](float) {}, [](float) {});
-    t.notice = Editor::AddMaterialLine(t.properties->GetContentContainer(),
-                                       "Not declared by the surface (stored, but never reaches the shader):\n - customGlow");
+    Editor::AddUnknownKeysNotice(t.properties->GetContentContainer(), {"Unknown key: customGlow."});
+    t.notice = t.properties->GetContentContainer()->GetChildren().back().get();
 
     t.textures = AddSection(root, "Textures", true);
     UIElement* textureRow = InspectorUI::AddRow(t.textures->GetContentContainer());
@@ -162,7 +168,7 @@ MaterialTree BuildMaterialSections(UIElement* root)
                                            "Hex Tiling and a height map do not combine: the relief is not drawn.");
 
     t.diagnostics = AddSection(root, "Shader Diagnostics", true);
-    Editor::AddMaterialLine(t.diagnostics->GetContentContainer(), "Shader: FAILED");
+    t.plainLine = Editor::AddMaterialLine(t.diagnostics->GetContentContainer(), "Shader: FAILED");
     auto recompile = std::make_unique<Button>();
     recompile->AddClass("inspector-text");
     recompile->AddClass("material-line");
@@ -318,7 +324,7 @@ TEST(MaterialInspectorLayout, AWarningLineKeepsTheWarningColourInTheAssetView)
     if (!fixture.Build(std::move(panel)))
         GTEST_SKIP() << fixture.Diagnostic;
 
-    ASSERT_NE(m.notice->GetResolvedStyle().Visual.Color, referenceWarning->GetResolvedStyle().Visual.Color)
+    ASSERT_NE(m.plainLine->GetResolvedStyle().Visual.Color, referenceWarning->GetResolvedStyle().Visual.Color)
         << "a plain line already has the warning colour; this test is vacuous";
     EXPECT_EQ(m.warning->GetResolvedStyle().Visual.Color, referenceWarning->GetResolvedStyle().Visual.Color)
         << "the material warning lost the warning colour in the asset view";
@@ -486,4 +492,297 @@ TEST(MaterialInspectorLayout, ThePatternSymmetryRowOffersEachSymmetryAndShowsThe
     ASSERT_NE(label, nullptr) << "the row has no label cell";
     EXPECT_EQ(label->GetText(), "Pattern Symmetry");
     EXPECT_NE(label->GetTooltip().find("Square"), std::string::npos) << "the tooltip does not say what Square means";
+}
+
+// Each texture filter that the material file can store has an entry in the Texture Filter row, and the row
+// shows a material's own filter. A filter is a value whose stored name reads back as the same value.
+TEST(MaterialInspectorLayout, TheTextureFilterRowShowsEveryFilterThatAMaterialCanStore)
+{
+    // Trilinear, Bilinear, Point and TrilinearIsotropic (MaterialDocument.h).
+    constexpr int kDeclaredTextureFilters = 4;
+    int filters = 0;
+    for (int value = 0; value <= UINT8_MAX; ++value)
+    {
+        const auto filter = static_cast<MaterialTextureFilter>(value);
+        if (MaterialTextureFilterFromString(MaterialTextureFilterToString(filter)) != filter)
+            continue;
+        ++filters;
+        auto root = std::make_unique<UIElement>();
+        Dropdown* field = Editor::AddMaterialTextureFilterRow(root.get(), filter);
+        ASSERT_NE(field, nullptr);
+        EXPECT_GE(field->GetSelectedIndex(), 0)
+            << "the row has no entry for " << MaterialTextureFilterToString(filter);
+        EXPECT_EQ(MaterialTextureFilterFromString(field->GetSelectedValue()), filter)
+            << "a material with " << MaterialTextureFilterToString(filter) << " shows " << field->GetSelectedLabel();
+    }
+    EXPECT_GE(filters, kDeclaredTextureFilters) << "the loop found fewer filters than the enum declares";
+}
+
+namespace
+{
+// The inspector's default width in logical px (InspectorPercentRowLayoutTests uses the same).
+constexpr uint32_t kDefaultInspectorWidth = 383;
+
+// A material with a simple vertex modifier and `spec`: a shader graph's when `spec` names no vertex modifier file.
+Engine::Renderer::Material MakeDeformingMaterial(const Engine::Renderer::MaterialCompileSpec& spec)
+{
+    using Engine::Renderer::Material;
+    Material material = Material::TestFactory::Create(GUID::Generate(), "Sway", 32u);
+    Rendering::ShaderVariantKey key{};
+    key.materialKeywords = Rendering::MaterialKeyword::HasVertexMod;
+    Material::TestFactory::SetVariantKey(material, key);
+    Material::TestFactory::SetCompileSpec(material, spec);
+    return material;
+}
+
+Engine::Renderer::MaterialCompileSpec GraphSpec()
+{
+    Engine::Renderer::MaterialCompileSpec spec{};
+    spec.surfaceShaderPath = "Graphs/Sway.glsl";
+    return spec;
+}
+
+Engine::Renderer::MaterialCompileSpec ModifierSpec()
+{
+    Engine::Renderer::MaterialCompileSpec spec{};
+    spec.vertexModifierPath = "VertexModifiers/sway.glsl";
+    return spec;
+}
+
+// A material whose vertex modifier file declares an envelope of `meters`, scaled by `scaledBy` when it is not empty.
+// It carries a float `swayAmount` of 2 at offset 0. A `refusal` that is not empty makes the declaration refused.
+Engine::Renderer::Material MakeDeclaringMaterial(float meters, const char* scaledBy, const char* refusal = "")
+{
+    using Engine::Renderer::Material;
+    Material material = MakeDeformingMaterial(ModifierSpec());
+    Material::TestFactory::AddPropertyLayout(material, HashStringId("swayAmount"), 0u, 4u);
+    material.SetFloat(HashStringId("swayAmount"), 2.0f);
+    Rendering::DeformationEnvelopeDeclaration envelope{};
+    envelope.ModifierFile = "VertexModifiers/sway.glsl";
+    envelope.Declared = true;
+    envelope.Meters = meters;
+    envelope.ScaledBy = scaledBy;
+    envelope.Refusal = refusal;
+    material.SetDeformationEnvelope(envelope);
+    return material;
+}
+
+// The label and the value of a row: the label in its first cell, the value in its second.
+struct RowTexts
+{
+    const Label* Caption = nullptr;
+    const UIElement* ValueCell = nullptr;
+    const Label* Value = nullptr;
+};
+
+RowTexts ReadRow(const UIElement* row)
+{
+    RowTexts texts;
+    if (!row || row->GetChildren().size() < 2)
+        return texts;
+    const UIElement* labelCell = row->GetChildren()[0].get();
+    texts.ValueCell = row->GetChildren()[1].get();
+    if (!labelCell->GetChildren().empty())
+        texts.Caption = dynamic_cast<const Label*>(labelCell->GetChildren().front().get());
+    if (!texts.ValueCell->GetChildren().empty())
+        texts.Value = dynamic_cast<const Label*>(texts.ValueCell->GetChildren().front().get());
+    return texts;
+}
+
+// The value of the row at `rowIndex` (0 Deformation, 1 Deformation Envelope) that the inspector shows for `material`.
+std::string RowValueFor(const Engine::Renderer::Material& material, size_t rowIndex)
+{
+    auto root = std::make_unique<UIElement>();
+    Editor::AddMaterialDeformationRows(root.get(), material);
+    if (root->GetChildren().size() <= rowIndex)
+        return {};
+    const RowTexts row = ReadRow(root->GetChildren()[rowIndex].get());
+    return row.Value ? row.Value->GetText() : std::string{};
+}
+
+// The Deformation value the inspector shows for a material with a simple vertex modifier and `spec`.
+std::string DeformationValueFor(const Engine::Renderer::MaterialCompileSpec& spec)
+{
+    return RowValueFor(MakeDeformingMaterial(spec), 0);
+}
+
+std::string FirstWord(const std::string& text)
+{
+    return text.substr(0, text.find(' '));
+}
+
+// Where the material inspector builds its sections: the Material Properties foldout of the entity inspector's
+// Material section, or the asset inspector's content when the material asset is selected.
+enum class MaterialHost
+{
+    EntityInspector,
+    AssetView,
+};
+
+// The Deformation and Deformation Envelope rows in the Advanced Shader section, under the Vertex Modifier row, as
+// BuildMaterialInspectorUI adds them.
+struct DeformationRows
+{
+    UIElement* FieldAbove = nullptr;
+    UIElement* Form = nullptr;
+    UIElement* Envelope = nullptr;
+};
+
+DeformationRows BuildDeformationRows(UIElement* panel, const Engine::Renderer::Material& material, MaterialHost host)
+{
+    DeformationRows rows;
+    auto root = std::make_unique<UIElement>();
+    root->AddClass("material-inspector");
+    Foldout* advanced = AddSection(root.get(), "Advanced Shader", true);
+    UIElement* content = advanced->GetContentContainer();
+    rows.FieldAbove = FieldContainerOf(InspectorUI::AddAssetFieldRow(content, "Vertex Modifier", GUID::Null(),
+                                                                     {AssetType::Shader}, nullptr, [](const GUID&) {}));
+    const size_t before = content->GetChildren().size();
+    Editor::AddMaterialDeformationRows(content, material);
+    if (content->GetChildren().size() >= before + 2)
+    {
+        rows.Form = content->GetChildren()[before].get();
+        rows.Envelope = content->GetChildren()[before + 1].get();
+    }
+    if (host == MaterialHost::AssetView)
+    {
+        auto assetContent = std::make_unique<UIElement>();
+        assetContent->AddClass("inspector-asset-content");
+        assetContent->Style()
+            .Set(Style::Display, DisplayMode::Flex)
+            .Set(Style::FlexDir, FlexDirection::Column)
+            .Set(Style::PaddingLeft, StyleLength::Px(kAssetContentInsetPx))
+            .Set(Style::PaddingRight, StyleLength::Px(kAssetContentInsetPx));
+        assetContent->AddChild(std::move(root));
+        panel->AddChild(std::move(assetContent));
+        return rows;
+    }
+    auto materialSection = std::make_unique<InspectorSection>("Material");
+    std::unique_ptr<Foldout> properties = Editor::MakeMaterialPropertiesFoldout();
+    properties->GetContentContainer()->AddChild(std::move(root));
+    materialSection->GetContentRoot()->AddChild(std::move(properties));
+    panel->AddChild(std::move(materialSection));
+    return rows;
+}
+
+float Right(const UIElement* e)
+{
+    return e->GetLayoutX() + e->GetLayoutWidth();
+}
+
+// The width the label's text gets: its box without its padding.
+float TextRoom(const UIElement* e)
+{
+    const ResolvedStyle& style = e->GetResolvedStyle();
+    return e->GetLayoutWidth() - style.Layout.Padding.Left - style.Layout.Padding.Right;
+}
+
+// At the inspector's default width, each row's value takes the value column to its end, as the field above does,
+// and its whole text and its label's whole text fit on one line there.
+void ExpectRowsReadAtDefaultWidth(const Engine::Renderer::Material& material, MaterialHost host)
+{
+    auto panel = MakePanel();
+    const DeformationRows rows = BuildDeformationRows(panel.get(), material, host);
+    ASSERT_NE(rows.Form, nullptr) << "the material shows no Deformation rows";
+    InspectorLayoutFixture fixture = MakeFixture();
+    fixture.ViewportW = kDefaultInspectorWidth;
+    if (!fixture.Build(std::move(panel)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    ASSERT_GT(rows.FieldAbove->GetLayoutWidth(), 0.0f) << "the field above has no width; this test is vacuous";
+    for (const UIElement* row : {rows.Form, rows.Envelope})
+    {
+        const RowTexts texts = ReadRow(row);
+        ASSERT_NE(texts.Value, nullptr) << "the row has no value text";
+        SCOPED_TRACE(texts.Value->GetText());
+        EXPECT_NEAR(Right(texts.ValueCell), Right(rows.FieldAbove), kTolerancePx)
+            << "the value stops " << Right(rows.FieldAbove) - Right(texts.ValueCell)
+            << " px before the end of the value column that the field above fills";
+        const float textWidth = fixture.Ui->MeasureTextWidth(*texts.Value, texts.Value->GetText());
+        ASSERT_GT(textWidth, 0.0f) << "the value measured to nothing; the fixture has no font";
+        EXPECT_GE(TextRoom(texts.Value) + kTolerancePx, textWidth)
+            << "the value is cut: " << TextRoom(texts.Value) << " px of room for " << textWidth << " px of text";
+        ASSERT_NE(texts.Caption, nullptr) << "the row has no label";
+        const float captionWidth = fixture.Ui->MeasureTextWidth(*texts.Caption, texts.Caption->GetText());
+        EXPECT_GE(TextRoom(texts.Caption) + kTolerancePx, captionWidth)
+            << "the label \"" << texts.Caption->GetText() << "\" is cut: " << TextRoom(texts.Caption)
+            << " px of room for " << captionWidth << " px of text";
+    }
+}
+} // namespace
+
+// The Deformation value says where the motion comes from, first: a shader graph's Vertex Output node moves the
+// vertices of a material whose Vertex Modifier field is empty, so the value names the graph.
+TEST(MaterialInspectorLayout, TheDeformationRowNamesTheShaderGraphThatMovesTheVertices)
+{
+    EXPECT_EQ(DeformationValueFor(GraphSpec()), "Shader graph");
+    EXPECT_EQ(DeformationValueFor(ModifierSpec()), "Vertex modifier");
+}
+
+// A graph material and a material with a vertex modifier file read differently in the first word of the value, the
+// part that a narrow value column still shows.
+TEST(MaterialInspectorLayout, TheDeformationValueOfAGraphAndOfAModifierDifferInTheirFirstWord)
+{
+    const std::string graph = DeformationValueFor(GraphSpec());
+    const std::string modifier = DeformationValueFor(ModifierSpec());
+    ASSERT_FALSE(graph.empty()) << "the graph material shows no Deformation value";
+    ASSERT_FALSE(modifier.empty()) << "the modifier material shows no Deformation value";
+    EXPECT_NE(FirstWord(graph), FirstWord(modifier)) << "\"" << graph << "\" and \"" << modifier << "\"";
+}
+
+// The Deformation Envelope value of a scaled declaration gives the margin first and how it is made after it; a
+// refused declaration says that culling gets no margin.
+TEST(MaterialInspectorLayout, TheEnvelopeValueShowsAScaledMarginAndARefusedDeclaration)
+{
+    EXPECT_EQ(RowValueFor(MakeDeclaringMaterial(0.5f, "swayAmount"), 1), "1 m (0.5 m × swayAmount)");
+    EXPECT_EQ(RowValueFor(MakeDeclaringMaterial(0.5f, "", "The declaration is negative."), 1),
+              "Refused: no culling margin");
+}
+
+TEST(MaterialInspectorLayout, TheDeformationRowsOfAGraphMaterialReadAtTheDefaultWidth)
+{
+    ExpectRowsReadAtDefaultWidth(MakeDeformingMaterial(GraphSpec()), MaterialHost::EntityInspector);
+}
+
+TEST(MaterialInspectorLayout, TheDeformationRowsOfAModifierMaterialReadAtTheDefaultWidth)
+{
+    ExpectRowsReadAtDefaultWidth(MakeDeformingMaterial(ModifierSpec()), MaterialHost::EntityInspector);
+}
+
+TEST(MaterialInspectorLayout, TheDeformationRowsOfARefusedAndOfAScaledDeclarationReadAtTheDefaultWidth)
+{
+    ExpectRowsReadAtDefaultWidth(MakeDeclaringMaterial(0.5f, "", "The declaration is negative."),
+                                 MaterialHost::EntityInspector);
+    ExpectRowsReadAtDefaultWidth(MakeDeclaringMaterial(0.5f, "swayAmount"), MaterialHost::EntityInspector);
+}
+
+TEST(MaterialInspectorLayout, TheDeformationRowsReadAtTheDefaultWidthInTheAssetView)
+{
+    ExpectRowsReadAtDefaultWidth(MakeDeformingMaterial(ModifierSpec()), MaterialHost::AssetView);
+}
+
+// Every label and value of the two rows has a tooltip: for a graph, for a modifier that declares no envelope and for
+// one that declares an envelope.
+TEST(MaterialInspectorLayout, EachDeformationRowHasATooltipOnItsLabelAndItsValue)
+{
+    const Engine::Renderer::Material declared = MakeDeclaringMaterial(0.5f, "");
+    const Engine::Renderer::Material graph = MakeDeformingMaterial(GraphSpec());
+    const Engine::Renderer::Material modifier = MakeDeformingMaterial(ModifierSpec());
+
+    const Engine::Renderer::Material* const materials[] = {&graph, &modifier, &declared};
+    for (const Engine::Renderer::Material* material : materials)
+    {
+        auto root = std::make_unique<UIElement>();
+        Editor::AddMaterialDeformationRows(root.get(), *material);
+        ASSERT_EQ(root->GetChildren().size(), 2u) << "the material does not show both rows";
+        for (const auto& row : root->GetChildren())
+        {
+            const RowTexts texts = ReadRow(row.get());
+            ASSERT_NE(texts.Caption, nullptr);
+            ASSERT_NE(texts.Value, nullptr);
+            SCOPED_TRACE(texts.Caption->GetText() + " | " + texts.Value->GetText());
+            EXPECT_FALSE(texts.Caption->GetTooltip().empty()) << "the label has no tooltip";
+            EXPECT_FALSE(texts.Value->GetTooltip().empty()) << "the value has no tooltip";
+        }
+    }
 }

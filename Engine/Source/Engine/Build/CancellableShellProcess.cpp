@@ -2,11 +2,18 @@
 
 #include "Logger/Logger.h"
 #include "Platform/Process.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
+#include <span>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -25,14 +32,8 @@
 #  include <poll.h>
 #  include <pthread.h>
 #  include <signal.h>
-#  include <string_view>
 #  include <sys/wait.h>
 #  include <unistd.h>
-#  if defined(__APPLE__)
-#    include <crt_externs.h>
-#  else
-extern char** environ;
-#  endif
 #endif
 
 namespace GameEngine {
@@ -160,6 +161,69 @@ void TrimTail(std::string& tail)
 
 constexpr int kPollMs = 15;  // cancellation responsiveness while waiting on output
 constexpr std::size_t kStdinChunkBytes = 64u * 1024u;
+// The fix that a refused start states: a setting, an environment variable or a manifest names the program, or PATH
+// holds it only as a command script.
+constexpr std::string_view kSetTheNativeProgram =
+    "Set the full path of the program's native .exe where it is named (a setting, an environment variable or a "
+    "manifest), or install the native program.";
+
+// The file that a start executes for an executable name, or why there is none.
+struct ProgramToExecute
+{
+    // Empty when nothing starts. In the native form: cmd.exe reads a '/' in its own path as a switch.
+    std::filesystem::path Program;
+    std::string Error;  // the cause and the fix when a command script or a refused path is all there is; else empty
+};
+
+#if defined(_WIN32)
+// A path with a folder starts only the native program or the app alias that it names (Platform::ClassifyGivenProgram).
+ProgramToExecute GivenProgramToExecute(const std::string& executable)
+{
+    Platform::GivenProgram given = Platform::ClassifyGivenProgram(PathFromUtf8(executable));
+    if (given.Kind == Platform::GivenProgramKind::Executable ||
+        given.Kind == Platform::GivenProgramKind::AppExecutionAlias)
+        return {std::move(given.Path), {}};
+    return {{}, "Could not start '" + executable + "': " + std::string(Platform::GivenProgramRefusal(given.Kind)) +
+                    ". " + std::string(kSetTheNativeProgram)};
+}
+#else
+// A path with a folder starts as given.
+ProgramToExecute GivenProgramToExecute(const std::string& executable)
+{
+    return {PathFromUtf8(executable), {}};
+}
+#endif
+
+// A path with a folder goes to GivenProgramToExecute. A bare name is the first native program that
+// Platform::FindPrograms finds in the PATH folders that the child gets, never in the current folder; a command script
+// is not started, because cmd.exe reads its arguments again. Call it before fork(): the search allocates.
+ProgramToExecute FindProgramToExecute(const std::string& executable,
+                                      std::span<const Platform::EnvironmentEdit> environment)
+{
+    if (PathFromUtf8(executable).has_parent_path())
+        return GivenProgramToExecute(executable);
+    std::string script;
+    for (const Platform::FoundProgram& found : Platform::FindPrograms(executable, Platform::PathFolders(environment)))
+    {
+        if (found.Kind == Platform::FoundProgramKind::Executable)
+            return {std::filesystem::path(found.Path).make_preferred(), {}};
+        if (found.Kind == Platform::FoundProgramKind::CommandScript && script.empty())
+            script = PathToUtf8(found.Path);
+    }
+    if (script.empty())
+        return {};
+    return {{}, "Could not start '" + executable + "': PATH holds it only as the command script " + script +
+                    ", which runs through cmd.exe. " + std::string(kSetTheNativeProgram)};
+}
+
+// Logs why `executable` did not start: the search's cause, or that no PATH folder holds a program of that name.
+void LogProgramNotFound(std::string_view caller, const std::string& executable, const ProgramToExecute& program)
+{
+    if (program.Error.empty())
+        Logger::Log::Error("{} no native program named {} is in a PATH folder; not started", caller, executable);
+    else
+        Logger::Log::Error("{} {}", caller, program.Error);
+}
 
 } // namespace
 
@@ -185,48 +249,6 @@ std::wstring Utf8ToWide(const std::string& s)
     std::wstring w(static_cast<std::size_t>(n), L'\0');
     ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
-}
-
-std::wstring QuoteWindowsArg(const std::wstring& arg)
-{
-    if (arg.empty())
-        return L"\"\"";
-
-    bool needsQuotes = false;
-    for (wchar_t c : arg)
-    {
-        if (c == L' ' || c == L'\t' || c == L'\n' || c == L'\v' || c == L'"')
-        {
-            needsQuotes = true;
-            break;
-        }
-    }
-    if (!needsQuotes)
-        return arg;
-
-    std::wstring out = L"\"";
-    std::size_t backslashes = 0;
-    for (wchar_t c : arg)
-    {
-        if (c == L'\\')
-        {
-            ++backslashes;
-            continue;
-        }
-        if (c == L'"')
-        {
-            out.append(backslashes * 2 + 1, L'\\');
-            out.push_back(c);
-            backslashes = 0;
-            continue;
-        }
-        out.append(backslashes, L'\\');
-        backslashes = 0;
-        out.push_back(c);
-    }
-    out.append(backslashes * 2, L'\\');
-    out.push_back(L'"');
-    return out;
 }
 
 // One anonymous pipe between this process and the child. Both ends are created
@@ -285,6 +307,14 @@ std::size_t ReadAvailable(HANDLE pipe, bool& open, char* buffer, std::size_t cap
     return got;
 }
 
+// Appends to `output` all that `pipe` holds now, without blocking.
+void AppendAvailable(HANDLE pipe, bool& open, std::string& output)
+{
+    char buffer[4096];
+    while (const std::size_t got = ReadAvailable(pipe, open, buffer, sizeof(buffer)))
+        output.append(buffer, got);
+}
+
 // Writes the payload to the child's stdin, then closes it so the child sees the
 // end of input. Stops early when the write fails or `childGone` is set: another
 // process that holds the read end (a descendant that inherited the child's stdin,
@@ -312,6 +342,12 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
                                       std::chrono::milliseconds timeout)
 {
     ShellProcessResult result;
+    const ProgramToExecute program = FindProgramToExecute(executable, {});
+    if (program.Program.empty())
+    {
+        LogProgramNotFound("[RunProcessCaptured]", executable, program);
+        return result;
+    }
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -353,11 +389,11 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
     siex.StartupInfo.cb = extended ? sizeof(siex) : sizeof(STARTUPINFOW);
     siex.lpAttributeList = extended ? attrList : nullptr;
 
-    std::wstring commandLine = QuoteWindowsArg(Utf8ToWide(executable));
+    std::wstring commandLine = Platform::QuoteWindowsArgument(program.Program.wstring());
     for (const std::string& arg : arguments)
     {
         commandLine.push_back(L' ');
-        commandLine += QuoteWindowsArg(Utf8ToWide(arg));
+        commandLine += Platform::QuoteWindowsArgument(Utf8ToWide(arg));
     }
     std::vector<wchar_t> cmdBuf(commandLine.begin(), commandLine.end());
     cmdBuf.push_back(L'\0');
@@ -386,25 +422,11 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
     // Anonymous pipes don't support overlapped reads, so poll with PeekNamedPipe
     // (non-blocking) to keep the wait interruptible by the timeout instead of
     // blocking forever inside ReadFile.
-    auto drainAvailable = [&]() {
-        char buf[4096];
-        for (;;)
-        {
-            DWORD avail = 0;
-            if (!::PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) || avail == 0)
-                break;
-            DWORD toRead = avail < sizeof(buf) ? avail : static_cast<DWORD>(sizeof(buf));
-            DWORD got = 0;
-            if (!::ReadFile(readPipe, buf, toRead, &got, nullptr) || got == 0)
-                break;
-            result.output.append(buf, buf + got);
-        }
-    };
-
+    bool pipeOpen = true;
     constexpr DWORD kPollIntervalMs = 25;
     for (;;)
     {
-        drainAvailable();
+        AppendAvailable(readPipe, pipeOpen, result.output);
 
         DWORD waitMs = kPollIntervalMs;
         if (useTimeout)
@@ -424,7 +446,7 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
         const DWORD waited = ::WaitForSingleObject(pi.hProcess, waitMs);
         if (waited == WAIT_OBJECT_0)
         {
-            drainAvailable();  // capture anything buffered after exit
+            AppendAvailable(readPipe, pipeOpen, result.output);  // capture anything buffered after exit
             break;
         }
     }
@@ -452,11 +474,19 @@ void CancellableShellProcess::TerminateChildLocked()
 }
 
 ShellProcessResult CancellableShellProcess::Run(const std::string& command,
+                                                const std::filesystem::path& workingDirectory,
                                                 std::function<bool()> shouldCancel,
                                                 std::function<void(const std::string& line)> onLine)
 {
     ShellProcessResult result;
     m_KillRequested.store(false);
+    // By its full path: the search for a bare name reads the current folder, the root of the open project, first.
+    const std::filesystem::path commandProcessor = Platform::SystemFolderProgram(L"cmd.exe");
+    if (commandProcessor.empty())
+    {
+        Logger::Log::Error("[CancellableShellProcess] the system gives no system folder; cmd.exe not started");
+        return result;
+    }
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -482,14 +512,16 @@ ShellProcessResult CancellableShellProcess::Run(const std::string& command,
     // /S + outer quotes: cmd strips exactly the first and last quote and runs the
     // remainder verbatim, so complex commands (with their own quoting / "2>&1")
     // pass through unmangled.
-    std::wstring fullCommand = L"cmd.exe /S /C \"" + Utf8ToWide(command) + L"\"";
+    std::wstring fullCommand =
+        Platform::QuoteWindowsArgument(commandProcessor.native()) + L" /S /C \"" + Utf8ToWide(command) + L"\"";
     std::vector<wchar_t> cmdBuf(fullCommand.begin(), fullCommand.end());
     cmdBuf.push_back(L'\0');
+    const std::wstring shellDirectory = workingDirectory.wstring();
 
     PROCESS_INFORMATION pi{};
     const BOOL created = ::CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr,
                                           /*inheritHandles=*/TRUE, CREATE_NO_WINDOW,
-                                          nullptr, nullptr, &si, &pi);
+                                          nullptr, shellDirectory.empty() ? nullptr : shellDirectory.c_str(), &si, &pi);
     // The child holds its own write-end copy; close ours so ReadFile sees EOF on exit.
     ::CloseHandle(writePipe);
 
@@ -568,17 +600,18 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
 {
     ShellProcessResult result;
     m_KillRequested.store(false);
-    if (launch.StdinPayload.size() > kMaxProcessStdinBytes)
-    {
-        Logger::Log::Error("[CancellableShellProcess] stdin payload of {} bytes exceeds the {}-byte cap; {} not started",
-                           launch.StdinPayload.size(), kMaxProcessStdinBytes, launch.Executable);
-        return result;
-    }
     std::optional<std::wstring> environmentBlock = Platform::BuildChildEnvironmentBlock(launch.Environment);
     if (!environmentBlock)
     {
         Logger::Log::Error("[CancellableShellProcess] an environment edit's name is empty or contains '='; {} not started",
                            launch.Executable);
+        return result;
+    }
+    const ProgramToExecute program = FindProgramToExecute(launch.Executable, launch.Environment);
+    if (program.Program.empty())
+    {
+        LogProgramNotFound("[CancellableShellProcess]", launch.Executable, program);
+        result.startError = program.Error;
         return result;
     }
 
@@ -594,13 +627,14 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
         return result;
     }
 
-    // Only the child's three ends are inherited: the handle list below is attached
-    // to the startup info (see RunProcessCaptured).
+    // Only the child's ends are inherited: the handle list below is attached to the
+    // startup info (see RunProcessCaptured). A joined stderr lists the first two only,
+    // so the child does not hold the stderr pipe's write end.
     STARTUPINFOEXW siex{};
     siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     siex.StartupInfo.hStdInput = stdinPipe.Read;
     siex.StartupInfo.hStdOutput = stdoutPipe.Write;
-    siex.StartupInfo.hStdError = stderrPipe.Write;
+    siex.StartupInfo.hStdError = launch.StderrJoinsStdout ? stdoutPipe.Write : stderrPipe.Write;
 
     SIZE_T attrSize = 0;
     ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
@@ -609,19 +643,20 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
     const bool attrInited = attrSize != 0 && ::InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize);
     bool extended = false;
     HANDLE inheritList[3] = {stdinPipe.Read, stdoutPipe.Write, stderrPipe.Write};
+    const SIZE_T inheritBytes = launch.StderrJoinsStdout ? 2 * sizeof(HANDLE) : sizeof(inheritList);
     if (attrInited)
     {
         extended = ::UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                               inheritList, sizeof(inheritList), nullptr, nullptr);
+                                               inheritList, inheritBytes, nullptr, nullptr);
     }
     siex.StartupInfo.cb = extended ? sizeof(siex) : sizeof(STARTUPINFOW);
     siex.lpAttributeList = extended ? attrList : nullptr;
 
-    std::wstring commandLine = QuoteWindowsArg(Utf8ToWide(launch.Executable));
+    std::wstring commandLine = Platform::QuoteWindowsArgument(program.Program.wstring());
     for (const std::string& arg : launch.Arguments)
     {
         commandLine.push_back(L' ');
-        commandLine += QuoteWindowsArg(Utf8ToWide(arg));
+        commandLine += Platform::QuoteWindowsArgument(Utf8ToWide(arg));
     }
     std::vector<wchar_t> cmdBuf(commandLine.begin(), commandLine.end());
     cmdBuf.push_back(L'\0');
@@ -665,10 +700,20 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
     }
 
     // A writer thread, so a child that writes before it has read all of its input
-    // cannot deadlock against a parent blocked on a full stdin pipe.
+    // cannot deadlock against a parent blocked on a full stdin pipe. With no payload,
+    // closing the write end gives the child its end of input.
     std::atomic<bool> childGone{false};
-    std::thread stdinWriter(WriteStdin, stdinPipe.Write, std::cref(launch.StdinPayload), std::cref(childGone));
-    stdinPipe.Write = nullptr;  // owned and closed by the writer
+    std::optional<std::thread> stdinWriter;
+    if (launch.StdinPayload.empty())
+    {
+        ChildPipe::CloseEnd(stdinPipe.Write);
+    }
+    else
+    {
+        stdinWriter.emplace(WriteStdin, stdinPipe.Write, std::cref(launch.StdinPayload), std::cref(childGone));
+        ++m_ThreadStarts;
+        stdinPipe.Write = nullptr;  // owned and closed by the writer
+    }
 
     CappedLineSink sink{ result.overlongStdoutLines, onLine };
     bool stdoutOpen = true;
@@ -705,9 +750,12 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
     // descendant of the child, or a process another thread started with
     // CreateProcess(TRUE)): cancel it rather than wait on that process.
     childGone.store(true);
-    while (::WaitForSingleObject(stdinWriter.native_handle(), kPollMs) == WAIT_TIMEOUT)
-        ::CancelSynchronousIo(stdinWriter.native_handle());
-    stdinWriter.join();
+    if (stdinWriter)
+    {
+        while (::WaitForSingleObject(stdinWriter->native_handle(), kPollMs) == WAIT_TIMEOUT)
+            ::CancelSynchronousIo(stdinWriter->native_handle());
+        stdinWriter->join();
+    }
     DWORD exitCode = 0;
     ::GetExitCodeProcess(pi.hProcess, &exitCode);
     result.exitCode = static_cast<int>(exitCode);
@@ -725,6 +773,11 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
 
 #else  // POSIX
 
+namespace {
+// The most bytes that one read() of a child's output takes.
+constexpr std::size_t kReadChunkBytes = 4096;
+} // namespace
+
 ShellProcessResult RunProcessCaptured(const std::string& executable,
                                       const std::vector<std::string>& arguments,
                                       std::chrono::milliseconds timeout)
@@ -736,7 +789,7 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
     // keep it open after we fork here — which would stall our read() until that
     // unrelated process also exits. The child below dup2()s the write end onto
     // its stdout/stderr; dup2 clears FD_CLOEXEC on the new descriptors, so the
-    // captured output still survives execvp().
+    // captured output still survives execve().
     int fds[2];
 #if defined(__linux__)
     if (::pipe2(fds, O_CLOEXEC) != 0)
@@ -772,6 +825,15 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
     }
     argv.push_back(nullptr);
 
+    // Built before fork(), as in the argv Run(): the child may only make async-signal-safe calls before exec.
+    const std::string program = FindProgramToExecute(executable, {}).Program.native();
+    std::vector<std::string> environmentEntries = Platform::BuildChildEnvironment({}).value();
+    std::vector<char*> envp;
+    envp.reserve(environmentEntries.size() + 1u);
+    for (std::string& entry : environmentEntries)
+        envp.push_back(entry.data());
+    envp.push_back(nullptr);
+
     const pid_t pid = ::fork();
     if (pid < 0)
     {
@@ -788,7 +850,9 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
         ::dup2(writeFd, STDERR_FILENO);
         ::close(writeFd);
 
-        ::execvp(executable.c_str(), argv.data());
+        // A program that PATH does not hold, or that does not start, exits 127 with no output.
+        if (!program.empty())
+            ::execve(program.c_str(), argv.data(), envp.data());
         _exit(127);
     }
 
@@ -798,7 +862,7 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     bool timedOut = false;
 
-    char buf[4096];
+    char buffer[kReadChunkBytes];
     pollfd pfd{};
     pfd.fd = readFd;
     pfd.events = POLLIN;
@@ -833,10 +897,10 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
             break;
         }
 
-        const ssize_t got = ::read(readFd, buf, sizeof(buf));
+        const ssize_t got = ::read(readFd, buffer, sizeof(buffer));
         if (got > 0)
         {
-            result.output.append(buf, buf + got);
+            result.output.append(buffer, buffer + got);
             continue;
         }
         if (got == 0)
@@ -874,11 +938,13 @@ void CancellableShellProcess::TerminateChildLocked()
 }
 
 ShellProcessResult CancellableShellProcess::Run(const std::string& command,
+                                                const std::filesystem::path& workingDirectory,
                                                 std::function<bool()> shouldCancel,
                                                 std::function<void(const std::string& line)> onLine)
 {
     ShellProcessResult result;
     m_KillRequested.store(false);
+    const std::string shellDirectory = workingDirectory.string();  // built before fork(), as the argv Run's
 
     int fds[2];
     if (::pipe(fds) != 0)
@@ -905,6 +971,8 @@ ShellProcessResult CancellableShellProcess::Run(const std::string& command,
         ::dup2(writeFd, STDOUT_FILENO);
         ::dup2(writeFd, STDERR_FILENO);
         ::close(writeFd);
+        if (!shellDirectory.empty() && ::chdir(shellDirectory.c_str()) != 0)
+            _exit(127);
         ::execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
         _exit(127);  // exec failed
     }
@@ -995,28 +1063,67 @@ void CloseFd(int& fd)
     fd = -1;
 }
 
-// Writes the payload to the child's stdin, then closes it so the child sees the
-// end of input. SIGPIPE is blocked on this thread, so a child that exits early
-// fails the write with EPIPE instead of killing the editor.
-void WriteStdin(int fd, const std::string& payload)
+// Makes the parent's end of the child's stdin ready for the poll loop: a write never
+// blocks, and where the system has F_SETNOSIGPIPE a write with no reader raises no
+// SIGPIPE. Returns false when a setting failed.
+bool PrepareStdinWriteEnd(int fd)
 {
+    const int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+        return false;
+#if defined(F_SETNOSIGPIPE)
+    return ::fcntl(fd, F_SETNOSIGPIPE, 1) == 0;
+#else
+    return true;
+#endif
+}
+
+// One write that cannot end this process with SIGPIPE. Without F_SETNOSIGPIPE the signal
+// is blocked on this thread for the write, and a SIGPIPE that the write raised is taken
+// before the mask is restored: the system sends it to the thread that wrote.
+ssize_t WriteWithoutPipeSignal(int fd, const char* data, std::size_t count)
+{
+#if defined(F_SETNOSIGPIPE)
+    return ::write(fd, data, count);
+#else
     sigset_t pipeSignal;
     sigemptyset(&pipeSignal);
     sigaddset(&pipeSignal, SIGPIPE);
-    ::pthread_sigmask(SIG_BLOCK, &pipeSignal, nullptr);
-
-    std::size_t offset = 0;
-    while (offset < payload.size())
+    sigset_t previousMask;
+    ::pthread_sigmask(SIG_BLOCK, &pipeSignal, &previousMask);
+    sigset_t pending;
+    sigpending(&pending);
+    const bool wasPending = sigismember(&pending, SIGPIPE) == 1;
+    const ssize_t written = ::write(fd, data, count);
+    const int writeError = errno;
+    if (written < 0 && writeError == EPIPE && !wasPending)
     {
-        const std::size_t remaining = payload.size() - offset;
-        const ssize_t written = ::write(fd, payload.data() + offset, std::min(remaining, kStdinChunkBytes));
-        if (written < 0 && errno == EINTR)
-            continue;
-        if (written <= 0)
-            break;
-        offset += static_cast<std::size_t>(written);
+        sigpending(&pending);
+        int taken = 0;
+        if (sigismember(&pending, SIGPIPE) == 1)
+            sigwait(&pipeSignal, &taken);
     }
-    ::close(fd);
+    ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr);
+    errno = writeError;
+    return written;
+#endif
+}
+
+// One write of the payload from `offset` once poll() reported the write end. Closes `fd`
+// after the last byte, which gives the child its end of input, and after a failed write
+// (a broken pipe: nothing reads the child's stdin any more).
+void WriteReady(int& fd, short revents, const std::string& payload, std::size_t& offset)
+{
+    if (fd < 0 || !(revents & (POLLOUT | POLLERR | POLLHUP)))
+        return;
+    const std::size_t count = std::min(payload.size() - offset, kStdinChunkBytes);
+    const ssize_t written = WriteWithoutPipeSignal(fd, payload.data() + offset, count);
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        return;
+    if (written > 0)
+        offset += static_cast<std::size_t>(written);
+    if (written <= 0 || offset == payload.size())
+        CloseFd(fd);
 }
 
 // In the child after fork(): sends errno through the close-on-exec status pipe
@@ -1060,18 +1167,18 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
 {
     ShellProcessResult result;
     m_KillRequested.store(false);
-    if (launch.StdinPayload.size() > kMaxProcessStdinBytes)
-    {
-        Logger::Log::Error("[CancellableShellProcess] stdin payload of {} bytes exceeds the {}-byte cap; {} not started",
-                           launch.StdinPayload.size(), kMaxProcessStdinBytes, launch.Executable);
-        return result;
-    }
     // Built before fork(): the child may only make async-signal-safe calls before exec.
     std::optional<std::vector<std::string>> environmentEntries = Platform::BuildChildEnvironment(launch.Environment);
     if (!environmentEntries)
     {
         Logger::Log::Error("[CancellableShellProcess] an environment edit's name is empty or contains '='; {} not started",
                            launch.Executable);
+        return result;
+    }
+    const ProgramToExecute program = FindProgramToExecute(launch.Executable, launch.Environment);
+    if (program.Program.empty())
+    {
+        LogProgramNotFound("[CancellableShellProcess]", launch.Executable, program);
         return result;
     }
 
@@ -1120,16 +1227,10 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
     {
         ::dup2(stdinFds[0], STDIN_FILENO);
         ::dup2(stdoutFds[1], STDOUT_FILENO);
-        ::dup2(stderrFds[1], STDERR_FILENO);
+        ::dup2(launch.StderrJoinsStdout ? stdoutFds[1] : stderrFds[1], STDERR_FILENO);
         if (!workingDirectory.empty() && ::chdir(workingDirectory.c_str()) != 0)
             ReportSpawnFailure(statusFds[1]);
-        // execvp resolves the executable through PATH and hands the child environ.
-#if defined(__APPLE__)
-        *_NSGetEnviron() = envp.data();
-#else
-        environ = envp.data();
-#endif
-        ::execvp(argv[0], argv.data());
+        ::execve(program.Program.c_str(), argv.data(), envp.data());
         ReportSpawnFailure(statusFds[1]);
     }
 
@@ -1159,41 +1260,93 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
         }
     }
 
-    std::thread stdinWriter(WriteStdin, stdinFds[1], std::cref(launch.StdinPayload));
-    stdinFds[1] = -1;  // owned and closed by the writer
+    // The poll loop writes the payload with the write end in its poll set, so a child that
+    // writes before it has read all of its input cannot deadlock against a parent blocked
+    // on a full stdin pipe. With no payload, closing the write end gives the end of input.
+    std::size_t stdinOffset = 0;
+    if (launch.StdinPayload.empty())
+    {
+        CloseFd(stdinFds[1]);
+    }
+    else if (!PrepareStdinWriteEnd(stdinFds[1]))
+    {
+        Logger::Log::Error("[CancellableShellProcess] could not make the stdin pipe of {} non-blocking (errno={}); "
+                           "its stdin payload is not written",
+                           launch.Executable, errno);
+        CloseFd(stdinFds[1]);
+    }
 
     CappedLineSink sink{ result.overlongStdoutLines, onLine };
     bool stdoutOpen = true;
     bool stderrOpen = true;
-    char buf[4096];
-    while (stdoutOpen || stderrOpen)
+    int status = 0;
+    pid_t reaped = 0;
+    char buffer[kReadChunkBytes];
+    try
     {
-        if (!result.cancelled && ((shouldCancel && shouldCancel()) || m_KillRequested.load()))
+        while (stdoutOpen || stderrOpen || stdinFds[1] >= 0)
         {
-            result.cancelled = true;
+            if (!result.cancelled && ((shouldCancel && shouldCancel()) || m_KillRequested.load()))
+            {
+                result.cancelled = true;
+                std::lock_guard<std::mutex> lock(m_HandleMutex);
+                TerminateChildLocked();
+                CloseFd(stdinFds[1]);  // a killed child reads no more
+            }
+            // With its output closed the child gets its payload until it exits, also when a
+            // descendant holds its stdin and never reads.
+            if (!stdoutOpen && !stderrOpen)
+            {
+                std::lock_guard<std::mutex> lock(m_HandleMutex);
+                reaped = ::waitpid(pid, &status, WNOHANG);
+                if (reaped == pid || (reaped < 0 && errno != EINTR))
+                {
+                    m_Pid = -1;
+                    CloseFd(stdinFds[1]);
+                    break;
+                }
+            }
+
+            pollfd fds[3] = {{stdoutOpen ? stdoutFds[0] : -1, POLLIN, 0},
+                             {stderrOpen ? stderrFds[0] : -1, POLLIN, 0},
+                             {stdinFds[1], POLLOUT, 0}};
+            const int ready = ::poll(fds, 3, kPollMs);
+            if (ready < 0)
+            {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (ready == 0)
+                continue;  // cancellation re-checked at the top
+            sink.Consume(buffer, ReadReady(stdoutFds[0], fds[0].revents, stdoutOpen, buffer, sizeof(buffer)));
+            AppendToTail(result.stderrTail, buffer, ReadReady(stderrFds[0], fds[1].revents, stderrOpen, buffer, sizeof(buffer)));
+            WriteReady(stdinFds[1], fds[2].revents, launch.StdinPayload, stdinOffset);
+        }
+        sink.Flush();
+    }
+    catch (...)
+    {
+        // A callback threw: end the child and close its pipes before the exception leaves.
+        {
             std::lock_guard<std::mutex> lock(m_HandleMutex);
             TerminateChildLocked();
+            m_Pid = -1;
         }
-
-        pollfd fds[2] = {{stdoutOpen ? stdoutFds[0] : -1, POLLIN, 0}, {stderrOpen ? stderrFds[0] : -1, POLLIN, 0}};
-        const int ready = ::poll(fds, 2, kPollMs);
-        if (ready < 0)
-        {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (ready == 0)
-            continue;  // cancellation re-checked at the top
-        sink.Consume(buf, ReadReady(stdoutFds[0], fds[0].revents, stdoutOpen, buf, sizeof(buf)));
-        AppendToTail(result.stderrTail, buf, ReadReady(stderrFds[0], fds[1].revents, stderrOpen, buf, sizeof(buf)));
+        if (reaped != pid)
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        for (int* fd : {&stdinFds[1], &stdoutFds[0], &stderrFds[0]})
+            CloseFd(*fd);
+        throw;
     }
-    sink.Flush();
+    CloseFd(stdinFds[1]);  // still open only when poll() failed
     TrimTail(result.stderrTail);
 
-    int status = 0;
-    pid_t reaped;
-    do { reaped = ::waitpid(pid, &status, 0); } while (reaped < 0 && errno == EINTR);
-    stdinWriter.join();  // the child is gone, so a pending write has failed
+    while (reaped != pid)
+    {
+        reaped = ::waitpid(pid, &status, 0);
+        if (reaped < 0 && errno != EINTR)
+            break;
+    }
     if (reaped == pid)
     {
         if (WIFEXITED(status))
@@ -1213,5 +1366,68 @@ ShellProcessResult CancellableShellProcess::Run(const ProcessLaunch& launch,
 }
 
 #endif
+
+#if !defined(_WIN32)
+namespace {
+/// The folders a Finder-launched Editor's PATH lacks, in search order.
+constexpr const char* kPackageManagerFolders[] = {"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"};
+} // namespace
+
+std::string PathWithPackageManagerFolders()
+{
+    const char* inherited = std::getenv("PATH");
+    // An empty entry is the current folder for a shell, so an empty inherited PATH adds no separator.
+    std::string path = Join(kPackageManagerFolders, ":");
+    if (inherited && *inherited)
+        path.append(":").append(inherited);
+    return path;
+}
+#endif
+
+PythonExecutableSearch FindPythonExecutable()
+{
+    if (const char* configured = std::getenv("GE_PYTHON"); configured && *configured)
+    {
+        // The user sets GE_PYTHON on purpose, so a value that is not a file is an error, not a skip to PATH. A relative
+        // value would name a file of the current folder, the root of the open project.
+        const std::filesystem::path configuredPath(configured);
+        if (!configuredPath.is_absolute())
+            return {{}, "GE_PYTHON names " + PathToUtf8(configuredPath) +
+                            ", which is a relative path: set it to the full path of the interpreter, or unset it."};
+        std::error_code chosenError;
+        if (std::filesystem::is_regular_file(configuredPath, chosenError))
+            return {configuredPath, {}};
+        return {{}, "GE_PYTHON names " + PathToUtf8(configuredPath) + ", which is not a file: correct it or unset it."};
+    }
+
+#if defined(_WIN32)
+    const char* names[] = {"python.exe", "python3.exe"};
+#else
+    const char* names[] = {"python3", "python"};
+#endif
+
+    std::vector<std::filesystem::path> folders;
+#if defined(__APPLE__)
+    // A bundled Editor launched from Finder inherits a minimal PATH, so the
+    // usual package-manager prefixes are searched explicitly.
+    folders.emplace_back("/opt/homebrew/bin");
+    folders.emplace_back("/usr/local/bin");
+    folders.emplace_back("/usr/bin");
+#endif
+    const std::vector<std::filesystem::path> pathFolders = Platform::PathFolders({});
+    folders.insert(folders.end(), pathFolders.begin(), pathFolders.end());
+
+    // A Windows app execution alias opens the Microsoft Store in place of Python, so only a native program is taken.
+    for (const char* name : names)
+    {
+        for (const Platform::FoundProgram& found : Platform::FindPrograms(name, folders))
+        {
+            if (found.Kind == Platform::FoundProgramKind::Executable)
+                return {found.Path, {}};
+        }
+    }
+    return {{}, "No Python 3 interpreter found on PATH: install Python 3 (python.org on Windows, brew install "
+                "python on macOS) or set GE_PYTHON to its path."};
+}
 
 } // namespace GameEngine

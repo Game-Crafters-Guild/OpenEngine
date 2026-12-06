@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory_resource>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -51,7 +52,7 @@ void CollectStructuralPseudos(const GameEngine::SelectorChain& chain, uint32_t& 
 } // namespace
 
 void GameEngine::UIManager::RefreshDynamicStyleAnalysis(
-    const std::unordered_set<const GameEngine::Stylesheet*>& sheets,
+    const std::pmr::unordered_set<const GameEngine::Stylesheet*>& sheets,
     std::uint64_t sheetHash)
 {
     using namespace GameEngine;

@@ -13,6 +13,7 @@
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
@@ -55,6 +56,7 @@ struct ProbeCandidate
     Vector3 BoxAxisY{0.0f, 1.0f, 0.0f};
     Vector3 BoxAxisZ{0.0f, 0.0f, 1.0f};
     bool HasBox = false;
+    ECS::EntityHandle Entity;
     uint64_t SourceKey = 0;
 };
 
@@ -75,7 +77,7 @@ struct ProbeVolume
 struct NearestRejectedProbe
 {
     bool Valid = false;
-    uint32 EntityId = 0;
+    ECS::EntityHandle Entity;
     // How far the camera overshoots the volume, in world units: worst-axis overshoot
     // for a box (exact when one axis rejects, a lower bound when several do), radial
     // overshoot past the surface for an ellipsoid.
@@ -85,13 +87,13 @@ struct NearestRejectedProbe
     Vector3 HalfExtents{0.0f, 0.0f, 0.0f};
 };
 
-void RecordIfNearest(NearestRejectedProbe& nearest, uint32 entityId, float overshootWorld,
+void RecordIfNearest(NearestRejectedProbe& nearest, ECS::EntityHandle entity, float overshootWorld,
                      int worstAxis, const Vector3& cameraLocal, const Vector3& halfExtents)
 {
     if (nearest.Valid && overshootWorld >= nearest.OvershootWorld)
         return;
     nearest.Valid = true;
-    nearest.EntityId = entityId;
+    nearest.Entity = entity;
     nearest.OvershootWorld = overshootWorld;
     nearest.WorstAxis = worstAxis;
     nearest.CameraLocal = cameraLocal;
@@ -149,14 +151,16 @@ ProbeVolume ExtractProbeVolume(const Components::WorldTransform& xf)
     return volume;
 }
 
-// The selection weights and the capture radius use fp32 world positions.
-Vector3 ProjectToVolumeLocal(const ProbeVolume& volume, const Vector3& worldPos)
+// A world position in the frame of the probe volume. The offset from the center subtracts in double and
+// rounds to fp32 once, so the selection weights and the capture radius do not depend on the distance from
+// the world origin.
+Vector3 ProjectToVolumeLocal(const ProbeVolume& volume, const Mathematics::WorldPosition& worldPos)
 {
-    const Vector3 d = worldPos - (volume.Center - Mathematics::WorldPosition{});
+    const Vector3 d = worldPos - volume.Center;
     return Vector3(Vector3::Dot(d, volume.AxisX), Vector3::Dot(d, volume.AxisY), Vector3::Dot(d, volume.AxisZ));
 }
 
-float ComputeBoxCaptureRadius(const ProbeVolume& volume, const Vector3& capturePosition)
+float ComputeBoxCaptureRadius(const ProbeVolume& volume, const Mathematics::WorldPosition& capturePosition)
 {
     const Vector3 captureLocal = ProjectToVolumeLocal(volume, capturePosition);
     const Vector3 reach(volume.HalfExtents.x + std::fabs(captureLocal.x), volume.HalfExtents.y + std::fabs(captureLocal.y),
@@ -184,6 +188,120 @@ void CopyVolumeToCandidate(const ProbeVolume& volume, ProbeCandidate& candidate)
     candidate.BoxAxisY = volume.AxisY;
     candidate.BoxAxisZ = volume.AxisZ;
 }
+
+// The candidate that a probe with a resolved pose gives the camera. Returns nothing for a degenerate
+// volume, a camera outside the volume (recorded in nearestRejected) or a blend weight of zero.
+// With no camera, the probe is a candidate with distance 0 and weight 1.
+std::optional<ProbeCandidate> EvaluateProbe(ECS::EntityHandle entity, uint64 worldId,
+                                            const Components::ReflectionProbe& probe,
+                                            const Components::WorldTransform& xf,
+                                            const std::optional<Mathematics::WorldPosition>& cameraEye,
+                                            NearestRejectedProbe& nearestRejected)
+{
+    const ProbeVolume volume = ExtractProbeVolume(xf);
+    if (!volume.Valid)
+        return std::nullopt;
+
+    float normalizedDistanceSq = 0.0f;
+    float weight = 1.0f;
+    const Mathematics::WorldPosition capturePosition =
+        volume.Center + (volume.AxisX * probe.OriginOffsetX + volume.AxisY * probe.OriginOffsetY +
+                         volume.AxisZ * probe.OriginOffsetZ);
+    const bool hasBox = probe.BoxProjection;
+    const Vector3 originOffsetLocal(probe.OriginOffsetX, probe.OriginOffsetY, probe.OriginOffsetZ);
+    const float influenceRadius = hasBox
+                                      ? ComputeBoxCaptureRadius(volume, capturePosition)
+                                      : std::max({volume.HalfExtents.x, volume.HalfExtents.y, volume.HalfExtents.z}) +
+                                            std::sqrt(originOffsetLocal.LengthSquared());
+    if (cameraEye && hasBox)
+    {
+        const Vector3 local = ProjectToVolumeLocal(volume, *cameraEye);
+        const float ax = std::fabs(local.x);
+        const float ay = std::fabs(local.y);
+        const float az = std::fabs(local.z);
+        if (ax > volume.HalfExtents.x ||
+            ay > volume.HalfExtents.y ||
+            az > volume.HalfExtents.z)
+        {
+            const Vector3 overshoot(ax - volume.HalfExtents.x,
+                                    ay - volume.HalfExtents.y,
+                                    az - volume.HalfExtents.z);
+            const int worst = overshoot.x > overshoot.y
+                                  ? (overshoot.x > overshoot.z ? 0 : 2)
+                                  : (overshoot.y > overshoot.z ? 1 : 2);
+            RecordIfNearest(nearestRejected, entity, overshoot[worst], worst, local,
+                            volume.HalfExtents);
+            return std::nullopt;
+        }
+
+        const float nx = local.x / volume.HalfExtents.x;
+        const float ny = local.y / volume.HalfExtents.y;
+        const float nz = local.z / volume.HalfExtents.z;
+        normalizedDistanceSq = (nx * nx + ny * ny + nz * nz) / 3.0f;
+
+        const float distanceToEdge = std::min({
+            volume.HalfExtents.x - ax,
+            volume.HalfExtents.y - ay,
+            volume.HalfExtents.z - az});
+        const float blend = std::clamp(probe.BlendDistance, 0.0f, std::min({
+            volume.HalfExtents.x,
+            volume.HalfExtents.y,
+            volume.HalfExtents.z}));
+        if (blend > 0.0001f && distanceToEdge < blend)
+        {
+            weight = Math::Clamp01(distanceToEdge / blend);
+            if (weight <= 0.0f)
+                return std::nullopt;
+        }
+    }
+    else if (cameraEye)
+    {
+        const Vector3 local = ProjectToVolumeLocal(volume, *cameraEye);
+        const float nx = local.x / volume.HalfExtents.x;
+        const float ny = local.y / volume.HalfExtents.y;
+        const float nz = local.z / volume.HalfExtents.z;
+        const float normalizedRadiusSq = nx * nx + ny * ny + nz * nz;
+        if (normalizedRadiusSq > 1.0f)
+        {
+            // Radial overshoot past the ellipsoid surface, in world units: the camera
+            // sits at localLen, the surface at localLen / normalizedRadius along the
+            // same ray (normalizedRadius > 1 here).
+            const float localLen = std::sqrt(local.LengthSquared());
+            const float normalizedRadius = std::sqrt(normalizedRadiusSq);
+            RecordIfNearest(nearestRejected, entity,
+                            localLen * (1.0f - 1.0f / normalizedRadius), -1, local,
+                            volume.HalfExtents);
+            return std::nullopt;
+        }
+        const float normalizedRadius = std::sqrt(std::max(0.0f, normalizedRadiusSq));
+        normalizedDistanceSq = normalizedRadiusSq;
+
+        const float blend = std::clamp(probe.BlendDistance, 0.0f, influenceRadius);
+        if (blend > 0.0001f)
+        {
+            const float distanceToEdge = ComputeEllipsoidDistanceToEdge(
+                local, volume.HalfExtents, normalizedRadius);
+            if (distanceToEdge < blend)
+                weight = Math::Clamp01(distanceToEdge / blend);
+            if (weight <= 0.0f)
+                return std::nullopt;
+        }
+    }
+
+    ProbeCandidate candidate{};
+    candidate.Probe = probe;
+    candidate.Priority = probe.Priority;
+    candidate.NormalizedDistanceSq = normalizedDistanceSq;
+    candidate.Weight = weight;
+    candidate.InfluenceRadius = influenceRadius;
+    candidate.Position = capturePosition;
+    candidate.HasBox = hasBox;
+    if (hasBox)
+        CopyVolumeToCandidate(volume, candidate);
+    candidate.Entity = entity;
+    candidate.SourceKey = Hashing::HashCombine(worldId, entity.Bits());
+    return candidate;
+}
 } // namespace
 
 void ReflectionProbeSystem::Update(ECS::World& world, float32 /*deltaTime*/)
@@ -192,134 +310,42 @@ void ReflectionProbeSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     if (!rs)
         return;
 
-    Vector3 cameraPos{0.0f, 0.0f, 0.0f};
+    std::optional<Mathematics::WorldPosition> cameraEye;
     const std::optional<Camera> activeCamera = FindActiveCamera(world);
-    const bool hasCamera = activeCamera.has_value();
-    if (hasCamera)
-        cameraPos = activeCamera->Eye() - Mathematics::WorldPosition{};
+    if (activeCamera.has_value())
+        cameraEye = activeCamera->Eye();
 
     ProbeCandidate best{};
     bool found = false;
     NearestRejectedProbe nearestRejected{};
+    bool hasUnresolvedProbe = false;
 
     auto q = world.Query<
         ECS::Read<Components::ReflectionProbe>,
-        ECS::Read<Components::WorldTransform>>();
+        ECS::Read<Components::WorldTransform>,
+        ECS::Optional<Components::Transform>>();
 
-    q
-     .Each([&](ECS::EntityHandle e,
-               const Components::ReflectionProbe& probe,
-               const Components::WorldTransform& xf) {
-        const ProbeVolume volume = ExtractProbeVolume(xf);
-        if (!volume.Valid)
+    q.Each([&world, &cameraEye, &nearestRejected, &hasUnresolvedProbe, &best, &found](
+               ECS::EntityHandle entity, const Components::ReflectionProbe& probe, const Components::WorldTransform& xf,
+               const Components::Transform* transform) {
+        if (!xf.HoldsPose(transform != nullptr))
+        {
+            hasUnresolvedProbe = true;
             return;
-
-        float normalizedDistanceSq = 0.0f;
-        float weight = 1.0f;
-        const Mathematics::WorldPosition capturePosition =
-            volume.Center + (volume.AxisX * probe.OriginOffsetX + volume.AxisY * probe.OriginOffsetY +
-                             volume.AxisZ * probe.OriginOffsetZ);
-        const bool hasBox = probe.BoxProjection;
-        const Vector3 originOffsetLocal(probe.OriginOffsetX, probe.OriginOffsetY, probe.OriginOffsetZ);
-        const float influenceRadius = hasBox
-                                          ? ComputeBoxCaptureRadius(volume, capturePosition - Mathematics::WorldPosition{})
-                                          : std::max({volume.HalfExtents.x, volume.HalfExtents.y, volume.HalfExtents.z}) +
-                                                std::sqrt(originOffsetLocal.LengthSquared());
-        if (hasCamera && hasBox)
-        {
-            const Vector3 local = ProjectToVolumeLocal(volume, cameraPos);
-            const float ax = std::fabs(local.x);
-            const float ay = std::fabs(local.y);
-            const float az = std::fabs(local.z);
-            if (ax > volume.HalfExtents.x ||
-                ay > volume.HalfExtents.y ||
-                az > volume.HalfExtents.z)
-            {
-                const Vector3 overshoot(ax - volume.HalfExtents.x,
-                                        ay - volume.HalfExtents.y,
-                                        az - volume.HalfExtents.z);
-                const int worst = overshoot.x > overshoot.y
-                                      ? (overshoot.x > overshoot.z ? 0 : 2)
-                                      : (overshoot.y > overshoot.z ? 1 : 2);
-                RecordIfNearest(nearestRejected, e.id, overshoot[worst], worst, local,
-                                volume.HalfExtents);
-                return;
-            }
-
-            const float nx = local.x / volume.HalfExtents.x;
-            const float ny = local.y / volume.HalfExtents.y;
-            const float nz = local.z / volume.HalfExtents.z;
-            normalizedDistanceSq = (nx * nx + ny * ny + nz * nz) / 3.0f;
-
-            const float distanceToEdge = std::min({
-                volume.HalfExtents.x - ax,
-                volume.HalfExtents.y - ay,
-                volume.HalfExtents.z - az});
-            const float blend = std::clamp(probe.BlendDistance, 0.0f, std::min({
-                volume.HalfExtents.x,
-                volume.HalfExtents.y,
-                volume.HalfExtents.z}));
-            if (blend > 0.0001f && distanceToEdge < blend)
-            {
-                weight = Math::Clamp01(distanceToEdge / blend);
-                if (weight <= 0.0f)
-                    return;
-            }
         }
-        else if (hasCamera)
+        const std::optional<ProbeCandidate> candidate =
+            EvaluateProbe(entity, world.GetWorldId(), probe, xf, cameraEye, nearestRejected);
+        if (candidate && (!found || IsBetterCandidate(*candidate, best)))
         {
-            const Vector3 local = ProjectToVolumeLocal(volume, cameraPos);
-            const float nx = local.x / volume.HalfExtents.x;
-            const float ny = local.y / volume.HalfExtents.y;
-            const float nz = local.z / volume.HalfExtents.z;
-            const float normalizedRadiusSq = nx * nx + ny * ny + nz * nz;
-            if (normalizedRadiusSq > 1.0f)
-            {
-                // Radial overshoot past the ellipsoid surface, in world units: the camera
-                // sits at localLen, the surface at localLen / normalizedRadius along the
-                // same ray (normalizedRadius > 1 here).
-                const float localLen = std::sqrt(local.LengthSquared());
-                const float normalizedRadius = std::sqrt(normalizedRadiusSq);
-                RecordIfNearest(nearestRejected, e.id,
-                                localLen * (1.0f - 1.0f / normalizedRadius), -1, local,
-                                volume.HalfExtents);
-                return;
-            }
-            const float normalizedRadius = std::sqrt(std::max(0.0f, normalizedRadiusSq));
-            normalizedDistanceSq = normalizedRadiusSq;
-
-            const float blend = std::clamp(probe.BlendDistance, 0.0f, influenceRadius);
-            if (blend > 0.0001f)
-            {
-                const float distanceToEdge = ComputeEllipsoidDistanceToEdge(
-                    local, volume.HalfExtents, normalizedRadius);
-                if (distanceToEdge < blend)
-                    weight = Math::Clamp01(distanceToEdge / blend);
-                if (weight <= 0.0f)
-                    return;
-            }
-        }
-
-        ProbeCandidate candidate{};
-        candidate.Probe = probe;
-        candidate.Priority = probe.Priority;
-        candidate.NormalizedDistanceSq = normalizedDistanceSq;
-        candidate.Weight = weight;
-        candidate.InfluenceRadius = influenceRadius;
-        candidate.Position = capturePosition;
-        candidate.HasBox = hasBox;
-        if (hasBox)
-            CopyVolumeToCandidate(volume, candidate);
-        candidate.SourceKey = (static_cast<uint64_t>(world.GetWorldId()) << 32u) ^
-                              static_cast<uint64_t>(e.id);
-
-        if (!found || IsBetterCandidate(candidate, best))
-        {
-            best = candidate;
+            best = *candidate;
             found = true;
         }
     });
 
+    // A probe whose pose is not resolved yet can still accept the camera on the next frame:
+    // keep the current source and decide then, with no warning and no swap to the sky.
+    if (!found && hasUnresolvedProbe)
+        return;
     if (!found)
     {
         // Selection is camera-driven, so when every enabled probe rejects the camera the
@@ -337,7 +363,7 @@ void ReflectionProbeSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                     "axis (camera local ({:.2f}, {:.2f}, {:.2f}) against half-extents "
                     "({:.2f}, {:.2f}, {:.2f})). Grow that probe's Transform.scale on that "
                     "axis, or move the camera inside.",
-                    nearestRejected.EntityId, nearestRejected.OvershootWorld,
+                    nearestRejected.Entity.ToString(), nearestRejected.OvershootWorld,
                     "XYZ"[nearestRejected.WorstAxis], nearestRejected.CameraLocal.x,
                     nearestRejected.CameraLocal.y, nearestRejected.CameraLocal.z,
                     nearestRejected.HalfExtents.x, nearestRejected.HalfExtents.y,
@@ -350,7 +376,7 @@ void ReflectionProbeSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                     "(camera local ({:.2f}, {:.2f}, {:.2f}) against half-extents ({:.2f}, "
                     "{:.2f}, {:.2f})). Grow that probe's Transform.scale, or move the camera "
                     "inside.",
-                    nearestRejected.EntityId, nearestRejected.OvershootWorld,
+                    nearestRejected.Entity.ToString(), nearestRejected.OvershootWorld,
                     nearestRejected.CameraLocal.x, nearestRejected.CameraLocal.y,
                     nearestRejected.CameraLocal.z, nearestRejected.HalfExtents.x,
                     nearestRejected.HalfExtents.y, nearestRejected.HalfExtents.z);
@@ -386,6 +412,7 @@ void ReflectionProbeSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     desc.MaxDistance = std::max(0.0f, best.Probe.MaxDistance);
     desc.CapturedLayers = best.Probe.CapturedLayers;
     desc.WorldId = world.GetWorldId();
+    desc.ProbeEntity = best.Entity;
     desc.SourceKey = best.SourceKey != 0 ? best.SourceKey : 1u;
     desc.Intensity = std::max(0.0f, best.Probe.Intensity) * best.Weight;
     desc.ExposureEV = best.Probe.ExposureEV;

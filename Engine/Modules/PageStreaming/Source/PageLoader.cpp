@@ -7,8 +7,7 @@
 
 #include "Bc5PageCodec.h"
 
-#include "AssetCore/Asset.h"
-#include "Assets/AssetIOService.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/ObjectPool.h"
 #include "Types/ByteBuffer.h"
@@ -30,11 +29,13 @@ struct FetchState;
 struct PendingPageFetch
 {
     std::shared_ptr<FetchState> State; // keeps the fetcher's state alive while the fetch is in flight
-    PageSource Source;                 // a store fetch holds only the store
+    PageSource Source;                 // the fetch's source, copied at Fetch
     PageAddress Address;
     std::shared_ptr<std::atomic<bool>> Cancel;
     PageFetchTag Tag;
     PageFetchOutcome Outcome;
+    FileSystem::FileRead Read;             // a store page read on its store's read queue
+    FileSystem::FileReadResult ReadResult; // written by the queue before its continuation runs
     std::atomic<bool> Ended{false};
     std::atomic<uint32> Holders{0};
 };
@@ -45,27 +46,9 @@ struct FetchState
     std::mutex Mutex;
     std::vector<PendingPageFetch*> Ended;  // under Mutex: the fetches whose last holder let go
     std::vector<PendingPageFetch*> Taking; // the owner's thread: swapped with Ended by Finished
-    // Under Mutex: the buffers Reuse gave back, reserved to SpareLimit so a push never allocates.
-    std::vector<std::shared_ptr<std::vector<uint8>>> Spares;
-    uint32 SpareLimit = 0;
     // New and Delete run on the owner's thread. The pool destroys the fetches nobody took.
     Memory::ObjectPool<PendingPageFetch> Fetches{"PageStreaming.PageFetches"};
 };
-
-// A spare buffer that holds `bytes` bytes, or a new empty one.
-std::shared_ptr<std::vector<uint8>> TakeSpare(FetchState& state, std::size_t bytes)
-{
-    std::lock_guard lock(state.Mutex);
-    for (std::shared_ptr<std::vector<uint8>>& spare : state.Spares)
-        if (spare->size() == bytes)
-        {
-            std::shared_ptr<std::vector<uint8>> taken = std::move(spare);
-            spare = std::move(state.Spares.back());
-            state.Spares.pop_back();
-            return taken;
-        }
-    return std::make_shared<std::vector<uint8>>();
-}
 
 bool IsSet(const std::shared_ptr<std::atomic<bool>>& cancel)
 {
@@ -74,7 +57,7 @@ bool IsSet(const std::shared_ptr<std::atomic<bool>>& cancel)
 
 // One reference to a fetch in flight, held by each callback that can end it. It is one pointer, so a
 // callback that holds only this fits in std::function's own storage. The last holder to go queues the
-// fetch for Finished, ended as cancelled if nothing ended it (a decode job dropped without running).
+// fetch for Finished, ended as cancelled if nothing ended it (a fetch job dropped without running).
 class PageFetchHolder
 {
 public:
@@ -123,51 +106,7 @@ private:
     PendingPageFetch* m_Fetch;
 };
 
-// The decode continuation of a store page: its stored bytes to its loaded bytes.
-void DecodeStorePage(const PageFetchHolder& holder, const ByteBuffer& bytes)
-{
-    PendingPageFetch& fetch = holder.Fetch();
-    if (IsSet(fetch.Cancel))
-    {
-        holder.End("the page load was cancelled", false);
-        return;
-    }
-    std::shared_ptr<std::vector<uint8>> payload = TakeSpare(*fetch.State, fetch.Source.PayloadBytes());
-    if (!fetch.Source.Store->DecodePayload(fetch.Address, bytes, *payload))
-    {
-        holder.End("the page's bytes are not its stored size", false);
-        return;
-    }
-    holder.Take(PageFetchOutcome{fetch.Address, std::move(payload), {}, false});
-}
-
-// Reads the store page of `holder`'s fetch on the reader threads and decodes it on a Background job.
-// A page that is not in the store ends the fetch here.
-void ReadStorePage(AssetIOService& io, const PageFetchHolder& holder)
-{
-    PendingPageFetch& fetch = holder.Fetch();
-    const PageStoreReader& store = *fetch.Source.Store;
-    const PageIndexEntry* entry = store.Layout().FindPresent(fetch.Address);
-    if (!entry)
-    {
-        holder.End("the page is not in the store", true);
-        return;
-    }
-    AssetIOService::ReadRequest read;
-    read.Metadata.Path = store.File();
-    read.Priority = AssetLoadPriority::High;
-    read.RangeOffset = store.BaseOffset() + entry->Offset;
-    read.RangeBytes = store.Layout().StoredBytes(*entry);
-    read.CancelRequested = fetch.Cancel;
-    read.ProcessData = [holder](ByteBuffer bytes) {
-        DecodeStorePage(holder, bytes);
-        return SharedPtr<Asset>(); // a page is not an asset
-    };
-    read.OnFailure = [holder](const String& error) { holder.End(error, false); };
-    io.SubmitRead(std::move(read));
-}
-
-// A generated or plane page, or a store page without the reader threads, on the calling thread.
+// The page of `holder`'s fetch, from any source, on the calling thread.
 void RunFetch(const PageFetchHolder& holder)
 {
     PendingPageFetch& fetch = holder.Fetch();
@@ -177,6 +116,47 @@ void RunFetch(const PageFetchHolder& holder)
         return;
     }
     holder.Take(FetchPage(fetch.Source, fetch.Address));
+}
+
+// Decodes the stored bytes of a store page that the store's read queue read, on a Background job.
+void DecodeStoreRead(const PageFetchHolder& holder)
+{
+    PendingPageFetch& fetch = holder.Fetch();
+    const FileSystem::FileReadResult& read = fetch.ReadResult;
+    if (read.Status == FileSystem::FileReadStatus::Cancelled)
+    {
+        holder.End(IsSet(fetch.Cancel) ? "the stream was restarted" : "the page fetch was cancelled", false);
+        return;
+    }
+    auto payload = std::make_shared<std::vector<uint8>>();
+    if (read.Status != FileSystem::FileReadStatus::Complete ||
+        !fetch.Source.Store->DecodePayload(fetch.Address, read.Bytes, *payload))
+    {
+        holder.End("the page store could not be read", false);
+        return;
+    }
+    PageFetchOutcome outcome;
+    outcome.Address = fetch.Address;
+    outcome.Bytes = std::move(payload);
+    holder.Take(std::move(outcome));
+}
+
+// Queues the read of a store page on `reads`; the continuation decodes it. An absent page ends here,
+// before any read, as FetchPage decides it.
+void QueueStoreRead(const PageFetchHolder& holder, FileSystem::FileReadQueue& reads)
+{
+    PendingPageFetch& fetch = holder.Fetch();
+    const PageStoreReader& store = *fetch.Source.Store;
+    const PageIndexEntry* entry = store.Layout().FindPresent(fetch.Address);
+    if (!entry)
+    {
+        holder.End({}, true);
+        return;
+    }
+    // The fetch holds the store, so the store's path stays in place until the continuation runs.
+    fetch.Read = FileSystem::FileRead{&store.File(), store.BaseOffset() + entry->Offset, store.Layout().StoredBytes(*entry)};
+    reads.Submit({&fetch.Read, 1}, {&fetch.ReadResult, 1}, JobSystem::JobPriority::Background, fetch.Cancel,
+                 [holder]() { DecodeStoreRead(holder); });
 }
 
 // Page `address` of every plane of `source`, the planes' bytes one after the other. A single plane's
@@ -257,15 +237,12 @@ struct PageFetcher::Shared : FetchState
 {
 };
 
-PageFetcher::PageFetcher(JobSystem::WorkStealingThreadPool* pool, AssetIOService* io, uint32 loadsInFlight)
-    : m_Pool(pool)
-    , m_Io(io)
+PageFetcher::PageFetcher(FileSystem::FileReadQueue* reads, uint32 loadsInFlight)
+    : m_Reads(reads)
     , m_Shared(std::make_shared<Shared>())
 {
     m_Shared->Ended.reserve(loadsInFlight);
     m_Shared->Taking.reserve(loadsInFlight);
-    m_Shared->Spares.reserve(loadsInFlight);
-    m_Shared->SpareLimit = loadsInFlight;
 }
 
 PageFetcher::~PageFetcher() = default;
@@ -280,17 +257,13 @@ void PageFetcher::Fetch(const PageSource& source, const PageAddress& address,
     fetch.Tag = tag;
     fetch.Outcome.Address = address;
     const PageFetchHolder holder(fetch);
-    if (source.Store && m_Io)
-    {
-        fetch.Source.Store = source.Store;
-        ReadStorePage(*m_Io, holder);
-        return;
-    }
     fetch.Source = source;
-    if (m_Pool)
-        m_Pool->Submit([holder]() { RunFetch(holder); }, JobSystem::JobPriority::Background);
-    else
+    if (!m_Reads)
         RunFetch(holder);
+    else if (source.Store)
+        QueueStoreRead(holder, *m_Reads);
+    else
+        m_Reads->Pool().Submit([holder]() { RunFetch(holder); }, JobSystem::JobPriority::Background);
 }
 
 void PageFetcher::Finished(std::vector<FinishedPageFetch>& finished)
@@ -307,17 +280,6 @@ void PageFetcher::Finished(std::vector<FinishedPageFetch>& finished)
         state.Fetches.Delete(fetch);
     }
     state.Taking.clear();
-}
-
-void PageFetcher::Reuse(std::shared_ptr<const std::vector<uint8>> bytes)
-{
-    if (!bytes || bytes.use_count() != 1)
-        return;
-    FetchState& state = *m_Shared;
-    std::lock_guard lock(state.Mutex);
-    // Every fetch makes its bytes as a mutable vector, so a later decode may write them again.
-    if (state.Spares.size() < state.SpareLimit)
-        state.Spares.push_back(std::const_pointer_cast<std::vector<uint8>>(std::move(bytes)));
 }
 
 uint32 PageSource::PayloadBytes() const

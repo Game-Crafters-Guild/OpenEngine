@@ -14,14 +14,12 @@
 
 #include "Scripting/ScriptingABI.h"
 #include "Assets/FileWatchingService.h"
+#include "Jobs/HeldWorkers.h"
 #include "Jobs/MockHotReloadDependencies.h"
+#include "TestTempDir.h"
+#include "WatchedFileEvents.h"
 
-// GE_* stubs come from Engine/Source/HotReloadNativeStubs.cpp, added to this
-// target via CMake with /wd4273 (silences the dllimport-vs-definition warning).
-
-// TODO: These HotReload stress tests depend on a .NET runtimeconfig.json being present under ScriptAssemblies/<Config>/net10.0/.
-// When missing, the pipeline returns "Pipeline execution cancelled" and tests may time out. Add a proper fixture or
-// runtime path injection; deferring here since it’s outside the PascalCase Task/TaskHandle migration scope.
+// GE_* stubs come from Engine/Source/HotReloadNativeStubs.cpp, which Engine compiles.
 
 using namespace GameEngine;
 
@@ -34,9 +32,8 @@ protected:
         // Initialize test environment
         Logger::Log::SetLogLevel(Logger::LogLevel::Debug);
 
-        // Create test directory
-        testDir = std::filesystem::temp_directory_path() / "hotreload_stress_test";
-        std::filesystem::create_directories(testDir);
+        // A folder of this process only: a second run or a folder left by an earlier run cannot share it.
+        testDir = GameEngine::TestUtils::MakeUniqueTempDirectory("hotreload_stress_test");
 
         // Create test assembly file
         testAssemblyPath = testDir / "TestAssembly.dll";
@@ -68,17 +65,9 @@ protected:
     }
 
     void createTestAssembly() {
-        // Create a minimal test assembly file
+        // A file that passes the preparation's checks
         std::ofstream file(testAssemblyPath, std::ios::binary);
-
-        // Write minimal PE header for testing
-        std::vector<uint8_t> minimalPE = {
-            0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, // DOS header
-            0x04, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
-            0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-        };
-
+        const std::vector<uint8_t> minimalPE = GameEngine::Tests::MakeMinimalPortableExecutable();
         file.write(reinterpret_cast<const char*>(minimalPE.data()), minimalPE.size());
         file.close();
     }
@@ -312,7 +301,7 @@ TEST_F(HotReloadStressTest, ThreadPoolTaskStressTest) {
                         // Bounded wait to avoid indefinite hang in stress runs
                         auto waitStart = std::chrono::steady_clock::now();
                         const auto kMaxWait = std::chrono::milliseconds(200);
-                        while (!handle.IsCompleted() && !handle.HasFailed() &&
+                        while (!handle.IsDone() &&
                                (std::chrono::steady_clock::now() - waitStart) < kMaxWait) {
                             std::this_thread::sleep_for(std::chrono::microseconds(50));
                         }
@@ -348,6 +337,43 @@ TEST_F(HotReloadStressTest, ThreadPoolTaskStressTest) {
     EXPECT_LT(errors.load(), tasksProcessed.load() / 10); // Less than 10% error rate
 }
 
+namespace {
+
+// FileWatcher holds the later changes of a burst for its debounce window (DEBOUNCE_DELAY, 100 ms)
+// and fires a held change at that deadline. The window is not public.
+constexpr auto kWatcherDebounceWindow = std::chrono::milliseconds(100);
+// Margin for a watch thread that wakes late under load.
+constexpr auto kWatcherWakeMargin = std::chrono::milliseconds(50);
+
+// A held change fires at most two windows after the delivery before it, so no delivery is
+// still held when a longer quiet period ends.
+constexpr auto kQuietPeriod = 2 * (kWatcherDebounceWindow + kWatcherWakeMargin);
+
+// At most one delivery per debounce window, plus the held one at the end of the burst: four allows
+// a burst of up to three windows. With no debounce, every notification of the burst is delivered.
+constexpr int kMaxDeliveriesPerBurst = 4;
+
+// Waits until `witness` gets no delivery for `quietPeriod`; false when `deadline` passes first.
+bool WaitForQuietDeliveries(const ::TestUtils::FileEventWitness& witness, std::chrono::milliseconds quietPeriod,
+                            std::chrono::steady_clock::time_point deadline) {
+    int lastCount = witness.Count();
+    auto lastChange = std::chrono::steady_clock::now();
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - lastChange);
+    return GameEngine::Tests::WaitUntil(
+        [&] {
+            const int count = witness.Count();
+            const auto now = std::chrono::steady_clock::now();
+            if (count != lastCount) {
+                lastCount = count;
+                lastChange = now;
+            }
+            return now - lastChange >= quietPeriod;
+        },
+        remaining);
+}
+
+} // namespace
+
 /**
  * @brief Test file watcher debouncing under rapid file changes
  */
@@ -355,42 +381,37 @@ TEST_F(HotReloadStressTest, FileWatcherDebouncingTest) {
     Logger::Log::Info("Starting file watcher debouncing stress test");
 
     const int numFileChanges = 200;
-    const int changeIntervalMs = 5; // Very rapid changes
-    std::atomic<int> hotReloadTriggers{0};
 
-    // Create a centralized file watcher subscription for the test directory (.dll changes)
+    // FileWatcher drops build artifacts such as .dll, so the burst edits a script source, as a user does.
+    const std::filesystem::path scriptPath = testDir / "TestScript.cs";
+    std::ofstream(scriptPath) << "// edit 0\n";
+
     auto& fws = GameEngine::FileWatchingService::GetInstance();
-    auto callback = [&hotReloadTriggers](const FileChangeEvent& event) {
-        (void)event;
-        hotReloadTriggers.fetch_add(1);
-    };
-    GameEngine::FilePattern pattern(testDir, ".*", {".dll"}, /*recursive*/ false);
-    auto subscription = fws.Subscribe(pattern, callback, /*priority*/ 0);
+    ::TestUtils::FileEventWitness watcherDeliveries(testDir, scriptPath);
     ASSERT_TRUE(fws.StartWatching());
+    ASSERT_TRUE(::TestUtils::WaitUntilWatchingIsArmed(testDir)) << "The watcher never delivered an event";
 
-    // Simulate rapid file changes
-    std::thread fileChangeThread([this, changeIntervalMs]() {
-        for (int i = 0; i < numFileChanges; ++i) {
-            modifyTestAssembly();
-            std::this_thread::sleep_for(std::chrono::milliseconds(changeIntervalMs));
-        }
-    });
+    // Back-to-back writes: the delivery count follows the burst's length, so a sleep per write
+    // (rounded up by the system timer, longer under load) would decide the upper bound.
+    for (int edit = 1; edit <= numFileChanges; ++edit)
+        std::ofstream(scriptPath, std::ios::app) << "// edit " << edit << "\n";
 
-    // Wait for file changes to complete
-    fileChangeThread.join();
+    // The first change of a burst is delivered at once; later ones in the window are held.
+    constexpr auto kDeliveryTimeout = std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + kDeliveryTimeout;
+    EXPECT_TRUE(GameEngine::Tests::WaitUntil([&] { return watcherDeliveries.Count() > 0; }, kDeliveryTimeout))
+        << "The watcher delivered no change of the burst";
+    EXPECT_TRUE(WaitForQuietDeliveries(watcherDeliveries, kQuietPeriod, deadline))
+        << "The watcher did not stop delivering within " << kDeliveryTimeout.count() << " s";
 
-    // Wait for debouncing to settle
-    std::this_thread::sleep_for(std::chrono::milliseconds(800));
-
-    // Stop watching before assertions to flush any pending events
+    // After the quiet period no delivery is held, and after StopWatching the count cannot grow.
     fws.StopWatching();
 
-    Logger::Log::Info("File watcher debouncing test completed: {} file changes resulted in {} hot-reload triggers",
-                numFileChanges, hotReloadTriggers.load());
+    Logger::Log::Info("File watcher debouncing test completed: {} file changes resulted in {} watcher deliveries",
+                numFileChanges, watcherDeliveries.Count());
 
-    // Verify debouncing worked (should have significantly fewer triggers than changes)
-    EXPECT_LT(hotReloadTriggers.load(), numFileChanges / 2); // At least 50% reduction
-    EXPECT_GT(hotReloadTriggers.load(), 0); // But some triggers should occur
+    EXPECT_LE(watcherDeliveries.Count(), kMaxDeliveriesPerBurst);
+    EXPECT_GT(watcherDeliveries.Count(), 0);
 }
 
 /**

@@ -2,10 +2,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "Mathematics/Vector2.h"
 #include "UI/Controls/BaseField.h"
 #include "UI/Interaction/DismissablePopup.h"
 #include "UI/UIEvents.h"
@@ -14,6 +16,7 @@ namespace GameEngine {
 
 class UIElement;
 class Label;
+class ScrollView;
 
 // Simple string-valued dropdown control with two presentation modes:
 //  - UI mode: pure UI popup list built from child elements.
@@ -46,10 +49,19 @@ public:
         // option's picture small; the icon slot is then not drawn. Native mode shows
         // labels only.
         std::string pictureClass;
-        // Optional line under the label in a picture row: what the option does, in a few
-        // words. A row without pictures does not show it.
+        // Optional line under the label: what the option does, in a few words. A text row
+        // shows it from DropdownDescriptionRow.uxml, a picture row beside its picture.
+        // Native mode does not show it.
         std::string description;
+        // An action row runs the action callback (SetOnAction) with its value and never
+        // becomes the selection: "New Hand Paint" at the end of a list of targets.
+        bool action = false;
+        // A rule above the row, so the rows from here read apart from the rows before. The
+        // row draws it with the class dropdown-item-separated. Native mode does not show it.
+        bool separatorBefore = false;
     };
+
+    using ActionCallback = std::function<void(const std::string& value)>;
 
     using NativeMenuInvoker = std::function<void(
         Dropdown& dropdown,
@@ -91,6 +103,16 @@ public:
     // values match no preset sets "Custom" here and selects -1, so the state reads in
     // the field without being an entry the user can pick. Empty by default.
     void SetNoSelectionText(std::string text);
+
+    // The header text in place of the selected option's label, for a header that says
+    // more than its row: the row "Auto" with the header "Auto: Hand Paint". Empty shows
+    // the label, or the no-selection text. It stays after a pick: set it again when the
+    // selection changes.
+    void SetHeaderText(std::string text);
+
+    // Called with the value of an action row (Option::action) the user picks. The
+    // selection and the value do not change.
+    void SetOnAction(ActionCallback callback) { m_OnAction = std::move(callback); }
 
     const std::string& GetSelectedValue() const;
     void SetSelectedValue(const std::string& value);
@@ -134,8 +156,16 @@ public:
     void OnPostLayout() override;
 
 private:
+    // Tests and tooling reach the popup's scroll view and rows through UI/Internal/DropdownAccess.h.
+    friend struct DropdownAccess;
+
     // The option the current index names, or null when nothing is selected.
     const Option* SelectedOption() const;
+    // True when `index` names an option that can become the selection: in range, not an action row.
+    bool IsSelectable(int index) const;
+    // A pick of the row at `index` from the popup or the native menu: runs an action row's
+    // action, else selects the option.
+    void ChooseRow(int index);
 
     void EnsureHeader();
     // What the options draw beside their labels. Pictures take the place of icons
@@ -156,6 +186,7 @@ private:
     void RemoveHeaderArt();
     void BuildIconRow(Label& row, const Option& option);
     void BuildPictureRow(Label& row, const Option& option);
+    void BuildDescriptionRow(Label& row, const Option& option);
     void EnsureItemsContainer();
     void RebuildUiItems();
     void UpdateHeaderLabel();
@@ -164,11 +195,19 @@ private:
     void UpdatePopupWidthClass();
     void UpdateTextRowClass(UIElement& row) const;
     void SyncItemSelectionClasses();
-    void UpdatePopupPlacement();
+    void SetHighlightedIndex(int index, bool scrollIntoView);
+    // A pointer move over the row at `index`: only a move to a new position lights the row.
+    void OnRowPointerMove(int index, const Mathematics::Vector2& pointer);
+    void ScrollRowIntoView(int index);
+    int RowsInView() const;
+    void ClearPendingScrollToActive();
+    bool HandleOpenMenuKey(int key);
+    bool UpdatePopupPlacement();
 
     Mode                    m_Mode{Mode::Ui};
     std::vector<Option>     m_Options;
     int                     m_SelectedIndex{-1};
+    int                     m_HighlightedIndex{-1};
     UIElement*              m_HeaderContainer{nullptr};
     Label*                  m_HeaderLabel{nullptr};
     UIElement*              m_HeaderArt{nullptr};
@@ -177,9 +216,22 @@ private:
     std::string             m_HeaderArtClass;
     UIElement*              m_Chevron{nullptr};
     std::string             m_NoSelectionText;
+    std::string             m_HeaderText;
+    ActionCallback          m_OnAction;
     UIElement*              m_ItemsContainer{nullptr};
+    ScrollView*             m_ItemsScroll{nullptr};
+    // The popup row of each option, by option index.
+    std::vector<Label*>     m_ItemRows;
     NativeMenuInvoker       m_NativeMenuInvoker;
     bool                    m_AutoWidthPopup{false};
+    // Set by SetOptions or row builders without a manager; OpenMenuUi rebuilds rows while true.
+    bool                    m_ItemsStale{false};
+    // The pointer position of the last row move or of the opening, so a pointer that does not move lights no row.
+    std::optional<Mathematics::Vector2> m_LastRowPointer;
+    // Set by OpenMenuUi and open-list rebuilds; OnPostLayout scrolls the active row once placement settles.
+    bool                    m_PendingScrollToActive{false};
+    // Placement-settled passes in which the shown vertical scrollbar still resolves to display none; OnPostLayout resets it.
+    int                     m_PendingScrollSettledPasses{0};
     // The art any option declares: the whole control then reserves the leading
     // column so annotated and unannotated rows align.
     OptionArt               m_OptionArt{OptionArt::None};

@@ -121,6 +121,18 @@ RTShadowMaskService::~RTShadowMaskService()
     // BLAS/TLAS objects are backend-owned; the device tears the backend down.
 }
 
+Mathematics::Matrix4x4 RTShadowMaskService::WorldFromView(const Rendering::CameraData& camera)
+{
+    // The 3x3 block of the inverse reads only the view's rotation. The translation is the stored eye,
+    // rounded once into the TLAS's 32-bit world frame.
+    Mathematics::Matrix4x4 worldFromView = Mathematics::Inverse(camera.view);
+    const Mathematics::Vector3 eye = CameraEye(camera) - Mathematics::WorldPosition{};
+    worldFromView[3][0] = eye.x;
+    worldFromView[3][1] = eye.y;
+    worldFromView[3][2] = eye.z;
+    return worldFromView;
+}
+
 uint32_t RTShadowMaskService::GetBlasCount() const
 {
     return m_SceneAS ? m_SceneAS->GetBlasCount() : 0u;
@@ -588,12 +600,12 @@ Rendering::MaterialKeyword RTShadowMaskService::ContributeWorldPass(
         const auto* sun = SelectPrimaryDirectional(services.GetWorldLights(view->worldId));
         if (sun && sun->castsShadows != 0)
         {
-            float towardLight[3] = {-sun->directionWS[0], -sun->directionWS[1], -sun->directionWS[2]};
-            const float length = std::sqrt(towardLight[0] * towardLight[0] +
-                towardLight[1] * towardLight[1] + towardLight[2] * towardLight[2]);
+            const Mathematics::Vector3 towardLightUnnormalized =
+                Mathematics::Vector3(sun->directionWS[0], sun->directionWS[1], sun->directionWS[2]) * -1.0f;
+            const float length = towardLightUnnormalized.Length();
             if (length > 1e-6f)
             {
-                for (float& value : towardLight) value /= length;
+                const Mathematics::Vector3 towardLight = towardLightUnnormalized / length;
                 float maxShadowDistance = 100.0f;
                 const TerrainShadowMap* terrainShadow = nullptr;
                 if (auto* feature = services.GetFeature<ShadowMapRenderFeature>();
@@ -624,14 +636,14 @@ Rendering::MaterialKeyword RTShadowMaskService::ContributeWorldPass(
 Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
     Rendering::RenderGraph::RGFrame& frame, uint32_t viewId,
     Rendering::RenderGraph::RGTexture depth, const Rendering::CameraData& cam,
-    const float* lightDirTowardLightWS, float maxShadowDistance, float distanceFadeFraction,
+    const Mathematics::Vector3& lightDirTowardLightWS, float maxShadowDistance, float distanceFadeFraction,
     float lightAngularDiameterDegrees, bool accumulatesHistory,
     Components::RayTracedShadowQuality quality, const TerrainShadowMap* terrainShadow)
 {
     namespace RG = Rendering::RenderGraph;
     const bool highQuality = quality == Components::RayTracedShadowQuality::Quality;
 
-    if (!CanDeclareMaskPass() || !depth.IsValid() || !lightDirTowardLightWS)
+    if (!CanDeclareMaskPass() || !depth.IsValid())
         return {};
     // Thumbnail cameras before their first update: inverting a zero proj
     // produces NaN that propagates into every ray.
@@ -693,24 +705,22 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
         Mathematics::Vector4 TerrainGrid3;
         uint32_t TerrainSource[4]; // x = 1 when present; y = map side (texels); z = lit field levels (0: none)
         Mathematics::Vector4 TerrainView; // x = the terrain draw's level scale (TerrainShadowMap::DrawLevelScale)
-        Mathematics::Vector4 TerrainHeightSpan; // xy = the extent the height texture spans; zw = 0
     };
-    static_assert(sizeof(MaskParamsUBO) == 288, "must match rt_shadow_mask.comp's RTShadowMaskParams");
+    static_assert(sizeof(MaskParamsUBO) == 272, "must match rt_shadow_mask.comp's RTShadowMaskParams");
     auto ub = frame.AllocUpload<MaskParamsUBO>();
     if (!ub.Valid())
         return {};
 
     GameEngine::Mathematics::Matrix4x4 projM = cam.proj;
     const GameEngine::Mathematics::Matrix4x4 invProjM = GameEngine::Mathematics::Inverse(projM);
-    GameEngine::Mathematics::Matrix4x4 viewM = cam.view;
-    const GameEngine::Mathematics::Matrix4x4 invViewM = GameEngine::Mathematics::Inverse(viewM);
+    const GameEngine::Mathematics::Matrix4x4 invViewM = WorldFromView(cam);
 
     MaskParamsUBO ubo{};
     std::memcpy(ubo.InvProj, invProjM.Data(), sizeof(ubo.InvProj));
     std::memcpy(ubo.InvView, invViewM.Data(), sizeof(ubo.InvView));
-    ubo.LightDirWS[0] = lightDirTowardLightWS[0];
-    ubo.LightDirWS[1] = lightDirTowardLightWS[1];
-    ubo.LightDirWS[2] = lightDirTowardLightWS[2];
+    ubo.LightDirWS[0] = lightDirTowardLightWS.x;
+    ubo.LightDirWS[1] = lightDirTowardLightWS.y;
+    ubo.LightDirWS[2] = lightDirTowardLightWS.z;
     ubo.LightDirWS[3] = maxShadowDistance;
     ubo.RayParams[0]  = kMaskRayTMin;
     ubo.RayParams[1]  = kMaskRayTMax;
@@ -726,24 +736,22 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
     ubo.Temporal[2]   = distanceFadeFraction;
     ubo.Temporal[3]   = 0.0f;
     RG::RGTexture terrainMap{};
-    RG::RGTexture terrainHeight{};
+    RG::RGTexture terrainGround{};
     RG::RGTexture terrainField{};
-    if (terrainShadow && terrainShadow->Map.IsValid() && terrainShadow->HeightTexture.IsValid() &&
+    if (terrainShadow && terrainShadow->Map.IsValid() && terrainShadow->Ground.IsValid() &&
         m_TerrainSampler.IsValid())
     {
         terrainMap = terrainShadow->Map;
-        terrainHeight = frame.ImportExternalTexture("CBT.HeightSource", terrainShadow->HeightTexture,
-                                                    Rendering::ResourceState::ShaderResource);
+        terrainGround = terrainShadow->Ground;
         const ShadowMapRenderFeature::TerrainShadowGrid grid =
             ShadowMapRenderFeature::TerrainShadowGridOf(*terrainShadow, Mathematics::WorldPosition{});
         ubo.TerrainGrid0 = grid.Grid0;
         ubo.TerrainGrid1 = grid.Grid1;
         ubo.TerrainGrid2 = grid.Grid2;
         ubo.TerrainGrid3 = grid.Grid3;
-        ubo.TerrainHeightSpan = grid.HeightSpan;
-        ubo.TerrainSource[0] = terrainHeight.IsValid() ? 1u : 0u;
+        ubo.TerrainSource[0] = 1u;
         ubo.TerrainSource[1] = terrainShadow->MapSide;
-        if (terrainHeight.IsValid() && terrainShadow->FieldLit.IsValid())
+        if (terrainShadow->FieldLit.IsValid())
         {
             terrainField = terrainShadow->FieldLit;
             ubo.TerrainSource[2] = terrainShadow->FieldLitLevels;
@@ -765,15 +773,15 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
             p.Read(depth, RG::RGTextureRead::Sampled);
             p.Read(tlasRG);
             p.Write(mask, RG::RGTextureWrite::Storage);
-            if (terrainHeight.IsValid())
+            if (terrainGround.IsValid())
             {
                 p.Read(terrainMap, RG::RGTextureRead::Sampled);
-                p.Read(terrainHeight, RG::RGTextureRead::Sampled);
+                p.Read(terrainGround, RG::RGTextureRead::Sampled);
             }
             if (terrainField.IsValid())
                 p.Read(terrainField, RG::RGTextureRead::Sampled);
         },
-        [this, depth, mask, terrainMap, terrainHeight, terrainField, ubBuffer = ub.Buffer, ubOffset = ub.Offset, gx, gy,
+        [this, depth, mask, terrainMap, terrainGround, terrainField, ubBuffer = ub.Buffer, ubOffset = ub.Offset, gx, gy,
          tlasSlot = m_TlasSlot](RG::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
@@ -796,16 +804,16 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
                 wd.AddCombinedImageSampler("uDepth", depthTex, m_MaskSampler);
             wd.AddUniformBuffer("RTShadowMaskParams", ubBuffer, ubOffset,
                                 sizeof(MaskParamsUBO));
-            // The terrain's clearance map, height texture and lit field; the depth stands in for each
+            // The terrain's clearance map, ground map and lit field; the depth stands in for each
             // that is not published (the shader reads the first two only when uTerrainSource.x is set,
             // the field only when uTerrainSource.z is).
-            const bool terrain = terrainHeight.IsValid();
+            const bool terrain = terrainGround.IsValid();
             if (wd.Has("uTerrainClearance") && m_TerrainSampler.IsValid())
                 wd.AddCombinedImageSampler("uTerrainClearance",
                                            terrain ? ctx.GetTexture(terrainMap) : depthTex, m_TerrainSampler);
-            if (wd.Has("uTerrainHeight") && m_TerrainSampler.IsValid())
-                wd.AddCombinedImageSampler("uTerrainHeight",
-                                           terrain ? ctx.GetTexture(terrainHeight) : depthTex, m_TerrainSampler);
+            if (wd.Has("uTerrainGround") && m_TerrainSampler.IsValid())
+                wd.AddCombinedImageSampler("uTerrainGround",
+                                           terrain ? ctx.GetTexture(terrainGround) : depthTex, m_TerrainSampler);
             if (wd.Has("uTerrainField") && m_TerrainSampler.IsValid())
                 wd.AddCombinedImageSampler("uTerrainField",
                                            terrainField.IsValid() ? ctx.GetTexture(terrainField) : depthTex,

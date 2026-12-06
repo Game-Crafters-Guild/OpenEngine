@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include "AssetCore/GUID.h"
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
+#include "Assets/MaterialAsset.h"
 #include "Components/Rendering/ParticleRenderer.h"
 #include "Components/Rendering/Particles.h"
 #include "Engine/Rendering/Pipeline/Nodes/TransmissivePassNode.h"
@@ -12,10 +15,13 @@
 #include "Particles/Rendering/ParticleDrawSort.h"
 #include "Particles/Rendering/ParticleMaterials.h"
 #include "Particles/Rendering/ParticleRenderData.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
+#include "StagedTestPaths.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -64,18 +70,19 @@ TEST(ParticleCompatibility, CollisionEventBufferIsOptInAndBounded)
 {
     Components::ParticleCollisionEventsBuffer buffer{};
     Components::ParticleCollisionEvent event{};
-    event.Emitter = ECS::EntityHandle(42u);
+    const ECS::EntityHandle emitter(42, 1);
+    event.Emitter = emitter;
     event.ParticleId = 7u;
-    event.Position[1] = -4.0f;
+    event.Position.Y = -4.0;
     event.Normal[1] = 1.0f;
     event.Velocity[1] = -3.0f;
     event.Speed = 3.0f;
 
     EXPECT_TRUE(buffer.Push(event));
     ASSERT_EQ(buffer.Count, 1u);
-    EXPECT_EQ(buffer.Events[0].Emitter.id, 42u);
+    EXPECT_EQ(buffer.Events[0].Emitter, emitter);
     EXPECT_EQ(buffer.Events[0].ParticleId, 7u);
-    EXPECT_FLOAT_EQ(buffer.Events[0].Position[1], -4.0f);
+    EXPECT_DOUBLE_EQ(buffer.Events[0].Position.Y, -4.0);
 
     buffer.Clear();
     EXPECT_EQ(buffer.Count, 0u);
@@ -157,8 +164,8 @@ TEST(ParticleCompatibility, EveryRenderMaterialCompilesToACookedShape)
     EXPECT_EQ(checked, 3u * 3u * 16u * 2u);
 }
 
-// The variant cook cooks each shape with ParticleRenderVariants only, so it must hold every variant the
-// renderer asks for: the base registration, and the late transparent pass over the particle commands'
+// The variant cook cooks each shape with ParticleRenderVariants and their SkyLightSphere and
+// SkyLightFlatHeight twins (ExpandSkyLightVariants), so the set must hold every other variant the renderer asks for: the base registration, and the late transparent pass over the particle commands'
 // keywords on the sprite's layout and a mesh particle's. The pass takes kLateTransparentKeywords of its
 // pipeline's TransmissiveRender keywords; the shipped nodes carry ForwardPlus, Instanced and Shadows,
 // with IBL (Assets ForwardPlus, the web library's Web) and without (the web smoke and DDGI projects).
@@ -227,6 +234,85 @@ TEST(ParticleCompatibility, RenderMaterialPreservesSourceValuesButOwnsParticlePi
     EXPECT_FLOAT_EQ(std::get<float>(material.properties.at("customValue")), 4.0f);
     EXPECT_EQ(material.textures.at("albedoMap"), "source-texture");
     EXPECT_EQ(material.keywords, (std::vector<std::string>{"PARTICLE_BUFFER", "PARTICLE_TEXTURE"}));
+}
+
+// An empty albedoMap names no texture. As a sheet it would sample the slot's default white over the whole quad, so
+// the particle keeps the procedural shape.
+TEST(ParticleCompatibility, AnEmptyAlbedoKeyIsNoTextureSheet)
+{
+    MaterialDocument source;
+    source.textures["albedoMap"] = "";
+    const auto material = Particles::BuildParticleRenderMaterialDocument(Components::ParticleRenderer{}, &source);
+    EXPECT_EQ(std::count(material.keywords.begin(), material.keywords.end(), "PARTICLE_TEXTURE"), 0);
+}
+
+// The shipped six-axis material names texture keys of another surface. The extraction resolves the particle
+// surface's keys from the mounted shader roots, here the staged engine shaders as the editor source's Shaders folder.
+// With those keys the document keeps only declared keys, so the material logs no unknown-key warning.
+TEST(ParticleCompatibility, TheShippedSixAxisMaterialKeepsOnlyTheParticleSurfaceKeys)
+{
+    MaterialAsset asset(GUID::Generate(), TestPaths::StagedEngineAssetsDir() / "Materials" / "VolumetricSixAxis.material");
+    ASSERT_TRUE(asset.Load());
+    const auto slots = Rendering::ShaderComposer::ResolveTextureSlotsOfFile(TestPaths::StagedRenderingShadersDir() /
+                                                                            Particles::kParticleSurfaceShader);
+    ASSERT_TRUE(slots && slots->HasDeclarations);
+    std::vector<std::string> declared;
+    for (const auto& [name, ordinal] : slots->DeclaredSlots)
+        declared.push_back(name);
+    std::vector<std::string> foreign;
+    for (const auto& [key, value] : asset.GetDocument().textures)
+        if (std::find(declared.begin(), declared.end(), key) == declared.end())
+            foreign.push_back(key);
+    std::ranges::sort(foreign);
+    ASSERT_EQ(foreign, (std::vector<std::string>{"metallicRoughnessMap", "normalMap"}));
+
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize());
+    AssetSourceDesc editor;
+    editor.Alias = std::string(kAssetSourceAliasEditor);
+    editor.Root = TestPaths::StagedRenderingShadersDir().parent_path();
+    editor.RequiresScan = false;
+    editor.RegisterFileWatcher = false;
+    ASSERT_TRUE(assets.RegisterSource(editor));
+    const std::vector<std::string> keys = Particles::ParticleSurfaceTextureKeys(assets);
+    EXPECT_EQ(keys, declared);
+
+    const auto material =
+        Particles::BuildParticleRenderMaterialDocument(Components::ParticleRenderer{}, &asset.GetDocument(), keys);
+    for (const auto& [key, value] : material.textures)
+        EXPECT_NE(std::find(declared.begin(), declared.end(), key), declared.end()) << key;
+}
+
+// The extraction asks for the surface's keys at each rebuild of an emitter's material. They are read from the shader
+// roots once and kept until the mounted sources change: a moved Shaders folder is not seen until a source registers.
+TEST(ParticleCompatibility, TheSurfaceKeysAreReadAgainOnlyWhenTheMountedSourcesChange)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("ParticleSurfaceKeys-" + GUID::Generate().ToString());
+    fs::create_directories(root);
+    fs::copy(TestPaths::StagedRenderingShadersDir(), root / "Shaders", fs::copy_options::recursive);
+
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize());
+    AssetSourceDesc editor;
+    editor.Alias = std::string(kAssetSourceAliasEditor);
+    editor.Root = root;
+    editor.RequiresScan = false;
+    editor.RegisterFileWatcher = false;
+    ASSERT_TRUE(assets.RegisterSource(editor));
+    const std::vector<std::string> keys = Particles::ParticleSurfaceTextureKeys(assets);
+    EXPECT_EQ(keys.size(), 5u);
+
+    fs::rename(root / "Shaders", root / "Moved");
+    EXPECT_EQ(Particles::ParticleSurfaceTextureKeys(assets), keys);
+
+    AssetSourceDesc other = editor;
+    other.Alias = "other";
+    ASSERT_TRUE(assets.RegisterSource(other));
+    EXPECT_TRUE(Particles::ParticleSurfaceTextureKeys(assets).empty());
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
 }
 
 TEST(ParticleCompatibility, RenderMaterialSelectsSixWayPackingAndClampsSheetBounds)

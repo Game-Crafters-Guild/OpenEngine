@@ -40,7 +40,6 @@ enum class OceanTimeProviderMode : uint32
     Timeline = 4u,
 };
 
-inline constexpr uint32 OceanDepthCachePathCapacity = 260u;
 inline constexpr uint32 OceanPolygonWaterBodyPointCapacity = 8u;
 inline constexpr uint32 OceanWaterBodyLocalWaveCapacity = 4u;
 inline constexpr uint32 OceanWaterBodyExtraLocalWaveCapacity =
@@ -527,7 +526,7 @@ struct OceanSurface
     // wash; smaller values make crisper lines. IntersectionFoamStrength scales the
     // effect. Unlike shoreline foam (from the seabed depth cascade), this reads
     // the per-frame scene depth buffer, so it works with any opaque geometry.
-    // @ge-tooltip Screen-space depth range used to form foam where water meets opaque geometry.
+    // @ge-tooltip Depth range in meters over which foam forms where water meets opaque geometry; where the line is thinner than a pixel, each pixel shows the line's average.
     // @ge-range 0.01 10
     float32 IntersectionFoamDepth = 1.0f;
     // @ge-tooltip Intensity multiplier for the foam where water meets geometry.
@@ -718,7 +717,6 @@ struct OceanRenderer
 
 // Identifies one scene-authored field by its full preset path, including the
 // component prefix ("Surface.FoamRoughness"). Zero marks an unused entry.
-// @ge-no-add
 struct OceanPresetOverride
 {
     StringId FieldIdentifier = 0;
@@ -758,6 +756,10 @@ struct OceanWaterBody
     // need to be authored manually when this is enabled.
     // @ge-tooltip Draw ocean water only inside this body. The coarsest clip level covers all authored water; nearer levels refine the shoreline.
     bool ConfineSurface = true;
+    // Off: no view draws the water this body restores. Its queries, its confinement
+    // and its wave override stay.
+    // @ge-tooltip Off hides this water from every view. Height queries, buoyancy and the ocean's bounds stay.
+    bool Drawn = true;
     // Inward clip transition in meters. 0 keeps the legacy normalized rectangular
     // edge smoothing.
     // @ge-range 0 200
@@ -835,6 +837,10 @@ struct OceanPolygonWaterBody
         -50.0f, -50.0f, 50.0f, 50.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     bool ConfineSurface = true;
+    // Off: no view draws the water this body restores. Its queries, its confinement
+    // and its wave override stay.
+    // @ge-tooltip Off hides this water from every view. Height queries, buoyancy and the ocean's bounds stay.
+    bool Drawn = true;
     // Inward clip transition in meters along the polygon edge.
     // @ge-range 0 200
     float32 ClipFeather = 2.0f;
@@ -1365,38 +1371,31 @@ struct OceanSeabed
     float32 SlopeZ = 0.0f;
 };
 
-// Points the ocean at a saved depth cache file. The cache is a world-space grid
-// of positive water depths below calm sea level; it is loaded once and sampled by
-// the seabed-depth bake before analytic seabeds and dynamic contributors are
-// applied. Use this for authored/baked terrain depth that should survive without
-// recapturing geometry every frame. Multiple enabled sources are composed into
-// one runtime cache over their union bounds; overlaps use the shallowest depth.
+// Points the ocean at a saved depth cache asset. The cache is a world-space
+// grid of positive water depths below calm sea level; the asset system loads it
+// and reloads it when its file changes, and the seabed-depth bake samples it
+// before analytic seabeds and dynamic contributors are applied. Use this for
+// authored/baked terrain depth that should survive without recapturing geometry
+// every frame. Multiple enabled sources are composed into one runtime cache
+// over their union bounds; overlaps use the shallowest depth.
 struct OceanDepthCacheSource
 {
     bool UseWhenStale = true;
 
-    // Path to a binary OceanDepthCacheAsset file, usually relative to the project
-    // working directory (for example Assets/Ocean/Harbor.oceandepth).
-    char Path[OceanDepthCachePathCapacity] = {};
-    // Optional typed asset reference to a .oceandepth asset. When set, runtime
-    // loading resolves this GUID to its registered path and uses it instead of the
-    // raw Path string, so saved depth caches can be assigned from the asset picker.
+    // The .oceandepth asset. The editor bake writes it and sets it; it can also be
+    // chosen in the asset picker.
     OceanDepthCacheRef CacheAsset;
 
-    // Dependency revision is an authoring/tool hook: increment SourceRevision when
-    // terrain/mesh inputs that feed this cache change. The editor bake command
-    // captures MeshRenderer triangles plus terrain heightfields, copies
-    // SourceRevision into BakedRevision, and bumps CacheRevision after it writes
-    // Path/CacheAsset. Runtime loading treats all three revisions as part of the
-    // cache key, so a same-path rewrite can force reload even on coarse file
-    // systems.
+    // Dependency revision is an authoring hook: increment SourceRevision when the
+    // terrain or mesh inputs of this cache change. The editor bake copies
+    // SourceRevision into BakedRevision. With UseWhenStale false, a cache whose
+    // revisions differ is not used.
     uint32 SourceRevision = 0u;
     uint32 BakedRevision = 0u;
-    uint32 CacheRevision = 0u;
 
-    // Authoring settings used by the editor/tool rebake command. Runtime loading
-    // only needs Path; these fields describe how to regenerate that cache from
-    // scene geometry when requested.
+    // Authoring settings of the editor bake. Runtime loading only needs
+    // CacheAsset; these fields describe how to make that cache again from scene
+    // geometry.
     uint32 BakeWidth = 512u;
     uint32 BakeHeight = 512u;
     // The renderers the bake captures: those whose RenderLayers intersect these.
@@ -1432,9 +1431,6 @@ struct OceanDepthCacheSource
     // @ge-range 0 100000
     float32 StreamRadius = 0.0f;
     uint32 StreamPriority = 0u;
-
-    // Path up to its first null byte; a full buffer may hold none.
-    std::string_view GetPath() const { return FixedStringView(Path); }
 };
 
 // Dynamic analytic depth contributor for the ocean's sea-floor depth cascade. This

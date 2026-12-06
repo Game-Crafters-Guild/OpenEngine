@@ -111,8 +111,8 @@ void CommitCameraAspectPreset(ECS::World* w,
     if (undo)
     {
         auto target = extras.empty()
-            ? InspectorDrag::MakeComponentSnapshotTarget<Components::Camera>(w, e, n, "Change Camera Aspect Ratio")
-            : InspectorDrag::MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n, "Change Camera Aspect Ratio");
+            ? InspectorDrag::MakeComponentSnapshotTarget<Components::Camera>(w, e, n)
+            : InspectorDrag::MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n);
         auto edit = undo->BeginInteractiveEdit("Change Camera Aspect Ratio", std::move(target));
         if (auto* comp = w->GetComponent<Components::Camera>(e))
         {
@@ -148,6 +148,13 @@ void CommitCameraAspectPreset(ECS::World* w,
             Editor::CommitComponentUpdate(w, ex, n, updated);
         }
     }
+}
+
+// Shows the focal length that a vertical field of view gives on a sensor height. A null field shows nothing.
+void ShowFocalLength(FloatField* field, float fovY, float sensorHeightMm)
+{
+    if (field)
+        field->SetValueWithoutNotify(Components::CameraFocalLengthMmFromVerticalFov(fovY, sensorHeightMm));
 }
 
 } // namespace
@@ -196,8 +203,8 @@ void RegisterCameraInspector()
             if (undo)
             {
                 auto target = extras.empty()
-                    ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n, undoLabel)
-                    : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n, undoLabel);
+                    ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n)
+                    : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n);
                 auto edit = undo->BeginInteractiveEdit(undoLabel, std::move(target));
                 if (auto* comp = w->GetComponent<Components::Camera>(e))
                 {
@@ -240,8 +247,8 @@ void RegisterCameraInspector()
                 if (undo)
                 {
                     auto target = extras.empty()
-                        ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n, "Change Camera Perspective")
-                        : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n, "Change Camera Perspective");
+                        ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n)
+                        : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n);
                     auto edit = undo->BeginInteractiveEdit("Change Camera Perspective", std::move(target));
                     auto* comp = w->GetComponent<Components::Camera>(e);
                     if (!comp) return;
@@ -284,28 +291,29 @@ void RegisterCameraInspector()
         {
             auto fovFieldSlot = std::make_shared<FloatField*>(nullptr);
             auto fovHandlers = MakeComponentInteractiveHandlers<Components::Camera, float>(
-                w, e, n, undo, "Change Camera FOV Y",
+                w, e, n, undo, "Change Camera Field of View",
                 [](Components::Camera& u, float v) { u.FovY = std::clamp(v, 0.1f, 179.0f); },
                 extras);
             const auto syncFocalLengthField = [w, e, focalLengthFieldSlot]() {
-                const auto* camera = w->GetComponent<Components::Camera>(e);
-                FloatField* field = *focalLengthFieldSlot;
-                if (camera && field)
-                    field->SetValueWithoutNotify(
-                        Components::CameraFocalLengthMmFromVerticalFov(
-                            camera->FovY, camera->SensorHeightMm));
+                if (const auto* camera = w->GetComponent<Components::Camera>(e))
+                    ShowFocalLength(*focalLengthFieldSlot, camera->FovY, camera->SensorHeightMm);
             };
             *fovFieldSlot = AddFloatRowWithDrag(
-                ctx.Parent, "FovY", cam->FovY,
-                [preview = std::move(fovHandlers.first), syncFocalLengthField](float v) {
+                ctx.Parent, "Field of View (deg)", cam->FovY,
+                [preview = std::move(fovHandlers.Preview), syncFocalLengthField](float v) {
                     preview(v);
                     syncFocalLengthField();
                 },
-                [commit = std::move(fovHandlers.second), syncFocalLengthField](float v) {
+                [commit = std::move(fovHandlers.Commit), syncFocalLengthField](float v) {
                     commit(v);
                     syncFocalLengthField();
                 },
                 cam->FovY, "Vertical field of view in degrees", 0.1f, 179.0f);
+            SetCancelAfterResync(*fovFieldSlot, std::move(fovHandlers.Cancel),
+                [w, e, fovField = *fovFieldSlot, focalLengthFieldSlot]() {
+                    if (const auto* camera = w->GetComponent<Components::Camera>(e))
+                        ShowFocalLength(*focalLengthFieldSlot, fovField->GetValue(), camera->SensorHeightMm);
+                });
 
             auto focalLengthHandlers = MakeComponentInteractiveHandlers<Components::Camera, float>(
                 w, e, n, undo, "Change Camera Focal Length",
@@ -322,17 +330,23 @@ void RegisterCameraInspector()
             *focalLengthFieldSlot = AddFloatRowWithDrag(
                 ctx.Parent, "Focal Length (mm)",
                 Components::CameraFocalLengthMmFromVerticalFov(cam->FovY, cam->SensorHeightMm),
-                [preview = std::move(focalLengthHandlers.first), syncFovField](float v) {
+                [preview = std::move(focalLengthHandlers.Preview), syncFovField](float v) {
                     preview(v);
                     syncFovField();
                 },
-                [commit = std::move(focalLengthHandlers.second), syncFovField](float v) {
+                [commit = std::move(focalLengthHandlers.Commit), syncFovField](float v) {
                     commit(v);
                     syncFovField();
                 },
                 50.0f,
                 "Physical focal length for the selected sensor format. Editing this updates FoV Y; 300 mm on full frame gives about 4.6 degrees vertically.",
                 1.0f, 2000.0f);
+            SetCancelAfterResync(*focalLengthFieldSlot, std::move(focalLengthHandlers.Cancel),
+                [w, e, focalLengthField = *focalLengthFieldSlot, fovField = *fovFieldSlot]() {
+                    if (const auto* camera = w->GetComponent<Components::Camera>(e))
+                        fovField->SetValueWithoutNotify(Components::CameraVerticalFovFromFocalLengthMm(
+                            focalLengthField->GetValue(), camera->SensorHeightMm));
+                });
         }
         else
         {
@@ -349,8 +363,8 @@ void RegisterCameraInspector()
 
             if (cam->PixelPerfect)
             {
-                AddComponentIntRowWithDrag<Components::Camera>(ctx.Parent, "Pixels Per Unit", static_cast<int>(cam->PixelPerfectPixelsPerUnit), w, e, n, undo,
-                    "Change Camera Pixels Per Unit",
+                AddComponentIntRowWithDrag<Components::Camera>(ctx.Parent, "Pixels per Unit", static_cast<int>(cam->PixelPerfectPixelsPerUnit), w, e, n, undo,
+                    "Change Camera Pixels per Unit",
                     [](Components::Camera& u, int v) { u.PixelPerfectPixelsPerUnit = static_cast<uint32>(std::max(1, v)); },
                     static_cast<int>(cam->PixelPerfectPixelsPerUnit), "Reference pixel size: source texels per world unit", extras);
                 AddComponentIntRowWithDrag<Components::Camera>(ctx.Parent, "Reference Width", static_cast<int>(cam->PixelPerfectReferenceWidth), w, e, n, undo,
@@ -376,18 +390,18 @@ void RegisterCameraInspector()
             }
             else
             {
-                AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "OrthographicSize", cam->OrthographicSize, w, e, n, undo,
+                AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Orthographic Size", cam->OrthographicSize, w, e, n, undo,
                     "Change Camera Orthographic Size",
                     [](Components::Camera& u, float v) { u.OrthographicSize = std::max(0.0001f, v); },
                     cam->OrthographicSize, "Vertical world-space extent of the orthographic view volume", extras);
             }
         }
-        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "NearZ", cam->NearZ, w, e, n, undo,
-            "Change Camera Near Z",
+        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Near Clip (m)", cam->NearZ, w, e, n, undo,
+            "Change Camera Near Clip",
             [](Components::Camera& u, float v) { u.NearZ = std::max(0.0001f, v); },
             cam->NearZ, "Near clipping plane distance", extras);
-        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "FarZ", cam->FarZ, w, e, n, undo,
-            "Change Camera Far Z",
+        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Far Clip (m)", cam->FarZ, w, e, n, undo,
+            "Change Camera Far Clip",
             [](Components::Camera& u, float v) { u.FarZ = std::max(1.0f, v); },
             cam->FarZ, "Far clipping plane distance", extras);
 
@@ -464,23 +478,19 @@ void RegisterCameraInspector()
             });
         }
 
-        // Editable: VisibleLayers, PostProcessProfileId
+        // Editable: VisibleLayers, WorldDrawingPaused
         AddComponentRenderLayersRow<Components::Camera>(
             ctx.Parent, "Visible Layers", &Components::Camera::VisibleLayers, w, e, n, undo,
             "Change Camera Visible Layers",
             "The render layers this camera draws. A layer it does not draw casts no shadow in this camera's view.",
             Editor::kVisibleLayersNothingTooltip, extras);
-        AddToggleRow(ctx.Parent, "World Drawing Paused", cam->WorldDrawingPaused,
+        AddToggleRow(ctx.Parent, "Stop World Drawing", cam->WorldDrawingPaused,
             [commitBool](bool v) {
-                commitBool("Change Camera World Drawing Paused", v,
+                commitBool("Change Camera Stop World Drawing", v,
                     [](Components::Camera& u, bool value) { u.WorldDrawingPaused = value; });
             },
             "On: this camera's view draws no world and shows its clear color, with the UI over it. "
-            "Culling, shadows and extraction skip the view. The Game View pauses too. The Scene View does not.");
-        AddComponentIntRowWithDrag<Components::Camera>(ctx.Parent, "PostProcessProfileId", static_cast<int>(cam->PostProcessProfileId), w, e, n, undo,
-            "Change Camera PostProcess Profile",
-            [](Components::Camera& u, int v) { u.PostProcessProfileId = static_cast<uint32>(std::max(0, v)); },
-            static_cast<int>(cam->PostProcessProfileId), "Post-processing profile asset ID", extras);
+            "Culling, shadows and the gathering of what to draw skip the view. The Game View pauses too. The Scene View does not.");
         {
             static const std::vector<Dropdown::Option> kAAModeOptions = {
                 {"0", "Default"},
@@ -531,8 +541,8 @@ void RegisterCameraInspector()
                 if (undo)
                 {
                     auto target = extras.empty()
-                        ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n, "Change Camera Anti-Aliasing")
-                        : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n, "Change Camera Anti-Aliasing");
+                        ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n)
+                        : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n);
                     auto edit = undo->BeginInteractiveEdit("Change Camera Anti-Aliasing", std::move(target));
                     auto* comp = w->GetComponent<Components::Camera>(e);
                     if (!comp) return;
@@ -608,8 +618,8 @@ void RegisterCameraInspector()
                 if (undo)
                 {
                     auto target = extras.empty()
-                        ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n, "Change Camera MSAA")
-                        : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n, "Change Camera MSAA");
+                        ? MakeComponentSnapshotTarget<Components::Camera>(w, e, n)
+                        : MakeMultiComponentSnapshotTarget<Components::Camera>(w, e, extras, n);
                     auto edit = undo->BeginInteractiveEdit("Change Camera MSAA", std::move(target));
                     auto* comp = w->GetComponent<Components::Camera>(e);
                     if (!comp) return;
@@ -691,10 +701,10 @@ void RegisterCameraInspector()
             });
         }
 
-        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Exposure Compensation", cam->ExposureCompensation, w, e, n,
+        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Compensation (EV)", cam->ExposureCompensation, w, e, n,
             undo, "Change Exposure Compensation",
             [](Components::Camera& u, float v) { u.ExposureCompensation = v; },
-            0.0f, "+/- stops applied in every mode (+ brightens).", extras);
+            0.0f, "+/- EV applied in every mode (+ brightens).", extras);
 
         if (cam->ExposureControl == Components::ExposureMode::Fixed)
         {
@@ -724,13 +734,13 @@ void RegisterCameraInspector()
         }
         else if (cam->ExposureControl == Components::ExposureMode::Auto)
         {
-            AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Auto Min EV", cam->AutoExposureMinEv, w, e, n,
+            AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Auto Min (EV100)", cam->AutoExposureMinEv, w, e, n,
                 undo, "Change Auto Min EV",
                 [](Components::Camera& u, float v) { u.AutoExposureMinEv = v; },
                 Components::kDefaultAutoExposureMinEv,
                 "Auto mode, either meter: the darkest scene EV100 the meter fully exposes (lower EV = more "
                 "brightening in dark scenes). The Compensation Curve keeps a night dark.", extras);
-            AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Auto Max EV", cam->AutoExposureMaxEv, w, e, n,
+            AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Auto Max (EV100)", cam->AutoExposureMaxEv, w, e, n,
                 undo, "Change Auto Max EV",
                 [](Components::Camera& u, float v) { u.AutoExposureMaxEv = v; },
                 18.0f, "Auto mode, either meter: darkest the metering may expose to (higher EV = more darkening in bright scenes).", extras);
@@ -755,13 +765,13 @@ void RegisterCameraInspector()
             [](Components::Camera& u, float v) { u.Aperture = std::max(Components::Camera::kApertureMin, v); },
             16.0f, "Lens f-number. Lower values produce shallower physical DoF; Physical exposure also becomes brighter.",
             extras, Components::Camera::kApertureMin);
-        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Focus Distance",
+        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Focus Distance (m)",
             std::max(cam->FocusDistance, Components::Camera::kFocusDistanceMin), w, e, n,
             undo, "Change Focus Distance",
             [](Components::Camera& u, float v) {
                 u.FocusDistance = std::max(Components::Camera::kFocusDistanceMin, v);
             },
-            10.0f, "Lens focus-plane distance in world units. Physical DoF (DepthOfFieldEffect on a volume) focuses here.",
+            10.0f, "Lens focus-plane distance in meters. Physical DoF (DepthOfFieldEffect on a volume) focuses here.",
             extras, Components::Camera::kFocusDistanceMin);
         AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Focus Debug Blend", cam->FocusDebugAlpha, w, e, n,
             undo, "Change Focus Debug Blend",
@@ -786,18 +796,18 @@ void RegisterCameraInspector()
             7, "Number of iris blades shaping out-of-focus highlights (3-16).", extras);
         apertureBlades->SetRange(static_cast<int>(Components::Camera::kApertureBladeCountMin),
                                  static_cast<int>(Components::Camera::kApertureBladeCountMax));
-        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Aperture Roundness", cam->ApertureRoundness, w, e, n,
+        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Blade Roundness", cam->ApertureRoundness, w, e, n,
             undo, "Change Aperture Roundness",
             [](Components::Camera& u, float v) { u.ApertureRoundness = Math::Clamp01(v); },
-            1.0f, "Shape of physical DoF bokeh: 0 = straight polygonal blades, 1 = circular aperture.", extras, 0.0f, 1.0f);
+            1.0f, "Aperture roundness, the shape of physical DoF bokeh: 0 = straight polygonal blades, 1 = circular aperture.", extras, 0.0f, 1.0f);
         AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Aperture Rotation", cam->ApertureRotation, w, e, n,
             undo, "Change Aperture Rotation",
             [](Components::Camera& u, float v) { u.ApertureRotation = std::clamp(v, 0.0f, 360.0f); },
             0.0f, "Rotation of the polygonal iris and bokeh shape in degrees.", extras, 0.0f, 360.0f);
-        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Anamorphic Squeeze", cam->AnamorphicSqueeze, w, e, n,
+        AddComponentFloatRowWithDrag<Components::Camera>(ctx.Parent, "Lens Squeeze", cam->AnamorphicSqueeze, w, e, n,
             undo, "Change Anamorphic Squeeze",
             [](Components::Camera& u, float v) { u.AnamorphicSqueeze = std::clamp(v, 1.0f, 4.0f); },
-            1.0f, "Horizontal lens squeeze. 1 = spherical; common anamorphic lenses use 1.33, 1.5, 1.8, or 2.0. Widens horizontal FOV and elongates bokeh vertically.", extras, 1.0f, 4.0f);
+            1.0f, "Anamorphic squeeze: the horizontal lens squeeze. 1 = spherical; common anamorphic lenses use 1.33, 1.5, 1.8, or 2.0. Widens horizontal FOV and elongates bokeh vertically.", extras, 1.0f, 4.0f);
 
         // Film gate / sensor format. The preset writes SensorHeightMm; editing the
         // height by hand flips the preset to Custom. Sensor height scales both the
@@ -828,25 +838,26 @@ void RegisterCameraInspector()
             },
             extras);
         const auto syncFocalLengthForSensor = [w, e, focalLengthFieldSlot]() {
-            const auto* camera = w->GetComponent<Components::Camera>(e);
-            FloatField* field = *focalLengthFieldSlot;
-            if (camera && field)
-                field->SetValueWithoutNotify(
-                    Components::CameraFocalLengthMmFromVerticalFov(
-                        camera->FovY, camera->SensorHeightMm));
+            if (const auto* camera = w->GetComponent<Components::Camera>(e))
+                ShowFocalLength(*focalLengthFieldSlot, camera->FovY, camera->SensorHeightMm);
         };
-        AddFloatRowWithDrag(
-            ctx.Parent, "Sensor Height (mm)", cam->SensorHeightMm,
-            [preview = std::move(sensorHeightHandlers.first), syncFocalLengthForSensor](float v) {
+        FloatField* gateHeightField = AddFloatRowWithDrag(
+            ctx.Parent, "Gate Height (mm)", cam->SensorHeightMm,
+            [preview = std::move(sensorHeightHandlers.Preview), syncFocalLengthForSensor](float v) {
                 preview(v);
                 syncFocalLengthForSensor();
             },
-            [commit = std::move(sensorHeightHandlers.second), syncFocalLengthForSensor](float v) {
+            [commit = std::move(sensorHeightHandlers.Commit), syncFocalLengthForSensor](float v) {
                 commit(v);
                 syncFocalLengthForSensor();
             },
-            24.0f, "Vertical gate/sensor height in millimeters. Editing switches the format to Custom.",
+            24.0f, "Sensor height: the vertical film gate or sensor height in millimeters. Editing switches the format to Custom.",
             1.0f, 100.0f);
+        SetCancelAfterResync(gateHeightField, std::move(sensorHeightHandlers.Cancel),
+            [w, e, gateHeightField, focalLengthFieldSlot]() {
+                if (const auto* camera = w->GetComponent<Components::Camera>(e))
+                    ShowFocalLength(*focalLengthFieldSlot, camera->FovY, gateHeightField->GetValue());
+            });
     };
 
     InspectorRegistry::Get().RegisterComponentInspector<Components::Camera>(std::move(fn));

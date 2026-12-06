@@ -15,7 +15,7 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextArea.h"
 #include "UI/Controls/TextField.h"
-#include "../Source/UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 using namespace GameEngine;
 using namespace GameEngine::UIParsing;
@@ -64,6 +64,27 @@ TEST(XMLParserTests, LabelInnerTextAndTextAttributeBothWork) {
     ASSERT_NE(b, nullptr);
     EXPECT_EQ(a->GetText(), "Hello");
     EXPECT_EQ(b->GetText(), "World");
+}
+
+// A layout keeps an element's inner text without the XML blanks around it: space, tab, line feed and carriage
+// return. A vertical tab or a form feed is not an XML blank, so it stays in the text.
+TEST(XMLParserTests, LayoutInnerTextLosesOnlyTheXmlBlanksAroundIt)
+{
+    UIRegistration::RegisterBuiltInControls();
+
+    const std::string xml = "<UIElement>\n"
+                            "  <label id=\"blanks\">\n\t Hello world \t\n  </label>\n"
+                            "  <label id=\"controls\"> \v Hello \f\n</label>\n"
+                            "</UIElement>\n";
+
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
+    auto* blanks = dynamic_cast<Label*>(root->FindById("blanks"_sid));
+    auto* controls = dynamic_cast<Label*>(root->FindById("controls"_sid));
+    ASSERT_NE(blanks, nullptr);
+    ASSERT_NE(controls, nullptr);
+    EXPECT_EQ(blanks->GetText(), "Hello world");
+    EXPECT_EQ(controls->GetText(), "\v Hello \f");
 }
 
 
@@ -157,6 +178,27 @@ TEST(XMLParserTests, DropdownModeParsesFromAttribute)
     auto* dd = dynamic_cast<Dropdown*>(el);
     ASSERT_NE(dd, nullptr);
     EXPECT_EQ(dd->GetMode(), Dropdown::Mode::Native);
+}
+
+// Each option of the options attribute is its comma field without the spaces around it.
+TEST(XMLParserTests, DropdownOptionsAttributeTrimsEachOption)
+{
+    UIRegistration::RegisterBuiltInControls();
+    const std::string xml = R"(<UIElement>
+        <Dropdown id="dd" options="  Low ,  Medium , High  " />
+    </UIElement>)";
+
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
+    auto* dd = dynamic_cast<Dropdown*>(root->FindById("dd"_sid));
+    ASSERT_NE(dd, nullptr);
+
+    const std::vector<std::string> expected = {"Low", "Medium", "High"};
+    for (size_t index = 0; index < expected.size(); ++index)
+    {
+        dd->SetSelectedIndex(static_cast<int>(index));
+        EXPECT_EQ(dd->GetSelectedLabel(), expected[index]);
+    }
 }
 
 
@@ -255,4 +297,35 @@ TEST(XMLParserTests, TemplateNodeKeepsItsFileAndLine)
     ASSERT_EQ(root->Children.size(), 2u);
     EXPECT_EQ(root->Children[1]->SourceLine, 4);
     EXPECT_EQ(root->Children[1]->SourceFileName(), "TemplateLines.uxml");
+}
+
+// A layout splits the class attribute at spaces and keeps no empty class.
+TEST(XMLParserTests, LayoutClassAttributeSplitsAtSpaces)
+{
+    const std::string xml = "<UIElement class=\" a  b \"/>";
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
+    ASSERT_TRUE((bool)root);
+    EXPECT_EQ(root->GetClasses(), (std::vector<std::string>{"a", "b"}));
+}
+
+// A template splits the class attribute at runs of white space and keeps no empty class.
+TEST(XMLParserTests, TemplateClassAttributeSplitsAtRunsOfWhiteSpace)
+{
+    const std::string xml = "<UIElement class=\"  a\tb\n  c \"/>";
+    std::unique_ptr<UITemplateNode> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutTemplateFromString(xml, root));
+    EXPECT_EQ(root->Classes, (std::vector<std::string>{"a", "b", "c"}));
+}
+
+// A template keeps an element's inner text as its text attribute, without the spaces and line breaks around it.
+TEST(XMLParserTests, TemplateInnerTextLosesTheSpaceAroundIt)
+{
+    const std::string xml = "<UIElement>\n  <Label>\n    Hello world \t\n  </Label>\n</UIElement>\n";
+    std::unique_ptr<UITemplateNode> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutTemplateFromString(xml, root));
+    ASSERT_EQ(root->Children.size(), 1u);
+    const std::string* text = root->Children[0]->FindAttribute("text");
+    ASSERT_NE(text, nullptr);
+    EXPECT_EQ(*text, "Hello world");
 }

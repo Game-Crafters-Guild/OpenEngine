@@ -7,7 +7,7 @@ Reference for the engine timeline evaluator (`GameEngine::Animation`), `.timelin
 
 :::tip[How the pieces fit]
 
-- **`Timeline` + `EvaluateTimeline`**: a `.timeline` asset holds tracks and clips; evaluating it at a time range returns the blended samples and the events crossed.
+- **`Timeline` + `EvaluateTimeline`**: a `.timeline` asset holds tracks and clips; evaluating it at a time range fills a result with the blended samples and the events crossed.
 - **`AnimationClip` + Dope Sheet / Curves**: per-clip curve editing in the Animation window (not this evaluator's JSON tracks).
 - **`AnimationWindowPanel` / Timeline tab**: the editor windows for scrubbing and sequencing.
 
@@ -26,14 +26,16 @@ flowchart TB
   end
 
   subgraph Assets["Asset pipeline"]
-    TA["TimelineAsset\n.timeline JSON blob"]
-    AWP -->|OpenTimeline / SaveCurrentTimeline| TA
+    TF[".timeline file"]
+    TA["TimelineAsset\ncompiled once per load"]
+    AWP -->|OpenTimeline / SaveCurrentTimeline| TF
+    TF -->|LoadTimelineFromJson| TA
   end
 
   subgraph Engine["Engine runtime"]
-    TL["Animation::Timeline"]
+    TL["Animation::CompiledTimeline"]
     EV["EvaluateTimeline()"]
-    TA -->|LoadTimelineFromJson| TL
+    TA -->|GetCompiled| TL
     TL --> EV
     AN["Animator::PlayTimeline(guid)"]
     EV --> AN
@@ -74,10 +76,10 @@ flowchart TB
 
 | Type | Values (JSON string where noted) |
 |---|---|
-| `TimelineTrackType` | `animation`, `audio`, `property`, `position3d`, `rotation3d`, `scale3d`, `blendShape`, `method`, `event` (alias `animationEvent`), `bezier` |
+| `TimelineTrackType` | `animation`, `audio`, `property`, `position3d`, `rotation3d`, `scale3d`, `blendShape`, `method`, `event`, `bezier` |
 | `TimelineTrackUpdateMode` | `continuous`, `discrete`, `capture` |
 | `TimelineTrackInterpolation` | `nearest`, `linear`, `cubic` |
-| `TimelineBezierHandleMode` | `Free`, `Linear`, `Balanced`, `Mirrored` (value keys) |
+| `TimelineBezierHandleMode` | `free`, `linear`, `balanced`, `mirrored` (value key `handleMode`) |
 
 ### Track capability helpers
 
@@ -96,7 +98,7 @@ flowchart TB
 | `Timeline` | `SchemaVersion`, `Tracks[]` |
 | `TimelineTrack` | `Type`, `Name`, `TargetPath`, `PropertyPath`, `Clips`, `ValueKeys`, `MethodKeys`, `AudioKeys`, `AnimationKeys`, `Markers`, `UpdateMode`, `Interpolation`, `Enabled`, … |
 | `TimelineClip` | `ClipGuid`, `ClipAssetType`, `OffsetOnTimeline`, `InTime`/`OutTime`, `Muted`, `FadeInDuration`/`FadeOutDuration` |
-| `TimelineValueKey` | `Time`, `Value[4]`, `ComponentCount`, bezier handles |
+| `TimelineValueKey` | `Time`, `Value` (a `Vector4`; the first `ComponentCount` components are used), `ComponentCount`, the Bezier handles `InHandle` and `OutHandle` (a `Vector2` each: x in seconds, y in the unit of the value) |
 | `TimelineMethodKey` | `Time`, `MethodName`, `Arguments` |
 | `TimelineAudioKey` | `Time`, `AudioGuid`, offsets, volume, pitch |
 | `TimelineAnimationKey` | `Time`, `AnimationName`, `AnimationGuid`, `SpeedScale` |
@@ -106,11 +108,11 @@ flowchart TB
 
 | Struct | Contents |
 |---|---|
-| `TimelineEvaluationResult` | Aggregates all samples for one evaluation step |
-| `TimelineValueSample` | Interpolated property/position/rotation/scale at `sampleTime` |
+| `TimelineEvaluationResult` | All samples and events of one evaluation. Keep one result and give it to each call: the call clears its lists and keeps their capacity |
+| `TimelineValueSample` | Interpolated property/position/rotation/scale at `sampleTime`: `TrackIndex`, `TrackType`, `Value`, `ComponentCount`. The track's `Name`, `TargetPath` and `PropertyPath` are in `timeline.Tracks[TrackIndex]` |
 | `TimelineMethodEvent` | Method keys that crossed the time window (forward or loop wrap) |
 | `TimelineAudioEvent` | Audio keys fired in the window |
-| `TimelineClipSample` | Active clips: `LocalTime`, `Weight` (fade), `ClipGuid` |
+| `TimelineClipSample` | Active clips: `LocalTime`, `Weight` (fade), `ClipGuid`. `TrackIndex`, `Source` and `SourceIndex` name the clip (`Clips`) or the animation key (`AnimationKeys`) in the timeline, which holds its name. `GetTimelineClipName(timeline, sample)` returns that name |
 
 ### Free functions
 
@@ -122,18 +124,25 @@ The C# side evaluates a timeline from its JSON text or from its asset and return
 ::::tab[C++]
 
 ```cpp title="Animation/AnimationTimeline.h"
-bool LoadTimelineFromJson(const nlohmann::json& doc, Timeline& outTimeline, std::string* outError = nullptr);
-nlohmann::json SaveTimelineToJson(const Timeline& timeline);
 float32 GetTimelineDuration(const Timeline& timeline);
 
-TimelineEvaluationResult EvaluateTimeline(
-    const Timeline& timeline,
-    float32 previousTime,
-    float32 currentTime,
-    const TimelineEvaluateOptions& options = {});
+// Clears each list of outResult, then fills it. The lists keep their capacity.
+void EvaluateTimeline(const Timeline& timeline,
+                      float32 previousTime,
+                      float32 currentTime,
+                      TimelineEvaluationResult& outResult,
+                      const TimelineEvaluateOptions& options = {});
 
 const char* TimelineTrackTypeToString(TimelineTrackType type);
-TimelineTrackType TimelineTrackTypeFromString(const std::string& value);
+
+// The name of the clip or the animation key that a clip sample names. Give the timeline of the evaluation.
+const std::string& GetTimelineClipName(const Timeline& timeline, const TimelineClipSample& sample);
+```
+
+```cpp title="Animation/TimelineSerializer.h"
+// Returns false, with outError naming the track, the field and the values it takes, for a document it refuses.
+bool LoadTimelineFromJson(const nlohmann::json& doc, Timeline& outTimeline, std::string* outError = nullptr);
+nlohmann::json SaveTimelineToJson(const Timeline& timeline);
 ```
 
 ::::
@@ -149,12 +158,28 @@ public static string EvaluateAsset(Guid timelineAssetGuid, float previousTime, f
 public static float GetDurationFromDocument(string timelineJson);
 ```
 
+`EvaluateAsset` throws `InvalidOperationException` when it cannot evaluate the timeline. The message ends in `NotFound` when no asset has the GUID, and in `Fail` when the timeline file did not load. The log line of that load names the fix.
+
 ::::
 :::::
 
 ## JSON asset format (`.timeline`)
 
 On disk, timelines are JSON objects. `SaveTimelineToJson` always writes `assetType: "Timeline"` and `schemaVersion` (default 1).
+
+The loader checks every field and refuses a file that it cannot read exactly. The error names the file, the track, the field and the values the field takes; correct the field that the error names. It refuses:
+
+- a field of the wrong type, such as `"enabled": "yes"`, or `true` or `false` where a number goes, such as `"time": true`;
+- a track `type`, `updateMode`, `interpolation`, key `handleMode` or clip `assetType` that the format does not have (the error lists the values it takes);
+- a field that the format does not have;
+- a key or a marker without `time`;
+- a negative key or marker `time`, or a negative clip `offsetOnTimeline` (write a time of 0 or more);
+- a number that a 32-bit float cannot hold, such as `"value": 1e300`;
+- a GUID text that does not parse (write it as `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`; an empty text and the all-zero GUID mean no asset);
+- a `schemaVersion` other than `1`, such as `1.9`;
+- a `componentCount` outside 1 to 4, or one that differs from the count of numbers in the key's `value`.
+
+The `editorOnly` object at the root belongs to the editor; the run time skips it. Keys at the same time keep the order they have in the file.
 
 #### Root
 
@@ -215,29 +240,38 @@ Tests with full examples: `Engine/Modules/Animation/Tests/AnimationTimelineTests
 :::note[Signature]
 
 ```cpp title="The call"
-EvaluateTimeline(timeline, previousTime, currentTime, options)
+EvaluateTimeline(timeline, previousTime, currentTime, outResult, options)
 ```
 
 :::
 
+- **Result**: The call clears each list of `outResult` first. A result that you keep from frame to frame holds only the last call's samples and events, and its lists ask for no new memory after they reach the size of the timeline.
+- **Track strings**: A value sample and a clip sample hold no strings. They name their track, clip or animation key by index in the timeline of the call. Read a name or a path from that timeline while you hold it: a reload makes a new compiled timeline, and a kept result names the tracks of the old one until the next call. A method event and an audio event hold copies of their track's name and of their key's strings.
 - **Sample time**: If `options.Loop`, `currentTime` is wrapped with `GetTimelineDuration` (or `DurationOverride` when > 0).
 - **Value tracks**: Interpolated at the wrapped sample time; result in `ValueSamples`.
 - **Clips**: Active when global time ∈ [`OffsetOnTimeline`, `OffsetOnTimeline + (OutTime - InTime)`]; `LocalTime = global - offset + InTime`; weight from fade in/out.
-- **Method / audio keys**: Fired when key time falls in `(previousTime, currentTime]` (handles reverse scrub and loop via `IsTrackEventInRange`).
+- **Method / audio keys**: Fired for each key in `(previousTime, currentTime]`. Without `options.Loop`, a `currentTime` below `previousTime` (a scrub back) fires the keys in `(currentTime, previousTime]`. With `options.Loop`, a `currentTime` below `previousTime` after the wrap crosses the end of the timeline: the keys after `previousTime` fire, then the keys from 0 to `currentTime`.
 - **Disabled tracks**: Skipped entirely (`Enabled == false`).
 
-```cpp title="Load and evaluate a timeline asset (as ModelAnimationPlayMode.cpp does)"
-Animation::Timeline timeline;
-std::string err;
-if (!Animation::LoadTimelineFromJson(timelineAsset->GetDocument(), timeline, &err))
-    return false;
+The asset compiles its file once when it loads, and again when the file changes. Evaluate the compiled timeline; do not convert the file at play time.
+
+```cpp title="Evaluate a loaded timeline asset"
+std::shared_ptr<const Animation::CompiledTimeline> compiled = timelineAsset->GetCompiled();
+if (!compiled)
+    return false;  // The file was refused; its load logged why.
 
 Animation::TimelineEvaluateOptions options;
 options.Loop = loop;
-auto result = Animation::EvaluateTimeline(timeline, t, t, options);
+options.DurationOverride = compiled->Duration;
+// Keep the result beside the code that plays the timeline, so each frame reuses its lists.
+Animation::EvaluateTimeline(compiled->Content, t, t, m_Evaluation, options);
 
-for (const auto& sample : result.ActiveClips) {
+for (const auto& sample : m_Evaluation.ActiveClips) {
     // Resolve sample.ClipGuid → AnimationClip, drive animator at sample.LocalTime
+}
+for (const auto& sample : m_Evaluation.ValueSamples) {
+    const Animation::TimelineTrack& track = compiled->Content.Tracks[sample.TrackIndex];
+    // Find the entity at track.TargetPath, set track.PropertyPath to sample.Value
 }
 ```
 
@@ -247,16 +281,20 @@ for (const auto& sample : result.ActiveClips) {
 
 :::meta
 
-- **Header**: `Engine/Include/Assets/TimelineAsset.h`
+- **Header**: `Engine/Modules/Animation/Include/Animation/TimelineAsset.h`
+- **Namespace**: `GameEngine::Animation`
 - **Asset type**: `AssetType::Timeline`, file extension `.timeline`
 
 :::
 
 | Method | Description |
 |---|---|
-| `Load() / LoadFromData()` | Parse JSON into internal document |
-| `GetDocument()` | Const `nlohmann::json` for `LoadTimelineFromJson` |
-| `SetDocument(json)` | Replace document (editor save path) |
+| `Load() / LoadFromData()` | Reads, checks and compiles the file once. A refused file fails the load with one error |
+| `GetCompiled()` | The `CompiledTimeline` (`Content`, `Duration`), or null when the asset is not loaded |
+
+A hot reload compiles the changed file once more; a play keeps its time. A changed file that the loader refuses keeps the timeline that loaded before it.
+
+A system that plays timelines calls `RequestCompiledTimeline` (`Engine/Include/Engine/Rendering/TimelinePlayback.h`). It never waits for a load: a timeline that is not loaded yet is requested, and the play starts on the frame it arrives. A play whose timeline fails to load stops, with one warning.
 
 ### Animator component
 
@@ -273,10 +311,10 @@ void PlayTimeline(const GUID& guid);  // sets timelineGuid, source = Timeline, p
 ::::tab[C#]
 
 ```csharp title="GameEngine.Scripting.ABI.dll"
-public static void Play(WorldHandle world, uint entityId, Guid timelineAssetGuid, bool loop = true, bool autoPlay = true);
-public static void Pause(WorldHandle world, uint entityId);
-public static void Stop(WorldHandle world, uint entityId);
-public static void Seek(WorldHandle world, uint entityId, float timeSeconds);
+public static void Play(WorldHandle world, Entity entity, Guid timelineAssetGuid, bool loop = true, bool autoPlay = true);
+public static void Pause(WorldHandle world, Entity entity);
+public static void Stop(WorldHandle world, Entity entity);
+public static void Seek(WorldHandle world, Entity entity, float timeSeconds);
 ```
 
 ::::
@@ -289,6 +327,8 @@ Playback source enum includes `AnimatorPlaybackSource::Timeline` alongside clip 
 :badge[runtime]{variant=note}
 
 When `Animator.source == Timeline`, `TimelinePlaybackSystem` advances `TimelinePlaybackState`, calls `EvaluateTimeline`, and applies results via `ApplyTimelineEvaluation`. Register gameplay hooks with `RegisterTimelineMethodCallback` (`Engine/Include/Engine/Rendering/TimelinePlayback.h`). Method-track keys dispatch by `MethodName` during playback. From C#, one listener receives every method key.
+
+A timeline plays in Play mode and in a built game. While a scene is open for editing, the editor does not run `TimelinePlaybackSystem`. A timeline then does not move its entities, and a save writes the values that you set.
 
 :::::tabs
 ::::tab[C++]
@@ -417,9 +457,10 @@ All elements draw via `OnGeneratePrimitives` (custom UI primitives, not textured
 | Path | Layer |
 |---|---|
 | `Engine/Modules/Animation/Include/Animation/AnimationTimeline.h` | Runtime types + evaluate API |
-| `Engine/Modules/Animation/Source/AnimationTimeline.cpp` | JSON + evaluation |
+| `Engine/Modules/Animation/Source/AnimationTimeline.cpp` | Evaluation |
+| `Engine/Modules/Animation/Source/TimelineSerializer.cpp` | Loading and saving `.timeline` JSON |
 | `Engine/Modules/Animation/Tests/AnimationTimelineTests.cpp` | Unit tests / JSON examples |
-| `Engine/Include/Assets/TimelineAsset.h` | Asset wrapper |
+| `Engine/Modules/Animation/Include/Animation/TimelineAsset.h` | The asset and its compiled timeline |
 | `Engine/Include/Components/Animation/Animator.h` | `PlayTimeline` |
 | `Apps/Editor/Include/Panels/Animation/AnimationWindowPanel.h` | Editor panel + `TimelineState` |
 | `Apps/Editor/Source/Panels/Animation/AnimationWindowPanel.cpp` | Implementation |
@@ -431,9 +472,9 @@ All elements draw via `OnGeneratePrimitives` (custom UI primitives, not textured
 
 ### Evaluate a timeline at play time
 
-1. Acquire `TimelineAsset` by GUID from `AssetManager`.
-2. `LoadTimelineFromJson(asset->GetDocument(), timeline)`.
-3. `EvaluateTimeline(timeline, prevT, currT, options)`.
+1. Get the `TimelineAsset` by GUID from `AssetManager` (or call `RequestCompiledTimeline`, which never waits).
+2. `GetCompiled()` gives the compiled timeline; it is null while the asset is not loaded.
+3. `EvaluateTimeline(compiled->Content, prevT, currT, result, options)`, with a `TimelineEvaluationResult` that you keep from frame to frame.
 4. Consume `ActiveClips`, `ValueSamples`, or events.
 
 ### Author in editor, run in game
@@ -472,7 +513,7 @@ using GameEngine.ECS;
 string resultJson = TimelineApi.EvaluateDocument(timelineJson, prevTime, currTime, loop: true);
 
 // Drive playback on an entity (TimelinePlaybackSystem applies each frame)
-TimelineApi.Play(Ecs.PrimaryWorld, entityId, timelineAssetGuid, loop: true);
+TimelineApi.Play(Ecs.PrimaryWorld, entity, timelineAssetGuid, loop: true);
 TimelineApi.SetMethodListener((entity, method, args) => { /* method track */ });
 ```
 

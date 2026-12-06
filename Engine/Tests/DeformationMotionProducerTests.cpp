@@ -22,8 +22,13 @@
 #include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialDeformationClassify.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ViewTemporalHistory.h"
 #include "AssetCore/GUID.h"
+#include "Mathematics/MatrixOps.h"
+#include "Mathematics/WorldPosition.h"
+
+#include <cstring>
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
@@ -39,6 +44,19 @@ Material MakeMaterial(MaterialKeyword keywords, MaterialAlphaMode alphaMode)
     Material::TestFactory::SetVariantKey(mat, key);
     Material::TestFactory::SetAlphaMode(mat, alphaMode);
     return mat;
+}
+
+// A camera at `eye` with its relative frame set by SetCameraEye.
+Rendering::CameraData MakeCamera(const Mathematics::WorldPosition& eye)
+{
+    const Mathematics::Vector3 eyeF{static_cast<float>(eye.X), static_cast<float>(eye.Y), static_cast<float>(eye.Z)};
+    Rendering::CameraData camera{};
+    camera.view = Mathematics::MakeLookAtLH(eyeF, eyeF + Mathematics::Vector3{0.45f, -0.18f, 0.87f},
+                                            Mathematics::Vector3{0.0f, 1.0f, 0.0f});
+    camera.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0472f, 16.0f / 9.0f, 0.1f, 1000.0f);
+    camera.viewProj = camera.proj * camera.view;
+    SetCameraEye(camera, eye);
+    return camera;
 }
 
 DeformationMotionRaster MakeRaster()
@@ -59,13 +77,22 @@ TEST(DeformationMotionProducer, TheBlockCarriesThePreviousEndpointAndTheRasterIt
     previous.DeformationTimeSeconds = 41.5f;
     previous.DeformationScrollSeconds = 7.25f;
     previous.DeformationOrigin = 128.0;
+    SetCameraEye(previous.Camera, Mathematics::WorldPosition{});
+    // The relative view-projection is the one uploaded: the full-world one is
+    // a different matrix here, so a copy of it fails the row.
     for (int i = 0; i < 16; ++i)
-        previous.Camera.viewProj[i / 4][i % 4] = static_cast<float>(i) + 0.5f;
+    {
+        previous.Camera.viewProjRel[i / 4][i % 4] = static_cast<float>(i) + 0.5f;
+        previous.Camera.viewProj[i / 4][i % 4] = -1.0f;
+    }
+    ViewTemporalSample current{};
+    current.DeformationOrigin = 128.0;
+    SetCameraEye(current.Camera, Mathematics::WorldPosition{});
 
     DeformationMotionEndpoint endpoint{};
     endpoint.Previous = &previous;
     endpoint.PreviousValid = true;
-    endpoint.CurrentOrigin = 128.0;
+    endpoint.Current = &current;
 
     const DeformationMotionRaster raster = MakeRaster();
     DeformationMotionParamsGPU params{};
@@ -90,6 +117,33 @@ TEST(DeformationMotionProducer, TheBlockCarriesThePreviousEndpointAndTheRasterIt
     EXPECT_FLOAT_EQ(params.JitterUv[1], 0.0625f);
 }
 
+// The camera crossed a sector edge 300 km out between the two frames. The previous view-projection moves into
+// the current sector, the frame the vertex stage composes the previous endpoint in.
+TEST(DeformationMotionProducer, ThePreviousViewProjectionMovesIntoTheCurrentSector)
+{
+    const double edge = 293.0 * Mathematics::kWorldSectorSize - 0.5 * Mathematics::kWorldSectorSize;
+    ViewTemporalSample previous{};
+    previous.Camera = MakeCamera(Mathematics::WorldPosition{edge - 0.002, 2.0, 299999.81});
+    ViewTemporalSample current{};
+    current.Camera = MakeCamera(Mathematics::WorldPosition{edge + 0.002, 2.0, 299999.81});
+    ASSERT_NE(previous.Camera.renderOriginSector[0], current.Camera.renderOriginSector[0]);
+
+    DeformationMotionEndpoint endpoint{};
+    endpoint.Previous = &previous;
+    endpoint.PreviousValid = true;
+    endpoint.Current = &current;
+    // The raster renders in the sector of the current camera.
+    DeformationMotionRaster raster = MakeRaster();
+    raster.RenderOriginSector = CameraRenderOriginSector(current.Camera);
+    DeformationMotionParamsGPU params{};
+    ASSERT_TRUE(BuildDeformationMotionParams(endpoint, raster, params));
+
+    const TemporalReprojection expected = ResolveTemporalReprojection(current.Camera, previous.Camera);
+    EXPECT_EQ(std::memcmp(params.PrevViewProj, expected.PreviousViewProj.Data(), sizeof(params.PrevViewProj)), 0);
+    EXPECT_NE(std::memcmp(params.PrevViewProj, previous.Camera.viewProjRel.Data(), sizeof(params.PrevViewProj)), 0)
+        << "the matrix moved by the sector step";
+}
+
 // The discontinuity policy: no differenceable pair means no draw, so the
 // surface keeps the clear sentinel. Never a zero vector, which would claim the
 // surface did not move.
@@ -100,32 +154,38 @@ TEST(DeformationMotionProducer, AnUndifferenceableEndpointPairProducesNoBlock)
 
     ViewTemporalSample previous{};
     previous.DeformationOrigin = 64.0;
+    SetCameraEye(previous.Camera, Mathematics::WorldPosition{});
+    ViewTemporalSample current{};
+    current.DeformationOrigin = 64.0;
+    SetCameraEye(current.Camera, Mathematics::WorldPosition{});
+    ViewTemporalSample reanchoredCurrent{};
+    reanchoredCurrent.DeformationOrigin = 4096.0 + 64.0;
 
     DeformationMotionEndpoint noHistory{};
     noHistory.Previous = nullptr;
     noHistory.PreviousValid = false;
-    noHistory.CurrentOrigin = 64.0;
+    noHistory.Current = &current;
     EXPECT_FALSE(BuildDeformationMotionParams(noHistory, raster, params))
         << "a view's first frame has no previous rendered frame";
 
     DeformationMotionEndpoint standIn{};
     standIn.Previous = &previous;
     standIn.PreviousValid = false;
-    standIn.CurrentOrigin = 64.0;
+    standIn.Current = &current;
     EXPECT_FALSE(BuildDeformationMotionParams(standIn, raster, params))
         << "the history reports the current sample as a stand-in, not a previous frame";
 
     DeformationMotionEndpoint reanchored{};
     reanchored.Previous = &previous;
     reanchored.PreviousValid = true;
-    reanchored.CurrentOrigin = 4096.0 + 64.0;
+    reanchored.Current = &reanchoredCurrent;
     EXPECT_FALSE(BuildDeformationMotionParams(reanchored, raster, params))
         << "two samples formed against different origins are not differenceable";
 
     DeformationMotionEndpoint valid{};
     valid.Previous = &previous;
     valid.PreviousValid = true;
-    valid.CurrentOrigin = 64.0;
+    valid.Current = &current;
     DeformationMotionRaster empty = raster;
     empty.Viewport.Width = 0.0f;
     EXPECT_FALSE(BuildDeformationMotionParams(valid, empty, params))

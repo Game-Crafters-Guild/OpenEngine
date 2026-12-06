@@ -2,9 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <limits>
-#include <unordered_set>
+#include <optional>
 #include <vector>
 
 namespace GameEngine::Scene::Internal
@@ -12,6 +13,9 @@ namespace GameEngine::Scene::Internal
 
 namespace
 {
+
+// Below this size a direction component counts as parallel to its axis in the slab tests.
+constexpr float32 kParallelDirection = 1e-7f;
 
 // Slab test for ray-vs-AABB. Returns true on hit; tEnter/tExit in ray param.
 inline bool RayAabb(const Mathematics::Ray3D& ray, const AABB& box,
@@ -29,7 +33,7 @@ inline bool RayAabb(const Mathematics::Ray3D& ray, const AABB& box,
         const float32 mn  = axis == 0 ? box.min.x : axis == 1 ? box.min.y : box.min.z;
         const float32 mx  = axis == 0 ? box.max.x : axis == 1 ? box.max.y : box.max.z;
 
-        if (std::abs(dir) < 1e-7f)
+        if (std::abs(dir) < kParallelDirection)
         {
             if (ori < mn || ori > mx) return false;
         }
@@ -47,19 +51,6 @@ inline bool RayAabb(const Mathematics::Ray3D& ray, const AABB& box,
     tEnter = tmin;
     tExit  = tmax;
     return true;
-}
-
-inline bool SphereAabb(const Vector3& c, float32 r, const AABB& b)
-{
-    auto sq = [](float32 v) { return v * v; };
-    float32 d2 = 0.0f;
-    if (c.x < b.min.x) d2 += sq(c.x - b.min.x);
-    else if (c.x > b.max.x) d2 += sq(c.x - b.max.x);
-    if (c.y < b.min.y) d2 += sq(c.y - b.min.y);
-    else if (c.y > b.max.y) d2 += sq(c.y - b.max.y);
-    if (c.z < b.min.z) d2 += sq(c.z - b.min.z);
-    else if (c.z > b.max.z) d2 += sq(c.z - b.max.z);
-    return d2 <= sq(r);
 }
 
 inline bool FrustumAabb(std::span<const Mathematics::Plane> planes, const AABB& b)
@@ -87,7 +78,7 @@ inline bool LeafPassesFilter(const TlasLeaf& leaf, Rendering::RenderLayerMask la
 {
     if (!leaf.LayerMask.Intersects(layerMask)) return false;
     for (const auto& e : ignore)
-        if (e.id == leaf.Entity.id) return false;
+        if (e == leaf.Entity) return false;
     return true;
 }
 
@@ -95,7 +86,6 @@ inline TlasInstance ToInstance(const TlasLeaf& leaf)
 {
     TlasInstance inst;
     inst.Entity       = leaf.Entity;
-    inst.WorldBounds  = leaf.WorldBounds;
     inst.LayerMask    = leaf.LayerMask;
     inst.InstanceMask = leaf.InstanceMask;
     return inst;
@@ -112,14 +102,9 @@ uint32 TraverseRay(const SectorState& sector,
 {
     if (sector.Nodes.empty()) return 0u;
 
-    // Collect candidate (leaf-index, tEnter, tExit) tuples in entry-t
-    // order, then dispatch callbacks AFTER releasing the read lock. The
-    // caller's shared_lock owns the descent; we don't release-per-leaf
-    // here because that would let a writer slip in mid-walk and mutate
-    // the very tree we're reading.
-    //
-    // For tiny snapshots (ray hits 0-100 leaves typical) this is cheap.
-    // BLAS dispatch outside the lock keeps writers responsive.
+    // Collect candidate (leaf-index, tEnter, tExit) tuples, sort them by
+    // entry t, then dispatch. The caller holds the shared lock for the whole
+    // traversal, the callbacks included.
 
     struct Candidate {
         uint32  leafIdx;
@@ -153,7 +138,7 @@ uint32 TraverseRay(const SectorState& sector,
                 if (!LeafPassesFilter(leaf, options.LayerMask, options.IgnoreEntities))
                     continue;
                 float32 lte, ltx;
-                if (!RayAabb(ray, leaf.WorldBounds, options.MaxDistance, lte, ltx))
+                if (!RayAabb(ray, leaf.Bounds, options.MaxDistance, lte, ltx))
                     continue;
                 hits.push_back({leafIdx, lte, ltx});
                 ++visited;
@@ -179,55 +164,6 @@ uint32 TraverseRay(const SectorState& sector,
             break;
     }
     return visited;
-}
-
-uint32 TraverseSphere(const SectorState& sector,
-                      const Mathematics::Vector3& center,
-                      float32 radius,
-                      const TraverseSphereOptions& options,
-                      FunctionRef<void(const TlasInstance&)> visit)
-{
-    if (sector.Nodes.empty()) return 0u;
-
-    std::array<uint32, kMaxStackDepth> stack;
-    int sp = 0;
-    stack[sp++] = 0u;
-
-    std::vector<uint32> hits;
-    hits.reserve(64);
-
-    while (sp > 0)
-    {
-        const uint32 nodeIdx = stack[--sp];
-        const auto& node = sector.Nodes[nodeIdx];
-
-        if (!SphereAabb(center, radius, node.Bounds))
-            continue;
-
-        if (node.LeafCount > 0u)
-        {
-            for (uint32 i = 0; i < node.LeafCount; ++i)
-            {
-                const uint32 leafIdx = node.FirstLeaf + i;
-                const auto& leaf = sector.Leaves[leafIdx];
-                if (!leaf.LayerMask.Intersects(options.LayerMask)) continue;
-                if (!SphereAabb(center, radius, leaf.WorldBounds)) continue;
-                hits.push_back(leafIdx);
-            }
-        }
-        else
-        {
-            if (sp + 2 <= static_cast<int>(stack.size()))
-            {
-                stack[sp++] = node.Right;
-                stack[sp++] = node.Left;
-            }
-        }
-    }
-
-    for (uint32 idx : hits)
-        visit(ToInstance(sector.Leaves[idx]));
-    return static_cast<uint32>(hits.size());
 }
 
 uint32 TraverseFrustum(const SectorState& sector,
@@ -259,7 +195,7 @@ uint32 TraverseFrustum(const SectorState& sector,
                 const uint32 leafIdx = node.FirstLeaf + i;
                 const auto& leaf = sector.Leaves[leafIdx];
                 if (!leaf.LayerMask.Intersects(options.LayerMask)) continue;
-                if (!FrustumAabb(planes, leaf.WorldBounds)) continue;
+                if (!FrustumAabb(planes, leaf.Bounds)) continue;
                 hits.push_back(leafIdx);
             }
         }
@@ -279,278 +215,360 @@ uint32 TraverseFrustum(const SectorState& sector,
 }
 
 // ---- Cross-sector traversal entry points ---------------------------------
-// E.5.1 walked every populated sector linearly. E.5.3 replaces that with
-// 3D-DDA grid-stepping for rays (Amanatides-Woo) and per-sector AABB
-// pre-culling for sphere/frustum, so empty sectors and sectors outside
-// the query volume cost a single hash miss / cheap reject test.
-//
-// The dedup set is stack-local so re-entrant traversals (a user callback
-// firing a secondary ray) each get their own independent dedup state.
+// The tree over the occupied sectors chooses the sectors of a query, and each sector runs the kernel in
+// its own frame, so the kernel sees small values at any distance from the world origin. Each entry of
+// the oversize list is tested in its own frame.
 
 namespace
 {
 
-// 3D-DDA ray walk over a uniform sector grid. For each sector cell the
-// ray actually enters (in t-order along the ray), invoke `visit` with
-// the SectorKey and the [tEnter, tExit] range within that cell.
-//
-// Standard Amanatides-Woo with one defensive twist: an axis with very
-// small |dir.axis| is encoded as tDelta = +inf, so the algorithm never
-// advances on that axis — correct for axis-aligned rays. tMax is also
-// clamped at +inf in that case to keep the per-axis step ordering safe.
-template <class Visit>
-void WalkRayThroughSectorGrid(const Mathematics::Ray3D& ray,
-                              float32 sectorSize,
-                              float32 maxDistance,
-                              Visit&& visit)
+// A node of the tree over the occupied sectors that the ray enters, with the ray's entry into its cells.
+struct TopLevelEntry
 {
-    const float32 inf = std::numeric_limits<float32>::infinity();
+    double TEnter = 0.0;
+    uint32 Node   = 0u;
+};
 
-    // Direction reciprocals; signed step direction per axis.
-    auto ddaInit = [&](float32 origin, float32 dir, int32& step,
-                       float32& tMax, float32& tDelta, int32& cell) {
-        cell = static_cast<int32>(std::floor(origin / sectorSize));
-        if (std::abs(dir) < 1e-30f)
-        {
-            step    = 0;
-            tMax    = inf;
-            tDelta  = inf;
-            return;
-        }
-        if (dir > 0.0f)
-        {
-            step           = 1;
-            const float32 next = static_cast<float32>(cell + 1) * sectorSize;
-            tMax           = (next - origin) / dir;
-            tDelta         = sectorSize / dir;
-        }
-        else
-        {
-            step           = -1;
-            const float32 next = static_cast<float32>(cell) * sectorSize;
-            tMax           = (next - origin) / dir;
-            tDelta         = -sectorSize / dir;  // dir<0 so this is positive
-        }
-    };
+// A hit of one sector or of the oversize list, with its distances from the ray's exact origin.
+struct SectorRayHit
+{
+    TlasInstance Inst;
+    float32      TEnter;
+    float32      TExit;
+};
 
-    int32 cellX, cellY, cellZ;
-    int32 stepX, stepY, stepZ;
-    float32 tMaxX, tMaxY, tMaxZ;
-    float32 tDeltaX, tDeltaY, tDeltaZ;
-    ddaInit(ray.origin.x, ray.direction.x, stepX, tMaxX, tDeltaX, cellX);
-    ddaInit(ray.origin.y, ray.direction.y, stepY, tMaxY, tDeltaY, cellY);
-    ddaInit(ray.origin.z, ray.direction.z, stepZ, tMaxZ, tDeltaZ, cellZ);
+// A dedup set past this many buckets is freed at the end of its query: a later query clears at most
+// this many buckets, and a query that visits more entities allocates its set again.
+constexpr std::size_t kMaxRetainedVisitedBuckets = 1024u;
 
-    float32 tEnter = 0.0f;
-    for (uint32 step = 0; step < kMaxRayDdaSteps; ++step)
-    {
-        // tExit = nearest grid plane crossing.
-        const float32 tExit = std::min(tMaxX, std::min(tMaxY, tMaxZ));
-        const float32 tCellExit = std::min(tExit, maxDistance);
+// The scratch of one traversal: the ray's nodes to visit and its hits to dispatch, each a min-heap by
+// entry, and the entities that the query visited.
+struct TraversalScratch
+{
+    std::vector<TopLevelEntry>             Frontier;
+    std::vector<SectorRayHit>              Waiting;
+    FastHashSet<GameEngine::ECS::EntityHandle, GameEngine::ECS::EntityHandleHash> Visited;
+    bool                                   InUse = false;
+    // Test seam: the sectors that the last ray traversal on this thread tested. The traversal writes it
+    // only in the thread's own scratch, never in a nested lease's scratch.
+    uint32                                 LastRaySectorVisits = 0u;
+};
 
-        // Ray segment within this cell: [tEnter, tCellExit].
-        if (tEnter > maxDistance)
-            return;
-
-        const SectorKey key{cellX, cellY, cellZ};
-        const bool keepGoing = visit(key, tEnter, tCellExit);
-        if (!keepGoing)
-            return;
-
-        if (tCellExit >= maxDistance)
-            return;
-
-        // Advance to next cell on the axis with smallest tMax.
-        if (tMaxX <= tMaxY && tMaxX <= tMaxZ)
-        {
-            cellX += stepX;
-            tEnter = tMaxX;
-            tMaxX += tDeltaX;
-            if (stepX == 0) return;  // axis-aligned and reached cell boundary; nothing more on this axis means done
-        }
-        else if (tMaxY <= tMaxZ)
-        {
-            cellY += stepY;
-            tEnter = tMaxY;
-            tMaxY += tDeltaY;
-            if (stepY == 0) return;
-        }
-        else
-        {
-            cellZ += stepZ;
-            tEnter = tMaxZ;
-            tMaxZ += tDeltaZ;
-            if (stepZ == 0) return;
-        }
-    }
+// The calling thread's own scratch, which keeps its capacity across queries.
+TraversalScratch& ThreadScratch()
+{
+    thread_local TraversalScratch tl_Scratch;
+    return tl_Scratch;
 }
 
-}  // anon namespace
-
-uint32 TraverseRayAcrossSectors(const SceneTlasImpl& impl,
-                                const Mathematics::Ray3D& ray,
-                                const TraverseRayOptions& options,
-                                FunctionRef<bool(const TlasInstance&,
-                                                 float32 tEnter,
-                                                 float32 tExit)> visit)
+// The calling thread's traversal scratch, or a scratch of the lease's own when a visit on this thread
+// starts another traversal.
+class TraversalScratchLease
 {
-    // Collect candidates from sectors the ray actually passes through.
-    // 3D-DDA gives us cell-by-cell iteration in t-order; the per-sector
-    // BVH then narrows further. We re-sort globally by tEnter before
-    // dispatching callbacks because a single sector's BVH may emit hits
-    // out of strict order across replicated leaves.
-    struct Candidate { TlasInstance Inst; float32 TEnter; float32 TExit; };
-    std::vector<Candidate> hits;
-    hits.reserve(64);
-
-    const float32 sectorSize = impl.SectorSize.load(std::memory_order_relaxed);
-
-    auto collectFromSector = [&](const SectorState& sector)
+public:
+    TraversalScratchLease()
     {
-        TraverseRay(sector, ray, options,
-            [&](const TlasInstance& inst, float32 te, float32 tx) -> bool {
-                hits.push_back({inst, te, tx});
-                return true;
-            });
-    };
-
-    collectFromSector(impl.PrimarySector);
-
-    if (!impl.Sectors.empty())
-    {
-        WalkRayThroughSectorGrid(ray, sectorSize, options.MaxDistance,
-            [&](const SectorKey& key, float32 /*tEnter*/, float32 /*tExit*/) {
-                if (key.X == 0 && key.Y == 0 && key.Z == 0)
-                    return true;  // already collected from PrimarySector
-                auto it = impl.Sectors.find(key);
-                if (it == impl.Sectors.end())
-                    return true;  // empty sector — skip with one hash miss
-                collectFromSector(*it->second);
-                return true;
-            });
+        TraversalScratch& threadScratch = ThreadScratch();
+        m_Scratch = threadScratch.InUse ? &m_Nested.emplace() : &threadScratch;
+        m_Scratch->InUse = true;
+        m_Scratch->Frontier.clear();
+        m_Scratch->Waiting.clear();
+        if (!m_Scratch->Visited.empty())
+            m_Scratch->Visited.clear();
     }
-
-    std::sort(hits.begin(), hits.end(),
-              [](const Candidate& a, const Candidate& b) { return a.TEnter < b.TEnter; });
-
-    std::unordered_set<GameEngine::ECS::EntityId> dedup;
-    dedup.reserve(hits.size());
-    uint32 visited = 0u;
-    for (const auto& h : hits)
+    ~TraversalScratchLease()
     {
-        if (!dedup.insert(h.Inst.Entity.id).second)
+        if (m_Scratch->Visited.bucket_count() > kMaxRetainedVisitedBuckets)
+            m_Scratch->Visited = FastHashSet<GameEngine::ECS::EntityHandle, GameEngine::ECS::EntityHandleHash>{};
+        m_Scratch->InUse = false;
+    }
+    TraversalScratchLease(const TraversalScratchLease&) = delete;
+    TraversalScratchLease& operator=(const TraversalScratchLease&) = delete;
+
+    TraversalScratch& Scratch() { return *m_Scratch; }
+
+private:
+    std::optional<TraversalScratch> m_Nested;
+    TraversalScratch*               m_Scratch = nullptr;
+};
+
+bool EntersLater(const TopLevelEntry& a, const TopLevelEntry& b) { return a.TEnter > b.TEnter; }
+bool HitEntersLater(const SectorRayHit& a, const SectorRayHit& b) { return a.TEnter > b.TEnter; }
+
+void PushWaitingHit(std::vector<SectorRayHit>& waiting, const SectorRayHit& hit)
+{
+    waiting.push_back(hit);
+    std::push_heap(waiting.begin(), waiting.end(), HitEntersLater);
+}
+
+// The ray of a traversal relative to its home sector: the exact origin's offset from the home
+// sector's anchor, in double.
+struct TopLevelRay
+{
+    Vector3Int              Home{};
+    Mathematics::Vector3F64 Offset{};
+    Vector3                 Direction{};
+    double                  MaxDistance = 0.0;
+};
+
+// One axis of the slab test of the ray against the cells of sectors [minKey, maxKey], in double:
+// narrows [tMin, tMax] and returns false when it empties. The cells are relative to the home anchor.
+bool NarrowToSectorSlab(int32 minKey, int32 maxKey, int32 home, double offset, float32 direction,
+                        double& tMin, double& tMax)
+{
+    const double low  = (static_cast<double>(minKey) - home) * Mathematics::kWorldSectorSize
+                      - kHalfSectorMeters - offset;
+    const double high = (static_cast<double>(maxKey) - home) * Mathematics::kWorldSectorSize
+                      + kHalfSectorMeters - offset;
+    if (std::abs(direction) < kParallelDirection)
+        return low <= 0.0 && 0.0 <= high;
+    const double inverse = 1.0 / static_cast<double>(direction);
+    double t0 = low * inverse;
+    double t1 = high * inverse;
+    if (t0 > t1) std::swap(t0, t1);
+    tMin = std::max(tMin, t0);
+    tMax = std::min(tMax, t1);
+    return tMin <= tMax;
+}
+
+// Pushes `nodeIndex` with the ray's entry into its cells when the ray enters them within its reach.
+void PushNodeIfEntered(const TopLevelRay& ray, const TopLevel& top, uint32 nodeIndex,
+                       std::vector<TopLevelEntry>& frontier)
+{
+    const TopLevelNode& node = top.Nodes[nodeIndex];
+    double tMin = 0.0;
+    double tMax = ray.MaxDistance;
+    if (!NarrowToSectorSlab(node.Min.x, node.Max.x, ray.Home.x, ray.Offset.X, ray.Direction.x, tMin, tMax)
+        || !NarrowToSectorSlab(node.Min.y, node.Max.y, ray.Home.y, ray.Offset.Y, ray.Direction.y, tMin, tMax)
+        || !NarrowToSectorSlab(node.Min.z, node.Max.z, ray.Home.z, ray.Offset.Z, ray.Direction.z, tMin, tMax))
+        return;
+    frontier.push_back({tMin, nodeIndex});
+    std::push_heap(frontier.begin(), frontier.end(), EntersLater);
+}
+
+// Adds the hits of `sector` to the waiting hits, with the ray rebased into the sector's frame.
+void CollectRayHitsInSector(const OccupiedSector& sector, const Mathematics::WorldRay& ray,
+                            const TraverseRayOptions& options, std::vector<SectorRayHit>& waiting)
+{
+    TraverseRay(*sector.State, RayInSector(ray, sector.Key), options,
+        [&waiting](const TlasInstance& inst, float32 tEnter, float32 tExit) -> bool {
+            PushWaitingHit(waiting, {inst, tEnter, tExit});
+            return true;
+        });
+}
+
+// Adds the hit of an oversize instance, tested in its own frame, to the waiting hits.
+void CollectOversizeRayHit(const TlasLeaf& entry, const Mathematics::WorldRay& ray,
+                           const TraverseRayOptions& options, std::vector<SectorRayHit>& waiting)
+{
+    if (!LeafPassesFilter(entry, options.LayerMask, options.IgnoreEntities))
+        return;
+    float32 tEnter = 0.0f;
+    float32 tExit  = 0.0f;
+    if (RayAabb(RayInSector(ray, entry.OwningSector), entry.Bounds, options.MaxDistance, tEnter, tExit))
+        PushWaitingHit(waiting, {ToInstance(entry), tEnter, tExit});
+}
+
+// Visits the waiting hits that enter at or before `bound`, nearest first, once per entity. Returns
+// false when `visit` asks to stop.
+bool DispatchWaitingHits(TraversalScratch& scratch, double bound,
+                         FunctionRef<bool(const TlasInstance&, float32, float32)> visit, uint32& visited)
+{
+    std::vector<SectorRayHit>& waiting = scratch.Waiting;
+    while (!waiting.empty() && waiting.front().TEnter <= bound)
+    {
+        std::pop_heap(waiting.begin(), waiting.end(), HitEntersLater);
+        const SectorRayHit hit = waiting.back();
+        waiting.pop_back();
+        if (!scratch.Visited.insert(hit.Inst.Entity).second)
             continue;  // replicated entity already reported
         ++visited;
-        if (!visit(h.Inst, h.TEnter, h.TExit))
-            break;
+        if (!visit(hit.Inst, hit.TEnter, hit.TExit))
+            return false;
     }
-    return visited;
+    return true;
 }
 
-namespace
+// Visits the occupied sectors that `ray` enters in the order of its entry into their cells. Before each
+// node, the hits that enter at or before the node's entry go to `visit`. Returns false when `visit`
+// asks to stop.
+bool VisitSectorsAlongRay(const TopLevel& top, const Mathematics::WorldRay& ray, const TraverseRayOptions& options,
+                          TraversalScratch& scratch, FunctionRef<bool(const TlasInstance&, float32, float32)> visit,
+                          uint32& visited, uint32& sectorVisits)
 {
+    TopLevelRay topRay;
+    Vector3 local;
+    ray.Origin.ToSector(topRay.Home, local);
+    topRay.Offset      = ray.Origin.ExactOffsetFrom(SectorAnchor(topRay.Home));
+    topRay.Direction   = ray.Direction;
+    topRay.MaxDistance = options.MaxDistance;
 
-// Sphere-vs-AABB overlap (squared-distance-to-box).
-inline bool SphereAabbOverlap(const Mathematics::Vector3& center,
-                              float32 radius, const AABB& b)
-{
-    auto sq = [](float32 v) { return v * v; };
-    float32 d2 = 0.0f;
-    if (center.x < b.min.x) d2 += sq(center.x - b.min.x);
-    else if (center.x > b.max.x) d2 += sq(center.x - b.max.x);
-    if (center.y < b.min.y) d2 += sq(center.y - b.min.y);
-    else if (center.y > b.max.y) d2 += sq(center.y - b.max.y);
-    if (center.z < b.min.z) d2 += sq(center.z - b.min.z);
-    else if (center.z > b.max.z) d2 += sq(center.z - b.max.z);
-    return d2 <= sq(radius);
-}
-
-// Frustum-vs-AABB cheap reject: AABB is outside if any plane reports it
-// strictly outside (positive vertex test).
-inline bool FrustumAabbOverlap(std::span<const Mathematics::Plane> planes, const AABB& b)
-{
-    for (const auto& p : planes)
+    std::vector<TopLevelEntry>& frontier = scratch.Frontier;
+    PushNodeIfEntered(topRay, top, 0u, frontier);
+    while (!frontier.empty())
     {
-        Mathematics::Vector3 pv{
-            p.normal.x >= 0.0f ? b.max.x : b.min.x,
-            p.normal.y >= 0.0f ? b.max.y : b.min.y,
-            p.normal.z >= 0.0f ? b.max.z : b.min.z,
-        };
-        const float32 dot = p.normal.x * pv.x + p.normal.y * pv.y + p.normal.z * pv.z + p.d;
-        if (dot < 0.0f) return false;
+        std::pop_heap(frontier.begin(), frontier.end(), EntersLater);
+        const TopLevelEntry entry = frontier.back();
+        frontier.pop_back();
+        if (!DispatchWaitingHits(scratch, entry.TEnter, visit, visited))
+            return false;
+        const TopLevelNode& node = top.Nodes[entry.Node];
+        if (node.FirstChild == 0u)
+        {
+            ++sectorVisits;
+            CollectRayHitsInSector(top.Sectors[node.Sector], ray, options, scratch.Waiting);
+            continue;
+        }
+        PushNodeIfEntered(topRay, top, node.FirstChild, frontier);
+        PushNodeIfEntered(topRay, top, node.FirstChild + 1u, frontier);
     }
     return true;
 }
 
 }  // anon namespace
 
-uint32 TraverseSphereAcrossSectors(const SceneTlasImpl& impl,
-                                   const Mathematics::Vector3& center,
-                                   float32 radius,
-                                   const TraverseSphereOptions& options,
-                                   FunctionRef<void(const TlasInstance&)> visit)
+uint32 TraverseRayAcrossSectors(const SceneTlasImpl& impl,
+                                const Mathematics::WorldRay& ray,
+                                const TraverseRayOptions& options,
+                                FunctionRef<bool(const TlasInstance&,
+                                                 float32 tEnter,
+                                                 float32 tExit)> visit)
 {
-    std::unordered_set<GameEngine::ECS::EntityId> dedup;
+    // A hit waits until no sector left can hold a nearer one. Every box has a leaf in each sector that
+    // it overlaps, or is in the oversize list, so a hit in a sector not visited yet enters no earlier
+    // than that sector's cell.
+    TraversalScratchLease lease;
+    TraversalScratch& scratch = lease.Scratch();
+    for (const TlasLeaf& entry : impl.Oversize)
+        CollectOversizeRayHit(entry, ray, options, scratch.Waiting);
+
     uint32 visited = 0u;
-
-    auto dispatch = [&](const SectorState& sector)
-    {
-        TraverseSphere(sector, center, radius, options,
-            [&](const TlasInstance& inst) {
-                if (!dedup.insert(inst.Entity.id).second)
-                    return;
-                ++visited;
-                visit(inst);
-            });
-    };
-
-    dispatch(impl.PrimarySector);
-
-    // Sector-level AABB pre-cull: skip sectors that don't overlap the
-    // sphere with a single SphereAabb test before descending into the
-    // sector's BVH.
-    const float32 sectorSize = impl.SectorSize.load(std::memory_order_relaxed);
-    for (const auto& kv : impl.Sectors)
-    {
-        const AABB volume = SectorVolumeForKey(kv.first, sectorSize);
-        if (!SphereAabbOverlap(center, radius, volume))
-            continue;
-        dispatch(*kv.second);
-    }
-
+    uint32 sectorVisits = 0u;
+    const bool keepGoing = impl.Top.Nodes.empty()
+        || VisitSectorsAlongRay(impl.Top, ray, options, scratch, visit, visited, sectorVisits);
+    if (keepGoing)
+        DispatchWaitingHits(scratch, std::numeric_limits<double>::infinity(), visit, visited);
+    ThreadScratch().LastRaySectorVisits = sectorVisits;
     return visited;
 }
 
+uint32 SectorsVisitedByLastRayOnThisThread()
+{
+    return ThreadScratch().LastRaySectorVisits;
+}
+
+namespace
+{
+
+// Writes `planes`, relative to `planeOrigin`, into `out` in the frame of sector `key`. A point
+// p = anchor + local gives dot(n, p - planeOrigin) + d = dot(n, local) + d', with
+// d' = d - dot(n, planeOrigin - anchor) in double, rounded once.
+void PlanesInSector(std::span<const Mathematics::Plane> planes,
+                    const Mathematics::WorldPosition& planeOrigin,
+                    const Vector3Int& key,
+                    std::span<Mathematics::Plane> out)
+{
+    const Mathematics::Vector3F64 offset = planeOrigin.ExactOffsetFrom(SectorAnchor(key));
+    for (std::size_t planeIndex = 0; planeIndex < planes.size(); ++planeIndex)
+    {
+        const Mathematics::Plane& plane = planes[planeIndex];
+        const double shift = static_cast<double>(plane.normal.x) * offset.X
+                           + static_cast<double>(plane.normal.y) * offset.Y
+                           + static_cast<double>(plane.normal.z) * offset.Z;
+        out[planeIndex] = Mathematics::Plane{plane.normal, static_cast<float32>(static_cast<double>(plane.d) - shift)};
+    }
+}
+
+// False when one of `planes`, relative to `planeOrigin`, has every cell of `node` outside it. Tested in
+// double with the box's positive vertex, as the kernel's FrustumAabb tests a leaf.
+bool PlanesKeepNode(std::span<const Mathematics::Plane> planes, const Mathematics::WorldPosition& planeOrigin,
+                    const TopLevelNode& node)
+{
+    const Mathematics::Vector3F64 low  = SectorAnchor(node.Min).ExactOffsetFrom(planeOrigin);
+    const Mathematics::Vector3F64 high = SectorAnchor(node.Max).ExactOffsetFrom(planeOrigin);
+    for (const Mathematics::Plane& plane : planes)
+    {
+        const double x = plane.normal.x >= 0.0f ? high.X + kHalfSectorMeters : low.X - kHalfSectorMeters;
+        const double y = plane.normal.y >= 0.0f ? high.Y + kHalfSectorMeters : low.Y - kHalfSectorMeters;
+        const double z = plane.normal.z >= 0.0f ? high.Z + kHalfSectorMeters : low.Z - kHalfSectorMeters;
+        const double distance = static_cast<double>(plane.normal.x) * x + static_cast<double>(plane.normal.y) * y
+                              + static_cast<double>(plane.normal.z) * z + static_cast<double>(plane.d);
+        if (distance < 0.0)
+            return false;
+    }
+    return true;
+}
+
+// Visits each entity of `sector` that `sectorPlanes` keep and `dedup` does not hold yet, and adds it
+// to `dedup`. `sectorPlanes` are in the sector's frame. Returns the count of new visits.
+uint32 VisitNewFrustumHitsInSector(const SectorState& sector,
+                                   std::span<const Mathematics::Plane> sectorPlanes,
+                                   const TraverseFrustumOptions& options,
+                                   FastHashSet<GameEngine::ECS::EntityHandle, GameEngine::ECS::EntityHandleHash>& dedup,
+                                   FunctionRef<void(const TlasInstance&)> visit)
+{
+    uint32 visited = 0u;
+    TraverseFrustum(sector, sectorPlanes, options,
+        [&dedup, &visited, &visit](const TlasInstance& inst) {
+            if (!dedup.insert(inst.Entity).second)
+                return;
+            ++visited;
+            visit(inst);
+        });
+    return visited;
+}
+
+}  // anon namespace
+
 uint32 TraverseFrustumAcrossSectors(const SceneTlasImpl& impl,
+                                    const Mathematics::WorldPosition& planeOrigin,
                                     std::span<const Mathematics::Plane> planes,
                                     const TraverseFrustumOptions& options,
                                     FunctionRef<void(const TlasInstance&)> visit)
 {
-    std::unordered_set<GameEngine::ECS::EntityId> dedup;
+    if (planes.empty())
+        return 0u;
+
+    // Six planes for a box or a view frustum stay inline.
+    InlineVector<Mathematics::Plane, 8> sectorPlanes;
+    sectorPlanes.Resize(planes.size(), Mathematics::Plane{});
+
+    // An entity in the oversize list has no leaf in a sector, so it needs no dedup.
     uint32 visited = 0u;
-
-    auto dispatch = [&](const SectorState& sector)
+    for (const TlasLeaf& entry : impl.Oversize)
     {
-        TraverseFrustum(sector, planes, options,
-            [&](const TlasInstance& inst) {
-                if (!dedup.insert(inst.Entity.id).second)
-                    return;
-                ++visited;
-                visit(inst);
-            });
-    };
-
-    dispatch(impl.PrimarySector);
-
-    const float32 sectorSize = impl.SectorSize.load(std::memory_order_relaxed);
-    for (const auto& kv : impl.Sectors)
-    {
-        const AABB volume = SectorVolumeForKey(kv.first, sectorSize);
-        if (!FrustumAabbOverlap(planes, volume))
+        if (!entry.LayerMask.Intersects(options.LayerMask))
             continue;
-        dispatch(*kv.second);
+        PlanesInSector(planes, planeOrigin, entry.OwningSector, sectorPlanes);
+        if (!FrustumAabb(sectorPlanes, entry.Bounds))
+            continue;
+        ++visited;
+        visit(ToInstance(entry));
     }
 
+    const TopLevel& top = impl.Top;
+    if (top.Nodes.empty())
+        return visited;
+    TraversalScratchLease lease;
+    std::array<uint32, kMaxStackDepth> stack;
+    int sp = 0;
+    stack[sp++] = 0u;
+    while (sp > 0)
+    {
+        const TopLevelNode& node = top.Nodes[stack[--sp]];
+        if (!PlanesKeepNode(planes, planeOrigin, node))
+            continue;
+        if (node.FirstChild == 0u)
+        {
+            const OccupiedSector& sector = top.Sectors[node.Sector];
+            PlanesInSector(planes, planeOrigin, sector.Key, sectorPlanes);
+            visited += VisitNewFrustumHitsInSector(*sector.State, sectorPlanes, options, lease.Scratch().Visited, visit);
+            continue;
+        }
+        assert(sp + 2 <= static_cast<int>(stack.size()) && "the tree over the occupied sectors is deeper than the stack");
+        stack[sp++] = node.FirstChild + 1u;
+        stack[sp++] = node.FirstChild;
+    }
     return visited;
 }
 

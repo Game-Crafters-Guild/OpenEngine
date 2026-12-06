@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "Components/Rendering/Particles.h"
+#include "GizmoTestCamera.h"
 #include "Components/Rendering/PostProcessVolume.h"
 #include "Components/Rendering/WindVolume.h"
 #include "Components/Transform.h"
@@ -76,7 +77,7 @@ std::vector<float> DrawnLines()
 // Every line vertex the particle gizmo draws for `entity`, in drawing order.
 std::vector<float> ParticleEmitterGizmoLines(const ECS::World& world, ECS::EntityHandle entity)
 {
-    GizmoRenderContext context(kViewId, kCameraId);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera());
     ResetGizmoLineGroups(kViewId);
     DrawParticleEmitterGizmo(context, world, entity);
     return DrawnLines();
@@ -85,7 +86,7 @@ std::vector<float> ParticleEmitterGizmoLines(const ECS::World& world, ECS::Entit
 // Every line vertex the particle gizmo draws for an emitter running `document`.
 std::vector<float> ParticleStackGizmoLines(const Particles::StackDocument& document)
 {
-    GizmoRenderContext context(kViewId, kCameraId);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera());
     ResetGizmoLineGroups(kViewId);
     DrawParticleStackGizmo(context, Components::ParticleEmitter3D{}, Components::WorldTransform{}, document);
     return DrawnLines();
@@ -101,7 +102,7 @@ TEST(ComponentGizmoRegistry, DrawsOnlyForEntitiesThatCarryTheComponent)
     const ECS::EntityHandle without = world.CreateEntity();
 
     ComponentGizmoRegistry::Get().Register(ECS::GetComponentTypeId<RegistryProbe>(), DrawProbe);
-    GizmoRenderContext context(kViewId, kCameraId);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera());
 
     g_ProbeDraws = 0;
     ComponentGizmoRegistry::Get().Draw(context, world, with);
@@ -119,7 +120,7 @@ TEST(ComponentGizmoRegistry, ASwitchedOffComponentDrawsNothing)
     const ECS::ComponentTypeId probeId = ECS::GetComponentTypeId<RegistryProbe>();
 
     ComponentGizmoRegistry::Get().Register(probeId, DrawProbe);
-    GizmoRenderContext context(kViewId, kCameraId);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera());
 
     g_ProbeDraws = 0;
     ASSERT_TRUE(world.SetComponentEnabledImmediate(entity, probeId, false));
@@ -139,7 +140,7 @@ TEST(ComponentGizmoRegistry, ARegistrationReplacesTheOneBefore)
 
     ComponentGizmoRegistry::Get().Register(ECS::GetComponentTypeId<RegistryProbe>(), DrawProbe);
     ComponentGizmoRegistry::Get().Register(ECS::GetComponentTypeId<RegistryProbe>(), DrawReplacement);
-    GizmoRenderContext context(kViewId, kCameraId);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera());
 
     g_ProbeDraws = 0;
     g_ReplacementDraws = 0;
@@ -154,7 +155,7 @@ TEST(ComponentGizmoRegistry, LocalVolumesDrawAndGlobalOnesDoNot)
 {
     RegisterPostProcessVolumeGizmo();
     RegisterWindVolumeGizmo();
-    GizmoRenderContext context(kViewId, kCameraId);
+    GizmoRenderContext context(kViewId, kCameraId, Editor::TestStubs::MakeGizmoTestCamera());
 
     ECS::World world;
     const ECS::EntityHandle local = world.CreateEntity();

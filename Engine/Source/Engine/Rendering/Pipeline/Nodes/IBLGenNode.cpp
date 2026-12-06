@@ -2,7 +2,9 @@
 
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
 #include "Engine/Rendering/IEnvironmentSource.h"
+#include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
+#include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyEnvironmentSource.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
@@ -25,6 +27,11 @@ namespace
 {
 // 16x16 workgroup for brdf_lut.comp; must match its local_size_{x,y}.
 constexpr uint32_t kBrdfGroup = 16;
+
+// A view of a spherical planet draws its IBL colour passes with SkyLightSphere or without it, by its own height
+// (ImageBasedLightingFeature::DecideSkyLightPassKeyword). A flat planet's keys never switch.
+constexpr PipelineVariantCache::TwinRule kSkyLightTwins{MaterialKeyword::SkyLightSphere, MaterialKeyword::IBL,
+                                                        MaterialKeyword::SkyLightFlatHeight};
 
 // set 0, binding 0 = the BRDF LUT storage image. Built once so the intern-time
 // pipeline layout and the execute-time transient descriptor cannot drift apart.
@@ -138,11 +145,7 @@ void IBLGenNode::Declare(RenderPipelineInstance& /*instance*/, const PipelineDec
     if (!feature.GetEnvironmentSource())
         feature.SetEnvironmentSource(std::make_unique<Engine::Renderer::SkyEnvironmentSource>(ctx.Services));
 
-    // Push the active source's dynamic IBL intensity into the feature, then refresh
-    // this frame's EnvData UBO element. The UBO is ringed one element per device frame,
-    // so a small rewrite every frame can't tear an in-flight GPU read. Nothing here
-    // binds it — the world pass and the ocean/grass contributors each refresh and bind
-    // the frame's element themselves — so the returned handle is not needed.
+    // Push the active source's dynamic IBL intensity into the feature.
     if (auto* iblSource = feature.GetEnvironmentSource())
         feature.SetIblIntensity(std::max(0.0f, iblSource->IblIntensity()));
     // When the IBL source has no active content (the sky is disabled or absent) zero
@@ -152,7 +155,6 @@ void IBLGenNode::Declare(RenderPipelineInstance& /*instance*/, const PipelineDec
     // the cheap predicate (no per-frame InputDigest hash); an active HDRI/Skybox stays lit.
     if (auto* iblSource = feature.GetEnvironmentSource(); !iblSource || !iblSource->HasActiveContent())
         feature.SetIblIntensity(0.0f);
-    feature.UploadEnvData(device);
 
     ScheduleBrdfLutBake(ctx.Frame, *device, feature);
 
@@ -165,6 +167,13 @@ void IBLGenNode::Declare(RenderPipelineInstance& /*instance*/, const PipelineDec
         bakeCtx.DeltaTimeSeconds = ctx.DeltaTimeSeconds;
         source->ScheduleBake(bakeCtx);
     }
+    // After the bake declaration, so this frame's element carries the eye of the cubes this frame bakes.
+    // The world pass and the ocean and grass contributors write and bind the same element themselves.
+    feature.UploadEnvData(device);
+
+    // On a sphere both sky light variants are warmed, so the frame a view switches compiles nothing.
+    const bool sphere = feature.GetSkyLightWorld() == SkyLightWorld::Sphere;
+    ctx.Services.Materials().Variants().SetTwinRule(sphere ? kSkyLightTwins : PipelineVariantCache::TwinRule{});
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

@@ -1,17 +1,14 @@
 #include "Assets/HlodCache.h"
-#include "AssetCore/SharedFileRead.h"
+
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "SubmeshElementLimits.h"
 #include "Types/Fnv1a.h"
 
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
-#include <string>
 #include <system_error>
-#include <thread>
 #include <type_traits>
 
 // meshopt version pinned by the vcpkg manifest (member LODs the proxy bakes were
@@ -79,6 +76,66 @@ bool ReadGuid(const char* data, std::size_t size, std::size_t& cursor, GUID& out
     return true;
 }
 
+void WriteVector3(std::ostream& os, const Mathematics::Vector3& v) {
+    WriteScalar(os, v.x);
+    WriteScalar(os, v.y);
+    WriteScalar(os, v.z);
+}
+
+void WriteVector3Int(std::ostream& os, const Mathematics::Vector3Int& v) {
+    WriteScalar(os, v.x);
+    WriteScalar(os, v.y);
+    WriteScalar(os, v.z);
+}
+
+void WriteWorldPosition(std::ostream& os, const Mathematics::WorldPosition& p) {
+    WriteScalar(os, p.X);
+    WriteScalar(os, p.Y);
+    WriteScalar(os, p.Z);
+}
+
+void WriteMatrix(std::ostream& os, const Mathematics::Matrix4x4& matrix) {
+    for (int i = 0; i < 16; ++i)
+        WriteScalar(os, matrix.Data()[i]);
+}
+
+// A spatial value read from a file: false when it is truncated or not finite.
+template <typename T>
+bool ReadFinite(const char* data, std::size_t size, std::size_t& cursor, T& out) {
+    return ReadScalar(data, size, cursor, out) && std::isfinite(out);
+}
+
+bool ReadVector3(const char* data, std::size_t size, std::size_t& cursor, Mathematics::Vector3& out) {
+    return ReadFinite(data, size, cursor, out.x) && ReadFinite(data, size, cursor, out.y) &&
+           ReadFinite(data, size, cursor, out.z);
+}
+
+bool ReadVector3Int(const char* data, std::size_t size, std::size_t& cursor, Mathematics::Vector3Int& out) {
+    return ReadScalar(data, size, cursor, out.x) && ReadScalar(data, size, cursor, out.y) &&
+           ReadScalar(data, size, cursor, out.z);
+}
+
+bool ReadWorldPosition(const char* data, std::size_t size, std::size_t& cursor, Mathematics::WorldPosition& out) {
+    return ReadFinite(data, size, cursor, out.X) && ReadFinite(data, size, cursor, out.Y) &&
+           ReadFinite(data, size, cursor, out.Z);
+}
+
+bool ReadMatrix(const char* data, std::size_t size, std::size_t& cursor, Mathematics::Matrix4x4& out) {
+    for (int i = 0; i < 16; ++i)
+        if (!ReadFinite(data, size, cursor, out.Data()[i]))
+            return false;
+    return true;
+}
+
+// The smallest record of each list entry in the file. A count above the remaining
+// bytes divided by this cannot be real, so it is Corrupt before any allocation.
+using LayerBits = decltype(Rendering::RenderLayerMask{}.Bits);
+constexpr std::size_t kMinSubmeshBytes = GUID::kSize + 2 * sizeof(uint32) + 2 * sizeof(uint8);
+constexpr std::size_t kMinMemberBytes =
+    2 * GUID::kSize + 2 * sizeof(uint64) + 16 * sizeof(float) + sizeof(uint32) + sizeof(uint8) + sizeof(LayerBits);
+constexpr std::size_t kMinClusterBytes = 6 * sizeof(int32) + 10 * sizeof(float) + sizeof(uint64) +
+                                         sizeof(LayerBits) + 2 * sizeof(uint32);
+
 // Bytes remaining / element size, overflow-safe (divide, never multiply).
 std::size_t RemainingElements(std::size_t size, std::size_t cursor, std::size_t elemSize) {
     if (cursor >= size)
@@ -86,27 +143,21 @@ std::size_t RemainingElements(std::size_t size, std::size_t cursor, std::size_t 
     return (size - cursor) / elemSize;
 }
 
-std::string UniqueTempSuffix() {
-    static const uint64 kProcessToken =
-        static_cast<uint64>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-        reinterpret_cast<uintptr_t>(&Hashing::kFnv1a64Prime);
-    static std::atomic<uint64> s_Counter{0};
-    const uint64 tid = static_cast<uint64>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    return "." + std::to_string(kProcessToken) + "." + std::to_string(tid) + "." +
-           std::to_string(s_Counter.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
-}
-
 } // namespace
 
-uint64 ComputeClusterSourceHash(std::span<const BakedMemberRef> members) {
+uint64 ComputeClusterSourceHash(const Mathematics::Vector3Int& anchorSector,
+                                std::span<const BakedMemberRef> members) {
     uint64 h = Hashing::kFnv1a64OffsetBasis;
+    h = Hashing::Fnv1a64Value(h, anchorSector.x);
+    h = Hashing::Fnv1a64Value(h, anchorSector.y);
+    h = Hashing::Fnv1a64Value(h, anchorSector.z);
     for (const BakedMemberRef& m : members) {
         h = FnvAppendGuid(h, m.StableId);
         h = Hashing::Fnv1a64Value(h, m.MeshContentHash);
         h = FnvAppendGuid(h, m.MaterialGuid);
         h = Hashing::Fnv1a64Value(h, m.MeshHandleKey);
         for (int i = 0; i < 16; ++i) {
-            const int64 q = static_cast<int64>(std::llround(m.Transform[i] * kTransformQuant));
+            const int64 q = static_cast<int64>(std::llround(m.Transform.Data()[i] * kTransformQuant));
             h = Hashing::Fnv1a64Value(h, q);
         }
         h = Hashing::Fnv1a64Value(h, m.ChosenLod);
@@ -115,11 +166,33 @@ uint64 ComputeClusterSourceHash(std::span<const BakedMemberRef> members) {
     return h;
 }
 
+BakedMemberRef MakeBakedMemberRef(const MemberInput& member, const Mathematics::Vector3Int& anchorSector,
+                                  const Mathematics::Vector3& frameCenter) {
+    BakedMemberRef ref;
+    ref.StableId = member.StableId;
+    ref.MeshContentHash = member.MeshContentHash;
+    ref.MaterialGuid = member.MaterialGuid;
+    ref.MeshHandleKey = member.MeshHandleKey;
+    // Only the translation column moves, so the rotation and scale stay and the
+    // baked vertices stay small around the proxy origin.
+    ref.Transform =
+        MemberFrameMatrix(member, Mathematics::WorldPosition::FromSector(anchorSector, Mathematics::Vector3{}));
+    ref.Transform[3][0] -= frameCenter.x;
+    ref.Transform[3][1] -= frameCenter.y;
+    ref.Transform[3][2] -= frameCenter.z;
+    ref.ChosenLod = member.ChosenLod;
+    ref.CastsShadow = member.CastsShadow ? 1u : 0u;
+    ref.RenderLayers = member.RenderLayers;
+    return ref;
+}
+
 uint64 ComputeHlodConfigHash(const GridConfig& config, uint8 fbxGeometryVersion,
                              uint32 lodGeneratorVersion, uint32 bakerVersion) {
     uint64 h = Hashing::kFnv1a64OffsetBasis;
     h = Hashing::Fnv1a64Value(h, config.CellSize);
-    h = Hashing::Fnv1a64(config.GridOrigin, sizeof(config.GridOrigin), h);
+    h = Hashing::Fnv1a64Value(h, config.GridOrigin.X);
+    h = Hashing::Fnv1a64Value(h, config.GridOrigin.Y);
+    h = Hashing::Fnv1a64Value(h, config.GridOrigin.Z);
     h = Hashing::Fnv1a64Value(h, config.MaxInstancingRatio);
     h = Hashing::Fnv1a64Value(h, config.MinMembers);
     h = Hashing::Fnv1a64Value(h, config.VbBudgetBytes);
@@ -164,7 +237,7 @@ void WriteMember(std::ostream& os, const BakedMemberRef& m) {
     WriteScalar(os, m.MeshContentHash);
     WriteGuid(os, m.MaterialGuid);
     WriteScalar(os, m.MeshHandleKey);
-    os.write(reinterpret_cast<const char*>(m.Transform), sizeof(m.Transform));
+    WriteMatrix(os, m.Transform);
     WriteScalar(os, m.ChosenLod);
     WriteScalar(os, m.CastsShadow);
     WriteScalar(os, m.RenderLayers.Bits);
@@ -202,6 +275,11 @@ bool ReadSubmesh(const char* data, std::size_t size, std::size_t& cursor, BakedS
     for (uint32 idx : out.Indices)
         if (idx >= vertexCount)
             return false;
+    // Every vertex position must be finite.
+    for (const Vertex& vertex : out.Vertices)
+        if (!std::isfinite(vertex.Position[0]) || !std::isfinite(vertex.Position[1]) ||
+            !std::isfinite(vertex.Position[2]))
+            return false;
 
     if (hasColor) {
         const std::size_t floats = static_cast<std::size_t>(vertexCount) * 4u;
@@ -228,12 +306,9 @@ bool ReadMember(const char* data, std::size_t size, std::size_t& cursor, BakedMe
     if (!ReadGuid(data, size, cursor, out.StableId) ||
         !ReadScalar(data, size, cursor, out.MeshContentHash) ||
         !ReadGuid(data, size, cursor, out.MaterialGuid) ||
-        !ReadScalar(data, size, cursor, out.MeshHandleKey))
+        !ReadScalar(data, size, cursor, out.MeshHandleKey) ||
+        !ReadMatrix(data, size, cursor, out.Transform))
         return false;
-    if (cursor + sizeof(out.Transform) > size)
-        return false;
-    std::memcpy(out.Transform, data + cursor, sizeof(out.Transform));
-    cursor += sizeof(out.Transform);
     return ReadScalar(data, size, cursor, out.ChosenLod) &&
            ReadScalar(data, size, cursor, out.CastsShadow) &&
            ReadScalar(data, size, cursor, out.RenderLayers.Bits);
@@ -245,52 +320,53 @@ bool WriteHlodCache(const std::filesystem::path& file, const HlodBakedScene& sce
     if (file.empty())
         return false;
 
-    std::error_code ec;
+    std::error_code fileError;
     const std::filesystem::path parent = file.parent_path();
     if (!parent.empty())
-        std::filesystem::create_directories(parent, ec);
+        std::filesystem::create_directories(parent, fileError);
 
-    const std::filesystem::path tmp = file.string() + UniqueTempSuffix();
+    const std::filesystem::path temporary = FileSystem::MakeTemporarySiblingPath(file);
     {
-        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
-        if (!os)
+        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+        if (!stream)
             return false;
 
-        WriteScalar(os, kHlodCacheMagic);
-        WriteScalar(os, kHlodCacheFormatVersion);
-        WriteScalar(os, scene.Key.SourceHash);
-        WriteScalar(os, scene.Key.ConfigHash);
-        WriteScalar(os, scene.CellSize);
-        os.write(reinterpret_cast<const char*>(scene.GridOrigin), sizeof(scene.GridOrigin));
-        WriteScalar(os, static_cast<uint32>(scene.Clusters.size()));
+        WriteScalar(stream, kHlodCacheMagic);
+        WriteScalar(stream, kHlodCacheFormatVersion);
+        WriteScalar(stream, scene.Key.SourceHash);
+        WriteScalar(stream, scene.Key.ConfigHash);
+        WriteScalar(stream, scene.CellSize);
+        WriteWorldPosition(stream, scene.GridOrigin);
+        WriteScalar(stream, static_cast<uint32>(scene.Clusters.size()));
 
         for (const BakedCluster& cluster : scene.Clusters) {
-            WriteScalar(os, cluster.Cell.X);
-            WriteScalar(os, cluster.Cell.Y);
-            WriteScalar(os, cluster.Cell.Z);
-            os.write(reinterpret_cast<const char*>(cluster.SphereCenter), sizeof(cluster.SphereCenter));
-            WriteScalar(os, cluster.SphereRadius);
-            os.write(reinterpret_cast<const char*>(cluster.BoundsMin), sizeof(cluster.BoundsMin));
-            os.write(reinterpret_cast<const char*>(cluster.BoundsMax), sizeof(cluster.BoundsMax));
-            WriteScalar(os, cluster.ClusterSourceHash);
-            WriteScalar(os, cluster.RenderLayers.Bits);
-            WriteScalar(os, static_cast<uint32>(cluster.Members.size()));
-            for (const BakedMemberRef& m : cluster.Members)
-                WriteMember(os, m);
-            WriteScalar(os, static_cast<uint32>(cluster.Submeshes.size()));
-            for (const BakedSubmesh& sm : cluster.Submeshes)
-                WriteSubmesh(os, sm);
+            WriteScalar(stream, cluster.Cell.X);
+            WriteScalar(stream, cluster.Cell.Y);
+            WriteScalar(stream, cluster.Cell.Z);
+            WriteVector3Int(stream, cluster.AnchorSector);
+            WriteVector3(stream, cluster.SphereCenter);
+            WriteScalar(stream, cluster.SphereRadius);
+            WriteVector3(stream, cluster.BoundsMin);
+            WriteVector3(stream, cluster.BoundsMax);
+            WriteScalar(stream, cluster.ClusterSourceHash);
+            WriteScalar(stream, cluster.RenderLayers.Bits);
+            WriteScalar(stream, static_cast<uint32>(cluster.Members.size()));
+            for (const BakedMemberRef& member : cluster.Members)
+                WriteMember(stream, member);
+            WriteScalar(stream, static_cast<uint32>(cluster.Submeshes.size()));
+            for (const BakedSubmesh& submesh : cluster.Submeshes)
+                WriteSubmesh(stream, submesh);
         }
 
-        os.flush();
-        if (!os.good()) {
-            os.close();
-            std::filesystem::remove(tmp, ec);
+        stream.flush();
+        if (!stream.good()) {
+            stream.close();
+            std::filesystem::remove(temporary, fileError);
             return false;
         }
     }
 
-    return FileSystem::PublishFile(tmp, file);
+    return FileSystem::PublishFile(temporary, file);
 }
 
 HlodCacheStatus ReadHlodCache(const std::filesystem::path& file,
@@ -308,7 +384,7 @@ HlodCacheStatus ReadHlodCache(const std::filesystem::path& file,
 
     uint32 magic = 0, version = 0;
     if (!ReadScalar(data, size, cursor, magic) || magic != kHlodCacheMagic)
-        return HlodCacheStatus::FormatMismatch;
+        return HlodCacheStatus::NotHlodFile;
     if (!ReadScalar(data, size, cursor, version) || version != kHlodCacheFormatVersion)
         return HlodCacheStatus::FormatMismatch;
 
@@ -316,18 +392,15 @@ HlodCacheStatus ReadHlodCache(const std::filesystem::path& file,
     uint32 clusterCount = 0;
     if (!ReadScalar(data, size, cursor, parsed.Key.SourceHash) ||
         !ReadScalar(data, size, cursor, parsed.Key.ConfigHash) ||
-        !ReadScalar(data, size, cursor, parsed.CellSize) ||
-        cursor + sizeof(parsed.GridOrigin) > size)
-        return HlodCacheStatus::Corrupt;
-    std::memcpy(parsed.GridOrigin, data + cursor, sizeof(parsed.GridOrigin));
-    cursor += sizeof(parsed.GridOrigin);
-    if (!ReadScalar(data, size, cursor, clusterCount))
+        !ReadFinite(data, size, cursor, parsed.CellSize) || parsed.CellSize <= 0.0f ||
+        !ReadWorldPosition(data, size, cursor, parsed.GridOrigin) ||
+        !ReadScalar(data, size, cursor, clusterCount))
         return HlodCacheStatus::Corrupt;
 
     if (expectConfigHash && parsed.Key.ConfigHash != *expectConfigHash)
         return HlodCacheStatus::KeyMismatch;
 
-    if (clusterCount > kMaxClusters)
+    if (clusterCount > kMaxClusters || clusterCount > RemainingElements(size, cursor, kMinClusterBytes))
         return HlodCacheStatus::Corrupt;
 
     parsed.Clusters.resize(clusterCount);
@@ -337,24 +410,17 @@ HlodCacheStatus ReadHlodCache(const std::filesystem::path& file,
         if (!ReadScalar(data, size, cursor, cluster.Cell.X) ||
             !ReadScalar(data, size, cursor, cluster.Cell.Y) ||
             !ReadScalar(data, size, cursor, cluster.Cell.Z) ||
-            cursor + sizeof(cluster.SphereCenter) > size)
-            return HlodCacheStatus::Corrupt;
-        std::memcpy(cluster.SphereCenter, data + cursor, sizeof(cluster.SphereCenter));
-        cursor += sizeof(cluster.SphereCenter);
-        if (!ReadScalar(data, size, cursor, cluster.SphereRadius) ||
-            cursor + sizeof(cluster.BoundsMin) > size)
-            return HlodCacheStatus::Corrupt;
-        std::memcpy(cluster.BoundsMin, data + cursor, sizeof(cluster.BoundsMin));
-        cursor += sizeof(cluster.BoundsMin);
-        if (cursor + sizeof(cluster.BoundsMax) > size)
-            return HlodCacheStatus::Corrupt;
-        std::memcpy(cluster.BoundsMax, data + cursor, sizeof(cluster.BoundsMax));
-        cursor += sizeof(cluster.BoundsMax);
-        if (!ReadScalar(data, size, cursor, cluster.ClusterSourceHash) ||
+            !ReadVector3Int(data, size, cursor, cluster.AnchorSector) ||
+            !ReadVector3(data, size, cursor, cluster.SphereCenter) ||
+            !ReadFinite(data, size, cursor, cluster.SphereRadius) || cluster.SphereRadius < 0.0f ||
+            !ReadVector3(data, size, cursor, cluster.BoundsMin) ||
+            !ReadVector3(data, size, cursor, cluster.BoundsMax) ||
+            !ReadScalar(data, size, cursor, cluster.ClusterSourceHash) ||
             !ReadScalar(data, size, cursor, cluster.RenderLayers.Bits) ||
             !ReadScalar(data, size, cursor, memberCount))
             return HlodCacheStatus::Corrupt;
-        if (memberCount > kMaxMembersPerCluster)
+        if (memberCount > kMaxMembersPerCluster ||
+            memberCount > RemainingElements(size, cursor, kMinMemberBytes))
             return HlodCacheStatus::Corrupt;
         cluster.Members.resize(memberCount);
         for (uint32 m = 0; m < memberCount; ++m)
@@ -363,7 +429,8 @@ HlodCacheStatus ReadHlodCache(const std::filesystem::path& file,
 
         if (!ReadScalar(data, size, cursor, submeshCount))
             return HlodCacheStatus::Corrupt;
-        if (submeshCount > kMaxSubmeshesPerCluster)
+        if (submeshCount > kMaxSubmeshesPerCluster ||
+            submeshCount > RemainingElements(size, cursor, kMinSubmeshBytes))
             return HlodCacheStatus::Corrupt;
         cluster.Submeshes.resize(submeshCount);
         for (uint32 s = 0; s < submeshCount; ++s)

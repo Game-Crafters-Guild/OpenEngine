@@ -2,20 +2,31 @@
 
 #include "Ocean/OceanFrameStamp.h"
 
+#include "Engine/Rendering/HeightFogParamsUBO.h"
+#include "Engine/Rendering/Pipeline/ForwardFogKeywords.h"
+#include "Engine/Rendering/Pipeline/Nodes/HeightFogParamsUploadNode.h"
+#include "Engine/Rendering/Pipeline/Nodes/SkyRenderNode.h"
+#include "Engine/Rendering/Pipeline/Nodes/ViewParamsUploadNode.h"
+#include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
+#include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
+#include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/Vector3Int.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/ReverseZ.h"
+#include "Rendering/Core/ViewParamsLayout.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <glm/gtc/matrix_access.hpp>
+#include <optional>
 
 namespace GameEngine::Ocean
 {
@@ -39,6 +50,7 @@ float SignNonZero(float value)
     return (value >= 0.0f) ? 1.0f : -1.0f;
 }
 
+// `view` takes points of one frame (the mirror's relative frame) and `seaLevel` is the water height in it.
 Matrix4x4 MakeReverseZObliqueProjection(const Matrix4x4& projection,
                                         const Matrix4x4& view,
                                         float seaLevel)
@@ -47,7 +59,7 @@ Matrix4x4 MakeReverseZObliqueProjection(const Matrix4x4& projection,
     using GameEngine::Mathematics::Transpose;
 
     // Keep only geometry that was above the original water plane. The reflection
-    // view contains a mirror in its view matrix, so transforming this world plane
+    // view contains a mirror in its view matrix, so transforming this plane
     // into that view space gives a down-facing plane; points that were above the
     // sea still evaluate positive after the mirrored view transform.
     const float clipY = seaLevel + kReflectionClipBiasMeters;
@@ -86,14 +98,57 @@ Matrix4x4 MakeReverseZObliqueProjection(const Matrix4x4& projection,
 
     return oblique;
 }
+
+// Publishes the mirror view's own ViewParams and, when the declaring view draws height fog, that fog from
+// the water plane up: the reflection carries the haze between the water and the reflected point, and the
+// water surface adds the haze in front of it. Returns the fog's pass keyword.
+MaterialKeyword PublishMirrorViewBuffers(Engine::Renderer::Pipeline::ViewDeclare& d,
+                                         const OceanPlanarReflection::Mirror& mirror, float seaLevel,
+                                         uint32_t width, uint32_t height)
+{
+    namespace Pipeline = Engine::Renderer::Pipeline;
+    Engine::Renderer::RenderServices& services = d.Services;
+    const Engine::Renderer::PostProcessSettings& post =
+        services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId);
+
+    ViewParamsUBO viewParams{};
+    if (!Pipeline::Nodes::ViewParamsUploadNode::Build(d.Frame, services, mirror.ViewId, width, height, width, post,
+                                                      viewParams))
+        return MaterialKeyword::None;
+    // The mirror draws with the declaring view's sky light keyword, so it takes that view's share as well.
+    viewParams.ge_skyLight[0] = Pipeline::Nodes::DecideViewSkyLightShare(services, d.View.id);
+    auto viewAlloc = d.Frame.AllocUpload<ViewParamsUBO>();
+    if (!viewAlloc.Valid())
+        return MaterialKeyword::None;
+    *viewAlloc.Ptr = viewParams;
+    d.PublishBufferForView(mirror.ViewId, Pipeline::Names::Res::ViewParams,
+                           {viewAlloc.Buffer, viewAlloc.Offset, sizeof(ViewParamsUBO), {}});
+
+    const MaterialKeyword fog = Pipeline::HeightFogPassKeyword(d);
+    if (fog == MaterialKeyword::None)
+        return fog;
+    const CameraData* camera = services.Views().FindCameraData(mirror.CameraId);
+    Engine::Renderer::HeightFogParamsUBO fogParams{};
+    Pipeline::Nodes::HeightFogParamsUploadNode::Build(services, d.View.id, post, camera, fogParams);
+    Engine::Renderer::SetHeightFogStartPlane(
+        seaLevel, camera ? Engine::Renderer::CameraRenderOriginSector(*camera) : Mathematics::Vector3Int{}, fogParams);
+    auto fogAlloc = d.Frame.AllocUpload<Engine::Renderer::HeightFogParamsUBO>();
+    if (!fogAlloc.Valid())
+        return MaterialKeyword::None;
+    *fogAlloc.Ptr = fogParams;
+    const Engine::Renderer::Pipeline::PipelineBufferBindingRG mirrorFog{
+        fogAlloc.Buffer, fogAlloc.Offset, sizeof(Engine::Renderer::HeightFogParamsUBO), {}};
+    d.PublishBufferForView(mirror.ViewId, Pipeline::Names::Res::HeightFogParams, mirrorFog);
+    Pipeline::Nodes::SkyRenderNode::PatchHeightFogParamsWithSkyHorizonMean(d, mirror.ViewId, mirrorFog);
+    return fog;
+}
 } // namespace
 
 OceanPlanarReflection::~OceanPlanarReflection()
 {
-    // The reflection views and cameras live in the RenderServices registry. The
-    // feature (our owner) is destroyed by RenderServices, which still outlives
-    // this member's destruction, so releasing here is safe (same as the
-    // feature's own producer-subscription Reset in its destructor).
+    // The reflection views and cameras live in the RenderServices registry, which outlives this member. The
+    // view-released handler goes first, so the mirror view releases below do not call back into this object.
+    m_ViewReleased.Reset();
     for (auto& [viewId, mirror] : m_MirrorsByView)
         ReleaseMirror(*mirror);
     m_MirrorsByView.Clear();
@@ -116,20 +171,41 @@ void OceanPlanarReflection::ReleaseMirror(Mirror& mirror)
     mirror.CameraId = 0;
 }
 
-void OceanPlanarReflection::ReleaseIdleMirrors(std::chrono::steady_clock::time_point declarerPrevious)
+void OceanPlanarReflection::ReleaseView(ViewId viewId)
 {
-    m_MirrorsByView.EraseIf([this, declarerPrevious](ViewId, std::unique_ptr<Mirror>& mirror) {
-        if (!IsOceanViewIdle(mirror->LastDeclared, declarerPrevious))
-            return false;
+    std::unique_ptr<Mirror>* slot = m_MirrorsByView.Find(viewId);
+    if (!slot)
+        return;
+    // The release of the mirror's view below calls ReleaseView again with an id that keys no mirror.
+    std::unique_ptr<Mirror> mirror = std::move(*slot);
+    m_MirrorsByView.Erase(viewId);
+    if (mirror)
         ReleaseMirror(*mirror);
-        return true;
-    });
 }
 
 const OceanPlanarReflection::Mirror* OceanPlanarReflection::Find(ViewId viewId) const
 {
     const auto* mirror = m_MirrorsByView.Find(viewId);
     return mirror ? mirror->get() : nullptr;
+}
+
+void OceanPlanarReflection::AppendMirrorCullView(ViewId source, const CameraData& sourceCamera, float seaLevel,
+                                                 std::vector<Engine::Renderer::ViewRegistry::DerivedCullView>& out) const
+{
+    const Mirror* mirror = Find(source);
+    if (mirror == nullptr || mirror->ViewId == 0)
+        return;
+    // DeclareForView declines a camera without a projection; so does the cull.
+    if (sourceCamera.proj[0][0] == 0.0f && sourceCamera.proj[1][1] == 0.0f)
+        return;
+    out.push_back({mirror->ViewId, MakeMirroredCamera(sourceCamera, seaLevel)});
+}
+
+void OceanPlanarReflection::EnsureCullViewProvider(Engine::Renderer::ViewRegistry& views,
+                                                   Engine::Renderer::ViewRegistry::DerivedCullViewProvider provider)
+{
+    if (!m_CullViewProvider)
+        m_CullViewProvider = views.RegisterDerivedCullViews(std::move(provider));
 }
 
 bool OceanPlanarReflection::IsReflectionView(ViewId viewId) const
@@ -159,17 +235,24 @@ CameraData OceanPlanarReflection::MakeMirroredCamera(const CameraData& main, flo
 
     // Reflect the world, THEN view it with the main camera: view' = view * mirror.
     const Matrix4x4 reflView = viewM * mirror;
-    const Matrix4x4 reflProj = MakeReverseZObliqueProjection(projM, reflView, seaLevel);
-    const Matrix4x4 reflViewProj = reflProj * reflView;
 
     CameraData out{};
     out.view = reflView;
-    out.proj = reflProj;
-    out.viewProj = reflViewProj;
+    out.proj = projM;
+    out.viewProj = projM * reflView;
     out.cameraPos.w = main.cameraPos.w;
     const Mathematics::WorldPosition mainEye = Engine::Renderer::CameraEye(main);
-    Engine::Renderer::SetCameraEye(
-        out, Mathematics::WorldPosition{mainEye.X, 2.0 * static_cast<float64>(seaLevel) - mainEye.Y, mainEye.Z});
+    const Mathematics::WorldPosition mirrorEye{mainEye.X, 2.0 * static_cast<float64>(seaLevel) - mainEye.Y,
+                                               mainEye.Z};
+    Engine::Renderer::SetCameraEye(out, mirrorEye);
+
+    // The clip plane goes to view space through viewRel, so its height is relative to the mirror's render origin.
+    // At sector (0,0,0) viewRel is view and the height is seaLevel, bit for bit.
+    const float64 originY =
+        static_cast<float64>(Engine::Renderer::CameraRenderOriginSector(out).y) * Mathematics::kWorldSectorSize;
+    out.proj = MakeReverseZObliqueProjection(projM, out.viewRel, static_cast<float>(seaLevel - originY));
+    out.viewProj = out.proj * reflView;
+    Engine::Renderer::SetCameraEye(out, mirrorEye);
     return out;
 }
 
@@ -184,6 +267,7 @@ void OceanPlanarReflection::EnsureView(Engine::Renderer::RenderServices& rs, Mir
     // Skip the active pipeline (we drive the world pass ourselves), but keep the
     // main view's mask + world so extraction still feeds the scene to this view.
     rs.Views().SetViewActiveRenderPipeline(mirror.ViewId, false);
+    rs.Views().SetViewSchedulesOwnScatter(mirror.ViewId);
     rs.Views().SetViewRenderLayerMask(mirror.ViewId, renderLayerMask);
     rs.Views().SetViewWorldId(mirror.ViewId, worldId);
     // Mirror matrix flips winding -> flip the world-pass viewport Y to keep the
@@ -228,9 +312,8 @@ bool OceanPlanarReflection::EnsureColorTexture(IDevice& device, Mirror& mirror, 
     return m_Sampler.IsValid();
 }
 
-bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
-                                           float seaLevel, float resolutionScale,
-                                           uint32_t frameIndex, std::chrono::steady_clock::time_point now)
+bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d, float seaLevel,
+                                           float resolutionScale)
 {
     auto& rs = d.Services;
     auto* device = rs.GetDevice();
@@ -239,6 +322,8 @@ bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDecla
     m_Device = device;
     m_RenderServices = &rs;
 
+    if (!m_ViewReleased)
+        m_ViewReleased = rs.Views().RegisterViewReleased([this](ViewId viewId) { ReleaseView(viewId); });
     std::unique_ptr<Mirror>& slot = m_MirrorsByView.GetOrInsert(d.View.id);
     if (!slot)
     {
@@ -246,21 +331,17 @@ bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDecla
         slot->Name = "Ocean_PlanarReflection_View" + std::to_string(d.View.id);
         slot->DepthName = slot->Name + "_Depth";
     }
-    // Boxed: the sweep below moves the map's entries but not this mirror, which it
-    // keeps because the mirror is stamped first.
     Mirror& mirror = *slot;
-    const std::chrono::steady_clock::time_point previousDeclare = mirror.LastDeclared;
-    mirror.LastDeclared = now;
-    mirror.ReadyFrameIndex = UINT32_MAX;
+    mirror.Ready = {};
 
     // Copies, not references: d.View may be an element of the view registry's
-    // view vector and FindCameraData points into its camera vector. The sweep's
-    // releases erase from both and the first frame's EnsureView pushes to both,
-    // so nothing read after the sweep may come from a reference taken before it.
+    // view vector and FindCameraData points into its camera vector. The first
+    // frame's EnsureView pushes to both, so nothing read after it may come from
+    // a reference taken before it.
+    const ViewId declaringView = d.View.id;
     const CameraId mainCameraId = d.View.cameraId;
     const RenderLayerMask renderLayerMask = d.View.renderLayerMask;
     const uint64_t worldId = d.View.worldId;
-    ReleaseIdleMirrors(previousDeclare);
 
     const CameraData* mainCamData = rs.Views().FindCameraData(mainCameraId);
     if (!mainCamData)
@@ -275,11 +356,9 @@ bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDecla
     if (mirror.ViewId == 0)
         return false;
 
-    // OnDemand view: request extraction for as long as the mirror is active;
-    // when reflections turn off (or the ocean goes away) the request lapses
-    // and the view stops costing extraction/culling entirely. The first frame
-    // after an idle stretch has no submissions yet — the bucketer declines and
-    // the surface falls back to the sky dome, same as the first-ever frame.
+    // OnDemand view: each declare requests extraction for this frame and the next.
+    // After two frames with no declare the request lapses. The next declare then has
+    // no submissions, so the bucketer declines and the surface shows the sky dome.
     rs.Views().RequestViewFrame(mirror.ViewId);
 
     const float scale = std::clamp(std::isfinite(resolutionScale) ? resolutionScale : 0.5f,
@@ -295,6 +374,7 @@ bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDecla
     // stream so frustum culling + the world pass camera UBO use the mirror.
     rs.Views().SetCameraData(mirror.CameraId, MakeMirroredCamera(mainCam, seaLevel),
                              rs.Views().FindCameraRanges(mainCameraId));
+    const MaterialKeyword fog = PublishMirrorViewBuffers(d, mirror, seaLevel, w, h);
 
     // Track the main view's mask/world each frame (cheap; covers a main-view
     // reconfigure). These persist on the view for next frame's extraction.
@@ -342,28 +422,23 @@ bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDecla
     if (!color.IsValid() || !depth.IsValid())
         return false;
 
-    // Emit forward-contributor producers (terrain, ocean surface, …) for this view so
-    // they draw into the reflection world pass. Regular meshes already reflect via the
-    // GPU-driven bucketer stream set up above; terrain is a FORWARD CONTRIBUTOR whose
-    // per-view emit is otherwise only triggered by its own pipeline node — which is
-    // skipped here (the reflection view runs no active pipeline). Without this, terrain
-    // is absent from the mirror. The ocean surface self-skips the reflection view, so
-    // it isn't double-drawn. (Terrain CDLOD patch selection for this view still happens
-    // in the terrain node; if distant terrain LOD looks off in the mirror, the terrain
-    // node needs a per-view select for the reflection camera too.)
-    rs.EmitProducerForwardCommandsForView(mirror.ViewId);
+    // Emit the registered forward producers for this view; the CBT terrain draws the declaring view's
+    // tree of this frame. The meshes reflect through the bucketer stream above.
+    rs.EmitProducerForwardCommandsForView(mirror.ViewId, Engine::Renderer::ForwardEmitPurpose::PlanarReflection);
 
     Engine::Renderer::RenderServices::WorldPassTargetsRG targets{};
     targets.Color = color;
     targets.Depth = depth;
-    // Instanced only (no Shadows): the reflection view is inactive, so no cascade
-    // pass ran for it — a Shadows keyword would just bind the dummy array. Matches
-    // the thumbnail path. Reflections are sun/sky/ambient lit without self-shadow.
-    // The reflection view runs no render graph, so it binds the fallback ExposureHistory (pre-exposure
-    // reads as 1): the reflection stores absolute radiance, and the water surface that samples it
-    // applies the main view's P to its output.
-    const auto world =
-        rs.AddWorldPassForView(d.Frame, mirror.ViewId, targets, Rendering::MaterialKeyword::Instanced);
+    if (fog != MaterialKeyword::None)
+        targets.SkyBackdrop = d.ResolveTexture(Engine::Renderer::Pipeline::Names::Res::SkyBackdrop);
+    // The declaring view's world pass keywords: this frame's if its world pass has declared, else last frame's.
+    // Pre-exposure reads as 1 (no render graph), so the mirror stores absolute radiance and the water surface
+    // applies the main view's P.
+    const std::optional<MaterialKeyword> recorded = rs.GetWorldPassKeywords(declaringView);
+    const MaterialKeyword declared =
+        recorded ? *recorded : rs.Views().GetViewDeclaredWorldPassKeywords(declaringView).value_or(MaterialKeyword::None);
+    const auto world = rs.AddWorldPassForView(d.Frame, mirror.ViewId, targets,
+                                              PlanarReflectionWorldPassKeywords(declared, fog));
     if (!world.Pass.IsValid())
         return false;
 
@@ -375,15 +450,14 @@ bool OceanPlanarReflection::DeclareForView(Engine::Renderer::Pipeline::ViewDecla
     // culling and restores ShaderReadOnly on frames where the surface declines.
     d.Frame.MarkOutput(color, RG::RGImageLayout::ShaderReadOnly);
 
-    mirror.ReadyFrameIndex = frameIndex;
+    mirror.Ready.Frame = d.Frame.FrameIndex();
     return true;
 }
 
-RG::RGTexture OceanPlanarReflection::ImportForSampling(RG::RGFrame& frame, ViewId viewId,
-                                                       uint32_t frameIndex) const
+RG::RGTexture OceanPlanarReflection::ImportForSampling(RG::RGFrame& frame, ViewId viewId) const
 {
     const Mirror* mirror = Find(viewId);
-    if (!mirror || !mirror->IsReady(frameIndex))
+    if (!mirror || !mirror->IsReady(frame.FrameIndex()))
         return {};
     return frame.ImportExternalTexture(mirror->Name.c_str(), mirror->ColorTexture, ResourceState::ShaderResource,
                                        kReflectionColorFormat);

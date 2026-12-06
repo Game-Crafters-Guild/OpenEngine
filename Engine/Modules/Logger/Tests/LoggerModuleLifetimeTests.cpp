@@ -3,7 +3,7 @@
 //
 // The producer emits either borrowed source pointers or a call-site snapshot
 // held in its own module storage; both must reach the sink after the image is
-// gone. Each case parks the real drain thread on the sink mutex so the producer's
+// gone. Each case parks the real drain thread on the sink write lock so the producer's
 // records are still in the queue when FreeLibrary runs, proves the image is
 // unmapped (GetModuleHandleExW by address), and only then exercises one queue
 // operation against the retired image: dispatch, vector relocation, destruction,
@@ -112,24 +112,10 @@ void ExerciseUnloadedQueue(QueueUse use)
     configure(&stats, use == QueueUse::Detach);
 
     auto& state = *Log::GetStateForSharing();
-    std::unique_lock sinkLock(state.Mutex);
-    Log::Info(std::string_view("host seed"));
-    // Park the real drain on the sink mutex with its seed batch. All following
-    // DLL records stay in Queue, so Move/Destroy cannot accidentally exercise
-    // only an already-drained record. The timeout reports a failed precondition.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    for (;;)
-    {
-        bool empty;
-        {
-            std::lock_guard queueLock(state.QueueMutex);
-            empty = state.Queue.empty();
-        }
-        if (empty)
-            break;
-        Check(std::chrono::steady_clock::now() < deadline, "drain did not take its seed batch");
-        std::this_thread::yield();
-    }
+    // Records leave Queue only under the sink write lock. The flush empties Queue first; while the lock is held, all
+    // DLL records stay in Queue, so Move/Destroy cannot exercise only an already-drained record.
+    Log::Flush();
+    std::unique_lock sinkLock(state.SinkWriteMutex);
 
     unsigned count = 1;
     if (use == QueueUse::Concurrent)

@@ -64,7 +64,8 @@ the MCP client. The CLI launcher also rebuilds stale output automatically.
 
 `node mcp/ge.mjs` does not need the target: on its first run it installs the dependencies
 and builds `mcp/dist` itself (build output on stderr). Building `McpServer` also stages the
-server beside the editor executable, which is the copy the editor's
+server with the editor (beside the executable, or in `Editor.app/Contents/Resources/mcp`
+on macOS), which is the copy the editor's
 [AI Assistant](../editor/ai-assistant.mdx) runs.
 
 ## Configuration
@@ -173,6 +174,50 @@ default: the editor logs `unrecognized command-line argument` with the value, be
 default is a port another editor may already own. A malformed `GE_EDITOR_DEBUG_PORT` is
 ignored without a warning, and the port line then reads `(from default)`. There is no
 `--port` on the editor. That spelling belongs to the CLI.
+
+**Starting the editor without taking the focus.** Pass `--start-unfocused` when a tool or
+a script starts the editor. The editor window shows, but it does not become the active
+window. The program you are using keeps the keyboard focus, so your keystrokes do not go
+to the editor. While no editor window has the keyboard focus, the editor does not activate
+any of its windows: not when the project opens, a panel opens in its own window, a color
+picker opens, Play starts in fullscreen, a quit asks to save changes, or a tool calls
+`focus_view`, `move_window` or `set_play_mode` with `activateGameView`. These still do
+everything else: the window opens, the view becomes the active tab, and Play starts. When
+you click an editor window, the editor has the focus again and activates its windows as
+usual. Without the option, the editor window becomes active when it shows, and these
+actions activate the window that they open or name.
+
+`launch_editor` and `editor_full_cycle` pass this option by default. An editor window that
+stays in the background can draw much slower, because the operating system gives priority
+to the program in front. For interactive speed, pass `focused: true` to either tool, or
+click the editor window.
+
+```bash title="Start an editor for a script"
+Editor.exe --debug-port 9987 --start-unfocused
+```
+
+**Refusing the game's pointer lock.** Pass `--refuse-pointer-lock` when a script plays a
+game in the editor on a machine where someone works. A game that locks the pointer hides the
+cursor and holds it in the Game View. `--start-unfocused` alone does not prevent this: when
+the editor window gets the focus later, for example from a click or from the operating
+system, the editor gives the lock to the game. With `--refuse-pointer-lock`, the editor
+refuses every pointer lock that a game asks for, for the whole run. The game reads the lock
+state `Pending`, the same state as when the Game View does not have the focus (see
+[Pointer lock](../input/input-system.mdx#pointer-lock)), so a game that waits for the lock
+keeps waiting and does not fail. A value drag in an editor control, such as a number field,
+still locks the cursor while the drag lasts.
+
+`launch_editor` does not pass this option by itself: for an unattended run, give it in
+`extraArgs` (`extraArgs: ["--refuse-pointer-lock"]`), or add it to the command line of an
+editor that you start yourself. `editor_full_cycle` takes no extra arguments, so an editor
+that it starts does not refuse the lock. `get_editor_state` reports
+`pointerLockRefused: true` for an editor that started with the option, so a tool can check
+the option before it starts play. `pointerLocked` alone cannot tell a refused lock from a
+Game View without focus.
+
+```bash title="Start an editor for a script that plays a game"
+Editor.exe --debug-port 9987 --start-unfocused --refuse-pointer-lock
+```
 
 **Reading back which editor answered.** The MCP text block ends with
 `[editor 127.0.0.1:9987]`. The CLI prints the same line on stderr and carries an `editor`

@@ -6,7 +6,6 @@
 #include "GitSettings.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "Editor/Vcs/VcsSettingsUi.h"
-#include "GitCommandExecutor.h"
 #include "GitIntegration.h"
 #include "Logger/Logger.h"
 #include "UI/Controls/Button.h"
@@ -654,25 +653,7 @@ void RegisterGitVcsProvider()
         return true;
     };
     descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::string {
-        auto& git = GitIntegration::GetInstance();
-        if (!git.IsRepository())
-            return {};
-
-        std::error_code ec;
-        const std::filesystem::path relPath =
-            std::filesystem::relative(filePath, git.GetRepositoryRoot(), ec);
-        if (ec)
-            return {};
-
-        const std::vector<std::string> showArgs = {"show", "HEAD:" + relPath.generic_string()};
-        auto result = GitCommandExecutor::Execute(git.GetExecutable(), git.GetRepositoryRoot(),
-                                                  showArgs, true);
-        if (!result.success)
-        {
-            Logger::Log::Warning("Git: show failed for {}", relPath.string());
-            return {};
-        }
-        return result.output;
+        return GitIntegration::GetInstance().ReadHeadContent(filePath);
     };
     descriptor.OpenExternalDiff = [](const std::filesystem::path& filePath) {
         auto& git = GitIntegration::GetInstance();

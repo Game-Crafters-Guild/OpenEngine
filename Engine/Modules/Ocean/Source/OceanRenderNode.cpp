@@ -1,4 +1,5 @@
 #include "Ocean/OceanRenderNode.h"
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanLightShafts.h"
 #include "Ocean/OceanRenderFeature.h"
 #include "Ocean/OceanShapeSampleInputs.h"
@@ -15,7 +16,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <span>
 #include <string>
@@ -75,7 +75,7 @@ bool IsReflectedCausticsBandInView(const Engine::Renderer::RenderServices& rs,
     if (!camera)
         return true;
     const float maxHeightAboveSurface = bandHeight + 2.0f * displacement;
-    return feature.IsWaterFootprintInView(camera->viewProj,
+    return feature.IsWaterFootprintInView(OceanAnchorViewProjection(*camera, feature.GetAnchor()),
                                           params.SeaLevel - displacement,
                                           params.SeaLevel + displacement + bandHeight,
                                           maxHeightAboveSurface / kReflectedCausticsMinRise);
@@ -93,24 +93,17 @@ bool IsWaterSurfaceInView(const Engine::Renderer::RenderServices& rs,
     if (!camera)
         return true;
     const float displacement = ReflectedCausticsSurfaceDisplacementBound(params, nullptr);
-    return feature.IsWaterFootprintInView(camera->viewProj,
+    return feature.IsWaterFootprintInView(OceanAnchorViewProjection(*camera, feature.GetAnchor()),
                                           params.SeaLevel - displacement,
                                           params.SeaLevel + displacement,
                                           std::max(params.MaxHorizontalDisplacement, 0.0f));
 }
 
-// Whether a view's camera is under the water, and its depth below the displaced surface at its XZ.
-struct ViewSubmersion
-{
-    bool Submerged = false;
-    float Depth = 0.0f;
-};
-
 // Reads the view's own camera, not the shared ocean camera: else one viewport's submersion state tints
 // every other viewport. A view without camera data reads the snap camera. An editor 2D-ortho view is
 // never submerged.
-ViewSubmersion FindViewSubmersion(const Engine::Renderer::RenderServices& rs, const OceanRenderFeature& feature,
-                                  const ::GameEngine::Rendering::ViewDesc& view)
+OceanViewSubmersion FindViewSubmersion(const Engine::Renderer::RenderServices& rs, const OceanRenderFeature& feature,
+                                       const ::GameEngine::Rendering::ViewDesc& view)
 {
     const auto* camera = rs.Views().FindCameraData(view.cameraId);
     // cameraPos.w == 1 is the editor 2D-ortho marker (CameraTypes.h).
@@ -120,34 +113,34 @@ ViewSubmersion FindViewSubmersion(const Engine::Renderer::RenderServices& rs, co
         camera = rs.Views().FindCameraData(ResolveOceanSnapCamera(rs, view));
     if (!camera)
         return {};
-    const float x = camera->cameraPos.x;
-    const float y = camera->cameraPos.y;
-    const float z = camera->cameraPos.z;
-    ViewSubmersion submersion{};
-    if (feature.IsUnderwaterExcluded(x, y, z))
-        return submersion;
-    if (feature.HasUnderwaterVolumes())
-    {
-        // Volume / fly-through mode: submerged only when the camera sits inside
-        // an authored water volume; the overlay fog depth is measured down from
-        // that box's top. Confines the underwater look to a bounded body.
-        submersion.Submerged = feature.TestUnderwaterVolume(x, y, z, submersion.Depth);
-        return submersion;
-    }
-    // Infinite SeaLevel plane. Enable the overlay + two-sided surface across
-    // the whole near-surface zone using the FLAT sea level plus a wave-crest
-    // headroom, NOT the per-XZ wave height: comparing the camera to the wavy
-    // surface at its exact XZ flickers in troughs (the surface dips a metre+
-    // below the camera), which briefly disables the overlay and exposes the
-    // un-fogged, back-face-culled surface underside as a grey void at the
-    // waterline. The fullscreen frag masks above/below per pixel, so activating
-    // a couple of metres above the surface is a no-op above the line.
-    // The depth keeps the true (wavy) depth so the overlay fog strength
-    // still tracks how deep the camera actually is.
-    constexpr float kOverlayActivationHeadroom = 2.0f; // metres above flat sea level
-    submersion.Depth = feature.SampleSurfaceForRendering(x, z).Height - y;
-    submersion.Submerged = y < feature.GetParams().SeaLevel + kOverlayActivationHeadroom;
-    return submersion;
+    return feature.SampleViewSubmersion(*camera);
+}
+
+// Whether the pre-world step captures the planar mirror of a view: a camera to snap the sims to, water in
+// the view, a view that is not a hidden capture (probe, mirror, depth capture), and planar reflections on.
+bool DeclaresPlanarReflection(bool haveCamera, bool waterInView, ::GameEngine::Rendering::ViewPurpose purpose,
+                              const OceanParamsGPU& params)
+{
+    return haveCamera && waterInView && purpose != ::GameEngine::Rendering::ViewPurpose::UtilityCapture &&
+           params.PlanarReflections != 0u;
+}
+
+// The derived cull view of a pipeline view (ViewRegistry::RegisterDerivedCullViews): its planar mirror, when
+// this frame's pre-world step captures one for it. The inputs of DeclaresPlanarReflection come from the
+// same functions DeclareForView reads, so the CBT terrain culls for exactly the mirrors that draw.
+void AppendPlanarReflectionCullView(Engine::Renderer::RenderServices& rs, const ::GameEngine::Rendering::ViewDesc& source,
+                                    const ::GameEngine::Rendering::CameraData& sourceCamera,
+                                    std::vector<Engine::Renderer::ViewRegistry::DerivedCullView>& out)
+{
+    auto* feature = rs.GetFeature<OceanRenderFeature>();
+    if (!feature || !feature->HasOcean() || !feature->IsInitialized())
+        return;
+    const OceanParamsGPU params = feature->GetParams();
+    const bool haveCamera = rs.Views().FindCameraData(ResolveOceanSnapCamera(rs, source)) != nullptr;
+    const bool waterInView =
+        FindViewSubmersion(rs, *feature, source).Submerged || IsWaterSurfaceInView(rs, *feature, source, params);
+    if (DeclaresPlanarReflection(haveCamera, waterInView, source.purpose, params))
+        feature->GetPlanarReflection().AppendMirrorCullView(source.id, sourceCamera, params.SeaLevel, out);
 }
 
 // The wave simulation runs for a view that sees water and, with no water in view, while gameplay
@@ -169,6 +162,19 @@ float ResolveReflectedCausticsDisplacement(OceanRenderFeature& feature,
     const bool hasMeasurement = localFFTReadyMask == 0u && feature.IsHeightFieldReady() &&
                                 feature.GetHeightField().GetRecentMaxVerticalDisplacement(measured);
     return ReflectedCausticsSurfaceDisplacementBound(params, hasMeasurement ? &measured : nullptr);
+}
+
+// The colour the surface refracts. Under MSAA: the raw multisampled View.Color, which the grab resolves at
+// the depth resolve's sample; the presentation resolve mixes sky into partly covered edges, and refracting
+// that beside the resolved depth draws a bright outline around submerged objects.
+::GameEngine::Rendering::RenderGraph::RGTexture RefractionSource(Engine::Renderer::Pipeline::ViewDeclare& d)
+{
+    namespace Names = Engine::Renderer::Pipeline::Names;
+    const ::GameEngine::Rendering::RenderGraph::RGTexture raw = d.ResolveTexture(Names::View::Color);
+    if (raw.IsValid() && d.Frame.Graph().ResourceDesc(raw.Id).SampleCount > 1)
+        return raw;
+    const ::GameEngine::Rendering::RenderGraph::RGTexture effective = d.ResolveTexture(Names::View::EffectiveColor);
+    return effective.IsValid() ? effective : raw;
 }
 
 } // namespace
@@ -195,6 +201,12 @@ bool OceanRenderNode::Initialize(std::string nodeId, std::string nodeJson, std::
     {
         Engine::Renderer::Pipeline::Nodes::InitializePostWorldDepthResolve(m_PostOceanDepthResolve,
                                                                            m_Id + ".PostOceanDepthResolve");
+        // Its own output key and pool: the copy publishes neither View.DepthResolved nor the occluder depth.
+        m_PreSurfaceDepthKey = m_Id + ".PreSurfaceDepth";
+        m_PreSurfaceDepthCopy.Initialize(
+            m_Id + ".PreSurfaceDepthCopy",
+            R"({"output":")" + m_PreSurfaceDepthKey + R"(","poolName":"Pipeline.OceanPreSurfaceDepth.View"})",
+            nullptr);
     }
     // Migration tripwire, not a fallback: project .rendergraph copies predating
     // the explicit mode field would silently lose the ocean surface + underwater
@@ -214,15 +226,28 @@ void OceanRenderNode::Declare(Engine::Renderer::Pipeline::RenderPipelineInstance
                               const Engine::Renderer::Pipeline::PipelineDeclareContext& ctx)
 {
     if (m_UnderwaterMode)
+    {
         m_PostOceanDepthResolve.Declare(instance, ctx);
+        m_PreSurfaceDepthCopy.Declare(instance, ctx);
+    }
 }
 
-void OceanRenderNode::RequestPausedViewPipelines(const Engine::Renderer::Pipeline::PausedViewPrewarm& prewarm)
+::GameEngine::Rendering::RenderGraph::RGTexture OceanRenderNode::SurfaceSceneDepth(
+    Engine::Renderer::Pipeline::ViewDeclare& d)
+{
+    // At one sample without a DepthResolve node, the resolved depth is the depth attachment itself.
+    if (d.ViewDepthResolved.IsValid() && d.ViewDepthResolved.Id != d.ViewDepth.Id)
+        return d.ViewDepthResolved;
+    m_PreSurfaceDepthCopy.DeclareForView(d);
+    return d.ResolveTexture(m_PreSurfaceDepthKey);
+}
+
+void OceanRenderNode::RequestPipelinesAhead(const Engine::Renderer::Pipeline::ViewPipelinesAhead& ahead)
 {
     // The gates of DeclareForView: a device and an initialized feature with an ocean. A view sees
     // water when it is submerged or the surface is in its frustum. A view that sees no water runs no
     // view simulation and draws no surface; gameplay queries can still run the wave simulation.
-    auto& rs = prewarm.Services;
+    auto& rs = ahead.Services;
     auto* device = rs.GetDevice();
     if (!device)
         return;
@@ -233,10 +258,10 @@ void OceanRenderNode::RequestPausedViewPipelines(const Engine::Renderer::Pipelin
     {
         // As in the live pre-world step, the submersion is recorded for the post-world step and the
         // surface's two-sided choice to read.
-        const ViewSubmersion submersion = FindViewSubmersion(rs, feature, prewarm.View);
-        feature.SetUnderwaterActive(prewarm.View.id, submersion.Submerged, submersion.Depth);
+        const OceanViewSubmersion submersion = FindViewSubmersion(rs, feature, ahead.View);
+        feature.SetUnderwaterActive(ahead.View.id, submersion.Submerged, submersion.Depth);
         const bool waterInView =
-            submersion.Submerged || IsWaterSurfaceInView(rs, feature, prewarm.View, feature.GetParams());
+            submersion.Submerged || IsWaterSurfaceInView(rs, feature, ahead.View, feature.GetParams());
         if (waterInView)
             feature.RequestViewSimulationPipelines();
         feature.FoldSurfaceQueries();
@@ -244,24 +269,40 @@ void OceanRenderNode::RequestPausedViewPipelines(const Engine::Renderer::Pipelin
             feature.RequestWaveSimulationPipelines();
         return;
     }
-    const OceanParamsGPU viewParams = feature.GetParamsForView(prewarm.View.id);
-    if (viewParams.Underwater == 0u && !IsWaterSurfaceInView(rs, feature, prewarm.View, viewParams))
+    const OceanParamsGPU viewParams = feature.GetParamsForView(ahead.View.id);
+    if (viewParams.Underwater == 0u && !IsWaterSurfaceInView(rs, feature, ahead.View, viewParams))
         return;
     // The scene grab reads the view colour, and the surface refracts it.
     if (const std::optional<::GameEngine::Rendering::PipelineFormatKey> grabSource =
-            prewarm.SingleColorTargetKey(Engine::Renderer::Pipeline::Names::View::Color))
+            ahead.SingleColorTargetKey(Engine::Renderer::Pipeline::Names::View::Color))
         feature.GetSceneGrab().RequestPipeline(*device, *grabSource);
-    // The surface pass draws with the world pass's keywords, less the reflection slices it adds itself.
-    const std::optional<::GameEngine::Rendering::PipelineFormatKey> formats = prewarm.WorldColorTargetsKey();
+    const std::optional<::GameEngine::Rendering::PipelineFormatKey> formats = ahead.WorldColorTargetsKey();
     if (!formats)
         return;
+    // The post-ocean depth copy runs after each surface draw into a view with a depth target. The copy
+    // before the draw runs only when no depth resolve node ran, which this hook cannot see.
+    const bool copiesDepth = formats->DepthFormat != ::GameEngine::Rendering::TextureFormat{};
+    // A live view's declare registers the surface material with the keywords of its pass, the reflection
+    // slices among them, and compiles it inline, so the frame that registers it draws water. This runs
+    // after that declare and asks for the pipeline its surface draw bound.
+    if (!ahead.View.worldPaused)
+    {
+        if (feature.RequestBoundSurfacePipeline(ahead.View.id, *formats) && copiesDepth)
+            RequestDepthCopyPipelines(*device, formats->RasterizationSamples);
+        return;
+    }
+    // The surface pass draws with the world pass's keywords, less the reflection slices it adds itself.
     const ::GameEngine::Rendering::MaterialKeyword passKeywords =
-        rs.Views().GetViewDeclaredWorldPassKeywords(prewarm.View.id).value_or(::GameEngine::Rendering::MaterialKeyword::None) &
+        rs.Views().GetViewDeclaredWorldPassKeywords(ahead.View.id).value_or(::GameEngine::Rendering::MaterialKeyword::None) &
         ~::GameEngine::Rendering::MaterialKeyword::SSSRNormalRoughness;
-    // The post-ocean depth copy runs after each surface draw into a view with a depth target.
-    if (feature.RequestSurfacePipeline(rs, prewarm.View.id, passKeywords, *formats) &&
-        formats->DepthFormat != ::GameEngine::Rendering::TextureFormat{})
-        m_PostOceanDepthResolve.RequestPipeline(*device, formats->RasterizationSamples);
+    if (feature.RequestSurfacePipeline(rs, ahead.View.id, passKeywords, *formats) && copiesDepth)
+        RequestDepthCopyPipelines(*device, formats->RasterizationSamples);
+}
+
+void OceanRenderNode::RequestDepthCopyPipelines(::GameEngine::Rendering::IDevice& device, uint32_t depthSampleCount)
+{
+    m_PreSurfaceDepthCopy.RequestPipeline(device, depthSampleCount);
+    m_PostOceanDepthResolve.RequestPipeline(device, depthSampleCount);
 }
 
 void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
@@ -288,7 +329,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     if (m_UnderwaterMode)
     {
         const OceanParamsGPU viewParams = feature.GetParamsForView(d.View.id);
-        feature.GetShadows().DeclareForView(d, viewParams);
+        feature.GetShadows().DeclareForView(d, viewParams, feature.GetAnchor());
         // The surface and the scene grab it refracts only when this view can
         // see water: from below (the overlay is active) or within the frustum.
         const bool waterInView =
@@ -296,7 +337,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
         if (waterInView)
         {
             feature.NoteWaterInView();
-            feature.GetSceneGrab().DeclareForView(d, frameIndex);
+            feature.GetSceneGrab().DeclareForView(d, RefractionSource(d));
         }
 
         // The surface draws into the view's targets with the world pass's keywords this frame,
@@ -335,6 +376,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
             // reads are what order this pass after the producers and land
             // the layout transitions; the bind alone forms no edge.
             std::array<Engine::Renderer::DrawCommand, 1> commands{surfaceCommand};
+            targets.DepthResolved = SurfaceSceneDepth(d);
             rs.AddForwardCommandPassForView(d.Frame, d.View.id, targets, passKeywords,
                                             commands, sampledCascades, "OceanSurface");
             m_PostOceanDepthResolve.DeclareForView(d);
@@ -343,12 +385,18 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
 
         feature.GetSprayGPU().DeclareForView(d, feature);
 
+        // The underwater pass and the light shafts build their blocks from the view's camera.
+        const auto* viewCamera = rs.Views().FindCameraData(d.View.cameraId);
+        if (!viewCamera)
+            return;
         const OceanParamsGPU uwParams = feature.GetParamsForView(d.View.id);
         const OceanUnderwaterSettings uwSettings = feature.GetUnderwaterSettings();
         // The wave-shape inputs the fullscreen passes sample: raw handles for
         // the binds + RG imports for the declared reads (which order those
         // passes after the sims even when the surface pass declined).
         OceanShapeSampleInputs shape{};
+        // Underwater and the light shafts read the mask at positions in the view's ocean frame.
+        OceanCascadeLayoutGPU viewMaskLayout{};
         shape.Displacement = feature.GetDisplacementTexture();
         shape.DisplacementSampler = feature.GetDisplacementSampler();
         shape.DisplacementRG = feature.GetFFT().ImportDisplacementRG(d.Frame);
@@ -372,7 +420,8 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
                 shape.LocalFFTMasksRG[page] =
                     feature.GetWaveMask().ImportLocalFFTMaskRG(d.Frame, page);
             }
-            shape.LocalFFTMaskLayout = &feature.GetWaveMask().GetLayout();
+            viewMaskLayout = feature.GetWaveMaskLayoutForView(*viewCamera);
+            shape.LocalFFTMaskLayout = &viewMaskLayout;
         }
         const float submergedDepth = feature.GetSubmergedDepthForView(d.View.id);
         const bool overlayActive = uwParams.Underwater != 0u;
@@ -412,7 +461,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
             }
         }
 
-        feature.FillUnderwaterPortalData(m_PortalData, kMaxOceanUnderwaterPortalVolumes,
+        feature.FillUnderwaterPortalData(m_PortalData, *viewCamera, kMaxOceanUnderwaterPortalVolumes,
                                          kMaxOceanUnderwaterPortalExclusions,
                                          kMaxOceanUnderwaterPortalPolygons,
                                          kMaxOceanUnderwaterPortalOccluders);
@@ -436,10 +485,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
         {
             // Dry camera: the composite serves only the portal volumes, so
             // a frame that cannot see one declares no pass at all.
-            const auto* viewCamera = rs.Views().FindCameraData(d.View.cameraId);
-            if (portalData.Enabled && viewCamera &&
-                IsUnderwaterPortalInView(portalData,
-                                         viewCamera->viewProj))
+            if (portalData.Enabled && feature.IsUnderwaterPortalOnScreen(portalData, *viewCamera))
                 feature.GetUnderwater().DeclareForView(d, uwParams, 0.0f, shape,
                                                        underwaterCaustics,
                                                        underwaterCausticsSampler, uwSettings,
@@ -459,14 +505,14 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     // when a Game view is also live — mirroring the reference's single
     // OceanRenderer.Viewpoint. Falls back to this view's own camera when no viewpoint
     // is set (the runtime/Player default, where there's a single game view).
-    float cameraX = 0.0f, cameraY = 0.0f, cameraZ = 0.0f;
+    // The cascades, the raster depth capture and the readbacks snap to that camera's exact eye
+    // in the frame's anchor.
+    OceanSnapEye snapEye{feature.GetAnchor()};
     bool haveCamera = false;
     auto snapCameraId = ResolveOceanSnapCamera(rs, d.View);
     if (const auto* cam = rs.Views().FindCameraData(snapCameraId))
     {
-        cameraX = cam->cameraPos.x;
-        cameraY = cam->cameraPos.y;
-        cameraZ = cam->cameraPos.z;
+        snapEye = OceanEyeInAnchor(*cam, snapEye.Anchor);
         haveCamera = true;
     }
 
@@ -490,12 +536,14 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     {
         const OceanParamsGPU rasterParams = feature.GetParams();
         const bool declared = rasterDepthCapture.DeclareForView(
-            d, cameraX, cameraZ, rasterParams.SeaLevel, rasterDepthSettings);
+            d, snapEye, rasterParams.SeaLevel, rasterDepthSettings);
         if (declared && rasterDepthCapture.HasSampleableCapture(frameIndex))
         {
+            // The seabed bake snaps to snapEye below, so it reads the capture in the same anchor.
+            const Mathematics::Vector3 rasterOrigin = rasterDepthCapture.GetOrigin(snapEye.Anchor);
             feature.GetSeabedDepth().SetRasterDepthCapture(
                 rasterDepthCapture.GetTexture(), rasterDepthCapture.GetSampler(),
-                rasterDepthCapture.GetOriginX(), rasterDepthCapture.GetOriginZ(),
+                rasterOrigin.x, rasterOrigin.z,
                 rasterDepthCapture.GetSizeX(), rasterDepthCapture.GetSizeZ(),
                 rasterDepthCapture.GetDeepWaterDepth());
             rasterDepthRG = rasterDepthCapture.ImportRG(d.Frame);
@@ -515,7 +563,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
 
     // Record the submersion state and depth: the surface draw in this world pass reads them
     // for culling and underside shading; the post-world underwater node reads the depth.
-    const ViewSubmersion submersion = FindViewSubmersion(rs, feature, d.View);
+    const OceanViewSubmersion submersion = FindViewSubmersion(rs, feature, d.View);
     feature.SetUnderwaterActive(d.View.id, submersion.Submerged, submersion.Depth);
 
     // The sims below serve only what a view can see, except the wave simulation,
@@ -544,14 +592,15 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     // the GPU-driven spine isn't stamped this frame). A view's reflection view is
     // fed by extraction starting the frame after it is first allocated, so that
     // view's first frame is sky-only.
-    if (haveCamera && waterInView && d.View.purpose != ::GameEngine::Rendering::ViewPurpose::UtilityCapture)
-    {
-        const OceanParamsGPU reflParams = feature.GetParams();
-        if (reflParams.PlanarReflections != 0u)
-            feature.GetPlanarReflection().DeclareForView(
-                d, reflParams.SeaLevel, feature.GetPlanarReflectionScale(), frameIndex,
-                std::chrono::steady_clock::now());
-    }
+    // Each mirror is a derived cull view of its view: the CBT terrain, declared earlier in the frame, culls
+    // its ground for the mirror of every view that passes DeclaresPlanarReflection.
+    feature.GetPlanarReflection().EnsureCullViewProvider(
+        rs.Views(), [&rs](const ::GameEngine::Rendering::ViewDesc& source, const ::GameEngine::Rendering::CameraData& camera,
+                          std::vector<Engine::Renderer::ViewRegistry::DerivedCullView>& out)
+        { AppendPlanarReflectionCullView(rs, source, camera, out); });
+    const OceanParamsGPU reflParams = feature.GetParams();
+    if (DeclaresPlanarReflection(haveCamera, waterInView, d.View.purpose, reflParams))
+        feature.GetPlanarReflection().DeclareForView(d, reflParams.SeaLevel, feature.GetPlanarReflectionScale());
 
     // Sea-floor depth bake: independent of the FFT dispatch (it drives the shallow-
     // water colour + shoreline foam), so it has its own once-per-frame claim.
@@ -563,7 +612,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     // shallow/shoreline terms stay off.
     auto& seabedDepth = feature.GetSeabedDepth();
     if (waterInView && feature.IsSeabedDepthReady() && seabedDepth.HasSeabeds() &&
-        seabedDepth.BeginFrame(cameraX, cameraZ) &&
+        seabedDepth.BeginFrame(snapEye) &&
         feature.TryClaimSeabedDispatch(frameIndex))
     {
         auto* featurePtrDepth = &feature;
@@ -604,7 +653,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     // no flow source leaves the cascade at zero, so advection / UV scroll stay off.
     auto& flow = feature.GetFlow();
     if (waterInView && feature.IsFlowReady() && flow.HasSources() &&
-        flow.BeginFrame(cameraX, cameraZ) &&
+        flow.BeginFrame(snapEye) &&
         feature.TryClaimFlowDispatch(frameIndex))
     {
         auto* featurePtrFlow = &feature;
@@ -656,7 +705,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
             // the execute lambda is essential: all steps are declared before any
             // of them execute, while the feature's final index already points at
             // the last scheduled output.
-            const uint32 writeIndex = feature.GetDynWaves().BeginSubstep(cameraX, cameraZ);
+            const uint32 writeIndex = feature.GetDynWaves().BeginSubstep(snapEye);
             dynWriteRG = feature.GetDynWaves().ImportWriteRG(d.Frame, writeIndex);
             const RenderGraph::RGTexture dynPrevRG =
                 feature.GetDynWaves().ImportPrevRG(d.Frame, writeIndex);
@@ -689,9 +738,8 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
         feature.GetDynWaves().FinishSubsteps();
 
         // Height-query readback: its OWN pass so its sampled read of the freshly
-        // written cascade is a real RAW edge (it used to ride the same exec
-        // lambda, ordered only by the sim's trailing manual barrier). The sink is
-        // a CPU readback ring — off-graph, hence PreventCulling.
+        // written cascade is a real RAW edge. The sink is a CPU readback ring,
+        // off-graph, hence PreventCulling.
         if (feature.IsDynWavesReadbackReady())
         {
             OceanCascadeLayoutGPU dynLayout = feature.GetDynWaves().GetLayout();
@@ -700,7 +748,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
                 dynLayout.LodCount = lodLimit;
 
             auto& dynReadback = feature.GetDynWavesReadback();
-            dynReadback.BeginFrame(cameraX, cameraZ);
+            dynReadback.BeginFrame(snapEye);
             dynReadback.SetFrameInputs(feature.GetDynWavesTexture(), feature.GetDynWavesSampler(),
                                        dynLayout);
 
@@ -732,7 +780,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     if (waterInView && feature.IsWaveMaskReady() && feature.GetWaveMask().HasSources() &&
         feature.TryClaimWaveMaskDispatch(frameIndex))
     {
-        feature.GetWaveMask().BeginFrame(cameraX, cameraZ);
+        feature.GetWaveMask().BeginFrame(snapEye);
 
         auto* featurePtrWaveMask = &feature;
         const auto maskParams = d.Frame.AllocUpload<OceanWaveMaskParamsGPU>();
@@ -771,7 +819,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     // leaves the cascade at the default state, so the surface stays solid.
     auto& clip = feature.GetClip();
     if (waterInView && feature.IsClipReady() && clip.HasSources() &&
-        clip.BeginFrame(cameraX, cameraZ) &&
+        clip.BeginFrame(snapEye) &&
         feature.TryClaimClipDispatch(frameIndex))
     {
         auto* featurePtrClip = &feature;
@@ -801,7 +849,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     // leaves the cascade transparent, so the base water colour is unchanged.
     auto& albedo = feature.GetAlbedo();
     if (waterInView && feature.IsAlbedoReady() && albedo.HasSources() &&
-        albedo.BeginFrame(cameraX, cameraZ) &&
+        albedo.BeginFrame(snapEye) &&
         feature.TryClaimAlbedoDispatch(frameIndex))
     {
         auto* featurePtrAlbedo = &feature;
@@ -880,21 +928,19 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
             {
                 const OceanParamsGPU hp = feature.GetParams();
                 auto& localHF = feature.GetLocalHeightField(stream);
-                localHF.BeginFrame(cameraX, cameraZ);
+                localHF.BeginFrame(snapEye);
                 localHF.SetFrameInputs(feature.GetLocalDisplacementTexture(stream),
                                        feature.GetLocalDisplacementSampler(stream),
                                        feature.GetLocalFFT(stream).GetCascadeCount(), hp.SeaLevel,
                                        hp.Weight, hp.MaxHorizontalDisplacement,
-                                       hp.MaxVerticalDisplacement,
-                                       hp.WaveOriginOffsetX, hp.WaveOriginOffsetZ);
+                                       hp.MaxVerticalDisplacement);
 
                 auto* featurePtrLocalHF = &feature;
                 const auto localHFParams = d.Frame.AllocUpload<OceanHeightQueryParamsGPU>();
                 if (localHFParams.Valid())
                     localHF.FillParams(*localHFParams.Ptr);
                 // Declared read of the per-stream displacement: the RAW edge
-                // orders this bake after its local FFT (previously unordered —
-                // it relied on the scheduler tiebreak). PreventCulling stays:
+                // orders this bake after its local FFT. PreventCulling stays:
                 // the bake's sink is a CPU readback ring, invisible to the graph.
                 const RenderGraph::RGTexture localDispRG =
                     feature.GetLocalFFT(stream).ImportDisplacementRG(d.Frame);
@@ -926,11 +972,10 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
         {
             const OceanParamsGPU hp = feature.GetParams();
             auto& hf = feature.GetHeightField();
-            hf.BeginFrame(cameraX, cameraZ);
+            hf.BeginFrame(snapEye);
             hf.SetFrameInputs(feature.GetDisplacementTexture(), feature.GetDisplacementSampler(),
                               feature.GetFFT().GetCascadeCount(), hp.SeaLevel, hp.Weight,
-                              hp.MaxHorizontalDisplacement, hp.MaxVerticalDisplacement,
-                              hp.WaveOriginOffsetX, hp.WaveOriginOffsetZ);
+                              hp.MaxHorizontalDisplacement, hp.MaxVerticalDisplacement);
 
             auto* featurePtrHF = &feature;
             const auto hfParams = d.Frame.AllocUpload<OceanHeightQueryParamsGPU>();
@@ -967,7 +1012,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     if (simulateWaves && feature.IsCombineReady() && feature.IsCombineEnabled() && feature.IsFFTReady() &&
         feature.TryClaimCombineDispatch(frameIndex))
     {
-        feature.GetCombineSim().BeginFrame(cameraX, cameraZ);
+        feature.GetCombineSim().BeginFrame(snapEye);
         auto* featurePtrCombine = &feature;
         const auto combineParams = d.Frame.AllocUpload<OceanCombineParamsGPU>();
         if (combineParams.Valid())
@@ -1019,7 +1064,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
                 combineAvailable ? feature.GetCombineSim().GetLayout()
                                  : OceanCascadeLayoutGPU{};
             if (feature.GetGPUQuery().PrepareNext(feature.GetParams(), combinedLayout,
-                                                  combineAvailable))
+                                                  feature.GetCombineSim().GetAnchor(), combineAvailable))
             {
                 const auto queryParams = d.Frame.AllocUpload<OceanGPUQueryParamsGPU>();
                 if (queryParams.Valid())
@@ -1067,6 +1112,8 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
     if (waterInView && feature.IsFoamReady() && feature.GetFoamSim().GetPendingSubstepCount() > 0u &&
         feature.TryClaimFoamDispatch(frameIndex))
     {
+        // This declare consumes the pending substeps, so the hook that runs after it finds none: ask here.
+        (void)device->RequestComputePipeline(feature.GetFoamSim().GetPipelineId());
         auto* featurePtrFoam = &feature;
         const RenderGraph::RGTexture foamDispRG = combineAvailable
                                                      ? combineRG
@@ -1082,7 +1129,7 @@ void OceanRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d)
         const uint32 substepCount = feature.GetFoamSim().GetPendingSubstepCount();
         for (uint32 substep = 0u; substep < substepCount; ++substep)
         {
-            const uint32 writeIndex = feature.GetFoamSim().BeginSubstep(cameraX, cameraZ);
+            const uint32 writeIndex = feature.GetFoamSim().BeginSubstep(snapEye);
             const RenderGraph::RGTexture foamWriteRG =
                 feature.GetFoamSim().ImportWriteRG(d.Frame, writeIndex);
             const RenderGraph::RGTexture foamPrevRG =

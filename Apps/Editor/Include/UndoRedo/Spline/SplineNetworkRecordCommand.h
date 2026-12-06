@@ -4,7 +4,7 @@
 
 #include "Components/Spline/SplineNetworkOverrides.h"
 #include "ECS/Entity.h"
-#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <memory>
@@ -56,7 +56,7 @@ class SplineNetworkRecordCommand final : public IEditorCommand
     static std::unique_ptr<SplineNetworkRecordCommand> Attach(ECS::World& world, ECS::EntityHandle road,
                                                               float32 roadArcLengthMetres, ECS::EntityHandle body,
                                                               float32 bodyArcLengthMetres,
-                                                              const Mathematics::Vector3& bodyPoint);
+                                                              const Mathematics::WorldPosition& bodyPoint);
 
     /// "Detach <road>": removes the Attach record that made `node`. Null when no Attach record
     /// made it.
@@ -87,7 +87,7 @@ class SplineNetworkRecordCommand final : public IEditorCommand
     std::optional<uint32> FindSlot(const Components::SplineNetworkOverride& expected) const;
     // Where the junction of `record` is: the kept junction for a Keep's landed record, else
     // where the step was journaled.
-    const Mathematics::Vector3& PositionOf(const Components::SplineNetworkOverride& record) const;
+    const Mathematics::WorldPosition& PositionOf(const Components::SplineNetworkOverride& record) const;
 
     ECS::World* m_World = nullptr;
     ECS::EntityHandle m_Holder{};
@@ -95,10 +95,10 @@ class SplineNetworkRecordCommand final : public IEditorCommand
     std::optional<Components::SplineNetworkOverride> m_Before;
     std::optional<Components::SplineNetworkOverride> m_After;
     // Where the record's junction is, in world space: the key undo and redo find it by.
-    Mathematics::Vector3 m_Position{};
+    Mathematics::WorldPosition m_Position{};
     // Keep: the junction the record lands on, and where it was.
     uint32 m_KeepNodeId = 0;
-    Mathematics::Vector3 m_KeepPosition{};
+    Mathematics::WorldPosition m_KeepPosition{};
     std::optional<uint32> m_LastSlot;
     Components::SplineNetworkOverride m_LastWritten{};
 };

@@ -5,6 +5,7 @@
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Mathematics/Interpolation.h"
 #include "Rendering/Passes/CubeLutPreviewSources.h"
+#include "Types/StringUtils.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
@@ -99,15 +100,6 @@ std::string StopText(float stop)
     return stops > 0 ? "+" + std::to_string(stops) : std::to_string(stops);
 }
 
-// "a", "a and b", "a, b and c".
-std::string JoinAsList(const std::vector<std::string>& items)
-{
-    std::string text;
-    for (size_t i = 0; i < items.size(); ++i)
-        text += (i == 0 ? "" : i + 1 == items.size() ? " and " : ", ") + items[i];
-    return text;
-}
-
 // The probe bands' tooltip, from the shared probe table: the probes and their stops, then what the
 // band runs them through.
 std::string ProbesTooltip(std::string_view through)
@@ -120,7 +112,7 @@ std::string ProbesTooltip(std::string_view through)
     std::vector<std::string> stops;
     for (const float stop : Rendering::Passes::kCubeLutPreviewProbeStops)
         stops.push_back(StopText(stop));
-    return JoinAsList(names) + " at " + JoinAsList(stops) + " stops, through " + std::string(through);
+    return Join(names, ", ", " and ") + " at " + Join(stops, ", ", " and ") + " stops, through " + std::string(through);
 }
 
 // Under the probe bands, one name per probe block; in the enlarged view also the exposure of each

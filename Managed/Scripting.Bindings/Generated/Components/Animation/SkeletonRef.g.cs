@@ -17,7 +17,7 @@ namespace GameEngine.Scripting
         Entity = 1,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    [StructLayout(LayoutKind.Explicit, Size = 48)]
     [BuiltInComponent("GameEngine::Components::SkeletonRef")]
     public partial struct SkeletonRef : IComponent
     {

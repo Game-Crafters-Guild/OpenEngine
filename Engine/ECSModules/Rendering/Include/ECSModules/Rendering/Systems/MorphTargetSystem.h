@@ -2,10 +2,10 @@
 
 #include "AssetCore/GUID.h"
 #include "ECS/Systems.h"
+#include "Types/FlatMap.h"
 #include "Types/Types.h"
 
 #include <functional>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine
@@ -45,8 +45,8 @@ private:
     };
 
     RenderServices* m_RenderServices = nullptr;
-    std::unordered_map<ECS::EntityId, RuntimeMeshRecord> m_RuntimeMeshes;
-    std::vector<ECS::EntityId> m_SeenEntities;
+    FlatMap<ECS::EntityHandle, RuntimeMeshRecord> m_RuntimeMeshes;
+    std::vector<ECS::EntityHandle> m_SeenEntities;
     std::function<ModelAsset*(const GUID&)> m_ModelResolverForTest;
 };
 

@@ -10,13 +10,15 @@
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Core/RecomputeElision.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "TerrainGrass/GrassDrawMode.h"
 #include "TerrainGrass/GrassPlacementModel.h"
 #include "TerrainGrass/TerrainGrassPlacementStats.h"
+#include "Types/FlatMap.h"
 #include "Types/Types.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine::Engine::Renderer
@@ -36,14 +38,13 @@ namespace GameEngine::TerrainGrass
 
 class TerrainGrassForwardContributor;
 struct SurfacePageSource;
-struct TerrainGrassForwardContributorDeleter
-{
-    void operator()(TerrainGrassForwardContributor* ptr) const;
-};
+class TerrainGrassRootsReadback;
 
 class TerrainGrassRenderFeature final : public Engine::Renderer::IRenderFeature
 {
 public:
+    // Defined in the source, where the forward contributor and the roots readback are complete.
+    TerrainGrassRenderFeature();
     ~TerrainGrassRenderFeature() override;
 
     bool Initialize(Rendering::IDevice* device);
@@ -54,14 +55,34 @@ public:
     // Whether this frame's grass draws for `viewId` carry their camera-prepass heads
     // (GrassPrepassHead), so the node declares the prepass's reads of the placement buffers.
     bool DrawsPrepassHeads(Rendering::ViewId viewId) const;
+    // Where opaque grass writes its depth (GrassOpaqueDepthPass); DefaultGrassOpaqueDepthPass() at start. A developer
+    // switch to time the two passes in one binary, not a game setting. The next declared frame uses it; any thread.
+    void SetOpaqueDepthPass(GrassOpaqueDepthPass pass) { m_OpaqueDepthPass.store(pass, std::memory_order_relaxed); }
+    GrassOpaqueDepthPass GetOpaqueDepthPass() const { return m_OpaqueDepthPass.load(std::memory_order_relaxed); }
     void DispatchPlacementForView(Rendering::RenderGraph::RGContext& ctx,
                                   Engine::Renderer::RenderServices& rs,
                                   TerrainECS::TerrainRenderFeature& terrainFeature,
                                   Rendering::ViewId viewId,
                                   uint32 frameIndex);
-    // Asks the device (IDevice::RequestComputePipeline) for the classify, plan and place pipelines that
-    // each placement dispatch uses. The backend builds run off the calling thread. Main thread.
-    void RequestPlacementPipelines(Engine::Renderer::RenderServices& rs);
+    // Resolves the wind of every drawn blade of this (view, frame slot) at `timeSeconds`, the view's
+    // animation clock, into the slot's wind records. Runs every frame, also when placement is elided.
+    void DispatchBladeWindForView(Rendering::RenderGraph::RGContext& ctx, Engine::Renderer::RenderServices& rs,
+                                  TerrainECS::TerrainRenderFeature& terrainFeature, Rendering::ViewId viewId,
+                                  uint32 frameIndex, float32 timeSeconds);
+    // True while the wind records of this (view, frame slot) hold what their allocation held.
+    bool BladeWindNeedsZero(Rendering::ViewId viewId, uint32 frameIndex) const;
+    // Fills the wind records of this (view, frame slot) with zero: a blade with a zero record has no wind.
+    // The draws read the records also on a frame whose wind does not run.
+    void ZeroBladeWindForView(Rendering::RenderGraph::RGContext& ctx, Rendering::ViewId viewId, uint32 frameIndex);
+    // Asks the device (IDevice::RequestComputePipeline) for the classify, plan, place and wind pipelines.
+    // The backend builds run off the calling thread. Main thread.
+    void RequestComputePipelines(Engine::Renderer::RenderServices& rs);
+    // Registers the grass blade material for the view's draw mode (async base compile) and, once its
+    // base pipeline has published, warms the re-interned graphics pipeline for `worldColorFormats`.
+    // Main thread.
+    void RequestBladePipelines(Engine::Renderer::RenderServices& rs,
+                               TerrainECS::TerrainRenderFeature& terrainFeature,
+                               const Rendering::PipelineFormatKey& worldColorFormats);
 
     // One sub-mesh of the shared blade VB/IB, one per LOD. The placement compute picks a LOD per
     // cell; each LOD is drawn by its own indirect record over the range that record selects in the
@@ -79,6 +100,8 @@ public:
     Rendering::BufferHandle GetBladeIB() const { return m_BladeIB; }
     const BladeLodMesh& GetBladeLod(uint32 lod) const { return m_BladeLods[lod % kGrassLodCount]; }
     Rendering::BufferHandle GetInstanceBuffer(Rendering::ViewId viewId, uint32 frameIndex) const;
+    // One GrassBladeWindGPU per instance slot, written by DispatchBladeWindForView.
+    Rendering::BufferHandle GetBladeWindBuffer(Rendering::ViewId viewId, uint32 frameIndex) const;
     Rendering::BufferHandle GetIndirectArgsBuffer(Rendering::ViewId viewId, uint32 frameIndex) const;
     Rendering::BufferHandle GetIndirectCountBuffer(Rendering::ViewId viewId, uint32 frameIndex) const;
     uint32 GetInstanceCapacity(Rendering::ViewId viewId, uint32 frameIndex) const;
@@ -87,9 +110,8 @@ public:
     Rendering::BufferHandle GetDrawParamsUBO(Rendering::ViewId viewId, uint32 frameIndex) const;
 
     // The plan the placement dispatch was fitted to for this view/frame: the pool capacity the draws
-    // bind and the range the budget fit settled on. Resolved once at graph DECLARATION so the draw
-    // and the dispatch cannot disagree about the pool.
-    const GrassPlacementPlan& GetPlan(Rendering::ViewId viewId, uint32 frameIndex) const;
+    // bind and the range the budget fit settled on. Resolved once at graph DECLARATION.
+    GrassPlacementPlan GetPlan(Rendering::ViewId viewId, uint32 frameIndex) const;
 
     // RenderGraph: ensure the per-view placement buffers exist and resolve this view's plan at
     // DECLARATION, so the node can ImportExternalBuffer them before the placement pass writes them.
@@ -121,10 +143,10 @@ public:
     // std140 mirror of GrassPlaceParamsBuffer in terrain_grass_place.comp.
     struct alignas(16) GrassPlaceParamsGPU
     {
-        float FrustumPlanes[6][4] = {};
-        float CameraPos[4] = {};   // xyz world camera, w = range scale from the budget fit
-        int32 CellWindow[4] = {};  // xy camera cell, z cells per side, w terrain params count
-        float Bounds[4] = {};      // x world min Y, y world max Y, z LOD1 start, w max range
+        float FrustumPlanes[6][4] = {}; // for positions relative to the render origin
+        float CameraPos[4] = {};   // xyz eye relative to the render origin, w = range scale from the budget fit
+        int32 CellWindow[4] = {};  // xy eye's cell counted from the render origin's cell, z cells per side, w terrain count
+        float Bounds[4] = {};      // x, y lowest and highest root relative to the origin, z LOD1 start, w max range
         // The three COLUMNS of the upper-left 3x3 of this view's view matrix (CameraData::view),
         // the projection's Y scale in ViewRotCol2[3], and this view's viewport height in pixels in
         // ViewRotCol0[3]. The placement compute turns a blade's world width into a screen width
@@ -142,8 +164,9 @@ public:
         // falloff, [2] = thinnest blade (0 when a terrain draws cards), [3] = shortest blade. Terms that
         // dominate every terrain make the budget fit's per-ring total a bound on the per-cell scan.
         float Summary[4] = {};
-        // This view's render origin: xyz = sector, [3] = sector size in metres. The placement
-        // compute anchors the root colour's projection UVs to it, as the draw's stages do.
+        // This view's render origin: xyz = sector, [3] = sector size in metres. The planes, the eye, the cell
+        // window and the height range are relative to it, and so are the root colour's projection UVs, as in the
+        // draw's stages.
         int32 RenderOriginSector[4] = {};
         // x = widest blade over every active grass terrain, for the same bound; y = the lowest far-thinning dial.
         Mathematics::Vector2 FloorThinning{};
@@ -153,8 +176,12 @@ public:
         // Meters: the tallest authored blade over every active grass terrain. The range fit's band box
         // takes it above the highest ground.
         float MaxBladeHeight = 0.0f;
+        // 1 when this view's grass writes depth: the plan kernel then hands out the cells nearest the
+        // camera first. 0 for Blend, which keeps the world's row-major order.
+        uint32 CellsNearestFirst = 0;
+        uint32 Padding[3] = {};
     };
-    static_assert(sizeof(GrassPlaceParamsGPU) == 240);
+    static_assert(sizeof(GrassPlaceParamsGPU) == 256);
 
     // std140 mirror of GrassDrawParamsBuffer in terrain_grass_vertex_modifier.glsl.
     //
@@ -176,6 +203,9 @@ public:
     TerrainGrassPlacementStats& PlacementStats() { return m_PlacementStats; }
     const TerrainGrassPlacementStats& PlacementStats() const { return m_PlacementStats; }
 
+    // GE_TERRAIN_GRASS_DEBUG's roots readback (the node's TerrainGrass.Roots line), made on first use.
+    TerrainGrassRootsReadback& RootsReadback();
+
     void OnFrameSubmittedRG(Rendering::RenderGraph::RGFrame& frame,
                             const Rendering::IDevice::GpuSyncToken& token) override;
     void OnFrameStreamRetiredRG(Rendering::RenderGraph::RGFrame& frame) override;
@@ -183,6 +213,7 @@ public:
 
 private:
     struct PlacementBuffers;
+    friend struct TerrainGrassRenderFeatureTestAccess;
 
     void EnsureBladeSegments(uint32 bladeSegments);
     void CreateBladeMesh(uint32 bladeSegments);
@@ -228,6 +259,7 @@ private:
 
     Rendering::IDevice* m_Device = nullptr;
     bool m_Initialized = false;
+    std::atomic<GrassOpaqueDepthPass> m_OpaqueDepthPass{DefaultGrassOpaqueDepthPass()};
 
     Rendering::BufferHandle m_BladeVB;
     Rendering::BufferHandle m_BladeIB;
@@ -273,6 +305,9 @@ private:
     // has to close the pool afterwards.
     Rendering::ComputePipelineId m_PlanPipelineId{};
     Rendering::PipelineHandle m_PlanPipeline{};
+    // The wind of each drawn blade, once per frame, from the blades the placement left in the pool.
+    Rendering::ComputePipelineId m_WindPipelineId{};
+    Rendering::PipelineHandle m_WindPipeline{};
     bool m_ComputePipelinesInternAttempted = false;
     bool m_ComputePipelineAttempted = false;
 
@@ -292,12 +327,16 @@ private:
     struct PlacementBuffers
     {
         Rendering::BufferHandle Instances;
+        // One wind record per instance slot, created and released with Instances. The wind dispatch writes it
+        // every frame, also when the gate keeps the instances.
+        Rendering::BufferHandle BladeWind;
         Rendering::BufferHandle IndirectArgs;
         Rendering::BufferHandle IndirectCount;
         // Host-written only while the render node declares or executes, behind
         // IDevice::BeginFrame, so a ring of the device's pacing suffices; FrameSlotted.
         Rendering::BufferHandle PlaceParamsUBO;
         Rendering::BufferHandle DrawParamsUBO;
+        Rendering::BufferHandle WindParamsUBO;
         // Per-cell slot ranges, written by the plan dispatch and read by the emit dispatch in the
         // same pass. Per frame slot like the rest, so a frame in flight never reads the plan the
         // next one is writing.
@@ -320,6 +359,8 @@ private:
         Rendering::RecomputeElisionGate Gate;
         uint64 VisitStamp = 0;
         bool GateLogState = false;
+        // The input record of each visit. Evaluate copies it and does not take it, so it keeps its storage.
+        Rendering::ElisionInputBlob GateInputs;
         // Hoisted so the per-frame blob build does not allocate.
         std::vector<uint8> TerrainParamsScratch;
         std::vector<uint8> TerrainMaterialScratch;
@@ -343,6 +384,8 @@ private:
             bool operator==(const IndirectConstants&) const = default;
         };
         IndirectConstants SeededConstants{};
+        // True after the WindZero pass filled the wind records with zero. Until then they hold what the allocation held.
+        bool BladeWindZeroed = false;
     };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -351,7 +394,9 @@ private:
     {
         std::array<PlacementBuffers, kMaxFrames> Frames;
     };
-    std::unordered_map<Rendering::ViewId, ViewPlacementScratch> m_PlacementScratch;
+    // An insert moves the records of the other views. Only EnsurePlacementBuffers inserts, at the first declare
+    // of a view: do not keep a pointer into the map across a call to it.
+    FlatMap<Rendering::ViewId, ViewPlacementScratch> m_PlacementScratch;
 
     // The last budget-fit result announced at INFO. The fit runs every frame for every view, so the
     // log needs a memory or it would repeat once a frame; keying on inputs AND output rather than a
@@ -373,8 +418,10 @@ private:
     // Mutable: ResolvePlan is const because it derives a plan rather than mutating state, and this
     // is log bookkeeping, not part of that derivation.
     mutable RangeFitLogKey m_LastRangeFitLogged{};
+    // Set when a placement buffer allocation fails and its error is logged. A full creation clears it.
+    bool m_PlacementAllocationFailureLogged = false;
 
-    std::unique_ptr<TerrainGrassForwardContributor, TerrainGrassForwardContributorDeleter> m_ForwardContributor;
+    std::unique_ptr<TerrainGrassForwardContributor> m_ForwardContributor;
     Engine::Renderer::RenderServices* m_RegisteredOn = nullptr;
     ScopedSubscription m_ForwardProducer;
 
@@ -392,6 +439,7 @@ private:
     uint32 m_LastFlushDeviceFrame = 0xFFFFFFFFu;
 
     TerrainGrassPlacementStats m_PlacementStats;
+    std::unique_ptr<TerrainGrassRootsReadback> m_RootsReadback;
 };
 
 } // namespace GameEngine::TerrainGrass

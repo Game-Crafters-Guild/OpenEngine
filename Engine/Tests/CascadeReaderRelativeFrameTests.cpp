@@ -92,7 +92,7 @@ CameraData CameraAt(const WorldPosition& eye, const Vector3& forward)
 Mathematics::Vector3F64 ExactRelative(const CameraData& camera, const WorldPosition& point)
 {
     const WorldPosition origin = WorldPosition::FromSector(CameraRenderOriginSector(camera), Vector3{});
-    return Mathematics::Vector3F64{point.X - origin.X, point.Y - origin.Y, point.Z - origin.Z};
+    return point.ExactOffsetFrom(origin);
 }
 
 // The NDC depth of an exact relative position through a cascade matrix, in double.
@@ -239,6 +239,8 @@ class DeviceObjects
         m_Textures.push_back(texture);
         auto commands = m_Device.CreateCommandList(IDevice::QueueType::Graphics);
         commands->Begin();
+        commands->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::Undefined,
+                                                                ResourceState::DepthWrite, 0u, 1u, 0u, kCascadeLayers));
         for (uint32_t layer = 0; layer < kCascadeLayers; ++layer)
         {
             RenderPassDesc pass{};
@@ -253,8 +255,10 @@ class DeviceObjects
             commands->BeginRenderPass(pass);
             commands->EndRenderPass();
         }
-        commands->Barrier(
-            ResourceBarrier::CreateTextureBarrier(texture, ResourceState::DepthWrite, ResourceState::ShaderResource));
+        // A sampled depth image is in DepthSampled: the layout the engine's depth descriptors claim.
+        commands->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::DepthWrite,
+                                                                ResourceState::DepthSampled, 0u, 1u, 0u,
+                                                                kCascadeLayers));
         commands->End();
         m_Device.ExecuteCommandLists({commands.get()});
         m_Device.WaitForIdle();
@@ -349,7 +353,8 @@ std::vector<WorldPosition> WaterPoints(const WorldPosition& base)
 }
 
 // The god-ray visibility of each point for `camera`, through the view parameters and the ShadowData block the
-// production upload wrote, and a cascade array whose every texel holds `storedDepth`.
+// production upload wrote, and a cascade array whose every texel holds `storedDepth`. The probe gets each point as
+// the underwater pass rebuilds it: in the view's ocean frame, X and Z relative to the view's sector, world Y.
 std::optional<std::vector<float>> RunGodRays(IDevice& device, const CameraData& camera,
                                              const std::vector<WorldPosition>& points, float storedDepth)
 {
@@ -365,7 +370,9 @@ std::optional<std::vector<float>> RunGodRays(IDevice& device, const CameraData& 
     for (const WorldPosition& point : points)
     {
         GodRaySample sample{};
-        const Vector3 position = point - WorldPosition{};
+        const Mathematics::Vector3Int sector = Engine::Renderer::CameraRenderOriginSector(camera);
+        const Vector3 position = point - WorldPosition{sector.x * Mathematics::kWorldSectorSize, 0.0,
+                                                       sector.z * Mathematics::kWorldSectorSize};
         sample.PositionWS = Mathematics::Vector4(position.x, position.y, position.z, 1.0f);
         sample.ViewDepth.x = static_cast<float>(Tests::ExactViewDepth(camera, point));
         samples.push_back(sample);

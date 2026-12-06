@@ -115,6 +115,8 @@ void WebLibraryApplication::Update(float64 deltaTime)
 
 void WebLibraryApplication::Render()
 {
+    // The library does not use the frame result: a skipped frame needs no action, the next frame tries again,
+    // and a failed device or window reaches the library through the host's hook and exit request.
     m_Host->Render(m_LastRenderDeltaTime);
 }
 

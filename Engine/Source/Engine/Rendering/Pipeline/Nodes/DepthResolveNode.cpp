@@ -20,6 +20,46 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
 using namespace ::GameEngine::Rendering;
 
+namespace
+{
+// The copy of `depth` published this frame (the post-world copy, else View.DepthResolved) when the pass that
+// wrote it read `depth` and no pass declared after it writes `depth`. Invalid when there is none.
+RenderGraph::RGTexture CurrentCopyOfViewDepth(ViewDeclare& d, RenderGraph::RGTexture depth)
+{
+    const auto& accesses = d.Frame.Graph().Accesses();
+    // The field, not ResolveTexture: this node makes View.DepthResolved, so a probe for it is no reader's read.
+    for (const RenderGraph::RGTexture copy : {d.ResolveTexture(Names::View::DepthResolvedPostOcean), d.ViewDepthResolved})
+    {
+        if (!copy.IsValid() || copy.Id == depth.Id)
+            continue;
+        RenderGraph::RGPassId writer = RenderGraph::kInvalidId;
+        for (const RenderGraph::RGAccessRecord& a : accesses)
+            if (a.Resource == copy.Id && RenderGraph::IsWrite(a.Access))
+                writer = a.Pass;
+        if (writer == RenderGraph::kInvalidId)
+            continue;
+        bool writerReadsDepth = false;
+        bool depthWrittenSince = false;
+        for (const RenderGraph::RGAccessRecord& a : accesses)
+        {
+            if (a.Resource != depth.Id)
+                continue;
+            writerReadsDepth = writerReadsDepth || (a.Pass == writer && !RenderGraph::IsWrite(a.Access));
+            depthWrittenSince = depthWrittenSince || (a.Pass > writer && RenderGraph::IsWrite(a.Access));
+        }
+        if (writerReadsDepth && !depthWrittenSince)
+            return copy;
+    }
+    return {};
+}
+} // namespace
+
+DepthResolveNode::~DepthResolveNode()
+{
+    if (m_Device && m_Sampler.IsValid())
+        m_Device->DestroySampler(m_Sampler);
+}
+
 bool DepthResolveNode::Initialize(std::string nodeId, std::string nodeJson, std::string* /*outError*/)
 {
     m_Id = std::move(nodeId);
@@ -56,11 +96,11 @@ void DepthResolveNode::RequestPipeline(IDevice& device, uint32_t depthSampleCoun
         device.RequestComputePipeline(id);
 }
 
-void DepthResolveNode::RequestPausedViewPipelines(const PausedViewPrewarm& prewarm)
+void DepthResolveNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
     // The live declare copies the view depth when the view has one, as the world pass draws into it.
-    IDevice* device = prewarm.Services.GetDevice();
-    const std::optional<PipelineFormatKey> formats = prewarm.WorldColorTargetsKey();
+    IDevice* device = ahead.Services.GetDevice();
+    const std::optional<PipelineFormatKey> formats = ahead.WorldColorTargetsKey();
     if (!device || !formats || formats->DepthFormat == TextureFormat{})
         return;
     RequestPipeline(*device, formats->RasterizationSamples);
@@ -71,6 +111,13 @@ void DepthResolveNode::DeclareForView(ViewDeclare& d)
     const RenderGraph::RGTexture depth = d.ViewDepth; // prepass override already published
     if (!depth.IsValid())
         return;
+    // A later instance publishes a copy taken earlier this frame while the view depth is still the same.
+    if (!PublishesSceneDepth())
+        if (const RenderGraph::RGTexture current = CurrentCopyOfViewDepth(d, depth); current.IsValid())
+        {
+            d.PublishTexture(m_OutputKey, current);
+            return;
+        }
     const auto& dd = d.Frame.Graph().ResourceDesc(depth.Id);
     const uint32_t w = dd.Width;
     const uint32_t h = dd.Height;
@@ -79,8 +126,7 @@ void DepthResolveNode::DeclareForView(ViewDeclare& d)
     if (!(dd.SampleCount > 1 ? m_ResolvePipelineId.IsValid() : m_CopyPipelineId.IsValid()))
         return;
 
-    const std::string poolName = m_PoolPrefix + std::to_string(static_cast<uint32_t>(d.View.id));
-    const RenderGraph::RGTexture resolved = ImportResolveTarget(d, poolName, w, h);
+    const RenderGraph::RGTexture resolved = ImportResolveTarget(d, d.ViewName(m_PoolPrefix), w, h);
     if (!resolved.IsValid())
         return;
     const RenderGraph::RGPass resolvePass =
@@ -103,12 +149,33 @@ void DepthResolveNode::DeclareForView(ViewDeclare& d)
 
     // The heads are now in the view depth, so View.DepthResolved is a second copy taken after them. A reader
     // that measured distance or decided visibility from a depth without the blades would treat them as absent.
-    const RenderGraph::RGTexture withHeads = ImportResolveTarget(d, poolName + ".NonOccludingHeads", w, h);
+    const RenderGraph::RGTexture withHeads = ImportResolveTarget(d, d.ViewName(m_PoolPrefix, ".NonOccludingHeads"), w, h);
     if (!withHeads.IsValid())
         return;
     if (DeclareResolvePass(d, d.PassName("DepthResolveNonOccludingHeads").c_str(), depth, withHeads, w, h)
             .IsValid())
         d.PublishTexture(m_OutputKey, withHeads);
+}
+
+void DepthResolveNode::RetakeAfterColourPass(ViewDeclare& d)
+{
+    // Without a draw that wrote its own depth, the copy DeclareForView took already holds everything drawn.
+    const auto* perView = d.Services.Views().FindPerView(d.View.id);
+    if (!PublishesSceneDepth() || !perView || perView->ForwardDrawsWritingDepth == 0u)
+        return;
+    const RenderGraph::RGTexture depth = d.ViewDepth;
+    if (!depth.IsValid())
+        return;
+    const auto& dd = d.Frame.Graph().ResourceDesc(depth.Id);
+    if (dd.Width == 0 || dd.Height == 0 ||
+        !(dd.SampleCount > 1 ? m_ResolvePipelineId.IsValid() : m_CopyPipelineId.IsValid()))
+        return;
+    const RenderGraph::RGTexture copy =
+        ImportResolveTarget(d, d.ViewName(m_PoolPrefix, ".AfterColourPass"), dd.Width, dd.Height);
+    if (copy.IsValid() && DeclareResolvePass(d, d.PassName("DepthResolveAfterColourPass").c_str(), depth, copy,
+                                             dd.Width, dd.Height)
+                              .IsValid())
+        d.PublishTexture(m_OutputKey, copy);
 }
 
 RenderGraph::RGTexture DepthResolveNode::ImportResolveTarget(ViewDeclare& d, const std::string& poolName,
@@ -255,6 +322,7 @@ void DepthResolveNode::LoadShaders(IDevice* device)
 
     if (!m_Sampler.IsValid())
     {
+        m_Device = device;
         m_Sampler = device->CreateSampler(
             SamplerDesc::MaterialLinearClamp("DepthResolve.Sampler"));
     }

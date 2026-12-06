@@ -1,0 +1,79 @@
+#version 450
+
+// The sky irradiance table (SkyIrradianceTable.h): one workgroup per cell (x: sun cosine entry,
+// y: height row); each invocation marches one cos-weighted direction of the upper hemisphere with
+// the sky-view kernel's march, so the table is the same physics as the cubes.
+
+#include "Includes/sky_composite.glsl"
+#include "Includes/sky_irradiance_table_layout.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) writeonly buffer SkyIrradianceTableOut
+{
+    vec4 entries[];
+} oTable;
+
+layout(set = 0, binding = 1) uniform sampler2D uTransmittanceLUT;
+
+#include "Includes/sky_atmosphere_ubo.glsl"
+#include "Includes/sky_transmittance_lut.glsl"
+#include "Includes/sky_multiscatter_lut.glsl"
+
+layout(set = 0, binding = 4) uniform sampler2D uMultiscatterLUT;
+
+#include "Includes/sky_view_march.glsl"
+
+// The sun-plane mirror halves the hemisphere: kZenithBands x kAzimuthBands strata over the half
+// with azimuth in [0, pi], each counted twice.
+const uint kZenithBands = 16u;
+const uint kAzimuthBands = 8u;
+
+shared vec3 sPartial[128];
+
+void main()
+{
+    uint entry = gl_WorkGroupID.x;
+    uint entryCount = gl_NumWorkGroups.x;
+    uint row = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    float rowShare = float(row) / float(GE_SKY_IRRADIANCE_TABLE_HEIGHTS - 1u);
+    float height = (uAtmos.atmosphereRadius - uAtmos.planetRadius) * rowShare * rowShare;
+
+    float s = mix(-GE_SKY_IRRADIANCE_TABLE_SUN_COSINE_FLOOR_ROOT, 1.0, float(entry) / float(max(entryCount, 2u) - 1u));
+    float sunCos = s * abs(s);
+    float sunSin = sqrt(max(0.0, 1.0 - sunCos * sunCos));
+
+    // Planet-local frame at the point under the sun's meridian: up = +Y, the sun in the XY plane.
+    vec3 up = vec3(0.0, 1.0, 0.0);
+    vec3 sunDir = vec3(sunSin, sunCos, 0.0);
+    float eyeRadius = (uAtmos.planetRadius + GE_SKY_IRRADIANCE_TABLE_LIFT) + height;
+    vec3 eye = uAtmos.planetCenter + up * eyeRadius;
+
+    // Cos-weighted stratum center: sin^2(theta) = u, so cos(theta) = sqrt(1 - u), pdf = cos / pi.
+    uint zenithBand = lane / kAzimuthBands;
+    uint azimuthBand = lane % kAzimuthBands;
+    float u = (float(zenithBand) + 0.5) / float(kZenithBands);
+    float phi = kSkyMarchPi * (float(azimuthBand) + 0.5) / float(kAzimuthBands);
+    float sinTheta = sqrt(u);
+    float cosTheta = sqrt(1.0 - u);
+    vec3 rayDir = vec3(sinTheta * cos(phi), cosTheta, sinTheta * sin(phi));
+
+    const float kSourceFloorUp = -0.342; // sin(-20 degrees), sky_view_lut.comp's: under it the sun adds no in-scatter
+    bool sunActive = sunCos > kSourceFloorUp;
+    // At or above the atmosphere's top the upper hemisphere holds no air.
+    vec3 radiance = eyeRadius >= uAtmos.atmosphereRadius
+                        ? vec3(0.0)
+                        : GE_SkyViewMarch(eye, rayDir, sunActive, sunDir, vec3(1.0), false, sunDir, vec3(0.0));
+    // E = integral L cos dw = pi * mean(L) under the cos-weighted pdf.
+    sPartial[lane] = radiance;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+            sPartial[lane] += sPartial[lane + stride];
+        barrier();
+    }
+    if (lane == 0u)
+        oTable.entries[row * entryCount + entry] = vec4(sPartial[0] * (kSkyMarchPi / float(kZenithBands * kAzimuthBands)), sunCos);
+}

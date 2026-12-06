@@ -7,9 +7,11 @@
 #include "ECS/QueryPolicy.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
 
 #include <optional>
+#include <vector>
 
 namespace GameEngine
 {
@@ -40,8 +42,8 @@ class Archetype
     std::optional<ArchetypeTable> m_Table;
 
     // Archetype graph edges: cached transitions for add/remove component operations.
-    std::unordered_map<ComponentTypeId, Archetype*> m_AddEdges;
-    std::unordered_map<ComponentTypeId, Archetype*> m_RemoveEdges;
+    FlatMap<ComponentTypeId, Archetype*> m_AddEdges;
+    FlatMap<ComponentTypeId, Archetype*> m_RemoveEdges;
 
     // The two entity-activity tags move together — SetEnabled(false) adds
     // Disabled and DisabledInHierarchy, SetEnabled(true) removes both unless
@@ -60,7 +62,7 @@ class Archetype
         uint32_t DstOffset; // byte offset of the destination column within a chunk
         uint32_t Size;      // bytes per element
     };
-    std::unordered_map<Archetype*, std::vector<CopyStep>> m_MovePlans;
+    FlatMap<Archetype*, std::vector<CopyStep>> m_MovePlans;
 
   public:
     explicit Archetype(const ComponentSignature& sig, World* w);
@@ -78,13 +80,21 @@ class Archetype
     // add the rest with another call. Same locking contract as AddEntityUnsafe.
     RowRun AddEntitiesUnsafe(std::span<const EntityHandle> entities);
 
+    // Allocate what the next AddEntityUnsafe needs (ArchetypeTable::ReserveNextRow). Throws
+    // std::bad_alloc when memory ends. Same locking contract as AddEntityUnsafe.
+    void ReserveNextRowUnsafe()
+    {
+        if (m_Table)
+            m_Table->ReserveNextRow();
+    }
+
     // Remove entity at the given location. Returns the entity that was swapped
-    // into the vacated slot (for metadata fixup), or Invalid if none was moved.
+    // into the vacated slot (for metadata fixup), or EntityHandle{} if none was moved.
     // Same locking contract as AddEntityUnsafe: caller must hold worldMutex.
     EntityHandle RemoveEntityUnsafe(EntityLocation loc);
 
-    // Initialize the colocated ArchetypeTable from registered component sizes.
-    void InitializeTable(const std::unordered_map<ComponentTypeId, std::size_t>& componentSizes);
+    // Initialize the colocated ArchetypeTable from the world's registered component sizes.
+    void InitializeTable();
 
     const ComponentSignature& GetSignature() const { return signature; }
     std::size_t GetEntityCount() const { return m_Table ? m_Table->GetEntityCount() : 0; }
@@ -100,26 +110,26 @@ class Archetype
 
     // Typed read-only component access via table columns.
     template <Component T>
-    const T* GetComponentAt(uint16_t chunkIdx, uint16_t idxInChunk) const
+    const T* GetComponentAt(EntityLocation location) const
     {
         if (!m_Table) return nullptr;
         int colIdx = m_Table->FindColumnIndex(GetComponentTypeId<T>());
         if (colIdx < 0) return nullptr;
         auto chunks = m_Table->GetChunks();
-        if (chunkIdx >= chunks.size()) return nullptr;
-        assert(idxInChunk < chunks[chunkIdx].GetCount() && "idxInChunk out of range");
-        return &chunks[chunkIdx].template GetColumn<T>(colIdx)[idxInChunk];
+        if (location.ChunkIndex >= chunks.size()) return nullptr;
+        assert(location.IndexInChunk < chunks[location.ChunkIndex].GetCount() && "IndexInChunk out of range");
+        return &chunks[location.ChunkIndex].template GetColumn<T>(colIdx)[location.IndexInChunk];
     }
 
     // Type-erased read-only component access (hooks, serialization).
-    const void* GetComponentRawAt(uint16_t chunkIdx, uint16_t idxInChunk, ComponentTypeId typeId) const
+    const void* GetComponentRawAt(EntityLocation location, ComponentTypeId typeId) const
     {
         if (!m_Table) return nullptr;
         int colIdx = m_Table->FindColumnIndex(typeId);
         if (colIdx < 0) return nullptr;
         auto chunks = m_Table->GetChunks();
-        if (chunkIdx >= chunks.size()) return nullptr;
-        return chunks[chunkIdx].GetComponentRaw(colIdx, idxInChunk);
+        if (location.ChunkIndex >= chunks.size()) return nullptr;
+        return chunks[location.ChunkIndex].GetComponentRaw(colIdx, location.IndexInChunk);
     }
 
     // ------------------------------------------------------------------
@@ -182,16 +192,16 @@ class Archetype
     // Archetype graph edge lookups (used by World for fast add/remove transitions)
     Archetype* GetAddEdge(ComponentTypeId typeId) const
     {
-        auto it = m_AddEdges.find(typeId);
-        return (it != m_AddEdges.end()) ? it->second : nullptr;
+        Archetype* const* edge = m_AddEdges.Find(typeId);
+        return edge ? *edge : nullptr;
     }
     Archetype* GetRemoveEdge(ComponentTypeId typeId) const
     {
-        auto it = m_RemoveEdges.find(typeId);
-        return (it != m_RemoveEdges.end()) ? it->second : nullptr;
+        Archetype* const* edge = m_RemoveEdges.Find(typeId);
+        return edge ? *edge : nullptr;
     }
-    void SetAddEdge(ComponentTypeId typeId, Archetype* target) { m_AddEdges[typeId] = target; }
-    void SetRemoveEdge(ComponentTypeId typeId, Archetype* target) { m_RemoveEdges[typeId] = target; }
+    void SetAddEdge(ComponentTypeId typeId, Archetype* target) { m_AddEdges.InsertOrAssign(typeId, target); }
+    void SetRemoveEdge(ComponentTypeId typeId, Archetype* target) { m_RemoveEdges.InsertOrAssign(typeId, target); }
 
     Archetype* GetDisableEdge() const { return m_DisableEdge; }
     Archetype* GetEnableEdge() const { return m_EnableEdge; }
@@ -206,18 +216,16 @@ class Archetype
     // Called after PruneEmptyArchetypes to avoid dangling edge pointers.
     void EraseEdgesTo(const FlatSet<Archetype*>& pruned)
     {
-        for (auto it = m_AddEdges.begin(); it != m_AddEdges.end();)
-            it = pruned.Contains(it->second) ? m_AddEdges.erase(it) : std::next(it);
-        for (auto it = m_RemoveEdges.begin(); it != m_RemoveEdges.end();)
-            it = pruned.Contains(it->second) ? m_RemoveEdges.erase(it) : std::next(it);
+        const auto targetsPruned = [&pruned](ComponentTypeId, Archetype* target) { return pruned.Contains(target); };
+        m_AddEdges.EraseIf(targetsPruned);
+        m_RemoveEdges.EraseIf(targetsPruned);
         if (m_DisableEdge && pruned.Contains(m_DisableEdge))
             m_DisableEdge = nullptr;
         if (m_EnableEdge && pruned.Contains(m_EnableEdge))
             m_EnableEdge = nullptr;
         // Move plans are keyed on target archetype pointers — drop any plan
         // whose target was pruned to avoid dangling keys.
-        for (auto it = m_MovePlans.begin(); it != m_MovePlans.end();)
-            it = pruned.Contains(it->first) ? m_MovePlans.erase(it) : std::next(it);
+        m_MovePlans.EraseIf([&pruned](Archetype* target, const std::vector<CopyStep>&) { return pruned.Contains(target); });
     }
 
   private:
@@ -236,50 +244,50 @@ class Archetype
     // Typed mutable component access. Callers stamp (World::GetComponentLookup,
     // the unified add-or-set body).
     template <Component T>
-    T* GetComponentAt(uint16_t chunkIdx, uint16_t idxInChunk)
+    T* GetComponentAt(EntityLocation location)
     {
         if (!m_Table) return nullptr;
         int colIdx = m_Table->FindColumnIndex(GetComponentTypeId<T>());
         if (colIdx < 0) return nullptr;
         auto chunks = m_Table->GetChunks();
-        if (chunkIdx >= chunks.size()) return nullptr;
-        assert(idxInChunk < chunks[chunkIdx].GetCount() && "idxInChunk out of range");
-        return &chunks[chunkIdx].template GetColumn<T>(colIdx)[idxInChunk];
+        if (location.ChunkIndex >= chunks.size()) return nullptr;
+        assert(location.IndexInChunk < chunks[location.ChunkIndex].GetCount() && "IndexInChunk out of range");
+        return &chunks[location.ChunkIndex].template GetColumn<T>(colIdx)[location.IndexInChunk];
     }
 
     // Write typed component data at the given location. Callers stamp.
     template <Component T>
-    void SetComponentAt(uint16_t chunkIdx, uint16_t idxInChunk, const T& component)
+    void SetComponentAt(EntityLocation location, const T& component)
     {
         if (!m_Table) return;
         int colIdx = m_Table->FindColumnIndex(GetComponentTypeId<T>());
         if (colIdx < 0) return;
         auto chunks = m_Table->GetChunks();
-        if (chunkIdx >= chunks.size()) return;
-        chunks[chunkIdx].template GetColumn<T>(colIdx)[idxInChunk] = component;
+        if (location.ChunkIndex >= chunks.size()) return;
+        chunks[location.ChunkIndex].template GetColumn<T>(colIdx)[location.IndexInChunk] = component;
     }
 
     // Type-erased mutable component access (hooks, serialization). Callers stamp.
-    void* GetComponentRawAt(uint16_t chunkIdx, uint16_t idxInChunk, ComponentTypeId typeId)
+    void* GetComponentRawAt(EntityLocation location, ComponentTypeId typeId)
     {
         if (!m_Table) return nullptr;
         int colIdx = m_Table->FindColumnIndex(typeId);
         if (colIdx < 0) return nullptr;
         auto chunks = m_Table->GetChunks();
-        if (chunkIdx >= chunks.size()) return nullptr;
-        return chunks[chunkIdx].GetComponentRaw(colIdx, idxInChunk);
+        if (location.ChunkIndex >= chunks.size()) return nullptr;
+        return chunks[location.ChunkIndex].GetComponentRaw(colIdx, location.IndexInChunk);
     }
 
     // Write type-erased component data at a given location. Callers stamp.
-    void SetComponentRawAt(uint16_t chunkIdx, uint16_t idxInChunk, ComponentTypeId typeId,
+    void SetComponentRawAt(EntityLocation location, ComponentTypeId typeId,
                            const void* data, std::size_t dataSize)
     {
         if (!m_Table) return;
         int colIdx = m_Table->FindColumnIndex(typeId);
         if (colIdx < 0) return;
         auto chunks = m_Table->GetChunks();
-        if (chunkIdx >= chunks.size()) return;
-        void* dst = chunks[chunkIdx].GetComponentRaw(colIdx, idxInChunk);
+        if (location.ChunkIndex >= chunks.size()) return;
+        void* dst = chunks[location.ChunkIndex].GetComponentRaw(colIdx, location.IndexInChunk);
         std::memcpy(dst, data, dataSize);
     }
 

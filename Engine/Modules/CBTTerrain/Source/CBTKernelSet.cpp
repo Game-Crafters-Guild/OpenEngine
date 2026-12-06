@@ -4,7 +4,7 @@
 
 #include "CBTTerrain/CBTLayout.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
@@ -385,7 +385,7 @@ bool CBTKernelSet::Initialize(IDevice& device, const std::filesystem::path& shad
         else
         {
             SpecializationConstants spec;
-            spec.AddConstant(0u, i, "KERNEL");
+            spec.AddConstant(0u, i);
             cd.ComputeShader = sharedBlob;
             cd.Specialization = std::move(spec);
             cd.DescriptorSetLayouts.push_back(dslId);

@@ -20,6 +20,9 @@
 #include "Engine/Rendering/CameraUtils.h"
 #include "Engine/Rendering/ExposureReadbackFeature.h"
 #include "Engine/Rendering/HeightFogParamsUBO.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/MatrixOps.h"
+#include "Mathematics/Vector3.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -49,8 +52,10 @@ using GameEngine::Engine::Renderer::HeightFogParamsUBO;
 
 namespace
 {
+// One RGBA32F texel as the probes upload and read it back.
 using Pixel = std::array<float, 4>;
-using Vec3 = std::array<float, 3>;
+using GameEngine::Mathematics::Matrix4x4;
+using GameEngine::Mathematics::Vector3;
 
 void Require(bool condition, const std::string& why)
 {
@@ -62,7 +67,7 @@ void Require(bool condition, const std::string& why)
 // view -Z.
 struct Pose
 {
-    Vec3 Camera{};
+    Vector3 Camera{};
     float YawDeg = 0, PitchDeg = 0;
     float Distance = 0;
 };
@@ -70,24 +75,24 @@ struct Pose
 constexpr float kNear = 0.5f;
 constexpr float kFar = 20000.0f;
 
-// The view's rotation (world from view), column-major 3x3 as R[col][row].
-std::array<Vec3, 3> Rotation(const Pose& pose)
+// The view's rotation, world from view: Ry(yaw) * Rx(pitch). Column c is the view's axis c in world space.
+Matrix4x4 WorldFromViewRotation(const Pose& pose)
 {
     const float y = pose.YawDeg * std::numbers::pi_v<float> / 180.0f;
     const float p = pose.PitchDeg * std::numbers::pi_v<float> / 180.0f;
     const float cy = std::cos(y), sy = std::sin(y), cp = std::cos(p), sp = std::sin(p);
-    // Ry(yaw) * Rx(pitch), by columns.
-    return {Vec3{cy, 0.0f, -sy}, Vec3{sy * sp, cp, cy * sp}, Vec3{sy * cp, -sp, cy * cp}};
+    Matrix4x4 r = Matrix4x4::Identity();
+    r[0] = glm::vec4(cy, 0.0f, -sy, 0.0f);
+    r[1] = glm::vec4(sy * sp, cp, cy * sp, 0.0f);
+    r[2] = glm::vec4(sy * cp, -sp, cy * cp, 0.0f);
+    return r;
 }
 
 // The fragment's place: the camera plus Distance along view -Z.
-Vec3 Target(const Pose& pose)
+Vector3 Target(const Pose& pose)
 {
-    const auto r = Rotation(pose);
-    Vec3 out{};
-    for (int i = 0; i < 3; ++i)
-        out[i] = pose.Camera[i] - r[2][i] * pose.Distance;
-    return out;
+    const Matrix4x4 r = WorldFromViewRotation(pose);
+    return pose.Camera - Vector3(r[2].x, r[2].y, r[2].z) * pose.Distance;
 }
 
 // A 1x1 view looking at the target through its centre. The projection is an infinite reversed-Z
@@ -95,112 +100,49 @@ Vec3 Target(const Pose& pose)
 ViewParamsUBO View(const Pose& pose)
 {
     ViewParamsUBO v{};
-    const auto r = Rotation(pose);
-    // view = [R^T | -R^T * camera], column-major.
-    float view[16] = {};
-    for (int c = 0; c < 3; ++c)
+    // invView = [R | camera]; view = [R^T | -R^T * camera].
+    Matrix4x4 invView = WorldFromViewRotation(pose);
+    invView[3] = glm::vec4(pose.Camera.x, pose.Camera.y, pose.Camera.z, 1.0f);
+    Matrix4x4 view = Matrix4x4::Identity();
+    for (int column = 0; column < 3; ++column)
         for (int row = 0; row < 3; ++row)
-            view[c * 4 + row] = r[row][c];
+            view[column][row] = invView[row][column];
     for (int row = 0; row < 3; ++row)
-    {
-        float t = 0;
-        for (int k = 0; k < 3; ++k)
-            t -= r[row][k] * pose.Camera[k];
-        view[12 + row] = t;
-    }
-    view[15] = 1;
-    std::memcpy(v.ge_view, view, sizeof(view));
-    // invView = [R | camera].
-    float invView[16] = {};
-    for (int c = 0; c < 3; ++c)
-        for (int row = 0; row < 3; ++row)
-            invView[c * 4 + row] = r[c][row];
-    for (int row = 0; row < 3; ++row)
-        invView[12 + row] = pose.Camera[row];
-    invView[15] = 1;
-    std::memcpy(v.ge_invView, invView, sizeof(invView));
+        view[3][row] = -(invView[row].x * pose.Camera.x + invView[row].y * pose.Camera.y +
+                         invView[row].z * pose.Camera.z);
+    std::memcpy(v.ge_viewRel, view.Data(), sizeof(v.ge_viewRel));
+    std::memcpy(v.ge_invViewRel, invView.Data(), sizeof(v.ge_invViewRel));
     // P rows: [s 0 0 0], [0 s 0 0], [0 0 0 n], [0 0 -1 0]; its inverse rows:
     // [1/s 0 0 0], [0 1/s 0 0], [0 0 0 -1], [0 0 1/n 0].
     const float s = 1.0f;
-    float proj[16] = {}, invProj[16] = {};
-    proj[0] = s;
-    proj[5] = s;
-    proj[14] = kNear;
-    proj[11] = -1.0f;
-    invProj[0] = 1.0f / s;
-    invProj[5] = 1.0f / s;
-    invProj[14] = -1.0f;
-    invProj[11] = 1.0f / kNear;
-    std::memcpy(v.ge_proj, proj, sizeof(proj));
-    std::memcpy(v.ge_invProj, invProj, sizeof(invProj));
-    const auto depthTerms = GameEngine::Engine::Renderer::ProjectionDepthTerms::Of(
-        GameEngine::Mathematics::Matrix4x4::FromColumnMajor(proj));
+    Matrix4x4 proj(glm::mat4(0.0f));
+    proj[0][0] = s;
+    proj[1][1] = s;
+    proj[3][2] = kNear;
+    proj[2][3] = -1.0f;
+    Matrix4x4 invProj(glm::mat4(0.0f));
+    invProj[0][0] = 1.0f / s;
+    invProj[1][1] = 1.0f / s;
+    invProj[3][2] = -1.0f;
+    invProj[2][3] = 1.0f / kNear;
+    std::memcpy(v.ge_proj, proj.Data(), sizeof(v.ge_proj));
+    std::memcpy(v.ge_invProj, invProj.Data(), sizeof(v.ge_invProj));
+    const auto depthTerms = GameEngine::Engine::Renderer::ProjectionDepthTerms::Of(proj);
     v.ge_depthTerms[0] = depthTerms.M22;
     v.ge_depthTerms[1] = depthTerms.M32;
     v.ge_depthTerms[2] = depthTerms.M23;
     v.ge_depthTerms[3] = depthTerms.M33;
     v.ge_viewRanges[0] = kNear;
     v.ge_viewRanges[1] = kFar;
-    for (int i = 0; i < 3; ++i)
-        v.ge_cameraPosWS[i] = pose.Camera[i];
-    v.ge_cameraPosWS[3] = 1;
+    // The view is in sector (0,0,0): the relative frame holds the world values.
+    v.ge_cameraPosRel[0] = pose.Camera.x;
+    v.ge_cameraPosRel[1] = pose.Camera.y;
+    v.ge_cameraPosRel[2] = pose.Camera.z;
+    v.ge_cameraPosRel[3] = 1;
+    v.ge_renderOrigin[3] = 1024.0f;
     for (float& f : v.ge_screenSize)
         f = 1.0f;
     return v;
-}
-
-using Mat4 = std::array<float, 16>; // column-major
-
-Mat4 Multiply(const float* a, const float* b)
-{
-    Mat4 out{};
-    for (int c = 0; c < 4; ++c)
-        for (int r = 0; r < 4; ++r)
-            for (int k = 0; k < 4; ++k)
-                out[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
-    return out;
-}
-
-// General 4x4 inverse by cofactors (column-major in and out).
-Mat4 Inverse(const Mat4& m)
-{
-    Mat4 inv{};
-    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] +
-             m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
-    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] -
-             m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
-    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] +
-             m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
-    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] -
-              m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
-    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] -
-             m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
-    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] +
-             m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
-    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] -
-             m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
-    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] +
-              m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
-    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] +
-             m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
-    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] -
-             m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
-    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] +
-              m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
-    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] -
-              m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
-    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] -
-             m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
-    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] +
-             m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
-    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] -
-              m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
-    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] +
-              m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
-    const double det = double(m[0]) * inv[0] + double(m[1]) * inv[4] + double(m[2]) * inv[8] + double(m[3]) * inv[12];
-    for (float& f : inv)
-        f = float(f / det);
-    return inv;
 }
 
 // The volumetric fog's parameter block (volumetric_fog_params_fields.glsl, std140).
@@ -215,11 +157,6 @@ struct VolumetricFogParams
     float albedoDensity[4];
     float emissionAnisotropy[4];
     float heightParams[4];
-    float localVolumeCenterShape[4];
-    float localVolumeAxisXHalfExtent[4];
-    float localVolumeAxisYHalfExtent[4];
-    float localVolumeAxisZHalfExtent[4];
-    float localVolumeParams[4];
     float noiseParams[4];
     float noiseVelocityTime[4];
     float noiseChannelWeights[4];
@@ -230,8 +167,10 @@ struct VolumetricFogParams
     float fogExtraParams[4];
     float prevViewProj[16];
     float prevCameraPos[4];
+    float noiseOriginPhase[4];
+    float iblUp[4];
 };
-static_assert(sizeof(VolumetricFogParams) == 528, "VolumetricFogParams must match volumetric_fog_params_fields.glsl");
+static_assert(sizeof(VolumetricFogParams) == 480, "VolumetricFogParams must match volumetric_fog_params_fields.glsl");
 
 constexpr uint32_t kGridW = 8, kGridH = 6, kGridSlices = 16;
 // The depth the composite reads its taps from: fine enough that its five taps fall in five texels.
@@ -243,16 +182,18 @@ VolumetricFogParams BaseVolumetricFog(const Pose& pose)
 {
     VolumetricFogParams f{};
     const ViewParamsUBO v = View(pose);
-    const Mat4 viewProj = Multiply(v.ge_proj, v.ge_view);
-    const Mat4 invViewProj = Inverse(viewProj);
-    std::memcpy(f.invViewProj, invViewProj.data(), sizeof(f.invViewProj));
-    std::memcpy(f.view, v.ge_view, sizeof(f.view));
-    for (int i = 0; i < 3; ++i)
-        f.cameraPos[i] = pose.Camera[i];
+    const Matrix4x4 viewProj = Matrix4x4::FromColumnMajor(v.ge_proj) * Matrix4x4::FromColumnMajor(v.ge_viewRel);
+    const Matrix4x4 invViewProj = GameEngine::Mathematics::Inverse(viewProj);
+    std::memcpy(f.invViewProj, invViewProj.Data(), sizeof(f.invViewProj));
+    std::memcpy(f.view, v.ge_viewRel, sizeof(f.view));
+    f.cameraPos[0] = pose.Camera.x;
+    f.cameraPos[1] = pose.Camera.y;
+    f.cameraPos[2] = pose.Camera.z;
     f.cameraPos[3] = 1;
-    const float sun[3] = {0.3f, 0.8f, -0.52f};
-    for (int i = 0; i < 3; ++i)
-        f.sunDirection[i] = sun[i];
+    const Vector3 sun(0.3f, 0.8f, -0.52f);
+    f.sunDirection[0] = sun.x;
+    f.sunDirection[1] = sun.y;
+    f.sunDirection[2] = sun.z;
     f.sunColor[0] = 2.0f;
     f.sunColor[1] = 1.8f;
     f.sunColor[2] = 1.5f;
@@ -270,13 +211,14 @@ VolumetricFogParams BaseVolumetricFog(const Pose& pose)
     f.heightParams[0] = 0.0f;   // base height
     f.heightParams[1] = 220.0f; // falloff
     f.heightParams[3] = 1.0f;   // global: continues past the volume
-    f.localVolumeParams[2] = 0.15f; // sky fade
     f.volumeParams[0] = 800.0f;
     f.volumeParams[1] = 2.0f;
     f.gridParams[0] = float(kGridW);
     f.gridParams[1] = float(kGridH);
     f.gridParams[2] = float(kGridSlices);
     f.fogExtraParams[0] = 0.75f; // composite depth bias
+    f.fogExtraParams[2] = 0.15f; // sky fade
+    f.iblUp[1] = 1.0f;           // the irradiance cube's sky along +Y, as on a flat planet
     return f;
 }
 
@@ -330,10 +272,11 @@ class FogForwardParity : public ::testing::Test
         m_Sampler = m_Device->CreateSampler(SamplerDesc::MaterialLinearClamp("HeightFogParity"));
         ASSERT_TRUE(m_Sampler.IsValid());
         BufferDesc bd{};
-        bd.size = 512;
+        bd.size = sizeof(ViewParamsUBO);
         bd.usage = static_cast<uint32_t>(BufferUsage::Uniform);
         bd.memoryUsage = BufferMemoryUsage::Upload;
         m_ViewBuffer = m_Device->CreateBuffer(bd);
+        bd.size = sizeof(HeightFogParamsUBO);
         m_FogBuffer = m_Device->CreateBuffer(bd);
         bd.size = sizeof(VolumetricFogParams);
         m_VolumetricBuffer = m_Device->CreateBuffer(bd);
@@ -651,7 +594,7 @@ class FogForwardParity : public ::testing::Test
     Pixel Forward(const Pose& pose, const Pixel& color, float alpha, const std::string& probe)
     {
         SetView(pose);
-        const Vec3 at = Target(pose);
+        const Vector3 at = Target(pose);
         const float pc[8] = {color[0], color[1], color[2], alpha, at[0], at[1], at[2], 1.0f};
         std::vector<uint8_t> bytes(sizeof(pc));
         std::memcpy(bytes.data(), pc, sizeof(pc));
@@ -664,10 +607,10 @@ class FogForwardParity : public ::testing::Test
     Pixel SeenThrough(const Pose& pose, const Pixel& behindColor, float behindDistance)
     {
         SetView(pose);
-        const Vec3 at = Target(pose);
+        const Vector3 at = Target(pose);
         Pose behindPose = pose;
         behindPose.Distance = behindDistance;
-        const Vec3 behind = Target(behindPose);
+        const Vector3 behind = Target(behindPose);
         const float pc[12] = {behindColor[0], behindColor[1], behindColor[2], 1.0f, at[0],     at[1],
                               at[2],          1.0f,           behind[0],      behind[1], behind[2], 1.0f};
         std::vector<uint8_t> bytes(sizeof(pc));
@@ -759,7 +702,7 @@ class FogForwardParity : public ::testing::Test
 
     static std::string Describe(const Pose& pose)
     {
-        return "camera height " + std::to_string(pose.Camera[1]) + ", yaw " + std::to_string(pose.YawDeg) +
+        return "camera height " + std::to_string(pose.Camera.y) + ", yaw " + std::to_string(pose.YawDeg) +
                ", pitch " + std::to_string(pose.PitchDeg) + ", distance " + std::to_string(pose.Distance);
     }
 
@@ -938,6 +881,17 @@ TEST_F(FogForwardParity, VolumetricFogAgreesWithTheCompositeInsideAndPastTheVolu
 TEST_F(FogForwardParity, VolumetricFogLitByIrradiancePastTheVolumeAgreesWithTheComposite)
 {
     CheckVolumetricParity("volumetric with IBL", [](VolumetricFogParams& fog) { fog.densityParams[3] = 1.0f; });
+}
+
+// Away from a planet's pole the cube's sky is along the bake eye's up, not +Y: both sides read it there.
+TEST_F(FogForwardParity, VolumetricFogLitByIrradianceAlongATiltedUpAgreesWithTheComposite)
+{
+    CheckVolumetricParity("volumetric with IBL along a tilted up", [](VolumetricFogParams& fog) {
+        fog.densityParams[3] = 1.0f;
+        fog.iblUp[0] = 0.6f;
+        fog.iblUp[1] = 0.0f;
+        fog.iblUp[2] = 0.8f;
+    });
 }
 
 TEST_F(FogForwardParity, LocalVolumetricFogStopsAtTheVolumeAsTheCompositeDoes)

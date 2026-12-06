@@ -1,9 +1,14 @@
 #include <gtest/gtest.h>
 
 #include "DebugServer/SceneDegradedReport.h"
+#include "ECS/WorldTestAccess.h"
 #include "EditorChangeNotifications.h"
+#include "LogCapture.h"
+#include "SceneBackupTestFolders.h"
+#include "Scene/SceneBackupRecovery.h"
 #include "Scene/SceneDocumentManager.h"
 #include "Scene/SceneEditorController.h"
+#include "Types/PathUtils.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -170,9 +175,18 @@ class SceneLoadFailureTests : public ::testing::Test
         ASSERT_TRUE(fs::is_directory(m_Dir));
     }
 
+    // Removes the scratch folder and the backups that autosave keeps for its scenes in the editor folder.
     void TearDown() override
     {
         std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(m_Dir, ec); !ec && it != fs::recursive_directory_iterator();
+             it.increment(ec))
+        {
+            if (it->path().extension() == ".scene")
+                fs::remove_all(Editor::SceneBackupFolderFor(it->path()), ec);
+        }
+        ec.clear();
+        SceneBackupTests::RemoveBackupFoldersOfScratch(m_Dir);
         fs::remove_all(m_Dir, ec);
     }
 
@@ -195,7 +209,7 @@ class SceneLoadFailureTests : public ::testing::Test
         const fs::path crate = WriteScene("crate.prefab", "[prefab version=1]\n[entity id=\"root\"]\n");
         const std::string text = "[scene name=\"PartialLoad\" version=1]\n"
                                  "[resource id=\"bp\" path=\"" +
-                                 crate.generic_string() +
+                                 PathToUtf8(crate) +
                                  "\"]\n"
                                  "\n"
                                  "[entity id=\"good_one\"]\n"
@@ -275,6 +289,43 @@ TEST_F(SceneLoadFailureTests, FailureAfterClearLeavesNoScenePathAndRecordsWhy)
 
     EXPECT_FALSE(doc.GetScenePath().has_value())
         << "the outgoing scene is gone from the world; the document must stop naming it";
+}
+
+// A replace open refused by the entity-room pre-check clears the world and creates nothing.
+// The logged error reports an empty world (not a partial load) and omits a :0 line number.
+TEST_F(SceneLoadFailureTests, EntityLimitRefusalLogsEmptyClearedWorldWithoutZeroLine)
+{
+    const fs::path tooBig = WriteScene("too_big.scene",
+                                       "[scene name=\"TooBig\" version=1]\n"
+                                       "[entity id=\"a\"]\n"
+                                       "[entity id=\"b\"]\n"
+                                       "[entity id=\"c\"]\n");
+
+    World world;
+    ECS::WorldTestAccess::SetEntityLimit(world, 2u);
+    Editor::SceneDocumentManager doc;
+    doc.SetWorld(&world);
+
+    std::vector<std::string> errors;
+    {
+        const TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+        ASSERT_FALSE(doc.OpenSceneReplace(tooBig));
+    }
+
+    ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
+    EXPECT_TRUE(doc.GetLastLoadFailure()->WorldCleared);
+    EXPECT_EQ(doc.GetLastLoadFailure()->EntitiesInWorld, 0u);
+    EXPECT_EQ(doc.GetLastLoadFailure()->ErrorLine, 0);
+    EXPECT_EQ(world.GetEntityCount(), 0u);
+
+    const std::string line = TestLog::FirstLineContaining(errors, "SceneDocument:");
+    ASSERT_FALSE(line.empty()) << "RecordLoadFailure must log an error line";
+    EXPECT_NE(line.find("The world was cleared and is empty."), std::string::npos) << line;
+    EXPECT_EQ(line.find("partial load"), std::string::npos) << line;
+    EXPECT_EQ(line.find(PathToUtf8(tooBig) + ":0"), std::string::npos) << line;
+    EXPECT_EQ(line.find(":0:"), std::string::npos) << line;
+    EXPECT_NE(line.find("failed to load at " + PathToUtf8(tooBig) + ": "), std::string::npos) << line;
+    EXPECT_NE(line.find("3 entities"), std::string::npos) << line;
 }
 
 // The consequence that costs data. With the stale path still in place, one
@@ -543,8 +594,8 @@ TEST_F(SceneLoadFailureTests, AutosaveDoesNotBackUpADocumentThatWouldLoseData)
     ASSERT_GT(degraded->DroppedCount(), 0u) << "this corpus must model real loss, not preservation";
 
     doc.MarkDirty();
-    EXPECT_FALSE(doc.SaveBackupCopy()) << "an unattended backup must not write a stripped scene";
-    EXPECT_FALSE(fs::exists(m_Dir / "degraded_drop.backup.scene"));
+    EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Skipped) << "an unattended backup must not write a stripped scene";
+    EXPECT_FALSE(fs::exists(Editor::SceneBackupPathFor(scene)));
 }
 
 namespace
@@ -626,11 +677,11 @@ TEST_F(SceneLoadFailureTests, AutosaveBacksUpOnceTheDroppedRowsEntityIsGone)
     doc.SetWorld(&world);
     const Scene::SceneDegradation::Skip skip = OpenTheDroppedRow(doc, scene);
     doc.MarkDirty();
-    ASSERT_FALSE(doc.SaveBackupCopy()) << "precondition: a backup would drop the row's text";
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Skipped) << "precondition: a backup would drop the row's text";
 
     world.DestroyEntityImmediatePreserveHandle(skip.entityHandle);
 
-    EXPECT_TRUE(doc.SaveBackupCopy());
+    EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
 }
 
 // A missing asset is the commonest partial load, and it opens without a degraded record: the
@@ -1241,7 +1292,7 @@ TEST_F(SceneLoadFailureTests, FailedOpenShowsTheLoaderErrorAndSaysThePreviousSce
     // The cause first, where it is second, what is on screen last.
     const std::size_t cause = shown.find(failure->Message);
     ASSERT_GT(failure->ErrorLine, 0);
-    const std::string where = failure->ErrorFile.filename().string() + ":" + std::to_string(failure->ErrorLine);
+    const std::string where = PathToUtf8(failure->ErrorFile.filename()) + ":" + std::to_string(failure->ErrorLine);
     const std::size_t location = shown.find(where);
     const std::string state = "dupes.scene did not load. kept.scene stays open.";
     const std::size_t stateAt = shown.find(state);
@@ -1390,3 +1441,29 @@ TEST_F(SceneLoadFailureTests, ALaterOpenTakesTheFailureNoticeDown)
     EXPECT_TRUE(VisibleModalMessage(root).empty());
 }
 } // namespace
+
+TEST_F(SceneLoadFailureTests, AdditiveLoadOwnsItsSceneRevisionAcrossSave)
+{
+    const auto file = WriteScene("added.scene", kLoadsCleanly);
+    World world;
+    Editor::EditorChangeNotifications notifications;
+    Editor::UndoRedoService undo;
+    Editor::SceneDocumentManager document;
+    document.SetWorld(&world);
+    document.SetUndoRedoService(&undo);
+    document.SetChangeNotifications(&notifications);
+    document.MarkClean();
+    ASSERT_TRUE(document.LoadSceneAdditive(file));
+    EXPECT_TRUE(document.IsDirty());
+    ASSERT_TRUE(undo.CanUndo());
+    const auto addedCount = world.GetEntityCount();
+    undo.Undo();
+    EXPECT_FALSE(document.IsDirty());
+    EXPECT_LT(world.GetEntityCount(), addedCount);
+    undo.Redo();
+    document.MarkClean();
+    undo.Undo();
+    EXPECT_TRUE(document.IsDirty());
+    undo.Redo();
+    EXPECT_FALSE(document.IsDirty());
+}

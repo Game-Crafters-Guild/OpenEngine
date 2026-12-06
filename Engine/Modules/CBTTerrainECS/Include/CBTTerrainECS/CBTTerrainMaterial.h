@@ -1,8 +1,16 @@
 #pragma once
 
 #include "AssetCore/GUID.h"
+#include "Engine/Rendering/PipelineVariantCache.h" // VariantServeUnit is a nested type
+#include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
+
+namespace GameEngine::Engine::Renderer
+{
+class Material;
+class RenderServices;
+} // namespace GameEngine::Engine::Renderer
 
 namespace GameEngine::CBTTerrainECS
 {
@@ -25,5 +33,11 @@ MaterialDocument BuildCBTTerrainMaterialDocument();
 
 /// The pass keywords the feature registers with: lit Forward+ with shadows and IBL.
 Rendering::MaterialKeyword CBTTerrainMaterialKeywords();
+
+/// The camera prepass head of the terrain draw: the material's depth variant with no fragment stage,
+/// culled with the renderer's front face, as the color draw is. Null while the variant compiles.
+const Engine::Renderer::PipelineVariantCache::VariantServeUnit* FindOrRequestCBTPrepassHead(
+    Engine::Renderer::RenderServices& rs, const Engine::Renderer::Material& material,
+    Rendering::VertexAttributeFlags vertexFlags, Rendering::MaterialKeyword headKeywords);
 
 } // namespace GameEngine::CBTTerrainECS

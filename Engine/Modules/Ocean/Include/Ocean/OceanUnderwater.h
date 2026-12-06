@@ -78,7 +78,7 @@ bool IsUnderwaterPortalInView(const OceanUnderwaterPortalData& data, const Mathe
 // (reusing the surface DepthFogDensity from below), and paints a bright meniscus
 // band along the screen-space waterline.
 //
-// Mirrors OceanSceneGrab/VolumetricFog composite: a render-graph copy of the
+// Mirrors the SceneColorGrab/VolumetricFog composite: a render-graph copy of the
 // scene colour, then a fullscreen draw reading that copy + scene depth and
 // writing back into SceneColor. The pipeline (a runtime-compiled vs+fs program,
 // like the FFT compute) is feature-owned; the per-frame params live in the

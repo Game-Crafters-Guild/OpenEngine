@@ -41,8 +41,9 @@ LogChannel RegisterChannel(std::string_view name, LogLevel defaultLevel);
 /// True when a record of this level on this channel reaches the sinks. Lock-free: one byte load.
 bool Enabled(const LogChannel& channel, LogLevel level);
 
-/// Formats one record and queues it; a Critical record reaches the sinks before the call returns.
-/// `file` and `function` are the caller's literals; the record copies them before the call returns.
+/// Formats one record and queues it. A Critical record reaches the sinks before the call returns, after the records
+/// already queued; a sink's own Critical record from Write or Flush is written at once. `file` and `function` are the
+/// caller's literals; the record copies them before the call returns.
 void Enqueue(const LogChannel& channel, LogLevel level, const char* file, int line, const char* function,
              std::string_view format, std::format_args args);
 

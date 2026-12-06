@@ -12,9 +12,9 @@ namespace JobSystem
 class WorkStealingThreadPool;
 }
 
-namespace GameEngine
+namespace GameEngine::FileSystem
 {
-class AssetIOService;
+class FileReadQueue;
 }
 
 namespace GameEngine::PageStreaming
@@ -30,8 +30,8 @@ struct HeightCookProgress;
 /// heightmap with one grid share it, and an edit of the heightmap re-keys it. A cook first removes
 /// the temporary stores of cooks that died (their writer is no longer running), then patches the
 /// asset's previous store when the edit kept its grid and encoding (HeightPageCooker), then removes
-/// the asset's stores under any other key. Blocking: call from a thread that is not a job-pool
-/// worker. One cook per asset at a time.
+/// the asset's stores under any other key. Blocking: call from a thread that is not a compute
+/// worker of the pool. One cook per asset at a time.
 class HeightStoreCache
 {
 public:
@@ -49,7 +49,7 @@ public:
     /// `samplesZ` (0 x 0 for a PNG, whose grid is its own). Cooks it when missing; `progress`, when
     /// set, follows the rows read (HeightCookProgress).
     Result Ensure(const GUID& asset, const std::filesystem::path& source, uint32 samplesX, uint32 samplesZ,
-                  JobSystem::WorkStealingThreadPool* pool, AssetIOService* io,
+                  JobSystem::WorkStealingThreadPool* pool, FileSystem::FileReadQueue* reads,
                   const std::atomic<bool>* cancel = nullptr, HeightCookProgress* progress = nullptr) const;
 
 private:

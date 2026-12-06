@@ -609,6 +609,32 @@ TEST(VulkanQueueRetireTracking, AliasedRolesRetireAgainstTheQueueTheyRunOn)
         << "deferred destroys never retire on a device with no dedicated compute/transfer family";
 }
 
+// A driver that reports a GPU reset as UINT64_MAX on every timeline must read as a device loss.
+// A drained queue must not, and neither must one past: a submit that is not published yet.
+TEST(VulkanQueueRetireTracking, CompletedValueFarPastTheSubmittedValueIsRecognized)
+{
+    std::array<QueueSubmitContext, kQueueRoleCount> storage;
+    BindContext(storage[0], 0xC0FFEE, kGraphicsTimelineId);
+    const ContextsByRole byRole = {&storage[0], &storage[0], &storage[0]};
+    SubmitTimes(storage[0], 5);
+
+    QueueTimelineCompletions drained;
+    drained.Add(SemaphoreHandle(kGraphicsTimelineId), 5);
+    EXPECT_FALSE(SampleQueueProgress(byRole, drained).CompletedIsImpossible());
+
+    QueueTimelineCompletions unpublishedSubmit;
+    unpublishedSubmit.Add(SemaphoreHandle(kGraphicsTimelineId), 6);
+    EXPECT_FALSE(SampleQueueProgress(byRole, unpublishedSubmit).CompletedIsImpossible());
+
+    QueueTimelineCompletions twoPast;
+    twoPast.Add(SemaphoreHandle(kGraphicsTimelineId), 7);
+    EXPECT_TRUE(SampleQueueProgress(byRole, twoPast).CompletedIsImpossible());
+
+    QueueTimelineCompletions reset;
+    reset.Add(SemaphoreHandle(kGraphicsTimelineId), UINT64_MAX);
+    EXPECT_TRUE(SampleQueueProgress(byRole, reset).CompletedIsImpossible());
+}
+
 // The mirror case, which needs no missing family at all: one COMPUTE|TRANSFER family serves both
 // roles, so they share a context — bound with the compute timeline, because compute binds first.
 // The transfer timeline is then the one nothing signals.
@@ -716,4 +742,18 @@ TEST(VulkanQueueRetireTracking, CompletionsIgnoreUnboundContextsAndUnknownTimeli
     EXPECT_EQ(progress.graphicsCompleted, 0ull);
     EXPECT_EQ(progress.graphicsSubmitted, 0ull);
     EXPECT_TRUE(progress.Retires({0, 0, 0}));
+}
+
+// A thread can submit and queue a destroy between the sweep's sample and its partition. That
+// entry's tag is two past the sampled submit count; the drained-queue rule must not free it.
+TEST(VulkanQueueRetireTracking, DrainedQueueDoesNotRetireAnEntryQueuedAfterTheSample)
+{
+    QueueTimelineProgress progress{};
+    progress.graphicsCompleted = 7;
+    progress.graphicsSubmitted = 7;
+
+    EXPECT_FALSE(progress.Retires({9, 0, 0})) << "an entry was freed while the submit made after the sample runs";
+    // Queued before the sample, for a submit that never came: the drained queue frees it.
+    EXPECT_TRUE(progress.Retires({8, 0, 0}));
+    EXPECT_TRUE(progress.Retires({7, 0, 0}));
 }

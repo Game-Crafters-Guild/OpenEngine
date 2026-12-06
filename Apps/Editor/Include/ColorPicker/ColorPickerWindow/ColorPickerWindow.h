@@ -43,6 +43,8 @@ class ColorPickerWindow final
         // its manager to no router while it answers true and real OS input
         // reaches the dialog's UI through nothing.
         std::function<bool()> isUiReplayActive;
+        // When false, the picker window shows without taking the keyboard focus (WindowDesc::FocusOnShow).
+        bool focusOnShow = true;
     };
 
     // Create a native OS window that contains only the ColorPicker UI (picker + Apply/Cancel),

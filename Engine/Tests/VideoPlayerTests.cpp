@@ -36,6 +36,12 @@ std::filesystem::path StagedSampleVideo()
 {
     return TestPaths::StagedRoot() / "Apps" / "Editor" / "Assets" / "Sample" / "logo.mp4";
 }
+
+// 128 x 96 at 60 fps, 5 s, keyframes every 2 s: decode cost stays small next to pacing.
+std::filesystem::path StagedPacingVideo()
+{
+    return TestPaths::StagedRoot() / "Engine" / "Tests" / "Fixtures" / "Video" / "playback-pacing.mp4";
+}
 } // namespace
 
 class VideoPlayerTest : public ::testing::Test
@@ -136,7 +142,7 @@ TEST_F(VideoPlayerTest, PausedPlaybackPublishesNothing)
 // decode throughput. Both windows fit before its five-second end at 4x speed.
 TEST_F(VideoPlayerTest, PlaybackSpeedScalesPublicationInRealTime)
 {
-    LoadVideo(TestPaths::StagedRoot() / "Engine/Tests/Fixtures/Video/playback-pacing.mp4");
+    LoadVideo(StagedPacingVideo());
     if (IsSkipped() || HasFatalFailure()) return;
 
     ASSERT_EQ(m_Player.GetWidth(), 128);
@@ -200,11 +206,12 @@ TEST_F(VideoPlayerTest, DestructionWhilePlayingIsSafe)
     SUCCEED();
 }
 
-// Looping restarts from the source's video stream, and playback keeps advancing
-// across the wrap. Driven at high speed so the wrap happens inside the window.
+// Looping restarts from the start of the stream, and playback keeps advancing
+// across the wrap. Driven at 2x so the wrap happens inside the window; the small
+// fixture keeps the pre-roll of the tail seek short.
 TEST_F(VideoPlayerTest, LoopingRestartsAndKeepsPublishing)
 {
-    LoadVideo();
+    LoadVideo(StagedPacingVideo());
     if (IsSkipped() || HasFatalFailure()) return;
 
     const float duration = m_Player.GetDuration();
@@ -215,7 +222,8 @@ TEST_F(VideoPlayerTest, LoopingRestartsAndKeepsPublishing)
     constexpr float kWrapSpeed = 2.0f;
     m_Player.SetLoop(true);
     m_Player.SetPlaybackSpeed(kWrapSpeed);
-    m_Player.Seek((std::max)(0.0f, duration - kTailSeconds));
+    const float seekSeconds = (std::max)(0.0f, duration - kTailSeconds);
+    m_Player.Seek(seekSeconds);
     m_Player.Play();
     ASSERT_TRUE(m_Player.WaitForFrame(kFirstFrameTimeoutSeconds));
 
@@ -224,6 +232,25 @@ TEST_F(VideoPlayerTest, LoopingRestartsAndKeepsPublishing)
     EXPECT_GT(m_Player.GetPublishedFrameCount(), before)
         << "publication stopped at the loop point";
     EXPECT_TRUE(m_Player.IsPlaying()) << "a looping source stopped playing at the end";
+
+    // A frame from after the restart lies one tail or more below the seek target; the
+    // seek keeps one frame before the target, so no tail frame does. Each wake is a
+    // publication, and the first-frame limit bounds the whole wait.
+    const float restartedBelowSeconds = seekSeconds - kTailSeconds;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<float>(kFirstFrameTimeoutSeconds));
+    float position = m_Player.GetCurrentTime();
+    while ((position <= 0.0f || position >= restartedBelowSeconds) &&
+           std::chrono::steady_clock::now() < deadline)
+    {
+        m_Player.AcquireFramePointer();
+        const std::chrono::duration<float> remaining = deadline - std::chrono::steady_clock::now();
+        m_Player.WaitForFrame(remaining.count());
+        position = m_Player.GetCurrentTime();
+    }
+    EXPECT_GT(position, 0.0f) << "no frame after the restart was published";
+    EXPECT_LT(position, restartedBelowSeconds) << "playback did not restart from the start";
 }
 
 // Acquiring is what consumes a frame; a caller that never acquires must still see

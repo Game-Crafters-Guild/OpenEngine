@@ -37,7 +37,24 @@ REPORTED = ["shared_helper_names"]
 
 kClassDefinition = re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(?:class|struct)\s+(?:alignas\s*\([^)]*\)\s*)?(?:\w+\s+)?(\w+)\s*(?::[^;{]*)?\{?\s*$|^\s*(?:class|struct)\s+(\w+)\s*(?::[^;{]*)?\{")
 kEnumDefinition = re.compile(r"^\s*enum\s+(?:class\s+)?(\w+)")
-kFunctionHead = re.compile(r"^\s*(?:\[\[nodiscard\]\]\s*)?(?:template\s*<[^>]*>\s*)?(?:static\s+|inline\s+|constexpr\s+|extern\s+|virtual\s+|explicit\s+)*(?:[\w:<>,\s\*&]+?)\s+([\w:~]+)\s*\(([^;{]*)\)\s*(?:const)?\s*(?:noexcept(?:\([^)]*\))?)?\s*(?:override)?\s*(?:->\s*[\w:<>]+)?\s*(\{|;)?\s*$")
+# After the `)` each optional part takes the whitespace before it and the ending takes the whitespace after it, so a run of spaces
+# before a line end the head cannot take (a macro's `\`, a `= delete;`) is split one way only. With a bare `\s*` between each pair
+# of optional parts, the matcher would try every split of the run among them before it fails.
+kFunctionHeadStart = r"^\s*(?:\[\[nodiscard\]\]\s*)?(?:template\s*<[^>]*>\s*)?(?:static\s+|inline\s+|constexpr\s+|extern\s+|virtual\s+|explicit\s+)*"
+kFunctionHeadEnd = r"\s*\(([^;{]*)\)(?:\s*const)?(?:\s*noexcept(?:\([^)]*\))?)?(?:\s*override)?(?:\s*->\s*[\w:<>]+)?\s*(?:(?P<ending>\{|;)\s*)?$"
+kFunctionHead = re.compile(kFunctionHeadStart + r"(?:[\w:<>,\s\*&]+?)\s+(?P<name>[\w:~]+)" + kFunctionHeadEnd)
+# The same head with an operator's name through its symbol (`Foo::operator==`, `operator<<`, `Foo::operator new[]`); `operator()`
+# reads its `()` as its parameters. The return type refuses the word `operator`, so a conversion operator's type is never a name.
+# The refusal runs at each character of the return type, so `_function_head` tries this head only on a line that holds the word.
+kOperatorFunctionHead = re.compile(kFunctionHeadStart + r"(?:(?!\boperator\b)[\w:<>,\s\*&])+?\s+(?P<name>(?:\w+::)*operator(?:\s*(?:\[\]|[-+*/%^&|~!=<>,]+)|\s+(?:new|delete)(?:\s*\[\])?)|[\w:~]+)" + kFunctionHeadEnd)
+# A constructor or destructor head has no return type: Foo::Foo(, Outer::Foo::~Foo(, Foo<T>::Foo(.
+kConstructorHead = re.compile(r"^\s*(?P<name>(?:\w+::)*(?P<owner>\w+)(?:<[^>]*>)?::~?(?P=owner))\s*\(([^;{]*)\)\s*(?:noexcept(?:\([^)]*\))?)?\s*(?P<ending>\{|;)?\s*$")
+# A conversion operator's head has no return type either: Foo::operator bool(, Foo<T>::operator const T&(.
+# The words of the type it converts to are taken one at a time with the whitespace between them, so a run of spaces has one split.
+kConversionHead = re.compile(r"^\s*(?:template\s*<[^>]*>\s*)?(?:inline\s+)?(?P<name>(?:\w+(?:<[^>]*>)?::)*operator)\s+[\w:<>\*&]+(?:\s+[\w:<>\*&]+)*\s*\(\s*\)(?:\s*const)?(?:\s*noexcept(?:\([^)]*\))?)?\s*(?:(?P<ending>\{|;)\s*)?$")
+# An initializer line that ends with the body after its last initializer: `: Base(value) {}`, `: m_Value{0} {`, `: Base(value) { }`.
+# A `{` after anything else opens a brace initializer (`, m_Count{}`, `: m_Table{`) or a lambda (`[this] {`), not the body.
+kBodyAfterInitializer = re.compile(r"[)}]\s*\{\s*\}?\s*$")
 kControlWords = {"if", "for", "while", "switch", "return", "else", "do", "catch", "sizeof", "static_assert", "alignas", "decltype", "define", "namespace", "using", "typedef", "delete", "new", "throw", "co_return"}
 kVerbName = re.compile(r"^(Compute|Build|Resolve|Apply|Collect|Make|Create|Get|Set|Find|Load|Save|Parse|Format|Write|Read|Convert|Draw|Emit|Pick|Place|Snap|Rename|Replace|Restore|Register|Scan|Sync|Update|Validate|Derive|Project|Extract|Merge|Split|Fit|Clamp|Pack|Unpack|Encode|Decode|Hash|Measure|Refresh|Run|Launch|Open|Close|Query|Sample|Seed|Spawn|Tick|Step|Walk|Trim|Strip|Ensure|Attach|Detach|Mount|Patch|Record|Capture|Tokenize|Classify|Quantize|Layout|Describe|Prepare|Install|Bind|Resize|Flush|Reset|Clear|Begin|End|Insert|Remove|Append|Try|Is|Has|Can|Should|Select|Choose|Compare|Count|Copy|Move|Fill|Generate|Dump|Print|Report|Warm|Prewarm|Schedule|Dispatch|Submit|Upload|Download|Fetch|Serialize|Deserialize|Export|Import|Compile|Link|Stage|Promote|Adopt|Inherit|Heal|Detect|Surface)[A-Z]")
 kOwnerSuffix = re.compile(r"(Service|System|Controller|Manager|Panel|Inspector|Registry|Cache|Builder|Loader|Writer|Reader|Handler|Tracker|Provider|Tests?|Model|View|State|Policy|Queue|Pool|Ring|Context|Collector|Gate|Runner|Surfacer|Launcher|Watchdog|Bridge|Session|Store|Table|Map|Set|Query|Command|Dialog|Rules?|Spec|Desc|Info|Options|Settings|Plan|Ops)$")
@@ -56,9 +73,9 @@ kCommonNames = {"main", "WinMain", "DllMain", "operator", "Register", "Initializ
 
 
 def _function_head(code_lines, index):
-    """Returns the kFunctionHead match for the head that starts at code_lines[index] and the index of the head's last line. A head
-    whose parentheses do not close on its first line continues on the next lines until they close; a `;` or `{` before they close
-    ends the search with no match."""
+    """Returns the function, constructor or conversion operator head match for the head that starts at code_lines[index] and the index of the head's
+    last line. A head whose parentheses do not close on its first line continues on the next lines until they close; a `;` or `{`
+    before they close ends the search with no match."""
     code = code_lines[index][1]
     last = index
     while code.count("(") > code.count(")"):
@@ -66,7 +83,27 @@ def _function_head(code_lines, index):
             return None, index
         last += 1
         code += " " + code_lines[last][1].strip()
-    return kFunctionHead.match(code), last
+    if "operator" in code:
+        return kOperatorFunctionHead.match(code) or kConstructorHead.match(code) or kConversionHead.match(code), last
+    return kFunctionHead.match(code) or kConstructorHead.match(code), last
+
+
+def _initializer_list_end(code_lines, index):
+    """Returns the index of the last line of the initializer list that starts on the line after the head at code_lines[index] (the
+    lines from `: Base(value)` to the line before the body's `{`), or index when no list follows."""
+    last = index
+    for position in range(index + 1, len(code_lines)):
+        stripped = code_lines[position][1].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{"):
+            return last
+        if ";" in stripped or (last == index and not stripped.startswith(":")):
+            return index
+        if kBodyAfterInitializer.search(stripped):
+            return position
+        last = position
+    return index
 
 
 def _opens_body_on_next_line(code_lines, index):
@@ -105,7 +142,13 @@ def _analyze(code_lines):
     classes, functions, enums = [], [], 0
     defines_member = False
     depth = 0
+    # The depths of the classes whose `{` has been read.
     class_stack = []
+    # The depth of a class head whose `{` has not been read yet (Allman, a base list over lines), or None. It is one head, not a
+    # stack: a second head before a `{` (two heads in #if branches) takes its place.
+    pending_class = None
+    # The parentheses opened minus closed since the pending head, counted from its own line.
+    pending_parentheses = 0
     head_end = -1
     for index, (line_number, code, _) in enumerate(code_lines):
         stripped = code.strip()
@@ -115,18 +158,30 @@ def _analyze(code_lines):
         class_match = kClassDefinition.match(code) if ("class" in code or "struct" in code) else None
         if class_match and not stripped.endswith(";"):
             classes.append((class_match.group(1) or class_match.group(2), line_number))
-            class_stack.append(depth)
+            pending_class = depth
+            pending_parentheses = 0
         if "enum" in code and kEnumDefinition.match(code) and not stripped.endswith(";"):
             enums += 1
         # A line inside a head that wraps belongs to that head and is not matched again.
         head, last = _function_head(code_lines, index) if "(" in code and index > head_end else (None, index)
+        in_class_constructor = False
         if head:
+            ending = head.group("ending")
+            if ending is None:
+                # The initializer list belongs to the constructor head, so its lines are not read as function heads.
+                list_end = _initializer_list_end(code_lines, last)
+                # An out-of-line constructor is always qualified, so a list after a head with no `::` belongs to a constructor
+                # inside its class, never a free function, also when its class is not on the stack.
+                in_class_constructor = list_end != last and "::" not in head.group("name")
+                last = list_end
+                ending = "{" if kBodyAfterInitializer.search(code_lines[last][1]) else None
             head_end = last
-        if head and not class_stack:
-            name = head.group(1)
+            if in_class_constructor:
+                head = None
+        if head and not class_stack and pending_class is None:
+            name = head.group("name")
             # An m_ name is a member initializer before an Allman constructor body, never a free function.
             if name.split("::")[-1] not in kControlWords and not name.startswith(("operator", "m_")):
-                ending = head.group(3)
                 has_body = ending == "{" or (ending is None and _opens_body_on_next_line(code_lines, last))
                 if "::" not in name:
                     functions.append((name, line_number, has_body, _body_text(code_lines, index) if has_body else None))
@@ -135,6 +190,18 @@ def _analyze(code_lines):
         depth += code.count("{") - code.count("}")
         if class_stack and depth <= class_stack[-1]:
             class_stack.pop()
+        if pending_class is not None:
+            pending_parentheses += code.count("(") - code.count(")")
+            # A `)` that closes a parenthesis opened before the head ends a macro call or argument list that only names the class.
+            # A depth above the head is its `{`. A `;` ends a declaration that names the class, and a depth below the head ends the
+            # scope it was named in.
+            if pending_parentheses < 0:
+                pending_class = None
+            elif depth > pending_class:
+                class_stack.append(pending_class)
+                pending_class = None
+            elif ";" in stripped or depth < pending_class:
+                pending_class = None
     return classes, functions, enums, defines_member
 
 

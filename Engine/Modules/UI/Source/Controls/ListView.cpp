@@ -1,7 +1,6 @@
 #include "UI/Controls/ListView.h"
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
-#include "Mathematics/Interpolation.h"
 #include "Platform/SystemMetrics.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/ScrollView.h"
@@ -216,43 +215,10 @@ void ListView::EnqueuePumpWork(UIManager& ui)
                                  VirtualizationCoordinator::Reason::DataChanged);
 }
 
-void ListView::AutoScrollDuringDrag(float mouseX, float mouseY)
+void ListView::AutoScrollDuringDrag(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed)
 {
-    if (!m_Scroll)
-        return;
-    UIElement* clip = m_Scroll->GetClipViewport();
-    if (!clip)
-        return;
-
-    const float vx = clip->GetLayoutX();
-    const float vy = clip->GetLayoutY();
-    const float vw = clip->GetLayoutWidth();
-    const float vh = clip->GetLayoutHeight();
-    if (!(vh > 0.0f) || !(vw > 0.0f))
-        return;
-    if (mouseX < vx || mouseX >= vx + vw || mouseY < vy || mouseY >= vy + vh)
-        return;
-
-    constexpr float kEdgePx = 28.0f;
-    constexpr float kMaxSpeedPxPerFrame = 18.0f;
-
-    const float distTop = mouseY - vy;
-    const float distBot = (vy + vh) - mouseY;
-
-    float dy = 0.0f;
-    if (distTop < kEdgePx)
-    {
-        const float t = Math::Clamp01((kEdgePx - distTop) / kEdgePx);
-        dy = -kMaxSpeedPxPerFrame * t;
-    }
-    else if (distBot < kEdgePx)
-    {
-        const float t = Math::Clamp01((kEdgePx - distBot) / kEdgePx);
-        dy = kMaxSpeedPxPerFrame * t;
-    }
-
-    if (dy != 0.0f)
-        m_Scroll->ScrollBy(0.0f, dy);
+    if (m_Scroll)
+        m_Scroll->ScrollTowardPointerNearEdge(pointer, elapsed);
 }
 
 bool ListView::AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const
@@ -489,6 +455,15 @@ void ListView::SetSelectedId(ListId id)
     m_DataDirty = true;
     // Selection is paint-only (background/text colors). No need to force a relayout.
     MarkDirty(VisualDirty);
+}
+
+void ListView::EndRowGesture()
+{
+    m_DragStartedThisGesture = false;
+    m_DragCandidate = false;
+    m_PendingCollapseToSingle = false;
+    m_PendingCollapseId = 0;
+    m_PendingRenameRequest = false;
 }
 
 void ListView::ClearHover()
@@ -808,15 +783,14 @@ void ListView::EnsureCellPoolSize(int desired)
             m_PendingCollapseId = 0;
             e.Stop(); });
 
+        // A cancelled press ends with no rename, no collapse of the selection and no drag.
+        cellRaw->RegisterEventHandler(kEventMouseCancel, [this](UIEvent&) { EndRowGesture(); });
+
         cellRaw->RegisterEventHandler(kEventMouseUp, [this, slotIndex](UIEvent& e)
                                       {
             if (m_DragStartedThisGesture)
             {
-                m_DragStartedThisGesture = false;
-                m_DragCandidate = false;
-                m_PendingCollapseToSingle = false;
-                m_PendingCollapseId = 0;
-                m_PendingRenameRequest = false;
+                EndRowGesture();
                 e.Stop();
                 return;
             }
@@ -928,10 +902,11 @@ void ListView::DestroyTailSlot()
 {
     if (m_CellPool.empty())
         return;
-    CellSlot& slot = m_CellPool.back();
-    if (m_Content && slot.cell)
-        (void)m_Content->TakeChild(slot.cell);
+    UIElement* const cell = m_CellPool.back().cell;
     m_CellPool.pop_back();
+    // RemoveChild announces the detach before the cell dies.
+    if (m_Content && cell)
+        m_Content->RemoveChild(cell);
 }
 
 bool ListView::BindCell(int slotIndex, int itemIndex, int yOffsetPx)

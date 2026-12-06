@@ -57,6 +57,8 @@ public:
     ::GameEngine::Rendering::TextureHandle GetFoamTexture() const;
     ::GameEngine::Rendering::SamplerHandle GetFoamSampler() const { return m_Sampler; }
     const OceanCascadeLayoutGPU& GetFoamLayout() const;
+    // The foam layout moved into the frame of `anchor` (OceanCascadeArray::LayoutInAnchor).
+    OceanCascadeLayoutGPU FoamLayoutInAnchor(const OceanAnchor& anchor) const;
 
     // RG imports of the ping-pong pair at their resting state (call after
     // BeginFrame flipped the index). Write = this frame's target (the texture
@@ -77,13 +79,8 @@ public:
     // by world position. RecordDispatch (which runs at graph-execution time) must
     // not mutate the index — only this does — so the texture the surface binds is
     // the one the dispatch writes.
-    void BeginFrame(float cameraX, float cameraZ);
-    uint32 BeginSubstep(float cameraX, float cameraZ);
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        m_Foam[0].RebaseOrigin(shiftX, shiftZ);
-        m_Foam[1].RebaseOrigin(shiftX, shiftZ);
-    }
+    void BeginFrame(const OceanSnapEye& eye);
+    uint32 BeginSubstep(const OceanSnapEye& eye);
 
     // Per-frame inputs: the FFT displacement cascade + its sampler (the Jacobian
     // source), the active FFT cascade count, the foam controls, and dt.
@@ -92,21 +89,13 @@ public:
                         float fadeRate, float coverage, float strength, float deltaTime,
                         float shapeWeight, float shapeMaxHorizontalDisplacement,
                         float shapeMaxVerticalDisplacement, float shapeRespectShallowAttenuation,
-                        float shapeSubSurfaceDepthMax, float windVelocityX, float windVelocityZ,
-                        float waveOriginOffsetX = 0.0f, float waveOriginOffsetZ = 0.0f);
+                        float shapeSubSurfaceDepthMax, float windVelocityX, float windVelocityZ);
     void ConfigureSimulation(float32 frequency, uint32 maximumSubsteps);
     void ClearSimulationConfiguration();
     uint32 GetPendingSubstepCount() const { return m_PendingSubsteps; }
     void FinishSubsteps()
     {
         m_PendingSubsteps = 0u;
-        m_SkippedTime = 0.0f;
-        m_ResetHistory = false;
-    }
-    void InvalidateHistory()
-    {
-        m_ResetHistory = true;
-        m_TimeAccumulator = 0.0f;
         m_SkippedTime = 0.0f;
     }
 
@@ -184,7 +173,6 @@ private:
     // frames that dispatched no foam (no water in view). The next dispatched
     // step covers them in one closed-form step (FillParams).
     float32 m_SkippedTime = 0.0f;
-    bool m_ResetHistory = false;
 
     ::GameEngine::Rendering::SamplerHandle m_Sampler; // linear/clamp for advection + surface read
 

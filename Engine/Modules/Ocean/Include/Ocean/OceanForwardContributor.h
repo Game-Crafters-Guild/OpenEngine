@@ -8,11 +8,12 @@
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Types/FlatMap.h"
+#include "Types/ScopedSubscription.h"
 #include "Types/Types.h"
 
 #include <cstdint>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine
@@ -51,6 +52,8 @@ class OceanForwardContributor final
 public:
     OceanForwardContributor(OceanRenderFeature& feature,
                             Engine::Renderer::RenderServices& renderServices);
+    // Destroys the fallback cascade texture and sampler on the device that made them.
+    ~OceanForwardContributor();
 
     // Builds the surface draw. Every DYNAMIC sim cascade the command binds is
     // also RG-imported (when a frame stream is active) so the consuming pass
@@ -75,9 +78,23 @@ public:
                                 ::GameEngine::Rendering::MaterialKeyword passKeywords,
                                 const ::GameEngine::Rendering::PipelineFormatKey& formats);
 
+    // Asks the device for the surface pipeline that the last BuildForwardCommand for `viewId` bound, at
+    // the attachments of `formats`. With no build dispatcher, the device builds it inline. Returns true
+    // when it asked: the surface drew into the view in a pass without the reflection slices.
+    bool RequestBoundSurfacePipeline(::GameEngine::Rendering::ViewId viewId,
+                                     const ::GameEngine::Rendering::PipelineFormatKey& formats);
+
 private:
+    friend struct OceanForwardContributorTestAccess;
+    struct ViewScratch;
+    // The view's draw scratch, made on first use and erased when the view is released.
+    ViewScratch& ScratchForView(::GameEngine::Rendering::ViewId viewId);
+    // Frees the released view's scratch (ViewRegistry::RegisterViewReleased).
+    void ReleaseView(::GameEngine::Rendering::ViewId viewId);
     // The gates of BuildForwardCommand that hold without a frame: true when the surface draws into `viewId`.
     bool DrawsSurfaceInto(::GameEngine::Rendering::ViewId viewId) const;
+    // The camera of `viewId` in the view registry; null for a view without one.
+    const ::GameEngine::Rendering::CameraData* ViewCamera(::GameEngine::Rendering::ViewId viewId) const;
     // The clipmap-vertex variant of the material's base pipeline, culled or two-sided. Invalid while the
     // material has no base pipeline.
     ::GameEngine::Rendering::GraphicsPipelineId SurfacePipelineId(::GameEngine::Rendering::IDevice& device,
@@ -113,6 +130,8 @@ private:
     // already gate all sampling, so the content is never read meaningfully.
     ::GameEngine::Rendering::TextureHandle m_FallbackCascade{};
     ::GameEngine::Rendering::SamplerHandle m_FallbackCascadeSampler{};
+    // The device that made the fallback pair; null until the first EnsureFallbackCascade.
+    ::GameEngine::Rendering::IDevice* m_FallbackCascadeDevice = nullptr;
     bool EnsureFallbackCascade(::GameEngine::Rendering::IDevice& device);
 
     // Per-view scratch keeps DrawCommand span-typed fields valid until the
@@ -122,9 +141,12 @@ private:
         std::vector<Engine::Renderer::DrawBindings::BufferEntry> Buffers;
         std::vector<Engine::Renderer::DrawBindings::TextureEntry> Textures;
         std::vector<::GameEngine::Rendering::RenderGraph::RGTexture> SampledRG;
-        uint32_t LastFrameUsed = 0;
+        // The surface pipeline of the last draw, invalid when that pass had the reflection slices.
+        ::GameEngine::Rendering::GraphicsPipelineId SurfacePipeline{};
     };
-    std::unordered_map<::GameEngine::Rendering::ViewId, ViewScratch> m_Scratch;
+    FlatMap<::GameEngine::Rendering::ViewId, ViewScratch> m_Scratch;
+    // Erases a view's scratch when the view is released.
+    ScopedSubscription m_ViewReleased;
 };
 
 } // namespace GameEngine::Ocean

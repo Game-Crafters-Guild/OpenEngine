@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Types/StringUtils.h"
+
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -195,9 +198,9 @@ inline std::optional<float> ParseLeadingFloat(std::string_view text, size_t* cha
 
 // Strict decimal parse: the intersection of what std::from_chars and strtod_l
 // accept, so a string parses identically on every platform. ParseFloat and
-// ParseDouble above differ across platforms at the edges — strtod_l takes hex
-// ("0x10") and inf/nan, from_chars does not — and both stop at the first
-// character they cannot use. This one allows one leading '+', refuses hex, inf
+// ParseDouble above differ across platforms at the edges: strtod_l takes hex
+// ("0x10") and from_chars does not. Both take inf and nan, and both stop at the
+// first character they cannot use. This one allows one leading '+', refuses hex, inf
 // and nan, refuses anything left over after the number, and refuses a non-finite
 // result. Surrounding ASCII space is allowed and trimmed.
 //
@@ -236,15 +239,44 @@ inline bool ParseStrictDecimal(std::string_view text, double& outValue)
     return true;
 }
 
-// ParseStrictDecimal for a float: the same strict decimal, refused when its magnitude is past a
-// float's largest finite value. A refusal leaves outValue unchanged.
+/// True when `value` is finite and rounds to a finite float. The float range ends half a unit in the last place
+/// (2^103) above the largest float: every double below that rounds down to the largest float, and from it a
+/// double rounds to infinity.
+inline bool RoundsToFiniteFloat(double value)
+{
+    constexpr double kFirstOverflow = static_cast<double>(std::numeric_limits<float>::max()) + 0x1p103;
+    return std::isfinite(value) && std::abs(value) < kFirstOverflow;
+}
+
+// ParseStrictDecimal for a float: the same strict decimal, refused when it does not round to a finite float
+// (RoundsToFiniteFloat). A refusal leaves outValue unchanged.
 inline bool ParseStrictDecimalFloat(std::string_view text, float& outValue)
 {
     double parsed = 0.0;
-    if (!ParseStrictDecimal(text, parsed) || std::abs(parsed) > std::numeric_limits<float>::max())
+    if (!ParseStrictDecimal(text, parsed) || !RoundsToFiniteFloat(parsed))
         return false;
     outValue = static_cast<float>(parsed);
     return true;
+}
+
+/// The words that std::to_chars writes for a non-finite value with libc++ and MSVC: inf, -inf, nan, -nan, nan(snan),
+/// -nan(snan), -nan(ind). Other spellings are refused. A NaN reads as a quiet NaN with its sign.
+inline bool ParseNonFiniteWord(std::string_view text, double& outValue)
+{
+    const bool negative = !text.empty() && text[0] == '-';
+    if (negative)
+        text.remove_prefix(1);
+    if (text == "inf")
+    {
+        outValue = negative ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+        return true;
+    }
+    if (text == "nan" || text == "nan(snan)" || (negative && text == "nan(ind)"))
+    {
+        outValue = std::copysign(std::numeric_limits<double>::quiet_NaN(), negative ? -1.0 : 1.0);
+        return true;
+    }
+    return false;
 }
 
 // A whole decimal integer: an optional '-' and digits, nothing before or after them (no space, no
@@ -272,6 +304,37 @@ inline std::optional<uint64_t> ParseUnsigned(std::string_view text, int base = 1
     if (ec != std::errc{} || ptr != end)
         return std::nullopt;
     return value;
+}
+
+/// The inverse of InsertThousandsSpaces (FormatNumber.h): "-300 000.0001" -> "-300000.0001". The integer
+/// part must be a group of 1 to 3 digits, then groups of 3 digits after single spaces. Other text comes back
+/// as it is, so "30 00" stays "30 00" and a strict parse then refuses it.
+inline std::string RemoveThousandsSpaces(std::string_view text)
+{
+    const std::string_view trimmed = TrimWhitespaceView(text);
+    const std::size_t start = (!trimmed.empty() && (trimmed[0] == '-' || trimmed[0] == '+')) ? 1 : 0;
+    const std::size_t intEnd = std::min(trimmed.find_first_of(".eE", start), trimmed.size());
+    const std::string_view integer = trimmed.substr(start, intEnd - start);
+    if (integer.find(' ') == std::string_view::npos)
+        return std::string(text);
+
+    constexpr std::size_t kGroupDigits = 3;
+    std::string digits;
+    std::size_t groupStart = 0;
+    while (groupStart <= integer.size())
+    {
+        const std::size_t groupEnd = std::min(integer.find(' ', groupStart), integer.size());
+        const std::string_view group = integer.substr(groupStart, groupEnd - groupStart);
+        const bool sizeValid = groupStart == 0 ? (!group.empty() && group.size() <= kGroupDigits) : group.size() == kGroupDigits;
+        if (!sizeValid || !std::all_of(group.begin(), group.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            return std::string(text);
+        digits += group;
+        groupStart = groupEnd + 1;
+    }
+    std::string result(trimmed.substr(0, start));
+    result += digits;
+    result += trimmed.substr(intEnd);
+    return result;
 }
 
 } // namespace GameEngine

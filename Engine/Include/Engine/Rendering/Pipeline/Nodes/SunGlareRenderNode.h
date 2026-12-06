@@ -3,7 +3,15 @@
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 
+#include <cstdint>
 #include <string>
+
+namespace GameEngine::Engine::Renderer
+{
+class SunGlareRenderFeature;
+struct SunGlareViewReport;
+enum class SunGlareGate : uint8_t;
+} // namespace GameEngine::Engine::Renderer
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
@@ -20,6 +28,10 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // even declared — when it does not, when the sun is below the horizon, or when the sun
 // carries no irradiance.
 //
+// While a report is open (SunGlareRenderFeature::OpenReport, the get_sun_glare debug method),
+// the node records for each view the gate at which it returned, its push constants, and a
+// report pass that reads back the values its vertex stage derives (SunGlareReport.h).
+//
 // Configured via .rendergraph JSON:
 // { "type": "SunGlare", "enabled": true, "output": "HDRFogGlow" }
 class SunGlareRenderNode final : public IRenderPipelineNode
@@ -29,8 +41,14 @@ class SunGlareRenderNode final : public IRenderPipelineNode
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void DeclareForView(ViewDeclare& d) override;
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
+    // Declares the glare for the view and returns where it stopped. `existingFeature` is the
+    // glare feature when it exists; `report` is the view's report entry, or null.
+    SunGlareGate DeclareGlare(ViewDeclare& d, SunGlareRenderFeature* existingFeature,
+                              SunGlareViewReport* report);
+
     std::string m_Id;
     std::string m_OutputRef = Names::View::Resolve;
 };

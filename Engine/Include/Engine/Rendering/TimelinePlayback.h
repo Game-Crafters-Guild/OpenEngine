@@ -4,19 +4,18 @@
 #include "AssetCore/GUID.h"
 #include "Audio/AudioHandles.h"
 #include "Components/Animation/TimelinePlaybackState.h"
+#include "Components/HierarchyQueries.h"
 #include "ECS/Entity.h"
 #include "Types/Types.h"
 
 #include <functional>
+#include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine
 {
-class Asset;
 class AssetManager;
-class TimelineAsset;
 namespace Audio
 {
 class AudioSystem;
@@ -32,11 +31,29 @@ namespace GameEngine::Engine::Renderer
 
 uint32_t ResolveClipIndex(const GUID& clipGuid, AssetManager& assetManager);
 
-SharedPtr<Asset> TryAcquireTimelineAsset(AssetManager& assetManager, const GUID& timelineGuid);
+/// What a request for a compiled timeline found.
+enum class TimelineRequest : uint8
+{
+    Ready,   ///< The timeline is loaded and compiled.
+    Pending, ///< The load runs; ask again on a later frame.
+    Failed   ///< The load failed or the asset is not a timeline; it is not retried until its file changes.
+};
 
-bool LoadTimelineFromAsset(const TimelineAsset& timelineAsset, Animation::Timeline& outTimeline, std::string* outError = nullptr);
+/// The compiled timeline of `timelineGuid`, or Pending after it asks for the load. It never waits, so
+/// a system can call it in its update. `outCompiled` is set only when the result is Ready.
+TimelineRequest RequestCompiledTimeline(AssetManager& assetManager,
+                                        const GUID& timelineGuid,
+                                        std::shared_ptr<const Animation::CompiledTimeline>& outCompiled);
 
+/// Puts `root` first and then every entity under it, level by level. The list is empty when `root` is not valid.
 void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root, std::vector<ECS::EntityHandle>& outSubtree);
+
+/// The same list read from a kept parent index. It asks no memory when `outSubtree` holds the subtree's size
+/// and `index` does not rebuild.
+void CollectEntitiesInSubtree(ECS::World& world,
+                              ECS::EntityHandle root,
+                              Components::ParentRelationIndex& index,
+                              std::vector<ECS::EntityHandle>& outSubtree);
 
 ECS::EntityHandle ResolveEntityByTargetPath(ECS::World& world,
                                             ECS::EntityHandle rootEntity,
@@ -60,16 +77,19 @@ struct TimelinePlaybackApplyContext
     ECS::World* world = nullptr;
     ECS::EntityHandle rootEntity;
     AssetManager* assetManager = nullptr;
-    Audio::AudioSystem* audioSystem = nullptr;
+    ::GameEngine::Audio::AudioSystem* audioSystem = nullptr;
     const std::vector<ECS::EntityHandle>* subtree = nullptr;
     std::string_view rootNodePath;
     float32 speedScale = 1.0f;
     bool loop = true;
     uint32_t audioMaxPolyphony = 32;
-    std::vector<Audio::AudioEmitterHandle>* activeVoices = nullptr;
+    std::vector<::GameEngine::Audio::AudioEmitterHandle>* activeVoices = nullptr;
 };
 
-void ApplyTimelineEvaluation(const Animation::TimelineEvaluationResult& evaluation,
+/// Applies `evaluation`, the result of an EvaluateTimeline call on `timeline`. Its samples name their tracks in
+/// `timeline`, so give the timeline of that call.
+void ApplyTimelineEvaluation(const Animation::Timeline& timeline,
+                             const Animation::TimelineEvaluationResult& evaluation,
                              const TimelinePlaybackApplyContext& context);
 
 using TimelineMethodCallback = std::function<void(ECS::World& world,

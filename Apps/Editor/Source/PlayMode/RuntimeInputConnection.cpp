@@ -1,6 +1,7 @@
 #include "PlayMode/RuntimeInputConnection.h"
 
 #include "Input/InputSystem.h"
+#include "UI/UIElement.h"
 
 namespace GameEngine::Editor
 {
@@ -19,6 +20,11 @@ void DisconnectRuntimeInput(Input::InputSystem& runtimeInput)
     // routed here.
     runtimeInput.OnMouseLeave();
     runtimeInput.OnWindowFocus(false);
+}
+
+void PublishPlaySurfaceSize(Input::InputSystem& runtimeInput, const UIElement& gameViewport, float uiContentScale)
+{
+    runtimeInput.SetPlaySurface({gameViewport.GetLayoutWidth(), gameViewport.GetLayoutHeight()}, uiContentScale);
 }
 
 } // namespace GameEngine::Editor

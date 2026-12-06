@@ -36,13 +36,19 @@ using GameEngine::GlslShim::vec2;
 #include "GrassWindSeedOffsetExtracted.h"
 } // namespace Shader
 
-std::string ReadVertexModifierRaw()
+// The sources of the wind path: the wind field include and the wind kernel that includes it.
+std::string ReadWindPathRaw()
 {
-    const std::string path =
-        std::string(TERRAIN_GRASS_SHADER_SOURCE_DIR) + "/terrain_grass_vertex_modifier.glsl";
-    std::ifstream in(path, std::ios::binary);
-    EXPECT_TRUE(in.good()) << "could not open " << path;
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string sources;
+    for (const char* name : {"grass_wind.glsl", "terrain_grass_wind.comp"})
+    {
+        const std::string path = std::string(TERRAIN_GRASS_SHADER_SOURCE_DIR) + "/" + name;
+        std::ifstream in(path, std::ios::binary);
+        EXPECT_TRUE(in.good()) << "could not open " << path;
+        sources.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        sources.push_back('\n');
+    }
+    return sources;
 }
 
 // Line and block comments removed, so a call site that only APPEARS in prose cannot satisfy an
@@ -192,11 +198,11 @@ TEST(WindSeedOffset, TheTwoAxesMoveInOppositeDirections)
 // it to its parameter first.
 TEST(GrassWindSeedWiring, EverySnoiseSiteInTheWindPathIsOffsetByTheSeed)
 {
-    const std::string src = StripComments(ReadVertexModifierRaw());
+    const std::string src = StripComments(ReadWindPathRaw());
 
     // Positive controls: a scanner that read the wrong file, or matched nothing, would satisfy
     // every loop below vacuously.
-    ASSERT_GT(src.size(), 200u) << "the vertex modifier read back empty or stripped to nothing";
+    ASSERT_GT(src.size(), 200u) << "the wind path read back empty or stripped to nothing";
     ASSERT_TRUE(Mentions(src, "windSeedOffset"))
         << "the shader has no seed offset helper at all - this test's premise has changed";
 
@@ -244,7 +250,7 @@ TEST(GrassWindSeedWiring, EverySnoiseSiteInTheWindPathIsOffsetByTheSeed)
 // future edit that seeds some other site instead cannot keep the totals looking right.
 TEST(GrassWindSeedWiring, TheCrossWindDeflectionTakesTheSeedFromItsCaller)
 {
-    const std::string src = StripComments(ReadVertexModifierRaw());
+    const std::string src = StripComments(ReadWindPathRaw());
 
     const CalleeSites deflect = FindSites(src, "windDeflectedDir");
     ASSERT_EQ(deflect.Definitions, 1u)

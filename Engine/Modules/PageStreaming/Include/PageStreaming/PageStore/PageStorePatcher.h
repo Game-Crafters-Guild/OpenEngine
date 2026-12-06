@@ -7,7 +7,6 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <vector>
 
@@ -44,11 +43,11 @@ public:
     /// already holds is not written. False on another format, a wrong sample count or a write error.
     bool WritePage(const PageAddress& address, std::span<const uint8> samples);
 
-    /// Remakes, level by level, each coarser page that reads `level0Rect` (none: no level-0 change), a page
-    /// written at its level or a page written at the level below. A sample whose taps read a finer page not yet
-    /// written keeps its stored value; a page with such a sample that is not written yet stays unwritten.
-    /// False on a write error.
-    bool RefilterAncestors(const std::optional<PageSampleRect>& level0Rect);
+    /// Remakes, level by level and each page once, each coarser page that reads a rect of `level0Rects` (empty:
+    /// no level-0 change), a page written at its level or a page remade at the level below. Pass one rect for each
+    /// written page: a page between two rects is not remade. A sample whose taps read a finer page not yet written
+    /// keeps its stored value; a page with such a sample that is not written yet stays unwritten. False on a write error.
+    bool RefilterAncestors(std::span<const PageSampleRect> level0Rects);
 
     /// Pages written with new bytes, and pages whose bytes were already stored.
     uint64 PagesWritten() const { return m_PagesWritten.load(); }
@@ -66,10 +65,10 @@ private:
     bool ReadStoredSamples(const PageAddress& address, std::vector<uint8>& outSamples) const;
     /// True when the store holds these bytes for `address`.
     bool HoldsPage(const PageAddress& address, const EncodedPage& encoded, const EncodedPage& unencoded) const;
-    /// Remakes the pages of `level` that hold a sample of `changed`, a rect of that level, and the
-    /// pages that own a sample of `written`. `outChanged` is the samples of the pages it rewrote.
-    bool RefilterLevel(uint32 level, const std::optional<PageSampleRect>& changed,
-                       const std::optional<PageSampleRect>& written, std::optional<PageSampleRect>& outChanged);
+    /// Remakes, each once, the pages of `level` that hold a sample of a rect of `changed` (rects of that level)
+    /// and the pages of `written`. `outChanged` is the samples of each page written or rewritten, a rect a page.
+    bool RefilterLevel(uint32 level, std::span<const PageSampleRect> changed, std::span<const PageAddress> written,
+                       std::vector<PageSampleRect>& outChanged);
 
     PageStoreWriter& m_Writer;
     JobSystem::WorkStealingThreadPool* m_Pool = nullptr;
@@ -79,8 +78,8 @@ private:
     std::atomic<uint64> m_PagesWritten{0};
     std::atomic<uint64> m_PagesUnchanged{0};
     std::mutex m_WrittenMutex;
-    // One a level: the owned samples of the pages WritePage wrote since the last RefilterAncestors.
-    std::vector<std::optional<PageSampleRect>> m_Written;
+    // One a level: the pages WritePage wrote since the last RefilterAncestors.
+    std::vector<std::vector<PageAddress>> m_Written;
 };
 
 } // namespace GameEngine::PageStreaming

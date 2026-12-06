@@ -1,19 +1,36 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using GameEngine.Scripting;
 using NUnit.Framework;
 
 namespace GameEngine.ManagedBindingTests
 {
     /// <summary>
-    /// The generated Input class through the real GameEngine.Native: the table binds for the committed hash, and every
-    /// crossing shape (a bool out, a Vector2 out, an enum out, a record out, enums and a float in, an id in) reaches the
-    /// thunk it names. The process is a standalone engine with no input system, so a query answers its default and a request
-    /// does nothing; an id of 0 is refused by the thunk of the function called, whose name the message carries.
+    /// The generated Input class through the real GameEngine.Native: the table binds for the committed hash and every
+    /// crossing shape reaches its thunk. With no runtime input a query answers its default, and with the test input
+    /// system the pad queries answer the injected state.
     /// </summary>
+    [NonParallelizable]
     public class InputBindingTests
     {
+        private const string kScene = "BindingTestScene";
+        // Slot count from Input/GamepadCodes.h.
+        private const int kMaxGamepads = 4;
+
         private static readonly StringId Gameplay = StringId.Of("Gameplay");
         private static readonly StringId Jump = StringId.Of("Gameplay.Jump");
+
+        [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_TestScene_OpenInput();
+
+        [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_TestScene_CloseInput();
+
+        [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_TestScene_SetGamepadState(int gamepadIndex, float[] axes, int axisCount, int connected);
+
+        [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_TestScene_SetGamepadButton(int gamepadIndex, int button, int down);
 
         /// <summary>The queries answer their defaults.</summary>
         [Test]
@@ -22,11 +39,66 @@ namespace GameEngine.ManagedBindingTests
             Assert.That(Input.IsKeyDown(Key.W), Is.False);
             Assert.That(Input.WasMouseButtonPressed(MouseButton.Left), Is.False);
             Assert.That(Input.GetMouseDelta(), Is.EqualTo(Vector2.Zero));
+            Assert.That(Input.GetPlaySurfaceSize(), Is.EqualTo(Vector2.Zero));
             Assert.That(Input.GetPointerLockState(), Is.EqualTo(PointerLockState.Unlocked));
             Assert.That(Input.GetGamepadRuntimeState(), Is.EqualTo(GamepadRuntimeState.Starting));
+            Assert.That(Input.IsGamepadConnected(0), Is.False);
+            Assert.That(Input.GetGamepadAxis(0, GamepadAxis.LeftX), Is.Zero);
+            Assert.That(Input.IsGamepadButtonDown(0, GamepadButton.A), Is.False);
             ActionState state = Input.GetActionState(Jump);
             Assert.That(state.Pressed || state.JustPressed || state.JustReleased, Is.False);
             Assert.That(state.Value, Is.Zero);
+        }
+
+        /// <summary>Per-slot gamepad queries return false and zero when disconnected or out of range, and return the
+        /// injected stick and button state for the active slot while slot 0 stays at rest.</summary>
+        [Test]
+        public void GamepadPollQueriesReadEachSlotAndGuardOutOfRangeIndices()
+        {
+            // Ensure the standalone engine is running before attaching the test input system.
+            Assert.That(Input.IsGamepadConnected(0), Is.False);
+            Assert.That(GE_TestScene_OpenInput(), Is.EqualTo(0));
+            try
+            {
+                foreach (int slot in new[] { -1, 0, 1, kMaxGamepads })
+                {
+                    Assert.That(Input.IsGamepadConnected(slot), Is.False);
+                    Assert.That(Input.GetGamepadAxis(slot, GamepadAxis.LeftX), Is.Zero);
+                    Assert.That(Input.IsGamepadButtonDown(slot, GamepadButton.A), Is.False);
+                }
+
+                int axisCount = Enum.GetValues<GamepadAxis>().Length;
+                float[] restAxes = new float[axisCount];
+                float[] activeAxes = new float[axisCount];
+                activeAxes[(int)GamepadAxis.LeftX] = 0.75f;
+                activeAxes[(int)GamepadAxis.RightTrigger] = 0.5f;
+
+                Assert.That(GE_TestScene_SetGamepadState(0, restAxes, axisCount, 1), Is.EqualTo(0));
+                Assert.That(GE_TestScene_SetGamepadState(1, activeAxes, axisCount, 1), Is.EqualTo(0));
+                Assert.That(GE_TestScene_SetGamepadButton(1, (int)GamepadButton.A, 1), Is.EqualTo(0));
+
+                Assert.That(Input.IsGamepadConnected(0), Is.True);
+                Assert.That(Input.IsGamepadConnected(1), Is.True);
+                Assert.That(Input.IsGamepadConnected(2), Is.False);
+                Assert.That(Input.GetGamepadAxis(0, GamepadAxis.LeftX), Is.Zero);
+                Assert.That(Input.GetGamepadAxis(1, GamepadAxis.LeftX), Is.EqualTo(0.75f));
+                Assert.That(Input.GetGamepadAxis(1, GamepadAxis.RightTrigger), Is.EqualTo(0.5f));
+                Assert.That(Input.IsGamepadButtonDown(0, GamepadButton.A), Is.False);
+                Assert.That(Input.IsGamepadButtonDown(1, GamepadButton.A), Is.True);
+                Assert.That(Input.IsGamepadButtonDown(1, GamepadButton.B), Is.False);
+
+                Assert.That(GE_TestScene_SetGamepadButton(1, (int)GamepadButton.A, 0), Is.EqualTo(0));
+                Assert.That(Input.IsGamepadButtonDown(1, GamepadButton.A), Is.False);
+
+                Assert.That(GE_TestScene_SetGamepadState(1, restAxes, axisCount, 0), Is.EqualTo(0));
+                Assert.That(Input.IsGamepadConnected(1), Is.False);
+                Assert.That(Input.GetGamepadAxis(1, GamepadAxis.LeftX), Is.Zero);
+                Assert.That(Input.IsGamepadConnected(0), Is.True);
+            }
+            finally
+            {
+                Assert.That(GE_TestScene_CloseInput(), Is.EqualTo(0));
+            }
         }
 
         /// <summary>The requests, the typed bindings among them, cross and do nothing.</summary>

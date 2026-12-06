@@ -2,11 +2,11 @@
 
 #include "Animation/AnimationPose.h"
 #include "Animation/PoseToSkinMatrices.h"
+#include "Components/HierarchyQueries.h"
 #include "ECS/Entity.h"
 #include "ECS/Systems.h"
 #include "Types/Types.h"
 
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine { namespace Engine::Renderer {
@@ -21,6 +21,9 @@ class RenderServices;
 class AnimationGraphSystem : public ECS::ISystem
 {
 public:
+    // A graph that plays in edit mode moves its entity by root motion, and a save writes the moved position.
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+
     explicit AnimationGraphSystem(RenderServices* rs = nullptr) : m_RenderServices(rs) {}
     const char* GetName() const override { return "AnimationGraph"; }
     void Update(ECS::World& world, float32 deltaTime) override;
@@ -29,8 +32,10 @@ private:
     RenderServices* m_RenderServices = nullptr;
     Animation::AnimationPose m_Pose;
     Animation::PoseSampleWorkspace m_Workspace;
+    // The walk of each Graph Animator's subtree reads this index, so it asks no memory per frame.
+    Components::ParentRelationIndex m_ParentIndex;
     std::vector<ECS::EntityHandle> m_Subtree;
-    std::unordered_set<uint32> m_WrittenRuntimes;
+    FastHashSet<uint32> m_WrittenRuntimes;
 
     // A skin palette written this update: the runtime, its skeleton and the
     // slot of the pose it was built from. The palette is a function of the

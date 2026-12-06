@@ -61,11 +61,11 @@ std::span<const float32> PlaneOf(const TerrainRuleSampleRow& samples, Components
     return {};
 }
 
-// True when each plane that a condition of `rule` reads, and the positions for Noise, are `length` long.
-// Only an assert calls it, so a build without asserts does not.
+// True when each plane that a condition of `rule` reads, and the noise positions (`noiseLength` of them)
+// for Noise, are `length` long. Only an assert calls it, so a build without asserts does not.
 [[maybe_unused]] bool ReadPlanesFitTheRow(const Components::TerrainSurfaceRule& rule,
-                                          const TerrainRuleSampleRow& samples,
-                                          std::span<const Mathematics::WorldPosition> positions, std::size_t length)
+                                          const TerrainRuleSampleRow& samples, std::size_t noiseLength,
+                                          std::size_t length)
 {
     using Kind = Components::TerrainRuleConditionKind;
     const uint32 conditionCount = std::min<uint32>(rule.ConditionCount, Components::kMaxTerrainRuleConditions);
@@ -74,7 +74,7 @@ std::span<const float32> PlaneOf(const TerrainRuleSampleRow& samples, Components
         const Kind kind = rule.Conditions[i].Kind;
         const bool hasField = kind == Kind::SlopeNormalized || kind == Kind::SlopeDegrees ||
                               kind == Kind::HeightMeters || kind == Kind::LatitudeDegrees;
-        if (kind == Kind::Noise && positions.size() != length)
+        if (kind == Kind::Noise && noiseLength != length)
             return false;
         if (hasField && PlaneOf(samples, kind).size() != length)
             return false;
@@ -82,18 +82,18 @@ std::span<const float32> PlaneOf(const TerrainRuleSampleRow& samples, Components
     return true;
 }
 
-// The condition's measurement in lanes: PlanetRuleNoiseSample per lane for Noise, the plane of the kind,
-// or 0 for a kind without a field, as TerrainRuleConditionValue gives.
-Float8 GE_VECTORCALL ConditionValues(const Components::TerrainRuleCondition& condition,
-                                     const TerrainRuleSampleRow& samples,
-                                     std::span<const Mathematics::WorldPosition> positions, std::size_t first,
+// The measurement of condition `conditionIndex` in lanes: `noiseAt(texel, conditionIndex, frequency, seed)` per
+// lane for Noise, the plane of the kind, or 0 for a kind without a field, as TerrainRuleConditionValue gives.
+template <typename NoiseAt>
+Float8 GE_VECTORCALL ConditionValues(const Components::TerrainRuleCondition& condition, uint32 conditionIndex,
+                                     const TerrainRuleSampleRow& samples, const NoiseAt& noiseAt, std::size_t first,
                                      std::size_t count)
 {
     if (condition.Kind == Components::TerrainRuleConditionKind::Noise)
     {
         alignas(32) std::array<float32, kLanes> noise{};
         for (std::size_t lane = 0; lane < count; ++lane)
-            noise[lane] = PlanetRuleNoiseSample(positions[first + lane], condition.NoiseFrequency, condition.NoiseSeed);
+            noise[lane] = noiseAt(first + lane, conditionIndex, condition.NoiseFrequency, condition.NoiseSeed);
         return Float8::Load(noise);
     }
     const std::span<const float32> plane = PlaneOf(samples, condition.Kind);
@@ -130,9 +130,9 @@ Float8 GE_VECTORCALL ConditionWeight(const Components::TerrainRuleCondition& con
 
 // The rule's weight in lanes `first` to `first + count`. A lane stops at the first condition where its
 // weight is not above 0, as the scalar loop does; the block stops when no lane goes on.
+template <typename NoiseAt>
 Float8 GE_VECTORCALL RuleWeightLanes(const Components::TerrainSurfaceRule& rule, const TerrainRuleSampleRow& samples,
-                                     std::span<const Mathematics::WorldPosition> positions, std::size_t first,
-                                     std::size_t count)
+                                     const NoiseAt& noiseAt, std::size_t first, std::size_t count)
 {
     const Float8 zero = Float8::Broadcast(0.0f);
     Float8 weight = Float8::Broadcast(rule.Strength);
@@ -143,11 +143,49 @@ Float8 GE_VECTORCALL RuleWeightLanes(const Components::TerrainSurfaceRule& rule,
         if (!active.Any())
             break;
         const Components::TerrainRuleCondition& condition = rule.Conditions[i];
-        const Float8 value = ConditionValues(condition, samples, positions, first, count);
+        const Float8 value = ConditionValues(condition, i, samples, noiseAt, first, count);
         weight = Float8::Select(active, weight * ConditionWeight(condition, value), weight);
     }
     return Float8::Clamp01(weight);
 }
+
+// The rule's weight at every texel of the row, eight lanes at a time.
+template <typename NoiseAt>
+void RuleWeightRow(const Components::TerrainSurfaceRule& rule, const TerrainRuleSampleRow& samples,
+                   const NoiseAt& noiseAt, std::span<float32> weights)
+{
+    const std::size_t length = weights.size();
+    for (std::size_t first = 0; first < length; first += kLanes)
+    {
+        const std::size_t count = std::min(kLanes, length - first);
+        StoreLanes(RuleWeightLanes(rule, samples, noiseAt, first, count), weights, first, count);
+    }
+}
+
+// The planar rule noise of one row: each condition's anchor cells are split once, and a texel reads the cells of
+// the condition it samples.
+class PlanarRowNoise
+{
+public:
+    PlanarRowNoise(const Components::TerrainSurfaceRule& rule, std::span<const float32> worldX, float32 worldZ,
+                   Mathematics::Vector2 anchor)
+        : m_WorldX(worldX), m_WorldZ(worldZ)
+    {
+        const uint32 count = std::min<uint32>(rule.ConditionCount, Components::kMaxTerrainRuleConditions);
+        for (uint32 i = 0; i < count; ++i)
+            m_AnchorCells[i] = Noise::NoiseAnchorCells2D::Split(anchor, rule.Conditions[i].NoiseFrequency);
+    }
+
+    float32 operator()(std::size_t texel, uint32 conditionIndex, float32 frequency, uint32 seed) const
+    {
+        return SurfaceRuleNoiseSample(m_AnchorCells[conditionIndex], {m_WorldX[texel], m_WorldZ}, frequency, seed);
+    }
+
+private:
+    std::span<const float32> m_WorldX;
+    float32 m_WorldZ;
+    std::array<Noise::NoiseAnchorCells2D, Components::kMaxTerrainRuleConditions> m_AnchorCells{};
+};
 
 } // namespace
 
@@ -155,14 +193,22 @@ void EvaluatePlanetSurfaceRuleWeightRow(const Components::TerrainSurfaceRule& ru
                                         std::span<const Mathematics::WorldPosition> positions,
                                         std::span<float32> weights)
 {
-    const std::size_t length = weights.size();
-    assert(ReadPlanesFitTheRow(rule, samples, positions, length) &&
+    assert(ReadPlanesFitTheRow(rule, samples, positions.size(), weights.size()) &&
            "EvaluatePlanetSurfaceRuleWeightRow: a plane or the positions that the rule reads are not as long as the row");
-    for (std::size_t first = 0; first < length; first += kLanes)
-    {
-        const std::size_t count = std::min(kLanes, length - first);
-        StoreLanes(RuleWeightLanes(rule, samples, positions, first, count), weights, first, count);
-    }
+    RuleWeightRow(rule, samples,
+                  [positions](std::size_t texel, uint32, float32 frequency, uint32 seed) {
+                      return PlanetRuleNoiseSample(positions[texel], frequency, seed);
+                  },
+                  weights);
+}
+
+void EvaluatePlanarSurfaceRuleWeightRow(const Components::TerrainSurfaceRule& rule, const TerrainRuleSampleRow& samples,
+                                        std::span<const float32> worldX, float32 worldZ, float32 noiseAnchorX,
+                                        float32 noiseAnchorZ, std::span<float32> weights)
+{
+    assert(ReadPlanesFitTheRow(rule, samples, worldX.size(), weights.size()) &&
+           "EvaluatePlanarSurfaceRuleWeightRow: a plane or the world X that the rule reads is not as long as the row");
+    RuleWeightRow(rule, samples, PlanarRowNoise(rule, worldX, worldZ, {noiseAnchorX, noiseAnchorZ}), weights);
 }
 
 } // namespace GameEngine::TerrainECS

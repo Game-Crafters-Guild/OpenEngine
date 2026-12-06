@@ -3,7 +3,9 @@
 #include "Mathematics/MulAdd.h"
 #include "Mathematics/Vector3.h"
 
+#include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <type_traits>
 
 namespace GameEngine {
@@ -27,6 +29,13 @@ struct Vector3F64
     explicit operator Vector3() const
     {
         return Vector3(static_cast<float>(X), static_cast<float>(Y), static_cast<float>(Z));
+    }
+
+    /// The component along world axis `axis`: 0 is X, 1 is Y, 2 is Z.
+    double operator[](std::size_t axis) const
+    {
+        assert(axis < 3u && "Vector3F64: the axis is 0, 1 or 2");
+        return axis == 0u ? X : (axis == 1u ? Y : Z);
     }
 
     Vector3F64 operator+(const Vector3F64& other) const { return Vector3F64(X + other.X, Y + other.Y, Z + other.Z); }

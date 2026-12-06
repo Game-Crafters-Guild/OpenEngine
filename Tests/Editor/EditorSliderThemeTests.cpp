@@ -65,7 +65,8 @@ uint32_t CustomColor(const UIElement& element, StringId var)
 // A real UIManager over the editor's slider sheets, plus any sheet the test appends after them.
 struct SliderThemeFixture
 {
-    std::unique_ptr<GameEngine::Rendering::IDevice> Device;
+    // First member: destroyed last, after the UIManager released its buffers.
+    SharedDeviceReleaseRetirement ReleaseRetirement;
     std::unique_ptr<UIManager> Ui;
     Slider* Plain = nullptr;
     GameEngine::EditorUI::ItemSizeSlider* SizeSlider = nullptr;
@@ -74,10 +75,10 @@ struct SliderThemeFixture
     // False only without a Vulkan device; an editor sheet that does not read or parse fails the test.
     bool Build(const std::string& appendedCss = {})
     {
-        Device = MakeHeadlessDevice();
-        if (!Device)
+        GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+        if (!device)
             return false;
-        Ui = std::make_unique<UIManager>(Device.get());
+        Ui = std::make_unique<UIManager>(device);
         Ui->SetLayoutSizeOverride(kViewportW, kViewportH);
 
         std::vector<std::string> sources;

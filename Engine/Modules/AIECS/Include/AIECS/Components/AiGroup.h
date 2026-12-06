@@ -19,6 +19,10 @@ struct AiGroup
     uint32 RecordCapacity = 64;
     /// The AI ticks a record stays after its last sighting (AI::RecordStore::ForgetTicks).
     uint32 ForgetTicks = 200;
+    /// The key of the AI ticks of the agents that decide with the group (AiAgent::DecideWithGroup);
+    /// 0 means not set. AiDecideSystem sets it from the group entity at the first decision of such an
+    /// agent, and a scene save keeps it. A copy keeps the key: set it to 0 on the copy to give it its own.
+    uint32 TickKey = 0;
     /// AI::RecordStore::ClearOnSight.
     bool ClearOnSight = true;
     /// True when the group's sensors write entity handle ids as record subjects and owners. A scene

@@ -1,12 +1,12 @@
 #include "ShaderGraph/GraphPreview/GraphPreviewMaterialRuntime.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
 #include "EditorContext.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"

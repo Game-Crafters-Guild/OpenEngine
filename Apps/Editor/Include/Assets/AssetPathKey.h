@@ -1,6 +1,8 @@
 #pragma once
 
 #include "AssetCore/PathNormalization.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <filesystem>
 #include <optional>
@@ -46,6 +48,35 @@ inline std::string AssetPathKey(const std::filesystem::path& path)
     return key;
 }
 
+// The file name of `path` in UTF-8 as its folder on disk lists it, for a title; unlike the lexical functions here, this
+// reads the folder. A registry path arrives case-folded, while the asset browser shows the on-disk case.
+// The name as given when the folder cannot be read or lists no name that equals it, ignoring case.
+inline std::string OnDiskFileName(const std::filesystem::path& path)
+{
+    std::string name = PathToUtf8(path.filename());
+    if (name.empty())
+        return name;
+
+    const std::filesystem::path parent = path.parent_path();
+    if (parent.empty())
+        return name;
+
+    std::error_code ec;
+    std::filesystem::directory_iterator it(parent, ec);
+    if (ec)
+        return name;
+
+    for (const auto& entry : it)
+    {
+        const std::string candidate = PathToUtf8(entry.path().filename());
+        if (candidate == name)
+            return name; // exact match on disk; nothing to correct
+        if (EqualsIgnoreCase(candidate, name))
+            return candidate;
+    }
+    return name;
+}
+
 // True when `item` sits directly inside `dir` — one level down, not `dir`
 // itself. Purely lexical: create and rename events name paths that may not
 // exist yet, so this must never consult the filesystem.
@@ -68,7 +99,7 @@ inline bool IsUnderAssetDirKey(std::string_view dirKey, std::string_view descend
 {
     if (dirKey.empty() || descendantKey.size() <= dirKey.size())
         return false;
-    if (descendantKey.compare(0, dirKey.size(), dirKey) != 0)
+    if (!descendantKey.starts_with(dirKey))
         return false;
     return dirKey.back() == '/' || descendantKey[dirKey.size()] == '/';
 }

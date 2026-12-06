@@ -85,7 +85,6 @@ GameViewController::RecordRoute GameViewController::ChooseRecordRoute(const Reco
 void GameViewController::DeactivateRenderView()
 {
     m_DeclaredCamera.reset();
-    UpdateExposureReadback(false);
     if (m_RenderServices)
     {
         if (m_ViewId != 0)
@@ -107,7 +106,7 @@ void GameViewController::UpdateExposureReadback(bool enabled)
         return;
     auto* readback = m_RenderServices->GetFeature<Engine::Renderer::ExposureReadbackFeature>();
     if (!readback && enabled)
-        readback = &m_RenderServices->EnsureFeature<Engine::Renderer::ExposureReadbackFeature>();
+        readback = &m_RenderServices->EnsureFeature<Engine::Renderer::ExposureReadbackFeature>(m_RenderServices->Views());
     if (readback)
         readback->SetReadbackEnabled(m_ViewId, enabled);
 }
@@ -139,8 +138,9 @@ void GameViewController::HandleGameUiPointerMove(bool over, float x, float y, in
     GameUI::SetHost(m_GameUI.get());
     if (!over)
     {
-        // The pointer left the view. Its release lands outside the view and never
-        // reaches this host, so nothing waits for it.
+        // The view stopped delivering the pointer: the pointer left it with no press, or
+        // the view was hidden, rebound or moved to another window. A release that never
+        // reaches this host is not waited for.
         m_GameUI->CancelPointer(GameUIHost::PrimaryButtonState::Released);
         return;
     }
@@ -150,7 +150,7 @@ void GameViewController::HandleGameUiPointerMove(bool over, float x, float y, in
     {
         // Over the view, but the UI it would reach is gone or not laid out yet: cancel
         // from the host's own button state; a held press waits for its release here.
-        m_GameUI->OnPointerLeave();
+        m_GameUI->CancelGesture();
         return;
     }
     // The host's UIManager receives no key events in the editor: each move replaces
@@ -287,10 +287,8 @@ bool GameViewController::DeclareClearRG(Rendering::RenderGraph::RGFrame& frame,
             RenderGraph::RGAttachmentOps ops{};
             ops.Load = RenderGraph::RGLoadOp::Clear;
             ops.Store = RenderGraph::RGStoreOp::Store;
-            ops.Clear.Color[0] = kGameViewNoCameraClearRgb;
-            ops.Clear.Color[1] = kGameViewNoCameraClearRgb;
-            ops.Clear.Color[2] = kGameViewNoCameraClearRgb;
-            ops.Clear.Color[3] = 1.0f;
+            ops.Clear.Color = ColorLinear(kGameViewNoCameraClearRgb, kGameViewNoCameraClearRgb,
+                                          kGameViewNoCameraClearRgb, 1.0f);
             p.AttachColor(0, color, ops);
         },
         [](RenderGraph::RGContext&) {});
@@ -467,7 +465,7 @@ bool GameViewController::DeclareGameUICompositeRG(Rendering::RenderGraph::RGFram
     const uint64_t worldId = world ? world->GetWorldId() : 0;
     const uint64_t generation = world ? world->GetLifecycleResetGeneration() : 0;
     if (worldId != m_GameUiWorldId || generation != m_GameUiWorldGeneration)
-        m_GameUI->OnPointerLeave();
+        m_GameUI->CancelGesture();
     m_GameUI->SyncDocuments(world);
     m_GameUiWorldId = worldId;
     m_GameUiWorldGeneration = generation;
@@ -571,7 +569,7 @@ void GameViewController::DeclarePostPipelinePassesRG(Rendering::RenderGraph::RGF
     // gate on the same value or a recording stops matching the screen.
     const float debandLsb = Engine::Renderer::ResolveViewDebandThresholdLsb(m_RenderServices);
     const Engine::Renderer::ViewFinalizeResult view = Engine::Renderer::DeclareViewFinalize(
-        frame, out.Out, m_RenderServices->GetPipelineOutputSpaceRG(), "game_main", debandLsb,
+        frame, out.Out, out.Out, m_RenderServices->GetPipelineOutputSpaceRG(), "game_main", debandLsb,
         presentedFormat, /*hostRefusal=*/hdrMovieThisFrame);
     const bool viewEncoded = view.Space == UI::UITextureSpace::SdrFinalized();
     const Rendering::Passes::FinalizeInputSpace viewInputSpace =

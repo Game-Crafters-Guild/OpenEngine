@@ -579,18 +579,15 @@
 	border-color: var(--ui_color_accent);
 }
 
+/* The typed text ends where the hint ends: the end padding reads the inset that the control's
+   root sets (.search-field-with-filter). */
 .search-field-with-filter-input,
 .panel-search-field {
 	width: 100%;
 	height: 100%;
-	padding-right: 32px;
+	padding-right: var(--ui_field_placeholder_right);
 	position: relative;
 	z-index: 10;
-}
-
-.search-field-with-filter.has-search-filter .search-field-with-filter-input,
-.panel-search-bar.has-search-filter .panel-search-field {
-	padding-right: 52px;
 }
 
 /* A line box centered in the 24px field leaves the capitals half a pixel and the lowercase two
@@ -614,8 +611,14 @@
 	background-color: transparent;
 }
 
-/* The filter dropdown takes 20px more of the field's trailing edge. */
-.search-field-with-filter.has-search-filter {
+/* The filter dropdown takes 20px more of the field's trailing edge while it shows. The dropdown
+   shows in these two states (.search-field-with-filter-dropdown.dropdown below); at rest it is
+   invisible, and the text and the hint keep that room. */
+.search-field-with-filter.has-search-filter.active {
+	--ui_field_placeholder_right: 52px;
+}
+
+.search-field-with-filter.has-search-filter:focus-within {
 	--ui_field_placeholder_right: 52px;
 }
 
@@ -844,16 +847,23 @@ Label.dragging {
 	min-width: 0;
 }
 
-/* Vector3 components must shrink further than a standalone float field so X/Y/Z
-   can coexist in a narrow inspector column. Tight horizontal padding gives the
-   numeric text more usable interior space before the box hits its min-width.
-   No overflow rules needed: a TextInput always clips its own glyphs to its box
-   when they overflow (and scrolls while editing), so long formatted values
-   never draw over the next axis label. */
-.inspector-vector3 .float-field .float-field-input,
+/* A unit written with no space before it (the degree sign, "10.0°") sits against the value. */
+.has-suffix.suffix-after-text.suffix-joined > .field-suffix-slot {
+	margin-left: 0px;
+}
+
+/* The X, Y and Z boxes of a Vector3 have a tight horizontal padding, so a narrow column shows more of each value.
+   On a graph node this rule ties with the graph's value-box rule. theme.css loads node-graph.css after this sheet, so
+   the graph's inset wins. */
 .vector3-field .float-field-input {
-	min-width: 40px;
 	padding: 4px 8px;
+}
+
+/* Each X, Y and Z box shrinks to its share of the field, down to its padding and border, so the boxes do not lie over
+   each other. A TextInput clips its own text. This rule and the inspector's 70 px floor above both have three classes;
+   this rule comes later in this sheet, so it wins. */
+.vector3-field .float-field .float-field-input {
+	min-width: 0;
 }
 /* Value box: accent border + white text when focus */
 .value-box.float-field .float-field-input:focus,
@@ -1497,26 +1507,18 @@ button.record-icon.secondary.active,
    Drag/drop rejection tooltip (DropFeedback.reason)
    ------------------------------------------------ */
 
+/* The plate of a refused drop's reason (its fill, edge and wrap are the UI module's default sheet). Its height
+   follows the text, so a reason of two lines stays inside it (DragDropOverlay places it under the pointer). */
 .dnd-tooltip {
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	background-color: rgba(10, 10, 10, 0.92);
-	border-width: 0px;
-	height: 24px;
-	min-width: 200px;
-	border-color: rgba(255, 255, 255, 0.31);
-	border-radius: var(--ui_radius_md);
-	padding: 4px 12px;
+	padding: 6px 10px;
 	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-	max-width: 400px;
 }
 
-.dnd-tooltip .dnd-tooltip-text {
-	width: 100%;
+/* No percent width: it resolves before the wrap and lets the text escape. */
+.dnd-tooltip-text {
 	font-size: var(--ui_font_size_list);
 	color: rgba(255, 255, 255, 0.96);
-	text-align: center;
+	text-align: left;
 	padding: 0;
 	margin: 0;
 }
@@ -1567,24 +1569,13 @@ button.record-icon.secondary.active,
 	overflow: hidden;
 }
 
-/* Drag/drop ghost (payload display label) */
+/* Drag/drop ghost (payload display label) on the drag's plate (the UI module's default sheet), under and right
+   of the pointer (DragDropOverlay). The `.drag-ghost` rule of core.css draws the whole ghost at 0.9 opacity. */
 .dnd-ghost {
-	display: flex;
-	flex-direction: row;
-	align-items: center;
 	gap: 8px;
 	height: 24px;
-	background-color: rgba(13, 13, 13, 0.72);
-	border-radius: var(--ui_radius_md);
 	padding: 6px 12px;
 	box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
-	opacity: 0.5;
-}
-
-.dnd-ghost.dnd-ghost-multi {
-	opacity: 0.65;
-	/* Subtle “stack” feel (SortableJS multi-drag style) */
-	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25), 3px 3px 0 rgba(255, 255, 255, 0.06);
 }
 
 .dnd-ghost .dnd-ghost-icon {
@@ -1607,6 +1598,7 @@ button.record-icon.secondary.active,
 
 .dnd-ghost.dnd-ghost-has-thumbnail {
 	background-color: transparent;
+	border-width: 0px;
 	box-shadow: none;
 	height: auto;
 	padding: 0;
@@ -1618,7 +1610,7 @@ button.record-icon.secondary.active,
 }
 
 .dnd-ghost.dnd-ghost-has-thumbnail .dnd-ghost-text {
-	background-color: rgba(13, 13, 13, 0.72);
+	background-color: var(--ui_color_drag_plate);
 	border-radius: var(--ui_radius_md);
 	padding: 6px 12px;
 }
@@ -1671,22 +1663,12 @@ button.record-icon.secondary.active,
 	display: none;
 }
 
-/* Hierarchy drags mirror a compact tree row: actual entity preview + row text.
-   Keep these after the generic thumbnail rules because entity previews can also
-   be model thumbnails, but should remain row-sized rather than expanding to 64px. */
-.dnd-ghost.dnd-ghost-entity-row,
-.dnd-ghost.dnd-ghost-entity-row.dnd-ghost-has-thumbnail {
+/* Hierarchy drags mirror a compact tree row: actual entity preview + row text. An entity ghost never takes
+   .dnd-ghost-has-thumbnail (DragDropOverlay), so it keeps this row plate with a model thumbnail too. */
+.dnd-ghost-entity-row {
 	height: 22px;
 	gap: 6px;
 	padding: 2px 8px;
-	background-color: rgba(12, 12, 12, 0.82);
-	box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
-	opacity: 0.85;
-}
-
-.dnd-ghost.dnd-ghost-entity-row.dnd-ghost-multi {
-	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25), 3px 3px 0 rgba(255, 255, 255, 0.06);
-	opacity: 0.85;
 }
 
 .dnd-ghost.dnd-ghost-entity-row .dnd-ghost-icon,
@@ -1887,9 +1869,8 @@ button.record-icon.secondary.active,
 	background-color: transparent;
 	border-width: 0;
 	border-style: none;
-	/* Hit-test compares z-index flat across stacking contexts, so the base
-	   rule's 20 loses to the menu overlay's own ordering and presses fall
-	   through to the input underneath. High enough to win inside the menu. */
+	/* Orders the button after the input it lies on, its sibling, so the
+	   button paints on top and takes the press. */
 	z-index: 10000;
 }
 

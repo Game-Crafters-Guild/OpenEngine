@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -43,5 +45,20 @@ enum class ScriptCompileStep : std::uint8_t
 /// generated project, so it cannot compile without one.
 ScriptCompileStep DecideScriptCompile(const ShippedScriptSources& sources, bool generatedProjectExists,
                                       bool nativeAot);
+
+/// The Player's generated CMakeLists.txt, which compiles the game's native scripts, or `Error` naming a refused path.
+struct PlayerCMakeListsGenerationResult
+{
+    std::string Text;
+    std::string Error;
+};
+
+/// `templateText` with each `@GE_...@` placeholder replaced in one pass. Every path reaches CMake as one argument
+/// read back as written, or the export refuses it by name: ';', "$<", a '[' or ']' without its pair, '\' off Windows,
+/// and on Windows a name with no exact UTF-8 form.
+PlayerCMakeListsGenerationResult GeneratePlayerCMakeLists(std::string_view templateText, std::string_view gameName,
+                                                          const std::filesystem::path& sdkCMakeDir,
+                                                          const std::vector<std::filesystem::path>& sources,
+                                                          std::string_view appIconSection);
 
 } // namespace GameEngine

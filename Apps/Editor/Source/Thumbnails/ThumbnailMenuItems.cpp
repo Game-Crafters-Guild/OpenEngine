@@ -13,7 +13,10 @@ void RegisterThumbnailMenuItems(IThumbnailProvider& provider)
 {
     EditorMenuRegistry::Get().RegisterDirectoryMenuItem(
         {"Generate Thumbnails", 0, EditorIcons::kCamera,
-         [&provider](const std::filesystem::path& folder) { provider.GenerateFolderThumbnails(folder); }});
+         [&provider](const std::filesystem::path& folder) {
+             provider.GenerateFolderThumbnails(folder);
+             return EditorDirectoryItemOutcome::NoFile();
+         }});
 }
 
 } // namespace GameEngine::Editor

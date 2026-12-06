@@ -14,6 +14,7 @@
 #include "EngineLogCapture.h"
 #include "Logger/Logger.h"
 #include "Scene/ReflectionSceneSchema.h"
+#include "Scene/SceneDoc.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "SplineECS/SplineService.h"
@@ -118,7 +119,7 @@ class SplineSceneSerialization : public testing::Test
     std::string Portable(const ECS::World& world, ECS::EntityHandle entity)
     {
         std::vector<std::string> lines;
-        Scene::SceneSchemaRegistry::Find("Spline")->Serialize(world, entity, {}, lines);
+        Scene::SceneSchemaRegistry::Find("Spline")->Serialize(world, entity, Scene::SceneWriteContext::WithoutWorld(), lines);
         std::string result;
         for (const auto& line : lines)
             result += line + '\n';
@@ -135,12 +136,17 @@ class SplineSceneSerialization : public testing::Test
             "\nSplineComponent.DefaultRadius = 99\nSplineComponent.Enabled = false\n";
     }
 
-    bool Write(const std::filesystem::path& path, const std::string& body)
+    static bool WriteText(const std::filesystem::path& path, const std::string& text)
     {
         std::ofstream file(path);
-        file << "[scene name=\"Spline serialization\" version=1]\n[entity id=\"curve\"]\n" << body;
+        file << text;
         file.close();
         return file.good();
+    }
+
+    bool Write(const std::filesystem::path& path, const std::string& body)
+    {
+        return WriteText(path, "[scene name=\"Spline serialization\" version=1]\n[entity id=\"curve\"]\n" + body);
     }
 
     static std::string Read(const std::filesystem::path& path)
@@ -158,6 +164,74 @@ class SplineSceneSerialization : public testing::Test
         EXPECT_FALSE(degradation.IsDegraded());
         SplineECS::SplineExtractionSystem{}.Update(world, 0);
         return loaded && !degradation.IsDegraded();
+    }
+
+    // A spline block of two points, then one more point line that names the point `index`.
+    static std::string TwoPointsAndAPointLine(std::string_view index)
+    {
+        return "Spline.type = 2\nSpline.closed = false\nSpline.pointCount = 2\n"
+               "Spline.point0.position = (1, 2, 3)\nSpline.point1.position = (4, 5, 6)\n"
+               "Spline.point" + std::string(index) + ".position = (7, 8, 9)\n";
+    }
+
+    // The service spline of the "curve" entity, or null when the load gave it none.
+    const Spline::SplineData* LoadedSpline(ECS::World& world)
+    {
+        const auto entity = Find(world);
+        if (!entity.IsValid())
+            return nullptr;
+        return SplineECS::SplineService::Get().GetSplineData(Stored(world, entity));
+    }
+
+    static void ExpectPosition(const Spline::SplineData& data, size_t index, float x, float y, float z)
+    {
+        ASSERT_LT(index, data.Points.size());
+        const Mathematics::Vector3& position = data.Points[index].Position;
+        EXPECT_EQ(position.x, x) << "point " << index;
+        EXPECT_EQ(position.y, y) << "point " << index;
+        EXPECT_EQ(position.z, z) << "point " << index;
+    }
+
+    // Applies the spline line `key = value` with no file to a spline entity of two points: the schema
+    // refuses it with `range` in its message, and both points stay as they were.
+    void ExpectTheSchemaRefuses(std::string_view key, std::string_view value, std::string_view range)
+    {
+        ECS::World world;
+        const Handle handle = Create();
+        const auto entity = Attach(world, handle);
+        std::string error;
+        EXPECT_FALSE(Scene::SceneSchemaRegistry::Find("Spline")->ApplyProperty(world, entity, {}, key, value, &error));
+        EXPECT_NE(error.find(range), std::string::npos) << error;
+        const Spline::SplineData* data = SplineECS::SplineService::Get().GetSplineData(handle);
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(data->Points.size(), 2u);
+        ExpectPosition(*data, 0, -4, 2, -8);
+        ExpectPosition(*data, 1, 7, 5, 3);
+    }
+
+    // Reads the scene at `path` into a world that holds a spline entity of two points. The read fails at
+    // `line` of `file` with the fix, and the world keeps its entity and both points.
+    void ExpectTheReadStopsAt(const std::filesystem::path& path, const std::filesystem::path& file, int line)
+    {
+        ECS::World world;
+        Attach(world, Create());
+        const std::size_t entities = world.GetEntityCount();
+
+        Scene::SceneReadOptions options;
+        const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(world, path, options);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.Error->file.filename(), file.filename());
+        EXPECT_EQ(result.Error->line, line);
+        EXPECT_NE(result.Error->message.find("Split the curve into two or more spline entities"), std::string::npos)
+            << result.Error->message;
+        EXPECT_FALSE(result.Error->worldCleared);
+
+        EXPECT_EQ(world.GetEntityCount(), entities);
+        const Spline::SplineData* data = LoadedSpline(world);
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(data->Points.size(), 2u);
+        ExpectPosition(*data, 0, -4, 2, -8);
+        ExpectPosition(*data, 1, 7, 5, 3);
     }
 };
 
@@ -333,7 +407,7 @@ TEST_F(SplineSceneSerialization, ServiceHandleWordsAreTransientInReflection)
     const auto entity = Attach(world, handle);
     const Scene::ReflectionSceneSchema reflected(typeId, "SplineComponent");
     std::vector<std::string> lines;
-    reflected.Serialize(world, entity, {}, lines);
+    reflected.Serialize(world, entity, Scene::SceneWriteContext::WithoutWorld(), lines);
     for (const auto& line : lines)
     {
         EXPECT_EQ(line.find("SplineDataIndex"), std::string::npos) << line;
@@ -509,5 +583,195 @@ TEST_F(SplineSceneSerialization, ARoadsVergeRoundTripsAndASceneWithoutItLoadsWit
     EXPECT_EQ(bareRoad->VergeWidth, defaults.VergeWidth);
     EXPECT_EQ(bareRoad->VergeHeight, defaults.VergeHeight);
     EXPECT_TRUE(bareRoad->VergeMaterial.IsNull());
+}
+
+// The spline block of the example scene OceanRibbonLookdev.scene loads as written: the count line
+// first, then some fields of some points.
+TEST_F(SplineSceneSerialization, ACommittedSplineBlockLoadsItsPointsAsWritten)
+{
+    const auto path = directory / "committed.scene";
+    ASSERT_TRUE(Write(path, "Spline.enabled = true\nSpline.type = 0\nSpline.closed = false\n"
+                            "Spline.defaultRadius = 2\nSpline.pointCount = 5\n"
+                            "Spline.point0.position = (-5, 0, -100)\nSpline.point1.position = (-5, 0, -10)\n"
+                            "Spline.point2.position = (10, 0, 20)\nSpline.point3.position = (10, 0, 100)\n"
+                            "Spline.point4.position = (-10, 0, 330)\nSpline.point3.radius = 2.5\n"
+                            "Spline.point4.radius = 9\n"));
+
+    ECS::World loaded;
+    ASSERT_TRUE(Load(loaded, path));
+    const Spline::SplineData* data = LoadedSpline(loaded);
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(data->Points.size(), 5u);
+    ExpectPosition(*data, 0, -5, 0, -100);
+    ExpectPosition(*data, 1, -5, 0, -10);
+    ExpectPosition(*data, 2, 10, 0, 20);
+    ExpectPosition(*data, 3, 10, 0, 100);
+    ExpectPosition(*data, 4, -10, 0, 330);
+    EXPECT_EQ(data->Points[3].Radius, 2.5f);
+    EXPECT_EQ(data->Points[4].Radius, 9.0f);
+}
+
+struct BadPointIndex
+{
+    const char* Name;
+    const char* Index;
+};
+
+class SplinePointIndexRefusal : public SplineSceneSerialization, public testing::WithParamInterface<BadPointIndex>
+{
+};
+
+// A point line whose index is not a whole number is refused alone: the load report holds its line
+// once with the fix, and the points of the other lines stay as written.
+TEST_P(SplinePointIndexRefusal, IsReportedOnceAndChangesNoPoint)
+{
+    const std::string key = std::string("point") + GetParam().Index + ".position";
+    const auto path = directory / "bad-index.scene";
+    ASSERT_TRUE(Write(path, TwoPointsAndAPointLine(GetParam().Index)));
+
+    ECS::World loaded;
+    Scene::SceneReadOptions options;
+    const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(loaded, path, options);
+    ASSERT_TRUE(result) << result.Error->message;
+
+    const Spline::SplineData* data = LoadedSpline(loaded);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(data->Points.size(), 2u);
+    ExpectPosition(*data, 0, 1, 2, 3);
+    ExpectPosition(*data, 1, 4, 5, 6);
+
+    ASSERT_EQ(result.Degradation.skips.size(), 1u);
+    EXPECT_EQ(result.Degradation.skips[0].field, key);
+    EXPECT_NE(result.Degradation.skips[0].message.find("from 0 to 932,066"), std::string::npos)
+        << result.Degradation.skips[0].message;
+}
+
+std::string BadPointIndexName(const testing::TestParamInfo<BadPointIndex>& info)
+{
+    return info.param.Name;
+}
+
+INSTANTIATE_TEST_SUITE_P(Index, SplinePointIndexRefusal,
+                         testing::Values(BadPointIndex{"NegativeSign", "-1"},
+                                         BadPointIndex{"TrailingLetters", "1a"},
+                                         BadPointIndex{"Empty", ""}),
+                         BadPointIndexName);
+
+// With no file, the schema refuses a point key that has no field and changes no point.
+TEST_F(SplineSceneSerialization, APointKeyWithNoFieldIsRefusedByTheSchemaAndChangesNoPoint)
+{
+    ExpectTheSchemaRefuses("point3", "(7, 8, 9)", "point<N>.<field>");
+}
+
+class SplinePointIndexPastTheLimit : public SplineSceneSerialization,
+                                     public testing::WithParamInterface<BadPointIndex>
+{
+};
+
+// With no file, as the debug server and a version-control revert apply a line, the schema refuses a
+// point index past the limit and changes no point.
+TEST_P(SplinePointIndexPastTheLimit, IsRefusedByTheSchemaAndChangesNoPoint)
+{
+    ExpectTheSchemaRefuses(std::string("point") + GetParam().Index + ".position", "(7, 8, 9)", "from 0 to 932,066");
+}
+
+// A file whose point line names an index past the limit does not read: the error names that line.
+TEST_P(SplinePointIndexPastTheLimit, StopsTheReadOfTheFile)
+{
+    const auto path = directory / "index-past-limit.scene";
+    ASSERT_TRUE(Write(path, TwoPointsAndAPointLine(GetParam().Index)));
+    ExpectTheReadStopsAt(path, path, 8);
+}
+
+INSTANTIATE_TEST_SUITE_P(Index, SplinePointIndexPastTheLimit,
+                         testing::Values(BadPointIndex{"LargestUnsigned32", "4294967295"},
+                                         BadPointIndex{"PastUnsigned32", "4294967296"},
+                                         BadPointIndex{"PastPointLimit", "932067"}),
+                         BadPointIndexName);
+
+// With no file, the schema refuses a count above the limit and changes no point.
+TEST_F(SplineSceneSerialization, ACountLineAboveThePointLimitIsRefusedByTheSchemaAndChangesNoPoint)
+{
+    ExpectTheSchemaRefuses("pointcount", "932068", "from 0 to 932,067");
+}
+
+// A file whose count line is above the limit does not read: the error names the count line.
+TEST_F(SplineSceneSerialization, ACountLineAboveThePointLimitStopsTheReadOfTheFile)
+{
+    const auto path = directory / "count-past-limit.scene";
+    ASSERT_TRUE(Write(path, "Spline.type = 2\nSpline.closed = false\nSpline.pointCount = 932068\n"
+                            "Spline.point0.position = (1, 2, 3)\nSpline.point1.position = (4, 5, 6)\n"));
+    ExpectTheReadStopsAt(path, path, 5);
+}
+
+// A prefab file that the scene places, with a count above the limit, stops the read of the scene: the
+// error names the prefab file and its count line.
+TEST_F(SplineSceneSerialization, APrefabSourceAboveThePointLimitStopsTheReadOfTheScene)
+{
+    const auto prefab = directory / "long-curve.prefab";
+    ASSERT_TRUE(WriteText(prefab, "[prefab version=1]\n[entity id=\"root\"]\nSpline.type = 2\n"
+                                  "Spline.pointCount = 932068\n"));
+    const auto path = directory / "places-long-curve.scene";
+    ASSERT_TRUE(WriteText(path, "[scene name=\"Spline prefab\" version=1]\n"
+                                "[resource id=\"p\" path=\"long-curve.prefab\"]\n[prefab id=\"crate\" source=\"p\"]\n"));
+    ExpectTheReadStopsAt(path, prefab, 4);
+}
+
+// A changed field of a prefab instance that sets a count above the limit stops the read of the scene.
+TEST_F(SplineSceneSerialization, AnInstanceCountAboveThePointLimitStopsTheReadOfTheScene)
+{
+    ASSERT_TRUE(WriteText(directory / "curve.prefab", "[prefab version=1]\n[entity id=\"root\"]\nSpline.type = 2\n"
+                                                      "Spline.pointCount = 2\n"));
+    const auto path = directory / "long-instance.scene";
+    ASSERT_TRUE(WriteText(path, "[scene name=\"Spline instance\" version=1]\n"
+                                "[resource id=\"p\" path=\"curve.prefab\"]\n[prefab id=\"crate\" source=\"p\"]\n"
+                                "Spline.pointCount = 932068\n"));
+    ExpectTheReadStopsAt(path, path, 4);
+}
+
+// A block longer than the 128 lines that the read checks on the stack is checked whole: a point line past
+// the limit after 130 other lines stops the read at its own line.
+TEST_F(SplineSceneSerialization, ALongBlockWithAPointLinePastTheLimitStopsTheReadOfTheFile)
+{
+    constexpr int kLinesBeforeIt = 130;
+    std::string body;
+    for (int index = 0; index < kLinesBeforeIt; ++index)
+        body += "Spline.point" + std::to_string(index) + ".radius = 1\n";
+    body += "Spline.point932067.position = (7, 8, 9)\n";
+    const auto path = directory / "long-block.scene";
+    ASSERT_TRUE(Write(path, body));
+    ExpectTheReadStopsAt(path, path, kLinesBeforeIt + 3);
+}
+
+// A block at the point limit passes the validation of the file. The test reads the document and makes
+// no world, so it allocates no point list.
+TEST_F(SplineSceneSerialization, ABlockAtThePointLimitPassesTheValidation)
+{
+    const std::string text = "[scene name=\"Spline serialization\" version=1]\n[entity id=\"curve\"]\n"
+                             "Spline.pointCount = 932067\nSpline.point932066.position = (1, 2, 3)\n";
+    Scene::SceneDoc doc;
+    std::string error;
+    ASSERT_TRUE(Scene::ParseDocument(directory / "at-limit.scene", text, doc, &error)) << error;
+    EXPECT_TRUE(Scene::ValidateDocument(doc, &error)) << error;
+}
+
+// A point line past the count grows the list to hold that point.
+TEST_F(SplineSceneSerialization, APointLinePastTheCountGrowsTheListToIt)
+{
+    const auto path = directory / "grows.scene";
+    ASSERT_TRUE(Write(path, TwoPointsAndAPointLine("5")));
+
+    ECS::World loaded;
+    Scene::SceneReadOptions options;
+    const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(loaded, path, options);
+    ASSERT_TRUE(result) << result.Error->message;
+    EXPECT_FALSE(result.Degradation.IsDegraded());
+
+    const Spline::SplineData* data = LoadedSpline(loaded);
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(data->Points.size(), 6u);
+    ExpectPosition(*data, 0, 1, 2, 3);
+    ExpectPosition(*data, 1, 4, 5, 6);
+    ExpectPosition(*data, 5, 7, 8, 9);
 }
 } // namespace

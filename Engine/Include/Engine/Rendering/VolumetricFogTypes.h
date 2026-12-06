@@ -1,5 +1,9 @@
 #pragma once
 
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Types/Color.h"
+
 #include <cstdint>
 
 namespace GameEngine::Engine::Renderer
@@ -33,15 +37,16 @@ struct VolumetricFogLocalVolume
     float weight = 1.0f;
     float density = 0.02f;
     float blendDistance = 0.0f;
-    float center[3] = {0.0f, 0.0f, 0.0f};
-    float axisX[3] = {1.0f, 0.0f, 0.0f};
-    float axisY[3] = {0.0f, 1.0f, 0.0f};
-    float axisZ[3] = {0.0f, 0.0f, 1.0f};
-    float halfExtents[3] = {0.5f, 0.5f, 0.5f};
-    float albedo[3] = {0.82f, 0.78f, 0.72f};
-    float emission[3] = {0.0f, 0.0f, 0.0f};
-    float gradientLowTint[3] = {1.0f, 1.0f, 1.0f};
-    float gradientHighTint[3] = {1.0f, 1.0f, 1.0f};
+    // The exact world position: each view moves it to its own render origin (ViewRelativePoint).
+    Mathematics::WorldPosition center;
+    Mathematics::Vector3 axisX{1.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 axisY{0.0f, 1.0f, 0.0f};
+    Mathematics::Vector3 axisZ{0.0f, 0.0f, 1.0f};
+    Mathematics::Vector3 halfExtents{0.5f, 0.5f, 0.5f};
+    ColorLinear albedo{0.82f, 0.78f, 0.72f};
+    ColorLinear emission{0.0f, 0.0f, 0.0f};
+    ColorLinear gradientLowTint{1.0f, 1.0f, 1.0f};
+    ColorLinear gradientHighTint{1.0f, 1.0f, 1.0f};
     float gradientStrength = 0.0f;
     float densityThreshold = 0.0f;
     float densityThresholdSoftness = 0.15f;

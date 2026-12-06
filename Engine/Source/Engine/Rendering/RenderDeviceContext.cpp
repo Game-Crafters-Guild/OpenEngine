@@ -4,6 +4,7 @@
 #include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
 #include "Platform/Capabilities.h"
+#include "Platform/Window.h"
 #include "Rendering/Core/Device.h"
 
 #include <chrono>
@@ -27,8 +28,17 @@ void RenderDeviceContext::BeginDeviceCreation(JobSystem::JobChannel& channel, co
            "RenderDeviceContext::BeginDeviceCreation needs a context without a device");
     m_OwnsDevice = true;
     m_CreationDesc = desc;
-    if (Platform::SupportsTransientThreads())
-        m_DeviceCreation = channel.Submit([this]() { return CreateOwnedDevice(*m_CreationDesc); });
+    if (!Platform::SupportsTransientThreads())
+        return;
+    // The device asks the window system for its surface extensions, so the window system starts
+    // here, on the calling thread, before the job. When it cannot start, Initialize creates the device.
+    if (desc.enableSwapchain && !Platform::Window::Initialize())
+    {
+        Logger::Log::Error("RenderDeviceContext::BeginDeviceCreation: the window system did not start, so no job "
+                           "creates the device. Install or update the display driver; the error above names the cause.");
+        return;
+    }
+    m_DeviceCreation = channel.Submit([this]() { return CreateOwnedDevice(*m_CreationDesc); });
 }
 
 RenderDeviceContext::OwnedDeviceResult RenderDeviceContext::CreateOwnedDevice(const DeviceDesc& desc)

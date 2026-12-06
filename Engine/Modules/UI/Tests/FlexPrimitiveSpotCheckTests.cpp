@@ -32,6 +32,7 @@
 
 #include "UI/UIElement.h"
 #include "UI/UIPrimitive.h"
+#include "UIManager/UIRenderCacheAccess.h"
 
 #include <gtest/gtest.h>
 
@@ -39,6 +40,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+using RenderCache = GameEngine::UIRenderCacheAccess::RenderCache;
 
 using GameEngine::UI::PrimitiveMode;
 using GameEngine::UI::UIPrimitive;
@@ -300,10 +303,11 @@ TEST_P(FlexPrimitiveSpotCheck, BorderedContainerRingAndChildQuads)
     // Clip: same slot the children reference, sized in physical px.
     const GameEngine::UIElement* clipOwner = fx.Element("p3root");
     ASSERT_NE(clipOwner, nullptr);
-    ASSERT_NE(clipOwner->m_ClipSlotIdx, GameEngine::UI::kNoClip)
+    const RenderCache& clipOwnerCache = GameEngine::UIRenderCacheAccess::Cache(*clipOwner);
+    ASSERT_NE(clipOwnerCache.ClipSlotIndex, GameEngine::UI::kNoClip)
         << "overflow:hidden owner must own a clip slot";
     const GameEngine::UI::UIClipRect* clip =
-        fx.Manager().PeekClipRectForTesting(clipOwner->m_ClipSlotIdx);
+        fx.Manager().PeekClipRectForTesting(clipOwnerCache.ClipSlotIndex);
     ASSERT_NE(clip, nullptr);
 
     // The overflow clip region is the PADDING box (css-overflow-3): content is

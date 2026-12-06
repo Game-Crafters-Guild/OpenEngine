@@ -2,6 +2,8 @@
 // settings (ResolveBuildGlobalRenderPipeline: the assigned one, else the pipeline the editor
 // renders the project with, else ForwardPlus) and the collector ships it and no other: the
 // engine pipelines the build tree stages and the project pipelines nothing assigns stay out.
+// The editor's own pipeline setting is normalized against the asset roots before it is used
+// (NormalizeConfiguredRenderPipelinePath).
 //
 // Its own process: the resolver reads the build settings of EngineCore's workspace root, so
 // each test points that process-wide root at a temporary project.
@@ -10,6 +12,8 @@
 #include "Assets/AssetRegistry.h"
 #include "Core/Engine.h"
 #include "Editor/Settings/BuildRenderPipelineSettings.h"
+#include "Editor/Settings/Render/RenderPipelineSettings.h"
+#include "Editor/Settings/SettingsStore.h"
 #include "Engine/Build/AssetCollector.h"
 #include "TestTempDir.h"
 
@@ -120,4 +124,61 @@ TEST_F(BuildRenderPipelineExport, NoPipelineAssignedShipsOnlyForwardPlus)
         manifest.FindByGuid(GuidOf(m_EditorAssets / "RenderPipelines" / "ForwardPlus.rendergraph"));
     ASSERT_NE(entry, nullptr);
     EXPECT_EQ(entry->sourceAlias, std::string(kAssetSourceAliasEditor));
+}
+
+TEST_F(BuildRenderPipelineExport, AnEditorPipelineSettingLosesALeadingAssetsFolderOnly)
+{
+    bool migrated = false;
+    const fs::path prefixed = Editor::NormalizeConfiguredRenderPipelinePath(
+        "Assets/RenderPipelines/Custom.rendergraph", m_AssetManager, migrated);
+    EXPECT_EQ(prefixed.generic_string(), "RenderPipelines/Custom.rendergraph");
+    EXPECT_TRUE(migrated);
+
+    const fs::path nested =
+        Editor::NormalizeConfiguredRenderPipelinePath("Packs/Assets/Custom.rendergraph", m_AssetManager, migrated);
+    EXPECT_EQ(nested.generic_string(), "Packs/Assets/Custom.rendergraph");
+    EXPECT_FALSE(migrated);
+}
+
+TEST_F(BuildRenderPipelineExport, ARelativeEditorPipelineSettingThatClimbsOutOfTheAssetsIsRefused)
+{
+    bool migrated = true;
+    EXPECT_TRUE(
+        Editor::NormalizeConfiguredRenderPipelinePath("../Outside.rendergraph", m_AssetManager, migrated).empty());
+    EXPECT_FALSE(migrated);
+
+    const fs::path inside =
+        Editor::NormalizeConfiguredRenderPipelinePath("RenderPipelines/Custom.rendergraph", m_AssetManager, migrated);
+    EXPECT_EQ(inside.generic_string(), "RenderPipelines/Custom.rendergraph");
+}
+
+TEST_F(BuildRenderPipelineExport, AnAbsoluteEditorPipelineSettingOutsideEveryAssetRootIsRefused)
+{
+    bool migrated = false;
+    const fs::path inside = Editor::NormalizeConfiguredRenderPipelinePath(
+        m_ProjectAssets / "RenderPipelines" / "Custom.rendergraph", m_AssetManager, migrated);
+    EXPECT_EQ(inside.generic_string(), "RenderPipelines/Custom.rendergraph");
+    EXPECT_TRUE(migrated);
+
+    EXPECT_TRUE(Editor::NormalizeConfiguredRenderPipelinePath(m_Root.Path() / "elsewhere" / "Loose.rendergraph",
+                                                              m_AssetManager, migrated)
+                    .empty());
+}
+
+TEST_F(BuildRenderPipelineExport, AnAbsoluteEditorPipelineSettingThatIsAnAssetRootItselfIsRefused)
+{
+    bool migrated = false;
+    EXPECT_TRUE(Editor::NormalizeConfiguredRenderPipelinePath(m_ProjectAssets, m_AssetManager, migrated).empty());
+}
+
+TEST_F(BuildRenderPipelineExport, TheActivePipelineSettingIsWrittenAsTheGivenPathInGenericForm)
+{
+    Editor::SettingsStore store = Editor::OpenProjectSettings(m_ProjectRoot);
+    (void)store.Load();
+    ASSERT_TRUE(Editor::PersistActiveRenderPipelinePathToProjectSettings(
+        store, fs::path("RenderPipelines") / "Custom.rendergraph", "test"));
+
+    Editor::SettingsStore reread = Editor::OpenProjectSettings(m_ProjectRoot);
+    ASSERT_TRUE(reread.Load());
+    EXPECT_EQ(reread.Json()["rendering"]["activeRenderPipeline"], "RenderPipelines/Custom.rendergraph");
 }

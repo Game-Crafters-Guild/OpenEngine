@@ -7,14 +7,19 @@
 #include "Scripting/CoreCLRHost.h"
 #include "Scripting/PackageScriptCompile.h"
 #include "Scripting/PathResolver.h"
+#include "TestTempDir.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <thread>
 
 using namespace GameEngine;
+
+constexpr const char* kRuntimeConfigMissing =
+    "GameEngine.HotReload.runtimeconfig.json is not next to the test executable; build HotReloadPipelineTests to stage it";
 
 static std::filesystem::path ResolveRuntimeConfigForCoreClr()
 {
@@ -81,17 +86,16 @@ static void BuildAndExpect(const std::string& pipeName, const std::filesystem::p
     CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
     CompileServerResponse resp;
     bool ok = client.Compile(json.str(), resp);
+    std::ostringstream diagnostics;
+    diagnostics << "Errors:";
+    for (auto& e : resp.Errors) diagnostics << "\n  " << e.FileUtf8 << ":" << e.Line << "," << e.Column << " " << e.Code << ": " << e.MessageUtf8;
+    diagnostics << "\nWarnings:";
+    for (auto& w : resp.Warnings) diagnostics << "\n  " << w.FileUtf8 << ":" << w.Line << "," << w.Column << " " << w.Code << ": " << w.MessageUtf8;
     // Compile() returns true only when the managed compile succeeded; for a
     // Success:false response it returns false but still fills the diagnostics.
-    ASSERT_EQ(ok, expectSuccess);
-    if (resp.Success != expectSuccess) {
-        std::ostringstream oss;
-        oss << "Errors:";
-        for (auto& e : resp.Errors) oss << "\n  " << e.FileUtf8 << ":" << e.Line << "," << e.Column << " " << e.Code << ": " << e.MessageUtf8;
-        oss << "\nWarnings:";
-        for (auto& w : resp.Warnings) oss << "\n  " << w.FileUtf8 << ":" << w.Line << "," << w.Column << " " << w.Code << ": " << w.MessageUtf8;
-        GTEST_FAIL() << "Unexpected success flag. " << oss.str();
-    }
+    ASSERT_EQ(ok, expectSuccess) << diagnostics.str();
+    if (resp.Success != expectSuccess)
+        GTEST_FAIL() << "Unexpected success flag. " << diagnostics.str();
     if (expectSuccess) {
         EXPECT_EQ(!resp.AssemblyBytes.empty(), expectAsm);
     } else {
@@ -101,36 +105,36 @@ static void BuildAndExpect(const std::string& pipeName, const std::filesystem::p
 }
 
 TEST(CompileServerEndToEnd, CompilesOneFileWithWarning) {
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace";
-    std::error_code ec; std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::string pipeName = CompileServerTestHost::UniquePipeName("Warn");
 
-    std::string file = WriteTempCs(ws);
-    BuildAndExpect(pipeName, ws, {file}, /*expectSuccess*/true, /*expectAsm*/true);
+    std::string file = WriteTempCs(workspaceRoot);
+    BuildAndExpect(pipeName, workspaceRoot, {file}, /*expectSuccess*/true, /*expectAsm*/true);
 }
 
 TEST(CompileServerEndToEnd, FailsOnInvalidSourceAndReturnsErrors) {
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_Bad";
-    std::error_code ec; std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_Bad"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::string pipeName = CompileServerTestHost::UniquePipeName("Bad");
 
-    std::string file = WriteBadTempCs(ws);
-    BuildAndExpect(pipeName, ws, {file}, /*expectSuccess*/false, /*expectAsm*/false);
+    std::string file = WriteBadTempCs(workspaceRoot);
+    BuildAndExpect(pipeName, workspaceRoot, {file}, /*expectSuccess*/false, /*expectAsm*/false);
 }
 
 // A request that names an EngineBinDir must name the engine's script surface too: the server holds
 // no list of its own, so it refuses such a request by name instead of compiling without it.
 TEST(CompileServerEndToEnd, RequestWithAnEngineDirectoryAndNoScriptSurfaceIsRefused) {
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_NoSurface";
-    std::error_code ec; std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_NoSurface"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::string pipeName = CompileServerTestHost::UniquePipeName("NoSurface");
-    const std::string file = std::filesystem::path(WriteTempCs(ws)).generic_string();
+    const std::string file = std::filesystem::path(WriteTempCs(workspaceRoot)).generic_string();
 #ifdef _WIN32
     ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
 #endif
     std::ostringstream json;
-    json << "{\"ProjectRoot\":\"" << ws.generic_string() << "\",";
-    json << "\"EngineBinDir\":\"" << ws.generic_string() << "\",";
+    json << "{\"ProjectRoot\":\"" << workspaceRoot.generic_string() << "\",";
+    json << "\"EngineBinDir\":\"" << workspaceRoot.generic_string() << "\",";
     json << "\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[\"" << file << "\"],";
     json << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
 
@@ -146,11 +150,12 @@ TEST(CompileServerEndToEnd, RequestWithAnEngineDirectoryAndNoScriptSurfaceIsRefu
 TEST(CompileServerEndToEnd, AssemblyLoadSmoke) {
 #ifdef _WIN32
     // Arrange: workspace and simple source
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_Load";
-    std::error_code ec; std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_Load"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    std::error_code errorCode;
     std::string pipeName = CompileServerTestHost::UniquePipeName("Load");
 
-    std::ofstream f(ws / "Foo.cs");
+    std::ofstream f(workspaceRoot / "Foo.cs");
     f << "public static class Foo {";
     f << " public static int Add(int a,int b){return a+b;}";
     f << " public static int Smoke(){ return 42; }";
@@ -159,11 +164,11 @@ TEST(CompileServerEndToEnd, AssemblyLoadSmoke) {
     f.close();
 
     // Create request
-    std::string wsStr = ws.generic_string();
-    std::string fileStr = (ws / "Foo.cs").generic_string();
+    std::string projectRoot = workspaceRoot.generic_string();
+    std::string fileStr = (workspaceRoot / "Foo.cs").generic_string();
     std::ostringstream json;
     json << "{";
-    json << "\"ProjectRoot\":\"" << wsStr << "\",";
+    json << "\"ProjectRoot\":\"" << projectRoot << "\",";
     json << "\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[\"" << fileStr << "\"],";
     json << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
 
@@ -173,13 +178,9 @@ TEST(CompileServerEndToEnd, AssemblyLoadSmoke) {
     CompileServerResponse resp;
     ASSERT_TRUE(client.Compile(json.str(), resp));
 
-    if (!resp.Success) {
-        GTEST_SKIP() << "Managed compiler failed in environment: cannot perform load smoke";
-    }
-
     // Write bytes to disk in a temp bin dir
-    std::filesystem::path outDir = ws / "bin" / "GE_Temp";
-    std::filesystem::create_directories(outDir, ec);
+    std::filesystem::path outDir = workspaceRoot / "bin" / "GE_Temp";
+    std::filesystem::create_directories(outDir, errorCode);
     auto dllPath = outDir / "GameEngine.Scripts.dll";
     std::ofstream df(dllPath, std::ios::binary);
     df.write(reinterpret_cast<const char*>(resp.AssemblyBytes.data()), (std::streamsize)resp.AssemblyBytes.size());
@@ -192,15 +193,10 @@ TEST(CompileServerEndToEnd, AssemblyLoadSmoke) {
     // Init CoreCLR and try to load via HotReloadManager
     CoreCLRHost clr;
     std::filesystem::path runtimeConfig = ResolveRuntimeConfigForCoreClr();
-
-    if (!std::filesystem::exists(runtimeConfig)) {
-        GTEST_SKIP() << "CoreCLR runtime config not found; skipping assembly load smoke";
-    }
-
-    bool initOk = clr.Initialize(runtimeConfig);
-    if (!initOk) {
-        GTEST_SKIP() << "CoreCLRHost initialization failed; skipping";
-    }
+    ASSERT_TRUE(std::filesystem::exists(runtimeConfig)) << kRuntimeConfigMissing;
+    ASSERT_TRUE(clr.Initialize(runtimeConfig))
+        << "CoreCLR did not start from " << runtimeConfig
+        << "; the log names the failed hostfxr step. Install the .NET runtime that this file names.";
 
     // Load via the modern preload+swap path (the legacy HotReloadManager load
     // entry points were removed from CoreBridge and return -404).
@@ -221,16 +217,17 @@ TEST(CompileServerEndToEnd, AssemblyLoadSmoke) {
 
 TEST(CompileServerEndToEnd, AssemblyReloadSmoke) {
 #ifdef _WIN32
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_Reload";
-    std::error_code ec; std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_Reload"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    std::error_code errorCode;
     std::string pipeName = CompileServerTestHost::UniquePipeName("Reload");
 
-    auto sourcePath = ws / "Foo.cs";
+    auto sourcePath = workspaceRoot / "Foo.cs";
 
     // Prepare CoreCLRHost once for the whole test
     CoreCLRHost clr;
     std::filesystem::path runtimeConfig = ResolveRuntimeConfigForCoreClr();
-    if (!std::filesystem::exists(runtimeConfig)) { GTEST_SKIP() << "HotReload runtimeconfig not found"; }
+    ASSERT_TRUE(std::filesystem::exists(runtimeConfig)) << kRuntimeConfigMissing;
     ASSERT_TRUE(clr.Initialize(runtimeConfig));
 
     // v1: Smoke returns 42
@@ -245,7 +242,7 @@ TEST(CompileServerEndToEnd, AssemblyReloadSmoke) {
         ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
         std::ostringstream json;
         json << "{";
-        json << "\"ProjectRoot\":\"" << ws.generic_string() << "\",";
+        json << "\"ProjectRoot\":\"" << workspaceRoot.generic_string() << "\",";
         json << "\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[\"" << sourcePath.generic_string() << "\"],";
         json << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
         CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
@@ -254,8 +251,8 @@ TEST(CompileServerEndToEnd, AssemblyReloadSmoke) {
         ASSERT_TRUE(resp.Success);
 
         // Write DLL to disk
-        std::filesystem::path outDir = ws / "bin" / "GE_Temp";
-        std::filesystem::create_directories(outDir, ec);
+        std::filesystem::path outDir = workspaceRoot / "bin" / "GE_Temp";
+        std::filesystem::create_directories(outDir, errorCode);
         auto dllPath = outDir / "GameEngine.Scripts.dll";
         std::ofstream df(dllPath, std::ios::binary);
         df.write(reinterpret_cast<const char*>(resp.AssemblyBytes.data()), (std::streamsize)resp.AssemblyBytes.size());
@@ -278,7 +275,7 @@ TEST(CompileServerEndToEnd, AssemblyReloadSmoke) {
         // Compile v2
         std::ostringstream json2;
         json2 << "{";
-        json2 << "\"ProjectRoot\":\"" << ws.generic_string() << "\",";
+        json2 << "\"ProjectRoot\":\"" << workspaceRoot.generic_string() << "\",";
         json2 << "\"ChangedFiles\":[\"" << sourcePath.generic_string() << "\"],\"AffectedFiles\":[],\"AllFiles\":[\"" << sourcePath.generic_string() << "\"],";
         json2 << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
         CompileServerClient client2(std::unique_ptr<IHotReloadTransport>{}, pipeName);
@@ -287,8 +284,8 @@ TEST(CompileServerEndToEnd, AssemblyReloadSmoke) {
         ASSERT_TRUE(resp2.Success);
 
         // Overwrite DLL on disk
-        std::filesystem::path outDir = ws / "bin" / "GE_Temp";
-        std::filesystem::create_directories(outDir, ec);
+        std::filesystem::path outDir = workspaceRoot / "bin" / "GE_Temp";
+        std::filesystem::create_directories(outDir, errorCode);
         auto dllPath = outDir / "GameEngine.Scripts.dll";
         std::ofstream df2(dllPath, std::ios::binary | std::ios::trunc);
         df2.write(reinterpret_cast<const char*>(resp2.AssemblyBytes.data()), (std::streamsize)resp2.AssemblyBytes.size());
@@ -313,9 +310,9 @@ TEST(CompileServerEndToEnd, AssemblyReloadSmoke) {
 TEST(CompileServerEndToEnd, NegativeCompileReportsDiagnostics) {
 #ifdef _WIN32
     // Prepare a synthetic project with an intentional compile error
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_Err";
-    std::filesystem::create_directories(ws);
-    auto sourcePath = ws / "Bad.cs";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_Err"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    auto sourcePath = workspaceRoot / "Bad.cs";
     {
         std::ofstream f(sourcePath);
         f << "public static class Bad { public static int Oops() { return notDefined; } }"; // undefined symbol
@@ -327,7 +324,7 @@ TEST(CompileServerEndToEnd, NegativeCompileReportsDiagnostics) {
 
     std::ostringstream json;
     json << "{";
-    json << "\"ProjectRoot\":\"" << ws.generic_string() << "\",";
+    json << "\"ProjectRoot\":\"" << workspaceRoot.generic_string() << "\",";
     json << "\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[\"" << sourcePath.generic_string() << "\"],";
     json << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
 
@@ -351,13 +348,13 @@ TEST(CompileServerEndToEnd, ReloadSoakTenCycles) {
 #ifdef _WIN32
     CoreCLRHost clr;
     std::filesystem::path runtimeConfig = ResolveRuntimeConfigForCoreClr();
-    if (!std::filesystem::exists(runtimeConfig)) { GTEST_SKIP() << "HotReload runtimeconfig not found"; }
+    ASSERT_TRUE(std::filesystem::exists(runtimeConfig)) << kRuntimeConfigMissing;
     ASSERT_TRUE(clr.Initialize(runtimeConfig));
 
     // Prepare script that returns a counter value we update
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_Soak";
-    std::filesystem::create_directories(ws);
-    auto sourcePath = ws / "Foo.cs";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_Soak"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    auto sourcePath = workspaceRoot / "Foo.cs";
 
     auto writeSource = [&](int v){
         std::ofstream f(sourcePath);
@@ -370,13 +367,13 @@ TEST(CompileServerEndToEnd, ReloadSoakTenCycles) {
     auto buildOnce = [&](){
         std::ostringstream json;
         json << "{";
-        json << "\"ProjectRoot\":\"" << ws.generic_string() << "\",";
+        json << "\"ProjectRoot\":\"" << workspaceRoot.generic_string() << "\",";
         json << "\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[\"" << sourcePath.generic_string() << "\"],";
         json << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
         CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
         CompileServerResponse resp; bool ok = client.Compile(json.str(), resp);
         if (!ok || !resp.Success) { return std::filesystem::path(); }
-        auto outDir = ws / "bin" / "GE_Temp"; std::filesystem::create_directories(outDir);
+        auto outDir = workspaceRoot / "bin" / "GE_Temp"; std::filesystem::create_directories(outDir);
         auto dllPath = outDir / "GameEngine.Scripts.dll";
         std::ofstream df(dllPath, std::ios::binary);
         df.write(reinterpret_cast<const char*>(resp.AssemblyBytes.data()), (std::streamsize)resp.AssemblyBytes.size()); df.close();
@@ -406,13 +403,13 @@ TEST(CompileServerEndToEnd, ManagedExceptionPropagatesAsNegative) {
 #ifdef _WIN32
     CoreCLRHost clr;
     std::filesystem::path runtimeConfig = ResolveRuntimeConfigForCoreClr();
-    if (!std::filesystem::exists(runtimeConfig)) { GTEST_SKIP() << "HotReload runtimeconfig not found"; }
+    ASSERT_TRUE(std::filesystem::exists(runtimeConfig)) << kRuntimeConfigMissing;
     ASSERT_TRUE(clr.Initialize(runtimeConfig));
 
     // Script method throws
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_ErrThrow";
-    std::filesystem::create_directories(ws);
-    auto sourcePath = ws / "Thrower.cs";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_ErrThrow"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    auto sourcePath = workspaceRoot / "Thrower.cs";
     {
         std::ofstream f(sourcePath);
         f << "using System; public static class Thrower { public static int Boom(){ throw new InvalidOperationException(\"boom\"); } }";
@@ -424,7 +421,7 @@ TEST(CompileServerEndToEnd, ManagedExceptionPropagatesAsNegative) {
 
     std::ostringstream json;
     json << "{";
-    json << "\"ProjectRoot\":\"" << ws.generic_string() << "\",";
+    json << "\"ProjectRoot\":\"" << workspaceRoot.generic_string() << "\",";
     json << "\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[\"" << sourcePath.generic_string() << "\"],";
     json << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
 
@@ -432,7 +429,7 @@ TEST(CompileServerEndToEnd, ManagedExceptionPropagatesAsNegative) {
     CompileServerResponse resp;
     ASSERT_TRUE(client.Compile(json.str(), resp));
     ASSERT_TRUE(resp.Success);
-    auto outDir = ws / "bin" / "GE_Temp"; std::filesystem::create_directories(outDir);
+    auto outDir = workspaceRoot / "bin" / "GE_Temp"; std::filesystem::create_directories(outDir);
     auto dllPath = outDir / "GameEngine.Scripts.dll";
     std::ofstream df(dllPath, std::ios::binary);
     df.write(reinterpret_cast<const char*>(resp.AssemblyBytes.data()), (std::streamsize)resp.AssemblyBytes.size()); df.close();
@@ -450,12 +447,12 @@ TEST(CompileServerEndToEnd, CallWithArgumentsAddsTwoInts) {
 #ifdef _WIN32
     CoreCLRHost clr;
     std::filesystem::path runtimeConfig = ResolveRuntimeConfigForCoreClr();
-    if (!std::filesystem::exists(runtimeConfig)) { GTEST_SKIP() << "HotReload runtimeconfig not found"; }
+    ASSERT_TRUE(std::filesystem::exists(runtimeConfig)) << kRuntimeConfigMissing;
     ASSERT_TRUE(clr.Initialize(runtimeConfig));
 
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_EndToEnd_Workspace_CallArgs";
-    std::filesystem::create_directories(ws);
-    auto sourcePath = ws / "FooArgs.cs";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_Workspace_CallArgs"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    auto sourcePath = workspaceRoot / "FooArgs.cs";
     {
         std::ofstream f(sourcePath);
         f << "namespace GameEngine.Scripts { public static class Foo { public static int Add(int a,int b){ return a+b; } } }";
@@ -467,14 +464,14 @@ TEST(CompileServerEndToEnd, CallWithArgumentsAddsTwoInts) {
 
     std::ostringstream json;
     json << "{";
-    json << "\"ProjectRoot\":\"" << ws.generic_string() << "\",";
+    json << "\"ProjectRoot\":\"" << workspaceRoot.generic_string() << "\",";
     json << "\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[\"" << sourcePath.generic_string() << "\"],";
     json << "\"PreferredStrategy\":\"Full\",\"ForceFull\":true}";
 
     CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
     CompileServerResponse resp; ASSERT_TRUE(client.Compile(json.str(), resp)); ASSERT_TRUE(resp.Success);
 
-    auto outDir = ws / "bin" / "GE_Temp"; std::filesystem::create_directories(outDir);
+    auto outDir = workspaceRoot / "bin" / "GE_Temp"; std::filesystem::create_directories(outDir);
     auto dllPath = outDir / "GameEngine.Scripts.dll";
     std::ofstream df(dllPath, std::ios::binary); df.write(reinterpret_cast<const char*>(resp.AssemblyBytes.data()), (std::streamsize)resp.AssemblyBytes.size()); df.close();
 
@@ -548,13 +545,10 @@ TEST(CompileServerEndToEnd, GeneratorErrorFailsCompile) {
     const std::string pipeName = CompileServerTestHost::UniquePipeName("GenErr");
     ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
 
-    const std::filesystem::path ws =
-        std::filesystem::temp_directory_path() / "GE_EndToEnd_GenErr";
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_GenErr"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     {
-        std::ofstream f(ws / "NoCtorSystem.cs", std::ios::trunc);
+        std::ofstream f(workspaceRoot / "NoCtorSystem.cs", std::ios::trunc);
         f << "using GameEngine.Scripting;\n"
              "public partial class NoCtorSystem : GameSystem\n"
              "{\n"
@@ -566,7 +560,7 @@ TEST(CompileServerEndToEnd, GeneratorErrorFailsCompile) {
     CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
     CompileServerResponse resp;
     const bool ok = client.Compile(
-        BuildCompileServerRequestJson(MakeGeneratorRequest(ws, "GenErrScripts")), resp);
+        BuildCompileServerRequestJson(MakeGeneratorRequest(workspaceRoot, "GenErrScripts")), resp);
 
     EXPECT_FALSE(ok);
     EXPECT_FALSE(resp.Success) << DumpDiagnostics(resp);
@@ -590,13 +584,10 @@ TEST(CompileServerEndToEnd, GeneratorWarningKeepsCompileSuccessful) {
     const std::string pipeName = CompileServerTestHost::UniquePipeName("GenWarn");
     ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
 
-    const std::filesystem::path ws =
-        std::filesystem::temp_directory_path() / "GE_EndToEnd_GenWarn";
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_GenWarn"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     {
-        std::ofstream f(ws / "NotPartialSystem.cs", std::ios::trunc);
+        std::ofstream f(workspaceRoot / "NotPartialSystem.cs", std::ios::trunc);
         f << "using GameEngine.Scripting;\n"
              "public class NotPartialSystem : GameSystem\n"
              "{\n"
@@ -607,7 +598,7 @@ TEST(CompileServerEndToEnd, GeneratorWarningKeepsCompileSuccessful) {
     CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
     CompileServerResponse resp;
     const bool ok = client.Compile(
-        BuildCompileServerRequestJson(MakeGeneratorRequest(ws, "GenWarnScripts")), resp);
+        BuildCompileServerRequestJson(MakeGeneratorRequest(workspaceRoot, "GenWarnScripts")), resp);
 
     EXPECT_TRUE(ok) << DumpDiagnostics(resp);
     EXPECT_TRUE(resp.Success) << DumpDiagnostics(resp);
@@ -616,6 +607,327 @@ TEST(CompileServerEndToEnd, GeneratorWarningKeepsCompileSuccessful) {
     EXPECT_FALSE(resp.AssemblyBytes.empty());
 
     CompileServerTestHost::ReapHostsOnPipe(pipeName);
+}
+
+namespace {
+
+// Compiles one IEntitySystem whose Execute takes `entityParameter` after a component,
+// through a real host with the staged generator and the script surface assemblies.
+CompileServerResponse CompileEntitySystemWithParameter(const char* tag, const char* entityParameter)
+{
+    const std::filesystem::path exeDir = ApplicationPaths::GetExecutableDirectory();
+    EXPECT_TRUE(std::filesystem::exists(exeDir / "SourceGenerators" / "EntitySystemGenerator.dll"))
+        << "generator not staged next to the test exe";
+    EXPECT_TRUE(std::filesystem::exists(exeDir / "GameEngine.ECS.ABI.dll"))
+        << "GameEngine.Entity is declared in the ECS assembly";
+
+    const std::string pipeName = CompileServerTestHost::UniquePipeName(tag);
+    EXPECT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
+
+    const std::filesystem::path workspace = std::filesystem::temp_directory_path() / (std::string("GE_EndToEnd_") + tag);
+    std::error_code error;
+    std::filesystem::remove_all(workspace, error);
+    std::filesystem::create_directories(workspace, error);
+    {
+        std::ofstream file(workspace / "RegenerateSystem.cs", std::ios::trunc);
+        file << "using System.Runtime.InteropServices;\n"
+             "using GameEngine;\n"
+             "using GameEngine.Scripting;\n"
+             "[StructLayout(LayoutKind.Sequential)]\n"
+             "public struct Health : IComponent { public float Value; }\n"
+             "public partial struct RegenerateSystem : IEntitySystem\n"
+             "{\n"
+             "    public void Execute(ref Health health, "
+          << entityParameter
+          << ", float deltaTime) { health.Value += deltaTime; }\n"
+             "}\n";
+    }
+
+    CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse response;
+    client.Compile(BuildCompileServerRequestJson(MakeGeneratorRequest(workspace, std::string(tag) + "Scripts")), response);
+    CompileServerTestHost::ReapHostsOnPipe(pipeName);
+    return response;
+}
+
+} // namespace
+
+// An Execute that takes an Entity compiles: the generated loop passes the row's Entity.
+TEST(CompileServerEndToEnd, EntitySystemTakesTheCurrentEntity) {
+    const CompileServerResponse response = CompileEntitySystemWithParameter("GenEntity", "Entity self");
+
+    EXPECT_TRUE(response.Success) << DumpDiagnostics(response);
+    EXPECT_TRUE(response.Errors.empty()) << DumpDiagnostics(response);
+    EXPECT_FALSE(response.AssemblyBytes.empty());
+}
+
+// An Execute that takes the entity as a raw integer fails with GE0004, and the message states the fix.
+TEST(CompileServerEndToEnd, EntitySystemRefusesARawEntityId) {
+    const CompileServerResponse response = CompileEntitySystemWithParameter("GenRawId", "uint entityId");
+
+    EXPECT_FALSE(response.Success) << DumpDiagnostics(response);
+    const auto ge0004 = std::find_if(response.Errors.begin(), response.Errors.end(),
+                                     [](const CompileServerDiagnostic& diagnostic) { return diagnostic.Code == "GE0004"; });
+    ASSERT_NE(ge0004, response.Errors.end()) << DumpDiagnostics(response);
+    EXPECT_NE(ge0004->MessageUtf8.find("an Entity to get the current entity"), std::string::npos) << ge0004->MessageUtf8;
+}
+
+// The compile server parses at C# 14 (Program.cs, s_ParseOptions): the language `dotnet build` picks
+// for net10.0. The language follows the target framework: 9 + (major - 5).
+static_assert(std::string_view(kScriptTargetFramework) == "net10.0",
+              "kScriptTargetFramework moved: set the compile server's s_ParseOptions to C# 9 + (major - 5)");
+
+// The live compile of the editor's request accepts what `dotnet build` of a net10.0 script project
+// accepts: C# 14, here an extension property.
+TEST(CompileServerEndToEnd, CompilesCSharp14ExtensionProperty) {
+    const std::string pipeName = CompileServerTestHost::UniquePipeName("CSharp14");
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
+
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_CSharp14"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    {
+        std::ofstream source(workspaceRoot / "ExtensionProperty.cs", std::ios::trunc);
+        source << "static class ListExtensions { extension(List<int> list) { public int Doubled => list.Count * 2; } }\n"
+                  "class User { public int M() => new List<int> { 1 }.Doubled; }\n";
+    }
+
+    CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse resp;
+    const bool ok = client.Compile(
+        BuildCompileServerRequestJson(MakeGeneratorRequest(workspaceRoot, "CSharp14Scripts")), resp);
+
+    EXPECT_TRUE(ok) << DumpDiagnostics(resp);
+    EXPECT_TRUE(resp.Success) << DumpDiagnostics(resp);
+    EXPECT_FALSE(resp.AssemblyBytes.empty());
+
+    CompileServerTestHost::ReapHostsOnPipe(pipeName);
+}
+
+// The ECS assembly declares Entity: code that references GameEngine.ECS.ABI alone names it.
+TEST(CompileServerEndToEnd, EcsAssemblyDeclaresEntity) {
+    const std::filesystem::path ecsAssembly = ApplicationPaths::GetExecutableDirectory() / "GameEngine.ECS.ABI.dll";
+    ASSERT_TRUE(std::filesystem::exists(ecsAssembly));
+
+    const std::string pipeName = CompileServerTestHost::UniquePipeName("EcsEntity");
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
+
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_EcsEntity"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    {
+        std::ofstream source(workspaceRoot / "UsesEntity.cs", std::ios::trunc);
+        source << "public static class UsesEntity\n"
+                  "{\n"
+                  "    public static bool IsNone(GameEngine.Entity entity) => entity == GameEngine.Entity.None;\n"
+                  "}\n";
+    }
+
+    CompileServerRequestDesc desc;
+    desc.ProjectRoot = workspaceRoot;
+    desc.AssemblyName = "EcsEntityScripts";
+    desc.SourceRoots = {workspaceRoot};
+    desc.References = {ecsAssembly};
+
+    CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse resp;
+    const bool ok = client.Compile(BuildCompileServerRequestJson(desc), resp);
+
+    EXPECT_TRUE(ok) << DumpDiagnostics(resp);
+    EXPECT_TRUE(resp.Success) << DumpDiagnostics(resp);
+    EXPECT_FALSE(resp.AssemblyBytes.empty());
+
+    CompileServerTestHost::ReapHostsOnPipe(pipeName);
+}
+
+// A script reads a module's view of an entity, `entity.Physics`, with its methods and its events, in the
+// live compile: the view is an extension property of Entity in namespace GameEngine.Scripting.
+TEST(CompileServerEndToEnd, ScriptReadsTheModuleViewOfAnEntity) {
+    const std::string pipeName = CompileServerTestHost::UniquePipeName("EntityView");
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
+
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_EntityView"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    {
+        std::ofstream source(workspaceRoot / "KickBall.cs", std::ios::trunc);
+        source << "using System.Numerics;\n"
+                  "using GameEngine;\n"
+                  "using GameEngine.Scripting;\n"
+                  "public static class KickBall\n"
+                  "{\n"
+                  "    private static void OnHit(in ContactEvent e) { }\n"
+                  "    public static Entity Kick(Entity ball)\n"
+                  "    {\n"
+                  "        ball.Physics.AddImpulse(new Vector3(0f, 2f, 5f));\n"
+                  "        ball.Physics.ContactBegin += OnHit;\n"
+                  "        ball.Physics.ContactBegin -= OnHit;\n"
+                  "        return ball.Physics.Entity;\n"
+                  "    }\n"
+                  "}\n";
+    }
+
+    CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse resp;
+    const bool ok = client.Compile(
+        BuildCompileServerRequestJson(MakeGeneratorRequest(workspaceRoot, "EntityViewScripts")), resp);
+
+    EXPECT_TRUE(ok) << DumpDiagnostics(resp);
+    EXPECT_TRUE(resp.Success) << DumpDiagnostics(resp);
+    EXPECT_FALSE(resp.AssemblyBytes.empty());
+
+    CompileServerTestHost::ReapHostsOnPipe(pipeName);
+}
+
+// A script in the form of the new-script templates (the global namespace, `using GameEngine.Scripting;` and no
+// `using GameEngine;`) reads the view of an entity that it reaches through a payload and never names by type.
+TEST(CompileServerEndToEnd, TemplateScriptReadsTheModuleViewOfAPayloadEntity) {
+    const std::string pipeName = CompileServerTestHost::UniquePipeName("TemplateView");
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
+
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_TemplateView"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    {
+        std::ofstream source(workspaceRoot / "Kicker.cs", std::ios::trunc);
+        source << "using GameEngine.Scripting;\n"
+                  "\n"
+                  "public class Kicker : GameSystem\n"
+                  "{\n"
+                  "    private static void OnHit(in ContactEvent e) =>\n"
+                  "        e.Other.Physics.AddImpulse(new System.Numerics.Vector3(0f, 2f, 5f));\n"
+                  "}\n";
+    }
+
+    CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse resp;
+    const bool ok = client.Compile(
+        BuildCompileServerRequestJson(MakeGeneratorRequest(workspaceRoot, "TemplateViewScripts")), resp);
+
+    EXPECT_TRUE(ok) << DumpDiagnostics(resp);
+    EXPECT_TRUE(resp.Success) << DumpDiagnostics(resp);
+    EXPECT_FALSE(resp.AssemblyBytes.empty());
+
+    CompileServerTestHost::ReapHostsOnPipe(pipeName);
+}
+
+namespace {
+
+// One entity position of the ECS world API (WorldHandle, ComponentType<T>, ChunkQueryNative): a line that uses
+// it with an Entity, and the same line with a raw uint id.
+struct WorldApiCall
+{
+    const char* EntityForm;
+    const char* RawForm;
+};
+
+constexpr WorldApiCall kWorldApiCalls[] = {
+    {"world.CreateEmptyEntity(\"Child\", entity);", "world.CreateEmptyEntity(\"Child\", id);"},
+    {"Entity created = world.CreateEmptyEntity(\"Root\");", "uint created = world.CreateEmptyEntity(\"Root\");"},
+    {"world.CreatePrimitive(PrimitiveType.Cube, \"Child\", entity);",
+     "world.CreatePrimitive(PrimitiveType.Cube, \"Child\", id);"},
+    {"Entity primitive = world.CreatePrimitive(PrimitiveType.Cube, \"Root\");",
+     "uint primitive = world.CreatePrimitive(PrimitiveType.Cube, \"Root\");"},
+    {"world.IsEntityValid(entity);", "world.IsEntityValid(id);"},
+    {"world.DestroyEntity(entity);", "world.DestroyEntity(id);"},
+    {"world.SetName(entity, \"Name\");", "world.SetName(id, \"Name\");"},
+    {"world.GetName(entity);", "world.GetName(id);"},
+    {"world.SetComponentBytes(entity, type, new byte[4]);", "world.SetComponentBytes(id, type, new byte[4]);"},
+    {"world.GetComponentBytes(entity, type);", "world.GetComponentBytes(id, type);"},
+    {"world.TryGetComponentBytesInto(entity, type, new byte[4], out _);",
+     "world.TryGetComponentBytesInto(id, type, new byte[4], out _);"},
+    {"world.HasComponent(entity, type);", "world.HasComponent(id, type);"},
+    {"world.IsEnabled<WorldApiScore>(entity);", "world.IsEnabled<WorldApiScore>(id);"},
+    {"world.RemoveComponent(entity, type);", "world.RemoveComponent(id, type);"},
+    {"ComponentType<WorldApiScore>.Set(in world, entity, in score);",
+     "ComponentType<WorldApiScore>.Set(in world, id, in score);"},
+    {"ComponentType<WorldApiScore>.Get(in world, entity);", "ComponentType<WorldApiScore>.Get(in world, id);"},
+    {"ReadOnlySpan<Entity> chunk = ChunkQueryNative.GetChunkEntities(query, 0, 0);",
+     "ReadOnlySpan<uint> chunk = ChunkQueryNative.GetChunkEntities(query, 0, 0);"},
+    {"ChunkQueryNative.HasComponent(world.Handle, entity, type);",
+     "ChunkQueryNative.HasComponent(world.Handle, id, type);"},
+    {"Entity raw = ChunkQueryNative.CreateEntityRaw(world.Handle);",
+     "uint raw = ChunkQueryNative.CreateEntityRaw(world.Handle);"},
+    {"ChunkQueryNative.DeferCommand(world.Handle, 1, entity, 0, null, 0);",
+     "ChunkQueryNative.DeferCommand(world.Handle, 1, id, 0, null, 0);"},
+    {"ChunkQueryNative.SetEntityEnabled(world.Handle, entity, false);",
+     "ChunkQueryNative.SetEntityEnabled(world.Handle, id, false);"},
+    {"ChunkQueryNative.SpawnPrefab(world.Handle, null, null, entity);",
+     "ChunkQueryNative.SpawnPrefab(world.Handle, null, null, id);"},
+    {"Entity spawned = ChunkQueryNative.SpawnPrefab(world.Handle, null, null, default);",
+     "uint spawned = ChunkQueryNative.SpawnPrefab(world.Handle, null, null, default);"},
+    {"ChunkQueryNative.DespawnPrefab(world.Handle, entity);", "ChunkQueryNative.DespawnPrefab(world.Handle, id);"},
+};
+
+constexpr const char* kWorldApiScriptPrologue = "using System;\n"
+                                                "using GameEngine;\n"
+                                                "using GameEngine.ECS;\n"
+                                                "using GameEngine.ECS.Internal;\n"
+                                                "public struct WorldApiScore { public int Value; }\n"
+                                                "public static unsafe class WorldApiCalls\n"
+                                                "{\n"
+                                                "    public static void Run(WorldHandle world, ulong query, Entity entity, uint id)\n"
+                                                "    {\n"
+                                                "        ulong type = ComponentType<WorldApiScore>.CachedId;\n"
+                                                "        var score = new WorldApiScore();\n";
+
+// The 1-based source line of kWorldApiCalls[index] in the script that CompileWorldApiScript writes.
+int WorldApiCallLine(std::size_t index)
+{
+    const std::string_view prologue = kWorldApiScriptPrologue;
+    return static_cast<int>(std::count(prologue.begin(), prologue.end(), '\n') + index) + 1;
+}
+
+// Compiles a script that holds every line of kWorldApiCalls, in its Entity form or its raw form, one per line,
+// through a real host with the script surface assemblies.
+CompileServerResponse CompileWorldApiScript(const char* tag, bool rawForm)
+{
+    const std::string pipeName = CompileServerTestHost::UniquePipeName(tag);
+    EXPECT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
+
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory(std::string("GE_EndToEnd_") + tag));
+    {
+        std::ofstream source(workspace.Path() / "WorldApiCalls.cs", std::ios::trunc);
+        source << kWorldApiScriptPrologue;
+        for (const WorldApiCall& call : kWorldApiCalls)
+            source << "        " << (rawForm ? call.RawForm : call.EntityForm) << "\n";
+        source << "    }\n"
+                  "}\n";
+    }
+
+    CompileServerClient client(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse response;
+    client.Compile(BuildCompileServerRequestJson(MakeGeneratorRequest(workspace.Path(), std::string(tag) + "Scripts")),
+                   response);
+    CompileServerTestHost::ReapHostsOnPipe(pipeName);
+    return response;
+}
+
+} // namespace
+
+// Every call of the ECS world API takes and returns an Entity: a script that passes and keeps Entity compiles.
+TEST(CompileServerEndToEnd, WorldApiTakesAndReturnsAnEntity) {
+    const CompileServerResponse response = CompileWorldApiScript("WorldApiEntity", false);
+
+    EXPECT_TRUE(response.Success) << DumpDiagnostics(response);
+    EXPECT_TRUE(response.Errors.empty()) << DumpDiagnostics(response);
+    EXPECT_FALSE(response.AssemblyBytes.empty());
+}
+
+// A script that passes a raw uint id to a call of the ECS world API, or keeps its result as a uint, does not
+// compile: each such line has an error, and no other line has one.
+TEST(CompileServerEndToEnd, WorldApiRefusesARawEntityId) {
+    const CompileServerResponse response = CompileWorldApiScript("WorldApiRawId", true);
+
+    EXPECT_FALSE(response.Success) << DumpDiagnostics(response);
+    for (std::size_t index = 0; index < std::size(kWorldApiCalls); ++index)
+    {
+        const int line = WorldApiCallLine(index);
+        EXPECT_TRUE(std::any_of(response.Errors.begin(), response.Errors.end(),
+                                [line](const CompileServerDiagnostic& error) { return error.Line == line; }))
+            << "no error at line " << line << ": " << kWorldApiCalls[index].RawForm;
+    }
+    const int firstLine = WorldApiCallLine(0);
+    const int lastLine = WorldApiCallLine(std::size(kWorldApiCalls) - 1);
+    for (const CompileServerDiagnostic& error : response.Errors)
+        EXPECT_TRUE(error.Line >= firstLine && error.Line <= lastLine)
+            << "an error outside the calls, line " << error.Line << " " << error.Code << ": " << error.MessageUtf8;
 }
 
 // A request that discovers no generators must not answer for the requests after it.
@@ -657,23 +969,19 @@ TEST(CompileServerEndToEnd, GeneratorErrorStillFailsAfterAGeneratorLessRequest) 
     const uint32_t hostPid = residentHostPid();
     ASSERT_NE(hostPid, 0u) << "no resident host answered on " << pipeName;
 
-    std::error_code ec;
-
     // Leg 1: no EngineBinDir. It compiles cleanly; what matters is what it caches.
     {
-        const std::filesystem::path ws =
-            std::filesystem::temp_directory_path() / "GE_EndToEnd_GenAfterBare_NoBinDir";
-        std::filesystem::remove_all(ws, ec);
-        std::filesystem::create_directories(ws, ec);
+        const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_GenAfterBare_NoBinDir"));
+        const std::filesystem::path& workspaceRoot = workspace.Path();
         {
-            std::ofstream f(ws / "Plain.cs", std::ios::trunc);
+            std::ofstream f(workspaceRoot / "Plain.cs", std::ios::trunc);
             f << "public static class Plain { public static int Value() { return 1; } }\n";
         }
 
         CompileServerRequestDesc desc;
-        desc.ProjectRoot = ws;
+        desc.ProjectRoot = workspaceRoot;
         desc.AssemblyName = "GenAfterBareNoBinDirScripts";
-        desc.SourceRoots = {ws};
+        desc.SourceRoots = {workspaceRoot};
         // EngineBinDir deliberately left empty — this is the request being reproduced.
 
         // An INJECTED transport is what keeps this test honest: a client constructed
@@ -690,12 +998,10 @@ TEST(CompileServerEndToEnd, GeneratorErrorStillFailsAfterAGeneratorLessRequest) 
 
     // Leg 2: same host, EngineBinDir supplied, generator error present.
     {
-        const std::filesystem::path ws =
-            std::filesystem::temp_directory_path() / "GE_EndToEnd_GenAfterBare_GenErr";
-        std::filesystem::remove_all(ws, ec);
-        std::filesystem::create_directories(ws, ec);
+        const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_GenAfterBare_GenErr"));
+        const std::filesystem::path& workspaceRoot = workspace.Path();
         {
-            std::ofstream f(ws / "NoCtorSystem.cs", std::ios::trunc);
+            std::ofstream f(workspaceRoot / "NoCtorSystem.cs", std::ios::trunc);
             f << "using GameEngine.Scripting;\n"
                  "public partial class NoCtorSystem : GameSystem\n"
                  "{\n"
@@ -707,7 +1013,7 @@ TEST(CompileServerEndToEnd, GeneratorErrorStillFailsAfterAGeneratorLessRequest) 
         CompileServerClient client(std::make_unique<PipeTransport>(pipeName), pipeName);
         CompileServerResponse resp;
         const bool ok = client.Compile(
-            BuildCompileServerRequestJson(MakeGeneratorRequest(ws, "GenAfterBareScripts")), resp);
+            BuildCompileServerRequestJson(MakeGeneratorRequest(workspaceRoot, "GenAfterBareScripts")), resp);
 
         EXPECT_FALSE(ok);
         EXPECT_FALSE(resp.Success) << DumpDiagnostics(resp);
@@ -717,6 +1023,61 @@ TEST(CompileServerEndToEnd, GeneratorErrorStillFailsAfterAGeneratorLessRequest) 
     }
 
     EXPECT_EQ(residentHostPid(), hostPid) << "the two legs were served by different processes";
+
+    CompileServerTestHost::ReapHostsOnPipe(pipeName);
+}
+
+// A corrupt build of the assembly being compiled sits in EngineBinDir and in the request's
+// references, as a cut-short GameEngine.Editor.dll does beside the editor. The compile does not
+// read it, and its output, written over that file, is a reference the next compile can use.
+TEST(CompileServerEndToEnd, ACorruptBuildOfTheRequestedAssemblyIsNotReferenced) {
+    const std::string pipeName = CompileServerTestHost::UniquePipeName("CorruptOwnBuild");
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName));
+
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_EndToEnd_CorruptOwnBuild"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    const std::filesystem::path binDir = workspaceRoot / "Bin";
+    const std::filesystem::path editorSources = workspaceRoot / "Editor";
+    const std::filesystem::path projectSources = workspaceRoot / "Scripts";
+    std::filesystem::create_directories(binDir);
+    std::filesystem::create_directories(editorSources);
+    std::filesystem::create_directories(projectSources);
+    const std::filesystem::path editorAssembly = binDir / "GameEngine.Editor.dll";
+    {
+        std::ofstream stream(editorAssembly, std::ios::binary | std::ios::trunc);
+        stream << "MZ";
+    }
+    {
+        std::ofstream stream(editorSources / "EditorMarker.cs", std::ios::trunc);
+        stream << "public static class EditorMarker { public static int Value() { return 7; } }\n";
+    }
+    {
+        std::ofstream stream(projectSources / "UsesEditor.cs", std::ios::trunc);
+        stream << "public static class UsesEditor { public static int Read() { return EditorMarker.Value(); } }\n";
+    }
+
+    CompileServerRequestDesc editorDesc;
+    editorDesc.ProjectRoot = workspaceRoot;
+    editorDesc.AssemblyName = "GameEngine.Editor";
+    editorDesc.EngineBinDir = binDir;
+    editorDesc.SourceRoots = {editorSources};
+    editorDesc.References = {editorAssembly};
+    CompileServerClient editorClient(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse editorResponse;
+    ASSERT_TRUE(editorClient.Compile(BuildCompileServerRequestJson(editorDesc), editorResponse)) << DumpDiagnostics(editorResponse);
+    ASSERT_FALSE(editorResponse.AssemblyBytes.empty());
+    {
+        std::ofstream stream(editorAssembly, std::ios::binary | std::ios::trunc);
+        stream.write(reinterpret_cast<const char*>(editorResponse.AssemblyBytes.data()),
+                     static_cast<std::streamsize>(editorResponse.AssemblyBytes.size()));
+    }
+
+    CompileServerRequestDesc projectDesc = editorDesc;
+    projectDesc.AssemblyName = "GameEngine.Scripts";
+    projectDesc.SourceRoots = {projectSources};
+    CompileServerClient projectClient(std::unique_ptr<IHotReloadTransport>{}, pipeName);
+    CompileServerResponse projectResponse;
+    EXPECT_TRUE(projectClient.Compile(BuildCompileServerRequestJson(projectDesc), projectResponse)) << DumpDiagnostics(projectResponse);
 
     CompileServerTestHost::ReapHostsOnPipe(pipeName);
 }

@@ -3,6 +3,7 @@
 // with the file and line. A construct the scanner cannot read never drops the rest of the header
 // without a word, and never crashes it.
 #include "ComponentScanner.h"
+#include "Lexical.h"
 
 #include "TestTempDir.h"
 
@@ -150,6 +151,20 @@ TEST(HostileHeader, DeeplyNestedNamespacesAreReportedInsteadOfCrashing)
     EXPECT_NE(std::string::npos, result.Err.find(":257: namespaces nest deeper than 256")) << result.Err;
 }
 
+TEST(HostileHeader, MarkerWarningsNameTheFileAndLine)
+{
+    const ScanResult result = ScanHeader("struct Good : GameEngine::ECS::ComponentBase\n"
+                                         "{\n"
+                                         "    float X = 0.0f; // @ge-range abc\n"
+                                         "    float Y = 0.0f; ///< @ge-hidden\n"
+                                         "};\n");
+
+    EXPECT_EQ(0, result.ExitCode) << result.Err;
+    EXPECT_TRUE(Reflects(result, "Good")) << result.Out;
+    EXPECT_NE(std::string::npos, result.Err.find("A.h:3: malformed @ge-range marker")) << result.Err;
+    EXPECT_NE(std::string::npos, result.Err.find("A.h:4: a marker in a documentation comment")) << result.Err;
+}
+
 TEST(HostileHeader, ComponentWithANonAsciiNameIsSkippedWithTheReason)
 {
     const ScanResult result = ScanHeader("struct Gr\xC3\xBC\xC3\x9F" "e : GameEngine::ECS::ComponentBase { float Wert = 0.0f; };\n"
@@ -158,4 +173,19 @@ TEST(HostileHeader, ComponentWithANonAsciiNameIsSkippedWithTheReason)
     EXPECT_EQ(0, result.ExitCode) << result.Err;
     EXPECT_NE(std::string::npos, result.Out.find("ComponentScanner.summary reflected=1 skipped=1")) << result.Out;
     EXPECT_NE(std::string::npos, result.Out.find("Gr\xC3\xBC\xC3\x9F" "e [A.h] -- its name is not ASCII")) << result.Out;
+}
+
+// Every byte value: a name starts with an ASCII letter or '_' and goes on with those and the ASCII digits, the bytes
+// every pass of the scanner reads names with. A byte over 127 is in no name.
+TEST(HostileHeader, ANameIsAsciiLettersDigitsAndUnderscoreForEveryByte)
+{
+    namespace Lexical = GameEngine::ComponentScanner::Lexical;
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        const bool letter = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z');
+        const bool digit = byte >= '0' && byte <= '9';
+        EXPECT_EQ(Lexical::IsIdentifierStart(c), letter || c == '_') << byte;
+        EXPECT_EQ(Lexical::IsIdentifierChar(c), letter || digit || c == '_') << byte;
+    }
 }

@@ -29,13 +29,6 @@ struct HeightFieldColliderShape
     // the dirty region accumulated since the shape last matched the data.
     uint64 lastBuiltVersion = 0;
 
-    // Tier-2 rebuild throttle state (PhysicsInitSystem): the last provider
-    // version observed and how long it has been stable. A full Jolt rebuild
-    // only triggers once the version stops changing for the quiescence
-    // window, so an edit-drag storm pays one cook, not one per frame.
-    uint64 lastSeenVersion = 0;
-    float32 rebuildWaitSeconds = 0.0f;
-
     // Envelope of raw sample heights the built shape has covered (grown by
     // in-place region updates). Used to size the wake AABB conservatively:
     // when terrain is lowered, sleeping bodies rest at the OLD surface
@@ -48,9 +41,9 @@ struct HeightFieldColliderShape
     // scale — tier-1 must be refused and the shape rebuilt.
     uint32 builtSampleCount = 0;
 
-    // Version whose in-place attempt failed (encode range exceeded). Skips
-    // re-converting the region every frame of the throttle window; retried
-    // only when the version moves again.
+    // Version whose in-place attempt failed (encode range exceeded). After a
+    // build of that version fails, the next update builds again without first
+    // trying the same version in place.
     uint64 inPlaceFailedVersion = 0;
 };
 

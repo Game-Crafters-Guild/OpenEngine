@@ -11,7 +11,7 @@ Mark-ups are editor-only. They are saved in the scene file, so a scene diff show
 
 | Part | What it is |
 |---|---|
-| Title | The entity's name. A mark-up with no title reads "Untitled mark-up" on its row, its label, the inspector's header, and the Hierarchy. |
+| Title | The entity's name. A box or a sphere that you place with the Mark-up tool is titled Mark-up 1, Mark-up 2 and so on, with the first number that no mark-up's title has. A mark-up with no title reads "Untitled mark-up" on its row, its label, the inspector's header, and the Hierarchy. |
 | Shape | A box or a sphere (a place), or a region (an area). The entity's transform places and sizes a box or a sphere: a box's scale is its full size, a sphere's scale is its diameter. Move and scale it with the transform tool like any entity. Regions are described below. |
 | Status | One status from the project's status group. The defaults: **Proposed** (the agent drew it and asks), **Requested** (do the work), **InProgress** (shown as "In Progress"), **Complete**, **Revision** (finished work asked for again), and **Problem**. A project can rename and recolor them. |
 | Tags | Any number of free tags from the project's tag vocabulary. |
@@ -61,6 +61,8 @@ Each mark-up draws as a translucent volume in its status color with an outline. 
 
 An agent reaches mark-ups through the editor's debug port: as MCP tools, or from a shell with `node mcp/ge.mjs <method> --help` for each method's parameters. A method that cannot act answers with an error that names the fix, and every method refuses in play mode.
 
+An `entityId` is the entity's text, `"index:version"` (for example `"5123:1"`), as `markup_list` and `get_scene_hierarchy` give it. A number is refused, with the text to send in the error.
+
 | Method | Parameters | Answer |
 |---|---|---|
 | `markup_list` | `status`, `author`, `since`, `changedBy`, `includeHidden` (all optional) | The scene's `revision` and one row per mark-up, newest change first: `entityId`, `tag`, `title`, `kind`, `status`, `tags`, `author`, `updatedBy`, `created`, `updated`, `revision`, `hidden`, `hasUpdate`, `center`, `radius`, `entryCount`, `color` (the color it draws in, `#RRGGBB`: its own, else its status's). `kind` is `volume`, `region`, or `path`. A region's `center` is the point inside it farthest from its outline, and its `radius` reaches its whole outline. A path's center and radius are those of the sphere around its line on the ground. |
@@ -68,7 +70,7 @@ An agent reaches mark-ups through the editor's debug port: as MCP tools, or from
 | `markup_create` | `title`; for a volume `center`, `halfExtents` and optional `shape` (box or sphere), `rotation`; for a region `kind: "region"`, `outline` ([[x, z], ...]) and optional `type` (linear or smooth), `extrudeHeight`, `members` ([\{`entityId` or `tag`, `mode`: include or exclude\}]), `exclusions` (polygons, each becoming an Exclude region under the new one); for a path `kind: "path"`, `points` ([[x, y, z], ...], 2 to 256) and optional `type`; optional `description`, `status` (default Proposed), `color`, `author` | The new `entityId`, `exclusionIds` for the regions `exclusions` made, and the row as `markup`. One undo step, exclusions included. A refused outline names the fix: "An outline needs 3 to 256 points", "The outline crosses itself between points 4-5 and 9-10" (indices into `outline`), "The outline encloses no area". |
 | `markup_update` | `entityId`; any of `title`, `status`, `description`, `tags`, `color`, `shape`, `center`, `halfExtents`, `rotation`, `hidden`, `author`; on a region `outline`, `type`, `extrudeHeight`, `members` (the full list) and `exclusions` (added to the list); `kind: "region"` converts a volume, as does `kind: "path"` with `points` | The row as `markup`. A status change is added to the thread. A tag name the project does not have joins its vocabulary. One undo step, exclusions and a conversion included; `hidden` is a view state outside it. `closed: false` is refused: a region is always closed. |
 | `markup_contains` | `entityId`, `points` ([[x, z], ...], at most 8192) | `inside`, true or false per point in order, and `insideCount`: the editor's own test, members applied for a region, the outline from above for a box or a sphere; a path is refused. Use it rather than testing the outline yourself. |
-| `markup_comment` | `entityId`, `text`; optional `author` | The new `entry`. A web address in `text` shows as a link; `[[entity:N]]` (an `entityId`) shows as a chip with that entity's name, which selects it on a click; its frame glyph frames it. |
+| `markup_comment` | `entityId`, `text`; optional `author` | The new `entry`. A web address in `text` shows as a link; `[[entity:5123:1]]` (an `entityId`, the entity's text) shows as a chip with that entity's name, which selects it on a click; its frame glyph frames it. |
 | `markup_frame` | `entityId`; optional `direction`, `distance` | Points the Scene View camera at the mark-up's center (a region's: its row's center, raised half its height) from far enough that its bounding sphere fits the view, with a margin; `distance` overrides it. Moves the camera only. |
 | `markup_set_visible` | `entityId` or `all: true`, and `visible` | The new states. A view state: no scene edit, no undo step. |
 

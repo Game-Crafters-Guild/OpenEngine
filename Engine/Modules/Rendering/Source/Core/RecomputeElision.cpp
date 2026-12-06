@@ -47,7 +47,7 @@ bool RecomputeElisionGate::ShouldReportWindow(uint64_t period)
 }
 
 RecomputeElisionGate::Decision RecomputeElisionGate::Evaluate(uint64_t frameStamp,
-                                                              ElisionInputBlob&& inputs,
+                                                              const ElisionInputBlob& inputs,
                                                               bool enabled, uint32_t settleFrames)
 {
     // Cause resolution in priority order — exact equality throughout. The
@@ -85,7 +85,7 @@ RecomputeElisionGate::Decision RecomputeElisionGate::Evaluate(uint64_t frameStam
 
     if (cause != ElisionCause::Skipped && cause != ElisionCause::NotSettled)
     {
-        m_Last = std::move(inputs);
+        m_Last = inputs; // copy-assign keeps the last record's storage
         m_ConsecutiveMatches = 0;
     }
     m_HasLast = true;
@@ -99,9 +99,30 @@ RecomputeElisionGate::Decision RecomputeElisionGate::Evaluate(uint64_t frameStam
     Decision d{};
     d.Cause = cause;
     d.Skip = enabled && cause == ElisionCause::Skipped;
+    m_LastSkipped = d.Skip;
     if (d.Skip)
         ++m_Stats.Skipped;
     return d;
+}
+
+void RecomputeElisionGate::RevokeLastSkip(ElisionCause cause)
+{
+    if (m_LastCause != ElisionCause::Skipped || cause == ElisionCause::Skipped ||
+        cause >= ElisionCause::CauseCount)
+        return;
+    const size_t skippedIndex = static_cast<size_t>(ElisionCause::Skipped);
+    if (m_Stats.CauseCounts[skippedIndex] > 0)
+        --m_Stats.CauseCounts[skippedIndex];
+    if (m_LastSkipped && m_Stats.Skipped > 0)
+    {
+        --m_Stats.Skipped;
+        if (m_WindowBaseSkipped > m_Stats.Skipped)
+            m_WindowBaseSkipped = m_Stats.Skipped;
+    }
+    ++m_Stats.CauseCounts[static_cast<size_t>(cause)];
+    m_LastCause = cause;
+    m_LastSkipped = false;
+    m_ConsecutiveMatches = 0;
 }
 
 } // namespace Rendering

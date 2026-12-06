@@ -1,0 +1,105 @@
+---
+title: Achievements
+description: Unlock achievements, set their progress, and read their state through the platform services, and handle a change that the platform could not store.
+---
+
+The platform services unlock a game's achievements and keep their progress. An achievement has an id, a flag that tells if it is unlocked, and a progress value with a target. Branch on the `Achievements` capability, never on the name of the platform.
+
+## Unlock, set progress, and read the state
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="PlatformServices/PlatformServices.h"
+struct AchievementState
+{
+    bool Unlocked = false;
+    uint32_t Current = 0;
+    uint32_t Target = 0;
+};
+
+Result UnlockAchievement(std::string_view id);
+Result SetAchievementProgress(std::string_view id, uint32_t current, uint32_t target);
+Result GetAchievementState(std::string_view id, AchievementState& outState) const;
+Result ShowAchievements();
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Platform.ABI.dll"
+public struct AchievementState
+{
+    public bool Unlocked;
+    public uint Current;
+    public uint Target;
+}
+
+public static Result UnlockAchievement(string id);
+public static Result SetAchievementProgress(string id, uint current, uint target);
+public static Result GetAchievementState(string id, out AchievementState state);
+```
+
+::::
+:::::
+
+`UnlockAchievement` unlocks the achievement. When the achievement has a target, its progress becomes the target. `SetAchievementProgress` sets the progress, and unlocks the achievement when `current` reaches `target`. `GetAchievementState` gives the state. An achievement that no call has changed is locked, with a progress of 0. `ShowAchievements` opens the platform's own achievements screen. A platform without such a screen returns `Unsupported`. C# has no call yet to open the screen. Use the C++ call.
+
+## Results
+
+| Result | Meaning |
+|---|---|
+| `Ok` | The call is done. A change is stored. |
+| `InvalidArgument` | The id is empty, or the target of `SetAchievementProgress` is 0. |
+| `NotInitialized` | The platform services are not initialized. |
+| `Unsupported` | The platform has no achievements, or no achievements screen. |
+| `IOError` | The platform could not store the change, or could not read the stored achievements. |
+
+## When a change is not stored
+
+`IOError` from `UnlockAchievement` or `SetAchievementProgress` tells you that the change is not stored. The platform keeps the change in memory for the session. Each later call of `UnlockAchievement` or `SetAchievementProgress`, and the shutdown of the platform services, tries to store it again. To make sure that the change is stored, call again later, for example at the next checkpoint. Do not show the player that the achievement is lost.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Store an unlock again at the next checkpoint"
+namespace PS = GameEngine::PlatformServices;
+
+void GameProgress::OnBossDefeated()
+{
+    m_BossUnlockPending = PS::Get().UnlockAchievement("first-boss") == PS::Result::IOError;
+}
+
+void GameProgress::OnCheckpoint()
+{
+    if (m_BossUnlockPending)
+        OnBossDefeated();
+}
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Store an unlock again at the next checkpoint"
+using GameEngine.Scripting;
+
+void OnBossDefeated()
+{
+    bossUnlockPending = PlatformServices.UnlockAchievement("first-boss") == PlatformServices.Result.IOError;
+}
+
+void OnCheckpoint()
+{
+    if (bossUnlockPending)
+        OnBossDefeated();
+}
+```
+
+::::
+:::::
+
+`IOError` from `UnlockAchievement`, `SetAchievementProgress`, or `GetAchievementState` can also tell you that the stored achievements exist but cannot be read. Another program can hold the file, or the user can have no read access. The platform then changes nothing and stores nothing, so the stored achievements stay as they are. The calls work again when the file can be read.
+
+## The local platform
+
+The local platform is the platform of the editor's play mode, of tests, and of a Player build without a platform SDK. It keeps the achievements in the file `achievements.state` in the save root, the folder that holds the [save slots](save-files.mdx). Each save writes the complete file through a temporary file, so a failed save keeps the earlier file. When a save fails, the log shows one warning with the path of the file and the fix. When the file cannot be read, the log shows one warning when the platform services start.

@@ -362,6 +362,157 @@ class PublishingTests(unittest.TestCase):
                        env={**os.environ, "HOME": str(self.root)}, capture_output=True, check=True)
         self.assertEqual(os.readlink(self.root / "deck/current"), "releases/v1")
 
+    def install_on_stand_in_deck(self, *args, rsync_host=""):
+        """Runs deploy-steamdeck.sh with stand-in ssh and rsync. The stand-in ssh runs each remote
+        command with bash in a temporary Deck home, as the Deck user's login shell does."""
+        script = Path(pub.__file__).parent / "deploy-steamdeck.sh"
+        if not script.is_file():
+            self.skipTest("Source shell script is not part of this remote unit-test bundle")
+        # The Deck side lives in a folder whose path the script accepts as an install folder.
+        deck = Path(tempfile.mkdtemp(prefix="deck-install-")).resolve()
+        self.addCleanup(shutil.rmtree, deck, True)
+        (deck / "home/devkit-utils").mkdir(parents=True)
+        stand_ins = {
+            # A resolver takes no bracketed host: ssh keeps the brackets, so the stand-in refuses one.
+            self.root / "deploy bin/ssh": 'printf "%s\\0" "$@" >> "$GE_DEPLOY_RECORD"; echo >> "$GE_DEPLOY_RECORD"\n'
+                                          'if [[ "${@: -2:1}" == *"["* ]]; then\n'
+                                          '  echo "ssh: Could not resolve hostname ${@: -2:1}" >&2; exit 255\n'
+                                          'fi\n'
+                                          'export HOME="$GE_DEPLOY_DECK_HOME"; cd "$HOME" && exec bash -c "${!#}"\n',
+            # rsync splits its -e command at spaces and keeps quoted parts whole, with no backslash
+            # escape; it then runs that command with the text before the target's first ':' as the
+            # host, and its server command (here: true).
+            self.root / "deploy bin/rsync": 'printf "%s\\0" "$@" >> "$GE_DEPLOY_RECORD"; echo >> "$GE_DEPLOY_RECORD"\n'
+                                            'while [[ "$1" != -e ]]; do shift; done; remote_shell=$2\n'
+                                            'source=${@: -2:1}; target=${!#}; host=${GE_DEPLOY_RSYNC_HOST:-${target%%:*}}\n'
+                                            'target=${target#*:}; target=${target/#\\~\\//$GE_DEPLOY_DECK_HOME/}\n'
+                                            'words=(); while IFS= read -r -d "" word; do words+=("$word"); done < <(\n'
+                                            '  python3 -I -c "import shlex, sys; lex = shlex.shlex(sys.argv[1], posix=True)\n'
+                                            'lex.whitespace_split = True; lex.escape = \\"\\"\n'
+                                            'sys.stdout.write(\\"\\".join(word + chr(0) for word in lex))" "$remote_shell")\n'
+                                            '"${words[@]}" "$host" true || exit 12\n'
+                                            'mkdir -p "$target" && cp -R "$source." "$target"\n',
+            deck / "home/devkit-utils/steam-client-create-shortcut": 'printf "%s\\0" "$@" > "$HOME/../shortcut"\n',
+            deck / "home/devkit-utils/steam-client-launch": 'printf "%s\\0" "$@" > "$HOME/../launched"\n',
+        }
+        for path, body in stand_ins.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+            path.chmod(0o755)
+        package = self.root / "package 'x'"
+        if not package.is_dir():
+            package.mkdir()
+            for name in ("Player", "launch.sh", "icon.png"):
+                (package / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (package / "gameengine-player.desktop").write_text(
+                "[Desktop Entry]\nName=__APP_NAME__\nExec=\"__INSTALL_DIR__/__APP_NAME__\"\n"
+                "Path=__INSTALL_DIR__\nIcon=__INSTALL_DIR__/icon.png\n", encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GE_STEAMDECK_")}
+        env.update({"PATH": str(self.root / "deploy bin") + os.pathsep + os.environ["PATH"],
+                    "HOME": str(self.root / "host home"), "GE_DEPLOY_RECORD": str(deck / "remote calls"),
+                    "GE_DEPLOY_DECK_HOME": str(deck / "home"), "GE_DEPLOY_MARK": str(deck / "mark"),
+                    "GE_DEPLOY_RSYNC_HOST": rsync_host})
+        result = subprocess.run(["bash", str(script), "--source", str(package), "--host", "deck.local",
+                                 "--remote-dir", str(deck / "game"), *args],
+                                env=env, capture_output=True, text=True)
+        return deck, result
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_quotes_every_word_it_sends_to_the_deck(self):
+        hostile = "Tower $5 'a$(touch ${GE_DEPLOY_MARK})b' & x & %OS% \"q\" |&\\ `touch ${GE_DEPLOY_MARK}`"
+        key = self.root / "keys/deck's key"
+        key.parent.mkdir()
+        key.write_text("stand-in key\n", encoding="utf-8")
+        # Each name, its Name= value and its Exec= argument as the Desktop Entry Specification writes them.
+        for name, name_value, exec_name in (
+                ("Rogue's Tower", "Rogue's Tower", "Rogue's Tower"),
+                (hostile, r"""Tower $5 'a$(touch ${GE_DEPLOY_MARK})b' & x & %OS% "q" |&\\ `touch ${GE_DEPLOY_MARK}`""",
+                 r"""Tower \\$5 'a\\$(touch \\${GE_DEPLOY_MARK})b' & x & %%OS%% \\"q\\" |&\\\\ \\`touch \\${GE_DEPLOY_MARK}\\`"""),
+                (" A\tB\rC\nD", r"\sA\tB\rC\nD", r" A\tB\rC\nD")):
+            with self.subTest(name=name):
+                deck, result = self.install_on_stand_in_deck("--app-name", name, "--ssh-key", str(key), "--launch")
+                self.assertFalse((deck / "mark").exists(), "the name ran a command on the Deck")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = [call.split(b"\0") for call in (deck / "remote calls").read_bytes().split(b"\0\n") if call]
+                ssh_calls = [call for call in calls if call[0] == b"-o"]
+                self.assertIn(b"true", [call[-1] for call in ssh_calls], "rsync did not start ssh")
+                for call in ssh_calls:
+                    self.assertEqual(call[call.index(b"-i") + 1].decode(), str(key))
+                self.assertEqual((deck / "launched").read_bytes().split(b"\0")[0].decode(), name)
+                launcher = deck / "game" / name
+                self.assertTrue(os.access(launcher, os.X_OK))
+                entry = (deck / "home/.local/share/applications/gameengine-player.desktop").read_text(encoding="utf-8")
+                self.assertIn("\nName=" + name_value + "\n", entry)
+                self.assertIn('\nExec="' + str(deck / "game") + "/" + exec_name + '"\n', entry)
+                shortcut = (deck / "shortcut").read_bytes().split(b"\0")
+                self.assertEqual(shortcut[shortcut.index(b"--name") + 1].decode(), name)
+                self.assertEqual(shortcut[shortcut.index(b"--command") + 1].decode(), str(launcher))
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_refuses_words_it_cannot_send_safely(self):
+        for option, value, line in (("--user", "-oProxyCommand=touch ${GE_DEPLOY_MARK}", "SSH user"),
+                                    ("--host", "-oProxyCommand=touch ${GE_DEPLOY_MARK}", "host"),
+                                    ("--user", "-oProxyJump", "SSH user"),
+                                    ("--host", "-oProxyJump", "host must be"),
+                                    ("--remote-dir", "/x y", "install folder must not hold a space"),
+                                    ("--remote-dir", "/x'y", "must hold only letters"),
+                                    ("--host", "deck;x", "host must be"),
+                                    ("--host", "[fe80::1", "host must be")):
+            with self.subTest(option=option, value=value):
+                deck, result = self.install_on_stand_in_deck(option, value)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(line, result.stderr)
+                self.assertFalse((deck / "remote calls").exists())
+                self.assertFalse((deck / "mark").exists())
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_takes_every_host_form(self):
+        # ssh takes an IPv6 address without brackets. rsync reads a host only up to its first ':',
+        # so it gets a placeholder host and starts ssh for the real one.
+        for host, ssh_host in (("fe80::1%en0", b"deck@fe80::1%en0"), ("[fe80::1%en0]", b"deck@fe80::1%en0"),
+                               ("steamdeck", b"deck@steamdeck")):
+            with self.subTest(host=host):
+                deck, result = self.install_on_stand_in_deck("--host", host)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = [call.split(b"\0") for call in (deck / "remote calls").read_bytes().split(b"\0\n") if call]
+                ssh_calls = [call for call in calls if call[0] == b"-o"]
+                self.assertIn(b"true", [call[-1] for call in ssh_calls], "rsync did not start ssh")
+                self.assertEqual({call[-2] for call in ssh_calls}, {ssh_host})
+                rsync_calls = [call for call in calls if call[0] == b"-az"]
+                self.assertEqual([call[-1] for call in rsync_calls],
+                                 [b"ge-steam-deck:" + str(deck / "game").encode() + b"/"])
+                wrapper = Path(rsync_calls[0][rsync_calls[0].index(b"-e") + 1].decode())
+                self.assertFalse(wrapper.parent.exists(), "the ssh wrapper's folder outlives the install")
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_stops_when_rsync_asks_for_another_host(self):
+        deck, result = self.install_on_stand_in_deck(rsync_host="elsewhere")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ssh-for-rsync: rsync asked for host elsewhere", result.stderr)
+        rsync_call = next(call.split(b"\0") for call in (deck / "remote calls").read_bytes().split(b"\0\n")
+                          if call.startswith(b"-az"))
+        self.assertFalse(Path(rsync_call[rsync_call.index(b"-e") + 1].decode()).parent.exists())
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_takes_a_folder_under_the_deck_users_home(self):
+        deck, result = self.install_on_stand_in_deck("--remote-dir", "~/game")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(os.access(deck / "home/game/Open Engine Player", os.X_OK))
+        entry = (deck / "home/.local/share/applications/gameengine-player.desktop").read_text(encoding="utf-8")
+        self.assertIn("\nPath=" + str(deck / "home/game") + "\n", entry)
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_keeps_a_placeholder_word_inside_a_name_or_folder(self):
+        for args, folder, name in ((("--app-name", "a__INSTALL_DIR__b"), "game", "a__INSTALL_DIR__b"),
+                                   (("--remote-dir", "~/g__APP_NAME__"), "home/g__APP_NAME__", "Open Engine Player")):
+            with self.subTest(args=args):
+                deck, result = self.install_on_stand_in_deck(*args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                entry = (deck / "home/.local/share/applications/gameengine-player.desktop").read_text(encoding="utf-8")
+                self.assertIn("\nName=" + name + "\n", entry)
+                self.assertIn('\nExec="' + str(deck / folder / name) + '"\n', entry)
+                self.assertIn("\nPath=" + str(deck / folder) + "\nIcon=" + str(deck / folder / "icon.png") + "\n", entry)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,7 @@ class UIElement;
 class Label;
 class ScrollView;
 class TextField;
+class InspectorEntityNameField;
 struct UIEvent;
 class Dropdown;
 class Button;
@@ -69,11 +70,11 @@ struct InspectorSelectionHistoryEntry {
 };
 
 struct MaterialSlotOrderKey {
-    uint32_t EntityPacked = 0;
+    ECS::EntityHandle Entity{};
     GUID ModelGuid{};
     bool operator==(const MaterialSlotOrderKey& o) const
     {
-        return EntityPacked == o.EntityPacked && ModelGuid == o.ModelGuid;
+        return Entity == o.Entity && ModelGuid == o.ModelGuid;
     }
 };
 struct MaterialSlotOrderKeyHash {
@@ -278,6 +279,12 @@ private:
     // whose contract is "scene data unchanged, this component's rows changed shape".
     // Returns false when no such section exists; the caller falls back to a full rebuild.
     bool RebuildComponentSection(ECS::ComponentTypeId typeId);
+    // Shows the component's current on/off state on its section's dot, with no rebuild and no notify. A commit that
+    // another part of the editor makes for the shown entity reaches the section only through this.
+    void ShowSectionEnabledState(InspectorSection& section, ECS::ComponentTypeId typeId);
+    // Shows every section's on/off state once, after the current dispatch. A command over a selection notifies once
+    // per entity, and each call reads the whole selection, so the calls are collapsed into one.
+    void RequestSectionDotsRefresh();
     // Populate a section's body for the inspected entity by dispatching to the registered
     // inspector fn or the reflection-driven default inspector.
     void BuildComponentSectionBody(InspectorSection* section, ECS::ComponentTypeId typeId);
@@ -424,6 +431,11 @@ private:
     // Each returns whether it handled the reload; empty, or one answering false,
     // means the panel rebuilds instead. Cleared with the tree they point into.
     std::vector<std::function<bool()>> m_AssetReloadedCallbacks;
+    // What the current asset inspector checks each frame (InspectorContext::FrameRefreshCallbacks). Cleared
+    // with the tree they point into.
+    std::vector<std::function<void()>> m_AssetFrameRefreshCallbacks;
+    // Moves each time the asset's frame checks are cleared, so a frame stops running the checks of a gone tree.
+    uint64 m_AssetFrameRefreshGeneration = 0;
     std::vector<std::filesystem::path> m_LastSelectedAssetPaths;
     std::function<std::vector<std::filesystem::path>()> m_GetSelectedAssetPaths;
     std::unique_ptr<Editor::InspectorVcsController> m_VcsController;
@@ -487,10 +499,12 @@ private:
     bool m_PendingShowKeepMultiSelection = true;
     bool m_ModuleInspectorRefreshPending = false;
     bool m_EntityRefreshPosted = false;
+    bool m_SectionDotsRefreshPosted = false;
     bool m_EntityRefreshAfterTextEdit = false;
-    // The entity header and its name field of a single selection, for the in-place name mark (not owned).
+    // The entity header and its name field of a single selection, for the in-place name mark and a
+    // rename from outside the field (not owned).
     UIElement* m_EntityNameHeader = nullptr;
-    UIElement* m_EntityNameField = nullptr;
+    InspectorEntityNameField* m_EntityNameField = nullptr;
     std::function<void(ECS::World*, ECS::EntityHandle)> m_OnHistoryEntityNavigate;
     std::function<void(ECS::World*, const std::vector<ECS::EntityHandle>&)> m_OnHistoryEntitiesNavigate;
     std::function<void(const std::vector<std::filesystem::path>&)> m_OnHistoryAssetNavigate;
@@ -592,12 +606,12 @@ private:
     struct EntityComponentStateKey
     {
         uint64_t WorldId = 0;
-        uint32_t EntityId = 0;
+        ECS::EntityHandle Entity{};
         ECS::ComponentTypeId TypeId{};
 
         bool operator==(const EntityComponentStateKey& other) const
         {
-            return WorldId == other.WorldId && EntityId == other.EntityId && TypeId == other.TypeId;
+            return WorldId == other.WorldId && Entity == other.Entity && TypeId == other.TypeId;
         }
     };
     struct EntityComponentStateKeyHash
@@ -605,7 +619,7 @@ private:
         std::size_t operator()(const EntityComponentStateKey& key) const
         {
             std::size_t hash = std::hash<uint64_t>{}(key.WorldId);
-            hash ^= std::hash<uint32_t>{}(key.EntityId) + 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
+            hash ^= ECS::EntityHandleHash{}(key.Entity) + 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
             hash ^= std::hash<ECS::ComponentTypeId>{}(key.TypeId) + 0x9e3779b9u +
                     (hash << 6u) + (hash >> 2u);
             return hash;

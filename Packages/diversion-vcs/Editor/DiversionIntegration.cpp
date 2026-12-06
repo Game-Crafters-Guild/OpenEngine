@@ -60,7 +60,7 @@ bool DiversionIntegration::Initialize(const std::filesystem::path& projectRoot,
 
         if (m_DiversionExecutable.empty())
         {
-            Logger::Log::Warning("Diversion executable not found. Diversion integration disabled.");
+            Logger::Log::Warning("Diversion was not found in a PATH folder or in its install folder, so the Diversion integration is off. Install Diversion, put the folder of dv.exe on PATH, or set the full path of dv.exe in the version control settings.");
             m_IsAvailable = false;
             return false;
         }

@@ -8,6 +8,7 @@
 #include "UI/CaretBlink.h"
 #include "UI/Controls/BaseField.h"
 #include "UI/ITextMeasurable.h"
+#include "UI/TextCursor.h"
 
 namespace GameEngine {
 namespace Rendering { namespace Text { class FontAtlas; } }
@@ -16,6 +17,10 @@ class TextArea : public BaseField, public ITextMeasurable {
 public:
     TextArea();
     ~TextArea() override;
+
+    /** Replaces the text and moves the caret to the end with no selection or extra cursors when the text changes. */
+    void SetValue(const std::string& value) override;
+    void SetValueWithoutNotify(const std::string& value) override;
 
     bool OnChar(unsigned int codepoint) override;
     bool OnKey(int key, int mods, UI::IPlatformApi* platform) override;
@@ -73,17 +78,6 @@ public:
     /// an empty value, and the newline count + 1 until the font resolves.
     size_t GetVisualLineCount() const;
 
-    // VSCode-style secondary cursors. Each has its own caret, selection anchor
-    // and preferred X. anchor == -1 means no selection for that cursor.
-    struct Cursor {
-        int caret = 0;
-        int anchor = -1;
-        float preferredX = -1.0f;
-        bool HasSelection() const { return anchor >= 0 && anchor != caret; }
-        int SelStart() const { return HasSelection() ? (caret < anchor ? caret : anchor) : caret; }
-        int SelEnd()   const { return HasSelection() ? (caret > anchor ? caret : anchor) : caret; }
-    };
-
 protected:
     // Stamp the caret's "hold solid" deadline from the interaction that moved
     // it. Emission must only READ the deadline (CaretForceVisibleUntil) — one
@@ -104,32 +98,33 @@ protected:
     mutable float m_NavPreferredX = -1.0f;
     mutable bool m_SwallowNextNewlineChar = false;
 
-    mutable std::vector<Cursor> m_ExtraCursors;
+    // VSCode-style secondary cursors, each with its own caret, anchor and preferred X.
+    mutable std::vector<UI::TextCursor> m_ExtraCursors;
     // During a drag gesture, -1 means the primary cursor is the one being
     // extended. >=0 is an index into m_ExtraCursors selected by the most
     // recent mousedown.
     mutable int m_DragCursorIndex = -1;
 
-    // Convert primary state to a Cursor / write a Cursor back into primary state.
-    Cursor PrimaryAsCursor() const {
-        Cursor c;
-        c.caret = m_CaretIndex;
-        c.anchor = (m_SelectionStart >= 0 && m_SelectionEnd >= 0 && m_SelectionStart != m_SelectionEnd)
+    // Convert the primary state to a cursor, and write a cursor back into it.
+    UI::TextCursor PrimaryAsCursor() const {
+        UI::TextCursor c;
+        c.Caret = m_CaretIndex;
+        c.Anchor = (m_SelectionStart >= 0 && m_SelectionEnd >= 0 && m_SelectionStart != m_SelectionEnd)
                        ? (m_SelectionStart == m_CaretIndex ? m_SelectionEnd : m_SelectionStart)
                        : -1;
-        c.preferredX = m_NavPreferredX;
+        c.PreferredX = m_NavPreferredX;
         return c;
     }
-    void WritePrimaryFromCursor(const Cursor& c) const {
-        m_CaretIndex = c.caret;
+    void WritePrimaryFromCursor(const UI::TextCursor& c) const {
+        m_CaretIndex = c.Caret;
         if (c.HasSelection()) {
-            m_SelectionStart = c.SelStart();
-            m_SelectionEnd = c.SelEnd();
+            m_SelectionStart = c.SelectionStart();
+            m_SelectionEnd = c.SelectionEnd();
         } else {
             m_SelectionStart = -1;
             m_SelectionEnd = -1;
         }
-        m_NavPreferredX = c.preferredX;
+        m_NavPreferredX = c.PreferredX;
     }
 
     // Multi-cursor helpers.
@@ -153,15 +148,8 @@ protected:
     /// overlapping cursors are merged and written back to primary + extras.
     void ApplyMultiCursorEdit(
         std::string& s,
-        const std::function<std::string(const Cursor&)>& insertFn,
-        const std::function<void(const std::string&, Cursor&)>& expandEmpty = nullptr) const;
-
-    // Auto-scroll gating:
-    // Only auto-scroll to keep caret visible when the caret/selection changes.
-    // This prevents "snap back" when the user scrolls via the scrollbar thumb.
-    mutable int m_LastAutoScrollCaret = -1;
-    mutable int m_LastAutoScrollSelectionStart = -1;
-    mutable int m_LastAutoScrollSelectionEnd = -1;
+        const std::function<std::string(const UI::TextCursor&)>& insertFn,
+        const std::function<void(const std::string&, UI::TextCursor&)>& expandEmpty = nullptr) const;
 
     struct TextAreaMetrics {
         Rendering::Text::FontAtlas* Font = nullptr;
@@ -186,6 +174,9 @@ protected:
     /// If inside a ScrollView, nudge the scroll so the primary caret's line is visible.
     void EnsureCaretVisibleInScroll();
 
+    /// Called when the text changes through a host write or a keyboard edit.
+    virtual void OnTextValueChanged() {}
+
     // Emits text glyphs for visible lines. Virtual so ScriptTextArea can add syntax coloring.
     virtual void EmitTextGlyphs(UI::PrimitiveEmitContext& ctx, const ResolvedStyle& style,
                                 float originX, float originY, const TextAreaMetrics& met);
@@ -195,6 +186,9 @@ protected:
     TextRenderCache& EnsureTextRenderCache() const;
 
 private:
+    void ApplyHostWrite(const std::string& value, bool notify);
+    void WriteEditedValue(const std::string& value);
+
     UI::CaretForceVisibleDeadline m_CaretForceVisible;
     std::function<void()> m_OnSubmit;
 

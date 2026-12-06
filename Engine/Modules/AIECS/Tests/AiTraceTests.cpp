@@ -43,7 +43,7 @@ AIECS::AiTaskStatus TickIdle(AIECS::AiTaskContext&)
 // Option 0 (weight 1) orders once and cools down for 100 ticks in cell 0; option 1 idles at 0.5.
 uint16 MakeOrderProgram(AIECS::AiRegistry& registry)
 {
-    EXPECT_EQ(registry.RegisterCommand(&IgnoreCommand), kOrderType);
+    EXPECT_EQ(registry.RegisterCommand(&IgnoreCommand, {}), kOrderType);
     AIECS::AiProgram program;
     program.Options.Options.push_back({1.0f, 0, 0, registry.RegisterTask({nullptr, &TickOrder, nullptr}), 0, 100});
     program.Options.Options.push_back({0.5f, 0, 0, registry.RegisterTask({nullptr, &TickIdle, nullptr}), 0});

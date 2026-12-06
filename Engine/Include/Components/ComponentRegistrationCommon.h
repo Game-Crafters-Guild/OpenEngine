@@ -3,13 +3,9 @@
 // ComponentRegistrationCommon.h — the part of component registration that does not
 // depend on how a component self-registers.
 //
-// Two registration headers exist because a component's *self-registration* differs by
-// consumer: Components/ComponentRegistration.h registers the engine's own components
-// through the typed factory, Components/ComponentRegistrationLite.h registers a user
-// DLL's components through the type-erased blob path. Each defines its own
-// RegisterReflectedComponent<T> plus the four macros that call it, and nothing else:
-// every other helper and macro lives here and is included by both, so the macro surface
-// a generated translation unit can use is identical whichever header it includes.
+// Both registration functions live here: RegisterReflectedTypedComponent<T> for the engine
+// (ComponentRegistration.h) and RegisterReflectedBlobComponent<T> for a user DLL (ComponentRegistrationLite.h).
+// Each header adds only the six macros that call its function, so both give the same macro surface.
 //
 // That identity is a hard requirement, not a convenience: ComponentScanner emits the
 // same macros in both modes and only switches which registration header it includes
@@ -20,18 +16,63 @@
 // GE_REFLECT defines an explicit specialization of Reflection<T>, which must have
 // exactly one definition.
 
-#include "ECS/ECS.h"                    // GetComponentTypeId<T>
+#include "ECS/ECS.h"                    // GetComponentTypeId<T>, Component concept, ComponentTypeId
 #include "ECS/Reflection.h"             // GE_REFLECT_BEGIN/_FIELD/_END, FieldFlags, EnumNameValue, GE_PP_CONCAT
 #include "ECS/Component/ComponentFieldRegistry.h" // ComponentFieldRegistry
+#include "ECS/Component/ComponentTypeName.h"      // ComponentTypeName<T>
+#include "ECS/Component/ComponentFactory.h"       // ComponentFactory::RegisterDefaultBytes
+#include "ECS/Component/ComponentRegistry.h"      // RegisterBlobComponent / GetComponentInfo
 #include "Components/MathReflectionTraits.h"  // Vector2/3/4 + Quaternion -> Vec/Quat field types
 #include "Components/RenderLayerMaskReflectionTraits.h"  // Rendering::RenderLayerMask -> RenderLayerMask field type
 
 #include <limits>  // generated code passes std::numeric_limits<float>::infinity() for an open range maximum
 #include <span>
+#include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace GameEngine {
 namespace Components {
+
+// Register a GE_REFLECT'd component: field table and canonical type name, and for a default-constructible
+// ECS component its default bytes in the factory (a helper struct gets the field table only). `addable`
+// sets only whether the Add Component menu offers it. Safe at static init: the registries are lazy statics.
+template <class T>
+inline bool RegisterReflectedTypedComponent(bool addable)
+{
+    const ECS::ComponentTypeId id = ECS::GetComponentTypeId<T>();
+    ECS::ComponentFieldRegistry::Register(id, ECS::GetReflectedFields<T>(), ECS::ComponentTypeName<T>());
+    if constexpr (ECS::Component<T> && std::is_default_constructible_v<T>)
+    {
+        const T defaults{};
+        ECS::ComponentFactory::RegisterDefaultBytes(id, &defaults, sizeof(T), addable);
+    }
+    return true;
+}
+
+// Register a GE_REFLECT'd component the type-erased way: field table and canonical name, a blob handler
+// that the ECS manages by id and size, and the default bytes. `addable` sets only whether the Add Component
+// menu offers it. Safe at static init and across reloads: an engine-owned blob handler is reused.
+template <class T>
+inline bool RegisterReflectedBlobComponent(bool addable)
+{
+    const ECS::ComponentTypeId id = ECS::GetComponentTypeId<T>();
+    ECS::ComponentFieldRegistry::Register(id, ECS::GetReflectedFields<T>(), ECS::ComponentTypeName<T>());
+    if constexpr (ECS::Component<T> && std::is_default_constructible_v<T>)
+    {
+        // Handler, field table and factory share one id: GetComponentTypeId<T>() is the id RegisterBlobComponent
+        // derives. Only blob handlers are re-owned; a typed handler keeps its old image until a typed registrar
+        // replaces it. Keep the registered size until the reload migrator repacks the live columns.
+        const auto* registered = ECS::ComponentRegistry::GetComponentInfo(id);
+        ECS::ComponentRegistry::RegisterBlobComponent(std::string(ECS::ComponentTypeName<T>()),
+                                                      registered ? registered->Size : sizeof(T));
+        // Always record the default bytes so hot-reload migration runs even on hidden (NO_ADD)
+        // components; `addable` only gates whether it appears in the Add Component menu.
+        const T defaults{};
+        ECS::ComponentFactory::RegisterDefaultBytes(id, &defaults, sizeof(T), addable);
+    }
+    return true;
+}
 
 // Apply per-field policy flags (Hidden / ReadOnly / Transient) to a reflected component.
 // Must run after the component is registered (GE_REFLECT_FIELD_FLAGS is placed after the

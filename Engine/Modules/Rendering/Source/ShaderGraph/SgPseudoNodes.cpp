@@ -73,6 +73,7 @@ void RegisterPseudoNodes(SgNodeLibraryIndex& index)
         outs.push_back(MakePort("WorldNormal", "vec3", "float3", "World Normal"));
         outs.push_back(MakePort("WorldTangent", "vec3", "float3", "World Tangent"));
         outs.push_back(MakePort("ViewDirection", "vec3", "float3", "View Direction"));
+        outs.push_back(MakePort("ViewVector", "vec3", "float3", "View Vector"));
         outs.push_back(MakePort("VertexColor", "vec4", "float4", "Vertex Color"));
         outs.push_back(MakePort("ScreenUV", "vec2", "float2", "Screen UV"));
         outs.push_back(MakePort("LinearDepth", "float", "float", "Linear Depth"));

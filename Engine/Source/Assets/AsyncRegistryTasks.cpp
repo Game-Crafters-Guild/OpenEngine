@@ -1,4 +1,4 @@
-#include "Assets/AsyncRegistryTasks.h"
+#include "AsyncRegistryTasks.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/PathNormalization.h"
 #include "AssetDatabase/AssetStoreReconciler.h"
@@ -6,6 +6,7 @@
 #include "Assets/AssetRegistry.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -28,22 +29,17 @@ static bool ShouldExtractDependenciesDuringScan(const AssetMetadata& /*md*/)
     return false;
 }
 
-static std::exception_ptr ScanCancelledError()
-{
-    return std::make_exception_ptr(AssetScanCancelled());
-}
-
 static AssetMetadata ProcessSingleAssetForScan(AssetRegistry& registry, const ScannedFileInfo& scanInfo)
 {
     const std::filesystem::path& assetPath = scanInfo.path;
     AssetMetadata metadata;
     metadata.Path = assetPath;
-    metadata.Name = assetPath.stem().string();
-    metadata.Extension = GetCompoundExtensionFromPath(assetPath.string());
+    metadata.Name = PathToUtf8(assetPath.stem());
+    metadata.Extension = GetCompoundExtensionFromPath(PathToUtf8(assetPath));
 
     // Phase 5.1 stat collapse: prefer pre-fetched stats from the directory
-    // iterator when available. Falls back to a fresh stat for paths handed
-    // in directly by BatchProcessAssetsAsync (no iterator context).
+    // iterator when available. A path whose stats the iterator could not
+    // read gets a fresh stat.
     if (scanInfo.hasCachedStats)
     {
         metadata.LastModified = scanInfo.lastModified;
@@ -57,7 +53,7 @@ static AssetMetadata ProcessSingleAssetForScan(AssetRegistry& registry, const Sc
         metadata.LastModified = std::filesystem::last_write_time(assetPath, ec);
         if (ec)
         {
-            Logger::Log::Warning("Failed to get last_write_time for {}: {}", assetPath.string(), ec.message());
+            Logger::Log::Warning("Failed to get last_write_time for {}: {}", PathToUtf8(assetPath), ec.message());
             metadata.Path.clear();
             return metadata;
         }
@@ -65,7 +61,7 @@ static AssetMetadata ProcessSingleAssetForScan(AssetRegistry& registry, const Sc
         metadata.FileSize = static_cast<size_t>(std::filesystem::file_size(assetPath, ec));
         if (ec)
         {
-            Logger::Log::Warning("Failed to get file_size for {}: {}", assetPath.string(), ec.message());
+            Logger::Log::Warning("Failed to get file_size for {}: {}", PathToUtf8(assetPath), ec.message());
             metadata.Path.clear();
             return metadata;
         }
@@ -100,9 +96,8 @@ static AssetMetadata ProcessSingleAssetForScan(AssetRegistry& registry, const Sc
     return metadata;
 }
 
-// B.3b: returns true if this scanned file is provably unchanged since the
-// snapshot was written, so the registry already has it from
-// PopulateHotCachesFromSource and the per-file scan pipeline can be skipped.
+// Returns true if the snapshot recorded this file's mtime and size and the store held its row at
+// load. The registry then holds the file, and the scan treats it as unchanged.
 static bool IsScannedFileSnapshotCurrent(
     const std::filesystem::path& mountRoot,
     const std::unordered_map<std::string, AssetRegistry::SnapshotFingerprint>& snapshotByPath,
@@ -121,7 +116,8 @@ static bool IsScannedFileSnapshotCurrent(
 
     const auto& snap = it->second;
     const int64_t scanMtime = static_cast<int64_t>(info.lastModified.time_since_epoch().count());
-    return snap.Mtime == scanMtime &&
+    return snap.StoreHadRowAtLoad &&
+           snap.Mtime == scanMtime &&
            snap.Size == static_cast<int64_t>(info.fileSize);
 }
 
@@ -152,7 +148,7 @@ JobSystem::ParallelForOptions ScanFanOut(const JobSystem::WorkStealingThreadPool
 DirectoryScanTask::DirectoryScanTask(const std::filesystem::path& directory,
                                      bool recursive,
                                      const AssetIgnoreRules& ignoreRules,
-                                     std::promise<Vector<ScannedFileInfo>> foundAssetsPromise,
+                                     std::promise<AssetScanStageResult<Vector<ScannedFileInfo>>> foundAssetsPromise,
                                      std::shared_ptr<const std::atomic<bool>> cancelRequested,
                                      std::unordered_map<std::string, int64_t> snapshotDirMtimes)
     : m_Directory(directory),
@@ -168,7 +164,7 @@ void DirectoryScanTask::operator()()
 {
     if (IsCancelled())
     {
-        m_FoundAssetsPromise.set_exception(ScanCancelledError());
+        m_FoundAssetsPromise.set_value({.Status = AssetScanStatus::Cancelled});
         return;
     }
 
@@ -178,7 +174,7 @@ void DirectoryScanTask::operator()()
     try
     {
         Logger::Log::Debug("DirectoryScanTask: Scanning directory {} (recursive: {})",
-                           m_Directory.string(), m_Recursive);
+                           PathToUtf8(m_Directory), m_Recursive);
 
         if (m_Recursive)
         {
@@ -217,7 +213,7 @@ void DirectoryScanTask::operator()()
         // A walk stopped by cancellation found only part of the tree.
         if (IsCancelled())
         {
-            m_FoundAssetsPromise.set_exception(ScanCancelledError());
+            m_FoundAssetsPromise.set_value({.Status = AssetScanStatus::Cancelled});
             return;
         }
 
@@ -227,17 +223,18 @@ void DirectoryScanTask::operator()()
         Logger::Log::Debug("DirectoryScanTask: Found {} assets in {}μs",
                            foundAssets.size(), duration.count());
 
-        m_FoundAssetsPromise.set_value(std::move(foundAssets));
-    }
-    catch (const std::filesystem::filesystem_error& e)
-    {
-        Logger::Log::Error("DirectoryScanTask failed: {}", e.what());
-        m_FoundAssetsPromise.set_exception(std::current_exception());
+        m_FoundAssetsPromise.set_value({.Status = AssetScanStatus::Complete, .Output = std::move(foundAssets)});
     }
     catch (const std::exception& e)
     {
         Logger::Log::Error("DirectoryScanTask failed: {}", e.what());
-        m_FoundAssetsPromise.set_exception(std::current_exception());
+        m_FoundAssetsPromise.set_value({.Status = AssetScanStatus::Failed, .Error = e.what()});
+    }
+    catch (...)
+    {
+        Logger::Log::Error("DirectoryScanTask failed with a non-standard exception");
+        m_FoundAssetsPromise.set_value(
+            {.Status = AssetScanStatus::Failed, .Error = "the directory stage threw a non-standard exception"});
     }
 }
 
@@ -258,7 +255,7 @@ void DirectoryScanTask::ScanDirectoryRecursive(const std::filesystem::path& dir,
     {
         for (const auto& [dirRel, snapMtime] : m_SnapshotDirMtimes)
         {
-            const std::filesystem::path absDir = m_Directory / std::filesystem::path(dirRel);
+            const std::filesystem::path absDir = m_Directory / PathFromUtf8(dirRel);
             std::error_code mtEc;
             const auto curMtime = std::filesystem::last_write_time(absDir, mtEc);
             const bool dirtyByStat = mtEc ||
@@ -266,10 +263,10 @@ void DirectoryScanTask::ScanDirectoryRecursive(const std::filesystem::path& dir,
             if (!dirtyByStat)
                 continue;
             // Mark this dir + every ancestor up to root.
-            std::filesystem::path p(dirRel);
+            std::filesystem::path p = PathFromUtf8(dirRel);
             while (true)
             {
-                std::string s = p.generic_string();
+                std::string s = PathToUtf8(p);
                 if (s.empty() || s == ".")
                     break;
                 if (!dirtyAncestors.insert(s).second)
@@ -359,7 +356,7 @@ void DirectoryScanTask::ScanDirectoryRecursive(const std::filesystem::path& dir,
     }
     catch (const std::filesystem::filesystem_error& e)
     {
-        Logger::Log::Warning("Error scanning subdirectory {}: {}", dir.string(), e.what());
+        Logger::Log::Warning("Error scanning subdirectory {}: {}", PathToUtf8(dir), e.what());
     }
 }
 
@@ -372,9 +369,9 @@ bool DirectoryScanTask::ShouldIncludeFile(const std::filesystem::path& filePath)
 
 // MetadataBatchProcessingTask Implementation
 MetadataBatchProcessingTask::MetadataBatchProcessingTask(JobSystem::WorkStealingThreadPool& jobSystem,
-                                                         std::future<Vector<ScannedFileInfo>> assetInfosFuture,
+                                                         std::future<AssetScanStageResult<Vector<ScannedFileInfo>>> assetInfosFuture,
                                                          AssetRegistry& registry,
-                                                         std::promise<Vector<AssetMetadata>> processedMetadataPromise,
+                                                         std::promise<AssetScanStageResult<Vector<AssetMetadata>>> processedMetadataPromise,
                                                          std::filesystem::path mountRoot,
                                                          std::unordered_map<std::string, AssetRegistry::SnapshotFingerprint> snapshotByPath,
                                                          std::shared_ptr<const std::atomic<bool>> cancelRequested)
@@ -396,13 +393,19 @@ void MetadataBatchProcessingTask::operator()()
     {
         // The stage depends on the directory scan task, so the file list is ready and no worker waits here.
         assert(m_AssetInfosFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
-        const Vector<ScannedFileInfo> assetInfos = m_AssetInfosFuture.get();
+        const AssetScanStageResult<Vector<ScannedFileInfo>> scanned = m_AssetInfosFuture.get();
+        if (scanned.Status != AssetScanStatus::Complete)
+        {
+            m_ProcessedMetadataPromise.set_value({.Status = scanned.Status, .Error = scanned.Error});
+            return;
+        }
 
         if (IsCancelled())
         {
-            m_ProcessedMetadataPromise.set_exception(ScanCancelledError());
+            m_ProcessedMetadataPromise.set_value({.Status = AssetScanStatus::Cancelled});
             return;
         }
+        const Vector<ScannedFileInfo>& assetInfos = scanned.Output;
 
         Logger::Log::Debug("MetadataBatchProcessingTask: Processing {} assets", assetInfos.size());
 
@@ -420,7 +423,7 @@ void MetadataBatchProcessingTask::operator()()
         // A cancelled scan left files unprocessed, so it is never handed on as complete.
         if (!finished || IsCancelled())
         {
-            m_ProcessedMetadataPromise.set_exception(ScanCancelledError());
+            m_ProcessedMetadataPromise.set_value({.Status = AssetScanStatus::Cancelled});
             return;
         }
 
@@ -438,21 +441,19 @@ void MetadataBatchProcessingTask::operator()()
         Logger::Log::Debug("MetadataBatchProcessingTask: Processed {} assets in {}μs",
                            processedMetadata.size(), duration.count());
 
-        m_ProcessedMetadataPromise.set_value(std::move(processedMetadata));
-    }
-    catch (const AssetScanCancelled&)
-    {
-        m_ProcessedMetadataPromise.set_exception(std::current_exception());
+        m_ProcessedMetadataPromise.set_value(
+            {.Status = AssetScanStatus::Complete, .Output = std::move(processedMetadata)});
     }
     catch (const std::exception& e)
     {
         Logger::Log::Error("MetadataBatchProcessingTask failed: {}", e.what());
-        m_ProcessedMetadataPromise.set_exception(std::current_exception());
+        m_ProcessedMetadataPromise.set_value({.Status = AssetScanStatus::Failed, .Error = e.what()});
     }
     catch (...)
     {
         Logger::Log::Error("MetadataBatchProcessingTask failed with a non-standard exception");
-        m_ProcessedMetadataPromise.set_exception(std::current_exception());
+        m_ProcessedMetadataPromise.set_value(
+            {.Status = AssetScanStatus::Failed, .Error = "the metadata stage threw a non-standard exception"});
     }
 }
 
@@ -471,8 +472,7 @@ bool MetadataBatchProcessingTask::ProcessChunk(const Vector<ScannedFileInfo>& as
 
         const ScannedFileInfo& info = assetInfos[i];
         // Cached entries came from the iterator and were live at scan
-        // time; un-cached entries (BatchProcessAssetsAsync raw paths)
-        // re-check existence.
+        // time; un-cached entries re-check existence.
         if (!info.hasCachedStats)
         {
             std::error_code ec;
@@ -480,9 +480,7 @@ bool MetadataBatchProcessingTask::ProcessChunk(const Vector<ScannedFileInfo>& as
                 continue;
         }
 
-        // B.3b: snapshot-current files are already in the registry
-        // (populated by PopulateHotCachesFromSource at Initialize):
-        // nothing to do downstream.
+        // A snapshot-current file is in the registry already, so it needs no work downstream.
         if (IsScannedFileSnapshotCurrent(m_MountRoot, m_SnapshotByPath, info))
             continue;
 
@@ -495,32 +493,41 @@ bool MetadataBatchProcessingTask::ProcessChunk(const Vector<ScannedFileInfo>& as
 
 // RegistryUpdateTask Implementation
 RegistryUpdateTask::RegistryUpdateTask(JobSystem::WorkStealingThreadPool& jobSystem,
-                                       std::future<Vector<AssetMetadata>> metadataFuture,
+                                       std::future<AssetScanStageResult<Vector<AssetMetadata>>> metadataFuture,
                                        AssetRegistry& registry,
-                                       std::promise<size_t> registeredCountPromise,
+                                       std::promise<AssetScanResult> registeredCountPromise,
                                        std::filesystem::path scanRoot,
-                                       std::shared_ptr<const std::atomic<bool>> cancelRequested)
+                                       std::shared_ptr<const std::atomic<bool>> cancelRequested,
+                                       AssetRegistry::ScanRead scanRead)
     : m_JobSystem(jobSystem), m_MetadataFuture(std::move(metadataFuture)), m_Registry(registry),
       m_RegisteredCountPromise(std::move(registeredCountPromise)), m_ScanRoot(std::move(scanRoot)),
-      m_CancelRequested(std::move(cancelRequested))
+      m_CancelRequested(std::move(cancelRequested)), m_ScanRead(std::move(scanRead))
 {
 }
 
 void RegistryUpdateTask::operator()()
 {
+    AssetScanResult result = Register();
+    // The last thing this task does with the registry. AssetRegistry::Shutdown joins the future
+    // that set_value resolves, and the registry can then be destroyed.
+    m_ScanRead.End();
+    m_RegisteredCountPromise.set_value(std::move(result));
+}
+
+AssetScanResult RegistryUpdateTask::Register()
+{
     try
     {
         // The stage depends on the metadata task, so the metadata is ready and that
-        // task is done with the registry. AssetRegistry::Shutdown joins this stage's
-        // future, so a scan's future resolves only after all of its tasks.
+        // task is done with the registry.
         assert(m_MetadataFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
-        Vector<AssetMetadata> metadataList = m_MetadataFuture.get();
+        AssetScanStageResult<Vector<AssetMetadata>> processed = m_MetadataFuture.get();
+        if (processed.Status != AssetScanStatus::Complete)
+            return {.Status = processed.Status, .Error = std::move(processed.Error)};
 
         if (IsCancelled())
-        {
-            m_RegisteredCountPromise.set_exception(ScanCancelledError());
-            return;
-        }
+            return {.Status = AssetScanStatus::Cancelled};
+        Vector<AssetMetadata>& metadataList = processed.Output;
 
         // E2: one unit per 256 files resolves its GUIDs and registers them
         // through RegisterAssetMetadataBatch (one writer-lock scope and one
@@ -542,10 +549,7 @@ void RegistryUpdateTask::operator()()
         // it would miss heals and age ghosts a full scan heals; a cancelled scan
         // skips it.
         if (!finished || IsCancelled())
-        {
-            m_RegisteredCountPromise.set_exception(ScanCancelledError());
-            return;
-        }
+            return {.Status = AssetScanStatus::Cancelled};
 
         std::vector<AssetDatabase::ReconcileScanNewFile> newFiles;
         for (std::vector<AssetDatabase::ReconcileScanNewFile>& chunk : chunkNewFiles)
@@ -559,21 +563,17 @@ void RegistryUpdateTask::operator()()
         const size_t registered = registeredCount.load(std::memory_order_relaxed);
         Logger::Log::Debug("RegistryUpdateTask: Registered {} assets", registered);
 
-        m_RegisteredCountPromise.set_value(registered);
-    }
-    catch (const AssetScanCancelled&)
-    {
-        m_RegisteredCountPromise.set_exception(std::current_exception());
+        return {.Status = AssetScanStatus::Complete, .RegisteredCount = registered};
     }
     catch (const std::exception& e)
     {
         Logger::Log::Error("RegistryUpdateTask failed: {}", e.what());
-        m_RegisteredCountPromise.set_exception(std::current_exception());
+        return {.Status = AssetScanStatus::Failed, .Error = e.what()};
     }
     catch (...)
     {
         Logger::Log::Error("RegistryUpdateTask failed with a non-standard exception");
-        m_RegisteredCountPromise.set_exception(std::current_exception());
+        return {.Status = AssetScanStatus::Failed, .Error = "the register stage threw a non-standard exception"};
     }
 }
 
@@ -603,7 +603,7 @@ bool RegistryUpdateTask::RegisterChunk(Vector<AssetMetadata>& metadataList, size
         batch.push_back(std::move(md));
     }
     if (!batch.empty())
-        registeredCount.fetch_add(m_Registry.RegisterAssetMetadataBatch(std::move(batch), &newFiles),
+        registeredCount.fetch_add(m_Registry.RegisterAssetMetadataBatch(std::move(batch), &newFiles, m_ScanRead.Mark()),
                                   std::memory_order_relaxed);
     return true;
 }
@@ -614,15 +614,19 @@ AsyncRegistryCoordinator::AsyncRegistryCoordinator(AssetRegistry& registry, JobS
 {
 }
 
-std::future<size_t> AsyncRegistryCoordinator::ScanDirectoryAsync(const std::filesystem::path& directory, bool recursive)
+std::future<AssetScanResult> AsyncRegistryCoordinator::ScanDirectoryAsync(const std::filesystem::path& directory,
+                                                                           bool recursive)
 {
-    auto foundAssetsPromise = std::make_shared<std::promise<Vector<ScannedFileInfo>>>();
-    auto processedMetadataPromise = std::make_shared<std::promise<Vector<AssetMetadata>>>();
-    auto registeredCountPromise = std::make_shared<std::promise<size_t>>();
+    auto foundAssetsPromise = std::make_shared<std::promise<AssetScanStageResult<Vector<ScannedFileInfo>>>>();
+    auto processedMetadataPromise = std::make_shared<std::promise<AssetScanStageResult<Vector<AssetMetadata>>>>();
+    auto registeredCountPromise = std::make_shared<std::promise<AssetScanResult>>();
 
     auto foundAssetsFuture = foundAssetsPromise->get_future();
     auto processedMetadataFuture = processedMetadataPromise->get_future();
     auto registeredCountFuture = registeredCountPromise->get_future();
+    // Opened before the walk reads the disk: the commit skips each path removed or bound again after it. The
+    // register task owns the read from its submit; until then this function does.
+    AssetRegistry::ScanRead scanRead = m_Registry.BeginScanRead();
 
     // Each stage depends on the stage before it, so it starts only after that
     // stage resolves its promise. No worker waits on a stage's future.
@@ -631,8 +635,8 @@ std::future<size_t> AsyncRegistryCoordinator::ScanDirectoryAsync(const std::file
         SubmitDirectoryScanTask(directory, recursive, std::move(*foundAssetsPromise))};
 
     // Stage 2: Metadata processing.
-    // B.3b: copy the source's snapshot ONCE under the registry shared lock;
-    // workers consult it lock-free to skip files whose (mtime, size) match.
+    // Copy the source's snapshot once under the registry shared lock; workers read
+    // the copy without a lock to skip the snapshot-current files.
     auto snapshotByPath = m_Registry.CopySnapshotByPathForRoot(directory);
     const JobSystem::TaskHandle metadataStage = m_JobSystem.Submit(
         MetadataBatchProcessingTask(m_JobSystem, std::move(foundAssetsFuture), m_Registry,
@@ -642,7 +646,7 @@ std::future<size_t> AsyncRegistryCoordinator::ScanDirectoryAsync(const std::file
 
     // Stage 3: Registry update
     SubmitRegistryUpdateTask(std::move(processedMetadataFuture), std::move(*registeredCountPromise), directory,
-                             metadataStage);
+                             metadataStage, std::move(scanRead));
 
     return registeredCountFuture;
 }
@@ -653,7 +657,8 @@ void AsyncRegistryCoordinator::CancelScans()
 }
 
 JobSystem::TaskHandle AsyncRegistryCoordinator::SubmitDirectoryScanTask(
-    const std::filesystem::path& directory, bool recursive, std::promise<Vector<ScannedFileInfo>> foundAssetsPromise)
+    const std::filesystem::path& directory, bool recursive,
+    std::promise<AssetScanStageResult<Vector<ScannedFileInfo>>> foundAssetsPromise)
 {
     const AssetIgnoreRules rules = m_Registry.GetIgnoreRulesSnapshot();
     // C.2: pull the snapshot's per-directory mtime map once under the
@@ -664,13 +669,16 @@ JobSystem::TaskHandle AsyncRegistryCoordinator::SubmitDirectoryScanTask(
                                                 m_CancelRequested, std::move(snapshotDirMtimes)));
 }
 
-void AsyncRegistryCoordinator::SubmitRegistryUpdateTask(std::future<Vector<AssetMetadata>> metadataFuture,
-                                                        std::promise<size_t> registeredCountPromise,
-                                                        const std::filesystem::path& scanRoot,
-                                                        const JobSystem::TaskHandle& metadataStage)
+void AsyncRegistryCoordinator::SubmitRegistryUpdateTask(
+    std::future<AssetScanStageResult<Vector<AssetMetadata>>> metadataFuture,
+    std::promise<AssetScanResult> registeredCountPromise,
+    const std::filesystem::path& scanRoot,
+    const JobSystem::TaskHandle& metadataStage,
+    AssetRegistry::ScanRead scanRead)
 {
     m_JobSystem.Submit(RegistryUpdateTask(m_JobSystem, std::move(metadataFuture), m_Registry,
-                                          std::move(registeredCountPromise), scanRoot, m_CancelRequested),
+                                          std::move(registeredCountPromise), scanRoot, m_CancelRequested,
+                                          std::move(scanRead)),
                        std::span<const JobSystem::TaskHandle>(&metadataStage, 1));
 }
 

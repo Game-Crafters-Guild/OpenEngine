@@ -342,6 +342,40 @@ TEST_F(AssetTypeLoadingTest, BinaryAsset_LoadFromData_Success) {
     EXPECT_EQ(dataCopy, testData);
 }
 
+// Unload frees the bytes: the asset then has no data, and a second load holds only the new bytes.
+TEST_F(AssetTypeLoadingTest, BinaryAsset_UnloadFreesTheBytesAndLoadsAgain) {
+    const std::vector<uint8_t> first = {0x10, 0x20, 0x30, 0x40};
+    const std::vector<uint8_t> second = {0xA1, 0xB2};
+    BinaryAsset binaryAsset(GUID::Generate(), testDir / "reload.bin", AssetType::Unknown);
+
+    ASSERT_TRUE(binaryAsset.LoadFromData(first));
+    ASSERT_NE(binaryAsset.GetData(), nullptr);
+    EXPECT_EQ(std::vector<uint8_t>(binaryAsset.GetData(), binaryAsset.GetData() + binaryAsset.GetDataSize()), first);
+
+    binaryAsset.Unload();
+    EXPECT_EQ(binaryAsset.GetState(), AssetState::Unloaded);
+    EXPECT_EQ(binaryAsset.GetData(), nullptr);
+    EXPECT_EQ(binaryAsset.GetDataSize(), 0u);
+    EXPECT_FALSE(binaryAsset.HasData());
+    EXPECT_TRUE(binaryAsset.GetDataCopy().empty());
+
+    ASSERT_TRUE(binaryAsset.LoadFromData(second));
+    EXPECT_EQ(binaryAsset.GetDataSize(), second.size());
+    EXPECT_EQ(binaryAsset.GetDataCopy(), second);
+}
+
+// A load on a loaded asset returns true and keeps the bytes that the asset holds.
+TEST_F(AssetTypeLoadingTest, BinaryAsset_LoadFromDataOnALoadedAssetKeepsItsBytes) {
+    const std::vector<uint8_t> first = {0x10, 0x20, 0x30, 0x40};
+    const std::vector<uint8_t> second = {0xA1, 0xB2};
+    BinaryAsset binaryAsset(GUID::Generate(), testDir / "loaded.bin", AssetType::Unknown);
+
+    ASSERT_TRUE(binaryAsset.LoadFromData(first));
+    EXPECT_TRUE(binaryAsset.LoadFromData(second));
+    EXPECT_EQ(binaryAsset.GetState(), AssetState::Loaded);
+    EXPECT_EQ(binaryAsset.GetDataCopy(), first);
+}
+
 // Error Handling Tests
 TEST_F(AssetTypeLoadingTest, AudioAsset_NonExistentFile_LoadFailure) {
     auto nonExistentPath = testDir / "nonexistent.wav";

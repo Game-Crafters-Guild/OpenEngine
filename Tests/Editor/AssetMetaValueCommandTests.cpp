@@ -12,8 +12,6 @@
 // value the command hands over. The registry's own kv persistence is covered by
 // the asset-database suites.
 
-#include <gtest/gtest.h>
-
 #include "UndoRedo/SetAssetMetaValueCommand.h"
 
 #include "AssetCore/GUID.h"
@@ -24,12 +22,17 @@
 #include "../TestTempDir.h"
 
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 using GameEngine::TestUtils::MakeUniqueTempDirectory;
@@ -38,6 +41,9 @@ namespace
 {
 
 constexpr const char* kMetaKey = "assets.texture.usage";
+constexpr const char* kSourceAlias = "assetmetacommand";
+constexpr std::chrono::seconds kUnmountTimeout{20};
+constexpr std::chrono::milliseconds kUnmountPollInterval{1};
 
 struct RecordedWrite
 {
@@ -76,16 +82,52 @@ class AssetMetaValueCommandTests : public ::testing::Test
         s_Root = MakeUniqueTempDirectory("asset_meta_value_command");
         std::filesystem::create_directories(s_Root);
 
+        // Each test writes and registers its own files under this scratch mount, so a
+        // startup scan or file watcher would race the test's own rename and unregister calls.
         AssetSourceDesc source{};
-        source.Alias = "assetmetacommand";
+        source.Alias = kSourceAlias;
         source.Root = s_Root;
+        source.RequiresScan = false;
+        source.RegisterFileWatcher = false;
         ASSERT_TRUE(engine.GetAssetManager().RegisterSource(source));
     }
 
     static void TearDownTestSuite()
     {
-        std::error_code ec;
-        std::filesystem::remove_all(s_Root, ec);
+        EngineCore& engine = EngineCore::GetInstance();
+        if (engine.IsInitialized())
+        {
+            AssetManager& assets = engine.GetAssetManager();
+            struct UnmountState
+            {
+                bool Removed = false;
+                bool Succeeded = false;
+            };
+            auto unmountState = std::make_shared<UnmountState>();
+            if (assets.BeginUnregisterSource(kSourceAlias,
+                                             [unmountState](bool ok)
+                                             {
+                                                 unmountState->Succeeded = ok;
+                                                 unmountState->Removed = true;
+                                             }))
+            {
+                const auto deadline = std::chrono::steady_clock::now() + kUnmountTimeout;
+                while (!unmountState->Removed && std::chrono::steady_clock::now() < deadline)
+                {
+                    assets.Update();
+                    if (!unmountState->Removed)
+                        std::this_thread::sleep_for(kUnmountPollInterval);
+                }
+                EXPECT_TRUE(unmountState->Removed) << "the test source did not finish unmounting";
+                EXPECT_TRUE(unmountState->Succeeded) << "the test source unmount failed";
+            }
+        }
+        if (!s_Root.empty())
+        {
+            std::error_code removeError;
+            std::filesystem::remove_all(s_Root, removeError);
+            s_Root.clear();
+        }
     }
 
     static AssetRegistry& Registry()

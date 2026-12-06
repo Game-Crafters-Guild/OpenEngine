@@ -3,35 +3,32 @@
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "VCSIntegration/IVCSIntegration.h"
 #include "VCSIntegration/VCSFileStatus.h"
+#include "Types/FlatMap.h"
 
 #include <fstream>
 #include <mutex>
 #include <sstream>
-#include <unordered_map>
 
 namespace GameEngine::Editor
 {
 namespace
 {
-// Reading a base revision costs a provider process, while the editor asks for
-// the diff on every selection change and every property commit. Memoize on what
-// actually invalidates a result: the working file's identity (size + write
-// time) and, via InvalidateVersionControlledSceneDiffCache, provider status
-// changes that can move the base revision under an unchanged file.
+// A base read costs a provider process. Every answer, an empty one too, is
+// memoized on the active provider, the file's size and write time, and the file
+// status. A base that moves with none of these changing keeps the old answer.
 struct CachedSceneDiff
 {
+    std::string ProviderTypeId;
     std::uintmax_t Size = 0;
     std::filesystem::file_time_type WriteTime{};
-    // The file status this entry was built under. A commit leaves the working
-    // file untouched but moves the base revision, and it is exactly what turns
-    // Modified into Clean — so a status change is the signal that a memo whose
-    // file identity still matches has nevertheless gone stale.
+    // A commit moves the base revision and leaves the file as it is; most commits
+    // show as a status change, such as Modified to Clean.
     VCSFileStatus Status = VCSFileStatus::Clean;
     std::vector<SceneObjectDiff> Objects;
 };
 
 std::mutex g_CacheMutex;
-std::unordered_map<std::string, CachedSceneDiff> g_Cache;
+FlatMap<std::string, CachedSceneDiff> g_Cache;
 
 bool TryGetFileIdentity(const std::filesystem::path& path, std::uintmax_t& outSize,
                         std::filesystem::file_time_type& outWriteTime)
@@ -54,15 +51,17 @@ bool TryGetCurrentStatus(const std::filesystem::path& scenePath, VCSFileStatus& 
     return true;
 }
 
-std::vector<SceneObjectDiff> BuildFromProvider(const std::filesystem::path& scenePath)
+bool IsCurrent(const CachedSceneDiff& entry, const std::string& providerTypeId, std::uintmax_t size,
+               std::filesystem::file_time_type writeTime, VCSFileStatus status)
 {
-    EditorVcsProviderDescriptor provider;
-    if (!EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) ||
-        !provider.Integration)
-        return {};
+    return entry.ProviderTypeId == providerTypeId && entry.Size == size &&
+           entry.WriteTime == writeTime && entry.Status == status;
+}
 
-    IVCSIntegration& integration = provider.Integration();
-    const VCSFileStatus status = integration.GetFileStatus(scenePath);
+std::vector<SceneObjectDiff> BuildFromProvider(const EditorVcsProviderDescriptor& provider,
+                                               VCSFileStatus status,
+                                               const std::filesystem::path& scenePath)
+{
     if (status == VCSFileStatus::Ignored || status == VCSFileStatus::NotConfigured)
         return {};
 
@@ -71,10 +70,8 @@ std::vector<SceneObjectDiff> BuildFromProvider(const std::filesystem::path& scen
         return {};
     std::ostringstream current;
     current << file.rdbuf();
-    // Added/unversioned files have an empty baseline for every provider, even
-    // one whose CLI has no committed-content primitive.
-    // Tracked files still require the provider-neutral baseline capability;
-    // guessing here would turn an unavailable base into a false full-file add.
+    // An added or unversioned file has an empty base in every provider. A tracked
+    // file needs a base read; an unavailable base is no diff, never a full-file add.
     const bool hasEmptyBaseline = status == VCSFileStatus::Added ||
                                   status == VCSFileStatus::Unversioned;
     if (!hasEmptyBaseline && !provider.GetBaseContent)
@@ -92,6 +89,13 @@ std::vector<SceneObjectDiff> LoadVersionControlledSceneDiff(const std::filesyste
     if (scenePath.empty() || scenePath.extension() != ".scene")
         return {};
 
+    EditorVcsProviderDescriptor provider;
+    if (!EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) ||
+        !provider.Integration)
+        return {};
+    // Every provider answers status from its polled snapshot, with no process.
+    const VCSFileStatus status = provider.Integration().GetFileStatus(scenePath);
+
     std::uintmax_t size = 0;
     std::filesystem::file_time_type writeTime{};
     const bool hasIdentity = TryGetFileIdentity(scenePath, size, writeTime);
@@ -100,35 +104,30 @@ std::vector<SceneObjectDiff> LoadVersionControlledSceneDiff(const std::filesyste
     if (hasIdentity)
     {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
-        const auto it = g_Cache.find(key);
-        if (it != g_Cache.end() && it->second.Size == size &&
-            it->second.WriteTime == writeTime)
-            return it->second.Objects;
+        const CachedSceneDiff* cached = g_Cache.Find(key);
+        if (cached && IsCurrent(*cached, provider.TypeId, size, writeTime, status))
+            return cached->Objects;
     }
 
-    std::vector<SceneObjectDiff> objects = BuildFromProvider(scenePath);
-    // An empty result means "no provider, no baseline, or not tracked" — an
-    // answer that can change without the file changing, so it is never cached.
-    // A scene that really is under version control always yields its objects.
-    if (!hasIdentity || objects.empty())
+    std::vector<SceneObjectDiff> objects = BuildFromProvider(provider, status, scenePath);
+    if (!hasIdentity)
         return objects;
 
-    VCSFileStatus status = VCSFileStatus::Clean;
-    (void)TryGetCurrentStatus(scenePath, status);
-
-    std::lock_guard<std::mutex> lock(g_CacheMutex);
-    CachedSceneDiff& entry = g_Cache[key];
+    CachedSceneDiff entry;
+    entry.ProviderTypeId = provider.TypeId;
     entry.Size = size;
     entry.WriteTime = writeTime;
     entry.Status = status;
     entry.Objects = objects;
+    std::lock_guard<std::mutex> lock(g_CacheMutex);
+    g_Cache.InsertOrAssign(key, std::move(entry));
     return objects;
 }
 
 void InvalidateVersionControlledSceneDiffCache()
 {
     std::lock_guard<std::mutex> lock(g_CacheMutex);
-    g_Cache.clear();
+    g_Cache.Clear();
 }
 
 bool InvalidateVersionControlledSceneDiffsWhoseStatusChanged()
@@ -139,7 +138,7 @@ bool InvalidateVersionControlledSceneDiffsWhoseStatusChanged()
     std::vector<std::pair<std::string, VCSFileStatus>> current;
     {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
-        current.reserve(g_Cache.size());
+        current.reserve(g_Cache.Size());
         for (const auto& [path, entry] : g_Cache)
             current.emplace_back(path, entry.Status);
     }
@@ -156,7 +155,7 @@ bool InvalidateVersionControlledSceneDiffsWhoseStatusChanged()
 
     std::lock_guard<std::mutex> lock(g_CacheMutex);
     for (const std::string& path : stale)
-        g_Cache.erase(path);
+        g_Cache.Erase(path);
     return true;
 }
 

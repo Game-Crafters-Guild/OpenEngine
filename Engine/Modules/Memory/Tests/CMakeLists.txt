@@ -19,6 +19,7 @@ add_executable(MemoryTests
     ObjectPoolUseTests.cpp
     RangeAllocatorTests.cpp
     ScopedAllocationFaultTests.cpp
+    ScopedAllocationRecordTests.cpp
     ScratchScopeTests.cpp
     TrackedBytesTests.cpp
 )
@@ -28,21 +29,15 @@ ge_set_output_tests(MemoryTests)
 ge_stage_runtime_dependencies(MemoryTests)
 add_test(NAME MemoryTests COMMAND $<TARGET_FILE:MemoryTests>)
 
-# Engine's allocations, counted from a test executable. Registered only where they are counted:
-# on Windows Engine.dll carries the hook only where GE_DEBUG_INSTRUMENTATION is 1, so a Release
-# run would read a false zero; on macOS and Linux the replacements coalesce in every
-# configuration.
+# Engine's allocations, counted from a test executable, against Memory::Testing::kEngineAllocationsCounted.
+# Registered in every configuration: where Engine.dll has no hook (Windows Release), the test checks
+# that the count reads 0 and that the shared constant says so.
 add_executable(EngineAllocationHookTests EngineAllocationHookTests.cpp)
 target_compile_features(EngineAllocationHookTests PRIVATE cxx_std_20)
 target_link_libraries(EngineAllocationHookTests PRIVATE Engine GTest::gtest GTest::gtest_main)
 ge_set_output_tests(EngineAllocationHookTests)
 ge_stage_runtime_dependencies(EngineAllocationHookTests)
-if(WIN32)
-    add_test(NAME EngineAllocationHookTests CONFIGURATIONS Debug DebugFast
-        COMMAND $<TARGET_FILE:EngineAllocationHookTests>)
-else()
-    add_test(NAME EngineAllocationHookTests COMMAND $<TARGET_FILE:EngineAllocationHookTests>)
-endif()
+add_test(NAME EngineAllocationHookTests COMMAND $<TARGET_FILE:EngineAllocationHookTests>)
 
 # cmake/EngineModuleDuplicationCheck.cmake, run by configuring a scratch project with this
 # build's generator and compiler: an executable linking Engine that also links a module Engine

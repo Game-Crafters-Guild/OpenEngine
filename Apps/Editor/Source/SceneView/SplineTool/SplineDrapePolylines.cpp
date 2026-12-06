@@ -1,6 +1,7 @@
 #include "SceneView/SplineTool/SplineDrapePolylines.h"
 
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/WorldPosition.h"
 #include "Placement/CenterlineSampling.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
 #include "Placement/TileLayout.h"
@@ -14,9 +15,25 @@ namespace GameEngine::Editor::SceneTools
 {
 using Mathematics::Vector3;
 
+bool DrapeRayDown(ECS::World& world,
+                  const Mathematics::WorldPosition& anchor,
+                  const Vector3& framePoint,
+                  std::span<const ECS::EntityHandle> ignore,
+                  float& outFrameY,
+                  SplineRecipes::ConformMissTally* tally,
+                  Components::SplineConformTarget target)
+{
+    Vector3 hit;
+    if (!SplineRecipes::ConformRayDown(world, anchor, framePoint, ignore, hit, nullptr, tally, target))
+        return false;
+    outFrameY = hit.y;
+    return true;
+}
+
 void BuildSplineDrapedPolylines(ECS::World& world,
                                 const Spline::SplineData& data,
-                                const Mathematics::Matrix4x4& worldM,
+                                const Mathematics::WorldPosition& anchor,
+                                const Mathematics::Matrix4x4& frameM,
                                 std::span<const ECS::EntityHandle> ignore,
                                 bool wantEdges,
                                 Components::SplineConformTarget target,
@@ -34,7 +51,7 @@ void BuildSplineDrapedPolylines(ECS::World& world,
     // are entity-local), at the drape's own step and budget — deliberately
     // coarser than placement's kCenterlineStepMetres, because these polylines
     // are a preview, not the measurement tile stations derive from.
-    const float worldArcLength = WorldCenterlineLength(localArcLength, worldM);
+    const float worldArcLength = WorldCenterlineLength(localArcLength, frameM);
     if (!std::isfinite(worldArcLength))
         return; // a hostile transform gets empty polylines, same as an invalid spline
     // Cap the length BEFORE the cast: float→uint32 past the integer range is UB,
@@ -48,8 +65,8 @@ void BuildSplineDrapedPolylines(ECS::World& world,
     if (frames.size() < 2u)
         return;
 
-    const float axisScale = LargestAxisScale(worldM);
-    const Vector3 worldOrigin = worldM.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
+    const float axisScale = LargestAxisScale(frameM);
+    const Vector3 frameOrigin = frameM.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
     const Vector3 worldUp(0.0f, 1.0f, 0.0f);
 
     // Polylines accumulate as CenterSamples so the shared conform-miss rule
@@ -69,10 +86,10 @@ void BuildSplineDrapedPolylines(ECS::World& world,
     const auto drapedSample = [&](Vector3 at) -> CenterSample
     {
         CenterSample sample;
-        Vector3 hit;
-        sample.SurfaceValid = SplineRecipes::ConformRayDown(world, at, ignore, hit, nullptr, tally, target);
+        float hitY = 0.0f;
+        sample.SurfaceValid = DrapeRayDown(world, anchor, at, ignore, hitY, tally, target);
         if (sample.SurfaceValid)
-            at.y = hit.y;
+            at.y = hitY;
         sample.Pos = at;
         sample.Normal = worldUp;
         return sample;
@@ -80,7 +97,7 @@ void BuildSplineDrapedPolylines(ECS::World& world,
 
     for (size_t i = 0; i < frames.size(); ++i)
     {
-        const Vector3 pos = worldM.TransformPoint(frames[i].Position);
+        const Vector3 pos = frameM.TransformPoint(frames[i].Position);
         center.push_back(drapedSample(pos));
 
         if (!wantEdges)
@@ -99,7 +116,7 @@ void BuildSplineDrapedPolylines(ECS::World& world,
             axisScale;
 
         const Vector3 worldTangent = NormalizedOrFallback(
-            worldM.TransformPoint(frames[i].Forward) - worldOrigin, Vector3(0.0f, 0.0f, 1.0f));
+            frameM.TransformPoint(frames[i].Forward) - frameOrigin, Vector3(0.0f, 0.0f, 1.0f));
         // Ground-plane travel direction; vertical tangents fall back to +Z.
         const Vector3 forward = NormalizedOrFallback(Vector3(worldTangent.x, 0.0f, worldTangent.z),
                                                      Vector3(0.0f, 0.0f, 1.0f));

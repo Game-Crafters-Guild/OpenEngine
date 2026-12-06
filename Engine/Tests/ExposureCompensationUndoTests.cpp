@@ -1,6 +1,6 @@
 // The view's exposure compensation state as its readers see it (Includes/exposure_compensation.glsl),
 // evaluated on the device by exposure_compensation_probe.comp: the factor the star pass undoes the
-// curve by, and the metered reading the night tint gates on.
+// curve by.
 //
 // Skips ONLY without a Vulkan device. A missing staged probe FAILS: the same target builds it.
 
@@ -29,21 +29,13 @@ using namespace GameEngine::Rendering;
 namespace
 {
 
-// The 16-byte block the resolve writes (exposure_compensation.glsl).
+// The 8-byte block the resolve writes (exposure_compensation.glsl).
 struct CompensationState
 {
     float Stops = 0.0f;
     uint32_t Valid = 0u;
-    float MeteredLogLuminance = 0.0f;
-    float Pad = 0.0f;
 };
-static_assert(sizeof(CompensationState) == 16u);
-
-struct ProbeReading
-{
-    float Undo = 0.0f;
-    float MeteredNits = 0.0f;
-};
+static_assert(sizeof(CompensationState) == 8u);
 
 std::filesystem::path FindProbeSpv()
 {
@@ -63,9 +55,9 @@ std::filesystem::path FindProbeSpv()
     return {};
 }
 
-CompensationState Written(float stops, float meteredLogLuminance = 0.0f)
+CompensationState Written(float stops)
 {
-    return CompensationState{stops, 1u, meteredLogLuminance, 0.0f};
+    return CompensationState{stops, 1u};
 }
 
 class ExposureCompensationUndoTest : public ::testing::Test
@@ -122,7 +114,8 @@ class ExposureCompensationUndoTest : public ::testing::Test
         return buffer;
     }
 
-    ProbeReading Read(const CompensationState& state)
+    // The undo factor the probe reads from the state.
+    float ReadUndo(const CompensationState& state)
     {
         constexpr size_t kResultBytes = sizeof(float) * 4u;
         const BufferHandle result = CreateMapped(kResultBytes, "ExposureCompensationProbe.Result");
@@ -151,7 +144,7 @@ class ExposureCompensationUndoTest : public ::testing::Test
         if (mapped)
             std::memcpy(values.data(), mapped, kResultBytes);
         m_Device->UnmapBuffer(result);
-        return ProbeReading{values[0], values[1]};
+        return values[0];
     }
 
     std::unique_ptr<IDevice> m_Device;
@@ -166,20 +159,9 @@ class ExposureCompensationUndoTest : public ::testing::Test
 // written the state, when the curve brightens and when the word is not a number; never more than 8 stops.
 TEST_F(ExposureCompensationUndoTest, TheUndoCancelsADarkeningCurveWithinEightStops)
 {
-    EXPECT_FLOAT_EQ(Read(CompensationState{-2.5f, 0u, 0.0f, 0.0f}).Undo, 1.0f) << "not written";
-    EXPECT_NEAR(Read(Written(-2.5f)).Undo, std::exp2(2.5f), 1e-4f) << "-2.5 stops";
-    EXPECT_FLOAT_EQ(Read(Written(1.0f)).Undo, 1.0f) << "+1 stop";
-    EXPECT_FLOAT_EQ(Read(Written(std::numeric_limits<float>::quiet_NaN())).Undo, 1.0f) << "NaN";
-    EXPECT_NEAR(Read(Written(-20.0f)).Undo, std::exp2(8.0f), 1e-2f) << "-20 stops";
-}
-
-// The night tint's gate reads the meter's reading in cd/m2 (log2 units of 203 cd/m2), and none (-1)
-// when the resolve has not written it or the word is not a number.
-TEST_F(ExposureCompensationUndoTest, TheMeteredReadingIsInCandelasPerSquareMeter)
-{
-    constexpr float kLampLitRoomNits = 0.31f;
-    EXPECT_NEAR(Read(Written(0.0f, std::log2(kLampLitRoomNits / 203.0f))).MeteredNits, kLampLitRoomNits, 1e-4f);
-    EXPECT_FLOAT_EQ(Read(CompensationState{0.0f, 0u, std::log2(kLampLitRoomNits / 203.0f), 0.0f}).MeteredNits, -1.0f)
-        << "not written";
-    EXPECT_FLOAT_EQ(Read(Written(0.0f, std::numeric_limits<float>::quiet_NaN())).MeteredNits, -1.0f) << "NaN";
+    EXPECT_FLOAT_EQ(ReadUndo(CompensationState{-2.5f, 0u}), 1.0f) << "not written";
+    EXPECT_NEAR(ReadUndo(Written(-2.5f)), std::exp2(2.5f), 1e-4f) << "-2.5 stops";
+    EXPECT_FLOAT_EQ(ReadUndo(Written(1.0f)), 1.0f) << "+1 stop";
+    EXPECT_FLOAT_EQ(ReadUndo(Written(std::numeric_limits<float>::quiet_NaN())), 1.0f) << "NaN";
+    EXPECT_NEAR(ReadUndo(Written(-20.0f)), std::exp2(8.0f), 1e-2f) << "-20 stops";
 }

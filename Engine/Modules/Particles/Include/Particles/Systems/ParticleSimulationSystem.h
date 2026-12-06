@@ -4,14 +4,14 @@
 #include "Components/Rendering/Particles.h"
 #include "ECS/Systems.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector3Int.h"
 #include "Particles/CompiledParticleStack.h"
 #include "Particles/ParticleRuntime.h"
+#include "Types/FlatMap.h"
 
 #include <atomic>
 #include <memory>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
 namespace GameEngine
 {
@@ -28,6 +28,10 @@ struct ParticleEmitterState
     ParticleRuntime Simulation;
     PreviewSeek PreviewSeek;
     Components::ParticleEmitter3D Emitter{};
+    /// The world sector of the emitter (WorldPosition::ToSector). Its corner is the exact origin that
+    /// Transform and every simulated position are relative to.
+    Mathematics::Vector3Int Sector{};
+    /// The emitter's world transform, relative to the corner of Sector.
     Mathematics::Matrix4x4 Transform;
     /// The compiled stack the simulation runs, and the reason it runs none when it cannot.
     std::shared_ptr<const CompiledParticleStack> Stack;
@@ -43,7 +47,9 @@ struct ParticleEmitterState
 /// singleton or graphics-device lifetime participates in simulation ownership.
 struct ParticleWorldState
 {
-    std::unordered_map<ECS::EntityId, ParticleEmitterState> Emitters;
+    /// In entity handle order. Each state is on the heap: a ParticleRuntime can be neither copied
+    /// nor moved.
+    FlatMap<ECS::EntityHandle, std::unique_ptr<ParticleEmitterState>> Emitters;
     /// Where emitters' stack assets are resolved; without one only the default stack runs.
     AssetManager* Assets = nullptr;
     /// A stack asset the simulation asked the asset manager to load.
@@ -60,7 +66,7 @@ struct ParticleWorldState
         /// loader thread, cleared by the next request.
         std::shared_ptr<std::atomic<bool>> RevisedDuringLoad = std::make_shared<std::atomic<bool>>(false);
     };
-    std::unordered_map<GUID, StackLoad> StackLoads;
+    FlatMap<GUID, StackLoad> StackLoads;
     uint64 WorldId = 0, Frame = 0;
     /// Clearing a world recycles entity handles without changing its identity.
     uint64 LifecycleResetGeneration = 0;
@@ -85,7 +91,6 @@ class ParticleSimulationSystem : public ECS::ISystem
     void RouteSpawnEvents(ECS::World& world, ParticleEmitterState& source);
 
     std::shared_ptr<ParticleWorldState> m_State;
-    std::vector<ECS::EntityId> m_Order;
 };
 
 } // namespace GameEngine::Particles

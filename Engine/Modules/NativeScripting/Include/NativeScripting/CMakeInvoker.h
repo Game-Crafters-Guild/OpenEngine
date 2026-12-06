@@ -2,9 +2,9 @@
 
 // CMakeInvoker — runs `cmake` configure + `cmake --build` for a user project.
 //
-// C10: synchronous (blocks the calling thread). The async/JobSystem + 8s-throttle
-// wrapper is a later slice; this is the unit the editor-runtime path will submit to
-// a worker. Output (merged stdout+stderr) is captured for the Output console.
+// Synchronous: it blocks the calling thread, a job of the manager's build channel in the
+// editor. cmake starts with an argument list, without a shell. Its stdout and stderr are
+// captured as one stream, in write order, for the Output console.
 
 #include "NativeScripting/NativeBuildConfig.h"
 
@@ -14,61 +14,52 @@
 
 namespace GameEngine
 {
+struct ProcessLaunch;
+
 namespace NativeScripting
 {
 
 // Counts parsed from the scanner's machine-readable summary line, so the build pipeline
-// can surface a console warning when a scan reflects nothing, conservatively skips a
-// struct, or finds a macro-free component in a .cpp. -1 means the summary wasn't found.
+// can tell on the console when a scan reflects nothing, skips a struct, finds a component
+// in a .cpp, or keeps a held component out of Add Component. -1: no summary found.
 struct ComponentScanStats
 {
     int Reflected = -1;
     int Skipped = -1;
     int SourceFileWarnings = -1;
+    // Components that a field of another component holds: not offered in Add Component.
+    int Elements = -1;
 };
 
 class CMakeInvoker
 {
 public:
-    // Configure (only when the build dir has no CMakeCache.txt, unless forceConfigure)
-    // then build. Returns the built user-DLL path on success, or empty with outError
-    // set. outOutput receives the merged build log. shouldCancel is polled by the
-    // underlying process runner; pass {} for no cancellation.
+    // Configure (when TreeConfigured is false, or forceConfigure) under the module's build lock, waiting
+    // while another build holds it, then build. Returns the copy that the newest link stamped, or empty
+    // with outError set. shouldCancel stops the processes and the wait for the lock; {} never cancels.
     static std::filesystem::path ConfigureAndBuild(const NativeBuildConfig& config,
                                                     bool forceConfigure,
                                                     std::string& outOutput,
                                                     std::string& outError,
                                                     std::function<bool()> shouldCancel = {});
 
-    // True if the build dir already holds a CMake cache (configure-once gate).
-    static bool CachePresent(const NativeBuildConfig& config);
+    // True when the build tree holds a CMake cache that was configured for the module's
+    // active folder (EffectiveActiveDir): the configure-once gate.
+    static bool TreeConfigured(const NativeBuildConfig& config);
 
-    // Test seam: when set, every process this class runs (cmake configure and build, the
-    // scanners) calls `runner` with the shell command instead of starting it; the runner
-    // appends the process's output and returns its exit code. Pass {} to restore the shell.
-    using ProcessRunner = std::function<int(const std::string& command, std::string& outOutput)>;
+    // The CMake build tree of `config`: BuildDir/ninja for the Ninja generator (NinjaExe set),
+    // else BuildDir. The IDE presets name the same tree.
+    static std::filesystem::path BuildTreeDir(const NativeBuildConfig& config);
+
+    // The counts of the component scan's summary line in a build's output (the scanner is a
+    // step of the build); -1 for each when the build ran no component scan.
+    static ComponentScanStats ScanSummaryOf(const std::string& buildOutput);
+
+    // Test seam: when set, every process this class runs (cmake configure and build) calls
+    // `runner` with its launch instead of starting it; the runner appends the process's
+    // output and returns its exit code. Pass {} to start the processes again.
+    using ProcessRunner = std::function<int(const ProcessLaunch& launch, std::string& outOutput)>;
     static void SetProcessRunnerForTests(ProcessRunner runner);
-
-    // Run the ComponentScanner over config.SourceDir to emit the user
-    // component-registration .cpp into config.BuildDir. Returns the generated file's
-    // path on success, or empty (with outError set) on failure. Captures scanner
-    // output into outOutput and fills outStats from the scanner's summary line. Caller
-    // gates on ComponentScannerExe being set.
-    static std::filesystem::path RunComponentScanner(const NativeBuildConfig& config,
-                                                     std::string& outOutput,
-                                                     std::string& outError,
-                                                     ComponentScanStats& outStats);
-
-    // Run the scanner in --detect-system-base mode over config.SourceDir to emit the user
-    // system-registration .cpp (one RegisterUserSystem per ECS::SystemBase struct) into
-    // config.BuildDir. Returns the generated file's path on success, or empty (with outError
-    // set) on failure. Scanner output is appended to outOutput.
-    static std::filesystem::path RunSystemScanner(const NativeBuildConfig& config,
-                                                  std::string& outOutput,
-                                                  std::string& outError);
-
-private:
-    static std::filesystem::path FindBuiltDll(const NativeBuildConfig& config);
 };
 
 } // namespace NativeScripting

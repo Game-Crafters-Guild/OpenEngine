@@ -134,7 +134,7 @@ std::vector<FenceMiterSource> Sources(const Mesh& mesh)
     return {source};
 }
 
-constexpr uint32 kEntity = 42u;
+const ECS::EntityHandle kEntity{42u, 1u};
 
 } // namespace
 

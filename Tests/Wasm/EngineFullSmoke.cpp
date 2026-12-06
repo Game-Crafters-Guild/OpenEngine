@@ -14,6 +14,7 @@
 #include "ECS/Entity.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Input/InputSystem.h"
 #include "JobSystem/JobCounter.h"
 #include "Logger/Logger.h"
@@ -121,8 +122,9 @@ int main()
             std::ofstream file(root / "hello.txt");
             file << "hello wasm";
         }
+        FileSystem::FileReadQueue readQueue{pool};
         AssetManager assets;
-        if (!assets.Initialize(root, &pool))
+        if (!assets.Initialize(root, &readQueue))
         {
             Fail("AssetManager::Initialize on MEMFS root");
         }
@@ -156,7 +158,7 @@ int main()
 
     // --- Physics ------------------------------------------------------------
     {
-        Physics::PhysicsWorld world;
+        Physics::PhysicsWorld world({}, nullptr);
         for (int i = 0; i < 3; ++i)
         {
             world.Step(1.0f / 60.0f);

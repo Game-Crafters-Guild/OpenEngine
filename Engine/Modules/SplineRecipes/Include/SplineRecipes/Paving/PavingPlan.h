@@ -17,7 +17,7 @@ namespace GameEngine::SplineRecipes
 // the arm's cap is Open wherever its stop falls; a stop never lies this far out.
 inline constexpr float32 kPavedArmReachMeters = 64.0f;
 
-// A member road's centerline sampled in world space.
+// A member road's centerline sampled in the build frame of its paving group (PavingGroup::Anchor).
 struct PavingRoadCurve
 {
     ECS::EntityHandle Road{};
@@ -36,13 +36,13 @@ SplineGeometry::PavedArm BuildPavedArm(const PavingRoadCurve& road, float32 node
                                        const Mathematics::Vector2& node);
 
 // A spline's keys under the network's ordering rule: the greater length, then the smaller x and z of
-// the first point, then the smaller saved scene id, then the smaller entity id.
+// the first point, then the smaller saved scene id, then the smaller entity handle.
 struct PavingRank
 {
     float32 LengthMeters = 0.0f;
     Mathematics::Vector2 FirstPoint{};
     std::string SceneId;
-    uint32 Entity = 0;
+    ECS::EntityHandle Entity{};
 };
 
 // One paving as the plan reads it: its rank keys, its outline and the arms of its junctions.
@@ -52,14 +52,16 @@ struct PavingSource
     PavingRank Rank;
     // An Area's outline, paved whole; empty on a Road.
     SplineGeometry::AreaRing Outline;
-    // The arms of every junction it paves; PavedArm::Road is the road's entity id.
+    // The arms of every junction it paves, and per arm its road. PavedArm::Road holds the road's index:
+    // one number per live road.
     std::vector<SplineGeometry::PavedArm> Arms;
+    std::vector<ECS::EntityHandle> ArmRoads;
     // Per arm, the junction it leaves, by its index in PavingCandidate::Junctions.
     std::vector<uint32> ArmJunctions;
     // The closed members it cuts out (Exclude), and the roads it does not pave: its Ignore and Exclude
     // members and the roads whose heights differ where they meet it. Each is cut out along its strip.
     std::vector<SplineGeometry::AreaRing> Excludes;
-    std::vector<uint32> UnpavedRoads;
+    std::vector<ECS::EntityHandle> UnpavedRoads;
     // Meters the border reaches out from the paving's edge.
     float32 BorderWidth = 0.0f;
     // Meters of the arcs that round each mouth where a road leaves Outline; 0 keeps a sharp corner.
@@ -86,8 +88,8 @@ struct PavingPlan
     SplineGeometry::PavedFootprint Footprint;
     // Per region, the source that builds it.
     std::vector<uint32> RegionOwners;
-    // Per footprint arm, its road's entity id; Footprint.Arms[i] is that arm's stop.
-    std::vector<uint32> ArmRoads;
+    // Per footprint arm, its road; Footprint.Arms[i] is that arm's stop.
+    std::vector<ECS::EntityHandle> ArmRoads;
     // Per footprint arm, the arm the footprint was built from.
     std::vector<SplineGeometry::PavedArm> Arms;
     // Per footprint outline, its ring: PavedRegion::Outlines holds these indices.

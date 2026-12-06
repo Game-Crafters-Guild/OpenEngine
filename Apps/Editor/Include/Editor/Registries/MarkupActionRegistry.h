@@ -3,6 +3,8 @@
 #include "ECS/ECS.h"
 #include "ECS/ModuleRegistration.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -18,6 +20,7 @@ class World;
 
 namespace GameEngine::Editor
 {
+class EditorModuleRegistries;
 
 // An action a module offers on one mark-up: a button in the mark-up's inspector section and a
 // row of the Mark-ups panel's context menu, so the editor core never names the module.
@@ -57,7 +60,13 @@ public:
     void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
 
 private:
+    friend class EditorModuleRegistries;
+
     MarkupActionRegistry() = default;
+
+    /// Drops every mark-up action stamped with `{moduleId, generation}` before an aborted module
+    /// image is unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
 
     struct Entry
     {

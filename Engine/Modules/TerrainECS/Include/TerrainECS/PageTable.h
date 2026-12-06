@@ -22,12 +22,18 @@
 //
 // The words: one descriptor of four words per tier (the root level, the block's levels, the block's
 // words, the pool's first word), the dense levels, the floor directory (one block index per floor
-// page of each face, face-major, kNoPageBlock in PageTable.cpp when none), then the pools. A block holds
+// page of each face, face-major, kNoPageBlock when none), then the pools. A block holds
 // its levels' entries, level k below its root at ((4^k - 4) / 3) on a 2^k x 2^k grid, then, when a tier follows, a
 // directory of 4^levels block indices, one per page of its deepest level. A dense table has no
 // descriptor, directory or pool: its words are the entries alone.
 namespace GameEngine::TerrainECS
 {
+
+/// The words of one tier's descriptor. cbt_page.glsl's CBT_PAGE_TIER_WORDS must be equal
+/// (TerrainPageResidencyTests checks it when it compiles).
+inline constexpr uint32 kPageTableTierWords = 4u;
+/// A directory word with no block. cbt_page.glsl's CBT_PAGE_NO_BLOCK must be equal.
+inline constexpr uint32 kNoPageBlock = 0xFFFFFFFFu;
 
 /// A run of words: [First, First + Count).
 struct PageWordRange

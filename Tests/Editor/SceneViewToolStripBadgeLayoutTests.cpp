@@ -95,7 +95,8 @@ enum class StripShape
 // and a registered entry that has a badge, the way SceneViewPanel builds either strip.
 struct BadgeStripFixture
 {
-    std::unique_ptr<GameEngine::Rendering::IDevice> Device;
+    // First member: destroyed last, after the UIManager released its buffers.
+    SharedDeviceReleaseRetirement ReleaseRetirement;
     std::unique_ptr<UIManager> Ui;
     SceneViewToolStripRegistry Registry;
     RegisteredToolStrip Kept;
@@ -106,10 +107,10 @@ struct BadgeStripFixture
     // False only without a Vulkan device; an editor sheet that does not read or parse fails the test.
     bool Build(StripShape shape)
     {
-        Device = MakeHeadlessDevice();
-        if (!Device)
+        GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+        if (!device)
             return false;
-        Ui = std::make_unique<UIManager>(Device.get());
+        Ui = std::make_unique<UIManager>(device);
         Ui->SetLayoutSizeOverride(kViewportW, kViewportH);
         for (const char* sheetPath : kSheets)
         {

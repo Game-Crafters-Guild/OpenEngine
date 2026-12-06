@@ -38,10 +38,9 @@ kModuleLeaf = "Shaders"
 kPackageParent = "Packages"
 kPackageLeaf = os.path.join("Assets", "Shaders")
 
-# Per-file flags, mirroring Engine/Modules/Rendering/CMakeLists.txt and
-# Engine/Modules/CBTTerrain/CMakeLists.txt. Rendering's ge_compile_shader gives
-# every shader it builds the same include path, so only the target environment
-# is per-file there; CBT owns its own rule and its own directory.
+# Per-file flags, mirroring the Rendering and CBTTerrain CMakeLists. Each source compiles once, without a
+# variant's defines or a rule's extra include roots (ge_compile_shader INCLUDE_DIRS), so a variant such as
+# terrain_shadow_bake_paged is not compared; only the target environment is per-file here.
 kVulkan13 = ("--target-env=vulkan1.3", "--target-spv=spv1.6")
 kFlagsByName = {
     # Subgroup arithmetic / ray query.

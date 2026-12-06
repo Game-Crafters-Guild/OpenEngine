@@ -579,6 +579,18 @@ TEST(FaultInjectionParse, ZeroAndMalformedOrdinalsAreInert)
     EXPECT_FALSE(ParseFaultInjection("submit:0", nullptr).Active());  // submit 0 never fires
     EXPECT_FALSE(ParseFaultInjection(nullptr, "0").Active());         // timeout frame 0 never fires
     EXPECT_FALSE(ParseFaultInjection("submit:xyz", nullptr).Active()); // unparsable -> 0 -> inert
+    EXPECT_TRUE(ParseFaultInjection(nullptr, nullptr, nullptr, nullptr, nullptr, "1").swapchainCreateFailure);
+    for (const char* inert : {"", "0", "x", "1x", "-1"})
+        EXPECT_FALSE(ParseFaultInjection(nullptr, nullptr, nullptr, nullptr, nullptr, inert).Active()) << inert;
+    // Each number is the whole text between separators; any other text leaves its entry off.
+    for (const char* inert : {"1x", "+1", " 1", "-1", "99999999999999999999", "1,2x", "1;2", "1,0",
+                              "1,", ",1", "1,,2", "submit:1x"})
+        EXPECT_FALSE(ParseFaultInjection(inert, nullptr).Active()) << inert;
+    for (const char* inert : {"1x", "1x:2", "1:2x", "1:0", "-1"})
+        EXPECT_FALSE(ParseFaultInjection(nullptr, inert).Active()) << inert;
+    EXPECT_FALSE(ParseFaultInjection(nullptr, nullptr, "1x").Active());
+    for (const char* inert : {"+2", "2x:acquire"})
+        EXPECT_FALSE(ParseFaultInjection(nullptr, nullptr, nullptr, inert).Active()) << inert;
 }
 
 // --- Slice 5: device-gated injection (skips without a real Vulkan device) ----
@@ -595,6 +607,7 @@ std::unique_ptr<IDevice> MakeHeadlessDevice()
     DeviceDesc dd{};
     dd.preferredAPI = GraphicsAPI::Vulkan;
     dd.enableDynamicRendering = true;
+    dd.allowFaultInjectionFromEnvironment = true;
     auto dev = DeviceFactory::CreateDevice(dd);
     if (!dev || !dev->Initialize(dd))
     {
@@ -959,7 +972,7 @@ TEST(DeviceRecoveryDevice, AnInjectedLossSkipsTheDeviceFaultQuery)
     // point: genuineness is decided before availability, so an armed instrument is
     // exactly as quiet here as an absent one — and says which it was.
     EXPECT_EQ(vk->LastDeviceFaultReport(),
-              "<not queried: loss was synthesized, device is not in the lost state>")
+              "<not queried: the driver did not report the loss>")
         << "a synthesized loss must not query a live device for fault records";
     std::cout << "[ report   ] device-fault armed="
               << (vk->DeviceFaultReportingAvailable() ? "yes" : "no") << ", report=\""
@@ -1194,8 +1207,8 @@ TEST(PerDeviceCacheCleanup, RunsWhileTheHandlesItOwnsAreStillAlive)
                                        });
     // The other seam, for contrast: re-provision is meant to run after the new
     // device is up, and the two must not be interchangeable.
-    dev->RegisterDeviceRebuiltCallback("Test.ReprovisionOrdering",
-                                       [&](IDevice*) { order.emplace_back("reprovision"); });
+    const GameEngine::ScopedSubscription reprovision =
+        dev->RegisterDeviceRebuiltCallback([&](IDevice*) { order.emplace_back("reprovision"); });
 
     bool reachedAwaiting = false;
     for (int i = 0; i < 12 && !reachedAwaiting; ++i)
@@ -2648,6 +2661,7 @@ TEST(DeviceLossRouting, TheKnownObservationSitesAreAllStillRouted)
         "graphics queue submit",
         "hung escalation cap",
         "present",
+        "queue timeline read",
         "render-graph queue submit",
         "swapchain acquire",
         // Observed on a job thread (SubmitTextureUploads) and performed on the

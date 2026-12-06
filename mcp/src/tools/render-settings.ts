@@ -27,6 +27,19 @@ export const tools: ToolDef[] = [
   }),
 
   proxyTool({
+    name: "player_settings",
+    category: "rendering",
+    description: "Read, change and apply the player settings a game's settings screen uses (EngineCore::GetPlayerSettings). Nothing is saved to the project: the values are the player's, and they return to the project's values when Play stops. Runs in this order: reset (back to the default preset and the shipped display values), preset (choose a preset by index), quality and display (set values by row key, clamped by the row), apply (send the changed values to every window's renderer). Returns values by row key in each row's unit (antiAliasing and the other enums as numbers, renderScale in percent), the rows (key, label, unit: 0 none, 1 percent, 2 frames per second, 3 pixels, 4 screen coordinates), the preset names, the default and chosen preset, the keys of the rows that override the chosen preset, and the renderer's applied state.",
+    schema: {
+      reset: z.boolean().optional().describe("Reset to the default preset and shipped display values first"),
+      preset: z.coerce.number().int().optional().describe("Index of the preset to choose (0 = Low, 1 = Medium, 2 = High for the engine presets)"),
+      quality: z.record(z.string(), z.number()).optional().describe("Quality values by row key, e.g. {\"renderScaleMode\": 1, \"renderScale\": 50, \"antiAliasing\": 3}"),
+      display: z.record(z.string(), z.number()).optional().describe("Display values by row key: windowWidth, windowHeight"),
+      apply: z.boolean().optional().describe("Apply the values after the changes (default false: store only)"),
+    },
+  }),
+
+  proxyTool({
     name: "set_msaa",
     category: "rendering",
     description: "Set the engine-wide default MSAA sample count. PERSISTS to the project's rendering.msaa setting and then re-applies live to every window — this outlives the session, unlike the shadow and LOD knobs. Only honoured while the AA mode is msaa. Every accepted value is a concrete count — there is no 'auto', and 0 is rejected: a project that names no usable count takes the capability default (4x MSAA where the device reaches it, else 2x, else TAA). Shadow maps are unaffected (depth-only, always single-sample); the device clamps counts it cannot support.",
@@ -72,10 +85,12 @@ export const tools: ToolDef[] = [
     description: "Tune mesh LOD selection. Live only: these write the same RenderServices state the project settings seed at startup, but nothing is written back, so a restart returns to the persisted values. Switching `mode` re-derives every registered GPUMesh row in place, so both arms of an A/B run in one process at one GPU clock state — the reported rowsRewritten is how you confirm the arm actually changed rather than silently no-op'ing.",
     schema: {
       mode: z.enum(["off", "coverage", "sse"]).optional().describe("LOD selection mapping. Re-derives every mesh row; check rowsRewritten in the response."),
-      forceLevel: z.coerce.number().int().optional().describe("Pin every mesh to this LOD index; negative means auto"),
-      bias: z.coerce.number().optional().describe("Global LOD bias"),
-      shadowBias: z.coerce.number().optional().describe("Additional LOD bias applied in shadow passes"),
-      cullCoverage: z.coerce.number().optional().describe("Small-object cull coverage threshold (clamped at 0)"),
+      forceLevel: z.union([z.literal("far"), z.coerce.number().int()]).optional().describe("Pin every mesh to this LOD index; negative means auto; \"far\" draws every model that has a resident impostor as its impostor, and every other mesh selects as usual. The response reports the value in effect."),
+      farMatch: z.enum(["strict", "default", "loose"]).optional().describe("Impostor match preset: how closely an impostor must match its model before the model draws it. Live only, like the other knobs; the project setting is Settings > Level of Detail > Impostor Match."),
+      bias: z.coerce.number().optional().describe("Global LOD bias in log2 steps, clamped to -2..2; positive keeps detail longer"),
+      shadowCasterDetail: z.coerce.number().optional().describe("Coverage scale shadow casters select with, relative to the camera, clamped to 0.25..1; 1 keeps the camera's level"),
+      sizeCullPx: z.coerce.number().optional().describe("Camera views drop meshes narrower than this many render-target pixels, clamped to 0..4; 0 is off"),
+      densityBudget: z.coerce.number().optional().describe("Triangles per covered pixel a mesh level may draw at (far shadow cascades: per shadow texel), clamped to 0..4; 0 is off"),
       budgetPx: z.coerce.number().optional().describe("SSE error budget in pixels; <= 0 disables SSE coarsening (keep-detail fail-safe)"),
       skinnedScale: z.coerce.number().optional().describe("Multiplies the budget for skinned/character chains"),
       hysteresis: z.coerce.number().optional().describe("Hysteresis band that damps LOD flapping"),

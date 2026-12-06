@@ -20,15 +20,15 @@ const float GE_OCEAN_RING_MORPH_END = 0.85;
 
 struct OceanRingVertex
 {
-    vec2 worldXZ;     // world XZ in meters after snap and morph
+    vec2 pointXZ;     // XZ in meters relative to the eye's sector origin, after snap and morph
     float footprint;  // cell width this vertex represents, in meters
     float gridWidth;  // unmorphed cell width of the vertex's LOD, in meters
 };
 
-// gridData: xy = ring-local XZ in root tiles, z = LOD index, w = skirt footprint
-// multiplier (OceanRingMesh). The root tile doubles per octave of camera height,
-// and LOD0 morphs onto its coarse grid across the octave. Layout from Crest.
-OceanRingVertex OceanPlaceRingVertex(vec4 gridData, vec3 camPos, float seaLevel,
+// gridData: xy ring-local XZ in root tiles, z LOD, w skirt multiplier (OceanRingMesh); the root tile doubles
+// per octave of eye height (layout from Crest). camPos: X and Z relative to a sector origin, Y world; snapPhase:
+// that origin modulo OceanRingSnapPeriod, so the snap and the morph use the world grid (0 at sector 0).
+OceanRingVertex OceanPlaceRingVertex(vec4 gridData, vec3 camPos, vec2 snapPhase, float seaLevel,
                                      float patchExtent, float cellsPerTile)
 {
     float baseTileScale = max(patchExtent * 5.0 / exp2(GE_OCEAN_GEOMETRY_LOD_COUNT), 1.0);
@@ -45,11 +45,12 @@ OceanRingVertex OceanPlaceRingVertex(vec4 gridData, vec3 camPos, float seaLevel,
     float cells = max(cellsPerTile, 8.0);
     float gridWidth = rootScale * lodScale / cells;
 
-    vec2 worldXZ = camPos.xz + gridData.xy * rootScale;
+    vec2 eyeXZ = camPos.xz + snapPhase;
+    vec2 pointXZ = eyeXZ + gridData.xy * rootScale;
     float snapWidth = 2.0 * gridWidth;
-    worldXZ -= fract(camPos.xz / snapWidth) * snapWidth;
+    pointXZ -= fract(eyeXZ / snapWidth) * snapWidth;
 
-    float taxicab = max(abs(worldXZ.x - camPos.x), abs(worldXZ.y - camPos.z));
+    float taxicab = max(abs(pointXZ.x - eyeXZ.x), abs(pointXZ.y - eyeXZ.y));
     float lodAlpha = taxicab / max(rootScale * lodScale, 1.0e-4) - 1.0;
     float morphStart = max(GE_OCEAN_RING_MORPH_START, 2.0 / cells);
     float morphEnd = min(GE_OCEAN_RING_MORPH_END, 1.0 - 3.0 / cells);
@@ -59,14 +60,14 @@ OceanRingVertex OceanPlaceRingVertex(vec4 gridData, vec3 camPos, float seaLevel,
 
     // Odd vertices slide onto the 2x grid as lodAlpha goes from 0 to 1.
     float coarseWidth = 4.0 * gridWidth;
-    vec2 coarseCell = fract(worldXZ / coarseWidth) - vec2(0.5);
+    vec2 coarseCell = fract(pointXZ / coarseWidth) - vec2(0.5);
     if (abs(coarseCell.x) < 0.375)
-        worldXZ.x += coarseCell.x * lodAlpha * coarseWidth;
+        pointXZ.x += coarseCell.x * lodAlpha * coarseWidth;
     if (abs(coarseCell.y) < 0.375)
-        worldXZ.y += coarseCell.y * lodAlpha * coarseWidth;
+        pointXZ.y += coarseCell.y * lodAlpha * coarseWidth;
 
     OceanRingVertex result;
-    result.worldXZ = worldXZ;
+    result.pointXZ = pointXZ - snapPhase;
     result.footprint = mix(gridWidth, 2.0 * gridWidth, lodAlpha) * max(gridData.w, 1.0);
     result.gridWidth = gridWidth;
     return result;

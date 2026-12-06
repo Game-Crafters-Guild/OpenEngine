@@ -1,6 +1,6 @@
 #include "UI/UIManager.h"
 #include "UIManager_Internal.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 #include "UI/UIElement.h"
 #include "UI/Controls/Mount.h"
@@ -14,6 +14,8 @@
 #include "UI/UIEvents.h"
 #include "UI/UITransform.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/Rect.h"
+#include "Mathematics/Vector2.h"
 
 #include "Input/KeyCodes.h"
 #include "UI/Layout/YogaLayout.h"
@@ -47,59 +49,54 @@ class ScopedUpdateEventDispatchGuard final
     ScopedUpdateEventDispatchGuard& operator=(const ScopedUpdateEventDispatchGuard&) = delete;
 };
 
-// Effective clip rect threaded through the recursive hit test. An
-// `overflow:hidden` ancestor chain produces an intersected rect; an
-// element on a non-None overlay layer resets the inherited clip
-// (overlay paints outside its tree parent's bounds, so it must
-// hit-test outside too).
+// The clip of the hit walk: the padding boxes of the `overflow: hidden` ancestors,
+// intersected. An overlay starts with no clip. A transformed element starts a new
+// clip after the walk tests the pointer against the inherited clip.
 struct HitClipState
 {
-    bool hasClip = false;
-    float cx = 0.0f, cy = 0.0f, cw = 0.0f, ch = 0.0f;
+    bool HasClip = false;
+    Mathematics::Rect Area;
 };
 
-void IntersectClipInPlace(HitClipState& clip, float ax, float ay, float aw, float ah)
+void IntersectClipInPlace(HitClipState& clip, const Mathematics::Rect& area)
 {
-    if (!clip.hasClip)
+    if (!clip.HasClip)
     {
-        clip.hasClip = true;
-        clip.cx = ax;
-        clip.cy = ay;
-        clip.cw = aw;
-        clip.ch = ah;
+        clip.HasClip = true;
+        clip.Area = area;
         return;
     }
-    const float left = std::max(clip.cx, ax);
-    const float top = std::max(clip.cy, ay);
-    const float right = std::min(clip.cx + clip.cw, ax + aw);
-    const float bottom = std::min(clip.cy + clip.ch, ay + ah);
-    clip.cx = left;
-    clip.cy = top;
-    clip.cw = std::max(0.0f, right - left);
-    clip.ch = std::max(0.0f, bottom - top);
+    clip.Area = clip.Area.Intersection(area);
 }
 
-bool ClipContains(const HitClipState& clip, float mx, float my)
+// The edges count as inside. An empty area holds no point.
+bool ClipContains(const HitClipState& clip, Mathematics::Vector2 point)
 {
-    if (!clip.hasClip)
+    if (!clip.HasClip)
         return true;
-    if (clip.cw <= 0.0f || clip.ch <= 0.0f)
+    if (clip.Area.IsEmpty())
         return false;
-    return (mx >= clip.cx && mx <= clip.cx + clip.cw && my >= clip.cy && my <= clip.cy + clip.ch);
+    return point.x >= clip.Area.X && point.x <= clip.Area.Right() && point.y >= clip.Area.Y &&
+           point.y <= clip.Area.Bottom();
 }
 
-struct HitCandidate
+// An overlay that the hit walk found. The walk visits it after the main tree, as
+// the paint does. `Pointer` is in the space that the overlay lays out in.
+struct DeferredHitOverlay
 {
-    UIElement* el = nullptr;
-    // Rendering defers overlays by OverlayLayer, so pointer selection must use
-    // the same priority before comparing z-index and traversal order.
-    int overlayPriority = 0;
-    // Overlays nested in another overlay paint after the overlay subtree that
-    // discovered them, whatever their z-index, so at one priority the deeper
-    // overlay wins before z-index is compared.
-    int overlayDepth = 0;
-    int z = 0;
-    int order = 0;
+    UIElement* Element = nullptr;
+    Mathematics::Vector2 Pointer;
+    int TransformDepth = 0;
+    OverlayLayer Layer = OverlayLayer::None;
+};
+
+// One hit walk. It visits the elements in paint order, so the last element that
+// it hits is the element painted on top at the pointer.
+struct HitWalk
+{
+    std::pmr::vector<UIElement*>& ChildrenInPaintOrder;
+    std::pmr::vector<DeferredHitOverlay>& Overlays;
+    UIElement* Topmost = nullptr;
 };
 
 bool IsDescendantOf(const UIElement* element, const UIElement* ancestor)
@@ -168,72 +165,36 @@ UIElement* GatePointerTargetToOpenPopups(const std::vector<DismissablePopup*>& r
     return anyOpen ? nullptr : candidate;
 }
 
-// Pre-order DFS hit walk. `inheritedClip` arrives clipped through every
-// ancestor with overflow != visible. `parentPosContext` carries the
-// z-stacking-context z-index of the nearest positioned ancestor;
-// `parentOverlayDepth` counts the overlay elements on the ancestor chain.
-//
-// Subtree cull: when the inherited clip excludes the cursor, the entire
-// subtree is normally pruned. Pruning is unsafe if any descendant carries
-// a non-None overlay layer — overlays clear their inherited clip on
-// entry and may be hittable outside the ancestor's bounds (Dropdown
-// items, modal SearchDialog, drag preview). UIElement::HasOverlayInSubtree()
-// gates the prune; when set, we still descend but fast-path through
-// non-overlay siblings to find only the overlay-bearing branches.
-// (mx, my) is the pointer in the space `el` lays out in: the window point
-// carried back through every transformed ancestor's inverse. An overlay keeps
-// it: it restarts its clip chain at the window but paints in its owner's
-// transform.
-void HitTestSubtreeRecursive(UIElement* el,
-                             float mx, float my,
+// Walks `element` and its subtree in paint order and sets `walk.Topmost` at each hit.
+// An overlay child goes to `walk.Overlays` for later, as in the paint. `pointer` is in
+// the layout space of `element`; `inheritedClip` is the clip of its ancestors.
+void HitTestSubtreeRecursive(UIElement* element,
+                             Mathematics::Vector2 pointer,
                              int transformDepth,
-                             int parentPosContext,
-                             int parentOverlayPriority,
-                             int parentOverlayDepth,
                              HitClipState inheritedClip,
-                             bool requirePointerEvents,
-                             int& orderCounter,
-                             HitCandidate& best)
+                             HitWalk& walk)
 {
-    if (!el)
+    if (!element)
         return;
 
-    const ResolvedStyle& rs = el->GetResolvedStyle();
+    const ResolvedStyle& style = element->GetResolvedStyle();
 
     // Yoga doesn't lay out descendants of a display:none parent, so
     // m_LastX/Y/W/H on this element and below carry stale values from
     // the last visible layout. Hit-testing them lets a closed modal's
     // pointer-events:true backdrop keep its full-screen rect and
     // silently capture every click. Prune the whole subtree.
-    if (rs.Layout.DisplayMode == DisplayMode::None)
+    if (style.Layout.DisplayMode == DisplayMode::None)
         return;
 
-    const bool selfIsOverlay = (el->GetOverlayLayer() != OverlayLayer::None);
-    // Nested overlays render after the overlay subtree that discovered them,
-    // even when their nominal layer is lower (for example Dropdown items in a
-    // Modal SearchDialog). Their hit-test priority must likewise never fall
-    // below the containing overlay or the modal backdrop wins hover/clicks over
-    // a popup that is visibly drawn on top.
-    const int selfOverlayPriority = selfIsOverlay
-        ? std::max(parentOverlayPriority, static_cast<int>(el->GetOverlayLayer()))
-        : parentOverlayPriority;
-    const int selfOverlayDepth = parentOverlayDepth + (selfIsOverlay ? 1 : 0);
+    // Where the clip excludes the pointer, only an overlay below can be hit: an
+    // overlay restarts its clip. The walk then goes only through the branches
+    // that hold an overlay; the bit includes Mount targets.
+    const bool clipExcludesPointer = inheritedClip.HasClip && !ClipContains(inheritedClip, pointer);
+    if (clipExcludesPointer && !element->HasOverlayInSubtree())
+        return;
 
-    // Subtree cull: inherited clip excludes mouse AND self isn't an
-    // overlay (overlays reset their clip below — see selfClip). The
-    // overlay-in-subtree bit folds in mount targets, so a single check
-    // suffices regardless of whether `el` is a Mount host.
-    const bool inheritedExcludes = inheritedClip.hasClip && !ClipContains(inheritedClip, mx, my);
-    const bool nonOverlayCantHit = inheritedExcludes && !selfIsOverlay;
-    if (nonOverlayCantHit && !el->HasOverlayInSubtree())
-        return;  // entire subtree pruned — no overlay can rescue it
-
-    // The element's own clip: inherit from ancestors, then reset to
-    // "no clip" for overlay layers (dropdown/modal/tooltip/drag-preview
-    // panels paint outside the chain's overflow:hidden boxes by design).
     HitClipState selfClip = inheritedClip;
-    if (selfIsOverlay)
-        selfClip = HitClipState{};
 
     // CSS transform: carry the pointer into the element's untransformed
     // layout space, where its own rect, its descendants' rects and the clips
@@ -245,110 +206,83 @@ void HitTestSubtreeRecursive(UIElement* el,
     // Past UI::kMaxTransformChainDepth transformed ancestors the transform is
     // ignored, as the paint ignores it (WriteElementTransformSlot).
     int childTransformDepth = transformDepth;
-    if (!rs.Visual.Transform.IsNone() && transformDepth < UI::kMaxTransformChainDepth)
+    if (!style.Visual.Transform.IsNone() && transformDepth < UI::kMaxTransformChainDepth)
     {
         ++childTransformDepth;
-        const bool insideInherited = ClipContains(selfClip, mx, my);
-        Mathematics::Matrix3x3 m;
-        Mathematics::Matrix3x3 inv;
+        const bool insideInherited = ClipContains(selfClip, pointer);
+        Mathematics::Matrix3x3 transform;
+        Mathematics::Matrix3x3 inverse;
         const bool invertible =
-            UI::ComputeElementTransform(rs.Visual,
-                                        Mathematics::Rect{el->GetLayoutX(), el->GetLayoutY(), el->GetLayoutWidth(),
-                                                          el->GetLayoutHeight()},
-                                        1.0f, m) &&
-            Mathematics::TryInverseAffine2D(m, inv);
+            UI::ComputeElementTransform(style.Visual,
+                                        Mathematics::Rect{element->GetLayoutX(), element->GetLayoutY(),
+                                                          element->GetLayoutWidth(), element->GetLayoutHeight()},
+                                        1.0f, transform) &&
+            Mathematics::TryInverseAffine2D(transform, inverse);
         if (invertible)
-        {
-            const Mathematics::Vector2 local = inv.TransformPoint(Mathematics::Vector2(mx, my));
-            mx = local.x;
-            my = local.y;
-        }
+            pointer = inverse.TransformPoint(pointer);
         selfClip = HitClipState{};
         if (!insideInherited || !invertible)
-            selfClip.hasClip = true; // zero area: nothing below can be hit
+            selfClip.HasClip = true; // zero area: nothing below can be hit
     }
 
-    // Stacking context. An element with explicit z-index > 0 establishes
-    // a new positioning context; descendants without their own z-index
-    // inherit it. Negative z-index falls through both the explicit and
-    // inherited-context checks so it keeps its own value, sorting below
-    // z=0 siblings — used by the editor's overlay layering rules.
-    const int z = rs.Layout.ZIndex;
-    const int selfZ = (z > 0) ? z : (parentPosContext != 0 ? parentPosContext : z);
-    const int childPosContext = (z > 0) ? z : parentPosContext;
-
-    const int order = orderCounter++;
-
-    // Element-level hit-test. Skip when overlay-search-mode rules out
-    // self, or the visibility/pointer-events gate fails (display:none
-    // already filtered above).
-    const bool gate = rs.Visual.Visible
-        && (!requirePointerEvents || rs.Visual.PointerEvents);
-    const bool selfHittable = gate && !nonOverlayCantHit;
-    if (selfHittable)
+    // The element paints before its children, so a hit on a child later in the
+    // walk replaces this one.
+    const bool gate = style.Visual.Visible && style.Visual.PointerEvents;
+    if (gate && !clipExcludesPointer)
     {
-        float x, y, w, h;
-        el->GetHitTestBounds(x, y, w, h);
-        if (w > 0.0f && h > 0.0f &&
-            mx >= x && mx <= x + w && my >= y && my <= y + h &&
-            ClipContains(selfClip, mx, my))
-        {
-            // Tiebreak: equal z + later DFS order wins (matches the
-            // `z == bestZ && i >= bestIdx` rule in the flat path).
-            const bool samePriority = selfOverlayPriority == best.overlayPriority;
-            if (!best.el || selfOverlayPriority > best.overlayPriority ||
-                (samePriority && selfOverlayDepth > best.overlayDepth) ||
-                (samePriority && selfOverlayDepth == best.overlayDepth &&
-                 (selfZ > best.z || (selfZ == best.z && order >= best.order))))
-            {
-                best.el = el;
-                best.overlayPriority = selfOverlayPriority;
-                best.overlayDepth = selfOverlayDepth;
-                best.z = selfZ;
-                best.order = order;
-            }
-        }
+        float left, top, width, height;
+        element->GetHitTestBounds(left, top, width, height);
+        if (width > 0.0f && height > 0.0f &&
+            pointer.x >= left && pointer.x <= left + width && pointer.y >= top && pointer.y <= top + height &&
+            ClipContains(selfClip, pointer))
+            walk.Topmost = element;
     }
 
     // Clip propagated to descendants: own overflow:hidden adds a fresh
-    // intersection on top of `selfClip`. (`selfClip` already incorporates
-    // the overlay reset, so descendants of an overlay element start
-    // unclipped, then re-narrow if the overlay element itself has
-    // overflow:hidden.)
+    // intersection on top of `selfClip`.
     HitClipState childClip = selfClip;
-    if (rs.Layout.Overflow == Overflow::Hidden)
+    if (style.Layout.Overflow == Overflow::Hidden)
     {
         // Same region paint clips to: the PADDING box (css-overflow-3), so a
         // child cut at the inner border edge is not hoverable where it is
         // not visible.
-        const Box4& bw = rs.Layout.BorderWidth;
-        IntersectClipInPlace(childClip,
-                             el->GetLayoutX() + bw.Left, el->GetLayoutY() + bw.Top,
-                             std::max(0.0f, el->GetLayoutWidth() - bw.Left - bw.Right),
-                             std::max(0.0f, el->GetLayoutHeight() - bw.Top - bw.Bottom));
+        const Box4& borderWidth = style.Layout.BorderWidth;
+        IntersectClipInPlace(
+            childClip,
+            Mathematics::Rect{element->GetLayoutX() + borderWidth.Left, element->GetLayoutY() + borderWidth.Top,
+                              std::max(0.0f, element->GetLayoutWidth() - borderWidth.Left - borderWidth.Right),
+                              std::max(0.0f, element->GetLayoutHeight() - borderWidth.Top - borderWidth.Bottom)});
     }
 
-    // Overlay-only descent: when the cull would have pruned us if not for
-    // an overlay descendant, skip non-overlay-bearing branches so we walk
-    // straight to the overlay branch instead of every leaf. The bit folds
-    // in mount targets, so a single HasOverlayInSubtree() check on each
-    // candidate is sufficient.
-    for (auto& child : el->GetChildren())
+    // The same stack discipline as the paint: each level appends its children
+    // and pops them when it is done.
+    const size_t base = walk.ChildrenInPaintOrder.size();
+    AppendChildrenInPaintOrder(*element, walk.ChildrenInPaintOrder);
+    for (size_t index = base; index < walk.ChildrenInPaintOrder.size(); ++index)
     {
-        if (!child)
+        UIElement* child = walk.ChildrenInPaintOrder[index];
+        if (child->GetOverlayLayer() != OverlayLayer::None)
+        {
+            walk.Overlays.push_back({child, pointer, childTransformDepth, child->GetOverlayLayer()});
             continue;
-        if (nonOverlayCantHit && !child->HasOverlayInSubtree())
+        }
+        if (clipExcludesPointer && !child->HasOverlayInSubtree())
             continue;
-        HitTestSubtreeRecursive(child.get(), mx, my, childTransformDepth, childPosContext, selfOverlayPriority,
-                                selfOverlayDepth, childClip, requirePointerEvents, orderCounter, best);
+        HitTestSubtreeRecursive(child, pointer, childTransformDepth, childClip, walk);
     }
+    walk.ChildrenInPaintOrder.resize(base);
 
-    if (UIElement* tgt = el->GetMountTarget())
+    // A Mount target paints in place after the children, as the paint does.
+    if (UIElement* mountTarget = element->GetMountTarget())
     {
-        if (!nonOverlayCantHit || tgt->HasOverlayInSubtree())
-            HitTestSubtreeRecursive(tgt, mx, my, childTransformDepth, childPosContext, selfOverlayPriority,
-                                    selfOverlayDepth, childClip, requirePointerEvents, orderCounter, best);
+        if (!clipExcludesPointer || mountTarget->HasOverlayInSubtree())
+            HitTestSubtreeRecursive(mountTarget, pointer, childTransformDepth, childClip, walk);
     }
+}
+
+void HitTestDeferredOverlay(const DeferredHitOverlay& overlay, HitWalk& walk)
+{
+    HitTestSubtreeRecursive(overlay.Element, overlay.Pointer, overlay.TransformDepth, HitClipState{}, walk);
 }
 
 void DispatchFocusEvent(UIElement& el, EventId id)
@@ -374,17 +308,20 @@ bool IsInOwnedSubtree(const UIElement* el, const UIElement* subtreeRoot)
 
 } // namespace
 
-UIElement* UIManager::HitTestTree(float mx, float my, bool requirePointerEvents) const
+UIElement* UIManager::FindPointerTargetAt(float mx, float my) const
 {
+    GE_CPU_PROFILE_SCOPE("UIManager.HitTestTree");
     if (!m_Root)
         return nullptr;
-    HitCandidate best{};
-    HitClipState rootClip{};
-    int orderCounter = 0;
-    HitTestSubtreeRecursive(m_Root.get(), mx, my, /*transformDepth=*/0, /*parentPosContext=*/0,
-                            /*parentOverlayPriority=*/0, /*parentOverlayDepth=*/0, rootClip,
-                            requirePointerEvents, orderCounter, best);
-    return GatePointerTargetToOpenPopups(m_DismissablePopupRegistry, m_Root.get(), best.el);
+    Memory::ScratchScope scratch;
+    std::pmr::vector<UIElement*> childrenInPaintOrder{&scratch.Resource()};
+    std::pmr::vector<DeferredHitOverlay> overlays{&scratch.Resource()};
+    HitWalk walk{childrenInPaintOrder, overlays};
+    HitTestSubtreeRecursive(m_Root.get(), Mathematics::Vector2(mx, my), /*transformDepth=*/0, HitClipState{}, walk);
+    VisitOverlaysInPaintOrder(overlays, [&walk](const DeferredHitOverlay& overlay) {
+        HitTestDeferredOverlay(overlay, walk);
+    });
+    return GatePointerTargetToOpenPopups(m_DismissablePopupRegistry, m_Root.get(), walk.Topmost);
 }
 
 void UIManager::CaptureMouse(UIElement* element)
@@ -398,7 +335,7 @@ void UIManager::CaptureMouse(UIElement* element)
     m_MouseCaptured = true;
     m_CaptureElement = element;
     m_CaptureInstanceId = element->GetInstanceId();
-    // The id lets the capture be restored across rebuilds (a splitter drag, virtualization).
+    // The id names the holder for GetCaptureId. A capture follows its instance only, never an id.
     m_CaptureId = EnsureElementId(element);
 
     // Retarget hover now rather than on the next motion: a capture that is not reflected in hover is a
@@ -437,6 +374,18 @@ bool UIManager::IsCapturedPointerLocked() const
 {
     return m_MouseCaptured && m_PointerLockCaptureInstanceId != 0 &&
            m_PointerLockCaptureInstanceId == m_CaptureInstanceId;
+}
+
+void UIManager::CancelCaptureOnEscape()
+{
+    if (m_MouseCaptured && m_CaptureInstanceId != 0)
+        m_EscapeCancelCaptureInstanceId = m_CaptureInstanceId;
+}
+
+bool UIManager::IsCaptureCancelledByEscape() const
+{
+    return m_MouseCaptured && m_EscapeCancelCaptureInstanceId != 0 &&
+           m_EscapeCancelCaptureInstanceId == m_CaptureInstanceId;
 }
 
 void UIManager::SyncPointerLock()
@@ -663,8 +612,8 @@ bool UIManager::MarkHoverTransitionDirty(UIElement* prevHover, UIElement* newHov
     //
     // ResolveInPlace is for post-cascade callers: the re-bake resolves the style
     // immediately, so only VisualDirty is raised — the render-side drain
-    // re-emits the element without tripping the full-DFS primitive regen
-    // (NotifyDirty_UpdateRegenFlag counts StyleDirty as layout-affecting).
+    // re-emits the element without the full-DFS primitive regen that a consumed
+    // StyleDirty mark asks for (RequestRegenForRestyle).
     // A layout-affecting re-bake re-marks StyleDirty itself inside
     // ReResolvePseudoStateElement, which correctly escalates.
     const bool resolveInPlace = (mode != PseudoMarkMode::MarkOnly);
@@ -827,7 +776,7 @@ bool UIManager::PreProcessPointerState(bool runInteractive)
 
     UIElement* prevHover = m_Hovered;
     UIElement* newHover =
-        m_MouseCaptured ? m_CaptureElement : HitTestTree(m_MouseX, m_MouseY);
+        m_MouseCaptured ? m_CaptureElement : FindPointerTargetAt(m_MouseX, m_MouseY);
     CaptureAncestorChainIds(prevHover, m_HoverEventDiffBaseChain);
     m_HoverPrePassRan = true;
     m_Hovered = newHover;
@@ -949,7 +898,7 @@ UIManager::PointerFrameResult UIManager::TryPointerOnlyFrame(unsigned dirtyNow, 
         ScopedSectionTimer _tHit(profEnabled, &prof.HitTestMs);
         newHover = capturedPointerMove
             ? capturedTarget
-            : HitTestTree(m_MouseX, m_MouseY);
+            : FindPointerTargetAt(m_MouseX, m_MouseY);
     }
     m_Hovered = newHover;
     m_HoveredInstanceId = newHover ? newHover->GetInstanceId() : 0;
@@ -1088,9 +1037,13 @@ void UIManager::ProcessHoverChain(UpdateContext& ctx)
         m_HoverEventDiffBaseChain.clear();
     }
 
+    // A capture holds the hover wherever the pointer is, also at a negative
+    // position past the left or top edge of the surface.
     UIElement* newHover = nullptr;
-    if (IsMousePositionKnown())
-        newHover = m_MouseCaptured ? m_CaptureElement : HitTestTree(m_MouseX, m_MouseY);
+    if (m_MouseCaptured)
+        newHover = m_CaptureElement;
+    else if (IsMousePositionKnown())
+        newHover = FindPointerTargetAt(m_MouseX, m_MouseY);
 
     m_Hovered = newHover;
     m_HoveredInstanceId = newHover ? newHover->GetInstanceId() : 0;
@@ -1283,13 +1236,15 @@ void UIManager::DispatchEvents(UpdateContext& ctx)
         {
             // If a drag session is active, update drop hover + previews based on the current hover chain.
             // The DragDropManager resolves the nearest IDropTarget ancestor and drives its preview state.
+            if (m_DragDrop && m_DragDrop->IsCommitRequested())
+                CommitRequestedDrop();
             if (m_DragDrop && m_DragDrop->IsDragging())
             {
                 const int mods = m_Modifiers.Mask();
 
                 // Use a fresh hit test at cursor for drop targeting so the drop target is always
                 // correct regardless of capture/fast paths (e.g. bookmark drag to hierarchy).
-                UIElement* dropLeaf = IsMousePositionKnown() ? HitTestTree(m_MouseX, m_MouseY) : nullptr;
+                UIElement* dropLeaf = IsMousePositionKnown() ? FindPointerTargetAt(m_MouseX, m_MouseY) : nullptr;
                 UIElement* hoverForDrop = dropLeaf ? dropLeaf : m_Hovered;
                 m_DragDrop->UpdateHover(hoverForDrop, m_MouseX, m_MouseY, mods);
                 if (!m_DragDropOverlay)
@@ -1312,16 +1267,7 @@ void UIManager::DispatchEvents(UpdateContext& ctx)
             // dispatched this frame's mouse move before escalating here.
             if (!m_PointerMoveDispatchedThisFrame)
             {
-                UIElement* tgt = nullptr;
-                if (m_MouseCaptured)
-                {
-                    tgt = m_CaptureElement;
-                    if (!tgt && !m_CaptureId.empty())
-                    {
-                        if (auto* r = GetRootElement())
-                            tgt = r->FindById(HashStringId(m_CaptureId));
-                    }
-                }
+                UIElement* tgt = m_MouseCaptured ? m_CaptureElement : nullptr;
                 if (!tgt)
                     tgt = m_Hovered;
                 if (tgt)
@@ -1387,6 +1333,15 @@ void UIManager::DispatchEvents(UpdateContext& ctx)
             }
         }
     }
+}
+
+void UIManager::CommitRequestedDrop()
+{
+    // CommitDrop clears the context, so the end callback is taken first.
+    const std::function<void()> onDragEnded = m_DragDrop->GetContext().OnDragEnded;
+    m_DragDrop->CommitDrop(/*mods=*/0);
+    if (onDragEnded)
+        onDragEnded();
 }
 
 // ---------------------------------------------------------------------------
@@ -1467,8 +1422,8 @@ void UIManager::BuildFocusOrder(UpdateContext& /*ctx*/)
         size_t domOrder;
     };
 
-    static thread_local std::vector<FocusCandidate> focusCandidates;
-    focusCandidates.clear();
+    Memory::ScratchScope scratch;
+    std::pmr::vector<FocusCandidate> focusCandidates{&scratch.Resource()};
 
     // DFS tree walk gathering focusable elements. Skips display:none and
     // disabled subtrees: neither participates in focus, and a disabled

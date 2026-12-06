@@ -1,11 +1,10 @@
 // The Sky Environment's star rows (Sky/SkyStarLookRow, Sky/SkyStarSeenByRow): the Preset list holds four looks
-// with pictures. A pick applies one look as one undo step and keeps Seen by. The field reads Custom when a dial or
-// the night tint differs, and a caption names that tint. A Seen by tile sets the observer as one undo step.
+// with pictures. A pick applies one look as one undo step and keeps Seen by. The field reads Custom when a dial
+// differs. A Seen by tile sets the observer as one undo step.
 
 #include "Sky/SkyStarLookRow.h"
 #include "Sky/SkyStarSeenByRow.h"
 
-#include "Components/Rendering/PostProcessVolume.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -16,6 +15,7 @@
 #include "UI/Controls/PictureChoiceField.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <gtest/gtest.h>
@@ -27,18 +27,7 @@ using namespace GameEngine;
 namespace
 {
 
-template <typename T>
-T* FindControl(UIElement& element)
-{
-    if (auto* control = dynamic_cast<T*>(&element))
-        return control;
-    for (const auto& child : element.GetChildren())
-    {
-        if (T* found = FindControl<T>(*child))
-            return found;
-    }
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 UIElement* ChildWithClass(const UIElement& parent, const char* className)
 {
@@ -50,26 +39,12 @@ UIElement* ChildWithClass(const UIElement& parent, const char* className)
     return nullptr;
 }
 
-// The Preset row's caption text, or empty when the caption is hidden.
-std::string ShownCaption(const UIElement& element)
-{
-    for (const auto& child : element.GetChildren())
-    {
-        if (child->HasClass("inspector-field-caption"))
-            return child->HasClass("hidden") ? std::string() : static_cast<const Label&>(*child).GetText();
-        const std::string found = ShownCaption(*child);
-        if (!found.empty())
-            return found;
-    }
-    return {};
-}
-
 std::string ShownText(const Dropdown& presets)
 {
     return presets.GetHeaderLabel() ? presets.GetHeaderLabel()->GetText() : std::string();
 }
 
-// A sky at its defaults and one global volume, with the Preset and Seen by rows built for it.
+// A sky at its defaults, with the Preset and Seen by rows built for it.
 struct StarRows
 {
     ECS::World World;
@@ -77,7 +52,6 @@ struct StarRows
     Editor::UndoRedoService Undo;
     UIElement Parent;
     ECS::EntityHandle Sky{};
-    ECS::EntityHandle Volume{};
     Dropdown* Presets = nullptr;
     EditorUI::PictureChoiceField* SeenBy = nullptr;
     int Rebuilds = 0;
@@ -87,12 +61,10 @@ struct StarRows
     {
         Sky = World.CreateEntity();
         World.AddComponentImmediate(Sky, Components::SkyEnvironment{});
-        Volume = World.CreateEntity();
-        World.AddComponentImmediate(Volume, Components::PostProcessVolume{});
         AddSkyStarLookRow(&Parent, &World, Sky, &Notifications, &Undo);
         AddSkyStarSeenByRow(&Parent, &World, Sky, &Notifications, &Undo);
-        Presets = FindControl<Dropdown>(Parent);
-        SeenBy = FindControl<EditorUI::PictureChoiceField>(Parent);
+        Presets = FindFirst<Dropdown>(Parent);
+        SeenBy = FindFirst<EditorUI::PictureChoiceField>(Parent);
         RebuildSubscription = Notifications.SubscribeComponentChanged(
             [this](const Editor::EditorChangeNotifications::ComponentChangedEvent& event)
             {
@@ -104,10 +76,6 @@ struct StarRows
     ~StarRows() { Notifications.Unsubscribe(RebuildSubscription); }
 
     const Components::SkyEnvironment& SkyValues() { return *World.GetComponent<Components::SkyEnvironment>(Sky); }
-    const Components::PostProcessVolume& VolumeValues()
-    {
-        return *World.GetComponent<Components::PostProcessVolume>(Volume);
-    }
 };
 
 void PressLeft(UIElement& tile)
@@ -157,52 +125,21 @@ TEST(SkyStarRows, APickAppliesTheLookAsOneUndoStepAndLeavesSeenBy)
     EXPECT_EQ(rows.Rebuilds, 1) << "the dial rows are rebuilt to show the look's values";
 }
 
-// A hand-changed dial or night tint reads Custom, with nothing selected; picking the look then sets
-// its values again, the tint included.
-TEST(SkyStarRows, AChangedDialOrTintReadsCustomAndPickingTheLookResetsIt)
+// A hand-changed dial reads Custom, with nothing selected; picking the look then sets its values again.
+TEST(SkyStarRows, AChangedDialReadsCustomAndPickingTheLookResetsIt)
 {
     StarRows rows;
     ASSERT_NE(rows.Presets, nullptr);
-    Components::PostProcessVolume tuned = rows.VolumeValues();
-    tuned.NightTintStrength = 0.6f;
-    rows.World.AddComponentImmediate(rows.Volume, tuned);
-    rows.Notifications.NotifyComponentCommit<Components::PostProcessVolume>(&rows.World, rows.Volume);
+    Components::SkyEnvironment changed = rows.SkyValues();
+    changed.StarGlow = 0.5f;
+    rows.World.AddComponentImmediate(rows.Sky, changed);
+    rows.Notifications.NotifyComponentCommit<Components::SkyEnvironment>(&rows.World, rows.Sky);
     EXPECT_EQ(rows.Presets->GetSelectedIndex(), -1) << "Custom is a state, not an entry";
     EXPECT_EQ(ShownText(*rows.Presets), "Custom");
 
     rows.Presets->SetSelectedIndex(0);
-    EXPECT_FLOAT_EQ(rows.VolumeValues().NightTintStrength, 1.0f) << "picking Vivid resets the hand-tuned tint";
+    EXPECT_FLOAT_EQ(rows.SkyValues().StarGlow, 0.9f) << "picking Vivid resets the hand-changed glow";
     EXPECT_EQ(ShownText(*rows.Presets), "Vivid");
-
-    Components::SkyEnvironment changed = rows.SkyValues();
-    changed.StarGlow = 0.5f;
-    rows.World.AddComponentImmediate(rows.Sky, changed);
-    rows.Notifications.NotifyComponentCommit<Components::SkyEnvironment>(&rows.World, rows.Sky);
-    EXPECT_EQ(ShownText(*rows.Presets), "Custom");
-}
-
-// When only the night tint makes the field read Custom, the caption says so and names the next step; a
-// changed dial is in the row already, so it shows no caption, and picking a look hides it.
-TEST(SkyStarRows, ACustomTintAloneIsNamedInTheCaption)
-{
-    StarRows rows;
-    EXPECT_EQ(ShownCaption(rows.Parent), "") << "a look shows no caption";
-    Components::PostProcessVolume tuned = rows.VolumeValues();
-    tuned.NightTintStrength = 0.6f;
-    rows.World.AddComponentImmediate(rows.Volume, tuned);
-    rows.Notifications.NotifyComponentCommit<Components::PostProcessVolume>(&rows.World, rows.Volume);
-    EXPECT_EQ(ShownCaption(rows.Parent),
-              "The night tint on the Post Process Volume differs from every preset. Pick a preset to reset it.");
-
-    Components::SkyEnvironment changed = rows.SkyValues();
-    changed.StarGlow = 0.5f;
-    rows.World.AddComponentImmediate(rows.Sky, changed);
-    rows.Notifications.NotifyComponentCommit<Components::SkyEnvironment>(&rows.World, rows.Sky);
-    EXPECT_EQ(ShownCaption(rows.Parent), "") << "a changed dial is the visible cause";
-
-    rows.Presets->SetSelectedIndex(0);
-    EXPECT_EQ(ShownText(*rows.Presets), "Vivid");
-    EXPECT_EQ(ShownCaption(rows.Parent), "");
 }
 
 // Camera, the default, is the left tile and starts selected; a pick on Eye, the right tile, sets the

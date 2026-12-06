@@ -42,12 +42,11 @@ public:
 
     // INavigationMap
     PathStatus FindPath(const PathRequest& request, PathBuffer& pathBuffer, PathHandle& outPath) const override;
-    bool IsPointNavigable(float32 x, float32 y, float32 z, float32 radius) const override;
-    bool GetClosestNavigablePoint(float32 x, float32 y, float32 z, float32 searchRadius,
-                                   float32& outX, float32& outY, float32& outZ) const override;
-    bool Raycast(float32 startX, float32 startY, float32 startZ,
-                 float32 endX, float32 endY, float32 endZ,
-                 float32& hitX, float32& hitY, float32& hitZ) const override;
+    bool IsPointNavigable(const Mathematics::WorldPosition& point, float32 radius) const override;
+    bool GetClosestNavigablePoint(const Mathematics::WorldPosition& point, float32 searchRadius,
+                                  Mathematics::WorldPosition& outPoint) const override;
+    bool Raycast(const Mathematics::WorldPosition& start, const Mathematics::WorldPosition& end,
+                 Mathematics::WorldPosition& outHit) const override;
 
     // A carve: a vertical prism whose inside is not walkable. A convex polygon in XZ, as
     // chart-local XYZ points (Y unused), between MinY and MaxY; walkable ground whose surface lies
@@ -78,9 +77,11 @@ public:
     static constexpr uint32 kMaxPolygonsPerTile = 1u << 10;
 
     // Replaces the mesh with an empty one for `settings`'s agent in `chart`'s frame. Fails, leaving
-    // the map empty, when the cell size is not positive or the chart's rotation is not the
-    // identity.
+    // the map empty, when RefuseSettings refuses the settings (BuildTile refuses them too) or the
+    // chart's rotation is not the identity.
     bool Initialize(const NavMeshSettings& settings, const NavMeshChart& chart);
+    // The setting that Recast takes no configuration of, named for a user, or null when it takes one.
+    static const char* RefuseSettings(const NavMeshSettings& settings);
     bool IsBuilt() const;
     const NavMeshSettings& GetSettings() const;
     const NavMeshChart& GetChart() const;
@@ -94,9 +95,9 @@ public:
     // cells, so walkable area erodes the same on both sides of a tile edge.
     static float32 GetTileBorder(const NavMeshSettings& settings);
 
-    // Builds tile `key` from chart-local `geometry`, which must cover the tile's rectangle widened
-    // by GetTileBorder. Reads only its arguments, so it runs on any thread. False with `outError`
-    // when Recast or Detour refuses the input; a tile with no walkable area succeeds with empty data.
+    // Builds tile `key` from chart-local `geometry`, which covers the tile's rectangle widened by GetTileBorder;
+    // runs on any thread. False with `outError` when RefuseSettings refuses the settings or Recast or Detour
+    // refuses the input; a tile with no walkable area succeeds with empty data.
     static bool BuildTile(const NavMeshSettings& settings, const NavTileKey& key, const InputGeometry& geometry,
                           NavMeshTileData& outTile, std::string& outError);
 

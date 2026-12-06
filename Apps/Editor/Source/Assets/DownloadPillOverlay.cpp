@@ -38,6 +38,18 @@ void DownloadPillOverlay::SetHost(UIElement* host, const UIElement* stackBanner)
     m_StackBanner = stackBanner;
 }
 
+float DownloadPillOverlay::StackTop(const UIElement& host, const UIElement* stackBanner)
+{
+    // The banner's top and height are read as laid out, so the stack follows the banner wherever the view puts it.
+    constexpr float kBannerGap = 22.0f;
+    constexpr float kStackTopNoBanner = 16.0f;
+    if (!stackBanner)
+        return kStackTopNoBanner;
+    // Before its first layout the banner reads 0, which would put the stack above the host.
+    return std::max(kStackTopNoBanner,
+                    stackBanner->GetLayoutY() - host.GetLayoutY() + stackBanner->GetLayoutHeight() + kBannerGap);
+}
+
 void DownloadPillOverlay::Build(const std::string& id, Widgets& out)
 {
     auto pill = std::make_unique<UIElement>();
@@ -198,23 +210,13 @@ void DownloadPillOverlay::Update(const ECS::World* world)
     if (active.empty() || !m_Host)
         return;
 
-    // Stack anchor: horizontally centred on the host, starting below the
-    // "Compiling shaders…" banner, which shares the centre (PositionTop 14px).
-    // The banner's laid-out height is read from the element itself so the
-    // offset tracks its CSS and needs no visibility flag; when the banner is
-    // hidden the stack simply starts a banner-height lower. Each pill is
-    // centred on its own laid-out width; before its first layout that width
-    // reads 0, so a typical width stands in for that one frame and the re-flow
-    // below corrects it as soon as the real width is known.
+    // Stack anchor: centered on the host, below the overlay layer (StackTop). Each pill is centered on its own
+    // laid-out width; before its first layout that width reads 0, so a typical width stands in for that one frame
+    // and the re-flow below corrects it as soon as the real width is known.
     constexpr float kPillStrideY = 40.0f;  // ~34px pill (24px image + 5px padding x2) plus a 6px gap
     constexpr float kPillFallbackWidth = 232.0f;
-    constexpr float kCompileBannerTop = 14.0f;
-    constexpr float kCompileBannerGap = 22.0f;
-    constexpr float kStackTopNoBanner = 16.0f;
     const float hostWidth = m_Host->GetLayoutWidth();
-    const float stackTopY = m_StackBanner
-                                ? kCompileBannerTop + m_StackBanner->GetLayoutHeight() + kCompileBannerGap
-                                : kStackTopNoBanner;
+    const float stackTopY = StackTop(*m_Host, m_StackBanner);
 
     int row = 0;
     for (const auto& entry : active)

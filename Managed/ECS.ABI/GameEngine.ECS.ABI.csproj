@@ -5,7 +5,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>GameEngine.ECS.ABI</AssemblyName>
-    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- The XML documentation is what a game developer reads in the editor's completion (Entity). -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
@@ -18,6 +20,8 @@
          BindingTests compiles the scanner's fixture mirrors. -->
     <InternalsVisibleTo Include="GameEngine.Scripting.Bindings" />
     <InternalsVisibleTo Include="BindingTests" />
+    <!-- EntityTests builds entities of a known index and version (Entity.FromBits). -->
+    <InternalsVisibleTo Include="InteropTests" />
   </ItemGroup>
 
   <ItemGroup>

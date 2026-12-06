@@ -19,7 +19,7 @@ The rendering code is split into two layers. **Where you add code depends on wha
 flowchart LR
     subgraph RM["Rendering Module — Engine/Modules/Rendering"]
         RG[RenderGraph<br/>Compile / Execute]
-        IDEV[IDevice<br/>Vulkan / DX12]
+        IDEV[IDevice<br/>Vulkan / Metal / WebGPU]
         CL[CommandList]
         PASSES[Generic Pass classes<br/>PBRForward, Shadow, Tonemap]
         SHADERS[Shaders + ShaderComposer<br/>MaterialBuildService]
@@ -54,8 +54,8 @@ flowchart LR
 
 | Layer | Location | What lives here | What does NOT live here |
 |---|---|---|---|
-| **Rendering Module** | `Engine/Modules/Rendering/` | RenderGraph, IDevice (Vulkan/DX12 backends), generic Pass classes, ShaderComposer, MaterialBuildService, all GLSL shaders | Anything that knows about ECS, scenes, world state, or features |
-| **Engine Rendering** | `Engine/Include/Engine/Rendering/` `Engine/Source/Engine/Rendering/` | RenderServices, RenderingLoop, IRenderFeature, MeshGPURegistry, MaterialRegistry, PerFrameWritePool, Pipeline Nodes, ECS render systems | Vulkan/DX12 backend code, generic GPU primitives, raw shader bytecode |
+| **Rendering Module** | `Engine/Modules/Rendering/` | RenderGraph, IDevice (Vulkan, Metal, WebGPU backends), generic Pass classes, ShaderComposer, MaterialBuildService, all GLSL shaders | Anything that knows about ECS, scenes, world state, or features |
+| **Engine Rendering** | `Engine/Include/Engine/Rendering/` `Engine/Source/Engine/Rendering/` | RenderServices, RenderingLoop, IRenderFeature, MeshGPURegistry, MaterialRegistry, PerFrameWritePool, Pipeline Nodes, ECS render systems | Vulkan/Metal/WebGPU backend code, generic GPU primitives, raw shader bytecode |
 
 :::tip[Rule of thumb]
 
@@ -88,7 +88,7 @@ Engine/Modules/Rendering/
 ├── Source/                    # Implementations
 │   ├── Common/, Core/, Materials/, Passes/, ShaderCache/, ShaderGraph/, Sky/
 │   ├── Vulkan/                # Vulkan backend (primary)
-│   └── DirectX12/, Metal/, WebGPU/   # Secondary backends
+│   └── Metal/, WebGPU/        # Secondary backends
 ├── Shaders/                   # All GLSL — compiled to SPIR-V at build time
 │   ├── Adapters/              # Composable adapter scaffolding (forward, vertex)
 │   ├── Includes/              # Shared GLSL (clustered_lighting, shadow_sampling, standard_pbr)
@@ -110,7 +110,7 @@ The render graph and GPU abstraction. **This is where 80% of low-level work happ
 | File | Purpose |
 |---|---|
 | `RenderGraph/RGFrame.h` | Public RG API: `RGFrame`, `RGPassBuilder`, `RGContext`, typed `RGTexture`/`RGBuffer`, attachment ops, imports (`ImportPersistent*`/`ImportExternal*`), `AllocUpload<T>`; core IR in `RenderGraph/RGGraph.h`, pools in `RenderGraph/RGResourcePool.h`/`RGTransientPool.h` |
-| `Device.h` | `IDevice` interface — abstract GPU: device creation, swapchain, pipelines, descriptors, samplers, command lists. **All Vulkan/DX12 is hidden behind this** |
+| `Device.h` | `IDevice` interface — abstract GPU: device creation, swapchain, pipelines, descriptors, samplers, command lists. **All Vulkan/Metal/WebGPU is hidden behind this** |
 | `CommandList.h` | `CommandList` — bind pipelines, descriptor sets, draw, dispatch, copy, push constants |
 | `Handle.h` | Generational handle types (PipelineHandle, SamplerHandle, BufferHandle, TextureHandle, etc.) |
 | `BindlessResourceManager.h` | Bindless descriptor indexing — register textures into a global descriptor array for shader access by index |
@@ -123,14 +123,13 @@ The render graph and GPU abstraction. **This is where 80% of low-level work happ
 | `GPUCulling.h` | GPU-driven frustum culling pipeline |
 | `GPUScene.h` | GPU scene SSBO — instance transforms, materials, mesh metadata |
 | `HotReloadIntegration.h` | Shader hot-reload plumbing |
-| `LayoutCache.h` | Descriptor set layout dedup |
-| `PipelineBuilder.h` | Fluent builder for `PipelineDesc` (apply shaderdesc, set shaders, fill formats, build) |
-| `PipelineCache.h` / `IPipelineCache.h` | Pipeline state object (PSO) cache |
-| `PipelineManager.h` | Manages live pipelines |
+| `Pipeline/PipelineBuilder.h` | Fluent builder for `PipelineDesc` (apply shaderdesc, set shaders, fill formats, build) |
+| `Pipeline/PipelineCache.h` / `IPipelineCache.h` | Pipeline state object (PSO) cache |
+| `Pipeline/PipelineManager.h` | Manages live pipelines |
 | `PipelineVariantCache.h` | Variant-keyed pipeline cache (per (shader, format, blend) combination) |
 | `QueryPool.h` | GPU timestamp + occlusion queries |
 | `RenderingDebugFlags.h` | The renderer's debug environment variables, read once (`GE_DEBUG_TRACE_RENDERING`, `GE_DEBUG_SRGB_ENCODE`) |
-| `ResourceContainer.h` / `ResourceManager.h` | Resource lifetime tracking |
+| `ResourceContainer.h` | Generational-handle storage for GPU resources (create, look up, destroy in constant time) |
 | `SamplerManager.h` | Sampler dedup (linear/point clamp/wrap, shadow compare, etc.) |
 | `SpecializationConstants.h` | SPIR-V specialization constant helpers |
 | `TextureManager.h` | Texture lifecycle |
@@ -149,11 +148,42 @@ Implementation. Most files here match a header one to one. The render graph itse
 | `RenderGraph/RGRecord.cpp` | Command recording: per-pass batches, first-touch hoist, physical-queue submits |
 | `RenderGraph/RGResourcePool.cpp` + `RGTransientPool.cpp` + `RGUploadRing.cpp` | Cross-frame pool (layout carry, age eviction), transient reuse, the per-frame upload ring |
 
-### Vulkan and DirectX12 backends
+### Graphics backends
 
-`Source/Vulkan/` and `Source/DirectX12/` implement `IDevice`, `CommandList`, swapchain, memory, resources, descriptors, etc. **You almost never touch these directly**: extend through the abstract interfaces unless adding new GPU features (e.g. RT extensions).
+`Source/Vulkan/`, `Source/Metal/`, and `Source/WebGPU/` implement `IDevice`, `CommandList`, swapchain, memory, resources, descriptors, etc. **You almost never touch these directly**: extend through the abstract interfaces unless adding new GPU features (e.g. RT extensions).
 
-Vulkan is the primary backend. DX12 is secondary and may lag in feature coverage.
+Vulkan is the primary backend on Windows and Linux. Metal is the native backend on macOS, and WebGPU targets desktop testing and browser builds.
+
+#### 64-bit integer shaders
+
+A GLSL shader can use `int64_t` and `uint64_t` (with `#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require`) on a device where `device.GetCapabilities().supportsShaderInt64` is true.
+The engine turns on the Vulkan feature `shaderInt64` on every GPU that has it; there is no setting.
+When `supportsShaderInt64` is false, select a version of the shader that uses 32-bit integers.
+The engine does not check a shader for 64-bit integers: where `supportsShaderInt64` is false, the shader goes to the driver as it is.
+
+In a `std430` buffer an `int64_t` or a `uint64_t` is 8 bytes, aligned to 8; lay out the CPU-side struct to match.
+The capability does not include 64-bit integer atomics.
+A material property cannot be a 64-bit integer.
+
+#### 64-bit float shaders
+
+A GLSL shader can use `double`, `dvec*` and `dmat*` on a device where `device.GetCapabilities().supportsShaderFloat64` is true.
+The engine turns on the Vulkan feature `shaderFloat64` on every GPU that has it; there is no setting.
+When `supportsShaderFloat64` is false, select a version of the shader that uses 32-bit floats:
+
+```cpp
+ComputePipelineDesc desc;
+desc.ComputeShader = device.GetCapabilities().supportsShaderFloat64 ? orbitFloat64 : orbitFloat32; // two builds of one shader
+desc.DebugName = "Orbit"; // the refusal's log line prints this name
+```
+
+On a Vulkan device where `supportsShaderFloat64` is false, a shader that uses 64-bit floats is refused when its pipeline is created: the pipeline handle is invalid, and the log gives the pipeline's `DebugName`, the shader stage and the capability to check.
+`supportsShaderFloat64` is false on a Vulkan GPU without `shaderFloat64`, on Metal and WebGPU, and on every device under the compatibility profile (`GE_FORCE_COMPAT=1`), which limits the capabilities a device reports to those of a WebGPU device. The Metal and WebGPU shading languages have no 64-bit float type.
+
+In a `std430` buffer a `double` is 8 bytes, aligned to 8; a `dvec2` is aligned to 16, and a `dvec3` or a `dvec4` to 32; lay out the CPU-side struct to match.
+Consumer GPUs typically run 64-bit float arithmetic 16 to 64 times slower than 32-bit arithmetic, so keep it to the work that needs the precision.
+Positions far from the origin do not need 64-bit floats: the engine's [camera-relative rendering](#camera-relative-rendering-earth-scale-precision) keeps them precise with 32-bit floats on every backend.
+A material property cannot be a 64-bit float.
 
 ### Materials — `Include/Rendering/Materials/`
 
@@ -210,6 +240,8 @@ Atmospheric sky rendering: tier1 (analytic) and tier2 (LUT-driven physically-bas
 
 All GLSL. Compiled at build time to `.spv` via `shaderc` (vcpkg dep). The build emits shader package archives (`.shaderpkg`) that bundle SPIR-V + reflection + metadata.
 
+A shader can use 64-bit integers and 64-bit floats where the device has them: see [64-bit integer shaders](#64-bit-integer-shaders) and [64-bit float shaders](#64-bit-float-shaders).
+
 **Naming convention:** `<name>.vert`, `<name>.frag`, `<name>.comp` for raw shaders. `<name>.glsl` for surfaces, adapters, and includes (no entry point: meant to be composed).
 
 | Subdirectory | Contents |
@@ -220,7 +252,7 @@ All GLSL. Compiled at build time to `.spv` via `shaderc` (vcpkg dep). The build 
 | `Terrain/` | Terrain-specific vertex/surface shaders |
 | `UI/` | UI-specific (SDF, glyph) shaders |
 | `Sources/` | Common bases: `fullscreen_noinput.vert` (3-vertex fullscreen triangle), `solidcolor.frag` |
-| (root) | Pass-specific shaders. Notable ones: `clustered_light_cull.comp`, `shadow_depth_shared.vert` / `shadow_depth_shared_skinned.vert` (depth-only cascade VS, reads BonePaletteAtlas), `pbr_forward.vert`/`.frag`, `bloom_*`, `tonemap.frag`, `evsm_*`, `cas.frag`, `crt.frag`, `frustum_culling.comp`, `draw_command_scatter.comp`, `visibility_compaction.comp`, `depth_reduce.comp`, `sky_*` |
+| (root) | Pass-specific shaders. Notable ones: `clustered_light_cull.comp`, `shadow_depth_shared.vert` / `shadow_depth_shared_skinned.vert` (depth-only cascade VS, reads BonePaletteAtlas), `bloom_*`, `tonemap.frag`, `evsm_*`, `cas.frag`, `crt.frag`, `frustum_culling.comp`, `draw_command_scatter.comp`, `visibility_compaction.comp`, `depth_reduce.comp`, `sky_*` |
 
 ## Engine rendering layer
 
@@ -582,9 +614,11 @@ The engine uses non-default Vulkan conventions for performance and correctness. 
 ### Camera-relative rendering (Earth-scale precision)
 
 - The render origin is the **eye's integer sector**, derived from the camera each frame (`RenderOrigin.h`). It is *not* a global re-shift: each instance stores its own sector (packed into the two reserved `GPUInstance` words) and the vertex stage differences it against the camera's sector, so a moving camera re-uploads only the CameraUBO. The persistent, change-tracked instance buffer is untouched (quiescence preserved)
-- The `CameraUBO` carries rebased view / view-proj (built from the camera's sector-local position) plus the origin sector; the vertex stage projects a render-origin-relative position through them for a fp32-precise clip position, while `vPosWS` stays full world for the fragment stage (lighting / shadows / fog are world-space this slice)
+- The `CameraUBO` carries rebased view / view-proj (built from the camera's sector-local position) plus the origin sector, and no full-world matrix or eye; the vertex stage projects a render-origin-relative position through them for a fp32-precise clip position, while `vPosWS` stays full world for the fragment stage
 - The render origin is the eye's own sector at any distance, and the vertex stage has one path: every view projects relative to its origin. In sector (0,0,0) the rebased matrices equal the full-world ones. Meshes draw without vertex jitter or z-fighting out to planetary radius
-- Every producer of a `CameraData` (the game and editor cameras, the previews and thumbnails, the ocean mirror and depth capture, the reflection probe faces, the spot, point and area light shadows) calls `SetCameraEye` after it sets the matrices. `ViewRegistry::SetCameraData` asserts on a camera without an eye. A view derived from another camera gets that camera's eye from `CameraEye`. The cascades carry the fit's rebased light view-projection in the camera's sector
+- Every producer of a `CameraData` (the game and editor cameras, the previews and thumbnails, the ocean mirror and depth capture, the reflection probe faces, the spot, point and area light shadows) calls `SetCameraEye` after it sets the matrices. `SetCameraEye` stores the exact eye in `CameraData::Eye`, after the 224 bytes that the GPU reads, so every copy of a camera carries the eye that made its matrices. `ViewRegistry::SetCameraData` asserts on a camera without an eye. `CameraEye` returns the stored eye in every sector, and a view derived from another camera gets that camera's eye from it. The cascades carry the fit's rebased light view-projection in the camera's sector
+- A reflection probe is exact at any distance from the world origin. The selection, the blend weight and the capture radius read the camera and the capture position relative to the probe's center, subtracted in double. The Env block holds the box relative to the sector of the box center, and the capture faces render relative to the sector of the capture position
+- A DDGI volume places its probe grid and its lights at fp32 world positions, and the spot, point and area light shadows cull, choose the level of detail and test moved casters from fp32 world positions. 300 km from the origin adjacent fp32 values are 31.25 mm apart, so these positions can be up to 15.6 mm from their exact place on each axis
 
 ## Writing a render pass (recipes)
 
@@ -710,7 +744,7 @@ See [GPU debugging guide](gpu-debugging-guide.mdx) for the full playbook.
 | New surface shader | `Engine/Modules/Rendering/Shaders/Surfaces/` |
 | New GLSL include (shared utility) | `Engine/Modules/Rendering/Shaders/Includes/` |
 | New adapter (e.g. GBuffer path) | `Engine/Modules/Rendering/Shaders/Adapters/` |
-| Vulkan/DX12 backend feature | `Engine/Modules/Rendering/Source/Vulkan/` or `Source/DirectX12/` |
+| Backend feature | `Engine/Modules/Rendering/Source/Vulkan/`, `Source/Metal/`, or `Source/WebGPU/` |
 
 ### Common file paths
 

@@ -2,6 +2,7 @@
 
 #include "Core/Engine.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Engine/Build/GameConfig.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Logger/Logger.h"
 #include "MovieRecorderController.h"
@@ -643,7 +644,7 @@ void MovieRecorderPanel::BuildUI()
             1920, "Output width in pixels");
         if (m_WidthField)
         {
-            m_WidthField->SetRange(16, 16384);
+            m_WidthField->SetRange(16, static_cast<int>(kMaxPlayerFrameExtent));
         }
     }
 
@@ -658,7 +659,7 @@ void MovieRecorderPanel::BuildUI()
             1080, "Output height in pixels");
         if (m_HeightField)
         {
-            m_HeightField->SetRange(16, 16384);
+            m_HeightField->SetRange(16, static_cast<int>(kMaxPlayerFrameExtent));
         }
     }
 

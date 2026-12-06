@@ -25,6 +25,9 @@
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "Source/Materials/Shader/SpirvInstructions.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/StringId.h"
 
 #include "../Modules/Rendering/Tests/ScopedEnvVar.h"
@@ -36,13 +39,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 using namespace GameEngine;
@@ -52,38 +53,18 @@ using namespace GameEngine::Rendering;
 namespace
 {
 
-// ---- A minimal SPIR-V reader ------------------------------------------------------------------
+// ---- SPIR-V queries ---------------------------------------------------------------------------
 
-constexpr uint32_t kSpirvMagic = 0x07230203u;
-constexpr uint32_t kSpirvHeaderWords = 5;
-constexpr uint32_t kOpName = 5;
 constexpr uint32_t kOpMemberName = 6;
 constexpr uint32_t kOpExtInstImport = 11;
 constexpr uint32_t kOpExtInst = 12;
-constexpr uint32_t kOpConstant = 43;
-constexpr uint32_t kOpTypePointer = 32;
-constexpr uint32_t kOpFunctionParameter = 55;
-constexpr uint32_t kOpVariable = 59;
-constexpr uint32_t kOpLoad = 61;
 constexpr uint32_t kOpAccessChain = 65;
 constexpr uint32_t kOpInBoundsAccessChain = 66;
 
-std::string LiteralString(const uint32_t* words, size_t count)
+std::string LiteralString(std::span<const uint32_t> words)
 {
-    std::string text(reinterpret_cast<const char*>(words), count * sizeof(uint32_t));
+    std::string text(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(uint32_t));
     return text.substr(0, text.find('\0'));
-}
-
-// The words of a SPIR-V module, or none when the bytes are not one.
-std::vector<uint32_t> SpirvWords(const std::vector<uint8_t>& bytes)
-{
-    if (bytes.size() % sizeof(uint32_t) != 0 || bytes.size() < kSpirvHeaderWords * sizeof(uint32_t))
-        return {};
-    std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
-    std::memcpy(words.data(), bytes.data(), bytes.size());
-    if (words[0] != kSpirvMagic)
-        return {};
-    return words;
 }
 
 struct MemberLoads
@@ -92,99 +73,131 @@ struct MemberLoads
     size_t Loads = 0;            // OpLoads through an access chain to it
 };
 
+struct MemberLoadCollector
+{
+    std::string_view StructName;
+    std::string_view MemberName;
+    std::optional<uint32_t> StructType;
+    std::optional<uint32_t> MemberIndex;
+    FlatMap<uint32_t, uint32_t> Constants; // constant id -> 32-bit value
+    FlatSet<uint32_t> PointerTypes;        // pointer-to-struct type ids
+    FlatSet<uint32_t> StructValues;        // variables and parameters of that type
+    FlatSet<uint32_t> MemberPointers;      // access chains to the member
+    MemberLoads Result;
+
+    bool Visit(uint32_t opcode, std::span<const uint32_t> operands)
+    {
+        switch (opcode)
+        {
+        case Spirv::kOpName:
+            if (!StructType && operands.size() >= 2u && LiteralString(operands.subspan(1)) == StructName)
+                StructType = operands[0];
+            break;
+        case kOpMemberName:
+            if (StructType && operands.size() >= 3u && operands[0] == *StructType &&
+                LiteralString(operands.subspan(2)) == MemberName)
+                MemberIndex = operands[1];
+            break;
+        case Spirv::kOpConstant:
+            if (operands.size() == 3u)
+                Constants.InsertOrAssign(operands[1], operands[2]);
+            break;
+        case Spirv::kOpTypePointer:
+            if (StructType && operands.size() >= 3u && operands[2] == *StructType)
+                PointerTypes.Insert(operands[0]);
+            break;
+        case Spirv::kOpVariable:
+        case Spirv::kOpFunctionParameter:
+            if (operands.size() >= 2u && PointerTypes.Contains(operands[0]))
+                StructValues.Insert(operands[1]);
+            break;
+        case kOpAccessChain:
+        case kOpInBoundsAccessChain:
+            if (MemberIndex && operands.size() >= 4u && StructValues.Contains(operands[2]))
+            {
+                const uint32_t* index = Constants.Find(operands[3]);
+                if (index != nullptr && *index == *MemberIndex)
+                    MemberPointers.Insert(operands[1]);
+            }
+            break;
+        case Spirv::kOpLoad:
+            if (operands.size() >= 3u && MemberPointers.Contains(operands[2]))
+                ++Result.Loads;
+            break;
+        default:
+            break;
+        }
+        return true;
+    }
+};
+
 // Counts the loads of `structName.memberName` in a SPIR-V module that keeps its debug names. Debug
 // names precede every type and function in a module, so the member's index is known before the
 // first access chain is read.
 MemberLoads CountMemberLoads(const std::vector<uint8_t>& bytes, std::string_view structName,
                              std::string_view memberName)
 {
-    MemberLoads result;
-    const std::vector<uint32_t> words = SpirvWords(bytes);
-    if (words.empty())
-        return result;
-
-    std::optional<uint32_t> structType;
-    std::optional<uint32_t> memberIndex;
-    std::unordered_map<uint32_t, uint32_t> constants; // constant id -> 32-bit value
-    std::unordered_set<uint32_t> pointerTypes;        // pointer-to-struct type ids
-    std::unordered_set<uint32_t> structValues;        // variables and parameters of that type
-    std::unordered_set<uint32_t> memberPointers;      // access chains to the member
-    for (size_t at = kSpirvHeaderWords; at < words.size();)
+    const std::optional<std::vector<uint32_t>> words = ReadSpirvWords(bytes);
+    if (!words)
     {
-        const uint32_t opcode = words[at] & 0xFFFFu;
-        const uint32_t count = words[at] >> 16;
-        if (count == 0 || at + count > words.size())
-            return result;
-        const uint32_t* operands = words.data() + at + 1;
-        switch (opcode)
-        {
-        case kOpName:
-            if (!structType && LiteralString(operands + 1, count - 2) == structName)
-                structType = operands[0];
-            break;
-        case kOpMemberName:
-            if (structType && operands[0] == *structType && LiteralString(operands + 2, count - 3) == memberName)
-                memberIndex = operands[1];
-            break;
-        case kOpConstant:
-            if (count == 4)
-                constants[operands[1]] = operands[2];
-            break;
-        case kOpTypePointer:
-            if (structType && operands[2] == *structType)
-                pointerTypes.insert(operands[0]);
-            break;
-        case kOpVariable:
-        case kOpFunctionParameter:
-            if (pointerTypes.count(operands[0]) != 0)
-                structValues.insert(operands[1]);
-            break;
-        case kOpAccessChain:
-        case kOpInBoundsAccessChain:
-            if (memberIndex && count >= 5 && structValues.count(operands[2]) != 0)
-            {
-                const auto index = constants.find(operands[3]);
-                if (index != constants.end() && index->second == *memberIndex)
-                    memberPointers.insert(operands[1]);
-            }
-            break;
-        case kOpLoad:
-            if (memberPointers.count(operands[2]) != 0)
-                ++result.Loads;
-            break;
-        default:
-            break;
-        }
-        at += count;
+        ADD_FAILURE() << "invalid SPIR-V header (" << bytes.size() << " bytes)";
+        return {};
     }
-    result.MemberDeclared = memberIndex.has_value();
-    return result;
+    MemberLoadCollector collector{structName, memberName};
+    const bool wellFormed =
+        ForEachSpirvInstruction(*words, [&collector](uint32_t opcode, std::span<const uint32_t> operands) {
+            return collector.Visit(opcode, operands);
+        });
+    if (!wellFormed)
+    {
+        ADD_FAILURE() << "malformed SPIR-V instruction stream";
+        return {};
+    }
+    collector.Result.MemberDeclared = collector.MemberIndex.has_value();
+    return collector.Result;
 }
 
 // GLSL.std.450 InterpolateAtOffset, the instruction interpolateAtOffset compiles to.
 constexpr uint32_t kGlslStd450InterpolateAtOffset = 78;
 
+struct GlslStd450Collector
+{
+    uint32_t Instruction = 0;
+    std::optional<uint32_t> ImportId;
+    size_t Count = 0;
+
+    bool Visit(uint32_t opcode, std::span<const uint32_t> operands)
+    {
+        if (opcode == kOpExtInstImport && operands.size() >= 2u &&
+            LiteralString(operands.subspan(1)) == "GLSL.std.450")
+            ImportId = operands[0];
+        else if (opcode == kOpExtInst && operands.size() >= 4u && ImportId && operands[2] == *ImportId &&
+                 operands[3] == Instruction)
+            ++Count;
+        return true;
+    }
+};
+
 // Counts the GLSL.std.450 extended instructions numbered `instruction` in a SPIR-V module.
 size_t CountGlslStd450Instructions(const std::vector<uint8_t>& bytes, uint32_t instruction)
 {
-    const std::vector<uint32_t> words = SpirvWords(bytes);
-    std::optional<uint32_t> glslStd450;
-    size_t result = 0;
-    for (size_t at = kSpirvHeaderWords; at < words.size();)
+    const std::optional<std::vector<uint32_t>> words = ReadSpirvWords(bytes);
+    if (!words)
     {
-        const uint32_t opcode = words[at] & 0xFFFFu;
-        const uint32_t count = words[at] >> 16;
-        if (count == 0 || at + count > words.size())
-            return result;
-        const uint32_t* operands = words.data() + at + 1;
-        if (opcode == kOpExtInstImport && LiteralString(operands + 1, count - 2) == "GLSL.std.450")
-            glslStd450 = operands[0];
-        else if (opcode == kOpExtInst && count >= 5 && glslStd450 && operands[2] == *glslStd450 &&
-                 operands[3] == instruction)
-            ++result;
-        at += count;
+        ADD_FAILURE() << "invalid SPIR-V header (" << bytes.size() << " bytes)";
+        return 0;
     }
-    return result;
+    GlslStd450Collector collector{instruction};
+    const bool wellFormed =
+        ForEachSpirvInstruction(*words, [&collector](uint32_t opcode, std::span<const uint32_t> operands) {
+            return collector.Visit(opcode, operands);
+        });
+    if (!wellFormed)
+    {
+        ADD_FAILURE() << "malformed SPIR-V instruction stream";
+        return 0;
+    }
+    return collector.Count;
 }
 
 // Whether a SPIR-V module that keeps its debug names names `name`.

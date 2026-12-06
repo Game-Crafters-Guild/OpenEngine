@@ -60,6 +60,10 @@ layout(std140, set = 0, binding = 0) uniform OceanWaveMaskParams
     uint uTexturePad1;
     uint uTexturePad2;
     OceanWaveMaskTextureSourceGPU uTextureSources[GE_OCEAN_MAX_WAVEMASK_TEXTURES];
+
+    // The phase of each local wave at the anchor origin (component i for wave i), 0 at anchor (0,0).
+    vec4 uSourceWavePhases[GE_OCEAN_MAX_WAVEMASK];
+    vec4 uPolygonWavePhases[GE_OCEAN_MAX_WAVEMASK_POLYGONS];
 };
 
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2DArray uWaveMaskOut;
@@ -81,7 +85,8 @@ vec2 OceanSampleWaveMaskMap(uint sourceIndex, vec2 uv)
     return texture(uWaveMaskMap3, uv).rg;
 }
 
-float OceanLocalWaveHeight(vec2 worldXZ, vec4 wave)
+// anchorXZ: relative to the anchor origin. anchorPhase: the wave's phase at that origin, added last.
+float OceanLocalWaveHeight(vec2 anchorXZ, vec4 wave, float anchorPhase)
 {
     float amp = max(wave.x, 0.0);
     float wavelength = max(wave.y, 1e-3);
@@ -92,19 +97,18 @@ float OceanLocalWaveHeight(vec2 worldXZ, vec4 wave)
     dir /= dirLen;
     float k = 6.2831853 / wavelength;
     float c = sqrt(9.81 / k);
-    vec2 phaseXZ = worldXZ + uTimePad.yz;
-    float phase = k * dot(dir, phaseXZ) + uTimePad.x * k * c;
+    float phase = (k * dot(dir, anchorXZ) + uTimePad.x * k * c) + anchorPhase;
     return amp * sin(phase);
 }
 
-float OceanLocalWavePacketHeight(vec2 worldXZ,
+float OceanLocalWavePacketHeight(vec2 anchorXZ,
                                  vec4 waves[GE_OCEAN_MAX_WAVEMASK_LOCAL_WAVES],
-                                 uint waveCount)
+                                 vec4 anchorPhases, uint waveCount)
 {
     float height = 0.0;
     uint count = min(waveCount, uint(GE_OCEAN_MAX_WAVEMASK_LOCAL_WAVES));
     for (uint i = 0u; i < count; ++i)
-        height += OceanLocalWaveHeight(worldXZ, waves[i]);
+        height += OceanLocalWaveHeight(anchorXZ, waves[i], anchorPhases[i]);
     return height;
 }
 
@@ -210,7 +214,7 @@ void main()
         uint localWaveCount = uint(clamp(src.WaveChopFeather.w, 0.0,
                                          float(GE_OCEAN_MAX_WAVEMASK_LOCAL_WAVES)));
         vec4 value = vec4(max(src.WaveChopFeather.xy, vec2(0.0)),
-                          OceanLocalWavePacketHeight(worldXZ, src.LocalWaves,
+                          OceanLocalWavePacketHeight(worldXZ, src.LocalWaves, uSourceWavePhases[s],
                                                      localWaveCount) + src.LocalFFTBlend.z,
                           clamp(src.LocalFFTBlend.x, 0.0, 1.0));
         vec4 localFFTValue0;
@@ -232,7 +236,7 @@ void main()
         uint localWaveCount = uint(clamp(poly.Meta.z, 0.0,
                                          float(GE_OCEAN_MAX_WAVEMASK_LOCAL_WAVES)));
         vec4 value = vec4(max(poly.WaveChop.xy, vec2(0.0)),
-                          OceanLocalWavePacketHeight(worldXZ, poly.LocalWaves,
+                          OceanLocalWavePacketHeight(worldXZ, poly.LocalWaves, uPolygonWavePhases[p],
                                                      localWaveCount),
                           clamp(poly.WaveChop.z, 0.0, 1.0));
         vec4 localFFTValue0;

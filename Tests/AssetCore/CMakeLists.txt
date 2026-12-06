@@ -17,6 +17,10 @@ add_executable(AssetCoreTests
 # Link against required libraries
 target_link_libraries(AssetCoreTests
     AssetCore
+    # OBJECT libraries splice their objects only into direct links: SharedFileRead, which
+    # AssetCore calls, is in FileSystemCore, and FileSystemCore calls Logger.
+    FileSystemObjects
+    Logger
     GTest::GTest
     GTest::Main
 )

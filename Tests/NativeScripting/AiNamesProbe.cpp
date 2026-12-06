@@ -20,18 +20,29 @@ AIECS::AiTaskStatus TickWalk(AIECS::AiTaskContext&)
     return AIECS::AiTaskStatus::Running;
 }
 
-void SeesEnemy(const ECS::World&, std::span<const ECS::EntityHandle>, std::span<uint8> out)
+void ApplyStrike(ECS::World&, ECS::EntityHandle, const AIECS::AiCommand&)
+{
+}
+
+void SeesEnemy(const ECS::World&, const AIECS::AiArguments&, std::span<const ECS::EntityHandle>, std::span<uint8> out)
 {
     std::fill(out.begin(), out.end(), uint8{0});
 }
+
+[[maybe_unused]] const AIECS::AiArgument kWalkArguments[] = {
+    {.Name = "speed", .Type = AIECS::AiArgumentType::Number, .Default = 1.5f, .Caption = "Walk speed", .Unit = "m/s"},
+};
 } // namespace
 
 GE_REGISTER_AI_CONDITION(SeesEnemy, "ProbeSeesEnemy")
 #if !defined(GE_PROBE_DROPPED)
 GE_REGISTER_AI_INPUT(ReadThreat, JobThreads, "ProbeThreat", "Threat level", "m")
-GE_REGISTER_AI_TASK(nullptr, TickWalk, nullptr, "ProbeWalk")
+GE_REGISTER_AI_TASK(nullptr, TickWalk, nullptr, "ProbeWalk", kWalkArguments)
+GE_REGISTER_AI_TASK_WITH_MEMORY(nullptr, TickWalk, nullptr, "ProbeGuard", 3)
 GE_REGISTER_AI_EVENT(kProbeAlarm, "ProbeAlarm")
 static_assert(std::is_same_v<decltype(kProbeAlarm), const GameEngine::uint16>, "the event macro defines the id");
+GE_REGISTER_AI_COMMAND(kProbeStrike, ApplyStrike, "ProbeStrike")
+static_assert(std::is_same_v<decltype(kProbeStrike), const GameEngine::uint16>, "the command macro defines the id");
 #endif
 
 extern "C"

@@ -1,7 +1,7 @@
 #include <filesystem>
-#include <fstream>
 #include <gtest/gtest.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Core/ApplicationPaths.h"
@@ -77,6 +77,30 @@ class ToggleMeasuredElement final : public UIElement, public ITextMeasurable
     bool m_MeasureEnabled = false;
 };
 
+// Parses the sheet text and attaches it to the manager. No file is written, so two processes
+// of the suite never share a sheet.
+bool AttachStylesheetText(UIManager& ui, const std::string& cssText)
+{
+    Stylesheet sheet{};
+    if (!UIParsing::CSSParser::ParseStylesFromString(cssText, sheet))
+        return false;
+    ui.AddStylesheet(std::make_shared<const Stylesheet>(std::move(sheet)));
+    return true;
+}
+
+// Replaces `element` under `parent` with a new element that has the same id and counts the moves and releases
+// that it gets. The new element has the class "twin", so a sheet can keep it away from the pointer.
+void ReplaceWithCountingTwin(UIElement& parent, UIElement& element, int& twinEvents)
+{
+    auto twin = std::make_unique<UIElement>();
+    twin->SetId(element.GetId());
+    twin->AddClass("twin");
+    twin->RegisterEventHandler(kEventMouseMove, [&twinEvents](UIEvent&) { ++twinEvents; });
+    twin->RegisterEventHandler(kEventMouseUp, [&twinEvents](UIEvent&) { ++twinEvents; });
+    parent.RemoveChild(&element);
+    parent.AddChild(std::move(twin));
+}
+
 } // namespace
 
 TEST(UIRegressions, TooltipWrapsAtMaximumWidthAndShortTextReturnsToNaturalWidth)
@@ -106,18 +130,13 @@ TEST(UIRegressions, TooltipWrapsAtMaximumWidthAndShortTextReturnsToNaturalWidth)
     // engine-side Style::MaxWidth override TooltipOverlay installs on
     // #ui-tooltip, and a percent width on the label would let long text
     // escape the bubble (measure at pre-clamp width) instead of wrapping.
-    const auto css = std::filesystem::temp_directory_path() / "ui_regression_tooltip_wrap.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 1000px; height: 600px; }
 #source { width: 100px; height: 30px; }
 .tooltip-wrapper { display: none; position: absolute; flex-direction: column; align-items: flex-start; }
 .tooltip { display: flex; flex-direction: column; align-items: center; padding: 6px 10px; min-width: 60px; overflow: hidden; }
 .tooltip-text { display: flex; font-size: 14px; line-height: 20px; padding: 1px 0 0 0; overflow: hidden; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
     ui.Update(0.0f, /*interactive=*/false);
 
     UIElement* rootPtr = ui.GetRootElement();
@@ -189,19 +208,14 @@ TEST(UIRegressions, HoverTooltipDrawsAboveDropdownOverlay)
         UIManager ui(dev);
         ui.SetRoot(std::move(root));
 
-        const auto css = std::filesystem::temp_directory_path() / "ui_regression_tooltip_overlay_order.css";
-        {
-            std::ofstream f(css);
-            f << R"(
+        ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 1000px; height: 600px; }
 #source { width: 100px; height: 30px; }
 #dropdown { position: absolute; left: 20px; top: 40px; width: 300px; height: 200px; background-color: #223344; }
 .tooltip-wrapper { display: none; position: absolute; flex-direction: column; align-items: flex-start; }
 .tooltip { display: flex; flex-direction: column; align-items: center; padding: 6px 10px; min-width: 60px; overflow: hidden; background-color: #121212; }
 .tooltip-text { display: flex; font-size: 14px; line-height: 20px; padding: 1px 0 0 0; overflow: hidden; }
-)";
-        }
-        ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
         ui.Update(0.0f, /*interactive=*/false);
 
         UIElement* rootPtr = ui.GetRootElement();
@@ -250,20 +264,14 @@ TEST(UIRegressions, GridViewInitialColumnsUsesUpdatedViewportOnFirstUpdate)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_grid_initial_cols.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 1000px; height: 300px; }
 #grid { width: 1000px; height: 300px; }
 .scroll-row { display: flex; flex-direction: row; flex-grow: 1; min-width: 0; min-height: 0; }
 .scroll-viewport { flex-grow: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .scroll-content { min-width: 0; min-height: 0; }
 .hidden { display: none; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -321,16 +329,10 @@ TEST(UIRegressions, CaptureSurvivesTreeChangedRebuild)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_capture_rebuild.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 200px; height: 200px; }
 uielement { width: 100px; height: 100px; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     // Layout once.
     ui.Update(0.0f, /*interactive=*/false);
@@ -371,6 +373,117 @@ uielement { width: 100px; height: 100px; }
     EXPECT_GT(otherEnterCount, 0);
 }
 
+// A move handler that changes the tree keeps the capture on the element that took it, also when an element before
+// it in the tree has the same id. The moves and the release go to the captured element until the release.
+TEST(UIRegressions, CaptureStaysOnItsElementWhenATreeChangeMeetsARepeatedId)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto first = std::make_unique<UIElement>();
+    first->SetId("twin");
+    UIElement* firstPtr = first.get();
+    auto captured = std::make_unique<UIElement>();
+    captured->SetId("twin");
+    UIElement* capturedPtr = captured.get();
+
+    int firstEvents = 0;
+    int capturedMoves = 0;
+    int capturedReleases = 0;
+    first->RegisterEventHandler(kEventMouseMove, [&firstEvents](UIEvent&) { ++firstEvents; });
+    first->RegisterEventHandler(kEventMouseUp, [&firstEvents](UIEvent&) { ++firstEvents; });
+    first->RegisterEventHandler(kEventMouseCancel, [&firstEvents](UIEvent&) { ++firstEvents; });
+    captured->RegisterEventHandler(kEventMouseDown, [capturedPtr](UIEvent& e) { e.Capture(capturedPtr); });
+    captured->RegisterEventHandler(kEventMouseMove, [&capturedMoves, firstPtr](UIEvent&) {
+        if (capturedMoves++ == 0)
+            firstPtr->AddChild(std::make_unique<UIElement>());
+    });
+    captured->RegisterEventHandler(kEventMouseUp, [&capturedReleases](UIEvent&) { ++capturedReleases; });
+
+    root->AddChild(std::move(first));
+    root->AddChild(std::move(captured));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; width: 200px; height: 200px; }
+uielement { width: 100px; height: 100px; }
+)"));
+    ui.Update(0.0f, /*interactive=*/false);
+
+    ui.OnMouseMove(150.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ui.Update(0.0f, /*interactive=*/true);
+
+    ui.OnMouseMove(160.0f, 10.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+    ASSERT_EQ(firstPtr->GetChildren().size(), 1u) << "no move reached the captured element to change the tree";
+    const int movesAfterTreeChange = capturedMoves;
+
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+    ui.OnMouseButton(0, false);
+
+    EXPECT_GT(capturedMoves, movesAfterTreeChange);
+    EXPECT_EQ(capturedReleases, 1);
+    EXPECT_EQ(firstEvents, 0);
+}
+
+// A move handler that replaces the captured element with a new element of the same id ends the capture. The new
+// element did not get the press and is never under the pointer, so it gets no move and no release of that gesture.
+TEST(UIRegressions, CaptureEndsWhenANewElementWithTheSameIdReplacesItsElement)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    UIElement* rootPtr = root.get();
+    auto captured = std::make_unique<UIElement>();
+    captured->SetId("twin");
+    UIElement* capturedPtr = captured.get();
+
+    bool replaced = false;
+    int twinEvents = 0;
+    captured->RegisterEventHandler(kEventMouseDown, [capturedPtr](UIEvent& e) { e.Capture(capturedPtr); });
+    captured->RegisterEventHandler(kEventMouseMove, [rootPtr, capturedPtr, &replaced, &twinEvents](UIEvent&) {
+        if (!std::exchange(replaced, true))
+            ReplaceWithCountingTwin(*rootPtr, *capturedPtr, twinEvents);
+    });
+    root->AddChild(std::move(captured));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; width: 200px; height: 200px; }
+uielement { width: 100px; height: 100px; }
+.twin { width: 0px; height: 0px; }
+)"));
+    ui.Update(0.0f, /*interactive=*/false);
+
+    ui.OnMouseMove(10.0f, 10.0f);
+    ui.OnMouseButton(0, true);
+    ui.Update(0.0f, /*interactive=*/true);
+    ui.OnMouseMove(20.0f, 10.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+    ASSERT_TRUE(replaced) << "no move reached the captured element to replace it";
+    EXPECT_FALSE(ui.IsMouseCaptured());
+
+    ui.OnMouseMove(150.0f, 150.0f);
+    ui.Update(0.0f, /*interactive=*/true);
+    ui.OnMouseButton(0, false);
+
+    EXPECT_EQ(twinEvents, 0);
+}
+
 TEST(UIRegressions, SetValueSkipsLayoutForFixedTextInput)
 {
     auto* dev = SharedHeadlessDevice();
@@ -389,16 +502,10 @@ TEST(UIRegressions, SetValueSkipsLayoutForFixedTextInput)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto css = std::filesystem::temp_directory_path() /
-                     "ui_regression_fixed_text_set_value.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 200px; height: 100px; }
 #input { width: 100%; height: 26px; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
     ui.Update(0.0f, /*interactive=*/false);
 
     ui.SetUpdateProfilingEnabled(true);
@@ -527,15 +634,9 @@ TEST(UIRegressions, MeasureNodesClearStaleYogaChildrenBeforeSettingMeasureFunc)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_measure_children.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 300px; height: 100px; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -548,8 +649,7 @@ TEST(UIRegressions, MeasureNodesClearStaleYogaChildrenBeforeSettingMeasureFunc)
     EXPECT_TRUE(measuredPtr->GetChildren().empty());
     measuredPtr->SetMeasureEnabled(true);
 
-    // Regression: previously this could crash with:
-    // "Cannot set measure function: Nodes with measure functions cannot have children."
+    // Yoga refuses a measure function on a node with children: this update must not abort.
     ui.Update(0.0f, /*interactive=*/false);
 }
 
@@ -588,18 +688,12 @@ TEST(UIRegressions, TreeChangedRebuildThenRelayoutDoesNotBreakInheritedFontSize)
     ui.SetRoot(std::move(root));
 
     // Basic layout with inherited typography.
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_treechanged_rel_layout_fontsize.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; flex-direction: column; width: 200px; height: 200px; }
 .dockspace { font-size: 14px; font-family: "Segoe UI", Arial; }
 #a, #b { width: 200px; height: 50px; }
 #lbl { width: 200px; height: 50px; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     // Frame 0: establish baseline.
     ui.Update(0.0f, /*interactive=*/false);
@@ -676,17 +770,11 @@ TEST(UIRegressions, MultilineLabelHeightPreventsOverlapInScrollView)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_multiline_label_no_overlap.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 240px; height: 160px; }
 #sv { width: 240px; height: 160px; }
 .dockspace { font-size: 14px; font-family: "Segoe UI", Arial; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -728,17 +816,11 @@ TEST(UIRegressions, ScrollViewShowsHorizontalScrollbarForLongLabelLine)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_scrollview_hscroll_long_label.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 240px; height: 120px; }
 #sv { width: 240px; height: 120px; }
 .dockspace { font-size: 14px; font-family: "Segoe UI", Arial; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -787,17 +869,11 @@ TEST(UIRegressions, ScrollViewShowsHorizontalScrollbarAfterTreeChangedRebuildSam
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_scrollview_hscroll_treechanged.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 240px; height: 120px; }
 #sv { width: 240px; height: 120px; }
 .dockspace { font-size: 14px; font-family: "Segoe UI", Arial; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     // Initial layout.
     ui.Update(0.0f, /*interactive=*/false);
@@ -858,16 +934,10 @@ TEST(UIRegressions, ScrollViewHorizontalScrollbarDoesNotOverlapViewport)
     ASSERT_TRUE(std::filesystem::exists(theme)) << "Editor theme not staged at " << theme.string();
     ASSERT_TRUE(ui.AttachStyleFromFile(theme.string()));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_scrollview_no_overlap.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { width: 320px; height: 240px; }
 #panel { flex-grow: 1; min-width: 0; min-height: 0; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -960,11 +1030,7 @@ TEST(UIRegressions, VerticalScrollbarVisibilityReflowsPercentageWidthDescendants
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto css = std::filesystem::temp_directory_path() /
-                     "ui_regression_scrollbar_visibility_percent_reflow.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 511px; height: 300px; }
 #sv { width: 511px; height: 300px; }
 .scroll-row { display: flex; flex-direction: row; flex-grow: 1; min-width: 0; min-height: 0; }
@@ -978,9 +1044,7 @@ TEST(UIRegressions, VerticalScrollbarVisibilityReflowsPercentageWidthDescendants
 .field-cell { flex: 1 1 0%; min-width: 0; height: 27px; }
 .tall-filler { height: 360px; min-height: 360px; flex-shrink: 0; }
 .short-filler { height: 40px; min-height: 40px; flex-shrink: 0; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
     ui.Update(0.0f, /*interactive=*/false);
@@ -1036,17 +1100,11 @@ TEST(UIRegressions, ScrollbarDragDoesNotResetScrollX)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_scrollbar_drag_persists_scroll.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 240px; height: 120px; }
 #sv { width: 240px; height: 120px; }
 .dockspace { font-size: 14px; font-family: "Segoe UI", Arial; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1109,17 +1167,11 @@ TEST(UIRegressions, ScrollbarDragDoesNotResetScrollY)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_scrollbar_drag_persists_scroll_y.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 240px; height: 120px; }
 #sv { width: 240px; height: 120px; }
 .dockspace { font-size: 14px; font-family: "Segoe UI", Arial; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1181,18 +1233,12 @@ TEST(UIRegressions, WordBreakBreakAllWrapsLabelHeight)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_word_break_wraps_label.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; flex-direction: column; width: 180px; height: 200px; }
 #nowrap { width: 120px; }
 #wrap { width: 120px; word-break: break-all; }
 .dockspace { font-size: 14px; font-family: "Segoe UI", Arial; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1237,18 +1283,12 @@ TEST(UIRegressions, DeferredRelayoutReflowsSiblingAfterDisplayNoneCollapse)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_deferred_relayout_collapse.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; flex-direction: column; width: 100px; height: 200px; }
 #a { height: 40px; }
 #b { height: 20px; }
 .hidden { display: none; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1295,17 +1335,11 @@ TEST(UIRegressions, DeferredRelayoutReflowsSiblingAfterSelfResize)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_deferred_relayout_resize.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; flex-direction: column; width: 100px; height: 300px; }
 #a { height: 40px; }
 #b { height: 20px; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1389,8 +1423,7 @@ TEST(UIRegressions, SearchBarClearButtonClickClearsFieldOverText)
         .Set(Style::FlexGrow, 1.0f)
         .Set(Style::FlexShrink, 1.0f)
         .Set(Style::Position, PositionType::Relative)
-        // An interactive element in a high-z modal sets its z-index above the modal's.
-        // The panel-search CSS values (10/20) lose the flat hit test to the modal's containers.
+        // The picker's values: the clear button (10003) comes after the field.
         .Set(Style::ZIndex, 10002)
         .Set(Style::PointerEvents, true);
     clearPtr->SetFocusProxy(fieldPtr);
@@ -1405,8 +1438,8 @@ TEST(UIRegressions, SearchBarClearButtonClickClearsFieldOverText)
         }
     });
 
-    // The modal wrapper: root z-index 10000, window z-index 10001. The hit test
-    // compares z flat across stacking contexts.
+    // The modal wrapper: root z-index 10000, window z-index 10001. A z-index
+    // orders an element only among its siblings.
     auto modal = std::make_unique<UIElement>();
     modal->SetId("modal");
     modal->Style().Set(Style::ZIndex, 10000);
@@ -1420,11 +1453,7 @@ TEST(UIRegressions, SearchBarClearButtonClickClearsFieldOverText)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto css = tmpDir / "ui_regression_search_clear.css";
-    {
-        std::ofstream f(css);
-        f << R"(
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
 #root { display: flex; width: 400px; height: 100px; }
 #modal { display: flex; width: 400px; height: 100px; }
 #modal-window { display: flex; width: 380px; height: 60px; }
@@ -1434,9 +1463,7 @@ TEST(UIRegressions, SearchBarClearButtonClickClearsFieldOverText)
 .panel-search-icon { position: absolute; right: 6px; top: 50%; margin-top: -6px; width: 12px; height: 12px; pointer-events: none; z-index: 1; }
 .panel-search-clear { position: absolute; left: 4px; top: 50%; margin-top: -8px; width: 16px; height: 16px; min-width: 16px; min-height: 16px; padding: 0; z-index: 20; }
 .hidden { display: none; }
-)";
-    }
-    ASSERT_TRUE(ui.AttachStyleFromFile(css.string()));
+)"));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1477,4 +1504,323 @@ TEST(UIRegressions, SearchBarClearButtonClickClearsFieldOverText)
                                  << fieldMouseDown << ")";
     EXPECT_EQ(clearClicks, 1) << "clear button OnClick did not fire";
     EXPECT_EQ(fieldPtr->GetValue(), "") << "field text was not cleared by the clear button";
+}
+
+// A layout-only style override set in OnPostLayout (Style().Set(MaxHeight) without StyleDirty)
+// and a scrollbar unhiding from display:none both converge inside the same Update without spilling
+// to a late relayout or the next frame.
+TEST(UIRegressions, PostLayoutMaxHeightAndScrollbarUnhideConvergeInOneUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    // Caps its owning ScrollView's MaxHeight from OnPostLayout using a layout-only Style() override.
+    class ScrollerCapChild final : public UIElement
+    {
+    public:
+        explicit ScrollerCapChild(ScrollView* scroll) : m_Scroll(scroll) {}
+
+        void OnPostLayout() override
+        {
+            UIElement::OnPostLayout();
+            if (!m_Scroll || m_Applied)
+                return;
+            if (GetLayoutHeight() > 120.0f)
+            {
+                m_Applied = true;
+                m_Scroll->Style().Set(Style::MaxHeight, StyleLength::Px(100.0f));
+            }
+        }
+
+    private:
+        ScrollView* m_Scroll = nullptr;
+        bool m_Applied = false;
+    };
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto sv = std::make_unique<ScrollView>();
+    ScrollView* svPtr = sv.get();
+    sv->SetId("sv");
+    sv->Style().Set(Style::FlexGrow, 0.0f).Set(Style::FlexShrink, 0.0f);
+    root->AddChild(std::move(sv));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ui.SetLayoutSizeOverride(300, 400);
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; flex-direction: column; width: 300px; height: 400px; }
+#sv { display: flex; flex-direction: column; width: 300px; }
+)"));
+
+    // Prime the vertical scrollbar once (shown, then hidden) so its child thumb has already been
+    // built by Yoga and carries no leftover initial ChildrenDirty bit.
+    auto primer = std::make_unique<UIElement>();
+    primer->Style().Set(Style::Height, StyleLength::Px(300.0f)).Set(Style::FlexShrink, 0.0f);
+    svPtr->Style().Set(Style::MaxHeight, StyleLength::Px(100.0f));
+    svPtr->AddContent(std::move(primer));
+    ui.Update(0.0f, /*interactive=*/false);
+    ui.Update(0.0f, /*interactive=*/false);
+    auto* vbar = dynamic_cast<Scrollbar*>(svPtr->GetVerticalScrollbar());
+    ASSERT_NE(vbar, nullptr);
+    ASSERT_NE(vbar->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+
+    svPtr->GetViewport()->RemoveAllChildren();
+    svPtr->Style().Reset(Style::MaxHeight);
+    ui.Update(0.0f, /*interactive=*/false);
+    ui.Update(0.0f, /*interactive=*/false);
+    ASSERT_EQ(vbar->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+
+    // Add tall content whose OnPostLayout caps MaxHeight to 100px in a single Update.
+    auto content = std::make_unique<ScrollerCapChild>(svPtr);
+    content->Style().Set(Style::Height, StyleLength::Px(300.0f)).Set(Style::FlexShrink, 0.0f);
+    UIElement* contentPtr = content.get();
+    svPtr->AddContent(std::move(content));
+
+    ui.SetUpdateProfilingEnabled(true);
+    ui.Update(0.0f, /*interactive=*/false);
+
+    EXPECT_NEAR(svPtr->GetLayoutHeight(), 100.0f, 0.5f) << "MaxHeight override applies in the first update";
+    EXPECT_FALSE(vbar->IsHidden());
+    EXPECT_NE(vbar->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None)
+        << "vertical scrollbar unhides in the first update";
+    EXPECT_LT(contentPtr->GetLayoutWidth(), 300.0f)
+        << "content narrows for the scrollbar in the first update (width=" << contentPtr->GetLayoutWidth() << ")";
+    ASSERT_NE(vbar->GetThumbElement(), nullptr);
+    EXPECT_GT(vbar->GetThumbElement()->GetLayoutHeight(), 0.0f)
+        << "newly unhidden scrollbar thumb receives layout in the first update";
+
+    UIManager::UpdateProfileFrame prof{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(prof));
+    EXPECT_EQ(prof.LateRelayoutCount, 0u) << "ConvergePostLayout settles without falling back to LateRelayout";
+
+    const float firstWidth = contentPtr->GetLayoutWidth();
+    ui.Update(0.0f, /*interactive=*/false);
+    EXPECT_NEAR(firstWidth, contentPtr->GetLayoutWidth(), 0.5f) << "second update keeps the converged width";
+}
+
+// A sibling element starting at display:none that is unhidden during OnPostLayout gets its subtree
+// built and laid out inside ConvergePostLayout during the same Update.
+TEST(UIRegressions, PostLayoutDisplayNoneToVisibleRebuildsSubtreeInSameUpdate)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    class UnhideSiblingElement final : public UIElement
+    {
+    public:
+        explicit UnhideSiblingElement(UIElement* target) : m_Target(target) {}
+
+        void OnPostLayout() override
+        {
+            UIElement::OnPostLayout();
+            m_LastSeenWidth = GetLayoutWidth();
+            if (m_Target && m_Armed)
+            {
+                m_Armed = false;
+                m_Target->RemoveClass("hidden");
+            }
+        }
+
+        void Arm() { m_Armed = true; }
+        bool IsArmed() const { return m_Armed; }
+        float LastSeenWidth() const { return m_LastSeenWidth; }
+
+    private:
+        UIElement* m_Target = nullptr;
+        bool m_Armed = false;
+        float m_LastSeenWidth = 0.0f;
+    };
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+
+    auto hiddenBox = std::make_unique<UIElement>();
+    hiddenBox->SetId("hidden-box");
+    hiddenBox->AddClass("hidden-box");
+    UIElement* hiddenBoxPtr = hiddenBox.get();
+
+    auto innerChild = std::make_unique<UIElement>();
+    innerChild->SetId("inner-child");
+    UIElement* innerChildPtr = innerChild.get();
+    hiddenBox->AddChild(std::move(innerChild));
+
+    auto trigger = std::make_unique<UnhideSiblingElement>(hiddenBoxPtr);
+    UnhideSiblingElement* triggerPtr = trigger.get();
+    trigger->SetId("trigger");
+
+    root->AddChild(std::move(trigger));
+    root->AddChild(std::move(hiddenBox));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ui.SetLayoutSizeOverride(300, 200);
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; flex-direction: row; width: 300px; height: 200px; }
+#trigger { flex-grow: 1; height: 40px; }
+.hidden-box { display: flex; width: 80px; height: 40px; flex-shrink: 0; }
+#inner-child { width: 50px; height: 20px; }
+.hidden { display: none; }
+)"));
+
+    // Frame 0: hidden-box starts visible so inner-child clears its initial ChildrenDirty.
+    ui.Update(0.0f, /*interactive=*/false);
+    ASSERT_NEAR(innerChildPtr->GetLayoutWidth(), 50.0f, 0.5f);
+
+    // Frame 1: hide hidden-box; trigger expands to the full 300px.
+    hiddenBoxPtr->AddClass("hidden");
+    ui.Update(0.0f, /*interactive=*/false);
+    ASSERT_EQ(hiddenBoxPtr->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+    ASSERT_NEAR(triggerPtr->GetLayoutWidth(), 300.0f, 0.5f);
+
+    // Frame 2: trigger's height changes so layout solves and trigger's OnPostLayout removes .hidden.
+    triggerPtr->Arm();
+    triggerPtr->Style().Set(Style::Height, StyleLength::Px(60.0f));
+    ui.SetUpdateProfilingEnabled(true);
+    ui.Update(0.0f, /*interactive=*/false);
+
+    ASSERT_FALSE(triggerPtr->IsArmed()) << "trigger OnPostLayout must run during Frame 2";
+    EXPECT_NE(hiddenBoxPtr->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+    EXPECT_NEAR(hiddenBoxPtr->GetLayoutWidth(), 80.0f, 0.5f);
+    EXPECT_NEAR(innerChildPtr->GetLayoutWidth(), 50.0f, 0.5f);
+    EXPECT_NEAR(innerChildPtr->GetLayoutHeight(), 20.0f, 0.5f);
+    EXPECT_NEAR(triggerPtr->GetLayoutWidth(), 220.0f, 0.5f);
+    EXPECT_NEAR(triggerPtr->LastSeenWidth(), 220.0f, 0.5f)
+        << "ConvergePostLayout re-runs OnPostLayout with the narrowed width after unhiding the sibling";
+
+    UIManager::UpdateProfileFrame prof{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(prof));
+    EXPECT_EQ(prof.LateRelayoutCount, 0u);
+}
+
+// A visible container with children that hides on convergence pass 0 and is unhidden by a sibling on
+// pass 1 takes the wasDisplayNone early rebuild path and settles its child layout in the same Update.
+TEST(UIRegressions, PostLayoutHideOnPassZeroAndUnhideOnPassOneTakesEarlyRebuildPath)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+
+    class SelfHidingBoxElement final : public UIElement
+    {
+    public:
+        void OnPostLayout() override
+        {
+            UIElement::OnPostLayout();
+            if (m_HideArmed)
+            {
+                m_HideArmed = false;
+                AddClass("hidden");
+            }
+        }
+
+        void ArmHide() { m_HideArmed = true; }
+        bool IsHideArmed() const { return m_HideArmed; }
+
+    private:
+        bool m_HideArmed = false;
+    };
+
+    class UnhideWhenExpandedElement final : public UIElement
+    {
+    public:
+        UnhideWhenExpandedElement(UIElement* target, UIElement* targetChild)
+            : m_Target(target), m_TargetChild(targetChild)
+        {
+        }
+
+        void OnPostLayout() override
+        {
+            UIElement::OnPostLayout();
+            m_LastSeenWidth = GetLayoutWidth();
+            if (m_Target && m_UnhideArmed && m_LastSeenWidth > 250.0f)
+            {
+                m_UnhideArmed = false;
+                m_DidUnhideOnExpandedPass = true;
+                m_Target->RemoveClass("hidden");
+                if (m_TargetChild)
+                    m_TargetChild->Style().Set(Style::Width, StyleLength::Px(64.0f));
+            }
+        }
+
+        void ArmUnhide() { m_UnhideArmed = true; }
+        bool DidUnhideOnExpandedPass() const { return m_DidUnhideOnExpandedPass; }
+        float LastSeenWidth() const { return m_LastSeenWidth; }
+
+    private:
+        UIElement* m_Target = nullptr;
+        UIElement* m_TargetChild = nullptr;
+        bool m_UnhideArmed = false;
+        bool m_DidUnhideOnExpandedPass = false;
+        float m_LastSeenWidth = 0.0f;
+    };
+
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+
+    auto toggleBox = std::make_unique<SelfHidingBoxElement>();
+    toggleBox->SetId("toggle-box");
+    toggleBox->AddClass("toggle-box");
+    SelfHidingBoxElement* toggleBoxPtr = toggleBox.get();
+
+    auto innerChild = std::make_unique<UIElement>();
+    innerChild->SetId("inner-child");
+    UIElement* innerChildPtr = innerChild.get();
+    toggleBox->AddChild(std::move(innerChild));
+
+    auto sibling = std::make_unique<UnhideWhenExpandedElement>(toggleBoxPtr, innerChildPtr);
+    sibling->SetId("sibling");
+    UnhideWhenExpandedElement* siblingPtr = sibling.get();
+
+    root->AddChild(std::move(sibling));
+    root->AddChild(std::move(toggleBox));
+
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ui.SetLayoutSizeOverride(300, 200);
+    ASSERT_TRUE(AttachStylesheetText(ui, R"(
+#root { display: flex; flex-direction: row; width: 300px; height: 200px; }
+#sibling { flex-grow: 1; height: 40px; }
+.toggle-box { display: flex; width: 80px; height: 40px; flex-shrink: 0; }
+#inner-child { width: 50px; height: 20px; }
+.hidden { display: none; }
+)"));
+
+    // Frame 0: both toggle-box and inner-child lay out visibly so Yoga attaches inner-child.
+    ui.Update(0.0f, /*interactive=*/false);
+    ASSERT_NEAR(toggleBoxPtr->GetLayoutWidth(), 80.0f, 0.5f);
+    ASSERT_NEAR(innerChildPtr->GetLayoutWidth(), 50.0f, 0.5f);
+    ASSERT_NEAR(siblingPtr->GetLayoutWidth(), 220.0f, 0.5f);
+
+    // Frame 1: pass 0 hides toggle-box (rebuild 1 detaches inner-child); pass 1 sees sibling expand
+    // to 300px and unhides toggle-box (rebuild 2 via wasDisplayNone early return re-attaches inner-child).
+    toggleBoxPtr->ArmHide();
+    siblingPtr->ArmUnhide();
+    siblingPtr->Style().Set(Style::Height, StyleLength::Px(60.0f));
+    ui.SetUpdateProfilingEnabled(true);
+    ui.Update(0.0f, /*interactive=*/false);
+
+    ASSERT_FALSE(toggleBoxPtr->IsHideArmed()) << "pass 0 must hide toggle-box";
+    ASSERT_TRUE(siblingPtr->DidUnhideOnExpandedPass()) << "pass 1 must observe expanded sibling and unhide toggle-box";
+    EXPECT_NE(toggleBoxPtr->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+    EXPECT_NEAR(toggleBoxPtr->GetLayoutWidth(), 80.0f, 0.5f);
+    EXPECT_NEAR(innerChildPtr->GetLayoutWidth(), 64.0f, 0.5f)
+        << "pass 1 rebuild must re-attach and lay out inner-child with its updated width";
+    EXPECT_NEAR(innerChildPtr->GetLayoutHeight(), 20.0f, 0.5f);
+    EXPECT_NEAR(siblingPtr->GetLayoutWidth(), 220.0f, 0.5f);
+    EXPECT_NEAR(siblingPtr->LastSeenWidth(), 220.0f, 0.5f);
+
+    UIManager::UpdateProfileFrame prof{};
+    ASSERT_TRUE(ui.GetLastUpdateProfileFrame(prof));
+    EXPECT_EQ(prof.PostLayoutRetryCount, 2u)
+        << "pass 0 hide and pass 1 unhide each escalate directly to rebuildYogaTreeAndResolveLayout";
+    EXPECT_EQ(prof.LateRelayoutCount, 0u);
 }

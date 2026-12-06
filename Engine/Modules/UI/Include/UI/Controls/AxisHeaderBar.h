@@ -39,6 +39,8 @@ class AxisHeaderBar : public UIElement
     void  BeginResize(int trackIndex, UIEvent& e);
     void  UpdateResize(UIEvent& e);
     void  EndResize();
+    // Puts the track back at its size from the press, then ends the resize as EndResize does.
+    void  CancelResize();
     float AxisPos(const UIEvent& e) const;
 
     AxisModel*                    m_Axis = nullptr;
@@ -50,7 +52,8 @@ class AxisHeaderBar : public UIElement
     bool  m_Resizing          = false;
     int   m_ResizeIndex       = -1;
     float m_ResizeStartPos    = 0.0f;
-    float m_ResizeStartSize   = 0.0f;
+    float m_ResizeStartSize   = 0.0f;  // the size at the last move
+    float m_ResizePressSize   = 0.0f;  // the size at the press
     bool  m_StartedResizeOnce = false;
 };
 

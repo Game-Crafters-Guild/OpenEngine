@@ -28,6 +28,7 @@
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainSurface/TerrainRuleRowWeights/SurfaceRuleBoxRows.h" // TerrainECS/Source
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRuleEval.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
@@ -192,16 +193,17 @@ struct BakeArm
 {
     std::vector<uint8> BaseSplat;
     std::vector<uint8> BakedSplat;
+    std::vector<float32> Heights; // normalized, row-major, after the bake
 };
 
-BakeArm Bake(const std::function<void(ECS::World&)>& author)
+BakeArm Bake(const std::function<void(ECS::World&)>& author, uint32 dim = kHeightmapDim)
 {
     ScopedTerrainService terrainScope;
     ScopedSplineService splineScope;
     auto& terrainSvc = TerrainService::Get();
 
     BakeArm arm{};
-    const TerrainHandle handle = CreateBakedTerrain(terrainSvc);
+    const TerrainHandle handle = CreateBakedTerrain(terrainSvc, dim);
     auto* data = terrainSvc.GetTerrainData(handle);
     if (!data)
         return arm;
@@ -215,6 +217,8 @@ BakeArm Bake(const std::function<void(ECS::World&)>& author)
     system.Update(world, 1.0f / 60.0f);
 
     arm.BakedSplat = data->Splatmap;
+    arm.Heights.assign(data->Heightfield.GetRawSamples(),
+                       data->Heightfield.GetRawSamples() + data->Heightfield.GetSampleCount());
     return arm;
 }
 
@@ -384,6 +388,58 @@ TEST(TerrainSurfaceRuleCondition, MetersBandReadsTheSameAtEveryHeightScale)
 // 2 · Rule evaluation — conditions AND by multiplying
 // ---------------------------------------------------------------------------
 
+// On smooth ground a border does not move: the box mean of a linear ramp is the ramp itself
+// wherever the box lies inside the plane.
+TEST(TerrainSurfaceRuleBorder, TheBoxMeanLeavesALinearRampWhereItIs)
+{
+    constexpr uint32 kSize = 11;
+    std::vector<float32> plane(kSize * kSize);
+    for (uint32 z = 0; z < kSize; ++z)
+        for (uint32 x = 0; x < kSize; ++x)
+            plane[z * kSize + x] = 0.05f * static_cast<float32>(x) + 0.02f * static_cast<float32>(z);
+    SurfaceRuleBoxRows box;
+    std::vector<float32> means(plane.size());
+    box.MeanOfPlane(plane, kSize, kSize, 2u, 2u, means);
+    for (uint32 z = 2; z + 2 < kSize; ++z)
+        for (uint32 x = 2; x + 2 < kSize; ++x)
+            EXPECT_NEAR(means[z * kSize + x], plane[z * kSize + x], 1e-5f) << "at (" << x << ", " << z << ")";
+}
+
+// The box reaches half the border width each way, in whole samples, at every spacing.
+TEST(TerrainSurfaceRuleBorder, TheRadiusFollowsTheSampleSpacing)
+{
+    EXPECT_EQ(SurfaceRuleBorderRadius(0.5f), 2u);
+    EXPECT_EQ(SurfaceRuleBorderRadius(1.0f), 1u);
+    EXPECT_EQ(SurfaceRuleBorderRadius(2.0f), 0u) << "one sample is already the border width";
+    EXPECT_EQ(SurfaceRuleBorderRadius(0.125f), 8u) << "8 samples per meter: the box still spans 2 m";
+    EXPECT_EQ(SurfaceRuleBorderRadius(0.0625f), 16u);
+    EXPECT_EQ(SurfaceRuleBorderRadius(0.0f), 0u);
+}
+
+// A box far wider than the old reach sums its weights exactly: a step of 0 to 1 becomes a ramp
+// of 1 / (2r + 1) a sample, at a radius whose sums pass 32 bits.
+TEST(TerrainSurfaceRuleBorder, AWideBoxTurnsAStepIntoAnEvenRamp)
+{
+    constexpr uint32 kRadius = 40u; // 81 x 81 weights of 2^20: past 2^32
+    constexpr uint32 kSize = 4u * kRadius + 1u;
+    std::vector<float32> plane(kSize * kSize);
+    for (uint32 z = 0; z < kSize; ++z)
+        for (uint32 x = 0; x < kSize; ++x)
+            plane[z * kSize + x] = x > kSize / 2u ? 1.0f : 0.0f;
+    SurfaceRuleBoxRows box;
+    std::vector<float32> means(plane.size());
+    box.MeanOfPlane(plane, kSize, kSize, kRadius, kRadius, means);
+    const uint32 z = kSize / 2u;
+    for (uint32 x = kRadius; x + kRadius < kSize; ++x)
+    {
+        const float32 expected =
+            static_cast<float32>(std::min(std::max(static_cast<int32>(x + kRadius) - static_cast<int32>(kSize / 2u), 0),
+                                          static_cast<int32>(2u * kRadius + 1u))) /
+            static_cast<float32>(2u * kRadius + 1u);
+        EXPECT_NEAR(means[z * kSize + x], expected, 1e-5f) << "at x " << x;
+    }
+}
+
 TEST(TerrainSurfaceRule, ConditionsMultiplyRatherThanMinOrAdd)
 {
     // Two conditions each at exactly half weight. The product is 0.25; the two
@@ -491,10 +547,9 @@ TEST(TerrainSurfaceRule, NoiseConditionReachesTheSamplerWithItsOwnFrequencyAndSe
 
 TEST(TerrainSurfaceRulesBake, AnUnconditionalRowBakesExactlyLikeThePaintEffectItIs)
 {
-    // A rule row with no conditions is a paint stroke by definition: its weight
-    // is the volume ramp times its strength, which is precisely what paint
-    // applies. Byte-identity is therefore the right assertion, and it is what
-    // pins rules to paint's blend/replace semantics rather than a copy of them.
+    // At 2 m between samples the border box has radius 0, so a rule row with no conditions
+    // weighs the volume ramp times its strength, as paint does. Byte identity pins rules to
+    // paint's Blend and Replace semantics. At closer samples the box also softens the area edge.
     for (const bool replace : {false, true})
     {
         const BakeArm paint = Bake([&](ECS::World& w) {
@@ -554,6 +609,166 @@ TEST(TerrainSurfaceRulesBake, AConditionRestrictsWhereTheRowWrites)
     EXPECT_GT(all, 0u);
     EXPECT_GT(some, 0u) << "the band must still admit part of the terrain";
     EXPECT_LT(some, all) << "a height band must write strictly fewer texels than no band at all";
+}
+
+// Each row is measured with its own conditions: two rows on two slots, in two height bands that do
+// not overlap, each lead the texels of their own band.
+TEST(TerrainSurfaceRulesBake, EachRowLeadsTheTexelsOfItsOwnBand)
+{
+    const BakeArm plain = Bake([](ECS::World&) {});
+    std::vector<float32> sorted = plain.Heights;
+    ASSERT_FALSE(sorted.empty());
+    std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2u, sorted.end());
+    const float32 middle = sorted[sorted.size() / 2u] * kHeightScale;
+
+    const BakeArm banded = Bake([middle](ECS::World& w) {
+        const auto volume = CreateCircleVolume(w);
+        TerrainSurfaceRulesEffect fx{};
+        fx.RuleCount = 2;
+        fx.Rules[0].MaterialSlot = 1;
+        fx.Rules[0].ConditionCount = 1;
+        fx.Rules[0].Conditions[0] = Band(TerrainRuleConditionKind::HeightMeters, -1.0e4f, middle - 0.5f, 0.0f);
+        fx.Rules[1].MaterialSlot = 2;
+        fx.Rules[1].ConditionCount = 1;
+        fx.Rules[1].Conditions[0] = Band(TerrainRuleConditionKind::HeightMeters, middle + 0.5f, 1.0e4f, 0.0f);
+        w.AddComponentImmediate<TerrainSurfaceRulesEffect>(volume, fx);
+    });
+    ASSERT_EQ(banded.BakedSplat.size(), static_cast<std::size_t>(kHeightmapDim) * kHeightmapDim * 4u);
+    ASSERT_EQ(banded.Heights.size(), static_cast<std::size_t>(kHeightmapDim) * kHeightmapDim);
+
+    // Texels inside the volume's full-weight disc whose height is well inside one band.
+    const float32 spacing = kWorldSize / static_cast<float32>(kHeightmapDim - 1u);
+    const float32 half = 0.5f * kWorldSize;
+    const float32 margin = 0.1f * kHeightScale;
+    std::size_t low = 0;
+    std::size_t high = 0;
+    for (uint32 z = 0; z < kHeightmapDim; ++z)
+        for (uint32 x = 0; x < kHeightmapDim; ++x)
+        {
+            const float32 wx = static_cast<float32>(x) * spacing - half;
+            const float32 wz = static_cast<float32>(z) * spacing - half;
+            const std::size_t at = static_cast<std::size_t>(z) * kHeightmapDim + x;
+            const float32 height = banded.Heights[at] * kHeightScale;
+            if (std::sqrt(wx * wx + wz * wz) > kVolumeRadius - 2.0f || std::fabs(height - middle) < margin)
+                continue;
+            const uint8* texel = &banded.BakedSplat[at * 4u];
+            const uint32 expected = height < middle ? 1u : 2u;
+            const uint32 other = expected == 1u ? 2u : 1u;
+            ASSERT_GT(texel[expected], texel[other])
+                << "at (" << x << ", " << z << "), height " << height << " m: slot " << expected << " must lead";
+            ++(expected == 1u ? low : high);
+        }
+    EXPECT_GT(low, 100u) << "the low band reached too few texels: the test is vacuous";
+    EXPECT_GT(high, 100u) << "the high band reached too few texels: the test is vacuous";
+}
+
+// Bakes a hard-edged noise band on a `dim` x `dim` terrain and expects no two neighboring texels
+// inside the volume to differ by more than one sample of a box of `radius`.
+void ExpectAHardEdgedBandSpreadsOverTheBorderWidth(uint32 dim, uint32 radius)
+{
+    const BakeArm arm = Bake(
+        [](ECS::World& w) {
+            const auto volume = CreateCircleVolume(w);
+            TerrainSurfaceRulesEffect fx{};
+            fx.RuleCount = 2;
+            fx.Rules[0].MaterialSlot = 0;
+            fx.Rules[1].MaterialSlot = 1;
+            fx.Rules[1].ConditionCount = 1;
+            fx.Rules[1].Conditions[0] = Band(TerrainRuleConditionKind::Noise, 0.5f, 1.0f, 0.0f);
+            fx.Rules[1].Conditions[0].NoiseFrequency = 0.05f;
+            fx.Rules[1].Conditions[0].NoiseSeed = 3u;
+            w.AddComponentImmediate<TerrainSurfaceRulesEffect>(volume, fx);
+        },
+        dim);
+    ASSERT_EQ(arm.BakedSplat.size(), static_cast<std::size_t>(dim) * dim * 4u);
+
+    const float32 spacing = kWorldSize / static_cast<float32>(dim - 1u);
+    EXPECT_EQ(SurfaceRuleBorderRadius(spacing), radius);
+
+    // Neighbor pairs inside the volume's full-weight disc, away from its own falloff.
+    const float32 half = 0.5f * kWorldSize;
+    int largestStep = 0;
+    std::size_t borderPairs = 0;
+    for (uint32 z = 0; z < dim; ++z)
+        for (uint32 x = 0; x + 1u < dim; ++x)
+        {
+            const float32 wx = static_cast<float32>(x + 1u) * spacing - half;
+            const float32 wz = static_cast<float32>(z) * spacing - half;
+            if (std::sqrt(wx * wx + wz * wz) > kVolumeRadius - 2.0f)
+                continue;
+            const std::size_t at = (static_cast<std::size_t>(z) * dim + x) * 4u + 1u;
+            const int step = std::abs(static_cast<int>(arm.BakedSplat[at]) - static_cast<int>(arm.BakedSplat[at + 4u]));
+            largestStep = std::max(largestStep, step);
+            if (step > 0)
+                ++borderPairs;
+        }
+    EXPECT_GT(borderPairs, 100u) << "the band drew no border inside the volume: the test is vacuous";
+    EXPECT_LE(largestStep, 255 / static_cast<int>(2u * radius + 1u) + 2)
+        << "a border stepped by " << largestStep << " of 255 between two neighboring texels";
+}
+
+// A Feather of 0 is a hard edge in the band's own unit, but on the ground the bake spreads every
+// border over the border width: no two neighboring texels differ by more than one sample of the
+// box. Without the box this band flips from nothing to its full share in one texel.
+TEST(TerrainSurfaceRulesBake, AHardEdgedBandStillBakesABorderAsWideAsTheBorderWidth)
+{
+    ExpectAHardEdgedBandSpreadsOverTheBorderWidth(513u, 2u); // 0.5 m samples
+}
+
+// At 8 samples per meter the box reaches 8 samples a side, so the border stays about 2 m wide.
+TEST(TerrainSurfaceRulesBake, AtEightSamplesPerMeterABorderIsStillTwoMetersWide)
+{
+    ExpectAHardEdgedBandSpreadsOverTheBorderWidth(2049u, 8u); // 0.125 m samples
+}
+
+// A rule area with no falloff, turned by `yawRadians` about +Y at (x, z), with one unconditional
+// Replace row on slot 2.
+ECS::EntityHandle CreateTurnedRuleArea(ECS::World& world, float32 x, float32 z, float32 halfExtent, float32 yawRadians)
+{
+    auto entity = world.CreateEntity();
+    Components::TerrainModifierVolume vol{};
+    vol.Shape = Components::TerrainVolumeShape::Rectangle;
+    vol.RectHalfX = halfExtent;
+    vol.RectHalfZ = halfExtent;
+    vol.Falloff = 0.0f;
+    world.AddComponentImmediate<Components::TerrainModifierVolume>(entity, vol);
+    Components::WorldTransform xf = IdentityAt(x, 0.0f, z);
+    const float32 cosYaw = std::cos(yawRadians);
+    const float32 sinYaw = std::sin(yawRadians);
+    xf.Basis[0] = glm::vec3(cosYaw, 0.0f, -sinYaw);
+    xf.Basis[1] = glm::vec3(0.0f, 1.0f, 0.0f);
+    xf.Basis[2] = glm::vec3(sinYaw, 0.0f, cosYaw);
+    world.AddComponentImmediate<Components::WorldTransform>(entity, xf);
+    TerrainSurfaceRulesEffect fx{};
+    fx.RuleCount = 1;
+    fx.Rules[0].MaterialSlot = 2;
+    fx.Rules[0].Strength = 1.0f;
+    fx.Rules[0].Replace = true;
+    fx.Rules[0].ConditionCount = 0;
+    world.AddComponentImmediate<TerrainSurfaceRulesEffect>(entity, fx);
+    return entity;
+}
+
+// The edge of a rule area with no falloff is a border too: the box takes the area's own shape weight
+// with the conditions. At 0.5 m between samples (radius 2), an area turned by 30 degrees ramps across
+// its edge: a step between two neighbors is at most one box row's share, about 255 / 5.
+TEST(TerrainSurfaceRulesBake, ARuleAreaEdgeTurnedThirtyDegreesRampsWithNoTexelStep)
+{
+    constexpr uint32 kDim = 513;
+    const BakeArm arm = Bake([&](ECS::World& w) { CreateTurnedRuleArea(w, 10.0f, 10.0f, 12.0f, 0.5235988f); }, kDim);
+    ASSERT_EQ(arm.BakedSplat.size(), static_cast<std::size_t>(kDim) * kDim * 4u);
+    std::size_t partial = 0;
+    int largestStep = 0;
+    const auto dirt = [&](uint32 x, uint32 z) { return static_cast<int>(arm.BakedSplat[(z * kDim + x) * 4u + 2u]); };
+    for (uint32 z = 0; z + 1u < kDim; ++z)
+        for (uint32 x = 0; x + 1u < kDim; ++x)
+        {
+            partial += (dirt(x, z) > 0 && dirt(x, z) < 255) ? 1u : 0u;
+            largestStep = std::max({largestStep, std::abs(dirt(x + 1u, z) - dirt(x, z)),
+                                    std::abs(dirt(x, z + 1u) - dirt(x, z))});
+        }
+    EXPECT_GT(partial, 300u) << "the area edge made too few partial texels to be a ramp";
+    EXPECT_LE(largestStep, 60) << "a texel step of " << largestStep << " across the area edge";
 }
 
 TEST(TerrainSurfaceRulesBake, RulesAndPaintCompositeInStackOrder)

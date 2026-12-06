@@ -9,17 +9,15 @@ namespace GameEngine::EZTreeECS
 void AddEZTreeSystemsToSchedule(ECS::SystemScheduleBuilder& builder,
                                 Engine::Renderer::RenderServices* renderServices)
 {
-    // Extraction reads WorldTransform (written by TransformHierarchy) and the
-    // RenderServices view list (written by Camera, whose first tick appends to
-    // the view vector). Systems inside one wave run concurrently on job workers
-    // and ViewRegistry carries no synchronization of its own, so both orderings
-    // have to be declared edges rather than a by-product of whatever else
-    // happens to push the systems apart — the same pair OceanExtraction and
-    // LensFlareExtraction declare for the same two reads.
+    // Extraction reads WorldTransform, which TransformHierarchy writes and TransformHierarchyLate writes for
+    // the children of moved roots (optional: a schedule without rendering has no late pass), and the view
+    // list that Camera appends to, which ViewRegistry does not synchronize. Systems in one wave run at the
+    // same time, so each order is a declared edge.
     builder.Add<EZTreeExtractionSystem>("EZTreeExtraction",
                                         ECS::SystemPhase::Extraction,
                                         2,
-                                        {"TransformHierarchy", "Camera"},
+                                        {"TransformHierarchy", ECS::OptionalDependency("TransformHierarchyLate"),
+                                         "Camera"},
                                         renderServices);
 }
 

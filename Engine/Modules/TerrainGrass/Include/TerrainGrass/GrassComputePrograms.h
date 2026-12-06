@@ -7,7 +7,7 @@
 namespace GameEngine::TerrainGrass
 {
 
-/// One compute program of the grass placement: its stage source in the engine shader tree's
+/// One grass compute program: its stage source in the engine shader tree's
 /// TerrainGrass directory, and the name its compile is logged under.
 struct GrassComputeProgram
 {
@@ -19,10 +19,11 @@ inline constexpr GrassComputeProgram kGrassClassifyProgram{"terrain_grass_classi
                                                            "TerrainGrassClassify_Pipeline"};
 inline constexpr GrassComputeProgram kGrassPlanProgram{"terrain_grass_plan.comp", "TerrainGrassPlan_Pipeline"};
 inline constexpr GrassComputeProgram kGrassPlaceProgram{"terrain_grass_place.comp", "TerrainGrassPlace_Pipeline"};
+inline constexpr GrassComputeProgram kGrassWindProgram{"terrain_grass_wind.comp", "TerrainGrassWind_Pipeline"};
 
-/// Every compute program the placement creates a pipeline from.
+/// Every compute program the grass creates a pipeline from.
 inline constexpr GrassComputeProgram kGrassComputePrograms[] = {kGrassClassifyProgram, kGrassPlanProgram,
-                                                                kGrassPlaceProgram};
+                                                                kGrassPlaceProgram, kGrassWindProgram};
 
 /// The compile request of `program` under `engineShaders`, the engine shader tree (the install
 /// assets root's Shaders directory, or the tree an export ships). One builder for its two consumers:

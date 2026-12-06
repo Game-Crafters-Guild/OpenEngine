@@ -6,21 +6,21 @@
 #include "UI/ResolvedStyle.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "UI/Registration/ElementRegistration.h"
 
 #include "Logger/Logger.h"
+#include "Types/FlatSet.h"
+#include "Types/Fnv1a.h"
 #include "Types/StringUtils.h"
 #include <atomic>
 #include <bitset>
 #include <algorithm>
 #include <cerrno>
-#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <memory>
-#include <sstream>
 #include <string_view>
 #include <list>
 #include <unordered_map>
@@ -965,7 +965,7 @@ static void ApplyStyleKeyword(ResolvedStyle& rs,
 }
 
 // Matching functions
-static bool EqualsCase(const std::string& a, const std::string& b, bool caseInsensitive)
+static bool EqualsCase(std::string_view a, std::string_view b, bool caseInsensitive)
 {
     return caseInsensitive ? Ieq(a, b) : (a == b);
 }
@@ -997,11 +997,11 @@ static bool MatchesAttributeSelector(const UIElement& el, const AttributeSelecto
         return EqualsCase(val, attr.Value, attr.CaseInsensitive);
     case AttributeSelector::MatchType::Includes:
     {
-        std::istringstream ss(val);
-        std::string token;
-        while (ss >> token)
+        // The words are split at the bytes that std::isspace takes as space in the C locale.
+        constexpr std::string_view kAsciiWhiteSpace = " \t\n\v\f\r";
+        for (const std::string_view word : SplitAtAnyOf(val, kAsciiWhiteSpace))
         {
-            if (EqualsCase(token, attr.Value, attr.CaseInsensitive))
+            if (!word.empty() && EqualsCase(word, attr.Value, attr.CaseInsensitive))
                 return true;
         }
         return false;
@@ -1185,9 +1185,9 @@ static bool MatchesPseudo(const UIElement& el,
     case PseudoClass::Kind::FocusWithin:
         return isTarget ? state.FocusWithin : el.IsInFocusChain();
     case PseudoClass::Kind::Disabled:
-        return isTarget ? state.Disabled : !el.IsEnabled();
+        return isTarget ? state.Disabled : el.MatchesDisabledPseudo();
     case PseudoClass::Kind::Enabled:
-        return isTarget ? state.Enabled : el.IsEnabled();
+        return isTarget ? state.Enabled : !el.MatchesDisabledPseudo();
     case PseudoClass::Kind::Checked:
         return isTarget ? state.Checked : el.IsPseudoChecked();
     case PseudoClass::Kind::Root:
@@ -1814,11 +1814,8 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
                                  const UIElement* hoverTarget,
                                  uint16_t* outMatchedPseudoStates)
 {
-    // Stage 5 Block B: pseudo-state predicate accumulator. Walked alongside
-    // the matched-rule application loop below so we observe every pseudo
-    // referenced by every matched rule's selector chain. Reset at function
-    // entry so callers always get a fresh result; bits are only set when
-    // outMatchedPseudoStates != nullptr to keep the OR cheap when unused.
+    // The pseudo-state bits of every pseudo-class that a matched rule names. Set only when the caller asks for
+    // them (outMatchedPseudoStates is not null).
     uint16_t matchedPseudoBits = 0;
     if (!sheetIndices.empty() && sheetIndices.size() != sheets.size())
     {
@@ -1851,15 +1848,11 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
         }
     };
 
-    // !important lock set for custom-property declarations. Because custom
-    // vars are applied eagerly during the matches walk (so subsequent
-    // DeferredDecl resolutions see them), we cannot defer them like
-    // phase2Refs. Instead, when an `!important` --foo declaration applies,
-    // we lock the varId; subsequent non-important declarations of the same
-    // var are skipped. Within the important tier, last-wins still applies
-    // because the matches walk is already in (spec, order) ascending order.
-    static thread_local std::unordered_set<StringId> tl_importantVarIds;
-    tl_importantVarIds.clear();
+    // Custom properties apply during the matches walk, so deferred declarations see them. An !important declaration
+    // locks its variable: later normal declarations of it are skipped, and among important ones the last wins, as
+    // the walk is in cascade order.
+    static thread_local FlatSet<StringId> tl_importantVarIds;
+    tl_importantVarIds.Clear();
     auto& importantVarIds = tl_importantVarIds;
 
     auto applyCustomVar = [&](const StyleProperty& prop)
@@ -1873,7 +1866,7 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
         const std::string varName = custom.Name;
         const StringId varId = HashStringId(varName);
 
-        if (!prop.Important && importantVarIds.count(varId))
+        if (!prop.Important && importantVarIds.Contains(varId))
             return;
 
         const std::string rawValue = custom.Value;
@@ -1883,7 +1876,7 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
         auto& slot = localScope->Local.GetOrInsert(varId);
 
         if (prop.Important)
-            importantVarIds.insert(varId);
+            importantVarIds.Insert(varId);
 
         if (kw == StyleKeyword::Initial)
         {
@@ -1944,18 +1937,9 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
         std::vector<StyleProperty> Props;
     };
 
-    // Deferred-decl resolution memo.
-    //
-    // Previously: a plain unordered_map<key, bucket> with a "clear everything
-    // when entry count >= 4096" policy. That meant every ~4096 cache misses
-    // would throw away the whole cache and rebuild from scratch — a heap-churn
-    // pattern that showed up in VS Diagnostic Tools as ~100 KB of allocations
-    // per snapshot. Worse, it lost ALL hot entries on each clear.
-    //
-    // Now: a proper LRU. A std::list orders buckets by use (front = most
-    // recently used). The map indexes by key into a list iterator. On
-    // overflow we evict the LRU bucket (back of list), one bucket at a time,
-    // until total entry count is under the cap. Hot entries survive churn.
+    // The memo of resolved deferred declarations is an LRU: the list holds the buckets in order of use (front = most
+    // recent) and the map finds a bucket by key. Past the entry cap the least recent buckets are removed, one at a
+    // time, so the entries in use stay.
     struct DeferredMemoBucket
     {
         uint64_t                        Key;
@@ -1978,29 +1962,15 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
         }
     };
 
-    auto hashCombine64 = [](uint64_t& h, uint64_t v)
-    {
-        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-    };
-    auto hashString64 = [](std::string_view s) -> uint64_t
-    {
-        uint64_t h = 1469598103934665603ULL;
-        for (unsigned char c : s)
-        {
-            h ^= (uint64_t)c;
-            h *= 1099511628211ULL;
-        }
-        return h;
-    };
     auto deferredMemoKey = [&](const CustomPropertyScope* scope,
                                const std::string& propName,
                                const std::string& rawValue) -> uint64_t
     {
         uint64_t h = 0;
         const uint64_t scopeId = scope ? scope->UniqueId : 0;
-        hashCombine64(h, scopeId);
-        hashCombine64(h, hashString64(propName));
-        hashCombine64(h, hashString64(rawValue));
+        h = Hashing::HashCombine(h, scopeId);
+        h = Hashing::HashCombine(h, Hashing::Fnv1a64(propName));
+        h = Hashing::HashCombine(h, Hashing::Fnv1a64(rawValue));
         return h;
     };
 
@@ -2016,13 +1986,8 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
             const uint64_t scopeId = scopePtr ? scopePtr->UniqueId : 0;
             const uint64_t key = deferredMemoKey(scopePtr, deferred.Name, deferred.Value);
 
-            // Note: entries in `propsToApply` always have `important=false`
-            // even when the parent DeferredDecl was `!important`. The memo
-            // is keyed by (scope, propName, rawValue) and shared across
-            // important / non-important callers; the parent's importance
-            // is already honored at the phase2Refs partition level, which
-            // determines apply order. Downstream Apply* helpers do not
-            // read `p2.important`, so no flag propagation is needed here.
+            // The memo is shared by important and normal callers, so its entries carry important=false. The order of
+            // phase2Refs already gives the importance of the deferred declaration, and no Apply* helper reads the flag.
             auto applyParsedList = [&](const std::vector<StyleProperty>& propsToApply)
             {
                 for (const auto& p2 : propsToApply)
@@ -2134,39 +2099,17 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
     }
     matches.reserve(totalRuleCount);
 
-    // Cascade-memoization Phase 4: gated on GE_UI_RULE_CACHE env var
-    // (read once at process start via IsRuleCacheEnabled). When enabled,
-    // populate the per-element structural rule cache on demand, then
-    // iterate cached rules instead of walking every stylesheet's
-    // candidates. For rules that contain no dynamic pseudos (purely
-    // structural), the cache hit applies the rule unconditionally —
-    // saving the entire selector chain walk. For rules that DO reference
-    // dynamic pseudos, we re-run the live matcher against the current
-    // ElementState (handles `.parent:hover .child`, `.foo:focus`, etc.
-    // correctly) — which is still cheaper than walking every candidate,
-    // because the cache has already filtered down to structural-match
-    // candidates.
-    //
-    // Cache invalidation (Phase 2) handles every mutation that affects
-    // the structural match: class/id changes, tree mutations, stylesheet
-    // attach/detach, Mount target swaps. Cache miss falls back to the
-    // legacy walk + builds the cache as a side effect.
+    // With the rule cache on, the element's cached structural matches replace the walk of every sheet: a rule with
+    // no dynamic pseudo-class applies at once, and one with a dynamic pseudo-class runs the live matcher. Structural
+    // changes invalidate the cache; a miss walks the sheets and builds it.
     if (CSSParser::IsRuleCacheEnabled())
     {
         if (!el.IsRuleCacheValid())
             BuildRuleCache(el, sheets, sheetIndices);
 
-        // Cascade-memoization Phase 5: accumulate the dynamic-pseudo
-        // predicate from EVERY cached rule (not just filtered matches).
-        // The cache is structural — rules with `:hover` are present
-        // whether or not the element is currently hovered. This makes
-        // m_MatchedPseudoStates sound for push-time narrowing: an element
-        // with no `HoverRules` bit literally has no rule that could
-        // change style on hover, so the dirty-mark is safe to skip.
-        //
-        // The matches-application loop below adds the same bits a second
-        // time (a no-op OR), but only for filtered matches. The cached-
-        // rule walk here is the load-bearing one for narrowing.
+        // The pseudo-state bits come from every cached rule, matched now or not: an element with no HoverRules bit
+        // has no rule that hover can change, so the dirty mark for hover can be skipped. The apply loop below adds
+        // the same bits again for the matched rules only.
         const bool wantPredicate = (outMatchedPseudoStates != nullptr);
 
         for (const UIElement::CachedMatchedRule& cm : el.GetCachedMatchedRules())
@@ -2204,10 +2147,8 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
         }
 
 #if GE_DEBUG_INSTRUMENTATION
-        // Cache-correctness validator (debug-only, opt-in via
-        // GE_UI_RULE_CACHE_VALIDATE). Walks the live matcher in parallel
-        // and logs any rule the two paths disagree on. Adds substantial
-        // runtime cost — disabled in release and off by default.
+        // The cache validator (debug builds, GE_UI_RULE_CACHE_VALIDATE) also runs the live matcher and logs each
+        // rule on which the two disagree. It is slow and off by default.
         if (CSSParser::IsRuleCacheValidationEnabled())
         {
             ValidateRuleCacheAgainstLive(
@@ -2307,11 +2248,8 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
                 phase2Refs.push_back(&prop);
         }
 
-        // Stage 5 Block B: accumulate pseudo-state predicate bits. Every
-        // pseudo-class referenced anywhere in this matched rule's selector
-        // chain contributes a bit. The whole walk is bounded by the rule's
-        // complexity (typically 1-3 terms × 0-2 pseudos) and skipped if
-        // the caller didn't ask for the output.
+        // Each pseudo-class in the selector chain of a matched rule adds its bit. Skipped when the caller does not
+        // ask for the bits.
         if (outMatchedPseudoStates)
         {
             for (const SelectorTerm& term : m.Rule->Selector.Terms)
@@ -2359,19 +2297,9 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
     else
         out.CustomScope = parentScope;
 
-    // !important cascade tier: normal-priority declarations run first, then
-    // important-priority declarations run last so they overwrite. Within each
-    // tier, the walk order is already the CascadeOrderLess order
-    // ascending from the stable_sort on `matches` above, so last-wins
-    // semantics within a tier are preserved. stable_partition keeps that
-    // intra-tier order while moving !important refs to the tail. CSS reverses
-    // origin order for important declarations; nothing here needs to, because
-    // the only user-agent sheet has none (UI/Source/DefaultStylesheet.cpp), and
-    // Control against Author is a tie rule like source order, which CSS keeps.
-    //
-    // Fast path: most elements match only normal-priority declarations.
-    // Scan once to detect any !important ref; if there are none, skip the
-    // partition entirely (saves the predicate scan + any STL bookkeeping).
+    // Normal declarations apply first and !important ones last; stable_partition keeps the cascade order in each
+    // tier. The origin order needs no reversal for important declarations: the one user-agent sheet has none
+    // (DefaultStylesheet.cpp). Most elements have no !important declaration, and then the partition is skipped.
     bool anyImportant = false;
     for (const StyleProperty* p : phase2Refs)
     {
@@ -2401,19 +2329,14 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
         }
     }
 
-    // A percentage font-size computes against the parent's computed size, which
-    // is only settled now that every declaration and the default-inherit pass
-    // have run. The root has no parent and takes the initial value as its base.
-    // Undeclared font-size is already handled above by the inherit pass, so this
-    // only finishes the percentage case.
+    // A percentage font-size computes against the parent's computed size, known only after every declaration and
+    // the inherit pass. The root takes the initial size as its base. An undeclared size came from the inherit pass.
     ResolveFontSize(out.Visual, parentStyle ? parentStyle->Visual.FontSize : kInitialFontSizePx);
 
     out.Visual.Opacity = out.Visual.LocalOpacity;
 
-    // Stage 5 Block B: emit the accumulated pseudo-state predicate. The
-    // caller (ResolveCascadeForElement) writes this onto the element so
-    // mark-dirty sites can skip pushes for elements unaffected by a given
-    // pseudo-state flip.
+    // ResolveCascadeForElement stores these bits on the element, so a dirty mark skips an element that a change of
+    // that pseudo-state cannot restyle.
     if (outMatchedPseudoStates)
         *outMatchedPseudoStates = matchedPseudoBits;
 }
@@ -2432,21 +2355,12 @@ ResolvedStyle CSSParser::ComputeStyleFor(const UIElement& el,
 
 bool CSSParser::IsRuleCacheEnabled()
 {
-    // Cascade-memoization Phase 7 finale: cache + Phase 5 narrowing are
-    // the production cascade path. Default ON; emergency kill-switch via
-    // GE_UI_RULE_CACHE=0 (or "false"/"off"). Read once at process start
-    // because the gate threads through ComputeStyleInto, the narrowing
-    // call sites in DispatchEvents/RebuildFocusWithinChain/AddCustomState/
-    // MarkHoverTransitionDirty, and the cache-validity invariant holds
-    // for the lifetime of the process. Toggling mid-run would leave
-    // m_MatchedPseudoStates populated from one path while the other
-    // expects the other path's semantics — not worth supporting.
+    // On by default; GE_UI_RULE_CACHE=0, "false" or "off" turns it off. Read once per process: the cascade, the
+    // pseudo-state narrowing and the cache-validity invariant must all see one value for the life of the process.
     static const bool s_Enabled = []() {
         if (const char* e = std::getenv("GE_UI_RULE_CACHE"))
         {
-            std::string v(e);
-            std::transform(v.begin(), v.end(), v.begin(),
-                           [](unsigned char c) { return (char)std::tolower(c); });
+            const std::string v = ToLowerAscii(e);
             if (v == "0" || v == "false" || v == "off")
                 return false;
         }
@@ -2464,9 +2378,7 @@ bool CSSParser::IsRuleCacheValidationEnabled()
     static const bool s_FromEnv = []() {
         if (const char* e = std::getenv("GE_UI_RULE_CACHE_VALIDATE"))
         {
-            std::string v(e);
-            std::transform(v.begin(), v.end(), v.begin(),
-                           [](unsigned char c) { return (char)std::tolower(c); });
+            const std::string v = ToLowerAscii(e);
             if (v.empty() || v == "0" || v == "false" || v == "off")
                 return false;
             return true;

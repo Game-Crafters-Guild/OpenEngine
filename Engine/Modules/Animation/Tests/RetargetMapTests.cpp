@@ -21,8 +21,8 @@ namespace
 
 void FillMap(RetargetMap& map)
 {
-    map.SetSourceRigRef(GUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
-    map.SetTargetRigRef(GUID("11111111-2222-3333-4444-555555555555"));
+    map.SetSourceModelRef(GUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    map.SetTargetModelRef(GUID("11111111-2222-3333-4444-555555555555"));
 
     auto& cm = map.ChainMapMutable();
     {
@@ -92,8 +92,8 @@ TEST(RetargetMapTest, RoundTripPreservesAllFields)
     RetargetMap loaded(GUID(), std::filesystem::path("test://example.retargetmap.json"));
     ASSERT_TRUE(loaded.LoadFromData(bytes));
 
-    EXPECT_EQ(original.SourceRigRef().ToString(), loaded.SourceRigRef().ToString());
-    EXPECT_EQ(original.TargetRigRef().ToString(), loaded.TargetRigRef().ToString());
+    EXPECT_EQ(original.SourceModelRef().ToString(), loaded.SourceModelRef().ToString());
+    EXPECT_EQ(original.TargetModelRef().ToString(), loaded.TargetModelRef().ToString());
 
     ASSERT_EQ(original.ChainMap().size(), loaded.ChainMap().size());
     for (size_t i = 0; i < original.ChainMap().size(); ++i)
@@ -121,21 +121,21 @@ TEST(RetargetMapTest, RoundTripPreservesAllFields)
     }
 }
 
-TEST(RetargetMapTest, IsBrokenWhenSourceRigRefIsNull)
+TEST(RetargetMapTest, IsBrokenWhenSourceModelRefIsNull)
 {
     RetargetMap map(GUID(), std::filesystem::path("test://x.retargetmap.json"));
     EXPECT_TRUE(map.IsBroken()); // both null
-    map.SetTargetRigRef(GUID("11111111-2222-3333-4444-555555555555"));
+    map.SetTargetModelRef(GUID("11111111-2222-3333-4444-555555555555"));
     EXPECT_TRUE(map.IsBroken()); // source still null
-    map.SetSourceRigRef(GUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    map.SetSourceModelRef(GUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
     EXPECT_FALSE(map.IsBroken());
 }
 
 TEST(RetargetMapTest, OpStackParamsSurviveRoundTrip)
 {
     RetargetMap m(GUID(), std::filesystem::path("test://op.retargetmap.json"));
-    m.SetSourceRigRef(GUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
-    m.SetTargetRigRef(GUID("11111111-2222-3333-4444-555555555555"));
+    m.SetSourceModelRef(GUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    m.SetTargetModelRef(GUID("11111111-2222-3333-4444-555555555555"));
 
     OpStackEntry e;
     e.OpName = "WeirdOp";
@@ -188,4 +188,40 @@ TEST(RetargetMapTest, AnUnreadableFileIsRefusedNamingThePlaceOrTheField)
                   lines, "'Animations/Truncated.retargetmap.json' is not loaded: it is not JSON (parse error at line 1, column"),
               "");
     EXPECT_NE(TestLog::FirstLineContaining(lines, "'Animations/Mistyped.retargetmap.json' is not loaded: 'chainMap[0].ik.enabled' is a string; write it as true or false"), "");
+}
+
+TEST(RetargetMapTest, BuildDefaultProducesLoadedMapForCommonChains)
+{
+    const GUID mapGuid("22222222-3333-4444-5555-666666666666");
+    const GUID sourceModelGuid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    const GUID targetModelGuid("11111111-2222-3333-4444-555555555555");
+
+    HumanoidRig sourceRig(GUID(), std::filesystem::path{});
+    HumanoidRig targetRig(GUID(), std::filesystem::path{});
+    for (ChainKind kind : {ChainKind::Spine, ChainKind::LeftArm, ChainKind::RightArm})
+    {
+        HumanoidChain chain;
+        chain.Kind = kind;
+        sourceRig.ChainsMutable().push_back(chain);
+    }
+    for (ChainKind kind : {ChainKind::Spine, ChainKind::LeftArm})
+    {
+        HumanoidChain chain;
+        chain.Kind = kind;
+        targetRig.ChainsMutable().push_back(chain);
+    }
+
+    const auto map = RetargetMap::BuildDefault(mapGuid, sourceRig, sourceModelGuid, targetRig, targetModelGuid);
+    ASSERT_NE(map, nullptr);
+    EXPECT_EQ(map->GetGUID(), mapGuid);
+    EXPECT_TRUE(map->GetPath().empty());
+    EXPECT_EQ(map->GetState(), AssetState::Loaded);
+    EXPECT_EQ(map->Version(), RetargetMap::kSchemaVersion);
+    EXPECT_EQ(map->SourceModelRef(), sourceModelGuid);
+    EXPECT_EQ(map->TargetModelRef(), targetModelGuid);
+    EXPECT_FALSE(map->IsBroken());
+    EXPECT_TRUE(map->OpStack().empty());
+    ASSERT_EQ(map->ChainMap().size(), 2u);
+    EXPECT_EQ(map->ChainMap()[0].Kind, ChainKind::Spine);
+    EXPECT_EQ(map->ChainMap()[1].Kind, ChainKind::LeftArm);
 }

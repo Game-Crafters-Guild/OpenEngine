@@ -39,9 +39,9 @@ TEST(EditorMarkupRequests, EveryRequestRefusesWhileNoneIsInstalled)
     UninstallGuard guard;
     const ed::EditorMarkupRequests& requests = ed::EditorMarkupRequests::Get();
     for (const ed::MarkupRequestAnswer& answer :
-         {requests.List(nlohmann::json::object()), requests.Query(ecs::EntityHandle(7)),
-          requests.Comment(ecs::EntityHandle(7), "Hi", GameEngine::Components::MarkupAuthor::User),
-          requests.Frame(ecs::EntityHandle(7))})
+         {requests.List(nlohmann::json::object()), requests.Query(ecs::EntityHandle(7, 1)),
+          requests.Comment(ecs::EntityHandle(7, 1), "Hi", GameEngine::Components::MarkupAuthor::User),
+          requests.Frame(ecs::EntityHandle(7, 1))})
     {
         EXPECT_TRUE(answer.IsRefusal());
         EXPECT_NE(answer.Refusal.find("no mark-up requests installed"), std::string::npos) << answer.Refusal;
@@ -69,7 +69,7 @@ TEST(EditorMarkupRequests, EachRequestReachesItsHandlerWithTheMethodsParameters)
 
     const ed::EditorMarkupRequests& requests = ed::EditorMarkupRequests::Get();
     EXPECT_EQ(requests.List(nlohmann::json{{"status", "Requested"}}).Result["from"], "list");
-    const ecs::EntityHandle road(12);
+    const ecs::EntityHandle road(12, 1);
     EXPECT_EQ(requests.Query(road).Result["from"], "query");
     EXPECT_EQ(requests.Comment(road, "Widen the road", GameEngine::Components::MarkupAuthor::Agent).Result["from"],
               "comment");
@@ -79,8 +79,8 @@ TEST(EditorMarkupRequests, EachRequestReachesItsHandlerWithTheMethodsParameters)
 
     ASSERT_EQ(seen.size(), 3u);
     EXPECT_EQ(seen[0]["params"], (nlohmann::json{{"status", "Requested"}}));
-    EXPECT_EQ(seen[1]["params"], (nlohmann::json{{"entityId", 12}}));
-    EXPECT_EQ(seen[2]["params"], (nlohmann::json{{"entityId", 12}, {"text", "Widen the road"}, {"author", "Agent"}}));
+    EXPECT_EQ(seen[1]["params"], (nlohmann::json{{"entityId", road.ToString()}}));
+    EXPECT_EQ(seen[2]["params"], (nlohmann::json{{"entityId", road.ToString()}, {"text", "Widen the road"}, {"author", "Agent"}}));
 }
 
 // An action registered again under its id replaces the first in place, stamped with the module

@@ -8,7 +8,10 @@
 
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
+#include "Types/StringUtils.h"
 
+#include <array>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -311,6 +314,192 @@ TEST(GameLogicGraphCompilerTest, CompilesRetiredAnimatorActionsWithoutCatalogOrC
     EXPECT_NE(result.cppSource.find("ctx.PlayAnimation(ctx.Self(), \"clip-guid\", true)"), std::string::npos);
     EXPECT_NE(result.cppSource.find("ctx.SetAnimatorTrigger(ctx.Self(), \"Jump\")"), std::string::npos);
     EXPECT_EQ(result.cppSource.find("namespace GameEngine::GameGraphActions"), std::string::npos);
+}
+
+namespace
+{
+
+Graph::Node MakeFlowNode(const char* id, const char* typeId)
+{
+    Graph::Node node{};
+    node.Id = id;
+    node.TypeId = typeId;
+    node.Ports.push_back({"in", Graph::PortDirection::In, "flow", "In"});
+    node.Ports.push_back({"out", Graph::PortDirection::Out, "flow", "Out"});
+    return node;
+}
+
+Graph::Node MakeLogNode(const char* id, const char* message)
+{
+    Graph::Node node = MakeFlowNode(id, "Log");
+    node.Parameters["message"] = message;
+    return node;
+}
+
+// Entry, then `action`; the C++ source that the graph compiles to.
+std::string CompileEntryThen(const Graph::Node& action, const std::string& functionName = "RunGraph")
+{
+    Graph::Model model{};
+    model.KindId.assign(Graph::kKindIdGameLogic);
+    Graph::Node entry{};
+    entry.Id = "entry";
+    entry.TypeId = "Entry";
+    entry.Ports.push_back({"out", Graph::PortDirection::Out, "flow", "Out"});
+    model.Nodes = {entry, action};
+    model.Links.push_back({"l0", "entry", "out", action.Id, "in"});
+
+    const auto result = GameLogicGraphCompiler::CompileToCpp(model, functionName);
+    EXPECT_TRUE(result.success) << (result.errors.empty() ? "" : result.errors.front());
+    return result.cppSource;
+}
+
+} // namespace
+
+TEST(GameLogicGraphCompilerTest, BoolFieldReadsItsTrimmedTextInAnyLetterCase)
+{
+    struct BoolCase
+    {
+        const char* Text;
+        const char* Literal;
+    };
+    constexpr auto kCases = std::to_array<BoolCase>({
+        {"\t YES \n", "true"}, {" True", "true"}, {"ON\t", "true"}, {"1", "true"}, {"yes", "true"},
+        {"no", "false"}, {"0", "false"}, {"tru", "false"}, {"o n", "false"},
+    });
+    for (const BoolCase& boolCase : kCases)
+    {
+        Graph::Node enable = MakeFlowNode("enable", "SetEntityEnabled");
+        enable.Parameters["entity"] = "self";
+        enable.Parameters["enabled"] = boolCase.Text;
+
+        const std::string source = CompileEntryThen(enable);
+        const std::string expected = std::string("ctx.SetEntityEnabled(ctx.Self(), ") + boolCase.Literal + ");";
+        EXPECT_NE(source.find(expected), std::string::npos) << "\"" << boolCase.Text << "\"\n" << source;
+    }
+}
+
+TEST(GameLogicGraphCompilerTest, FloatFieldReadsItsTrimmedNumber)
+{
+    Graph::Node scale = MakeFlowNode("scale", "SetTimeScale");
+    scale.Parameters["scale"] = " 0.5\t";
+
+    const std::string source = CompileEntryThen(scale);
+    EXPECT_NE(source.find("ctx.SetTimeScale(0.5f);"), std::string::npos) << source;
+}
+
+TEST(GameLogicGraphCompilerTest, IntFieldReadsItsTrimmedNumber)
+{
+    Graph::Node bus = MakeFlowNode("bus", "SetBusVolume");
+    bus.Parameters["bus"] = " 3 ";
+    bus.Parameters["volume"] = "1";
+
+    const std::string source = CompileEntryThen(bus);
+    EXPECT_NE(source.find("ctx.SetBusVolume(3, 1.0f);"), std::string::npos) << source;
+}
+
+TEST(GameLogicGraphCompilerTest, BlankEntityFieldIsTheGraphsOwnEntity)
+{
+    Graph::Node destroy = MakeFlowNode("destroy", "DestroyEntity");
+    destroy.Parameters["entity"] = " \t ";
+
+    const std::string source = CompileEntryThen(destroy);
+    EXPECT_NE(source.find("ctx.DestroyEntity(ctx.Self());"), std::string::npos) << source;
+}
+
+// The white space of a graph field is the "C" locale's isspace set: 0x09 to 0x0D and 0x20, no byte over 0x7F.
+TEST(GameLogicGraphCompilerTest, EntityFieldTakesTheCLocaleSpaceSetAsBlank)
+{
+    for (int byte = 0; byte < 256; ++byte)
+    {
+        Graph::Node destroy = MakeFlowNode("destroy", "DestroyEntity");
+        destroy.Parameters["entity"] = std::string(2, static_cast<char>(byte));
+
+        const std::string source = CompileEntryThen(destroy);
+        const bool blank = std::isspace(byte) != 0;
+        EXPECT_EQ(source.find("ctx.DestroyEntity(ctx.Self());") != std::string::npos, blank) << "byte " << byte;
+    }
+}
+
+TEST(GameLogicGraphCompilerTest, FunctionNameBecomesAnAsciiIdentifier)
+{
+    const std::string source = CompileEntryThen(MakeLogNode("log", "named"), "9 Run-Graph\xC3\xA9");
+    EXPECT_NE(source.find("void _9_Run_Graph__(GameEngine::GameLogicRuntimeContext& ctx)"), std::string::npos)
+        << source;
+}
+
+TEST(GameLogicGraphCompilerTest, SequenceEmitsOnlyOutputsNamedOutAndDigits)
+{
+    Graph::Model model{};
+    model.KindId.assign(Graph::kKindIdGameLogic);
+
+    Graph::Node entry{};
+    entry.Id = "entry";
+    entry.TypeId = "Entry";
+    entry.Ports.push_back({"out", Graph::PortDirection::Out, "flow", "Out"});
+
+    Graph::Node sequence{};
+    sequence.Id = "sequence";
+    sequence.TypeId = "Sequence";
+    sequence.Ports.push_back({"in", Graph::PortDirection::In, "flow", "In"});
+    sequence.Ports.push_back({"out0", Graph::PortDirection::Out, "flow", "Out 1"});
+    sequence.Ports.push_back({"now1", Graph::PortDirection::Out, "flow", "Now"});
+    sequence.Ports.push_back({"out1x", Graph::PortDirection::Out, "flow", "Out X"});
+
+    model.Nodes = {entry, sequence, MakeLogNode("numbered", "numbered"), MakeLogNode("prefix", "other prefix"),
+                   MakeLogNode("suffix", "letter in suffix")};
+    model.Links.push_back({"l0", "entry", "out", "sequence", "in"});
+    model.Links.push_back({"l1", "sequence", "out0", "numbered", "in"});
+    model.Links.push_back({"l2", "sequence", "now1", "prefix", "in"});
+    model.Links.push_back({"l3", "sequence", "out1x", "suffix", "in"});
+
+    const auto result = GameLogicGraphCompiler::CompileToCpp(model, "RunGraph");
+    ASSERT_TRUE(result.success) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_NE(result.cppSource.find("ctx.Log(\"numbered\");"), std::string::npos) << result.cppSource;
+    EXPECT_EQ(result.cppSource.find("ctx.Log(\"other prefix\");"), std::string::npos) << result.cppSource;
+    EXPECT_EQ(result.cppSource.find("ctx.Log(\"letter in suffix\");"), std::string::npos) << result.cppSource;
+}
+
+TEST(GameLogicGraphCompilerTest, ValueNodeInTheFlowEmitsNoActionCall)
+{
+    Graph::Node time{};
+    time.Id = "time";
+    time.TypeId = "GetTime";
+
+    const std::string source = CompileEntryThen(time);
+    EXPECT_EQ(source.find("GameGraphActions::"), std::string::npos) << source;
+}
+
+TEST(GameLogicGraphCompilerTest, NodeReachedTwiceEmitsTwiceAndASelfLinkEmitsTheCycleTrace)
+{
+    Graph::Model model{};
+    model.KindId.assign(Graph::kKindIdGameLogic);
+
+    Graph::Node entry{};
+    entry.Id = "entry";
+    entry.TypeId = "Entry";
+    entry.Ports.push_back({"out", Graph::PortDirection::Out, "flow", "Out"});
+
+    Graph::Node sequence{};
+    sequence.Id = "sequence";
+    sequence.TypeId = "Sequence";
+    sequence.Ports.push_back({"in", Graph::PortDirection::In, "flow", "In"});
+    sequence.Ports.push_back({"out0", Graph::PortDirection::Out, "flow", "Out 1"});
+    sequence.Ports.push_back({"out1", Graph::PortDirection::Out, "flow", "Out 2"});
+    sequence.Ports.push_back({"out2", Graph::PortDirection::Out, "flow", "Out 3"});
+
+    model.Nodes = {entry, sequence, MakeLogNode("twice", "twice"), MakeLogNode("loop", "loop")};
+    model.Links.push_back({"l0", "entry", "out", "sequence", "in"});
+    model.Links.push_back({"l1", "sequence", "out0", "twice", "in"});
+    model.Links.push_back({"l2", "sequence", "out1", "twice", "in"});
+    model.Links.push_back({"l3", "sequence", "out2", "loop", "in"});
+    model.Links.push_back({"l4", "loop", "out", "loop", "in"});
+
+    const auto result = GameLogicGraphCompiler::CompileToCpp(model, "RunGraph");
+    ASSERT_TRUE(result.success) << (result.errors.empty() ? "" : result.errors.front());
+    EXPECT_EQ(CountOccurrences(result.cppSource, "ctx.Log(\"twice\");"), 2u) << result.cppSource;
+    EXPECT_EQ(CountOccurrences(result.cppSource, "ctx.Log(\"loop\");"), 1u) << result.cppSource;
+    EXPECT_EQ(CountOccurrences(result.cppSource, "ctx.TraceAction(\"cycle:"), 1u) << result.cppSource;
+    EXPECT_NE(result.cppSource.find("ctx.TraceAction(\"cycle:Log\");"), std::string::npos) << result.cppSource;
 }
 
 static Graph::Model MakeSimpleColorGraph()

@@ -9,6 +9,7 @@
 namespace GameEngine
 {
 class UIElement;
+struct EditorContext;
 }
 
 namespace GameEngine::ECS
@@ -30,10 +31,11 @@ namespace GameEngine::Editor
 // It also carries the only way to resolve the disagreement in favour of the live value. A save
 // keeps the authored text while the field still holds exactly what it fell back to, and re-typing
 // that same value is by construction invisible — so "I want the fallback" cannot be expressed by
-// editing. Discarding is how it is expressed.
+// editing. Discarding is how it is expressed. The action marks the scene as changed through
+// `editorContext` (null: nothing to mark), then calls `onDiscarded`.
 void AddPreservedFieldNotice(UIElement* parent, ECS::World& world, ECS::EntityHandle entity,
                              ECS::ComponentTypeId typeId, std::string_view fieldName,
-                             std::function<void()> onDiscarded);
+                             const EditorContext* editorContext, std::function<void()> onDiscarded);
 
 // Appends one notice per preserved field of `typeId`, naming each field, and does nothing when the
 // component has none.
@@ -46,6 +48,13 @@ void AddPreservedFieldNotice(UIElement* parent, ECS::World& world, ECS::EntityHa
 // named here: this sits at the top of the section, with no adjacent row to speak for.
 void AddPreservedComponentFieldsNotice(UIElement* parent, ECS::World& world,
                                        ECS::EntityHandle entity, ECS::ComponentTypeId typeId,
-                                       std::function<void()> onDiscarded);
+                                       const EditorContext* editorContext, std::function<void()> onDiscarded);
+
+// Appends one notice per kept line of `typeId` whose field the component does not have yet: the
+// line, that a save keeps it, and a "Remove line" action. The reflection inspector has no row for
+// such a field, so the notice goes at the top of the section.
+void AddAwaitedFieldNotices(UIElement* parent, ECS::World& world, ECS::EntityHandle entity,
+                            ECS::ComponentTypeId typeId, const EditorContext* editorContext,
+                            std::function<void()> onDiscarded);
 
 } // namespace GameEngine::Editor

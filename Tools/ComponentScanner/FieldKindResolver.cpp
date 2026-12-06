@@ -1,6 +1,7 @@
 #include "FieldKindResolver.h"
 
 #include "Lexical.h"
+#include "ScopeLookup.h"
 
 #include <string_view>
 #include <utility>
@@ -9,8 +10,6 @@ namespace GameEngine::ComponentScanner::FieldKindResolver
 {
 namespace
 {
-
-constexpr int kMaxAliasDepth = 8;
 
 constexpr std::pair<std::string_view, FieldKind> kKnownTypes[] = {
     {"bool", FieldKind::Bool},
@@ -55,6 +54,19 @@ constexpr std::pair<std::string_view, FieldKind> kKnownTypes[] = {
     {"AssetRef", FieldKind::AssetGuid},
     {"EntityHandle", FieldKind::EntityHandle},
     {"RenderLayerMask", FieldKind::RenderLayerMask},
+    {"WorldPosition", FieldKind::WorldPosition},
+};
+
+// Types the registry reads as several elements of a scalar kind (Components/MathReflectionTraits.h).
+struct SpreadType
+{
+    std::string_view Name;
+    FieldKind Kind;
+    int Count;
+};
+
+constexpr SpreadType kSpreadTypes[] = {
+    {"Matrix3x3", FieldKind::Float, 9},
 };
 
 FieldKind KnownKind(std::string_view name)
@@ -113,39 +125,31 @@ std::string Simplify(std::string_view typeText)
     return std::string(Lexical::LastScopeSegment(collapsed));
 }
 
-std::string FollowAliases(std::string name, const std::map<std::string, std::string>& aliases)
+FieldKind ResolveScalar(std::string_view typeText, const FlatMap<std::string, std::string>& aliases)
 {
-    for (int depth = 0; depth < kMaxAliasDepth; ++depth)
-    {
-        const auto it = aliases.find(name);
-        if (it == aliases.end())
-            break;
-        name = Simplify(it->second);
-    }
-    return name;
-}
-
-FieldKind ResolveScalar(std::string_view typeText, const std::map<std::string, std::string>& aliases)
-{
-    return KnownKind(FollowAliases(Simplify(typeText), aliases));
+    return KnownKind(Simplify(ScopeLookup::FollowAliases(Simplify(typeText), aliases, {})));
 }
 
 } // namespace
 
-ResolvedKind Resolve(const ReflectedField& field, const std::map<std::string, std::string>& aliases,
+ResolvedKind Resolve(const ReflectedField& field, const FlatMap<std::string, std::string>& aliases,
                      const EnumTable& enums)
 {
     std::string name = Simplify(field.Type);
     if (const EnumDecl* enumDecl = enums.Match(name))
         return {ResolveScalar(enumDecl->Underlying.value_or("int"), aliases), enumDecl, name};
 
-    name = FollowAliases(name, aliases);
+    name = Simplify(ScopeLookup::FollowAliases(name, aliases, {}));
 
     if (field.ArrayExtent && name == "char")
         return {FieldKind::String, nullptr, name};
 
     if (const EnumDecl* aliasedEnum = enums.Match(name))
         return {ResolveScalar(aliasedEnum->Underlying.value_or("int"), aliases), nullptr, name};
+
+    for (const SpreadType& spread : kSpreadTypes)
+        if (spread.Name == name)
+            return {spread.Kind, nullptr, name, spread.Count};
 
     return {ResolveScalar(name, aliases), nullptr, name};
 }

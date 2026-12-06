@@ -70,11 +70,12 @@ bool ParseRenderLayerMask(std::string_view text, std::string_view key, Rendering
     long long previous = -1;
     for (const SceneValue& item : value.Items)
     {
-        if (item.Kind != SceneValueKind::Int || item.IntValue <= previous ||
-            item.IntValue >= static_cast<long long>(Rendering::RenderLayerMask::kCount))
+        long long layer = 0;
+        if (!TryReadIntValue(item, layer) || layer <= previous ||
+            layer >= static_cast<long long>(Rendering::RenderLayerMask::kCount))
             return Refuse(outError, key, text);
-        parsed = parsed | Rendering::RenderLayerMask::FromLayer(static_cast<uint32>(item.IntValue));
-        previous = item.IntValue;
+        parsed = parsed | Rendering::RenderLayerMask::FromLayer(static_cast<uint32>(layer));
+        previous = layer;
     }
     out = parsed;
     return true;

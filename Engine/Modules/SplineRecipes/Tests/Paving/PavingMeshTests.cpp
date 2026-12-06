@@ -235,8 +235,8 @@ TEST(PavingMeshTests, AHardCutAddsNoBandAndNoCourse)
 // seam has no room for a band and draws a hard cut; the seam at the T keeps its band.
 TEST(PavingMeshTests, EachSeamOfARoadTakesTheBandDepthOfTheStripCapNearestIt)
 {
-    constexpr uint32 kThroughRoad = 7u;
-    constexpr uint32 kYieldingRoad = 9u;
+    const ECS::EntityHandle kThroughRoad{7u, 1u};
+    const ECS::EntityHandle kYieldingRoad{9u, 1u};
     constexpr float32 kRimZ = -8.0f;
     constexpr float32 kCapPastRimMeters = 0.02f;
     std::vector<PavingRoadUV> roads = {StraightRoad(Vector2(-12.0f, 0.0f), Vector2(12.0f, 0.0f)),

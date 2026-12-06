@@ -1,20 +1,18 @@
-// ViewRegistry.cpp — camera/view registries and persistent per-view state,
-// extracted from RenderServices (A1.2 S1). Bodies here were moved verbatim from
-// RenderServicesViewState.cpp / GpuDriven.cpp / DepthShadowPasses.cpp; the only
-// behavior change is A1 (ReleaseView erases four historically-leaking per-view
-// maps and fires the released callback once per successful release).
+// ViewRegistry.cpp: the camera and view registries and the persistent per-view state.
 #include "Engine/Rendering/ViewRegistry.h"
 
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "Rendering/Core/CullingStrategy.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/ReverseZ.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <typeinfo>
 
 namespace GameEngine
 {
@@ -34,7 +32,7 @@ CameraId ViewRegistry::AllocateCamera(const char* debugName)
     info.id = m_NextCameraId++;
     // Zero matrices mark the camera as unset for its readers; the eye at the origin keeps its sector valid.
     SetCameraEye(info.data, Mathematics::WorldPosition{});
-    info.debugName = debugName;
+    info.debugName = debugName ? m_CameraNames.InsertOrAssign(info.id, std::make_unique<std::string>(debugName))->c_str() : nullptr;
     m_Cameras.push_back(info);
     return info.id;
 }
@@ -57,8 +55,8 @@ bool ViewRegistry::ReleaseCamera(CameraId id)
     if (it == m_Cameras.end())
         return false;
     m_Cameras.erase(it);
-    // Drop the per-camera side tables so a recycled CameraId can't inherit a
-    // previous camera's exposure or volume layers.
+    m_CameraNames.Erase(id);
+    // Drop the per-camera side tables of the released camera.
     m_CameraExposures.erase(id);
     m_CameraVolumeLayers.erase(id);
     return true;
@@ -77,7 +75,9 @@ void ViewRegistry::SetCameraData(CameraId id, const CameraData& data, const Came
                           cam.id, cam.debugName ? cam.debugName : "");
                 cam.missingEyeLogged = true;
             }
-            assert(data.renderOriginSector[3] != 0 && "the camera has no eye: call SetCameraEye after the matrices are set");
+            assert(CameraEyeMatchesSector(data) &&
+                   "the camera has no eye, or its sector is not the sector of its eye: call SetCameraEye after the "
+                   "matrices are set");
             cam.data = data;
             cam.ranges = ranges;
             return;
@@ -201,6 +201,24 @@ CameraData ViewRegistry::ResolveCameraData(ViewId viewId) const
     return cam;
 }
 
+ScopedSubscription ViewRegistry::RegisterDerivedCullViews(DerivedCullViewProvider provider)
+{
+    assert(provider && "a derived-cull-view provider is a callable");
+    const uint64 handle = m_DerivedCullViews->NextHandle++;
+    m_DerivedCullViews->Entries.emplace_back(handle, std::move(provider));
+    DerivedCullViewProviders* block = m_DerivedCullViews.get();
+    return ScopedSubscription(m_DerivedCullViews, [block, handle]() {
+        std::erase_if(block->Entries, [handle](const auto& entry) { return entry.first == handle; });
+    });
+}
+
+void ViewRegistry::CollectDerivedCullViews(const ViewDesc& source, const CameraData& sourceCamera,
+                                           std::vector<DerivedCullView>& out) const
+{
+    for (const auto& entry : m_DerivedCullViews->Entries)
+        entry.second(source, sourceCamera, out);
+}
+
 void ViewRegistry::SetViewAntiAliasing(ViewId id, bool enabled, AntiAliasingMode mode,
                                        uint32 sequenceLength)
 {
@@ -305,7 +323,7 @@ ViewId ViewRegistry::AllocateView(const char* debugName, CameraId cameraId,
     ViewDesc desc{};
     desc.id = m_NextViewId++;
     desc.cameraId = cameraId;
-    desc.debugName = debugName;
+    desc.debugName = debugName ? m_ViewNames.InsertOrAssign(desc.id, std::make_unique<std::string>(debugName))->c_str() : nullptr;
     desc.purpose = purpose;
     desc.participation = participation;
     // targets remain zero until SetViewTargets is called
@@ -378,27 +396,52 @@ bool ViewRegistry::ReleaseView(ViewId id)
         DestroyPerViewGpuResources(itPv->second);
         m_PerView.erase(itPv);
     }
-    m_ViewShadowResources.erase(id);
+    m_ViewShadowResources.Erase(id);
+    m_SkyBackdropScheduledFrame.Erase(id);
     m_ViewForcedLOD.erase(id);
     m_ViewPostProcessOverrides.erase(id);
     m_ViewVolumetricFogVolumesOverrides.erase(id);
     m_ViewAntiAliasing.erase(id);
     m_WarnedWorldlessViews.erase(id);
     m_ViewExtractionFrames.erase(id);
+    m_ViewNames.Erase(id);
 
     const auto it = std::find_if(m_Views.begin(), m_Views.end(), [id](const ViewDesc& v)
                                  { return v.id == id; });
     if (it == m_Views.end())
-        return false; // double-release / unknown id: no-op, callback does NOT fire
+        return false; // double-release / unknown id: no-op, no handler runs
 
     m_Views.erase(it);
 
-    // The one cross-subsystem lifecycle edge (WorldDrawBuilder::ClearView, wired
-    // by RenderServices::Initialize): registry state is torn down above, THEN the
-    // callback fires — once per successful release.
-    if (m_OnViewReleased)
-        m_OnViewReleased(id);
+    // Registry state is torn down above, THEN each handler runs, once per successful release. A handler can
+    // drop subscriptions while it runs: walk a copy of the handles, skip a handle that is gone, and call a copy
+    // of the handler so that a handler which drops itself is not destroyed while it runs.
+    const std::shared_ptr<ViewReleasedHandlers> handlers = m_ViewReleasedHandlers;
+    std::vector<uint64> handles;
+    handles.reserve(handlers->Entries.size());
+    for (const auto& entry : handlers->Entries)
+        handles.push_back(entry.first);
+    for (const uint64 handle : handles)
+    {
+        const auto entry = std::find_if(handlers->Entries.begin(), handlers->Entries.end(),
+                                        [handle](const auto& candidate) { return candidate.first == handle; });
+        if (entry == handlers->Entries.end())
+            continue;
+        const ViewReleasedHandler handler = entry->second;
+        handler(id);
+    }
     return true;
+}
+
+ScopedSubscription ViewRegistry::RegisterViewReleased(ViewReleasedHandler handler)
+{
+    assert(handler && "a view-released handler is a callable");
+    const uint64 handle = m_ViewReleasedHandlers->NextHandle++;
+    m_ViewReleasedHandlers->Entries.emplace_back(handle, std::move(handler));
+    ViewReleasedHandlers* block = m_ViewReleasedHandlers.get();
+    return ScopedSubscription(m_ViewReleasedHandlers, [block, handle]() {
+        std::erase_if(block->Entries, [handle](const auto& entry) { return entry.first == handle; });
+    });
 }
 
 void ViewRegistry::SetViewCamera(ViewId id, CameraId cameraId)
@@ -437,6 +480,18 @@ void ViewRegistry::SetViewActiveRenderPipeline(ViewId id, bool enabled)
     }
 }
 
+void ViewRegistry::SetViewSchedulesOwnScatter(ViewId id)
+{
+    for (auto& view : m_Views)
+    {
+        if (view.id == id)
+        {
+            view.schedulesOwnScatter = true;
+            return;
+        }
+    }
+}
+
 void ViewRegistry::SetViewWorldPaused(ViewId id, bool paused)
 {
     for (auto& view : m_Views)
@@ -456,6 +511,7 @@ void ViewRegistry::SetViewWorldPauseFollowsActiveCamera(ViewId id)
         if (view.id == id)
         {
             view.worldPauseFollowsActiveCamera = true;
+            ApplyWorldHidden(view);
             return;
         }
     }
@@ -470,6 +526,21 @@ void ViewRegistry::SetActiveCameraViewsWorldPaused(uint64 worldId, bool paused)
     }
 }
 
+void ViewRegistry::SetActiveCameraViewsWorldHidden(uint64 worldId, bool hidden)
+{
+    std::erase(m_HiddenWorlds, worldId);
+    if (hidden)
+        m_HiddenWorlds.push_back(worldId);
+    for (auto& view : m_Views)
+        ApplyWorldHidden(view);
+}
+
+void ViewRegistry::ApplyWorldHidden(Rendering::ViewDesc& view) const
+{
+    view.worldHidden = view.worldPauseFollowsActiveCamera &&
+                       std::ranges::find(m_HiddenWorlds, view.worldId) != m_HiddenWorlds.end();
+}
+
 void ViewRegistry::SetViewWorldId(ViewId id, uint64 worldId)
 {
     for (auto& view : m_Views)
@@ -477,6 +548,7 @@ void ViewRegistry::SetViewWorldId(ViewId id, uint64 worldId)
         if (view.id == id)
         {
             view.worldId = worldId;
+            ApplyWorldHidden(view);
             return;
         }
     }
@@ -489,21 +561,65 @@ void ViewRegistry::SetViewCullingStrategy(ViewId id,
     {
         if (view.id == id)
         {
+            // A view that sets a strategy of the kind it holds (each frame, say) selects nothing new.
+            const Rendering::ICullingStrategy* held = view.cullingStrategy.get();
+            const Rendering::ICullingStrategy* next = strategy.get();
+            const bool sameKind = held && next && typeid(*held) == typeid(*next);
             view.cullingStrategy = std::move(strategy);
+            if (!view.cullingStrategy || sameKind)
+                return;
+            // Copies: a handler may drop a subscription, and the view vector may change under it.
+            const std::shared_ptr<const Rendering::ICullingStrategy> selected = view.cullingStrategy;
+            const std::vector<std::pair<uint64, CullingStrategySelectedHandler>> handlers =
+                m_CullingStrategySelectedHandlers->Entries;
+            for (const auto& [handle, handler] : handlers)
+                handler(*selected);
             return;
         }
     }
 }
 
+ScopedSubscription ViewRegistry::RegisterCullingStrategySelected(CullingStrategySelectedHandler handler)
+{
+    assert(handler && "a culling-strategy handler is a callable");
+    const uint64 handle = m_CullingStrategySelectedHandlers->NextHandle++;
+    m_CullingStrategySelectedHandlers->Entries.emplace_back(handle, std::move(handler));
+    CullingStrategySelectedHandlers* block = m_CullingStrategySelectedHandlers.get();
+    return ScopedSubscription(m_CullingStrategySelectedHandlers, [block, handle]() {
+        std::erase_if(block->Entries, [handle](const auto& entry) { return entry.first == handle; });
+    });
+}
+
 void ViewRegistry::SetViewLetterbox(ViewId id, ViewLetterbox letterbox)
 {
+    if (letterbox.active && (letterbox.width == 0 || letterbox.height == 0))
+    {
+        PerViewResources& pv = PerView(id);
+        if (!pv.EmptyLetterboxLogged)
+        {
+            const ViewDesc* desc = FindViewDesc(id);
+            LOG_ERROR("View {} ('{}'): SetViewLetterbox got an active letterbox of {} x {} px at ({}, {}); the "
+                      "view keeps no letterbox. Give an active letterbox a width and a height of at least 1 px, or "
+                      "make it inactive",
+                      static_cast<uint32>(id), desc && desc->debugName ? desc->debugName : "", letterbox.width,
+                      letterbox.height, letterbox.x, letterbox.y);
+            pv.EmptyLetterboxLogged = true;
+        }
+        pv.Letterbox = {};
+        return;
+    }
     if (!letterbox.active)
     {
         if (auto* pv = FindPerView(id))
+        {
             pv->Letterbox = {};
+            pv->EmptyLetterboxLogged = false;
+        }
         return;
     }
-    PerView(id).Letterbox = letterbox;
+    PerViewResources& pv = PerView(id);
+    pv.Letterbox = letterbox;
+    pv.EmptyLetterboxLogged = false;
 }
 
 ViewLetterbox ViewRegistry::GetViewLetterbox(ViewId id) const
@@ -580,6 +696,12 @@ uint32 ViewRegistry::GetViewWorldViewportHeight(ViewId id) const
 {
     const auto* pv = FindPerView(id);
     return pv ? pv->WorldViewportHeight : 0u;
+}
+
+uint32 ViewRegistry::GetViewDroppedClusteredLights(ViewId id) const
+{
+    const auto* perView = FindPerView(id);
+    return perView ? perView->DroppedClusteredLights : 0u;
 }
 
 void ViewRegistry::SetViewPixelPerfect(ViewId id, const PixelPerfectViewState& state)
@@ -807,25 +929,18 @@ void ViewRegistry::BeginFrame()
         }
     }
 
-    // Step 4: per-frame pipeline-view flags + per-view world-pass keywords. The
-    // RenderGraph spine has no per-frame build step, so without these clears a
-    // sky-active frame would leak m_PipelineViewsWithSkyBackdrop into the next
-    // frame and the world pass would Load instead of Clear after sky turns off.
-    m_PipelineViewsWithColorInit.clear();
-    m_PipelineViewsWithSkyBackdrop.clear();
+    // Step 4: per-frame pipeline-view flags + per-view world-pass keywords. The new frame serial makes an earlier
+    // frame's sky backdrop mark and shadow sampler read as unset, so the world pass clears after the sky turns off.
+    ++m_FrameSerial;
     for (auto& [viewId, pv] : m_PerView)
     {
         (void)viewId;
         pv.WorldPassKeywords.reset();
     }
 
-    // Step 8: the per-view shadow comparison sampler. ShadowMapNode republishes
-    // it during pipeline build, but only on frames it reaches that publish —
-    // several early-returns skip it — so consumers must treat an absent entry as
-    // normal and fall back rather than assume this is refilled every frame. The
-    // cascade ARRAY is deliberately not stored here at all (it is pool-owned and
-    // frame-local); see ViewRegistry.h's ViewShadowResources.
-    m_ViewShadowResources.clear();
+    // Step 8: the per-view shadow comparison sampler. ShadowMapNode sets it only in a frame that reaches its publish,
+    // so a reader treats an absent entry as normal and falls back; the serial above makes last frame's entry absent.
+    // The cascade array is pool-owned and frame-local, so it is not kept here (ViewRegistry.h, ViewShadowResources).
 }
 
 } // namespace Engine::Renderer

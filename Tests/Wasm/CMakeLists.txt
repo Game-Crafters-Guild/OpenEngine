@@ -3,9 +3,15 @@ cmake_minimum_required(VERSION 3.20)
 # These host-side checks (the runtime patches, the export's content staging, the package
 # build, the engine pack checks, the examples) run on the build host, including desktop builds.
 if(BUILD_TESTING)
-    find_package(Python3 QUIET COMPONENTS Interpreter)
+    # The web scripts use calls of Python 3.10, the version BUILD.md asks for.
+    find_package(Python3 3.10 COMPONENTS Interpreter)
     find_program(GE_WEB_TEST_NODE NAMES node)
-    if(Python3_Interpreter_FOUND)
+    if(NOT Python3_FOUND)
+        message(STATUS "Python 3.10+ not found - the web script tests (WebExportContent, WebEnginePack, "
+                       "WebPackageBuild and the others of Tests/Wasm) not registered; configure with "
+                       "-DPython3_EXECUTABLE=<a Python 3.10 or newer> to run them")
+    endif()
+    if(Python3_FOUND)
         add_test(NAME WebExportContent
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_export_web_player.py)
         set_tests_properties(WebExportContent PROPERTIES TIMEOUT 30)
@@ -15,16 +21,23 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_engine_pack.py)
         set_tests_properties(WebEnginePack PROPERTIES TIMEOUT 30)
     endif()
-    if(Python3_Interpreter_FOUND AND GE_WEB_TEST_NODE)
+    if(Python3_FOUND AND GE_WEB_TEST_NODE)
         add_test(NAME WebMailboxPatch
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_patch_check_mailbox.py)
         set_tests_properties(WebMailboxPatch PROPERTIES TIMEOUT 60)
         add_test(NAME WebEnvironmentQuery
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_web_environment_query.py)
         set_tests_properties(WebEnvironmentQuery PROPERTIES TIMEOUT 30)
-        add_test(NAME WebPackageBuild
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_build_web_package.py)
-        set_tests_properties(WebPackageBuild PROPERTIES TIMEOUT 120)
+        # The package's packs are written and checked by ContentArchiveTool, a desktop program: a desktop
+        # configure with tests builds it (the root CMakeLists.txt) and the test is given its path; a web
+        # configure builds no desktop program, so it does not register this test.
+        if(NOT EMSCRIPTEN)
+            add_test(NAME WebPackageBuild
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_build_web_package.py)
+            set_tests_properties(WebPackageBuild PROPERTIES
+                TIMEOUT 120
+                ENVIRONMENT "GE_CONTENT_ARCHIVE_TOOL=$<TARGET_FILE:ContentArchiveTool>")
+        endif()
         add_test(NAME WebExamples
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_web_examples.py)
         set_tests_properties(WebExamples PROPERTIES TIMEOUT 30)
@@ -52,7 +65,7 @@ endif()
 #   node build/wasm-debug-singlethread/bin/EngineCoreSmoke.js   # inline JobSystem
 
 add_executable(EngineCoreSmoke EngineCoreSmoke.cpp)
-target_link_libraries(EngineCoreSmoke PRIVATE Logger Types AssetCore JobSystem ECS Platform Memory)
+target_link_libraries(EngineCoreSmoke PRIVATE Logger Types AssetCore FileSystemCore JobSystem ECS Platform Memory)
 
 if(EMSCRIPTEN)
     # Node-runnable output; EXIT_RUNTIME so the process ends when main returns
@@ -96,7 +109,11 @@ endif()
 if(EMSCRIPTEN AND TARGET WebLibraryAbi)
     add_executable(WebLibraryAbiSmoke WebLibraryAbiSmoke.cpp)
     target_link_libraries(WebLibraryAbiSmoke PRIVATE WebLibraryAbi)
-    target_include_directories(WebLibraryAbiSmoke PRIVATE ${CMAKE_SOURCE_DIR}/Apps/WebLibrary/Source)
+    target_include_directories(WebLibraryAbiSmoke PRIVATE
+        ${CMAKE_SOURCE_DIR}/Apps/WebLibrary/Source
+        # WorldTestAccess.h (smoke_set_dead_slot_version) and the Memory testing header it includes.
+        ${CMAKE_SOURCE_DIR}/Tests/ECS
+        ${CMAKE_SOURCE_DIR}/Engine/Modules/Memory/Testing)
     set_target_properties(WebLibraryAbiSmoke PROPERTIES SUFFIX ".mjs")
     if(GE_WASM_SINGLE_THREAD)
         set(_ge_abi_smoke_env "SHELL:-s ENVIRONMENT=node")
@@ -143,7 +160,7 @@ if(EMSCRIPTEN)
     endif()
 
     add_executable(RendererBrowserSmoke RendererBrowserSmoke.cpp)
-    target_link_libraries(RendererBrowserSmoke PRIVATE Logger Types Platform AssetCore GameEngineRendering)
+    target_link_libraries(RendererBrowserSmoke PRIVATE Logger Types Platform AssetCore FileSystemCore GameEngineRendering)
     set_target_properties(RendererBrowserSmoke PROPERTIES SUFFIX ".html" LINK_DEPENDS ${GE_WEB_SHELL})
     if(GE_WASM_SINGLE_THREAD)
         set(_ge_browser_env "SHELL:-s ENVIRONMENT=web")

@@ -2,6 +2,7 @@
 
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector4.h"
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanTypes.h"
 #include "OceanRingMesh.h"
 #include "Rendering/Common/Utils.h"
@@ -395,4 +396,51 @@ TEST_F(OceanRingLayoutShaderTest, RingInnerEdgeKeepsItsOwnGrid)
         ASSERT_FALSE(edge.empty());
         EXPECT_EQ(CountMorphMismatches(edge, static_cast<float>(cellsPerTile), 0.0f), 0u);
     }
+}
+
+// Two views one sector apart that share one world eye 300 km out place every ring vertex on the same world point:
+// each places the rings relative to its own sector origin with the snap phase of that origin (OceanRingSnapPeriod),
+// so the snap and the morph use the world grid in both. The bound is the rounding of the relative positions.
+TEST_F(OceanRingLayoutShaderTest, TwoViewsInNeighbouringSectorsPlaceTheRingsOnTheSameWorldPoints)
+{
+    constexpr double kSectorSize = 1024.0;
+    constexpr double kOriginX[] = {293.0 * kSectorSize, 294.0 * kSectorSize};
+    constexpr double kOriginZ = -294.0 * kSectorSize;
+    const double eyeX = kOriginX[1] - 12.6;
+    const double eyeZ = kOriginZ + 300.7;
+    constexpr float kEyeHeight = 6.21f;
+    const float cells = static_cast<float>(kDefaultOceanRingCellsPerTile);
+    const OceanRingMesh mesh = BuildOceanRingMesh(kDefaultOceanRingCellsPerTile);
+    const float period = OceanRingSnapPeriod(kDefaultPatchExtent, cells, kEyeHeight);
+
+    std::vector<ProbeResult> placed[2];
+    for (uint32_t view = 0; view < 2u; ++view)
+    {
+        const float phaseX = static_cast<float>(OceanAnchorGridPhase(kOriginX[view], period));
+        const float phaseZ = static_cast<float>(OceanAnchorGridPhase(kOriginZ, period));
+        std::vector<ProbeCase> cases(mesh.Vertices.size());
+        for (size_t i = 0; i < cases.size(); ++i)
+        {
+            cases[i].GridData = mesh.Vertices[i];
+            cases[i].Camera = {static_cast<float>(eyeX - kOriginX[view]), kSeaLevel + kEyeHeight,
+                               static_cast<float>(eyeZ - kOriginZ), kSeaLevel};
+            cases[i].Rings = {kDefaultPatchExtent, cells, phaseX, phaseZ};
+        }
+        placed[view] = Dispatch(cases);
+        ASSERT_EQ(placed[view].size(), mesh.Vertices.size());
+    }
+
+    constexpr double kTolerance = 4.0e-3;
+    uint32_t mismatches = 0;
+    for (size_t i = 0; i < mesh.Vertices.size(); ++i)
+    {
+        const double dx = (placed[0][i].X + kOriginX[0]) - (placed[1][i].X + kOriginX[1]);
+        const double dz = static_cast<double>(placed[0][i].Z) - static_cast<double>(placed[1][i].Z);
+        if (std::abs(dx) <= kTolerance && std::abs(dz) <= kTolerance)
+            continue;
+        if (mismatches++ < 3u)
+            ADD_FAILURE() << "vertex " << i << " lod=" << mesh.Vertices[i].z << " moved by (" << dx << ", " << dz
+                          << ") m between the two views";
+    }
+    EXPECT_EQ(mismatches, 0u);
 }

@@ -8,7 +8,7 @@
 #include "Inspectors/AnimationPreviewManager.h"
 #include "Logger/Logger.h"
 #include "Panels/Script/ScriptEditorPanel.h" // For ScriptVariable, ScriptMethod
-#include "Panels/OnDiskFileName.h"
+#include "Assets/AssetPathKey.h"
 #include "Panels/Script/ScriptVariablesEmptyState.h"
 
 #include <algorithm>
@@ -18,13 +18,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <iterator>
 #include <limits>
 #include <optional>
-#include <set>
 #include <span>
 #include <sstream>
 #include <string_view>
@@ -43,9 +42,12 @@
 #include "Platform/Window.h"
 #include "PlayMode/PlayModeManager.h"
 #include "Scene/WorldSnapshotCommand.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/FormatNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
+#include "Types/Types.h"
 
 #include "Panels/ConfirmActionModal.h"
 #include "Panels/SettingsPanel.h"
@@ -173,6 +175,7 @@
 #include "Editor/Entities/EditorComponentTraits.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 #include "Editor/Entities/EntityDisplayName.h"
+#include "Inspectors/EntityHeader/InspectorEntityNameField.h"
 #include "Editor/Entities/EditorInspectorPseudoComponents.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "TerrainECS/TerrainModifierComponents.h"
@@ -180,8 +183,6 @@
 #include "Inspectors/DefaultComponentInspector.h"
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
-
-#include <unordered_set>
 
 namespace GameEngine
 {
@@ -206,7 +207,7 @@ int InspectorPanel::s_InspectorInstanceCounter = 0;
 
 std::size_t MaterialSlotOrderKeyHash::operator()(const MaterialSlotOrderKey& k) const
 {
-    const std::size_t h1 = std::hash<uint32_t>{}(k.EntityPacked);
+    const std::size_t h1 = ECS::EntityHandleHash{}(k.Entity);
     const std::size_t h2 = std::hash<GUID>{}(k.ModelGuid);
     return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
 }
@@ -303,11 +304,12 @@ static float ParseGraphColorParam(const std::unordered_map<std::string, std::str
     }
 }
 
+// Graph parameters and script variables show six significant digits, as printf's %.6g does.
+constexpr int kDisplaySignificantDigits = 6;
+
 static std::string FormatGraphColorParam(float value)
 {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.6g", value);
-    return buf;
+    return FormatFloat(value, kDisplaySignificantDigits);
 }
 
 static bool TryParseGraphFloatParam(const std::string& text, float& out)
@@ -336,9 +338,7 @@ static bool TryParseGraphIntParam(const std::string& text, int& out)
 
 static std::string FormatGraphFloatParam(float value)
 {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.6g", value);
-    return buf;
+    return FormatFloat(value, kDisplaySignificantDigits);
 }
 
 static uint32_t GraphColorToArgb(float r, float g, float b, float a = 1.0f, float intensity = 1.0f)
@@ -382,9 +382,8 @@ static void StyleGraphColorSwatch(UIElement* swatch, uint32_t argb)
 
 static std::string FormatGraphVariableVec3(float r, float g, float b)
 {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.6g, %.6g, %.6g", r, g, b);
-    return buf;
+    return FormatFloat(r, kDisplaySignificantDigits) + ", " + FormatFloat(g, kDisplaySignificantDigits) +
+           ", " + FormatFloat(b, kDisplaySignificantDigits);
 }
 
 static std::string FormatGraphVariableComponents(const std::vector<float>& values)
@@ -590,7 +589,7 @@ static std::unique_ptr<UIElement> MakeInspectorPaddedContentColumn()
         .Set(Style::FlexDir, FlexDirection::Column)
         .Set(Style::PaddingLeft, StyleLength::Px(kInspectorAssetContentHorizontalInsetPx))
         .Set(Style::PaddingRight, StyleLength::Px(kInspectorAssetContentHorizontalInsetPx))
-        // Top gap comes from `.inspector-scrollview .scroll-content` (8px); avoid stacking extra top padding.
+        // Top gap comes from the Inspector's own scroll content padding (8px); avoid stacking extra top padding.
         .Set(Style::PaddingTop, StyleLength::Px(0.0f))
         .Set(Style::PaddingBottom, StyleLength::Px(kInspectorAssetContentVerticalInsetPx));
     return column;
@@ -645,63 +644,63 @@ std::string GetDefaultValueForType(const std::string& typeName)
 
 // Titles of built-in components. TryFindComponentTypeIdByName reads a title back to its type for the
 // component clipboard and the saved component settings, so a title here is also that type's key.
-static const std::unordered_map<ECS::ComponentTypeId, std::string>& GetComponentDisplayNames()
+static const FlatMap<ECS::ComponentTypeId, std::string>& GetComponentDisplayNames()
 {
-    static std::unordered_map<ECS::ComponentTypeId, std::string> s_Names;
+    static FlatMap<ECS::ComponentTypeId, std::string> s_Names;
     static bool s_Init = false;
     if (!s_Init)
     {
         s_Init = true;
-        s_Names[ECS::GetComponentTypeId<Transform>()] = "Transform";
-        s_Names[ECS::GetComponentTypeId<Components::WorldTransform>()] = "World Transform";
-        s_Names[ECS::GetComponentTypeId<Name>()] = "Name";
-        s_Names[ECS::GetComponentTypeId<Parent>()] = "Parent";
-        s_Names[ECS::GetComponentTypeId<MeshRenderer>()] = "Mesh Renderer";
-        s_Names[ECS::GetComponentTypeId<SkinnedMeshRenderer>()] = "Skinned Mesh Renderer";
-        s_Names[ECS::GetComponentTypeId<Camera>()] = "Camera";
-        s_Names[ECS::GetComponentTypeId<Light>()] = "Light";
-        s_Names[ECS::GetComponentTypeId<PhysicsBody>()] = "Physics Body";
-        s_Names[ECS::GetComponentTypeId<CharacterController>()] = "Character Controller";
-        s_Names[ECS::GetComponentTypeId<PhysicsCollider>()] = "Physics Collider";
-        s_Names[ECS::GetComponentTypeId<PhysicsColliderOwner>()] = "Physics Collider Owner";
-        s_Names[ECS::GetComponentTypeId<PhysicsWorldSettingsComponent>()] = "Physics World Settings";
-        s_Names[ECS::GetComponentTypeId<BoxColliderShape>()] = "Box Collider";
-        s_Names[ECS::GetComponentTypeId<SphereColliderShape>()] = "Sphere Collider";
-        s_Names[ECS::GetComponentTypeId<PlaneColliderShape>()] = "Plane Collider";
-        s_Names[ECS::GetComponentTypeId<CapsuleColliderShape>()] = "Capsule Collider";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Transform>(), "Transform");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::WorldTransform>(), "World Transform");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Name>(), "Name");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Parent>(), "Parent");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<MeshRenderer>(), "Mesh Renderer");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<SkinnedMeshRenderer>(), "Skinned Mesh Renderer");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Camera>(), "Camera");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Light>(), "Light");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<PhysicsBody>(), "Physics Body");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<CharacterController>(), "Character Controller");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<PhysicsCollider>(), "Physics Collider");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<PhysicsColliderOwner>(), "Physics Collider Owner");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<PhysicsWorldSettingsComponent>(), "Physics World Settings");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<BoxColliderShape>(), "Box Collider");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<SphereColliderShape>(), "Sphere Collider");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<PlaneColliderShape>(), "Plane Collider");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<CapsuleColliderShape>(), "Capsule Collider");
 
-        s_Names[ECS::GetComponentTypeId<LODGroup>()] = "LOD Group";
-        s_Names[ECS::GetComponentTypeId<SkyEnvironment>()] = "Sky Environment";
-        s_Names[ECS::GetComponentTypeId<Skybox>()] = "Skybox";
-        s_Names[ECS::GetComponentTypeId<Components::ReflectionProbe>()] = "Reflection Probe";
-        s_Names[ECS::GetComponentTypeId<PostProcessVolume>()] = "Post Process Volume";
-        s_Names[ECS::GetComponentTypeId<Components::WindVolume>()] = "Wind Volume";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<LODGroup>(), "LOD Group");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<SkyEnvironment>(), "Sky Environment");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Skybox>(), "Skybox");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::ReflectionProbe>(), "Reflection Probe");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<PostProcessVolume>(), "Post Process Volume");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::WindVolume>(), "Wind Volume");
         // Post-process effect names come from the PostProcessEffectRegistry
         // descriptors (ComponentTitle consults it before this map).
-        s_Names[ECS::GetComponentTypeId<LocalBounds>()] = "World Bounds";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<LocalBounds>(), "World Bounds");
 
-        s_Names[ECS::GetComponentTypeId<AudioEmitter>()] = "Audio Emitter";
-        s_Names[ECS::GetComponentTypeId<AudioListener>()] = "Audio Listener";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<AudioEmitter>(), "Audio Emitter");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<AudioListener>(), "Audio Listener");
 
-        s_Names[ECS::GetComponentTypeId<Animator>()] = "Animator";
-        s_Names[ECS::GetComponentTypeId<ValueCurve>()] = "Value Curve";
-        s_Names[ECS::GetComponentTypeId<AnimatedNodeRef>()] = "Animated Node";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Animator>(), "Animator");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<ValueCurve>(), "Value Curve");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<AnimatedNodeRef>(), "Animated Node");
 
-        s_Names[ECS::GetComponentTypeId<SceneEntityTag>()] = "Scene Entity Tag";
-        s_Names[ECS::GetComponentTypeId<PrefabInstance>()] = "Prefab Instance";
-        s_Names[ECS::GetComponentTypeId<SceneSubsceneInstance>()] = "Scene Subscene Instance";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<SceneEntityTag>(), "Scene Entity Tag");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<PrefabInstance>(), "Prefab Instance");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<SceneSubsceneInstance>(), "Scene Subscene Instance");
 
-        s_Names[ECS::GetComponentTypeId<Components::Terrain>()] = "Terrain";
-        s_Names[ECS::GetComponentTypeId<Components::TerrainPlanetRelief>()] = "Planet Relief";
-        s_Names[ECS::GetComponentTypeId<Components::TerrainGrass>()] = "Terrain Grass";
-        s_Names[ECS::GetComponentTypeId<Components::TerrainModifierVolume>()] = "Terrain Modifier Volume";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::Terrain>(), "Terrain");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::TerrainPlanetRelief>(), "Planet Relief");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::TerrainGrass>(), "Terrain Grass");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::TerrainModifierVolume>(), "Terrain Modifier Volume");
         // Terrain effect names come from the canonical effect list in TerrainECS
         // (ComponentTitle consults it before this map), as post-process effect
         // names come from the PostProcessEffectRegistry.
-        s_Names[ECS::GetComponentTypeId<Components::SplineComponent>()] = "Spline";
-        s_Names[ECS::GetComponentTypeId<Components::VideoTextureComponent>()] = "Video Texture";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::SplineComponent>(), "Spline");
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Components::VideoTextureComponent>(), "Video Texture");
 
-        s_Names[ECS::GetComponentTypeId<Editor::MeshRendererMaterialInspectorSection>()] = "Material";
+        s_Names.InsertOrAssign(ECS::GetComponentTypeId<Editor::MeshRendererMaterialInspectorSection>(), "Material");
     }
     return s_Names;
 }
@@ -1118,10 +1117,8 @@ static std::string ComponentTitle(ECS::ComponentTypeId typeId)
         return std::string(terrainEffect->Title);
     // 1. The built-in titles (LocalBounds reads "World Bounds"). An entry that equals the
     //    derived title stays: it is the type's clipboard and saved-settings key.
-    const auto& displayNames = GetComponentDisplayNames();
-    auto it = displayNames.find(typeId);
-    if (it != displayNames.end())
-        return it->second;
+    if (const std::string* displayName = GetComponentDisplayNames().Find(typeId))
+        return *displayName;
     // 2. Reflected components carry a normalized, cross-compiler-stable name;
     //    derive the title from it so no per-component map entry is needed.
     if (const std::string_view canonical = ECS::ComponentFieldRegistry::GetCanonicalName(typeId); !canonical.empty())
@@ -1531,6 +1528,12 @@ class AddPresetComponentsCommand final : public Editor::IEditorCommand
             m_World->RemoveComponentImmediate<Components::VideoTextureComponent>(m_Entity);
             NotifyComponentChanged(m_Notifications, m_World, m_Entity, ECS::GetComponentTypeId<Components::VideoTextureComponent>());
         }
+        if (m_NameBefore)
+        {
+            if (Components::Name* name = m_World->GetComponentForWrite<Components::Name>(m_Entity))
+                *name = *m_NameBefore;
+            NotifyComponentChanged(m_Notifications, m_World, m_Entity, ECS::GetComponentTypeId<Components::Name>());
+        }
     }
 
     void Redo() override
@@ -1561,6 +1564,11 @@ class AddPresetComponentsCommand final : public Editor::IEditorCommand
         m_AddedValueCurve = false;
         m_AddedVideoTexture = false;
 
+        // The name joins this step, so one undo takes back the components and the name.
+        m_NameBefore = Editor::NameEntityForPreset(*m_World, m_Entity, m_Preset);
+        if (m_NameBefore)
+            NotifyComponentChanged(m_Notifications, m_World, m_Entity, ECS::GetComponentTypeId<Components::Name>());
+
         auto addIfMissing = [&](auto tag, auto value)
         {
             using T = typename decltype(tag)::type;
@@ -1579,7 +1587,7 @@ class AddPresetComponentsCommand final : public Editor::IEditorCommand
         if (const Editor::TerrainAreaPreset* area = Editor::FindTerrainAreaPreset(m_Preset))
         {
             const Editor::TerrainAreaPresetAdditions added =
-                Editor::ApplyTerrainAreaPreset(*m_World, m_Entity, *area);
+                Editor::ApplyTerrainAreaPreset(*m_World, m_Entity, *area, m_FirstTerrainEffect);
             m_AddedTerrainModifierVolume = added.AddedVolume;
             m_AddedTerrainEffectTypeId = added.AddedEffectTypeId;
             m_AddedSplineComponent = added.AddedSpline;
@@ -1756,6 +1764,10 @@ class AddPresetComponentsCommand final : public Editor::IEditorCommand
     bool m_AddedParticleEmitter = false;
     bool m_AddedParticleCollisionEvents = false;
     bool m_AddedVideoTexture = false;
+    // The name the preset replaced, or nothing when the name stayed.
+    std::optional<Components::Name> m_NameBefore;
+    // The terrain effect's bytes after the first add, which a redo puts back.
+    std::vector<uint8_t> m_FirstTerrainEffect;
 };
 
 // Map context menu add-command IDs to ComponentPreset (kCmdInspectorAddPresetBase + ordinal).
@@ -1836,14 +1848,14 @@ class ComponentPresetSearchProvider : public ISearchProvider
         if (m_Entries.empty())
             BuildEntries();
 
-        std::set<std::string> categories;
+        FlatSet<std::string> categories;
         for (const auto& entry : m_Entries)
-            categories.insert(entry.Category);
+            categories.Insert(entry.Category);
         for (const auto& entry : m_Singles)
-            categories.insert(entry.Category);
+            categories.Insert(entry.Category);
 
         std::vector<SearchDialogFilterOption> options;
-        options.reserve(categories.size() + 1);
+        options.reserve(categories.Size() + 1);
         options.push_back({"all", "All components", ""});
         for (const std::string& category : categories)
             options.push_back({category, category, "category:" + category + "\n"});
@@ -1923,16 +1935,16 @@ private:
 
         // Components a curated preset already adds shouldn't also appear as a
         // standalone single (avoids Camera/Light duplicating their presets).
-        std::unordered_set<ECS::ComponentTypeId> presetCovered;
+        FlatSet<ECS::ComponentTypeId> presetCovered;
         for (const auto& preset : ComponentPresetCatalog())
             for (ECS::ComponentTypeId id : ComponentTypeIdsForPreset(preset.Preset))
-                presetCovered.insert(id);
+                presetCovered.Insert(id);
 
         // The modifier volume is the exception: every terrain preset adds one,
         // but none of them IS one. An empty volume authored on its own — region
         // first, effects from its Add Effect picker after — is a real flow, so
         // it keeps its standalone entry instead of being deduplicated away.
-        presetCovered.erase(ECS::GetComponentTypeId<Components::TerrainModifierVolume>());
+        presetCovered.Erase(ECS::GetComponentTypeId<Components::TerrainModifierVolume>());
 
         // Any component with a default-construct factory is addable, unless the
         // inspector hides it, a preset covers it, or it is a volume-owned stack
@@ -1942,7 +1954,7 @@ private:
         // per-component chrome.
         for (ECS::ComponentTypeId typeId : ECS::ComponentFactory::RegisteredTypes())
         {
-            if (ShouldHideComponent(typeId) || presetCovered.count(typeId) != 0)
+            if (ShouldHideComponent(typeId) || presetCovered.Contains(typeId))
                 continue;
             if (Rendering::PostProcessEffectRegistry::Find(typeId) != nullptr)
                 continue;
@@ -1980,6 +1992,10 @@ InspectorPanel::InspectorPanel()
     scroll->AddClass("inspector-scrollview");
     m_Scroll = scroll.get();
     m_ContentRoot = m_Scroll->GetViewport();
+    if (m_ContentRoot)
+        m_ContentRoot->AddClass("inspector-scroll-content");
+    if (UIElement* horizontalBar = m_Scroll->GetHorizontalScrollbar())
+        horizontalBar->AddClass("inspector-scroll-horizontal-bar");
     AddChild(std::move(scroll));
 
     // Fixed (non-scrolling) bottom bar: Add Component UX lives here so dropdown popups
@@ -2463,14 +2479,16 @@ void InspectorPanel::ClearContent()
     {
         if (Audio::AudioSystem* audio = EngineCore::GetInstance().GetAudioSystem())
             audio->Stop(m_AudioPreviewHandle);
-        m_AudioPreviewHandle = Audio::INVALID_AUDIO_EMITTER_HANDLE;
+        m_AudioPreviewHandle = Audio::AudioEmitterHandle{};
     }
 
     // Clear refresh callbacks eagerly so TickSimulationRefresh cannot
     // invoke callbacks to inspector sections that are about to be destroyed.
     m_SectionRefreshCallbacks.clear();
-    // Same rule for the reload hooks: they update widgets in the tree below.
+    // Same rule for the reload hooks and the asset's frame checks: they update widgets in the tree below.
     m_AssetReloadedCallbacks.clear();
+    m_AssetFrameRefreshCallbacks.clear();
+    ++m_AssetFrameRefreshGeneration;
 
     if (!m_ContentRoot && !m_TopRoot && !m_BottomRoot)
     {
@@ -3121,7 +3139,7 @@ void InspectorPanel::WireMaterialSlotSectionDrag(InspectorSection* slotSection,
         [this, slotsContainer, modelGuid, entityForOrder](UIElement* /*reorderedRoot*/)
         {
             MaterialSlotOrderKey key{};
-            key.EntityPacked = entityForOrder.id;
+            key.Entity = entityForOrder;
             key.ModelGuid = modelGuid;
             std::vector<uint32_t> order;
             order.reserve(slotsContainer->GetChildren().size());
@@ -3625,6 +3643,7 @@ void InspectorPanel::ShowSelectedAssets(const std::vector<std::filesystem::path>
     ctx.RequestInspectorRefresh = [this]()
     { RefreshCurrentAssetInspector(); };
     ctx.AssetReloadedCallbacks = &m_AssetReloadedCallbacks;
+    ctx.FrameRefreshCallbacks = &m_AssetFrameRefreshCallbacks;
     ctx.Window = m_Window;
     ctx.EditorCtx = m_Context;
     ctx.ShowInfoCards = GetInspectorShowInfoCardsPreference();
@@ -3730,7 +3749,7 @@ void InspectorPanel::BuildComponentSectionBody(InspectorSection* section, ECS::C
             if (modelGuid.IsNull())
                 return nullptr;
             MaterialSlotOrderKey key{};
-            key.EntityPacked = entity.id;
+            key.Entity = entity;
             key.ModelGuid = modelGuid;
             std::vector<uint32_t>& vec = m_MeshRendererMaterialSlotDisplayOrder[key];
             if (vec.size() != matCount)
@@ -3759,7 +3778,7 @@ void InspectorPanel::BuildComponentSectionBody(InspectorSection* section, ECS::C
     // exactly why it cannot be hoisted above the dispatch.
     if (InspectorFn* fn = InspectorRegistry::Get().TryGetComponentInspector(typeId))
     {
-        Editor::AddPreservedComponentFieldsNotice(ctx.Parent, *ctx.World, entity, typeId,
+        Editor::AddPreservedComponentFieldsNotice(ctx.Parent, *ctx.World, entity, typeId, ctx.EditorCtx,
                                                   ctx.RequestInspectorRefresh);
         (*fn)(ctx);
         section->EnsureHasPlaceholderIfEmpty("(No properties)");
@@ -3771,7 +3790,7 @@ void InspectorPanel::BuildComponentSectionBody(InspectorSection* section, ECS::C
     }
     else
     {
-        Editor::AddPreservedComponentFieldsNotice(ctx.Parent, *ctx.World, entity, typeId,
+        Editor::AddPreservedComponentFieldsNotice(ctx.Parent, *ctx.World, entity, typeId, ctx.EditorCtx,
                                                   ctx.RequestInspectorRefresh);
         section->EnsureHasPlaceholderIfEmpty("(No inspector registered)");
     }
@@ -3816,19 +3835,41 @@ bool InspectorPanel::RebuildComponentSection(ECS::ComponentTypeId typeId)
 
     // The section header stays alive across the rebuild; re-sync its enabled dot
     // in case the change being reflected also flipped the component's flag.
-    bool currentEnabled = true;
-    if (Editor::TryGetComponentEnabled(m_World, m_Entity, typeId, currentEnabled))
-    {
-        section->SetEnabled(currentEnabled);
-        if (Editor::IsComponentEnabledMixed(m_World, m_Entities, typeId))
-            section->SetEnabledMixed();
-        section->SetEnabledToggleTooltip(Editor::ComponentEnabledToggleTooltip(m_World, m_Entity, m_Entities, typeId));
-    }
+    ShowSectionEnabledState(*section, typeId);
 
     InspectorDrag::AutoSetupDragForInspector(body);
     if (!m_CurrentSearchText.empty())
         ApplySearchFilter(m_CurrentSearchText);
     return true;
+}
+
+void InspectorPanel::ShowSectionEnabledState(InspectorSection& section, ECS::ComponentTypeId typeId)
+{
+    bool currentEnabled = true;
+    if (!Editor::TryGetComponentEnabled(m_World, m_Entity, typeId, currentEnabled))
+        return;
+    section.SetEnabled(currentEnabled);
+    if (Editor::IsComponentEnabledMixed(m_World, m_Entities, typeId))
+        section.SetEnabledMixed();
+    section.SetEnabledToggleTooltip(Editor::ComponentEnabledToggleTooltip(m_World, m_Entity, m_Entities, typeId));
+}
+
+void InspectorPanel::RequestSectionDotsRefresh()
+{
+    if (m_SectionDotsRefreshPosted)
+        return;
+    m_SectionDotsRefreshPosted = true;
+    const bool posted = PostAction([this]()
+                                   {
+        m_SectionDotsRefreshPosted = false;
+        if (!m_World || !m_Entity.IsValid() || !m_World->IsValid(m_Entity))
+            return;
+        for (const auto& [typeId, section] : m_ComponentSectionsByType)
+            if (section)
+                ShowSectionEnabledState(*section, typeId); });
+    // A dropped action never runs to clear the latch, and every later request would be ignored.
+    if (!posted)
+        m_SectionDotsRefreshPosted = false;
 }
 
 void InspectorPanel::CaptureLoadedComponentValues(
@@ -3842,7 +3883,7 @@ void InspectorPanel::CaptureLoadedComponentValues(
     const uint64_t worldId = world->GetWorldId();
     for (const ECS::ComponentTypeId typeId : componentTypeIds)
     {
-        EntityComponentStateKey key{worldId, entity.id, typeId};
+        EntityComponentStateKey key{worldId, entity, typeId};
         if (m_LoadedComponentValues.find(key) != m_LoadedComponentValues.end())
             continue;
 
@@ -3861,7 +3902,7 @@ bool InspectorPanel::TryGetLoadedComponentValues(
     outBytes.clear();
     if (!world || !entity.IsValid())
         return false;
-    const EntityComponentStateKey key{world->GetWorldId(), entity.id, componentTypeId};
+    const EntityComponentStateKey key{world->GetWorldId(), entity, componentTypeId};
     const auto it = m_LoadedComponentValues.find(key);
     if (it == m_LoadedComponentValues.end())
         return false;
@@ -3933,7 +3974,7 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
     // they actually belong to, not the entity that is about to be shown.
     const bool hadPreviousEntity = m_World && m_Entity.IsValid();
     const uint64_t previousWorldId = hadPreviousEntity ? m_World->GetWorldId() : 0;
-    const uint32_t previousEntityId = hadPreviousEntity ? m_Entity.id : ECS::kInvalidEntity;
+    const ECS::EntityHandle previousEntity = hadPreviousEntity ? m_Entity : ECS::EntityHandle{};
 
     // Close any open add-component dialog before rebuilding.
     if (m_AddComponentDialog)
@@ -3972,12 +4013,8 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
         RecordInspectorHistory(std::move(entry));
     }
 
-    // Scene entities have no Name until the user renames them. Adding an empty Name here on
-    // every single-entity selection used to trigger an archetype move + a full Hierarchy
-    // rebuild on the first click (~530ms at 100k entities). The Name is now created lazily on
-    // the first keystroke in the header field (applyHeaderNameToWorld, below), which refreshes
-    // m_LastComponentSignature so the self-inflicted structural change does not trip the change
-    // subscription into a field-resetting inspector rebuild.
+    // The name field adds Name on the first edit. Its component-set callback keeps
+    // the tracked signature current so typing does not rebuild the field.
 
     // Track the last component signature so we can rebuild only when the set changes
     // (e.g. component add/remove during undo/redo).
@@ -4004,8 +4041,17 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
             {
                 if (!m_World || e.world != m_World)
                     return;
-                if (tracked != m_Entity || e.entity != m_Entity)
+                if (tracked != m_Entity)
                     return;
+                if (e.entity != m_Entity)
+                {
+                    // A commit of another selected entity can change only the mixed state of the dots. The latch test
+                    // comes before the search, so a command over N entities searches the selection once.
+                    if (e.kind != Editor::EditorChangeNotifications::ChangeKind::Preview &&
+                        !m_SectionDotsRefreshPosted && std::ranges::find(m_Entities, e.entity) != m_Entities.end())
+                        RequestSectionDotsRefresh();
+                    return;
+                }
                 if (e.kind == Editor::EditorChangeNotifications::ChangeKind::Preview)
                     return;
 
@@ -4017,15 +4063,20 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
                 const bool signatureChanged = (current != m_LastComponentSignature);
                 m_LastComponentSignature = std::move(current);
 
-                // Rebuild for undo/redo (field values changed externally) or when the
-                // component set changes. Plain Commit from in-inspector edits is skipped:
-                // the fields already show the new value, and rebuilding would destroy
-                // double-click state on the label that triggered the commit.
+                // Rebuild for undo/redo or a change of the component set. A plain Commit does not rebuild: an Inspector
+                // edit already shows its value, and a rebuild would destroy the double-click state of its label.
                 const bool isUndoRedo = (e.kind == Editor::EditorChangeNotifications::ChangeKind::UndoRedo);
                 const bool inspectorRebuild =
                     (e.kind == Editor::EditorChangeNotifications::ChangeKind::InspectorRebuild);
                 if (!isUndoRedo && !inspectorRebuild && !signatureChanged)
                 {
+                    // A rename from outside the header, such as a preset's undo or the Hierarchy, reaches only the header.
+                    if (e.componentType == ECS::GetComponentTypeId<Name>() && m_EntityNameField)
+                        m_EntityNameField->ShowCurrentName();
+                    // An on/off switch from outside the Inspector (another panel's dot) reaches only the section's dot.
+                    if (const auto section = m_ComponentSectionsByType.find(e.componentType);
+                        section != m_ComponentSectionsByType.end() && section->second)
+                        ShowSectionEnabledState(*section->second, e.componentType);
                     // Normal Inspector commits already updated the controls;
                     // refresh only the in-place VCS decorations after dispatch.
                     this->PostAction([this]()
@@ -4088,7 +4139,7 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
     {
         for (const auto& [section, typeId] : m_SectionTypeIds)
         {
-            const EntityComponentStateKey key{previousWorldId, previousEntityId, typeId};
+            const EntityComponentStateKey key{previousWorldId, previousEntity, typeId};
             m_SectionCollapseStates[key] = section->IsCollapsed();
         }
     }
@@ -4156,91 +4207,18 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
                                          m_Context != nullptr && m_Context->UIReplayActive, this);
     }
 
-    // Entity name: editable field when single-select (always) or multi-select with a
-    // Name on the primary entity. The Name component is created lazily on the first edit
-    // (applyHeaderNameToWorld), so single-select entities are editable even before one
-    // exists. Live typing updates come through SetOnValueChanging — not SetOnValueChanged —
-    // because SetOnCommit replaces TextInput's hook and bypasses TextFieldBase::OnTextCommit
-    // (see wiring below).
     const bool isMultiEdit = m_Entities.size() > 1;
-    std::string headerText = Editor::EntityDisplayName(*m_World, entity);
-    auto* nameComponent = m_World->GetComponent<Name>(entity);
-    if (isMultiEdit)
+    if (!isMultiEdit || m_World->HasComponent<Name>(entity))
     {
-        headerText += " (+" + std::to_string(m_Entities.size() - 1) + " more)";
-    }
-
-    const bool headerNameEditable = !isMultiEdit || (nameComponent != nullptr);
-    if (headerNameEditable)
-    {
-        auto headerField = std::make_unique<TextField>();
-        headerField->AddClass("inspector-header");
-        headerField->SetValue(headerText);
-        headerField->SetFocusable(true);
+        InspectorContext nameContext{};
+        nameContext.World = m_World;
+        nameContext.Entity = entity;
+        nameContext.Entities = m_Entities;
+        nameContext.Undo = m_Undo;
+        nameContext.ChangeNotifications = m_ChangeNotifications;
+        auto headerField = std::make_unique<InspectorEntityNameField>(
+            nameContext, [this] { RefreshTrackedComponentSignature(); });
         auto* headerFieldRaw = headerField.get();
-
-        const std::string multiEditSuffix =
-            isMultiEdit ? (" (+" + std::to_string(m_Entities.size() - 1) + " more)") : std::string{};
-
-        auto sanitizeHeaderNameInput = [isMultiEdit, multiEditSuffix](std::string text) -> std::string
-        {
-            if (isMultiEdit && !multiEditSuffix.empty() && text.size() >= multiEditSuffix.size())
-            {
-                if (text.compare(text.size() - multiEditSuffix.size(), multiEditSuffix.size(), multiEditSuffix) ==
-                    0)
-                    text.resize(text.size() - multiEditSuffix.size());
-            }
-            return text;
-        };
-
-        auto applyHeaderNameToWorld = [this, entity, sanitizeHeaderNameInput](const std::string& rawName)
-        {
-            if (!m_World || !entity.IsValid() || !m_World->IsValid(entity))
-                return;
-            const std::string cleaned = sanitizeHeaderNameInput(rawName);
-            constexpr size_t kNameCapacity = 63; // Name::value is char[64]
-            auto* n = m_World->GetComponentForWrite<Name>(entity);
-            if (!n)
-            {
-                Name nm{};
-                std::memset(nm.value, 0, sizeof(nm.value));
-                std::strncpy(nm.value, cleaned.c_str(), kNameCapacity);
-                nm.value[kNameCapacity] = '\0';
-                m_World->AddComponentImmediate(entity, nm);
-                // Lazy Name-add (see ShowEntity): fold this archetype move into the tracked
-                // signature before NotifyComponentCommit fires below, so our own structural
-                // change does not trip the change subscription into rebuilding the inspector
-                // and resetting the header field mid-type.
-                RefreshTrackedComponentSignature();
-            }
-            else
-            {
-                std::strncpy(n->value, cleaned.c_str(), kNameCapacity);
-                n->value[kNameCapacity] = '\0';
-            }
-            if (m_ChangeNotifications)
-                m_ChangeNotifications->NotifyComponentCommit<Name>(m_World, entity);
-        };
-
-        // TextField routes keystrokes through SetOnValueChanging only; SetOnValueChanged runs from the
-        // inner TextInput→OnTextCommit path, which we replace below via SetOnCommit. Sync the ECS on
-        // every edit and again on blur/Enter so names persist and saves see the latest string.
-        headerField->SetOnValueChanging(
-            [applyHeaderNameToWorld](const std::string& newName)
-            { applyHeaderNameToWorld(newName); });
-        headerField->SetOnValueChanged(
-            [applyHeaderNameToWorld](const std::string& newName)
-            { applyHeaderNameToWorld(newName); });
-
-        headerFieldRaw->SetOnCommit([this, entity, headerFieldRaw, applyHeaderNameToWorld]()
-                                    {
-            if (!m_ChangeNotifications || !m_World || !entity.IsValid() || !m_World->IsValid(entity))
-                return;
-            applyHeaderNameToWorld(headerFieldRaw->GetValue());
-            Editor::EditorChangeNotifications::WorldStructureChangedEvent e{};
-            e.world = m_World;
-            e.kind = Editor::EditorChangeNotifications::ChangeKind::Commit;
-            m_ChangeNotifications->NotifyWorldStructureChanged(e); });
         headerContainer->AddChild(std::move(headerField));
         if (!isMultiEdit)
         {
@@ -4252,10 +4230,10 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
     {
         auto header = std::make_unique<Label>();
         header->AddClass("inspector-header");
-        header->SetText(headerText);
+        header->SetText(std::format("{} (+{} more)", Editor::EntityDisplayName(*m_World, entity),
+                                    m_Entities.size() - 1));
         headerContainer->AddChild(std::move(header));
     }
-
     // The badge and the selection history arrows, between the name and the toggle. The mount also sets
     // the name's override mark on the badge.
     MountHeaderTrailingSlot(*headerContainer);
@@ -4548,11 +4526,7 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
         }
         else
         {
-            sectionRaw->SetEnabled(currentEnabled);
-            if (Editor::IsComponentEnabledMixed(m_World, m_Entities, typeId))
-                sectionRaw->SetEnabledMixed();
-            sectionRaw->SetEnabledToggleTooltip(
-                Editor::ComponentEnabledToggleTooltip(m_World, entity, m_Entities, typeId));
+            ShowSectionEnabledState(*sectionRaw, typeId);
             sectionRaw->SetOnEnabledChanged([this, typeId, title, sectionRaw](bool enabled)
                                             {
                 if (!m_World || !m_Entity.IsValid() || !m_World->IsValid(m_Entity))
@@ -4866,7 +4840,7 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
                                                                                                 if (m_Undo)
                                                                                                 {
                                                                                                     auto target = InspectorDrag::MakeMultiComponentSnapshotTarget<MeshRenderer>(
-                                                                                                        m_World, m_Entity, extras, m_ChangeNotifications, "Remove Material");
+                                                                                                        m_World, m_Entity, extras, m_ChangeNotifications);
                                                                                                     clearMatEdit.emplace(m_Undo->BeginInteractiveEdit("Remove Material", std::move(target)));
                                                                                                 }
 
@@ -5075,10 +5049,10 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
                                                    int addPresetPriority = 10;
                                                    builder.AddItem("Add", 0, MenuItemFlag_None, 9,
                                                                    EditorIcons::kPlus);
-                                                   std::set<std::string> presetCategories;
+                                                   FlatSet<std::string> presetCategories;
                                                    for (const auto& presetEntry : ComponentPresetCatalog())
                                                    {
-                                                       if (presetCategories.insert(presetEntry.Category).second)
+                                                       if (presetCategories.Insert(presetEntry.Category))
                                                            builder.AddItem("Add/" + presetEntry.Category, 0,
                                                                            MenuItemFlag_None, addPresetPriority,
                                                                            CategoryIcon(presetEntry.Category));
@@ -5180,7 +5154,7 @@ void InspectorPanel::ShowEntity(World* world, EntityHandle entity, bool force, b
         // Restore the saved collapse state (else the per-component default) only
         // once the body exists: the header chevron reflects whether the section
         // has content, so restoring earlier would read an empty body.
-        const EntityComponentStateKey collapseKey{m_World->GetWorldId(), entity.id, typeId};
+        const EntityComponentStateKey collapseKey{m_World->GetWorldId(), entity, typeId};
         auto savedIt = m_SectionCollapseStates.find(collapseKey);
         if (savedIt != m_SectionCollapseStates.end())
             sectionRaw->SetCollapsed(savedIt->second);
@@ -5508,7 +5482,7 @@ void InspectorPanel::ShowScriptVariables(const std::filesystem::path& scriptPath
     // at the same Y as the entity/asset inspectors.
     // On-disk case, matching the Script Editor's tab: this header names the same file, and a
     // registry-resolved path reaches here case-folded.
-    BuildSimpleTopHeader(Editor::OnDiskFileName(scriptPath), "inspector-header-kind-script");
+    BuildSimpleTopHeader(OnDiskFileName(scriptPath), "inspector-header-kind-script");
 
     // Functions section — shown above Variables so users can jump to any method
     if (!methods.empty())
@@ -5926,30 +5900,15 @@ void InspectorPanel::AdjustValueByDrag(const std::string& varName, TextField* fi
         float floatValue = std::stof(m_DragStartValue);
         float newValue = floatValue + adjustment;
 
-        // Format with appropriate precision
-        char buffer[64];
-        if (std::abs(newValue) < 1000.0f && std::abs(newValue) > 0.01f)
-        {
-            std::snprintf(buffer, sizeof(buffer), "%.2f", newValue);
-        }
-        else
-        {
-            std::snprintf(buffer, sizeof(buffer), "%.6g", newValue);
-        }
-
-        std::string newValueStr = buffer;
-        // Remove trailing zeros after decimal point
-        if (newValueStr.find('.') != std::string::npos)
-        {
-            while (newValueStr.back() == '0' && newValueStr.size() > 1)
-            {
-                newValueStr.pop_back();
-            }
-            if (newValueStr.back() == '.')
-            {
-                newValueStr.pop_back();
-            }
-        }
+        // A magnitude between 0.01 and 1000 (both excluded) shows two decimals; any other value
+        // shows six significant digits. Both formatters trim trailing zeros.
+        constexpr float kFixedMinMagnitude = 0.01f;
+        constexpr float kFixedMaxMagnitude = 1000.0f;
+        constexpr int kFixedDecimals = 2;
+        const std::string newValueStr =
+            std::abs(newValue) < kFixedMaxMagnitude && std::abs(newValue) > kFixedMinMagnitude
+                ? FormatFixed(newValue, kFixedDecimals)
+                : FormatFloat(newValue, kDisplaySignificantDigits);
 
         field->SetValue(newValueStr);
         if (m_OnVariableEdited)
@@ -6661,8 +6620,8 @@ void InspectorPanel::ApplySearchFilter(const std::string& searchText)
     // Convert search text to lowercase for case-insensitive matching
     const std::string searchLower = ToLowerAscii(searchText);
 
-    std::unordered_map<UIElement*, bool> subtreeMatches;
-    std::unordered_set<UIElement*> directMatches;
+    FastHashMap<UIElement*, bool> subtreeMatches;
+    FastHashSet<UIElement*> directMatches;
 
     // Recursively find matches first. Visibility is applied in a second pass so
     // parents remain available when only a descendant matches.
@@ -6846,6 +6805,15 @@ void InspectorPanel::PollPendingAssetLoad()
 void InspectorPanel::TickSimulationRefresh()
 {
     PollPendingAssetLoad();
+    // A check can rebuild the asset inspector, which clears the list: run a copy, and stop once it is cleared.
+    const std::vector<std::function<void()>> assetChecks = m_AssetFrameRefreshCallbacks;
+    const uint64 generation = m_AssetFrameRefreshGeneration;
+    for (const std::function<void()>& check : assetChecks)
+    {
+        if (m_AssetFrameRefreshGeneration != generation)
+            break;
+        check();
+    }
     if (!m_World || !m_Entity.IsValid() || !m_World->IsValid(m_Entity))
         return;
 

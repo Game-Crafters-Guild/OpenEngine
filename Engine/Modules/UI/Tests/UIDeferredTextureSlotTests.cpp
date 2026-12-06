@@ -4,6 +4,7 @@
 #include "UIRgTestHarness.h"
 
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Core/PassPhase.h"
 #include "UI/Parsers/CSSParser.h"
@@ -67,6 +68,7 @@ TextureDesc MakeTargetDesc(const char* name)
 struct DeferredSlotFixture
 {
     JobSystem::WorkStealingThreadPool Pool{2};
+    FileSystem::FileReadQueue ReadQueue{Pool};
     AssetManager Assets;
     GUID Guid;
     UITesting::FixedScalePlatform Platform{1.0f};
@@ -82,7 +84,7 @@ struct DeferredSlotFixture
         std::filesystem::create_directories(root);
         const std::filesystem::path image = root / "logo.tga";
         UITesting::WriteSolidTga(image, kImageSize, kImageSize, kRed, kGreen, kBlue);
-        if (!Assets.Initialize(root, &Pool) || !Assets.GetRegistry().RegisterAsset(image))
+        if (!Assets.Initialize(root, &ReadQueue) || !Assets.GetRegistry().RegisterAsset(image))
             return false;
         Guid = Assets.GetRegistry().GetAssetGUID(image);
         if (Guid.IsNull())
@@ -134,10 +136,7 @@ void PublishSceneView(UIManager& ui, RenderGraph::RGFrame& frame)
         {
             RenderGraph::RGAttachmentOps ops{};
             ops.Load = RenderGraph::RGLoadOp::Clear;
-            ops.Clear.Color[0] = 0.0f;
-            ops.Clear.Color[1] = 1.0f;
-            ops.Clear.Color[2] = 0.0f;
-            ops.Clear.Color[3] = 1.0f;
+            ops.Clear.Color = ColorLinear(0.0f, 1.0f, 0.0f, 1.0f);
             p.AttachColor(0, scene, ops);
         },
         [](RenderGraph::RGContext&) {});

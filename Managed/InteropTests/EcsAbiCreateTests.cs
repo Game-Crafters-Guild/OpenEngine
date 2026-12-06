@@ -31,7 +31,7 @@ namespace GameEngine.ManagedInteropTests
             int before = 0;
             _ = world.TryGetEntityCount(out before);
 
-            uint id;
+            Entity id;
             try
             {
                 id = world.CreateEmptyEntity("EcsAbiCreateTests_Empty");
@@ -42,7 +42,7 @@ namespace GameEngine.ManagedInteropTests
                 throw;
             }
 
-            Assert.That(id, Is.Not.EqualTo(0u));
+            Assert.That(id.IsValid, Is.True);
 
             Assert.That(world.TryGetEntityCount(out int after), Is.True);
             Assert.That(after, Is.GreaterThan(before));

@@ -10,13 +10,13 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace GameEngine::MarkupECS
 {
 
 using Components::MarkupRegionMember;
 using Mathematics::Vector2;
+using Mathematics::WorldPosition;
 
 namespace
 {
@@ -108,8 +108,10 @@ bool IsMarkupWithShape(const ECS::World& world, ECS::EntityHandle entity)
 
 } // namespace
 
-bool MarkupFootprint::Contains(const Vector2& point) const
+bool MarkupFootprint::Contains(const WorldPosition& world) const
 {
+    const Mathematics::Vector3 offset = world - Anchor;
+    const Vector2 point(offset.x, offset.z);
     if (point.x < Min.x || point.x > Max.x || point.y < Min.y || point.y > Max.y)
         return false;
     if (IsCircle())
@@ -121,6 +123,22 @@ bool MarkupFootprint::Contains(const Vector2& point) const
     return Mathematics::PointInPolygon(point, Ring);
 }
 
+MarkupFootprint MarkupFootprint::InFrameOf(const WorldPosition& anchor) const
+{
+    MarkupFootprint moved = *this;
+    if (Anchor == anchor)
+        return moved;
+    const Mathematics::Vector3 offset = Anchor - anchor;
+    const Vector2 shift(offset.x, offset.z);
+    for (Vector2& point : moved.Ring)
+        point = point + shift;
+    moved.Center = Center + shift;
+    moved.Min = Min + shift;
+    moved.Max = Max + shift;
+    moved.Anchor = anchor;
+    return moved;
+}
+
 std::optional<MarkupFootprint> ReadMarkupFootprint(const ECS::World& world, ECS::EntityHandle entity)
 {
     if (!IsMarkupWithShape(world, entity))
@@ -128,18 +146,18 @@ std::optional<MarkupFootprint> ReadMarkupFootprint(const ECS::World& world, ECS:
     const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
     if (!transform)
         return std::nullopt;
-    const Mathematics::Matrix4x4 worldMatrix =
-        transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{});
+    const Components::WorldTransform::Frame frame = transform->ToFrame();
     std::optional<MarkupFootprint> footprint;
     if (world.GetComponent<Components::MarkupRegion>(entity))
-        footprint = RegionFootprint(world, entity, worldMatrix);
+        footprint = RegionFootprint(world, entity, frame.Matrix);
     else if (world.GetComponent<Components::MarkupVolume>(entity)->Shape == Components::MarkupVolumeShape::Sphere)
-        footprint = SphereFootprint(worldMatrix);
+        footprint = SphereFootprint(frame.Matrix);
     else
-        footprint = BoxFootprint(worldMatrix);
+        footprint = BoxFootprint(frame.Matrix);
     // A zero scale collapses the shape: it covers nothing.
     if (!footprint || (footprint->IsCircle() ? footprint->Radius <= 0.0f : footprint->Ring.size() < 3))
         return std::nullopt;
+    footprint->Anchor = frame.Anchor;
     FitBounds(*footprint);
     return footprint;
 }
@@ -150,9 +168,9 @@ MarkupFootprintKey ReadMarkupFootprintKey(const ECS::World& world, ECS::EntityHa
     const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
     if (!IsMarkupWithShape(world, entity) || !transform)
         return key;
-    const Mathematics::Matrix4x4 worldMatrix =
-        transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{});
-    std::memcpy(key.Matrix, worldMatrix.Data(), sizeof(key.Matrix));
+    const Components::WorldTransform::Frame frame = transform->ToFrame();
+    key.Anchor = frame.Anchor;
+    key.FrameMatrix = frame.Matrix;
     if (world.GetComponent<Components::MarkupRegion>(entity))
     {
         key.Shape = MarkupFootprintKey::Kind::Region;
@@ -195,7 +213,7 @@ std::optional<MarkupRegionArea> MarkupRegionArea::Read(const ECS::World& world, 
     return area;
 }
 
-bool MarkupRegionArea::Contains(const Vector2& point) const
+bool MarkupRegionArea::Contains(const WorldPosition& point) const
 {
     bool inside = m_Base.Contains(point);
     for (const Member& member : m_Members)
@@ -227,12 +245,12 @@ std::optional<std::string> CheckRegionMembers(const ECS::World& world, ECS::Enti
         if (entity == region)
             return std::string("A region cannot list itself as a member");
         if (!IsMarkupWithShape(world, entity))
-            return "Member " + std::to_string(entity.id) +
+            return "Member " + entity.ToString() +
                    " is not a mark-up with a shape; members are boxes, spheres and regions from markup_list";
         for (std::size_t j = 0; j < i; ++j)
         {
             if (members[j].Entity == entity)
-                return "Member " + std::to_string(entity.id) + " is listed twice; list each mark-up once";
+                return "Member " + entity.ToString() + " is listed twice; list each mark-up once";
         }
     }
     return std::nullopt;

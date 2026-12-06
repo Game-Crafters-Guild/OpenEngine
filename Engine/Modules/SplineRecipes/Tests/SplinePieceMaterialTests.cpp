@@ -1,6 +1,6 @@
-// The material of a spawned spline piece: the recipe's override when set and renderable, else the model's embedded
-// material. The bind needs no RenderServices and is tested here; the registration of the override needs a live
-// RenderServices (see the note at the end of this file).
+// The material of a spawned spline piece: the recipe's override when set and renderable, else none, so the
+// piece follows its model's slot. The bind needs no RenderServices and is tested here; the override's
+// registration needs a live RenderServices (see the note at the end of this file).
 
 #include <gtest/gtest.h>
 
@@ -60,16 +60,19 @@ ModelRenderResources TwoSubmeshResources(ModelAsset& model, GUID& embeddedSlot0,
     ConvertedModelMaterial slot1{};
     slot1.materialIndex = 1;
     slot1.derivedGuid = embeddedSlot1;
-    resources.materials = std::make_shared<const std::vector<ConvertedModelMaterial>>(std::vector{slot0, slot1});
+    auto state = std::make_shared<Rendering::ModelMaterialState>();
+    state->Converted = std::make_shared<const std::vector<ConvertedModelMaterial>>(std::vector{slot0, slot1});
+    state->SlotMaterials = {embeddedSlot0, embeddedSlot1};
+    state->FollowMaterials = state->SlotMaterials;
+    resources.materialState = state;
     return resources;
 }
 
 } // namespace
 
-// The regression guard for every recipe authored before the override existed: a
-// null override must reproduce the old FromModel bind EXACTLY, field for field,
-// on every submesh — not merely "some embedded material".
-TEST(SplinePieceMaterial, NullOverrideBindsExactlyWhatFromModelDid)
+// A recipe with no override places pieces with no material of their own: each piece
+// follows its model's slot for its submesh, and binds the same mesh and model as the fill.
+TEST(SplinePieceMaterial, NullOverrideLeavesThePieceFollowingItsModel)
 {
     ModelAsset model(GUID::Generate(), "kit.fbx");
     GUID embeddedSlot0, embeddedSlot1;
@@ -80,22 +83,13 @@ TEST(SplinePieceMaterial, NullOverrideBindsExactlyWhatFromModelDid)
         Components::MeshRenderer viaOverride{};
         BindPieceMaterial(viaOverride, resources, submesh, MaterialRef{});
 
-        Components::MeshRenderer viaFromModel{};
-        PopulateMeshRenderer(viaFromModel, resources, submesh, MeshMaterialFill::FromModel);
+        Components::MeshRenderer viaFill{};
+        PopulateMeshRenderer(viaFill, resources, submesh);
 
-        EXPECT_EQ(viaOverride.materialAssetGuid, viaFromModel.materialAssetGuid)
-            << "submesh " << submesh;
-        EXPECT_EQ(viaOverride.modelAssetGuid, viaFromModel.modelAssetGuid) << "submesh " << submesh;
-        EXPECT_EQ(viaOverride.meshGpuHandleId, viaFromModel.meshGpuHandleId)
-            << "submesh " << submesh;
+        EXPECT_TRUE(viaOverride.materialAssetGuid.IsNull()) << "submesh " << submesh;
+        EXPECT_EQ(viaOverride.modelAssetGuid, viaFill.modelAssetGuid) << "submesh " << submesh;
+        EXPECT_EQ(viaOverride.meshGpuHandleId, viaFill.meshGpuHandleId) << "submesh " << submesh;
     }
-
-    // ...and that the fallback is the submesh's OWN material, so the equality
-    // above is not two identically-wrong binds.
-    Components::MeshRenderer slot1{};
-    BindPieceMaterial(slot1, resources, 1, MaterialRef{});
-    EXPECT_EQ(slot1.materialAssetGuid.ToGuid(), embeddedSlot1);
-    EXPECT_NE(slot1.materialAssetGuid.ToGuid(), embeddedSlot0);
 }
 
 // A set override replaces the embedded material on EVERY submesh — the whole
@@ -136,10 +130,10 @@ TEST(SplinePieceMaterial, OverrideStillBindsMeshHandleAndModelGuid)
 }
 
 // Both controllers build fresh piece storage every rebuild, but the bind must
-// still be order-independent on a reused MeshRenderer: PreserveExplicit keeps
-// whatever the field holds, so a stale value would survive any future caller
-// that does reuse one. This pins the fallback rather than trusting callers.
-TEST(SplinePieceMaterial, ClearingTheOverrideRebindsTheEmbeddedMaterial)
+// still be order-independent on a reused MeshRenderer: a stale override would
+// survive any future caller that does reuse one. This pins the clear rather
+// than trusting callers.
+TEST(SplinePieceMaterial, ClearingTheOverrideLetsThePieceFollowItsModel)
 {
     ModelAsset model(GUID::Generate(), "kit.fbx");
     GUID embeddedSlot0, embeddedSlot1;
@@ -147,11 +141,11 @@ TEST(SplinePieceMaterial, ClearingTheOverrideRebindsTheEmbeddedMaterial)
 
     Components::MeshRenderer mr{};
     BindPieceMaterial(mr, resources, 1, MaterialRef(GUID::Generate()));
-    ASSERT_NE(mr.materialAssetGuid.ToGuid(), embeddedSlot1);
+    ASSERT_FALSE(mr.materialAssetGuid.IsNull());
 
     BindPieceMaterial(mr, resources, 1, MaterialRef{});
-    EXPECT_EQ(mr.materialAssetGuid.ToGuid(), embeddedSlot1)
-        << "a cleared override must fall back to the embedded material, not keep the old one";
+    EXPECT_TRUE(mr.materialAssetGuid.IsNull())
+        << "a cleared override must leave the piece following its model, not keep the old override";
 }
 
 // Registration note — why EnsureOverrideMaterialRegistered has no test here.

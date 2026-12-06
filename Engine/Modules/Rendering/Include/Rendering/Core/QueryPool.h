@@ -1,10 +1,7 @@
 #pragma once
 
-#include <chrono>
 #include <cstdint>
-#include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine {
@@ -62,7 +59,6 @@ namespace Rendering {
         bool Available = false;
         std::string Name;
         QueryType Type;
-        std::chrono::high_resolution_clock::time_point CpuTimestamp;
     };
 
     /// @brief Counters of one pipeline-statistics query, in Vulkan result order, over the
@@ -91,7 +87,7 @@ namespace Rendering {
      * - Automatic query pool management
      * - Frame-based query cycling
      * - CPU/GPU time correlation
-     * - Cross-platform abstraction (Vulkan, DirectX 12)
+     * - Cross-platform abstraction (Vulkan, Metal, WebGPU)
      */
     class IQueryPool {
     public:
@@ -105,18 +101,6 @@ namespace Rendering {
             uint32_t FramesInFlight = 3;
             bool EnableValidation = true;
             bool SupportsHostQueryReset = false;
-        };
-
-        /**
-         * @brief Profiling statistics
-         */
-        struct ProfilingStats {
-            double FrameTimeMs = 0.0;
-            double GpuTimeMs = 0.0;
-            uint32_t DrawCalls = 0;
-            uint32_t ComputeDispatches = 0;
-            uint64_t VerticesProcessed = 0;
-            uint64_t FragmentsProcessed = 0;
         };
 
         virtual ~IQueryPool() = default;
@@ -170,6 +154,9 @@ namespace Rendering {
          */
         static constexpr uint32_t kInvalidTimestampUnit = ~0u;
 
+        /// @brief True when timestamps can be written on `commandList`'s queue family.
+        virtual bool SupportsTimestamps(const CommandList* commandList) const = 0;
+
         /**
          * @brief Write one end of a GPU timing span
          * @param commandList Command list to record into
@@ -185,18 +172,9 @@ namespace Rendering {
          */
         virtual TimestampSemantics GetTimestampSemantics() const = 0;
 
-        /**
-         * @brief GPU ticks the work units between a span's two timestamps were
-         *        BUSY, excluding the gaps between them.
-         *
-         * A backend that can only sample at work-unit boundaries times a span
-         * as the extent from its first unit's start to its last unit's end,
-         * which folds in however long the GPU waited between those units. Where
-         * the backend can account per unit it reports the sum of the units'
-         * own spans here instead, which is the tighter bound. False when the
-         * backend has no unit accounting (PipelinePoint), leaving the caller
-         * with the plain timestamp difference.
-         */
+        /// @brief Elapsed GPU ticks between a span's two timestamps.
+        /// Returns false when either query is unavailable, mismatched, or non-monotonic
+        /// (on Vulkan, a masked delta beyond half the queue family's counter range).
         virtual bool GetTimestampSpanTicks(uint32_t beginQuery, uint32_t endQuery,
                                            uint64_t& outTicks) const = 0;
 
@@ -274,11 +252,6 @@ namespace Rendering {
          * @return true if the query executed and its counters are available
          */
         virtual bool GetPipelineStatsResult(uint32_t queryIndex, PipelineStatistics& outStatistics) const = 0;
-
-        /**
-         * @brief Get current frame profiling statistics
-         */
-        virtual const ProfilingStats& GetProfilingStats() const = 0;
 
         /**
          * @brief Get GPU timestamp period in nanoseconds

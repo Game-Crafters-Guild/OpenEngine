@@ -56,12 +56,20 @@ float ge_ShadowReceiverDrawLevel = 0.0;
 
 #ifdef HAS_SHADOWS
 
-#ifdef GE_COMPAT_PROFILE
-// Capture the geometric receiver plane before material/light control flow.
-// WebGPU requires derivatives to execute uniformly. The normal offset still
-// biases the center lookup; it does not change this geometric plane's slope.
+#if defined(GE_COMPAT_PROFILE) || defined(GE_LIT_ALONG_RAY)
+// The receiver plane, taken before control flow diverges (WebGPU needs uniform derivatives). A surface lit
+// along the view ray takes its polygon's plane: its shaded point jumps at depth edges. The normal offset
+// still biases the center lookup; it does not change this plane's slope.
 vec3 ge_shadowReceiverDx = vec3(0.0);
 vec3 ge_shadowReceiverDy = vec3(0.0);
+#endif
+
+#ifdef GE_LIT_ALONG_RAY
+// The forward adapter sets both from the surface's output before it calls GE_SampleShadow. They move only the point that
+// reads the cascades and the glass tint: first by the offset (world units, from the shaded point), then by the lift
+// (world units, positive toward the light). The defaults read at the shaded point.
+float ge_shadowReceiverLift = 0.0;
+vec3 ge_shadowReceiverOffset = vec3(0.0);
 #endif
 
 layout(set = 0, binding = 8, std140) uniform ShadowData
@@ -95,26 +103,14 @@ layout(set = 0, binding = 8, std140) uniform ShadowData
     //   x = dither basis (0 = screen space, 1 = shadow space) — ShadowDitherBasis
     //   y = authored distance fade fraction, zw = reserved (0)
     vec4 ge_shadowFilterParams;
-    // The terrain's sun-space clearance map (terrain_shadow.glsl), ShadowDataGPU terrainShadow*:
-    //   grid0: x, y = grid centre X, Z; z, w = terrain corner X, Z (render-origin relative)
-    //   grid1: x, y = terrain extent X, Z; z, w = sun horizontal direction X, Z
-    //   grid2: x = tan(elevation); y = texel (m); z, w = u of sample 0, v of line 0
-    //   grid3: x = samples per line; y = lines; z = the terrain's base height (render-origin
-    //          relative); w = metres per normalized height
-    //   source: x = map bindless index; y = height texture bindless index; z = 1 when a map is
-    //           published for this view this frame; w = map side (texels)
-    //   field: x = the lit field's bindless index (0: none, TerrainShadowMap FieldLit); y = its levels
-    //   heightSpan: x, y = the extent the height texture spans X, Z (whole tiles; grid1.xy is the
-    //               authored size, the bound of "on the terrain")
-    // Order matters more than naming: std140 lays this block out by position, matching
-    // ShadowDataGPU member for member. A mismatch here is silent garbage, not a compile error.
-    vec4 ge_terrainShadowGrid0;
-    vec4 ge_terrainShadowGrid1;
-    vec4 ge_terrainShadowGrid2;
-    vec4 ge_terrainShadowGrid3;
-    uvec4 ge_terrainShadowSource;
-    uvec4 ge_terrainShadowField;
-    vec4 ge_terrainShadowHeightSpan;
+    // The terrain's clearance map, ShadowDataGPU terrainShadow* member for member (std140 lays the block out
+    // by position: a mismatch is silent garbage). Render-origin relative.
+    vec4 ge_terrainShadowGrid0;   // x, y = grid centre X, Z; z, w = terrain corner X, Z
+    vec4 ge_terrainShadowGrid1;   // x, y = authored extent X, Z; z, w = sun horizontal X, Z
+    vec4 ge_terrainShadowGrid2;   // x = tan(elevation); y = texel (m); z, w = u of sample 0, v of line 0
+    vec4 ge_terrainShadowGrid3;   // x = samples per line; y = lines; z = the terrain's base height; w = 0
+    uvec4 ge_terrainShadowSource; // x = map, y = ground map (bindless); z = 1 when published; w = side
+    uvec4 ge_terrainShadowField;  // x = the lit field (bindless, 0: none); y = its levels
 };
 
 layout(set = 0, binding = 9) uniform sampler2DArrayShadow ge_shadowMapArray;
@@ -159,22 +155,18 @@ layout(set = 0, binding = 11) uniform sampler2DArray ge_transmittanceShadowArray
 // (base index in ge_shadowDebug.y). Declared once via the shared include.
 #include "bindless_textures.glsl"
 
-// Terrain occlusion of the directional light from the terrain's clearance map
-// (terrain_shadow.glsl): the map and the height texture are read by bindless index from
-// ShadowData, so no variant carries an extra binding. The compatibility profile has no bindless
-// array and keeps the term off.
+// The terrain's clearance map and ground map are read by bindless index from ShadowData, so no variant
+// carries an extra binding. The compatibility profile has no bindless array and keeps the term off.
 #if !defined(GE_COMPAT_PROFILE)
 vec2 GE_TerrainShadowReadClearance(vec2 gridCoord)
 {
     float side = float(ge_terrainShadowSource.w);
     return textureLod(GE_BTEX(ge_terrainShadowSource.x, GE_TS_CLAMP), (gridCoord + 0.5) / side, 0.0).rg;
 }
-float GE_TerrainShadowReadGround(float x, float z)
+float GE_TerrainShadowReadMapGround(vec2 gridCoord)
 {
-    vec2 dim = vec2(textureSize(ge_BindlessTextures[nonuniformEXT(ge_terrainShadowSource.y)], 0));
-    vec2 terrainUV = clamp((vec2(x, z) - ge_terrainShadowGrid0.zw) / ge_terrainShadowHeightSpan.xy, 0.0, 1.0);
-    return textureLod(GE_BTEX(ge_terrainShadowSource.y, GE_TS_CLAMP), (terrainUV * (dim - 1.0) + 0.5) / dim,
-                      0.0).r * ge_terrainShadowGrid3.w;
+    float side = float(ge_terrainShadowSource.w);
+    return textureLod(GE_BTEX(ge_terrainShadowSource.y, GE_TS_CLAMP), (gridCoord + 0.5) / side, 0.0).r;
 }
 #define GE_TERRAIN_SHADOW_READS_FIELD 1
 vec2 GE_TerrainShadowReadField(vec2 gridCoord, float level)
@@ -232,11 +224,6 @@ float GE_TerrainShadow(vec3 posRel, float maxPenumbraRadius)
 #include "shadow_distance_fade.glsl"
 #include "shadow_filter.glsl"
 
-// Compile-time upper bound on the runtime-variable tap count. Drivers need a
-// constant loop bound for clean SPIR-V codegen; the actual iteration count is
-// capped at runtime via `tapCount` (clamped to [8, 64] from ge_shadowPcss.y).
-const int kPcssMaxTaps = 64;
-
 // Per-pixel pseudo-random rotation for the Vogel disk. Returns (cosA, sinA).
 //
 // Interleaved gradient noise (Jimenez 2014) over a basis chosen at runtime by
@@ -281,35 +268,6 @@ int GE_PcssTapCount()
 {
     int n = int(ge_shadowPcss.y + 0.5);
     return clamp(n, 8, kPcssMaxTaps);
-}
-
-// Kernel width, in texels, from which the tap count grows past the authored one.
-const float kPcssTapRefTexels = 16.0;
-
-// Sample count scaled to how many texels the kernel actually spans.
-//
-// Once the penumbra is a fixed WORLD size, its width in texels varies hugely by
-// cascade: a fine-texel near cascade spans many texels for the same physical
-// penumbra, a coarse far cascade spans few. One global tap count therefore
-// under-samples one end (banding) and wastes work at the other. The authored
-// count (ge_shadowPcss.y) stays the dial — it is the count at
-// kPcssTapRefTexels, so raising it shifts the whole curve rather than pinning
-// a single width.
-//
-// Linear in radius, not quadratic: constant sample DENSITY over a disk would
-// need taps proportional to area, which explodes. Linear keeps the cost bounded
-// and kPcssMaxTaps bounds it absolutely.
-//
-// The authored count is the floor: a kernel narrower than kPcssTapRefTexels keeps
-// it rather than scaling down. A physical sun's penumbra is a few texels wide (a
-// 0.53 degree sun over a 2 m composition: about 4.6 texels), and scaled down that
-// kernel fell to 8 taps, too few for the per-pixel rotated disk to read as
-// anything but stipple. Taps lie in [authored, kPcssMaxTaps].
-int GE_PcssTapsForRadius(float radiusTexels)
-{
-    int authored = GE_PcssTapCount();
-    float scaled = float(authored) * radiusTexels / kPcssTapRefTexels;
-    return clamp(int(scaled + 0.5), authored, kPcssMaxTaps);
 }
 
 // MSM4 (Peters & Klein 2015) decode matrix from supplementary listing 2,
@@ -444,11 +402,6 @@ const float kPcssSearchDepthFraction = 2.0;
 // ShadowMapRenderFeature.h, which sizes the min/max pyramid for this cap.
 const float kPcssMaxPenumbraWorldAuto = 0.5;
 
-bool GE_ShadowUVInBounds(vec2 uv)
-{
-    return uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
-}
-
 // Raw shadow-map depth for PCSS's blocker search and DPCF. `rawSource` is what
 // GE_PcssRawSource returned for the cascade: under the full profile that
 // cascade's bindless-texture index (the allocator does not guarantee contiguity,
@@ -511,6 +464,33 @@ float GE_BlockerSearch(vec2 shadowUV, float refDepth, vec2 rpBias, int rawSource
 
     return (blockerCount > 0) ? blockerSum / float(blockerCount) : -1.0;
 }
+
+// Where fragment shaders have quad operations, the lanes of a pixel quad share the blocker search.
+#if defined(GE_FRAGMENT_QUAD_OPERATIONS) && defined(GE_STAGE_FRAGMENT)
+#define GE_SHADOW_SEARCH_SHARED_BY_QUAD 1
+// The fragment entry takes [[maximally_reconverges]] (adapter_forward.glsl): the quad's lanes that enter the search
+// loop together leave it together, and only then do they add what they found.
+#extension GL_EXT_maximal_reconvergence : require
+#include "shadow_quad_search.glsl"
+
+// GE_BlockerSearch shared by the quad's lanes that call it on the same cascade: at the rotation of the first of
+// them, each runs every k-th tap of its own disk, and they average what they found together. A lane alone runs
+// every tap, as GE_BlockerSearch does. When the set finds no blocker, each of its lanes gets -1 (no blocker).
+float GE_QuadBlockerSearch(int cascadeIdx, vec2 shadowUV, float refDepth, vec2 rpBias, int rawSource, vec2 screenPos,
+                           float searchRadiusTexels, int tapCount)
+{
+    ivec2 texSize = textureSize(ge_shadowMapArray, 0).xy;
+    return GE_QuadSearchAverageBlocker(GE_QuadSearchLanes(uint(cascadeIdx)),
+                                       GE_PoissonRotation(screenPos, shadowUV, vec2(texSize)), rawSource, texSize,
+                                       shadowUV, refDepth, rpBias, searchRadiusTexels, tapCount);
+}
+
+// The shared search reads the cascade's raw depth (depthSource = GE_PcssRawSource of the cascade).
+float GE_QuadSearchDepth(int depthSource, ivec2 texel)
+{
+    return GE_PcssRawDepth(depthSource, texel);
+}
+#endif
 
 // DPCF curve (Treyarch, Cold War). Pushes the occluded percentage AWAY from the
 // midpoint by how close the average occluder is, which is what produces contact
@@ -580,22 +560,9 @@ vec2 GE_PcssPyramidMinMax(vec2 shadowUV, ivec2 fullSize, int pyramidIdx, int lev
     // image is not.
     return kPcssPyramidNoBound;
 #else
-    float query = radiusTexels + kPcssPyramidQueryMargin;
-    // NaN fails every comparison, so an unguarded scan settles on level 0 — the
-    // SMALLEST footprint — and the bound stops being conservative.
-    if (isnan(query))
-        return kPcssPyramidNoBound;
-
-    int level = 0;
-    float footprint = float(1 << baseDownshift);
-    while (footprint < query && level < levelCount - 1)
-    {
-        footprint *= 2.0;
-        ++level;
-    }
-    // The level cap was hit before the footprint reached the query, so the fetch
-    // below would miss texels the filter reads.
-    if (footprint < query)
+    // No level covers the query, so the fetch below would miss texels the filter reads.
+    int level = GE_PcssPyramidLevel(radiusTexels + kPcssPyramidQueryMargin, baseDownshift, levelCount);
+    if (level < 0)
         return kPcssPyramidNoBound;
 
     int shift = baseDownshift + level;
@@ -712,7 +679,7 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
     // shadow sampler steps into a wider cascade. ge_shadowPcssCascades[i].x
     // = worldPerTexel and .y = depthSpanWorld are filled by the CPU for all
     // cascades regardless of PCSS being active. The reference is cascade 0,
-    // so cascade-0 behavior is preserved exactly for backwards compat.
+    // so cascade 0 uses the authored values with a scale of 1.
     float refDepthSpan = max(ge_shadowPcssCascades[0].y, 1e-3);
     float refWorldPerTexel = max(ge_shadowPcssCascades[0].x, 1e-6);
     float thisDepthSpan = max(ge_shadowPcssCascades[cascadeIdx].y, 1e-3);
@@ -775,7 +742,7 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         float userCapWorld = max(ge_shadowPcss.z, 0.0);
         float radiusWorld = (userCapWorld > 0.0) ? userCapWorld : kPcssMaxPenumbraWorldAuto;
         float radiusTexels = max(radiusWorld / max(worldPerTexel, 1e-6), 1.0);
-        int tapCount = GE_PcssTapsForRadius(radiusTexels);
+        int tapCount = GE_PcssTapsForRadius(radiusTexels, GE_PcssTapCount());
 
         ivec2 texSize = textureSize(ge_shadowMapArray, 0).xy;
         float occluders = 0.0;
@@ -867,7 +834,7 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         // and 2048.
         float searchDepthWorld = depthSpanWorld * kPcssSearchDepthFraction;
         float searchWorld = tanHalfAngle * searchDepthWorld;
-        int searchTaps = GE_PcssTapsForRadius(searchWorld / max(worldPerTexel, 1e-6));
+        int searchTaps = GE_PcssTapsForRadius(searchWorld / max(worldPerTexel, 1e-6), GE_PcssTapCount());
         float maxSearchTexels = kPcssSearchTexelsPerRootTap * sqrt(float(searchTaps));
         float searchTexels = clamp(searchWorld / max(worldPerTexel, 1e-6),
                                    kPcssMinSearchTexels, maxSearchTexels);
@@ -876,7 +843,7 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         // texels makes the penumbra's physical size a function of shadow-map
         // resolution, which is exactly the defect this slice removes. Tap
         // density is a real constraint too, but it is answered by scaling the
-        // TAP COUNT to the resulting texel width (GE_PcssTapsForPenumbra), not
+        // TAP COUNT to the resulting texel width (GE_PcssTapsForRadius), not
         // by shrinking the penumbra until the fixed tap budget copes.
         //
         // An explicit cap means exactly that -- min()-ing it with an internal
@@ -884,9 +851,8 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         // the class of bug the old 0.04 m cap was: a knob that did nothing.
         float userCapWorld = max(ge_shadowPcss.z, 0.0);
         float effectiveCapWorld = (userCapWorld > 0.0) ? userCapWorld : kPcssMaxPenumbraWorldAuto;
-        // The widest kernel the PCF loop below can pick, in texels and in UV.
-        float pcfCapTexels = max(effectiveCapWorld, worldPerTexel) / max(worldPerTexel, 1e-6);
-        float pcfCapUV = pcfCapTexels * texelSize;
+        // The widest kernel the PCF loop below can pick, in texels.
+        float pcfCapTexels = GE_PcssKernelCapTexels(effectiveCapWorld, worldPerTexel);
 
         // The search only sizes the kernel, and the kernel is clamped to the cap,
         // so it is bounded by the cap too. A blocker beyond the cap still entered
@@ -895,7 +861,7 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         // blockers within the cap, and every fragment stops paying for the taps
         // of the wider disk. Its taps follow the bounded width.
         searchTexels = GE_PcssBoundedSearchTexels(searchTexels, pcfCapTexels, kPcssMinSearchTexels);
-        searchTaps = GE_PcssTapsForRadius(searchTexels);
+        searchTaps = GE_PcssTapsForRadius(searchTexels, GE_PcssTapCount());
 
         // Early-outs from the min/max pyramid (ShadowMinMaxPyramid). A NEGATIVE
         // index is the "no pyramid" sentinel, and zero levels means the same
@@ -912,7 +878,9 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         // Receiver derivatives were already captured before entering any
         // per-pixel shadow branch, so classification cannot alter a neighbouring
         // fragment's receiver-plane correction.
-        bool fullyShadowed = false;
+        //
+        // shadow_pcss_probe.comp makes this same call sequence.
+        int verdict = kPcssQueryUndecided;
         int pyramidIdx = int(ge_shadowPcssPyramid[cascadeIdx].x);
         int pyramidLevels = int(ge_shadowPcssPyramid[cascadeIdx].y);
         int pyramidBaseShift = int(ge_shadowPcssPyramid[cascadeIdx].z);
@@ -921,24 +889,15 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
             ivec2 shadowSize = textureSize(ge_shadowMapArray, 0).xy;
             vec2 mmKernel = GE_PcssPyramidMinMax(shadowUV, shadowSize, pyramidIdx, pyramidLevels,
                                                  pyramidBaseShift, pcfCapTexels);
-            if (GE_PcssKernelProvesLit(mmKernel.y, refDepth, pcfCapUV, rpBias))
-            {
-                ge_lastPcssBranch = kPcssBranchEarlyOutLit;
-                return 1.0;
-            }
-
-            // Fully shadowed: everything within the widest kernel is nearer the
-            // light than any tap's own reference, so every compare returns 0 and
-            // their average is exactly 0. The L1 gradient bound covers every tap
-            // within the maximum radius, including rotated taps near the map
-            // boundary, and a tap outside the shadow map reads as fully LIT, so
-            // the verdict only holds while the whole kernel is in bounds.
-            float refConservative = refDepth + pcfCapUV * (abs(rpBias.x) + abs(rpBias.y));
-            if (GE_ShadowUVInBounds(shadowUV - vec2(pcfCapUV)) &&
-                GE_ShadowUVInBounds(shadowUV + vec2(pcfCapUV)))
-                fullyShadowed = mmKernel.x > refConservative;
+            verdict = GE_PcssQueryVerdict(mmKernel, refDepth, pcfCapTexels, kPcssPyramidQueryMargin, texelSize,
+                                          rpBias, shadowUV);
         }
-        if (fullyShadowed)
+        if (verdict == kPcssQueryLit)
+        {
+            ge_lastPcssBranch = kPcssBranchEarlyOutLit;
+            return 1.0;
+        }
+        if (verdict == kPcssQueryShadowed)
         {
             ge_lastPcssBranch = kPcssBranchEarlyOutShadowed;
             return 0.0;
@@ -947,8 +906,14 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         // Committed to the filter: the search sizes the kernel (the minimum one
         // when it finds no blocker) and the PCF loop below decides the result.
         ge_lastPcssBranch = kPcssBranchFullPath;
+#ifdef GE_SHADOW_SEARCH_SHARED_BY_QUAD
+        // Only the quad's lanes that reach this point share the search: a lane with a verdict runs none of it.
+        float avgBlocker = GE_QuadBlockerSearch(cascadeIdx, shadowUV, refDepth, rpBias, rawSource, screenPos,
+                                                searchTexels, searchTaps);
+#else
         float avgBlocker = GE_BlockerSearch(shadowUV, refDepth, rpBias, rawSource, screenPos,
                                             searchTexels, searchTaps);
+#endif
         float penumbraTexels = GE_PcssPenumbraTexels(avgBlocker, refDepth, depthSpanWorld, tanHalfAngle,
                                                      worldPerTexel, effectiveCapWorld);
 
@@ -957,7 +922,7 @@ float GE_SampleCascade(vec3 biasedPos, int cascadeIdx, vec2 screenPos,
         // Taps track the kernel's width in texels, which after the world-unit
         // cap varies by cascade for one physical penumbra. A fixed count would
         // band the fine-texel near cascade and overpay on the coarse far one.
-        int filterTaps = GE_PcssTapsForRadius(penumbraTexels);
+        int filterTaps = GE_PcssTapsForRadius(penumbraTexels, GE_PcssTapCount());
         for (int i = 0; i < kPcssMaxTaps; ++i)
         {
             if (i >= filterTaps) break;
@@ -1042,8 +1007,7 @@ vec4 GE_SampleCascadeTint(vec3 biasedPos, int cascadeIdx)
 // RENDER-ORIGIN-RELATIVE frame (Earth-scale precision): ge_shadowVP is the
 // camera-relative cascade VP, so `posWS` here must be the render-origin-relative
 // position (vPosRel), NOT the full world position. They are equal when the
-// origin is inactive, so near-origin scenes are byte-identical. The name is kept
-// for call-site stability; only the frame changed.
+// origin is inactive.
 // lightDirWS: normalized direction *toward* the light (i.e. -lightDirection).
 // screenPos: gl_FragCoord.xy for per-pixel PCF jitter.
 // Returns 1.0 (fully lit) to 0.0 (fully shadowed), with cross-cascade blending
@@ -1053,6 +1017,13 @@ layout(set = 0, binding = 48) uniform usampler2D ge_screenSpaceShadowMask;
 // Set before fragment control flow diverges; WGSL rejects derivatives inside
 // the per-light/receiver branches below.
 float ge_contactReceiverDepthFootprint = 0.0;
+#ifdef GE_LIT_ALONG_RAY
+// The depth this fragment tests at: the prepass's depth for the mask, within 2^-20; not the polygon's.
+float ge_contactReceiverDepth = 0.0;
+#define GE_CONTACT_RECEIVER_DEPTH ge_contactReceiverDepth
+#else
+#define GE_CONTACT_RECEIVER_DEPTH gl_FragCoord.z
+#endif
 #endif
 float GE_ScreenSpaceShadow(float shadow, float linearDepth, vec2 screenPos)
 {
@@ -1073,9 +1044,9 @@ float GE_ScreenSpaceShadow(float shadow, float linearDepth, vec2 screenPos)
         // whereas the lighting invocation can evaluate depth at its center.
         // Allow half a pixel of the receiver's own depth gradient as well as
         // the packed-depth error; precision alone rejects sloping receivers.
-        float tolerance = max(abs(gl_FragCoord.z) * 3.1e-5, 1e-12)
+        float tolerance = max(abs(GE_CONTACT_RECEIVER_DEPTH) * 3.1e-5, 1e-12)
                         + 0.5 * ge_contactReceiverDepthFootprint;
-        if (receiverDepth > 0.0 && abs(receiverDepth - gl_FragCoord.z) <= tolerance)
+        if (receiverDepth > 0.0 && abs(receiverDepth - GE_CONTACT_RECEIVER_DEPTH) <= tolerance)
         {
             float fade = GE_ShadowDistanceFade(linearDepth, ge_shadowParams.w, ge_shadowFilterParams.y);
             ge_lastContactShadowResult = mix(visibility, 1.0, fade);
@@ -1109,7 +1080,7 @@ float GE_SampleShadow(vec3 posWS, vec3 normalWS, float linearDepth, vec3 lightDi
     // blocker-search and pyramid branches diverge within a fragment quad.
     vec3 receiverDx = vec3(0.0);
     vec3 receiverDy = vec3(0.0);
-    #ifdef GE_COMPAT_PROFILE
+    #if defined(GE_COMPAT_PROFILE) || defined(GE_LIT_ALONG_RAY)
     receiverDx = ge_shadowReceiverDx;
     receiverDy = ge_shadowReceiverDy;
     #else
@@ -1140,12 +1111,18 @@ float GE_SampleShadow(vec3 posWS, vec3 normalWS, float linearDepth, vec3 lightDi
     return rtShadow;
 #else
 
-    int numCascades = int(ge_shadowParams.z);
-    if (numCascades <= 0)
-        return 1.0;
-
     // The PCSS kernel's radius bound, which the terrain's penumbra shares.
     float maxPenumbraWorld = ge_shadowPcss.z > 0.0 ? ge_shadowPcss.z : kPcssMaxPenumbraWorldAuto;
+
+    int numCascades = int(ge_shadowParams.z);
+    if (numCascades <= 0)
+    {
+        // Without active cascades, the terrain clearance map and contact shadows still apply.
+        float terrain = GE_TerrainShadow(posWS, maxPenumbraWorld);
+        terrain = GE_ScreenSpaceShadow(terrain, linearDepth, screenPos);
+        ge_lastShadowResult = terrain;
+        return terrain;
+    }
 
     // Beyond max shadow distance the cascades hold nothing (no cascade work; inside
     // it their term fades out over the last band, GE_ShadowDistanceFade); the
@@ -1194,6 +1171,11 @@ float GE_SampleShadow(vec3 posWS, vec3 normalWS, float linearDepth, vec3 lightDi
         }
     }
 
+#ifdef GE_LIT_ALONG_RAY
+    // A lifted receiver takes no normal offset, so the offset cannot move it back toward what it left.
+    if (ge_shadowReceiverLift > 0.0)
+        normalWS = lightDirWS;
+#endif
     float normalBias = GE_ShadowNormalBiasWorld(ge_shadowParams.y, texelWorld,
         ge_shadowPcssCascades[0].x, int(ge_shadowDebug.w + 0.5), ge_shadowPcss.x,
         dot(normalWS, lightDirWS),
@@ -1201,6 +1183,11 @@ float GE_SampleShadow(vec3 posWS, vec3 normalWS, float linearDepth, vec3 lightDi
         ge_shadowPcss.w > 0.5,
         GE_ShadowFilterFloorWorld(receiverDx, receiverDy, texelWorld));
     vec3 biasedPos = posWS + normalWS * normalBias;
+#ifdef GE_LIT_ALONG_RAY
+    // The cascades and the glass tint read at the moved and lifted point. The cascade choice, the blend weight, the
+    // fade and the terrain term keep the shaded point.
+    biasedPos = GE_ShadowLiftAlongLight(biasedPos + ge_shadowReceiverOffset, lightDirWS, ge_shadowReceiverLift);
+#endif
     float shadow = GE_SampleCascade(biasedPos, cascadeIdx, screenPos, receiverDx, receiverDy);
     if (inBlendZone)
     {

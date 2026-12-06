@@ -21,13 +21,13 @@ ECS::EntityHandle SpawnPrefab(ECS::World& world, const GUID& prefab, const Compo
 ::::tab[C#]
 
 ```csharp title="GameEngine.Scripting.ABI"
-public uint Spawn(PrefabRef prefab, in Transform at, uint parent = 0);
+public Entity Spawn(PrefabRef prefab, in Transform at, Entity parent = default);
 ```
 
 ::::
 :::::
 
-An entity system gets `EntityCommands` as a parameter of `Execute`; a `GameSystem` uses its `Commands` property. `Spawn` returns the root's id, or 0 when the prefab is not loaded. A `PrefabRef` that names no prefab throws an `ArgumentException`.
+An entity system gets `EntityCommands` as a parameter of `Execute`; a `GameSystem` uses its `Commands` property. `Spawn` returns the root, or `Entity.None` when the prefab is not loaded. A `parent` of `Entity.None`, the default, spawns the root in the world. A `PrefabRef` that names no prefab throws an `ArgumentException`. A pose `at` that holds a NaN, or a position past the float range that becomes an infinity, throws an `InvalidOperationException` and spawns nothing.
 
 :::::tabs
 ::::tab[C++]
@@ -47,8 +47,8 @@ public partial struct TrainSoldiers : IEntitySystem
     {
         if (barracks.Trained)
             return;
-        uint soldier = commands.Spawn(barracks.Soldier, gate);
-        if (soldier != 0)
+        Entity soldier = commands.Spawn(barracks.Soldier, gate);
+        if (soldier.IsValid)
             barracks.Trained = true;
     }
 }
@@ -74,7 +74,7 @@ void DespawnPrefab(ECS::World& world, ECS::EntityHandle root);
 ::::tab[C#]
 
 ```csharp title="GameEngine.Scripting.ABI"
-public void Despawn(uint root);
+public void Despawn(Entity root);
 ```
 
 ::::
@@ -111,7 +111,7 @@ public struct Barracks : IComponent
 ::::
 :::::
 
-When the prefab is not loaded, a spawn creates nothing: `Scene::SpawnPrefab` returns an invalid handle and `EntityCommands.Spawn` returns 0. The log then shows one error for that prefab, with the fix:
+When the prefab is not loaded, a spawn creates nothing: `Scene::SpawnPrefab` returns an invalid handle and `EntityCommands.Spawn` returns `Entity.None`. The log then shows one error for that prefab, with the fix:
 
 ```text title="The log line for a prefab that is not loaded"
 Prefab Soldier.prefab is not loaded. Reference it from a PrefabRef field of a component in the scene, or place an instance in the scene.

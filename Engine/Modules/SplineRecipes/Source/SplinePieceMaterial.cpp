@@ -24,7 +24,7 @@ bool EnsureOverrideMaterialRegistered(Engine::Renderer::RenderServices& renderSe
         if (!renderServices.Materials().Registry().Find(guid))
             Logger::Log::Warning(
                 "Spline recipe override material {} could not be registered - "
-                "pieces keep their embedded model material",
+                "pieces keep their model's material",
                 guid.ToString());
     }
     // Re-checked every rebuild, not cached: if a later scene load or editor
@@ -38,12 +38,9 @@ void BindPieceMaterial(Components::MeshRenderer& renderer,
                        uint32 submeshIndex,
                        const Components::MaterialRef& overrideMaterial)
 {
-    // Seeding the material ahead of the fill is what makes PreserveExplicit keep
-    // it. A null override leaves the field clear, and PreserveExplicit then fills
-    // from the embedded model material on exactly the path FromModel takes.
+    // A null override leaves the field clear, so the piece follows its model's slot.
     renderer.materialAssetGuid = overrideMaterial;
-    Engine::Renderer::PopulateMeshRenderer(renderer, resources, submeshIndex,
-                                           Engine::Renderer::MeshMaterialFill::PreserveExplicit);
+    Engine::Renderer::PopulateMeshRenderer(renderer, resources, submeshIndex);
 }
 
 } // namespace GameEngine::SplineRecipes

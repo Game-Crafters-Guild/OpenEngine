@@ -2,16 +2,21 @@
 
 #include "Core/CpuProfiler.h"
 #include "Mathematics/CubeFaces.h"
+#include "Mathematics/Vector3F64.h"
 #include "Mathematics/WorldPosition.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PageStreaming/PageLoader.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "TerrainECS/TerrainSplatComposite.h"
+#include "TerrainSurface/TerrainRuleRowWeights/SurfaceRuleBoxRowSet.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRuleEval.h"
 #include "TerrainSurface/TerrainSurfaceRuleRow.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cmath>
+#include <numbers>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -26,22 +31,38 @@ constexpr uint32 kWindowStride = PageStreaming::kPageOwnedSamples + 2u * kWindow
 constexpr uint32 kSplatTexelBytes = 4u;
 constexpr uint32 kNormalTexelBytes = 2u;
 
+// `direction` made unit length in double. A float32 unit direction is off unit length by up to 2^-24:
+// 3.6 cm at 600 km, a height error at one sample and a slope across two.
+Mathematics::Vector3F64 UnitInDouble(const Mathematics::Vector3& direction)
+{
+    [[maybe_unused]] constexpr float64 kMaxUnitError = 1e-6;
+    const Mathematics::Vector3F64 unit(direction);
+    assert(std::abs(unit.LengthSquared() - 1.0) < kMaxUnitError && "a window direction is a unit vector");
+    return unit.Normalize();
+}
+
+// The point `meters` from the origin along `unit`, a direction of unit length in double.
+Mathematics::WorldPosition PointAlong(const Mathematics::Vector3F64& unit, float64 meters)
+{
+    const Mathematics::Vector3F64 point = unit * meters;
+    return Mathematics::WorldPosition{point.X, point.Y, point.Z};
+}
+
 Mathematics::WorldPosition SurfacePoint(const PlanetSurfaceWindow& window, std::size_t index, float64 referenceRadius)
 {
-    const Mathematics::Vector3& direction = window.Directions[index];
-    const float64 radius = referenceRadius + static_cast<float64>(window.Heights[index]);
-    return Mathematics::WorldPosition{direction.x * radius, direction.y * radius, direction.z * radius};
+    return PointAlong(window.UnitDirections[index], referenceRadius + static_cast<float64>(window.Heights[index]));
 }
 
 // The surface's central-difference tangent at window sample `center` along `step` (1: a row, Stride: a
-// column): (R + h) (d+ - d-) + (h+ - h-) d, the fragment's gradient terms. Its exact
-// negation when the two sides swap.
+// column): (R + h) (d+ - d-) + (h+ - h-) d, the fragment's gradient terms, exactly negated when the two
+// sides swap. The first term subtracts two unit points in double: a float has only centimeter steps at 600 km.
 Mathematics::Vector3 CentralTangent(const PlanetSurfaceWindow& window, std::size_t center, std::size_t step,
                                     float64 referenceRadius)
 {
-    const float32 radius = static_cast<float32>(referenceRadius + static_cast<float64>(window.Heights[center]));
+    const float64 radius = referenceRadius + static_cast<float64>(window.Heights[center]);
     const float32 rise = window.Heights[center + step] - window.Heights[center - step];
-    return (window.Directions[center + step] - window.Directions[center - step]) * radius +
+    return (PointAlong(window.UnitDirections[center + step], radius) -
+            PointAlong(window.UnitDirections[center - step], radius)) +
            window.Directions[center] * rise;
 }
 
@@ -52,7 +73,7 @@ Mathematics::Vector3 CanonicalSign(const Mathematics::Vector3& tangent)
     return lead < 0.0f ? tangent * -1.0f : tangent;
 }
 
-// The rule inputs and the weights of one splat row, kPageStrideSamples texels.
+// The rule inputs of one normal-plane row.
 struct SplatRowScratch
 {
     std::vector<float32> SlopeNormalized;
@@ -61,8 +82,6 @@ struct SplatRowScratch
     std::vector<float32> LatitudeDegrees;
     // Empty when no row reads the noise.
     std::vector<Mathematics::WorldPosition> Positions;
-    // One plane of weights a rule, in rule order.
-    std::vector<float32> Weights;
 };
 
 // The buffers a fill reuses on its thread. Fills run at once on many workers, so each thread has its own.
@@ -71,12 +90,40 @@ struct FillScratch
     PlanetSurfaceWindow Window;
     std::vector<Mathematics::Vector3> WorldNormals;
     SplatRowScratch SplatRow;
+    SurfaceRuleBoxRowSet RuleBoxes; // the border box of each rule that writes a splat channel
 };
 
 FillScratch& ThreadFillScratch()
 {
     thread_local FillScratch scratch;
     return scratch;
+}
+
+// Composites each rule's row of box means (SurfaceRuleBoxRowSet::Row) on a row of splat texels, in rule
+// order, then fills each texel's remainder. A rule with an empty row has no weight above 0 on it, and
+// such a weight leaves a texel as it is, so its composite is skipped.
+void CompositeSplatRow(std::span<const Components::TerrainSurfaceRule* const> rules, const SurfaceRuleBoxRowSet& boxes,
+                       std::span<uint8> texels)
+{
+    std::array<std::span<const float32>, Components::kMaxTerrainSurfaceRules> means{};
+    bool anyMeans = false;
+    for (std::size_t rule = 0; rule < rules.size(); ++rule)
+    {
+        means[rule] = boxes.Row(rule);
+        anyMeans = anyMeans || !means[rule].empty();
+    }
+    // The texels are all zero, and the remainder of an all-zero texel is none.
+    if (!anyMeans)
+        return;
+    const std::size_t count = texels.size() / kSplatTexelBytes;
+    for (std::size_t column = 0; column < count; ++column)
+    {
+        uint8* texel = &texels[column * kSplatTexelBytes];
+        for (std::size_t rule = 0; rule < rules.size(); ++rule)
+            if (!means[rule].empty())
+                CompositeSplatTexel(texel, rules[rule]->MaterialSlot, means[rule][column], rules[rule]->Replace);
+        FillSplatRemainder(texel);
+    }
 }
 
 bool LexicographicLess(const Mathematics::Vector3& a, const Mathematics::Vector3& b)
@@ -97,6 +144,7 @@ Mathematics::Vector3 PlanetWindowNormal(const PlanetSurfaceWindow& window, uint3
                                         float64 referenceRadius)
 {
     assert(column >= 1u && row >= 1u && column + 1u < window.Stride && row + 1u < window.Stride);
+    assert(window.UnitDirections.size() == window.Directions.size() && "the window comes from FillWindow");
     const std::size_t center = static_cast<std::size_t>(row) * window.Stride + column;
     Mathematics::Vector3 first = CanonicalSign(CentralTangent(window, center, 1u, referenceRadius));
     Mathematics::Vector3 second = CanonicalSign(CentralTangent(window, center, window.Stride, referenceRadius));
@@ -146,6 +194,8 @@ bool PlanetSurfacePageProvider::FillWindow(const PageStreaming::PageAddress& add
     out.Directions.resize(out.Heights.size());
     if (!m_Heights || !m_Heights->FillPlanetWindow(address, kWindowMargin, out.Heights, out.Directions))
         return false;
+    out.UnitDirections.resize(out.Directions.size());
+    std::transform(out.Directions.begin(), out.Directions.end(), out.UnitDirections.begin(), UnitInDouble);
     for (const PageStreaming::HeightPageLayer& layer : m_Layers)
         layer.ApplyToWindow(address, kWindowMargin, out.Heights);
     return true;
@@ -194,54 +244,81 @@ bool PlanetSurfacePageProvider::FillPage(const PageStreaming::PageAddress& addre
     const uint32 splatOffset = kWindowMargin - PageStreaming::kPageApronSamples;
     static_assert(PageStreaming::kPageApronSamples <= PageStreaming::kPageBlockTexels,
                   "the splat texels lie inside the normal plane's texels");
-    std::fill(splat.begin(), splat.end(), uint8{0});
+    // The normal plane reaches this many texels past the splat's, and a splat texel's border box
+    // stays inside it. So at a level with samples 1/4 m apart or closer, a planet's border is narrower
+    // than on a planar terrain of the same spacing.
+    constexpr uint32 kBoxReach = PageStreaming::kPageBlockTexels - PageStreaming::kPageApronSamples;
+
+    // The rules that write a splat channel, in rule order.
     const std::span<const Components::TerrainSurfaceRule> rules(m_Rules.Rules, m_Rules.RuleCount);
+    std::array<const Components::TerrainSurfaceRule*, Components::kMaxTerrainSurfaceRules> splatRules{};
+    std::size_t splatRuleCount = 0;
+    for (const Components::TerrainSurfaceRule& rule : rules)
+        if (rule.MaterialSlot < kSplatTexelBytes)
+            splatRules[splatRuleCount++] = &rule;
+    std::fill(splat.begin(), splat.end(), uint8{0});
+    if (splatRuleCount == 0u)
+        return true;
+
+    // Each rule's border box mean at the splat texels, made a row at a time. The rules measure the
+    // normal-plane texels that the boxes cover: the splat texels and `radius` texels around them.
+    const uint32 radius = std::min(SurfaceRuleBorderRadius(PlanetLevelSpacingMeters(address.Level)), kBoxReach);
+    const uint32 measureFirst = splatOffset - normalOffset - radius;
+    const uint32 measureStride = kSplatStride + 2u * radius;
+    SurfaceRuleBoxRowSet& boxes = scratch.RuleBoxes;
+    boxes.Begin(splatRuleCount, measureStride, measureStride, radius, radius, radius, radius + kSplatStride - 1u, radius,
+                radius + kSplatStride - 1u);
     const TerrainRuleMeasurements measured = TerrainRuleMeasurementsOf(rules);
     SplatRowScratch& rowScratch = scratch.SplatRow;
-    for (std::vector<float32>* plane : {&rowScratch.SlopeNormalized, &rowScratch.SlopeDegrees,
-                                        &rowScratch.HeightMeters, &rowScratch.LatitudeDegrees})
-        plane->resize(kSplatStride);
-    rowScratch.Positions.resize(measured.Noise ? kSplatStride : 0u);
-    rowScratch.Weights.resize(static_cast<std::size_t>(rules.size()) * kSplatStride);
+    for (std::vector<float32>* measurement : {&rowScratch.SlopeNormalized, &rowScratch.SlopeDegrees,
+                                              &rowScratch.HeightMeters, &rowScratch.LatitudeDegrees})
+        measurement->resize(measureStride);
+    rowScratch.Positions.resize(measured.Noise ? measureStride : 0u);
     const TerrainRuleSampleRow samples{rowScratch.SlopeNormalized, rowScratch.SlopeDegrees, rowScratch.HeightMeters,
                                        rowScratch.LatitudeDegrees};
-    for (uint32 row = 0; row < kSplatStride; ++row)
+    const std::span<const Components::TerrainSurfaceRule* const> splatRuleRows(splatRules.data(), splatRuleCount);
+    for (uint32 row = measureFirst; row < measureFirst + measureStride; ++row)
     {
-        const uint32 windowRow = row + splatOffset;
-        for (uint32 column = 0; column < kSplatStride; ++column)
+        for (uint32 sample = 0; sample < measureStride; ++sample)
         {
-            const uint32 windowColumn = column + splatOffset;
-            const std::size_t index = static_cast<std::size_t>(windowRow) * kWindowStride + windowColumn;
+            const uint32 column = measureFirst + sample;
+            const std::size_t index =
+                static_cast<std::size_t>(row + normalOffset) * kWindowStride + (column + normalOffset);
             const Mathematics::WorldPosition position = SurfacePoint(window, index, m_ReferenceRadius);
-            const std::size_t normalIndex =
-                static_cast<std::size_t>(windowRow - normalOffset) * normalStride + (windowColumn - normalOffset);
-            const TerrainRuleSample sample =
-                MakePlanetRuleSample(position, worldNormals[normalIndex], m_ReferenceRadius, measured);
-            rowScratch.SlopeNormalized[column] = sample.SlopeNormalized;
-            rowScratch.SlopeDegrees[column] = sample.SlopeDegrees;
-            rowScratch.HeightMeters[column] = sample.HeightMeters;
-            rowScratch.LatitudeDegrees[column] = sample.LatitudeDegrees;
+            const TerrainRuleSample ruleSample = MakePlanetRuleSample(
+                position, worldNormals[static_cast<std::size_t>(row) * normalStride + column], m_ReferenceRadius,
+                measured);
+            rowScratch.SlopeNormalized[sample] = ruleSample.SlopeNormalized;
+            rowScratch.SlopeDegrees[sample] = ruleSample.SlopeDegrees;
+            rowScratch.HeightMeters[sample] = ruleSample.HeightMeters;
+            rowScratch.LatitudeDegrees[sample] = ruleSample.LatitudeDegrees;
             if (measured.Noise)
-                rowScratch.Positions[column] = position;
+                rowScratch.Positions[sample] = position;
         }
-        // A weight does not read the splat bytes, so each rule's row of weights comes first; the composite
-        // then makes the same calls in the same order as one texel at a time.
-        for (std::size_t ruleIndex = 0; ruleIndex < rules.size(); ++ruleIndex)
-            if (rules[ruleIndex].MaterialSlot < kSplatTexelBytes)
-                EvaluatePlanetSurfaceRuleWeightRow(
-                    rules[ruleIndex], samples, rowScratch.Positions,
-                    std::span(rowScratch.Weights).subspan(ruleIndex * kSplatStride, kSplatStride));
-        for (uint32 column = 0; column < kSplatStride; ++column)
+        for (std::size_t rule = 0; rule < splatRuleCount; ++rule)
+            EvaluatePlanetSurfaceRuleWeightRow(*splatRules[rule], samples, rowScratch.Positions,
+                                               boxes.WeightsToAdd(rule));
+        boxes.AddRow();
+        while (boxes.RowReady())
         {
-            uint8* texel = &splat[(static_cast<std::size_t>(row) * kSplatStride + column) * kSplatTexelBytes];
-            for (std::size_t ruleIndex = 0; ruleIndex < rules.size(); ++ruleIndex)
-                if (rules[ruleIndex].MaterialSlot < kSplatTexelBytes)
-                    CompositeSplatTexel(texel, rules[ruleIndex].MaterialSlot,
-                                        rowScratch.Weights[ruleIndex * kSplatStride + column],
-                                        rules[ruleIndex].Replace);
+            const std::size_t splatRow = boxes.ReadyRow() - radius;
+            boxes.TakeRow();
+            CompositeSplatRow(splatRuleRows, boxes,
+                              splat.subspan(splatRow * kSplatStride * kSplatTexelBytes, kSplatStride * kSplatTexelBytes));
         }
     }
     return true;
+}
+
+float32 PlanetSurfacePageProvider::PlanetLevelSpacingMeters(uint32 level) const
+{
+    // A face spans a quarter of a great circle on the equal-angle lattice, so its samples are evenly
+    // spaced in angle: every page of a level has the same spacing, and so the same border box.
+    const std::span<const PageStreaming::PageStoreLevel> levels = m_Heights->Levels();
+    if (level >= levels.size() || levels[level].SamplesX < 2u)
+        return 0.0f;
+    const float64 quarterArc = 0.5 * std::numbers::pi * m_ReferenceRadius;
+    return static_cast<float32>(quarterArc / static_cast<float64>(levels[level].SamplesX - 1u));
 }
 
 } // namespace GameEngine::TerrainECS

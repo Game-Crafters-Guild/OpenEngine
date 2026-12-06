@@ -53,6 +53,9 @@ class AutoExposureNode final : public IRenderPipelineNode
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void Declare(RenderPipelineInstance& instance, const PipelineDeclareContext& ctx) override;
     void DeclareForView(ViewDeclare& d) override;
+    // Asks for the resolve pipeline, and the histogram pipeline under the picture meter, for a view
+    // with auto exposure active.
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
     void LoadShaders(IDevice* device);
@@ -82,12 +85,12 @@ class AutoExposureNode final : public IRenderPipelineNode
     // auto_exposure_histogram.comp — HDR colour + view depth -> geometry and sky histograms
     ComputePipelineId m_HistogramPipelineId{};
     std::unique_ptr<ShaderMeta> m_HistogramMeta;
-    DescriptorSetLayoutDesc m_HistogramSet0Layout{};
+    ::GameEngine::Rendering::DescriptorSetDesc m_HistogramSet0Desc{};
 
     // auto_exposure_resolve.comp — histograms -> metered, adapted exposure (single thread)
     ComputePipelineId m_ResolvePipelineId{};
     std::unique_ptr<ShaderMeta> m_ResolveMeta;
-    DescriptorSetLayoutDesc m_ResolveSet0Layout{};
+    ::GameEngine::Rendering::DescriptorSetDesc m_ResolveSet0Desc{};
 
     SamplerHandle m_Sampler{}; // linear-clamp for the HDR luminance taps
 };

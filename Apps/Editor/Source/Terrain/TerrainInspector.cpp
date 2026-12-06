@@ -16,7 +16,6 @@
 #include "Mathematics/Angle.h"
 #include "Mathematics/Interpolation.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h" // kPageStoreMaxSamplesPerAxis
-#include "Terrain/TerrainBrushTool.h"
 #include "Terrain/TerrainBaseSourceSection.h"
 #include "Terrain/Planet/PlanetEditsNotice.h"
 #include "Terrain/TerrainDrawnNotice.h"
@@ -28,6 +27,7 @@
 #include "Terrain/TerrainMaterialRecord.h" // kMaxTerrainMaterials — the slot ID domain
 #include "Terrain/TerrainRoleMaterials.h"
 #include "Terrain/TerrainRule/TerrainRuleConditionVocabulary.h"
+#include "Terrain/TerrainTypes.h"
 #include "TerrainECS/Planet/PlanetPageRequester.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassAlpha.h"
 #include "TerrainGrass/GrassPlacementModel.h"      // the fit the Range row reports
@@ -37,6 +37,9 @@
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainSizingPlan.h"
+#include "Types/ColorUtils.h"
+#include "Types/FormatNumber.h"
+#include "Types/ParseNumber.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
@@ -54,11 +57,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
+#include <format>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -104,12 +108,13 @@ float ClampTerrainSide(float metres, float samplesPerMeter)
     return std::clamp(metres, 1.0f, TerrainECS::MaxTerrainExtentMetres(samplesPerMeter));
 }
 
-// A planar terrain's density, in samples per metre: at least 0.01, and at most what its longer
-// side allows (TerrainECS::MaxTerrainSamplesPerMeter), the same limit seen from the other input.
+// A planar terrain's density, in samples per meter: at least Terrain::kMinSamplesPerMeter, and at
+// most what its longer side allows (TerrainECS::MaxTerrainSamplesPerMeter).
 float ClampTerrainDensity(float samplesPerMeter, const Components::Terrain& terrain)
 {
     const float densest = TerrainECS::MaxTerrainSamplesPerMeter(terrain.SizeX, terrain.SizeZ);
-    return std::clamp(samplesPerMeter, 0.01f, std::max(0.01f, densest));
+    return std::min(Terrain::ClampSamplesPerMeter(samplesPerMeter),
+                    std::max(Terrain::kMinSamplesPerMeter, densest));
 }
 
 // A scene file can hold a planar size the rows below never set. The notice says that the terrain
@@ -176,16 +181,6 @@ static void AddGrassTextureField(UIElement* parent,
         tooltip);
 
     InspectorUI::AddTextureSlotPreview(parent, guid, commit);
-}
-
-static std::string FormatGrassColor(uint32_t argb)
-{
-    char buf[16];
-    std::snprintf(buf, sizeof(buf), "#%02X%02X%02X",
-                  static_cast<unsigned>((argb >> 16) & 0xFFu),
-                  static_cast<unsigned>((argb >> 8) & 0xFFu),
-                  static_cast<unsigned>(argb & 0xFFu));
-    return buf;
 }
 
 // Colour chip. The cursor is left to the caller: a swatch that opens a picker sets Pointer,
@@ -261,7 +256,7 @@ static void AddGrassColorSwatch(UIElement* field,
     const uint32_t initialArgb = GetGrassColor(*comp, slot);
     StyleColorSwatch(swatchRaw, initialArgb);
     swatchRaw->Style().Set(Style::Cursor, CursorStyle::Pointer);
-    swatchRaw->SetTooltip(std::string(name) + " " + FormatGrassColor(initialArgb));
+    swatchRaw->SetTooltip(std::string(name) + " " + ColorUtils::FormatHexColor(initialArgb, ColorUtils::HexColorForm::Rgb));
     groupRaw->AddChild(std::move(swatch));
 
     auto label = std::make_unique<Label>();
@@ -300,7 +295,7 @@ static void AddGrassColorSwatch(UIElement* field,
                 Editor::PreviewComponentUpdate(w, e, n, updated);
             const uint32_t newColor = GetGrassColor(updated, slot);
             StyleColorSwatch(swatchRaw, newColor);
-            swatchRaw->SetTooltip(label + " " + FormatGrassColor(newColor));
+            swatchRaw->SetTooltip(label + " " + ColorUtils::FormatHexColor(newColor, ColorUtils::HexColorForm::Rgb));
             if (commit && onCommitted)
                 onCommitted();
         };
@@ -467,13 +462,13 @@ static void AddHeightRangeRow(UIElement* parent, const InspectorContext& ctx, co
     const TerrainECS::TerrainHeightRangeMeters range =
         terrainService->GetHeightRangeMeters(terrain, TerrainECS::ResolveGeneratedNoiseRelief(*ctx.World));
 
-    UIElement* row = InspectorUI::AddRow(parent);
-    InspectorUI::AddLabel(row, "Height Range",
-                          "The heights this terrain spans, in meters above its base, from its source and "
-                          "the heights loaded so far. Height rules are authored in this unit.");
-    UIElement* field = InspectorUI::AddFieldContainer(row);
-    field->AddClass("inspector-field-readout");
-    Label* shown = InspectorUI::AddTextBlock(field, Editor::TerrainRuleVocabulary::FormatHeightRange({range.Min, range.Max}));
+    Label* shown = InspectorUI::AddReadoutRow(
+        parent, "Height Range",
+        "The lowest and highest ground of the whole terrain with its modifier volumes and sculpting, in meters above "
+        "the terrain's World Position, read on a grid of the terrain's samples. A peak or a pit narrower than the "
+        "grid's spacing can be missed. The parts of the terrain that load as the camera moves do not change it. "
+        "Height conditions in the surface rules use these meters.",
+        Editor::TerrainRuleVocabulary::FormatHeightRange({range.Min, range.Max}), nullptr);
     if (shown && ctx.FrameRefreshCallbacks)
         ctx.FrameRefreshCallbacks->push_back(
             [shown, terrainService, world = ctx.World, entity = ctx.Entity, shownRange = range]() mutable
@@ -493,7 +488,7 @@ static void AddFallbackTintRow(UIElement* parent, uint32_t layer, const std::str
     UIElement* row = InspectorUI::AddRow(parent);
     row->SetId(id);
     InspectorUI::AddLabel(row, "Unbound",
-             "No texture bound: the surface shades this layer with a built-in colour plus "
+             "No texture bound: the surface shades this layer with a built-in color plus "
              "procedural variation.");
     UIElement* field = InspectorUI::AddFieldContainer(row);
     field->Style()
@@ -549,10 +544,10 @@ static void WireRoleMaterialPicker(Dropdown* picker, uint32_t role, const Inspec
             // A bind option's value is the slot it binds; a create has to allocate one, which a
             // library holding all 256 cannot do.
             const bool create = value == Roles::kCreateMaterialOptionValue;
-            const uint32_t requested = create ? library->NextFreeSlotId()
-                                              : static_cast<uint32_t>(std::stoi(value));
-            if (requested >= Terrain::kMaxTerrainMaterials)
+            const std::optional<uint64_t> parsed = create ? library->NextFreeSlotId() : ParseUnsigned(value);
+            if (!parsed || *parsed >= Terrain::kMaxTerrainMaterials)
                 return;
+            const auto requested = static_cast<uint32_t>(*parsed);
 
             if (undo)
                 undo->BeginCompound(create ? "Create Terrain Material" : "Bind Terrain Material");
@@ -576,13 +571,7 @@ static void WireRoleMaterialPicker(Dropdown* picker, uint32_t role, const Inspec
             if (undo)
                 undo->EndCompound();
 
-            // Creating a material is an act of intent to paint with it, so the channel it lands on
-            // becomes the brush's channel — R3's "added to the terrain for QoL" half.
-            if (create)
-                Editor::SceneTools::TerrainBrushTool::SetPaintLayer(role);
-
-            // Every row's option list is the library, and the Paint Channel picker names channels
-            // by the material bound to them, so a create or a re-bind leaves both stale.
+            // Every row's option list is the library, so a create or a re-bind leaves it stale.
             if (requestRefresh)
                 requestRefresh();
         });
@@ -722,36 +711,6 @@ static void AddCreateLibraryRow(UIElement* content, const InspectorContext& ctx)
     field->AddChild(std::move(button));
 }
 
-// Which channel the terrain brush paints into, named by the material bound to it rather than by a
-// bare index. This is the only writer of the brush's paint channel: without it the brush painted
-// channel 2 forever, whatever the picker showed.
-static void AddPaintChannelRow(UIElement* content,
-                               const Components::Terrain& terrain,
-                               const TerrainMaterialLibraryAsset* library)
-{
-    namespace Roles = Editor::TerrainRoleMaterials;
-    using namespace InspectorDrag;
-    if (!content)
-        return;
-
-    const uint32_t current = Editor::SceneTools::TerrainBrushTool::GetPaintLayer();
-    Dropdown* picker = InspectorUI::AddDropdownRow(
-        content, "Paint Channel", Roles::BuildRoleOptions(terrain, library),
-        static_cast<int>(std::min(current, TerrainLayers::kCount - 1u)),
-        "Which channel the terrain brush paints into, and so which material a paint stroke "
-        "reveals. Shared by every scene view.");
-    if (!picker)
-        return;
-    picker->SetId("terrain-paint-channel");
-
-    picker->SetOnValueChanged(
-        [](const std::string& value)
-        {
-            Editor::SceneTools::TerrainBrushTool::SetPaintLayer(
-                static_cast<uint32_t>(std::stoi(value)));
-        });
-}
-
 static void AddMaterialLayersSection(const InspectorContext& ctx, const Components::Terrain& terrain)
 {
     using namespace InspectorDrag;
@@ -767,7 +726,7 @@ static void AddMaterialLayersSection(const InspectorContext& ctx, const Componen
         ctx.ChangeNotifications, ctx.Undo, "Change Terrain Base Tiling",
         [](Components::Terrain& u, float v) { u.MaterialTiling = std::max(v, 0.01f); },
         10.0f,
-        "World-space size of one texture repeat, in metres — larger = bigger features. Every "
+        "World-space size of one texture repeat, in meters — larger = bigger features. Every "
         "material scales from this: a material's own Tiling multiplies its repeat rate, so "
         "Tiling 2 repeats twice as often and halves the feature size.",
         {}, 0.01f, 1000.0f);
@@ -808,7 +767,6 @@ static void AddMaterialLayersSection(const InspectorContext& ctx, const Componen
     if (terrain.MaterialLibraryGuid.IsNull())
         AddCreateLibraryRow(content, ctx);
     Editor::TerrainRoleMaterials::AddOpenLibraryRow(content, library, ctx.PingAsset);
-    AddPaintChannelRow(content, terrain, library);
 
     // One statement for the whole section, not one per channel: every channel says the same thing
     // about the same library, and the button above is the action it names.
@@ -914,9 +872,10 @@ void RegisterTerrainInspector()
             domainDD->SetOnValueChanged(
                 [w, e, n, requestRefresh = ctx.RequestInspectorRefresh, invalidateMorphRanges](const std::string& value) {
                     auto* comp = w->GetComponent<Components::Terrain>(e);
-                    if (!comp) return;
+                    const std::optional<int64_t> domain = ParseInt(value);
+                    if (!comp || !domain) return;
                     Components::Terrain updated = *comp;
-                    const bool nowSpherical = std::stoi(value) == 1;
+                    const bool nowSpherical = *domain == 1;
                     updated.Domain = nowSpherical ? Components::TerrainDomain::Spherical
                                                   : Components::TerrainDomain::Planar;
                     Editor::CommitComponentUpdate(w, e, n, updated);
@@ -976,7 +935,7 @@ void RegisterTerrainInspector()
                     if (refreshIfRefused)
                         refreshIfRefused();
                 },
-                kNoDefault, "World-space width of the heightmap terrain (metres). Planar only.");
+                kNoDefault, "World-space width of the heightmap terrain (meters). Planar only.");
 
             AddFloatRowWithDrag(settings, "Size Z", terrain->SizeZ,
                 [w, e, n](float v) {
@@ -996,7 +955,7 @@ void RegisterTerrainInspector()
                     if (refreshIfRefused)
                         refreshIfRefused();
                 },
-                kNoDefault, "World-space depth of the heightmap terrain (metres). Planar only.");
+                kNoDefault, "World-space depth of the heightmap terrain (meters). Planar only.");
 
             AddFloatRowWithDrag(settings, "Height Scale", terrain->HeightScale,
                 [w, e, n](float v) {
@@ -1015,34 +974,54 @@ void RegisterTerrainInspector()
                     invalidateMorphRanges(updated);
                 },
                 kNoDefault,
-                "Vertical scale of the heightmap (metres). Planar only — a planet's relief comes "
+                "Vertical scale of the heightmap (meters). Planar only — a planet's relief comes "
                 "from the Planet fields.");
 
             // A flat Function base has no heights to span: the service reports its nominal band.
             if (!IsFlatFunctionBase(*terrain))
                 AddHeightRangeRow(settings, ctx, *terrain);
 
-            AddFloatRowWithDrag(settings, "Samples Per Meter", terrain->SamplesPerMeter,
-                [w, e, n](float v) {
-                    auto* comp = w->GetComponent<Components::Terrain>(e);
-                    if (!comp) return;
-                    Components::Terrain updated = *comp;
-                    updated.SamplesPerMeter = ClampTerrainDensity(v, updated);
+            const bool belowMinDensity =
+                sizeError.empty() && terrain->SamplesPerMeter < Terrain::kMinSamplesPerMeter;
+            const std::string minimumDensityText = FormatFloat(Terrain::kMinSamplesPerMeter);
+            const std::string densityTooltip = std::format(
+                "Heightmap resolution in samples per meter (minimum {}). Planar only — a planet "
+                "refines procedurally from Planet Radius.",
+                minimumDensityText);
+            const std::function<void()> refreshOnDensityCommit =
+                (!sizeError.empty() || belowMinDensity) ? ctx.RequestInspectorRefresh : std::function<void()>{};
+            auto samplesPerMeterField = std::make_shared<FloatField*>(nullptr);
+            *samplesPerMeterField = AddFloatRowWithDrag(settings, "Samples Per Meter", terrain->SamplesPerMeter,
+                [w, e, n](float value) {
+                    auto* component = w->GetComponent<Components::Terrain>(e);
+                    if (!component) return;
+                    Components::Terrain updated = *component;
+                    updated.SamplesPerMeter = ClampTerrainDensity(value, updated);
                     Editor::PreviewComponentUpdate(w, e, n, updated);
                 },
-                [w, e, n, invalidateMorphRanges, refreshIfRefused](float v) {
-                    auto* comp = w->GetComponent<Components::Terrain>(e);
-                    if (!comp) return;
-                    Components::Terrain updated = *comp;
-                    updated.SamplesPerMeter = ClampTerrainDensity(v, updated);
+                [w, e, n, invalidateMorphRanges, refreshOnDensityCommit, samplesPerMeterField](float value) {
+                    auto* component = w->GetComponent<Components::Terrain>(e);
+                    if (!component) return;
+                    Components::Terrain updated = *component;
+                    updated.SamplesPerMeter = ClampTerrainDensity(value, updated);
+                    if (*samplesPerMeterField && updated.SamplesPerMeter != value)
+                        (*samplesPerMeterField)->SetValueWithoutNotify(updated.SamplesPerMeter);
                     Editor::CommitComponentUpdate(w, e, n, updated);
                     invalidateMorphRanges(updated);
-                    if (refreshIfRefused)
-                        refreshIfRefused();
+                    if (refreshOnDensityCommit)
+                        refreshOnDensityCommit();
                 },
                 kNoDefault,
-                "Heightmap resolution (samples per metre). Planar only — a planet refines "
-                "procedurally from Planet Radius.");
+                densityTooltip.c_str(),
+                Terrain::kMinSamplesPerMeter);
+            (*samplesPerMeterField)->SetValueRange(Terrain::kMinSamplesPerMeter, std::numeric_limits<float>::infinity());
+            if (belowMinDensity)
+            {
+                InspectorUI::AddNotice(
+                    settings,
+                    std::format("Samples Per Meter below {0} builds at the {0} minimum.", minimumDensityText),
+                    EditorUI::InspectorNotice::Kind::Information);
+            }
 
             AddFloatRowWithDrag(settings, "Streaming Radius", terrain->StreamingRadius,
                 [w, e, n](float v) {
@@ -1059,7 +1038,7 @@ void RegisterTerrainInspector()
                     updated.StreamingRadius = std::max(0.0f, v);
                     Editor::CommitComponentUpdate(w, e, n, updated);
                 },
-                kNoDefault, "Tile streaming radius, metres (0 = auto from LOD ranges). Planar only.");
+                kNoDefault, "Tile streaming radius, meters (0 = auto from LOD ranges). Planar only.");
 
             // What the three rows above actually bought. Rendered here, at the rows that decide
             // it, because a summary elsewhere in the panel is hundreds of pixels from the drag.
@@ -1099,7 +1078,7 @@ void RegisterTerrainInspector()
                         Editor::CommitComponentUpdate(w, e, n, updated);
                     },
                     kNoDefault,
-                    "World Y of the water surface, metres. Seabed more than a couple of metres "
+                    "World Y of the water surface, meters. Seabed more than a couple of meters "
                     "below it is treated as hidden; the shoreline keeps full detail.");
             }
         }
@@ -1148,9 +1127,9 @@ void RegisterTerrainInspector()
             heightLayer->SetId("terrain-height-layer");
             heightLayer->SetClearable(false);
             heightLayer->SetEnabled(false);
-            Editor::AddPlanetSculptRefusalNotice(settings, e.id,
+            Editor::AddPlanetSculptRefusalNotice(settings, e,
                                                  TerrainECS::PlanetFaceSamples(terrain->PlanetRadius, texel), texel);
-            Editor::AddPlanetSurfaceFitNotice(settings, e.id, ctx.FrameRefreshCallbacks);
+            Editor::AddPlanetSurfaceFitNotice(settings, e, ctx.FrameRefreshCallbacks);
         }
 
         // ---- Material Layers ----
@@ -1196,13 +1175,14 @@ void RegisterTerrainInspector()
             auto* debugDD = InspectorUI::AddDropdownRow(advanced, "Debug View", kDebugViewOptions, debugIdx,
                 "Facets tints each CBT triangle by its slot so the live triangulation "
                 "(density, splits) reads on the surface. Atlas slots tints each pixel by the "
-                "atlas slot its splat/normal taps resolve to, grey outside the resident window; "
+                "atlas slot its splat/normal taps resolve to, gray outside the resident window; "
                 "it shades normally on terrain that is not atlas-backed. Off = normal shading.");
             debugDD->SetOnValueChanged([w, e, n](const std::string& value) {
                 auto* comp = w->GetComponent<Components::Terrain>(e);
-                if (!comp) return;
+                const std::optional<int64_t> view = ParseInt(value);
+                if (!comp || !view) return;
                 Components::Terrain updated = *comp;
-                updated.DebugView = static_cast<Components::TerrainDebugView>(std::stoi(value));
+                updated.DebugView = static_cast<Components::TerrainDebugView>(*view);
                 Editor::CommitComponentUpdate(w, e, n, updated);
             });
         }
@@ -1217,21 +1197,15 @@ void RegisterTerrainInspector()
             Editor::kRenderLayersNothingTooltip);
 
         AddToggleRow(rendering, "Cast Shadows", terrain->CastShadows,
-            [w, e, n](bool v) {
-                auto* comp = w->GetComponent<Components::Terrain>(e);
-                if (!comp) return;
-                Components::Terrain updated = *comp;
-                updated.CastShadows = v;
-                Editor::CommitComponentUpdate(w, e, n, updated);
+            [w, e, n, undo](bool enabled) {
+                CommitComponentWithUndo<Components::Terrain>(w, e, n, undo, "Change Terrain Cast Shadows",
+                    [enabled](Components::Terrain& updated) { updated.CastShadows = enabled; });
             });
 
         AddToggleRow(rendering, "Receive Shadows", terrain->ReceiveShadows,
-            [w, e, n](bool v) {
-                auto* comp = w->GetComponent<Components::Terrain>(e);
-                if (!comp) return;
-                Components::Terrain updated = *comp;
-                updated.ReceiveShadows = v;
-                Editor::CommitComponentUpdate(w, e, n, updated);
+            [w, e, n, undo](bool enabled) {
+                CommitComponentWithUndo<Components::Terrain>(w, e, n, undo, "Change Terrain Receive Shadows",
+                    [enabled](Components::Terrain& updated) { updated.ReceiveShadows = enabled; });
             });
 
         // Physics collision is controlled by adding a HeightFieldColliderShape
@@ -1254,7 +1228,7 @@ void RegisterTerrainInspector()
             InspectorUI::AddLine(ctx.Parent, "(TerrainPlanetRelief missing)");
             return;
         }
-        Editor::AddPlanetEditsNotice(ctx.Parent, ctx.Entity.id);
+        Editor::AddPlanetEditsNotice(ctx.Parent, ctx.Entity);
 
         ECS::World* w = ctx.World;
         ECS::EntityHandle e = ctx.Entity;
@@ -1265,7 +1239,7 @@ void RegisterTerrainInspector()
         AddComponentFloatRowWithDrag<Components::TerrainPlanetRelief>(
             ctx.Parent, "Amplitude (m)", relief->Amplitude, w, e, n,
             [](Components::TerrainPlanetRelief& u, float v) { u.Amplitude = std::max(0.0f, v); },
-            "How tall the planet's base hills and valleys are, in metres. Around 1/40 of the "
+            "How tall the planet's base hills and valleys are, in meters. Around 1/40 of the "
             "radius reads well from orbit.",
             {}, 0.0f, 5000.0f);
 
@@ -1506,9 +1480,9 @@ void RegisterTerrainInspector()
             },
             "How many different greens the field is: hue spread between whole tufts, where 1 is a "
             "30-degree swing either way, with blades inside a tuft breaking up against each other "
-            "at a fixed share of the same amount. Reach for it when a field reads as one colour "
+            "at a fixed share of the same amount. Reach for it when a field reads as one color "
             "lit unevenly rather than as many plants. It costs almost no brightness, so its only "
-            "ceiling is how much spread still reads as ONE plant: far enough up, neighbouring "
+            "ceiling is how much spread still reads as ONE plant: far enough up, neighboring "
             "blades read as two species mixed rather than one sward", {}, 0.0f, 1.0f);
 
         // One two-thumb slider for the fade: the low thumb is Root Fade Start, the high thumb is
@@ -1534,11 +1508,6 @@ void RegisterTerrainInspector()
                 fieldContainer->AddChild(std::move(owned));
                 return label;
             };
-            auto formatFade = [](float v) {
-                char buf[16];
-                std::snprintf(buf, sizeof(buf), "%.2f", v);
-                return std::string(buf);
-            };
 
             Label* startLabel = makeValueLabel();
             auto sliderOwned = std::make_unique<Slider>();
@@ -1550,7 +1519,7 @@ void RegisterTerrainInspector()
             fieldContainer->AddChild(std::move(sliderOwned));
             Label* endLabel = makeValueLabel();
 
-            auto applyFade = [w, e, n, fade, startLabel, endLabel, formatFade](bool commit)
+            auto applyFade = [w, e, n, fade, startLabel, endLabel](bool commit)
             {
                 auto* comp = w->GetComponent<Components::TerrainGrass>(e);
                 if (!comp)
@@ -1563,8 +1532,8 @@ void RegisterTerrainInspector()
                     fade->GetValue(), updated.RootFadeStart + Components::kMinTerrainGrassRootFadeSpan,
                     1.0f);
                 TerrainGrass::ReconcileTerrainGrassPreset(updated);
-                startLabel->SetText(formatFade(updated.RootFadeStart));
-                endLabel->SetText(formatFade(updated.RootFadeEnd));
+                startLabel->SetText(FormatFixed(updated.RootFadeStart, 2));
+                endLabel->SetText(FormatFixed(updated.RootFadeEnd, 2));
                 if (commit)
                     Editor::CommitComponentUpdate(w, e, n, updated);
                 else
@@ -1572,8 +1541,8 @@ void RegisterTerrainInspector()
             };
             fade->SetRangeMode(true);
             fade->SetRangeValues(grass->RootFadeStart, grass->RootFadeEnd);
-            startLabel->SetText(formatFade(grass->RootFadeStart));
-            endLabel->SetText(formatFade(grass->RootFadeEnd));
+            startLabel->SetText(FormatFixed(grass->RootFadeStart, 2));
+            endLabel->SetText(FormatFixed(grass->RootFadeEnd, 2));
             // Install the change callbacks only after the range is seeded, so the seeding
             // notification cannot commit an undo entry every time the panel rebuilds.
             fade->SetOnValueChanging([applyFade](const float&) { applyFade(false); });
@@ -1657,10 +1626,11 @@ void RegisterTerrainInspector()
                 selectedIdx, modeTooltip.c_str());
             modeDD->SetOnValueChanged([w, e, n](const std::string& value) {
                 auto* comp = w->GetComponent<Components::TerrainGrass>(e);
-                if (!comp)
+                const std::optional<int64_t> mode = ParseInt(value);
+                if (!comp || !mode)
                     return;
                 Components::TerrainGrass updated = *comp;
-                updated.RenderMode = std::stoi(value) == 1
+                updated.RenderMode = *mode == 1
                     ? Components::TerrainGrassRenderMode::Blend
                     : Components::TerrainGrassRenderMode::Dither;
                 Editor::CommitComponentUpdate(w, e, n, updated);
@@ -1761,10 +1731,11 @@ void RegisterTerrainInspector()
                 "Terrain material layer used to spawn procedural grass");
             grassLayerDD->SetOnValueChanged([w, e, n](const std::string& value) {
                 auto* comp = w->GetComponent<Components::TerrainGrass>(e);
-                if (!comp) return;
+                const std::optional<int64_t> layer = ParseInt(value);
+                if (!comp || !layer) return;
                 Components::TerrainGrass updated = *comp;
                 updated.LayerIndex = static_cast<uint32>(
-                    std::clamp(std::stoi(value), 0, static_cast<int>(TerrainLayers::kCount) - 1));
+                    std::clamp<int64_t>(*layer, 0, static_cast<int64_t>(TerrainLayers::kCount) - 1));
                 Editor::CommitComponentUpdate(w, e, n, updated);
             });
         }

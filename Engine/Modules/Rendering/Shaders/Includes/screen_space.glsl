@@ -1,8 +1,7 @@
-// Shared screen-space helpers: the opaque scene-depth sampler, the reverse-Z eye depth and world
-// position from a raw depth, and a screen-UV->texel clamp. Used by the StandardPBR transmission lobe
-// and the ocean surface refraction, so the depth-guard math lives in one place.
+// Screen-space helpers of the StandardPBR transmission lobe and the ocean refraction: the scene-depth sampler,
+// the reverse-Z eye depth, the position relative to the view's render origin from a raw depth, a texel clamp.
 //
-// Requires ge_invProj, ge_invView and ge_screenSize from view_params.glsl (set 0 binding 7),
+// Requires ge_invProj, ge_invViewRel and ge_screenSize from view_params.glsl (set 0 binding 7),
 // which the forward adapter includes before any surface/IBL shader.
 
 #ifndef GE_SCREEN_SPACE_GLSL
@@ -11,6 +10,10 @@
 // Opaque scene depth (set 0 binding 17): the resolved opaque depth the world pass
 // binds by name to every pass. Single-sample sampler2D, safe at any MSAA level.
 layout(set = 0, binding = 17) uniform sampler2D ge_sceneDepth;
+
+// The smallest |w| an unprojection divides by. Only a raw depth of 0 under an infinite far plane has
+// w = 0; the bound reads it as 1e20 m, past any view's range, and keeps a planet seen from orbit exact.
+const float kScreenSpaceMinViewW = 1.0e-20;
 
 // View-space eye distance from a reverse-Z raw depth at a screen UV. ge_invProj is
 // the true projection inverse, so this is correct under reverse-Z (near->1, far->0):
@@ -21,18 +24,18 @@ float GE_EyeDepthFromRaw(float rawDepth, vec2 screenUV)
 {
     vec2 ndc = screenUV * 2.0 - 1.0;
     vec4 viewP = ge_invProj * vec4(ndc, rawDepth, 1.0);
-    viewP.xyz /= max(abs(viewP.w), 1e-5);
+    viewP.xyz /= max(abs(viewP.w), kScreenSpaceMinViewW);
     return abs(viewP.z);
 }
 
-// World-space position of the surface at a screen UV with a reverse-Z raw depth. The viewport's
-// height is negative, so V grows downward and NDC y is 1 - 2v.
-vec3 GE_WorldPositionFromRaw(float rawDepth, vec2 screenUV)
+// The position of the surface at a screen UV with a reverse-Z raw depth, relative to the view's render
+// origin (the frame of vPosRel). The viewport's height is negative, so V grows downward and NDC y is 1 - 2v.
+vec3 GE_RelativePositionFromRaw(float rawDepth, vec2 screenUV)
 {
     vec2 ndc = vec2(screenUV.x * 2.0 - 1.0, 1.0 - 2.0 * screenUV.y);
     vec4 viewP = ge_invProj * vec4(ndc, rawDepth, 1.0);
-    viewP.xyz /= max(abs(viewP.w), 1e-5);
-    return (ge_invView * vec4(viewP.xyz, 1.0)).xyz;
+    viewP.xyz /= max(abs(viewP.w), kScreenSpaceMinViewW);
+    return (ge_invViewRel * vec4(viewP.xyz, 1.0)).xyz;
 }
 
 ivec2 GE_ScreenTexel(vec2 screenUV)

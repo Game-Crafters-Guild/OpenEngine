@@ -288,7 +288,9 @@ TEST_F(CBTBringUpTest, RefreshTerrainSourcesPerformsNoDeviceDrain)
     ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
     ASSERT_TRUE(instance.InitializeRoots());
 
-    const TextureHandle retired = MakeR32Texture(*m_Device, 4, 4, {}, "DrainOracleHeightmap");
+    // Uploaded, so the heightmap is in ShaderResource before the update samples it.
+    const TextureHandle retired =
+        MakeR32Texture(*m_Device, 4, 4, std::vector<float>(4u * 4u, 0.0f), "DrainOracleHeightmap");
     ASSERT_TRUE(retired.IsValid());
     for (uint32_t slot = 0; slot < kCBTFrameParamsRing; ++slot)
         instance.SetHeightSource(slot, retired);

@@ -109,6 +109,10 @@ class WorkStealingThreadPool;
  * frame-joined bit (Memory::Detail::IsFrameJoined) of the calling thread, on
  * a helper as on the caller.
  *
+ * Scheduling class: the caller waits for its helpers, so a helper runs its
+ * units at least at the caller's scheduling class (macOS;
+ * Platform::GetCurrentThreadSchedulingClass) and then gets its own class back.
+ *
  * @param pool The pool helpers publish to; null runs every unit on the
  *        caller, in order, with the same stop rules.
  * @param count The number of units.
@@ -149,7 +153,10 @@ bool ParallelFor(WorkStealingThreadPool* pool, size_t count, Body&& body, const 
  * - The global queue (moodycamel; it shards internally per producer) carries
  *   the Normal Submit(F&&) handle envelopes, EnqueueWork and EnqueueWorkBatch
  *   bare envelopes and JobCounter visits, and the graph tasks published from
- *   threads that are not workers of this pool. Producers publish tokenless;
+ *   threads that are not workers of this pool. A worker or a blocking thread of
+ *   this pool publishes through its own producer token of the lane (a
+ *   worker's made with the pool, a blocking thread's at the thread's start);
+ *   every other thread publishes tokenless.
  *   workers consume through their own ConsumerTokens for cross-producer
  *   fairness (see Worker::GlobalConsumerToken).
  *   An Awaited or Background publish goes to the Awaited or Background lane.
@@ -243,7 +250,9 @@ class WorkStealingThreadPool
      *       an invalid handle and the callable never runs. A Submit that passes
      *       the gate concurrently with Shutdown() re-checks after its publish
      *       and cancels its own task; the returned handle is then valid and
-     *       Cancelled, so Wait() always returns.
+     *       Cancelled, so Wait() always returns. Run and EnqueueWork run the
+     *       callable on the caller instead: a caller that needs the work done
+     *       checks !IsValid() || IsCancelled() and runs it itself.
      * @note JobPriority::Background publishes into the Background lane, polled
      *       last by every consumer, and JobPriority::Awaited into the Awaited
      *       lane, polled first; Cancel, Wait and shutdown cancellation
@@ -409,6 +418,12 @@ class WorkStealingThreadPool
      * of the pool body running on this thread (Background inside a
      * Background body, Normal everywhere else), so a Background body's fork
      * never publishes Normal work.
+     *
+     * Scheduling class: a worker that runs `fn` takes the scheduling class of
+     * the thread that last called Run on `counter` when it is higher than its
+     * own (macOS), and gets its own class back when its run of tagged jobs
+     * ends. Fork and join a counter on one thread: with two forking threads,
+     * the jobs run at the class of the last one.
      *
      * Frame memory: under GE_DEBUG_INSTRUMENTATION `fn` runs with the
      * frame-joined bit (Memory::Detail::IsFrameJoined) of the thread that
@@ -711,22 +726,52 @@ class WorkStealingThreadPool
     static uint64 GetClaimCallerParksForTests();
 
     /**
-     * @brief Debug-only test hook: where a visit to a Run's tagged queue calls
-     * the hook installed with SetTaggedVisitHookForTests.
-     *  - ProvedEmpty: the visit found the queue empty and stopped counting
-     *    itself pending, and has not yet re-read the queue's job count.
+     * @brief Debug-only test hook: how many times, across every pool, a run of
+     * fork bodies (a tagged-queue visit, a ParallelFor helper) changed its
+     * thread's scheduling class: each change is one system call.
      */
-    enum class TaggedVisitPoint : uint8
+    static uint64 GetForkSchedulingClassChangesForTests();
+
+    /**
+     * @brief Debug-only test hook: where the threads that publish, visit and
+     * wait on a Run's tagged queue call the hook installed with
+     * SetTaggedJobHookForTests.
+     *  - ProvedEmpty: a visit found no job to claim and stopped counting
+     *    itself pending, and has not yet re-read the queue's job count.
+     *  - ClaimedJob: a visit or a waiter has claimed a job in the queue's job
+     *    count and has not yet taken it from the queue.
+     *  - EnqueuedJob: a Run has put its job into the queue and has not yet
+     *    counted it; the Run holds its counter's mutex.
+     *  - FailedTake: a visit or a waiter did not find a job in the queue
+     *    and takes again (one count of GetFailedTakesOfClaimedJobsForTests).
+     */
+    enum class TaggedJobPoint : uint8
     {
         ProvedEmpty,
+        ClaimedJob,
+        EnqueuedJob,
+        FailedTake,
     };
 
     /**
-     * @brief Debug-only test hook: install a function every tagged-queue
-     * visit of every pool calls at each TaggedVisitPoint (null removes it).
-     * A test holds a visit at a point by blocking inside the hook.
+     * @brief Debug-only test hook: install a function that every pool's
+     * threads call at each TaggedJobPoint (null removes it). A test holds
+     * a thread at a point by blocking inside the hook.
      */
-    static void SetTaggedVisitHookForTests(void (*hook)(TaggedVisitPoint point));
+    static void SetTaggedJobHookForTests(void (*hook)(TaggedJobPoint point));
+
+    /**
+     * @brief Debug-only test hook: how many times, across every pool, a Wait
+     * found no job of its counter to run and went to park on the counter.
+     */
+    static uint64 GetWaitParksForTests();
+
+    /**
+     * @brief Debug-only test hook: how many times, across every pool, a visit
+     * or a waiter that had claimed a tagged job did not find it in the queue
+     * and took again.
+     */
+    static uint64 GetFailedTakesOfClaimedJobsForTests();
 
     /**
      * @brief Debug-only test hook: where the wake path calls the hook installed
@@ -843,6 +888,10 @@ class WorkStealingThreadPool
     // Run whose enqueue failed) runs as.
     static JobContext CallerContext();
 
+    // The calling thread's scheduling class (Platform::GetCurrentThreadSchedulingClass), which a Run
+    // stores on the counter's tagged queue; out of line, so that this header does not include the platform header.
+    static int32 CurrentThreadSchedulingClass();
+
     // One thread's occupancy, written only by that thread when a job body
     // starts and ends and read with relaxed loads by SnapshotOccupancy and
     // GetStatistics.
@@ -913,9 +962,13 @@ class WorkStealingThreadPool
     // thread up to the budget. Null in inline mode.
     std::unique_ptr<GameEngine::FalseSharingPadded<ThreadRecord>[]> m_ThreadRecords;
     size_t m_BlockingRecordCount = 0;
+    struct LaneProducerTokens;
     // Called first on blocking thread `index`: marks it a thread of this pool
     // that is no compute worker and binds its record (none past the budget).
-    void BindBlockingThread(size_t index);
+    // Its publishes go through `laneProducers`, which the thread owns until UnbindBlockingThread.
+    void BindBlockingThread(size_t index, LaneProducerTokens& laneProducers);
+    // Called last on a blocking thread, before its LaneProducerTokens go: a later publish from it is tokenless.
+    void UnbindBlockingThread();
 
     // Runs a batch callable on the calling thread, as a job body of class
     // `priority`, with the exception handling a bare task gets on a worker
@@ -945,6 +998,20 @@ class WorkStealingThreadPool
         }
     }
 
+    // A pool thread's producer in each global lane, so that a publish from the thread (a Run, an EnqueueWork or an
+    // EnqueueWorkBatch inside a job) does not make an implicit producer on first use. Thread-affine: only the
+    // owning thread enqueues through it. A queue's destructor detaches its tokens, so the queues can go first.
+    struct LaneProducerTokens
+    {
+        moodycamel::ProducerToken Global;
+        moodycamel::ProducerToken Awaited;
+        moodycamel::ProducerToken Background;
+
+        explicit LaneProducerTokens(WorkStealingThreadPool& pool);
+        // The token of `priority`'s lane: the queue PriorityLane(priority) returns.
+        moodycamel::ProducerToken& ForLane(JobPriority priority);
+    };
+
     // A worker thread and its queues. Every ConsumerToken here is
     // thread-affine: only the owning worker's thread may pass it to a dequeue.
     // The steal path and the drain, which run on other threads, dequeue
@@ -972,12 +1039,15 @@ class WorkStealingThreadPool
         moodycamel::ConsumerToken GlobalConsumerToken;
         moodycamel::ConsumerToken AwaitedConsumerToken;
         moodycamel::ConsumerToken BackgroundConsumerToken;
+        // The worker's producers in the global lanes, made with the pool.
+        LaneProducerTokens LaneProducers;
 
         explicit Worker(WorkStealingThreadPool& pool)
             : ProducerToken(LocalQueue), LocalConsumerToken(LocalQueue),
               GlobalConsumerToken(pool.m_Queues.Global),
               AwaitedConsumerToken(pool.m_Queues.Awaited),
-              BackgroundConsumerToken(pool.m_Queues.Background)
+              BackgroundConsumerToken(pool.m_Queues.Background),
+              LaneProducers(pool)
         {
         }
     };
@@ -988,13 +1058,31 @@ class WorkStealingThreadPool
     // queue's head (producer list, free list) and its tail (consumer rotation) take writes from different threads.
     struct LaneQueues
     {
+        // The blocks each lane starts with for the threads outside the pool: moodycamel's default stock.
+        static constexpr size_t kSharedBlocks = 32;
+
+        // Each lane starts with kSharedBlocks and one block for each of `poolThreads`, the pool threads that can
+        // publish into it. A pool thread's producer keeps the blocks it takes until the pool ends, so without its
+        // block a pool thread's first publish could allocate one.
+        explicit LaneQueues(size_t poolThreads)
+            : Global(Capacity(poolThreads)), Background(Capacity(poolThreads)), Awaited(Capacity(poolThreads))
+        {
+        }
+
+        // The constructor's capacity in items, which moodycamel rounds up to whole blocks.
+        static size_t Capacity(size_t poolThreads)
+        {
+            return (kSharedBlocks + poolThreads) * ConcurrentQueue<UniquePtr<TaskBase>>::BLOCK_SIZE;
+        }
+
         char PadBeforeGlobal[GameEngine::kFalseSharingSeparation];
-        // The Global lane (MPMC). Every Normal-priority bare, handle, batch and JobCounter-visit publish enqueues here
-        // tokenless, and so does a graph task published from a thread that is not a worker of this pool. Workers
+        // The Global lane (MPMC). Every Normal-priority bare, handle, batch and JobCounter-visit publish enqueues here,
+        // and so does a graph task published from a thread that is not a worker of this pool. A publish from a worker
+        // or a blocking thread of this pool enqueues through its LaneProducers, every other publish tokenless. Workers
         // dequeue through their GlobalConsumerToken; the drain, which runs on any thread, dequeues tokenless.
         ConcurrentQueue<UniquePtr<TaskBase>> Global;
         char PadBeforeBackground[GameEngine::kFalseSharingSeparation];
-        // The Background lane: Global's discipline (allocating tokenless enqueue; allocation failure aborts). Workers
+        // The Background lane: Global's discipline (allocating enqueue; allocation failure aborts). Workers
         // dequeue through their BackgroundConsumerToken (GlobalConsumerToken tells why). Every scan polls it last, and
         // only when m_Counters.BackgroundQueued is not zero.
         ConcurrentQueue<UniquePtr<TaskBase>> Background;
@@ -1173,6 +1261,9 @@ class WorkStealingThreadPool
     TopologyCensusCounters m_Census;
 
 #if GE_DEBUG_INSTRUMENTATION
+    // Calls the tagged-job test hook at TaggedJobPoint::EnqueuedJob.
+    static void AtEnqueuedJobForTests();
+
     // Threads inside a counter-changing window that a concurrent observer
     // cannot attribute: a publisher between its counter increments (made
     // before the push) and its queue push, or a drain between a physical
@@ -1219,6 +1310,8 @@ class WorkStealingThreadPool
     // path applies only to workers of this pool: routing a task into another
     // pool's local queue would corrupt both pools' queued-task counters.
     static thread_local WorkStealingThreadPool* s_CurrentPool;
+    // The producer tokens of the current worker or blocking thread in s_CurrentPool's lanes; null on other threads.
+    static thread_local LaneProducerTokens* s_LaneProducers;
     // The calling thread's innermost PublishCountScope sink; null outside one.
     static thread_local uint32* s_PublishSink;
     // Adds `count` published jobs to the calling thread's sink, if it has one.
@@ -1292,12 +1385,16 @@ class WorkStealingThreadPool
     std::atomic<uint32>* LaneOccupancy(JobPriority priority);
     // The census counter of pushes into `priority`'s lane.
     std::atomic<uint64>& LanePushes(JobPriority priority);
-    // Push into the priority's lane (allocating tokenless enqueue). It fails
+    // The calling thread's producer token of `priority`'s lane when the thread is a worker or a blocking thread of
+    // this pool; null on any other thread, which enqueues tokenless.
+    moodycamel::ProducerToken* LaneProducerOfThisThread(JobPriority priority);
+    // Push into the priority's lane (allocating enqueue: through the thread's
+    // producer token on a thread of this pool, else tokenless). It fails
     // only when an allocation fails, and a silently dropped task can be a
     // caller-barrier release, so a failure aborts loudly.
     void PushGlobalQueue(UniquePtr<TaskBase> task, JobPriority priority);
-    // Bulk push for EnqueueWorkBatch: the allocating enqueue_bulk (fresh
-    // blocks on demand, recycled after warmup); try_enqueue_bulk is not used
+    // Bulk push for EnqueueWorkBatch, through the thread's producer token as
+    // PushGlobalQueue: the allocating enqueue_bulk (fresh blocks on demand, recycled after warmup); try_enqueue_bulk is not used
     // because it fails whenever the preallocated blocks or index run out. A
     // failed enqueue_bulk returns before constructing any element, so the
     // failure path retries per task and aborts loudly only if a
@@ -1733,6 +1830,7 @@ void WorkStealingThreadPool::Run(F&& fn, JobCounter& counter)
     // skip EnsureJobs and its lock).
     auto job = MakeTaskEnvelope<JobCounter::Job<std::decay_t<F>>>(
         &counter, std::forward<F>(fn));
+    const int32 forkSchedulingClass = CurrentThreadSchedulingClass();
     if (!counter.m_JobsCreated.load(std::memory_order_acquire))
     {
         counter.EnsureJobs();
@@ -1749,48 +1847,38 @@ void WorkStealingThreadPool::Run(F&& fn, JobCounter& counter)
     JobCounter::TaggedJobsRef jobs;
     bool enqueued;
     {
-        // One critical section holds the occupancy increment, the tagged
-        // enqueue and the parked-waiter notify. The notify shares the mutex
-        // with waiter registration and predicate evaluation, so either the
-        // waiter's predicate sees the new occupancy or the waiter is already
-        // blocked when the notify lands. Holding the mutex across the enqueue
-        // also pins the counter's lifetime: a consumer completing this
-        // envelope serializes its zero-publishing Decrement behind this lock,
-        // so no waiter can return, and no owner can destroy the counter, until
-        // this block exits. After this block, Run touches only its own
-        // reference to the TaggedJobs, never `counter`.
+        // The enqueue, the count and the notify share the counter's mutex with the waiter's park, so
+        // a waiter sees the new count or is blocked when the notify lands. The lock also keeps
+        // `counter` alive until this block exits; after it, Run touches only `jobs`.
         std::lock_guard<std::mutex> lock(counter.m_Mutex);
         jobs = counter.m_Jobs;
-        // Occupancy before the enqueue (see TaggedJobs::JobCount): a consumer
-        // that observes the count retries its dequeue, so over-counting is
-        // the safe direction.
-        jobs->JobCount.fetch_add(1, std::memory_order_release);
+        // Before the enqueue: the claim that takes this job orders the store before the visit's read.
+        jobs->ForkSchedulingClass.store(forkSchedulingClass, std::memory_order_relaxed);
         enqueued = jobs->Queue.enqueue(jobs->Producer, job.get());
         if (enqueued)
         {
-            // The queue owns the envelope now. release() only nulls the local
-            // pointer, which is safe even if a consumer already freed it.
+            // The queue owns the envelope now.
             job.release();
+#if GE_DEBUG_INSTRUMENTATION
+            AtEnqueuedJobForTests();
+#endif
+            // Counted after the enqueue (see TaggedJobs::JobCount): a consumer
+            // claims a job in the count before it takes one from the queue,
+            // so every claim finds its job committed.
+            jobs->JobCount.fetch_add(1, std::memory_order_release);
             if (counter.m_Waiters > 0)
             {
                 counter.m_Cv.notify_all();
             }
         }
-        else
-        {
-            // An allocation failure (the allocating enqueue's only failure
-            // mode): the envelope never became visible, so its occupancy is
-            // taken back and visits and waiters can still prove emptiness.
-            jobs->JobCount.fetch_sub(1, std::memory_order_release);
-        }
     }
 
     if (!enqueued)
     {
-        // Never drop work, never hang a waiter: execute the envelope inline on
-        // the submitting thread. Its scope guard decrements the counter, so
-        // the count is conserved, and no visit is published for it. It runs
-        // as the caller's own class.
+        // An allocation failure, the enqueue's only failure mode: the envelope
+        // was never visible and never counted. It runs inline at the caller's
+        // class; its scope guard decrements the counter, and no visit is
+        // published for it.
         JobBodyScope body(CallerContext());
         job->Execute();
         return;

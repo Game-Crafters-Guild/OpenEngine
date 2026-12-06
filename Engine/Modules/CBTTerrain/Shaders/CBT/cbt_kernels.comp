@@ -4,13 +4,9 @@
 // driver dead-code-eliminates every branch but the selected kernel, so this is
 // N specialized pipelines from one TU (port-notes §2/§9).
 //
-// C2 (this slice) lands the full refinement/merge fan-out: the reference's
-// four-pattern Bisect + evaluate_neighbors, the compatibility-chain Split with
-// the 2δ−1 budget reserve/refund, the sum-tree bit-complement Allocate (free
-// slots are reused after merges), and the three-kernel decimation path — all
-// ported from github.com/AnisB/large_cbt (update_utilities.hlsl). The reference
-// targets a closed manifold; our planar unit-square base has boundary edges, so
-// the propagate/simplify paths carry INVALID-neighbor guards the reference lacks.
+// The refinement and merge kernels of github.com/AnisB/large_cbt (update_utilities.hlsl): Bisect, a chain Split whose
+// admission does not depend on dispatch order, the sum-tree Allocate and decimation. The planar base has boundary
+// edges that the reference lacks, so the propagate and simplify paths guard INVALID neighbors.
 //
 // Kernel ids MUST match CBTKernelSet.h::CBTKernel.
 #extension GL_GOOGLE_include_directive : require
@@ -65,7 +61,8 @@ layout(constant_id = 0) const uint KERNEL = 0u;
 #define K_HEIGHT_CHAIN_BUILD 23u
 #define K_NORMAL_CHAIN_BUILD 24u
 
-const uint CBT_FLAG_VIS_MOD = CBT_FLAG_VISIBLE | CBT_FLAG_MODIFIED;
+// A bisector created or changed this frame has no frustum test yet: every cull view draws it.
+const uint CBT_FLAG_VIS_MOD = CBT_FLAG_CULL_VIEWS_ALL | CBT_FLAG_MODIFIED;
 
 // ===========================================================================
 // Shared derivation helpers
@@ -135,7 +132,7 @@ void CBT_EvaluateNeighbors(uint currentID, uint bisectorID, out uint resX, out u
     if (pat == CBT_NO_SPLIT)
     {
         // Guard the reference lacks: a referenced neighbor that did not actually
-        // split (e.g. a pool-overflow rollback). Face it directly; Validate will
+        // split (e.g. a split that admission refused). Face it directly; Validate will
         // surface the resulting non-reciprocity if it ever fires.
         resX = bisectorID;
         resY = bisectorID;
@@ -285,12 +282,12 @@ const float CBT_LEB_PARENT_EDGE_SCALE = 1.41421356;
 // arm). So this rule keeps the same per-facet asymmetry the domain metric had, and can raise merge
 // demand for one sibling only.
 //
-// The world-target term is per-facet on purpose: a parent-edge merge here would move the near field.
+// On relief a parent's legs can be near half its split edge, so the merge also needs the parent's split
+// edge at or below nearTargetM: the parent it makes is not split back. Both children and the twin pair
+// measure that one edge, so the guard is diamond-consistent.
 //
-// Stability WITHIN this branch: split fires above nearTargetM and merge below nearTargetM/sqrt(2),
-// so a coarsened facet lands at sqrt(2) x its old edge — inside the dead band, never back across the
-// split threshold. A facet that stays on this branch converges into [nearTargetM/sqrt(2),
-// nearTargetM] and stays.
+// Within this branch a split needs the edge above nearTargetM, and a merged parent is at or below it.
+// On flat ground a facet on this branch settles in [nearTargetM/sqrt(2), nearTargetM].
 //
 // The bound does NOT extend across branches, and that is the near field's real steady state. A facet
 // coarsened here can leave the branch: once both split-edge endpoints clear the eye plane it is
@@ -301,12 +298,12 @@ const float CBT_LEB_PARENT_EDGE_SCALE = 1.41421356;
 // zero overflow, live count moving 156 across a 40-frame tail
 // (CBTNearFieldMerge.WalkingPoseSplitDemandIsServedNotStarved).
 //
-// Not occupancy-gated: the split gate exists to stop splits consuming a contended pool, and
-// coarsening relieves that pool rather than consuming it. nearTargetM <= 0 keeps the
-// force-split-to-cap contract, where coarsening is never wanted.
-bool CBT_NearFieldWantMerge(float nearTargetM, float nearEdgeM)
+// Not occupancy-gated: a merge gives slots back to a contended pool. nearTargetM <= 0 keeps the
+// force-split-to-cap contract. parentEdgeM is 0 while the sibling is not a leaf: the pair cannot
+// merge then, and the facet keeps its own test.
+bool CBT_NearFieldWantMerge(float nearTargetM, float nearEdgeM, float parentEdgeM)
 {
-    return nearTargetM > 0.0 && nearEdgeM < nearTargetM * CBT_NEAR_FIELD_MERGE_FRAC;
+    return nearTargetM > 0.0 && nearEdgeM < nearTargetM * CBT_NEAR_FIELD_MERGE_FRAC && parentEdgeM <= nearTargetM;
 }
 
 // The far end of the parent's split edge, read bit for bit from the sibling's stored corners: the even
@@ -392,19 +389,21 @@ int CBT_SplitGate(CBTFrameParams fp, vec3 wc0, vec3 wc1, vec3 wc2, vec2 p0, vec2
                   bool in0, bool in1, bool in2, out float ndcExcess)
 {
     ndcExcess = 0.0;
-    // Horizon back-hemisphere cull (spherical) — mirror of the VISIBLE-flag occlusion in Classify.
+    // Horizon back-hemisphere cull (spherical) — mirror of the VISIBLE-flag occlusion in Classify, about the
+    // planet's center.
     if (pc.domainMode == CBT_DOMAIN_SPHERICAL)
     {
-        vec3 camP = fp.cameraPos.xyz;
+        vec3 center = CBT_PlanetCenter();
+        vec3 camP = fp.cameraPos.xyz - center;
         float camLen = length(camP);
         float floorR = fp.planetParams.x - CBT_RELIEF_ENVELOPE * abs(fp.planetParams.y);
         if (camLen > floorR)
         {
             float cosC = floorR / camLen;
             float sinC = sqrt(max(1.0 - cosC * cosC, 0.0));
-            if (CBT_CornerOccluded(wc0, camP, camLen, floorR, cosC, sinC) &&
-                CBT_CornerOccluded(wc1, camP, camLen, floorR, cosC, sinC) &&
-                CBT_CornerOccluded(wc2, camP, camLen, floorR, cosC, sinC))
+            if (CBT_CornerOccluded(wc0 - center, camP, camLen, floorR, cosC, sinC) &&
+                CBT_CornerOccluded(wc1 - center, camP, camLen, floorR, cosC, sinC) &&
+                CBT_CornerOccluded(wc2 - center, camP, camLen, floorR, cosC, sinC))
                 return CBT_GATE_HORIZON;
         }
     }
@@ -484,7 +483,7 @@ void Kernel_Reset()
 {
     if (gl_GlobalInvocationID.x != 0u)
         return;
-    for (uint s = 0u; s < 3u; ++s)
+    for (uint s = 0u; s < CBT_DRAW_STREAM_COUNT; ++s)
     {
         uint base = s * CBT_DRAW_STREAM_STRIDE;
         gDraw.IndirectDraw[base + 0u] = 0u; // indexCount
@@ -506,22 +505,12 @@ void Kernel_Reset()
                      keepCeil > 0.0;
     int storedKeepStep = keepGated ? gQueue.WorkQueue[CBT_WQ_OFF_FRUSTUM_KEEP_STEP] : 0;
     int storedPressureStep = gQueue.WorkQueue[CBT_WQ_PRESSURE_STEP];
-    // Planar pool-pressure scale. A planar view whose VISIBLE field alone exceeds the pool pins it at
-    // 100% and freezes the topology: every split is rolled back and no merge frees anything, so an
-    // edit or a target change in view cannot re-tessellate (the 4 km preset from 650 m holds 92% of
-    // the pool in the frustum at TargetPixelError 8). Neither the off-frustum keep gate (nothing left
-    // off-frustum to release) nor the near-bias (its near disc covers the terrain at that altitude)
-    // can act there, so the only lever is the target the pool can afford: step the planar threshold
-    // scale up one notch per frame while the pool is full, back toward 1x while it has headroom, and
-    // hold in between. One step per frame keeps a merge cascade from overshooting into a limit
-    // cycle. What rests is the pool, not the step: the climb happens while the pool is still
-    // filling, so the step it stops on is the first one that reads under the full mark for THAT
-    // refill, and the same pose reached by different histories lands within one step of itself
-    // (~4.4% of threshold). Every landing is a fixed point inside the hold band with headroom and
-    // no rolled-back splits, which is the property the user has. Step 0 is exactly 1x.
-    // At rest under keep step 24 the step does not climb and falls one notch per update: that rest settles
-    // under the keep ceiling at step 0, and a climb only hides the merge-free update the keep up rule reads.
+    // Planar pool-pressure step (each about 4.4% of threshold; step 0 is exactly 1x). At rest under keep step 24 it
+    // falls one per update; else it climbs one while the pool is full (at the full mark, or refused need with no split
+    // served), falls one under the recover mark, else holds. Whole-bin admission can rest a full pool under the mark.
     {
+        bool refusedAll =
+            gQueue.WorkQueue[CBT_WQ_SPLIT_REFUSED_NEED] > 0 && gQueue.WorkQueue[CBT_WQ_ALLOCATE_COUNTER] == 0;
         int step = 0;
         if (pc.poolPressure != 0u && pc.domainMode != CBT_DOMAIN_SPHERICAL &&
             pc.classifyMode == CBT_CLASSIFY_SCREEN_SPACE)
@@ -529,7 +518,7 @@ void Kernel_Reset()
             step = storedPressureStep;
             if (pc.settle != 0u && keepGated && storedKeepStep < int(CBT_OFF_FRUSTUM_KEEP_STEPS))
                 step = max(step - 1, 0);
-            else if (occupancy >= CBT_PRESSURE_FULL_OCC)
+            else if (occupancy >= CBT_PRESSURE_FULL_OCC || refusedAll)
                 step = min(step + 1, int(CBT_PRESSURE_MAX_STEP));
             else if (occupancy < CBT_PRESSURE_RECOVER_OCC)
                 step = max(step - 1, 0);
@@ -545,8 +534,8 @@ void Kernel_Reset()
     // fills the pool; collapsed above it, a merge cascade that empties it again), so a view whose
     // ungated field does not fit alternates between the two on every update. While the camera moves
     // the step integrates instead: toward coarsening while occupancy is at or above the keep ceiling
-    // (one step per update, CBT_OFF_FRUSTUM_KEEP_SATURATED_STRIDE while the pool is full and rolling
-    // splits back), one step back while it is below the ceiling minus CBT_KEEP_RAMP, held in between.
+    // (one step per update, CBT_OFF_FRUSTUM_KEEP_SATURATED_STRIDE while occupancy is at the full mark),
+    // one step back while it is below the ceiling minus CBT_KEEP_RAMP, held in between.
     // So a moving camera holds the step wherever the band leaves occupancy inside that hold band, and
     // a view that fits walks back to step 0, which is exactly the ungated field.
     // At rest the step goes to the lowest step whose quiet tree fits under the ceiling. Up (the floor goes above
@@ -664,18 +653,12 @@ void Kernel_Reset()
     gValidation.Validation[CBT_VALIDATION_BUDGET_COUNTER] = 0u;
     gValidation.Validation[CBT_VALIDATION_ZOMBIE_COUNTER] = 0u;
     gValidation.Validation[CBT_VALIDATION_COMPACT_COUNTER] = 0u;
-#if defined(CBT_DECODE_INT32)
-    // Words 4..15 are Validate's diagnostic stamps (live count, the CURRENT-buffer
-    // differential, both parity stamps, the first failure's depths) — per-update state too.
-    for (uint vw = 4u; vw < 16u; ++vw)
+    // The work words and Validate's stamps after the four counters are per-update state too.
+    for (uint vw = CBT_VALIDATION_WORK_WORDS_BEGIN; vw < CBT_VALIDATION_WORDS; ++vw)
         gValidation.Validation[vw] = 0u;
-    // Ping-pong parity as THIS dispatch received it (word 12; Validate stamps word 13
-    // at the frame tail). Reset and Validate bracket the update, so a disagreement
-    // means the two dispatches were fed different push constants — on a backend that
-    // emulates push constants through a ring, that is a stale ring slot, and every
-    // kernel between them read or wrote the wrong neighbor buffer.
-    gValidation.Validation[12] = 1u + pc.neighborsReadIsA;
-#endif
+    // The neighbor read parity as this dispatch got it. Kernel_Validate stamps CBT_VALIDATION_TAIL_PARITY
+    // at the update tail: a difference means the two dispatches got different push constants (a stale ring slot).
+    gValidation.Validation[CBT_VALIDATION_RESET_PARITY] = 1u + pc.neighborsReadIsA;
 
     // Seed the frame's live-set dispatch width (arc slice S3 pool-scaling). The sum-tree root is
     // last frame's tail live count, which == this frame's live set (topology is frozen across the
@@ -975,8 +958,9 @@ vec2 CBT_DrawnReachUV(float lambdaFar, uint top, vec2 cells)
 // corner's Y lies in the pyramid's range over the facet's UV box dilated by that reach, together with
 // the cached corners. The test is CBT_TriangleInFrustum's, with each corner's Y free in that range.
 // Below lambda 0.75 at the farthest corner the drawn facet is the cached one, so it stays culled; a
-// lattice without a pyramid keeps the facet (conservative).
-bool CBT_DrawnFacetInFrustum(CBTFrameParams fp, CBTCornersWS c, vec2 uvMin, vec2 uvMax)
+// lattice without a pyramid keeps the facet (conservative). `vp` is the cull view's view-projection
+// relative to fp's render origin; the level of detail is fp's eye in every view, as in the draw.
+bool CBT_DrawnFacetInFrustum(CBTFrameParams fp, mat4 vp, CBTCornersWS c, vec2 uvMin, vec2 uvMax)
 {
     vec3 eye = fp.cameraPos.xyz;
     float farthest = max(distance(c.W0, eye), max(distance(c.W1, eye), distance(c.W2, eye)));
@@ -992,18 +976,8 @@ bool CBT_DrawnFacetInFrustum(CBTFrameParams fp, CBTCornersWS c, vec2 uvMin, vec2
     float originY = CBT_RenderOriginWorld(fp).y;
     float yLow = min(lowHigh.x * fp.terrainSize.z + fp.terrainSize.w, min(c.W0.y, min(c.W1.y, c.W2.y))) - originY;
     float yHigh = max(lowHigh.y * fp.terrainSize.z + fp.terrainSize.w, max(c.W0.y, max(c.W1.y, c.W2.y))) - originY;
-    mat4 vp = fp.viewProjRel;
-    vec4 r0 = vec4(vp[0][0], vp[1][0], vp[2][0], vp[3][0]);
-    vec4 r1 = vec4(vp[0][1], vp[1][1], vp[2][1], vp[3][1]);
-    vec4 r2 = vec4(vp[0][2], vp[1][2], vp[2][2], vp[3][2]);
-    vec4 r3 = vec4(vp[0][3], vp[1][3], vp[2][3], vp[3][3]);
     vec4 planes[6];
-    planes[0] = r3 + r0;
-    planes[1] = r3 - r0;
-    planes[2] = r3 + r1;
-    planes[3] = r3 - r1;
-    planes[4] = r3 + r2;
-    planes[5] = r3 - r2;
+    FrustumPlanesFromViewProjection(vp, planes);
     for (uint i = 0u; i < 6u; ++i)
     {
         vec4 pl = planes[i];
@@ -1051,12 +1025,12 @@ bool CBT_NearFieldGateAllows(float occupancy)
 }
 
 // The near-field merge wish. eyePlaneFacetWantsMerge carries the eye-plane bound's own term past the
-// off-frustum keep gate (see its declaration in Kernel_Classify).
-bool CBT_NearFieldMergeWish(CBTFrameParams fp, float nearTargetM, float mergePx, vec3 e0, vec3 e2, vec3 camRel,
-                            out bool eyePlaneFacetWantsMerge)
+// off-frustum keep gate (see its declaration in Kernel_Classify). parentEdgeM as CBT_NearFieldWantMerge.
+bool CBT_NearFieldMergeWish(CBTFrameParams fp, float nearTargetM, float mergePx, vec3 e0, vec3 e2, float parentEdgeM,
+                            vec3 camRel, out bool eyePlaneFacetWantsMerge)
 {
     eyePlaneFacetWantsMerge = false;
-    bool wantMerge = CBT_NearFieldWantMerge(nearTargetM, distance(e0, e2));
+    bool wantMerge = CBT_NearFieldWantMerge(nearTargetM, distance(e0, e2), parentEdgeM);
     if (nearTargetM > 0.0)
     {
         eyePlaneFacetWantsMerge = CBT_EyePlaneFacetEdgePx(fp, e0, e2, camRel) < mergePx;
@@ -1076,14 +1050,27 @@ void CBT_ParentCorners(CBT_HEAPID_T h, vec3 e0, vec3 e2, vec3 parentFar, out vec
     parent2 = oddChild ? parentFar : e0;
 }
 
+// The parent's split edge (m) for the near-field merge (CBT_NearFieldWantMerge); 0 while the sibling is not a leaf.
+// parentFar is in the unmirrored frame; `mirrored` says e0 and e2 are reflected through the eye plane.
+float CBT_NearFieldParentEdgeM(CBTFrameParams fp, CBT_HEAPID_T h, vec3 e0, vec3 e2, vec3 parentFar, bool siblingIsLeaf,
+                               bool mirrored)
+{
+    if (!siblingIsLeaf)
+        return 0.0;
+    vec3 parent0, parent1, parent2;
+    CBT_ParentCorners(h, e0, e2, mirrored ? CBT_MirrorThroughEyePlane(fp, parentFar) : parentFar, parent0, parent1,
+                      parent2);
+    return distance(parent0, parent2);
+}
+
 // A split halves a flat parent's projected area, so the child's area merge bound restated on the parent is twice it.
 const float CBT_LEB_PARENT_AREA_SCALE = 2.0;
 
-// The parent's area merge test: it merges below 2 x mergePx^2/4. With a twin parent the diamond merges as one, on the
-// larger of the two areas, so no half-diamond flag stays raised. All four children measure from the shared split edge,
-// its lower pixel end first (same areas assumed, not shown); a corner that differs keeps the diamond split.
+// The parent merges below 2 x mergePx^2/4, with mergePx times waterScale (the water coarsen factor when the whole
+// diamond is hidden, else 1). A twin diamond merges as one on the larger area; all four children measure from the
+// shared split edge, lower pixel end first, so a corner that differs keeps the diamond split.
 bool CBT_AreaParentMergeWish(CBTFrameParams fp, CBT_HEAPID_T h, vec3 e0, vec3 e2, vec3 parentFar, bool hasTwin,
-                             vec3 twinApex, vec3 camRel, float contention, float pressureScale,
+                             vec3 twinApex, vec3 camRel, float contention, float pressureScale, float waterScale,
                              out bool parentProjects)
 {
     vec3 parent0, parent1, parent2;
@@ -1105,7 +1092,7 @@ bool CBT_AreaParentMergeWish(CBTFrameParams fp, CBT_HEAPID_T h, vec3 e0, vec3 e2
         precise float twinAreaPx = 0.5 * abs(edge.x * toTwinApex.y - edge.y * toTwinApex.x);
         areaPx = max(areaPx, twinAreaPx);
     }
-    float mergePx = fp.screen.w * pressureScale *
+    float mergePx = fp.screen.w * pressureScale * waterScale *
                     CBT_NearBiasCoarsen(fp, contention, distance(0.5 * (parent0 + parent2), camRel));
     return parentProjects && areaPx < CBT_LEB_PARENT_AREA_SCALE * 0.25 * mergePx * mergePx;
 }
@@ -1165,13 +1152,29 @@ CBTPlanarView CBT_MakePlanarView(CBTFrameParams fp)
     return v;
 }
 
+// The terrain corner relative to the render origin `origin`, the frame of the node boxes. A terrain inside the
+// near band takes its 32-bit corner, the corner of its world store; another takes its exact corner, rounded once,
+// the corner its (sector, local) store is built from.
+vec2 CBT_PlanarTerrainCornerRel(CBTFrameParams fp, vec3 origin)
+{
+#if !defined(CBT_DECODE_INT32)
+    if (!CBT_PlanarTerrainInNearBand(fp))
+    {
+        CBTDf x = CBT_DfAdd(CBT_DfTwoSum(fp.terrainOrigin.x, -origin.x), CBTDf(fp.terrainCornerResidual.x, 0.0));
+        CBTDf z = CBT_DfAdd(CBT_DfTwoSum(fp.terrainOrigin.y, -origin.z), CBTDf(fp.terrainCornerResidual.y, 0.0));
+        return vec2(x.Hi, z.Hi);
+    }
+#endif
+    return fp.terrainOrigin.xy - origin.xz;
+}
+
 CBTPlanarCriterion CBT_MakePlanarCriterion(CBTFrameParams fp, vec3 origin, vec3 camRel, float contention,
                                            float pressureScale)
 {
     CBTPlanarCriterion c;
     c.View = CBT_MakePlanarView(fp);
     c.CamRel = camRel;
-    c.OriginXZ = fp.terrainOrigin.xy - origin.xz;
+    c.OriginXZ = CBT_PlanarTerrainCornerRel(fp, origin);
     c.BaseY = fp.terrainSize.w - origin.y;
     c.OriginY = origin.y;
     c.HeightScale = fp.terrainSize.z;
@@ -1364,7 +1367,125 @@ void CBT_CensusCount(uint depth, bool inView, uint offViewClass)
         atomicAdd(gQueue.WorkQueue[CBT_WQ_CENSUS_CLASSES + offViewClass], 1);
 }
 
-void Kernel_Classify()
+// Whether the cull view with view-projection `vp` (relative to fp's render origin) sees the leaf at `slot`:
+// its cached corners pass CBT_TriangleInFrustum, or the facet the draw moves them to can reach the frustum.
+bool CBT_CullViewSeesLeaf(CBTFrameParams fp, mat4 vp, CBTCornersWS c, uint slot)
+{
+    if (CBT_TriangleInFrustum(vp, c.R0, c.R1, c.R2))
+        return true;
+#if !defined(CBT_DECODE_INT32)
+    if (pc.domainMode == CBT_DOMAIN_PLANAR && fp.heightChain.x > 0.0)
+    {
+        vec2 cu0 = vec2(gVertex.Vertex[slot].corner0.w, gVertex.Vertex[slot].meta.x);
+        vec2 cu1 = vec2(gVertex.Vertex[slot].corner1.w, gVertex.Vertex[slot].meta.y);
+        vec2 cu2 = vec2(gVertex.Vertex[slot].corner2.w, gVertex.Vertex[slot].meta.z);
+        return CBT_DrawnFacetInFrustum(fp, vp, c, min(cu0, min(cu1, cu2)), max(cu0, max(cu1, cu2)));
+    }
+#endif
+    return false;
+}
+
+// True when the planet's floor sphere (the radius less the relief envelope) hides the three world corners from
+// `eye`, both taken from the planet's center. An eye at or under the floor, such as a mirrored eye below the
+// sea, hides nothing.
+bool CBT_LeafBehindHorizon(CBTFrameParams fp, vec3 eye, CBTCornersWS c)
+{
+    vec3 center = CBT_PlanetCenter();
+    vec3 camP = eye - center;
+    float camLen = length(camP);
+    float floorR = fp.planetParams.x - CBT_RELIEF_ENVELOPE * abs(fp.planetParams.y);
+    if (camLen <= floorR)
+        return false;
+    float cosC = floorR / camLen;
+    float sinC = sqrt(max(1.0 - cosC * cosC, 0.0));
+    return CBT_CornerOccluded(c.W0 - center, camP, camLen, floorR, cosC, sinC) &&
+           CBT_CornerOccluded(c.W1 - center, camP, camLen, floorR, cosC, sinC) &&
+           CBT_CornerOccluded(c.W2 - center, camP, camLen, floorR, cosC, sinC);
+}
+
+// Split admission. The admitted splits are a function of the tree and the pose only, never of the order in which the
+// GPU runs the candidates: Classify sums the slot need of each candidate per bin, PrepareIndirect admits the coarsest
+// bins whose summed need fits the free count, and Split runs only the candidates in an admitted bin.
+const uint CBT_SPLIT_CHAIN_STEPS = 64u; // the longest compatibility chain a split walks
+shared int sSplitNeed[(KERNEL == K_CLASSIFY || KERNEL == K_PREPARE_INDIRECT) ? CBT_SPLIT_ADMIT_BIN_COUNT : 1u];
+shared int sLevelNeed[KERNEL == K_PREPARE_INDIRECT ? CBT_SPLIT_ADMIT_LEVELS : 1u];
+
+uint CBT_SplitAdmitBin(CBT_HEAPID_T h, uint depth)
+{
+    return min(depth, CBT_SPLIT_ADMIT_LEVELS - 1u) * CBT_SPLIT_ADMIT_BUCKETS + (uint(h) & (CBT_SPLIT_ADMIT_BUCKETS - 1u));
+}
+
+bool CBT_SplitAdmitted(CBT_HEAPID_T h, uint depth)
+{
+    return CBT_SplitAdmitBin(h, depth) < uint(gQueue.WorkQueue[CBT_WQ_SPLIT_ADMIT_BINS]);
+}
+
+// The most slots a split of `slot` takes: Kernel_Split's chain walk without its claims. A claim by another split only
+// ends a walk sooner, so the sum of this need over the admitted candidates bounds what Split uses in any order.
+int CBT_SplitNeed(uint slot, uint depth)
+{
+    uint currentDepth = depth;
+    uint twinID = CBT_ReadCur(slot).z;
+    int need = 1;
+    for (uint step = 0u; step < CBT_SPLIT_CHAIN_STEPS; ++step)
+    {
+        if (twinID == CBT_INVALID_POINTER)
+            break;
+#if defined(CBT_DECODE_INT32)
+        if (twinID >= CBT_POOL_SIZE || CBT_IsFreeSlot(CBT_LoadHeapID(twinID)))
+            break;
+#endif
+        uint nDepth = CBT_HeapIDDepth(CBT_LoadHeapID(twinID));
+        if (nDepth == currentDepth)
+            return need + 1;
+        need += 2;
+        currentDepth = nDepth;
+        twinID = CBT_ReadCur(twinID).z;
+    }
+    return need;
+}
+
+// Kernel_PrepareIndirect's split pass, all threads of its one group: read and clear the bins, then admit whole bins
+// coarsest first while their summed need fits the free count, and record the summed need of the bins it refuses. The
+// cut leaves at most one bin of the free count unused.
+void CBT_AdmitSplitBins()
+{
+    uint lid = gl_LocalInvocationID.x;
+    for (uint level = lid; level < CBT_SPLIT_ADMIT_LEVELS; level += CBT_WG_SIZE)
+    {
+        int levelNeed = 0;
+        for (uint bucket = 0u; bucket < CBT_SPLIT_ADMIT_BUCKETS; ++bucket)
+        {
+            uint bin = level * CBT_SPLIT_ADMIT_BUCKETS + bucket;
+            int need = gQueue.WorkQueue[CBT_WQ_SPLIT_NEED_BASE + bin];
+            gQueue.WorkQueue[CBT_WQ_SPLIT_NEED_BASE + bin] = 0;
+            sSplitNeed[bin] = need;
+            levelNeed += need;
+        }
+        sLevelNeed[level] = levelNeed;
+    }
+    barrier();
+    if (lid != 0u)
+        return;
+    int budget = gQueue.WorkQueue[CBT_WQ_FREE_COUNT];
+    int refusedNeed = 0;
+    uint level = 0u;
+    while (level < CBT_SPLIT_ADMIT_LEVELS && sLevelNeed[level] <= budget)
+        budget -= sLevelNeed[level++];
+    uint admitted = level * CBT_SPLIT_ADMIT_BUCKETS;
+    uint levelEnd = admitted + CBT_SPLIT_ADMIT_BUCKETS;
+    while (level < CBT_SPLIT_ADMIT_LEVELS && admitted < levelEnd && sSplitNeed[admitted] <= budget)
+        budget -= sSplitNeed[admitted++];
+    for (uint bin = admitted; bin < min(levelEnd, CBT_SPLIT_ADMIT_BIN_COUNT); ++bin)
+        refusedNeed += sSplitNeed[bin];
+    for (uint refusedLevel = level + 1u; refusedLevel < CBT_SPLIT_ADMIT_LEVELS; ++refusedLevel)
+        refusedNeed += sLevelNeed[refusedLevel];
+    gQueue.WorkQueue[CBT_WQ_SPLIT_ADMIT_BINS] = int(admitted);
+    gQueue.WorkQueue[CBT_WQ_SPLIT_REFUSED_NEED] = refusedNeed;
+}
+
+// One live leaf: its draw flags, its split or merge state, its queue entry and its split need.
+void CBT_ClassifyLeaf()
 {
     // Indirect over the LIVE bisector count (arc slice S3 pool-scaling — reference Fig 6): the
     // dispatch launches ceil(liveCount/64) groups (Reset seeded slot 0 from the sum-tree root) and
@@ -1385,52 +1506,28 @@ void Kernel_Classify()
     gBisector.Bisector[slot].subdivisionPattern = CBT_NO_SPLIT;
     gBisector.Bisector[slot].problematicNeighbor = CBT_INVALID_POINTER;
 
-    // Camera-frustum cull into the VISIBLE draw stream (plan §8 C6). The forward
-    // camera draw rides the VISIBLE stream; shadows ride the ALL stream (off-screen
-    // casters must still cast), so this cull is camera-only and never touches the ALL
-    // binning in BisectorIndexation. Screen-space mode only — the depth-target metric
-    // (tests / bring-up) has no camera, so it keeps every bisector visible. The corners
-    // are the PREVIOUS frame's VertexEval world positions (topology is unchanged across
-    // the frame boundary); a bisector CREATED this frame has none yet, but Bisect /
-    // Simplify force-flag it CBT_FLAG_VIS_MOD, so it is always drawn the frame it
-    // changes and frustum-tested from the next. Frustum visibility does NOT feed the
-    // split/merge decision below (the screen-space demand), so the ALL
-    // stream and convergence are unchanged by culling.
-    uint flags = CBT_FLAG_VISIBLE;
+    // One flag per cull view: the leaf's previous-frame corners in that view's frustum (screen-space mode
+    // only). A leaf created this frame carries CBT_FLAG_VIS_MOD, so every view draws it. Visibility does
+    // not feed the split and merge decision below, so the ALL stream does not depend on the views.
+    uint flags = CBT_FLAG_CULL_VIEWS_ALL;
     if (pc.classifyMode == CBT_CLASSIFY_SCREEN_SPACE)
     {
         CBTFrameParams fpv = CBT_Frame();
-        // Frustum cull in the render-origin-relative frame (slice 1b): the rebased corners
-        // against the rebased viewProjRel, so the plane distances stay fp32-precise at
-        // planetary distance (a full-world test big-minus-big cancels and mis-culls near
-        // the frustum edge). CBT_FetchCorners supplies both frames: a world-corner slot
-        // gives corner - originW; a (sector, local) slot rebuilds the relative frame from
-        // the EXACT integer sector delta. The horizon cull below keeps the WORLD corners + world cameraPos:
-        // it is a conservative occlusion test about the PLANET CENTER, not the camera, so
-        // it needs true radii, not the rebased frame.
+        // The corners and every matrix are relative to this frame's render origin, so the plane distances
+        // stay fp32-precise. The planes come from the matrix rows (reverse-Z): a mirror's oblique near row
+        // is its sea plane and drops the leaves under it. The horizon cull below uses world corners.
         CBTCornersWS cwv = CBT_FetchCorners(slot, fpv);
-        vec3 fc0 = cwv.W0;
-        vec3 fc1 = cwv.W1;
-        vec3 fc2 = cwv.W2;
-        flags = CBT_TriangleInFrustum(fpv.viewProjRel, cwv.R0, cwv.R1, cwv.R2)
-                    ? CBT_FLAG_VISIBLE : 0u;
-#if !defined(CBT_DECODE_INT32)
-        // The draw moves far vertices to the prefiltered chain (CBT_DrawnFacetInFrustum): a facet
-        // culled on its cached corners is kept while its drawn triangle can still reach the frustum.
-        if (flags == 0u && pc.domainMode == CBT_DOMAIN_PLANAR && fpv.heightChain.x > 0.0)
-        {
-            vec2 cu0 = vec2(gVertex.Vertex[slot].corner0.w, gVertex.Vertex[slot].meta.x);
-            vec2 cu1 = vec2(gVertex.Vertex[slot].corner1.w, gVertex.Vertex[slot].meta.y);
-            vec2 cu2 = vec2(gVertex.Vertex[slot].corner2.w, gVertex.Vertex[slot].meta.z);
-            if (CBT_DrawnFacetInFrustum(fpv, cwv, min(cu0, min(cu1, cu2)), max(cu0, max(cu1, cu2))))
-                flags = CBT_FLAG_VISIBLE;
-        }
-#endif
+        uint frameSlot = pc.frameIndex % CBT_FRAME_RING;
+        uint extraViews = CBT_ExtraCullViews();
+        flags = CBT_CullViewSeesLeaf(fpv, fpv.viewProjRel, cwv, slot) ? CBT_FLAG_VISIBLE : 0u;
+        for (uint k = 0u; k < extraViews; ++k)
+            if (CBT_CullViewSeesLeaf(fpv, gParams.Params[frameSlot].cullViewProjRel[k], cwv, slot))
+                flags |= CBT_FLAG_CULL_VIEW1 << k;
         // A tiled terrain's lattice covers whole tiles; it ends at its authored size. A triangle wholly
-        // past that edge leaves the VISIBLE stream; one across it draws and clips in the vertex modifier.
+        // past that edge leaves every view's stream; one across it draws and clips in the vertex modifier.
         if (flags != 0u && pc.domainMode == CBT_DOMAIN_PLANAR)
         {
-            vec2 extent = gParams.Params[pc.frameIndex % CBT_FRAME_RING].surfaceExtent.xy;
+            vec2 extent = gParams.Params[frameSlot].surfaceExtent.xy;
             vec2 nearest = min(vec2(gVertex.Vertex[slot].corner0.w, gVertex.Vertex[slot].meta.x),
                                min(vec2(gVertex.Vertex[slot].corner1.w, gVertex.Vertex[slot].meta.y),
                                    vec2(gVertex.Vertex[slot].corner2.w, gVertex.Vertex[slot].meta.z)));
@@ -1438,33 +1535,20 @@ void Kernel_Classify()
                 flags = 0u;
         }
 
-        // Horizon (back-hemisphere) cull for the spherical planet (plan §planet-shading).
-        // The material is double-sided (no GPU backface cull), so ~half the globe's triangles
-        // — the far hemisphere occluded by the near one — were rasterized every frame at orbit
-        // distance. Drop a triangle from the VISIBLE draw stream when ALL three corners are on
-        // the far hemisphere: a corner P is occluded by the sphere iff dot(P, camPos) < Reff*|P|
-        // (Reff = radius shrunk by 2x the max relief so near-horizon relief peaks are never
-        // wrongly culled — conservative, like the frustum cull). This touches ONLY the VISIBLE
-        // flag: the split/merge decision below and the ALL stream (shadow casters) are
-        // untouched, so tessellation + shadows are unaffected (conformity oracle stays green).
+        // Horizon (back-hemisphere) cull for the spherical planet (plan §planet-shading), per view about
+        // that view's eye. The draw culls back faces only after its vertex stage, so the far hemisphere
+        // would otherwise cost vertex work at orbit distance. This touches ONLY the view flags: the split/merge
+        // decision below and the ALL stream are untouched (conformity oracle stays green).
         if (pc.domainMode == CBT_DOMAIN_SPHERICAL && flags != 0u)
         {
-            vec3 camP = fpv.cameraPos.xyz;
-            float camLen = length(camP);
-            // Conservative FLOOR radius: the lowest the surface can sit (radius minus the max
-            // relief drop). Using the floor as the occluder + the exact cone test guarantees no
-            // visible limb terrain is culled (the horizon-plane test's bug). camLen <= floor
-            // means the camera is at/under the surface -> cull nothing.
-            float floorR = fpv.planetParams.x - CBT_RELIEF_ENVELOPE * abs(fpv.planetParams.y);
-            if (camLen > floorR)
+            if ((flags & CBT_FLAG_VISIBLE) != 0u && CBT_LeafBehindHorizon(fpv, fpv.cameraPos.xyz, cwv))
+                flags &= ~CBT_FLAG_VISIBLE;
+            for (uint k = 0u; k < extraViews; ++k)
             {
-                float cosC = floorR / camLen;
-                float sinC = sqrt(max(1.0 - cosC * cosC, 0.0));
-                bool o0 = CBT_CornerOccluded(fc0, camP, camLen, floorR, cosC, sinC);
-                bool o1 = CBT_CornerOccluded(fc1, camP, camLen, floorR, cosC, sinC);
-                bool o2 = CBT_CornerOccluded(fc2, camP, camLen, floorR, cosC, sinC);
-                if (o0 && o1 && o2)
-                    flags = 0u;
+                uint viewFlag = CBT_FLAG_CULL_VIEW1 << k;
+                if ((flags & viewFlag) != 0u &&
+                    CBT_LeafBehindHorizon(fpv, gParams.Params[frameSlot].cullViewEye[k].xyz, cwv))
+                    flags &= ~viewFlag;
             }
         }
     }
@@ -1511,6 +1595,9 @@ void Kernel_Classify()
         vec2 uvMax = max(uv0, max(uv1, uv2));
         dirtyOverlap = uvMax.x >= dirtyRect.x && uvMin.x <= dirtyRect.z && uvMax.y >= dirtyRect.y &&
                        uvMin.y <= dirtyRect.w;
+        // Planar: inside the rect, only a box over a changed cell re-evaluates.
+        if (dirtyOverlap && pc.domainMode != CBT_DOMAIN_SPHERICAL)
+            dirtyOverlap = CBT_HeightCellsMeet(pc.frameIndex % CBT_FRAME_RING, uvMin, uvMax);
         if (dirtyOverlap)
             gBisector.Bisector[slot].flags = CBT_FLAG_VIS_MOD; // bin into the MODIFIED stream
     }
@@ -1595,9 +1682,9 @@ void Kernel_Classify()
                 : 0.0;
         vec3 camRel = fp.cameraPos.xyz - origin;
 
-        // Water plane (planar, camera above it): a facet whose corners are all deeper than the margin is hidden, so its
-        // thresholds scale by waterPlane.z. The split reads the facet's corners, the merge the parent's (the split edge
-        // here, parentFar below): a hidden pair under a dry parent holds its level.
+        // Water plane (planar, camera above it): a facet with all corners deeper than the margin is hidden, and its
+        // thresholds scale by waterPlane.z. The split reads the facet's corners, the merge the parent's (the split edge,
+        // parentFar and, on the area metric, the twin's apex): a hidden pair under a dry parent holds its level.
         float submergedCoarsen = 1.0;
         bool splitEdgeHidden = false;
         float hiddenBelow = 0.0;
@@ -1669,15 +1756,17 @@ void Kernel_Classify()
             v1In = CBT_ProjectPixels(e1, fp, p1);
             v2In = CBT_ProjectPixels(e2, fp, p2);
         }
-        // The parent's far corner, read once: the area metric always needs it, the near field only for the water
-        // term. The planar criterion reads neither. parentFar is in the unmirrored frame here.
+        // The parent's far corner, read once: the area metric needs it for the parent's area, the near field for
+        // the parent's split edge and the water term. The planar criterion reads neither. parentFar is in the
+        // unmirrored frame here.
         vec3 parentFar = vec3(0.0);
         uint sibling = 0u;
-        bool areaPath = v0In && v1In && v2In;
-        bool siblingIsLeaf = !planarCriterion && (areaPath || splitEdgeHidden) && depth > pc.baseDepth &&
+        bool siblingIsLeaf = !planarCriterion && depth > pc.baseDepth &&
                              CBT_ParentSplitEdgeFar(slot, h, fp, parentFar, sibling);
         bool parentHidden = splitEdgeHidden && siblingIsLeaf && parentFar.y < hiddenBelow;
         float mergePx = fp.screen.w * viewCoarsen * (parentHidden ? fp.waterPlane.z : 1.0);
+        // The parent's split edge, for the merge guard of both near-field branches below.
+        float parentEdgeM = CBT_NearFieldParentEdgeM(fp, h, e0, e2, parentFar, siblingIsLeaf, eyeMirrored);
 #if !defined(CBT_DECODE_INT32)
         if (planarCriterion)
         {
@@ -1732,7 +1821,8 @@ void Kernel_Classify()
             // (CBT_NearFieldSplitWish, CBT_NearFieldMergeWish).
             wantSplit = (depth < maxDepth) && CBT_NearFieldGateAllows(occupancy) &&
                         CBT_NearFieldSplitWish(fp, nearTargetM, splitPx, e0, e2, camRel);
-            wantMerge = CBT_NearFieldMergeWish(fp, nearTargetM, mergePx, e0, e2, camRel, eyePlaneFacetWantsMerge);
+            wantMerge = CBT_NearFieldMergeWish(fp, nearTargetM, mergePx, e0, e2, parentEdgeM, camRel,
+                                               eyePlaneFacetWantsMerge);
         }
         else
         {
@@ -1746,7 +1836,8 @@ void Kernel_Classify()
                 bool apexBoundMerges;
                 wantSplit = (depth < maxDepth) && CBT_NearFieldGateAllows(occupancy) &&
                             CBT_NearFieldSplitWish(fp, nearTargetM, splitPx, e0, e2, camRel);
-                wantMerge = CBT_NearFieldMergeWish(fp, nearTargetM, mergePx, e0, e2, camRel, apexBoundMerges);
+                wantMerge = CBT_NearFieldMergeWish(fp, nearTargetM, mergePx, e0, e2, parentEdgeM, camRel,
+                                                   apexBoundMerges);
             }
             else
             {
@@ -1766,6 +1857,8 @@ void Kernel_Classify()
                 if (behindGated && siblingIsLeaf && CBT_BoxRowMax(behindView.RowW, parentLo, parentHi) <= 1.0e-5)
                     behindParentExcess = CBT_PlanarBehindExcess(behindView, camRel, parentLo, parentHi);
 #endif
+                // The diamond merges as one, so it takes the water scale only when the twin's apex is hidden too.
+                bool diamondHidden = parentHidden && (twin != CBT_TWIN_LEAF || twinApex.y < hiddenBelow);
                 if (eyeMirrored)
                 {
                     parentFar = CBT_MirrorThroughEyePlane(fp, parentFar);
@@ -1775,6 +1868,7 @@ void Kernel_Classify()
                 bool parentMerges = siblingIsLeaf && CBT_AreaParentMergeWish(fp, h, e0, e2, parentFar,
                                                                              twin == CBT_TWIN_LEAF, twinApex,
                                                                              camRel, contention, pressureScale,
+                                                                             diamondHidden ? fp.waterPlane.z : 1.0,
                                                                              parentProjects);
                 wantMerge = (!siblingIsLeaf || parentProjects) ? parentMerges : (areaPx < mergeArea);
                 if (twin == CBT_TWIN_FINER)
@@ -1949,6 +2043,7 @@ void Kernel_Classify()
     {
         state = CBT_STATE_BISECT;
         CBT_QueuePush(CBT_WQ_SPLIT_COUNTER, CBT_WQ_SPLIT_QUEUE, slot);
+        atomicAdd(sSplitNeed[CBT_SplitAdmitBin(h, depth)], CBT_SplitNeed(slot, depth));
     }
     else if (wantMerge && depth > pc.baseDepth)
     {
@@ -1966,10 +2061,30 @@ void Kernel_Classify()
                         state == CBT_STATE_SIMPLIFY ? CBT_CENSUS_CLASS_MERGE_WANTED : censusClass);
 }
 
-// #3 PrepareIndirect — single thread. Promotes the counter selected by
-// pc.passIndex into dispatch slot 0 (port-notes §10 Q5).
+// Indirect over the live count. Each group sums its candidates' split need in shared memory and adds each non-zero
+// bin to the work queue once, so the bins take one global atomic per group, not one per candidate.
+void Kernel_Classify()
+{
+    uint lid = gl_LocalInvocationID.x;
+    for (uint bin = lid; bin < CBT_SPLIT_ADMIT_BIN_COUNT; bin += CBT_WG_SIZE)
+        sSplitNeed[bin] = 0;
+    barrier();
+    CBT_ClassifyLeaf();
+    barrier();
+    for (uint bin = lid; bin < CBT_SPLIT_ADMIT_BIN_COUNT; bin += CBT_WG_SIZE)
+    {
+        int need = sSplitNeed[bin];
+        if (need != 0)
+            atomicAdd(gQueue.WorkQueue[CBT_WQ_SPLIT_NEED_BASE + bin], need);
+    }
+}
+
+// #3 PrepareIndirect — one group, launched direct. Promotes the counter selected by pc.passIndex into dispatch
+// slot 0 (port-notes §10 Q5); ahead of Split it also admits the split bins.
 void Kernel_PrepareIndirect()
 {
+    if (pc.passIndex == CBT_WQ_SPLIT_COUNTER)
+        CBT_AdmitSplitBins();
     if (gl_GlobalInvocationID.x != 0u)
         return;
     int c = gQueue.WorkQueue[pc.passIndex];
@@ -1979,12 +2094,9 @@ void Kernel_PrepareIndirect()
     gDispatch.IndirectDispatch[2] = 1u;
 }
 
-// #4 Split — per split candidate. Reference SplitElement: skip if a
-// modified-and-facing neighbor will drive this split; reserve the 2δ−1 budget
-// (short-circuited to 1 boundary / 2 perfect-pair) with rollback on exhaustion;
-// atomically claim CENTER; then walk the compatibility chain up the coarser
-// twins raising CENTER (same depth) or RIGHT/LEFT_DOUBLE (coarser). Refunds the
-// unused reservation on exit so FreeCount stays exact (port-notes §5, §10 Q1/Q3).
+// #4 Split, per split candidate (reference SplitElement). An admitted candidate that no admitted facing neighbor
+// drives claims CENTER, walks the compatibility chain up the coarser twins (CENTER at the same depth, RIGHT/LEFT_DOUBLE
+// when coarser) and takes the slots the walk used from FreeCount (port-notes §5, §10 Q1/Q3).
 void Kernel_Split()
 {
     uint qi = gl_GlobalInvocationID.x;
@@ -1994,14 +2106,9 @@ void Kernel_Split()
     uint currentID = uint(gQueue.WorkQueue[CBT_WQ_SPLIT_QUEUE + qi]);
     uvec4 cNeighbors = CBT_ReadCur(currentID);
 
-    // Yield only to a facing neighbor that will ACTUALLY drive this subdivision: one that is
-    // SPLITTING, whose compatibility-chain walk claims this facet on the way up. Any other
-    // modified state does no split work, so yielding to it forfeits the split outright — and a
-    // neighbor flagged SIMPLIFY may hold that flag indefinitely, because a merge needs its whole
-    // LEB diamond to agree: the parent-level planar metric buys sibling agreement but not the pair
-    // across the split edge, and the spherical area metric is still decided per facet. The
-    // atomicOr on subdivisionPattern below is the double-processing guard; this test is only an
-    // early-out ahead of it. The narrow arm also refuses a free or out-of-pool id.
+    // Yield only to an admitted, splitting facing neighbor whose chain walk claims this facet: a yield to any other
+    // state loses the split. The atomicOr on subdivisionPattern below is the double-processing guard and this test is
+    // only an early-out. The narrow arm also refuses a free or out-of-pool id.
 #if defined(CBT_DECODE_INT32)
     if (cNeighbors.x != CBT_INVALID_POINTER && cNeighbors.x < CBT_POOL_SIZE &&
         !CBT_IsFreeSlot(CBT_LoadHeapID(cNeighbors.x)))
@@ -2010,8 +2117,10 @@ void Kernel_Split()
 #endif
     {
         uvec4 xN = CBT_ReadCur(cNeighbors.x);
+        CBT_HEAPID_T xH = CBT_LoadHeapID(cNeighbors.x);
         if (xN.z == currentID &&
-            gBisector.Bisector[cNeighbors.x].bisectorState == CBT_STATE_BISECT)
+            gBisector.Bisector[cNeighbors.x].bisectorState == CBT_STATE_BISECT &&
+            CBT_SplitAdmitted(xH, CBT_HeapIDDepth(xH)))
             return;
     }
 #if defined(CBT_DECODE_INT32)
@@ -2022,8 +2131,10 @@ void Kernel_Split()
 #endif
     {
         uvec4 yN = CBT_ReadCur(cNeighbors.y);
+        CBT_HEAPID_T yH = CBT_LoadHeapID(cNeighbors.y);
         if (yN.z == currentID &&
-            gBisector.Bisector[cNeighbors.y].bisectorState == CBT_STATE_BISECT)
+            gBisector.Bisector[cNeighbors.y].bisectorState == CBT_STATE_BISECT &&
+            CBT_SplitAdmitted(yH, CBT_HeapIDDepth(yH)))
             return;
     }
 
@@ -2031,52 +2142,28 @@ void Kernel_Split()
     if (CBT_IsFreeSlot(h))
         return; // Classify only enqueues live bisectors; guard HeapIDDepth(0) regardless
     uint currentDepth = CBT_HeapIDDepth(h);
-    // Corruption guard (see VertexEval): below the root band, (currentDepth -
-    // baseDepth) underflows the budget reservation. Refuse to split a corrupt slot.
+    // Corruption guard (see VertexEval): refuse to split a slot below the root band.
     if (currentDepth < pc.baseDepth)
         return;
-    int maxRequired = int(2u * (currentDepth - pc.baseDepth)) - 1;
-    uint twinID = cNeighbors.z;
-#if defined(CBT_DECODE_INT32)
-    // A free or out-of-pool twin is not a live bisector; treat as INVALID so
-    // we reserve 1 slot and do not ReadCur an unbound index.
-    if (twinID == CBT_INVALID_POINTER || twinID >= CBT_POOL_SIZE ||
-        CBT_IsFreeSlot(CBT_LoadHeapID(twinID)))
-#else
-    if (twinID == CBT_INVALID_POINTER)
-#endif
-        maxRequired = 1;
-    else if (CBT_ReadCur(twinID).z == currentID)
-        maxRequired = 2;
-    if (maxRequired < 1)
-        maxRequired = 1;
-
-    int oldFree = atomicAdd(gQueue.WorkQueue[CBT_WQ_FREE_COUNT], -maxRequired);
-    if (oldFree < maxRequired)
-    {
-        atomicAdd(gQueue.WorkQueue[CBT_WQ_FREE_COUNT], maxRequired); // rollback
-        CBT_IncrementTelemetry(CBT_WQ_OVERFLOW_COUNTER);
+    if (!CBT_SplitAdmitted(h, currentDepth))
         return;
-    }
+    uint twinID = cNeighbors.z;
 
     uint prevPattern = atomicOr(gBisector.Bisector[currentID].subdivisionPattern, CBT_CENTER_SPLIT);
     if (prevPattern != 0u)
-    {
-        atomicAdd(gQueue.WorkQueue[CBT_WQ_FREE_COUNT], maxRequired); // someone else claimed us
-        return;
-    }
+        return; // another split's chain claimed this facet
     CBT_QueuePush(CBT_WQ_ALLOCATE_COUNTER, CBT_WQ_ALLOCATE_QUEUE, currentID);
     uint usedMemory = 1u;
 
     bool done = false;
-    for (uint step = 0u; step < 64u && !done; ++step)
+    for (uint step = 0u; step < CBT_SPLIT_CHAIN_STEPS && !done; ++step)
     {
         if (twinID == CBT_INVALID_POINTER)
             break;
 #if defined(CBT_DECODE_INT32)
         // HeapIDDepth is findMSB; a free slot (HeapID 0) yields ~0u depth and
         // would take the coarser branch, OR LEFT/RIGHT_DOUBLE onto that dead
-        // slot, and enqueue it. Stop the chain; the reservation refund still runs.
+        // slot, and enqueue it. Stop the chain.
         if (twinID >= CBT_POOL_SIZE || CBT_IsFreeSlot(CBT_LoadHeapID(twinID)))
             break;
 #endif
@@ -2113,9 +2200,10 @@ void Kernel_Split()
         }
     }
 
-    int slack = maxRequired - int(usedMemory);
-    if (slack > 0)
-        atomicAdd(gQueue.WorkQueue[CBT_WQ_FREE_COUNT], slack); // refund unused reservation
+    // The admitted needs sum to at most the free count and bound the slots used, so this never overflows.
+    int oldFree = atomicAdd(gQueue.WorkQueue[CBT_WQ_FREE_COUNT], -int(usedMemory));
+    if (oldFree < int(usedMemory))
+        CBT_IncrementTelemetry(CBT_WQ_OVERFLOW_COUNTER);
 }
 
 // #5 Allocate — per queued allocation. Reference AllocateElement: reserve
@@ -2683,11 +2771,13 @@ void Kernel_ReduceSecondPass()
     }
 }
 
-// #14 BisectorIndexation — per slot. Bins live bisectors into the 3 index
-// streams and drives the indirect draw: atomicAdd 3 to indexCount per bisector
+// #14 BisectorIndexation — per slot. Bins live bisectors into the index streams
+// and drives the indirect draw: atomicAdd 3 to indexCount per bisector
 // (3 indices/triangle), storing the slot at the returned index. HeapID 0 == free
 // slot, skipped (port-notes §2 K14 / §10 Q6). Emits the 5-word
-// VkDrawIndexedIndirectCommand indexCount field (plan §8 C3).
+// VkDrawIndexedIndirectCommand indexCount field (plan §8 C3). Cull view k > 0 bins
+// into record CBT_DRAW_STREAM_CULL_VIEW1 + k - 1 and IndicesVisible[k * POOL ..], and
+// only while this frame's params list it: the buffer holds the streams of listed views only.
 void Kernel_BisectorIndexation()
 {
     uint slot = gl_GlobalInvocationID.x;
@@ -2707,6 +2797,16 @@ void Kernel_BisectorIndexation()
         if (sVis / 3u < CBT_POOL_SIZE)
             gIdxVis.IndicesVisible[sVis / 3u] = slot;
     }
+    uint extraViews = CBT_ExtraCullViews();
+    for (uint k = 0u; k < extraViews; ++k)
+    {
+        if ((flags & (CBT_FLAG_CULL_VIEW1 << k)) == 0u)
+            continue;
+        uint record = (CBT_DRAW_STREAM_CULL_VIEW1 + k) * CBT_DRAW_STREAM_STRIDE;
+        uint sView = uint(atomicAdd(gDraw.IndirectDraw[record + 0u], 3));
+        if (sView / 3u < CBT_POOL_SIZE)
+            gIdxVis.IndicesVisible[(k + 1u) * CBT_POOL_SIZE + sView / 3u] = slot;
+    }
     if ((flags & CBT_FLAG_MODIFIED) != 0u)
     {
         uint sMod = uint(atomicAdd(gDraw.IndirectDraw[CBT_DRAW_STREAM_MODIFIED * CBT_DRAW_STREAM_STRIDE + 0u], 3));
@@ -2716,7 +2816,7 @@ void Kernel_BisectorIndexation()
 }
 
 // #15 PrepareBisectorIndirect — single thread, dispatched once per update directly
-// after BisectorIndexation. Clamps the three draw records (see below) and promotes
+// after BisectorIndexation. Clamps every draw record (see below) and promotes
 // the live-bisector draw count into dispatch slot 0, which the VertexEval dispatch
 // that follows reads — the loop-back step that keeps the pipeline GPU-driven
 // (port-notes §2 K15). Slot 2 holds the modified count for gated VertexEval, so
@@ -2726,7 +2826,7 @@ void Kernel_PrepareBisectorIndirect()
     if (gl_GlobalInvocationID.x != 0u)
         return;
 
-    // Belt-and-braces: sanitize + clamp all three VkDrawIndexedIndirectCommand
+    // Belt-and-braces: sanitize + clamp every VkDrawIndexedIndirectCommand
     // records to bounded, well-formed values before the graphics pass consumes
     // them. The largest valid indexCount is 3*POOL (3 indices per live bisector,
     // live <= pool); the identity index buffer covers exactly that range. A racy
@@ -2735,7 +2835,7 @@ void Kernel_PrepareBisectorIndirect()
     // vertex-stage guard can stop that, only bounding the draw at the source can.
     // instanceCount is pinned to 1 and the offsets to 0 for the same reason.
     const uint kMaxIndexCount = 3u * CBT_POOL_SIZE;
-    for (uint s = 0u; s < 3u; ++s)
+    for (uint s = 0u; s < CBT_DRAW_STREAM_COUNT; ++s)
     {
         uint base = s * CBT_DRAW_STREAM_STRIDE;
         gDraw.IndirectDraw[base + 0u] = min(gDraw.IndirectDraw[base + 0u], kMaxIndexCount); // indexCount
@@ -3129,19 +3229,18 @@ void Kernel_Validate()
             gDraw.IndirectDraw[CBT_DRAW_STREAM_ALL * CBT_DRAW_STREAM_STRIDE + 0u] / 3u;
         if (streamCount != CBT_LiveCount())
             atomicAdd(gValidation.Validation[CBT_VALIDATION_COMPACT_COUNTER], 1u);
-#if defined(CBT_DECODE_INT32)
-        gValidation.Validation[10] = CBT_LiveCount(); // denominator for the link error rate
-        gValidation.Validation[13] = 1u + pc.neighborsReadIsA; // parity at the frame TAIL
-        // This frame's work-queue demand, read at the tail (words 4..9). Comparing
+        gValidation.Validation[CBT_VALIDATION_LIVE_DENOMINATOR] = CBT_LiveCount();
+        gValidation.Validation[CBT_VALIDATION_TAIL_PARITY] = 1u + pc.neighborsReadIsA;
+        // This frame's work-queue demand, read at the tail (the six work words). Comparing
         // these against the same counters on a backend whose links stay reciprocal
         // says whether a propagate stage is being handed less work than was queued.
-        gValidation.Validation[4] = uint(gQueue.WorkQueue[CBT_WQ_SPLIT_COUNTER]);
-        gValidation.Validation[5] = uint(gQueue.WorkQueue[CBT_WQ_ALLOCATE_COUNTER]);
-        gValidation.Validation[6] = uint(gQueue.WorkQueue[CBT_WQ_PROPAGATE_BISECT_COUNTER]);
-        gValidation.Validation[7] = uint(gQueue.WorkQueue[CBT_WQ_PROPAGATE_SIMPLIFY_COUNTER]);
-        gValidation.Validation[8] = uint(gQueue.WorkQueue[CBT_WQ_SIMPLIFY_COUNTER]);
-        gValidation.Validation[9] = uint(gQueue.WorkQueue[CBT_WQ_SIMPLIFY_CLASS_COUNTER]);
-#endif
+        const uint work = CBT_VALIDATION_WORK_WORDS_BEGIN;
+        gValidation.Validation[work + 0u] = uint(gQueue.WorkQueue[CBT_WQ_SPLIT_COUNTER]);
+        gValidation.Validation[work + 1u] = uint(gQueue.WorkQueue[CBT_WQ_ALLOCATE_COUNTER]);
+        gValidation.Validation[work + 2u] = uint(gQueue.WorkQueue[CBT_WQ_PROPAGATE_BISECT_COUNTER]);
+        gValidation.Validation[work + 3u] = uint(gQueue.WorkQueue[CBT_WQ_PROPAGATE_SIMPLIFY_COUNTER]);
+        gValidation.Validation[work + 4u] = uint(gQueue.WorkQueue[CBT_WQ_SIMPLIFY_COUNTER]);
+        gValidation.Validation[work + 5u] = uint(gQueue.WorkQueue[CBT_WQ_SIMPLIFY_CLASS_COUNTER]);
     }
 
     CBT_HEAPID_T h = CBT_LoadHeapID(slot);
@@ -3158,7 +3257,6 @@ void Kernel_Validate()
     // it as a zombie so the soak test surfaces the corruption deterministically.
     if (myDepth < pc.baseDepth)
         atomicAdd(gValidation.Validation[CBT_VALIDATION_ZOMBIE_COUNTER], 1u);
-#if defined(CBT_DECODE_INT32)
     // Instrument self-check (word 11): the same reciprocity test against CURRENT
     // instead of NEXT. Validate runs at the update tail, where NEXT is the settled
     // state and CURRENT is last frame's — so NEXT must be clean and CURRENT may not
@@ -3176,12 +3274,11 @@ void Kernel_Validate()
             uvec4 cn = CBT_ReadCur(nb);
             if (cn.x != slot && cn.y != slot && cn.z != slot)
             {
-                atomicAdd(gValidation.Validation[11], 1u);
+                atomicAdd(gValidation.Validation[CBT_VALIDATION_CURRENT_LINK_ERRORS], 1u);
                 break;
             }
         }
     }
-#endif
 
     uvec4 n = CBT_ReadNext(slot);
     for (uint i = 0u; i < 3u; ++i)
@@ -3200,13 +3297,11 @@ void Kernel_Validate()
         if (!back || !twinOk)
         {
             atomicAdd(gValidation.Validation[CBT_VALIDATION_ERROR_COUNTER], 1u);
-#if defined(CBT_DECODE_INT32)
-            // Word 14 records the first failure's (myDepth << 16 | neighbourDepth),
-            // word 15 counts failures for sampling. Cleared with the counters each update.
-            uint sampleIdx = atomicAdd(gValidation.Validation[15], 1u);
+            // The first failure records its (myDepth << 16 | neighbourDepth); the sample word
+            // counts the failures. Kernel_Reset clears both each update.
+            uint sampleIdx = atomicAdd(gValidation.Validation[CBT_VALIDATION_FAILURE_SAMPLES], 1u);
             if (sampleIdx == 0u)
-                gValidation.Validation[14u] = (myDepth << 16u) | uint(CBT_HeapIDDepth(nbh));
-#endif
+                gValidation.Validation[CBT_VALIDATION_FIRST_FAILURE_DEPTHS] = (myDepth << 16u) | uint(CBT_HeapIDDepth(nbh));
             break;
         }
     }
@@ -3250,6 +3345,49 @@ void CBT_WriteDegenerateVertex(uint slot)
     vd.sector2 = uvec2(0u);
     vd.deepTag = uvec2(0u); // world corners, not (sector, local)
     gVertex.Vertex[slot] = vd;
+}
+#endif
+
+#if !defined(CBT_DECODE_INT32)
+// The height of a planar corner that does not keep the world store. The paged arm reads it at the exact lattice
+// point of the corner's numerators, from the cache's texels mixed at the exact fraction; the unified and atlas arms
+// read the 32-bit uv, as the world store does.
+float CBT_PlanarFarHeight(CBT_BINT numU, CBT_BINT numV, uint numSubdiv, vec2 uv, CBTFrameParams fp)
+{
+    if (fp.atlasParams1.z != 2.0)
+        return CBT_SampleHeight(uv, fp);
+    CBTPageField field = CBT_PageFieldOfFrame();
+    if (field.LevelCount == 0u)
+        return fp.terrainSize.w;
+    CBTPagePoint point = CBT_PlanarPagePoint(numU, numV, numSubdiv, field.Level0SamplesX, field.Level0SamplesZ);
+    precise float height = CBT_PageSamplePointTexels(point, field) * fp.terrainSize.z + fp.terrainSize.w;
+    return height;
+}
+
+// One planar corner as a sector and a local part, its height in sector 0. A corner that keeps the world store
+// splits its 32-bit world value exactly, so it rebuilds to the world store's bits and a corner shared with a
+// world-store slot is one position. Another corner decodes its exact numerators.
+CBTDeepVertex CBT_PlanarDeepCorner(uint rootIndex, CBT_BVEC3 bary, uint numSubdiv, vec2 uv, vec2 world,
+                                   CBTFrameParams fp)
+{
+    CBTDeepVertex corner;
+    corner.Sector.y = 0;
+    if (CBT_PlanarCornerKeepsWorldStore(uv, world, fp))
+    {
+        corner.Local.y = CBT_SampleHeight(uv, fp);
+        CBT_DeepSplitComponent(CBTDf(world.x, 0.0), corner.Sector.x, corner.Local.x);
+        CBT_DeepSplitComponent(CBTDf(world.y, 0.0), corner.Sector.z, corner.Local.z);
+        return corner;
+    }
+    CBT_BINT numU;
+    CBT_BINT numV;
+    CBT_PlanarBaryToNumerators(rootIndex, bary, numU, numV);
+    CBT_DeepDecodePlanarAxis(numU, numSubdiv, fp.terrainSize.x, fp.terrainOrigin.x, fp.terrainCornerResidual.x,
+                             corner.Sector.x, corner.Local.x);
+    CBT_DeepDecodePlanarAxis(numV, numSubdiv, fp.terrainSize.y, fp.terrainOrigin.y, fp.terrainCornerResidual.y,
+                             corner.Sector.z, corner.Local.z);
+    corner.Local.y = CBT_PlanarFarHeight(numU, numV, numSubdiv, uv, fp);
+    return corner;
 }
 #endif
 
@@ -3454,12 +3592,14 @@ void Kernel_VertexEval()
         // sentinel the surface branches on (outward derivative normal; it ignores uv0).
         vd.meta = vec4(fuv0.y, fuv1.y, fuv2.y, -1.0);
 #if !defined(CBT_DECODE_INT32)
-        // (sector, local) df64 store: decode each corner from its EXACT int64 numerator through
-        // cbt_deep_decode.glsl (the bit-twin of CBTDeepDecode.h) and store (packed sector anchor,
-        // fp32 local offset). Two bisectors that share a corner store bit-identical values.
-        CBTDeepVertex d0 = CBT_DeepDecodeCorner(num0, numSubdiv, radius, relief0);
-        CBTDeepVertex d1 = CBT_DeepDecodeCorner(num1, numSubdiv, radius, relief1);
-        CBTDeepVertex d2 = CBT_DeepDecodeCorner(num2, numSubdiv, radius, relief2);
+        // The (sector, local) df64 store of each corner from its exact int64 numerator, about the planet's exact
+        // center (cbt_deep_decode.glsl, the bit-twin of CBTDeepDecode.h): bisectors that share a corner store the
+        // same bits.
+        vec3 centerHigh = gParams.Params[pc.frameIndex % CBT_FRAME_RING].planetCenter.xyz;
+        vec3 centerLow = gParams.Params[pc.frameIndex % CBT_FRAME_RING].planetCenterResidual.xyz;
+        CBTDeepVertex d0 = CBT_DeepDecodeCorner(num0, numSubdiv, radius, relief0, centerHigh, centerLow);
+        CBTDeepVertex d1 = CBT_DeepDecodeCorner(num1, numSubdiv, radius, relief1, centerHigh, centerLow);
+        CBTDeepVertex d2 = CBT_DeepDecodeCorner(num2, numSubdiv, radius, relief2, centerHigh, centerLow);
         vd.corner0 = vec4(d0.Local, fuv0.x);
         vd.corner1 = vec4(d1.Local, fuv1.x);
         vd.corner2 = vec4(d2.Local, fuv2.x);
@@ -3469,10 +3609,11 @@ void Kernel_VertexEval()
         vd.deepTag = uvec2(1u, 0u);
 #else
         // The narrow arm has no deep decode (its df64 sector arithmetic is int64), so the
-        // fp32 world store is its only path.
-        vd.corner0 = vec4(dir0 * (radius + relief0), fuv0.x);
-        vd.corner1 = vec4(dir1 * (radius + relief1), fuv1.x);
-        vd.corner2 = vec4(dir2 * (radius + relief2), fuv2.x);
+        // fp32 world store is its only path: the planet's center rounded to fp32 plus the offset.
+        vec3 center = CBT_PlanetCenter();
+        vd.corner0 = vec4(center + dir0 * (radius + relief0), fuv0.x);
+        vd.corner1 = vec4(center + dir1 * (radius + relief1), fuv1.x);
+        vd.corner2 = vec4(center + dir2 * (radius + relief2), fuv2.x);
 #endif
     }
     else
@@ -3484,16 +3625,36 @@ void Kernel_VertexEval()
         vec2 uv0 = CBT_PlanarBaryToUV(rootIndex, b0, invScale);
         vec2 uv1 = CBT_PlanarBaryToUV(rootIndex, b1, invScale);
         vec2 uv2 = CBT_PlanarBaryToUV(rootIndex, b2, invScale);
-        float hy0 = CBT_SampleHeight(uv0, fp);
-        float hy1 = CBT_SampleHeight(uv1, fp);
-        float hy2 = CBT_SampleHeight(uv2, fp);
         vec2 w0 = CBT_TerrainToWorldXZ(uv0, fp);
         vec2 w1 = CBT_TerrainToWorldXZ(uv1, fp);
         vec2 w2 = CBT_TerrainToWorldXZ(uv2, fp);
+        vd.meta = vec4(uv0.y, uv1.y, uv2.y, fp.terrainOrigin.w); // uv.y x3 + normalmap index
+#if !defined(CBT_DECODE_INT32)
+        // A slot with a corner that does not keep the world store stores (sector, local) corners: the 32-bit world
+        // store is off by half a step of the offset and of the sum (31 mm each at 600 km), and by the residual.
+        if (!CBT_PlanarCornerKeepsWorldStore(uv0, w0, fp) || !CBT_PlanarCornerKeepsWorldStore(uv1, w1, fp) ||
+            !CBT_PlanarCornerKeepsWorldStore(uv2, w2, fp))
+        {
+            CBTDeepVertex d0 = CBT_PlanarDeepCorner(rootIndex, b0, numSubdiv, uv0, w0, fp);
+            CBTDeepVertex d1 = CBT_PlanarDeepCorner(rootIndex, b1, numSubdiv, uv1, w1, fp);
+            CBTDeepVertex d2 = CBT_PlanarDeepCorner(rootIndex, b2, numSubdiv, uv2, w2, fp);
+            vd.corner0 = vec4(d0.Local, uv0.x);
+            vd.corner1 = vec4(d1.Local, uv1.x);
+            vd.corner2 = vec4(d2.Local, uv2.x);
+            vd.sector0 = CBT_PackCornerSector(d0.Sector);
+            vd.sector1 = CBT_PackCornerSector(d1.Sector);
+            vd.sector2 = CBT_PackCornerSector(d2.Sector);
+            vd.deepTag = uvec2(1u, 0u);
+            gVertex.Vertex[slot] = vd;
+            return;
+        }
+#endif
+        float hy0 = CBT_SampleHeight(uv0, fp);
+        float hy1 = CBT_SampleHeight(uv1, fp);
+        float hy2 = CBT_SampleHeight(uv2, fp);
         vd.corner0 = vec4(w0.x, hy0, w0.y, uv0.x);
         vd.corner1 = vec4(w1.x, hy1, w1.y, uv1.x);
         vd.corner2 = vec4(w2.x, hy2, w2.y, uv2.x);
-        vd.meta = vec4(uv0.y, uv1.y, uv2.y, fp.terrainOrigin.w); // uv.y x3 + normalmap index
     }
     gVertex.Vertex[slot] = vd;
 }
@@ -3614,7 +3775,7 @@ void Kernel_RegionFreeSeed()
     CBT_StoreHeapID(slot, (CBT_HEAPID_T(1) << pc.baseDepth) + CBT_HEAPID_T(r));
     gBisector.Bisector[slot].subdivisionPattern = CBT_NO_SPLIT;
     gBisector.Bisector[slot].bisectorState = CBT_STATE_UNCHANGED;
-    gBisector.Bisector[slot].flags = CBT_FLAG_VISIBLE;
+    gBisector.Bisector[slot].flags = CBT_FLAG_CULL_VIEWS_ALL;
     gBisector.Bisector[slot].problematicNeighbor = CBT_INVALID_POINTER;
     gBisector.Bisector[slot].propagationID = CBT_INVALID_POINTER;
     gBisector.Bisector[slot].indices0 = CBT_INVALID_POINTER;

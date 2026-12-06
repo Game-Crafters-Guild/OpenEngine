@@ -5,7 +5,6 @@
 #include <memory>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,6 +18,8 @@
 #include "Rendering/Core/PrevVisibleResetTracker.h"
 #include "Rendering/Core/RecomputeElision.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Core/RenderGraph/RGReadbackRing.h"
+#include "Types/FlatMap.h"
 
 namespace GameEngine
 {
@@ -241,6 +242,11 @@ class GPUCullingPipeline
     // only (same bail rule as the union/aggregate epilogue passes).
     void ScheduleOcclusionCullPass(RenderGraph::RGFrame& frame, GPUScene* scene, ViewId viewId,
                                    RenderGraph::RGTexture hzb, uint32_t hzbMipCount);
+    /// Returns true when ScheduleOcclusionCullPass will dispatch phase B for `viewId` and `hzb`
+    /// this frame, including when a pyramid change or missing history wakes an elided frame.
+    /// Makes the HZB cull pipeline on first use, as ScheduleOcclusionCullPass does.
+    bool WillRunOcclusionCullPass(const RenderGraph::RGFrame& frame, ViewId viewId,
+                                  RenderGraph::RGTexture hzb, uint32_t hzbMipCount);
 
     // Host-installed loader for the visibility_union.shaderpkg bytes.
     // Mirrors GPUScene::SetCullingShaderLoader — renderer-core does no
@@ -268,10 +274,8 @@ class GPUCullingPipeline
         return m_RecycledSlotsThisFrame;
     }
 
-    // Eventually-consistent per-slice occlusion stats (host-visible; values lag
-    // by up to frames-in-flight, same caveat as ReadScatterStats). Accumulated
-    // by the mode-2 phase-B dispatch; replaces the D6-deleted CPU visibility
-    // metric for the P3 gates. Zero until the first phase-B dispatch runs.
+    // Per-slice occlusion stats, accumulated by the mode-2 phase-B dispatch.
+    // Mirrors hzb_culling.comp's stats block (16 B).
     struct OcclusionStats
     {
         uint32_t frustumPassed = 0;  // instances that passed the frustum test
@@ -279,7 +283,20 @@ class GPUCullingPipeline
         uint32_t recovered = 0;      // phase-B draws (visible ∧ not-drawn-in-A)
         uint32_t prevVisibleNew = 0; // instances written into next frame's prevVisible
     };
-    OcclusionStats ReadOcclusionStats() const;
+    // The stats of the newest app frame whose phase-B work the GPU has
+    // completed. `frame` is that frame's BeginFrame count; `valid` is false
+    // until the first such frame. The last phase-B dispatch of a frame wins.
+    struct OcclusionStatsReading
+    {
+        OcclusionStats stats{};
+        uint64_t frame = 0;
+        bool valid = false;
+    };
+    // Replaces the reading with the newest completed frame, when there is a newer one.
+    // Phase B copies its stats only after the first call, so that call has no reading.
+    OcclusionStatsReading ReadOcclusionStats();
+    /// Render thread, after each frame's submission: the stats slot that frame opened takes its token.
+    void OnFrameSubmitted(const RenderGraph::RGFrame& frame, const IDevice::GpuSyncToken& token);
 
     // ── Idle recompute elision (frame-attribution lever #2) ──
     // The engine injects the frame's scene-content epochs + the resolved
@@ -290,10 +307,10 @@ class GPUCullingPipeline
     // frames, skips every culling dispatch declaration this frame: the
     // persistent visibility buffer already holds the exact bits a re-run
     // would write. The layout + range publication still run (deterministic
-    // CPU, consumers re-read per frame), phase-B reservations are marked
-    // consumed so ScheduleOcclusionCullPass no-ops, and the union/aggregate
-    // epilogue passes skip with the same decision. Pending prevVisible resets
-    // force a recompute (the reset fill must be declared before any skip).
+    // CPU, consumers re-read per frame); phase-B reservations skip when the
+    // view's pyramid matches the last phase-B input and wake when it changes.
+    // Pending prevVisible resets force a recompute (the reset fill must be
+    // declared before any skip).
     void SetElisionFrameContext(const ElisionFrameContext& ctx) { m_ElisionCtx = ctx; }
     // The per-material deformation margins (local meters, indexed by
     // GPUInstance::materialIndex) both culling kernels bind this frame, set
@@ -341,7 +358,18 @@ class GPUCullingPipeline
     // and the runtime visibility aggregate.
     void RequestOcclusionViewPipelines();
 
+    // Asks the device for the pipelines that a view culled by `strategy` binds beyond those of the
+    // default (frustum) view: the HZB cull when the strategy reserves an occlusion slice. Call it
+    // when a view selects the strategy. The pipeline asks again after a device rebuild.
+    void RequestPipelinesOfStrategy(const ICullingStrategy& strategy);
+
   private:
+    // Asks the device for the visibility union and the runtime visibility aggregate, which every
+    // culled view runs, and for the HZB cull once a strategy needed it. Called at creation and after
+    // a device rebuild. Asks nothing on a device that builds a request on the calling thread.
+    void RequestPipelinesAhead();
+    bool m_RequestsHzbCulling = false;
+
     IDevice* m_Device = nullptr;
     GPUCullingConfig m_Config{};
 
@@ -368,6 +396,7 @@ class GPUCullingPipeline
         uint32_t visibilityOffset = 0;
         uint32_t sliceInstanceCount = 0;
         bool consumed = false;
+        bool elidedAtEndFrame = false;
     };
     std::vector<OcclusionSliceReservation> m_OcclusionReservations;
     uint32_t m_FrameVisTotalBytes = 0; // EndFrameRG's buffer size, for deferred dispatch
@@ -377,11 +406,16 @@ class GPUCullingPipeline
     std::vector<CascadeCullingGroup> m_PendingCascadeGroups;
     std::vector<ViewVisibilityRange> m_ViewVisibilityRanges;
     std::vector<PerViewVisibilityInfo> m_ViewVisibilityLayout;
+    // The index in m_ViewVisibilityLayout of each pending cascade group's first slice, refilled by EndFrame.
+    std::vector<uint32_t> m_GroupFirstLayoutIndex;
 
     ComputePipelineId m_VisibilityUnionPipelineId{};
     PipelineHandle m_VisibilityUnionPipeline = INVALID_PIPELINE_HANDLE;
     bool m_VisibilityUnionPipelineAttempted = false;
     bool m_VisibilityUnionLoadFailureLogged = false;
+    // The transient set description of each union dispatch, made once. Binding 0 is the visibility buffer (read),
+    // 1 the any-view-visible flags (write) and 2 the view offsets (read).
+    const DescriptorSetDesc m_VisibilityUnionSetDesc;
     bool CreateVisibilityUnionPipeline();
     // Loads the shader and interns the pipeline once. Invalid while the shader is missing.
     ComputePipelineId InternVisibilityUnionPipeline();
@@ -397,6 +431,9 @@ class GPUCullingPipeline
     PipelineHandle m_RuntimeVisibilityPipeline = INVALID_PIPELINE_HANDLE;
     bool m_RuntimeVisibilityPipelineAttempted = false;
     bool m_RuntimeVisibilityLoadFailureLogged = false;
+    // The transient set description of each aggregate dispatch, made once. Binding 0 is the any-view-visible
+    // flags (read), 1 the instance buffer (read) and 2 the runtime-visible flags (atomic write).
+    const DescriptorSetDesc m_RuntimeVisibilitySetDesc;
     bool CreateRuntimeVisibilityPipeline();
     ComputePipelineId InternRuntimeVisibilityPipeline();
 
@@ -409,6 +446,8 @@ class GPUCullingPipeline
     // stationary by induction); the third is deliberate margin.
     static constexpr uint32_t kElisionSettleFrames = 3;
     RecomputeElisionGate m_ElisionGate;
+    // The gate's input record of each frame. Evaluate copies it and does not take it, so it keeps its storage.
+    ElisionInputBlob m_ElisionInputs;
     ElisionFrameContext m_ElisionCtx{};
     std::vector<float> m_MaterialDeformationMargins;
     // This frame's upload of m_MaterialDeformationMargins; invalid until the
@@ -442,18 +481,25 @@ class GPUCullingPipeline
     // first RenderGraph-arm use so the old-arm editor pays no duplicate VRAM.
     BufferHandle m_VisibilityBufferU{};
     size_t m_VisibilityBufferUBytes = 0;
+    // True after the visibility buffer could not be sized or allocated, until a frame sizes and allocates it:
+    // one error line per episode.
+    bool m_VisibilityBufferErrorReported = false;
+    // Logs the first visibility buffer failure of an episode: the rows, the slices and the bytes asked for.
+    void ReportVisibilityBufferError(uint64_t requiredBytes, uint64_t byteLimit);
     BufferHandle m_AnyViewVisibleU{};
     size_t m_AnyViewVisibleUBytes = 0;
     BufferHandle m_RuntimeVisibleU{};
 
     // ── R2.1 P2: two-phase HZB occlusion cull ──
-    // A single PSO (own 6-binding layout: +prevVisible SSBO, +HZB combined
+    // A single PSO (own 7-binding layout: +prevVisible SSBO, +HZB combined
     // image sampler, +stats SSBO on top of the frustum set) drives both phases;
     // GPUCullingData::hzbMode selects mode 1 (phase A) vs mode 2 (phase B).
     ComputePipelineId m_HzbCullingPipelineId{};
     PipelineHandle m_HzbCullingPipeline = INVALID_PIPELINE_HANDLE;
     bool m_HzbCullingPipelineAttempted = false;
     bool m_HzbCullingLoadFailureLogged = false;
+    // The transient set description of each phase A and phase B dispatch, made once.
+    const DescriptorSetDesc m_HzbCullingSetDesc;
     bool EnsureHzbCullingPipeline();
     ComputePipelineId InternHzbCullingPipeline();
     // Point-clamp sampler for the R32F pyramid (nearest — the HZB test reads
@@ -467,6 +513,22 @@ class GPUCullingPipeline
     TextureHandle m_HzbSentinel{};
     RenderGraph::RGTexture ImportHzbSentinel(RenderGraph::RGFrame& frame);
 
+    // The pyramid that phase B last culled against: its image and its extent.
+    struct OcclusionPyramidKey
+    {
+        uint64_t TextureId = 0;
+        uint32_t Width = 0;
+        uint32_t Height = 0;
+        uint32_t MipCount = 0;
+
+        bool operator==(const OcclusionPyramidKey&) const = default;
+    };
+    static OcclusionPyramidKey MakeOcclusionPyramidKey(const RenderGraph::RGFrame& frame,
+                                                       RenderGraph::RGTexture hzb,
+                                                       uint32_t hzbMipCount);
+    bool OcclusionReservationRuns(const OcclusionSliceReservation& reservation,
+                                  const OcclusionPyramidKey& pyramid) const;
+
     // Persistent per-HZB-view visibility history (GPU-only, N×4 B, indexed by
     // GLOBAL instance index). First-touch filled to ALL-ONES (0xFFFFFFFF) so
     // frame 1 phase A draws everything — unknown visibility must mean VISIBLE,
@@ -478,8 +540,9 @@ class GPUCullingPipeline
         BufferHandle buffer{};
         size_t bytes = 0;
         std::string importName; // stable per-view RenderDoc label
+        OcclusionPyramidKey lastPyramid{};
     };
-    std::unordered_map<ViewId, PrevVisibleView> m_PrevVisible;
+    FlatMap<ViewId, PrevVisibleView> m_PrevVisible;
     RenderGraph::RGBuffer ImportPrevVisible(RenderGraph::RGFrame& frame, ViewId viewId,
                                             uint32_t instanceCount);
 
@@ -506,9 +569,21 @@ class GPUCullingPipeline
                                       uint32_t prevVisibleBytes,
                                       const std::vector<std::pair<uint32_t, uint32_t>>& runs);
 
-    // Host-visible per-slice stats, reset + accumulated by the mode-2 dispatch.
+    // Device-local per-slice stats, reset + accumulated by the mode-2 dispatch,
+    // which then copies them into this app frame's readback slot once a reader exists.
     BufferHandle m_OcclusionStatsU{};
     RenderGraph::RGBuffer ImportOcclusionStats(RenderGraph::RGFrame& frame);
+    // One slot per app frame; payload = the frame's BeginFrame count (m_ElisionFrameStamp).
+    RenderGraph::RGReadbackRing<uint64_t> m_OcclusionReadback;
+    // The slot this app frame's phase-B dispatches copy into; opened by the first one.
+    BufferHandle m_OcclusionSlot{};
+    bool m_OcclusionSlotOpened = false;
+    // True after the first ReadOcclusionStats: until then no slot opens and no copy runs.
+    bool m_OcclusionStatsRead = false;
+    OcclusionStatsReading m_OcclusionReading{};
+    // The slot for this app frame, opening it on the first call. Invalid when no
+    // slot is free or nobody has read the stats yet.
+    BufferHandle OcclusionSlotForThisFrame(const RenderGraph::RGFrame& frame);
 
     // Records ONE hzb_culling dispatch into `visibility`'s slice. `hzb` is the
     // pyramid (mode 2) or the sentinel (mode 1); cullingData.hzbMode selects the

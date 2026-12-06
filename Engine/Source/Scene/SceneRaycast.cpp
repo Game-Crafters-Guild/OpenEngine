@@ -19,6 +19,7 @@
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/Ray.h"
 #include "Mathematics/Vector4.h"
 #include "MeshPicking/MeshBvh.h"
 #include "MeshPicking/PickTypes.h"
@@ -40,6 +41,8 @@ namespace
 {
 
 using Mathematics::Vector3;
+
+using Mathematics::WorldRay;
 
 // Produce the renderer's model GUID and a validity flag (some renderers
 // haven't been assigned a model yet).
@@ -96,7 +99,7 @@ const Mesh* ResolveRegisteredCpuMesh(const Components::MeshRenderer& mr, Pickabl
 
 // World-space triangle normal at the hit: the local face normal through the inverse transpose of
 // the world matrix's upper 3x3, renormalized, so it stays perpendicular to the face under
-// non-uniform scale. `inverseWorld` is the inverse of the entity's world matrix.
+// non-uniform scale. `inverseWorld` is the inverse of the entity's matrix; its translation is not read.
 Vector3 ComputeWorldNormal(const Mesh& mesh,
                            uint32 triangleIndex,
                            const Mathematics::Matrix4x4& inverseWorld)
@@ -156,7 +159,8 @@ Vector3 ComputeAabbHitNormal(const Mathematics::AABB& box, const Vector3& point)
     return best->Normal;
 }
 
-bool FillBoundsFallbackHit(const Mathematics::Ray3D& ray,
+// `box` is the entity's box in the frame of the ray's origin.
+bool FillBoundsFallbackHit(const WorldRay& ray,
                            GameEngine::ECS::EntityHandle entity,
                            const Mathematics::AABB& box,
                            float32 boxEntry,
@@ -165,17 +169,15 @@ bool FillBoundsFallbackHit(const Mathematics::Ray3D& ray,
     if (boxEntry < 0.0f)
         boxEntry = 0.0f;
 
-    const Vector3 worldHit(ray.origin.x + ray.direction.x * boxEntry,
-                           ray.origin.y + ray.direction.y * boxEntry,
-                           ray.origin.z + ray.direction.z * boxEntry);
+    const Vector3 hitFromOrigin = ray.Direction * boxEntry;
 
     outHit.Kind          = PickableKind::Bounds;
     outHit.Entity        = entity;
     outHit.SubmeshIndex  = 0u;
     outHit.TriangleIndex = ~0u;
     outHit.Barycentrics  = Vector3{};
-    outHit.Point = worldHit;
-    outHit.WorldNormal   = ComputeAabbHitNormal(box, worldHit);
+    outHit.Point         = ray.Origin + hitFromOrigin;
+    outHit.WorldNormal   = ComputeAabbHitNormal(box, hitFromOrigin);
     outHit.Distance      = boxEntry;
     return true;
 }
@@ -183,7 +185,7 @@ bool FillBoundsFallbackHit(const Mathematics::Ray3D& ray,
 // Inner narrow-phase test for a single entity. AABB cull, fetch CPU mesh,
 // transform the ray to local space, run BVH or brute-force per-triangle.
 // Returns true and fills outHit on hit. maxT bounds the ray length.
-bool TestEntityHit(const Mathematics::Ray3D& ray,
+bool TestEntityHit(const WorldRay& ray,
                    GameEngine::ECS::EntityHandle entity,
                    const Components::WorldTransform& worldXf,
                    const Components::MeshRenderer& mr,
@@ -200,10 +202,13 @@ bool TestEntityHit(const Mathematics::Ray3D& ray,
         return false;
 
     const Mathematics::BoundingBox kDefault{};
-    const Mathematics::Matrix4x4 worldM = worldXf.ToMatrix4x4(worldXf.GetPosition() - Mathematics::WorldPosition{});
-    const auto box = (bounds ? bounds->Box : kDefault).TransformToAABB(worldM.Data());
+    // The entity's matrix in the frame of the ray's origin: one subtraction in double. The box, the
+    // inverse and the local ray then hold 32-bit values of the size of the ray's reach.
+    const Mathematics::Matrix4x4 localToRay = worldXf.ToMatrix4x4(worldXf.GetPosition() - ray.Origin);
+    const auto box = (bounds ? bounds->Box : kDefault).TransformToAABB(localToRay.Data());
+    const Mathematics::Ray3D rayFromItsOrigin{Vector3{}, ray.Direction};
     float32 boxTMin = 0.0f, boxTMax = 0.0f;
-    if (!Mathematics::IntersectRayAABB(ray, box, boxTMin, boxTMax))
+    if (!Mathematics::IntersectRayAABB(rayFromItsOrigin, box, boxTMin, boxTMax))
         return false;
     const float32 boxEntry = (boxTMin >= 0.0f) ? boxTMin : 0.0f;
     if (boxEntry >= maxT)
@@ -227,13 +232,11 @@ bool TestEntityHit(const Mathematics::Ray3D& ray,
     if (kind == PickableKind::Mesh && !options.IncludeMeshes)
         return false;
 
-    const Mathematics::Matrix4x4 invM = Mathematics::Inverse(worldM);
+    const Mathematics::Matrix4x4 rayToLocal = Mathematics::Inverse(localToRay);
 
-    const Vector3 worldOrigin(ray.origin.x, ray.origin.y, ray.origin.z);
-    const Vector3 worldDir   (ray.direction.x, ray.direction.y, ray.direction.z);
-    const Vector3 localOrigin = invM.TransformPoint(worldOrigin);
-    const Vector3 localDirEnd = invM.TransformPoint(worldOrigin + worldDir);
-    const Vector3 localDir    = localDirEnd - localOrigin;
+    // The ray starts at the zero point of its own frame, so the direction's end is the direction.
+    const Vector3 localOrigin = rayToLocal.TransformPoint(Vector3{});
+    const Vector3 localDir    = rayToLocal.TransformPoint(ray.Direction) - localOrigin;
 
     MeshPicking::PickHit raw;
     bool hit = false;
@@ -241,7 +244,9 @@ bool TestEntityHit(const Mathematics::Ray3D& ray,
     const uint32 triCount = static_cast<uint32>(meshPtr->Indices.size() / 3u);
     if (triCount >= MeshPicking::kMeshAutoBvhThreshold)
     {
-        const MeshBvhLookup lookup = MeshBvhCache::Instance().TryGet(guid, mr.meshId, *meshPtr);
+        const MeshBvhLookup lookup = options.WaitForMeshBvh
+                                         ? MeshBvhLookup{MeshBvhCache::Instance().GetOrBuild(guid, mr.meshId, *meshPtr)}
+                                         : MeshBvhCache::Instance().TryGet(guid, mr.meshId, *meshPtr);
         // Testing every triangle instead would cost the calling thread what the job saves it.
         if (lookup.Pending)
         {
@@ -277,17 +282,13 @@ bool TestEntityHit(const Mathematics::Ray3D& ray,
     if (!hit || raw.Distance >= maxT)
         return false;
 
-    const Vector3 worldHit(ray.origin.x + ray.direction.x * raw.Distance,
-                           ray.origin.y + ray.direction.y * raw.Distance,
-                           ray.origin.z + ray.direction.z * raw.Distance);
-
     outHit.Kind          = kind;
     outHit.Entity        = entity;
     outHit.SubmeshIndex  = mr.meshId;
     outHit.TriangleIndex = raw.TriangleIndex;
     outHit.Barycentrics  = raw.Barycentrics;
-    outHit.Point = worldHit;
-    outHit.WorldNormal   = ComputeWorldNormal(*meshPtr, raw.TriangleIndex, invM);
+    outHit.Point         = ray.Origin + ray.Direction * raw.Distance;
+    outHit.WorldNormal   = ComputeWorldNormal(*meshPtr, raw.TriangleIndex, rayToLocal);
     outHit.Distance      = raw.Distance;
     return true;
 }
@@ -298,7 +299,7 @@ bool IsSkipped(GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle enti
     return host.SkipEntity && host.SkipEntity(world, entity);
 }
 
-bool RaycastSingleEntity(const Mathematics::Ray3D& ray,
+bool RaycastSingleEntity(const WorldRay& ray,
                          GameEngine::ECS::EntityHandle entity,
                          GameEngine::ECS::World& world,
                          float32 maxT,
@@ -328,7 +329,7 @@ bool IsIgnored(ECS::EntityHandle entity, const PickOptions& options)
 
 // Raycast one entity through a mesh handed over as data (HostRaycastInputs::ExtraMeshes): the same
 // narrow phase as a renderer's, with the layer and ignore rules.
-bool RaycastExtraMesh(const Mathematics::Ray3D& ray,
+bool RaycastExtraMesh(const WorldRay& ray,
                       ECS::World& world,
                       float32 maxT,
                       const PickOptions& options,
@@ -352,7 +353,7 @@ bool RaycastExtraMesh(const Mathematics::Ray3D& ray,
 }
 
 // Restricted-entity variant over the extra meshes: the first entry for the entity that hits.
-bool RaycastRestrictedExtraMesh(const Mathematics::Ray3D& ray,
+bool RaycastRestrictedExtraMesh(const WorldRay& ray,
                                 ECS::World& world,
                                 float32 maxT,
                                 const PickOptions& options,
@@ -418,8 +419,9 @@ void EnsureAssetReloadHookRegistered()
     s_LastDispatcher.store(&dispatcher, std::memory_order_release);
 }
 
-// A terrain surface hit as a scene pick. Terrain carries no triangle identity, so the
-// mesh-only fields stay at their "not applicable" defaults.
+// A terrain surface hit as a scene pick. Terrain carries no triangle identity, so the mesh-only
+// fields stay at their "not applicable" defaults. The point and the distance are the terrain
+// pick's (TerrainPickHit).
 PickHit MakeTerrainPick(const TerrainPickHit& terrainHit)
 {
     PickHit hit{};
@@ -428,7 +430,7 @@ PickHit MakeTerrainPick(const TerrainPickHit& terrainHit)
     hit.SubmeshIndex  = 0u;
     hit.TriangleIndex = ~0u;
     hit.Barycentrics  = Vector3{};
-    hit.Point = terrainHit.Point;
+    hit.Point         = terrainHit.Point;
     hit.WorldNormal   = terrainHit.WorldNormal;
     hit.Distance      = terrainHit.Distance;
     hit.CoarseHeight  = terrainHit.CoarseHeight;
@@ -448,7 +450,7 @@ TraverseRayOptions MakeTraverseOptions(const PickOptions& options, float32 maxDi
 
 // Tests the renderer of one TLAS leaf. False for an entity with no world transform or renderer and
 // for one the options skip; else TestEntityHit at the leaf's world transform.
-bool TestTlasLeaf(const Mathematics::Ray3D& ray,
+bool TestTlasLeaf(const WorldRay& ray,
                   GameEngine::ECS::World& world,
                   const TlasInstance& instance,
                   const PickOptions& options,
@@ -504,12 +506,15 @@ struct NearestHit
 
 }
 
-PickResult RaycastSceneForHost(const Mathematics::Ray3D& ray,
+PickResult RaycastSceneForHost(const Mathematics::WorldRay& ray,
                                GameEngine::ECS::World& world,
                                const PickOptions& options,
                                const HostRaycastInputs& host)
 {
     GE_CPU_PROFILE_SCOPE("SceneRaycast.RaycastScene");
+    // The walk splits the origin into a sector; an origin that the split cannot hold gives no hit.
+    if (!ray.Origin.IsInSectorRange())
+        return PickResult{};
     EnsureAssetReloadHookRegistered();
 
     NearestHit nearest;
@@ -538,8 +543,9 @@ PickResult RaycastSceneForHost(const Mathematics::Ray3D& ray,
         if (options.WaitForSceneTlas)
             tlas.WaitCurrent(world); // blocks only when something changed since the last request
 
-        // Leaves come in entry-t order. Once the next leaf's entry t exceeds the best
-        // confirmed hit, no further leaf can yield a closer hit.
+        // Leaves come in entry-t order, measured from the ray's exact origin as the hit distances
+        // are. Once the next leaf's entry t exceeds the best confirmed hit, no further leaf can
+        // yield a closer hit.
         auto considerLeaf = [&ray, &world, &options, &host, &nearest](
                                 const TlasInstance& instance, float32 tEnter, float32 /*tExit*/) -> bool {
             if (tEnter >= nearest.BestT)
@@ -577,16 +583,19 @@ PickResult RaycastSceneForHost(const Mathematics::Ray3D& ray,
     return nearest.Finish();
 }
 
-bool RaycastSceneAllForHost(const Mathematics::Ray3D& ray,
+bool RaycastSceneAllForHost(const Mathematics::WorldRay& ray,
                             GameEngine::ECS::World& world,
                             std::vector<PickHit>& outHits,
                             const PickOptions& options,
                             const HostRaycastInputs& host)
 {
     GE_CPU_PROFILE_SCOPE("SceneRaycast.RaycastSceneAll");
+    outHits.clear();
+    // The walk splits the origin into a sector; an origin that the split cannot hold gives no hit.
+    if (!ray.Origin.IsInSectorRange())
+        return false;
     EnsureAssetReloadHookRegistered();
 
-    outHits.clear();
     bool meshPending = false;
 
     const float32 maxT = std::min(options.MaxDistance, std::numeric_limits<float32>::max());
@@ -644,14 +653,14 @@ bool RaycastSceneAllForHost(const Mathematics::Ray3D& ray,
     return meshPending;
 }
 
-PickResult RaycastScene(const Mathematics::Ray3D& ray,
+PickResult RaycastScene(const Mathematics::WorldRay& ray,
                         GameEngine::ECS::World& world,
                         const PickOptions& options)
 {
     return RaycastSceneForHost(ray, world, options, HostRaycastInputs{});
 }
 
-bool RaycastSceneAll(const Mathematics::Ray3D& ray,
+bool RaycastSceneAll(const Mathematics::WorldRay& ray,
                      GameEngine::ECS::World& world,
                      std::vector<PickHit>& outHits,
                      const PickOptions& options)

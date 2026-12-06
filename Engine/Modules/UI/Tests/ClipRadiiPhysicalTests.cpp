@@ -27,6 +27,7 @@
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 #include "UI/UIPrimitive.h"
+#include "UIManager/UIRenderCacheAccess.h"
 
 #include <filesystem>
 #include <fstream>
@@ -36,6 +37,7 @@
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
+using RenderCache = UIRenderCacheAccess::RenderCache;
 using GameEngine::UITesting::FixedScalePlatform;
 using GameEngine::UITesting::IsolatedUIFixture;
 
@@ -94,9 +96,9 @@ const UI::UIClipRect* ClipSlotOf(const IsolatedUIFixture& fx, const std::string&
 {
     UIElement* root = fx.Manager().GetRootElement();
     UIElement* el = root ? root->FindById(HashStringId(id)) : nullptr;
-    if (!el || el->m_ClipSlotIdx == UI::kNoClip)
+    if (!el || UIRenderCacheAccess::Cache(*el).ClipSlotIndex == UI::kNoClip)
         return nullptr;
-    return fx.Manager().PeekClipRectForTesting(el->m_ClipSlotIdx);
+    return fx.Manager().PeekClipRectForTesting(UIRenderCacheAccess::Cache(*el).ClipSlotIndex);
 }
 
 void ExpectAllRadii(const UI::UIClipRect& cr, float expected, const char* what)
@@ -309,8 +311,9 @@ TEST(ClipRadiiPhysical, DrainSlotRewriteKeepsClipRadiiPhysical)
         GTEST_SKIP() << "no headless GPU device";
     ASSERT_TRUE(inited);
 
-    ASSERT_NE(fx.Clip->m_ClipSlotIdx, UI::kNoClip) << "overflow:hidden owner must own a clip slot";
-    const uint16_t slot = fx.Clip->m_ClipSlotIdx;
+    const RenderCache& clipCache = UIRenderCacheAccess::Cache(*fx.Clip);
+    ASSERT_NE(clipCache.ClipSlotIndex, UI::kNoClip) << "overflow:hidden owner must own a clip slot";
+    const uint16_t slot = clipCache.ClipSlotIndex;
     const UI::UIClipRect* baseClip = fx.Ui->PeekClipRectForTesting(slot);
     ASSERT_NE(baseClip, nullptr);
     const float baseClipY = baseClip->Rect[1];
@@ -319,7 +322,7 @@ TEST(ClipRadiiPhysical, DrainSlotRewriteKeepsClipRadiiPhysical)
     fx.Pump();
     ASSERT_NEAR(fx.Sv->GetScrollY(), kScrollPx, 0.5f) << "content must have scrolled";
 
-    const UI::UIClipRect* scrolled = fx.Ui->PeekClipRectForTesting(fx.Clip->m_ClipSlotIdx);
+    const UI::UIClipRect* scrolled = fx.Ui->PeekClipRectForTesting(clipCache.ClipSlotIndex);
     ASSERT_NE(scrolled, nullptr);
     ASSERT_NEAR(scrolled->Rect[1], baseClipY - kScrollPx * kDrainContentScale, 1.0f)
         << "instrument check: the drain must have rewritten this slot's rect";

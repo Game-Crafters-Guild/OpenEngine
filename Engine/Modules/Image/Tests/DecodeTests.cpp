@@ -179,6 +179,28 @@ TEST_F(ImageDecodeTest, WarnsWithTheReasonWhenTheImageDataDoesNotDecode)
     EXPECT_NE(m_Warnings->front().find("could not be decoded: "), std::string::npos) << m_Warnings->front();
 }
 
+// A PNG whose IHDR reads cleanly but whose stream ends right after IHDR with no IDAT
+// chunk still warns once with the file's name and stb_image's reason instead of failing
+// silently.
+TEST_F(ImageDecodeTest, WarnsWithTheReasonWhenAPngHasNoImageData)
+{
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    std::vector<uint8_t> header(13, 0);
+    WriteBigEndian32(header, 0, 16);
+    WriteBigEndian32(header, 4, 16);
+    header[8] = 8;
+    header[9] = 6; // RGBA
+    AppendChunk(png, "IHDR", header);
+
+    const Image::Image8 decoded = Image::Decode8(png, "Textures/no-idat.png", Image::DecodeChannels::Rgba);
+    Logger::Log::Flush();
+    EXPECT_FALSE(decoded.Valid);
+    EXPECT_TRUE(decoded.Pixels.empty());
+    ASSERT_EQ(m_Warnings->size(), 1u);
+    EXPECT_NE(m_Warnings->front().find("Textures/no-idat.png"), std::string::npos) << m_Warnings->front();
+    EXPECT_NE(m_Warnings->front().find("could not be decoded: "), std::string::npos) << m_Warnings->front();
+}
+
 // FromFile keeps a gray file gray (one channel, as R8 textures need); a request for
 // other channels converts: gray expands to opaque RGBA, RGB reduces to luma.
 TEST_F(ImageDecodeTest, Decode8KeepsTheFilesChannelsOrConvertsToTheRequestedOnes)

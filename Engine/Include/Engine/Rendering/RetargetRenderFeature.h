@@ -29,8 +29,9 @@ namespace Engine::Renderer
 //   4) EndFrame() clears the per-frame submission set and increments the
 //      frame counter; called immediately after BuildPasses.
 //
-// Default state (env var GE_RETARGET_GPU/r.RetargetGPU not set or not "1")
-// is OFF: SubmitCharacter is a no-op so the CPU fallback continues.
+// Default: the GPU dispatch is ON. GE_RETARGET_CPU=1 (or r.RetargetCPU=1) turns
+// it off for the feature and for HumanoidRetargetSystem alike: both read the one
+// flag through IsRetargetCPUOnly(), and the feature latches it in Initialize().
 //
 // IMPORTANT — math drift vs CPU pipeline (as of Phase 25.3):
 //   The compute shaders here implement the OLD Mode A formulation
@@ -107,9 +108,6 @@ public:
                      float deltaTime);
 
 private:
-    // Reads GE_RETARGET_GPU / r.RetargetGPU env var on first call; cached.
-    static bool ReadEnvFlag();
-
     GameEngine::Rendering::IDevice* m_Device = nullptr;
     RetargetGPUDataStore            m_DataStore;
     bool                            m_Initialized = false;

@@ -1,10 +1,13 @@
-// DescriptorSetCache alone, then IDevice::GetOrCreateDescriptorSet on each backend in the build.
+// DescriptorSetCache alone, then IDevice::GetOrCreateDescriptorSet on each backend in the build. Last, the test
+// device of one interface while GE_GFX_API names another.
 
 #include <gtest/gtest.h>
 
 #include "Rendering/Core/Device.h"
 
 #include "Memory/AllocationCountScope.h"
+#include "ScopedEnvVar.h"
+#include "TestGraphicsInterfaces.h"
 
 #include "../Source/Core/DescriptorSetCache.h"
 
@@ -78,35 +81,6 @@ TEST(DescriptorSetCache, SetThatLosesItsKeyExpiresOnTheAgeRule)
 namespace
 {
 
-std::vector<GraphicsAPI> BackendsInThisBuild()
-{
-    std::vector<GraphicsAPI> apis;
-#if defined(RENDERING_HAS_VULKAN)
-    apis.push_back(GraphicsAPI::Vulkan);
-#endif
-#if defined(RENDERING_HAS_METAL)
-    apis.push_back(GraphicsAPI::Metal);
-#endif
-    return apis;
-}
-
-std::string BackendName(const ::testing::TestParamInfo<GraphicsAPI>& info)
-{
-    return info.param == GraphicsAPI::Vulkan ? "Vulkan" : "Metal";
-}
-
-std::unique_ptr<IDevice> CreateHeadlessDevice(GraphicsAPI api)
-{
-    DeviceDesc desc{};
-    desc.preferredAPI = api;
-    desc.enableDynamicRendering = true;
-    desc.enableSwapchain = false;
-    auto device = DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc) || device->GetAPI() != api)
-        return nullptr;
-    return device;
-}
-
 // Sets from GetOrCreateDescriptorSet over one storage buffer. A call that allocates nothing on
 // this thread returned a cached set: a build allocates for the backend set and the cache entry.
 class DescriptorSetContentCacheTest : public ::testing::TestWithParam<GraphicsAPI>
@@ -114,9 +88,14 @@ class DescriptorSetContentCacheTest : public ::testing::TestWithParam<GraphicsAP
   protected:
     void SetUp() override
     {
-        m_Device = CreateHeadlessDevice(GetParam());
+        DeviceDesc deviceDesc{};
+        deviceDesc.preferredAPI = GetParam();
+        deviceDesc.enableDynamicRendering = true;
+        deviceDesc.enableSwapchain = false;
+        std::string skipReason;
+        m_Device = GameEngine::TestUtils::CreateTestDeviceOfInterface(deviceDesc, skipReason);
         if (!m_Device)
-            GTEST_SKIP() << "no headless device for this backend";
+            GTEST_SKIP() << skipReason;
         m_Layout = StorageBufferLayout();
         for (BufferHandle& buffer : m_Buffers)
         {
@@ -245,6 +224,36 @@ TEST_P(DescriptorSetContentCacheTest, UnusedSetLivesForTheKeptFramesThenIsRebuil
                                << " frames without use";
 }
 
-INSTANTIATE_TEST_SUITE_P(Backends, DescriptorSetContentCacheTest, ::testing::ValuesIn(BackendsInThisBuild()),
-                         BackendName);
-GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(DescriptorSetContentCacheTest);
+INSTANTIATE_TEST_SUITE_P(Backends, DescriptorSetContentCacheTest,
+                         ::testing::ValuesIn(GameEngine::TestUtils::GraphicsInterfacesInThisBuild()),
+                         GameEngine::TestUtils::GraphicsInterfaceInstanceName);
+
+// GE_GFX_API names another interface of the build: a test device of this interface is none, with the reason, and
+// never the override's device under the name of this interface. Each of the first two interfaces is asked for under
+// the override of the other.
+TEST(TestDeviceOfInterface, IsNoDeviceWhenGraphicsApiOverrideNamesAnotherInterface)
+{
+    const std::vector<GraphicsAPI> interfaces = GameEngine::TestUtils::GraphicsInterfacesInThisBuild();
+    if (interfaces.size() < 2)
+        GTEST_SKIP() << "the build has one graphics interface";
+    for (std::size_t asked = 0; asked < 2; ++asked)
+    {
+        const GameEngine::Rendering::Tests::ScopedEnvVar overrideApi(
+            "GE_GFX_API", GameEngine::TestUtils::GraphicsInterfaceName(interfaces[1 - asked]));
+        DeviceDesc desc{};
+        desc.preferredAPI = interfaces[asked];
+        desc.enableSwapchain = false;
+        std::string skipReason;
+        const std::unique_ptr<IDevice> device = GameEngine::TestUtils::CreateTestDeviceOfInterface(desc, skipReason);
+        if (device)
+        {
+            ADD_FAILURE() << "a " << GameEngine::TestUtils::GraphicsInterfaceName(device->GetAPI())
+                          << " device for the " << GameEngine::TestUtils::GraphicsInterfaceName(interfaces[asked])
+                          << " instance";
+            device->Shutdown();
+        }
+        RecordProperty(std::string("skipReason") + GameEngine::TestUtils::GraphicsInterfaceName(interfaces[asked]),
+                       skipReason);
+        EXPECT_FALSE(skipReason.empty());
+    }
+}

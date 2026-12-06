@@ -1,5 +1,7 @@
 #include "Markups/MarkupEditorBridge.h"
 
+#include "UndoRedo/History/HistoryReplayScope.h"
+
 #include "Components/Name.h"
 #include "Components/SceneEntityTag.h"
 #include "Components/Spline/SplineComponent.h"
@@ -46,13 +48,26 @@ struct SavedTag
 };
 
 // The saved viewer state as read: per scene key, the hidden tags and each tag's last look.
-using HiddenByScene = std::unordered_map<std::string, std::unordered_set<std::string>>;
-using SeenByScene = std::unordered_map<std::string, std::unordered_map<std::string, int64>>;
+using HiddenByScene =
+    FastHashMap<std::string, FastHashSet<std::string, StringHash, std::equal_to<>>, StringHash, std::equal_to<>>;
+using SeenByScene =
+    FastHashMap<std::string, FastHashMap<std::string, int64, StringHash, std::equal_to<>>, StringHash, std::equal_to<>>;
 
 bool IsTouchingKind(EditorChangeNotifications::ChangeKind kind)
 {
     return kind == EditorChangeNotifications::ChangeKind::Commit ||
            kind == EditorChangeNotifications::ChangeKind::UndoRedo;
+}
+
+void NotifyUntrackedMarkupChange(EditorChangeNotifications& notifications, ECS::World& world,
+                                 ECS::EntityHandle entity)
+{
+    EditorChangeNotifications::ComponentChangedEvent event;
+    event.world = &world;
+    event.entity = entity;
+    event.componentType = ECS::GetComponentTypeId<Components::Markup>();
+    event.Untracked = true;
+    notifications.NotifyComponentChanged(event);
 }
 
 bool IsMarkupPart(ECS::ComponentTypeId type)
@@ -87,25 +102,30 @@ void CloseOpenRegionOutline(ECS::World& world, ECS::EntityHandle entity)
 // How far two transform values may differ and still be the same: a commit writes back what
 // it read, rounding included.
 constexpr float32 kEditEpsilon = 1.0e-4f;
+// How far a position may move, in meters, and still be the same place. Absolute, so it is the
+// same at every distance from the origin.
+constexpr float32 kEditMoveEpsilonMeters = 1.0e-4f;
 
 bool Differs(float32 a, float32 b)
 {
     return std::fabs(a - b) > kEditEpsilon * std::max(1.0f, std::max(std::fabs(a), std::fabs(b)));
 }
 
-float32 ColumnLength(const float32 (&matrix)[16], int column)
+float32 ColumnLength(const Mathematics::Matrix3x3& basis, int column)
 {
-    const float32* c = matrix + column * 4;
-    return std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+    return Mathematics::Vector3(basis[column]).Length();
 }
 
-// Moved, Resized and Rotated as the two column-major matrices differ: the translation, the
-// axes' lengths, and the axes' directions.
-uint8 TransformChanges(const float32 (&before)[16], const float32 (&after)[16])
+// Moved, Resized and Rotated as two placements differ: the position, the axes' lengths, and the
+// axes' directions. The move is the positions' difference in double, rounded once.
+uint8 TransformChanges(const Mathematics::WorldPosition& positionBefore, const Mathematics::Matrix3x3& before,
+                       const Mathematics::WorldPosition& positionAfter, const Mathematics::Matrix3x3& after)
 {
     using MarkupECS::MarkupEditChange;
     uint8 changes = 0;
-    if (Differs(before[12], after[12]) || Differs(before[13], after[13]) || Differs(before[14], after[14]))
+    const Mathematics::Vector3 move = positionAfter - positionBefore;
+    if (std::fabs(move.x) > kEditMoveEpsilonMeters || std::fabs(move.y) > kEditMoveEpsilonMeters ||
+        std::fabs(move.z) > kEditMoveEpsilonMeters)
         changes |= static_cast<uint8>(MarkupEditChange::Moved);
     bool resized = false;
     bool rotated = false;
@@ -117,7 +137,7 @@ uint8 TransformChanges(const float32 (&before)[16], const float32 (&after)[16])
         if (lengthBefore <= 0.0f || lengthAfter <= 0.0f)
             continue;
         for (int row = 0; row < 3; ++row)
-            rotated = rotated || Differs(before[column * 4 + row] / lengthBefore, after[column * 4 + row] / lengthAfter);
+            rotated = rotated || Differs(before[column][row] / lengthBefore, after[column][row] / lengthAfter);
     }
     if (resized)
         changes |= static_cast<uint8>(MarkupEditChange::Resized);
@@ -315,15 +335,17 @@ MarkupEditorBridge::EditBaseline MarkupEditorBridge::ReadBaseline(const ECS::Wor
 {
     EditBaseline baseline;
     if (const auto* transform = world.GetComponent<Components::Transform>(entity))
-        std::copy_n(transform->ToMatrix4x4(transform->GetPosition() - Mathematics::WorldPosition{}).Data(), 16,
-                    baseline.Matrix);
+    {
+        baseline.Position = transform->GetPosition();
+        baseline.Basis = transform->Basis;
+    }
     if (const auto* name = world.GetComponent<Components::Name>(entity))
         baseline.Name = name->View();
     if (const auto* volume = world.GetComponent<Components::MarkupVolume>(entity))
         baseline.Shape = static_cast<uint8>(volume->Shape);
     baseline.Region = world.GetComponent<Components::MarkupRegion>(entity) != nullptr;
     if (const auto* markup = world.GetComponent<Components::Markup>(entity))
-        std::copy(std::begin(markup->Color), std::end(markup->Color), baseline.Color);
+        baseline.Color = ColorSRGB(markup->Color[0], markup->Color[1], markup->Color[2], markup->Color[3]);
     return baseline;
 }
 
@@ -356,12 +378,13 @@ uint8 MarkupEditorBridge::TakeEditChanges(const ECS::World& world, ECS::EntityHa
     // A box converted to a region stands at its label point over the same footprint: the new
     // transform is the conversion's, not a move or a resize.
     uint8 changes = !before.Region && now.Region ? static_cast<uint8>(MarkupEditChange::Converted)
-                                                 : TransformChanges(before.Matrix, now.Matrix);
+                                                 : TransformChanges(before.Position, before.Basis,
+                                                                    now.Position, now.Basis);
     if (before.Name != now.Name)
         changes |= static_cast<uint8>(MarkupEditChange::Renamed);
     if (before.Shape != now.Shape)
         changes |= static_cast<uint8>(MarkupEditChange::Reshaped);
-    if (!std::equal(std::begin(before.Color), std::end(before.Color), std::begin(now.Color)))
+    if (before.Color != now.Color)
         changes |= static_cast<uint8>(MarkupEditChange::Recolored);
     found->second = std::move(now);
     return changes;
@@ -725,7 +748,7 @@ const MarkupRegionFrameGround& MarkupEditorBridge::RegionFrameGroundOf(ECS::Worl
 
 void MarkupEditorBridge::OnComponentChanged(const EditorChangeNotifications::ComponentChangedEvent& event)
 {
-    if (!event.world || !IsTouchingKind(event.kind) || !IsMarkupPart(event.componentType))
+    if (!event.world || event.Untracked || !IsTouchingKind(event.kind) || !IsMarkupPart(event.componentType))
         return;
     auto* service = MarkupECS::MarkupService::TryGet();
     if (!service || !event.world->IsValid(event.entity) || !event.world->GetComponent<Components::Markup>(event.entity))
@@ -740,7 +763,8 @@ void MarkupEditorBridge::OnComponentChanged(const EditorChangeNotifications::Com
     const MarkupECS::MarkupNotes* notes = service->FindNotes(*event.world, event.entity);
     if (!notes)
     {
-        (void)service->BeginMarkup(*event.world, event.entity, CurrentAuthor(), Now());
+        if (service->BeginMarkup(*event.world, event.entity, CurrentAuthor(), Now()))
+            NotifyUntrackedMarkupChange(m_Notifications, *event.world, event.entity);
         return;
     }
     // An undo can shorten the thread below the length at the last look; the entries
@@ -749,10 +773,16 @@ void MarkupEditorBridge::OnComponentChanged(const EditorChangeNotifications::Com
     if (const auto seen = state.Seen.find(event.entity);
         seen != state.Seen.end() && seen->second.RevisionKnown && seen->second.EntryCount > notes->Entries.size())
         seen->second.EntryCount = notes->Entries.size();
+    if (HistoryReplayScope::IsActive())
+    {
+        (void)TakeEditChanges(*event.world, event.entity);
+        return;
+    }
     if (const uint8 changes = TakeEditChanges(*event.world, event.entity); changes != 0)
         (void)service->RecordEdit(*event.world, event.entity, changes, CurrentAuthor(), Now());
     else
         (void)service->Touch(*event.world, event.entity, CurrentAuthor(), Now());
+    NotifyUntrackedMarkupChange(m_Notifications, *event.world, event.entity);
 }
 
 void MarkupEditorBridge::OnWorldStructureChanged(const EditorChangeNotifications::WorldStructureChangedEvent& event)

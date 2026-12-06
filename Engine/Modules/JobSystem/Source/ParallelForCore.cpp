@@ -47,6 +47,7 @@
 
 #include "JobSystem/WorkStealingThreadPool.h"
 
+#include "ForkSchedulingClassRun.h"
 #include "Platform/Thread.h"
 
 #include <algorithm>
@@ -103,6 +104,8 @@ struct RunBlock
     const std::function<size_t()>* KeepQueued = nullptr; // ParallelForOptions::HelpersToKeepQueued
     WorkStealingThreadPool* Pool = nullptr;
     JobPriority HelperClass = JobPriority::Normal;
+    // The forking thread's scheduling class, which every helper runs at, at least (ForkSchedulingClassRun).
+    int32 ForkSchedulingClass = 0;
 #if GE_DEBUG_INSTRUMENTATION
     // The forking thread's frame-joined bit, which every helper runs with.
     bool FrameJoined = false;
@@ -245,6 +248,7 @@ class ClaimHelper
         std::atomic<uint32>* const unstarted = m_Unstarted;
         GiveBackUnstartedCount();
         RunBlock& block = *m_Block;
+        Detail::ForkSchedulingClassRun schedulingClassRun;
         // (0)
         if (!IsOpenWithUnitsLeft(block.Claim.load(std::memory_order_acquire), block.UnitCount))
         {
@@ -266,6 +270,7 @@ class ClaimHelper
             Reset();
             return;
         }
+        schedulingClassRun.Raise(block.ForkSchedulingClass);
 
         if (block.Admission == nullptr)
         {
@@ -546,6 +551,7 @@ bool WorkStealingThreadPool::RunParallelFor(WorkStealingThreadPool* pool, bool (
     block->Queued.store(static_cast<uint32>(helpers), std::memory_order_relaxed);
     block->Pool = pool;
     block->HelperClass = helperClass;
+    block->ForkSchedulingClass = GameEngine::Platform::GetCurrentThreadSchedulingClass();
 #if GE_DEBUG_INSTRUMENTATION
     block->FrameJoined = GameEngine::Memory::Detail::IsFrameJoined();
 #endif

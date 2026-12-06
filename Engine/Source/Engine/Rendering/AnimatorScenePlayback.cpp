@@ -453,13 +453,22 @@ void BootstrapSceneAnimators(ECS::World& world, AssetManager& assetManager)
     RecordAppliedClipSpeeds(world, clipRoots);
 }
 
-void ProcessClipAnimatorCommands(ECS::World& world)
+// With no index, the walk groups every Parent edge again: the callers that run once (scripts, the start of play).
+static void CollectCommandSubtree(ECS::World& world,
+                                  ECS::EntityHandle rootEntity,
+                                  Components::ParentRelationIndex* parentIndex,
+                                  std::vector<ECS::EntityHandle>& subtree)
 {
-    auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-    ProcessClipAnimatorCommands(world, assetManager);
+    if (parentIndex)
+        CollectEntitiesInSubtree(world, rootEntity, *parentIndex, subtree);
+    else
+        CollectEntitiesInSubtree(world, rootEntity, subtree);
 }
 
-void ProcessClipAnimatorCommands(ECS::World& world, AssetManager& assetManager)
+static void ProcessClipCommands(ECS::World& world,
+                                AssetManager& assetManager,
+                                Components::ParentRelationIndex* parentIndex,
+                                std::vector<ECS::EntityHandle>& subtree)
 {
     std::vector<ECS::EntityHandle> playedRoots;
     world.Query<ECS::Write<Animator>>().Each([&](ECS::EntityHandle rootEntity, Animator& animator) {
@@ -478,8 +487,7 @@ void ProcessClipAnimatorCommands(ECS::World& world, AssetManager& assetManager)
                  animator.source == AnimatorPlaybackSource::Controller))
             {
                 animator.pendingCommand = AnimatorPlaybackCommand::None;
-                std::vector<ECS::EntityHandle> subtree;
-                CollectEntitiesInSubtree(world, rootEntity, subtree);
+                CollectCommandSubtree(world, rootEntity, parentIndex, subtree);
                 StartAnimatorFromSource(world, assetManager, animator, subtree);
                 return;
             }
@@ -490,8 +498,7 @@ void ProcessClipAnimatorCommands(ECS::World& world, AssetManager& assetManager)
             return;
         }
 
-        std::vector<ECS::EntityHandle> subtree;
-        CollectEntitiesInSubtree(world, rootEntity, subtree);
+        CollectCommandSubtree(world, rootEntity, parentIndex, subtree);
 
         const AnimatorPlaybackCommand command = animator.pendingCommand;
         if (command == AnimatorPlaybackCommand::Stop)
@@ -535,6 +542,25 @@ void ProcessClipAnimatorCommands(ECS::World& world, AssetManager& assetManager)
     RecordAppliedClipSpeeds(world, playedRoots);
 }
 
+void ProcessClipAnimatorCommands(ECS::World& world)
+{
+    ProcessClipAnimatorCommands(world, EngineCore::GetInstance().GetAssetManager());
+}
+
+void ProcessClipAnimatorCommands(ECS::World& world, AssetManager& assetManager)
+{
+    std::vector<ECS::EntityHandle> subtree;
+    ProcessClipCommands(world, assetManager, nullptr, subtree);
+}
+
+void ProcessClipAnimatorCommands(ECS::World& world,
+                                 AssetManager& assetManager,
+                                 Components::ParentRelationIndex& parentIndex,
+                                 std::vector<ECS::EntityHandle>& subtree)
+{
+    ProcessClipCommands(world, assetManager, &parentIndex, subtree);
+}
+
 void RecordAppliedClipSpeeds(ECS::World& world, const std::vector<ECS::EntityHandle>& roots)
 {
     for (ECS::EntityHandle rootEntity : roots)
@@ -547,31 +573,30 @@ void RecordAppliedClipSpeeds(ECS::World& world, const std::vector<ECS::EntityHan
     }
 }
 
-void ApplyClipAnimatorSpeeds(ECS::World& world)
+void ApplyClipAnimatorSpeeds(ECS::World& world, Components::ParentRelationIndex& parentIndex, ClipSpeedScratch& scratch)
 {
-    std::vector<ECS::EntityHandle> untrackedRoots;
-    std::vector<ECS::EntityHandle> changedRoots;
+    scratch.UntrackedRoots.clear();
+    scratch.ChangedRoots.clear();
     world.Query<ECS::Read<Animator>>().Each([&](ECS::EntityHandle rootEntity, const Animator& animator) {
         if (!animator.active || animator.source != AnimatorPlaybackSource::Clip)
             return;
         const auto* state = world.GetComponent<ClipPlaybackState>(rootEntity);
         if (!state)
-            untrackedRoots.push_back(rootEntity);
+            scratch.UntrackedRoots.push_back(rootEntity);
         else if (state->appliedSpeedScale != animator.speedScale)
-            changedRoots.push_back(rootEntity);
+            scratch.ChangedRoots.push_back(rootEntity);
     });
 
     // A start or a Play command records the speedScale it applies. A root with no record has not
     // started, so its start applies the speed: record speedScale only.
-    RecordAppliedClipSpeeds(world, untrackedRoots);
+    RecordAppliedClipSpeeds(world, scratch.UntrackedRoots);
 
-    std::vector<ECS::EntityHandle> subtree;
-    for (ECS::EntityHandle rootEntity : changedRoots)
+    for (ECS::EntityHandle rootEntity : scratch.ChangedRoots)
     {
         const Animator* animator = world.GetComponent<Animator>(rootEntity);
         const float32 speedScale = animator->speedScale;
-        CollectEntitiesInSubtree(world, rootEntity, subtree);
-        ApplyClipSpeedToSubtree(world, AnimatorPlaybackSpeed(*animator), subtree);
+        CollectEntitiesInSubtree(world, rootEntity, parentIndex, scratch.Subtree);
+        ApplyClipSpeedToSubtree(world, AnimatorPlaybackSpeed(*animator), scratch.Subtree);
         world.GetComponentForWrite<ClipPlaybackState>(rootEntity)->appliedSpeedScale = speedScale;
     }
 }

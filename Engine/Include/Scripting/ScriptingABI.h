@@ -39,6 +39,11 @@ extern "C" {
 typedef uint64_t GE_Handle;          // Opaque handle for engine objects
 typedef uint64_t GE_DomainHandle;    // Opaque handle for a managed domain (ALC)
 
+// Opaque entity identifier: the value of ECS::EntityHandle::Bits(), the index in the low 32 bits and the
+// version in the high 32 bits.
+// 0 is reserved to mean "none/invalid" at the ABI boundary.
+typedef uint64_t GE_ECS_Entity;
+
 typedef enum GE_Result {
     GE_Result_Ok = 0,
     GE_Result_Fail = -1,
@@ -318,7 +323,8 @@ GE_API GE_Result GE_CDECL GE_GetLastScriptError(char* buffer, int32_t bufferLen,
 //
 // GE_GameUI_* is the DOCUMENT layer and the only place an entity id appears: mapping an
 // entity to a mounted UIDocument subtree is what the gameplay GameUIHost is for. It has
-// exactly one function — resolve an element and report its instance id.
+// two functions: resolve an element by id, and find the element that takes the pointer at
+// a point. Both report the element's instance id.
 //
 // GE_UIElement_* is the ELEMENT layer: an instance id and nothing else, no entity, no
 // document, no ECS. Every call re-resolves the live element through the published host's
@@ -411,7 +417,12 @@ typedef void(GE_CDECL* GE_UIEventCallback)(const GE_UIEventData* ev, void* user)
 
 // entityId == 0 searches every mounted document (lowest entity id wins); a specific id
 // scopes to that one UIDocument. GE_Result_NotFound until the subtree has mounted.
-GE_API GE_Result GE_CDECL GE_GameUI_FindElement(uint64_t entityId, const char* id, uint64_t* outInstanceId);
+GE_API GE_Result GE_CDECL GE_GameUI_FindElement(GE_ECS_Entity entityId, const char* id, uint64_t* outInstanceId);
+
+// The topmost element that takes the pointer at (x, y), in UI pixels from the game UI's top-left corner
+// (GE_UIElement_GetRect's space), from the last layout. NotFound when nothing there takes it (also open
+// screen) or with no gameplay host; InvalidArg for a null out-parameter or a point that is not finite.
+GE_API GE_Result GE_CDECL GE_GameUI_FindPointerTargetAt(float x, float y, uint64_t* outInstanceId);
 
 GE_API GE_Result GE_CDECL GE_UIElement_SetWidthPercent(uint64_t instanceId, float pct);
 

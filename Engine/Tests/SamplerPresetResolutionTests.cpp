@@ -100,6 +100,22 @@ TEST(SamplerPresetResolution, LinearClampAnisotropicIsTheMaterialSamplerClampedT
     EXPECT_EQ(ResolveOn(SamplerPreset::LinearClampAnisotropic, FullProfileDevice(1.0f)).maxAnisotropy, 1.0f);
 }
 
+// The sampler of a far form's atlas: the material sampler's trilinear repeat with no anisotropy on
+// either tier, so a read the surface clamps inside one frame stays inside it.
+TEST(SamplerPresetResolution, LinearRepeatIsotropicIsTheMaterialSamplerWithoutAnisotropy)
+{
+    for (const RenderingDeviceCapabilities& caps : {FullProfileDevice(16.0f), CompatibilityProfileDevice(16.0f)})
+    {
+        const SamplerDesc desc = ResolveOn(SamplerPreset::LinearRepeatIsotropic, caps);
+        EXPECT_EQ(desc.maxAnisotropy, 1.0f) << "bindless " << caps.supportsBindlessResources;
+        EXPECT_EQ(desc.minFilter, 1u);
+        EXPECT_EQ(desc.magFilter, 1u);
+        EXPECT_EQ(desc.mipFilter, 1u) << "not trilinear";
+        EXPECT_EQ(desc.addressModeU, 0u);
+        EXPECT_EQ(desc.addressModeV, 0u);
+    }
+}
+
 // The bindless sampler array is filled in SamplerPreset enum order, so each GE_TS_* index the
 // shaders select a sampler by must equal its preset's value. Read from the shipped include: a
 // drifted literal samples through a different preset (4 is PointRepeat) and still compiles.
@@ -128,7 +144,8 @@ TEST(SamplerPresetResolution, TheShaderSamplerIndicesAreTheEnumValues)
 TEST(SamplerPresetResolution, EveryOtherPresetStaysIsotropic)
 {
     constexpr std::array kIsotropicPresets = {SamplerPreset::LinearClamp, SamplerPreset::BilinearRepeat,
-                                              SamplerPreset::PointClamp, SamplerPreset::PointRepeat};
+                                              SamplerPreset::PointClamp, SamplerPreset::PointRepeat,
+                                              SamplerPreset::LinearRepeatIsotropic};
     for (const RenderingDeviceCapabilities& caps : {FullProfileDevice(16.0f), CompatibilityProfileDevice(16.0f)})
     {
         for (const SamplerPreset preset : kIsotropicPresets)

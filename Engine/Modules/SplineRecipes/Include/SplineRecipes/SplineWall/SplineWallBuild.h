@@ -29,7 +29,7 @@ namespace GameEngine::SplineRecipes
 // (SplineGeometry::StepTopsAtPoints) and bring the stream's WorldDistance up to
 // date with the Crease copies that adds. A Racked wall is left as it is.
 void StepWallTop(SweepStationStream& stream, const Components::SplineWall& recipe,
-                 const Mathematics::Matrix4x4& invPlacerWorld, bool closedLoop);
+                 const Mathematics::Matrix4x4& invPlacerFrame, bool closedLoop);
 
 // The strip parameters every chunk of one wall is built with, so the chunks meet
 // on one U axis and one V datum:

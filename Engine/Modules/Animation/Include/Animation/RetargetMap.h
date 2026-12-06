@@ -6,10 +6,12 @@
 #include "Types/Types.h"
 
 #include <filesystem>
-#include <nlohmann/json.hpp>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace GameEngine
 {
@@ -78,10 +80,8 @@ struct OpStackEntry
     nlohmann::json Params;
 };
 
-// RetargetMap: source rig -> target rig pairing + chain settings + op stack.
-// IsBroken() returns true if either rig reference is null. AssetManager-side
-// validation (Phase 1 sub-task 6) sets the broken state by clearing the
-// RigRef GUIDs when a referenced asset is missing.
+// RetargetMap: pairs the humanoid rigs of a source model and a target model,
+// with chain settings and an op stack.
 class RetargetMap : public ::GameEngine::Asset
 {
   public:
@@ -97,12 +97,20 @@ class RetargetMap : public ::GameEngine::Asset
     bool SaveToData(Vector<uint8>& outData) const;
     bool SaveToPath(const std::filesystem::path& path) const;
 
+    // Builds the default map that pairs the humanoid chains present on both rigs. The map is loaded.
+    static std::shared_ptr<RetargetMap> BuildDefault(const ::GameEngine::GUID& guid,
+                                                     const HumanoidRig& source,
+                                                     const ::GameEngine::GUID& sourceModel,
+                                                     const HumanoidRig& target,
+                                                     const ::GameEngine::GUID& targetModel);
+
     int32 Version() const { return m_Version; }
 
-    const ::GameEngine::GUID& SourceRigRef() const { return m_SourceRigRef; }
-    const ::GameEngine::GUID& TargetRigRef() const { return m_TargetRigRef; }
-    void SetSourceRigRef(const ::GameEngine::GUID& guid) { m_SourceRigRef = guid; }
-    void SetTargetRigRef(const ::GameEngine::GUID& guid) { m_TargetRigRef = guid; }
+    // The two models whose rigs the map pairs. A model publishes its rig under ModelAsset::DeriveHumanoidRigGuid.
+    const ::GameEngine::GUID& SourceModelRef() const { return m_SourceModelRef; }
+    const ::GameEngine::GUID& TargetModelRef() const { return m_TargetModelRef; }
+    void SetSourceModelRef(const ::GameEngine::GUID& guid) { m_SourceModelRef = guid; }
+    void SetTargetModelRef(const ::GameEngine::GUID& guid) { m_TargetModelRef = guid; }
 
     const std::vector<ChainPairing>& ChainMap() const { return m_ChainMap; }
     std::vector<ChainPairing>& ChainMapMutable() { return m_ChainMap; }
@@ -110,12 +118,10 @@ class RetargetMap : public ::GameEngine::Asset
     const std::vector<OpStackEntry>& OpStack() const { return m_OpStack; }
     std::vector<OpStackEntry>& OpStackMutable() { return m_OpStack; }
 
-    // Returns true if either RigRef GUID is null. Used by inspectors to
-    // surface a "BROKEN" banner. Phase 1 only checks null GUIDs;
-    // future phases will extend this with asset-load validation.
+    // True when either model ref is null. A map that is not complete is not used.
     bool IsBroken() const
     {
-        return m_SourceRigRef.IsNull() || m_TargetRigRef.IsNull();
+        return m_SourceModelRef.IsNull() || m_TargetModelRef.IsNull();
     }
 
   private:
@@ -125,8 +131,8 @@ class RetargetMap : public ::GameEngine::Asset
     std::string SerializeJson() const;
 
     int32 m_Version = 0;
-    ::GameEngine::GUID m_SourceRigRef;
-    ::GameEngine::GUID m_TargetRigRef;
+    ::GameEngine::GUID m_SourceModelRef;
+    ::GameEngine::GUID m_TargetModelRef;
     std::vector<ChainPairing> m_ChainMap;
     std::vector<OpStackEntry> m_OpStack;
 };

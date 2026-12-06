@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanTypes.h"
 
 #include "Rendering/Core/Device.h" // TextureFormat
@@ -64,7 +65,13 @@ public:
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportRG(
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
 
+    // The layout in the frame of GetAnchor(): each origin's X and Z are relative to the anchor origin.
     const OceanCascadeLayoutGPU& GetLayout() const { return m_Layout; }
+    // The anchor of the last SnapToCamera; sector (0,0) before the first.
+    const OceanAnchor& GetAnchor() const { return m_Anchor; }
+    // The layout moved into the frame of `anchor` by the exact sector step, in double, rounded once.
+    // In the frame of GetAnchor() it is GetLayout(), bit for bit.
+    OceanCascadeLayoutGPU LayoutInAnchor(const OceanAnchor& anchor) const;
 
     // Runtime base-scale change (OceanRenderer.MinScale): the next SnapToCamera
     // re-derives every layer's texel/extent from it — no texture recreation, since
@@ -79,17 +86,18 @@ public:
     // dispatches are recorded).
     bool Resize(::GameEngine::Rendering::IDevice* device, uint32 resolution);
 
-    // Re-center every LOD layer on the camera. Per LOD: texel = baseScale*2^lod /
-    // resolution, extent = baseScale*2^lod, origin =
-    // floor((cameraXZ - extent*0.5) / texel) * texel. Snapping origin to the texel
-    // grid keeps the sampled world points stable as the camera moves, so the
-    // simulation does not swim. Returns true when the layout changed.
-    // While the coarsest layer is anchored (AnchorCoarsestLevel), SnapToCamera
+    // Re-center every LOD layer on the eye, in the eye's anchor frame. Per LOD: texel =
+    // baseScale*2^lod / resolution, extent = baseScale*2^lod, the phase s = the anchor origin
+    // modulo texel (in double, 0 at anchor (0,0)), and origin = floor((eye + s - extent*0.5) /
+    // texel) * texel - s. The origin lies on the world texel grid in every anchor, so the
+    // simulation does not swim. Returns true when a layer's world texel index, texel or scale
+    // changed: a sector crossing that moves no texel moves the origins into the new anchor and
+    // returns false. While the coarsest layer is anchored (AnchorCoarsestLevel), SnapToCamera
     // leaves that layer where the anchor put it and snaps only the finer ones.
-    bool SnapToCamera(float cameraX, float cameraZ);
+    bool SnapToCamera(const OceanSnapEye& eye);
 
     // Pin the coarsest LOD layer to a fixed world square that holds the XZ
-    // rectangle [minX, maxX] x [minZ, maxZ] inside the band the surface samples
+    // rectangle [minX, maxX] x [minZ, maxZ] of the next snap's anchor frame inside the band the surface samples
     // (uv 0.04 to 0.96), never smaller than LOD 0. A stateless bake over that
     // layer then covers everything inside the rectangle wherever the camera is,
     // at one texel per (rectangle span / 0.88 / resolution): a rectangle spanning
@@ -98,19 +106,6 @@ public:
     void AnchorCoarsestLevel(float minX, float minZ, float maxX, float maxZ);
     // Return the coarsest layer to camera snapping.
     void ClearCoarsestAnchor() { m_CoarsestAnchored = false; }
-
-    // Rebase an already-populated cascade into a new floating-origin coordinate
-    // frame without moving texels or changing simulation phase.
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        for (uint32 lod = 0u; lod < m_Layout.LodCount; ++lod)
-        {
-            m_Layout.CascadeOriginScale[lod][0] -= shiftX;
-            m_Layout.CascadeOriginScale[lod][1] -= shiftZ;
-        }
-        m_CoarsestAnchor[0] -= shiftX;
-        m_CoarsestAnchor[1] -= shiftZ;
-    }
 
 private:
     void Destroy();
@@ -126,6 +121,11 @@ private:
     ::GameEngine::Rendering::TextureHandle m_Texture;
     ::GameEngine::Rendering::TextureViewHandle m_LayerViews[kMaxOceanLodCascades] = {};
     OceanCascadeLayoutGPU m_Layout;
+    OceanAnchor m_Anchor;
+    // Per LOD, the world texel index of the origin on X and Z: floor(anchor origin / texel) plus
+    // the snap's index. SnapToCamera compares it, so a float origin moved into a new anchor does
+    // not read as a change.
+    int64 m_TexelIndex[kMaxOceanLodCascades][2] = {};
     // The anchored coarsest layer: origin X, origin Z, texel size, scale (the
     // layer's extent / baseScale), as in a CascadeOriginScale entry.
     bool m_CoarsestAnchored = false;

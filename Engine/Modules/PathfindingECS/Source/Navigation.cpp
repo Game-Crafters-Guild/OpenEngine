@@ -15,13 +15,14 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldBounds.h"
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/NavSurfaceFile.h"
+#include "Types/FlatSet.h"
 #include "Types/FormatNumber.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
-#include <unordered_set>
 
 namespace GameEngine::Navigation
 {
@@ -70,6 +71,13 @@ std::string FormatFailure(const NavigationSurface& surface)
                " did not build (the log says why): raise Cell Size or shrink the bounds";
     case NavigationBakeFailure::GridBuild:
         return "Failed: the grid bake failed (the log says why)";
+    case NavigationBakeFailure::GeometryBuild:
+        return "Failed: the static geometry did not build (the log says why)";
+    case NavigationBakeFailure::RefusedSettings:
+        if (surface.Mode == NavigationSurfaceMode::Grid)
+            return "Failed: Cell Size must be a positive finite number";
+        return "Failed: a setting is out of range (the log says which): check Cell Size, Agent Radius, Agent "
+               "Height, Step Height and Max Slope";
     case NavigationBakeFailure::None:
         break;
     }
@@ -125,15 +133,14 @@ bool RequestBake(ECS::World& world, ECS::EntityHandle surface)
     return true;
 }
 
-bool MarkDirty(ECS::World& world, ECS::EntityHandle surface, Mathematics::Vector3 min, Mathematics::Vector3 max)
+bool MarkDirty(ECS::World& world, ECS::EntityHandle surface, Mathematics::WorldPosition min,
+               Mathematics::WorldPosition max)
 {
     const auto* component = world.GetComponent<NavigationSurface>(surface);
     if (!component || component->Mode != NavigationSurfaceMode::Mesh)
         return false;
-    PathfindingECS::NavigationService::QueueDirtyBox(
-        world.GetWorldId(), surface,
-        Mathematics::Rect::FromEdges(std::min(min.x, max.x), std::min(min.z, max.z), std::max(min.x, max.x),
-                                     std::max(min.z, max.z)));
+    PathfindingECS::NavigationService::QueueDirtyBox(world.GetWorldId(),
+                                                     {surface, Mathematics::WorldBounds::FromCorners(min, max)});
     return true;
 }
 
@@ -187,9 +194,12 @@ std::string FormatBakeStatus(const NavigationSurface& surface)
             return "Waiting for: the scene's spline recipes to build";
         if (surface.BakeWait == Components::NavigationBakeWait::Model)
             return "Waiting for: model " + ModelName(surface.BlockingModel.ToGuid()) + " is still loading";
-        return "Waiting for: terrain height near X " + FormatFixed(surface.BlockingPoint.x, 0) + ", Z " +
-               FormatFixed(surface.BlockingPoint.z, 0) + " to load";
+        return "Waiting for: terrain height near X " + FormatFixed(surface.BlockingPoint.X, 0) + ", Z " +
+               FormatFixed(surface.BlockingPoint.Z, 0) + " to load";
     case NavigationBakePhase::Baking:
+        // Fitted bounds with no planar terrain are known, and so is the bake's size, once a job fits them.
+        if (surface.BakeTotal == 0)
+            return "Baking: measuring the fitted bounds";
         // A grid bakes as one job, so only its size is known until it is published.
         if (surface.Mode == NavigationSurfaceMode::Grid)
             return "Baking: " + FormatGroupedInteger(surface.BakeTotal) + " " + Units(surface.Mode);
@@ -203,8 +213,8 @@ std::string FormatBakeStatus(const NavigationSurface& surface)
     return {};
 }
 
-bool SurfaceBounds(ECS::World& world, ECS::EntityHandle surface, Mathematics::Vector3& outMin,
-                   Mathematics::Vector3& outMax)
+bool SurfaceBounds(ECS::World& world, ECS::EntityHandle surface, Mathematics::WorldPosition& outMin,
+                   Mathematics::WorldPosition& outMax)
 {
     const auto* component = world.GetComponent<NavigationSurface>(surface);
     if (!component)
@@ -212,16 +222,18 @@ bool SurfaceBounds(ECS::World& world, ECS::EntityHandle surface, Mathematics::Ve
     const auto* transform = world.GetComponent<Components::WorldTransform>(surface);
     const PathfindingECS::NavigationTerrainSource terrain =
         component->FitBounds ? PathfindingECS::ResolveNavigationTerrainSource(world, transform) : PathfindingECS::NavigationTerrainSource{};
-    // Only a fitted surface with no planar terrain reads the geometry's bounds.
-    const PathfindingECS::NavigationStaticGeometry geometry = component->FitBounds && !terrain.Query.IsValid()
-                                                                  ? PathfindingECS::GatherNavigationStaticGeometry(world, PathfindingECS::FindEngineMeshRegistry())
-                                                                  : PathfindingECS::NavigationStaticGeometry{};
+    // Only a fitted surface with no planar terrain reads the box of the sources' triangles.
     const PathfindingECS::NavigationBounds bounds =
-        PathfindingECS::NavigationSurfaceBounds(*component, transform, terrain, geometry);
+        component->FitBounds && !terrain.Query.IsValid()
+            ? PathfindingECS::FitNavigationBoundsToSources(
+                  PathfindingECS::SnapshotNavigationGeometrySources(world, PathfindingECS::FindEngineMeshRegistry()),
+                  nullptr, nullptr)
+            : PathfindingECS::NavigationSurfaceBounds(*component, transform, terrain,
+                                                      PathfindingECS::NavigationStaticGeometry{});
     if (bounds.Empty)
         return false;
-    outMin = Mathematics::Vector3(bounds.Min[0], bounds.Min[1], bounds.Min[2]);
-    outMax = Mathematics::Vector3(bounds.Max[0], bounds.Max[1], bounds.Max[2]);
+    outMin = bounds.Box.Min;
+    outMax = bounds.Box.Max;
     return true;
 }
 
@@ -234,29 +246,37 @@ bool ListBakeSources(ECS::World& world, ECS::EntityHandle surface, std::vector<B
     const auto* transform = world.GetComponent<Components::WorldTransform>(surface);
     const PathfindingECS::NavigationTerrainSource terrain =
         PathfindingECS::ResolveNavigationTerrainSource(world, transform);
-    const PathfindingECS::NavigationStaticGeometry geometry = PathfindingECS::GatherNavigationStaticGeometry(world, PathfindingECS::FindEngineMeshRegistry());
+    const PathfindingECS::NavigationGeometrySources sources =
+        PathfindingECS::SnapshotNavigationGeometrySources(world, PathfindingECS::FindEngineMeshRegistry());
+    // A box fitted with no planar terrain is the box of the sources. Any other box is known first, and
+    // the sources are read at its corner, so a surface far from the world origin lists what it bakes.
+    const bool fitsSources = component->FitBounds && !terrain.Query.IsValid();
+    PathfindingECS::NavigationStaticGeometry geometry;
+    if (fitsSources)
+        geometry = PathfindingECS::BuildNavigationStaticGeometry(sources, PathfindingECS::NavigationFittingOrigin(sources),
+                                                                 nullptr, nullptr);
     const PathfindingECS::NavigationBounds bounds =
         PathfindingECS::NavigationSurfaceBounds(*component, transform, terrain, geometry);
+    if (!fitsSources)
+        geometry = PathfindingECS::BuildNavigationStaticGeometry(sources, bounds.Box.Min, nullptr, nullptr);
     // One entry per entity and kind: an entity with several collider shapes is one collider source.
-    std::unordered_set<uint64> listed;
+    // The items are of live entities, so the index alone names the entity.
+    FlatSet<uint64> listed;
     for (const auto& item : geometry.Items)
     {
-        if (!item.Bounds.OverlapsXZ(bounds.Min[0], bounds.Min[2], bounds.Max[0], bounds.Max[2]))
+        if (!geometry.Overlaps(item, bounds))
             continue;
-        const uint64 key = (static_cast<uint64>(item.Source.Entity.id) << 8) | static_cast<uint64>(item.Source.Kind);
-        if (listed.insert(key).second)
+        const uint64 key = (static_cast<uint64>(item.Source.Entity.Index) << 8) | static_cast<uint64>(item.Source.Kind);
+        if (listed.Insert(key))
             out.push_back(item.Source);
     }
     return true;
 }
 
-uint64 BakeUnitCount(const NavigationSurface& surface, const Mathematics::Vector3& min, const Mathematics::Vector3& max)
+uint64 BakeUnitCount(const NavigationSurface& surface, const Mathematics::WorldPosition& min,
+                     const Mathematics::WorldPosition& max)
 {
-    const float32 low[3] = {min.x, min.y, min.z};
-    const float32 high[3] = {max.x, max.y, max.z};
-    PathfindingECS::NavigationBounds bounds;
-    bounds.Include(low);
-    bounds.Include(high);
+    const PathfindingECS::NavigationBounds bounds{Mathematics::WorldBounds::FromCorners(min, max), false};
     return PathfindingECS::NavigationBakeExtentOf(surface, bounds).Count();
 }
 

@@ -1,7 +1,8 @@
 #include "Panels/SettingsPanel.h"
+#include "Editor/Settings/SettingsTreeDataProvider.h"
 #include "Mathematics/Interpolation.h"
 #include "Platform/SystemMetrics.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Panels/BuildPanel.h"
 #include "Panels/HierarchyPanel.h"
 #include "EditorApplication/EditorApplication.h"
@@ -15,6 +16,7 @@
 #include "Editor/Settings/DirectionalShadowSettingsPage.h"
 #include "Editor/Settings/EditorHiDpiPlatformSettings.h"
 #include "Editor/EditorTreeTitleIconVars.h"
+#include "Inspectors/InspectorUIHelpers.h"
 #include "Components/Rendering/PostProcessVolume.h"
 #include "UI/AnimationWindowSettings.h"
 #include "UI/EditorIcons.h"
@@ -22,12 +24,18 @@
 #include "UI/UIAccentStyleHelper.h"
 #include "UI/SyntaxHighlightSettings.h"
 #include "UI/Controls/DockspaceElement.h"
+#include "Types/ColorUtils.h"
+#include "Types/FlatSet.h"
+#include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <filesystem>
@@ -39,11 +47,11 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "Core/Engine.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
+#include "Editor/Settings/BuildSettingsStore.h"
 #include "Editor/Settings/CurveEditorSettings.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/Settings/SettingsSectionBreak.h"
@@ -108,7 +116,6 @@ constexpr bool kInspectorBigNumberSpacingDefault = true;
 #include "Editor/Assets/ShaderGlslOpen.h"
 #include "Editor/Settings/FbxImportSettings.h"
 #include "Editor/Settings/SettingsStore.h"
-#include "Editor/Settings/DynamicResolutionProjectSettings.h"
 #include "Editor/Settings/Render/RenderProjectSettings.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Editor/Settings/ToggleAppearanceSettings.h"
@@ -117,6 +124,7 @@ constexpr bool kInspectorBigNumberSpacingDefault = true;
 #include "Editor/DragDropPayloads.h"
 #include "Engine/Build/AppIconGenerator.h"
 #include "Engine/Build/BuildPlatforms.h"
+#include "Engine/Build/GameConfig.h"
 #include "Engine/Build/PlayerBuildConfig.h"
 #include "Panels/BookmarksPanel.h"
 #include "AssetCore/AssetTypes.h"
@@ -180,53 +188,14 @@ void SettingsPanel::UpdateSwatchStyle(UIElement* swatch, uint32_t colorRgb)
 }
 namespace
 {
-static constexpr const char* kRenderingSettingsKey = "rendering";
-static constexpr const char* kMsaaSettingKey = "msaa";
-static constexpr const char* kMsaaAutoValue = "auto";
 // Settings colours are SDR: the picker's HDR intensity multiplier stays at 1.
 static constexpr float kSettingsColorIntensity = 1.0f;
-
-// The project's AA + render-scale settings are edited as one snapshot:
-// Editor::RenderProjectSettings owns their serialized shape (through the
-// engine's AntiAliasingProjectSettings), so this page only decides what the
-// user's choice means for the struct. Returns false when there is no
-// workspace root to write to.
-template <typename Mutate>
-static bool EditProjectAASettings(Mutate&& mutate)
-{
-    const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-    Rendering::AntiAliasingProjectSettings settings =
-        Editor::LoadProjectAntiAliasingSettings(workspaceRoot);
-    mutate(settings);
-    return Editor::SaveProjectAntiAliasingSettings(workspaceRoot, settings);
-}
-
-// Any render scale above this counts as a deliberate supersample rather than a
-// leftover slider value near native.
-static constexpr float kSupersampleScaleThreshold = 1.01f;
-
-// The Anti-Aliasing dropdown entry for a stored snapshot. SSAA is not a
-// persisted mode — it IS engine mode Off with a supersampling render scale, so
-// the entry is derived rather than stored.
-static std::string AAModeDropdownValue(const Rendering::AntiAliasingProjectSettings& settings)
-{
-    if (settings.AAMode == Engine::Renderer::AntiAliasingMode::Off &&
-        settings.RenderScale > kSupersampleScaleThreshold)
-        return "ssaa";
-    // Both FXAA modes share the one dropdown entry; the FXAA Frames row below
-    // is where single-frame vs two-frame is chosen.
-    if (settings.AAMode == Engine::Renderer::AntiAliasingMode::TemporalFXAA)
-        return "fxaa";
-    return Rendering::ToAAModeToken(settings.AAMode);
-}
 
 using Editor::TryMakeAssetRelativePathString;
 
 std::string FormatPxValue(float px)
 {
-    char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "%.0fpx", std::round(px));
-    return buffer;
+    return FormatFixedPlaces(std::round(px), 0) + "px";
 }
 
 // Adds double-click-to-reset behavior to a label. The onReset callback fires on double-click.
@@ -1000,442 +969,6 @@ SettingsSliderRow CreateSettingsSliderRow(
 }
 
 // ============================================================================
-// SettingsTreeDataProvider Implementation
-// ============================================================================
-
-SettingsTreeDataProvider::SettingsTreeDataProvider()
-{
-    // Build the tree structure
-    // Two root categories shown at top level
-    
-    // Project Settings with children
-    m_Nodes[static_cast<TreeId>(SettingsCategory::ProjectSettings)] = {
-        "Project Settings",
-        {
-            static_cast<TreeId>(SettingsCategory::AudioSettings),
-            static_cast<TreeId>(SettingsCategory::Camera),
-            static_cast<TreeId>(SettingsCategory::Animation),
-            static_cast<TreeId>(SettingsCategory::Input),
-            static_cast<TreeId>(SettingsCategory::Physics),
-            static_cast<TreeId>(SettingsCategory::AssetImport),
-            static_cast<TreeId>(SettingsCategory::Rendering),
-            static_cast<TreeId>(SettingsCategory::HDROutput),
-            static_cast<TreeId>(SettingsCategory::Scene),
-            static_cast<TreeId>(SettingsCategory::Tags),
-            static_cast<TreeId>(SettingsCategory::VersionControl),
-        },
-        true  // has children, expandable
-    };
-    
-    // Version Control children are dynamic: one tab per registered VCS
-    // provider (EditorVcsProviderRegistry), refreshed on every tree query so
-    // package-provided tabs appear after project open.
-    m_Nodes[static_cast<TreeId>(SettingsCategory::VersionControl)] = {
-        "Version Control",
-        {},
-        true  // has children, expandable
-    };
-    RefreshVcsProviderNodes();
-    
-    // User Settings with children
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UserSettings)] = {
-        "User Settings",
-        {
-            static_cast<TreeId>(SettingsCategory::UI),
-            static_cast<TreeId>(SettingsCategory::Script),
-            static_cast<TreeId>(SettingsCategory::Shortcuts),
-            static_cast<TreeId>(SettingsCategory::Gizmo),
-            static_cast<TreeId>(SettingsCategory::GridAndSnapping),
-            static_cast<TreeId>(SettingsCategory::Performance),
-        },
-        true  // has children, expandable
-    };
-    
-    // Project Settings children (leaf nodes)
-    m_Nodes[static_cast<TreeId>(SettingsCategory::AudioSettings)] = {"Audio Settings", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Physics)] = {"Physics", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Camera)] = {"Scene View", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Animation)] = {"Animation", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Input)] = {"Input", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::AssetImport)] = {"Asset Import", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Rendering)] = {"Rendering", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::HDROutput)] = {"HDR Output", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Scene)] = {"Scene", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Tags)] = {"Tags", {}, false};
-        // User Settings children
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Script)] = {"Script", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UI)] = {
-        "UI",
-        {
-            static_cast<TreeId>(SettingsCategory::UIAppearance),
-            static_cast<TreeId>(SettingsCategory::UIFontSizes),
-            static_cast<TreeId>(SettingsCategory::UITrees),
-            static_cast<TreeId>(SettingsCategory::UIAssets),
-            static_cast<TreeId>(SettingsCategory::UIInspector),
-            static_cast<TreeId>(SettingsCategory::UIHiDpi),
-        },
-        true
-    };
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIAppearance)] = {"Appearance", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIFontSizes)] = {"Font Rendering", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UITrees)] = {"Trees", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIAssets)] = {"Assets", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIInspector)] = {"Inspector", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIHiDpi)] = {"HiDPI", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Shortcuts)] = {"Keyboard Shortcuts", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Gizmo)] = {"Gizmo", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::GridAndSnapping)] = {"Grid & Snapping", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Performance)] = {"Performance", {}, false};
-
-    // Root items shown at top level of tree
-    m_Roots = {
-        static_cast<TreeId>(SettingsCategory::ProjectSettings),
-        static_cast<TreeId>(SettingsCategory::UserSettings)
-    };
-
-    // Sort all children and roots alphabetically by label, except User Settings —
-    // there UI is pinned as the first child and the rest follow alphabetically.
-    // RefreshVcsProviderNodes mutates m_Nodes, so the comparator must not call
-    // GetLabel: comparing two dynamic VCS nodes would refresh twice and could
-    // invalidate the first returned c_str() before strcmp reads it.
-    auto byLabel = [this](TreeId a, TreeId b)
-    {
-        const auto aIt = m_Nodes.find(a);
-        const auto bIt = m_Nodes.find(b);
-        const std::string_view aLabel = aIt != m_Nodes.end() ? aIt->second.Label : std::string_view{};
-        const std::string_view bLabel = bIt != m_Nodes.end() ? bIt->second.Label : std::string_view{};
-        return aLabel < bLabel;
-    };
-    const TreeId userSettingsId = static_cast<TreeId>(SettingsCategory::UserSettings);
-    const TreeId uiId = static_cast<TreeId>(SettingsCategory::UI);
-    for (auto& pair : m_Nodes)
-    {
-        if (pair.first == userSettingsId)
-        {
-            auto& children = pair.second.Children;
-            auto uiIt = std::find(children.begin(), children.end(), uiId);
-            if (uiIt != children.end())
-                children.erase(uiIt);
-            std::sort(children.begin(), children.end(), byLabel);
-            children.insert(children.begin(), uiId);
-        }
-        else
-        {
-            std::sort(pair.second.Children.begin(), pair.second.Children.end(), byLabel);
-        }
-    }
-    std::sort(m_Roots.begin(), m_Roots.end(), byLabel);
-
-    // Categories registered through Editor::EditorSettingsRegistry merge into
-    // the root children on every refresh; capture the hand-built children
-    // first so refreshes can recompose them.
-    m_LegacyRootChildren[static_cast<TreeId>(SettingsCategory::ProjectSettings)] =
-        m_Nodes[static_cast<TreeId>(SettingsCategory::ProjectSettings)].Children;
-    m_LegacyRootChildren[static_cast<TreeId>(SettingsCategory::UserSettings)] =
-        m_Nodes[static_cast<TreeId>(SettingsCategory::UserSettings)].Children;
-    m_LegacyRootChildren[static_cast<TreeId>(SettingsCategory::UI)] =
-        m_Nodes[static_cast<TreeId>(SettingsCategory::UI)].Children;
-    RefreshRegistryNodes();
-}
-
-int SettingsTreeDataProvider::GetRootCount() const
-{
-    return static_cast<int>(m_Roots.size());
-}
-
-TreeId SettingsTreeDataProvider::GetRootId(int index) const
-{
-    if (index < 0 || index >= static_cast<int>(m_Roots.size()))
-        return 0;
-    return m_Roots[index];
-}
-
-void SettingsTreeDataProvider::RefreshVcsProviderNodes() const
-{
-    const auto providers = Editor::EditorVcsProviderRegistry::Get().Snapshot();
-    const size_t count =
-        std::min(providers.size(), static_cast<size_t>(kVcsProviderCategoryMaxCount));
-
-    std::vector<TreeId> children;
-    children.reserve(count);
-    for (size_t i = 0; i < count; ++i)
-        children.push_back(static_cast<TreeId>(kVcsProviderCategoryBase + i));
-
-    // Provider tabs are this root's hand-built half; RefreshRegistryNodes
-    // composes them with any provider-neutral pages registered against the
-    // Version Control group.
-    auto& providerChildren =
-        m_LegacyRootChildren[static_cast<TreeId>(SettingsCategory::VersionControl)];
-    if (providerChildren != children)
-    {
-        for (TreeId stale : providerChildren)
-            m_Nodes.erase(stale);
-        providerChildren = children;
-    }
-    // Labels can change on module replace-forward; refresh unconditionally.
-    for (size_t i = 0; i < count; ++i)
-        m_Nodes[children[i]] = {providers[i].DisplayName, {}, false};
-    RefreshRegistryNodes();
-}
-
-void SettingsTreeDataProvider::RefreshRegistryNodes() const
-{
-    const auto categories = Editor::EditorSettingsRegistry::Get().Snapshot();
-    const size_t count =
-        std::min(categories.size(), static_cast<size_t>(kRegistrySettingsCategoryMaxCount));
-
-    std::unordered_map<std::string_view, TreeId> idByCategoryId;
-    m_RegistryRowClasses.resize(count);
-    for (size_t i = 0; i < count; ++i)
-    {
-        idByCategoryId.emplace(categories[i].CategoryId,
-                               static_cast<TreeId>(kRegistrySettingsCategoryBase + i));
-        m_RegistryRowClasses[i] = categories[i].TreeRowClass;
-    }
-
-    // A category with a ParentCategoryId hangs under that page instead of the
-    // group root. An unresolved parent is not an error — the parent may simply
-    // not have registered yet — so the child falls back to the group root and
-    // moves the next time this runs.
-    std::unordered_map<TreeId, std::vector<TreeId>> registeredPerRoot;
-    std::unordered_map<TreeId, std::vector<TreeId>> registeredPerParent;
-    for (size_t i = 0; i < count; ++i)
-    {
-        const TreeId id = static_cast<TreeId>(kRegistrySettingsCategoryBase + i);
-        // Labels can change on module replace-forward; refresh unconditionally.
-        m_Nodes[id] = {categories[i].Title, {}, false};
-        // VersionControl-, UIAppearance- and SceneView-group categories render
-        // inline on their host pages rather than as tree children; they
-        // contribute no node.
-        if (categories[i].Group == Editor::SettingsCategoryGroup::VersionControl ||
-            categories[i].Group == Editor::SettingsCategoryGroup::UIAppearance ||
-            categories[i].Group == Editor::SettingsCategoryGroup::SceneView)
-            continue;
-
-        TreeId parent = 0;
-        if (categories[i].Group == Editor::SettingsCategoryGroup::UI)
-            parent = static_cast<TreeId>(SettingsCategory::UI);
-        if (!categories[i].ParentCategoryId.empty())
-        {
-            const auto parentIt = idByCategoryId.find(categories[i].ParentCategoryId);
-            if (parentIt != idByCategoryId.end() && parentIt->second != id)
-                parent = parentIt->second;
-        }
-        if (parent != 0)
-        {
-            // UI-group pages compose with the hand-built UI children (Appearance,
-            // Font, …) via m_LegacyRootChildren[UI], same as root merge. Other
-            // ParentCategoryId pages replace that parent's children.
-            if (parent == static_cast<TreeId>(SettingsCategory::UI) &&
-                categories[i].ParentCategoryId.empty())
-            {
-                registeredPerRoot[parent].push_back(id);
-                continue;
-            }
-            registeredPerParent[parent].push_back(id);
-            continue;
-        }
-
-        const TreeId root = static_cast<TreeId>(
-            categories[i].Group == Editor::SettingsCategoryGroup::ProjectSettings
-                ? SettingsCategory::ProjectSettings
-                : SettingsCategory::UserSettings);
-        registeredPerRoot[root].push_back(id);
-    }
-
-    // Recompose each root's children: hand-built + registered, re-sorted with
-    // the construction-time rules (UI stays pinned first under User Settings).
-    auto byLabel = [this](TreeId a, TreeId b)
-    {
-        const auto aIt = m_Nodes.find(a);
-        const auto bIt = m_Nodes.find(b);
-        const std::string_view aLabel = aIt != m_Nodes.end() ? aIt->second.Label : std::string_view{};
-        const std::string_view bLabel = bIt != m_Nodes.end() ? bIt->second.Label : std::string_view{};
-        return aLabel < bLabel;
-    };
-    const TreeId uiId = static_cast<TreeId>(SettingsCategory::UI);
-    for (const auto& [root, legacy] : m_LegacyRootChildren)
-    {
-        std::vector<TreeId> children = legacy;
-        if (const auto registered = registeredPerRoot.find(root); registered != registeredPerRoot.end())
-            children.insert(children.end(), registered->second.begin(), registered->second.end());
-        const bool pinUi = root == static_cast<TreeId>(SettingsCategory::UserSettings);
-        if (pinUi)
-        {
-            if (auto uiIt = std::find(children.begin(), children.end(), uiId); uiIt != children.end())
-                children.erase(uiIt);
-        }
-        std::sort(children.begin(), children.end(), byLabel);
-        if (pinUi)
-            children.insert(children.begin(), uiId);
-        m_Nodes[root].Children = std::move(children);
-    }
-
-    // Registered sub-pages: the parent becomes expandable and owns them in
-    // registration order, which is how the owning module orders its platforms
-    // or providers — alphabetical sorting belongs to the group roots only.
-    for (auto& [parent, children] : registeredPerParent)
-    {
-        auto& node = m_Nodes[parent];
-        node.Children = std::move(children);
-        node.Expandable = !node.Children.empty();
-    }
-}
-
-int SettingsTreeDataProvider::GetChildCount(TreeId parent) const
-{
-    if (parent == static_cast<TreeId>(SettingsCategory::VersionControl))
-        RefreshVcsProviderNodes();
-    if (parent == static_cast<TreeId>(SettingsCategory::ProjectSettings) ||
-        parent == static_cast<TreeId>(SettingsCategory::UserSettings) ||
-        parent == static_cast<TreeId>(SettingsCategory::UI) ||
-        IsRegistrySettingsCategory(static_cast<SettingsCategory>(parent)))
-        RefreshRegistryNodes();
-    auto it = m_Nodes.find(parent);
-    if (it == m_Nodes.end())
-        return 0;
-    return static_cast<int>(it->second.Children.size());
-}
-
-TreeId SettingsTreeDataProvider::GetChildId(TreeId parent, int index) const
-{
-    if (parent == static_cast<TreeId>(SettingsCategory::VersionControl))
-        RefreshVcsProviderNodes();
-    if (parent == static_cast<TreeId>(SettingsCategory::ProjectSettings) ||
-        parent == static_cast<TreeId>(SettingsCategory::UserSettings) ||
-        parent == static_cast<TreeId>(SettingsCategory::UI) ||
-        IsRegistrySettingsCategory(static_cast<SettingsCategory>(parent)))
-        RefreshRegistryNodes();
-    auto it = m_Nodes.find(parent);
-    if (it == m_Nodes.end())
-        return 0;
-    if (index < 0 || index >= static_cast<int>(it->second.Children.size()))
-        return 0;
-    return it->second.Children[index];
-}
-
-const char* SettingsTreeDataProvider::GetLabel(TreeId id) const
-{
-    if (IsVcsProviderCategory(static_cast<SettingsCategory>(id)))
-        RefreshVcsProviderNodes();
-    if (IsRegistrySettingsCategory(static_cast<SettingsCategory>(id)))
-        RefreshRegistryNodes();
-    auto it = m_Nodes.find(id);
-    if (it == m_Nodes.end())
-        return "";
-    return it->second.Label.c_str();
-}
-
-bool SettingsTreeDataProvider::IsExpandable(TreeId id) const
-{
-    if (IsRegistrySettingsCategory(static_cast<SettingsCategory>(id)))
-        RefreshRegistryNodes();
-    auto it = m_Nodes.find(id);
-    if (it == m_Nodes.end())
-        return false;
-    return it->second.Expandable;
-}
-
-std::unordered_set<TreeId> SettingsTreeDataProvider::GetAncestorIdsToExpandForSearch(const std::string& query) const
-{
-    std::unordered_set<TreeId> toExpand;
-    if (query.empty())
-        return toExpand;
-    const std::string lowerQuery = ToLowerAscii(query);
-
-    // Build parent map (child id -> parent id)
-    std::unordered_map<TreeId, TreeId> parentOf;
-    for (const auto& pair : m_Nodes)
-    {
-        for (TreeId childId : pair.second.Children)
-            parentOf[childId] = pair.first;
-    }
-    for (TreeId rootId : m_Roots)
-        parentOf[rootId] = 0; // roots have no parent
-
-    // Find all node ids whose label contains the query
-    std::vector<TreeId> matches;
-    for (const auto& pair : m_Nodes)
-    {
-        const std::string lowerLabel = ToLowerAscii(pair.second.Label);
-        if (lowerLabel.find(lowerQuery) != std::string::npos)
-            matches.push_back(pair.first);
-    }
-
-    // For each match, add all ancestors to toExpand so the match is visible
-    for (TreeId id : matches)
-    {
-        for (TreeId p = parentOf.count(id) ? parentOf.find(id)->second : 0; p != 0; )
-        {
-            toExpand.insert(p);
-            auto it = parentOf.find(p);
-            p = (it != parentOf.end()) ? it->second : 0;
-        }
-    }
-    // Also expand matching nodes that have children so their children are visible
-    for (TreeId id : matches)
-    {
-        if (IsExpandable(id))
-            toExpand.insert(id);
-    }
-    return toExpand;
-}
-
-std::unordered_set<TreeId> SettingsTreeDataProvider::GetAncestorIdsToExpandForNodes(const std::unordered_set<TreeId>& nodeIds) const
-{
-    std::unordered_set<TreeId> toExpand;
-    if (nodeIds.empty())
-        return toExpand;
-    // Build parent map (child id -> parent id)
-    std::unordered_map<TreeId, TreeId> parentOf;
-    for (const auto& pair : m_Nodes)
-    {
-        for (TreeId childId : pair.second.Children)
-            parentOf[childId] = pair.first;
-    }
-    for (TreeId rootId : m_Roots)
-        parentOf[rootId] = 0;
-    // For each node, add all ancestors so the node is visible
-    for (TreeId id : nodeIds)
-    {
-        for (TreeId p = parentOf.count(id) ? parentOf.find(id)->second : 0; p != 0; )
-        {
-            toExpand.insert(p);
-            auto it = parentOf.find(p);
-            p = (it != parentOf.end()) ? it->second : 0;
-        }
-    }
-    return toExpand;
-}
-
-void SettingsTreeDataProvider::AppendCategoriesMatchingTreeLabels(const std::string& lowerQuery,
-                                                                std::vector<SettingsCategory>& outCategories,
-                                                                std::unordered_set<SettingsCategory>& seen) const
-{
-    if (lowerQuery.empty())
-        return;
-
-    std::function<void(TreeId)> visit = [&](TreeId id)
-    {
-        auto it = m_Nodes.find(id);
-        if (it == m_Nodes.end())
-            return;
-        const std::string lowerLabel = ToLowerAscii(it->second.Label);
-        if (lowerLabel.find(lowerQuery) != std::string::npos)
-        {
-            const auto cat = static_cast<SettingsCategory>(id);
-            if (seen.insert(cat).second)
-                outCategories.push_back(cat);
-        }
-        for (TreeId childId : it->second.Children)
-            visit(childId);
-    };
-
-    for (TreeId rootId : m_Roots)
-        visit(rootId);
-}
-
-// ============================================================================
 // SettingsPanel Implementation
 // ============================================================================
 
@@ -1538,7 +1071,6 @@ void SettingsPanel::CreateTreeView(UIElement* parent)
         if (id == static_cast<TreeId>(SettingsCategory::AssetImport)) return "asset-import-row";
         if (id == static_cast<TreeId>(SettingsCategory::Rendering)) return "rendering-row";
         if (id == static_cast<TreeId>(SettingsCategory::HDROutput)) return "hdr-row";
-        if (id == static_cast<TreeId>(SettingsCategory::Scene)) return "scene-row";
         if (id == static_cast<TreeId>(SettingsCategory::Tags)) return "tags-row";
         if (id == static_cast<TreeId>(SettingsCategory::VersionControl)) return "version-control-row";
         if (IsVcsProviderCategory(static_cast<SettingsCategory>(id)))
@@ -1591,7 +1123,7 @@ void SettingsPanel::CreateTreeView(UIElement* parent)
         static const char* iconClasses[] = {
             "project-settings-row", "user-settings-row", "audio-settings-row",
             "camera-row", "animation-row", "input-row", "asset-import-row", "rendering-row", "hdr-row",
-            "scene-row", "tags-row",
+            "tags-row",
             "version-control-row", "svn-row", "git-row", "diversion-row", "lore-row",
             "physics-row", "script-row", "ui-row", "ui-appearance-row", "ui-font-rendering-row", "ui-trees-row",
             "ui-assets-row", "ui-inspector-row", "ui-hidpi-row",
@@ -1775,7 +1307,7 @@ void SettingsPanel::RebuildLayout(LayoutMode newMode)
     m_ContentHeader = nullptr;
     m_ContentBody = nullptr;
     m_SearchBar = nullptr;
-    m_RegistryButtonRows.clear();
+    m_RegistryRowVisibility.Clear();
     m_HierarchyTreeChildIndentSlider = nullptr;
     m_HierarchyTreeChildIndentLabel = nullptr;
     m_HierarchyTreeRowHeightSlider = nullptr;
@@ -2261,7 +1793,7 @@ void SettingsPanel::ApplyToggleStyle(UIManager* ui, bool useCheckmarks)
 
     Toggle::SetCheckmarkPresentationEnabled(useCheckmarks);
 
-    std::unordered_set<UIElement*> visited;
+    FastHashSet<UIElement*> visited;
     std::function<void(UIElement*)> updateToggles = [&](UIElement* element) {
         if (!element || !visited.insert(element).second)
             return;
@@ -2465,11 +1997,7 @@ bool ApplyScriptLineHeightStyle(UIManager* ui, const ScriptLineHeightApply& appl
     {
         const ScriptFontNormalLine normalLine = ResolveScriptFontNormalLine(ui, apply.Families);
         if (normalLine.Ratio > 0.0f)
-        {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.4f", lineHeight * normalLine.Ratio);
-            lineHeightCss = buf;
-        }
+            lineHeightCss = FormatFixedPlaces(lineHeight * normalLine.Ratio, 4);
         provisional = !normalLine.FromScriptFace;
     }
 
@@ -2479,9 +2007,7 @@ bool ApplyScriptLineHeightStyle(UIManager* ui, const ScriptLineHeightApply& appl
     constexpr float kScriptInspectorBaseRowHeightPx = 27.0f;
     const float scriptInspectorRowHeightPx =
         std::clamp(kScriptInspectorBaseRowHeightPx * lineHeight, 16.0f, 128.0f);
-    char rowBuf[32];
-    std::snprintf(rowBuf, sizeof(rowBuf), "%.1fpx", scriptInspectorRowHeightPx);
-    const std::string rowHeightCss = rowBuf;
+    const std::string rowHeightCss = FormatFixedPlaces(scriptInspectorRowHeightPx, 1) + "px";
 
     auto setCustom = [root](StringId name, const std::string& value)
     {
@@ -2589,15 +2115,14 @@ void SettingsPanel::ApplyScrollbarColorToUI()
     uint8_t rHover = static_cast<uint8_t>(std::min(255, static_cast<int>(r) + 24));
     uint8_t gHover = static_cast<uint8_t>(std::min(255, static_cast<int>(g) + 24));
     uint8_t bHover = static_cast<uint8_t>(std::min(255, static_cast<int>(b) + 24));
+    const uint32_t hover = (static_cast<uint32_t>(rHover) << 16) | (static_cast<uint32_t>(gHover) << 8) | bHover;
 
-    char css[512];
-    std::snprintf(css, sizeof(css),
-        ".scrollbar-thumb { background-color: #%02X%02X%02X; } "
-        ".scrollbar:hover .scrollbar-thumb { background-color: #%02X%02X%02X; } "
-        ".scrollbar.active .scrollbar-thumb { background-color: #%02X%02X%02X; }",
-        r, g, b,
-        rHover, gHover, bHover,
-        rHover, gHover, bHover);
+    const std::string thumbHex = ColorUtils::FormatHexColor(m_UIScrollbarColor, ColorUtils::HexColorForm::Rgb);
+    const std::string hoverHex = ColorUtils::FormatHexColor(hover, ColorUtils::HexColorForm::Rgb);
+    const std::string css =
+        ".scrollbar-thumb { background-color: " + thumbHex + "; } "
+        ".scrollbar:hover .scrollbar-thumb { background-color: " + hoverHex + "; } "
+        ".scrollbar.active .scrollbar-thumb { background-color: " + hoverHex + "; }";
 
     std::vector<const Stylesheet*> oldBlock;
     if (m_UIScrollbarStylesheet)
@@ -2656,39 +2181,45 @@ void SettingsPanel::ApplySceneToolActiveColor(const std::string& mode)
 
 namespace
 {
-StylesheetHandle& InspectorRowStylesheetFor(UIManager* ui)
+using StylesheetByUi = FlatMap<UIManager*, StylesheetHandle>;
+
+StylesheetByUi& InspectorRowStylesheets()
 {
-    static std::unordered_map<UIManager*, StylesheetHandle> sheets;
-    return sheets[ui];
+    static StylesheetByUi sheets;
+    return sheets;
 }
 
-StylesheetHandle& SettingsRowStylesheetFor(UIManager* ui)
+StylesheetByUi& SettingsRowStylesheets()
 {
-    static std::unordered_map<UIManager*, StylesheetHandle> sheets;
-    return sheets[ui];
+    static StylesheetByUi sheets;
+    return sheets;
 }
 
-void ReplaceGeneratedStylesheet(UIManager* ui, StylesheetHandle& current, const char* css)
+// Works on a copy of the window's handle and writes the result back after the calls into the UI
+// manager, so no reference into `sheets` is held while the UI manager runs.
+void ReplaceGeneratedStylesheet(UIManager* ui, StylesheetByUi& sheets, const char* css)
 {
     if (!ui)
         return;
 
+    const StylesheetHandle* found = sheets.Find(ui);
+    const StylesheetHandle current = found ? *found : StylesheetHandle{};
     std::vector<const Stylesheet*> oldBlock;
     if (current)
         oldBlock.push_back(current.get());
 
+    StylesheetHandle next;
     auto newSheet = std::make_shared<Stylesheet>();
     if (UIParsing::CSSParser::ParseStylesFromString(css, *newSheet))
     {
-        StylesheetHandle newHandle = newSheet;
-        ui->ReplaceGlobalStylesheetBlock(oldBlock, std::vector<StylesheetHandle>{newHandle});
-        current = std::move(newHandle);
+        next = newSheet;
+        ui->ReplaceGlobalStylesheetBlock(oldBlock, std::vector<StylesheetHandle>{next});
     }
     else
     {
         ui->ReplaceGlobalStylesheetBlock(oldBlock, {});
-        current.reset();
     }
+    sheets.InsertOrAssign(ui, std::move(next));
 
     ui->MarkStyleDirtyAll();
 }
@@ -2698,46 +2229,8 @@ void ApplyInspectorRowStyle(UIManager* ui, float indent, float gap, float labelW
     if (!ui)
         return;
 
-    char css[4096];
-    std::snprintf(css, sizeof(css),
-        ".inspector-panel { --inspector-row-gap: %.0fpx; }"
-        ".inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row {"
-        " padding-left: %.0fpx; }"
-        ".inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-label-cell {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }"
-        ".inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row > .inspector-label {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }"
-        ".inspector-asset-content > .inspector-row {"
-        " padding-left: %.0fpx; }"
-        ".inspector-asset-content > .inspector-row .inspector-label-cell {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }"
-        ".inspector-asset-content > .inspector-row > .inspector-label {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }"
-        ".material-inspector .inspector-row {"
-        " padding-left: %.0fpx; }"
-        ".material-properties-foldout .material-inspector .inspector-row .inspector-label-cell {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }"
-        ".material-properties-foldout .material-inspector .inspector-row > .inspector-label {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }"
-        ".rp-foldout .settings-row-label {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; }"
-        ".rp-foldout .inspector-row .inspector-label-cell {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }"
-        ".rp-foldout .inspector-row > .inspector-label {"
-        " flex: 0 0 %.0f%%; width: %.0f%%; min-width: 0; max-width: %.0f%%; }",
-        gap, indent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent,
-        indent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent,
-        indent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent,
-        labelWidthPercent, labelWidthPercent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent,
-        labelWidthPercent, labelWidthPercent, labelWidthPercent);
-    ReplaceGeneratedStylesheet(ui, InspectorRowStylesheetFor(ui), css);
+    const std::string css = InspectorUI::InspectorRowStylesheet(indent, gap, labelWidthPercent);
+    ReplaceGeneratedStylesheet(ui, InspectorRowStylesheets(), css.c_str());
 }
 
 void ApplySettingsRowGap(UIManager* ui, float gapPx)
@@ -2773,7 +2266,7 @@ void ApplySettingsRowGap(UIManager* ui, float gapPx)
         headerPaddingY,
         rowMarginBottom,
         rowMarginBottom);
-    ReplaceGeneratedStylesheet(ui, SettingsRowStylesheetFor(ui), css);
+    ReplaceGeneratedStylesheet(ui, SettingsRowStylesheets(), css);
 }
 
 } // namespace
@@ -3087,15 +2580,9 @@ void SettingsPanel::OnPostLayout()
     // rebuilt page has real geometry to center against.
     ScrollPendingSearchRowIntoView();
 
-    // Button rows whose owner made them conditional: the condition can change
-    // while the page stays open (the Build panel becoming the active tab), so
-    // it is polled rather than read once at build time.
-    for (const auto& [row, isVisible] : m_RegistryButtonRows)
-    {
-        if (!row || !isVisible)
-            continue;
-        row->Style().Set(Style::Display, isVisible() ? DisplayMode::Flex : DisplayMode::None);
-    }
+    // A row's condition can change while its page stays open (another row's
+    // choice, the Build panel becoming the active tab), so it is polled.
+    m_RegistryRowVisibility.Apply();
 
 
     // Defer binding to a safe point (dispatcher drain) to avoid mutating the UI
@@ -3237,16 +2724,15 @@ void SettingsPanel::OnCategorySelected(TreeId id)
         category == SettingsCategory::AssetImport ||
         category == SettingsCategory::Rendering ||
         category == SettingsCategory::HDROutput ||
-        category == SettingsCategory::Scene ||
         category == SettingsCategory::Tags ||
         category == SettingsCategory::VersionControl)
     {
-        m_LastUsedChild[SettingsCategory::ProjectSettings] = category;
+        m_LastUsedChild.InsertOrAssign(SettingsCategory::ProjectSettings, category);
     }
     // Version Control children: one dynamic tab per registered provider
     if (IsVcsProviderCategory(category))
     {
-        m_LastUsedChild[SettingsCategory::VersionControl] = category;
+        m_LastUsedChild.InsertOrAssign(SettingsCategory::VersionControl, category);
     }
     // Registered categories: track under their parent page, and track that
     // parent under the group root, so a sub-page reopens its whole chain.
@@ -3254,12 +2740,12 @@ void SettingsPanel::OnCategorySelected(TreeId id)
     {
         if (const auto parent = RegistryParent(category))
         {
-            m_LastUsedChild[*parent] = category;
-            m_LastUsedChild[*groupRoot] = *parent;
+            m_LastUsedChild.InsertOrAssign(*parent, category);
+            m_LastUsedChild.InsertOrAssign(*groupRoot, *parent);
         }
         else
         {
-            m_LastUsedChild[*groupRoot] = category;
+            m_LastUsedChild.InsertOrAssign(*groupRoot, category);
         }
     }
     // UI children: Colors, Appearance, FontSizes, Trees, Assets, Inspector, HiDPI
@@ -3270,8 +2756,8 @@ void SettingsPanel::OnCategorySelected(TreeId id)
         category == SettingsCategory::UIInspector ||
         category == SettingsCategory::UIHiDpi)
     {
-        m_LastUsedChild[SettingsCategory::UI] = category;
-        m_LastUsedChild[SettingsCategory::UserSettings] = SettingsCategory::UI;
+        m_LastUsedChild.InsertOrAssign(SettingsCategory::UI, category);
+        m_LastUsedChild.InsertOrAssign(SettingsCategory::UserSettings, SettingsCategory::UI);
     }
     // User Settings children: Script, UI, Shortcuts, Gizmo, Tooltips
     else if (category == SettingsCategory::Script ||
@@ -3280,9 +2766,9 @@ void SettingsPanel::OnCategorySelected(TreeId id)
              category == SettingsCategory::Gizmo ||
              category == SettingsCategory::Performance)
     {
-        m_LastUsedChild[SettingsCategory::UserSettings] = category;
+        m_LastUsedChild.InsertOrAssign(SettingsCategory::UserSettings, category);
     }
-    
+
     m_CurrentCategory = category;
     
     // Defer content update to avoid infinite loop during event dispatch
@@ -3333,7 +2819,7 @@ void SettingsPanel::ClearContentPane()
         return;
 
     /* Clear search highlight state before destroying content so we never touch destroyed elements in ClearSearchHighlights. */
-    m_RegistryButtonRows.clear();
+    m_RegistryRowVisibility.Clear();
     // Any reveal still waiting to scroll belongs to the page being torn down.
     m_PendingSearchScroll.reset();
     m_SearchHighlightedElements.clear();
@@ -3432,7 +2918,6 @@ void SettingsPanel::RequestShowCategory(SettingsCategory category)
             category == SettingsCategory::Physics ||
             category == SettingsCategory::AssetImport ||
             category == SettingsCategory::Rendering || category == SettingsCategory::HDROutput ||
-            category == SettingsCategory::Scene ||
             category == SettingsCategory::Tags ||
             category == SettingsCategory::VersionControl)
         {
@@ -3598,10 +3083,6 @@ void SettingsPanel::ShowCategoryContent(SettingsCategory category)
         case SettingsCategory::HDROutput:
             headerText = "Project Settings - HDR Output";
             CreateHDROutputSettingsContent();
-            break;
-        case SettingsCategory::Scene:
-            headerText = "Project Settings - Scene";
-            CreateSceneSettingsContent();
             break;
         case SettingsCategory::VersionControl:
             headerText = "Project Settings - Version Control";
@@ -3859,14 +3340,8 @@ void SettingsPanel::CreateUIColorsContent()
                         if (auto* root = m_UIManager->GetRootElement())
                         {
                             // Update CSS variable used by views.css for icon tints.
-                            char hex[16];
-                            std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                          (m_UIAssetIconTint >> 16) & 0xFF,
-                                          (m_UIAssetIconTint >> 8) & 0xFF,
-                                          m_UIAssetIconTint & 0xFF);
-                            root->Style().SetCustom(
-                                HashStringId("--ui_asset_icon_tint"),
-                                std::string(hex));
+                            root->Style().SetCustom(HashStringId("--ui_asset_icon_tint"),
+                                                    ColorUtils::FormatHexColor(m_UIAssetIconTint, ColorUtils::HexColorForm::Rgb));
                             m_UIManager->MarkStyleDirtySubtree(root);
                         }
                     }
@@ -3880,14 +3355,8 @@ void SettingsPanel::CreateUIColorsContent()
                     {
                         if (auto* root = m_UIManager->GetRootElement())
                         {
-                            char hex[16];
-                            std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                          (m_UIAssetIconTint >> 16) & 0xFF,
-                                          (m_UIAssetIconTint >> 8) & 0xFF,
-                                          m_UIAssetIconTint & 0xFF);
-                            root->Style().SetCustom(
-                                HashStringId("--ui_asset_icon_tint"),
-                                std::string(hex));
+                            root->Style().SetCustom(HashStringId("--ui_asset_icon_tint"),
+                                                    ColorUtils::FormatHexColor(m_UIAssetIconTint, ColorUtils::HexColorForm::Rgb));
                             m_UIManager->MarkStyleDirtySubtree(root);
                         }
                     }
@@ -3901,14 +3370,8 @@ void SettingsPanel::CreateUIColorsContent()
                     {
                         if (auto* root = m_UIManager->GetRootElement())
                         {
-                            char hex[16];
-                            std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                          (m_UIAssetIconTint >> 16) & 0xFF,
-                                          (m_UIAssetIconTint >> 8) & 0xFF,
-                                          m_UIAssetIconTint & 0xFF);
-                            root->Style().SetCustom(
-                                HashStringId("--ui_asset_icon_tint"),
-                                std::string(hex));
+                            root->Style().SetCustom(HashStringId("--ui_asset_icon_tint"),
+                                                    ColorUtils::FormatHexColor(m_UIAssetIconTint, ColorUtils::HexColorForm::Rgb));
                             m_UIManager->MarkStyleDirtySubtree(root);
                         }
                     }
@@ -3938,14 +3401,8 @@ void SettingsPanel::CreateUIColorsContent()
             {
                 if (auto* root = m_UIManager->GetRootElement())
                 {
-                    char hex[16];
-                    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                  (m_UIAssetIconTint >> 16) & 0xFF,
-                                  (m_UIAssetIconTint >> 8) & 0xFF,
-                                  m_UIAssetIconTint & 0xFF);
-                    root->Style().SetCustom(
-                        HashStringId("--ui_asset_icon_tint"),
-                        std::string(hex));
+                    root->Style().SetCustom(HashStringId("--ui_asset_icon_tint"),
+                                            ColorUtils::FormatHexColor(m_UIAssetIconTint, ColorUtils::HexColorForm::Rgb));
                     m_UIManager->MarkStyleDirtySubtree(root);
                 }
             }
@@ -4023,14 +3480,8 @@ void SettingsPanel::CreateUIColorsContent()
                     {
                         if (auto* root = m_UIManager->GetRootElement())
                         {
-                            char hex[16];
-                            std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                          (m_UISmartFolderIconTint >> 16) & 0xFF,
-                                          (m_UISmartFolderIconTint >> 8) & 0xFF,
-                                          m_UISmartFolderIconTint & 0xFF);
-                            root->Style().SetCustom(
-                                HashStringId("--ui_smartfolder_icon_tint"),
-                                std::string(hex));
+                            root->Style().SetCustom(HashStringId("--ui_smartfolder_icon_tint"),
+                                                    ColorUtils::FormatHexColor(m_UISmartFolderIconTint, ColorUtils::HexColorForm::Rgb));
                             m_UIManager->MarkStyleDirtySubtree(root);
                         }
                     }
@@ -4044,14 +3495,8 @@ void SettingsPanel::CreateUIColorsContent()
                     {
                         if (auto* root = m_UIManager->GetRootElement())
                         {
-                            char hex[16];
-                            std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                          (m_UISmartFolderIconTint >> 16) & 0xFF,
-                                          (m_UISmartFolderIconTint >> 8) & 0xFF,
-                                          m_UISmartFolderIconTint & 0xFF);
-                            root->Style().SetCustom(
-                                HashStringId("--ui_smartfolder_icon_tint"),
-                                std::string(hex));
+                            root->Style().SetCustom(HashStringId("--ui_smartfolder_icon_tint"),
+                                                    ColorUtils::FormatHexColor(m_UISmartFolderIconTint, ColorUtils::HexColorForm::Rgb));
                             m_UIManager->MarkStyleDirtySubtree(root);
                         }
                     }
@@ -4065,14 +3510,8 @@ void SettingsPanel::CreateUIColorsContent()
                     {
                         if (auto* root = m_UIManager->GetRootElement())
                         {
-                            char hex[16];
-                            std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                          (m_UISmartFolderIconTint >> 16) & 0xFF,
-                                          (m_UISmartFolderIconTint >> 8) & 0xFF,
-                                          m_UISmartFolderIconTint & 0xFF);
-                            root->Style().SetCustom(
-                                HashStringId("--ui_smartfolder_icon_tint"),
-                                std::string(hex));
+                            root->Style().SetCustom(HashStringId("--ui_smartfolder_icon_tint"),
+                                                    ColorUtils::FormatHexColor(m_UISmartFolderIconTint, ColorUtils::HexColorForm::Rgb));
                             m_UIManager->MarkStyleDirtySubtree(root);
                         }
                     }
@@ -4102,14 +3541,8 @@ void SettingsPanel::CreateUIColorsContent()
             {
                 if (auto* root = m_UIManager->GetRootElement())
                 {
-                    char hex[16];
-                    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                                  (m_UISmartFolderIconTint >> 16) & 0xFF,
-                                  (m_UISmartFolderIconTint >> 8) & 0xFF,
-                                  m_UISmartFolderIconTint & 0xFF);
-                    root->Style().SetCustom(
-                        HashStringId("--ui_smartfolder_icon_tint"),
-                        std::string(hex));
+                    root->Style().SetCustom(HashStringId("--ui_smartfolder_icon_tint"),
+                                            ColorUtils::FormatHexColor(m_UISmartFolderIconTint, ColorUtils::HexColorForm::Rgb));
                     m_UIManager->MarkStyleDirtySubtree(root);
                 }
             }
@@ -4298,9 +3731,7 @@ void SettingsPanel::CreateUIAppearanceContent()
             UIElement* root = ui->GetRootElement();
             if (!root)
                 return;
-            char buf[16];
-            std::snprintf(buf, sizeof(buf), "%.0fpx", v);
-            root->Style().SetCustom(HashStringId("--value_box_height"), buf);
+            root->Style().SetCustom(HashStringId("--value_box_height"), FormatFixedPlaces(v, 0) + "px");
             ui->MarkStyleDirtyAll();
         };
         cfg.onValueChanged = applyHeight;
@@ -4876,8 +4307,8 @@ void SettingsPanel::CreateUIFontSizesContent()
             m_ContentBody->AddContent(std::move(row));
         };
 
-        GameEngine::Engine::UI::FontResolver fontProbe(EngineCore::GetInstance().GetAssetManager().GetRegistry(),
-                                                         &EngineCore::GetInstance().GetJobSystem());
+        // The probe only asks which families resolve and reads no font file: it needs no file read queue.
+        GameEngine::Engine::UI::FontResolver fontProbe(EngineCore::GetInstance().GetAssetManager().GetRegistry());
         fontProbe.RebuildIndex();
 
         std::vector<Editor::EditorFontDropdownOption> uiBuilt = Editor::BuildEditorUiFontDropdownOptions(fontProbe);
@@ -4920,7 +4351,7 @@ void SettingsPanel::CreateUIFontSizesContent()
 
     // Text contrast: the colour-keyed coverage boost (Skia SK_GAMMA_CONTRAST).
     static constexpr const char* kTextContrastTooltip =
-        "Adds weight to partially covered glyph pixels, keyed on the text colour: "
+        "Adds weight to partially covered glyph pixels, keyed on the text color: "
         "full strength for dark text on light backgrounds, tapering to nothing for "
         "near-white text. Compensates for source-over blending averaging ink and "
         "paper physically rather than the way 8-bit text stacks do. 0 disables it; "
@@ -5015,7 +4446,7 @@ void SettingsPanel::CreateUIFontSizesContent()
     // modes or when the device lacks dual-source blending.
     static constexpr const char* kSubpixelTooltip =
         "Renders text at subpixel resolution on RGB-stripe LCD panels "
-        "(ClearType-style). Sharper small text; glyph edges carry faint colour "
+        "(ClearType-style). Sharper small text; glyph edges carry faint color "
         "fringes by design, and screenshots include them. Automatically falls "
         "back to grayscale AA in HDR output modes. Not recommended on OLED or "
         "rotated panels. Default off.";
@@ -7308,58 +6739,6 @@ void SettingsPanel::CreateAudioSettingsContent()
     CreateSettingsToggleRow(config, m_ContentBody);
 }
 
-void SettingsPanel::CreateSceneSettingsContent()
-{
-    if (!m_ContentBody)
-        return;
-
-    {
-        auto sectionHeader = std::make_unique<Label>();
-        sectionHeader->SetText("Auto-save");
-        sectionHeader->AddClass("settings-section-header");
-        m_ContentBody->AddContent(std::move(sectionHeader));
-    }
-
-    {
-        SettingsToggleConfig config;
-        config.labelText = "Auto-save Backup Copy";
-        config.tooltip = "Enable auto-save (backup copy)";
-        config.defaultValue = true;
-        config.prefKey = "editor.autoSaveEnabled";
-        config.onValueChanged = nullptr;
-        CreateSettingsToggleRow(config, m_ContentBody);
-    }
-
-    {
-        float intervalSec = 120.0f;
-        {
-            Editor::SettingsStore prefs = Editor::OpenEditorPreferences();
-            std::string err;
-            (void)prefs.Load(&err);
-            double stored = 120.0;
-            if (prefs.TryGetDouble("editor.autoSaveIntervalSeconds", stored))
-                intervalSec = static_cast<float>(std::clamp(stored, 30.0, 300.0));
-        }
-        SettingsSliderConfig config;
-        config.labelText = "Interval (seconds)";
-        config.defaultValue = intervalSec;
-        config.minValue = 30.0f;
-        config.maxValue = 300.0f;
-        config.step = 1.0f;
-        config.prefKey = "editor.autoSaveIntervalSeconds";
-        config.onValueChanged = nullptr;
-        CreateSettingsSliderRow(config, m_ContentBody);
-    }
-
-    {
-        auto description = std::make_unique<Label>();
-        m_ContentBody->AddContent(MakeSettingsInfoCard(
-            "While editing, saves a backup copy next to your scene: <name>.backup.scene "
-            "(minimum 30s, maximum 5 minutes). Requires the scene to be saved to disk at least "
-            "once. Disabled during Play Mode."));
-    }
-}
-
 void SettingsPanel::CreateCameraSettingsContent()
 {
     if (!m_ContentBody)
@@ -7386,530 +6765,6 @@ void SettingsPanel::CreateCameraSettingsContent()
         sectionHeader->AddClass("settings-section-header");
         m_ContentBody->AddContent(std::move(sectionHeader));
     }
-
-    {
-        auto sectionHeader = std::make_unique<Label>();
-        sectionHeader->SetText("Quality");
-        sectionHeader->AddClass("settings-section-header");
-        m_ContentBody->AddContent(std::move(sectionHeader));
-    }
-
-    {
-        const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-        const Rendering::AntiAliasingProjectSettings aaSettings =
-            Editor::LoadProjectAntiAliasingSettings(workspaceRoot);
-        const std::string aaModeValue = AAModeDropdownValue(aaSettings);
-
-        // MSAA sample-count row + description, placed directly under the
-        // Anti-Aliasing row and shown only while the mode is MSAA. Built
-        // before the mode dropdown so its handler can capture the elements
-        // it toggles.
-        auto msaaRow = std::make_unique<UIElement>();
-        msaaRow->AddClass("settings-row");
-
-        auto msaaLabel = std::make_unique<Label>();
-        msaaLabel->SetText("MSAA Samples");
-        msaaLabel->AddClass("settings-row-label");
-        msaaRow->AddChild(std::move(msaaLabel));
-
-        // Explicit counts only, and only counts that actually multisample: the
-        // Anti-Aliasing mode above owns on/off, so no Off entry, and every entry
-        // is a number the project stores verbatim. Counts above the device cap
-        // are not offered (Apple GPUs cap at 4; an 8x target there fails
-        // creation). The Camera inspector keeps the full list — a game camera's
-        // setting may target other devices.
-        uint32_t deviceMaxSamples = 8u;
-        if (auto* renderServices = EngineCore::GetInstance().GetRenderServices())
-        {
-            if (auto* device = renderServices->GetDevice())
-                deviceMaxSamples = std::max(1u, device->GetCapabilities().maxMSAASamples);
-        }
-
-        std::vector<Dropdown::Option> msaaOptions;
-        for (uint32_t samples = 2u; samples <= deviceMaxSamples; samples *= 2u)
-            msaaOptions.push_back(Dropdown::Option{std::to_string(samples),
-                                                   std::to_string(samples) + "x"});
-
-        // Displayed count: the stored samples clamped to this device; a legacy
-        // "off"/1 stored value shows as 2x, the smallest count that
-        // multisamples. Stored settings are only rewritten when the user picks.
-        uint32_t displaySamples = std::max(2u, aaSettings.MsaaSamples);
-        while (displaySamples > deviceMaxSamples && displaySamples > 2u)
-            displaySamples /= 2u;
-
-        auto msaaDd = std::make_unique<Dropdown>();
-        msaaDd->AddClass("settings-row-field");
-        msaaDd->SetOptions(msaaOptions, 0);
-        msaaDd->SetSelectedValue(std::to_string(displaySamples));
-        msaaDd->SetOnValueChanged([this](const std::string& value)
-        {
-            const uint32_t samples = static_cast<uint32_t>(std::atoi(value.c_str()));
-            if (!EditProjectAASettings([samples](Rendering::AntiAliasingProjectSettings& s)
-                                       { s.MsaaSamples = samples; }))
-            {
-                Logger::Log::Warning("SettingsPanel: cannot save Scene View MSAA setting -- no workspace root");
-                return;
-            }
-
-            NotifyProjectRenderSettingsChanged();
-            auto* renderServices = EngineCore::GetInstance().GetRenderServices();
-            Logger::Log::Info("SettingsPanel: applied Scene View MSAA setting '{}' ({} samples)",
-                              value,
-                              renderServices ? renderServices->GetDefaultMSAASampleCount() : samples);
-        });
-        msaaRow->AddChild(std::move(msaaDd));
-
-        auto msaaDescription = MakeSettingsInfoCard(
-            "Controls Scene View multisampling. Game cameras configure MSAA per camera in the "
-            "Camera component inspector.");
-
-        UIElement* msaaRowPtr = msaaRow.get();
-        UIElement* msaaDescriptionPtr = msaaDescription.get();
-        if (aaModeValue != "msaa")
-        {
-            msaaRow->AddClass("hidden");
-            msaaDescription->AddClass("hidden");
-        }
-
-        // FXAA quality row, gated the same way: visible in either FXAA mode.
-        auto fxaaRow = std::make_unique<UIElement>();
-        fxaaRow->AddClass("settings-row");
-
-        auto fxaaLabel = std::make_unique<Label>();
-        fxaaLabel->SetText("FXAA Quality");
-        fxaaLabel->AddClass("settings-row-label");
-        fxaaRow->AddChild(std::move(fxaaLabel));
-
-        std::vector<Dropdown::Option> fxaaOptions = {
-            Dropdown::Option{"quality", "Quality"},
-            Dropdown::Option{"fast", "Fast"},
-        };
-
-        auto fxaaDd = std::make_unique<Dropdown>();
-        fxaaDd->AddClass("settings-row-field");
-        fxaaDd->SetOptions(fxaaOptions, 0);
-        fxaaDd->SetSelectedValue(
-            aaSettings.FxaaQualityValue == Engine::Renderer::FxaaQuality::Fast ? "fast"
-                                                                              : "quality");
-        fxaaDd->SetOnValueChanged([this](const std::string& value)
-        {
-            const auto quality = value == "fast" ? Engine::Renderer::FxaaQuality::Fast
-                                                 : Engine::Renderer::FxaaQuality::Quality;
-            if (!EditProjectAASettings([quality](Rendering::AntiAliasingProjectSettings& s)
-                                       { s.FxaaQualityValue = quality; }))
-            {
-                Logger::Log::Warning(
-                    "SettingsPanel: cannot save FXAA quality setting -- no workspace root");
-                return;
-            }
-
-            NotifyProjectRenderSettingsChanged();
-            Logger::Log::Info("SettingsPanel: applied FXAA quality setting '{}'", value);
-        });
-        fxaaRow->AddChild(std::move(fxaaDd));
-
-        auto fxaaDescription = MakeSettingsInfoCard(
-            "Quality runs the FXAA 3.11 edge search (better long edges); Fast is the 5-tap "
-            "filter. In the two-frame mode it feeds the temporal resolve.");
-
-        UIElement* fxaaRowPtr = fxaaRow.get();
-        UIElement* fxaaDescriptionPtr = fxaaDescription.get();
-        if (aaModeValue != "fxaa")
-        {
-            fxaaRow->AddClass("hidden");
-            fxaaDescription->AddClass("hidden");
-        }
-
-        // FXAA frames row: single-frame (engine mode FXAA) or two-frame
-        // (engine mode TemporalFXAA). Same gate as the quality row.
-        auto fxaaFramesRow = std::make_unique<UIElement>();
-        fxaaFramesRow->AddClass("settings-row");
-
-        auto fxaaFramesLabel = std::make_unique<Label>();
-        fxaaFramesLabel->SetText("FXAA Frames");
-        fxaaFramesLabel->AddClass("settings-row-label");
-        fxaaFramesRow->AddChild(std::move(fxaaFramesLabel));
-
-        std::vector<Dropdown::Option> fxaaFramesOptions = {
-            Dropdown::Option{"single", "Single-frame"},
-            Dropdown::Option{"two", "Two-frame (temporal)"},
-        };
-
-        auto fxaaFramesDd = std::make_unique<Dropdown>();
-        fxaaFramesDd->AddClass("settings-row-field");
-        fxaaFramesDd->SetOptions(fxaaFramesOptions, 0);
-        fxaaFramesDd->SetSelectedValue(
-            aaSettings.AAMode == Engine::Renderer::AntiAliasingMode::TemporalFXAA ? "two"
-                                                                                  : "single");
-        fxaaFramesDd->SetOnValueChanged([this](const std::string& value)
-        {
-            const auto mode = value == "two" ? Engine::Renderer::AntiAliasingMode::TemporalFXAA
-                                             : Engine::Renderer::AntiAliasingMode::FXAA;
-            if (!EditProjectAASettings([mode](Rendering::AntiAliasingProjectSettings& s)
-                                       {
-                                           s.ModeChosen = true;
-                                           s.AAMode = mode;
-                                       }))
-            {
-                Logger::Log::Warning(
-                    "SettingsPanel: cannot save FXAA frames setting -- no workspace root");
-                return;
-            }
-
-            NotifyProjectRenderSettingsChanged();
-            Logger::Log::Info("SettingsPanel: applied FXAA frames setting '{}'", value);
-        });
-        fxaaFramesRow->AddChild(std::move(fxaaFramesDd));
-
-        auto fxaaFramesDescription = MakeSettingsInfoCard(
-            "Single-frame is classic FXAA: one frame in, one frame out, bit-stable when nothing "
-            "moves. Two-frame jitters the raster between two sub-pixel positions and blends "
-            "consecutive frames 50/50, reconstructing sub-pixel detail at a small cost in "
-            "motion.");
-
-        UIElement* fxaaFramesRowPtr = fxaaFramesRow.get();
-        UIElement* fxaaFramesDescriptionPtr = fxaaFramesDescription.get();
-        if (aaModeValue != "fxaa")
-        {
-            fxaaFramesRow->AddClass("hidden");
-            fxaaFramesDescription->AddClass("hidden");
-        }
-
-        // SSAA scale row, gated the same way: visible only in SSAA mode. SSAA
-        // is the render-scale axis worn as a mode — entering it drives the
-        // Fixed render scale above 1.0 (the project setting for players, the
-        // SceneViewSettings per-view scale for editor views); leaving returns
-        // both to native.
-        auto ssaaRow = std::make_unique<UIElement>();
-        ssaaRow->AddClass("settings-row");
-
-        auto ssaaLabel = std::make_unique<Label>();
-        ssaaLabel->SetText("SSAA Scale");
-        ssaaLabel->AddClass("settings-row-label");
-        ssaaRow->AddChild(std::move(ssaaLabel));
-
-        std::vector<Dropdown::Option> ssaaOptions = {
-            Dropdown::Option{"1.25", "1.25x"},
-            Dropdown::Option{"1.5", "1.5x"},
-            Dropdown::Option{"2", "2x"},
-        };
-
-        const char* ssaaSelected = aaSettings.RenderScale >= 1.99f   ? "2"
-                                   : aaSettings.RenderScale >= 1.49f ? "1.5"
-                                                                     : "1.25";
-
-        auto ssaaDd = std::make_unique<Dropdown>();
-        ssaaDd->AddClass("settings-row-field");
-        ssaaDd->SetOptions(ssaaOptions, 1);
-        if (aaSettings.RenderScale > kSupersampleScaleThreshold)
-            ssaaDd->SetSelectedValue(ssaaSelected);
-        ssaaDd->SetOnValueChanged([this](const std::string& value)
-        {
-            const float scale = std::clamp(static_cast<float>(std::atof(value.c_str())),
-                                           1.25f, 2.0f);
-            if (!EditProjectAASettings(
-                    [scale](Rendering::AntiAliasingProjectSettings& s)
-                    {
-                        s.RenderScale = scale;
-                        s.ScaleMode = Engine::Renderer::DynamicResolutionMode::Fixed;
-                    }))
-            {
-                Logger::Log::Warning(
-                    "SettingsPanel: cannot save SSAA scale -- no workspace root");
-                return;
-            }
-            NotifyProjectRenderSettingsChanged();
-            Logger::Log::Info("SettingsPanel: applied SSAA scale {}", scale);
-        });
-        ssaaRow->AddChild(std::move(ssaaDd));
-
-        auto ssaaDescription = MakeSettingsInfoCard(
-            "Supersamples at this scale and filters back down. Quadratic cost: 2x is 4x the "
-            "work.");
-
-        UIElement* ssaaRowPtr = ssaaRow.get();
-        UIElement* ssaaDescriptionPtr = ssaaDescription.get();
-        if (aaModeValue != "ssaa")
-        {
-            ssaaRow->AddClass("hidden");
-            ssaaDescription->AddClass("hidden");
-        }
-
-        auto row = std::make_unique<UIElement>();
-        row->AddClass("settings-row");
-
-        auto label = std::make_unique<Label>();
-        label->SetText("Anti-Aliasing");
-        label->AddClass("settings-row-label");
-        row->AddChild(std::move(label));
-
-        std::vector<Dropdown::Option> options = {
-            Dropdown::Option{"off", "Off"},
-            Dropdown::Option{"msaa", "MSAA"},
-            Dropdown::Option{"taa", "TAA"},
-            Dropdown::Option{"fxaa", "FXAA"},
-            Dropdown::Option{"smaa", "SMAA"},
-            Dropdown::Option{"ssaa", "SSAA"},
-        };
-
-        auto dd = std::make_unique<Dropdown>();
-        dd->AddClass("settings-row-field");
-        dd->SetOptions(options, 0);
-        dd->SetSelectedValue(aaModeValue);
-        dd->SetOnValueChanged([this, msaaRowPtr, msaaDescriptionPtr, fxaaRowPtr,
-                               fxaaDescriptionPtr, fxaaFramesRowPtr, fxaaFramesDescriptionPtr,
-                               ssaaRowPtr, ssaaDescriptionPtr](const std::string& value)
-        {
-            // SSAA is the render-scale axis worn as a mode: entering drives
-            // the Fixed render scale above 1.0, leaving it returns to native.
-            // Editor viewports follow the engine default (their per-view
-            // override is nullopt at the scene-view slider's default 1.0), so
-            // the project scale is the single lever. Transitions not involving
-            // SSAA leave the scale alone — a deliberate TAA + supersample
-            // combination set on the Render Scale slider is not this
-            // dropdown's to undo.
-            if (!EditProjectAASettings(
-                    [&value](Rendering::AntiAliasingProjectSettings& s)
-                    {
-                        using Engine::Renderer::AntiAliasingMode;
-                        using Engine::Renderer::DynamicResolutionMode;
-                        const bool wasSsaa = s.AAMode == AntiAliasingMode::Off &&
-                                             s.RenderScale > kSupersampleScaleThreshold;
-                        s.ModeChosen = true;
-                        if (value == "ssaa")
-                        {
-                            s.AAMode = AntiAliasingMode::Off;
-                            // Snap to a real SSAA step: a leftover near-native
-                            // slider value (e.g. 1.03) is not a supersample choice.
-                            if (s.RenderScale < 1.24f)
-                                s.RenderScale = 1.5f;
-                            s.ScaleMode = DynamicResolutionMode::Fixed;
-                            return;
-                        }
-                        // "fxaa" covers both engine FXAA modes; keep a stored
-                        // two-frame choice rather than silently dropping it.
-                        const bool keepTemporal =
-                            value == "fxaa" && s.AAMode == AntiAliasingMode::TemporalFXAA;
-                        if (!keepTemporal)
-                            s.AAMode = Rendering::ParseAAModeToken(value);
-                        if (wasSsaa)
-                        {
-                            s.RenderScale = 1.0f;
-                            s.ScaleMode = DynamicResolutionMode::Off;
-                        }
-                    }))
-            {
-                Logger::Log::Warning(
-                    "SettingsPanel: cannot save Anti-Aliasing setting -- no workspace root");
-                return;
-            }
-
-            const auto setHidden = [](UIElement* rowEl, UIElement* descEl, bool hidden)
-            {
-                if (hidden)
-                {
-                    rowEl->AddClass("hidden");
-                    descEl->AddClass("hidden");
-                }
-                else
-                {
-                    rowEl->RemoveClass("hidden");
-                    descEl->RemoveClass("hidden");
-                }
-            };
-            setHidden(msaaRowPtr, msaaDescriptionPtr, value != "msaa");
-            setHidden(fxaaRowPtr, fxaaDescriptionPtr, value != "fxaa");
-            setHidden(fxaaFramesRowPtr, fxaaFramesDescriptionPtr, value != "fxaa");
-            setHidden(ssaaRowPtr, ssaaDescriptionPtr, value != "ssaa");
-
-            NotifyProjectRenderSettingsChanged();
-            Logger::Log::Info("SettingsPanel: applied Anti-Aliasing setting '{}'", value);
-        });
-
-        row->AddChild(std::move(dd));
-        m_ContentBody->AddContent(std::move(row));
-        m_ContentBody->AddContent(std::move(msaaRow));
-        m_ContentBody->AddContent(std::move(fxaaRow));
-        m_ContentBody->AddContent(std::move(fxaaFramesRow));
-        m_ContentBody->AddContent(std::move(ssaaRow));
-
-        m_ContentBody->AddContent(MakeSettingsInfoCard(
-            "MSAA multisamples geometry edges using the sample count above. "
-            "TAA accumulates jittered frames over time (sharp stills, stable edges in motion). "
-            "FXAA smooths edges in post (cheapest, softens detail); the FXAA Frames row picks "
-            "single-frame or two-frame temporal. "
-            "SMAA reconstructs edge shapes in post without jitter (temporally stable). "
-            "SSAA supersamples at the scale above (best quality, quadratic cost). "
-            "The modes are mutually exclusive. A new project starts on the best mode its "
-            "machine can run -- 4x MSAA, else 2x, else TAA -- and keeps whatever is chosen "
-            "here from then on."));
-        m_ContentBody->AddContent(std::move(msaaDescription));
-        m_ContentBody->AddContent(std::move(fxaaDescription));
-        m_ContentBody->AddContent(std::move(fxaaFramesDescription));
-        m_ContentBody->AddContent(std::move(ssaaDescription));
-    }
-
-    // Render-scale mode: Native / Fixed / Dynamic. The slider below stays
-    // meaningful and prominent — it is the Fixed mode's value.
-    {
-        const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-        // ReadFrom already migrated a project saved before the mode key existed.
-        const auto startupMode = Editor::LoadProjectAntiAliasingSettings(workspaceRoot).ScaleMode;
-
-        auto row = std::make_unique<UIElement>();
-        row->AddClass("settings-row");
-
-        auto label = std::make_unique<Label>();
-        label->SetText("Render Scale Mode");
-        label->AddClass("settings-row-label");
-        row->AddChild(std::move(label));
-
-        std::vector<Dropdown::Option> options = {
-            Dropdown::Option{"off", "Native (1.0)"},
-            Dropdown::Option{"fixed", "Fixed scale"},
-            Dropdown::Option{"dynamic", "Dynamic (hold target FPS)"},
-        };
-
-        auto dd = std::make_unique<Dropdown>();
-        dd->AddClass("settings-row-field");
-        dd->SetOptions(options, 0);
-        dd->SetSelectedValue(Engine::Renderer::ToString(startupMode));
-        dd->SetOnValueChanged([this](const std::string& value)
-        {
-            const auto mode = Engine::Renderer::ResolveStartupDynamicResolutionMode(value, 1.0f);
-            if (!EditProjectAASettings([mode](Rendering::AntiAliasingProjectSettings& s)
-                                       { s.ScaleMode = mode; }))
-            {
-                Logger::Log::Warning(
-                    "SettingsPanel: cannot save render scale mode -- no workspace root");
-                return;
-            }
-            // The mode was persisted first, so the total re-apply lands every
-            // window on the same file-backed scale/mode pair in one pass.
-            NotifyProjectRenderSettingsChanged();
-            Logger::Log::Info("SettingsPanel: applied render scale mode '{}'",
-                              Engine::Renderer::ToString(mode));
-        });
-
-        row->AddChild(std::move(dd));
-        m_ContentBody->AddContent(std::move(row));
-    }
-
-    // Project render scale, directly under its mode: internal-resolution
-    // rendering. The crossing back to display resolution is the temporal
-    // resolve under TAA and the RenderScaleUpscale node otherwise.
-    {
-        const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-
-        SettingsSliderConfig config;
-        config.labelText = "Render Scale";
-        config.defaultValue = Editor::LoadProjectAntiAliasingSettings(workspaceRoot).RenderScale;
-        config.minValue = 0.5f;
-        config.maxValue = 2.0f;
-        config.step = 0.01f;
-        config.prefKey.clear(); // Persisted via project settings (rendering.taaRenderScale).
-
-        // Live preview while dragging: apply straight to the renderer (the
-        // pipeline pre-pass re-derives the internal extent next frame).
-        // Release persists and fans out to every window below.
-        config.onValueChanging = [](float value)
-        {
-            if (auto* renderServices = EngineCore::GetInstance().GetRenderServices())
-                renderServices->SetDefaultRenderScale(value);
-        };
-        config.onValueChanged = [this](float value)
-        {
-            if (!EditProjectAASettings(
-                    [value](Rendering::AntiAliasingProjectSettings& s)
-                    {
-                        s.RenderScale = value;
-                        // A dragged non-native scale should take effect: Native
-                        // pins the scale to 1.0 on apply, so move an explicit
-                        // Native mode to Fixed. Dynamic keeps its mode — the
-                        // slider is its starting point.
-                        if (std::abs(value - 1.0f) > 0.005f &&
-                            s.ScaleMode == Engine::Renderer::DynamicResolutionMode::Off)
-                            s.ScaleMode = Engine::Renderer::DynamicResolutionMode::Fixed;
-                    }))
-            {
-                Logger::Log::Warning(
-                    "SettingsPanel: cannot save render scale -- no workspace root");
-                return;
-            }
-            NotifyProjectRenderSettingsChanged();
-        };
-        CreateSettingsSliderRow(config, m_ContentBody);
-    }
-
-    {
-        m_ContentBody->AddContent(MakeSettingsInfoCard(
-            "The Fixed mode's value, and the starting point for Dynamic. Below 1.0 the world "
-            "renders smaller and is upscaled back -- faster, softer. 1.0 is native. Above 1.0 it "
-            "is supersampled (SSAA): the best anti-aliasing available, at quadratic cost (2.0 is "
-            "4x the fill and shading work). The crossing back to display resolution is the "
-            "temporal resolve under TAA and a spatial filter otherwise. Later post-processing, "
-            "the UI, and gizmos stay at full resolution, and texture sharpness compensation "
-            "(mip bias) applies live."));
-    }
-
-    {
-        m_ContentBody->AddContent(MakeSettingsInfoCard(
-            "Native renders the world at full viewport resolution. Fixed renders it at the scale "
-            "above and resamples back. Dynamic moves that scale automatically to hold the target "
-            "below, and gives the resolution back when it measures that scaling is not buying "
-            "frames (a geometry-bound view, for instance). Both work with every anti-aliasing "
-            "mode."));
-    }
-
-    // Dynamic-mode target.
-    {
-        const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-
-        auto applyTargetFps = [](float value)
-        {
-            if (auto* renderServices = EngineCore::GetInstance().GetRenderServices())
-            {
-                auto drsConfig = renderServices->GetDynamicResolutionConfig();
-                drsConfig.TargetGpuMs = 1000.0f / std::max(value, 1.0f);
-                renderServices->SetDynamicResolutionConfig(drsConfig);
-            }
-        };
-
-        SettingsSliderConfig config;
-        config.labelText = "Dynamic Target FPS";
-        config.defaultValue = Editor::LoadProjectAntiAliasingSettings(workspaceRoot).DrsTargetFps;
-        config.minValue = Editor::kMinDrsTargetFps;
-        config.maxValue = Editor::kMaxDrsTargetFps;
-        config.step = 1.0f;
-        config.prefKey.clear(); // Persisted via project settings (rendering.drsTargetFps).
-        // Seeding applies to the main RenderServices only, and deliberately does
-        // not fan out: opening the page is not an edit, and the total re-apply
-        // would restart a running Dynamic controller from the file's scale.
-        config.onSeed = applyTargetFps;
-        config.onValueChanged = [this](float value)
-        {
-            if (!EditProjectAASettings([value](Rendering::AntiAliasingProjectSettings& s)
-                                       { s.DrsTargetFps = value; }))
-            {
-                Logger::Log::Warning(
-                    "SettingsPanel: cannot save dynamic target FPS -- no workspace root");
-                return;
-            }
-            // Persisted first, so the total re-apply carries the new target to
-            // every window in one pass. applyTargetFps is seed-only: opening
-            // the page does not restart a running Dynamic controller.
-            NotifyProjectRenderSettingsChanged();
-        };
-        CreateSettingsSliderRow(config, m_ContentBody);
-    }
-
-    {
-        m_ContentBody->AddContent(MakeSettingsInfoCard(
-            "Dynamic mode only. The target is GPU time, so hitting it does not by itself guarantee "
-            "this frame rate — CPU cost and present pacing sit outside what render scale can "
-            "control."));
-    }
-
 
     // Field of view
     {
@@ -8638,7 +7493,8 @@ void SettingsPanel::CreateCameraSettingsContent()
     {
         m_ContentBody->AddContent(MakeSettingsInfoCard(
             "These settings control the editor Scene View camera (FOV, clip planes, movement "
-            "speed, max orbit distance, and scroll wheel dolly)."));
+            "speed, max orbit distance, and scroll wheel dolly). Anti-aliasing and render scale "
+            "are on the Anti-Aliasing and Render Scale page in Project Settings."));
     }
 
     SyncCameraSettingsControls();
@@ -8772,6 +7628,7 @@ void SettingsPanel::CreateRegistrySettingsContent(const Editor::SettingsCategory
 
     for (const SettingsFieldDescriptor& field : page.Fields)
     {
+        const size_t firstElement = m_ContentBody->GetViewport()->GetChildren().size();
         if (!field.SectionHeader.empty() || !field.SectionDescription.empty())
             m_ContentBody->AddContent(std::make_unique<Editor::SettingsSectionBreak>(field));
 
@@ -8800,7 +7657,7 @@ void SettingsPanel::CreateRegistrySettingsContent(const Editor::SettingsCategory
             config.step = slider->Step;
             config.prefKey = field.PrefKey;
             config.onValueChanged = slider->Set;
-            config.onValueChanging = slider->Set;
+            config.onValueChanging = slider->Preview ? slider->Preview : slider->Set;
             CreateSettingsSliderRow(config, m_ContentBody);
         }
         else if (const auto* dropdown = std::get_if<SettingsFieldDescriptor::DropdownField>(&field.Control))
@@ -8852,15 +7709,6 @@ void SettingsPanel::CreateRegistrySettingsContent(const Editor::SettingsCategory
         {
             auto row = std::make_unique<UIElement>();
             row->AddClass("settings-row");
-            if (button->IsVisible)
-            {
-                // Seed from the condition so a hidden row never flashes before
-                // the first post-layout poll.
-                row->Style().Set(Style::Display,
-                                     button->IsVisible() ? DisplayMode::Flex : DisplayMode::None);
-                m_RegistryButtonRows.push_back({row.get(), button->IsVisible});
-            }
-
             if (!field.Label.empty())
             {
                 auto label = std::make_unique<Label>();
@@ -9012,12 +7860,20 @@ void SettingsPanel::CreateRegistrySettingsContent(const Editor::SettingsCategory
 
             m_ContentBody->AddContent(std::move(section));
         }
+
+        // The row and its section break show and hide together.
+        if (field.IsVisible)
+        {
+            const auto& elements = m_ContentBody->GetViewport()->GetChildren();
+            for (size_t i = firstElement; i < elements.size(); ++i)
+                m_RegistryRowVisibility.Track(elements[i].get(), field.IsVisible);
+        }
     }
 
-    if (!descriptor.Description.empty())
+    if (!page.Description.empty())
     {
-        auto description = MakeSettingsInfoCard(descriptor.Description);
-        if (descriptor.DescriptionAlwaysVisible)
+        auto description = MakeSettingsInfoCard(page.Description);
+        if (page.DescriptionAlwaysVisible)
             EditorUI::MarkInfoCardAlwaysVisible(description.get());
         m_ContentBody->AddContent(std::move(description));
     }
@@ -9484,9 +8340,7 @@ void SettingsPanel::CreateAnimationSettingsContent()
     // Helper: set hex text field from ARGB
     auto setHexField = [](TextField* f, uint32_t argb) {
         if (!f) return;
-        char buf[16] = {};
-        std::snprintf(buf, sizeof(buf), "#%06X", static_cast<unsigned int>(argb & 0xFFFFFFu));
-        f->SetValue(buf);
+        f->SetValue(ColorUtils::FormatHexColor(argb, ColorUtils::HexColorForm::Rgb));
     };
 
     // Helper: create a color setting row — label + swatch + hex field
@@ -9900,12 +8754,14 @@ void SettingsPanel::CreateAssetImportSettingsContent()
     // dependency). When off, LODs are still available from the model inspector
     // and the API.
     {
-        bool autoLODs = true; // default-on for static meshes when the project has no explicit key
+        // The value an export ships when the project has no key (LoadProjectGameConfig).
+        constexpr bool kAutoLODsDefault = GameEngine::LodImportConfig{}.autoGenerate;
+        bool autoLODs = kAutoLODsDefault;
         {
             Editor::SettingsStore store = Editor::OpenProjectSettings(workspaceRoot);
             std::string err;
             (void)store.Load(&err);
-            store.TryGetBool("import.autoGenerateLODs", autoLODs);
+            store.TryGetBool(GameEngine::kProjectAutoGenerateLodsKey, autoLODs);
         }
 
         auto row = std::make_unique<UIElement>();
@@ -9927,7 +8783,7 @@ void SettingsPanel::CreateAssetImportSettingsContent()
             Editor::SettingsStore store = Editor::OpenProjectSettings(workspaceRoot);
             std::string err;
             (void)store.Load(&err);
-            store.SetBool("import.autoGenerateLODs", value);
+            store.SetBool(GameEngine::kProjectAutoGenerateLodsKey, value);
             (void)store.Save(&err);
             GameEngine::LODImportSettings lod = GameEngine::GetLODImportSettings();
             lod.AutoGenerateOnImport = value;
@@ -9936,8 +8792,8 @@ void SettingsPanel::CreateAssetImportSettingsContent()
 
         toggle->SetOnValueChanged([apply](const bool& checked) { apply(checked); });
         AddDoubleClickReset(labelPtr, [togglePtr, apply]() {
-            togglePtr->SetChecked(false);
-            apply(false);
+            togglePtr->SetChecked(kAutoLODsDefault);
+            apply(kAutoLODsDefault);
         });
 
         row->AddChild(std::move(label));
@@ -10005,7 +8861,7 @@ void SettingsPanel::CreateRenderingSettingsContent()
         {
             if (auto* rs = EngineCore::GetInstance().GetRenderServices())
             {
-                pipelinePathStr = rs->Spine().GetActiveRenderPipelinePath().generic_string();
+                pipelinePathStr = PathToUtf8(rs->Spine().GetActiveRenderPipelinePath());
             }
         }
         if (pipelinePathStr.empty())
@@ -10046,8 +8902,7 @@ void SettingsPanel::CreateRenderingSettingsContent()
                 if (rel.empty())
                     continue;
                 // Display label: strip directory prefix and .rendergraph extension.
-                std::filesystem::path relPath(rel);
-                std::string displayName = relPath.stem().string();
+                std::string displayName = PathToUtf8(PathFromUtf8(rel).stem());
                 // Active pipeline in white, others in gray.
                 std::string color = (rel == pipelinePathStr) ? "#FFFFFF" : "#888888";
                 options.push_back(Dropdown::Option{rel, displayName, color});
@@ -10079,7 +8934,7 @@ void SettingsPanel::CreateRenderingSettingsContent()
             }
             if (!found && !pipelinePathStr.empty())
             {
-                std::string missingName = std::filesystem::path(pipelinePathStr).stem().string() + " (missing)";
+                std::string missingName = PathToUtf8(PathFromUtf8(pipelinePathStr).stem()) + " (missing)";
                 options.insert(options.begin(), Dropdown::Option{pipelinePathStr, missingName});
             }
             if (options.empty())
@@ -11010,8 +9865,6 @@ void SettingsPanel::CreatePerformanceSettingsContent()
             options.push_back({"vulkan", "Vulkan"});
         if (Rendering::DeviceFactory::IsAPISupported(Rendering::GraphicsAPI::Metal))
             options.push_back({"metal", "Metal"});
-        if (Rendering::DeviceFactory::IsAPISupported(Rendering::GraphicsAPI::DirectX12))
-            options.push_back({"dx12", "DirectX 12"});
 
         auto dropdown = std::make_unique<Dropdown>();
         dropdown->AddClass("settings-dropdown");
@@ -11059,7 +9912,6 @@ void SettingsPanel::CreatePerformanceSettingsContent()
                     case Rendering::GraphicsAPI::Vulkan: activeApi = "Vulkan"; break;
                     case Rendering::GraphicsAPI::Metal: activeApi = "Metal"; break;
                     case Rendering::GraphicsAPI::WebGPU: activeApi = "WebGPU"; break;
-                    case Rendering::GraphicsAPI::DirectX12: activeApi = "DirectX 12"; break;
                     case Rendering::GraphicsAPI::Auto: activeApi = "Auto"; break;
                 }
             }
@@ -11435,7 +10287,8 @@ void SettingsPanel::CreateTagsSettingsContent()
     if (!m_ContentBody)
         return;
 
-    const bool hasProject = !EngineCore::GetInstance().GetWorkspaceRoot().empty();
+    // The Editor starts on a staging root with no project; tags live only in a project's settings.
+    const bool hasProject = Editor::IsProjectOpen();
 
     auto container = std::make_unique<UIElement>();
     container->Style().Set(Style::MarginLeft, StyleLength::Px(16.0f));
@@ -11447,8 +10300,8 @@ void SettingsPanel::CreateTagsSettingsContent()
         sectionHeader->AddClass("settings-section-header");
         sectionHeader->SetFocusable(true);
         constexpr uint32_t kCmdResetTagsToDefaults = 1;
-        sectionHeader->RegisterEventHandler(kEventMouseDown, [this](UIEvent& e) {
-            if (e.Button != 1 || !m_EditorContext || !m_EditorContext->MainWindow)
+        sectionHeader->RegisterEventHandler(kEventMouseDown, [this, hasProject](UIEvent& e) {
+            if (e.Button != 1 || !hasProject || !m_EditorContext || !m_EditorContext->MainWindow)
                 return;
             e.Stop();
             auto menu = CreateContextMenu();
@@ -11460,14 +10313,14 @@ void SettingsPanel::CreateTagsSettingsContent()
                 SettingsPanel* panel = this;
                 PostAction([panel]() {
                     const std::vector<EditorTagDefinition> defaults = EditorTags::GetDefaults();
-                    if (!EditorTags::Save(defaults))
+                    if (!EditorTags::SaveOrLog(defaults, "reset the tags to their defaults"))
                         return;
                     panel->ShowCategoryContent(SettingsCategory::Tags);
 
                     panel->PostAction([panel, defaults]() {
-                        std::unordered_set<std::string> defaultNamesLower;
+                        FlatSet<std::string> defaultNamesLower;
                         for (const auto& d : defaults) {
-                            defaultNamesLower.insert(ToLowerAscii(d.Name));
+                            defaultNamesLower.Insert(ToLowerAscii(d.Name));
                         }
                         std::vector<std::filesystem::path> paths =
                             EngineCore::GetInstance().GetAssetManager().GetRegistry().GetRegisteredAssetPaths();
@@ -11496,7 +10349,7 @@ void SettingsPanel::CreateTagsSettingsContent()
                                         part = part.substr(s, (e2 == std::string::npos ? part.size() : e2 + 1) - s);
                                     }
                                     if (!part.empty()) {
-                                        if (defaultNamesLower.count(ToLowerAscii(part)))
+                                        if (defaultNamesLower.Contains(ToLowerAscii(part)))
                                             kept.push_back(part);
                                     }
                                     j = k + (k < meta.size() ? 1u : 0u);
@@ -11533,6 +10386,16 @@ void SettingsPanel::CreateTagsSettingsContent()
         container->AddChild(std::move(desc));
     }
 
+    // With no project the note is the page's only content, so the info-card switch must not hide it.
+    if (!hasProject)
+    {
+        auto noProject = MakeSettingsInfoCard("Open a project to add or edit tags.");
+        EditorUI::MarkInfoCardAlwaysVisible(noProject.get());
+        container->AddChild(std::move(noProject));
+        m_ContentBody->AddContent(std::move(container));
+        return;
+    }
+
     std::vector<EditorTagDefinition> tags = EditorTags::Load();
 
     for (size_t i = 0; i < tags.size(); ++i)
@@ -11555,8 +10418,8 @@ void SettingsPanel::CreateTagsSettingsContent()
             .Set(Style::BorderRadius, CornerRadiiTLTRBRBL{4.0f, 4.0f, 4.0f, 4.0f}).Set(Style::BorderWidth, Box4{1.0f, 1.0f, 1.0f, 1.0f}).Set(Style::BorderColor, BorderColorsTRBL{0xFF555555u, 0xFF555555u, 0xFF555555u, 0xFF555555u})
             .Set(Style::BackgroundColor, (uint32_t)swatchArgb).Set(Style::FlexShrink, 0.0f).Set(Style::Cursor, CursorStyle::Pointer);
 
-        swatch->RegisterEventHandler(kEventMouseDown, [this, tagIndex, hasProject](UIEvent& e) {
-            if (e.Button != 0 || !hasProject) return;
+        swatch->RegisterEventHandler(kEventMouseDown, [this, tagIndex](UIEvent& e) {
+            if (e.Button != 0) return;
             std::vector<EditorTagDefinition> current = EditorTags::Load();
             if (tagIndex >= current.size()) return;
             uint32_t argb = TagHexToArgb(current[tagIndex].Color.empty() ? "#95a5a6" : current[tagIndex].Color);
@@ -11571,7 +10434,7 @@ void SettingsPanel::CreateTagsSettingsContent()
                         if (tagIndex < t.size())
                         {
                             t[tagIndex].Color = hexColor;
-                            EditorTags::Save(t);
+                            EditorTags::SaveOrLog(t, "change the color of the tag '" + t[tagIndex].Name + "'");
                             ShowCategoryContent(SettingsCategory::Tags);
                         }
                     });
@@ -11585,14 +10448,17 @@ void SettingsPanel::CreateTagsSettingsContent()
         nameField->SetValue(tags[tagIndex].Name);
         nameField->AddClass("settings-row-field");
         nameField->AddClass("settings-tag-name-field");
-        nameField->SetOnValueChanged([this, tagIndex, hasProject](const std::string& newName) {
-            if (!hasProject || newName.empty()) return;
+        nameField->SetOnValueChanged([this, tagIndex](const std::string& newName) {
+            if (newName.empty()) return;
             std::string nameCopy = newName;
-            this->PostAction([tagIndex, nameCopy]() {
+            this->PostAction([this, tagIndex, nameCopy]() {
                 std::vector<EditorTagDefinition> t = EditorTags::Load();
                 if (tagIndex < t.size()) {
+                    const std::string action = "rename the tag '" + t[tagIndex].Name + "' to '" + nameCopy + "'";
                     t[tagIndex].Name = nameCopy;
-                    EditorTags::Save(t);
+                    // A refused name does not stay in the field: the page shows the saved name again.
+                    if (!EditorTags::SaveOrLog(t, action))
+                        ShowCategoryContent(SettingsCategory::Tags);
                 }
             });
         });
@@ -11605,8 +10471,7 @@ void SettingsPanel::CreateTagsSettingsContent()
         delBtn->AddClass("icon-button");
         delBtn->AddClass("trash-icon");
         delBtn->Style().Set(Style::FlexShrink, 0.0f);
-        delBtn->RegisterEventHandler(kEventButtonClick, [this, tagIndex, hasProject](UIEvent&) {
-            if (!hasProject) return;
+        delBtn->RegisterEventHandler(kEventButtonClick, [this, tagIndex](UIEvent&) {
             this->PostAction([this, tagIndex]() {
                 std::vector<EditorTagDefinition> t = EditorTags::Load();
                 if (tagIndex >= t.size()) return;
@@ -11691,20 +10556,12 @@ void SettingsPanel::CreateTagsSettingsContent()
                         reg.SetMetaValue(p, "tags", combined);
                     }
                 };
-                if (m_EditorContext && m_EditorContext->UndoRedo)
-                {
-                    m_EditorContext->UndoRedo->Execute(
-                        std::make_unique<Editor::RemoveTagCommand>(removedTag, tagIndex, refreshTags,
-                            stripTagFromAllAssets, getPathsWithTag, restoreTagToPaths));
-                    ShowCategoryContent(SettingsCategory::Tags);
-                }
-                else
-                {
-                    t.erase(t.begin() + static_cast<std::ptrdiff_t>(tagIndex));
-                    EditorTags::Save(t);
-                    stripTagFromAllAssets(removedTag.Name);
-                    refreshTags();
-                }
+                // The list is saved before the step is recorded, so a removal the settings file refused is no undo step.
+                auto command = std::make_unique<Editor::RemoveTagCommand>(removedTag, tagIndex, refreshTags,
+                    stripTagFromAllAssets, getPathsWithTag, restoreTagToPaths);
+                if (command->Apply() && m_EditorContext && m_EditorContext->UndoRedo)
+                    m_EditorContext->UndoRedo->CommitAlreadyApplied(std::move(command));
+                refreshTags();
             });
         });
         row->AddChild(std::move(delBtn));
@@ -11731,33 +10588,22 @@ void SettingsPanel::CreateTagsSettingsContent()
         addBtn->SetText("Add");
         addBtn->AddClass("small");
         addBtn->AddClass("secondary");
-        addBtn->RegisterEventHandler(kEventButtonClick, [this, newNamePtr, hasProject](UIEvent&) {
-            if (!hasProject || !newNamePtr) return;
+        addBtn->RegisterEventHandler(kEventButtonClick, [this, newNamePtr](UIEvent&) {
+            if (!newNamePtr) return;
             std::string name = newNamePtr->GetValue();
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t'))
-                name.pop_back();
-            for (size_t i = 0; i < name.size(); )
-                if (name[i] == ' ' || name[i] == '\t') name.erase(i, 1);
-                else ++i;
+            std::erase_if(name, [](char c) { return c == ' ' || c == '\t'; });
             if (name.empty()) return;
-            newNamePtr->SetValue("");
+            // A saved add draws the page again with an empty field; a refused add keeps the typed name.
             std::string nameCopy = name;
             this->PostAction([this, nameCopy]() {
                 std::vector<EditorTagDefinition> t = EditorTags::Load();
                 t.push_back(EditorTagDefinition{nameCopy, "#95a5a6"});
-                if (EditorTags::Save(t))
+                if (EditorTags::SaveOrLog(t, "add the tag '" + nameCopy + "'"))
                     ShowCategoryContent(SettingsCategory::Tags);
             });
         });
         row->AddChild(std::move(addBtn));
         container->AddChild(std::move(row));
-    }
-
-    if (!hasProject)
-    {
-        auto noProject = MakeSettingsInfoCard("Open a project to add or edit tags.");
-        noProject->Style().Set(Style::Color, (uint32_t)0xFF888888u).Set(Style::MarginTop, StyleLength::Px(8.0f));
-        container->AddChild(std::move(noProject));
     }
 
     m_ContentBody->AddContent(std::move(container));
@@ -11966,9 +10812,7 @@ void SettingsPanel::CreateScriptSettingsContent()
     // Helper: update hex text field from ARGB
     auto setHexField = [](TextField* f, uint32_t argb) {
         if (!f) return;
-        char buf[16] = {0};
-        std::snprintf(buf, sizeof(buf), "#%06X", (unsigned int)(argb & 0xFFFFFFu));
-        f->SetValue(buf);
+        f->SetValue(ColorUtils::FormatHexColor(argb, ColorUtils::HexColorForm::Rgb));
     };
 
     // Helper to create a color setting row: label + clickable swatch (opens color picker) + hex field
@@ -12140,15 +10984,15 @@ void SettingsPanel::CreateShortcutsSettingsContent()
     // groups first appear. Filtered-out entries are skipped entirely, and
     // groups with no remaining entries collapse out of the UI.
     std::vector<std::string> groupOrder;
-    std::unordered_map<std::string, std::vector<const ShortcutCatalogEntry*>> byGroup;
+    FlatMap<std::string, std::vector<const ShortcutCatalogEntry*>> byGroup;
     for (const auto& e : catalog)
     {
         if (!entryMatchesFilter(e))
             continue;
         const std::string g = e.groupLabel;
-        if (byGroup.find(g) == byGroup.end())
+        if (!byGroup.Contains(g))
             groupOrder.push_back(g);
-        byGroup[g].push_back(&e);
+        byGroup.GetOrInsert(g).push_back(&e);
     }
 
     if (groupOrder.empty() && !filter.empty())
@@ -12171,7 +11015,7 @@ void SettingsPanel::CreateShortcutsSettingsContent()
         groupRows->AddClass("shortcut-group-rows");
         groupRows->Style().Set(Style::Gap, StyleLength::Px(static_cast<float>(shortcutRowGap)));
 
-        for (const ShortcutCatalogEntry* entry : byGroup[group])
+        for (const ShortcutCatalogEntry* entry : *byGroup.Find(group))
         {
             auto row = std::make_unique<UIElement>();
             row->AddClass("shortcut-row");
@@ -12699,12 +11543,6 @@ void SettingsPanel::RegisterSearchableItems()
     
     // Scene View Settings
     m_SearchableItems.push_back({"Scene View Settings", "scene view camera fov", SettingsCategory::Camera, nullptr});
-    m_SearchableItems.push_back({"Anti-Aliasing", "scene view anti aliasing taa msaa fxaa temporal two-frame smaa ssaa supersample multisample off 4x 2x", SettingsCategory::Camera, nullptr});
-    m_SearchableItems.push_back({"SSAA Scale", "ssaa supersampling scale 1.25x 1.5x 2x anti aliasing", SettingsCategory::Camera, nullptr});
-    m_SearchableItems.push_back({"MSAA Samples", "scene view multisample anti aliasing msaa samples 2x 4x 8x", SettingsCategory::Camera, nullptr});
-    m_SearchableItems.push_back({"FXAA Quality", "scene view fxaa quality fast anti aliasing", SettingsCategory::Camera, nullptr});
-    m_SearchableItems.push_back({"FXAA Frames", "scene view fxaa frames single two temporal anti aliasing", SettingsCategory::Camera, nullptr});
-    m_SearchableItems.push_back({"Render Scale", "render scale supersampling ssaa upscale downsample internal resolution taau", SettingsCategory::Camera, nullptr});
     m_SearchableItems.push_back({"Measure Color", "measure ruler color scene view", SettingsCategory::Camera, nullptr});
     m_SearchableItems.push_back({"Allow Child Selection", "child selection scene pick parent hierarchy", SettingsCategory::Camera, nullptr});
     
@@ -12723,9 +11561,6 @@ void SettingsPanel::RegisterSearchableItems()
     m_SearchableItems.push_back({"FBX Tangents", "fbx import generate missing tangents normal maps", SettingsCategory::AssetImport, nullptr});
     m_SearchableItems.push_back({"FBX Skin Weights", "fbx import clean skin weights bones influences", SettingsCategory::AssetImport, nullptr});
     m_SearchableItems.push_back({"FBX Pivots", "fbx import pivots geometry transforms embedded textures", SettingsCategory::AssetImport, nullptr});
-
-    // Scene (auto-save backup)
-    m_SearchableItems.push_back({"Scene auto-save", "auto save backup scene interval seconds", SettingsCategory::Scene, nullptr});
 
     // Physics Settings
     m_SearchableItems.push_back({"Gravity", "physics gravity simulation world", SettingsCategory::Physics, nullptr});
@@ -12829,8 +11664,8 @@ void SettingsPanel::ApplySearchFilterToContent(const std::string& searchText)
 
     struct PendingReplacement { Label* label; UIElement* parent; std::string before; std::string match; std::string after; };
     std::vector<PendingReplacement> pending;
-    std::unordered_map<UIElement*, bool> subtreeMatches;
-    std::unordered_set<UIElement*> directMatches;
+    FastHashMap<UIElement*, bool> subtreeMatches;
+    FastHashSet<UIElement*> directMatches;
 
     std::function<bool(UIElement*)> searchInElement = [&](UIElement* el) -> bool {
         if (!el)
@@ -13049,12 +11884,12 @@ void SettingsPanel::ApplySearchStateNow()
         m_SearchMatchCategories.clear();
         if (m_TreeView)
         {
-            auto visibleIds = std::make_shared<std::unordered_set<TreeId>>();
-            visibleIds->insert(static_cast<TreeId>(SettingsCategory::UserSettings));
-            visibleIds->insert(static_cast<TreeId>(SettingsCategory::Shortcuts));
+            auto visibleIds = std::make_shared<FlatSet<TreeId>>();
+            visibleIds->Insert(static_cast<TreeId>(SettingsCategory::UserSettings));
+            visibleIds->Insert(static_cast<TreeId>(SettingsCategory::Shortcuts));
             m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::UserSettings), true);
             m_TreeView->SetVisibilityFilter([visibleIds](TreeId id)
-                                            { return visibleIds->count(id) != 0; });
+                                            { return visibleIds->Contains(id); });
         }
         ShowCategoryContent(SettingsCategory::Shortcuts);
         return;
@@ -13063,14 +11898,14 @@ void SettingsPanel::ApplySearchStateNow()
     // Build list of categories that have at least one match, in order of first occurrence in m_SearchableItems.
     const std::string lowerQuery = ToLowerAscii(m_CurrentSearchQuery);
     m_SearchMatchCategories.clear();
-    std::unordered_set<SettingsCategory> seen;
+    FlatSet<SettingsCategory> seen;
     for (const auto& item : m_SearchableItems)
     {
         const std::string lowerLabel = ToLowerAscii(item.Label);
         const std::string lowerKeywords = ToLowerAscii(item.Keywords);
         if (lowerLabel.find(lowerQuery) != std::string::npos || lowerKeywords.find(lowerQuery) != std::string::npos)
         {
-            if (seen.insert(item.Category).second)
+            if (seen.Insert(item.Category))
                 m_SearchMatchCategories.push_back(item.Category);
         }
     }
@@ -13081,24 +11916,28 @@ void SettingsPanel::ApplySearchStateNow()
     // Expand tree so all matching nodes are visible: (1) nodes whose label matches the query, (2) ancestors of sections that have content matches.
     if (m_TreeDataProvider && m_TreeView)
     {
-        std::unordered_set<TreeId> toExpand = m_TreeDataProvider->GetAncestorIdsToExpandForSearch(m_CurrentSearchQuery);
-        auto visibleIds = std::make_shared<std::unordered_set<TreeId>>();
+        FlatSet<TreeId> toExpand = m_TreeDataProvider->GetAncestorIdsToExpandForSearch(m_CurrentSearchQuery);
+        auto visibleIds = std::make_shared<FlatSet<TreeId>>();
         if (!m_SearchMatchCategories.empty())
         {
-            std::unordered_set<TreeId> matchIds;
+            FlatSet<TreeId> matchIds;
             for (SettingsCategory cat : m_SearchMatchCategories)
-                matchIds.insert(static_cast<TreeId>(cat));
-            std::unordered_set<TreeId> ancestors = m_TreeDataProvider->GetAncestorIdsToExpandForNodes(matchIds);
+                matchIds.Insert(static_cast<TreeId>(cat));
+            FlatSet<TreeId> ancestors = m_TreeDataProvider->GetAncestorIdsToExpandForNodes(matchIds);
             for (TreeId id : ancestors)
-                toExpand.insert(id);
-            visibleIds->insert(matchIds.begin(), matchIds.end());
-            visibleIds->insert(ancestors.begin(), ancestors.end());
+                toExpand.Insert(id);
+            for (TreeId id : matchIds)
+                visibleIds->Insert(id);
+            for (TreeId id : ancestors)
+                visibleIds->Insert(id);
         }
         for (TreeId id : toExpand)
+        {
             m_TreeView->SetExpanded(id, true);
-        visibleIds->insert(toExpand.begin(), toExpand.end());
+            visibleIds->Insert(id);
+        }
         m_TreeView->SetVisibilityFilter([visibleIds](TreeId id)
-                                        { return visibleIds->count(id) != 0; });
+                                        { return visibleIds->Contains(id); });
     }
 
     // Present every category match in one aggregate view. The filtered tree
@@ -13153,10 +11992,10 @@ void SettingsPanel::ShowSearchResults(const std::string& query)
     }
     
     // Group matches by category
-    std::unordered_map<SettingsCategory, std::vector<const SearchableSettingItem*>> groupedMatches;
+    FlatMap<SettingsCategory, std::vector<const SearchableSettingItem*>> groupedMatches;
     for (const auto* match : matches)
     {
-        groupedMatches[match->Category].push_back(match);
+        groupedMatches.GetOrInsert(match->Category).push_back(match);
     }
     
     // Category names
@@ -13205,7 +12044,6 @@ void SettingsPanel::ShowSearchResults(const std::string& query)
         case SettingsCategory::Input: return "Input Settings";
         case SettingsCategory::Physics: return "Physics Settings";
         case SettingsCategory::AssetImport: return "Asset Import Settings";
-        case SettingsCategory::Scene: return "Scene Settings";
         case SettingsCategory::Rendering: return "Rendering Settings";
         case SettingsCategory::HDROutput: return "HDR Output Settings";
         case SettingsCategory::Tags: return "Tags Settings";
@@ -13266,11 +12104,11 @@ void SettingsPanel::ShowSearchResults(const std::string& query)
         sectionHeader->AddClass("settings-search-results-section-header");
         m_ContentBody->AddContent(std::move(sectionHeader));
 
-        auto groupedIt = groupedMatches.find(category);
-        if (groupedIt == groupedMatches.end() || groupedIt->second.empty())
+        const std::vector<const SearchableSettingItem*>* grouped = groupedMatches.Find(category);
+        if (!grouped || grouped->empty())
             addResultRow(category, getCategoryName(category));
         else
-            for (const SearchableSettingItem* item : groupedIt->second)
+            for (const SearchableSettingItem* item : *grouped)
                 addResultRow(category, item->Label);
     }
 }
@@ -13470,7 +12308,7 @@ void SettingsPanel::ExportUserSettings()
         std::ofstream out(savePath, std::ios::binary | std::ios::trunc);
         if (!out.is_open())
         {
-            LOG_ERROR("SettingsPanel: failed to open export file: {}", savePath.string());
+            LOG_ERROR("SettingsPanel: failed to open export file: {}", PathToUtf8(savePath));
             return;
         }
         out << exportDoc.dump(2);
@@ -13489,7 +12327,7 @@ void SettingsPanel::ShowImportUserSettingsModal(const std::filesystem::path& imp
         GameEngine::String text;
         if (!GameEngine::ReadFileTextShared(importPath, text))
         {
-            LOG_ERROR("SettingsPanel: cannot open import file: {}", importPath.string());
+            LOG_ERROR("SettingsPanel: cannot open import file: {}", PathToUtf8(importPath));
             return;
         }
         exportDoc = nlohmann::json::parse(text, nullptr, /*exceptions=*/true, /*ignore_comments=*/true);

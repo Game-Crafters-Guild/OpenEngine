@@ -6,16 +6,16 @@
 namespace GameEngine::SpatialGridECS
 {
 
-// A grid id puts the entity index above the version, so that ascending ids are ascending entity indices.
-inline uint32 ToGridId(ECS::EntityHandle entity)
+// A grid id puts the entity index in the high half and the version in the low half, so that ascending
+// ids are ascending entity indices.
+inline uint64 ToGridId(ECS::EntityHandle entity)
 {
-    return (static_cast<uint32>(entity.index) << ECS::kEntityVersionBits) | static_cast<uint32>(entity.version);
+    return (static_cast<uint64>(entity.Index) << 32) | static_cast<uint64>(entity.Version);
 }
 
-inline ECS::EntityHandle ToEntity(uint32 gridId)
+inline ECS::EntityHandle ToEntity(uint64 gridId)
 {
-    return ECS::EntityHandle(gridId >> ECS::kEntityVersionBits,
-                             static_cast<ECS::EntityVersion>(gridId & ECS::kEntityVersionMask));
+    return ECS::EntityHandle(static_cast<ECS::EntityIndex>(gridId >> 32), static_cast<ECS::EntityVersion>(gridId));
 }
 
 } // namespace GameEngine::SpatialGridECS

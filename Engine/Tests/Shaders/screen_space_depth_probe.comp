@@ -1,0 +1,38 @@
+#version 450
+
+// Test-only probe for the reverse-Z unprojection (ScreenSpaceDepthShaderTests): evaluates
+// Includes/screen_space.glsl on the device, so the tests measure the shipped GLSL.
+//
+// slots[0..3] = the inverse projection columns, slots[4..7] = the inverse view columns relative to the render origin.
+// Each query is two vec4 slots after them: slot0 = (raw depth, screen u, screen v, 0); the probe
+// writes slot1 = (GE_EyeDepthFromRaw, GE_RelativePositionFromRaw.xyz).
+
+mat4 ge_invProj;
+mat4 ge_invViewRel;
+vec4 ge_screenSize;
+
+#include "Includes/screen_space.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer ProbeData { vec4 slots[]; } uData;
+
+layout(push_constant) uniform ProbePC
+{
+    vec4 counts; // x = query count
+} pc;
+
+const uint kMatrixSlots = 8u;
+
+void main()
+{
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= uint(pc.counts.x))
+        return;
+    ge_invProj = mat4(uData.slots[0], uData.slots[1], uData.slots[2], uData.slots[3]);
+    ge_invViewRel = mat4(uData.slots[4], uData.slots[5], uData.slots[6], uData.slots[7]);
+    ge_screenSize = vec4(1.0);
+    vec4 query = uData.slots[kMatrixSlots + q * 2u];
+    uData.slots[kMatrixSlots + q * 2u + 1u] =
+        vec4(GE_EyeDepthFromRaw(query.x, query.yz), GE_RelativePositionFromRaw(query.x, query.yz));
+}

@@ -52,7 +52,7 @@ struct SplineNetworkOverrides
     SplineNetworkOverride Records[kMaxSplineNetworkOverrides];
 };
 
-static_assert(sizeof(SplineNetworkOverride) == 16, "SplineNetworkOverride is a 4-byte handle, two arc lengths and a rule, padded");
+static_assert(sizeof(SplineNetworkOverride) == 20, "SplineNetworkOverride is an 8-byte handle, two arc lengths and a rule, padded");
 static_assert(std::is_trivially_copyable_v<SplineNetworkOverrides>, "SplineNetworkOverrides must be trivially copyable for ECS storage");
 static_assert(std::is_standard_layout_v<SplineNetworkOverrides>, "SplineNetworkOverrides must be standard layout for ECS storage");
 

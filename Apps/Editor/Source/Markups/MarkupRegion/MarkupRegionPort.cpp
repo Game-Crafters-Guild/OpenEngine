@@ -1,8 +1,10 @@
 #include "Markups/MarkupRegion/MarkupRegionPort.h"
 
+#include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/SceneEntityTag.h"
 #include "Components/Spline/SplineComponent.h"
+#include "DebugServer/DebugServerReply.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "MarkupECS/MarkupRegionArea.h"
@@ -13,13 +15,13 @@
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/Quaternion.h"
+#include "SceneView/SceneViewProjection.h"
 #include "Spline/SplineEvaluator.h"
 #include "SplineECS/SplineService.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
-#include <limits>
 
 namespace GameEngine::Editor
 {
@@ -34,16 +36,17 @@ using Mathematics::Vector2;
 using Mathematics::Vector3;
 using nlohmann::json;
 
-json XZJson(const Vector2& point)
+// The world [x, z] of `point`, a ground-plane point in meters from `anchor`.
+json XZJson(const Mathematics::WorldPosition& anchor, const Vector2& point)
 {
-    return json::array({point.x, point.y});
+    return json::array({anchor.X + point.x, anchor.Z + point.y});
 }
 
-json RingJson(std::span<const Vector2> ring)
+json RingJson(const Mathematics::WorldPosition& anchor, std::span<const Vector2> ring)
 {
     json out = json::array();
     for (const Vector2& point : ring)
-        out.push_back(XZJson(point));
+        out.push_back(XZJson(anchor, point));
     return out;
 }
 
@@ -56,18 +59,22 @@ Spline::SplineData* SplineDataOf(const ECS::World& world, ECS::EntityHandle enti
     return service->GetSplineData(SplineECS::SplineHandle(spline->SplineDataIndex, spline->SplineDataGeneration));
 }
 
-void WriteKnots(Spline::SplineData& data, const Mathematics::Matrix4x4& worldToLocal, std::span<const Vector2> knots)
+// Writes the knots of `outline` into `data`, local to the world pose `placement`: each knot's offset
+// from the placement is taken in double and rounded once.
+void WriteKnots(Spline::SplineData& data, const Components::WorldTransform& placement, const RegionOutline& outline)
 {
-    if (knots.empty())
+    if (outline.Knots.empty())
     {
         data.MarkDirty();
         Spline::RebuildSplineCache(data);
         return;
     }
+    const Mathematics::Matrix4x4 worldToLocal = Mathematics::Inverse(placement.ToMatrix4x4(Vector3(0.0f, 0.0f, 0.0f)));
     data.Points.clear();
-    for (const Vector2& knot : knots)
+    for (const Vector2& knot : outline.Knots)
     {
-        const Vector3 local = worldToLocal.TransformPoint(Vector3(knot.x, 0.0f, knot.y));
+        const Vector3 offset = (outline.Frame + Vector3(knot.x, 0.0f, knot.y)) - placement.GetPosition();
+        const Vector3 local = worldToLocal.TransformPoint(offset);
         data.AddPoint(Vector3(local.x, 0.0f, local.z), 0.0f);
     }
     data.MarkDirty();
@@ -103,9 +110,9 @@ std::optional<std::string> ReadMember(const ECS::World& world, const json& value
         return std::string("Each member is {entityId or tag, mode: \"include\" or \"exclude\"}");
     if (const auto id = value.find("entityId"); id != value.end())
     {
-        if (!id->is_number_unsigned() || id->get<uint64>() > std::numeric_limits<uint32>::max())
-            return std::string("A member's entityId is one markup_list returned");
-        out.Entity = ECS::EntityHandle(id->get<uint32>());
+        std::string error;
+        if (!ReadEntityJson(*id, "A member's entityId", out.Entity, error))
+            return error;
     }
     else if (const auto tag = value.find("tag"); tag != value.end() && tag->is_string())
     {
@@ -127,13 +134,13 @@ std::optional<std::string> ReadMember(const ECS::World& world, const json& value
 json FootprintJson(const MarkupECS::MarkupFootprint& footprint)
 {
     if (footprint.IsCircle())
-        return json{{"center", XZJson(footprint.Center)}, {"radius", footprint.Radius}};
-    return json{{"outline", RingJson(footprint.Ring)}};
+        return json{{"center", XZJson(footprint.Anchor, footprint.Center)}, {"radius", footprint.Radius}};
+    return json{{"outline", RingJson(footprint.Anchor, footprint.Ring)}};
 }
 
 json MemberJson(const ECS::World& world, const MarkupECS::MarkupRegionArea::Member& member)
 {
-    json out{{"entityId", member.Entity.id}, {"mode", member.Mode == MarkupMemberMode::Exclude ? "exclude" : "include"}};
+    json out{{"entityId", EntityJson(member.Entity)}, {"mode", member.Mode == MarkupMemberMode::Exclude ? "exclude" : "include"}};
     if (!member.Footprint)
     {
         // Deleted (undo revives it), or no longer a mark-up with a shape: skipped by the area.
@@ -161,7 +168,8 @@ std::pair<float32, float32> AreaAndPerimeterWithMembers(const MarkupECS::MarkupR
     for (const MarkupECS::MarkupRegionArea::Member& member : area.GetMembers())
     {
         if (member.Footprint)
-            (member.Mode == MarkupMemberMode::Exclude ? excludes : includes).push_back(*member.Footprint);
+            (member.Mode == MarkupMemberMode::Exclude ? excludes : includes)
+                .push_back(member.Footprint->InFrameOf(area.GetBase().Anchor));
     }
     float32 squareMeters = 0.0f;
     float32 meters = 0.0f;
@@ -180,9 +188,9 @@ std::pair<float32, float32> AreaAndPerimeterWithMembers(const MarkupECS::MarkupR
 
 } // namespace
 
-std::optional<std::string> ReadRegionOutline(const json& value, std::vector<Vector2>& out)
+std::optional<std::string> ReadRegionOutline(const json& value, RegionOutline& out)
 {
-    out.clear();
+    out = RegionOutline{};
     if (!value.is_array())
         return std::string("outline must be an array of [x, z] points in meters, in order around the area");
     for (const json& point : value)
@@ -190,9 +198,13 @@ std::optional<std::string> ReadRegionOutline(const json& value, std::vector<Vect
         if (!point.is_array() || (point.size() != 2 && point.size() != 3) ||
             !std::all_of(point.begin(), point.end(), [](const json& part) { return part.is_number(); }))
             return std::string("Each outline point is [x, z] (or [x, y, z], y ignored) in meters");
-        out.emplace_back(point[0].get<float32>(), point[point.size() - 1].get<float32>());
+        const Mathematics::WorldPosition knot{point[0].get<float64>(), 0.0, point[point.size() - 1].get<float64>()};
+        if (out.Knots.empty())
+            out.Frame = SceneTools::PointerAnchorOf(knot);
+        const Vector3 offset = knot - out.Frame;
+        out.Knots.emplace_back(offset.x, offset.z);
     }
-    return MarkupECS::CheckRegionOutline(out);
+    return MarkupECS::CheckRegionOutline(out.Knots);
 }
 
 std::optional<std::string> ReadRegionType(const json& value, Spline::SplineType& out)
@@ -230,14 +242,14 @@ std::optional<std::string> ReadRegionMembers(const ECS::World& world, ECS::Entit
     return MarkupECS::CheckRegionMembers(world, region, out);
 }
 
-std::optional<std::string> ReadExclusions(const json& value, std::vector<std::vector<Vector2>>& out)
+std::optional<std::string> ReadExclusions(const json& value, std::vector<RegionOutline>& out)
 {
     out.clear();
     if (!value.is_array())
         return std::string("exclusions must be an array of outlines, each [[x, z], ...]");
     for (const json& polygon : value)
     {
-        std::vector<Vector2> outline;
+        RegionOutline outline;
         if (auto refusal = ReadRegionOutline(polygon, outline))
             return "Exclusion " + std::to_string(out.size()) + ": " + *refusal;
         out.push_back(std::move(outline));
@@ -245,16 +257,14 @@ std::optional<std::string> ReadExclusions(const json& value, std::vector<std::ve
     return std::nullopt;
 }
 
-RegionPlacement NewRegionPlacement(std::span<const Vector2> knots, const Mathematics::Matrix4x4& parentWorld,
-                                   float32 groundY)
+RegionPlacement NewRegionPlacement(const RegionOutline& outline, const Components::WorldTransform* parent,
+                                   float64 groundY)
 {
-    const Vector2 label = MarkupECS::RegionLabelPoint(knots);
-    const Vector3 labelPoint(label.x, groundY, label.y);
-    const Mathematics::Matrix4x4 local =
-        Mathematics::Inverse(parentWorld) * Mathematics::Matrix4x4::Translation(labelPoint);
+    const Vector2 label = MarkupECS::RegionLabelPoint(outline.Knots);
     RegionPlacement placement;
-    placement.Local = Components::Transform::FromMatrix4x4(local);
-    placement.World.Position = Mathematics::WorldPosition::FromVector3(labelPoint);
+    placement.World.Position = outline.Frame + Vector3(label.x, 0.0f, label.y);
+    placement.World.Position.Y = groundY;
+    placement.Local = Components::LocalTransformUnder(placement.World, parent);
     return placement;
 }
 
@@ -267,33 +277,45 @@ std::optional<BoxRegionShape> BoxAsRegion(const ECS::World& world, ECS::EntityHa
     const std::optional<MarkupWorldVolume> placed = ReadMarkupWorldVolume(world, entity);
     if (!footprint || !placed)
         return std::nullopt;
-    return BoxRegionShape{footprint->Ring,
+    return BoxRegionShape{RegionOutline{footprint->Anchor, footprint->Ring},
                           std::clamp(2.0f * placed->HalfExtents.y, kMinExtrudeHeight, kMaxExtrudeHeight)};
 }
 
-Mathematics::Matrix4x4 MarkupPlacement(const ECS::World& world, ECS::EntityHandle entity)
+Components::WorldTransform::Frame MarkupPlacementFrame(const ECS::World& world, ECS::EntityHandle entity)
 {
-    if (const auto* placed = world.GetComponent<Components::WorldTransform>(entity))
-        return placed->ToMatrix4x4(placed->GetPosition() - Mathematics::WorldPosition{});
-    if (const auto* local = world.GetComponent<Components::Transform>(entity))
-        return local->ToMatrix4x4(local->GetPosition() - Mathematics::WorldPosition{});
-    return Mathematics::Matrix4x4::Identity();
+    return MarkupPose(world, entity).ToFrame();
 }
 
-void AddRegionParts(ECS::World& world, ECS::EntityHandle entity, const Mathematics::Matrix4x4& worldMatrix,
-                    std::span<const Vector2> knots, Spline::SplineType type, float32 extrudeHeight)
+Components::WorldTransform MarkupPose(const ECS::World& world, ECS::EntityHandle entity)
+{
+    if (const auto* placed = world.GetComponent<Components::WorldTransform>(entity))
+        return *placed;
+    if (const auto* local = world.GetComponent<Components::Transform>(entity))
+        return RootPose(*local);
+    return Components::WorldTransform{};
+}
+
+Components::WorldTransform RootPose(const Components::Transform& transform)
+{
+    Components::WorldTransform pose{};
+    pose.Position = transform.Position;
+    pose.Basis = transform.Basis;
+    return pose;
+}
+
+void AddRegionParts(ECS::World& world, ECS::EntityHandle entity, const Components::WorldTransform& placement,
+                    const RegionOutline& outline, Spline::SplineType type, float32 extrudeHeight)
 {
     SplineECS::SplineService& splines = SplineECS::SplineService::Get();
     const SplineECS::SplineHandle handle = splines.CreateSpline(type, true);
-    WriteKnots(*splines.GetSplineData(handle), Mathematics::Inverse(worldMatrix), knots);
+    WriteKnots(*splines.GetSplineData(handle), placement, outline);
     Components::SplineComponent spline{};
     spline.SplineDataIndex = handle.Index();
     spline.SplineDataGeneration = handle.Generation();
     spline.DefaultRadius = 0.0f; // a region has no swept band
-    const Components::Transform pose = Components::Transform::FromMatrix4x4(worldMatrix);
     Components::WorldTransform placed{};
-    placed.Position = pose.Position;
-    placed.Basis = pose.Basis;
+    placed.Position = placement.Position;
+    placed.Basis = placement.Basis;
     MarkupRegion region{};
     region.ExtrudeHeight = extrudeHeight;
     world.AddComponentImmediate(entity, placed);
@@ -301,7 +323,7 @@ void AddRegionParts(ECS::World& world, ECS::EntityHandle entity, const Mathemati
     world.AddComponentImmediate(entity, region);
 }
 
-void RewriteRegionOutline(ECS::World& world, ECS::EntityHandle region, std::span<const Vector2> knots,
+void RewriteRegionOutline(ECS::World& world, ECS::EntityHandle region, const RegionOutline& outline,
                           std::optional<Spline::SplineType> type)
 {
     Spline::SplineData* data = SplineDataOf(world, region);
@@ -309,7 +331,7 @@ void RewriteRegionOutline(ECS::World& world, ECS::EntityHandle region, std::span
         return;
     if (type)
         data->Type = *type;
-    WriteKnots(*data, Mathematics::Inverse(MarkupPlacement(world, region)), knots);
+    WriteKnots(*data, MarkupPose(world, region), outline);
 }
 
 void SetRegionMembers(ECS::World& world, ECS::EntityHandle region, std::span<const MarkupRegionMember> members)
@@ -328,7 +350,8 @@ std::optional<RegionExtent> ReadRegionExtent(const ECS::World& world, ECS::Entit
         return std::nullopt;
     const Vector2 label = MarkupECS::RegionLabelPoint(base->Ring);
     RegionExtent extent;
-    extent.Center = Vector3(label.x, MarkupPlacement(world, region).TransformPoint(Vector3(0.0f, 0.0f, 0.0f)).y, label.y);
+    extent.Center = base->Anchor + Vector3(label.x, 0.0f, label.y);
+    extent.Center.Y = MarkupPose(world, region).GetPosition().Y;
     for (const Vector2& point : base->Ring)
         extent.Radius = std::max(extent.Radius, std::hypot(point.x - label.x, point.y - label.y));
     return extent;
@@ -342,11 +365,11 @@ json RegionShapeJson(const ECS::World& world, ECS::EntityHandle region)
     json knots = json::array();
     if (data)
     {
-        const Mathematics::Matrix4x4 placement = MarkupPlacement(world, region);
+        const Components::WorldTransform::Frame placement = MarkupPlacementFrame(world, region);
         for (const Spline::SplineControlPoint& point : data->Points)
         {
-            const Vector3 placed = placement.TransformPoint(point.Position);
-            knots.push_back(json::array({placed.x, placed.z}));
+            const Vector3 placed = placement.Matrix.TransformPoint(point.Position);
+            knots.push_back(XZJson(placement.Anchor, Vector2(placed.x, placed.z)));
         }
         shape["type"] = TypeName(data->Type);
     }
@@ -362,11 +385,11 @@ json RegionShapeJson(const ECS::World& world, ECS::EntityHandle region)
     }
     const MarkupECS::MarkupFootprint& base = area->GetBase();
     // The ring MarkupRegionArea tests: the knots of a linear outline, else the decimated ring.
-    shape["outline"] = RingJson(base.Ring);
+    shape["outline"] = RingJson(base.Anchor, base.Ring);
     const auto [squareMeters, meters] = AreaAndPerimeterWithMembers(*area);
     shape["area"] = squareMeters;
     shape["perimeter"] = meters;
-    shape["bounds"] = json{{"min", XZJson(base.Min)}, {"max", XZJson(base.Max)}};
+    shape["bounds"] = json{{"min", XZJson(base.Anchor, base.Min)}, {"max", XZJson(base.Anchor, base.Max)}};
     json members = json::array();
     for (const MarkupECS::MarkupRegionArea::Member& member : area->GetMembers())
         members.push_back(MemberJson(world, member));

@@ -1,5 +1,6 @@
 #include "Engine/Rendering/AntiAliasingProjectSettings.h"
 
+#include "Engine/Build/GameConfig.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewRegistry.h"
 #include "Logger/Logger.h"
@@ -17,10 +18,6 @@ namespace GameEngine::Rendering
 {
 namespace
 {
-// The editor's per-project settings file. Read-only from here; EditorPaths owns
-// the authoritative construction for the editor, which is also its only writer.
-constexpr const char* kEditorDirName = ".Editor";
-constexpr const char* kProjectSettingsFileName = "ProjectSettings.json";
 constexpr const char* kRenderingKey = "rendering";
 
 std::string LowerTrimmed(std::string value)
@@ -148,6 +145,9 @@ AntiAliasingProjectSettings AntiAliasingProjectSettings::ReadFrom(const nlohmann
     if (const auto it = rendering.find("drsTargetFps"); it != rendering.end() && it->is_number())
         settings.DrsTargetFps = std::clamp(it->get<float>(), 15.0f, 240.0f);
 
+    if (const auto it = rendering.find("drawWorldAtFullDensity"); it != rendering.end() && it->is_boolean())
+        settings.DrawWorldAtFullDensity = it->get<bool>();
+
     return settings;
 }
 
@@ -179,6 +179,7 @@ void AntiAliasingProjectSettings::WriteTo(nlohmann::json& rendering) const
     rendering["taaRenderScale"] = RenderScale;
     rendering["drsMode"] = Engine::Renderer::ToString(ScaleMode);
     rendering["drsTargetFps"] = DrsTargetFps;
+    rendering["drawWorldAtFullDensity"] = DrawWorldAtFullDensity;
 }
 
 AntiAliasingProjectSettings AntiAliasingProjectSettings::Load(
@@ -188,8 +189,7 @@ AntiAliasingProjectSettings AntiAliasingProjectSettings::Load(
     if (workspaceRoot.empty())
         return settings;
 
-    const std::filesystem::path settingsPath =
-        (workspaceRoot / kEditorDirName / kProjectSettingsFileName).lexically_normal();
+    const std::filesystem::path settingsPath = ProjectSettingsFilePath(workspaceRoot);
     std::ifstream file(settingsPath);
     if (!file.is_open())
         return settings;
@@ -260,6 +260,7 @@ void AntiAliasingProjectSettings::ApplyTo(Engine::Renderer::RenderServices& rend
 {
     ApplyAntiAliasingTo(renderServices);
     ApplyRenderScaleTo(renderServices);
+    renderServices.SetDrawWorldAtFullDensity(DrawWorldAtFullDensity);
 }
 
 } // namespace GameEngine::Rendering

@@ -21,6 +21,7 @@ namespace GameEngine::Editor
 namespace
 {
 using Mathematics::Vector3;
+using SceneTools::GizmoPoint;
 using SceneTools::GizmoRenderContext;
 
 constexpr float kPi = 3.14159265f;
@@ -78,9 +79,10 @@ const Color kSunColor(1.0f, 0.90f, 0.45f, 1.0f);
 
 struct Dome
 {
-    Vector3 Center;
+    GizmoPoint Center;
     float Radius = kFallbackDomeRadius;
-    Vector3 Camera;
+    // The eye; the center when the context has no camera, and then not read.
+    GizmoPoint Camera;
     bool HasCamera = false;
     // A perspective view: what a pixel spans grows with the distance from the camera.
     bool Perspective = false;
@@ -94,21 +96,17 @@ void Normalise(Vector3& v)
     v = v.NormalizeOrZero();
 }
 
-float Distance(const Vector3& a, const Vector3& b)
+float Distance(const GizmoPoint& a, const GizmoPoint& b)
 {
     return std::sqrt((a - b).LengthSquared());
 }
 
 Dome DomeFor(const GizmoRenderContext& context, const ECS::World& world, ECS::EntityHandle entity)
 {
-    Dome dome;
-    if (const auto* xf = world.GetComponent<Components::WorldTransform>(entity))
-        dome.Center = xf->GetPosition() - Mathematics::WorldPosition{};
-    if (const Vector3* camera = context.GetCameraWorldPosition())
-    {
-        dome.Camera = *camera;
-        dome.HasCamera = true;
-    }
+    const auto* xf = world.GetComponent<Components::WorldTransform>(entity);
+    const GizmoPoint center = context.ToDrawFrame(xf ? xf->GetPosition() : Mathematics::WorldPosition{});
+    const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition();
+    Dome dome{center, kFallbackDomeRadius, eye ? context.ToDrawFrame(*eye) : center, eye != nullptr};
     if (context.HasOrthoHeight() && context.GetOrthoHeight() > 0.0f)
     {
         dome.Radius = std::max(kMinimumDomeRadius, context.GetOrthoHeight() * kDomeScreenFraction);
@@ -124,7 +122,7 @@ Dome DomeFor(const GizmoRenderContext& context, const ECS::World& world, ECS::En
 // What one screen pixel spans at `point`, in world units. In a perspective view that grows with the
 // distance from the camera, so a stroke that runs away from it, as the axis does, is drawn wider
 // where it is farther and keeps its width on screen.
-float UnitsPerPixel(const Dome& dome, const Vector3& point)
+float UnitsPerPixel(const Dome& dome, const GizmoPoint& point)
 {
     if (!dome.Perspective)
         return dome.Radius / kPixelsPerDomeRadius;
@@ -132,13 +130,13 @@ float UnitsPerPixel(const Dome& dome, const Vector3& point)
 }
 
 // The point on the dome in `direction` (unit length), scaled by `scale` of its radius.
-Vector3 OnDome(const Dome& dome, const Vector3& direction, float scale)
+GizmoPoint OnDome(const Dome& dome, const Vector3& direction, float scale)
 {
     return dome.Center + direction * dome.Radius * scale;
 }
 
 // The unit direction from `point` toward the camera; up when the context has no camera.
-Vector3 TowardCamera(const Dome& dome, const Vector3& point)
+Vector3 TowardCamera(const Dome& dome, const GizmoPoint& point)
 {
     if (!dome.HasCamera)
         return Vector3(0.0f, 1.0f, 0.0f);
@@ -148,25 +146,25 @@ Vector3 TowardCamera(const Dome& dome, const Vector3& point)
 }
 
 // One segment as a quad about `pixels` wide, turned to face the camera, on `layer`.
-void Quad(GizmoRenderContext& context, const Dome& dome, const Vector3& from, const Vector3& to, float pixels,
+void Quad(GizmoRenderContext& context, const Dome& dome, const GizmoPoint& from, const GizmoPoint& to, float pixels,
           std::int32_t layer, const Color& color)
 {
     Vector3 along = to - from;
     Normalise(along);
-    const Vector3 middle = (from + to) * 0.5f;
+    const GizmoPoint middle = GizmoPoint::Midpoint(from, to);
     Vector3 side = Vector3::Cross(along, TowardCamera(dome, middle));
     Normalise(side);
     const float halfAtFrom = 0.5f * pixels * UnitsPerPixel(dome, from);
     const float halfAtTo = 0.5f * pixels * UnitsPerPixel(dome, to);
-    const Vector3 corners[4] = {from - side * halfAtFrom, from + side * halfAtFrom, to + side * halfAtTo,
-                                to - side * halfAtTo};
-    const Vector3 triangles[6] = {corners[0], corners[1], corners[2], corners[0], corners[2], corners[3]};
+    const GizmoPoint corners[4] = {from - side * halfAtFrom, from + side * halfAtFrom, to + side * halfAtTo,
+                                   to - side * halfAtTo};
+    const GizmoPoint triangles[6] = {corners[0], corners[1], corners[2], corners[0], corners[2], corners[3]};
     context.SetTriangleLayer(layer);
     context.DrawTriangles(triangles, 6, color);
 }
 
 // A stroke: the bright core over its dark halo.
-void Stroke(GizmoRenderContext& context, const Dome& dome, const Vector3& from, const Vector3& to,
+void Stroke(GizmoRenderContext& context, const Dome& dome, const GizmoPoint& from, const GizmoPoint& to,
             const Color& color)
 {
     Quad(context, dome, from, to, kHaloPixels, kHaloLayer, kHaloColor);
@@ -174,16 +172,16 @@ void Stroke(GizmoRenderContext& context, const Dome& dome, const Vector3& from, 
 }
 
 // A circle of `radius` about `center` in the plane spanned by the unit vectors `u` and `v`.
-void StrokeCircle(GizmoRenderContext& context, const Dome& dome, const Vector3& center, const Vector3& u,
+void StrokeCircle(GizmoRenderContext& context, const Dome& dome, const GizmoPoint& center, const Vector3& u,
                   const Vector3& v, float radius, int segments, const Color& color)
 {
-    Vector3 previous = center + u * radius;
+    GizmoPoint previous = center + u * radius;
     for (int i = 1; i <= segments; ++i)
     {
         const float angle = kTwoPi * static_cast<float>(i) / static_cast<float>(segments);
         const float c = std::cos(angle) * radius;
         const float s = std::sin(angle) * radius;
-        const Vector3 point = center + u * c + v * s;
+        const GizmoPoint point = center + u * c + v * s;
         Stroke(context, dome, previous, point, color);
         previous = point;
     }
@@ -201,17 +199,17 @@ Vector3 SunDirection(const Rendering::SolarFrame& frame, float hours)
 // turned to face the camera as far as it can while lying across the heading.
 void DrawNorthMark(GizmoRenderContext& context, const Dome& dome, const Vector3& heading)
 {
-    const Vector3 base = OnDome(dome, heading, kNorthMarkInnerScale);
-    const Vector3 tip = OnDome(dome, heading, kNorthMarkOuterScale);
+    const GizmoPoint base = OnDome(dome, heading, kNorthMarkInnerScale);
+    const GizmoPoint tip = OnDome(dome, heading, kNorthMarkOuterScale);
     Vector3 across = Vector3::Cross(heading, TowardCamera(dome, base));
     if (across.LengthSquared() <= kMinimumLengthSquared)
         across = Vector3::Cross(heading, Vector3(0.0f, 1.0f, 0.0f));
     Normalise(across);
     const float half = dome.Radius * kNorthMarkHalfWidthScale;
     const float halo = kHaloPixels * UnitsPerPixel(dome, base);
-    const Vector3 triangle[3] = {base - across * half, base + across * half, tip};
-    const Vector3 outline[3] = {triangle[0] - across * halo - heading * halo,
-                                triangle[1] + across * halo - heading * halo, tip + heading * halo};
+    const GizmoPoint triangle[3] = {base - across * half, base + across * half, tip};
+    const GizmoPoint outline[3] = {triangle[0] - across * halo - heading * halo,
+                                   triangle[1] + across * halo - heading * halo, tip + heading * halo};
     context.SetTriangleLayer(kHaloLayer);
     context.DrawTriangles(outline, 3, kHaloColor);
     context.SetTriangleLayer(kCoreLayer);
@@ -232,8 +230,8 @@ void DrawHorizon(GizmoRenderContext& context, const Dome& dome, float headingRad
         DrawNorthMark(context, dome, heading);
         return;
     }
-    const Vector3 inner = OnDome(dome, heading, kHeadingTickInnerScale);
-    const Vector3 outer = OnDome(dome, heading, kHeadingTickOuterScale);
+    const GizmoPoint inner = OnDome(dome, heading, kHeadingTickInnerScale);
+    const GizmoPoint outer = OnDome(dome, heading, kHeadingTickOuterScale);
     Stroke(context, dome, inner, outer, kAxisColor);
 }
 
@@ -242,14 +240,14 @@ void DrawAxis(GizmoRenderContext& context, const Dome& dome, const Rendering::So
 {
     const Vector3 pole(frame.Pole[0], frame.Pole[1], frame.Pole[2]);
     const Vector3 east(frame.East[0], frame.East[1], frame.East[2]);
-    const Vector3 tip = OnDome(dome, pole, kAxisLengthScale);
+    const GizmoPoint tip = OnDome(dome, pole, kAxisLengthScale);
     Stroke(context, dome, dome.Center, tip, kAxisColor);
 
     // Two barbs in the plane of the pole and the frame's east, pointing back from the tip.
     const float head = dome.Radius * kArrowHeadScale;
     for (const float side : {1.0f, -1.0f})
     {
-        const Vector3 barb = tip - pole * head * 2.0f + east * head * side;
+        const GizmoPoint barb = tip - pole * head * 2.0f + east * head * side;
         Stroke(context, dome, tip, barb, kAxisColor);
     }
 }
@@ -262,8 +260,8 @@ void DrawDayCircle(GizmoRenderContext& context, const Dome& dome, const Renderin
     {
         const float hours = kHoursPerDay * static_cast<float>(i) / static_cast<float>(kDayCircleSegments);
         const Vector3 direction = SunDirection(frame, hours);
-        const Vector3 from = OnDome(dome, previousDirection, 1.0f);
-        const Vector3 to = OnDome(dome, direction, 1.0f);
+        const GizmoPoint from = OnDome(dome, previousDirection, 1.0f);
+        const GizmoPoint to = OnDome(dome, direction, 1.0f);
         const bool aboveHorizon = previousDirection.y + direction.y >= 0.0f;
         Stroke(context, dome, from, to, aboveHorizon ? kDayArcColor : kNightArcColor);
         previousDirection = direction;
@@ -275,7 +273,7 @@ void DrawMarker(GizmoRenderContext& context, const Dome& dome, const Rendering::
                 const Color& color)
 {
     const Vector3 direction = SunDirection(frame, hours);
-    const Vector3 point = OnDome(dome, direction, 1.0f);
+    const GizmoPoint point = OnDome(dome, direction, 1.0f);
     const Vector3 reference = std::abs(direction.y) > kNearlyVerticalUp
                                   ? Vector3(frame.East[0], frame.East[1], frame.East[2])
                                   : Vector3(0.0f, 1.0f, 0.0f);
@@ -313,7 +311,7 @@ void DrawSkyPath(GizmoRenderContext& context, const ECS::World& world, ECS::Enti
         DrawMarker(context, dome, frame, kNoonHours + 0.5f * dayLength, kHorizonCrossingColor);
     }
 
-    const Vector3 sun = OnDome(dome, SunDirection(frame, sky->TimeOfDayHours), 1.0f);
+    const GizmoPoint sun = OnDome(dome, SunDirection(frame, sky->TimeOfDayHours), 1.0f);
     context.SetTriangleLayer(kCoreLayer);
     context.DrawSolidSphere(sun, dome.Radius * kSunDotRadiusScale, kSunColor);
     // The layer is sticky context state: hand the next gizmo the default.

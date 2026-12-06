@@ -143,8 +143,8 @@ TEST(ComponentMirrors, MirrorsPinsAndClassesOfTheFixtureAreTheGoldens)
     EXPECT_EQ(ReadFile(kFixture / "Expected" / "Components.layout.gen.cpp"),
               ReadFile(scratch.Path() / "native" / "Components.layout.gen.cpp"));
     EXPECT_EQ(CSharpFiles(kFixture / "Expected" / "CSharp"), CSharpFiles(csharp / "Components"));
-    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.components reflected=7 mirrored=3 readonly=1 element=1 internal=1 "
-                                                "editor=1 enums=3"))
+    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.components reflected=7 mirrored=3 readonly=1 element=1 "
+                                                "unmirroredelement=0 internal=1 editor=1 enums=3"))
         << out.str();
 }
 
@@ -171,3 +171,198 @@ TEST_P(ComponentMirrorRefusal, NamesTheLineAndTheFixAndWritesNothing)
 
 INSTANTIATE_TEST_SUITE_P(Fixtures, ComponentMirrorRefusal, testing::ValuesIn(kRefusals),
                          [](const testing::TestParamInfo<Refusal>& info) { return std::string(info.param.Case); });
+
+TEST(ComponentMirrors, UnmirroredOwnerElementStructEmitsNoMirror)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerUnmirroredElement"));
+    const fs::path modulesDir = scratch.Path() / "Modules";
+    const fs::path componentsDir = scratch.Path() / "Components";
+    fs::create_directories(modulesDir);
+    fs::create_directories(componentsDir);
+
+    std::ofstream(componentsDir / "UnmirroredOnly.h") << R"(#pragma once
+#include <cstdint>
+namespace GameEngine::Components
+{
+enum class EditorOnlyMode : std::uint8_t
+{
+    Include = 0,
+    Exclude = 1,
+};
+
+struct EditorElement
+{
+    EditorOnlyMode Mode = EditorOnlyMode::Include;
+};
+
+// @ge-editor-only
+struct EditorOwner
+{
+    EditorElement Items[2] = {};
+};
+
+struct InternalElement
+{
+    std::uint32_t Slot = 0;
+};
+
+// @ge-engine-internal the runtime
+struct InternalOwner
+{
+    InternalElement Items[2] = {};
+};
+
+enum class SkippedOnlyKind : std::uint8_t
+{
+    Slope = 0,
+    Height = 1,
+};
+
+struct SkippedSubElement
+{
+    SkippedOnlyKind Kind = SkippedOnlyKind::Slope;
+};
+
+struct SkippedElement
+{
+    SkippedSubElement Conditions[2] = {};
+};
+
+struct SkippedOwner
+{
+    int* RuntimeHandle = nullptr;
+    SkippedElement Rules[2] = {};
+};
+} // namespace GameEngine::Components
+)";
+
+    std::ofstream(componentsDir / "Shared.h") << R"(#pragma once
+#include <cstdint>
+namespace GameEngine::Components
+{
+struct MirroredSubElement
+{
+    float Weight = 1.0f;
+};
+
+struct SharedElement
+{
+    MirroredSubElement Sub = {};
+};
+
+// @ge-editor-only
+struct EditorSharingOwner
+{
+    SharedElement Entries[2] = {};
+};
+
+struct MirroredOwner
+{
+    SharedElement Entries[2] = {};
+};
+} // namespace GameEngine::Components
+)";
+
+    const fs::path apiDir = scratch.Path() / "api";
+    const fs::path nativeDir = scratch.Path() / "native";
+    const fs::path csharpDir = scratch.Path() / "csharp";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--api-modules", Utf8Text(modulesDir), "--api-components", Utf8Text(componentsDir), "--emit-api", Utf8Text(apiDir),
+         "--emit-native", Utf8Text(nativeDir), "--emit-csharp", Utf8Text(csharpDir)},
+        out, err);
+
+    ASSERT_EQ(0, exitCode) << err.str();
+
+    const std::string classes = ReadFile(apiDir / "component-classes.txt");
+    EXPECT_NE(std::string::npos, classes.find("EditorElement: element struct, owner has no mirror\n")) << classes;
+    EXPECT_NE(std::string::npos, classes.find("InternalElement: element struct, owner has no mirror\n")) << classes;
+    EXPECT_NE(std::string::npos, classes.find("SkippedElement: element struct, owner has no mirror\n")) << classes;
+    EXPECT_NE(std::string::npos, classes.find("SkippedSubElement: element struct, owner has no mirror\n")) << classes;
+    EXPECT_NE(std::string::npos, classes.find("SharedElement: element struct, mirrored inside its owner\n")) << classes;
+    EXPECT_NE(std::string::npos, classes.find("MirroredSubElement: element struct, mirrored inside its owner\n")) << classes;
+
+    const std::map<std::string, std::string> csharpFiles = CSharpFiles(csharpDir / "Components");
+    EXPECT_EQ(0u, csharpFiles.count("UnmirroredOnly.g.cs"));
+    ASSERT_EQ(1u, csharpFiles.count("Shared.g.cs"));
+    const std::string& sharedCSharp = csharpFiles.at("Shared.g.cs");
+    EXPECT_NE(std::string::npos, sharedCSharp.find("public partial struct SharedElement\n")) << sharedCSharp;
+    EXPECT_NE(std::string::npos, sharedCSharp.find("public partial struct MirroredSubElement\n")) << sharedCSharp;
+    EXPECT_NE(std::string::npos, sharedCSharp.find("public partial struct MirroredOwner : IComponent\n")) << sharedCSharp;
+
+    const std::string layout = ReadFile(nativeDir / "Components.layout.gen.cpp");
+    EXPECT_EQ(std::string::npos, layout.find("EditorElement")) << layout;
+    EXPECT_EQ(std::string::npos, layout.find("EditorOnlyMode")) << layout;
+    EXPECT_EQ(std::string::npos, layout.find("InternalElement")) << layout;
+    EXPECT_EQ(std::string::npos, layout.find("SkippedElement")) << layout;
+    EXPECT_EQ(std::string::npos, layout.find("SkippedSubElement")) << layout;
+    EXPECT_EQ(std::string::npos, layout.find("SkippedOnlyKind")) << layout;
+    EXPECT_NE(std::string::npos, layout.find("sizeof(GameEngine::Components::SharedElement)")) << layout;
+    EXPECT_NE(std::string::npos, layout.find("sizeof(GameEngine::Components::MirroredSubElement)")) << layout;
+
+    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.components reflected=10 mirrored=1 readonly=0 element=2 "
+                                                "unmirroredelement=4 internal=1 editor=2 enums=0"))
+        << out.str();
+}
+
+// Three enum declarations matching one field name list their locations as "A, B and C".
+TEST(ComponentMirrors, AmbiguousEnumOfThreeDeclarationsListsLocationsWithSharedJoin)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerThreeEnums"));
+    const fs::path modulesDir = scratch.Path() / "Modules";
+    const fs::path componentsDir = scratch.Path() / "Components";
+    fs::create_directories(modulesDir);
+    fs::create_directories(componentsDir);
+
+    const char* enumHeader =
+        "#pragma once\n#include <cstdint>\nnamespace GameEngine::Components\n{\nenum class FixtureMode : std::uint8_t\n{\n"
+        "    Idle,\n};\n}\n";
+    std::ofstream(componentsDir / "Alpha.h", std::ios::binary) << enumHeader;
+    std::ofstream(componentsDir / "Beta.h", std::ios::binary) << enumHeader;
+    std::ofstream(componentsDir / "Gamma.h", std::ios::binary)
+        << "#pragma once\n#include <cstdint>\nnamespace GameEngine::Components\n{\nenum class FixtureMode : std::uint8_t\n{\n"
+           "    Idle,\n};\nstruct FixtureUsing\n{\n    FixtureMode Mode;\n};\n}\n";
+
+    std::ostringstream out;
+    std::ostringstream err;
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--api-modules", Utf8Text(modulesDir), "--api-components", Utf8Text(componentsDir), "--emit-api",
+         Utf8Text(scratch.Path() / "api"), "--emit-csharp", Utf8Text(scratch.Path() / "csharp")},
+        out, err);
+
+    const std::string expectedPlaces = Utf8Text(componentsDir / "Alpha.h") + ":5, " + Utf8Text(componentsDir / "Beta.h") +
+                                       ":5 and " + Utf8Text(componentsDir / "Gamma.h") + ":5";
+    EXPECT_EQ(1, exitCode);
+    EXPECT_NE(std::string::npos,
+              err.str().find("the field `Mode` of `FixtureUsing` names the enum `FixtureMode`, which the mirror's enum table "
+                             "holds twice: " +
+                             expectedPlaces + ". Fix: keep one declaration, or qualify the name"))
+        << err.str();
+}
+
+// A vertical tab and a form feed are C++ white space: an extent that adds two constants, with them around its terms
+// and around the constants' values, is read, and the component is mirrored.
+TEST(ComponentMirrors, AnExtentBetweenVerticalTabsAndFormFeedsIsRead)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerExtentBlanks"));
+    const fs::path modulesDir = scratch.Path() / "Modules";
+    const fs::path componentsDir = scratch.Path() / "Components";
+    fs::create_directories(modulesDir);
+    fs::create_directories(componentsDir);
+    std::ofstream(componentsDir / "Samples.h", std::ios::binary)
+        << "#pragma once\n#include <cstdint>\nnamespace GameEngine::Components\n{\n"
+           "inline constexpr std::uint32_t kFixtureHalf =\v2\f;\n"
+           "struct FixtureSamples\n{\n    float Samples[\vkFixtureHalf\f+\vkFixtureHalf\f] = {};\n};\n}\n";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--api-modules", Utf8Text(modulesDir), "--api-components", Utf8Text(componentsDir), "--emit-api",
+         Utf8Text(scratch.Path() / "api"), "--emit-csharp", Utf8Text(scratch.Path() / "csharp")},
+        out, err);
+
+    EXPECT_EQ(0, exitCode) << err.str();
+    EXPECT_EQ("", err.str());
+}

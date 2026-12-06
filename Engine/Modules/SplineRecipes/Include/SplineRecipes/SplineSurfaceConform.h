@@ -5,6 +5,7 @@
 #include "ECS/Entity.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "SplineLayout/TileLayout.h"
 #include "Types/Types.h"
 
@@ -54,9 +55,11 @@ struct ConformMissTally
 };
 
 // Casts a ray down from above `sample` through Scene::RaycastScene; true, with `outHit` and `outNormal`, on a hit.
+// `sample` and `outHit` are in the build frame of `anchor` (WorldPosition::FrameAnchor): the ray starts at
+// anchor + sample in double, and the hit rounds once to its offset from the anchor.
 // The targets are the terrain and the renderers with a CPU mesh in every process; a pending BVH counts in `tally`.
 // `target` is the author's ground: Scene takes the nearest surface, TerrainOnly ignores meshes and primitives.
-bool ConformRayDown(ECS::World& world, const Mathematics::Vector3& sample,
+bool ConformRayDown(ECS::World& world, const Mathematics::WorldPosition& anchor, const Mathematics::Vector3& sample,
                     std::span<const ECS::EntityHandle> ignore,
                     Mathematics::Vector3& outHit,
                     Mathematics::Vector3* outNormal = nullptr,
@@ -75,12 +78,12 @@ struct ConformHold
 // Ends a rebuild's conform once every ray is cast: true when a ray crossed a pending BVH, and then
 // `hold` is marked held and the hold is logged once ("Held: BVH pending"); false lets the rebuild
 // land and re-arms the log.
-[[nodiscard]] bool HoldForPendingBvh(const ConformMissTally& tally, uint32 entityId,
+[[nodiscard]] bool HoldForPendingBvh(const ConformMissTally& tally, ECS::EntityHandle entity,
                                      ConformHold& hold);
 
 // Warns once for a rebuild whose conform rays missed: the count, the probe total, the witness and the ray's reach.
 // `lastReportedMisses` is the caller's per-entity state, so a rebuild on each frame reports only a change.
-void ReportConformMisses(const ConformMissTally& tally, uint32 entityId,
+void ReportConformMisses(const ConformMissTally& tally, ECS::EntityHandle entity,
                          uint32& lastReportedMisses);
 
 // Meters a paving and a road's strip sit above the ground they conform to. A surface at the
@@ -115,20 +118,22 @@ inline constexpr float32 kGroundReadSlackMetres = 4.0f;
 [[nodiscard]] uint64 ObservedSurfaceRevision(bool readsSurface, uint64 worldDigest);
 
 // The term a Scene-conform recipe adds to its surface digest, and the scene TLAS version and
-// run bounds it was read at.
+// run bounds (in the build frame of Anchor) it was read at.
 struct SceneConformDigest
 {
     static constexpr uint64 kNotRead = ~0ull;
     uint64 TlasVersion = kNotRead;
+    Mathematics::WorldPosition Anchor{};
     Mathematics::AABB RunBounds = Mathematics::AABB::Empty();
     uint64 Value = 0u;
 };
 
-// Folds the pickable meshes a conform ray from `runBounds` can reach into `digest.Value` by entity, model, transform
-// version and bounds; a runtime-only entity never counts. Call `tlas.RequestCurrent` first. Walks `tlas` only when no
-// work is in flight and its version or the bounds changed. Returns true when it walked. Main thread only.
-bool RefreshSceneConformDigest(ECS::World& world, Scene::SceneTlas& tlas, const Mathematics::AABB& runBounds,
-                               SceneConformDigest& digest);
+// Folds the pickable meshes a conform ray from `runBounds` (in the build frame of `anchor`) can reach into
+// `digest.Value` by entity, model, transform version and bounds; a runtime-only entity never counts. Call
+// `tlas.RequestCurrent` first. Walks `tlas` only when no work is in flight and its version, the anchor or the
+// bounds changed. Returns true when it walked. Main thread only.
+bool RefreshSceneConformDigest(ECS::World& world, Scene::SceneTlas& tlas, const Mathematics::WorldPosition& anchor,
+                               const Mathematics::AABB& runBounds, SceneConformDigest& digest);
 
 // Whether the ground of a conforming recipe exists yet. A ray miss is an authoring fact; a terrain that is not
 // provisioned is a load-order fact that ends without a change by the author.
@@ -153,10 +158,11 @@ inline constexpr float32 kConformHoldMarginMetres = 50.0f;
 [[nodiscard]] ConformSurfaceReadiness ConformSurfaceState(ECS::World& world,
                                                           const Mathematics::AABB& runBounds);
 
-// The world bounds of a spline's segments. Empty when the spline has no segment bounds.
-[[nodiscard]] Mathematics::AABB RunWorldBounds(const SplineECS::SplineService& splineService,
+// The bounds of a spline's segments placed by `frameMatrix`, in that matrix's frame. Empty when the spline has no
+// segment bounds.
+[[nodiscard]] Mathematics::AABB RunFrameBounds(const SplineECS::SplineService& splineService,
                                                uint32 dataIndex, uint32 dataGeneration,
-                                               const Mathematics::Matrix4x4& worldMatrix);
+                                               const Mathematics::Matrix4x4& frameMatrix);
 
 // The longest time, in seconds of delta time, that DeferFirstBuild holds a recipe's first build for its ground.
 // About three times the 37 s wait measured on a 2859-entity island scene in DebugFast. The cause of that wait is not
@@ -170,7 +176,7 @@ inline constexpr float32 kConformHoldBudgetSeconds = 65.0f;
 // A MeshRenderer whose model is not loaded: a conform target that can still land.
 struct PendingConformTarget
 {
-    Mathematics::Vector3 Position; // the entity's WorldTransform translation
+    Mathematics::WorldPosition Position; // the entity's WorldTransform translation
     GUID Model;
     bool LoadFailed = false; // the asset manager refuses to load the model again
 };
@@ -185,6 +191,7 @@ struct PendingConformTarget
 struct ChunkModelHold
 {
     std::vector<bool> Landed;                 // per chunk slot: built once with no wait
+    Mathematics::WorldPosition Anchor{};      // the build frame of Bounds
     std::vector<Mathematics::AABB> Bounds; // the widened bounds of each waiting chunk
     uint32 WaitingModels = 0;
     float32 HeldSeconds = 0.0f;
@@ -193,11 +200,13 @@ struct ChunkModelHold
 };
 
 // Marks the chunks of `chunkRanges` that wait, for a build whose draped centerline is `center`
-// (world space, one sample per station). Returns one flag per chunk, true for a chunk that waits: the caller builds it empty.
+// (in the build frame of `anchor`, one sample per station). Returns one flag per chunk, true for a chunk that
+// waits: the caller builds it empty.
 [[nodiscard]] std::vector<bool> HoldChunksForPendingModels(
     std::span<const SplineLayout::CenterSample> center,
     std::span<const std::pair<uint32, uint32>> chunkRanges,
-    std::span<const PendingConformTarget> targets, uint32 entityId, ChunkModelHold& hold);
+    std::span<const PendingConformTarget> targets, const Mathematics::WorldPosition& anchor, ECS::EntityHandle entity,
+    ChunkModelHold& hold);
 
 // Whether a waiting chunk can build now: no pending target is left inside its bounds, a target's
 // load failed, or the budget is spent.
@@ -209,15 +218,15 @@ struct ChunkModelHold
 // when the budget is spent, the function warns once through `warned` and the build runs.
 [[nodiscard]] bool DeferFirstBuild(ConformSurfaceReadiness readiness, bool readsSurface,
                                    bool appliedOnce, bool surfaceSettled, float32 deltaSeconds,
-                                   uint32 entityId, float32& deferredSeconds, bool& warned);
+                                   ECS::EntityHandle entity, float32& deferredSeconds, bool& warned);
 
 // Warns once for a rebuild whose ground leaned past the recipe's tilt ceiling: the held stations and the steepest
 // slope. The pieces still place, but held tiles cut into the face. Same dedupe contract as ReportConformMisses.
-void ReportTiltClamp(const SplineLayout::TiltClampReport& report, uint32 entityId, float32 maxTiltDegrees,
+void ReportTiltClamp(const SplineLayout::TiltClampReport& report, ECS::EntityHandle entity, float32 maxTiltDegrees,
                      uint32& lastReportedClamps);
 
 // Warns once for a rebuild whose spans stood too near vertical to roll and took their first station's frame, so the
 // run looks broken. Same dedupe contract as ReportConformMisses; silent when no span borrowed.
-void ReportSpanRollBorrowed(uint32 borrowedSpans, uint32 entityId, uint32& lastReportedBorrows);
+void ReportSpanRollBorrowed(uint32 borrowedSpans, ECS::EntityHandle entity, uint32& lastReportedBorrows);
 
 } // namespace GameEngine::SplineRecipes

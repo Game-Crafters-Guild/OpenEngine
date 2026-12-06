@@ -1,8 +1,6 @@
-// A script's write of an engine component (ECS ABI 2.4): GE_ECSABI_SetComponentBytesFromScript, the
-// entry ComponentType<T>.Set of a C# mirror calls, keeps the engine's bytes of every field a script
-// may not write, refuses a component the engine owns with the system that writes it, and merges a
-// queued write at the flush. GE_ECSABI_GetComponentDefaults hands out the default bytes the mirrors'
-// constructors copy. These drive the exports with no CLR, against the engine's own registrations.
+// The script writes of the ECS ABI, with no CLR, against the engine's own registrations: ComponentType<T>.Set keeps
+// the engine's fields, refuses a component the engine owns and merges a queued write; GetComponentDefaults gives
+// the mirrors' default bytes.
 
 #include <gtest/gtest.h>
 
@@ -49,6 +47,11 @@ GE_Handle HandleOf(World* world)
     return static_cast<GE_Handle>(reinterpret_cast<uintptr_t>(world));
 }
 
+GE_ECS_Entity AbiEntity(GameEngine::ECS::EntityHandle entity)
+{
+    return static_cast<GE_ECS_Entity>(entity.Bits());
+}
+
 std::string LastScriptError()
 {
     char text[512] = {};
@@ -69,9 +72,10 @@ MeshRenderer StaleScriptCopy(const MeshRenderer& engine)
 
 GE_Result SetFromScript(World& world, GameEngine::ECS::EntityHandle entity, const MeshRenderer& value)
 {
-    return GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), entity.id, GameEngine::ECS::GetComponentTypeId<MeshRenderer>(),
+    return GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), AbiEntity(entity), GameEngine::ECS::GetComponentTypeId<MeshRenderer>(),
                                                  reinterpret_cast<const uint8_t*>(&value), sizeof(value));
 }
+
 } // namespace
 
 TEST(ScriptComponentWriteAbi, KeepsTheEngineBytesOfAHiddenField)
@@ -106,7 +110,7 @@ TEST(ScriptComponentWriteAbi, KeepsThePlaybackStateTheAnimationSystemWritesOnARe
     script.SourceSkeletonId = 12;
     script.ClipTimeSeconds = 3.0f;
     script.IKEnabled = false;
-    ASSERT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), entity.id,
+    ASSERT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), AbiEntity(entity),
                                                     GameEngine::ECS::GetComponentTypeId<HumanoidRetargeterComponent>(),
                                                     reinterpret_cast<const uint8_t*>(&script), sizeof(script)),
               GE_Result_Ok);
@@ -161,14 +165,14 @@ TEST(ScriptComponentWriteAbi, RefusesAComponentTheEngineOwnsAndNamesItsWriter)
     const GameEngine::Components::WorldTransform world0{};
     const GameEngine::Components::MeshGPUData slot{};
 
-    EXPECT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), entity.id,
+    EXPECT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), AbiEntity(entity),
                                                     GameEngine::ECS::GetComponentTypeId<GameEngine::Components::WorldTransform>(),
                                                     reinterpret_cast<const uint8_t*>(&world0), sizeof(world0)),
               GE_Result_InvalidArg);
     EXPECT_EQ(LastScriptError(), "A script cannot write WorldTransform: it is owned by the engine and written by "
                                  "TransformHierarchySystem. Read it with ComponentType<WorldTransform>.Get");
 
-    EXPECT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), entity.id,
+    EXPECT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), AbiEntity(entity),
                                                     GameEngine::ECS::GetComponentTypeId<GameEngine::Components::MeshGPUData>(),
                                                     reinterpret_cast<const uint8_t*>(&slot), sizeof(slot)),
               GE_Result_InvalidArg);
@@ -188,14 +192,14 @@ TEST(ScriptComponentWriteAbi, TheRawByteWriteRefusesAComponentTheEngineOwnsAsThe
     const GameEngine::Components::WorldTransform placed{};
     const GameEngine::Components::MeshGPUData slot{};
 
-    EXPECT_EQ(GE_ECSABI_SetComponentBytes(HandleOf(&world), entity.id,
+    EXPECT_EQ(GE_ECSABI_SetComponentBytes(HandleOf(&world), AbiEntity(entity),
                                           GameEngine::ECS::GetComponentTypeId<GameEngine::Components::WorldTransform>(),
                                           reinterpret_cast<const uint8_t*>(&placed), sizeof(placed)),
               GE_Result_InvalidArg);
     EXPECT_EQ(LastScriptError(), "A script cannot write WorldTransform: it is owned by the engine and written by "
                                  "TransformHierarchySystem. Read it with ComponentType<WorldTransform>.Get");
 
-    EXPECT_EQ(GE_ECSABI_SetComponentBytes(HandleOf(&world), entity.id,
+    EXPECT_EQ(GE_ECSABI_SetComponentBytes(HandleOf(&world), AbiEntity(entity),
                                           GameEngine::ECS::GetComponentTypeId<GameEngine::Components::MeshGPUData>(),
                                           reinterpret_cast<const uint8_t*>(&slot), sizeof(slot)),
               GE_Result_InvalidArg);
@@ -219,11 +223,11 @@ TEST(ScriptComponentWriteAbi, AQueuedScriptWriteKeepsTheEngineFieldsAndIsRefused
     const MeshRenderer stale = StaleScriptCopy(engine);
     const GE_Handle handle = HandleOf(&world);
 
-    ASSERT_EQ(GE_ECSABI_DeferCommand(handle, kDeferScriptWrite, entity.id, GameEngine::ECS::GetComponentTypeId<MeshRenderer>(),
+    ASSERT_EQ(GE_ECSABI_DeferCommand(handle, kDeferScriptWrite, AbiEntity(entity), GameEngine::ECS::GetComponentTypeId<MeshRenderer>(),
                                      &stale, sizeof(stale)),
               GE_Result_Ok);
     const GameEngine::Components::WorldTransform placed{};
-    EXPECT_EQ(GE_ECSABI_DeferCommand(handle, kDeferScriptWrite, entity.id,
+    EXPECT_EQ(GE_ECSABI_DeferCommand(handle, kDeferScriptWrite, AbiEntity(entity),
                                      GameEngine::ECS::GetComponentTypeId<GameEngine::Components::WorldTransform>(), &placed,
                                      sizeof(placed)),
               GE_Result_InvalidArg);
@@ -248,7 +252,7 @@ TEST(ScriptComponentWriteAbi, APlainQueuedWriteRefusesAComponentTheEngineOwnsWhe
 
     for (const uint32_t kind : {kDeferAdd, kDeferSet})
     {
-        EXPECT_EQ(GE_ECSABI_DeferCommand(handle, kind, entity.id,
+        EXPECT_EQ(GE_ECSABI_DeferCommand(handle, kind, AbiEntity(entity),
                                          GameEngine::ECS::GetComponentTypeId<GameEngine::Components::WorldTransform>(), &placed,
                                          sizeof(placed)),
                   GE_Result_InvalidArg);
@@ -297,7 +301,7 @@ TEST(ScriptComponentWriteAbi, ATagRegistersWithNoFieldsAndASetAddsIt)
     World world(nullptr);
     const GameEngine::ECS::EntityHandle entity = world.CreateEntity();
     const uint8_t presence = 0;
-    ASSERT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), entity.id, tag, &presence, 1), GE_Result_Ok);
+    ASSERT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), AbiEntity(entity), tag, &presence, 1), GE_Result_Ok);
     EXPECT_TRUE(world.HasComponent<PickedUp>(entity));
 }
 
@@ -335,4 +339,32 @@ TEST(ScriptComponentWriteAbi, TheDefaultsAreTheBytesOfTheDefaultConstructedStruc
         at += kRecordHeader + size;
     }
     EXPECT_TRUE(found) << "every reflected engine component has a default";
+}
+
+// A script's get and set cycle of a Transform (ComponentType<Transform>.Get and Set) 300 km from the origin keeps
+// the position's doubles bit for bit.
+TEST(ScriptComponentWriteAbi, TransformBytesGetSetCycleAt300KmKeepsTheDoubles)
+{
+    using GameEngine::Components::Transform;
+    World world(nullptr);
+    const GameEngine::ECS::EntityHandle entity = world.CreateEntity();
+    const GameEngine::Mathematics::WorldPosition far{300000.0001, 1200.0001, -299000.0001};
+    world.AddComponentImmediate(entity, Transform::FromTRS(far, GameEngine::Mathematics::Quaternion{},
+                                                           GameEngine::Mathematics::Vector3{1.0f, 1.0f, 1.0f}));
+    const GE_ECS_ComponentTypeId type = GameEngine::ECS::GetComponentTypeId<Transform>();
+    GE_ECS_Transform bytes{};
+    uint32_t written = 0;
+    ASSERT_EQ(GE_ECSABI_GetComponentBytes(HandleOf(&world), AbiEntity(entity), type, reinterpret_cast<uint8_t*>(&bytes),
+                                          sizeof(bytes), &written),
+              GE_Result_Ok);
+    ASSERT_EQ(written, sizeof(bytes));
+    ASSERT_EQ(GE_ECSABI_SetComponentBytesFromScript(HandleOf(&world), AbiEntity(entity), type,
+                                                    reinterpret_cast<const uint8_t*>(&bytes), sizeof(bytes)),
+              GE_Result_Ok)
+        << LastScriptError();
+    const Transform* transform = world.GetComponent<Transform>(entity);
+    ASSERT_NE(transform, nullptr);
+    EXPECT_EQ(transform->Position.X, far.X);
+    EXPECT_EQ(transform->Position.Y, far.Y);
+    EXPECT_EQ(transform->Position.Z, far.Z);
 }

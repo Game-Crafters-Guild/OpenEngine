@@ -7,6 +7,7 @@
 #include "Engine/Rendering/Pipeline/ViewMotionVectors.h"
 #include "Engine/Rendering/PostProcessSettings.h"
 
+#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Rect.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
@@ -16,6 +17,11 @@
 #include <array>
 #include <memory>
 #include <string>
+
+namespace GameEngine::Rendering
+{
+struct CameraData;
+}
 
 namespace GameEngine::Engine::Renderer
 {
@@ -55,6 +61,11 @@ class ScreenSpaceReflectionsNode final : public IRenderPipelineNode
     // target, which is what an inactive letterbox means.
     static Mathematics::Rect ComputeViewportRect(const ViewLetterbox& letterbox,
                                                  uint32_t targetWidth, uint32_t targetHeight);
+
+    /// The inverse of the previous unjittered view-projection, moved into the current render origin sector
+    /// (RenderOrigin.h): it takes the previous frame's NDC to the frame the kernels rebuild points in.
+    static Mathematics::Matrix4x4 PreviousInverseViewProjection(const Rendering::CameraData& current,
+                                                                const Rendering::CameraData& previous);
 
     /// The frame index the view's last declared SSSR passes push as `frameIndex`. It holds while
     /// the view is still (ViewContentStamp::ViewIsStill), so the trace repeats its samples; a

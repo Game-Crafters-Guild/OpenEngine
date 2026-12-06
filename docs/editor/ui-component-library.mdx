@@ -140,6 +140,16 @@ Static text, property names, headings, status text, and empty states. Classes: `
 
 Do not use labels as command controls when a clear hit area is needed.
 
+### Notices
+
+A statement on a tinted plate, with up to two actions that resolve it and an optional Dismiss. Tag: `InspectorNotice`. Attributes: `kind` (`information`, `warning` or `error`; `warning` when absent) and `text`.
+
+```xml title="A notice in a panel's layout"
+<InspectorNotice id="StartNotice" kind="information" text="This file has no program yet." />
+```
+
+The panel finds the notice by its id after the layout loads and binds the buttons with `SetAction`, `SetSecondAction` and `SetDismiss`. Do not copy the notice's look into a panel's own stylesheet.
+
 ### Boolean controls
 
 Checkboxes for explicit choices, toggles for switch-like state. Classes: `checkbox`, `toggle`, `inspector-toggle`.
@@ -160,6 +170,17 @@ Bounded option sets in UI or native OS mode. Classes: `dropdown`, `inspector-dro
 
 Inspector dropdowns stretch to the field column. Bottom bar popups open upward.
 
+An open list opens below its field, or above it when it does not fit below and there is more room above. It stays between the top and the bottom of the panel that shows the field, and inside the window. A list longer than that room scrolls. A list at most two pixels taller than its room keeps its height and does not scroll: at the window's edge it uses the window's 2 px margin and stays inside the window, and at a panel's edge it may pass the panel's edge by one or two pixels. When the list opens, the selected entry is in view and highlighted.
+
+One entry of an open list is highlighted at a time, and Enter or Space chooses it. A click chooses the entry under the pointer.
+
+- Up and Down move the highlight one entry. Home and End move it to the first and the last entry.
+- Page Up and Page Down move it by one entry less than the list shows, so one entry of the earlier view stays in view.
+- Moving the pointer onto an entry highlights that entry. An entry under a pointer that does not move keeps its own look, so a key that moves the highlight leaves one highlighted entry.
+- Escape closes the list with no change.
+
+Set `--ui_color_dropdown_item_text` to change the resting text color of the entries. An entry under a still pointer takes that color, so a sheet that colors `.dropdown-item` directly loses its color there.
+
 An option may carry an icon. The field names a CSS class beside the option's value and label. `theme/dropdown-option-icons.css` says which image that class is, so nothing in C++ names an image file and the theme can restyle or retint the icons without a rebuild. A control whose options declare icons gives every row the slot, so an option with no icon still lines its text up with the rest.
 
 ```cpp title="Options that carry an icon class"
@@ -172,7 +193,7 @@ An option may instead carry a picture of what it does, for a choice the user jud
 A preset list whose values match no preset can name that state in the field without adding an entry: `SetNoSelectionText("Custom")`, then select index -1. The list still offers only the presets, and picking one selects it and calls the change callback.
 
 ```cpp title="Options that carry a picture and a line of text"
-Dropdown::Option{"Vivid", "Vivid", {}, {}, "option-picture--star-look-vivid", "The default. Bright stars glow, with four thin spikes and the full night tint."};
+Dropdown::Option{"Vivid", "Vivid", {}, {}, "option-picture--star-look-vivid", "The default. Bright stars glow, with four thin spikes."};
 ```
 
 `theme/option-pictures.css` maps each picture class to its image: the class is `option-picture--<stem>` and the file is `Icons/OptionPictures/<stem>.png`, 144 x 96 for the 72 x 48 frame.
@@ -223,6 +244,8 @@ Continuous and stepped values that benefit from scrubbing. Classes: `inspector-s
 
 Pair with numeric fields when precision matters. Commit once per gesture.
 
+Escape during a drag cancels the drag, and so does a disable of the slider before the release. The slider goes back to its value from before the press, kept inside the current range and on the current step. Then `Slider::SetOnCancel` runs in place of the value-changed callback, so the host can remove what its previews wrote. A slider without a cancel callback sends that value as a value change. The slider holds the pointer during a drag: a drag that leaves the Game View or the Player's window goes on, and the release commits it. When the Game View stops receiving the pointer during a drag (it is closed or hidden), the drag ends on the value it reached, as a release does.
+
 ### Foldout and accordion
 
 Collapsible sections and grouped disclosure. Controls and classes: `Foldout`, `Accordion`, `inspector-section`.
@@ -242,6 +265,25 @@ auto dialog = std::make_unique<SearchDialog>();
 ```
 
 Anchor to the invoking field or a predictable panel region.
+
+### Search field
+
+The search field of a panel: the query field with its hint, the search icon and the clear button. Control: `SearchFieldWithFilter`. Declare it in the panel's layout:
+
+- `fieldid` names the query field, the element that focus, tooltips and automation address. It is required: a tag without it logs a warning when the layout loads, and nothing can address the field.
+- `placeholder` is the hint. Without it, the field shows "Search".
+
+The panel subscribes to the query from C++ with `SetOnQueryChanging`; the clear button sends an empty query. A layout cannot declare a filter list. The panel adds one from C++ with `SetFilterOptions`, and the filter chevron then shows while the field has focus or holds a query.
+
+```xml title="A panel search"
+<SearchFieldWithFilter id="PropertiesSearch" class="panel-search-bar" fieldid="PropertiesSearchField" placeholder="Search" />
+```
+
+The class `panel-search-bar` gives the search the look of a panel search and places it at the bottom edge of its panel: 24 px high, 6 px above the bottom and 8 px from each side. To put the search in a row of its own, add a class that sets `position: relative` and clears `bottom`, `left` and `right`. The editor setting "Place Search Bars at Top" moves the search to the top of its panel only when the panel registers the search with `EditorSearchBars::Register`.
+
+The look of the control comes from the editor's theme (`theme/widgets.css`). A game layout that declares this tag gets a field with no style.
+
+A panel built at run time takes the same control from `BuildPanelSearchBar`.
 
 ### Asset field
 

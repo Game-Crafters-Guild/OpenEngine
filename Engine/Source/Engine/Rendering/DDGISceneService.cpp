@@ -23,6 +23,7 @@
 #include "SceneBvh/ThreadedBvh.h"
 #include "SceneBvh/ThreadedBvhBuilder.h"
 #include "SceneBvh/TlasPacker.h"
+#include "Types/FlatMap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -103,7 +104,13 @@ bool IsSaneTransform(const Mathematics::Matrix4x4& transform, float boundingRadi
 
 bool DDGITracesInstance(const Rendering::GPUInstance& instance)
 {
-    return (instance.flags & Rendering::kInstanceFlagShadowsOnly) == 0u;
+    return (instance.flags & (Rendering::kInstanceFlagShadowsOnly | Rendering::kInstanceFlagFarQuad)) == 0u;
+}
+
+uint32_t DDGIPlanMeshIndex(const FlatMap<uint32_t, uint32_t>& sourceByDerivedIndex, uint32_t meshIndex)
+{
+    const uint32_t* source = sourceByDerivedIndex.Find(meshIndex);
+    return source != nullptr ? *source : meshIndex;
 }
 
 DDGISceneService::DDGISceneService(Rendering::IDevice* device,
@@ -290,6 +297,11 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
         return slot;
     };
 
+    // A derived mesh row draws its source's geometry: it shares the source's plan slot.
+    FlatMap<uint32_t, uint32_t> sourceByDerivedIndex;
+    m_MeshRegistry->ForEachDerivedRowSource([&sourceByDerivedIndex](uint32_t derived, uint32_t source)
+                                            { sourceByDerivedIndex.InsertOrAssign(derived, source); });
+
     const std::vector<Rendering::GPUInstance>& instances = m_GpuScene->GetInstances();
     m_PlanParticipants.reserve(instances.size());
     for (const Rendering::GPUInstance& instance : instances)
@@ -311,9 +323,10 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
         // scene draws it with.
         const uint32_t materialSlot = materialSlotFor(instance.materialIndex);
 
+        const uint32_t meshIndex = DDGIPlanMeshIndex(sourceByDerivedIndex, instance.meshIndex);
         uint32_t planSlot = kUnresolvedMeshSlot;
         const auto cached =
-            isSkinned ? m_PlanMeshSlotByGpuIndex.end() : m_PlanMeshSlotByGpuIndex.find(instance.meshIndex);
+            isSkinned ? m_PlanMeshSlotByGpuIndex.end() : m_PlanMeshSlotByGpuIndex.find(meshIndex);
         if (cached != m_PlanMeshSlotByGpuIndex.end())
         {
             planSlot = cached->second;
@@ -321,9 +334,9 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
         else
         {
             ResolvedMesh resolved;
-            resolved.GpuMeshIndex = instance.meshIndex;
+            resolved.GpuMeshIndex = meshIndex;
 
-            const auto identity = identityByGpuIndex.find(instance.meshIndex);
+            const auto identity = identityByGpuIndex.find(meshIndex);
             if (identity != identityByGpuIndex.end())
             {
                 resolved.ContentHash = identity->second.ContentHash;
@@ -367,13 +380,13 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
             // A skinned slot is per instance — never cached for sharing (and a
             // skinned resolve failure must not poison the static cache).
             if (!isSkinned)
-                m_PlanMeshSlotByGpuIndex[instance.meshIndex] = planSlot;
+                m_PlanMeshSlotByGpuIndex[meshIndex] = planSlot;
         }
 
         if (planSlot == kUnresolvedMeshSlot)
             continue;
         m_PlanParticipants.push_back(
-            Participant{worldMatrix, instance.meshIndex, planSlot, materialSlot,
+            Participant{worldMatrix, meshIndex, planSlot, materialSlot,
                         (instance.flags & Rendering::kInstanceFlagGIEmitter) != 0u});
     }
 

@@ -2,7 +2,10 @@
 
 #include "AbiHandles.h"
 #include "Animation/AnimationTimeline.h"
-#include "Assets/TimelineAsset.h"
+#include "Animation/TimelineAsset.h"
+#include "Animation/TimelineSerializer.h"
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/TimelinePlaybackState.h"
 #include "Core/Engine.h"
@@ -10,10 +13,13 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Engine/Rendering/TimelinePlayback.h"
+#include "ScriptThunks.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <string>
 
 namespace
@@ -29,22 +35,25 @@ using ScriptingAbi::EntityFromId;
 using ScriptingAbi::GuidFromAbiBytes;
 using ScriptingAbi::WorldFromHandle;
 
-static nlohmann::json EvaluationResultToJson(const TimelineEvaluationResult& result)
+// `result` is the result of an EvaluateTimeline call on `timeline`. The JSON copies the strings of the tracks
+// and clips that its samples name.
+static nlohmann::json EvaluationResultToJson(const Timeline& timeline, const TimelineEvaluationResult& result)
 {
     nlohmann::json doc = nlohmann::json::object();
 
     nlohmann::json valueSamples = nlohmann::json::array();
     for (const auto& sample : result.ValueSamples)
     {
+        const TimelineTrack& track = timeline.Tracks[sample.TrackIndex];
         nlohmann::json values = nlohmann::json::array();
         for (uint8_t i = 0; i < sample.ComponentCount && i < 4u; ++i)
             values.push_back(sample.Value[i]);
         valueSamples.push_back({
             {"trackIndex", sample.TrackIndex},
             {"trackType", TimelineTrackTypeToString(sample.TrackType)},
-            {"trackName", sample.TrackName},
-            {"targetPath", sample.TargetPath},
-            {"propertyPath", sample.PropertyPath},
+            {"trackName", track.Name},
+            {"targetPath", track.TargetPath},
+            {"propertyPath", track.PropertyPath},
             {"componentCount", sample.ComponentCount},
             {"value", std::move(values)},
         });
@@ -88,7 +97,7 @@ static nlohmann::json EvaluationResultToJson(const TimelineEvaluationResult& res
             {"trackType", TimelineTrackTypeToString(clip.TrackType)},
             {"clipGuid", clip.ClipGuid.ToString()},
             {"assetType", static_cast<int>(clip.ClipAssetType)},
-            {"name", clip.Name},
+            {"name", GetTimelineClipName(timeline, clip)},
             {"localTime", clip.LocalTime},
             {"weight", clip.Weight},
         });
@@ -131,9 +140,34 @@ static int32_t EvaluateTimelineToBuffer(const Timeline& timeline,
                                         char* outResultJsonUtf8,
                                         uint32_t outBufferBytes)
 {
-    const TimelineEvaluationResult result =
-        EvaluateTimeline(timeline, previousTime, currentTime, OptionsFromAbi(options));
-    return WriteJsonResult(EvaluationResultToJson(result), outResultJsonUtf8, outBufferBytes);
+    TimelineEvaluationResult result;
+    EvaluateTimeline(timeline, previousTime, currentTime, result, OptionsFromAbi(options));
+    return WriteJsonResult(EvaluationResultToJson(timeline, result), outResultJsonUtf8, outBufferBytes);
+}
+
+// Loads the timeline before it returns, because a script wants its answer now (the playback system
+// does not wait). NotFound: no asset has the GUID. Fail: the asset has no compiled timeline, such
+// as a file that the loader refused and logged.
+GE_Result LoadCompiledTimelineNow(const uint8_t timelineGuidBytes[16],
+                                  std::shared_ptr<const CompiledTimeline>& outCompiled)
+{
+    AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
+    const GUID guid = assetManager.GetRegistry().ResolveGuid(GuidFromAbiBytes(timelineGuidBytes));
+    SharedPtr<Asset> asset = assetManager.GetAsset(guid);
+    if (!asset)
+    {
+        // This check must find each asset that the load finds. The load also finds a record through a
+        // reverse redirect, and only TryGetAssetMetadata does that; IsAssetRegistered does not.
+        AssetMetadata metadata{};
+        if (!assetManager.GetRegistry().TryGetAssetMetadata(guid, metadata))
+            return GE_Result_NotFound;
+        AssetFuture load = assetManager.LoadAssetAsync(guid, AssetLoadPriority::High);
+        if (load.Valid())
+            asset = load.get();
+    }
+    const auto* timeline = asset ? dynamic_cast<const TimelineAsset*>(asset.get()) : nullptr;
+    outCompiled = timeline ? timeline->GetCompiled() : nullptr;
+    return outCompiled ? GE_Result_Ok : GE_Result_Fail;
 }
 
 } // namespace
@@ -207,18 +241,11 @@ GE_API int32_t GE_CDECL GE_Timeline_EvaluateAssetGuid(const uint8_t timelineGuid
     if (!timelineGuidBytes || !outResultJsonUtf8 || outBufferBytes == 0)
         return static_cast<int32_t>(GE_Result_InvalidArg);
 
-    AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
-    SharedPtr<Asset> asset = Engine::Renderer::TryAcquireTimelineAsset(assetManager, GuidFromAbiBytes(timelineGuidBytes));
-    auto* timelineAsset = asset ? dynamic_cast<TimelineAsset*>(asset.get()) : nullptr;
-    if (!timelineAsset)
-        return static_cast<int32_t>(GE_Result_NotFound);
-
-    Timeline timeline;
-    std::string error;
-    if (!Engine::Renderer::LoadTimelineFromAsset(*timelineAsset, timeline, &error))
-        return static_cast<int32_t>(GE_Result_Fail);
-
-    return EvaluateTimelineToBuffer(timeline, previousTime, currentTime, options, outResultJsonUtf8, outBufferBytes);
+    std::shared_ptr<const CompiledTimeline> compiled;
+    if (const GE_Result loaded = LoadCompiledTimelineNow(timelineGuidBytes, compiled); loaded != GE_Result_Ok)
+        return static_cast<int32_t>(loaded);
+    return EvaluateTimelineToBuffer(compiled->Content, previousTime, currentTime, options, outResultJsonUtf8,
+                                    outBufferBytes);
 }
 
 GE_API GE_Result GE_CDECL GE_Timeline_GetDurationAssetGuid(const uint8_t timelineGuidBytes[16],
@@ -229,63 +256,67 @@ GE_API GE_Result GE_CDECL GE_Timeline_GetDurationAssetGuid(const uint8_t timelin
     if (!timelineGuidBytes || !outDurationSeconds)
         return GE_Result_InvalidArg;
 
-    AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
-    SharedPtr<Asset> asset = Engine::Renderer::TryAcquireTimelineAsset(assetManager, GuidFromAbiBytes(timelineGuidBytes));
-    auto* timelineAsset = asset ? dynamic_cast<TimelineAsset*>(asset.get()) : nullptr;
-    if (!timelineAsset)
-        return GE_Result_NotFound;
-
-    Timeline timeline;
-    std::string error;
-    if (!Engine::Renderer::LoadTimelineFromAsset(*timelineAsset, timeline, &error))
-        return GE_Result_Fail;
-
-    *outDurationSeconds = GetTimelineDuration(timeline);
+    std::shared_ptr<const CompiledTimeline> compiled;
+    if (const GE_Result loaded = LoadCompiledTimelineNow(timelineGuidBytes, compiled); loaded != GE_Result_Ok)
+        return loaded;
+    *outDurationSeconds = compiled->Duration;
     return GE_Result_Ok;
 }
 
 GE_API GE_Result GE_CDECL GE_Timeline_PlayOnEntity(GE_Handle worldHandle,
-                                                   uint64_t entityId,
+                                                   GE_ECS_Entity entityId,
                                                    const uint8_t timelineGuidBytes[16],
                                                    int32_t loop,
                                                    int32_t autoPlay)
 {
-    if (EnsureEngineInitialized() != GE_Result_Ok)
-        return GE_Result_NotInitialized;
-
-    ECS::World* world = WorldFromHandle(worldHandle);
-    if (!world)
-        return GE_Result_InvalidArg;
-
-    const ECS::EntityHandle entity = EntityFromId(entityId);
-    if (!world->IsValid(entity))
-        return GE_Result_NotFound;
-
-    auto* animator = world->GetComponentForWrite<Animator>(entity);
-    if (!animator)
+    try
     {
-        Animator created;
-        world->AddComponentImmediate(entity, created);
-        animator = world->GetComponentForWrite<Animator>(entity);
+        if (EnsureEngineInitialized() != GE_Result_Ok)
+            return GE_Result_NotInitialized;
+
+        ECS::World* world = WorldFromHandle(worldHandle);
+        if (!world)
+            return GE_Result_InvalidArg;
+
+        const ECS::EntityHandle entity = EntityFromId(entityId);
+        if (!world->IsValid(entity))
+            return GE_Result_NotFound;
+
+        auto* animator = world->GetComponentForWrite<Animator>(entity);
+        if (!animator)
+        {
+            Animator created;
+            world->AddComponentImmediate(entity, created);
+            animator = world->GetComponentForWrite<Animator>(entity);
+        }
+        if (!animator)
+            return GE_Result_Fail;
+
+        animator->PlayTimeline(GuidFromAbiBytes(timelineGuidBytes));
+        animator->loop = loop != 0;
+        animator->autoPlayOnEnterPlayMode = autoPlay != 0;
+
+        TimelinePlaybackState state;
+        state.playing = true;
+        state.paused = false;
+        state.timeSeconds = 0.0f;
+        state.previousTimeSeconds = 0.0f;
+        Engine::Renderer::EnsureTimelinePlaybackState(*world, entity, state);
+
+        return GE_Result_Ok;
     }
-    if (!animator)
-        return GE_Result_Fail;
-
-    animator->PlayTimeline(GuidFromAbiBytes(timelineGuidBytes));
-    animator->loop = loop != 0;
-    animator->autoPlayOnEnterPlayMode = autoPlay != 0;
-
-    TimelinePlaybackState state;
-    state.playing = true;
-    state.paused = false;
-    state.timeSeconds = 0.0f;
-    state.previousTimeSeconds = 0.0f;
-    Engine::Renderer::EnsureTimelinePlaybackState(*world, entity, state);
-
-    return GE_Result_Ok;
+    catch (const std::exception& error)
+    {
+        // For example a refused add of the Animator while the AI calls a C# input or condition.
+        return ScriptingAbi::CallFailed(__func__, error.what());
+    }
+    catch (...)
+    {
+        return ScriptingAbi::CallFailed(__func__, "an exception that is not a std::exception");
+    }
 }
 
-GE_API GE_Result GE_CDECL GE_Timeline_PauseOnEntity(GE_Handle worldHandle, uint64_t entityId)
+GE_API GE_Result GE_CDECL GE_Timeline_PauseOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId)
 {
     if (EnsureEngineInitialized() != GE_Result_Ok)
         return GE_Result_NotInitialized;
@@ -302,7 +333,7 @@ GE_API GE_Result GE_CDECL GE_Timeline_PauseOnEntity(GE_Handle worldHandle, uint6
     return GE_Result_Ok;
 }
 
-GE_API GE_Result GE_CDECL GE_Timeline_StopOnEntity(GE_Handle worldHandle, uint64_t entityId)
+GE_API GE_Result GE_CDECL GE_Timeline_StopOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId)
 {
     if (EnsureEngineInitialized() != GE_Result_Ok)
         return GE_Result_NotInitialized;
@@ -324,7 +355,7 @@ GE_API GE_Result GE_CDECL GE_Timeline_StopOnEntity(GE_Handle worldHandle, uint64
     return GE_Result_Ok;
 }
 
-GE_API GE_Result GE_CDECL GE_Timeline_SeekOnEntity(GE_Handle worldHandle, uint64_t entityId, float timeSeconds)
+GE_API GE_Result GE_CDECL GE_Timeline_SeekOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId, float timeSeconds)
 {
     if (EnsureEngineInitialized() != GE_Result_Ok)
         return GE_Result_NotInitialized;

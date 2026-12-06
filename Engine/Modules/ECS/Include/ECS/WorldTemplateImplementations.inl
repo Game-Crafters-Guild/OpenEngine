@@ -78,27 +78,23 @@ T* World::GetComponentLookup(EntityHandle entity) {
 
     std::shared_lock lock(worldMutex);
 
-    if (!IsValid(entity)) {
+    EntityMetadata* metadata = FindLiveMetadata(entity);
+    if (!metadata || !metadata->archetype) {
         return nullptr;
     }
 
-    auto& metadata = entityMetadata[entity.index];
-    if (!metadata.archetype) {
-        return nullptr;
-    }
-
-    T* ptr = metadata.archetype->GetComponentAt<T>(metadata.chunkIndex, metadata.indexInChunk);
+    T* component = metadata->archetype->GetComponentAt<T>(metadata->GetLocation());
 
     if constexpr (Stamp) {
         // The mutable pointer is a write grant — callers write through it in
         // place (e.g. the editor's set_component handler), so stamp the
         // requested column of the owning chunk. Whole-column false positives
         // by design; false negatives never.
-        if (ptr)
-            metadata.archetype->StampColumnVersion(metadata.chunkIndex, typeId, NextGlobalSystemVersion());
+        if (component)
+            metadata->archetype->StampColumnVersion(metadata->chunkIndex, typeId, NextGlobalSystemVersion());
     }
 
-    return ptr;
+    return component;
 }
 
 template<Component T>
@@ -145,20 +141,15 @@ void World::GetComponentsBatch(std::span<const EntityHandle> entities,
     }
 
     std::shared_lock lock(worldMutex);
-    for (std::size_t i = 0; i < entities.size(); ++i) {
-        const EntityHandle entity = entities[i];
-        if (!IsValid(entity)) {
-            out[i] = {};
+    for (std::size_t index = 0; index < entities.size(); ++index) {
+        const EntityMetadata* metadata = FindLiveMetadata(entities[index]);
+        if (!metadata || !metadata->archetype) {
+            out[index] = {};
             continue;
         }
-        const auto& metadata = entityMetadata[entity.index];
-        const Archetype* archetype = metadata.archetype;
-        if (!archetype) {
-            out[i] = {};
-            continue;
-        }
-        out[i] = std::tuple<const Ts*...>{
-            archetype->GetComponentAt<Ts>(metadata.chunkIndex, metadata.indexInChunk)...};
+        const Archetype* archetype = metadata->archetype;
+        out[index] = std::tuple<const Ts*...>{
+            archetype->GetComponentAt<Ts>(metadata->GetLocation())...};
     }
 }
 
@@ -228,7 +219,7 @@ void World::SetBulkComponents(const std::vector<EntityHandle>& entities,
             continue;
         }
 
-        auto& metadata = entityMetadata[entity.index];
+        auto& metadata = *entityMetadata.At(entity.Index);
         Archetype* current = metadata.archetype;
 
         static const ComponentSignature kNoComponents;
@@ -368,8 +359,12 @@ EntityHandle World::CreateHandle(const Components&... components) {
         s_Cache.CachedGeneration = m_WorldGeneration;
     }
 
+    if (!ReserveRowForCreate(*archetype) || !ReserveAddedForCreates(archetype->GetSignature(), 1))
+        return EntityHandle{};
     EntityHandle entity = CreateEntityUnsafe();
-    auto& metadata = entityMetadata[entity.index];
+    if (!entity.IsValid())
+        return entity;
+    auto& metadata = *entityMetadata.At(entity.Index);
     metadata.archetype = archetype;
     EntityLocation loc = archetype->AddEntityUnsafe(entity);
     metadata.SetLocation(loc);
@@ -411,16 +406,20 @@ EntityHandle World::CreateInArchetypeHandle() {
     AddRequiredClosure(signature);
 
     Archetype* archetype = GetOrCreateArchetype(signature);
+    std::vector<RequiredColumn> required;
+    ResolveRequiredColumns(*archetype, supplied, required);
 
+    if (!ReserveRowForCreate(*archetype) || !ReserveAddedForCreates(archetype->GetSignature(), 1))
+        return EntityHandle{};
     EntityHandle entity = CreateEntityUnsafe();
-    auto& metadata = entityMetadata[entity.index];
+    if (!entity.IsValid())
+        return entity;
+    auto& metadata = *entityMetadata.At(entity.Index);
     metadata.archetype = archetype;
     EntityLocation loc = archetype->AddEntityUnsafe(entity);
     metadata.SetLocation(loc);
 
-    ((archetype->SetComponentAt<Components>(metadata.chunkIndex, metadata.indexInChunk, Components{})), ...);
-    std::vector<RequiredColumn> required;
-    ResolveRequiredColumns(*archetype, supplied, required);
+    ((archetype->SetComponentAt<Components>(metadata.GetLocation(), Components{})), ...);
     WriteRequiredColumns(*archetype, loc, required);
 
     // Lifecycle events (§6.1): archetype creation bypasses the unified add body.
@@ -436,6 +435,8 @@ std::vector<EntityHandle> World::CreateBatchHandle(size_t count, const Component
 
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
+    if (!HasRoomForEntities(count) || !ReserveSlotsForCreates(count))
+        return {};
 
     ((componentSizes.try_emplace(GetComponentTypeId<Components>(), sizeof(Components))), ...);
 
@@ -445,16 +446,10 @@ std::vector<EntityHandle> World::CreateBatchHandle(size_t count, const Component
     AddRequiredClosure(signature);
 
     Archetype* archetype = GetOrCreateArchetype(signature);
-    archetype->Reserve(archetype->GetEntityCount() + count);
+    if (!ReserveRowsForCreates(*archetype, count) || !ReserveAddedForCreates(archetype->GetSignature(), count))
+        return {};
     std::vector<RequiredColumn> required;
     ResolveRequiredColumns(*archetype, supplied, required);
-
-    // Pre-reserve entityMetadata so the per-entity emplace_back doesn't
-    // trigger geometric regrowth mid-batch. freeIndices may absorb some of
-    // `count`, so this is an upper bound — harmless over-reservation.
-    if (entityMetadata.size() + count > entityMetadata.capacity()) {
-        entityMetadata.reserve(entityMetadata.size() + count);
-    }
 
     std::vector<EntityHandle> entities;
     entities.reserve(count);
@@ -479,7 +474,7 @@ std::vector<EntityHandle> World::CreateBatchHandle(size_t count, const Component
     // component writes.
     for (size_t i = 0; i < count; ++i) {
         EntityHandle entity = CreateEntityUnsafe();
-        auto& metadata = entityMetadata[entity.index];
+        auto& metadata = *entityMetadata.At(entity.Index);
         metadata.archetype = archetype;
         EntityLocation loc = archetype->AddEntityUnsafe(entity);
         metadata.SetLocation(loc);
@@ -511,6 +506,8 @@ std::vector<EntityHandle> World::CreateBatchWithInit(size_t count, InitFn&& init
 
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
+    if (!HasRoomForEntities(count) || !ReserveSlotsForCreates(count))
+        return {};
 
     ((componentSizes.try_emplace(GetComponentTypeId<Components>(), sizeof(Components))), ...);
 
@@ -520,14 +517,10 @@ std::vector<EntityHandle> World::CreateBatchWithInit(size_t count, InitFn&& init
     AddRequiredClosure(signature);
 
     Archetype* archetype = GetOrCreateArchetype(signature);
-    archetype->Reserve(archetype->GetEntityCount() + count);
+    if (!ReserveRowsForCreates(*archetype, count) || !ReserveAddedForCreates(archetype->GetSignature(), count))
+        return {};
     std::vector<RequiredColumn> required;
     ResolveRequiredColumns(*archetype, supplied, required);
-
-    // Pre-reserve entityMetadata (see CreateBatchHandle for rationale).
-    if (entityMetadata.size() + count > entityMetadata.capacity()) {
-        entityMetadata.reserve(entityMetadata.size() + count);
-    }
 
     std::vector<EntityHandle> entities;
     entities.reserve(count);
@@ -548,12 +541,12 @@ std::vector<EntityHandle> World::CreateBatchWithInit(size_t count, InitFn&& init
     // directly from column storage to the caller's init function.
     // Strong exception safety: if initFn throws, every entity created so far
     // is rolled back (swap-popped from archetype storage, metadata marked
-    // dead, index returned to freeIndices) before the exception propagates.
+    // dead, index returned to freeIndices or retired) before the exception propagates.
     // No hooks fire for rolled-back entities — they were never observable.
     try {
         for (size_t i = 0; i < count; ++i) {
             EntityHandle entity = CreateEntityUnsafe();
-            auto& metadata = entityMetadata[entity.index];
+            auto& metadata = *entityMetadata.At(entity.Index);
             metadata.archetype = archetype;
             EntityLocation loc = archetype->AddEntityUnsafe(entity);
             metadata.SetLocation(loc);
@@ -574,13 +567,16 @@ std::vector<EntityHandle> World::CreateBatchWithInit(size_t count, InitFn&& init
     } catch (...) {
         for (auto it = entities.rbegin(); it != entities.rend(); ++it) {
             EntityHandle handle = *it;
-            auto& m = entityMetadata[handle.index];
-            if (m.archetype) {
-                m.archetype->RemoveEntityUnsafe(m.GetLocation());
+            auto& metadata = *entityMetadata.At(handle.Index);
+            if (metadata.archetype) {
+                metadata.archetype->RemoveEntityUnsafe(metadata.GetLocation());
             }
-            m.alive = false;
-            m.archetype = nullptr;
-            freeIndices.push_back(handle.index);
+            metadata.SetAlive(false);
+            metadata.archetype = nullptr;
+            if (!RetireSlotIfSpent(handle.Index)) {
+                freeIndices.push_back(handle.Index);
+                metadata.onFreeList = true;
+            }
         }
         entityCount.fetch_sub(entities.size(), std::memory_order_relaxed);
         throw;

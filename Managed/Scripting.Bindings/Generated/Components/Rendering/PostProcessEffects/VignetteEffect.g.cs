@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 
 namespace GameEngine.Scripting
 {
-    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    [StructLayout(LayoutKind.Explicit, Size = 36)]
     [BuiltInComponent("GameEngine::Components::VignetteEffect")]
     public partial struct VignetteEffect : IComponent
     {
@@ -38,13 +38,7 @@ namespace GameEngine.Scripting
         [FieldOffset(16)]
         public bool Rounded;
 
-        [InlineArray(3)]
-        public struct ColorArray
-        {
-            private float m_Element;
-        }
-
         [FieldOffset(20)]
-        public ColorArray Color;
+        public ColorLinear Color;
     }
 }

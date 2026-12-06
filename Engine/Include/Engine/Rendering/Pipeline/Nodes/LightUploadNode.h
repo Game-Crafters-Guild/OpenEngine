@@ -24,7 +24,7 @@ class LightUploadNode final : public IRenderPipelineNode
     const char* GetTypeName() const override { return "LightUpload"; }
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
-    void DeclareForView(ViewDeclare& d) override;
+    void DeclareForView(ViewDeclare& declare) override;
 
   private:
     std::string m_Id;

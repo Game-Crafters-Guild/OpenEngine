@@ -5,7 +5,14 @@
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
+
+namespace GameEngine
+{
+class AssetManager;
+}
 
 namespace GameEngine::Components
 {
@@ -14,11 +21,22 @@ struct ParticleRenderer;
 
 namespace GameEngine::Particles
 {
+/// The surface shader every particle material draws with.
+inline constexpr std::string_view kParticleSurfaceShader = "Surfaces/particle_surface.glsl";
+
+/// The texture keys the particle surface declares, resolved from the shader roots that `assets` mounts (the roots
+/// a material's registration reads). Empty when the surface does not resolve. The roots are read again only when
+/// the mounted sources of `assets` change.
+std::vector<std::string> ParticleSurfaceTextureKeys(const AssetManager& assets);
+
 /// The material an emitter's particles draw with: `source` (the renderer's material asset) or the
 /// procedural smoke, with the particle shaders, blending and the renderer's texture sheet, lighting,
-/// six-way maps and emission applied.
+/// six-way maps and emission applied. `surfaceTextureKeys` are the texture keys the particle surface
+/// declares: a key of `source` outside them is dropped, so a material made for another surface draws
+/// on a particle without an unknown-key warning. Empty keeps every key.
 MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleRenderer& renderer,
-                                                     const MaterialDocument* source);
+                                                     const MaterialDocument* source,
+                                                     std::span<const std::string> surfaceTextureKeys = {});
 
 /// One document for every shader program BuildParticleRenderMaterialDocument can ask for: each
 /// lighting mode and six-way layout, with and without a texture sheet and an emission texture. The

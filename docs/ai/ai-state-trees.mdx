@@ -5,12 +5,12 @@ description: How to write an AI program as a state tree in a .scribe file, with 
 
 A **state tree** program does things in order and reacts. Each agent keeps an **active path**: the root state and, under it, one active child at each level. A state runs its tasks, and its transitions move the agent to another state. A program file (`.scribe`) holds the tree. The asset database finds the file, gives it a GUID, and loads it as an `AIECS::AiStateTreeAsset`. Loading compiles the file into an `AI::StateTreeProgram`. When you save the file, the asset loads the new program. A file that does not parse or compile logs one error that names the field and the fix, and the asset keeps the last program that loaded.
 
-The file names tasks, conditions, events and inputs. It does not hold code. All times are AI ticks, at 20 ticks per second by default.
+The file names tasks, conditions, events and inputs, and the ids of the game's [signals](#signals) that it waits for. It does not hold code. All times are AI ticks, at 20 ticks per second by default.
 
 The loaded data (`AiStateTreeData`) keeps the file as you wrote it (`Source`, an `AiStateTreeSource`) beside the program:
 
 - The states in the file's order: each state comes before its children. Each state keeps its `name` and, for a `utility` state, the curve of each consideration as you wrote it (the preset, `shape` and `midpoint`).
-- The names, each one once, in the order of its first use in the file: task kind `k` is `TaskNames[k]`, condition `c` is `ConditionNames[c]`, event `e` is `EventNames[e]`, and input column `c` is `InputNames[c]`.
+- The names, each one once, in the order of its first use in the file: task kind `k` is `TaskNames[k]`, condition `c` is `ConditionNames[c]`, event `e` is `EventNames[e]`, and input column `c` is `InputNames[c]`. A [signal](#signals) that a row waits for is an event of the program too: its entry in `EventNames` is empty, and `EventSignals[e]` holds its id (`AIECS::EventSignal` reads it).
 
 `AIECS::ParseAiStateTreeSource` reads a file into this form, and `AIECS::WriteAiStateTree` writes the form back as a file. The written file reads back to the same form. The writer refuses a number that is not finite (NaN or infinity) and names its state and field, because a file holds only finite numbers. It writes each field that does not have its default value, in the order of the tables below, so it does not keep the spacing or the field order of your file. A file that reads but does not compile still reads into this form; `AI::StateTreeProgram::Compile` then gives the reason with the state id, the item (a task, a transition, a modifier or an option) and its index in its list.
 
@@ -38,12 +38,13 @@ The loaded data (`AiStateTreeData`) keeps the file as you wrote it (`Source`, an
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `id` | whole number | required | The stable id. No other state in the file can use it. Keep it when you rename or move the state: a reload keeps each agent in the states whose ids remain. |
-| `name` | string | none | A name for the reader. It is not empty. The program does not use it. |
+| `id` | whole number | required | The stable id. No other state in the file can use it. Keep it when you rename the state or change its place among its siblings: a reload keeps each agent in the states whose ids remain under the same parent. A state that you move under another parent is entered again. |
+| `name` | string | none | A name for the reader and for scripts. It is not empty, and two states of one file cannot have one name. The decisions do not use it; a script reads it ([Scripts](#scripts)). A state with no name reads as `State <id>`, for example `State 4`. |
 | `policy` | keyword | `first` | How the state chooses its active child (see below). |
 | `join` | keyword | `sequence` | How its tasks run together (see below). |
-| `enterIf` | condition name | none | A parent's policy chooses this state only when the condition is true. |
-| `tasks` | list of task names | empty | The tasks of the state, in order. Up to 32. |
+| `enterIf` | condition | none | A parent's policy chooses this state only when the condition is true. A name, or a name with [arguments](#arguments). |
+| `program` | object | none | Another program file that the state runs as its one child. See [Run a program inside a state](#run-a-program-inside-a-state). |
+| `tasks` | list of tasks | empty | The tasks of the state, in order. Up to 32. Each task is a name, or a name with [arguments](#arguments). |
 | `transitions` | list | empty | Checked in order at each step. The first that fires moves the agent. |
 | `modifiers` | list | empty | Rules that hold while the state is active, or that guard its entry. |
 | `weight` | number | 1 | The weight of this state when a `random` parent draws its child. A weight of 0 is never drawn. |
@@ -78,13 +79,14 @@ A state with no tasks completes only through its children. When a state's child 
 | Field | Type | Meaning |
 |---|---|---|
 | `to` | state id | The state the agent goes to. A transition to an active state starts that state again. |
-| `on` | keyword | `condition`, `completion`, `timeout` or `event`. |
-| `condition` | condition name | For `condition`: the transition fires when the condition is true. |
+| `on` | keyword | `condition`, `completion`, `timeout`, `event` or `signal`. |
+| `condition` | condition | For `condition`: the transition fires when the condition is true. A name, or a name with [arguments](#arguments). |
 | `result` | keyword | For `completion`: `any` (default), `succeeded` or `failed`. The transition fires when the state completes with that result. |
 | `ticks` | whole number | For `timeout`: the transition fires when the state has been active for this many ticks. |
 | `event` | event name | For `event`: the transition fires on the step that gets the event. See [Events](#events). |
+| `signal` | signal id | For `signal`: the id of a signal of the project. The transition fires on the step that gets the signal. See [Signals](#signals). |
 
-A `condition` transition needs `condition`, a `timeout` transition needs `ticks`, and an `event` transition needs `event`. A transition with a field that its `on` does not use is refused.
+A `condition` transition needs `condition`, a `timeout` transition needs `ticks`, an `event` transition needs `event`, and a `signal` transition needs `signal`. A transition with a field that its `on` does not use is refused.
 
 At each step the states on the active path are checked from the root down. A parent's transitions are checked before its children's, so a parent preempts its children. The first transition that fires ends the step: the states it enters run their first tick at the next step.
 
@@ -92,15 +94,161 @@ At each step the states on the active path are checked from the root down. A par
 
 | Kind | Field | Meaning |
 |---|---|---|
-| `abortIf` | `condition` | When the condition is true, the state stops and completes with Failed. |
+| `abortIf` | `condition` | When the condition is true, the state stops and completes with Failed. A name, or a name with [arguments](#arguments). |
 | `cooldown` | `ticks` | After the state stops, no policy enters it for this many ticks. |
 | `repeat` | `count` | After the state succeeds, it runs again, this many more times, before it completes. |
 
 Each modifier needs its field and takes no other field. A modifier with a missing or other field is refused.
 
+## Run a program inside a state
+
+A state can run another program file on the same agent. Write the reused behavior once ("Flee", "Take cover", "Work at the forge") and run it from the states of many programs. The `program` field names the file by the GUID of its `.scribe` asset and gives the entities of its entity parameters:
+
+```json
+{ "parameters": [ { "id": 1, "name": "Wolf" } ],
+  "root": { "id": 1, "name": "Deer", "children": [
+    { "id": 2, "name": "Run away", "enterIf": "ThreatIsNear",
+      "program": { "asset": "<GUID of Flee.scribe>", "parameters": [ { "id": 7, "parameter": 1 } ] },
+      "transitions": [ { "to": 3, "on": "completion" } ] },
+    { "id": 3, "name": "Graze", "tasks": ["Graze"] } ] } }
+```
+
+| Field | Meaning |
+|---|---|
+| `program.asset` | The GUID of a `.scribe` asset. Required. |
+| `program.parameters` | A list of `{ "id", "parameter" }`: `id` is an entity parameter of the file that the state runs, and `parameter` is an entity parameter of this file. Give each parameter that an item of the run file reads. |
+
+The state with `program` is the **run state**. The root of the file that it runs is its one child, so the run state has no `children`, `policy` or `utility`. Its other fields (`id`, `name`, `enterIf`, `weight`, `option`, `tasks`, `transitions` and `modifiers`) work as for each state. The run file is a normal program file: an agent can also run it as its own program.
+
+When the engine loads the program, it adds the states of the run file below the run state, and the agent runs both files as one program:
+
+- **The order of the checks**: at each step the states are checked from the root down, so the run state and the states above it are checked before the states of the run file. When an outer state and a state of the run file wait for the same event, the outer state moves first. The tasks tick from the root down too: the tasks of the run state, then those of the run file.
+- **The result**: when the root of the run file completes, the run state completes with the same result: its `repeat` starts it again, its `completion` transition fires, or its parent gets the result. When a task of the run state ends the state by its join, the states of the run file exit. A root of the run file that never completes runs until a transition of an outer state leaves the run state.
+- **The exit of a task of the run file**: `Completed` or `Failed` for the task that ended, `Preempted` when an outer state leaves the run state, when the run state ends by its own tasks, or when the agent gets another program; `Reloaded` after a save of a file, as in [Reload a running program](#reload-a-running-program).
+- **The enterIf and the cooldown of the run file's root** hold as for each child: while they do not permit the root, the run state is active with no child and the step tries again at each decision. Put a test that belongs to the outer program on the run state.
+- **One agent, one cadence**: the agent decides at its `Cadence`, with one step for both files. The cells of the agent hold the task memory and the cooldowns of both files: the task memory of the run file follows the memory of the run state, and two run states that are never active together share their cells. Each use of a file has its own states, memory and cooldowns. The game cells (`AiTaskContext::GetCells`) and the `entityCells` are those of the agent for both files.
+- **Entity parameters**: an item of the run file reads the entity that the run state gives its parameter. The program has the parameters of the outer file only, so the agent's `AiEntityParameters` gives the entities of the outer file.
+- **Names**: a state name is its own in its file. Two files can each have a state named `Run`. `Ai.IsInState("Run")` is true when a state with that name is on the path, from either file, and `Ai.GetActiveState()` gives the name of the deepest state, which can be a state of the run file.
+- **A save, a reload and the trace** keep the path through both files: see [Save and load](#save-and-load), [Reload a running program](#reload-a-running-program) and the trace in [Run a program on agents](#run-a-program-on-agents). A state of the run file has an id of its own in the program, made from the id of the run state, the GUID of the file and its id in the file. In a game save, its line holds that id.
+
+The engine refuses the program when one of the cases below holds. The log gives the file, the run state and the fix; a refusal that comes from a run file starts with the outer file, then the run file ("Deer.scribe: Flee.scribe: ..."), so the log says which program stopped when many programs run one file:
+
+- the program runs itself, directly or through other files: "Guard.scribe: Search (state 4) runs Search.scribe, and Return (state 9) of Search.scribe runs Guard.scribe again. A program cannot run itself." Remove one of the `program` fields of the chain, or move the states that both need into a third program;
+- the path through the run file is deeper than 8 states: move the run state up, or make the run file less deep;
+- the program does not fit in the cells of `AiCellsLarge` (64): the error names the cells that the run file takes;
+- an item of the run file reads a parameter that the run state does not give: add `{ "id": <its id>, "parameter": <an id of this file's parameters> }` to the state's `program`;
+- `program.asset` names an asset that the project does not have, or an asset that is not a `.scribe` program. An option set file (`.aioptions`) cannot run in a state: write the options as the children of a state with the policy `utility`;
+- a run state gives an entity to a parameter that the run file does not have: use the id of a parameter in the run file's `parameters`, or remove the entry;
+- the `entityCells` of two files share a cell: give the entities of the files cells of their own, or the same first cell for the same entity;
+- the program and its run files have more than 65,534 names of one kind (tasks, conditions, events or inputs): run fewer files from one program;
+- two states of the program get one id, which is rare: change the id of one of the two states in its file.
+
+The engine checks the asset of each run file, at each level, before it loads the file: an asset that the project does not have, or that is not a `.scribe` program, is refused and is not loaded.
+
+The program loads when its run files have loaded. A scene that names the program loads them with it, and the engine's program loader loads each run file. `AiRegistry::LoadStateTree` returns the id of a program that is pending (`AiRegistry::IsProgramPending`) until its run files have loaded; its agents do not decide until then. `AiRegistry::CompileStateTree` refuses data whose state runs a program: such a file loads only as an asset. A scene that ships the outer program ships the run files with it: the GUID in the `program` field is a dependency of the file.
+
+Not supported:
+
+- A number, a point or an asset as a parameter of a run file: it takes entity parameters only. Use the agent's cells, or write two files.
+- A program that the agent chooses while the game runs: `program` names one file. Write one run state for each file, or give the agent the program.
+- A transition from a state of one file to a state of another file. Use a transition of the run state.
+- A cadence of its own for a run file.
+- An option set file in a state, and a program in an option of an option set.
+- A question for a state of one file by name: give the states different names.
+
+## Arguments
+
+A task or a condition can take arguments: values that the file gives each place that uses it. A `GuardWait` task takes the number of ticks to wait, and a `HealthBelow` condition takes the fraction of health. Your game's code declares the arguments when it registers the task or the condition (see [Declare the arguments of a task or a condition](#declare-the-arguments-of-a-task-or-a-condition)), and a C# class declares them as the fields of a struct ([Arguments](../scripting/ai-names-in-csharp.mdx#arguments)).
+
+Write a task, an `enterIf`, a transition's `condition` or an `abortIf`'s `condition` as an object with the name and the arguments:
+
+```json
+{ "id": 2, "name": "Guard",
+  "enterIf": { "name": "HealthBelow", "arguments": { "fraction": 0.5 } },
+  "tasks": [ "LookAround", { "name": "GuardWait", "arguments": { "ticks": 40 } } ],
+  "transitions": [ { "to": 3, "on": "condition",
+                     "condition": { "name": "HealthBelow", "arguments": { "fraction": 0.2 } } } ] }
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The name of the task or the condition. |
+| `arguments` | object | One field for each argument that you give: the argument's name and its value. |
+
+| Argument type | Value in the file | Example |
+|---|---|---|
+| Number | a number | `0.5` |
+| Whole number | a whole number of 0 or more | `40` |
+| Vector3 | a list of three numbers: x, y and z | `[1, 0, -2.5]` |
+| Asset | the GUID of an asset of the project | `{ "asset": "3f2a1b4c-0d5e-4f60-8a71-92b3c4d5e6f7" }` |
+| Entity | the id of an entity parameter of the program | `{ "parameter": 1 }` |
+
+A whole number is also a correct value for a Number argument. An argument that you do not give takes its default. A task or a condition that you give no argument stays a name, as in the other examples on this page; the writer writes it so.
+
+Each place that uses a task or a condition gives its own values. One condition with two sets of values, such as `HealthBelow` with `0.5` and with `0.2`, gives two results.
+
+### Entity parameters
+
+A program does not name an entity of a scene: one program runs on many agents, in many scenes and in many copies of a prefab. A program names an entity parameter instead, and each agent that runs the program gives the entity of each parameter. Declare the parameters in the file's `parameters` list, beside `root`:
+
+```json
+{ "parameters": [ { "id": 1, "name": "Gate" } ],
+  "root": { "id": 1, "name": "Patrol",
+            "tasks": [ { "name": "Approach", "arguments": { "target": { "parameter": 1 } } } ] } }
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | whole number | The parameter's stable id. An agent names the parameter by it, so a rename keeps the agent's entity. One id per parameter. |
+| `name` | string | The words that a person reads, for example "Gate". One name per parameter. |
+
+A program has at most 8 entity parameters. Each agent gives its entities in its `AiEntityParameters` component, one pair of a parameter id and an entity for each parameter. The scene saves the pairs in the agent's block, and an entity id resolves as the scene's other entity references do: inside a prefab, against the prefab's own ids.
+
+```text
+AiEntityParameters.entities = [(1, "camp_2.gate")]
+```
+
+In code, an agent that your game makes at run time has no `AiEntityParameters` until your game adds one: fill a `Components::AiEntityParameters` with `Set(1, gate)`, which gives the entity `gate` to parameter 1, and add it to the agent with `World::AddComponentImmediate`. For an agent that has the component, from its scene block or from your game, change its entities through `World::GetComponentForWrite`.
+
+The engine checks the agent's entities when the program starts on the agent, when the agent's program changes, and when the program's file reloads; it checks an agent that it refused again when the agent's `AiEntityParameters` change. Only a parameter that an item of the program reads needs an entity. When the agent gives no entity, or an entity that is gone, for such a parameter, the agent does not decide, and the log has one error that names the agent, the state, the item and the fix. An agent that your game gives the missing entity later decides again at the next AI tick. An entity that is destroyed after the program started reads as an invalid handle: a condition such as "the gate stands" can test it.
+
+The registry refuses the program, and names the state, the item and the fix, when an item:
+
+- gives an argument that the task or the condition does not take, for example "Guard (state 2) gives the task 'Wait' (task 2) the argument 'tick', which it does not take. Use one of its arguments: ticks."
+- gives a value of another type, for example `2.5` for a whole number.
+- does not give an argument that has no default.
+- names an entity parameter that the file's `parameters` list does not have.
+- names an asset that the project does not have, or an asset of another type than the argument takes. The engine checks the assets while its program loader runs: from the start of the engine to its shutdown, in the editor and in the game. A program that your game compiles before the engine starts, or with no engine (in a test, for example), is not checked. The default asset of a registration is never checked.
+
+`AiRegistry::CheckStateTreeArguments` makes these checks and adds nothing to the registry: it gives one refusal for each of them, with the state id, the item (the enter condition, a task, a transition or a modifier) and its index in its list. The Scribe panel shows no argument field: edit arguments in the `.scribe` file. When you choose another **Enter if** condition in the panel, the state drops the arguments of the old condition.
+
+The compile also refuses a program with more than 65,535 uses of conditions with distinct values (each condition with its own set of values counts once): split it into smaller programs.
+
+## Tasks the engine provides
+
+The engine registers two tasks, `Wait` and `MoveTo`. A program file names them as it names the tasks of your game, and your game needs no code for them.
+
+```json
+{ "root": { "id": 1, "name": "Errand", "tasks": [
+    { "name": "Wait", "arguments": { "ticks": 40 } },
+    { "name": "MoveTo", "arguments": { "point": [12, 0, 12] } } ] } }
+```
+
+| Task | Argument | Succeeds | Fails |
+|---|---|---|---|
+| `Wait` | `ticks`, a whole number that each use gives: the AI ticks to wait. | At the first step at or after `ticks` ticks from the step that entered the task. | Never. |
+| `MoveTo` | `point`, a Vector3 in meters that each use gives: the point to walk to. | When the navigation reports that the agent arrived (`Navigation::AgentState::Arrived`), at the point or at the reachable point nearest it. | When the navigation reports that it cannot reach the point (`AgentState::Failed`), when other code gives the agent another order, or when the agent has no `NavigationAgent`. |
+
+- **Ticks and seconds**: an AI tick is 1/20 s at the default rate (`AiClock::RateHz`), so `"ticks": 40` waits 2 s. An agent steps every `Cadence` ticks, so its `Wait` ends at its first step at or after the count: with a cadence of 4, a `Wait` of 10 ticks ends after 12. A `Wait` after another task of a `sequence` counts from the step where that task stopped, not from the entry of the state.
+- **The order of MoveTo**: the task gives the order through the navigation (`Navigation::SetDestination`) when it enters. The agent needs a `NavigationAgent` and a baked `NavigationSurface`. While the order waits, for example for a surface that still bakes, and while the agent walks, the task runs. When the navigation reports the order as failed, the task fails at its next step. The navigation logs its own warning for the order, and the task adds one warning beside it that names the agent, the point and the navigation's reason, for example "Failed: the destination is off the surface". When other code gives the agent another order (`Navigation::SetDestination`) while the task runs, the status is of that order, so the task fails at its next step with a warning that says so, and the agent keeps the other order. An agent with no `NavigationAgent` fails the task with an error that names the fix.
+- **When MoveTo stops early**: when its state stops before the agent arrives (a transition, an `abortIf`, a failure, a new program), the task drops its order, and the agent stands (`Navigation::ClearDestination`). An order that your game's code gave the agent after the order of the task stays.
+- **Save and load**: both tasks keep what they need in their [task memory](#task-memory). A `Wait` keeps the AI tick at which it started, so a game save keeps its count only when the save keeps the simulation tick (`SceneWriteOptions::writeSimulationTick`) and the load goes into a cleared world. After a load into a world with a later tick, the `Wait` counts the whole gap as waited, and it can end at its first step. After a load into a world with an earlier tick, it counts again from its first step after the load. A game save does not keep the navigation's order: after a load, `MoveTo` gives its order again at its first step, and the agent walks on from where it stands. `MoveTo` also gives its order again when your game's code drops it with `ClearDestination` while the task runs; to stop the agent, leave the state.
+- **Cells**: `Wait` keeps 1 cell and `MoveTo` 5 cells of task memory, so an agent that runs them needs cells (`AiCellsSmall` holds 8). An option set cannot run them, because they keep memory.
+- **The names are the engine's**: a game module that registers a task named `Wait` or `MoveTo` gets the error "the task 'Wait' is registered by the engine, so no task is added. Give the task a name of its own." Its task is not registered, and its programs run the engine's task. Give your task another name, and use that name in its program files.
+
 ## Provide the names a program uses
 
-A program names the tasks, conditions, events and inputs that it uses. The game's C++ code provides each name. Until loaded code provides a name, a program that uses it does not run.
+A program names the tasks, conditions, events and inputs that it uses. The game's C++ code provides each name, and a C# class can provide a task, an input, a condition or an event ([AI tasks, inputs, conditions, events and commands in C#](../scripting/ai-names-in-csharp.mdx)). Until loaded code provides a name, a program that uses it does not run.
 
 :::steps
 
@@ -117,8 +265,9 @@ using namespace GameEngine;
 
 // Sets out[i] to the distance in meters from agents[i] to its target.
 void ReadThreatDistance(const ECS::World& world, std::span<const ECS::EntityHandle> agents, std::span<float32> out);
-// Sets out[i] to 1 when agents[i] sees an enemy, else to 0.
-void SeesEnemy(const ECS::World& world, std::span<const ECS::EntityHandle> agents, std::span<uint8> out);
+// Sets out[i] to 1 when agents[i] sees an enemy, else to 0. This condition takes no arguments.
+void SeesEnemy(const ECS::World& world, const AIECS::AiArguments& arguments, std::span<const ECS::EntityHandle> agents,
+               std::span<uint8> out);
 AIECS::AiTaskStatus TickWalk(AIECS::AiTaskContext& context);
 
 GE_REGISTER_AI_INPUT(ReadThreatDistance, JobThreads, "ThreatDistance", "Distance to threat", "m")
@@ -129,51 +278,163 @@ GE_REGISTER_AI_EVENT(kAlarmEvent, "Alarm")
 
 | Macro | Registers | Arguments |
 |---|---|---|
-| `GE_REGISTER_AI_INPUT` | An input, a value that a consideration scores. | The function, `CallingThread` or `JobThreads` (`AiInputThreading`), the name, the caption and the unit. |
-| `GE_REGISTER_AI_TASK` | A task, an action that an agent carries out. | The `Enter`, `Tick` and `Exit` functions (`AiTaskDefinition`), and the name. `Enter` and `Exit` can be `nullptr`. |
-| `GE_REGISTER_AI_CONDITION` | A condition, a true or false value. | The function and the name. |
+| `GE_REGISTER_AI_INPUT` | An input, a value that a consideration scores. | The function, `CallingThread` or `JobThreads` (`AiCallThreading`), the name, the caption and the unit. |
+| `GE_REGISTER_AI_TASK` | A task, an action that an agent carries out. | The `Enter`, `Tick` and `Exit` functions (`AiTaskDefinition`), the name, and optionally an array of the task's arguments. `Enter` and `Exit` can be `nullptr`. |
+| `GE_REGISTER_AI_TASK_WITH_MEMORY` | A task that keeps memory between ticks (see [Task memory](#task-memory)). | The arguments of `GE_REGISTER_AI_TASK`, with the number of memory cells after the name. |
+| `GE_REGISTER_AI_CONDITION` | A condition, a true or false value. | The function, the name, and optionally an array of the condition's arguments. |
 | `GE_REGISTER_AI_EVENT` | An event type, a message to an agent or a group. | The identifier of the event's id, and the name. The macro defines the identifier as a `const uint16` that your code posts the event with (see [Events](#events)). |
+| `GE_REGISTER_AI_COMMAND` | A command, an order that a task gives and that changes the world. A program file names no command; a C# task gives it by the name. | The identifier of the command's id, the function (`AiCommandFunction`), and the name. The macro defines the identifier as a `const uint16` for `AiCommand::Type`; code of another module gets the id from `AiRegistry::FindCommand`. |
 
-- **The name** is the text the program file gives. An empty name (`""`) stops the build with a message that names the macro. Two modules cannot register one task, condition, event or input name: the second registration logs an error and registers nothing. A program can name an event of another module with no registration of its own, and code of another module gets the id from `AiRegistry::FindEventType`.
+- **The name** is the text the program file gives. An empty name (`""`) stops the build with a message that names the macro. Two modules cannot register one task, condition, event or input name: the second registration logs an error and registers nothing. The engine's tasks (see [Tasks the engine provides](#tasks-the-engine-provides)) take their names first. A program can name an event of another module with no registration of its own, and code of another module gets the id from `AiRegistry::FindEventType`.
 - **The caption and the unit** of an input are text for a person: the caption says what the value is, for example "Distance to threat", and the unit is the unit of the value, for example "m". Either can be `""`. `AiRegistry::GetNamedInputs` returns each input's name with its caption and unit.
 - **A change to the code**: when the editor loads the new build, a task, condition, event or input name that the new code does not register any more is removed. The log shows one warning that names each removed name.
-- **The registry functions**: the macros call `AiRegistry::RegisterInput`, `RegisterTask`, `RegisterCondition` and `RegisterEventType`. A game module uses the macros. A call to these functions outside a module load, for example in a test, registers a name that no reload removes, and it does not register an event name that a reload removed.
-- **At run time**, `LoadStateTree` refuses a program that names a task, condition, event or input that no loaded code provides. It logs the first missing name with the registered names and returns `AiAgent::kNoProgram`, and an agent with no program does not decide. When a new build removes a name that a running program uses, the agents of that program do not decide until code registers the name again.
+- **The names that a file can use now**: `AiRegistry::GetTaskNames`, `GetConditionNames`, `GetEventTypeNames` and `GetInputNames` return the names that loaded code registers, in id order. A name that a reload or a failed module load removed is not in the list.
+- **A change of a task's or a condition's arguments** in a new build (another name, type or default) stops each program that was compiled for the old arguments. A program that the engine loaded from its `.scribe` asset compiles again at the next AI tick; a program that your game compiled with `CompileStateTree` does not run until your game compiles it again. The log shows one warning that names the task or the condition. A task of such a program that stops after the new build, for example when its program compiles again, gets the defaults of the new registration in its `Exit`, not the values of the old program.
+- **The registry functions**: the macros call `AiRegistry::RegisterInput`, `RegisterTask`, `RegisterCondition`, `RegisterEventType` and `RegisterCommand`. A game module uses the macros. A call to these functions outside a module load, for example in a test, registers a name that no reload removes, and it does not register an event name that a reload removed.
+- **At run time**, `LoadStateTree` refuses a program that names a task, condition, event or input that no loaded code provides. It logs the first missing name with the GameSDK macro that registers it, and the registered names of that kind when there are any, and returns `AiAgent::kNoProgram`, and an agent with no program does not decide. When a new build removes a name that a running program uses, the agents of that program do not decide until code registers the name again.
+
+### Declare the arguments of a task or a condition
+
+Give the macro an array of `AIECS::AiArgument` as its last parameter. Each element is one argument, in the order that the code reads them:
+
+```cpp title="Assets/Scripts/AI/GuardAiNames.cpp"
+#include <GameSDK/AiNames.h>
+
+using namespace GameEngine;
+
+// Your game's code: the health of the entity, from 0 to 1.
+float32 HealthFraction(const ECS::World& world, ECS::EntityHandle entity);
+
+namespace
+{
+const AIECS::AiArgument kWaitArguments[] = {
+    {.Name = "ticks", .Type = AIECS::AiArgumentType::WholeNumber, .Default = uint32{20}, .Caption = "Wait time",
+     .Unit = "ticks"},
+};
+constexpr size_t kTicks = 0; // the place of "ticks" in kWaitArguments
+const AIECS::AiArgument kHealthBelowArguments[] = {
+    {.Name = "fraction", .Type = AIECS::AiArgumentType::Number, .Caption = "Health"},
+};
+constexpr size_t kFraction = 0; // the place of "fraction" in kHealthBelowArguments
+
+constexpr size_t kStartTick = 0; // the cell of the task's memory that holds the tick it started
+
+void EnterWait(AIECS::AiTaskContext& context)
+{
+    context.GetMemory()[kStartTick] = context.GetTick();
+}
+
+// Succeeds after the number of ticks of the argument "ticks".
+AIECS::AiTaskStatus TickWait(AIECS::AiTaskContext& context)
+{
+    const uint32 ticks = context.GetArguments().GetWholeNumber(kTicks);
+    return context.GetTick() - context.GetMemory()[kStartTick] >= ticks ? AIECS::AiTaskStatus::Succeeded
+                                                                        : AIECS::AiTaskStatus::Running;
+}
+
+// Sets out[i] to 1 when the health of agents[i] is below the argument "fraction".
+void HealthBelow(const ECS::World& world, const AIECS::AiArguments& arguments, std::span<const ECS::EntityHandle> agents,
+                 std::span<uint8> out)
+{
+    const float32 fraction = arguments.GetNumber(kFraction);
+    for (size_t index = 0; index < agents.size(); ++index)
+        out[index] = HealthFraction(world, agents[index]) < fraction ? 1 : 0;
+}
+} // namespace
+
+GE_REGISTER_AI_TASK_WITH_MEMORY(EnterWait, TickWait, nullptr, "GuardWait", 1, kWaitArguments)
+GE_REGISTER_AI_CONDITION(HealthBelow, "HealthBelow", kHealthBelowArguments)
+```
+
+| Field of `AiArgument` | Meaning |
+|---|---|
+| `Name` | The name that the file writes in `arguments`. Not empty, and not the name of another argument of the same task or condition. |
+| `Type` | `Number` (a `float32`), `WholeNumber` (a `uint32`, for example a count of ticks), `Vector3` (a `Mathematics::Vector3`, for example a point in the world), `Asset` (a `GUID`, for example a sound to play) or `Entity` (an entity parameter of the program, see [Entity parameters](#entity-parameters)). |
+| `Default` | The value when the file does not give the argument, of the argument's type. Leave it out to make each file give the argument. An `Entity` argument has no default. |
+| `Caption` | The words that the editor shows for the argument, for example "Wait time". Empty: the editor shows the name. |
+| `Unit` | The unit of the value, for example "ticks" or "m". Empty: the value has no unit. |
+| `AssetKind` | For an `Asset` argument: the type of asset that it takes, for example `AssetType::Audio`. `AssetType::Unknown`, the default, takes any asset. |
+
+- **Read a value**: a task reads its values with `AiTaskContext::GetArguments`, and a condition gets them as its `arguments` parameter. `GetNumber(i)`, `GetWholeNumber(i)`, `GetVector3(i)` and `GetAsset(i)` give the value of argument `i`, the place of the argument in the array. `GetEntity(i, world, agent)` gives the entity that `agent` gives the parameter of argument `i`: a task passes `context.GetWorld()` and `context.GetAgent()`, and a condition passes each agent of its span, because each agent gives its own entity. Read each argument with the function of its type. Name each place with a constant beside the array, as the example does, so that each read names its argument and a change of the array's order changes only the constants. The values come from the file or the defaults when the program compiles, so a read is fast.
+- **A wrong declaration**, an argument with no name, two arguments with one name, or a default of another type, logs an error that names the fix, and the task or the condition is not registered.
+- **The declared arguments**: `AiRegistry::GetTaskArguments` and `GetConditionArguments` return the name, the type, the default, the caption and the unit of each argument of a registered task or condition, in the order of the array.
+- **An option set** gives a task no arguments: an option runs its task with the defaults. An option set whose task has an argument with no default is refused; run that task from a state tree.
+
+### Task memory
+
+A task that must remember a value from one tick to the next, for example the tick it started or that it gave an order, keeps it in its memory. Register the task with `GE_REGISTER_AI_TASK_WITH_MEMORY` and the number of 4-byte cells that it needs, as the `GuardWait` example above does with one cell. The task reads and writes its cells with `AiTaskContext::GetMemory`, a span of `uint32` of that size. `AiTaskDefinition::MemoryCells` holds the number; a task registered with `GE_REGISTER_AI_TASK` keeps no memory, and `GetMemory` is empty for it. The count is 1 to 64 cells (the largest cell class, `AiCellsLarge`): the macro stops the build for 0 or for more than 64, and `AiRegistry::RegisterTask` refuses more than 64 with an error. Give the task 64 memory cells or fewer.
+
+- **Each use has its own cells**: two tasks of one state never share cells, also two uses of the same task, in any join. A task that runs after another task of a `sequence` join keeps its cells from tick to tick.
+- **Zero at Enter**: the cells of a task are 0 when its `Enter` runs, also when the task enters again, for example after a `repeat` or a transition back to its state.
+- **A C# task** keeps its memory struct in its task memory, after one cell that holds the result of its last tick, so a game save keeps both ([A task](../scripting/ai-names-in-csharp.mdx#a-task)).
+- **States that are never active together share cells**: two siblings, or any two states where neither is above the other, use the same cells. A state's cells follow the cells of the states above it, which are active with it. An agent keeps the most cells that the tasks on one path from the root take.
+- **Where the cells are**: in the agent's cells, directly in front of the cooldowns. `AiTaskContext::GetCells` gives the cells in front of the task memory to all of the game's tasks. An agent whose cells cannot hold its program's entity cells, task memory and cooldowns does not decide, and the log has one error that names the fix. A program that needs more cells than `AiCellsLarge` holds (64) is refused, and the error names the fix.
+- **A game save** keeps the cells, so a task continues from its memory after a load, with no `Enter`. A task's memory holds numbers: an entity in it can name another entity after a load. Keep an entity in the cells that the program file names in `entityCells` (see [Save and load](#save-and-load)).
+- **A reload or a load into a changed file** keeps a task running with its memory only when its state keeps its tasks in the same order and each task's memory stays in the same cells. Else the task exits with `Reloaded` and enters again with its memory at 0 after a reload, and the state is entered again after a load. A change elsewhere in the program can move the cells: for example a new sibling whose tasks take more cells, or another number of cooldowns.
+- **An order that reads the memory**: a task that gives an order with `AiTaskContext::IssueCommand` can write what the order needs into its memory, and give `AiTaskContext::GetFirstMemoryCell` in `AiCommand::Argument`. The command function runs on the main thread and gets the task's memory with `AIECS::FindTaskMemory(world, agent, command.Argument, count)` (`AIECS/Components/AiCells/AiCells.h`), which is empty when the agent has no cells or its cells do not hold the range, so the function returns when it is empty. The engine's `MoveTo` gives its point so. `GetFirstMemoryCell` is `AiTaskContext::kNoCell` for a task with no memory, and in an `Exit` that gets zeroed cells after a new build.
+- **An option set** gives a task no memory: an option set that runs a task with memory is refused; run that task from a state tree.
+- **A new build** that changes a task's number of memory cells stops each program compiled for the old number, as a change of the task's arguments does. When such a program compiles again or stops, the `Exit` of the task in a running state gets zeroed cells of the new number that are not the agent's cells; what it writes there is dropped.
 
 ## Run a program on agents
 
-Register what the file names with the macros (see [Provide the names a program uses](#provide-the-names-a-program-uses)), then load the program from its asset. `AiRegistry::LoadStateTree` resolves each task, condition, event and input name to a registered id and returns the program id. The registry keeps the asset, so a saved edit of the file reaches the running agents (see [Reload a running program](#reload-a-running-program)). `AiRegistry::CompileStateTree` compiles loaded data with no asset; such a program does not reload. The id has bit `0x8000` set (`AiAgent::kStateTreeProgramBit`), so one `AiAgent::Program` field holds a utility program or a state-tree program. A name that no module registered refuses the program with an error that lists the registered names, and so does a state name that more than one state uses. `AiRegistry::CheckStateTreeNames` makes the same checks and adds nothing to the registry: it gives one refusal for each use of a name that no module registered, with its state and item, and one for each repeated state name, on the second state with that name.
+Register what the file names with the macros (see [Provide the names a program uses](#provide-the-names-a-program-uses)). A scene names the program of an agent by the GUID of its `.scribe` asset, and the engine loads the asset and compiles the program when the scene loads (see [Save and load](#save-and-load)). An agent that your game creates in code gets its program from the asset. `AiRegistry::LoadStateTree` resolves each task, condition, event and input name to a registered id and returns the program id. The registry keeps the asset, so a saved edit of the file reaches the running agents (see [Reload a running program](#reload-a-running-program)). `AiRegistry::CompileStateTree` compiles loaded data with no asset; such a program does not reload. The id has bit `0x8000` set (`AiAgent::kStateTreeProgramBit`), so one `AiAgent::Program` field holds a utility program or a state-tree program. A name that no module registered refuses the program with an error that names the GameSDK macro that registers the name, and the registered names of that kind when there are any. A state name that more than one state uses refuses the program too. `AiRegistry::CheckStateTreeNames` makes the same checks and adds nothing to the registry: it gives one refusal for each use of a name that no module registered, with its state and item, and one for each repeated state name, on the second state with that name.
 
 ```cpp
 #include "AIECS/AiRegistry.h"
 #include "AIECS/Assets/AiStateTree/AiStateTreeAsset.h"
 #include "AIECS/Components/AiAgent.h"
 #include "AIECS/Components/AiCells/AiCellsSmall.h"
-#include "AIECS/Components/AiStateTree.h"
+#include "Assets/AssetManager.h"
 
 using namespace GameEngine;
 
+// LoadStateTree needs the asset's data. get() waits for the load: call it where a wait is acceptable,
+// for example while a loading screen shows.
+const SharedPtr<const AIECS::AiStateTreeAsset> guardAsset =
+    std::dynamic_pointer_cast<const AIECS::AiStateTreeAsset>(assetManager.LoadAssetAsync(guardGuid).get());
 const uint16 program = AIECS::AiRegistry::Get().LoadStateTree(guardAsset);
 
 Components::AiAgent agent;
 agent.Program = program;
-world.Create(agent, Components::AiStateTree{}, Components::AiCellsSmall{});
+agent.Group = camp; // optional: the group entity whose events the agent gets
+world.Create(agent, Components::AiCellsSmall{});
 ```
 
 - **A condition** is a batch call, like an input: one call fills one value per agent for a share of the due agents. The calls run on job threads at the same time, so a condition only reads the world. A decision computes each condition once, before the step: a state that the step enters reads the value from before the step.
 - **What a condition, an input or a task reads**: of the AI components (`AiAgent`, `AiStateTree`, the cells and `AiPathTrace`), only those of its own agent. The jobs of the other due agents write theirs at the same time, so a read of another agent's AI components gives a value that changes with the job timing. A condition such as "an ally is in the Attack state" must read a component that the game writes, not the ally's `AiStateTree`.
-- **An agent** needs `AiAgent` and `AiStateTree`. `AiStateTree` holds the active path and the result, and `Group`, the agent's group entity, which gets it the events addressed to the group. `AiDecideSystem` starts the tree and steps it at the agent's first decision, then steps it once at each decision, every `Cadence` AI ticks. `AiAgent::ActivePath` shows the active states from the root down, as indices in the program's states. When `AiAgent::Program` changes to another program, a state tree or a utility program, the next decision exits the old path (its tasks exit with Preempted) and starts the new program; `AiAgent::PathProgram` records the program that the path belongs to; the engine writes it, and a game never does. To start the tree again at the agent's next decision, set `AiAgent::RestartRequested`: that decision exits the running tasks with Preempted, starts the tree at its root and clears the request. The next decision can come up to `Cadence` AI ticks later; call `AiAgent::Wake` as well to make it come on the next AI tick. When `Program` changes in the same decision, the tasks of the old program exit and the new program starts at its root.
-- **Cells**: the program's cooldowns use the last cells of the agent, one per state with a `cooldown` modifier (`StateTreeProgram::GetCooldownSlotCount`). The tasks get the cells in front of them through `AiTaskContext::GetCells`. An agent whose cells cannot hold the cooldowns does not decide, and an error names the fix.
+- **An agent** needs only `AiAgent`, and cells when its program has cooldowns or its tasks use cells. Do not add `AiStateTree`: the engine adds it to each agent whose `AiAgent::Program` is a state-tree program, at the start of the next AI tick, and removes it after the agent leaves its last state-tree program. `AiStateTree` holds the active path and the result. `AiAgent::Group` is the agent's group entity, which gets it the events addressed to the group; set it in code, or leave it invalid for no group. Set `AiAgent::DecideWithGroup` as well to make the agent decide on the AI ticks of its group, with the other agents of its owner ([Agents that decide together](./ai-agents.mdx#agents-that-decide-together)). `AiDecideSystem` starts the tree and steps it at the agent's first decision, then steps it once at each decision, every `Cadence` AI ticks. `AiAgent::ActivePath` shows the active states from the root down, as indices in the program's states. When `AiAgent::Program` changes to another program, a state tree or a utility program, the next decision exits the old path (its tasks exit with Preempted) and starts the new program. When it changes to `AiAgent::kNoProgram`, the next AI tick exits the old path in the same way, and the agent then does not decide. `AiAgent::PathProgram` records the program that the path belongs to; the engine writes it, and a game never does. To start the tree again at the agent's next decision, set `AiAgent::RestartRequested`: that decision exits the running tasks with Preempted, starts the tree at its root and clears the request. The next decision can come up to `Cadence` AI ticks later; call `AiAgent::Wake` as well to make it come on the next AI tick. When `Program` changes in the same decision, the tasks of the old program exit and the new program starts at its root.
+- **Cells**: the program's cooldowns use the last cells of the agent, one per state with a `cooldown` modifier (`StateTreeProgram::GetCooldownSlotCount`), and the task memory of its tasks takes the cells in front of them (see [Task memory](#task-memory)). The game's tasks get the cells in front of both through `AiTaskContext::GetCells`. An agent whose cells cannot hold the task memory and the cooldowns does not decide, and an error names the fix.
 - **Tasks** run like the tasks of a utility program: they read the world and act through `AiTaskContext::IssueCommand`. `AiApplySystem` carries out the orders of all agents in entity order.
-- **The trace**: add `AiPathTrace` to an agent to record its last 64 decisions. Each record holds the AI tick, the program id, the result and the active states. The editor's `get_ai_trace` debug method returns them as `pathRecords`.
+- **The trace**: add `AiPathTrace` to an agent to record its last 64 decisions. Each record holds the AI tick, the program id, the result, the active states and the move: what changed the path in the decision. When a transition fires, the move names it, also when an `abortIf` or a completion started the change. Else the move names the cause: `start` (the tree started at its root), `abortIf`, `utility` (a Utility state chose another child), `choice` (a state with no active child entered one), `completed` (the tasks of a state completed and no transition fired) or `none` (the decision did not change the path). In code, `AiPathTraceRecord::Move` is an `AI::StateTreeMove`: `Cause`, `Source`, `Target` and `Transition` (indices in the program's states and transitions) and `Result`; `AiRegistry::FindStateTree(record.Program)->StateNames[index]` gives the name of a state, `Files[StateFiles[index]]` the GUID of its file and `StateFileIds[index]` its id in that file. The editor's `get_ai_trace` debug method returns the records as `pathRecords`: each state as its index, its name and its `file` (the GUID of the program file of the state, which is the run file for a state of a [run file](#run-a-program-inside-a-state); null for a program with no asset), and the move with `cause`, `from`, `to`, `transition`, `trigger` and `completedWith`. The names and the trigger come from the program as it is when the tool reads: after a program file reloads, older records can name the wrong states, and the reload changes the path without a record.
 
-A scene save does not keep a state-tree agent's program or its active path.
+## Save and load
+
+A scene save keeps a state-tree agent's program as the GUID of its `.scribe` asset, in the `AiAgent.program` line. A load into a world uses the program with that GUID when your game has loaded it. Else the engine loads the asset and compiles the program, with no game code, in the editor and in the game. Until the asset loads, the agent does not decide, and the log has one line for the program that says what it waits for. When the asset does not load or its program does not compile, the program stays pending, the log has the errors of the load or of the compile and then one error that names the asset, and the engine asks for the asset again after the next change to the AI registrations, or at the next start. A program that your game compiles from data with `CompileStateTree` saves only when you give its data a fixed GUID in `StableId`.
+
+The save keeps the agent's group as a reference to the group entity, in the `AiAgent.group` line, and the entity of each entity parameter, in the `AiEntityParameters.entities` line. An entity that is not in the save loads as no entity; when an item of the program reads that parameter, the agent does not decide until it gets one. A group entity that is not in the save loads as no group.
+
+A game save (`SceneWriteOptions::writeSimulationTick`, see [Save files](../scripting/save-files.mdx)) keeps the active path of each state-tree agent in its `AiStateTree` lines: each active state by its `id`, the tick it was entered, the progress of its tasks (the running task of a `sequence` join, the tasks that stopped in the other joins, the runs left of a `repeat`), the result of the root and the tick of the agent's last step. The cooldowns are in the agent's cells, which the save keeps too. After a load into a cleared world, the agent continues its path at its next step: no task's `Enter` runs again, timeouts and cooldowns count from their saved ticks, and the agent makes the same decisions as an agent that was never saved. While the program waits for its asset, the saved path waits with it. Only a game save writes the lines: a save with `writeSimulationTick`. It writes them for each agent whose program ran in the saved world, and for each loaded path that still waits for its program. A scene that the editor saves has no `AiStateTree` lines, also after its agents ran, so its agents start their programs at the root. When play ends, each agent goes back to its program and group from before play, and starts its program at the root again.
+
+When the program file changed between the save and the load, the load checks the saved path against the program, from the root down. Each saved state that the program still has under the same parent, with the same join and the same tasks in the same order, and with no more runs left than its `repeat` gives (the first `repeat` of the state), stays active with its ticks and its task progress. The states below the first state that does not match are entered again at the agent's next step, and the agent's cooldowns end. When the root does not match, the agent starts the program at its root. The log has one warning for the agent that names the agent, the program, the id of the first state that does not match and the cause. When the set or the order of the states with a `cooldown` changed, the agent's cooldowns end too, with one warning that names the agent and the program, also when the whole saved path matches. A state with a `cooldown` that moves while the order of those states stays keeps its cooldown. This follows the rule of [a reload](#reload-a-running-program), with two differences: a task of a state that does not match gets no `Exit`, because its program is gone, and the cooldowns stay when the saved path and the states with a `cooldown` match. A reload always ends the cooldowns. A state that you rename keeps its place in a save when its `id` stays; a state that you move under another parent does not match, and the agent enters it again.
+
+The save does not keep:
+
+- **The events and signals in flight.** An event or a [signal](#signals) that is posted and not yet delivered, or delivered and not yet read by an agent whose cadence is more than 1, is not in the save. The agent's decisions after the load equal those of the run that was never saved when no event or signal is in flight at the save. Save at a point of your game where your code posts no event and sends no signal, or post or send it again after the load.
+- **The memory of a task outside the cells.** A task keeps what it must remember between ticks in its task memory (`AiTaskContext::GetMemory`) or in the game's cells (`AiTaskContext::GetCells`), and the save keeps both, because both are cells of the agent. Memory that a task keeps in its own variables or components is not in the save, and the task gets no `Enter` after the load to make it again. A C# task keeps the result of its last tick in its task memory too, so a result that the program has not read yet reaches the first decision after the load.
+
+A task that keeps an entity in the cells writes it with `AIECS::WriteEntityCells`, which takes two cells, and the program file names the first of the two cells in `entityCells`. The save writes those cells as a reference to the entity. After a load they name the same entity in the new world, or no entity when the entity is not in the save. Cells that the file does not name save as numbers, and an entity in them can name another entity after the load.
+
+```json
+{ "entityCells": [2], "root": { "id": 1, "name": "Hunt", "tasks": ["Chase"] } }
+```
+
+Each entry of `entityCells` is a whole number below 63, and two entities do not share a cell. The program's cooldowns take the last cells of the agent and its task memory the cells in front of them: an agent whose cells cannot hold the entities in front of both does not decide, and the log has one error that names the cells and the fix.
 
 ## Events
 
 An event is a message to one agent or to one group, for example "the alarm sounded" for every guard of a camp. An `event` transition fires when the agent gets an event of its type. Register each event name that a file uses with `GE_REGISTER_AI_EVENT` (see [Provide the names a program uses](#provide-the-names-a-program-uses)); a program that names an event no one registered is refused, and the error names the event.
 
-Game code posts an event on the main thread, while no AI system runs, for example in a game system or a command. A task posts with `AiTaskContext::PostEvent`, at most four events per step; `AiApplySystem` posts them in entity order. The file that registers the event posts with the id that the macro defines. Another file gets the id from `AiRegistry::FindEventType` at run time, after the module loads; it returns `AiRegistry::kNoId` when no loaded code registers the name.
+Game code posts an event on the main thread, outside any job, for example in a native system's `OnUpdate` or a command (see the thread rule of [Signals](#signals)). A task posts with `AiTaskContext::PostEvent`, at most four events per step; `AiApplySystem` posts them in entity order. The file that registers the event posts with the id that the macro defines. Another file gets the id from `AiRegistry::FindEventType` at run time, after the module loads; it returns `AiRegistry::kNoId` when no loaded code registers the name.
 
 ```cpp
 #include "AIECS/AiEvent.h"
@@ -185,45 +446,141 @@ AIECS::PostAiEvent(world, {.Type = kAlarmEvent, .Source = bell, .Target = camp, 
 const uint16 alarm = AIECS::AiRegistry::Get().FindEventType("Alarm");
 ```
 
-- **Who gets it**: the agent that `Target` names, or each agent whose `AiStateTree::Group` is `Target`.
+- **Who gets it**: the agent that `Target` names, or each agent whose `AiAgent::Group` is `Target`.
 - **When**: each addressed agent gets the event once, at its first step after the post, whatever its cadence. An agent that steps every AI tick gets it on the next tick; an agent with a `Cadence` of 20 gets it up to 20 ticks later. No agent gets an event on the tick of the post.
 - **How long it stays**: an event stays for the largest `Cadence` of the world's agents. An addressed agent that does not step in that time, for example an agent with no program, does not get it.
 - **Order**: an agent gets its events and its group's events in post tick order, then ordered by `Source`, then in post order.
 - **Payload**: two numbers that your game gives a meaning to. A task reads the events of its agent's step with `AiTaskContext::GetEvents`, in its `Enter` or its `Tick`.
 
+## Signals
+
+A signal is a moment that many places can mean, for example "Gate entered". The sender names no receiver: each agent of the world whose program has a row that waits for the signal gets it. Use an [event](#events) to tell one agent or one group. Use a signal when several places mean the same thing, or when the sender must not know who reacts.
+
+Your game's code gives the list of signals to `AiRegistry::SetSignals` once, when the game starts, before the first AI tick. Each signal has an id, a GUID that you make once for the signal and never change, and a name, for example `Gate entered`. Two signals cannot have one name, and upper and lower case do not make two names. A program file holds the id and not the name, so a rename changes no program. `SetSignals` refuses a list with a signal that has no id or no name, two signals with one id, or two signals with one name. It logs an error that names the signal and the fix, and keeps the signals that it had. A program file that the engine loaded before the call, and that waits for a signal, is refused at that load; the engine loads it again after the next change to the AI registrations, and `SetSignals` is such a change.
+
+```cpp
+#include "AIECS/AiRegistry.h"
+#include "AIECS/AiSignal.h"
+#include "AssetCore/GUID.h"
+
+using namespace GameEngine;
+
+// Call once when the game starts, before the first AI tick.
+void SetGameSignals()
+{
+    const AIECS::AiSignal signals[] = {{GUID("6b0d7c4e-2f1a-4c3b-9e8d-1a2b3c4d5e6f"), "Gate entered"}};
+    AIECS::AiRegistry::Get().SetSignals(signals);
+}
+```
+
+A row waits for a signal with `"on": "signal"` and the signal's id:
+
+```json
+{ "to": 3, "on": "signal", "signal": "6b0d7c4e-2f1a-4c3b-9e8d-1a2b3c4d5e6f" }
+```
+
+Game code sends a signal with one call, with the entity that sends it and two numbers that your game gives a meaning to. Get the signal's number from its name with `AiRegistry::FindSignal`, which ignores upper and lower case and returns `AiRegistry::kNoId` when the list has no signal with that name. The number holds while the game runs: do not save it.
+
+```cpp
+#include "AIECS/AiEvent.h"
+#include "AIECS/AiRegistry.h"
+
+using namespace GameEngine;
+
+// On the main thread outside any job, for example in a native system's OnUpdate or a command.
+void SendGateEntered(ECS::World& world, ECS::EntityHandle lever, uint32 wave)
+{
+    const uint16 gateEntered = AIECS::AiRegistry::Get().FindSignal("Gate entered");
+    AIECS::SendAiSignal(world, gateEntered, lever, {wave, 0});
+}
+```
+
+- **Who gets it**: each agent of the world whose program has a row that waits for the signal, in any state. An agent whose program has no such row gets nothing, and its tasks do not see the signal. A signal reaches only the agents of its own world.
+- **When**: as for an event. Each such agent gets the signal once, at its first step after the next AI tick, whatever its cadence. No agent gets a signal on the AI tick of the send. A signal stays for the largest `Cadence` of the world's agents, so a program that starts later does not get it.
+- **Order**: an agent gets its signals with its own events and its group's events, in send tick order, then ordered by the sender, then in send order. The order is the same on every run and with any number of job threads. When two signals reach one agent in one step, the row that comes first in the check order fires, and the other signal is not kept for the next step.
+- **What a task sees**: `AiTaskContext::GetEvents` gives the signal as an `AiEvent`: the signal's number in `Type`, the sender in `Source`, no `Target`, and the two numbers in `Payload`. A row cannot ask who sent a signal; a task can.
+- **Threads**: send on the main thread, outside any job: in a native system's `OnUpdate`, in a command, or in a system that asks for an exclusive update. A system that does not ask for one runs inside a job, and a send there stops at an assert in a build with asserts; `PostAiEvent` has the same rule. A task cannot send a signal: `AiTaskContext::PostEvent` refuses a signal's number.
+- **What is refused**: `SendAiSignal` refuses an event's type (post it with `PostAiEvent`), `AiRegistry::kNoId`, and a world with no AI systems, and `PostAiEvent` refuses a signal's number. Each logs the fix. A program whose row waits for a signal that the list does not hold is refused with its state and the fix, for example "Idle (state 2) waits for the signal 6b0d7c4e-2f1a-4c3b-9e8d-1a2b3c4d5e6f, which the game's signals do not hold. Add the signal to the list that AiRegistry::SetSignals takes, or change the id in the row." When `SetSignals` takes a list without a signal, the running programs that wait for it stop deciding, with an error that names the signal, and they decide again when the signal is back in the list.
+- **A save** does not keep a signal that was sent and that an agent did not get yet, as it does not keep an event. A scene load that clears the world, and the end of Play, drop the signals and the events that no agent got yet.
+- **The Scribe panel** shows a signal row as "on signal" and the signal's id, and lists the signal in the Events group. The panel does not choose a signal: change it in the program file.
+- **The trace**: a row that fires on a signal shows in the agent's trace as a transition with the trigger `event`.
+
+## Scripts
+
+A C# or native script reaches the AI entities through the `Ai` script API ([AI from scripts](../scripting/ai-from-scripts.mdx)), by names and GUIDs, with no id from the registry:
+
+- `entity.Ai.PostEvent("Alarm", bell)` posts an [event](#events) by its name to an AI entity or to the AI entities of a group.
+- `Ai.SendSignal("Gate entered", lever)` sends a [signal](#signals) by its name.
+- `entity.Ai.IsInState("Flee")` is true when a state of that name is on the active path of the AI entity, and `entity.Ai.GetActiveState()` gives the name of its deepest active state. Both read the path of its last step. A script that asks for the old name of a renamed state gets false, and the log has one warning that names the program and the name.
+- `entity.Ai.SetProgram(program)` gives the AI entity the program of a `.scribe` or `.aioptions` asset by its GUID, at the next AI tick, and loads the asset first when no program has the GUID. The null GUID clears the program.
+
+## Make a new program
+
+:::steps
+
+1. In the Assets panel, right-click a folder in the folder tree, or empty space in the file list, and choose **Create > AI Program**.
+2. The new file, `NewAIProgram.scribe`, is selected with its name ready to edit. Type the program's name and press Enter.
+3. Double-click the file to open it in the **Scribe** panel.
+
+:::
+
+A new program has one root state, with the id 1 and the name `Root`, and no tasks and no children. It compiles, and an agent that runs it does nothing. While the program has only its root state, the Scribe panel says so over the outline. There, **Add Child State** adds the first state under the root (see [Add and remove states](#add-and-remove-states)), and **Open Docs in Browser** opens this page. Add the tasks and transitions of each state in the file, as the sections above show.
+
 ## Edit a program in the Scribe panel
 
-Open a `.scribe` file from the Assets panel to show it in the **Scribe** panel. The panel shows the program as an outline:
+In the Default layout, the **Scribe** panel is a tab beside the Inspector. When your layout has no Scribe tab, choose **Window > Scribe**. Open a `.scribe` file from the Assets panel to show it in the Scribe panel. The panel shows the program as an outline:
 
-- Each state in the file's order, indented under its parent. A state with children shows how it chooses its active child: picks the first child, runs children in order, picks a random child, or picks the child by utility. A child of a `utility` state is an **Option** row and shows its option's rank and weight. Under the state: its enter condition, the considerations of its option with each input's range and curve preset, its tasks, and its transitions with the state they go to and what fires them.
+- Each state in the file's order, indented under its parent. A state with children shows how it chooses its active child: picks the first child, runs children in order, picks a random child, or picks the child with the best score. A child of a `utility` state is an **Option** row and shows its option's rank and weight. Under the state: its enter condition, the considerations of its option with each input's range, unit and curve preset, its tasks, and its transitions with the state they go to and what fires them.
 - The program's events and inputs, as two groups at the end. An event or an input that your game does not register shows a **Refused** badge in its group too.
 
-Each row is one line. In a narrow panel, a long name or range ends in an ellipsis; point to the row to read all of it.
+An input shows the caption and the unit that your game registers for it (see [Provide the names a program uses](#provide-the-names-a-program-uses)): a consideration of the input `ReadySoldiers`, registered with the caption "Soldiers ready" and the unit "count", reads "Consider Soldiers ready 0 to 6 count, linear". Point to the row to read the input's name in the code. An input with no caption shows its name.
 
-![The Scribe panel with the Guard program open: the outline of its states, a Refused badge on each of five rows, and the notice above the outline](img/ai-state-trees-scribe-panel.png)
+Each row is one line. In a narrow panel, the range shrinks first: it ends at a word with an ellipsis, and it hides when the name does not fit beside it. Then a long name ends in an ellipsis. Point to the row to read all of it.
 
-*The Guard program is refused, because no module registers its tasks, its condition or its event. Each badge marks a row with a name that is not registered.*
+![The Scribe panel with the Warlord program open: its options with their rank and weight, each consideration with the caption, range and unit of its input, a Refused badge on WallStrength in its consideration and in the Inputs group, and the notice above the outline](img/ai-state-trees-scribe-panel.png)
 
-![The Scribe panel with the Commander program open: the Utility state Commander, its options Attack and Wait with their rank and weight, and the considerations of each option with their range and curve](img/ai-state-trees-scribe-options.png)
+*The game's code registers every input of the Warlord program but WallStrength, so the rows show the captions and units that the game gives, and only the two rows of WallStrength have a badge. The notice names the input that is missing.*
 
-*The Commander program chooses between the options Attack and Wait. Each option row shows its rank and weight, and each consideration under it shows its input, its range and its curve.*
+![The Scribe panel with the Commander program open and the consideration Soldiers ready selected: its fields under the outline show the Input, the Range 0 to 6, the Curve, Remove Consideration and Add Consideration](img/ai-state-trees-scribe-options.png)
+
+*The Commander program chooses between the options Attack and Wait. The selected consideration of Attack reads the input Soldiers ready; its fields show the input under its caption and unit and the range as two values with "to" between them.*
 
 Click a row to edit it in the fields below the outline. The fields show the row's path over them, for example "Attack > Consider Morale":
 
-- On a state: its **Name**, and its **Enter if** condition. The list holds the conditions that your game registers; choose `(none)` to remove the condition.
-- On a child of a `utility` state: also its option's **Weight** and **Rank**, and **Add Consideration**, which adds a consideration that reads the first input that your game registers.
-- On a `utility` state: also its **Commitment margin**, **Minimum ticks** and **Noise margin**. Minimum ticks counts AI ticks; at the default rate of 20 ticks per second, 20 ticks are 1 second.
-- On a consideration: its **Input**, from the inputs that your game registers, its **Minimum** and **Maximum** (the input values that map to 0 and to 1 on the curve), its **Curve** preset, read only, and **Remove Consideration**. Minimum can be above Maximum: the curve then starts at the higher input value, and the row reads, for example, "9 down to 6". When Minimum and Maximum are equal, the consideration gives the start of the curve for every input value. Edit the curve in the `.scribe` file.
+- On a state: its **Name**, its **Enter if** condition, **Add Child State** and **Remove State** (see [Add and remove states](#add-and-remove-states)). The Enter if list holds the conditions that your game registers; choose `(none)` to remove the condition.
+- On a child of a `utility` state: also its option's **Weight** and **Rank**, and **Add Consideration**, which adds a consideration that reads the first input that your game registers and selects its row. While your game registers no input, Add Consideration is off, and a line under it says why.
+- On a `utility` state: also its **Commitment margin**, **Hold time (ticks)** and **Noise margin**. Hold time is the number of AI ticks that the active option holds against a challenger of the same rank; at the default rate of 20 ticks per second, 20 ticks are 1 second.
+- On a consideration: its **Input**, from the inputs that your game registers, with the caption and unit of each, its **Range**, two values with "to" between them (the input values at the start and the end of the curve), its **Curve** preset, read only, **Remove Consideration**, and **Add Consideration** in the same place as on the option, so a second click adds one more consideration. The first value can be above the second, to score high when the input is low: the row then reads, for example, "9 down to 6". When the two values are equal, the consideration gives the start of the curve for every input value. Edit the curve in the `.scribe` file.
 - On an event transition: its **Event**. The list holds the event types that your game registers.
 
-Drag a number field to change its value, or click it to type a value. While you drag, the outline shows the new value. Each edit is one undo step, and a drag is one edit: undo puts back the value from before the drag. An edit that leaves the value as it was, such as a typed text that is not a number, adds no undo step. **Unsaved changes** shows until you click **Save**. Save rewrites the file in the standard format. The asset then loads the new program, and the running agents move to it (see the next section).
+Drag a number field to change its value, or click it to type a value. While you drag, the outline shows the new value. After Enter, the field keeps the focus; after Tab, the next field gets it, also when the edit changed the value. Each edit is one undo step, and a drag is one edit: undo puts back the value from before the drag. An edit that leaves the value as it was, such as a typed text that is not a number, adds no undo step. **Unsaved changes** shows until you click **Save**. Save rewrites the file in the standard format. The asset then loads the new program, and the running agents move to it (see the next section).
 
-After each edit, the panel compiles the program and checks its task, condition, event and input names against the names that your game registers. Each name that is not registered shows a **Refused** badge on its row; an input that is not registered shows it on the row of its consideration. When a `utility` state has more children than options, the badge shows on the first child with no option. A state name that more than one state uses shows the badge on the row of each of those states. When the program does not compile, the badge of the compile refusal and the badges of the names show at the same time, so you see each row that needs a fix. The notice above the outline lists the kinds of names that are not registered, then each name once in the same order, with the count of rows that use them, for example "1 condition, 1 event and 1 task are not registered: SeesEnemy, Alarm, Walk (4 rows)". In a panel narrower than 480 pixels, the notice gives only the count of rows; point to it to read the names. Point to a badge to read its refusal, or click a refused row to read its refusal over its fields. A refusal names its row and gives the fix in the panel first, for example "Choose a registered input in Input", then the fix in your game's code. When your game registers a missing name, its refusal clears. A Save of a refused program asks you to confirm, because the running agents keep their program until the file compiles. An open of another file while the program has unsaved changes asks you to save them, discard them or cancel the open. If the program is refused, its Save asks you to confirm too.
+After each edit, the panel compiles the program and checks its task, condition, event and input names against the names that your game registers. Each name that is not registered shows a **Refused** badge on its row; an input that is not registered shows it on the row of its consideration. When a `utility` state has more children than options, the badge shows on the first child with no option. A state name that more than one state uses shows the badge on the row of each of those states. When the program does not compile, the badge of the compile refusal and the badges of the names show at the same time, so you see each row that needs a fix. The notice above the outline lists the kinds of names that are not registered, then each name once in the same order, for example "1 condition, 1 event and 1 task are not registered: SeesEnemy, Alarm, Walk." In a panel narrower than 480 pixels, the notice gives only the count of rows with a badge; point to it to read the names. Point to a badge or a refused row to read its refusal, or click a refused row, also a row of the Events or Inputs group, to read its refusal under the row's path over its fields. A refusal gives the fix in the panel first, for example "Choose another input in Input", then the fix in your game's code. When your game registers a missing name, its refusal clears. A Save of a refused program asks you to confirm, because the running agents keep their program until the file compiles. An open of another file while the program has unsaved changes asks you to save them, discard them or cancel the open. If the program is refused, its Save asks you to confirm too.
+
+### Add and remove states
+
+- **Add Child State** adds a state as the last child of the selected state, after the states under it. The new state has the name "New State" ("New State 2", "New State 3" and on when a state has that name) and an `id` that no state uses and no transition goes to. The panel selects it and opens its **Name** for editing: type the name and press Enter. A child of a `utility` state gets an option of weight 1 with no considerations. A state at the eighth level cannot have a child, because a program can be 8 levels deep: there, Add Child State is off, and a line under it says why.
+- **Remove State** removes the selected state and all the states under it, with no prompt. A child of a `utility` state removes its option and the option's considerations too. A transition of another state to a removed state keeps its row, which reads "To a missing state", and shows a **Refused** badge: undo the removal, or set the transition's target in the `.scribe` file. The file does not keep the name of a removed state, so the row cannot name it. In a narrow panel, such a row keeps the start of its trigger ("after 50…") and cuts the words "a missing state" first. The root state stays: Remove State is off on it. After a removal, the panel selects the next state under the same parent, else the state before it, else the parent, and a line over the fields names the removed state, the number of states under it and the key of Undo, until you select a row, make the next edit, undo or save. The line does not move the rows of the outline.
+- Click a row, then press **Delete** to remove the selected state. A Delete in a field of the details stays in the field and removes no state. To use another key, change **Keyboard Shortcuts > Scribe > Remove State** in the settings.
+- Each add and each remove is one undo step. Undo puts back the removed states with their ids, so their transitions are accepted again. The selection stays on its state when an undo or a redo moves the state in the outline.
 
 ## Reload a running program
 
-When you save a `.scribe` file of a program from `LoadStateTree`, the next AI tick of each world moves the running agents of that world to the new program. An agent keeps each state of its path whose `id` is in the new file under the same parent. The states below exit, and their tasks exit with `Reloaded`. A kept state whose task list changed stops its tasks with `Reloaded` and starts the new ones. The agent's cooldowns end, so each state with a cooldown is ready again. A file that does not compile logs one error, and the agents keep the program they run. Agents with a utility program do not reload.
+When you save a `.scribe` file of a program from `LoadStateTree`, or of a program that a scene names, the next AI tick of each world moves the running agents of that world to the new program. An agent keeps each state of its path whose `id` is in the new file under the same parent. The states below exit, and their tasks exit with `Reloaded`. A kept state whose task list changed stops its tasks with `Reloaded` and starts the new ones. The agent's cooldowns end, so each state with a cooldown is ready again. A file that does not compile logs one error, and the agents keep the program they run. A reload checks the entity parameters again: an agent that gives no entity for a parameter that an item of the new file reads stops with the error of [Entity parameters](#entity-parameters). A saved option-set file reaches its agents at the next AI tick too (see [AI option sets](./ai-option-sets.mdx#reload-a-running-program)).
+
+A state that runs another file ([Run a program inside a state](#run-a-program-inside-a-state)) follows that file too:
+
+| Saved file | What compiles again | What an agent in a state of the run file sees |
+|---|---|---|
+| The run file | Each program that runs it, and the program of the file itself, at the next AI tick. | It keeps each state of the run file that the new file has under the same parent. A removed state and the states below it exit with `Reloaded`. |
+| The outer file | The outer program. | It keeps the states of the run file when the run state keeps its `id` and its file. When the run state names another file, the states of the old file exit with `Reloaded`, and the root of the new file is entered. |
+| A file that the engine refuses | Nothing: the agents keep the program that they run, and one error names the outer file, the run file and the fix. | No change. |
+
+Two limits follow from the rule of each argument and from the ids of the run file's states:
+
+- A save that changes only the `parameters` of a run state keeps the tasks of the run file running: from the next tick, a running task reads the entity of the new parameter.
+- The id of a state of a run file is made from the current GUID of the file. After the asset database moves the file to another GUID (two assets merged into one), a saved path loads into the states above the run state, and the states of the run file are entered again, one time.
 
 ## Exit reasons
 
-Each task gets its `Exit` function with a reason (`AiTaskExitReason`) when it stops: `Completed` (its tick returned Succeeded), `Failed` (its tick returned Failed), `Preempted` (a transition, a modifier, a utility choice, the join of its state, a program change or a restart stopped it), or `Reloaded` (a reload removed its state or changed its state's tasks).
+Each task gets its `Exit` function with a reason (`AiTaskExitReason`) when it stops: `Completed` (its tick returned Succeeded), `Failed` (its tick returned Failed), `Preempted` (a transition, a modifier, a utility choice, the join of its state, a program change or a restart stopped it), or `Reloaded` (a reload removed its state or changed its state's tasks, or changed the task of its option). A C# task gets the same reasons in its `Exit`, with two differences in its calls ([When the engine calls the methods](../scripting/ai-names-in-csharp.mdx#when-the-engine-calls-the-methods)).

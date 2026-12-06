@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <span>
+#include <string_view>
 
 namespace GameEngine::ECS
 {
@@ -17,6 +18,10 @@ namespace GameEngine::Editor
 {
 
 class EditorChangeNotifications;
+
+// The name the Hierarchy's Create > Empty gives a new entity. A terrain preset renames an entity
+// that still has it.
+inline constexpr std::string_view kEmptyEntityName = "Empty Entity";
 
 struct EmptyParentResult
 {

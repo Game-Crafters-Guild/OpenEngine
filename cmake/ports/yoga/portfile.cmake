@@ -24,6 +24,11 @@
 #          rules otherwise return a size clamped against the previous owner, so
 #          a label with min-width: 37% kept 37% of a wide row after the row
 #          narrowed (#3765).
+#   0005 — computes and caches the baseline child's Top offset during measure
+#          passes (performLayout == false) without mutating child layout
+#          positions. calculateBaseline otherwise reads 0 or stale Top values
+#          inside nested baseline groups and padded wrappers, inflating a
+#          measured baseline row's cross size (#7688).
 #
 # The source download (REF/SHA512) is identical to upstream; only PATCHES
 # differs. When upstream vcpkg bumps the yoga version, resync this portfile and
@@ -44,6 +49,7 @@ vcpkg_from_github(
         0002-keep-std-rtti-identity.patch
         0003-scope-public-include-root.patch
         0004-key-measure-cache-by-owner-size.patch
+        0005-compute-baseline-child-top-during-measure.patch
 )
 
 vcpkg_cmake_configure(

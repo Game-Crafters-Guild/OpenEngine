@@ -1,0 +1,12 @@
+[prefab version=1]
+
+[entity id="root"]
+Name.value = "Post"
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Ocean/rock.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (0.4, 4, 0.4)

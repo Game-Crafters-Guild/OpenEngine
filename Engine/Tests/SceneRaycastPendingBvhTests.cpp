@@ -1,8 +1,8 @@
-// A ray never builds a large mesh's BVH on the calling thread. The first ray starts a job and
+// By default a ray never builds a large mesh's BVH on the calling thread. The first ray starts a job and
 // answers with no hit and the result marked pending, or with the mesh's bounds, marked pending,
 // when the bounds fallback is on; once the job publishes, rays hit triangles, and the published
 // BVH is the one a synchronous build makes. An invalidated build never publishes. A shadows-only
-// mesh draws in no color pass, so no ray hits it.
+// mesh draws in no color pass, so no ray hits it. With WaitForMeshBvh the first ray gets the BVH and hits.
 
 #include "JobSystem/WorkStealingThreadPool.h"
 
@@ -56,19 +56,19 @@ TEST_F(SceneRaycastPendingBvhTests, TheFirstLookupIsPendingAtOnceAndPublishesThe
 
 TEST_F(SceneRaycastPendingBvhTests, APickAnswersWithTheBoundsUntilTheBvhIsPublishedThenHitsTheSurface)
 {
-    const Ray3D ray = DownAt(3.1f, -2.7f);
+    const WorldRay ray = WorldRayDownAt(3.1f, -2.7f);
     PickOptions options = RestrictedToGrid();
     options.IncludeBoundsFallback = true;
     const auto whilePending = RaycastScene(ray, m_World, options);
     ASSERT_TRUE(whilePending.Hit);
     EXPECT_EQ(whilePending.Best.Kind, PickableKind::Bounds);
-    EXPECT_NEAR(whilePending.Best.Point.y, 0.5f, 1e-4f) << "not on the top of the bounds";
+    EXPECT_NEAR(whilePending.Best.Point.Y, 0.5f, 1e-4f) << "not on the top of the bounds";
 
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
     const auto published = RaycastScene(ray, m_World, options);
     ASSERT_TRUE(published.Hit);
     EXPECT_EQ(published.Best.Kind, PickableKind::Mesh);
-    EXPECT_NEAR(published.Best.Point.y, SurfaceHeight(3.1f, -2.7f), 0.01f);
+    EXPECT_NEAR(published.Best.Point.Y, SurfaceHeight(3.1f, -2.7f), 0.01f);
 }
 
 // A renderer with no CPU mesh data has always answered with its bounds; that answer is final.
@@ -84,7 +84,7 @@ TEST_F(SceneRaycastPendingBvhTests, ABoundsHitForAMeshWithoutCpuDataIsNotPending
     options.RestrictToEntity = runtime;
     options.IncludeBoundsFallback = true;
 
-    const auto pick = RaycastScene(DownAt(0.1f, 0.1f), m_World, options);
+    const auto pick = RaycastScene(WorldRayDownAt(0.1f, 0.1f), m_World, options);
     ASSERT_TRUE(pick.Hit);
     EXPECT_EQ(pick.Best.Kind, PickableKind::Bounds);
     EXPECT_FALSE(pick.Best.MeshBvhPending);
@@ -126,7 +126,7 @@ TEST_F(SceneRaycastPendingBvhTests, AMissAgainstAReadyBvhIsTheAnswer)
         vertex.Position[0] += 100.0f;
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, aside), nullptr);
 
-    const auto pick = RaycastScene(DownAt(3.1f, -2.7f), m_World, RestrictedToGrid());
+    const auto pick = RaycastScene(WorldRayDownAt(3.1f, -2.7f), m_World, RestrictedToGrid());
     EXPECT_FALSE(pick.Hit) << "the pick tested the mesh triangle by triangle after its BVH missed";
 }
 
@@ -173,13 +173,13 @@ TEST_F(SceneRaycastPendingBvhTests, AWaitingLookupBuildsAQueuedBuildItselfInstea
 TEST_F(SceneRaycastPendingBvhTests, AShadowsOnlyMeshIsNotHit)
 {
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
-    ASSERT_TRUE(RaycastScene(DownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit) << "the control pick";
+    ASSERT_TRUE(RaycastScene(WorldRayDownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit) << "the control pick";
     m_World.GetComponentForWrite<Components::MeshRenderer>(m_Entity)->shadowCasting =
         Components::ShadowCasting::ShadowsOnly;
-    EXPECT_FALSE(RaycastScene(DownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit);
-    EXPECT_FALSE(RaycastScene(DownAt(1.0f, 1.0f), m_World, RestrictedToGrid()).Hit);
+    EXPECT_FALSE(RaycastScene(WorldRayDownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit);
+    EXPECT_FALSE(RaycastScene(WorldRayDownAt(1.0f, 1.0f), m_World, RestrictedToGrid()).Hit);
     std::vector<GameEngine::Scene::PickHit> hits;
-    RaycastSceneAll(DownAt(1.0f, 1.0f), m_World, hits, PickOptions{});
+    RaycastSceneAll(WorldRayDownAt(1.0f, 1.0f), m_World, hits, PickOptions{});
     EXPECT_TRUE(hits.empty());
 }
 
@@ -190,7 +190,7 @@ TEST_F(SceneRaycastPendingBvhTests, WithoutTheBoundsFallbackAPendingMeshIsNoHitM
     PickOptions options;
     options.IncludeBoundsFallback = false;
     options.IncludeTerrain = false;
-    const Ray3D ray = DownAt(3.1f, -2.7f);
+    const WorldRay ray = WorldRayDownAt(3.1f, -2.7f);
     const auto whilePending = RaycastScene(ray, m_World, options);
     EXPECT_FALSE(whilePending.Hit) << "the pending mesh answered without its triangles";
     EXPECT_TRUE(whilePending.MeshBvhPending) << "the miss does not say the mesh is pending";
@@ -200,7 +200,7 @@ TEST_F(SceneRaycastPendingBvhTests, WithoutTheBoundsFallbackAPendingMeshIsNoHitM
     ASSERT_TRUE(published.Hit);
     EXPECT_FALSE(published.MeshBvhPending);
     EXPECT_EQ(published.Best.Kind, PickableKind::Mesh);
-    EXPECT_NEAR(published.Best.Point.y, SurfaceHeight(3.1f, -2.7f), 0.01f);
+    EXPECT_NEAR(published.Best.Point.Y, SurfaceHeight(3.1f, -2.7f), 0.01f);
 }
 
 // RaycastSceneAll returns true while a mesh on the ray is pending, so a caller that walks the
@@ -210,7 +210,7 @@ TEST_F(SceneRaycastPendingBvhTests, RaycastSceneAllReturnsPendingWithNoHitUntilT
     PickOptions options;
     options.IncludeBoundsFallback = false;
     options.IncludeTerrain = false;
-    const Ray3D ray = DownAt(3.1f, -2.7f);
+    const WorldRay ray = WorldRayDownAt(3.1f, -2.7f);
     std::vector<GameEngine::Scene::PickHit> hits;
     EXPECT_TRUE(RaycastSceneAll(ray, m_World, hits, options)) << "the call does not say the mesh is pending";
     EXPECT_TRUE(hits.empty()) << "the pending mesh answered without its triangles";
@@ -219,5 +219,26 @@ TEST_F(SceneRaycastPendingBvhTests, RaycastSceneAllReturnsPendingWithNoHitUntilT
     EXPECT_FALSE(RaycastSceneAll(ray, m_World, hits, options));
     ASSERT_EQ(hits.size(), 1u);
     EXPECT_EQ(hits[0].Kind, PickableKind::Mesh);
-    EXPECT_NEAR(hits[0].Point.y, SurfaceHeight(3.1f, -2.7f), 0.01f);
+    EXPECT_NEAR(hits[0].Point.Y, SurfaceHeight(3.1f, -2.7f), 0.01f);
+}
+
+// With WaitForMeshBvh the first ray gets the picking data itself, so both calls hit the surface at once
+// and nothing is pending.
+TEST_F(SceneRaycastPendingBvhTests, WithWaitForMeshBvhTheFirstRayHitsTheSurface)
+{
+    PickOptions options;
+    options.WaitForMeshBvh = true;
+    options.IncludeTerrain = false;
+    const WorldRay ray = WorldRayDownAt(3.1f, -2.7f);
+    const auto first = RaycastScene(ray, m_World, options);
+    ASSERT_TRUE(first.Hit) << "the first ray passed through the mesh";
+    EXPECT_FALSE(first.MeshBvhPending);
+    EXPECT_EQ(first.Best.Kind, PickableKind::Mesh);
+    EXPECT_NEAR(first.Best.Point.Y, SurfaceHeight(3.1f, -2.7f), 0.01f);
+
+    MeshBvhCache::Instance().InvalidateAsset(m_Guid);
+    std::vector<GameEngine::Scene::PickHit> hits;
+    EXPECT_FALSE(RaycastSceneAll(ray, m_World, hits, options)) << "the first ray after a reload is pending";
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].Kind, PickableKind::Mesh);
 }

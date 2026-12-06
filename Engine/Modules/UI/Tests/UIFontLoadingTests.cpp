@@ -3,9 +3,11 @@
 // and that async completion installs a FontAtlas and becomes visible to style resolution.
 
 #include "RobotoTestFont.h"
+#include "TestTempDir.h"
 #include "UIRgTestHarness.h"
 
 #include "Rendering/Core/Device.h"
+#include "Types/FlatMap.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/Parsers/XMLParser.h"
 #include "UI/Registration/ElementRegistration.h"
@@ -18,7 +20,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -43,11 +44,11 @@ static std::vector<uint8_t> LoadRobotoMonoBytes()
 
 TEST(UIFontLoadingTests, RequestsFamilyOnceAndAppliesOnCompletion)
 {
-    auto* dev = SharedHeadlessDevice();
-    if (!dev)
+    auto* device = SharedHeadlessDevice();
+    if (!device)
         GTEST_SKIP() << "Device init failed";
 
-    UiRgHarness rg(dev);
+    UiRgHarness harness(device);
     UIRegistration::RegisterBuiltInControls();
 
     // Minimal layout with a label so geometry generation attempts to resolve font-family.
@@ -58,15 +59,15 @@ TEST(UIFontLoadingTests, RequestsFamilyOnceAndAppliesOnCompletion)
     std::unique_ptr<UIElement> root;
     ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
 
-    UIManager ui(dev);
+    UIManager ui(device);
     ui.SetRoot(std::move(root));
 
     // Style: explicitly request Roboto so the family resolver is exercised.
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto cssPath = tmpDir / "ui_font_loading_resolver_test.css";
+    const TestUtils::ScopedTempDir cssDirectory(TestUtils::MakeUniqueTempDirectory("ui_font_loading_resolver"));
+    const std::filesystem::path cssPath = cssDirectory.Path() / "style.css";
     {
-        std::ofstream f(cssPath);
-        f << R"(
+        std::ofstream cssFile(cssPath);
+        cssFile << R"(
 #root { display: flex; width: 200px; height: 60px; }
 #lbl { font-size: 14px; font-family: "Roboto", sans-serif; }
 )";
@@ -74,8 +75,8 @@ TEST(UIFontLoadingTests, RequestsFamilyOnceAndAppliesOnCompletion)
     ASSERT_TRUE(ui.AttachStyleFromFile(cssPath.string()));
 
     int calls = 0;
-    std::unordered_map<std::string, int> callsByFamily;
-    std::mutex mu;
+    FlatMap<std::string, int> callsByFamily;
+    std::mutex callsMutex;
     UIManager::FontResolveCallback pending;
     std::string pendingFamily;
 
@@ -86,8 +87,8 @@ TEST(UIFontLoadingTests, RequestsFamilyOnceAndAppliesOnCompletion)
                            UIManager::FontResolveCallback onReady)
                        {
                            ++calls;
-                           std::lock_guard<std::mutex> lk(mu);
-                           ++callsByFamily[family];
+                           std::lock_guard<std::mutex> lock(callsMutex);
+                           ++callsByFamily.GetOrInsert(family);
                            pending = std::move(onReady);
                            pendingFamily = family;
                        });
@@ -98,18 +99,18 @@ TEST(UIFontLoadingTests, RequestsFamilyOnceAndAppliesOnCompletion)
 
     // Second update (still in-flight) must not request any family again.
     ui.Update(0.0f, /*interactive=*/true);
-    for (const auto& kv : callsByFamily)
+    for (const auto& entry : callsByFamily)
     {
-        EXPECT_EQ(kv.second, 1) << "Family '" << kv.first << "' was requested more than once";
+        EXPECT_EQ(entry.second, 1) << "Family '" << entry.first << "' was requested more than once";
     }
 
     // While the font is still unresolved, layout must not collapse to 0 height.
     // This prevents overlap/stacking during async font resolution.
-    UIElement* rootEl = ui.GetRootElement();
-    ASSERT_NE(rootEl, nullptr);
-    UIElement* lblEl = rootEl->FindById("lbl"_sid);
-    ASSERT_NE(lblEl, nullptr);
-    EXPECT_GT(lblEl->GetLayoutHeight(), 0.0f);
+    UIElement* rootElement = ui.GetRootElement();
+    ASSERT_NE(rootElement, nullptr);
+    UIElement* labelElement = rootElement->FindById("lbl"_sid);
+    ASSERT_NE(labelElement, nullptr);
+    EXPECT_GT(labelElement->GetLayoutHeight(), 0.0f);
 
     // Complete the request with real font bytes. A missing staged font is a
     // broken build, not a capability this machine lacks, so it FAILS: skipping
@@ -119,17 +120,17 @@ TEST(UIFontLoadingTests, RequestsFamilyOnceAndAppliesOnCompletion)
         << "staged Roboto-Regular.ttf not found at " << UITesting::StagedFontPath("Roboto-Regular.ttf")
         << " — the build did not stage it beside the test executable";
 
-    UIManager::FontResolveCallback cb;
+    UIManager::FontResolveCallback completion;
     {
-        std::lock_guard<std::mutex> lk(mu);
-        cb = std::move(pending);
+        std::lock_guard<std::mutex> lock(callsMutex);
+        completion = std::move(pending);
     }
-    ASSERT_TRUE((bool)cb);
+    ASSERT_TRUE((bool)completion);
 
-    UIManager::FontResolveResult res{};
-    res.Bytes = std::move(robotoBytes);
-    res.DebugName = "UIFontLoadingTests.Roboto-Regular";
-    cb(std::move(res));
+    UIManager::FontResolveResult result{};
+    result.Bytes = std::move(robotoBytes);
+    result.DebugName = "UIFontLoadingTests.Roboto-Regular";
+    completion(std::move(result));
 
     // The completion is marshaled via the UI dispatcher; drain and update so the atlas is installed.
     ui.DrainDeferredActionsOnce();
@@ -142,11 +143,11 @@ TEST(UIFontLoadingTests, RequestsFamilyOnceAndAppliesOnCompletion)
 
 TEST(UIFontLoadingTests, PassesWeightAndStyleToResolver)
 {
-    auto* dev = SharedHeadlessDevice();
-    if (!dev)
+    auto* device = SharedHeadlessDevice();
+    if (!device)
         GTEST_SKIP() << "Device init failed";
 
-    UiRgHarness rg(dev);
+    UiRgHarness harness(device);
     UIRegistration::RegisterBuiltInControls();
 
     const std::string xml = R"(<uielement id='root'>
@@ -156,14 +157,14 @@ TEST(UIFontLoadingTests, PassesWeightAndStyleToResolver)
     std::unique_ptr<UIElement> root;
     ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
 
-    UIManager ui(dev);
+    UIManager ui(device);
     ui.SetRoot(std::move(root));
 
-    const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto cssPath = tmpDir / "ui_font_loading_weight_style_test.css";
+    const TestUtils::ScopedTempDir cssDirectory(TestUtils::MakeUniqueTempDirectory("ui_font_loading_weight_style"));
+    const std::filesystem::path cssPath = cssDirectory.Path() / "style.css";
     {
-        std::ofstream f(cssPath);
-        f << R"(
+        std::ofstream cssFile(cssPath);
+        cssFile << R"(
 #root { display: flex; width: 200px; height: 60px; }
 #lbl { font-size: 14px; font-family: "Roboto"; font-weight: 700; font-style: italic; }
 )";
@@ -199,19 +200,19 @@ TEST(UIFontLoadingTests, PassesWeightAndStyleToResolver)
         << " — the build did not stage it beside the test executable";
 
     ASSERT_TRUE((bool)pending);
-    UIManager::FontResolveResult res{};
-    res.Bytes = std::move(robotoBytes);
-    res.DebugName = "UIFontLoadingTests.Roboto-Regular";
-    pending(std::move(res));
+    UIManager::FontResolveResult result{};
+    result.Bytes = std::move(robotoBytes);
+    result.DebugName = "UIFontLoadingTests.Roboto-Regular";
+    pending(std::move(result));
 
     ui.DrainDeferredActionsOnce();
     ui.Update(0.0f, /*interactive=*/true);
 
-    ResolvedStyle rst{};
-    rst.Visual.FontFamily = std::make_shared<const std::vector<std::string>>(std::vector<std::string>{"Roboto"});
-    rst.Visual.FontWeight = 700;
-    rst.Visual.FontStyle = FontStyle::Italic;
-    EXPECT_NE(ui.ResolveFontForStyle(rst), nullptr);
+    ResolvedStyle boldItalicStyle{};
+    boldItalicStyle.Visual.FontFamily = std::make_shared<const std::vector<std::string>>(std::vector<std::string>{"Roboto"});
+    boldItalicStyle.Visual.FontWeight = 700;
+    boldItalicStyle.Visual.FontStyle = FontStyle::Italic;
+    EXPECT_NE(ui.ResolveFontForStyle(boldItalicStyle), nullptr);
 }
 
 TEST(UIFontLoadingTests, PendingFamilyUsesExplicitDefaultInsteadOfArbitraryLoadedAtlas)
@@ -270,6 +271,69 @@ TEST(UIFontLoadingTests, PendingFamilyUsesExplicitDefaultInsteadOfArbitraryLoade
 
     EXPECT_EQ(ui.ResolveFontForStyle(style), defaultAtlas);
     EXPECT_TRUE((bool)pendingRoboto);
+}
+
+TEST(UIFontLoadingTests, LateCompletionOfCancelledRequestKeepsTheReplacementRequest)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "Device init failed";
+
+    UIManager ui(device);
+
+    UIManager::FontResolveCallback cancelled;
+    ui.SetFontResolver([&cancelled](const std::string&, int, FontStyle, FontVariant,
+                                    UIManager::FontResolveCallback onReady) { cancelled = std::move(onReady); });
+    ui.RequestFontFamily("Roboto");
+    ASSERT_TRUE(static_cast<bool>(cancelled));
+
+    // A new resolver cancels the pending request; the next request for the family is the replacement.
+    int replacementCalls = 0;
+    UIManager::FontResolveCallback replacement;
+    ui.SetFontResolver([&replacementCalls, &replacement](const std::string&, int, FontStyle, FontVariant,
+                                                         UIManager::FontResolveCallback onReady)
+                       {
+                           ++replacementCalls;
+                           replacement = std::move(onReady);
+                       });
+    ui.RequestFontFamily("Roboto");
+    ASSERT_EQ(replacementCalls, 1);
+
+    cancelled(UIManager::FontResolveResult{});
+    ui.DrainDeferredActionsOnce();
+    ui.RequestFontFamily("Roboto");
+    EXPECT_EQ(replacementCalls, 1) << "the late completion of the cancelled request cleared the replacement request";
+
+    auto robotoBytes = LoadRobotoBytes();
+    ASSERT_FALSE(robotoBytes.empty())
+        << "staged Roboto-Regular.ttf not found at " << UITesting::StagedFontPath("Roboto-Regular.ttf")
+        << " — the build did not stage it beside the test executable";
+    ASSERT_TRUE(static_cast<bool>(replacement));
+    UIManager::FontResolveResult resolved{};
+    resolved.Bytes = std::move(robotoBytes);
+    replacement(std::move(resolved));
+    ui.DrainDeferredActionsOnce();
+
+    ResolvedStyle style{};
+    style.Visual.FontFamily = std::make_shared<const std::vector<std::string>>(std::vector<std::string>{"Roboto"});
+    EXPECT_NE(ui.ResolveFontForStyle(style), nullptr);
+}
+
+TEST(UIFontLoadingTests, FamilyNamesThatDifferInQuotesCaseOrSpacingShareOneRequest)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "Device init failed";
+
+    UIManager ui(device);
+    int resolverCalls = 0;
+    ui.SetFontResolver([&resolverCalls](const std::string&, int, FontStyle, FontVariant,
+                                        UIManager::FontResolveCallback) { ++resolverCalls; });
+
+    ui.RequestFontFamily("Roboto  Mono");
+    ui.RequestFontFamily("  'roboto mono'  ");
+    ui.RequestFontFamily("\"ROBOTO\tMONO\"");
+    EXPECT_EQ(resolverCalls, 1) << "the three names make one font family key";
 }
 
 namespace

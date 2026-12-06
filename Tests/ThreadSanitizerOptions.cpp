@@ -1,4 +1,4 @@
-// cmake/ThreadSanitizerOptions.cmake compiles this file into every test executable of a
+// The root CMakeLists.txt compiles this file into every test executable of a
 // ThreadSanitizer tree. The runtime reads TSAN_OPTIONS after these defaults, so a value set there wins.
 
 // On macOS the runtime ignores the accesses of interceptors (memcpy, memset) and of uninstrumented

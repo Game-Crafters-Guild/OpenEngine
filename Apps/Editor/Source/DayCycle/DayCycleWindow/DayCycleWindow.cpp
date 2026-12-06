@@ -8,7 +8,6 @@
 #include "DayCycle/DayCycleProfile/DayCycleProfileControls.h"
 #include "DayCycle/DayCycleScrub.h"
 #include "DayCycle/DayCycleShippedProfiles.h"
-#include "DayCycle/DayCycleSunNow.h"
 #include "DayCycle/DayCycleTrackRows.h"
 #include "DayCycle/DayCycleUi.h"
 #include "DayCycle/DayCycleWorkingCopy.h"

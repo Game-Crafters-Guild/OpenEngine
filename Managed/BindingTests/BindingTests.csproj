@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- The generated C# bindings against the real GameEngine.Native, in-process: the CTest entry
-       ManagedBindingTests stages the engine's own GameEngine.Native and Engine beside this output,
-       and the first call starts a standalone engine. -->
+  <!-- The generated C# bindings against the real GameEngine.Native, in-process. BuildManagedBindingTests
+       copies this output into the build tree beside GameEngine.Native, Engine and BindingTestScene.
+       The CTest entry ManagedBindingTests runs it there, and the first call starts a standalone engine. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <IsPackable>false</IsPackable>
@@ -9,6 +9,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- An undocumented public member is an error (.editorconfig), except in the fixture mirrors. -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- BuildManagedBindingTests copies all of this folder into the build tree. Only this project writes
+         to it, so the copy takes no file that another build put into bin\<Configuration>. -->
+    <OutputPath>bin\Tests\$(Configuration)\</OutputPath>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="NUnit" Version="4.1.0" />
@@ -17,6 +20,12 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Scripting.Bindings\GameEngine.Scripting.Bindings.csproj" />
+    <!-- The hand-written script API (TimelineApi) against the same engine. -->
+    <ProjectReference Include="..\Scripting.ABI\GameEngine.Scripting.ABI.csproj" />
+    <!-- The generator of a game's script build, so that an [AiInput] class of the tests registers through the code that
+         it generates. -->
+    <ProjectReference Include="..\SourceGenerators\EntitySystemGenerator\EntitySystemGenerator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <ItemGroup>
     <!-- The component mirrors the scanner generates from its fixture, compiled against the types the

@@ -2,9 +2,10 @@
 
 #include "EditorChangeNotifications.h"
 
+#include "Components/HierarchyQueries.h"
 #include "ECS/ECS.h"
 #include "Scene/PrefabAuthoring.h"
-#include "Types/FlatMap.h"
+#include "Types/Types.h"
 
 #include <functional>
 #include <memory>
@@ -40,7 +41,7 @@ struct DescribedPrefabInstance
 
   private:
     friend class PrefabInstanceDescriptions;
-    FlatMap<uint32, uint32> m_IndexOf; // entity id -> its index in Entities
+    FastHashMap<ECS::EntityHandle, uint32, ECS::EntityHandleHash> m_IndexOf; // entity -> its index in Entities
 };
 
 /// The descriptions of the prefab instances of one world, which the Hierarchy rows, the Inspector's
@@ -80,16 +81,10 @@ class PrefabInstanceDescriptions final
                                    const EditorChangeNotifications::ComponentChangedEvent& change, ECS::EntityHandle root);
     void OnWorldStructureChanged(const EditorChangeNotifications::WorldStructureChangedEvent& change);
 
-    uint64 m_WorldId = 0;
-    uint64 m_Epoch = 0;
-    struct Entry
-    {
-        ECS::EntityHandle Root;
-        // Null for an instance whose prefab is not resident.
-        std::unique_ptr<DescribedPrefabInstance> Description;
-    };
-
-    FlatMap<uint32, Entry> m_Instances; // root id -> its entry
+    ECS::EntityHandleRun m_WorldRun;
+    // Root -> its description; null for an instance whose prefab is not resident.
+    FastHashMap<ECS::EntityHandle, std::unique_ptr<DescribedPrefabInstance>, ECS::EntityHandleHash> m_Instances;
+    Components::ParentRelationIndex m_ParentIndex;
     std::vector<Scene::PrefabInstanceEntity> m_Scratch;
     // The GetChannelId of each tracked channel. An id is never given to a second channel.
     std::vector<uint64> m_TrackedChannels;

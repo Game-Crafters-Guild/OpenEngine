@@ -30,12 +30,14 @@ if(EMSCRIPTEN)
         Source/WebMain.cpp
         Source/WebDistLoader.cpp
         Source/WebDistLoader.h
-        Source/WebPackReader.cpp
-        Source/WebPackReader.h
         Source/PlayerApplication.cpp
         Source/PlayerApplication.h
         Source/PlayerStartupReadiness.cpp
         Source/PlayerStartupReadiness.h
+        Source/PlayerTextureList.cpp
+        Source/PlayerTextureList.h
+        Source/PlayerTextureListSettle.cpp
+        Source/PlayerTextureListSettle.h
     )
     target_include_directories(WebPlayer PRIVATE Source)
     target_compile_features(WebPlayer PRIVATE cxx_std_20)
@@ -135,7 +137,7 @@ ge_register_application_directory(Player)
 # First-party packages (Packages/eztree, ...) staged next to Player.exe
 # for dev runs; packaged games ship them via the build pipeline instead (the
 # macOS template scrub below leaves this copy out of every game bundle).
-ge_stage_packages(Player)
+ge_stage_packages(Player KINDS runtime)
 
 # Everything the Player stages apart from code (Assets/, ThirdPartyNotices/) goes
 # in its staged content directory: beside the executable, or Contents/Resources
@@ -178,6 +180,11 @@ add_custom_command(TARGET Player POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
             "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Ocean"
             "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Ocean"
+    # The shared water shading the ocean sources include.
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Water"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Water"
+            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Water"
     # CBT terrain shader sources + both compiled compute kernel arms, the same
     # set the Editor stages (Apps/Editor/CMakeLists.txt). The sources #include
     # their siblings, so the whole directory ships. Three runtime consumers
@@ -462,7 +469,7 @@ if(APPLE)
     # shared override cache vars as the Editor (empty = auto-detect SDK/Homebrew).
     option(GE_STAGE_MOLTENVK_IN_PLAYER_BUNDLE "Stage MoltenVK into Player.app" ON)
     set(GE_MOLTENVK_SOURCE_LIB "" CACHE FILEPATH "Explicit libMoltenVK.dylib to stage into app bundles before auto-detected SDK copies")
-    set(GE_MOLTENVK_SOURCE_ICD "" CACHE FILEPATH "Explicit MoltenVK_icd.json to stage into app bundles before auto-detected SDK copies")
+    set(GE_MOLTENVK_SOURCE_ICD "" CACHE FILEPATH "Explicit MoltenVK_icd.json to stage alongside GE_MOLTENVK_SOURCE_LIB (requires GE_MOLTENVK_SOURCE_LIB)")
     if(GE_STAGE_MOLTENVK_IN_PLAYER_BUNDLE)
         add_custom_command(TARGET Player POST_BUILD
             COMMAND ${CMAKE_COMMAND}
@@ -476,16 +483,6 @@ if(APPLE)
             VERBATIM
         )
     endif()
-
-    # Ensure the MoltenVK ICD JSON is present in the bundle.
-    add_custom_command(TARGET Player POST_BUILD
-        COMMAND ${CMAKE_COMMAND}
-                -DOUTPUT="$<TARGET_FILE_DIR:Player>/../Resources/vulkan/icd.d/MoltenVK_icd.json"
-                -DINPUT=${GE_MOLTENVK_SOURCE_ICD}
-                -P "${CMAKE_SOURCE_DIR}/cmake/WriteMoltenVkIcdJson.cmake"
-        COMMENT "Ensuring MoltenVK_icd.json exists in Player.app bundle (macOS)"
-        VERBATIM
-    )
 
     # GLFW may dlopen libvulkan.1.dylib / libvulkan.dylib by name; ensure those
     # aliases exist in Contents/Frameworks.

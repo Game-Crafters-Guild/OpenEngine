@@ -11,7 +11,12 @@
 #include "DayCycle/DayCycleWindow/DayCycleWindow.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
+#include "Mathematics/Quaternion.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "UI/Controls/CurveField.h"
+
+#include <cmath>
 
 using namespace GameEngine;
 using namespace GameEngine::Editor;
@@ -181,6 +186,37 @@ TEST_F(DayCycleEditorTests, UnderAnAnimatedClockTheReleaseWritesTheHourAsOneUndo
     EXPECT_EQ(SkyNow().TimeOfDayHours, 10.0f);
 }
 
+// While the sky follows a light, the sky reads its day at the light's hour, and so does the playhead: the
+// sky's stored hour (midnight here) moves nothing and is not where the playhead stands.
+TEST_F(DayCycleEditorTests, ThePlayheadStandsAtTheFollowedLightsHour)
+{
+    const ECS::EntityHandle light = World.CreateEntity();
+    Components::Light directional{};
+    directional.Type = Components::LightType::Directional;
+    World.AddComponentImmediate(light, directional);
+    // Shines along +Z turned 62 degrees about +X: the sun stands 62 degrees up toward -Z.
+    const Components::Transform pose = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{}, Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(1.0f, 0.0f, 0.0f), 1.0821f),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    World.AddComponentImmediate(light, pose);
+    Components::WorldTransform posed{};
+    posed.Basis = pose.Basis;
+    posed.Version = 1u;
+    World.AddComponentImmediate(light, posed);
+    Components::SkyEnvironment midnight = SkyNow();
+    midnight.TimeOfDayHours = 0.0f;
+    SetSky(midnight);
+    Sky.Update(World, 0.0f);
+
+    const auto* rendered = Render.GetFeature<Engine::Renderer::SkyRenderFeature>();
+    ASSERT_TRUE(rendered && rendered->HasActiveSettings());
+    const float lightsHour = rendered->GetSettings().timeOfDayHours;
+    ASSERT_GT(std::abs(lightsHour), 1.0f) << "the light's hour is not the stored midnight";
+    const DayCycleSunNow now = ReadDayCycleSunNow(World, &Render, &Sky);
+    EXPECT_FALSE(now.HourPlacesSun);
+    EXPECT_FLOAT_EQ(now.Hours, lightsHour);
+}
+
 TEST_F(DayCycleEditorTests, TheScrubIsOffWithANoticeUnderAFollowedLightAndASunSetByHand)
 {
     const ECS::EntityHandle light = World.CreateEntity();
@@ -202,8 +238,21 @@ TEST_F(DayCycleEditorTests, TheScrubIsOffWithANoticeUnderAFollowedLightAndASunSe
         EXPECT_FALSE(Sky.GetPreviewHour(World.GetWorldId()).has_value());
     }
 
+    // With no link the sun follows the scene's directional light, and linking it is the way to scrub.
+    Components::SkyEnvironment unlinked = SkyNow();
+    unlinked.SunLight = {};
+    unlinked.TimeOfDayDrivesSunLight = true;
+    SetSky(unlinked);
+    {
+        DayCycleScrub scrub(World, Services().Sky, &Undo, &Notifications, {});
+        EXPECT_NE(scrub.BlockedNotice().find("The sun follows the scene's directional light Sun; rotate the light, "
+                                             "or link it as the sky's Sun Light"),
+                  std::string::npos)
+            << scrub.BlockedNotice();
+    }
+
+    World.DestroyEntityImmediate(light);
     Components::SkyEnvironment byHand = SkyNow();
-    byHand.SunLight = {};
     byHand.AutoSunMoon = false;
     SetSky(byHand);
     DayCycleScrub scrub(World, Services().Sky, &Undo, &Notifications, {});

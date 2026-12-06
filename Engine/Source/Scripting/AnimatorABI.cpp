@@ -11,6 +11,7 @@
 #include "ECS/World.h"
 #include "Engine/Rendering/AnimatorScenePlayback.h"
 #include "Logger/Logger.h"
+#include "ScriptThunks.h"
 #include "Types/StringId.h"
 
 #include <algorithm>
@@ -27,6 +28,7 @@ namespace
 
 using GameEngine::Components::Animator;
 using GameEngine::DllBootstrap::EnsureEngineInitialized;
+using GameEngine::ScriptingAbi::CallFailed;
 using GameEngine::ECS::EntityHandle;
 using GameEngine::ECS::World;
 using GameEngine::Engine::Renderer::ProcessClipAnimatorCommands;
@@ -43,52 +45,65 @@ static Animator* EnsureAnimator(World& world, EntityHandle entity)
     return world.GetComponentForWrite<Animator>(entity);
 }
 
+// Stamps the entity's Animator (added when it has none) and applies the clip commands. A throw, for example a refused
+// add of the Animator while the AI calls a C# input or condition, returns as CallFailed of `function`.
 template <typename Stamp>
-static GE_Result StampAndApply(World* world, uint64_t entityId, Stamp&& stamp)
+static GE_Result StampAndApply(const char* function, World* world, GE_ECS_Entity entityId, Stamp&& stamp)
 {
-    if (EnsureEngineInitialized() != GE_Result_Ok)
-        return GE_Result_NotInitialized;
-    if (!world)
-        return GE_Result_InvalidArg;
-    const EntityHandle entity = EntityFromId(entityId);
-    if (!world->IsValid(entity))
-        return GE_Result_NotFound;
-    Animator* animator = EnsureAnimator(*world, entity);
-    if (!animator)
-        return GE_Result_Fail;
-    stamp(*animator);
-    ProcessClipAnimatorCommands(*world);
-    return GE_Result_Ok;
+    try
+    {
+        if (EnsureEngineInitialized() != GE_Result_Ok)
+            return GE_Result_NotInitialized;
+        if (!world)
+            return GE_Result_InvalidArg;
+        const EntityHandle entity = EntityFromId(entityId);
+        if (!world->IsValid(entity))
+            return GE_Result_NotFound;
+        Animator* animator = EnsureAnimator(*world, entity);
+        if (!animator)
+            return GE_Result_Fail;
+        stamp(*animator);
+        ProcessClipAnimatorCommands(*world);
+        return GE_Result_Ok;
+    }
+    catch (const std::exception& error)
+    {
+        return CallFailed(function, error.what());
+    }
+    catch (...)
+    {
+        return CallFailed(function, "an exception that is not a std::exception");
+    }
 }
 
 } // namespace
 
 GE_API GE_Result GE_CDECL GE_Animator_PlayStateOnEntity(GE_Handle worldHandle,
-                                                        uint64_t entityId,
+                                                        GE_ECS_Entity entityId,
                                                         const char* animationNameUtf8,
                                                         uint32_t animationNameLength)
 {
     if (!animationNameUtf8 && animationNameLength > 0)
         return GE_Result_InvalidArg;
     const std::string_view name(animationNameUtf8 ? animationNameUtf8 : "", animationNameLength);
-    return StampAndApply(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampAndApply(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.PlayState(name);
     });
 }
 
 GE_API GE_Result GE_CDECL GE_Animator_PlayStateClipOnEntity(GE_Handle worldHandle,
-                                                            uint64_t entityId,
+                                                            GE_ECS_Entity entityId,
                                                             const uint8_t clipGuidBytes[16])
 {
     if (!clipGuidBytes)
         return GE_Result_InvalidArg;
-    return StampAndApply(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampAndApply(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.PlayState(GuidFromAbiBytes(clipGuidBytes));
     });
 }
 
 GE_API GE_Result GE_CDECL GE_Animator_CrossFadeSecondsOnEntity(GE_Handle worldHandle,
-                                                               uint64_t entityId,
+                                                               GE_ECS_Entity entityId,
                                                                const char* animationNameUtf8,
                                                                uint32_t animationNameLength,
                                                                float blendSeconds)
@@ -96,46 +111,46 @@ GE_API GE_Result GE_CDECL GE_Animator_CrossFadeSecondsOnEntity(GE_Handle worldHa
     if (!animationNameUtf8 && animationNameLength > 0)
         return GE_Result_InvalidArg;
     const std::string_view name(animationNameUtf8 ? animationNameUtf8 : "", animationNameLength);
-    return StampAndApply(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampAndApply(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.CrossFadeSeconds(name, blendSeconds);
     });
 }
 
 GE_API GE_Result GE_CDECL GE_Animator_CrossFadeSecondsClipOnEntity(GE_Handle worldHandle,
-                                                                   uint64_t entityId,
+                                                                   GE_ECS_Entity entityId,
                                                                    const uint8_t clipGuidBytes[16],
                                                                    float blendSeconds)
 {
     if (!clipGuidBytes)
         return GE_Result_InvalidArg;
-    return StampAndApply(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampAndApply(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.CrossFadeSeconds(GuidFromAbiBytes(clipGuidBytes), blendSeconds);
     });
 }
 
-GE_API GE_Result GE_CDECL GE_Animator_PauseOnEntity(GE_Handle worldHandle, uint64_t entityId)
+GE_API GE_Result GE_CDECL GE_Animator_PauseOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId)
 {
-    return StampAndApply(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampAndApply(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.Pause();
     });
 }
 
-GE_API GE_Result GE_CDECL GE_Animator_StopOnEntity(GE_Handle worldHandle, uint64_t entityId)
+GE_API GE_Result GE_CDECL GE_Animator_StopOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId)
 {
-    return StampAndApply(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampAndApply(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.Stop();
     });
 }
 
-GE_API GE_Result GE_CDECL GE_Animator_SeekOnEntity(GE_Handle worldHandle, uint64_t entityId, float timeSeconds)
+GE_API GE_Result GE_CDECL GE_Animator_SeekOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId, float timeSeconds)
 {
     if (!std::isfinite(timeSeconds))
     {
         Logger::Log::Error("AnimatorApi.Seek ignored non-finite timeSeconds={} for entity={}: "
-                           "use a finite time in seconds.", timeSeconds, entityId);
+                           "use a finite time in seconds.", timeSeconds, EntityFromId(entityId).ToString());
         return GE_Result_InvalidArg;
     }
-    return StampAndApply(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampAndApply(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.Seek(timeSeconds);
     });
 }
@@ -143,38 +158,50 @@ GE_API GE_Result GE_CDECL GE_Animator_SeekOnEntity(GE_Handle worldHandle, uint64
 namespace
 {
 
+// Stamps the entity's Animator (added when it has none), like StampAndApply with no clip commands.
 template <typename Stamp>
-static GE_Result StampOnly(World* world, uint64_t entityId, Stamp&& stamp)
+static GE_Result StampOnly(const char* function, World* world, GE_ECS_Entity entityId, Stamp&& stamp)
 {
-    if (EnsureEngineInitialized() != GE_Result_Ok)
-        return GE_Result_NotInitialized;
-    if (!world)
-        return GE_Result_InvalidArg;
-    const EntityHandle entity = EntityFromId(entityId);
-    if (!world->IsValid(entity))
-        return GE_Result_NotFound;
-    Animator* animator = EnsureAnimator(*world, entity);
-    if (!animator)
-        return GE_Result_Fail;
-    stamp(*animator);
-    return GE_Result_Ok;
+    try
+    {
+        if (EnsureEngineInitialized() != GE_Result_Ok)
+            return GE_Result_NotInitialized;
+        if (!world)
+            return GE_Result_InvalidArg;
+        const EntityHandle entity = EntityFromId(entityId);
+        if (!world->IsValid(entity))
+            return GE_Result_NotFound;
+        Animator* animator = EnsureAnimator(*world, entity);
+        if (!animator)
+            return GE_Result_Fail;
+        stamp(*animator);
+        return GE_Result_Ok;
+    }
+    catch (const std::exception& error)
+    {
+        return CallFailed(function, error.what());
+    }
+    catch (...)
+    {
+        return CallFailed(function, "an exception that is not a std::exception");
+    }
 }
 
 } // namespace
 
 GE_API GE_Result GE_CDECL GE_Animator_PlayGraphOnEntity(GE_Handle worldHandle,
-                                                        uint64_t entityId,
+                                                        GE_ECS_Entity entityId,
                                                         const uint8_t graphGuidBytes[16])
 {
     if (!graphGuidBytes)
         return GE_Result_InvalidArg;
-    return StampOnly(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampOnly(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.PlayGraph(GuidFromAbiBytes(graphGuidBytes));
     });
 }
 
 GE_API GE_Result GE_CDECL GE_Animator_SetFloatOnEntity(GE_Handle worldHandle,
-                                                       uint64_t entityId,
+                                                       GE_ECS_Entity entityId,
                                                        const char* nameUtf8,
                                                        uint32_t nameLength,
                                                        float value)
@@ -182,13 +209,13 @@ GE_API GE_Result GE_CDECL GE_Animator_SetFloatOnEntity(GE_Handle worldHandle,
     if (!nameUtf8 && nameLength > 0)
         return GE_Result_InvalidArg;
     const std::string_view name(nameUtf8 ? nameUtf8 : "", nameLength);
-    return StampOnly(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampOnly(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.SetFloat(name, value);
     });
 }
 
 GE_API GE_Result GE_CDECL GE_Animator_SetBoolOnEntity(GE_Handle worldHandle,
-                                                      uint64_t entityId,
+                                                      GE_ECS_Entity entityId,
                                                       const char* nameUtf8,
                                                       uint32_t nameLength,
                                                       int32_t value)
@@ -196,20 +223,20 @@ GE_API GE_Result GE_CDECL GE_Animator_SetBoolOnEntity(GE_Handle worldHandle,
     if (!nameUtf8 && nameLength > 0)
         return GE_Result_InvalidArg;
     const std::string_view name(nameUtf8 ? nameUtf8 : "", nameLength);
-    return StampOnly(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampOnly(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.SetBool(name, value != 0);
     });
 }
 
 GE_API GE_Result GE_CDECL GE_Animator_SetTriggerOnEntity(GE_Handle worldHandle,
-                                                         uint64_t entityId,
+                                                         GE_ECS_Entity entityId,
                                                          const char* nameUtf8,
                                                          uint32_t nameLength)
 {
     if (!nameUtf8 && nameLength > 0)
         return GE_Result_InvalidArg;
     const std::string_view name(nameUtf8 ? nameUtf8 : "", nameLength);
-    return StampOnly(WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
+    return StampOnly(__func__, WorldFromHandle(worldHandle), entityId, [&](Animator& animator) {
         animator.SetTrigger(name);
     });
 }
@@ -246,7 +273,7 @@ GE_AnimationEventRecord ToRecord(const GameEngine::Animation::AnimationEvent& ev
     return record;
 }
 
-GE_Result PollEvents(World* world, uint64_t entityId, GE_AnimationEventRecord* records, int32_t recordCapacity,
+GE_Result PollEvents(World* world, GE_ECS_Entity entityId, GE_AnimationEventRecord* records, int32_t recordCapacity,
                      int32_t* outCount)
 {
     if (!world)
@@ -281,7 +308,7 @@ GE_Result PollEvents(World* world, uint64_t entityId, GE_AnimationEventRecord* r
 } // namespace
 
 GE_API GE_Result GE_CDECL GE_Animator_PollEventsOnEntity(GE_Handle worldHandle,
-                                                         uint64_t entityId,
+                                                         GE_ECS_Entity entityId,
                                                          GE_AnimationEventRecord* records,
                                                          int32_t recordCapacity,
                                                          int32_t* outCount)

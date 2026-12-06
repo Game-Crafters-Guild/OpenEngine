@@ -1,12 +1,17 @@
 #include "Particles/Rendering/ParticleMaterials.h"
 
 #include "AssetCore/GUID.h"
+#include "Assets/AssetManager.h"
 #include "Components/Rendering/ParticleRenderer.h"
+#include "Engine/Rendering/PackageShaderDirs.h"
 #include "GPUFogParticles/GPUFogParticlesMaterial.h"
 #include "Rendering/Materials/MaterialBlend/MaterialBlendComposite.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 
@@ -66,8 +71,39 @@ float NearFadeColorExponent(const std::optional<MaterialBlendState>& authored)
 }
 } // namespace
 
+std::vector<std::string> ParticleSurfaceTextureKeys(const AssetManager& assets)
+{
+    struct SurfaceKeys
+    {
+        const AssetManager* Manager = nullptr;
+        uint64_t SourceSetVersion = 0;
+        std::filesystem::path AssetRoot;
+        std::vector<std::string> Keys;
+    };
+    // The shader roots are read again only when the manager, its asset root or its mount set changes. The asset
+    // root separates two managers that one address held in turn.
+    thread_local SurfaceKeys cached;
+    const uint64_t version = assets.GetSourceSetVersion();
+    std::filesystem::path assetRoot = assets.GetAssetRoot();
+    if (cached.Manager == &assets && cached.SourceSetVersion == version && cached.AssetRoot == assetRoot)
+        return cached.Keys;
+    Rendering::MaterialBuildContext context;
+    FillMaterialSourceRoots(assets, context);
+    const std::optional<Rendering::TextureSlotResolution> slots =
+        Rendering::ShaderComposer::ResolveTextureSlotsOfSurface(std::string(kParticleSurfaceShader), {}, context);
+    cached.Manager = &assets;
+    cached.SourceSetVersion = version;
+    cached.AssetRoot = std::move(assetRoot);
+    cached.Keys.clear();
+    if (slots)
+        for (const auto& [name, ordinal] : slots->DeclaredSlots)
+            cached.Keys.push_back(name);
+    return cached.Keys;
+}
+
 MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleRenderer& renderer,
-                                                     const MaterialDocument* source)
+                                                     const MaterialDocument* source,
+                                                     std::span<const std::string> surfaceTextureKeys)
 {
     using Components::ParticleLightingMode;
     using Components::ParticleSixWayLayout;
@@ -79,7 +115,10 @@ MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleR
     doc.customVertexShader = false;
     doc.zWrite = false;
     doc.vertexModifier = "Particles/particle_vertex.glsl";
-    doc.surfaceShader = "Surfaces/particle_surface.glsl";
+    doc.surfaceShader = std::string(kParticleSurfaceShader);
+    if (!surfaceTextureKeys.empty())
+        std::erase_if(doc.textures, [surfaceTextureKeys](const auto& texture)
+                      { return std::ranges::find(surfaceTextureKeys, texture.first) == surfaceTextureKeys.end(); });
     const bool lit = renderer.Lighting != ParticleLightingMode::Unlit;
     doc.lightingModel = lit ? "StandardPBR" : "Unlit";
     doc.alphaMode = MaterialAlphaMode::Blend;
@@ -87,7 +126,9 @@ MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleR
     doc.keywords = {"PARTICLE_BUFFER"};
     if (!renderer.Texture.IsNull())
         doc.textures["albedoMap"] = renderer.Texture.ToGuid().ToString();
-    if (doc.textures.contains("albedoMap"))
+    // An empty albedoMap names no texture: as a sheet it would sample the slot's default white over the whole quad.
+    const auto albedo = doc.textures.find("albedoMap");
+    if (albedo != doc.textures.end() && !albedo->second.empty())
         doc.keywords.push_back("PARTICLE_TEXTURE");
     if (lit)
         doc.keywords.push_back("PARTICLE_LIT");

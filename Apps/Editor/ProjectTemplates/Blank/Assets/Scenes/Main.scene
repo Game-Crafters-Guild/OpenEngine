@@ -14,7 +14,6 @@ Light.intensityUnit = Lux
 Light.castsShadows = true
 Name.value = "Directional Light"
 Transform.position = (0, 3, 0)
-Transform.rotation = (0.408218, -0.23457, 0.109382, 0.875426)
 Transform.scale = (1, 1, 1)
 
 [entity id="sky_environment"]

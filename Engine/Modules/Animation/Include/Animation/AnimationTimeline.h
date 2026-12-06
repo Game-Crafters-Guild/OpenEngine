@@ -2,10 +2,11 @@
 
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
+#include "Mathematics/Vector2.h"
+#include "Mathematics/Vector4.h"
 #include "Types/Types.h"
 
 #include <filesystem>
-#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
@@ -66,11 +67,12 @@ struct TimelineValueKey
     //   ComponentCount 4 — quaternion x,y,z,w, slerped on sample.
     //   ComponentCount 3 — Euler XYZ in degrees, lerped per-component.
     // Timeline playback consumes both layouts.
-    float32 Value[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Mathematics::Vector4 Value;
     uint8 ComponentCount = 1;
     std::string Label;
-    float32 InHandle[2] = {-0.1f, 0.0f};
-    float32 OutHandle[2] = {0.1f, 0.0f};
+    // Bezier handles, as offsets from the key: x in seconds, y in the unit of the value.
+    Mathematics::Vector2 InHandle{-0.1f, 0.0f};
+    Mathematics::Vector2 OutHandle{0.1f, 0.0f};
     TimelineBezierHandleMode HandleMode = TimelineBezierHandleMode::Balanced;
 };
 
@@ -151,21 +153,28 @@ struct Timeline
     std::vector<TimelineTrack> Tracks;
 };
 
+/// A timeline that a TimelineAsset compiles once from its file. It does not change: a reload of
+/// the file makes a new one.
+struct CompiledTimeline
+{
+    Timeline Content;        ///< Checked; keys sorted by time, and keys at one time in file order.
+    float32 Duration = 0.0f; ///< GetTimelineDuration(Content), in seconds.
+};
+
 struct TimelineEvaluateOptions
 {
     bool Loop = false;
     float32 DurationOverride = 0.0f;
 };
 
+/// The value of one value track at the sample time. It names its track by index and holds no copy of the
+/// track's strings: read the name and the paths from the timeline that the evaluation read.
 struct TimelineValueSample
 {
-    uint32 TrackIndex = 0;
+    uint32 TrackIndex = 0; ///< Index in Timeline::Tracks of the evaluated timeline.
     TimelineTrackType TrackType = TimelineTrackType::Property;
-    std::string TrackName;
-    std::string TargetPath;
-    std::string PropertyPath;
     // Same layout as TimelineValueKey::Value.
-    float32 Value[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Mathematics::Vector4 Value;
     uint8 ComponentCount = 1;
 };
 
@@ -195,13 +204,23 @@ struct TimelineAudioEvent
     bool UseBlend = true;
 };
 
+/// The list of a track that holds the clip of a TimelineClipSample.
+enum class TimelineClipSource : uint8
+{
+    Clip,        ///< TimelineTrack::Clips
+    AnimationKey ///< TimelineTrack::AnimationKeys
+};
+
+/// A clip that plays at the sample time. It names its track and its clip or animation key by index and holds
+/// no copy of their strings: read the name from the timeline that the evaluation read.
 struct TimelineClipSample
 {
-    uint32 TrackIndex = 0;
+    uint32 TrackIndex = 0; ///< Index in Timeline::Tracks of the evaluated timeline.
     TimelineTrackType TrackType = TimelineTrackType::Animation;
+    TimelineClipSource Source = TimelineClipSource::Clip;
+    uint32 SourceIndex = 0; ///< Index in the track's Clips or AnimationKeys, as Source says.
     GUID ClipGuid;
     AssetType ClipAssetType = AssetType::Animation;
-    std::string Name;
     float32 LocalTime = 0.0f;
     float32 Weight = 1.0f;
 };
@@ -215,21 +234,26 @@ struct TimelineEvaluationResult
 };
 
 const char* TimelineTrackTypeToString(TimelineTrackType type);
-TimelineTrackType TimelineTrackTypeFromString(const std::string& value);
 uint8 TimelineTrackTypeComponentCount(TimelineTrackType type);
 bool TimelineTrackTypeUsesValueKeys(TimelineTrackType type);
 bool TimelineTrackTypeUsesClips(TimelineTrackType type);
 bool TimelineTrackTypeUsesAudioKeys(TimelineTrackType type);
 bool TimelineTrackTypeUsesAnimationKeys(TimelineTrackType type);
 
-bool LoadTimelineFromJson(const nlohmann::json& doc, Timeline& outTimeline, std::string* outError = nullptr);
-nlohmann::json SaveTimelineToJson(const Timeline& timeline);
+/// The name of the clip or the animation key that `sample` names. `timeline` is the timeline of the
+/// EvaluateTimeline call that made `sample`.
+const std::string& GetTimelineClipName(const Timeline& timeline, const TimelineClipSample& sample);
+
 float32 GetTimelineDuration(const Timeline& timeline);
-TimelineEvaluationResult EvaluateTimeline(
-    const Timeline& timeline,
-    float32 previousTime,
-    float32 currentTime,
-    const TimelineEvaluateOptions& options = {});
+
+/// Fills `outResult` with the samples at `currentTime` and the events of the keys that the time crosses
+/// from `previousTime` to `currentTime`. It clears each list of `outResult` first and keeps its capacity,
+/// so a result that a caller keeps from frame to frame asks no new memory for its lists.
+void EvaluateTimeline(const Timeline& timeline,
+                      float32 previousTime,
+                      float32 currentTime,
+                      TimelineEvaluationResult& outResult,
+                      const TimelineEvaluateOptions& options = {});
 
 } // namespace Animation
 } // namespace GameEngine

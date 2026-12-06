@@ -1,0 +1,7 @@
+# ThreadSanitizer ignore list (clang -fsanitize-ignorelist), passed by the root CMakeLists.txt in a ThreadSanitizer tree only.
+# The functions listed here get no plain-access checks; their atomic operations stay instrumented.
+
+# moodycamel ExplicitProducer::enqueue reuses a drained block after relaxed loads of its empty flags and an acquire
+# fence (Block::is_empty, concurrentqueue.h:1603 in 1.0.5). The runtime does not model the fence, so it reports the slot
+# write against the slot's last read in dequeue. The header marks enqueue_bulk MOODYCAMEL_NO_TSAN for this reason.
+fun:_ZN10moodycamel15ConcurrentQueue*16ExplicitProducer7enqueue*

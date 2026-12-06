@@ -51,12 +51,5 @@ bool BakeOceanDepthCacheFromSceneMeshes(ECS::World& world,
                                         OceanSceneDepthBakeStats* outStats = nullptr,
                                         std::string* error = nullptr);
 
-bool SaveOceanDepthCacheFromSceneMeshes(ECS::World& world,
-                                        const Ocean::OceanDepthCacheBakeDesc& desc,
-                                        const OceanSceneDepthBakeOptions& options,
-                                        const std::filesystem::path& path,
-                                        OceanSceneDepthBakeStats* outStats = nullptr,
-                                        std::string* error = nullptr);
-
 } // namespace Engine::Renderer
 } // namespace GameEngine

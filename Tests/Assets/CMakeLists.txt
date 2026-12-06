@@ -20,10 +20,12 @@ set(ASSET_TEST_SOURCES
     AssetDecodeGateTests.cpp
     AssetDecodeCancellationTests.cpp
     AssetDecodeInputReadTests.cpp
+    AssetRegistryWholeFileHashTests.cpp
     AsyncAssetReloadTests.cpp
     InlineReloadDeferralTests.cpp
     ParserRegistryExtensionDispatchTests.cpp
     AssetLoadPipelineTests.cpp
+    AssetRedirectKeyTests.cpp
     AssetTypeLoadingTests.cpp
     AssetErrorHandlingTests.cpp
     Complete4StagePipelineIntegrationTest.cpp
@@ -68,6 +70,7 @@ set(ASSET_TEST_SOURCES
     SafeSaveRenameTests.cpp
     PathNormalizationTests.cpp
     OverlappingSourceRemapTests.cpp
+    AssetStaleFailureTests.cpp
     PackageSystemTests.cpp
     PackageDistributionTests.cpp
     PackageManagementActionsTests.cpp
@@ -79,7 +82,13 @@ set(ASSET_TEST_SOURCES
     BuildUIControlAssetCollectionTests.cpp
     WebExportContentTests.cpp
     ShipRulesTests.cpp
+    ModelReferenceCollectionTests.cpp
     FbxLoaderOptionsTests.cpp
+    NonAsciiPathScanTests.cpp
+    AssetIgnoreFileReloadTests.cpp
+    TextAssetLineEndTests.cpp
+    # The thread count of this process; its header includes no platform header.
+    ${CMAKE_SOURCE_DIR}/Tests/ProcessThreadCount.cpp
 )
 
 # Create Asset System Tests executable
@@ -117,6 +126,8 @@ target_include_directories(AssetSystemTests PRIVATE
     ${CMAKE_SOURCE_DIR}/Engine/Tests
     # WebExportContent.h: the web export's content staging, private to the engine's build code.
     ${CMAKE_SOURCE_DIR}/Engine/Source/Engine/Build
+    # SharedFileReadInternal.h: the retry decision of the shared open, private to FileSystem.
+    ${CMAKE_SOURCE_DIR}/Engine/Modules/FileSystem/Source
 )
 
 # Output layout: bin/<Config>/Tests
@@ -129,16 +140,13 @@ ge_stage_runtime_dependencies(AssetSystemTests)
 if(TARGET StageTestAssets)
     add_dependencies(AssetSystemTests StageTestAssets)
 endif()
-# The eztree engine-package acceptance tests consume a STAGED copy of the
-# package, never the source tree. It stages under TestData/ — NOT the exe-dir
-# Packages/ the resolver's implicit default scans, because every test
-# executable shares bin/<Config>/Tests and the default would leak the real
-# package into every resolver test's implicit set.
-add_custom_command(TARGET AssetSystemTests POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Packages"
-            "$<TARGET_FILE_DIR:AssetSystemTests>/TestData/Packages"
-    COMMENT "Staging Packages test copy for AssetSystemTests")
+# Package acceptance tests read a pruned mirror under TestData/Packages, not the
+# exe-dir Packages/ that the resolver scans by default: every test executable
+# shares bin/<Config>/Tests, so a mirror there would put the real packages into
+# every resolver test's implicit set.
+ge_stage_test_directory(AssetSystemTests
+    "${CMAKE_SOURCE_DIR}/Packages"
+    "TestData/Packages")
 
 # Copy test assets
 add_custom_command(TARGET AssetSystemTests POST_BUILD
@@ -157,6 +165,7 @@ add_executable(AssetPerformanceBenchmarks
     AssetPerformanceRegressionFramework.cpp
     AssetDbLargeProjectPerformanceTests.cpp
     SnapshotWarmStartBenchmark.cpp
+    AssetLoadThroughputBenchmark.cpp
     AssetReadBenchmark.cpp
     ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
 )

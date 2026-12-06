@@ -35,13 +35,18 @@ constexpr float kPointHalfExtent = 0.1f;
 // Mesh shapes draw at most this many triangle outlines.
 constexpr size_t kMaxMeshTriangles = 4096;
 
+// The emitter's frame in the gizmo pass's drawn frame, and its 32-bit world matrix for the world-space collision
+// plane, which ParticleCollisionParameters gives in world coordinates.
 struct EmitterSpace
 {
+    GizmoFrame Drawn;
+    // The emitter's position with no rotation or scale, for world-space cones.
+    GizmoFrame Origin;
     Matrix4x4 World;
     bool Planar = false;
 };
 
-void DrawCircle(GizmoRenderContext& context, const Matrix4x4& transform, const Vector3& center, const Vector3& axisA,
+void DrawCircle(GizmoRenderContext& context, const GizmoFrame& transform, const Vector3& center, const Vector3& axisA,
                 const Vector3& axisB, float radius)
 {
     if (radius <= 0.0f)
@@ -52,14 +57,14 @@ void DrawCircle(GizmoRenderContext& context, const Matrix4x4& transform, const V
     context.DrawWireEllipse(worldCenter, radiusA, radiusB, kEmissionColor, kEmissionThickness);
 }
 
-void DrawLine(GizmoRenderContext& context, const Matrix4x4& transform, const Vector3& from, const Vector3& to)
+void DrawLine(GizmoRenderContext& context, const GizmoFrame& transform, const Vector3& from, const Vector3& to)
 {
     const auto start = transform.TransformPoint(from);
     const auto end = transform.TransformPoint(to);
     context.DrawColoredLine(start, end, kEmissionColor, kEmissionThickness);
 }
 
-void DrawMesh(GizmoRenderContext& context, const Matrix4x4& transform, const ParticleProcessorGeometry& geometry,
+void DrawMesh(GizmoRenderContext& context, const GizmoFrame& transform, const ParticleProcessorGeometry& geometry,
               bool surface)
 {
     GizmoLineBatch batch(context, kEmissionColor, 1.0f);
@@ -94,7 +99,7 @@ void DrawMesh(GizmoRenderContext& context, const Matrix4x4& transform, const Par
 void DrawShape(GizmoRenderContext& context, const EmitterSpace& space, const ParticleProcessorInstance& processor)
 {
     const auto& shape = processor.Params<ParticleShapeParameters>();
-    const auto transform = space.World * Mathematics::MakeTranslation(shape.Offset);
+    const GizmoFrame transform = space.Drawn.Compose(Mathematics::MakeTranslation(shape.Offset));
     const Vector3 axisX{1, 0, 0}, axisY{0, 1, 0}, axisZ{0, 0, 1};
     switch (shape.Shape)
     {
@@ -111,7 +116,7 @@ void DrawShape(GizmoRenderContext& context, const EmitterSpace& space, const Par
     {
         const Vector3 extents{shape.Extents.x, shape.Extents.y, space.Planar ? 0.0f : shape.Extents.z};
         const auto minimum = extents * -1.0f;
-        context.DrawTransformedWireBox(minimum, extents, transform, kEmissionColor, kEmissionThickness);
+        context.DrawTransformedWireBox(transform, minimum, extents, kEmissionColor, kEmissionThickness);
         break;
     }
     case ParticleShapeKind::Circle:
@@ -158,9 +163,7 @@ void DrawVelocityCone(GizmoRenderContext& context, const EmitterSpace& space, co
         return;
     direction = direction / length;
     // World cones ignore the emitter's rotation and scale.
-    const Matrix4x4 transform = cone.Space == ParticleSpace::World
-                                    ? Mathematics::MakeTranslation(space.World.TransformPoint({}))
-                                    : space.World;
+    const GizmoFrame transform = cone.Space == ParticleSpace::World ? space.Origin : space.Drawn;
     DrawLine(context, transform, {}, direction);
     const float spread = std::clamp(cone.Spread, 0.0f, 180.0f) * kPi / 180.0f;
     if (spread <= 0.0f || spread >= kPi * 0.5f || space.Planar)
@@ -178,9 +181,10 @@ void DrawCollisionPlane(GizmoRenderContext& context, const EmitterSpace& space, 
         return;
     Vector3 normal = collision.PlaneNormal;
     normal = normal.Length() < kMinimumAxisLength ? Vector3{0, 1, 0} : normal.Normalize();
-    const auto origin = space.World.TransformPoint({});
-    const auto center = origin - normal * (Vector3::Dot(origin, normal) - collision.PlaneOffset);
-    const auto tip = center + normal;
+    const GizmoPoint worldOrigin = context.ToDrawFrame(Mathematics::WorldPosition{});
+    const Vector3 origin = space.World.TransformPoint({});
+    const GizmoPoint center = worldOrigin + (origin - normal * (Vector3::Dot(origin, normal) - collision.PlaneOffset));
+    const GizmoPoint tip = center + normal;
     context.DrawColoredLine(center, tip, kCollisionColor, 2.0f);
     Vector3 tangent{normal.y, -normal.x, 0};
     tangent = tangent.Length() < kMinimumAxisLength ? Vector3{1, 0, 0} : tangent.Normalize();
@@ -221,7 +225,9 @@ const StackDocument* SimulatedStack(const Components::ParticleEmitter3D& emitter
 void DrawParticleStackGizmo(GizmoRenderContext& context, const Components::ParticleEmitter3D& emitter,
                             const Components::WorldTransform& worldTransform, const StackDocument& document)
 {
-    const EmitterSpace space{worldTransform.ToMatrix4x4(worldTransform.GetPosition() - Mathematics::WorldPosition{}),
+    const EmitterSpace space{context.ToDrawFrame(worldTransform.GetPosition(), worldTransform.ToMatrix4x4(Vector3{})),
+                             context.ToDrawFrame(worldTransform.GetPosition(), Matrix4x4{}),
+                             worldTransform.ToMatrix4x4(worldTransform.GetPosition() - Mathematics::WorldPosition{}),
                              emitter.Dimension == Components::ParticleEmitterDimension::World2D};
     bool placed = false;
     for (const auto& phase : document.Phases)
@@ -246,7 +252,7 @@ void DrawParticleStackGizmo(GizmoRenderContext& context, const Components::Parti
     {
         Vector3 extent;
         extent[axis] = kPointHalfExtent;
-        DrawLine(context, space.World, extent * -1.0f, extent);
+        DrawLine(context, space.Drawn, extent * -1.0f, extent);
     }
 }
 

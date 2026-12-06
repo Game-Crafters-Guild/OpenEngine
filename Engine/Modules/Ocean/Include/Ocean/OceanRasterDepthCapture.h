@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Ocean/OceanAnchor.h"
+
 #include "Rendering/Core/Device.h" // DescriptorSetLayoutDesc
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
@@ -45,8 +47,9 @@ class OceanRasterDepthCapture
 public:
     ~OceanRasterDepthCapture();
 
+    // Captures the footprint centered on `eye`, snapped to the world texel grid in the eye's anchor frame.
     bool DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
-                        float32 centerX, float32 centerZ, float32 seaLevel,
+                        const OceanSnapEye& eye, float32 seaLevel,
                         const OceanRasterDepthCaptureSettings& settings);
 
     bool HasSampleableCapture(uint32 /*frameIndex*/) const
@@ -64,13 +67,15 @@ public:
     // (import dedups by physical, first claim wins). Invalid when not ready.
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportRG(
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
-    float32 GetOriginX() const { return m_OriginX; }
-    float32 GetOriginZ() const { return m_OriginZ; }
+    // The captured footprint's min corner in the anchor frame `frame`: x and z, moved from the anchor of the
+    // capture by the exact sector step.
+    Mathematics::Vector3 GetOrigin(const OceanAnchor& frame) const;
     float32 GetSizeX() const { return m_SizeX; }
     float32 GetSizeZ() const { return m_SizeZ; }
     float32 GetDeepWaterDepth() const { return m_DeepWaterDepth; }
     ::GameEngine::Rendering::ViewId GetCaptureViewId() const { return m_ViewId; }
-    bool SampleDepth(float32 worldX, float32 worldZ, float32& outDepth) const;
+    // The water depth at (x, z) of the anchor frame `frame`, read in the anchor the readback was captured in.
+    bool SampleDepth(const OceanAnchor& frame, float32 x, float32 z, float32& outDepth) const;
     void InvalidateReadback();
 
     // Post-submit stamp: attaches the submission's fence token to this frame's
@@ -86,13 +91,25 @@ public:
     }
 
 private:
+    friend struct OceanReadbackTestAccess;
+
+    // The footprint of a capture centered on `eye`: its snapped center and min corner in the eye's anchor frame.
+    struct Footprint
+    {
+        float32 CenterX = 0.0f;
+        float32 CenterZ = 0.0f;
+        float32 OriginX = 0.0f;
+        float32 OriginZ = 0.0f;
+    };
+    static Footprint SnapFootprint(const OceanSnapEye& eye, float32 sizeX, float32 sizeZ, uint32 resolution);
+
     bool EnsurePipeline(::GameEngine::Rendering::IDevice& device);
     bool EnsureOutput(::GameEngine::Rendering::IDevice& device, uint32 resolution);
     bool EnsureReadbackRing(::GameEngine::Rendering::IDevice& device, uint32 resolution);
     void EnsureView(Engine::Renderer::RenderServices& rs,
                     const ::GameEngine::Rendering::ViewDesc& mainView);
-    ::GameEngine::Rendering::CameraData MakeTopDownCamera(float32 centerX, float32 centerZ,
-                                                          float32 seaLevel,
+    ::GameEngine::Rendering::CameraData MakeTopDownCamera(const OceanAnchor& anchor, float32 centerX,
+                                                          float32 centerZ, float32 seaLevel,
                                                           const OceanRasterDepthCaptureSettings& settings) const;
     void ScheduleReadback(::GameEngine::Rendering::RenderGraph::RGFrame& frame,
                           ::GameEngine::Rendering::RenderGraph::RGTexture output,
@@ -129,8 +146,9 @@ private:
     float32 m_CaptureSeaLevel = 0.0f;
     float32 m_CaptureTopPadding = 0.0f;
 
-    float32 m_OriginX = 0.0f;
+    float32 m_OriginX = 0.0f; // in m_Anchor
     float32 m_OriginZ = 0.0f;
+    OceanAnchor m_Anchor;
     float32 m_SizeX = 1.0f;
     float32 m_SizeZ = 1.0f;
     float32 m_DeepWaterDepth = 60000.0f;
@@ -147,6 +165,7 @@ private:
         float32 SizeX = 1.0f;
         float32 SizeZ = 1.0f;
         float32 Deep = 60000.0f;
+        OceanAnchor Anchor;
     };
     ::GameEngine::Rendering::RenderGraph::RGReadbackRing<ReadbackMeta> m_Readback;
     uint32 m_ReadbackResolution = 0u;
@@ -156,6 +175,7 @@ private:
     bool m_HasReadbackData = false;
     float32 m_ReadOriginX = 0.0f;
     float32 m_ReadOriginZ = 0.0f;
+    OceanAnchor m_ReadAnchor;
     float32 m_ReadSizeX = 1.0f;
     float32 m_ReadSizeZ = 1.0f;
     float32 m_ReadDeepWaterDepth = 60000.0f;

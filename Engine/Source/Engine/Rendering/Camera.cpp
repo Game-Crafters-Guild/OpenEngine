@@ -79,13 +79,13 @@ Rendering::CameraRanges Camera::ToCameraRanges() const
         return {params.NearZ, params.FarZ};
 
     // The game camera calls this every frame: report each entity once, not once per frame.
-    static std::atomic<uint32> s_LastReportedEntity{ECS::kInvalidEntity};
+    static std::atomic<ECS::EntityHandle> s_LastReportedEntity{ECS::EntityHandle{}};
     const Components::Camera defaults{};
-    if (s_LastReportedEntity.exchange(entity.id) != entity.id)
+    if (s_LastReportedEntity.exchange(entity) != entity)
     {
         Logger::Log::Error("Camera on entity={} has NearZ {} and FarZ {}: NearZ must be above 0 and FarZ above "
                            "NearZ. Set them in the Camera component; until then it draws with NearZ {} and FarZ {}.",
-                           entity.id, params.NearZ, params.FarZ, defaults.NearZ, defaults.FarZ);
+                           entity.ToString(), params.NearZ, params.FarZ, defaults.NearZ, defaults.FarZ);
     }
     return {defaults.NearZ, defaults.FarZ};
 }
@@ -101,12 +101,10 @@ std::optional<Camera> FindActiveCamera(ECS::World& world)
         if (found)
             return;
 
-        // Extract world transform (prefer WorldTransform, fallback to Transform).
-        // A WorldTransform the hierarchy has not resolved yet (Version 0 beside
-        // a Transform) holds no pose; the camera's own Transform does.
+        // A WorldTransform that holds no pose yet gives way to the camera's own Transform.
         const auto* worldXf = world.GetComponent<Components::WorldTransform>(e);
         const bool hasLocal = world.HasComponent<Components::Transform>(e);
-        if (worldXf && (worldXf->Version != 0u || !hasLocal))
+        if (worldXf && worldXf->HoldsPose(hasLocal))
         {
             result.SetPose(worldXf->ToMatrix4x4(Mathematics::Vector3{}), worldXf->GetPosition());
         }

@@ -34,14 +34,21 @@
 #include "ECS/World.h"
 #include "ECSModules/Rendering/Systems/SkyEnvironmentSystem.h"
 #include "Engine/Rendering/FogSunLightingResolver.h"
+#include "Engine/Rendering/IncidentLightMeter.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 #include "EngineLogCapture.h"
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Sky/AtmosphereTransmittance.h"
 #include "Rendering/Sky/SkyRenderer.h"
 #include "Rendering/Sky/SkySettings.h"
+#include "Rendering/Sky/SkyViewLutAltitude.h"
 #include "Scene/SceneIO.h"
 #include "SkySunAnchorHarness.h"
+#include "TerrainECS/SurfaceHeightQuery.h"
+#include "TerrainECS/TerrainService.h"
 #include "Types/ColorUtils.h"
 
 using namespace GameEngine;
@@ -573,9 +580,8 @@ TEST(SkyLinkedSun, ASceneSavedAtNightReloadsWithItsDaySun)
 // By day the sun/moon blend is exactly zero, so the light is the sun's ground colour at the author's
 // intensity. Across the handover it is the energy blend of the two bodies,
 // (1 - w) x sun + w x moonLightIlluminanceScale x moon (MixLinkedLightGroundColor), recorded here
-// from that blend. The full-night row was recorded when the night's scale was formed as
-// 1 - (1 - moonLightIlluminanceScale), which lands 9.3e-9 (a relative 9.3e-7) under 0.01f: 12 to
-// 15 units in the last place on these channels, and nothing else may move it.
+// from that blend. The moonlit values follow SkySystemConfig::moonColor: a change of that color
+// records them again.
 
 namespace
 {
@@ -626,11 +632,11 @@ constexpr GoldenHour kDeliveredGoldens[] = {
      {0x43F64E30u, 0x43F64E30u, 0x43F64E30u}, {0x3F800000u, 0x3F800000u, 0x3F800000u}},
     {17.75f, GoldenMatch::Day, {0x42EBF23Du, 0x424507D3u, 0x40E086E0u},
      {0x42EBF23Du, 0x424507D3u, 0x40E086E0u}, {0x3E753BACu, 0x3DCCC923u, 0x3C695D3Eu}},
-    {18.15f, GoldenMatch::Twilight, {0x3839C19Eu, 0x371D617Bu, 0x34DA1491u},
+    {18.15f, GoldenMatch::Twilight, {0x37E9A106u, 0x3723488Bu, 0x34DA1491u},
      {0x34F12713u, 0x2D050AC8u, 0x1E565126u}, {}},
-    {18.5f, GoldenMatch::Twilight, {0x3A217911u, 0x39A43462u, 0x38BE412Fu},
+    {18.5f, GoldenMatch::Twilight, {0x39C9DC75u, 0x39AA5DC7u, 0x395B69CBu},
      {0x10DB09A5u, 0x00000000u, 0x00000000u}, {}},
-    {0.0f, GoldenMatch::FullNight, {0x3AC3FE9Fu, 0x3A9B301Du, 0x3A72CE58u},
+    {0.0f, GoldenMatch::FullNight, {0x3A7504A4u, 0x3AA1030Eu, 0x3B0C02AAu},
      {0x00000000u, 0x00000000u, 0x00000000u}, {}},
 };
 
@@ -823,7 +829,7 @@ TEST(SkyLinkedSun, TheFogSunAtNightIsTheMoon)
         bool ShowMoon;
         float DeliveredLuminance; // luminance(fog colour) x fog intensity
     };
-    constexpr NightFog kNightFog[] = {{true, 0.00123157f}, {false, 0.0f}};
+    constexpr NightFog kNightFog[] = {{true, 0.00123153f}, {false, 0.0f}};
     constexpr float kRecordedPrecision = 1e-5f; // the values were recorded to six significant digits
 
     for (const NightFog& expected : kNightFog)
@@ -862,8 +868,8 @@ TEST(SkyLinkedSun, TheFogSunAtNightIsTheMoon)
 
 // ---- The planet the sky wraps ---------------------------------------------------------------------
 //
-// SkyEnvironmentSystem gives the sky the first spherical terrain's sphere. A planar terrain leaves
-// the flat scene's planet, so a flat scene's sky does not change.
+// SkyEnvironmentSystem gives the sky the first spherical terrain's sphere that the main camera is on (with
+// no camera, the first). A planar terrain leaves the flat scene's planet, so a flat scene's sky does not change.
 
 namespace
 {
@@ -871,9 +877,10 @@ namespace
 constexpr float kPlanetRadiusMeters = 600.0e3f;
 
 // A terrain whose atmosphere is set by `atmosphereShare`, or by Auto when the share is 0. A relief
-// amplitude above 0 adds the planet's relief.
+// amplitude above 0 adds the planet's relief. `entityPosition` gives the terrain's entity a world transform there.
 Rendering::SkyPlanet SkyPlanetWithTerrain(Components::TerrainDomain domain, float atmosphereShare,
-                                          float reliefAmplitude = 0.0f)
+                                          float reliefAmplitude = 0.0f,
+                                          const Mathematics::WorldPosition* entityPosition = nullptr)
 {
     SkySunAnchorHarness harness;
     harness.AddDirectional(kShippedSunLux, Components::LightUnit::Lux);
@@ -894,6 +901,12 @@ Rendering::SkyPlanet SkyPlanetWithTerrain(Components::TerrainDomain domain, floa
         relief.Amplitude = reliefAmplitude;
         harness.World.AddComponentImmediate(entity, relief);
     }
+    if (entityPosition)
+    {
+        Components::WorldTransform transform;
+        transform.Position = *entityPosition;
+        harness.World.AddComponentImmediate(entity, transform);
+    }
     harness.RunAndReadAnchor();
     return harness.Services.GetFeature<Engine::Renderer::SkyRenderFeature>()->GetSettings().planet;
 }
@@ -905,10 +918,22 @@ TEST(SkyPlanetFromTerrain, ASphericalTerrainGivesItsPlanetWithEarthsAtmosphereSh
     const Rendering::SkyPlanet planet =
         SkyPlanetWithTerrain(Components::TerrainDomain::Spherical, Rendering::SkyPlanet::kEarthAtmosphereShare);
     EXPECT_TRUE(planet.Spherical);
-    EXPECT_EQ(planet.Center.LengthSquared(), 0.0f);
+    EXPECT_EQ(planet.Center, Mathematics::WorldPosition{});
     EXPECT_EQ(planet.Radius, kPlanetRadiusMeters);
     // 100 km over 6360 km of a 600 km planet.
     EXPECT_NEAR(planet.AtmosphereHeight, 9433.96f, 0.01f);
+}
+
+// A planet whose entity stands at (8192, 0, -4096): the sky's planet is centered on the entity.
+TEST(SkyPlanetFromTerrain, APlanetAwayFromTheOriginGivesTheSkyItsEntityAsTheCenter)
+{
+    const Mathematics::WorldPosition center{8192.0, 0.0, -4096.0};
+    const Rendering::SkyPlanet planet = SkyPlanetWithTerrain(
+        Components::TerrainDomain::Spherical, Rendering::SkyPlanet::kEarthAtmosphereShare, 0.0f, &center);
+    EXPECT_TRUE(planet.Spherical);
+    EXPECT_NEAR(planet.Center.X, center.X, 1.0e-3);
+    EXPECT_NEAR(planet.Center.Y, center.Y, 1.0e-3);
+    EXPECT_NEAR(planet.Center.Z, center.Z, 1.0e-3);
 }
 
 TEST(SkyPlanetFromTerrain, AnAuthoredShareSetsTheAtmosphereHeight)
@@ -935,9 +960,287 @@ TEST(SkyPlanetFromTerrain, APlanarTerrainKeepsTheFlatPlanet)
         SkyPlanetWithTerrain(Components::TerrainDomain::Planar, Rendering::SkyPlanet::kEarthAtmosphereShare);
     const Rendering::SkyPlanet flat{};
     EXPECT_FALSE(planet.Spherical);
-    EXPECT_EQ(planet.Center.y, flat.Center.y);
+    EXPECT_EQ(planet.Center.Y, flat.Center.Y);
     EXPECT_EQ(planet.Radius, flat.Radius);
     EXPECT_EQ(planet.AtmosphereHeight, flat.AtmosphereHeight);
+}
+
+namespace
+{
+
+// A 600 km planet away from the origin, with a relief amplitude of 4 km.
+const Mathematics::WorldPosition kAwayCenter{8192.0, 0.0, -4096.0};
+constexpr float kReliefAmplitudeMeters = 4000.0f;
+// A 2 km planet, the size of a planet a flat scene holds as a prop.
+constexpr float kSmallPlanetRadiusMeters = 2000.0f;
+// The direction from a planet's center to the eye: off world +Y, so the planet's up and the flat planet's
+// up differ.
+const Mathematics::Vector3 kEyeRadial = Mathematics::Vector3(1.0f, 1.0f, 0.0f).Normalize();
+
+// What the sky and a view's light meter read at an eye.
+struct PlanetSeenFrom
+{
+    Rendering::SkyPlanet Planet;
+    Mathematics::Vector3 SkyUp;
+    Engine::Renderer::IncidentGround MeterGround;
+    float GroundAltitude = 0.0f;
+};
+
+// A scene of spherical and planar terrains under a sky, seen from one Game view.
+struct SkyPlanetScene
+{
+    SkySunAnchorHarness Harness;
+
+    SkyPlanetScene()
+    {
+        Harness.AddDirectional(kShippedSunLux, Components::LightUnit::Lux);
+        Harness.AddDefaultSky();
+    }
+
+    // A planet of `radius` centered at `center`; a relief amplitude above 0 adds its relief component.
+    void AddPlanet(const Mathematics::WorldPosition& center, float radius, float reliefAmplitude)
+    {
+        Components::Terrain terrain{};
+        terrain.Domain = Components::TerrainDomain::Spherical;
+        terrain.PlanetRadius = radius;
+        const ECS::EntityHandle entity = Harness.World.CreateEntity();
+        Harness.World.AddComponentImmediate(entity, terrain);
+        if (reliefAmplitude > 0.0f)
+        {
+            Components::TerrainPlanetRelief relief{};
+            relief.Amplitude = reliefAmplitude;
+            Harness.World.AddComponentImmediate(entity, relief);
+        }
+        Components::WorldTransform transform;
+        transform.Position = center;
+        Harness.World.AddComponentImmediate(entity, transform);
+    }
+
+    // A flat planar terrain `size` meters square, centered at `center`, with its heights in the terrain service.
+    void AddPlanarTerrain(const Mathematics::WorldPosition& center, float size)
+    {
+        constexpr float kHeightScale = 40.0f;
+        const TerrainECS::TerrainHandle handle = TerrainECS::TerrainService::Get().CreateTerrain(
+            Terrain::TerrainConfig::FromSamplesPerMeter(size, size, kHeightScale, 1.0f));
+        Components::Terrain terrain{};
+        terrain.SizeX = size;
+        terrain.SizeZ = size;
+        terrain.HeightScale = kHeightScale;
+        terrain.TerrainDataHandle = handle.Index;
+        terrain.TerrainDataGeneration = handle.Generation;
+        const ECS::EntityHandle entity = Harness.World.CreateEntity();
+        Harness.World.AddComponentImmediate(entity, terrain);
+        Components::WorldTransform transform;
+        transform.Position = center;
+        Harness.World.AddComponentImmediate(entity, transform);
+    }
+
+    PlanetSeenFrom SeenFrom(const Mathematics::WorldPosition& eye)
+    {
+        const Rendering::CameraId camera = Harness.Services.Views().AllocateCamera("Game View");
+        Rendering::CameraData data{};
+        Engine::Renderer::SetCameraEye(data, eye);
+        Harness.Services.Views().SetCameraData(camera, data, Rendering::CameraRanges{});
+        Harness.Services.Views().AllocateView("Game View", camera, Rendering::ViewPurpose::Game);
+        Harness.RunAndReadAnchor();
+        const Rendering::SkySettings& settings =
+            Harness.Services.GetFeature<Engine::Renderer::SkyRenderFeature>()->GetSettings();
+        return {settings.planet, Rendering::ResolveSkyPlanetEye(eye, settings.planet).Up,
+                Engine::Renderer::ReadIncidentGround(Harness.Services, eye), settings.groundAltitudeUnderCamera};
+    }
+};
+
+// The point `distance` meters from `center` along kEyeRadial.
+Mathematics::WorldPosition EyeFrom(const Mathematics::WorldPosition& center, double distance)
+{
+    return {center.X + kEyeRadial.x * distance, center.Y + kEyeRadial.y * distance, center.Z};
+}
+
+// The radius of a planet's deepest ground: the inner radius of its relief shell.
+double DeepestGround(float radius, const Components::TerrainPlanetRelief& relief)
+{
+    return TerrainECS::PlanetReliefShellOf(radius, relief).Inner;
+}
+
+Components::TerrainPlanetRelief ReliefOf(float amplitude)
+{
+    Components::TerrainPlanetRelief relief{};
+    relief.Amplitude = amplitude;
+    return relief;
+}
+
+void ExpectFlatPlanet(const PlanetSeenFrom& seen, const std::string& where)
+{
+    EXPECT_FALSE(seen.Planet.Spherical) << where;
+    EXPECT_EQ(seen.SkyUp.y, 1.0f) << where << ": the sky's up";
+    EXPECT_EQ(seen.MeterGround.Up.y, 1.0f) << where << ": the meter's ground";
+    EXPECT_EQ(seen.MeterGround.HorizonDip, 0.0f) << where;
+}
+
+void ExpectPlanet(const PlanetSeenFrom& seen, const Mathematics::WorldPosition& center, const std::string& where)
+{
+    EXPECT_TRUE(seen.Planet.Spherical) << where;
+    EXPECT_EQ(seen.Planet.Center, center) << where;
+    EXPECT_NEAR(seen.SkyUp.x, kEyeRadial.x, 1e-5f) << where << ": the sky's up";
+    EXPECT_NEAR(seen.MeterGround.Up.x, kEyeRadial.x, 1e-5f) << where << ": the meter's ground";
+}
+
+} // namespace
+
+// The planet and the eye of the scene of issue 8822: a 2 km planet with no relief component at (0, 150, -700),
+// and the Scene View's eye at (400, 300, 400) over open water, 820 m under the planet's ground. The sky and the
+// meter read the flat planet.
+TEST(SkyPlanetFromTerrain, AnEyeOverOpenWaterFarUnderASmallPlanetsGroundGetsTheFlatPlanet)
+{
+    SkyPlanetScene scene;
+    scene.AddPlanet(Mathematics::WorldPosition{0.0, 150.0, -700.0}, kSmallPlanetRadiusMeters, 0.0f);
+    const PlanetSeenFrom seen = scene.SeenFrom(Mathematics::WorldPosition{400.0, 300.0, 400.0});
+    EXPECT_FALSE(seen.Planet.Spherical);
+    EXPECT_EQ(seen.SkyUp.y, 1.0f) << "the sky's up";
+    EXPECT_EQ(seen.MeterGround.Up.y, 1.0f) << "the meter's ground";
+}
+
+// An eye deeper inside a planet's sphere than its relief shell reads the flat planet, whose up is world +Y.
+TEST(SkyPlanetFromTerrain, AnEyeUnderThePlanetsReliefShellGetsTheFlatPlanet)
+{
+    const double deepest = DeepestGround(kPlanetRadiusMeters, ReliefOf(kReliefAmplitudeMeters));
+    for (const double distance : {0.5 * kPlanetRadiusMeters, deepest - 1.0})
+    {
+        SkyPlanetScene scene;
+        scene.AddPlanet(kAwayCenter, kPlanetRadiusMeters, kReliefAmplitudeMeters);
+        ExpectFlatPlanet(scene.SeenFrom(EyeFrom(kAwayCenter, distance)), std::to_string(distance) + " m from the center");
+    }
+}
+
+// An eye over a planar terrain outside every planet's sphere stands on that terrain: the flat planet.
+TEST(SkyPlanetFromTerrain, AnEyeOverAPlanarTerrainOutsideAPlanetGetsTheFlatPlanet)
+{
+    SkyPlanetScene scene;
+    scene.AddPlanet(Mathematics::WorldPosition{}, kSmallPlanetRadiusMeters, 0.0f);
+    scene.AddPlanarTerrain(Mathematics::WorldPosition{10000.0, 0.0, 0.0}, 512.0f);
+    ExpectFlatPlanet(scene.SeenFrom(Mathematics::WorldPosition{10000.0, 300.0, 0.0}), "over the planar terrain");
+}
+
+// A 512 m planar terrain at the origin and a 2 km planet 10 km away along -Z, the far scene of issue 8822.
+struct FlatTerrainAndFarPlanet
+{
+    const Mathematics::WorldPosition PlanetCenter{0.0, 150.0, -10000.0};
+    SkyPlanetScene Scene;
+
+    FlatTerrainAndFarPlanet()
+    {
+        Scene.AddPlanet(PlanetCenter, kSmallPlanetRadiusMeters, 0.0f);
+        Scene.AddPlanarTerrain(Mathematics::WorldPosition{}, 512.0f);
+    }
+};
+
+// An eye beside the planar terrain, outside its footprint, is far nearer to it than to the planet's surface: the flat
+// planet. The eye is (400, 300, 400): about 0.3 km from the terrain's box and 8.4 km from the planet's surface.
+TEST(SkyPlanetFromTerrain, AnEyeBesideAFlatTerrainWithAPlanetFarAwayGetsTheFlatPlanet)
+{
+    FlatTerrainAndFarPlanet world;
+    ExpectFlatPlanet(world.Scene.SeenFrom(Mathematics::WorldPosition{400.0, 300.0, 400.0}), "beside the planar terrain");
+}
+
+// An eye 55 m over the far planet's surface is nearer to it than to the planar terrain: the planet.
+TEST(SkyPlanetFromTerrain, AnEyeNearerToThePlanetsSurfaceThanToAFlatTerrainGetsThePlanet)
+{
+    FlatTerrainAndFarPlanet world;
+    ExpectPlanet(world.Scene.SeenFrom(EyeFrom(world.PlanetCenter, kSmallPlanetRadiusMeters + 55.0)), world.PlanetCenter,
+                 "55 m over the far planet");
+}
+
+// An eye over the planar terrain's footprint keeps the flat planet.
+TEST(SkyPlanetFromTerrain, AnEyeOverAFlatTerrainWithAPlanetFarAwayGetsTheFlatPlanet)
+{
+    FlatTerrainAndFarPlanet world;
+    ExpectFlatPlanet(world.Scene.SeenFrom(Mathematics::WorldPosition{0.0, 300.0, 0.0}), "over the planar terrain");
+}
+
+// Beside the planar terrain the sky is the flat planet's and the far planet is the only terrain that covers the eye:
+// the ground under the camera reads 0, the value with no terrain under the eye.
+TEST(SkyPlanetFromTerrain, AnEyeBesideAFlatTerrainReadsNoGroundUnderTheCamera)
+{
+    FlatTerrainAndFarPlanet world;
+    const PlanetSeenFrom seen = world.Scene.SeenFrom(Mathematics::WorldPosition{400.0, 300.0, 400.0});
+    EXPECT_FALSE(seen.Planet.Spherical);
+    EXPECT_EQ(seen.GroundAltitude, 0.0f);
+}
+
+// An eye 10 m over a 600 km planet, with a 2 km planet whose center is 100 km from the eye: the small planet's
+// center is nearer, the large planet's surface is nearer. A planet counts by its surface: the large one.
+TEST(SkyPlanetFromTerrain, APlanetCountsByTheDistanceToItsSurfaceNotToItsCenter)
+{
+    const Mathematics::WorldPosition eye = EyeFrom(kAwayCenter, kPlanetRadiusMeters + 10.0);
+    const Mathematics::WorldPosition smallCenter{eye.X + 100000.0, eye.Y, eye.Z};
+    SkyPlanetScene scene;
+    scene.AddPlanet(kAwayCenter, kPlanetRadiusMeters, kReliefAmplitudeMeters);
+    scene.AddPlanet(smallCenter, kSmallPlanetRadiusMeters, 0.0f);
+    ExpectPlanet(scene.SeenFrom(eye), kAwayCenter, "10 m over the large planet");
+}
+
+// An eye 10 m beside the planar terrain's footprint but 960 m over its box's top, 500 m from a planet's surface:
+// the box's height makes the planet the nearest surface.
+TEST(SkyPlanetFromTerrain, TheHeightOfAFlatTerrainsBoxCountsInItsDistance)
+{
+    const Mathematics::WorldPosition eye{266.0, 1000.0, 0.0};
+    const Mathematics::WorldPosition center{266.0, 1000.0, -2500.0};
+    SkyPlanetScene scene;
+    scene.AddPlanarTerrain(Mathematics::WorldPosition{}, 512.0f);
+    scene.AddPlanet(center, kSmallPlanetRadiusMeters, 0.0f);
+    const PlanetSeenFrom seen = scene.SeenFrom(eye);
+    EXPECT_TRUE(seen.Planet.Spherical);
+    EXPECT_EQ(seen.Planet.Center, center);
+}
+
+// With no terrain service a planet still counts for the sky and a planar terrain does not: beside the planar
+// terrain the far planet is the sky's planet.
+TEST(SkyPlanetFromTerrain, WithNoTerrainServiceOnlyAPlanetCountsForTheSky)
+{
+    FlatTerrainAndFarPlanet world;
+    TerrainECS::TerrainService::Shutdown();
+    const PlanetSeenFrom seen = world.Scene.SeenFrom(Mathematics::WorldPosition{400.0, 300.0, 400.0});
+    EXPECT_TRUE(seen.Planet.Spherical);
+    EXPECT_EQ(seen.Planet.Center, world.PlanetCenter);
+}
+
+// With two planets, an eye 1 m over the second planet's deepest ground gets the second planet: its depth test
+// reads the second planet's own radius and relief, not the first planet's.
+TEST(SkyPlanetFromTerrain, AnEyeOnTheSecondOfTwoPlanetsGetsTheSecond)
+{
+    constexpr float kSecondRadiusMeters = 1000.0f;
+    constexpr float kSecondReliefMeters = 20.0f;
+    const Mathematics::WorldPosition second{20000.0, 0.0, 0.0};
+    SkyPlanetScene scene;
+    scene.AddPlanet(Mathematics::WorldPosition{}, kSmallPlanetRadiusMeters, 0.0f);
+    scene.AddPlanet(second, kSecondRadiusMeters, kSecondReliefMeters);
+    const double deepest = DeepestGround(kSecondRadiusMeters, ReliefOf(kSecondReliefMeters));
+    ExpectPlanet(scene.SeenFrom(EyeFrom(second, deepest + 1.0)), second, "1 m over the second planet's deepest ground");
+}
+
+// A planet with no relief component draws the default relief, so an eye under its radius but inside the default
+// relief shell is on its ground and keeps the planet.
+TEST(SkyPlanetFromTerrain, AnEyeInsideTheDefaultReliefOfAPlanetWithNoReliefKeepsThePlanet)
+{
+    const double deepest = DeepestGround(kSmallPlanetRadiusMeters, Components::TerrainPlanetRelief{});
+    ASSERT_LT(deepest, kSmallPlanetRadiusMeters - 1.0);
+    SkyPlanetScene scene;
+    scene.AddPlanet(kAwayCenter, kSmallPlanetRadiusMeters, 0.0f);
+    ExpectPlanet(scene.SeenFrom(EyeFrom(kAwayCenter, deepest + 1.0)), kAwayCenter, "inside the default relief shell");
+}
+
+// An eye on the planet keeps it, centered on its entity: on the surface, 1 m over its deepest ground, and far out in
+// space. The sky's up and the meter's ground are the radial.
+TEST(SkyPlanetFromTerrain, AnEyeOnThePlanetOrOverItKeepsThePlanet)
+{
+    const double deepest = DeepestGround(kPlanetRadiusMeters, ReliefOf(kReliefAmplitudeMeters));
+    for (const double distance : {kPlanetRadiusMeters + 1.7, deepest + 1.0, 10.0 * kPlanetRadiusMeters})
+    {
+        SkyPlanetScene scene;
+        scene.AddPlanet(kAwayCenter, kPlanetRadiusMeters, kReliefAmplitudeMeters);
+        ExpectPlanet(scene.SeenFrom(EyeFrom(kAwayCenter, distance)), kAwayCenter,
+                     std::to_string(distance) + " m from the center");
+    }
 }
 
 // The air scales with the atmosphere's height, so a thin atmosphere is as deep straight up as
@@ -951,7 +1254,7 @@ TEST(SkyPlanetFromTerrain, AScaledAtmosphereKeepsEarthsZenithOpticalDepth)
     EXPECT_EQ(earth.betaRayleigh[2], 33.100e-6f);
 
     Rendering::SkyPlanet small{};
-    small.Center = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    small.Center = Mathematics::WorldPosition{};
     small.Radius = 2000.0f;
     small.AtmosphereHeight = small.Radius * Rendering::SkyPlanet::kEarthAtmosphereShare;
     small.Spherical = true;

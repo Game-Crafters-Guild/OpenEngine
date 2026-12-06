@@ -1,7 +1,8 @@
 // SceneLoader on a headless engine: the read runs before the clear, Revealed waits for the tracker,
 // a newer load cancels an older one, Shutdown waits for every read, user systems start once across
-// loads, OnInstantiated sees the lines that did not apply, and a load sets the resolve slice. An
-// additive load keeps the world and its tick, waits for the tracker, and fails while another load runs.
+// loads, OnInstantiated sees the lines that did not apply, a material that the scene embeds loads, and a
+// load sets the resolve slice. An additive load keeps the world and its tick, waits for the tracker, and
+// fails while another load runs.
 // A load with PauseWorldDrawing pauses the cameras, resumes the ones it paused, and counts ready frames.
 //
 // Frames run through Application::Tick. While a test holds every job worker, so that a read
@@ -11,9 +12,11 @@
 #include "Assets/AssetManager.h"
 #include "Components/Name.h"
 #include "Components/Rendering/Camera.h"
+#include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "DeathTestChild.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
@@ -21,12 +24,14 @@
 #include "Engine/Hosting/RuntimeHost.h"
 #include "Engine/Loading/SceneLoadInstantiated.h"
 #include "Engine/Loading/SceneLoader.h"
+#include "EngineLogCapture.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "NativeScripting/UserSystemRegistry.h"
 #include "Scene/SceneIO.h"
 #include "SceneLoadTracker/SceneLoadTracker.h"
 #include "Scripting/ScriptsConfig.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -62,6 +67,7 @@ struct SceneLoaderTestAccess
     }
     static void Shutdown(SceneLoader& loader) { loader.Shutdown(); }
     static SceneLoadState* Current(SceneLoader& loader) { return loader.m_Current.get(); }
+    static std::optional<std::uint64_t> HiddenWorld(const SceneLoader& loader) { return loader.m_HiddenWorld; }
     static std::chrono::microseconds ResolveSlice(const Engine::Renderer::RenderingLoop& loop)
     {
         return loop.m_ResolveSlice;
@@ -179,6 +185,16 @@ class CameraCreatingUserSystem final : public NativeScripting::IUserSystem
     bool Started = false;
 };
 
+// Cancels every load in OnStart, as a game's native system can when it refuses the scene it starts in.
+class CancellingUserSystem final : public NativeScripting::IUserSystem
+{
+  public:
+    void OnStart(ECS::World&) override { EngineCore::GetInstance().GetSceneLoader().CancelAll(); }
+    void OnUpdate(ECS::World&, float) override {}
+    void OnDestroy(ECS::World&) override {}
+    const char* Name() const override { return "CancellingUserSystem"; }
+};
+
 SceneLoadRequest ProbedRequest(const char* scene, std::atomic<int>& released, std::atomic<bool>& offMainThread)
 {
     auto probe = std::make_shared<ReleaseProbe>(released, offMainThread);
@@ -273,6 +289,9 @@ class SceneLoaderTest : public ::testing::Test
         return done();
     }
 
+    // The child process of the tests of a hook that cancels and throws. Returns the child's exit code.
+    int RunAHookThatCancelsAndThrows(bool cancelAllAfterTheThrow);
+
     // Loads `scene` and runs frames until it is revealed.
     bool Show(const char* scene)
     {
@@ -304,6 +323,27 @@ class SceneLoaderTest : public ::testing::Test
                         paused = camera.WorldDrawingPaused;
                 });
         return paused;
+    }
+
+    // True while the loader hides the primary world in the views that follow its active camera.
+    static bool WorldHidden() { return SceneLoaderTestAccess::HiddenWorld(Loader()).has_value(); }
+
+    // True when the camera named `name` exists and its view presents the world it draws.
+    static bool WorldShown(std::string_view name)
+    {
+        return CameraPaused(name) == false && !WorldHidden();
+    }
+
+    // Counts this frame in `shownFrames` when the camera named `name` shows the world before Revealed.
+    static void CountFrameShownBeforeRevealed(int& shownFrames, bool revealed, std::string_view name)
+    {
+        shownFrames += !revealed && WorldShown(name) ? 1 : 0;
+    }
+
+    static std::size_t LinesWith(const std::vector<std::string>& lines, std::string_view text)
+    {
+        return static_cast<std::size_t>(std::ranges::count_if(
+            lines, [text](const std::string& line) { return line.find(text) != std::string::npos; }));
     }
 
     static void SetCameraPaused(std::string_view name, bool paused)
@@ -390,6 +430,21 @@ TEST_F(SceneLoaderTest, TheInstantiatedHandlerSeesTheLinesThatDidNotApply)
     EXPECT_EQ(skips[0].component, "Name");
     EXPECT_EQ(skips[0].field, "nickname");
     EXPECT_TRUE(Holds("D")) << "a line that does not apply leaves the rest of the scene";
+}
+
+TEST_F(SceneLoaderTest, AMaterialEmbeddedInTheSceneLoadsIntoTheAssetManager)
+{
+    WriteFile(m_Root / "Assets/Scenes/Embed.scene",
+              "[scene name=\"Embed\" version=1]\n[embed id=\"mat\" type=\"Material\"]\nroughness = 0.25\n"
+              "[entity id=\"e\"]\nName.value = \"Embed user\"\nMeshRenderer.material = #mat\n");
+    ASSERT_TRUE(Show("Scenes/Embed.scene"));
+
+    GUID material = GUID::Null();
+    EngineCore::GetInstance().GetPrimaryWorld()->Query<ECS::Read<Components::MeshRenderer>>().Each(
+        [&](const Components::MeshRenderer& renderer) { material = renderer.materialAssetGuid.ToGuid(); });
+    ASSERT_FALSE(material.IsNull()) << "the entity refers to the embed";
+    EXPECT_TRUE(EngineCore::GetInstance().GetAssetManager().IsAssetLoaded(material))
+        << "the load makes the embed a loaded material";
 }
 
 TEST_F(SceneLoaderTest, UserSystemsStartAtTheFirstInstantiateAndALaterLoadKeepsThem)
@@ -1218,9 +1273,11 @@ TEST_F(SceneLoaderTest, ANewerPausingLoadTakesOverThePauseFromALoadThatResumed)
     std::optional<bool> newPausedAtReady;
     SceneLoadOperation newer = Loader().Load({.Scene = "Scenes/CamC.scene", .PauseWorldDrawing = true});
     const EventSubscription newerReadySub = newer.Ready() += [&] { newPausedAtReady = CameraPaused("C camera"); };
+    ASSERT_TRUE(WorldHidden()) << "the older load resumed the world hidden";
     m_Application->Tick();
     EXPECT_TRUE(olderCancelled);
     EXPECT_EQ(CameraPaused("B camera"), true) << "the newer load pauses the world that the older load resumed";
+    EXPECT_FALSE(WorldHidden()) << "in the same tick, so no frame shows the world between the loads";
     ASSERT_TRUE(TickUntil([&] { return newPausedAtReady.has_value(); }));
     EXPECT_FALSE(olderReady);
     EXPECT_EQ(newPausedAtReady, false) << "the newer load resumes the world";
@@ -1315,3 +1372,458 @@ TEST_F(SceneLoaderTest, WithoutPauseWorldDrawingALoadLeavesTheCamerasAndIsReadyA
     ASSERT_TRUE(instantiatedFrame.has_value());
     EXPECT_EQ(*readyFrame, *instantiatedFrame + 1) << "Ready comes with the first snapshot after the instantiate";
 }
+
+// From Load to Revealed no frame shows the world, also while late work of a live frame holds the load
+// after the resume: the live frames draw the world hidden. The Revealed handlers see it shown.
+TEST_F(SceneLoaderTest, APausingLoadShowsNoFrameOfTheWorldUntilItIsRevealed)
+{
+    Tracker::Category builds = LoadTracker().RegisterCategory({.Id = "test.builds", .Label = "Building"});
+    SceneLoadOperation load = Loader().Load({.Scene = "Scenes/CamB.scene", .PauseWorldDrawing = true});
+    bool revealed = false;
+    std::optional<bool> shownAtRevealed;
+    const EventSubscription revealedSub = load.Revealed() += [&]
+    {
+        revealed = true;
+        shownAtRevealed = WorldShown("B camera");
+    };
+    int shownFrames = 0;
+    ASSERT_TRUE(TickUntil(
+        [&]
+        {
+            CountFrameShownBeforeRevealed(shownFrames, revealed, "B camera");
+            return CameraPaused("B camera") == false;
+        }));
+    Tracker::WorkTicket late = builds.BeginWork(LoadTracker().Intern("late"), 1.0);
+    for (int frame = 0; frame < SceneLoader::kReadyFramesAfterResume + 1; ++frame)
+    {
+        m_Application->Tick();
+        CountFrameShownBeforeRevealed(shownFrames, revealed, "B camera");
+    }
+    ASSERT_FALSE(revealed) << "the late work holds the load";
+    late.Complete();
+    ASSERT_TRUE(TickUntil(
+        [&]
+        {
+            CountFrameShownBeforeRevealed(shownFrames, revealed, "B camera");
+            return revealed;
+        }));
+    EXPECT_EQ(shownFrames, 0) << "frames from Load that showed the world before Revealed";
+    EXPECT_EQ(shownAtRevealed, true) << "Reveal shows the world before the Revealed handlers run";
+}
+
+// A load with no late work is revealed kReadyFramesAfterResume frames after the resume, as a load
+// whose world is not hidden, and the fail-safe stays silent.
+TEST_F(SceneLoaderTest, APausingLoadWithNoLateWorkIsRevealedAfterTheReadyFramesAndLogsNoError)
+{
+    std::vector<std::string> errors;
+    const TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+    SceneLoadOperation load = Loader().Load({.Scene = "Scenes/CamB.scene", .PauseWorldDrawing = true});
+    bool revealed = false;
+    const EventSubscription revealedSub = load.Revealed() += [&] { revealed = true; };
+    ASSERT_TRUE(TickUntil([&] { return CameraPaused("B camera") == false; }));
+    EXPECT_TRUE(WorldHidden()) << "the live frames draw the world hidden";
+    int framesAfterResume = 0;
+    for (; framesAfterResume < SceneLoader::kReadyFramesAfterResume + 2 && !revealed; ++framesAfterResume)
+        m_Application->Tick();
+    EXPECT_TRUE(revealed);
+    EXPECT_EQ(framesAfterResume, SceneLoader::kReadyFramesAfterResume);
+    EXPECT_FALSE(WorldHidden());
+    EXPECT_EQ(LinesWith(errors, "shows the world"), 0u);
+}
+
+TEST_F(SceneLoaderTest, ANewerLoadWithoutTheSwitchShowsTheWorldThatALoadHid)
+{
+    SceneLoadOperation older = Loader().Load({.Scene = "Scenes/CamB.scene", .PauseWorldDrawing = true});
+    ASSERT_TRUE(TickUntil([&] { return CameraPaused("B camera") == false; }));
+    ASSERT_TRUE(WorldHidden());
+
+    SceneLoadOperation newer = Loader().Load({.Scene = "Scenes/Missing.scene"});
+    m_Application->Tick();
+    EXPECT_TRUE(WorldShown("B camera")) << "the newer load shows the world in the frame that it starts";
+}
+
+TEST_F(SceneLoaderTest, ShutdownShowsTheWorldThatALoadHid)
+{
+    SceneLoadOperation load = Loader().Load({.Scene = "Scenes/CamB.scene", .PauseWorldDrawing = true});
+    ASSERT_TRUE(TickUntil([&] { return CameraPaused("B camera") == false; }));
+    ASSERT_TRUE(WorldHidden());
+    SceneLoaderTestAccess::Shutdown(Loader());
+    EXPECT_TRUE(WorldShown("B camera"));
+}
+
+// CancelAll() before the resume, while the load pauses the world's drawing: the Cancelled handlers
+// see the cameras that the load paused draw again.
+TEST_F(SceneLoaderTest, CancelAllBeforeTheResumeResumesTheCamerasThatTheLoadPaused)
+{
+    ASSERT_TRUE(Show("Scenes/CamA.scene"));
+    SceneLoadOperation load = Loader().Load({.Scene = "Scenes/CamB.scene", .PauseWorldDrawing = true});
+    std::optional<bool> pausedAtCancelled;
+    const EventSubscription cancelledSub = load.Cancelled() += [&] { pausedAtCancelled = CameraPaused("A camera"); };
+    m_Application->Tick();
+    ASSERT_EQ(CameraPaused("A camera"), true) << "the load pauses the shown scene's cameras";
+    ASSERT_FALSE(WorldHidden());
+    ASSERT_TRUE(Loader().IsLoading());
+
+    Loader().CancelAll();
+    EXPECT_EQ(pausedAtCancelled, false) << "the cancel resumes the cameras before Cancelled";
+    EXPECT_EQ(CameraPaused("A camera"), false);
+    EXPECT_FALSE(Loader().IsLoading());
+}
+
+// Block case of the fail-safe: a gate that starts to wait after the resume and never clears. At
+// kMaxSecondsToReadyAfterResume the load shows the world, and one Error names the gate's reason.
+TEST_F(SceneLoaderTest, AGateThatNeverClearsAfterTheResumeShowsTheWorldAtTheCapWithOneError)
+{
+    bool waiting = false;
+    Tracker::Category builds = LoadTracker().RegisterCategory({.Id = "test.builds", .Label = "Building"});
+    const Tracker::Gate gate = builds.RegisterGate(
+        [&waiting]
+        {
+            if (!waiting)
+                return Tracker::GateReport{};
+            return Tracker::GateReport{
+                .State = Tracker::GateState::Waiting, .Reason = "the test pipeline never builds", .Pending = 1};
+        });
+    SceneLoadOperation load = Loader().Load({.Scene = "Scenes/CamB.scene", .PauseWorldDrawing = true});
+    bool revealed = false;
+    const EventSubscription revealedSub = load.Revealed() += [&] { revealed = true; };
+    ASSERT_TRUE(TickUntil([&] { return CameraPaused("B camera") == false; }));
+    waiting = true;
+    m_Application->Tick();
+    m_Application->Tick();
+    ASSERT_FALSE(revealed);
+    ASSERT_TRUE(WorldHidden());
+
+    std::vector<std::string> errors;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+        const auto afterCap = std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(SceneLoader::kMaxSecondsToReadyAfterResume + 1.0));
+        SceneLoaderTestAccess::Tick(Loader(), Clock::now() + afterCap);
+    }
+    EXPECT_TRUE(revealed);
+    EXPECT_TRUE(WorldShown("B camera"));
+    ASSERT_EQ(LinesWith(errors, "shows the world"), 1u);
+    EXPECT_EQ(LinesWith(errors, "the test pipeline never builds"), 1u) << "the Error names what holds the load";
+}
+
+#if GTEST_HAS_DEATH_TEST
+// CancelAll() from the Ready handler of a load that reveals at ready: the load raises Cancelled and
+// never Revealed. A child process runs it, so a crash in the loader fails this test and the suite
+// goes on. The child's exit code: 1 no Cancelled, 2 Revealed, 3 still loading.
+TEST_F(SceneLoaderTest, CancelAllFromTheReadyHandlerEndsTheLoadBeforeItsReveal)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            TestUtils::SuppressCrtDialogsInDeathTestChild();
+            bool cancelled = false;
+            bool revealed = false;
+            SceneLoadOperation load = Loader().Load({.Scene = "Scenes/A.scene"});
+            const EventSubscription readySub = load.Ready() += [] { Loader().CancelAll(); };
+            const EventSubscription cancelledSub = load.Cancelled() += [&cancelled] { cancelled = true; };
+            const EventSubscription revealedSub = load.Revealed() += [&revealed] { revealed = true; };
+            const bool ended = TickUntil([&cancelled] { return cancelled; });
+            m_Application->Tick();
+            // The engine is still up: _Exit runs no static destructor.
+            std::_Exit(!ended ? 1 : revealed ? 2 : Loader().IsLoading() ? 3 : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif
+
+// CancelAll() from OnInstantiated of a load that pauses the world's drawing: the loader takes none of
+// the load's later steps, so the new scene's cameras draw, no user system starts and no load is left.
+TEST_F(SceneLoaderTest, CancelAllFromOnInstantiatedLeavesTheNewSceneCamerasDrawing)
+{
+    CountingUserSystem counter;
+    ASSERT_TRUE(NativeScripting::RegisterUserSystem(&counter));
+    bool cancelled = false;
+    bool ready = false;
+    SceneLoadOperation load =
+        Loader().Load({.Scene = "Scenes/CamB.scene",
+                       .OnInstantiated = [](SceneLoadInstantiated&) { Loader().CancelAll(); },
+                       .PauseWorldDrawing = true});
+    const EventSubscription cancelledSub = load.Cancelled() += [&cancelled] { cancelled = true; };
+    const EventSubscription readySub = load.Ready() += [&ready] { ready = true; };
+    const bool ended = TickUntil([&cancelled] { return cancelled; });
+    for (int frame = 0; frame < 10; ++frame)
+        m_Application->Tick();
+    // The registry keeps a raw pointer: stop and drop the system before it goes out of scope.
+    if (ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld())
+        NativeScripting::StopUserSystems(*world);
+    NativeScripting::ClearUserSystems();
+    ASSERT_TRUE(ended);
+    EXPECT_EQ(CameraPaused("B camera"), false) << "no load is left to resume the cameras";
+    EXPECT_FALSE(Loader().IsLoading());
+    EXPECT_FALSE(ready);
+    EXPECT_EQ(counter.Starts, 0) << "a cancelled load starts no user system";
+}
+
+// CancelAll() from a user system's OnStart, which the first load of the session calls after
+// OnInstantiated: the loader takes none of the load's later steps, so the cameras draw.
+TEST_F(SceneLoaderTest, CancelAllFromAUserSystemsOnStartLeavesTheNewSceneCamerasDrawing)
+{
+    CancellingUserSystem cancellingSystem;
+    ASSERT_TRUE(NativeScripting::RegisterUserSystem(&cancellingSystem));
+    bool cancelled = false;
+    SceneLoadOperation load = Loader().Load({.Scene = "Scenes/CamB.scene", .PauseWorldDrawing = true});
+    const EventSubscription cancelledSub = load.Cancelled() += [&cancelled] { cancelled = true; };
+    const bool ended = TickUntil([&cancelled] { return cancelled; });
+    for (int frame = 0; frame < 10; ++frame)
+        m_Application->Tick();
+    const std::optional<bool> pausedAfter = CameraPaused("B camera");
+    const bool loading = Loader().IsLoading();
+    // The registry keeps a raw pointer: stop and drop the system before it goes out of scope.
+    if (ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld())
+        NativeScripting::StopUserSystems(*world);
+    NativeScripting::ClearUserSystems();
+    ASSERT_TRUE(ended);
+    EXPECT_EQ(pausedAfter, false) << "no load is left to resume the cameras";
+    EXPECT_FALSE(loading);
+}
+
+#if GTEST_HAS_DEATH_TEST
+namespace
+{
+// A component of the shown scene whose remove hook cancels the loads, as a game's hook can.
+struct CancelOnRemove
+{
+    int Unused = 0;
+};
+
+// What the hooks below saw. Each death test's child process starts with them clear.
+int g_HookCalls = 0;
+bool g_LoadingInEveryHook = true;
+
+void CancelAllFromAHook()
+{
+    ++g_HookCalls;
+    g_LoadingInEveryHook = g_LoadingInEveryHook && EngineCore::GetInstance().GetSceneLoader().IsLoading();
+    EngineCore::GetInstance().GetSceneLoader().CancelAll();
+}
+
+void CancelAllOnRemove(CancelOnRemove&)
+{
+    CancelAllFromAHook();
+}
+
+void CancelAllOnAdd(Components::Name&)
+{
+    CancelAllFromAHook();
+}
+
+// The loads that the hooks below ask for, and the events that they raise.
+SceneLoadOperation g_BeforeCall;
+SceneLoadOperation g_AfterCall;
+EventSubscription g_BeforeCallCancelledSub;
+EventSubscription g_AfterCallCancelledSub;
+EventSubscription g_AfterCallRevealedSub;
+int g_BeforeCallCancelled = 0;
+int g_AfterCallCancelled = 0;
+bool g_AfterCallRevealed = false;
+
+void QueueCountedLoad(SceneLoadOperation& load, EventSubscription& cancelledSub, int& cancelled)
+{
+    load = EngineCore::GetInstance().GetSceneLoader().Load({.Scene = "Scenes/D.scene"});
+    cancelledSub = load.Cancelled() += [&cancelled] { ++cancelled; };
+}
+
+// The first call queues a load and then cancels. The second call cancels and then asks for a load. Later
+// calls only count.
+void CancelAllBetweenTwoLoadsOnAdd(Components::Name&)
+{
+    ++g_HookCalls;
+    SceneLoader& loader = EngineCore::GetInstance().GetSceneLoader();
+    if (g_HookCalls == 1)
+    {
+        QueueCountedLoad(g_BeforeCall, g_BeforeCallCancelledSub, g_BeforeCallCancelled);
+        loader.CancelAll();
+    }
+    else if (g_HookCalls == 2)
+    {
+        loader.CancelAll();
+        QueueCountedLoad(g_AfterCall, g_AfterCallCancelledSub, g_AfterCallCancelled);
+        g_AfterCallRevealedSub = g_AfterCall.Revealed() += [] { g_AfterCallRevealed = true; };
+    }
+}
+
+struct HookThrew
+{
+};
+
+// The first call queues a load, cancels and throws. Later calls only count.
+void CancelAllAndThrowOnAdd(Components::Name&)
+{
+    if (++g_HookCalls > 1)
+        return;
+    QueueCountedLoad(g_BeforeCall, g_BeforeCallCancelledSub, g_BeforeCallCancelled);
+    EngineCore::GetInstance().GetSceneLoader().CancelAll();
+    throw HookThrew{};
+}
+} // namespace
+
+// An add hook of the instantiate cancels and throws, and the throw leaves a direct loader tick. Then a
+// CancelAll() if asked, and a newer load. The loads that the hook's call took each raise one Cancelled, and
+// the newer load is revealed. Exit code: 1 no throw left the tick, 2 the load did not raise Cancelled once,
+// 3 the load queued before the call did not raise Cancelled once, 4 the newer load was cancelled, 5 it was
+// not revealed, 6 still loading.
+int SceneLoaderTest::RunAHookThatCancelsAndThrows(bool cancelAllAfterTheThrow)
+{
+    TestUtils::SuppressCrtDialogsInDeathTestChild();
+    ECS::World& world = *EngineCore::GetInstance().EnsurePrimaryWorld();
+    const ScopedSubscription hook = world.SubscribeOnAdd<Components::Name>(&CancelAllAndThrowOnAdd);
+    int cancelled = 0;
+    SceneLoadOperation load = Loader().Load({.Scene = "Scenes/D.scene"});
+    const EventSubscription cancelledSub = load.Cancelled() += [&cancelled] { ++cancelled; };
+    bool threw = false;
+    for (int frame = 0; frame < kFrameCap && !threw; ++frame)
+    {
+        try
+        {
+            SceneLoaderTestAccess::Tick(Loader(), Clock::now());
+        }
+        catch (const HookThrew&)
+        {
+            threw = true;
+        }
+        if (!threw)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (cancelAllAfterTheThrow)
+        Loader().CancelAll();
+    bool newerCancelled = false;
+    bool newerRevealed = false;
+    SceneLoadOperation newer = Loader().Load({.Scene = "Scenes/D.scene"});
+    const EventSubscription newerCancelledSub = newer.Cancelled() += [&newerCancelled] { newerCancelled = true; };
+    const EventSubscription newerRevealedSub = newer.Revealed() += [&newerRevealed] { newerRevealed = true; };
+    TickUntil([&] { return newerCancelled || newerRevealed; });
+    m_Application->Tick();
+    return !threw                       ? 1
+           : cancelled != 1             ? 2
+           : g_BeforeCallCancelled != 1 ? 3
+           : newerCancelled             ? 4
+           : !newerRevealed             ? 5
+           : Loader().IsLoading()       ? 6
+                                        : 0;
+}
+
+TEST_F(SceneLoaderTest, CancelAllFromAnAddHookThatThrowsEndsTheLoadsItTookAtTheNextTick)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    // The engine is still up: _Exit runs no static destructor.
+    EXPECT_EXIT(std::_Exit(RunAHookThatCancelsAndThrows(false)), ::testing::ExitedWithCode(0), "");
+}
+
+TEST_F(SceneLoaderTest, CancelAllAfterAnAddHookThatCancelledAndThrewEndsTheLoadsTheHookTook)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(RunAHookThatCancelsAndThrows(true)), ::testing::ExitedWithCode(0), "");
+}
+
+// Two add hooks of one instantiate call CancelAll(). A load queued before the first call raises Cancelled
+// once, with the load. A load asked for after the second call is still queued then, starts at the next tick
+// and is revealed. Exit code: 1 the hook did not run twice before Cancelled, 2 the load did not raise
+// Cancelled once, 3 the load queued before did not raise Cancelled once, 4 the later load was not queued at
+// Cancelled, 5 the later load was cancelled, 6 it was not revealed.
+TEST_F(SceneLoaderTest, CancelAllFromTwoAddHooksCancelsALoadQueuedBeforeAndKeepsALoadAskedForAfter)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            TestUtils::SuppressCrtDialogsInDeathTestChild();
+            ECS::World& world = *EngineCore::GetInstance().EnsurePrimaryWorld();
+            const ScopedSubscription hook = world.SubscribeOnAdd<Components::Name>(&CancelAllBetweenTwoLoadsOnAdd);
+            int cancelled = 0;
+            int hookCallsAtCancelled = 0;
+            bool laterQueuedAtCancelled = false;
+            SceneLoadOperation load = Loader().Load({.Scene = "Scenes/CamB.scene"});
+            const EventSubscription cancelledSub = load.Cancelled() += [&] {
+                ++cancelled;
+                hookCallsAtCancelled = g_HookCalls;
+                laterQueuedAtCancelled = Loader().IsLoading() && !SceneLoaderTestAccess::Current(Loader());
+            };
+            TickUntil([] { return g_AfterCallRevealed || g_AfterCallCancelled > 0; });
+            m_Application->Tick();
+            std::_Exit(hookCallsAtCancelled != 2     ? 1
+                       : cancelled != 1              ? 2
+                       : g_BeforeCallCancelled != 1  ? 3
+                       : !laterQueuedAtCancelled     ? 4
+                       : g_AfterCallCancelled != 0   ? 5
+                       : !g_AfterCallRevealed        ? 6
+                                                     : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+// CancelAll() from a remove hook that the clear of a single load runs: the load stays current until the
+// instantiate returns, then raises Cancelled and takes none of its later steps. The new scene is whole.
+// The child's exit code: 1 no hook ran, 2 not loading in a hook, 3 no Cancelled, 4 OnInstantiated ran,
+// 5 still loading, 6 the new scene is missing.
+TEST_F(SceneLoaderTest, CancelAllFromARemoveHookInTheClearEndsTheLoadWhenTheInstantiateReturns)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            TestUtils::SuppressCrtDialogsInDeathTestChild();
+            ECS::World& world = *EngineCore::GetInstance().EnsurePrimaryWorld();
+            world.Create(CancelOnRemove{});
+            const ScopedSubscription hook = world.SubscribeOnRemove<CancelOnRemove>(&CancelAllOnRemove);
+            bool cancelled = false;
+            bool instantiated = false;
+            SceneLoadOperation load = Loader().Load(
+                {.Scene = "Scenes/A.scene", .OnInstantiated = [&instantiated](SceneLoadInstantiated&) { instantiated = true; }});
+            const EventSubscription cancelledSub = load.Cancelled() += [&cancelled] { cancelled = true; };
+            const bool ended = TickUntil([&cancelled] { return cancelled; });
+            m_Application->Tick();
+            // The engine is still up: _Exit runs no static destructor.
+            std::_Exit(g_HookCalls == 0      ? 1
+                       : !g_LoadingInEveryHook ? 2
+                       : !ended               ? 3
+                       : instantiated         ? 4
+                       : Loader().IsLoading() ? 5
+                       : !Holds("A")          ? 6
+                                              : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+// CancelAll() from an add hook that the instantiate of a pausing load runs: the load stays current until
+// the instantiate returns, then raises Cancelled and takes none of its later steps, so the new scene's
+// cameras draw. The scene's two named entities run the hook twice, and the load raises one Cancelled.
+// The child's exit code: 1 no hook ran, 2 not loading in a hook, 3 no Cancelled, 4 OnInstantiated ran,
+// 5 still loading, 6 the camera is paused or missing, 7 Ready, 8 not two hook calls, 9 not one Cancelled.
+TEST_F(SceneLoaderTest, CancelAllFromAnAddHookInTheInstantiateLeavesTheNewSceneCamerasDrawing)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            TestUtils::SuppressCrtDialogsInDeathTestChild();
+            ECS::World& world = *EngineCore::GetInstance().EnsurePrimaryWorld();
+            const ScopedSubscription hook = world.SubscribeOnAdd<Components::Name>(&CancelAllOnAdd);
+            int cancelled = 0;
+            bool instantiated = false;
+            bool ready = false;
+            SceneLoadOperation load =
+                Loader().Load({.Scene = "Scenes/CamB.scene",
+                               .OnInstantiated = [&instantiated](SceneLoadInstantiated&) { instantiated = true; },
+                               .PauseWorldDrawing = true});
+            const EventSubscription cancelledSub = load.Cancelled() += [&cancelled] { ++cancelled; };
+            const EventSubscription readySub = load.Ready() += [&ready] { ready = true; };
+            const bool ended = TickUntil([&cancelled] { return cancelled > 0; });
+            for (int frame = 0; frame < 10; ++frame)
+                m_Application->Tick();
+            std::_Exit(g_HookCalls == 0                  ? 1
+                       : !g_LoadingInEveryHook             ? 2
+                       : !ended                           ? 3
+                       : instantiated                     ? 4
+                       : Loader().IsLoading()             ? 5
+                       : CameraPaused("B camera") != false ? 6
+                       : ready                            ? 7
+                       : g_HookCalls != 2                 ? 8
+                       : cancelled != 1                   ? 9
+                                                          : 0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+#endif

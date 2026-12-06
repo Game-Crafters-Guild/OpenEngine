@@ -10,22 +10,26 @@ A **Navigation Agent** walks a [Navigation Surface](navigation-surface.mdx) to a
 :::steps
 
 1. Select the entity that walks and choose **Add Component > Navigation > Navigation Agent**.
-2. Leave **Surface** empty when the scene has one Navigation Surface: the agent walks it. With several surfaces, pick the one the agent walks.
-3. Set **Speed**, **Acceleration**, **Stopping Distance**, **Radius**, and **Height** for the character.
+2. Leave **Surface** empty when the scene has one Navigation Surface: the agent walks it. With several surfaces, pick the one the agent walks. An agent steers around the agents of its own surface only: agents of two surfaces that overlap walk through each other.
+3. Set **Speed**, **Acceleration**, **Turn Speed**, **Stopping Distance**, **Radius**, and **Height** for the character.
 
 :::
 
+A change to these fields, or to **Avoidance Quality** and **Separation Weight**, from the inspector, a script or game code, applies to the agent while it walks or stands, on every kind of surface, within two simulation steps. The agent keeps its order. On a grid surface, a path the agent already walks keeps the clearance of the old **Radius** until the agent solves its path again: at a new order, or after its **Replan Interval**.
+
 The agent moves its entity's Transform. A physics body on the entity must be kinematic, so the body follows the Transform ([How a body moves](../physics/body-motion.mdx)). An agent on a dynamic body does not move, and its status says why.
+
+In the editor, agents move only in Play: an order given in edit mode waits, and the agent walks once you press Play. Stop puts the scene back as it was at Play, so the order waits again and runs at every Play until it is cleared.
 
 ## Order it from C++ and C#
 
-`SetDestination` orders the agent to a world point, in place of any order it has. The order is always kept: when something holds the agent back, such as a surface that is not baked yet, the order waits and goes on once that clears. `SetDestination` returns false only when the entity has no Navigation Agent. `GetStatus` follows the order, and `ClearDestination` stops the agent where it stands.
+`SetDestination` orders the agent to a world point, in place of any order it has. The point is a `WorldPosition` (meters in double), so an order far from the world origin is exact; the agent also steps in double, at the same speed wherever it stands. The order is always kept: when something holds the agent back, such as a surface that is not baked yet, the order waits and goes on once that clears. `SetDestination` returns false only when the entity has no Navigation Agent. `GetStatus` follows the order, and `ClearDestination` stops the agent where it stands.
 
 :::::tabs
 ::::tab[C++]
 
 ```cpp title="PathfindingECS/NavigationScriptApi.h"
-bool SetDestination(ECS::World& world, ECS::EntityHandle agent, Mathematics::Vector3 worldPoint);
+bool SetDestination(ECS::World& world, ECS::EntityHandle agent, Mathematics::WorldPosition worldPoint);
 void ClearDestination(ECS::World& world, ECS::EntityHandle agent);
 AgentStatus GetStatus(ECS::World& world, ECS::EntityHandle agent);
 ```
@@ -34,15 +38,23 @@ AgentStatus GetStatus(ECS::World& world, ECS::EntityHandle agent);
 ::::tab[C#]
 
 ```csharp title="GameEngine.Scripting.Bindings"
-public bool SetDestination(Vector3 worldPoint); // unit.Navigation.SetDestination(target)
-public void ClearDestination();                 // unit.Navigation.ClearDestination()
-public AgentStatus GetStatus();                 // unit.Navigation.GetStatus()
+public bool SetDestination(WorldPosition worldPoint); // unit.Navigation.SetDestination(target)
+public void ClearDestination();                       // unit.Navigation.ClearDestination()
+public AgentStatus GetStatus();                       // unit.Navigation.GetStatus()
 ```
 
 ::::
 :::::
 
-The path is solved on a later frame than the order, so read the status in the per-frame update, not on the frame of the order.
+The path is solved in a later simulation step than the order, so read the status in the update of a later frame, not on the frame of the order.
+
+Agents move on the [simulation clock](../scripting/time-and-the-simulation-clock.mdx#the-simulation-clock). The engine solves paths and moves the agents once per simulation step, so the same steps give the same places at any frame rate. Each frame draws the agent between its places at the last two steps, so the agent moves smoothly at any frame rate. The drawn agent trails its place in the simulation by less than one step, 1/60 s at the default step. When a game moves an agent by its Transform, the next step starts at the new place, and the agent is not drawn on the way from its old place. A write to the WorldTransform alone does not move an agent that has a Transform and no parent: the next frame draws the agent at its place again. A new agent is drawn where it is created. While the game is paused, the agents stay where they are drawn. A simulation system reads an agent's place from `NavigationAgentState::StepPosition` while `HasStepPosition` is set, because the `Transform` holds the drawn pose:
+
+```cpp title="Read an agent's place in a simulation system"
+const auto* state = world.GetComponent<Components::NavigationAgentState>(unit);
+if (state && state->HasStepPosition)
+    Follow(state->StepPosition); // the place after the last step, the same at any frame rate
+```
 
 :::::tabs
 ::::tab[C++]
@@ -52,7 +64,7 @@ The path is solved on a later frame than the order, so read the status in the pe
 
 using namespace GameEngine::Navigation;
 
-void OnClick(ECS::World& world, ECS::EntityHandle unit, Mathematics::Vector3 target)
+void OnClick(ECS::World& world, ECS::EntityHandle unit, Mathematics::WorldPosition target)
 {
     SetDestination(world, unit, target);
 }
@@ -71,7 +83,7 @@ void Update(ECS::World& world, ECS::EntityHandle unit)
 ::::tab[C#]
 
 ```csharp title="Send a unit to the point a player clicked, then to the next waypoint"
-void OnClick(Vector3 target)
+void OnClick(WorldPosition target)
 {
     unit.Navigation.SetDestination(target);
 }
@@ -91,6 +103,23 @@ void Update()
 
 The destination moves onto the walkable ground under or beside it, within 5 m above or below and twice the agent's **Radius** across. A point farther from the ground is refused: the order fails with `DestinationOffSurface`, and the log line gives the distance to the nearest walkable ground.
 
+## Facing
+
+The agent turns about the up axis to face the way it moves, on mesh and grid surfaces. **Turn Speed** is in degrees per second; at the default, 360, a half turn takes half a second. The turn runs on the simulation step, so the same steps give the same facing at any frame rate, and each frame draws the facing between the last two steps. Below 0.1 m/s the agent keeps its facing, so an agent that stops, arrives, or waits for other agents keeps the way it faced. When a game turns an agent, the next turn starts from that facing. A simulation system reads the facing from `NavigationAgentState::StepYaw`, in radians about up: 0 faces +Z, and a positive yaw turns +Z toward +X.
+
+The rotation of a turning agent is a turn about up only, with its scale kept: a pitch or a roll on the agent is lost when it turns. An agent that is the child of a turned entity with a uniform scale takes its turn in its parent's space, so it faces the way it moves in the world. Put a model that faces another way than +Z on a child entity. Set **Turn Speed** to 0 when the game turns its characters itself: navigation then does not change the rotation.
+
+## Agents that meet on a grid surface
+
+On a grid surface, a route goes round an agent that stands with no order when the way round is short, and it never cuts past the corner of that agent's cell. An agent does not walk into a cell that holds another agent. It stops, keeps its order, and the agents decide who gives way:
+
+- When two agents block each other, one of them makes way. It steps to a free cell off the other's route, at most three cells away, and waits there until the other agent has gone by, for at most 2 s. Then it walks on to its own destination.
+- In a passage with no free cell beside it, such as a corridor one cell wide, the agent with the shorter way out backs out along the passage to the nearest free cell off the other's route. The walking agents behind it back out with it, each to a free cell of its own. The back-out ends when the other agent has gone by, or after 2 s and twice the time of the walk back.
+- While an agent makes way, its status stays `Walking` and its order is kept.
+- When the destination cell holds an agent that stands with no order, the agent arrives in the cell before it. When the cell holds an agent that has an order of its own, the agent waits for it to leave: for 3 s, and while that agent makes way, until its make-way ends and 1 s more. If it has not left by then, the agent arrives in the cell before it.
+- An agent with no order never moves for another agent. When it stands in a passage, the agents that meet it there step back to the center of their own cell, try again at once, then once a second, besides the solves of their own **Replan Interval**.
+- When none of the 64 cells nearest an agent along its way back is a free cell off the other's route, such as in a tube closed at both ends, the agents stand and try again once a second.
+
 ## Read the status
 
 `GetStatus` returns `State`, `Reason`, `PartialPath` and `PendingTiles`. The inspector shows the same status as one line under the agent's rows, and it follows the agent in Play.
@@ -98,9 +127,9 @@ The destination moves onto the walkable ground under or beside it, within 5 m ab
 | State | Meaning |
 |---|---|
 | `Idle` | No order. |
-| `Waiting` | The order waits: for its path, which comes on a later frame, or for the reason it names. |
+| `Waiting` | The order waits: for its path, which comes in a later simulation step, or for the reason it names. |
 | `Walking` | The agent walks its path. With `PartialPath`, the path ends at the reachable point nearest the destination. |
-| `Arrived` | The agent reached its destination, within its Stopping Distance. With `PartialPath`, it reached the reachable point nearest the destination. |
+| `Arrived` | The agent reached its destination, within its Stopping Distance. With `PartialPath`, it reached the reachable point nearest the destination. On a mesh surface, an agent also arrives when other agents keep it from the destination for a quarter of a second of game time: agents that already arrived there, or an agent that stands on the destination. A group ordered to one point arrives this way, in a pile around the point. Agents in the way farther from the destination do not stop the order: the agent keeps walking. |
 | `Failed` | The agent cannot reach its destination. The reason says why. |
 
 | Reason | What to change |
@@ -117,4 +146,4 @@ Each reason is logged once per order, with the agent's entity and what to change
 
 ## From the debug port
 
-`node mcp/ge.mjs raw set_destination '{"entityId":12,"point":[40,0,25]}'` calls `SetDestination` on the agent of entity 12 and replies with the order's status line.
+`node mcp/ge.mjs raw set_destination '{"entityId":"12:1","point":[40,0,25]}'` calls `SetDestination` on the agent of entity `12:1` (its text as `get_scene_hierarchy` returns it) and replies with the order's status line. In edit mode the order waits until Play, and after Stop it waits again for the next Play.

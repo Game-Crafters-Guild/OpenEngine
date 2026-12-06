@@ -39,3 +39,12 @@ export const quatSchema = z.object({
 export function vec3Tuple() {
   return z.array(z.coerce.number()).length(3);
 }
+
+/**
+ * An entity, as the editor names it: the handle's text "index:version", for
+ * example "5123:1", the form get_scene_hierarchy and every other reply carry.
+ * The editor refuses a number. A factory, for the reason vec3Tuple states.
+ */
+export function entityHandle() {
+  return z.string().regex(/^\d+:\d+$/, 'an entity is its text "index:version", as get_scene_hierarchy returns it');
+}

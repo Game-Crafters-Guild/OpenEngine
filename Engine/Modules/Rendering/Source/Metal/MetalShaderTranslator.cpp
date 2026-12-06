@@ -3,6 +3,7 @@
 #include "Types/Fnv1a.h"
 #include "MetalArgumentBufferLayout.h"
 #include "Rendering/Core/SpecializationConstants.h"
+#include "../Materials/Shader/SpirvInstructions.h"
 
 #include "Logger/Logger.h"
 
@@ -17,6 +18,7 @@
 #include <format>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace GameEngine::Rendering
 {
@@ -29,7 +31,7 @@ namespace
 // editor); macOS's automatic shader cache only covers the Metal compiler
 // stages after it. Keyed by a content hash of every translation input.
 // GE_METAL_NO_MSL_CACHE=1 disables it when bisecting translator changes.
-constexpr uint32_t kMslCacheVersion = 1; // bump when a translator change alters the MSL it writes
+constexpr uint32_t kMslCacheVersion = 2; // bump when a translator change alters the MSL or the error it gives
 
 uint64_t Fnv1a(const void* data, size_t size, uint64_t hash)
 {
@@ -40,18 +42,6 @@ uint64_t Fnv1a(const void* data, size_t size, uint64_t hash)
         hash *= 1099511628211ull;
     }
     return hash;
-}
-
-// Specialization entries by id: the key must not depend on the order of insertion.
-std::vector<std::pair<uint32_t, SpecializationConstants::Entry>> SortedSpecialization(
-    const SpecializationConstants* specialization)
-{
-    std::vector<std::pair<uint32_t, SpecializationConstants::Entry>> sorted;
-    if (specialization == nullptr)
-        return sorted;
-    sorted.assign(specialization->GetEntries().begin(), specialization->GetEntries().end());
-    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    return sorted;
 }
 
 // SPIR-V to MSL options. They are the same for every stage; ComputeMetalLibraryOptionsHash hashes them.
@@ -102,7 +92,10 @@ uint64_t ComputeTranslationHash(const std::vector<uint8_t>& spirv, MetalShaderSt
             hash = Fnv1a(fields, sizeof(fields), hash);
         }
     }
-    for (const auto& [id, entry] : SortedSpecialization(specialization))
+    if (specialization == nullptr)
+        return hash;
+    // The entries walk in ascending id order: the key does not depend on the order of insertion.
+    for (const auto& [id, entry] : specialization->GetEntries())
     {
         hash = Fnv1a(&id, sizeof(id), hash);
         hash = Fnv1a(specialization->GetDataPtr() + entry.Offset, entry.Size, hash);
@@ -131,18 +124,20 @@ uint64_t ComputeMetalLibraryOptionsHash(bool fastMath)
 
 std::vector<std::string> MetalLibraryCompileFlags(bool fastMath)
 {
-    return {fastMath ? "-ffast-math" : "-fno-fast-math",
+    return {fastMath ? "-ffast-math" : "-fno-fast-math", "-fpreserve-invariance",
             std::format("-std=metal{}.{}", kMetalLanguageMajor, kMetalLanguageMinor),
             "-mmacosx-version-min=" GE_MACOS_DEPLOYMENT_TARGET};
 }
 
-// The depth prepass and the color pass compile one vertex shader into two pipelines. The reverse-Z
-// GreaterOrEqual test needs the same positions from both, so every MSL compile uses these options.
+// The depth prepass and the color pass draw one mesh with two vertex programs, and the reverse-Z
+// GreaterOrEqual test needs the same position from both. Preserved invariance makes every program
+// compute an invariant position in source order, so one position chain gives one result.
 MTL::CompileOptions* MakeMetalCompileOptions()
 {
     MTL::CompileOptions* options = MTL::CompileOptions::alloc()->init();
     // Fast math matches the Vulkan path (MoltenVK compiles its MSL with fast math) and GLSL without precise.
     options->setFastMathEnabled(MetalFastMathEnabled());
+    options->setPreserveInvariance(true);
     options->setLanguageVersion(static_cast<MTL::LanguageVersion>((kMetalLanguageMajor << 16) | kMetalLanguageMinor));
     return options;
 }
@@ -345,9 +340,8 @@ void AddLayoutBindings(spirv_cross::CompilerMSL& compiler, spv::ExecutionModel m
 }
 
 // Decorate gl_Position as invariant so separately compiled pipelines (depth
-// prepass vs forward color) rasterize bit-identical depth — the reverse-Z
-// GreaterOrEqual prepass contract depends on it, and Metal only guarantees
-// cross-pipeline position equality for [[position, invariant]] outputs.
+// prepass vs forward color) rasterize bit-identical depth. Metal gives that
+// only for a [[position, invariant]] output compiled with preserveInvariance.
 void ForceInvariantPosition(spirv_cross::CompilerMSL& compiler)
 {
     for (spirv_cross::VariableID variableId : compiler.get_active_interface_variables())
@@ -410,6 +404,53 @@ void ApplySpecializationConstants(spirv_cross::CompilerMSL& compiler, const Spec
     }
 }
 
+bool LayoutNamesBinding(const std::vector<const DescriptorSetLayoutDesc*>& setLayouts, uint32_t set, uint32_t binding)
+{
+    if (set >= setLayouts.size() || setLayouts[set] == nullptr)
+    {
+        return false;
+    }
+    return std::ranges::any_of(setLayouts[set]->bindings,
+                               [binding](const DescriptorBinding& named) { return named.binding == binding; });
+}
+
+// Vulkan's rule: a layout must name every resource that the stage uses. An unused resource that no
+// layout names leaves its set, so force_active_argument_buffer_resources keeps it out of the argument
+// buffer. Returns an error that names the first used resource that no layout names, or an empty string.
+std::string LeaveOutUnnamedResources(spirv_cross::CompilerMSL& compiler,
+                                     const std::vector<const DescriptorSetLayoutDesc*>& setLayouts)
+{
+    const std::unordered_set<spirv_cross::VariableID> used = compiler.get_active_interface_variables();
+    const spirv_cross::ShaderResources resources = compiler.get_shader_resources();
+    for (const auto* list : {&resources.uniform_buffers, &resources.storage_buffers, &resources.sampled_images,
+                             &resources.separate_images, &resources.separate_samplers, &resources.storage_images,
+                             &resources.acceleration_structures})
+    {
+        for (const spirv_cross::Resource& resource : *list)
+        {
+            if (!compiler.has_decoration(resource.id, spv::DecorationDescriptorSet))
+            {
+                continue;
+            }
+            const uint32_t set = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
+            const uint32_t binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
+            if (LayoutNamesBinding(setLayouts, set, binding))
+            {
+                continue;
+            }
+            if (used.contains(resource.id))
+            {
+                const std::string& name = compiler.get_name(resource.id);
+                return std::format("set {} binding {} ({}) is used by the shader, but the pipeline layout does not "
+                                   "name it: add the binding to the layout of set {}",
+                                   set, binding, name.empty() ? resource.name : name, set);
+            }
+            compiler.unset_decoration(resource.id, spv::DecorationDescriptorSet);
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 MetalShaderTranslation TranslateSpirvToMsl(const std::vector<uint8_t>& spirv,
@@ -448,6 +489,11 @@ MetalShaderTranslation TranslateSpirvToMsl(const std::vector<uint8_t>& spirv,
         compiler.set_msl_options(MakeMslOptions());
 
         AddLayoutBindings(compiler, model, setLayouts);
+        result.Error = LeaveOutUnnamedResources(compiler, setLayouts);
+        if (!result.Error.empty())
+        {
+            return result;
+        }
         ApplySpecializationConstants(compiler, specialization);
         if (stage == MetalShaderStage::Vertex)
         {
@@ -508,6 +554,12 @@ MetalShaderTranslation TranslateSpirvToMsl(const std::vector<uint8_t>& spirv,
         StoreCachedMsl(cachePath, result);
     }
     return result;
+}
+
+bool SpirvUsesDeviceAddresses(const std::vector<uint8_t>& spirv)
+{
+    const std::optional<std::vector<uint32_t>> words = ReadSpirvWords(spirv);
+    return words.has_value() && SpirvDeclaresCapability(*words, spv::CapabilityPhysicalStorageBufferAddresses);
 }
 
 #ifndef NDEBUG

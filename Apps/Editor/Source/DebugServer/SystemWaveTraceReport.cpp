@@ -1,7 +1,7 @@
 #include "DebugServer/SystemWaveTraceReport.h"
+#include "Types/FlatMap.h"
 
 #include <algorithm>
-#include <map>
 #include <vector>
 
 namespace GameEngine::Editor
@@ -160,13 +160,13 @@ struct WaveRow
 
 json DescribeWaves(std::span<const Frame> frames, const SystemWaveTraceContext& context)
 {
-    std::map<std::uint32_t, WaveRow> rows;
+    FlatMap<std::uint32_t, WaveRow> rows;
     for (const Frame& frame : frames)
     {
         for (std::size_t w = 0; w < frame.WaveCount; ++w)
         {
             const WaveSample& wave = frame.Waves[w];
-            WaveRow& row = rows[wave.PlanWave];
+            WaveRow& row = rows.GetOrInsert(wave.PlanWave);
             row.Makespan.push_back(Ms(wave.EndNs - wave.BeginNs));
             row.GapBefore.push_back(Ms(GapBeforeNs(frame, w)));
             row.Forks.push_back(wave.Forks);
@@ -219,13 +219,13 @@ struct SystemRow
 
 json DescribeSystems(std::span<const Frame> frames, const SystemWaveTraceContext& context)
 {
-    std::map<std::uint32_t, SystemRow> rows;
+    FlatMap<std::uint32_t, SystemRow> rows;
     for (const Frame& frame : frames)
     {
         for (std::size_t s = 0; s < frame.SystemCount; ++s)
         {
             const SystemSample& sample = frame.Systems[s];
-            SystemRow& row = rows[sample.Slot];
+            SystemRow& row = rows.GetOrInsert(sample.Slot);
             row.PlanWave = frame.Waves[sample.Wave].PlanWave;
             row.Body.push_back(Ms(BodyNs(sample)));
             (sample.Worker == ECS::SystemWaveTrace::kCallerThread ? row.OnCaller : row.OnWorker) += 1;
@@ -305,6 +305,32 @@ json BuildSystemWaveTraceReport(std::span<const Frame> frames, const SystemWaveT
                 {"waves", DescribeWaves(frames, context)},
                 {"systems", DescribeSystems(frames, context)},
                 {"frames", std::move(detail)}};
+}
+
+json RunSystemWaveTraceRequest(ECS::SystemWaveTrace& trace, const json& params,
+                               std::span<const std::string> systemNames)
+{
+    if (params.contains("enabled"))
+    {
+        const bool enable = params.value("enabled", false);
+        trace.SetEnabled(enable);
+        // SetEnabled clears the ring only when it arms a disarmed trace.
+        if (enable)
+            trace.Clear();
+    }
+
+    constexpr auto kCapacity = static_cast<std::int64_t>(ECS::SystemWaveTrace::kFrameCapacity);
+    const auto window =
+        static_cast<std::size_t>(std::clamp<std::int64_t>(params.value("window", kCapacity), 1, kCapacity));
+    std::vector<Frame> frames;
+    trace.CopyFrames(frames, window);
+
+    SystemWaveTraceContext context;
+    context.Enabled = trace.IsEnabled();
+    context.FramesRecorded = trace.GetFramesRecorded();
+    context.SystemNames = systemNames;
+    context.DetailFrames = static_cast<std::size_t>(std::max<std::int64_t>(0, params.value("frames", 0)));
+    return BuildSystemWaveTraceReport(frames, context);
 }
 
 } // namespace GameEngine::Editor

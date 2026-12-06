@@ -13,15 +13,13 @@ namespace GameEngine.Scripting
     internal static class BindingErrors
     {
         /// <summary>GE_Result_NotInitialized.</summary>
-        public const int NotInitialized = -4;
-
-        private const int kInvalidArg = -2;
+        public const int NotInitialized = (int)NativeResult.NotInitialized;
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void Throw(int code, string function)
         {
             string reason = LastError();
-            if (code == kInvalidArg)
+            if (code == (int)NativeResult.InvalidArg)
                 throw new ArgumentException(reason.Length != 0 ? reason : $"{function}: the engine refused an argument");
             throw new EngineCallException(code, function, reason);
         }

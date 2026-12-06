@@ -1,6 +1,7 @@
 #include "Ocean/OceanShadowSim.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Ocean/OceanShader/OceanShaderProgram.h"
@@ -37,8 +38,8 @@ struct OceanShadowSim::History
     OceanCascadeArray Fields[2];
     uint32 Index = 0;
     OceanFrameStamp Declared;
-    std::chrono::steady_clock::time_point LastUsed{};
-    float Time = 0, Sun[3]{};
+    float Time = 0;
+    Mathematics::Vector3 Sun;
     bool Valid = false;
 };
 OceanShadowSim::OceanShadowSim() = default;
@@ -92,18 +93,13 @@ bool OceanShadowSim::Initialize(IDevice *device)
     m_LoadFailed = !m_Pipeline.IsValid() || !m_Sampler.IsValid();
     return !m_LoadFailed;
 }
-void OceanShadowSim::RebaseOrigin(float x, float z)
-{
-    for (auto &[view, h] : m_Histories)
-        for (auto &field : h->Fields)
-            field.RebaseOrigin(x, z);
-}
-bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, const OceanParamsGPU &params)
+bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, const OceanParamsGPU &params,
+                                    const OceanAnchor &anchor)
 {
     const uint64 frame = d.Frame.FrameIndex();
     if (!m_Settings.Enabled)
     {
-        m_Histories.clear();
+        m_Histories.Clear();
         return false;
     }
     const auto data = d.ResolveBuffer(Engine::Renderer::Pipeline::Names::Res::ShadowData);
@@ -115,12 +111,9 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
         return false;
     const uint32 resolution = std::clamp(m_Settings.Resolution, 32u, 1024u);
     const uint32 count = std::clamp(m_Settings.CascadeCount, 1u, kMaxOceanLodCascades);
-    const auto now = std::chrono::steady_clock::now();
-    std::erase_if(m_Histories, [&](const auto &entry) {
-        return entry.first != d.View.id && entry.second &&
-               now - entry.second->LastUsed > kOceanViewHistoryIdleTimeout;
-    });
-    auto &slot = m_Histories[d.View.id];
+    if (!m_ViewReleased)
+        m_ViewReleased = d.Services.Views().RegisterViewReleased([this](ViewId view) { ReleaseView(view); });
+    auto &slot = m_Histories.GetOrInsert(d.View.id);
     if (!slot || slot->Fields[0].GetResolution() != resolution || slot->Fields[0].GetLodCount() != count)
     {
         slot = std::make_unique<History>();
@@ -134,7 +127,6 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
             }
     }
     auto &h = *slot;
-    h.LastUsed = now;
     if (h.Declared.IsFrame(frame))
         return true;
     const float elapsed = params.Time - h.Time;
@@ -144,13 +136,15 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
     const bool history =
         h.Valid && elapsed >= 0 && elapsed < 1.0f && sunChange < 0.02f && h.Declared.PrecedesFrame(frame);
     const uint32 write = h.Index ^ 1u;
-    h.Fields[write].SnapToCamera(camera->cameraPos.x, camera->cameraPos.z);
+    const Mathematics::Vector3Int viewSector = Engine::Renderer::CameraRenderOriginSector(*camera);
+    const OceanAnchor viewAnchor{viewSector.x, viewSector.z};
+    h.Fields[write].SnapToCamera(OceanEyeInAnchor(*camera, viewAnchor));
     const auto upload = d.Frame.AllocUpload<ShadowParamsGPU>();
     if (!upload.Valid())
         return false;
     ShadowParamsGPU u{};
     u.Current = h.Fields[write].GetLayout();
-    u.Previous = h.Fields[h.Index].GetLayout();
+    u.Previous = h.Fields[h.Index].LayoutInAnchor(viewAnchor);
     u.Simulation[0] = params.SeaLevel;
     u.Simulation[1] =
         history ? std::pow(std::clamp(m_Settings.TemporalWeight, 0.0f, 0.9999f),
@@ -166,8 +160,10 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
         if (input.Family != OceanInputFamily::Shadow || inputCount == 64u)
             continue;
         auto &target = u.Inputs[inputCount++];
-        target.Rect[0] = input.CenterX;
-        target.Rect[1] = input.CenterZ;
+        const Mathematics::Vector3 center =
+            OceanPointInAnchor(Mathematics::Vector3(input.CenterX, 0.0f, input.CenterZ), anchor, viewAnchor);
+        target.Rect[0] = center.x;
+        target.Rect[1] = center.z;
         target.Rect[2] = input.ExtentX;
         target.Rect[3] = input.ExtentZ;
         target.Values[0] = input.Value[0];
@@ -218,16 +214,20 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
     h.Declared.Frame = frame;
     h.Time = params.Time;
     h.Valid = true;
-    std::copy_n(params.SunDirection.v, 3, h.Sun);
+    h.Sun = Mathematics::Vector3(params.SunDirection[0], params.SunDirection[1], params.SunDirection[2]);
     return true;
+}
+void OceanShadowSim::ReleaseView(ViewId view)
+{
+    m_Histories.Erase(view);
 }
 bool OceanShadowSim::FillSampling(ViewId view, uint64 frame, OceanShadowSamplingGPU &out) const
 {
     out = {};
-    const auto it = m_Histories.find(view);
-    if (it == m_Histories.end() || !it->second || !it->second->Declared.IsFrame(frame))
+    const auto *history = m_Histories.Find(view);
+    if (!history || !*history || !(*history)->Declared.IsFrame(frame))
         return false;
-    out.Layout = it->second->Fields[it->second->Index].GetLayout();
+    out.Layout = (*history)->Fields[(*history)->Index].GetLayout();
     out.Channels[0] = m_Settings.HardChannelScale;
     out.Channels[1] = m_Settings.SoftChannelScale;
     out.Channels[2] = 1.0f;
@@ -235,14 +235,14 @@ bool OceanShadowSim::FillSampling(ViewId view, uint64 frame, OceanShadowSampling
 }
 TextureHandle OceanShadowSim::GetTexture(ViewId view) const
 {
-    const auto it = m_Histories.find(view);
-    return it != m_Histories.end() && it->second ? it->second->Fields[it->second->Index].GetTexture()
-                                                 : TextureHandle{};
+    const auto *history = m_Histories.Find(view);
+    return history && *history ? (*history)->Fields[(*history)->Index].GetTexture()
+                                       : TextureHandle{};
 }
 RenderGraph::RGTexture OceanShadowSim::ImportRG(RenderGraph::RGFrame &frame, ViewId view) const
 {
-    const auto it = m_Histories.find(view);
-    return it != m_Histories.end() && it->second ? it->second->Fields[it->second->Index].ImportRG(frame)
-                                                 : RenderGraph::RGTexture{};
+    const auto *history = m_Histories.Find(view);
+    return history && *history ? (*history)->Fields[(*history)->Index].ImportRG(frame)
+                                       : RenderGraph::RGTexture{};
 }
 } // namespace GameEngine::Ocean

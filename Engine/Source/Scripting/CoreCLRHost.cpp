@@ -121,7 +121,7 @@ static std::vector<std::string> GetCoreBridgeAssemblyNameCandidates(const std::f
 #include <atomic>
 #include <limits>
 
-#ifdef _DEBUG
+#if GE_DEBUG_INSTRUMENTATION
 static std::atomic<int32_t> g_CoreBridgeInitOverride{(std::numeric_limits<int32_t>::max)()};
 namespace GameEngine
 {
@@ -431,8 +431,8 @@ bool CoreCLRHost::InitializeDiagnosticsSink()
         return false;
     }
 
-#ifdef _DEBUG
-    // Early test hook: bypass initialization requirements and force a result
+#if GE_DEBUG_INSTRUMENTATION
+    // Test hook: return the forced result after the sink registers.
     {
         int32_t forced = g_CoreBridgeInitOverride.load();
         if (forced != (std::numeric_limits<int32_t>::max)())
@@ -458,7 +458,7 @@ bool CoreCLRHost::InitializeCoreBridge(const std::filesystem::path& coreBridgeAs
     m_LastCoreBridgeInitResult = -1;
     return false;
 #else
-#ifdef _DEBUG
+#if GE_DEBUG_INSTRUMENTATION
     // Test hook: allow forcing a specific CoreBridge.Initialize result code early
     {
         int32_t forced = g_CoreBridgeInitOverride.load();

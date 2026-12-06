@@ -5,7 +5,6 @@
 #include "Assets/AssetManager.h"
 #include "AssetCore/Asset.h"
 #include "AssetCore/AssetTypes.h"
-#include "Assets/TimelineAsset.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/TimelinePlaybackState.h"
@@ -20,6 +19,7 @@
 #include "Logger/Logger.h"
 
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -83,32 +83,27 @@ void StartAnimatorPlayback(ECS::World& world, AssetManager& am, ECS::EntityHandl
         playbackState.previousTimeSeconds = playbackState.timeSeconds;
         Engine::Renderer::EnsureTimelinePlaybackState(world, rootEntity, playbackState);
 
-        SharedPtr<Asset> timelineAssetPtr =
-            Engine::Renderer::TryAcquireTimelineAsset(am, animator.timelineGuid.ToGuid());
-        auto* timelineAsset =
-            timelineAssetPtr ? dynamic_cast<TimelineAsset*>(timelineAssetPtr.get()) : nullptr;
-        if (timelineAsset)
+        // A timeline still loading is not shown here; the playback system starts it when it arrives.
+        std::shared_ptr<const Animation::CompiledTimeline> compiled;
+        if (Engine::Renderer::RequestCompiledTimeline(am, animator.timelineGuid.ToGuid(), compiled) ==
+            Engine::Renderer::TimelineRequest::Ready)
         {
-            Animation::Timeline timeline;
-            std::string loadError;
-            if (Engine::Renderer::LoadTimelineFromAsset(*timelineAsset, timeline, &loadError))
-            {
-                Animation::TimelineEvaluateOptions options;
-                options.Loop = animator.loop;
-                const float32 t = playbackState.timeSeconds;
-                const auto evaluation =
-                    Animation::EvaluateTimeline(timeline, t, t, options);
-                Engine::Renderer::TimelinePlaybackApplyContext context;
-                context.world = &world;
-                context.rootEntity = rootEntity;
-                context.assetManager = &am;
-                context.subtree = &subtree;
-                context.rootNodePath = animator.RootNode();
-                context.speedScale = animator.speedScale;
-                context.loop = animator.loop;
-                context.audioMaxPolyphony = std::max(1u, animator.audioMaxPolyphony);
-                Engine::Renderer::ApplyTimelineEvaluation(evaluation, context);
-            }
+            Animation::TimelineEvaluateOptions options;
+            options.Loop = animator.loop;
+            options.DurationOverride = compiled->Duration;
+            const float32 t = playbackState.timeSeconds;
+            Animation::TimelineEvaluationResult evaluation;
+            Animation::EvaluateTimeline(compiled->Content, t, t, evaluation, options);
+            Engine::Renderer::TimelinePlaybackApplyContext context;
+            context.world = &world;
+            context.rootEntity = rootEntity;
+            context.assetManager = &am;
+            context.subtree = &subtree;
+            context.rootNodePath = animator.RootNode();
+            context.speedScale = animator.speedScale;
+            context.loop = animator.loop;
+            context.audioMaxPolyphony = std::max(1u, animator.audioMaxPolyphony);
+            Engine::Renderer::ApplyTimelineEvaluation(compiled->Content, evaluation, context);
         }
         return;
     }

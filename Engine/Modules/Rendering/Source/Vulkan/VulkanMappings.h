@@ -393,6 +393,18 @@ inline VkComponentSwizzle TranslateSwizzle(TextureSwizzle s)
     }
 }
 
+// The color fills the float32 member of the union. For an integer format,
+// Vulkan reads the uint32 or int32 member: it gets the bits of the floats.
+inline VkClearColorValue TranslateClearColor(const ColorLinear& color)
+{
+    VkClearColorValue value{};
+    value.float32[0] = color.r;
+    value.float32[1] = color.g;
+    value.float32[2] = color.b;
+    value.float32[3] = color.a;
+    return value;
+}
+
 inline VkImageAspectFlags TranslateAspect(TextureAspect a)
 {
     VkImageAspectFlags flags = 0;

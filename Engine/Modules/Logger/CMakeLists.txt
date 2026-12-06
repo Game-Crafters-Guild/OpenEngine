@@ -25,6 +25,7 @@ set(LOGGER_HEADERS
     Include/Logger/DeferredSink.h
     Include/Logger/RingBufferSink.h
     Include/Logger/Backtrace.h
+    Include/Logger/CrashDump.h
     Source/LogChannelTable.h
     Source/LoggerInternals.h
 )
@@ -76,6 +77,10 @@ target_compile_features(Logger PUBLIC cxx_std_20)
 # Include directories
 target_include_directories(Logger PUBLIC Include)
 target_include_directories(Logger PRIVATE Source)
+
+# A test executable that links Logger compiles the fault report (cmake/TestProcessFaultReport.cmake).
+set_target_properties(Logger PROPERTIES INTERFACE_GE_LOGGER_LINKED ON)
+set_property(TARGET Logger APPEND PROPERTY COMPATIBLE_INTERFACE_BOOL GE_LOGGER_LINKED)
 
 # Logger is standalone - no external dependencies except standard library
 # This makes it the foundation for all other modules

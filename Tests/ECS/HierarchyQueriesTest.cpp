@@ -6,9 +6,11 @@
 #include "ECS/Entity.h"
 #include "ECS/ECSTemplates.h"
 #include "TestComponents.h"
+#include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/ScopedAllocationFault.h"
 
 #include <algorithm>
+#include <cstring>
 #include <new>
 #include <optional>
 
@@ -21,6 +23,8 @@ using GameEngine::Components::DestroySubtreeImmediate;
 using GameEngine::Components::IsDescendantOf;
 using GameEngine::ECS::test::Position;
 using GameEngine::ECS::test::Velocity;
+using GameEngine::Memory::AllocationCountScope;
+using GameEngine::Memory::CountWindow;
 using GameEngine::Memory::Testing::FaultRepeat;
 using GameEngine::Memory::Testing::ScopedAllocationFault;
 
@@ -87,7 +91,7 @@ TEST(HierarchyQueries, ChildrenOf_InvalidParentReturnsEmpty) {
     MakeNode(w);
     w.ProcessCommands();
 
-    auto kids = ChildrenOf(w, EntityHandle::Invalid());
+    auto kids = ChildrenOf(w, EntityHandle{});
     EXPECT_TRUE(kids.empty());
 }
 
@@ -251,14 +255,46 @@ TEST(HierarchyQueries, DescendantsOf_Indexed_MatchesStateless) {
     MakeNode(w);     // unrelated
     w.ProcessCommands();
 
+    auto c = MakeNode(w, root);
+    w.AddComponentImmediate(b, Velocity{}); // b and its siblings are in two archetypes
+    MakeNode(w, b);
+    MakeNode(w, c);
+    w.ProcessCommands();
+
     std::vector<EntityHandle> stateless, indexed;
     DescendantsOf(w, root, stateless);
 
     ParentRelationIndex idx;
     DescendantsOf(w, root, idx, indexed);
+    EXPECT_EQ(indexed, stateless) << "the same entities in the same order";
 
-    EXPECT_EQ(stateless.size(), indexed.size());
-    for (auto e : stateless) EXPECT_TRUE(Contains(indexed, e));
+    w.AddComponentImmediate(gA, Parent{c});
+    DescendantsOf(w, root, stateless);
+    DescendantsOf(w, root, idx, indexed);
+    EXPECT_EQ(indexed, stateless) << "the same order after a move to another parent";
+}
+
+TEST(HierarchyQueries, DescendantsOf_Indexed_AsksNoMemoryOnceTheOutputHasGrown) {
+    World w;
+    auto root = MakeNode(w);
+    auto a = MakeNode(w, root);
+    auto b = MakeNode(w, root);
+    MakeNode(w, a);
+    MakeNode(w, b);
+    MakeNode(w, MakeNode(w)); // an unrelated pair
+    w.ProcessCommands();
+
+    ParentRelationIndex idx;
+    std::vector<EntityHandle> out;
+    DescendantsOf(w, root, idx, out); // builds the index and grows `out`
+    std::uint64_t requests = 0;
+    {
+        AllocationCountScope scope(CountWindow::ThisThread);
+        DescendantsOf(w, root, idx, out);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(requests, 0u);
+    EXPECT_EQ(out.size(), 4u);
 }
 
 TEST(HierarchyQueries, DescendantsOf_Indexed_HandlesCycle) {
@@ -273,7 +309,7 @@ TEST(HierarchyQueries, DescendantsOf_Indexed_HandlesCycle) {
     std::vector<EntityHandle> indexed;
     ParentRelationIndex idx;
     DescendantsOf(w, a, idx, indexed);
-    // Cycle: from a we should reach b exactly once; visited-set prevents looping.
+    // From a the walk reaches b once; the walk skips a when b's children lead back to it.
     EXPECT_EQ(indexed.size(), 1u);
     EXPECT_TRUE(Contains(indexed, b));
 }
@@ -352,4 +388,103 @@ TEST(HierarchyQueries, ReparentKeepingWorldPose_FarParentGivesTheOffsetInFloatPr
     EXPECT_NEAR(local->Position.X, 1.3, 1e-6);
     EXPECT_NEAR(local->Position.Y, -0.7, 1e-6);
     EXPECT_NEAR(local->Position.Z, 2.2, 1e-6);
+}
+
+TEST(HierarchyQueries, ComputeWorldPose_ChildOfAFarParentIsExactInDouble) {
+    using GameEngine::Components::Transform;
+    using GameEngine::Mathematics::WorldPosition;
+    World w;
+    Transform rootLocal{};
+    rootLocal.Position = WorldPosition{300000.0001, 2.5, -299000.0003};
+    Transform childLocal{};
+    childLocal.Position = WorldPosition{0.5, 0.0, 0.0};
+    auto root = w.Create();
+    root.Set(rootLocal);
+    auto child = w.Create();
+    child.Set(childLocal);
+    child.Set(Parent{root.GetHandle()});
+    w.ProcessCommands();
+
+    const auto parentPose = GameEngine::Components::ComputeWorldPose(w, root.GetHandle());
+    const auto childPose = GameEngine::Components::ComputeWorldPose(w, child.GetHandle());
+
+    EXPECT_EQ(childPose.GetPosition().X, 300000.5001);
+    EXPECT_EQ(childPose.GetPosition().Y, 2.5);
+    EXPECT_EQ(childPose.GetPosition().Z, -299000.0003);
+    EXPECT_EQ(GameEngine::Components::LocalPositionUnder(parentPose, childPose.GetPosition()).X, 0.5);
+}
+
+TEST(HierarchyQueries, ComputeWorldPose_ComposesAtMostTheDepthCap) {
+    using GameEngine::Components::kMaxHierarchyDepth;
+    using GameEngine::Components::Transform;
+    World w;
+    Transform step{};
+    step.Position = GameEngine::Mathematics::WorldPosition{1.0, 0.0, 0.0};
+    EntityHandle current{};
+    for (std::size_t i = 0; i < kMaxHierarchyDepth + 10; ++i) {
+        auto node = w.Create();
+        node.Set(step);
+        if (current.IsValid()) node.Set(Parent{current});
+        current = node.GetHandle();
+    }
+    w.ProcessCommands();
+
+    EXPECT_EQ(GameEngine::Components::ComputeWorldPose(w, current).GetPosition().X, static_cast<double>(kMaxHierarchyDepth));
+}
+
+// LocalPositionUnder inverts the whole parent basis: under a rotated, scaled far parent, a world position goes
+// back to itself within the double's rounding. A float path misses it by millimeters.
+TEST(HierarchyQueries, LocalPositionUnder_RotatedScaledFarParentRoundTrips) {
+    using GameEngine::Components::Transform;
+    using GameEngine::Mathematics::WorldPosition;
+    World w;
+    auto root = w.Create();
+    root.Set(Transform::FromTRS(WorldPosition{300000.0001, 2.5, -299000.0003},
+                                GameEngine::Components::QuaternionFromEulerXYZDegrees(0.0f, 37.0f, 0.0f),
+                                GameEngine::Mathematics::Vector3(2.0f, 1.0f, 0.5f)));
+    w.ProcessCommands();
+    const WorldPosition typed{300123.4567, 10.25, -298876.5433};
+    const auto parentPose = GameEngine::Components::ComputeWorldPose(w, root.GetHandle());
+    ASSERT_EQ(parentPose.GetPosition().X, 300000.0001);
+    auto child = w.Create();
+    child.Set(Transform::FromTRS(GameEngine::Components::LocalPositionUnder(parentPose, typed),
+                                 GameEngine::Mathematics::Quaternion(), GameEngine::Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+    child.Set(Parent{root.GetHandle()});
+    w.ProcessCommands();
+
+    const WorldPosition composed = GameEngine::Components::ComputeWorldPose(w, child.GetHandle()).GetPosition();
+    EXPECT_NEAR(composed.X, typed.X, 1e-9);
+    EXPECT_NEAR(composed.Y, typed.Y, 1e-9);
+    EXPECT_NEAR(composed.Z, typed.Z, 1e-9);
+}
+
+// A move to the scene root makes the local Transform the exact world pose and keeps Padding at zero.
+TEST(HierarchyQueries, ReparentKeepingWorldPose_ToTheRootCopiesTheWorldPoseExactly) {
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+    using GameEngine::Mathematics::Quaternion;
+    using GameEngine::Mathematics::Vector3;
+    using GameEngine::Mathematics::WorldPosition;
+    World w;
+    auto parentEntity = w.Create();
+    parentEntity.Set(WorldTransform{});
+    const Transform rotatedAndScaled = Transform::FromTRS(WorldPosition{300000.1234567, -12.5, 7.25},
+                                                          Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), 0.7f),
+                                                          Vector3(2.0f, 0.5f, 3.0f));
+    WorldTransform childPose{};
+    childPose.Position = rotatedAndScaled.Position;
+    childPose.Basis = rotatedAndScaled.Basis;
+    childPose.Version = 9u;
+    auto childEntity = w.Create();
+    childEntity.Set(childPose);
+    childEntity.Set(Parent{parentEntity.GetHandle()});
+    w.ProcessCommands();
+
+    GameEngine::Components::ReparentKeepingWorldPose(w, childEntity.GetHandle(), EntityHandle{});
+
+    EXPECT_EQ(w.GetComponent<Parent>(childEntity.GetHandle()), nullptr);
+    const Transform* local = w.GetComponent<Transform>(childEntity.GetHandle());
+    ASSERT_NE(local, nullptr);
+    EXPECT_EQ(0, std::memcmp(local, &childPose, GameEngine::Components::kTransformPoseBytes));
+    EXPECT_EQ(local->Padding, 0u);
 }

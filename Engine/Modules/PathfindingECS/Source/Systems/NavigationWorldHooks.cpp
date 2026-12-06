@@ -30,7 +30,7 @@ void ClearNavigationAgentReservations(Components::NavigationAgentState& state)
 
 void StampNavigationAgentOccupancy(const Components::NavigationAgent& agent,
                                    Components::NavigationAgentState& state,
-                                   float32 posX, float32 posZ, float32 currentTime)
+                                   const Mathematics::WorldPosition& position, float32 currentTime)
 {
     if (agent.AgentId == 0)
         return;
@@ -47,7 +47,8 @@ void StampNavigationAgentOccupancy(const Components::NavigationAgent& agent,
 
     uint32 hereX = 0;
     uint32 hereZ = 0;
-    if (!gridMap->WorldToCell(posX, posZ, hereX, hereZ))
+    const Mathematics::Vector3 here = gridMap->GetSettings().ToLocal(position);
+    if (!gridMap->LocalToCell(here, hereX, hereZ))
         return;
 
     constexpr float32 kReservationLookaheadSeconds = 1.5f;
@@ -61,7 +62,10 @@ void StampNavigationAgentOccupancy(const Components::NavigationAgent& agent,
             const int32 rz = static_cast<int32>(hereZ) + rdz;
             if (rx >= 0 && rz >= 0)
                 gridMap->ReserveCell(static_cast<uint32>(rx), static_cast<uint32>(rz),
-                                     agent.AgentId, expirationTime, true);
+                                     agent.AgentId,
+                                     state.HasDestination ? Pathfinding::CellStamp::MovingBody
+                                                          : Pathfinding::CellStamp::StandingBody,
+                                     currentTime, expirationTime);
         }
     }
     state.CellReservationOwner = agent.AgentId;
@@ -81,11 +85,10 @@ void ReleaseNavigationSurfaceInWorld(const ECS::World& world, ECS::EntityHandle 
 void ReleaseNavigationAgentState(Components::NavigationAgentState& state)
 {
     ClearNavigationAgentReservations(state);
-    // A handle from an earlier crowd names a slot another agent may now hold.
+    // The crowd agent is in the crowd of CrowdMap, which may differ from the agent's current map.
     auto* navigation = NavigationService::TryGet();
-    if (navigation && state.CrowdAgentHandle >= 0 &&
-        state.CrowdGeneration == navigation->GetCrowdManager().GetGeneration())
-        navigation->GetCrowdManager().RemoveAgent(state.CrowdAgentHandle);
+    if (navigation && state.CrowdAgentHandle >= 0)
+        navigation->RemoveCrowdAgent(state.CrowdMap, state.CrowdGeneration, state.CrowdAgentHandle);
     state.CrowdAgentHandle = -1;
 }
 

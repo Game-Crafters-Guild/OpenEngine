@@ -9,18 +9,21 @@ namespace GameEngine
 struct CliSessionSummary;
 struct ConversationMessage;
 
-/// The setup states the panel's status line and the settings page's Setup row share:
-/// before a local session's setup check has passed (CliSessionProvider::SetupChecked),
-/// while a check runs, and after it passed.
+/// The setup states the panel's status line and the settings page's Setup row share: before a
+/// check has run, while a look or a check runs, and after it passed.
 inline constexpr const char* kNotCheckedStatus = "Not checked";
 inline constexpr const char* kCheckingSetupStatus = "Checking setup...";
 inline constexpr const char* kReadyStatus = "Ready";
-/// The settings page's Setup row after a check that passed with a warning: the assistant
-/// runs, as a conversation only.
+/// After a check that passed with a warning, on the page and in the panel: the assistant runs
+/// as a conversation only.
 inline constexpr const char* kReadyLimitedStatus = "Ready, limited";
-/// What the panel's status line says after the setup check refused a turn
-/// (ConversationMessage::NotReady).
+/// After a failed step: a check that failed, the panel's look that found the program or the key
+/// missing, or a refused turn (ConversationMessage::NotReady).
 inline constexpr const char* kNotReadyStatus = "Not ready";
+/// The panel's status line before a check has run, and its tooltip: when the check runs.
+inline constexpr const char* kConnectionNotCheckedStatus = "Connection not checked";
+inline constexpr const char* kConnectionNotCheckedTooltip =
+    "The connection is checked at the first prompt, or by Check again in Settings > AI Assistant.";
 
 /// What the panel's status line says after a turn's session could not be continued
 /// (AgentConversationController::SessionWasLost).

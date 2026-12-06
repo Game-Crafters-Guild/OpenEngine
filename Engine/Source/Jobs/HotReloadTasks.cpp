@@ -9,6 +9,7 @@
 #include "Scripting/PathResolver.h"
 #include "Scripting/ScriptManager.h"
 #include "Scripting/ScriptTargetFramework.h"
+#include "Types/FlatMap.h"
 
 #include "Jobs/CompileServerClient.h"
 #include "Jobs/CompileServerUtil.h"
@@ -98,14 +99,13 @@ bool WasLastDefaultCompilerServer()
 }
 } // namespace GameEngine
 
-#include <unordered_map>
-
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -303,6 +303,19 @@ std::vector<uint8_t> ReadAssemblyBytes(const String& assemblyPath, Jobs::IAssemb
 // AssemblyPrepTask Implementation
 // ============================================================================
 
+namespace
+{
+// The PE/COFF fields that ValidateAssembly reads.
+constexpr size_t kDosHeaderBytes = 64;         // the MS-DOS header; e_lfanew is its last field
+constexpr size_t kPeSignatureOffsetField = 60; // e_lfanew: the file offset of the PE signature, little-endian
+constexpr size_t kPeSignatureBytes = 4;
+// The advice for a preparation failure that the next compile can clear.
+constexpr std::string_view kRetryAdvice = "Save a script again to retry";
+// The advice for a temporary assembly file that could not be written in full.
+constexpr std::string_view kTemporaryFolderAdvice =
+    "Check that the temporary folder exists, can be written and has free space, then save a script again";
+} // namespace
+
 void AssemblyPrepTask::Execute()
 {
     try
@@ -338,7 +351,7 @@ void AssemblyPrepTask::Execute()
 
             if (!fileRead)
             {
-                SetResult(HotReloadResult::AssemblyPrepFailed, "The assembly bytes could not be read");
+                SetResult(HotReloadResult::AssemblyPrepFailed, std::format("the assembly could not be read. {}", kRetryAdvice));
                 return;
             }
         }
@@ -354,8 +367,17 @@ void AssemblyPrepTask::Execute()
             }
             else
             {
-                SetResult(HotReloadResult::AssemblyPrepFailed, "Failed to create collectible context");
+                SetResult(HotReloadResult::AssemblyPrepFailed, std::format("the collectible context could not be created. {}", kRetryAdvice));
             }
+            return;
+        }
+
+        CheckCancellation();
+
+        // Validate before the preload: a file that is not an assembly never reaches the script runtime.
+        if (!ValidateAssembly())
+        {
+            SetResult(HotReloadResult::AssemblyPrepFailed, std::format("the file is not a valid assembly ({}). {}", m_ErrorMessage, kRetryAdvice));
             return;
         }
 
@@ -363,15 +385,7 @@ void AssemblyPrepTask::Execute()
 
         if (!LoadAssemblyFromStream())
         {
-            SetResult(HotReloadResult::AssemblyPrepFailed, "Failed to load assembly from stream");
-            return;
-        }
-
-        CheckCancellation();
-
-        if (!ValidateAssembly())
-        {
-            SetResult(HotReloadResult::AssemblyPrepFailed, "Assembly validation failed");
+            SetResult(HotReloadResult::AssemblyPrepFailed, m_ErrorMessage);
             return;
         }
 
@@ -446,22 +460,21 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
         // Validate assembly bytes before creating a temporary file
         if (m_AssemblyBytes.empty())
         {
-            m_ErrorMessage = "Assembly bytes are empty - cannot create temporary file";
+            m_ErrorMessage = std::format("the assembly is empty. {}", kRetryAdvice);
             return false;
         }
 
         // Perform basic PE header validation for .NET assemblies
-        if (m_AssemblyBytes.size() < 64)
+        if (m_AssemblyBytes.size() < kDosHeaderBytes)
         {
-            m_ErrorMessage = "Assembly bytes too small to be valid .NET assembly (" +
-                             std::to_string(m_AssemblyBytes.size()) + " bytes)";
+            m_ErrorMessage = std::format("the assembly is too small ({} bytes). {}", m_AssemblyBytes.size(), kRetryAdvice);
             return false;
         }
 
         // Check for PE signature (basic validation)
         if (m_AssemblyBytes[0] != 'M' || m_AssemblyBytes[1] != 'Z')
         {
-            m_ErrorMessage = "Assembly bytes do not start with valid PE signature";
+            m_ErrorMessage = std::format("the assembly has no MS-DOS header. {}", kRetryAdvice);
             return false;
         }
 
@@ -476,7 +489,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
             std::ofstream tempFile(tempAssembly, std::ios::binary);
             if (!tempFile.is_open())
             {
-                m_ErrorMessage = "Failed to create temporary assembly file: " + tempAssembly.string();
+                m_ErrorMessage = std::format("the temporary assembly file {} could not be created. {}", tempAssembly.string(), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -489,7 +502,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
                 tempFile.close();
                 std::error_code ec;
                 std::filesystem::remove(tempAssembly, ec);
-                m_ErrorMessage = "Failed to write assembly bytes to temporary file: " + tempAssembly.string();
+                m_ErrorMessage = std::format("the temporary assembly file {} could not be written. {}", tempAssembly.string(), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -500,7 +513,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
                 tempFile.close();
                 std::error_code ec;
                 std::filesystem::remove(tempAssembly, ec);
-                m_ErrorMessage = "Failed to flush assembly data to temporary file: " + tempAssembly.string();
+                m_ErrorMessage = std::format("the temporary assembly file {} could not be flushed. {}", tempAssembly.string(), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -509,7 +522,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
             // Verify that the temporary assembly file was created successfully
             if (!std::filesystem::exists(tempAssembly))
             {
-                m_ErrorMessage = "Temporary assembly file was not created: " + tempAssembly.string();
+                m_ErrorMessage = std::format("the temporary assembly file {} was not created. {}", tempAssembly.string(), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -519,9 +532,8 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
             if (ec || fileSize != m_AssemblyBytes.size())
             {
                 std::filesystem::remove(tempAssembly, ec);
-                m_ErrorMessage = "Temporary assembly file size mismatch. Expected: " +
-                                 std::to_string(m_AssemblyBytes.size()) + ", Actual: " +
-                                 std::to_string(fileSize);
+                m_ErrorMessage = std::format("the temporary assembly file has {} bytes, not {}. {}", fileSize, m_AssemblyBytes.size(),
+                                             kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -574,6 +586,10 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
                 else
                 {
                     Logger::Log::Error("[HotReload] Stage 3: Assembly context preload failed ({})", preloadResult);
+                    // A retry alone does not help: the same scripts fail the same way.
+                    m_ErrorMessage = std::format("the script runtime could not preload the assembly (code {}). "
+                                                 "Correct the cause that the Log shows above, then save a script again",
+                                                 preloadResult);
                     result = false;
                 }
             }
@@ -589,22 +605,18 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
         std::error_code ec;
         std::filesystem::remove(tempAssembly, ec);
 
-        if (result)
+        if (!result)
         {
-            // Generate assembly handle (in real implementation, this would be the actual assembly reference)
-            m_PreparedAssembly = reinterpret_cast<void*>(static_cast<uintptr_t>(std::hash<std::string>{}(m_AssemblyPath + "_assembly")));
-            Logger::Log::Debug("[HotReload] Assembly loaded successfully from stream");
-            return true;
-        }
-        else
-        {
-            m_ErrorMessage = "Failed to load assembly from stream";
             return false;
         }
+        // A placeholder value: nothing reads the prepared assembly.
+        m_PreparedAssembly = reinterpret_cast<void*>(static_cast<uintptr_t>(std::hash<std::string>{}(m_AssemblyPath + "_assembly")));
+        Logger::Log::Debug("[HotReload] Assembly loaded successfully from stream");
+        return true;
     }
     catch (const std::exception& e)
     {
-        m_ErrorMessage = "Exception loading assembly from stream: " + std::string(e.what());
+        m_ErrorMessage = std::format("loading the assembly threw an exception ({}). {}", e.what(), kRetryAdvice);
         return false;
     }
 }
@@ -637,13 +649,13 @@ bool AssemblyPrepTask::ValidateAssembly()
             // In test mode, do basic validation only
             if (m_AssemblyBytes.empty())
             {
-                m_ErrorMessage = "Assembly bytes are empty";
+                m_ErrorMessage = "the assembly is empty";
                 return false;
             }
 
             if (m_AssemblyBytes.size() < 10)
             {
-                m_ErrorMessage = "Assembly file too small";
+                m_ErrorMessage = "the assembly is too small";
                 return false;
             }
 
@@ -652,58 +664,44 @@ bool AssemblyPrepTask::ValidateAssembly()
         }
 
         // Production mode: Full PE header validation
-        if (m_AssemblyBytes.size() < 64)
+        if (m_AssemblyBytes.size() < kDosHeaderBytes)
         {
-            m_ErrorMessage = "Assembly file too small to be valid";
+            m_ErrorMessage = "the file is smaller than an MS-DOS header";
             return false;
         }
 
         // Check DOS header signature (MZ)
         if (m_AssemblyBytes[0] != 'M' || m_AssemblyBytes[1] != 'Z')
         {
-            m_ErrorMessage = "Invalid DOS header signature";
+            m_ErrorMessage = "invalid MS-DOS header signature";
             return false;
         }
 
         CheckCancellation();
 
         // Get PE header offset
-        uint32_t peOffset = *reinterpret_cast<const uint32_t*>(&m_AssemblyBytes[60]);
-        if (peOffset >= m_AssemblyBytes.size() - 4)
+        uint32_t peOffset = 0;
+        std::memcpy(&peOffset, &m_AssemblyBytes[kPeSignatureOffsetField], sizeof(peOffset));
+        if (peOffset >= m_AssemblyBytes.size() - kPeSignatureBytes)
         {
-            m_ErrorMessage = "Invalid PE header offset";
+            m_ErrorMessage = "invalid PE header offset";
             return false;
         }
 
-        // Check PE signature
-        if (m_AssemblyBytes[peOffset] != 'P' || m_AssemblyBytes[peOffset + 1] != 'E')
+        // Check all four bytes of the PE signature.
+        if (m_AssemblyBytes[peOffset] != 'P' || m_AssemblyBytes[peOffset + 1] != 'E' || m_AssemblyBytes[peOffset + 2] != 0 || m_AssemblyBytes[peOffset + 3] != 0)
         {
-            m_ErrorMessage = "Invalid PE signature";
+            m_ErrorMessage = "invalid PE signature";
             return false;
         }
 
-        CheckCancellation();
-
-        // Validate .NET metadata (simplified check)
-        // Look for .NET runtime version string
-        std::string assemblyContent(reinterpret_cast<const char*>(m_AssemblyBytes.data()), m_AssemblyBytes.size());
-        bool hasNetRuntime = assemblyContent.find("v4.0.30319") != std::string::npos ||
-                             assemblyContent.find("v6.0") != std::string::npos ||
-                             assemblyContent.find("v8.0") != std::string::npos ||
-                             assemblyContent.find("v9.0") != std::string::npos;
-
-        if (!hasNetRuntime)
-        {
-            m_ErrorMessage = "Assembly does not appear to be a valid .NET assembly";
-            return false;
-        }
-
+        // The metadata is not checked here: the script runtime's preload reads it.
         Logger::Log::Debug("[HotReload] Assembly validation passed");
         return true;
     }
     catch (const std::exception& e)
     {
-        m_ErrorMessage = "Exception during assembly validation: " + std::string(e.what());
+        m_ErrorMessage = std::format("the check threw an exception ({})", e.what());
         return false;
     }
 }
@@ -1124,7 +1122,7 @@ class DotNetCompiler : public Jobs::ICompiler
 
         if (!result.success)
         {
-            result.errors.push_back("Build command failed with exit code: " + std::to_string(buildResult.exitCode));
+            result.errors.push_back(std::format("Build command failed with exit code: {}", buildResult.exitCode));
             if (!buildResult.output.empty())
             {
                 result.errors.push_back(buildResult.output);
@@ -1200,16 +1198,15 @@ class CompileServerCompiler : public Jobs::ICompiler
         std::vector<std::string> allFiles;
         bool usedCache = false;
         const char* cacheEnv = std::getenv("GE_CACHE_FILE_LISTS");
-        static std::unordered_map<std::string, std::pair<std::vector<std::string>, std::chrono::steady_clock::time_point>> s_Cache;
+        static FlatMap<std::string, std::pair<std::vector<std::string>, std::chrono::steady_clock::time_point>> s_Cache;
         if (cacheEnv && std::string(cacheEnv) == "1")
         {
-            auto itc = s_Cache.find(projectRoot.string());
-            if (itc != s_Cache.end())
+            if (const auto* cached = s_Cache.Find(projectRoot.string()))
             {
-                auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - itc->second.second).count();
+                auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cached->second).count();
                 if (ageMs < 2000)
                 { // 2s freshness window
-                    allFiles = itc->second.first;
+                    allFiles = cached->first;
                     usedCache = true;
                 }
             }
@@ -1260,7 +1257,7 @@ class CompileServerCompiler : public Jobs::ICompiler
             }
             if (cacheEnv && std::string(cacheEnv) == "1")
             {
-                s_Cache[projectRoot.string()] = {allFiles, std::chrono::steady_clock::now()};
+                s_Cache.InsertOrAssign(projectRoot.string(), {allFiles, std::chrono::steady_clock::now()});
             }
             const char* logEnv = std::getenv("GE_LOG_COMPILE_TIMES");
             if (logEnv && std::string(logEnv) == "1")

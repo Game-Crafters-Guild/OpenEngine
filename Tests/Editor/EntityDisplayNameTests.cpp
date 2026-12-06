@@ -16,4 +16,11 @@ TEST(ComponentTypeNameAsWords, ReadsTheUnqualifiedTypeNameAsWords)
     EXPECT_EQ(ComponentTypeNameAsWords("Turret"), "Turret");
 }
 
+// An entity with no name shows as "Entity" and its handle text, as the inspector's entity row does.
+TEST(EntityIdLabel, NamesTheEntityByItsIndexAndVersion)
+{
+    EXPECT_EQ(EntityIdLabel(ECS::EntityHandle(5123, 1)), "Entity 5123:1");
+    EXPECT_EQ(EntityIdLabel(ECS::EntityHandle(7, 42)), "Entity 7:42");
+}
+
 } // namespace GameEngine::Editor

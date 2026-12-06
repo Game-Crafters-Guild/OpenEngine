@@ -2,6 +2,7 @@
 
 #include "AssetCore/GUID.h"
 #include "Components/Terrain/Terrain.h"
+#include "ECS/Entity.h"
 #include "UI/Controls/Dropdown.h"
 
 #include <cstdint>
@@ -18,6 +19,7 @@ class TerrainMaterialLibraryAsset;
 class UIElement;
 struct TerrainMaterialEntry;
 namespace Editor { class UndoRedoService; }
+namespace ECS { class World; }
 } // namespace GameEngine
 
 // The terrain panel's view of a material library, and the pieces of it the paint-layer effect's
@@ -62,6 +64,18 @@ std::string RoleLabel(const Components::Terrain& terrain,
 // for the same answer, because a surface that shades from a tint has no texture to show.
 GUID RoleAlbedoTexture(const Components::Terrain& terrain,
                        const TerrainMaterialLibraryAsset* library, std::uint32_t role);
+
+// The terrain a new paint area paints: the scene's first flat terrain, because a volume paints only
+// flat terrains, else its first terrain. Invalid with no terrain.
+ECS::EntityHandle FindChannelTerrain(ECS::World& world);
+
+// The channel a new paint area paints: `preferred` when it shows another material than channel 0
+// (the unpainted ground), else the first channel that does, else `preferred`. Two channels show
+// one material when they bind one library slot; without a library, each channel is its own.
+std::uint32_t PaintRoleOverBase(const Components::Terrain& terrain, std::uint32_t preferred);
+
+// True when every channel shows the material channel 0 shows, so no paint changes the ground.
+bool AllRolesShowBaseMaterial(const Components::Terrain& terrain);
 
 // The four roles, in channel order, each labelled by RoleLabel. Option values are the role
 // index, so a handler reads one back with std::stoi.

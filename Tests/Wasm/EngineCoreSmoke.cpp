@@ -1,6 +1,8 @@
 // Headless engine-core smoke for the wasm target (web platform plan, Phase 4).
-// Boots Foundation + Platform capabilities + JobSystem + ECS and prints one
-// PASS line per subsystem; any failure prints FAIL and exits non-zero.
+// Boots Foundation + Platform capabilities + JobSystem + ECS, unpacks a content
+// archive held in memory as the web Player and the web library unpack a fetched
+// one, and prints one PASS line per subsystem; any failure prints FAIL and exits
+// non-zero.
 //
 // Workers are sized by Platform::RecommendedWorkerCount(), as the engine sizes
 // its own JobSystem: 0 on the single-threaded ABI (GE_WASM_SINGLE_THREAD), where
@@ -11,6 +13,8 @@
 #include "ECS/Entity.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentArchiveWriter.h"
 #include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Platform/Capabilities.h"
@@ -20,6 +24,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -46,6 +56,47 @@ constexpr float kDeltaTime = 0.5f;
 {
     std::printf("FAIL: %s\n", what);
     std::exit(1);
+}
+
+using Bytes = std::vector<std::uint8_t>;
+
+Bytes ReadAll(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// Writes an archive of two files with the one writer, holds its bytes in memory as a fetch does, and unpacks
+// them through the reader into MEMFS; a corrupt copy is refused with the archive's name.
+void CheckContentArchiveUnpack()
+{
+    using GameEngine::FileSystem::ContentArchive;
+    const std::filesystem::path written = "/tmp/written.gepak";
+    const Bytes config = {'{', '}'};
+    const Bytes shader(5000, 7);
+    GameEngine::FileSystem::ContentArchiveWriter writer;
+    writer.Add("game.config", {config});
+    writer.Add("Assets/Shaders/a.wgsl", {shader});
+    std::string error;
+    if (!writer.Write(written, error))
+        Fail(error.c_str());
+    Bytes image = ReadAll(written);
+    std::filesystem::remove(written);
+
+    const std::filesystem::path fetched = "/tmp/fetched.gepak";
+    const std::optional<std::size_t> files = ContentArchive::UnpackImage(image, [] {}, fetched, "/unpacked", error);
+    if (!files)
+        Fail(error.c_str());
+    if (*files != 2 || ReadAll("/unpacked/game.config") != config || ReadAll("/unpacked/Assets/Shaders/a.wgsl") != shader)
+        Fail("content archive unpacked other files or bytes");
+    if (std::filesystem::exists(fetched))
+        Fail("content archive image left in MEMFS after the unpack");
+
+    image.back() ^= 0xFF; // The index's last byte: its hash no longer matches.
+    if (ContentArchive::UnpackImage(image, [] {}, fetched, "/refused", error) ||
+        error.find("fetched.gepak' is corrupt") == std::string::npos || std::filesystem::exists("/refused"))
+        Fail("a corrupt content archive was not refused with its name");
+    std::printf("PASS: ContentArchive %zu files unpacked from memory, a corrupt archive refused\n", *files);
 }
 
 } // namespace
@@ -127,6 +178,8 @@ int main()
     if (!valuesOk)
         Fail("query results wrong");
     std::printf("PASS: ECS %u entities created, queried, verified\n", kEntityCount);
+
+    CheckContentArchiveUnpack();
 
     std::printf("PASS: EngineCoreSmoke complete\n");
     return 0;

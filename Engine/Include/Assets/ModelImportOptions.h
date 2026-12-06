@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Mathematics/Vector3.h"
+
 namespace GameEngine::ModelImport
 {
 
@@ -8,15 +10,18 @@ namespace GameEngine::ModelImport
 // resolved through FbxLoaderOptions::Axis.
 struct AxisOptions
 {
-    float BakeRotationDeg[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 BakeRotationDeg{};
     bool BakeRotationAxisEnabled[3] = {false, false, false};
     // Default X on: FBX is right-handed, this engine is left-handed, so the bake mirrors X.
     bool MirrorAxis[3] = {true, false, false};
 
-    void EffectiveBakeRotationDeg(float out[3]) const
+    // The bake rotation in degrees per axis, 0 on an axis that is not enabled.
+    Mathematics::Vector3 EffectiveBakeRotationDeg() const
     {
+        Mathematics::Vector3 degrees;
         for (int i = 0; i < 3; ++i)
-            out[i] = BakeRotationAxisEnabled[i] ? BakeRotationDeg[i] : 0.0f;
+            degrees[i] = BakeRotationAxisEnabled[i] ? BakeRotationDeg[i] : 0.0f;
+        return degrees;
     }
 
     bool AnyBakeRotationEnabled() const

@@ -18,12 +18,15 @@
 #include "Components/Video/VideoTextureComponent.h"
 #include "ECS/ECS.h"
 #include "ECS/ECSTemplates.h" // World::HasComponent / AddComponentImmediate definitions
+#include "Editor/Hierarchy/HierarchyEmptyParent.h"
 #include "PhysicsECS/Components/BoxColliderShape.h"
 #include "PhysicsECS/Components/CharacterController.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "PhysicsECS/Components/PlaneColliderShape.h"
 #include "PhysicsECS/Components/SphereColliderShape.h"
+#include "Terrain/TerrainBrush/TerrainBrushTool.h"
+#include "Terrain/TerrainRoleMaterials.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 
 #include <algorithm>
@@ -36,6 +39,45 @@ namespace
 {
 
 using Preset = ComponentPreset;
+
+// The menu names of terrain presets start with this; the entity name a preset gives drops it.
+constexpr std::string_view kTerrainPresetPrefix = "Terrain: ";
+
+// A Height Offset Area starts as a 3 m raise: the smallest offset whose rim slope shows on a new
+// terrain from above. A dip of 1 m to 3 m hides under the grass.
+constexpr float32 kHeightOffsetAreaStartMeters = 3.0f;
+
+void SetHeightOffsetAreaStart(ECS::World& world, ECS::EntityHandle entity)
+{
+    if (auto* effect = world.GetComponentForWrite<Components::TerrainHeightOffsetEffect>(entity))
+        effect->Offset = kHeightOffsetAreaStartMeters;
+}
+
+// A Grass Area starts at the height where its grass still reads as shorter grass.
+void SetGrassAreaStart(ECS::World& world, ECS::EntityHandle entity)
+{
+    if (auto* effect = world.GetComponentForWrite<Components::TerrainGrassEffect>(entity))
+        effect->HeightScale = Components::kTerrainGrassHeightReadableFloor;
+}
+
+// A Paint Area starts as a replacement with a material that differs from the ground: the brush's
+// material, or the first channel of the terrain that shows another material than channel 0. On a
+// terrain whose channels all show one material it keeps its defaults: a replacement clears the grass.
+void SetPaintAreaStart(ECS::World& world, ECS::EntityHandle entity)
+{
+    auto* effect = world.GetComponentForWrite<Components::TerrainPaintLayerEffect>(entity);
+    if (!effect)
+        return;
+    const ECS::EntityHandle terrainEntity = TerrainRoleMaterials::FindChannelTerrain(world);
+    const Components::Terrain* found =
+        terrainEntity.IsValid() ? world.GetComponent<Components::Terrain>(terrainEntity) : nullptr;
+    const Components::Terrain terrain = found ? *found : Components::Terrain{};
+    if (TerrainRoleMaterials::AllRolesShowBaseMaterial(terrain))
+        return;
+    effect->Replace = true;
+    effect->LayerIndex =
+        TerrainRoleMaterials::PaintRoleOverBase(terrain, SceneTools::TerrainBrushTool::GetSettings().GetPaintLayer());
+}
 
 // One row per canonical terrain effect: the Add Component preset that creates a
 // volume carrying it. The three asserts below keep it honest against TerrainECS's
@@ -120,7 +162,8 @@ bool TerrainAreaPresetsCoverCanonicalEffects()
 }
 
 TerrainAreaPresetAdditions ApplyTerrainAreaPreset(ECS::World& world, ECS::EntityHandle entity,
-                                                  const TerrainAreaPreset& area)
+                                                  const TerrainAreaPreset& area,
+                                                  std::vector<uint8_t>& firstAdd)
 {
     TerrainAreaPresetAdditions added;
 
@@ -145,9 +188,30 @@ TerrainAreaPresetAdditions ApplyTerrainAreaPreset(ECS::World& world, ECS::Entity
 
     const int32 stackOrder = TerrainECS::NextEffectStackOrder(world, entity);
     if (TerrainECS::AddTerrainEffectDefault(world, entity, area.EffectTypeId, stackOrder))
+    {
         added.AddedEffectTypeId = area.EffectTypeId;
+        SetEffectStartingValues(world, entity, area.EffectTypeId, stackOrder, firstAdd);
+    }
 
     return added;
+}
+
+void SetEffectStartingValues(ECS::World& world, ECS::EntityHandle entity, ECS::ComponentTypeId effect,
+                             int32 stackOrder, std::vector<uint8_t>& firstAdd)
+{
+    if (!firstAdd.empty())
+    {
+        world.ApplyComponentBytesImmediate(entity, effect, firstAdd);
+        TerrainECS::SetTerrainEffectStackOrder(world, entity, effect, stackOrder);
+        return;
+    }
+    if (effect == ECS::GetComponentTypeId<Components::TerrainHeightOffsetEffect>())
+        SetHeightOffsetAreaStart(world, entity);
+    else if (effect == ECS::GetComponentTypeId<Components::TerrainPaintLayerEffect>())
+        SetPaintAreaStart(world, entity);
+    else if (effect == ECS::GetComponentTypeId<Components::TerrainGrassEffect>())
+        SetGrassAreaStart(world, entity);
+    world.CaptureComponentBytes(entity, effect, firstAdd);
 }
 
 const char* PresetUndoDisplayName(ComponentPreset p)
@@ -211,6 +275,31 @@ const char* PresetUndoDisplayName(ComponentPreset p)
         return "Particle Collision Events";
     }
     return "Component";
+}
+
+namespace
+{
+// The name `p` gives its entity: its menu name without "Terrain: ". Empty for a preset that
+// names nothing.
+std::string_view PresetEntityName(ComponentPreset p)
+{
+    const std::string_view label = PresetUndoDisplayName(p);
+    if (!label.starts_with(kTerrainPresetPrefix))
+        return {};
+    return label.substr(kTerrainPresetPrefix.size());
+}
+} // namespace
+
+std::optional<Components::Name> NameEntityForPreset(ECS::World& world, ECS::EntityHandle entity,
+                                                    ComponentPreset p)
+{
+    const std::string_view name = PresetEntityName(p);
+    const Components::Name* current = world.GetComponent<Components::Name>(entity);
+    if (name.empty() || !current || current->View() != kEmptyEntityName)
+        return std::nullopt;
+    const Components::Name before = *current;
+    *world.GetComponentForWrite<Components::Name>(entity) = Components::MakeName(name);
+    return before;
 }
 
 std::vector<ECS::ComponentTypeId> ComponentTypeIdsForPreset(ComponentPreset p)

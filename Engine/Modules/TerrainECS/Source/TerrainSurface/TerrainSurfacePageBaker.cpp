@@ -9,6 +9,8 @@
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "PageStreaming/PageStore/PageStoreWriter.h"
 
+#include "FileSystem/FileSystem.h"
+
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 
@@ -48,8 +50,10 @@ struct FetchedHeightPages
     }
 };
 
-// The dense rect of height pages of `level` next to or under one of `pages` (not empty).
-FetchedHeightPages HeightFetchRect(const PageStoreLevel& shape, uint32 level, std::span<const PageAddress> pages)
+// The dense rect of height pages of `level` that hold a sample within `reach` samples of one of
+// `pages` (not empty): the pages next to them, and more while the reach passes a page's owned samples.
+FetchedHeightPages HeightFetchRect(const PageStoreLevel& shape, uint32 level, std::span<const PageAddress> pages,
+                                   uint32 reach)
 {
     FetchedHeightPages rect;
     rect.Level = level;
@@ -61,32 +65,50 @@ FetchedHeightPages HeightFetchRect(const PageStoreLevel& shape, uint32 level, st
         minZ = std::min(minZ, page.Z);
         maxZ = std::max(maxZ, page.Z);
     }
-    rect.FirstX = minX == 0u ? 0u : minX - 1u;
-    rect.FirstZ = minZ == 0u ? 0u : minZ - 1u;
-    rect.CountX = std::min(maxX + 1u, shape.PagesX - 1u) - rect.FirstX + 1u;
-    rect.CountZ = std::min(maxZ + 1u, shape.PagesZ - 1u) - rect.FirstZ + 1u;
+    const uint32 around = 1u + reach / kPageOwnedSamples;
+    rect.FirstX = minX - std::min(minX, around);
+    rect.FirstZ = minZ - std::min(minZ, around);
+    rect.CountX = static_cast<uint32>(std::min<uint64>(uint64{maxX} + around, shape.PagesX - 1u)) - rect.FirstX + 1u;
+    rect.CountZ = static_cast<uint32>(std::min<uint64>(uint64{maxZ} + around, shape.PagesZ - 1u)) - rect.FirstZ + 1u;
     return rect;
 }
 
 // Adds the height pages of HeightFetchRect to `out`.
-void AddHeightFetchRect(const PageStoreLevel& shape, uint32 level, std::span<const PageAddress> pages,
+void AddHeightFetchRect(const PageStoreLevel& shape, uint32 level, std::span<const PageAddress> pages, uint32 reach,
                         std::vector<PageAddress>& out)
 {
     if (pages.empty())
         return;
-    const FetchedHeightPages rect = HeightFetchRect(shape, level, pages);
+    const FetchedHeightPages rect = HeightFetchRect(shape, level, pages, reach);
     for (uint32 z = 0; z < rect.CountZ; ++z)
         for (uint32 x = 0; x < rect.CountX; ++x)
             out.push_back(PageAddress{0, static_cast<uint8>(level), rect.FirstX + x, rect.FirstZ + z});
 }
 
-// Every height page next to or under one of `pages`, fetched.
+// The format a surface page of `plane` reads its heights for: the normal's, or the splat's for the
+// splat and the color made from it.
+PageStreaming::PageFieldFormat BakeFormat(PageStreaming::PageFieldKind plane)
+{
+    return plane == PageStreaming::PageFieldKind::Normal ? PageStreaming::PageFieldFormat::Bc5
+                                                         : PageStreaming::PageFieldFormat::Rgba8;
+}
+
+// The samples past a page's owned samples that its bake of `format` reads at page level `level`: the
+// format's apron and SurfaceHeightReach past it.
+uint32 PageHeightReach(const TiledTerrainConfig& config, PageStreaming::PageFieldFormat format, uint32 level)
+{
+    return (PageStreaming::PageStrideTexels(format) - kPageOwnedSamples) / 2u +
+           SurfaceHeightReach(format, SurfacePageSpacingMeters(config, level));
+}
+
+// Every height page within `reach` samples of one of `pages` (HeightFetchRect), fetched.
 FetchedHeightPages FetchHeightPages(const SurfaceHeightPageFetch& fetch, const PageStoreLevel& shape, uint32 level,
-                                    std::span<const PageAddress> pages, JobSystem::WorkStealingThreadPool* pool)
+                                    std::span<const PageAddress> pages, uint32 reach,
+                                    JobSystem::WorkStealingThreadPool* pool)
 {
     if (pages.empty())
         return FetchedHeightPages{level};
-    FetchedHeightPages fetched = HeightFetchRect(shape, level, pages);
+    FetchedHeightPages fetched = HeightFetchRect(shape, level, pages, reach);
     fetched.Pages.resize(static_cast<std::size_t>(fetched.CountX) * fetched.CountZ);
     JobSystem::ParallelFor(pool, fetched.Pages.size(), [&](std::size_t i) {
         const PageAddress address{0, static_cast<uint8>(level), fetched.FirstX + static_cast<uint32>(i % fetched.CountX),
@@ -119,13 +141,13 @@ float32 PageSample(const float32* page, uint32 pageX, uint32 pageZ, int64 x, int
 // The heights over SurfaceHeightRect of `address`, each from the height page that owns the sample.
 // A sample whose owner is not on hand takes the nearest sample of the page's own height page.
 // False when the page's own height page is not on hand.
-bool ComposeHeightWindow(const PageStoreLevel& shape, PageStreaming::PageFieldFormat format, const PageAddress& address,
-                         const FetchedHeightPages& fetched, SurfaceHeightWindow& out)
+bool ComposeHeightWindow(const PageStoreLevel& shape, PageStreaming::PageFieldFormat format, float32 spacingMeters,
+                         const PageAddress& address, const FetchedHeightPages& fetched, SurfaceHeightWindow& out)
 {
     const float32* own = fetched.Find(address.X, address.Z);
     if (!own)
         return false;
-    out.Rect = SurfaceHeightRect(shape, address.X, address.Z, format);
+    out.Rect = SurfaceHeightRect(shape, address.X, address.Z, format, spacingMeters);
     out.Heights.resize(static_cast<std::size_t>(out.Rect.Width()) * out.Rect.Height());
     std::size_t at = 0;
     for (uint32 z = out.Rect.MinZ; z <= out.Rect.MaxZ; ++z)
@@ -185,28 +207,41 @@ struct SurfaceStoreWriters
     bool HasSamples = false;
 };
 
-void AbandonStores(PageStreaming::PageStoreAccess& store, SurfaceStoreWriters& writers)
+// A Normal store and its samples cache are a pair: when a failed run leaves one file without the other, both go.
+void RemoveUnpairedStore(const std::filesystem::path& file)
+{
+    const std::filesystem::path samples = SurfaceSamplesCachePath(file);
+    std::filesystem::path extendedFile;
+    std::filesystem::path extendedSamples;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(FileSystem::SystemPathOf(file, extendedFile), ec) !=
+        std::filesystem::is_regular_file(FileSystem::SystemPathOf(samples, extendedSamples), ec))
+        RemoveSurfaceStore(file);
+}
+
+// Each writer puts back its old file or discards it. A Normal store and its samples cache then stay a pair.
+void AbandonStores(PageStreaming::PageStoreAccess& store, SurfaceStoreWriters& writers, const std::filesystem::path& file)
 {
     store.Close();
     writers.Samples.Abandon();
+    if (writers.HasSamples)
+        RemoveUnpairedStore(file);
 }
 
-// Publishes the samples cache, then the store. When the store fails, its new cache is deleted.
+// Publishes the samples cache, then the store. When the store fails after its new samples cache is published,
+// the old cache is gone, so the store and the cache are both removed.
 std::string FinishStores(PageStreaming::PageStoreAccess& store, SurfaceStoreWriters& writers,
                          const std::filesystem::path& file)
 {
     if (writers.HasSamples)
         if (std::string error = writers.Samples.Finish(); !error.empty())
         {
-            store.Close();
+            AbandonStores(store, writers, file);
             return error;
         }
     std::string error = store.Finish();
     if (!error.empty() && writers.HasSamples)
-    {
-        std::error_code ec;
-        std::filesystem::remove(SurfaceSamplesCachePath(file), ec);
-    }
+        RemoveSurfaceStore(file);
     return error;
 }
 
@@ -300,7 +335,8 @@ std::vector<PageAddress> TerrainSurfacePageBaker::HeightPagesReadByBake(std::spa
                 atLevel.push_back(ancestor);
         }
         if (!atLevel.empty())
-            AddHeightFetchRect(m_Levels[level], level, atLevel, read);
+            AddHeightFetchRect(m_Levels[level], level, atLevel, PageHeightReach(m_Inputs->Config, BakeFormat(m_Plane), level),
+                               read);
     }
     return read;
 }
@@ -308,15 +344,14 @@ std::vector<PageAddress> TerrainSurfacePageBaker::HeightPagesReadByBake(std::spa
 std::vector<PageSampleRect> TerrainSurfacePageBaker::PagesReading(const PageSampleRect& changed) const
 {
     // A page stores its stride from StoredFirst minus the format's extra apron, and its bake reads
-    // the heights one sample past that. A coarse page also reads the coarse heights, which filter two
-    // samples of their level past each sample.
+    // the heights SurfaceHeightReach samples past that. A coarse page also reads the coarse heights,
+    // which filter two samples of their level past each sample.
     const PageStreaming::PageStoreHeader header = MakeSurfaceStoreHeader(m_Inputs->Config, m_Plane, 0u);
-    const int64 level0Reach =
-        (static_cast<int64>(PageStreaming::PageStrideTexels(header.Format)) - kPageOwnedSamples) / 2 + 1;
     std::vector<PageSampleRect> rects;
     for (uint32 level = 0; level < m_Levels.size(); ++level)
     {
-        const int64 reach = level0Reach + (level > 0u ? 2 : 0);
+        const int64 reach =
+            static_cast<int64>(PageHeightReach(m_Inputs->Config, header.Format, level)) + (level > 0u ? 2 : 0);
         // Page p reads the samples of its level from p * kPageOwnedSamples - reach to
         // (p + 1) * kPageOwnedSamples - 1 + reach; level-0 sample s lies between samples s >> level and its ceiling.
         const auto firstPage = [reach, level](uint32 sample) {
@@ -349,14 +384,14 @@ std::vector<TerrainSurfacePageBaker::BakedPage> TerrainSurfacePageBaker::BakeLev
         });
         return baked;
     }
-    const FetchedHeightPages fetched = FetchHeightPages(m_FetchHeights, shape, level, pages, m_Pool);
-    const bool normal = m_Plane == PageStreaming::PageFieldKind::Normal;
-    const PageStreaming::PageFieldFormat format =
-        normal ? PageStreaming::PageFieldFormat::Bc5 : PageStreaming::PageFieldFormat::Rgba8;
+    const PageStreaming::PageFieldFormat format = BakeFormat(m_Plane);
+    const FetchedHeightPages fetched = FetchHeightPages(m_FetchHeights, shape, level, pages,
+                                                        PageHeightReach(m_Inputs->Config, format, level), m_Pool);
+    const float32 spacing = SurfacePageSpacingMeters(m_Inputs->Config, level);
     JobSystem::ParallelFor(m_Pool, pages.size(), [&](std::size_t i) {
         baked[i].Address = pages[i];
         SurfaceHeightWindow window;
-        if (!ComposeHeightWindow(shape, format, pages[i], fetched, window) ||
+        if (!ComposeHeightWindow(shape, format, spacing, pages[i], fetched, window) ||
             !BakePageTexels(pages[i], shape, window, baked[i].Texels))
             baked[i].Texels.clear();
     });
@@ -367,7 +402,8 @@ bool TerrainSurfacePageBaker::BakePageTexels(const PageAddress& address, const P
                                              const SurfaceHeightWindow& window, std::vector<uint8>& outTexels) const
 {
     if (m_Plane == PageStreaming::PageFieldKind::Normal)
-        return BakeSurfaceNormalPage(m_Inputs->Config, address, shape, window, outTexels);
+        return BakeSurfaceNormalPage(m_Inputs->Config, m_Inputs->SurfaceHeightScale, address, shape, window,
+                                     outTexels);
     if (!TerrainModifierSystem::BakeSurfaceSplatPage(*m_Inputs, address, shape, window, outTexels))
         return false;
     if (m_Plane != PageStreaming::PageFieldKind::Color)
@@ -416,14 +452,14 @@ std::string TerrainSurfacePageBaker::CreateStore(const std::filesystem::path& fi
         {
             if (page.Texels.empty())
             {
-                AbandonStores(*m_Store, writers);
+                AbandonStores(*m_Store, writers, file);
                 return "the height page of level " + std::to_string(level) + " page (" +
                        std::to_string(page.Address.X) + ", " + std::to_string(page.Address.Z) +
                        ") is not on hand: a coarse level is baked from heights the CPU holds";
             }
             if (!patcher->WritePage(page.Address, page.Texels))
             {
-                AbandonStores(*m_Store, writers);
+                AbandonStores(*m_Store, writers, file);
                 return "the surface store could not be written at " + file.string();
             }
         }
@@ -480,7 +516,7 @@ std::string TerrainSurfacePageBaker::OpenForBake(const std::filesystem::path& fi
         if (std::string error = open->Writers.Samples.OpenForPatch(samplesFile, samplesFile, std::move(samplesLayout));
             !error.empty())
         {
-            m_Store->Close();
+            AbandonStores(*m_Store, open->Writers, file);
             return error;
         }
     m_Open = std::move(open);
@@ -524,14 +560,15 @@ std::string TerrainSurfacePageBaker::BakePages(const std::filesystem::path& file
         grown = writers.Samples.AddPresentPages(added);
     if (!grown.empty())
     {
-        AbandonStores(*m_Store, writers);
+        AbandonStores(*m_Store, writers, file);
         m_Open.reset();
         return grown;
     }
     std::optional<PageStreaming::PageStorePatcher> patcher;
     MakePatcher(*m_Store, writers, m_Pool, patcher);
-    // The level-0 samples of the level-0 pages written, and of the pages written at each coarser level.
-    std::vector<std::optional<PageSampleRect>> written(levels);
+    // The refilter takes each written level-0 page on its own: it remakes their ancestors, never those of their union.
+    std::vector<PageSampleRect> level0Written;
+    bool anyWritten = false;
     std::optional<PageAddress> notBaked;
     for (uint32 level = levels; level-- > 0u;)
         for (const BakedPage& page : baked[level])
@@ -545,26 +582,23 @@ std::string TerrainSurfacePageBaker::BakePages(const std::filesystem::path& file
             if (!patcher->WritePage(page.Address, page.Texels))
             {
                 patcher.reset();
-                AbandonStores(*m_Store, writers);
+                AbandonStores(*m_Store, writers, file);
                 m_Open.reset();
                 return "the surface store could not be written at " + file.string();
             }
-            const PageSampleRect stored = Level0Footprint(page.Address, layout.Levels.front());
-            written[level] = written[level] ? Union(*written[level], stored) : stored;
+            anyWritten = true;
+            if (level == 0u)
+                level0Written.push_back(Level0Footprint(page.Address, layout.Levels.front()));
         }
     // A written coarse page is the filter of its finer level where every finer page it reads is present.
-    if (std::ranges::any_of(written, [](const auto& rect) { return rect.has_value(); }) &&
-        !patcher->RefilterAncestors(written.front()))
+    if (anyWritten && !patcher->RefilterAncestors(level0Written))
     {
         patcher.reset();
-        AbandonStores(*m_Store, writers);
+        AbandonStores(*m_Store, writers, file);
         m_Open.reset();
         return "the surface store's coarser pages could not be written at " + file.string();
     }
     m_PagesWritten += patcher->PagesWritten();
-    for (uint32 level = 0; level < levels; ++level)
-        if (written[level])
-            m_Store->Commit(*written[level], level);
     if (notBaked)
         return "the height page of level " + std::to_string(notBaked->Level) + " page (" +
                std::to_string(notBaked->X) + ", " + std::to_string(notBaked->Z) +

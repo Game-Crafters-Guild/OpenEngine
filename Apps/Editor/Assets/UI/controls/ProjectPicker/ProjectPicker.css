@@ -76,8 +76,8 @@
 	background-color: var(--pp_color_band);
 }
 
-/* The UI hit test compares z-index values across the modal subtree. Keep the
-   stacked window above its full-screen scrim so its controls receive input. */
+/* Orders the scrim, and the stacked window in it, after the library window
+   (10001), its sibling: the scrim paints over the window and takes the press. */
 .project-picker-modal .project-picker-stacked-scrim {
 	z-index: 10003;
 }
@@ -657,7 +657,8 @@
 	flex-grow: 1;
 	flex-shrink: 1;
 	position: relative;
-	/* Above the modal window's 10001 — the hit test compares z-index flat. */
+	/* Orders the field among its siblings in the search bar only; the clear
+	   button (10003) paints and takes the press over it. */
 	z-index: 10002;
 	pointer-events: auto;
 	color: var(--pp_color_text_field);

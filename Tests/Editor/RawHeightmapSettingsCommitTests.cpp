@@ -14,6 +14,7 @@
 #include "UndoRedo/UndoRedoService.h"
 
 #include "../TestTempDir.h"
+#include "SharedEditorEngineTest.h"
 
 #include <filesystem>
 #include <fstream>
@@ -53,6 +54,7 @@ class RawHeightmapSettingsCommitTests : public ::testing::Test
 
     static void TearDownTestSuite()
     {
+        EditorTesting::UnmountAssetSource("rawheightmapcommit");
         std::error_code ec;
         std::filesystem::remove_all(s_Root, ec);
     }

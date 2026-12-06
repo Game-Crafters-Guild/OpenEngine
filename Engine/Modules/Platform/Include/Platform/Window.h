@@ -15,6 +15,11 @@ namespace GameEngine
 namespace Platform
 {
 
+struct FileDragEvent;
+#if defined(_WIN32)
+class FileDropTarget_Win32;
+#endif
+
 struct WindowDesc
 {
     std::string Title;
@@ -28,13 +33,17 @@ struct WindowDesc
     // from intercepting it. No-op on non-Windows platforms.
     bool ToolWindow = false;
 
-    // When true, the window is created hidden and must be shown explicitly
-    // via Show(). Use this to render one frame before making the window
-    // visible, avoiding a flash of empty/gray content.
+    // When true, the window stays hidden until Show(), so the caller can render one frame
+    // first and avoid a flash of empty content. On Wayland the flag has no effect: the window
+    // is shown at creation and appears with its first frame.
     bool StartHidden = false;
 
     // Request that the platform opens the window in its maximized state.
     bool StartMaximized = false;
+
+    // When false, the window becomes visible without activation, so the program
+    // in use keeps the keyboard focus. Focus() still activates the window.
+    bool FocusOnShow = true;
 };
 
 /// Call every member on the main thread: GLFW and the web canvas need it.
@@ -52,7 +61,10 @@ class Window
     using FramebufferSizeHandler = std::function<void(int width, int height)>;
     using MonitorChangedHandler = std::function<void(int monitorIndex)>;
     using ScrollHandler = std::function<void(float dx, float dy, int mods)>;
-    using FileDropHandler = std::function<void(const std::vector<std::filesystem::path>& paths)>;
+    /// Receives each step of a drag of files from another program over the window (FileDragEvent.h).
+    /// Returns true when the window takes the files at the event's position; Windows then shows the copy
+    /// cursor. The answer of Leave is not read.
+    using FileDragHandler = std::function<bool(const FileDragEvent& event)>;
     using TitleBarRightClickHandler = std::function<void(int screenX, int screenY)>;
     /// Invoked when the user requests window close (X button, Cmd+Q path, Alt+F4, etc.).
     /// Return **true** to **cancel** the close ( GLFW close flag is cleared).
@@ -77,7 +89,9 @@ class Window
     void SetWindowSize(int width, int height);                      // screen coords (DIP)
     bool IsFocused() const;
     bool IsKeyPressed(int key) const;
-    void GetContentScale(float& outScaleX, float& outScaleY) const; // scale = framebuffer / window (cursor-to-pixel ratio)
+    // Framebuffer / window size per axis: the cursor-to-pixel ratio and the physical pixels per point. 2 on a Retina
+    // screen, the capped pixel ratio on the web, 1 on Windows and X11 (window sizes are pixels there) and for no size.
+    void GetContentScale(float& outScaleX, float& outScaleY) const;
     // UI content scale (physical px per CSS logical px), pushed by the UI layer.
     // Used by native popups (context menus) to map UI-logical coordinates to
     // window-client coordinates. Zero means "unset; treat UI coords as client coords."
@@ -135,7 +149,9 @@ class Window
     void SetFramebufferSizeHandler(FramebufferSizeHandler h) { m_FramebufferSize = std::move(h); }
     void SetMonitorChangedHandler(MonitorChangedHandler h) { m_MonitorChanged = std::move(h); }
     void SetScrollHandler(ScrollHandler h) { m_Scroll = std::move(h); }
-    void SetFileDropHandler(FileDropHandler h) { m_FileDrop = std::move(h); }
+    /// On Windows the first handler registers the window's system drop target, which enters the thread in an
+    /// OLE apartment; an empty handler revokes it, and so does Destroy. A window with no handler takes no files.
+    void SetFileDragHandler(FileDragHandler h);
     // Fires when fullscreen state actually transitions. Only the web target
     // fires it today: there the browser owns the state (a request can be
     // deferred or denied, and Esc exits without consulting the engine), so
@@ -256,7 +272,13 @@ class Window
     static void PollGlobalMouseMonitors();
     static void FramebufferSizeThunk(GLFWwindow* win, int width, int height);
     static void CloseThunk(GLFWwindow* win);
+#if defined(_WIN32)
+    // The system drop target replaces GLFW's drop callback, which reports only the release.
+    void RegisterFileDropTarget();
+    void RevokeFileDropTarget();
+#else
     static void DropThunk(GLFWwindow* win, int count, const char** paths);
+#endif
     void CheckMonitorChanged();
 #if defined(__EMSCRIPTEN__)
     void ApplyWebDragCursor();
@@ -293,7 +315,11 @@ class Window
     FramebufferSizeHandler m_FramebufferSize;
     MonitorChangedHandler m_MonitorChanged;
     ScrollHandler m_Scroll;
-    FileDropHandler m_FileDrop;
+    FileDragHandler m_FileDrag;
+#if defined(_WIN32)
+    FileDropTarget_Win32* m_FileDropTarget = nullptr; // one reference, released by RevokeFileDropTarget
+    bool m_OleEntered = false;                        // OleInitialize succeeded for this window
+#endif
     FullscreenChangedHandler m_FullscreenChangedHandler;
     TitleBarRightClickHandler m_TitleBarRightClick;
     CloseRequestedHandler m_CloseRequestedHandler;

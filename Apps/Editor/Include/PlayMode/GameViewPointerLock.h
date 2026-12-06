@@ -15,6 +15,10 @@ class WindowCursorLock;
 class GameViewPointerLock
 {
   public:
+    /// refused: the editor refuses every pointer lock that a game asks for, for the whole run
+    /// (--refuse-pointer-lock). The game then reads PointerLockState::Pending, as when the Game View has no focus.
+    explicit GameViewPointerLock(bool refused);
+
     /// Once a frame, after the session's input state for the frame is settled.
     /// gameViewCursorLock is the cursor lock of the window whose Game View is the active tab, or null.
     void Update(Input::InputSystem& runtimeInput, WindowCursorLock* gameViewCursorLock, bool playing);
@@ -31,7 +35,16 @@ class GameViewPointerLock
     /// Whether the game holds the pointer in this cursor lock's window now.
     bool IsLockedTo(const WindowCursorLock* cursorLock) const;
 
+    /// Whether the editor started with --refuse-pointer-lock.
+    bool IsRefused() const;
+
   private:
+    friend struct GameViewPointerLockTestAccess;
+    // One frame of the grant rule with this lock's refusal, hand-back and events, and the window
+    // facts as parameters. Returns whether the rule grants the lock. Update calls it; it touches no window.
+    bool StepGrantRule(const Input::InputSystem& runtimeInput, bool gameViewActive, bool windowFocused, bool playing);
+
+    const bool m_Refused;
     // Null while unlocked: the rule's Locked state is m_LockedCursor != nullptr.
     WindowCursorLock* m_LockedCursor = nullptr;
     // The pointer was handed back to the editor while the game still asks.

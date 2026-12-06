@@ -321,6 +321,32 @@ TEST(GraphNodeRegistryTests, FindNodeMetaDoesNotCoerceUnknownKindToMaterial)
     EXPECT_EQ(GraphNodeRegistry::Get().FindNodeMeta("not_a_kind", "Time"), nullptr);
 }
 
+TEST(GraphNodeRegistryTests, FindNodeMetaAsksTheKindsAliasResolverOnAMiss)
+{
+    constexpr std::string_view kAliasProbeKindId = "alias_probe";
+    GraphNodeRegistry& registry = GraphNodeRegistry::Get();
+    registry.Register(kAliasProbeKindId, {"CanonicalProbe", "Canonical Probe", "Probe"});
+    registry.SetTypeAliasResolver(kAliasProbeKindId, [](const std::string& typeId)
+                                  { return typeId == "LegacyProbe" ? std::string("CanonicalProbe") : std::string(); });
+    const NodeTypeMeta* canonical = registry.Find(kAliasProbeKindId, "CanonicalProbe");
+    ASSERT_NE(canonical, nullptr);
+    EXPECT_EQ(registry.Find(kAliasProbeKindId, "LegacyProbe"), nullptr);
+    EXPECT_EQ(registry.FindNodeMeta(kAliasProbeKindId, "LegacyProbe"), canonical);
+    EXPECT_EQ(registry.FindNodeMeta(kAliasProbeKindId, "UnknownProbe"), nullptr);
+}
+
+TEST(GraphNodeRegistryTests, GetCategoriesListsEachCategoryOnceSorted)
+{
+    constexpr std::string_view kCategoryProbeKindId = "category_probe";
+    GraphNodeRegistry& registry = GraphNodeRegistry::Get();
+    registry.Register(kCategoryProbeKindId, {"FirstMath", "First Math", "Math"});
+    registry.Register(kCategoryProbeKindId, {"SecondMath", "Second Math", "Math"});
+    registry.Register(kCategoryProbeKindId, {"OnlyFlow", "Only Flow", "Flow"});
+    registry.Register(kCategoryProbeKindId, {"Uncategorized", "Uncategorized", ""});
+    const std::vector<std::string> expected = {"Flow", "Math"};
+    EXPECT_EQ(registry.GetCategories(kCategoryProbeKindId), expected);
+}
+
 TEST(GraphNodeRegistryTests, KindIdRegisterAttachesKnownMaterialParameters)
 {
     const NodeTypeMeta* existing = GraphNodeRegistry::Get().Find(Graph::kKindIdMaterial, "Time");

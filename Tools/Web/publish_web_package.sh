@@ -3,9 +3,10 @@
 # calls for: a prerelease (2026.10.0-alpha.1, 2026.10.0-beta.2) under its channel (alpha, beta), a
 # release under latest. A prerelease never publishes as latest.
 #
-#   bash Tools/Web/publish_web_package.sh <package dir>              a dry run (the default)
-#   bash Tools/Web/publish_web_package.sh <package dir> --publish    the real publish
+#   bash Tools/Web/publish_web_package.sh <package dir> <desktop build>              a dry run (the default)
+#   bash Tools/Web/publish_web_package.sh <package dir> <desktop build> --publish    the real publish
 #
+# <desktop build> is a build tree with ContentArchiveTool built: the check reads the engine pack through it.
 # It refuses a package that build_web_package.py --check does not pass (the structural check,
 # seconds; the compressed-size report is a build-time report, not run here), or that carries the
 # engine pack as parts (a --site package: npm would ship neither the pack nor its parts), and it
@@ -15,9 +16,10 @@
 set -euo pipefail
 
 package=$(cd "${1:?package directory}" && pwd)
-mode=${2:-}
-[ $# -le 2 ] && { [ -z "$mode" ] || [ "$mode" = --publish ]; } || {
-    echo "publish: usage: publish_web_package.sh <package dir> [--publish]" >&2
+buildTree=${2:?desktop build tree with ContentArchiveTool built}
+mode=${3:-}
+[ $# -le 3 ] && { [ -z "$mode" ] || [ "$mode" = --publish ]; } || {
+    echo "publish: usage: publish_web_package.sh <package dir> <desktop build> [--publish]" >&2
     exit 1
 }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,7 +28,7 @@ if [ ! -f "$package/opengine-core.gepak" ] || [ -f "$package/opengine-core.gepak
     echo "publish: $package does not hold the whole engine pack (opengine-core.gepak); build the package with --out, not --site" >&2
     exit 1
 fi
-python "$here/build_web_package.py" --check --out "$package" > /dev/null
+python "$here/build_web_package.py" --check --pack-build-tree "$buildTree" --out "$package" > /dev/null
 
 version=$(node -p "require(process.argv[1]).version" "$package/package.json")
 channel=$(node -p "(require(process.argv[1]).publishConfig || {}).tag || ''" "$package/package.json")

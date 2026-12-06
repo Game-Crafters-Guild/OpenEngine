@@ -38,7 +38,9 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 //   - View.DepthResolved: taken after them, so every other reader (the ocean surface and its
 //     underwater composite, the fogs, SSR, the transparents, the HZB) sees the depth the colour
 //     shows. A reader that decides visibility from this depth would otherwise draw over the blades.
-// Without heads it copies once and publishes that copy under both names.
+// Without heads it copies once and publishes that copy under both names. When a world draw writes its
+// own depth in the colour pass instead (opaque grass, which has no prepass head by default), the
+// pipeline has it copy the depth once more after that pass (RetakeAfterColourPass).
 //
 // JSON shape (schemaVersion 2):
 // {
@@ -52,20 +54,31 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // A second instance placed AFTER the ocean surface (with a distinct output/pool)
 // gives a depth that includes transparent water, which the volumetric fog needs
 // so it fogs the ocean by the water's own distance rather than the sky behind it.
+// A second instance takes no copy when no pass declared since the last copy wrote the view depth:
+// it publishes that copy under its own output.
 class DepthResolveNode final : public IRenderPipelineNode
 {
   public:
+    ~DepthResolveNode() override;
     const char* GetTypeName() const override { return "DepthResolve"; }
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void Declare(RenderPipelineInstance& instance, const PipelineDeclareContext& ctx) override;
     void DeclareForView(ViewDeclare& d) override;
     // Asks for the copy or the MSAA resolve that DeclareForView binds for the view's depth.
-    void RequestPausedViewPipelines(const PausedViewPrewarm& prewarm) override;
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
     // Asks the device for the pipeline that DeclareForView binds for a view depth with
     // `depthSampleCount` samples. The build runs off the calling thread.
     void RequestPipeline(IDevice& device, uint32_t depthSampleCount);
+
+    // True for the instance that publishes View.DepthResolved.
+    bool PublishesSceneDepth() const { return m_OutputKey == Names::View::DepthResolved; }
+
+    // Copies the view depth again after the opaque colour pass and publishes it as View.DepthResolved, when a
+    // world draw of the view wrote its own depth in that pass (opaque grass without a prepass head). The
+    // pipeline calls it after its last colour-pass node, so every later reader sees what the colour pass drew.
+    void RetakeAfterColourPass(ViewDeclare& d);
 
   private:
     void LoadShaders(IDevice* device);
@@ -84,6 +97,8 @@ class DepthResolveNode final : public IRenderPipelineNode
     std::string m_OutputKey = Names::View::DepthResolved;
     std::string m_PoolPrefix = "Pipeline.DepthResolved.View";
 
+    // The device that made m_Sampler; the destructor gives the sampler back to it.
+    IDevice* m_Device = nullptr;
     bool m_LoadAttempted = false;
 
     // depth_resolve.comp — sampler2DMS input (MSAA path)

@@ -16,5 +16,12 @@ inline constexpr uint32_t PackWorldKey16(uint64_t worldId)
     return static_cast<uint32_t>((worldId ^ (worldId >> 32)) & 0xFFFFu);
 }
 
+/// The 16-bit world tag in bits 16..31 of GPUInstance.flags, to compare with a PackWorldKey16 result.
+/// draw_command_scatter.comp reads the same bits in its world-key filter: change both together.
+inline constexpr uint32_t UnpackWorldKey16(uint32_t instanceFlags)
+{
+    return instanceFlags >> 16u;
+}
+
 } // namespace Rendering
 } // namespace GameEngine

@@ -206,69 +206,75 @@ vec3 GE_SkyDiffuseMeanRadiance(sampler2D skyViewLut, float lutHeight)
 // instead of drawing one column of colour per texel.
 #define GE_SKY_HORIZON_HDRI_COLUMNS 64.0
 #define GE_SKY_HORIZON_HDRI_TAPS 4
+// Compass taps averaged once per sky update by sky_horizon_mean.comp along the horizon row (v = 0.5).
+// 256 matches the sky-view LUT's width and the 64x4 HDRI horizon tap grid.
+#define GE_SKY_HORIZON_RING_TAPS 256
+// Sine of the elevation angle where the horizon color begins blending into the horizon ring's
+// azimuthal mean (about 40.5 degrees) and where it is the mean alone (about 71.8 degrees).
+const float kSkyHorizonPoleFadeStart = 0.65;
+const float kSkyHorizonPoleFadeEnd = 0.95;
 
-// The visible sky's radiance at the horizon in the azimuth of dirWS: scene-linear, before the
-// sky's exposure trim, which sky_render.frag multiplies in last and a caller multiplies in the same
-// way. This is the colour of the far air a ground-hugging haze stands in front of: the backdrop's
-// horizon row (v = 0.5) under the shared night composite, evaluated at viewZenithCos == 0, where
-// the composite's ground block does not apply. Below-horizon view directions read the horizon of
-// their own azimuth, so a haze over the ground meets the sky without a seam.
-//
-// skyBackdrop is the texture the sky pass draws its backdrop from: the sky-view LUT, or an HDRI.
-// At the horizon the two encodings coincide (the LUT's u is the same atan(z, x) azimuth as the
-// HDRI's lat-long u, and both put the horizon at v = 0.5). The LUT is smooth along its horizon
-// row and is tapped once at lod 0. An HDRI is averaged (averageAlongRow): from the mip whose width
-// is GE_SKY_HORIZON_HDRI_COLUMNS where its chain reaches that far, with GE_SKY_HORIZON_HDRI_TAPS
-// taps across the window for what the chain does not cover (an HDRI cooked without mips).
-// azimuthOffsetRadians is the HDRI's rotation about the zenith (0 for the LUT); nightAmount is 0
-// for an HDRI, which the sky draws without the night composite.
-//
-// The planet-local frame is taken as the world axes (east +X, up +Y, north +Z): the sky pass's frame
-// for a camera above the world origin. Away from the origin the sky's up tilts by distance over the
-// planet radius, about 0.01 degrees per kilometre at Earth scale.
-//
-// Explicit lods: callers evaluate this per fragment inside non-uniform branches, where WGSL
-// refuses an implicit one.
+// Mip level whose width is GE_SKY_HORIZON_HDRI_COLUMNS, clamped to the texture's mip chain.
+float GE_SkyHorizonHdriLod(sampler2D skyBackdrop)
+{
+    float width = float(textureSize(skyBackdrop, 0).x);
+    return clamp(log2(width / GE_SKY_HORIZON_HDRI_COLUMNS), 0.0,
+                 float(textureQueryLevels(skyBackdrop) - 1));
+}
+
+// Visible sky radiance at the horizon in dirWS's azimuth (before exposure trim); steep views blend into horizonRingMean.
+// Assumes the planet-local frame matches world axes (~0.01 deg tilt per km from origin at Earth scale).
+// Explicit lods keep non-uniform fragment calls valid in WGSL.
 vec3 GE_SkyHorizonRadiance(sampler2D skyBackdrop,
                            vec3 dirWS,
                            float azimuthOffsetRadians,
                            float nightAmount,
                            vec3 nightSkyHorizonColor,
-                           bool averageAlongRow)
+                           bool averageAlongRow,
+                           vec3 horizonRingMean)
 {
-    // A view straight up or down has no azimuth; any horizon direction is as good as another.
-    vec3 flatDir = vec3(dirWS.x, 0.0, dirWS.z);
-    vec3 horizonDir = dot(flatDir, flatDir) > 1e-12 ? normalize(flatDir) : vec3(1.0, 0.0, 0.0);
-    // The HDRI's rotation turns the tap about the zenith. At offset 0 the tap direction equals
-    // horizonDir bit for bit, so a LUT tap lands exactly where the sky pass's own tap does.
-    float cosOffset = cos(azimuthOffsetRadians);
-    float sinOffset = sin(azimuthOffsetRadians);
-    vec3 tapDir = vec3(cosOffset * horizonDir.x - sinOffset * horizonDir.z, 0.0,
-                       sinOffset * horizonDir.x + cosOffset * horizonDir.z);
-    vec2 tapUv = GE_SkyDirToViewLutUv(tapDir);
+    float poleBlend = smoothstep(kSkyHorizonPoleFadeStart, kSkyHorizonPoleFadeEnd, abs(dirWS.y));
+    vec3 horizonDir = vec3(1.0, 0.0, 0.0);
+    vec3 skyColor = horizonRingMean;
 
-    vec3 skyColor;
-    if (averageAlongRow)
+    if (poleBlend < 1.0)
     {
-        float width = float(textureSize(skyBackdrop, 0).x);
-        float lod = clamp(log2(width / GE_SKY_HORIZON_HDRI_COLUMNS), 0.0,
-                          float(textureQueryLevels(skyBackdrop) - 1));
-        skyColor = vec3(0.0);
-        for (int i = 0; i < GE_SKY_HORIZON_HDRI_TAPS; ++i)
+        vec3 flatDir = vec3(dirWS.x, 0.0, dirWS.z);
+        horizonDir = dot(flatDir, flatDir) > 1e-12 ? normalize(flatDir) : vec3(1.0, 0.0, 0.0);
+        // The HDRI's rotation turns the tap about the zenith. At offset 0 the tap direction equals
+        // horizonDir bit for bit, so a LUT tap lands exactly where the sky pass's own tap does.
+        float cosOffset = cos(azimuthOffsetRadians);
+        float sinOffset = sin(azimuthOffsetRadians);
+        vec3 tapDir = vec3(cosOffset * horizonDir.x - sinOffset * horizonDir.z, 0.0,
+                           sinOffset * horizonDir.x + cosOffset * horizonDir.z);
+        vec2 tapUv = GE_SkyDirToViewLutUv(tapDir);
+
+        if (averageAlongRow)
         {
-            float offset = ((float(i) + 0.5) / float(GE_SKY_HORIZON_HDRI_TAPS) - 0.5) /
-                           GE_SKY_HORIZON_HDRI_COLUMNS;
-            skyColor += textureLod(skyBackdrop, vec2(tapUv.x + offset, tapUv.y), lod).rgb;
+            float lod = GE_SkyHorizonHdriLod(skyBackdrop);
+            skyColor = vec3(0.0);
+            for (int tapIndex = 0; tapIndex < GE_SKY_HORIZON_HDRI_TAPS; ++tapIndex)
+            {
+                float offset = ((float(tapIndex) + 0.5) / float(GE_SKY_HORIZON_HDRI_TAPS) - 0.5) /
+                               GE_SKY_HORIZON_HDRI_COLUMNS;
+                skyColor += textureLod(skyBackdrop, vec2(tapUv.x + offset, tapUv.y), lod).rgb;
+            }
+            skyColor /= float(GE_SKY_HORIZON_HDRI_TAPS);
         }
-        skyColor /= float(GE_SKY_HORIZON_HDRI_TAPS);
+        else
+        {
+            skyColor = textureLod(skyBackdrop, tapUv, 0.0).rgb;
+        }
+
+        if (poleBlend > 0.0)
+            skyColor = mix(skyColor, horizonRingMean, poleBlend);
     }
-    else
-    {
-        skyColor = textureLod(skyBackdrop, tapUv, 0.0).rgb;
-    }
-    // The night composite's per-direction dither hashes horizonDir, the direction of the sky pixel
-    // the haze stands in front of.
-    return GE_ApplySkyGroundAndNight(skyColor, horizonDir, 0.0, nightAmount,
+
+    // Near the horizon the night composite hashes horizonDir to match the sky pixel.
+    // Near the poles it uses dirWS so the hash forms no radial spokes.
+    vec3 ditherDir = poleBlend <= 0.0 ? horizonDir
+                   : (poleBlend >= 1.0 ? dirWS : normalize(mix(horizonDir, dirWS, poleBlend)));
+    return GE_ApplySkyGroundAndNight(skyColor, ditherDir, 0.0, nightAmount,
                                      false, vec3(0.0), 0.0, vec3(0.0), 0.0, vec3(0.0), 1.0,
                                      nightSkyHorizonColor);
 }
@@ -276,20 +282,21 @@ vec3 GE_SkyHorizonRadiance(sampler2D skyBackdrop,
 // A haze's colour from the sky, in the units the sky draws in. source is one of the
 // GE_SKY_HORIZON_SOURCE_* values. A constant source (the gradient sky's horizon, the stylized
 // ground's rim) is horizonColor itself; the backdrop sources read GE_SkyHorizonRadiance with
-// horizonColor as the night sky's horizon colour. scale is the sky's exposure trim, times the
-// HDRI's intensity for an HDRI.
+// horizonColor as the night sky's horizon colour and horizonRingMean as the precomputed ring mean.
+// scale is the sky's exposure trim, times the HDRI's intensity for an HDRI.
 vec3 GE_SkyHorizonColor(sampler2D skyBackdrop,
                         int source,
                         vec3 dirWS,
                         float azimuthOffsetRadians,
                         float nightAmount,
                         vec3 horizonColor,
+                        vec3 horizonRingMean,
                         float scale)
 {
     if (source == GE_SKY_HORIZON_SOURCE_CONSTANT)
         return horizonColor * scale;
     return GE_SkyHorizonRadiance(skyBackdrop, dirWS, azimuthOffsetRadians, nightAmount, horizonColor,
-                                 source == GE_SKY_HORIZON_SOURCE_HDRI) * scale;
+                                 source == GE_SKY_HORIZON_SOURCE_HDRI, horizonRingMean) * scale;
 }
 
 // Radiance leaving the Lambertian planet floor: sunlight attenuated by the atmosphere on

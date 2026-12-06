@@ -1,50 +1,66 @@
 #include "Assets/AssetIOService.h"
 
-#include "AssetCore/SharedFileRead.h"
-#include "Assets/AssetDbProfiler.h"
+#include "FileSystem/FileReadQueue.h"
+#include "FileSystem/NoFileIoScope.h"
+#include "Assets/AssetDecodeInputFiles.h"
 #include "Assets/AssetTasks.h"
 #include "Assets/AssetDecodeGate.h"
 #include "JobSystem/TaskHandle.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
-#include "Platform/Thread.h"
+#include "Types/PathUtils.h"
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <cstdlib>
-#include <filesystem>
 #include <optional>
+#include <utility>
 
 namespace GameEngine
 {
 
 namespace
 {
-// 2 readers, not 1: a single thread does not saturate a buffered NVMe small-
-// file workload (measured on Win11: 2000x32KB warm-cache reads, 1 thread
-// ~8-11k files/s, 2 threads ~15-16k, ~1.6x). Under read-then-submit the
-// decode lane is paced by read throughput, so the reader count bounds
-// cold-start scan feed rate. Two is the measured knee, so the front end is
-// sized at 1-2 threads; GE_ASSET_IO_THREADS overrides.
-constexpr size_t kDefaultReaderThreads = 2;
-constexpr size_t kMaxReaderThreads = 4;
+constexpr const char* kStoppedError = "Asset read abandoned: AssetIOService stopped";
+constexpr const char* kCancelledError = "Asset load cancelled";
+constexpr const char* kNotQueuedError = "Asset load abandoned: its first step could not be put on the job system";
 
-size_t ResolveReaderThreadCount(size_t requested)
+// The chain steps that run on this thread now. Stop() must not run inside one: it waits for them.
+thread_local int t_ChainStepDepth = 0;
+
+struct ChainStepScope
 {
-    if (requested == 0)
-    {
-        if (const char* env = std::getenv("GE_ASSET_IO_THREADS"))
-        {
-            requested = static_cast<size_t>(std::strtoul(env, nullptr, 10));
-        }
-    }
-    if (requested == 0)
-        requested = kDefaultReaderThreads;
-    return std::min(requested, kMaxReaderThreads);
-}
+    ChainStepScope() { ++t_ChainStepDepth; }
+    ~ChainStepScope() { --t_ChainStepDepth; }
+    ChainStepScope(const ChainStepScope&) = delete;
+    ChainStepScope& operator=(const ChainStepScope&) = delete;
+};
 
 bool IsCancelled(const AssetIOService::ReadRequest& request)
 {
     return request.CancelRequested && request.CancelRequested->load(std::memory_order_acquire);
+}
+
+// An Awaited load is the one a ready gate or a thread waits for: its steps and its decode run Awaited, the others
+// Background so that a scan flood stays off the frame's Normal lane. A read and the step after it run at the read's
+// level: Awaited for an Awaited load, Normal for a High load.
+JobSystem::JobPriority StepJobPriority(AssetLoadPriority priority)
+{
+    return priority == AssetLoadPriority::Awaited ? JobSystem::JobPriority::Awaited
+                                                  : JobSystem::JobPriority::Background;
+}
+
+JobSystem::JobPriority ReadJobPriority(AssetLoadPriority priority)
+{
+    switch (priority)
+    {
+    case AssetLoadPriority::Awaited:
+        return JobSystem::JobPriority::Awaited;
+    case AssetLoadPriority::High:
+        return JobSystem::JobPriority::Normal;
+    default:
+        return JobSystem::JobPriority::Background;
+    }
 }
 
 // A texture decode that misses the cook cache runs the import cook (CookTexture)
@@ -56,9 +72,28 @@ AssetDecodeGate::Work DecodeWork(const AssetIOService::ReadRequest& request)
                                                        : AssetDecodeGate::Work::Other;
 }
 
+// The gate slot of a claimed request. Its destruction releases the slot, so a decode that runs, is cancelled
+// or is refused at submit gives it back exactly once. Never destroyed under Admission::Mutex: a release admits
+// the next requests under it.
+struct SlotToken
+{
+    std::shared_ptr<AssetDecodeGate> Gate;
+    AssetDecodeGate::Work Work;
+
+    SlotToken(std::shared_ptr<AssetDecodeGate> gate, AssetDecodeGate::Work work) : Gate(std::move(gate)), Work(work) {}
+    SlotToken(SlotToken&& other) noexcept : Gate(std::move(other.Gate)), Work(other.Work) { other.Gate.reset(); }
+    SlotToken& operator=(SlotToken&&) = delete;
+    SlotToken(const SlotToken&) = delete;
+    SlotToken& operator=(const SlotToken&) = delete;
+    ~SlotToken()
+    {
+        if (Gate)
+            Gate->Release(Work);
+    }
+};
+
 // Callback invocations are fenced: a throwing completion callback must not
-// escape into the reader thread (std::terminate) — the old pipeline ran the
-// equivalent resolution under TaskHandle's catch-and-log wrapper.
+// escape into a chain step or the job system.
 void InvokeOnFailure(const AssetIOService::ReadRequest& request, const String& error)
 {
     if (!request.OnFailure)
@@ -96,15 +131,144 @@ void InvokeOnSubmitted(const AssetIOService::ReadRequest& request, const JobSyst
         Logger::Log::Error("AssetIOService: OnSubmitted callback threw for {}", request.AssetGuid.ToString());
     }
 }
+
+// The bytes of a read of `metadata`'s file, or why the read is refused. AssetMetadata::FileSize can lag
+// behind a rebuilt asset: the read is accepted when the file's size after the last byte equals the bytes,
+// or when the asset is a text type.
+bool AcceptRead(const AssetMetadata& metadata, FileSystem::FileReadResult& result, ByteBuffer& outData,
+                String& outError)
+{
+    outData = ByteBuffer();
+    outError.clear();
+    if (result.Status != FileSystem::FileReadStatus::Complete)
+    {
+        outError = "Failed to read file: " + result.Error;
+        return false;
+    }
+    if (result.Bytes.Size() != metadata.FileSize)
+    {
+        const bool sizeConfirmed = static_cast<uint64>(result.Facts.Size) == result.Bytes.Size();
+        if (!sizeConfirmed && !IsTextBasedAssetType(metadata.Type))
+        {
+            outError = "File size mismatch for " + PathToUtf8(metadata.Path) + ": expected " +
+                       std::to_string(metadata.FileSize) + ", got " + std::to_string(result.Bytes.Size());
+            return false;
+        }
+        Logger::Log::Debug("AssetIOService: accepting stale fileSize for {} (expected {}, got {})",
+                           PathToUtf8(metadata.Path), metadata.FileSize, result.Bytes.Size());
+    }
+    outData = std::move(result.Bytes);
+    return true;
+}
+
+void ReportRead(const AssetIOService::ReadRequest& request, std::chrono::microseconds duration, size_t bytes,
+                const String* error)
+{
+    AssetTaskPerformanceMonitor::GetInstance().RecordTaskExecution("AssetFileIOTask", duration.count() / 1000.0,
+                                                                   error == nullptr);
+    if (error)
+    {
+        Logger::Log::Error("AssetIOService: read failed for {} ({}) after {}μs: {}",
+                           PathToUtf8(request.Metadata.Path), request.AssetGuid.ToString(), duration.count(), *error);
+        return;
+    }
+    // The level check comes first, so a read below Debug level builds no GUID string.
+    if (Logger::Log::ShouldLog(Logger::LogLevel::Debug))
+    {
+        Logger::Log::Debug("AssetIOService: read {} bytes for {} in {}μs", bytes, request.AssetGuid.ToString(),
+                           duration.count());
+    }
+}
+
+// Submits the decode of `request` with the bytes and decode inputs read for it; the slot rides the decode job.
+// Empty when submitted (OnSubmitted ran), else why not.
+String SubmitDecode(JobSystem::WorkStealingThreadPool& pool, AssetIOService::ReadRequest& request, ByteBuffer data,
+                    AssetDecodeInputFiles inputs, std::optional<SlotToken> slot, JobSystem::JobPriority priority)
+{
+    // Read-then-submit: sequencing by construction, no dependency-graph edges.
+    // The priority orders the QUEUE only; the gate slot taken at the claim is what bounds
+    // RUNNING occupancy — priority cannot preempt a cook that already holds a worker.
+    JobSystem::TaskHandle handle = pool.Submit(
+        [process = std::move(request.ProcessData), bytes = std::move(data), inputs = std::move(inputs),
+         slot = std::move(slot)]() mutable -> SharedPtr<Asset>
+        {
+            const ScopedAssetDecodeInputFiles published(&inputs);
+            return process(std::move(bytes));
+        },
+        priority);
+
+    // The pool refused the submission at its shutdown gate: no handle exists whose callbacks
+    // could resolve the load.
+    if (!handle.IsValid())
+        return "Asset decode rejected: JobSystem shutting down";
+
+    InvokeOnSubmitted(request, handle);
+    return {};
+}
+
+// The load's next step, under the no-file mark. The mark covers only the step: on an inline pool the batch's
+// reads, their continuation and the decode run nested on this thread, and a decode may read the disk.
+AssetLoadStep NextStepOf(AssetIOService::ReadRequest& request, AssetLoadState& state)
+{
+    const FileSystem::NoFileIoScope noFileIo;
+    return request.NextLoadStep ? request.NextLoadStep(state) : ReadTheAssetThenDecode(state);
+}
 } // namespace
+
+// One claimed request; its jobs run one at a time. Stage is Waiting while a job of it
+// is queued, Running while one runs, and Ended once it ended or Stop took it back. The reads use the chain's
+// paths and result slots, not the request's: Stop can move the request out while a read runs.
+struct AssetIOService::AssetLoadChain
+{
+    enum class Stage : uint8
+    {
+        Waiting,
+        Running,
+        Ended
+    };
+
+    explicit AssetLoadChain(ReadRequest request)
+        : Request(std::move(request))
+        , Guid(Request.AssetGuid)
+        , CancelRequested(Request.CancelRequested)
+        , Path(Request.Metadata.Path)
+        , StepPriority(StepJobPriority(Request.Priority))
+        , ReadPriority(ReadJobPriority(Request.Priority))
+    {
+    }
+
+    ReadRequest Request;
+    std::optional<SlotToken> Slot; // empty in inline mode
+    // Copies that CancelRequest reads under Admission::Mutex while a step uses the request.
+    const GUID Guid;
+    const std::shared_ptr<std::atomic<bool>> CancelRequested;
+    const std::filesystem::path Path;
+    const JobSystem::JobPriority StepPriority;
+    const JobSystem::JobPriority ReadPriority;
+    // Set by Stop and by CancelRequest: a read not yet ended ends Cancelled.
+    const std::shared_ptr<std::atomic<bool>> StopRead = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<Stage> CurrentStage{Stage::Waiting};
+
+    // The batch in flight: written by the step that submits it, read by the step of its continuation. Stop does
+    // not touch it, so a read that ends after Stop took the chain back writes into the chain, not freed memory.
+    size_t BatchesSubmitted = 0;
+    bool BatchReadsAsset = false; // Batch[0] reads Path
+    Vector<AssetLoadFile> BatchFiles; // the paths the reads of the batch point at
+    Vector<FileSystem::FileRead> Batch;
+    Vector<FileSystem::FileReadResult> BatchResults;
+    std::chrono::steady_clock::time_point ReadStart;
+    // What the batches read; only the chain's steps and its decode use it.
+    AssetLoadState State;
+};
 
 AssetIOService::~AssetIOService()
 {
     Stop();
 }
 
-void AssetIOService::Start(JobSystem::WorkStealingThreadPool& jobSystem, size_t threadCount)
+void AssetIOService::Start(FileSystem::FileReadQueue& reads)
 {
+    JobSystem::WorkStealingThreadPool& jobSystem = reads.Pool();
     Admission& admission = *m_Admission;
     {
         std::lock_guard<std::mutex> lock(admission.Mutex);
@@ -113,17 +277,17 @@ void AssetIOService::Start(JobSystem::WorkStealingThreadPool& jobSystem, size_t 
             Logger::Log::Warning("AssetIOService: Start called while already running");
             return;
         }
-        m_JobSystem = &jobSystem;
+        admission.Pool = &jobSystem;
+        admission.Reads = &reads;
         admission.Running = true;
         admission.InlineMode = jobSystem.IsInlineMode();
 
-        // Inline pool (0 workers, e.g. single-threaded wasm): no reader threads —
-        // SubmitRead runs the read and its execute-at-publish decode continuation
-        // on the calling thread. The decode gate stays unarmed: with no workers
-        // to protect it only adds a slot a nested load could self-deadlock on.
+        // Inline pool (0 workers, e.g. single-threaded wasm): SubmitRead runs the chain's steps, its reads
+        // and its decode on the calling thread. The decode gate stays unarmed: with no workers to protect
+        // it only adds a slot a nested load could self-deadlock on.
         if (admission.InlineMode)
         {
-            Logger::Log::Info("AssetIOService: started inline (JobSystem has no workers); reads run on the submitting thread");
+            Logger::Log::Info("AssetIOService: started inline (JobSystem has no workers); loads run on the submitting thread");
             return;
         }
 
@@ -135,55 +299,50 @@ void AssetIOService::Start(JobSystem::WorkStealingThreadPool& jobSystem, size_t 
             if (v > 0)
                 maxWorkersOverride = static_cast<size_t>(v);
         }
-        // A released slot may admit a request a reader skipped. Notified under the
-        // mutex, as every Changed notify is: a reader evaluates its claim under
-        // it, so an unlocked notify could slip between its check and its park.
+        // A released slot admits the next queued request.
         m_DecodeGate = std::make_shared<AssetDecodeGate>(jobSystem.GetWorkerCount(), maxWorkersOverride,
-                                                         [admission = m_Admission]
-                                                         {
-                                                             std::lock_guard<std::mutex> wake(admission->Mutex);
-                                                             admission->Changed.notify_one();
-                                                         });
+                                                         [admission = m_Admission] { AdmitWaitingRequests(admission); });
+        admission.Gate = m_DecodeGate;
     }
 
-    const size_t count = ResolveReaderThreadCount(threadCount);
-    m_Threads.reserve(count);
-    for (size_t i = 0; i < count; ++i)
-    {
-        m_Threads.emplace_back([this] { ReaderThreadMain(); });
-    }
-
-    Logger::Log::Info("AssetIOService: started with {} reader thread(s); decode gate {} of {} pool worker(s), "
-                      "{} of them for texture work",
-                      count, m_DecodeGate->MaxWorkers(), jobSystem.GetWorkerCount(), m_DecodeGate->MaxTextureWorkers());
+    Logger::Log::Info("AssetIOService: started; decode gate {} of {} pool worker(s), {} of them for texture work",
+                      m_DecodeGate->MaxWorkers(), jobSystem.GetWorkerCount(), m_DecodeGate->MaxTextureWorkers());
 }
 
 void AssetIOService::Stop()
 {
+    assert(t_ChainStepDepth == 0 && "AssetIOService::Stop runs inside a chain step, which it waits for");
+
     Admission& admission = *m_Admission;
+    std::vector<ReadRequest> abandoned;
+    std::vector<SlotToken> slots;
     {
         std::lock_guard<std::mutex> lock(admission.Mutex);
         if (!admission.Running)
             return;
         admission.Running = false;
-        // Under the mutex: a reader evaluates its wait under it, so an unlocked
-        // notify could slip between its check and its park (lost wakeup).
-        admission.Changed.notify_all();
-    }
 
-    for (auto& thread : m_Threads)
-    {
-        if (thread.joinable())
-            thread.join();
-    }
-    m_Threads.clear();
+        // Take back each chain that waits for a job: its job finds it Ended and does nothing. A chain
+        // whose step runs now ends itself, as its step finds the service stopped.
+        for (const std::shared_ptr<AssetLoadChain>& chain : admission.Chains)
+        {
+            chain->StopRead->store(true, std::memory_order_release);
+            auto waiting = AssetLoadChain::Stage::Waiting;
+            if (!chain->CurrentStage.compare_exchange_strong(waiting, AssetLoadChain::Stage::Ended,
+                                                             std::memory_order_acq_rel))
+                continue;
+            abandoned.push_back(std::move(chain->Request));
+            if (chain->Slot)
+            {
+                slots.push_back(std::move(*chain->Slot));
+                chain->Slot.reset();
+            }
+        }
+        std::erase_if(admission.Chains, [](const std::shared_ptr<AssetLoadChain>& chain)
+                      { return chain->CurrentStage.load(std::memory_order_acquire) == AssetLoadChain::Stage::Ended; });
 
-    // Fail any requests still queued so their waiters resolve. Readers are
-    // joined and SubmitRead rejects once Running is false; the requests leave
-    // the lock first because OnFailure re-enters AssetManager state.
-    std::vector<ReadRequest> abandoned;
-    {
-        std::lock_guard<std::mutex> lock(admission.Mutex);
+        // SubmitRead rejects once Running is false; the requests leave the lock first because
+        // OnFailure re-enters AssetManager state.
         for (auto& queue : admission.Queues)
         {
             for (auto& request : queue)
@@ -191,47 +350,57 @@ void AssetIOService::Stop()
             queue.clear();
         }
     }
+
     for (const auto& request : abandoned)
     {
-        InvokeOnFailure(request, "Asset read abandoned: AssetIOService stopped");
+        InvokeOnFailure(request, kStoppedError);
     }
+    slots.clear();
 
     if (!abandoned.empty())
     {
         Logger::Log::Info("AssetIOService: abandoned {} queued read(s) during shutdown", abandoned.size());
     }
+
+    // The chain steps that ran at the take-back end their chains; none starts another job. A thread
+    // inside Pool->EnqueueWork or Reads->Submit for a chain still uses them, and the owner destroys both after Stop.
+    std::unique_lock<std::mutex> lock(admission.Mutex);
+    admission.Changed.wait(lock, [&admission] { return admission.IsDrained(); });
 }
 
 void AssetIOService::SubmitRead(ReadRequest request)
 {
     Admission& admission = *m_Admission;
+    std::shared_ptr<AssetLoadChain> inlineChain;
+    bool running = false;
     bool runInline = false;
     {
         std::lock_guard<std::mutex> lock(admission.Mutex);
-        if (admission.Running)
+        running = admission.Running;
+        runInline = running && admission.InlineMode;
+        if (runInline)
         {
-            if (admission.InlineMode)
-            {
-                runInline = true;
-            }
-            else
-            {
-                const auto level = static_cast<size_t>(request.Priority);
-                admission.Queues[level < kPriorityLevels ? level : kPriorityLevels - 1].push_back(std::move(request));
-                admission.Changed.notify_one();
-                return;
-            }
+            inlineChain = std::make_shared<AssetLoadChain>(std::move(request));
+            admission.Chains.push_back(inlineChain);
+            ++admission.CallsInFlight;
+        }
+        else if (running)
+        {
+            const auto level = static_cast<size_t>(request.Priority);
+            admission.Queues[level < kPriorityLevels ? level : kPriorityLevels - 1].push_back(std::move(request));
         }
     }
 
-    if (runInline)
+    if (!running)
+        // Not running: resolve inline so no waiter strands. Outside the lock: OnFailure re-enters AssetManager state.
+        InvokeOnFailure(request, "Asset read rejected: AssetIOService not running");
+    else if (inlineChain)
     {
-        ExecuteRead(request, /*holdsDecodeSlot=*/false);
-        return;
+        const CallsInFlightScope enqueueing{admission, 1};
+        StartChain(m_Admission, inlineChain);
     }
-
-    // Not running: resolve inline so no waiter strands.
-    InvokeOnFailure(request, "Asset read rejected: AssetIOService not running");
+    else
+        AdmitWaitingRequests(m_Admission);
 }
 
 bool AssetIOService::CancelRequest(const GUID& guid, const std::shared_ptr<std::atomic<bool>>& cancelRequested)
@@ -254,13 +423,19 @@ bool AssetIOService::CancelRequest(const GUID& guid, const std::shared_ptr<std::
                 }
             }
         }
+        // A claimed chain of this load stops its read; its next step sees the cancel.
+        for (const std::shared_ptr<AssetLoadChain>& chain : m_Admission->Chains)
+        {
+            if (chain->Guid == guid && chain->CancelRequested == cancelRequested)
+                chain->StopRead->store(true, std::memory_order_release);
+        }
     }
 
     // Resolve outside the queue lock: OnFailure re-enters AssetManager state
     // (promise fulfilment, in-flight bookkeeping).
     for (const auto& request : removed)
     {
-        InvokeOnFailure(request, "Asset load cancelled");
+        InvokeOnFailure(request, kCancelledError);
     }
     return !removed.empty();
 }
@@ -278,24 +453,24 @@ size_t AssetIOService::GetQueuedReadCount() const
 
 bool AssetIOService::TryClaim(Admission& admission, AssetDecodeGate& gate, ReadRequest& request)
 {
-    // Highest priority first, FIFO within a level, skipping requests whose class
-    // the gate has full: a texture behind a full texture share must not hold up
-    // the material queued after it.
-    bool classFull[2] = {false, false}; // indexed by AssetDecodeGate::Work
+    // Highest priority first, FIFO within a level. Skip a texture behind a full texture share: it waits without
+    // a slot, and the requests behind it can start.
+    bool texturesFull = false;
     for (size_t level = kPriorityLevels; level-- > 0;)
     {
         auto& queue = admission.Queues[level];
         for (auto it = queue.begin(); it != queue.end(); ++it)
         {
             const AssetDecodeGate::Work work = DecodeWork(*it);
-            bool& full = classFull[static_cast<size_t>(work)];
-            if (full)
+            if (texturesFull && work == AssetDecodeGate::Work::Texture)
                 continue;
             if (!gate.TryAcquire(work))
             {
-                full = true;
-                if (classFull[0] && classFull[1])
+                // The gate refuses other work only when it is full. Stop here: a slot released during this scan
+                // goes to the request that its release admits, not to a request behind this one.
+                if (work == AssetDecodeGate::Work::Other)
                     return false;
+                texturesFull = true;
                 continue;
             }
             request = std::move(*it);
@@ -306,318 +481,220 @@ bool AssetIOService::TryClaim(Admission& admission, AssetDecodeGate& gate, ReadR
     return false;
 }
 
-void AssetIOService::ReaderThreadMain()
+void AssetIOService::AdmitWaitingRequests(const std::shared_ptr<Admission>& admission) noexcept
 {
-    Platform::SetCurrentThreadName("Asset IO");
-
-    Admission& admission = *m_Admission;
-    for (;;)
+    std::vector<std::shared_ptr<AssetLoadChain>> admitted;
     {
-        ReadRequest request;
-        {
-            std::unique_lock<std::mutex> lock(admission.Mutex);
-            for (;;)
-            {
-                if (!admission.Running)
-                    return; // remaining queue entries are drained by Stop()
-                if (TryClaim(admission, *m_DecodeGate, request))
-                    break;
-                admission.Changed.wait(lock);
-            }
-        }
-
-        ExecuteRead(request, /*holdsDecodeSlot=*/true);
-    }
-}
-
-void AssetIOService::ExecuteRead(ReadRequest& request, bool holdsDecodeSlot)
-{
-    // The claim's gate slot rides the decode lambda as a move-only token
-    // released on the lambda's DESTRUCTION, not its execution: a decode task
-    // can end executed, cancelled-before-run, or rejected at submit, and each
-    // path destroys the envelope exactly once. Releasing on execution alone
-    // leaks a slot per cancelled load (panel churn cancels freely) until the
-    // gate wedges shut. Every early return below releases it the same way.
-    struct SlotToken
-    {
-        std::shared_ptr<AssetDecodeGate> Gate;
-        AssetDecodeGate::Work Work;
-
-        SlotToken(std::shared_ptr<AssetDecodeGate> gate, AssetDecodeGate::Work work) : Gate(std::move(gate)), Work(work) {}
-        SlotToken(SlotToken&& other) noexcept : Gate(std::move(other.Gate)), Work(other.Work) { other.Gate.reset(); }
-        SlotToken& operator=(SlotToken&&) = delete;
-        SlotToken(const SlotToken&) = delete;
-        SlotToken& operator=(const SlotToken&) = delete;
-        ~SlotToken()
-        {
-            if (Gate)
-                Gate->Release(Work);
-        }
-    };
-
-    std::optional<SlotToken> slot;
-    if (holdsDecodeSlot)
-        slot.emplace(m_DecodeGate, DecodeWork(request));
-
-    // A cancel that landed while the request was queued (but lost the
-    // queue-removal race to this claim) still wins here: skip the read.
-    if (IsCancelled(request))
-    {
-        InvokeOnFailure(request, "Asset load cancelled");
-        return;
-    }
-
-    const auto startTime = std::chrono::high_resolution_clock::now();
-
-    AssetDecodeInputFiles inputs;
-    const bool readsWithoutBytes = ReadDecodeInputsWithoutBytes(request, inputs);
-    ByteBuffer data;
-    String readError;
-    bool read = readsWithoutBytes;
-    if (!readsWithoutBytes)
-    {
-        inputs = {};
-        AssetDbProfiler::StageScope profileScope(AssetDbProfiler::Bucket::StageFileIO);
-        read = request.RangeBytes > 0 ? ReadFileRange(request, data, readError)
-                                      : ReadFileWithRetry(request.Metadata, data, readError);
-    }
-    if (!read)
-    {
-        const auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::high_resolution_clock::now() - startTime);
-
-        Logger::Log::Error("AssetIOService: read failed for {} ({}) after {}μs: {}",
-                           request.Metadata.Path.string(), request.AssetGuid.ToString(),
-                           duration.count(), readError);
-        AssetTaskPerformanceMonitor::GetInstance().RecordTaskExecution(
-            "AssetFileIOTask", duration.count() / 1000.0, false);
-        InvokeOnFailure(request, readError);
-        return;
-    }
-
-    const auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now() - startTime);
-    // The level check comes first, so a read below Debug level builds no GUID string.
-    if (Logger::Log::ShouldLog(Logger::LogLevel::Debug))
-    {
-        Logger::Log::Debug("AssetIOService: read {} bytes for {} in {}μs",
-                           data.Size(), request.AssetGuid.ToString(), duration.count());
-    }
-    AssetTaskPerformanceMonitor::GetInstance().RecordTaskExecution(
-        "AssetFileIOTask", duration.count() / 1000.0, true);
-
-    // A claimed read runs to completion (mirroring F12: canceller wins only
-    // while queued), but its result is discarded here — a decode job is never
-    // submitted for a cancelled request.
-    if (IsCancelled(request))
-    {
-        InvokeOnFailure(request, "Asset load cancelled");
-        return;
-    }
-
-    // The files the parser names for the decode are read here too, so the decode job does
-    // not block its worker on them; it takes them from the published inputs.
-    if (!readsWithoutBytes && request.ResolveDecodeInputs)
-    {
-        String inputError;
-        bool inputsRead = false;
-        {
-            AssetDbProfiler::StageScope profileScope(AssetDbProfiler::Bucket::StageFileIO);
-            inputsRead = ReadDecodeInputs(
-                request, [&request, &data] { return request.ResolveDecodeInputs(data); }, inputs, inputError);
-        }
-        if (!inputsRead)
-        {
-            InvokeOnFailure(request, inputError);
+        std::lock_guard<std::mutex> lock(admission->Mutex);
+        const std::shared_ptr<AssetDecodeGate> gate = admission->Gate.lock();
+        if (!admission->Running || !gate)
             return;
-        }
-    }
-
-    // Read-then-submit: sequencing by construction, no dependency-graph edges.
-    // Background priority keeps scan floods off the Normal (frame work) lane
-    // in the QUEUE; the gate slot taken at the claim is what bounds RUNNING
-    // occupancy — priority cannot preempt a cook that already holds a worker.
-    JobSystem::TaskHandle handle = m_JobSystem->Submit(
-        [process = std::move(request.ProcessData), bytes = std::move(data), inputs = std::move(inputs),
-         slot = std::move(slot)]() mutable -> SharedPtr<Asset>
+        ReadRequest request;
+        while (TryClaim(*admission, *gate, request))
         {
-            const ScopedAssetDecodeInputFiles published(&inputs);
-            return process(std::move(bytes));
-        },
-        JobSystem::JobPriority::Background);
+            auto chain = std::make_shared<AssetLoadChain>(std::move(request));
+            chain->Slot.emplace(gate, DecodeWork(chain->Request));
+            admission->Chains.push_back(chain);
+            admitted.push_back(std::move(chain));
+            request = {};
+        }
+        admission->CallsInFlight += admitted.size();
+    }
+    // Not under the mutex: an inline pool runs the step, which takes the mutex, on this thread.
+    const CallsInFlightScope enqueueing{*admission, admitted.size()};
+    for (const std::shared_ptr<AssetLoadChain>& chain : admitted)
+        StartChain(admission, chain);
+}
 
-    if (!handle.IsValid())
-    {
-        // F13a shutdown gate: the pool refused the submission. Resolve the
-        // load here — there is no handle whose callbacks could do it.
-        InvokeOnFailure(request, "Asset decode rejected: JobSystem shutting down");
+AssetIOService::CallsInFlightScope::~CallsInFlightScope()
+{
+    if (Count == 0)
         return;
-    }
-
-    InvokeOnSubmitted(request, handle);
+    std::lock_guard<std::mutex> lock(Owner.Mutex);
+    Owner.CallsInFlight -= Count;
+    // Only Stop waits for the drain, and only once Running is false.
+    if (!Owner.Running && Owner.IsDrained())
+        Owner.Changed.notify_all();
 }
 
-bool AssetIOService::ReadDecodeInputsWithoutBytes(const ReadRequest& request, AssetDecodeInputFiles& outFiles)
+void AssetIOService::StartChain(const std::shared_ptr<Admission>& admission,
+                                const std::shared_ptr<AssetLoadChain>& chain) noexcept
 {
-    if (!request.ResolveDecodeInputsWithoutBytes || request.RangeBytes > 0)
-        return false;
-    String error;
-    {
-        AssetDbProfiler::StageScope profileScope(AssetDbProfiler::Bucket::StageFileIO);
-        if (!ReadDecodeInputs(request, [&request] { return request.ResolveDecodeInputsWithoutBytes(); }, outFiles,
-                              error))
-            return false;
-    }
-    return !outFiles.Files.empty() &&
-           std::ranges::all_of(outFiles.Files, [](const auto& file) { return file.second.has_value(); });
-}
-
-bool AssetIOService::ReadDecodeInputs(const ReadRequest& request, FunctionRef<AssetDecodeInputs()> resolve,
-                                      AssetDecodeInputFiles& outFiles, String& outError)
-{
-    AssetDecodeInputs named;
     try
     {
-        named = resolve();
-    }
-    catch (const std::exception& e)
-    {
-        outError = "Resolving the decode inputs of " + request.Metadata.Path.string() + " failed: " + e.what();
-        return false;
+        admission->Pool->EnqueueWork([admission, chain] { RunChainStep(admission, chain); }, chain->StepPriority);
     }
     catch (...)
     {
-        outError = "Resolving the decode inputs of " + request.Metadata.Path.string() + " failed";
-        return false;
+        if (ClaimFromWaiting(*chain))
+            EndChain(*admission, *chain, kNotQueuedError);
     }
-
-    outFiles.Files.reserve(named.Files.size());
-    for (const AssetDecodeInput& input : named.Files)
-    {
-        if (IsCancelled(request))
-        {
-            outError = "Asset load cancelled";
-            return false;
-        }
-        // A path named twice is read once.
-        const auto [file, added] = outFiles.Files.try_emplace(input.Path.generic_string());
-        if (!added)
-            continue;
-        try
-        {
-            if (ByteBuffer fileBytes; ReadAssetDecodeInputFromDisk(input, fileBytes))
-                file->second = std::move(fileBytes);
-        }
-        catch (const std::exception& e)
-        {
-            outError = "Cannot read " + input.Path.string() + ", a file the decode of " +
-                       request.Metadata.Path.string() + " reads: " + e.what();
-            return false;
-        }
-    }
-    if (IsCancelled(request))
-    {
-        outError = "Asset load cancelled";
-        return false;
-    }
-    outFiles.Plan = std::move(named.Plan);
-    return true;
 }
 
-bool AssetIOService::ReadFileRange(const ReadRequest& request, ByteBuffer& outData, String& outError)
+void AssetIOService::RunChainStep(const std::shared_ptr<Admission>& admission, const std::shared_ptr<AssetLoadChain>& chain)
 {
-    SharedFileReader reader;
-    if (!reader.Open(request.Metadata.Path))
+    if (!ClaimFromWaiting(*chain))
+        return; // Stop took the chain back
+    const ChainStepScope scope;
+
+    String error;
+    try
     {
-        outError = "Cannot open file: " + request.Metadata.Path.string();
-        return false;
+        if (chain->BatchesSubmitted > 0)
+            error = TakeChainBatch(*chain);
+        // A cancel that landed while the request was queued (but lost the queue-removal race to this claim)
+        // still wins here: no read and no decode.
+        if (error.empty() && IsCancelled(chain->Request))
+            error = kCancelledError;
+        if (error.empty())
+        {
+            AssetLoadStep step = NextStepOf(chain->Request, chain->State);
+            if (!step.NamesReads())
+                error = SubmitChainDecode(*admission, *chain);
+            else if (chain->BatchesSubmitted == kMaxBatchesPerLoad)
+                error = "Asset load of " + PathToUtf8(chain->Path) + " abandoned: its steps name more than " +
+                        std::to_string(kMaxBatchesPerLoad) + " batches of reads";
+            else
+            {
+                SubmitChainBatch(admission, chain, std::move(step));
+                return;
+            }
+        }
     }
-    const int64 fileBytes = reader.Size();
-    if (fileBytes < 0 || request.RangeOffset > static_cast<uint64>(fileBytes) ||
-        request.RangeBytes > static_cast<uint64>(fileBytes) - request.RangeOffset)
+    catch (const std::exception& e)
     {
-        outError = "Short read: " + std::to_string(request.RangeBytes) + " bytes at offset " +
-                   std::to_string(request.RangeOffset) + " lie past the end of " + request.Metadata.Path.string();
-        return false;
+        error = String("An asset load step threw: ") + e.what();
     }
-    outData = ByteBuffer(static_cast<size_t>(request.RangeBytes));
-    if (!reader.SeekTo(request.RangeOffset) ||
-        reader.Read(outData.Data(), request.RangeBytes) != static_cast<int64>(request.RangeBytes))
+    catch (...)
     {
-        outData = ByteBuffer();
-        outError = "Short read of " + std::to_string(request.RangeBytes) + " bytes at offset " +
-                   std::to_string(request.RangeOffset) + " of " + request.Metadata.Path.string();
-        return false;
+        error = "An asset load step threw an exception that is not a std::exception";
     }
-    return true;
+    EndChain(*admission, *chain, error);
 }
 
-bool AssetIOService::ReadFileWithRetry(const AssetMetadata& metadata, ByteBuffer& outData, String& outError)
+String AssetIOService::TakeChainBatch(AssetLoadChain& chain)
 {
-    // Reads open with full sharing (see AssetCore/SharedFileRead.h), so an
-    // external safe-save rename never fails against this handle. The retry
-    // loop covers the inverse direction: in-place writers that briefly hold
-    // the file exclusively while rewriting it, and the delete-then-rewrite
-    // window in which the path is transiently absent.
-    constexpr int kMaxRetries = 5;
-    constexpr int kRetrySleepMs = 10;
+    ReadRequest& request = chain.Request;
+    // A read that StopRead ended fails its load as cancelled. CancelRequest ends a read this way, and so does
+    // Stop for a chain whose step runs while Stop takes the waiting chains back. The failure runs once.
+    const bool cancelled = std::ranges::any_of(chain.BatchResults, [](const FileSystem::FileReadResult& result)
+                                               { return result.Status == FileSystem::FileReadStatus::Cancelled; });
+    if (cancelled || IsCancelled(request))
+        return kCancelledError;
 
-    outData = ByteBuffer();
-    outError.clear();
-
-    bool opened = false;
-    for (int attempt = 0; attempt < kMaxRetries; ++attempt)
+    size_t firstFile = 0;
+    if (chain.BatchReadsAsset)
     {
-        if (ReadFileBytesShared(metadata.Path, outData))
+        const auto duration =
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - chain.ReadStart);
+        ByteBuffer data;
+        String error;
+        if (!AcceptRead(request.Metadata, chain.BatchResults[0], data, error))
         {
-            opened = true;
-            break;
+            ReportRead(request, duration, 0, &error);
+            return error;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(kRetrySleepMs));
+        ReportRead(request, duration, data.Size(), nullptr);
+        chain.State.AssetBytes = std::move(data);
+        firstFile = 1;
     }
-    if (!opened)
-    {
-        outError = "Failed to read file: " + metadata.Path.string();
-        return false;
-    }
+    // A named file that is absent or failed is a result of its step, not a failed load.
+    chain.State.Files.assign(std::make_move_iterator(chain.BatchResults.begin() + static_cast<ptrdiff_t>(firstFile)),
+                             std::make_move_iterator(chain.BatchResults.end()));
+    return {};
+}
 
-    if (outData.Size() == 0)
+void AssetIOService::SubmitChainBatch(const std::shared_ptr<Admission>& admission,
+                                      const std::shared_ptr<AssetLoadChain>& chain, AssetLoadStep step)
+{
+    ++chain->BatchesSubmitted;
+    chain->BatchReadsAsset = step.ReadAsset;
+    chain->BatchFiles = std::move(step.Files);
+    chain->Batch.clear();
+    if (step.ReadAsset)
+        chain->Batch.push_back({.Path = &chain->Path, .Bytes = FileSystem::FileRead::kToEnd,
+                                .Retry = FileSystem::ReadRetry::SaveWindow});
+    for (AssetLoadFile& file : chain->BatchFiles)
     {
-        // A truncate-then-write save (VS Code style) can be observed opened
-        // but empty. The retry loop above only tolerates open/read *failures*,
-        // so give the writer one retry tick (same window constants) before
-        // treating emptiness as a hard failure.
-        std::this_thread::sleep_for(std::chrono::milliseconds(kRetrySleepMs));
-        (void)ReadFileBytesShared(metadata.Path, outData);
-        if (outData.Size() == 0)
+        file.Read.Path = &file.Path;
+        chain->Batch.push_back(file.Read);
+    }
+    chain->BatchResults.clear();
+    chain->BatchResults.resize(chain->Batch.size());
+    chain->ReadStart = std::chrono::steady_clock::now();
+    bool running = false;
+    {
+        // Waiting is published before the submit: on an inline pool, or for a fast read, the
+        // continuation runs before Submit returns. From here on this step uses only the chain's
+        // own read fields, never the request, which Stop can take back now.
+        std::lock_guard<std::mutex> lock(admission->Mutex);
+        running = admission->Running;
+        if (running)
         {
-            outError = "Asset data is empty: " + metadata.Path.string();
-            return false;
+            chain->CurrentStage.store(AssetLoadChain::Stage::Waiting, std::memory_order_release);
+            ++admission->CallsInFlight;
         }
     }
-
-    // AssetMetadata::FileSize is advisory: registry/cache entries can lag
-    // behind hot-reloaded or rebuilt assets. Accept the read when the on-disk
-    // size confirms it, or when the asset is a text type that is commonly
-    // edited in place (UI styles/layout).
-    if (outData.Size() != metadata.FileSize)
+    if (!running)
     {
-        std::error_code ec;
-        const auto currentSize = std::filesystem::file_size(metadata.Path, ec);
-        const bool sizeConfirmed = !ec && currentSize == outData.Size();
-        if (!sizeConfirmed && !IsTextBasedAssetType(metadata.Type))
-        {
-            outError = "File size mismatch for " + metadata.Path.string() +
-                       ": expected " + std::to_string(metadata.FileSize) +
-                       ", got " + std::to_string(outData.Size());
-            outData = ByteBuffer();
-            return false;
-        }
-        Logger::Log::Debug("AssetIOService: accepting stale fileSize for {} (expected {}, got {})",
-                           metadata.Path.string(), metadata.FileSize, outData.Size());
+        EndChain(*admission, *chain, kStoppedError);
+        return;
     }
+    // Not under the mutex: Submit can run the read and its continuation, which takes the mutex, on this thread.
+    const CallsInFlightScope submitting{*admission, 1};
+    try
+    {
+        admission->Reads->Submit(std::span<const FileSystem::FileRead>(chain->Batch),
+                                 std::span<FileSystem::FileReadResult>(chain->BatchResults), chain->ReadPriority,
+                                 chain->StopRead, [admission, chain] { RunChainStep(admission, chain); });
+    }
+    catch (...)
+    {
+        // The step ends the chain only when it takes the chain back from Waiting. Else Stop or the read's
+        // continuation has the chain.
+        if (ClaimFromWaiting(*chain))
+            throw;
+    }
+}
 
-    return true;
+bool AssetIOService::ClaimFromWaiting(AssetLoadChain& chain)
+{
+    auto waiting = AssetLoadChain::Stage::Waiting;
+    return chain.CurrentStage.compare_exchange_strong(waiting, AssetLoadChain::Stage::Running, std::memory_order_acq_rel);
+}
+
+String AssetIOService::SubmitChainDecode(Admission& admission, AssetLoadChain& chain)
+{
+    bool running = false;
+    {
+        std::lock_guard<std::mutex> lock(admission.Mutex);
+        running = admission.Running;
+    }
+    if (!running)
+        return kStoppedError;
+
+    // The decode takes the files the steps gave it through ReadAssetDecodeInputFile.
+    AssetLoadState& state = chain.State;
+    AssetDecodeInputFiles inputs{.Files = std::move(state.DecodeFiles), .Plan = std::move(state.Plan)};
+    ByteBuffer bytes = state.AssetBytes ? std::move(*state.AssetBytes) : ByteBuffer();
+    return SubmitDecode(*admission.Pool, chain.Request, std::move(bytes), std::move(inputs), std::move(chain.Slot),
+                        chain.StepPriority);
+}
+
+void AssetIOService::EndChain(Admission& admission, AssetLoadChain& chain, const String& error)
+{
+    if (!error.empty())
+        InvokeOnFailure(chain.Request, error);
+    // The slot goes back after OnFailure and outside the mutex: its release admits the next requests.
+    chain.Slot.reset();
+    chain.Request = {};
+
+    std::lock_guard<std::mutex> lock(admission.Mutex);
+    chain.CurrentStage.store(AssetLoadChain::Stage::Ended, std::memory_order_release);
+    std::erase_if(admission.Chains, [&chain](const std::shared_ptr<AssetLoadChain>& live) { return live.get() == &chain; });
+    // Only Stop waits for the drain, and only once Running is false.
+    if (!admission.Running && admission.IsDrained())
+        admission.Changed.notify_all();
 }
 
 } // namespace GameEngine

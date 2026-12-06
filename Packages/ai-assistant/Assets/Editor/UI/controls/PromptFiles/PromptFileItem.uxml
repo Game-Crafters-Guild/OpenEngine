@@ -1,0 +1,11 @@
+<!-- One file or folder in the prompt's file strip: its icon or thumbnail, its name, what it is, and its remove button.
+     The classes are the contract with PromptFileItem.cpp. No part has an id: every item repeats them, and
+     focus and the Tab order need a different id on each element. -->
+<UIElement class="prompt-file-item">
+  <UIElement class="prompt-file-item-icon" />
+  <UIElement class="prompt-file-item-text">
+    <Label class="prompt-file-item-name" />
+    <Label class="prompt-file-item-detail" />
+  </UIElement>
+  <Button class="prompt-file-item-remove" />
+</UIElement>

@@ -90,6 +90,31 @@ if(GE_CODESIGN_SDK_LIBRARIES)
   return()
 endif()
 
+# codesign reads a directory under Contents/MacOS whose name has an extension
+# (node_modules/.bin, .github) as a nested bundle and refuses the app. A real
+# nested bundle has Contents/Info.plist: the check skips it and its contents.
+function(_ge_refuse_content_in_macos_directory directory)
+  file(GLOB _entries LIST_DIRECTORIES true "${directory}/*")
+  foreach(_entry IN LISTS _entries)
+    if(NOT IS_DIRECTORY "${_entry}" OR IS_SYMLINK "${_entry}")
+      continue()
+    endif()
+    if(EXISTS "${_entry}/Contents/Info.plist")
+      continue()
+    endif()
+    get_filename_component(_name "${_entry}" NAME)
+    if(_name MATCHES "\\.")
+      message(FATAL_ERROR
+        "CodesignMacAppBundle: '${_entry}' is a directory with an extension under Contents/MacOS. "
+        "codesign reads it as a nested bundle and cannot sign the app. Stage content that is not "
+        "code in Contents/Resources (ApplicationPaths::InstallContentRootFor), and delete the "
+        "folder that holds this directory if an earlier build staged it in Contents/MacOS.")
+    endif()
+    _ge_refuse_content_in_macos_directory("${_entry}")
+  endforeach()
+endfunction()
+_ge_refuse_content_in_macos_directory("${GE_APP_BUNDLE}/Contents/MacOS")
+
 # Ensure all files in the bundle are writable so that xattr and codesign can
 # modify them. vcpkg's applocal.py copies dylibs preserving read-only perms.
 find_program(_ge_chmod chmod)

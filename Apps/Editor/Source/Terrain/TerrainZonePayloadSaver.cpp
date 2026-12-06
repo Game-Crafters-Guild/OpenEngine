@@ -14,7 +14,7 @@
 #include "TerrainECS/TerrainZonePayload.h"
 #include "Types/PathUtils.h"
 
-#include <fstream>
+#include <algorithm>
 #include <string>
 #include <system_error>
 #include <tuple>
@@ -40,42 +40,42 @@ void SetZonePayloadRef(ECS::World& world, ECS::EntityHandle entity, ECS::Compone
         }
     });
 }
-} // namespace
-
-// The autosave backup runs this on a timer inside the very crash window the
-// payloads guard against, so a plain truncating write would let a hard-kill
-// mid-write zero the last good file (worse than not flushing at all). The temp
-// is removed on any failure so a crashed write leaves the good target intact.
-bool WriteBlobAtomic(const std::filesystem::path& target, const std::vector<uint8>& bytes)
+// Writes `payload` as the whole of `target` through FileSystem::ReplaceFileContents, so a crash during the write
+// keeps the last good file.
+bool WritePayloadFile(const std::filesystem::path& target, const TerrainECS::TerrainZonePayload& payload)
 {
-    const std::filesystem::path temp = target.string() + ".tmp";
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out.is_open())
-        {
-            Logger::Log::Warning("Terrain zone payload: failed to open {} for write", temp.string());
-            return false;
-        }
-        if (!bytes.empty())
-            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (!out.good())
-        {
-            Logger::Log::Warning("Terrain zone payload: write to {} failed", temp.string());
-            out.close();
-            std::error_code rmEc;
-            std::filesystem::remove(temp, rmEc);
-            return false;
-        }
-    } // flush + close before the file is put in place
-
-    if (!GameEngine::FileSystem::PublishFile(temp, target))
-    {
-        Logger::Log::Warning("Terrain zone payload: publishing {} as {} failed",
-                             temp.string(), target.string());
-        return false;
-    }
-    return true;
+    const std::vector<uint8> bytes = TerrainECS::EncodeZonePayload(payload);
+    if (FileSystem::ReplaceFileContents(target, {reinterpret_cast<const char*>(bytes.data()), bytes.size()}))
+        return true;
+    Logger::Log::Warning("Terrain zone payload: {} was not written: its temporary file beside it did not write, or "
+                         "the move onto it failed. Check write access to the folder and the length of the path.",
+                         PathToUtf8(target));
+    return false;
 }
+
+// Records every entry of `staged` in the scene's backup manifest in one write, then writes each staged file.
+// `payloads[i]` is the payload of `staged[i]`. Returns the number of staged files written.
+uint32_t WriteStagedPayloads(const std::filesystem::path& scenePath, const std::vector<StagedZonePayload>& staged,
+                             const std::vector<const TerrainECS::TerrainZonePayload*>& payloads,
+                             ZonePayloadStagingLedger& ledger)
+{
+    if (staged.empty() || !RecordStagedZonePayloads(scenePath, staged))
+        return 0;
+    uint32_t written = 0;
+    for (size_t i = 0; i < staged.size(); ++i)
+    {
+        const std::filesystem::path stagedTarget =
+            StagedZonePayloadPathFor(scenePath, staged[i].Guid, staged[i].LivePath);
+        std::error_code ec;
+        std::filesystem::create_directories(stagedTarget.parent_path(), ec);
+        if (!WritePayloadFile(stagedTarget, *payloads[i]))
+            continue;
+        ledger.StagedDataVersions[staged[i].Guid] = payloads[i]->DataVersion;
+        ++written;
+    }
+    return written;
+}
+} // namespace
 
 uint32_t FlushDirtyZonePayloads(ECS::World& world, const std::filesystem::path& scenePath,
                                 AssetRegistry& registry, TerrainECS::TerrainService& service,
@@ -103,13 +103,16 @@ uint32_t FlushDirtyZonePayloads(ECS::World& world, const std::filesystem::path& 
     });
 
     uint32_t written = 0;
+    std::vector<StagedZonePayload> staged;
+    std::vector<const TerrainECS::TerrainZonePayload*> stagedPayloads;
     for (const auto& [entity, guid, kind] : zones)
     {
         if (guid.IsNull())
             continue;
-        TerrainECS::TerrainZonePayload* payload = service.GetZonePayload(guid);
+        const TerrainECS::TerrainZonePayload* payload = service.GetZonePayload(guid);
         if (!payload || !payload->NeedsSave)
             continue;
+        GUID savedGuid = guid;
 
         // An existing file-backed .tzone for this GUID is the write anchor
         // (keeps the GUID stable across re-saves).
@@ -139,28 +142,24 @@ uint32_t FlushDirtyZonePayloads(ECS::World& world, const std::filesystem::path& 
             // Idempotent per stroke: skip zones whose payload hasn't changed
             // since the last staging tick.
             const auto it = stagingLedger->StagedDataVersions.find(guid);
-            if (it != stagingLedger->StagedDataVersions.end() && it->second == payload->DataVersion)
+            if ((it != stagingLedger->StagedDataVersions.end() && it->second == payload->DataVersion)
+                || std::ranges::find(staged, guid, &StagedZonePayload::Guid) != staged.end())
                 continue;
-
-            if (!WriteBlobAtomic(StagedZonePayloadPathFor(liveTarget),
-                                 TerrainECS::EncodeZonePayload(*payload)))
-                continue;
-
             // NeedsSave stays set: the live .tzone is still unwritten and the
             // next explicit Save must persist it.
-            stagingLedger->StagedDataVersions[guid] = payload->DataVersion;
-            ++written;
+            staged.push_back({guid, liveTarget});
+            stagedPayloads.push_back(payload);
             continue;
         }
 
-        if (!WriteBlobAtomic(liveTarget, TerrainECS::EncodeZonePayload(*payload)))
+        if (!WritePayloadFile(liveTarget, *payload))
             continue;
 
         // The live bytes now supersede any staged autosave sibling; a stale
         // sibling left behind would be offered as recovery after a later crash.
         {
             std::error_code ec;
-            std::filesystem::remove(StagedZonePayloadPathFor(liveTarget), ec);
+            std::filesystem::remove(StagedZonePayloadPathFor(scenePath, guid, liveTarget), ec);
         }
         if (stagingLedger)
             stagingLedger->StagedDataVersions.erase(guid);
@@ -180,19 +179,20 @@ uint32_t FlushDirtyZonePayloads(ECS::World& world, const std::filesystem::path& 
                 TerrainECS::TerrainZonePayload moved = *payload;
                 service.SetZonePayload(fileGuid, std::move(moved));
                 service.EvictZonePayload(guid);
-                payload = service.GetZonePayload(fileGuid);
+                savedGuid = fileGuid;
             }
         }
 
-        if (payload)
-            payload->NeedsSave = false;
+        service.MarkZonePayloadSaved(savedGuid);
         ++written;
     }
+    if (staging)
+        written = WriteStagedPayloads(scenePath, staged, stagedPayloads, *stagingLedger);
 
     if (written > 0)
-        Logger::Log::Info("Terrain zone payloads: {} {} .tzone {} next to {}",
-                          staging ? "staged" : "wrote", written,
-                          staging ? "backup(s)" : "file(s)", scenePath.filename().string());
+        Logger::Log::Info("Terrain zone payloads: {} {} .tzone {} {}", staging ? "staged" : "wrote", written,
+                          staging ? "backup(s) in the backup folder of" : "file(s) for",
+                          PathToUtf8(scenePath.filename()));
     return written;
 }
 

@@ -1,7 +1,7 @@
 #include "UI/Controls/Accordion.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/AccordionItem.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 namespace GameEngine {
 

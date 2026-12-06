@@ -50,7 +50,7 @@ bool IsUnchanged(const Physics::Transform& current,
 Physics::Transform BlendPose(const Physics::Transform& from, const Physics::Transform& to, float32 alpha)
 {
     Physics::Transform pose = to;
-    pose.position = from.position + (to.position - from.position) * alpha;
+    pose.position = Mathematics::WorldPosition::Lerp(from.position, to.position, alpha);
     pose.rotation = Physics::Quaternion::Slerp(from.rotation, to.rotation, alpha);
     return pose;
 }

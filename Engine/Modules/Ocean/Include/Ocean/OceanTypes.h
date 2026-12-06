@@ -1,10 +1,13 @@
 #pragma once
 
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector4.h"
 #include "Types/Color.h"
 #include "Types/Types.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 
 namespace GameEngine::Ocean
@@ -64,12 +67,25 @@ inline constexpr uint32 kOceanFFTCascades = 16;
 inline constexpr uint32 kOceanFFTPasses = 8; // log2(kOceanFFTResolution)
 inline constexpr uint32 kMaxOceanLocalFFTStreams = 8;
 inline constexpr uint32 kOceanLocalFFTMaskChannels = 4;
+
+// The detail normal tile levels that get a pattern offset (GE_OCEAN_DETAIL_NORMAL_LEVELS); level n tiles every
+// 8 * 2^n normal-scaled meters. The foam reads of the water shading (kWaterFoam* in water_shading.glsl), and the
+// first of them that read the cellular foam.
+inline constexpr uint32 kOceanDetailNormalLevels = 16;
+inline constexpr uint32 kOceanFoamReads = 6;
+inline constexpr uint32 kOceanFoamCellReads = 4;
 inline constexpr uint32 kOceanLocalFFTMaskPages =
     (kMaxOceanLocalFFTStreams + kOceanLocalFFTMaskChannels - 1u) /
     kOceanLocalFFTMaskChannels;
 
 // the reference OceanWaveSpectrum octave count (per-octave power curve length).
 inline constexpr uint32 kOceanSpectrumOctaves = 14;
+
+// The value, or 0 for a negative, infinite or NaN value.
+inline float32 ClampNonNegativeFinite(float32 value)
+{
+    return std::isfinite(value) ? std::max(value, 0.0f) : 0.0f;
+}
 
 // Cells per side of one camera-following ring tile, for each unit of
 // GeometryUpSampleFactor / GeometryDownSampleFactor. The count is kept even so
@@ -109,7 +125,9 @@ struct GerstnerWave
     float32 Wavelength = 10.0f;
     float32 Steepness = 0.5f;
     float32 Speed = 1.0f;
-    float32 _Pad0 = 0.0f;
+    // The wave's phase at the origin of the reader's sector in radians, [0, 2 pi): 0 in the feature's
+    // parameters; FillViewParams writes the view's (OceanWavePhaseAtOrigin).
+    float32 SectorPhase = 0.0f;
     float32 _Pad1 = 0.0f;
 };
 static_assert(sizeof(GerstnerWave) == 32, "GerstnerWave must be std430-packed (8 floats)");
@@ -441,15 +459,21 @@ struct OceanParamsGPU
     float32 MaxVerticalDisplacement = 10.0f;
     float32 RespectShallowAttenuation = 1.0f;
 
-    // --- Surface grid geometry controls ---
-    // One std430 16-byte lane. RingCellsPerTile is the cell count per ring tile
-    // side; the vertex shader derives the cell width and the displacement
-    // footprint filter from it (ocean_ring_layout.glsl).
+    // --- Surface grid geometry controls (one std430 lane, ocean_ring_layout.glsl) ---
+    // RingCellsPerTile: cells per ring tile side. RingEye: the eye the rings follow, X and Z relative
+    // to the view's sector origin, Y world; FillViewParams writes it (cameraPos at sector X and Z 0).
     float32 RingCellsPerTile = static_cast<float32>(kDefaultOceanRingCellsPerTile);
-    // Accumulated floating-origin shift added only for wave phase evaluation.
-    float32 WaveOriginOffsetX = 0.0f;
-    float32 WaveOriginOffsetZ = 0.0f;
-    float32 _GeometryPad0 = 0.0f;
+    float32 RingEyeX = 0.0f;
+    float32 RingEyeY = 0.0f;
+    float32 RingEyeZ = 0.0f;
+
+    // The view's sector frame (one std430 lane, 0 at sector X and Z 0): the sector origin modulo the ring
+    // snap period (OceanRingSnapPeriod) and modulo the FFT pattern period (OceanFFTPatternOffset). The
+    // rings snap on the world grid with the first; every FFT read adds the second last.
+    float32 RingSnapPhaseX = 0.0f;
+    float32 RingSnapPhaseZ = 0.0f;
+    float32 PatternOffsetX = 0.0f;
+    float32 PatternOffsetZ = 0.0f;
 
     // Foam material detail, one std430 vec4 lane.
     float32 FoamNormalStrength = 0.35f;
@@ -457,9 +481,21 @@ struct OceanParamsGPU
     float32 FoamBubbleParallax = 0.10f;
     float32 FoamRoughness = 0.65f;
 
+    // The view's pattern frame (WriteOceanPatternFrame): each pattern that is not the FFT adds the view's
+    // sector origin, reduced by that pattern's own period, to its point. All +0 at sector X and Z 0.
+    Mathematics::Vector3 DetailRipplePhase{};
+    float32 _PatternFramePad0 = 0.0f;
+    Mathematics::Vector4 MaterialEdgePhase{};
+    Mathematics::Vector4 CausticsOffset{};
+    Mathematics::Vector2 CausticsDistortionOffset{};
+    Mathematics::Vector2 _PatternFramePad1{};
+    Mathematics::Vector2 DetailNormalOffset[kOceanDetailNormalLevels]{};
+    Mathematics::Vector2 FoamTextureOffset[kOceanFoamReads]{};
+    Mathematics::Vector4 FoamCellOffset[2 * kOceanFoamCellReads]{};
+
     GerstnerWave Waves[kMaxGerstnerWaves] = {};
 };
-static_assert(sizeof(OceanParamsGPU) == 608 + kMaxGerstnerWaves * sizeof(GerstnerWave),
+static_assert(sizeof(OceanParamsGPU) == 992 + kMaxGerstnerWaves * sizeof(GerstnerWave),
               "OceanParamsGPU must match OceanParamsBuffer in ocean_common.glsl");
 static_assert(offsetof(OceanParamsGPU, _DeadShallowColor) == 16 && offsetof(OceanParamsGPU, _DeadSkyColor) == 64,
               "the raw pads must sit on their ocean_common.glsl lanes");
@@ -617,9 +653,10 @@ struct OceanFoamParamsGPU
     float32 ShapeRespectShallowAttenuation = 1.0f;
 
     float32 ShapeSubSurfaceDepthMax = 10.0f;
-    float32 WaveOriginOffsetX = 0.0f;
-    float32 WaveOriginOffsetZ = 0.0f;
-    uint32 ResetHistory = 0u;
+    // The FFT pattern offset of the write cascade's anchor (OceanFFTPatternOffset).
+    float32 PatternOffsetX = 0.0f;
+    float32 PatternOffsetZ = 0.0f;
+    float32 _ShapePad2 = 0.0f;
 
     // Additional advection/source controls. WindVelocity is world XZ meters/sec
     // and provides a weak fallback drift even when no explicit flow cascade is
@@ -660,15 +697,16 @@ struct OceanCombineParamsGPU
     uint32 FFTCascadeCount = 0;
     uint32 _Pad0 = 0;
 
-    float32 WaveOriginOffsetX = 0.0f;
-    float32 WaveOriginOffsetZ = 0.0f;
-    float32 _OriginPad0 = 0.0f;
-    float32 _OriginPad1 = 0.0f;
+    // The FFT pattern offset of the cascade's anchor (OceanFFTPatternOffset).
+    float32 PatternOffsetX = 0.0f;
+    float32 PatternOffsetZ = 0.0f;
+    float32 _Pad1 = 0.0f;
+    float32 _Pad2 = 0.0f;
 
     OceanCascadeLayoutGPU Cascade;
 };
 static_assert(sizeof(OceanCombineParamsGPU) == 32 + sizeof(OceanCascadeLayoutGPU),
-              "OceanCombineParamsGPU must be std140 (one scalar lane + embedded cascade layout)");
+              "OceanCombineParamsGPU must be std140 (two scalar lanes + embedded cascade layout)");
 
 // Maximum analytic seabeds baked into the sea-floor depth cascade in one frame.
 // Each is a sloped rectangular plane; the bake takes the shallowest (largest
@@ -931,8 +969,8 @@ struct OceanWaveMaskParamsGPU
     uint32 PolygonCount = 0;
 
     float32 Time = 0.0f;
-    float32 WaveOriginOffsetX = 0.0f;
-    float32 WaveOriginOffsetZ = 0.0f;
+    float32 _WaveMaskPad0 = 0.0f;
+    float32 _WaveMaskPad1 = 0.0f;
     float32 _WaveMaskPad2 = 0.0f;
 
     OceanCascadeLayoutGPU Cascade;
@@ -943,14 +981,20 @@ struct OceanWaveMaskParamsGPU
     uint32 _WaveMaskTexturePad1 = 0;
     uint32 _WaveMaskTexturePad2 = 0;
     OceanWaveMaskTextureSourceGPU TextureSources[kMaxOceanWaveMaskTextureSources];
+    // Per source and polygon, the phase of each local wave at the cascade's anchor origin
+    // (OceanWavePhaseAtOrigin), lane i for local wave i; 0 at anchor (0,0).
+    Mathematics::Vector4 SourceWavePhases[kMaxOceanWaveMaskSources] = {};
+    Mathematics::Vector4 PolygonWavePhases[kMaxOceanWaveMaskPolygons] = {};
 };
+static_assert(kMaxOceanWaveMaskLocalWaves == 4u, "a wave-phase lane holds one phase per local wave");
 static_assert(sizeof(OceanWaveMaskParamsGPU) ==
                   48 + sizeof(OceanCascadeLayoutGPU) +
                       kMaxOceanWaveMaskSources * sizeof(OceanWaveMaskSourceGPU) +
                       kMaxOceanWaveMaskPolygons * sizeof(OceanWaveMaskPolygonGPU) +
                       kMaxOceanWaveMaskTextureSources *
-                          sizeof(OceanWaveMaskTextureSourceGPU),
-              "OceanWaveMaskParamsGPU must be std140 (scalar lanes + cascade + wave-mask lists)");
+                          sizeof(OceanWaveMaskTextureSourceGPU) +
+                      (kMaxOceanWaveMaskSources + kMaxOceanWaveMaskPolygons) * 16,
+              "OceanWaveMaskParamsGPU must be std140 (scalar lanes + cascade + wave-mask lists + phases)");
 
 // Maximum dynamic-wave impulses injected into the sim in one frame. Each is a
 // circular footprint depositing a vertical displacement. The cap keeps the std140
@@ -992,7 +1036,7 @@ struct OceanDynWavesParamsGPU
     uint32 MinimumCascade = 0u;
     uint32 MaximumCascade = kMaxOceanLodCascades - 1u;
     float32 ShallowDepthScale = 4.0f;
-    uint32 ResetHistory = 0u;
+    uint32 _DynWavesPad0 = 0u;
 
     OceanCascadeLayoutGPU Cascade;
     OceanCascadeLayoutGPU PrevCascade;

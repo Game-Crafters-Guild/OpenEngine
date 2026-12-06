@@ -92,7 +92,7 @@ void ReportOnce(const GameEngine::SplineRecipes::WaterFillRun& run)
 {
     SG::SplineFillDiagnostics lastReported{};
     GameEngine::SplineRecipes::WaterFillOutcome lastOutcome = GameEngine::SplineRecipes::WaterFillOutcome::NoTerrain;
-    ReportWaterFillDiagnostics(run, 77u, lastReported, lastOutcome);
+    ReportWaterFillDiagnostics(run, GameEngine::ECS::EntityHandle{77u, 1u}, lastReported, lastOutcome);
 }
 
 } // namespace

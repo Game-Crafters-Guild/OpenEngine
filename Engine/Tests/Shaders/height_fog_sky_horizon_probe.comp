@@ -21,7 +21,9 @@ layout(push_constant) uniform ProbePC
 {
     vec4 fogScaleNightOffsetCount; // fog UBO: skyHorizonScale, skyNightAmount, skyAzimuthOffset; w direction count
     vec4 fogHorizonColor;          // fog UBO: skyHorizonColor; w colorSource
-    vec4 skyExposureNight;         // sky settings: x exposureEV, y nightSkyBlend; z 1 = HDRI sweep
+    vec4 fogHorizonMean;           // fog UBO: precomputed skyHorizonMean; w mode (0 elev sweep, 1 HDRI sweep, 2 ring)
+    vec4 elevationRangeDeg;        // x start/fixed elevation (deg), y end elevation (deg)
+    vec4 skyExposureNight;         // sky settings: x exposureEV, y nightSkyBlend
     vec4 skyNightHorizonColor;     // sky settings: nightSkyHorizonColor
 } pc;
 
@@ -34,22 +36,28 @@ void main()
     if (i >= count)
         return;
 
-    // View directions over every azimuth, from 40 degrees below the horizon (fog over the ground)
-    // to 5 degrees above it (fog over the sky's lower band).
     float u = (float(i) + 0.5) / float(count);
-    float elevation = radians(mix(-40.0, 5.0, u));
+    float elevation = radians(mix(pc.elevationRangeDeg.x, pc.elevationRangeDeg.y, u));
     float azimuth = float(i) * 2.39996323;
-    if (pc.skyExposureNight.z > 0.5)
+    float mode = pc.fogHorizonMean.w;
+    if (mode > 0.5 && mode < 1.5)
     {
         // HDRI sweep: neighbouring directions a quarter turn apart in even steps, 5 degrees down.
         elevation = radians(-5.0);
         azimuth = u * 1.57079633;
     }
+    else if (mode >= 1.5)
+    {
+        // Fixed-elevation azimuth ring around the full compass.
+        elevation = radians(pc.elevationRangeDeg.x);
+        azimuth = u * (2.0 * GE_SKY_PI);
+    }
     vec3 dirWS = vec3(cos(elevation) * cos(azimuth), sin(elevation), cos(elevation) * sin(azimuth));
 
     vec3 fogColor = GE_SkyHorizonColor(uSkyViewLUT, int(pc.fogHorizonColor.w), dirWS,
                                        pc.fogScaleNightOffsetCount.z, pc.fogScaleNightOffsetCount.y,
-                                       pc.fogHorizonColor.rgb, pc.fogScaleNightOffsetCount.x);
+                                       pc.fogHorizonColor.rgb, pc.fogHorizonMean.rgb,
+                                       pc.fogScaleNightOffsetCount.x);
 
     vec3 horizonWS = normalize(vec3(dirWS.x, 0.0, dirWS.z));
     vec2 skyUv = GE_SkyDirToViewLutUv(horizonWS);

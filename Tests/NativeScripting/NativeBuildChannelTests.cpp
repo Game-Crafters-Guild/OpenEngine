@@ -109,15 +109,15 @@ void CollectChildProcessIds(std::vector<DWORD>& seen)
     CloseHandle(snapshot);
 }
 
-// The detection starts one child process per probe: where ninja, vswhere, then vcvars. True once
-// the third one started: the vcvars probe, which runs for seconds.
+// The detection starts one child process per probe: vswhere, then vcvars (Ninja is found on PATH without one). True
+// once the second one started: the vcvars probe, which runs for seconds.
 bool WaitUntilTheVcvarsProbeRuns()
 {
     std::vector<DWORD> seen;
     return WaitUntil(
         [&seen] {
             CollectChildProcessIds(seen);
-            return seen.size() >= 3;
+            return seen.size() >= 2;
         },
         kToolchainDetectionDeadline);
 }
@@ -136,7 +136,7 @@ class ParkedCMakeProcesses
 public:
     ParkedCMakeProcesses()
     {
-        ns::CMakeInvoker::SetProcessRunnerForTests([this](const std::string&, std::string& outOutput) {
+        ns::CMakeInvoker::SetProcessRunnerForTests([this](const GameEngine::ProcessLaunch&, std::string& outOutput) {
             m_Entered.store(true);
             m_Gate.Wait();
             outOutput += "parked by the test\n";

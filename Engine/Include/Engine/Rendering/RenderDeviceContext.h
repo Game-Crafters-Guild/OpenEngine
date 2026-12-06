@@ -71,9 +71,9 @@ class RenderDeviceContext final
     RenderDeviceContext& operator=(const RenderDeviceContext&) = delete;
 
     /**
-     * @brief Start creating this context's own device from `desc` on a job of `channel`. The next
-     * Initialize joins the job, makes its own thread the device's owner and ignores
-     * params.deviceDesc and params.sharedDevice; a failed job makes it log the fix and fail.
+     * @brief Start creating this context's own device from `desc` on a job of `channel`. Call it on the
+     * main thread: for a swapchain, it starts the window system there first. Initialize joins the job,
+     * binds the device to its thread, ignores params.deviceDesc and params.sharedDevice, and on a failed job logs the fix and fails.
      */
     void BeginDeviceCreation(JobSystem::JobChannel& channel, const Rendering::DeviceDesc& desc);
 

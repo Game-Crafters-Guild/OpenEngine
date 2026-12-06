@@ -1,6 +1,6 @@
-@group(0) @binding(64) 
+@group(0) @binding(64)
 var global: sampler;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var global_1: texture_2d<f32>;
 var<private> global_2: vec2<f32>;
 var<private> global_3: vec4<f32>;
@@ -49,7 +49,7 @@ fn function_() {
     return;
 }
 
-@fragment 
+@fragment
 fn main(@location(0) param: vec2<f32>) -> @location(0) vec4<f32> {
     global_2 = param;
     function_();

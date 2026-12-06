@@ -24,9 +24,9 @@ struct WindowInputRouterConfig
     // empty) means this window hosts no play surface now.
     struct PlaySurface
     {
-        // The play surface's own UI — the HUD. Asked after chrome and before
-        // gameplay, so a focused editor field outranks a HUD field and a focused
-        // HUD field outranks the game.
+        // The play surface's own UI — the HUD. Asked before gameplay, so a focused
+        // HUD field outranks the game; asked after chrome unless the surface holds
+        // the keyboard, so a focused editor field outranks a HUD field.
         GameUIHost* gameUi = nullptr;
         // Gameplay's raw sink, which consumes exactly what it claims.
         Input::IRawInputSink* gameplaySink = nullptr;
@@ -55,6 +55,10 @@ struct WindowInputRouterConfig
         // delta by the editor's UI scale. Releases still reach every stage, so a
         // button held into the lock is not left down anywhere.
         bool pointerLocked = false;
+        // The surface holds the window's keyboard (the editor: GameViewPanel::HoldsKeyboard).
+        // Its stages then hear each key and character before chrome, so chrome's own use of a
+        // key, such as Tab focus traversal, gets only what the game leaves.
+        bool holdsKeyboard = false;
     };
 
     Platform::Window* window = nullptr;
@@ -82,9 +86,11 @@ class WindowInputRouter
     // client→logical scale), so the handlers stay one-line forwarders and the
     // policy can be exercised without a live window. A null window leaves
     // client pixels unchanged.
-    // Stages answer in order — chrome UI, the play surface's own UI, the
-    // gameplay sink, then the app InputSystem — and the first that reports it
-    // acted stops the press. Each UI stage answers for the control that acted;
+    // Stages answer in order: chrome UI, the play surface's own UI, the gameplay
+    // sink, then the app InputSystem. Chrome moves after the gameplay sink while
+    // the surface holds the keyboard (PlaySurface::holdsKeyboard). The first
+    // stage that reports it acted stops the press. Each UI stage answers for the
+    // control that acted;
     // the gameplay sink answers for the keys it claims (bound in an enabled
     // context, or polled), so a key the game ignores keeps travelling and can
     // still fire editor behaviour mid-play. Only a press or repeat of a key the
@@ -103,6 +109,13 @@ class WindowInputRouter
                                float clientY);
     // The cursor entering or leaving the window's client area.
     static void RouteCursorEnter(const WindowInputRouterConfig& config, bool entered);
+    /// Whether a pointer grab held outside this chain owns the cursor (WindowInputRouterConfig::isPointerGrabbed).
+    /// While it does, moves, buttons and the wheel reach no stage.
+    static bool PointerIsGrabbedElsewhere(const WindowInputRouterConfig& config);
+    /// The sink that hears a locked pointer: the gameplay sink, else the window's InputSystem.
+    /// @return A non-owning pointer, or null when neither is bound.
+    static Input::IRawInputSink* LockedPointerSink(const WindowInputRouterConfig& config,
+                                                   const WindowInputRouterConfig::PlaySurface& play);
     // Button transitions walk the same stages as keys, with each UI dispatching
     // at the callback: a press a chrome control acted on stops there, one a HUD
     // control acted on stops there, one the gameplay sink claims stops there,

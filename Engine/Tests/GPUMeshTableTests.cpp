@@ -736,6 +736,193 @@ TEST_F(GPUMeshTableTest, GeneratedMeshRowReservedTailIsZero)
         EXPECT_EQ(bytes[b], 0u) << "lodVertexOffset byte " << b << " must be zero";
 }
 
+// A registered mesh is part of no far model: word 20 holds no far terms and the far quad bit is clear, in
+// every selection mode, so the scatter selects its levels as it did before the far decision.
+TEST_F(GPUMeshTableTest, ARegisteredRowCarriesNoFarTerms)
+{
+    static_assert(offsetof(GPUMesh, farTerms) == 20, "the far terms take the row's word 20");
+    for (const bool skinned : {false, true})
+    {
+        Mesh mesh = MakeTriangleMesh(9, skinned);
+        mesh.ExtraLODs.push_back({0u, 1u, 2u, 0u, 3u, 4u});
+        mesh.ExtraLODErrors = {0.02f};
+        mesh.ExtraLODSloppy = {0u};
+        const auto handle = m_Registry.RegisterSubmesh({GUID{}, skinned ? 1u : 0u}, mesh);
+        ASSERT_TRUE(handle.IsValid());
+        const auto* entry = m_Registry.Find(handle);
+        ASSERT_NE(entry, nullptr);
+        for (const LodSelectionMode mode : {LodSelectionMode::Sse, LodSelectionMode::Coverage, LodSelectionMode::Off})
+        {
+            m_Registry.SetLodSelectionMode(mode);
+            const GPUMesh& row = m_Scene->GetMeshes()[entry->gpuMeshIndex];
+            EXPECT_EQ(row.farTerms, 0u) << "skinned " << skinned << " mode " << static_cast<int>(mode);
+            EXPECT_EQ(row.lodFlags & GE_LOD_FAR_QUAD_BIT, 0u) << "skinned " << skinned << " mode " << static_cast<int>(mode);
+        }
+    }
+}
+
+namespace
+{
+// A derived row with a sphere of its own and far terms, as a far form's quad row has.
+MeshGPURowOverride GroupedRow()
+{
+    MeshGPURowOverride row;
+    row.BoundingCenter = Mathematics::Vector3(1.0f, 4.0f, -2.0f);
+    row.BoundingRadius = 12.0f;
+    row.FarTerms = 0x4E003C00u;
+    return row;
+}
+} // namespace
+
+// A derived row draws its source's index ranges from its own GPUScene row, with the far form's sphere, the level
+// coverage scaled back to the source's reference radius, and the far terms; the source's row stays as it was.
+TEST_F(GPUMeshTableTest, ADerivedRowDrawsItsSourcesGeometryWithItsOwnSphereAndFarTerms)
+{
+    Mesh mesh = MakeTriangleMesh(9, false);
+    mesh.ExtraLODs.push_back({0u, 1u, 2u, 0u, 3u, 4u});
+    mesh.ExtraLODErrors = {0.02f};
+    mesh.ExtraLODSloppy = {0u};
+    const auto source = m_Registry.RegisterSubmesh({GUID::Generate(), 0u}, mesh);
+    const auto* sourceEntry = m_Registry.Find(source);
+    ASSERT_NE(sourceEntry, nullptr);
+    const GPUMesh sourceRow = m_Scene->GetMeshes()[sourceEntry->gpuMeshIndex];
+    const float referenceRadius = sourceEntry->lodReferenceRadius;
+
+    const MeshGPURowOverride grouped = GroupedRow();
+    const auto derived = m_Registry.AcquireDerivedRow(source, grouped);
+    ASSERT_TRUE(derived.IsValid());
+    EXPECT_NE(derived, source);
+    const auto* derivedEntry = m_Registry.Find(derived);
+    ASSERT_NE(derivedEntry, nullptr);
+    sourceEntry = m_Registry.Find(source);
+    ASSERT_NE(derivedEntry->gpuMeshIndex, sourceEntry->gpuMeshIndex);
+    EXPECT_EQ(derivedEntry->coreSubAlloc.Offset, sourceEntry->coreSubAlloc.Offset);
+    EXPECT_EQ(derivedEntry->indexSubAlloc.Offset, sourceEntry->indexSubAlloc.Offset);
+
+    const GPUMesh row = m_Scene->GetMeshes()[derivedEntry->gpuMeshIndex];
+    EXPECT_EQ(row.indexOffset, sourceRow.indexOffset);
+    EXPECT_EQ(row.lodCount, sourceRow.lodCount);
+    EXPECT_EQ(0, std::memcmp(row.lodIndexCount, sourceRow.lodIndexCount, sizeof(row.lodIndexCount)));
+    EXPECT_EQ(0, std::memcmp(row.lodThreshold, sourceRow.lodThreshold, sizeof(row.lodThreshold)));
+    EXPECT_EQ(row.boundingCenter.y, grouped.BoundingCenter.y);
+    EXPECT_EQ(row.boundingRadius, grouped.BoundingRadius);
+    EXPECT_FLOAT_EQ(row.lodCoverageScale, referenceRadius / grouped.BoundingRadius);
+    EXPECT_EQ(row.farTerms, grouped.FarTerms);
+    EXPECT_EQ(row.lodFlags & GE_LOD_FAR_QUAD_BIT, 0u);
+    EXPECT_EQ(0, std::memcmp(&m_Scene->GetMeshes()[sourceEntry->gpuMeshIndex], &sourceRow, sizeof(GPUMesh)));
+
+    MeshGPURowOverride card = grouped;
+    card.FarQuad = true;
+    const auto quadRow = m_Registry.AcquireDerivedRow(source, card);
+    ASSERT_TRUE(quadRow.IsValid());
+    EXPECT_NE(m_Scene->GetMeshes()[m_Registry.Find(quadRow)->gpuMeshIndex].lodFlags & GE_LOD_FAR_QUAD_BIT, 0u);
+    EXPECT_FALSE(m_Registry.AcquireDerivedRow(derived, grouped).IsValid()) << "a derived row derives no row";
+}
+
+// One row per (source, row), counted per holder: the last holder frees it, and an unregistered source frees it at once.
+TEST_F(GPUMeshTableTest, ADerivedRowLeavesWithItsLastHolderAndWithItsSource)
+{
+    const GUID guid = GUID::Generate();
+    const auto source = m_Registry.RegisterSubmesh({guid, 0u}, MakeTriangleMesh(7, false));
+    const auto first = m_Registry.AcquireDerivedRow(source, GroupedRow());
+    const auto second = m_Registry.AcquireDerivedRow(source, GroupedRow());
+    ASSERT_TRUE(first.IsValid());
+    EXPECT_EQ(first, second);
+    const uint32_t rowIndex = m_Registry.Find(first)->gpuMeshIndex;
+
+    m_Registry.ReleaseDerivedRow(first);
+    ASSERT_NE(m_Registry.Find(second), nullptr) << "one holder is left";
+    m_Registry.ReleaseDerivedRow(second);
+    EXPECT_EQ(m_Registry.Find(second), nullptr);
+    EXPECT_EQ(m_Scene->GetMeshes()[rowIndex].indexCount, 0u) << "the derived GPUScene row is cleared";
+    ASSERT_NE(m_Registry.Find(source), nullptr) << "the source keeps its geometry";
+
+    const auto held = m_Registry.AcquireDerivedRow(source, GroupedRow());
+    ASSERT_TRUE(held.IsValid());
+    EXPECT_TRUE(m_Registry.UnregisterSubmesh({guid, 0u}));
+    EXPECT_EQ(m_Registry.Find(held), nullptr) << "the source's unregistration frees its derived rows";
+    m_Registry.ReleaseDerivedRow(held);
+}
+
+// A source whose content changes in place re-uploads, and its derived row draws the new ranges with its own sphere.
+TEST_F(GPUMeshTableTest, AReUploadedSourceRefreshesItsDerivedRows)
+{
+    const MeshGPUKey key{GUID::Generate(), 0u};
+    const auto source = m_Registry.RegisterSubmesh(key, MakeTriangleMesh(7, false));
+    const auto derived = m_Registry.AcquireDerivedRow(source, GroupedRow());
+    ASSERT_TRUE(derived.IsValid());
+
+    const Mesh regenerated = MakeTriangleMesh(11, false);
+    ASSERT_EQ(m_Registry.RegisterSubmesh(key, regenerated), source);
+    const auto* sourceEntry = m_Registry.Find(source);
+    const auto* derivedEntry = m_Registry.Find(derived);
+    ASSERT_NE(derivedEntry, nullptr);
+    EXPECT_EQ(derivedEntry->indexSubAlloc.Offset, sourceEntry->indexSubAlloc.Offset);
+    EXPECT_EQ(derivedEntry->uploadSeq, sourceEntry->uploadSeq);
+    const GPUMesh& row = m_Scene->GetMeshes()[derivedEntry->gpuMeshIndex];
+    EXPECT_EQ(row.indexCount, static_cast<uint32_t>(regenerated.Indices.size()));
+    EXPECT_EQ(row.boundingRadius, GroupedRow().BoundingRadius);
+    EXPECT_EQ(row.farTerms, GroupedRow().FarTerms);
+}
+
+// A selection-mode change writes every row again; a derived row keeps its sphere and far terms through it.
+TEST_F(GPUMeshTableTest, ASelectionModeChangeKeepsADerivedRowsFarTerms)
+{
+    Mesh mesh = MakeTriangleMesh(9, false);
+    mesh.ExtraLODs.push_back({0u, 1u, 2u, 0u, 3u, 4u});
+    mesh.ExtraLODErrors = {0.02f};
+    mesh.ExtraLODSloppy = {0u};
+    const auto source = m_Registry.RegisterSubmesh({GUID::Generate(), 0u}, mesh);
+    const auto derived = m_Registry.AcquireDerivedRow(source, GroupedRow());
+    ASSERT_TRUE(derived.IsValid());
+    for (const LodSelectionMode mode : {LodSelectionMode::Coverage, LodSelectionMode::Off, LodSelectionMode::Sse})
+    {
+        ASSERT_GT(m_Registry.SetLodSelectionMode(mode), 0u);
+        const GPUMesh& row = m_Scene->GetMeshes()[m_Registry.Find(derived)->gpuMeshIndex];
+        EXPECT_EQ(row.farTerms, GroupedRow().FarTerms) << static_cast<int>(mode);
+        EXPECT_EQ(row.boundingRadius, GroupedRow().BoundingRadius) << static_cast<int>(mode);
+    }
+}
+
+// A device rebuild uploads every source again; a derived row takes its source's new upload and keeps its own
+// GPUScene row, sphere and far terms.
+TEST_F(GPUMeshTableTest, ADeviceRebuildGivesADerivedRowItsSourcesNewUpload)
+{
+    const MeshGPUKey key{GUID::Generate(), 0u};
+    const Mesh mesh = MakeTriangleMesh(7, false);
+    const auto source = m_Registry.RegisterSubmesh(key, mesh);
+    const auto derived = m_Registry.AcquireDerivedRow(source, GroupedRow());
+    ASSERT_TRUE(derived.IsValid());
+    const uint32_t derivedIndex = m_Registry.Find(derived)->gpuMeshIndex;
+
+    const MeshGPUReprovisionReport report = m_Registry.ReprovisionAfterDeviceRebuild(
+        [&mesh](const MeshGPUKey&) { return MeshGPUCpuSource{&mesh, MeshGPUSourceOrigin::Asset}; });
+    ASSERT_EQ(report.RestoredFromAsset, 1u) << "only the source uploads again";
+    const MeshGPUEntry* sourceEntry = m_Registry.Find(source);
+    const MeshGPUEntry* derivedEntry = m_Registry.Find(derived);
+    ASSERT_NE(derivedEntry, nullptr);
+    ASSERT_NE(sourceEntry->uploadSeq, 0u);
+    EXPECT_EQ(derivedEntry->uploadSeq, sourceEntry->uploadSeq) << "the derived row reads the old upload";
+    EXPECT_EQ(derivedEntry->coreSubAlloc.Offset, sourceEntry->coreSubAlloc.Offset);
+    EXPECT_EQ(derivedEntry->gpuMeshIndex, derivedIndex);
+    const GPUMesh& row = m_Scene->GetMeshes()[derivedIndex];
+    EXPECT_EQ(row.indexCount, static_cast<uint32_t>(mesh.Indices.size()));
+    EXPECT_EQ(row.farTerms, GroupedRow().FarTerms);
+}
+
+// A row with far terms fades to and from its far form with one level, so the scene warm builds its fade variant.
+TEST_F(GPUMeshTableTest, ADerivedRowWithFarTermsCarriesThem)
+{
+    const auto source = m_Registry.RegisterSubmesh({GUID::Generate(), 0u}, MakeTriangleMesh(7, false));
+    MeshGPURowOverride noTerms = GroupedRow();
+    noTerms.FarTerms = 0u;
+    const auto plain = m_Registry.AcquireDerivedRow(source, noTerms);
+    const auto grouped = m_Registry.AcquireDerivedRow(source, GroupedRow());
+    EXPECT_FALSE(m_Registry.CarriesFarTerms(source));
+    EXPECT_FALSE(m_Registry.CarriesFarTerms(plain));
+    EXPECT_TRUE(m_Registry.CarriesFarTerms(grouped));
+}
+
 // A chain with no SSE slot has nothing for the ceiling to clamp, so the tail
 // word stays zero — the scatter reads 0 as "no ceiling".
 TEST_F(GPUMeshTableTest, RowWithoutAnSseSlotCarriesNoScaleCeiling)
@@ -1123,6 +1310,9 @@ TEST_F(GPUMeshTableTest, UnregisterModelInvalidatesHandlesLiveComponentsStillHol
     EXPECT_EQ(m_Registry.Find(handles[0]), nullptr);
     EXPECT_EQ(m_Registry.Find(handles[1]), nullptr);
     EXPECT_TRUE(m_Registry.GetModelHandles(guid).empty());
+    // The model's keys go with it: a caller that registers when the key finds no handle registers again.
+    EXPECT_FALSE(m_Registry.FindHandle(MeshGPUKey{guid, 0u}).IsValid());
+    EXPECT_FALSE(m_Registry.FindHandle(MeshGPUKey{guid, 1u}).IsValid());
 
     // And re-registering the same GUID does NOT heal the old handles: the new
     // entries land on fresh slots, which is why the reload path must refresh in

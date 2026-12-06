@@ -3,7 +3,6 @@
 #include "UndoRedo/IEditorCommand.h"
 
 #include "Assets/AssetManager.h"
-#include "Assets/AssetRegistry.h"
 #include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include "Platform/Shell.h"
@@ -21,7 +20,7 @@ namespace GameEngine::Editor
 // Do/Redo copies each path into a staging directory for Undo, then moves the
 // original into the OS trash / Recycle Bin so nothing is permanently lost even
 // after this command leaves the undo stack. Undo restores from staging and
-// re-registers assets. Staging is removed when the command is destroyed.
+// announces each restored file as its own write. Staging is removed when the command is destroyed.
 class DeleteAssetPathsCommand final : public IEditorCommand
 {
 public:
@@ -85,6 +84,7 @@ private:
         return false;
     }
 
+    // True when the file is at `to`, also when the copy back could not clear `from`.
     static bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to)
     {
         std::error_code ec;
@@ -99,11 +99,8 @@ private:
         ec.clear();
         std::filesystem::remove_all(from, ec);
         if (ec)
-        {
             Logger::Log::Warning("DeleteAssetPathsCommand: restored copy at '{}' but failed to clear staging '{}': {}",
                                  to.string(), from.string(), ec.message());
-            return false;
-        }
         return true;
     }
 
@@ -126,49 +123,25 @@ private:
         return true;
     }
 
-    void UnregisterTree(const std::filesystem::path& root) const
+    // Each file at the original place is announced as this command's own write, also after
+    // a move that failed part way, so the watcher's report of the same files is not a second creation.
+    bool Restore(const Entry& entry) const
     {
         if (!m_Assets)
-            return;
-        auto& registry = m_Assets->GetRegistry();
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(root, ec))
-        {
-            (void)registry.TryUnregisterAssetByPath(root);
-            return;
-        }
-        if (!std::filesystem::is_directory(root, ec))
-            return;
-        for (std::filesystem::recursive_directory_iterator it(root, ec), end;
-             !ec && it != end; it.increment(ec))
-        {
-            if (it->is_regular_file(ec))
-                (void)registry.TryUnregisterAssetByPath(it->path());
-        }
-        (void)registry.TryUnregisterAssetByPath(root);
+            return MovePath(entry.Staged, entry.Original);
+        ExpectedAssetWrite write = m_Assets->ExpectWritesUnder(entry.Original);
+        const bool moved = MovePath(entry.Staged, entry.Original);
+        write.Report(entry.Original);
+        return moved;
     }
 
-    void RegisterTree(const std::filesystem::path& root) const
+    // A file that the removal left in place is still an asset: announce it again.
+    void ReannounceRemaining(const std::filesystem::path& original) const
     {
         if (!m_Assets)
             return;
-        auto& registry = m_Assets->GetRegistry();
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(root, ec))
-        {
-            try { (void)registry.RegisterAsset(root); } catch (...) {}
-            return;
-        }
-        if (!std::filesystem::is_directory(root, ec))
-            return;
-        for (std::filesystem::recursive_directory_iterator it(root, ec), end;
-             !ec && it != end; it.increment(ec))
-        {
-            if (it->is_regular_file(ec))
-            {
-                try { (void)registry.RegisterAsset(it->path()); } catch (...) {}
-            }
-        }
+        ExpectedAssetWrite write = m_Assets->ExpectWritesUnder(original);
+        write.Report(original);
     }
 
     void ApplyDelete()
@@ -201,14 +174,16 @@ private:
             // Stage a copy first so Undo still works after the original goes to trash.
             if (!CopyPath(original, staged))
                 continue;
-            UnregisterTree(original);
+            if (m_Assets)
+                m_Assets->UnregisterAssetPath(original);
             if (!RemoveOriginal(original))
             {
-                // Leave the staged copy so a later Undo attempt can still recover it
-                // if the original somehow remains; drop the staging entry otherwise.
+                // The command keeps no entry for a failed removal. The staged copy goes when the
+                // original remains, and what remains is announced again.
                 std::error_code removeEc;
                 if (std::filesystem::exists(original, removeEc))
                     std::filesystem::remove_all(staged, removeEc);
+                ReannounceRemaining(original);
                 continue;
             }
             m_Entries.push_back(Entry{original, staged});
@@ -222,7 +197,7 @@ private:
     {
         for (auto it = m_Entries.rbegin(); it != m_Entries.rend(); ++it)
         {
-            if (!MovePath(it->Staged, it->Original))
+            if (!Restore(*it))
             {
                 // The staging copy could not be moved back; the entry is
                 // dropped below, so the only remaining copy is the one in the
@@ -230,9 +205,7 @@ private:
                 Logger::Log::Error(
                     "Undo could not restore '{}' from staging; recover it from the OS trash",
                     it->Original.string());
-                continue;
             }
-            RegisterTree(it->Original);
         }
         m_Entries.clear();
         if (m_OnChanged)

@@ -1,10 +1,12 @@
 #pragma once
 
+#include "Types/FlatMap.h"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -97,7 +99,7 @@ class ScriptMenuRegistry
     uint64_t m_CurrentDomainId = 0;
     std::vector<ScriptToolbarMenuItem> m_ToolbarItems;
     std::vector<ScriptContextMenuItem> m_ContextItems;
-    std::unordered_map<uint32_t, std::pair<uint64_t, std::string>> m_CommandBindings;
+    FlatMap<uint32_t, std::pair<uint64_t, std::string>> m_CommandBindings;
     std::atomic<bool> m_ToolbarDirty{false};
     // Fingerprints of the last snapshot (used to avoid redundant toolbar rebuilds).
     // Initialize to an impossible sentinel so the first snapshot always applies.

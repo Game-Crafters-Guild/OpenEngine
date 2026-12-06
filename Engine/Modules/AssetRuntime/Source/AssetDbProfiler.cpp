@@ -37,7 +37,6 @@ const char* BucketName(Bucket b)
 {
     switch (b)
     {
-    case Bucket::StageFileIO: return "stage.FileIO";
     case Bucket::StageProcessing: return "stage.Processing";
     case Bucket::StageRegistration: return "stage.Registration";
     case Bucket::LockLoadedAssetsMain: return "lock.LoadedAssets.main";

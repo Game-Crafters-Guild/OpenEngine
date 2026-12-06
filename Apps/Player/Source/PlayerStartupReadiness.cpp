@@ -1,5 +1,8 @@
 #include "PlayerStartupReadiness.h"
 
+#include "ECS/Entity.h"
+#include "ECS/SimulationClock.h"
+#include "Engine/Loading/SceneLoadInstantiated.h"
 #include "Engine/Loading/SceneLoadRequest.h"
 
 #include <utility>
@@ -10,7 +13,15 @@ namespace GameEngine
 SceneLoadRequest MakeStartupSceneLoadRequest(std::filesystem::path scene,
                                              std::function<void(SceneLoadInstantiated&)> onInstantiated)
 {
-    return {.Scene = std::move(scene), .OnInstantiated = std::move(onInstantiated), .PauseWorldDrawing = true};
+    // The instantiate runs at a frame boundary. There, Reset keeps only the part of the last frame
+    // that is less than a step, so a fixed frame rate gives the same steps from here in every run.
+    auto startClockThenNotify = [onInstantiated = std::move(onInstantiated)](SceneLoadInstantiated& instantiated)
+    {
+        instantiated.World().GetSimulationClock().Reset();
+        if (onInstantiated)
+            onInstantiated(instantiated);
+    };
+    return {.Scene = std::move(scene), .OnInstantiated = std::move(startClockThenNotify), .PauseWorldDrawing = true};
 }
 
 void PlayerStartupReadiness::Begin()

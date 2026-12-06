@@ -18,6 +18,8 @@
 #include "Graph/GraphPortedNode.h"
 #include "Mathematics/Rect.h"
 #include "Mathematics/Vector2.h"
+#include "Types/FlatSet.h"
+#include "Types/Fnv1a.h"
 #include "Types/StringId.h"
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
@@ -33,10 +35,10 @@
 #include "Input/KeyCodes.h"
 #include "Types/StringUtils.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <format>
 #include <functional>
 #include <limits>
@@ -66,7 +68,7 @@ std::string g_NodeHeaderAlignment = "left";
 bool g_NodeHeaderAlignmentLoaded = false;
 std::string g_SelectedNodeWireEmphasis = "glow";
 bool g_SelectedNodeWireEmphasisLoaded = false;
-std::unordered_set<GraphCanvas*> g_LiveGraphCanvases;
+FlatSet<GraphCanvas*> g_LiveGraphCanvases;
 
 void LoadNodeDropShadowStyleIfNeeded()
 {
@@ -744,7 +746,7 @@ void ComputeConnectionBezierControls(float sx0, float sy0, float sx1, float sy1,
 GraphCanvas::GraphCanvas(Graph::Model* model)
     : m_Model(model)
 {
-    g_LiveGraphCanvases.insert(this);
+    g_LiveGraphCanvases.Insert(this);
     if (m_Model)
     {
         m_PanX = m_Model->Viewport.PanX;
@@ -762,7 +764,7 @@ GraphCanvas::GraphCanvas(Graph::Model* model)
 
 GraphCanvas::~GraphCanvas()
 {
-    g_LiveGraphCanvases.erase(this);
+    g_LiveGraphCanvases.Erase(this);
     UnregisterEventHandlers();
 }
 
@@ -1199,7 +1201,7 @@ void GraphCanvas::RebuildNodeWidgets()
         ~SyncGuard() { Flag = false; }
     } syncGuard(m_SyncingModelNodes);
 
-    std::unordered_set<std::string> liveIds;
+    FastHashSet<std::string, StringHash, std::equal_to<>> liveIds;
     bool anyChanged = false;
     if (m_Model)
     {
@@ -1314,21 +1316,6 @@ void GraphCanvas::NotifyGraphChanged()
         m_OnGraphChanged();
 }
 
-void GraphCanvas::RebindNodes(const std::unordered_set<std::string>& nodeIds)
-{
-    if (!m_Model || nodeIds.empty())
-        return;
-    bool anyChanged = false;
-    for (const std::string& id : nodeIds)
-    {
-        const Graph::Node* node = m_Model->FindNode(id);
-        if (node && BindLiveNode(*node))
-            anyChanged = true;
-    }
-    if (anyChanged)
-        MarkDirty(VisualDirty);
-}
-
 void GraphCanvas::RebindVisibleNodes()
 {
     if (!m_Model || !m_NodePool)
@@ -1441,22 +1428,15 @@ void GraphCanvas::DeleteSelectedNodes()
     if (!m_Model || m_SelectedNodeIds.empty())
         return;
 
-    const std::unordered_set<std::string> toRemove = m_SelectedNodeIds;
+    const FastHashSet<std::string, StringHash, std::equal_to<>> toRemove(m_SelectedNodeIds.begin(),
+                                                                        m_SelectedNodeIds.end());
     m_PendingHiddenNodeIds.insert(toRemove.begin(), toRemove.end());
     HideSelectedNodeWidgets();
-    std::unordered_set<std::string> neighbors;
-    for (const Graph::Edge& link : m_Model->Links)
-    {
-        if (toRemove.count(link.SourceNodeId) != 0 && toRemove.count(link.TargetNodeId) == 0)
-            neighbors.insert(link.TargetNodeId);
-        else if (toRemove.count(link.TargetNodeId) != 0 && toRemove.count(link.SourceNodeId) == 0)
-            neighbors.insert(link.SourceNodeId);
-    }
     MarkDirty(VisualDirty);
 
-    DeferModelMutation([this, toRemove, neighbors = std::move(neighbors)]()
+    DeferModelMutation([this, toRemove]()
     {
-        auto doDelete = [this, toRemove, neighbors]()
+        auto doDelete = [this, toRemove]()
         {
             auto& nodes = m_Model->Nodes;
             auto& links = m_Model->Links;
@@ -1476,7 +1456,6 @@ void GraphCanvas::DeleteSelectedNodes()
                 if (m_OnLinkSelected)
                     m_OnLinkSelected({});
             }
-            RebindNodes(neighbors);
             MarkDirty(VisualDirty);
             NotifyGraphChanged();
             if (m_OnSelectionChanged)
@@ -1573,9 +1552,9 @@ void GraphCanvas::AddRuntimeTransitionPulses(const std::vector<std::string>& lin
     {
         if (linkId.empty())
             continue;
-        if (m_RuntimeTransitionPulses.find(linkId) != m_RuntimeTransitionPulses.end())
+        if (m_RuntimeTransitionPulses.Contains(linkId))
             continue;
-        RuntimeTransitionPulse& pulse = m_RuntimeTransitionPulses[linkId];
+        RuntimeTransitionPulse& pulse = m_RuntimeTransitionPulses.GetOrInsert(linkId);
         pulse.Phase = 0.0f;
         pulse.Strength = 1.0f;
         added = true;
@@ -1586,26 +1565,27 @@ void GraphCanvas::AddRuntimeTransitionPulses(const std::vector<std::string>& lin
 
 void GraphCanvas::TickRuntimeTransitionAnimation(float deltaSeconds)
 {
-    if (m_RuntimeTransitionPulses.empty())
+    if (m_RuntimeTransitionPulses.Empty())
         return;
 
+    constexpr float kPulsePhaseCyclesPerSecond = 1.35f;
+    constexpr float kPulseFadePerSecond = 0.85f;
     const float dt = std::max(0.0f, deltaSeconds);
-    for (auto it = m_RuntimeTransitionPulses.begin(); it != m_RuntimeTransitionPulses.end();)
+    for (auto& entry : m_RuntimeTransitionPulses)
     {
-        it->second.Phase = std::fmod(it->second.Phase + dt * 1.35f, 1.0f);
-        it->second.Strength -= dt * 0.85f;
-        if (it->second.Strength <= 0.0f)
-            it = m_RuntimeTransitionPulses.erase(it);
-        else
-            ++it;
+        RuntimeTransitionPulse& pulse = entry.second;
+        pulse.Phase = std::fmod(pulse.Phase + dt * kPulsePhaseCyclesPerSecond, 1.0f);
+        pulse.Strength -= dt * kPulseFadePerSecond;
     }
+    m_RuntimeTransitionPulses.EraseIf([](const std::string&, const RuntimeTransitionPulse& pulse)
+                                      { return pulse.Strength <= 0.0f; });
     MarkDirty(VisualDirty);
 }
 
 void GraphCanvas::ClearRuntimeVisualization()
 {
     m_RuntimeActiveNodeIds.clear();
-    m_RuntimeTransitionPulses.clear();
+    m_RuntimeTransitionPulses.Clear();
     ApplyNodeVisualStates();
     MarkDirty(VisualDirty);
 }
@@ -1623,18 +1603,6 @@ void GraphCanvas::SetSelectedNodeId(const std::string& id)
     m_SelectedNodeIds.clear();
     if (!id.empty())
         m_SelectedNodeIds.insert(id);
-    if (clearedLink)
-        m_SelectedLinkId.clear();
-    ApplyNodeVisualStates();
-    MarkDirty(VisualDirty);
-    if (clearedLink && m_OnLinkSelected)
-        m_OnLinkSelected({});
-}
-
-void GraphCanvas::SetSelectedNodeIds(const std::unordered_set<std::string>& ids)
-{
-    const bool clearedLink = !ids.empty() && !m_SelectedLinkId.empty();
-    m_SelectedNodeIds = ids;
     if (clearedLink)
         m_SelectedLinkId.clear();
     ApplyNodeVisualStates();
@@ -1676,7 +1644,7 @@ void GraphCanvas::ReconcileStateWithModel()
         m_HoveredPortId.clear();
         SetTooltip({});
         m_RuntimeActiveNodeIds.clear();
-        m_RuntimeTransitionPulses.clear();
+        m_RuntimeTransitionPulses.Clear();
         m_ConnectionSourceNodeId.clear();
         m_ConnectionSourcePortId.clear();
         m_ConnectionTargetNodeId.clear();
@@ -1691,7 +1659,7 @@ void GraphCanvas::ReconcileStateWithModel()
         MarkDirty(VisualDirty);
         return;
     }
-    std::unordered_set<std::string> validNodeIds;
+    FastHashSet<std::string, StringHash, std::equal_to<>> validNodeIds;
     for (const auto& n : m_Model->Nodes)
         validNodeIds.insert(n.Id);
     if (!m_PendingNodeDragId.empty() && validNodeIds.count(m_PendingNodeDragId) == 0)
@@ -1699,7 +1667,7 @@ void GraphCanvas::ReconcileStateWithModel()
         m_PendingNodeDragId.clear();
         m_PendingNodeDoubleClick = false;
     }
-    std::unordered_set<std::string> validLinkIds;
+    FastHashSet<std::string, StringHash, std::equal_to<>> validLinkIds;
     for (const auto& l : m_Model->Links)
         validLinkIds.insert(l.Id);
 
@@ -1728,13 +1696,8 @@ void GraphCanvas::ReconcileStateWithModel()
         m_HoveredLinkId.clear();
     if (!m_SelectedLinkId.empty() && validLinkIds.count(m_SelectedLinkId) == 0)
         SetSelectedLinkId({});
-    for (auto it = m_RuntimeTransitionPulses.begin(); it != m_RuntimeTransitionPulses.end();)
-    {
-        if (validLinkIds.count(it->first) == 0)
-            it = m_RuntimeTransitionPulses.erase(it);
-        else
-            ++it;
-    }
+    m_RuntimeTransitionPulses.EraseIf([&validLinkIds](const std::string& linkId, const RuntimeTransitionPulse&)
+                                      { return validLinkIds.count(linkId) == 0; });
     if (!m_HoveredNodeId.empty() && validNodeIds.count(m_HoveredNodeId) == 0)
     {
         m_HoveredNodeId.clear();
@@ -1781,17 +1744,6 @@ void GraphCanvas::ReconcileStateWithModel()
     }
     RebuildNodeWidgets();
     MarkDirty(VisualDirty);
-}
-
-bool GraphCanvas::WouldNodeOverlapAny(const Graph::Node& node, float x, float y,
-                                            const std::unordered_set<std::string>& ignoreNodeIds) const
-{
-    if (!m_Model)
-        return false;
-    const auto getWidth = [](const Graph::Node& n) { return GetNodeWidth(n); };
-    const auto getHeight = [this](const Graph::Node& n) { return GetNodeRectHeight(n); };
-    return GraphNodeOverlap::WouldOverlapAny(*m_Model, node, Mathematics::Vector2(x, y),
-                                             ignoreNodeIds, getWidth, getHeight);
 }
 
 void GraphCanvas::FindNearestNonOverlappingPosition(const Graph::Node& node, float desiredX, float desiredY,
@@ -2673,42 +2625,22 @@ uint64_t RouteKey(const Graph::Model& model, const std::vector<NodeBody>& bodies
                   const std::function<bool(const Graph::Edge&)>& hidden, float canvasX,
                   float canvasY, float panX, float panY, float zoom)
 {
-    uint64_t hash = 1469598103934665603ull;
-    auto mix = [&hash](uint64_t value)
-    {
-        hash ^= value;
-        hash *= 1099511628211ull;
-    };
-    auto mixFloat = [&mix](float value)
-    {
-        uint32_t bits = 0;
-        std::memcpy(&bits, &value, sizeof(bits));
-        mix(bits);
-    };
-    auto mixText = [&mix](const std::string& text) { mix(std::hash<std::string>{}(text)); };
-
-    mixFloat(canvasX);
-    mixFloat(canvasY);
-    mixFloat(panX);
-    mixFloat(panY);
-    mixFloat(zoom);
-    mixText(reroutingLinkId);
+    uint64_t hash = Hashing::kFnv1a64OffsetBasis;
+    for (const float value : {canvasX, canvasY, panX, panY, zoom})
+        hash = Hashing::HashCombine(hash, std::bit_cast<uint32_t>(value));
+    hash = Hashing::HashCombine(hash, Hashing::Fnv1a64(reroutingLinkId));
     for (const NodeBody& body : bodies)
     {
-        mixText(*body.Id);
-        mixFloat(body.Box.X);
-        mixFloat(body.Box.Y);
-        mixFloat(body.Box.Width);
-        mixFloat(body.Box.Height);
+        hash = Hashing::HashCombine(hash, Hashing::Fnv1a64(*body.Id));
+        for (const float value : {body.Box.X, body.Box.Y, body.Box.Width, body.Box.Height})
+            hash = Hashing::HashCombine(hash, std::bit_cast<uint32_t>(value));
     }
     for (const Graph::Edge& link : model.Links)
     {
-        mixText(link.Id);
-        mixText(link.SourceNodeId);
-        mixText(link.SourcePortId);
-        mixText(link.TargetNodeId);
-        mixText(link.TargetPortId);
-        mix(hidden(link) ? 1u : 0u);
+        for (const std::string* text : {&link.Id, &link.SourceNodeId, &link.SourcePortId,
+                                        &link.TargetNodeId, &link.TargetPortId})
+            hash = Hashing::HashCombine(hash, Hashing::Fnv1a64(*text));
+        hash = Hashing::HashCombine(hash, hidden(link) ? 1u : 0u);
     }
     return hash;
 }
@@ -4775,11 +4707,11 @@ void GraphCanvas::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
             const Graph::Port* srcPort = FindPort(*srcNode, link.SourcePortId);
             bool hovered = (link.Id == m_HoveredLinkId);
             const bool selected = (link.Id == m_SelectedLinkId);
-            auto pulseIt = m_RuntimeTransitionPulses.find(link.Id);
-            const bool runtimeActive = pulseIt != m_RuntimeTransitionPulses.end();
+            const RuntimeTransitionPulse* pulse = m_RuntimeTransitionPulses.Find(link.Id);
+            const bool runtimeActive = pulse != nullptr;
             float thick = (hovered || selected) ? kLineThickness * 1.4f : kLineThickness;
             if (runtimeActive)
-                thick = std::max(thick, kLineThickness * (1.25f + 0.45f * pulseIt->second.Strength));
+                thick = std::max(thick, kLineThickness * (1.25f + 0.45f * pulse->Strength));
             uint32_t col = portColorPacked(srcPort);
             if (selected)
                 col = selectedColor;
@@ -4814,15 +4746,15 @@ void GraphCanvas::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
             if (runtimeActive)
             {
                 if (m_UseStraightLines)
-                    (void)pointOnPolyline(routes[li].Points, pulseIt->second.Phase, pulseX, pulseY);
+                    (void)pointOnPolyline(routes[li].Points, pulse->Phase, pulseX, pulseY);
                 else
                     pointOnBezier(segSx0[li], segSy0[li], segSx1[li], segSy1[li],
-                                  pulseIt->second.Phase, pulseX, pulseY);
+                                  pulse->Phase, pulseX, pulseY);
             }
 
             if (runtimeActive)
             {
-                const float pulseRadius = (3.0f + 3.0f * pulseIt->second.Strength) * m_Zoom;
+                const float pulseRadius = (3.0f + 3.0f * pulse->Strength) * m_Zoom;
                 emitRectRounded(pulseX - pulseRadius, pulseY - pulseRadius,
                                 pulseRadius * 2.0f, pulseRadius * 2.0f,
                                 PackFromARGB(0xFFFFD37Au), pulseRadius);

@@ -12,7 +12,9 @@ class SceneLoadInstantiated;
 struct SceneLoadRequest;
 
 /// The request for the Player's load of the game's startup scene. The load pauses world drawing until
-/// the scene is ready to show, so the world first draws when the startup scene is ready.
+/// the scene is ready to show, so the world first draws when the startup scene is ready. When the scene is
+/// instantiated, the world's simulation clock starts again at tick 0, before `onInstantiated` and the
+/// user systems' OnStart: the first simulation step that sees the scene is tick 1.
 SceneLoadRequest MakeStartupSceneLoadRequest(std::filesystem::path scene,
                                              std::function<void(SceneLoadInstantiated&)> onInstantiated);
 

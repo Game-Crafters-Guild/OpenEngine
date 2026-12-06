@@ -22,12 +22,13 @@ layout(std140, set = 0, binding = 5) uniform ShadowData
     vec4 shadowParams;
 };
 layout(set = 0, binding = 6) uniform sampler2DArrayShadow shadowMap;
-layout(set = 0, binding = 7) uniform samplerCube irradianceCube;
-// Prefix of the engine EnvData block; the complete buffer is bound unchanged.
-layout(std140, set = 0, binding = 8) uniform EnvData
-{
-    float iblIntensity;
-};
+layout(set = 0, binding = 7) uniform samplerCube ge_irradianceCube;
+#define GE_ENV_DATA_BINDING 8
+// One program for every world: the spray reads the sky light of a flat planet and of a sphere.
+#define GE_SKY_LIGHT_SPHERE
+#define GE_SKY_LIGHT_FLAT_HEIGHT
+#include "Includes/env_data_ubo.glsl"
+#include "Includes/sky_light.glsl"
 #include "Ocean/ocean_sun_shadow.glsl"
 
 // Light a droplet scatters toward the camera: the sun where the shadow map
@@ -38,8 +39,8 @@ vec3 SprayRadiance(vec3 world)
     float sun = (resourceFlags.w & GE_OCEAN_SPRAY_SUN_SHADOWS) != 0u ? OceanSunVisibility(world) : 1.0;
     vec3 ambient = OceanSkyAmbient();
     if ((resourceFlags.w & GE_OCEAN_SPRAY_IBL) != 0u)
-        ambient = OceanBlendIblAmbient(ambient, textureLod(irradianceCube, vec3(0.0, 1.0, 0.0), 0.0).rgb,
-                                       iblIntensity);
+        ambient = WaterBlendIblAmbient(ambient, GE_SkyLightIrradiance(GE_SkyLightAt(world), vec3(0.0, 1.0, 0.0), 0.0),
+                                       Env.iblIntensity);
     return lightColor.rgb * sun + ambient;
 }
 float GustNoise(vec3 p)
@@ -107,7 +108,6 @@ void main()
         p.look = vec4(0);
         p.radiance = vec4(0);
     }
-    p.positionAge.xyz -= shift.xyz;
     float dt = windTime.w;
     bool alive = p.velocityLife.w > 0 && p.positionAge.w < p.velocityLife.w;
     if (alive)

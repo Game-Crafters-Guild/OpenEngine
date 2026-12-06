@@ -18,7 +18,7 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/ShaderGraph/SgPropertyBinding.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Graph/MaterialGraphCompiler.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
@@ -181,6 +181,16 @@ static void ScanMaterialsReferencingGraph(AssetManager& assets,
 
         onMatch(materialGuid);
     }
+}
+
+// Logs that a shader graph save leaves the file of `material` as it is. The material does not load,
+// so its document is not what the file holds, and writing the document would delete what the load refused.
+static void LogMaterialNotSynced(const MaterialAsset& material)
+{
+    const std::vector<std::string>& errors = material.GetErrors();
+    Logger::Log::Warning("Material: the shader graph's values are not written into '{}', because the file does not "
+                         "load ({}). Fix the file, then save the graph again.",
+                         material.GetPath().generic_string(), errors.empty() ? std::string("no reason given") : errors.front());
 }
 } // namespace
 
@@ -552,6 +562,11 @@ std::vector<GUID> MaterialCompiler::SyncMaterialDocumentsFromShaderGraph(
                                       MaterialAsset* matAsset = TryLoadMaterialAsset(materialGuid);
                                       if (!matAsset)
                                           return;
+                                      if (matAsset->GetState() != AssetState::Loaded)
+                                      {
+                                          LogMaterialNotSynced(*matAsset);
+                                          return;
+                                      }
 
                                       MaterialDocument doc = matAsset->GetDocument();
                                       if (propertiesOverride)

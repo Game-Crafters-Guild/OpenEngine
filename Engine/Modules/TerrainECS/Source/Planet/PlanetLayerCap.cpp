@@ -4,6 +4,7 @@
 
 #include "CBTTerrain/CBTPlanetShading.h"
 #include "CBTTerrain/CBTSphereFaceMap.h"
+#include "Mathematics/Vector3F64.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,11 +24,12 @@ constexpr float32 kCornerInset = 1e-6f;
 constexpr uint32 kMarginShare = 64;
 constexpr uint32 kMarginSamples = 2;
 
-Mathematics::Vector3 FaceUVDirection(uint32 face, float32 u, float32 v)
+// The direction of face UV (u, v) as the classifier computes it in 32 bits, widened exactly.
+Mathematics::Vector3F64 FaceUVDirection(uint32 face, float32 u, float32 v)
 {
     Mathematics::Vector3 direction;
     CBTTerrain::FaceUVToWorldDir(face, u, v, direction.x, direction.y, direction.z);
-    return direction;
+    return Mathematics::Vector3F64(direction);
 }
 
 uint32 LowSample(float64 value, float64 margin)
@@ -137,7 +139,7 @@ void PlanetLayerCap::Directions(uint8 face, std::vector<Mathematics::Vector3>& o
     out.reserve(alongX.size() * alongZ.size());
     for (const float64 z : alongZ)
         for (const float64 x : alongX)
-            out.push_back(PageStreaming::GnomonicFaceDirection(face, x, z));
+            out.push_back(static_cast<Mathematics::Vector3>(PageStreaming::GnomonicFaceDirection(face, x, z)));
 }
 
 } // namespace GameEngine::TerrainECS

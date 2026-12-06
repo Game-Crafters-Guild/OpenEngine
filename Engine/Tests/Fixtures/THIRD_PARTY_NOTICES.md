@@ -1,5 +1,37 @@
 # Third-party notices
 
+## Fox
+
+[Fox](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/2bac6f8c57bf471df0d2a1e8a8ec023c7801dddf/Models/Fox), Khronos revision `2bac6f8c57bf471df0d2a1e8a8ec023c7801dddf`, in `HandleFrameBench/Assets/Models/Fox`. Model © 2014 PixelMannen; rigging and animation © 2014 tomkranis; glTF conversion © 2017 @AsoboStudio and @scurest. [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) (model); [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (rigging, animation and conversion). The committed GLB is unchanged.
+
+## Crest ocean textures
+
+[Crest](https://github.com/wave-harmonic/crest/tree/db0658ff0b2e93e4a9e28cc2867509658b0ecc00), tag `4.23.0`, commit `db0658ff0b2e93e4a9e28cc2867509658b0ecc00`: `Foam2.png` and `WaveNormals.png`, unchanged, as `crest_foam.png` and `crest_wave_normals.png` in `HandleFrameBench/Assets/Materials/Ocean`. The license text is beside them in `LICENSE`.
+
+```
+MIT License
+
+Copyright (c) 2019 Wave Harmonic and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Lantern geometry
 
 [Lantern](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/2bac6f8c57bf471df0d2a1e8a8ec023c7801dddf/Models/Lantern), Frank Galligan; sbtron / Microsoft. One primitive extracted from the harness model; geometry attributes preserved, material reduced to a placeholder normal image. Licensed under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).

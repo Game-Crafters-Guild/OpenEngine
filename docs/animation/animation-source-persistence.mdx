@@ -48,7 +48,7 @@ Animator.clipSourceModelGuid = [path="..." guid="..."]
 Animator.clipSourceAnimationIndex = 0
 ```
 
-Emitted when the pair is present, or when it can be recovered from the resident clip's source path and index (`AnimationClip::GetSourcePath` / `GetSourceAnimationIndex`, recorded by the FBX, Blend, and glTF loaders) and the resolver identifies that path as a model producing the selected GUID.
+Emitted when the pair is present, or when it can be recovered from the resident clip's source model and index (`AnimationClip::GetSourceModel` / `GetSourceAnimationIndex`, set by the FBX, Blend, and glTF loaders) and `ResolveClipSourceModel` finds that model and it produces the selected GUID.
 
 :::
 
@@ -133,4 +133,4 @@ The `SkinnedMeshRenderer` inspector shows the rig source (model file), the rig o
 
 ## Retarget source: the animation’s own model
 
-`HumanoidRetargetSystem` resolves an embedded clip’s declared source model through the asset manager before sampling, building the CPU node, or publishing GPU rig data. The loaded model supplies the source `SkeletonStore` id. A pending, missing, wrong-type, or skeleton-less explicit source stays unresolved and never falls back to the target skeleton (that fallback seeded the shared GPU rig table with the wrong layout, so which actor evaluated first affected the others). Missing resident assets request the asynchronous load and retry on later updates without blocking the animation wave. Standalone `.anim` and procedural clips with an empty source path keep the in-memory contract and the intentional same-rig fallback. Each distinct explicit clip is memoized once per update in a small vector whose capacity is reused. A source that can never resolve is reported once per character and cleared when it resolves, while a load in flight stays quiet.
+`HumanoidRetargetSystem` resolves an embedded clip’s declared source model through the asset manager before sampling, building the CPU node, or publishing GPU rig data. The loaded model supplies the source `SkeletonStore` id. A pending, missing, wrong-type, or skeleton-less explicit source stays unresolved and never falls back to the target skeleton (that fallback seeded the shared GPU rig table with the wrong layout, so which actor evaluated first affected the others). Missing resident assets request the asynchronous load and retry on later updates without blocking the animation wave. Standalone `.anim` and procedural clips that name no source model keep the in-memory contract and the intentional same-rig fallback. Each distinct explicit clip is memoized once per update in a small vector whose capacity is reused. A source that can never resolve is reported once per character and cleared when it resolves, while a load in flight stays quiet.

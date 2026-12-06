@@ -1,6 +1,7 @@
 #include "DebugServer/InjectedInput.h"
 
 #include "Core/WindowInputRouter.h"
+#include "Input/InputSystem.h"
 #include "Platform/Window.h"
 #include "UI/UIManager.h"
 
@@ -55,6 +56,26 @@ void InjectMouseMove(const WindowInputRouterConfig& config, Platform::Window* wi
         ui->OnMouseMove(logicalX, logicalY);
     }
     WindowInputRouter::RouteMouseMove(ConfigTargeting(config, ui), window, logicalX * scale, logicalY * scale);
+}
+
+void InjectPointerPlacement(const WindowInputRouterConfig& config, Platform::Window* window, UIManager* ui,
+                            float logicalX, float logicalY)
+{
+    if (!ui || !IsInjectablePointerPosition(logicalX, logicalY))
+        return;
+
+    // A sink that hears a leave adds no delta for the next move. The leave goes only to the sinks that hear that
+    // move: none under a grab held elsewhere, only the locked sink under a pointer lock, else every sink.
+    if (config.getUi && !WindowInputRouter::PointerIsGrabbedElsewhere(config))
+    {
+        const WindowInputRouterConfig::PlaySurface play =
+            config.getPlaySurface ? config.getPlaySurface() : WindowInputRouterConfig::PlaySurface{};
+        if (!play.pointerLocked)
+            WindowInputRouter::RouteCursorEnter(ConfigTargeting(config, ui), /*entered=*/false);
+        else if (Input::IRawInputSink* locked = WindowInputRouter::LockedPointerSink(config, play))
+            locked->OnMouseLeave();
+    }
+    InjectMouseMove(config, window, ui, logicalX, logicalY);
 }
 
 void InjectMouseButton(const WindowInputRouterConfig& config, UIManager* ui, int button, bool pressed)

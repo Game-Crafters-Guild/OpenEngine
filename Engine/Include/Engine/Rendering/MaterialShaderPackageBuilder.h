@@ -38,6 +38,13 @@ public:
         Rendering::MaterialKeyword pipelineKeywords = Rendering::MaterialKeyword::None,
         Rendering::VertexAttributeFlags meshVertexFlags = Rendering::VertexAttributeFlags::None) const;
 
+    /** The content key of one variant's program of the prepared document, with each define of
+        `droppedDefines` left out (Rendering::ComputeMaterialProgramKey). Composes; compiles nothing.
+        False with the reason in `errors`, the preparation's errors when it failed. */
+    bool ComputeProgramKey(Rendering::MaterialKeyword pipelineKeywords, Rendering::VertexAttributeFlags meshVertexFlags,
+                           std::span<const std::string_view> droppedDefines, std::string& outKey,
+                           std::vector<std::string>& errors) const;
+
 private:
     MaterialDocument m_Document;
     std::filesystem::path m_MaterialPath;

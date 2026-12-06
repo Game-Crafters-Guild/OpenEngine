@@ -40,8 +40,8 @@ TEST_F(ECSCoreTest, BasicWorldAndEntityCreation) {
         // Create entity
         auto entity = world->Create();
         auto handle = entity.GetHandle();
-        EXPECT_GE(handle.index, 0);  // Index can start at 0
-        EXPECT_GT(handle.version, 0);
+        EXPECT_GE(handle.Index, 0);  // Index can start at 0
+        EXPECT_GT(handle.Version, 0);
 
         // Test component addition using public API (triggers auto-registration)
         Position testPos{10.0f, 20.0f, 30.0f};

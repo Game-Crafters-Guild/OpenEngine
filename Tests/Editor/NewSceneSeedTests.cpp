@@ -18,7 +18,7 @@
 #include "UI/Controls/Button.h"
 #include "UI/UIElement.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 #include "TestTempDir.h"
 
 #include <filesystem>
@@ -69,10 +69,10 @@ class NewSceneSeedTests : public ::testing::Test
             ASSERT_TRUE(engine.Initialize(config));
         }
         ASSERT_EQ(engine.GetRenderServices(), nullptr);
-        m_Device = CreateVulkanDeviceFast();
-        if (!m_Device)
+        Rendering::IDevice* device = SharedHeadlessDevice();
+        if (!device)
             GTEST_SKIP() << "No Vulkan device available";
-        ASSERT_TRUE(m_RenderServices.Initialize(m_Device.get()));
+        ASSERT_TRUE(m_RenderServices.Initialize(device));
         ASSERT_TRUE(engine.EnableRenderingLoop(&m_RenderServices));
         ASSERT_EQ(engine.GetRenderServices(), &m_RenderServices);
         std::filesystem::create_directories(m_Project.Path() / "Assets");
@@ -84,13 +84,10 @@ class NewSceneSeedTests : public ::testing::Test
         EngineCore::GetInstance().DisableRenderingLoop();
         m_World.Clear();
         m_RenderServices.Shutdown();
-        if (m_Device)
-            m_Device->Shutdown();
     }
 
     TestUtils::ScopedTempDir m_Project{TestUtils::MakeUniqueTempDirectory("ge_new_scene_seed")};
     ScopedEditorUserDataRoot m_UserData{m_Project.Path() / "UserData"};
-    std::unique_ptr<Rendering::IDevice> m_Device;
     Engine::Renderer::RenderServices m_RenderServices;
     ECS::World m_World;
     Editor::EditorChangeNotifications m_Notifications;

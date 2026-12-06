@@ -10,7 +10,9 @@
 #include "AssetCore/Asset.h"          // SharedPtr<Asset> in PendingGpuUpload
 #include "AssetCore/AssetRegistry.h" // AssetReference
 #include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/ScopedSubscription.h"
+#include "Types/StringId.h"
 #include "AssetCore/AssetReloadInvalidator.h"
 #include "Assets/AssetManager.h"     // AssetLoadHandle in m_TextureLoadHandles
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
@@ -18,6 +20,7 @@
 #include "Mathematics/WorldPosition.h"
 #include "Engine/Rendering/DrawCommandProducer.h"
 #include "Engine/Rendering/IRenderFeature.h"
+#include "Engine/Rendering/KeptViewNames.h"
 #include "Engine/Rendering/SceneColorGrab.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Engine/Rendering/AntiAliasing.h"
@@ -25,7 +28,7 @@
 #include "Engine/Rendering/DeformationMotionParams.h"
 #include "Engine/Rendering/DynamicResolutionController.h"
 #include "Engine/Rendering/LodCrossfadeLiveness.h" // LodCrossfadeLivenessState member
-#include "Engine/Rendering/LodProjectSettings.h"   // kDefaultCrossfadeDuration
+#include "Engine/Rendering/ViewLodPolicy.h"
 #include "Engine/Rendering/ViewRegistry.h"
 #include "Engine/Rendering/ViewTemporalHistory.h"
 #include "Rendering/Core/Device.h"
@@ -53,6 +56,7 @@
 #include "Engine/Rendering/DepthPassTypes.h"
 #include "Engine/Rendering/FeatureDeclareContext.h"
 #include "Engine/Rendering/PointShadowAtlasPlanner.h"
+#include "Engine/Rendering/ShadowCasterChanges.h"
 #include "Engine/Rendering/VolumetricFogTypes.h"
 #include "Engine/Rendering/AnimationComputePass.h"
 #include "Engine/Rendering/GPUAnimationDataStore.h"
@@ -210,12 +214,10 @@ struct ExtractedLight
     // Resolved to tan(halfAngle) at cascade build — see
     // CascadeFrameData::ShadowTanHalfAngle.
     float shadowAngularDiameter{0.53f};
-    // Stable per-light id (ECS entity id). Deterministic tie-break for the
-    // contribution sort so equal-contribution lights keep a frame-stable order
-    // independent of ECS iteration order.
-    uint32 SortId{0};
-    // Fills the last 4 bytes of the 8-byte alignment, so the struct has no padding.
-    uint32 LayoutPad{0};
+    // Stable per-light id: the light entity's Bits(), so a new light in a slot that the world uses
+    // again has another id. Deterministic tie-break for the contribution sort so equal-contribution
+    // lights keep a frame-stable order independent of ECS iteration order.
+    uint64 SortId{0};
 };
 
 // The engine shades up to kMaxDirectionalLights directionals per world, but
@@ -249,6 +251,10 @@ const ExtractedLight* SelectLitPrimaryDirectional(std::span<const ExtractedLight
 // cascades exist for the primary only; a secondary never darkens anything).
 inline constexpr uint32 kMaxDirectionalLights = 4;
 inline constexpr uint32 kMaxSecondaryDirectionals = kMaxDirectionalLights - 1;
+
+// Clustered local-light capacity (point, spot, area) per view LightBuffer.
+// Strongest lights pack first after FinalizeWorldLights; lights past this limit are dropped.
+inline constexpr uint32 kMaxClusteredLights = 1024;
 
 // GPU layout matching the composed adapters' LightUBO (set 0, binding 6 — see
 // adapter_forward.glsl / adapter_vertex.glsl). std140: every field is a vec4
@@ -352,6 +358,8 @@ class RenderServices
     // m_CullingScheduledThisFrame, the feature map, the per-world build
     // counters) at its ~7 spine sites — glue by nature, documented (§0a-A1).
     friend class FrameOrchestrator;
+    // Tests read the kept world pass names (Tests/RenderServicesTestAccess.h).
+    friend struct RenderServicesTestAccess;
 
   public:
     RenderServices();
@@ -465,32 +473,44 @@ class RenderServices
     // preview/thumbnail world (which always runs the full lane) cannot invalidate the
     // main world's cache.
     //
-    // L1b caster-proximity keying: alongside the bump, the caller supplies the
-    // world-space spheres (old ∪ new bounds) of the specific casters that changed —
-    // when it can attribute them (fast-path moved-instance patches, always-refresh
-    // subset re-prepares). EnsurePointShadowAssignment forwards the set to the
-    // per-view atlas planner, which dirties only the point lights whose influence
-    // sphere a changed caster intersects. Scope Unbounded (full-lane frame,
-    // bone-palette pose change, sphere-list overflow) affects every light, and so
-    // does VertexDeformation (material vertex motion, no spheres). Directional
-    // cascades also use the bounds to retain unaffected layers, and defer a
-    // VertexDeformation advance through the motion budget; the RT mask
-    // continues to consume the scalar version.
+    // L1b: each writer of GPU scene rows names the world-space spheres (old and new
+    // bounds) of the casters it changed; a point light refreshes when one meets its
+    // range, and a cascade keeps the layers no sphere touches.
+    //
+    // All changes of one frame share one advance (ShadowCasterChanges).
+    /// One direct writer at a time, in the order the schedule declares; a system that posts
+    /// beside other systems posts through CreateShadowCasterChangeStage instead.
     void NotifyShadowCasterContentChanged(
         uint64 worldId, std::span<const ShadowCasterChangeSphere> changedCasterSpheres,
-        ShadowCasterChangeScope scope);
-    uint64_t ShadowCasterContentVersion(uint64 worldId) const
+        ShadowCasterChangeScope scope)
     {
-        const ShadowCasterChanges* changes = m_ShadowCasterChanges.Find(worldId);
-        return changes ? changes->Version : 0u;
+        m_ShadowCasterChanges.Add(worldId, changedCasterSpheres, scope);
+    }
+    // The extraction names the casters of this frame's skin pose change: an open,
+    // unread advance with an unnamed pose takes `posedCasterSpheres` in its place.
+    // Otherwise this does nothing.
+    void AttributeSkinPoseChange(uint64 worldId,
+                                 std::span<const ShadowCasterChangeSphere> posedCasterSpheres)
+    {
+        m_ShadowCasterChanges.AttributeSkinPoseChange(worldId, posedCasterSpheres);
+    }
+    /// A stage for a system that posts beside others; the batch-key build joins every stage in
+    /// creation order. Create it outside the wave. When the producer drops the returned handle,
+    /// the stage leaves at the next join and a change still staged in it is dropped.
+    std::shared_ptr<ShadowCasterChangeStage> CreateShadowCasterChangeStage()
+    {
+        return m_ShadowCasterChanges.CreateStage();
+    }
+    // Reading the version ends the world's open advance: a later change starts a new one.
+    uint64_t ReadShadowCasterContentVersion(uint64 worldId) const
+    {
+        return m_ShadowCasterChanges.ReadVersion(worldId);
     }
 
-    ShadowCasterChangeSet GetShadowCasterChanges(uint64 worldId) const
+    // Reading the changes ends the world's open advance: a later change starts a new one.
+    ShadowCasterChangeSet ReadShadowCasterChanges(uint64 worldId) const
     {
-        const ShadowCasterChanges* changes = m_ShadowCasterChanges.Find(worldId);
-        if (!changes)
-            return {};
-        return {changes->Version, changes->Spheres, changes->Scope};
+        return m_ShadowCasterChanges.ReadChanges(worldId);
     }
 
     // Idle-recompute-elision content signal (lever #2): the ANY-renderable
@@ -502,11 +522,11 @@ class RenderServices
     // occlusion, DepthMinMax, ClusteredLightCull, SDSM DepthReduce) must observe
     // even though no instance data moved. Camera motion never bumps it (per-view
     // camera bytes are a separate key term at each elision gate).
-    void NotifyRenderContentChanged(uint64 worldId) { ++m_RenderContentVersions[worldId]; }
+    void NotifyRenderContentChanged(uint64 worldId) { ++m_RenderContentVersions.GetOrInsert(worldId); }
     uint64_t RenderContentVersion(uint64 worldId) const
     {
-        const auto it = m_RenderContentVersions.find(worldId);
-        return it != m_RenderContentVersions.end() ? it->second : 0u;
+        const uint64_t* const version = m_RenderContentVersions.Find(worldId);
+        return version ? *version : 0u;
     }
     // Idle-recompute-elision skeletal-animation signal: called by
     // AnimationSystem (exact-input palette set delta) and
@@ -522,27 +542,23 @@ class RenderServices
     // schedule), so the signal is same-frame.
     //
     // A re-posed palette also changes what the caster rasterizes into every
-    // shadow map, so the same signal bumps the world's shadow-caster content
+    // shadow map, so the same signal advances the world's shadow-caster content
     // version. Without it the shadow caches (CascadeShadowCache and the point/
     // spot PointShadowAtlasPlanner, both keyed on that version) see every input
     // byte-identical for a character animating in place and retain the layer
     // rendered at an older pose — the mesh animates while its shadow holds
-    // still. Unbounded: the extraction lane carries no per-caster signal for
-    // pose-only change, so proximity keying cannot name which casters moved.
-    void NotifySkinPaletteContentChanged(uint64 worldId)
-    {
-        m_SkinPaletteContentChanged = true;
-        NotifyShadowCasterContentChanged(
-            worldId, std::span<const ShadowCasterChangeSphere>{},
-            ShadowCasterChangeScope::Unbounded);
-    }
+    // still. The change names no caster, so it is unbounded until the
+    // extraction names the posed casters (AttributeSkinPoseChange).
+    /// One direct writer at a time, in the order the schedule declares; a system that posts
+    /// beside other systems posts through CreateShadowCasterChangeStage instead.
+    void NotifySkinPaletteContentChanged(uint64 worldId);
     // Per-world light-list version: FinalizeWorldLights bumps it whenever the
     // finalized (sorted) list's bytes differ from the previous frame's. Exact
     // memcmp — the light signal the cluster/culling elision gates key on.
     uint64_t WorldLightListVersion(uint64 worldId) const
     {
-        const auto it = m_WorldLightVersions.find(worldId);
-        return it != m_WorldLightVersions.end() ? it->second : 0u;
+        const uint64_t* const version = m_WorldLightVersions.Find(worldId);
+        return version ? *version : 0u;
     }
     // Per-frame reset of one world's submitted lights — the unit a frame
     // boundary applies to every world at once (BeginWorldFrame's bulk clear).
@@ -550,9 +566,8 @@ class RenderServices
     // FinalizeWorldLights without the frame spine.
     void ResetWorldLights(uint64 worldId)
     {
-        const auto it = m_WorldLights.find(worldId);
-        if (it != m_WorldLights.end())
-            it->second.clear();
+        if (std::vector<ExtractedLight>* const lights = m_WorldLights.Find(worldId))
+            lights->clear();
     }
 
     // Per-frame idle-recompute-elision state, refreshed once per app frame by
@@ -581,19 +596,12 @@ class RenderServices
     // resulting drawCmd/count buffers via vkCmdDrawIndexedIndirectCount.
     Rendering::GPUDrawStreamBuilder* GetDrawStreamBuilder() { return m_DrawStreamBuilder.get(); }
 
-    // Global runtime LOD selection controls for the GPU-driven draw path. LOD
-    // index ranges are baked per-mesh (MeshLODGenerator); these tune selection.
-    // bias is a log2 offset (positive keeps more detail); forceLevel ==
-    // 0xFFFFFFFF auto-selects by screen coverage, otherwise pins that level.
-    void SetLODGlobalBias(float biasLog2) { m_LODGlobalBias = biasLog2; }
-    float GetLODGlobalBias() const { return m_LODGlobalBias; }
-    // Extra log2 bias applied only to shadow buckets (cascades/spot/point/area):
-    // negative = shadow maps switch to coarser LODs sooner than the view.
-    // Default 0 keeps shadow and view silhouettes on the same level for the
-    // camera-following buckets (cascade/spot/area); point faces select their
-    // LOD from the light, so their level tracks light distance, not the view.
-    void SetShadowLODBias(float biasLog2) { m_ShadowLODBias = biasLog2; }
-    float GetShadowLODBias() const { return m_ShadowLODBias; }
+    /// The level-of-detail rules of the scatter's slices and the knobs they read: the global
+    /// bias, the shadow caster detail, the size cull, the crossfade and the dwell band.
+    ViewLodPolicy& GetViewLodPolicy() { return m_ViewLodPolicy; }
+    const ViewLodPolicy& GetViewLodPolicy() const { return m_ViewLodPolicy; }
+    // ViewRegistry::kAutomaticLod selects by screen coverage, GE_LOD_FORCE_FAR draws far models as their far forms,
+    // and any other value pins that level.
     void SetLODForceLevel(uint32_t level) { m_LODForceLevel = level; }
     uint32_t GetLODForceLevel() const { return m_LODForceLevel; }
     // SSE-budget LOD selection (MeshLODThresholds.h): the projected-error
@@ -634,83 +642,10 @@ class RenderServices
     // cascade static-cache key (a budget/viewport change must invalidate
     // retained cascades, or their frozen LOD picks would diverge from a
     // fresh render's).
-    struct ViewSseScales
-    {
-        float Default = 0.0f;
-        float Tight = 0.0f;
-    };
     ViewSseScales ComputeViewSseScales(Rendering::ViewId viewId) const;
-    // Small-object cull threshold (PROTOTYPE, default 0 = off): camera-slice
-    // instances whose projected bounding-sphere coverage falls below this are
-    // dropped by the scatter like a visibility cull. Never applied to shadow
-    // buckets or ortho/thumb slices. Evaluation knob only until the pop-in
-    // cost is signed off (dithered fade is the productization path).
-    void SetSmallObjectCullCoverage(float coverage) { m_SmallObjectCullCoverage = coverage; }
-    float GetSmallObjectCullCoverage() const { return m_SmallObjectCullCoverage; }
-    // Dithered LOD crossfade duration in seconds; 0 = off. Ships ON, at
-    // Rendering::LodProjectSettings::kDefaultCrossfadeDuration.
-    // Non-zero makes a camera-slice level change dissolve over this many seconds
-    // instead of popping: the scatter emits both levels with complementary
-    // screen-space dither phases, and the forward adapter compiles in the
-    // discard under MaterialKeyword::LodCrossfade. Never applied to shadow
-    // buckets — dithering a caster punches holes in its shadow map, which PCF
-    // averages into a washed-out shadow. Zero is byte-identical to a build
-    // without the feature: no headroom, no fade buffer, no dither in any SPIR-V.
-    //
-    // Depth-correct with or without a depth prepass, by drawing the pair in BOTH
-    // passes rather than by relaxing the depth state of either. The prepass and
-    // the colour pass share one cascade=None record set; a fading instance
-    // writes its record PAIR into the row's TAIL region and no head record, and
-    // both passes issue that tail through the LodCrossfade variant
-    // (BatchDrawRange::Segments). The one shared GE_LodCrossfadeKeep runs in
-    // both fragment stages on the same record code at the same gl_FragCoord, so
-    // the prepass writes depth for exactly the fragments the colour pass keeps —
-    // each level on its own half of the dither, neither writing where the other
-    // does, no mutual z-kill and no holes. The depth attachment therefore stays
-    // read-only under a prepass whether or not a fade is live, exactly as it is
-    // with the feature off. That matters well beyond the picture: roughly twenty
-    // nodes read View.DepthResolved (GTAO and the contact shadows its occluders' copy,
-    // Names::View::OccluderDepthResolved) — the SDSM depth reduce, the clustered
-    // light-cull depth bounds, the HZB, SSR, TAA, DoF, lens-flare occlusion, the
-    // transparent depth test, height fog and the depth-keyed post chain — and a
-    // silhouette missing from it reads to every one of them as empty sky.
-    //
-    // Cost, and where it lands: a fading tail forfeits early-Z and pays a
-    // fragment stage in the DEPTH pass too (an opaque tail's depth fragment runs
-    // the dither alone — no material fetch, no surface eval), and it shades
-    // twice in colour. All of it is scoped to fading segments; settled segments
-    // keep the fragment-shader-free depth fast path. Residual: a frame whose
-    // LodCrossfade DEPTH variant is still compiling skips that tail in depth
-    // (self-heals on publish), and for those frames the instance is missing from
-    // prepass depth — see BatchDrawRange::Segments for the two cold-variant
-    // paths.
-    // Clamped at the setter: the shader divides by the duration, and the
-    // comparison also maps NaN to "off" rather than into 1/NaN.
-    void SetLODCrossfadeDuration(float seconds)
-    {
-        m_LODCrossfadeDuration = seconds > 0.0f ? seconds : 0.0f;
-    }
-    float GetLODCrossfadeDuration() const { return m_LODCrossfadeDuration; }
-    // LOD dwell band (default 0 = off, stateless per-frame selection) as a
-    // FRACTION of the switch coverage: gaining detail requires the coverage to
-    // clear a level's threshold by (1+band), while holding or losing it requires
-    // only the threshold. Stops a camera hovering at a threshold from
-    // alternating between two levels every frame; a single switch is unaffected.
-    // Camera slices only — shadow buckets keep the stateless pick.
-    //
-    // Turning this on makes LOD selection depend on the previous frame, so a
-    // capture is no longer reproducible from pose alone. Set 0 (or
-    // GE_LOD_HYSTERESIS=0) for A/B measurement.
-    //
-    // Clamped at the setter to the settings domain [0, 1]
-    // (LodProjectSettings::kMin/kMaxHysteresisBand): the settings loader clamps
-    // on read, but the runtime path (set_lod IPC) reaches here directly. The
-    // comparison direction also maps NaN to "off", like the crossfade setter.
-    void SetLODHysteresisBand(float band)
-    {
-        m_LODHysteresisBand = band > 0.0f ? (band < 1.0f ? band : 1.0f) : 0.0f;
-    }
-    float GetLODHysteresisBand() const { return m_LODHysteresisBand; }
+    // The scales of a view of class `purpose` that is `viewportHeightPx` tall, as ComputeViewSseScales gives them for
+    // such a view. The far form bake asks for the Game class, which a built game draws with.
+    ViewSseScales ComputeClassSseScales(Rendering::ViewPurpose purpose, uint32_t viewportHeightPx) const;
     // Resolves the effective force level for a view: the per-view override from
     // the registry if set, otherwise the global m_LODForceLevel. Public because
     // the cascade static-shadow cache keys on the value the bucketer consumes.
@@ -911,6 +846,9 @@ class RenderServices
     // WorldDeclared or publish "View.EffectiveColor" (the phase-A pass owns the
     // blackboard + post-chain). Declared by ScatterBNode AFTER the phase-A raster
     // and the phase-B depth recover; no-op when the view drew nothing.
+    // `targets.ExtraColor` must be empty: the pass attaches the extra color
+    // targets that the phase-A pass of this frame attached, so each shader
+    // output of `passKeywords` has its target and keeps what phase A wrote.
     WorldPassRG AddWorldColorRecoverPassForView(Rendering::RenderGraph::RGFrame& frame,
                                                 Rendering::ViewId viewId,
                                                 const WorldPassTargetsRG& targets,
@@ -1001,8 +939,8 @@ class RenderServices
     };
 
     // The post-opaque scene-colour grab the transmissive pass refracts. Lazily created; the
-    // transmissive node calls DeclareForView on it (it has the ViewDeclare) before declaring
-    // its pass, and BuildPassResourcesRG binds its texture as ge_sceneColor.
+    // transmissive node calls DeclareForView on it and hands the returned graph id to its pass
+    // as WorldPassTargetsRG::SceneGrab, which BuildPassResourcesRG binds as ge_sceneColor.
     SceneColorGrab& GetOrCreateTransmissionSceneGrab();
     Rendering::RenderGraph::RGPass AddWorldDepthPrepassForView(Rendering::RenderGraph::RGFrame& frame,
                                                        Rendering::ViewId viewId,
@@ -1069,18 +1007,14 @@ class RenderServices
     // mutex covers concurrent Marks within one exec.
     DepthUnderDrawTracker& DepthUnderDraw();
 
-    // Build the per-(feature, view) declaration snapshot for
-    // IRenderFeature::Declare. THE single place RenderServices spine state is
-    // read for a feature: the frame-validated m_FrameRG values (IsFor guard
-    // against `frame` for multi-window safety), the pending-work diagnostics,
-    // the WorldDeclared tripwire, and the activation predicates. `passName`
-    // forwards the node's ViewDeclare::PassName; pass an empty function in
-    // granular tests that supply a literal pass name.
+    // Builds the per-(feature, view) declaration snapshot for IRenderFeature::Declare: the one place a feature reads
+    // RenderServices spine state. The snapshot's PassName forwards `viewDeclare`'s PassName. Tests that give a literal
+    // pass name pass null.
     FeatureDeclareContext MakeFeatureDeclareContext(
         Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
         uint32_t cascadeCount, uint32_t punctualResolution,
         const float* directionalLightDirWS,
-        std::function<std::string(const char*)> passName);
+        const Pipeline::ViewDeclare* viewDeclare);
 
     // ── Passkey-gated shadow-declaration plumbing (design A1.1 amend. 3) ──
     // Reachable only by a holder of a ShadowDeclareSeam — which only a
@@ -1134,6 +1068,10 @@ class RenderServices
     // have no memory dependency between them. PRODUCER arms only.
     void PublishPcssPyramid(ShadowDeclareSeam, Rendering::RenderGraph::RGFrame& frame,
                             Rendering::ViewId viewId, Rendering::RenderGraph::RGTexture pyramid);
+    // Publish the MSM moments array the cascade passes write this frame, so the world arms declare
+    // the sampled read that orders those writes before the draw. PRODUCER arms only.
+    void PublishMsmMoments(ShadowDeclareSeam, Rendering::RenderGraph::RGFrame& frame,
+                           Rendering::ViewId viewId, Rendering::RenderGraph::RGTexture moments);
 
     // Max simultaneously-shadowed point lights per view (design §5 product call;
     // default kDefaultPointShadowBudget). Set by ShadowMapNode from its config.
@@ -1300,9 +1238,9 @@ class RenderServices
     // before the post chain's output-basis half. Under TAA that crossing is the
     // temporal resolve (TAAU); otherwise it is the RenderScaleUpscale node.
     // Views with a ViewRegistry override ignore this value — resolve with
-    // ResolveViewRenderScale, never read the default directly. 1.0 = exactly
-    // the unsplit path (no scaled targets, every crossing elided) — that
-    // identity is the byte-neutrality gate. Clamped to
+    // ResolveViewRenderScale, never read the default directly. A resolved scale
+    // of 1.0 = exactly the unsplit path (no scaled targets, every crossing
+    // elided) — that identity is the byte-neutrality gate. Clamped to
     // [kMinRenderScale, kMaxRenderScale]; above 1.0 the split supersamples
     // (SSAA) and the crossing downsamples.
     // Takes effect next frame like the AA mode, including the material texture
@@ -1310,9 +1248,18 @@ class RenderServices
     // ratio by ViewParamsUploadNode — live, never baked into samplers).
     float GetDefaultRenderScale() const { return m_DefaultRenderScale; }
     void SetDefaultRenderScale(float scale);
-    // The scale the pipeline actually applies to `viewId`: its ViewRegistry
-    // override when set, else the engine default.
+    // The scale the pipeline applies to `viewId`: its ViewRegistry override, else the engine default, divided by
+    // a pixel density above 1 unless full density is on. Only that result is clamped to [kMinRenderScale,
+    // kMaxRenderScale].
     float ResolveViewRenderScale(Rendering::ViewId viewId) const;
+
+    // Physical pixels per point of the window the views draw into (Platform::Window::GetContentScale, X).
+    // The host sets it every frame, so a move to another screen takes effect on the next frame. Default 1.
+    void SetPixelDensity(float density);
+    // Off (the default): on a screen with more than one pixel per point the world is drawn at one pixel per point
+    // and scaled up to the window, and the UI at every pixel. Not so on a frame where the upscale declines and the
+    // view finalize declines too (it does under an HDR output). On: the world is drawn at every pixel.
+    void SetDrawWorldAtFullDensity(bool drawWorldAtFullDensity) { m_DrawWorldAtFullDensity = drawWorldAtFullDensity; }
 
     // Dynamic resolution scaling. Off pins the scale to 1.0 (Native) — even
     // when the mode is already Off, so a startup-applied persisted scale
@@ -1325,12 +1272,9 @@ class RenderServices
     void SetDynamicResolutionConfig(const DynamicResolutionConfig& config);
     const DynamicResolutionController::Stats& GetDynamicResolutionStats() const;
 
-    // Feed one frame of GPU cost to the controller and apply its verdict.
-    // No-op outside Dynamic mode. `appFrameEpoch` makes the tick idempotent
-    // per APP frame: every window's spine declares on the main RenderServices
-    // with its own per-window RGFrame counter, so the key must be the spine's
-    // world-frame epoch (FrameOrchestrator::WorldFrameEpoch) — a per-window
-    // counter lets N windows tick dwell/slew/EMA N times a frame.
+    // Feeds one frame of GPU cost to the controller in Dynamic mode, once per app frame keyed by `appFrameEpoch`
+    // (FrameOrchestrator::WorldFrameEpoch, not a per-window counter). The density factor is taken out of the sample.
+    // A change of that factor resets the controller and sets its minimum to at least kMinRenderScale x the factor.
     void UpdateDynamicResolution(const DynamicResolutionSample& sample, float deltaSeconds,
                                  uint64_t appFrameEpoch);
 
@@ -1452,82 +1396,6 @@ class RenderServices
     void SubmitWorldSubmissions(std::span<const WorldSubmissionRecord> records,
                                 uint64_t setRevision = WorldDrawBuilder::kNoRecordSet);
 
-    // Per-sub-phase wall-clock timing published once per frame by
-    // RenderExtractionSystem::Update. Diagnostic only (benign racy read from
-    // the debug server); drives the A2.1 measure-gated parallelization
-    // decision via get_render_stats. Last-frame values plus a short windowed
-    // mean/max so a single poll is stable under the bench's low FPS.
-    struct RenderExtractionStats
-    {
-        // Wall-clock milliseconds for the last extraction tick.
-        double TotalMs = 0.0;
-        double LightsMs = 0.0;  // light-extraction query
-        double GatherMs = 0.0;  // world-mesh renderable records-gather query
-        double ProcessMs = 0.0; // per-record rebuild + GPUScene update + submission build
-        // A2.1: PROCESS split into a parallel prepare (pure per-record
-        // compute over m_Records chunks) and a serial apply (GPUScene mutation
-        // + emission merge). ProcessMs == the sum. Both read 0 on fast frames.
-        double PrepareMs = 0.0;
-        double ApplyMs = 0.0;
-        double SubmitMs = 0.0;  // SubmitWorldSubmissions batch
-
-        // Windowed aggregates over the last kRenderExtractionStatsWindow ticks.
-        double TotalMsMean = 0.0;
-        double GatherMsMean = 0.0;
-        double ProcessMsMean = 0.0;
-        double PrepareMsMean = 0.0; // A2.1 parallel prepare (0 on fast frames)
-        double ApplyMsMean = 0.0;   // A2.1 serial apply (0 on fast frames)
-        double TotalMsMax = 0.0;
-
-        // Last-frame counters (context for the timing splits).
-        // On GE_EXTRACTION_FEED fast frames RecordCount/RebuildCount/
-        // SkippedCount describe the LAST FULL PASS, not a per-frame walk —
-        // read FastFrame/FeedPatchedCount for what the tick actually did. On
-        // a structural delta frame RecordCount still describes the last full
-        // pass; RebuildCount/SkippedCount and DeltaPreparedCount describe the
-        // delta pass.
-        uint32_t RecordCount = 0;     // renderable records gathered
-        uint32_t SubmissionCount = 0; // per-view submissions produced
-        uint32_t RebuildCount = 0;    // records that MISSED the dirty-skip (rebuilt + uploaded)
-        uint32_t SkippedCount = 0;    // records that HIT the dirty-skip
-
-        // GE_EXTRACTION_FEED lane telemetry (fusion S2b, design D7). Reason
-        // bit values live in RenderExtractionSystem::EscalationReason; E9
-        // (view-set) is its own bit so OnDemand view churn (probe rebakes,
-        // mirrors) is attributable without misreading it as an escalation
-        // storm.
-        uint32_t FastFrame = 0;            // 1 = this tick took the dirty-feed fast path
-        uint32_t FastFramesInWindow = 0;   // fast ticks within the stats window
-        uint32_t WindowTicks = 0;          // ticks currently in the stats window
-        uint32_t EscalationReasonBits = 0; // why the full lane ran (0 on fast ticks)
-        uint32_t FeedPatchedCount = 0;     // dirty entities patched this fast tick
-        uint32_t DeltaFrame = 0;           // 1 = a structural change took the delta lane
-        uint32_t DeltaPreparedCount = 0;   // renderables the delta lane re-prepared
-        uint32_t SubsetRefreshedCount = 0; // always-refresh entities re-prepared this fast tick
-        // Pending-transient breakdown at the last full pass (E8). Per-shape so
-        // a permanently pinned full lane is attributable in one poll — a
-        // never-resolving material GUID shows up as PendingMaterialLoad.
-        uint32_t PendingMeshEntry = 0;     // mesh registry entry absent (streaming)
-        uint32_t PendingMaterialLoad = 0;  // material GUID set but not registered yet
-        uint32_t PendingPipeline = 0;      // material pipeline still compiling
-        uint32_t PendingSentinelIndex = 0; // mesh/material GPU index still the ~0u sentinel
-        uint32_t PendingUnresolvedTransform = 0; // WorldTransform not resolved yet (Version 0)
-        // Scene-composition counts (the S0 residual-attribution assertion:
-        // "residual ~= CLEANUP" holds only for particle/volume/ocean-free
-        // compositions — bench post-processing asserts these are zero before
-        // attributing the untimed residual to CLEANUP).
-        uint32_t ParticleEmitterCount = 0;
-        // Particles alive after the frame's simulation tick, and that tick's
-        // wall time in milliseconds.
-        uint32_t LiveParticles = 0;
-        float ParticleSimulationMs = 0.0f;
-        uint32_t VolumeCount = 0;
-        uint32_t OceanCount = 0;
-    };
-
-    void SetRenderExtractionStats(const RenderExtractionStats& stats) { m_RenderExtractionStats = stats; }
-    const RenderExtractionStats& GetRenderExtractionStats() const { return m_RenderExtractionStats; }
-
     // A2 STEP-0: render-thread CPU-timeline brackets owned by RenderServices —
     // the per-view batch-key/sort work (BuildWorldBatchKeys → DeriveBatchKeysForView)
     // and the bucketer-dispatch scheduling (ScheduleWorldBucketerDispatches). The
@@ -1584,7 +1452,7 @@ class RenderServices
     // Sort a world's submitted lights strongest-first (view-independent
     // contribution), deterministic tie-break by SortId. Single source of truth:
     // both the LightBuffer upload packing and the shadow-index builders read the
-    // sorted list, so the 1024-light global cap and the per-cluster cap drop the
+    // sorted list, so the kMaxClusteredLights global cap and the per-cluster cap drop the
     // least significant lights the same way every frame (no dense-scene flicker).
     // Call once after all SubmitLight calls for the world, before any consumer.
     void FinalizeWorldLights(uint64 worldId);
@@ -1767,13 +1635,9 @@ class RenderServices
     using ForwardEmitFn = std::function<void(ForwardEmitContext&)>;
     using DepthEmitFn = std::function<void(DepthEmitContext&, DepthPassType)>;
 
-    // `writesDepth` is the producer's depth contract for idle recompute
-    // elision: true (the conservative default) declares its draws can change
-    // the rasterized DEPTH of a view (opaque/alpha-tested content — terrain,
-    // grass, water surfaces), which pins every depth-derived elision family
-    // to recompute each frame while the producer is registered. Blend-only
-    // producers that never write depth (smoke/spray billboards) pass false —
-    // their color animation is invisible to depth-derived passes.
+    // `writesDepth` true (the default) makes every depth-derived elision family recompute each frame while
+    // the producer is registered, and marks each view it draws into as moving. Pass false when the draws write
+    // no depth, or when the feature reports through IRenderFeature::WritesDynamicDepth and NotifyUnversionedMotion.
     [[nodiscard]] ScopedSubscription RegisterForwardEmit(ForwardEmitFn fn, bool writesDepth = true);
     [[nodiscard]] ScopedSubscription RegisterDepthEmit(DepthEmitFn fn);
 
@@ -1848,6 +1712,14 @@ class RenderServices
     void ClearDepthCommands();
 
   private:
+    // The scales of a view `viewportH` tall that spends `budgetPx`: the error factors of both classes, and the
+    // density budget unless the selection mode is Off.
+    ViewSseScales ComputeSseScalesForBudget(uint32_t viewportH, float budgetPx) const;
+
+    // Whether the view gets area, spot and point shadow slices: the active pipeline renders it (only its
+    // shadow-map node declares those passes), it has active layers, and it has shadow casters.
+    bool ViewNeedsPunctualShadowSlices(const ::GameEngine::Rendering::ViewDesc& view) const;
+
     // Fan a per-frame hook out to every live feature. Copies the snapshot
     // handle under a shared lock and releases it before invoking fn, so a hook
     // that reaches back into EnsureFeature cannot deadlock against the
@@ -1899,6 +1771,41 @@ class RenderServices
                                  Rendering::MaterialKeyword passKeywords, WorldPassDrawScope scope,
                                  Rendering::GPUDrawStreamBuilder::SlicePhase phase,
                                  uint8_t sliceCascadeIndex);
+    // Selects which of a view's world passes WorldPassName names.
+    enum class WorldPassNameKind : uint8_t
+    {
+        World,
+        DepthPrepass,
+        // The MSAA color resolve after the world pass: "<world pass name>.ColorResolve".
+        ColorResolve,
+        // The number of kinds; keep it last. The key of a kept world pass name holds the kind in two bits.
+        Count,
+    };
+    struct WorldPassNameVariant
+    {
+        WorldPassNameKind Kind = WorldPassNameKind::World;
+        bool IsRecover = false;
+        bool IsNonOccluding = false;
+        bool IsTransmissiveOnly = false;
+        uint8_t SliceCascadeIndex = Rendering::GPUDrawStreamBuilder::kCascadeIndexNone;
+    };
+    // The view's kept pass name for `variant`, built at its first use. It lives until the view is released.
+    const std::string& WorldPassName(const Rendering::ViewDesc& view, const WorldPassNameVariant& variant);
+    // Writes the pass name of `view` and `variant` into the empty `name`.
+    static void BuildWorldPassName(std::string& name, const Rendering::ViewDesc& view,
+                                   const WorldPassNameVariant& variant);
+    // The kept names of a forward command pass: "<passName>[<view>#<id>]" and the same name with ".ColorResolve".
+    // Both refer to names of m_ForwardPassNames.
+    struct ForwardPassNames
+    {
+        const std::string& Pass;
+        const std::string& ColorResolve;
+    };
+    // The view's kept names of the forward command pass `passName`, built at their first use. They live until the
+    // view is released.
+    ForwardPassNames KeptForwardPassNames(const Rendering::ViewDesc& view, std::string_view passName);
+    // Erases the view's kept world pass names and forward command pass names. The view-released handler calls it.
+    void ReleaseWorldPassNames(Rendering::ViewId viewId);
 
     // Declaration-time resolved-resource table for the RenderGraph arms (the old
     // ResolvePassResources resolves retained-graph handles at exec). Every
@@ -1941,15 +1848,9 @@ class RenderServices
     void CreateShadowFallbackResources();
     bool InitializePerFrameWritePool();
 
-    // Q6 device-lost re-provision (design §8). Registered as an IDevice
-    // device-rebuilt callback in Initialize(); fires on the render thread inside
-    // RebuildDevice while the device is AwaitingReprovision. Re-provisions the
-    // RenderServices-owned systems (pipeline concrete cache, default/fallback
-    // buffers + textures, TextureService/bindless, GPUScene, per-frame pools,
-    // GPU culling/HZB) and cache-invalidates the stale GPU handles. It does NOT
-    // call NotifyReprovisionComplete — meshes (slice 4) and ECS component handles
-    // (slice 3b) are still dead, so the device stays AwaitingReprovision until the
-    // full recovery chain resumes.
+    // The device-rebuilt callback, registered from Initialize() to Shutdown(). Runs on the render
+    // thread inside RebuildDevice while the device is AwaitingReprovision, recreates the GPU
+    // resources this class owns, then calls NotifyReprovisionComplete() to return it to Healthy.
     void OnDeviceRebuilt();
 
     Rendering::IDevice* m_Device{nullptr};
@@ -1992,14 +1893,8 @@ class RenderServices
     // Exec→declare under-draw feedback sink (see DepthUnderDraw()).
     std::unique_ptr<DepthUnderDrawTracker> m_DepthUnderDraw;
 
-    // Runtime LOD selection knobs (see SetLODGlobalBias / SetLODForceLevel).
-    float    m_LODGlobalBias = 0.0f;
-    float    m_ShadowLODBias = 0.0f;
+    ViewLodPolicy m_ViewLodPolicy;
     uint32_t m_LODForceLevel = 0xFFFFFFFFu; // 0xFFFFFFFF = auto-select
-    float    m_SmallObjectCullCoverage = 0.0f; // prototype small-object cull; 0 = off
-    // Dithered LOD crossfade; 0 = off. Initialized from the settings default so
-    // a fresh renderer and an absent project key cannot disagree.
-    float    m_LODCrossfadeDuration = Rendering::LodProjectSettings::kDefaultCrossfadeDuration;
     // Replays one crossfade-liveness verdict across a frame's several scatter
     // calls; see ResolveCrossfadeLiveness for why the verdict is an observed tail
     // census rather than a clock, and why a frozen pair is the failure it guards.
@@ -2012,7 +1907,6 @@ class RenderServices
     // every view (see SetLODViewBudgetOverride).
     std::array<Rendering::LodViewBudgetOverride, Rendering::kViewPurposeCount>
              m_LODViewBudgetOverrides{};
-    float    m_LODHysteresisBand       = 0.0f; // LOD dwell band fraction; 0 = off
 
     // Draw consolidation: geometry-bind group ids over the registry's pools.
     // Refreshed at the scatter schedule sites (declaration time, render
@@ -2110,9 +2004,6 @@ class RenderServices
     AssetReloadInvalidator m_ModelReloadInvalidator;
     AssetReloadInvalidator m_CubeLutReloadInvalidator;
 
-    // Latest RenderExtractionSystem sub-phase timings (see the public accessor).
-    RenderExtractionStats m_RenderExtractionStats{};
-
     // A2 STEP-0 render-thread CPU-timeline brackets (see the public accessor).
     // Written by BuildWorldBatchKeys and the FrameOrchestrator spine (friend).
     RenderTimelineStats m_RenderTimelineStats{};
@@ -2139,6 +2030,12 @@ class RenderServices
     // override; 1.0 = native (GE_TAA_RENDER_SCALE, the project's
     // rendering.taaRenderScale, and dynamic resolution drive it below 1.0).
     float m_DefaultRenderScale = 1.0f;
+    // Kept apart from m_DefaultRenderScale: dynamic resolution and the Native
+    // mode write that value, and ResolveViewRenderScale folds this one in.
+    float m_PixelDensity = 1.0f;
+    bool m_DrawWorldAtFullDensity = false;
+    // The factor ResolveViewRenderScale divides the quality scale by: the density, or 1 when every pixel is drawn.
+    float WorldDensityDivisor() const;
 
     // Dynamic resolution. The controller is inert unless m_DrsMode is Dynamic;
     // m_DrsFixedScale remembers the user's static slider value so leaving
@@ -2146,6 +2043,11 @@ class RenderServices
     // controller happened to settle on.
     DynamicResolutionMode m_DrsMode = DynamicResolutionMode::Off;
     DynamicResolutionController m_DrsController;
+    // The game's config as the controller sanitized it. The controller runs a copy whose minimum is raised to the
+    // lowest scale the world can be drawn at under m_DrsDensityDivisor.
+    DynamicResolutionConfig m_DrsConfig{};
+    float m_DrsDensityDivisor = 1.0f;
+    void ConfigureDynamicResolutionRange();
     float m_DrsFixedScale = 1.0f;
     // Last spine world-frame epoch the controller ticked on (dedup key for
     // multi-window declares); the sentinel means "never ticked".
@@ -2154,19 +2056,19 @@ class RenderServices
     bool m_WarnedDrsIneffective = false;
 
     // Per-world extracted light lists (cleared at start of each frame).
-    std::unordered_map<uint64, std::vector<ExtractedLight>> m_WorldLights;
+    FlatMap<uint64, std::vector<ExtractedLight>> m_WorldLights;
     // Worlds that already warned about carrying more directional lights than
     // kMaxDirectionalLights (the overflow lights contribute nothing; see
     // PackForwardLightDirectionals). Membership clears when the world drops
     // back within the cap, so the warning re-fires once per episode instead of
     // spamming per frame.
-    std::unordered_set<uint64> m_MultiDirectionalWarnedWorlds;
+    FlatSet<uint64> m_MultiDirectionalWarnedWorlds;
     // Per-world renderable-membership digests (cleared at start of each frame;
     // republished by each world's extraction pass before probes read them).
-    std::unordered_map<uint64, uint64> m_WorldRenderContentDigests;
+    FlatMap<uint64, uint64> m_WorldRenderContentDigests;
     // Per-world resolved post-process settings (cleared at start of each frame).
     std::unordered_map<uint64, PostProcessSettings> m_WorldPostProcess;
-    std::unordered_map<uint64, std::vector<VolumetricFogLocalVolume>> m_WorldVolumetricFogVolumes;
+    FlatMap<uint64, std::vector<VolumetricFogLocalVolume>> m_WorldVolumetricFogVolumes;
     static const PostProcessSettings kDefaultPostProcess;
     // Per-world resolved directional-shadow overrides (cleared at start of each frame).
     std::unordered_map<uint64, ResolvedShadowSettings> m_WorldShadowSettings;
@@ -2191,10 +2093,8 @@ class RenderServices
     bool m_CullingScheduledThisFrame = false;
     // RenderGraph frame-local values (reset in BeginWorldDrawFrame; see GpuDrivenFrameRG).
     GpuDrivenFrameRG m_FrameRG;
-    // Per-view RenderGraph frame-locals — the frame half of PerViewResources
-    // (the persistent half above). Reset wherever m_FrameRG resets: values are
-    // RGFrame-local ids and die with their frame, so they are never destroyed,
-    // only identity-checked — which is why they don't live in PerViewResources.
+    // Per-view RenderGraph frame-locals, the frame half of PerViewResources. Each holds RGFrame-local ids marked with
+    // their frame and app frame: in any other frame they read as absent, so they are checked, never destroyed.
     struct ViewFrameRG
     {
         // Identity guard (shared RGFrameStamp): the ids below are frame-local —
@@ -2202,9 +2102,13 @@ class RenderServices
         // incarnation of this one, is stale and must be treated as empty. The
         // pointer alone is never enough (RGFrames are re-begun across frames).
         Rendering::RenderGraph::RGFrameStamp For;
+        // The app frame (FrameOrchestrator::WorldFrameEpoch) that wrote the entry. An entry of an earlier app frame is
+        // stale even when its stamp matches: a frame made later at a freed frame's address can begin at the same
+        // index, and a frame that is not begun again keeps its index.
+        uint64_t AppFrame = 0;
         Rendering::RenderGraph::RGTexture ShadowMapArray{}; // pool import, ONCE per (view, frame)
         Rendering::RenderGraph::RGTexture TransmittanceShadowArray{}; // pool import: per-cascade glass tint (translucent shadows), parallel to ShadowMapArray; only when the view has transmissive casters
-        Rendering::RenderGraph::RGTexture MsmMoments{};     // external import (feature-owned physical)
+        Rendering::RenderGraph::RGTexture MsmMoments{};     // pool import by the MSM node (PublishMsmMoments)
         // PCSS min/max pyramid over the cascade depth (ShadowMinMaxPyramid):
         // pool import, declared only on effective-PCSS frames. The world arms
         // read it Sampled — the fragment reaches it bindlessly, so the declared
@@ -2225,6 +2129,11 @@ class RenderServices
         // RTShadowMask-keyword passes; phase B (recover) reuses it.
         Rendering::RenderGraph::RGTexture RTShadowMask{};
         Rendering::RenderGraph::RGTexture ScreenSpaceShadowMask{};
+        // The extra color targets of the view's phase-A world pass, as it attached them;
+        // phase B (recover) attaches the same targets.
+        std::array<WorldPassTargetsRG::ExtraColorAttachment, WorldPassTargetsRG::kMaxExtraColorAttachments>
+            WorldExtraColor{};
+        uint32_t WorldExtraColorCount = 0;
         // The SAME upload alloc the world pass's resolved table reads —
         // written at the area arm's declaration, bound by name "AreaShadowData".
         Rendering::RenderGraph::RGFrame::TypedUpload<AreaShadowDataGPU> AreaShadowData{};
@@ -2317,6 +2226,15 @@ class RenderServices
     // World draw builder (engine-level helper). Its submission buffers are
     // sized from the engine job pool when RenderServices is constructed.
     WorldDrawBuilder m_WorldDrawBuilder;
+    // Releases a view's state in m_WorldDrawBuilder, m_ViewTemporalHistory and m_DrawStreamBuilder.
+    // Declared after all three, so it is destroyed first and never calls into a destroyed owner.
+    ScopedSubscription m_ViewReleasedSubscription;
+    // Hands each culling strategy that a view selects to m_GpuCullingPipeline, which asks for its pipelines.
+    // Declared after m_GpuCullingPipeline, so it is destroyed first.
+    ScopedSubscription m_CullingStrategySelectedSubscription;
+    // Calls OnDeviceRebuilt on each rebuild of m_Device. Held from Initialize to Shutdown, so a
+    // device that outlives this object never calls into it.
+    ScopedSubscription m_DeviceRebuiltSubscription;
     // Compatibility profile only: the CPU twin of the GPU scatter's per-slice
     // instance stream. Rebuilt from the merged submissions right after the
     // batch keys, and empty on the full profile (nothing calls Build there).
@@ -2333,8 +2251,9 @@ class RenderServices
     // PerViewResources::WorldPassKeywords). Lets prewarm match the loaded pipeline (IBL in
     // the editor, non-IBL in WASDDemo) instead of guessing.
     Rendering::MaterialKeyword ResolveWorldPassKeywordsForPrewarm() const;
-    // HeightFog when any view's world pass recorded it, None otherwise (ResolveWorldPassKeywordsForPrewarm).
-    Rendering::MaterialKeyword RecordedHeightFogKeyword() const;
+    // HeightFog, SkyLightSphere and SkyLightFlatHeight, each when any view's world pass recorded it
+    // (ResolveWorldPassKeywordsForPrewarm).
+    Rendering::MaterialKeyword RecordedSceneKeywords() const;
 
     Rendering::SamplerHandle m_AreaShadowSampler;
     Rendering::SamplerHandle m_AreaShadowRawSampler;
@@ -2373,23 +2292,13 @@ class RenderServices
                                                              uint64 worldId,
                                                              const Rendering::CameraData& camData);
 
-    std::unordered_map<Rendering::ViewId, PointShadowAtlasPlanner> m_PointShadowPlanners;
+    FlatMap<Rendering::ViewId, PointShadowAtlasPlanner> m_PointShadowPlanners;
     std::unordered_map<Rendering::ViewId, PointShadowAssignment> m_PointShadowAssignments;
     uint32_t m_PointShadowBudget = kDefaultPointShadowBudget;
-    // L1a/L1b per-world caster-content change sets (see
-    // NotifyShadowCasterContentChanged): the monotonic version plus the changed
-    // casters that explain its LATEST advance. Written during the extraction and
-    // animation waves, then in the terminal RenderGraphBuild wave by
-    // BuildWorldBatchKeys; ECS waves are joined in sequence, so a later wave's
-    // write never overlaps an earlier one's and no atomic is needed. Read by
-    // EnsurePointShadowAssignment later the same frame.
-    struct ShadowCasterChanges
-    {
-        uint64_t Version = 0;
-        ShadowCasterChangeScope Scope = ShadowCasterChangeScope::Unbounded;
-        std::vector<ShadowCasterChangeSphere> Spheres;
-    };
-    FlatMap<uint64, ShadowCasterChanges> m_ShadowCasterChanges;
+    // Per-world caster-content advances. The animation and extraction waves and
+    // BuildWorldBatchKeys write them; the waves join in sequence, so writes never
+    // overlap and no atomic is needed. The shadow declares read them later.
+    ShadowCasterChanges m_ShadowCasterChanges;
 
     // Worlds whose submissions this frame include a material that moves its own
     // vertices, and whether any of those submissions casts shadows. Rebuilt
@@ -2411,13 +2320,13 @@ class RenderServices
     // ── Idle recompute elision (lever #2) engine-side state ──
     // Per-world ANY-renderable content versions (NotifyRenderContentChanged);
     // same single-writer/main-thread discipline as the shadow versions above.
-    std::unordered_map<uint64, uint64_t> m_RenderContentVersions;
+    FlatMap<uint64, uint64_t> m_RenderContentVersions;
     // Per-world finalized light-list snapshots + versions: FinalizeWorldLights
     // memcmp's the sorted list against the snapshot and bumps the version on
     // any byte difference — the exact-equality light signal the cluster and
     // culling elision gates key on.
-    std::unordered_map<uint64, std::vector<ExtractedLight>> m_WorldLightSnapshots;
-    std::unordered_map<uint64, uint64_t> m_WorldLightVersions;
+    FlatMap<uint64, std::vector<ExtractedLight>> m_WorldLightSnapshots;
+    FlatMap<uint64, uint64_t> m_WorldLightVersions;
     IdleElisionFrameState m_IdleElision;
     uint64_t m_IdleElisionDepthDynamicEpoch = 0;
     // Set by NotifySkinPaletteContentChanged; consumed + cleared once per app
@@ -2448,10 +2357,10 @@ class RenderServices
         uint64_t LastActiveFrame = 0; // monotonic GPUScene frame of the last non-empty assignment
         uint32_t LastBudget = 0;
     };
-    std::unordered_map<Rendering::ViewId, PointShadowAtlasLiveness> m_PointShadowAtlasLiveness;
+    FlatMap<Rendering::ViewId, PointShadowAtlasLiveness> m_PointShadowAtlasLiveness;
     // Per-view last-logged cache-stats signature (log-on-change), a member rather
     // than a function-local static so instances don't share log state.
-    std::unordered_map<Rendering::ViewId, uint64_t> m_PointShadowCacheLogState;
+    FlatMap<Rendering::ViewId, uint64_t> m_PointShadowCacheLogState;
 
     // Fallback buffers for Forward+ bindings when the active pipeline does not
     // provide them (or culls the producing passes). Keyed by StringId of the
@@ -2476,9 +2385,9 @@ class RenderServices
     // const GetFeature<T>() lookup can take a shared lock.
     mutable std::shared_mutex m_FeaturesMutex;
 
-    // The post-opaque scene-colour grab the dedicated transmissive pass refracts (Phase 1-B
-    // S4). Feature-owned device texture, lazily created on the first transmissive view; bound
-    // as ge_sceneColor (Transmission/SceneColorGrab-keyword passes only).
+    // The post-opaque scene-colour grab the dedicated transmissive pass refracts. Lazily created
+    // on the first transmissive view; it holds one device texture per view, bound as that view's
+    // ge_sceneColor (Transmission/SceneColorGrab-keyword passes only).
     std::unique_ptr<SceneColorGrab> m_TransmissionSceneGrab;
 
     // Sorted transparent (T2/S2) per-view staging, rebuilt once per view per
@@ -2549,7 +2458,15 @@ class RenderServices
         Rendering::BufferHandle CpuDrainBuffers[Rendering::IDevice::kMaxSupportedFramesInFlight]{};
         uint64_t CpuDrainCapacityBytes[Rendering::IDevice::kMaxSupportedFramesInFlight]{};
     };
-    std::unordered_map<Rendering::ViewId, SortedTransparentView> m_SortedTransparentByView;
+    FlatMap<Rendering::ViewId, SortedTransparentView> m_SortedTransparentByView;
+
+    // WorldPassName's names, keyed by view, kind, flags and slice. ReleaseWorldPassNames erases a view's names; view
+    // ids are not reused, so the erase only bounds the size.
+    KeptViewNames m_WorldPassNames;
+
+    // KeptForwardPassNames' names, keyed by view, the id of the caller's pass name and kForwardPassNameWord for the
+    // pass or kForwardColorResolveNameWord for its color resolve. ReleaseWorldPassNames erases a view's names.
+    KeptViewNames m_ForwardPassNames;
 
     // Sorted transparent drain compute (sorted_transparent_drain.comp), interned
     // lazily on the first drain declare. The set layout is the six-binding

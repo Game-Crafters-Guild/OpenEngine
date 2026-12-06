@@ -23,6 +23,7 @@
 #include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/CBTSphereRoots.h" // kSphereBaseDepth
+#include "CBTReliefHeightSource.h"
 #include "CBTTestHarness.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
@@ -73,7 +74,7 @@ struct TailReading
 {
     int32_t SplitDemand = 0, SplitServed = 0, MergeDemand = 0, MergeServed = 0;
     int32_t SplitServedMax = 0, MergeServedMax = 0;
-    int32_t OverflowDelta = 0;
+    int64_t RefusedNeed = 0; // the refused split need summed over the tail (kWQSplitRefusedNeed)
     uint32_t LiveMin = 0xFFFFFFFFu, LiveMax = 0;
 };
 } // namespace
@@ -121,6 +122,30 @@ class CBTNearFieldMerge : public ::testing::Test
         return h;
     }
 
+    // Live facets on the apex-behind-eye branch (the shader's v0In && v2In && !v1In).
+    uint64_t CountApexBehindEye(CBTInstance& inst, const CBTFrameParams& p)
+    {
+        const std::vector<uint64_t> heap = ReadHeap(inst);
+        const std::vector<float> verts = VertexFloatsWithWorldCorners(inst.DebugReadWords(
+            CBTBinding::CurrentVertex, kDefaultBisectorPoolSize * kVertexWordsPerSlot));
+        uint64_t apexBehindCount = 0;
+        for (uint32_t slot = 0; slot < kDefaultBisectorPoolSize; ++slot)
+        {
+            if (heap[slot] == 0u)
+                continue;
+            const uint32_t base = slot * kVertexWordsPerSlot;
+            const Vector3 c0(verts[base + 0u], verts[base + 1u], verts[base + 2u]);
+            const Vector3 c1(verts[base + 4u], verts[base + 5u], verts[base + 6u]);
+            const Vector3 c2(verts[base + 8u], verts[base + 9u], verts[base + 10u]);
+            if (ProjectPix(p.ViewProjRel, c0).InFront && ProjectPix(p.ViewProjRel, c2).InFront &&
+                !ProjectPix(p.ViewProjRel, c1).InFront)
+                ++apexBehindCount;
+        }
+        return apexBehindCount;
+    }
+
+    void RunSlopedNearFieldTail(const Vector3& forward, bool apexBehindPose);
+
     // Live facets that take a near-field branch (the shader's !v0In || !v2In split-edge test) AND
     // whose world split edge sits below `mergeBelowM`: the set the near-field merge rule drains.
     // A planar facet wholly behind the eye takes the mirrored area metric instead, so it is not counted.
@@ -155,7 +180,6 @@ class CBTNearFieldMerge : public ::testing::Test
     {
         TailReading t;
         CBTClassifyDesc desc = descIn;
-        const int32_t overflowBefore = inst.ReadWorkQueueCounter(kWQOverflowCounter);
         for (uint32_t i = 0; i < frames; ++i, ++frame)
         {
             desc.GateVertexEval = 1u;
@@ -165,13 +189,13 @@ class CBTNearFieldMerge : public ::testing::Test
             t.MergeServedMax = std::max(t.MergeServedMax, s.MergeServed);
             t.LiveMin = std::min(t.LiveMin, s.LiveCount);
             t.LiveMax = std::max(t.LiveMax, s.LiveCount);
+            t.RefusedNeed += s.RefusedSplitNeed;
         }
         const CBTTessellationStats f = inst.ReadTessellationStats();
         t.SplitDemand = f.SplitDemand;
         t.SplitServed = f.SplitServed;
         t.MergeDemand = f.MergeDemand;
         t.MergeServed = f.MergeServed;
-        t.OverflowDelta = inst.ReadWorkQueueCounter(kWQOverflowCounter) - overflowBefore;
         return t;
     }
 
@@ -186,11 +210,8 @@ constexpr float kPlanarSizeM = 128.0f;
 constexpr uint32_t kPlanarMaxDepth = 19u;
 constexpr float kPlanarAltM = 2.0f;
 
-// The shipped planet: R=2000 with relief, walked at 5 m — the altitude at which the near-field
+// The shipped planet (kShippedTestPlanet) walked at 5 m — the altitude at which the near-field
 // merge is load-bearing, and the pose the runtime look is aimed at.
-constexpr float kPlanetRadiusM = 2000.0f;
-constexpr float kPlanetReliefAmp = 60.0f;
-constexpr float kPlanetReliefFreq = 6.0f;
 constexpr float kWalkAltM = 5.0f;
 constexpr uint32_t kDescendFrames = 160u;
 constexpr uint32_t kSettleFrames = 60u;
@@ -218,32 +239,20 @@ void BuildPlanarWalkParams(CBTFrameParams& p, uint32_t maxDepth)
     p.DemandTuning[0] = kNearFieldFacetTargetM;
 }
 
-void BuildPlanetParams(CBTFrameParams& p, uint32_t cap)
+// The shipped planet with only the near-field facet target of the shipped demand shaping.
+void BuildPlanetParams(CBTFrameParams& p)
 {
     p = CBTFrameParams{};
-    p.PlanetParams[0] = kPlanetRadiusM;
-    p.PlanetParams[1] = kPlanetReliefAmp;
-    p.PlanetParams[2] = kPlanetReliefFreq;
-    p.PlanetParams[3] = 4.0f;
-    p.Screen[0] = kScreenW;
-    p.Screen[1] = kScreenH;
-    p.Screen[2] = kSplitPx;
-    p.Screen[3] = kMergePx;
-    p.TerrainOrigin[2] = static_cast<float>(cap);
+    WritePlanet(p, kShippedTestPlanet);
     p.DemandTuning[0] = kNearFieldFacetTargetM;
 }
 
-void PlanetPoseAt(CBTFrameParams& p, float alt)
+// The camera `alt` m above the planet on -Z, looking at its centre.
+void PlanetPoseAt(CBTFrameParams& p, uint32_t cap, float alt)
 {
     using namespace GameEngine::Mathematics;
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, 20000.0f);
-    const Vector3 eye(0.0f, 0.0f, -(kPlanetRadiusM + alt));
-    const Matrix4x4 vp = proj * MakeLookAtLH(eye, Vector3(0, 0, 0), Vector3(0, 1, 0));
-    std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-    p.CameraPos[0] = eye.x;
-    p.CameraPos[1] = eye.y;
-    p.CameraPos[2] = eye.z;
-    p.CameraPos[3] = 1.0f;
+    WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(kShippedTestPlanet.RadiusM + alt)), Vector3(0, 0, 0), Vector3(0, 1, 0),
+                         1.2f, 0.05f, 20000.0f, kSplitPx, cap});
 }
 } // namespace
 
@@ -317,18 +326,18 @@ TEST_F(CBTNearFieldMerge, SphericalNearFieldCoarsensWhenItsTargetRises)
     c.TargetDepth = cap;
     c.NearFieldGate = 1u;
     CBTFrameParams p;
-    BuildPlanetParams(p, cap);
+    BuildPlanetParams(p);
 
     // Descend the way the audit probe does, so the tree converges through the path the runtime
     // takes rather than snapping to a pose it never reaches.
     uint32_t frame = 0;
     for (uint32_t i = 0; i < kDescendFrames; ++i, ++frame)
     {
-        PlanetPoseAt(p, std::max(kWalkAltM, 300.0f * std::pow(0.96f, static_cast<float>(i))));
+        PlanetPoseAt(p, cap, std::max(kWalkAltM, 300.0f * std::pow(0.96f, static_cast<float>(i))));
         c.GateVertexEval = (frame == 0u) ? 0u : 1u;
         RunFrame(inst, c, p, frame);
     }
-    PlanetPoseAt(p, kWalkAltM);
+    PlanetPoseAt(p, cap, kWalkAltM);
     for (uint32_t i = 0; i < kSettleFrames; ++i, ++frame)
     {
         c.GateVertexEval = 1u;
@@ -375,16 +384,16 @@ TEST_F(CBTNearFieldMerge, WalkingPoseSettlesWithNoStandingSplitDemand)
     c.TargetDepth = cap;
     c.NearFieldGate = 1u;
     CBTFrameParams p;
-    BuildPlanetParams(p, cap);
+    BuildPlanetParams(p);
 
     uint32_t frame = 0;
     for (uint32_t i = 0; i < kDescendFrames; ++i, ++frame)
     {
-        PlanetPoseAt(p, std::max(kWalkAltM, 300.0f * std::pow(0.96f, static_cast<float>(i))));
+        PlanetPoseAt(p, cap, std::max(kWalkAltM, 300.0f * std::pow(0.96f, static_cast<float>(i))));
         c.GateVertexEval = (frame == 0u) ? 0u : 1u;
         RunFrame(inst, c, p, frame);
     }
-    PlanetPoseAt(p, kWalkAltM);
+    PlanetPoseAt(p, cap, kWalkAltM);
     for (uint32_t i = 0; i < kSettleFrames; ++i, ++frame)
     {
         c.GateVertexEval = 1u;
@@ -395,15 +404,118 @@ TEST_F(CBTNearFieldMerge, WalkingPoseSettlesWithNoStandingSplitDemand)
     const CBTTessellationStats s = inst.ReadTessellationStats();
     const double occ = s.PoolSize ? static_cast<double>(s.LiveCount) / s.PoolSize : 0.0;
     std::printf("[nf:walk] occ=%.4f free=%d | splitDemand=%d splitServed=%d (tailMax=%d) | "
-                "mergeDemand=%d mergeServed=%d (tailMax=%d) | overflowDelta=%d liveSpread=%u\n",
+                "mergeDemand=%d mergeServed=%d (tailMax=%d) | refusedNeed=%lld liveSpread=%u\n",
                 occ, s.FreeCount, t.SplitDemand, t.SplitServed, t.SplitServedMax, t.MergeDemand,
-                t.MergeServed, t.MergeServedMax, t.OverflowDelta, t.LiveMax - t.LiveMin);
+                t.MergeServed, t.MergeServedMax, static_cast<long long>(t.RefusedNeed), t.LiveMax - t.LiveMin);
 
     EXPECT_EQ(ValidationErrors(inst), 0u) << "the walking pose must stay conforming";
-    EXPECT_EQ(t.OverflowDelta, 0) << "splits are rolled back for want of slots at this pose";
+    EXPECT_EQ(t.RefusedNeed, 0) << "splits are refused for want of slots at this pose";
     EXPECT_EQ(t.SplitDemand, 0) << "the walking pose holds " << t.SplitDemand << " split candidates ("
                                 << t.SplitServedMax << " served at most per frame) against " << s.FreeCount
                                 << " free slots: the near-field bound does not terminate";
+    EXPECT_EQ(t.LiveMax - t.LiveMin, 0u) << "the live count moves across a still 40-frame tail";
+    inst.Shutdown();
+}
+
+namespace
+{
+// A plane that rises kSlopeRiseM over kSlopeSizeM along +X (slope 3). The target lies between a split edge up
+// the slope at h = 0.25 m (0.79 m) and its legs over CBT_NEAR_FIELD_MERGE_FRAC (0.59 m), so a merge on each
+// child's own edge makes a parent that the target splits again.
+constexpr float kSlopeSizeM = 64.0f;
+constexpr float kSlopeRiseM = 192.0f;
+constexpr uint32_t kSlopeTileRes = 65u;
+constexpr uint32_t kSlopeMaxDepth = 24u;
+constexpr float kSlopeTargetM = 0.676f;
+constexpr float kSlopeEyeAboveGroundM = 4.0f;
+// The eye-plane pixel term merges no near-field facet: only the world target decides the merge.
+constexpr float kSlopeMergePx = 0.01f;
+
+std::vector<float> SlopeLattice()
+{
+    std::vector<float> lattice(static_cast<size_t>(kSlopeTileRes) * kSlopeTileRes);
+    for (uint32_t z = 0; z < kSlopeTileRes; ++z)
+        for (uint32_t x = 0; x < kSlopeTileRes; ++x)
+            lattice[static_cast<size_t>(z) * kSlopeTileRes + x] =
+                static_cast<float>(x) / static_cast<float>(kSlopeTileRes - 1u);
+    return lattice;
+}
+
+// The eye above the middle of the slope, looking level along `forward`, so the eye plane cuts the slope and the
+// facets across it take a near-field branch.
+void BuildSlopeParams(CBTFrameParams& p, const Vector3& forward)
+{
+    using namespace GameEngine::Mathematics;
+    p = CBTFrameParams{};
+    p.Screen[0] = kScreenW;
+    p.Screen[1] = kScreenH;
+    p.Screen[2] = kSplitPx;
+    p.Screen[3] = kSlopeMergePx;
+    p.TerrainSize[0] = kSlopeSizeM;
+    p.TerrainSize[1] = kSlopeSizeM;
+    p.TerrainSize[2] = kSlopeRiseM;
+    p.TerrainOrigin[2] = static_cast<float>(kSlopeMaxDepth);
+
+    const Vector3 eye(kSlopeSizeM * 0.5f, kSlopeRiseM * 0.5f + kSlopeEyeAboveGroundM, kSlopeSizeM * 0.5f);
+    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.05f, kScreenW / kScreenH, 0.5f, 20000.0f);
+    const Matrix4x4 vp = proj * MakeLookAtLH(eye, eye + forward, Vector3(0, 1, 0));
+    std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
+    p.CameraPos[0] = eye.x;
+    p.CameraPos[1] = eye.y;
+    p.CameraPos[2] = eye.z;
+    p.CameraPos[3] = 1.0f;
+    p.DemandTuning[0] = kSlopeTargetM;
+    p.DemandTuning[1] = kOffFrustumKeepOcc;
+}
+} // namespace
+
+// A near-field pair on a slope does not split and merge in a cycle. The pixel term merges nothing here, so
+// a merge served over a still tail is the cycle. The second pose turns 30 degrees toward +X: its eye plane is
+// off the lattice lines, so slope facets also cross it with the apex behind it.
+TEST_F(CBTNearFieldMerge, SlopedNearFieldPairDoesNotSplitAndMergeInACycle)
+{
+    RunSlopedNearFieldTail(Vector3(0.0f, 0.0f, 1.0f), false);
+    RunSlopedNearFieldTail(Vector3(0.5f, 0.0f, 0.8660254f), true);
+}
+
+// One still pose of SlopedNearFieldPairDoesNotSplitAndMergeInACycle; `apexBehindPose` requires leaves on the
+// apex-behind-eye branch.
+void CBTNearFieldMerge::RunSlopedNearFieldTail(const Vector3& forward, bool apexBehindPose)
+{
+    SCOPED_TRACE(testing::Message() << "forward (" << forward.x << ", " << forward.y << ", " << forward.z << ")");
+    CBTInstance inst;
+    ASSERT_TRUE(inst.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(inst.InitializeRoots(kDomainPlanar));
+    ReliefAtlasSource slope(*m_Device, inst, kSlopeTileRes, SlopeLattice());
+    ASSERT_TRUE(slope.IsArmed()) << "the atlas bound no height source, so the plane is flat";
+    CBTClassifyDesc c{};
+    c.Mode = kClassifyScreenSpace;
+    c.TargetDepth = kSlopeMaxDepth;
+    c.NearFieldGate = 1u;
+    CBTFrameParams p;
+    BuildSlopeParams(p, forward);
+    slope.Apply(p);
+
+    uint32_t frame = 0;
+    for (uint32_t i = 0; i < kDescendFrames; ++i, ++frame)
+    {
+        c.GateVertexEval = (frame == 0u) ? 0u : 1u;
+        RunFrame(inst, c, p, frame);
+    }
+    const uint64_t nearField = CountNearFieldBelow(inst, p, kSlopeTargetM * kOneLebLevel, true);
+    const uint64_t apexBehind = CountApexBehindEye(inst, p);
+    const TailReading t = RunTail(inst, c, p, frame, 40u);
+    std::printf("[nf:slope] live=%u..%u nearField=%llu apexBehind=%llu | splitServedMax=%d mergeServedMax=%d | "
+                "splitDemand=%d mergeDemand=%d\n",
+                t.LiveMin, t.LiveMax, static_cast<unsigned long long>(nearField),
+                static_cast<unsigned long long>(apexBehind), t.SplitServedMax, t.MergeServedMax, t.SplitDemand,
+                t.MergeDemand);
+
+    ASSERT_GT(nearField, 100u) << "no near-field population on the slope: the branch under test is idle";
+    if (apexBehindPose)
+        ASSERT_GT(apexBehind, 0u) << "no facet crosses the eye plane with its apex behind it";
+    EXPECT_EQ(ValidationErrors(inst), 0u) << "the slope must stay conforming";
+    EXPECT_EQ(t.MergeServedMax, 0) << "a still tail merges near-field pairs whose parent the target splits again";
     EXPECT_EQ(t.LiveMax - t.LiveMin, 0u) << "the live count moves across a still 40-frame tail";
     inst.Shutdown();
 }

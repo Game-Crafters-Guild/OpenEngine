@@ -1,8 +1,10 @@
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 
+#include "Mathematics/Vector4.h"
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/MaterialPropertyBinding.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
+#include "Types/FormatNumber.h"
 #include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
 
@@ -10,13 +12,10 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <optional>
-#include <sstream>
-#include <unordered_map>
 #include <utility>
 
 namespace GameEngine::Rendering
@@ -37,29 +36,14 @@ bool IsFlagWord(std::string_view token)
                        [&](const char* w) { return token == w; });
 }
 
-bool IsIdentStart(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_'; }
-bool IsIdentChar(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
-
-bool IsIdentifier(std::string_view s)
-{
-    if (s.empty() || !IsIdentStart(s.front()))
-        return false;
-    return std::all_of(s.begin(), s.end(), IsIdentChar);
-}
-
-bool HasPrefix(std::string_view s, std::string_view prefix)
-{
-    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
-}
-
 // Names the composed program defines as macros around the surface: the Props
 // accessor, the Mat block alias, and the lane aliases of
 // material_param_lanes.glsl. A GE_Props member spelled like one would be
 // rewritten by the macro before glslang saw it.
 bool IsComposedProgramName(std::string_view name)
 {
-    return name == "Props" || name == "Mat" || name == "uBaseColor" || HasPrefix(name, "uParams") ||
-           HasPrefix(name, "uUser");
+    return name == "Props" || name == "Mat" || name == "uBaseColor" || name.starts_with("uParams") ||
+           name.starts_with("uUser");
 }
 
 bool IsQuoted(std::string_view s)
@@ -160,16 +144,14 @@ struct LineScan
 std::vector<LineScan> FindDeclarationLines(const std::string& source)
 {
     std::vector<LineScan> out;
-    std::istringstream iss(source);
-    std::string line;
-    uint32_t lineNo = 0;
-    while (std::getline(iss, line))
+    uint32_t lineNumber = 0;
+    for (const std::string_view line : Split(source, '\n'))
     {
-        ++lineNo;
-        const size_t s = line.find_first_not_of(" \t\r");
-        if (s == std::string::npos || line.compare(s, 2, "//") != 0)
+        ++lineNumber;
+        const size_t start = line.find_first_not_of(" \t\r");
+        if (start == std::string_view::npos || line.compare(start, 2, "//") != 0)
             continue;
-        size_t at = s + 2;
+        size_t at = start + 2;
         while (at < line.size() && (line[at] == ' ' || line[at] == '\t'))
             ++at;
         static constexpr std::string_view kTag = "@property";
@@ -178,7 +160,7 @@ std::vector<LineScan> FindDeclarationLines(const std::string& source)
         const size_t after = at + kTag.size();
         if (after < line.size() && line[after] != ' ' && line[after] != '\t')
             continue;
-        out.push_back({line.substr(s), lineNo});
+        out.push_back({std::string(line.substr(start)), lineNumber});
     }
     return out;
 }
@@ -198,14 +180,14 @@ struct Parser
         const auto attrs = ShaderGraph::ParseTagAttributes(scan.Text);
         std::vector<std::string> positional;
         std::vector<std::pair<std::string, std::string>> keyed;
-        for (const auto& [k, v] : attrs)
+        for (const auto& [key, value] : attrs)
         {
-            if (k == "kind")
+            if (key == "kind")
                 continue;
-            if (HasPrefix(k, "arg"))
-                positional.push_back(v);
+            if (key.starts_with("arg"))
+                positional.push_back(value);
             else
-                keyed.emplace_back(k, v);
+                keyed.emplace_back(key, value);
         }
 
         ShaderProperty prop{};
@@ -234,12 +216,12 @@ struct Parser
             return;
         }
         prop.Name = positional[1];
-        if (!IsIdentifier(prop.Name))
+        if (!IsAsciiIdentifier(prop.Name))
         {
             Error(scan.Line, "property name '" + prop.Name + "' is not a valid GLSL identifier");
             return;
         }
-        if (HasPrefix(prop.Name, "ge_") || HasPrefix(prop.Name, "GE_") || HasPrefix(prop.Name, "gl_"))
+        if (prop.Name.starts_with("ge_") || prop.Name.starts_with("GE_") || prop.Name.starts_with("gl_"))
         {
             Error(scan.Line, "property name '" + prop.Name +
                                  "' uses a reserved prefix (ge_, GE_, gl_); pick another name");
@@ -381,10 +363,10 @@ struct Parser
         {
             if (!hasDefault)
                 return true;
-            const std::string lower(TrimWhitespaceView(text));
-            if (lower == "true" || lower == "1")
+            const std::string trimmed(TrimWhitespaceView(text));
+            if (trimmed == "true" || trimmed == "1")
                 prop.Default[0] = 1.0f;
-            else if (lower == "false" || lower == "0")
+            else if (trimmed == "false" || trimmed == "0")
                 prop.Default[0] = 0.0f;
             else
             {
@@ -669,6 +651,86 @@ ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySou
         table.LanesUsed = std::max(table.LanesUsed, prop.Lane + 1);
     }
     return table;
+}
+
+bool ReadDeclaredValue(const MaterialPropertyMap& properties,
+                       const ShaderProperty& property, Mathematics::Vector4& out)
+{
+    out = Mathematics::Vector4(property.Default[0], property.Default[1], property.Default[2], property.Default[3]);
+    const auto it = properties.find(property.Name);
+    if (it == properties.end())
+        return false;
+    const MaterialValue& value = it->second;
+    if (const float* asFloat = std::get_if<float>(&value))
+        out[0] = *asFloat;
+    else if (const int32_t* asInt = std::get_if<int32_t>(&value))
+        out[0] = static_cast<float>(*asInt);
+    else if (const bool* asBool = std::get_if<bool>(&value))
+        out[0] = *asBool ? 1.0f : 0.0f;
+    else if (const std::vector<float>* components = std::get_if<std::vector<float>>(&value))
+    {
+        const size_t count = std::min<size_t>(components->size(), property.ComponentCount());
+        for (size_t component = 0; component < count; ++component)
+            out[component] = (*components)[component];
+    }
+    return true;
+}
+
+bool EvaluateVisibleIf(const std::string& expression, const ShaderPropertyTable& table,
+                       const MaterialDocument& document)
+{
+    if (expression.empty())
+        return true;
+    std::string name = expression;
+    std::string expected;
+    bool negate = false;
+    if (const size_t notEqualAt = expression.find("!="); notEqualAt != std::string::npos)
+    {
+        name = expression.substr(0, notEqualAt);
+        expected = expression.substr(notEqualAt + 2);
+        negate = true;
+    }
+    else if (const size_t equalAt = expression.find('='); equalAt != std::string::npos)
+    {
+        name = expression.substr(0, equalAt);
+        expected = expression.substr(equalAt + 1);
+    }
+
+    std::string current;
+    bool truthy = false;
+    if (const ShaderProperty* property = table.Find(name))
+    {
+        Mathematics::Vector4 value;
+        ReadDeclaredValue(document.properties, *property, value);
+        truthy = value[0] != 0.0f;
+        if (property->Type == ShaderPropertyType::Enum)
+        {
+            const int index = static_cast<int>(value[0]);
+            if (index >= 0 && static_cast<size_t>(index) < property->EnumValues.size())
+                current = property->EnumValues[static_cast<size_t>(index)];
+        }
+        else if (property->Type == ShaderPropertyType::Bool)
+            current = truthy ? "true" : "false";
+        else
+            current = FormatFloat(value[0]);
+    }
+    else if (name == "alphaMode")
+    {
+        current = MaterialAlphaModeToString(document.alphaMode);
+        truthy = true;
+    }
+    else if (name == "lightingModel")
+    {
+        current = document.lightingModel;
+        truthy = true;
+    }
+    else
+        return true;
+
+    if (expected.empty())
+        return truthy;
+    const bool equal = EqualsIgnoreCase(current, expected);
+    return negate ? !equal : equal;
 }
 
 } // namespace GameEngine::Rendering

@@ -61,7 +61,7 @@ TEST(DirectTextureViewSampling, Mip1ViewSamplesRed)
     // Fill mip1 of src with solid red via clear
     auto clFill = dev->CreateCommandList(IDevice::QueueType::Graphics);
     clFill->Begin();
-    const float red[4] = {1.f,0.f,0.f,1.f};
+    const GameEngine::ColorLinear red(1.0f, 0.0f, 0.0f, 1.0f);
     clFill->ClearColorImageSubresource(th, 1, 0, red);
     // Transition mip1 to ShaderResource for sampling
     {

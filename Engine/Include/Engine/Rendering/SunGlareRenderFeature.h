@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace GameEngine::Mathematics
@@ -20,6 +21,9 @@ struct CameraData;
 
 namespace GameEngine::Engine::Renderer
 {
+
+struct SunGlareReport;
+struct SunGlareViewReport;
 
 // std140/push-constant mirror of GlarePC in sun_glare.vert / sun_glare.frag.
 struct SunGlarePushConstants
@@ -155,8 +159,29 @@ class SunGlareRenderFeature : public IRenderFeature
                                                                  const ::GameEngine::Mathematics::Vector3& sunDir,
                                                                  float discRadius);
 
+    /// Opens a report request, or returns the request that is open and not closed. SunGlareRenderNode adds an entry
+    /// for each view it declares until the request closes or its last owner releases it. Call on the thread that
+    /// declares the frame. The report has no lock because only that thread reads and writes it.
+    std::shared_ptr<SunGlareReport> OpenReport();
+
+    /// Adds the entry of `viewId` to the open report and returns it. Null when no report is open, the report is
+    /// closed, or the view has an entry. The pointer is valid until the next call. Call on the thread that declares
+    /// the frame. The report has no lock because only that thread reads and writes it.
+    SunGlareViewReport* BeginViewReport(uint32_t viewId);
+
+    /// The report pass's pipeline for `sampleCount`: the glare's vertex stage with the report's fragment stage. The
+    /// first call loads the report's packages. Invalid when they failed to load or the feature is not initialized.
+    ::GameEngine::Rendering::GraphicsPipelineId GetReportPipelineId(uint32_t sampleCount);
+    /// The layout that matches GetReportPipelineId(sampleCount). Its bindings are those of the glare's vertex stage.
+    const ::GameEngine::Rendering::DescriptorSetLayoutDesc& GetReportLayout(uint32_t sampleCount) const
+    {
+        return sampleCount > 1u ? m_ReportLayoutMS : m_ReportLayout;
+    }
+
   private:
     void InitializeCastersPipeline(::GameEngine::Rendering::IDevice& device);
+    ::GameEngine::Rendering::GraphicsPipelineId InternReportPipeline(
+        const char* packagePath, const char* name, ::GameEngine::Rendering::DescriptorSetLayoutDesc& outLayout);
 
     ::GameEngine::Rendering::IDevice* m_Device = nullptr;
     bool m_Initialized = false;
@@ -183,6 +208,13 @@ class SunGlareRenderFeature : public IRenderFeature
     // once per view per frame, and a linear scan beats a hash at that size. Reused across
     // frames so the per-frame refill does not allocate.
     std::vector<ViewSkyline> m_Skyline;
+    // The open report request. Weak: the request ends when its reader releases it.
+    std::weak_ptr<SunGlareReport> m_Report;
+    bool m_ReportPipelinesLoaded = false;
+    ::GameEngine::Rendering::GraphicsPipelineId m_ReportPipelineId{};
+    ::GameEngine::Rendering::GraphicsPipelineId m_ReportPipelineIdMS{};
+    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_ReportLayout{};
+    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_ReportLayoutMS{};
 };
 
 } // namespace GameEngine::Engine::Renderer

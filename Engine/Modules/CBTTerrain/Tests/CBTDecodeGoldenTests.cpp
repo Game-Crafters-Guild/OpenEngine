@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -624,6 +625,73 @@ TEST_P(CBTDecodeGoldenTest, GpuValidateIsSilentAtEditorDepth)
                 instance.ReadWorkQueueCounter(kWQSimplifyClassCounter),
                 instance.ReadWorkQueueCounter(kWQOverflowCounter));
     EXPECT_GT(finalLive, 100000u) << "refinement never reached the editor's regime";
+}
+
+namespace
+{
+// How far a stored corner of a planet of `radius` about `center` may lie off its sphere. The wide arm stores
+// (sector, local) from df64: 1 mm. The narrow arm stores fp32 world values: 1 mm plus half an fp32 step on each axis.
+double StoredCornerBound(bool narrowArm, const GameEngine::Mathematics::WorldPosition& center, float radius)
+{
+    constexpr double kBoundM = 1.0e-3;
+    if (!narrowArm)
+        return kBoundM;
+    const float reach = static_cast<float>(std::max({std::abs(center.X), std::abs(center.Y), std::abs(center.Z)})) + radius;
+    const double halfStep = 0.5 * static_cast<double>(std::nextafter(reach, 2.0f * reach) - reach);
+    return kBoundM + std::sqrt(3.0) * halfStep;
+}
+} // namespace
+
+// A 2 km planet whose entity stands at each center of kOffOriginPlanetCenters, with no relief: on each kernel arm
+// every corner the update stores lies on the sphere about the entity within StoredCornerBound.
+TEST_P(CBTDecodeGoldenTest, APlanetAwayFromTheOriginStoresItsCornersAboutItsEntity)
+{
+    constexpr float kRadius = 2000.0f;
+    constexpr uint32_t kSlots = 4096u;
+    const bool narrowArm = std::string(GetParam()) == "cbt_kernels_heap32.comp.spv";
+    for (const GameEngine::Mathematics::WorldPosition& center : kOffOriginPlanetCenters)
+    {
+        CBTInstance instance;
+        ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+        ASSERT_TRUE(instance.InitializeRoots(kDomainSpherical));
+        CBTClassifyDesc classify{};
+        classify.Mode = kClassifyDepthTarget;
+        classify.TargetDepth = kSphereBaseDepth + 4u; // uniform refinement: corners on every face
+        CBTFrameParams params{};
+        WritePlanet(params, TestPlanet{kRadius, 0.0f, 5.0f, 4u});
+        SetPlanetCenter(params, center);
+        for (uint32_t frame = 0; frame < 8u; ++frame)
+        {
+            auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
+            cl->Begin();
+            instance.RecordUpdate(*cl, classify, params, frame);
+            cl->End();
+            std::vector<CommandList*> lists{cl.get()};
+            m_Device->ExecuteCommandLists(lists);
+            m_Device->WaitForIdle();
+        }
+
+        const std::vector<uint32_t> heap = instance.DebugReadWords(CBTBinding::HeapID, kSlots * 2u);
+        const std::vector<uint32_t> verts =
+            instance.DebugReadWords(CBTBinding::CurrentVertex, kSlots * kVertexWordsPerSlot);
+        uint32_t corners = 0u;
+        double worst = 0.0;
+        for (uint32_t slot = 0; slot < kSlots; ++slot)
+        {
+            if (heap[slot * 2u] == 0u && heap[slot * 2u + 1u] == 0u)
+                continue;
+            for (uint32_t corner = 0; corner < 3u; ++corner)
+            {
+                const double fromCenter = ReadCornerWorld(verts, slot, corner).ExactOffsetFrom(center).Length();
+                worst = std::max(worst, std::abs(fromCenter - kRadius));
+                ++corners;
+            }
+        }
+        ASSERT_GT(corners, 192u) << "refinement did not converge";
+        EXPECT_LT(worst, StoredCornerBound(narrowArm, center, kRadius))
+            << "a stored corner is off the sphere about (" << center.X << ", " << center.Y << ", " << center.Z
+            << ") (" << GetParam() << ")";
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(HeapArms, CBTDecodeGoldenTest,

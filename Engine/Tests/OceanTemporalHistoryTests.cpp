@@ -112,7 +112,7 @@ struct OceanShadowProbeNode final : IRenderPipelineNode
     void DeclareForView(ViewDeclare& d) override
     {
         OceanParamsGPU params{};
-        s_Declared = s_Sim && s_Sim->DeclareForView(d, params);
+        s_Declared = s_Sim && s_Sim->DeclareForView(d, params, OceanAnchor{});
     }
 };
 OceanShadowSim* OceanShadowProbeNode::s_Sim = nullptr;
@@ -277,6 +277,97 @@ TEST(OceanShadowSimTest, DeclaresEveryFrameAcrossDeviceSlotWraps)
 
         OceanShadowProbeNode::s_Sim = nullptr;
         depthEmit.Reset();
+        rs.Shutdown();
+    }
+    device->Shutdown();
+}
+
+// A released view frees its ocean shadow history at the release, with no later frame.
+TEST(OceanShadowSimTest, AReleasedViewFreesItsShadowHistory)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        const CameraId cameraId = rs.Views().AllocateCamera("OceanShadowReleaseCamera");
+        CameraData camera{};
+        camera.proj[0][0] = 1.0f;
+        camera.proj[1][1] = 1.0f;
+        camera.proj[2][2] = 0.001f;
+        camera.proj[2][3] = 1.0f;
+        camera.proj[3][2] = 0.1f;
+        camera.view = Mathematics::Matrix4x4::Identity();
+        camera.viewProj = Mathematics::Matrix4x4::Identity();
+        rs.Views().SetCameraData(cameraId, ::GameEngine::Tests::TestCameraWithEye(camera), {0.1f, 1000.0f});
+        const ViewId viewId = rs.Views().AllocateView("OceanShadowReleaseView", cameraId);
+        rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
+        ViewClearConfig clear{};
+        clear.clearColor = true;
+        clear.clearDepth = true;
+        rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
+        auto depthEmit = rs.RegisterDepthEmit(
+            [&](DepthEmitContext& ctx, DepthPassType passType)
+            {
+                if (ctx.ViewId == viewId && passType == DepthPassType::ShadowCascade)
+                    ctx.Services->EmitDepthCommand(ctx.ViewId, passType, DrawCommand{});
+            });
+
+        RenderPipelineNodeRegistry registry;
+        ASSERT_TRUE(registry.Register(
+            "ShadowMap", [] { return std::make_unique<Nodes::ShadowMapNode>(); }, true));
+        ASSERT_TRUE(registry.Register(
+            "OceanShadowProbe", [] { return std::make_unique<OceanShadowProbeNode>(); }, true));
+        RenderPipelineBlueprint blueprint;
+        blueprint.pipelineName = "OceanShadowReleaseTest";
+        blueprint.passes.push_back(
+            MakePass("CSM", "ShadowMap", R"({"id":"CSM","type":"ShadowMap","buffer":"ShadowData"})"));
+        blueprint.passes.push_back(
+            MakePass("Ocean", "OceanShadowProbe", R"({"id":"Ocean","type":"OceanShadowProbe"})"));
+        RenderPipelineInstance instance(rs, registry);
+        instance.SetBlueprint(blueprint);
+
+        OceanShadowSim sim;
+        OceanShadowSettings settings{};
+        settings.Enabled = true;
+        settings.Resolution = kShadowResolution;
+        settings.CascadeCount = 1u;
+        sim.SetSettings(settings);
+        OceanShadowProbeNode::s_Sim = &sim;
+
+        FramePools pools(device.get());
+        RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0u);
+        const auto color = frame.ImportPersistentTexture(
+            "OceanShadowRelease.Color",
+            TargetDesc(TextureFormat::RGBA8_UNORM, static_cast<uint32_t>(TextureUsage::RenderTarget)));
+        const auto depth = frame.ImportPersistentTexture(
+            "OceanShadowRelease.Depth",
+            TargetDesc(TextureFormat::D32_FLOAT,
+                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource)));
+        rs.BeginWorldDrawFrame();
+        rs.BuildWorldBatchKeys();
+        ExtractedLight sun{};
+        sun.type = GameEngine::Components::LightType::Directional;
+        sun.castsShadows = 1;
+        sun.castsLight = 1;
+        sun.directionWS[1] = -1.0f;
+        sun.cascadeCount = 1;
+        rs.SubmitLight(0u, sun);
+        OceanShadowProbeNode::s_Declared = false;
+        const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
+        const std::vector<ViewDesc> views(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
+        instance.Declare(frame, targets, views);
+        ASSERT_TRUE(OceanShadowProbeNode::s_Declared) << "the shadow accumulation declared nothing";
+        ASSERT_TRUE(sim.GetTexture(viewId).IsValid()) << "the view has no shadow history";
+
+        ASSERT_TRUE(rs.Views().ReleaseView(viewId));
+        EXPECT_FALSE(sim.GetTexture(viewId).IsValid()) << "the released view keeps its shadow history";
+
+        OceanShadowProbeNode::s_Sim = nullptr;
+        depthEmit.Reset();
+        device->WaitForIdle();
         rs.Shutdown();
     }
     device->Shutdown();

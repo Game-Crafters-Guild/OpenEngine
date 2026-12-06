@@ -17,8 +17,8 @@ namespace GameEngine::ECS
 /// and a snapshot concatenates two windows), so a comparison sort's cost
 /// depends on who wrote this frame. This pass costs the same either way.
 ///
-/// The order is by entity index, then by id. An index that appears with two
-/// ids (destroyed and reused within the window) and a handle at or past
+/// The order is by entity index, then by version. An index that appears with two
+/// versions (destroyed and reused within the window) and a handle at or past
 /// `indexBound` (stale, from a shrunk world) are both kept; they are the only
 /// entries that go through a comparison sort, and there are normally none.
 ///
@@ -27,7 +27,7 @@ namespace GameEngine::ECS
 class OrderedHandleSet
 {
 public:
-    /// Reorders `handles` in place: unique, by entity index, then id.
+    /// Reorders `handles` in place: unique, by entity index, then version.
     void OrderUnique(std::vector<EntityHandle>& handles, std::size_t indexBound);
 
     /// Entries the last call ordered with a comparison sort (reused indices
@@ -35,7 +35,7 @@ public:
     std::size_t GetComparisonSortedCountForTesting() const { return m_ComparisonSorted; }
 
 private:
-    std::vector<uint32_t> m_SeenId;      // per index: the first id seen this call (valid where its bit is set)
+    std::vector<EntityHandle> m_Seen;    // per index: the first handle seen this call (valid where its bit is set)
     std::vector<uint64_t> m_Present;     // one bit per index seen this call; all zero between calls
     std::vector<EntityHandle> m_Extra;   // the comparison-sorted remainder
     std::size_t m_ComparisonSorted = 0;

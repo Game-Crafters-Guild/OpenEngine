@@ -9,11 +9,12 @@
 #include "Rendering/Core/RecomputeElision.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Types/ScopedSubscription.h"
+#include "Types/Types.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 
 namespace GameEngine::Engine::Renderer
 {
@@ -88,6 +89,11 @@ class ShadowReceiverReduce
     static void DispatchGroups(uint32_t width, uint32_t height, uint32_t& outX, uint32_t& outY);
 
   private:
+    // Tests read the views' elision gates and the settle count (RenderPipelineDeclareTests.cpp).
+    friend struct ShadowReceiverReduceTestAccess;
+
+    // The reduce waits this many identical frames before idle elision skips it.
+    static constexpr uint32_t kElisionSettleFrames = 3;
 
     // One view's reduce, captured at node time and declared late.
     struct Request
@@ -127,13 +133,21 @@ class ShadowReceiverReduce
     void Record(Rendering::RenderGraph::RGContext& ctx, ShadowMapRenderFeature& feature,
                 const Request& request, Rendering::BufferHandle slot,
                 Rendering::BufferHandle params, uint64_t paramsOffset) const;
+    // Erases the released view's elision gate (ViewRegistry::RegisterViewReleased).
+    void ReleaseView(Rendering::ViewId view);
 
     Rendering::IDevice* m_Device = nullptr;
     ReducePipeline m_SingleSample;
     ReducePipeline m_Multisampled;
     Rendering::SamplerHandle m_Sampler;
     bool m_LoadAttempted = false;
-    std::unordered_map<uint32_t, ElisionGate> m_Elision; // keyed by ViewId
+    // The input record of every view: each IsElided refills it and the view's gate copies it, so it keeps its storage.
+    Rendering::ElisionInputBlob m_ElisionInputs;
+    // Keyed by ViewId. An insert or an erase moves the gates: a declare holds its gate from its one lookup to the
+    // end of IsElided, and nothing in between inserts or erases.
+    FastHashMap<uint32_t, ElisionGate> m_Elision;
+    // Made at the first declare; erases a view's gate when the view is released.
+    ScopedSubscription m_ViewReleased;
 };
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

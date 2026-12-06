@@ -1,12 +1,17 @@
 #include "NativeScripting/EngineBuildIdentity.h"
 
-#include "NativeScripting/BuildCacheRecord.h" // Fnv1aHash / ToHexDigest
+#include "NativeScripting/BuildCacheRecord.h" // ToHexDigest
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <string>
 #include <vector>
+
+#if !defined(GE_BUILD_CONFIG)
+#error "A target that compiles this file must define GE_BUILD_CONFIG=\"$<CONFIG>\" (EngineBuildConfiguration)"
+#endif
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -321,9 +326,14 @@ const std::string& EngineBuildIdentity()
     // relinked underneath a running process.
     static const std::string identity = [] {
         const std::string stamp = ReadImageStamp();
-        return stamp.empty() ? std::string{} : ToHexDigest(Fnv1aHash(stamp));
+        return stamp.empty() ? std::string{} : ToHexDigest(Hashing::Fnv1a64(stamp));
     }();
     return identity;
+}
+
+std::string_view EngineBuildConfiguration()
+{
+    return GE_BUILD_CONFIG;
 }
 
 std::string ReadBinaryLinkStamp(const std::filesystem::path& binary)

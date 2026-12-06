@@ -1,5 +1,5 @@
 #include "Inspectors/LensFlareSourceInspector.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "InspectorRegistry.h"
 
@@ -15,6 +15,7 @@
 #include "ECS/Entity.h"
 #include "Inspectors/DefaultComponentInspector.h"
 #include "Inspectors/InspectorColorSwatchRow.h"
+#include "Inspectors/InspectorComponent/InspectorColorPickerEdit.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Panels/ColorPicker.h"
@@ -58,35 +59,41 @@ namespace
 using FlareAsset = LensFlareDefinitionAsset;
 using FlareMutation = std::function<void(FlareAsset&)>;
 
-Editor::UndoRedoService::SnapshotTarget MakeFlareSnapshotTarget(FlareAsset* flare,
-                                                                 std::string label)
+bool CaptureFlareFile(FlareAsset* const& flare, Editor::UndoRedoService::SnapshotTarget::Snapshot& out)
 {
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.debugLabel = std::move(label);
-    target.Capture = [flare](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
+    if (!flare)
+        return false;
+    GameEngine::ByteBuffer bytes;
+    if (!GameEngine::ReadFileBytesShared(flare->GetPath(), bytes))
+        return false;
+    out.assign(bytes.begin(), bytes.end());
+    return true;
+}
+
+// Writes the file only when its bytes differ, then reloads the asset.
+bool ApplyFlareFile(FlareAsset* const& flare, const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
+{
+    if (!flare)
+        return false;
+    GameEngine::ByteBuffer current;
+    if (!GameEngine::ReadFileBytesShared(flare->GetPath(), current) ||
+        !std::equal(current.begin(), current.end(), snapshot.begin(), snapshot.end()))
     {
-        if (!flare)
-            return false;
-        GameEngine::ByteBuffer bytes;
-        if (!GameEngine::ReadFileBytesShared(flare->GetPath(), bytes))
-            return false;
-        out.assign(bytes.begin(), bytes.end());
-        return true;
-    };
-    target.Apply = [flare](const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot) -> bool
-    {
-        if (!flare)
-            return false;
         std::ofstream stream(flare->GetPath(), std::ios::binary | std::ios::trunc);
         if (!stream.is_open())
             return false;
         if (!snapshot.empty())
-            stream.write(reinterpret_cast<const char*>(snapshot.data()),
-                         static_cast<std::streamsize>(snapshot.size()));
+            stream.write(reinterpret_cast<const char*>(snapshot.data()), static_cast<std::streamsize>(snapshot.size()));
         stream.close();
-        return stream.good() && flare->Reload() == ReloadOutcome::Reloaded;
-    };
-    return target;
+        if (!stream.good())
+            return false;
+    }
+    return flare->Reload() == ReloadOutcome::Reloaded;
+}
+
+Editor::UndoRedoService::SnapshotTarget MakeFlareSnapshotTarget(FlareAsset* flare)
+{
+    return Editor::UndoRedoService::SnapshotTarget(flare, &CaptureFlareFile, &ApplyFlareFile);
 }
 
 void CommitFlareChange(FlareAsset* flare,
@@ -98,7 +105,7 @@ void CommitFlareChange(FlareAsset* flare,
         return;
     if (undo)
     {
-        auto edit = undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(flare, label));
+        auto edit = undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(flare));
         mutation(*flare);
         if (!flare->Save())
         {
@@ -135,7 +142,7 @@ void AddFlareFloatValue(UIElement* parent,
             if (!flare)
                 return;
             if (undo && !edit->has_value())
-                edit->emplace(undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(flare, label)));
+                edit->emplace(undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(flare)));
             mutation(*flare, v);
         },
         [flare, undo, label, edit, mutation](float v)
@@ -587,6 +594,83 @@ void UpdateFlareElementHeaderColor(FlareElementPreview* preview,
         swatch->SetTooltip("Tint " + FormatFlareColor(color));
 }
 
+void RefreshFlarePicker(FlareAsset& flare, Editor::UndoRedoService* undo, const FlareColorAccess& access,
+                        const LensFlare::Color& original, const std::function<void()>& refresh,
+                        Editor::EditChangeKind kind)
+{
+    if (kind == Editor::EditChangeKind::Commit)
+        return;
+    if (kind == Editor::EditChangeKind::UndoRedo)
+    {
+        if (undo)
+            (void)flare.Reload();
+        else if (LensFlare::Color* color = access(flare))
+            *color = original;
+    }
+    if (refresh)
+        refresh();
+}
+
+void UpdateFlareColorRow(FlareAsset& flare, const FlareColorAccess& access,
+                         const UIElement::WeakRef<UIElement>& swatchRef,
+                         const UIElement::WeakRef<Label>& valueLabelRef, const FlareColorUiChanged& onColorUiChanged)
+{
+    LensFlare::Color* current = access(flare);
+    UIElement* swatch = swatchRef.Get();
+    Label* valueLabel = valueLabelRef.Get();
+    if (!current || !swatch || !valueLabel)
+        return;
+    uint32_t currentArgb = 0u;
+    float currentIntensity = 1.0f;
+    FlareColorToPickerState(*current, currentArgb, currentIntensity);
+    InspectorUI::StyleColorSwatch(swatch, currentArgb);
+    valueLabel->SetText(FormatFlareColor(*current));
+    if (onColorUiChanged)
+        onColorUiChanged(*current);
+}
+
+void HandleFlareColorPress(FlareAsset* flare, Editor::UndoRedoService* undo, const std::string& label,
+                           const FlareColorAccess& access, const OpenColorPickerWindowFn& openPicker,
+                           const std::function<void()>& updateUi, UIEvent& event)
+{
+    if (event.Button != 0)
+        return;
+    event.Stop();
+    if (!openPicker || !flare)
+        return;
+    LensFlare::Color* current = access(*flare);
+    if (!current)
+        return;
+    const LensFlare::Color original = *current;
+    uint32_t initialArgb = 0u;
+    float initialIntensity = 1.0f;
+    FlareColorToPickerState(original, initialArgb, initialIntensity);
+
+    const std::string changeName = "Change " + label;
+    InspectorUI::InspectorColorPickerEdit::Binding binding;
+    binding.Undo = undo;
+    binding.Label = changeName;
+    binding.MakeTarget = [flare]
+    {
+        return MakeFlareSnapshotTarget(flare);
+    };
+    binding.Write = [flare, access](uint32_t newArgb, float newIntensity, Editor::EditChangeKind)
+    {
+        if (LensFlare::Color* color = access(*flare))
+            *color = PickerStateToFlareColor(newArgb, newIntensity);
+    };
+    binding.Changed = [flare, undo, access, original, updateUi](Editor::EditChangeKind kind)
+    {
+        RefreshFlarePicker(*flare, undo, access, original, updateUi, kind);
+    };
+    binding.Persist = [flare]
+    {
+        return flare->Save();
+    };
+    binding.Applied = updateUi;
+    openPicker(initialArgb, initialIntensity, InspectorUI::InspectorColorPickerEdit::Bind(std::move(binding)));
+}
+
 void AddFlareColorPickerRow(UIElement* parent,
                             const std::string& label,
                             FlareAsset* flare,
@@ -631,94 +715,12 @@ void AddFlareColorPickerRow(UIElement* parent,
     const auto updateUi = [flare, access, swatchRef = UIElement::MakeWeakRef(swatchRaw),
                            valueLabelRef = UIElement::MakeWeakRef(valueLabelRaw), onColorUiChanged]
     {
-        LensFlare::Color* current = access(*flare);
-        UIElement* swatch = swatchRef.Get();
-        Label* valueLabel = valueLabelRef.Get();
-        if (!current || !swatch || !valueLabel)
-            return;
-        uint32_t currentArgb = 0u;
-        float currentIntensity = 1.0f;
-        FlareColorToPickerState(*current, currentArgb, currentIntensity);
-        InspectorUI::StyleColorSwatch(swatch, currentArgb);
-        valueLabel->SetText(FormatFlareColor(*current));
-        if (onColorUiChanged)
-            onColorUiChanged(*current);
+        UpdateFlareColorRow(*flare, access, swatchRef, valueLabelRef, onColorUiChanged);
     };
 
     const auto clickHandler = [flare, undo, label, access, openPicker, updateUi](UIEvent& event)
     {
-        if (event.Button != 0)
-            return;
-        event.Stop();
-        if (!openPicker || !flare)
-            return;
-        LensFlare::Color* current = access(*flare);
-        if (!current)
-            return;
-        const LensFlare::Color original = *current;
-        uint32_t initialArgb = 0u;
-        float initialIntensity = 1.0f;
-        FlareColorToPickerState(original, initialArgb, initialIntensity);
-
-        using OptionalEdit = std::optional<Editor::UndoRedoService::InteractiveEdit>;
-        auto edit = std::make_shared<OptionalEdit>();
-        const std::string changeName = "Change " + label;
-        const auto preview = [flare, undo, access, edit, changeName, updateUi](
-                                 uint32_t newArgb, float newIntensity)
-        {
-            if (undo && !edit->has_value())
-                edit->emplace(undo->BeginInteractiveEdit(
-                    changeName, MakeFlareSnapshotTarget(flare, changeName)));
-            if (LensFlare::Color* color = access(*flare))
-                *color = PickerStateToFlareColor(newArgb, newIntensity);
-            updateUi();
-        };
-
-        ColorPickerCallbacks callbacks;
-        callbacks.onValueChanging = preview;
-        callbacks.onApply = [flare, undo, access, edit, changeName, updateUi](
-                                uint32_t newArgb, float newIntensity)
-        {
-            const LensFlare::Color next = PickerStateToFlareColor(newArgb, newIntensity);
-            if (edit->has_value())
-            {
-                if (LensFlare::Color* color = access(*flare))
-                    *color = next;
-                auto finished = std::move(edit->value());
-                edit->reset();
-                if (flare->Save())
-                    finished.Commit();
-                else
-                {
-                    finished.Cancel();
-                    (void)flare->Reload();
-                }
-            }
-            else
-            {
-                CommitFlareChange(flare, undo, changeName, [access, next](FlareAsset& asset)
-                {
-                    if (LensFlare::Color* color = access(asset))
-                        *color = next;
-                });
-            }
-            updateUi();
-        };
-        callbacks.onCancel = [flare, access, edit, original, updateUi]
-        {
-            if (edit->has_value())
-            {
-                auto cancelled = std::move(edit->value());
-                edit->reset();
-                cancelled.Cancel();
-            }
-            else if (LensFlare::Color* color = access(*flare))
-            {
-                *color = original;
-            }
-            updateUi();
-        };
-        openPicker(initialArgb, initialIntensity, std::move(callbacks));
+        HandleFlareColorPress(flare, undo, label, access, openPicker, updateUi, event);
     };
 
     swatchRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
@@ -916,7 +918,7 @@ void BuildCurveEditor(UIElement* parent,
             return;
         if (undo && !edit->has_value())
             edit->emplace(undo->BeginInteractiveEdit(changeName,
-                                                      MakeFlareSnapshotTarget(flare, changeName)));
+                                                      MakeFlareSnapshotTarget(flare)));
         StoreFlareEditorKeys(*flare, angleCurve, NormalizeFlareEditorKeys(raw));
     };
     const auto commit = [flare, undo, edit, angleCurve, changeName, graphRaw](
@@ -1224,7 +1226,7 @@ struct FlareVisibilityPaintEdit
         if (Undo && Flare)
         {
             constexpr const char* label = "Change Flare Element Visibility";
-            Edit.emplace(Undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(Flare, label)));
+            Edit.emplace(Undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(Flare)));
         }
     }
 

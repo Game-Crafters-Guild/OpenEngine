@@ -121,6 +121,14 @@ TEST_F(NavigationAgentInspectorTest, ShowsTheSurfaceRowAndTheReasonOfAFailedOrde
     EXPECT_TRUE(traits.HideInInspector);
 }
 
+TEST_F(NavigationAgentInspectorTest, ShowsTheTurnSpeedRowWithTheMovementRows)
+{
+    Build(NavigationAgentState{});
+    const std::vector<std::string> texts = Texts();
+    EXPECT_TRUE(Contains(texts, "Acceleration"));
+    EXPECT_TRUE(Contains(texts, "Turn Speed"));
+}
+
 TEST_F(NavigationAgentInspectorTest, TheStatusFollowsTheOrderWhileTheSimulationRuns)
 {
     NavigationAgentState state{};

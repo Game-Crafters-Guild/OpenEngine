@@ -35,8 +35,8 @@ static constexpr EnumEntry<CubeLutInputEncoding> kInputEncodings[] = {
 };
 
 // The preview's owner: one asset inspector is shown at a time, and no entity's inspector uses this
-// id (theirs are entity ids + 1).
-constexpr uint32_t kAssetInspectorPreviewOwner = std::numeric_limits<uint32_t>::max();
+// id (theirs are the entity's Bits() + 1).
+constexpr uint64_t kAssetInspectorPreviewOwner = std::numeric_limits<uint64_t>::max();
 
 std::string FormatNumber(float value)
 {

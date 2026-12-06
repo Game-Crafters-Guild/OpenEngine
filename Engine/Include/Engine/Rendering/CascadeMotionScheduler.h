@@ -126,6 +126,8 @@ class CascadeMotionScheduler
                         const std::array<uint64_t, kMaxCascades>& staleness,
                         uint32_t motionCap, uint32_t maxAge, CascadeMotionSource source);
 
+    /// Erases a released view's stats.
+    void ReleaseView(uint32_t viewId);
     void Reset();
 
     struct Stats

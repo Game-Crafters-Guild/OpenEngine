@@ -1,12 +1,18 @@
 #pragma once
 
+#include "Types/Fnv1a.h"
+
 #include <algorithm>
 #include <cctype>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -34,15 +40,9 @@ template <std::size_t Capacity>
     return std::string_view(chars, length);
 }
 
-/// `count` followed by the noun that agrees with it: "1 entity", "0 entities", "3 entities".
-/// English plurals are irregular, so the caller spells both forms.
-inline std::string FormatCount(std::size_t count, std::string_view singular, std::string_view plural)
-{
-    std::string text = std::to_string(count);
-    text += ' ';
-    text += count == 1 ? singular : plural;
-    return text;
-}
+/// U+00A0 in UTF-8. Text wraps only at ordinary spaces, so put this between a number and its unit
+/// to keep the two on one line.
+inline constexpr char kNoBreakSpace[] = "\xC2\xA0";
 
 /// `value` in decimal with a comma between each group of three digits: "4,194,304". For counts a
 /// person reads (samples, bytes), where an ungrouped "4194304" has to be counted by eye.
@@ -60,6 +60,17 @@ inline std::string FormatGroupedInteger(unsigned long long value)
     return text;
 }
 
+/// `count` with its digits grouped as FormatGroupedInteger groups them, followed by the noun that
+/// agrees with it: "1 entity", "0 entities", "1,024 entities". English plurals are irregular, so
+/// the caller spells both forms.
+inline std::string FormatCount(std::size_t count, std::string_view singular, std::string_view plural)
+{
+    std::string text = FormatGroupedInteger(count);
+    text += ' ';
+    text += count == 1 ? singular : plural;
+    return text;
+}
+
 /// `bytes` in mebibytes for a person to read: one decimal below 10 MiB ("4.5 MiB"), whole above
 /// ("773 MiB"), where a tenth of a mebibyte no longer tells a reader anything.
 inline std::string FormatMebibytes(unsigned long long bytes)
@@ -70,21 +81,58 @@ inline std::string FormatMebibytes(unsigned long long bytes)
     return text;
 }
 
+namespace Detail
+{
+
+/// `c` with the ASCII letters A to Z lowered to a to z; every other byte is kept, in any C locale.
+constexpr char ToLowerAsciiLetter(char c)
+{
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+/// `c` with the ASCII letters a to z raised to A to Z; every other byte is kept, in any C locale.
+constexpr char ToUpperAsciiLetter(char c)
+{
+    return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+}
+
+} // namespace Detail
+
+/// `sv` with its ASCII letters A to Z lowered to a to z; every other byte is kept, in any C locale.
 inline std::string ToLowerAscii(std::string_view sv)
 {
     std::string s(sv);
-    std::transform(s.begin(), s.end(), s.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::ranges::transform(s, s.begin(), Detail::ToLowerAsciiLetter);
     return s;
+}
+
+/// `text` with the ASCII letters A to Z lowered to a to z; every other wide unit is kept.
+inline std::wstring ToLowerAscii(std::wstring_view text)
+{
+    std::wstring lowered(text);
+    for (wchar_t& unit : lowered)
+    {
+        if (unit >= L'A' && unit <= L'Z')
+            unit = static_cast<wchar_t>(unit + (L'a' - L'A'));
+    }
+    return lowered;
 }
 
 /// `sv` with the ASCII letters a to z raised to A to Z; every other byte is kept.
 inline std::string ToUpperAscii(std::string_view sv)
 {
     std::string s(sv);
-    std::transform(s.begin(), s.end(), s.begin(),
-        [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    std::ranges::transform(s, s.begin(), Detail::ToUpperAsciiLetter);
     return s;
+}
+
+/// `text` with its first byte raised from a to z to A to Z; every other byte is kept: "notLoaded" gives "NotLoaded".
+inline std::string CapitalizeFirstAscii(std::string_view text)
+{
+    std::string capitalized(text);
+    if (!capitalized.empty())
+        capitalized[0] = Detail::ToUpperAsciiLetter(capitalized[0]);
+    return capitalized;
 }
 
 /// The fields of `text` between each `delimiter`, as views into `text`: "a,,b" gives "a", "" and
@@ -108,6 +156,44 @@ inline std::vector<std::string_view> Split(std::string_view text, char delimiter
 template <TemporaryString Text>
 std::vector<std::string_view> Split(Text&& text, char delimiter) = delete;
 
+/// The fields of `text` between each byte that is one of `delimiters`, as views that live as long as the text.
+/// Empty fields are kept, so a leading delimiter gives an empty first field: SplitAtAnyOf("_a-b", "_-") gives
+/// "", "a" and "b". An empty `text` gives no fields, and an empty `delimiters` gives `text` as one field.
+inline std::vector<std::string_view> SplitAtAnyOf(std::string_view text, std::string_view delimiters)
+{
+    std::vector<std::string_view> fields;
+    if (text.empty())
+        return fields;
+    std::size_t start = 0;
+    for (std::size_t at = text.find_first_of(delimiters); at != std::string_view::npos;
+         at = text.find_first_of(delimiters, start))
+    {
+        fields.push_back(text.substr(start, at - start));
+        start = at + 1;
+    }
+    fields.push_back(text.substr(start));
+    return fields;
+}
+
+template <TemporaryString Text>
+std::vector<std::string_view> SplitAtAnyOf(Text&& text, std::string_view delimiters) = delete;
+
+/// `text` without the bytes of `characters` at either end, as a view that lives as long as `text`:
+/// TrimAnyOfView(" \ta b\r", " \t\r") gives "a b". Each byte is compared by value, so the locale does not change
+/// the result. An empty `characters` gives `text`; a text made only of those bytes gives the empty view at the
+/// end of `text`.
+inline std::string_view TrimAnyOfView(std::string_view text, std::string_view characters)
+{
+    const std::size_t first = text.find_first_not_of(characters);
+    if (first == std::string_view::npos)
+        return text.substr(text.size());
+    const std::size_t last = text.find_last_not_of(characters);
+    return text.substr(first, last - first + 1);
+}
+
+template <TemporaryString Text>
+std::string_view TrimAnyOfView(Text&& text, std::string_view characters) = delete;
+
 /// The elements of `parts` (anything that converts to std::string_view) with `separator` between
 /// each pair: Join({"a", "b"}, ", ") is "a, b". An empty range gives an empty string.
 template <std::ranges::input_range Range>
@@ -122,6 +208,25 @@ std::string Join(const Range& parts, std::string_view separator)
             text += separator;
         text += std::string_view(part);
         first = false;
+    }
+    return text;
+}
+
+/// The elements of `parts` with `separator` between each pair and `lastSeparator` before the last one, as a
+/// sentence lists them: Join({"a", "b", "c"}, ", ", " and ") is "a, b and c", and two elements give "a and b".
+template <std::ranges::forward_range Range>
+    requires std::convertible_to<std::ranges::range_reference_t<const Range&>, std::string_view>
+std::string Join(const Range& parts, std::string_view separator, std::string_view lastSeparator)
+{
+    std::string text;
+    const auto count = std::ranges::distance(parts);
+    std::ranges::range_difference_t<const Range> index = 0;
+    for (const auto& part : parts)
+    {
+        if (index > 0)
+            text += index + 1 == count ? lastSeparator : separator;
+        text += std::string_view(part);
+        ++index;
     }
     return text;
 }
@@ -157,28 +262,23 @@ inline bool ContainsIgnoreCase(std::string_view haystack, std::string_view needl
         return true;
     if (needle.size() > haystack.size())
         return false;
-    auto toLower = [](unsigned char c) { return static_cast<char>(std::tolower(c)); };
-    auto it = std::search(haystack.begin(), haystack.end(),
-                          needle.begin(), needle.end(),
-                          [&](char a, char b) { return toLower(a) == toLower(b); });
-    return it != haystack.end();
+    return !std::ranges::search(haystack, needle, {}, Detail::ToLowerAsciiLetter, Detail::ToLowerAsciiLetter).empty();
 }
 
-// Case-insensitive prefix check.
+// Case-insensitive prefix check (ASCII letters only, as ToLowerAscii).
 inline bool StartsWithIgnoreCase(std::string_view haystack, std::string_view prefix)
 {
     if (prefix.size() > haystack.size())
         return false;
     for (size_t i = 0; i < prefix.size(); ++i)
     {
-        if (std::tolower(static_cast<unsigned char>(haystack[i])) !=
-            std::tolower(static_cast<unsigned char>(prefix[i])))
+        if (Detail::ToLowerAsciiLetter(haystack[i]) != Detail::ToLowerAsciiLetter(prefix[i]))
             return false;
     }
     return true;
 }
 
-// Case-insensitive suffix check.
+// Case-insensitive suffix check (ASCII letters only, as ToLowerAscii).
 inline bool EndsWithIgnoreCase(std::string_view haystack, std::string_view suffix)
 {
     if (suffix.size() > haystack.size())
@@ -186,31 +286,105 @@ inline bool EndsWithIgnoreCase(std::string_view haystack, std::string_view suffi
     const size_t off = haystack.size() - suffix.size();
     for (size_t i = 0; i < suffix.size(); ++i)
     {
-        if (std::tolower(static_cast<unsigned char>(haystack[off + i])) !=
-            std::tolower(static_cast<unsigned char>(suffix[i])))
+        if (Detail::ToLowerAsciiLetter(haystack[off + i]) != Detail::ToLowerAsciiLetter(suffix[i]))
             return false;
     }
     return true;
 }
 
-// Case-insensitive equality.
+// Case-insensitive equality: true when ToLowerAscii(a) equals ToLowerAscii(b). Builds no string.
 inline bool EqualsIgnoreCase(std::string_view a, std::string_view b)
 {
     return a.size() == b.size() && StartsWithIgnoreCase(a, b);
+}
+
+namespace Hashing
+{
+
+/// Fnv1a64 of `text` with the ASCII letters A to Z lowered to a to z: the value of
+/// Fnv1a64(ToLowerAscii(text), seed), with no copy. The hash that matches EqualsIgnoreCase.
+constexpr std::uint64_t Fnv1a64IgnoreCase(std::string_view text,
+                                          std::uint64_t seed = kFnv1a64OffsetBasis) noexcept
+{
+    std::uint64_t hash = seed;
+    for (const char character : text)
+    {
+        hash ^= static_cast<unsigned char>(Detail::ToLowerAsciiLetter(character));
+        hash *= kFnv1a64Prime;
+    }
+    return hash;
+}
+
+} // namespace Hashing
+
+/// True when ToLowerAscii(a) sorts before ToLowerAscii(b), bytes compared unsigned as std::string does.
+/// Builds no string.
+inline bool LessIgnoreCase(std::string_view a, std::string_view b)
+{
+    const std::size_t common = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < common; ++i)
+    {
+        const auto left = static_cast<unsigned char>(Detail::ToLowerAsciiLetter(a[i]));
+        const auto right = static_cast<unsigned char>(Detail::ToLowerAsciiLetter(b[i]));
+        if (left != right)
+            return left < right;
+    }
+    return a.size() < b.size();
+}
+
+/// True when `c` is an ASCII digit, 0 to 9. Every other byte gives false, a byte over 127 too, in any C locale.
+constexpr bool IsAsciiDigit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+/// True when `c` is an ASCII letter, A to Z or a to z. Every other byte gives false, a byte over 127 too, in any C locale.
+constexpr bool IsAsciiLetter(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/// True when `c` is an ASCII letter (A to Z, a to z) or an ASCII digit (0 to 9). Every other byte gives false,
+/// a byte over 127 too, in any C locale.
+constexpr bool IsAsciiAlphanumeric(char c)
+{
+    return IsAsciiDigit(c) || IsAsciiLetter(c);
+}
+
+/// True when `text` is an ASCII identifier: an ASCII letter or '_' first, then ASCII letters, digits and '_'.
+/// An empty text, or a text with a byte over 127 at any position, gives false, in any C locale.
+constexpr bool IsAsciiIdentifier(std::string_view text)
+{
+    if (text.empty() || !(IsAsciiLetter(text.front()) || text.front() == '_'))
+        return false;
+    return std::ranges::all_of(text, [](char c) { return IsAsciiAlphanumeric(c) || c == '_'; });
+}
+
+/// True when `character` is an ASCII control character: below 0x20, or 0x7F.
+inline bool IsControlCharacter(char character)
+{
+    constexpr unsigned char kFirstPrintable = 0x20;
+    constexpr unsigned char kDelete = 0x7F;
+    const auto byte = static_cast<unsigned char>(character);
+    return byte < kFirstPrintable || byte == kDelete;
 }
 
 /// True when `text` holds an ASCII control character (below 0x20, or 0x7F), a byte no
 /// name or path a user authors contains.
 inline bool ContainsControlCharacter(std::string_view text)
 {
-    constexpr unsigned char kFirstPrintable = 0x20;
-    constexpr unsigned char kDelete = 0x7F;
-    return std::any_of(text.begin(), text.end(),
-                       [](char character)
-                       {
-                           const auto byte = static_cast<unsigned char>(character);
-                           return byte < kFirstPrintable || byte == kDelete;
-                       });
+    return std::any_of(text.begin(), text.end(), IsControlCharacter);
+}
+
+/// `text` without its ASCII control characters, for text another program printed and a label
+/// shows: such a byte can move the cursor or color the text. UTF-8 bytes are kept.
+inline std::string RemoveControlCharacters(std::string_view text)
+{
+    std::string kept;
+    kept.reserve(text.size());
+    std::copy_if(text.begin(), text.end(), std::back_inserter(kept),
+                 [](char character) { return !IsControlCharacter(character); });
+    return kept;
 }
 
 /// True when `text` is well-formed UTF-8: each character in its shortest form, no UTF-16
@@ -275,6 +449,14 @@ inline bool IsValidUtf8(std::string_view text)
     return true;
 }
 
+/// The number of characters (Unicode code points) in the UTF-8 `text`: every byte that is not a
+/// continuation byte (10xxxxxx).
+inline std::size_t Utf8CharacterCount(std::string_view text)
+{
+    return static_cast<std::size_t>(std::count_if(
+        text.begin(), text.end(), [](char byte) { return (static_cast<unsigned char>(byte) & 0xC0) != 0x80; }));
+}
+
 inline std::string TrimWhitespace(std::string s)
 {
     size_t start = 0;
@@ -299,6 +481,19 @@ inline std::string_view TrimWhitespaceView(std::string_view s)
 template <TemporaryString Text>
 std::string_view TrimWhitespaceView(Text&& s) = delete;
 
+/// `text` without the whitespace around it and without one pair of matching quotes (" or ')
+/// around what is left, trimmed again. A quote inside the text, or quotes that do not match, stay.
+inline std::string_view UnquotedTextView(std::string_view text)
+{
+    text = TrimWhitespaceView(text);
+    if (text.size() >= 2 && (text.front() == '"' || text.front() == '\'') && text.back() == text.front())
+        text = TrimWhitespaceView(text.substr(1, text.size() - 2));
+    return text;
+}
+
+template <TemporaryString Text>
+std::string_view UnquotedTextView(Text&& text) = delete;
+
 inline std::string ToUpperSnakeCase(const std::string& name)
 {
     std::string result;
@@ -311,7 +506,7 @@ inline std::string ToUpperSnakeCase(const std::string& name)
         {
             result += '_';
         }
-        result += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        result += Detail::ToUpperAsciiLetter(c);
     }
     return result;
 }
@@ -376,9 +571,170 @@ inline std::string IdentifierToWords(std::string_view identifier)
         const bool firstOfWord = words.empty() || words.back() == ' ';
         if (firstOfWord)
             wordLedByDigit = std::isdigit(c) != 0;
-        words += firstOfWord ? static_cast<char>(std::toupper(c)) : static_cast<char>(c);
+        words += firstOfWord ? Detail::ToUpperAsciiLetter(static_cast<char>(c)) : static_cast<char>(c);
     }
     return words;
+}
+
+/// Where escaped XML text goes. `Text` is element content: `&`, `<` and `>` are escaped, quotes stay.
+/// `Attribute` is an attribute value in either quote: `"` and `'` are escaped too.
+enum class XmlEscapeMode
+{
+    Text,
+    Attribute,
+};
+
+/// `text` with the characters XML reserves for `mode` replaced by their entities (`&amp;`, `&lt;`,
+/// `&gt;`, and for `Attribute` also `&quot;` and `&apos;`). Every other byte is kept, line breaks too.
+/// A control character other than tab, LF and CR makes the result invalid XML 1.0: a caller that
+/// must refuse such text checks it with ContainsControlCharacter.
+inline std::string EscapeXml(std::string_view text, XmlEscapeMode mode)
+{
+    const bool attribute = mode == XmlEscapeMode::Attribute;
+    std::string escaped;
+    escaped.reserve(text.size());
+    for (const char character : text)
+    {
+        switch (character)
+        {
+        case '&': escaped += "&amp;"; break;
+        case '<': escaped += "&lt;"; break;
+        case '>': escaped += "&gt;"; break;
+        case '"': escaped += attribute ? "&quot;" : "\""; break;
+        case '\'': escaped += attribute ? "&apos;" : "'"; break;
+        default: escaped += character; break;
+        }
+    }
+    return escaped;
+}
+
+/// `text` as it goes between the quotes of a CMake argument, so CMake reads it back as written: a backslash, a
+/// quote and a variable reference ("${", "$ENV{", "$CACHE{") stay text. A ';' and "$<" keep their CMake meaning.
+inline std::string EscapeCMakeText(std::string_view text)
+{
+    std::string escaped = ReplaceAll(std::string(text), "\\", "\\\\");
+    escaped = ReplaceAll(std::move(escaped), "\"", "\\\"");
+    escaped = ReplaceAll(std::move(escaped), "${", "\\${");
+    escaped = ReplaceAll(std::move(escaped), "$ENV{", "\\$ENV{");
+    return ReplaceAll(std::move(escaped), "$CACHE{", "\\$CACHE{");
+}
+
+/// `text` as one quoted CMake argument: EscapeCMakeText between quotes.
+inline std::string QuoteCMakeArgument(std::string_view text)
+{
+    return "\"" + EscapeCMakeText(text) + "\"";
+}
+
+namespace Detail
+{
+
+inline constexpr std::string_view kBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+// A base64 symbol holds 6 bits.
+inline constexpr int kBase64BitsPerSymbol = 6;
+inline constexpr int kBase64BitsPerByte = 8;
+inline constexpr std::uint32_t kBase64SixBitMask = 0x3F;
+
+// The 6-bit value of a character of the base64 alphabet, or -1 for any other character.
+constexpr int Base64Value(char character)
+{
+    constexpr int kLetterCount = 26;
+    constexpr int kFirstDigitValue = 2 * kLetterCount;
+    constexpr int kPlusValue = 62;
+    constexpr int kSlashValue = 63;
+    if (character >= 'A' && character <= 'Z')
+        return character - 'A';
+    if (character >= 'a' && character <= 'z')
+        return character - 'a' + kLetterCount;
+    if (character >= '0' && character <= '9')
+        return character - '0' + kFirstDigitValue;
+    if (character == '+')
+        return kPlusValue;
+    if (character == '/')
+        return kSlashValue;
+    return -1;
+}
+
+// The alphabet symbol of the 6 bits of `group` that start `shift` bits above its lowest bit.
+inline char Base64Symbol(std::uint32_t group, int shift)
+{
+    return kBase64Alphabet[(group >> shift) & kBase64SixBitMask];
+}
+
+} // namespace Detail
+
+/// `bytes` as base64 text (RFC 4648, alphabet with `+` and `/`): `=` pads the last group to four
+/// characters, and the text has no line breaks.
+inline std::string Base64Encode(std::span<const std::uint8_t> bytes)
+{
+    using Detail::Base64Symbol;
+    constexpr int kBitsPerSymbol = Detail::kBase64BitsPerSymbol;
+    constexpr int kBitsPerByte = Detail::kBase64BitsPerByte;
+    constexpr std::size_t kBytesPerGroup = 3;
+    constexpr std::size_t kSymbolsPerGroup = 4;
+    std::string text;
+    text.reserve((bytes.size() + kBytesPerGroup - 1) / kBytesPerGroup * kSymbolsPerGroup);
+    std::size_t at = 0;
+    for (; at + kBytesPerGroup <= bytes.size(); at += kBytesPerGroup)
+    {
+        const std::uint32_t group =
+            (std::uint32_t{bytes[at]} << (2 * kBitsPerByte)) | (std::uint32_t{bytes[at + 1]} << kBitsPerByte) | bytes[at + 2];
+        text += Base64Symbol(group, 3 * kBitsPerSymbol);
+        text += Base64Symbol(group, 2 * kBitsPerSymbol);
+        text += Base64Symbol(group, kBitsPerSymbol);
+        text += Base64Symbol(group, 0);
+    }
+    const std::size_t left = bytes.size() - at;
+    if (left == 0)
+        return text;
+    std::uint32_t group = std::uint32_t{bytes[at]} << (2 * kBitsPerByte);
+    if (left == 2)
+        group |= std::uint32_t{bytes[at + 1]} << kBitsPerByte;
+    text += Base64Symbol(group, 3 * kBitsPerSymbol);
+    text += Base64Symbol(group, 2 * kBitsPerSymbol);
+    text += left == 2 ? Base64Symbol(group, kBitsPerSymbol) : '=';
+    text += '=';
+    return text;
+}
+
+/// The bytes that base64 `text` (RFC 4648, alphabet with `+` and `/`) holds. White space (space,
+/// tab, CR, LF) is skipped, and `=` ends the symbols (its count is not checked). std::nullopt for any
+/// other character, for a symbol after `=`, and for a symbol count that leaves one over.
+inline std::optional<std::vector<std::uint8_t>> Base64Decode(std::string_view text)
+{
+    constexpr int kBitsPerSymbol = Detail::kBase64BitsPerSymbol;
+    constexpr int kBitsPerByte = Detail::kBase64BitsPerByte;
+    constexpr std::size_t kSymbolsPerGroup = 4;
+    constexpr std::size_t kBytesPerGroup = 3;
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(text.size() / kSymbolsPerGroup * kBytesPerGroup);
+    std::uint32_t bits = 0;
+    int bitCount = 0;
+    std::size_t symbolCount = 0;
+    bool padded = false;
+    for (const char character : text)
+    {
+        if (character == ' ' || character == '\t' || character == '\r' || character == '\n')
+            continue;
+        if (character == '=')
+        {
+            padded = true;
+            continue;
+        }
+        const int value = Detail::Base64Value(character);
+        if (value < 0 || padded)
+            return std::nullopt;
+        ++symbolCount;
+        bits = (bits << kBitsPerSymbol) | static_cast<std::uint32_t>(value);
+        bitCount += kBitsPerSymbol;
+        if (bitCount >= kBitsPerByte)
+        {
+            bitCount -= kBitsPerByte;
+            bytes.push_back(static_cast<std::uint8_t>(bits >> bitCount));
+        }
+    }
+    if (symbolCount % kSymbolsPerGroup == 1)
+        return std::nullopt;
+    return bytes;
 }
 
 } // namespace GameEngine

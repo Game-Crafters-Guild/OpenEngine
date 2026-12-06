@@ -8,12 +8,9 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SceneAccelerationStructureService.h"  // complete type for EnsureFeature<DDGIProbeFeature>'s make_unique
 #include "Engine/Rendering/DDGIEligibleView.h"
-#include "Engine/Rendering/DDGIProbeFeature.h"
-#include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Matrix4x4.h"
 
-#include <algorithm>
 #include <cmath>
 
 namespace GameEngine { namespace Engine::Renderer {
@@ -109,6 +106,7 @@ DDGIVolumeDesc DDGIVolumeSystem::ResolveActiveVolume(ECS::World& world)
     desc.EnableGlossy = comp.EnableGlossy;
     desc.ReflectionIntensity = comp.ReflectionIntensity;
     desc.GlossyResolveScale = comp.GlossyResolveScale;
+    desc.GridMinCell = DDGIProbeFeature::ComputeGridMinCell(desc.GridMinWS, desc.GridSizeWS, desc.ProbesLongAxis);
     return desc;
 }
 
@@ -118,7 +116,7 @@ void DDGIVolumeSystem::ApplyCameraFit(DDGIVolumeDesc& desc)
     {
         // Dropping back to Manual must forget the followed centre, or
         // re-enabling FollowCamera later would resume from a stale one.
-        m_HasFollowCentre = false;
+        m_Follow.Valid = false;
         return;
     }
     if (!m_RenderServices)
@@ -132,42 +130,63 @@ void DDGIVolumeSystem::ApplyCameraFit(DDGIVolumeDesc& desc)
 
     // A followed volume is sized NUMERICALLY, not by the transform — see
     // Components::DDGIVolume::FollowRange. Resolved before the centre because
-    // SnapCentreToProbeGrid quantises to this box's probe spacing.
-    const float range = std::max(desc.FollowRange, 0.1f);
-    const float heightFraction = std::clamp(desc.FollowHeightFraction, 0.05f, 4.0f);
-    desc.GridSizeWS = Mathematics::Vector3(range * 2.0f, range * 2.0f * heightFraction, range * 2.0f);
+    // SnapToProbeGrid quantises to this box's probe spacing.
+    desc.GridSizeWS = DDGIProbeFeature::ComputeFollowGridSize(desc.FollowRange, desc.FollowHeightFraction);
 
     Mathematics::Vector3 cameraWS;
     if (m_FollowTracker.Update(m_RenderServices->Views(), desc.WorldId, cameraWS))
     {
-        bool recentre = !m_HasFollowCentre;
-        for (int axis = 0; axis < 3 && !recentre; ++axis)
-        {
-            const float drift = std::abs(cameraWS[axis] - m_FollowCentreWS[axis]);
-            recentre = drift > (desc.GridSizeWS[axis] * 0.5f) * kRecentreFraction;
-        }
-        if (recentre)
-        {
-            // Snapping to whole probe cells lands the lattice on the same
-            // world-space positions wherever it re-centres, so repeated
-            // re-centres cannot accumulate a sub-cell drift in probe positions.
-            m_FollowCentreWS = DDGIProbeFeature::SnapCentreToProbeGrid(cameraWS, desc.GridSizeWS,
-                                                                       desc.ProbesLongAxis);
-            m_HasFollowCentre = true;
-        }
+        UpdateFollowPlacement(m_Follow, cameraWS, desc.GridSizeWS, desc.ProbesLongAxis);
     }
-    else if (!m_HasFollowCentre)
+    else if (m_Follow.Valid)
     {
-        // No eligible view has ever been seen (nothing rendering yet, or every
-        // view is a preview capture). Sit on the authored position until one
-        // appears; once a centre HAS been followed, hold it instead — a view
-        // blinking out for a frame must not move the grid, because moving it
-        // clears the field.
-        m_FollowCentreWS = authoredCentre;
+        // No eligible view: hold the last centre, because each move re-seeds the
+        // probes that enter. A size change still re-snaps the held centre.
+        const Mathematics::Vector3 heldCentreWS = m_Follow.CentreWS;
+        UpdateFollowPlacement(m_Follow, heldCentreWS, desc.GridSizeWS, desc.ProbesLongAxis);
+    }
+    else
+    {
+        // No eligible view yet: use the authored centre.
+        m_Follow.CentreWS = authoredCentre;
     }
 
     for (int axis = 0; axis < 3; ++axis)
-        desc.GridMinWS[axis] = m_FollowCentreWS[axis] - desc.GridSizeWS[axis] * 0.5f;
+        desc.GridMinWS[axis] = m_Follow.CentreWS[axis] - desc.GridSizeWS[axis] * 0.5f;
+    // The authored fallback centre is not on a snap index.
+    desc.GridMinCell = m_Follow.Valid
+                           ? m_Follow.MinCell
+                           : DDGIProbeFeature::ComputeGridMinCell(desc.GridMinWS, desc.GridSizeWS, desc.ProbesLongAxis);
+}
+
+void DDGIVolumeSystem::UpdateFollowPlacement(FollowPlacement& placement, const Mathematics::Vector3& cameraWS,
+                                             const Mathematics::Vector3& gridSizeWS, int32_t probesLongAxis)
+{
+    int32_t probeCount[3];
+    DDGIProbeFeature::ComputeProbeGridLayout(gridSizeWS, probesLongAxis, probeCount);
+    const Mathematics::Vector3Int count(probeCount[0], probeCount[1], probeCount[2]);
+    // A new size or probe count changes the spacing, so the held snap index no
+    // longer names the corner's cell. The feature clears the field on that change.
+    bool recentre = !placement.Valid || count != placement.ProbeCount;
+    for (int axis = 0; axis < 3 && !recentre; ++axis)
+        recentre = gridSizeWS[axis] != placement.GridSizeWS[axis];
+    for (int axis = 0; axis < 3 && !recentre; ++axis)
+    {
+        const float drift = std::abs(cameraWS[axis] - placement.CentreWS[axis]);
+        recentre = drift > (gridSizeWS[axis] * 0.5f) * kRecentreFraction;
+    }
+    if (!recentre)
+        return;
+
+    // Snapping to whole probe cells lands the lattice on the same world-space
+    // positions wherever it re-centres, so repeated re-centres cannot
+    // accumulate a sub-cell drift in probe positions.
+    const DDGIProbeFeature::ProbeGridSnap snap = DDGIProbeFeature::SnapToProbeGrid(cameraWS, gridSizeWS, probesLongAxis);
+    placement.CentreWS = snap.CentreWS;
+    placement.MinCell = snap.MinCell;
+    placement.GridSizeWS = gridSizeWS;
+    placement.ProbeCount = count;
+    placement.Valid = true;
 }
 
 void DDGIVolumeSystem::Update(ECS::World& world, float32 /*deltaTime*/)

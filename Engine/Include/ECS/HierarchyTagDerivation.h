@@ -74,9 +74,6 @@ class HierarchyTagDerivation
     bool m_Bound = false;
 
     std::optional<Query<Read<Components::Parent>>> m_ParentQuery;
-    // A Changed<> gate lives on the query object it is set on, so the reparent probe keeps its own
-    // instance rather than filtering the collection pass.
-    std::optional<Query<Read<Components::Parent>>> m_ParentChangeQuery;
     std::optional<Query<Read<TSelf>>> m_SelfQuery;
     std::optional<Query<Read<TDerived>>> m_TaggedQuery;
 

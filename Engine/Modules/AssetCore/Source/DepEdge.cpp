@@ -19,6 +19,7 @@ const char* ToString(DepEdgeKind kind) noexcept
         case DepEdgeKind::SceneResource:        return "SceneResource";
         case DepEdgeKind::UIStyleImport:        return "UIStyleImport";
         case DepEdgeKind::ShaderInclude:        return "ShaderInclude";
+        case DepEdgeKind::SceneInclude:         return "SceneInclude";
     }
     return "Unknown";
 }

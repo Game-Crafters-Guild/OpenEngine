@@ -28,7 +28,7 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Sky/SkyRenderer.h"
-#include "Rendering/Sky/SkySystemConfig.h"
+#include "Types/Color.h"
 
 #include "StagedTestPaths.h"
 #include "TestDeviceHelper.h"
@@ -331,17 +331,18 @@ Vec3 FullMoonSun()
 TEST_F(SkyNightProbeTest, TheDiscHasTheRealMoonsSurfaceBrightnessAtAnyDrawnSize)
 {
     constexpr float kIlluminance = 1.0f;
-    const SkySystemConfig config{};
-    const float moonColor[3] = {config.moonColor.r, config.moonColor.g, config.moonColor.b};
+    // The moon's surface color at unit luminance that the disc draws (GE_MOON_TINT, Includes/moon_disc.glsl).
+    constexpr ColorLinear kDiscColor{1.2142f, 0.9614f, 0.7521f};
     for (const float radius : {static_cast<float>(kRealSizeDrawnRadius), kDefaultMoonRadius})
     {
         const double areaRatio = (radius / kRealSizeDrawnRadius) * (radius / kRealSizeDrawnRadius);
         const Rgb delivered = Disc(FullMoonSun(), radius, kIlluminance).Moonlight;
-        EXPECT_NEAR(Luminance(delivered) / areaRatio, kIlluminance, 0.02 * kIlluminance)
+        const double luminance = Luminance(delivered);
+        EXPECT_NEAR(luminance / areaRatio, kIlluminance, 0.02 * kIlluminance)
             << "drawn radius " << radius << " rad: the surface's radiance is the real moon's";
-        for (int c = 0; c < 3; ++c)
-            EXPECT_NEAR(delivered[c] / Luminance(delivered), moonColor[c], 0.02 * moonColor[c])
-                << "channel " << c << ": the disc's color is the moon's tint";
+        EXPECT_NEAR(delivered[0] / luminance, kDiscColor.r, 0.02 * kDiscColor.r) << "red: the disc's color is the moon's";
+        EXPECT_NEAR(delivered[1] / luminance, kDiscColor.g, 0.02 * kDiscColor.g) << "green: the disc's color is the moon's";
+        EXPECT_NEAR(delivered[2] / luminance, kDiscColor.b, 0.02 * kDiscColor.b) << "blue: the disc's color is the moon's";
     }
 }
 

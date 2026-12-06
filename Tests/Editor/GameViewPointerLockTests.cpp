@@ -2,7 +2,21 @@
 // each frame, driven through every event the user meets.
 #include <gtest/gtest.h>
 
+#include "Input/InputSystem.h"
+#include "PlayMode/GameViewPointerLock.h"
 #include "PlayMode/GameViewPointerLockRule.h"
+
+namespace GameEngine::Editor
+{
+struct GameViewPointerLockTestAccess
+{
+    static bool StepGrantRule(GameViewPointerLock& lock, const Input::InputSystem& runtimeInput,
+                              bool gameViewActive, bool windowFocused, bool playing)
+    {
+        return lock.StepGrantRule(runtimeInput, gameViewActive, windowFocused, playing);
+    }
+};
+} // namespace GameEngine::Editor
 
 using namespace GameEngine::Editor;
 
@@ -124,6 +138,39 @@ TEST(GameViewPointerLockTests, PauseStopOrAWithdrawnRequestEndTheHandBack)
     state = Step(handedBack, withdrawn);
     EXPECT_FALSE(state.Locked);
     EXPECT_TRUE(Step(state, Playing()).Locked);
+}
+
+// --refuse-pointer-lock: focus and a press on the Game View do not lock, and the
+// refusal hands nothing back, as a Game View without focus does.
+TEST(GameViewPointerLockTests, ARefusedRunNeverLocksAndHandsNothingBack)
+{
+    GameViewPointerLockInputs refused = Playing();
+    refused.Refused = true;
+    GameViewPointerLockState state = Step({}, refused);
+    EXPECT_FALSE(state.Locked);
+    EXPECT_FALSE(state.HandedBack);
+
+    GameViewPointerLockInputs press = refused;
+    press.GameViewPressed = true;
+    state = Step(state, press);
+    EXPECT_FALSE(state.Locked) << "a press on the Game View does not lock a refused run";
+    EXPECT_FALSE(state.HandedBack);
+}
+
+// The lock object made from --refuse-pointer-lock gives the rule its refusal: a focused
+// Game View with a game that asks gets no grant, and IsRefused (read by get_editor_state) says so.
+TEST(GameViewPointerLockTests, TheLockMadeWithTheRefusalGrantsNothingToAFocusedGameView)
+{
+    GameEngine::Input::InputSystem runtimeInput{GameEngine::Input::SinkRole::Gameplay};
+    runtimeInput.LockPointer();
+
+    GameViewPointerLock granting(false);
+    EXPECT_FALSE(granting.IsRefused());
+    EXPECT_TRUE(GameViewPointerLockTestAccess::StepGrantRule(granting, runtimeInput, true, true, true));
+
+    GameViewPointerLock refusing(true);
+    EXPECT_TRUE(refusing.IsRefused());
+    EXPECT_FALSE(GameViewPointerLockTestAccess::StepGrantRule(refusing, runtimeInput, true, true, true));
 }
 
 TEST(GameViewPointerLockTests, TheGameLockWinsOverAUiDragAndOutlivesItsRelease)

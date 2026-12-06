@@ -50,7 +50,9 @@ void SortedTransparentNode::DeclareForView(ViewDeclare& d)
 
     // These transparents draw before the volumetric fog composite, which fogs them by the opaque
     // depth behind them; the height fog they take in their own shaders.
-    d.Services.AddSortedTransparentDrainForView(d.Frame, d.View.id, t, m_PassKeywords | HeightFogPassKeyword(d));
+    d.Services.AddSortedTransparentDrainForView(d.Frame, d.View.id, t,
+                                                m_PassKeywords | HeightFogPassKeyword(d) |
+                                                    DecideViewSkyLightKeyword(d.Services, d.View, m_PassKeywords));
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

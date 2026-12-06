@@ -2,8 +2,10 @@
 
 #include "ECS/ECS.h"
 
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine::ECS
 {
@@ -18,7 +20,18 @@ namespace GameEngine::Editor
 /// its id label (EntityIdLabel).
 std::string EntityDisplayName(const ECS::World& world, ECS::EntityHandle entity);
 
-/// The entity's id as editor text shows it: "Entity <id>".
+/// The entities in `entities` that have no ancestor in `entities`, in their order: the roots of the
+/// subtrees the set covers. A parent that is not alive ends the walk up.
+std::vector<ECS::EntityHandle> EntitySubtreeRoots(const ECS::World& world, std::span<const ECS::EntityHandle> entities);
+
+/// The display names of EntitySubtreeRoots: the objects a step on a set of entities and their
+/// children names.
+std::vector<std::string> EntityRootDisplayNames(const ECS::World& world, std::span<const ECS::EntityHandle> entities);
+
+/// The text of EntityIdLabel before the handle text.
+inline constexpr std::string_view kEntityIdLabelPrefix = "Entity ";
+
+/// The entity as editor text shows it: kEntityIdLabelPrefix and the handle text, for example "Entity 5123:1".
 std::string EntityIdLabel(ECS::EntityHandle entity);
 
 /// A registered component type name as editor text shows it when no label names the type: the

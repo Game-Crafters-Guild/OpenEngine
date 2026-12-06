@@ -17,7 +17,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ipc, takeScreenshot, sleep, PORT as IPC_PORT } from './lib/ipc.mjs';
+import { ipc, sleep, PORT as IPC_PORT } from './lib/ipc.mjs';
 import {
     EDITOR_ASSETS_ROOT, RESULTS_DIR, BACKUPS_DIR,
     ensureDirs, backupFile, restoreBackup,

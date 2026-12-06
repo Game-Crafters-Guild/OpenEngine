@@ -1,7 +1,10 @@
 #include "NavigationGridBake.h"
 
+#include "NavigationBackgroundJob.h"
+
 #include "JobSystem/ParallelAlgorithms.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Pathfinding/GridMap.h"
 #include "Pathfinding/PathfindingTypes.h"
@@ -10,7 +13,6 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>
-#include <exception>
 #include <limits>
 #include <span>
 #include <vector>
@@ -71,7 +73,7 @@ bool CellSpan(float32 low, float32 high, float32 origin, float32 spacing, uint32
     return true;
 }
 
-// Where the grid's cells lie: a cell is the rectangle WorldToCell maps to it, `RowSpacing` deep and
+// Where the grid's cells lie: a cell is the rectangle LocalToCell maps to it, `RowSpacing` deep and
 // CellSize wide, the hex grid's odd rows offset by half a cell.
 struct CellLattice
 {
@@ -82,10 +84,8 @@ struct CellLattice
     explicit CellLattice(const Pathfinding::GridMap& grid)
         : Grid(grid)
     {
-        float32 firstX = 0.0f, nextRowX = 0.0f, nextRowZ = 0.0f;
-        grid.CellToWorld(0, 0, firstX, FirstZ);
-        grid.CellToWorld(0, 1, nextRowX, nextRowZ);
-        RowSpacing = nextRowZ - FirstZ;
+        FirstZ = grid.CellCenter(0, 0).z;
+        RowSpacing = grid.CellCenter(0, 1).z - FirstZ;
     }
 
     // The cells whose rectangles the XZ box reaches: false when it reaches none. One column more
@@ -95,7 +95,7 @@ struct CellLattice
     {
         const auto& settings = Grid.GetSettings();
         return CellSpan(minZ, maxZ, FirstZ - 0.5f * RowSpacing, RowSpacing, settings.Depth, 0, outFirstRow, outLastRow) &&
-               CellSpan(minX, maxX, settings.OriginX, settings.CellSize, settings.Width, 1, outFirstColumn, outLastColumn);
+               CellSpan(minX, maxX, 0.0f, settings.CellSize, settings.Width, 1, outFirstColumn, outLastColumn);
     }
 };
 
@@ -154,10 +154,9 @@ void RasterizeGround(const CellLattice& lattice, const NavigationTriangles& tria
         {
             for (uint32 cx = firstColumn; cx <= lastColumn; ++cx)
             {
-                float32 x = 0.0f, z = 0.0f;
-                grid.CellToWorld(cx, cz, x, z);
+                const Mathematics::Vector3 center = grid.CellCenter(cx, cz);
                 float32 height = 0.0f;
-                if (HeightOnTriangle(a, b, c, x, z, height))
+                if (HeightOnTriangle(a, b, c, center.x, center.z, height))
                 {
                     float32& cell = ground[grid.CellIndex(cx, cz)];
                     cell = std::max(cell, height);
@@ -333,16 +332,15 @@ void MarkObstructedRange(const ObstructionTest& test, const NavigationTriangles&
                 const float32 ground = test.Ground[cell];
                 if (high - ground <= test.Agent.Climb || low - ground >= test.Agent.Height)
                     continue;
-                float32 centreX = 0.0f, centreZ = 0.0f;
-                grid.CellToWorld(cx, cz, centreX, centreZ);
-                if (maxX <= centreX - test.HalfX || minX >= centreX + test.HalfX || maxZ <= centreZ - test.HalfZ ||
-                    minZ >= centreZ + test.HalfZ)
+                const Mathematics::Vector3 centre = grid.CellCenter(cx, cz);
+                if (maxX <= centre.x - test.HalfX || minX >= centre.x + test.HalfX || maxZ <= centre.z - test.HalfZ ||
+                    minZ >= centre.z + test.HalfZ)
                     continue;
                 ClippedTriangle part = triangle;
-                ClipToSide(part, 0, centreX - test.HalfX, 1.0f);
-                ClipToSide(part, 0, centreX + test.HalfX, -1.0f);
-                ClipToSide(part, 2, centreZ - test.HalfZ, 1.0f);
-                ClipToSide(part, 2, centreZ + test.HalfZ, -1.0f);
+                ClipToSide(part, 0, centre.x - test.HalfX, 1.0f);
+                ClipToSide(part, 0, centre.x + test.HalfX, -1.0f);
+                ClipToSide(part, 2, centre.z - test.HalfZ, 1.0f);
+                ClipToSide(part, 2, centre.z + test.HalfZ, -1.0f);
                 if (part.Count > 0 && Obstructs(part, ground, test.Agent))
                     marked[cell] = 1;
             }
@@ -426,8 +424,7 @@ void MarkSteepRows(const Pathfinding::GridMap& grid, const std::vector<float32>&
             const uint32 cell = grid.CellIndex(cx, cz);
             if (!hasGround[cell] || obstructed[cell])
                 continue;
-            float32 cellX = 0.0f, cellZ = 0.0f;
-            grid.CellToWorld(cx, cz, cellX, cellZ);
+            const Mathematics::Vector3 center = grid.CellCenter(cx, cz);
 
             uint32 neighbourX[8], neighbourZ[8];
             const uint32 neighbours = grid.GetNeighborCells(cx, cz, neighbourX, neighbourZ, 8);
@@ -436,9 +433,9 @@ void MarkSteepRows(const Pathfinding::GridMap& grid, const std::vector<float32>&
                 const uint32 neighbour = grid.CellIndex(neighbourX[i], neighbourZ[i]);
                 if (!hasGround[neighbour])
                     continue;
-                float32 x = 0.0f, z = 0.0f;
-                grid.CellToWorld(neighbourX[i], neighbourZ[i], x, z);
-                const float32 distance = std::sqrt((x - cellX) * (x - cellX) + (z - cellZ) * (z - cellZ));
+                const Mathematics::Vector3 neighbourCenter = grid.CellCenter(neighbourX[i], neighbourZ[i]);
+                const Mathematics::Vector2 offset(neighbourCenter.x - center.x, neighbourCenter.z - center.z);
+                const float32 distance = offset.Length();
                 if (std::abs(ground[neighbour] - ground[cell]) > maxSlopeTangent * distance)
                 {
                     steep[cell] = 1;
@@ -451,30 +448,34 @@ void MarkSteepRows(const Pathfinding::GridMap& grid, const std::vector<float32>&
 
 // Bakes the grid `input` describes. A cell's ground is the highest of the terrain and the up-facing static
 // triangles under its centre; a cell is blocked with no ground, or when it is steep or obstructed. Reads only
-// `input`; a null `pool` runs it on the caller. Null when the bake reads `cancelled` set before it writes the cells.
+// `input`; a null `pool` runs it on the caller. Null when the bake reads `cancelled` set before it writes the cells,
+// or when no static item touches the input's RequiredInside.
 std::unique_ptr<Pathfinding::GridMap> BakeNavigationGrid(NavigationGridBakeInput input,
                                                          JobSystem::WorkStealingThreadPool* pool,
                                                          const std::atomic<bool>& cancelled)
 {
     if (cancelled.load(std::memory_order_relaxed))
         return nullptr;
-    if (!input.Geometry)
-        input.Geometry = std::make_shared<const NavigationStaticGeometry>(
-            BuildNavigationStaticGeometry(std::move(input.Sources), pool, &cancelled));
+    // The grid's cells are offsets from its origin, so the triangles are read in that frame.
+    const NavigationStaticGeometry geometry =
+        BuildNavigationStaticGeometry(input.Sources, input.Settings.Origin, pool, &cancelled);
+    input.Sources = {};
     if (cancelled.load(std::memory_order_relaxed))
         return nullptr;
+    if (input.RequiredInside && !geometry.HasItemInside(*input.RequiredInside))
+        return nullptr;
     auto grid = std::make_unique<Pathfinding::GridMap>(input.Settings);
-    const NavigationTriangles& triangles = input.Geometry->Triangles;
+    const NavigationTriangles& triangles = geometry.Triangles;
     const size_t cellCount = grid->GetCellCount();
 
     std::vector<float32> ground;
     if (!TriangleGround(*grid, triangles, pool, cancelled, ground))
         return nullptr;
     std::vector<uint8> hasGround(cellCount, 0);
-    for (size_t i = 0; i < cellCount; ++i)
+    for (size_t cell = 0; cell < cellCount; ++cell)
     {
-        ground[i] = std::max(ground[i], input.TerrainHeights[i]);
-        hasGround[i] = ground[i] != kNoGround;
+        ground[cell] = std::max(ground[cell], input.TerrainHeights[cell]);
+        hasGround[cell] = ground[cell] != kNoGround;
     }
 
     const float32 climb = Pathfinding::WalkableClimb(input.StepHeight, input.Settings.MaxSlope, input.Settings.CellSize);
@@ -497,21 +498,21 @@ std::unique_ptr<Pathfinding::GridMap> BakeNavigationGrid(NavigationGridBakeInput
 
     // One write per cell, then one per blocked cell with ground: the writes, and so the grid's
     // topology version, are those of a cell-by-cell bake.
-    for (uint32 i = 0; i < cellCount; ++i)
+    for (uint32 cell = 0; cell < cellCount; ++cell)
     {
         uint32 cx = 0, cz = 0;
-        grid->CellFromIndex(i, cx, cz);
-        if (!hasGround[i])
+        grid->CellFromIndex(cell, cx, cz);
+        if (!hasGround[cell])
             grid->SetCellBlocked(cx, cz, true);
         else
-            grid->SetCellHeight(cx, cz, ground[i]);
+            grid->SetCellLocalHeight(cx, cz, ground[cell]);
     }
-    for (uint32 i = 0; i < cellCount; ++i)
+    for (uint32 cell = 0; cell < cellCount; ++cell)
     {
-        if (!hasGround[i] || !(obstructed[i] || steep[i]))
+        if (!hasGround[cell] || !(obstructed[cell] || steep[cell]))
             continue;
         uint32 cx = 0, cz = 0;
-        grid->CellFromIndex(i, cx, cz);
+        grid->CellFromIndex(cell, cx, cz);
         grid->SetCellBlocked(cx, cz, true);
     }
     return grid;
@@ -520,7 +521,7 @@ std::unique_ptr<Pathfinding::GridMap> BakeNavigationGrid(NavigationGridBakeInput
 } // namespace
 
 bool SampleNavigationGridTerrain(const Pathfinding::GridSettings& settings, const NavigationTerrainSource& terrain,
-                                 std::vector<float32>& outHeights, Mathematics::Vector3& outWaitPoint)
+                                 std::vector<float32>& outHeights, Mathematics::WorldPosition& outWaitPoint)
 {
     const Pathfinding::GridMap lattice(settings);
     outHeights.assign(lattice.GetCellCount(), kNoGround);
@@ -528,75 +529,37 @@ bool SampleNavigationGridTerrain(const Pathfinding::GridSettings& settings, cons
     {
         for (uint32 cx = 0; cx < settings.Width; ++cx)
         {
-            float32 x = 0.0f, z = 0.0f;
-            lattice.CellToWorld(cx, cz, x, z);
-            if (!terrain.Query.ContainsXZ(x, z))
+            const Mathematics::Vector3 center = lattice.CellCenter(cx, cz);
+            const Mathematics::WorldPosition cell = settings.ToWorld({center.x, 0.0f, center.z});
+            if (!terrain.Query.ContainsXZ(cell))
                 continue;
             TerrainECS::SurfaceHeightSample sample;
-            if (!terrain.Query.SampleHeight(Mathematics::Vector3(x, 0.0f, z),
-                                            TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
+            if (!terrain.Query.SampleHeight(cell, TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
             {
-                outWaitPoint = Mathematics::Vector3(x, 0.0f, z);
+                outWaitPoint = cell;
                 return false;
             }
-            outHeights[lattice.CellIndex(cx, cz)] = sample.Height;
+            outHeights[lattice.CellIndex(cx, cz)] = static_cast<float32>(sample.Height - settings.Origin.Y);
         }
     }
     return true;
 }
 
-struct NavigationGridBake::Job
-{
-    NavigationGridBakeInput Input;
-    // Written by the job before Finished is released; read by the owner after acquiring it.
-    std::unique_ptr<Pathfinding::GridMap> Grid;
-    std::exception_ptr Error;
-    std::atomic<bool> Finished{false};
-    // Set only by the owner's destructor, so the owner never reads the null grid a cancelled bake
-    // leaves.
-    std::atomic<bool> Cancelled{false};
-};
-
-void NavigationGridBake::Run(Job& job, JobSystem::WorkStealingThreadPool* pool)
-{
-    try
-    {
-        job.Grid = BakeNavigationGrid(std::move(job.Input), pool, job.Cancelled);
-    }
-    catch (...)
-    {
-        job.Error = std::current_exception();
-    }
-    job.Finished.store(true, std::memory_order_release);
-}
-
 NavigationGridBake::NavigationGridBake(NavigationGridBakeInput input, JobSystem::WorkStealingThreadPool* pool)
-    : m_Job(std::make_shared<Job>())
+    : m_Job(std::make_unique<Job>(std::move(input), pool, BakeNavigationGrid))
 {
-    m_Job->Input = std::move(input);
-    if (!pool)
-    {
-        Run(*m_Job, nullptr);
-        return;
-    }
-    pool->Submit([job = m_Job, pool]() { Run(*job, pool); }, JobSystem::JobPriority::Background);
 }
 
-NavigationGridBake::~NavigationGridBake()
-{
-    m_Job->Cancelled.store(true, std::memory_order_relaxed);
-}
+NavigationGridBake::~NavigationGridBake() = default;
 
 bool NavigationGridBake::IsComplete() const
 {
-    return m_Job->Finished.load(std::memory_order_acquire);
+    return m_Job->IsFinished();
 }
 
 std::unique_ptr<Pathfinding::GridMap> NavigationGridBake::TakeGrid()
 {
-    if (m_Job->Error)
-        std::rethrow_exception(m_Job->Error);
-    return std::move(m_Job->Grid);
+    return m_Job->Take();
 }
 
 } // namespace GameEngine::PathfindingECS

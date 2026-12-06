@@ -1,0 +1,195 @@
+{
+  "format": 1,
+  "name": "Scene",
+  "hash": "0xd1b0292845c03006",
+  "constants": [
+    {
+      "id": "Scene.kAllRenderLayers",
+      "name": "kAllRenderLayers",
+      "cpp": "GameEngine::Scene::Script::kAllRenderLayers",
+      "header": "Scene/SceneScriptApi.h",
+      "line": 23,
+      "kind": "UInt32",
+      "value": "4294967295"
+    }
+  ],
+  "enums": [
+    {
+      "id": "Scene.SceneHitKind",
+      "name": "SceneHitKind",
+      "cpp": "GameEngine::Scene::Script::SceneHitKind",
+      "header": "Scene/SceneScriptApi.h",
+      "line": 27,
+      "doc": "The kind of surface a scene ray hit.",
+      "underlying": "UInt8",
+      "values": [
+        {
+          "name": "None",
+          "value": 0
+        },
+        {
+          "name": "Mesh",
+          "value": 1
+        },
+        {
+          "name": "Primitive",
+          "value": 2
+        },
+        {
+          "name": "Terrain",
+          "value": 3
+        }
+      ]
+    }
+  ],
+  "events": [],
+  "functions": [
+    {
+      "id": "Scene.RayCast",
+      "name": "RayCast",
+      "cpp": "GameEngine::Scene::Script::RayCast",
+      "header": "Scene/SceneScriptApi.h",
+      "line": 58,
+      "doc": "Casts a ray against what the scene draws and finds the nearest hit within maxDistance: the meshes and the built-in primitives of the enabled entities with a MeshRenderer, and the terrain unless includeTerrain is false. False when it hits nothing. The direction need not be of length 1. Only renderers on a render layer of renderLayers (the Bits of a RenderLayerMask, not physics layers) are hit; the mask does not apply to the terrain. The answer is exact on the first ray: a mesh of 256 triangles or more whose picking data is not ready gets it first, once, on this thread. After a miss, hit holds its defaults. The call also returns false, with hit at its defaults, for a NaN or infinite origin or direction, an origin more than about 2.2e12 m from the world origin on an axis, a direction shorter than about 1e-19 or longer than about 1.8e19, and a maxDistance that is zero, negative, NaN or infinite.",
+      "thread": "main",
+      "try": true,
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "origin",
+          "kind": "WorldPosition"
+        },
+        {
+          "name": "direction",
+          "kind": "Vec3"
+        },
+        {
+          "name": "hit",
+          "kind": "Record",
+          "type": "Scene.SceneHit",
+          "out": true
+        },
+        {
+          "name": "maxDistance",
+          "kind": "Float",
+          "default": "1000"
+        },
+        {
+          "name": "renderLayers",
+          "kind": "UInt32",
+          "default": "4294967295",
+          "defaultConstant": "Scene.kAllRenderLayers"
+        },
+        {
+          "name": "includeTerrain",
+          "kind": "Bool",
+          "default": "true"
+        }
+      ]
+    },
+    {
+      "id": "Scene.RayCastAll",
+      "name": "RayCastAll",
+      "cpp": "GameEngine::Scene::Script::RayCastAll",
+      "header": "Scene/SceneScriptApi.h",
+      "line": 68,
+      "doc": "Casts a ray against what the scene draws and writes every hit within maxDistance into hits, nearest first: each renderer once, at its nearest hit, and the terrain once. Returns the number of hits there are. When that is more than hits holds, the nearest ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks the number only. The direction, renderLayers, includeTerrain and the picking data work as for RayCast; 0, with nothing written, for the inputs RayCast refuses.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Int32"
+      },
+      "params": [
+        {
+          "name": "origin",
+          "kind": "WorldPosition"
+        },
+        {
+          "name": "direction",
+          "kind": "Vec3"
+        },
+        {
+          "name": "hits",
+          "kind": "Span",
+          "element": {
+            "kind": "Record",
+            "type": "Scene.SceneHit"
+          },
+          "out": true
+        },
+        {
+          "name": "maxDistance",
+          "kind": "Float",
+          "default": "1000"
+        },
+        {
+          "name": "renderLayers",
+          "kind": "UInt32",
+          "default": "4294967295",
+          "defaultConstant": "Scene.kAllRenderLayers"
+        },
+        {
+          "name": "includeTerrain",
+          "kind": "Bool",
+          "default": "true"
+        }
+      ]
+    }
+  ],
+  "handles": [],
+  "records": [
+    {
+      "id": "Scene.SceneHit",
+      "name": "SceneHit",
+      "cpp": "GameEngine::Scene::Script::SceneHit",
+      "header": "Scene/SceneScriptApi.h",
+      "line": 39,
+      "doc": "Where a ray hit the drawn scene: the entity that draws the surface (in a model or a prefab, the child that has the MeshRenderer), the hit point, the normal of the face there, the distance from the ray's origin in meters, and the kind of surface (a mesh of a model, a built-in primitive or the terrain).",
+      "size": 56,
+      "align": 8,
+      "fields": [
+        {
+          "name": "Entity",
+          "kind": "Entity",
+          "offset": 0
+        },
+        {
+          "name": "Point",
+          "kind": "WorldPosition",
+          "offset": 8,
+          "default": [
+            "0",
+            "0",
+            "0"
+          ]
+        },
+        {
+          "name": "Normal",
+          "kind": "Vec3",
+          "offset": 32,
+          "default": [
+            "0",
+            "1",
+            "0"
+          ]
+        },
+        {
+          "name": "Distance",
+          "kind": "Float",
+          "offset": 44,
+          "default": "0"
+        },
+        {
+          "name": "Kind",
+          "kind": "Enum",
+          "type": "Scene.SceneHitKind",
+          "offset": 48,
+          "default": "None"
+        }
+      ]
+    }
+  ]
+}

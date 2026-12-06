@@ -1,24 +1,22 @@
 #include "VCSIntegration/VCSCommandExecutor.h"
+
 #include "Logger/Logger.h"
+#include "Platform/Capabilities.h"
+#include "Platform/Process.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <filesystem>
-#include <sstream>
-#include <array>
-#include <memory>
 #include <optional>
-#include <vector>
 #include <string>
 #include <string_view>
-#include <cstring>
-#include <cstdlib>
-
-#include "Platform/Capabilities.h"
-#include "Platform/Process.h"
+#include <vector>
 
 #if defined(_WIN32)
+#include "Types/FlatSet.h"
+
+#include <mutex>
 #include <windows.h>
-#include <shlwapi.h>
 #else
 #include <cerrno>
 #include <poll.h>
@@ -50,56 +48,75 @@ constexpr const char* kInvalidEnvironmentName = "An environment variable name is
 // The CreateProcessW command line: the quoted executable, then the arguments.
 using ProcessCommand = std::wstring;
 
-ProcessCommand BuildCommandLine(const std::filesystem::path& executable, const std::string& arguments)
+ProcessCommand BuildCommandLine(const std::filesystem::path& executable, const std::wstring& arguments)
 {
-    return std::wstring(L"\"") + executable.wstring() + L"\" " +
-           std::wstring(arguments.begin(), arguments.end());
+    return std::wstring(L"\"") + executable.wstring() + L"\" " + arguments;
 }
 
-// Quotes one argument for a CreateProcessW command line so the child parses
-// it back as a single argv entry under CommandLineToArgvW rules (no cmd.exe,
-// so only whitespace and quotes need care, with backslashes doubled ahead of
-// any quote).
-std::string QuoteArgument(const std::string& arg)
+// Each byte of an argument becomes one unit, so an ASCII argument arrives as written and a byte from 0x80 up does
+// not; then the argument is quoted for CommandLineToArgvW. The arguments are joined by spaces.
+std::wstring JoinQuotedArguments(const std::vector<std::string>& args)
 {
-    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos)
-        return arg;
-
-    std::string quoted = "\"";
-    size_t backslashes = 0;
-    for (const char c : arg)
-    {
-        if (c == '\\')
-        {
-            ++backslashes;
-            continue;
-        }
-        if (c == '"')
-        {
-            quoted.append(backslashes * 2 + 1, '\\');
-        }
-        else
-        {
-            quoted.append(backslashes, '\\');
-        }
-        quoted += c;
-        backslashes = 0;
-    }
-    quoted.append(backslashes * 2, '\\');
-    quoted += '"';
-    return quoted;
-}
-
-std::string JoinQuotedArguments(const std::vector<std::string>& args)
-{
-    std::string joined;
-    for (const auto& arg : args)
+    std::wstring joined;
+    for (const auto& argument : args)
     {
         if (!joined.empty())
-            joined += " ";
-        joined += QuoteArgument(arg);
+            joined += L" ";
+        joined += Platform::QuoteWindowsArgument(std::wstring(argument.begin(), argument.end()));
     }
     return joined;
+}
+
+// The fix that a refused start states: the version control settings name the tool.
+constexpr std::string_view kSetTheToolPath =
+    "Set the full path of the tool's native .exe in the version control settings, or set only its file name there and "
+    "put its folder on PATH.";
+
+// The program that a start runs for an executable, or the cause and the fix when it runs none.
+struct ProgramToStart
+{
+    std::filesystem::path Program; // empty when nothing starts
+    std::string Error;             // the cause and the fix of a refusal; else empty
+};
+
+ProgramToStart RefuseStart(const std::filesystem::path& executable, std::string_view cause)
+{
+    return {{}, "Could not start '" + PathToUtf8(executable) + "': " + std::string(cause) + ". " +
+                    std::string(kSetTheToolPath)};
+}
+
+// A name without a folder is the first native program in a PATH folder, never one in the current folder. A full path
+// starts only the native program or the app alias that it names (Platform::ClassifyGivenProgram); every other given
+// path starts nothing.
+ProgramToStart FindProgramToStart(const std::filesystem::path& executable)
+{
+    if (executable.empty())
+        return {};
+    Platform::GivenProgram given = Platform::ClassifyGivenProgram(executable);
+    if (given.Kind == Platform::GivenProgramKind::Executable ||
+        given.Kind == Platform::GivenProgramKind::AppExecutionAlias)
+        return {std::move(given.Path), {}};
+    if (given.Kind != Platform::GivenProgramKind::RelativePath || executable.has_parent_path())
+        return RefuseStart(executable, Platform::GivenProgramRefusal(given.Kind));
+    if (std::filesystem::path found = Platform::FindNativeProgramOnPath(PathToUtf8(executable)); !found.empty())
+        return {std::move(found), {}};
+    return RefuseStart(executable, "no native program of that name is in a PATH folder");
+}
+
+// The values whose refusal this process logged. The status polls call Execute on their own threads.
+std::mutex s_LoggedRefusalsMutex;
+FlatSet<std::string> s_LoggedRefusals; // guarded by s_LoggedRefusalsMutex
+
+// Logs the refusal of `executable` the first time this process refuses that value: the status polls try the same
+// setting again on every poll.
+void WarnOnceAboutRefusal(const std::filesystem::path& executable, const std::string& error)
+{
+    {
+        const std::lock_guard<std::mutex> lock(s_LoggedRefusalsMutex);
+        if (!s_LoggedRefusals.Insert(PathToUtf8(executable)))
+            return;
+    }
+    Logger::Log::Warning("VCS: {}", error);
 }
 
 constexpr DWORD kPipeReadBufferSize = 4096;
@@ -183,7 +200,15 @@ VCSCommandExecutor::Result VCSCommandExecutor::Execute(
     const Environment& environment)
 {
 #ifdef _WIN32
-    return RunProcess(executable, workingDir, BuildCommandLine(executable, JoinQuotedArguments(args)),
+    ProgramToStart program = FindProgramToStart(executable);
+    if (!program.Error.empty())
+    {
+        WarnOnceAboutRefusal(executable, program.Error);
+        Result refused;
+        refused.error = std::move(program.Error);
+        return refused;
+    }
+    return RunProcess(program.Program, workingDir, BuildCommandLine(program.Program, JoinQuotedArguments(args)),
                       captureOutput, environment);
 #else
     ProcessCommand argv;
@@ -224,7 +249,8 @@ Result RunProcess(const std::filesystem::path& executable,
     if (executable.empty() || !std::filesystem::exists(executable))
     {
         result.success = false;
-        result.error = "VCS executable not found";
+        result.error = "The version control tool was not found in a PATH folder or in its install folder. Install it, "
+                       "put its folder on PATH, or set its full path in the version control settings.";
         return result;
     }
 

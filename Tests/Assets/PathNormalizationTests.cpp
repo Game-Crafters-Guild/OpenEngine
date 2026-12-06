@@ -1,9 +1,19 @@
 #include <gtest/gtest.h>
 
 #include "AssetCore/PathNormalization.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Types/PathUtils.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 using namespace GameEngine::AssetPaths;
 
@@ -40,6 +50,34 @@ TEST(PathNormalization, DotSegmentsCollapsed)
     EXPECT_EQ(NormalizeForRegistryKey("foo/bar/../bar.png"), "foo/bar.png");
 }
 
+// The map key folds letter case where the platform's default volume ignores it (Windows, macOS) and keeps it
+// elsewhere. The expectation is fixed per platform, not read from kDefaultVolumeLetterCase, so a change of the rule
+// is red.
+TEST(PathNormalization, RegistryMapKeyFoldsLetterCaseOnlyWhereThePlatformsDefaultVolumeIgnoresIt)
+{
+    const std::filesystem::path mixedCase = "Assets//Textures/./Old/../Stone.PNG";
+    const std::filesystem::path lowerCase = "assets/textures/stone.png";
+#if defined(_WIN32) || defined(__APPLE__)
+    EXPECT_EQ(NormalizeForRegistryMap(mixedCase).generic_string(), "assets/textures/stone.png");
+    EXPECT_EQ(NormalizeForRegistryMap(lowerCase).generic_string(), "assets/textures/stone.png");
+#else
+    EXPECT_EQ(NormalizeForRegistryMap(mixedCase).generic_string(), "Assets/Textures/Stone.PNG");
+    EXPECT_EQ(NormalizeForRegistryMap(lowerCase).generic_string(), "assets/textures/stone.png");
+#endif
+}
+
+// The path map key of a relative path is the map key of the path made absolute against the current folder; an
+// absolute path keeps its folders, and an empty path stays empty.
+TEST(PathNormalization, PathForMapIsTheMapKeyOfThePathMadeAbsolute)
+{
+    const std::filesystem::path relative = "Assets/Textures/Stone.PNG";
+    const std::filesystem::path absolute = std::filesystem::current_path() / relative;
+    EXPECT_TRUE(NormalizePathForMap(relative).is_absolute());
+    EXPECT_EQ(NormalizePathForMap(relative), NormalizeForRegistryMap(absolute));
+    EXPECT_EQ(NormalizePathForMap(absolute), NormalizeForRegistryMap(absolute));
+    EXPECT_TRUE(NormalizePathForMap({}).empty());
+}
+
 TEST(PathNormalization, IsIdempotent)
 {
     const std::string raw = "Foo\\Bar/BAZ.PNG";
@@ -72,6 +110,337 @@ TEST(PathNormalization, FoldStorePathKeyMatchesRegistryKeyOverStorePathShapes)
         EXPECT_EQ(FoldStorePathKey(p), NormalizeForRegistryKey(p)) << "input: " << p;
     }
     EXPECT_EQ(FoldStorePathKey(std::string_view()), "");
+}
+
+// The stack key writer and NormalizeForRegistryKey must give the same key for each path that the writer accepts.
+TEST(PathNormalization, TryWriteNormalPathKeyMatchesRegistryKeyOrRefuses)
+{
+    const std::filesystem::path root = std::filesystem::temp_directory_path().root_path();
+    std::array<char, 64> buffer;
+    for (const char* tail : {"Models/Example.FBX", "a/b.c..d/e.png", "x"})
+    {
+        const std::filesystem::path path = root / tail;
+        EXPECT_EQ(TryWriteNormalPathKey(path, true, buffer), NormalizeForRegistryKey(path)) << tail;
+        const std::u8string generic = path.generic_u8string();
+        EXPECT_EQ(TryWriteNormalPathKey(path, false, buffer),
+                  std::string_view(reinterpret_cast<const char*>(generic.data()), generic.size()))
+            << tail;
+    }
+    for (const char* tail : {"a//b", "a/./b", "a/../b", "a/"})
+    {
+        EXPECT_TRUE(TryWriteNormalPathKey(root / tail, true, buffer).empty()) << tail;
+    }
+    // Names built from UTF-8 so that Windows gets the same wide units. U+0141 has the low byte of 'A'.
+    EXPECT_TRUE(TryWriteNormalPathKey(root / std::filesystem::path(u8"Café.png"), true, buffer).empty());
+    EXPECT_TRUE(TryWriteNormalPathKey(root / std::filesystem::path(u8"Ł.png"), true, buffer).empty());
+    EXPECT_TRUE(TryWriteNormalPathKey("a/b", true, buffer).empty());
+    EXPECT_TRUE(TryWriteNormalPathKey(root / std::string(buffer.size(), 'a'), true, buffer).empty());
+}
+
+namespace
+{
+// The key of `input` by the path round trip: the case-folded input with '/' separators, then lexically_normal over
+// the UTF-8 path.
+std::string RoundTripKey(std::string_view input)
+{
+    std::string folded = CaseFoldUtf8(input);
+    std::replace(folded.begin(), folded.end(), GameEngine::kWindowsPathSeparator, '/');
+    return GameEngine::PathToUtf8(GameEngine::PathFromUtf8(folded).lexically_normal());
+}
+
+// Keys in registry form and keys that are not: dot segments, doubled and trailing separators, backslashes, case,
+// drive and server roots, non-ASCII names, folds that end in ASCII, and the empty key.
+constexpr std::string_view kKeyInputs[] = {
+    "",
+    "a.png",
+    "Assets/Prefabs/Characters/Knight/Knight_Armored.prefab",
+    "/Users/Dev/Project/Assets/Materials/Stone_Wall.material",
+    "C:/Dev/Project/Assets/Materials/Stone.material",
+    "C:\\Dev\\Project\\Assets\\Stone.material",
+    "Foo\\Bar/BAZ.PNG",
+    "a..b/c.d/...",
+    ".hidden/a./..b/b..",
+    " a /b c/ d.png",
+    "c:",
+    "C:Relative/x.png",
+    "c:./a.png",
+    "c:.",
+    "c:../a.png",
+    "c:..",
+    "/c:./a.png",
+    "\\\\Server\\Share\\a.png",
+    "//server/share/a.png",
+    "//?/c:/a.png",
+    "/?\?/c:/a.png", // An NT root name of Windows. The escaped '?' stops the trigraph warning.
+    ".",
+    "..",
+    "/",
+    "//",
+    "./a.png",
+    "a/./b.png",
+    "a/../b.png",
+    "../a.png",
+    "/../a.png",
+    "a/b/..",
+    "a/b/.",
+    "a\\..\\b.png",
+    "a//b.png",
+    "a///b.png",
+    "//a.png",
+    "a/b/",
+    "a/b//",
+    "a\\b\\",
+    "Café/Übung.png",
+    "CAFE\xCC\x81/Foo.PNG",
+    "Модели/Щит.png",
+    "Stra\xC3\x9F" "e/A.png",     // U+00DF folds to "ss", so the folded key is ASCII.
+    "\xEF\xAC\x81le.png",         // U+FB01 folds to "fi".
+    "\xE2\x84\xAA" "elvin/x.png", // U+212A KELVIN SIGN folds to "k".
+    "Café/../x.png",
+    "Café//x.png",
+};
+} // namespace
+
+// Each key equals the key of the path round trip, for the string overload and the filesystem path overload.
+TEST(PathNormalization, RegistryKeyEqualsThePathRoundTripOfItsFold)
+{
+    // A name far longer than every short-string buffer.
+    constexpr size_t kLongNameLength = 300;
+    const std::string longKey = std::string(kLongNameLength, 'A') + "/b.png";
+    std::vector<std::string_view> inputs(std::begin(kKeyInputs), std::end(kKeyInputs));
+    inputs.push_back(longKey);
+    for (const std::string_view input : inputs)
+    {
+        EXPECT_EQ(NormalizeForRegistryKey(input), RoundTripKey(input)) << input;
+        const std::filesystem::path path = GameEngine::PathFromUtf8(input);
+        EXPECT_EQ(NormalizeForRegistryKey(path), RoundTripKey(GameEngine::PathToUtf8(path))) << input;
+    }
+}
+
+// A key in registry form once case-folded asks for one memory request, its own string: no path round trip.
+TEST(PathNormalization, KeyOfANormalPathAsksOnlyForItsOwnString)
+{
+    // Longer than the short-string buffer of every standard library, so the key's own string is one request.
+    constexpr std::string_view kInput = "Assets/Prefabs/Characters/Knight/Knight_Armored.prefab";
+    std::string key;
+    std::uint64_t requests = 0;
+    {
+        GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        key = NormalizeForRegistryKey(kInput);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(key, "assets/prefabs/characters/knight/knight_armored.prefab");
+    if (!GameEngine::Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << GameEngine::Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 1u);
+}
+
+// The key of a filesystem path reads the path's own UTF-8 units where the path holds them.
+TEST(PathNormalization, KeyOfANormalFilesystemPathAsksOnlyForItsOwnString)
+{
+#if defined(_WIN32)
+    GTEST_SKIP() << "A Windows path converts its wide units to UTF-8 first, and that conversion asks for memory.";
+#else
+    const std::filesystem::path path("Assets/Prefabs/Characters/Knight/Knight_Armored.prefab");
+    std::string key;
+    std::uint64_t requests = 0;
+    {
+        GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        key = NormalizeForRegistryKey(path);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(key, "assets/prefabs/characters/knight/knight_armored.prefab");
+    EXPECT_EQ(requests, 1u);
+#endif
+}
+
+namespace
+{
+// The element walk that the function takes for every input outside its fast path, built from public parts. The
+// parity test pins TryMakeCanonicalRelativePath to it.
+bool ElementWalkCanonicalRelativePath(const std::filesystem::path& assetRoot,
+                                      const std::filesystem::path& assetPath,
+                                      std::string& outCanonical)
+{
+    outCanonical.clear();
+    if (assetRoot.empty() || assetPath.empty())
+        return false;
+    std::error_code ec;
+    const std::filesystem::path absRoot =
+        (assetRoot.is_absolute() ? assetRoot : std::filesystem::absolute(assetRoot, ec)).lexically_normal();
+    const std::filesystem::path absPath =
+        (assetPath.is_absolute() ? assetPath : std::filesystem::absolute(assetPath, ec)).lexically_normal();
+    auto elementKey = [](const std::filesystem::path& element) {
+        const std::u8string u8 = element.generic_u8string();
+        return FoldStorePathKey(std::string_view(reinterpret_cast<const char*>(u8.data()), u8.size()));
+    };
+    auto rootIt = absRoot.begin();
+    auto pathIt = absPath.begin();
+    for (; rootIt != absRoot.end(); ++rootIt)
+    {
+        if (rootIt->empty())
+            continue;
+        if (pathIt == absPath.end() || elementKey(*rootIt) != elementKey(*pathIt))
+            return false;
+        ++pathIt;
+    }
+    for (; pathIt != absPath.end(); ++pathIt)
+    {
+        if (pathIt->empty())
+            continue;
+        const std::u8string u8 = pathIt->generic_u8string();
+        if (!outCanonical.empty())
+            outCanonical += '/';
+        outCanonical.append(reinterpret_cast<const char*>(u8.data()), u8.size());
+    }
+    outCanonical = CanonicalizeStorePath(std::move(outCanonical));
+    return !outCanonical.empty();
+}
+
+// Roots below the root of the temporary folder's drive: case, a trailing separator, dot segments, a backslash, names
+// that are not ASCII in both Unicode forms, a parent of the usual root, and the drive's root itself.
+constexpr std::string_view kRootTails[] = {
+    "proj/Assets",
+    "PROJ/assets",
+    "proj/Assets/",
+    "proj/./Assets",
+    "proj/x/../Assets",
+    "proj\\Assets",
+    "proj/Café",
+    "proj/Cafe\xCC\x81",
+    "proj",
+    "",
+};
+
+// Paths below the same root: registry keys and on-disk spellings, the root itself, siblings whose names start with
+// the root's, dot segments, doubled and trailing separators, backslashes, names that are not ASCII, and odd names.
+constexpr std::string_view kPathTails[] = {
+    "proj/Assets/Prefabs/Characters/Knight/Knight_Armored.prefab",
+    "proj/assets/Textures/A.png",
+    "PROJ/ASSETS/X",
+    "proj/Assets",
+    "proj/Assets/",
+    "proj/AssetsX/a.png",
+    "proj/Asset/a.png",
+    "proj/Assets/a/../b.png",
+    "proj/Assets/./b.png",
+    "proj/Assets//b.png",
+    "proj/Assets/b/",
+    "proj/Assets/../x.png",
+    "proj/Assets/a/..",
+    "proj\\Assets\\a.png",
+    "proj/Assets\\a\\b.png",
+    "proj/Assets/Café.png",
+    "proj/Assets/Cafe\xCC\x81.png",
+    "proj/Café/x.png",
+    "proj/Cafe\xCC\x81/x.png",
+    "proj/CAF\xC3\x89/x.png",
+    "proj/Assets/c:/x.png",
+    "proj/Assets/.hidden/a..b/c.",
+    "proj/Assets/ a /b c.png",
+    "proj/Assets/Модели/Щит.png",
+    "proj/Assets/Stra\xC3\x9F" "e.png",
+    "proj/x/../Assets/a.png",
+    "proj/a.png",
+    "",
+};
+
+// Pairs spelled as given. On Windows the drive, server and NT forms are absolute; on macOS and Linux they are
+// relative names, which the function makes absolute from the working folder.
+constexpr std::pair<std::string_view, std::string_view> kLiteralPairs[] = {
+    {"C:\\proj\\Assets", "C:\\proj\\Assets\\a.png"},
+    {"C:/proj/Assets", "c:/proj/assets/Textures/A.png"},
+    {"c:/proj/assets", "C:\\PROJ\\Assets\\b.png"},
+    {"C:/proj/Assets/", "C:/proj/Assets/a.png"},
+    {"C:/proj/Assets", "C:/proj/AssetsX/a.png"},
+    {"C:/proj/Assets", "D:/proj/Assets/a.png"},
+    {"C:/proj/Assets", "C:/proj/Assets/../Assets/a.png"},
+    {"C:/", "C:/a.png"},
+    {"C:", "C:a.png"},
+    {"C:proj", "C:proj/a.png"},
+    {"C:/Projekt/Übung", "c:/projekt/übung/A.png"},
+    {"\\\\server\\share\\Assets", "\\\\server\\share\\Assets\\a.png"},
+    {"//server/share/Assets", "//server/share/Assets/a.png"},
+    {"//server/share/Assets", "//SERVER/share/assets/a.png"},
+    {"//?/C:/proj", "//?/C:/proj/a.png"},
+    {"Assets", "Assets/a.png"},
+    {"proj/Assets", "x.png"},
+    {"/", "/a.png"},
+    {"", "a.png"},
+    {"a", ""},
+};
+} // namespace
+
+// The result and the answer equal those of the element walk for every pair of root and path.
+TEST(PathNormalization, CanonicalRelativePathEqualsTheElementWalk)
+{
+    const std::string drive = GameEngine::PathToUtf8(std::filesystem::temp_directory_path().root_path());
+    // Names far longer than every short-string buffer, and one longer than the stack buffer of the fast path.
+    constexpr size_t kLongNameLength = 300;
+    constexpr size_t kOverlongNameLength = 2000;
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const std::string_view rootTail : kRootTails)
+    {
+        for (const std::string_view pathTail : kPathTails)
+            pairs.emplace_back(drive + std::string(rootTail), drive + std::string(pathTail));
+    }
+    for (const auto& [root, path] : kLiteralPairs)
+        pairs.emplace_back(std::string(root), std::string(path));
+    for (const size_t length : {kLongNameLength, kOverlongNameLength})
+    {
+        const std::string name(length, 'a');
+        pairs.emplace_back(drive + "proj/Assets", drive + "proj/Assets/" + name + "/b.png");
+        pairs.emplace_back(drive + name, drive + name + "/b.png");
+    }
+    for (const auto& [root, path] : pairs)
+    {
+        const std::filesystem::path rootPath = GameEngine::PathFromUtf8(root);
+        const std::filesystem::path assetPath = GameEngine::PathFromUtf8(path);
+        std::string expected = "stale";
+        std::string actual = "stale";
+        const bool expectedMade = ElementWalkCanonicalRelativePath(rootPath, assetPath, expected);
+        EXPECT_EQ(TryMakeCanonicalRelativePath(rootPath, assetPath, actual), expectedMade) << root << " | " << path;
+        EXPECT_EQ(actual, expected) << root << " | " << path;
+    }
+}
+
+// A path under the root whose relative part is already canonical asks for one memory request, the returned string,
+// and for none when the caller's string has the room. A path outside the root asks for none.
+TEST(PathNormalization, CanonicalRelativePathOfANormalPathAsksOnlyForItsOwnString)
+{
+    if (!GameEngine::Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << GameEngine::Memory::Testing::kEngineAllocationsNotCounted;
+    const std::filesystem::path drive = std::filesystem::temp_directory_path().root_path();
+    const std::filesystem::path root = drive / "Users/Dev/Project/Assets";
+    // A registry key, in lower case. Its relative part is longer than the short-string buffer of every standard library.
+    const std::filesystem::path path = drive / "users/dev/project/assets/prefabs/characters/knight/knight_armored.prefab";
+    std::string relative;
+    for (const std::uint64_t bound : {1u, 0u})
+    {
+        bool made = false;
+        std::uint64_t requests = 0;
+        {
+            GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+            made = TryMakeCanonicalRelativePath(root, path, relative);
+            requests = scope.Count();
+        }
+        EXPECT_TRUE(made);
+        EXPECT_EQ(relative, "prefabs/characters/knight/knight_armored.prefab");
+        // The first call fills an empty string; the second call reuses the room of the first.
+        EXPECT_EQ(requests, bound);
+    }
+
+    // A normal path outside the root is refused by its key, with no element walk and no request.
+    const std::filesystem::path outside = drive / "users/dev/other/x.png";
+    bool made = true;
+    std::uint64_t requests = 0;
+    {
+        GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        made = TryMakeCanonicalRelativePath(root, outside, relative);
+        requests = scope.Count();
+    }
+    EXPECT_FALSE(made);
+    EXPECT_EQ(requests, 0u);
 }
 
 TEST(PathNormalization, FoldStorePathKeyIsIdempotentAndCaseBlind)

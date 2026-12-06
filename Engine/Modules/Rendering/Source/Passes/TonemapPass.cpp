@@ -1,17 +1,19 @@
 #include "Rendering/Passes/TonemapPass.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "Mathematics/Interpolation.h"
 #include "Rendering/Core/Device.h"
-#include "Rendering/Core/NamedDescriptorWriter.h"
 #include "Rendering/Core/NamedPushConstantWriter.h"
+#include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Materials/MaterialHelper.h"
@@ -19,9 +21,10 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Utils/BufferHelpers.h"
 #include "Rendering/Utils/CubeLut/CubeLutGpuUpload.h"
-#include "Rendering/Utils/TextureUploadHelpers.h"
+#include "Types/FlatMap.h"
 #include "Logger/Logger.h"
 
+#include "KeptPassObjects.h"
 #include "TonemapAces2Tables.h"
 
 namespace GameEngine {
@@ -69,27 +72,42 @@ struct TonemapDeviceResources
 	// bindings whether or not it samples them).
 	CubeLutGpuTextures identityLut{};
 	bool identityLutCreated = false; // created once per device; a failed creation is logged, not retried
-	// 1x1 zero texture bound as the night tint's star light and depth (tonemap.frag declares them); this
-	// path pushes tint strength 0, so neither is sampled.
-	TextureHandle noNightTintInput{INVALID_TEXTURE_HANDLE};
 	// Default exposure-history buffer. tonemap.frag statically reads uExposure even when
 	// useAutoExposure==0, so the binding must point at a live buffer; the contents are never
 	// consumed on this path (the ternary selects the static push-constant exposure).
 	BufferHandle exposureBuffer{INVALID_BUFFER_HANDLE};
-	// Zero-filled exposure compensation state (Includes/exposure_compensation.glsl), bound as
-	// uCompensation: its valid word is 0, so the night tint's gate reads it as not written.
-	BufferHandle noCompensationBuffer{INVALID_BUFFER_HANDLE};
 	// ACES 2 tier tables (generated TonemapAces2Tables.h payload), uploaded once.
 	// Lives in a device buffer, never in shader constants: glslang materializes
 	// dynamically indexed const arrays into per-invocation scratch memory, which
 	// at this size faults the device.
 	BufferHandle aces2TablesBuffer{INVALID_BUFFER_HANDLE};
+	// The pipeline and its set 0 layout, made at the first declaration on this device.
+	GraphicsPipelineId pipelineId{};
+	DescriptorSetLayoutDesc set0{};
 };
+
+// The set 0 bindings that the record writes, in write order. The order is part of the key of the
+// device's cached set.
+enum class TonemapSet0Slot : uint32_t
+{
+	HdrColor,
+	Exposure,
+	Aces2Tables,
+	Lut3d,
+	Lut1d,
+	Count
+};
+static constexpr uint32_t kTonemapSet0SlotCount = static_cast<uint32_t>(TonemapSet0Slot::Count);
+static constexpr std::array<const char*, kTonemapSet0SlotCount> kTonemapSet0Names = {
+	"uHDRColor", "uExposure", "Aces2Tables", "uLut3d", "uLut1d"};
 
 struct TonemapShaderBytes
 {
 	std::vector<uint8_t> vs;
 	std::vector<uint8_t> fs;
+	// The binding of each slot in set 0, from the meta at load. Empty when the shader does not
+	// declare the name; the record then does not write that slot.
+	std::array<std::optional<uint32_t>, kTonemapSet0SlotCount> set0Bindings{};
 	// Reflection meta from the shaderpkg — the single source of truth for the
 	// descriptor-set layout and push-constant block. Hand-mirroring the .frag
 	// interface here is the drift class that broke the thumbnail tonemap when
@@ -103,11 +121,11 @@ struct TonemapShaderBytes
 // Cache tonemap resources per logical device to avoid cross-device handle reuse when
 // the Editor creates multiple windows (and therefore multiple IDevice instances).
 using DeviceKey = IDevice*;
-static std::unordered_map<DeviceKey, TonemapDeviceResources> g_TonemapPerDevice;
+// FlatMap moves its records at an insert: hold no reference to a record across an insert.
+static FlatMap<DeviceKey, TonemapDeviceResources> g_TonemapPerDevice;
 
 // Matches AutoExposureNode's exposure-state buffer ({float scale; uint valid; float pad0,pad1}).
 static constexpr uint32_t kTonemapExposureStateBytes = 16u;
-static constexpr uint32_t kTonemapCompensationStateBytes = 16u; // Pipeline::kViewExposureCompensationBytes
 
 static TonemapShaderBytes& GetTonemapShaderBytes(const IDevice& device)
 {
@@ -125,6 +143,14 @@ static TonemapShaderBytes& GetTonemapShaderBytes(const IDevice& device)
 			if (itFs != pkg.stageBytes.end())
 				s.fs = std::move(itFs->second);
 			s.meta = std::move(pkg.meta);
+			for (uint32_t slot = 0; slot < kTonemapSet0SlotCount; ++slot)
+			{
+				uint32_t binding = 0;
+				DescriptorType type{};
+				s.set0Bindings[slot].reset();
+				if (TryGetSet0BindingByName(s.meta, kTonemapSet0Names[slot], binding, type))
+					s.set0Bindings[slot] = binding;
+			}
 		}
 		// Latch only on success — a not-yet-ready loader environment retries
 		// instead of permanently disabling the pass; the warning fires once.
@@ -139,27 +165,27 @@ static TonemapShaderBytes& GetTonemapShaderBytes(const IDevice& device)
 	return s;
 }
 
+static TonemapDeviceResources& GetTonemapDeviceResources(IDevice& device)
+{
+	if (TonemapDeviceResources* found = g_TonemapPerDevice.Find(&device))
+		return *found;
+	// The device's GPU objects die at shutdown and at a rebuild after device loss;
+	// the cleanup drops this record then.
+	device.RegisterPerDeviceCacheCleanup(
+		"Passes.Tonemap",
+		[](IDevice* d)
+		{
+			CleanupTonemapPassForDevice(d);
+		});
+	return g_TonemapPerDevice.GetOrInsert(&device);
+}
+
 static TonemapDeviceResources* GetOrCreateTonemapResources(IDevice* device)
 {
 	if (!device)
 		return nullptr;
 
-	auto [it, inserted] = g_TonemapPerDevice.try_emplace(device);
-	if (inserted)
-	{
-		// Drop this per-device cache whenever the device's GPU objects die —
-		// shutdown OR an in-place rebuild after device loss. The cached sampler
-		// and exposure buffer belong to one VkDevice; a rebuild destroys them
-		// while leaving this IDevice* key alive.
-		device->RegisterPerDeviceCacheCleanup(
-			"Passes.Tonemap",
-			[](IDevice* d)
-			{
-				CleanupTonemapPassForDevice(d);
-			});
-	}
-
-	auto& res = it->second;
+	auto& res = GetTonemapDeviceResources(*device);
 	if (!res.sampler.IsValid())
 	{
 		SamplerDesc samplerDesc{};
@@ -181,16 +207,6 @@ static TonemapDeviceResources* GetOrCreateTonemapResources(IDevice* device)
 		expDesc.debugName = "Tonemap.DefaultExposure";
 		res.exposureBuffer = device->CreateBuffer(expDesc);
 	}
-	if (!res.noCompensationBuffer.IsValid())
-	{
-		BufferDesc compDesc{};
-		compDesc.size = kTonemapCompensationStateBytes;
-		compDesc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst);
-		compDesc.memoryUsage = BufferMemoryUsage::DeviceLocal;
-		compDesc.debugName = "Tonemap.NoCompensation";
-		const uint32_t zeros[kTonemapCompensationStateBytes / sizeof(uint32_t)] = {};
-		res.noCompensationBuffer = CreateBufferInitialized(device, compDesc, zeros, kTonemapCompensationStateBytes);
-	}
 	if (!res.identityLutCreated)
 	{
 		res.identityLutCreated = true;
@@ -198,29 +214,6 @@ static TonemapDeviceResources* GetOrCreateTonemapResources(IDevice* device)
 		if (!res.identityLut.Lut3D.IsValid() || !res.identityLut.Lut1DStrip.IsValid())
 			Logger::Log::Error("Passes::Tonemap: the identity Cube LUT tables could not be created; a pass with "
 							   "no LUT binds an invalid texture");
-	}
-	if (!res.noNightTintInput.IsValid())
-	{
-		TextureDesc td{};
-		td.width = 1;
-		td.height = 1;
-		td.depth = 1;
-		td.mipLevels = 1;
-		td.arrayLayers = 1;
-		td.format = static_cast<uint32_t>(TextureFormat::R16_FLOAT);
-		td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource) | static_cast<uint32_t>(TextureUsage::TransferDst);
-		td.persistent = true;
-		td.debugName = "Tonemap.NoNightTintInput";
-		res.noNightTintInput = device->CreateTexture(td);
-		if (res.noNightTintInput.IsValid())
-		{
-			const uint16_t zero = 0;
-			UploadTexture2D(device, res.noNightTintInput, &zero, 1, 1, sizeof(zero), "Tonemap.NoNightTintInputStaging");
-		}
-		else
-		{
-			Logger::Log::Error("Passes::Tonemap: the night tint's placeholder texture could not be created");
-		}
 	}
 	if (!res.aces2TablesBuffer.IsValid())
 	{
@@ -251,11 +244,11 @@ void CleanupTonemapPassForDevice(IDevice* device)
 	if (!device)
 		return;
 
-	auto it = g_TonemapPerDevice.find(device);
-	if (it == g_TonemapPerDevice.end())
+	TonemapDeviceResources* found = g_TonemapPerDevice.Find(device);
+	if (!found)
 		return;
 
-	TonemapDeviceResources& res = it->second;
+	TonemapDeviceResources& res = *found;
 	if (res.sampler.IsValid())
 	{
 		device->DestroySampler(res.sampler);
@@ -266,40 +259,32 @@ void CleanupTonemapPassForDevice(IDevice* device)
 		device->DestroyBuffer(res.exposureBuffer);
 		res.exposureBuffer = BufferHandle{};
 	}
-	if (res.noCompensationBuffer.IsValid())
-	{
-		device->DestroyBuffer(res.noCompensationBuffer);
-		res.noCompensationBuffer = BufferHandle{};
-	}
 	if (res.aces2TablesBuffer.IsValid())
 	{
 		device->DestroyBuffer(res.aces2TablesBuffer);
 		res.aces2TablesBuffer = BufferHandle{};
 	}
-	if (res.noNightTintInput.IsValid())
-		device->DestroyTexture(res.noNightTintInput);
 	if (res.identityLut.Lut3D.IsValid())
 		device->DestroyTexture(res.identityLut.Lut3D);
 	if (res.identityLut.Lut1DStrip.IsValid())
 		device->DestroyTexture(res.identityLut.Lut1DStrip);
 	res.identityLut = {};
 	res.identityLutCreated = false;
-	g_TonemapPerDevice.erase(it);
+	g_TonemapPerDevice.Erase(device);
 }
 
-RenderGraph::RGPass AddTonemapPassRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture src, RenderGraph::RGTexture dst,
-                             const TonemapParams& params, const char* passName)
+GraphicsPipelineId GetOrCreateTonemapPipeline(IDevice& device)
 {
-	IDevice* device = frame.Device();
-	if (!device || !src.IsValid() || !dst.IsValid() || src.Id == dst.Id)
-		return {};
-	const auto& shaders = GetTonemapShaderBytes(*device);
+	TonemapDeviceResources& res = GetTonemapDeviceResources(device);
+	if (res.pipelineId.IsValid())
+		return res.pipelineId;
+	const auto& shaders = GetTonemapShaderBytes(device);
 	if (shaders.vs.empty() || shaders.fs.empty())
 		return {}; // loader retries next frame — never latch the failure
 
 	// Layout + push-constant block derived from the shaderpkg's reflection meta
-	// (never hand-mirrored — see TonemapShaderBytes). Interned per device; the
-	// per-frame cost is the variant-cache hit. Mirrors AddSRGBEncodePassRG.
+	// (never hand-mirrored — see TonemapShaderBytes). Kept only on success: a
+	// failure tries again at the next declaration. Mirrors GetOrCreateSRGBEncodePipeline.
 	GraphicsPipelineDesc gd{};
 	gd.Kind = GraphicsPipelineKind::VertexFragment;
 	gd.VertexShader = std::make_shared<const std::vector<uint8_t>>(shaders.vs);
@@ -318,7 +303,7 @@ RenderGraph::RGPass AddTonemapPassRG(RenderGraph::RGFrame& frame, RenderGraph::R
 	{
 		std::string metaErr;
 		if (!MaterialHelper::ApplyShaderMetaToGraphicsDesc(
-				*device, shaders.meta, gd, MaterialBuilder::MergeMode::Auto, {true, 128},
+				device, shaders.meta, gd, MaterialBuilder::MergeMode::Auto, {true, 128},
 				[&](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
 				{
 					if (setIndex == 0)
@@ -335,7 +320,59 @@ RenderGraph::RGPass AddTonemapPassRG(RenderGraph::RGFrame& frame, RenderGraph::R
 			return {};
 		}
 	}
-	const GraphicsPipelineId pipelineId = device->InternGraphicsPipeline(std::move(gd));
+	const GraphicsPipelineId pipelineId = device.InternGraphicsPipeline(std::move(gd));
+	if (pipelineId.IsValid())
+	{
+		// The record keeps this id until the device cleanup, so a pipeline cache clear must not free it.
+		device.GetMutablePipelineCache().PinGraphicsPipeline(pipelineId);
+		res.pipelineId = pipelineId;
+		res.set0 = std::move(set0);
+	}
+	return pipelineId;
+}
+
+DescriptorSetHandle GetOrCreateTonemapDescriptorSet(IDevice& device, TextureHandle source, const CubeLutGpuBindingState& lut)
+{
+	const TonemapDeviceResources* res = GetOrCreateTonemapResources(&device);
+	if (!res || !res->pipelineId.IsValid() || !res->sampler.IsValid() || !res->exposureBuffer.IsValid())
+		return {};
+	// uExposure points at the never-metered default buffer: tonemap.frag reads it even when
+	// useAutoExposure is 0.
+	const std::array<DescriptorWrite, kTonemapSet0SlotCount> slotWrites = {{
+		{.Type = DescriptorType::CombinedImageSampler, .Texture = source, .Sampler = res->sampler},
+		{.Type = DescriptorType::StorageBuffer, .Buffer = res->exposureBuffer, .Range = kTonemapExposureStateBytes},
+		{.Type = DescriptorType::StorageBuffer, .Buffer = res->aces2TablesBuffer, .Range = kAces2TablesBytes},
+		{.Type = DescriptorType::CombinedImageSampler,
+		 .Texture = lut.Lut3D.IsValid() ? lut.Lut3D : res->identityLut.Lut3D,
+		 .Sampler = res->sampler},
+		{.Type = DescriptorType::CombinedImageSampler,
+		 .Texture = lut.Lut1DStrip.IsValid() ? lut.Lut1DStrip : res->identityLut.Lut1DStrip,
+		 .Sampler = res->sampler},
+	}};
+	const auto& bindings = GetTonemapShaderBytes(device).set0Bindings;
+	std::array<DescriptorWrite, kTonemapSet0SlotCount> writes{};
+	uint32_t count = 0;
+	for (uint32_t slot = 0; slot < kTonemapSet0SlotCount; ++slot)
+	{
+		if (!bindings[slot])
+			continue;
+		writes[count] = slotWrites[slot];
+		writes[count].Binding = *bindings[slot];
+		++count;
+	}
+	return device.GetOrCreateDescriptorSet(res->set0, std::span(writes.data(), count), "Tonemap.DS0");
+}
+
+RenderGraph::RGPass AddTonemapPassRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture src, RenderGraph::RGTexture dst,
+                             const TonemapParams& params, const char* passName)
+{
+	IDevice* device = frame.Device();
+	if (!device || !src.IsValid() || !dst.IsValid() || src.Id == dst.Id)
+		return {};
+	const auto& shaders = GetTonemapShaderBytes(*device);
+	if (shaders.vs.empty() || shaders.fs.empty())
+		return {}; // loader retries next frame — never latch the failure
+	const GraphicsPipelineId pipelineId = GetOrCreateTonemapPipeline(*device);
 	if (!pipelineId.IsValid())
 		return {};
 
@@ -387,7 +424,7 @@ RenderGraph::RGPass AddTonemapPassRG(RenderGraph::RGFrame& frame, RenderGraph::R
 			ops.Store = RenderGraph::RGStoreOp::Store;
 			p.AttachColor(0, dst, ops);
 		},
-		[pipelineId, src, set0, pcw, meta = &shaders.meta, w, rowBegin, rowCount, lut = params.lut](RenderGraph::RGContext& ctx)
+		[pipelineId, src, pcw, w, rowBegin, rowCount, lut = params.lut](RenderGraph::RGContext& ctx)
 		{
 			auto* cl = ctx.Cmd;
 			auto* dev = ctx.GetDevice();
@@ -396,12 +433,11 @@ RenderGraph::RGPass AddTonemapPassRG(RenderGraph::RGFrame& frame, RenderGraph::R
 			const auto srcTex = ctx.GetTexture(src);
 			if (!srcTex.IsValid())
 				return;
-			TonemapDeviceResources* res = GetOrCreateTonemapResources(dev);
-			if (!res || !res->sampler.IsValid() || !res->exposureBuffer.IsValid() ||
-				!res->noCompensationBuffer.IsValid())
-				return;
 			const PipelineHandle pipeline = ctx.GetOrCreatePipelineVariant(pipelineId);
 			if (!pipeline.IsValid())
+				return;
+			const DescriptorSetHandle ds = GetOrCreateTonemapDescriptorSet(*dev, srcTex, lut);
+			if (!ds.IsValid())
 				return;
 
 			cl->SetPipeline(pipeline);
@@ -409,30 +445,6 @@ RenderGraph::RGPass AddTonemapPassRG(RenderGraph::RGFrame& frame, RenderGraph::R
 				pcw.Flush(cl);
 			cl->SetViewport(0.0f, static_cast<float>(rowBegin), static_cast<float>(w), static_cast<float>(rowCount));
 			cl->SetScissor(0, static_cast<int>(rowBegin), static_cast<int>(w), static_cast<int>(rowCount));
-
-			DescriptorSetDesc dsDesc{};
-			dsDesc.layout = set0;
-			dsDesc.transient = true;
-			dsDesc.debugName = "Tonemap.DS0";
-			const DescriptorSetHandle ds = dev->CreateDescriptorSet(dsDesc);
-			if (!ds.IsValid())
-				return;
-			// Bind by reflected NAME: uExposure points at the never-metered
-			// default buffer (tonemap.frag statically references it even with
-			// useAutoExposure==0).
-			NamedDescriptorWriter wd(dev, ds, *meta, 0);
-			wd.AddCombinedImageSampler("uHDRColor", srcTex, res->sampler);
-			wd.AddStorageBuffer("uExposure", res->exposureBuffer, 0, kTonemapExposureStateBytes);
-			wd.AddStorageBuffer("uCompensation", res->noCompensationBuffer, 0, kTonemapCompensationStateBytes);
-			wd.AddStorageBuffer("Aces2Tables", res->aces2TablesBuffer, 0, kAces2TablesBytes);
-			wd.AddCombinedImageSampler("uLut3d", lut.Lut3D.IsValid() ? lut.Lut3D : res->identityLut.Lut3D,
-									   res->sampler);
-			wd.AddCombinedImageSampler("uLut1d",
-									   lut.Lut1DStrip.IsValid() ? lut.Lut1DStrip : res->identityLut.Lut1DStrip,
-									   res->sampler);
-			wd.AddCombinedImageSampler("uStarLight", res->noNightTintInput, res->sampler);
-			wd.AddCombinedImageSampler("uDepth", res->noNightTintInput, res->sampler);
-			wd.Flush();
 			cl->BindDescriptorSet(0, ds, pipeline);
 			cl->Draw(3, 1);
 		});

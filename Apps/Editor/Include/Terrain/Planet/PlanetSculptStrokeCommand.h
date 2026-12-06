@@ -5,6 +5,7 @@
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "TerrainECS/TerrainService.h"
 
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -17,7 +18,7 @@ namespace GameEngine::Editor
 class PlanetSculptStrokeCommand final : public IEditorCommand
 {
 public:
-    PlanetSculptStrokeCommand(TerrainECS::TerrainService* service, uint32 planet,
+    PlanetSculptStrokeCommand(TerrainECS::TerrainService* service, ECS::EntityHandle planet,
                               std::vector<PageStreaming::HeightPageLayerPage> before,
                               std::vector<PageStreaming::HeightPageLayerPage> after)
         : m_Service(service), m_Planet(planet), m_Before(std::move(before)), m_After(std::move(after))
@@ -39,9 +40,21 @@ public:
             m_Service->RestorePlanetSculptPages(m_Planet, m_Before);
     }
 
+    std::size_t EstimateMemoryBytes() const override
+    {
+        return PagesBytes(m_Before) + PagesBytes(m_After);
+    }
+
 private:
+    static std::size_t PagesBytes(const std::vector<PageStreaming::HeightPageLayerPage>& pages)
+    {
+        std::size_t totalBytes = 0;
+        for (const PageStreaming::HeightPageLayerPage& page : pages)
+            totalBytes += page.Deltas.size() * sizeof(float32);
+        return totalBytes;
+    }
     TerrainECS::TerrainService* m_Service = nullptr; // not owned
-    uint32 m_Planet = 0;                             // the planet's terrain entity id
+    ECS::EntityHandle m_Planet;                      // the planet's terrain entity
     std::vector<PageStreaming::HeightPageLayerPage> m_Before;
     std::vector<PageStreaming::HeightPageLayerPage> m_After;
 };

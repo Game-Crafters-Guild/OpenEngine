@@ -317,4 +317,31 @@ TEST(EditorCommandLineTests, Window_MissingValueDoesNotSwallowNextFlag)
     EXPECT_EQ(r.refusedArgs.size(), 1u);
 }
 
+// --- --start-unfocused ---
+
+// A start by a person takes the foreground; a start by a tool passes the flag and does not.
+TEST(EditorCommandLineTests, StartUnfocused_OnlyWithTheFlag)
+{
+    EXPECT_FALSE(Parse({"--debug-port", "9971"}).startUnfocused);
+
+    const auto r = Parse({"--start-unfocused", "--debug-port", "9971"});
+    EXPECT_TRUE(r.startUnfocused);
+    ASSERT_TRUE(r.debugPort.has_value());
+    EXPECT_EQ(*r.debugPort, 9971);
+    EXPECT_TRUE(r.unrecognizedArgs.empty());
+}
+
+// --- --refuse-pointer-lock ---
+
+// The refusal is its own switch: --start-unfocused alone leaves the lock to the game.
+TEST(EditorCommandLineTests, RefusePointerLock_OnlyWithTheFlag)
+{
+    EXPECT_FALSE(Parse({"--start-unfocused"}).refusePointerLock);
+
+    const auto r = Parse({"--refuse-pointer-lock", "--start-unfocused"});
+    EXPECT_TRUE(r.refusePointerLock);
+    EXPECT_TRUE(r.startUnfocused);
+    EXPECT_TRUE(r.unrecognizedArgs.empty());
+}
+
 } // namespace GameEngine::Editor::Startup

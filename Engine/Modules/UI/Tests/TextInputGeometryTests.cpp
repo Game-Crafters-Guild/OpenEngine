@@ -19,7 +19,9 @@
 
 #include "Rendering/Core/Device.h"
 #include "Rendering/Text/FontAtlas.h"
+#include "UI/Controls/FloatField.h"
 #include "UI/Controls/IntField.h"
+#include "UI/Controls/NumberDisplayFit.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/UIManager.h"
@@ -38,6 +40,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1074,6 +1077,38 @@ TEST(TextInputGeometryTests, ShapedWidthMatchesMeasuredWidth)
     }
 }
 
+namespace
+{
+// The input's cached measure at `pixelSize` and `letterSpacingPx` against a fresh measure of its value.
+void ExpectMeasureCacheMatchesFont(const TextInput& input, Rendering::Text::FontAtlas& font, float pixelSize,
+                                   float letterSpacingPx)
+{
+    SCOPED_TRACE(::testing::Message() << "value='" << input.GetValue() << "' px=" << pixelSize
+                                      << " letterSpacingPx=" << letterSpacingPx);
+    const Rendering::Text::FontAtlas::MeasureResult& cached =
+        input.EnsureMeasureCache(&font, pixelSize, letterSpacingPx);
+    const Rendering::Text::FontAtlas::MeasureResult fresh =
+        font.MeasureText(input.GetValue(), pixelSize, letterSpacingPx);
+    EXPECT_FLOAT_EQ(cached.metrics.width, fresh.metrics.width);
+    EXPECT_EQ(cached.caretXByByte, fresh.caretXByByte);
+}
+} // namespace
+
+// The caret map and the alignment read the input's measure cache. A change of the value, the pixel size or the
+// letter spacing must measure again, or the caret sits on the old run.
+TEST(TextInputGeometryTests, TheMeasureCacheFollowsTheValueThePixelSizeAndTheLetterSpacing)
+{
+    TextFieldFixture fx;
+    const bool inited = fx.Init(1.0f, 14.0f, 260.0f, 26.0f, kSampleText);
+    REQUIRE_FIXTURE(fx, inited);
+
+    ExpectMeasureCacheMatchesFont(*fx.Input, *fx.Font(), 14.0f, 0.0f);
+    ExpectMeasureCacheMatchesFont(*fx.Input, *fx.Font(), 28.0f, 0.0f);
+    ExpectMeasureCacheMatchesFont(*fx.Input, *fx.Font(), 28.0f, 2.0f);
+    fx.Input->SetValue("Hello");
+    ExpectMeasureCacheMatchesFont(*fx.Input, *fx.Font(), 28.0f, 2.0f);
+}
+
 // ---------------------------------------------------------------------------
 // Single-line contract
 // ---------------------------------------------------------------------------
@@ -1720,4 +1755,116 @@ TEST(TextInputGeometryTests, TabFocusSelectsTheWholeValueInEveryMode)
     ASSERT_EQ(value.Ui->GetFocusedElementId(), "field") << "Tab must reach the field";
     EXPECT_EQ(std::min(value.Input->GetSelectionStart(), value.Input->GetSelectionEnd()), 0);
     EXPECT_EQ(std::max(value.Input->GetSelectionStart(), value.Input->GetSelectionEnd()), len);
+}
+
+namespace
+{
+
+// The left edge of a field's first glyph quad at rest or in edit, in physical px; the quads' dilation is the same in
+// both, so two of these subtract to the shift of the run.
+float FirstGlyphX(const TextFieldFixture& fx)
+{
+    float left = std::numeric_limits<float>::max();
+    for (const auto& glyph : fx.GlyphPrims())
+        left = std::min(left, glyph.X);
+    return left;
+}
+
+// The right edge of the ink of `text`, in physical px, as the number fields' fit measures it.
+float InkRightPx(TextFieldFixture& fx, const std::string& text)
+{
+    constexpr uint32_t kShapeColor = 0xFF000000u;
+    Rendering::Text::FontAtlas::ShapeResult shaped;
+    fx.Font()->ShapeText(text, fx.PhysicalPixelSize(), shaped, kShapeColor,
+                         fx.Input->GetResolvedStyle().Visual.LetterSpacing * fx.ContentScale);
+    float right = 0.0f;
+    for (const auto& glyph : shaped.glyphs)
+        right = std::max(right, glyph.x + glyph.width);
+    return right;
+}
+
+std::unique_ptr<UIElement> MakeFloatFieldOfTwoAndAQuarter()
+{
+    auto field = std::make_unique<FloatField>();
+    field->SetValue(2.25f);
+    return field;
+}
+
+std::unique_ptr<UIElement> MakeIntFieldOfFiveDigits()
+{
+    auto field = std::make_unique<IntField>();
+    field->SetValue(98765);
+    return field;
+}
+
+// Lays out the number field that `make` builds in a box `fieldWidth` logical px wide with an 8 px padding on each side.
+bool LayOutNumberField(TextFieldFixture& fx, float scale, float fieldWidth, std::unique_ptr<UIElement> (*make)())
+{
+    constexpr float kFontPx = 14.0f;
+    constexpr float kFieldHeight = 26.0f;
+    constexpr float kPaddingPx = 8.0f;
+    auto field = make();
+    if (!fx.Build(std::move(field), scale, kFontPx, fieldWidth, kFieldHeight, "left", kPaddingPx))
+        return false;
+    return fx.Settle();
+}
+
+} // namespace
+
+// A number box whose whole value fits only when the box gives some of its left padding starts its text at rest that
+// far left of the content box, as its fit chose, and in an edit at the content box: the first glyph moves by the lead
+// in device pixels. Held for a real number field and an integer field, at content scales 1 and 1.25.
+TEST(TextInputGeometryTests, AtRestANumberBoxStartsItsTextInItsLeftPaddingByTheLead)
+{
+    const struct
+    {
+        const char* Name;
+        std::unique_ptr<UIElement> (*Make)();
+    } kinds[] = {
+        {"float field", &MakeFloatFieldOfTwoAndAQuarter},
+        {"integer field", &MakeIntFieldOfFiveDigits},
+    };
+    constexpr float kScales[] = {1.0f, 1.25f};
+    constexpr float kWidePx = 300.0f;
+    // The box is the whole text's ink plus this, so its fit room (from the content box to 2 px before the right
+    // border) falls about 2 px short of the ink and the box gives that much of its 8 px left padding.
+    constexpr float kBoxOverInkPx = 8.0f;
+    constexpr float kToleranceDevicePx = 0.3f;
+    for (const auto& kind : kinds)
+    {
+        for (const float scale : kScales)
+        {
+            SCOPED_TRACE(::testing::Message() << kind.Name << " contentScale=" << scale);
+            TextFieldFixture wide;
+            const bool wideLaidOut = LayOutNumberField(wide, scale, kWidePx, kind.Make);
+            REQUIRE_FIXTURE(wide, wideLaidOut);
+            const std::string whole = wide.Input->GetValue();
+            const float inkDevice = InkRightPx(wide, whole);
+
+            TextFieldFixture fx;
+            const float fieldWidth = std::ceil(inkDevice / scale) + kBoxOverInkPx;
+            const bool laidOut = LayOutNumberField(fx, scale, fieldWidth, kind.Make);
+            REQUIRE_FIXTURE(fx, laidOut);
+            ASSERT_EQ(fx.Input->GetValue(), whole) << "the whole value does not fit with the lead";
+
+            // The lead the fit needs: the ink past the room from the content box to the snapped mask, less the
+            // clearance (physical px).
+            const ResolvedStyle& style = fx.Input->GetResolvedStyle();
+            const FieldGeometry g = fx.ContentBox();
+            const float maskRight =
+                (fx.Input->GetLayoutX() + fx.Input->GetLayoutWidth() - style.Layout.BorderWidth.Right) * scale;
+            const float room = std::round(maskRight) - g.ContentLeft -
+                               NumberDisplayFit::RightClearance(style.Layout.Padding.Right) * scale;
+            const float lead = inkDevice - room;
+            ASSERT_GT(lead, 0.0f) << "the whole value fits with no lead";
+            ASSERT_LE(lead, NumberDisplayFit::kLeftPaddingGivenPx * scale) << "the lead passes the padding given";
+
+            const float restX = FirstGlyphX(fx);
+            fx.Focus();
+            fx.PlaceCaretAt(0);
+            const float editX = FirstGlyphX(fx);
+            EXPECT_NEAR(editX - restX, lead, kToleranceDevicePx)
+                << "at rest the text starts " << (editX - restX) << " device px left of the edit, not " << lead;
+        }
+    }
 }

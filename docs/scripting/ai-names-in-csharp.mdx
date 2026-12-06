@@ -1,0 +1,396 @@
+---
+title: AI tasks, inputs, conditions, events and commands in C#
+description: How a C# class gives the AI a task, an input, a condition or an event that a program file names, or a command that a task gives, on which thread the engine calls it, and what a hot reload does to it.
+---
+
+A program file names the tasks, inputs, conditions and events that it uses ([Provide the names a program uses](../ai/ai-state-trees.mdx#provide-the-names-a-program-uses)), and a task gives commands by their names. A C# class in the project's scripts can provide each of these names, as the game's C++ code can. Put an attribute on the class and give it the methods of its kind; the engine registers the name when the scripts load.
+
+## An input
+
+An input is a number that a consideration of a program scores, for example the distance to a threat. Give the class `[AiInput]` with the name that the program file uses in a consideration's `"input"`, and a method `public static float Read(Entity agent)` that returns the value for one AI entity.
+
+```csharp title="An input that scores how hurt an AI entity is"
+using GameEngine;
+using GameEngine.Scripting;
+
+[AiInput("Hurt", Caption = "How hurt", Unit = "")]
+public static class HurtInput
+{
+    public static float Read(Entity agent)
+    {
+        // 0 at full health, 1 with no health left. Health is a class of your game.
+        return 1f - Health.Of(agent) / Health.MaxOf(agent);
+    }
+}
+```
+
+`Caption` and `Unit` are the text that the editor shows for the input; both can be empty. A program that scores the input:
+
+```json title="A consideration that reads the input"
+"option": { "considerations": [ { "input": "Hurt", "curve": { "preset": "linear" } } ] }
+```
+
+## A condition
+
+A condition is true or false, for example "sees an enemy". A program reads it in a transition with `"on": "condition"` and in an `"enterIf"`. Give the class `[AiCondition]` with the name, and a method `public static bool Test(Entity agent)` that returns true when the condition holds for one AI entity.
+
+```csharp title="A condition that holds when the AI entity has less than a quarter of its health"
+[AiCondition("Hurt badly")]
+public static class HurtBadly // Health is a class of your game.
+{
+    public static bool Test(Entity agent) => Health.Of(agent) < 0.25f * Health.MaxOf(agent);
+}
+```
+
+A condition can take arguments that the program file sets: give `Test` a second parameter, `public static bool Test(Entity agent, in TArguments arguments)` ([Arguments](#arguments)).
+
+## An event
+
+An event is a message to an AI entity or a group, for example "the alarm sounded". A program waits for it in a transition with `"on": "event"`. Give a class `[AiEvent]` with the name; the class needs no members. A script then posts the event by its name ([Post an event](ai-from-scripts.mdx#post-an-event)).
+
+```csharp title="An event, and a script that posts it to the camp"
+[AiEvent("Alarm")]
+public static class AlarmEvent
+{
+}
+
+// In a C# system:
+camp.Ai.PostEvent("Alarm", bell);
+```
+
+## A task
+
+A task is what an AI entity does in a state of a state-tree program, for example rest, wait for a door or watch a gate. A program names it in a state's `"tasks"`. Give a `static` class `[AiTask]` with the name, and these methods:
+
+| Method | Shape | Rule |
+|---|---|---|
+| `Tick` | `public static AiTaskStatus Tick(ref TMemory memory, in AiTaskContext context)` | Necessary. It returns `Running`, `Succeeded` or `Failed`. |
+| `Enter` | `public static void Enter(ref TMemory memory, in AiTaskContext context)` | Optional. The memory is all zero when it runs. |
+| `Exit` | `public static void Exit(ref TMemory memory, in AiTaskContext context, AiTaskExitReason reason)` | Optional. The reason is `Completed`, `Failed`, `Preempted` or `Reloaded` ([Exit reasons](../ai/ai-state-trees.mdx#exit-reasons)). What it writes to the memory is not kept. |
+
+`TMemory` is a struct of your class: the task's memory. Each method names the same struct, or no method takes a memory parameter. A method that reads the task's arguments takes `in TArguments arguments` as its last parameter, for example `public static void Enter(ref TMemory memory, in AiTaskContext context, in TArguments arguments)` ([Arguments](#arguments)).
+
+```csharp title="A task that rests for 3 seconds, then tells its AI entity and succeeds"
+using GameEngine;
+using GameEngine.Scripting;
+
+[AiTask("Rest")]
+public static class RestTask
+{
+    // 60 AI ticks: 3 seconds at 20 AI ticks for each second.
+    private const uint kRestTicks = 60;
+
+    public struct Memory
+    {
+        public uint EndTick;
+    }
+
+    public static void Enter(ref Memory memory, in AiTaskContext context)
+    {
+        memory.EndTick = context.Tick + kRestTicks;
+    }
+
+    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context)
+    {
+        // Health is a class of your game.
+        if (Health.Of(context.Agent) <= 0f)
+            return AiTaskStatus.Failed;
+        if (context.Tick < memory.EndTick)
+            return AiTaskStatus.Running;
+        context.PostEvent("Rested", context.Agent);
+        return AiTaskStatus.Succeeded;
+    }
+
+    public static void Exit(ref Memory memory, in AiTaskContext context, AiTaskExitReason reason)
+    {
+        if (reason == AiTaskExitReason.Preempted)
+            context.PostEvent("Rest broken", context.Agent);
+    }
+}
+
+[AiEvent("Rested")]
+public static class RestedEvent
+{
+}
+
+[AiEvent("Rest broken")]
+public static class RestBrokenEvent
+{
+}
+```
+
+```json title="A state that runs the task"
+{ "id": 4, "name": "Rest", "tasks": ["Rest"], "transitions": [ { "to": 5, "on": "completion" } ] }
+```
+
+### The memory
+
+The task keeps its state in its memory struct and nowhere else. Each use of the task in a program has its own memory, as a C++ task with memory has ([Task memory](../ai/ai-state-trees.mdx#task-memory)): it is zero at `Enter`, it stays from one tick to the next, and a game save keeps it.
+
+- The struct holds only value fields: numbers, `bool`, enums, fixed buffers and structs of them. A field of a class type, a string, an array object, a pointer, a function pointer or a number of the size of a pointer (`nint`, `nuint`, `IntPtr`, `UIntPtr`) stops the build (`GE0036`): after a load, a pointer names nothing.
+- The struct holds no `Entity`. The memory is saved as numbers, and after a load the number does not name the entity. Keep the entity in a component of your game. An `Entity` field stops the build (`GE0037`).
+- The struct is 252 bytes or smaller: the engine keeps 64 cells of 4 bytes for a task, and one cell for the result of its last tick. A larger struct stops the build (`GE0038`). A struct with a `StructLayout` attribute is checked when the scripts load: the engine refuses the task, and the log names the fix.
+- Do not keep the task's state in static fields or in objects. A game save does not keep them, and a hot reload loses them.
+
+### When the engine calls the methods
+
+The AI decides at its own ticks, 20 for each second by default. The engine calls your methods on the main thread, after the decisions of the AI tick ran on the job threads, and never on a job thread. In one AI tick it calls every `Exit`, then every `Enter`, then every `Tick`, with one call from the engine into C# for each method of each task, for all its AI entities, in a fixed order. So two runs of a game with the same input give the same decisions, with any number of job threads.
+
+The result of a `Tick` comes one AI tick late: the program reads it at the AI entity's next decision. A result of `Succeeded` or `Failed` makes the AI entity decide at the next AI tick, whatever its cadence; then it decides at its cadence again. An AI entity that decides with its group ([Agents that decide together](../ai/ai-agents.mdx#agents-that-decide-together)) decides this one time off the group's tick. A task that returns `Running` does not change when its AI entity decides.
+
+A C# task gets the calls of a C++ task, with two differences:
+
+- A state that a decision enters and leaves in the same decision, for example when the first decision of a program enters it and a transition of that decision leaves it, gives the task no `Enter` and no `Exit`.
+- A state that a decision leaves after the task's `Tick` in that decision, for example when a deeper state completes and its transition leaves the task's state, gives the task no last `Tick`; it gets `Exit` with `Preempted`.
+
+### What a task does
+
+A task reads the world through the script API with `context.Agent`, as an input does, and it acts through its result, through events and through commands. `context.PostEvent("Alarm", target)` posts the event from its AI entity in the same AI tick: the addressed AI entities get it at their next decision. It returns false when the AI entity has posted 4 events in this decision (its other tasks count too), or when no loaded code registers the name. `context.IssueCommand("Strike", data)` gives a command, which changes the world in the same AI tick ([A command](#a-command)).
+
+An option set cannot run a C# task, and it refuses a file that names one with an error that states the fix. Run the task from a state-tree program.
+
+### Errors and hot reload
+
+- If `Tick` throws, the engine takes the task as failed for that AI entity, and the program exits it with `Failed` at the next decision. If `Enter` throws, the task fails with no `Tick`. If `Exit` throws, nothing else changes. The log shows one message for each method, with the class, the method and the exception, and the tick goes on.
+- A hot reload that keeps the class runs the new code with the old memory, with no `Exit` and no `Enter`. When the memory struct changes its size, a program that the engine loaded from its `.scribe` file compiles again, and the task gets `Exit` with `Reloaded` and zeroed memory, then `Enter`. When you change the fields of the struct and keep its size, the running tasks read the old numbers with the new meaning: change the size, or start the program again.
+- A hot reload that drops the class stops each program that uses it, with one warning, and the engine calls no method of the old code: the task gets no `Exit`. When a later reload has the class again with the same memory size, the task goes on with its old memory and no `Enter`. Release what the class holds outside its memory in a method with `[OnScriptsUnload]`.
+- When the AI entity is destroyed, the task gets no `Exit`. Keep what must be released in a component of the entity, or react to the removal of the component in a C# system ([Removal hooks](ecs-removal-hook-lifetime.mdx)).
+
+### Not supported
+
+- A C# task in an option set. Use a state-tree program.
+- A result in the same decision. A C# task answers one AI tick later than a C++ task.
+- An `Enter` that returns a result. A task that cannot run fails in its first `Tick`.
+- The AI entity's cells, the events of its decision and the records of its group in a C# task.
+
+## Arguments
+
+A condition and a task can take arguments: values that the program file gives each place that uses the name, as it gives the arguments of a C++ task ([Arguments](../ai/ai-state-trees.mdx#arguments)). So one class serves many states with other values: a task that waits 40 ticks and one that waits 60 are one class. Declare the arguments as the fields of a struct of your class, and give each field `[AiArgument]` with the name that the program file writes.
+
+```csharp title="A condition and a task with arguments"
+using System.Numerics;
+using GameEngine;
+using GameEngine.Scripting;
+
+// True when the health of the AI entity is below a fraction of its full health. Health is a class of your game.
+[AiCondition("HealthBelow")]
+public static class HealthBelowCondition
+{
+    public struct Arguments
+    {
+        [AiArgument("fraction", Caption = "Health fraction", Default = 0.5f)]
+        public float Fraction;
+    }
+
+    public static bool Test(Entity agent, in Arguments arguments)
+    {
+        return Health.Of(agent) < arguments.Fraction * Health.FullOf(agent);
+    }
+}
+
+// The AI entity waits near a post for a number of AI ticks. Posts is a class of your game.
+[AiTask("GuardWait")]
+public static class GuardWaitTask
+{
+    public struct Arguments
+    {
+        [AiArgument("ticks", Caption = "Wait time", Unit = "ticks", Default = 40u)]
+        public uint Ticks;
+
+        [AiArgument("post", Caption = "Post")]
+        public Entity Post;
+
+        [AiArgument("offset", Caption = "Offset from the post", Unit = "m", Default = new[] { 0f, 0f, 1.5f })]
+        public Vector3 Offset;
+    }
+
+    public struct Memory
+    {
+        public uint EndTick;
+    }
+
+    public static void Enter(ref Memory memory, in AiTaskContext context, in Arguments arguments)
+    {
+        memory.EndTick = context.Tick + arguments.Ticks;
+    }
+
+    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context, in Arguments arguments)
+    {
+        // The entity of the parameter, or Entity.None when it is gone.
+        if (!Posts.IsNear(context.Agent, arguments.Post, arguments.Offset))
+            return AiTaskStatus.Failed;
+        return context.Tick < memory.EndTick ? AiTaskStatus.Running : AiTaskStatus.Succeeded;
+    }
+}
+```
+
+```json title="A program file that sets the arguments"
+{ "parameters": [ { "id": 1, "name": "Post" } ],
+  "root": { "id": 1, "name": "Guard",
+            "enterIf": { "name": "HealthBelow", "arguments": { "fraction": 0.8 } },
+            "tasks": [ { "name": "GuardWait", "arguments": { "ticks": 60, "post": { "parameter": 1 } } } ] } }
+```
+
+The file gives `ticks` and `post`, and `offset` takes its default.
+
+| Piece | Rule |
+|---|---|
+| The struct | At least one field, one for each argument, in the order of the fields, and no other field. The default layout: no `StructLayout` or `InlineArray` attribute. 64 bytes or smaller. |
+| A field's type | `float` (a number), `uint` (a whole number), `System.Numerics.Vector3`, `AssetGuid` (an asset) or `Entity` (the entity that each AI entity gives a parameter of the program, [Entity parameters](../ai/ai-state-trees.mdx#entity-parameters)). |
+| `Default` | The value when the file gives none: a number for a `float`, a whole number of 0 or more for a `uint`, `new[] { x, y, z }` for a vector, the text of a GUID for an asset. With no `Default`, each file that uses the class gives the argument. An `Entity` argument has no default. |
+| `Caption`, `Unit` | The words and the unit that the editor shows for the argument. Either can be empty. |
+| The methods | `Test` of a condition, and each of `Enter`, `Tick` and `Exit` of a task that reads the arguments, take `in TArguments arguments` as their last parameter, and they name one struct. A method that does not read the arguments leaves the parameter out. |
+
+The engine checks each use in a program file against the arguments of the class, as for a C++ task: a program file that gives an argument that the class does not declare, a value of another type, or no value for an argument with no default is refused, and the log names the state, the item and the fix. The engine gives each call the values of its use, and for an `Entity` argument the entity that its AI entity gives the parameter, or `Entity.None` when that entity is gone. To keep the values after the method returns, copy the struct: a copy holds the values.
+
+When the scripts load, the engine also checks that the size of the struct is the sum of the sizes of its arguments, and refuses the class with the fix when it is not.
+
+A hot reload that changes the arguments of a class compiles again each program that the engine loaded from its `.scribe` file; a program that your game compiled in code does not run until the game compiles it again. A running task stays entered, keeps its memory and reads the new values at its next call. When the file does not fit the new arguments any more (for example, a new argument with no default), the program does not run, and its AI entities do not decide until you correct the file or the class. So while the game runs, give a new argument a default.
+
+Not supported for arguments:
+
+- Arguments for a C# input or a C# event. An input has no arguments in C++ either.
+- An argument of another type than the five: no `bool`, no text, no enum, no signed number. Use a whole number.
+- A value that changes while the game runs. The values are those of the program file. Use the task's memory or a component for a value that changes.
+- Not yet: the kind of an asset argument is not checked. A C# asset argument takes an asset of each kind, and the method finds a wrong kind when it loads the asset.
+
+## A command
+
+A command changes the world for an AI entity, for example strike an enemy or open a door. A task gives it by its name, and the engine carries it out in the same AI tick. Give a `static` class `[AiCommand]` with the name, and one method:
+
+| Method | Shape | Rule |
+|---|---|---|
+| `Apply` | `public static void Apply(Entity agent, in TData data)`, or `public static void Apply(Entity agent)` for a command with no data | Necessary. One call for one order. |
+
+`TData` is a struct of your class: the data of one order. It holds only value fields (numbers, `bool`, enums, fixed buffers, `Entity` and structs of them) and is 64 bytes or smaller. An order lives for one AI tick only and no save keeps it, so the struct can hold an `Entity`.
+
+```csharp title="A task that strikes its enemy once a second, and the command that strikes"
+using GameEngine;
+using GameEngine.Scripting;
+
+// Enemy and Health are classes of your game.
+[AiTask("Fight")]
+public static class FightTask
+{
+    // 20 AI ticks: 1 second at 20 AI ticks for each second.
+    private const uint kTicksBetweenStrikes = 20;
+
+    public struct Memory
+    {
+        public uint NextStrikeTick;
+    }
+
+    public static AiTaskStatus Tick(ref Memory memory, in AiTaskContext context)
+    {
+        Entity enemy = Enemy.Of(context.Agent);
+        if (!Health.IsAlive(enemy))
+            return AiTaskStatus.Succeeded;
+        if (context.Tick < memory.NextStrikeTick)
+            return AiTaskStatus.Running;
+        // False when the AI entity gave its 4 orders of this decision: the next tick tries again.
+        if (context.IssueCommand("Strike", new StrikeCommand.Data { Enemy = enemy, Damage = 12f }))
+            memory.NextStrikeTick = context.Tick + kTicksBetweenStrikes;
+        return AiTaskStatus.Running;
+    }
+}
+
+[AiCommand("Strike")]
+public static class StrikeCommand
+{
+    public struct Data
+    {
+        public Entity Enemy;
+        public float Damage;
+    }
+
+    public static void Apply(Entity agent, in Data data)
+    {
+        // An earlier order can have killed the enemy.
+        if (!Health.IsAlive(data.Enemy))
+            return;
+        Health.Damage(data.Enemy, data.Damage);
+    }
+}
+```
+
+A program file names the task `Fight`; it has no field for a command.
+
+### Give a command
+
+In a task, `context.IssueCommand("Strike", data)` gives the command with its data, and `context.IssueCommand("Wave")` gives a command with no data. A command of the game's C++ code takes `AiOrderData`, an entity and a number: `context.IssueCommand("Eat", new AiOrderData { Target = food, Argument = 3 })`. The C++ code gives its command a name with `GE_REGISTER_AI_COMMAND` ([AI agents](../ai/ai-agents.mdx)).
+
+`IssueCommand` returns false and gives no order:
+
+- when the AI entity gave 4 orders in this decision; its C++ and C# tasks count together;
+- when no loaded code provides the name; the log shows one message for the name;
+- when the struct is not the data of the command; the log shows one message for the command and the struct.
+
+A C++ task can give a C# command whose `Apply` takes `AiOrderData` or no data. A C# command whose `Apply` takes a struct of its class comes from a C# task only: the engine drops the order of a C++ task, and the log shows one error that states the fix.
+
+### When the engine calls Apply
+
+The engine calls `Apply` on the main thread, in the AI tick of the order, after the decisions and never on a job thread. It first carries out the C++ commands of the AI tick, one AI entity after the other in entity order. Then it calls each C# command once for all its orders, in the order of the command names, and the orders of one call are in entity order, and for one AI entity in the order of giving. So two runs of a game with the same input give the same world, with any number of job threads. A task that gives `Draw` and then `Strike` gets the two in the order of their names; put the two steps into one command, or give them in two decisions.
+
+### What Apply does
+
+`Apply` may do what a C++ command does, in the scene's world: read and write components, create an entity, add and remove a component, enable and disable an entity, post an AI event, give an AI entity a navigation order, and give an AI entity another program with `Ai.SetProgram`. These take effect at once, in front of the next line of `Apply`.
+
+A destroy waits, as each destroy of the script API does: the engine destroys the entity at the end of the simulation step, after its last system. Until then the entity is valid, so the next line of `Apply`, a later order of the same AI tick and the later systems of the step still find it. An `Apply` that must not act for such an entity reads your game's own state, as the example reads the health of the enemy.
+
+- The engine runs no `Apply` for an AI entity that is gone: one that a C++ command destroyed earlier in the AI tick. The AI entity of an order that an earlier C# order destroyed is not gone yet, and its order runs.
+- The data can name an entity that is gone. `Apply` tests it first, as the example does.
+- `data` is a view into the call: do not keep it after `Apply` returns.
+- `Apply` cannot read the memory of the task that gave the order. The task puts what `Apply` needs into the data.
+
+A C# command writes the scene's world only. When the AI of another world, for example a world that a tool or a test makes, gives the command, no `Apply` runs and the log shows one message for the command. Provide the command from C++ for such a world.
+
+### Errors and hot reload
+
+- If `Apply` throws, the engine drops that order: what the method wrote before the exception stays, the other orders run, and the tick goes on. The log shows one message for the method.
+- A hot reload that keeps the class runs the new `Apply` from the next order. A hot reload that drops the class makes `IssueCommand` return false with the message for a name that no code provides, and the engine calls no `Apply` of the old code. The programs go on: a program names no command.
+
+### Not supported for a command
+
+- A command in a program file. A program file names tasks, and a task gives the command.
+- An `Apply` between the C++ commands of its AI entity. The C# commands of an AI tick run after its C++ commands.
+- The order of giving between two different C# commands.
+- More than 4 orders for one AI entity in one decision, for all its tasks together.
+- Data over 64 bytes, and a reference or a pointer in the data. Keep large data in a component and give its entity.
+- A destroy that takes effect inside `Apply`.
+- A result of `Apply` for the task. The task reads the world at its next tick.
+- An order that a save keeps. A task gives its order again after a load.
+- A command from a C# input or a C# condition. They only read.
+
+## The rules for the class
+
+- The class and each class around it are `public` or `internal` and not generic, and each method is `static`, `public` or `internal`. The method of an input has one `Entity` parameter, and the method of a condition has one `Entity` parameter and, for a condition with arguments, its arguments struct; the methods of a task have the shapes of [A task](#a-task), and the method of a command the shape of [A command](#a-command). A class that breaks one of these rules, a missing method or a method of the wrong shape, an empty name and two classes of one script project with the same name stop the build with an error that names the fix (`GE0029` to `GE0034`), and so does a task's memory struct that breaks a rule of [The memory](#the-memory) (`GE0035` to `GE0038`), a command's data that is not a struct of values (`GE0039`) or is over 64 bytes (`GE0040`), and an arguments struct that breaks a rule of [Arguments](#arguments) (`GE0041` to `GE0048`). A task and a command can have one name.
+- Each name is unique. A name that the engine, the game's C++ code or the C# scripts of another project registered first is refused: the log names who registered it, for example "is registered by the C# scripts 'Game.Scripts'", and says to give the name of its own. A program that uses a name that no loaded code registers does not run, and its error lists the names that are registered.
+
+## The method only reads
+
+One rule holds for the methods of an input, a condition and a task. The `Apply` of a command writes the world ([What Apply does](#what-apply-does)). The engine calls your method while the AI decides, and the AI holds its own entities' data in place during that time. So the method only reads the world: it does not create or destroy an entity, add or remove a component, or write a component. An input or a condition returns a value from what it reads; a task also writes its memory and posts events through its context. When a method tries to create or destroy an entity, or to add, set or remove a component, also through a deferred command, the world refuses the change and the call throws. The engine can call an input or a condition more than once in a tick (at a decide and at a program reload), so a change that it asks for would have no fixed count. The AI reads 0 or false for that entity, or takes the task as failed, and the log shows the report below. Make a change of the world in a system. While the AI decides, a method also cannot set the program of an AI entity to a program that is not loaded yet; set it in a system.
+
+The method does all its work on the thread that calls it, and it starts no task and no other thread: work on another thread is not under the refusal.
+
+What the method may read:
+
+- Any component of any entity of the world.
+- The AI state of its own AI entity only (its active states, its cells). The other AI entities of the tick may have decided already, so their AI state can be of this tick or of the tick before.
+
+A C# input, condition or task reads the scene's world: the world that plays in the editor and that the Player runs, and a C# command writes that world only. The AI of another world, for example a world that a tool or a test makes, calls an input, a condition or a task with entities of that world, which the method cannot read.
+
+## When the engine calls your method
+
+The AI decides at its own ticks, 20 per second by default. At each AI tick, the engine calls the method of an input or a condition once for each AI entity of a program that decides at that tick, in one call from the engine into C# for all of them. It calls them on the main thread, before the decisions run on the other threads, and never on a job thread. When a program reloads, the engine also calls them once for each AI entity that it moves to the new program. The methods of a task run after the decisions ([When the engine calls the methods](#when-the-engine-calls-the-methods)).
+
+If the method of an input or a condition throws an exception, the engine catches it. The AI reads 0 for the input, or false for the condition, for that entity, and the tick goes on. The log shows one message for each input or condition, with the class, the method, the exception and the reading rule. Fix the method so that it does not throw.
+
+## What a hot reload does
+
+When you save a script, the editor compiles the scripts and loads the new code while the game runs:
+
+- A name that the new code registers again stays, with the same id, and the programs that use it call the new method from the next AI tick.
+- A name that the new code does not register any more is removed. The log shows one warning that names each removed name. A program that uses a removed name stops: its AI entities do not decide, and the log shows one error. They decide again when code registers the name again.
+- The engine never calls a method of the old code after the old code starts to unload.
+- A running task keeps its memory across the reload ([Errors and hot reload](#errors-and-hot-reload)).
+- A full load of the scripts, which unloads the old scripts before it loads the new ones, removes the names for a moment: a program that uses them logs one error and decides again when the new code registers them.

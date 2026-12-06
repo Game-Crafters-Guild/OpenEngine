@@ -1,13 +1,17 @@
 // The editor's pick over a mesh whose BVH is pending. A Scene View drop reports a point or a mesh
 // that is only a pending stand-in, so the drop can refuse it; a mark-up region's knot lands on the
 // ground beneath; a mesh the Scene View eye hides draws in no Scene View pass, so no pick hits it;
-// a pick provider's mesh, which has no MeshRenderer, is hit like a renderer's.
+// a pick provider's mesh, which has no MeshRenderer, is hit like a renderer's. 300 km out a drop lands on the
+// exact hit, a region's knot lands on the exact ground, and a click selects a 10 mm object.
 
 #include "Components/SceneViewHidden.h"
 #include "Markups/MarkupTool.h"
+#include "Components/TransformDirtyFeed.h"
+#include "Mathematics/Matrix3x3.h"
 #include "Picking/EditorPickProviders.h"
 #include "Picking/ScenePick.h"
 #include "SceneView/SceneViewDropPlacement.h"
+#include "SceneView/SceneViewProjection.h"
 
 #include "PendingBvhGrid.h"
 
@@ -58,15 +62,15 @@ class ScenePickPendingBvhTests : public PendingBvhGridTest
 
 TEST_F(ScenePickPendingBvhTests, ADropPointOnAPendingMeshIsMarkedSoPlacementRefusesIt)
 {
-    const Ray3D ray = DownAt(3.1f, -2.7f);
+    const WorldRay ray = WorldRayDownAt(3.1f, -2.7f);
     const auto whilePending = GameEngine::Editor::ResolveSceneViewDropPoint(ray, m_World);
     EXPECT_TRUE(whilePending.OnPendingMesh) << "a model would be placed on the bounds";
-    EXPECT_NEAR(whilePending.Position.y, 0.5f, 1e-4f);
+    EXPECT_NEAR(whilePending.Position.Y, 0.5f, 1e-4f);
 
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
     const auto published = GameEngine::Editor::ResolveSceneViewDropPoint(ray, m_World);
     EXPECT_FALSE(published.OnPendingMesh);
-    EXPECT_NEAR(published.Position.y, SurfaceHeight(3.1f, -2.7f), 0.01f);
+    EXPECT_NEAR(published.Position.Y, SurfaceHeight(3.1f, -2.7f), 0.01f);
 }
 
 // A region's knot is ground, never refused for a mesh whose picking is still being prepared: the
@@ -74,9 +78,9 @@ TEST_F(ScenePickPendingBvhTests, ADropPointOnAPendingMeshIsMarkedSoPlacementRefu
 // terrain, so the ground plane), where a drop would refuse it.
 TEST_F(ScenePickPendingBvhTests, ARegionClickOverAPendingMeshLandsOnTheGround)
 {
-    const Ray3D ray = DownAt(3.1f, -2.7f);
+    const WorldRay ray = WorldRayDownAt(3.1f, -2.7f);
     ASSERT_TRUE(GameEngine::Editor::ResolveSceneViewDropPoint(ray, m_World).OnPendingMesh);
-    const std::optional<Vector3> ground = GameEngine::Editor::ResolveMarkupRegionGround(ray, m_World);
+    const std::optional<Vector3> ground = GameEngine::Editor::ResolveMarkupRegionGround(ray, WorldPosition{}, m_World);
     ASSERT_TRUE(ground.has_value()) << "the click was dropped";
     EXPECT_NEAR(ground->x, 3.1f, 1e-4f);
     EXPECT_NEAR(ground->y, 0.0f, 1e-4f);
@@ -86,7 +90,7 @@ TEST_F(ScenePickPendingBvhTests, ARegionClickOverAPendingMeshLandsOnTheGround)
 // Texture and material drops both assign to this query's mesh.
 TEST_F(ScenePickPendingBvhTests, ADropMeshStillPendingIsMarkedSoAssignmentRefusesIt)
 {
-    const Ray3D ray = DownAt(-4.3f, 6.2f);
+    const WorldRay ray = WorldRayDownAt(-4.3f, 6.2f);
     const auto whilePending = GameEngine::Editor::PickSceneViewDropMesh(ray, m_World);
     EXPECT_EQ(whilePending.Entity, m_Entity);
     EXPECT_TRUE(whilePending.Pending) << "a texture or material would be assigned through the bounds";
@@ -100,12 +104,12 @@ TEST_F(ScenePickPendingBvhTests, ADropMeshStillPendingIsMarkedSoAssignmentRefuse
 TEST_F(ScenePickPendingBvhTests, AMeshTheSceneViewEyeHidesIsNotHit)
 {
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
-    ASSERT_TRUE(PickScene(DownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit) << "the control pick";
+    ASSERT_TRUE(PickScene(WorldRayDownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit) << "the control pick";
     m_World.AddComponentImmediate<Components::SceneViewHidden>(m_Entity, {});
-    EXPECT_FALSE(PickScene(DownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit);
-    EXPECT_FALSE(PickScene(DownAt(1.0f, 1.0f), m_World, RestrictedToGrid()).Hit);
+    EXPECT_FALSE(PickScene(WorldRayDownAt(1.0f, 1.0f), m_World, PickOptions{}).Hit);
+    EXPECT_FALSE(PickScene(WorldRayDownAt(1.0f, 1.0f), m_World, RestrictedToGrid()).Hit);
     std::vector<GameEngine::Scene::PickHit> hits;
-    PickSceneAll(DownAt(1.0f, 1.0f), m_World, hits, PickOptions{});
+    PickSceneAll(WorldRayDownAt(1.0f, 1.0f), m_World, hits, PickOptions{});
     EXPECT_TRUE(hits.empty());
 }
 
@@ -126,12 +130,89 @@ TEST_F(ScenePickPendingBvhTests, APickProviderMeshIsHitByTheEditorPick)
     provider.Enumerate = &EnumerateTestProvider;
     Picking::EditorPickProviderRegistry::Get().Register(kScenePickTestProviderType, std::move(provider));
 
-    const auto pick = PickScene(DownAt(101.0f, 1.0f), m_World, PickOptions{});
+    const auto pick = PickScene(WorldRayDownAt(101.0f, 1.0f), m_World, PickOptions{});
     ASSERT_TRUE(pick.Hit) << "the editor pick did not test the provider's mesh";
     EXPECT_EQ(pick.Best.Entity, bare);
     EXPECT_EQ(pick.Best.Kind, GameEngine::Scene::PickableKind::Mesh);
     std::vector<GameEngine::Scene::PickHit> hits;
-    PickSceneAll(DownAt(101.0f, 1.0f), m_World, hits, PickOptions{});
+    PickSceneAll(WorldRayDownAt(101.0f, 1.0f), m_World, hits, PickOptions{});
     ASSERT_EQ(hits.size(), 1u);
     EXPECT_EQ(hits[0].Entity, bare);
+}
+
+namespace
+{
+// 300 km out, with x and z 15.6 mm from a 32-bit value.
+const WorldPosition kFarGrid{300000.0156, 0.0, 300000.0156};
+
+WorldRay FarRayDownAt(float x, float z, double height)
+{
+    return WorldRay{WorldPosition{kFarGrid.X + x, kFarGrid.Y + height, kFarGrid.Z + z}, kDown};
+}
+} // namespace
+
+// A drop on the grid 300 km out lands where the same drop lands on the grid at the origin, and the dropped root
+// stores that exact point, within 1 mm on each axis.
+TEST_F(ScenePickPendingBvhTests, AFarDropLandsOnTheExactHitAndTheRootStoresIt)
+{
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    const auto nearPoint = GameEngine::Editor::ResolveSceneViewDropPoint(WorldRayDownAt(3.1f, -2.7f), m_World);
+    auto* grid = m_World.GetComponentForWrite<Components::WorldTransform>(m_Entity);
+    grid->Position = kFarGrid;
+    Components::BumpWorldTransform(m_World, m_Entity, *grid);
+    const auto farPoint =
+        GameEngine::Editor::ResolveSceneViewDropPoint(FarRayDownAt(3.1f, -2.7f, kRayHeight), m_World);
+    ASSERT_FALSE(farPoint.OnPendingMesh);
+    EXPECT_NEAR(farPoint.Position.X - kFarGrid.X, nearPoint.Position.X, 1.0e-3);
+    EXPECT_NEAR(farPoint.Position.Y - kFarGrid.Y, nearPoint.Position.Y, 1.0e-3);
+    EXPECT_NEAR(farPoint.Position.Z - kFarGrid.Z, nearPoint.Position.Z, 1.0e-3);
+
+    const GameEngine::ECS::EntityHandle root = m_World.CreateEntity();
+    m_World.AddComponentImmediate(root, Components::Transform{});
+    GameEngine::Editor::PlaceDroppedRoot(m_World, root, farPoint.Position);
+    const WorldPosition stored = m_World.GetComponent<Components::Transform>(root)->GetPosition();
+    EXPECT_NEAR(stored.X, farPoint.Position.X, 1.0e-3);
+    EXPECT_NEAR(stored.Y, farPoint.Position.Y, 1.0e-3);
+    EXPECT_NEAR(stored.Z, farPoint.Position.Z, 1.0e-3);
+}
+
+// A region click 300 km out over the pending grid lands on the ground plane at the exact point under the
+// pointer: the knot is an offset from the frame of its sector, within 1 mm on each axis.
+TEST_F(ScenePickPendingBvhTests, AFarRegionClickLandsOnTheExactGround)
+{
+    auto* grid = m_World.GetComponentForWrite<Components::WorldTransform>(m_Entity);
+    grid->Position = kFarGrid;
+    Components::BumpWorldTransform(m_World, m_Entity, *grid);
+    const WorldRay ray = FarRayDownAt(3.1f, -2.7f, kRayHeight);
+    const WorldPosition frame = GameEngine::Editor::SceneTools::PointerAnchorOf(ray.Origin);
+    const std::optional<Vector3> ground = GameEngine::Editor::ResolveMarkupRegionGround(ray, frame, m_World);
+    ASSERT_TRUE(ground.has_value()) << "the click was dropped";
+    const WorldPosition knot = frame + *ground;
+    EXPECT_NEAR(knot.X, ray.Origin.X, 1.0e-3);
+    EXPECT_NEAR(knot.Y, 0.0, 1.0e-3);
+    EXPECT_NEAR(knot.Z, ray.Origin.Z, 1.0e-3);
+}
+
+// The grid scaled to 10 mm, 300 km out: a click 3 mm from its center selects it, as the same click at the origin
+// does. The pick reads the exact ray origin: a 32-bit origin there is up to 15.6 mm off and misses the object.
+TEST_F(ScenePickPendingBvhTests, AClickFarOutSelectsATenMillimeterObject)
+{
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    constexpr float kScale = 0.01f / kGridSize;
+    auto* xf = m_World.GetComponentForWrite<Components::WorldTransform>(m_Entity);
+    xf->Basis = GameEngine::Mathematics::Matrix3x3::FromRows(Vector3(kScale, 0.0f, 0.0f), Vector3(0.0f, kScale, 0.0f),
+                                                             Vector3(0.0f, 0.0f, kScale));
+    Components::BumpWorldTransform(m_World, m_Entity, *xf);
+    PickOptions options;
+    options.IncludeBoundsFallback = false;
+    const WorldRay nearRay{WorldPosition{0.003, 10.0, 0.002}, kDown};
+    ASSERT_TRUE(PickScene(nearRay, m_World, options).Hit) << "the click at the origin";
+
+    // The pick may move the component storage: the pose is read again for the far placement.
+    xf = m_World.GetComponentForWrite<Components::WorldTransform>(m_Entity);
+    xf->Position = kFarGrid;
+    Components::BumpWorldTransform(m_World, m_Entity, *xf);
+    const auto far = PickScene(FarRayDownAt(0.003f, 0.002f, 10.0), m_World, options);
+    ASSERT_TRUE(far.Hit);
+    EXPECT_EQ(far.Best.Entity, m_Entity);
 }

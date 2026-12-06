@@ -2,6 +2,7 @@
 
 #include "ECS/Entity.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "SplineGeometry/AreaGround.h"
 #include "Types/Types.h"
 
@@ -21,13 +22,16 @@ namespace GameEngine::SplineRecipes
 // approach stop. The paving builder derives it on every rebuild; nothing saves it.
 struct PavingApproach
 {
-    // The paving that owns the arm's region, and the road the arm runs on (its entity id).
+    // The paving that owns the arm's region, and the road the arm runs on.
     ECS::EntityHandle Owner{};
-    uint32 Road = 0;
-    // The arm's centerline from the node to the stop, world meters, on the ground under the owner.
+    ECS::EntityHandle Road{};
+    // The arm's centerline from the node to the stop, in meters in the build frame of Anchor, on the ground
+    // under the owner.
     std::vector<Mathematics::Vector3> Points;
     // Per point, the meters from the centerline to the paving's edge on the wider side.
     std::vector<float32> HalfWidths;
+    // The build frame of Points (PavingGroup::Anchor).
+    Mathematics::WorldPosition Anchor{};
 
     // True when every member is exactly equal.
     bool operator==(const PavingApproach& other) const;

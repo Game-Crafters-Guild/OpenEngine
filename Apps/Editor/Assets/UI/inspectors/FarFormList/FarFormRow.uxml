@@ -1,0 +1,11 @@
+<!-- FarFormRow (Apps/Editor/Include/Inspectors/FarRepresentation/FarForm/FarFormRow.h): one far form of a model in the
+     inspector's lists: its materials with its state pill at the right, then its placements and size and its size on
+     screen at the full width of the row. A click selects it. The ids are the contract with FarFormRow.cpp. -->
+<UIElement class="far-form-row">
+  <UIElement class="far-form-row-head">
+    <Label id="far-form-row-materials" class="far-form-row-materials" />
+    <Label id="far-form-row-state" class="inspector-state-pill" />
+  </UIElement>
+  <Label id="far-form-row-detail" class="far-form-row-detail" />
+  <Label id="far-form-row-switch" class="far-form-row-detail" />
+</UIElement>

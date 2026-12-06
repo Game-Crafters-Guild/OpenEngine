@@ -16,16 +16,56 @@
 // staged copy only refreshes when its staging target rebuilds, which a
 // shader-only edit does not trigger, so the repo file is the artifact and is
 // never stale. Follows ShadowSamplingShaderContractTests.
+//
+// The C++ side of the contract: the matrix the mask uploads as uInvView
+// (RTShadowMaskService::WorldFromView, reached through RTShadowMaskServiceTestAccess)
+// rebuilds positions in the TLAS's frame.
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 
+#include "Engine/Rendering/RTShadowMaskService.h"
+#include "Engine/Rendering/RenderOrigin.h"
+#include "Mathematics/MatrixOps.h"
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Camera/CameraTypes.h"
+
+namespace GameEngine::Engine::Renderer
+{
+// Test seam onto the mask's private world-from-view matrix. Friended by RTShadowMaskService.
+struct RTShadowMaskServiceTestAccess
+{
+    static Mathematics::Matrix4x4 WorldFromView(const Rendering::CameraData& camera)
+    {
+        return RTShadowMaskService::WorldFromView(camera);
+    }
+};
+} // namespace GameEngine::Engine::Renderer
+
 namespace
 {
+
+// A turned camera at an exact eye: the rotation of a look-at at the origin, the view translation -R * eye in double.
+GameEngine::Rendering::CameraData TurnedCameraAt(const GameEngine::Mathematics::WorldPosition& eye)
+{
+    using namespace GameEngine::Mathematics;
+    GameEngine::Rendering::CameraData camera{};
+    camera.view = MakeLookAtLH(Vector3{}, Vector3{0.45f, -0.18f, 0.87f}, Vector3{0.0f, 1.0f, 0.0f});
+    const Vector3F64 translation =
+        GameEngine::Engine::Renderer::ComputeRebasedViewTranslation(camera.view, eye, Vector3Int{});
+    camera.view[3][0] = static_cast<float>(translation.X);
+    camera.view[3][1] = static_cast<float>(translation.Y);
+    camera.view[3][2] = static_cast<float>(translation.Z);
+    camera.proj = MakePerspectiveLH_ZO_ReverseZ(1.0472f, 1.0f, 0.1f, 1000.0f);
+    camera.viewProj = camera.proj * camera.view;
+    GameEngine::Engine::Renderer::SetCameraEye(camera, eye);
+    return camera;
+}
 
 std::string ReadTextFile(const std::filesystem::path& path)
 {
@@ -97,6 +137,32 @@ std::string RTShadowMaskSource()
 }
 
 } // namespace
+
+// The mask rebuilds positions and ray origins in the TLAS's 32-bit world frame with the matrix it uploads as uInvView.
+// Its eye is the stored eye rounded once, 300 km out as near the origin, and its rotation is the inverse view's.
+TEST(RTShadowMaskShaderContract, TheMaskRebuildsPositionsFromTheStoredEye)
+{
+    using GameEngine::Mathematics::Matrix4x4;
+    using GameEngine::Mathematics::Vector3;
+    using GameEngine::Mathematics::WorldPosition;
+    for (const WorldPosition& eye : {WorldPosition{300012.37, 47.83, 299980.13}, WorldPosition{12.37, 47.83, -19.87}})
+    {
+        const GameEngine::Rendering::CameraData camera = TurnedCameraAt(eye);
+        const Matrix4x4 worldFromView = GameEngine::Engine::Renderer::RTShadowMaskServiceTestAccess::WorldFromView(camera);
+        const Matrix4x4 inverse = GameEngine::Mathematics::Inverse(camera.view);
+        const Vector3 expectedEye = eye - WorldPosition{};
+        for (int column = 0; column < 4; ++column)
+        {
+            for (int row = 0; row < 4; ++row)
+            {
+                const bool translation = column == 3 && row < 3;
+                const float expected = translation ? expectedEye[static_cast<size_t>(row)] : inverse[column][row];
+                EXPECT_EQ(std::bit_cast<uint32_t>(worldFromView[column][row]), std::bit_cast<uint32_t>(expected))
+                    << "column " << column << ", row " << row << ", eye x " << eye.X;
+            }
+        }
+    }
+}
 
 // The soft path must be gated on a positive tangent, so tangent 0 leaves the
 // ray direction exactly uLightDirWS.xyz — byte-identical to the hard ray.
@@ -241,6 +307,35 @@ TEST(RTShadowMaskShaderContract, BothShadowModesReadTheTerrainsClearanceMap)
         << "with no map published (Terrain.CastShadows off, no sun) every receiver stays lit";
 }
 
+// Every receiver of both modes measures its height from the ground map the bake stores, the ground the terrain
+// draws (a paged terrain's height texture holds 0 on a tile that never uploaded); only the bake reads the terrain.
+TEST(RTShadowMaskShaderContract, BothShadowModesMeasureFromTheGroundTheBakeStored)
+{
+    const std::string mask = RTShadowMaskSource();
+    const std::string raster = RepoShaderSource("Engine/Modules/Rendering/Shaders/Includes/shadow_sampling.glsl");
+    const std::string shared = RepoShaderSource("Engine/Modules/Rendering/Shaders/Includes/terrain_shadow.glsl");
+    ASSERT_FALSE(mask.empty());
+    ASSERT_FALSE(raster.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+    ASSERT_FALSE(shared.empty()) << "terrain_shadow.glsl not found via GE_RENDERER_REPO_ROOT";
+
+    EXPECT_NE(mask.find("return textureLod(uTerrainGround, (gridCoord + 0.5) / float(uTerrainSource.y), 0.0).r;"),
+              std::string::npos)
+        << "the mask reads the stored ground at the clearance's own grid position";
+    EXPECT_NE(mask.find("float above = abs(y - GE_TerrainShadowReadMapGround(GE_TerrainShadowGridCoord(g, p.x, p.z)));"),
+              std::string::npos)
+        << "the mask's test for a receiver near the ground measures from the stored ground";
+    EXPECT_NE(raster.find("return textureLod(GE_BTEX(ge_terrainShadowSource.y, GE_TS_CLAMP), (gridCoord + 0.5) / side, "
+                          "0.0).r;"),
+              std::string::npos)
+        << "the raster term reads the stored ground at the clearance's own grid position";
+    EXPECT_EQ(mask.find("GE_TerrainShadowReadGround("), std::string::npos) << "the mask reads no terrain height";
+    EXPECT_EQ(raster.find("GE_TerrainShadowReadGround("), std::string::npos) << "the raster term reads no terrain height";
+    EXPECT_NE(shared.find("float above = max(y - GE_TerrainShadowReadMapGround(c), 0.0f);"), std::string::npos)
+        << "a receiver on the terrain measures from the stored ground";
+    EXPECT_NE(shared.find("return vec2(read.x + GE_TerrainShadowReadMapGround(gridCoord), read.y);"), std::string::npos)
+        << "the shadow's top off the terrain adds the stored ground to the clearance";
+}
+
 // The distance fade ends the terms that have a range (the cascades, the traced rays) and leaves
 // the terrain's, which has none: both modes join the terrain term after the fade through one
 // function (GE_JoinTerrainAfterFade, whose result ShadowFilterComputeTest.
@@ -305,4 +400,25 @@ TEST(RTShadowMaskShaderContract, BothShadowModesSoftenTheTerrainsEdgeAsTheirMesh
     EXPECT_NE(raster.find("float maxPenumbraWorld = ge_shadowPcss.z > 0.0 ? ge_shadowPcss.z : kPcssMaxPenumbraWorldAuto;"),
               std::string::npos)
         << "the terrain's radius bound is the PCSS kernel's (Max Penumbra, 0 = auto)";
+}
+
+// A terrain scene without mesh shadow casters publishes zero active cascades; the raster shadow
+// sampler still evaluates the terrain's clearance map and contact shadows on that path instead of
+// returning fully lit.
+TEST(RTShadowMaskShaderContract, RasterTerrainShadowAppliesWithoutActiveCascades)
+{
+    const std::string raster = RepoShaderSource("Engine/Modules/Rendering/Shaders/Includes/shadow_sampling.glsl");
+    ASSERT_FALSE(raster.empty()) << "shadow_sampling.glsl not found via GE_RENDERER_REPO_ROOT";
+
+    const auto sampler = raster.find("float GE_SampleShadow(");
+    ASSERT_NE(sampler, std::string::npos);
+    const auto zeroCascades = raster.find("if (numCascades <= 0)", sampler);
+    ASSERT_NE(zeroCascades, std::string::npos);
+    const auto farBranch = raster.find("if (linearDepth > ge_shadowParams.w)", zeroCascades);
+    ASSERT_NE(farBranch, std::string::npos);
+    const std::string zeroBranch = raster.substr(zeroCascades, farBranch - zeroCascades);
+    EXPECT_NE(zeroBranch.find("GE_TerrainShadow(posWS, maxPenumbraWorld)"), std::string::npos)
+        << "zero active cascades must still evaluate the terrain clearance map";
+    EXPECT_NE(zeroBranch.find("GE_ScreenSpaceShadow("), std::string::npos)
+        << "zero active cascades must still apply screen-space contact shadows";
 }

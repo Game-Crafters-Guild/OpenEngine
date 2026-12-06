@@ -8,6 +8,7 @@
 
 #include "Mathematics/MulAdd.h"
 #include "Mathematics/Types.h"
+#include "Mathematics/Vector3F64.h"
 
 namespace GameEngine {
 namespace Mathematics {
@@ -152,6 +153,65 @@ inline Matrix4x4 Transpose(const Matrix4x4& m)
 inline Matrix4x4 Inverse(const Matrix4x4& m)
 {
     return Matrix4x4(glm::inverse(m.GetGLM()));
+}
+
+/// The inverse of a 3x3 linear map. A singular matrix gives entries that are not finite.
+inline Matrix3x3 Inverse(const Matrix3x3& m)
+{
+    return Matrix3x3(glm::inverse(m.GetGLM()));
+}
+
+/// True when the bottom row of `m` (m[0..3][3]: elements 3, 7, 11 and 15 of the column-major floats) is 0, 0, 0, 1
+/// within the rounding of a file. A NaN in the row gives false; the other 12 values are not read.
+inline bool HasAffineBottomRow(const Matrix4x4& m)
+{
+    // C# Transform.FromMatrix4x4 uses the same tolerance.
+    constexpr float kAffineTolerance = 1e-5f;
+    return std::abs(m[0][3]) <= kAffineTolerance && std::abs(m[1][3]) <= kAffineTolerance &&
+           std::abs(m[2][3]) <= kAffineTolerance && std::abs(m[3][3] - 1.0f) <= kAffineTolerance;
+}
+
+/// True when `m` is an affine pose: all 16 values are finite, and HasAffineBottomRow holds. A zero or singular 3x3
+/// is affine.
+inline bool IsAffine(const Matrix4x4& m)
+{
+    const float* values = m.Data();
+    for (int index = 0; index < 16; ++index)
+    {
+        if (!std::isfinite(values[index]))
+            return false;
+    }
+    return HasAffineBottomRow(m);
+}
+
+/// True when the 3x3 `m` is a rotation times a scale (a negative scale is a mirror): each two of its columns are
+/// perpendicular within 1e-5 as the cosine of their angle. The test does not depend on the column lengths, and a zero
+/// column is perpendicular to every column. A value that is not finite gives false.
+inline bool IsRotationTimesScale(const Matrix3x3& m)
+{
+    // Float rounding of a composed rotation times a scale stays far below this cosine, and a shear at this cosine
+    // moves a point 100 m from the origin by 1 mm.
+    constexpr double kCosineTolerance = 1e-5;
+    const float* values = m.Data();
+    for (int index = 0; index < 9; ++index)
+    {
+        if (!std::isfinite(values[index]))
+            return false;
+    }
+    const Vector3F64 columns[3] = {Vector3F64(Vector3(m[0])), Vector3F64(Vector3(m[1])), Vector3F64(Vector3(m[2]))};
+    constexpr double kToleranceSquared = kCosineTolerance * kCosineTolerance;
+    for (int first = 0; first < 2; ++first)
+    {
+        for (int second = first + 1; second < 3; ++second)
+        {
+            // cos^2 <= tolerance^2, with the lengths multiplied out so that no root is taken.
+            const double dot = Vector3F64::Dot(columns[first], columns[second]);
+            const double lengthsSquared = columns[first].LengthSquared() * columns[second].LengthSquared();
+            if (dot * dot > kToleranceSquared * lengthsSquared)
+                return false;
+        }
+    }
+    return true;
 }
 
 // 2D affine maps, as homogeneous 3x3 matrices acting on (x, y, 1) (Matrix3x3).

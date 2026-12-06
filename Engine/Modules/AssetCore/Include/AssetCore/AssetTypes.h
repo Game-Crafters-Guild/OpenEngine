@@ -139,13 +139,15 @@ enum class AssetState {
 };
 
 /**
- * @brief Asset loading priority for async operations
+ * @brief Asset loading priority for async operations: the order of the reads.
+ * Awaited is for a load that a ready gate or a blocked caller waits on: its decode runs in the job
+ * system's Awaited lane, ahead of frame work. Every other level decodes in the Background lane.
  */
 enum class AssetLoadPriority {
     Low = 0,
     Normal = 1,
     High = 2,
-    Critical = 3
+    Awaited = 3
 };
 
 /**
@@ -207,7 +209,7 @@ AssetType GetAssetTypeFromExtension(const String& extension);
  * @brief Get the longest registered file extension matching the path suffix.
  *
  * Some asset types use compound extensions (e.g. `.humanoidrig.json`,
- * `.profile.json`, `.retargetmap.json`, `.anim.json`). std::filesystem::path::
+ * `.profile.json`, `.retargetmap.json`). std::filesystem::path::
  * extension() only returns the final segment (`.json`), which collides with
  * other JSON-backed assets. This helper checks two-segment suffixes first
  * (e.g. `.humanoidrig.json`) and falls back to the single-segment extension

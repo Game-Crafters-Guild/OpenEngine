@@ -22,7 +22,9 @@ class PageCodec;
 
 /// Reads one page store: a .gepage file, or one field of a terrain container (.geterrain) at the
 /// field's offset. The layout is read and validated once at Open; pages are read synchronously by
-/// seek + read. Every page call may run on any thread (reads share one handle under a lock).
+/// seek + read. Every page call may run on any thread (reads share one handle under a lock). A
+/// PageFetcher with a file read queue reads pages by File()'s path on that queue, which opens the
+/// file for each read: when the file is removed after Open, those reads fail.
 class PageStoreReader
 {
 public:

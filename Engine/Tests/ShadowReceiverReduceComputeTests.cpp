@@ -559,4 +559,18 @@ TEST(ShadowReceiverReduceSetup, ReconstructsAgainstTheSectorTheCameraDrewWith)
     EXPECT_EQ(setup.Measured.RenderOriginSector[2], cam.Data.renderOriginSector[2]);
 }
 
+// 300 km out the setup's eye is the exact eye relative to the camera's sector. 300,000.01 m rounds to
+// 300,000.0 m in fp32, so an eye from cameraPos is 10 mm off in X.
+TEST(ShadowReceiverReduceSetup, TheEyeFarFromTheOriginIsTheExactEyeRelativeToItsSector)
+{
+    PinholeCamera cam = MakeCamera(Vector3{0.0f, 18.0f, -30.0f}, 18.0f, 0.0f, kFar);
+    const Mathematics::WorldPosition eye{300000.01, 18.0, -30.0};
+    GameEngine::Engine::Renderer::SetCameraEye(cam.Data, eye);
+    const ShadowReceiverReduce::Setup setup =
+        ShadowReceiverReduce::MakeSetup(cam.Data, kNear, kFar, false, Vector3{0.0f, -1.0f, 0.0f},
+                                        kMaxShadowDistance, kWidth, kHeight);
+    const double originX = cam.Data.renderOriginSector[0] * Mathematics::kWorldSectorSize;
+    EXPECT_EQ(setup.Params.CameraPosRel[0], static_cast<float>(eye.X - originX));
+}
+
 } // namespace

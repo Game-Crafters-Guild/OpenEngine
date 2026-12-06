@@ -8,6 +8,9 @@
 #include "Engine/Build/BuildPipeline.h"
 #include "NativeScripting/SdkManifest.h"
 
+#include "TestTempDir.h"
+#include "Types/PathUtils.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdlib>
@@ -74,9 +77,9 @@ void WriteFile(const fs::path& p, const std::string& text)
 TEST(DotnetPreflight, SdkManifestRecordedPathWinsEvenWithEmptyPath)
 {
     const fs::path root = MakeTempDir("ge_dotnet_preflight_manifest");
-    // A fake dotnet executable the manifest records; PATH cleared so only the
-    // manifest can produce it.
-    const fs::path fakeDotnet = root / "tools" / "dotnet.exe";
+    // A fake dotnet executable the manifest records, under a made-up name; PATH
+    // cleared so only the manifest can produce it.
+    const fs::path fakeDotnet = root / "tools" / "ge-stand-in-4c7e.exe";
     WriteFile(fakeDotnet, "MZ");
     const fs::path sdkRoot = root / "SDK";
     WriteFile(sdkRoot / "nativescripting" / "manifest.txt",
@@ -84,7 +87,7 @@ TEST(DotnetPreflight, SdkManifestRecordedPathWinsEvenWithEmptyPath)
               "includedir=include\n"
               "importlib=lib/Debug/Engine.lib\n"
               "enginebinary=../Engine.dll\n"
-              "dotnet=" + fakeDotnet.generic_string() + "\n");
+              "dotnet=" + GameEngine::PathToUtf8(fakeDotnet) + "\n");
     // LoadSdkManifest requires the include dir's parent fields only (strings);
     // the resolver does not stat includedir/importlib/enginebinary.
 
@@ -96,6 +99,22 @@ TEST(DotnetPreflight, SdkManifestRecordedPathWinsEvenWithEmptyPath)
 
     std::error_code ec;
     fs::remove_all(root, ec);
+}
+
+// The recorded dotnet path is UTF-8 text. The folder name holds a Greek and a Hebrew letter, which no ANSI
+// code page holds together.
+TEST(DotnetSearch, ARecordedPathWithLettersOutsideTheCodePageComesBackAsGiven)
+{
+    GameEngine::TestUtils::ScopedTempDir root(GameEngine::TestUtils::MakeUniqueTempDirectory("DotnetSearchRecorded"));
+    const fs::path folder = root.Path() / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90");
+    fs::create_directories(folder);
+    const fs::path recorded = folder / "ge-stand-in-4c7e.exe";
+    std::ofstream(recorded) << "not a real program";
+
+    // UTF-8 text on both sides: gtest prints a path through the code page, which throws for these letters.
+    EXPECT_EQ(GameEngine::PathToUtf8(
+                  GameEngine::NativeScripting::ResolveDotnetExecutable(GameEngine::PathToUtf8(recorded))),
+              GameEngine::PathToUtf8(recorded));
 }
 
 TEST(DotnetPreflight, WithDotnetOffPathResolutionIsAbsoluteOrFailsWithActionableError)
@@ -154,6 +173,10 @@ TEST(DotnetPreflight, DotnetRootOutranksPathScan)
 #endif
     WriteFile(rootInstall / exeName, "MZ");
     WriteFile(pathInstall / exeName, "MZ");
+#if !defined(_WIN32)
+    // Off Windows, the PATH lookup takes only a file with an execute bit.
+    fs::permissions(pathInstall / exeName, fs::perms::owner_exec, fs::perm_options::add);
+#endif
 
     ScopedEnvOverride dotnetRoot("DOTNET_ROOT", rootInstall.string());
     ScopedEnvOverride path("PATH", pathInstall.string());
@@ -164,6 +187,14 @@ TEST(DotnetPreflight, DotnetRootOutranksPathScan)
         ScopedEnvOverride noRoot("DOTNET_ROOT", "");
         EXPECT_EQ(GameEngine::NativeScripting::ResolveDotnetExecutable({}), pathInstall / exeName);
     }
+#if !defined(_WIN32)
+    // A file without an execute bit is no program, so the PATH lookup passes it by.
+    {
+        ScopedEnvOverride noRoot("DOTNET_ROOT", "");
+        fs::permissions(pathInstall / exeName, fs::perms::owner_exec, fs::perm_options::remove);
+        EXPECT_NE(GameEngine::NativeScripting::ResolveDotnetExecutable({}), pathInstall / exeName);
+    }
+#endif
 
     std::error_code ec;
     fs::remove_all(root, ec);

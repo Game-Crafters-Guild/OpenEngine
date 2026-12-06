@@ -1,5 +1,6 @@
 #include "MeshVariantTable.h"
 #include "VariantRequests.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -77,6 +78,39 @@ TEST(MaterialCookVariants, AMaterialReadingVertexColourCooksTheColourStreamRows)
     auto ignoring = table;
     ExpandVertexColorVariants(ignoring, false);
     EXPECT_EQ(ignoring.size(), table.size()) << "a material that ignores vertex colour lists none";
+}
+
+// The colour passes add SkyLightSphere (a spherical planet) or SkyLightFlatHeight (a flat planet whose sky
+// light follows the height) to every IBL row; depth and non-IBL rows stay single, and a row the set already
+// holds (the ocean's subsets) is not cooked twice.
+TEST(MaterialCookVariants, EveryIblRowGetsOneTwinPerSkyLightKeyword)
+{
+    const auto colour = MaterialKeyword::Instanced | MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows;
+    std::vector<VariantRequest> rows = {
+        {"forward-color", colour, VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl", colour | MaterialKeyword::IBL, VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl+skin", colour | MaterialKeyword::IBL, VertexAttributeFlags::SkinnedMesh},
+        {"held", colour | MaterialKeyword::IBL | MaterialKeyword::HeightFog, VertexAttributeFlags::None},
+        {"held-sphere", colour | MaterialKeyword::IBL | MaterialKeyword::HeightFog | MaterialKeyword::SkyLightSphere,
+         VertexAttributeFlags::None},
+        {"held-flat-height",
+         colour | MaterialKeyword::IBL | MaterialKeyword::HeightFog | MaterialKeyword::SkyLightFlatHeight,
+         VertexAttributeFlags::None},
+        {"depth", MaterialKeyword::Instanced, VertexAttributeFlags::StandardMesh}};
+    ExpandSkyLightVariants(rows);
+    ASSERT_EQ(rows.size(), 11u);
+    EXPECT_EQ(rows[7].Name, "forward-color-ibl-sphere");
+    EXPECT_EQ(rows[7].PassKeywords, colour | MaterialKeyword::IBL | MaterialKeyword::SkyLightSphere);
+    EXPECT_EQ(rows[7].VertexFlags, VertexAttributeFlags::StandardMesh);
+    EXPECT_EQ(rows[8].Name, "forward-color-ibl-flat-height");
+    EXPECT_EQ(rows[8].PassKeywords, colour | MaterialKeyword::IBL | MaterialKeyword::SkyLightFlatHeight);
+    EXPECT_EQ(rows[8].VertexFlags, VertexAttributeFlags::StandardMesh);
+    EXPECT_EQ(rows[9].Name, "forward-color-ibl+skin-sphere");
+    EXPECT_EQ(rows[9].VertexFlags, VertexAttributeFlags::SkinnedMesh);
+    EXPECT_EQ(rows[10].Name, "forward-color-ibl+skin-flat-height");
+    EXPECT_EQ(rows[10].VertexFlags, VertexAttributeFlags::SkinnedMesh);
+    ExpandSkyLightVariants(rows);
+    EXPECT_EQ(rows.size(), 11u);
 }
 
 TEST(MaterialCookVariants, ExistingEnabledRowIsNotCookedTwice)
@@ -179,7 +213,7 @@ TEST(MaterialCookVariants, EveryImportedMaterialTargetCooksTheBaseVariant)
     {
         const std::span<const VariantRequest> rows = target.Rows.empty() ? std::span<const VariantRequest>(kMeshVariants) : target.Rows;
         EXPECT_TRUE(std::any_of(rows.begin(), rows.end(), [](const VariantRequest& row) { return row.PassKeywords == MaterialKeyword::None; }))
-            << target.Name << " cooks no base variant";
+            << MaterialAlphaModeToString(target.AlphaMode) << " stand-in cooks no base variant";
     }
 }
 
@@ -203,4 +237,172 @@ TEST(MaterialCookVariants, EveryMeshKeywordSetIsCookedForStaticAndSkinnedMeshes)
                                 << static_cast<uint64_t>(bucket);
         }
     }
+}
+
+namespace
+{
+bool HoldsRow(const std::vector<VariantRequest>& rows, MaterialKeyword keywords, VertexAttributeFlags flags)
+{
+    return std::any_of(rows.begin(), rows.end(), [&](const VariantRequest& row)
+                       { return row.PassKeywords == keywords && row.VertexFlags == flags; });
+}
+} // namespace
+
+// A view with an AO volume, contact shadows and the height fog asks for the world pass that the renderer's own
+// ComposeWorldPassViewKeywords forms, with and without the contact-shadow mask. Every mesh table cooks it for
+// every vertex bucket.
+TEST(MaterialCookVariants, AViewWithAmbientOcclusionContactShadowsAndHeightFogFindsItsWorldPassCooked)
+{
+    const MaterialKeyword worldPass =
+        ComposeWorldPassViewKeywords(kForwardColorIbl, {.AmbientOcclusion = true, .HeightFog = true});
+    const VertexAttributeFlags buckets[] = {VertexAttributeFlags::StandardMesh, VertexAttributeFlags::StandardMeshWithTangent,
+                                            VertexAttributeFlags::SkinnedMesh, VertexAttributeFlags::SkinnedMeshWithTangent};
+    for (const std::span<const VariantRequest> table : {std::span<const VariantRequest>(kMeshVariants),
+                                                        std::span<const VariantRequest>(kBlendMeshVariants)})
+    {
+        std::vector<VariantRequest> rows(table.begin(), table.end());
+        ExpandOptionalPassVariants(rows);
+        for (const MaterialKeyword pass : {worldPass, worldPass | MaterialKeyword::ScreenSpaceShadows})
+            for (const VertexAttributeFlags bucket : buckets)
+                EXPECT_TRUE(HoldsRow(rows, pass, bucket))
+                    << "table of " << table.size() << " rows lacks keywords 0x" << std::hex
+                    << static_cast<uint64_t>(pass) << " for vertex bucket 0x" << static_cast<uint64_t>(bucket);
+    }
+}
+
+namespace
+{
+// A view state on a world pass that the mesh table does not cook: a view in it builds its programs while it runs.
+struct NotCookedViewState
+{
+    MaterialKeyword Pass;
+    bool AmbientOcclusion;
+    bool HeightFog;
+    bool DDGI;
+    bool Reflections;
+};
+
+// The view states that no row of the table serves. The cook adds one only when the export's world pass reach
+// names it (AddReachedWorldPassVariants); otherwise a game that reaches one builds its programs at run time.
+constexpr NotCookedViewState kNotCookedViewStates[] = {
+    // A project graph without IBLGen, with an AO effect, the height fog (a HeightFogParamsUpload node) or both.
+    {kForwardColor, true, false, false, false},
+    {kForwardColor, false, true, false, false},
+    {kForwardColor, true, true, false, false},
+    // The same graph with an SSR effect too.
+    {kForwardColor, true, false, false, true},
+    {kForwardColor, false, true, false, true},
+    {kForwardColor, true, true, false, true},
+    // A DDGI volume added to a project from a template (the templates turn the height fog on), with or without AO.
+    // The volume's shading-normal history adds the reflection slices on the frames its resolve runs.
+    {kForwardColorIbl, false, true, true, false},
+    {kForwardColorIbl, true, true, true, false},
+    {kForwardColorIbl, false, true, true, true},
+    {kForwardColorIbl, true, true, true, true},
+    // An SSR effect added to a project from a template, with or without AO.
+    {kForwardColorIbl, false, true, false, true},
+    {kForwardColorIbl, true, true, false, true},
+};
+
+bool IsDeclaredNotCooked(MaterialKeyword pass, const WorldPassViewState& state)
+{
+    return std::any_of(std::begin(kNotCookedViewStates), std::end(kNotCookedViewStates),
+                       [&](const NotCookedViewState& gap)
+                       {
+                           // A pass without IBL takes no DDGI, so its gaps hold for either DDGI state.
+                           return gap.Pass == pass && gap.Reflections == state.Reflections &&
+                                  gap.AmbientOcclusion == state.AmbientOcclusion &&
+                                  gap.HeightFog == state.HeightFog &&
+                                  (gap.DDGI == state.DDGI || !HasKeyword(pass, MaterialKeyword::IBL));
+                       });
+}
+} // namespace
+
+// Every world pass the renderer forms (ComposeWorldPassViewKeywords) for each view state on the cooked graph passes
+// is a cooked mesh row in every vertex bucket, with and without the contact-shadow mask, exactly when
+// kNotCookedViewStates does not name the state. A keyword the renderer starts to add, or a cooked row that goes, fails.
+TEST(MaterialCookVariants, EveryWorldPassTheRendererFormsIsCookedUnlessDeclaredNotCooked)
+{
+    // A new member of WorldPassViewState stops this from compiling: enumerate the new state below, then fix the count.
+    [[maybe_unused]] const auto [reflections, ambientOcclusion, heightFog, ddgi, skyLight, parallaxStepsView] =
+        WorldPassViewState{};
+    std::vector<VariantRequest> rows(std::begin(kMeshVariants), std::end(kMeshVariants));
+    ExpandOptionalPassVariants(rows);
+    ExpandSkyLightVariants(rows);
+    const VertexAttributeFlags buckets[] = {VertexAttributeFlags::StandardMesh, VertexAttributeFlags::StandardMeshWithTangent,
+                                            VertexAttributeFlags::SkinnedMesh, VertexAttributeFlags::SkinnedMeshWithTangent};
+    const MaterialKeyword skyLights[] = {MaterialKeyword::None, MaterialKeyword::SkyLightSphere,
+                                         MaterialKeyword::SkyLightFlatHeight};
+    // The world pass adds RTShadowMask after the shared function when ShadowSettingsEffect::Mode is RayTraced (default
+    // Cascades). No row holds it, so such a view builds its programs at run time.
+    EXPECT_TRUE(std::none_of(rows.begin(), rows.end(), [](const VariantRequest& row)
+                             { return HasKeyword(row.PassKeywords, MaterialKeyword::RTShadowMask); }))
+        << "a cooked row holds the ray-traced shadow mask keyword: decide the mode's rows and declare them here";
+    // The Parallax steps view is a debug view and is never cooked, so every state here has it off.
+    for (const MaterialKeyword pass : {kForwardColor, kForwardColorIbl})
+        for (const bool slices : {false, true})
+            for (const bool ao : {false, true})
+                for (const bool fog : {false, true})
+                    for (const bool lit : {false, true})
+                        for (const MaterialKeyword sky : skyLights)
+                        {
+                            const WorldPassViewState state{
+                                .Reflections = slices, .AmbientOcclusion = ao, .HeightFog = fog, .DDGI = lit, .SkyLight = sky};
+                            const MaterialKeyword worldPass = ComposeWorldPassViewKeywords(pass, state);
+                            const bool expectCooked = !IsDeclaredNotCooked(pass, state);
+                            // A paused view composes on its declared pass, which can already hold the contact-shadow mask.
+                            for (const MaterialKeyword key :
+                                 {worldPass, worldPass | MaterialKeyword::ScreenSpaceShadows,
+                                  ComposeWorldPassViewKeywords(pass | MaterialKeyword::ScreenSpaceShadows, state)})
+                                for (const VertexAttributeFlags bucket : buckets)
+                                    EXPECT_EQ(HoldsRow(rows, key, bucket), expectCooked)
+                                        << "world pass 0x" << std::hex << static_cast<uint64_t>(key) << " for vertex bucket 0x"
+                                        << static_cast<uint64_t>(bucket) << std::dec << " (reflections " << slices
+                                        << ", AO " << ao << ", fog " << fog << ", DDGI " << lit << ") expected "
+                                        << (expectCooked ? "cooked" : "declared not cooked");
+                        }
+}
+
+namespace
+{
+// The mesh table with the rows a project's reached world passes add, expanded as VariantsFor expands it.
+std::vector<VariantRequest> MeshRowsFor(const std::vector<WorldPassViewReach>& reaches)
+{
+    std::vector<VariantRequest> rows(std::begin(kMeshVariants), std::end(kMeshVariants));
+    AddReachedWorldPassVariants(rows, reaches);
+    ExpandOptionalPassVariants(rows);
+    ExpandSkyLightVariants(rows);
+    return rows;
+}
+
+bool HoldsWorldPassInEveryBucket(const std::vector<VariantRequest>& rows, MaterialKeyword key)
+{
+    const VertexAttributeFlags buckets[] = {VertexAttributeFlags::StandardMesh, VertexAttributeFlags::StandardMeshWithTangent,
+                                            VertexAttributeFlags::SkinnedMesh, VertexAttributeFlags::SkinnedMeshWithTangent};
+    return std::all_of(std::begin(buckets), std::end(buckets),
+                       [&rows, key](VertexAttributeFlags bucket) { return HoldsRow(rows, key, bucket); });
+}
+} // namespace
+
+// A graph with an IBL world pass and a volume with the height fog, SSR and AO reaches the fog + reflections world pass
+// that the table does not cook; the cook adds it with its contact-shadow and sky light rows. Without the fog
+// (WebSmoke.scene) it adds nothing.
+TEST(MaterialCookVariants, TheCookAddsEachWorldPassAProjectReachesAndNoOther)
+{
+    const WorldPassViewState fogAndReflections{.Reflections = true, .HeightFog = true};
+    ASSERT_TRUE(IsDeclaredNotCooked(kForwardColorIbl, fogAndReflections));
+    const MaterialKeyword gap = ComposeWorldPassViewKeywords(kForwardColorIbl, fogAndReflections);
+
+    const std::vector<VariantRequest> reached = MeshRowsFor(
+        {{.PassKeywords = kForwardColorIbl, .AmbientOcclusion = true, .HeightFog = true, .Reflections = true}});
+    for (const MaterialKeyword key : {gap, gap | MaterialKeyword::ScreenSpaceShadows, gap | MaterialKeyword::SkyLightSphere,
+                                      ComposeWorldPassViewKeywords(kForwardColorIbl, {.Reflections = true,
+                                                                                      .AmbientOcclusion = true,
+                                                                                      .HeightFog = true})})
+        EXPECT_TRUE(HoldsWorldPassInEveryBucket(reached, key)) << "world pass 0x" << std::hex << static_cast<uint64_t>(key);
+
+    const std::vector<VariantRequest> notReached =
+        MeshRowsFor({{.PassKeywords = kForwardColorIbl, .AmbientOcclusion = true, .Reflections = true}});
+    EXPECT_FALSE(HoldsWorldPassInEveryBucket(notReached, gap));
+    EXPECT_EQ(notReached.size(), MeshRowsFor({}).size()) << "a reach the table already cooks adds no row";
 }

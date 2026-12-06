@@ -8,22 +8,19 @@
 #include "Projects/ProjectStartupScene.h"
 #include "Projects/SubprocessStream.h"
 #include "Platform/HttpClient.h"
+#include "Platform/Process.h"
 #include "Core/Application.h"
 #include "JobSystem/JobChannel.h"
 #include "Types/PathUtils.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <optional>
 #include <span>
 #include <system_error>
-
-#if defined(_WIN32)
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
+#include <vector>
 
 namespace GameEngine::Editor
 {
@@ -32,14 +29,6 @@ namespace fs = std::filesystem;
 
 namespace
 {
-
-#if defined(_WIN32)
-constexpr const char* kGitExeName = "git.exe";
-constexpr char kPathListSeparator = ';';
-#else
-constexpr const char* kGitExeName = "git";
-constexpr char kPathListSeparator = ':';
-#endif
 
 // Downloaded project archives are buffered in memory before extraction.
 constexpr size_t kMaxProjectArchiveBytes = 512ull * 1024 * 1024;
@@ -50,49 +39,18 @@ constexpr size_t kMaxProjectArchiveBytes = 512ull * 1024 * 1024;
 constexpr std::uint64_t kMaxProjectExtractedGibibytes = 8;
 constexpr std::uint64_t kMaxProjectExtractedBytes = kMaxProjectExtractedGibibytes << 30;
 
+// The first native git in an absolute PATH folder, then in a Git for Windows install folder. A relative PATH entry is
+// skipped: it names a file in the Editor's current folder, which is the open project's root, or the launch folder at
+// the project picker.
 fs::path FindGitExecutable()
 {
-    if (const char* pathEnv = std::getenv("PATH"))
-    {
-        std::string remaining = pathEnv;
-        size_t start = 0;
-        while (start <= remaining.size())
-        {
-            const size_t end = remaining.find(kPathListSeparator, start);
-            const std::string dir =
-                remaining.substr(start, end == std::string::npos ? std::string::npos : end - start);
-            if (!dir.empty())
-            {
-                std::error_code ec;
-                const fs::path candidate = fs::path(dir) / kGitExeName;
-                if (fs::exists(candidate, ec))
-                    return candidate;
-            }
-            if (end == std::string::npos)
-                break;
-            start = end + 1;
-        }
-    }
-
+    std::vector<fs::path> folders = Platform::PathFolders({});
 #if defined(_WIN32)
-    for (const char* fallback :
-         {"C:/Program Files/Git/cmd/git.exe", "C:/Program Files (x86)/Git/cmd/git.exe"})
-    {
-        std::error_code ec;
-        if (fs::exists(fallback, ec))
-            return fallback;
-    }
+    folders.insert(folders.end(), {fs::path("C:/Program Files/Git/cmd"), fs::path("C:/Program Files (x86)/Git/cmd")});
 #endif
-    return {};
-}
-
-int CurrentProcessId()
-{
-#if defined(_WIN32)
-    return _getpid();
-#else
-    return static_cast<int>(getpid());
-#endif
+    const std::vector<Platform::FoundProgram> found = Platform::FindPrograms("git", folders);
+    const auto native = std::ranges::find(found, Platform::FoundProgramKind::Executable, &Platform::FoundProgram::Kind);
+    return native != found.end() ? native->Path : fs::path();
 }
 
 // git marks pack files read-only; fs::remove_all refuses those on Windows.
@@ -410,7 +368,7 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
         // unique per editor instance so two editors can't clear each other's
         // in-progress clone.
         const fs::path staging = context.StagingRoot /
-            (request.Entry.Id + "-" + std::to_string(CurrentProcessId()));
+            (request.Entry.Id + "-" + std::to_string(Platform::GetCurrentProcessId()));
         RemoveTreeForce(staging);
         fs::create_directories(staging.parent_path(), ec);
 

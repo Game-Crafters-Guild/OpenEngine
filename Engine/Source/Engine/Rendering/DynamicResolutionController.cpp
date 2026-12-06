@@ -360,7 +360,7 @@ float DynamicResolutionController::Update(const DynamicResolutionSample& sample,
     // R units per second") exact while letting a rung actually be reached.
     const float maxStep =
         (dropping ? m_Config.MaxDropPerSecond : m_Config.MaxRisePerSecond) * m_SecondsSinceChange;
-    desired = std::clamp(desired, m_Scale - maxStep, m_Scale + maxStep);
+    desired = Math::MoveTowards(m_Scale, desired, maxStep);
     desired = std::clamp(desired, m_Config.MinScale, m_Config.MaxScale);
 
     float quantized = QuantizeScale(desired);

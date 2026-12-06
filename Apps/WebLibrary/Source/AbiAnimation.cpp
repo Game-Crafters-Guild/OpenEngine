@@ -53,7 +53,7 @@ const ModelAsset* FindAnimatedModel(ECS::World& world, ECS::EntityHandle entity)
 
 // The clip names of the model the entity's Animator plays, with the entity and its world; null,
 // with the last error naming `call`, when the entity is not an animated model.
-const Vector<String>* AnimatedModelClips(std::string_view call, uint32_t entityId, ECS::World*& outWorld,
+const Vector<String>* AnimatedModelClips(std::string_view call, uint64_t entityId, ECS::World*& outWorld,
                                          ECS::EntityHandle& outEntity)
 {
     outWorld = WorldForCall(call);
@@ -64,7 +64,7 @@ const Vector<String>* AnimatedModelClips(std::string_view call, uint32_t entityI
     if (!model || model->GetAnimationNames().empty())
     {
         SetLastError("{}: entity {} is not an animated model; call it on the entity scene.load returned for a "
-                     "skinned model with animation clips.", call, entityId);
+                     "skinned model with animation clips.", call, outEntity.ToString());
         return nullptr;
     }
     return &model->GetAnimationNames();
@@ -90,7 +90,7 @@ extern "C"
 
 /// The names of the clips the animated model `entityId` plays, as a JSON array of strings in the
 /// model's order; null on failure. The text stays valid until the next call that returns a string.
-EMSCRIPTEN_KEEPALIVE const char* ge_animation_clips(uint32_t entityId)
+EMSCRIPTEN_KEEPALIVE const char* ge_animation_clips(uint64_t entityId)
 {
     const AbiCallScope scope("ge_animation_clips");
     if (scope.Refused())
@@ -110,7 +110,7 @@ EMSCRIPTEN_KEEPALIVE const char* ge_animation_clips(uint32_t entityId)
 /// authored rate. The clip already playing keeps its time, so a call for it changes the speed or
 /// resumes it after ge_animation_pause; another clip starts from its beginning. The next tick
 /// applies it.
-EMSCRIPTEN_KEEPALIVE int32_t ge_animation_play(uint32_t entityId, const char* clipName, float speed)
+EMSCRIPTEN_KEEPALIVE int32_t ge_animation_play(uint64_t entityId, const char* clipName, float speed)
 {
     const AbiCallScope scope("ge_animation_play");
     if (scope.Refused())
@@ -140,7 +140,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_animation_play(uint32_t entityId, const char* cl
 
 /// Holds the animated model `entityId` at its current pose; ge_animation_play resumes it. The next
 /// tick applies it.
-EMSCRIPTEN_KEEPALIVE int32_t ge_animation_pause(uint32_t entityId)
+EMSCRIPTEN_KEEPALIVE int32_t ge_animation_pause(uint64_t entityId)
 {
     const AbiCallScope scope("ge_animation_pause");
     if (scope.Refused())

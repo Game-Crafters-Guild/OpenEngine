@@ -20,10 +20,13 @@ add_executable(GUIDTests
 )
 
 # AssetCore is an OBJECT library; linking it directly splices GUID.cpp's
-# object into the test exe (same pattern as TypesTests linking Types).
+# object into the test exe (same pattern as TypesTests linking Types). AssetCore calls
+# SharedFileRead in FileSystemCore, which calls Logger: both are named here for their objects.
 target_link_libraries(GUIDTests
     PRIVATE
         AssetCore
+        FileSystemObjects
+        Logger
         GTest::gtest
         GTest::gtest_main
 )

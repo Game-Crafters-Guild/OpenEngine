@@ -11,14 +11,23 @@
 #include "Rendering/Materials/Shader/ShaderReflection.h"
 #include "Rendering/Utils/TextureUploadHelpers.h"
 
+#include "JobSystem/JobCounter.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "Logger/Logger.h"
 #include "Mathematics/HalfFloat.h"
 #include "Memory/AllocationCountScope.h"
+#include "Platform/Environment.h"
 
 #include "../Source/Metal/MetalArgumentBufferLayout.h"
+#include "../Source/Metal/MetalCommandList.h"
 #include "../Source/Metal/MetalDevice.h"
+#include "../Source/Metal/MetalIndirectCount/MetalIndirectCountResources.h"
 #include "../Source/Metal/MetalShaderTranslator.h"
+#include "LogCapture.h"
+#include "MetalTestDevice.h"
 #include "PushBlockMslLayout.h"
 #include "TestGlslCompile.h"
+#include "TextureLimitCreateChecks.h"
 
 #include <objc/runtime.h>
 
@@ -28,9 +37,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iterator>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,18 +51,7 @@ using namespace GameEngine::Rendering;
 namespace
 {
 
-std::unique_ptr<IDevice> CreateHeadlessMetalDevice()
-{
-    DeviceDesc desc{};
-    desc.preferredAPI = GraphicsAPI::Metal;
-    desc.enableSwapchain = false;
-    auto device = DeviceFactory::CreateDevice(desc);
-    if (device && device->Initialize(desc) && device->GetAPI() == GraphicsAPI::Metal)
-    {
-        return device;
-    }
-    return nullptr;
-}
+using Tests::CreateHeadlessMetalDevice;
 
 #if RENDERING_HAS_SHADERC
 using Tests::CompileGlsl;
@@ -422,6 +422,20 @@ TEST(MetalDeviceCapabilities, BlockCompressionIsWhatTheGpuReports)
     device->Shutdown();
 }
 
+// TemporalAANode runs the TAA upscaling resolve's tile form where this is true. Metal names every Apple GPU "Apple ...".
+// This host has only Apple GPUs, so a constant true also passes here; an Intel Mac runs the false half.
+TEST(MetalDeviceCapabilities, AnAppleGpuPrefersSharedMemoryNeighborhoods)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    const std::string_view gpuName = static_cast<MetalDevice&>(*device).GetMTLDevice()->name()->utf8String();
+    EXPECT_EQ(device->GetCapabilities().prefersSharedMemoryNeighborhoods, gpuName.starts_with("Apple")) << gpuName;
+    device->Shutdown();
+}
+
 // The depth pyramid builds in two dispatches only when this size holds its finalize pass's
 // threadgroup memory. A device that reports 0 gets the per-mip chain on every frame.
 TEST(MetalDeviceCapabilities, ComputeSharedMemoryIsWhatTheGpuReports)
@@ -434,6 +448,29 @@ TEST(MetalDeviceCapabilities, ComputeSharedMemoryIsWhatTheGpuReports)
     const uint32_t reported = device->GetCapabilities().maxComputeSharedMemorySize;
     EXPECT_GT(reported, 0u);
     EXPECT_EQ(reported, static_cast<MetalDevice&>(*device).GetMTLDevice()->maxThreadgroupMemoryLength());
+    device->Shutdown();
+}
+
+// Metal has no query for texture sizes: the GPU family gives them (Apple's feature set tables). The device reports
+// its family's limits, not WebGPU's floor; a texture at each limit is made and a texture past it is refused.
+TEST(MetalDeviceCapabilities, TextureLimitsAreTheGpuFamilysAndCreateTextureHoldsToThem)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    const bool wide2DTextures = gpu->supportsFamily(MTL::GPUFamilyApple3) || gpu->supportsFamily(MTL::GPUFamilyMac2);
+    const RenderingDeviceCapabilities& caps = device->GetCapabilities();
+    RecordProperty("maxTextureDimension2D", std::to_string(caps.maxTextureDimension2D));
+    RecordProperty("maxTextureArrayLayers", std::to_string(caps.maxTextureArrayLayers));
+    RecordProperty("maxTextureDimension3D", std::to_string(caps.maxTextureDimension3D));
+    RecordProperty("deviceName", gpu->name()->utf8String());
+    EXPECT_EQ(caps.maxTextureDimension2D, wide2DTextures ? 16384u : 8192u);
+    EXPECT_EQ(caps.maxTextureArrayLayers, 2048u);
+    EXPECT_EQ(caps.maxTextureDimension3D, 2048u);
+    Tests::ExpectCreateTextureHoldsToTheTextureLimits(*device);
     device->Shutdown();
 }
 
@@ -659,8 +696,8 @@ TEST(MetalResources, PreviousFrameGraphicsCompleteFollowsTheNewestGraphicsSubmis
     ASSERT_TRUE(source.IsValid());
     ASSERT_TRUE(mirror.IsValid());
     // Both mapped before the held submission: a fatal check between that
-    // submission and the release below would leave the submit worker blocked on
-    // `gate`, and the device teardown would wait on it forever.
+    // submission and the release below would leave the submit queue holding a
+    // buffer behind `gate`, and the device teardown would wait on it forever.
     auto* sourceBytes = static_cast<uint8_t*>(device->MapBuffer(source));
     auto* mirrorBytes = static_cast<uint8_t*>(device->MapBuffer(mirror));
     ASSERT_NE(sourceBytes, nullptr);
@@ -692,7 +729,7 @@ TEST(MetalResources, PreviousFrameGraphicsCompleteFollowsTheNewestGraphicsSubmis
         return complete;
     };
 
-    // The copy waits on `gate`, so the submit worker holds it uncommitted: it is
+    // The copy waits on `gate`, so the submit queue holds it uncommitted: it is
     // submitted graphics work that cannot have run.
     constexpr uint8_t kHeldValue = 0x5A;
     std::memset(sourceBytes, kHeldValue, kSize);
@@ -740,6 +777,527 @@ TEST(MetalResources, PreviousFrameGraphicsCompleteFollowsTheNewestGraphicsSubmis
     device->Shutdown();
 }
 
+// A wait on the last graphics submission token returns only after that work and every earlier
+// graphics submission have completed on the GPU, as on Vulkan.
+TEST(MetalResources, LastGraphicsSubmissionTokenWaitsForTheSubmittedGraphicsWork)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    EXPECT_FALSE(device->LastGraphicsSubmissionToken().IsValid()) << "a token before the first graphics submission";
+
+    // Large enough that the copy runs for about 0.5 ms, while a wait that does not wait returns in microseconds.
+    constexpr size_t kSize = size_t(64) << 20;
+    constexpr auto kNoWaitNs = uint64_t(50'000'000);
+    constexpr auto kLongWaitNs = uint64_t(5'000'000'000);
+    BufferDesc sourceDesc{};
+    sourceDesc.size = kSize;
+    sourceDesc.usage = static_cast<uint32_t>(BufferUsage::TransferSrc | BufferUsage::TransferDst);
+    BufferHandle source = device->CreateBuffer(sourceDesc);
+    BufferHandle mirror = device->CreateReadbackBuffer(kSize, "SubmissionToken.Mirror");
+    ASSERT_TRUE(source.IsValid());
+    ASSERT_TRUE(mirror.IsValid());
+    auto* sourceBytes = static_cast<uint8_t*>(device->MapBuffer(source));
+    auto* mirrorBytes = static_cast<uint8_t*>(device->MapBuffer(mirror));
+    ASSERT_NE(sourceBytes, nullptr);
+    ASSERT_NE(mirrorBytes, nullptr);
+    std::memset(mirrorBytes, 0, kSize);
+    const auto mirrorHolds = [mirrorBytes](uint8_t value)
+    {
+        for (size_t offset = 0; offset < kSize; offset += kSize / 4096)
+        {
+            if (mirrorBytes[offset] != value)
+            {
+                return false;
+            }
+        }
+        return mirrorBytes[kSize - 1] == value;
+    };
+
+    // The copy waits on `gate`, so the submit queue holds it uncommitted. No fatal check runs
+    // until the gate opens: the device teardown would wait on the held copy forever.
+    constexpr uint8_t kHeldValue = 0x5A;
+    std::memset(sourceBytes, kHeldValue, kSize);
+    SemaphoreHandle gate = device->CreateTimelineSemaphore(0);
+    ASSERT_TRUE(gate.IsValid());
+    auto copy = device->CreateCommandList(IDevice::QueueType::Graphics);
+    copy->Begin();
+    copy->CopyBuffer(source, mirror, kSize);
+    copy->End();
+    ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, {copy.get()}, {{gate, 1}}, {}));
+    const IDevice::GpuSyncToken held = device->LastGraphicsSubmissionToken();
+    EXPECT_TRUE(held.IsValid()) << "Metal must publish its graphics submissions as a timeline";
+    EXPECT_EQ(device->QueryGpuSyncToken(held), IDevice::GpuSyncStatus::Pending);
+    EXPECT_FALSE(device->WaitGpuSyncToken(held, kNoWaitNs)) << "the wait returned before the held copy ran";
+    EXPECT_TRUE(mirrorHolds(0)) << "the held copy ran";
+
+    // A recorded list that is never submitted takes no timeline value, so it cannot stall a wait.
+    auto unsubmitted = device->CreateCommandList(IDevice::QueueType::Graphics);
+    unsubmitted->Begin();
+    unsubmitted->CopyBuffer(source, mirror, kSize);
+    unsubmitted->End();
+    unsubmitted.reset();
+    EXPECT_EQ(device->LastGraphicsSubmissionToken().value, held.value);
+
+    auto release = device->CreateCommandList(IDevice::QueueType::Compute);
+    release->Begin();
+    release->End();
+    ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Compute, {release.get()}, {}, {{gate, 1}}));
+    ASSERT_TRUE(device->WaitGpuSyncToken(held, kLongWaitNs)) << "still not complete 5 s after the gate opened";
+    EXPECT_TRUE(mirrorHolds(kHeldValue)) << "the wait returned before the held copy landed";
+
+    // Copies submitted back to back, each waited on at once: 1 alone, 2 as the last buffer of a
+    // two-buffer submit, 3 followed by an empty submit whose token must also cover the copy.
+    uint64_t previous = held.value;
+    for (uint8_t value = 1; value <= 3; ++value)
+    {
+        std::memset(sourceBytes, value, kSize);
+        auto empty = device->CreateCommandList(IDevice::QueueType::Graphics);
+        empty->Begin();
+        empty->End();
+        auto next = device->CreateCommandList(IDevice::QueueType::Graphics);
+        next->Begin();
+        next->CopyBuffer(source, mirror, kSize);
+        next->End();
+        if (value == 2)
+        {
+            ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, {empty.get(), next.get()}, {}, {}));
+        }
+        else
+        {
+            device->ExecuteCommandLists(value == 1 ? std::vector<CommandList*>{next.get()}
+                                                   : std::vector<CommandList*>{next.get(), empty.get()});
+        }
+        const IDevice::GpuSyncToken token = device->LastGraphicsSubmissionToken();
+        EXPECT_GT(token.value, previous);
+        previous = token.value;
+        ASSERT_TRUE(device->WaitGpuSyncToken(token, kLongWaitNs)) << "copy " << static_cast<int>(value);
+        EXPECT_TRUE(mirrorHolds(value)) << "the wait returned before copy " << static_cast<int>(value) << " landed";
+    }
+
+    device->UnmapBuffer(mirror);
+    device->UnmapBuffer(source);
+    device->DestroySemaphore(gate);
+    device->DestroyBuffer(source);
+    device->DestroyBuffer(mirror);
+    device->Shutdown();
+}
+
+// After Shutdown and a second Initialize of one device, the new token keeps the value from before
+// the shutdown and reads complete, and new graphics work is waited on again.
+TEST(MetalResources, LastGraphicsSubmissionTokenContinuesAcrossShutdownAndInitialize)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr size_t kCount = 1024;
+    constexpr uint32_t kValue = 0xDEADBEEFu;
+    constexpr auto kLongWaitNs = uint64_t(5'000'000'000);
+    const auto fillAndWait = [&device](uint32_t value)
+    {
+        BufferDesc desc{};
+        desc.size = kCount * 4;
+        desc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst);
+        BufferHandle buffer = device->CreateBuffer(desc);
+        auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        cl->FillBuffer(buffer, 0, desc.size, value);
+        cl->End();
+        device->ExecuteCommandLists({cl.get()});
+        const IDevice::GpuSyncToken token = device->LastGraphicsSubmissionToken();
+        const bool waited = device->WaitGpuSyncToken(token, kLongWaitNs);
+        const auto* mapped = static_cast<const uint32_t*>(device->MapBuffer(buffer));
+        const bool filled = mapped != nullptr && mapped[0] == value && mapped[kCount - 1] == value;
+        if (mapped != nullptr)
+        {
+            device->UnmapBuffer(buffer);
+        }
+        device->DestroyBuffer(buffer);
+        return std::pair{token, waited && filled};
+    };
+
+    const auto [before, firstFilled] = fillAndWait(kValue);
+    EXPECT_TRUE(firstFilled);
+    device->Shutdown();
+
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Metal;
+    desc.enableSwapchain = false;
+    ASSERT_TRUE(device->Initialize(desc));
+    const IDevice::GpuSyncToken restarted = device->LastGraphicsSubmissionToken();
+    EXPECT_EQ(restarted.value, before.value) << "the timeline continues across a second Initialize";
+    EXPECT_EQ(device->QueryGpuSyncToken(restarted), IDevice::GpuSyncStatus::Complete);
+
+    const auto [after, secondFilled] = fillAndWait(kValue + 1u);
+    EXPECT_GT(after.value, before.value);
+    EXPECT_TRUE(secondFilled) << "the wait returned before the fill landed after a second Initialize";
+    device->Shutdown();
+
+    const auto waitStart = std::chrono::steady_clock::now();
+    EXPECT_FALSE(device->WaitGpuSyncToken(after, kLongWaitNs)) << "a token outlives the timeline it names";
+    EXPECT_LT(std::chrono::steady_clock::now() - waitStart, std::chrono::seconds(1))
+        << "a wait after Shutdown must return at once";
+}
+
+// A graphics submit whose last buffer does not signal its timeline value (as a buffer that ends in
+// error) does not hang a wait: the value is reached when the graphics work completes, and later
+// values still signal.
+TEST(MetalResources, LastGraphicsSubmissionTokenReturnsWhenASubmitDoesNotSignalItsValue)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr size_t kBytes = 4096;
+    constexpr auto kLongWaitNs = uint64_t(5'000'000'000);
+    auto& metal = static_cast<MetalDevice&>(*device);
+    BufferDesc desc{};
+    desc.size = kBytes;
+    desc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst);
+    BufferHandle buffer = device->CreateBuffer(desc);
+    ASSERT_TRUE(buffer.IsValid());
+    const auto submitFill = [&device, buffer](uint32_t value)
+    {
+        auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        cl->FillBuffer(buffer, 0, kBytes, value);
+        cl->End();
+        device->ExecuteCommandLists({cl.get()});
+        return device->LastGraphicsSubmissionToken();
+    };
+
+    metal.SkipNextGraphicsTimelineSignalForTesting();
+    const IDevice::GpuSyncToken newest = submitFill(1u);
+    ASSERT_TRUE(newest.IsValid());
+    EXPECT_TRUE(device->WaitGpuSyncToken(newest, kLongWaitNs)) << "the newest value was not reached";
+
+    metal.SkipNextGraphicsTimelineSignalForTesting();
+    const IDevice::GpuSyncToken skipped = submitFill(2u);
+    const IDevice::GpuSyncToken later = submitFill(3u);
+    EXPECT_TRUE(device->WaitGpuSyncToken(later, kLongWaitNs)) << "a value after an unsignalled one was not reached";
+    EXPECT_EQ(device->QueryGpuSyncToken(skipped), IDevice::GpuSyncStatus::Complete);
+    EXPECT_EQ(device->QueryGpuSyncToken(newest), IDevice::GpuSyncStatus::Complete);
+    uint64_t reached = 0;
+    ASSERT_TRUE(device->GetTimelineSemaphoreValue(later.sem, reached));
+    EXPECT_EQ(reached, later.value) << "the timeline is not at the newest value";
+
+    device->DestroyBuffer(buffer);
+    device->Shutdown();
+}
+
+namespace
+{
+// Stops `queue` in a job of `pool`. The future is ready when Stop returns, so a test can wait for Stop with a
+// timeout. `queue` must stay alive until then.
+std::future<void> StopInJob(JobSystem::WorkStealingThreadPool& pool, MetalSubmitQueue& queue)
+{
+    std::promise<void> stopped;
+    std::future<void> result = stopped.get_future();
+    pool.EnqueueWork([&queue, stopped = std::move(stopped)]() mutable
+                     {
+                         queue.Stop();
+                         stopped.set_value();
+                     });
+    return result;
+}
+} // namespace
+
+// Stop does not wait for the completed handlers, and a handler that runs after Stop and after the
+// queue is destroyed still sets the timeline value that its buffer did not signal.
+TEST(MetalSubmitQueueTimeline, AHandlerAfterStopReachesTheValueItsBufferDidNotSignal)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    MTL::CommandQueue* commandQueue = gpu->newCommandQueue();
+    MTL::SharedEvent* timeline = gpu->newSharedEvent();
+    MTL::SharedEvent* hold = gpu->newSharedEvent();
+    ASSERT_TRUE(commandQueue != nullptr && timeline != nullptr && hold != nullptr);
+
+    // The GPU holds the buffer until `hold` reaches 1, so none of its completed handlers can run before.
+    MTL::CommandBuffer* buffer = commandQueue->commandBuffer()->retain();
+    buffer->encodeWait(hold, 1);
+
+    auto queue = std::make_unique<MetalSubmitQueue>();
+    queue->Start(commandQueue, timeline);
+    queue->SkipNextTimelineSignalForTesting();
+    MetalSubmitQueue::Submit submit;
+    submit.Buffers.PushBack(buffer);
+    queue->Enqueue(std::move(submit));
+    const uint64_t value = queue->LastTimelineValue();
+    JobSystem::WorkStealingThreadPool pool(1);
+    std::future<void> stopped = StopInJob(pool, *queue);
+    const bool stoppedWhileHeld = stopped.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    if (stoppedWhileHeld)
+    {
+        queue.reset();
+    }
+    EXPECT_LT(timeline->signaledValue(), value) << "the value was reached before the hold opened";
+
+    hold->setSignaledValue(1);
+    stopped.get();
+    queue.reset();
+    EXPECT_TRUE(stoppedWhileHeld) << "Stop waited for the completed handlers";
+    EXPECT_TRUE(timeline->waitUntilSignaledValue(value, 5000)) << "a handler after Stop did not set the value";
+
+    hold->release();
+    timeline->release();
+    commandQueue->release();
+    device->Shutdown();
+}
+
+namespace
+{
+// A command buffer that fills the first word of `target` with `value` in each byte. It holds one reference for the
+// submit queue and one for the caller.
+MTL::CommandBuffer* FillCommandBuffer(MTL::CommandQueue& queue, MTL::Buffer& target, uint8_t value)
+{
+    MTL::CommandBuffer* buffer = queue.commandBuffer();
+    MTL::BlitCommandEncoder* blit = buffer->blitCommandEncoder();
+    blit->fillBuffer(&target, NS::Range(0, sizeof(uint32_t)), value);
+    blit->endEncoding();
+    buffer->retain();
+    return buffer->retain();
+}
+
+// Enqueues `buffer`, held until `event` reaches `value`. The queue takes one reference of each.
+void EnqueueHeld(MetalSubmitQueue& queue, MTL::CommandBuffer& buffer, MTL::SharedEvent& event, uint64_t value)
+{
+    MetalSubmitQueue::Submit submit;
+    submit.Waits.PushBack({event.retain(), value});
+    submit.Buffers.PushBack(&buffer);
+    queue.Enqueue(std::move(submit));
+}
+
+bool AllUncommitted(std::initializer_list<const MTL::CommandBuffer*> buffers)
+{
+    return std::ranges::all_of(buffers, [](const MTL::CommandBuffer* buffer)
+                               { return buffer->status() == MTL::CommandBufferStatusNotEnqueued; });
+}
+
+// True when no buffer is committed during `duration`.
+bool StayUncommitted(std::initializer_list<const MTL::CommandBuffer*> buffers, std::chrono::milliseconds duration)
+{
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end && AllUncommitted(buffers))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return AllUncommitted(buffers);
+}
+
+uint32_t FirstWord(MTL::Buffer& buffer)
+{
+    return *static_cast<const uint32_t*>(buffer.contents());
+}
+} // namespace
+
+// A held submit commits before every later submit: before one whose wait is met first and before one with no wait.
+TEST(MetalSubmitQueue, AHeldSubmitCommitsBeforeLaterSubmitsWhoseWaitsAreMetFirst)
+{
+    static constexpr std::chrono::milliseconds kHold{100};
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    MTL::CommandQueue* commandQueue = gpu->newCommandQueue();
+    MTL::SharedEvent* gate = gpu->newSharedEvent();
+    MTL::Buffer* target = gpu->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared);
+    ASSERT_TRUE(commandQueue != nullptr && gate != nullptr && target != nullptr);
+    MTL::CommandBuffer* first = FillCommandBuffer(*commandQueue, *target, 1u);
+    MTL::CommandBuffer* second = FillCommandBuffer(*commandQueue, *target, 2u);
+    MTL::CommandBuffer* third = FillCommandBuffer(*commandQueue, *target, 3u);
+
+    // No fatal check until the gate reaches 2: the queue's teardown would wait on the held submits forever.
+    MetalSubmitQueue queue;
+    queue.Start(commandQueue);
+    EnqueueHeld(queue, *first, *gate, 2u);
+    EnqueueHeld(queue, *second, *gate, 1u);
+    MetalSubmitQueue::Submit unheld;
+    unheld.Buffers.PushBack(third);
+    queue.Enqueue(std::move(unheld));
+    gate->setSignaledValue(1);
+    const bool laterHeld = StayUncommitted({second, third}, kHold);
+    gate->setSignaledValue(2);
+    queue.Flush();
+    for (MTL::CommandBuffer* buffer : {first, second, third})
+    {
+        buffer->waitUntilCompleted();
+    }
+    queue.Stop();
+
+    EXPECT_TRUE(laterHeld) << "a later submit committed while the first one waited";
+    EXPECT_EQ(FirstWord(*target), 0x03030303u) << "the submits ran out of FIFO order";
+    for (MTL::CommandBuffer* buffer : {first, second, third})
+    {
+        buffer->release();
+    }
+    target->release();
+    gate->release();
+    commandQueue->release();
+    device->Shutdown();
+}
+
+// Stop drains the held submits: with a value pending, it returns only after the value is reached and the held
+// buffer is committed.
+TEST(MetalSubmitQueue, StopWithAPendingValueReturnsOnlyAfterTheHeldSubmitCommits)
+{
+    static constexpr std::chrono::milliseconds kHold{100};
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    MTL::CommandQueue* commandQueue = gpu->newCommandQueue();
+    MTL::SharedEvent* gate = gpu->newSharedEvent();
+    MTL::Buffer* target = gpu->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared);
+    ASSERT_TRUE(commandQueue != nullptr && gate != nullptr && target != nullptr);
+    MTL::CommandBuffer* held = FillCommandBuffer(*commandQueue, *target, 1u);
+
+    auto queue = std::make_unique<MetalSubmitQueue>();
+    queue->Start(commandQueue);
+    EnqueueHeld(*queue, *held, *gate, 1u);
+    JobSystem::WorkStealingThreadPool pool(1);
+    std::future<void> stopped = StopInJob(pool, *queue);
+    const bool stoppedWhilePending = stopped.wait_for(kHold) == std::future_status::ready;
+    gate->setSignaledValue(1);
+    const bool stoppedAfterValue = stopped.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    const bool committedAtStop = held->status() != MTL::CommandBufferStatusNotEnqueued;
+    stopped.get();
+    queue.reset();
+    held->waitUntilCompleted();
+
+    EXPECT_FALSE(stoppedWhilePending) << "Stop returned while the held submit waited";
+    EXPECT_TRUE(stoppedAfterValue) << "Stop did not return 5 s after the value was reached";
+    EXPECT_TRUE(committedAtStop) << "Stop returned before the held buffer was committed";
+    EXPECT_EQ(FirstWord(*target), 0x01010101u);
+    held->release();
+    target->release();
+    gate->release();
+    commandQueue->release();
+    device->Shutdown();
+}
+
+// Stop then Start on one queue, as a device rebuild does: the last timeline value is kept, and a submit held after
+// the restart takes the next value and commits when its wait is met.
+TEST(MetalSubmitQueueTimeline, StopThenStartKeepsTheLastValueAndCommitsHeldSubmits)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    MTL::CommandQueue* commandQueue = gpu->newCommandQueue();
+    MTL::SharedEvent* before = gpu->newSharedEvent();
+    MTL::SharedEvent* after = gpu->newSharedEvent();
+    MTL::SharedEvent* gate = gpu->newSharedEvent();
+    MTL::Buffer* target = gpu->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared);
+    ASSERT_TRUE(commandQueue != nullptr && before != nullptr && after != nullptr && gate != nullptr &&
+                target != nullptr);
+
+    MetalSubmitQueue queue;
+    queue.Start(commandQueue, before);
+    MTL::CommandBuffer* unheld = FillCommandBuffer(*commandQueue, *target, 1u);
+    MetalSubmitQueue::Submit submit;
+    submit.Buffers.PushBack(unheld);
+    queue.Enqueue(std::move(submit));
+    const uint64_t last = queue.LastTimelineValue();
+    const bool lastReached = before->waitUntilSignaledValue(last, 5000);
+    queue.Stop();
+    const uint64_t afterStop = queue.LastTimelineValue();
+
+    // The new timeline starts at the last value, as the device's Initialize makes it.
+    after->setSignaledValue(last);
+    queue.Start(commandQueue, after);
+    const uint64_t afterStart = queue.LastTimelineValue();
+    MTL::CommandBuffer* held = FillCommandBuffer(*commandQueue, *target, 2u);
+    EnqueueHeld(queue, *held, *gate, 1u);
+    const uint64_t next = queue.LastTimelineValue();
+    const bool heldUntilGate = AllUncommitted({held});
+    gate->setSignaledValue(1);
+    const bool nextReached = after->waitUntilSignaledValue(next, 5000);
+    queue.Stop();
+    held->waitUntilCompleted();
+
+    EXPECT_TRUE(lastReached);
+    EXPECT_EQ(afterStop, last) << "Stop lost the last timeline value";
+    EXPECT_EQ(afterStart, last) << "Start lost the last timeline value";
+    EXPECT_EQ(next, last + 1u);
+    EXPECT_TRUE(heldUntilGate) << "the submit committed before its wait was met";
+    EXPECT_TRUE(nextReached) << "the submit held after the restart did not commit";
+    EXPECT_EQ(FirstWord(*target), 0x02020202u);
+    unheld->release();
+    held->release();
+    target->release();
+    gate->release();
+    after->release();
+    before->release();
+    commandQueue->release();
+    device->Shutdown();
+}
+
+// A submit with several waits commits only when all are met: in Enqueue when only its first wait is met, and in
+// the notification block when its second wait is met before its third.
+TEST(MetalSubmitQueue, ASubmitWithSeveralWaitsCommitsOnlyWhenAllAreMet)
+{
+    static constexpr std::chrono::milliseconds kHold{100};
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    MTL::Device* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    MTL::CommandQueue* commandQueue = gpu->newCommandQueue();
+    MTL::SharedEvent* openGate = gpu->newSharedEvent();
+    MTL::SharedEvent* firstGate = gpu->newSharedEvent();
+    MTL::SharedEvent* secondGate = gpu->newSharedEvent();
+    MTL::Buffer* target = gpu->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared);
+    ASSERT_TRUE(commandQueue != nullptr && openGate != nullptr && firstGate != nullptr && secondGate != nullptr &&
+                target != nullptr);
+    MTL::CommandBuffer* held = FillCommandBuffer(*commandQueue, *target, 1u);
+    openGate->setSignaledValue(1);
+
+    // No fatal check until the second gate reaches 1: the queue's teardown would wait on the held submit forever.
+    MetalSubmitQueue queue;
+    queue.Start(commandQueue);
+    MetalSubmitQueue::Submit submit;
+    submit.Waits.PushBack({openGate->retain(), 1u});
+    submit.Waits.PushBack({firstGate->retain(), 1u});
+    submit.Waits.PushBack({secondGate->retain(), 1u});
+    submit.Buffers.PushBack(held);
+    queue.Enqueue(std::move(submit));
+    const bool heldAtEnqueue = StayUncommitted({held}, kHold);
+    firstGate->setSignaledValue(1);
+    const bool heldForSecond = StayUncommitted({held}, kHold);
+    secondGate->setSignaledValue(1);
+    queue.Flush();
+    held->waitUntilCompleted();
+    queue.Stop();
+
+    EXPECT_TRUE(heldAtEnqueue) << "Enqueue committed the submit while only its first wait was met";
+    EXPECT_TRUE(heldForSecond) << "the submit committed while its last wait was unmet";
+    EXPECT_EQ(FirstWord(*target), 0x01010101u);
+    held->release();
+    target->release();
+    secondGate->release();
+    firstGate->release();
+    openGate->release();
+    commandQueue->release();
+    device->Shutdown();
+}
+
 // A frame slot is used again only after every command buffer stamped with it has completed,
 // on any queue, and the frame sync timings report that wait.
 TEST(MetalFrameSync, ASlotIsReusedOnlyAfterItsCommandBuffersComplete)
@@ -750,7 +1308,7 @@ TEST(MetalFrameSync, ASlotIsReusedOnlyAfterItsCommandBuffersComplete)
     {
         GTEST_SKIP() << "Metal backend unavailable";
     }
-    // The compute submit worker holds `held` until `gate` opens. The frame pacing waits only
+    // The compute submit queue holds `held` until `gate` opens. The frame pacing waits only
     // for graphics work, so only the wait for the slot's command buffers can hold for it.
     SemaphoreHandle gate = device->CreateTimelineSemaphore(0);
     ASSERT_TRUE(gate.IsValid());
@@ -764,19 +1322,22 @@ TEST(MetalFrameSync, ASlotIsReusedOnlyAfterItsCommandBuffersComplete)
     ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Compute, {held.get()}, {{gate, 1}}, {}));
     device->FinalizeFrame();
 
-    std::thread opener(
+    JobSystem::WorkStealingThreadPool pool(1);
+    JobSystem::JobCounter opened;
+    pool.Run(
         [&device, &open, gate]
         {
             std::this_thread::sleep_for(kHold);
             device->QueueSubmit(IDevice::QueueType::Graphics, {open.get()}, {}, {{gate, 1}});
-        });
+        },
+        opened);
     // The end of frame GetFramesInFlight() - 1 recycles the held buffer's slot and publishes its wait.
     for (uint32_t frame = 1; frame < device->GetFramesInFlight(); ++frame)
     {
         EXPECT_TRUE(device->BeginFrame());
         device->FinalizeFrame();
     }
-    opener.join();
+    pool.Wait(opened);
     device->WaitForIdle();
 
     IDevice::FrameSyncTimings sync{};
@@ -807,22 +1368,25 @@ TEST(MetalFrameSync, BeginFrameDoesNotWaitForWorkSubmittedBetweenFrames)
     open->End();
     ASSERT_TRUE(device->BeginFrame());
     device->FinalizeFrame();
-    // The graphics submit worker holds `between` until `gate` opens.
+    // The graphics submit queue holds `between` until `gate` opens.
     ASSERT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, {between.get()}, {{gate, 1}}, {}));
 
     // Opens the gate late, so a BeginFrame that waits for `between` fails and does not hang.
-    std::thread opener(
+    JobSystem::WorkStealingThreadPool pool(1);
+    JobSystem::JobCounter opened;
+    pool.Run(
         [&device, &open, gate]
         {
             std::this_thread::sleep_for(kHold);
             device->QueueSubmit(IDevice::QueueType::Compute, {open.get()}, {}, {{gate, 1}});
-        });
+        },
+        opened);
     const auto beginStart = std::chrono::steady_clock::now();
     const bool begun = device->BeginFrame();
     const double beginMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - beginStart).count();
     device->FinalizeFrame();
-    opener.join();
+    pool.Wait(opened);
     device->WaitForIdle();
 
     EXPECT_TRUE(begun);
@@ -860,12 +1424,15 @@ TEST(MetalFrameSync, AFrameEndWaitsOnlyForTheFrameBeforeIt)
     MTL::CommandBuffer* held = metal.GetQueue(IDevice::QueueType::Graphics)->commandBuffer();
     held->encodeWait(gate, 1);
     held->commit();
-    std::thread opener(
+    JobSystem::WorkStealingThreadPool pool(1);
+    JobSystem::JobCounter opened;
+    pool.Run(
         [gate]
         {
             std::this_thread::sleep_for(kHold);
             gate->setSignaledValue(1);
-        });
+        },
+        opened);
 
     // No frame is on the GPU, so the first frame's end does not wait.
     EXPECT_TRUE(device->BeginFrame());
@@ -873,7 +1440,7 @@ TEST(MetalFrameSync, AFrameEndWaitsOnlyForTheFrameBeforeIt)
     // The first frame stays on the GPU behind the gate, so the second frame's end waits for it.
     EXPECT_TRUE(device->BeginFrame());
     const double secondEndMs = FinalizeFrameMs(*device);
-    opener.join();
+    pool.Wait(opened);
     device->WaitForIdle();
 
     const double holdMs = std::chrono::duration<double, std::milli>(kHold).count();
@@ -951,9 +1518,37 @@ void main() { uOut.values[gl_GlobalInvocationID.x] = uPush.base + gl_GlobalInvoc
     EXPECT_NE(translation.Msl.find("main0"), std::string::npos) << translation.Msl;
 }
 
+// Vulkan needs a layout binding only for a resource the stage uses. The translator must fail with a
+// message that names the used binding the layout lacks, and must not name the unused one.
+TEST(MetalSpirvPipeline, TranslatorNamesAUsedBindingThatTheLayoutLacks)
+{
+    static const char* kComp = R"(
+#version 450
+layout(local_size_x = 16) in;
+layout(set = 0, binding = 0, std430) buffer Out { uint values[]; } uOut;
+layout(set = 0, binding = 3, std430) readonly buffer Unused { uint values[]; } uUnused;
+layout(set = 0, binding = 5, std430) readonly buffer Lacking { uint values[]; } uLacking;
+void main() { uOut.values[gl_GlobalInvocationID.x] = uLacking.values[gl_GlobalInvocationID.x]; }
+)";
+    const std::vector<uint8_t> spv = CompileGlsl(kComp, shaderc_compute_shader, "lacking.comp");
+    ASSERT_FALSE(spv.empty());
+
+    DescriptorSetLayoutDesc layout{};
+    DescriptorBinding storage{};
+    storage.binding = 0;
+    storage.type = DescriptorType::StorageBuffer;
+    storage.shaderStages = kShaderStageCompute;
+    layout.bindings.push_back(storage);
+
+    const MetalShaderTranslation translation = TranslateSpirvToMsl(spv, MetalShaderStage::Compute, {&layout}, nullptr);
+    ASSERT_FALSE(translation.Success) << translation.Msl;
+    EXPECT_NE(translation.Error.find("set 0 binding 5 (uLacking)"), std::string::npos) << translation.Error;
+    EXPECT_EQ(translation.Error.find("binding 3"), std::string::npos) << translation.Error;
+}
+
 // The whole DescriptorType::AccelerationStructure chain in one pass: SPIR-V
 // reflection must classify a descriptor-bound accelerationStructureEXT as its
-// own type (it used to fall through to UniformBuffer, silently), the Metal
+// own type and never as a UniformBuffer, the Metal
 // argument-buffer layout must give it a slot in the shared id space, and the
 // translator must emit a real raytracing::acceleration_structure member at
 // exactly that [[id(n)]]. A regression in any link renders garbage without any
@@ -1184,10 +1779,10 @@ void main()
     pass.colorTargets[0] = rt;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 1.0f; // red clear (overdrawn by the quad)
-    pass.clearColorValue[0][1] = 0.0f;
-    pass.clearColorValue[0][2] = 0.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 1.0f; // red clear (overdrawn by the quad)
+    pass.clearColorValue[0].g = 0.0f;
+    pass.clearColorValue[0].b = 0.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     cl->BeginRenderPass(pass);
@@ -1488,10 +2083,10 @@ void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
     pass.colorTargets[0] = rt;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 1.0f; // red clear — the green triangle must overdraw it
-    pass.clearColorValue[0][1] = 0.0f;
-    pass.clearColorValue[0][2] = 0.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 1.0f; // red clear — the green triangle must overdraw it
+    pass.clearColorValue[0].g = 0.0f;
+    pass.clearColorValue[0].b = 0.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     cl->BeginRenderPass(pass);
@@ -1596,10 +2191,10 @@ void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
     pass.colorTargets[0] = rt;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 1.0f;
-    pass.clearColorValue[0][1] = 0.0f;
-    pass.clearColorValue[0][2] = 0.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 1.0f;
+    pass.clearColorValue[0].g = 0.0f;
+    pass.clearColorValue[0].b = 0.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     cl->BeginRenderPass(pass);
@@ -1693,8 +2288,8 @@ void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
     pass.colorTargets[0] = rt;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 1.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 1.0f;
+    pass.clearColorValue[0].a = 1.0f;
     cl->BeginRenderPass(pass);
     cl->SetPipeline(pipeline);
     cl->SetViewport(0.0f, 0.0f, static_cast<float>(kRtDim), static_cast<float>(kRtDim));
@@ -1795,8 +2390,8 @@ void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
     pass.colorTargets[0] = rt;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 1.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 1.0f;
+    pass.clearColorValue[0].a = 1.0f;
     cl->BeginRenderPass(pass);
     cl->SetPipeline(pipeline);
     cl->SetViewport(0.0f, 0.0f, static_cast<float>(kRtDim), static_cast<float>(kRtDim));
@@ -1821,6 +2416,180 @@ void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
     device->DestroyBuffer(unreadBuffer);
     device->DestroyBuffer(positionBuffer);
     device->DestroyTexture(rt);
+    device->Shutdown();
+}
+
+namespace
+{
+// A quad that covers the whole target, drawn as a four-vertex triangle strip. A triangle list
+// over the same four vertices covers only half of the target.
+struct StripQuadScene
+{
+    static constexpr uint32_t kDim = 16;
+    TextureHandle Target;
+    BufferHandle Positions;
+    BufferHandle Indices;
+    BufferHandle Readback;
+    PipelineHandle Pipeline;
+};
+
+StripQuadScene CreateStripQuadScene(IDevice& device)
+{
+    static const char* kVert = R"(
+#version 450
+layout(location = 0) in vec2 inPosition;
+void main() { gl_Position = vec4(inPosition, 0.5, 1.0); }
+)";
+    static const char* kFrag = R"(
+#version 450
+layout(location = 0) out vec4 outColor;
+void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
+)";
+    StripQuadScene scene;
+    TextureDesc targetDesc{};
+    targetDesc.width = StripQuadScene::kDim;
+    targetDesc.height = StripQuadScene::kDim;
+    targetDesc.format = static_cast<uint32_t>(TextureFormat::BGRA8_UNORM);
+    targetDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::TransferSrc);
+    scene.Target = device.CreateTexture(targetDesc);
+
+    const float positions[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
+    BufferDesc positionDesc{};
+    positionDesc.size = sizeof(positions);
+    positionDesc.usage = static_cast<uint32_t>(BufferUsage::Vertex | BufferUsage::TransferDst);
+    scene.Positions = device.CreateBuffer(positionDesc);
+    device.UpdateBuffer(scene.Positions, 0, sizeof(positions), positions);
+
+    const uint16_t indices[] = {0, 1, 2, 3};
+    BufferDesc indexDesc{};
+    indexDesc.size = sizeof(indices);
+    indexDesc.usage = static_cast<uint32_t>(BufferUsage::Index | BufferUsage::TransferDst);
+    scene.Indices = device.CreateBuffer(indexDesc);
+    device.UpdateBuffer(scene.Indices, 0, sizeof(indices), indices);
+
+    BufferDesc readbackDesc{};
+    readbackDesc.size = static_cast<size_t>(StripQuadScene::kDim) * StripQuadScene::kDim * 4;
+    readbackDesc.usage = static_cast<uint32_t>(BufferUsage::TransferDst);
+    scene.Readback = device.CreateBuffer(readbackDesc);
+
+    PipelineDesc pipelineDesc{};
+    pipelineDesc.type = PipelineType::Graphics;
+    pipelineDesc.vertexShader = CompileGlsl(kVert, shaderc_vertex_shader, "strip-quad.vert");
+    pipelineDesc.pixelShader = CompileGlsl(kFrag, shaderc_fragment_shader, "strip-quad.frag");
+    pipelineDesc.vertexBindings = {{0, 2 * sizeof(float), 0}};
+    pipelineDesc.vertexAttributes = {{0, 0, Format::R32G32_FLOAT, 0}};
+    pipelineDesc.colorAttachmentFormats = {static_cast<uint32_t>(TextureFormat::BGRA8_UNORM)};
+    pipelineDesc.topology = PrimitiveTopology::TriangleStrip;
+    pipelineDesc.rasterizationState.cullMode = CullModeFlagBits::None;
+    pipelineDesc.depthStencilState.depthTestEnable = false;
+    pipelineDesc.depthStencilState.depthWriteEnable = false;
+    pipelineDesc.debugName = "MetalStripQuad";
+    scene.Pipeline = device.CreatePipeline(pipelineDesc);
+    return scene;
+}
+
+// Opens a pass that clears the target to red and binds the scene's pipeline, vertices and indices.
+void BeginStripQuadPass(CommandList& cl, const StripQuadScene& scene)
+{
+    RenderPassDesc pass{};
+    pass.colorTargets[0] = scene.Target;
+    pass.colorTargetCount = 1;
+    pass.clearColor[0] = true;
+    pass.clearColorValue[0].r = 1.0f;
+    pass.clearColorValue[0].a = 1.0f;
+    cl.BeginRenderPass(pass);
+    cl.SetPipeline(scene.Pipeline);
+    cl.SetViewport(0.0f, 0.0f, static_cast<float>(StripQuadScene::kDim), static_cast<float>(StripQuadScene::kDim));
+    cl.SetScissor(0, 0, StripQuadScene::kDim, StripQuadScene::kDim);
+    cl.SetVertexBuffer(scene.Positions, 0);
+    cl.SetIndexBuffer(scene.Indices, IndexType::Uint16);
+}
+
+void DestroyStripQuadScene(IDevice& device, const StripQuadScene& scene)
+{
+    device.DestroyPipeline(scene.Pipeline);
+    device.DestroyBuffer(scene.Readback);
+    device.DestroyBuffer(scene.Indices);
+    device.DestroyBuffer(scene.Positions);
+    device.DestroyTexture(scene.Target);
+}
+} // namespace
+
+// A draw reads what SetPipeline and SetIndexBuffer resolved. It looks up no pipeline and no index
+// buffer, so it takes no device lock.
+TEST(MetalCommandList, DrawsLookUpNoPipelineAndNoIndexBuffer)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const StripQuadScene scene = CreateStripQuadScene(*device);
+    ASSERT_TRUE(scene.Pipeline.IsValid());
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    const uint64_t beforeBinds = metal.DebugGetResourceLookupCount();
+    BeginStripQuadPass(*cl, scene);
+    const uint64_t beforeDraws = metal.DebugGetResourceLookupCount();
+    // The positive control: the pass and the binds look up their resources.
+    ASSERT_GT(beforeDraws, beforeBinds);
+    constexpr uint32_t kDraws = 8;
+    for (uint32_t draw = 0; draw < kDraws; ++draw)
+    {
+        cl->Draw(4);
+        cl->DrawIndexed(4, 1);
+    }
+    EXPECT_EQ(metal.DebugGetResourceLookupCount() - beforeDraws, 0u)
+        << kDraws << " Draw and " << kDraws << " DrawIndexed calls looked resources up again";
+    cl->EndRenderPass();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->WaitForIdle();
+
+    DestroyStripQuadScene(*device, scene);
+    device->Shutdown();
+}
+
+// A pipeline and an index buffer destroyed while a command list that set them still records: the
+// next draw uses what was set. Their Metal objects stay alive until the frame slot is recycled.
+TEST(MetalCommandList, ADrawAfterItsPipelineAndIndexBufferAreDestroyedDrawsWithWhatWasSet)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    StripQuadScene scene = CreateStripQuadScene(*device);
+    ASSERT_TRUE(scene.Pipeline.IsValid());
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    BeginStripQuadPass(*cl, scene);
+    device->DestroyPipeline(scene.Pipeline);
+    device->DestroyBuffer(scene.Indices);
+    scene.Pipeline = {};
+    scene.Indices = {};
+    cl->DrawIndexed(4, 1);
+    cl->EndRenderPass();
+    cl->CopyTextureToBuffer(scene.Target, scene.Readback, StripQuadScene::kDim, StripQuadScene::kDim);
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->WaitForIdle();
+
+    const uint8_t* mapped = static_cast<const uint8_t*>(device->MapBuffer(scene.Readback));
+    ASSERT_NE(mapped, nullptr);
+    uint32_t greenPixels = 0;
+    for (uint32_t pixel = 0; pixel < StripQuadScene::kDim * StripQuadScene::kDim; ++pixel)
+    {
+        const uint8_t* bgra = mapped + pixel * 4;
+        greenPixels += (bgra[1] == 255u && bgra[2] == 0u) ? 1u : 0u;
+    }
+    EXPECT_EQ(greenPixels, StripQuadScene::kDim * StripQuadScene::kDim)
+        << "no pixels: the draw was skipped; about half: it drew as a triangle list, not as the strip that was set";
+
+    DestroyStripQuadScene(*device, scene);
     device->Shutdown();
 }
 
@@ -1951,10 +2720,10 @@ void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
     pass.colorTargets[0] = rt;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 1.0f;
-    pass.clearColorValue[0][1] = 0.0f;
-    pass.clearColorValue[0][2] = 0.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 1.0f;
+    pass.clearColorValue[0].g = 0.0f;
+    pass.clearColorValue[0].b = 0.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     cl->BeginRenderPass(pass);
@@ -2159,6 +2928,104 @@ std::vector<uint32_t> CellRange(uint32_t first, uint32_t count)
 }
 
 } // namespace
+
+// An indirect-count draw reads the pipeline and the index buffer that SetPipeline and SetIndexBuffer
+// resolved. It looks up only its record buffer and its count buffer, once each.
+TEST(MetalCommandList, IndirectCountDrawsLookUpOnlyTheirRecordAndCountBuffers)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const StripQuadScene scene = CreateStripQuadScene(*device);
+    ASSERT_TRUE(scene.Pipeline.IsValid());
+    const DrawRecord record{4u, 1u, 0u, 0, 0u};
+    const uint32_t drawCount = 1u;
+    const BufferHandle recordBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &record, sizeof(record));
+    const BufferHandle countBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &drawCount, sizeof(drawCount));
+    ASSERT_TRUE(recordBuffer.IsValid());
+    ASSERT_TRUE(countBuffer.IsValid());
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    const uint64_t beforeBinds = metal.DebugGetResourceLookupCount();
+    BeginStripQuadPass(*cl, scene);
+    const uint64_t beforeDraws = metal.DebugGetResourceLookupCount();
+    // The positive control: the pass and the binds look up their resources.
+    ASSERT_GT(beforeDraws, beforeBinds);
+    constexpr uint32_t kDraws = 8;
+    for (uint32_t draw = 0; draw < kDraws; ++draw)
+    {
+        cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, 1, sizeof(DrawRecord));
+    }
+    EXPECT_EQ(metal.DebugGetResourceLookupCount() - beforeDraws, 2u * kDraws)
+        << kDraws << " DrawIndexedIndirectCount calls: 2 lookups a call (records, count) expected";
+    cl->EndRenderPass();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->WaitForIdle();
+
+    device->DestroyBuffer(countBuffer);
+    device->DestroyBuffer(recordBuffer);
+    DestroyStripQuadScene(*device, scene);
+    device->Shutdown();
+}
+
+// A pipeline and an index buffer destroyed while a command list that set them still records: the
+// next indirect-count draw uses what was set, as a plain draw does.
+TEST(MetalCommandList, AnIndirectCountDrawAfterItsPipelineAndIndexBufferAreDestroyedDrawsWithWhatWasSet)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    StripQuadScene scene = CreateStripQuadScene(*device);
+    ASSERT_TRUE(scene.Pipeline.IsValid());
+    const DrawRecord record{4u, 1u, 0u, 0, 0u};
+    const uint32_t drawCount = 1u;
+    const BufferHandle recordBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &record, sizeof(record));
+    const BufferHandle countBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &drawCount, sizeof(drawCount));
+    ASSERT_TRUE(recordBuffer.IsValid());
+    ASSERT_TRUE(countBuffer.IsValid());
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    BeginStripQuadPass(*cl, scene);
+    device->DestroyPipeline(scene.Pipeline);
+    device->DestroyBuffer(scene.Indices);
+    scene.Pipeline = {};
+    scene.Indices = {};
+    cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, 1, sizeof(DrawRecord));
+    cl->EndRenderPass();
+    cl->CopyTextureToBuffer(scene.Target, scene.Readback, StripQuadScene::kDim, StripQuadScene::kDim);
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->WaitForIdle();
+
+    const uint8_t* mapped = static_cast<const uint8_t*>(device->MapBuffer(scene.Readback));
+    ASSERT_NE(mapped, nullptr);
+    uint32_t greenPixels = 0;
+    for (uint32_t pixel = 0; pixel < StripQuadScene::kDim * StripQuadScene::kDim; ++pixel)
+    {
+        const uint8_t* bgra = mapped + pixel * 4;
+        greenPixels += (bgra[1] == 255u && bgra[2] == 0u) ? 1u : 0u;
+    }
+    device->UnmapBuffer(scene.Readback);
+    EXPECT_EQ(greenPixels, StripQuadScene::kDim * StripQuadScene::kDim)
+        << "no pixels: the draw was skipped; about half: it drew as a triangle list, not as the strip that was set";
+
+    device->DestroyBuffer(countBuffer);
+    device->DestroyBuffer(recordBuffer);
+    DestroyStripQuadScene(*device, scene);
+    device->Shutdown();
+}
 
 // The GPU-written count decides how many records a DrawIndexedIndirectCount
 // draws: every record in the buffer is a valid, visible draw, so drawing more
@@ -2430,6 +3297,210 @@ TEST(MetalCommandList, DrawIndexedIndirectCountDrawsEachCountedRecordOnceAcrossL
     device->DestroyBuffer(countBuffer);
     device->DestroyBuffer(indexBuffer);
     device->DestroyBuffer(recordBuffer);
+    device->Shutdown();
+}
+
+namespace
+{
+
+// What one frame of indirect-count draws showed while the arena pages were
+// limited: the draws per cell, the device's skipped-draw count delta and the
+// log lines of the frame.
+struct LimitedPagesFrame
+{
+    std::vector<uint32_t> CellDrawCounts;
+    uint64_t SkippedDraws = 0;
+    size_t AllocationErrors = 0;
+    std::vector<std::string> SkipWarnings;
+};
+
+// One render pass of `drawCount` DrawIndexedIndirectCount calls, each over the same `maxDrawCount` records
+// with a GPU count of `count`. Record i lights cell i % kCellCount. The frame ends with FinalizeFrame, so the
+// device's frame report runs inside the log capture.
+LimitedPagesFrame DrawFrameWithPageLimits(IDevice& device, const MetalIndirectCountResources::PageLimits& limits,
+                                          uint32_t drawCount, uint32_t maxDrawCount, uint32_t count)
+{
+    LimitedPagesFrame frame;
+    std::vector<DrawRecord> records(maxDrawCount);
+    for (uint32_t i = 0; i < maxDrawCount; ++i)
+    {
+        records[i] = DrawRecord{kQuadIndexCount, 1u, 0u, static_cast<int32_t>(kQuadVertexCount * (i % kCellCount)), 0u};
+    }
+    const uint16_t quadIndices[kQuadIndexCount] = {0, 1, 2, 1, 3, 2};
+    const BufferHandle recordBuffer = CreateBufferWithData(
+        device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), records.data(),
+        records.size() * sizeof(DrawRecord));
+    const BufferHandle indexBuffer =
+        CreateBufferWithData(device, static_cast<uint32_t>(BufferUsage::Index), quadIndices, sizeof(quadIndices));
+    const BufferHandle countBuffer = CreateBufferWithData(
+        device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &count, sizeof(count));
+    const PipelineHandle pipeline = CreateCellQuadPipeline(device, TextureFormat::R16_FLOAT, /*additive=*/true);
+    const TextureHandle target = CreateCellTarget(device, TextureFormat::R16_FLOAT);
+    const BufferHandle readback = CreateCellReadback(device, /*bytesPerPixel=*/2);
+    if (!recordBuffer.IsValid() || !indexBuffer.IsValid() || !countBuffer.IsValid() || !pipeline.IsValid() ||
+        !target.IsValid() || !readback.IsValid())
+    {
+        ADD_FAILURE() << "test resources were not created";
+        return frame;
+    }
+
+    MetalIndirectCountResources& resources = *static_cast<MetalDevice&>(device).GetIndirectCountResources();
+    resources.SetPageLimitsForTests(limits);
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Warning);
+        const uint64_t skippedBefore = device.GetSkippedIndirectDrawCount();
+        EXPECT_TRUE(device.BeginFrame());
+        auto cl = device.CreateCommandList(IDevice::QueueType::Graphics);
+        cl->Begin();
+        BeginCellPass(*cl, target, pipeline, indexBuffer, IndexType::Uint16);
+        for (uint32_t draw = 0; draw < drawCount; ++draw)
+        {
+            cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, maxDrawCount, sizeof(DrawRecord), 0, 0);
+        }
+        cl->EndRenderPass();
+        cl->CopyTextureToBuffer(target, readback, kCellTargetDim, kCellTargetDim);
+        cl->End();
+        device.ExecuteCommandLists({cl.get()});
+        device.WaitForIdle();
+        device.FinalizeFrame();
+        Logger::Log::Flush();
+        frame.SkippedDraws = device.GetSkippedIndirectDrawCount() - skippedBefore;
+    }
+    resources.SetPageLimitsForTests({});
+    for (const std::string& line : lines)
+    {
+        if (line.find("allocation failed") != std::string::npos)
+        {
+            ++frame.AllocationErrors;
+        }
+        if (line.find("indirect-count draws were skipped") != std::string::npos)
+        {
+            frame.SkipWarnings.push_back(line);
+        }
+    }
+    frame.CellDrawCounts = ReadCellDrawCounts(device, readback);
+
+    device.DestroyBuffer(readback);
+    device.DestroyTexture(target);
+    device.DestroyBuffer(countBuffer);
+    device.DestroyBuffer(indexBuffer);
+    device.DestroyBuffer(recordBuffer);
+    return frame;
+}
+
+// Draws per cell when the first `drawn` records of the cell pattern are drawn.
+std::vector<uint32_t> CellDrawCountsOfFirstRecords(uint32_t drawn)
+{
+    std::vector<uint32_t> counts(kCellCount);
+    for (uint32_t cell = 0; cell < kCellCount; ++cell)
+    {
+        counts[cell] = drawn / kCellCount + (cell < drawn % kCellCount ? 1u : 0u);
+    }
+    return counts;
+}
+
+bool WarningNames(const std::vector<std::string>& warnings, uint64_t draws, uint64_t recordSlots)
+{
+    return warnings.size() == 1 &&
+           warnings[0].find(std::to_string(draws) + " indirect-count draws") != std::string::npos &&
+           warnings[0].find(std::to_string(recordSlots) + " record slots") != std::string::npos;
+}
+
+} // namespace
+
+// Metal refuses a second command page while a draw of 5000 records is encoded: the first page's 2040 records
+// still draw, the rest of that draw and the whole next draw are skipped and counted, and the refusal is not
+// tried again in the pass. A later frame with memory draws everything.
+TEST(MetalCommandList, DrawIndexedIndirectCountCountsDrawsSkippedWhenACommandPageIsRefused)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr uint32_t kMaxDrawCount = 5000;
+    constexpr uint32_t kCount = 4500;
+    constexpr uint32_t kCommandPageCapacity = 2040;
+
+    const LimitedPagesFrame refused =
+        DrawFrameWithPageLimits(*device, {.CommandPages = 1}, /*drawCount=*/2, kMaxDrawCount, kCount);
+    EXPECT_EQ(refused.CellDrawCounts, CellDrawCountsOfFirstRecords(kCommandPageCapacity));
+    EXPECT_EQ(refused.SkippedDraws, 2u);
+    EXPECT_EQ(refused.AllocationErrors, 1u) << "the refused page is tried once in the pass";
+    EXPECT_TRUE(WarningNames(refused.SkipWarnings, 2, (kMaxDrawCount - kCommandPageCapacity) + kMaxDrawCount))
+        << refused.SkipWarnings.size() << " warnings: " << (refused.SkipWarnings.empty() ? "" : refused.SkipWarnings[0]);
+
+    const LimitedPagesFrame next = DrawFrameWithPageLimits(*device, {}, /*drawCount=*/1, kMaxDrawCount, kCount);
+    EXPECT_EQ(next.CellDrawCounts, CellDrawCountsOfFirstRecords(kCount));
+    EXPECT_EQ(next.SkippedDraws, 0u);
+    EXPECT_EQ(next.AllocationErrors, 0u);
+    EXPECT_TRUE(next.SkipWarnings.empty());
+    device->Shutdown();
+}
+
+// Metal refuses the upload page for the pass's segment table when the pass closes: no draw of the pass runs,
+// and every one is counted. The execution ranges of 800 one-record draws take 12800 bytes of the first 64 KiB
+// upload page, so the 57600-byte table needs a second page.
+TEST(MetalCommandList, DrawIndexedIndirectCountCountsThePassWhenItsSegmentTableIsRefused)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr uint32_t kDrawCount = 800;
+
+    const LimitedPagesFrame refused =
+        DrawFrameWithPageLimits(*device, {.UploadPages = 1}, kDrawCount, /*maxDrawCount=*/1, /*count=*/1);
+    EXPECT_EQ(refused.CellDrawCounts, std::vector<uint32_t>(kCellCount, 0u));
+    EXPECT_EQ(refused.SkippedDraws, kDrawCount);
+    EXPECT_EQ(refused.AllocationErrors, 1u);
+    EXPECT_TRUE(WarningNames(refused.SkipWarnings, kDrawCount, kDrawCount))
+        << refused.SkipWarnings.size() << " warnings: " << (refused.SkipWarnings.empty() ? "" : refused.SkipWarnings[0]);
+    device->Shutdown();
+}
+
+// Metal refuses the first upload page, so the pass gets no translation: every
+// draw of the pass is skipped whole and counted.
+TEST(MetalCommandList, DrawIndexedIndirectCountCountsThePassWhenItsTranslationIsRefused)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr uint32_t kMaxDrawCount = 5000;
+
+    const LimitedPagesFrame refused =
+        DrawFrameWithPageLimits(*device, {.UploadPages = 0}, /*drawCount=*/2, kMaxDrawCount, /*count=*/4500);
+    EXPECT_EQ(refused.CellDrawCounts, std::vector<uint32_t>(kCellCount, 0u));
+    EXPECT_EQ(refused.SkippedDraws, 2u);
+    EXPECT_EQ(refused.AllocationErrors, 1u);
+    EXPECT_TRUE(WarningNames(refused.SkipWarnings, 2, 2 * kMaxDrawCount))
+        << refused.SkipWarnings.size() << " warnings: " << (refused.SkipWarnings.empty() ? "" : refused.SkipWarnings[0]);
+    device->Shutdown();
+}
+
+// Metal refuses a second upload page while the pass encodes execution ranges: 4094 ranges of one-record draws
+// fill the first 64 KiB page. The draw with no range and each later draw are skipped and counted, with no new
+// page tried. The segment table is then refused too, so the whole pass is counted.
+TEST(MetalCommandList, DrawIndexedIndirectCountCountsDrawsSkippedWhenAnExecutionRangeIsRefused)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    constexpr uint32_t kDrawCount = 4200;
+
+    const LimitedPagesFrame refused =
+        DrawFrameWithPageLimits(*device, {.UploadPages = 1}, kDrawCount, /*maxDrawCount=*/1, /*count=*/1);
+    EXPECT_EQ(refused.CellDrawCounts, std::vector<uint32_t>(kCellCount, 0u));
+    EXPECT_EQ(refused.SkippedDraws, kDrawCount);
+    EXPECT_EQ(refused.AllocationErrors, 1u) << "the refused page is tried once in the pass";
+    EXPECT_TRUE(WarningNames(refused.SkipWarnings, kDrawCount, kDrawCount))
+        << refused.SkipWarnings.size() << " warnings: " << (refused.SkipWarnings.empty() ? "" : refused.SkipWarnings[0]);
     device->Shutdown();
 }
 
@@ -2942,6 +4013,25 @@ void main()
     device->Shutdown();
 }
 
+namespace
+{
+// Waits until `jobCount` jobs have started. Then asks `device` for the pipeline of each kernel in `ids`, in order
+// from index `first`, and after the last kernel from index 0. Writes each pipeline to the same index of `handles`.
+void CreateEveryKernel(IDevice& device, std::span<const ComputePipelineId> ids, std::span<PipelineHandle> handles,
+                       std::atomic<uint32_t>& started, uint32_t jobCount, uint32_t first)
+{
+    started.fetch_add(1);
+    while (started.load() < jobCount)
+    {
+    }
+    for (size_t step = 0; step < ids.size(); ++step)
+    {
+        const size_t kernel = (first + step) % ids.size();
+        handles[kernel] = device.GetOrCreateComputePipeline(ids[kernel]);
+    }
+}
+} // namespace
+
 // The CBT kernel set's shape on Metal: 23 compute pipelines specialised from one
 // program, asked for from four threads at once (the device's build workers and a
 // synchronous caller). Every thread gets the same pipeline for a kernel, so each
@@ -2979,57 +4069,50 @@ void main()
 
     constexpr uint32_t kKernels = 23;
     constexpr uint32_t kThreads = 4;
+    constexpr uint32_t kStartStep = 6;
     std::array<ComputePipelineId, kKernels> ids{};
-    for (uint32_t i = 0; i < kKernels; ++i)
+    for (uint32_t kernel = 0; kernel < kKernels; ++kernel)
     {
-        ComputePipelineDesc cd{};
-        cd.DebugName = "ConcurrentKernel" + std::to_string(i);
-        cd.ComputeShader = blob;
+        ComputePipelineDesc desc{};
+        desc.DebugName = "ConcurrentKernel" + std::to_string(kernel);
+        desc.ComputeShader = blob;
         SpecializationConstants spec;
-        spec.AddConstant(0u, i, "KERNEL");
-        cd.Specialization = std::move(spec);
-        cd.DescriptorSetLayouts = {layoutId};
-        ids[i] = device->InternComputePipeline(cd);
-        ASSERT_TRUE(ids[i].IsValid());
+        spec.AddConstant(0u, kernel);
+        desc.Specialization = std::move(spec);
+        desc.DescriptorSetLayouts = {layoutId};
+        ids[kernel] = device->InternComputePipeline(desc);
+        ASSERT_TRUE(ids[kernel].IsValid());
     }
 
     std::array<std::array<PipelineHandle, kKernels>, kThreads> handles{};
     std::atomic<uint32_t> ready{0};
-    std::vector<std::thread> threads;
-    for (uint32_t t = 0; t < kThreads; ++t)
+    // Each job spins until all kThreads jobs start, so the pool has one worker for each job.
+    JobSystem::WorkStealingThreadPool pool(kThreads);
+    JobSystem::JobCounter created;
+    for (uint32_t job = 0; job < kThreads; ++job)
     {
-        threads.emplace_back(
-            [&, t]
-            {
-                ready.fetch_add(1);
-                while (ready.load() < kThreads)
-                {
-                }
-                // Each thread walks the kernels from a different start, so every
-                // kernel is contended at some point.
-                for (uint32_t n = 0; n < kKernels; ++n)
-                {
-                    const uint32_t i = (n + t * 6u) % kKernels;
-                    handles[t][i] = device->GetOrCreateComputePipeline(ids[i]);
-                }
-            });
+        // Each job walks the kernels from a different start, so two jobs can ask for
+        // the same kernel at the same time.
+        const uint32_t first = job * kStartStep;
+        std::span<PipelineHandle> jobHandles = handles[job];
+        pool.Run([&device, &ids, &ready, jobHandles, first]
+                 { CreateEveryKernel(*device, ids, jobHandles, ready, kThreads, first); },
+                 created);
     }
-    for (std::thread& thread : threads)
-    {
-        thread.join();
-    }
+    pool.Wait(created);
 
-    for (uint32_t i = 0; i < kKernels; ++i)
+    for (uint32_t kernel = 0; kernel < kKernels; ++kernel)
     {
-        ASSERT_TRUE(handles[0][i].IsValid()) << "kernel " << i;
-        for (uint32_t t = 1; t < kThreads; ++t)
+        ASSERT_TRUE(handles[0][kernel].IsValid()) << "kernel " << kernel;
+        for (uint32_t job = 1; job < kThreads; ++job)
         {
-            EXPECT_EQ(handles[t][i], handles[0][i]) << "kernel " << i << " was created twice";
+            EXPECT_EQ(handles[job][kernel], handles[0][kernel]) << "kernel " << kernel << " was created twice";
         }
-        EXPECT_EQ(device->TryGetWarmComputePipeline(ids[i]), handles[0][i]);
-        for (uint32_t j = 0; j < i; ++j)
+        EXPECT_EQ(device->TryGetWarmComputePipeline(ids[kernel]), handles[0][kernel]);
+        for (uint32_t earlier = 0; earlier < kernel; ++earlier)
         {
-            EXPECT_NE(handles[0][i], handles[0][j]) << "kernels " << i << " and " << j << " share a pipeline";
+            EXPECT_NE(handles[0][kernel], handles[0][earlier])
+                << "kernels " << kernel << " and " << earlier << " share a pipeline";
         }
     }
     device->Shutdown();
@@ -3581,6 +4664,562 @@ TEST(MetalDescriptorSets, EncoderDeclaresAResidentOnlyWhenItIsNewOrItsUsageGrows
     device->Shutdown();
 }
 
+// A render pass that draws into one layer of an array texture takes a view of that layer. The texture keeps
+// the view: a second pass on the same layer makes no new view, and a pass on another layer makes one.
+TEST(MetalRenderPasses, AnAttachmentViewIsMadeOncePerTextureAndRange)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    TextureDesc layeredDesc{};
+    layeredDesc.width = 16;
+    layeredDesc.height = 16;
+    layeredDesc.arrayLayers = 2;
+    layeredDesc.format = static_cast<uint32_t>(TextureFormat::BGRA8_UNORM);
+    layeredDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget);
+    TextureHandle layered = device->CreateTexture(layeredDesc);
+    ASSERT_TRUE(layered.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    RenderPassDesc pass{};
+    pass.colorTargets[0] = layered;
+    pass.colorTargetCount = 1;
+    pass.clearColor[0] = true;
+    pass.depthTarget = INVALID_TEXTURE_HANDLE;
+    pass.clearDepth = false;
+    pass.useColorView[0] = true;
+    pass.colorViewDesc[0].layerCount = 1;
+    const uint64_t before = metal.DebugGetAttachmentViewCreateCount();
+    constexpr uint32_t kLayerOrder[] = {1, 1, 0};
+    for (uint32_t layer : kLayerOrder)
+    {
+        pass.colorViewDesc[0].baseLayer = layer;
+        cl->BeginRenderPass(pass);
+        cl->EndRenderPass();
+    }
+    const uint64_t made = metal.DebugGetAttachmentViewCreateCount() - before;
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    EXPECT_EQ(made, 2u) << "a pass made a new view of a layer that already had one";
+    device->DestroyTexture(layered);
+    device->Shutdown();
+}
+
+// DestroyTexture gives the kept views to the deferred release: a frame in flight can still use a view, so the
+// view stays alive after DestroyTexture, and the device releases it when it drains its releases.
+TEST(MetalRenderPasses, DestroyTextureReleasesItsAttachmentViewsDeferred)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    TextureDesc layeredDesc{};
+    layeredDesc.width = 16;
+    layeredDesc.height = 16;
+    layeredDesc.arrayLayers = 2;
+    layeredDesc.format = static_cast<uint32_t>(TextureFormat::BGRA8_UNORM);
+    layeredDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget);
+    TextureHandle layered = device->CreateTexture(layeredDesc);
+    ASSERT_TRUE(layered.IsValid());
+    MTL::Texture* view = metal.GetOrCreateAttachmentView(layered, metal.GetMetalTexture(layered)->texture->pixelFormat(),
+                                                         MTL::TextureType2D, NS::Range(0, 1), NS::Range(1, 1));
+    ASSERT_NE(view, nullptr);
+    // The test's own reference keeps the view readable after the device releases its reference.
+    view->retain();
+    const NS::UInteger kept = view->retainCount();
+    device->DestroyTexture(layered);
+    const NS::UInteger afterDestroy = view->retainCount();
+    device->Shutdown();
+    const NS::UInteger afterDrain = view->retainCount();
+    view->release();
+
+    EXPECT_EQ(afterDestroy, kept) << "DestroyTexture released a view that a frame in flight can still use";
+    EXPECT_EQ(afterDrain + 1, kept) << "the device did not release the view of the destroyed texture";
+}
+
+namespace
+{
+// A compute pipeline over `layout` whose shader reads `pushConstantSize` bytes of push constants.
+PipelineHandle CreatePushConstantComputePipeline(IDevice& device, const DescriptorSetLayoutDesc& layout,
+                                                 const char* glsl, const char* name, uint32_t pushConstantSize)
+{
+    PipelineDesc desc{};
+    desc.type = PipelineType::Compute;
+    desc.computeShader = CompileGlsl(glsl, shaderc_compute_shader, name);
+    if (desc.computeShader.empty())
+    {
+        return {};
+    }
+    desc.descriptorSetLayouts = {layout};
+    desc.pushConstantSize = pushConstantSize;
+    desc.pushConstantStagesMask = kShaderStageCompute;
+    desc.debugName = name;
+    return device.CreatePipeline(desc);
+}
+
+// Over MakeUniformStorageLayout: copies the value at the address in the push constants to binding 1.
+const char* const kReadThroughAddress = R"(
+#version 450
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SourceRef { uint value; };
+layout(set = 0, binding = 1, std430) buffer Out { uint values[]; } uOut;
+layout(push_constant) uniform Push { SourceRef source; } uPush;
+void main()
+{
+    uOut.values[0] = uPush.source.value;
+}
+)";
+} // namespace
+
+#if GE_DEBUG_INSTRUMENTATION
+// A pass binds one set before each of its draws. The encoder walks the residents of the set at the
+// first bind only: the binds after it find the same table with the same residents.
+TEST(MetalDescriptorSets, RebindingAnUnchangedSetOnOneEncoderWalksItsResidentsOnce)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle pipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle storage = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    ASSERT_TRUE(uniform.IsValid() && storage.IsValid());
+    DescriptorSetHandle set = CreateUniformStorageSet(*device, layout, uniform, storage);
+    ASSERT_TRUE(set.IsValid());
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    const auto& metalList = static_cast<const MetalCommandList&>(*cl);
+    cl->Begin();
+    cl->SetPipeline(pipeline);
+    constexpr uint64_t kBinds = 8;
+    constexpr uint64_t kResidents = 2;
+    const uint64_t before = metalList.DebugGetResidentLookupCount();
+    for (uint64_t i = 0; i < kBinds; ++i)
+    {
+        cl->BindDescriptorSet(0, set, pipeline);
+    }
+    const uint64_t lookups = metalList.DebugGetResidentLookupCount() - before;
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    EXPECT_EQ(lookups, kResidents);
+
+    device->DestroyDescriptorSet(set);
+    device->DestroyBuffer(storage);
+    device->DestroyBuffer(uniform);
+    device->Shutdown();
+}
+
+// Each render-graph pass that dispatches gets its own compute encoder. Only an encoder that can write a
+// device-address buffer updates the GPU-driven fence, and an encoder waits on it only after an update.
+TEST(MetalGpuDrivenFence, OnlyThePassThatBindsADeviceAddressBufferUpdatesTheFence)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    if (!static_cast<MetalDevice&>(*device).UsesResidencySet())
+    {
+        GTEST_SKIP() << "the device declares device-address buffers per encoder, so it uses no fence";
+    }
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle pipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle plain = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    BufferHandle addressed =
+        CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::ShaderDeviceAddress));
+    ASSERT_TRUE(uniform.IsValid() && plain.IsValid() && addressed.IsValid());
+    DescriptorSetHandle plainSet = CreateUniformStorageSet(*device, layout, uniform, plain);
+    DescriptorSetHandle addressedSet = CreateUniformStorageSet(*device, layout, uniform, addressed);
+    ASSERT_TRUE(plainSet.IsValid() && addressedSet.IsValid());
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    const auto& metalList = static_cast<const MetalCommandList&>(*cl);
+    cl->Begin();
+    constexpr uint32_t kPasses = 4;
+    constexpr uint32_t kAddressedPass = 2;
+    for (uint32_t pass = 0; pass < kPasses; ++pass)
+    {
+        cl->BeginEvent("Pass");
+        cl->SetPipeline(pipeline);
+        cl->BindDescriptorSet(0, pass == kAddressedPass ? addressedSet : plainSet, pipeline);
+        cl->Dispatch(1, 1, 1);
+        cl->EndEvent();
+    }
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    EXPECT_EQ(metalList.DebugGetGpuDrivenFenceUpdateCount(), 1u);
+    EXPECT_EQ(metalList.DebugGetComputeGpuDrivenFenceWaitCount(), 1u) << "only the pass after the update waits";
+
+    device->DestroyDescriptorSet(addressedSet);
+    device->DestroyDescriptorSet(plainSet);
+    device->DestroyBuffer(addressed);
+    device->DestroyBuffer(plain);
+    device->DestroyBuffer(uniform);
+    device->Shutdown();
+}
+
+// A pass whose shader reaches memory through an address can store through it, so it updates the fence although
+// its set binds no device-address buffer. The plain pass after it waits.
+TEST(MetalGpuDrivenFence, APassWhoseShaderUsesDeviceAddressesUpdatesTheFence)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    if (!static_cast<MetalDevice&>(*device).UsesResidencySet())
+    {
+        GTEST_SKIP() << "the device declares device-address buffers per encoder, so it uses no fence";
+    }
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle plainPipeline = CreateUniformStoragePipeline(*device, layout);
+    PipelineHandle pointerPipeline = CreatePushConstantComputePipeline(*device, layout, kReadThroughAddress,
+                                                                       "read-through-address.comp", sizeof(uint64_t));
+    ASSERT_TRUE(plainPipeline.IsValid() && pointerPipeline.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle plain = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    BufferHandle addressed =
+        CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::ShaderDeviceAddress));
+    ASSERT_TRUE(uniform.IsValid() && plain.IsValid() && addressed.IsValid());
+    DescriptorSetHandle plainSet = CreateUniformStorageSet(*device, layout, uniform, plain);
+    ASSERT_TRUE(plainSet.IsValid());
+    const uint64_t address = device->GetBufferDeviceAddress(addressed);
+    ASSERT_NE(address, 0u);
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    const auto& metalList = static_cast<const MetalCommandList&>(*cl);
+    cl->Begin();
+    cl->BeginEvent("Pointer");
+    cl->SetPipeline(pointerPipeline);
+    cl->BindDescriptorSet(0, plainSet, pointerPipeline);
+    cl->SetConstants(0, sizeof(address), &address);
+    cl->Dispatch(1, 1, 1);
+    cl->EndEvent();
+    cl->BeginEvent("Plain");
+    cl->SetPipeline(plainPipeline);
+    cl->BindDescriptorSet(0, plainSet, plainPipeline);
+    cl->Dispatch(1, 1, 1);
+    cl->EndEvent();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    EXPECT_EQ(metalList.DebugGetGpuDrivenFenceUpdateCount(), 1u) << "the pass that uses device addresses updates";
+    EXPECT_EQ(metalList.DebugGetComputeGpuDrivenFenceWaitCount(), 1u) << "the plain pass after it waits";
+
+    device->DestroyDescriptorSet(plainSet);
+    device->DestroyBuffer(addressed);
+    device->DestroyBuffer(plain);
+    device->DestroyBuffer(uniform);
+    device->Shutdown();
+}
+
+// A fill with a value that is not one repeated byte runs a compute kernel. Into a device-address buffer it
+// updates the fence, and the plain pass after it waits.
+TEST(MetalGpuDrivenFence, AComputeFillOfADeviceAddressBufferUpdatesTheFence)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    if (!static_cast<MetalDevice&>(*device).UsesResidencySet())
+    {
+        GTEST_SKIP() << "the device declares device-address buffers per encoder, so it uses no fence";
+    }
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle plainPipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(plainPipeline.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle plain = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    const BufferUsage addressedUsage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst;
+    BufferHandle addressed = CreateBindingBuffer(*device, static_cast<uint32_t>(addressedUsage));
+    ASSERT_TRUE(uniform.IsValid() && plain.IsValid() && addressed.IsValid());
+    DescriptorSetHandle plainSet = CreateUniformStorageSet(*device, layout, uniform, plain);
+    ASSERT_TRUE(plainSet.IsValid());
+
+    constexpr uint32_t kValue = 0xDEADBEEFu;
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    const auto& metalList = static_cast<const MetalCommandList&>(*cl);
+    cl->Begin();
+    cl->FillBuffer(addressed, 0, kBindingBufferSize, kValue);
+    cl->BeginEvent("Plain");
+    cl->SetPipeline(plainPipeline);
+    cl->BindDescriptorSet(0, plainSet, plainPipeline);
+    cl->Dispatch(1, 1, 1);
+    cl->EndEvent();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    EXPECT_EQ(metalList.DebugGetGpuDrivenFenceUpdateCount(), 1u) << "the fill kernel's encoder updates";
+    EXPECT_EQ(metalList.DebugGetComputeGpuDrivenFenceWaitCount(), 1u) << "the plain pass after it waits";
+
+    device->DestroyDescriptorSet(plainSet);
+    device->DestroyBuffer(addressed);
+    device->DestroyBuffer(plain);
+    device->DestroyBuffer(uniform);
+    device->Shutdown();
+}
+#endif
+
+// A pass writes a device-address buffer through a storage binding. Two passes that touch no such buffer
+// follow, then a pass reads the buffer through its address, which Metal does not track. The read must see the write.
+TEST(MetalGpuDrivenFence, AReadThroughAnAddressSeesAWriteThroughABindingTwoPassesEarlier)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle plainPipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(plainPipeline.IsValid());
+
+    // The store depends on the spin (through a zero mask), so the compiler keeps the loop before it.
+    static const char* kWriteThroughBinding = R"(
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 1, std430) buffer Out { uint values[]; } uOut;
+layout(push_constant) uniform Push { uint spinIterations; uint value; uint zero; } uPush;
+void main()
+{
+    uint state = 1u;
+    for (uint i = 0u; i < uPush.spinIterations; ++i)
+    {
+        state = state * 1664525u + 1013904223u;
+    }
+    uOut.values[0] = uPush.value + (state & uPush.zero);
+}
+)";
+    struct WriterConstants
+    {
+        uint32_t SpinIterations = 2'000'000;
+        uint32_t Value = 0;
+        uint32_t Zero = 0;
+    };
+    PipelineHandle writer = CreatePushConstantComputePipeline(*device, layout, kWriteThroughBinding,
+                                                              "write-through-binding.comp", sizeof(WriterConstants));
+    PipelineHandle reader = CreatePushConstantComputePipeline(*device, layout, kReadThroughAddress,
+                                                              "read-through-address.comp", sizeof(uint64_t));
+    ASSERT_TRUE(writer.IsValid() && reader.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle plain = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    BufferHandle result = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    BufferHandle addressed =
+        CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::ShaderDeviceAddress));
+    ASSERT_TRUE(uniform.IsValid() && plain.IsValid() && result.IsValid() && addressed.IsValid());
+    DescriptorSetHandle plainSet = CreateUniformStorageSet(*device, layout, uniform, plain);
+    DescriptorSetHandle resultSet = CreateUniformStorageSet(*device, layout, uniform, result);
+    DescriptorSetHandle addressedSet = CreateUniformStorageSet(*device, layout, uniform, addressed);
+    ASSERT_TRUE(plainSet.IsValid() && resultSet.IsValid() && addressedSet.IsValid());
+    const uint64_t address = device->GetBufferDeviceAddress(addressed);
+    ASSERT_NE(address, 0u);
+
+    WriterConstants constants{};
+    constants.Value = 0x5EEDu;
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    cl->BeginEvent("Write");
+    cl->SetPipeline(writer);
+    cl->BindDescriptorSet(0, addressedSet, writer);
+    cl->SetConstants(0, sizeof(constants), &constants);
+    cl->Dispatch(1, 1, 1);
+    cl->EndEvent();
+    for (const char* name : {"PlainA", "PlainB"})
+    {
+        cl->BeginEvent(name);
+        cl->SetPipeline(plainPipeline);
+        cl->BindDescriptorSet(0, plainSet, plainPipeline);
+        cl->Dispatch(1, 1, 1);
+        cl->EndEvent();
+    }
+    cl->BeginEvent("Read");
+    cl->SetPipeline(reader);
+    cl->BindDescriptorSet(0, resultSet, reader);
+    cl->SetConstants(0, sizeof(address), &address);
+    cl->Dispatch(1, 1, 1);
+    cl->EndEvent();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    const uint32_t* mapped = static_cast<const uint32_t*>(device->MapBuffer(result));
+    ASSERT_NE(mapped, nullptr);
+    EXPECT_EQ(mapped[0], constants.Value);
+    device->UnmapBuffer(result);
+
+    device->DestroyDescriptorSet(addressedSet);
+    device->DestroyDescriptorSet(resultSet);
+    device->DestroyDescriptorSet(plainSet);
+    device->DestroyBuffer(addressed);
+    device->DestroyBuffer(result);
+    device->DestroyBuffer(plain);
+    device->DestroyBuffer(uniform);
+    device->Shutdown();
+}
+
+// An update writes the table in place, so the set keeps its buffer and offset. A bind after the
+// update on the same encoder must still declare the resource that the update added.
+TEST(MetalDescriptorSets, ASetUpdatedBetweenTwoBindsOnOneEncoderDeclaresItsNewResource)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metalDevice = static_cast<MetalDevice&>(*device);
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle pipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(pipeline.IsValid());
+
+    ASSERT_TRUE(device->BeginFrame());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle storage = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    BufferHandle added = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    ASSERT_TRUE(uniform.IsValid() && storage.IsValid() && added.IsValid());
+    DescriptorSetHandle set = CreateUniformStorageSet(*device, layout, uniform, storage);
+    ASSERT_TRUE(set.IsValid());
+
+    ComputeResidencyRecorder recorder(metalDevice.GetMTLDevice());
+    ASSERT_TRUE(recorder.IsArmed());
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    cl->SetPipeline(pipeline);
+    cl->BindDescriptorSet(0, set, pipeline);
+    device->UpdateStorageBufferBinding(set, 1, added, 0, kBindingBufferSize);
+    recorder.Clear();
+    cl->BindDescriptorSet(0, set, pipeline);
+    const std::vector<DeclaredResident> declared = recorder.Records();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    const std::vector<DeclaredResident> expected = {
+        {metalDevice.GetMetalBuffer(added)->buffer, MTL::ResourceUsageRead | MTL::ResourceUsageWrite},
+    };
+    EXPECT_EQ(declared, expected);
+
+    device->DestroyDescriptorSet(set);
+    device->DestroyBuffer(added);
+    device->DestroyBuffer(storage);
+    device->DestroyBuffer(uniform);
+    device->Shutdown();
+}
+
+// A recycled frame slot gives a new transient set the table of an old one: the same buffer and
+// offset, and storage with the same history of writes. An encoder that bound the old set must
+// still declare the new set's resources. The renderer does not reach this state today: the test pins the clock.
+TEST(MetalDescriptorSets, ATransientSetAtARecycledTableDeclaresItsOwnResources)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metalDevice = static_cast<MetalDevice&>(*device);
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle pipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(pipeline.IsValid());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle storage = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    BufferHandle other = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    ASSERT_TRUE(uniform.IsValid() && storage.IsValid() && other.IsValid());
+    DescriptorSetDesc setDesc{};
+    setDesc.layout = layout;
+    setDesc.transient = true;
+
+    ComputeResidencyRecorder recorder(metalDevice.GetMTLDevice());
+    ASSERT_TRUE(recorder.IsArmed());
+    ASSERT_TRUE(device->BeginFrame());
+    const DescriptorSetHandle first = device->CreateDescriptorSet(setDesc);
+    ASSERT_TRUE(first.IsValid());
+    device->UpdateBufferBinding(first, 0, uniform, 0, kBindingBufferSize);
+    device->UpdateStorageBufferBinding(first, 1, storage, 0, kBindingBufferSize);
+    const MetalDescriptorSet* firstTable = metalDevice.GetMetalDescriptorSet(first);
+    ASSERT_NE(firstTable, nullptr);
+    const MTL::Buffer* firstBuffer = firstTable->argumentBuffer;
+    const size_t firstOffset = firstTable->argumentOffset;
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    cl->SetPipeline(pipeline);
+    cl->BindDescriptorSet(0, first, pipeline);
+    device->FinalizeFrame();
+
+    // The list stays open while the frames go round, until a frame recycles the first set's slot.
+    DescriptorSetHandle second{};
+    for (uint32_t frame = 0; frame < device->GetFramesInFlight() && !second.IsValid(); ++frame)
+    {
+        ASSERT_TRUE(device->BeginFrame());
+        const DescriptorSetHandle candidate = device->CreateDescriptorSet(setDesc);
+        ASSERT_TRUE(candidate.IsValid());
+        const MetalDescriptorSet* table = metalDevice.GetMetalDescriptorSet(candidate);
+        ASSERT_NE(table, nullptr);
+        if (table->argumentBuffer == firstBuffer && table->argumentOffset == firstOffset)
+        {
+            second = candidate;
+            break;
+        }
+        device->FinalizeFrame();
+    }
+    ASSERT_TRUE(second.IsValid()) << "no frame gave a new set the first set's table";
+    device->UpdateBufferBinding(second, 0, uniform, 0, kBindingBufferSize);
+    device->UpdateStorageBufferBinding(second, 1, other, 0, kBindingBufferSize);
+    recorder.Clear();
+    cl->BindDescriptorSet(0, second, pipeline);
+    const std::vector<DeclaredResident> declared = recorder.Records();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    const std::vector<DeclaredResident> expected = {
+        {metalDevice.GetMetalBuffer(other)->buffer, MTL::ResourceUsageRead | MTL::ResourceUsageWrite},
+    };
+    EXPECT_EQ(declared, expected);
+
+    device->DestroyBuffer(other);
+    device->DestroyBuffer(storage);
+    device->DestroyBuffer(uniform);
+    device->Shutdown();
+}
+
 // The render-pass form of the test above: two draws in one pass, each with its
 // own transient set, colour their own half of the target.
 TEST(MetalDescriptorSets, TransientSetsInOneRenderPassReadTheirOwnTables)
@@ -3648,7 +5287,7 @@ void main()
     BufferHandle readback = device->CreateBuffer(readbackDesc);
     ASSERT_TRUE(readback.IsValid());
 
-    // Left half red, right half green.
+    // The data of each half's Tint uniform buffer (one vec4): the left half red, the right half green.
     const float kColors[2][4] = {{1.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}};
     std::vector<BufferHandle> tints;
     std::vector<DescriptorSetHandle> sets;
@@ -3960,8 +5599,8 @@ void main()
             probePass.resolveColorTargets[0] = resolves[k];
             probePass.colorTargetCount = 1;
             probePass.clearColor[0] = true;
-            probePass.clearColorValue[0][0] = probePass.clearColorValue[0][1] = probePass.clearColorValue[0][2] = 0.0f;
-            probePass.clearColorValue[0][3] = 0.0f;
+            probePass.clearColorValue[0].r = probePass.clearColorValue[0].g = probePass.clearColorValue[0].b = 0.0f;
+            probePass.clearColorValue[0].a = 0.0f;
             probePass.depthTarget = depth;
             probePass.clearDepth = false;
             probePass.depthLoadOp = RenderPassDesc::LoadOp::Load;
@@ -4278,6 +5917,20 @@ struct SpanResult
     uint64_t EndTicks = 0;
     bool Resolved = false;
 };
+
+// Reads the ticks of the two timestamps of `span` from `pool`, and the encoder that each timestamp samples.
+// `span.Resolved` is true only when the two timestamps are available.
+void ResolveSpan(IQueryPool& pool, SpanResult& span)
+{
+    QueryResult begin{};
+    QueryResult end{};
+    span.Resolved = pool.GetTimestampResult(span.BeginQuery, begin) && begin.Available &&
+                    pool.GetTimestampResult(span.EndQuery, end) && end.Available;
+    span.BeginTicks = begin.Value;
+    span.EndTicks = end.Value;
+    span.BeginUnit = pool.GetTimestampUnitId(span.BeginQuery);
+    span.EndUnit = pool.GetTimestampUnitId(span.EndQuery);
+}
 } // namespace
 
 TEST(MetalTimestampSpans, SpanSamplesItsOwnEncoderBoundaries)
@@ -4356,20 +6009,10 @@ TEST(MetalTimestampSpans, SpanSamplesItsOwnEncoderBoundaries)
     // The slot's work is complete, so collecting it resolves without stalling.
     pool->BeginFrame(slot);
 
-    auto resolve = [&](SpanResult& s)
-    {
-        QueryResult b{}, e{};
-        s.Resolved = pool->GetTimestampResult(s.BeginQuery, b) && b.Available &&
-                     pool->GetTimestampResult(s.EndQuery, e) && e.Available;
-        s.BeginTicks = b.Value;
-        s.EndTicks = e.Value;
-        s.BeginUnit = pool->GetTimestampUnitId(s.BeginQuery);
-        s.EndUnit = pool->GetTimestampUnitId(s.EndQuery);
-    };
-    resolve(copySpan);
-    resolve(drawSpan);
-    resolve(sharedA);
-    resolve(sharedB);
+    ResolveSpan(*pool, copySpan);
+    ResolveSpan(*pool, drawSpan);
+    ResolveSpan(*pool, sharedA);
+    ResolveSpan(*pool, sharedB);
 
     ASSERT_TRUE(copySpan.Resolved) << "timestamps were not written back";
     ASSERT_TRUE(drawSpan.Resolved);
@@ -4395,12 +6038,23 @@ TEST(MetalTimestampSpans, SpanSamplesItsOwnEncoderBoundaries)
     // the end boundary its end also reads.
     EXPECT_GT(sharedB.EndTicks - sharedB.BeginTicks, 0u);
 
-    // Monotonic within a span, and none of them spans the whole command buffer.
+    // Monotonic within a span. No check compares the ticks of two encoders: the copy and
+    // the render pass share no resource, so the GPU can run the render pass first.
     EXPECT_GE(copySpan.EndTicks, copySpan.BeginTicks);
     EXPECT_GE(drawSpan.EndTicks, drawSpan.BeginTicks);
-    const double commandBufferMs =
-        pool->TimestampToMs(std::max(drawSpan.EndTicks, sharedB.EndTicks) - copySpan.BeginTicks);
-    EXPECT_LE(pool->TimestampToMs(drawSpan.EndTicks - drawSpan.BeginTicks), commandBufferMs);
+
+    // The GPU profiler reads the work of a span through GetTimestampSpanTicks. The three encoder
+    // spans add up to the span of the whole command buffer, so each encoder is in one span only.
+    uint64_t copyTicks = 0;
+    uint64_t drawTicks = 0;
+    uint64_t sharedTicks = 0;
+    uint64_t commandBufferTicks = 0;
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(copySpan.BeginQuery, copySpan.EndQuery, copyTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(drawSpan.BeginQuery, drawSpan.EndQuery, drawTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(sharedA.BeginQuery, sharedA.EndQuery, sharedTicks));
+    ASSERT_TRUE(pool->GetTimestampSpanTicks(copySpan.BeginQuery, sharedB.EndQuery, commandBufferTicks));
+    EXPECT_EQ(commandBufferTicks, copyTicks + drawTicks + sharedTicks)
+        << "a span must be charged the work of its own encoder, not of the encoder next to it";
 
     device->DestroyTexture(rt);
     device->DestroyBuffer(src);
@@ -4667,6 +6321,214 @@ TEST(MetalTimestampSpans, RenderGraphFoldsOneEncoderSharedByTwoPassesIntoOneMeas
     device->Shutdown();
 }
 
+namespace
+{
+// Wraps setLabel: and popDebugGroup of the compute encoder class while it lives. Records each name (a label that is
+// not empty) that a compute encoder gets, and counts the debug groups that are popped on a compute encoder.
+class ComputeEncoderRecorder
+{
+  public:
+    explicit ComputeEncoderRecorder(MTL::Device* device)
+    {
+        NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+        MTL::CommandQueue* queue = device->newCommandQueue();
+        MTL::ComputeCommandEncoder* encoder = queue->commandBuffer()->computeCommandEncoder();
+        Class encoderClass = object_getClass(reinterpret_cast<id>(encoder));
+        m_LabelMethod = class_getInstanceMethod(encoderClass, sel_registerName("setLabel:"));
+        m_PopMethod = class_getInstanceMethod(encoderClass, sel_registerName("popDebugGroup"));
+        encoder->endEncoding();
+        queue->release();
+        pool->release();
+        if (m_LabelMethod != nullptr && m_PopMethod != nullptr)
+        {
+            s_Active = this;
+            m_OriginalLabel = method_setImplementation(m_LabelMethod, reinterpret_cast<IMP>(&RecordLabel));
+            m_OriginalPop = method_setImplementation(m_PopMethod, reinterpret_cast<IMP>(&RecordPop));
+        }
+    }
+
+    ~ComputeEncoderRecorder()
+    {
+        if (IsArmed())
+        {
+            method_setImplementation(m_LabelMethod, m_OriginalLabel);
+            method_setImplementation(m_PopMethod, m_OriginalPop);
+            s_Active = nullptr;
+        }
+    }
+
+    ComputeEncoderRecorder(const ComputeEncoderRecorder&) = delete;
+    ComputeEncoderRecorder& operator=(const ComputeEncoderRecorder&) = delete;
+
+    bool IsArmed() const { return s_Active == this; }
+    const std::vector<std::string>& Labels() const { return m_Labels; }
+    uint32_t Pops() const { return m_Pops; }
+    void Clear()
+    {
+        m_Labels.clear();
+        m_Pops = 0;
+    }
+
+  private:
+    // A method can belong to a base class that other encoder kinds share, so only a receiver that dispatches counts.
+    static bool IsComputeEncoder(id self)
+    {
+        return class_respondsToSelector(object_getClass(self),
+                                        sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"));
+    }
+
+    // The engine never sets an empty label. The Apple GPU driver can set an empty label when it reinitializes an
+    // encoder object for a new encoder: that is no name, so it does not count.
+    static void RecordLabel(id self, SEL selector, NS::String* label)
+    {
+        if (label != nullptr && label->length() > 0 && IsComputeEncoder(self))
+        {
+            s_Active->m_Labels.emplace_back(label->utf8String());
+        }
+        reinterpret_cast<void (*)(id, SEL, NS::String*)>(s_Active->m_OriginalLabel)(self, selector, label);
+    }
+
+    static void RecordPop(id self, SEL selector)
+    {
+        if (IsComputeEncoder(self))
+        {
+            ++s_Active->m_Pops;
+        }
+        reinterpret_cast<void (*)(id, SEL)>(s_Active->m_OriginalPop)(self, selector);
+    }
+
+    static inline ComputeEncoderRecorder* s_Active = nullptr;
+    Method m_LabelMethod = nullptr;
+    Method m_PopMethod = nullptr;
+    IMP m_OriginalLabel = nullptr;
+    IMP m_OriginalPop = nullptr;
+    std::vector<std::string> m_Labels;
+    uint32_t m_Pops = 0;
+};
+} // namespace
+
+// Each render-graph pass that dispatches gets its own compute encoder, named after the pass. Then a GPU trace row and
+// the pass's own timing read that pass alone, as on Vulkan. Two compute passes in a row must not share one encoder.
+TEST(MetalTimestampSpans, EachComputePassRecordsIntoItsOwnNamedEncoder)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    IQueryPool* pool = device->GetQueryPool();
+    if (pool == nullptr || !pool->IsValid())
+    {
+        GTEST_SKIP() << "device has no timestamp query pool";
+    }
+
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle pipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(pipeline.IsValid());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle storage = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    ASSERT_TRUE(uniform.IsValid() && storage.IsValid());
+    DescriptorSetHandle set = CreateUniformStorageSet(*device, layout, uniform, storage);
+    ASSERT_TRUE(set.IsValid());
+
+    ComputeEncoderRecorder recorder(static_cast<MetalDevice&>(*device).GetMTLDevice());
+    ASSERT_TRUE(recorder.IsArmed());
+
+    BufferDesc written{};
+    written.size = 256;
+    written.usage = static_cast<uint32_t>(BufferUsage::Storage);
+
+    RenderGraph::RGResourcePool persistent(device.get());
+    RenderGraph::RGTransientPool transient(device.get());
+    RenderGraph::RGUploadRing ring(device.get(), 2, 4096);
+    RenderGraph::RGFrame frame(device.get(), &persistent, &transient, &ring);
+    frame.SetProfilingEnabled(true);
+
+    // Two frames: per-pass results resolve one slot-collection later. The labels and pops are the last frame's.
+    for (uint64_t n = 0; n < 2; ++n)
+    {
+        recorder.Clear();
+        frame.BeginFrame(n);
+        RenderGraph::RGBuffer a = frame.CreateBuffer("A", written);
+        RenderGraph::RGBuffer b = frame.CreateBuffer("B", written);
+        const auto dispatch = [=](RenderGraph::RGContext& ctx) {
+            ctx.Cmd->SetPipeline(pipeline);
+            ctx.Cmd->BindDescriptorSet(0, set, pipeline);
+            ctx.Cmd->Dispatch(1, 1, 1);
+        };
+        frame.AddPass("DispatchA", 0, [&](RenderGraph::RGPassBuilder& p) { p.Write(a); }, dispatch);
+        frame.AddPass("DispatchB", 0, [&](RenderGraph::RGPassBuilder& p) { p.Write(b); }, dispatch);
+        frame.MarkOutput(a);
+        frame.MarkOutput(b);
+        frame.Execute();
+        device->WaitForIdle();
+        pool->BeginFrame(device->GetFrameIndex());
+    }
+
+    std::vector<std::string> names = recorder.Labels();
+    std::sort(names.begin(), names.end());
+    EXPECT_EQ(names, (std::vector<std::string>{"DispatchA", "DispatchB"}));
+    // A pass pushes its debug group before it opens its compute encoder, so the group must not be popped on that
+    // encoder: the pass ends the encoder first and pops the group where it pushed it.
+    EXPECT_EQ(recorder.Pops(), 0u);
+
+    const auto timings = frame.LastFrameProfiling().Passes;
+    ASSERT_EQ(timings.size(), 2u);
+    EXPECT_NE(timings[0].BeginUnit, timings[1].BeginUnit);
+    EXPECT_FALSE(timings[0].SpanShared);
+    EXPECT_FALSE(timings[1].SpanShared);
+
+    device->DestroyDescriptorSet(set);
+    device->DestroyBuffer(uniform);
+    device->DestroyBuffer(storage);
+    device->Shutdown();
+}
+
+// A pass that begins while a compute encoder from outside any event is open gets its own encoder, named after the
+// pass. The open encoder has no name, so a pass that joined it would get no row of its own.
+TEST(MetalTimestampSpans, PassAfterADispatchOutsideAnyEventGetsItsOwnNamedEncoder)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+
+    const DescriptorSetLayoutDesc layout = MakeUniformStorageLayout();
+    PipelineHandle pipeline = CreateUniformStoragePipeline(*device, layout);
+    ASSERT_TRUE(pipeline.IsValid());
+    BufferHandle uniform = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Uniform));
+    BufferHandle storage = CreateBindingBuffer(*device, static_cast<uint32_t>(BufferUsage::Storage));
+    ASSERT_TRUE(uniform.IsValid() && storage.IsValid());
+    DescriptorSetHandle set = CreateUniformStorageSet(*device, layout, uniform, storage);
+    ASSERT_TRUE(set.IsValid());
+
+    ComputeEncoderRecorder recorder(static_cast<MetalDevice&>(*device).GetMTLDevice());
+    ASSERT_TRUE(recorder.IsArmed());
+
+    // A new encoder starts with no binds, so the pass sets its pipeline and set again, as a render-graph pass does.
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    cl->Begin();
+    cl->SetPipeline(pipeline);
+    cl->BindDescriptorSet(0, set, pipeline);
+    cl->Dispatch(1, 1, 1);
+    cl->BeginEvent("X");
+    cl->SetPipeline(pipeline);
+    cl->BindDescriptorSet(0, set, pipeline);
+    cl->Dispatch(1, 1, 1);
+    cl->EndEvent();
+    cl->End();
+    device->ExecuteCommandLists({cl.get()});
+    device->WaitForIdle();
+
+    EXPECT_EQ(recorder.Labels(), (std::vector<std::string>{"X"}));
+
+    device->DestroyDescriptorSet(set);
+    device->DestroyBuffer(uniform);
+    device->DestroyBuffer(storage);
+    device->Shutdown();
+}
+
 // ClearColorImageSubresource is a transfer clear: the engine contract (and
 // vkCmdClearColorImage) needs only TransferDst usage. Metal's render-pass
 // clear needs MTLTextureUsageRenderTarget, which a texture created
@@ -4720,11 +6582,11 @@ std::vector<uint8_t> ReadBackSubresource(IDevice& device, TextureHandle texture,
     return out;
 }
 
-void ClearSubresource(IDevice& device, TextureHandle texture, uint32_t mip, uint32_t layer, const float rgba[4])
+void ClearSubresource(IDevice& device, TextureHandle texture, uint32_t mip, uint32_t layer, const GameEngine::ColorLinear& color)
 {
     auto cl = device.CreateCommandList(IDevice::QueueType::Graphics);
     cl->Begin();
-    cl->ClearColorImageSubresource(texture, mip, layer, rgba);
+    cl->ClearColorImageSubresource(texture, mip, layer, color);
     cl->End();
     device.ExecuteCommandLists({cl.get()});
     device.WaitForIdle();
@@ -4761,9 +6623,9 @@ TEST(MetalClear, ClearsATextureWithoutRenderTargetUsage)
     const TextureHandle array = CreateClearTexture(*device, TextureFormat::R32_FLOAT, kWidth, kHeight,
                                                    /*renderTarget=*/false, "ClearArray", /*mips=*/2, /*layers=*/2);
     ASSERT_TRUE(array.IsValid());
-    const float layer0[4] = {0.75f, 0.0f, 0.0f, 0.0f};
-    const float layer1[4] = {0.25f, 0.0f, 0.0f, 0.0f};
-    const float layer1Mip1[4] = {-2.0f, 0.0f, 0.0f, 0.0f};
+    const GameEngine::ColorLinear layer0(0.75f, 0.0f, 0.0f, 0.0f);
+    const GameEngine::ColorLinear layer1(0.25f, 0.0f, 0.0f, 0.0f);
+    const GameEngine::ColorLinear layer1Mip1(-2.0f, 0.0f, 0.0f, 0.0f);
     ClearSubresource(*device, array, 0, 0, layer0);
     ClearSubresource(*device, array, 0, 1, layer1);
     ClearSubresource(*device, array, 1, 1, layer1Mip1);
@@ -4777,7 +6639,7 @@ TEST(MetalClear, ClearsATextureWithoutRenderTargetUsage)
     const TextureHandle volume = CreateClearTexture(*device, TextureFormat::R32_FLOAT, kVolumeDim, kVolumeDim,
                                                     /*renderTarget=*/false, "ClearVolume", 1, 1, kSlices);
     ASSERT_TRUE(volume.IsValid());
-    const float half[4] = {0.5f, 0.0f, 0.0f, 0.0f};
+    const GameEngine::ColorLinear half(0.5f, 0.0f, 0.0f, 0.0f);
     ClearSubresource(*device, volume, 0, 0, half);
     EXPECT_EQ(CountFloatsNotEqualTo(
                   ReadBackSubresource(*device, volume, 0, 0, kVolumeDim, kVolumeDim, 4, kSlices), 0.5f),
@@ -4811,7 +6673,7 @@ TEST(MetalClear, TransferClearStoresWhatARenderPassClearStores)
     struct Case
     {
         TextureFormat Format;
-        float Color[4];
+        GameEngine::ColorLinear Color;
         Compare Mode;
     };
     const Case kCases[] = {
@@ -4831,6 +6693,7 @@ TEST(MetalClear, TransferClearStoresWhatARenderPassClearStores)
         {TextureFormat::R16G16_FLOAT, {-1.25f, 1000.0f, 0.0f, 0.0f}, Compare::Exact},
         {TextureFormat::R16G16B16A16_FLOAT, {0.1f, 0.2f, 0.3f, 1.0f}, Compare::Exact},
         {TextureFormat::R16G16B16A16_UNORM, {0.2f, 0.4f, 0.6f, 1.0f}, Compare::Exact},
+        {TextureFormat::R16_UNORM, {0.7f, 0.0f, 0.0f, 0.0f}, Compare::Exact},
         {TextureFormat::R32_FLOAT, {0.1f, 0.0f, 0.0f, 0.0f}, Compare::Exact},
         {TextureFormat::R32G32_FLOAT, {-3.5f, 1e6f, 0.0f, 0.0f}, Compare::Exact},
         {TextureFormat::R32G32B32A32_FLOAT, {0.1f, -0.2f, 0.3f, 4.0f}, Compare::Exact},
@@ -4907,8 +6770,7 @@ TEST(MetalDebugLayer, WrapsTheDeviceExactlyWhenRequested)
     {
         GTEST_SKIP() << "Metal backend unavailable";
     }
-    const char* requested = std::getenv("MTL_DEBUG_LAYER");
-    const bool layerRequested = requested != nullptr && requested[0] != '0';
+    const bool layerRequested = GameEngine::Platform::EnvironmentSwitchEnabled("MTL_DEBUG_LAYER", false);
     const std::string deviceClass = object_getClassName(reinterpret_cast<id>(static_cast<MetalDevice&>(*device).GetMTLDevice()));
     EXPECT_EQ(deviceClass.find("Debug") != std::string::npos, layerRequested) << "device class " << deviceClass;
     device->Shutdown();
@@ -4985,8 +6847,8 @@ void main() { outColor = vec4(0.0, 1.0, 0.0, 1.0); }
     pass.colorTargets[0] = rt;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 1.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 1.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = depth;
     pass.clearDepth = true;
     pass.clearDepthValue = ReverseZ::kClearFar;
@@ -5106,3 +6968,311 @@ TEST(MetalSpirvPipeline, MslPushStructIsTheBlockRoundedUpToItsLargestAlignment)
 }
 
 #endif // RENDERING_HAS_SHADERC && RENDERING_ENABLE_SPIRV_REFLECTION
+
+// A pixel quad shares the soft shadow search where this is true. SPIRV-Cross writes the search's quad swaps as
+// quad_shuffle_xor and its ballot as simd_ballot (ShippedSurfaceCompose.ShadowedSurfaceCompilesBothBlockerSearchForms),
+// so the capability is whether this device's compiler builds a fragment function with both.
+TEST(MetalDeviceCapabilities, FragmentQuadOperationsAreWhatTheCompilerBuilds)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    static constexpr const char* kSource = R"(#include <metal_stdlib>
+using namespace metal;
+fragment float4 quadSearch(float4 position [[position]], uint lane [[thread_index_in_simdgroup]])
+{
+    float across = quad_shuffle_xor(position.x, 1u);
+    simd_vote active = simd_ballot(true);
+    return float4(across, float(static_cast<simd_vote::vote_t>(active) & 15u), float(lane), 1.0);
+}
+)";
+    NS::Error* error = nullptr;
+    MTL::Library* library = static_cast<MetalDevice&>(*device).GetMTLDevice()->newLibrary(
+        NS::String::string(kSource, NS::UTF8StringEncoding), nullptr, &error);
+    MTL::Function* function = library != nullptr ? library->newFunction(NS::String::string("quadSearch",
+                                                                                           NS::UTF8StringEncoding))
+                                                 : nullptr;
+    const bool built = function != nullptr;
+    EXPECT_EQ(device->GetCapabilities().supportsFragmentQuadOperations, built)
+        << (error != nullptr ? error->localizedDescription()->utf8String() : "built");
+    if (function != nullptr)
+        function->release();
+    if (library != nullptr)
+        library->release();
+    device->Shutdown();
+}
+
+// Creating and destroying a descriptor set past the 8-bit generation count must keep
+// reusing the freed slot instead of retiring it and growing storage without bound, while
+// every prior handle stays invalid.
+TEST(MetalDescriptorSets, RepeatedCreateAndDestroyReusesSlotPastEightBitGenerationRange)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+
+    DescriptorSetDesc desc{};
+    desc.transient = true;
+    desc.debugName = "DescriptorReuseTest";
+    DescriptorBinding binding{};
+    binding.binding = 0;
+    binding.type = DescriptorType::UniformBuffer;
+    binding.count = 1;
+    binding.shaderStages = kShaderStageVertex;
+    desc.layout.bindings.push_back(binding);
+
+    const DescriptorSetHandle first = device->CreateDescriptorSet(desc);
+    ASSERT_TRUE(first.IsValid());
+    const MetalDescriptorSet* const firstSlot = metal.GetMetalDescriptorSet(first);
+    ASSERT_NE(firstSlot, nullptr);
+    device->DestroyDescriptorSet(first);
+    ASSERT_EQ(metal.GetMetalDescriptorSet(first), nullptr);
+
+    constexpr uint32_t kCycles = 1024u;
+    std::vector<DescriptorSetHandle> stale;
+    stale.reserve(kCycles + 1u);
+    stale.push_back(first);
+
+    for (uint32_t cycle = 0; cycle < kCycles; ++cycle)
+    {
+        const DescriptorSetHandle handle = device->CreateDescriptorSet(desc);
+        ASSERT_TRUE(handle.IsValid()) << "cycle=" << cycle;
+        const MetalDescriptorSet* const slot = metal.GetMetalDescriptorSet(handle);
+        ASSERT_EQ(slot, firstSlot) << "descriptor set slot retired instead of being reused at cycle " << cycle;
+        for (const DescriptorSetHandle old : stale)
+        {
+            ASSERT_EQ(metal.GetMetalDescriptorSet(old), nullptr)
+                << "stale descriptor set handle resurrected at cycle " << cycle;
+        }
+        device->DestroyDescriptorSet(handle);
+        ASSERT_EQ(metal.GetMetalDescriptorSet(handle), nullptr);
+        stale.push_back(handle);
+    }
+
+    device->Shutdown();
+}
+
+// A render pass that declares mayDrawIndirectCount == false encodes no indirect-count translation pass.
+TEST(MetalCommandList, NonIndirectRenderPassSkipsIndirectCountTranslation)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    TextureDesc targetDesc{};
+    targetDesc.width = 16;
+    targetDesc.height = 16;
+    targetDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    targetDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget);
+    const TextureHandle target = device->CreateTexture(targetDesc);
+    ASSERT_TRUE(target.IsValid());
+
+    auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+    auto* metalCl = static_cast<MetalCommandList*>(cl.get());
+    RenderPassDesc rp{};
+    rp.colorTargets[0] = target;
+    rp.colorTargetCount = 1;
+    rp.mayDrawIndirectCount = false;
+
+    cl->Begin();
+    cl->BeginRenderPass(rp);
+    cl->EndRenderPass();
+    cl->End();
+
+#if GE_DEBUG_INSTRUMENTATION
+    EXPECT_EQ(metalCl->DebugGetIndirectCountTranslationCount(), 0u);
+#endif
+
+    rp.mayDrawIndirectCount = true;
+    cl->Begin();
+    cl->BeginRenderPass(rp);
+    cl->EndRenderPass();
+    cl->End();
+
+#if GE_DEBUG_INSTRUMENTATION
+    EXPECT_EQ(metalCl->DebugGetIndirectCountTranslationCount(), 1u);
+#endif
+
+    device->DestroyTexture(target);
+    device->Shutdown();
+}
+
+// Building a MetalSubmitQueue::Submit for common queue submits keeps entries inline with no heap request.
+TEST(MetalSubmitQueue, SubmitStoresInlineEntriesWithoutAllocating)
+{
+    const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+    MetalSubmitQueue::Submit submit;
+    submit.Waits.PushBack({nullptr, 1u});
+    submit.Buffers.PushBack(nullptr);
+    submit.Signals.PushBack({nullptr, 2u});
+    const uint64_t allocations = scope.Count();
+    EXPECT_EQ(allocations, 0u);
+}
+
+// Recording DrawIndexedIndirectCount inside a render pass with mayDrawIndirectCount == false asserts in debug builds.
+TEST(MetalCommandListDeathTest, DrawIndexedIndirectCountWithoutIndirectPassFlagAsserts)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the check runs in debug builds only";
+#else
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    TextureDesc targetDesc{};
+    targetDesc.width = 16;
+    targetDesc.height = 16;
+    targetDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    targetDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget);
+    const TextureHandle target = device->CreateTexture(targetDesc);
+    ASSERT_TRUE(target.IsValid());
+
+    const std::array<uint32_t, 5> zeroDraw{};
+    const uint32_t drawCount = 1u;
+    const std::array<uint16_t, 3> indices{0u, 1u, 2u};
+    const BufferHandle recordBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Indirect | BufferUsage::TransferDst), zeroDraw.data(),
+        sizeof(zeroDraw));
+    const BufferHandle countBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Indirect | BufferUsage::TransferDst), &drawCount,
+        sizeof(drawCount));
+    const BufferHandle indexBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Index | BufferUsage::TransferDst), indices.data(), sizeof(indices));
+    ASSERT_TRUE(recordBuffer.IsValid());
+    ASSERT_TRUE(countBuffer.IsValid());
+    ASSERT_TRUE(indexBuffer.IsValid());
+
+    auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+    RenderPassDesc renderPass{};
+    renderPass.colorTargets[0] = target;
+    renderPass.colorTargetCount = 1;
+    renderPass.mayDrawIndirectCount = false;
+
+    ASSERT_TRUE(device->BeginFrame());
+    commandList->Begin();
+    commandList->BeginRenderPass(renderPass);
+    commandList->SetIndexBuffer(indexBuffer, IndexType::Uint16);
+    EXPECT_DEATH(commandList->DrawIndexedIndirectCount(recordBuffer, countBuffer, 1u, sizeof(zeroDraw), 0u, 0u),
+                 "RGBufferRead::Indirect");
+    commandList->EndRenderPass();
+    commandList->End();
+    device->ExecuteCommandLists({commandList.get()});
+    device->FinalizeFrame();
+    device->WaitForIdle();
+
+    device->DestroyBuffer(indexBuffer);
+    device->DestroyBuffer(countBuffer);
+    device->DestroyBuffer(recordBuffer);
+    device->DestroyTexture(target);
+    device->Shutdown();
+#endif
+}
+
+namespace
+{
+// The median and the 95th percentile of one list of frame times.
+struct FrameTimeSpread
+{
+    double Median = 0.0;
+    double P95 = 0.0;
+};
+
+FrameTimeSpread SpreadOfFrameTimes(std::vector<double> times)
+{
+    std::sort(times.begin(), times.end());
+    return {times[times.size() / 2], times[(times.size() * 95) / 100]};
+}
+
+double MillisecondsBetween(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to)
+{
+    return std::chrono::duration<double, std::milli>(to - from).count();
+}
+} // namespace
+
+// Measures the CPU time a frame of kDraws indirect-count draws takes on Metal to record, submit and end; no GPU wait
+// is in a timed span. A Release bench, not a gate: run it by name with --gtest_also_run_disabled_tests. It uses only
+// backend API that older trees also have, so one file times both sides of a change.
+TEST(MetalIndirectCountBench, DISABLED_RecordSubmitAndFrameEndMilliseconds)
+{
+    constexpr uint32_t kDraws = 4000;
+    constexpr uint32_t kWarmFrames = 30;
+    constexpr uint32_t kFrames = 300;
+    using Clock = std::chrono::steady_clock;
+
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    const StripQuadScene scene = CreateStripQuadScene(*device);
+    ASSERT_TRUE(scene.Pipeline.IsValid());
+    const DrawRecord record{4u, 1u, 0u, 0, 0u};
+    const uint32_t drawCount = 1u;
+    const BufferHandle recordBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &record, sizeof(record));
+    const BufferHandle countBuffer = CreateBufferWithData(
+        *device, static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect), &drawCount, sizeof(drawCount));
+    ASSERT_TRUE(recordBuffer.IsValid());
+    ASSERT_TRUE(countBuffer.IsValid());
+
+    std::vector<double> recordMs;
+    std::vector<double> submitMs;
+    std::vector<double> frameEndMs;
+    std::vector<double> sumMs;
+    for (uint32_t frame = 0; frame < kWarmFrames + kFrames; ++frame)
+    {
+        ASSERT_TRUE(device->BeginFrame());
+        auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        const Clock::time_point recordBegin = Clock::now();
+        cl->Begin();
+        BeginStripQuadPass(*cl, scene);
+        for (uint32_t draw = 0; draw < kDraws; ++draw)
+        {
+            cl->DrawIndexedIndirectCount(recordBuffer, countBuffer, 1, sizeof(DrawRecord));
+        }
+        cl->EndRenderPass();
+        cl->End();
+        const Clock::time_point submitBegin = Clock::now();
+        device->ExecuteCommandLists({cl.get()});
+        const Clock::time_point submitEnd = Clock::now();
+        device->WaitForIdle();
+        const Clock::time_point frameEndBegin = Clock::now();
+        device->FinalizeFrame();
+        const Clock::time_point frameEndEnd = Clock::now();
+        if (frame < kWarmFrames)
+        {
+            continue;
+        }
+        recordMs.push_back(MillisecondsBetween(recordBegin, submitBegin));
+        submitMs.push_back(MillisecondsBetween(submitBegin, submitEnd));
+        frameEndMs.push_back(MillisecondsBetween(frameEndBegin, frameEndEnd));
+        sumMs.push_back(recordMs.back() + submitMs.back() + frameEndMs.back());
+    }
+
+    const FrameTimeSpread recordSpread = SpreadOfFrameTimes(recordMs);
+    const FrameTimeSpread submitSpread = SpreadOfFrameTimes(submitMs);
+    const FrameTimeSpread frameEndSpread = SpreadOfFrameTimes(frameEndMs);
+    const FrameTimeSpread sumSpread = SpreadOfFrameTimes(sumMs);
+    // The test program does not start the logger, and until the logger starts, it drops Info lines. The bench
+    // starts the logger and flushes it, so the result line is in the output before the test ends.
+    Logger::Log::Initialize({.GlobalMinLevel = Logger::LogLevel::Info});
+    Logger::Log::Info("[metal-indirect-count-bench] draws={} frames={} record_p50_ms={:.4f} record_p95_ms={:.4f} "
+                      "submit_p50_ms={:.4f} submit_p95_ms={:.4f} frame_end_p50_ms={:.4f} frame_end_p95_ms={:.4f} "
+                      "cpu_p50_ms={:.4f} cpu_p95_ms={:.4f}",
+                      kDraws, kFrames, recordSpread.Median, recordSpread.P95, submitSpread.Median, submitSpread.P95,
+                      frameEndSpread.Median, frameEndSpread.P95, sumSpread.Median, sumSpread.P95);
+    Logger::Log::Flush();
+
+    device->DestroyBuffer(countBuffer);
+    device->DestroyBuffer(recordBuffer);
+    DestroyStripQuadScene(*device, scene);
+    device->Shutdown();
+}

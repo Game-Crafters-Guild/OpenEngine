@@ -54,10 +54,12 @@
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTableCache.h"
+#include "Rendering/ShaderCache/ShaderCacheArchive.h"
 #include "Rendering/ShaderCache/ShaderProgramIndex.h"
 #include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
 #include "Types/StringId.h"
+#include "Types/Types.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
@@ -65,7 +67,6 @@
 #include <array>
 #include <atomic>
 #include <cassert>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -74,8 +75,6 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "RenderServicesDetail.h"
@@ -88,7 +87,6 @@ using namespace ::GameEngine::Rendering;
 
 namespace
 {
-
 // The directory a material's shader references resolve from first. EMPTY when
 // the asset path is unknown: ResolveShaderReference then skips the material-dir
 // probe and walks project roots -> packages -> engine tree, because a stand-in
@@ -106,7 +104,7 @@ std::string SurfaceDisplayName(const std::filesystem::path& surfacePath, const s
 {
     std::filesystem::path relative = Rendering::ShaderComposer::ShaderRootRelative(surfacePath, materialDir, context);
     relative.replace_extension();
-    return relative.generic_string();
+    return PathToUtf8(relative);
 }
 
 // The bindless indices an unassigned row carries: the slot defaults (as Material::InitBindlessDefaults
@@ -262,11 +260,13 @@ MaterialSystem::MaterialSystem() : m_SceneWarm(std::make_unique<SceneDrawWarm>()
 
 MaterialSystem::~MaterialSystem()
 {
-    // Backstop the must-Shutdown-first invariant (was RenderServices::~RenderServices):
-    // ShutdownPhaseA drains the prewarm jobs (which capture `this`), so by here the
-    // count is normally already 0 and the drain below is a no-op. If Shutdown was
-    // skipped, the assert flags it loudly in debug; setting the flag + draining then
-    // keeps a still-tracked job from using freed members instead of racing teardown.
+    // Shutdown nulls m_Device. A device still set here holds the dispatcher that captures `this`.
+    if (m_Device)
+        m_Device->SetPipelineBuildDispatcher({});
+
+    // ShutdownPhaseA drains the prewarm jobs, which capture `this`. If Shutdown was skipped,
+    // the assert fails in debug; the flag refuses new jobs and the drain waits for the
+    // tracked jobs before the members they use are destroyed.
     {
         std::lock_guard<std::mutex> lk(m_PrewarmDrainMutex);
         m_PrewarmShutdown = true;
@@ -354,7 +354,11 @@ void MaterialSystem::Initialize(Rendering::IDevice* device, PerFrameWritePool& f
             // out of the mover lane, on the frame it is registered.
             if (idx < m_MaterialDeformationMotion.size())
                 m_MaterialDeformationMotion[idx] = 0u;
+            std::erase_if(m_PropertyScaledEnvelopes,
+                          [idx](const PropertyScaledEnvelope& entry) { return entry.MaterialIndex == idx; });
             ++m_MaterialSSBOGeneration;
+            // Records may hold the freed Material*: extraction must replace them before a replay reads it.
+            ++m_DrawnStateGeneration;
         }
         m_Textures->OnMaterialUnregistered(mat->GetGuid());
     });
@@ -434,10 +438,13 @@ void MaterialSystem::ShutdownPhaseB()
     m_MaterialsBySSBOIndex.clear();
     m_MaterialDepthClass.clear();
     m_MaterialDeformationMotion.clear();
+    m_PropertyScaledEnvelopes.clear();
     m_MaterialColorClass.clear();
     m_MaterialColorClassGeneration = kInvalidColorClassGeneration;
     m_NextMaterialSSBOIndex = 0;
     ++m_MaterialSSBOGeneration;
+    // Every index is gone: no record may keep what it read from a material.
+    ++m_DrawnStateGeneration;
     m_MaterialParamsSSBOFallback = {};
     m_MaterialParamsSSBOBuffer = {};
     m_MaterialParamsSSBOOffset = 0;
@@ -458,6 +465,10 @@ void MaterialSystem::ShutdownPhaseB()
 
 void MaterialSystem::BeginFrame()
 {
+    // Before every reader of this frame: extraction's instance flags, the census
+    // and the depth recorder all see the snapshot taken here.
+    ReclassifyPropertyScaledEnvelopes();
+
     // Apply shader-source edits queued by the watcher thread (or direct
     // callers) before the eviction drain below, so the pass-variant evictions
     // the recompiles enqueue are applied this frame, not next.
@@ -523,8 +534,9 @@ void MaterialSystem::PumpProjectPrewarm()
     AssetManager* assets = engine.TryGetAssetManager();
     if (!assets)
         return;
-    const std::filesystem::path projectRoot =
-        engine.IsWorkspaceRootFallback() ? std::filesystem::path{} : engine.GetWorkspaceRoot();
+    static const std::filesystem::path kNoProject;
+    const std::filesystem::path& projectRoot =
+        engine.IsWorkspaceRootFallback() ? kNoProject : engine.GetWorkspaceRoot();
     m_ProjectPrewarm->Update(*assets, *this, engine.GetJobSystem(), projectRoot,
                              std::chrono::steady_clock::now(), m_ResolveWorldPassKeywords);
 }
@@ -536,39 +548,16 @@ void MaterialSystem::OnProjectSwitched()
     // the switch has just repointed. The next EnsureMaterialBuildContextReady
     // re-derives them; without this reset a compile would use the old project's.
     m_MaterialBuildContext = Rendering::MaterialBuildContext{};
+    PublishMaterialBuildContext();
     m_AdapterShaderDirVerified = false;
     m_MaterialBuildContextSourceVersion = 0;
     // Held shader sources: the new project's files may sit at the old ones' paths
     // and may have been edited while no watcher reported them.
     Rendering::NotifyShaderSourcesChanged();
 
-    // Compiled SPIR-V: entries are keyed by PATH, not by content. An identity
-    // with a material asset path cannot collide across projects, so for those
-    // this is unbounded retention rather than a hazard — but an identity with an
-    // EMPTY asset path (primitives, graph previews, headless registrations) is
-    // identical in both projects while the roots its references resolve against
-    // have just moved. Keeping the old entry serves the old project's SPIR-V for
-    // a reference that now names a different file. The include-closure rows
-    // deliberately SURVIVE the clear (ShaderCompilationCache::m_SurfaceClosures):
-    // materials registered before the switch are not recompiled, and without
-    // their rows an include edit could never reach them again.
-    //
-    // Clear() advances the invalidation epoch, which bars a compile that had
-    // already ELECTED before this call from inserting its SPIR-V afterwards:
-    // publish compares the epoch snapshotted at election. It does NOT bar one
-    // merely QUEUED before this call that elects after it — that snapshots the
-    // POST-clear epoch, compares equal, and publishes SPIR-V built from the
-    // build context it captured by value, i.e. the old project's. Bounded by how
-    // many prewarm jobs are queued at the switch: a key carrying a material
-    // asset path republishes an entry the new project can never probe with
-    // (retention, as above), while an EMPTY-path key republishes exactly the
-    // stale serve above until a later sweep drops it. Closure rows are not
-    // epoch-gated at all, so a late publish also unions old-project filenames
-    // into a surviving row — over-match, costing a redundant recompile.
-    //
-    // No DrainPrewarmJobs() here: it waits on the prewarm counter from the MAIN
-    // thread, and this runs on ordinary startup (auto-load of the last project),
-    // so the drain trades a bounded redundant compile for a multi-second stall.
+    // Clear() drops SPIR-V keyed by path and advances the epoch, so a compile elected before the switch cannot
+    // publish. A compile queued before the switch and elected after it publishes from the old project's context
+    // until a sweep drops the entry. No DrainPrewarmJobs() here: a main-thread wait at startup stalls for seconds.
     m_ShaderCompilationCache.Clear();
 
     // The inspector's per-material compile cache captured include paths and a
@@ -698,24 +687,16 @@ void MaterialSystem::DrainPendingShaderSourceEdits()
         return;
     }
 
-    // Authored material references are relative strings ("my_surface.glsl",
-    // "Materials/water.glsl") while the notifications carry absolute paths;
-    // the filename is the only stable common key. Over-matching (same filename
-    // in two roots) costs a redundant recompile that the content-keyed disk
-    // cache absorbs; under-matching would silently keep stale pixels.
-    auto toLower = [](std::string s)
-    {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return s;
-    };
+    // Authored references are relative and notifications absolute, so the filename is the common key.
+    // A filename in two roots costs one more recompile, which the content-keyed disk cache absorbs;
+    // a missed match would keep stale pixels.
     std::vector<std::string> fileNames;
     for (const auto& p : paths)
     {
         // An empty path is the Recompile button of a material that authors no
         // surface: it names the default surface that material composes with.
         const std::filesystem::path named = p.empty() ? ResolveSurfacePath(MaterialDocument{}, {}) : p;
-        std::string name = toLower(named.filename().string());
+        std::string name = ToLowerAscii(named.filename().string());
         if (!name.empty()
             && std::find(fileNames.begin(), fileNames.end(), name) == fileNames.end())
             fileNames.push_back(std::move(name));
@@ -732,8 +713,7 @@ void MaterialSystem::DrainPendingShaderSourceEdits()
         // registered material.
         const ShaderFileDependents deps =
             m_ShaderCompilationCache.InvalidateEntriesForShaderFile(fileName);
-        const std::unordered_set<ShaderSourceKey> matched(deps.Identities.begin(),
-                                                          deps.Identities.end());
+        const FastHashSet<ShaderSourceKey> matched(deps.Identities.begin(), deps.Identities.end());
 
         std::vector<GUID> affected;
         m_RuntimeMaterialRegistry.ForEach(
@@ -743,7 +723,7 @@ void MaterialSystem::DrainPendingShaderSourceEdits()
                 auto references = [&](const std::string& authored)
                 {
                     return !authored.empty()
-                        && toLower(std::filesystem::path(authored).filename().string()) == fileName;
+                        && ToLowerAscii(std::filesystem::path(authored).filename().string()) == fileName;
                 };
                 // Direct references catch an authored surface / vertex-modifier
                 // edit even for a material nothing has built this session — no
@@ -1063,6 +1043,7 @@ void MaterialSystem::PackMaterialSSBO()
     if (!sameLayout)
         packedSlot.RowRevisions.assign(materialCount, 0u);
     const uint32_t lookupSize = static_cast<uint32_t>(m_MaterialsBySSBOIndex.size());
+    bool heldAnyRow = false;
     for (uint32_t idx = 0; idx < materialCount; ++idx)
     {
         const Material* mat = idx < lookupSize ? m_MaterialsBySSBOIndex[idx] : nullptr;
@@ -1070,16 +1051,112 @@ void MaterialSystem::PackMaterialSSBO()
         uint32_t& packedRevision = packedSlot.RowRevisions[idx];
         if (sameLayout && packedRevision == revision)
             continue;
-        WriteMaterialRow(static_cast<uint8_t*>(alloc.ptr) + idx * kMaterialEntryStride, mat, defaultTexIdx);
-        packedRevision = revision;
+        uint8_t* rowPtr = static_cast<uint8_t*>(alloc.ptr) + idx * kMaterialEntryStride;
+        WriteMaterialRow(rowPtr, mat, defaultTexIdx);
+        const bool held = mat && PackSnapshotZeroScale(rowPtr, *mat);
+        packedRevision = held ? revision - 1u : revision;
+        heldAnyRow = heldAnyRow || held;
         ++m_MaterialSSBORowWriteCount;
     }
 
     packedSlot.Buffer = alloc.buffer;
     packedSlot.Offset = alloc.offset;
     packedSlot.Stamp = stamp;
-    packedSlot.ContentEpoch = contentEpoch;
+    // A held row is not current, so this slot must not take the idle skip on its next pack.
+    packedSlot.ContentEpoch = heldAnyRow ? contentEpoch - 1u : contentEpoch;
 }
+
+bool MaterialSystem::PackSnapshotZeroScale(uint8_t* rowPtr, const Material& mat)
+{
+    if (!mat.HasZeroDeformationEnvelope() || DeformationEnvelopeResolvesToZero(mat))
+        return false;
+    const Material::PropertyLayout* layout = mat.FindProperty(HashStringId(mat.GetDeformationEnvelope().ScaledBy));
+    // The snapshot read this property, and every property-table install re-takes the snapshot.
+    assert(layout && "PackSnapshotZeroScale: the zero-envelope snapshot names a property the material lost");
+    if (!layout)
+        return false;
+    // The verdict reads at most three components (ResolveDeformationMargin); they were all 0 at the snapshot.
+    const uint32_t bytes = std::min(layout->size, 3u * static_cast<uint32_t>(sizeof(float)));
+    if (layout->offset + bytes > std::min(mat.GetCacheSize(), kMaterialParamBytes))
+        return false;
+    std::memset(rowPtr + layout->offset, 0, bytes);
+    return true;
+}
+
+void MaterialSystem::TrackPropertyScaledEnvelope(Material& mat, uint32_t materialIndex)
+{
+    std::erase_if(m_PropertyScaledEnvelopes, [materialIndex](const PropertyScaledEnvelope& entry) {
+        return entry.MaterialIndex == materialIndex;
+    });
+    if (DeformationEnvelopeDependsOnProperty(mat))
+        m_PropertyScaledEnvelopes.push_back({&mat, materialIndex, mat.GetContentRevision()});
+}
+
+void MaterialSystem::ReclassifyPropertyScaledEnvelopes()
+{
+    const uint64_t epoch = Material::GetGlobalContentEpoch();
+    if (epoch == m_PropertyScaledEnvelopeEpoch)
+        return;
+    m_PropertyScaledEnvelopeEpoch = epoch;
+    ++m_PropertyScaledEnvelopeWalkCount;
+    bool flipped = false;
+    for (PropertyScaledEnvelope& entry : m_PropertyScaledEnvelopes)
+    {
+        const uint32_t revision = entry.Mat->GetContentRevision();
+        if (revision == entry.Revision)
+            continue;
+        entry.Revision = revision;
+        flipped = ApplyZeroEnvelopeVerdict(*entry.Mat, entry.MaterialIndex, true) || flipped;
+    }
+    if (flipped)
+        InvalidateMaterialColorClassMap();
+}
+
+void MaterialSystem::RefreshZeroEnvelopeSnapshot(Material& mat, bool moveDrawnState)
+{
+    const uint32_t materialIndex = mat.GetGpuSceneMaterialIndex();
+    if (materialIndex >= m_MaterialDepthClass.size() || materialIndex >= m_MaterialDeformationMotion.size())
+        return;
+    TrackPropertyScaledEnvelope(mat, materialIndex);
+    if (ApplyZeroEnvelopeVerdict(mat, materialIndex, moveDrawnState))
+        InvalidateMaterialColorClassMap();
+}
+
+bool MaterialSystem::ApplyZeroEnvelopeVerdict(Material& mat, uint32_t materialIndex, bool moveDrawnState)
+{
+    const bool zero = DeformationEnvelopeResolvesToZero(mat);
+    if (zero == mat.m_HasZeroDeformationEnvelope)
+        return false;
+    mat.m_HasZeroDeformationEnvelope = zero;
+    // A Mask or Transmission material can keep its depth class on a flip while its casters start or stop moving.
+    if (moveDrawnState)
+        ++m_DrawnStateGeneration;
+    m_MaterialDepthClass[materialIndex] = static_cast<uint8_t>(ClassifyMaterialDepthClass(mat));
+    m_MaterialDeformationMotion[materialIndex] = SupportsDeformationMotion(mat) ? 1u : 0u;
+    return true;
+}
+
+namespace
+{
+// What a record that draws a material reads from it into its instance flags.
+struct DrawnMaterialState
+{
+    Rendering::MaterialDepthClass DepthClass = Rendering::MaterialDepthClass::MaterialDependent;
+    bool OrderDependentBlend = false;
+    bool DeformsVertices = false;
+
+    bool operator==(const DrawnMaterialState&) const = default;
+};
+
+DrawnMaterialState ReadDrawnMaterialState(const MaterialSystem& materials, const Material& material)
+{
+    DrawnMaterialState state{};
+    state.DepthClass = materials.GetMaterialDepthClass(material.GetGpuSceneMaterialIndex());
+    state.OrderDependentBlend = IsOrderDependentBlendMaterial(material);
+    state.DeformsVertices = MaterialDeformsVertices(material);
+    return state;
+}
+} // namespace
 
 Material* MaterialSystem::RegisterMaterialFromDocument(
     const GUID& guid,
@@ -1113,6 +1190,10 @@ Material* MaterialSystem::RegisterMaterialFromDocument(
         m_MaterialCompiler->ReconcileShaderReferences(resolved);
 
     Material* previousMat = m_RuntimeMaterialRegistry.Find(guid);
+    // Records may draw a material that has an index. The end of this call compares what they read from it.
+    std::optional<DrawnMaterialState> previousDrawnState;
+    if (previousMat && previousMat->GetGpuSceneMaterialIndex() != Material::kInvalidSSBOIndex)
+        previousDrawnState = ReadDrawnMaterialState(*this, *previousMat);
     const bool hadCompiledPipeline = previousMat
         && previousMat->GetGraphicsPipelineId().IsValid();
     const bool previousDoubleSided = previousMat ? previousMat->m_DoubleSided : false;
@@ -1264,7 +1345,8 @@ Material* MaterialSystem::RegisterMaterialFromDocument(
     }
 
     // Assign a stable MaterialParams SSBO index if this material is new.
-    if (mat && mat->GetGpuSceneMaterialIndex() == Material::kInvalidSSBOIndex)
+    const bool indexAssignedHere = mat && mat->GetGpuSceneMaterialIndex() == Material::kInvalidSSBOIndex;
+    if (indexAssignedHere)
     {
         uint32_t idx;
         if (!m_FreeMaterialSSBOIndices.empty())
@@ -1300,19 +1382,19 @@ Material* MaterialSystem::RegisterMaterialFromDocument(
     // the R1.1 skip gate (LastFlags) so the change re-uploads the instance.
     if (mat)
     {
-        const uint32_t idx = mat->GetGpuSceneMaterialIndex();
-        if (idx != Material::kInvalidSSBOIndex)
+        const uint32_t materialIndex = mat->GetGpuSceneMaterialIndex();
+        if (materialIndex != Material::kInvalidSSBOIndex)
         {
-            if (idx >= m_MaterialDepthClass.size())
+            if (materialIndex >= m_MaterialDepthClass.size())
                 m_MaterialDepthClass.resize(
-                    idx + 1, static_cast<uint8_t>(Rendering::MaterialDepthClass::MaterialDependent));
-            m_MaterialDepthClass[idx] = static_cast<uint8_t>(ClassifyMaterialDepthClass(*mat));
+                    materialIndex + 1, static_cast<uint8_t>(Rendering::MaterialDepthClass::MaterialDependent));
+            m_MaterialDepthClass[materialIndex] = static_cast<uint8_t>(ClassifyMaterialDepthClass(*mat));
             // Same edge, same reasons: a modifier reference or an alpha mode
             // added or removed by a re-registration moves the material into or
             // out of the deformer lane.
-            if (idx >= m_MaterialDeformationMotion.size())
-                m_MaterialDeformationMotion.resize(idx + 1, 0u);
-            m_MaterialDeformationMotion[idx] = SupportsDeformationMotion(*mat) ? 1u : 0u;
+            if (materialIndex >= m_MaterialDeformationMotion.size())
+                m_MaterialDeformationMotion.resize(materialIndex + 1, 0u);
+            m_MaterialDeformationMotion[materialIndex] = SupportsDeformationMotion(*mat) ? 1u : 0u;
         }
     }
 
@@ -1431,6 +1513,7 @@ Material* MaterialSystem::RegisterMaterialFromDocument(
         // same-session relapse reports again (empty-warned early-out keeps
         // the per-frame emitter re-registration free).
         mat->PruneTextureKeyWarnings(resolved.textures);
+        const std::optional<float> maskCutoff = resolved.MaskCutoff();
         for (const auto& [texName, texGuidStr] : resolved.textures)
         {
             // Where the document meets the slot tables: a key that names no
@@ -1454,7 +1537,7 @@ Material* MaterialSystem::RegisterMaterialFromDocument(
                 continue;
             }
 
-            m_Textures->BindMaterialTextureRef(mat, guid, nameId, texGuid);
+            m_Textures->BindMaterialTextureRef(mat, guid, nameId, texGuid, maskCutoff);
         }
         texResolveMs = msElapsed(tTex);
 
@@ -1472,7 +1555,14 @@ Material* MaterialSystem::RegisterMaterialFromDocument(
         // it binds to.
         for (const auto& [texName, st] : resolved.textureTransforms)
             mat->SetTextureTransform(HashStringId(texName), st);
+
+        // After the property table and the document values: the envelope and its scale are now installed.
+        RefreshZeroEnvelopeSnapshot(*mat, false);
     }
+
+    // Records that draw an existing index keep the flags they read from it until a pass prepares them again.
+    if (mat && previousDrawnState && ReadDrawnMaterialState(*this, *mat) != *previousDrawnState)
+        ++m_DrawnStateGeneration;
 
     const double totalMs = msElapsed(tStart);
     if (totalMs > 1.0)
@@ -1511,21 +1601,6 @@ static std::optional<float> DocumentEffectiveBaseAlpha(const MaterialDocument& d
             return std::nullopt;
     }
     return baseAlpha;
-}
-
-// The authored cutoff, verbatim — callers that need the value the shader tests
-// against must clamp it to [0,1] themselves. nullopt means the property is
-// present but not a float, so the authored value cannot be read.
-static std::optional<float> DocumentAuthoredAlphaCutoff(const MaterialDocument& doc)
-{
-    if (auto it = doc.properties.find("alphaCutoff"); it != doc.properties.end())
-    {
-        const auto* v = std::get_if<float>(&it->second);
-        if (!v)
-            return std::nullopt;
-        return *v;
-    }
-    return kDefaultAlphaCutoff;
 }
 
 // Mask that provably cannot discard is Opaque by definition: the alpha test
@@ -1568,7 +1643,7 @@ void MaterialSystem::DemoteMaskWithoutAlphaSource(MaterialDocument& doc, const G
         return;
     const float baseAlpha = *baseAlphaOpt;
 
-    const std::optional<float> cutoffOpt = DocumentAuthoredAlphaCutoff(doc);
+    const std::optional<float> cutoffOpt = doc.AuthoredAlphaCutoff();
     if (!cutoffOpt || *cutoffOpt > kMaxDemotableAlphaCutoff)
         return;
     const float cutoff = *cutoffOpt;
@@ -1603,7 +1678,7 @@ void MaterialSystem::DemoteMaskWithoutAlphaSource(MaterialDocument& doc, const G
         {
             Logger::Log::Debug("Material '{}': Mask kept — albedo '{}' has (or may have) alpha "
                                "below cutoff {:.3f}",
-                               doc.materialName, texturePath.string(), cutoff);
+                               doc.materialName, PathToUtf8(texturePath), cutoff);
             return;
         }
     }
@@ -1665,7 +1740,7 @@ ProvenAlwaysDiscardingMask(const MaterialDocument& doc)
         return std::nullopt;
 
     const std::optional<float> baseAlpha = DocumentEffectiveBaseAlpha(doc);
-    const std::optional<float> authoredCutoff = DocumentAuthoredAlphaCutoff(doc);
+    const std::optional<float> authoredCutoff = doc.AuthoredAlphaCutoff();
     if (!baseAlpha || !authoredCutoff)
         return std::nullopt;
     // Authored floats reach here unvalidated, NaN included. Every ordered
@@ -1740,7 +1815,7 @@ bool MaterialSystem::ProbedFileCannotDiscard(const std::filesystem::path& path, 
         return threshold && static_cast<uint32_t>(*entry.MinAlpha) >= *threshold;
     };
 
-    const std::string key = path.string();
+    const std::string key = PathToUtf8(path);
     {
         std::lock_guard<std::mutex> lock(m_AlphaProbeCacheMutex);
         if (auto it = m_AlphaProbeCache.find(key);
@@ -1763,7 +1838,7 @@ bool MaterialSystem::ProbedFileCannotDiscard(const std::filesystem::path& path, 
         if (probe.Status == TextureAlphaProbeStatus::Deferred)
         {
             Logger::Log::Debug("Alpha decode probe '{}': deferred (decode cap full) — keeps Mask, "
-                               "not cached", path.string());
+                               "not cached", PathToUtf8(path));
             return false;
         }
         if (probe.Status == TextureAlphaProbeStatus::Answered)
@@ -1771,11 +1846,11 @@ bool MaterialSystem::ProbedFileCannotDiscard(const std::filesystem::path& path, 
         // Once per texture per mtime (this is the cache-miss path), so the
         // decode verdict behind every tier-2 demotion is auditable from the log.
         if (entry.MinAlpha)
-            Logger::Log::Info("Alpha decode probe '{}': min alpha {}/255", path.string(),
+            Logger::Log::Info("Alpha decode probe '{}': min alpha {}/255", PathToUtf8(path),
                               static_cast<uint32_t>(*entry.MinAlpha));
         else
             Logger::Log::Debug("Alpha decode probe '{}': undecodable within bounds — keeps Mask",
-                               path.string());
+                               PathToUtf8(path));
     }
 
     std::lock_guard<std::mutex> lock(m_AlphaProbeCacheMutex);
@@ -1805,7 +1880,7 @@ void MaterialSystem::EnsureMaterialColorClassMap()
     // signature. Iterating in ascending materialIndex makes both the id set and
     // the lowest-index-per-class representative deterministic. Eligible ==
     // shared-depth eligible so the merge is shadow-safe (MaterialColorClassify.h).
-    std::unordered_map<ColorClassSignature, uint32_t> signatureToId;
+    FastHashMap<ColorClassSignature, uint32_t> signatureToId;
     uint32_t nextOrdinal = 0u;
     for (uint32_t idx = 0; idx < static_cast<uint32_t>(count); ++idx)
     {
@@ -1881,7 +1956,7 @@ void MaterialSystem::ResubmitMaterialPipeline(const GUID& guid, Material* mat, c
     mat->m_GraphicsPipelineId = {};
     {
         std::lock_guard lock(*mat->m_PerFlagsIdMutex);
-        mat->m_PerFlagsId.clear();
+        mat->m_PerFlagsId.Clear();
     }
     ++mat->m_Version;
 
@@ -1924,16 +1999,25 @@ std::shared_ptr<const Rendering::ShaderProgramIndex> LoadProgramIndex(
     {
         const std::filesystem::path path = root / Rendering::kShaderProgramIndexFileName;
         std::error_code ec;
-        if (!std::filesystem::is_regular_file(path, ec))
+        if (!Rendering::ShaderCacheArchiveServes(path) && !std::filesystem::is_regular_file(path, ec))
             continue;
         std::string reason;
         const auto start = std::chrono::steady_clock::now();
         if (auto index = Rendering::ShaderProgramIndex::Load(path, context, &reason))
         {
-            Logger::Log::Info("Shader program index: {} cooked variant(s) resolve without composing, from '{}' "
-                              "(sources checked in {:.1f} ms)",
-                              index->Size(), path.string(),
-                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            const double checkMs =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            const size_t served = index->ServedOnThisDevice();
+            if (served == index->Size())
+                Logger::Log::Info("Shader program index: {} cooked variant(s) resolve without composing, from '{}' "
+                                  "(sources checked in {:.1f} ms)",
+                                  index->Size(), PathToUtf8(path), checkMs);
+            else
+                Logger::Log::Warning("Shader program index: {} of {} cooked variant(s) resolve without composing on "
+                                     "this device, from '{}' (sources checked in {:.1f} ms). The other {} compose "
+                                     "at first use and compile once on this machine, because {}.",
+                                     served, index->Size(), PathToUtf8(path), checkMs, index->Size() - served,
+                                     index->DeviceInputsDifference());
             return index;
         }
         Logger::Log::Warning("Shader program index ignored: {}. Every variant composes and hashes its "
@@ -1954,8 +2038,8 @@ bool MaterialSystem::EnsureMaterialBuildContextReady()
         auto& engine = GameEngine::EngineCore::GetInstance();
         if (!engine.IsInitialized())
             return false; // No Engine instance (e.g. unit-test harness).
-        auto& am = engine.GetAssetManager();
-        FillMaterialSourceRoots(am, m_MaterialBuildContext);
+        auto& assets = engine.GetAssetManager();
+        FillMaterialSourceRoots(assets, m_MaterialBuildContext);
         // A packaged runtime's cooked cache is probed first; a miss compiles
         // into the workspace's.
         const ShaderCacheRoots& shaderCacheRoots = ShaderProgramAsset::GetShaderCacheRoots();
@@ -1964,7 +2048,8 @@ bool MaterialSystem::EnsureMaterialBuildContextReady()
             ? engine.GetWorkspaceRoot() / ".Cache" / "Shaders"
             : shaderCacheRoots.Writable;
         m_MaterialBuildContext.ProgramIndex = LoadProgramIndex(m_MaterialBuildContext);
-        m_MaterialBuildContextSourceVersion = am.GetSourceSetVersion();
+        m_MaterialBuildContextSourceVersion = assets.GetSourceSetVersion();
+        PublishMaterialBuildContext();
     }
     else if (m_MaterialBuildContextSourceVersion != 0
              && GameEngine::EngineCore::GetInstance().IsInitialized())
@@ -1975,8 +2060,8 @@ bool MaterialSystem::EnsureMaterialBuildContextReady()
         // mount-derived state; project switches reset the whole context.
         // version==0 means the context was injected via SetMaterialBuildContext
         // (test seam) rather than self-derived — never touch those.
-        auto& am = GameEngine::EngineCore::GetInstance().GetAssetManager();
-        const uint64_t version = am.GetSourceSetVersion();
+        auto& assets = GameEngine::EngineCore::GetInstance().GetAssetManager();
+        const uint64_t version = assets.GetSourceSetVersion();
         if (version != m_MaterialBuildContextSourceVersion)
         {
             // AdapterShaderDir is mount-derived too, and it is NEVER empty:
@@ -1989,7 +2074,7 @@ bool MaterialSystem::EnsureMaterialBuildContextReady()
             // the old one: Clear() also advances the invalidation epoch, which
             // bars an already-elected compile from publishing old-root SPIR-V.
             const std::filesystem::path previousAdapterDir = m_MaterialBuildContext.AdapterShaderDir;
-            FillMaterialSourceRoots(am, m_MaterialBuildContext);
+            FillMaterialSourceRoots(assets, m_MaterialBuildContext);
             if (m_MaterialBuildContext.AdapterShaderDir != previousAdapterDir)
             {
                 m_AdapterShaderDirVerified = false;
@@ -1998,6 +2083,7 @@ bool MaterialSystem::EnsureMaterialBuildContextReady()
             }
 
             m_MaterialBuildContextSourceVersion = version;
+            PublishMaterialBuildContext();
             // The lane roots just moved, so the coverage report from the first
             // warm no longer describes them. Re-report — this fires only when
             // mounts actually change (project open/close, package mount), so a
@@ -2016,14 +2102,14 @@ bool MaterialSystem::EnsureMaterialBuildContextReady()
     if (!m_AdapterShaderDirVerified)
     {
         namespace fs = std::filesystem;
-        std::error_code ec;
-        if (!fs::exists(m_MaterialBuildContext.AdapterShaderDir, ec))
+        std::error_code error;
+        if (!fs::exists(m_MaterialBuildContext.AdapterShaderDir, error))
         {
             Logger::Log::Warning(
                 "MaterialBuildContext: adapter shaders not found at '{}'. In the editor the "
                 "'editor' asset source may not be mounted yet (this resolves itself once it "
                 "is); in a packaged game the build did not stage Assets/Shaders/.",
-                m_MaterialBuildContext.AdapterShaderDir.string());
+                PathToUtf8(m_MaterialBuildContext.AdapterShaderDir));
             return false;
         }
         m_AdapterShaderDirVerified = true;
@@ -2037,6 +2123,11 @@ bool MaterialSystem::EnsureMaterialBuildContextReady()
     return true;
 }
 
+void MaterialSystem::PublishMaterialBuildContext()
+{
+    m_PublishedMaterialBuildContext = std::make_shared<const Rendering::MaterialBuildContext>(m_MaterialBuildContext);
+}
+
 void MaterialSystem::LogShaderEditWatchCoverage() const
 {
     auto& engine = GameEngine::EngineCore::GetInstance();
@@ -2046,13 +2137,6 @@ void MaterialSystem::LogShaderEditWatchCoverage() const
     // A lane root is hot-editable iff it sits under a mount whose file watcher
     // is subscribed (AssetManager::RegisterSource). Lexical prefix check on
     // normalized generic paths, case-insensitive (Windows mounts).
-    auto normalize = [](const std::filesystem::path& p)
-    {
-        std::string s = p.lexically_normal().generic_string();
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return s;
-    };
     struct WatchRoot
     {
         std::string Alias;
@@ -2062,11 +2146,11 @@ void MaterialSystem::LogShaderEditWatchCoverage() const
     for (const AssetSourceDesc& source : engine.GetAssetManager().GetRegisteredSources())
     {
         if (source.RegisterFileWatcher)
-            watched.push_back({source.Alias, normalize(source.Root)});
+            watched.push_back({source.Alias, ToLowerAscii(PathToUtf8(source.Root.lexically_normal()))});
     }
     auto watchedBy = [&](const std::filesystem::path& root) -> const WatchRoot*
     {
-        const std::string r = normalize(root);
+        const std::string r = ToLowerAscii(PathToUtf8(root.lexically_normal()));
         for (const WatchRoot& w : watched)
         {
             if (r.size() >= w.NormalizedRoot.size()
@@ -2094,7 +2178,7 @@ void MaterialSystem::LogShaderEditWatchCoverage() const
         std::string& bucket = w ? covered : uncovered;
         if (!bucket.empty())
             bucket += ", ";
-        bucket += "'" + root.generic_string() + "'";
+        bucket += "'" + PathToUtf8(root) + "'";
         if (w)
             bucket += " (via " + w->Alias + ")";
     }
@@ -2300,12 +2384,13 @@ void MaterialSystem::CompileMaterialPipeline(Material& mat, const MaterialDocume
     // every lane. Bound HERE, with the pipeline: a compile that failed above
     // left the previous shader running and its lanes untouched.
     m_RuntimeMaterialRegistry.ApplyPropertyTable(mat, ResolveDeclaredProperties(doc, mat.GetMaterialAssetPath()));
+    RefreshZeroEnvelopeSnapshot(mat, true);
 
     {
         // Per-flags interned ids reference the previous m_GraphicsPipelineId.
         // Drop them here so the next draw re-derives against the new base.
         std::lock_guard lock(*mat.m_PerFlagsIdMutex);
-        mat.m_PerFlagsId.clear();
+        mat.m_PerFlagsId.Clear();
     }
     ++mat.m_Version;
 
@@ -2335,6 +2420,22 @@ bool MaterialSystem::IsBaseCompileInFlight(const GUID& guid) const
     return m_BaseCompileInFlight.find(guid) != m_BaseCompileInFlight.end();
 }
 
+struct MaterialSystem::AsyncBaseCompile
+{
+    GUID Guid;
+    ShaderCacheKey CacheKey;
+    MaterialCompileSpec Spec;
+    // The published build context at the submit. A later write of the live context does not reach it.
+    std::shared_ptr<const Rendering::MaterialBuildContext> BuildContext;
+    Rendering::DerivedBlendState Blend;
+    Rendering::CullModeFlags CullMode{};
+    Rendering::FrontFace Winding{};
+    Rendering::VertexAttributeFlags VertexFlags{};
+    std::string MaterialName;
+    std::filesystem::path MaterialAssetPath;
+    Rendering::IDevice* Device = nullptr;
+};
+
 void MaterialSystem::SubmitAsyncBaseCompile(const GUID& guid, Material& mat,
                                             const MaterialDocument& doc)
 {
@@ -2352,10 +2453,8 @@ void MaterialSystem::SubmitAsyncBaseCompile(const GUID& guid, Material& mat,
         return;
     }
 
-    // The worker snapshots the build context by value; populate it here on the
-    // main thread first (not thread-safe to populate). If it is still cold, fall
-    // back to the inline compile — which applies its own readiness guard — rather
-    // than dispatching a worker that would capture an empty AdapterShaderDir.
+    // Populate the build context here on the main thread. If it is still cold, compile inline: a worker
+    // would get an empty AdapterShaderDir.
     if (!EnsureMaterialBuildContextReady())
     {
         CompileMaterialPipeline(mat, doc);
@@ -2395,9 +2494,6 @@ void MaterialSystem::SubmitAsyncBaseCompile(const GUID& guid, Material& mat,
         : DebugCullMode();
     const Rendering::FrontFace frontFace = DebugFrontFace();
     const Rendering::VertexAttributeFlags vertexFlags = variantKey.vertexFlags;
-    const std::string materialName = mat.GetName();
-    const std::filesystem::path materialAssetPath = mat.GetMaterialAssetPath();
-    const Rendering::MaterialBuildContext buildContext = m_MaterialBuildContext;
     // Q6 RebuildDevice: the worker captures this raw IDevice*, which is safe
     // because the IDevice POINTER survives RebuildDevice by design (the rebuild
     // is in place). A publish that straddles a rebuild is benign for the same
@@ -2407,28 +2503,39 @@ void MaterialSystem::SubmitAsyncBaseCompile(const GUID& guid, Material& mat,
     // IsPipelineAlive — so nothing rebuild-side needs to drain
     // m_PendingPipelinePublishes or m_BaseCompileInFlight.
     Rendering::IDevice* device = m_Device;
-    auto* cache = &m_ShaderCompilationCache;
 
-    SubmitTrackedPrewarm(TrackLoadWork(
-        LoadWork::BaseCompile, materialName, PrewarmOrigin::OnDemand,
-        [this, guid, cacheKey, spec, buildContext, derivedBlend, cullMode, frontFace,
-         vertexFlags, materialName, materialAssetPath, device, cache]() mutable
-        {
-            // Compile the SPIR-V (mutex-guarded, single-flight) and intern the base
-            // pipeline (thread-safe device cache) entirely off the main thread.
-            auto variant = cache->GetOrCompile(cacheKey, spec, buildContext, materialName, materialAssetPath,
-                                               device->PreferredShaderSource());
-            Rendering::GraphicsPipelineId pipelineId{};
-            if (variant)
-                pipelineId = InternBaseMaterialPipeline(*device, variant, vertexFlags, cullMode,
-                                                        frontFace, derivedBlend, materialName);
-            // Hand the result (tagged with the key it was compiled against) to the
-            // serial frame-begin thread. A failed compile still enqueues (invalid
-            // id) so the drain clears the in-flight guard.
-            std::lock_guard<std::mutex> lk(m_PendingPublishMutex);
-            m_PendingPipelinePublishes.push_back(
-                {guid, pipelineId, variant ? variant->meta : nullptr, cacheKey});
-        }));
+    AsyncBaseCompile compile{.Guid = guid,
+                             .CacheKey = std::move(cacheKey),
+                             .Spec = std::move(spec),
+                             .BuildContext = m_PublishedMaterialBuildContext,
+                             .Blend = derivedBlend,
+                             .CullMode = cullMode,
+                             .Winding = frontFace,
+                             .VertexFlags = vertexFlags,
+                             .MaterialName = mat.GetName(),
+                             .MaterialAssetPath = mat.GetMaterialAssetPath(),
+                             .Device = device};
+    SubmitTrackedPrewarm(TrackLoadWork(LoadWork::BaseCompile, mat.GetName(), PrewarmOrigin::OnDemand,
+                                       [this, compile = std::move(compile)] { RunAsyncBaseCompile(compile); }));
+}
+
+void MaterialSystem::RunAsyncBaseCompile(const AsyncBaseCompile& compile)
+{
+    // Compile the SPIR-V (mutex-guarded, single-flight) and intern the base
+    // pipeline (thread-safe device cache) entirely off the main thread.
+    auto variant = m_ShaderCompilationCache.GetOrCompile(compile.CacheKey, compile.Spec, *compile.BuildContext,
+                                                         compile.MaterialName, compile.MaterialAssetPath,
+                                                         compile.Device->PreferredShaderSource());
+    Rendering::GraphicsPipelineId pipelineId{};
+    if (variant)
+        pipelineId = InternBaseMaterialPipeline(*compile.Device, variant, compile.VertexFlags, compile.CullMode,
+                                                compile.Winding, compile.Blend, compile.MaterialName);
+    // Hand the result (tagged with the key it was compiled against) to the
+    // serial frame-begin thread. A failed compile still enqueues (invalid
+    // id) so the drain clears the in-flight guard.
+    std::lock_guard<std::mutex> lock(m_PendingPublishMutex);
+    m_PendingPipelinePublishes.push_back(
+        {compile.Guid, pipelineId, variant ? variant->meta : nullptr, compile.CacheKey});
 }
 
 void MaterialSystem::RedriveAsyncBaseCompile(const GUID& guid, Material& mat)
@@ -2561,11 +2668,12 @@ void MaterialSystem::ApplyPendingPipelinePublishes()
         compiled.vertexModifier = rec.CompiledKey.Source.VertexModifierPath;
         m_RuntimeMaterialRegistry.ApplyPropertyTable(
             *mat, ResolveDeclaredProperties(compiled, mat->GetMaterialAssetPath()));
+        RefreshZeroEnvelopeSnapshot(*mat, true);
         {
             // Per-flags interned ids reference the previous (invalid) base — drop
             // them so the next draw re-derives against the published base.
             std::lock_guard lock(*mat->m_PerFlagsIdMutex);
-            mat->m_PerFlagsId.clear();
+            mat->m_PerFlagsId.Clear();
         }
         // Version bump retires any stale variant-cache entries keyed on the old
         // MaterialVersion; the material re-enters the draw stream next frame.
@@ -2606,8 +2714,8 @@ void MaterialSystem::PrewarmMaterialBaseShader(const MaterialDocument& doc,
     if (!engine.IsInitialized())
         return;
 
-    // Worker captures buildContext by value below — populate before the snapshot
-    // so the async compile sees a valid AdapterShaderDir.
+    // The worker holds the published build context — populate it first so the
+    // async compile sees a valid AdapterShaderDir.
     if (!EnsureMaterialBuildContextReady())
         return;
 
@@ -2623,16 +2731,16 @@ void MaterialSystem::PrewarmMaterialBaseShader(const MaterialDocument& doc,
     // The identity the eventual draw-time key derives from the same document and asset path.
     cacheKey.Source = MakeShaderSourceKey(spec.surfaceShaderPath, spec.vertexModifierPath, materialAssetPath);
 
-    const Rendering::MaterialBuildContext buildContext = m_MaterialBuildContext;
     auto* cache = &m_ShaderCompilationCache;
     const std::string materialName = doc.materialName.empty() ? std::string("<prewarm>") : doc.materialName;
     const Rendering::ShaderSourceKind sourceKind = m_Device->PreferredShaderSource();
 
     SubmitTrackedPrewarm(TrackLoadWork(
         LoadWork::BaseCompile, materialName, PrewarmOrigin::OnDemand,
-        [cache, cacheKey, spec, buildContext, materialName, materialAssetPath, sourceKind]() mutable
+        [cache, cacheKey, spec, buildContext = m_PublishedMaterialBuildContext, materialName, materialAssetPath,
+         sourceKind]() mutable
         {
-            cache->GetOrCompile(cacheKey, spec, buildContext, materialName, materialAssetPath, sourceKind);
+            cache->GetOrCompile(cacheKey, spec, *buildContext, materialName, materialAssetPath, sourceKind);
         }));
 }
 
@@ -2896,7 +3004,7 @@ Rendering::ShaderVariantKey MaterialSystem::DeriveRegistrationVariantKey(
     // to the simple form, which is what keeps "a modifier implies one of the two bits"
     // true for the depth classifiers everywhere.
     EnsureMaterialBuildContextReady();
-    Rendering::ApplyVertexModifierKeyword(key, resolvedDoc.vertexModifier,
+    Rendering::ApplyVertexModifierKeyword(key, resolvedDoc,
                                           materialAssetPath.parent_path(),
                                           m_MaterialBuildContext);
     outParallaxRefusal = ApplyParallaxKeywordDescribingRefusal(key, resolvedDoc, materialAssetPath, surfaceSlots);
@@ -2958,9 +3066,57 @@ void MaterialSystem::ReportParallaxRefusal(Material& mat, std::string refusal)
         return;
     Logger::Log::Warning("Material '{}' ({}): {}. It renders without parallax.", mat.GetName(),
                          mat.GetMaterialAssetPath().empty() ? mat.GetGuid().ToString()
-                                                            : mat.GetMaterialAssetPath().string(),
+                                                            : PathToUtf8(mat.GetMaterialAssetPath()),
                          mat.m_ParallaxRefusal);
 }
+
+namespace
+{
+// The inputs of one variant prewarm, taken on the main thread.
+struct VariantPrewarm
+{
+    ShaderCompilationCache* Cache = nullptr;
+    Rendering::ShaderVariantKey VariantKey;
+    MaterialCompileSpec Spec;
+    MaterialAlphaMode AlphaMode{};
+    bool IgnoresVertexColor = false;
+    // The published build context at the submit. A later write of the live context does not reach it.
+    std::shared_ptr<const Rendering::MaterialBuildContext> BuildContext;
+    std::string MaterialName;
+    std::filesystem::path MaterialAssetPath;
+    // The world pass keywords that RenderServices resolves from the loaded pipeline, so the prewarm matches it.
+    // GetOrCompileColorVariantImpl compiles a variant that a later blueprint change asks for.
+    MaterialKeyword ColorPassKeywords{};
+    Rendering::ShaderSourceKind SourceKind{};
+    // ShutdownPhaseA waits for the task to end, so the flag stays valid.
+    const std::atomic<bool>* Shutdown = nullptr;
+};
+
+// Compiles the prewarm variants of `prewarm` into the shader cache and stops at shutdown. Runs on a job worker.
+void RunVariantPrewarm(const VariantPrewarm& prewarm)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const auto keys = MaterialPrewarmVariantKeys(prewarm.VariantKey, prewarm.ColorPassKeywords,
+                                                 prewarm.Spec.customVertexShader, prewarm.AlphaMode,
+                                                 prewarm.IgnoresVertexColor);
+    for (const auto& key : keys)
+    {
+        if (prewarm.Shutdown->load(std::memory_order_relaxed))
+            return;
+        ShaderCacheKey variantCacheKey{};
+        variantCacheKey.Source = MakeShaderSourceKey(prewarm.Spec.surfaceShaderPath, prewarm.Spec.vertexModifierPath,
+                                                     prewarm.MaterialAssetPath);
+        variantCacheKey.VariantKey = key;
+        prewarm.Cache->GetOrCompile(variantCacheKey, prewarm.Spec, *prewarm.BuildContext, prewarm.MaterialName,
+                                    prewarm.MaterialAssetPath, prewarm.SourceKind);
+    }
+
+    const double milliseconds = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    Logger::Log::Trace("[Prewarm] '{}' {} variants: {:.1f}ms (background)", prewarm.MaterialName, keys.size(),
+                       milliseconds);
+}
+} // namespace
 
 void MaterialSystem::PrewarmMaterialVariantSet(const Rendering::ShaderVariantKey& variantKey,
                                                const MaterialCompileSpec& spec,
@@ -2978,58 +3134,29 @@ void MaterialSystem::PrewarmMaterialVariantSet(const Rendering::ShaderVariantKey
     if (!engine.IsInitialized())
         return;
 
-    // Populate the build context before snapshotting it for the worker. Without
-    // this, on first-frame prewarm the editor asset source may not be mounted
-    // yet, the worker would capture an empty AdapterShaderDir, and the compile
-    // would silently fail (the cache layer at commit 1cdfe9621 prevents the
-    // poisoning, but pre-population means the work isn't wasted at all).
+    // Populate the build context first: on a first-frame prewarm the editor source can be unmounted, and a
+    // compile with an empty AdapterShaderDir fails.
     if (!EnsureMaterialBuildContextReady())
         return;
 
-    // Snapshot the build context by value — the worker reads its copy freely.
-    // m_MaterialBuildContext is NOT immutable: EnsureMaterialBuildContextReady
-    // re-derives the mount-derived fields (including AdapterShaderDir) whenever
-    // the source set moves, and a project switch resets it outright. Copying
-    // here is what keeps the worker off that mutation.
-    const Rendering::MaterialBuildContext buildContext = m_MaterialBuildContext;
-    auto* cache = &m_ShaderCompilationCache;
-
-    // The color/world pass keyword set is resolved on the RenderServices side
-    // (ResolveWorldPassKeywordsForPrewarm reads blueprint/view state) and passed
-    // in, so prewarm matches whatever pipeline is loaded (IBL in the editor's
-    // ForwardPlus.rendergraph, non-IBL in WASDDemo) without the
-    // facade reaching into blueprint/view state (§0.3). GetOrCompileColorVariantImpl's
-    // self-heal remains the safety net if the blueprint changes after prewarm.
-    const MaterialKeyword colorPassKw = colorPassKeywords;
-    const Rendering::ShaderSourceKind sourceKind = m_Device->PreferredShaderSource();
-
-    // ShutdownPhaseA waits for this task to end, so the flag pointer stays valid.
-    const std::atomic<bool>* shutdown = &m_PrewarmShutdown;
-
-    SubmitTrackedPrewarm(TrackLoadWork(
-        LoadWork::BaseCompile, materialName, origin,
-        [cache, variantKey, spec, alphaMode, ignoresVertexColor, buildContext, materialName, materialAssetPath,
-         colorPassKw, sourceKind, shutdown]() mutable
-        {
-            using Clock = std::chrono::high_resolution_clock;
-            const auto t0 = Clock::now();
-            const auto keys = MaterialPrewarmVariantKeys(variantKey, colorPassKw, spec.customVertexShader,
-                                                         alphaMode, ignoresVertexColor);
-            for (const auto& key : keys)
-            {
-                if (shutdown->load(std::memory_order_relaxed))
-                    return;
-                ShaderCacheKey ck{};
-                ck.Source = MakeShaderSourceKey(spec.surfaceShaderPath, spec.vertexModifierPath, materialAssetPath);
-                ck.VariantKey = key;
-                cache->GetOrCompile(ck, spec, buildContext, materialName, materialAssetPath, sourceKind);
-            }
-
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            Logger::Log::Trace("[Prewarm] '{}' {} variants: {:.1f}ms (background)", materialName, keys.size(), ms);
-        }),
-        origin == PrewarmOrigin::ProjectWarmUp ? JobSystem::JobPriority::Background
-                                               : JobSystem::JobPriority::Normal,
+    // The worker holds the published build context. m_MaterialBuildContext changes
+    // when the source set moves or a project switch resets it; the published copy
+    // that the worker holds does not.
+    VariantPrewarm prewarm{.Cache = &m_ShaderCompilationCache,
+                           .VariantKey = variantKey,
+                           .Spec = spec,
+                           .AlphaMode = alphaMode,
+                           .IgnoresVertexColor = ignoresVertexColor,
+                           .BuildContext = m_PublishedMaterialBuildContext,
+                           .MaterialName = materialName,
+                           .MaterialAssetPath = materialAssetPath,
+                           .ColorPassKeywords = colorPassKeywords,
+                           .SourceKind = m_Device->PreferredShaderSource(),
+                           .Shutdown = &m_PrewarmShutdown};
+    SubmitTrackedPrewarm(
+        TrackLoadWork(LoadWork::BaseCompile, materialName, origin,
+                      [prewarm = std::move(prewarm)] { RunVariantPrewarm(prewarm); }),
+        origin == PrewarmOrigin::ProjectWarmUp ? JobSystem::JobPriority::Background : JobSystem::JobPriority::Normal,
         origin);
 }
 

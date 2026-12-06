@@ -1,15 +1,13 @@
-// Deterministic unit tests for the C9 NativeScriptManager skeleton.
-//
-// Covers the parts that are pure logic — extension classification, the
-// Initialize/Shutdown lifecycle, and the play-mode hot-reload deferral flag. The
-// async file-watch path (OS events + 300ms debounce) is intentionally NOT tested
-// here; it is exercised end-to-end once the build/load pipeline lands (C10+),
-// where the behavior is observable without racing the watcher thread.
+// NativeScriptManager tests: extension classification, the Initialize/Shutdown lifecycle, play-mode
+// reload deferral, the source digest, and which watcher events the manager takes as a source change.
 
 #include "Core/ApplicationPaths.h"
+#include "Engine/Build/CancellableShellProcess.h"
 #include "Engine/Build/BuildPipeline.h"
 #include "Engine/Build/MacBundleAssembler.h"
 #include "Engine/Build/NativeScriptStaging.h"
+#include "FileSystem/ScopedFileLock.h"
+#include "FileSystem/SharedFileRead.h" // ReadFileTextShared
 #include "Memory/FrameMemory.h"
 #include "Memory/Testing/SimulatedFrame.h"
 #include "NativeScripting/BuildCacheRecord.h"
@@ -18,19 +16,29 @@
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "NativeScripting/NativeSourceTree.h"
+#include "NativeSourceTree.h" // private: NativeSourceTree, the extension lists
 #include "NativeScripting/PrebuiltModuleBinaries.h"
 #include "NativeScripting/SdkManifest.h"
 #include "NativeScripting/ToolchainFingerprint.h"
 #include "NativeScripting/UserSystemRegistry.h"
+#include "Platform/Process.h" // EnvironmentEdit
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h" // Split
 #include "StampedBinary.h"
 
+#include "EngineLogCapture.h"
 #include "InFlightModuleBuild.h"
+#include "../TestEnvVar.h"
 #include "../TestTempDir.h"
+#include "../WatchedFileEvents.h"
 
+#include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/Entity.h" // full ECS::World definition (ECS.h only forward-declares it)
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -38,6 +46,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace ns = GameEngine::NativeScripting;
@@ -167,9 +176,9 @@ TEST(NativeScriptManager, TickBeforeInitializeIsSafe)
 }
 
 // ---------------------------------------------------------------------------
-// B10 (near-term): project open prunes active/ shadow copies that no build
-// references — the content-addressed copies otherwise accrue one file per
-// distinct build forever. Files only; the cache-referenced DLL survives.
+// Project open prunes the builds in active/ that neither the build record nor the
+// stamp names: each build is a folder (the copy and its debug data), which would
+// otherwise accrue one per link forever.
 // ---------------------------------------------------------------------------
 namespace
 {
@@ -189,8 +198,18 @@ void WriteFileInTree(const fs::path& path, const char* bytes)
     WriteFileBytes(path, bytes);
 }
 
-// A project-shaped cache layout: build/ + active/ with three shadow copies, the
-// middle one referenced by build/last_build.txt (digest\n dllPath\n abiDigest\n).
+// The source digest of a module rooted at `sourceRoot` in the package `packageRoot`
+// (empty for a project's own scripts), with no include folder.
+std::uint64_t HashModuleSources(const fs::path& sourceRoot, const fs::path& packageRoot)
+{
+    ns::NativeBuildConfig config;
+    config.SourceDir = sourceRoot;
+    config.PackageRootDir = packageRoot;
+    return ns::NativeSourceTree(config).Hash(0);
+}
+
+// A project-shaped cache layout: build/ + active/ with four builds, each a folder that holds the
+// copy and its debug data, and a loose file that no build is.
 ns::NativeBuildConfig MakePruneFixture(const fs::path& root)
 {
     std::error_code ec;
@@ -200,54 +219,208 @@ ns::NativeBuildConfig MakePruneFixture(const fs::path& root)
     config.BuildDir = root / "build";
     config.ActiveDir = root / "active";
     fs::create_directories(config.BuildDir, ec);
-    fs::create_directories(config.ActiveDir, ec);
-    WriteFileBytes(config.ActiveDir / "UserScripts_aaaaaaaa.dll", "stale-a");
-    WriteFileBytes(config.ActiveDir / "UserScripts_bbbbbbbb.dll", "referenced");
-    WriteFileBytes(config.ActiveDir / "UserScripts_cccccccc.dll", "stale-c");
+    for (const char* hash : {"aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd"})
+    {
+        WriteFileInTree(config.ActiveDir / hash / ("UserScripts_" + std::string(hash) + ".dll"), hash);
+        WriteFileInTree(config.ActiveDir / hash / "UserScripts.pdb", hash);
+    }
+    WriteFileBytes(config.ActiveDir / "UserScripts_eeeeeeee.dll", "loose");
     return config;
 }
 } // namespace
 
-TEST(NativeScriptManager, ProjectOpenPrunesShadowCopiesUnreferencedByBuildCache)
+// The build that the record names and the build that the stamp names (the newest link, which can be a
+// build of another process) stay with their debug data; every other build goes.
+TEST(NativeScriptManager, ProjectOpenPrunesTheBuildsThatNeitherTheRecordNorTheStampNames)
 {
     const fs::path root = fs::temp_directory_path() / "ge_nsm_prune";
     ns::NativeBuildConfig config = MakePruneFixture(root);
-    const fs::path referenced = config.ActiveDir / "UserScripts_bbbbbbbb.dll";
+    const fs::path recorded = config.ActiveDir / "bbbbbbbb" / "UserScripts_bbbbbbbb.dll";
+    const fs::path stamped = config.ActiveDir / "dddddddd" / "UserScripts_dddddddd.dll";
     {
         std::ofstream cache(config.BuildDir / "last_build.txt", std::ios::trunc);
-        cache << "digest\n" << referenced.generic_string() << "\nabidigest\n";
+        cache << "digest\n" << recorded.generic_string() << "\nabidigest\n";
     }
-    // Directories under active/ (and their contents) are not the prune's business.
-    std::error_code ec;
-    fs::create_directories(config.ActiveDir / "keep_dir", ec);
-    WriteFileBytes(config.ActiveDir / "keep_dir" / "nested.dll", "nested");
+    WriteFileBytes(config.ActiveDir / "UserScripts.stamp", (stamped.generic_string() + "\n").c_str());
 
     ns::NativeScriptManager mgr;
     ASSERT_TRUE(mgr.Initialize(nullptr));
     mgr.SetBuildConfig(config); // the project-open prune point
 
-    EXPECT_TRUE(fs::exists(referenced, ec)) << "cache-referenced shadow copy must survive";
-    EXPECT_FALSE(fs::exists(config.ActiveDir / "UserScripts_aaaaaaaa.dll", ec));
-    EXPECT_FALSE(fs::exists(config.ActiveDir / "UserScripts_cccccccc.dll", ec));
-    EXPECT_TRUE(fs::exists(config.ActiveDir / "keep_dir" / "nested.dll", ec)) << "prune is files-only";
+    std::error_code ec;
+    EXPECT_TRUE(fs::exists(recorded, ec)) << "the recorded build must stay";
+    EXPECT_TRUE(fs::exists(config.ActiveDir / "bbbbbbbb" / "UserScripts.pdb", ec)) << "its debug data must stay";
+    EXPECT_TRUE(fs::exists(stamped, ec)) << "the stamped build must stay";
+    EXPECT_TRUE(fs::exists(config.ActiveDir / "UserScripts.stamp", ec));
+    EXPECT_FALSE(fs::exists(config.ActiveDir / "aaaaaaaa", ec));
+    EXPECT_FALSE(fs::exists(config.ActiveDir / "cccccccc", ec));
+    EXPECT_FALSE(fs::exists(config.ActiveDir / "UserScripts_eeeeeeee.dll", ec));
 
     mgr.Shutdown();
     fs::remove_all(root, ec);
 }
 
-TEST(NativeScriptManager, ProjectOpenWithoutBuildCachePrunesAllShadowCopies)
+TEST(NativeScriptManager, ProjectOpenWithoutBuildCachePrunesAllCopies)
 {
     const fs::path root = fs::temp_directory_path() / "ge_nsm_prune_nocache";
-    ns::NativeBuildConfig config = MakePruneFixture(root); // no last_build.txt written
+    ns::NativeBuildConfig config = MakePruneFixture(root); // no last_build.txt and no stamp written
 
     ns::NativeScriptManager mgr;
     ASSERT_TRUE(mgr.Initialize(nullptr));
     mgr.SetBuildConfig(config);
 
     std::error_code ec;
-    EXPECT_TRUE(fs::is_empty(config.ActiveDir, ec)) << "every unreferenced shadow copy is dead";
+    // Only the build lock stays, which the prune held while it deleted.
+    std::vector<fs::path> left;
+    for (const fs::directory_entry& entry : fs::directory_iterator(config.ActiveDir, ec))
+        left.push_back(entry.path().filename());
+    EXPECT_EQ(left, std::vector<fs::path>{ns::kNativeBuildLockFileName}) << "every unreferenced build is dead";
 
     mgr.Shutdown();
+    fs::remove_all(root, ec);
+}
+
+// Another build (an IDE's) that holds the build lock can be copying its build into the active folder:
+// the prune then deletes nothing.
+TEST(NativeScriptManager, ThePruneDeletesNothingWhileAnotherBuildHoldsTheLock)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_nsm_prune_locked";
+    ns::NativeBuildConfig config = MakePruneFixture(root);
+    std::vector<fs::path> before;
+    std::error_code ec;
+    for (const fs::directory_entry& entry : fs::directory_iterator(config.ActiveDir, ec))
+        before.push_back(entry.path().filename());
+    const GameEngine::FileSystem::ScopedFileLock otherBuild(config.ActiveDir / ns::kNativeBuildLockFileName);
+    ASSERT_TRUE(otherBuild.IsLocked()) << otherBuild.FailureReason();
+
+    ns::NativeScriptManager mgr;
+    ASSERT_TRUE(mgr.Initialize(nullptr));
+    mgr.SetBuildConfig(config); // no record and no stamp: every build would go
+
+    std::vector<fs::path> after;
+    for (const fs::directory_entry& entry : fs::directory_iterator(config.ActiveDir, ec))
+        if (entry.path().filename() != ns::kNativeBuildLockFileName)
+            after.push_back(entry.path().filename());
+    EXPECT_EQ(after, before) << "the prune deleted a build while another build held the lock";
+    mgr.Shutdown();
+}
+
+// A build whose image a process still holds (an image that stays mapped after a reload, a Player, a
+// second editor) stays whole: the image goes first, and when it cannot, the debug data stays with it.
+TEST(NativeScriptManager, ABuildWhoseImageIsHeldKeepsItsDebugData)
+{
+#if !defined(_WIN32)
+    GTEST_SKIP() << "macOS and Linux delete a file that a process holds open, so no build can stay for that reason";
+#else
+    const fs::path root = fs::temp_directory_path() / "ge_nsm_prune_held";
+    ns::NativeBuildConfig config = MakePruneFixture(root);
+    const fs::path heldImage = config.ActiveDir / "aaaaaaaa" / "UserScripts_aaaaaaaa.dll";
+    std::error_code ec;
+    {
+        std::ifstream held(heldImage, std::ios::binary); // the CRT opens it without delete sharing
+        ASSERT_TRUE(held.is_open());
+
+        ns::NativeScriptManager mgr;
+        ASSERT_TRUE(mgr.Initialize(nullptr));
+        mgr.SetBuildConfig(config); // no record and no stamp: every build that can go, goes
+        mgr.Shutdown();
+
+        EXPECT_TRUE(fs::exists(heldImage, ec));
+        EXPECT_TRUE(fs::exists(config.ActiveDir / "aaaaaaaa" / "UserScripts.pdb", ec))
+            << "the build lost its debug data while its image was held";
+        EXPECT_FALSE(fs::exists(config.ActiveDir / "cccccccc", ec)) << "a build that nothing holds stayed";
+    }
+    fs::remove_all(root, ec);
+#endif
+}
+
+namespace
+{
+// A directory link at `link` to `target`: a junction on Windows, which needs no privilege; a symbolic
+// link elsewhere. False when the link cannot be made.
+bool MakeDirectoryLink(const fs::path& link, const fs::path& target)
+{
+#if defined(_WIN32)
+    const GameEngine::ShellProcessResult made = GameEngine::RunProcessCaptured(
+        "cmd.exe", {"/c", "mklink", "/J", link.string(), target.string()});
+    std::error_code ec;
+    return made.exitCode == 0 && fs::exists(link, ec);
+#else
+    std::error_code ec;
+    fs::create_directory_symlink(target, link, ec);
+    return !ec;
+#endif
+}
+} // namespace
+
+// The prune never follows a link: a directory link among the builds of the active folder is removed as one
+// entry, and nothing in the folder that it points to, outside the build cache, is deleted.
+TEST(NativeScriptManager, ThePruneNeverFollowsALinkOutOfTheActiveFolder)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_nsm_prune_link";
+    ns::NativeBuildConfig config = MakePruneFixture(root);
+    const fs::path outside = root / "outside";
+    WriteFileInTree(outside / "UserScripts_ffffffff.dll", "outside image");
+    WriteFileInTree(outside / "UserScripts.pdb", "outside debug data");
+    ASSERT_TRUE(MakeDirectoryLink(config.ActiveDir / "ffffffff", outside)) << "the test could not make a directory link";
+
+    ns::NativeScriptManager mgr;
+    ASSERT_TRUE(mgr.Initialize(nullptr));
+    mgr.SetBuildConfig(config); // no record and no stamp: every build would go
+    mgr.Shutdown();
+
+    std::error_code ec;
+    EXPECT_TRUE(fs::exists(outside / "UserScripts_ffffffff.dll", ec)) << "the prune followed the link and deleted an image";
+    EXPECT_TRUE(fs::exists(outside / "UserScripts.pdb", ec)) << "the prune followed the link and deleted debug data";
+    EXPECT_FALSE(fs::exists(config.ActiveDir / "ffffffff", ec)) << "the link itself stayed";
+    fs::remove_all(root, ec);
+}
+
+// A directory link deeper inside a build folder is removed with the folder, and nothing in the folder
+// that it points to is deleted.
+TEST(NativeScriptManager, ThePruneNeverFollowsALinkInsideABuildFolder)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_nsm_prune_inner_link";
+    ns::NativeBuildConfig config = MakePruneFixture(root);
+    const fs::path outside = root / "outside";
+    WriteFileInTree(outside / "UserScripts_ffffffff.dll", "outside image");
+    WriteFileInTree(outside / "UserScripts.pdb", "outside debug data");
+    ASSERT_TRUE(MakeDirectoryLink(config.ActiveDir / "aaaaaaaa" / "inner", outside))
+        << "the test could not make a directory link";
+
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(nullptr));
+    manager.SetBuildConfig(config); // no record and no stamp: every build would go
+    manager.Shutdown();
+
+    std::error_code ec;
+    EXPECT_TRUE(fs::exists(outside / "UserScripts_ffffffff.dll", ec)) << "the prune followed the inner link";
+    EXPECT_TRUE(fs::exists(outside / "UserScripts.pdb", ec)) << "the prune followed the inner link";
+    EXPECT_FALSE(fs::exists(config.ActiveDir / "aaaaaaaa", ec)) << "the build folder stayed";
+    fs::remove_all(root, ec);
+}
+
+// A link to a file among the builds is removed as one entry, and the file that it points to stays.
+TEST(NativeScriptManager, ThePruneRemovesALinkToAFileAndKeepsTheFile)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_nsm_prune_file_link";
+    ns::NativeBuildConfig config = MakePruneFixture(root);
+    const fs::path outsideFile = root / "outside" / "UserScripts_ffffffff.dll";
+    WriteFileInTree(outsideFile, "outside image");
+    std::error_code ec;
+    fs::create_symlink(outsideFile, config.ActiveDir / "UserScripts_ffffffff.dll", ec);
+    if (ec)
+        GTEST_SKIP() << "this account cannot make a symbolic link to a file (on Windows it needs Developer Mode): "
+                     << ec.message();
+
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(nullptr));
+    manager.SetBuildConfig(config); // no record and no stamp: every build would go
+    manager.Shutdown();
+
+    EXPECT_TRUE(fs::exists(outsideFile, ec)) << "the prune deleted the file that a link points to";
+    EXPECT_FALSE(fs::exists(fs::symlink_status(config.ActiveDir / "UserScripts_ffffffff.dll", ec)))
+        << "the link itself stayed";
     fs::remove_all(root, ec);
 }
 
@@ -266,7 +439,7 @@ TEST(NativeSourceTree, BuildOutputInsideTheSourceRootLeavesTheDigestAlone)
     WriteFileInTree(root / "Source" / "Widen.cpp", "void Widen() {}\n");
     WriteFileInTree(root / "Include" / "Widen.h", "#pragma once\n");
 
-    const std::uint64_t base = ns::HashWatchedNativeSources(root, {}, 0);
+    const std::uint64_t base = HashModuleSources(root, {});
 
     // What a build of this very module writes inside its own root.
     const fs::path buildDir = root / ".Cache" / "NativeScripts" / "build";
@@ -274,12 +447,12 @@ TEST(NativeSourceTree, BuildOutputInsideTheSourceRootLeavesTheDigestAlone)
     WriteFileInTree(buildDir / "CMakeFiles" / "4.0.0" / "CompilerIdCXX" / "CMakeCXXCompilerId.cpp",
                     "int main(int argc, char* argv[]) { return 0; }\n");
     WriteFileInTree(buildDir / "ShowIncludes" / "probe.h", "#pragma once\n");
-    EXPECT_EQ(ns::HashWatchedNativeSources(root, {}, 0), base)
+    EXPECT_EQ(HashModuleSources(root, {}), base)
         << "the module's own build output is not one of its sources";
 
     // A real edit still invalidates.
     WriteFileInTree(root / "Source" / "More.cpp", "void More() {}\n");
-    EXPECT_NE(ns::HashWatchedNativeSources(root, {}, 0), base)
+    EXPECT_NE(HashModuleSources(root, {}), base)
         << "a source added under the module's own tree must change the digest";
 
     fs::remove_all(root, ec);
@@ -294,10 +467,10 @@ TEST(NativeSourceTree, APackagesTestsFolderLeavesItsModuleDigestAlone)
     fs::remove_all(root, ec);
     WriteFileInTree(root / "Source" / "Widen.cpp", "void Widen() {}\n");
 
-    const std::uint64_t base = ns::HashWatchedNativeSources(root, root, 0);
+    const std::uint64_t base = HashModuleSources(root, root);
     WriteFileInTree(root / "Tests" / "WidenTests.cpp", "void WidenTests() {}\n");
-    EXPECT_EQ(ns::HashWatchedNativeSources(root, root, 0), base);
-    EXPECT_NE(ns::HashWatchedNativeSources(root, {}, 0), base) << "a project's own Tests folder is hashed";
+    EXPECT_EQ(HashModuleSources(root, root), base);
+    EXPECT_NE(HashModuleSources(root, {}), base) << "a project's own Tests folder is hashed";
 
     fs::remove_all(root, ec);
 }
@@ -315,6 +488,319 @@ TEST(NativeSourceTree, BuildOutputInsideTheSourceRootDoesNotOpenTheEmptyProjectG
     EXPECT_TRUE(ns::HasWatchedNativeSource(root));
 
     fs::remove_all(root, ec);
+}
+
+namespace
+{
+// A package with two halves, configured the way the collector configures them: the runtime half
+// rooted at Native/, the editor half rooted at Editor/ with a dependency on the whole runtime half.
+struct TwoHalfPackage
+{
+    fs::path Root;
+    ns::NativeBuildConfig Runtime;
+    ns::NativeBuildConfig Editor;
+};
+
+TwoHalfPackage MakeTwoHalfPackage(const fs::path& root)
+{
+    TwoHalfPackage package{root, {}, {}};
+    package.Runtime.SourceDir = root / "Native";
+    package.Runtime.PackageRootDir = root;
+    package.Runtime.BuildDir = root / ".Cache" / "NativeScripts" / "build";
+    package.Runtime.ActiveDir = root / ".Cache" / "NativeScripts" / "active";
+    package.Runtime.ModuleName = "Toolkit";
+    package.Editor = package.Runtime;
+    package.Editor.SourceDir = root / "Editor";
+    package.Editor.Dependencies = {ns::NativeModuleDependency{"Toolkit", "toolkit", root / "Native", root, {root / "Native"}}};
+    package.Editor.BuildDir = root / ".Cache" / "NativeScripts" / "build-editor";
+    package.Editor.ActiveDir = root / ".Cache" / "NativeScripts" / "active-editor";
+    package.Editor.ModuleName = "Toolkit.Editor";
+    WriteFileInTree(root / "Native" / "Options.h", "#pragma once\nstruct Options { int Depth; };\n");
+    WriteFileInTree(root / "Native" / "Tree.cpp", "int Tree() { return 1; }\n");
+    WriteFileInTree(root / "Editor" / "Plugin.cpp", "#include \"Options.h\"\n");
+    return package;
+}
+} // namespace
+
+// An editor half compiles against its runtime half's headers, so an edit of one of them changes
+// both modules. A runtime source edit changes the runtime module only.
+TEST(NativeSourceTree, AHeaderOfAnIncludedFolderIsASourceOfEveryModuleThatIncludesIt)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nst_included"));
+    const TwoHalfPackage package = MakeTwoHalfPackage(scratch.Path() / "toolkit");
+    const std::uint64_t runtimeBase = ns::NativeSourceTree(package.Runtime).Hash(0);
+    const std::uint64_t editorBase = ns::NativeSourceTree(package.Editor).Hash(0);
+
+    WriteFileInTree(package.Root / "Native" / "Options.h", "#pragma once\nstruct Options { int Depth; int Seed; };\n");
+    const std::uint64_t runtimeAfterHeader = ns::NativeSourceTree(package.Runtime).Hash(0);
+    const std::uint64_t editorAfterHeader = ns::NativeSourceTree(package.Editor).Hash(0);
+    EXPECT_NE(runtimeAfterHeader, runtimeBase);
+    EXPECT_NE(editorAfterHeader, editorBase) << "the editor half compiles against the edited header";
+
+    WriteFileInTree(package.Root / "Native" / "Tree.cpp", "int Tree() { return 2 + 0; }\n");
+    EXPECT_NE(ns::NativeSourceTree(package.Runtime).Hash(0), runtimeAfterHeader);
+    EXPECT_EQ(ns::NativeSourceTree(package.Editor).Hash(0), editorAfterHeader)
+        << "the editor half compiles no source of its runtime half";
+}
+
+// A header that moves from the include folder to the source root, with its name, time and size,
+// changes the digest: the module compiles it from another folder now.
+TEST(NativeSourceTree, AHeaderThatMovesBetweenFoldersChangesTheDigest)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nst_moved"));
+    ns::NativeBuildConfig editor;
+    editor.SourceDir = scratch.Path() / "Editor";
+    editor.Dependencies = {ns::NativeModuleDependency{"Shared", "shared", scratch.Path() / "Native", scratch.Path(),
+                                                      {scratch.Path() / "Native"}}};
+    // Sorted, the entries read the same with the header in either folder; only the folder tells them apart.
+    WriteFileInTree(editor.SourceDir / "Plugin.cpp", "void Plugin() {}\n");
+    WriteFileInTree(scratch.Path() / "Native" / "Shared.h", "#pragma once\n");
+    const std::uint64_t base = ns::NativeSourceTree(editor).Hash(0);
+
+    std::error_code ec;
+    fs::rename(scratch.Path() / "Native" / "Shared.h", editor.SourceDir / "Shared.h", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    EXPECT_NE(ns::NativeSourceTree(editor).Hash(0), base);
+}
+
+// A change of a dependency's public folders alone, with no file moved, changes the digest: the
+// cached build of the dependent used the old include path.
+TEST(NativeSourceTree, AChangeOfTheIncludeFoldersOfADependencyChangesTheDigest)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nst_include_dirs"));
+    const fs::path packageRoot = scratch.Path() / "sim-core";
+    ns::NativeBuildConfig project;
+    project.SourceDir = scratch.Path() / "Assets";
+    project.Dependencies = {ns::NativeModuleDependency{"SimCore", "sim-core", packageRoot / "Native", packageRoot,
+                                                       {packageRoot / "Native" / "Include"}}};
+    WriteFileInTree(project.SourceDir / "Game.cpp", "void Game() {}\n");
+    WriteFileInTree(packageRoot / "Native" / "Include" / "Sim" / "Queue.h", "#pragma once\n");
+    const std::uint64_t base = ns::NativeSourceTree(project).Hash(0);
+
+    project.Dependencies[0].IncludeDirs = {packageRoot / "Native"};
+    EXPECT_NE(ns::NativeSourceTree(project).Hash(0), base);
+}
+
+// A module that includes another package's module skips that package's Tests folder, as the
+// package's own module does: a test header there is no source of the dependent.
+TEST(NativeSourceTree, AnIncludeFolderOfAnotherPackageSkipsThatPackagesTestsFolder)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nst_dep_tests"));
+    const fs::path packageRoot = scratch.Path() / "Packages" / "sim-core";
+    ns::NativeBuildConfig project;
+    project.SourceDir = scratch.Path() / "Assets";
+    project.Dependencies = {ns::NativeModuleDependency{"SimCore", "sim-core", packageRoot, packageRoot,
+                                                       {packageRoot / "Include"}}};
+    WriteFileInTree(project.SourceDir / "Game.cpp", "void Game() {}\n");
+    WriteFileInTree(packageRoot / "Include" / "Sim" / "Queue.h", "#pragma once\n");
+    WriteFileInTree(packageRoot / "Source" / "Queue.cpp", "void Queue() {}\n");
+    const ns::NativeSourceTree tree(project);
+    const std::uint64_t base = tree.Hash(0);
+
+    const fs::path testHeader = packageRoot / "Tests" / "QueueFixture.h";
+    WriteFileInTree(testHeader, "#pragma once\n");
+    EXPECT_EQ(tree.Hash(0), base) << "a header of the package's Tests folder changed the dependent's digest";
+    EXPECT_FALSE(tree.Contains(testHeader));
+}
+
+// The watcher's test takes what the digest hashes: every source extension under the source root,
+// headers only under an include folder, nothing the ignore rules skip, and nothing outside the
+// module's folders. An SDK include folder holds no source of the module.
+TEST(NativeSourceTree, ContainsTheSourcesTheDigestHashesAndNothingElse)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nst_contains"));
+    TwoHalfPackage package = MakeTwoHalfPackage(scratch.Path() / "toolkit");
+    package.Editor.IncludeDirs = {scratch.Path() / "SDK" / "include"};
+    const ns::NativeSourceTree tree(package.Editor);
+
+    for (const std::string_view extension : ns::kNativeTranslationUnitExtensions)
+        EXPECT_TRUE(tree.Contains(package.Root / "Editor" / "Panels" / ("Panel" + std::string(extension)))) << extension;
+    for (const std::string_view extension : ns::kNativeHeaderExtensions)
+        EXPECT_TRUE(tree.Contains(package.Root / "Native" / "Panels" / ("Options" + std::string(extension)))) << extension;
+    EXPECT_TRUE(tree.Contains(package.Root / "Editor" / "Panel.CPP")) << "extensions compare without case";
+
+    EXPECT_FALSE(tree.Contains(package.Root / "Native" / "Tree.cpp")) << "an include folder gives headers only";
+    EXPECT_FALSE(tree.Contains(package.Root / "Editor" / "cmake-build-debug" / "Plugin.gen.cpp"))
+        << "a build tree inside the root is skipped as the walk skips it";
+    WriteFileInTree(package.Root / "Editor" / "Tools" / "build" / "CMakeCache.txt", "");
+    EXPECT_FALSE(tree.Contains(package.Root / "Editor" / "Tools" / "build" / "Probe.cpp"))
+        << "a folder with a tool output name and its marker file is skipped as the walk skips it";
+    EXPECT_FALSE(tree.Contains(package.Root / "Editor" / ".vscode" / "Probe.cpp")) << "a dot folder is skipped";
+    EXPECT_FALSE(tree.Contains(package.Root / "Editor" / "Notes.txt"));
+    EXPECT_FALSE(tree.Contains(package.Root / "EditorTools" / "Tool.cpp")) << "a sibling that shares a name prefix";
+    EXPECT_FALSE(tree.Contains(scratch.Path() / "SDK" / "include" / "Engine.h"));
+}
+
+namespace
+{
+// A file of each rule by which the generated project compiles no file the glob found, with the
+// rule; UserModuleBuildLoadTest builds the same files (TheBuildCompilesNoFileThatIsNoSource).
+struct SkippedFile
+{
+    const char* RelativePath;
+    const char* Rule;
+};
+constexpr SkippedFile kFilesThatAreNoSource[] = {
+    {".hidden/InDotFolder.cpp", "a folder whose name starts with a dot"},
+    {"Scripts/.DotFile.cpp", "a file whose name starts with a dot"},
+    {"Scripts/Skipped.cc", "an extension that the root's .assetignore names"},
+    {"Source/main.cpp", "a Player template source"},
+    {"source/PLAYERAPPLICATION.cpp", "a Player template source, in another case"},
+};
+} // namespace
+
+// The digest and the watcher skip each file that the generated project does not compile, so an
+// edit of it starts no rebuild. A file named like a template source below the root is a source.
+TEST(NativeSourceTree, AFileTheBuildDoesNotCompileIsNoSource)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nst_skipped"));
+    ns::NativeBuildConfig config;
+    config.SourceDir = scratch.Path() / "Assets";
+    WriteFileInTree(config.SourceDir / "Scripts" / "Keep.cpp", "void Keep() {}\n");
+    WriteFileInTree(config.SourceDir / ".assetignore", "*.cc\n");
+    const ns::NativeSourceTree tree(config);
+    const std::uint64_t base = tree.Hash(0);
+
+    for (const SkippedFile& skipped : kFilesThatAreNoSource)
+    {
+        const fs::path file = config.SourceDir / skipped.RelativePath;
+        WriteFileInTree(file, "#error not a source of the module\n");
+        EXPECT_EQ(tree.Hash(0), base) << skipped.Rule;
+        EXPECT_FALSE(tree.Contains(file)) << skipped.Rule;
+    }
+
+    const fs::path nested = config.SourceDir / "Scripts" / "Source" / "main.cpp";
+    WriteFileInTree(nested, "int NestedMain() { return 1; }\n");
+    EXPECT_NE(tree.Hash(0), base) << "the template rule holds only directly under the root";
+    EXPECT_TRUE(tree.Contains(nested));
+}
+
+// A source whose name the Windows code page cannot hold is hashed and recognized like any other.
+TEST(NativeSourceTree, ASourceWhoseNameTheCodePageCannotHoldIsASource)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nst_utf8"));
+    ns::NativeBuildConfig config;
+    config.SourceDir = scratch.Path() / "Assets";
+    WriteFileInTree(config.SourceDir / "Widen.cpp", "void Widen() {}\n");
+    const ns::NativeSourceTree tree(config);
+    const std::uint64_t base = tree.Hash(0);
+
+    const fs::path header = config.SourceDir / fs::path(u8"プロジェクト.h");
+    WriteFileInTree(header, "#pragma once\n");
+    EXPECT_NE(tree.Hash(0), base);
+    EXPECT_TRUE(tree.Contains(header));
+}
+
+namespace
+{
+constexpr std::chrono::seconds kWatchEventTimeout{10};
+
+// A project module rooted at <root>/Project/Assets, its build folders beside it.
+ns::NativeBuildConfig MakeProjectModuleConfig(const fs::path& root)
+{
+    ns::NativeBuildConfig config;
+    config.SourceDir = root / "Project" / "Assets";
+    config.BuildDir = root / "Project" / ".Cache" / "NativeScripts" / "build";
+    config.ActiveDir = root / "Project" / ".Cache" / "NativeScripts" / "active";
+    std::error_code ec;
+    fs::create_directories(config.SourceDir, ec);
+    return config;
+}
+
+// Writes `file` under `watchedFolder` and returns whether `manager` took the write as a change of
+// a module source. The witness runs after the manager's subscriptions (priority 0), so once it saw
+// the write the manager has seen it too: false means the manager dropped it.
+bool ManagerTakesTheWrite(const ns::NativeScriptManager& manager, const fs::path& watchedFolder, const fs::path& file)
+{
+    // The witness subscribes before the arming, so the folder keeps its watcher until the write.
+    TestUtils::FileEventWitness witness(watchedFolder, file.lexically_normal(), /*priority=*/-1);
+    if (!TestUtils::WaitUntilWatchingIsArmed(watchedFolder))
+    {
+        ADD_FAILURE() << "no watcher delivers events under " << GameEngine::PathToUtf8(watchedFolder);
+        return false;
+    }
+    WriteFileInTree(file, "// an edit\n");
+    const auto deadline = std::chrono::steady_clock::now() + kWatchEventTimeout;
+    while (witness.Count() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_GT(witness.Count(), 0) << "the watcher never reported " << GameEngine::PathToUtf8(file);
+    return manager.AreShippedModuleBuildsPending();
+}
+} // namespace
+
+// The build compiles every translation-unit extension, so an edit of a file of each is a change.
+TEST(NativeScriptManager, AnEditOfEachTranslationUnitExtensionIsAChange)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_watch_tu"));
+    const ns::NativeBuildConfig project = MakeProjectModuleConfig(scratch.Path());
+    for (const std::string_view extension : ns::kNativeTranslationUnitExtensions)
+    {
+        ns::NativeScriptManager manager;
+        ASSERT_TRUE(manager.Initialize(nullptr));
+        manager.SetBuildConfig(project);
+        manager.WatchSources();
+        const fs::path file = project.SourceDir / "Scripts" / ("Enemy" + std::string(extension));
+        EXPECT_TRUE(ManagerTakesTheWrite(manager, project.SourceDir, file)) << extension;
+        manager.Shutdown();
+    }
+}
+
+// A package module's sources, and the runtime half that an editor half includes, are watched like
+// the project's own scripts.
+TEST(NativeScriptManager, AnEditUnderAPackageModuleIsAChange)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_watch_pkg"));
+    const ns::NativeBuildConfig project = MakeProjectModuleConfig(scratch.Path());
+    const TwoHalfPackage package = MakeTwoHalfPackage(scratch.Path() / "Packages" / "toolkit");
+
+    {
+        ns::NativeScriptManager manager;
+        ASSERT_TRUE(manager.Initialize(nullptr));
+        manager.SetPackageModuleConfigs({package.Runtime});
+        manager.SetBuildConfig(project);
+        manager.WatchSources();
+        EXPECT_TRUE(ManagerTakesTheWrite(manager, package.Runtime.SourceDir, package.Root / "Native" / "Grow.h"));
+        manager.Shutdown();
+    }
+    {
+        ns::NativeScriptManager manager;
+        ASSERT_TRUE(manager.Initialize(nullptr));
+        manager.SetPackageModuleConfigs({package.Editor});
+        manager.SetBuildConfig(project);
+        manager.WatchSources();
+        EXPECT_TRUE(ManagerTakesTheWrite(manager, package.Root / "Native", package.Root / "Native" / "Options.h"))
+            << "the editor half's include folder is watched";
+        manager.Shutdown();
+    }
+}
+
+// A package builds into folders that may lie inside a module root; a write there, or into an SDK
+// include folder, is no change of a module, so a build does not start another one.
+TEST(NativeScriptManager, BuildOutputInAModuleRootAndSdkHeadersAreNotAChange)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_watch_skip"));
+    const fs::path packageRoot = scratch.Path() / "Packages" / "widen";
+    const fs::path sdkInclude = scratch.Path() / "SDK" / "include";
+    ns::NativeBuildConfig module;
+    module.SourceDir = packageRoot;
+    module.PackageRootDir = packageRoot;
+    module.BuildDir = packageRoot / ".Cache" / "NativeScripts" / "build";
+    module.ActiveDir = packageRoot / ".Cache" / "NativeScripts" / "active";
+    module.IncludeDirs = {sdkInclude};
+    module.ModuleName = "Widen";
+    WriteFileInTree(packageRoot / "Source" / "Widen.cpp", "void Widen() {}\n");
+    std::error_code ec;
+    fs::create_directories(sdkInclude, ec);
+
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(nullptr));
+    manager.SetPackageModuleConfigs({module});
+    manager.WatchSources();
+    EXPECT_FALSE(ManagerTakesTheWrite(manager, packageRoot, packageRoot / "cmake-build-debug" / "Widen.gen.cpp"));
+    EXPECT_FALSE(ManagerTakesTheWrite(manager, sdkInclude, sdkInclude / "Engine.h"));
+    EXPECT_TRUE(ManagerTakesTheWrite(manager, packageRoot, packageRoot / "Source" / "Widen.cpp"))
+        << "the manager watches the module, so the two writes above were seen and dropped";
+    manager.Shutdown();
 }
 
 // ---------------------------------------------------------------------------
@@ -724,7 +1210,8 @@ TEST(NativeScriptManager, MacExportNativeModuleIsWhereThePlayerLoadsIt)
     std::error_code ec;
     fs::remove_all(root, ec);
     const fs::path projectRoot = root / "Project";
-    const fs::path editorBuildDir = projectRoot / ".Cache" / "NativeScripts" / "build";
+    const fs::path editorBuildDir =
+        ns::NativeModuleCacheDir(projectRoot / ".Cache", ns::EngineBuildConfiguration()) / "build";
     fs::create_directories(editorBuildDir, ec);
     const fs::path editorDylib = editorBuildDir / "UserScripts.dylib";
     fs::copy_file(GE_MAC_BUNDLE_FIXTURE_DYLIB, editorDylib, ec);
@@ -778,7 +1265,8 @@ DevCacheProbe ProbeDevCacheLoad(const fs::path& root, const std::string& dllStem
                                 const std::string& recordEngineBuildId)
 {
     std::error_code ec;
-    const fs::path buildDir = root / "NativeScripts" / "build"; // package-module dev layout
+    // Package-module dev layout.
+    const fs::path buildDir = ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build";
     fs::create_directories(buildDir, ec);
     const fs::path dll = buildDir / (dllStem + ".dll");
     WriteFileBytes(dll, "not-a-real-dll");
@@ -811,6 +1299,138 @@ TEST(NativeScriptManager, DevCacheRecordFromAnotherEngineBuildIsSkippedBeforeThe
     EXPECT_EQ(probe.MapBegins, 0) << "the stale DLL was mapped anyway — the crash this gate exists to stop";
 
     fs::remove_all(root, ec);
+}
+
+namespace
+{
+constexpr std::string_view kLiveCaptureLine = "the capture of this test is live";
+constexpr std::string_view kBuildConfigurationHint = "Open the project in a ";
+
+// The warnings that a prebuilt load of `root` logs, which finds no module. One warning of the test's
+// own proves that the capture is live, so an empty result means that the load logged none.
+std::vector<std::string> WarningsOfAFailedPrebuiltLoad(const fs::path& root)
+{
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("{}", kLiveCaptureLine);
+        ns::NativeScriptManager manager;
+        EXPECT_TRUE(manager.Initialize(nullptr));
+        EXPECT_FALSE(manager.LoadPrebuiltUserModule(root));
+        manager.Shutdown();
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, kLiveCaptureLine), 1u) << "the log capture saw nothing";
+    return lines;
+}
+} // namespace
+
+// The cache holds a build of another configuration only. The loader of the running configuration
+// says which build is missing and how to make it, not that the project has no native scripts.
+TEST(NativeScriptManager, AMissingBuildOfTheRunningConfigurationNamesTheConfigurationToBuild)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_other_config"));
+    const std::string configuration(ns::EngineBuildConfiguration());
+    const std::string otherConfiguration = configuration + "Other";
+    const fs::path otherBuildDir = ns::NativeModuleCacheDir(scratch.Path() / ".Cache", otherConfiguration) / "build";
+    ASSERT_TRUE(ns::WriteBuildCacheRecord(
+        otherBuildDir,
+        ns::BuildCacheRecord{"dev", (otherBuildDir / "UserScripts.dll").generic_string(), "abi", "another-engine"}));
+
+    const std::vector<std::string> lines = WarningsOfAFailedPrebuiltLoad(scratch.Path());
+    const std::string warning = GameEngine::TestLog::FirstLineContaining(
+        lines, std::string(kBuildConfigurationHint) + configuration + " editor");
+    EXPECT_NE(warning.find(otherConfiguration), std::string::npos)
+        << "no warning names the missing build and the build that the cache holds";
+    EXPECT_NE(warning.find("native module 'UserScripts'"), std::string::npos) << "the warning does not name the module";
+}
+
+// A project with no native scripts, and a record of another configuration that names no DLL, are no
+// build of another configuration: the loader logs no warning about a configuration to build.
+TEST(NativeScriptManager, NoBuildOfAnotherConfigurationLogsNoConfigurationToBuild)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_no_config"));
+    const fs::path emptyProject = scratch.Path() / "Empty";
+    std::error_code ec;
+    fs::create_directories(emptyProject, ec);
+    const fs::path recordWithoutDll = scratch.Path() / "NoDll";
+    ASSERT_TRUE(ns::WriteBuildCacheRecord(
+        ns::NativeModuleCacheDir(recordWithoutDll / ".Cache", std::string(ns::EngineBuildConfiguration()) + "Other") /
+            "build",
+        ns::BuildCacheRecord{"dev", "", "abi", "another-engine"}));
+
+    for (const fs::path& root : {emptyProject, recordWithoutDll})
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(WarningsOfAFailedPrebuiltLoad(root), kBuildConfigurationHint),
+                  0u)
+            << GameEngine::PathToUtf8(root);
+}
+
+// A project with native script sources and no build of its module is told so, with the fix: the
+// loader does not say that the project has no native scripts. A project without sources still does.
+TEST(NativeScriptManager, AProjectWithScriptSourcesAndNoBuiltModuleIsToldSo)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_unbuilt"));
+    const fs::path withSources = scratch.Path() / "WithSources";
+    WriteFileInTree(withSources / "Assets" / "Scripts" / "Broken.cpp", "int Broken( { return 1; }\n");
+    const fs::path withoutSources = scratch.Path() / "WithoutSources";
+    WriteFileInTree(withoutSources / "Assets" / "Scenes" / "Main.scene", "{}\n");
+
+    for (const fs::path& root : {withSources, withoutSources})
+    {
+        std::vector<std::string> lines;
+        {
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+            Logger::Log::Warning("{}", kLiveCaptureLine);
+            ns::NativeScriptManager manager;
+            EXPECT_TRUE(manager.Initialize(nullptr));
+            EXPECT_FALSE(manager.LoadPrebuiltUserModule(root));
+            manager.Shutdown();
+            Logger::Log::Flush();
+        }
+        ASSERT_EQ(GameEngine::TestLog::CountLinesContaining(lines, kLiveCaptureLine), 1u) << "the capture saw nothing";
+        const bool hasSources = root == withSources;
+        const std::string told = GameEngine::TestLog::FirstLineContaining(lines, "has native script sources and no built module");
+        EXPECT_EQ(!told.empty(), hasSources) << GameEngine::PathToUtf8(root);
+        if (hasSources)
+            EXPECT_NE(told.find("Open the project in a " + std::string(ns::EngineBuildConfiguration()) + " editor"),
+                      std::string::npos)
+                << "the line does not say how to build the scripts: " << told;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "(no native scripts)"), hasSources ? 0u : 1u)
+            << GameEngine::PathToUtf8(root);
+    }
+}
+
+// The cache holds a build of another configuration only: the project's scripts are not built for the
+// running configuration, and the warning names that configuration. The next load of a project without
+// scripts clears the fact.
+TEST(NativeScriptManager, AProjectBuiltInAnotherConfigurationOnlyHasUnbuiltScripts)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_unbuilt_config"));
+    const std::string configuration(ns::EngineBuildConfiguration());
+    const fs::path builtElsewhere = scratch.Path() / "BuiltElsewhere";
+    const fs::path otherBuildDir =
+        ns::NativeModuleCacheDir(builtElsewhere / ".Cache", configuration + "Other") / "build";
+    ASSERT_TRUE(ns::WriteBuildCacheRecord(
+        otherBuildDir,
+        ns::BuildCacheRecord{"dev", (otherBuildDir / "UserScripts.dll").generic_string(), "abi", "another-engine"}));
+    const fs::path withoutScripts = scratch.Path() / "WithoutScripts";
+    WriteFileInTree(withoutScripts / "Assets" / "Scenes" / "Main.scene", "{}\n");
+
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(nullptr));
+    EXPECT_FALSE(manager.LoadPrebuiltUserModule(builtElsewhere));
+    EXPECT_TRUE(manager.ProjectHasUnbuiltScripts()) << "a build of another configuration only is no loaded module";
+    Logger::Log::Flush();
+    const std::string warning =
+        GameEngine::TestLog::FirstLineContaining(lines, std::string(kBuildConfigurationHint) + configuration + " editor");
+    EXPECT_FALSE(warning.empty()) << "no warning names the running configuration " << configuration
+                                  << " as the one to build in";
+
+    EXPECT_FALSE(manager.LoadPrebuiltUserModule(withoutScripts));
+    EXPECT_FALSE(manager.ProjectHasUnbuiltScripts()) << "a project without scripts kept the fact of the last project";
+    manager.Shutdown();
 }
 
 TEST(NativeScriptManager, DevCacheRecordWithoutAnEngineIdentityIsSkippedBeforeTheImageIsMapped)
@@ -1236,6 +1856,8 @@ TEST(NativeScriptManager, PlayWaitsOnShippedModuleBuildsAndReadsTheirFailure)
         EXPECT_FALSE(editorOnly.Manager().AreShippedModuleBuildsPending())
             << "an editor-only batch held play mode";
         editorOnly.TickUntilCompleted(deadline);
+        ASSERT_EQ(editorOnly.Completions(), 1)
+            << "the editor-only build did not complete in " << kBuildDeadline.count() << " s";
         EXPECT_TRUE(editorOnly.Manager().FailedShippedModules().empty());
     }
     deadline = std::chrono::steady_clock::now() + kBuildDeadline;
@@ -1245,7 +1867,8 @@ TEST(NativeScriptManager, PlayWaitsOnShippedModuleBuildsAndReadsTheirFailure)
                                                  nullptr);
         EXPECT_TRUE(shipped.Manager().AreShippedModuleBuildsPending());
         shipped.TickUntilCompleted(deadline);
-        ASSERT_EQ(shipped.Completions(), 1);
+        ASSERT_EQ(shipped.Completions(), 1)
+            << "the shipped build did not complete in " << kBuildDeadline.count() << " s";
         EXPECT_FALSE(shipped.Manager().AreShippedModuleBuildsPending());
         EXPECT_EQ(shipped.Manager().FailedShippedModules(), std::vector<std::string>{"Probe"});
         EXPECT_FALSE(shipped.Manager().FirstBuildErrorLine("Probe").empty());
@@ -1320,12 +1943,16 @@ TEST(NativeScriptManager, EditorOnlyModulesBuildAfterTheModulesPlayModeLoads)
     manager.Tick(); // dispatches the first batch
 
     EXPECT_TRUE(manager.AreShippedModuleBuildsPending());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    // Stops a build that never completes; a miss fails on its own, not as a wrong order.
+    constexpr auto kFailFastBuildsDeadline = std::chrono::seconds(60);
+    const auto deadline = std::chrono::steady_clock::now() + kFailFastBuildsDeadline;
     while (completedModules.size() < 2 && std::chrono::steady_clock::now() < deadline)
     {
         manager.Tick();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    ASSERT_GE(completedModules.size(), 2u) << "the first batch did not complete in " << kFailFastBuildsDeadline.count()
+                                           << " s: " << completedModules.size() << " of 2 modules completed";
     // The first batch is the two modules play mode loads, applied in load order (packages first).
     ASSERT_EQ(completedModules.size(), 2u) << "the editor-only module was built in the same batch";
     EXPECT_EQ(completedModules, (std::vector<std::string>{"RuntimePackage", "UserScripts"}));
@@ -1339,7 +1966,8 @@ TEST(NativeScriptManager, EditorOnlyModulesBuildAfterTheModulesPlayModeLoads)
         manager.Tick();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    ASSERT_EQ(completedModules.size(), 3u);
+    ASSERT_GE(completedModules.size(), 3u) << "the editor-only batch did not complete in " << kFailFastBuildsDeadline.count()
+                                           << " s: " << completedModules.size() << " of 3 modules completed";
     EXPECT_EQ(completedModules, (std::vector<std::string>{"RuntimePackage", "UserScripts", "ToolsPackage.Editor"}));
     EXPECT_FALSE(manager.AreModulesPending());
     EXPECT_TRUE(manager.InitialPackageModulePassComplete());
@@ -1389,7 +2017,9 @@ TEST(NativeScriptManager, ARebuildRequestedDuringTheFirstBatchGoesAheadOfEditorO
     // Completion counts as each batch is applied: 2 (first batch), then the rebuilt pair (4), and
     // only then the editor-only module (5). A 3 means the editor-only module went first.
     std::vector<int> appliedCounts;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    // Stops a build that never completes; a miss fails on its own, not as a wrong order.
+    constexpr auto kFailFastBuildsDeadline = std::chrono::seconds(60);
+    const auto deadline = std::chrono::steady_clock::now() + kFailFastBuildsDeadline;
     while (completions < 5 && std::chrono::steady_clock::now() < deadline)
     {
         const int before = completions;
@@ -1398,6 +2028,8 @@ TEST(NativeScriptManager, ARebuildRequestedDuringTheFirstBatchGoesAheadOfEditorO
             appliedCounts.push_back(completions);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    ASSERT_GE(completions, 5) << "the builds did not complete in " << kFailFastBuildsDeadline.count() << " s: " << completions
+                              << " of 5 completions applied";
     EXPECT_EQ(appliedCounts, (std::vector<int>{2, 4, 5})) << "the editor-only module built before the rebuild";
 
     manager.Shutdown();
@@ -1405,9 +2037,639 @@ TEST(NativeScriptManager, ARebuildRequestedDuringTheFirstBatchGoesAheadOfEditorO
     fs::remove_all(root, ec);
 }
 
+namespace
+{
+// The argument after `flag` in `arguments`, or empty when `flag` is absent or last.
+std::string ArgumentAfter(const std::vector<std::string>& arguments, std::string_view flag)
+{
+    const auto it = std::find(arguments.begin(), arguments.end(), flag);
+    return it == arguments.end() || it + 1 == arguments.end() ? std::string{} : *(it + 1);
+}
+
+// Stands in for cmake while it lives. A configure succeeds. The build of `failingModule` fails with
+// `failureOutput`; the build of another module of `modules` writes a file with the module's file
+// name into a folder of the active folder and names it in the stamp, as the step after a link does.
+class FakeCMakeBuilds
+{
+public:
+    FakeCMakeBuilds(std::vector<ns::NativeBuildConfig> modules, std::string failingModule, std::string failureOutput)
+        : m_Modules(std::move(modules)), m_FailingModule(std::move(failingModule)),
+          m_FailureOutput(std::move(failureOutput))
+    {
+        ns::CMakeInvoker::SetProcessRunnerForTests(
+            [this](const GameEngine::ProcessLaunch& launch, std::string& outOutput) { return Run(launch, outOutput); });
+    }
+    ~FakeCMakeBuilds() { ns::CMakeInvoker::SetProcessRunnerForTests({}); }
+    FakeCMakeBuilds(const FakeCMakeBuilds&) = delete;
+    FakeCMakeBuilds& operator=(const FakeCMakeBuilds&) = delete;
+
+private:
+    int Run(const GameEngine::ProcessLaunch& launch, std::string& outOutput) const
+    {
+        const std::string buildDir = ArgumentAfter(launch.Arguments, "--build");
+        if (buildDir.empty())
+            return 0; // the configure
+        for (const ns::NativeBuildConfig& module : m_Modules)
+        {
+            if (!buildDir.starts_with(GameEngine::PathToUtf8(module.BuildDir)))
+                continue;
+            if (module.ModuleName == m_FailingModule)
+            {
+                outOutput += m_FailureOutput;
+                return 1;
+            }
+            const fs::path copy = module.ActiveDir / "1a2b3c4d" / ns::PrebuiltModuleFileName(module.ModuleName);
+            WriteFileInTree(copy, "a module image the test never maps");
+            WriteFileInTree(module.ActiveDir / (module.ModuleName + ns::kModuleStampExtension),
+                            (GameEngine::PathToUtf8(copy) + "\n").c_str());
+            return 0;
+        }
+        ADD_FAILURE() << "a build of no module of the test: " << buildDir;
+        return 1;
+    }
+
+    std::vector<ns::NativeBuildConfig> m_Modules;
+    std::string m_FailingModule;
+    std::string m_FailureOutput;
+};
+
+// A module named `name` with one source file under `root`/`name`, its build folders beside it.
+ns::NativeBuildConfig MakeFakeBuildModule(const fs::path& root, const std::string& name)
+{
+    ns::NativeBuildConfig config;
+    config.SourceDir = root / name / "Native";
+    config.PackageRootDir = root / name;
+    config.ProjectDir = root / name / "project";
+    config.BuildDir = root / name / "build";
+    config.ActiveDir = root / name / "active";
+    config.ModuleName = name;
+    WriteFileInTree(config.SourceDir / (name + ".cpp"), "int GeFakeBuildModuleProbe() { return 1; }\n");
+    return config;
+}
+
+// A dependency on the module `config` through its Include folder, as package 'sim-core' gives it.
+ns::NativeModuleDependency FakeDependencyOn(const ns::NativeBuildConfig& config)
+{
+    return ns::NativeModuleDependency{config.ModuleName, "sim-core", config.SourceDir, config.PackageRootDir,
+                                      {config.SourceDir / "Include"}};
+}
+
+// Requests a rebuild and ticks `manager` until `results` holds `count` results. The deadline stops a
+// batch that never completes; the toolchain detection before a batch can take 20 s.
+void RebuildUntilResults(ns::NativeScriptManager& manager, const std::vector<ns::NativeBuildResult>& results,
+                         std::size_t count)
+{
+    manager.RequestRebuild();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (results.size() < count && std::chrono::steady_clock::now() < deadline)
+    {
+        manager.Tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+} // namespace
+
+// A Ninja build of a native module goes on past a unit that fails, so its output holds every failing unit.
+TEST(NativeScriptManager, ANinjaScriptBuildGoesOnPastAFailedUnit)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_keep_going"));
+    ns::NativeBuildConfig config;
+    config.SourceDir = scratch.Path() / "Assets";
+    config.BuildDir = scratch.Path() / "build";
+    config.ActiveDir = scratch.Path() / "active";
+    config.CMakeExe = "cmake";
+    config.NinjaExe = scratch.Path() / "ninja";
+    std::error_code ec;
+    fs::create_directories(config.ActiveDir, ec);
+    std::vector<std::string> configureArguments;
+    std::vector<std::string> buildArguments;
+    ns::CMakeInvoker::SetProcessRunnerForTests(
+        [&configureArguments, &buildArguments](const GameEngine::ProcessLaunch& launch, std::string&) {
+            if (ArgumentAfter(launch.Arguments, "--build").empty())
+            {
+                configureArguments = launch.Arguments;
+                return 0;
+            }
+            buildArguments = launch.Arguments;
+            return 1;
+        });
+    std::string output;
+    std::string error;
+    const fs::path copy = ns::CMakeInvoker::ConfigureAndBuild(config, /*forceConfigure=*/true, output, error);
+    ns::CMakeInvoker::SetProcessRunnerForTests({});
+
+    EXPECT_TRUE(copy.empty());
+    EXPECT_EQ(ArgumentAfter(configureArguments, "-G"), "Ninja") << "the configure does not ask for the Ninja generator";
+    ASSERT_FALSE(buildArguments.empty()) << "no build ran: " << error;
+    const std::vector<std::string> keepGoing{"--", "-k", "0"};
+    EXPECT_TRUE(buildArguments.size() >= keepGoing.size() &&
+                std::equal(keepGoing.begin(), keepGoing.end(), buildArguments.end() - keepGoing.size()))
+        << "the build stops at its first failed unit";
+}
+
+// The tests in this block start a stand-in cmake that is a POSIX shell script. The double-quote folder cannot
+// exist on Windows, and the stand-in of the stderr-order test must write to stderr between two stdout lines.
+#if !defined(_WIN32)
+namespace
+{
+// The arguments that the stand-in cmake recorded, one list for each start, in start order.
+std::vector<std::vector<std::string>> ReadStandInStarts(const fs::path& record)
+{
+    std::vector<std::vector<std::string>> starts;
+    std::string text;
+    if (!GameEngine::ReadFileTextShared(record, text))
+        return starts;
+    // Each line ends with a line feed, so the field after the last one is empty and not a line.
+    std::string_view lines = text;
+    if (lines.ends_with('\n'))
+        lines.remove_suffix(1);
+    for (const std::string_view line : GameEngine::Split(lines, '\n'))
+    {
+        if (line == "---")
+            starts.emplace_back();
+        else if (!starts.empty())
+            starts.back().emplace_back(line);
+    }
+    return starts;
+}
+
+// Writes a stand-in cmake at `path` that runs `body` as a POSIX shell script.
+void WriteStandInCMake(const fs::path& path, const char* body)
+{
+    WriteFileInTree(path, body);
+    fs::permissions(path, fs::perms::owner_all, fs::perm_options::add);
+}
+
+// A configure and a build of a project in the folder `folderName`, with a stand-in cmake that records its
+// arguments: the folder reaches cmake as written, and no part of its name runs as a command.
+void ExpectCMakeGetsTheProjectFolderAsWritten(const std::string& folderName)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_cmake_argv"));
+    const fs::path mark = scratch.Path() / "mark";
+    const fs::path record = scratch.Path() / "args.txt";
+    GameEngine::Testing::ScopedEnvVar markVariable("GE_NATIVE_MARK", GameEngine::PathToUtf8(mark));
+    GameEngine::Testing::ScopedEnvVar recordVariable("GE_NATIVE_ARGS", GameEngine::PathToUtf8(record));
+    const fs::path standIn = scratch.Path() / "fake-cmake";
+    WriteStandInCMake(standIn, "#!/bin/sh\n"
+                               "printf '%s\\n' '---' >> \"$GE_NATIVE_ARGS\"\n"
+                               "for a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$GE_NATIVE_ARGS\"\n"
+                               "printf 'lock=%s\\n' \"$GE_NATIVE_BUILD_LOCK\" >> \"$GE_NATIVE_ARGS\"\n"
+                               "exit 0\n");
+
+    const fs::path project = scratch.Path() / folderName;
+    ns::NativeBuildConfig config;
+    config.SourceDir = project / "Assets";
+    config.ProjectDir = project;
+    config.BuildDir = project / ".Cache" / "build";
+    config.ActiveDir = project / ".Cache" / "active";
+    config.CMakeExe = standIn;
+    std::string output;
+    std::string error;
+    ns::CMakeInvoker::ConfigureAndBuild(config, /*forceConfigure=*/true, output, error);
+
+    EXPECT_FALSE(fs::exists(mark)) << "a shell ran a part of the project folder's name";
+    const std::vector<std::vector<std::string>> starts = ReadStandInStarts(record);
+    ASSERT_EQ(starts.size(), 2u) << "the stand-in did not record a configure and a build: " << output << error;
+    EXPECT_EQ(ArgumentAfter(starts[0], "-S"), GameEngine::PathToUtf8(project));
+    EXPECT_NE(std::find(starts[0].begin(), starts[0].end(), "-DCMAKE_BUILD_TYPE=" + config.Config), starts[0].end())
+        << "the configure does not set the build type";
+    EXPECT_EQ(starts[0].back(), "lock=" + GameEngine::PathToUtf8(config.ActiveDir / ns::kNativeBuildLockFileName))
+        << "the configure does not get the build lock's path as written";
+    EXPECT_EQ(ArgumentAfter(starts[1], "--build"), GameEngine::PathToUtf8(config.BuildDir));
+    EXPECT_EQ(ArgumentAfter(starts[1], "--config"), config.Config) << "the build of a multi-config tree names no config";
+}
+} // namespace
+
+TEST(CMakeInvoker, StartsCMakeWithTheProjectFolderAsWritten)
+{
+    ExpectCMakeGetsTheProjectFolderAsWritten("Tower $5 'a' $(touch ${GE_NATIVE_MARK}) `touch ${GE_NATIVE_MARK}` x");
+}
+
+TEST(CMakeInvoker, StartsCMakeWithAProjectFolderThatHoldsDoubleQuotesAsWritten)
+{
+    ExpectCMakeGetsTheProjectFolderAsWritten("Tower \"a\" $(touch ${GE_NATIVE_MARK}) x");
+}
+
+// A line that a failed cmake writes to stderr reaches the build's output, in the order cmake wrote it.
+TEST(CMakeInvoker, AFailedConfiguresErrorLineReachesTheOutputInOrder)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_cmake_stderr"));
+    const fs::path standIn = scratch.Path() / "fake-cmake";
+    WriteStandInCMake(standIn, "#!/bin/sh\n"
+                               "echo 'configure starts'\n"
+                               "echo 'CMake Error: the stand-in cannot configure' >&2\n"
+                               "echo 'configure ends'\n"
+                               "exit 1\n");
+    ns::NativeBuildConfig config;
+    config.SourceDir = scratch.Path() / "Assets";
+    config.BuildDir = scratch.Path() / "build";
+    config.ActiveDir = scratch.Path() / "active";
+    config.CMakeExe = standIn;
+    std::string output;
+    std::string error;
+    ns::CMakeInvoker::ConfigureAndBuild(config, /*forceConfigure=*/true, output, error);
+
+    EXPECT_EQ(error, "cmake configure failed (exit 1)");
+    EXPECT_EQ(output, "configure starts\nCMake Error: the stand-in cannot configure\nconfigure ends\n");
+}
+
+#endif
+
+namespace
+{
+#if defined(_WIN32)
+// The `set` of cmd.exe prints PATH as "Path".
+constexpr const char* kPathVariable = "Path";
+constexpr char kPathListSeparator = ';';
+#else
+constexpr const char* kPathVariable = "PATH";
+constexpr char kPathListSeparator = ':';
+#endif
+
+// A build config of a project in `folder` whose cmake is `cmake`.
+ns::NativeBuildConfig ProjectBuildConfig(const fs::path& folder, const fs::path& cmake)
+{
+    ns::NativeBuildConfig config;
+    config.SourceDir = folder / "Assets";
+    config.ProjectDir = folder;
+    config.BuildDir = folder / "build";
+    config.ActiveDir = folder / "active";
+    config.CMakeExe = cmake;
+    return config;
+}
+
+// The launches of a configure and a build with `config`. The test runner takes them, so no process starts.
+std::vector<GameEngine::ProcessLaunch> LaunchesOfConfigureAndBuild(const ns::NativeBuildConfig& config,
+                                                                   std::string& error)
+{
+    std::vector<GameEngine::ProcessLaunch> launches;
+    ns::CMakeInvoker::SetProcessRunnerForTests([&launches](const GameEngine::ProcessLaunch& launch, std::string&) {
+        launches.push_back(launch);
+        return 0;
+    });
+    std::string output;
+    ns::CMakeInvoker::ConfigureAndBuild(config, /*forceConfigure=*/true, output, error);
+    ns::CMakeInvoker::SetProcessRunnerForTests({});
+    return launches;
+}
+
+// The value of the edit named `name` in `environment`; no value when no edit has that name.
+std::optional<std::string> EditValue(const std::vector<GameEngine::Platform::EnvironmentEdit>& environment,
+                                     std::string_view name)
+{
+    const auto edit = std::find_if(environment.begin(), environment.end(),
+                                   [name](const GameEngine::Platform::EnvironmentEdit& each) { return each.Name == name; });
+    return edit == environment.end() ? std::nullopt : edit->Value;
+}
+} // namespace
+
+// A bare cmake stays bare, and both launches carry the PATH that the MSVC environment sets: the process start
+// searches that PATH, so Visual Studio's own CMake starts.
+TEST(CMakeInvoker, ABareCMakeStartsWithTheCompilerEnvironmentsPath)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_cmake_bare"));
+    const std::string toolFolder = GameEngine::PathToUtf8(scratch.Path() / "Visual Studio" / "CMake" / "bin");
+    const fs::path envBatch = scratch.Path() / "msvc-env.bat";
+    WriteFileInTree(envBatch, (std::string("set \"") + kPathVariable + "=" + toolFolder + "\"\n").c_str());
+    ns::NativeBuildConfig config = ProjectBuildConfig(scratch.Path(), "cmake");
+    config.MsvcEnvBatch = envBatch;
+    std::string error;
+    const std::vector<GameEngine::ProcessLaunch> launches = LaunchesOfConfigureAndBuild(config, error);
+
+    ASSERT_EQ(launches.size(), 2u) << error;
+    for (const GameEngine::ProcessLaunch& launch : launches)
+    {
+        EXPECT_EQ(launch.Executable, "cmake");
+        EXPECT_EQ(EditValue(launch.Environment, kPathVariable), std::optional<std::string>(toolFolder))
+            << "the launch does not get the MSVC environment's PATH";
+    }
+}
+
+// A batch with CRLF line ends: no value keeps the carriage return, the PATH with two folders included.
+TEST(CMakeInvoker, ABatchWithCrlfLineEndsGivesValuesWithoutTheCarriageReturn)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_cmake_crlf"));
+    const std::string path = GameEngine::PathToUtf8(scratch.Path() / "first") + kPathListSeparator +
+                             GameEngine::PathToUtf8(scratch.Path() / "second");
+    const fs::path envBatch = scratch.Path() / "msvc-env.bat";
+    WriteFileInTree(envBatch, (std::string("set \"") + kPathVariable + "=" + path + "\"\r\nset \"GE_X=1\"\r\n").c_str());
+    ns::NativeBuildConfig config = ProjectBuildConfig(scratch.Path(), "cmake");
+    config.MsvcEnvBatch = envBatch;
+    std::string error;
+    const std::vector<GameEngine::ProcessLaunch> launches = LaunchesOfConfigureAndBuild(config, error);
+
+    ASSERT_EQ(launches.size(), 2u) << error;
+    EXPECT_EQ(EditValue(launches[0].Environment, kPathVariable), std::optional<std::string>(path));
+    EXPECT_EQ(EditValue(launches[0].Environment, "GE_X"), std::optional<std::string>("1"));
+}
+
+// A cmake that cannot start gets one error that names it and says what to do.
+TEST(CMakeInvoker, ACMakeThatCannotStartIsNamedInTheError)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_cmake_missing"));
+    const fs::path missing = scratch.Path() / "missing-cmake";
+    const ns::NativeBuildConfig config = ProjectBuildConfig(scratch.Path(), missing);
+    std::string output;
+    std::string error;
+    ns::CMakeInvoker::ConfigureAndBuild(config, /*forceConfigure=*/true, output, error);
+
+    EXPECT_EQ(error, "cmake configure: the editor cannot start " + GameEngine::PathToUtf8(missing) +
+                         ". Install CMake, or add the folder that holds it to PATH.");
+}
+
+// A project folder whose name holds the variable and command signs of cmd.exe and of a POSIX shell reaches cmake
+// as written. ArgvEcho stands in for cmake and prints each argument in brackets.
+TEST(CMakeInvoker, StartsCMakeWithAProjectFolderOfShellSignsAsWritten)
+{
+#if !defined(GE_TEST_ARGV_ECHO)
+    GTEST_SKIP() << "ArgvEcho, which stands in for cmake, is not a target of this configuration";
+#else
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_cmake_signs"));
+    const fs::path project = scratch.Path() / "Tower %OS% & $HOME x";
+    const ns::NativeBuildConfig config = ProjectBuildConfig(project, GE_TEST_ARGV_ECHO);
+    std::string output;
+    std::string error;
+    ns::CMakeInvoker::ConfigureAndBuild(config, /*forceConfigure=*/true, output, error);
+
+    std::erase(output, '\r');
+    EXPECT_NE(output.find("[-S]\n[" + GameEngine::PathToUtf8(project) + "]\n"), std::string::npos) << output << error;
+#endif
+}
+
+namespace
+{
+// The summary of a failed build of the module "UserScripts" whose build prints `failure`.
+std::string SummaryOfFailedBuild(const std::string& failure)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_build_break"));
+    ns::NativeBuildConfig project = MakeFakeBuildModule(scratch.Path(), "UserScripts");
+    project.PackageRootDir.clear();
+    FakeCMakeBuilds cmake({project}, "UserScripts", failure);
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    EXPECT_TRUE(manager.Initialize(&pool));
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    manager.SetBuildConfig(project);
+    RebuildUntilResults(manager, results, 1);
+    manager.Shutdown();
+    EXPECT_EQ(results.size(), 1u) << "the build did not complete";
+    return results.empty() ? std::string{} : results[0].Error;
+}
+} // namespace
+
+// A failed build's summary counts the failing units and the errors of the whole output, not only the
+// lines the log shows. A unit that stopped at the compiler's error limit makes the count a floor.
+TEST(NativeScriptManager, AFailedScriptBuildCountsItsFailingUnitsAndErrors)
+{
+    const std::string clang = SummaryOfFailedBuild("FAILED: CMakeFiles/UserScripts.dir/A.cpp.o\n"
+                                                   "/p/A.cpp:3:5: error: unknown type name 'Foo'\n"
+                                                   "/p/A.cpp:4:5: error: use of undeclared identifier 'x'\n"
+                                                   "2 errors generated.\n"
+                                                   "FAILED: CMakeFiles/UserScripts.dir/B.cpp.o\n"
+                                                   "/p/B.cpp:7:1: error: expected ';' after class\n"
+                                                   "fatal error: too many errors emitted, stopping now [-ferror-limit=]\n"
+                                                   "ninja: build stopped: subcommand failed.\n");
+    EXPECT_NE(clang.find("2 units failed, with at least 3 errors (a unit stopped at the compiler's error limit)"),
+              std::string::npos)
+        << clang;
+
+    // The text of MSVC's limit line (C1003) is from the compiler's documentation.
+    const std::string msvc = SummaryOfFailedBuild("FAILED: CMakeFiles/UserScripts.dir/A.cpp.obj\n"
+                                                  "C:\\p\\A.cpp(3): error C2065: 'Foo': undeclared identifier\n"
+                                                  "C:\\p\\A.cpp(4): error C2065: 'x': undeclared identifier\n"
+                                                  "FAILED: CMakeFiles/UserScripts.dir/B.cpp.obj\n"
+                                                  "C:\\p\\B.cpp(7): error C2143: syntax error: missing ';' before '}'\n"
+                                                  "C:\\p\\B.cpp(9): fatal error C1003: error count exceeds 100; "
+                                                  "stopping compilation\n"
+                                                  "ninja: build stopped: subcommand failed.\n");
+    EXPECT_NE(msvc.find("2 units failed, with at least 3 errors (a unit stopped at the compiler's error limit)"),
+              std::string::npos)
+        << msvc;
+}
+
+// A module built against new headers of a module it includes does not load while that module failed
+// its build: the two would run with two layouts of the shared types. Its build record stays unwritten.
+TEST(NativeScriptManager, AModuleDoesNotLoadWhileAModuleItIncludesFailsItsBuild)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_joint_load"));
+    const ns::NativeBuildConfig simCore = MakeFakeBuildModule(scratch.Path(), "SimCore");
+    ns::NativeBuildConfig project = MakeFakeBuildModule(scratch.Path(), "UserScripts");
+    project.PackageRootDir.clear();
+    project.Dependencies = {FakeDependencyOn(simCore)};
+    FakeCMakeBuilds cmake({simCore, project}, "SimCore", "Queue.cpp(3): error C2065: 'Depth': undeclared identifier\n");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(&pool));
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    manager.SetPackageModuleConfigs({simCore});
+    manager.SetBuildConfig(project);
+    RebuildUntilResults(manager, results, 2);
+    ASSERT_EQ(results.size(), 2u) << "the batch did not complete";
+
+    EXPECT_EQ(results[0].ModuleId, "SimCore");
+    EXPECT_FALSE(results[0].Success());
+    EXPECT_EQ(results[1].ModuleId, "UserScripts");
+    EXPECT_EQ(results[1].Error, "Native module 'UserScripts' did not load its new build: module 'SimCore' of package "
+                                "'sim-core', which it includes, failed to build. Fix the errors of 'SimCore' in the "
+                                "Log; both modules load together.");
+    EXPECT_EQ(manager.ModuleLoadGeneration("UserScripts"), 0u) << "the new image of the project module was mapped";
+    EXPECT_FALSE(ns::ReadBuildCacheRecord(project.BuildDir).has_value());
+    EXPECT_EQ(manager.FailedShippedModules(), (std::vector<std::string>{"SimCore", "UserScripts"}));
+    manager.Shutdown();
+}
+
+// A module that builds but whose load is refused holds back a module that includes it in the same
+// batch, and the message says that it did not load, not that it failed to build. The fake build
+// writes an image that the loader refuses.
+TEST(NativeScriptManager, AModuleDoesNotLoadWhileTheLoadOfAModuleItIncludesIsRefused)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_refused_load"));
+    const ns::NativeBuildConfig simCore = MakeFakeBuildModule(scratch.Path(), "SimCore");
+    ns::NativeBuildConfig project = MakeFakeBuildModule(scratch.Path(), "UserScripts");
+    project.PackageRootDir.clear();
+    project.Dependencies = {FakeDependencyOn(simCore)};
+    FakeCMakeBuilds cmake({simCore, project}, "NoModuleFails", "");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(&pool));
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    manager.SetPackageModuleConfigs({simCore});
+    manager.SetBuildConfig(project);
+    RebuildUntilResults(manager, results, 2);
+    ASSERT_EQ(results.size(), 2u) << "the batch did not complete";
+
+    EXPECT_EQ(results[0].ModuleId, "SimCore");
+    EXPECT_FALSE(results[0].Registered) << "the loader took an image that is no module";
+    EXPECT_EQ(results[1].Error, "Native module 'UserScripts' did not load its new build: module 'SimCore' of package "
+                                "'sim-core', which it includes, did not load its new build. Fix the errors of "
+                                "'SimCore' in the Log; both modules load together.");
+    EXPECT_EQ(manager.ModuleLoadGeneration("UserScripts"), 0u) << "the load of the project module was tried";
+    EXPECT_FALSE(ns::ReadBuildCacheRecord(project.BuildDir).has_value());
+    manager.Shutdown();
+}
+
+// A held module holds back a module that includes it, also when that module does not list the module
+// whose build failed: C fails, B (which lists C) is held, and A (which lists B only) is held too.
+TEST(NativeScriptManager, AModuleDoesNotLoadWhileAModuleItIncludesIsHeld)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_held_chain"));
+    const ns::NativeBuildConfig core = MakeFakeBuildModule(scratch.Path(), "SimCore");
+    ns::NativeBuildConfig middle = MakeFakeBuildModule(scratch.Path(), "SimMiddle");
+    middle.Dependencies = {FakeDependencyOn(core)};
+    ns::NativeBuildConfig project = MakeFakeBuildModule(scratch.Path(), "UserScripts");
+    project.PackageRootDir.clear();
+    project.Dependencies = {FakeDependencyOn(middle)};
+    FakeCMakeBuilds cmake({core, middle, project}, "SimCore", "Queue.cpp(3): error C2065: 'Depth': undeclared identifier\n");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(&pool));
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    manager.SetPackageModuleConfigs({core, middle});
+    manager.SetBuildConfig(project);
+    RebuildUntilResults(manager, results, 3);
+    ASSERT_EQ(results.size(), 3u) << "the batch did not complete";
+
+    EXPECT_EQ(results[1].ModuleId, "SimMiddle");
+    EXPECT_NE(results[1].Error.find("module 'SimCore' of package 'sim-core', which it includes, failed to build"),
+              std::string::npos)
+        << results[1].Error;
+    EXPECT_EQ(results[2].ModuleId, "UserScripts");
+    EXPECT_EQ(results[2].Error, "Native module 'UserScripts' did not load its new build: module 'SimMiddle' of package "
+                                "'sim-core', which it includes, did not load its new build. Fix the errors of "
+                                "'SimMiddle' in the Log; both modules load together.");
+    EXPECT_EQ(manager.ModuleLoadGeneration("UserScripts"), 0u) << "the load of the project module was tried";
+    manager.Shutdown();
+}
+
+// Builds that complete during Play mode load at its exit, in load order. A module whose stashed build
+// the flush loads holds back a module that includes it when that load is refused, as a batch does.
+TEST(NativeScriptManager, ThePlayExitFlushHoldsAModuleWhileTheLoadOfAModuleItIncludesIsRefused)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_flush_hold"));
+    const ns::NativeBuildConfig simCore = MakeFakeBuildModule(scratch.Path(), "SimCore");
+    ns::NativeBuildConfig project = MakeFakeBuildModule(scratch.Path(), "UserScripts");
+    project.PackageRootDir.clear();
+    project.Dependencies = {FakeDependencyOn(simCore)};
+    FakeCMakeBuilds cmake({simCore, project}, "NoModuleFails", "");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(&pool));
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    manager.SetPackageModuleConfigs({simCore});
+    manager.SetBuildConfig(project);
+    manager.SetHotReloadDeferred(true);
+    manager.RequestRebuild();
+    // Stops a batch that never completes; the toolchain detection before it can take 20 s.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (manager.AreShippedModuleBuildsPending() && std::chrono::steady_clock::now() < deadline)
+    {
+        manager.Tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_FALSE(manager.AreShippedModuleBuildsPending()) << "the batch did not complete";
+    ASSERT_TRUE(results.empty()) << "a build that completed during Play mode was applied";
+
+    manager.SetHotReloadDeferred(false);
+    ASSERT_TRUE(manager.TriggerDeferredHotReloadIfPending());
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_EQ(results[0].ModuleId, "SimCore");
+    EXPECT_FALSE(results[0].Registered) << "the loader took an image that is no module";
+    EXPECT_EQ(results[1].Error, "Native module 'UserScripts' did not load its new build: module 'SimCore' of package "
+                                "'sim-core', which it includes, did not load its new build. Fix the errors of "
+                                "'SimCore' in the Log; both modules load together.");
+    EXPECT_EQ(manager.ModuleLoadGeneration("UserScripts"), 0u) << "the load of the project module was tried";
+    // The play gate names a failed module by this line, as after a batch.
+    EXPECT_EQ(manager.FirstBuildErrorLine("UserScripts"), results[1].Error);
+    EXPECT_FALSE(manager.FirstBuildErrorLine("SimCore").empty()) << "the refused load left no first error line";
+    manager.Shutdown();
+}
+
+// A runtime half that fails its build in the batch of the modules that play mode loads holds back
+// its editor half, which builds in the next batch: the editor half does not load and keeps no record.
+TEST(NativeScriptManager, AnEditorHalfDoesNotLoadWhileItsRuntimeHalfFailedTheEarlierBatch)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_editor_half"));
+    const ns::NativeBuildConfig simCore = MakeFakeBuildModule(scratch.Path(), "SimCore");
+    ns::NativeBuildConfig editorHalf = MakeFakeBuildModule(scratch.Path(), "SimCore.Editor");
+    editorHalf.EditorImportLib = scratch.Path() / "EditorSDK.lib"; // absent file: only the kind matters
+    editorHalf.Dependencies = {FakeDependencyOn(simCore)};
+    FakeCMakeBuilds cmake({simCore, editorHalf}, "SimCore", "Queue.cpp(3): error C2065: 'Depth': undeclared identifier\n");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(&pool));
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    manager.SetPackageModuleConfigs({simCore, editorHalf});
+    RebuildUntilResults(manager, results, 2);
+    ASSERT_EQ(results.size(), 2u) << "the two batches did not complete";
+
+    EXPECT_EQ(results[0].ModuleId, "SimCore");
+    EXPECT_FALSE(results[0].Success());
+    EXPECT_EQ(results[1].ModuleId, "SimCore.Editor");
+    EXPECT_EQ(results[1].Error, "Native module 'SimCore.Editor' did not load its new build: module 'SimCore' of "
+                                "package 'sim-core', which it includes, did not load its last build. Fix the errors "
+                                "of 'SimCore' in the Log; both modules load together.");
+    EXPECT_EQ(manager.ModuleLoadGeneration("SimCore.Editor"), 0u) << "the load of the editor half was tried";
+    EXPECT_FALSE(ns::ReadBuildCacheRecord(editorHalf.BuildDir).has_value());
+    manager.Shutdown();
+}
+
+// An include that the build cannot open, of a header that a module it includes holds outside its
+// public folders, adds one line that names the package, its public folders and the fix.
+TEST(NativeScriptManager, AnIncludeOfAHeaderThatIsNotPublicNamesThePackageAndTheFix)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_not_public"));
+    const ns::NativeBuildConfig simCore = MakeFakeBuildModule(scratch.Path(), "SimCore");
+    WriteFileInTree(simCore.SourceDir / "Include" / "Sim" / "Queue.h", "#pragma once\n");
+    WriteFileInTree(simCore.SourceDir / "Sim" / "Internal.h", "#pragma once\n");
+    WriteFileInTree(simCore.SourceDir / "Detail" / "Pool.h", "#pragma once\n");
+    WriteFileInTree(simCore.SourceDir / "Detail" / "Arena.h", "#pragma once\n");
+    // A private header that ends with the same path as the public Queue.h: one public match is enough.
+    WriteFileInTree(simCore.SourceDir / "Detail" / "Queue.h", "#pragma once\n");
+    ns::NativeBuildConfig project = MakeFakeBuildModule(scratch.Path(), "UserScripts");
+    project.PackageRootDir.clear();
+    project.Dependencies = {ns::NativeModuleDependency{"SimCore", "sim-core", simCore.SourceDir, simCore.PackageRootDir,
+                                                       {simCore.SourceDir / "Include"}}};
+    // The three compilers' forms, and an include of a public header by a path the folder does not hold.
+    FakeCMakeBuilds cmake({project}, "UserScripts",
+                          "Game.cpp(1): fatal error C1083: Cannot open include file: 'Sim/Internal.h': No such file or directory\n"
+                          "Game.cpp:2:10: fatal error: 'Detail/Pool.h' file not found\n"
+                          "Game.cpp:3:10: fatal error: Detail/Arena.h: No such file or directory\n"
+                          "Game.cpp(4): fatal error C1083: Cannot open include file: 'Queue.h': No such file or directory\n");
+
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(nullptr));
+    const ns::NativeBuildResult result = manager.BuildAndLoad(project);
+    ASSERT_FALSE(result.Success());
+
+    const std::string packageJson = GameEngine::PathToUtf8(simCore.PackageRootDir / "package.json");
+    for (const char* header : {"Sim/Internal.h", "Detail/Pool.h", "Detail/Arena.h"})
+    {
+        const std::string line = std::string("'") + header +
+                                 "' is in package 'sim-core' but not in a public include folder. Public folders of "
+                                 "'sim-core': Native/Include. Move the header there, or add its folder to "
+                                 "\"publicInclude\" in " + packageJson + ".";
+        EXPECT_NE(result.Output.find(line), std::string::npos) << header << "\n" << result.Output;
+    }
+    EXPECT_EQ(result.Output.find("'Queue.h' is in package"), std::string::npos)
+        << "a public header included by a wrong path is not a private header";
+    manager.Shutdown();
+}
+
 // A scanner the SDK manifest names but the disk lacks is reported by its path and the fix,
-// before a shell runs it and answers with its own "not recognized" line.
-TEST(CMakeInvoker, MissingComponentScannerIsNamedWithTheFix)
+// before the build runs it and the shell answers with its own "not recognized" line.
+TEST(NativeScriptManager, AMissingComponentScannerIsNamedWithTheFix)
 {
     GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_missing_scanner"));
     const fs::path root = scratch.Path();
@@ -1415,39 +2677,81 @@ TEST(CMakeInvoker, MissingComponentScannerIsNamedWithTheFix)
     config.SourceDir = root / "Assets";
     config.BuildDir = root / "build";
     config.ComponentScannerExe = root / "nativescripting" / "ComponentScanner.exe";
-    std::string output;
-    std::string error;
-    ns::ComponentScanStats stats;
 
-    EXPECT_TRUE(ns::CMakeInvoker::RunComponentScanner(config, output, error, stats).empty());
-    EXPECT_NE(std::string::npos, error.find("component scanner is missing at")) << error;
-    EXPECT_NE(std::string::npos, error.find("nativescripting/ComponentScanner.exe")) << error;
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(nullptr));
+    const ns::NativeBuildResult result = manager.BuildAndLoad(config);
 
-    error.clear();
-    EXPECT_TRUE(ns::CMakeInvoker::RunSystemScanner(config, output, error).empty());
-    EXPECT_NE(std::string::npos, error.find("component scanner is missing at")) << error;
+    EXPECT_NE(std::string::npos, result.Error.find("component scanner is missing at")) << result.Error;
+    EXPECT_NE(std::string::npos, result.Error.find("nativescripting/ComponentScanner.exe")) << result.Error;
+    manager.Shutdown();
 }
 
-// The scan command carries the project's paths as UTF-8, the encoding the shell process converts a
-// command from: a project under a folder the Windows ANSI code page cannot spell still scans.
-TEST(CMakeInvoker, ScansAProjectWhosePathIsNotAscii)
+// The scan is a step of the build, so its counts come from the build's output: the component scan's
+// line, also when the system scan's own summary line follows it. A component that a field of another
+// component holds is counted, so the build can say on the console why Add Component does not offer it.
+TEST(CMakeInvoker, ScanStatsCountAComponentAnotherComponentHolds)
 {
-    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_utf8_scan"));
-    const fs::path root = scratch.Path() / fs::path(u8"\u30D7\u30ED\u30B8\u30A7\u30AF\u30C8");
-    ns::NativeBuildConfig config;
-    config.SourceDir = root / "Assets";
-    config.BuildDir = root / "build";
-    config.ComponentScannerExe = GE_COMPONENT_SCANNER_EXE;
-    config.DetectBase = "ComponentBase";
-    fs::create_directories(config.SourceDir);
-    std::ofstream(config.SourceDir / "Speed.h", std::ios::binary) << "struct Speed : ECS::ComponentBase { float Value; };\n";
-    std::string output;
-    std::string error;
-    ns::ComponentScanStats stats;
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_held_scan"));
+    const fs::path sources = scratch.Path() / "Assets";
+    fs::create_directories(sources);
+    std::ofstream(sources / "Spawner.h", std::ios::binary)
+        << "struct EnemyHealth : ECS::ComponentBase { float Current = 100.0f; };\n"
+           "struct Spawner : ECS::ComponentBase { EnemyHealth Template; };\n";
+    const GameEngine::ShellProcessResult scan = GameEngine::RunProcessCaptured(
+        GE_COMPONENT_SCANNER_EXE, {"--in", GameEngine::PathToUtf8(sources), "--out",
+                                   GameEngine::PathToUtf8(scratch.Path() / "UserComponentReflection.gen.cpp"),
+                                   "--detect-base", "ComponentBase"});
+    ASSERT_EQ(scan.exitCode, 0) << scan.output;
 
-    const fs::path generated = ns::CMakeInvoker::RunComponentScanner(config, output, error, stats);
+    const ns::ComponentScanStats stats =
+        ns::CMakeInvoker::ScanSummaryOf(scan.output + "\nComponentScanner.summary systems=0\n");
 
-    EXPECT_EQ("", error) << output;
-    EXPECT_EQ(1, stats.Reflected) << output;
-    EXPECT_TRUE(fs::exists(generated)) << output;
+    EXPECT_EQ(2, stats.Reflected) << scan.output;
+    EXPECT_EQ(1, stats.Elements) << scan.output;
+}
+
+// Multiple abort-purge subscribers (EngineCore and EditorApplication) run in registration order
+// before a refused module image unmaps, and resetting a subscription removes only that handler.
+TEST(NativeScriptManager, MultipleAbortPurgeHandlersRunInOrderAndRespectSubscriptions)
+{
+    const fs::path probeLibrary(GE_NATIVE_ABORT_PROBE);
+    ASSERT_TRUE(fs::exists(probeLibrary)) << probeLibrary.string();
+
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nsm_multi_purge"));
+    ASSERT_TRUE(ns::WriteBuildCacheRecord(
+        ns::NativeModuleCacheDir(scratch.Path(), ns::EngineBuildConfiguration()) / "build",
+        ns::BuildCacheRecord{"test", probeLibrary.generic_string(), "", ns::EngineBuildIdentity()}));
+
+    std::vector<std::string> callLog;
+    GameEngine::EventSubscription survivingOutlived;
+    {
+        ns::NativeScriptManager manager;
+        ASSERT_TRUE(manager.Initialize(nullptr));
+
+        const GameEngine::EventSubscription enginePurge = manager.AddModuleRegistrationPurgeHandler(
+            [&callLog](std::string_view moduleId, std::uint64_t generation)
+            {
+                GameEngine::ECS::ComponentRegistry::PurgeModuleComponents(moduleId, generation);
+                GameEngine::ECS::ComponentFieldRegistry::PurgeModuleFieldTables(moduleId, generation);
+                callLog.push_back("engine:" + std::string(moduleId) + ":" + std::to_string(generation));
+            });
+        GameEngine::EventSubscription editorPurge = manager.AddModuleRegistrationPurgeHandler(
+            [&callLog](std::string_view moduleId, std::uint64_t generation)
+            { callLog.push_back("editor:" + std::string(moduleId) + ":" + std::to_string(generation)); });
+        survivingOutlived = manager.AddModuleRegistrationPurgeHandler(
+            [](std::string_view, std::uint64_t) {});
+
+        EXPECT_FALSE(manager.LoadPrebuiltUserModule(scratch.Path(), "RefusedMultiPurge"));
+        EXPECT_EQ(callLog, (std::vector<std::string>{"engine:RefusedMultiPurge:1", "editor:RefusedMultiPurge:1"}));
+
+        callLog.clear();
+        editorPurge.Reset();
+        EXPECT_FALSE(manager.LoadPrebuiltUserModule(scratch.Path(), "RefusedMultiPurge"));
+        EXPECT_EQ(callLog, (std::vector<std::string>{"engine:RefusedMultiPurge:2"}));
+
+        manager.Shutdown();
+    }
+    // Subscription outliving NativeScriptManager resets as a safe no-op.
+    survivingOutlived.Reset();
 }

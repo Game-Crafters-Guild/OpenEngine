@@ -25,7 +25,11 @@ if(BUILD_TESTING)
     add_executable(MaterialVariantCookIntegrationTests MaterialVariantCookIntegrationTests.cpp)
     target_compile_features(MaterialVariantCookIntegrationTests PRIVATE cxx_std_20)
     target_include_directories(MaterialVariantCookIntegrationTests PRIVATE
-        ${CMAKE_SOURCE_DIR}/Tests ${CMAKE_SOURCE_DIR}/Engine/Tests)
+        # The SPIR-V reader (Source/Materials/Shader/SpirvInstructions.h, private to Rendering) by module path.
+        ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering
+        ${CMAKE_SOURCE_DIR}/Tests ${CMAKE_SOURCE_DIR}/Engine/Tests
+        # ShippedMeshLayoutPairs.h: the export's mesh layout pairs, private to the engine's build code.
+        ${CMAKE_SOURCE_DIR}/Engine/Source/Engine/Build)
     # GE_RENDERER_REPO_ROOT is dev-only source anchoring for the web leg: it runs
     # Tools/ShaderCook/shadercook.py in place, because setup.py provisions naga and
     # tint beside that script and a staged copy would find neither.

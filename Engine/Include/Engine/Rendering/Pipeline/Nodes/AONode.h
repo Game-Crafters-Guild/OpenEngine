@@ -28,6 +28,8 @@ class AONode final : public IRenderPipelineNode
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void Declare(RenderPipelineInstance& instance, const PipelineDeclareContext& ctx) override;
     void DeclareForView(ViewDeclare& d) override;
+    // Asks for the pipelines of the stages that DeclareForView dispatches, for a view with AO active.
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
     void LoadShaders(Rendering::IDevice* device);
@@ -42,11 +44,14 @@ class AONode final : public IRenderPipelineNode
         Temporal,
         StageCount
     };
+    // True when DeclareForView dispatches `stage` at the node's settings and `quality`.
+    bool DispatchesStage(size_t stage, const GtaoQualitySettings& quality) const;
     struct Shader
     {
         Rendering::ComputePipelineId Pipeline{};
         std::unique_ptr<Rendering::ShaderMeta> Meta;
-        Rendering::DescriptorSetLayoutDesc Layout{};
+        // The set-0 description of each dispatch. The shader load sets its layout; a dispatch uses it without a copy.
+        Rendering::DescriptorSetDesc Set0{.debugName = "GTAO.Set0", .transient = true};
     };
     struct HistoryRecord
     {

@@ -51,12 +51,19 @@ The scrub is a preview. It does not write the Sky Environment's **Time of Day**,
 
 When **Animate Time of Day** is on, the clock stops while you hold the playhead. When you release it, the hour that you scrubbed to becomes the sky's **Time of Day**, as one undo step, and the clock continues from that hour.
 
+The sky's hour places the sun only when the sky has no light to follow. A sky follows its linked **Sun Light** while **Sky drives sun light** is off. A sky with no linked light follows the scene's brightest directional light, the light that it also takes the sun's brightness from. A sky places its own sun from **Time of Day** only when it drives its linked light, or when no directional light in the scene casts light. The card under **Sun Light** in the sky's inspector tells you which sun the sky uses. While the sky follows a light:
+
+- **Time of Day**, **Animate Time of Day**, **Day time stop**, **Day cycle**, **Auto Sun/Moon** and the hand-set **Sun Dir** do not move the sun, and the inspector shows them turned off, with a tooltip that says why. A sun set by hand (**Auto Sun/Moon** off) also gives way to the light. The playheads of the day graphs and the Day Cycle window stand at the hour the sky reads from the light's direction. To move the sun with **Time of Day**, set **Sun Light** to the light and keep **Sky drives sun light** on.
+- The sky shows no moon and gives no moonlight. A sky that drives its linked light has a moon: it turns the light to the sun by day and to the moon by night.
+- With one directional light, the air, the ground and the shadows are lit by one sun. With several, three parts of the renderer each choose a light: the sky follows the brightest light, the shading and the shadows use the light that delivers the most light, and the ocean uses the first directional light that casts light. When the lights are close in brightness, these can be different lights. Make one light clearly the brightest, or keep one directional light per scene.
+
 The scrub is off, with a notice, in Play mode, and when the sky's hour does not place the sun:
 
 - When **Sky drives sun light** is off, the sun follows the linked light: rotate the light, or turn **Sky drives sun light** on.
-- The sun is set by hand (**Auto Sun/Moon** is off). Turn on **Auto Sun/Moon**.
+- When no light is linked, the sun follows the scene's directional light: rotate the light, or link it as the sky's **Sun Light**.
+- The sun is set by hand (**Auto Sun/Moon** is off) and no directional light lights the scene. Turn on **Auto Sun/Moon**.
 
-The playhead still follows the sun in both cases, so when you rotate the linked light, the playhead and the values move with it.
+The playhead still follows the sun in each case, so when you rotate the light that the sky follows, the playhead and the values move with it.
 
 ## Where a profile is saved
 

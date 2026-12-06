@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -32,6 +33,15 @@ namespace GameEngine::InspectorUI
 // letting a title collide: "Terrain/Advanced", "SurfaceRules/Rule0/Condition1".
 Foldout* AddComponentSection(UIElement* parent, std::string_view key, std::string_view title,
                              bool expandedByDefault = true);
+
+// Moves the open state of a list's sections the way a move of the list's items moves the items:
+// the section at `source` goes to `destination` and the ones between shift by one place. Section
+// `i` has the key `keyPrefix` + i + `keySuffix`.
+void MoveSectionExpandedState(std::string_view keyPrefix, std::string_view keySuffix, std::uint32_t source,
+                              std::uint32_t destination, bool expandedByDefault);
+
+// Opens or closes the section with `key` when a panel builds it next, as a click on its header does.
+void SetSectionExpanded(std::string_view key, bool expanded);
 
 // One entry in a section header's options menu.
 //

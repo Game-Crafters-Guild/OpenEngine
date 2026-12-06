@@ -35,9 +35,9 @@ struct EngineAbiDigestSet
 };
 
 /// Platform-neutral ship-safety step (C1/C2): reads the native build record
-/// (<projectRoot>/.Cache/NativeScripts/build/last_build.txt, or
-/// <cacheDir>/NativeScripts/build when a package module's writable cache dir
-/// is passed instead of a project root), refuses to
+/// of the running engine's configuration (<projectRoot>/.Cache/NativeScripts/<configuration>/build,
+/// or <cacheDir>/NativeScripts/<configuration>/build when a package module's writable cache dir
+/// is passed instead of a project root; FindNativeModuleBuildRecord), refuses to
 /// package a module that is stale relative to `engineAbiDigests.Current` (the
 /// identity of the engine this package ships), and stages into
 /// <contentRoot>/NativeScripts:

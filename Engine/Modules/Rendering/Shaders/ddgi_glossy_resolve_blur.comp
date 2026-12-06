@@ -14,7 +14,7 @@
 // on a sparse field (Manual fit, large volume) each burst is big enough to read
 // as jitter on bright surfaces. Blending each texel with the previous frame's
 // value averages the bursts out. History is reprojected through the previous
-// view-projection (ge_prevViewProj) and depth-tested, so it stays put while the
+// view-projection (ge_prevViewProjRel) and depth-tested, so it stays put while the
 // camera moves and rejects on disocclusion instead of smearing. The two
 // reflection lobes are NOT accumulated — a reflection moves with the camera and
 // a screen-space history would ghost it; they take the spatial blur only.
@@ -23,6 +23,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #include "Includes/view_params.glsl"  // ViewParams UBO, set 0 binding 7
 #include "Includes/hdr_sanitize.glsl"  // IsFiniteHDR
+#include "Includes/ddgi_depth_normal.glsl"  // GE_DDGIPositionAt
 
 layout(set = 0, binding = 0) uniform sampler2D uRoughIn;
 layout(set = 0, binding = 1) uniform sampler2D uGlossyIn;
@@ -79,17 +80,6 @@ float GE_BlurDepth(vec2 uv)
 #else
 #define GE_BlurDepth(uv) GE_BlurFetch(uViewDepth, uv).r
 #endif
-
-vec2 UvToNdc(vec2 uv)
-{
-    return vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-}
-
-vec3 WorldPositionAt(vec2 uv, float rawDepth)
-{
-    vec4 p = ge_invProj * vec4(UvToNdc(uv), rawDepth, 1.0);
-    return (ge_invView * vec4(p.xyz / max(abs(p.w), 1e-7), 1.0)).xyz;
-}
 
 void BlurTaps(sampler2D rough, sampler2D glossy, sampler2D irradiance, vec2 uv, vec2 texel,
               float centreDepth, bool lobes, out vec4 roughOut, out vec4 glossyOut,
@@ -150,7 +140,7 @@ void main()
 
     // Irradiance: temporal accumulation with camera reprojection. Take this
     // pixel's surface into the previous frame through the unjittered
-    // ge_prevViewProj; the history at that texel is the same surface only if
+    // ge_prevViewProjRel; the history at that texel is the same surface only if
     // its stored depth matches the reprojected depth, which rejects
     // disocclusions. A first or reallocated history buffer holds undefined
     // contents, so the host passes temporalAlpha 0 for that frame and the
@@ -166,8 +156,9 @@ void main()
     vec3 accumulated = current;
     if (temporalAlpha > 0.0 && centreDepth > 0.0)
     {
-        vec3 worldWS = WorldPositionAt(uv, centreDepth);
-        vec4 prevClip = ge_prevViewProj * vec4(worldWS, 1.0);
+        // Relative to the render origin, so the reprojection is precise at any distance.
+        vec3 positionRel = GE_DDGIPositionAt(uv, centreDepth, ge_invProj, ge_invViewRel);
+        vec4 prevClip = ge_prevViewProjRel * vec4(positionRel, 1.0);
         if (prevClip.w > 1.0e-6)
         {
             vec3 prevNdc = prevClip.xyz / prevClip.w;

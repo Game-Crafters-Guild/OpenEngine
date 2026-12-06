@@ -1,7 +1,9 @@
 #pragma once
 
 #include "PlayMode/PlayModeEntryGate.h"
+#include "Scene/SceneWorldSnapshot.h"
 
+#include "ECS/ECS.h"
 #include "Types/Types.h"
 
 #include <cstdint>
@@ -9,7 +11,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine
@@ -42,21 +43,33 @@ enum class PlayModeState : std::uint8_t
 
 // Minimal Play Mode orchestrator (V1):
 // - same-world snapshot/restore via SceneEditorController/SceneDocumentManager
-// - system gating hooks (to be expanded)
+// - the Play-only systems run from Play to Stop
 // - pause state tracking
 // - change review staging hook (UI to be added)
 class PlayModeManager
 {
   public:
-    using Snapshot = std::vector<std::uint8_t>;
+    using Snapshot = SceneWorldSnapshot;
     struct PendingChange
     {
         std::unique_ptr<class IEditorCommand> cmd;
         bool selected = true;
     };
 
-    // `scriptBuildProbe` is what the entry gate reads the script build from; tests pass their own.
-    explicit PlayModeManager(PlayModeEntryGate::BuildProbe scriptBuildProbe = &ReadScriptBuildSnapshot);
+    // The managed Play hooks: native-callable functions that return 0 on success. Enter and Exit take no
+    // argument, Tick takes the frame's seconds as a float. A hook that is not bound is null.
+    struct ManagedPlayModeHooks
+    {
+        void* Enter = nullptr;
+        void* Exit = nullptr;
+        void* Tick = nullptr;
+    };
+    using ManagedHookResolver = std::function<ManagedPlayModeHooks()>;
+
+    // `scriptBuildProbe` is what the entry gate reads the script build from, and `resolveManagedHooks`
+    // is what binds the managed Play hooks; tests pass their own.
+    explicit PlayModeManager(PlayModeEntryGate::BuildProbe scriptBuildProbe = &ReadScriptBuildSnapshot,
+                             ManagedHookResolver resolveManagedHooks = &ResolveManagedPlayModeHooks);
     ~PlayModeManager();
 
     PlayModeManager(const PlayModeManager&) = delete;
@@ -95,9 +108,9 @@ class PlayModeManager
     void ApplyPendingChanges(const std::vector<bool>& keep);
     void DiscardPendingChanges();
 
-    // Returns true if the entity (by packed id) was created during play mode
+    // Returns true if the entity was created during play mode
     // (i.e., not present in the pre-play snapshot). Only meaningful while playing/paused.
-    bool IsRuntimeEntity(std::uint32_t packedEntityId) const;
+    bool IsRuntimeEntity(ECS::EntityHandle entity) const;
 
     // Per frame: advances the entry gate, and ticks the game while playing (best-effort; the game
     // does not tick while paused or editing).
@@ -109,8 +122,8 @@ class PlayModeManager
     // Intended to be called when the managed runtime domain is swapped/unloaded.
     void InvalidateManagedPlayModeBindings();
 
-    // Apply default system gating for Edit mode (runtime simulation OFF).
-    // Intended to be called after the engine rendering loop is enabled.
+    // Stops the systems that declare ECS::SystemRunsIn::PlayOnly in the frame's system manager. Call it in Edit,
+    // after the engine rendering loop is enabled.
     void ApplyEditModeSystemGating();
 
   private:
@@ -132,11 +145,22 @@ class PlayModeManager
 
     struct UndoHistoryStash;
 
+    // The world clock's settings as play began.
+    struct ClockSettings
+    {
+        float64 FixedDeltaSeconds = 0.0;
+        uint32 MaxStepsPerFrame = 0;
+        float64 TimeScale = 0.0;
+    };
+
     void SetState(PlayModeState s);
-    // Sets the world clock's time scale to 0, which stops gameplay time.
+    // Pauses the world clock for the editor, which stops gameplay time. The time scale stays.
     void PauseSimulationClock();
-    // Restores the time scale that PauseSimulationClock found.
+    // Removes the editor's pause. A pause that the game asked for stays.
     void ResumeSimulationClock();
+    // Puts back the world clock's step, step cap and time scale from the start of play, and removes the
+    // game's pause and the editor's pause.
+    void RestoreSimulationClock();
 
     Snapshot CaptureSnapshot() const;
     bool ApplySnapshot(const Snapshot& snapshot) const;
@@ -144,19 +168,23 @@ class PlayModeManager
     // Managed PlayMode hooks (Editor.Managed) are resolved lazily and cached.
     // This binds native-callable exports via CoreCLRHost and is safe to no-op if missing.
     void EnsureManagedPlayModeBindings();
+    // The exports of Editor.Managed through CoreCLRHost; no hooks when the runtime or the assembly is missing.
+    static ManagedPlayModeHooks ResolveManagedPlayModeHooks();
 
   private:
     PlayModeState m_State = PlayModeState::Edit;
     bool m_ExitRequested = false;
-    float64 m_TimeScaleBeforePause = 1.0;
     ECS::World* m_World = nullptr; // not owned
     SceneEditorController* m_SceneEditor = nullptr; // not owned
     UndoRedoService* m_UndoRedo = nullptr; // not owned
     EditorChangeNotifications* m_Notifications = nullptr; // not owned
     PlayModeEntryGate m_EntryGate;
+    ManagedHookResolver m_ResolveManagedHooks;
 
     std::optional<Snapshot> m_EnteredSnapshot;
-    std::unordered_set<std::uint32_t> m_PrePlayEntityIds; // packed entity ids present before play
+    // Stop puts the clock back to these settings, so the clock settings that a game set end with play.
+    ClockSettings m_EnteredClockSettings;
+    FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> m_PrePlayEntities; // entities present before play
     std::unique_ptr<UndoHistoryStash> m_UndoStash;
     // The mark-ups' notes as play began. The exit restore keeps the run of handles they
     // belong to when the world is still in it, but what play wrote to them would stay; after

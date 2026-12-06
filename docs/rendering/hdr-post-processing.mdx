@@ -50,6 +50,30 @@ You can have multiple PostProcessVolume entities in a scene. They are blended by
 
 A scene stores the look by name: `PostProcessVolume.look = Filmic`.
 
+## White balance
+
+The **Color Grade** effect's **White Balance** controls name the light to correct: the image is adapted so that light renders white. Both are 0 by default, which changes nothing.
+
+| Control | Range | What the ends do |
+|---|---|---|
+| **Temperature** | -100 to 100 | -100 corrects tungsten light (about 2856 K): the image turns cooler. +100 corrects 15000 K blue skylight: the image turns warmer. The cool side is stronger: -25 moves the image about as far as +56. |
+| **Tint** | -100 to 100 | +100 pushes the image toward magenta, -100 toward green. With a cool Temperature, the magenta side stops early: at -100, every Tint from about +14 up gives the same image; at -75, every Tint from about +32 up; at -50, every Tint from about +61 up. From about -25 up, the magenta side does not stop. |
+
+A scene stores the values as `ColorGradeEffect.temperature` and `ColorGradeEffect.tint`.
+
+## Vignette
+
+A **Vignette** effect darkens the frame toward its edges the way a camera lens does.
+
+| Control | Default | Range | What it does |
+|---|---|---|---|
+| **Intensity** | 0 | 0 to 1 | How strongly the corners darken. 0 turns the vignette off; at 1 the corner of a frame keeps about a tenth of its light at the default Smoothness. |
+| **Smoothness** | 0.2 | 0 to 1 | How fast the light falls toward the edge. Higher darkens more of the frame. 0 turns the vignette off; 0.2 is the falloff of a real lens. |
+| **Rounded** | off | on, off | On: the darkening is a circle on screen, so on a wide frame the sides get darker too. Off: it follows the frame's shape, so the corners are darkest. |
+| **Color** | black | any color | Tints the darkened edge. Black darkens every color; white leaves the edge unchanged. |
+
+A scene stores the color in linear values, not sRGB, as one line of four floats: `VignetteEffect.color = (0.2, 0.1, 0.4, 1)`. The vignette does not use the fourth value.
+
 ## Color grading with a LUT
 
 A **LUT** effect on a Post Process Volume grades the image with a Resolve `.cube` file (a 3D table, a 1D shaper, or both).
@@ -118,9 +142,7 @@ Bloom adds a glow effect around bright areas of the image.
 
 ### Tips
 
-- **Threshold = 0.0**: Everything blooms (artistic choice, can look dreamy)
-- **Threshold = 1.0**: Only super-bright pixels bloom (default, subtle)
-- **Threshold = 2.0+**: Only extremely bright areas bloom (realistic)
+- **Threshold**: what is bright enough to glow. [Bloom](bloom.mdx) gives its default and meaning. Lower it for a dreamy look, raise it so only the brightest areas glow.
 - **Knee** controls the softness of the threshold edge. 0.0 = hard cutoff, 0.5 = very soft transition
 - **Intensity = 0.0**: no highlight bloom. With Diffusion also at 0.0 and the depth veil off, the bloom passes are skipped
 

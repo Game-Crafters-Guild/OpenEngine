@@ -11,7 +11,7 @@ struct ViewDeclare;
 /// Bytes of a view's exposure compensation state (Includes/exposure_compensation.glsl): the stops the
 /// auto exposure resolve took from the compensation curve at the frame's reading, and a word that is
 /// 1 once it has written them.
-inline constexpr uint32_t kViewExposureCompensationBytes = 16u;
+inline constexpr uint32_t kViewExposureCompensationBytes = 8u;
 
 /// The view's exposure compensation buffer: persistent, one per view, zero-filled on creation. The
 /// auto exposure resolve writes it; the star pass reads the previous frame's value to undo the

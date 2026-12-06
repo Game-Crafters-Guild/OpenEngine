@@ -51,7 +51,7 @@ place(part, 0);
 const panel = controlPanel(document, { setCount, setTurning: (on) => { turning = on; } });
 engine.onFrame((dt) => {
     if (turning) copies.forEachChunk((chunk) => {   // one walk over every copy's Transform, a chunk per engine call
-        const { values, offset, stride } = chunk.floats(Transform, 'matrix');
+        const { values, offset, stride } = chunk.floats(Transform, 'basis');
         turnAboutUp(values, offset, stride, chunk.count, kTurnDegreesPerSecond * dt);
     });
     panel.frame(dt);

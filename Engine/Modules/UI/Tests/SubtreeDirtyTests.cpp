@@ -8,6 +8,7 @@
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIManager.h"
+#include "UITreeTestHelpers.h"
 #include "Rendering/Core/Device.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -20,16 +21,7 @@
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
 using namespace GameEngine::UIParsing;
-
-namespace
-{
-UIElement* AddChildAndGet(UIElement& parent, std::unique_ptr<UIElement> child)
-{
-    UIElement* raw = child.get();
-    parent.AddChild(std::move(child));
-    return raw;
-}
-} // namespace
+using GameEngine::UITesting::AddChildAndGet;
 
 // When a leaf is marked dirty with a layout-affecting flag, SubtreeDirty
 // must propagate up the ancestor chain (early-stop when an ancestor already

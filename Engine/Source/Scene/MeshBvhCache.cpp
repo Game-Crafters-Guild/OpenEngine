@@ -21,6 +21,7 @@
 #include "Mathematics/Vector3.h"
 #include "MeshPicking/MeshBvh.h"
 #include "MeshPicking/PickTypes.h"
+#include "Types/Fnv1a.h"
 
 #include "Scene/MeshBvhDiskFormat.h"
 
@@ -56,7 +57,7 @@ struct KeyHash
         // hash(guid) when submesh==0 (the common case), so two distinct
         // GUIDs that hash-collide can't be distinguished by submesh.
         size_t h = std::hash<GUID>{}(k.Guid);
-        h ^= std::hash<uint32>{}(k.Submesh) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32>{}(k.Submesh) + Hashing::kGoldenRatio64 + (h << 6) + (h >> 2);
         return h;
     }
 };

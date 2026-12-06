@@ -5,11 +5,13 @@
 #include <vector>
 
 namespace GameEngine::ECS { class SystemManager; class World; }
+namespace GameEngine::Engine::Renderer { class RenderServices; }
 
 namespace GameEngine::Editor
 {
 
 class IEditorService;
+class RenderGraphTickRegistry;
 class UndoRedoService;
 
 /// What a service factory gets when the editor's system schedule starts.
@@ -17,6 +19,10 @@ struct EditorServiceContext
 {
     UndoRedoService* Undo = nullptr;
     ECS::SystemManager& Systems;
+    /// The main window's renderer; null when the editor runs without one.
+    Engine::Renderer::RenderServices* Render = nullptr;
+    /// The per-frame render graph participants (RenderGraphTickRegistry::Register).
+    RenderGraphTickRegistry* Ticks = nullptr;
 };
 
 /// The editor services: each is made when the system schedule starts, released at each scene

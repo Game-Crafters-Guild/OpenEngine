@@ -128,6 +128,7 @@ void RunForcedSuboptimalFrames(const char* forcing)
     desc.preferredAPI = GraphicsAPI::Vulkan;
     desc.enableDynamicRendering = true;
     desc.enableDebugLayer = true;
+    desc.allowFaultInjectionFromEnvironment = true;
     auto dev = DeviceFactory::CreateDevice(desc);
     if (!dev || !dev->Initialize(desc))
     {

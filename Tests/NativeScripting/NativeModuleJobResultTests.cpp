@@ -51,7 +51,7 @@ std::filesystem::path WriteProbeBuildRecord()
     const auto dll = fs::path(executable).parent_path() / "JobResultModuleProbe.dll";
     const auto root =
         fs::temp_directory_path() / ("ge_job_result_module_" + std::to_string(::GetCurrentProcessId()));
-    Check(ns::WriteBuildCacheRecord(root / "NativeScripts" / "build",
+    Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
                                     ns::BuildCacheRecord{"job-result-test", dll.generic_string(), "",
                                                          ns::EngineBuildIdentity()}),
           "could not create isolated build record");

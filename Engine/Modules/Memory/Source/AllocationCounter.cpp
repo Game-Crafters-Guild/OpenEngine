@@ -1,6 +1,7 @@
 // The process's one allocation counter: the state behind AllocationCountScope,
-// AllocationSiteTag, Testing::ScopedAllocationFault and Testing::ScopedAllocationHold, fed
-// by every image's allocation hook through Detail::OnAllocation.
+// AllocationSiteTag, Testing::ScopedAllocationFault, Testing::ScopedAllocationHold and
+// Testing::ScopedAllocationRecord, fed by every image's allocation hook through
+// Detail::OnAllocation.
 //
 // One copy per process. The Memory module compiles it into Engine; a test executable
 // that links neither Engine nor the Memory module compiles its own copy. A target that
@@ -20,6 +21,7 @@
 #include "Memory/AllocationSiteTag.h"
 #include "Memory/Testing/ScopedAllocationFault.h"
 #include "Memory/Testing/ScopedAllocationHold.h"
+#include "Memory/Testing/ScopedAllocationRecord.h"
 #include "Types/FalseSharing.h"
 
 #include <atomic>
@@ -50,6 +52,37 @@ constinit FalseSharingPadded<std::atomic<std::uint32_t>> s_ProcessWindows;
 /// Incremented only while a process window is open, so with none open an allocation
 /// costs one relaxed load of s_ProcessWindows here.
 constinit FalseSharingPadded<std::atomic<std::uint64_t>> s_ProcessAllocations;
+
+/// One recorded allocation. Atomic fields, so a reader that runs beside a late writer reads a
+/// whole value and the program has no data race.
+struct RecordedRequest
+{
+    std::atomic<std::size_t> Bytes;
+    std::atomic<std::thread::id> Thread;
+};
+
+/// The armed `Testing::ScopedAllocationRecord`'s state. Static storage, so a writer that was
+/// stopped inside the hook writes into live memory after the record closes.
+constinit std::atomic<bool> s_RecordArmed{false};
+/// Records claimed since arming. It stops at `kCapacity`: a later request is counted by its
+/// window and not recorded.
+constinit std::atomic<std::uint32_t> s_RecordClaims{0};
+/// Not constinit: std::thread::id is not a literal type in every standard library. The hook
+/// writes it only while a record is armed, which is after static initialization.
+RecordedRequest s_RecordedRequests[Testing::ScopedAllocationRecord::kCapacity];
+
+void RecordRequest(std::size_t bytes)
+{
+    // A claim is taken only below the capacity, so the claims are also the recorded count.
+    std::uint32_t index = s_RecordClaims.load(std::memory_order_relaxed);
+    do
+    {
+        if (index >= Testing::ScopedAllocationRecord::kCapacity)
+            return;
+    } while (!s_RecordClaims.compare_exchange_weak(index, index + 1, std::memory_order_relaxed));
+    s_RecordedRequests[index].Thread.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    s_RecordedRequests[index].Bytes.store(bytes, std::memory_order_release);
+}
 
 /// True when the fault denies this allocation. Every match before the failOnMatch-th
 /// passes; from then on a Once fault denies the first match only, an Every fault each.
@@ -89,7 +122,11 @@ bool OnAllocation(std::size_t bytes)
     if (AllocationSiteTag* site = counters.Site)
         ++site->m_Count;
     if (s_ProcessWindows.Value.load(std::memory_order_relaxed) != 0)
+    {
         s_ProcessAllocations.Value.fetch_add(1, std::memory_order_relaxed);
+        if (s_RecordArmed.load(std::memory_order_relaxed))
+            RecordRequest(bytes);
+    }
     return true;
 }
 
@@ -209,6 +246,36 @@ void ScopedAllocationHold::WaitUntilHeld() const
 void ScopedAllocationHold::Release()
 {
     m_State.store(State::Released, std::memory_order_release);
+}
+
+ScopedAllocationRecord::ScopedAllocationRecord()
+{
+    for (RecordedRequest& request : s_RecordedRequests)
+    {
+        request.Bytes.store(0, std::memory_order_relaxed);
+        request.Thread.store(std::thread::id(), std::memory_order_relaxed);
+    }
+    s_RecordClaims.store(0, std::memory_order_relaxed);
+    [[maybe_unused]] const bool wasArmed = s_RecordArmed.exchange(true, std::memory_order_acq_rel);
+    assert(!wasArmed && "a ScopedAllocationRecord is already armed in this process; close it before arming another");
+}
+
+ScopedAllocationRecord::~ScopedAllocationRecord()
+{
+    s_RecordArmed.store(false, std::memory_order_release);
+}
+
+std::uint32_t ScopedAllocationRecord::RecordedCount() const
+{
+    return s_RecordClaims.load(std::memory_order_acquire);
+}
+
+ScopedAllocationRecord::Request ScopedAllocationRecord::At(std::uint32_t index) const
+{
+    assert(index < RecordedCount() && "ScopedAllocationRecord::At reads only a recorded allocation");
+    const RecordedRequest& request = s_RecordedRequests[index];
+    const std::size_t bytes = request.Bytes.load(std::memory_order_acquire);
+    return Request{bytes, request.Thread.load(std::memory_order_relaxed)};
 }
 
 } // namespace Testing

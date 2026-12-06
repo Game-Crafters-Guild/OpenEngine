@@ -17,7 +17,14 @@ TEST(AssetTypes, DefaultExtensionSetsContainExpectedEntries)
     EXPECT_NE(std::find(modelExts.begin(), modelExts.end(), ".fbx"), modelExts.end());
 
     const auto audioExts = GetDefaultExtensionsForAssetType(AssetType::Audio);
-    EXPECT_NE(std::find(audioExts.begin(), audioExts.end(), ".aac"), audioExts.end());
+    EXPECT_NE(std::find(audioExts.begin(), audioExts.end(), ".wav"), audioExts.end());
+    EXPECT_NE(std::find(audioExts.begin(), audioExts.end(), ".mp3"), audioExts.end());
+    EXPECT_NE(std::find(audioExts.begin(), audioExts.end(), ".ogg"), audioExts.end());
+    EXPECT_NE(std::find(audioExts.begin(), audioExts.end(), ".flac"), audioExts.end());
+    EXPECT_EQ(std::find(audioExts.begin(), audioExts.end(), ".aac"), audioExts.end());
+    EXPECT_EQ(std::find(audioExts.begin(), audioExts.end(), ".m4a"), audioExts.end());
+    EXPECT_EQ(GetAssetTypeFromExtension(".aac"), AssetType::Unknown);
+    EXPECT_EQ(GetAssetTypeFromExtension(".m4a"), AssetType::Unknown);
 
     const auto shaderExts = GetDefaultExtensionsForAssetType(AssetType::Shader);
     EXPECT_NE(std::find(shaderExts.begin(), shaderExts.end(), ".comp"), shaderExts.end());
@@ -52,5 +59,16 @@ TEST(AssetTypes, DefaultExtensionSetsContainExpectedEntries)
     const auto uiLayoutExts = GetDefaultExtensionsForAssetType(AssetType::UILayout);
     EXPECT_EQ(std::find(uiLayoutExts.begin(), uiLayoutExts.end(), ".xml"), uiLayoutExts.end());
     EXPECT_NE(std::find(uiLayoutExts.begin(), uiLayoutExts.end(), ".uxml"), uiLayoutExts.end());
+}
+
+// An extension in capitals finds its type, and a path's extension comes back with A to Z lowered.
+// A byte over 127 is kept as it is.
+TEST(AssetTypes, ExtensionsAndCompoundExtensionsMatchInAnyLetterCase)
+{
+    EXPECT_EQ(GetAssetTypeFromExtension("PNG"), AssetType::Texture);
+    EXPECT_EQ(GetAssetTypeFromExtension(".Fbx"), AssetType::Model);
+    EXPECT_EQ(GetCompoundExtensionFromPath("Rigs/Hero.HumanoidRig.JSON"), ".humanoidrig.json");
+    EXPECT_EQ(GetCompoundExtensionFromPath("Notes/Read.Me.TXT"), ".txt");
+    EXPECT_EQ(GetCompoundExtensionFromPath("Art/Tile.\xC3\x89XR"), ".\xC3\x89xr");
 }
 

@@ -92,7 +92,7 @@ void SetVerge(const InspectorContext& context, bool on)
     if (context.Undo)
         edit.emplace(context.Undo->BeginInteractiveEdit(
             name, InspectorDrag::MakeMultiComponentSnapshotTarget<SplineExtrude>(world, context.Entity, others,
-                                                                  context.ChangeNotifications, name)));
+                                                                  context.ChangeNotifications)));
     const SplineRecipes::RecipeControllers* controllers = RunningRecipeControllers();
     std::vector<ECS::EntityHandle> roads = {context.Entity};
     roads.insert(roads.end(), others.begin(), others.end());

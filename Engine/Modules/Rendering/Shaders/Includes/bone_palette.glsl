@@ -97,6 +97,30 @@ vec3 ge_ApplyBonePalettePosition(vec3 position, uvec4 joints, vec4 weights,
     vec4 ph = vec4(position, 1.0);
     return vec3(dot(r0, ph), dot(r1, ph), dot(r2, ph));
 }
+
+// Eight-influence blend: the blended rows of set 0 plus the blended rows of
+// set 1. The color pass, the prepass and the motion-vector pass all use this,
+// so they compute the same skinned position.
+void ge_BlendBonePaletteRows8(uint atlasBoneSlot, uvec4 joints0, vec4 weights0,
+                              uvec4 joints1, vec4 weights1,
+                              out vec4 row0, out vec4 row1, out vec4 row2) {
+    ge_BlendBonePaletteRows(atlasBoneSlot, joints0, weights0, row0, row1, row2);
+    vec4 r0b, r1b, r2b;
+    ge_BlendBonePaletteRows(atlasBoneSlot, joints1, weights1, r0b, r1b, r2b);
+    row0 += r0b;
+    row1 += r1b;
+    row2 += r2b;
+}
+
+// Position-only eight-influence variant (motion-vector pass).
+vec3 ge_ApplyBonePalettePosition8(vec3 position, uvec4 joints0, vec4 weights0,
+                                  uvec4 joints1, vec4 weights1, uint atlasBoneSlot) {
+    vec4 r0, r1, r2;
+    ge_BlendBonePaletteRows8(atlasBoneSlot, joints0, weights0, joints1, weights1, r0, r1, r2);
+
+    vec4 ph = vec4(position, 1.0);
+    return vec3(dot(r0, ph), dot(r1, ph), dot(r2, ph));
+}
 #endif // GE_BONE_PALETTE_READABLE
 
 #ifdef GE_BONE_PALETTE_PREV_READABLE
@@ -109,25 +133,53 @@ vec3 ge_ApplyBonePalettePosition(vec3 position, uvec4 joints, vec4 weights,
 // Caller contract: declare a buffer named `PrevBonePaletteAtlas` with a
 // `vec4 rows[]` field (readonly) before including this header, and define
 // GE_BONE_PALETTE_PREV_READABLE.
-vec3 ge_ApplyPrevBonePalettePosition(vec3 position, uvec4 joints, vec4 weights,
-                                     uint atlasBoneSlot) {
+
+// The previous palette offset that means "no pose last frame". Steady-state
+// offsets are frame-stable, so "previous == current" is the normal case and
+// cannot mean "no history". Must match RenderServices::kNoPreviousSkinPalette.
+const uint GE_NO_PREV_SKIN_PALETTE = 0xFFFFFFFFu;
+
+void ge_BlendPrevBonePaletteRows(uint atlasBoneSlot, uvec4 joints, vec4 weights,
+                                 out vec4 row0, out vec4 row1, out vec4 row2) {
     uint b0 = ge_BoneRowBase(atlasBoneSlot, joints.x);
     uint b1 = ge_BoneRowBase(atlasBoneSlot, joints.y);
     uint b2 = ge_BoneRowBase(atlasBoneSlot, joints.z);
     uint b3 = ge_BoneRowBase(atlasBoneSlot, joints.w);
 
-    vec4 r0 = weights.x * PrevBonePaletteAtlas.rows[b0 + 0u]
-            + weights.y * PrevBonePaletteAtlas.rows[b1 + 0u]
-            + weights.z * PrevBonePaletteAtlas.rows[b2 + 0u]
-            + weights.w * PrevBonePaletteAtlas.rows[b3 + 0u];
-    vec4 r1 = weights.x * PrevBonePaletteAtlas.rows[b0 + 1u]
-            + weights.y * PrevBonePaletteAtlas.rows[b1 + 1u]
-            + weights.z * PrevBonePaletteAtlas.rows[b2 + 1u]
-            + weights.w * PrevBonePaletteAtlas.rows[b3 + 1u];
-    vec4 r2 = weights.x * PrevBonePaletteAtlas.rows[b0 + 2u]
-            + weights.y * PrevBonePaletteAtlas.rows[b1 + 2u]
-            + weights.z * PrevBonePaletteAtlas.rows[b2 + 2u]
-            + weights.w * PrevBonePaletteAtlas.rows[b3 + 2u];
+    row0 = weights.x * PrevBonePaletteAtlas.rows[b0 + 0u]
+         + weights.y * PrevBonePaletteAtlas.rows[b1 + 0u]
+         + weights.z * PrevBonePaletteAtlas.rows[b2 + 0u]
+         + weights.w * PrevBonePaletteAtlas.rows[b3 + 0u];
+    row1 = weights.x * PrevBonePaletteAtlas.rows[b0 + 1u]
+         + weights.y * PrevBonePaletteAtlas.rows[b1 + 1u]
+         + weights.z * PrevBonePaletteAtlas.rows[b2 + 1u]
+         + weights.w * PrevBonePaletteAtlas.rows[b3 + 1u];
+    row2 = weights.x * PrevBonePaletteAtlas.rows[b0 + 2u]
+         + weights.y * PrevBonePaletteAtlas.rows[b1 + 2u]
+         + weights.z * PrevBonePaletteAtlas.rows[b2 + 2u]
+         + weights.w * PrevBonePaletteAtlas.rows[b3 + 2u];
+}
+
+vec3 ge_ApplyPrevBonePalettePosition(vec3 position, uvec4 joints, vec4 weights,
+                                     uint atlasBoneSlot) {
+    vec4 r0, r1, r2;
+    ge_BlendPrevBonePaletteRows(atlasBoneSlot, joints, weights, r0, r1, r2);
+
+    vec4 ph = vec4(position, 1.0);
+    return vec3(dot(r0, ph), dot(r1, ph), dot(r2, ph));
+}
+
+// The previous pose of an eight-influence vertex: the same sum as
+// ge_BlendBonePaletteRows8, over the previous frame's palettes.
+vec3 ge_ApplyPrevBonePalettePosition8(vec3 position, uvec4 joints0, vec4 weights0,
+                                      uvec4 joints1, vec4 weights1, uint atlasBoneSlot) {
+    vec4 r0, r1, r2;
+    ge_BlendPrevBonePaletteRows(atlasBoneSlot, joints0, weights0, r0, r1, r2);
+    vec4 r0b, r1b, r2b;
+    ge_BlendPrevBonePaletteRows(atlasBoneSlot, joints1, weights1, r0b, r1b, r2b);
+    r0 += r0b;
+    r1 += r1b;
+    r2 += r2b;
 
     vec4 ph = vec4(position, 1.0);
     return vec3(dot(r0, ph), dot(r1, ph), dot(r2, ph));

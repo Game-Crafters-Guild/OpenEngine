@@ -8,9 +8,16 @@
 
 namespace GameEngine::Particles
 {
+/// The geometry a record draws, in the high half of Metadata[1] (ge_ParticleInstanceData splits it).
+inline constexpr uint32_t kParticleGeometryShift = 16u;
+inline constexpr uint32_t kParticleSpriteGeometry = 0u;
+inline constexpr uint32_t kParticleMeshGeometry = 1u;
+inline constexpr uint32_t kParticleRibbonGeometry = 2u;
+
 /// One particle as the particle shaders read it, 128 bytes in std430; mirrors
 /// Includes/particle_instance_fields.glsl. Particle draws use their own upload arena; they do
-/// not allocate, dirty, or cull ordinary GPUScene instances.
+/// not allocate, dirty, or cull ordinary GPUScene instances. The position is local to the world
+/// sector packed in Metadata[2] and Metadata[3] (PackSector, the GPU scene's packing).
 struct alignas(16) ParticleRenderData
 {
     Mathematics::Vector4 PositionSize{};
@@ -20,7 +27,7 @@ struct alignas(16) ParticleRenderData
     Mathematics::Vector4 AxisY{0,1,0,0};
     Mathematics::Vector4 AxisZ{0,0,1,0};
     Mathematics::Vector4 Animation{}; // age, sprite frame, velocity stretch, trail length
-    std::array<uint32_t, 4> Metadata{}; // material, alignment, instance flags, geometry (sprite/mesh/ribbon)
+    std::array<uint32_t, 4> Metadata{}; // material, alignment | geometry << 16, sector word 0, sector word 1
 };
 static_assert(std::is_trivially_copyable_v<ParticleRenderData>);
 static_assert(std::is_standard_layout_v<ParticleRenderData>);

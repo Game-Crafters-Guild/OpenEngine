@@ -15,16 +15,27 @@
 
 #include "AssetCore/GUID.h"
 #include "Engine/Rendering/MaterialRegistryStamp.h"
+#include "Types/FlatMap.h"
 
+#include <cstdint>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
+
+namespace GameEngine::Rendering
+{
+struct GPUInstance;
+}
 
 namespace GameEngine::Engine::Renderer
 {
 
 class Material;
+
+/// The bounding radius plus the material's deformation margin times the largest axis
+/// scale, as the culling kernels widen it (cull_deformation_margin.glsl). With no
+/// margin, the bounding radius.
+float DeformedCullRadius(const Rendering::GPUInstance& instance, std::span<const float> deformationMargins);
 
 struct DeformationMargin
 {
@@ -38,6 +49,15 @@ struct DeformationMargin
 /// current property values.
 DeformationMargin ResolveDeformationMargin(const Material& mat);
 
+/// True when `mat` has a position-only vertex modifier whose usable declared
+/// envelope resolves to exactly 0 m right now. Such a modifier promises not to
+/// move a vertex, so the material can draw like a rigid one.
+bool DeformationEnvelopeResolvesToZero(const Material& mat);
+
+/// True when that verdict can change without a re-registration: a usable
+/// declared envelope of more than 0 m scaled by a material property.
+bool DeformationEnvelopeDependsOnProperty(const Material& mat);
+
 /// The per-materialIndex margin array the culling kernels bind. Rebuilt when the
 /// registry stamp moves (an index assignment, or any material's content
 /// revision, which a declaration change and a scaledBy property edit both move),
@@ -48,12 +68,17 @@ class MaterialDeformationMargins
   public:
     std::span<const float> Refresh(std::span<const Material* const> materialsByIndex,
                                    MaterialRegistryStamp stamp);
+    // The array the last Refresh built, empty before the first. It never rebuilds.
+    std::span<const float> LastRefreshed() const { return m_Margins; }
+    // Moves when a Refresh changes a value of the array; a rebuild with equal values keeps it.
+    uint64_t ValueRevision() const { return m_ValueRevision; }
 
   private:
     std::vector<float> m_Margins;
     MaterialRegistryStamp m_Stamp{};
     bool m_Built = false;
-    std::unordered_map<GUID, std::string> m_ReportedProblems;
+    uint64_t m_ValueRevision = 0;
+    FlatMap<GUID, std::string> m_ReportedProblems;
 };
 
 } // namespace GameEngine::Engine::Renderer

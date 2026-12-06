@@ -2,51 +2,31 @@
 
 #include "Rendering/ShaderGraph/SgGlslSignatureReader.h"
 
+#include "Types/StringUtils.h"
+
 #include <fstream>
+#include <ranges>
 #include <sstream>
+#include <string_view>
 
 namespace GameEngine::ShaderGraph
 {
 namespace
 {
 
-std::string Trim(std::string_view v)
-{
-    size_t b = 0;
-    size_t e = v.size();
-    while (b < e && std::isspace(static_cast<unsigned char>(v[b])))
-        ++b;
-    while (e > b && std::isspace(static_cast<unsigned char>(v[e - 1])))
-        --e;
-    return std::string(v.substr(b, e - b));
-}
-
-std::string ToLowerAscii(std::string_view value)
-{
-    std::string out(value);
-    for (char& c : out)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return out;
-}
-
 std::string StripCommentBody(std::string_view line)
 {
     std::string_view s = line;
-    if (s.rfind("//", 0) == 0)
+    if (s.starts_with("//"))
         s.remove_prefix(2);
     if (!s.empty() && s[0] == ' ')
         s.remove_prefix(1);
-    return Trim(s);
-}
-
-bool StartsWithTag(const std::string& body, const char* prefix)
-{
-    return body.rfind(prefix, 0) == 0;
+    return std::string(TrimWhitespaceView(s));
 }
 
 std::string Unquote(std::string_view v)
 {
-    std::string out = Trim(v);
+    std::string out(TrimWhitespaceView(v));
     if (out.size() >= 2 &&
         ((out.front() == '"' && out.back() == '"') || (out.front() == '\'' && out.back() == '\'')))
         return out.substr(1, out.size() - 2);
@@ -55,7 +35,7 @@ std::string Unquote(std::string_view v)
 
 bool IsAttributeNameChar(char c)
 {
-    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    return IsAsciiAlphanumeric(c) || c == '_';
 }
 
 bool TryParseInt(const std::string& text, int& out)
@@ -164,7 +144,7 @@ void ParseKeyValuePairs(const std::string& rest, std::vector<std::pair<std::stri
             {
                 valueEnd = FindNextAttributeKeyStart(rest, eq + 1);
             }
-            const std::string value = Trim(rest.substr(eq + 1, valueEnd - (eq + 1)));
+            const std::string value = TrimWhitespace(rest.substr(eq + 1, valueEnd - (eq + 1)));
             out.emplace_back(key, value);
             i = valueEnd;
             continue;
@@ -179,8 +159,8 @@ std::pair<std::string, std::string> SplitEdgeEndpoint(const std::string& endpoin
 {
     const auto dot = endpoint.rfind('.');
     if (dot == std::string::npos)
-        return {Trim(endpoint), ""};
-    return {Trim(endpoint.substr(0, dot)), Trim(endpoint.substr(dot + 1))};
+        return {TrimWhitespace(endpoint), ""};
+    return {TrimWhitespace(endpoint.substr(0, dot)), TrimWhitespace(endpoint.substr(dot + 1))};
 }
 
 } // namespace
@@ -189,20 +169,20 @@ std::vector<std::pair<std::string, std::string>> ParseTagAttributes(const std::s
 {
     std::vector<std::pair<std::string, std::string>> attrs;
     const std::string body = StripCommentBody(line);
-    if (!StartsWithTag(body, "@"))
+    if (!body.starts_with("@"))
         return attrs;
 
-    if (StartsWithTag(body, "@sgnode"))
+    if (body.starts_with("@sgnode"))
     {
         attrs.emplace_back("kind", "sgnode");
-        attrs.emplace_back("arg0", Trim(body.substr(7)));
+        attrs.emplace_back("arg0", TrimWhitespace(body.substr(7)));
         return attrs;
     }
 
     std::string rest = body;
-    if (StartsWithTag(rest, "@sg-"))
+    if (rest.starts_with("@sg-"))
         rest = rest.substr(4);
-    else if (StartsWithTag(rest, "@"))
+    else if (rest.starts_with("@"))
         rest = rest.substr(1);
 
     const auto space = rest.find(' ');
@@ -249,21 +229,21 @@ std::optional<std::string> FindTagValue(const std::vector<std::pair<std::string,
 
 bool IsShaderGraphSource(const std::string& source)
 {
-    std::istringstream iss(source);
-    std::string line;
-    int lineCount = 0;
-    while (std::getline(iss, line) && lineCount++ < 64)
+    // A graph's tag block starts within the first lines of the file.
+    constexpr std::size_t kSearchedLineCount = 64;
+    const std::vector<std::string_view> lines = Split(source, '\n');
+    for (const std::string_view line : lines | std::views::take(kSearchedLineCount))
     {
-        const std::string trimmed = Trim(line);
+        const std::string_view trimmed = TrimWhitespaceView(line);
         if (trimmed.empty())
             continue;
 
-        const bool isComment = trimmed.rfind("//", 0) == 0;
+        const bool isComment = trimmed.starts_with("//");
         if (!isComment)
             break;
 
         const std::string body = StripCommentBody(line);
-        if (body.rfind("@sg-graph", 0) == 0)
+        if (body.starts_with("@sg-graph"))
             return true;
     }
     return false;
@@ -282,8 +262,8 @@ SgParsedFile ParseShaderGraphSource(const std::string& source)
 
     while (std::getline(iss, line))
     {
-        const std::string trimmed = Trim(line);
-        const bool isComment = trimmed.rfind("//", 0) == 0;
+        const std::string_view trimmed = TrimWhitespaceView(line);
+        const bool isComment = trimmed.starts_with("//");
 
         if (inTagBlock)
         {
@@ -317,10 +297,9 @@ SgParsedFile ParseShaderGraphFile(const std::filesystem::path& path)
 SgGraphDocument ParseGraphDocumentFromTags(const std::string& tagBlock)
 {
     SgGraphDocument doc;
-    std::istringstream iss(tagBlock);
-    std::string line;
-    while (std::getline(iss, line))
+    for (const std::string_view field : Split(tagBlock, '\n'))
     {
+        const std::string line(field);
         auto attrs = ParseTagAttributes(line);
         if (attrs.empty())
             continue;
@@ -328,7 +307,7 @@ SgGraphDocument ParseGraphDocumentFromTags(const std::string& tagBlock)
         // so number parsing and pin defaults see the content.
         for (auto& [k, v] : attrs)
         {
-            if (k.rfind("arg", 0) != 0)
+            if (!k.starts_with("arg"))
                 v = Unquote(v);
         }
         const std::string& kind = attrs[0].first == "kind" ? attrs[0].second : attrs[0].first;
@@ -400,10 +379,7 @@ SgGraphDocument ParseGraphDocumentFromTags(const std::string& tagBlock)
             if (auto h = FindTagAttribute(attrs, "hint"))
                 prop.Hint = *h;
             if (auto pub = FindTagAttribute(attrs, "public"))
-            {
-                const std::string value = ToLowerAscii(*pub);
-                prop.IsPublic = (value == "true" || value == "1" || value == "yes");
-            }
+                prop.IsPublic = EqualsIgnoreCase(*pub, "true") || *pub == "1" || EqualsIgnoreCase(*pub, "yes");
             if (!prop.Name.empty())
                 doc.Properties.push_back(std::move(prop));
         }
@@ -443,7 +419,7 @@ SgGraphDocument ParseGraphDocumentFromTags(const std::string& tagBlock)
             }
             for (const auto& [k, v] : attrs)
             {
-                if (k == "kind" || k == "arg0" || k == "type" || k == "pos" || k.rfind("arg", 0) == 0)
+                if (k == "kind" || k == "arg0" || k == "type" || k == "pos" || k.starts_with("arg"))
                     continue;
                 node.PortDefaults[k] = v;
             }
@@ -456,15 +432,15 @@ SgGraphDocument ParseGraphDocumentFromTags(const std::string& tagBlock)
             const std::string body = StripCommentBody(line);
             const auto edgePos = body.find("edge");
             if (edgePos != std::string::npos)
-                edgeText = Trim(body.substr(edgePos + 4));
+                edgeText = body.substr(edgePos + 4);
             if (edgeText.empty())
                 edgeText = FindTagAttribute(attrs, "arg0").value_or("");
             const auto arrow = edgeText.find("->");
             if (arrow == std::string::npos)
                 continue;
             SgGraphEdge edge;
-            const auto [srcNode, srcPort] = SplitEdgeEndpoint(Trim(edgeText.substr(0, arrow)));
-            const auto [dstNode, dstPort] = SplitEdgeEndpoint(Trim(edgeText.substr(arrow + 2)));
+            const auto [srcNode, srcPort] = SplitEdgeEndpoint(edgeText.substr(0, arrow));
+            const auto [dstNode, dstPort] = SplitEdgeEndpoint(edgeText.substr(arrow + 2));
             edge.SourceNodeId = srcNode;
             edge.SourcePortId = srcPort;
             edge.TargetNodeId = dstNode;
@@ -494,7 +470,7 @@ SgGraphDocument ParseGraphDocumentFromTags(const std::string& tagBlock)
         }
         else
         {
-            doc.UnknownTags.push_back(Trim(line));
+            doc.UnknownTags.push_back(TrimWhitespace(line));
         }
     }
     return doc;
@@ -568,15 +544,9 @@ SgNodeDefinition ParseHelperNodeFromSource(const std::filesystem::path& path,
     def.TypeId = typeId;
     def.SourceFile = path.string();
 
-    std::istringstream iss(source);
-    std::string line;
-    std::vector<std::string> lines;
-    while (std::getline(iss, line))
-        lines.push_back(line);
-
-    for (size_t i = 0; i < lines.size(); ++i)
+    for (const std::string_view line : Split(source, '\n'))
     {
-        const auto attrs = ParseTagAttributes(lines[i]);
+        const auto attrs = ParseTagAttributes(std::string(line));
         if (attrs.empty())
             continue;
         const std::string kind = attrs[0].first == "kind" ? attrs[0].second : "";

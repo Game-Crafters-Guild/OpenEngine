@@ -14,9 +14,11 @@
 #include "Components/Transform.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <span>
 #include <thread>
 
 namespace GameEngine::TerrainECS::Test
@@ -56,8 +58,8 @@ inline PagedTiledTerrain CreatePagedTiledTerrain(TerrainService& service, float3
 
     PageStreaming::GeneratedHeightLattice lattice;
     lattice.Source = PageStreaming::GeneratedHeightSource::Noise;
-    lattice.TerrainOriginX = tiled->WorldOriginX;
-    lattice.TerrainOriginZ = tiled->WorldOriginZ;
+    lattice.TerrainOriginX = tiled->Corner().Float32X();
+    lattice.TerrainOriginZ = tiled->Corner().Float32Z();
     lattice.TileWorldSize = tiled->Config.TileWorldSize;
     lattice.TileSamples = tiled->Config.TileConfig.HeightmapWidth;
     lattice.TilesX = tiled->Config.TilesPerAxisX;
@@ -68,10 +70,9 @@ inline PagedTiledTerrain CreatePagedTiledTerrain(TerrainService& service, float3
     request.TerrainGeneration = render.Generation;
     request.SourceIdentity = 1;
     request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
-    request.Shape.OriginX = tiled->WorldOriginX;
-    request.Shape.OriginZ = tiled->WorldOriginZ;
-    request.Shape.Level0TexelX = 1.0f;
-    request.Shape.Level0TexelZ = 1.0f;
+    request.Shape.Corner = tiled->Corner();
+    request.Shape.LatticeSizeX = static_cast<float32>(std::lround(worldSizeX));
+    request.Shape.LatticeSizeZ = static_cast<float32>(std::lround(worldSizeZ));
     request.Shape.SamplesX = static_cast<uint32>(std::lround(worldSizeX)) + 1u;
     request.Shape.SamplesZ = static_cast<uint32>(std::lround(worldSizeZ)) + 1u;
     request.Shape.MinHeight = -2.0f * heightScale;
@@ -97,18 +98,33 @@ inline bool StreamPagesUntilTheCameraPageLands(TerrainService& service, const Pa
     constexpr uint64 kFramesToSettle = 2000;
     TerrainPages& pages = service.GetTerrainPages();
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < kFramesToSettle; ++frame)
     {
-        pages.Request(paged.Request, {&camera, 1}, view);
+        pages.Request(paged.Request, {&eye, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         SurfaceHeightSample sample;
         if (service.SurfaceQuery(paged.Component, Components::WorldTransform{})
-                .SampleHeight(camera, SurfaceHeightPolicy::RequireFinest, sample))
+                .SampleHeight(eye, SurfaceHeightPolicy::RequireFinest, sample))
             return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return false;
+}
+
+// Level-0 pages from this terrain-local X on have no heights: the store gives no finest page there.
+inline constexpr float kNoFinestPageFromX = 1300.0f;
+
+// A flat height function (GeneratedHeightLattice::FunctionRow) whose level 0 has no heights from
+// kNoFinestPageFromX on; level 0 is the only level evaluated with a zero minimum wavelength.
+inline bool FlatHeightsWithNoFinestPageInTheEast(float, std::span<const float> localX, float minResolvedWavelength,
+                                                 std::span<float> outNormalized)
+{
+    if (minResolvedWavelength == 0.0f && localX.front() >= kNoFinestPageFromX)
+        return false;
+    std::fill(outNormalized.begin(), outNormalized.end(), 0.0f);
+    return true;
 }
 
 } // namespace GameEngine::TerrainECS::Test

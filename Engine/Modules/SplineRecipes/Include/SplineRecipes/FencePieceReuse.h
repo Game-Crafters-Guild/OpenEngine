@@ -34,7 +34,7 @@ struct FencePieceEntity
 // order. Returns whether any entity was created or destroyed, which is when the
 // caller must flush the world's deferred commands.
 bool ReconcileFencePieces(ECS::World& world, ECS::EntityHandle parent,
-                          const Mathematics::Matrix4x4& invPlacerWorld,
+                          const Mathematics::Matrix4x4& invPlacerFrame,
                           std::span<const FenceEmission> emissions,
                           std::vector<FencePieceEntity>& pieces);
 

@@ -79,7 +79,7 @@ struct PipelineFrameResources
         // internal-resolution split.
         uint32_t RenderWidth = 0;
         uint32_t RenderHeight = 0;
-        // Display extent (the caller's targets). Post-upscale resources size
+        // Display extent (the caller's targets). The crossing's output sizes
         // against this ("extent.basis": "output" in the blueprint).
         uint32_t OutputWidth = 0;
         uint32_t OutputHeight = 0;

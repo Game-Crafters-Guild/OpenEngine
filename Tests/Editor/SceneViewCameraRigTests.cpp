@@ -8,6 +8,8 @@
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/WorldPosition.h"
 
 // Planet-scale scene-view camera rig math. The controller's authoritative
 // position/pivot are double and the view matrix is built straight from
@@ -24,7 +26,8 @@ using GameEngine::Editor::CameraRig::LookDirection;
 using GameEngine::Editor::CameraRig::OrbitCameraPosition;
 using GameEngine::Editor::CameraRig::OrbitPivotFromCamera;
 using GameEngine::Editor::CameraRig::PanBasis;
-using GameEngine::Editor::CameraRig::Vec3d;
+using GameEngine::Mathematics::Vector3F64;
+using GameEngine::Mathematics::WorldPosition;
 using GameEngine::Mathematics::MakeLookAtLH;
 using GameEngine::Mathematics::Matrix4x4;
 using GameEngine::Mathematics::Vector3;
@@ -53,7 +56,7 @@ Matrix4x4 LegacyViewMatrix(const float eye[3], float yawDeg, float pitchDeg)
 // Angle between the view matrix's forward row and the exact double direction.
 double ForwardAngularError(const Matrix4x4& view, double yawDeg, double pitchDeg)
 {
-    const Vec3d f = LookDirection(yawDeg, pitchDeg);
+    const Vector3F64 f = LookDirection(yawDeg, pitchDeg);
     // Forward row of the LH view matrix: row 2 of columns 0, 1 and 2.
     const double vx = view[0][2];
     const double vy = view[1][2];
@@ -77,13 +80,13 @@ TEST(SceneViewCameraRig, OrbitClosure360AtPlanetRadius)
     // surface) and at Earth radius must return the camera to its exact start.
     for (const double R : {5.0e4, 6.371e6})
     {
-        const Vec3d pivot{1000.0, 25.0, R};
+        const WorldPosition pivot{1000.0, 25.0, R};
         const double dist = 10.0;
         const double pitch = -20.0;
         const double startYaw = 37.0;
 
-        const Vec3d start = OrbitCameraPosition(pivot, startYaw, pitch, dist);
-        Vec3d cam = start;
+        const WorldPosition start = OrbitCameraPosition(pivot, startYaw, pitch, dist);
+        WorldPosition cam = start;
         for (int step = 1; step <= 360; ++step)
             cam = OrbitCameraPosition(pivot, startYaw + static_cast<double>(step), pitch, dist);
         // 360 one-degree steps land on startYaw + 360: same direction as
@@ -99,10 +102,10 @@ TEST(SceneViewCameraRig, OrbitPivotRoundTripIsExact)
 {
     // Pivot placed ahead of the camera, then the camera recomputed from that
     // pivot, must land back on the camera (the orbit-enter/leave identity).
-    const Vec3d cam{-3.2e4, 850.0, 3.9e4};
+    const WorldPosition cam{-3.2e4, 850.0, 3.9e4};
     const double yaw = 122.5, pitch = -31.0, dist = 42.0;
-    const Vec3d pivot = OrbitPivotFromCamera(cam, yaw, pitch, dist);
-    const Vec3d back = OrbitCameraPosition(pivot, yaw, pitch, dist);
+    const WorldPosition pivot = OrbitPivotFromCamera(cam, yaw, pitch, dist);
+    const WorldPosition back = OrbitCameraPosition(pivot, yaw, pitch, dist);
     EXPECT_NEAR(back.X, cam.X, 1.0e-9);
     EXPECT_NEAR(back.Y, cam.Y, 1.0e-9);
     EXPECT_NEAR(back.Z, cam.Z, 1.0e-9);
@@ -113,17 +116,17 @@ TEST(SceneViewCameraRig, PivotStableAcrossManyOrbitSteps)
     // The recurrence camera = pivot - look*dist never rewrites the pivot, so N
     // orbit steps followed by re-deriving the pivot from the final camera pose
     // must reproduce the original pivot to double precision at Earth radius.
-    const Vec3d pivot{5.0e3, -120.0, 6.371e6};
+    const WorldPosition pivot{5.0e3, -120.0, 6.371e6};
     const double dist = 25.0;
     double yaw = 10.0;
     const double pitch = -45.0;
-    Vec3d cam{};
+    WorldPosition cam{};
     for (int step = 0; step < 3000; ++step)
     {
         yaw += 0.37;
         cam = OrbitCameraPosition(pivot, yaw, pitch, dist);
     }
-    const Vec3d rederived = OrbitPivotFromCamera(cam, yaw, pitch, dist);
+    const WorldPosition rederived = OrbitPivotFromCamera(cam, yaw, pitch, dist);
     EXPECT_NEAR(rederived.X, pivot.X, 1.0e-6);
     EXPECT_NEAR(rederived.Y, pivot.Y, 1.0e-6);
     EXPECT_NEAR(rederived.Z, pivot.Z, 1.0e-6);
@@ -141,7 +144,7 @@ TEST(SceneViewCameraRig, ViewDirectionQuantizationFailsBeforeAt5e4)
     // 60 deg FOV / 1080 px), so sweep the full yaw circle at a position that
     // is large on both horizontal axes. The double build stays sub-microradian.
     const float eyeF[3] = {35355.0f, 300.0f, 35355.0f}; // |eye| ~ 5e4
-    const Vec3d eyeD{35355.0, 300.0, 35355.0};
+    const WorldPosition eyeD{35355.0, 300.0, 35355.0};
 
     double maxLegacyErr = 0.0;
     double maxNewErr = 0.0;
@@ -168,7 +171,7 @@ TEST(SceneViewCameraRig, OrbitQuantizationFailsBeforeAt5e4)
     // Hazard C: recomputing camera = pivot - look*dist in fp32 lands the
     // position on the ~3.9 mm ULP grid of |pos| = 5e4 every frame of an orbit
     // drag; the double recurrence tracks the exact circle.
-    const Vec3d pivot{0.0, 0.0, 5.0e4};
+    const WorldPosition pivot{0.0, 0.0, 5.0e4};
     const double dist = 10.0;
     const double pitch = -10.0;
 
@@ -176,7 +179,7 @@ TEST(SceneViewCameraRig, OrbitQuantizationFailsBeforeAt5e4)
     for (int i = 0; i <= 500; ++i)
     {
         const double yaw = 45.0 + 0.02 * static_cast<double>(i);
-        const Vec3d exact = OrbitCameraPosition(pivot, yaw, pitch, dist);
+        const WorldPosition exact = OrbitCameraPosition(pivot, yaw, pitch, dist);
 
         // fp32 emulation of the old recurrence.
         const float yawR = static_cast<float>(yaw) * 3.1415926535f / 180.0f;
@@ -230,7 +233,7 @@ TEST(SceneViewCameraRig, SmallSceneViewMatrixMatchesLegacyWithinFloatNoise)
         for (const auto& pose : poses)
         {
             const Matrix4x4 legacy = LegacyViewMatrix(eye, pose[0], pose[1]);
-            const Matrix4x4 fresh = BuildViewMatrixLH(Vec3d{eye[0], eye[1], eye[2]}, pose[0], pose[1]);
+            const Matrix4x4 fresh = BuildViewMatrixLH(WorldPosition{eye[0], eye[1], eye[2]}, pose[0], pose[1]);
 
             for (int i = 0; i < 16; ++i)
             {
@@ -279,8 +282,8 @@ TEST(SceneViewCameraRig, PanBasisMatchesLegacyBasis)
         up[1] /= upLen;
         up[2] /= upLen;
 
-        Vec3d rightD{};
-        Vec3d upD{};
+        Vector3F64 rightD;
+        Vector3F64 upD;
         PanBasis(pose[0], pose[1], rightD, upD);
         EXPECT_NEAR(rightD.X, right[0], 1.0e-5);
         EXPECT_NEAR(rightD.Y, right[1], 1.0e-5);
@@ -297,7 +300,7 @@ TEST(SceneViewCameraRig, ViewDirectionStaysExactAtEarthRadius)
 {
     // At 6.4e6 the fp32 ULP is 0.5 m: the legacy build's direction error grows
     // to tens of degrees (unusable). The double build must stay exact.
-    const Vec3d eyeD{2000.0, 100.0, 6.371e6};
+    const WorldPosition eyeD{2000.0, 100.0, 6.371e6};
     double maxErr = 0.0;
     for (int i = 0; i <= 100; ++i)
     {

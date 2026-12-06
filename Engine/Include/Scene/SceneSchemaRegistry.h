@@ -7,12 +7,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,10 +47,9 @@ class ISceneComponentSchema
     // the default.
     virtual ECS::ComponentTypeId GetOwnedComponentType() const { return 0; }
 
-    // Append 0+ lines (without trailing '\n') for this component if present on entity.
-    // The save context exposes asset resolver / asset root state needed by
-    // helpers like FormatAssetReferenceForSave; pass an empty SceneWriteContext
-    // when calling outside WriteSceneFile (e.g. presence probes).
+    // Append 0+ lines (without trailing '\n') for this component if present on entity. The save context holds the
+    // asset resolver and asset root that helpers like FormatAssetReferenceForSave need; a call outside
+    // WriteSceneFile (a presence probe, for example) passes SceneWriteContext::WithoutWorld().
     virtual void Serialize(const ECS::World& world,
                            ECS::EntityHandle entity,
                            const SceneWriteContext& ctx,
@@ -59,7 +60,7 @@ class ISceneComponentSchema
     // Schemas for "tag" components (no properties) should override this to avoid false negatives.
     virtual bool IsPresent(const ECS::World& world, ECS::EntityHandle entity) const
     {
-        SceneWriteContext stubCtx{};
+        const SceneWriteContext stubCtx = SceneWriteContext::WithoutWorld();
         std::vector<std::string> tmp;
         Serialize(world, entity, stubCtx, tmp);
         return !tmp.empty();
@@ -89,10 +90,9 @@ class ISceneComponentSchema
     // caller can report its source line. The default impl loops ApplyProperty, so schemas
     // that do not override this behave identically.
     //
-    // One sanctioned divergence: a schema may accept a value that is split across several
-    // properties (Animator's embedded model/index pair) only here, as a group, and refuse
-    // each half in ApplyProperty. SceneIO's per-property fallback after a failed group
-    // then records the halves as degradation skips instead of installing half a value.
+    // Two sanctioned divergences, each seen only by the group. ApplyProperty may refuse each half of a value split
+    // across properties (Animator's model/index pair): the fallback records the halves. The group refuses a block
+    // that holds a line of FindLinesRefusedByKey before it reads a value, and names the first such line.
     virtual bool ApplyProperties(ECS::World& world,
                                  ECS::EntityHandle entity,
                                  const SceneReadContext& ctx,
@@ -111,6 +111,22 @@ class ISceneComponentSchema
         }
         return true;
     }
+
+    // The indices in `props` of the lines that the group refuses beside the others, from the keys only, with the fix in
+    // `outError`; none by default. Transform: the rotation and scale lines when the first rotation, scale or basis key
+    // is basis, else the basis lines. A load drops each such line with a row and applies the other lines as a block.
+    virtual std::vector<std::size_t> FindLinesRefusedByKey(
+        std::span<const std::pair<std::string_view, std::string_view>> props, std::string* outError) const
+    {
+        (void)props;
+        (void)outError;
+        return {};
+    }
+
+    // The fields that hold one value in two or more forms, of which a block holds one form (Transform: rotation and
+    // scale, or basis). A prefab apply or revert of such a field, between two sides that hold different forms, writes
+    // the whole form. Empty by default.
+    virtual std::span<const std::string_view> GetFormFields() const { return {}; }
 
     // Ensure the component exists on the entity using default values.
     // Used for a prefab instance's "+Component" override, which adds a component with no field lines.
@@ -157,6 +173,21 @@ class ISceneComponentSchema
 // "<component> has no field named '<field>': delete the line or correct the spelling". The scene
 // load report, the editor's property apply and every schema refusal give this text.
 std::string UnknownFieldMessage(std::string_view component, std::string_view field);
+
+// " (did you mean '<field>'?)" for the reflected field of `typeId` whose name is nearest to `name`, or
+// "" when no field is near. The load report row and the editor's notice of a kept line append it.
+std::string NearestFieldSuffix(ECS::ComponentTypeId typeId, std::string_view name);
+
+// Copies every byte of the stored component into out, padding too; leaves out as it is when none is stored.
+// A field-wise copy (an assignment, or a copy returned by value) can skip the tail padding, so a schema
+// apply fills its component here, and an apply that changes no field writes back the same bytes.
+template <typename T>
+void CopyStoredComponent(T& out, const T* stored)
+{
+    static_assert(std::is_trivially_copyable_v<T>, "A stored component is copied as bytes.");
+    if (stored != nullptr)
+        std::memcpy(&out, stored, sizeof(T));
+}
 
 // What a hand-written schema's ApplyProperty does with a property name its component has no field
 // for. In a scene load (ctx.UnknownFields set) it puts the name in ctx.UnknownFields and returns

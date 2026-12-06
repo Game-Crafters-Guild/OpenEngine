@@ -5,7 +5,7 @@
 // It intentionally lives outside ScriptingABI.h so subsystem bindings can stay
 // modular (e.g. ECS, Rendering, etc.) without growing the general ABI surface.
 //
-// Base ABI types/macros (GE_API, GE_CDECL, GE_Result, GE_Handle, etc.) are
+// Base ABI types/macros (GE_API, GE_CDECL, GE_Result, GE_Handle, GE_ECS_Entity, etc.) are
 // shared with ScriptingABI.h.
 
 #include "Scripting/ScriptingABI.h"
@@ -23,7 +23,7 @@ extern "C" {
 // v2.0: legacy per-entity query family (QueryCreate/QueryDestroy/QueryNext)
 // deleted — CachedQuery chunk iteration is the sole query surface — and
 // component type ids widened to the full 64-bit ComponentTypeId (consteval
-// Hash64 identity; the former uint32 fields truncated it and could not
+// FNV-1a identity; the former uint32 fields truncated it and could not
 // round-trip).
 // v2.1 (minor, appended): RegisterBlobComponentWithSchema — a blob (C#)
 // component registers a reflected field table alongside its name+size, making
@@ -48,13 +48,14 @@ extern "C" {
 // Scene::SpawnPrefab (EntityCommands.Spawn); DespawnPrefab — the root of an instance and its tree
 // through Scene::DespawnPrefab (EntityCommands.Despawn); GE_ECS_FieldDesc.assetCategory, the asset
 // category of an AssetGuid field (a C# PrefabRef names a prefab).
-static const uint32_t GE_ECS_ABI_VERSION_CURRENT = GE_ECS_ABI_VERSION_ENCODE(2u, 5u);
+// v4.0: GE_ECS_Entity is 64 bits, the value of ECS::EntityHandle::Bits(), in every entity parameter, out
+// parameter and entity id array. GE_ECS_Transform is the Transform component's own 64-byte layout, with the
+// position in double, and SpawnPrefab takes it; GetTransform and SetTransform are deleted: a script reads and
+// writes the transform as a component (ComponentType<Transform>.Get and Set). A managed assembly built for an
+// earlier major (2.x or 3.x) is refused and must be built again.
+static const uint32_t GE_ECS_ABI_VERSION_CURRENT = GE_ECS_ABI_VERSION_ENCODE(4u, 0u);
 
-// Opaque entity identifier (packed index+version in engine ECS).
-// 0 is reserved to mean "none/invalid" at the ABI boundary.
-typedef uint32_t GE_ECS_Entity;
-
-// Component type identity: the engine's 64-bit ComponentTypeId (FNV-1a Hash64
+// Component type identity: the engine's 64-bit ComponentTypeId (the FNV-1a hash
 // of the normalized type name). 0 is reserved to mean "none/invalid".
 typedef uint64_t GE_ECS_ComponentTypeId;
 
@@ -66,10 +67,15 @@ typedef enum GE_ECS_PrimitiveType
     GE_ECS_Primitive_Plane = 3
 } GE_ECS_PrimitiveType;
 
-// Local-space transform matrix (column-major, Components::Transform::ToMatrix4x4 of its position).
+// The bytes of Components::Transform: the local position in meters as doubles, the basis (rotation
+// times scale, column-major) and zero padding. 64 bytes, the same offsets as the component.
 typedef struct GE_ECS_Transform
 {
-    float matrix[16];
+    double positionX;
+    double positionY;
+    double positionZ;
+    float basis[9];
+    uint32_t padding;
 } GE_ECS_Transform;
 
 // Function pointer types for the ECS interface table.
@@ -90,8 +96,6 @@ typedef GE_Result (GE_CDECL *GE_ECSABI_IsEntityValid_Fn)(GE_Handle world, GE_ECS
 typedef GE_Result (GE_CDECL *GE_ECSABI_DestroyEntity_Fn)(GE_Handle world, GE_ECS_Entity entity);
 typedef GE_Result (GE_CDECL *GE_ECSABI_SetName_Fn)(GE_Handle world, GE_ECS_Entity entity, const char* nameUtf8, uint32_t nameLen);
 typedef GE_Result (GE_CDECL *GE_ECSABI_GetName_Fn)(GE_Handle world, GE_ECS_Entity entity, char* outNameUtf8, uint32_t outCap, uint32_t* outLen);
-typedef GE_Result (GE_CDECL *GE_ECSABI_GetTransform_Fn)(GE_Handle world, GE_ECS_Entity entity, GE_ECS_Transform* outTransform);
-typedef GE_Result (GE_CDECL *GE_ECSABI_SetTransform_Fn)(GE_Handle world, GE_ECS_Entity entity, const GE_ECS_Transform* transform);
 
 typedef GE_Result (GE_CDECL *GE_ECSABI_RegisterBlobComponent_Fn)(const char* nameUtf8, uint32_t nameLen, uint32_t sizeBytes, GE_ECS_ComponentTypeId* outTypeId);
 typedef GE_Result (GE_CDECL *GE_ECSABI_GetComponentTypeIdByName_Fn)(const char* nameUtf8, uint32_t nameLen, GE_ECS_ComponentTypeId* outTypeId);
@@ -125,7 +129,7 @@ typedef GE_Result (GE_CDECL *GE_ECSABI_CachedQueryGetChunkData_Fn)(GE_Handle que
 typedef GE_Result (GE_CDECL *GE_ECSABI_CachedQueryGetChunkEntityIds_Fn)(GE_Handle query,
                                                                          uint32_t archetypeIndex,
                                                                          uint32_t chunkIndex,
-                                                                         uint32_t** outEntityIds,
+                                                                         GE_ECS_Entity** outEntityIds,
                                                                          uint32_t* outCount);
 
 // v1.3: Component presence check
@@ -279,12 +283,12 @@ typedef GE_Result (GE_CDECL *GE_ECSABI_CachedQueryGetEntityIdSlice_Fn)(
     uint32_t archetypeIndex,
     uint32_t entityOffset,
     uint32_t maxCount,
-    uint32_t** outEntityIds,
+    GE_ECS_Entity** outEntityIds,
     uint32_t* outCount);
 
-typedef struct GE_ECS_Interface_v2
+typedef struct GE_ECS_Interface_v4
 {
-    uint32_t sizeBytes;  // sizeof(GE_ECS_Interface_v2)
+    uint32_t sizeBytes;  // sizeof(GE_ECS_Interface_v4)
     uint32_t abiVersion; // GE_ECS_ABI_VERSION_CURRENT
 
     GE_ECSABI_GetPrimaryWorld_Fn   GetPrimaryWorld;
@@ -299,8 +303,6 @@ typedef struct GE_ECS_Interface_v2
     // Common engine components
     GE_ECSABI_SetName_Fn           SetName;
     GE_ECSABI_GetName_Fn           GetName;
-    GE_ECSABI_GetTransform_Fn      GetTransform;
-    GE_ECSABI_SetTransform_Fn      SetTransform;
 
     // Runtime-defined components (blob) and type-erased component access
     GE_ECSABI_RegisterBlobComponent_Fn    RegisterBlobComponent;
@@ -352,7 +354,7 @@ typedef struct GE_ECS_Interface_v2
     // v2.5: an instance of a resident prefab (Scene::SpawnPrefab), and its removal (Scene::DespawnPrefab)
     GE_ECSABI_SpawnPrefab_Fn   SpawnPrefab;
     GE_ECSABI_DespawnPrefab_Fn DespawnPrefab;
-} GE_ECS_Interface_v2;
+} GE_ECS_Interface_v4;
 
 // Bootstrap entry: returns a pointer to the requested ECS interface version.
 GE_API GE_Result GE_CDECL GE_ECS_GetInterface(uint32_t abiVersion, const void** outTable, uint32_t* outSizeBytes);
@@ -363,9 +365,9 @@ GE_API GE_Result GE_CDECL GE_ECS_GetInterface(uint32_t abiVersion, const void** 
 // startup to redirect the DLL's registry to the host's, ensuring shared
 // handlers and shared name/blob component metadata.
 //
-// Note: ComponentTypeId is now a consteval Hash64 of the type name (Phase 1b),
+// Note: ComponentTypeId is a consteval FNV-1a hash of the type name,
 // so there is no allocator to share — type IDs are compile-time constants
-// identical across DLLs by construction. The redirect now only covers
+// identical across DLLs by construction. The redirect covers only
 // ComponentRegistry. Pass the results of ComponentRegistry::Get*Ptr() from the
 // host module. Pass all NULL to revert to DLL-local state.
 //
@@ -397,8 +399,6 @@ GE_API GE_Result GE_CDECL GE_ECSABI_IsEntityValid(GE_Handle world, GE_ECS_Entity
 GE_API GE_Result GE_CDECL GE_ECSABI_DestroyEntity(GE_Handle world, GE_ECS_Entity entity);
 GE_API GE_Result GE_CDECL GE_ECSABI_SetName(GE_Handle world, GE_ECS_Entity entity, const char* nameUtf8, uint32_t nameLen);
 GE_API GE_Result GE_CDECL GE_ECSABI_GetName(GE_Handle world, GE_ECS_Entity entity, char* outNameUtf8, uint32_t outCap, uint32_t* outLen);
-GE_API GE_Result GE_CDECL GE_ECSABI_GetTransform(GE_Handle world, GE_ECS_Entity entity, GE_ECS_Transform* outTransform);
-GE_API GE_Result GE_CDECL GE_ECSABI_SetTransform(GE_Handle world, GE_ECS_Entity entity, const GE_ECS_Transform* transform);
 
 GE_API GE_Result GE_CDECL GE_ECSABI_RegisterBlobComponent(const char* nameUtf8, uint32_t nameLen, uint32_t sizeBytes, GE_ECS_ComponentTypeId* outTypeId);
 GE_API GE_Result GE_CDECL GE_ECSABI_RegisterBlobComponentWithSchema(
@@ -443,7 +443,7 @@ GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryGetChunkData(GE_Handle query,
 GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryGetChunkEntityIds(GE_Handle query,
                                                                    uint32_t archetypeIndex,
                                                                    uint32_t chunkIndex,
-                                                                   uint32_t** outEntityIds,
+                                                                   GE_ECS_Entity** outEntityIds,
                                                                    uint32_t* outCount);
 GE_API GE_Result GE_CDECL GE_ECSABI_HasComponent(GE_Handle world,
                                                    GE_ECS_Entity entity,
@@ -470,7 +470,7 @@ GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryGetComponentSlice(
     uint32_t entityOffset, void** outData, uint32_t* outCount, uint32_t* outStride);
 GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryGetEntityIdSlice(
     GE_Handle query, uint32_t archetypeIndex, uint32_t entityOffset,
-    uint32_t maxCount, uint32_t** outEntityIds, uint32_t* outCount);
+    uint32_t maxCount, GE_ECS_Entity** outEntityIds, uint32_t* outCount);
 
 // v1.7: Change-signaling chunk enumeration + read-only span (see typedefs)
 GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryGetChunkDataV2(

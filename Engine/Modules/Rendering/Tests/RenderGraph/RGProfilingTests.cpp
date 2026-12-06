@@ -4,10 +4,15 @@
 // drive the pool's BeginFrame themselves after WaitForIdle — legal per the
 // QueryPool contract (idle ⊇ fence wait) — giving exactly 1 iteration latency.
 
+#include "LogCapture.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/QueryPool.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Tests/RenderGraph/RGTestDevice.h"
 #include "Tests/TestUtils.h"
+#if defined(RENDERING_HAS_VULKAN)
+#include "Vulkan/VulkanQueryPool.h"
+#endif
 
 #include <gtest/gtest.h>
 
@@ -68,15 +73,31 @@ void RunFrame(IDevice* dev, RGFrame& frame, uint64_t n, const char* nameA, const
     dev->WaitForIdle();
     dev->GetQueryPool()->BeginFrame(dev->GetFrameIndex()); // collect + reset the slot
 }
+
+// Records one timestamp into a command list that is never submitted, so the query never executes.
+// Returns UINT32_MAX when the list or the query cannot be made.
+uint32_t RecordTimestampThatNeverExecutes(IDevice* dev, IQueryPool* qp)
+{
+    auto list = dev->CreateCommandList(IDevice::QueueType::Graphics);
+    if (!list)
+        return UINT32_MAX;
+    list->Begin();
+    const uint32_t query = qp->WriteTimestamp(list.get(), TimestampPoint::SpanBegin, "NeverSubmitted");
+    list->End();
+    return query;
+}
 } // namespace
 
+// A new pool's queries are not reset. The device frame begins the pool's slot before it records,
+// so the fixture begins it once too. No work is pending yet, so no fence wait is owed.
 #define RG_REQUIRE_PROFILING_DEVICE(dev)                                                              \
     auto dev = MakeHeadlessDevice();                                                                   \
     if (!dev)                                                                                          \
         GTEST_SKIP() << "no headless device available";                                                \
     if (!dev->GetQueryPool() || !dev->GetQueryPool()->IsValid() ||                                     \
         dev->GetQueryPool()->GetTimestampPeriod() <= 0.0)                                              \
-    GTEST_SKIP() << "no timestamp support on this device"
+        GTEST_SKIP() << "no timestamp support on this device";                                         \
+    dev->GetQueryPool()->BeginFrame(dev->GetFrameIndex())
 
 TEST(RGProfiling, DisabledByDefaultProducesNothing)
 {
@@ -108,7 +129,9 @@ TEST(RGProfiling, ResolvesExactlyThePreviousFramesTimings)
         RunFrame(dev.get(), frame, n, a, b);
         if (n == 0)
             continue;
-        const auto timings = frame.LastFrameProfiling().Passes;
+        const RGFrame::RGProfilingSnapshot profiling = frame.LastFrameProfiling();
+        EXPECT_EQ(profiling.ResolveStats.Frame, n - 1) << "the snapshot names the frame that recorded it";
+        const auto& timings = profiling.Passes;
         ASSERT_EQ(timings.size(), 2u) << "one timing per live pass";
         char ea[32], eb[32];
         std::snprintf(ea, sizeof(ea), "Depth.f%u", static_cast<uint32_t>(n - 1));
@@ -198,6 +221,59 @@ TEST(RGProfiling, MissedCollectionSurfacesAsReadFailures)
     EXPECT_EQ(stats.ResolvedPasses, 0u);
     for (const auto& t : frame.LastFrameProfiling().Passes)
         EXPECT_EQ(t.GpuSpanMs, 0.0) << "failed reads must publish zeros, not garbage";
+}
+
+// A timestamp whose command list is never submitted never becomes available. The slot
+// collection must return without it, and the read of that query must fail.
+// A stall of the suite in this test is its red state: the collection waits for that query.
+TEST(RGProfiling, TimestampThatNeverExecutesDoesNotBlockCollection)
+{
+    RG_REQUIRE_PROFILING_DEVICE(dev);
+    IQueryPool* qp = dev->GetQueryPool();
+    const uint32_t slot = dev->GetFrameIndex();
+    qp->BeginFrame(slot);
+
+    const uint32_t query = RecordTimestampThatNeverExecutes(dev.get(), qp);
+    ASSERT_NE(query, UINT32_MAX);
+
+    qp->BeginFrame(slot);
+
+    QueryResult result;
+    if (qp->GetTimestampResult(query, result))
+        GTEST_SKIP() << "the query was never reset, so its availability is undefined (no hostQueryReset)";
+    EXPECT_FALSE(result.Available);
+}
+
+// A collection that meets a query that never executed logs one warning that names the cause. A
+// second such collection of the same pool logs none, so a lost list does not log every frame.
+TEST(RGProfiling, TimestampThatNeverExecutesWarnsOnce)
+{
+    RG_REQUIRE_PROFILING_DEVICE(dev);
+    GameEngine::TestLog::ScopedUninitializedLoggerRestore loggerRestore;
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Warning);
+    Logger::Log::Warning("RGProfiling capture probe");
+
+    IQueryPool* qp = dev->GetQueryPool();
+    const uint32_t slot = dev->GetFrameIndex();
+    qp->BeginFrame(slot);
+    const uint32_t firstQuery = RecordTimestampThatNeverExecutes(dev.get(), qp);
+    ASSERT_NE(firstQuery, UINT32_MAX);
+    qp->BeginFrame(slot);
+
+    QueryResult result;
+    if (qp->GetTimestampResult(firstQuery, result))
+        GTEST_SKIP() << "the query was never reset, so its availability is undefined (no hostQueryReset)";
+
+    const uint32_t secondQuery = RecordTimestampThatNeverExecutes(dev.get(), qp);
+    ASSERT_NE(secondQuery, UINT32_MAX);
+    qp->BeginFrame(slot);
+
+    Logger::Log::Flush();
+    ASSERT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "RGProfiling capture probe"), 1u)
+        << "the capture is not live, so a count of zero below would prove nothing";
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "never executed"), 1u)
+        << "one warning for the first collection, none for the second";
 }
 
 // 512 timestamps per device frame slot ⇒ 256 fully-bracketed passes; everything
@@ -295,6 +371,7 @@ TEST(RGProfiling, DisableClearsPublishedState)
 
     frame.SetProfilingEnabled(false);
     EXPECT_TRUE(frame.LastFrameProfiling().Passes.empty());
+    EXPECT_EQ(frame.LastFrameProfiling().ResolveStats.Frame, 0u);
     EXPECT_EQ(frame.LastResolveStats().ResolvedPasses, 0u);
 
     RunFrame(dev.get(), frame, 3, "P0", "P1"); // stays inert while disabled
@@ -688,3 +765,152 @@ TEST(RGProfiling, PoolThatRunsOutInsideAScopedPassLeavesNoRemainderRow)
         << "the measured ranges of A hold more than the partial pass row";
     EXPECT_EQ(FindScope(profiling, "Dispatch.Other"), nullptr) << "a partial pass row gets no remainder row";
 }
+
+TEST(RGProfiling, VulkanQueryPoolReportsSpanTicksForCompletedTimestampPair)
+{
+    RG_REQUIRE_PROFILING_DEVICE(dev);
+    IQueryPool* qp = dev->GetQueryPool();
+    ASSERT_EQ(qp->GetTimestampSemantics(), TimestampSemantics::PipelinePoint);
+
+    const uint32_t slot = dev->GetFrameIndex();
+    qp->BeginFrame(slot);
+    auto cl = dev->CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_NE(cl, nullptr);
+    cl->Begin();
+    qp->ResetQueries(cl.get());
+    const uint32_t beginQuery = qp->WriteTimestamp(cl.get(), TimestampPoint::SpanBegin, "SpanBegin");
+    const uint32_t endQuery = qp->WriteTimestamp(cl.get(), TimestampPoint::SpanEnd, "SpanEnd");
+    cl->End();
+    ASSERT_NE(beginQuery, ~0u);
+    ASSERT_NE(endQuery, ~0u);
+
+    dev->ExecuteCommandLists({cl.get()});
+    dev->WaitForIdle();
+    qp->BeginFrame(slot);
+
+    QueryResult begin{};
+    QueryResult end{};
+    ASSERT_TRUE(qp->GetTimestampResult(beginQuery, begin) && begin.Available);
+    ASSERT_TRUE(qp->GetTimestampResult(endQuery, end) && end.Available);
+
+    uint64_t spanTicks = 0;
+    EXPECT_TRUE(qp->GetTimestampSpanTicks(beginQuery, endQuery, spanTicks))
+        << "Vulkan query pool must compute wrap-safe span ticks for a same-family timestamp pair";
+    qp->InvalidateCachedTimestampResults(slot);
+}
+
+#if defined(RENDERING_HAS_VULKAN)
+namespace
+{
+class WrappingStubQueryPool final : public IQueryPool
+{
+  public:
+    struct SpanPair
+    {
+        uint64_t BeginTick = 0;
+        uint64_t EndTick = 0;
+    };
+
+    WrappingStubQueryPool(std::vector<SpanPair> pairs, uint32_t validBits)
+        : m_Pairs(std::move(pairs)), m_ValidBits(validBits)
+    {
+    }
+
+    bool Initialize() override { return true; }
+    void Shutdown() override {}
+    void BeginFrame(uint32_t) override {}
+    void InvalidateCachedTimestampResults(uint32_t) override {}
+    void EndFrame() override {}
+    bool SupportsTimestamps(const CommandList*) const override { return m_ValidBits > 0; }
+    uint32_t WriteTimestamp(CommandList*, TimestampPoint, const std::string& = "") override { return UINT32_MAX; }
+    TimestampSemantics GetTimestampSemantics() const override { return TimestampSemantics::PipelinePoint; }
+    bool GetTimestampSpanTicks(uint32_t beginQuery, uint32_t endQuery, uint64_t& outTicks) const override
+    {
+        if ((beginQuery & 1u) != 0u || endQuery != beginQuery + 1u || m_ValidBits == 0u)
+            return false;
+        const size_t pairIndex = beginQuery / 2u;
+        if (pairIndex >= m_Pairs.size())
+            return false;
+        return VulkanQueryPool::TimestampSupport::TrySpanTicksForValidBits(
+            m_Pairs[pairIndex].BeginTick, m_Pairs[pairIndex].EndTick, m_ValidBits, outTicks);
+    }
+    uint32_t GetTimestampUnitId(uint32_t) const override { return kInvalidTimestampUnit; }
+    uint32_t BeginOcclusionQuery(CommandList*, const std::string& = "") override { return UINT32_MAX; }
+    void EndOcclusionQuery(CommandList*, uint32_t) override {}
+    bool SupportsPipelineStatistics() const override { return false; }
+    uint32_t BeginPipelineStats(CommandList*, const std::string& = "") override { return UINT32_MAX; }
+    void EndPipelineStats(CommandList*, uint32_t) override {}
+    bool GetTimestampResult(uint32_t queryIndex, QueryResult& outResult) override
+    {
+        outResult = QueryResult{};
+        outResult.Type = QueryType::Timestamp;
+        const size_t pairIndex = queryIndex / 2u;
+        if (pairIndex >= m_Pairs.size())
+            return false;
+        outResult.Value = (queryIndex & 1u) == 0u ? m_Pairs[pairIndex].BeginTick : m_Pairs[pairIndex].EndTick;
+        outResult.Available = true;
+        return true;
+    }
+    bool GetOcclusionResult(uint32_t, QueryResult&) override { return false; }
+    bool GetPipelineStatsResult(uint32_t, PipelineStatistics&) const override { return false; }
+    double GetTimestampPeriod() const override { return 1000.0; }
+    double TimestampToMs(uint64_t timestamp) const override { return static_cast<double>(timestamp) * 1e-3; }
+    std::vector<QueryResult> GetAllTimestampResults() const override { return {}; }
+    void ResetQueries(CommandList*) override {}
+    bool IsValid() const override { return true; }
+    void DebugPrintResults() const override {}
+
+  private:
+    std::vector<SpanPair> m_Pairs;
+    uint32_t m_ValidBits = 0;
+};
+} // namespace
+
+TEST(RGProfiling, ResolvePassGpuTimestampsPreservesWrapped36BitSpanAndSkipsUnsupportedQueueOverflow)
+{
+    constexpr uint64_t k36BitLimit = uint64_t{1} << 36;
+    WrappingStubQueryPool stubPool(
+        {{k36BitLimit - 10, 20}, {200, 100}, {100, k36BitLimit - 100}}, 36);
+    RGFrame frame(nullptr, nullptr, nullptr, nullptr);
+
+    RGFrame::RGPassTiming wrappedPass;
+    wrappedPass.BeginQuery = 0u;
+    wrappedPass.EndQuery = 1u;
+    wrappedPass.QueueSupportsTimestamps = true;
+
+    RGFrame::RGPassTiming unsupportedQueuePass;
+    unsupportedQueuePass.BeginQuery = ~0u;
+    unsupportedQueuePass.EndQuery = ~0u;
+    unsupportedQueuePass.QueueSupportsTimestamps = false;
+
+    RGFrame::RGPassTiming poolCappedPass;
+    poolCappedPass.BeginQuery = ~0u;
+    poolCappedPass.EndQuery = ~0u;
+    poolCappedPass.QueueSupportsTimestamps = true;
+
+    // End precedes begin by 100 ticks: masked 36-bit delta is 2^36 - 100 > 2^35.
+    RGFrame::RGPassTiming invertedPass;
+    invertedPass.BeginQuery = 2u;
+    invertedPass.EndQuery = 3u;
+    invertedPass.QueueSupportsTimestamps = true;
+
+    // Inverted pair across the 36-bit wrap: raw end > raw begin, masked delta is 2^36 - 200 > 2^35.
+    RGFrame::RGPassTiming wrapInvertedPass;
+    wrapInvertedPass.BeginQuery = 4u;
+    wrapInvertedPass.EndQuery = 5u;
+    wrapInvertedPass.QueueSupportsTimestamps = true;
+
+    std::vector<RGFrame::RGPassTiming> pending = {
+        wrappedPass, unsupportedQueuePass, poolCappedPass, invertedPass, wrapInvertedPass};
+    const RGFrame::RGProfilingResolveStats stats = frame.ResolvePassGpuTimestamps(pending, &stubPool);
+
+    EXPECT_EQ(stats.ResolvedPasses, 1u);
+    EXPECT_EQ(stats.NonMonotonic, 2u);
+    EXPECT_EQ(stats.InvalidQueryIndices, 1u);
+    EXPECT_DOUBLE_EQ(pending[0].GpuSpanMs, stubPool.TimestampToMs(30u));
+    EXPECT_DOUBLE_EQ(pending[1].GpuSpanMs, 0.0);
+    EXPECT_DOUBLE_EQ(pending[2].GpuSpanMs, 0.0);
+    EXPECT_DOUBLE_EQ(pending[3].GpuSpanMs, 0.0);
+    EXPECT_DOUBLE_EQ(pending[4].GpuSpanMs, 0.0);
+}
+#endif

@@ -9,6 +9,8 @@
 // that form emits enumerator names. Header-only and side-effect-free so it is trivially
 // unit-testable.
 
+#include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/ECS.h"
 #include "ECS/FieldAccess.h"
 #include "ECS/Reflection.h"
 #include "Types/FormatNumber.h"
@@ -72,23 +74,22 @@ inline void AppendOpaqueBytes(std::string& out, const std::byte* bytes, std::uin
     out += '}';
 }
 
-inline void AppendFloats(std::string& out, const std::byte* bytes, std::uint32_t count)
+// `count` packed values of T as one JSON array.
+template <class T>
+void AppendNumbers(std::string& out, const std::byte* bytes, std::uint32_t count)
 {
     out += '[';
     for (std::uint32_t i = 0; i < count; ++i)
     {
         if (i) out += ',';
-        AppendNumber(out, ReadUnaligned<float>(bytes + i * sizeof(float)));
+        AppendNumber(out, ReadUnaligned<T>(bytes + i * sizeof(T)));
     }
     out += ']';
 }
 
-// Append element `element` of `field`, read from the component bytes `bytes`; the caller has
-// checked that the element lies inside both. Composite types (vectors, quaternion, color, mat4)
-// are emitted as JSON float arrays; a set AssetGuid as a hex string and an UNSET one as "", which
-// is the form a writer reads back as "no reference". The kinds whose C++ type the ECS cannot name
-// (the Mathematics types, GUID, RenderLayerMask, and EntityHandle, declared but not defined here)
-// are read as their raw floats or words.
+// Append element `element` of `field` from the component bytes `bytes`; the caller has checked that the element lies
+// inside both. A composite is an array of its numbers, an entity its text ("5123:1") or null. A kind whose C++ type the
+// ECS cannot name (the Mathematics types, GUID, RenderLayerMask) is read as its raw floats, doubles or words.
 inline void AppendScalar(std::string& out, const FieldInfo& field, std::span<const std::byte> bytes,
                          std::uint32_t element)
 {
@@ -136,15 +137,25 @@ inline void AppendScalar(std::string& out, const FieldInfo& field, std::span<con
             AppendNumber(out, value);
             break;
         }
-        case FieldTypeId::EntityHandle: AppendNumber(out, ReadUnaligned<std::uint32_t>(raw)); break;
+        case FieldTypeId::EntityHandle:
+        {
+            const auto entity = ReadUnaligned<EntityHandle>(raw);
+            if (entity.IsValid())
+                out += '"' + entity.ToString() + '"';
+            else
+                out += "null";
+            break;
+        }
         // The layer word as one number (bit i = layer i); the scene text is the bracketed layer list.
         case FieldTypeId::RenderLayerMask: AppendNumber(out, ReadUnaligned<std::uint32_t>(raw)); break;
-        case FieldTypeId::Vec2:   AppendFloats(out, raw, 2); break;
-        case FieldTypeId::Vec3:   AppendFloats(out, raw, 3); break;
+        case FieldTypeId::Vec2:   AppendNumbers<float>(out, raw, 2); break;
+        case FieldTypeId::Vec3:   AppendNumbers<float>(out, raw, 3); break;
         case FieldTypeId::Vec4:
         case FieldTypeId::Quat:
-        case FieldTypeId::Color:  AppendFloats(out, raw, 4); break;
-        case FieldTypeId::Mat4:   AppendFloats(out, raw, 16); break;
+        case FieldTypeId::Color:  AppendNumbers<float>(out, raw, 4); break;
+        case FieldTypeId::Mat4:   AppendNumbers<float>(out, raw, 16); break;
+        // [x, y, z] in meters, each the shortest text that reads back as the same double.
+        case FieldTypeId::WorldPosition: AppendNumbers<double>(out, raw, 3); break;
         // An all-zero GUID is an UNSET reference, and its hex form is not a value any writer
         // accepts back (it parses as neither a GUID nor an asset path), so a default component
         // could not be read and written back. "" is what the hand-written asset-ref serializers
@@ -194,15 +205,62 @@ inline void AppendString(std::string& out, const std::byte* bytes, std::uint32_t
     out += '"';
 }
 
+inline void AppendFieldValue(std::string& out, const FieldInfo& field, std::span<const std::byte> bytes,
+                             std::uint32_t depth = 0);
+
+// Append visible fields of one element struct as a JSON object.
+inline void AppendStructFields(std::string& out, std::span<const FieldInfo> fields, std::span<const std::byte> bytes,
+                               std::uint32_t depth)
+{
+    out += '{';
+    bool wroteField = false;
+    for (const FieldInfo& field : fields)
+    {
+        if (HasAnyFlag(field.Flags, FieldFlags::Hidden))
+            continue;
+        if (field.Offset > bytes.size() || field.Size > bytes.size() - field.Offset)
+            continue;
+        if (wroteField)
+            out += ',';
+        wroteField = true;
+        out += '"';
+        out.append(field.Name);
+        out += "\":";
+        AppendFieldValue(out, field, bytes, depth);
+    }
+    out += '}';
+}
+
 // Append the value of `field`, read from the component bytes `bytes`, which hold at least
 // field.Offset + field.Size bytes.
-inline void AppendFieldValue(std::string& out, const FieldInfo& field, std::span<const std::byte> bytes)
+inline void AppendFieldValue(std::string& out, const FieldInfo& field, std::span<const std::byte> bytes,
+                             std::uint32_t depth)
 {
     const std::byte* fieldBytes = bytes.data() + field.Offset;
     if (field.Type == FieldTypeId::String)
     {
         AppendString(out, fieldBytes, field.Size);
         return;
+    }
+
+    if (field.ElementStruct != 0 && depth < kMaxStructArrayDepth)
+    {
+        StructArrayLayout layout;
+        if (ComponentFieldRegistry::ResolveStructArray(field, layout) && field.Offset <= bytes.size() &&
+            field.Size <= bytes.size() - field.Offset)
+        {
+            out += '[';
+            for (std::uint32_t index = 0; index < layout.Count; ++index)
+            {
+                if (index)
+                    out += ',';
+                const std::span<const std::byte> elementBytes(
+                    fieldBytes + static_cast<std::size_t>(index) * layout.Stride, layout.Stride);
+                AppendStructFields(out, layout.ElementFields, elementBytes, depth + 1);
+            }
+            out += ']';
+            return;
+        }
     }
 
     const std::uint32_t elementSize = FieldElementSize(field.Type);

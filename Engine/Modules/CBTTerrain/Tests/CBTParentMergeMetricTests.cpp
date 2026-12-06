@@ -557,7 +557,9 @@ TEST_F(CBTParentMergeMetric, SiblingsAgreeOnTheMergeDecision)
     // The diamond rule: both parents of a diamond decide as one, so on the area metric no converged pair that
     // the metric owns asks for a merge that PrepareSimplify refuses.
     if (!CriterionDecides(regime))
+    {
         EXPECT_EQ(bothSimplify, 0u) << pose.Label << ": " << bothSimplify << " half-diamond merges stand";
+    }
     // A merge test that never fires agrees on every pair. A converged tree holds no merge that can be served,
     // so the atlas arm must serve merges one frame after its target coarsens 2x.
     if (regime.AtlasSource)

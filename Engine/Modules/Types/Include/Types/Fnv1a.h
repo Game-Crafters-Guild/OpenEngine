@@ -89,6 +89,23 @@ inline constexpr int kUnitDrawDiscardedBits =
 /// bit-identical on every IEEE platform and never reaches 1.
 inline constexpr float kUnitDrawScale = 1.0f / static_cast<float>(1u << std::numeric_limits<float>::digits);
 
+/// The PCG RXS-M-XS 32-bit hash (O'Neill 2014): every input bit reaches every output bit. It is the CPU
+/// twin of GE_HashU32 in the shader include integer_hash.glsl, so the CPU and the GPU give one value per key.
+constexpr std::uint32_t PcgHash32(std::uint32_t key) noexcept
+{
+    const std::uint32_t state = key * 747796405u + 2891336453u;
+    const std::uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+/// A value in [0, 1) from a key: the top 24 bits of PcgHash32, which a float holds exactly. It is the CPU
+/// twin of GE_HashUnit in integer_hash.glsl.
+constexpr float PcgHashUnit(std::uint32_t key) noexcept
+{
+    constexpr int kDiscardedBits = std::numeric_limits<std::uint32_t>::digits - std::numeric_limits<float>::digits;
+    return static_cast<float>(PcgHash32(key) >> kDiscardedBits) * kUnitDrawScale;
+}
+
 /// A random draw in [0, 1) as a pure function of its four inputs: the same inputs give the same
 /// value on every platform, and the draw reads no other state. `seed` names the group, `agent` the
 /// actor, `tick` the simulation step and `index` the draw within that step.

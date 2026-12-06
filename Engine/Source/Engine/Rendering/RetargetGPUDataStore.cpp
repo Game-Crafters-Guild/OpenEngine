@@ -11,6 +11,7 @@
 #include "Mathematics/Interpolation.h"
 #include "Memory/TrackedBytes.h"
 #include "Rendering/Core/Device.h"
+#include "Types/FlatMap.h"
 
 #include <algorithm>
 #include <cstring>
@@ -243,7 +244,7 @@ void RetargetGPUDataStore::Shutdown()
 void RetargetGPUDataStore::BeginFrame(uint32_t /*frameIndex*/)
 {
     m_DispatchScheduledThisFrame = false;
-    m_HandledRuntimes.clear();
+    m_HandledRuntimes.Clear();
 
     // Drain queued asset-unload releases (AttachAssetEvents callbacks).
     // Swap-and-process so the release calls run outside the queue lock — the
@@ -288,16 +289,16 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
         const Animation::AnimChannel* rot = nullptr;
         const Animation::AnimChannel* trans = nullptr;
     };
-    std::unordered_map<uint32_t, BoneChannels> byBone;
+    FlatMap<uint32_t, BoneChannels> byBone;
     for (const auto& ch : channels)
     {
-        auto& slot = byBone[ch.boneIndex];
+        auto& slot = byBone.GetOrInsert(ch.boneIndex);
         if (ch.path == Animation::AnimPath::Rotation && !slot.rot) slot.rot = &ch;
         else if (ch.path == Animation::AnimPath::Translation && !slot.trans) slot.trans = &ch;
         // Scale channels are ignored for retarget — humanoid animation never
         // uses them at runtime; the rest scale carries through unchanged.
     }
-    if (byBone.empty()) return kRetargetInvalidIndex;
+    if (byBone.Empty()) return kRetargetInvalidIndex;
 
     const float duration = std::max(1.0f / kRetargetClipSampleRate, clip.GetDuration());
     const uint32_t sampleCount = std::max<uint32_t>(2u,
@@ -315,7 +316,7 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     static_assert(sizeof(GPURetargetClipHeader) == 32 && sizeof(GPURetargetClipBoneRec) == 16);
 
     const uint32_t headerVec4Off = static_cast<uint32_t>(m_ClipData.size() / 4);
-    const uint32_t boneCount = static_cast<uint32_t>(byBone.size());
+    const uint32_t boneCount = static_cast<uint32_t>(byBone.Size());
 
     // SAMPLE-MAJOR layout: all rotations for sample 0 across bones,
     // then all translations for sample 0 (hip-only — see channelMask), then
@@ -335,11 +336,10 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     // and channelMask carries whether that bone also writes a translation
     // slot in this clip's translation block.
 
-    // Sort bones for deterministic ordering.
+    // FlatMap iterates in key order, so the bones are in ascending index order.
     std::vector<uint32_t> boneIndices;
     boneIndices.reserve(boneCount);
-    for (const auto& kv : byBone) boneIndices.push_back(kv.first);
-    std::sort(boneIndices.begin(), boneIndices.end());
+    for (const auto& entry : byBone) boneIndices.push_back(entry.first);
 
     // Identify translation bones (subset of boneIndices). Per the v3 plan
     // (§5 retarget_full.comp Phase 3) only the hip's translation is
@@ -348,7 +348,7 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     std::vector<uint32_t> transBoneIndices; // boneIdx values that have trans channel
     transBoneIndices.reserve(boneCount);
     for (uint32_t bi : boneIndices)
-        if (byBone[bi].trans) transBoneIndices.push_back(bi);
+        if (byBone.Find(bi)->trans) transBoneIndices.push_back(bi);
     const uint32_t transCount = static_cast<uint32_t>(transBoneIndices.size());
 
     const uint32_t sampleStrideVec4 = boneCount + transCount;
@@ -369,17 +369,18 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     // Bone records. boneSlot identifies the bone's position in the
     // per-sample rotation block; transSlot points into the translation
     // block (kRetargetInvalidIndex if no translation channel for this bone).
-    std::unordered_map<uint32_t, uint32_t> transSlotByBone;
+    FlatMap<uint32_t, uint32_t> transSlotByBone;
+    transSlotByBone.Reserve(transCount);
     for (uint32_t i = 0; i < transCount; ++i)
-        transSlotByBone[transBoneIndices[i]] = i;
+        transSlotByBone.InsertOrAssign(transBoneIndices[i], i);
     for (uint32_t bi = 0; bi < boneCount; ++bi)
     {
         const uint32_t boneIdx = boneIndices[bi];
         GPURetargetClipBoneRec rec{};
         rec.boneIndex   = boneIdx;
         rec.boneSlot    = bi;
-        auto it = transSlotByBone.find(boneIdx);
-        rec.transSlot   = (it != transSlotByBone.end()) ? it->second : kRetargetInvalidIndex;
+        const uint32_t* transSlot = transSlotByBone.Find(boneIdx);
+        rec.transSlot   = transSlot ? *transSlot : kRetargetInvalidIndex;
         for (uint32_t i = 0; i < kBoneRecVec4Size * 4; ++i)
             m_ClipData.push_back(reinterpret_cast<const uint32_t*>(&rec)[i]);
     }
@@ -392,14 +393,14 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
         const float t = static_cast<float>(s) / kRetargetClipSampleRate;
         for (uint32_t bi = 0; bi < boneCount; ++bi)
         {
-            const auto& chans = byBone[boneIndices[bi]];
+            const auto& chans = *byBone.Find(boneIndices[bi]);
             const Mathematics::Quaternion rot =
                 chans.rot ? SampleRotation(*chans.rot, t) : Mathematics::Quaternion::Identity();
             PushQuat(m_ClipData, rot);
         }
         for (uint32_t ti = 0; ti < transCount; ++ti)
         {
-            const auto& chans = byBone[transBoneIndices[ti]];
+            const auto& chans = *byBone.Find(transBoneIndices[ti]);
             const Mathematics::Vector3 trans =
                 chans.trans ? SampleTranslation(*chans.trans, t) : Mathematics::Vector3(0,0,0);
             PushVec3AsVec4(m_ClipData, trans);
@@ -566,9 +567,7 @@ uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
     // offset bugs.
     {
         const uint32_t mriOff = static_cast<uint32_t>(m_RigData.size() / 4);
-        glm::mat4 mrw{};
-        std::memcpy(&mrw, tgtSkel.MeshRootWorld, sizeof(glm::mat4));
-        const glm::mat4 mri = glm::inverse(mrw);
+        const glm::mat4 mri = glm::inverse(tgtSkel.MeshRootWorld.GetGLM());
         const float* p = reinterpret_cast<const float*>(&mri);
         for (int i = 0; i < 16; i += 4)
             PushVec4(m_RigData, p[i], p[i + 1], p[i + 2], p[i + 3]);

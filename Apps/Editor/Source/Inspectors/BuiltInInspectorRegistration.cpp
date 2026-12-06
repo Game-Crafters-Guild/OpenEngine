@@ -19,6 +19,7 @@
 #include "Inspectors/PostProcessEffects/CrtEffectInspector.h"
 #include "Inspectors/CubeLut/CubeLutAssetInspector.h"
 #include "Inspectors/CubeLut/CubeLutEffectInspector.h"
+#include "Inspectors/FarRepresentation/FarRepresentationInspectors.h"
 #include "Inspectors/PostProcessEffects/DebandEffectInspector.h"
 #include "Inspectors/PostProcessEffects/DepthOfFieldEffectInspector.h"
 #include "Inspectors/PostProcessEffects/ExposureAdjustmentEffectInspector.h"
@@ -79,6 +80,7 @@ void RegisterBuiltInInspectors()
 {
     RegisterTransformInspector();
     RegisterMeshRendererInspector();
+    Editor::RegisterFarRepresentationMark();
     RegisterSkinnedMeshRendererInspector();
     RegisterAnimatorInspector();
     RegisterValueCurveInspector();

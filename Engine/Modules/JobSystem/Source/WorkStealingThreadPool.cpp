@@ -1,5 +1,6 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "BlockingThreads.h"
+#include "ForkSchedulingClassRun.h"
 #include "JobChannelState.h"
 #include "JobSystem/TaskDependencyGraph.h"
 #include "JobSystem/TaskSlabPool.h"
@@ -120,6 +121,7 @@ namespace
 thread_local size_t WorkStealingThreadPool::s_CurrentWorkerId = SIZE_MAX;
 thread_local WorkStealingThreadPool::Worker* WorkStealingThreadPool::s_CurrentWorker = nullptr;
 thread_local WorkStealingThreadPool* WorkStealingThreadPool::s_CurrentPool = nullptr;
+thread_local WorkStealingThreadPool::LaneProducerTokens* WorkStealingThreadPool::s_LaneProducers = nullptr;
 thread_local uint32* WorkStealingThreadPool::s_PublishSink = nullptr;
 thread_local WorkStealingThreadPool::ThreadJobState* WorkStealingThreadPool::s_JobState = nullptr;
 thread_local WorkStealingThreadPool::ThreadJobState WorkStealingThreadPool::s_OwnJobState;
@@ -217,6 +219,10 @@ WorkStealingThreadPool::JobContext WorkStealingThreadPool::CallerContext() {
     return state.Depth > 0 ? state.Context : ComputeContext(JobPriority::Normal);
 }
 
+int32 WorkStealingThreadPool::CurrentThreadSchedulingClass() {
+    return GameEngine::Platform::GetCurrentThreadSchedulingClass();
+}
+
 bool WorkStealingThreadPool::IsExecutingJob() {
     return CurrentJobState().Depth > 0;
 }
@@ -255,7 +261,9 @@ thread_local std::vector<PendingCleanupEntry> t_pendingCleanup;
 // Static task ID counter
 std::atomic<TaskId> WorkStealingThreadPool::m_NextTaskId{1};
 
-WorkStealingThreadPool::WorkStealingThreadPool(size_t numThreads, size_t blockingThreadBudget) {
+// In inline mode no pool thread publishes, and the blocking budget is ignored.
+WorkStealingThreadPool::WorkStealingThreadPool(size_t numThreads, size_t blockingThreadBudget)
+    : m_Queues(numThreads == 0 ? 0 : numThreads + blockingThreadBudget) {
     // offsetof on a class that is not standard-layout is conditionally supported: clang and GCC warn, and support it.
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -325,6 +333,8 @@ WorkStealingThreadPool::WorkStealingThreadPool(size_t numThreads, size_t blockin
     workers.reserve(numThreads);
     for (size_t i = 0; i < numThreads; ++i) {
         workers.emplace_back(MakeUnique<Worker>(*this));
+        assert(workers.back()->ProducerToken.valid() &&
+               "JobSystem: a worker's local producer token could not allocate its producer");
     }
 
     // The wake state exists before any worker thread starts.
@@ -781,13 +791,18 @@ size_t WorkStealingThreadPool::SnapshotOccupancy(std::span<JobSystemStatistics::
     return written;
 }
 
-void WorkStealingThreadPool::BindBlockingThread(size_t index) {
+void WorkStealingThreadPool::BindBlockingThread(size_t index, LaneProducerTokens& laneProducers) {
     s_CurrentPool = this;
+    s_LaneProducers = &laneProducers;
     if (index < m_BlockingRecordCount) {
         ThreadRecord& record = m_ThreadRecords[workers.size() + index].Value;
         s_JobState = &record.State;
         record.Occupancy.Live.store(true, std::memory_order_relaxed);
     }
+}
+
+void WorkStealingThreadPool::UnbindBlockingThread() {
+    s_LaneProducers = nullptr;
 }
 
 uint64 WorkStealingThreadPool::GetPublishedJobCount() const {
@@ -830,11 +845,44 @@ size_t WorkStealingThreadPool::ReserveForkTasks(std::atomic<uint32>& unstarted, 
 
 #if GE_DEBUG_INSTRUMENTATION
 namespace {
-std::atomic<void (*)(WorkStealingThreadPool::TaggedVisitPoint)> g_TaggedVisitHook{nullptr};
+std::atomic<void (*)(WorkStealingThreadPool::TaggedJobPoint)> g_TaggedJobHook{nullptr};
+std::atomic<uint64> g_WaitParks{0};
+std::atomic<uint64> g_FailedTakesOfClaimedJobs{0};
+
+void CallTaggedJobHook(WorkStealingThreadPool::TaggedJobPoint point) {
+    if (auto hook = g_TaggedJobHook.load(std::memory_order_acquire)) {
+        hook(point);
+    }
+}
 } // namespace
 
-void WorkStealingThreadPool::SetTaggedVisitHookForTests(void (*hook)(TaggedVisitPoint point)) {
-    g_TaggedVisitHook.store(hook, std::memory_order_release);
+void WorkStealingThreadPool::SetTaggedJobHookForTests(void (*hook)(TaggedJobPoint point)) {
+    g_TaggedJobHook.store(hook, std::memory_order_release);
+}
+
+uint64 WorkStealingThreadPool::GetWaitParksForTests() {
+    return g_WaitParks.load(std::memory_order_relaxed);
+}
+
+uint64 WorkStealingThreadPool::GetFailedTakesOfClaimedJobsForTests() {
+    return g_FailedTakesOfClaimedJobs.load(std::memory_order_relaxed);
+}
+
+void WorkStealingThreadPool::AtEnqueuedJobForTests() {
+    CallTaggedJobHook(TaggedJobPoint::EnqueuedJob);
+}
+
+void JobCounter::AtClaimedJobForTests() {
+    CallTaggedJobHook(WorkStealingThreadPool::TaggedJobPoint::ClaimedJob);
+}
+
+void JobCounter::CountFailedTakeOfClaimedJobForTests() {
+    g_FailedTakesOfClaimedJobs.fetch_add(1, std::memory_order_relaxed);
+    CallTaggedJobHook(WorkStealingThreadPool::TaggedJobPoint::FailedTake);
+}
+
+uint64 WorkStealingThreadPool::GetForkSchedulingClassChangesForTests() {
+    return Detail::g_ForkSchedulingClassChanges.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -873,14 +921,9 @@ WorkStealingThreadPool::WakeCountsForTests WorkStealingThreadPool::GetWakeCounts
 // own counter. So a stale visit, published for a counter already joined,
 // may run a later counter's job at the lane it was published at.
 //
-// A visit counts in the object's PendingVisits from its publish until it has
-// proven the object empty, and a Run the budget refuses publishes a visit
-// only when none is pending: every envelope runs on a worker without a
-// waiter. The proof is a Dekker pair with that Run: the visit decrements
-// PendingVisits and then reloads JobCount; the Run increments JobCount (its
-// critical section), fences, and then loads PendingVisits. Either the Run
-// sees no visit pending and publishes one, or the visit sees the Run's job
-// and drains again.
+// A refused Run publishes a visit only when no visit is pending at its lane or at a lane dequeued before it.
+// The Dekker pair, on each lane's count: a visit lowers its count, then reads JobCount; a Run raises
+// JobCount, fences, then reads the counts. A visit that reads zero leaves: a consumer claimed the job.
 //
 // A budgeted visit holds one count of its lane's fork-task budget, given back
 // as its first act, so the count bounds unstarted visits only. Move-only; an
@@ -888,20 +931,21 @@ WorkStealingThreadPool::WakeCountsForTests WorkStealingThreadPool::GetWakeCounts
 // itself pending and drops its hold.
 class WorkStealingThreadPool::TaggedQueueVisit {
   public:
-    TaggedQueueVisit(JobCounter::TaggedJobs& jobs, std::atomic<uint32>* unstarted)
-        : m_Jobs(&jobs), m_Unstarted(unstarted) {
-        jobs.PendingVisits.fetch_add(1, std::memory_order_relaxed);
+    TaggedQueueVisit(JobCounter::TaggedJobs& jobs, JobPriority lane, std::atomic<uint32>* unstarted)
+        : m_Jobs(&jobs), m_Unstarted(unstarted), m_Lane(lane) {
+        Pending().fetch_add(1, std::memory_order_relaxed);
         jobs.State.fetch_add(JobCounter::TaggedJobs::kOneHolder, std::memory_order_relaxed);
     }
     TaggedQueueVisit(TaggedQueueVisit&& other) noexcept
-        : m_Jobs(std::exchange(other.m_Jobs, nullptr)), m_Unstarted(std::exchange(other.m_Unstarted, nullptr)) {}
+        : m_Jobs(std::exchange(other.m_Jobs, nullptr)), m_Unstarted(std::exchange(other.m_Unstarted, nullptr)),
+          m_Lane(other.m_Lane) {}
     TaggedQueueVisit(const TaggedQueueVisit&) = delete;
     TaggedQueueVisit& operator=(const TaggedQueueVisit&) = delete;
     TaggedQueueVisit& operator=(TaggedQueueVisit&&) = delete;
     ~TaggedQueueVisit() {
         GiveBackUnstartedCount();
         if (m_Jobs) {
-            m_Jobs->PendingVisits.fetch_sub(1, std::memory_order_relaxed);
+            Pending().fetch_sub(1, std::memory_order_relaxed);
             JobCounter::DropTaggedJobsHolder(std::exchange(m_Jobs, nullptr));
         }
     }
@@ -909,23 +953,46 @@ class WorkStealingThreadPool::TaggedQueueVisit {
     void operator()() {
         GiveBackUnstartedCount();
         JobCounter::TaggedJobs& jobs = *m_Jobs;
+        Detail::ForkSchedulingClassRun schedulingClassRun;
+        const auto raise = [&schedulingClassRun](int32 forkSchedulingClass) {
+            schedulingClassRun.Raise(forkSchedulingClass);
+        };
         for (;;) {
-            while (JobCounter::RunOneTagged(jobs)) {
+            while (JobCounter::RunOneTagged(jobs, raise)) {
             }
-            jobs.PendingVisits.fetch_sub(1, std::memory_order_seq_cst);
+            Pending().fetch_sub(1, std::memory_order_seq_cst);
 #if GE_DEBUG_INSTRUMENTATION
-            if (auto hook = g_TaggedVisitHook.load(std::memory_order_acquire))
-                hook(TaggedVisitPoint::ProvedEmpty);
+            CallTaggedJobHook(TaggedJobPoint::ProvedEmpty);
 #endif
             if (jobs.JobCount.load(std::memory_order_seq_cst) == 0)
                 break;
-            jobs.PendingVisits.fetch_add(1, std::memory_order_relaxed);
+            Pending().fetch_add(1, std::memory_order_relaxed);
         }
         // The hold drops after the visit's last touch of the object.
         JobCounter::DropTaggedJobsHolder(std::exchange(m_Jobs, nullptr));
     }
 
+    // True when a visit is pending on `jobs` at `lane` or at a lane that every consumer dequeues before it
+    // (Awaited, then Normal, then Background). A queued visit of such a lane reaches the Run's job no later than a
+    // visit at `lane`.
+    static bool IsPendingAtOrBefore(const JobCounter::TaggedJobs& jobs, JobPriority lane) {
+        const auto pending = [&jobs](JobPriority at) {
+            return jobs.PendingVisits[static_cast<size_t>(at)].load(std::memory_order_seq_cst) != 0;
+        };
+        switch (lane) {
+        case JobPriority::Awaited:
+            return pending(JobPriority::Awaited);
+        case JobPriority::Normal:
+            return pending(JobPriority::Awaited) || pending(JobPriority::Normal);
+        case JobPriority::Background:
+            return pending(JobPriority::Awaited) || pending(JobPriority::Normal) || pending(JobPriority::Background);
+        }
+        return false;
+    }
+
   private:
+    std::atomic<uint32>& Pending() const { return m_Jobs->PendingVisits[static_cast<size_t>(m_Lane)]; }
+
     void GiveBackUnstartedCount() {
         if (m_Unstarted)
             std::exchange(m_Unstarted, nullptr)->fetch_sub(1, std::memory_order_relaxed);
@@ -933,19 +1000,20 @@ class WorkStealingThreadPool::TaggedQueueVisit {
 
     JobCounter::TaggedJobs* m_Jobs;
     std::atomic<uint32>* m_Unstarted;
+    JobPriority m_Lane;
 };
 
 void WorkStealingThreadPool::PublishTaggedQueueVisit(JobCounter::TaggedJobs& jobs, JobPriority lane) {
     std::atomic<uint32>& unstarted = m_Counters.UnstartedForkTasks[static_cast<size_t>(lane)];
     if (ReserveForkTasks(unstarted, 1, kMaxUnstartedForkTasksPerWorker * GetWorkerCount()) == 1) {
-        EnqueueWork(TaggedQueueVisit(jobs, &unstarted), lane);
+        EnqueueWork(TaggedQueueVisit(jobs, lane, &unstarted), lane);
         return;
     }
     // Refused: the Run's side of the Dekker pair with a leaving visit
     // (TaggedQueueVisit), after the critical section's JobCount increment.
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (jobs.PendingVisits.load(std::memory_order_seq_cst) == 0)
-        EnqueueWork(TaggedQueueVisit(jobs, nullptr), lane);
+    if (!TaggedQueueVisit::IsPendingAtOrBefore(jobs, lane))
+        EnqueueWork(TaggedQueueVisit(jobs, lane, nullptr), lane);
 }
 
 void WorkStealingThreadPool::Wait(JobCounter& counter) {
@@ -983,28 +1051,21 @@ void WorkStealingThreadPool::Wait(JobCounter& counter) {
             // A tagged job run here is a body of the waiter's own current
             // context: the class of the body that waits, Normal outside one.
             JobBodyScope body(CallerContext());
-            if (JobCounter::RunOneTagged(*jobs)) {
+            // The waiter keeps its own class: it forked these jobs, or it joins them at its class.
+            if (JobCounter::RunOneTagged(*jobs, [](int32) {})) {
                 continue;
             }
         }
 
-        // Nothing findable (RunOneTagged returned false — tagged occupancy
-        // provably zero at that instant): the remaining same-counter tasks
-        // are in-flight on other threads, or a Run() is mid-publish. Park on
-        // the COUNTER's condvar. The predicate re-reads m_Jobs under the
-        // mutex (the queue can be created by a concurrent first Run()) and
-        // tests the OCCUPANCY count only — the actual pop happens outside
-        // the lock via RunOneTagged's retry loop on the next iteration, so
-        // moodycamel's spurious dequeue failures can neither strand the park
-        // nor spin under the mutex. Paired with Run()'s publish critical
-        // section — occupancy increment, tagged enqueue, and notify all under
-        // this same mutex — this closes the publish-vs-park window (§7
-        // Hazard-B shape): either the predicate sees the fresh occupancy, or
-        // the waiter is already atomically blocked when the publish notify
-        // lands.
+        // Nothing to claim: the other jobs are claimed or running, or a Run is mid-publish.
+        // Run's enqueue, count and notify share this mutex, so the predicate (it re-reads
+        // m_Jobs: a first Run creates the queue) sees the new count or the notify wakes it.
         {
             std::unique_lock<std::mutex> lock(counter.m_Mutex);
             ++counter.m_Waiters;
+#if GE_DEBUG_INSTRUMENTATION
+            g_WaitParks.fetch_add(1, std::memory_order_relaxed);
+#endif
             const auto parkPredicate = [&counter, &jobs] {
                 if (counter.m_Count.load(std::memory_order_acquire) == 0) {
                     return true;
@@ -1499,6 +1560,7 @@ void WorkStealingThreadPool::DependencyAwareWorkerLoop(size_t workerId) {
     s_CurrentWorkerId = workerId;
     s_CurrentWorker = workers[workerId].get();
     s_CurrentPool = this;
+    s_LaneProducers = &s_CurrentWorker->LaneProducers;
     s_JobState = &m_ThreadRecords[workerId].Value.State;
 
     char threadName[32];
@@ -1525,6 +1587,7 @@ void WorkStealingThreadPool::DependencyAwareWorkerLoop(size_t workerId) {
         // Take the Awaited lane first (a thread waits for it), then the local queue, the global
         // queue and the steal ring (all three Normal), then the Background lane. The lane a task
         // came from is its class. An empty class lane costs one relaxed load.
+        // TaggedQueueVisit::IsPendingAtOrBefore holds a copy of this lane order: change the two together.
         JobPriority lane = JobPriority::Awaited;
         bool foundTask = TryGetAwaitedTask(workerId, task);
         if (!foundTask) {
@@ -2457,6 +2520,29 @@ ConcurrentQueue<UniquePtr<TaskBase>>& WorkStealingThreadPool::PriorityLane(JobPr
     return m_Queues.Global;
 }
 
+WorkStealingThreadPool::LaneProducerTokens::LaneProducerTokens(WorkStealingThreadPool& pool)
+    : Global(pool.m_Queues.Global), Awaited(pool.m_Queues.Awaited), Background(pool.m_Queues.Background) {
+    // A token without a producer (its allocation failed) faults at its first enqueue.
+    assert(Global.valid() && Awaited.valid() && Background.valid() &&
+           "JobSystem: a lane producer token could not allocate its producer");
+}
+
+moodycamel::ProducerToken& WorkStealingThreadPool::LaneProducerTokens::ForLane(JobPriority priority) {
+    switch (priority) {
+        case JobPriority::Awaited:
+            return Awaited;
+        case JobPriority::Background:
+            return Background;
+        case JobPriority::Normal:
+            break;
+    }
+    return Global;
+}
+
+moodycamel::ProducerToken* WorkStealingThreadPool::LaneProducerOfThisThread(JobPriority priority) {
+    return s_LaneProducers != nullptr && s_CurrentPool == this ? &s_LaneProducers->ForLane(priority) : nullptr;
+}
+
 std::atomic<uint32>* WorkStealingThreadPool::LaneOccupancy(JobPriority priority) {
     switch (priority) {
         case JobPriority::Awaited:
@@ -2489,7 +2575,14 @@ void WorkStealingThreadPool::PushGlobalQueue(UniquePtr<TaskBase> task, JobPriori
     // ~450k pushes, so the two-queue dance bought nothing and cost every
     // consumer a second empty poll per scan. (The background lane does not
     // regress that: every poll of it is gated on m_Counters.BackgroundQueued.)
-    if (!PriorityLane(priority).enqueue(std::move(task))) {
+    // A thread of this pool enqueues through its own producer of the lane; any
+    // other thread enqueues tokenless, which makes the thread's implicit
+    // producer of the lane on its first enqueue.
+    ConcurrentQueue<UniquePtr<TaskBase>>& lane = PriorityLane(priority);
+    moodycamel::ProducerToken* const producer = LaneProducerOfThisThread(priority);
+    const bool enqueued =
+        producer != nullptr ? lane.enqueue(*producer, std::move(task)) : lane.enqueue(std::move(task));
+    if (!enqueued) {
         // A silently dropped task can be a caller-barrier release (B7) or a
         // graph dependency — dropping is a permanent hang, strictly worse
         // than terminating an already-OOM'd process (slice-4 discipline).
@@ -2520,7 +2613,10 @@ void WorkStealingThreadPool::EnqueueBulkGlobal(UniquePtr<TaskBase>* tasks, size_
     // ALLOCATING enqueue_bulk (see the declaration comment for why
     // try_enqueue_bulk is not used). The caller already published the
     // counters for the whole run (F5), the background occupancy included.
-    const bool ok = PriorityLane(priority).enqueue_bulk(std::make_move_iterator(tasks), count);
+    ConcurrentQueue<UniquePtr<TaskBase>>& lane = PriorityLane(priority);
+    moodycamel::ProducerToken* const producer = LaneProducerOfThisThread(priority);
+    const bool ok = producer != nullptr ? lane.enqueue_bulk(*producer, std::make_move_iterator(tasks), count)
+                                        : lane.enqueue_bulk(std::make_move_iterator(tasks), count);
     if (!ok) {
         // OOM-only path (audit F3): the counters are already published and
         // barrier chunks may be in this run — dropping it would strand

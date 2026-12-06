@@ -24,6 +24,7 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
 #include "UI/UIElement.h"
+#include "UIElementSearch.h"
 
 #include <string>
 
@@ -32,20 +33,11 @@ using namespace GameEngine;
 namespace
 {
 
-template<typename T>
-T* FindFirst(UIElement& element)
-{
-    if (auto* found = dynamic_cast<T*>(&element))
-        return found;
-    for (const auto& child : element.GetChildren())
-        if (T* found = FindFirst<T>(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 Label* FindLabelStartingWith(UIElement& element, const std::string& prefix)
 {
-    if (auto* label = dynamic_cast<Label*>(&element); label && label->GetText().rfind(prefix, 0) == 0)
+    if (auto* label = dynamic_cast<Label*>(&element); label && label->GetText().starts_with(prefix))
         return label;
     for (const auto& child : element.GetChildren())
         if (Label* found = FindLabelStartingWith(*child, prefix))

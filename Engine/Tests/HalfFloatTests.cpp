@@ -37,3 +37,28 @@ TEST(HalfFloat, KeepsInfinitiesAndNaN)
     EXPECT_EQ(HalfToFloat(0xFC00u), -std::numeric_limits<float>::infinity());
     EXPECT_TRUE(std::isnan(HalfToFloat(0x7E00u)));
 }
+
+TEST(HalfFloat, FloatToHalfRoundTripsEveryFiniteHalf)
+{
+    for (uint32_t bits = 0; bits <= 0xFFFFu; ++bits)
+    {
+        const auto half = static_cast<uint16_t>(bits);
+        if ((half & GameEngine::Mathematics::kHalfExponentMask) == GameEngine::Mathematics::kHalfExponentMask)
+            continue;
+        EXPECT_EQ(GameEngine::Mathematics::FloatToHalf(HalfToFloat(half)), half) << "half bits " << bits;
+    }
+}
+
+TEST(HalfFloat, FloatToHalfRoundsToNearestWithTiesToEven)
+{
+    using GameEngine::Mathematics::FloatToHalf;
+    const float ulpAtOne = std::ldexp(1.0f, -10);
+    EXPECT_EQ(FloatToHalf(1.0f + 0.5f * ulpAtOne), 0x3C00u);         // a tie goes to the even 1.0
+    EXPECT_EQ(FloatToHalf(1.0f + 1.5f * ulpAtOne), 0x3C02u);         // a tie goes to the even neighbor
+    EXPECT_EQ(FloatToHalf(1.0f + 0.51f * ulpAtOne), 0x3C01u);        // past the tie rounds up
+    EXPECT_EQ(FloatToHalf(std::ldexp(1.5f, -25)), 0x0001u);          // over half the smallest subnormal
+    EXPECT_EQ(FloatToHalf(std::ldexp(1.0f, -26)), 0x0000u);          // under it
+    EXPECT_EQ(FloatToHalf(65520.0f), 0x7C00u);                       // rounds past the largest finite half
+    EXPECT_EQ(FloatToHalf(-std::numeric_limits<float>::infinity()), 0xFC00u);
+    EXPECT_TRUE(std::isnan(HalfToFloat(FloatToHalf(std::numeric_limits<float>::quiet_NaN()))));
+}

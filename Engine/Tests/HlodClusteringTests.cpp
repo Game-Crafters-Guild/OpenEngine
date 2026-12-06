@@ -18,10 +18,16 @@ MemberInput MakeMember(uint32 tag, float cx, float cy, float cz, float extent) {
     m.StableId = GUID::Derive(GUID::Null(), "hlod/test/member/" + std::to_string(tag));
     m.MeshContentHash = 0x1000u + tag;
     const float h = extent * 0.5f;
-    m.WorldAabbMin[0] = cx - h; m.WorldAabbMin[1] = cy - h; m.WorldAabbMin[2] = cz - h;
-    m.WorldAabbMax[0] = cx + h; m.WorldAabbMax[1] = cy + h; m.WorldAabbMax[2] = cz + h;
-    m.WorldMatrix[12] = cx; m.WorldMatrix[13] = cy; m.WorldMatrix[14] = cz;
+    m.Position = Mathematics::WorldPosition{cx, cy, cz};
+    m.LocalBounds = Mathematics::BoundingBox{{0.0f, 0.0f, 0.0f}, {h, h, h}};
     return m;
+}
+
+// A unit cube member at an exact world position.
+MemberInput MemberAt(uint32 tag, const Mathematics::WorldPosition& position) {
+    MemberInput member = MakeMember(tag, 0.0f, 0.0f, 0.0f, 1.0f);
+    member.Position = position;
+    return member;
 }
 
 GridConfig DefaultConfig(float cellSize = 10.0f) {
@@ -142,12 +148,12 @@ TEST(HlodClustering, ClusterBoundsAndSphere) {
     ClusterTable t = BuildClusters(members, DefaultConfig());
     ASSERT_EQ(t.Clusters.size(), 1u);
     const Cluster& c = t.Clusters[0];
-    EXPECT_FLOAT_EQ(c.BoundsMin[0], 0.0f);
-    EXPECT_FLOAT_EQ(c.BoundsMax[0], 10.0f);
-    EXPECT_FLOAT_EQ(c.BoundsMin[1], 0.0f);
-    EXPECT_FLOAT_EQ(c.BoundsMax[1], 2.0f);
-    EXPECT_FLOAT_EQ(c.SphereCenter[0], 5.0f);
-    EXPECT_FLOAT_EQ(c.SphereCenter[1], 1.0f);
+    EXPECT_FLOAT_EQ(c.BoundsMin.x, 0.0f);
+    EXPECT_FLOAT_EQ(c.BoundsMax.x, 10.0f);
+    EXPECT_FLOAT_EQ(c.BoundsMin.y, 0.0f);
+    EXPECT_FLOAT_EQ(c.BoundsMax.y, 2.0f);
+    EXPECT_FLOAT_EQ(c.SphereCenter.x, 5.0f);
+    EXPECT_FLOAT_EQ(c.SphereCenter.y, 1.0f);
     // Half-diagonal of a 10x2x2 box: sqrt(5^2 + 1^2 + 1^2).
     EXPECT_NEAR(c.SphereRadius, std::sqrt(25.0f + 1.0f + 1.0f), 1e-4f);
 }
@@ -209,4 +215,41 @@ TEST(HlodClustering, MemberIndicesAscendingWithinCluster) {
     ASSERT_NE(b, nullptr);
     EXPECT_EQ(a->MemberIndices, (std::vector<uint32>{0u, 2u}));
     EXPECT_EQ(b->MemberIndices, (std::vector<uint32>{1u, 3u}));
+}
+
+// 300 km out a cluster builds in the frame of its cell's sector: its center is a small frame value, and the
+// anchor plus that value is the members' exact center.
+TEST(HlodClustering, FarClusterBuildsInTheFrameOfItsCell) {
+    const Mathematics::WorldPosition p{300000.012, 2.0, 299999.987};
+    MemberInput members[] = {MemberAt(0, p)};
+    ClusterTable t = BuildClusters(members, DefaultConfig(64.0f));
+    ASSERT_EQ(t.Clusters.size(), 1u);
+    const Cluster& c = t.Clusters[0];
+    EXPECT_EQ(c.AnchorSector.x, 293);
+    EXPECT_EQ(c.AnchorSector.y, 0);
+    EXPECT_EQ(c.AnchorSector.z, 293);
+    const Mathematics::Vector3F64 error =
+        Mathematics::WorldPosition::FromSector(c.AnchorSector, c.SphereCenter).ExactOffsetFrom(p);
+    EXPECT_LT(error.Length(), 1.0e-4) << "the composed center is " << error.Length() * 1000.0 << " mm off";
+}
+
+// The cell comes from the exact center: 299,999.99 m is in cell 29,999 of a 10 m grid, though its
+// 32-bit value 300,000.0 is on the next cell's face.
+TEST(HlodClustering, CellComesFromTheExactCenter) {
+    MemberInput members[] = {MemberAt(0, Mathematics::WorldPosition{299999.99, 0.5, 0.5})};
+    ClusterTable t = BuildClusters(members, DefaultConfig(10.0f));
+    ASSERT_EQ(t.Clusters.size(), 1u);
+    EXPECT_EQ(t.Clusters[0].Cell.X, 29999);
+}
+
+// A cell that reaches into the band keeps the anchor 0, so its members keep their 32-bit world values, though
+// the cell's center (16,392 m) is past the band.
+TEST(HlodClustering, CellReachingIntoTheBandKeepsTheAnchorZero) {
+    GridConfig config = DefaultConfig(64.0f);
+    config.GridOrigin = Mathematics::WorldPosition{40.0, 0.0, 0.0};
+    MemberInput members[] = {MemberAt(0, Mathematics::WorldPosition{16370.25, 0.5, 0.5})};
+    ClusterTable t = BuildClusters(members, config);
+    ASSERT_EQ(t.Clusters.size(), 1u);
+    EXPECT_EQ(t.Clusters[0].AnchorSector.x, 0);
+    EXPECT_EQ(t.Clusters[0].SphereCenter.x, 16370.25f);
 }

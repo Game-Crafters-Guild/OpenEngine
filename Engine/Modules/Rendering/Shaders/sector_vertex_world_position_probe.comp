@@ -1,0 +1,56 @@
+#version 450
+
+// Test-only device coverage for the sector path of adapter_vertex.glsl:
+// GE_ClipFromSectorLocal (camera_relative.glsl) outputs recomposed world and relative world,
+// and GE_SectorVertexWorldPosition (vertex_output.glsl) gives the modifier's own world position when the modifier sets one, else the recomposed one.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer CameraBlock
+{
+#include "Includes/camera_ubo_fields.glsl"
+} Cam;
+
+#include "Includes/vertex_output.glsl"
+#include "Includes/camera_relative.glsl"
+
+struct SectorVertexCase
+{
+    vec4 position;      // xyz: the position relative to the sector; w: 1 when the modifier sets its own world position
+    ivec4 sector;       // xyz: the vertex's sector
+    vec4 worldPosition; // xyz: the modifier's own world position
+};
+
+struct SectorVertexResult
+{
+    vec4 world;    // xyz: vPosWS from GE_SectorVertexWorldPosition; w: 1 marks a write
+    vec4 relWorld; // xyz: vPosRel from GE_ClipFromSectorLocal, kept live to match adapter_vertex.glsl
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer CasesIn
+{
+    SectorVertexCase cases[];
+};
+
+layout(std430, set = 0, binding = 2) GE_STORAGE_WRITEONLY buffer ResultsOut
+{
+    SectorVertexResult resultsOut[];
+};
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    VertexOutput v = DefaultVertexOutput();
+    v.position = cases[i].position.xyz;
+    v.sector = cases[i].sector.xyz;
+    v.useSector = true;
+    v.worldPosition = cases[i].worldPosition.xyz;
+    v.useWorldPosition = cases[i].position.w > 0.5;
+    vec3 recomposedWorld;
+    vec3 relWorld;
+    GE_ClipFromSectorLocal(v.position, v.sector, recomposedWorld, relWorld);
+    resultsOut[i].world = vec4(GE_SectorVertexWorldPosition(v, recomposedWorld), 1.0);
+    resultsOut[i].relWorld = vec4(relWorld, 0.0);
+}

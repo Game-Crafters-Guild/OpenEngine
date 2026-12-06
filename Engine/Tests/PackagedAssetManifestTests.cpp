@@ -35,6 +35,9 @@ class PackagedAssetManifestTest : public testing::Test
 protected:
     void SetUp() override
     {
+        // Every project asset ships: the folder is set to Always, as for a game that loads its assets by path.
+        WriteFile(Project / "AssetDatabase.assetdb", "{\"format\":\"assetdb\",\"version\":2}\n"
+                                                     "{\"folder_rule\":\"\",\"ship\":\"always\"}\n");
         WriteFile(Assets / "Model.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
         WriteFile(Assets / "Low.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
         WriteFile(Assets / "Image.svg", R"(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16" fill="red"/></svg>)");
@@ -88,6 +91,7 @@ TEST_F(PackagedAssetManifestTest, RuntimeSettingsSurviveExportAndPlayerManifestM
         {"Model.obj", "assets.model.rigKind", "none"},
         {"Image.svg", "assets.texture.svgRasterSize", "64"},
         {"Model.obj", "assets.lod.generate", "false"},
+        {"Model.obj", "assets.lod.impostor", "1"},
         {"Image.svg", "assets.texture.filter", "point"},
     };
     for (const auto& setting : settings)

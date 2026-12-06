@@ -18,14 +18,16 @@ struct VertexOutput
     vec3 normal;     // normal (local-space for standard path, world-space for vertex output modifiers)
     vec2 uv0;        // primary UV
     vec4 custom0;    // user-defined data passed to surface shader (e.g., terrain heightmap params)
-    // Earth-scale (sector, local) vertex (CBT terrain deep decode). When useSector is
-    // true, position is the sector-local world offset and sector is this VERTEX's integer
-    // 1024 m world sector — the adapter then projects via GE_ClipFromSectorLocal(position,
-    // sector, ...), the mesh path's exact-integer-delta math with a per-vertex sector
-    // instead of a per-instance one. DefaultVertexOutput leaves it off, so every modifier
-    // that does not set it (ocean, water, the CBT slots without a sector) projects through GE_ClipFromWorld.
+    // With useSector, position is relative to this vertex's 1024 m sector and the adapter projects it
+    // through GE_ClipFromSectorLocal (CBT terrain, the ocean). DefaultVertexOutput leaves it off, so a
+    // modifier that does not set it (water, the CBT slots without a sector) projects through GE_ClipFromWorld.
     ivec3 sector;
     bool useSector;
+    // The modifier's own world position for the fragment stage (vPosWS) on the sector path. The
+    // recomposed sector + position loses the low bits of a world Y that is far from the sector's Y
+    // origin. DefaultVertexOutput leaves it off; it has no effect when useSector is false.
+    vec3 worldPosition;
+    bool useWorldPosition;
 #ifdef GE_USER_PARTICLE_BUFFER
     vec4 particleAnimation;
     mat3 particleBasis;
@@ -47,6 +49,8 @@ VertexOutput DefaultVertexOutput()
     v.custom0 = vec4(1.0);
     v.sector = ivec3(0);
     v.useSector = false;
+    v.worldPosition = vec3(0.0);
+    v.useWorldPosition = false;
 #ifdef GE_USER_PARTICLE_BUFFER
     v.particleAnimation = vec4(0.0);
     v.particleBasis = mat3(1.0);
@@ -54,6 +58,13 @@ VertexOutput DefaultVertexOutput()
     v.particleNearFade = 1.0;
 #endif
     return v;
+}
+
+// The world position that the fragment stage reads for a vertex on the sector path: the modifier's
+// own when it sets one, else the sector + position that GE_ClipFromSectorLocal recomposed.
+vec3 GE_SectorVertexWorldPosition(VertexOutput v, vec3 recomposedWorld)
+{
+    return v.useWorldPosition ? v.worldPosition : recomposedWorld;
 }
 
 #endif // GE_VERTEX_OUTPUT_GLSL

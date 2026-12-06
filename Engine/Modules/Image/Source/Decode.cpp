@@ -3,10 +3,10 @@
 #include "Logger/Logger.h"
 #include "PngDeclaration.h"
 
-#include <stb_image.h>
-
 #include <climits>
 #include <optional>
+
+#include <stb_image.h>
 
 namespace GameEngine::Image
 {
@@ -60,14 +60,15 @@ DecodeHeader ReadDecodableHeader(std::span<const uint8_t> fileBytes, std::string
     DecodeHeader header{};
     if (fileBytes.empty())
         return header;
-    if (fileBytes.size() > static_cast<size_t>(INT_MAX))
+    if (fileBytes.size() > kMaxDecodeInputBytes)
     {
         Logger::Log::Warning("Image: '{}' is {} bytes, past the {} bytes an image decode reads; recompress "
                              "or split the image",
-                             sourceName, fileBytes.size(), INT_MAX);
+                             sourceName, fileBytes.size(), kMaxDecodeInputBytes);
         return header;
     }
-    if (const std::optional<PngDeclaration> png = ReadPngDeclaration(fileBytes); png && !png->WithinDecoderLimits)
+    const std::optional<PngDeclaration> png = ReadPngDeclaration(fileBytes);
+    if (png && !png->WithinDecoderLimits)
     {
         WarnPastPngLimits(*png, sourceName);
         return header;
@@ -76,7 +77,14 @@ DecodeHeader ReadDecodableHeader(std::span<const uint8_t> fileBytes, std::string
     if (!stbi_info_from_memory(fileBytes.data(), static_cast<int>(fileBytes.size()), &header.Width, &header.Height,
                                &fileChannels) ||
         header.Width <= 0 || header.Height <= 0)
+    {
+        if (png)
+        {
+            const char* reason = stbi_failure_reason();
+            Logger::Log::Warning("Image: '{}' could not be decoded: {}", sourceName, reason ? reason : "unknown");
+        }
         return header;
+    }
     const int requested = RequestedChannelCount(channels);
     header.Channels = requested == 0 ? fileChannels : requested;
     const uint64_t resultBytes = static_cast<uint64_t>(header.Width) * static_cast<uint64_t>(header.Height) *
@@ -93,9 +101,8 @@ DecodeHeader ReadDecodableHeader(std::span<const uint8_t> fileBytes, std::string
 }
 
 // Copies stb_image's result into `result` when its extent matches the header it was
-// checked against; a decode whose extent disagrees with its own header is refused
-// rather than trusted. A decode that failed warns with stb_image's reason. Frees
-// `pixels` either way.
+// checked against; a decode that failed, or whose extent disagrees, warns and is
+// refused. Frees `pixels` either way.
 template <typename Sample>
 void TakeDecodedPixels(Sample* pixels, int width, int height, int fileChannels, const DecodeHeader& header,
                        DecodeChannels channels, std::string_view sourceName, PixelImage<Sample>& result)
@@ -117,6 +124,12 @@ void TakeDecodedPixels(Sample* pixels, int width, int height, int fileChannels, 
         result.Height = static_cast<uint32_t>(height);
         result.Channels = static_cast<uint32_t>(decodedChannels);
         result.Valid = true;
+    }
+    else
+    {
+        Logger::Log::Warning("Image: '{}' could not be decoded: decoded extent {}x{} ({} channels) does not match "
+                             "header {}x{}",
+                             sourceName, width, height, decodedChannels, header.Width, header.Height);
     }
     stbi_image_free(pixels);
 }

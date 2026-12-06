@@ -19,6 +19,9 @@
 // The projected-area metric, which decides the planar terrains without a height pyramid, keeps its motion
 // band at rest; the TheAreaMetric tests bind the relief through the atlas source and assert that it goes
 // quiet and that the band holds under a small move.
+//
+// The CBTRestRepeat cells run one rest twice, each from a fresh instance with the same inputs, and compare the two
+// rest trees by TreeSignature. A cell names a terrain kind, a pool state, a pose and an arrival.
 
 #include <gtest/gtest.h>
 
@@ -31,7 +34,9 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <ostream>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -40,14 +45,20 @@
 #include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/CBTNearBias.h"
+#include "CBTTerrain/CBTPlanetShading.h"
 #include "CBTTerrain/CBTPoolCensus.h"
+#include "CBTTerrain/CBTSphereRoots.h"
 #include "CBTTerrain/CBTTreeAudit.h"
 #include "CBTTerrain/CBTUpdateRestGate.h"
 #include "CBTDiamond.h"
 #include "CBTReliefHeightSource.h"
 #include "CBTTestHarness.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Angle.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/Interpolation.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/Core/CommandList.h"
 
@@ -57,8 +68,6 @@ using namespace GameEngine::Rendering;
 
 namespace
 {
-constexpr float kScreenW = 1600.0f;
-constexpr float kScreenH = 900.0f;
 constexpr float kTerrainSizeM = 512.0f;
 constexpr float kHeightScale = 60.0f; // the shipped ComposedIsland relief
 constexpr uint32_t kReliefDim = 512u;
@@ -156,50 +165,56 @@ struct Shaping
     uint32_t PoolPressure = 1u;         // 0 holds the pool-pressure scale at 1x
     bool AreaMetric = false;            // the relief through the atlas source, where the area metric decides
     std::optional<float> WaterY;        // the water surface's world Y; empty sends no water plane
+    bool Priority = true;               // the sphere's screen-area priority floor and keep-large
 };
 
-void BuildParams(CBTFrameParams& p, const Pose& pose, const Shaping& shaping = {})
+// The test camera: the vertical field of view (radians) and the clip planes (m).
+constexpr float kFieldOfViewY = 1.05f;
+constexpr float kNearPlaneM = 0.5f;
+constexpr float kFarPlaneM = 20000.0f;
+
+// The camera frame at `eye` (m) looking along the unit `direction`, with the split threshold of `shaping`.
+TestCameraFrame CameraFrameOf(const GameEngine::Mathematics::Vector3& eye,
+                              const GameEngine::Mathematics::Vector3& direction,
+                              const GameEngine::Mathematics::Vector3& up, const Shaping& shaping, uint32_t depthCap)
 {
-    using namespace GameEngine::Mathematics;
-    p = CBTFrameParams{};
-    p.Screen[0] = kScreenW;
-    p.Screen[1] = kScreenH;
-    p.Screen[2] = shaping.SplitPx;
-    p.Screen[3] = 0.5f * shaping.SplitPx; // CBTRenderFeature ships merge = split / 2
-    p.TerrainSize[0] = kTerrainSizeM;
-    p.TerrainSize[1] = kTerrainSizeM;
-    p.TerrainSize[2] = kHeightScale;
-    p.TerrainSize[3] = 0.0f;
-    p.TerrainOrigin[2] = static_cast<float>(kMaxDepth);
+    return {eye, eye + direction, up, kFieldOfViewY, kNearPlaneM, kFarPlaneM, shaping.SplitPx, depthCap};
+}
 
-    constexpr float kDegToRad = 3.14159265f / 180.0f;
-    const float yaw = pose.YawDeg * kDegToRad, pitch = pose.PitchDeg * kDegToRad;
-    const Vector3 eye(pose.EyeX, pose.EyeY, pose.EyeZ);
-    const Vector3 dir(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch));
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.05f, kScreenW / kScreenH, 0.5f, 20000.0f);
-    const Matrix4x4 vp = proj * MakeLookAtLH(eye, eye + dir, Vector3(0, 1, 0));
-    std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-    p.CameraPos[0] = eye.x;
-    p.CameraPos[1] = eye.y;
-    p.CameraPos[2] = eye.z;
-    p.CameraPos[3] = 1.0f;
-
-    // The shipped demand shaping: near-bias, near-field target, off-frustum keep, edge rescue.
-    const CBTNearBiasRadii nb = ComputeNearBiasRadii(pose.EyeY);
-    p.NearBias[0] = shaping.NearBias ? 1.0f : 0.0f;
-    p.NearBias[1] = nb.NearRadius;
-    p.NearBias[2] = nb.FarRadius;
-    p.NearBias[3] = kNearBiasMaxCoarsen;
-    p.DemandTuning[0] = kNearFieldFacetTargetM;
-    p.DemandTuning[1] = shaping.KeepOcc;
-    p.DemandTuning[2] = kEdgeRescueTpeMul * shaping.SplitPx;
-    p.DemandTuning[3] = kEdgeRescueOcc;
+// The shipped demand shaping (near-bias, near-field target, off-frustum keep, edge rescue, water plane) with the
+// controllers `shaping` turns off. `nearBiasAltitudeM` sets the near-bias radii.
+void ApplyShaping(CBTFrameParams& params, const Shaping& shaping, float nearBiasAltitudeM)
+{
+    const CBTNearBiasRadii radii = ComputeNearBiasRadii(nearBiasAltitudeM);
+    params.NearBias[0] = shaping.NearBias ? 1.0f : 0.0f;
+    params.NearBias[1] = radii.NearRadius;
+    params.NearBias[2] = radii.FarRadius;
+    params.NearBias[3] = kNearBiasMaxCoarsen;
+    params.DemandTuning[0] = kNearFieldFacetTargetM;
+    params.DemandTuning[1] = shaping.KeepOcc;
+    params.DemandTuning[2] = kEdgeRescueTpeMul * shaping.SplitPx;
+    params.DemandTuning[3] = kEdgeRescueOcc;
     if (shaping.WaterY)
     {
-        p.WaterPlane[0] = *shaping.WaterY;
-        p.WaterPlane[1] = kWaterMarginM;
-        p.WaterPlane[2] = kSubmergedCoarsen;
+        params.WaterPlane[0] = *shaping.WaterY;
+        params.WaterPlane[1] = kWaterMarginM;
+        params.WaterPlane[2] = kSubmergedCoarsen;
     }
+}
+
+void BuildParams(CBTFrameParams& params, const Pose& pose, const Shaping& shaping = {})
+{
+    using namespace GameEngine::Mathematics;
+    params = CBTFrameParams{};
+    params.TerrainSize[0] = kTerrainSizeM;
+    params.TerrainSize[1] = kTerrainSizeM;
+    params.TerrainSize[2] = kHeightScale;
+    params.TerrainSize[3] = 0.0f;
+    const float yaw = ToRadians(pose.YawDeg), pitch = ToRadians(pose.PitchDeg);
+    const Vector3 direction(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch));
+    const Vector3 eye(pose.EyeX, pose.EyeY, pose.EyeZ);
+    WriteCameraFrame(params, CameraFrameOf(eye, direction, Vector3(0, 1, 0), shaping, kMaxDepth));
+    ApplyShaping(params, shaping, pose.EyeY);
 }
 
 // The relief a test runs on: the unified height texture, where the planar criterion decides, or with
@@ -531,9 +546,22 @@ class CBTRestSettle : public ::testing::Test
         return served;
     }
 
+    // One update with `params`, with the Settle the rest gate gives one 60 Hz tick after the previous update.
+    void RunGatedUpdate(CBTInstance& inst, CBTClassifyDesc& classify, CBTUpdateRestGate& gate,
+                        const CBTFrameParams& params)
+    {
+        m_Clock += kUpdatePeriod;
+        gate.CanSkip(std::span(reinterpret_cast<const uint8_t*>(&params), sizeof(params)), m_Clock);
+        classify.Settle = gate.Settle();
+        RunUpdate(inst, classify, params);
+    }
+
+    static constexpr std::chrono::microseconds kUpdatePeriod{16667};
+
     std::unique_ptr<IDevice> m_Device;
     CBTKernelSet m_KernelSet;
     uint32_t m_Frame = 0;
+    std::chrono::steady_clock::time_point m_Clock{};
 };
 
 // #2702: one pose, two arrivals, one tree.
@@ -674,7 +702,7 @@ TEST_F(CBTRestSettle, TheRestLatchFollowsOnlyLargeMovesAtRest)
     inst.Shutdown();
 }
 
-// A pose whose tree fills the pool: at rest the splits the pool cannot serve roll back, and nothing may
+// A pose whose tree fills the pool: at rest the pool refuses the splits it cannot serve, and nothing may
 // take the tree apart to make room, or the live count falls, the tree grows back and the rest never
 // ends. Nothing reads occupancy here: the near-bias, the keep step and the pool-pressure scale are off.
 TEST_F(CBTRestSettle, AFullPoolKeepsItsTreeAtRest)
@@ -1098,8 +1126,10 @@ uint32_t CountSwings(const std::vector<float>& series, float amplitude)
 class CBTBehindEyeRelease : public CBTRestSettle
 {
   protected:
-    // Moves to `pose` and holds it: kStageUpdates in motion, then kStageUpdates at rest.
-    void HoldShaped(CBTInstance& inst, const ShapedRelief& relief, CBTClassifyDesc& c, const Pose& pose)
+    // Moves to `pose` and holds it: kStageUpdates in motion, then kStageUpdates at rest. `perUpdate`, when set,
+    // receives the stats after each update.
+    void HoldShaped(CBTInstance& inst, const ShapedRelief& relief, CBTClassifyDesc& c, const Pose& pose,
+                    std::vector<CBTTessellationStats>* perUpdate = nullptr)
     {
         CBTFrameParams p;
         BuildParams(p, pose, ReleaseShaping());
@@ -1108,7 +1138,22 @@ class CBTBehindEyeRelease : public CBTRestSettle
         {
             c.Settle = i < kStageUpdates ? kSettleMoved : kSettleLasted;
             RunUpdate(inst, c, p);
+            if (perUpdate != nullptr)
+                perUpdate->push_back(inst.ReadTessellationStats());
         }
+    }
+
+    // Classify's output in one update: the split and merge candidates it enqueued.
+    static bool SameDemand(const CBTTessellationStats& a, const CBTTessellationStats& b)
+    {
+        return a.SplitDemand == b.SplitDemand && a.MergeDemand == b.MergeDemand;
+    }
+
+    // What the pool made of that demand: the splits and merges served and the tree they leave.
+    static bool SameAdmission(const CBTTessellationStats& a, const CBTTessellationStats& b)
+    {
+        return a.SplitServed == b.SplitServed && a.MergeServed == b.MergeServed && a.LiveCount == b.LiveCount &&
+               a.FreeCount == b.FreeCount && a.OverflowTotal == b.OverflowTotal;
     }
 
     // A camera that moves in kStrokes strokes along +Z from `eyeZ`, `aboveM` over the ground, with `restUpdates` at
@@ -1137,20 +1182,15 @@ class CBTBehindEyeRelease : public CBTRestSettle
     CBTTessellationStats RunGated(CBTInstance& inst, const ShapedRelief& relief, CBTClassifyDesc& c,
                                   CBTUpdateRestGate& gate, const Pose& pose, const Shaping& shaping)
     {
-        m_Clock += kUpdatePeriod;
-        gate.CanSkip(std::span(reinterpret_cast<const uint8_t*>(&pose), sizeof(pose)), m_Clock);
-        c.Settle = gate.Settle();
         CBTFrameParams p;
         BuildParams(p, pose, shaping);
         relief.Apply(p);
-        RunUpdate(inst, c, p);
+        RunGatedUpdate(inst, c, gate, p);
         return inst.ReadTessellationStats();
     }
 
     static constexpr uint32_t kStrokes = 12u;
     static constexpr uint32_t kStrokeUpdates = 8u;
-    static constexpr std::chrono::microseconds kUpdatePeriod{16667};
-    std::chrono::steady_clock::time_point m_Clock{};
 
     // The rest tree at kReleasePose, read with two census updates.
     ReleaseArm Settle(BehindEyeRelease release)
@@ -1223,6 +1263,55 @@ TEST_F(CBTBehindEyeRelease, TheGroundBehindTheEyeIsReleasedUnderTheKeepCeiling)
         EXPECT_EQ(arm->SecondCensus.InViewByLevel, arm->Census.InViewByLevel) << "a census at rest must repeat";
         EXPECT_EQ(arm->SecondCensus.OffViewByLevel, arm->Census.OffViewByLevel);
         EXPECT_EQ(arm->SecondCensus.OffViewByClass, arm->Census.OffViewByClass);
+    }
+}
+
+// Split admission is a function of the tree and the pose only: two runs over the keep ceiling admit the same splits
+// in each update and take no slot the pool lacks. Exception (issue #7305): a leaf on its split threshold can change
+// Classify's demand in a random update; the runs are compared up to the first update whose demand differs.
+TEST_F(CBTBehindEyeRelease, TwoRunsOverTheKeepCeilingAdmitTheSameSplits)
+{
+    std::vector<CBTTessellationStats> updates[2];
+    std::vector<uint64_t> trees[2];
+    for (uint32_t run = 0; run < 2u; ++run)
+    {
+        CBTInstance inst;
+        EXPECT_TRUE(inst.Initialize(*m_Device, m_KernelSet));
+        EXPECT_TRUE(inst.InitializeRoots(kDomainPlanar));
+        const ShapedRelief relief(*m_Device, inst, ReleaseShaping());
+        EXPECT_TRUE(relief.IsArmed());
+        CBTClassifyDesc c = ScreenClassify(ReleaseShaping());
+        c.BehindEye = BehindEyeRelease::AlwaysKeep;
+        HoldShaped(inst, relief, c, kReleasePose, &updates[run]);
+        const CBTTessellationStats& stats = updates[run].back();
+        // The overflow total never goes down, so 0 here is 0 after every update.
+        EXPECT_EQ(stats.OverflowTotal, 0) << "a split took slots that the pool did not have";
+        EXPECT_GT(static_cast<double>(stats.LiveCount) / stats.PoolSize, double(kOffFrustumKeepOcc))
+            << "the pose must rest over the keep ceiling for the test to say anything";
+        const CBTTreeSnapshot snapshot = ReadTreeSnapshot(inst, false);
+        for (uint32_t s = 0; s < snapshot.PoolSize; ++s)
+            if (snapshot.HeapIds[s] != 0u)
+                trees[run].push_back(snapshot.HeapIds[s]);
+        std::sort(trees[run].begin(), trees[run].end());
+        inst.Shutdown();
+    }
+    ASSERT_EQ(updates[0].size(), updates[1].size());
+    size_t compared = 0;
+    while (compared < updates[0].size() && SameDemand(updates[0][compared], updates[1][compared]))
+    {
+        EXPECT_TRUE(SameAdmission(updates[0][compared], updates[1][compared]))
+            << "update " << compared << ": one demand, two admissions (split served " << updates[0][compared].SplitServed
+            << " and " << updates[1][compared].SplitServed << ", live " << updates[0][compared].LiveCount << " and "
+            << updates[1][compared].LiveCount << ")";
+        ++compared;
+    }
+    std::printf("[rest-tree] live %zu and %zu, admission equal in %zu of %zu updates\n", trees[0].size(),
+                trees[1].size(), compared, updates[0].size());
+    RecordProperty("comparedUpdates", static_cast<int>(compared));
+    RecordProperty("updates", static_cast<int>(updates[0].size()));
+    if (compared == updates[0].size())
+    {
+        EXPECT_TRUE(trees[0] == trees[1]) << "one demand in every update, two rest trees";
     }
 }
 
@@ -1369,3 +1458,414 @@ TEST_F(CBTBehindEyeRelease, AFailedProbeIsTriedAgainWhereTheLowerStepFits)
     ASSERT_LT(rested.OffFrustumKeepStep, restStep) << "the sparse pose must fit a lower step for the test to say anything";
     EXPECT_EQ(walked.OffFrustumKeepStep, rested.OffFrustumKeepStep) << "a failed probe must not hold the step above";
 }
+
+namespace
+{
+
+// A cell of the rest-repeat grid: a terrain, the pool state its rest tree comes to, a kind of pose, and the way the
+// camera comes to the pose.
+enum class RestTerrain : uint8_t
+{
+    Criterion,  // the unified height texture, where the planar criterion decides
+    AreaMetric, // the same relief through the atlas source, where the projected-area metric decides
+    Sphere,     // the analytic planet
+    Shore,      // the area metric with a water plane under the ground below the eye
+};
+enum class RestPool : uint8_t
+{
+    Free, // under the near-bias contention ramp
+    Ramp, // on the ramp, under the keep ceiling
+    Keep, // at the keep ceiling, every controller on
+    Full, // at the keep ceiling, every occupancy controller off
+};
+enum class RestPose : uint8_t
+{
+    Walk,
+    Overview,
+    Elevated,
+    Nadir,
+};
+enum class RestArrival : uint8_t
+{
+    FromNear,    // held closer to the ground, then moved to the pose
+    FromFar,     // held high above the pose, then moved to it
+    StopAndGo,   // from near, in strokes with short rests between them
+    TurnAndBack, // held at the pose, turned 180 degrees, turned back
+};
+
+struct RestCell
+{
+    RestTerrain Terrain;
+    RestPool Pool;
+    RestPose Pose;
+    RestArrival Arrival;
+    float SplitPx; // the split threshold that brings the rest tree at the pose to the cell's pool state
+};
+
+std::string RestCellName(const RestCell& cell)
+{
+    constexpr const char* kTerrainNames[] = {"Criterion", "AreaMetric", "Sphere", "Shore"};
+    constexpr const char* kPoolNames[] = {"Free", "Ramp", "Keep", "Full"};
+    constexpr const char* kPoseNames[] = {"Walk", "Overview", "Elevated", "Nadir"};
+    constexpr const char* kArrivalNames[] = {"FromNear", "FromFar", "StopAndGo", "TurnAndBack"};
+    return std::string(kTerrainNames[static_cast<uint32_t>(cell.Terrain)]) + "_" +
+           kPoolNames[static_cast<uint32_t>(cell.Pool)] + "_" + kPoseNames[static_cast<uint32_t>(cell.Pose)] + "_" +
+           kArrivalNames[static_cast<uint32_t>(cell.Arrival)];
+}
+
+std::string RestCellParamName(const ::testing::TestParamInfo<RestCell>& info)
+{
+    return RestCellName(info.param);
+}
+
+// gtest prints a failing cell by its name.
+void PrintTo(const RestCell& cell, std::ostream* stream)
+{
+    *stream << RestCellName(cell);
+}
+
+// A camera over the surface. On a planar terrain SurfacePoint is the world (x, z) in m and yaw 0 looks along +Z; on
+// the sphere it is the (latitude, longitude) in degrees and yaw 0 looks north.
+struct SurfacePose
+{
+    GameEngine::Mathematics::Vector2 SurfacePoint;
+    float AboveM; // over the ground under the eye
+    float YawDeg, PitchDeg;
+};
+
+// The planar rest poses: the walk and the overview of kArrivals, the first keep-path pose, and a steep view down.
+// The sphere takes the same heights and angles at one point of the planet.
+const SurfacePose kPlanarRestPoses[] = {
+    {{256.0f, 64.0f}, 2.0f, 0.0f, -4.0f},
+    {{96.0f, 96.0f}, 60.0f, 45.0f, -20.0f},
+    {{256.0f, 256.0f}, 6.0f, 0.0f, -30.0f},
+    {{256.0f, 256.0f}, 120.0f, 0.0f, -88.0f},
+};
+const SurfacePose kSphereRestPoses[] = {
+    {{20.0f, 30.0f}, 2.0f, 0.0f, -4.0f},
+    {{20.0f, 30.0f}, 60.0f, 45.0f, -20.0f},
+    {{20.0f, 30.0f}, 6.0f, 0.0f, -30.0f},
+    {{20.0f, 30.0f}, 120.0f, 0.0f, -88.0f},
+};
+
+// The arrival from near starts at this fraction of the pose's height, looking this much further down; the arrival
+// from far starts this much higher. Both move to the pose over kRestMoveUpdates updates.
+constexpr float kNearAboveFraction = 0.25f;
+constexpr float kNearPitchDeg = -10.0f;
+constexpr float kSteepestPitchDeg = -88.0f;
+constexpr float kFarAboveM = 300.0f;
+constexpr uint32_t kRestMoveUpdates = 16u;
+// The stop-and-go arrival moves in kStopStrokes strokes. Each rests kStopRestUpdates updates, longer than the keep
+// probe's settle (CBTUpdateRestGate::kKeepProbeSettle), so a probe can start before the next stroke.
+constexpr uint32_t kStopStrokes = 4u;
+constexpr uint32_t kStopRestUpdates = 15u;
+// The rest stage: kRestRepeatUpdates updates at the pose, of which the last kRestQuietTail must serve nothing. The
+// suite's slowest settle bound (kKeepSettleUpdates) and the probe's settle fit in the updates before the tail; the
+// tail is longer than the 72 to 90 updates of the refill cycle #5355 measured.
+constexpr uint32_t kRestRepeatUpdates = 240u;
+constexpr uint32_t kRestQuietTail = 96u;
+// Fresh instances per cell in one process.
+constexpr uint32_t kRestRepeats = 2u;
+// The water surface of the shore cells sits this far under the ground below the eye, so shorelines cross the view.
+constexpr float kShoreDepthUnderEyeM = 1.0f;
+// The occupancy over which a pool counts as full.
+constexpr float kFullOccupancy = 0.90f;
+
+constexpr uint32_t kSphereDepthCap = kSphereBaseDepth + kMaxDecodeSubdiv;
+
+SurfacePose RestPoseOf(const RestCell& cell)
+{
+    const auto& poses = cell.Terrain == RestTerrain::Sphere ? kSphereRestPoses : kPlanarRestPoses;
+    return poses[static_cast<uint32_t>(cell.Pose)];
+}
+
+SurfacePose NearStart(const SurfacePose& rest)
+{
+    SurfacePose start = rest;
+    start.AboveM = kNearAboveFraction * rest.AboveM;
+    start.PitchDeg = std::max(rest.PitchDeg + kNearPitchDeg, kSteepestPitchDeg);
+    return start;
+}
+
+SurfacePose FarStart(const SurfacePose& rest)
+{
+    SurfacePose start = rest;
+    start.AboveM = rest.AboveM + kFarAboveM;
+    return start;
+}
+
+SurfacePose LerpPose(const SurfacePose& from, const SurfacePose& to, float t)
+{
+    using GameEngine::Math::Lerp;
+    return {GameEngine::Mathematics::Lerp(from.SurfacePoint, to.SurfacePoint, t), Lerp(from.AboveM, to.AboveM, t),
+            Lerp(from.YawDeg, to.YawDeg, t), Lerp(from.PitchDeg, to.PitchDeg, t)};
+}
+
+Shaping ShapingOf(const RestCell& cell)
+{
+    Shaping shaping;
+    shaping.SplitPx = cell.SplitPx;
+    shaping.AreaMetric = cell.Terrain == RestTerrain::AreaMetric || cell.Terrain == RestTerrain::Shore;
+    if (cell.Terrain == RestTerrain::Shore)
+    {
+        const SurfacePose rest = RestPoseOf(cell);
+        shaping.WaterY = GroundY(rest.SurfacePoint.x, rest.SurfacePoint.y) - kShoreDepthUnderEyeM;
+    }
+    if (cell.Pool == RestPool::Full)
+    {
+        shaping.NearBias = false;
+        shaping.KeepOcc = 0.0f;
+        shaping.PoolPressure = 0u;
+        shaping.Priority = false;
+    }
+    return shaping;
+}
+
+void BuildSphereParams(CBTFrameParams& params, const SurfacePose& pose, const Shaping& shaping)
+{
+    using namespace GameEngine::Mathematics;
+    const TestPlanet& planet = kShippedTestPlanet;
+    params = CBTFrameParams{};
+    WritePlanet(params, planet);
+    const float latitude = ToRadians(pose.SurfacePoint.x), longitude = ToRadians(pose.SurfacePoint.y);
+    const Vector3 up(std::cos(latitude) * std::cos(longitude), std::sin(latitude),
+                     std::cos(latitude) * std::sin(longitude));
+    const float groundM = planet.RadiusM + PlanetRelief(up.x, up.y, up.z, planet.ReliefAmplitudeM,
+                                                        planet.ReliefFrequency, planet.ReliefOctaves);
+    const Vector3 eye = up * (groundM + pose.AboveM);
+    const Vector3 east = Vector3::Cross(Vector3(0, 1, 0), up).Normalize();
+    const Vector3 north = Vector3::Cross(up, east);
+    const float yaw = ToRadians(pose.YawDeg), pitch = ToRadians(pose.PitchDeg);
+    const Vector3 direction =
+        (north * std::cos(yaw) + east * std::sin(yaw)) * std::cos(pitch) + up * std::sin(pitch);
+    WriteCameraFrame(params, CameraFrameOf(eye, direction, up, shaping, kSphereDepthCap));
+    ApplyShaping(params, shaping, eye.Length() - planet.RadiusM);
+    if (shaping.Priority)
+        WriteShippedPriority(params);
+}
+
+// One run of a cell from a fresh instance: the rest tree and how the rest went.
+struct RestRun
+{
+    uint64_t Signature = 0; // TreeSignature of the rest tree
+    uint32_t Live = 0;
+    int32_t KeepStep = 0;
+    int32_t KeepStepMax = 0; // over the whole run
+    int32_t KeepFloor = 0;
+    int32_t PressureStep = 0;
+    uint32_t QuietTail = 0;       // the rest updates at the end that served no split and no merge
+    uint32_t UpdatesChanging = 0; // the rest updates up to the last one that served a split or a merge
+    int32_t Overflow = 0;         // the splits that took slots the pool did not have; split admission keeps it at 0
+    int32_t RefusedNeed = 0;      // the slots the splits refused in the last update needed
+    uint32_t ValidationErrors = 0;
+
+    float Occupancy() const { return static_cast<float>(Live) / static_cast<float>(kDefaultBisectorPoolSize); }
+};
+
+bool ReachesPoolState(const RestCell& cell, const RestRun& run)
+{
+    const float occupancy = run.Occupancy();
+    switch (cell.Pool)
+    {
+    case RestPool::Free:
+        return occupancy < kContentionFreeOccupancy;
+    case RestPool::Ramp:
+        return occupancy >= kContentionFreeOccupancy && occupancy < kOffFrustumKeepOcc && run.KeepStepMax == 0;
+    case RestPool::Keep:
+        // The sphere has no keep step: its keep band closes as the occupancy reaches the keep ceiling.
+        return cell.Terrain == RestTerrain::Sphere ? occupancy >= kOffFrustumKeepOcc : run.KeepStepMax > 0;
+    case RestPool::Full:
+        return occupancy >= kFullOccupancy;
+    }
+    return false;
+}
+
+} // namespace
+
+// A tree at rest depends only on its inputs: fresh instances that take the same updates come to the same tree, and at
+// rest no split and no merge is served. A cell is one terrain kind, pool state, pose and arrival.
+class CBTRestRepeat : public CBTRestSettle, public ::testing::WithParamInterface<RestCell>
+{
+  protected:
+    // The cell's run from a fresh instance. Every run starts at frame 0 and clock 0, so runs of one cell take the same
+    // inputs.
+    RestRun RunCell(const RestCell& cell)
+    {
+        m_Frame = 0;
+        m_Clock = {};
+        const bool spherical = cell.Terrain == RestTerrain::Sphere;
+        const Shaping shaping = ShapingOf(cell);
+        CBTInstance inst;
+        EXPECT_TRUE(inst.Initialize(*m_Device, m_KernelSet));
+        EXPECT_TRUE(inst.InitializeRoots(spherical ? kDomainSpherical : kDomainPlanar));
+        std::optional<ShapedRelief> relief;
+        if (!spherical)
+        {
+            relief.emplace(*m_Device, inst, shaping);
+            EXPECT_TRUE(relief->IsArmed()) << "the relief bound no height source, so the lattice is flat";
+        }
+        CBTClassifyDesc c = ScreenClassify(shaping);
+        c.TargetDepth = spherical ? kSphereDepthCap : kMaxDepth;
+        // The shipped Detail Behind Camera: Release When Needed on a planar terrain on the atlas, else Always Keep.
+        c.BehindEye = shaping.AreaMetric ? BehindEyeRelease::ReleaseWhenNeeded : BehindEyeRelease::AlwaysKeep;
+        CBTUpdateRestGate gate;
+        RestRun run;
+        const RunContext context{inst, c, gate, cell, shaping, relief, run};
+        RunArrival(context);
+        RunRestStage(context);
+        const CBTTessellationStats stats = inst.ReadTessellationStats();
+        run.Signature = TreeSignature(ReadTreeSnapshot(inst, false));
+        run.Live = stats.LiveCount;
+        run.KeepStep = stats.OffFrustumKeepStep;
+        run.KeepFloor = stats.OffFrustumKeepFloor;
+        run.PressureStep = stats.PressureStep;
+        run.Overflow = stats.OverflowTotal;
+        run.RefusedNeed = stats.RefusedSplitNeed;
+        run.ValidationErrors = inst.ReadValidationErrorCount();
+        inst.Shutdown();
+        return run;
+    }
+
+  private:
+    struct RunContext
+    {
+        CBTInstance& Inst;
+        CBTClassifyDesc& Classify;
+        CBTUpdateRestGate& Gate;
+        const RestCell& Cell;
+        const ::Shaping& Shaping;
+        const std::optional<ShapedRelief>& Relief;
+        RestRun& Run;
+    };
+
+    // One gated update at `pose`; returns its stats.
+    CBTTessellationStats Step(const RunContext& context, const SurfacePose& pose)
+    {
+        CBTFrameParams params;
+        if (context.Cell.Terrain == RestTerrain::Sphere)
+            BuildSphereParams(params, pose, context.Shaping);
+        else
+        {
+            BuildParams(params,
+                        Above(pose.SurfacePoint.x, pose.AboveM, pose.SurfacePoint.y, pose.YawDeg, pose.PitchDeg),
+                        context.Shaping);
+            context.Relief->Apply(params);
+        }
+        RunGatedUpdate(context.Inst, context.Classify, context.Gate, params);
+        const CBTTessellationStats stats = context.Inst.ReadTessellationStats();
+        context.Run.KeepStepMax = std::max(context.Run.KeepStepMax, stats.OffFrustumKeepStep);
+        return stats;
+    }
+
+    void Hold(const RunContext& context, const SurfacePose& pose, uint32_t updates)
+    {
+        for (uint32_t i = 0; i < updates; ++i)
+            Step(context, pose);
+    }
+
+    // Moves from `from` to `to` in `updates` steps; the last one is at `to`.
+    void Move(const RunContext& context, const SurfacePose& from, const SurfacePose& to, uint32_t updates)
+    {
+        for (uint32_t i = 1; i <= updates; ++i)
+            Step(context, LerpPose(from, to, static_cast<float>(i) / static_cast<float>(updates)));
+    }
+
+    void RunArrival(const RunContext& context)
+    {
+        const SurfacePose rest = RestPoseOf(context.Cell);
+        switch (context.Cell.Arrival)
+        {
+        case RestArrival::FromNear:
+            Hold(context, NearStart(rest), kStageUpdates);
+            Move(context, NearStart(rest), rest, kRestMoveUpdates);
+            break;
+        case RestArrival::FromFar:
+            Hold(context, FarStart(rest), kStageUpdates);
+            Move(context, FarStart(rest), rest, kRestMoveUpdates);
+            break;
+        case RestArrival::StopAndGo:
+            Hold(context, NearStart(rest), kStageUpdates);
+            for (uint32_t stroke = 0; stroke < kStopStrokes; ++stroke)
+            {
+                const float strokes = static_cast<float>(kStopStrokes);
+                const SurfacePose from = LerpPose(NearStart(rest), rest, static_cast<float>(stroke) / strokes);
+                const SurfacePose to = LerpPose(NearStart(rest), rest, static_cast<float>(stroke + 1u) / strokes);
+                Move(context, from, to, kRestMoveUpdates / kStopStrokes);
+                Hold(context, to, kStopRestUpdates);
+            }
+            break;
+        case RestArrival::TurnAndBack:
+        {
+            SurfacePose turned = rest;
+            turned.YawDeg += 180.0f;
+            Hold(context, rest, kStageUpdates);
+            Hold(context, turned, kStageUpdates);
+            break;
+        }
+        }
+    }
+
+    void RunRestStage(const RunContext& context)
+    {
+        const SurfacePose rest = RestPoseOf(context.Cell);
+        for (uint32_t i = 0; i < kRestRepeatUpdates; ++i)
+        {
+            const CBTTessellationStats stats = Step(context, rest);
+            const bool changed = stats.SplitServed != 0 || stats.MergeServed != 0;
+            context.Run.QuietTail = changed ? 0u : context.Run.QuietTail + 1u;
+            context.Run.UpdatesChanging = changed ? i + 1u : context.Run.UpdatesChanging;
+        }
+    }
+};
+
+TEST_P(CBTRestRepeat, TheRestTreeDependsOnlyOnItsInputs)
+{
+    const RestCell& cell = GetParam();
+    const std::string name = RestCellName(cell);
+    std::vector<RestRun> runs;
+    for (uint32_t repeat = 0; repeat < kRestRepeats; ++repeat)
+    {
+        const RestRun& run = runs.emplace_back(RunCell(cell));
+        Logger::Log::Info("[rest-repeat] {} run {}: signature {:016x} live {} occupancy {:.4f} keep step {} (max {}) "
+                          "floor {} pressure {} quiet tail {} changing {} overflow {} refused need {} validation {}",
+                          name, repeat, run.Signature, run.Live, run.Occupancy(), run.KeepStep, run.KeepStepMax,
+                          run.KeepFloor, run.PressureStep, run.QuietTail, run.UpdatesChanging, run.Overflow,
+                          run.RefusedNeed, run.ValidationErrors);
+    }
+    for (const RestRun& run : runs)
+    {
+        EXPECT_TRUE(ReachesPoolState(cell, run)) << "the rest tree must reach the cell's pool state for the test to "
+                                                    "say anything; occupancy "
+                                                 << run.Occupancy() << ", keep step max " << run.KeepStepMax;
+        EXPECT_GE(run.QuietTail, kRestQuietTail) << "the rest must serve no split and no merge";
+        EXPECT_EQ(run.ValidationErrors, 0u) << "the rest tree must be conforming";
+    }
+    for (size_t i = 1; i < runs.size(); ++i)
+    {
+        EXPECT_EQ(runs[i].Live, runs[0].Live) << "fresh instances with the same inputs must keep the same live count";
+        EXPECT_EQ(runs[i].Signature, runs[0].Signature) << "fresh instances with the same inputs must rest on one tree";
+        EXPECT_EQ(runs[i].KeepStep, runs[0].KeepStep)
+            << "fresh instances with the same inputs must rest at one keep step";
+    }
+}
+
+namespace
+{
+// The gate cells: the pool refuses splits on the way to each rest tree, so each cell rests on more than one tree when
+// split admission depends on the order the GPU runs the splits. Each split threshold brings its pose to the cell's
+// pool state.
+constexpr RestCell kRestGateCells[] = {
+    {RestTerrain::Criterion, RestPool::Full, RestPose::Walk, RestArrival::FromNear, 6.0f},
+    {RestTerrain::Criterion, RestPool::Full, RestPose::Nadir, RestArrival::FromFar, 6.0f},
+    {RestTerrain::AreaMetric, RestPool::Keep, RestPose::Walk, RestArrival::FromNear, 1.0f},
+    {RestTerrain::AreaMetric, RestPool::Keep, RestPose::Nadir, RestArrival::FromFar, 4.5f},
+    {RestTerrain::AreaMetric, RestPool::Full, RestPose::Walk, RestArrival::StopAndGo, 1.0f},
+    {RestTerrain::Shore, RestPool::Keep, RestPose::Walk, RestArrival::StopAndGo, 1.0f},
+    {RestTerrain::Shore, RestPool::Keep, RestPose::Nadir, RestArrival::FromFar, 1.0f},
+    {RestTerrain::Shore, RestPool::Ramp, RestPose::Nadir, RestArrival::FromFar, 1.75f},
+    {RestTerrain::Sphere, RestPool::Keep, RestPose::Overview, RestArrival::FromFar, 1.75f},
+    {RestTerrain::Sphere, RestPool::Full, RestPose::Elevated, RestArrival::FromFar, 3.0f},
+};
+} // namespace
+
+INSTANTIATE_TEST_SUITE_P(Gate, CBTRestRepeat, ::testing::ValuesIn(kRestGateCells), RestCellParamName);

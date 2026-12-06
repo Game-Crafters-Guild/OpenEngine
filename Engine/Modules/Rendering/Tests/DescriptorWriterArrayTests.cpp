@@ -4,7 +4,7 @@
 
 using namespace GameEngine::Rendering;
 
-TEST(DescriptorWriterArray, MultipleBuffersAndImagesCoalesce) {
+TEST(DescriptorWriterArray, MultipleBuffersAndImagesFlushInAddOrder) {
     DeviceDesc dd{}; dd.preferredAPI = GraphicsAPI::Vulkan;
     auto dev = DeviceFactory::CreateDevice(dd);
     ASSERT_TRUE(dev && dev->Initialize(dd));
@@ -36,8 +36,7 @@ TEST(DescriptorWriterArray, MultipleBuffersAndImagesCoalesce) {
     w.AddUniformBuffers(0, bufs, offs, sizes)
      .AddCombinedImageSamplers(1, {t0, t1}, {s, s});
 
-    // Prefer coalesced flush
-    w.FlushCoalesced();
+    w.Flush();
 
     // Cleanup
     dev->DestroyDescriptorSet(set);

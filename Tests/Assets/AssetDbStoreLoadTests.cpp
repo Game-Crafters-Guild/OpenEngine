@@ -6,6 +6,7 @@
 
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
@@ -13,8 +14,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 using namespace GameEngine;
@@ -236,11 +239,13 @@ TEST(AssetDbStoreLoad, AVariedStoreLoadsTheRecordsAndErrorsOfItsLines)
     EXPECT_EQ(actual, std::string(kVariedStoreLoad).substr(1));
 }
 
-// A kv member costs at most its node, key and value, and a key the store
+// A kv member costs at most its key and value, and a key the store
 // does not read costs nothing: a load builds no JSON tree of the line and
 // moves the parsed record into the store.
-TEST(AssetDbStoreLoad, AKvMemberCostsItsNodeKeyAndValueAndAnUnknownKeyNothing)
+TEST(AssetDbStoreLoad, AKvMemberCostsItsKeyAndValueAndAnUnknownKeyNothing)
 {
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
     const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_assetdb_load_allocations"));
     std::vector<std::string> plainLines{"{\"format\":\"assetdb\",\"version\":2}"};
     std::vector<std::string> richLines{"{\"format\":\"assetdb\",\"version\":2}"};
@@ -254,10 +259,140 @@ TEST(AssetDbStoreLoad, AKvMemberCostsItsNodeKeyAndValueAndAnUnknownKeyNothing)
 
     const std::uint64_t plain = CountLoadAllocations(root.Path() / "plain.assetdb");
     const std::uint64_t rich = CountLoadAllocations(root.Path() / "rich.assetdb");
-    constexpr std::uint64_t kAllocationsPerKvMember = 4;
+    constexpr std::uint64_t kAllocationsPerKvMember = 3;
     RecordProperty("plainAllocations", std::to_string(plain));
     RecordProperty("richAllocations", std::to_string(rich));
     ASSERT_GT(rich, plain);
     EXPECT_LE(rich - plain, kAllocationsPerKvMember * kKvMembers * kRecords)
         << "plain " << plain << ", rich " << rich;
+}
+
+TEST(AssetDbStoreLoad, AssetRecordKvUsesFlatStorageAndZeroAllocationTransparentLookup)
+{
+    constexpr size_t kEntryCount = 16;
+    constexpr const char* kLongKey = "assets.metadata.long_key_exceeding_sso_threshold";
+    constexpr const char* kLongValue = "assets.metadata.long_value_exceeding_sso_threshold";
+
+    std::vector<std::string> shortKeys;
+    std::vector<std::string> shortValues;
+    shortKeys.reserve(kEntryCount);
+    shortValues.reserve(kEntryCount);
+    for (size_t entryIndex = 0; entryIndex < kEntryCount; ++entryIndex)
+    {
+        shortKeys.push_back("k" + std::to_string(entryIndex));
+        shortValues.push_back("v" + std::to_string(entryIndex));
+    }
+
+    AssetRecord reservedRecord;
+    reservedRecord.kv.reserve(kEntryCount);
+    std::uint64_t reservedInsertAllocations = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (size_t entryIndex = 0; entryIndex < kEntryCount; ++entryIndex)
+            reservedRecord.kv.emplace(shortKeys[entryIndex], shortValues[entryIndex]);
+        reservedInsertAllocations = scope.Count();
+    }
+    RecordProperty("reservedInsertAllocations", std::to_string(reservedInsertAllocations));
+    EXPECT_EQ(reservedInsertAllocations, 0u);
+
+    AssetRecord unreservedRecord;
+    std::uint64_t unreservedInsertAllocations = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (size_t entryIndex = 0; entryIndex < kEntryCount; ++entryIndex)
+            unreservedRecord.kv.emplace(shortKeys[entryIndex], shortValues[entryIndex]);
+        unreservedInsertAllocations = scope.Count();
+    }
+    RecordProperty("unreservedInsertAllocations", std::to_string(unreservedInsertAllocations));
+    EXPECT_LT(unreservedInsertAllocations, kEntryCount);
+
+    AssetRecord lookupRecord;
+    lookupRecord.kv.emplace(kLongKey, kLongValue);
+
+    std::uint64_t cStringLookupAllocations = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        const auto found = lookupRecord.kv.find(kLongKey);
+        cStringLookupAllocations = scope.Count();
+        ASSERT_NE(found, lookupRecord.kv.end());
+        EXPECT_EQ(found->second, kLongValue);
+    }
+    RecordProperty("cStringLookupAllocations", std::to_string(cStringLookupAllocations));
+    EXPECT_EQ(cStringLookupAllocations, 0u);
+
+    const std::string_view longKeyView(kLongKey);
+    std::uint64_t stringViewLookupAllocations = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        const auto found = lookupRecord.kv.find(longKeyView);
+        const bool present = lookupRecord.kv.contains(longKeyView);
+        stringViewLookupAllocations = scope.Count();
+        ASSERT_NE(found, lookupRecord.kv.end());
+        EXPECT_TRUE(present);
+        EXPECT_EQ(found->second, kLongValue);
+    }
+    RecordProperty("stringViewLookupAllocations", std::to_string(stringViewLookupAllocations));
+    EXPECT_EQ(stringViewLookupAllocations, 0u);
+}
+
+TEST(AssetDbStoreLoad, AssetRecordKvEqualityMoveAndJournalRoundTrip)
+{
+    static_assert(std::is_nothrow_move_constructible_v<AssetRecord>);
+    static_assert(std::is_nothrow_move_assignable_v<AssetRecord>);
+
+    AssetRecord first;
+    first.guid = GUID(Guid(101));
+    first.path = "Textures/Leaves.png";
+    first.type = AssetType::Texture;
+    first.typeId = "Texture";
+    first.kv.emplace("zeta", "last");
+    first.kv.emplace("alpha", "first");
+    first.kv.emplace("middle", "mid");
+
+    AssetRecord second;
+    second.guid = first.guid;
+    second.path = first.path;
+    second.type = first.type;
+    second.typeId = first.typeId;
+    second.kv.emplace("alpha", "first");
+    second.kv.emplace("middle", "mid");
+    second.kv.emplace("zeta", "last");
+
+    EXPECT_EQ(first, second);
+
+    AssetRecord modified = second;
+    modified.kv["middle"] = "changed";
+    EXPECT_NE(first, modified);
+
+    AssetRecord moveConstructed(std::move(second));
+    EXPECT_EQ(moveConstructed, first);
+
+    AssetRecord moveAssigned;
+    moveAssigned = std::move(moveConstructed);
+    EXPECT_EQ(moveAssigned, first);
+
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_assetdb_kv_roundtrip"));
+    const std::filesystem::path firstFile = root.Path() / "first.assetdb";
+    const std::filesystem::path secondFile = root.Path() / "second.assetdb";
+
+    std::string error;
+    AssetStore_TextJsonl firstStore(nullptr);
+    ASSERT_TRUE(firstStore.UpsertAsset(first, &error)) << error;
+    ASSERT_TRUE(firstStore.SaveToFile(firstFile, &error)) << error;
+
+    AssetStore_TextJsonl secondStore(nullptr);
+    ASSERT_TRUE(secondStore.UpsertAsset(moveAssigned, &error)) << error;
+    ASSERT_TRUE(secondStore.SaveToFile(secondFile, &error)) << error;
+
+    std::ifstream firstStream(firstFile, std::ios::binary);
+    std::ifstream secondStream(secondFile, std::ios::binary);
+    const std::string firstBytes((std::istreambuf_iterator<char>(firstStream)), std::istreambuf_iterator<char>());
+    const std::string secondBytes((std::istreambuf_iterator<char>(secondStream)), std::istreambuf_iterator<char>());
+    EXPECT_EQ(firstBytes, secondBytes);
+
+    AssetStore_TextJsonl reloadedStore(nullptr);
+    ASSERT_TRUE(reloadedStore.LoadFromFile(firstFile, &error)) << error;
+    AssetRecord reloaded;
+    ASSERT_TRUE(reloadedStore.TryGetAsset(first.guid, reloaded));
+    EXPECT_EQ(reloaded, first);
 }

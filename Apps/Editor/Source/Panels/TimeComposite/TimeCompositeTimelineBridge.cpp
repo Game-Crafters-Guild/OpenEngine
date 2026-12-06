@@ -1,6 +1,7 @@
 #include "Panels/TimeComposite/TimeCompositeTimelineBridge.h"
 
 #include "Animation/AnimationTimeline.h"
+#include "Animation/TimelineSerializer.h"
 #include "Panels/TimeComposite/TimeCompositeModel.h"
 
 #include <nlohmann/json.hpp>
@@ -430,7 +431,6 @@ bool LoadCompositeModelFromTimelineDocument(const nlohmann::json& doc,
                                             TimeCompositeModel& outModel,
                                             std::string* outError)
 {
-    outModel.tracks.clear();
     if (!doc.is_object())
     {
         if (outError)
@@ -442,14 +442,16 @@ bool LoadCompositeModelFromTimelineDocument(const nlohmann::json& doc,
     if (!LoadTimelineFromJson(doc, runtime, outError))
         return false;
 
-    ApplyCompositeModelFromRuntimeTimeline(runtime, outModel);
+    TimeCompositeModel model;
+    ApplyCompositeModelFromRuntimeTimeline(runtime, model);
 
     if (auto editorOnly = doc.find("editorOnly"); editorOnly != doc.end())
-        MergeEditorOnlyTracks(*editorOnly, outModel);
+        MergeEditorOnlyTracks(*editorOnly, model);
 
-    if (outModel.tracks.empty() && doc.contains("tracks"))
-        return DeserializeTimeCompositeModel(doc, outModel);
+    if (model.tracks.empty() && doc.contains("tracks") && !DeserializeTimeCompositeModel(doc, model))
+        return false;
 
+    outModel = std::move(model);
     return true;
 }
 

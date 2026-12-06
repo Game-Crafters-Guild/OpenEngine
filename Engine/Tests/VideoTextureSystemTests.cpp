@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Assets/ModelAsset.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Video/VideoTextureComponent.h"
 #include "ECS/Components.h" // ECS::Disabled
@@ -17,6 +18,7 @@
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialSystem.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/TextureService.h"
 #include "Engine/Video/VideoTextureSystem.h"
@@ -401,6 +403,145 @@ TEST_F(VideoTextureSystemTest, EveryEntitySharesOneSubmissionPerTick)
 
     EXPECT_EQ(uploads, 2u) << "both entities should have had a frame ready";
     EXPECT_EQ(submits, 1u) << "two entities cost " << submits << " queue submissions";
+
+    m_rs->Textures().FlushPendingUploads();
+}
+
+// A video on a model's part that holds no material of its own binds to the material the part draws: its
+// model's slot material for the submesh.
+TEST_F(VideoTextureSystemTest, AVideoOnAPartWithNoMaterialBindsToItsModelsSlotMaterial)
+{
+    std::string video;
+    RequireDecodableSample(video);
+    if (IsSkipped() || HasFatalFailure()) return;
+    const StringId slot = "albedoMap"_sid;
+    const GUID slotMaterial = GUID::Generate();
+    Material* mat = MakeMaterial(slotMaterial);
+    ASSERT_NE(mat, nullptr);
+
+    Mesh triangle{};
+    triangle.Vertices.resize(3);
+    triangle.Vertices[1].Position[0] = 1.0f;
+    triangle.Vertices[2].Position[1] = 1.0f;
+    triangle.Indices = {0u, 1u, 2u};
+    const GUID model = GUID::Generate();
+    const MeshGPUHandle handle = m_rs->GetMeshGPURegistry().RegisterSubmesh({model, 0}, triangle);
+    auto state = std::make_shared<ModelMaterialState>();
+    state->FollowMaterials = {slotMaterial};
+    m_rs->GetMeshGPURegistry().KeepModelMaterials(model, state);
+
+    ECS::World world;
+    ECS::EntityHandle e = MakeVideoEntity(world, GUID::Null(), video);
+    {
+        auto* mr = world.GetComponentForWrite<Components::MeshRenderer>(e);
+        ASSERT_NE(mr, nullptr);
+        mr->materialAssetGuid.Clear();
+        mr->modelAssetGuid.Set(model);
+        mr->meshGpuHandleId = static_cast<uint64>(handle);
+    }
+
+    EXPECT_GT(TickUntilBound(world, mat, slot), 0) << "the video never bound to the model's slot material";
+
+    m_rs->Textures().FlushPendingUploads();
+}
+
+// The model's slot material changes while a video plays on a part with no material of its own: the
+// registry's event moves the binding to the new material, and the old one gets its slot back.
+TEST_F(VideoTextureSystemTest, AVideoFollowsItsPartsSlotMaterialWhenTheSlotChanges)
+{
+    std::string video;
+    RequireDecodableSample(video);
+    if (IsSkipped() || HasFatalFailure()) return;
+    const StringId slot = "albedoMap"_sid;
+    const GUID firstMaterial = GUID::Generate();
+    const GUID secondMaterial = GUID::Generate();
+    Material* first = MakeMaterial(firstMaterial);
+    Material* second = MakeMaterial(secondMaterial);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    Mesh triangle{};
+    triangle.Vertices.resize(3);
+    triangle.Vertices[1].Position[0] = 1.0f;
+    triangle.Vertices[2].Position[1] = 1.0f;
+    triangle.Indices = {0u, 1u, 2u};
+    const GUID model = GUID::Generate();
+    const MeshGPUHandle handle = m_rs->GetMeshGPURegistry().RegisterSubmesh({model, 0}, triangle);
+    auto firstState = std::make_shared<ModelMaterialState>();
+    firstState->FollowMaterials = {firstMaterial};
+    m_rs->GetMeshGPURegistry().KeepModelMaterials(model, firstState);
+
+    ECS::World world;
+    ECS::EntityHandle e = MakeVideoEntity(world, GUID::Null(), video);
+    {
+        auto* mr = world.GetComponentForWrite<Components::MeshRenderer>(e);
+        ASSERT_NE(mr, nullptr);
+        mr->materialAssetGuid.Clear();
+        mr->modelAssetGuid.Set(model);
+        mr->meshGpuHandleId = static_cast<uint64>(handle);
+    }
+    ASSERT_GT(TickUntilBound(world, first, slot), 0) << "precondition: the video binds to the first slot material";
+
+    auto secondState = std::make_shared<ModelMaterialState>();
+    secondState->FollowMaterials = {secondMaterial};
+    m_rs->GetMeshGPURegistry().KeepModelMaterials(model, secondState);
+
+    EXPECT_GT(TickUntilBound(world, second, slot), 0) << "the video stayed on the slot's old material";
+    EXPECT_FALSE(first->GetTexture(slot).IsValid()) << "the old material keeps the video frame";
+
+    m_rs->Textures().FlushPendingUploads();
+}
+
+// A part with no material moves to another model's submesh, and the registry raises no event between: the
+// video binds to the new model's slot material, and the old model's material gets its slot back.
+TEST_F(VideoTextureSystemTest, AVideoFollowsItsPartToAnotherModelsSlotMaterial)
+{
+    std::string video;
+    RequireDecodableSample(video);
+    if (IsSkipped() || HasFatalFailure()) return;
+    const StringId slot = "albedoMap"_sid;
+    const GUID firstMaterial = GUID::Generate();
+    const GUID secondMaterial = GUID::Generate();
+    Material* first = MakeMaterial(firstMaterial);
+    Material* second = MakeMaterial(secondMaterial);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    Mesh triangle{};
+    triangle.Vertices.resize(3);
+    triangle.Vertices[1].Position[0] = 1.0f;
+    triangle.Vertices[2].Position[1] = 1.0f;
+    triangle.Indices = {0u, 1u, 2u};
+    const GUID firstModel = GUID::Generate();
+    const GUID secondModel = GUID::Generate();
+    const MeshGPUHandle firstHandle = m_rs->GetMeshGPURegistry().RegisterSubmesh({firstModel, 0}, triangle);
+    const MeshGPUHandle secondHandle = m_rs->GetMeshGPURegistry().RegisterSubmesh({secondModel, 0}, triangle);
+    auto firstState = std::make_shared<ModelMaterialState>();
+    firstState->FollowMaterials = {firstMaterial};
+    m_rs->GetMeshGPURegistry().KeepModelMaterials(firstModel, firstState);
+    auto secondState = std::make_shared<ModelMaterialState>();
+    secondState->FollowMaterials = {secondMaterial};
+    m_rs->GetMeshGPURegistry().KeepModelMaterials(secondModel, secondState);
+
+    ECS::World world;
+    ECS::EntityHandle e = MakeVideoEntity(world, GUID::Null(), video);
+    {
+        auto* mr = world.GetComponentForWrite<Components::MeshRenderer>(e);
+        ASSERT_NE(mr, nullptr);
+        mr->materialAssetGuid.Clear();
+        mr->modelAssetGuid.Set(firstModel);
+        mr->meshGpuHandleId = static_cast<uint64>(firstHandle);
+    }
+    ASSERT_GT(TickUntilBound(world, first, slot), 0) << "precondition: the video binds to the first model's material";
+
+    {
+        auto* mr = world.GetComponentForWrite<Components::MeshRenderer>(e);
+        mr->modelAssetGuid.Set(secondModel);
+        mr->meshGpuHandleId = static_cast<uint64>(secondHandle);
+    }
+
+    EXPECT_GT(TickUntilBound(world, second, slot), 0) << "the video stayed on the first model's material";
+    EXPECT_FALSE(first->GetTexture(slot).IsValid()) << "the first model's material keeps the video frame";
 
     m_rs->Textures().FlushPendingUploads();
 }

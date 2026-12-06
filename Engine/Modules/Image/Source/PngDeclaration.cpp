@@ -1,5 +1,7 @@
 #include "PngDeclaration.h"
 
+#include "Image/ImageHeader.h"
+
 #include <cstring>
 
 namespace GameEngine::Image
@@ -14,10 +16,9 @@ uint32_t ReadBigEndian32(const uint8_t* bytes)
 
 std::optional<PngDeclaration> ReadPngDeclaration(std::span<const uint8_t> leadingBytes)
 {
-    static constexpr uint8_t kSignature[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
     // The IHDR's data: width at 16, height at 20, bit depth at 24, color type at 25,
     // compression, filter and interlace at 26 to 28.
-    if (leadingBytes.size() < 29 || std::memcmp(leadingBytes.data(), kSignature, sizeof(kSignature)) != 0 ||
+    if (leadingBytes.size() < kPngDeclarationBytes || ReadImageFileFormat(leadingBytes) != ImageFileFormat::Png ||
         ReadBigEndian32(leadingBytes.data() + 8) != 13 || std::memcmp(leadingBytes.data() + 12, "IHDR", 4) != 0)
         return std::nullopt;
     const uint8_t* ihdr = leadingBytes.data() + 16;

@@ -7,7 +7,10 @@
 // Counted by the allocation counter in a process-wide window around the
 // steady-state frame.
 
+#include "AllocationCountSkip.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGGraph.h"
+#include "Tests/RenderGraph/RGTestDevice.h"
 
 #include <gtest/gtest.h>
 
@@ -16,9 +19,63 @@
 #include <cstdio>
 
 using namespace GameEngine::Rendering::RenderGraph;
+using GameEngine::Rendering::RenderGraph::Test::FramePools;
 
 namespace
 {
+// Pool names as long as the pipeline's ("Pipeline.<p>.View<id>.<name>"): longer than a short
+// string holds inline, so a lookup that builds a std::string asks for memory.
+constexpr const char* kHistoryName = "Pipeline.AllocTest.View7.History";
+constexpr const char* kCountersName = "Pipeline.AllocTest.View7.Counters";
+
+// Where a frame's two resources come from: the persistent pool by name, or the transient pool.
+enum class FrameResources
+{
+    Pooled,
+    Transient,
+};
+
+// One frame: a pass draws into the history and writes the counters, and a second pass copies
+// from the history. With pooled resources the write-back sets the state and the transfer usage.
+void DeclareFrame(RGFrame& frame, FrameResources resources)
+{
+    using namespace GameEngine::Rendering;
+    TextureDesc history;
+    history.width = 64;
+    history.height = 64;
+    history.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    history.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::RenderTarget);
+    BufferDesc counters;
+    counters.size = 256;
+    counters.usage = static_cast<uint32_t>(BufferUsage::Storage);
+    counters.memoryUsage = BufferMemoryUsage::DeviceLocal;
+
+    const bool pooled = resources == FrameResources::Pooled;
+    const RGTexture hist = pooled ? frame.ImportPersistentTexture(kHistoryName, history)
+                                  : frame.CreateTexture(kHistoryName, history);
+    const RGBuffer count = pooled ? frame.ImportPersistentBuffer(kCountersName, counters)
+                                  : frame.CreateBuffer(kCountersName, counters);
+    // No pass reads the transient outputs, so both passes keep themselves from the cull.
+    frame.AddPass(
+        "DrawHistory", 0,
+        [hist, count](RGPassBuilder& p)
+        {
+            p.AttachColor(0, hist);
+            p.Write(count);
+            p.PreventCulling();
+        },
+        [](RGContext&) {});
+    frame.AddPass(
+        "CopyHistory", 0,
+        [hist, count](RGPassBuilder& p)
+        {
+            p.Read(hist, RGTextureRead::CopySrc);
+            p.Write(count, RGBufferWrite::CopyDst);
+            p.PreventCulling();
+        },
+        [](RGContext&) {});
+}
+
 // A representative editor-shaped frame: depth prepass, 4 CSM cascade layers,
 // compute cull, world, a 3-pass post chain, an imported history, and an
 // independent preview chain (second component).
@@ -126,4 +183,69 @@ TEST(RGAlloc, SteadyStateFrameHeapAllocationsAreBounded)
     // If this fails, something reintroduced per-frame churn (the old design's
     // failure mode); fix it with member scratch, don't raise the bound.
     EXPECT_EQ(allocs, 0u) << "per-frame heap churn crept back into the RenderGraph hot path";
+}
+
+// Allocation counts of one warm frame: begin and declaration, then Execute.
+struct WarmFrameCounts
+{
+    uint64_t Declared = 0;
+    uint64_t Executed = 0;
+    uint32_t RenderPassesBegun = 0;
+};
+
+WarmFrameCounts CountWarmFrame(RGFrame& frame, uint64_t frameIndex, FrameResources resources)
+{
+    WarmFrameCounts counts;
+    const GameEngine::Memory::AllocationCountScope window(GameEngine::Memory::CountWindow::Process);
+    frame.BeginFrame(frameIndex);
+    DeclareFrame(frame, resources);
+    counts.Declared = window.Count();
+    frame.Execute();
+    counts.Executed = window.Count() - counts.Declared;
+    counts.RenderPassesBegun = frame.Stats().RenderPassesBegun;
+    return counts;
+}
+
+// A warm frame finds its pooled resources by name and writes their state back without a heap
+// allocation: its begin, imports and passes ask for no memory, and its Execute asks for no more
+// than the same passes over transient resources. The device's own requests are recorded only.
+TEST(RGAlloc, AWarmFrameFindsAndWritesBackPooledResourcesWithoutAllocating)
+{
+    auto dev = GameEngine::Rendering::RenderGraph::Test::MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    FramePools pooledPools(dev.get());
+    FramePools transientPools(dev.get());
+    RGFrame pooledFrame(dev.get(), &pooledPools.Persistent, &pooledPools.Transient, &pooledPools.Ring);
+    RGFrame transientFrame(dev.get(), &transientPools.Persistent, &transientPools.Transient,
+                           &transientPools.Ring);
+    // Warm-up: the first frame creates, the second widens the history for its copy, and the
+    // rest retire the replaced physical and settle every capacity.
+    uint64_t frameIndex = 0;
+    for (; frameIndex < 8; ++frameIndex)
+    {
+        pooledFrame.BeginFrame(frameIndex);
+        DeclareFrame(pooledFrame, FrameResources::Pooled);
+        pooledFrame.Execute();
+        transientFrame.BeginFrame(frameIndex);
+        DeclareFrame(transientFrame, FrameResources::Transient);
+        transientFrame.Execute();
+    }
+    dev->WaitForIdle();
+
+    const WarmFrameCounts pooled = CountWarmFrame(pooledFrame, frameIndex, FrameResources::Pooled);
+    dev->WaitForIdle();
+    const WarmFrameCounts transient = CountWarmFrame(transientFrame, frameIndex, FrameResources::Transient);
+    dev->WaitForIdle();
+    RecordProperty("pooledExecuteAllocs", static_cast<int>(pooled.Executed));
+    RecordProperty("transientExecuteAllocs", static_cast<int>(transient.Executed));
+
+    ASSERT_GT(pooled.RenderPassesBegun, 0u) << "the draw pass of the pooled frame did not run";
+    ASSERT_EQ(pooled.RenderPassesBegun, transient.RenderPassesBegun) << "the two frames ran different passes";
+    if (const std::string_view why = GameEngine::Rendering::Testing::ValidationLayerCountSkipReason(*dev); !why.empty())
+        GTEST_SKIP() << why;
+    EXPECT_EQ(pooled.Declared, 0u) << "begin, imports and passes of a warm frame";
+    EXPECT_EQ(pooled.Executed, transient.Executed)
+        << "Execute over pooled resources (" << pooled.Executed << ") against the same passes over transient "
+        << "resources (" << transient.Executed << "); transient declaration " << transient.Declared;
 }

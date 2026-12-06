@@ -2,7 +2,7 @@
 #include "UI/Parsers/CSSParser.h"
 #include "UI/StyleUtil.h"
 #include "Logger/Logger.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "CssImportsInternal.h"
 #include <algorithm>

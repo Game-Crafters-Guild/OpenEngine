@@ -5,9 +5,10 @@
 #include "ECS/Entity.h"  // For World class definition
 #include "ECS/World.h"   // For Archetype class definition
 #include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
+#include "Types/StringUtils.h"
 
 #include <atomic>
-#include <cctype>
 
 namespace GameEngine {
 namespace ECS {
@@ -123,19 +124,6 @@ bool ComponentRegistry::SwitchesThroughDisabledTag(ComponentTypeId typeId)
     return !HasAnyFlag(info->Flags, ComponentFlags::NotToggleable | ComponentFlags::KeepsOwnEnabledField);
 }
 
-namespace
-{
-bool EqualsIgnoreCase(std::string_view a, std::string_view b)
-{
-    if (a.size() != b.size())
-        return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
-            return false;
-    return true;
-}
-} // namespace
-
 ComponentTypeId ComponentRegistry::FindByName(std::string_view name)
 {
     if (name.empty())
@@ -145,8 +133,7 @@ ComponentTypeId ComponentRegistry::FindByName(std::string_view name)
         const std::string_view canonical = info.Name;
         if (EqualsIgnoreCase(canonical, name))
             return typeId;
-        if (canonical.size() <= name.size() ||
-            !EqualsIgnoreCase(canonical.substr(canonical.size() - name.size()), name))
+        if (!EndsWithIgnoreCase(canonical, name))
             continue;
         const std::string_view scope = canonical.substr(0, canonical.size() - name.size());
         if (scope.ends_with("::") || scope.ends_with('.'))
@@ -189,18 +176,18 @@ ComponentTypeId ComponentRegistry::RegisterBlobComponent(const std::string& name
         return existingId;
     }
 
-    // Derive a stable type id from the runtime name via the same Hash64 used
+    // Derive a stable type id from the runtime name via the same FNV-1a hash used
     // for compile-time component identity. Identical on every DLL / platform.
-    ComponentTypeId typeId = Hash64(name);
+    ComponentTypeId typeId = Hashing::Fnv1a64(name);
     if (typeId == 0)
         return 0;
 
-    // Prevent collisions with already-registered ids (a Hash64 collision with a
+    // Prevent collisions with already-registered ids (a hash collision with a
     // different name, or a blob name colliding with a native component's hash).
     if (auto existing = GetComponents().find(typeId); existing != GetComponents().end())
     {
         Logger::Log::Error("[ECS] Blob component '{}' registration REJECTED: type id {} is already "
-                           "registered as '{}' — Hash64 identity collision; rename the component.",
+                           "registered as '{}' — type id collision; rename the component.",
                            name, typeId, existing->second.Name);
         return 0;
     }
@@ -274,6 +261,12 @@ std::size_t ComponentRegistry::CountSupersededModuleComponents(std::string_view 
         }
     }
     return stale;
+}
+
+bool ComponentRegistry::IsOwnedByReloadableModule(ComponentTypeId typeId)
+{
+    const auto it = GetComponents().find(typeId);
+    return it != GetComponents().end() && it->second.Module.IsSet();
 }
 
 void ComponentRegistry::RecordModuleComponentDefaults(ComponentTypeId typeId, const void* defaultBytes,

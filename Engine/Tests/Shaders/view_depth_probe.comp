@@ -1,7 +1,7 @@
 #version 450
 // Test-only: GE_ViewLinearDepth (view_linear_depth.glsl) for one sector-local sample per invocation, the position
 // made relative to the pass camera's sector as GE_ClipFromSectorLocal makes vPosRel.
-// results[2i].x is the view depth through the pass camera's frame, results[2i + 1].x through world positions.
+// results[i].x is the view depth through the pass camera's frame.
 layout(local_size_x = 1) in;
 
 layout(set = 0, binding = 5) uniform CameraUBO {
@@ -35,6 +35,5 @@ void main()
     vec3 posWS;
     vec3 posRel;
     GE_ClipFromSectorLocal(s.sectorLocal.xyz, s.sector.xyz, posWS, posRel);
-    results[2u * i] = vec4(GE_ViewLinearDepth(posRel));
-    results[2u * i + 1u] = vec4((ge_view * vec4(posWS, 1.0)).z);
+    results[i] = vec4(GE_ViewLinearDepth(posRel));
 }

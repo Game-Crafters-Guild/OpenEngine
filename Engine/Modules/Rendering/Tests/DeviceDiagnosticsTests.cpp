@@ -2,13 +2,13 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -27,10 +27,13 @@
 #include "Source/Vulkan/VulkanToolingInfo.h"
 #include "Source/Vulkan/VulkanValidationLayerSettings.h"
 #include "Source/Vulkan/VulkanVuidSuppressions.h"
+#include "AllocationCountSkip.h"
+#include "LogCapture.h"
 #include "ScopedEnvVar.h"
 #include "TestUtils.h"
 
 using namespace GameEngine::Rendering;
+using GameEngine::Rendering::Tests::CreateStorageComputePipeline;
 using GameEngine::Rendering::Tests::ScopedEnvVar;
 
 TEST(DeviceDiagnostics, HdrModeParsingAndFallbacks)
@@ -457,7 +460,8 @@ TEST(DeviceDiagnostics, ReadbackAfterTheListMovedTheTextureCopiesFromTheRecorded
     auto dev = DeviceFactory::CreateDevice(dd);
     ASSERT_TRUE(dev);
     ASSERT_TRUE(dev->Initialize(dd));
-    ASSERT_TRUE(dev->GetValidationStats().Enabled);
+    if (!dev->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
     ASSERT_TRUE(dev->BeginFrame());
     dev->ResetValidationStats();
 
@@ -483,7 +487,8 @@ TEST(DeviceDiagnostics, RegionUploadAfterTheListMovedTheTextureUsesTheRecordedLa
     auto dev = DeviceFactory::CreateDevice(dd);
     ASSERT_TRUE(dev);
     ASSERT_TRUE(dev->Initialize(dd));
-    ASSERT_TRUE(dev->GetValidationStats().Enabled);
+    if (!dev->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
     ASSERT_TRUE(dev->BeginFrame());
     dev->ResetValidationStats();
 
@@ -590,31 +595,6 @@ TEST(DeviceDiagnostics, OwnershipTransferSuppression_AssertZero_SingleQueue)
 
 namespace
 {
-// Build a compute pipeline from a .comp.spv with a single set=0/binding=0
-// storage buffer — the layout both F1 test kernels share.
-PipelineHandle CreateStorageComputePipeline(IDevice& dev, const char* spvName, const char* debugName)
-{
-    std::vector<uint8_t> code = GameEngine::Rendering::Tests::ReadSpirvBytes(spvName);
-    if (code.empty())
-        return {};
-
-    DescriptorSetLayoutDesc setLayout{};
-    DescriptorBinding binding{};
-    binding.binding = 0;
-    binding.type = DescriptorType::StorageBuffer;
-    binding.count = 1;
-    binding.shaderStages = VK_SHADER_STAGE_COMPUTE_BIT;
-    setLayout.bindings.push_back(binding);
-    setLayout.debugName = debugName;
-
-    PipelineDesc pd{};
-    pd.type = PipelineType::Compute;
-    pd.computeShader = std::move(code);
-    pd.debugName = debugName;
-    pd.descriptorSetLayouts.push_back(setLayout);
-    return dev.CreatePipeline(pd);
-}
-
 DescriptorSetHandle CreateStorageDescriptor(IDevice& dev, BufferHandle buffer, size_t range, const char* debugName)
 {
     DescriptorSetLayoutDesc setLayout{};
@@ -641,7 +621,396 @@ DescriptorSetHandle CreateStorageDescriptor(IDevice& dev, BufferHandle buffer, s
     dev.UpdateDescriptorSet(handle, upd);
     return handle;
 }
+
+// Upload the bytes to one storage buffer, run one workgroup of the kernel over it, and read the
+// buffer back into the same bytes. The pipeline must create with no validation error.
+void DispatchStorageKernelOnce(IDevice& device, const char* spvName, const std::string& name, void* bytes,
+                               size_t byteCount)
+{
+    const std::string valuesName = name + ".Values";
+    BufferDesc bufferDescription{};
+    bufferDescription.size = byteCount;
+    bufferDescription.usage =
+        static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferSrc | BufferUsage::TransferDst);
+    bufferDescription.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    bufferDescription.debugName = valuesName.c_str();
+    const BufferHandle buffer = device.CreateBuffer(bufferDescription);
+    ASSERT_TRUE(buffer.IsValid());
+    device.UpdateBuffer(buffer, 0, byteCount, bytes);
+    const BufferHandle readback = device.CreateReadbackBuffer(byteCount, (name + ".Readback").c_str());
+    ASSERT_TRUE(readback.IsValid());
+
+    const PipelineHandle pipeline = CreateStorageComputePipeline(device, spvName, (name + ".Compute").c_str());
+    const auto pipelineValidation = device.GetValidationStats();
+    ASSERT_EQ(pipelineValidation.ErrorCount, 0u)
+        << (pipelineValidation.Vuids.empty() ? std::string{} : pipelineValidation.Vuids.front().FirstMessage);
+    ASSERT_TRUE(pipeline.IsValid());
+    const DescriptorSetHandle descriptor =
+        CreateStorageDescriptor(device, buffer, byteCount, (name + ".Descriptor").c_str());
+    ASSERT_TRUE(descriptor.IsValid());
+
+    auto commands = device.CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_TRUE(commands);
+    commands->Begin();
+    commands->Barrier(ResourceBarrier::CreateBufferBarrier(buffer, ResourceState::CopyDest, ResourceState::UnorderedAccess));
+    commands->SetPipeline(pipeline);
+    commands->BindDescriptorSet(0, descriptor, pipeline);
+    commands->Dispatch(1, 1, 1);
+    commands->Barrier(ResourceBarrier::CreateBufferBarrier(buffer, ResourceState::UnorderedAccess, ResourceState::CopySource));
+    commands->CopyBuffer(buffer, readback, byteCount, 0, 0);
+    commands->End();
+    std::vector<CommandList*> lists{commands.get()};
+    device.ExecuteCommandLists(lists);
+    device.WaitForIdle();
+
+    const void* mapped = device.MapBuffer(readback);
+    ASSERT_NE(mapped, nullptr);
+    std::memcpy(bytes, mapped, byteCount);
+    device.UnmapBuffer(readback);
+
+    device.DestroyDescriptorSet(descriptor);
+    device.DestroyPipeline(pipeline);
+    device.DestroyBuffer(readback);
+    device.DestroyBuffer(buffer);
+}
 } // namespace
+
+TEST(DeviceDiagnostics, ShaderInt64CapabilityMatchesPhysicalDeviceSupport)
+{
+    SetEnvHeadless();
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    auto device = DeviceFactory::CreateDevice(description);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(description));
+    auto* vulkan = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkan, nullptr);
+
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(vulkan->GetVkPhysicalDevice(), &features);
+    EXPECT_EQ(device->GetCapabilities().supportsShaderInt64, features.shaderInt64 == VK_TRUE);
+}
+
+TEST(DeviceDiagnostics, ShaderInt64PreservesSignedAndUnsignedValuesBeyond32Bits)
+{
+    SetEnvHeadless();
+    ScopedEnvVar validation("GE_VK_VALIDATION", "1");
+    ScopedEnvVar validationAssert("GE_VK_VALIDATION_ASSERT", "0");
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    description.enableDebugLayer = true;
+    auto device = DeviceFactory::CreateDevice(description);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(description));
+    auto* vulkan = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkan, nullptr);
+
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(vulkan->GetVkPhysicalDevice(), &features);
+    if (features.shaderInt64 != VK_TRUE)
+    {
+        GTEST_SKIP() << "The physical device does not support shaderInt64";
+    }
+    EXPECT_TRUE(device->GetCapabilities().supportsShaderInt64);
+    if (!device->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
+    ASSERT_TRUE(device->BeginFrame());
+    device->ResetValidationStats();
+
+    // This layout matches the four 64-bit scalars in the GLSL storage block.
+    struct ShaderValues
+    {
+        int64_t SignedInput;
+        uint64_t UnsignedInput;
+        int64_t SignedOutput;
+        uint64_t UnsignedOutput;
+    };
+    static_assert(sizeof(ShaderValues) == 4 * sizeof(uint64_t));
+    constexpr int64_t kSignedInput = -(int64_t{1} << 40) - 7;
+    constexpr uint64_t kUnsignedInput = (uint64_t{1} << 63) | (uint64_t{1} << 40) | 9;
+    ShaderValues result{kSignedInput, kUnsignedInput, 0, 0};
+    ASSERT_NO_FATAL_FAILURE(
+        DispatchStorageKernelOnce(*device, "shader_int64.comp.spv", "ShaderInt64", &result, sizeof(result)));
+    EXPECT_EQ(result.SignedInput, kSignedInput);
+    EXPECT_EQ(result.UnsignedInput, kUnsignedInput);
+    EXPECT_EQ(result.SignedOutput, kSignedInput / 3);
+    EXPECT_EQ(result.UnsignedOutput, (kUnsignedInput >> 8) + 17);
+
+    device->Present();
+    device->WaitForIdle();
+    EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+}
+
+TEST(DeviceDiagnostics, ShaderFloat64CapabilityMatchesPhysicalDeviceSupport)
+{
+    SetEnvHeadless();
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    auto device = DeviceFactory::CreateDevice(description);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(description));
+    auto* vulkan = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkan, nullptr);
+
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(vulkan->GetVkPhysicalDevice(), &features);
+    EXPECT_EQ(device->GetCapabilities().supportsShaderFloat64, features.shaderFloat64 == VK_TRUE);
+}
+
+TEST(DeviceDiagnostics, ShaderFloat64PreservesDifferencesBelowFloat32Precision)
+{
+    SetEnvHeadless();
+    ScopedEnvVar validation("GE_VK_VALIDATION", "1");
+    ScopedEnvVar validationAssert("GE_VK_VALIDATION_ASSERT", "0");
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    description.enableDebugLayer = true;
+    auto device = DeviceFactory::CreateDevice(description);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(description));
+    auto* vulkan = dynamic_cast<VulkanDevice*>(device.get());
+    ASSERT_NE(vulkan, nullptr);
+
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(vulkan->GetVkPhysicalDevice(), &features);
+    if (features.shaderFloat64 != VK_TRUE)
+    {
+        GTEST_SKIP() << "The physical device does not support shaderFloat64";
+    }
+    EXPECT_TRUE(device->GetCapabilities().supportsShaderFloat64);
+    if (!device->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
+    ASSERT_TRUE(device->BeginFrame());
+    device->ResetValidationStats();
+
+    // The GLSL storage block contains two doubles. FP32 cannot represent input + 1.
+    constexpr double kInput = 16777216.0;
+    std::array<double, 2> result{kInput, -1.0};
+    ASSERT_NO_FATAL_FAILURE(DispatchStorageKernelOnce(*device, "shader_float64.comp.spv", "ShaderFloat64",
+                                                      result.data(), sizeof(result)));
+    EXPECT_DOUBLE_EQ(result[0], kInput);
+    EXPECT_DOUBLE_EQ(result[1], 1.0);
+
+    device->Present();
+    device->WaitForIdle();
+    EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+}
+
+// A caller may destroy a pipeline while submitted work still binds it. The device must keep the
+// pipeline until that work completes; the validation layer reports a destroy of an object in use.
+TEST(DeviceDiagnostics, DestroyedPipelineOutlivesTheSubmittedWorkThatBindsIt)
+{
+    SetEnvHeadless();
+    ScopedEnvVar validation("GE_VK_VALIDATION", "1");
+    ScopedEnvVar validationAssert("GE_VK_VALIDATION_ASSERT", "0");
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    description.enableDebugLayer = true;
+    auto device = DeviceFactory::CreateDevice(description);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(description));
+    if (!device->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
+    ASSERT_TRUE(device->BeginFrame());
+    device->ResetValidationStats();
+
+    constexpr size_t kBufferBytes = 64;
+    BufferDesc bufferDescription{};
+    bufferDescription.size = kBufferBytes;
+    bufferDescription.usage = static_cast<uint32_t>(BufferUsage::Storage);
+    bufferDescription.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    bufferDescription.debugName = "DestroyedPipeline.Values";
+    const BufferHandle buffer = device->CreateBuffer(bufferDescription);
+    ASSERT_TRUE(buffer.IsValid());
+    const PipelineHandle pipeline =
+        CreateStorageComputePipeline(*device, "minimal_test.comp.spv", "DestroyedPipeline.Compute");
+    ASSERT_TRUE(pipeline.IsValid());
+    const DescriptorSetHandle descriptor =
+        CreateStorageDescriptor(*device, buffer, kBufferBytes, "DestroyedPipeline.Descriptor");
+    ASSERT_TRUE(descriptor.IsValid());
+
+    auto commands = device->CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_TRUE(commands);
+    commands->Begin();
+    commands->SetPipeline(pipeline);
+    commands->BindDescriptorSet(0, descriptor, pipeline);
+    commands->Dispatch(1, 1, 1);
+    commands->End();
+    std::vector<CommandList*> lists{commands.get()};
+    device->ExecuteCommandLists(lists);
+
+    const size_t deferredBefore = device->GetResourcePoolStats().deferredPipelines;
+    device->DestroyPipeline(pipeline);
+    EXPECT_FALSE(device->IsPipelineAlive(pipeline));
+    EXPECT_EQ(device->GetResourcePoolStats().deferredPipelines, deferredBefore + 1u);
+
+    device->Present();
+    device->WaitForIdle();
+    EXPECT_EQ(device->GetResourcePoolStats().deferredPipelines, deferredBefore);
+    const ValidationStats stats = device->GetValidationStats();
+    EXPECT_EQ(stats.ErrorCount, 0u) << (stats.Vuids.empty() ? std::string{} : stats.Vuids.front().FirstMessage);
+
+    device->DestroyDescriptorSet(descriptor);
+    device->DestroyBuffer(buffer);
+}
+
+namespace
+{
+// The refusal's line as a developer reads it, for a GPU that has shaderFloat64 under the compatibility profile
+// or for a GPU without shaderFloat64.
+std::string ExpectedFloat64Refusal(std::string_view pipelineName, std::string_view stage, bool gpuHasShaderFloat64)
+{
+    const std::string cause = gpuHasShaderFloat64
+                                  ? "the compatibility profile (GE_FORCE_COMPAT=1) switches 64-bit floats off"
+                                  : "this GPU does not support them (Vulkan feature shaderFloat64)";
+    const std::string lastResort = gpuHasShaderFloat64 ? ", or run without GE_FORCE_COMPAT" : "";
+    return "Pipeline '" + std::string(pipelineName) + "': the " + std::string(stage) + " shader uses 64-bit floats, and " + cause +
+           ". The pipeline is not created. Read device.GetCapabilities().supportsShaderFloat64 and select a version "
+           "of the shader that uses 32-bit floats" + lastResort + ".";
+}
+
+bool GpuHasShaderFloat64(IDevice& device)
+{
+    auto* vulkan = dynamic_cast<VulkanDevice*>(&device);
+    VkPhysicalDeviceFeatures features{};
+    vkGetPhysicalDeviceFeatures(vulkan->GetVkPhysicalDevice(), &features);
+    return features.shaderFloat64 == VK_TRUE;
+}
+
+// A headless Vulkan device, or null. Under GE_FORCE_COMPAT=1 it reports supportsShaderFloat64 false on every GPU.
+std::unique_ptr<IDevice> CreateHeadlessVulkanDevice()
+{
+    SetEnvHeadless();
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    auto device = DeviceFactory::CreateDevice(description);
+    if (!device || !device->Initialize(description))
+        return nullptr;
+    return device;
+}
+
+// The full-screen vertex stage and the 64-bit float fragment probe. With `givesLayouts` the description carries
+// one empty descriptor set layout; without it the device reflects the layouts from the shaders.
+PipelineDesc Float64FragmentPipelineDesc(bool givesLayouts, const char* debugName)
+{
+    PipelineDesc description{};
+    description.type = PipelineType::Graphics;
+    description.vertexShader = GameEngine::Rendering::Tests::ReadSpirvBytes("fullscreen_noinput.vert.spv");
+    description.pixelShader = GameEngine::Rendering::Tests::ReadSpirvBytes("shader_float64.frag.spv");
+    description.colorAttachmentFormats = {static_cast<uint32_t>(TextureFormat::RGBA8_UNORM)};
+    description.debugName = debugName;
+    if (givesLayouts)
+        description.descriptorSetLayouts.push_back(DescriptorSetLayoutDesc{});
+    return description;
+}
+} // namespace
+
+// Under the compatibility profile a compute shader that declares 64-bit floats is refused: no pipeline, and one
+// error line that names the pipeline, the stage, the cause and the fix.
+TEST(DeviceDiagnostics, ShaderFloat64ComputeShaderIsRefusedWithoutTheCapability)
+{
+    ScopedEnvVar forceCompat("GE_FORCE_COMPAT", "1");
+    auto device = CreateHeadlessVulkanDevice();
+    ASSERT_TRUE(device);
+    ASSERT_FALSE(device->GetCapabilities().supportsShaderFloat64);
+    const std::string expected =
+        ExpectedFloat64Refusal("ShaderFloat64.Refused", "compute", GpuHasShaderFloat64(*device));
+
+    std::vector<std::string> errors;
+    PipelineHandle pipeline;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+        pipeline = CreateStorageComputePipeline(*device, "shader_float64.comp.spv", "ShaderFloat64.Refused");
+    }
+    EXPECT_FALSE(pipeline.IsValid()) << "a 64-bit float shader must not reach a device without shaderFloat64";
+    EXPECT_EQ(errors, std::vector<std::string>{expected}) << "the refusal must be the one error line";
+    if (pipeline.IsValid())
+        device->DestroyPipeline(pipeline);
+}
+
+// A graphics pipeline whose fragment stage declares 64-bit floats is refused, both when the description gives
+// its descriptor set layouts and when the device reflects them: no pipeline without its fragment stage.
+TEST(DeviceDiagnostics, ShaderFloat64FragmentShaderIsRefusedOnBothGraphicsPaths)
+{
+    ScopedEnvVar forceCompat("GE_FORCE_COMPAT", "1");
+    auto device = CreateHeadlessVulkanDevice();
+    ASSERT_TRUE(device);
+    ASSERT_FALSE(device->GetCapabilities().supportsShaderFloat64);
+    const bool gpuHasShaderFloat64 = GpuHasShaderFloat64(*device);
+
+    for (const bool givesLayouts : {true, false})
+    {
+        const char* name = givesLayouts ? "ShaderFloat64.GivenLayouts" : "ShaderFloat64.ReflectedLayouts";
+        const PipelineDesc description = Float64FragmentPipelineDesc(givesLayouts, name);
+        ASSERT_FALSE(description.vertexShader.empty());
+        ASSERT_FALSE(description.pixelShader.empty());
+        std::vector<std::string> errors;
+        PipelineHandle pipeline;
+        {
+            GameEngine::TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+            pipeline = device->CreatePipeline(description);
+        }
+        EXPECT_FALSE(pipeline.IsValid()) << name << ": the pipeline must not be created without its fragment stage";
+        EXPECT_EQ(errors, std::vector<std::string>{ExpectedFloat64Refusal(name, "fragment", gpuHasShaderFloat64)})
+            << name << ": the refusal must be the one error line";
+        if (pipeline.IsValid())
+            device->DestroyPipeline(pipeline);
+    }
+}
+
+// A mesh pipeline whose fragment stage declares 64-bit floats is refused. The compatibility profile also clears
+// mesh shaders, so only a GPU with mesh shaders and without shaderFloat64 reaches this path.
+TEST(DeviceDiagnostics, ShaderFloat64FragmentShaderIsRefusedOnTheMeshPath)
+{
+    SetEnvHeadless();
+    DeviceDesc description{};
+    description.preferredAPI = GraphicsAPI::Vulkan;
+    auto device = DeviceFactory::CreateDevice(description);
+    ASSERT_TRUE(device);
+    ASSERT_TRUE(device->Initialize(description));
+    if (!device->GetCapabilities().supportsMeshShaders || device->GetCapabilities().supportsShaderFloat64)
+    {
+        GTEST_SKIP() << "Needs a GPU with mesh shaders and without shaderFloat64; the compatibility profile clears "
+                        "mesh shaders, so it cannot stand in";
+    }
+#if defined(RENDERING_TEST_MESH_SHADER_COMPILED)
+    PipelineDesc mesh{};
+    mesh.type = PipelineType::Mesh;
+    mesh.meshShader = GameEngine::Rendering::Tests::ReadSpirvBytes("mesh_triangle.mesh.spv");
+    mesh.pixelShader = GameEngine::Rendering::Tests::ReadSpirvBytes("shader_float64.frag.spv");
+    mesh.colorAttachmentFormats = {static_cast<uint32_t>(TextureFormat::RGBA8_UNORM)};
+    mesh.debugName = "ShaderFloat64.Mesh";
+    ASSERT_FALSE(mesh.meshShader.empty());
+    ASSERT_FALSE(mesh.pixelShader.empty());
+    std::vector<std::string> errors;
+    PipelineHandle pipeline;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+        pipeline = device->CreatePipeline(mesh);
+    }
+    EXPECT_FALSE(pipeline.IsValid()) << "the mesh pipeline must not be created without its fragment stage";
+    EXPECT_EQ(errors, std::vector<std::string>{ExpectedFloat64Refusal("ShaderFloat64.Mesh", "fragment", false)});
+    if (pipeline.IsValid())
+        device->DestroyPipeline(pipeline);
+#else
+    GTEST_SKIP() << "The build compiled no mesh sample shader (no mesh-capable GLSL compiler)";
+#endif
+}
+
+// The refusal names its cause: the compatibility profile on a GPU that has shaderFloat64, else the GPU. A
+// pipeline with no name is said to have no DebugName.
+TEST(DeviceDiagnostics, ShaderFloat64RefusalNamesTheProfileOrTheGpu)
+{
+    EXPECT_EQ(VulkanDevice::FormatShaderFloat64Refusal("Orbit", VK_SHADER_STAGE_COMPUTE_BIT, true),
+              ExpectedFloat64Refusal("Orbit", "compute", true));
+    EXPECT_EQ(VulkanDevice::FormatShaderFloat64Refusal("Orbit", VK_SHADER_STAGE_FRAGMENT_BIT, false),
+              ExpectedFloat64Refusal("Orbit", "fragment", false));
+    EXPECT_EQ(VulkanDevice::FormatShaderFloat64Refusal("", VK_SHADER_STAGE_VERTEX_BIT, false),
+              "A pipeline with no DebugName: the vertex shader uses 64-bit floats, and this GPU does not support them "
+              "(Vulkan feature shaderFloat64). The pipeline is not created. Read "
+              "device.GetCapabilities().supportsShaderFloat64 and select a version of the shader that uses 32-bit "
+              "floats.");
+}
 
 // F1: DispatchIndirect consumes GPU-written workgroup counts.
 // Kernel A writes {2,1,1} into an args buffer; a buffer barrier transitions it
@@ -874,25 +1243,23 @@ TEST(ValidationStats, ResetClearsCountsButKeepsFrameSerial)
 // (duplicate_message_limit=0) so the store sees every message; log volume for a
 // VUID that fires per-draw is therefore bounded by this policy alone, and the
 // debug-utils messenger is the only sink that applies it.
-TEST(ValidationLogPolicy, RepeatingVuidLogsOnceThenOncePerStrideWhileCountsStayExact)
+TEST(ValidationLogPolicy, RepeatingVuidCostsOneLinePerPowerOfTenWhileCountsStayExact)
 {
     ValidationStatsStore store;
-    // The ShaderOutputNotConsumed volume measured on 2026-07-23: a class that
-    // consumed a 10k duplicate cap in every descriptor config.
-    constexpr uint64_t kMessages = 10000;
+    // A per-draw warning in a two-minute session: hundreds of thousands of repeats.
+    constexpr uint64_t kMessages = 1000000;
 
     uint64_t logged = 0;
     for (uint64_t i = 0; i < kMessages; ++i)
     {
         ValidationMessageInfo m{};
-        m.Vuid = "WARNING-Shader-OutputNotConsumed";
-        m.Message = "vertex shader writes to output location 0.0 which is not consumed by fragment shader";
+        m.Vuid = "Undefined-Value-ShaderOutputNotConsumed-DynamicRendering";
+        m.Message = "fragment shader writes to output Location 1 but there is no pColorAttachments[1]";
         if (ShouldLogValidationOccurrence(store.Record(m)))
             ++logged;
     }
 
-    EXPECT_EQ(logged, 1 + kMessages / kValidationLogRepeatStride);
-    EXPECT_EQ(logged, 101u) << "10k repeats must cost ~100 log lines, not 10k";
+    EXPECT_EQ(logged, 7u) << "the first message, then one line at 10, 100, ... 1,000,000 repeats";
 
     const ValidationStats stats = store.Snapshot(true);
     ASSERT_EQ(stats.Vuids.size(), 1u);
@@ -900,7 +1267,7 @@ TEST(ValidationLogPolicy, RepeatingVuidLogsOnceThenOncePerStrideWhileCountsStayE
     EXPECT_EQ(stats.WarningCount, kMessages);
 }
 
-TEST(ValidationLogPolicy, FirstOccurrenceAlwaysLogsAndOnlyStrideMultiplesRepeat)
+TEST(ValidationLogPolicy, FirstOccurrenceAlwaysLogsAndOnlyPowersOfTenRepeat)
 {
     auto shouldLog = [](bool firstOccurrence, uint64_t count) {
         ValidationRecordOutcome outcome{};
@@ -911,13 +1278,16 @@ TEST(ValidationLogPolicy, FirstOccurrenceAlwaysLogsAndOnlyStrideMultiplesRepeat)
 
     EXPECT_TRUE(shouldLog(true, 1));
     EXPECT_FALSE(shouldLog(false, 2));
-    EXPECT_FALSE(shouldLog(false, kValidationLogRepeatStride - 1));
-    EXPECT_TRUE(shouldLog(false, kValidationLogRepeatStride));
-    EXPECT_FALSE(shouldLog(false, kValidationLogRepeatStride + 1));
-    EXPECT_TRUE(shouldLog(false, kValidationLogRepeatStride * 2));
+    EXPECT_FALSE(shouldLog(false, 9));
+    EXPECT_TRUE(shouldLog(false, 10));
+    EXPECT_FALSE(shouldLog(false, 20));
+    EXPECT_TRUE(shouldLog(false, 100));
+    EXPECT_FALSE(shouldLog(false, 200));
+    EXPECT_FALSE(shouldLog(false, 1010));
+    EXPECT_TRUE(shouldLog(false, 10000000000000000000ull));
 }
 
-TEST(ValidationLogPolicy, OverflowOrdinalsAreThinnedOnTheSameStride)
+TEST(ValidationLogPolicy, OverflowOrdinalsAreThinnedOnTheSameRule)
 {
     // Past the distinct-VUID cap the ordinal is the overflow total, not a per-VUID
     // count, but it must be thinned the same way — overflow is exactly the case
@@ -925,9 +1295,9 @@ TEST(ValidationLogPolicy, OverflowOrdinalsAreThinnedOnTheSameStride)
     ValidationRecordOutcome outcome{};
     outcome.Overflowed = true;
 
-    outcome.Count = kValidationLogRepeatStride;
+    outcome.Count = 1000;
     EXPECT_TRUE(ShouldLogValidationOccurrence(outcome));
-    outcome.Count = kValidationLogRepeatStride + 1;
+    outcome.Count = 1100;
     EXPECT_FALSE(ShouldLogValidationOccurrence(outcome));
 }
 
@@ -1027,6 +1397,91 @@ TEST(DeviceDiagnostics, InducedValidationErrorIsCapturedWithObjectName)
     dev->Present();
 }
 
+// A set from the descriptor pools carries the name its caller gave, so a validation message names the set.
+// The write gives the layout's one binding a descriptor type that does not match it; the layer reports it
+// against the set and survives it.
+TEST(DeviceDiagnostics, PoolPathDescriptorSetCarriesItsDebugName)
+{
+    SetEnvHeadless();
+    DeviceDesc deviceDesc{};
+    deviceDesc.preferredAPI = GraphicsAPI::Vulkan;
+    deviceDesc.enableDynamicRendering = true;
+    deviceDesc.enableDebugLayer = true;
+    deviceDesc.descriptorBuffers = DescriptorBufferMode::Disabled;
+    auto dev = DeviceFactory::CreateDevice(deviceDesc);
+    ASSERT_TRUE(dev);
+    ASSERT_TRUE(dev->Initialize(deviceDesc));
+    if (!dev->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
+    ASSERT_FALSE(dev->IsDescriptorBufferEnabled()) << "DescriptorBufferMode::Disabled must select the pool path";
+    auto* vulkanDevice = dynamic_cast<VulkanDevice*>(dev.get());
+    ASSERT_NE(vulkanDevice, nullptr);
+    ASSERT_TRUE(dev->BeginFrame());
+
+    constexpr size_t kUniformBufferBytes = 256;
+    BufferDesc bufferDesc{};
+    bufferDesc.size = kUniformBufferBytes;
+    bufferDesc.usage = static_cast<uint32_t>(BufferUsage::Uniform);
+    bufferDesc.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    bufferDesc.debugName = "PoolSetName.Ubo";
+    BufferHandle uniformBuffer = dev->CreateBuffer(bufferDesc);
+    ASSERT_TRUE(uniformBuffer.IsValid());
+
+    // The layout holds one uniform-buffer binding; the write names it as a storage buffer.
+    constexpr uint32_t kUniformBinding = 0;
+    DescriptorSetLayoutDesc layout{};
+    DescriptorBinding binding{};
+    binding.binding = kUniformBinding;
+    binding.type = DescriptorType::UniformBuffer;
+    binding.count = 1;
+    binding.shaderStages = kShaderStageCompute;
+    layout.bindings.push_back(binding);
+
+    for (const bool transient : {false, true})
+    {
+        const char* name = transient ? "PoolSetName.Transient" : "PoolSetName.Persistent";
+        DescriptorSetDesc setDesc{};
+        setDesc.layout = layout;
+        setDesc.debugName = name;
+        setDesc.transient = transient;
+        const DescriptorSetHandle set = dev->CreateDescriptorSet(setDesc);
+        ASSERT_TRUE(set.IsValid());
+        ASSERT_FALSE(VulkanDevice::IsDescriptorBufferHandle(set));
+
+        dev->ResetValidationStats();
+        VkDescriptorBufferInfo bufferInfo{GetVulkanBuffer(uniformBuffer)->buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = reinterpret_cast<VkDescriptorSet>(set.id);
+        write.dstBinding = kUniformBinding;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &bufferInfo;
+        vkUpdateDescriptorSets(vulkanDevice->GetVkDevice(), 1, &write, 0, nullptr);
+
+        const auto stats = dev->GetValidationStats();
+        bool sawTypeVuid = false;
+        bool sawSetName = false;
+        for (const auto& entry : stats.Vuids)
+        {
+            if (entry.Vuid != "VUID-VkWriteDescriptorSet-descriptorType-00319")
+                continue;
+            sawTypeVuid = true;
+            if (entry.FirstMessage.find(name) != std::string::npos || entry.FirstObjects.find(name) != std::string::npos)
+                sawSetName = true;
+        }
+        EXPECT_TRUE(sawTypeVuid) << "expected VUID-VkWriteDescriptorSet-descriptorType-00319 for " << name;
+        EXPECT_TRUE(sawSetName) << "the descriptorType message does not name the set " << name;
+
+        if (!transient)
+            dev->DestroyDescriptorSet(set);
+    }
+
+    dev->ResetValidationStats();
+    dev->DestroyBuffer(uniformBuffer);
+    dev->Present();
+}
+
 // --- Shared VkInstance compatibility -----------------------------------------
 // Instance-level configuration is settled by whichever device creates the
 // process's VkInstance, and a device that shares one inherits that configuration
@@ -1050,17 +1505,11 @@ static std::unique_ptr<IDevice> MakeSharedInstanceProbeDevice(const char* appNam
     return dev;
 }
 
-// Whether a deliberately invalid copy (region larger than both buffers) comes
-// back out of the process-wide store the debug messenger records into. Layer,
-// messenger and callback all have to be live for that, which makes it the
-// strongest observable the API offers for "this device is actually validating" —
-// stronger than reading the debug flag back, which says only what was requested.
-static bool ValidationErrorReachesTheStore(IDevice& dev)
+// Records a copy whose region is larger than both buffers: a record-time error of
+// vkCmdCopyBuffer on a validating device. Call it inside a frame. Returns false
+// when the device could not record the copy.
+static bool RecordOversizedCopy(IDevice& dev)
 {
-    if (!dev.BeginFrame())
-        return false;
-    dev.ResetValidationStats(); // exclude startup noise from the observation window
-
     constexpr size_t kProbeBufferSize = 16;
     constexpr uint64_t kOversizedCopy = 1024; // > kProbeBufferSize: record-time VUID
     BufferDesc bdesc{};
@@ -1072,7 +1521,7 @@ static bool ValidationErrorReachesTheStore(IDevice& dev)
     bdesc.debugName = "SharedInstance.ProbeDst";
     BufferHandle dst = dev.CreateBuffer(bdesc);
 
-    bool sawCopyVuid = false;
+    bool recorded = false;
     std::unique_ptr<CommandList> cl;
     if (src.IsValid() && dst.IsValid())
     {
@@ -1084,11 +1533,7 @@ static bool ValidationErrorReachesTheStore(IDevice& dev)
             // needed — and submitting an invalid copy risks device-lost.
             cl->CopyBuffer(src, dst, kOversizedCopy, 0, 0);
             cl->End();
-            for (const auto& v : dev.GetValidationStats().Vuids)
-            {
-                if (v.Vuid.find("vkCmdCopyBuffer") != std::string::npos)
-                    sawCopyVuid = true;
-            }
+            recorded = true;
         }
     }
 
@@ -1096,6 +1541,29 @@ static bool ValidationErrorReachesTheStore(IDevice& dev)
         dev.DestroyBuffer(src);
     if (dst.IsValid())
         dev.DestroyBuffer(dst);
+    return recorded;
+}
+
+// Whether the device's validation counts hold the vkCmdCopyBuffer VUID.
+static bool CopyVuidCounted(IDevice& dev)
+{
+    for (const auto& v : dev.GetValidationStats().Vuids)
+    {
+        if (v.Vuid.find("vkCmdCopyBuffer") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+// Whether a deliberately invalid copy comes back out of the device's own validation counts.
+// Layer, messenger and callback all have to be live for that: the strongest observable of
+// "this device is validating", stronger than the debug flag, which says only what was requested.
+static bool ValidationErrorReachesTheStore(IDevice& dev)
+{
+    if (!dev.BeginFrame())
+        return false;
+    dev.ResetValidationStats(); // exclude startup noise from the observation window
+    const bool sawCopyVuid = RecordOversizedCopy(dev) && CopyVuidCounted(dev);
     dev.ResetValidationStats();
     dev.Present();
     return sawCopyVuid;
@@ -1118,11 +1586,7 @@ TEST(SharedVulkanInstance, KeyDistinguishesEveryInstanceLevelConfiguration)
     EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.ApplicationName = "Other"; }));
     EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.ApplicationVersion = 2; }));
     EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.DebugLayer = true; }));
-    EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.VerboseMessenger = true; }));
     EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.SurfaceExtensions = true; }));
-    EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.SyncValidation = true; }));
-    EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.GpuAssistedValidation = true; }));
-    EXPECT_TRUE(differsFromBase([](SharedInstanceKey& k) { k.GpuAvShaderInstrumentation = true; }));
 }
 
 // The registry compares keys and reference-counts handles; it never calls Vulkan.
@@ -1272,36 +1736,133 @@ TEST(SharedVulkanInstance, ADebugRequestingDeviceArrivingSecondStillValidates)
               static_cast<VulkanDevice*>(validating.get())->GetVkInstance())
         << "a debug-layer request cannot be satisfied on a non-debug instance, so the two must not "
            "share one";
-    EXPECT_TRUE(ValidationErrorReachesTheStore(*validating))
+    ASSERT_TRUE(validating->BeginFrame());
+    validating->ResetValidationStats();
+    ASSERT_TRUE(RecordOversizedCopy(*validating));
+    EXPECT_TRUE(CopyVuidCounted(*validating))
         << "the device that asked for the debug layer is not validating — arriving second must not "
            "cost it the validation layer and the debug messenger";
+    EXPECT_EQ(plain->GetValidationStats().ErrorCount, 0u)
+        << "a device without the layer has no messenger, so another device's error must not reach its counts";
+    validating->Present();
 }
 
-TEST(SharedVulkanInstance, AVerboseRequestingDeviceDoesNotInheritATerseMessenger)
+// A validating device counts only the messages of its own instance.
+// A second validating device raises an error inside the first device's window;
+// the first device's counts stay empty and the second device's counts hold it.
+TEST(SharedVulkanInstance, TwoValidatingDevicesCountOnlyTheirOwnMessages)
 {
-    // Both arms pin GE_VK_VALIDATION_VERBOSE rather than inheriting whatever the
-    // shell had: with it already set, the two requests would be identical and the
-    // assertion below would report a difference the test never created.
-    std::unique_ptr<IDevice> terse;
     {
-        ScopedEnvVar terseArm("GE_VK_VALIDATION_VERBOSE", "0");
-        terse = MakeSharedInstanceProbeDevice("SharedInstanceVerbose", /*debugLayer=*/true);
+        auto control = MakeSharedInstanceProbeDevice("SharedInstanceControl", /*debugLayer=*/true);
+        if (!control)
+            GTEST_SKIP() << "no Vulkan device";
+        if (!ValidationErrorReachesTheStore(*control))
+            GTEST_SKIP() << "validation layer not available on this machine";
     }
-    if (!terse)
+
+    auto first = MakeSharedInstanceProbeDevice("SharedInstanceCounts", /*debugLayer=*/true);
+    ASSERT_TRUE(first) << "no Vulkan device";
+    auto second = MakeSharedInstanceProbeDevice("SharedInstanceCounts", /*debugLayer=*/true);
+    ASSERT_TRUE(second) << "a second validating device must initialize alongside the first";
+
+    ASSERT_TRUE(first->BeginFrame());
+    first->ResetValidationStats();
+    ASSERT_TRUE(second->BeginFrame());
+    second->ResetValidationStats();
+    ASSERT_TRUE(RecordOversizedCopy(*second));
+
+    EXPECT_TRUE(CopyVuidCounted(*second)) << "the device that recorded the invalid copy must count it";
+    EXPECT_FALSE(CopyVuidCounted(*first))
+        << "a message of another device's instance reached this device's validation counts";
+    second->Present();
+    first->Present();
+}
+
+// A reset clears only the counts of the device it is called on.
+// The first device records an error; the second device resets its own counts;
+// the first device's counts still hold the error.
+TEST(SharedVulkanInstance, AResetOnOneDeviceKeepsTheOtherDevicesCount)
+{
+    {
+        auto control = MakeSharedInstanceProbeDevice("SharedInstanceControl", /*debugLayer=*/true);
+        if (!control)
+            GTEST_SKIP() << "no Vulkan device";
+        if (!ValidationErrorReachesTheStore(*control))
+            GTEST_SKIP() << "validation layer not available on this machine";
+    }
+
+    auto first = MakeSharedInstanceProbeDevice("SharedInstanceReset", /*debugLayer=*/true);
+    ASSERT_TRUE(first) << "no Vulkan device";
+    auto second = MakeSharedInstanceProbeDevice("SharedInstanceReset", /*debugLayer=*/true);
+    ASSERT_TRUE(second) << "a second validating device must initialize alongside the first";
+
+    ASSERT_TRUE(first->BeginFrame());
+    first->ResetValidationStats();
+    ASSERT_TRUE(RecordOversizedCopy(*first));
+    ASSERT_TRUE(CopyVuidCounted(*first)) << "the device that recorded the invalid copy must count it";
+
+    second->ResetValidationStats();
+    EXPECT_TRUE(CopyVuidCounted(*first))
+        << "a reset on another device cleared this device's validation counts: a false clean window";
+    first->Present();
+}
+
+// Two validating devices with equal keys do not share one VkInstance.
+// The messenger and its counts belong to the instance, so a shared instance would
+// mix the two devices' messages. Holds whether or not the layer is installed.
+TEST(SharedVulkanInstance, TwoSameKeyValidatingDevicesGetTheirOwnInstances)
+{
+    auto first = MakeSharedInstanceProbeDevice("SharedInstanceOwn", /*debugLayer=*/true);
+    if (!first)
         GTEST_SKIP() << "no Vulkan device";
+    auto second = MakeSharedInstanceProbeDevice("SharedInstanceOwn", /*debugLayer=*/true);
+    ASSERT_TRUE(second) << "a second validating device must initialize alongside the first";
 
-    ScopedEnvVar verboseArm("GE_VK_VALIDATION_VERBOSE", "1");
-    auto verbose = MakeSharedInstanceProbeDevice("SharedInstanceVerbose", /*debugLayer=*/true);
-    ASSERT_TRUE(verbose) << "a verbose-requesting device must initialize alongside a terse one";
+    EXPECT_NE(static_cast<VulkanDevice*>(first.get())->GetVkInstance(),
+              static_cast<VulkanDevice*>(second.get())->GetVkInstance())
+        << "a validating device adopted another device's instance, so its messenger counts both";
+}
 
-    // The severity mask is fixed when the messenger is created and no API reads it
-    // back, so the observable is which instance the second device landed on: its own
-    // instance carries its own messenger, built from its own mask. This holds whether
-    // or not the validation layer is installed, because the key states the request.
-    EXPECT_NE(static_cast<VulkanDevice*>(terse.get())->GetVkInstance(),
-              static_cast<VulkanDevice*>(verbose.get())->GetVkInstance())
-        << "GE_VK_VALIDATION_VERBOSE reaches only the messenger created with the instance, so a "
-           "verbose request cannot be satisfied by inheriting a terse one";
+// An in-place rebuild keeps the instance and its messenger, so the rebuilt device
+// still counts the messages of its instance.
+TEST(SharedVulkanInstance, AValidatingDeviceRebuiltInPlaceStillCountsItsMessages)
+{
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
+    SetEnvHeadless();
+    DeviceDesc dd{};
+    dd.preferredAPI = GraphicsAPI::Vulkan;
+    dd.enableDynamicRendering = true;
+    dd.enableSwapchain = false;
+    dd.enableDebugLayer = true;
+    dd.allowFaultInjectionFromEnvironment = true;
+    dd.applicationName = "SharedInstanceRebuild";
+    auto device = DeviceFactory::CreateDevice(dd);
+    if (!device || !device->Initialize(dd))
+        GTEST_SKIP() << "no Vulkan device";
+    if (!ValidationErrorReachesTheStore(*device))
+        GTEST_SKIP() << "validation layer not available on this machine";
+
+    for (int frame = 0; frame < 16 && device->GetDeviceRebuildGeneration() == 0u; ++frame)
+    {
+        device->TickDeviceRecovery();
+        if (!device->BeginFrame())
+            continue;
+        auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_TRUE(cl);
+        cl->Begin();
+        cl->End();
+        std::vector<CommandList*> lists{cl.get()};
+        device->ExecuteCommandLists(lists);
+        device->Present();
+    }
+    ASSERT_NE(device->GetDeviceRebuildGeneration(), 0u) << "the injected loss should rebuild the device in place";
+    // A rebuilt device takes no frame until its users re-provision. The test has none.
+    device->NotifyReprovisionComplete();
+    ASSERT_EQ(device->GetDeviceHealth(), DeviceHealth::Healthy);
+
+    EXPECT_TRUE(device->GetValidationStats().Enabled);
+    EXPECT_TRUE(ValidationErrorReachesTheStore(*device))
+        << "the rebuilt device no longer counts the messages of its instance";
 }
 
 // --- GPU device-loss breadcrumbs (VK_NV_device_diagnostic_checkpoints) --------
@@ -1688,10 +2249,9 @@ TEST(GpuCheckpoints, RuntimeSupportMatchesPhysicalDeviceAdvertisement)
         }
     }
 
-    // Printed so the probe result is visible in the run log on any machine.
-    std::cout << "[ probe    ] VK_NV_device_diagnostic_checkpoints advertised="
-              << (advertised ? "yes" : "no")
-              << " available=" << (vk->GpuCheckpointsAvailable() ? "yes" : "no") << std::endl;
+    // Recorded in the test XML so the probe result is visible on any machine.
+    RecordProperty("checkpointsAdvertised", advertised ? 1 : 0);
+    RecordProperty("checkpointsAvailable", vk->GpuCheckpointsAvailable() ? 1 : 0);
     EXPECT_EQ(vk->GpuCheckpointsAvailable(), advertised)
         << "the device must enable and resolve the extension exactly when the "
            "physical device advertises it. Advertised-but-unavailable also means "
@@ -1708,8 +2268,8 @@ TEST(GpuCheckpoints, RuntimeSupportMatchesPhysicalDeviceAdvertisement)
 // Device-gated: which queue families can actually report checkpoints. The
 // extension being present says nothing about per-family support, and a family
 // reporting no stages is blind — an empty checkpoint result from one of its queues
-// is an instrument limit, not a finding. Printed so the answer is in the run log on
-// whatever adapter this executes on.
+// is an instrument limit, not a finding. Recorded in the test XML so the answer is
+// there on whatever adapter this executes on.
 TEST(GpuCheckpoints, PerQueueFamilyCheckpointSupportIsProbedAndReported)
 {
     SetEnvHeadless();
@@ -1726,12 +2286,12 @@ TEST(GpuCheckpoints, PerQueueFamilyCheckpointSupportIsProbedAndReported)
     const uint32_t computeFamily = vk->GetComputeQueueFamilyIndex();
     const uint32_t transferFamily = vk->GetTransferQueueFamilyIndex();
 
-    std::cout << "[ probe    ] checkpoint stage masks: graphics(family " << graphicsFamily << ")=0x"
-              << std::hex << vk->CheckpointStagesForFamily(graphicsFamily) << ", compute(family "
-              << std::dec << computeFamily << ")=0x" << std::hex
-              << vk->CheckpointStagesForFamily(computeFamily) << ", transfer(family " << std::dec
-              << transferFamily << ")=0x" << std::hex << vk->CheckpointStagesForFamily(transferFamily)
-              << std::dec << std::endl;
+    RecordProperty("graphicsFamily", static_cast<int>(graphicsFamily));
+    RecordProperty("graphicsCheckpointStages", static_cast<int>(vk->CheckpointStagesForFamily(graphicsFamily)));
+    RecordProperty("computeFamily", static_cast<int>(computeFamily));
+    RecordProperty("computeCheckpointStages", static_cast<int>(vk->CheckpointStagesForFamily(computeFamily)));
+    RecordProperty("transferFamily", static_cast<int>(transferFamily));
+    RecordProperty("transferCheckpointStages", static_cast<int>(vk->CheckpointStagesForFamily(transferFamily)));
 
     if (!vk->GpuCheckpointsAvailable())
     {
@@ -2641,11 +3201,11 @@ TEST(DebugUtilsLabels, ResolveWithoutTheValidationLayerAndAllOrNone)
     }
 
     const DebugUtilsLabelFns& fns = vk->GetDebugUtilsLabelFns();
-    // Same probe line as the DeviceFault sibling: a green run must say which arm
+    // Same probe properties as the DeviceFault sibling: a green run must say which arm
     // executed, or a vacuous pass on a debug_utils-less machine is
     // indistinguishable from the meaningful one.
-    std::cout << "[ probe ] VK_EXT_debug_utils advertised=" << (advertised ? "true" : "false")
-              << " labelsAvailable=" << (fns.Available() ? "true" : "false") << "\n";
+    RecordProperty("debugUtilsAdvertised", advertised ? 1 : 0);
+    RecordProperty("labelsAvailable", fns.Available() ? 1 : 0);
     EXPECT_EQ(fns.Available(), advertised)
         << "labels must follow the loader's advertisement, not the validation layer";
 
@@ -2713,13 +3273,12 @@ TEST(DeviceFault, RuntimeSupportMatchesPhysicalDeviceAdvertisement)
     vkGetPhysicalDeviceFeatures2(vk->GetVkPhysicalDevice(), &query);
     const bool featureSupported = faultFeatures.deviceFault == VK_TRUE;
 
-    // Printed so the probe result is visible in the run log on any machine.
-    std::cout << "[ probe    ] VK_EXT_device_fault advertised=" << (advertised ? "yes" : "no")
-              << " deviceFaultFeature=" << (featureSupported ? "yes" : "no")
-              << " armed=" << (vk->DeviceFaultReportingAvailable() ? "yes" : "no") << std::endl;
-    std::cout << "[ probe    ] VK_AMD_buffer_marker advertised="
-              << (bufferMarkerAdvertised ? "yes" : "no")
-              << " (crash-diagnostic-layer per-command granularity)" << std::endl;
+    // Recorded in the test XML so the probe result is visible on any machine.
+    RecordProperty("deviceFaultAdvertised", advertised ? 1 : 0);
+    RecordProperty("deviceFaultFeature", featureSupported ? 1 : 0);
+    RecordProperty("deviceFaultArmed", vk->DeviceFaultReportingAvailable() ? 1 : 0);
+    // VK_AMD_buffer_marker gives the crash-diagnostic layer per-command granularity.
+    RecordProperty("bufferMarkerAdvertised", bufferMarkerAdvertised ? 1 : 0);
     EXPECT_EQ(vk->DeviceFaultReportingAvailable(), advertised && featureSupported)
         << "the device must enable and resolve VK_EXT_device_fault exactly when the physical "
            "device advertises the extension AND its deviceFault feature";
@@ -2779,6 +3338,35 @@ TEST(AttachedTools, PurposeFlagsDecodeIndividuallyAndInCombination)
     // Order follows the bit order, not the order the caller happened to OR them.
     EXPECT_EQ(DescribeToolPurposes(VK_TOOL_PURPOSE_TRACING_BIT | VK_TOOL_PURPOSE_VALIDATION_BIT),
               "VALIDATION|TRACING");
+}
+
+// The count tests' skip rule: the engine's request for the layer, or an attached tool with the
+// validation purpose, shows a layer; a capture tool alone does not.
+TEST(AttachedTools, ValidationLayerInToolingReportReadsTheRequestOrAValidationTool)
+{
+    using GameEngine::Rendering::Testing::ValidationLayerInToolingReport;
+
+    GpuToolingReport nothing;
+    nothing.ToolingQueryAvailable = true;
+    EXPECT_FALSE(ValidationLayerInToolingReport(nothing));
+
+    AttachedGraphicsTool layer;
+    layer.Name        = "Khronos Validation Layer";
+    layer.PurposeBits = AttachedGraphicsTool::kValidationPurposeBit | VK_TOOL_PURPOSE_DEBUG_REPORTING_BIT_EXT;
+    GpuToolingReport forced = nothing;
+    forced.AttachedTools.push_back(layer);
+    EXPECT_TRUE(ValidationLayerInToolingReport(forced));
+
+    GpuToolingReport asked;
+    asked.ValidationLayerEnabled = true;
+    EXPECT_TRUE(ValidationLayerInToolingReport(asked));
+
+    AttachedGraphicsTool capture;
+    capture.Name        = "RenderDoc";
+    capture.PurposeBits = VK_TOOL_PURPOSE_TRACING_BIT | VK_TOOL_PURPOSE_DEBUG_MARKERS_BIT_EXT;
+    GpuToolingReport captured = nothing;
+    captured.AttachedTools.push_back(capture);
+    EXPECT_FALSE(ValidationLayerInToolingReport(captured));
 }
 
 // A tool built against a newer SDK than this one must not silently lose the bit
@@ -2913,9 +3501,9 @@ TEST(AttachedTools, RuntimeQueryReportsAvailabilityConsistentlyWithItsResults)
     const std::vector<AttachedGraphicsTool> tools =
         QueryAttachedTools(vk->GetVkInstance(), vk->GetVkPhysicalDevice(), instanceApiVersion, queryAvailable);
 
-    // Printed so the run log shows what this machine actually reported.
-    std::cout << "[ probe    ] tooling query available=" << (queryAvailable ? "yes" : "no")
-              << " tools=" << FormatAttachedTools(tools, queryAvailable) << std::endl;
+    // Recorded in the test XML so it shows what this machine actually reported.
+    RecordProperty("toolingQueryAvailable", queryAvailable ? 1 : 0);
+    RecordProperty("attachedTools", std::string(FormatAttachedTools(tools, queryAvailable)));
 
     // An unavailable query may never carry results: that pairing would mean the
     // list came from somewhere other than the runtime.
@@ -2946,8 +3534,8 @@ TEST(AttachedTools, RuntimeQueryReportsAvailabilityConsistentlyWithItsResults)
     // check is what makes that claim: the classification EQ alone is satisfied
     // by the all-defaults state (0 -> Unknown).
     const RenderingDeviceCapabilities& caps = vk->GetCapabilities();
-    std::cout << "[ probe    ] vendor=" << GpuVendorName(caps.vendor) << " vendorId=0x" << std::hex
-              << caps.vendorId << std::dec << std::endl;
+    RecordProperty("vendor", std::string(GpuVendorName(caps.vendor)));
+    RecordProperty("vendorId", static_cast<int>(caps.vendorId));
     EXPECT_NE(caps.vendorId, 0u);
     EXPECT_EQ(caps.vendor, ClassifyGpuVendor(caps.vendorId));
 
@@ -2970,7 +3558,8 @@ TEST(BufferDeviceAddress, AddresslessBufferReturnsZeroWithoutValidationErrors)
     auto dev = DeviceFactory::CreateDevice(dd);
     ASSERT_TRUE(dev);
     ASSERT_TRUE(dev->Initialize(dd));
-    ASSERT_TRUE(dev->GetValidationStats().Enabled);
+    if (!dev->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
     if (!dev->GetCapabilities().supportsBufferDeviceAddress)
         GTEST_SKIP() << "buffer-device-address feature unavailable";
     ASSERT_FALSE(dev->IsDescriptorBufferEnabled());
@@ -3007,7 +3596,8 @@ TEST(BufferDeviceAddress, DescriptorBuffersPreserveImplicitAddressability)
     auto dev = DeviceFactory::CreateDevice(dd);
     ASSERT_TRUE(dev);
     ASSERT_TRUE(dev->Initialize(dd));
-    ASSERT_TRUE(dev->GetValidationStats().Enabled);
+    if (!dev->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
     if (!dev->IsDescriptorBufferEnabled())
         GTEST_SKIP() << "descriptor-buffer extension unavailable";
     BufferDesc desc{};
@@ -3034,7 +3624,8 @@ TEST(BufferDeviceAddress, ForcedCompatibilityHandlesAddresslessInstances)
     auto dev = DeviceFactory::CreateDevice(dd);
     ASSERT_TRUE(dev);
     ASSERT_TRUE(dev->Initialize(dd));
-    ASSERT_TRUE(dev->GetValidationStats().Enabled);
+    if (!dev->GetValidationStats().Enabled)
+        GTEST_SKIP() << "Validation layer not available on this machine";
     ASSERT_FALSE(dev->GetCapabilities().supportsBufferDeviceAddress);
     ASSERT_FALSE(dev->IsDescriptorBufferEnabled());
     BufferDesc desc{};
@@ -3174,4 +3765,150 @@ TEST(DeviceDiagnostics, ADepthStencilTextureOwnsADedicatedAllocation)
     EXPECT_EQ(info.dedicatedMemory, VK_TRUE) << "a depth-stencil image was placed in a shared memory block";
 
     dev->DestroyTexture(depth);
+}
+
+// The shared search adds the quad's results after a loop whose trip count differs per lane. Only maximal
+// reconvergence makes the lanes that entered the loop together run together again after it.
+TEST(DeviceDiagnostics, FragmentQuadOperationsNeedMaximalReconvergence)
+{
+    VkPhysicalDeviceSubgroupProperties subgroup{};
+    subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    subgroup.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+    subgroup.supportedOperations =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+    EXPECT_TRUE(VulkanDevice::SupportsFragmentQuadOperations(VK_API_VERSION_1_1, subgroup, true));
+    EXPECT_FALSE(VulkanDevice::SupportsFragmentQuadOperations(VK_API_VERSION_1_1, subgroup, false));
+    EXPECT_FALSE(VulkanDevice::SupportsFragmentQuadOperations(VK_API_VERSION_1_0, subgroup, true));
+    subgroup.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
+    EXPECT_FALSE(VulkanDevice::SupportsFragmentQuadOperations(VK_API_VERSION_1_1, subgroup, true));
+}
+
+// A pixel quad shares the soft shadow search where this is true: the device's subgroup properties list the fragment
+// stage and the basic, ballot and quad operations that the shared search uses, and the device reports maximal
+// reconvergence, which device creation then enables.
+TEST(DeviceDiagnostics, FragmentQuadOperationsAreWhatTheSubgroupPropertiesReport)
+{
+    SetEnvHeadless();
+    DeviceDesc dd{}; dd.preferredAPI = GraphicsAPI::Vulkan; dd.enableDynamicRendering = true;
+    auto dev = DeviceFactory::CreateDevice(dd);
+    ASSERT_TRUE(dev);
+    ASSERT_TRUE(dev->Initialize(dd));
+    auto* vulkan = dynamic_cast<GameEngine::Rendering::VulkanDevice*>(dev.get());
+    ASSERT_NE(vulkan, nullptr);
+
+    VkPhysicalDeviceSubgroupProperties subgroup{};
+    subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &subgroup;
+    vkGetPhysicalDeviceProperties2(vulkan->GetVkPhysicalDevice(), &properties);
+    uint32_t extensionCount = 0;
+    vkEnumerateDeviceExtensionProperties(vulkan->GetVkPhysicalDevice(), nullptr, &extensionCount, nullptr);
+    std::vector<VkExtensionProperties> extensions(extensionCount);
+    vkEnumerateDeviceExtensionProperties(vulkan->GetVkPhysicalDevice(), nullptr, &extensionCount, extensions.data());
+    const bool extensionReported =
+        std::any_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties& e) {
+            return std::strcmp(e.extensionName, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME) == 0;
+        });
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximalReconvergence{};
+    maximalReconvergence.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+    VkPhysicalDeviceFeatures2 features{};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &maximalReconvergence;
+    if (extensionReported)
+        vkGetPhysicalDeviceFeatures2(vulkan->GetVkPhysicalDevice(), &features);
+    const bool reconvergenceReported = maximalReconvergence.shaderMaximalReconvergence == VK_TRUE;
+    RecordProperty("subgroupSize", static_cast<int>(subgroup.subgroupSize));
+    RecordProperty("supportedStages", static_cast<int>(subgroup.supportedStages));
+    RecordProperty("supportedOperations", static_cast<int>(subgroup.supportedOperations));
+    RecordProperty("shaderMaximalReconvergence", reconvergenceReported ? 1 : 0);
+    EXPECT_EQ(dev->GetCapabilities().supportsFragmentQuadOperations,
+              VulkanDevice::SupportsFragmentQuadOperations(properties.properties.apiVersion, subgroup,
+                                                           reconvergenceReported));
+    dev->WaitForIdle();
+    dev->Shutdown();
+}
+
+namespace
+{
+// Lines of the start-up report that every Vulkan device states, whatever the GPU.
+constexpr std::array<std::string_view, 10> kStartupReportLines = {
+    "Vulkan queue families", "VulkanDevice: indirect features supported", "VulkanDevice: texture usage policy",
+    "VulkanDevice: ray query", "VulkanDevice: VK_EXT_device_fault", "VulkanDevice: GPU device-loss checkpoints",
+    "VulkanDevice GPU tooling", "VulkanDevice host window", "VulkanDevice memory topology",
+    "VulkanDevice device-local host-write gate"};
+// The exit code of a child process whose Vulkan device could not be created.
+constexpr int kNoVulkanDeviceExitCode = 100;
+
+// Creates the process's first device under an Info capture. Returns the number of report lines that
+// did not reach Info exactly once, or kNoVulkanDeviceExitCode.
+int CountStartupReportLinesMissingAtInfo()
+{
+    std::vector<std::string> infoLines;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&infoLines, Logger::LogLevel::Info);
+        if (!CreateHeadlessVulkanDevice())
+            return kNoVulkanDeviceExitCode;
+        Logger::Log::Flush();
+    }
+    int missing = 0;
+    for (const std::string_view line : kStartupReportLines)
+        missing += GameEngine::TestLog::CountLinesContaining(infoLines, line) != 1u ? 1 : 0;
+    return missing;
+}
+
+// The body of the child process: its exit code is the count above.
+[[noreturn]] void ExitWithStartupReportLinesMissingAtInfo()
+{
+    std::_Exit(CountStartupReportLinesMissingAtInfo());
+}
+} // namespace
+
+// The first device of a process whose logger carries Info states the start-up report at Info: the
+// editor and the Player have one device. The check runs in a child process, so its device is the first.
+TEST(DeviceDiagnostics, FirstDeviceOfAProcessStatesTheStartupReportAtInfo)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(ExitWithStartupReportLinesMissingAtInfo(), ::testing::ExitedWithCode(0), "")
+        << "the exit code is the number of report lines that did not reach Info once; "
+        << kNoVulkanDeviceExitCode << " means no Vulkan device";
+}
+
+// The start-up report reaches the Info log once per process. The first device of this test makes
+// sure that the one Info report is spent; a later device then states its report at Debug only.
+TEST(DeviceDiagnostics, StartupReportReachesInfoOncePerProcess)
+{
+    using GameEngine::TestLog::CountLinesContaining;
+    using GameEngine::TestLog::ScopedLogCapture;
+    constexpr const char* kSinkLiveLine = "StartupReportReachesInfoOncePerProcess: capture sink live";
+
+    {
+        std::vector<std::string> firstLines;
+        ScopedLogCapture capture(&firstLines, Logger::LogLevel::Info);
+        if (!CreateHeadlessVulkanDevice())
+            GTEST_SKIP() << "no Vulkan device";
+    }
+
+    std::vector<std::string> infoLines;
+    {
+        ScopedLogCapture capture(&infoLines, Logger::LogLevel::Info);
+        Logger::Log::Info(kSinkLiveLine);
+        ASSERT_TRUE(CreateHeadlessVulkanDevice());
+        Logger::Log::Flush();
+    }
+    std::vector<std::string> debugLines;
+    {
+        ScopedLogCapture capture(&debugLines, Logger::LogLevel::Debug);
+        Logger::Log::Debug(kSinkLiveLine);
+        ASSERT_TRUE(CreateHeadlessVulkanDevice());
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(CountLinesContaining(infoLines, kSinkLiveLine), 1u) << "the Info capture was not live";
+    ASSERT_EQ(CountLinesContaining(debugLines, kSinkLiveLine), 1u) << "the Debug capture was not live";
+    for (const std::string_view line : kStartupReportLines)
+    {
+        SCOPED_TRACE(line);
+        EXPECT_EQ(CountLinesContaining(infoLines, line), 0u) << "a later device repeated its start-up report at Info";
+        EXPECT_EQ(CountLinesContaining(debugLines, line), 1u) << "a later device's start-up line is lost at Debug";
+    }
 }

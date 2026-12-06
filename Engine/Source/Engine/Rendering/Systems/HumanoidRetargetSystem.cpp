@@ -33,9 +33,14 @@
 #include "Assets/AnimationClip.h"
 #include "Assets/AssetManager.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/ModelAssetSettings.h"
+#include "Assets/AssetRegistry.h"
+#include "Scene/AssetManagerSceneResolver.h"
 #include "AssetCore/GUID.h"
+#include "Types/PathUtils.h"
 #include "Core/Engine.h"
 #include "Logger/Logger.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <bit>
@@ -44,7 +49,6 @@
 #include <limits>
 #include <cstring>
 #include <string>
-#include <unordered_set>
 
 namespace GameEngine { namespace Engine::Renderer {
 
@@ -68,24 +72,39 @@ struct ResolvedSource
 // the target as a temporary source permanently seeds that table with the wrong
 // bone layout. Source-less procedural / standalone clips retain their explicit
 // in-memory source, or the intentional same-rig target fallback.
-ResolvedSource ResolveSourceSkeleton(AssetManager* assets, const AnimationClip& clip)
+// The model of a clip that names it by a path alone or by a GUID this build does not know. The first lookup of a clip
+// with a GUID is kept in `lookups`, found or not, so a later frame does no path or disk work for that clip.
+GUID LookUpClipModel(AssetManager& assets, const AnimationClip& clip, FastHashMap<GUID, GUID>& lookups)
 {
-    const auto& declared = clip.GetSourcePath();
-    const auto& path = declared.empty() ? clip.GetPath() : declared;
-    if (!assets || path.empty())
-        return {};
+    const GUID clipGuid = clip.GetGUID();
+    if (!clipGuid.IsNull())
+        if (const auto known = lookups.find(clipGuid); known != lookups.end())
+            return known->second;
+    // A lookup through the resolver's const queries: the unknown-file mode has no effect.
+    const Scene::AssetManagerSceneResolver lookup(assets, assets.GetAssetRoot(),
+                                                  Scene::AssetManagerSceneResolver::UnknownFile::AssignGuid);
+    const GUID model = ResolveClipSourceModel(lookup, clip).guid;
+    if (!clipGuid.IsNull())
+        lookups.emplace(clipGuid, model);
+    return model;
+}
 
-    const auto guid = assets->ResolveAssetGuid(path);
+ResolvedSource ResolveSourceSkeleton(AssetManager* assets, const AnimationClip& clip, FastHashMap<GUID, GUID>& lookups)
+{
+    if (!assets)
+        return {};
+    // The frame path reads the GUID that the clip holds. Only a clip that names its model by a path alone, or by a
+    // GUID this build does not know, is looked up by path.
+    const AssetRegistry& registry = assets->GetRegistry();
+    GUID guid = registry.ResolveGuid(clip.GetSourceModel().guid);
+    if (guid.IsNull() || !registry.HasAssetMetadata(guid))
+        guid = LookUpClipModel(*assets, clip, lookups);
     if (guid.IsNull())
         return {};
-    auto asset = assets->GetAsset(guid);
+    // Never wait on a decode worker from the simulation wave; the next update asks again.
+    auto asset = assets->GetAssetOrRequestLoad(guid, AssetLoadPriority::High).Instance;
     if (!asset)
-    {
-        // AssetManager owns and coalesces the pending load. Never wait on a
-        // decode worker from the simulation wave; the next update retries.
-        (void)assets->LoadAssetAsync(guid, AssetLoadPriority::High);
         return {0, true};
-    }
     const auto* model = dynamic_cast<const ModelAsset*>(asset.get());
     if (!model)
         return {};
@@ -109,16 +128,22 @@ bool IsRetargetDiagEnabled()
     return s_Enabled;
 }
 
-// Trivial AnimGraphNode that just hands a precomputed AnimationPose to its
-// caller. Used to feed RetargetNode the per-frame source-clip sample.
+// Trivial AnimGraphNode that hands a precomputed AnimationPose to its caller
+// without owning its own vectors. Used to feed RetargetNode a source-clip
+// sample that the caller owns.
 class StoredPoseProvider final : public AAnim::AnimGraphNode
 {
 public:
-    AAnim::AnimationPose Pose;
+    explicit StoredPoseProvider(const AAnim::AnimationPose& pose)
+        : m_Pose(pose)
+    {}
     void Evaluate(AAnim::EvaluationContext& /*ctx*/, AAnim::AnimationPose& outPose) override
     {
-        outPose.CopyFrom(Pose);
+        outPose.CopyFrom(m_Pose);
     }
+
+private:
+    const AAnim::AnimationPose& m_Pose;
 };
 
 // Convert a PoseSampleWorkspace::TRS array into an AnimationPose. The
@@ -173,14 +198,10 @@ void EmitSkinMatricesFromPose(const AAnim::SkeletonData& skel,
     AAnim::BuildPoseToSkinMatrices(skel, nullptr, &outCompactSkinMatrices, ws);
 }
 
-// Sample clip onto skeleton, write workspace.Pose. Mirrors the relevant
-// portion of SampleAnimationPose without going to skin matrices.
-void SampleClipOntoSkeleton(const AAnim::SkeletonData& skel,
-                            const AnimationClip* clip,
-                            float time,
-                            AAnim::PoseSampleWorkspace& ws)
+// True when `rig` is one of the rigs that a drain dropped. The addresses are compared, never read.
+bool IsDropped(const std::vector<const AAnim::HumanoidRig*>& dropped, const AAnim::HumanoidRig* rig)
 {
-    SampleAnimationPose(skel, clip, time, nullptr, nullptr, ws);
+    return rig && std::find(dropped.begin(), dropped.end(), rig) != dropped.end();
 }
 
 } // namespace
@@ -203,6 +224,7 @@ void HumanoidRetargetSystem::ResetForTest()
     m_MapCache.clear();
     m_RigCache.clear();
     m_PendingRigReloads.clear();
+    m_PendingRigFileReloads.clear();
     m_PendingMapReloads.clear();
     m_RigReloadPending.store(false, std::memory_order_relaxed);
     m_MapReloadPending.store(false, std::memory_order_relaxed);
@@ -243,47 +265,33 @@ const AAnim::RetargetMap* HumanoidRetargetSystem::ResolveMap(const ::GameEngine:
     return map;
 }
 
-const AAnim::HumanoidRig* HumanoidRetargetSystem::ResolveRig(const ::GameEngine::GUID& rigGuid)
+const AAnim::HumanoidRig* HumanoidRetargetSystem::ResolveModelRig(const ::GameEngine::GUID& modelGuid)
 {
-    if (rigGuid.IsNull()) return nullptr;
+    if (modelGuid.IsNull()) return nullptr;
+    const ::GameEngine::GUID rigGuid = ModelAsset::DeriveHumanoidRigGuid(modelGuid);
     if (auto it = m_RigCache.find(rigGuid); it != m_RigCache.end())
-        return it->second;
+        return it->second.get();
 
     if (!m_AssetManager) return nullptr;
-    auto asset = m_AssetManager->GetAsset(rigGuid);
-    if (!asset)
+    auto rig = ModelAsset::FindPublishedHumanoidRig(*m_AssetManager, modelGuid);
+    if (!rig)
     {
-        m_AssetManager->LoadAsset(rigGuid, ::GameEngine::AssetLoadResultCallback{});
-        asset = m_AssetManager->GetAsset(rigGuid);
+        // The model publishes its rig when it loads.
+        if (!m_AssetManager->GetAsset(modelGuid))
+            m_AssetManager->LoadAsset(modelGuid, ::GameEngine::AssetLoadResultCallback{});
+        rig = ModelAsset::FindPublishedHumanoidRig(*m_AssetManager, modelGuid);
     }
-    if (!asset)
-    {
-        if (IsRetargetDiagEnabled())
-        {
-            static thread_local std::unordered_set<std::string> s_Logged;
-            const std::string key = rigGuid.ToString();
-            if (s_Logged.insert(key).second)
-                Logger::Log::Warning(
-                    "[RetargetDiag] ResolveRig: AssetManager has no asset for guid={}", key);
-        }
-        return nullptr;
-    }
-    auto* rig = dynamic_cast<const AAnim::HumanoidRig*>(asset.get());
     if (!rig)
     {
         if (IsRetargetDiagEnabled())
         {
-            static thread_local std::unordered_set<std::string> s_Logged;
-            const std::string key = rigGuid.ToString();
-            if (s_Logged.insert(key).second)
-                Logger::Log::Warning(
-                    "[RetargetDiag] ResolveRig: dynamic_cast<HumanoidRig*> failed for guid={} (asset type mismatch)",
-                    key);
+            static thread_local FastHashSet<::GameEngine::GUID> s_Logged;
+            if (s_Logged.insert(rigGuid).second)
+                Logger::Log::Warning("[RetargetDiag] ResolveRig: no humanoid rig for guid={}", rigGuid.ToString());
         }
         return nullptr;
     }
-    m_RigCache.emplace(rigGuid, rig);
-    return rig;
+    return m_RigCache.emplace(rigGuid, std::move(rig)).first->second.get();
 }
 
 void HumanoidRetargetSystem::DrainHotReloadEvents()
@@ -294,11 +302,16 @@ void HumanoidRetargetSystem::DrainHotReloadEvents()
         return;
 
     std::vector<::GameEngine::GUID> rigs;
+    std::vector<::GameEngine::GUID> rigFiles;
     std::vector<::GameEngine::GUID> maps;
     {
+        // The flags clear with the swap: an event queued after the lock sets its flag again for the next drain.
         std::lock_guard<std::mutex> lk(m_PendingReloadMutex);
         rigs.swap(m_PendingRigReloads);
+        rigFiles.swap(m_PendingRigFileReloads);
         maps.swap(m_PendingMapReloads);
+        m_RigReloadPending.store(false, std::memory_order_release);
+        m_MapReloadPending.store(false, std::memory_order_release);
     }
 
     // Drop cached pointers and force per-character rebuild on the next
@@ -307,57 +320,84 @@ void HumanoidRetargetSystem::DrainHotReloadEvents()
     // event callbacks only queue GUIDs under m_PendingReloadMutex.
     if (m_ProfileReloadPending.exchange(false, std::memory_order_acq_rel))
     {
-        // Profile changes invalidate every rig that referenced it; we
-        // can't tell from here which rig pointed at which profile, so
-        // drop the rig cache wholesale and force every character to
-        // rebuild on next access.
+        // A profile change can change every rig. The characters' rig pointers go with the cache that keeps
+        // their rigs alive, and each character rebuilds on its next access.
         m_RigCache.clear();
         for (auto& [_, entry] : m_Characters)
+        {
+            entry.SourceRig = nullptr;
+            entry.TargetRig = nullptr;
             entry.MapDirty = true;
+        }
     }
 
-    for (const auto& g : rigs) m_RigCache.erase(g);
-    for (const auto& g : maps) m_MapCache.erase(g);
-
-    if (m_RigReloadPending.exchange(false, std::memory_order_acq_rel) ||
-        m_MapReloadPending.exchange(false, std::memory_order_acq_rel) ||
-        !rigs.empty() || !maps.empty())
+    // A rig event names a published rig that leaves memory, or an edited rig file that a model's key names.
+    for (const auto& file : rigFiles)
     {
-        // The events also cover an asset leaving memory (unloaded or
-        // destroyed); one that comes back is a new object under the same
-        // GUID. The cached pointers are dropped with the caches, so the next
-        // tick re-resolves them instead of reading the object that left.
-        for (auto& [_, entry] : m_Characters)
+        rigs.push_back(file);
+        RepublishRigsOfEditedRigFile(file, rigs);
+    }
+
+    // Only a rig that the cache holds can be in use. The addresses are compared, never read.
+    std::vector<const AAnim::HumanoidRig*> dropped;
+    for (const auto& g : rigs)
+    {
+        if (auto it = m_RigCache.find(g); it != m_RigCache.end())
         {
-            if (!entry.MapGUID.IsNull() &&
-                std::find(maps.begin(), maps.end(), entry.MapGUID) != maps.end())
-            {
-                entry.Map = nullptr;
-                entry.SourceRig = nullptr;
-                entry.TargetRig = nullptr;
-                entry.MapDirty = true;
-            }
-            // Rig reloads invalidate any character whose source/target rig
-            // references match. We don't track per-character rig GUIDs
-            // separately yet; drop every character's rigs when ANY rig reload
-            // arrived.
-            if (!rigs.empty())
-            {
-                entry.SourceRig = nullptr;
-                entry.TargetRig = nullptr;
-                entry.MapDirty = true;
-            }
+            dropped.push_back(it->second.get());
+            m_RigCache.erase(it);
+        }
+    }
+    for (const auto& g : maps) m_MapCache.erase(g);
+    if (dropped.empty() && maps.empty())
+        return;
+
+    // The events also cover an asset leaving memory (unloaded or destroyed); one that comes back is a new
+    // object under the same GUID. Only the characters that use a dropped map or rig re-resolve on the next tick.
+    for (auto& [_, entry] : m_Characters)
+    {
+        const bool mapDropped =
+            !entry.MapGUID.IsNull() && std::find(maps.begin(), maps.end(), entry.MapGUID) != maps.end();
+        if (mapDropped)
+            entry.Map = nullptr;
+        if (mapDropped || IsDropped(dropped, entry.SourceRig) || IsDropped(dropped, entry.TargetRig))
+        {
+            entry.SourceRig = nullptr;
+            entry.TargetRig = nullptr;
+            entry.MapDirty = true;
         }
     }
 }
 
-bool HumanoidRetargetSystem::PrimeGPU(CharacterEntry& /*entry*/, float32 /*clipTime*/)
+void HumanoidRetargetSystem::RepublishRigsOfEditedRigFile(const ::GameEngine::GUID& rigFileGuid,
+                                                         std::vector<::GameEngine::GUID>& rigs)
 {
-    // GPU dispatch is dormant during the rewrite (Phase 1c). The old
-    // ReserveCharacter / WriteSourcePose API is being replaced by
-    // EnsureClipUploaded / EnsureRigPairUploaded + per-frame characterParams
-    // in Phase 1c.2. For now: no-op; CPU eval below is the only producer.
-    return false;
+    if (!m_AssetManager)
+        return;
+    // Every loaded model whose key names the file, in use by a character or not. The key is in the asset
+    // database, so no model file is read and no model is loaded.
+    auto& registry = m_AssetManager->GetRegistry();
+    FastHashSet<::GameEngine::GUID> republished;
+    for (const auto& modelGuid : registry.GetAssetsByType(AssetType::Model))
+    {
+        if (!m_AssetManager->IsAssetLoaded(modelGuid))
+            continue;
+        auto model = std::dynamic_pointer_cast<ModelAsset>(m_AssetManager->GetAsset(modelGuid));
+        if (!model || ModelAssetSettings::Load(registry, model->GetPath()).EditedHumanoidRig != rigFileGuid)
+            continue;
+        model->PublishHumanoidRig(*m_AssetManager);
+        republished.insert(modelGuid);
+        rigs.push_back(ModelAsset::DeriveHumanoidRigGuid(modelGuid));
+    }
+    // The cache keys a rig by the GUID that a map names, also one from before a rename.
+    for (const auto& [_, entry] : m_Characters)
+    {
+        if (!entry.Map)
+            continue;
+        for (const auto& reference : {entry.Map->SourceModelRef(), entry.Map->TargetModelRef()})
+            if (republished.contains(registry.ResolveGuid(reference)))
+                rigs.push_back(ModelAsset::DeriveHumanoidRigGuid(reference));
+    }
 }
 
 void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
@@ -380,11 +420,20 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
     if (m_AssetManager && !m_Watcher.IsAttached())
     {
         m_Watcher.Attach(m_AssetManager->GetEventDispatcher());
-        m_Watcher.OnRigReloaded([this](const ::GameEngine::GUID& g) {
-            std::lock_guard<std::mutex> lk(m_PendingReloadMutex);
-            m_PendingRigReloads.push_back(g);
-            m_RigReloadPending.store(true, std::memory_order_release);
-        });
+        m_Watcher.OnRigReloaded([this](const ::GameEngine::GUID& g) { QueueRigFileReload(g); });
+        // A model keeps its rig: a model reload or unload changes the rig under the model's derived rig GUID.
+        m_ModelWatcher = ::GameEngine::AssetReloadInvalidator(
+            m_AssetManager->GetEventDispatcher(), ::GameEngine::AssetType::Model,
+            [this](const ::GameEngine::GUID& g) { QueueRigReload(ModelAsset::DeriveHumanoidRigGuid(g)); });
+        // A model that appears or changes, or a clip that changes, can change a clip's model lookup. These events
+        // come on the watcher thread, so the handlers only set the flag.
+        constexpr ::GameEngine::AssetType lookupTypes[] = {::GameEngine::AssetType::Model,
+                                                           ::GameEngine::AssetType::Animation};
+        for (size_t n = 0; n < m_ClipModelLookupWatchers.size(); ++n)
+            m_ClipModelLookupWatchers[n] = ::GameEngine::AssetReloadInvalidator(
+                m_AssetManager->GetEventDispatcher(), lookupTypes[n],
+                [this](const ::GameEngine::GUID&) { m_ClipModelLookupsDirty.store(true, std::memory_order_release); },
+                ::GameEngine::AssetReloadInvalidator::EventSet::ContentEvents);
         m_Watcher.OnMapReloaded([this](const ::GameEngine::GUID& g) {
             std::lock_guard<std::mutex> lk(m_PendingReloadMutex);
             m_PendingMapReloads.push_back(g);
@@ -407,8 +456,8 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
         retargetFeat = &m_RenderServices->GetRetargetRenderFeature();
         m_GPUStore = retargetFeat->IsInitialized() ? &retargetFeat->GetDataStore() : nullptr;
         // BeginFrame is called once per frame from RenderingLoop, before any
-        // system runs. Don't call it here — re-entry would clear the
-        // m_HandledRuntimes set mid-frame and cause SkinningUploadSystem to
+        // system runs. Don't call it here: re-entry would end this frame's
+        // handled runtimes mid-frame and cause SkinningUploadSystem to
         // double-write atlas slots.
     }
     else
@@ -474,15 +523,22 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
         std::vector<SourceResolution>& Entries;
         ~ClearFrameSources() { Entries.clear(); }
     } clearFrameSources{m_FrameSources};
+    if (m_AssetManager)
+    {
+        const uint64 sourceVersion = m_AssetManager->GetSourceSetVersion();
+        if (m_ClipModelLookupsDirty.exchange(false, std::memory_order_acq_rel) ||
+            m_ClipModelLookupsSourceVersion != sourceVersion)
+        {
+            m_ClipModelLookups.clear();
+            m_ClipModelLookupsSourceVersion = sourceVersion;
+        }
+    }
     m_FramePaletteInputs.clear();
 
-    // Phase 2c: per-frame collector for GPU character params. Populated
-    // inside the q.Each lambda for every successfully-built CpuNode; flushed
-    // to the data store once after the loop. The GPU dispatch is gated on
-    // the env-var inside RetargetRenderFeature::BuildPasses; here we just
-    // make sure the data is fresh in case it does fire.
-    std::vector<GPURetargetCharacterParams> gpuCharParams;
-    if (m_GPUStore) gpuCharParams.reserve(64);
+    // Per-frame collector for GPU character params, reused across updates.
+    // Populated inside the q.Each lambda for every GPU-handled character and
+    // flushed to the data store once after the loop.
+    m_GpuCharParams.clear();
 
     auto q = world.Query<ECS::Write<HumanoidRetargeterComponent>, ECS::Read<SkeletonRef>>();
     q.Each([&](ECS::EntityHandle entity, HumanoidRetargeterComponent& rc, const SkeletonRef& sref) {
@@ -605,17 +661,17 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
         // bootstrap fixes), the lookup eventually succeeds and the system
         // self-heals without needing a re-bootstrap.
         if (!entry.SourceRig)
-            entry.SourceRig = ResolveRig(entry.Map->SourceRigRef());
+            entry.SourceRig = ResolveModelRig(entry.Map->SourceModelRef());
         if (!entry.TargetRig)
-            entry.TargetRig = ResolveRig(entry.Map->TargetRigRef());
+            entry.TargetRig = ResolveModelRig(entry.Map->TargetModelRef());
         if (!entry.SourceRig || !entry.TargetRig)
         {
             // Rig load is async-friendly — return and retry next frame. The
-            // RetargetDiag-gated warning surfaces persistent failures (rig
-            // sidecar missing or mis-registered with AssetManager).
+            // RetargetDiag-gated warning surfaces persistent failures (a
+            // model with no humanoid rig, or one not loaded yet).
             if (IsRetargetDiagEnabled())
             {
-                static thread_local std::unordered_set<uint32> s_LoggedRigFail;
+                static thread_local FastHashSet<uint32> s_LoggedRigFail;
                 if (s_LoggedRigFail.insert(sref.runtimeId).second)
                 {
                     Logger::Log::Warning(
@@ -630,7 +686,7 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
         }
 
         uint32 desiredSrcId = 0;
-        const bool modelSource = !clip->GetSourcePath().empty() ||
+        const bool modelSource = clip->NamesSourceModel() ||
                                  GetAssetTypeFromExtension(clip->GetPath().extension().string()) == AssetType::Model;
         if (modelSource)
         {
@@ -639,7 +695,7 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
                                       { return source.Clip.get() == clip.get(); });
             if (found == m_FrameSources.end())
             {
-                const auto resolved = ResolveSourceSkeleton(m_AssetManager, *clip);
+                const auto resolved = ResolveSourceSkeleton(m_AssetManager, *clip, m_ClipModelLookups);
                 m_FrameSources.push_back({clip, resolved.SkeletonId, resolved.Pending});
                 found = std::prev(m_FrameSources.end());
             }
@@ -649,13 +705,16 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
             else if (!found->Pending && !entry.SourceUnusableLogged)
             {
                 entry.SourceUnusableLogged = true;
-                const auto& sourcePath =
-                    clip->GetSourcePath().empty() ? clip->GetPath() : clip->GetSourcePath();
+                // A clip that names its model by GUID alone is named by the GUID's text.
+                const AssetReference& named = clip->GetSourceModel();
+                const std::string sourceName = !clip->NamesSourceModel() ? PathToUtf8(clip->GetPath())
+                                               : named.path.empty()      ? named.guid.ToString()
+                                                                         : named.path;
                 Logger::Log::Warning(
                     "[HumanoidRetargetSystem] rt={} cannot read a source skeleton from animation "
                     "model '{}' (missing, not a model, or imported without a skeleton); the "
                     "character holds its last pose until that model resolves",
-                    sref.runtimeId, sourcePath.string());
+                    sref.runtimeId, sourceName);
             }
         }
         else
@@ -670,11 +729,10 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
             entry.CpuNodeBuilt = false; // force rebuild against new source
         }
 
-        // Sample clip onto source skeleton's local pose. A live two-slot
-        // blend samples the outgoing clip onto a retained workspace and
-        // lerps source locals before retarget — one RetargetNode pass.
-        const auto sampleStart = std::chrono::steady_clock::now();
-        SampleClipOntoSkeleton(*srcSkel, clip.get(), rc.ClipTimeSeconds, m_SourceSampleWorkspace);
+        // Capture live crossfade inputs for both the GPU params and the CPU
+        // fallback path; the outgoing clip reference stays alive through the
+        // character's iteration.
+        std::shared_ptr<Animation::AnimationClip> blendPrevClipRef;
         const Animation::AnimationClip* blendPrevClip = nullptr;
         uint32 blendPrevClipIndex = 0;
         float32 blendPrevTime = 0.0f;
@@ -685,23 +743,15 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
             {
                 if (auto prev = clipStore.Get(anim->PrevClipIndex))
                 {
-                    blendPrevClip = prev.get();
+                    blendPrevClipRef = std::move(prev);
+                    blendPrevClip = blendPrevClipRef.get();
                     blendPrevClipIndex = anim->PrevClipIndex;
                     blendPrevTime = anim->PrevTime;
                     blendAlpha = anim->BlendAlpha();
-                    SampleClipOntoSkeleton(*srcSkel, prev.get(), blendPrevTime, m_BlendFromWorkspace);
-                    BlendLocalPoses(m_SourceSampleWorkspace, m_BlendFromWorkspace, blendAlpha);
                 }
             }
         }
-        stats.CpuSampleNanos += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - sampleStart).count());
 
-        // GPU dispatch is dormant during the rewrite (Phase 1c removed all
-        // pre-25.4 GPU passes; Phase 2 lands the new fused retarget_full.comp).
-        // CPU evaluation below is the only producer of CompactSkinMatrices
-        // until then. cpuOnly is preserved as a future toggle.
-        (void)cpuOnly;
         (void)retargetFeat;
 
         // CPU evaluation through RetargetNode.
@@ -713,11 +763,10 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
 
         if (!entry.CpuNodeBuilt || entry.MapDirty)
         {
-            // Configure: source provider feeds the sampled pose; rigs +
-            // map come from cached pointers. Build sets up bake-rewrite
+            // Configure: source provider is bound per-frame before Evaluate;
+            // rigs + map come from cached pointers. Build sets up bake-rewrite
             // and chain dispatch tables.
-            StoredPoseProvider unusedDuringBuild;
-            entry.CpuNode->Configure(/*source=*/&unusedDuringBuild,
+            entry.CpuNode->Configure(/*source=*/nullptr,
                                      entry.SourceRig, entry.TargetRig, entry.Map);
             entry.CpuNodeBuilt = entry.CpuNode->Build(*srcSkel, *tgtSkelMut);
             ++entry.BuildGeneration;
@@ -766,7 +815,9 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
         // GPU upload + atlas reservation. Reserve is sequential — the
         // SkinPaletteAtlas allocator is non-atomic and the q.Each iteration
         // is single-threaded; switching to Parallel would corrupt offsets.
-        if (m_GPUStore && m_RenderServices)
+        // With the CPU path forced, no dispatch writes a reserved slot, so the
+        // character reserves none and SkinningUploadSystem uploads its palette.
+        if (m_GPUStore && m_RenderServices && !cpuOnly)
         {
             auto* runtime = skStore.GetRuntime(sref.runtimeId);
             if (runtime)
@@ -817,7 +868,7 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
                             cp.prevClipTime      = blendPrevTime;
                             cp.blendAlpha        = blendAlpha;
                         }
-                        gpuCharParams.push_back(cp);
+                        m_GpuCharParams.push_back(cp);
                     }
                     else
                     {
@@ -832,50 +883,52 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
             }
         }
 
-        // Build the source-pose AnimationPose from the sampled workspace.
-        StoredPoseProvider provider;
-        WorkspaceToAnimationPose(m_SourceSampleWorkspace, srcSkel->BoneCount, provider.Pose);
-
-        // Phase 12 (audit §1.1): reuse the per-CharacterEntry PoseStack +
-        // OutLocalPose across frames. Reserve / Resize are no-ops once the
-        // capacity matches; we only pay for storage growth on rig
-        // hot-reload (rare). This eliminates 2 allocs/character/frame —
-        // ~6 000 allocs/sec at 100 chars × 60 Hz.
-        AAnim::PoseStack& scratch = entry.ScratchStack;
-        scratch.Reserve(std::max(srcSkel->BoneCount, tgtSkelMut->BoneCount));
-
-        AAnim::EvaluationContext ctx;
-        ctx.SourceSkeleton = srcSkel;
-        ctx.TargetSkeleton = tgtSkelMut;
-        ctx.ScratchStack   = &scratch;
-        ctx.DeltaTime      = deltaTime;
-
-        AAnim::AnimationPose& outLocal = entry.OutLocalPose;
-        outLocal.Resize(tgtSkelMut->BoneCount);
-
-        // Phase 20: bind the live source provider WITHOUT clobbering the
-        // cached Build state. RetargetNode::Configure resets m_Built=false,
-        // so calling it every frame (just to swap in the local provider)
-        // caused Evaluate to take its !m_Built early-return path — leaving
-        // outLocal at default-constructed values (identity rotations, zero
-        // positions). Skin matrices then collapsed every vertex to origin
-        // and the mesh rendered invisible. SetSourceProvider rebinds only
-        // the pointer.
-        entry.CpuNode->SetSourceProvider(&provider);
-
-        // Phase 3d: skip the per-frame CPU evaluation + palette emit when
-        // the GPU is the authoritative producer (the GPU compute pass writes
-        // the atlas directly via runtime->AtlasPaletteOffsetBones reserved
-        // above). The CpuNode->Build call earlier is still required because
-        // EnsureRigPairUploaded reads its post-Build state for asset upload.
-        // Forcing the CPU path back on is `GE_RETARGET_CPU=1` (set before
-        // process start; cached in IsRetargetCPUOnly()).
+        // Skip CPU sampling, retarget evaluation and palette emit when the GPU writes this character's palette.
+        // Build above still runs: EnsureRigPairUploaded reads its state.
         const bool gpuOwnsAtlas = m_GPUStore && !cpuOnly &&
                                    m_GPUStore->IsRetargetGPUHandled(sref.runtimeId);
         if (!gpuOwnsAtlas)
         {
+            const auto sampleStart = std::chrono::steady_clock::now();
+            SampleAnimationPose(*srcSkel, clip.get(),
+                                m_ChannelBones.GetOrBind(desiredSrcId, rc.SourceClipIndex, *srcSkel, *clip).Bones,
+                                rc.ClipTimeSeconds, nullptr, nullptr, m_SourceSampleWorkspace);
+            if (blendPrevClip)
+            {
+                SampleAnimationPose(*srcSkel, blendPrevClip,
+                                    m_ChannelBones.GetOrBind(desiredSrcId, blendPrevClipIndex, *srcSkel, *blendPrevClip).Bones,
+                                    blendPrevTime, nullptr, nullptr, m_BlendFromWorkspace);
+                BlendLocalPoses(m_SourceSampleWorkspace, m_BlendFromWorkspace, blendAlpha);
+            }
+            stats.CpuSampleNanos += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - sampleStart).count());
+
+            // Reuse m_SourcePose across characters and frames so the CPU path
+            // asks for no heap memory once warmed up.
+            WorkspaceToAnimationPose(m_SourceSampleWorkspace, srcSkel->BoneCount, m_SourcePose);
+            StoredPoseProvider provider(m_SourcePose);
+
+            // Reuse the per-CharacterEntry PoseStack + OutLocalPose across frames.
+            AAnim::PoseStack& scratch = entry.ScratchStack;
+            scratch.Reserve(std::max(srcSkel->BoneCount, tgtSkelMut->BoneCount));
+
+            AAnim::EvaluationContext ctx;
+            ctx.SourceSkeleton = srcSkel;
+            ctx.TargetSkeleton = tgtSkelMut;
+            ctx.ScratchStack   = &scratch;
+            ctx.DeltaTime      = deltaTime;
+
+            AAnim::AnimationPose& outLocal = entry.OutLocalPose;
+            outLocal.Resize(tgtSkelMut->BoneCount);
+
+            // Bind the live source provider without clobbering the cached Build
+            // state (Configure resets m_Built=false; SetSourceProvider rebinds
+            // only the pointer).
+            entry.CpuNode->SetSourceProvider(&provider);
+
             const auto evalStart = std::chrono::steady_clock::now();
             entry.CpuNode->Evaluate(ctx, outLocal);
+            entry.CpuNode->SetSourceProvider(nullptr);
             stats.CpuEvaluateNanos += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - evalStart).count());
 
@@ -977,7 +1030,7 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
     // clears the list at BeginFrame, then each instance appends; replacing
     // would race (last-writer wins, others get bind pose -> staggering).
     if (m_GPUStore)
-        m_GPUStore->AppendCharacterParams(gpuCharParams);
+        m_GPUStore->AppendCharacterParams(m_GpuCharParams);
 
     if (!m_FirstFrameLogged && !m_Characters.empty())
     {
@@ -991,14 +1044,19 @@ void HumanoidRetargetSystem::Update(ECS::World& world, float32 deltaTime)
 namespace TestHooks
 {
 
-bool RunCPUEvaluateForTest(const AAnim::RetargetMap& map,
-                           const AAnim::HumanoidRig& sourceRig,
-                           const AAnim::HumanoidRig& targetRig,
-                           uint32 sourceClipIndex,
-                           uint32 sourceSkeletonId,
-                           uint32 targetSkeletonId,
-                           uint32 targetRuntimeId,
-                           float32 clipTime)
+namespace
+{
+
+// The evaluation of both hooks, with the source clip's channel bones bound by the caller.
+bool EvaluateBoundForTest(const AAnim::RetargetMap& map,
+                          const AAnim::HumanoidRig& sourceRig,
+                          const AAnim::HumanoidRig& targetRig,
+                          uint32 sourceClipIndex,
+                          uint32 sourceSkeletonId,
+                          uint32 targetSkeletonId,
+                          uint32 targetRuntimeId,
+                          float32 clipTime,
+                          std::span<const uint32> sourceChannelBones)
 {
     auto& clipStore = ClipStore::Instance();
     auto& skStore = SkeletonStore::Instance();
@@ -1012,10 +1070,11 @@ bool RunCPUEvaluateForTest(const AAnim::RetargetMap& map,
     static AAnim::PoseSampleWorkspace s_SrcWs;
     static AAnim::PoseSampleWorkspace s_TgtWs;
 
-    SampleClipOntoSkeleton(*srcSkel, clip.get(), clipTime, s_SrcWs);
+    SampleAnimationPose(*srcSkel, clip.get(), sourceChannelBones, clipTime, nullptr, nullptr, s_SrcWs);
 
-    StoredPoseProvider provider;
-    WorkspaceToAnimationPose(s_SrcWs, srcSkel->BoneCount, provider.Pose);
+    AAnim::AnimationPose sourcePose;
+    WorkspaceToAnimationPose(s_SrcWs, srcSkel->BoneCount, sourcePose);
+    StoredPoseProvider provider(sourcePose);
 
     AAnim::RetargetNode node;
     node.Configure(&provider, &sourceRig, &targetRig, &map);
@@ -1038,6 +1097,24 @@ bool RunCPUEvaluateForTest(const AAnim::RetargetMap& map,
     return true;
 }
 
+} // namespace
+
+bool RunCPUEvaluateForTest(const AAnim::RetargetMap& map,
+                           const AAnim::HumanoidRig& sourceRig,
+                           const AAnim::HumanoidRig& targetRig,
+                           uint32 sourceClipIndex,
+                           uint32 sourceSkeletonId,
+                           uint32 targetSkeletonId,
+                           uint32 targetRuntimeId,
+                           float32 clipTime)
+{
+    auto clip = ClipStore::Instance().Get(sourceClipIndex);
+    auto* srcSkel = SkeletonStore::Instance().Get(sourceSkeletonId);
+    if (!clip || !srcSkel) return false;
+    return EvaluateBoundForTest(map, sourceRig, targetRig, sourceClipIndex, sourceSkeletonId, targetSkeletonId,
+                                targetRuntimeId, clipTime, AAnim::BindClipChannels(*srcSkel, *clip).Bones);
+}
+
 bool RunCPUEvaluateAtLODForTest(const AAnim::RetargetMap& map,
                                 const AAnim::HumanoidRig& sourceRig,
                                 const AAnim::HumanoidRig& targetRig,
@@ -1046,7 +1123,8 @@ bool RunCPUEvaluateAtLODForTest(const AAnim::RetargetMap& map,
                                 uint32 targetSkeletonId,
                                 uint32 targetRuntimeId,
                                 float32 clipTime,
-                                ::GameEngine::Components::HumanoidRetargetLOD lodLevel)
+                                ::GameEngine::Components::HumanoidRetargetLOD lodLevel,
+                                std::span<const uint32> sourceChannelBones)
 {
     using LOD = ::GameEngine::Components::HumanoidRetargetLOD;
     if (lodLevel == LOD::PoseHold)
@@ -1056,9 +1134,8 @@ bool RunCPUEvaluateAtLODForTest(const AAnim::RetargetMap& map,
         auto* runtime = SkeletonStore::Instance().GetRuntime(targetRuntimeId);
         return runtime != nullptr;
     }
-    return RunCPUEvaluateForTest(map, sourceRig, targetRig,
-                                 sourceClipIndex, sourceSkeletonId,
-                                 targetSkeletonId, targetRuntimeId, clipTime);
+    return EvaluateBoundForTest(map, sourceRig, targetRig, sourceClipIndex, sourceSkeletonId, targetSkeletonId,
+                                targetRuntimeId, clipTime, sourceChannelBones);
 }
 
 } // namespace TestHooks

@@ -6,6 +6,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Core/ApplicationPaths.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Input/InputSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "UI/Controls/Button.h"
@@ -69,7 +70,8 @@ public:
         fs::create_directories(scratch, ec);
 
         m_Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
-        if (!m_Assets.Initialize(assetRoot, m_Pool.get(), scratch / "AssetDatabase.assetdb",
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_Pool);
+        if (!m_Assets.Initialize(assetRoot, m_ReadQueue.get(), scratch / "AssetDatabase.assetdb",
                                  scratch / ".Cache" / "AssetDatabase"))
         {
             *why = "AssetManager init failed";
@@ -139,6 +141,7 @@ private:
     SharedDeviceReleaseRetirement m_ReleaseRetirement;
     Rendering::IDevice* m_Device = nullptr;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     AssetManager m_Assets;
     std::unique_ptr<UiRgHarness> m_Rg;
     std::unique_ptr<UIManager> m_Ui;

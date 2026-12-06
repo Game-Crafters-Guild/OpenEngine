@@ -107,10 +107,10 @@ uint32 CreateSyntheticHumanoidSkeleton()
     skel->SkinJointCount = kBoneCount;
     skel->JointNodes = { 0, 1, 2, 3 };
     skel->BoneNames = { "Hips", "Spine", "Chest", "Head" };
-    skel->BoneNameLookup[HashStringId("Hips")]  = 0;
-    skel->BoneNameLookup[HashStringId("Spine")] = 1;
-    skel->BoneNameLookup[HashStringId("Chest")] = 2;
-    skel->BoneNameLookup[HashStringId("Head")]  = 3;
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Hips"), 0);
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Spine"), 1);
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Chest"), 2);
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Head"), 3);
     return id;
 }
 
@@ -307,8 +307,8 @@ TEST_F(HumanoidRetargetEndToEndSmokeTest, ThirtyFrames_ProducesValidNonIdentityF
     PopulateHumanoidRig(tgtRig);
 
     RetargetMap map(GUID::Generate(), std::filesystem::path("test://e2e_map.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     uint32 clipIndex = RegisterSyntheticWalkClip();
@@ -400,8 +400,8 @@ TEST_F(HumanoidRetargetEndToEndSmokeTest, MidCycleFrame_SpineRotationAmplitudeEx
     PopulateHumanoidRig(tgtRig);
 
     RetargetMap map(GUID::Generate(), std::filesystem::path("test://amp_map.json"));
-    map.SetSourceRigRef(srcRig.GetGUID());
-    map.SetTargetRigRef(tgtRig.GetGUID());
+    map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(srcRig, tgtRig, map);
 
     uint32 clipIndex = RegisterSyntheticWalkClip();

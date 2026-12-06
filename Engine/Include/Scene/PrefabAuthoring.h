@@ -4,6 +4,7 @@
 // through Scene/PrefabSpawn.h and never calls these.
 
 #include "AssetCore/GUID.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/PrefabInstance.h"
 #include "Components/SceneEntityTag.h"
 #include "ECS/ECS.h"
@@ -103,6 +104,13 @@ struct PrefabFileEdit
     std::string After;
 };
 
+/// One override of one prefab entity, for ApplyPrefabOverrides, RevertPrefabOverride and the record calls.
+struct PrefabOverrideTarget
+{
+    ECS::EntityHandle Entity;
+    PrefabOverride Override;
+};
+
 /// The editor's Place: SpawnPrefab after it loads `prefab` and the prefabs its PrefabRef fields name, and keeps
 /// them resident while `world` exists, as a scene load does. Each entity gets a new scene identity, so a scene
 /// save writes a [prefab] section. Returns the root, or an invalid handle with the cause logged. Main thread only.
@@ -145,12 +153,14 @@ void SetPrefabPropagationDeferred(ECS::World& world, bool deferred);
 /// their fields, components or entities. The call stops when the returned subscription is destroyed.
 [[nodiscard]] EventSubscription SubscribePrefabInstancesChanged(std::function<void(ECS::World&)> onChanged);
 
-/// Gives the prefab entity `entity` the prefab's value for `prefabOverride`: the field's value, the component
-/// removed when the instance added it, or the component with the prefab's values when the instance
-/// removed it. A reverted field keeps no record. False, with the cause in `outError`, when the prefab does not have
-/// the target. Main thread only.
+/// Gives the prefab entity `entity` the prefab's value for `prefabOverride`: the field's value (the prefab's whole
+/// form when it holds the field in another form, ISceneComponentSchema::GetFormFields), the component removed when
+/// the instance added it, or the component with the prefab's values when the instance removed it. No reverted field
+/// keeps a record; the revert appends to `outForgottenRecords` each record of another field of the whole form that it
+/// drops, so that an undo can give it back. False, with the cause in `outError`, when the prefab does not have the target.
+/// Main thread only.
 bool RevertPrefabOverride(ECS::World& world, ECS::EntityHandle entity, const PrefabOverride& prefabOverride,
-                          std::string& outError);
+                          std::vector<PrefabOverrideTarget>& outForgottenRecords, std::string& outError);
 
 /// The entity of the prefab template that the prefab entity `entity` instantiates, in the prefab library's world:
 /// it holds the prefab's values. A null world when `entity` is in no resident prefab instance. Main thread only.
@@ -166,19 +176,17 @@ PrefabTemplateEntity FindPrefabTemplateEntity(ECS::World& world, ECS::EntityHand
 /// `address`. Main thread only.
 PrefabTemplateEntity FindPrefabTemplateEntityAt(ECS::World& world, ECS::EntityHandle entity, std::string_view address);
 
-/// One override of one prefab entity, for ApplyPrefabOverrides and the record calls.
-struct PrefabOverrideTarget
-{
-    ECS::EntityHandle Entity;
-    PrefabOverride Override;
-};
-
-/// Writes each of `targets` into the innermost prefab file that authors its entity, with one write per file, then
-/// rebuilds the written files once and updates the instances in every open world as WritePrefabFileText does. `outEdits` holds
-/// the text before and after of each written file. False, with the cause in `outError`, when the prefab does not have
-/// a target (then no file is written) or a write fails. An applied field keeps no record. Main thread only.
+/// Writes each of `targets` into the innermost prefab file that authors its entity, one write per file (the entity's
+/// whole form when that file holds the field in another form, ISceneComponentSchema::GetFormFields), then rebuilds
+/// the written files once and updates the instances in every open world as WritePrefabFileText does. `outEdits` holds
+/// each written file's text before and after. False, with the cause in `outError`, when the prefab does not have a
+/// target (then no file is written) or a write fails. No applied field keeps a record; the apply appends to
+/// `outForgottenRecords` each record of a field of a whole form that it drops beyond `targets`, so that an undo can
+/// give it back.
+/// Main thread only.
 bool ApplyPrefabOverrides(ECS::World& world, std::span<const PrefabOverrideTarget> targets,
-                          std::vector<PrefabFileEdit>& outEdits, std::string& outError);
+                          std::vector<PrefabFileEdit>& outEdits, std::vector<PrefabOverrideTarget>& outForgottenRecords,
+                          std::string& outError);
 
 /// Gives each Field target of `targets` a record: the field stays an override of its entity when its value equals
 /// the prefab's, and a prefab change does not move it. Other kinds have no record. Returns the targets that had no
@@ -218,9 +226,10 @@ std::vector<OutgoingReference> CollectOutgoingReferences(ECS::World& world, ECS:
 /// RuntimeOnlyEntity branches left out. Zero when `root` is not alive.
 std::size_t CountPrefabEntities(ECS::World& world, ECS::EntityHandle root);
 
-/// Describes the instance at `root` with the rules a scene save uses and changes nothing: the root,
-/// then the entities under it, parents first; not the children of an added entity. False, with `out`
-/// empty, when `root` is no instance root or its prefab is not resident. Main thread only.
-bool DescribePrefabInstance(ECS::World& world, ECS::EntityHandle root, std::vector<PrefabInstanceEntity>& out);
+/// Describes the instance at `root` (root first, skipping children of added entities) using `parentIndex` to
+/// walk only its subtree; returns false with `out` empty if `root` is no instance root or its prefab is not
+/// resident. Main thread only. Keep one `parentIndex` across calls: it rebuilds only when `Parent` rows change.
+bool DescribePrefabInstance(ECS::World& world, ECS::EntityHandle root, Components::ParentRelationIndex& parentIndex,
+                            std::vector<PrefabInstanceEntity>& out);
 
 } // namespace GameEngine::Scene

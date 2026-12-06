@@ -1,0 +1,135 @@
+---
+title: AI from scripts
+description: How a C# or native script posts an AI event, sends a signal, reads the active state of an AI entity and sets its program.
+---
+
+A script talks to the AI entities of the world through the `Ai` script API: it posts an [AI event](../ai/ai-state-trees.mdx#events) to an AI entity or a group, sends a [signal](../ai/ai-state-trees.mdx#signals), asks which state an AI entity is in, and gives an AI entity another program. C# calls `Ai` and `entity.Ai`; a native script calls the same functions in `GameEngine::AIECS::Script`.
+
+Call them on the main thread: in a C# system's update or in a native system's `OnUpdate`. A C# call from another thread or from a job throws `EngineCallException`. The AI decides at its own ticks (20 per second by default), so a call takes effect at the next AI tick, not in the same frame.
+
+## Post an event
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="AIECS/AiScriptApi.h"
+bool PostEvent(ECS::World& world, ECS::EntityHandle target, std::string_view eventName, ECS::EntityHandle source,
+               std::uint32_t payload0 = 0, std::uint32_t payload1 = 0);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+// entity.Ai
+public bool PostEvent(string eventName, Entity source, uint payload0 = 0u, uint payload1 = 0u);
+```
+
+::::
+:::::
+
+`PostEvent` posts the event `eventName` to the entity: an AI entity, or a group entity, whose AI entities each get it. `eventName` is the name that the program file uses in an `event` transition, which your game's code registers with `GE_REGISTER_AI_EVENT`. `source` is the entity that posts the event, or no entity (`Entity.None` in C#). The tasks of the AI entity read `source` and the two numbers `payload0` and `payload1`, which your game gives a meaning to. Each addressed AI entity gets the event once, at its first AI step after the next AI tick ([When](../ai/ai-state-trees.mdx#events)).
+
+```csharp title="Ring the camp's alarm for wave 3"
+bool posted = camp.Ai.PostEvent("Alarm", bell, 3);
+```
+
+`PostEvent` returns false, and logs the fix, when no loaded code registers the event name (the error lists the registered events) and when the world runs no AI.
+
+## Send a signal
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="AIECS/AiScriptApi.h"
+bool SendSignal(ECS::World& world, std::string_view signal, ECS::EntityHandle source, std::uint32_t payload0 = 0,
+                std::uint32_t payload1 = 0);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+// Ai
+public static bool SendSignal(string signal, Entity source, uint payload0 = 0u, uint payload1 = 0u);
+```
+
+::::
+:::::
+
+`SendSignal` sends the signal named `signal` to each AI entity of the world whose program waits for it. The name is a name of the game's list of signals, which your game's code gives to `AiRegistry::SetSignals`; upper and lower case do not matter. The rest is as for an event: `source`, the two numbers, and the AI step that gets it.
+
+```csharp title="Tell every AI entity that waits for it that the player entered the gate"
+Ai.SendSignal("Gate entered", lever);
+```
+
+`SendSignal` returns false, and logs the fix, when the list has no signal of that name and when the world runs no AI.
+
+## Read the active state
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="AIECS/AiScriptApi.h"
+bool IsInState(ECS::World& world, ECS::EntityHandle mover, std::string_view state);
+std::string GetActiveState(ECS::World& world, ECS::EntityHandle mover);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+// entity.Ai
+public bool IsInState(string state);
+public string GetActiveState();
+```
+
+::::
+:::::
+
+A state-tree program runs an active path: the root and one active child at each level. `IsInState` is true when a state of that name is on the path, the deepest active state or a state above it. So `IsInState("Flee")` is true while the AI entity runs `Flee > Hide`. `GetActiveState` gives the name of the deepest active state, for a label or a log line. Both use the state names of the program file; a state with no name reads as `State <id>`, for example `State 4`.
+
+```csharp title="Ask whether the guard flees"
+bool fleeing = guard.Ai.IsInState("Flee");
+```
+
+- **When the answer changes**: both read the path of the AI entity's last AI step. Between two AI steps the answer stays the same. After `SetProgram`, they read the old program's states until the new program's first step.
+- **No answer**: an entity with no `AiAgent`, an AI entity that did not step yet, an AI entity whose program was cleared and an AI entity that runs a utility program (an option set has no states) give false and an empty name.
+- **A renamed state**: a state keeps its `id` when you rename it, so saves and [reloads](../ai/ai-state-trees.mdx#reload-a-running-program) keep it, but a script that asks for the old name gets false. The log then has one warning that names the program and the name, so update the script.
+
+## Set the program
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="AIECS/AiScriptApi.h"
+bool SetProgram(ECS::World& world, ECS::EntityHandle mover, const GUID& program);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+// entity.Ai
+public bool SetProgram(AssetGuid program);
+```
+
+::::
+:::::
+
+`SetProgram` gives the AI entity the program of the `.scribe` or `.aioptions` asset with the GUID `program`. The null GUID (`AssetGuid.None`) clears the program. In C#, a field of type `AssetGuid` holds the GUID, or `AssetGuid.Parse` reads its text.
+
+```csharp title="The guard turns to the fight program when it sees the player"
+guard.Ai.SetProgram(fightProgram);
+```
+
+- **When**: at the AI entity's next AI step, which comes at the next AI tick whatever its cadence. The tasks of its active states exit with `Preempted`, and the new program starts at its root. A call with the program that the AI entity runs changes nothing and does not restart it.
+- **An asset that is not loaded**: a program with that GUID is used when one is loaded. Else the engine loads the asset and compiles its program, as for a scene that names it. While it loads, the AI entity does not decide: its old states wait without a step, and their tasks do not exit. When the asset does not load or compile, the entity stays without a decision, and the log has the errors and one error that names the asset.
+- **Events and signals** that the AI entity did not get yet reach the new program at its first step only when that step comes while they stay: an event or a signal stays for the largest `Cadence` of the world's AI entities ([Events](../ai/ai-state-trees.mdx#events)). An event or a signal posted while the asset loads can lapse before the new program's first step.
+- **A save**: a save keeps the new program by its GUID. A game save before the new program's first step keeps no path, so after the load the program starts at its root.
+- **A renamed asset**: a former GUID of a renamed or merged asset gives the program of its current GUID, the same program that a scene with either GUID runs.
+- **Refused**: `SetProgram` returns false, logs the fix and changes nothing:
+  - for an entity with no `AiAgent`;
+  - for a GUID that names no program and no asset of the project;
+  - for the GUID of an asset that is not a `.scribe` or `.aioptions` asset, such as a texture;
+  - when the registry is full for programs of that kind (32768 option-set programs or 32767 state-tree programs).

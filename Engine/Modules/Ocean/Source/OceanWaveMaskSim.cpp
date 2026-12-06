@@ -2,6 +2,7 @@
 #include "Ocean/OceanShader/OceanShaderProgram.h"
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
 #include "OceanShader/OceanShaderDirectory.h"
+#include "OceanWaveSample.h"
 
 #include "Logger/Logger.h"
 #include "Rendering/Core/CommandList.h"
@@ -12,6 +13,7 @@
 #include "Rendering/Utils/TextureUploadHelpers.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -26,6 +28,23 @@ using namespace ::GameEngine::Rendering;
 
 namespace
 {
+
+// The phase of each local wave at the anchor origin, with the direction and wave number that
+// OceanLocalWaveHeight in ocean_wavemask_sim.comp derives from the same lane.
+Mathematics::Vector4 LocalWavePhasesAtOrigin(const Mathematics::Vector4 (&waves)[kMaxOceanWaveMaskLocalWaves],
+                                             const Mathematics::WorldPosition& origin)
+{
+    Mathematics::Vector4 phases(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32 i = 0u; i < kMaxOceanWaveMaskLocalWaves; ++i)
+    {
+        const Mathematics::Vector4& wave = waves[i];
+        const float32 directionLength = std::max(std::sqrt(wave[2] * wave[2] + wave[3] * wave[3]), 1e-4f);
+        const float32 waveNumber = 6.2831853f / std::max(wave[1], 1e-3f);
+        phases[i] = OceanWavePhaseAtOrigin(wave[2] / directionLength, wave[3] / directionLength, waveNumber,
+                                           origin.X, origin.Z);
+    }
+    return phases;
+}
 
 TextureHandle CreateNeutralWaveMaskTexture(IDevice* device)
 {
@@ -156,11 +175,11 @@ bool OceanWaveMaskSim::Initialize(IDevice* device)
     return true;
 }
 
-void OceanWaveMaskSim::BeginFrame(float cameraX, float cameraZ)
+void OceanWaveMaskSim::BeginFrame(const OceanSnapEye& eye)
 {
-    m_Mask.SnapToCamera(cameraX, cameraZ);
+    m_Mask.SnapToCamera(eye);
     for (auto& localMask : m_LocalFFTMasks)
-        localMask.SnapToCamera(cameraX, cameraZ);
+        localMask.SnapToCamera(eye);
 }
 
 void OceanWaveMaskSim::SetSources(const OceanWaveMaskSourceGPU* sources, uint32 count)
@@ -204,6 +223,12 @@ void OceanWaveMaskSim::FillParams(OceanWaveMaskParamsGPU& out)
     m_Params.Resolution = m_Resolution;
     m_Params.LodCount = m_LodCount;
     m_Params.Cascade = m_Mask.GetLayout();
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(m_Mask.GetAnchor());
+    for (uint32 source = 0u; source < m_Params.SourceCount; ++source)
+        m_Params.SourceWavePhases[source] = LocalWavePhasesAtOrigin(m_Params.Sources[source].LocalWaves, anchorOrigin);
+    for (uint32 polygon = 0u; polygon < m_Params.PolygonCount; ++polygon)
+        m_Params.PolygonWavePhases[polygon] =
+            LocalWavePhasesAtOrigin(m_Params.Polygons[polygon].LocalWaves, anchorOrigin);
     out = m_Params;
 }
 

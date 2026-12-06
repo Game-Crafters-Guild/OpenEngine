@@ -23,10 +23,10 @@ namespace GameEngine.Scripting
         /// hidden subtree does not hit-test.
         /// </para>
         /// <para>
-        /// <c>==</c> is plain C# reference equality and <c>null</c> means null. This
-        /// deliberately does NOT copy UnityEngine.Object, which overloads <c>==</c> so a
-        /// destroyed object compares equal to null while still being a live reference —
-        /// <c>?.</c> and <c>??</c> bypass that overload and disagree with <c>== null</c>.
+        /// <c>==</c> is plain C# reference equality and <c>null</c> means null. No operator
+        /// overload changes it: a destroyed element is still a live reference and does not
+        /// compare equal to null, so <c>?.</c>, <c>??</c> and <c>== null</c> always agree
+        /// on it.
         /// Ask <see cref="IsAlive"/> instead.
         /// </para>
         /// <para>
@@ -278,8 +278,9 @@ namespace GameEngine.Scripting
             }
 
             /// <summary>
-            /// The press in progress ended without a release: the pointer left the surface the game
-            /// UI reads it from while the button was held.
+            /// The press ended without a release: Escape canceled a slider or number-field drag, another
+            /// button was pressed during a number-field drag, the control that holds the press was disabled
+            /// before the release, or the game UI's surface stopped receiving the pointer with the button held.
             /// </summary>
             /// <remarks>
             /// Ends a press of any button, and bubbles like a release. No release follows it. A

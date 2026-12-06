@@ -1,6 +1,6 @@
 #include "Panels/AssetViewPanel.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Editor/EditorPaths.h"
 #include "EditorContext.h"
 #include "Engine/Rendering/RenderServices.h"
@@ -75,30 +75,11 @@ bool UploadVideoFrame(Rendering::IDevice* device,
     if (!device || !texture.IsValid() || !pixels || width == 0 || height == 0 || rowPitchBytes == 0)
         return false;
 
-    const bool isD3D12 = device->GetAPI() == Rendering::GraphicsAPI::DirectX12;
-    size_t uploadRowPitch = rowPitchBytes;
-    std::vector<unsigned char> padded;
-    const void* uploadPixels = pixels;
-    if (isD3D12)
-    {
-        constexpr size_t kD3D12TextureDataPitchAlignment = 256;
-        uploadRowPitch = (rowPitchBytes + kD3D12TextureDataPitchAlignment - 1u) & ~(kD3D12TextureDataPitchAlignment - 1u);
-        if (uploadRowPitch != rowPitchBytes)
-        {
-            padded.assign(static_cast<size_t>(height) * uploadRowPitch, 0);
-            const auto* src = static_cast<const unsigned char*>(pixels);
-            for (uint32_t y = 0; y < height; ++y)
-                std::memcpy(padded.data() + static_cast<size_t>(y) * uploadRowPitch,
-                            src + static_cast<size_t>(y) * rowPitchBytes,
-                            rowPitchBytes);
-            uploadPixels = padded.data();
-        }
-    }
-
-    Rendering::BufferHandle staging = device->CreateUploadBuffer(static_cast<size_t>(height) * uploadRowPitch, "AssetViewVideoUpload");
+    const size_t uploadSize = static_cast<size_t>(height) * rowPitchBytes;
+    Rendering::BufferHandle staging = device->CreateUploadBuffer(uploadSize, "AssetViewVideoUpload");
     if (!staging.IsValid())
         return false;
-    device->UpdateBuffer(staging, 0, static_cast<size_t>(height) * uploadRowPitch, uploadPixels);
+    device->UpdateBuffer(staging, 0, uploadSize, pixels);
 
     auto cl = device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
     cl->Begin();
@@ -106,7 +87,7 @@ bool UploadVideoFrame(Rendering::IDevice* device,
         texture,
         alreadyShaderReadable ? Rendering::ResourceState::ShaderResource : Rendering::ResourceState::Undefined,
         Rendering::ResourceState::CopyDest));
-    cl->CopyBufferToTextureSubresource(staging, texture, 0, 0, width, height, 0, uploadRowPitch);
+    cl->CopyBufferToTextureSubresource(staging, texture, 0, 0, width, height, 0, rowPitchBytes);
     cl->Barrier(Rendering::ResourceBarrier::CreateTextureBarrier(
         texture,
         Rendering::ResourceState::CopyDest,

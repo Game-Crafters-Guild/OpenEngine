@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 
 namespace GameEngine {
 
@@ -134,13 +135,17 @@ inline constexpr uint32 kAuthoredLodImportVersion = 1u;
 // size) locks like a seam-plane vertex (a lid set in its rim), so levels of
 // such meshes may keep more triangles.
 //
+// v14: levels leave the generator in the simplifier's triangle order. The model
+// import puts every shipped level in vertex-cache order after the chain is final
+// (OrderShippedLevelsForVertexCache).
+//
 // Bump this on EVERY generator-behavior change, including intra-iteration
 // commits: v8 covered two behaviorally different generators (v8a silhouette
 // fold, v8b corner re-point), so cooks measured across those commits aliased
 // in .Cache/Lod and cross-commit comparisons silently reused the older cook.
 // If a change is meant to be measured, it needs its own version — otherwise
 // purge .Cache/Lod between measurement runs.
-inline constexpr uint32 kLodGeneratorVersion = 13u;
+inline constexpr uint32 kLodGeneratorVersion = 14u;
 
 // Full FNV-1a-64 content hash of a model's source bytes. Portable across machines
 // and fresh git checkouts (unlike the registry's mtime+size fingerprint), at the
@@ -188,5 +193,10 @@ bool WriteLodCache(const std::filesystem::path& file,
 LodCacheStatus ReadLodCacheInto(const std::filesystem::path& file,
                                 const LodCacheKey* expectKey,
                                 Vector<Mesh>& meshes);
+
+// ReadLodCacheInto over the bytes of a .gelod already in memory (an entry of the content archive).
+LodCacheStatus ReadLodCacheBytesInto(std::span<const uint8> bytes,
+                                     const LodCacheKey* expectKey,
+                                     Vector<Mesh>& meshes);
 
 } // namespace GameEngine

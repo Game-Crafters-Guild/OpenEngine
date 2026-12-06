@@ -34,6 +34,7 @@ class DDGIClassifyComputeTest : public ::testing::Test
         std::array<int32_t, 4> ProbeCount{2, 2, 2, static_cast<int32_t>(kProbeCount)};
         Vec4 Params0{2, 0, 0, 0};  // x = minimum cell size
         std::array<uint32_t, 4> Dispatch0{0, kProbeCount, 0, 0};
+        std::array<int32_t, 4> GridMinCell{0, 0, 0, 0};
         std::array<uint32_t, 4> SwScene{0, 0, 0, 0};  // x = 0: no TLAS nodes, every ray misses
     };
 

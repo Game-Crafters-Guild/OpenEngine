@@ -1,17 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace GameEngine::FileSystem
 {
@@ -44,7 +35,9 @@ class ScopedFileLock
     bool m_Locked = false;
     std::string m_FailureReason;
 #if defined(_WIN32)
-    HANDLE m_Handle = INVALID_HANDLE_VALUE;
+    // The Win32 HANDLE, stored as void* so this header includes no platform header.
+    // The all-ones value is INVALID_HANDLE_VALUE: no file is open.
+    void* m_Handle = reinterpret_cast<void*>(std::intptr_t{-1});
 #elif !defined(__EMSCRIPTEN__)
     int m_Fd = -1;
 #endif

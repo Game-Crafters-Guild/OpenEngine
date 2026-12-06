@@ -128,7 +128,9 @@ class UiElementTypeThreadRuleTest : public ::testing::Test
         static const GE_Result s_Installed =
             GE_UI_SetElementTypeCallbacks(&CreateNothing, &ApplyNothing, &ReleaseNothing, &PerformRegistrations);
         ASSERT_EQ(s_Installed, GE_Result_Ok);
-        ASSERT_EQ(ManagedElementTypes::Instance().Callbacks().PerformRegistrations, &PerformRegistrations);
+        ASSERT_EQ(ManagedElementTypes::Instance().Callbacks().PerformRegistrations, &PerformRegistrations)
+            << "another test of this binary started the managed runtime, whose scripts installed the callbacks first; "
+               "this binary must start none";
         ASSERT_EQ(GE_UI_AcquireTypeOwner(&m_Owner), GE_Result_Ok);
     }
 

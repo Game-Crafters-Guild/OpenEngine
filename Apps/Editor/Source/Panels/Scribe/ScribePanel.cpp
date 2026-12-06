@@ -1,36 +1,51 @@
 #include "Panels/Scribe/ScribePanel.h"
 
+#include "AI/StateTree/StateTreeDefinition.h"
+#include "AI/StateTree/StateTreeProgram.h"
 #include "AIECS/AiRegistry.h"
+#include "AIECS/Assets/AiStateTree/AiStateTreeData.h"
 #include "AssetCore/AssetTypes.h"
+#include "Assets/AssetCreation.h"
 #include "Assets/AssetRegistry.h"
+#include "Core/Engine.h"
 #include "Editor/Registries/AssetOpenerRegistry.h"
+#include "Editor/Registries/EditorMenuRegistry.h"
 #include "Editor/Registries/EditorPanelRegistry.h"
+#include "Editor/Shortcuts/EditorShortcuts.h"
 #include "EditorPanelIds.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "Logger/Logger.h"
 #include "Panels/ConfirmActionModal.h"
 #include "Panels/SaveSceneChangesModal.h"
 #include "Panels/Scribe/ScribeWorkspace.h"
+#include "Panels/WebPanel.h"
+#include "Platform/Shell.h"
 #include "Types/StringId.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/FloatField.h"
+#include "UI/Controls/FloatRangeField.h"
 #include "UI/Controls/InspectorActionButton.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/IntField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/TextField.h"
+#include "UI/EditorIcons.h"
 #include "UI/ElementBuilder.h"
 #include "UI/StyleUtil.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 namespace GameEngine::Editor
 {
@@ -40,8 +55,57 @@ using Row = ScribeOutlineRow;
 
 constexpr const char* kNoneOption = "(none)";
 
-// The input of a new consideration when the game registers no input; its row shows the refusal until it does.
-constexpr const char* kNewInputName = "Input";
+// The width in logical pixels by which a text can pass its label before the label counts as cut.
+constexpr float kCutTolerance = 0.5f;
+
+// The end of a range that the row cuts at a word.
+constexpr const char* kEllipsis = "\xE2\x80\xA6";
+
+// The ids of the actions, so that a build of the fields gives the focus back to the action that had it.
+constexpr const char* kAddConsiderationId = "ScribeActionAddConsideration";
+constexpr const char* kRemoveConsiderationId = "ScribeActionRemoveConsideration";
+constexpr const char* kAddChildStateId = "ScribeActionAddChildState";
+constexpr const char* kRemoveStateId = "ScribeActionRemoveState";
+
+// The Name field of a state: Add Child State gives it the focus.
+constexpr const char* kNameFieldId = "ScribeFieldName";
+
+constexpr const char* kAddChildStateLabel = "Add Child State";
+constexpr const char* kAddChildStateTooltip =
+    "Adds a state as the last child of this state, selects it and opens its name for editing.";
+constexpr const char* kRemoveStateTooltip = "Removes this state and the states under it. A transition of another "
+                                            "state to a removed state keeps its row and shows Refused. Undo puts "
+                                            "the states back.";
+constexpr const char* kRootStaysReason =
+    "A program keeps its root state, so Remove State is off. Select a child state to remove it.";
+constexpr const char* kRunStateReason = "This state runs another program file, and that file's states are its "
+                                        "children. Add the state in that file, or under another state.";
+
+// The shortcut catalog entry of Remove State (EditorShortcuts.cpp).
+constexpr const char* kShortcutGroup = "Scribe";
+constexpr const char* kRemoveStateShortcut = "Remove State";
+
+// The fill variant of the action button (InspectorActionButton.css): Add Child State and Remove State fill the field
+// column, as the fields over them do.
+constexpr const char* kFillActionClass = "inspector-action-button-fill";
+
+// The hint of the details while no row is selected, with the binding of Remove State when it has one.
+std::string NoSelectionHint()
+{
+    return "Select a state to rename it, add a child state or remove it" +
+           ScribeDocument::BindingInParentheses(kShortcutGroup, kRemoveStateShortcut) + ".";
+}
+
+// The line after Remove State: the state that went, the count of the states under it, and that undo puts them back,
+// with the binding of Undo when it has one.
+std::string RemovedText(const std::string& name, uint16 removed)
+{
+    const std::string undo = "Undo" + ScribeDocument::UndoBindingInParentheses();
+    if (removed <= 1)
+        return "Removed " + name + ". " + undo + " restores it.";
+    return "Removed " + name + " and " + FormatCount(removed - 1u, "state", "states") + " under it. " + undo +
+           " restores them.";
+}
 
 // Adds `sentence` to `text`, after a space when `text` is not empty.
 void AppendSentence(std::string& text, const std::string& sentence)
@@ -94,6 +158,87 @@ std::string RowLine(const Row& row)
     return row.Detail.empty() ? RowTitle(row) : RowTitle(row) + " " + row.Detail;
 }
 
+// The longest start of `detail` that ends at a word and fits in `width` logical pixels with an ellipsis after it. A
+// comma at the end of the start is dropped. Empty when the first word does not fit.
+std::string DetailStartThatFits(UIManager& manager, const Label& label, const std::string& detail, float width)
+{
+    std::string fits;
+    for (size_t end = detail.find(' '); end != std::string::npos; end = detail.find(' ', end + 1))
+    {
+        std::string start = detail.substr(0, end);
+        if (!start.empty() && start.back() == ',')
+            start.pop_back();
+        start += kEllipsis;
+        if (manager.MeasureTextWidth(label, start) > width + kCutTolerance)
+            break;
+        fits = std::move(start);
+    }
+    return fits;
+}
+
+// The first word of `text` with an ellipsis after it; `text` when it is one word.
+std::string FirstWordWithEllipsis(const std::string& text)
+{
+    const size_t end = text.find(' ');
+    return end == std::string::npos ? text : text.substr(0, end) + kEllipsis;
+}
+
+// Fits the name and the detail of an outline row in the row's width after a layout. The detail shows whole, or cut at
+// a word, or not at all when the name does not fit beside its first word; only then does the name end in an ellipsis.
+// A transition to a missing state has the same name on each such row, so there the name gives its room to the trigger
+// down to its first word. True when the row does not show all its text.
+bool FitRowTexts(UIManager& manager, UIElement& rowElement, const Row& row)
+{
+    const Label* name = nullptr;
+    Label* detail = nullptr;
+    const UIElement* badge = nullptr;
+    for (const std::unique_ptr<UIElement>& child : rowElement.GetChildren())
+    {
+        if (child->HasClass("scribe-row-text"))
+            name = dynamic_cast<const Label*>(child.get());
+        else if (child->HasClass("scribe-row-detail"))
+            detail = dynamic_cast<Label*>(child.get());
+        else if (child->HasClass("scribe-row-badge"))
+            badge = child.get();
+    }
+    if (!name)
+        return false;
+    const LayoutInputs& layout = rowElement.GetResolvedStyle().Layout;
+    // The name's left edge does not depend on the detail; the badge keeps its width at the row's right edge.
+    float right = rowElement.GetLayoutX() + rowElement.GetLayoutWidth() - layout.Padding.Right;
+    if (badge)
+        right -= badge->GetLayoutWidth() + layout.ColumnGap;
+    const float width = right - name->GetLayoutX();
+    const float nameWidth = manager.MeasureTextWidth(*name, name->GetText());
+    if (!detail)
+        return nameWidth > width + kCutTolerance;
+    const float keptNameWidth =
+        row.MissingTarget ? manager.MeasureTextWidth(*name, FirstWordWithEllipsis(row.Text)) : nameWidth;
+    const float detailWidth = width - keptNameWidth - layout.ColumnGap;
+    const std::string shown = manager.MeasureTextWidth(*detail, row.Detail) <= detailWidth + kCutTolerance
+                                  ? row.Detail
+                                  : DetailStartThatFits(manager, *detail, row.Detail, detailWidth);
+    if (detail->GetText() != shown)
+        detail->SetText(shown);
+    UIUtil::SetShown(*detail, !shown.empty());
+    const float shownWidth = shown.empty() ? 0.0f : manager.MeasureTextWidth(*detail, shown) + layout.ColumnGap;
+    return shown != row.Detail || nameWidth + shownWidth > width + kCutTolerance;
+}
+
+// The tooltip of an outline row, one line for each part that the row does not show: the whole row when a text is
+// cut, the name in the file of an input that shows its caption, and the refusal. Empty when the row shows all.
+std::string RowTooltip(bool cut, const Row& row)
+{
+    std::vector<std::string> lines;
+    if (cut)
+        lines.push_back(RowLine(row));
+    if (!row.Identifier.empty() && row.Identifier != row.Text)
+        lines.push_back("Name in the game's code: " + row.Identifier);
+    if (!row.Reason.empty())
+        lines.push_back(row.Reason);
+    return Join(lines, "\n");
+}
+
 
 bool IsSameDocument(const std::weak_ptr<const ScribeDocument>& shown, const std::shared_ptr<ScribeDocument>& document)
 {
@@ -123,26 +268,149 @@ int IndexOf(const std::vector<std::string>& options, const std::string& value)
     return found == options.end() ? 0 : static_cast<int>(found - options.begin());
 }
 
-// An inspector field row: the label cell and the field cell that every inspector row has. `tooltip` goes on the
-// label; null for none.
-void AddFieldRow(UIElement& details, const char* label, std::unique_ptr<UIElement> field,
+// The options of the Input field: each input that the game registers under its caption and unit ("Soldiers ready
+// (count)"), with its name as the value, and the current name when no loaded code registers it.
+std::vector<Dropdown::Option> InputOptions(const AIECS::AiRegistry* registry, const std::string& current)
+{
+    std::vector<Dropdown::Option> options;
+    bool hasCurrent = current.empty();
+    for (const AIECS::AiRegistry::NamedInput& input :
+         registry ? registry->GetNamedInputs() : std::vector<AIECS::AiRegistry::NamedInput>{})
+    {
+        Dropdown::Option option;
+        option.value = input.Name;
+        option.label = input.Caption.empty() ? input.Name : input.Caption;
+        if (!input.Unit.empty())
+            option.label += " (" + input.Unit + ")";
+        options.push_back(std::move(option));
+        hasCurrent = hasCurrent || input.Name == current;
+    }
+    if (!hasCurrent)
+        options.push_back({current, current});
+    return options;
+}
+
+int IndexOfValue(const std::vector<Dropdown::Option>& options, const std::string& value)
+{
+    const auto found = std::find_if(options.begin(), options.end(),
+                                    [&value](const Dropdown::Option& option) { return option.value == value; });
+    return found == options.end() ? 0 : static_cast<int>(found - options.begin());
+}
+
+// Gives a row outside an Inspector section the Inspector's single-line label and field columns (theme/inspector.css).
+void ApplyInspectorColumnClasses(UIElement* row)
+{
+    if (!row)
+        return;
+    row->AddClass("inspector-column-row");
+    for (const std::unique_ptr<UIElement>& child : row->GetChildren())
+    {
+        if (child->HasClass("inspector-label-cell"))
+            child->AddClass("inspector-column-label-cell");
+        else if (child->HasClass("inspector-field"))
+            child->AddClass("inspector-column-field");
+    }
+}
+
+// An inspector field row: the label cell and the field cell that every inspector row has. `id` names the field, so
+// that a build of the fields gives the focus back to the field that had it; null for a field that takes no focus.
+// `tooltip` goes on the label; null for none.
+void AddFieldRow(UIElement& details, const char* id, const char* label, std::unique_ptr<UIElement> field,
                  const char* tooltip = nullptr)
 {
+    if (id)
+        field->SetId(id);
     UIElement* row = InspectorUI::AddRow(&details);
     InspectorUI::AddLabel(row, label, tooltip);
     InspectorUI::AddFieldContainer(row)->AddChild(std::move(field));
+    ApplyInspectorColumnClasses(row);
 }
 
 // An inspector action row: the action in the field column under an empty label, as the Inspector's lists add an
-// item.
-void AddActionRow(UIElement& details, std::unique_ptr<UIElement> action)
+// item. `id` names the action, so that a build of the fields gives the focus back to it. Returns the field column.
+UIElement* AddActionRow(UIElement& details, const char* id, std::unique_ptr<UIElement> action)
 {
-    InspectorUI::AddActionRow(&details, "scribe-action-row")->AddChild(std::move(action));
+    action->SetId(id);
+    UIElement* column = InspectorUI::AddActionRow(&details, "scribe-action-row");
+    if (!column)
+        return nullptr;
+    ApplyInspectorColumnClasses(column->GetParent());
+    column->AddChild(std::move(action));
+    return column;
+}
+
+// An action that is off, in its own action row: its tooltip and a line under it give `reason`, with the fix.
+void AddOffActionRow(UIElement& details, const char* id, std::unique_ptr<Button> action, const std::string& reason)
+{
+    action->SetEnabled(false);
+    action->SetTooltip(reason);
+    UIElement* column = AddActionRow(details, id, std::move(action));
+    InspectorUI::AddTextBlock(column, reason, "inspector-field-caption");
+}
+
+// Why Add Child State is off on a state at the deepest level that the file holds.
+std::string DeepestStateReason()
+{
+    return "A program can be " + std::to_string(AI::StateTreeProgram::kMaxDepth) +
+           " levels deep, so this state cannot have a child. Add the state under a state higher in the outline.";
+}
+
+// The stable id of the state that the selection goes to when `state` is removed: its next sibling, else the sibling
+// before it, else its parent.
+uint32 NeighborAfterRemoval(const AI::StateTreeDefinition& definition, uint16 state)
+{
+    const uint32 parent = definition.States[state].ParentId;
+    uint32 neighbor = parent;
+    for (uint16 index = 0; index < definition.States.size(); ++index)
+    {
+        if (index == state || definition.States[index].ParentId != parent)
+            continue;
+        if (index > state)
+            return definition.States[index].Id;
+        neighbor = definition.States[index].Id;
+    }
+    return neighbor;
 }
 
 std::unique_ptr<Label> TextLabel(const char* className, std::string text)
 {
     return UI::Element<Label>().Class(className).Set(&Label::SetText, std::move(text)).Build();
+}
+
+// The class in ScribePanel.css of the name of a transition to a missing state: the warning tone.
+constexpr const char* kMissingTargetClass = "scribe-row-missing";
+// The class in ScribePanel.css of the name of a selected row: the bright tone.
+constexpr const char* kSelectedTextClass = "scribe-row-text-selected";
+
+// The label of the row's name in the outline. A missing target keeps the warning tone when its row is selected.
+std::unique_ptr<Label> RowNameLabel(const Row& row, bool selected)
+{
+    std::unique_ptr<Label> label = TextLabel("scribe-row-text", row.Text);
+    if (row.MissingTarget)
+        label->AddClass(kMissingTargetClass);
+    else if (selected)
+        label->AddClass(kSelectedTextClass);
+    return label;
+}
+
+// The class in ScribePanel.css of a detail that keeps its width: the name beside it takes the cut.
+constexpr const char* kKeptDetailClass = "scribe-row-detail-kept";
+
+// The label of the row's detail in the outline. On a transition to a missing state the detail keeps the width that
+// FitRowTexts gives it, and the name takes the cut.
+std::unique_ptr<Label> RowDetailLabel(const Row& row)
+{
+    std::unique_ptr<Label> label = TextLabel("scribe-row-detail", row.Detail);
+    if (row.MissingTarget)
+        label->AddClass(kKeptDetailClass);
+    return label;
+}
+
+// Shows `text` in `label`, and hides the label when `text` is empty.
+void ShowText(Label& label, const std::string& text)
+{
+    label.SetText(text);
+    UIUtil::SetShown(label, !text.empty());
 }
 
 bool IsStateTreeExtension(std::string_view lowercaseExtension)
@@ -154,7 +422,7 @@ bool IsStateTreeExtension(std::string_view lowercaseExtension)
 // names in the same order ("1 condition, 1 event and 1 task are not registered: SeesEnemy, Alarm, Walk").
 struct RefusalSummary
 {
-    // The refused rows, without the rows of the Events and Inputs groups.
+    // The refused rows, one for each badge, the rows of the Events and Inputs groups too.
     size_t Rows = 0;
     // The refused rows whose cause is a name that no module registers.
     size_t NamedRows = 0;
@@ -170,7 +438,7 @@ RefusalSummary SummarizeRefusals(const std::vector<ScribeOutlineRow>& rows)
     RefusalSummary summary;
     for (const ScribeOutlineRow& row : rows)
     {
-        if (row.Refusal.empty() || row.RowKind == ScribeOutlineRow::Kind::Name)
+        if (row.Refusal.empty())
             continue;
         ++summary.Rows;
         if (!row.UnregisteredKind)
@@ -196,11 +464,39 @@ RefusalSummary SummarizeRefusals(const std::vector<ScribeOutlineRow>& rows)
     }
     if (ordered.empty())
         return summary;
-    std::string list;
-    for (size_t index = 0; index < counts.size(); ++index)
-        list += (index == 0 ? "" : index + 1 == counts.size() ? " and " : ", ") + counts[index];
-    summary.Names = list + (ordered.size() == 1 ? " is" : " are") + " not registered: " + Join(ordered, ", ");
+    summary.Names = Join(counts, ", ", " and ") + (ordered.size() == 1 ? " is" : " are") + " not registered: " +
+                    Join(ordered, ", ");
     return summary;
+}
+
+// The menu path that the empty state names. U+00A0 between its words keeps the path on one line.
+// The literal is split after "\xA0" because "A" is a hex digit.
+constexpr const char* kCreateMenuPath = "Create\xC2\xA0>\xC2\xA0" "AI\xC2\xA0Program";
+
+// The heading and the actions of the start notice ScribeStartNotice in ScribePanel.uxml. The layout gives its text.
+constexpr const char* kStartTitle = "This program has only its root state";
+constexpr const char* kStartAddTooltip = "Adds a state under the root, selects it and opens its name for editing.";
+constexpr const char* kStartGuideLabel = "Open Docs in Browser";
+constexpr const char* kStartGuideTooltip = "Opens the documentation page \"AI state trees\" in your web browser. Its "
+                                           "example shows a program file with states, tasks and transitions.";
+// The root is the first state: the states are depth first.
+constexpr uint16 kRootState = 0;
+
+// The heading "An example" of docs/ai/ai-state-trees.mdx, under WebPanel::kHelpDocsURL. A new name of that heading
+// breaks this link.
+constexpr const char* kStateTreeGuidePage = "ai/ai-state-trees/#an-example";
+
+// True when the program holds only its root state, as a new program does.
+bool HoldsOnlyTheRoot(const ScribeDocument* document)
+{
+    return document && document->GetSource().Definition.States.size() == 1;
+}
+
+void OpenStateTreeGuide()
+{
+    const std::string url = std::string(WebPanel::kHelpDocsURL) + kStateTreeGuidePage;
+    if (!Platform::OpenUrl(url))
+        Logger::Log::Error("Scribe: could not open {} in a web browser. Open the address in a browser.", url);
 }
 
 bool OpenInScribe(ScribeWorkspace& workspace, const std::filesystem::path& path)
@@ -208,6 +504,40 @@ bool OpenInScribe(ScribeWorkspace& workspace, const std::filesystem::path& path)
     workspace.Open(path);
     EditorPanelRegistry::Get().OpenPanel(kScribePanelId);
     return true;
+}
+
+// The place of Create > AI Program in the folder menu: directly under Navigation Grid (-1077).
+constexpr int32_t kCreateAiProgramPriority = -1076;
+
+// The stable id and the name of the root state of a new AI program.
+constexpr uint32 kNewAiProgramRootId = 1;
+constexpr const char* kNewAiProgramRootName = "Root";
+
+AIECS::AiStateTreeSource MakeNewAiProgram()
+{
+    AI::StateTreeDefinition::State root;
+    root.Id = kNewAiProgramRootId;
+    AIECS::AiStateTreeSource program;
+    program.Definition.States.push_back(std::move(root));
+    program.States.push_back({kNewAiProgramRootName, {}});
+    return program;
+}
+
+// Writes NewAIProgram.scribe in `folder` as one undo step: one root state with no tasks and no children, written by
+// the format's writer. A failed create logs its cause.
+EditorDirectoryItemOutcome CreateAiProgramInFolder(const std::filesystem::path& folder, UndoRedoService* undo)
+{
+    std::string text;
+    std::string error;
+    if (!AIECS::WriteAiStateTree(MakeNewAiProgram(), text, error))
+    {
+        Logger::Log::Error("Create AI Program: the writer refused the new program: {}", error);
+        return EditorDirectoryItemOutcome::CreateFailed();
+    }
+    return EditorDirectoryItemOutcome::Created(
+        CreateAssetFile(folder, "NewAIProgram", ".scribe", [&text](const std::string&) { return text; },
+                        "Create AI Program", undo, EngineCore::GetInstance().TryGetAssetManager())
+            .path);
 }
 } // namespace
 
@@ -219,6 +549,7 @@ void ScribePanel::Register(UndoRedoService* undo)
     EditorPanelDescriptor panel;
     panel.PanelId = kScribePanelId;
     panel.Title = "Scribe";
+    panel.TabIconClass = "dock-scribe-icon";
     // A program's outline is tall, so the panel docks in the Inspector's column.
     panel.DefaultDockAnchorPanelId = EditorPanelIds::Inspector;
     panel.Factory = [workspace]() -> std::unique_ptr<UIElement> { return std::make_unique<ScribePanel>(workspace); };
@@ -227,6 +558,10 @@ void ScribePanel::Register(UndoRedoService* undo)
     AssetOpenerRegistry::Get().Register(
         {"aiStateTree", &IsStateTreeExtension,
          [workspace](const std::filesystem::path& path) { return OpenInScribe(*workspace, path); }});
+
+    EditorMenuRegistry::Get().RegisterDirectoryMenuItem(
+        {"Create/AI Program", kCreateAiProgramPriority, EditorIcons::kPerson,
+         [undo](const std::filesystem::path& folder) { return CreateAiProgramInFolder(folder, undo); }});
 }
 
 ScribePanel::ScribePanel(std::shared_ptr<ScribeWorkspace> workspace)
@@ -235,6 +570,7 @@ ScribePanel::ScribePanel(std::shared_ptr<ScribeWorkspace> workspace)
 {
     AddClass("scribe-panel");
     RequestSubtreeStyleAssetPath("UI/panels/Scribe/ScribePanel.css");
+    RegisterEventHandler(kEventKeyDown, [this](UIEvent& event) { OnOutlineKey(event); });
 }
 
 ScribePanel::~ScribePanel()
@@ -284,6 +620,26 @@ void ScribePanel::OnPostLayout()
     }
     if (m_RevealSelectedRow)
         RevealSelectedRow();
+    UpdateRowTexts();
+}
+
+void ScribePanel::UpdateRowTexts()
+{
+    UIManager* manager = GetOwnerManager();
+    UIElement* content = m_OutlineContent.Get();
+    if (!manager || !content)
+        return;
+    const float width = content->GetLayoutWidth();
+    if (!m_RowTextsStale && width == m_RowTextsWidth)
+        return;
+    m_RowTextsStale = false;
+    m_RowTextsWidth = width;
+    const std::vector<std::unique_ptr<UIElement>>& elements = content->GetChildren();
+    for (size_t index = 0; index < elements.size() && index < m_Rows.size(); ++index)
+    {
+        const bool cut = FitRowTexts(*manager, *elements[index], m_Rows[index]);
+        elements[index]->SetTooltip(RowTooltip(cut, m_Rows[index]));
+    }
 }
 
 // Scrolls the outline the least distance that shows the whole selected row. Runs after a layout, because a
@@ -323,11 +679,32 @@ void ScribePanel::BindElements()
     m_SaveButton = FindById<Button>("ScribeSave"_sid);
     m_Empty = FindById<Label>("ScribeEmpty"_sid);
     m_Notice = FindById<Label>("ScribeNotice"_sid);
+    m_Start = FindById<EditorUI::InspectorNotice>("ScribeStartNotice"_sid);
+    m_Removed = FindById<EditorUI::InspectorNotice>("ScribeRemovedNotice"_sid);
     m_OutlineScroll = FindById<ScrollView>("ScribeOutline"_sid);
     m_Details = FindById<UIElement>("ScribeDetails"_sid);
+    m_DetailsFields = FindById<UIElement>("ScribeDetailsFields"_sid);
+    m_Heading = FindById<UIElement>("ScribeHeading"_sid);
+    m_HeadingHolder = FindById<Label>("ScribeHeadingHolder"_sid);
+    m_HeadingKind = FindById<Label>("ScribeHeadingKind"_sid);
+    m_HeadingName = FindById<Label>("ScribeHeadingName"_sid);
     m_OutlineContent = {};
+    // The outline takes the focus when a row is pressed, so that Delete removes the selected state.
+    if (ScrollView* outline = m_OutlineScroll.Get())
+        outline->SetFocusable(true);
     if (Button* save = m_SaveButton.Get())
         save->SetOnClick([this](UIEvent&) { SaveDocument(AfterSave::Stay); });
+    if (EditorUI::InspectorNotice* start = m_Start.Get())
+    {
+        start->SetTitle(kStartTitle);
+        start->SetAction(kAddChildStateLabel, kStartAddTooltip, [this]() { AddChildState(kRootState); });
+        start->SetSecondAction(kStartGuideLabel, kStartGuideTooltip, &OpenStateTreeGuide);
+    }
+    else
+    {
+        Logger::Log::Error("Scribe: ScribePanel.uxml has no InspectorNotice 'ScribeStartNotice', so the panel cannot "
+                           "show the start notice of a new program.");
+    }
     m_NeedsBuild = true;
     Refresh();
 }
@@ -354,6 +731,7 @@ void ScribePanel::Refresh()
     {
         m_Selected = {};
         m_SaveError.clear();
+        m_RemovedText.clear();
     }
     m_ShownDocument = document;
     m_ShownVersion = version;
@@ -382,7 +760,7 @@ std::string ScribePanel::NoticeText(bool narrow) const
     if (narrow)
     {
         AppendSentence(text, "Refused: " + FormatCount(summary.Rows, "row needs", "rows need") +
-                                 " a fix. Select a red row to see its fix.");
+                                 " a fix. Select a row marked Refused to see its fix.");
         return text;
     }
     if (summary.Rows == 1 && summary.NamedRows == 0)
@@ -391,18 +769,19 @@ std::string ScribePanel::NoticeText(bool narrow) const
         return text;
     }
     if (summary.NamedRows > 0)
-        AppendSentence(text, summary.Names + " (" + FormatCount(summary.NamedRows, "row", "rows") + ").");
+        AppendSentence(text, summary.Names + ".");
     if (const size_t others = summary.Rows - summary.NamedRows; others > 0)
         AppendSentence(text, FormatCount(others, summary.NamedRows > 0 ? "other row needs" : "row needs",
                                          summary.NamedRows > 0 ? "other rows need" : "rows need") +
                                  " a fix.");
-    AppendSentence(text, "Select a red row to see its fix.");
+    AppendSentence(text, "Select a row marked Refused to see its fix.");
     return text;
 }
 
 void ScribePanel::Build()
 {
     const ScribeDocument* document = GetDocument().get();
+    FollowSelectedState();
     m_Rows = document ? document->BuildOutline() : std::vector<ScribeOutlineRow>{};
 
     if (Label* name = m_FileName.Get())
@@ -414,17 +793,28 @@ void ScribePanel::Build()
     if (Label* empty = m_Empty.Get())
     {
         const std::string& openError = m_Workspace->GetOpenError();
-        empty->SetText(openError.empty() ? std::string("Open a state-tree program (.scribe) from the Assets panel to "
-                                                       "see its states here.")
+        empty->SetText(openError.empty() ? std::string("This panel edits AI programs (.scribe files). To make one, "
+                                                       "right-click a folder in the Assets panel and choose ") +
+                                               kCreateMenuPath + ". Double-click a program to open it here."
                                          : "The program did not open: " + openError);
         UIUtil::SetShown(*empty, !document);
     }
     ShowNotice();
+    if (EditorUI::InspectorNotice* removed = m_Removed.Get())
+    {
+        if (!document || document->GetVersion() != m_RemovedVersion)
+            m_RemovedText.clear();
+        removed->SetText(m_RemovedText);
+        UIUtil::SetShown(*removed, !m_RemovedText.empty());
+    }
+    if (EditorUI::InspectorNotice* start = m_Start.Get())
+        UIUtil::SetShown(*start, HoldsOnlyTheRoot(document));
     ScrollView* scroll = m_OutlineScroll.Get();
     if (scroll)
         UIUtil::SetShown(*scroll, document != nullptr);
+    const bool showsDetails = ShowsDetails(document);
     if (UIElement* details = m_Details.Get())
-        UIUtil::SetShown(*details, document != nullptr);
+        UIUtil::SetShown(*details, showsDetails);
 
     if (scroll && !m_OutlineContent.Get())
     {
@@ -434,31 +824,60 @@ void ScribePanel::Build()
     }
     if (UIElement* content = m_OutlineContent.Get())
         BuildOutline(*content);
-    if (UIElement* details = m_Details.Get())
+    if (UIElement* details = m_DetailsFields.Get())
+    {
+        if (!showsDetails)
+        {
+            details->RemoveAllChildren();
+            ShowHeading(nullptr);
+            return;
+        }
+        // The build replaces the fields; the field or the action that had the focus, as after Enter or Tab, gets it
+        // back. After Add Child State, the new state's Name field gets it. A text field selects its whole value, as
+        // Enter on an unchanged value does.
+        UIManager* manager = GetOwnerManager();
+        std::string focused = manager ? manager->GetFocusedElementId() : std::string();
+        if (!focused.empty() && !details->FindById(HashStringId(focused)))
+            focused.clear();
+        if (std::exchange(m_FocusNewStateName, false) && manager)
+            focused = kNameFieldId;
         BuildDetails(*details);
+        if (UIElement* restored = focused.empty() ? nullptr : details->FindById(HashStringId(focused)))
+        {
+            manager->SetFocusById(focused);
+            if (TextField* text = dynamic_cast<TextField*>(restored))
+                text->SelectAll();
+        }
+    }
 }
 
 void ScribePanel::BuildOutline(UIElement& content)
 {
     content.RemoveAllChildren();
     m_SelectedRow = {};
+    m_RowTextsStale = true;
     for (const ScribeOutlineRow& row : m_Rows)
     {
         const RowKey key{row.RowKind, row.State, row.Item};
         std::unique_ptr<UIElement> element =
             UI::Element<UIElement>()
                 .Class("scribe-row", "scribe-depth-" + std::to_string(std::min(row.Depth, kDeepestIndent)))
-                .On(kEventMouseDown, [this, key](UIEvent&) { Select(key); })
+                .On(kEventMouseDown,
+                    [this, key](UIEvent&)
+                    {
+                        Select(key);
+                        FocusOutline();
+                    })
                 .Build();
-        element->SetTooltip(RowLine(row));
         if (const char* kindClass = RowKindClass(row.RowKind))
             element->AddClass(kindClass);
         if (const char* kindWord = ScribeDocument::KindWord(row); kindWord[0] != '\0')
             element->AddChild(TextLabel("scribe-row-kind", kindWord));
-        element->AddChild(TextLabel("scribe-row-text", row.Text));
+        const bool selected = IsSelected(row);
+        element->AddChild(RowNameLabel(row, selected));
         if (!row.Detail.empty())
-            element->AddChild(TextLabel("scribe-row-detail", row.Detail));
-        if (IsSelected(row))
+            element->AddChild(RowDetailLabel(row));
+        if (selected)
         {
             element->AddClass("scribe-row-selected");
             m_SelectedRow = MakeWeakRef(element.get());
@@ -483,15 +902,14 @@ void ScribePanel::BuildDetails(UIElement& details)
                                        [this](const ScribeOutlineRow& row) { return IsSelected(row); });
     if (selected == m_Rows.end())
     {
-        details.AddChild(TextLabel("scribe-details-hint",
-                                   "Select a row to edit it. A state edits its name and its enter condition. An option "
-                                   "also edits its weight and rank. A consideration edits its input and its range. An "
-                                   "event transition edits its event."));
+        ShowHeading(nullptr);
+        details.AddChild(TextLabel("scribe-details-hint", NoSelectionHint()));
         return;
     }
-    details.AddChild(TextLabel("scribe-details-heading", GetDocument()->GetRowPath(*selected)));
-    if (!selected->Refusal.empty())
-        details.AddChild(std::make_unique<EditorUI::InspectorNotice>(selected->Refusal,
+    ShowHeading(&*selected);
+    // The heading names the row, so the notice gives the refusal without the row's path.
+    if (!selected->Reason.empty())
+        details.AddChild(std::make_unique<EditorUI::InspectorNotice>(selected->Reason,
                                                                      EditorUI::InspectorNotice::Kind::Error));
     switch (selected->RowKind)
     {
@@ -504,14 +922,33 @@ void ScribePanel::BuildDetails(UIElement& details)
     case ScribeOutlineRow::Kind::Consideration:
         AddConsiderationFields(details, selected->State, selected->Item);
         break;
-    case ScribeOutlineRow::Kind::Transition: AddTransitionEventField(details, selected->State, selected->Item); break;
+    case ScribeOutlineRow::Kind::Transition: AddTransitionEventField(details, *selected); break;
+    case ScribeOutlineRow::Kind::Task: details.AddChild(TextLabel("scribe-details-hint", RowTitle(*selected))); break;
+    // The heading names the row and the notice gives its refusal; the row has no field.
     case ScribeOutlineRow::Kind::Program:
-    case ScribeOutlineRow::Kind::Task:
     case ScribeOutlineRow::Kind::Group:
-    case ScribeOutlineRow::Kind::Name:
-        details.AddChild(TextLabel("scribe-details-hint", RowTitle(*selected)));
-        break;
+    case ScribeOutlineRow::Kind::Name: break;
     }
+}
+
+void ScribePanel::ShowHeading(const ScribeOutlineRow* row)
+{
+    UIElement* heading = m_Heading.Get();
+    Label* holder = m_HeadingHolder.Get();
+    Label* kind = m_HeadingKind.Get();
+    Label* name = m_HeadingName.Get();
+    if (!heading || !holder || !kind || !name)
+        return;
+    UIUtil::SetShown(*heading, row != nullptr);
+    if (!row)
+        return;
+    // The row's path ends with its title, so the words before the title name the state that holds the row.
+    const std::string path = GetDocument()->GetRowPath(*row);
+    const std::string title = RowTitle(*row);
+    ShowText(*holder, path.size() > title.size() ? path.substr(0, path.size() - title.size() - 1) : std::string());
+    ShowText(*kind, ScribeDocument::KindWord(*row));
+    name->SetText(row->Text);
+    UIUtil::SetClassPresent(*name, kMissingTargetClass, row->MissingTarget);
 }
 
 void ScribePanel::AddStateFields(UIElement& details, uint16 state)
@@ -527,7 +964,7 @@ void ScribePanel::AddStateFields(UIElement& details, uint16 state)
         if (const std::shared_ptr<ScribeDocument> edited = weak.lock())
             edited->RenameState(state, nameField->GetValue());
     });
-    AddFieldRow(details, "Name", std::move(name));
+    AddFieldRow(details, kNameFieldId, "Name", std::move(name));
 
     const uint16 condition = source.Definition.States[state].EnterCondition;
     const std::string current = condition < source.ConditionNames.size() ? source.ConditionNames[condition] : "";
@@ -542,7 +979,105 @@ void ScribePanel::AddStateFields(UIElement& details, uint16 state)
         if (const std::shared_ptr<ScribeDocument> edited = weak.lock())
             edited->SetEnterCondition(state, value == kNoneOption ? std::string_view() : std::string_view(value));
     });
-    AddFieldRow(details, "Enter if", std::move(enterIf));
+    AddFieldRow(details, "ScribeFieldEnterIf", "Enter if", std::move(enterIf));
+    // The actions come before the fields that only some states have, so Add Child State is at the same place on each
+    // state. A second click there after an add adds a child of the new state.
+    AddStateActions(details, state);
+}
+
+void ScribePanel::AddStateActions(UIElement& details, uint16 state)
+{
+    const std::shared_ptr<ScribeDocument>& document = GetDocument();
+    auto add = std::make_unique<EditorUI::InspectorActionButton>(kAddChildStateLabel, "inspector-action-add");
+    add->AddClass(kFillActionClass);
+    if (document->CanAddChildState(state))
+    {
+        add->SetTooltip(kAddChildStateTooltip);
+        add->SetOnClick([this, state](UIEvent&) { AddChildState(state); });
+        AddActionRow(details, kAddChildStateId, std::move(add));
+    }
+    else
+    {
+        const std::vector<AIECS::AiStateTreeSource::StateText>& texts = document->GetSource().States;
+        const bool runsProgram = state < texts.size() && !texts[state].Program.IsNull();
+        AddOffActionRow(details, kAddChildStateId, std::move(add), runsProgram ? kRunStateReason : DeepestStateReason());
+    }
+
+    auto remove = std::make_unique<EditorUI::InspectorActionButton>("Remove State", "inspector-action-remove");
+    remove->AddClass(kFillActionClass);
+    if (document->GetSource().Definition.States[state].ParentId == AI::StateTreeDefinition::kNoParent)
+    {
+        AddOffActionRow(details, kRemoveStateId, std::move(remove), kRootStaysReason);
+        return;
+    }
+    remove->SetTooltip(kRemoveStateTooltip);
+    remove->SetOnClick([this, state](UIEvent&) { RemoveState(state); });
+    AddActionRow(details, kRemoveStateId, std::move(remove));
+}
+
+void ScribePanel::AddChildState(uint16 parent)
+{
+    const std::shared_ptr<ScribeDocument>& document = GetDocument();
+    if (!document)
+        return;
+    const uint16 added = document->AddChildState(parent);
+    if (added == Row::kNoState)
+        return;
+    m_FocusNewStateName = true;
+    Select({Row::Kind::State, added, 0});
+}
+
+void ScribePanel::RemoveState(uint16 state)
+{
+    const std::shared_ptr<ScribeDocument>& document = GetDocument();
+    if (!document || state >= document->GetSource().Definition.States.size())
+        return;
+    const uint32 neighbor = NeighborAfterRemoval(document->GetSource().Definition, state);
+    const std::string name = AIECS::StateTitle(document->GetSource(), state);
+    const uint16 removed = document->RemoveState(state);
+    if (removed == 0)
+        return;
+    Select({Row::Kind::State, document->FindState(neighbor), 0});
+    m_RemovedText = RemovedText(name, removed);
+    m_RemovedVersion = document->GetVersion();
+    // The outline keeps the focus, so that Delete removes the next state and the build gives the focus to no action.
+    FocusOutline();
+}
+
+void ScribePanel::OnOutlineKey(UIEvent& event)
+{
+    // A key typed into a field of the details belongs to the field.
+    if (event.Target != m_OutlineScroll.Get() || m_Selected.RowKind != Row::Kind::State ||
+        m_Selected.State == Row::kNoState ||
+        !MatchesCatalogShortcut(kShortcutGroup, kRemoveStateShortcut, event.Key, event.Mods))
+        return;
+    // An undo can move the state before the next build, so the stable id gives its index now.
+    const ScribeDocument* document = GetDocument().get();
+    const uint16 state = document ? document->FindState(m_Selected.StateId) : Row::kNoState;
+    if (state == Row::kNoState)
+        return;
+    RemoveState(state);
+    event.Stop();
+}
+
+void ScribePanel::FocusOutline()
+{
+    UIManager* manager = GetOwnerManager();
+    ScrollView* outline = m_OutlineScroll.Get();
+    if (manager && outline)
+        manager->FocusElement(outline);
+}
+
+void ScribePanel::FollowSelectedState()
+{
+    const ScribeDocument* document = GetDocument().get();
+    if (!document || m_Selected.State == Row::kNoState)
+        return;
+    const uint16 state = document->FindState(m_Selected.StateId);
+    if (state == Row::kNoState)
+        m_Selected = {};
+    else
+        m_Selected.State = state;
 }
 
 std::unique_ptr<FloatField> ScribePanel::MakeFloatEdit(float value, float minimum, FloatEdit edit)
@@ -564,6 +1099,29 @@ std::unique_ptr<FloatField> ScribePanel::MakeFloatEdit(float value, float minimu
             edit(*document, changed, ScribeDocument::Phase::Commit);
     });
     return field;
+}
+
+std::unique_ptr<EditorUI::FloatRangeField> ScribePanel::MakeRangeEdit(float first, float second, RangeEdit edit)
+{
+    auto range = std::make_unique<EditorUI::FloatRangeField>();
+    range->SetRange(first, second);
+    if (FloatField* firstField = range->GetFirstField())
+        firstField->SetId("ScribeFieldRangeFirst");
+    if (FloatField* secondField = range->GetSecondField())
+        secondField->SetId("ScribeFieldRangeSecond");
+    std::weak_ptr<ScribeDocument> weak = GetDocument();
+    range->SetOnRangeChanging([this, weak, edit](float changingFirst, float changingSecond) {
+        if (const std::shared_ptr<ScribeDocument> document = weak.lock())
+        {
+            edit(*document, changingFirst, changingSecond, ScribeDocument::Phase::Preview);
+            ShowPreview();
+        }
+    });
+    range->SetOnRangeChanged([weak, edit](float changedFirst, float changedSecond) {
+        if (const std::shared_ptr<ScribeDocument> document = weak.lock())
+            edit(*document, changedFirst, changedSecond, ScribeDocument::Phase::Commit);
+    });
+    return range;
 }
 
 void ScribePanel::ShowPreview()
@@ -603,7 +1161,7 @@ void ScribePanel::AddOptionFields(UIElement& details, uint16 state)
         return;
     std::weak_ptr<ScribeDocument> weak = document;
 
-    AddFieldRow(details, "Weight",
+    AddFieldRow(details, "ScribeFieldWeight", "Weight",
                 MakeFloatEdit(option->Weight, 0.0f,
                               [state](ScribeDocument& edited, float32 value, ScribeDocument::Phase phase)
                               { edited.SetOptionWeight(state, value, phase); }),
@@ -617,21 +1175,44 @@ void ScribePanel::AddOptionFields(UIElement& details, uint16 state)
         if (const std::shared_ptr<ScribeDocument> edited = weak.lock())
             edited->SetOptionRank(state, static_cast<uint8>(value));
     });
-    AddFieldRow(details, "Rank", std::move(rank),
-                "Options compete by rank first. The options of the highest rank that score above 0 compete by score; "
-                "an option of a lower rank wins only when no option of a higher rank scores above 0.");
+    AddFieldRow(details, "ScribeFieldRank", "Rank", std::move(rank),
+                "The highest rank that has an option with a score above 0 wins; the score decides inside that rank.");
 
+    AddConsiderationAction(details, state);
+}
+
+void ScribePanel::AddConsiderationAction(UIElement& details, uint16 state)
+{
     auto add = std::make_unique<EditorUI::InspectorActionButton>("Add Consideration", "inspector-action-add");
     const std::vector<std::string> inputs = InputNames(m_Workspace->GetNames());
-    add->SetTooltip(inputs.empty() ? "Adds a consideration. The game registers no input, so the consideration reads "
-                                     "'Input' and is refused until you choose an input that the game registers."
-                                   : "Adds a consideration that reads the first input that the game registers.");
-    const std::string input = inputs.empty() ? std::string(kNewInputName) : inputs.front();
-    add->SetOnClick([weak, state, input](UIEvent&) {
-        if (const std::shared_ptr<ScribeDocument> edited = weak.lock())
-            edited->AddConsideration(state, input);
-    });
-    AddActionRow(details, std::move(add));
+    if (inputs.empty())
+    {
+        AddOffActionRow(details, kAddConsiderationId, std::move(add),
+                        "The game registers no AI input, so Add Consideration is off. Register an input in the game's "
+                        "code with " +
+                            std::string(AIECS::RegistrationMacro("input")) + ".");
+        return;
+    }
+    add->SetTooltip("Adds a consideration and selects it. Choose its input in Input.");
+    const std::string input = inputs.front();
+    add->SetOnClick([this, state, input](UIEvent&) { AddConsideration(state, input); });
+    AddActionRow(details, kAddConsiderationId, std::move(add));
+}
+
+void ScribePanel::AddConsideration(uint16 state, const std::string& input)
+{
+    const std::shared_ptr<ScribeDocument>& document = GetDocument();
+    if (!document)
+        return;
+    uint16 utility = Row::kNoState;
+    const AI::OptionSet::Option* option = document->FindOption(state, utility);
+    if (!option)
+        return;
+    const uint16 added = option->ConsiderationCount;
+    document->AddConsideration(state, input);
+    option = document->FindOption(state, utility);
+    if (option && option->ConsiderationCount > added)
+        Select({Row::Kind::Consideration, state, added});
 }
 
 void ScribePanel::AddUtilityFields(UIElement& details, uint16 state)
@@ -641,7 +1222,7 @@ void ScribePanel::AddUtilityFields(UIElement& details, uint16 state)
     if (definition.Policy != AI::StateTreePolicy::Utility)
         return;
     const AI::OptionSet& options = definition.Utility;
-    AddFieldRow(details, "Commitment margin",
+    AddFieldRow(details, "ScribeFieldCommitmentMargin", "Commitment margin",
                 MakeFloatEdit(options.CommitmentMargin, 0.0f,
                               [state](ScribeDocument& edited, float32 value, ScribeDocument::Phase phase)
                               { edited.SetCommitmentMargin(state, value, phase); }),
@@ -657,11 +1238,11 @@ void ScribePanel::AddUtilityFields(UIElement& details, uint16 state)
             edited->SetMinimumTicks(state, static_cast<uint32>(value));
     });
     // AiClock::kDefaultRateHz is 20, and a game can set AiClock::RateHz, so the field counts AI ticks.
-    AddFieldRow(details, "Minimum ticks", std::move(ticks),
+    AddFieldRow(details, "ScribeFieldHoldTime", "Hold time (ticks)", std::move(ticks),
                 "The AI ticks that an active option holds against a challenger of the same rank. At the default AI "
                 "rate of 20 ticks per second, 20 ticks are 1 second; a game can set another rate.");
 
-    AddFieldRow(details, "Noise margin",
+    AddFieldRow(details, "ScribeFieldNoiseMargin", "Noise margin",
                 MakeFloatEdit(options.NoiseMargin, 0.0f,
                               [state](ScribeDocument& edited, float32 value, ScribeDocument::Phase phase)
                               { edited.SetNoiseMargin(state, value, phase); }),
@@ -682,58 +1263,62 @@ void ScribePanel::AddConsiderationFields(UIElement& details, uint16 state, uint1
     std::weak_ptr<ScribeDocument> weak = document;
 
     const std::string currentInput = current.Column < source.InputNames.size() ? source.InputNames[current.Column] : "";
-    const std::vector<std::string> inputs = NameOptions(InputNames(m_Workspace->GetNames()), currentInput, false);
+    const std::vector<Dropdown::Option> inputs = InputOptions(m_Workspace->GetNames(), currentInput);
     auto input = std::make_unique<Dropdown>();
-    input->SetOptionsFromLabels(inputs, IndexOf(inputs, currentInput));
+    input->SetOptions(inputs, IndexOfValue(inputs, currentInput));
     input->SetTooltip("The value that the consideration reads. The list holds the inputs that the game registers.");
     input->SetOnValueChanged([weak, state, consideration](const std::string& value) {
         if (const std::shared_ptr<ScribeDocument> edited = weak.lock())
             edited->SetConsiderationInput(state, consideration, value);
     });
-    AddFieldRow(details, "Input", std::move(input));
+    AddFieldRow(details, "ScribeFieldInput", "Input", std::move(input));
 
-    const float32 max = current.Max;
-    const float32 min = current.Min;
-    AddFieldRow(details, "Minimum",
-                MakeFloatEdit(min, std::numeric_limits<float>::lowest(),
-                              [state, consideration, max](ScribeDocument& edited, float32 value,
-                                                          ScribeDocument::Phase phase)
-                              { edited.SetConsiderationRange(state, consideration, value, max, phase); }),
-                "The input value that maps to 0 on the curve. The curve gives the score between Minimum and "
-                "Maximum. Minimum can be above Maximum: the curve then starts at the higher input value and ends "
-                "at the lower one.");
-    AddFieldRow(details, "Maximum",
-                MakeFloatEdit(max, std::numeric_limits<float>::lowest(),
-                              [state, consideration, min](ScribeDocument& edited, float32 value,
-                                                          ScribeDocument::Phase phase)
-                              { edited.SetConsiderationRange(state, consideration, min, value, phase); }),
-                "The input value that maps to 1 on the curve. The curve gives the score between Minimum and "
-                "Maximum. Minimum can be above Maximum: the curve then starts at the higher input value and ends "
-                "at the lower one.");
+    AddFieldRow(details, nullptr, "Range",
+                MakeRangeEdit(current.Min, current.Max,
+                              [state, consideration](ScribeDocument& edited, float32 first, float32 second,
+                                                     ScribeDocument::Phase phase)
+                              { edited.SetConsiderationRange(state, consideration, first, second, phase); }),
+                "The curve starts at the first value and ends at the second. Each preset curve with a positive shape "
+                "scores lowest at its start, so set the first value above the second to score high when the input is "
+                "low.");
 
     auto curve = TextLabel("scribe-details-value", ScribeDocument::CurveWord(
                                                       source.States[utility].Curves[option->FirstConsideration +
                                                                                     consideration].Preset));
-    AddFieldRow(details, "Curve", std::move(curve),
-                "The shape of the score between Minimum and Maximum. Edit the curve in the program file (.scribe).");
+    AddFieldRow(details, nullptr, "Curve", std::move(curve),
+                "The shape of the score over the range. Edit the curve in the program file (.scribe).");
 
     auto remove = std::make_unique<EditorUI::InspectorActionButton>("Remove Consideration", "inspector-action-remove");
     remove->SetOnClick([weak, state, consideration](UIEvent&) {
         if (const std::shared_ptr<ScribeDocument> edited = weak.lock())
             edited->RemoveConsideration(state, consideration);
     });
-    AddActionRow(details, std::move(remove));
+    AddActionRow(details, kRemoveConsiderationId, std::move(remove));
+    // The fields end at the bottom of the panel, so Add Consideration is last, in the place that it has on the
+    // option: a second click after Add adds again and does not remove the new row.
+    AddConsiderationAction(details, state);
 }
 
-void ScribePanel::AddTransitionEventField(UIElement& details, uint16 state, uint16 transition)
+void ScribePanel::AddTransitionEventField(UIElement& details, const ScribeOutlineRow& row)
 {
+    const uint16 state = row.State;
+    const uint16 transition = row.Item;
     const std::shared_ptr<ScribeDocument>& document = GetDocument();
     const AIECS::AiStateTreeSource& source = document->GetSource();
     const AI::StateTreeDefinition::Transition& definition = source.Definition.States[state].Transitions[transition];
     if (definition.Trigger != AI::StateTreeTrigger::Event)
     {
-        details.AddChild(TextLabel("scribe-details-hint", "This transition fires on a condition, a completion or a "
-                                                          "timeout. Choose an event on an event transition."));
+        if (row.Reason.empty())
+            details.AddChild(TextLabel("scribe-details-hint", "This transition fires on a condition, a completion or "
+                                                              "a timeout. Choose an event on an event transition."));
+        return;
+    }
+    if (const GUID signal = AIECS::EventSignal(source, definition.Event); !signal.IsNull())
+    {
+        if (row.Reason.empty())
+            details.AddChild(TextLabel("scribe-details-hint", "This transition fires on the signal " +
+                                                                  signal.ToString() +
+                                                                  ". Change its signal in the program file (.scribe)."));
         return;
     }
     const std::string current = definition.Event < source.EventNames.size() ? source.EventNames[definition.Event] : "";
@@ -748,19 +1333,31 @@ void ScribePanel::AddTransitionEventField(UIElement& details, uint16 state, uint
         if (const std::shared_ptr<ScribeDocument> edited = weak.lock())
             edited->SetTransitionEvent(state, transition, value);
     });
-    AddFieldRow(details, "Event", std::move(event));
+    AddFieldRow(details, "ScribeFieldEvent", "Event", std::move(event));
 }
 
 void ScribePanel::Select(RowKey key)
 {
+    const ScribeDocument* document = GetDocument().get();
+    if (document && key.State < document->GetSource().Definition.States.size())
+        key.StateId = document->GetSource().Definition.States[key.State].Id;
     m_Selected = key;
+    m_RemovedText.clear();
     RequestBuild();
 }
 
 bool ScribePanel::IsSelected(const ScribeOutlineRow& row) const
 {
+    // A row of no state has no field; it selects only to show its refusal.
     return row.RowKind == m_Selected.RowKind && row.State == m_Selected.State && row.Item == m_Selected.Item &&
-           row.State != ScribeOutlineRow::kNoState;
+           (row.State != ScribeOutlineRow::kNoState || !row.Refusal.empty());
+}
+
+bool ScribePanel::ShowsDetails(const ScribeDocument* document) const
+{
+    const bool hasSelection =
+        std::any_of(m_Rows.begin(), m_Rows.end(), [this](const ScribeOutlineRow& row) { return IsSelected(row); });
+    return document && (hasSelection || !HoldsOnlyTheRoot(document));
 }
 
 void ScribePanel::SaveDocument(AfterSave after)

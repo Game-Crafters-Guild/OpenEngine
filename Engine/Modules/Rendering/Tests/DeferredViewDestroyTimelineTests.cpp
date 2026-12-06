@@ -137,9 +137,7 @@ class DeferredViewDestroyTimelineTest : public ::testing::Test
         }
 
         // Verify the instrument before trusting any reading from it: a zero VUID
-        // count proves nothing unless the layer is actually running. The
-        // VkInstance is process-wide, so a device created without the layer
-        // earlier in the process would silently disarm every assertion here.
+        // count proves nothing unless the layer is actually running on this device.
         if (!m_Device->GetValidationStats().Enabled)
         {
             m_Device->Shutdown();
@@ -169,6 +167,7 @@ class DeferredViewDestroyTimelineTest : public ::testing::Test
         m_DstTex = CreateStorageImage("DeferredViewDestroy.Dst");
         ASSERT_TRUE(m_SrcTex.IsValid());
         ASSERT_TRUE(m_DstTex.IsValid());
+        ASSERT_NO_FATAL_FAILURE(MoveImagesToStorageLayout());
 
         m_SrcView = MakeMipView(m_SrcTex, "DeferredViewDestroy.SrcView");
         ASSERT_TRUE(m_SrcView.IsValid());
@@ -202,6 +201,23 @@ class DeferredViewDestroyTimelineTest : public ::testing::Test
                                         TextureUsage::ShaderResource);
         td.debugName = debugName;
         return m_Device->CreateTexture(td);
+    }
+
+    // A storage-image descriptor claims the general layout, and a new image is in the
+    // undefined layout. One frame moves both images to that layout before any dispatch.
+    void MoveImagesToStorageLayout()
+    {
+        ASSERT_TRUE(m_Device->BeginFrame());
+        auto cl = m_Device->CreateCommandList(IDevice::QueueType::Compute);
+        ASSERT_NE(cl, nullptr);
+        cl->Begin();
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(m_SrcTex, ResourceState::Undefined, ResourceState::UnorderedAccess));
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(m_DstTex, ResourceState::Undefined, ResourceState::UnorderedAccess));
+        cl->End();
+        std::vector<CommandList*> lists{cl.get()};
+        m_Device->ExecuteCommandLists(lists);
+        m_Device->FinalizeFrame();
+        m_Device->WaitForIdle();
     }
 
     TextureViewHandle MakeMipView(TextureHandle tex, const char* debugName)

@@ -4,12 +4,15 @@
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/PerViewReadbackRings.h"
+#include "Types/FlatMap.h"
+#include "Types/ScopedSubscription.h"
 
 #include <cstdint>
-#include <unordered_map>
 
 namespace GameEngine::Engine::Renderer
 {
+
+class ViewRegistry;
 
 // Every-frame GPU->CPU readback of AutoExposureNode's adaptation state, per
 // view, on the RGReadbackRing completion contract (token-gated via the generic
@@ -41,12 +44,13 @@ class ExposureReadbackFeature : public IRenderFeature
         return state.PreExposure > 0.0f ? state.PreExposure : 1.0f;
     }
 
-    ExposureReadbackFeature();
+    // `views` is the registry whose released views the feature frees. Construct on the render thread:
+    // ViewRegistry::RegisterViewReleased takes no lock.
+    explicit ExposureReadbackFeature(ViewRegistry& views);
     ~ExposureReadbackFeature() override;
 
-    // Enabling registers the view; disabling releases its ring and latch
-    // (device buffer destroys are timeline-deferred, so in-flight copies are
-    // safe). Both are idempotent — callers may sync the flag every frame.
+    // Enabling registers the view. Disabling, or a release of the view, frees its ring and latch; the
+    // device defers the buffer destroys past the frames in flight. Idempotent: callers may sync it every frame.
     void SetReadbackEnabled(Rendering::ViewId viewId, bool enabled);
     bool IsReadbackEnabled(Rendering::ViewId viewId) const;
 
@@ -80,6 +84,9 @@ class ExposureReadbackFeature : public IRenderFeature
         uint64_t FrameIndex = 0;
     };
 
+    // Frees the view's ring and latch (ViewRegistry::RegisterViewReleased, and a disable).
+    void ReleaseView(Rendering::ViewId viewId);
+
     // CPU-side per-view state; the rings themselves live in m_Rings so the
     // shared helper owns the whole readback lifecycle.
     struct ViewState
@@ -92,7 +99,11 @@ class ExposureReadbackFeature : public IRenderFeature
 
     Rendering::IDevice* m_Device = nullptr;
     Rendering::RenderGraph::PerViewReadbackRings<SlotTag> m_Rings;
-    std::unordered_map<Rendering::ViewId, ViewState> m_Views;
+    // One entry per view that turned the readback on (the editor views and the views that draw lens
+    // flares under auto exposure): few, so a sorted flat map.
+    FlatMap<Rendering::ViewId, ViewState> m_Views;
+    // Declared last: unregisters before the rings and the views it frees are destroyed.
+    ScopedSubscription m_ViewReleased;
 };
 
 } // namespace GameEngine::Engine::Renderer

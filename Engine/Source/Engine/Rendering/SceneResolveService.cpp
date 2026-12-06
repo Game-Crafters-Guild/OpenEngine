@@ -184,18 +184,17 @@ class StepScope
     bool& m_InStep;
 };
 
-// Notes each submesh of a registered model with the material the model draws it with, the pairs
-// its entities draw unless they author their own material.
+// Notes each submesh of a registered model with the slot material the model draws it with, the
+// pairs its entities draw unless they hold their own material.
 void NoteModelDraws(SceneDrawWarm& warm, const ModelRenderResources& resources)
 {
-    if (!resources.modelAsset)
+    if (!resources.materialState)
         return;
-    const uint32 meshCount = static_cast<uint32>(resources.meshHandles.size());
-    for (uint32 submesh = 0; submesh < meshCount && submesh < resources.modelAsset->GetMeshCount(); ++submesh)
+    const std::vector<GUID>& follow = resources.materialState->FollowMaterials;
+    for (uint32 submesh = 0; submesh < resources.meshHandles.size() && submesh < follow.size(); ++submesh)
     {
-        const uint32 materialIndex = resources.modelAsset->GetMesh(submesh).MaterialIndex;
-        if (resources.materials && materialIndex < resources.materials->size())
-            warm.Note(resources.meshHandles[submesh], (*resources.materials)[materialIndex].derivedGuid);
+        if (!follow[submesh].IsNull())
+            warm.Note(resources.meshHandles[submesh], follow[submesh]);
     }
 }
 } // namespace
@@ -294,7 +293,7 @@ void SceneResolveService::Enqueue(ECS::World& world, RenderServices& renderServi
         return;
     if (!NeedsModel(*meshRenderer))
     {
-        RequestMaterial(renderServices, meshRenderer->materialAssetGuid.ToGuid(), SceneResolveBatch::None);
+        RequestDrawnMaterial(renderServices, *meshRenderer, SceneResolveBatch::None);
         return;
     }
     const GUID modelGuid = meshRenderer->modelAssetGuid.ToGuid();
@@ -317,7 +316,7 @@ SceneResolveBatch SceneResolveService::EnqueueWorld(ECS::World& world, RenderSer
             if (NeedsModel(meshRenderer))
                 Hold(renderServices, entity, meshRenderer.modelAssetGuid.ToGuid(), batch);
             else
-                RequestMaterial(renderServices, meshRenderer.materialAssetGuid.ToGuid(), batch);
+                RequestDrawnMaterial(renderServices, meshRenderer, batch);
         });
     return batch;
 }
@@ -366,7 +365,9 @@ void SceneResolveService::AddModelRecord(RenderServices& renderServices, ECS::En
         }
         else
         {
-            found->second->Load = std::make_unique<AssetFuture>(assets->LoadAssetAsync(modelGuid));
+            // The ready gate waits on every load the resolve asks for.
+            found->second->Load =
+                std::make_unique<AssetFuture>(assets->LoadAssetAsync(modelGuid, AssetLoadPriority::Awaited));
             m_LoadingModels.push_back(modelGuid);
         }
     }
@@ -448,16 +449,32 @@ void SceneResolveService::BindEntity(ECS::World& world, RenderServices& renderSe
         // An entity's own material (an authored override) draws its mesh too.
         renderServices.Materials().SceneWarm().Note(Rendering::MeshGPUHandle(resolved->meshGpuHandleId),
                                                     resolved->materialAssetGuid.ToGuid());
-        RequestMaterial(renderServices, resolved->materialAssetGuid.ToGuid(), batch);
+        RequestDrawnMaterial(renderServices, *resolved, batch);
     }
 }
 
-void SceneResolveService::EvictModels(const std::vector<GUID>& invalidatedModels)
+void SceneResolveService::RequestDrawnMaterial(RenderServices& renderServices,
+                                               const Components::MeshRenderer& meshRenderer, SceneResolveBatch batch)
+{
+    RequestMaterial(renderServices, DrawnMaterialGuid(renderServices.GetMeshGPURegistry(), meshRenderer), batch);
+}
+
+void SceneResolveService::RequestSlotMaterials(RenderServices& renderServices, const GUID& modelGuid)
+{
+    const auto state = renderServices.GetMeshGPURegistry().FindModelMaterials(modelGuid);
+    if (!state)
+        return;
+    for (const GUID& slotMaterial : state->SlotMaterials)
+        RequestMaterial(renderServices, slotMaterial, SceneResolveBatch::None);
+}
+
+void SceneResolveService::EvictModels(RenderServices& renderServices, const std::vector<GUID>& invalidatedModels)
 {
     for (const GUID& modelGuid : invalidatedModels)
     {
         m_Kept.erase(modelGuid);
         m_ReportedMisses.erase(modelGuid);
+        RequestSlotMaterials(renderServices, modelGuid);
         auto found = m_Models.find(modelGuid);
         if (found == m_Models.end() || found->second->Load)
             continue;
@@ -469,7 +486,7 @@ void SceneResolveService::EvictModels(const std::vector<GUID>& invalidatedModels
         work.Missed = !assets;
         if (assets && !work.LandedAsset)
         {
-            work.Load = std::make_unique<AssetFuture>(assets->LoadAssetAsync(modelGuid));
+            work.Load = std::make_unique<AssetFuture>(assets->LoadAssetAsync(modelGuid, AssetLoadPriority::Awaited));
             m_LoadingModels.push_back(modelGuid);
         }
     }
@@ -497,7 +514,7 @@ void SceneResolveService::RequestMaterial(RenderServices& renderServices, const 
         }
         else
         {
-            found->second->Load = std::make_unique<AssetFuture>(assets->LoadAssetAsync(materialGuid));
+            found->second->Load = std::make_unique<AssetFuture>(assets->LoadAssetAsync(materialGuid, AssetLoadPriority::Awaited));
             m_LoadingMaterials.push_back(materialGuid);
         }
     }
@@ -657,7 +674,7 @@ void SceneResolveService::ResolveHeldEntity(ECS::World& world, RenderServices& r
     if (!NeedsModel(*meshRenderer))
     {
         // Resolved by another owner meanwhile, or it no longer names a model.
-        RequestMaterial(renderServices, meshRenderer->materialAssetGuid.ToGuid(), batch);
+        RequestDrawnMaterial(renderServices, *meshRenderer, batch);
         ReleaseEntity(world, entity, batch, false);
         return;
     }
@@ -682,7 +699,7 @@ void SceneResolveService::ResolveHeldEntity(ECS::World& world, RenderServices& r
     if (!kept)
     {
         ++m_Counts.MissedEntities;
-        RequestMaterial(renderServices, meshRenderer->materialAssetGuid.ToGuid(), batch);
+        RequestDrawnMaterial(renderServices, *meshRenderer, batch);
         ReleaseEntity(world, entity, batch, false);
         return;
     }

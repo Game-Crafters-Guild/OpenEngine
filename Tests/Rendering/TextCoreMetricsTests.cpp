@@ -1,37 +1,50 @@
-#include <gtest/gtest.h>
-#include <string>
-#include <filesystem>
+#include "Platform/Shell.h"
 #include "Rendering/Text/FTUtils.h"
+#include <filesystem>
+#include <string>
+#include <gtest/gtest.h>
 using GameEngine::Rendering::Text::FreeTypeLib;
 using GameEngine::Rendering::Text::FreeTypeFace;
+
+// Roboto-Regular, staged beside the executable by Tests/Rendering/CMakeLists.txt on every platform.
+static std::string StagedFontPath()
+{
+    return (GameEngine::Platform::GetExecutablePath().parent_path() /
+            "TestData/Text/Roboto-Regular.ttf").string();
+}
+
+#if defined(GE_HAVE_FREETYPE)
+// FreeType metrics are 26.6 fixed point: 64 units per pixel.
+constexpr float kFixedPointUnitsPerPixel = 64.0f;
+
+// Sum of the horizontal advances of the text's glyphs, in pixels.
+static float MeasureAdvanceWidth(FT_Face face, const char* text)
+{
+    float width = 0.0f;
+    for (const char* character = text; *character; ++character)
+    {
+        if (FT_Load_Char(face, static_cast<unsigned char>(*character), FT_LOAD_DEFAULT) == 0)
+            width += face->glyph->advance.x / kFixedPointUnitsPerPixel;
+    }
+    return width;
+}
+#endif
 
 TEST(TextCoreMetrics, WidthIncreasesWithMoreCharacters)
 {
 #if !defined(GE_HAVE_FREETYPE)
     GTEST_SKIP() << "FreeType not available";
 #else
-    // Try a common Windows font; if not found, test will skip
-    const char* windir = std::getenv("WINDIR");
-    if (!windir) GTEST_SKIP() << "No WINDIR env";
-    std::string fontsDir = std::string(windir) + "\\Fonts\\";
-    std::string font = fontsDir + "segoeui.ttf";
-    if (!std::filesystem::exists(font)) GTEST_SKIP() << "Font not found";
+    const std::string font = StagedFontPath();
+    ASSERT_TRUE(std::filesystem::exists(font)) << font << " is not staged";
 
     FreeTypeLib lib; ASSERT_TRUE(lib.Init());
     FreeTypeFace face; ASSERT_TRUE(face.NewFace(lib.Lib(), font.c_str()));
     face.SetPixelSizes(32);
 
-    auto measure = [&](const char* s){
-        float w = 0.0f;
-        for (const char* p = s; *p; ++p) {
-            if (FT_Load_Char(face.Face(), static_cast<unsigned char>(*p), FT_LOAD_DEFAULT) == 0)
-                w += face.Face()->glyph->advance.x / 64.0f;
-        }
-        return w;
-    };
-    float w1 = measure("Hi");
-    float w2 = measure("Hiii");
-    EXPECT_GT(w2, w1);
+    const float shortWidth = MeasureAdvanceWidth(face.Face(), "Hi");
+    const float longWidth = MeasureAdvanceWidth(face.Face(), "Hiii");
+    EXPECT_GT(longWidth, shortWidth);
 #endif
 }
 
@@ -40,22 +53,20 @@ TEST(TextCoreMetrics, HeightRoughlyEqualsFontSize)
 #if !defined(GE_HAVE_FREETYPE)
     GTEST_SKIP() << "FreeType not available";
 #else
-    const char* windir = std::getenv("WINDIR");
-    if (!windir) GTEST_SKIP() << "No WINDIR env";
-    std::string fontsDir = std::string(windir) + "\\Fonts\\";
-    std::string font = fontsDir + "segoeui.ttf";
-    if (!std::filesystem::exists(font)) GTEST_SKIP() << "Font not found";
+    const std::string font = StagedFontPath();
+    ASSERT_TRUE(std::filesystem::exists(font)) << font << " is not staged";
 
     FreeTypeLib lib; ASSERT_TRUE(lib.Init());
     FreeTypeFace face; ASSERT_TRUE(face.NewFace(lib.Lib(), font.c_str()));
     face.SetPixelSizes(48);
-    float h = 0.0f;
+    float lineHeight = 0.0f;
     if (face.Face()->size)
-        h = face.Face()->size->metrics.height / 64.0f;
+        lineHeight = face.Face()->size->metrics.height / kFixedPointUnitsPerPixel;
     else
-        h = (face.Face()->ascender - face.Face()->descender) / 64.0f;
-    EXPECT_GT(h, 30.0f);
-    EXPECT_LT(h, 80.0f);
+        lineHeight = (face.Face()->ascender - face.Face()->descender) / kFixedPointUnitsPerPixel;
+    // Roboto-Regular: ascender 2146, descender -555, line gap 0 at 2048 units per em, so 63.3 px at 48 px.
+    EXPECT_GT(lineHeight, 30.0f);
+    EXPECT_LT(lineHeight, 80.0f);
 #endif
 }
 

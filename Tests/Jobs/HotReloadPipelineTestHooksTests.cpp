@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "HotReloadTestWorkspace.h"
 #include "Jobs/CompileServerVersion.h"
 #include "Jobs/HotReloadTasks.h"
 #include "Jobs/HotReloadTestHooks.h"
@@ -71,17 +72,6 @@ class FakeTransport : public IHotReloadTransport
     std::shared_ptr<std::atomic<int>> m_CompileRequests;
 };
 
-// The compiler takes the parent of the assembly's directory as the project root
-// and enumerates every .cs file beneath it, so the assembly sits one directory
-// below the test's workspace; directly inside it, the root would be the system
-// temp directory and the enumeration would walk all of it.
-std::filesystem::path WorkspaceAssemblyPath(const std::filesystem::path& workspace)
-{
-    std::error_code ec;
-    std::filesystem::create_directories(workspace / "Assemblies", ec);
-    return workspace / "Assemblies" / "GameEngine.Scripts.dll";
-}
-
 // Answers every compile request with a failed compile and returns the count of
 // compile requests the fake answered.
 std::shared_ptr<std::atomic<int>> InstallCountingFakeTransport()
@@ -137,21 +127,23 @@ TEST(HotReloadPipelineTestHooks, ServerSuccessButNoPayloadFailsPipeline)
 
 TEST(HotReloadPipelineTestHooks, ServerConnectFailsTriggersPipelineFailure) {
 #ifdef _WIN32
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_Pipeline_Seam_ConnFail";
-    std::error_code ec; std::filesystem::create_directories(ws, ec);
-    auto sourcePath = ws / "Foo.cs";
+    const GameEngine::TestUtils::ScopedTempDir workspace(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_Pipeline_Seam_ConnFail"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    auto sourcePath = workspaceRoot / "Foo.cs";
     {
         std::ofstream f(sourcePath);
         f << "public static class Foo { public static int Smoke(){ return 1; } }";
         f.close();
     }
-    auto asmDir = ws / "bin" / "GE_Temp";
-    std::filesystem::create_directories(asmDir, ec);
-    auto asmPath = asmDir / "GameEngine.Scripts.dll";
+    auto asmPath = WorkspaceAssemblyPath(workspaceRoot);
 
+    ResetLastDefaultCompilerSelection();
     _putenv_s("GE_DISABLE_COMPILE_SERVER", "0");
 
     GameEngine::Tests::ScopedHotReloadTestHooks hookGuard;
+    std::string lastRequest;
+    SetOnCompileServerJsonBuiltForTests([&lastRequest](const std::string& request) { lastRequest = request; });
     SetCompileServerTransportFactoryForTests([](const std::string&){
         return std::make_unique<FakeTransport>(std::string("{}"), /*connectOk*/false);
     });
@@ -165,9 +157,11 @@ TEST(HotReloadPipelineTestHooks, ServerConnectFailsTriggersPipelineFailure) {
     ASSERT_EQ(status, std::future_status::ready) << "Pipeline did not complete in time";
     auto stats = fut.get();
 
-    if (stats.success) {
-        GTEST_SKIP() << "Pipeline succeeded in this environment; skipping negative test";
-    }
+    EXPECT_TRUE(WasLastDefaultCompilerServer()) << "Expected CompileServerCompiler to be selected";
+    // The request is built only after the source scan, so the failure comes from the connection.
+    EXPECT_FALSE(lastRequest.empty()) << "The compile failed before it reached the server: " << stats.errorMessage;
+    EXPECT_FALSE(stats.success) << "A server that refuses the connection must fail the pipeline";
+    EXPECT_EQ(stats.result, HotReloadResult::CompilationFailed) << stats.errorMessage;
 #else
     GTEST_SKIP() << "Windows-only in this environment";
 #endif
@@ -223,8 +217,7 @@ TEST(HotReloadPipelineTestHooks, ChangedFilesHookIncludedInRequest)
     // Validate captured request contains our changed file and incremental flags
     EXPECT_TRUE(WasLastDefaultCompilerServer()) << "Expected CompileServerCompiler to be selected";
 
-    if (lastRequest.empty()) { GTEST_SKIP() << "Server path not exercised in this environment"; }
-    ASSERT_FALSE(lastRequest.empty());
+    ASSERT_FALSE(lastRequest.empty()) << "The pipeline built no compile-server request";
     nlohmann::json j = nlohmann::json::parse(lastRequest);
     ASSERT_TRUE(j.contains("ChangedFiles"));
     auto arr = j["ChangedFiles"];
@@ -299,7 +292,7 @@ TEST(HotReloadPipelineTestHooks, CsprojChangeForcesFullAndAffectsList)
     (void)fut.get();
     EXPECT_EQ(compileRequests->load(), 1) << "The compile request must reach the fake transport";
 
-    if (lastRequest.empty()) { GTEST_SKIP() << "Server path not exercised in this environment"; }
+    ASSERT_FALSE(lastRequest.empty()) << "The pipeline built no compile-server request";
     json j = json::parse(lastRequest);
     ASSERT_TRUE(j.contains("ChangedFiles"));
     ASSERT_TRUE(j.contains("AffectedFiles"));
@@ -362,7 +355,7 @@ TEST(HotReloadPipelineTestHooks, ChangedFilesDefaultsAffectsListAndIncremental)
     (void)fut.get();
     EXPECT_EQ(compileRequests->load(), 1) << "The compile request must reach the fake transport";
 
-    if (lastRequest.empty()) { GTEST_SKIP() << "Server path not exercised in this environment"; }
+    ASSERT_FALSE(lastRequest.empty()) << "The pipeline built no compile-server request";
     json j = json::parse(lastRequest);
     ASSERT_TRUE(j.contains("ChangedFiles"));
     ASSERT_TRUE(j.contains("AffectedFiles"));
@@ -426,7 +419,7 @@ TEST(HotReloadPipelineTestHooks, AffectedFilesInferenceAddsGeneratedAndCsproj)
     (void)fut.get();
     EXPECT_EQ(compileRequests->load(), 1) << "The compile request must reach the fake transport";
 
-    if (lastRequest.empty()) { GTEST_SKIP() << "Server path not exercised in this environment"; }
+    ASSERT_FALSE(lastRequest.empty()) << "The pipeline built no compile-server request";
     json j = json::parse(lastRequest);
     ASSERT_TRUE(j.contains("AffectedFiles"));
     auto arrA = j["AffectedFiles"]; ASSERT_TRUE(arrA.is_array());
@@ -488,14 +481,6 @@ void ConfigureMockStages(HotReloadPipeline& pipeline, std::shared_ptr<RecordingC
         return std::make_unique<RecordingCompiler>(log, compileDelayMs);
     });
     pipeline.SetAssemblyLoaderFactory([] { return std::make_unique<GameEngine::Tests::MockAssemblyLoader>(); });
-}
-
-std::filesystem::path MakeSupersedeWorkspace(const char* name) {
-    auto ws = std::filesystem::temp_directory_path() / name;
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws, ec);
-    return ws;
 }
 
 std::filesystem::path WriteMzDummy(const std::filesystem::path& dir, const std::string& fileName) {
@@ -586,9 +571,11 @@ private:
 } // namespace
 
 TEST(HotReloadPipelineSupersede, QueuedRunIsSupersededWithoutEverCompiling) {
-    auto ws = MakeSupersedeWorkspace("GE_Supersede_Queued");
-    auto pathA = WriteMzDummy(ws, "A.dll");
-    auto pathB = WriteMzDummy(ws, "B.dll");
+    const GameEngine::TestUtils::ScopedTempDir workspace(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_Supersede_Queued"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    auto pathA = WriteMzDummy(workspaceRoot, "A.dll");
+    auto pathB = WriteMzDummy(workspaceRoot, "B.dll");
 
     auto pool = std::make_shared<JobSystem::WorkStealingThreadPool>(2);
 
@@ -681,17 +668,17 @@ TEST(HotReloadPipelineSupersede, QueuedRunIsSupersededWithoutEverCompiling) {
     EXPECT_LT(supersedeLatencyMs, 1000);
 
     pool.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
 }
 
 TEST(HotReloadPipelineSupersede, SupersededRunningCompileNeverWritesStaleDll) {
-    auto ws = MakeSupersedeWorkspace("GE_Supersede_StaleWrite");
+    const GameEngine::TestUtils::ScopedTempDir workspace(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_Supersede_StaleWrite"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     {
-        std::ofstream f(ws / "Foo.cs");
+        std::ofstream f(workspaceRoot / "Foo.cs");
         f << "public static class Foo { public static int V() => 1; }";
     }
-    auto asmDir = ws / "bin";
+    auto asmDir = workspaceRoot / "bin";
     std::filesystem::create_directories(asmDir);
     auto asmPath = asmDir / "GameEngine.Scripts.dll";
 
@@ -759,14 +746,13 @@ TEST(HotReloadPipelineSupersede, SupersededRunningCompileNeverWritesStaleDll) {
     pool.reset();
 
     EXPECT_EQ(readDll(), "MZNEW") << "the fresh compile's DLL must end on disk";
-
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
 }
 
 TEST(HotReloadPipelineSupersede, RapidFireSupersedeLastWinsAndNothingHangs) {
     constexpr int kSubmissions = 8;
-    auto ws = MakeSupersedeWorkspace("GE_Supersede_RapidFire");
+    const GameEngine::TestUtils::ScopedTempDir workspace(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_Supersede_RapidFire"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
 
     auto pool = std::make_shared<JobSystem::WorkStealingThreadPool>(4);
     auto log = std::make_shared<RecordingCompilerLog>();
@@ -778,7 +764,7 @@ TEST(HotReloadPipelineSupersede, RapidFireSupersedeLastWinsAndNothingHangs) {
 
         std::vector<std::filesystem::path> paths;
         for (int i = 0; i < kSubmissions; ++i) {
-            paths.push_back(WriteMzDummy(ws, "Rapid" + std::to_string(i) + ".dll"));
+            paths.push_back(WriteMzDummy(workspaceRoot, "Rapid" + std::to_string(i) + ".dll"));
         }
 
         std::vector<std::future<HotReloadPipeline::PipelineStats>> futures;
@@ -823,14 +809,14 @@ TEST(HotReloadPipelineSupersede, RapidFireSupersedeLastWinsAndNothingHangs) {
     EXPECT_LT(maxMs, 2000);
 
     pool.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
 }
 
 TEST(HotReloadPipelineSupersede, SupersedeRacingShutdownDoesNotStrand) {
-    auto ws = MakeSupersedeWorkspace("GE_Supersede_Shutdown");
-    auto pathA = WriteMzDummy(ws, "A.dll");
-    auto pathB = WriteMzDummy(ws, "B.dll");
+    const GameEngine::TestUtils::ScopedTempDir workspace(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_Supersede_Shutdown"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
+    auto pathA = WriteMzDummy(workspaceRoot, "A.dll");
+    auto pathB = WriteMzDummy(workspaceRoot, "B.dll");
 
     auto pool = std::make_shared<JobSystem::WorkStealingThreadPool>(2);
     auto log = std::make_shared<RecordingCompilerLog>();
@@ -855,8 +841,6 @@ TEST(HotReloadPipelineSupersede, SupersedeRacingShutdownDoesNotStrand) {
         (void)futB.get();
     }
     pool.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
 }
 
 
@@ -868,17 +852,19 @@ TEST(HotReloadPipelineSupersede, SupersedeRacingShutdownDoesNotStrand) {
 // round-trip while a fresh compile completes and writes first.
 TEST(HotReloadPipelineSupersede, EditorPathCompileProjectNeverWritesStaleDll) {
 #ifdef _WIN32
-    auto ws = MakeSupersedeWorkspace("GE_Supersede_EditorPath");
+    const GameEngine::TestUtils::ScopedTempDir workspace(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_Supersede_EditorPath"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     {
-        std::ofstream f(ws / "Foo.cs");
+        std::ofstream f(workspaceRoot / "Foo.cs");
         f << "public static class Foo { public static int V() => 1; }";
     }
-    auto fakeProject = ws / "GameEngine.Scripts.csproj";
+    auto fakeProject = workspaceRoot / "GameEngine.Scripts.csproj";
     {
         std::ofstream f(fakeProject);
         f << "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
     }
-    auto asmPath = ws / "ScriptAssemblies" / "GameEngine.Scripts.dll";
+    auto asmPath = workspaceRoot / "ScriptAssemblies" / "GameEngine.Scripts.dll";
 
     _putenv_s("GE_DISABLE_COMPILE_SERVER", "0");
 
@@ -905,10 +891,10 @@ TEST(HotReloadPipelineSupersede, EditorPathCompileProjectNeverWritesStaleDll) {
     {
         ScriptManager mgr;
         ScriptsConfig cfg{};
-        cfg.workspaceRoot = ws;
-        cfg.scriptsRoot = ws;
-        cfg.assembliesRoot = ws / "ScriptAssemblies";
-        cfg.generatedProjectRoot = ws;
+        cfg.workspaceRoot = workspaceRoot;
+        cfg.scriptsRoot = workspaceRoot;
+        cfg.assembliesRoot = workspaceRoot / "ScriptAssemblies";
+        cfg.generatedProjectRoot = workspaceRoot;
         cfg.disableClr = true; // CompileProject does not require CoreCLR
         cfg.enableHotReload = false;
         cfg.enableAsyncHotReload = false;
@@ -948,9 +934,6 @@ TEST(HotReloadPipelineSupersede, EditorPathCompileProjectNeverWritesStaleDll) {
             << "stale compile should have completed its round-trip normally";
         EXPECT_EQ(readDll(), "MZNEW") << "superseded editor-path compile must not overwrite the newer DLL";
     }
-
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
 #else
     GTEST_SKIP() << "Windows-only in this environment";
 #endif

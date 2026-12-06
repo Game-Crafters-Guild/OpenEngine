@@ -11,12 +11,11 @@
 //   SphericalCameraPathStaysWatertight — the planet from orbit to a tangent walk; every edge of
 //     the closed manifold must have exactly two owners, cube edges included.
 //   CBTPathDeterminism — the same path from the same roots twice; the logical tree (the live
-//     HeapID multiset, slot placement ignored) must agree frame for frame until the first Split
-//     reservation rollback, and on every frame when the target never rolls one back.
+//     HeapID multiset, slot placement ignored) must agree on every frame.
 //   WideViewDownwardPoseSettlesThePool — the planar off-frustum gate at views whose ungated
 //     off-frustum field does not fit (after a walk, and near nadir from 10 to 20 m): occupancy must
-//     settle instead of cycling between a refill and a merge cascade, without rolling back a split,
-//     and the tree it rests on must be watertight.
+//     settle instead of cycling between a refill and a merge cascade, and the tree it rests on must
+//     be watertight.
 //   CBTTreeAuditRedStates — the audit itself: one read-back tree damaged once per defect class
 //     (a dropped bisector, a T-junction, an overlap, a duplicated or malformed leaf, a mis-written
 //     corner, a foreign link, a zombie bit, a broken draw stream), each of which it must report.
@@ -31,8 +30,11 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "CBTTerrain/CBTDeepDecode.h"
@@ -49,6 +51,9 @@
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector3Int.h"
 #include "Rendering/Core/CommandList.h"
+#include "Types/Types.h"
+
+#include <ankerl/unordered_dense.h>
 
 using namespace GameEngine::CBTTerrain;
 using namespace GameEngine::CBTTerrain::Test;
@@ -76,10 +81,7 @@ constexpr std::array<uint32_t, 4> kAuditFrames = {0u, 1u, 3u, kFramesPerPose - 1
 constexpr float kEyeHeightM = 2.0f;
 
 // Sphere arm: the R=1000 planet the cross-face oracles run, at the shipped octave count.
-constexpr float kPlanetRadius = 1000.0f;
-constexpr float kPlanetReliefAmp = 8.0f;
-constexpr float kPlanetReliefFreq = 5.0f;
-constexpr float kPlanetOctaves = 4.0f;
+constexpr TestPlanet kPlanet{1000.0f, 8.0f, 5.0f, 4u};
 constexpr uint32_t kPlanetCapSubdiv = 16u;
 
 struct Pose
@@ -197,7 +199,7 @@ void PlanarParams(CBTFrameParams& p, const Pose& pose)
 
 std::vector<Pose> SpherePath()
 {
-    const float r = kPlanetRadius;
+    const float r = kPlanet.RadiusM;
     const Vector3 centre(0.0f, 0.0f, 0.0f);
     const Vector3 surface(0.0f, 0.0f, -(r + kEyeHeightM));
     std::vector<Pose> path;
@@ -218,40 +220,12 @@ std::vector<Pose> SpherePath()
 
 void SphereParams(CBTFrameParams& p, const Pose& pose)
 {
-    using namespace GameEngine::Mathematics;
     p = CBTFrameParams{};
-    p.PlanetParams[0] = kPlanetRadius;
-    p.PlanetParams[1] = kPlanetReliefAmp;
-    p.PlanetParams[2] = kPlanetReliefFreq;
-    p.PlanetParams[3] = kPlanetOctaves;
-    p.Screen[0] = kScreenW;
-    p.Screen[1] = kScreenH;
-    p.Screen[2] = kSplitPx;
-    p.Screen[3] = kMergePx;
-    p.TerrainOrigin[2] = static_cast<float>(kSphereBaseDepth + kPlanetCapSubdiv);
-
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, kScreenW / kScreenH, 0.5f, 100000.0f);
-    const Matrix4x4 vp = proj * MakeLookAtLH(pose.Eye, pose.Target, pose.Up);
-    std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-    p.CameraPos[0] = pose.Eye.x;
-    p.CameraPos[1] = pose.Eye.y;
-    p.CameraPos[2] = pose.Eye.z;
-    p.CameraPos[3] = 1.0f;
-
-    const float altitude = std::max(pose.Eye.Length() - kPlanetRadius, kEyeHeightM);
-    const CBTNearBiasRadii nb = ComputeNearBiasRadii(altitude);
-    p.NearBias[0] = 1.0f;
-    p.NearBias[1] = nb.NearRadius;
-    p.NearBias[2] = nb.FarRadius;
-    p.NearBias[3] = kNearBiasMaxCoarsen;
-    p.DemandTuning[0] = kNearFieldFacetTargetM;
-    p.DemandTuning[1] = kOffFrustumKeepOcc;
-    p.DemandTuning[2] = kEdgeRescueTpeMul * kSplitPx;
-    p.DemandTuning[3] = kEdgeRescueOcc;
-    p.PriorityParams[0] = 1.0f;
-    p.PriorityParams[1] = kPriorityRampStartOcc;
-    p.PriorityParams[2] = kPriorityMaxAreaFloorPx2;
-    p.PriorityParams[3] = kPriorityKeepLargeNdc;
+    WritePlanet(p, kPlanet);
+    WriteCameraFrame(p, {pose.Eye, pose.Target, pose.Up, 1.2f, 0.5f, 100000.0f, kSplitPx,
+                         kSphereBaseDepth + kPlanetCapSubdiv});
+    WriteShippedSphereDemandShaping(p, kEyeHeightM);
+    WriteShippedPriority(p);
 }
 
 // The classify the editor ships (CBTUpdateSystem): screen-space, every gate on.
@@ -385,7 +359,7 @@ class CBTWatertightness : public ::testing::Test
         {
             RunFrame(inst, classify, params, frameCounter);
             // An edit rect is consumed by the one classify it is handed to (CBTUpdateSystem).
-            classify.DirtyMinU = classify.DirtyMinV = classify.DirtyMaxU = classify.DirtyMaxV = 0.0f;
+            classify.TexelCells.Clear();
             if (audit && std::find(kAuditFrames.begin(), kAuditFrames.end(), f) != kAuditFrames.end())
                 ExpectClean(inst, label, f);
         }
@@ -424,10 +398,11 @@ TEST_F(CBTWatertightness, PlanarCameraPathStaysWatertight)
     constexpr uint32_t kPlateauX = 260u, kPlateauY = 268u, kPlateauSize = 24u;
     RaisePlateau(*m_Device, m_Relief, kPlateauX, kPlateauY, kPlateauSize, kPlateauSize, 0.9f);
     const float invDim = 1.0f / static_cast<float>(kReliefDim);
-    classify.DirtyMinU = (static_cast<float>(kPlateauX) - 1.0f) * invDim;
-    classify.DirtyMinV = (static_cast<float>(kPlateauY) - 1.0f) * invDim;
-    classify.DirtyMaxU = (static_cast<float>(kPlateauX + kPlateauSize) + 1.0f) * invDim;
-    classify.DirtyMaxV = (static_cast<float>(kPlateauY + kPlateauSize) + 1.0f) * invDim;
+    classify.TexelCells.Mark(GameEngine::Mathematics::Rect::FromEdges(
+        (static_cast<float>(kPlateauX) - 1.0f) * invDim,
+        (static_cast<float>(kPlateauY) - 1.0f) * invDim,
+        (static_cast<float>(kPlateauX + kPlateauSize) + 1.0f) * invDim,
+        (static_cast<float>(kPlateauY + kPlateauSize) + 1.0f) * invDim));
     const Vector3 walk = Ground(512.0f, 512.0f, kEyeHeightM);
     const Pose editPose{"edit-walk", walk, walk + Vector3(0.0f, 0.0f, 1.0f), Vector3(0.0f, 1.0f, 0.0f)};
     PlanarParams(p, editPose);
@@ -458,22 +433,17 @@ TEST_F(CBTWatertightness, SphericalCameraPathStaysWatertight)
     }
 }
 
-// Determinism. The Split kernel reserves its compatibility chain's slot budget (2*depth-1) with
-// one atomic on FreeCount and rolls the candidate back when the reservation fails; a reservation
-// that another chain's not-yet-refunded over-estimate made fail is decided by dispatch order. So
-// the LOGICAL tree (the live HeapID multiset, slot placement ignored) is expected to be exactly
-// reproducible until the first rollback, and only rollback frames may diverge. Two arms:
-//   * the 8 px target over the walking path: two runs agree frame for frame until the first
-//     frame whose cumulative rollback count is non-zero (a divergence before any rollback would be
-//     a different, unattributed race);
-//   * a target the pool serves without a single rollback: two runs agree on every frame.
+// Determinism. Split admission is a function of the tree and the pose only, never of the order in
+// which the GPU runs the split candidates, so the LOGICAL tree (the live HeapID multiset, slot
+// placement ignored) must be the same in two runs of one path on every frame, and no split may take
+// more slots than the pool holds.
 namespace
 {
 struct FrameTrace
 {
     std::vector<uint64_t> Signature;
     std::vector<uint32_t> Live;
-    std::vector<int32_t> OverflowTotal; // cumulative Split reservation rollbacks (kWQOverflowCounter)
+    std::vector<int32_t> OverflowTotal; // cumulative over-committed splits (kWQOverflowCounter)
 };
 } // namespace
 
@@ -519,7 +489,7 @@ class CBTPathDeterminism : public CBTWatertightness
     }
 };
 
-TEST_F(CBTPathDeterminism, ShippedTargetIsDeterministicUntilTheFirstReservationRollback)
+TEST_F(CBTPathDeterminism, ShippedTargetIsDeterministicOnEveryFrame)
 {
     CreateRelief();
     if (HasFatalFailure())
@@ -529,9 +499,6 @@ TEST_F(CBTPathDeterminism, ShippedTargetIsDeterministicUntilTheFirstReservationR
     const FrameTrace b = TracePath(kSplitPx, path);
     ASSERT_EQ(a.Signature.size(), b.Signature.size());
     const size_t first = FirstDivergence(a, b);
-    size_t divergent = 0;
-    for (size_t i = 0; i < a.Signature.size(); ++i)
-        divergent += a.Signature[i] != b.Signature[i] ? 1u : 0u;
     for (size_t i = 0; i < a.Signature.size(); ++i)
     {
         const bool show = i < 4u || (i + 2u >= first && i <= first + 2u) || (i % kFramesPerPose) == kFramesPerPose - 1u;
@@ -540,55 +507,9 @@ TEST_F(CBTPathDeterminism, ShippedTargetIsDeterministicUntilTheFirstReservationR
                         path[i / kFramesPerPose].Label, a.Live[i], b.Live[i], a.OverflowTotal[i],
                         b.OverflowTotal[i], a.Signature[i] == b.Signature[i] ? "same" : "DIFFERENT");
     }
-    std::printf("[determinism] first divergence at frame %zu of %zu; %zu divergent frames\n", first,
-                a.Signature.size(), divergent);
-    if (first < a.Signature.size())
-    {
-        // The frame that diverged, or an earlier one, must have rolled a reservation back in one
-        // of the runs. A divergence with zero rollbacks anywhere before it is a race elsewhere.
-        EXPECT_TRUE(a.OverflowTotal[first] > 0 || b.OverflowTotal[first] > 0)
-            << "runs diverged at frame " << first << " before any Split reservation rollback";
-    }
-}
-
-// Orbit poses only: a ~30k-leaf tree whose per-frame reservations never reach the free pool, so
-// the path runs without a single rollback and the two runs must agree on every frame. (A lower
-// pixel target is NOT a rollback-free regime: the near-field bound still refines thousands of
-// facets per frame while walking, and the 2*depth-1 reservation of each exhausts the budget.)
-std::vector<Pose> OrbitPath()
-{
-    const Vector3 centre(512.0f, 0.0f, 512.0f);
-    const Vector3 up(0.0f, 0.0f, 1.0f);
-    std::vector<Pose> path;
-    path.push_back({"orbit-2000", Vector3(512.0f, 2000.0f, 512.0f), centre, up});
-    path.push_back({"orbit-tilt", Vector3(512.0f, 1800.0f, -600.0f), centre, Vector3(0.0f, 1.0f, 0.0f)});
-    path.push_back({"orbit-2500", Vector3(300.0f, 2500.0f, 700.0f), centre, up});
-    path.push_back({"orbit-corner", Vector3(1400.0f, 1600.0f, 1400.0f), Vector3(200.0f, 0.0f, 200.0f),
-                    Vector3(0.0f, 1.0f, 0.0f)});
-    path.push_back({"orbit-2000-back", Vector3(512.0f, 2000.0f, 512.0f), centre, up});
-    return path;
-}
-
-TEST_F(CBTPathDeterminism, RollbackFreeOrbitPathIsDeterministicOnEveryFrame)
-{
-    CreateRelief();
-    if (HasFatalFailure())
-        return;
-    const std::vector<Pose> path = OrbitPath();
-    const FrameTrace a = TracePath(kSplitPx, path);
-    const FrameTrace b = TracePath(kSplitPx, path);
-    ASSERT_EQ(a.Signature.size(), b.Signature.size());
-    const size_t first = FirstDivergence(a, b);
-    std::printf("[determinism-orbit] frames %zu peak live %u/%u overflow %d/%d first divergence %zu"
-                "%c",
-                a.Signature.size(), *std::max_element(a.Live.begin(), a.Live.end()),
-                *std::max_element(b.Live.begin(), b.Live.end()), a.OverflowTotal.back(),
-                b.OverflowTotal.back(), first, 10);
-    // The arm is only meaningful if the pool really served every reservation.
-    ASSERT_EQ(a.OverflowTotal.back(), 0) << "the orbit path still rolled reservations back";
-    ASSERT_EQ(b.OverflowTotal.back(), 0);
-    EXPECT_EQ(first, a.Signature.size())
-        << "the logical tree differs between two rollback-free runs at frame " << first;
+    EXPECT_EQ(a.OverflowTotal.back(), 0) << "a split took slots that the pool did not have";
+    EXPECT_EQ(b.OverflowTotal.back(), 0);
+    EXPECT_EQ(first, a.Signature.size()) << "the logical tree differs between two runs at frame " << first;
 }
 
 // The audit's red states. Every test above rests on CBTTreeAudit: an audit that went blind to one
@@ -925,10 +846,10 @@ TEST_F(CBTTreeAuditRedStates, SignatureIgnoresSlotsButNotTheTree)
 // asks for more than the pool holds once the whole off-frustum field is kept. The planar
 // off-frustum gate must settle the pool there rather than flip it between keeping and releasing that
 // field on alternate updates, or every few updates: each flip is a refill of hundreds of thousands of
-// splits that rolls back what the pool cannot hold, then a merge cascade. Four arms, each on a fresh
+// splits of which the pool refuses what it cannot hold, then a merge cascade. Four arms, each on a fresh
 // tree: the walk at four headings then straight down from 34 m (the editor sequence), and three
 // near-nadir views from roots. Every update of the final pose is read back; its tail must hold its
-// occupancy without rolling back a split, and the tree it rests on must be watertight.
+// occupancy without refusing a split for want of slots, and the tree it rests on must be watertight.
 namespace
 {
 constexpr float kEditorScreenW = 3067.0f;
@@ -1039,7 +960,7 @@ TEST_F(CBTWatertightness, WideViewDownwardPoseSettlesThePool)
         CBTFrameParams p{};
         uint32_t frame = 0;
         std::vector<double> occupancy;
-        std::vector<int32_t> overflow;
+        std::vector<int32_t> refusedNeed;
         for (size_t poseIndex = 0; poseIndex < arm.Poses.size(); ++poseIndex)
         {
             const EditorPose& pose = arm.Poses[poseIndex];
@@ -1053,11 +974,11 @@ TEST_F(CBTWatertightness, WideViewDownwardPoseSettlesThePool)
                     continue;
                 const CBTTessellationStats st = inst.ReadTessellationStats();
                 occupancy.push_back(static_cast<double>(st.LiveCount) / st.PoolSize);
-                overflow.push_back(st.OverflowTotal);
-                std::printf("[gate-settle] %-18s %-8s frame %3u live %7u (%.4f) split %d/%d merge %d/%d overflow %d "
+                refusedNeed.push_back(st.RefusedSplitNeed);
+                std::printf("[gate-settle] %-18s %-8s frame %3u live %7u (%.4f) split %d/%d merge %d/%d refusedNeed %d "
                             "keepStep %d\n",
                             arm.Label, pose.Label, f, st.LiveCount, occupancy.back(), st.SplitDemand, st.SplitServed,
-                            st.MergeDemand, st.MergeServed, st.OverflowTotal, st.OffFrustumKeepStep);
+                            st.MergeDemand, st.MergeServed, st.RefusedSplitNeed, st.OffFrustumKeepStep);
             }
         }
 
@@ -1072,15 +993,15 @@ TEST_F(CBTWatertightness, WideViewDownwardPoseSettlesThePool)
                 worstAt = i;
             }
         }
-        const int32_t tailRollbacks = overflow.back() - overflow[overflow.size() - kTailFrames];
-        std::printf("[gate-settle] %s tail %zu frames: worst frame-to-frame swing %.4f at frame %zu, rollbacks %d\n",
-                    arm.Label, kTailFrames, worstSwing, worstAt, tailRollbacks);
+        int64_t tailRefusedNeed = 0;
+        for (size_t i = refusedNeed.size() - kTailFrames + 1u; i < refusedNeed.size(); ++i)
+            tailRefusedNeed += refusedNeed[i];
+        std::printf("[gate-settle] %s tail %zu frames: worst frame-to-frame swing %.4f at frame %zu, refusedNeed %lld\n",
+                    arm.Label, kTailFrames, worstSwing, worstAt, static_cast<long long>(tailRefusedNeed));
         EXPECT_LE(worstSwing, kMaxSettledSwing)
             << arm.Label << ": the pool alternates between keeping and releasing the off-frustum field: occupancy "
             << (worstAt > 0u ? occupancy[worstAt - 1u] : 0.0) << " -> " << occupancy[worstAt] << " at frame " << worstAt;
-        // What the cycle costs: every refill rolls back the split reservations the pool cannot hold. A
-        // settled pool asks for no split it cannot serve.
-        EXPECT_EQ(tailRollbacks, 0) << arm.Label << ": the settled pool still rolls back split reservations";
+        EXPECT_EQ(tailRefusedNeed, 0) << arm.Label << ": the settled tail refuses splits for want of slots";
 
         const CBTTreeAuditResult a = AuditTree(ReadTreeSnapshot(inst, true));
         EXPECT_TRUE(a.Watertight()) << arm.Label << ": " << Describe(a);
@@ -1140,4 +1061,515 @@ TEST(CBTTreeAuditArea, TheVisibleLeavesSplitByProjectedAreaSumToTheVisibleCount)
     EXPECT_EQ(bands.OneToSixteenPx, 1u);
     EXPECT_EQ(bands.AboveSixteenPx, 2u);
     EXPECT_EQ(bands.BelowOnePx + bands.OneToSixteenPx + bands.AboveSixteenPx, snapshot.VisibleCount);
+}
+
+namespace
+{
+
+using LatticePoint = std::tuple<int64_t, int64_t, int64_t>;
+using LatticeEdge = std::pair<LatticePoint, LatticePoint>;
+using LatticeEdgeOwnerMap =
+    GameEngine::FastHashMap<LatticeEdge, std::array<uint32_t, 2>, ankerl::unordered_dense::hash<LatticeEdge>>;
+
+struct SyntheticLeaf
+{
+    uint64_t HeapId = 0u;
+    uint32_t Subdiv = 0u;
+    LatticePoint Corner0{};
+    LatticePoint Corner1{};
+    LatticePoint Corner2{};
+    bool Alive = true;
+};
+
+LatticeEdge MakeCanonicalLatticeEdge(const LatticePoint& pointA, const LatticePoint& pointB)
+{
+    return (pointB < pointA) ? LatticeEdge{pointB, pointA} : LatticeEdge{pointA, pointB};
+}
+
+LatticePoint MidpointLattice(const LatticePoint& pointA, const LatticePoint& pointB)
+{
+    return {
+        (std::get<0>(pointA) + std::get<0>(pointB)) >> 1,
+        (std::get<1>(pointA) + std::get<1>(pointB)) >> 1,
+        (std::get<2>(pointA) + std::get<2>(pointB)) >> 1,
+    };
+}
+
+void AddLatticeEdgeOwner(LatticeEdgeOwnerMap& owners, const LatticeEdge& edge, uint32_t leafIndex)
+{
+    std::array<uint32_t, 2>& entry = owners[edge];
+    if (entry[0] == 0u)
+        entry[0] = leafIndex + 1u;
+    else
+        entry[1] = leafIndex + 1u;
+}
+
+void RemoveLatticeEdgeOwner(LatticeEdgeOwnerMap& owners, const LatticeEdge& edge, uint32_t leafIndex)
+{
+    const auto found = owners.find(edge);
+    if (found == owners.end())
+        return;
+    std::array<uint32_t, 2>& entry = found->second;
+    if (entry[0] == leafIndex + 1u)
+    {
+        entry[0] = entry[1];
+        entry[1] = 0u;
+    }
+    else if (entry[1] == leafIndex + 1u)
+    {
+        entry[1] = 0u;
+    }
+    if (entry[0] == 0u)
+        owners.erase(found);
+}
+
+uint32_t FindOtherLatticeEdgeOwner(const LatticeEdgeOwnerMap& owners, const LatticeEdge& edge, uint32_t leafIndex)
+{
+    const auto found = owners.find(edge);
+    if (found == owners.end())
+        return kNotFound;
+    if (found->second[0] != 0u && found->second[0] - 1u != leafIndex)
+        return found->second[0] - 1u;
+    if (found->second[1] != 0u && found->second[1] - 1u != leafIndex)
+        return found->second[1] - 1u;
+    return kNotFound;
+}
+
+uint32_t RegisterSyntheticLeaf(std::vector<SyntheticLeaf>& leaves, LatticeEdgeOwnerMap& owners, uint64_t heapId,
+                               uint32_t subdiv, const LatticePoint& corner0, const LatticePoint& corner1,
+                               const LatticePoint& corner2)
+{
+    const uint32_t leafIndex = static_cast<uint32_t>(leaves.size());
+    leaves.push_back(SyntheticLeaf{heapId, subdiv, corner0, corner1, corner2, true});
+    AddLatticeEdgeOwner(owners, MakeCanonicalLatticeEdge(corner0, corner1), leafIndex);
+    AddLatticeEdgeOwner(owners, MakeCanonicalLatticeEdge(corner1, corner2), leafIndex);
+    AddLatticeEdgeOwner(owners, MakeCanonicalLatticeEdge(corner2, corner0), leafIndex);
+    return leafIndex;
+}
+
+void BisectSyntheticLeaf(std::vector<SyntheticLeaf>& leaves, LatticeEdgeOwnerMap& owners, uint32_t leafIndex)
+{
+    const SyntheticLeaf leaf = leaves[leafIndex];
+    leaves[leafIndex].Alive = false;
+    RemoveLatticeEdgeOwner(owners, MakeCanonicalLatticeEdge(leaf.Corner0, leaf.Corner1), leafIndex);
+    RemoveLatticeEdgeOwner(owners, MakeCanonicalLatticeEdge(leaf.Corner1, leaf.Corner2), leafIndex);
+    RemoveLatticeEdgeOwner(owners, MakeCanonicalLatticeEdge(leaf.Corner2, leaf.Corner0), leafIndex);
+    const LatticePoint midpoint = MidpointLattice(leaf.Corner0, leaf.Corner2);
+    RegisterSyntheticLeaf(leaves, owners, leaf.HeapId << 1, leaf.Subdiv + 1u, leaf.Corner2, midpoint, leaf.Corner1);
+    RegisterSyntheticLeaf(leaves, owners, (leaf.HeapId << 1) | 1u, leaf.Subdiv + 1u, leaf.Corner1, midpoint,
+                          leaf.Corner0);
+}
+
+void SplitSyntheticLeafConforming(std::vector<SyntheticLeaf>& leaves, LatticeEdgeOwnerMap& owners, uint32_t leafIndex,
+                                  uint32_t maxSubdiv)
+{
+    if (!leaves[leafIndex].Alive || leaves[leafIndex].Subdiv >= maxSubdiv)
+        return;
+    const LatticeEdge hypotenuse = MakeCanonicalLatticeEdge(leaves[leafIndex].Corner0, leaves[leafIndex].Corner2);
+    uint32_t twinIndex = FindOtherLatticeEdgeOwner(owners, hypotenuse, leafIndex);
+    if (twinIndex != kNotFound && leaves[twinIndex].Subdiv < leaves[leafIndex].Subdiv)
+    {
+        SplitSyntheticLeafConforming(leaves, owners, twinIndex, maxSubdiv);
+        twinIndex = FindOtherLatticeEdgeOwner(owners, hypotenuse, leafIndex);
+    }
+    BisectSyntheticLeaf(leaves, owners, leafIndex);
+    if (twinIndex != kNotFound && leaves[twinIndex].Alive)
+        BisectSyntheticLeaf(leaves, owners, twinIndex);
+}
+
+float DecodedPlanarCornerU(const int64_t* cornerBary, bool isRootZero, float invScale)
+{
+    const int64_t numeratorU = isRootZero ? cornerBary[0] : (cornerBary[1] + cornerBary[2]);
+    return static_cast<float>(numeratorU) * invScale;
+}
+
+float DecodedPlanarCornerV(const int64_t* cornerBary, bool isRootZero, float invScale)
+{
+    const int64_t numeratorV = isRootZero ? cornerBary[2] : (cornerBary[0] + cornerBary[1]);
+    return static_cast<float>(numeratorV) * invScale;
+}
+
+void FillPlanarCornerUvs(uint64_t heapId, uint32_t baseDepth, CBTVertexData& outVertex)
+{
+    const uint32_t depth = static_cast<uint32_t>(std::bit_width(heapId) - 1u);
+    const uint32_t numSubdiv = depth - baseDepth;
+    const uint32_t rootIndex = static_cast<uint32_t>(heapId >> numSubdiv) - (1u << baseDepth);
+    const DeepDecode::Bary bary = DeepDecode::WalkBary(heapId, baseDepth);
+    const float invScale = 1.0f / static_cast<float>(bary.Scale);
+    const bool isRootZero = (rootIndex & 1u) == 0u;
+    outVertex.Corner0[3] = DecodedPlanarCornerU(bary.B0, isRootZero, invScale);
+    outVertex.Corner1[3] = DecodedPlanarCornerU(bary.B1, isRootZero, invScale);
+    outVertex.Corner2[3] = DecodedPlanarCornerU(bary.B2, isRootZero, invScale);
+    outVertex.Meta[0] = DecodedPlanarCornerV(bary.B0, isRootZero, invScale);
+    outVertex.Meta[1] = DecodedPlanarCornerV(bary.B1, isRootZero, invScale);
+    outVertex.Meta[2] = DecodedPlanarCornerV(bary.B2, isRootZero, invScale);
+}
+
+CBTTreeSnapshot BuildSyntheticSnapshot(uint32_t domainMode, uint32_t baseDepth, uint32_t rootCount,
+                                       const std::vector<uint64_t>& heapIds, uint32_t poolSize, bool withCorners,
+                                       bool scatterSlots)
+{
+    CBTTreeSnapshot snapshot;
+    snapshot.PoolSize = poolSize;
+    snapshot.BaseDepth = baseDepth;
+    snapshot.RootCount = rootCount;
+    snapshot.DomainMode = domainMode;
+    snapshot.HeapIds.assign(poolSize, kFreeSlotHeapID);
+    snapshot.Neighbors.resize(poolSize);
+    snapshot.Bisectors.resize(poolSize);
+    snapshot.Bitfield.assign(CBTBitfieldWords(poolSize), 0u);
+    if (withCorners)
+        snapshot.Vertices.resize(poolSize);
+    snapshot.IndicesAll.reserve(heapIds.size());
+    snapshot.IndicesVisible.reserve(heapIds.size());
+
+    std::vector<uint32_t> slotOrder(poolSize);
+    for (uint32_t slot = 0u; slot < poolSize; ++slot)
+        slotOrder[slot] = slot;
+    if (scatterSlots)
+    {
+        constexpr uint32_t kScatterSeed = 1337u;
+        std::mt19937 generator(kScatterSeed);
+        std::shuffle(slotOrder.begin(), slotOrder.end(), generator);
+    }
+
+    for (size_t leafIndex = 0u; leafIndex < heapIds.size(); ++leafIndex)
+    {
+        const uint32_t slot = slotOrder[leafIndex];
+        const uint64_t heapId = heapIds[leafIndex];
+        snapshot.HeapIds[slot] = heapId;
+        snapshot.Bitfield[slot / 32u] |= 1u << (slot % 32u);
+        snapshot.Bisectors[slot].Flags = kFlagVisible;
+        snapshot.IndicesAll.push_back(slot);
+        snapshot.IndicesVisible.push_back(slot);
+        if (withCorners && domainMode == kDomainPlanar)
+            FillPlanarCornerUvs(heapId, baseDepth, snapshot.Vertices[slot]);
+    }
+    snapshot.AllCount = static_cast<uint32_t>(heapIds.size());
+    snapshot.VisibleCount = static_cast<uint32_t>(heapIds.size());
+    return snapshot;
+}
+
+std::vector<uint64_t> BuildUniformPlanarHeapIds(uint32_t subdiv)
+{
+    const uint64_t leafCount = uint64_t{2} << subdiv;
+    const uint64_t firstHeapId = uint64_t{2} << subdiv;
+    std::vector<uint64_t> heapIds;
+    heapIds.reserve(static_cast<size_t>(leafCount));
+    for (uint64_t offset = 0u; offset < leafCount; ++offset)
+        heapIds.push_back(firstHeapId + offset);
+    return heapIds;
+}
+
+std::vector<uint64_t> BuildUniformSphericalHeapIds(uint32_t subdiv)
+{
+    const uint64_t leavesPerRoot = uint64_t{1} << subdiv;
+    const uint64_t rootBase = uint64_t{1} << kSphereBaseDepth;
+    std::vector<uint64_t> heapIds;
+    heapIds.reserve(static_cast<size_t>(kSphereRootCount * leavesPerRoot));
+    for (uint32_t rootIndex = 0u; rootIndex < kSphereRootCount; ++rootIndex)
+    {
+        for (uint64_t suffix = 0u; suffix < leavesPerRoot; ++suffix)
+            heapIds.push_back(((rootBase + rootIndex) << subdiv) | suffix);
+    }
+    return heapIds;
+}
+
+std::vector<uint64_t> BuildDeepConformingHeapIds(uint32_t domainMode, uint32_t targetSubdiv)
+{
+    const int64_t extent = int64_t{1} << targetSubdiv;
+    std::vector<SyntheticLeaf> leaves;
+    LatticeEdgeOwnerMap owners;
+    if (domainMode == kDomainPlanar)
+    {
+        RegisterSyntheticLeaf(leaves, owners, 2u, 0u, {extent, 0, 0}, {0, 0, 0}, {0, extent, 0});
+        RegisterSyntheticLeaf(leaves, owners, 3u, 0u, {0, extent, 0}, {extent, extent, 0}, {extent, 0, 0});
+    }
+    else
+    {
+        const std::array<CBTSphereRoot, kSphereRootCount> roots = BuildSphereRoots();
+        for (const CBTSphereRoot& root : roots)
+        {
+            RegisterSyntheticLeaf(
+                leaves, owners, root.HeapID, 0u,
+                {static_cast<int64_t>(root.V0.x) * extent, static_cast<int64_t>(root.V0.y) * extent,
+                 static_cast<int64_t>(root.V0.z) * extent},
+                {static_cast<int64_t>(root.V1.x) * extent, static_cast<int64_t>(root.V1.y) * extent,
+                 static_cast<int64_t>(root.V1.z) * extent},
+                {static_cast<int64_t>(root.V2.x) * extent, static_cast<int64_t>(root.V2.y) * extent,
+                 static_cast<int64_t>(root.V2.z) * extent});
+        }
+    }
+
+    uint32_t focusLeaf = 0u;
+    for (uint32_t step = 0u; step < targetSubdiv; ++step)
+    {
+        SplitSyntheticLeafConforming(leaves, owners, focusLeaf, targetSubdiv);
+        uint32_t deepestLeaf = kNotFound;
+        for (uint32_t leafIndex = 0u; leafIndex < static_cast<uint32_t>(leaves.size()); ++leafIndex)
+        {
+            if (leaves[leafIndex].Alive &&
+                (deepestLeaf == kNotFound || leaves[leafIndex].Subdiv > leaves[deepestLeaf].Subdiv))
+                deepestLeaf = leafIndex;
+        }
+        focusLeaf = deepestLeaf;
+    }
+
+    std::vector<uint64_t> heapIds;
+    for (const SyntheticLeaf& leaf : leaves)
+    {
+        if (leaf.Alive)
+            heapIds.push_back(leaf.HeapId);
+    }
+    return heapIds;
+}
+
+uint32_t FindFirstInteriorPlanarSlot(const CBTTreeSnapshot& snapshot)
+{
+    for (uint32_t slot = 0u; slot < snapshot.PoolSize; ++slot)
+    {
+        if (snapshot.HeapIds[slot] != kFreeSlotHeapID && IsInteriorLeaf(snapshot, slot))
+            return slot;
+    }
+    return kNotFound;
+}
+
+void AppendDuplicateLiveLeaf(CBTTreeSnapshot& snapshot, uint64_t heapId, uint32_t sourceSlot)
+{
+    const uint32_t spareSlot = FindFreeSlot(snapshot, 0u);
+    ASSERT_NE(spareSlot, kNotFound);
+    AddLiveSlot(snapshot, spareSlot, heapId, snapshot.Bisectors[sourceSlot]);
+    if (snapshot.Vertices.size() >= snapshot.PoolSize)
+        snapshot.Vertices[spareSlot] = snapshot.Vertices[sourceSlot];
+}
+
+} // namespace
+
+TEST(CBTTreeAuditEdgeCount, PlanarClassifiesBoundaryMissingAndFourWayEdgesExactly)
+{
+    // Two planar root triangles: four boundary edges (count 1) and one shared diagonal (count 2).
+    const std::vector<uint64_t> rootIds = {2u, 3u};
+    const CBTTreeSnapshot cleanRoots =
+        BuildSyntheticSnapshot(kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, rootIds, 32u, true, false);
+    const CBTTreeAuditResult cleanRootAudit = AuditTree(cleanRoots);
+    EXPECT_TRUE(cleanRootAudit.Clean()) << Describe(cleanRootAudit);
+
+    // Duplicating root 2 turns its two boundary edges into count 2 (expected 1) and the diagonal into count 3 (expected 2).
+    CBTTreeSnapshot duplicateBoundary = cleanRoots;
+    AppendDuplicateLiveLeaf(duplicateBoundary, 2u, 0u);
+    const CBTTreeAuditResult duplicateBoundaryAudit = AuditTree(duplicateBoundary);
+    EXPECT_EQ(duplicateBoundaryAudit.NonConformingEdges, 3u) << Describe(duplicateBoundaryAudit);
+    EXPECT_EQ(duplicateBoundaryAudit.OverlappingLeaves, 0u);
+
+    // Uniform subdiv 4 (32 leaves) has strictly interior triangles whose three edges are all interior (expected count 2).
+    const std::vector<uint64_t> uniformIds = BuildUniformPlanarHeapIds(4u);
+    const CBTTreeSnapshot baseTree =
+        BuildSyntheticSnapshot(kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, uniformIds, 64u, true, false);
+    ASSERT_TRUE(AuditTree(baseTree).Clean());
+    const uint32_t interiorSlot = FindFirstInteriorPlanarSlot(baseTree);
+    ASSERT_NE(interiorSlot, kNotFound);
+    const uint64_t interiorHeapId = baseTree.HeapIds[interiorSlot];
+
+    // Dropping one interior leaf leaves its three interior edges at count 1.
+    CBTTreeSnapshot missingInterior = baseTree;
+    SetSlotHeapId(missingInterior, interiorSlot, kFreeSlotHeapID);
+    RemoveFromStream(missingInterior.IndicesAll, missingInterior.AllCount, interiorSlot);
+    RemoveFromStream(missingInterior.IndicesVisible, missingInterior.VisibleCount, interiorSlot);
+    EXPECT_EQ(AuditTree(missingInterior).NonConformingEdges, 3u);
+
+    // Adding one duplicate raises its three interior edges to count 3; adding a second raises them to count 4 (must not cancel).
+    CBTTreeSnapshot tripleOwned = baseTree;
+    AppendDuplicateLiveLeaf(tripleOwned, interiorHeapId, interiorSlot);
+    EXPECT_EQ(AuditTree(tripleOwned).NonConformingEdges, 3u);
+
+    CBTTreeSnapshot quadOwned = tripleOwned;
+    AppendDuplicateLiveLeaf(quadOwned, interiorHeapId, interiorSlot);
+    const CBTTreeAuditResult quadAudit = AuditTree(quadOwned);
+    EXPECT_EQ(quadAudit.NonConformingEdges, 3u) << Describe(quadAudit);
+    EXPECT_EQ(quadAudit.OverlappingLeaves, 0u);
+}
+
+TEST(CBTTreeAuditEdgeCount, SphericalClosedManifoldRejectsMissingTripleAndFourWayEdges)
+{
+    const std::vector<uint64_t> sphereIds = BuildUniformSphericalHeapIds(2u);
+    const CBTTreeSnapshot cleanSphere =
+        BuildSyntheticSnapshot(kDomainSpherical, kSphereBaseDepth, kSphereRootCount, sphereIds, 128u, false, false);
+    const CBTTreeAuditResult cleanAudit = AuditTree(cleanSphere);
+    EXPECT_TRUE(cleanAudit.Clean()) << Describe(cleanAudit);
+    EXPECT_EQ(cleanAudit.LiveCount, kSphereRootCount * 4u);
+
+    // Dropping any leaf opens three count-1 edges on the closed manifold.
+    CBTTreeSnapshot missingLeaf = cleanSphere;
+    SetSlotHeapId(missingLeaf, 0u, kFreeSlotHeapID);
+    RemoveFromStream(missingLeaf.IndicesAll, missingLeaf.AllCount, 0u);
+    RemoveFromStream(missingLeaf.IndicesVisible, missingLeaf.VisibleCount, 0u);
+    EXPECT_EQ(AuditTree(missingLeaf).NonConformingEdges, 3u);
+
+    // Duplicating once (count 3) and twice (count 4) must both report all three edges non-conforming.
+    CBTTreeSnapshot tripleSphere = cleanSphere;
+    AppendDuplicateLiveLeaf(tripleSphere, cleanSphere.HeapIds[0], 0u);
+    EXPECT_EQ(AuditTree(tripleSphere).NonConformingEdges, 3u);
+
+    CBTTreeSnapshot quadSphere = tripleSphere;
+    AppendDuplicateLiveLeaf(quadSphere, cleanSphere.HeapIds[0], 0u);
+    EXPECT_EQ(AuditTree(quadSphere).NonConformingEdges, 3u);
+}
+
+TEST(CBTTreeAuditEdgeCount, BucketedLargePlanarAndSphericalTreesMatchExactEdgeAndOverlapCounts)
+{
+    // 32,768 scattered planar leaves exercise the 256-bucket cache-resident edge path.
+    constexpr uint32_t kLargePlanarSubdiv = 14u;
+    constexpr uint32_t kLargePlanarPool = 65536u;
+    const std::vector<uint64_t> planarIds = BuildUniformPlanarHeapIds(kLargePlanarSubdiv);
+    CBTTreeSnapshot planarTree = BuildSyntheticSnapshot(kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, planarIds,
+                                                        kLargePlanarPool, true, true);
+    const CBTTreeAuditResult cleanPlanar = AuditTree(planarTree);
+    EXPECT_TRUE(cleanPlanar.Clean()) << Describe(cleanPlanar);
+    EXPECT_EQ(cleanPlanar.LiveCount, 32768u);
+
+    const uint32_t interiorSlot = FindFirstInteriorPlanarSlot(planarTree);
+    ASSERT_NE(interiorSlot, kNotFound);
+    const uint64_t interiorHeapId = planarTree.HeapIds[interiorSlot];
+
+    // Two extra duplicates give count 4 on all three interior edges across buckets.
+    CBTTreeSnapshot quadPlanar = planarTree;
+    AppendDuplicateLiveLeaf(quadPlanar, interiorHeapId, interiorSlot);
+    AppendDuplicateLiveLeaf(quadPlanar, interiorHeapId, interiorSlot);
+    const CBTTreeAuditResult quadPlanarAudit = AuditTree(quadPlanar);
+    EXPECT_EQ(quadPlanarAudit.NonConformingEdges, 3u) << Describe(quadPlanarAudit);
+    EXPECT_EQ(quadPlanarAudit.OverlappingLeaves, 0u);
+
+    // Adding a live child under a live leaf exercises the mixed-depth overlap sweep on a large tree.
+    CBTTreeSnapshot overlapPlanar = planarTree;
+    AppendDuplicateLiveLeaf(overlapPlanar, interiorHeapId << 1, interiorSlot);
+    const CBTTreeAuditResult overlapPlanarAudit = AuditTree(overlapPlanar);
+    EXPECT_EQ(overlapPlanarAudit.OverlappingLeaves, 1u) << Describe(overlapPlanarAudit);
+    EXPECT_FALSE(overlapPlanarAudit.Watertight());
+
+    // 12,288 spherical leaves exercise the 256-bucket path for the closed sphere.
+    constexpr uint32_t kLargeSphereSubdiv = 9u;
+    constexpr uint32_t kLargeSpherePool = 16384u;
+    const std::vector<uint64_t> sphereIds = BuildUniformSphericalHeapIds(kLargeSphereSubdiv);
+    CBTTreeSnapshot sphereTree = BuildSyntheticSnapshot(kDomainSpherical, kSphereBaseDepth, kSphereRootCount, sphereIds,
+                                                        kLargeSpherePool, false, true);
+    const CBTTreeAuditResult cleanSphere = AuditTree(sphereTree);
+    EXPECT_TRUE(cleanSphere.Clean()) << Describe(cleanSphere);
+    EXPECT_EQ(cleanSphere.LiveCount, 12288u);
+
+    uint32_t liveSphereSlot = kNotFound;
+    for (uint32_t slot = 0u; slot < sphereTree.PoolSize; ++slot)
+    {
+        if (sphereTree.HeapIds[slot] != kFreeSlotHeapID)
+        {
+            liveSphereSlot = slot;
+            break;
+        }
+    }
+    ASSERT_NE(liveSphereSlot, kNotFound);
+    AppendDuplicateLiveLeaf(sphereTree, sphereTree.HeapIds[liveSphereSlot], liveSphereSlot);
+    AppendDuplicateLiveLeaf(sphereTree, sphereTree.HeapIds[liveSphereSlot], liveSphereSlot);
+    EXPECT_EQ(AuditTree(sphereTree).NonConformingEdges, 3u);
+}
+
+TEST(CBTTreeAuditEdgeCount, DeepPlanarAndSphericalTreesAuditExactEdgesOnWidePath)
+{
+    // commonSubdiv 32 exceeds 31-bit planar packing and exercises the wide exact edge map.
+    constexpr uint32_t kDeepPlanarSubdiv = 32u;
+    const std::vector<uint64_t> deepPlanarIds = BuildDeepConformingHeapIds(kDomainPlanar, kDeepPlanarSubdiv);
+    CBTTreeSnapshot deepPlanar =
+        BuildSyntheticSnapshot(kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, deepPlanarIds, 512u, true, false);
+    const CBTTreeAuditResult cleanPlanar = AuditTree(deepPlanar);
+    EXPECT_TRUE(cleanPlanar.Clean()) << Describe(cleanPlanar);
+    EXPECT_EQ(cleanPlanar.MaxDepth, kDefaultBaseDepth + kDeepPlanarSubdiv);
+
+    AppendDuplicateLiveLeaf(deepPlanar, deepPlanar.HeapIds[0], 0u);
+    AppendDuplicateLiveLeaf(deepPlanar, deepPlanar.HeapIds[0], 0u);
+    EXPECT_EQ(AuditTree(deepPlanar).NonConformingEdges, 3u);
+
+    // commonSubdiv 20 exceeds 21-bit spherical packing and exercises the wide exact edge map.
+    constexpr uint32_t kDeepSphereSubdiv = 20u;
+    const std::vector<uint64_t> deepSphereIds = BuildDeepConformingHeapIds(kDomainSpherical, kDeepSphereSubdiv);
+    CBTTreeSnapshot deepSphere =
+        BuildSyntheticSnapshot(kDomainSpherical, kSphereBaseDepth, kSphereRootCount, deepSphereIds, 512u, false, false);
+    const CBTTreeAuditResult cleanSphere = AuditTree(deepSphere);
+    EXPECT_TRUE(cleanSphere.Clean()) << Describe(cleanSphere);
+    EXPECT_EQ(cleanSphere.MaxDepth, kSphereBaseDepth + kDeepSphereSubdiv);
+
+    AppendDuplicateLiveLeaf(deepSphere, deepSphere.HeapIds[0], 0u);
+    AppendDuplicateLiveLeaf(deepSphere, deepSphere.HeapIds[0], 0u);
+    EXPECT_EQ(AuditTree(deepSphere).NonConformingEdges, 3u);
+}
+
+TEST(CBTTreeAuditEdgeCount, PackedPlanarAndSphericalTreesAuditExactEdgesAtThePackedLimits)
+{
+    // Packed-limit planar tree (commonSubdiv == 31, max 32-bit coordinates per axis) stays exact.
+    constexpr uint32_t kPackedPlanarLimitSubdiv = 31u;
+    const std::vector<uint64_t> packedPlanarIds = BuildDeepConformingHeapIds(kDomainPlanar, kPackedPlanarLimitSubdiv);
+    CBTTreeSnapshot packedPlanar = BuildSyntheticSnapshot(kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount,
+                                                          packedPlanarIds, 512u, true, false);
+    const CBTTreeAuditResult cleanPackedPlanar = AuditTree(packedPlanar);
+    EXPECT_TRUE(cleanPackedPlanar.Clean()) << Describe(cleanPackedPlanar);
+    EXPECT_EQ(cleanPackedPlanar.MaxDepth, kDefaultBaseDepth + kPackedPlanarLimitSubdiv);
+    AppendDuplicateLiveLeaf(packedPlanar, packedPlanar.HeapIds[0], 0u);
+    EXPECT_EQ(AuditTree(packedPlanar).NonConformingEdges, 3u);
+
+    // Packed-limit spherical tree (commonSubdiv == 19, max 21-bit shifted coordinates per axis) stays exact.
+    constexpr uint32_t kPackedSphereLimitSubdiv = 19u;
+    const std::vector<uint64_t> packedSphereIds =
+        BuildDeepConformingHeapIds(kDomainSpherical, kPackedSphereLimitSubdiv);
+    CBTTreeSnapshot packedSphere = BuildSyntheticSnapshot(kDomainSpherical, kSphereBaseDepth, kSphereRootCount,
+                                                          packedSphereIds, 512u, false, false);
+    const CBTTreeAuditResult cleanPackedSphere = AuditTree(packedSphere);
+    EXPECT_TRUE(cleanPackedSphere.Clean()) << Describe(cleanPackedSphere);
+    EXPECT_EQ(cleanPackedSphere.MaxDepth, kSphereBaseDepth + kPackedSphereLimitSubdiv);
+    AppendDuplicateLiveLeaf(packedSphere, packedSphere.HeapIds[0], 0u);
+    EXPECT_EQ(AuditTree(packedSphere).NonConformingEdges, 3u);
+}
+
+TEST(CBTTreeAuditEdgeCount, OverlapSweepHandlesNestedAncestorsDuplicatesAndMaxRootPrefix)
+{
+    // Graded conforming tree with mixed depths has zero overlaps.
+    const std::vector<uint64_t> gradedIds = BuildDeepConformingHeapIds(kDomainPlanar, 8u);
+    const CBTTreeSnapshot cleanGraded =
+        BuildSyntheticSnapshot(kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, gradedIds, 128u, true, true);
+    const CBTTreeAuditResult cleanAudit = AuditTree(cleanGraded);
+    EXPECT_TRUE(cleanAudit.Clean()) << Describe(cleanAudit);
+    EXPECT_EQ(cleanAudit.OverlappingLeaves, 0u);
+
+    // Parent (root 3, all-1s prefix), child (7), and grandchild (15) all live: both descendants overlap.
+    const std::vector<uint64_t> nestedIds = {2u, 3u, 7u, 15u};
+    const CBTTreeSnapshot nestedTree =
+        BuildSyntheticSnapshot(kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, nestedIds, 32u, false, false);
+    EXPECT_EQ(AuditTree(nestedTree).OverlappingLeaves, 2u);
+
+    // Duplicate leaves at the same depth do not overlap each other, while a child beneath them overlaps once.
+    const std::vector<uint64_t> duplicatePlusChildIds = {2u, 3u, 3u, 6u};
+    const CBTTreeSnapshot duplicatePlusChild = BuildSyntheticSnapshot(
+        kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, duplicatePlusChildIds, 32u, false, false);
+    EXPECT_EQ(AuditTree(duplicatePlusChild).OverlappingLeaves, 1u);
+
+    // Ancestor (3) covering two sibling descendants (6, 7): the first flagged descendant must not replace the cover.
+    const std::vector<uint64_t> siblingDescendantIds = {2u, 3u, 6u, 7u};
+    const CBTTreeSnapshot siblingDescendants = BuildSyntheticSnapshot(
+        kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, siblingDescendantIds, 32u, false, false);
+    EXPECT_EQ(AuditTree(siblingDescendants).OverlappingLeaves, 2u);
+
+    // Ancestor (3) with nested descendants (6, 14) and a later sibling (7) outside the nested cover: all three overlap.
+    const std::vector<uint64_t> nestedThenSiblingIds = {2u, 3u, 6u, 14u, 7u};
+    const CBTTreeSnapshot nestedThenSibling = BuildSyntheticSnapshot(
+        kDomainPlanar, kDefaultBaseDepth, kRootHalfedgeCount, nestedThenSiblingIds, 32u, false, false);
+    EXPECT_EQ(AuditTree(nestedThenSibling).OverlappingLeaves, 3u);
+}
+
+// The signature is FNV-1a over the sorted live HeapIDs, eight bytes each with the low byte first, from the start
+// value 1469598103934665603; then an exclusive or adds the live count. The debug port sends it.
+TEST(CBTTreeAuditSignature, KeepsItsValues)
+{
+    CBTTreeSnapshot snapshot;
+    snapshot.HeapIds = {kFreeSlotHeapID, kFreeSlotHeapID, kFreeSlotHeapID};
+    EXPECT_EQ(TreeSignature(snapshot), 1469598103934665603ull) << "no live slot";
+    snapshot.HeapIds = {kFreeSlotHeapID, 2u, kFreeSlotHeapID};
+    EXPECT_EQ(TreeSignature(snapshot), 722967844604591520ull) << "one live slot";
+    snapshot.HeapIds = {5u, kFreeSlotHeapID, 0xFEDCBA9876543210ull, 2u, kFreeSlotHeapID, 0x8000000000000000ull, 5u};
+    EXPECT_EQ(TreeSignature(snapshot), 5465800455929149300ull) << "unsorted, a repeated id, high bytes over 127";
 }

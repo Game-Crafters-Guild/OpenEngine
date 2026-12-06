@@ -42,14 +42,14 @@ GE_API GE_Result GE_CDECL GE_Timeline_GetDurationAssetGuid(const uint8_t timelin
 
 // Drives Animator + TimelinePlaybackState on an entity (PlayableDirector-style playback).
 GE_API GE_Result GE_CDECL GE_Timeline_PlayOnEntity(GE_Handle worldHandle,
-                                                     uint64_t entityId,
+                                                     GE_ECS_Entity entityId,
                                                      const uint8_t timelineGuidBytes[16],
                                                      int32_t loop,
                                                      int32_t autoPlay);
 
-GE_API GE_Result GE_CDECL GE_Timeline_PauseOnEntity(GE_Handle worldHandle, uint64_t entityId);
-GE_API GE_Result GE_CDECL GE_Timeline_StopOnEntity(GE_Handle worldHandle, uint64_t entityId);
-GE_API GE_Result GE_CDECL GE_Timeline_SeekOnEntity(GE_Handle worldHandle, uint64_t entityId, float timeSeconds);
+GE_API GE_Result GE_CDECL GE_Timeline_PauseOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId);
+GE_API GE_Result GE_CDECL GE_Timeline_StopOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId);
+GE_API GE_Result GE_CDECL GE_Timeline_SeekOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId, float timeSeconds);
 
 GE_API GE_Result GE_CDECL GE_Timeline_RegisterMethodCallback(const char* methodNameUtf8,
                                                              uint32_t methodNameLength);
@@ -57,7 +57,7 @@ GE_API GE_Result GE_CDECL GE_Timeline_RegisterMethodCallback(const char* methodN
 GE_API GE_Result GE_CDECL GE_Timeline_UnregisterMethodCallback(const char* methodNameUtf8,
                                                                uint32_t methodNameLength);
 
-typedef void (GE_CDECL *GE_Timeline_ManagedMethodListenerFn)(uint64_t entityId,
+typedef void (GE_CDECL *GE_Timeline_ManagedMethodListenerFn)(GE_ECS_Entity entityId,
                                                                const char* methodNameUtf8,
                                                                uint32_t methodNameLength,
                                                                const char* argumentsUtf8,

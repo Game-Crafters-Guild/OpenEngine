@@ -68,7 +68,8 @@
         <DockablePanel id="PackageManager" type="PackageManagerPanel" title="Packages" />
       </DockPanels>
 
-      <!-- Default docking tree (describes *placement* using panel ids from the inventory) -->
+      <!-- Default docking tree (describes *placement* using panel ids from the inventory, or ids of
+           panels that register in EditorPanelRegistry before the editor parses this file) -->
       <DockLayout id="default">
         <!-- Root: [ Workspace (left ~80%) | Inspector (right ~20%) ] -->
         <DockSplit dir="Left" ratio="0.80">
@@ -100,9 +101,11 @@
             </DockSplit>
           </DockSplit>
 
-          <!-- Right side: Inspector -->
-          <DockLeafNode>
+          <!-- Right side: Inspector, with the Scribe panel as a tab behind it. The inventory does not
+               declare Scribe: Panels/Scribe/ScribePanel.cpp registers it in EditorPanelRegistry. -->
+          <DockLeafNode active="Inspector">
             <DockTabNode panel="Inspector" />
+            <DockTabNode panel="Scribe" />
           </DockLeafNode>
         </DockSplit>
       </DockLayout>

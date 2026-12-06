@@ -5,14 +5,19 @@
 // assembly and no sources is linked in by reference instead.
 
 #include "Engine/Build/NativeAotProject.h"
+#include "Engine/Build/NativeAotPublish.h"
+#include "IdeWorkspaceFiles.h"
 
 #include "ShippedScriptSources.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -155,4 +160,41 @@ TEST(ShippedScriptSources, PackageOnlyCSharpCompilesWithoutAGeneratedProject)
         EXPECT_EQ(DecideScriptCompile(*sources, false, false), ScriptCompileStep::MissingProject)
             << "the managed build cannot compile without the generated project";
     }
+}
+
+// On Windows the publish starts dotnet itself with the captured MSVC environment's edits: no cmd reads the batch in
+// the console's code page, so a value outside ASCII reaches ILC's link step as the batch holds it.
+TEST(NativeAotProject, ThePublishGetsTheCompilerEnvironmentOfTheBatchAsItsLaunchEnvironment)
+{
+    namespace fs = std::filesystem;
+    const fs::path batch = fs::temp_directory_path() / "ge_native_aot_publish_env.bat";
+    std::ofstream(batch, std::ios::binary) << "@echo off\nset \"GE_TEST_AOT_LIB=C:\\Users\\J\xC3\xBCrgen\\lib\"\n";
+    std::vector<Platform::EnvironmentEdit> edits = NativeScripting::ReadEnvBatchEdits(batch);
+    fs::remove(batch);
+    ASSERT_EQ(edits.size(), 1u);
+
+    const ProcessLaunch publish = NativeAotPublishLaunch("dotnet", "X:/game/AOT/G.csproj", "X:/game/AOT/publish",
+                                                         std::move(edits));
+    EXPECT_EQ(publish.Executable, "dotnet");
+    ASSERT_EQ(publish.Environment.size(), 1u);
+    EXPECT_EQ(publish.Environment[0].Name, "GE_TEST_AOT_LIB");
+    EXPECT_EQ(publish.Environment[0].Value, std::optional<std::string>("C:\\Users\\J\xC3\xBCrgen\\lib"));
+    ASSERT_FALSE(publish.Arguments.empty());
+    EXPECT_EQ(publish.Arguments.front(), "publish");
+    EXPECT_EQ(publish.Arguments.back(), "/p:IlcUseEnvironmentalTools=true");
+}
+
+// A captured environment that this process already has gives no edit, and ILC still links with its tools; without a
+// capture (macOS, Linux) the publish keeps this process's environment and ILC finds its linker itself.
+TEST(NativeAotProject, OnlyACapturedCompilerEnvironmentMakesIlcLinkWithTheEnvironmentsTools)
+{
+    const ProcessLaunch captured = NativeAotPublishLaunch("dotnet", "G.csproj", "publish", std::vector<Platform::EnvironmentEdit>{});
+    EXPECT_TRUE(captured.Environment.empty());
+    EXPECT_EQ(std::count(captured.Arguments.begin(), captured.Arguments.end(), "/p:IlcUseEnvironmentalTools=true"), 1);
+
+    const ProcessLaunch none = NativeAotPublishLaunch("dotnet", "G.csproj", "publish", std::nullopt);
+    EXPECT_TRUE(none.Environment.empty());
+    EXPECT_EQ(std::count(none.Arguments.begin(), none.Arguments.end(), "/p:IlcUseEnvironmentalTools=true"), 0);
+    EXPECT_EQ(none.Arguments, (std::vector<std::string>{"publish", "G.csproj", "-r", std::string(kNativeAotRuntimeIdentifier),
+                                                        "-c", "Release", "/p:NativeLib=Shared", "-o", "publish"}));
 }

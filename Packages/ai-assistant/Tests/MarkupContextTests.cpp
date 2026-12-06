@@ -48,11 +48,17 @@ struct UninstallGuard
     ~UninstallGuard() { Editor::EditorMarkupRequests::Get().Install({}); }
 };
 
+// The text the editor's tools name the entity of index `index` by (EntityHandle::ToString).
+std::string HandleText(uint32_t index)
+{
+    return ECS::EntityHandle(index, 1).ToString();
+}
+
 // A markup_list row whose tags are `tag` alone (none when empty). Its `tag`, the entity's scene tag,
 // is a stand-in that no surface may show or name a mark-up by.
 json Row(uint32_t id, const std::string& title, const std::string& tag, const std::string& kind)
 {
-    return json{{"entityId", id},
+    return json{{"entityId", HandleText(id)},
                 {"tag", "scene-" + std::to_string(id)},
                 {"title", title},
                 {"tags", tag.empty() ? json::array() : json::array({tag})},
@@ -141,7 +147,7 @@ ECS::EntityHandle CreateMarkup(ECS::World& world, const char* title)
     std::strncpy(name.value, title, sizeof(name.value) - 1);
     world.AddComponentImmediate(entity, name);
     Components::SceneEntityTag sceneTag{};
-    std::strncpy(sceneTag.value, ("scene-" + std::to_string(entity.id)).c_str(), sizeof(sceneTag.value) - 1);
+    std::strncpy(sceneTag.value, ("scene-" + std::to_string(entity.Bits())).c_str(), sizeof(sceneTag.value) - 1);
     world.AddComponentImmediate(entity, sceneTag);
     EXPECT_TRUE(MarkupECS::MarkupService::Get().BeginMarkup(world, entity, Components::MarkupAuthor::User, 0));
     return entity;
@@ -162,7 +168,8 @@ struct FakeScene
         { return ListRefusal.empty() ? Answer{json{{"markups", Rows}}, {}} : Answer{{}, ListRefusal}; };
         handlers.Query = [this](const json& params)
         {
-            const auto found = Markups.find(params["entityId"].get<uint32_t>());
+            const auto entity = ECS::EntityHandle::Parse(params["entityId"].get<std::string>());
+            const auto found = entity ? Markups.find(entity->Index) : Markups.end();
             return found == Markups.end() ? Answer{{}, "No mark-up has that entityId"} : Answer{json{{"markup", found->second}}, {}};
         };
         handlers.Comment = [this](const json& params)
@@ -195,17 +202,17 @@ TEST(MarkupContext, TokensNameMarkupsByTagOrQuotedTitleOnceEach)
 TEST(MarkupContext, AMarkupIsNamedByItsTagThenItsTitleWhenEitherIsItsOwn)
 {
     EXPECT_EQ(MarkupContext::TagOf(Row(3, "Village center", "v-1", "volume")), "v-1") << "not the scene tag";
-    EXPECT_EQ(MarkupContext::NameOf({.EntityId = 3, .Title = "Village center", .Tag = "v-1"}).Token, "@markup:v-1");
-    EXPECT_EQ(MarkupContext::NameOf({.EntityId = 3, .Title = "Village center"}).Token, "@markup:\"Village center\"");
-    EXPECT_EQ(MarkupContext::NameOf({.EntityId = 3, .Title = "Village center", .Tag = "old town"}).Token,
+    EXPECT_EQ(MarkupContext::NameOf({.Entity = ECS::EntityHandle(3, 1), .Title = "Village center", .Tag = "v-1"}).Token, "@markup:v-1");
+    EXPECT_EQ(MarkupContext::NameOf({.Entity = ECS::EntityHandle(3, 1), .Title = "Village center"}).Token, "@markup:\"Village center\"");
+    EXPECT_EQ(MarkupContext::NameOf({.Entity = ECS::EntityHandle(3, 1), .Title = "Village center", .Tag = "old town"}).Token,
               "@markup:\"Village center\"")
         << "a tag with a space is no token";
-    EXPECT_EQ(MarkupContext::NameOf({.EntityId = 3, .Title = "Village center", .Tag = "v-1", .SameTag = 2}).Token,
+    EXPECT_EQ(MarkupContext::NameOf({.Entity = ECS::EntityHandle(3, 1), .Title = "Village center", .Tag = "v-1", .SameTag = 2}).Token,
               "@markup:\"Village center\"")
         << "a tag another mark-up has first";
-    EXPECT_EQ(MarkupContext::NameOf({.EntityId = 3, .Title = "Meadow", .Tag = "grass", .SameTitle = 2, .SameTag = 3}).Refusal,
-              "Its tag grass is the first tag of 3 mark-ups, and 2 mark-ups are titled Meadow: give this one (entity 3) "
-              "a tag or a title of its own to name it");
+    EXPECT_EQ(MarkupContext::NameOf({.Entity = ECS::EntityHandle(3, 1), .Title = "Meadow", .Tag = "grass", .SameTitle = 2, .SameTag = 3}).Refusal,
+              "Its tag grass is the first tag of 3 mark-ups, and 2 mark-ups are titled Meadow: give this one (entity " +
+                  ECS::EntityHandle(3, 1).ToString() + ") a tag or a title of its own to name it");
 }
 
 // A title holding a quote or a backslash is named with \" and \\ in its token, which reads back to the
@@ -213,15 +220,15 @@ TEST(MarkupContext, AMarkupIsNamedByItsTagThenItsTitleWhenEitherIsItsOwn)
 TEST(MarkupContext, ATitleWithAQuoteRoundTripsThroughItsToken)
 {
     const json rows = json::array({Row(4, "Say \"hi\" \\ wave", "", "volume")});
-    const std::string token = MarkupContext::NameOf({.EntityId = 4, .Title = "Say \"hi\" \\ wave"}).Token;
+    const std::string token = MarkupContext::NameOf({.Entity = ECS::EntityHandle(4, 1), .Title = "Say \"hi\" \\ wave"}).Token;
     EXPECT_EQ(token, "@markup:\"Say \\\"hi\\\" \\\\ wave\"");
     const std::vector<MarkupToken> tokens = MarkupContext::FindTokens("Look at " + token + " now");
     ASSERT_EQ(tokens.size(), 1u);
     EXPECT_EQ(tokens[0].Title, "Say \"hi\" \\ wave");
     const json* row = MarkupContext::Resolve(tokens[0], rows);
     ASSERT_NE(row, nullptr);
-    EXPECT_EQ(row->value("entityId", 0u), 4u);
-    EXPECT_EQ(MarkupContext::NameOf({.EntityId = 5}).Token, "");
+    EXPECT_EQ(row->value("entityId", std::string()), HandleText(4));
+    EXPECT_EQ(MarkupContext::NameOf({.Entity = ECS::EntityHandle(5, 1)}).Token, "");
     EXPECT_TRUE(MarkupContext::FindTokens("@markup:\"\" alone").empty());
 }
 
@@ -272,7 +279,7 @@ TEST(MarkupContext, TheAtListTellsApartMarkupsThatShareATitle)
     const MarkupPick untagged = std::any_cast<MarkupPick>(rows[0].UserData);
     EXPECT_TRUE(untagged.Token.empty());
     EXPECT_EQ(untagged.Refusal,
-              "2 mark-ups are titled Meadow: give this one (entity 7) a tag or another title to name it");
+              "2 mark-ups are titled Meadow: give this one (entity " + HandleText(7) + ") a tag or another title to name it");
     EXPECT_EQ(rows[1].Detail, "Requested \xC2\xB7 region \xC2\xB7 tag north");
     EXPECT_EQ(std::any_cast<MarkupPick>(rows[1].UserData).Token, "@markup:north");
 }
@@ -360,11 +367,11 @@ TEST(MarkupContext, ARegionBlockListsItsMembers)
 {
     json forest = Meadow(Ring({{0, 0}, {200, 0}, {200, 200}, {0, 200}}));
     forest["shape"]["members"] = json::array(
-        {json{{"entityId", 11}, {"mode", "exclude"}, {"deleted", false}, {"title", "Clearing"}, {"tag", "scene-11"},
+        {json{{"entityId", HandleText(11)}, {"mode", "exclude"}, {"deleted", false}, {"title", "Clearing"}, {"tag", "scene-11"},
               {"tags", json::array()}, {"kind", "region"}, {"footprint", {{"outline", Ring({{80, 80}, {120, 80}, {120, 120}, {80, 120}})}}}},
-         json{{"entityId", 12}, {"mode", "exclude"}, {"deleted", false}, {"title", "Pond"}, {"tag", "scene-12"},
+         json{{"entityId", HandleText(12)}, {"mode", "exclude"}, {"deleted", false}, {"title", "Pond"}, {"tag", "scene-12"},
               {"tags", json::array({"pond", "old \"town\""})}, {"kind", "volume"}, {"footprint", {{"center", {50.0, 50.0}}, {"radius", 12.5}}}},
-         json{{"entityId", 13}, {"mode", "include"}, {"deleted", true}}});
+         json{{"entityId", HandleText(13)}, {"mode", "include"}, {"deleted", true}}});
     const std::string block = MarkupContext::Block(forest);
     EXPECT_NE(block.find("<member mode=\"exclude\" kind=\"region\" title=\"Clearing\" tags=\"\" "
                          "outline=\"80,80 120,80 120,120 80,120\"/>"),
@@ -463,7 +470,7 @@ TEST(MarkupContext, ALongDescriptionIsCutBeforeTheMembers)
     json forest = Meadow(Ring({{0, 0}, {200, 0}, {200, 200}, {0, 200}}));
     forest["description"] = std::string(9000, 'd');
     forest["shape"]["members"] = json::array(
-        {json{{"entityId", 12}, {"mode", "exclude"}, {"deleted", false}, {"title", "Pond"}, {"tag", ""},
+        {json{{"entityId", HandleText(12)}, {"mode", "exclude"}, {"deleted", false}, {"title", "Pond"}, {"tag", ""},
               {"kind", "volume"}, {"footprint", {{"center", {50.0, 50.0}}, {"radius", 12.5}}}}});
     const std::string block = MarkupContext::Block(forest);
     EXPECT_LE(block.size(), MarkupContext::kMaxBlockBytes);
@@ -533,8 +540,8 @@ TEST(MarkupContext, ATurnSendsItsContextAfterThePromptAndTheRowShowsChips)
     Conversation conversation;
     const Conversation::TurnId turn = conversation.AddTurn(
         "Widen @markup:road-2 by @markup:\"Village\"",
-        SentMarkups{"<markup …>", {{"@markup:road-2", "North road"}, {"@markup:\"Village\"", ""}}}, "claude-api", "",
-        "", {});
+        SentMarkups{"<markup …>", {{"@markup:road-2", "North road"}, {"@markup:\"Village\"", ""}}}, {}, "claude-api",
+        "", "", {});
     const ConversationMessage& user = *conversation.UserMessage(turn);
     EXPECT_EQ(user.SentText(), "Widen @markup:road-2 by @markup:\"Village\"\n\n<markup …>");
 
@@ -578,7 +585,7 @@ TEST(MarkupContext, AskingAboutAMarkupPrefillsItsTokenOnce)
     const ECS::EntityHandle twin = CreateMarkup(world, "Village center");
     EXPECT_EQ(AskDisabledReason(world, village), "") << "its tag still names it apart";
     EXPECT_EQ(AskDisabledReason(world, twin), "2 mark-ups are titled Village center: give this one (entity " +
-                                                  std::to_string(twin.id) + ") a tag or another title to name it");
+                                                  twin.ToString() + ") a tag or another title to name it");
     AskAboutMarkup(world, twin);
     EXPECT_EQ(AiAssistantPanelService::TakePrefill(), "") << "never the other mark-up's token";
 
@@ -625,8 +632,8 @@ TEST(MarkupContext, CommentingAReplyAddsItToEachNamedMarkupAsTheUsers)
     EXPECT_EQ(added.Status, "Reply added to the thread of Village, Meadow");
     EXPECT_TRUE(added.Acted);
     ASSERT_EQ(scene.Comments.size(), 2u);
-    EXPECT_EQ(scene.Comments[0]["entityId"], 7);
-    EXPECT_EQ(scene.Comments[1]["entityId"], 9);
+    EXPECT_EQ(scene.Comments[0]["entityId"], HandleText(7));
+    EXPECT_EQ(scene.Comments[1]["entityId"], HandleText(9));
     EXPECT_EQ(scene.Comments[0]["author"], "User");
     const std::string text = scene.Comments[0]["text"];
     const std::string prefix = "From the assistant (" + AgentConversationRowModel::ReplyHeader(reply) + "): ";

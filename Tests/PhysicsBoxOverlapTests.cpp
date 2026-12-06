@@ -25,7 +25,7 @@ protected:
         settings.numThreads = 1;
         settings.maxBodies = settings.maxBodyPairs = settings.maxContactConstraints = 1024;
         settings.tempAllocatorBytes = 16u * 1024u * 1024u;
-        world = std::make_unique<PhysicsWorld>(settings);
+        world = std::make_unique<PhysicsWorld>(settings, nullptr);
     }
 
     BodyHandle Body(const ShapeDefinition& definition, const Vector3& position = {}, uint64 data = 101,
@@ -183,7 +183,7 @@ TEST_F(PhysicsBoxOverlapTests, QueryDoesNotUseSimulationLayerPairMatrix)
     PhysicsWorldSettings settings;
     settings.numThreads = 1;
     settings.layerCollisionMatrix.SetAll(false);
-    world = std::make_unique<PhysicsWorld>(settings);
+    world = std::make_unique<PhysicsWorld>(settings, nullptr);
     const auto body = Box({}, {.5f, .5f, .5f}, 601, 8);
     auto query = Query();
     query.filter.layerMask = 1u << 8;

@@ -9,15 +9,7 @@ namespace GameEngine {
 // Uses a stable WorkspaceId derived from the absolute project root path.
 inline std::string ComputeCompileServerPipeName(const std::filesystem::path& projectRoot)
 {
-    try {
-        std::filesystem::path root = std::filesystem::weakly_canonical(projectRoot);
-        std::string wsId = WorkspaceId::Compute(root.string());
-        return std::string("GE_CompileServer_") + wsId;
-    } catch (...) {
-        // Fallback without canonicalization
-        std::string wsId = WorkspaceId::Compute(projectRoot.string());
-        return std::string("GE_CompileServer_") + wsId;
-    }
+    return std::string("GE_CompileServer_") + WorkspaceId::Compute(projectRoot);
 }
 
 } // namespace GameEngine

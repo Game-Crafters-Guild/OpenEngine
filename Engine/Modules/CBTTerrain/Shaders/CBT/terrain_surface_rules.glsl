@@ -3,7 +3,7 @@
 // so the GPU splat bake produces the same bytes the CPU bake would.
 //
 // The two arms are held together by a test, not by care: the marked blocks below are
-// extracted verbatim at build time (Tests/ExtractShaderBlock.cmake) and compiled as C++
+// extracted verbatim at build time (cmake/ExtractShaderBlock.cmake) and compiled as C++
 // through GlslShim.h by TerrainSurfaceRuleGpuParityTests, which sweeps them against the
 // C++ headers. An edit here is an edit to what that gate measures.
 //
@@ -82,7 +82,7 @@ struct GESurfaceRuleCondition
 // Conditions live in their OWN buffer, addressed by ConditionBase, and are never an array
 // member here. A dynamically indexed array inside a struct copied out of an SSBO makes
 // glslang emit a whole-struct per-invocation scratch copy — the %indexable spill this
-// codebase has paid for before. 64 bytes, all scalars.
+// codebase has paid for before. 80 bytes, all scalars.
 struct GESurfaceRule
 {
     uint  MaterialSlot;    // splat channel, already clamped by the packer
@@ -95,7 +95,7 @@ struct GESurfaceRule
     float CenterX;
     float CenterZ;
 
-    float Yaw;             // radians
+    float Yaw;             // the entity's yaw in radians: +yaw sends +Z toward +X
     float Radius;
     float RectHalfX;
     float RectHalfZ;
@@ -103,7 +103,12 @@ struct GESurfaceRule
     float Falloff;         // outward half of the shape ramp, metres
     float FalloffInward;   // inward half, metres
     float VolumeWeight;    // the volume's master strength
-    uint  Pad0;
+    uint  HasOwnFrame;     // 1 when the Own fields hold the volume's own frame
+
+    float OwnCenterX;      // the center in the volume's own frame, read past the near band
+    float OwnCenterZ;
+    int   OwnSectorX;      // that frame's world sector
+    int   OwnSectorZ;
 };
 
 // A texel's measurements — the twin of TerrainECS::TerrainRuleSample. Computed once per
@@ -113,8 +118,10 @@ struct GESurfaceRuleSample
     float SlopeNormalized;
     float SlopeDegrees;
     float HeightMeters;
-    float WorldX;
+    float WorldX;          // the texel in the bake frame
     float WorldZ;
+    float NoiseAnchorX;    // the bake frame's anchor: the noise reads it with the texel's frame position
+    float NoiseAnchorZ;
 };
 // GE_SURFACE_RULE_TYPES_END
 
@@ -137,20 +144,132 @@ float GE_Grad(uint h, float dx, float dz)
     return -dx - dz;
 }
 
-float GE_GradientNoise2D(float x, float z, uint seed)
+// One axis of a lattice coordinate: the cell and the fraction in it (mirror NoiseLatticeAxis).
+struct GENoiseLatticeAxis
 {
-    int ix = int(floor(x));
-    int iz = int(floor(z));
-    float fx = x - float(ix);
-    float fz = z - float(iz);
+    int   Cell;
+    float Fraction;
+};
+
+// A point on the lattice in cells: a base cell plus a 32-bit offset per axis (mirror NoiseLatticeCoordinate2D).
+struct GENoiseLatticeCoordinate
+{
+    int   BaseCellX;
+    int   BaseCellZ;
+    float OffsetX;
+    float OffsetZ;
+};
+
+// anchor * cellsPerMeter split exactly into its cell (modulo 2^32) and its fraction cut to 24 bits (mirror
+// SplitAnchorCells, bit for bit). The 64-bit product is the two's complement pair (high, low).
+GENoiseLatticeAxis GE_NoiseAnchorCells(float anchor, float cellsPerMeter)
+{
+    GENoiseLatticeAxis axis;
+    axis.Cell = 0;
+    axis.Fraction = 0.0f;
+    // IEEE 754 binary32: a normal value is its 24-bit significand times 2^(exponent - 127 - 23).
+    const uint kStoredBits = 23u;
+    const int kExponentBias = 127;
+    const uint kExponentMask = 0xFFu;
+    const uint kStoredMask = 0x7FFFFFu;
+    const uint kHiddenBit = 0x800000u;
+    const int kInfiniteExponent = 0xFF;
+    const int kFractionBits = 24;
+    const float kFractionUnit = 1.0f / 16777216.0f; // 2^-kFractionBits
+    const int kMaxShift = 63;
+    const int kWordBits = 32;
+    uint anchorBits = floatBitsToUint(anchor);
+    uint frequencyBits = floatBitsToUint(cellsPerMeter);
+    int anchorExponent = int((anchorBits >> kStoredBits) & kExponentMask);
+    int frequencyExponent = int((frequencyBits >> kStoredBits) & kExponentMask);
+    if (anchorExponent == 0 || anchorExponent == kInfiniteExponent || frequencyExponent == 0 ||
+        frequencyExponent == kInfiniteExponent)
+        return axis;
+    int anchorSignificand = int((anchorBits & kStoredMask) | kHiddenBit);
+    int frequencySignificand = int((frequencyBits & kStoredMask) | kHiddenBit);
+    if (((anchorBits ^ frequencyBits) >> 31u) != 0u)
+        anchorSignificand = -anchorSignificand;
+    int high;
+    int low;
+    imulExtended(anchorSignificand, frequencySignificand, high, low);
+    uint lowBits = uint(low);
+    // The product in units of 2^-24 cells is (high, low) * 2^shift; the arithmetic right shift floors it.
+    int shift = anchorExponent + frequencyExponent - 2 * (kExponentBias + int(kStoredBits)) + kFractionBits;
+    if (shift > 0)
+    {
+        int count = min(shift, kMaxShift);
+        if (count >= kWordBits)
+        {
+            high = int(lowBits << uint(count - kWordBits));
+            lowBits = 0u;
+        }
+        else
+        {
+            high = (high << count) | int(lowBits >> uint(kWordBits - count));
+            lowBits = lowBits << uint(count);
+        }
+    }
+    else if (shift < 0)
+    {
+        int count = min(-shift, kMaxShift);
+        if (count >= kWordBits)
+        {
+            lowBits = uint(high >> (count - kWordBits));
+            high = high >> (kWordBits - 1);
+        }
+        else
+        {
+            lowBits = (lowBits >> uint(count)) | (uint(high) << uint(kWordBits - count));
+            high = high >> count;
+        }
+    }
+    axis.Cell = int((lowBits >> uint(kFractionBits)) | (uint(high) << uint(kWordBits - kFractionBits)));
+    axis.Fraction = float(lowBits & ((1u << uint(kFractionBits)) - 1u)) * kFractionUnit;
+    return axis;
+}
+
+// The coordinate (anchor + point) * cellsPerMeter: the anchor's cells exactly, the offset rounded once
+// (mirror NoiseLatticeCoordinate2D::FromFramePoint). An anchor of 0 gives the offset point * cellsPerMeter.
+GENoiseLatticeCoordinate GE_NoiseLatticeCoordinate(float anchorX, float anchorZ, float x, float z, float cellsPerMeter)
+{
+    GENoiseLatticeAxis anchorCellsX = GE_NoiseAnchorCells(anchorX, cellsPerMeter);
+    GENoiseLatticeAxis anchorCellsZ = GE_NoiseAnchorCells(anchorZ, cellsPerMeter);
+    GENoiseLatticeCoordinate c;
+    c.BaseCellX = anchorCellsX.Cell;
+    c.BaseCellZ = anchorCellsZ.Cell;
+    c.OffsetX = fma(x, cellsPerMeter, anchorCellsX.Fraction);
+    c.OffsetZ = fma(z, cellsPerMeter, anchorCellsZ.Fraction);
+    return c;
+}
+
+// The cell of `offset` cells past `base`, modulo 2^32, and the fraction in it (mirror LocateLatticeAxis).
+GENoiseLatticeAxis GE_LocateLatticeAxis(int base, float offset)
+{
+    float whole = floor(offset);
+    GENoiseLatticeAxis axis;
+    axis.Cell = int(uint(base) + uint(int(whole)));
+    axis.Fraction = offset - whole;
+    return axis;
+}
+
+float GE_GradientNoise2D(GENoiseLatticeCoordinate c, uint seed)
+{
+    GENoiseLatticeAxis axisX = GE_LocateLatticeAxis(c.BaseCellX, c.OffsetX);
+    GENoiseLatticeAxis axisZ = GE_LocateLatticeAxis(c.BaseCellZ, c.OffsetZ);
+    int ix = axisX.Cell;
+    int iz = axisZ.Cell;
+    int ix1 = int(uint(ix) + 1u);
+    int iz1 = int(uint(iz) + 1u);
+    float fx = axisX.Fraction;
+    float fz = axisZ.Fraction;
 
     float u = fx * fx * fma(-2.0f, fx, 3.0f);
     float v = fz * fz * fma(-2.0f, fz, 3.0f);
 
-    float n00 = GE_Grad(GE_GradHash(ix,     iz,     seed), fx,        fz);
-    float n10 = GE_Grad(GE_GradHash(ix + 1, iz,     seed), fx - 1.0f, fz);
-    float n01 = GE_Grad(GE_GradHash(ix,     iz + 1, seed), fx,        fz - 1.0f);
-    float n11 = GE_Grad(GE_GradHash(ix + 1, iz + 1, seed), fx - 1.0f, fz - 1.0f);
+    float n00 = GE_Grad(GE_GradHash(ix,  iz,  seed), fx,        fz);
+    float n10 = GE_Grad(GE_GradHash(ix1, iz,  seed), fx - 1.0f, fz);
+    float n01 = GE_Grad(GE_GradHash(ix,  iz1, seed), fx,        fz - 1.0f);
+    float n11 = GE_Grad(GE_GradHash(ix1, iz1, seed), fx - 1.0f, fz - 1.0f);
 
     float nx0 = fma(u, n10 - n00, n00);
     float nx1 = fma(u, n11 - n01, n01);
@@ -159,11 +278,12 @@ float GE_GradientNoise2D(float x, float z, uint seed)
 
 // The field a Noise condition bands (mirror SurfaceRuleNoiseSample): ONE octave at unit
 // amplitude, remapped from roughly [-1, 1] into [0, 1] so a band has a fixed domain. A
-// second scale is a second condition, not a second octave.
-float GE_SurfaceRuleNoise(float worldX, float worldZ, float frequency, uint seed)
+// second scale is a second condition, not a second octave. The point is the frame's anchor
+// and the position in the frame.
+float GE_SurfaceRuleNoise(float anchorX, float anchorZ, float x, float z, float frequency, uint seed)
 {
-    return clamp(fma(0.5f, GE_GradientNoise2D(worldX * frequency, worldZ * frequency, seed), 0.5f),
-                 0.0f, 1.0f);
+    GENoiseLatticeCoordinate c = GE_NoiseLatticeCoordinate(anchorX, anchorZ, x, z, frequency);
+    return clamp(fma(0.5f, GE_GradientNoise2D(c, seed), 0.5f), 0.0f, 1.0f);
 }
 
 // ---- Row maths (mirror TerrainSurfaceRuleEval.h) -----------------------------
@@ -172,6 +292,7 @@ float GE_SurfaceRuleNoise(float worldX, float worldZ, float frequency, uint seed
 // MakeTerrainRuleSample).
 GESurfaceRuleSample GE_MakeSurfaceRuleSample(float normalX, float normalY, float normalZ,
                                              float sampleHeight, float heightScale,
+                                             float noiseAnchorX, float noiseAnchorZ,
                                              float worldX, float worldZ)
 {
     GESurfaceRuleSample s;
@@ -186,6 +307,8 @@ GESurfaceRuleSample GE_MakeSurfaceRuleSample(float normalX, float normalY, float
     s.HeightMeters = sampleHeight * heightScale;
     s.WorldX = worldX;
     s.WorldZ = worldZ;
+    s.NoiseAnchorX = noiseAnchorX;
+    s.NoiseAnchorZ = noiseAnchorZ;
     return s;
 }
 
@@ -224,12 +347,40 @@ float GE_SurfaceRuleConditionWeight(GESurfaceRuleCondition c, float value)
     return GE_SurfaceRuleCurve(c.Curve, t);
 }
 
+// Mirror kSurfaceRuleBorderWidthMeters.
+const float GE_SURFACE_RULE_BORDER_WIDTH_METERS = 2.0f;
+
+// Mirror kSurfaceRuleBorderRadiusBound: 2^24 keeps 2r + 1 an int32.
+const float GE_SURFACE_RULE_BORDER_RADIUS_BOUND = 16777216.0f;
+
+// Samples a row's border box reaches past its texel along an axis of `spacingMeters` (mirror
+// SurfaceRuleBorderRadius): 0 where one sample is already half the border width or more.
+uint GE_SurfaceRuleBorderRadius(float spacingMeters)
+{
+    if (!(spacingMeters > 0.0f))
+        return 0u;
+    float reach = floor(GE_SURFACE_RULE_BORDER_WIDTH_METERS / (2.0f * spacingMeters));
+    return uint(clamp(reach, 0.0f, GE_SURFACE_RULE_BORDER_RADIUS_BOUND));
+}
+
+// Mirror kSurfaceRuleBoxWeightScale and SurfaceRuleBoxWeightBits: a weight in [0, 1] as the
+// integer the border box sums, so the sum is exact in any order.
+const float GE_SURFACE_RULE_BOX_WEIGHT_SCALE = 1048576.0f;
+
+// Mirror kSurfaceRuleBoxHighWordScale: the value of the high word of a box sum, 2^32.
+const float GE_SURFACE_RULE_BOX_HIGH_WORD_SCALE = 4294967296.0f;
+
+uint GE_SurfaceRuleBoxWeightBits(float weight)
+{
+    return uint(clamp(weight, 0.0f, 1.0f) * GE_SURFACE_RULE_BOX_WEIGHT_SCALE + 0.5f);
+}
+
 // One condition folded into a row's running product — the AND, which is a MULTIPLY.
 float GE_AccumulateSurfaceRuleCondition(float weight, GESurfaceRuleCondition c,
                                         GESurfaceRuleSample s)
 {
     float value = (c.Kind == GE_RULE_KIND_NOISE)
-        ? GE_SurfaceRuleNoise(s.WorldX, s.WorldZ, c.NoiseFrequency, c.NoiseSeed)
+        ? GE_SurfaceRuleNoise(s.NoiseAnchorX, s.NoiseAnchorZ, s.WorldX, s.WorldZ, c.NoiseFrequency, c.NoiseSeed)
         : GE_SurfaceRuleConditionValue(c.Kind, s);
     return weight * GE_SurfaceRuleConditionWeight(c, value);
 }
@@ -284,8 +435,9 @@ float GE_SurfaceRuleShapeWeight(GESurfaceRule r, float worldX, float worldZ)
     }
     else
     {
-        float c = cos(-r.Yaw);
-        float s = sin(-r.Yaw);
+        // The sample in the entity's frame: +yaw sends +Z toward +X (YawRotation::ToLocal).
+        float c = cos(r.Yaw);
+        float s = sin(r.Yaw);
         float lx = abs(c * dx - s * dz);
         float lz = abs(s * dx + c * dz);
         distFromEdge = min(r.RectHalfX - lx, r.RectHalfZ - lz);
@@ -295,13 +447,9 @@ float GE_SurfaceRuleShapeWeight(GESurfaceRule r, float worldX, float worldZ)
 
 // ---- Splat write (mirror CompositeSplatTexel) --------------------------------
 
-// Write one material's weight into a splat texel whose channels are BYTES in [0, 255]
-// carried as floats. `replace` false accumulates and renormalizes; true lerps every
-// channel toward the pure material, which preserves the weight sum and makes the edge
-// exactly as soft as the ramp.
-//
-// The truncating uint conversion is the shipped `static_cast<uint8>(clamp(w, 0, 255))`,
-// not a round — a nearest-rounding pack is off by one byte over half the domain.
+// Writes one material's weight into a texel of byte channels [0, 255] held as floats. `replace` false adds the
+// weight and scales a sum over 1 down, the lost bytes on the largest channel; true lerps every channel toward the
+// material. The uint conversion truncates as the CPU's static_cast<uint8> does: a round is one byte off.
 vec4 GE_CompositeSplatTexel(vec4 pixel, uint layerIdx, float weight, bool replace)
 {
     int layer = int(layerIdx);
@@ -324,6 +472,9 @@ vec4 GE_CompositeSplatTexel(vec4 pixel, uint layerIdx, float weight, bool replac
         return replaced;
     }
 
+    // Whether to scale down is decided on the bytes, so a zero weight leaves a full texel exactly as it is.
+    uint bytesBefore = uint(pixel[0]) + uint(pixel[1]) + uint(pixel[2]) + uint(pixel[3]);
+    bool scaleDown = float(bytesBefore) + weight * 255.0f > 255.0f;
     vec4 weights = vec4(0.0f);
     for (int i = 0; i < 4; ++i)
         weights[i] = pixel[i] / 255.0f;
@@ -334,13 +485,30 @@ vec4 GE_CompositeSplatTexel(vec4 pixel, uint layerIdx, float weight, bool replac
     for (int i = 0; i < 4; ++i)
         total += weights[i];
 
-    vec4 composited = pixel;
-    if (total > 0.0f)
+    float divisor = scaleDown ? max(total, 1.0f) : 1.0f;
+    vec4 composited = vec4(0.0f);
+    uint sum = 0u;
+    int largest = 0;
+    for (int i = 0; i < 4; ++i)
     {
-        for (int i = 0; i < 4; ++i)
-            composited[i] = float(uint(clamp(weights[i] / total * 255.0f, 0.0f, 255.0f)));
+        composited[i] = float(uint(clamp(weights[i] / divisor * 255.0f, 0.0f, 255.0f)));
+        sum += uint(composited[i]);
+        if (composited[i] > composited[largest])
+            largest = i;
     }
+    if (scaleDown && sum < 255u)
+        composited[largest] += float(255u - sum);
     return composited;
+}
+
+// Give the uncovered remainder of a written splat texel to channel 0 (mirror FillSplatRemainder).
+// An all-zero texel stays zero: it is the unbaked base.
+vec4 GE_FillSplatRemainder(vec4 pixel)
+{
+    uint sum = uint(pixel[0]) + uint(pixel[1]) + uint(pixel[2]) + uint(pixel[3]);
+    if (sum > 0u && sum < 255u)
+        pixel[0] += float(255u - sum);
+    return pixel;
 }
 // GE_SURFACE_RULE_MATH_END
 
@@ -375,17 +543,11 @@ float GE_EvaluateSurfaceRuleWeight(uint ruleIndex, GESurfaceRuleSample s)
     return clamp(weight, 0.0f, 1.0f);
 }
 
-// One row applied to one texel: the volume's scope weight times the row's condition
-// product, composited with the paint semantics the row selected. Rows are applied in
-// buffer order, which the packer builds as (modifier priority, then stack order) — the
-// same order ApplySplatModifiers walks.
-vec4 GE_ApplySurfaceRuleRow(vec4 pixel, uint ruleIndex, GESurfaceRuleSample s)
+// One row applied to a texel at `weight`: the border box mean of the row's condition weight times
+// its volume's shape weight, composited with the paint semantics the row selected. Rows apply in
+// buffer order: modifier priority, then stack order, as ApplySplatModifiers walks them.
+vec4 GE_ApplySurfaceRuleRow(vec4 pixel, uint ruleIndex, float weight)
 {
-    float volumeWeight = GE_SurfaceRuleShapeWeight(gSurfaceRules.Items[ruleIndex], s.WorldX, s.WorldZ);
-    if (volumeWeight <= 0.0f)
-        return pixel;
-
-    float weight = GE_EvaluateSurfaceRuleWeight(ruleIndex, s) * volumeWeight;
     if (weight <= 0.0f)
         return pixel;
 

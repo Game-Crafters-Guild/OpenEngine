@@ -2,15 +2,26 @@
 
 // Helpers the ModelThumbnailHandler implementation files share; not part of the handler's API.
 
+#include "AssetCore/GUID.h"
+#include "ECS/ECS.h"
+
 #include <cstdint>
 #include <memory>
+#include <span>
+#include <vector>
 
 namespace GameEngine
 {
 namespace ECS { class World; }
+namespace Rendering { class MeshGPURegistry; }
 
 namespace ModelThumbnailShared
 {
+
+// The materials the spawned parts draw (their own, else their model's slot material), one per part
+// that draws one. The thumbnail waits for these to compile and bind before it captures.
+std::vector<GUID> DrawnMaterialsOf(const Rendering::MeshGPURegistry& registry, const ECS::World& world,
+                                   std::span<const ECS::EntityHandle> parts);
 
 // A freshly spawned model's GPU instance (MeshGPUData::instanceIndex) is
 // assigned by the extraction tick, which can lag the spawn by a frame

@@ -576,7 +576,7 @@ void EditorTopToolbar::SetFullscreenActive(bool active)
 void EditorTopToolbar::SetAudioEnabled(bool enabled)
 {
     if (m_PlayButton)
-        m_PlayButton->SetTooltip(enabled ? "Play. Right-click for options." : "Play (audio muted). Right-click for options.");
+        m_PlayButton->SetTooltip(enabled ? "Play. Right-click for options." : "Play. Audio muted. Right-click for options.");
 }
 
 void EditorTopToolbar::SetRecordActive(bool active)

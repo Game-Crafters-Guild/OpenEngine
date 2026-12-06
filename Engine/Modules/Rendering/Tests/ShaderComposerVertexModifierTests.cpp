@@ -139,11 +139,8 @@ TEST(ComposeVertexModifier, GraphSurfaceWithVertexModifierIsBoundToTheVertexStag
     fs::remove_all(materialDir, ec);
 }
 
-// GE_VERTEX_DEFORMATION is derived from the final define list, after the graph's variant
-// defines are merged: a materialized graph reaches HAS_VERTEX_MODIFIER through its
-// @sg-variant tag and never through the key, so a key-only derivation would miss it. A
-// surface with no modifier of either form composes no such define, which is what keeps the
-// rigid path's InstanceData and SPIR-V unchanged.
+// GE_VERTEX_DEFORMATION follows the merged define list, which holds a graph's @sg-variant tag also under
+// a key without the bit. A surface with no modifier of either form composes no such define.
 TEST(ComposeVertexModifier, DeformationDefineFollowsEitherModifierForm)
 {
     const fs::path materialDir = UniqueTempDir("ge_compose_deformation_define");

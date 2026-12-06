@@ -87,7 +87,7 @@ ShipRuleRow::ShipRuleRow(const ShipRuleSelection::State& state, std::function<vo
     label->SetTooltip(kRowTooltip);
     std::vector<Dropdown::Option> options;
     for (ShipRule choice : ShipRuleSelection::kChoices)
-        options.push_back({std::string(ShipRules::ToText(choice)), ShipRuleSelection::Label(choice)});
+        options.push_back({std::string(ShipRules::ToText(choice)), std::string(ShipRules::Label(choice))});
     dropdown->SetOptions(options, state.SelectedIndex);
     dropdown->SetNoSelectionText(state.NoSelectionText);
     dropdown->SetSelectedIndexWithoutNotify(state.SelectedIndex);

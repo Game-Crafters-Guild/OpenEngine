@@ -8,7 +8,9 @@
 #include "TestDeviceHelper.h"
 #include "Engine/Rendering/DDGIProbeWindow.h"
 #include "Engine/Rendering/DDGIAtlasUploadState.h"
+#include "Engine/Rendering/DDGIProbeFeature.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -31,7 +33,7 @@ class DDGIBlendComputeTest : public ::testing::Test
     static constexpr uint32_t kTexels = 64;
     struct Params
     {
-        V4 min{0, 0, 0, 0};
+        std::array<int32_t, 4> minCell{0, 0, 0, 0};
         V4 size{2, 2, 2, 0};
         std::array<int32_t, 4> count{2, 2, 2, 8};
         V4 policy{2, 0, 0.97f, 1};
@@ -177,12 +179,14 @@ class DDGIBlendComputeTest : public ::testing::Test
         }
         struct UploadParams
         {
-            V4 min{0, 0, 0, 0};
-            V4 size{2, 2, 2, 0};
+            std::array<int32_t, 4> minCell{0, 0, 0, 0};
             std::array<int32_t, 4> count{2, 2, 2, 8};
             std::array<uint32_t, 4> dispatch{0, 8, 0, 0};
             V4 filter{0, 0.5f, 6, 0};
         } up;
+        // The world placement DDGIAtlasUploadState compares; two-metre cells.
+        V4 min{0, 0, 0, 0};
+        V4 size{2, 2, 2, 0};
         std::vector<V4> state(8 * kTexels), depth(8 * kTexels);
         std::vector<V4> cells(8);
         for (uint32_t p = 0; p < 8; ++p)
@@ -204,10 +208,13 @@ class DDGIBlendComputeTest : public ::testing::Test
             // only its window.
             if (tick == 6) up.filter[0] = 1;
             if (tick == 9) up.filter[1] = 0.75f;
-            if (tick == 12) up.min[0] = 2;  // scroll: stale cells must upload black
-            if (tick == 15) up.size[1] = 3;
-            const bool full = uploadState.NeedsFullUpload(ToVector3(up.min), ToVector3(up.size),
-                                                          up.filter[0], up.filter[1]);
+            if (tick == 12)  // scroll by one cell: stale cells must upload black
+            {
+                min[0] = 2;
+                up.minCell[0] = 1;
+            }
+            if (tick == 15) size[1] = 3;
+            const bool full = uploadState.NeedsFullUpload(ToVector3(min), ToVector3(size), up.filter[0], up.filter[1]);
             EXPECT_EQ(full, tick == 0 || tick == 6 || tick == 9 || tick == 12 || tick == 15) << "tick " << tick;
             const auto irradiance = MakeBuffer(state.data(), state.size() * sizeof(V4));
             const auto distances = MakeBuffer(depth.data(), depth.size() * sizeof(V4));
@@ -268,7 +275,7 @@ class DDGIBlendComputeTest : public ::testing::Test
             }
             EXPECT_EQ(captured[0], captured[2]) << "irradiance at tick " << tick;
             EXPECT_EQ(captured[1], captured[3]) << "depth at tick " << tick;
-            uploadState.Commit(ToVector3(up.min), ToVector3(up.size), up.filter[0], up.filter[1]);
+            uploadState.Commit(ToVector3(min), ToVector3(size), up.filter[0], up.filter[1]);
         }
     }
 
@@ -427,8 +434,7 @@ TEST_F(DDGIBlendComputeTest, FineDepthBlendAndUploadCarryBothMomentPairs)
     const auto authoredBuffer = MakeBuffer(authored.data(), authored.size() * sizeof(V4));
     struct UploadParams
     {
-        V4 min{0, 0, 0, 0};
-        V4 size{2, 2, 2, 0};
+        std::array<int32_t, 4> minCell{0, 0, 0, 0};
         std::array<int32_t, 4> count{2, 2, 2, 8};
         std::array<uint32_t, 4> dispatch{0, kProbes, 0, 0};
     } up;
@@ -484,5 +490,139 @@ TEST_F(DDGIBlendComputeTest, FineDepthBlendAndUploadCarryBothMomentPairs)
 TEST_F(DDGIBlendComputeTest, WindowedGpuUploadsMatchFullUploadsAcrossBudgetsFilterScrollAndResize)
 {
     CheckWindowedUploads();
+}
+
+// Every kernel that derives probe slots reads uGridMinCell at the offset and in
+// a block of the size that DDGIProbeFeature's records write (their static_asserts).
+TEST(DDGIRecordLayout, EveryKernelReadsTheMinCellWhereTheFeatureWritesIt)
+{
+    struct Expected
+    {
+        const char* Kernel;
+        const char* Block;
+        uint32_t CellOffset;
+        uint32_t BlockSize;
+    };
+    constexpr std::array<Expected, 10> kRecords{{{"ddgi_blend", "DDGIParams", 0, 112},
+                                                 {"ddgi_depth_blend", "DDGIParams", 0, 112},
+                                                 {"ddgi_upload", "DDGIParams", 0, 64},
+                                                 {"ddgi_depth_upload", "DDGIParams", 0, 48},
+                                                 {"ddgi_classify", "DDGIParams", 80, 96},
+                                                 {"ddgi_classify_sw", "DDGIParams", 80, 112},
+                                                 {"ddgi_trace_hw", "DDGIParams", 96, 112},
+                                                 {"ddgi_trace_sw", "DDGIParams", 96, 128},
+                                                 {"ddgi_glossy_resolve", "DDGIVolume", 112, 128},
+                                                 {"ddgi_glossy_resolve", "DDGIVolumeFine", 112, 128}}};
+    for (const Expected& record : kRecords)
+    {
+        SCOPED_TRACE(std::string(record.Kernel) + " " + record.Block);
+        ShaderPackage package{};
+        std::string error;
+        ASSERT_TRUE(LoadShaderPkg(std::string("Shaders/") + record.Kernel + ".shaderpkg", ShaderSourceKind::SpirV,
+                                  package, &error))
+            << error;
+        const DescriptorBindingMeta* binding = nullptr;
+        for (const auto& set : package.meta.Sets)
+            for (const auto& candidate : set.Bindings)
+                if (set.Set == 0 && candidate.Name == record.Block)
+                    binding = &candidate;
+        ASSERT_NE(binding, nullptr) << "no block";
+        ASSERT_TRUE(binding->Block.has_value());
+        EXPECT_EQ(binding->Block->Size, record.BlockSize);
+        const auto cell = std::find_if(binding->Block->Members.begin(), binding->Block->Members.end(),
+                                       [](const Member& member) { return member.Name == "uGridMinCell"; });
+        ASSERT_NE(cell, binding->Block->Members.end()) << "no uGridMinCell";
+        EXPECT_EQ(cell->Offset, record.CellOffset);
+    }
+}
+
+// The default followed grid has 12 probes on X, so its min corner sits midway
+// between two cells. Every snap must still move each slot's cell by one cell.
+TEST_F(DDGIBlendComputeTest, FollowedGridSlotCellsStepOneCellPerSnap)
+{
+    using GameEngine::Engine::Renderer::DDGIProbeFeature;
+    using GameEngine::Mathematics::Vector3;
+    constexpr int32_t kDivisions = 12;
+    constexpr int32_t kSnaps = 41;
+    const Vector3 size = DDGIProbeFeature::ComputeFollowGridSize(16.0f, 0.75f);
+    int32_t count[3];
+    DDGIProbeFeature::ComputeProbeGridLayout(size, kDivisions, count);
+    ASSERT_EQ(count[0] % 2, 0) << "the tie needs an even probe count on X";
+    const uint32_t probes = static_cast<uint32_t>(count[0] * count[1] * count[2]);
+    const double spacing = static_cast<double>(size[0] / static_cast<float>(count[0] - 1));
+
+    std::vector<V4> rays(size_t{probes} * kRays, V4{0, 0, 0, 1});
+    std::vector<V4> state(size_t{probes} * kTexels, V4{0, 0, 0, 0});
+    std::vector<float> temporal(size_t{probes} * kTexels, 0.0f);
+    std::vector<V4> cells(probes, V4{-1.0e30f, -1.0e30f, -1.0e30f, 0});
+    const auto rayBuffer = MakeBuffer(rays.data(), rays.size() * sizeof(V4));
+    const auto irradiance = MakeBuffer(state.data(), state.size() * sizeof(V4));
+    const auto depth = MakeBuffer(state.data(), state.size() * sizeof(V4));
+    const auto temporalBuffer = MakeBuffer(temporal.data(), temporal.size() * sizeof(float));
+    const auto records = MakeBuffer(cells.data(), cells.size() * sizeof(V4));
+
+    // First snap index of each row: at the origin, about 100 m out, and about 300 km out.
+    for (const int64_t firstSnap : {int64_t{-20}, int64_t{34}, int64_t{103125}})
+    {
+        std::string badSteps;
+        Vector3 previousMinCell;
+        for (int32_t s = 0; s < kSnaps; ++s)
+        {
+            // The eye sits a third of a cell past the lattice point it snaps to.
+            const double eyeX = (static_cast<double>(firstSnap + s) + 0.3) * spacing;
+            const Vector3 eye(static_cast<float>(eyeX), 2.0f, 0.4f);
+            const DDGIProbeFeature::ProbeGridSnap snap = DDGIProbeFeature::SnapToProbeGrid(eye, size, kDivisions);
+            Params grid = params;
+            grid.minCell = {snap.MinCell.x, snap.MinCell.y, snap.MinCell.z, 0};
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                grid.size[axis] = size[axis];
+                grid.count[axis] = count[axis];
+            }
+            grid.count[3] = static_cast<int32_t>(probes);
+            grid.dispatch = {0, kRays, probes, 0};
+            const auto uniform = MakeBuffer(&grid, sizeof(grid), true);
+            DescriptorSetDesc setDesc{};
+            setDesc.layout = blend.Layout;
+            const auto set = device->CreateDescriptorSet(setDesc);
+            device->UpdateBufferBinding(set, Binding(blend, "DDGIParams"), uniform, 0, sizeof(grid));
+            device->UpdateStorageBufferBinding(set, Binding(blend, "DDGIRayBufferRO"), rayBuffer, 0,
+                                               rays.size() * sizeof(V4));
+            device->UpdateStorageBufferBinding(set, Binding(blend, "DDGIIrradianceState"), irradiance, 0,
+                                               state.size() * sizeof(V4));
+            device->UpdateStorageBufferBinding(set, Binding(blend, "DDGIDepthState"), depth, 0,
+                                               state.size() * sizeof(V4));
+            device->UpdateStorageBufferBinding(set, Binding(blend, "DDGITemporalState"), temporalBuffer, 0,
+                                               temporal.size() * sizeof(float));
+            device->UpdateStorageBufferBinding(set, Binding(blend, "DDGIProbeCell"), records, 0,
+                                               cells.size() * sizeof(V4));
+            auto commands = device->CreateCommandList(IDevice::QueueType::Graphics);
+            commands->Begin();
+            commands->SetPipeline(blend.Pipeline);
+            commands->BindDescriptorSet(0, set, blend.Pipeline);
+            commands->Dispatch(probes, 1, 1);
+            commands->End();
+            device->ExecuteCommandLists({commands.get()});
+            device->WaitForIdle();
+
+            const auto* stamped = static_cast<const V4*>(device->MapBuffer(records));
+            ASSERT_NE(stamped, nullptr);
+            Vector3 minCell(stamped[0][0], stamped[0][1], stamped[0][2]);
+            for (uint32_t p = 1; p < probes; ++p)
+                for (int axis = 0; axis < 3; ++axis)
+                    minCell[axis] = std::min(minCell[axis], stamped[p][axis]);
+            device->UnmapBuffer(records);
+
+            if (s > 0)
+            {
+                const Vector3 step = minCell - previousMinCell;
+                if (step.x != 1.0f || step.y != 0.0f || step.z != 0.0f)
+                    badSteps += " snap " + std::to_string(firstSnap + s) + " steps (" + std::to_string(step[0]) +
+                                "," + std::to_string(step[1]) + "," + std::to_string(step[2]) + ")";
+            }
+            previousMinCell = minCell;
+        }
+        EXPECT_TRUE(badSteps.empty()) << "row from snap " << firstSnap << ":" << badSteps;
+    }
 }
 } // namespace

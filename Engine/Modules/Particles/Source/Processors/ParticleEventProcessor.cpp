@@ -93,7 +93,7 @@ constexpr ParticleParameterField kFields[] = {
     {.Name = "Trigger", .Label = "When", .Kind = ParticleParameterKind::Enum, .Options = kTriggers},
     {.Name = "Action", .Label = "Do", .Kind = ParticleParameterKind::Enum, .Options = kActions},
     {.Name = "Seconds", .Label = "Seconds", .Tooltip = "Age, phase age or interval in seconds", .Kind = ParticleParameterKind::Float, .Minimum = 0.0f, .Visible = UsesSeconds},
-    {.Name = "Spacing", .Label = "Spacing", .Tooltip = "Distance travelled between events", .Kind = ParticleParameterKind::Float, .Minimum = kMinimumSpacing, .Visible = UsesSpacing},
+    {.Name = "Spacing", .Label = "Spacing", .Tooltip = "Distance traveled between events", .Kind = ParticleParameterKind::Float, .Minimum = kMinimumSpacing, .Visible = UsesSpacing},
     {.Name = "Probability", .Label = "Probability", .Tooltip = "Chance the action runs each time the rule fires", .Kind = ParticleParameterKind::Float, .Minimum = 0.0f, .Maximum = 1.0f},
     {.Name = "EventName", .Label = "Game Event", .Tooltip = "Name the game sends to the emitter", .Kind = ParticleParameterKind::Text, .Visible = UsesEventName},
     {.Name = "Destination", .Label = "Phase", .Tooltip = "Phase the particle moves to", .Kind = ParticleParameterKind::Phase, .Visible = Transitions},

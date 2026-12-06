@@ -3,6 +3,7 @@
 #include "Engine/Rendering/FogSunLightingResolver.h"
 #include "Engine/Rendering/HeightFogParamsUBO.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 
@@ -41,25 +42,34 @@ void HeightFogParamsUploadNode::DeclareForView(ViewDeclare& d)
     if (!alloc.Valid())
         return;
 
-    const PostProcessSettings& pp =
-        d.Services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId);
     HeightFogParamsUBO ubo{};
-    FillHeightFogParamsUBO(pp, ubo);
-    ubo.noiseTime = d.Services.GetShaderAnimationTimeSeconds();
+    Build(d.Services, d.View.id, d.Services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId),
+          d.Services.Views().FindCameraData(d.View.cameraId), ubo);
+    *alloc.Ptr = ubo;
+    d.PublishBuffer(m_BufferRef,
+                    {alloc.Buffer, alloc.Offset, sizeof(HeightFogParamsUBO), /*Graph*/ {}});
+}
+
+void HeightFogParamsUploadNode::Build(RenderServices& services, ViewId sunViewId, const PostProcessSettings& post,
+                                      const CameraData* camera, HeightFogParamsUBO& out)
+{
+    HeightFogParamsUBO ubo{};
+    FillHeightFogParamsUBO(post, ubo);
+    ubo.noiseTime = services.GetShaderAnimationTimeSeconds();
 
     // The same "is there a sky" the SkyRender node draws by: without it there is no backdrop.
-    const SkyRenderFeature* sky = d.Services.GetFeature<SkyRenderFeature>();
+    const SkyRenderFeature* sky = services.GetFeature<SkyRenderFeature>();
     const bool skyActive = sky && sky->IsInitialized() && sky->HasActiveSettings();
-    FillHeightFogSkyColor(pp, skyActive ? &sky->GetSettings() : nullptr, ubo);
+    FillHeightFogSkyColor(post, skyActive ? &sky->GetSettings() : nullptr, ubo);
 
-    if (pp.HeightFogTrackDirectionalLight)
+    if (post.HeightFogTrackDirectionalLight)
     {
         const ResolvedFogSun fallback{
-            Mathematics::Vector3(pp.HeightFogSunDirX, pp.HeightFogSunDirY, pp.HeightFogSunDirZ),
-            ColorLinear(pp.HeightFogSunColorR, pp.HeightFogSunColorG, pp.HeightFogSunColorB),
-            pp.HeightFogSunIntensity};
-        const ResolvedFogSun sun = ResolveFogSunLighting(
-            d.Services, d.View.id, pp.HeightFogTrackDirectionalLight != 0, pp.HeightFogSunIntensityScale, fallback);
+            Mathematics::Vector3(post.HeightFogSunDirX, post.HeightFogSunDirY, post.HeightFogSunDirZ),
+            ColorLinear(post.HeightFogSunColorR, post.HeightFogSunColorG, post.HeightFogSunColorB),
+            post.HeightFogSunIntensity};
+        const ResolvedFogSun sun = ResolveFogSunLighting(services, sunViewId, post.HeightFogTrackDirectionalLight != 0,
+                                                         post.HeightFogSunIntensityScale, fallback);
         ubo.sunDirX = sun.Direction.x;
         ubo.sunDirY = sun.Direction.y;
         ubo.sunDirZ = sun.Direction.z;
@@ -69,9 +79,10 @@ void HeightFogParamsUploadNode::DeclareForView(ViewDeclare& d)
         ubo.sunIntensity = sun.Intensity;
     }
 
-    *alloc.Ptr = ubo;
-    d.PublishBuffer(m_BufferRef,
-                    {alloc.Buffer, alloc.Offset, sizeof(HeightFogParamsUBO), /*Graph*/ {}});
+    // The shaders read positions relative to the view's render origin.
+    if (camera)
+        SetHeightFogRenderOrigin(CameraRenderOriginSector(*camera), ubo);
+    out = ubo;
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

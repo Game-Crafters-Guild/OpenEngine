@@ -26,7 +26,7 @@ public:
     void Declare(Engine::Renderer::Pipeline::RenderPipelineInstance& instance,
                  const Engine::Renderer::Pipeline::PipelineDeclareContext& ctx) override;
     void DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d) override;
-    void RequestPausedViewPipelines(const Engine::Renderer::Pipeline::PausedViewPrewarm& prewarm) override;
+    void RequestPipelinesAhead(const Engine::Renderer::Pipeline::ViewPipelinesAhead& ahead) override;
 
 private:
     std::string m_Id;
@@ -44,6 +44,16 @@ private:
     // auto-exposure meter (the sea is scene, not sky) read. Declared only on frames the surface
     // draws for the view; on other frames the fog, when it runs, takes the same resolve itself.
     Engine::Renderer::Pipeline::Nodes::DepthResolveNode m_PostOceanDepthResolve;
+    // The surface writes the view depth and samples the scene depth. When no depth resolve node ran
+    // before it, this copy of the view depth, taken just before the surface pass, is what it samples.
+    Engine::Renderer::Pipeline::Nodes::DepthResolveNode m_PreSurfaceDepthCopy;
+    std::string m_PreSurfaceDepthKey;
+
+    // The scene depth the surface pass samples: the view's resolved depth, or the copy above when the
+    // resolved depth is the depth attachment itself. The pass must not sample what it writes.
+    ::GameEngine::Rendering::RenderGraph::RGTexture SurfaceSceneDepth(Engine::Renderer::Pipeline::ViewDeclare& d);
+    // Asks for the copies before and after the surface pass. Both use one pipeline of the same content.
+    void RequestDepthCopyPipelines(::GameEngine::Rendering::IDevice& device, uint32_t depthSampleCount);
 };
 
 } // namespace GameEngine::Ocean

@@ -4,6 +4,7 @@
 #include "WebGpuDevice.h"
 #include "WebGpuUnsupported.h"
 
+#include "Core/TextureCreateGates.h"
 #include "Logger/Logger.h"
 
 #if !defined(__EMSCRIPTEN__)
@@ -573,14 +574,18 @@ TextureHandle WebGpuDevice::CreateTexture(const TextureDesc& desc)
         Logger::Log::Error("WebGpuDevice::CreateTexture: format {} has no WebGPU equivalent", desc.format);
         return INVALID_TEXTURE_HANDLE;
     }
+    if (TextureSizeGateRefuses(*this, desc))
+    {
+        return INVALID_TEXTURE_HANDLE;
+    }
 
     WGPUTextureDescriptor textureDesc{};
     textureDesc.label = WebGpu::MakeStringView(desc.debugName);
     textureDesc.usage = WebGpu::ToWgpuTextureUsage(desc.usage);
-    textureDesc.dimension = desc.depth > 1 ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
+    textureDesc.dimension = IsVolumeTexture(desc) ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
     textureDesc.size.width = desc.width;
     textureDesc.size.height = desc.height;
-    textureDesc.size.depthOrArrayLayers = desc.depth > 1 ? desc.depth : desc.arrayLayers;
+    textureDesc.size.depthOrArrayLayers = IsVolumeTexture(desc) ? desc.depth : desc.arrayLayers;
     textureDesc.format = format;
     textureDesc.mipLevelCount = std::max(1u, desc.mipLevels);
     textureDesc.sampleCount = std::max(1u, desc.sampleCount);
@@ -595,7 +600,7 @@ TextureHandle WebGpuDevice::CreateTexture(const TextureDesc& desc)
     WGPUTextureViewDescriptor viewDesc{};
     viewDesc.label = WebGpu::MakeStringView(desc.debugName);
     viewDesc.format = format;
-    if (desc.depth > 1)
+    if (IsVolumeTexture(desc))
     {
         viewDesc.dimension = WGPUTextureViewDimension_3D;
     }
@@ -611,7 +616,7 @@ TextureHandle WebGpuDevice::CreateTexture(const TextureDesc& desc)
                                  : WGPUTextureViewDimension_2D;
     }
     viewDesc.mipLevelCount = textureDesc.mipLevelCount;
-    viewDesc.arrayLayerCount = desc.depth > 1 ? 1 : std::max(1u, desc.arrayLayers);
+    viewDesc.arrayLayerCount = IsVolumeTexture(desc) ? 1 : std::max(1u, desc.arrayLayers);
     viewDesc.aspect = WGPUTextureAspect_All;
 
     WebGpuTexture wrapper{};
@@ -1020,7 +1025,7 @@ DescriptorSetHandle WebGpuDevice::CreateDescriptorSet(const DescriptorSetDesc& d
 
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
     const DescriptorSetHandle handle =
-        FromGeneric<DescriptorSetTag>(m_DescriptorSets.Create(std::move(set)));
+        ToStrongHandle<DescriptorSetTag>(m_DescriptorSets.Create(std::move(set)));
     // A transient set is created and used within one frame and never destroyed
     // by the caller (the render path re-creates it every frame). Track it per
     // frame slot so BeginFrame can release it once its GPU work has retired —
@@ -1037,7 +1042,7 @@ DescriptorSetHandle WebGpuDevice::CreateDescriptorSet(const DescriptorSetDesc& d
 void WebGpuDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const DescriptorSetUpdate& update)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    WebGpuDescriptorSet* set = m_DescriptorSets.Get(ToGeneric(descriptorSet));
+    WebGpuDescriptorSet* set = m_DescriptorSets.Get(ToGenerationalHandle<::GenerationalVector::Handle>(descriptorSet));
     if (set == nullptr)
     {
         return;
@@ -1186,7 +1191,8 @@ void WebGpuDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
 void WebGpuDevice::DestroyDescriptorSet(DescriptorSetHandle descriptorSet)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    WebGpuDescriptorSet* set = m_DescriptorSets.Get(ToGeneric(descriptorSet));
+    const ::GenerationalVector::Handle raw = ToGenerationalHandle<::GenerationalVector::Handle>(descriptorSet);
+    WebGpuDescriptorSet* set = m_DescriptorSets.Get(raw);
     if (set == nullptr)
     {
         return;
@@ -1196,19 +1202,19 @@ void WebGpuDevice::DestroyDescriptorSet(DescriptorSetHandle descriptorSet)
         wgpuBindGroupRelease(set->bindGroup);
         set->bindGroup = nullptr;
     }
-    m_DescriptorSets.Destroy(ToGeneric(descriptorSet));
+    m_DescriptorSets.Destroy(raw);
 }
 
 WebGpuDescriptorSet* WebGpuDevice::GetDescriptorSet(DescriptorSetHandle handle)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    return m_DescriptorSets.Get(ToGeneric(handle));
+    return m_DescriptorSets.Get(ToGenerationalHandle<::GenerationalVector::Handle>(handle));
 }
 
 WGPUBindGroup WebGpuDevice::ResolveBindGroup(DescriptorSetHandle handle)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    WebGpuDescriptorSet* set = m_DescriptorSets.Get(ToGeneric(handle));
+    WebGpuDescriptorSet* set = m_DescriptorSets.Get(ToGenerationalHandle<::GenerationalVector::Handle>(handle));
     if (set == nullptr || set->layout == nullptr)
     {
         return nullptr;

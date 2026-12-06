@@ -90,6 +90,12 @@ GE_Result RefuseNoEntity(const char* function, const char* parameter);
 /// Refuses a `parent` argument that names no live entity.
 GE_Result RefuseDeadParent(const char* function);
 
+/// Refuses a world handle or an entity argument of 0.
+GE_Result RefuseZeroWorldOrEntity(const char* function);
+
+/// Refuses an entity argument that names no live entity.
+GE_Result RefuseDeadEntity(const char* function);
+
 /// Refuses a call off the function's thread; logs once per process for each function.
 GE_Result RefuseThread(const char* function, ThreadRule rule);
 
@@ -112,8 +118,8 @@ inline GE_Result ContextMissing()
 /// Answers a call whose facade function threw: GE_Result_Fail.
 GE_Result CallFailed(const char* function, const char* what);
 
-/// Refuses a script's write of a component the engine owns with GE_Result_InvalidArg; `text` names the component,
-/// the system that writes it and the fix.
+/// Refuses a script's write with GE_Result_InvalidArg; `text` names the function, the reason and the fix (for a
+/// component the engine owns: the component and the system that writes it).
 GE_Result RefuseScriptWrite(std::string text);
 
 /**

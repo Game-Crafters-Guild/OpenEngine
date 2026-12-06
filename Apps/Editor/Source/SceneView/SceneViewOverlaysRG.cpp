@@ -34,12 +34,13 @@
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Engine/Rendering/Camera.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Markups/MarkupEditorBridge.h"
 #include "Markups/MarkupRenderFeature.h"
-#include "Mathematics/Vector4.h"
-#include "Rendering/Common/Frustum.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
@@ -53,6 +54,7 @@
 #include "SceneView/SceneViewOverlayShared.h"
 #include "SceneView/SceneViewTools.h"
 #include "Types/Color.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
@@ -79,7 +81,7 @@ constexpr int32_t kOverlayPhase = static_cast<int32_t>(PassPhase::kOverlay);
 // folds into firstVertex (CommandList::SetVertexBuffer has no offset param).
 constexpr uint32_t kGizmoVertexStride = 16;
 
-// Push constants — layouts shared with the old arm's pipelines (same shaders).
+// The GPU boundary: editor_lines' push constants, whose layout pins the raw arrays.
 struct GizmoPC
 {
     float M[16];
@@ -87,6 +89,7 @@ struct GizmoPC
 };
 static_assert(sizeof(GizmoPC) == 80, "GizmoPC layout must match editor_lines shaders");
 
+// The GPU boundary: selection_mask's push constants, whose layout pins the raw arrays.
 struct MaskPC
 {
     float uVPM[16];
@@ -97,6 +100,7 @@ struct MaskPC
 };
 static_assert(sizeof(MaskPC) == 128, "MaskPC layout must match selection_mask shaders");
 
+// The GPU boundary: selection_outline.frag's push constants, whose layout pins the raw arrays.
 struct OutlinePush
 {
     float outlineColor[4];
@@ -107,12 +111,6 @@ struct OutlinePush
     float pad[3];
 };
 static_assert(sizeof(OutlinePush) == 48, "OutlinePush layout must match selection_outline.frag");
-
-void MakeIdentity4(float m[16])
-{
-    std::memset(m, 0, sizeof(float) * 16);
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
-}
 
 // One packed gizmo group: an absolute firstVertex into the ring buffer plus
 // the per-group color. Only triangles carry layer/sort keys; depthMode
@@ -243,11 +241,11 @@ DescriptorSetLayoutDesc AlphaMaskSet0Layout()
 
 struct MaskDraw
 {
-    float vpm[16];
+    Mathematics::Matrix4x4 vpm;
     uint32_t paletteOffset = 0;
     float alphaCutoff = 0.5f;
-    float uvScale[2] = {1.0f, 1.0f};
-    float uvOffset[2] = {0.0f, 0.0f};
+    Mathematics::Vector2 uvScale{1.0f, 1.0f};
+    Mathematics::Vector2 uvOffset{0.0f, 0.0f};
     float windStrength[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float windParams[4] = {0.0f, 1.0f, 1.0f, 0.0f};
     float windTime = 0.0f;
@@ -490,9 +488,8 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
     m_MarkupGizmo.UseCollectedItems(markupCollected ? &markupCollected->CollectedItems() : nullptr,
                                     markupCollected ? markupCollected->CollectedBodies() : 0);
     // The mark-up gizmo builds a region's display only while it is in this view.
-    Mathematics::Vector4 markupFrustum[6];
-    ExtractFrustumPlanes(cam.viewProj, markupFrustum);
-    m_MarkupGizmo.SetViewFrustum(markupFrustum);
+    const Editor::MarkupViewFrustum markupFrustum = Editor::MarkupViewFrustumOf(cam);
+    m_MarkupGizmo.SetViewFrustum(&markupFrustum);
 
     const auto& svSettings = Editor::SceneViewSettings::Get();
     const Editor::SelectionHighlightStyle highlightStyle = svSettings.GetSelectionHighlightStyle();
@@ -534,7 +531,8 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                     hasActiveCamera = true;
                 }
             }
-            m_CameraFrameGizmo.SetCamera(hasActiveCamera, activeCamera.params, activeCamera.WorldTransform());
+            m_CameraFrameGizmo.SetCamera(hasActiveCamera, activeCamera.params, activeCamera.WorldTransform(),
+                                         activeCamera.Eye());
             collector.AddGizmo(&m_CameraFrameGizmo);
         }
         collector.AddGizmo(&m_SplineSceneGizmo);
@@ -561,10 +559,7 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
         right = right.NormalizeOrZero();
         const Vector3 cameraUp = Vector3::Cross(forward, right).NormalizeOrZero();
 
-        const Vector3 camPosF(static_cast<float>(m_CamPos[0]),
-                              static_cast<float>(m_CamPos[1]),
-                              static_cast<float>(m_CamPos[2]));
-        Editor::SceneTools::GizmoRenderContext gizmoCtx(m_ViewId, m_CameraId, &camPosF, &cameraUp, &GetWorld());
+        Editor::SceneTools::GizmoRenderContext gizmoCtx(m_ViewId, m_CameraId, cam, &m_CamPos, &cameraUp, &GetWorld());
         gizmoCtx.SetEditor2DMode(m_Is2DMode);
         if (m_Is2DMode || m_Orthographic)
         {
@@ -598,7 +593,8 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
         {
             // Per-group layer/transparency + view-space depth for the
             // transparent back-to-front sort (same metric as the old arm:
-            // average view-space Z, larger = further in LH view space).
+            // average view-space Z, larger = further in LH view space). The
+            // vertices are relative to the render origin, so they go through viewRel.
             size_t di = 0;
             for (const auto& group : *triGroups)
             {
@@ -610,7 +606,7 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                 draw.isTransparent = (draw.color.a < 0.999f);
                 if (draw.isTransparent)
                 {
-                    const Mathematics::Matrix4x4& view = cam.view;
+                    const Mathematics::Matrix4x4& view = cam.viewRel;
                     double accumZ = 0.0;
                     for (uint32_t v = 0; v < vc; ++v)
                     {
@@ -708,16 +704,14 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
             struct GridSnapshot
             {
                 bool Show = false;
-                float CamPos[3] = {0, 0, 0};
+                Mathematics::WorldPosition Eye;
                 bool Is2D = false;
                 float CamDistance = 0.0f;
                 float Opacity = 1.0f;
                 uint32_t Color = 0;
             } grid;
             grid.Show = m_ShowGrid;
-            grid.CamPos[0] = static_cast<float>(m_CamPos[0]);
-            grid.CamPos[1] = static_cast<float>(m_CamPos[1]);
-            grid.CamPos[2] = static_cast<float>(m_CamPos[2]);
+            grid.Eye = m_CamPos;
             grid.Is2D = m_Is2DMode;
             grid.CamDistance = m_CamDistance;
             grid.Opacity = m_Is2DMode ? svSettings.GetGridOpacity2D() : svSettings.GetGridOpacity3D();
@@ -758,7 +752,7 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                     cl->SetScissor(0, 0, static_cast<int>(w), static_cast<int>(h));
 
                     if (grid.Show)
-                        gridRenderer->RecordRG(ctx, &cam, grid.CamPos, grid.Is2D,
+                        gridRenderer->RecordRG(ctx, &cam, grid.Eye, grid.Is2D,
                                                 grid.CamDistance, static_cast<float>(h),
                                                 grid.Opacity, grid.Color);
 
@@ -786,7 +780,7 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                                              static_cast<uint32_t>(sizeof(CameraData)));
 
                     GizmoPC pc{};
-                    MakeIdentity4(pc.M);
+                    std::memcpy(pc.M, Mathematics::Matrix4x4::Identity().Data(), sizeof(pc.M));
 
                     // Draws the subset of `draws` this pass owns. Pipeline and
                     // vertex buffer bind lazily on the first match, so a pass
@@ -975,7 +969,10 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
     MeshGPURegistry& meshReg = rs->GetMeshGPURegistry();
     auto& skeletonStore = Engine::Renderer::SkeletonStore::Instance();
 
-    const glm::mat4 viewProj = m_FrameCameraData.viewProj.GetGLM();
+    // The mask draws in the render-origin frame: the relative view-projection times a model matrix whose
+    // translation is the entity's position narrowed to the render origin. In sector (0,0,0) both are the bits
+    // of the full-world matrices.
+    const glm::mat4 viewProj = m_FrameCameraData.viewProjRel.GetGLM();
 
     // Resolve every selection/hover draw NOW — the exec lambda replays the
     // snapshot with zero ECS/registry access.
@@ -1018,10 +1015,8 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
         d.alphaTest = alphaTexture.IsValid();
         d.alphaTexture = alphaTexture;
         d.alphaCutoff = Math::Clamp01(alphaCutoff);
-        d.uvScale[0] = uvScaleX;
-        d.uvScale[1] = uvScaleY;
-        d.uvOffset[0] = uvOffsetX;
-        d.uvOffset[1] = uvOffsetY;
+        d.uvScale = Mathematics::Vector2(uvScaleX, uvScaleY);
+        d.uvOffset = Mathematics::Vector2(uvOffsetX, uvOffsetY);
         d.windTime = rs->GetShaderAnimationTimeSeconds();
         d.windSeed = windSeed;
         if (windStrength)
@@ -1043,9 +1038,9 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
             }
         }
 
-        const glm::mat4 model = xf.ToMatrix4x4(xf.GetPosition() - Mathematics::WorldPosition{}).GetGLM();
-        const glm::mat4 vpm = viewProj * model;
-        std::memcpy(d.vpm, &vpm[0][0], sizeof(d.vpm));
+        const glm::mat4 model =
+            xf.ToMatrix4x4(Engine::Renderer::ViewRelativePoint(m_FrameCameraData, xf.GetPosition())).GetGLM();
+        d.vpm = Mathematics::Matrix4x4(viewProj * model);
 
         d.coreVB = entryBindings.coreVB;
         d.jointsVB = entryBindings.jointsVB;
@@ -1124,33 +1119,26 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
     // m_OutlineMaskAnimated / m_OutlineMaskHasPlugin and forces a per-frame
     // re-render while either holds. (The mask is on-top, so foreign occluders
     // never affect it.) ──
-    uint64_t key = 1469598103934665603ull; // FNV-1a offset basis
-    auto foldBytes = [&key](const void* p, size_t n)
-    {
-        const auto* b = static_cast<const uint8_t*>(p);
-        for (size_t i = 0; i < n; ++i)
-        {
-            key ^= b[i];
-            key *= 1099511628211ull;
-        }
-    };
-    auto foldU64 = [&](uint64_t v) { foldBytes(&v, sizeof(v)); };
-    foldU64((static_cast<uint64_t>(w) << 32) | h);
-    foldBytes(m_FrameCameraData.viewProj.Data(), sizeof(float) * 16);
+    // The key's FNV-1a start value: not the offset basis. The key lives for one run; nothing saves or sends it.
+    constexpr uint64_t kOutlineMaskKeyStartValue = 1469598103934665603ull;
+    const uint64_t dimensions = (static_cast<uint64_t>(w) << 32) | h;
+    uint64_t key = Hashing::Fnv1a64Value(kOutlineMaskKeyStartValue, dimensions);
+    key = Hashing::Fnv1a64(m_FrameCameraData.viewProjRel.Data(), sizeof(float) * 16, key);
+    key = Hashing::Fnv1a64(m_FrameCameraData.renderOriginSector, sizeof(m_FrameCameraData.renderOriginSector), key);
     for (const ECS::EntityHandle e : contributors)
     {
-        foldU64(static_cast<uint64_t>(ECS::EntityHandleHash{}(e)));
+        key = Hashing::Fnv1a64Value(key, static_cast<uint64_t>(ECS::EntityHandleHash{}(e)));
         if (const auto* xf = world->GetComponent<Components::WorldTransform>(e))
-            foldBytes(xf, Components::kTransformPoseBytes);
+            key = Hashing::Fnv1a64(xf, Components::kTransformPoseBytes, key);
         else
-            foldU64(0);
+            key = Hashing::Fnv1a64Value(key, uint64_t{0});
         uint64_t contentWord = 0;
         if (const auto* mr = world->GetComponent<Components::MeshRenderer>(e))
             contentWord ^= static_cast<uint64_t>(mr->meshGpuHandleId) |
                            (world->IsComponentEnabled(e, ECS::GetComponentTypeId<Components::MeshRenderer>())
                                 ? (1ull << 62)
                                 : 0ull);
-        foldU64(contentWord);
+        key = Hashing::Fnv1a64Value(key, contentWord);
     }
 
     // ── Retained (pool-persistent, per-view) silhouette mask. NOT a transient:
@@ -1388,13 +1376,13 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
                         cl->BindDescriptorSet(0, ds, pipeAlpha);
                     }
 
-                    std::memcpy(pcData.uVPM, d.vpm, sizeof(pcData.uVPM));
+                    std::memcpy(pcData.uVPM, d.vpm.Data(), sizeof(pcData.uVPM));
                     pcData.uMaskParams[0] = d.alphaCutoff;
-                    pcData.uMaskParams[1] = d.uvScale[0];
-                    pcData.uMaskParams[2] = d.uvScale[1];
+                    pcData.uMaskParams[1] = d.uvScale.x;
+                    pcData.uMaskParams[2] = d.uvScale.y;
                     pcData.uMaskParams[3] = static_cast<float>(d.paletteOffset);
-                    pcData.uMaskExtra[0] = d.uvOffset[0];
-                    pcData.uMaskExtra[1] = d.uvOffset[1];
+                    pcData.uMaskExtra[0] = d.uvOffset.x;
+                    pcData.uMaskExtra[1] = d.uvOffset.y;
                     pcData.uMaskExtra[2] = d.windTime;
                     pcData.uMaskExtra[3] = d.windSeed;
                     std::memcpy(pcData.uWindStrength, d.windStrength, sizeof(pcData.uWindStrength));

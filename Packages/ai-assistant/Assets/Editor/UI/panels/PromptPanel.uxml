@@ -15,13 +15,21 @@
           <Label id="PromptHistoryEmpty" class="prompt-panel-history-empty" text="Your conversation appears here. Send a prompt below: the reply streams in under it, and prompts sent while it runs wait their turn." />
         </UIElement>
       </ScrollView>
+      <PromptFileDropZone id="PromptFileDropArea" class="prompt-file-drop-area">
+        <ScrollView id="PromptFileScroll" class="prompt-file-scroll hidden">
+          <PromptFileStrip id="PromptFileStrip" class="prompt-file-strip" />
+        </ScrollView>
+      </PromptFileDropZone>
+      <UIElement id="PromptSetupNoticeHost" class="prompt-panel-setup-notice hidden">
+        <InspectorNotice id="PromptSetupNotice" kind="warning" />
+      </UIElement>
     </pane>
 
     <UIElement id="PromptPanelInputSplitter" class="prompt-panel-input-splitter" focusable="true" />
 
     <UIElement id="PromptInputPane" class="pane prompt-panel-input-pane">
       <UIElement class="prompt-panel-input-column">
-        <UIElement id="PromptInputRow" class="prompt-panel-input-row">
+        <PromptFileDropZone id="PromptInputRow" class="prompt-panel-input-row">
           <UIElement class="prompt-panel-input-field">
             <ScrollView id="PromptInputScroll" class="prompt-panel-input-scroll">
               <PromptTextArea id="PromptInputText" class="script-editor-textarea prompt-panel-input" value="" />
@@ -30,6 +38,7 @@
             <Label id="PromptInputPlaceholder" class="prompt-panel-input-placeholder" text="Type a prompt, Up for history" />
           </UIElement>
           <UIElement id="PromptInputControls" class="prompt-panel-input-controls">
+            <Button id="PromptAttachButton" class="icon-button plus-icon prompt-panel-attach-button" />
             <Dropdown id="PromptModeDropdown" class="prompt-panel-mode prompt-panel-input-task hidden" />
             <Button id="PromptSessionButton" class="secondary hidden" text="Session…" focusable="false" />
             <Dropdown id="PromptProviderDropdown" class="prompt-panel-task prompt-panel-input-task" />
@@ -51,13 +60,13 @@
             </UIElement>
             <Button id="PromptSendButton" class="icon-button prompt-panel-send-button" />
           </UIElement>
-        </UIElement>
+        </PromptFileDropZone>
       </UIElement>
     </UIElement>
   </SplitView>
 
   <UIElement class="prompt-panel-status-row">
-    <Label id="PromptStatusLabel" class="prompt-panel-status" text="Ready" />
+    <Label id="PromptStatusLabel" class="prompt-panel-status" />
     <UIElement class="prompt-panel-text-size-glyph" />
     <UIElement id="PromptTextSizeHost" class="prompt-panel-text-size-host" />
   </UIElement>

@@ -22,8 +22,10 @@ namespace GameEngine::Engine::Renderer
 using ::GameEngine::Rendering::ComputePipelineId;
 using ::GameEngine::Rendering::DescriptorSetLayoutDesc;
 using ::GameEngine::Rendering::GraphicsPipelineId;
+using ::GameEngine::Rendering::RenderingDeviceCapabilities;
 using ::GameEngine::Rendering::SamplerHandle;
 using ::GameEngine::Rendering::ShaderMeta;
+struct TemporalReprojection;
 } // namespace GameEngine::Engine::Renderer
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
@@ -58,6 +60,10 @@ class TemporalAANode final : public IRenderPipelineNode
     void Declare(RenderPipelineInstance& instance, const PipelineDeclareContext& ctx) override;
     void DeclareForView(ViewDeclare& d) override;
 
+    /// The TAA upscaling resolve's package for a device. Both forms write the same pixels: the tile form
+    /// where the device prefers shared-memory neighborhoods, else the form that reads each texel per pixel.
+    static const char* UpscaleResolvePackage(const RenderingDeviceCapabilities& capabilities);
+
     // Whether the previous frame's history may be blended this frame.
     //
     // INVARIANT: the extent terms here must mirror the history texture's desc
@@ -86,6 +92,11 @@ class TemporalAANode final : public IRenderPipelineNode
     // -1 certifies unchanged content and camera (unclipped stationary history),
     // 0 uses per-pixel validation.
     static float HistoryClipMode(bool hasMovers, bool contentChanged, bool stationaryScene);
+
+    /// The unjittered pair the resolve reprojects with (RenderOrigin.h): the previous camera when
+    /// `previousValid`, else the current one. The resolve uploads the inverse of the current matrix.
+    static TemporalReprojection ResolveReprojection(const Rendering::CameraData& current,
+                                                    const Rendering::CameraData& previous, bool previousValid);
 
   private:
     // Declares the resolve for the view; false when the view renders without it this frame.

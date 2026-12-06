@@ -18,7 +18,7 @@ public sealed class KnightImpacts : GameSystem
     readonly AnimationEventRecord[] m_Events = new AnimationEventRecord[8];
 
     // The entity whose Animator plays the attack.
-    public uint Knight;
+    public Entity Knight;
 
     public override void OnUpdate(float deltaTime)
     {
@@ -90,7 +90,7 @@ An engine system reads an Animator's events with `GetFiredEvents(animator)` (`En
 A host that is not C# calls the export behind `PollEvents` directly:
 
 ```cpp title="The export behind PollEvents"
-GE_Result GE_Animator_PollEventsOnEntity(GE_Handle worldHandle, uint64_t entityId,
+GE_Result GE_Animator_PollEventsOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId,
                                          GE_AnimationEventRecord* records, int32_t recordCapacity,
                                          int32_t* outCount);
 ```

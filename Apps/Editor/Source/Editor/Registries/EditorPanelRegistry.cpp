@@ -187,6 +187,67 @@ std::vector<EditorOverlayDescriptor> EditorPanelRegistry::OverlaySnapshot() cons
     return out;
 }
 
+std::size_t EditorPanelRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+
+    std::size_t purged = 0;
+    for (auto entryIt = m_Panels.begin(); entryIt != m_Panels.end();)
+    {
+        if (entryIt->Module.Matches(moduleId, generation))
+        {
+            const std::string panelId = entryIt->Descriptor.PanelId;
+            std::erase(m_PendingPanelIds, panelId);
+            entryIt = m_Panels.erase(entryIt);
+            ++purged;
+        }
+        else
+        {
+            ++entryIt;
+        }
+    }
+
+    for (auto entryIt = m_StyleSheets.begin(); entryIt != m_StyleSheets.end();)
+    {
+        if (entryIt->Module.Matches(moduleId, generation))
+        {
+            const EditorStyleSheetContribution contribution = entryIt->Contribution;
+            std::erase_if(m_PendingStyleSheets,
+                          [&contribution](const EditorStyleSheetContribution& pending)
+                          {
+                              return pending.AssetSourceAlias == contribution.AssetSourceAlias &&
+                                     pending.StyleAssetPath == contribution.StyleAssetPath;
+                          });
+            entryIt = m_StyleSheets.erase(entryIt);
+            ++purged;
+        }
+        else
+        {
+            ++entryIt;
+        }
+    }
+
+    for (auto entryIt = m_Overlays.begin(); entryIt != m_Overlays.end();)
+    {
+        if (entryIt->Module.Matches(moduleId, generation))
+        {
+            const std::string overlayId = entryIt->Descriptor.OverlayId;
+            std::erase(m_PendingOverlayIds, overlayId);
+            entryIt = m_Overlays.erase(entryIt);
+            ++purged;
+        }
+        else
+        {
+            ++entryIt;
+        }
+    }
+
+    purged += std::erase_if(m_PanelTypes, [moduleId, generation](const PanelTypeEntry& entry)
+                            { return entry.Module.Matches(moduleId, generation); });
+    return purged;
+}
+
 void EditorPanelRegistry::AppendModulePins(std::string_view moduleId,
                                            std::vector<std::string>& outPins) const
 {

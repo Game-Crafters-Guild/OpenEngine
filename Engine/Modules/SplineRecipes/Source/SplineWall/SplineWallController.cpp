@@ -13,6 +13,7 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Matrix4x4.h"
+#include "../SplineSurfaceConformInternal.h"
 #include "SplineLayout/CenterlineSampling.h"
 #include "SplineRecipes/GeneratedSplineMesh.h"
 #include "SplineLayout/PieceEntity.h"
@@ -58,9 +59,9 @@ GUID DefaultWallMaterialGuid()
 
 // The key space a wall's chunk meshes re-register under, one key per chunk slot,
 // so the handle, the GPUScene row and the chunk entity survive a rebuild.
-GUID ChunkKeySpace(uint32 entityId)
+GUID ChunkKeySpace(ECS::EntityHandle entity)
 {
-    return GUID::Derive(GUID::Null(), "engine/mesh/spline-wall/" + std::to_string(entityId));
+    return GUID::Derive(GUID::Null(), "engine/mesh/spline-wall/" + entity.ToString());
 }
 
 Rendering::MeshGPURegistry* MeshRegistryOf(Engine::Renderer::RenderServices* renderServices)
@@ -85,7 +86,9 @@ SplineWallController::Candidate SplineWallController::MakeCandidate(ECS::EntityH
     candidate.Recipe = SanitizeWallRecipe(recipe);
     candidate.SplineDataIndex = spline.SplineDataIndex;
     candidate.SplineDataGeneration = spline.SplineDataGeneration;
-    candidate.WorldMatrix = transform.ToMatrix4x4(transform.GetPosition() - Mathematics::WorldPosition{});
+    // The frame of the anchor: 0 within 16,384 m of the origin keeps the 32-bit world values.
+    candidate.Anchor = transform.GetPosition().FrameAnchor();
+    candidate.FrameMatrix = transform.ToMatrix4x4(transform.GetPosition() - candidate.Anchor);
     return candidate;
 }
 
@@ -125,12 +128,13 @@ void SplineWallController::Update(ECS::World& world, Engine::Renderer::RenderSer
     bool worldDirty = false;
     for (const Candidate& candidate : candidates)
     {
-        WallState& state = m_States.GetOrInsert(candidate.Entity.id);
+        WallState& state = m_States.GetOrInsert(candidate.Entity);
         state.VisitStamp = m_VisitStamp;
 
         ObservedState current;
         current.Spline = ObserveSpline(*splineService, candidate.SplineDataIndex,
-                                       candidate.SplineDataGeneration, candidate.WorldMatrix);
+                                       candidate.SplineDataGeneration, candidate.Anchor,
+                                       candidate.FrameMatrix);
         current.Recipe = candidate.Recipe;
         const bool readsGround = ReadsGround(candidate.Recipe);
         current.SurfaceRevision = ObservedSurfaceRevision(readsGround, surfaceRevision);
@@ -145,12 +149,13 @@ void SplineWallController::Update(ECS::World& world, Engine::Renderer::RenderSer
 
         // Only the terrains near this run can hold its first build.
         const ConformSurfaceReadiness surfaceReadiness =
-            readsGround ? ConformSurfaceState(world, RunWorldBounds(*splineService, candidate.SplineDataIndex,
-                                                               candidate.SplineDataGeneration,
-                                                               candidate.WorldMatrix))
+            readsGround ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor,
+                                                                  RunFrameBounds(*splineService, candidate.SplineDataIndex,
+                                                                                 candidate.SplineDataGeneration,
+                                                                                 candidate.FrameMatrix)))
                    : ConformSurfaceReadiness::NoSurface;
         if (!state.Gate.ShouldRebuild(current, state.Chunks.ChunksAlive(world), surfaceReadiness, readsGround,
-                                      deltaSeconds, candidate.Entity.id))
+                                      deltaSeconds, candidate.Entity))
         {
             const BuildState waiting = StateWhileGateWaits(state.Gate, current);
             states.Set(candidate.Entity, waiting,
@@ -175,7 +180,7 @@ void SplineWallController::Update(ECS::World& world, Engine::Renderer::RenderSer
                    state.Hold.Held ? kHeldForPickingDataReason : state.EmptyReason);
     }
 
-    m_States.EraseIf([&](uint32, WallState& state)
+    m_States.EraseIf([&](ECS::EntityHandle, WallState& state)
     {
         if (state.VisitStamp == m_VisitStamp)
             return false;
@@ -189,7 +194,7 @@ void SplineWallController::Update(ECS::World& world, Engine::Renderer::RenderSer
 
 void SplineWallController::DropStateAfterWorldReset(Engine::Renderer::RenderServices* renderServices)
 {
-    for (auto& [entityId, state] : m_States)
+    for (auto& [entity, state] : m_States)
         state.Chunks.DropAfterWorldReset(MeshRegistryOf(renderServices));
     m_States.Clear();
 }
@@ -197,7 +202,7 @@ void SplineWallController::DropStateAfterWorldReset(Engine::Renderer::RenderServ
 void SplineWallController::Shutdown(ECS::World& world, Engine::Renderer::RenderServices* renderServices)
 {
     bool worldDirty = false;
-    for (auto& [entityId, state] : m_States)
+    for (auto& [entity, state] : m_States)
         worldDirty |= state.Chunks.Retire(world, MeshRegistryOf(renderServices));
     m_States.Clear();
     if (worldDirty)
@@ -224,11 +229,11 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
 
     // Geometry is built in the placer's LOCAL space, so each chunk entity is a
     // child with an identity transform and lands where it was conformed.
-    const Mathematics::Matrix4x4& worldM = candidate.WorldMatrix;
-    const Mathematics::Matrix4x4 invPlacerWorld = SplineLayout::InvertPlacerWorld(candidate.WorldMatrix.Data());
-    const float32 axisScale = SplineLayout::LargestAxisScale(worldM);
+    const Mathematics::Matrix4x4& placerFrame = candidate.FrameMatrix;
+    const Mathematics::Matrix4x4 invPlacerFrame = SplineLayout::InvertPlacerWorld(candidate.FrameMatrix);
+    const float32 axisScale = SplineLayout::LargestAxisScale(placerFrame);
 
-    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(data->TotalArcLength, worldM);
+    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(data->TotalArcLength, placerFrame);
     const bool overCenterlineBudget = worldArcLength > SplineLayout::kMaxCenterlineLengthMetres;
     if (overCenterlineBudget && !state.CenterlineBudgetLogged)
     {
@@ -236,17 +241,17 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
             "SplineWall: entity {} has a {:.0f} m centerline, past the {:.0f} m drape budget — the "
             "{:.2f} m sampling step coarsens beyond it, so the wall follows the ground only "
             "approximately there",
-            candidate.Entity.id, worldArcLength, SplineLayout::kMaxCenterlineLengthMetres, SplineLayout::kCenterlineStepMetres);
+            candidate.Entity.ToString(), worldArcLength, SplineLayout::kMaxCenterlineLengthMetres, SplineLayout::kCenterlineStepMetres);
     }
     state.CenterlineBudgetLogged = overCenterlineBudget;
 
     const SweepShape shape = SweepShapeForWall(recipe);
     const SweepSamples samples =
-        SampleSweepCenterline(*data, SplineLayout::CenterlineSampleCount(worldArcLength), worldM, shape);
+        SampleSweepCenterline(*data, SplineLayout::CenterlineSampleCount(worldArcLength), placerFrame, shape);
     if (samples.Frames.size() < 2u)
         return state.Chunks.Retire(world, &renderServices.GetMeshGPURegistry());
 
-    // ---- Draped centreline, in world space (where "down" is unambiguous) ----
+    // ---- Draped centreline, in the build frame (world axes, so "down" is unambiguous) ----
     const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
     ConformMissTally conformMisses;
     const bool conform = ReadsGround(recipe);
@@ -256,7 +261,7 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
     for (size_t i = 0; i < samples.Frames.size(); ++i)
     {
         SplineLayout::CenterSample sample;
-        sample.Pos = worldM.TransformPoint(samples.Frames[i].Position);
+        sample.Pos = placerFrame.TransformPoint(samples.Frames[i].Position);
         sample.Normal = worldUp;
         // An inserted sample casts no ray: DrapeInsertedSamples gives it the
         // drape of the probed samples either side.
@@ -264,7 +269,7 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
         {
             Vector3 hit;
             Vector3 hitNormal = worldUp;
-            if (ConformRayDown(world, sample.Pos, ignore, hit, &hitNormal, &conformMisses,
+            if (ConformRayDown(world, candidate.Anchor, sample.Pos, ignore, hit, &hitNormal, &conformMisses,
                                recipe.ConformTarget))
             {
                 sample.Pos.y = hit.y;
@@ -278,18 +283,18 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
         center.push_back(sample);
     }
     if (conform)
-        DrapeInsertedSamples(samples, worldM, center);
+        DrapeInsertedSamples(samples, placerFrame, center);
     SplineLayout::HoldSurfaceAcrossGaps(center);
-    if (HoldForPendingBvh(conformMisses, candidate.Entity.id, state.Hold))
+    if (HoldForPendingBvh(conformMisses, candidate.Entity, state.Hold))
         return false;
-    ReportConformMisses(conformMisses, candidate.Entity.id, state.LoggedConformMisses);
+    ReportConformMisses(conformMisses, candidate.Entity, state.LoggedConformMisses);
 
     // ---- Stations: corners, weld, grounded base, face U, then the steps ----
     SweepStationStream stream =
-        BuildSweepStations(*data, samples, center, invPlacerWorld, profile.NominalHalfWidth,
+        BuildSweepStations(*data, samples, center, invPlacerFrame, profile.NominalHalfWidth,
                            SG::SplineProfileScale::None, false, shape);
     const bool closedLoop = data->IsEffectivelyClosed();
-    StepWallTop(stream, recipe, invPlacerWorld, closedLoop);
+    StepWallTop(stream, recipe, invPlacerFrame, closedLoop);
 
     std::vector<std::string> validation = WallRecipeValidation(candidate.Authored);
     for (std::string& line : CornerValidation("SplineWall", stream.CornerIssues))
@@ -297,7 +302,7 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
     const auto* entityName = world.GetComponent<Components::Name>(candidate.Entity);
     ReportRecipeValidation(validation,
                            entityName ? entityName->View() : std::string_view(),
-                           candidate.Entity.id, state.LoggedValidation);
+                           candidate.Entity, state.LoggedValidation);
 
     // ---- Chunks: one mesh per ~50 m of wall, all on one U axis and V datum ----
     const SG::SplineStripParams stripParams = WallStripParams(stream, closedLoop, axisScale);
@@ -316,7 +321,7 @@ bool SplineWallController::Rebuild(ECS::World& world, Engine::Renderer::RenderSe
         const SG::SplineStripMesh strip = SG::BuildSplineStrip(profile, span, stripParams);
         if (strip.IsValid())
         {
-            meshes[c] = ToEngineMesh(strip, "SplineWall_" + std::to_string(candidate.Entity.id) +
+            meshes[c] = ToEngineMesh(strip, "SplineWall_" + candidate.Entity.ToString() +
                                                 "_" + std::to_string(c));
         }
     }
@@ -357,7 +362,7 @@ bool SplineWallController::Commit(ECS::World& world, Engine::Renderer::RenderSer
     renderer.motionVectors = false;
 
     return state.Chunks.CommitSlots(world, renderServices.GetMeshGPURegistry(), candidate.Entity,
-                                    ChunkKeySpace(candidate.Entity.id), meshes, renderer,
+                                    ChunkKeySpace(candidate.Entity), meshes, renderer,
                                     recipe.CastShadows);
 }
 

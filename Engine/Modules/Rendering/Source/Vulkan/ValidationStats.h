@@ -33,9 +33,9 @@ struct ValidationRecordOutcome
     uint64_t Count = 0;      // per-VUID count after this record; overflow ordinal when Overflowed
 };
 
-// One log line in every kValidationLogRepeatStride repeats of a VUID, after the
-// full first occurrence.
-inline constexpr uint64_t kValidationLogRepeatStride = 100;
+// After the full first occurrence, a repeating VUID logs one line each time its count
+// reaches a power of this base: 10, 100, 1,000 and on. N repeats cost about log10(N) lines.
+inline constexpr uint64_t kValidationLogRepeatBase = 10;
 
 // Thins the log for a repeating VUID while the store keeps counting it exactly.
 //
@@ -46,7 +46,14 @@ inline constexpr uint64_t kValidationLogRepeatStride = 100;
 // the instrument would lie rather than summarize.
 inline bool ShouldLogValidationOccurrence(const ValidationRecordOutcome& outcome) noexcept
 {
-    return outcome.FirstOccurrence || (outcome.Count % kValidationLogRepeatStride == 0);
+    if (outcome.FirstOccurrence)
+        return true;
+    uint64_t count = outcome.Count;
+    if (count < kValidationLogRepeatBase)
+        return false;
+    while (count % kValidationLogRepeatBase == 0)
+        count /= kValidationLogRepeatBase;
+    return count == 1;
 }
 
 // The validation assert traps only on an unsuppressed ERROR from the validation layer.
@@ -59,12 +66,9 @@ inline bool ValidationMessageTraps(VkDebugUtilsMessageSeverityFlagsEXT severity,
            (type & VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT) != 0 && !suppressed;
 }
 
-// Process-wide store behind every VkInstance's debug messenger: exact per-VUID
-// counts plus first-occurrence context (message text, object names, label stack,
-// frame serial). Mutex-guarded — the callback already pays for string formatting
-// on WARNING/ERROR, so the lock is in the noise. The Khronos layer's own dedup cap
-// is disabled at instance creation (duplicate_message_limit=0); this store owns
-// dedup and always counts exactly, overflowing visibly past kMaxTrackedVuids.
+// The validation counts of one validating device: its messenger's user data. Exact per-VUID counts with
+// first-occurrence context; VUIDs past kMaxTrackedVuids count as overflow (the layer's dedup cap is off).
+// Mutex-guarded: the callback formats strings on WARNING and ERROR, so the lock is in the noise.
 class ValidationStatsStore
 {
   public:
@@ -76,12 +80,6 @@ class ValidationStatsStore
     uint64_t ErrorCount() const { return m_ErrorTotal.load(std::memory_order_relaxed); }
     ValidationStats Snapshot(bool enabled) const;
     void Reset();
-
-    // The single store every debug callback records into, whichever VkInstance's
-    // messenger fired — a process holding two instances with different
-    // configurations still has one set of counts. Tests may also exercise
-    // standalone stores directly.
-    static ValidationStatsStore& Get();
 
   private:
     mutable std::mutex m_Mutex;

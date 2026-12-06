@@ -57,7 +57,7 @@ protected:
     Pathfinding::GridMap& Grid() { return *NavigationService::Get().GetGridMap(Map); }
     ECS::Entity Unit() { return {&World, Actor}; }
     const NavigationAgentState& State() { return *Unit().Get<NavigationAgentState>(); }
-    Mathematics::Vector3 Position() { return Unit().Get<Transform>()->GetPosition() - Mathematics::WorldPosition{}; }
+    Mathematics::Vector3 Position() { return Testing::SimulatedPosition(Unit()) - Mathematics::WorldPosition{}; }
     void Create(float32 x = 4.25f, float32 z = 4.25f, float32 radius = 0.45f,
                 float32 endX = 12.5f, float32 endZ = 4.5f)
     {
@@ -71,8 +71,8 @@ protected:
         NavigationAgentState state{};
         state.NavMapIndex = Map.Index;
         state.NavMapGeneration = Map.Generation;
-        state.DestinationX = endX;
-        state.DestinationZ = endZ;
+        state.Destination.X = endX;
+        state.Destination.Z = endZ;
         state.HasDestination = state.PathDirty = true;
         Transform xf{};
         xf.Position = Mathematics::WorldPosition{x, 0.0, z};
@@ -88,7 +88,7 @@ protected:
         // The ordinary grid API represents an idle peer's body publication.
         // Publish after pathfinding so the movement consumer sees that peer's
         // ownership, just as when the peer runs earlier in its movement query.
-        Grid().ReserveCell(x, z, kPeer, kPeerBodyExpiration, true);
+        Grid().ReserveCell(x, z, kPeer, Pathfinding::CellStamp::StandingBody, 0.0f, kPeerBodyExpiration);
     }
     void Step(uint32 x, uint32 z, float32 dt = kDt)
     {
@@ -196,8 +196,8 @@ TEST_F(NavigationOccupiedStartTest, AnEscapedPeerCellHasNoPersistentReentryPermi
         Step(4, 4);
     ASSERT_GT(Position().x, 8.0f);
     auto* state = Unit().GetForWrite<NavigationAgentState>();
-    state->DestinationX = 4.5f;
-    state->DestinationZ = 4.5f;
+    state->Destination.X = 4.5f;
+    state->Destination.Z = 4.5f;
     state->HasDestination = state->PathDirty = true;
     for (uint32 i = 0; i < 120; ++i)
         Step(4, 4);

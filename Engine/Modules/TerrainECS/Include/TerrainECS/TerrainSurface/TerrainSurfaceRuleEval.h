@@ -141,15 +141,20 @@ inline TerrainRuleSample MakePlanetRuleSample(const Mathematics::WorldPosition& 
         const float32 cosine = std::clamp(normal.x * upX + normal.y * upY + normal.z * upZ, -1.0f, 1.0f);
         if (measured.SlopeNormalized)
             sample.SlopeNormalized = Math::Clamp01(1.0f - cosine);
+        // acos(c) as Atan2(sin, c) in float64, the same bits on every platform.
         if (measured.SlopeDegrees)
-            sample.SlopeDegrees = std::acos(std::max(cosine, 0.0f)) * kDegreesPerRadian;
+        {
+            const float64 c = std::max(cosine, 0.0f);
+            sample.SlopeDegrees =
+                static_cast<float32>(Math::Atan2(std::sqrt((1.0 - c) * (1.0 + c)), c)) * kDegreesPerRadian;
+        }
     }
     if (measured.HeightMeters)
         sample.HeightMeters = static_cast<float32>(radius - referenceRadius);
-    // atan2 in float64 keeps full resolution near the poles, where asin of |up.y| does not.
+    // Atan2 in float64 keeps full resolution near the poles, where asin of |up.y| does not.
     if (measured.LatitudeDegrees)
         sample.LatitudeDegrees =
-            static_cast<float32>(std::atan2(std::abs(position.Y), horizontal)) * kDegreesPerRadian;
+            static_cast<float32>(Math::Atan2(std::abs(position.Y), horizontal)) * kDegreesPerRadian;
     return sample;
 }
 
@@ -184,12 +189,9 @@ inline float32 TerrainRuleCurve(Components::TerrainRuleFalloffCurve curve, float
     return t;
 }
 
-// Weight [0, 1] for one condition given its already-measured value.
-//
-// 1 inside [Min, Max]; outside, a ramp of width Feather down to 0. Feather 0 is
-// a hard edge. A degenerate band (Min == Max) is therefore a symmetric peak, and
-// an inverted band (Min > Max) has no plateau — only the two ramps, which is the
-// honest reading of an empty band rather than a silently corrected one.
+// Weight [0, 1] for one condition given its measured value: 1 inside [Min, Max], then a ramp of
+// width Feather down to 0; Feather 0 is a hard edge. A band with Min == Max is a symmetric peak,
+// and a band with Min > Max has the two ramps and no plateau.
 inline float32 TerrainRuleConditionWeightForValue(const Components::TerrainRuleCondition& condition,
                                                   float32 value)
 {
@@ -232,6 +234,57 @@ float32 EvaluateTerrainSurfaceRuleWeight(const Components::TerrainSurfaceRule& r
     }
 
     return Math::Clamp01(weight);
+}
+
+// ---- Border width -------------------------------------------------------------
+// A row's weight at a texel is the mean of its condition weight over the samples within half the
+// border width. A step in a condition then changes the weight by at most 1 / (2r + 1) a sample.
+
+// The width in meters over which a row's border spreads, at every sample spacing.
+inline constexpr float32 kSurfaceRuleBorderWidthMeters = 2.0f;
+
+// The largest box radius: 2^24, past every lattice (at most 2^20 samples on an axis); 2r + 1 stays an int32.
+inline constexpr float32 kSurfaceRuleBorderRadiusBound = 16777216.0f;
+
+// Samples the box reaches past its texel along an axis of `spacingMeters`: 0 where one sample
+// is already half the border width or more.
+inline uint32 SurfaceRuleBorderRadius(float32 spacingMeters)
+{
+    if (!(spacingMeters > 0.0f))
+        return 0u;
+    const float32 reach = std::floor(kSurfaceRuleBorderWidthMeters / (2.0f * spacingMeters));
+    return static_cast<uint32>(std::clamp(reach, 0.0f, kSurfaceRuleBorderRadiusBound));
+}
+
+// The box radius at index `index` of an axis whose last index is `last`: `radius`, shrunk so that
+// the box stays inside the axis. Two tiles that share an edge column then both take the shared
+// sample alone there, and the box stays symmetric, so a linear ramp keeps its place.
+inline int32 SurfaceRuleBoxRadiusAt(int32 index, int32 last, int32 radius)
+{
+    return std::min({radius, index, last - index});
+}
+
+// A condition weight in [0, 1] as the integer the box sums: 20 fractional bits. Integer sums are
+// exact in any order, so a box gives the same bytes on the CPU and the GPU and on both faces of a
+// planet's cube edge, where the neighbor face walks the same samples in another order.
+inline constexpr float32 kSurfaceRuleBoxWeightScale = 1048576.0f;
+
+// The value of the high word of a box sum held as two 32-bit words: 2^32.
+inline constexpr float32 kSurfaceRuleBoxHighWordScale = 4294967296.0f;
+
+inline uint32 SurfaceRuleBoxWeightBits(float32 weight)
+{
+    return static_cast<uint32>(Math::Clamp01(weight) * kSurfaceRuleBoxWeightScale + 0.5f);
+}
+
+// The mean of a box of (2 reachX + 1) x (2 reachZ + 1) weights whose SurfaceRuleBoxWeightBits sum to
+// `bitsSum`. The GPU kernel holds the sum as two 32-bit words and computes the same expression.
+inline float32 SurfaceRuleBoxMean(uint64 bitsSum, int32 reachX, int32 reachZ)
+{
+    const float32 high = static_cast<float32>(static_cast<uint32>(bitsSum >> 32u));
+    const float32 low = static_cast<float32>(static_cast<uint32>(bitsSum));
+    const float32 count = static_cast<float32>(2 * reachX + 1) * static_cast<float32>(2 * reachZ + 1);
+    return (high * kSurfaceRuleBoxHighWordScale + low) / (count * kSurfaceRuleBoxWeightScale);
 }
 
 } // namespace GameEngine::TerrainECS

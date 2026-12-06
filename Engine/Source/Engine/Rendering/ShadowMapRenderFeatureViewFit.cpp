@@ -39,23 +39,17 @@ bool SameVector(const Vector3& a, const Vector3& b)
     return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
-// View depth (world units) of the far side of the sphere around `boundsRel`,
-// the scene's box relative to the render origin `origin`. A sphere rather
-// than the box's corners so the reach does not change while the camera orbits
-// the scene, which keeps the fitted range, and with it the cascade splits, still.
-float SceneReachAlongView(const Rendering::CameraData& camera,
-                          const ShadowMapRenderFeature::SceneBoundsRel& boundsRel, const Vector3& origin)
+} // namespace
+
+float ShadowMapRenderFeature::SceneReachAlongView(const Rendering::CameraData& camera,
+                                                  const SceneBoundsRel& boundsRel)
 {
     // Row 2 of the column-major view matrix: the camera's forward axis in world space.
     const Vector3 forward = Vector3{camera.view[0][2], camera.view[1][2], camera.view[2][2]}.Normalize();
     const Vector3 center = (boundsRel.Min + boundsRel.Max) * 0.5f;
     const float radius = (boundsRel.Max - boundsRel.Min).Length() * 0.5f;
-    const Vector3 cameraRel{camera.cameraPos.x - origin.x, camera.cameraPos.y - origin.y,
-                            camera.cameraPos.z - origin.z};
-    return Vector3::Dot(center - cameraRel, forward) + radius;
+    return Vector3::Dot(center - CameraEyeRelativeToOrigin(camera), forward) + radius;
 }
-
-} // namespace
 
 float ShadowMapRenderFeature::FitShadowDistanceToScene(float previousDistance, float sceneReach,
                                                        float nearPlane, float fadeFraction)
@@ -108,6 +102,9 @@ bool ShadowMapRenderFeature::SameFitInputs(const ViewCascadeFitInputs& a,
     const Rendering::CameraData& cb = b.Camera;
     if (!SameFloats(ca.view.Data(), cb.view.Data(), 16) || !SameFloats(ca.proj.Data(), cb.proj.Data(), 16) ||
         !SameFloats(ca.viewProj.Data(), cb.viewProj.Data(), 16) || !SameFloats(ca.cameraPos.v, cb.cameraPos.v, 4))
+        return false;
+    // The reach and the cascades read the exact eye: a move under one fp32 step of cameraPos owes a refit.
+    if (ca.Eye != cb.Eye)
         return false;
     const float settingsA[4] = {a.Settings.MaxShadowDistance, a.Settings.SplitLambda,
                                 a.Settings.DepthBias, a.Settings.NormalBias};
@@ -171,7 +168,7 @@ ShadowMapRenderFeature::ViewCascadeFitInputs ShadowMapRenderFeature::GatherFitIn
             inputs.SceneBounds.Max = sceneMax - origin;
             inputs.HasSceneBounds = true;
             if (inputs.Settings.FitDistanceToScene)
-                inputs.SceneReach = SceneReachAlongView(camera, inputs.SceneBounds, origin);
+                inputs.SceneReach = SceneReachAlongView(camera, inputs.SceneBounds);
         }
     }
     return inputs;

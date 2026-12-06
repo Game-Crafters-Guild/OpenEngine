@@ -15,6 +15,7 @@ set(_GE_SDK_MODULE_TARGETS
     GameEngineRendering
     Logger
     Types
+    FileSystem
     AssetCore
     AssetDatabase
     AssetRuntime
@@ -36,6 +37,11 @@ set(_GE_SDK_MODULE_TARGETS
     VCSIntegration
     NativeScripting
 )
+
+# The SDK folders, besides include/, that a native module and a game both get: the staged vcpkg
+# headers, HarfBuzz's own folder (the text headers include <hb.h>) and the generated headers.
+# The native module manifest and GameEngineConfig.cmake both write this one list.
+set(_GE_SDK_ENGINE_INCLUDE_DIRS vcpkg-include vcpkg-include/harfbuzz generated-include)
 
 # Collect source-tree include directories (not vcpkg, not build-tree generated).
 function(_ge_sdk_collect_source_include_dirs out_var)
@@ -99,20 +105,24 @@ endfunction()
 
 # Generate GameEngineConfig.cmake at configure time.
 function(_ge_sdk_generate_config output_path)
-    # Collect PUBLIC compile definitions
-    set(_public_defs "")
+    # The PUBLIC compile definitions of the engine modules and the definitions every engine-header
+    # translation unit shares with Engine. An entry with a generator expression is left out: the
+    # generated config resolves _DEBUG and GE_DEBUG_INSTRUMENTATION from the staged libs below.
+    set(_candidate_defs ${GE_SHARED_COMPILE_DEFINITIONS})
     foreach(_target IN LISTS _GE_SDK_MODULE_TARGETS)
         if(NOT TARGET ${_target})
             continue()
         endif()
         get_target_property(_defs ${_target} INTERFACE_COMPILE_DEFINITIONS)
         if(_defs)
-            foreach(_d IN LISTS _defs)
-                string(FIND "${_d}" "$<" _pos)
-                if(_pos EQUAL -1)
-                    list(APPEND _public_defs "${_d}")
-                endif()
-            endforeach()
+            list(APPEND _candidate_defs ${_defs})
+        endif()
+    endforeach()
+    set(_public_defs "")
+    foreach(_d IN LISTS _candidate_defs)
+        string(FIND "${_d}" "$<" _pos)
+        if(_pos EQUAL -1)
+            list(APPEND _public_defs "${_d}")
         endif()
     endforeach()
     list(REMOVE_DUPLICATES _public_defs)
@@ -141,6 +151,16 @@ function(_ge_sdk_generate_config output_path)
     foreach(_def IN LISTS _public_defs)
         string(APPEND _def_lines "target_compile_definitions(GameEngine::Engine INTERFACE ${_def})\n")
     endforeach()
+
+    # The options the engine headers need (Engine/CMakeLists.txt), each generator expression left
+    # for the game's own configure to evaluate.
+    set(_option_lines "")
+    get_target_property(_engine_options Engine INTERFACE_COMPILE_OPTIONS)
+    if(_engine_options)
+        foreach(_option IN LISTS _engine_options)
+            string(APPEND _option_lines "target_compile_options(GameEngine::Engine INTERFACE \"${_option}\")\n")
+        endforeach()
+    endif()
 
     # The vcpkg installed dir is used below ONLY to auto-detect the triplet. It is
     # deliberately NOT baked into the generated config: that file ships with the SDK,
@@ -338,12 +358,8 @@ add_library(GameEngine::Engine INTERFACE IMPORTED)
 
 target_include_directories(GameEngine::Engine INTERFACE \"\${_GE_SDK_DIR}/include\")
 target_compile_features(GameEngine::Engine INTERFACE cxx_std_20)
-# A game compiles the engine's inline maths too, also in Objective-C++ files: no fused a * b + c there
-# either (Math::MulAdd only). The languages and the MSVC test are the same as for the engine's own sources.
-if(NOT MSVC)
-    target_compile_options(GameEngine::Engine INTERFACE \"\$<\$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffp-contract=off>\")
-endif()
-
+# The options the engine headers need, the engine's own list (Engine's interface compile options).
+${_option_lines}
 # On MSVC, use /WHOLEARCHIVE for Engine.lib to ensure static auto-registrars
 # (scene schemas, component registrations) are included even when no symbol is
 # directly referenced. Without this, translation units like BuiltInSceneSchemas.cpp
@@ -384,14 +400,22 @@ if(DEFINED GAMEENGINE_VCPKG_INSTALLED)
     endforeach()
 endif()
 
-# vcpkg headers: the copy staged into the SDK itself; the optional vcpkg tree's
-# for an SDK staged without it.
-if(IS_DIRECTORY \"\${_GE_SDK_DIR}/vcpkg-include\")
-    target_include_directories(GameEngine::Engine INTERFACE \"\${_GE_SDK_DIR}/vcpkg-include\")
-elseif(DEFINED GAMEENGINE_VCPKG_INSTALLED)
-    target_include_directories(GameEngine::Engine INTERFACE
-        \"\${GAMEENGINE_VCPKG_INSTALLED}/\${_GE_VCPKG_TRIPLET}/include\")
+# The SDK folders besides include/, the list the native module manifest names. A folder
+# under vcpkg-include comes from the optional vcpkg tree when the SDK was staged without it.
+set(_GE_ENGINE_INCLUDE_DIRS \"${_GE_SDK_ENGINE_INCLUDE_DIRS}\")
+set(_GE_VCPKG_INCLUDE_ROOT \"\${_GE_SDK_DIR}/vcpkg-include\")
+if(NOT IS_DIRECTORY \"\${_GE_VCPKG_INCLUDE_ROOT}\" AND DEFINED GAMEENGINE_VCPKG_INSTALLED)
+    set(_GE_VCPKG_INCLUDE_ROOT \"\${GAMEENGINE_VCPKG_INSTALLED}/\${_GE_VCPKG_TRIPLET}/include\")
 endif()
+foreach(_ge_include IN LISTS _GE_ENGINE_INCLUDE_DIRS)
+    set(_ge_include_dir \"\${_GE_SDK_DIR}/\${_ge_include}\")
+    if(_ge_include MATCHES \"^vcpkg-include(/.*)?$\")
+        set(_ge_include_dir \"\${_GE_VCPKG_INCLUDE_ROOT}\${CMAKE_MATCH_1}\")
+    endif()
+    if(IS_DIRECTORY \"\${_ge_include_dir}\")
+        target_include_directories(GameEngine::Engine INTERFACE \"\${_ge_include_dir}\")
+    endif()
+endforeach()
 
 # .NET hosting library (nethost) — staged into the SDK next to the engine libs.
 set(_GE_NETHOST_LIB \"${_nethost_ref}\")
@@ -416,6 +440,11 @@ target_link_libraries(GameEngine::Engine INTERFACE ${_platform_libs})
 ${_def_lines}
 # The engine's debug-tripwire switch, resolved from the staged configuration above.
 target_compile_definitions(GameEngine::Engine INTERFACE GE_DEBUG_INSTRUMENTATION=\${_GE_DEBUG_INSTRUMENTATION})
+# _DEBUG as the engine's own build sets it, resolved from the staged configuration above.
+# MSVC defines it from the debug runtime of the CRT flavor that selected those libs.
+if(NOT MSVC AND _GE_SELECTED_CONFIG STREQUAL \"Debug\")
+    target_compile_definitions(GameEngine::Engine INTERFACE _DEBUG)
+endif()
 message(STATUS \"GameEngine SDK found at \${_GE_SDK_DIR} (engine libs: \${_GE_SELECTED_CONFIG}, GE_DEBUG_INSTRUMENTATION=\${_GE_DEBUG_INSTRUMENTATION})\")
 ")
 endfunction()
@@ -533,6 +562,7 @@ editorbinary=${_ge_sdk_editor_binary}
 editorincludes=include-editor
 ")
     endif()
+    ge_engine_interface_compile_options_text(_ge_sdk_options)
 
     file(GENERATE
         OUTPUT "${sdk_output_dir}/nativescripting/manifest.txt"
@@ -543,10 +573,13 @@ includedir=include
 importlib=lib/$<CONFIG>/$<TARGET_LINKER_FILE_NAME:Engine>
 enginebinary=${_ge_sdk_engine_binary}
 sdkentry=nativescripting/UserModuleEntry.cpp
+stampscript=nativescripting/StampNativeModule.cmake
+buildlock=nativescripting/$<TARGET_FILE_NAME:NativeBuildLock>
 scanner=nativescripting/$<TARGET_FILE_NAME:ComponentScanner>
 defs=$<TARGET_PROPERTY:Engine,INTERFACE_COMPILE_DEFINITIONS>
-globaldefs=GLM_FORCE_DEPTH_ZERO_TO_ONE;NOMINMAX;WIN32_LEAN_AND_MEAN;GE_DEBUG_INSTRUMENTATION=${GE_DEBUG_INSTRUMENTATION_VALUE}
-engineincludes=vcpkg-include;vcpkg-include/harfbuzz;generated-include
+globaldefs=${GE_SHARED_COMPILE_DEFINITIONS}
+options=${_ge_sdk_options}
+engineincludes=${_GE_SDK_ENGINE_INCLUDE_DIRS}
 cmake=${CMAKE_COMMAND}
 ${_ge_sdk_dotnet_line}${_ge_sdk_macos_line}${_ge_sdk_editor_lines}")
 
@@ -786,7 +819,10 @@ endforeach()
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Source/UserModuleEntry.cpp"
             "${sdk_output_dir}/nativescripting/UserModuleEntry.cpp"
-        COMMENT "Staging NativeScripting user-module entry source"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/CMake/StampNativeModule.cmake"
+            "${sdk_output_dir}/nativescripting/StampNativeModule.cmake"
+        COMMENT "Staging NativeScripting user-module entry source and stamp script"
         VERBATIM
     )
 
@@ -797,6 +833,17 @@ endforeach()
             "$<TARGET_FILE:ComponentScanner>"
             "${sdk_output_dir}/nativescripting/"
         COMMENT "Staging ComponentScanner to SDK ($<CONFIG>)"
+        VERBATIM
+    )
+
+    # NativeBuildLock, the make program of the generated module projects and of their IDE presets:
+    # it runs Ninja under the module's build lock, so the editor and an IDE take turns.
+    add_dependencies(${host_target} NativeBuildLock)
+    add_custom_command(TARGET ${host_target} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "$<TARGET_FILE:NativeBuildLock>"
+            "${sdk_output_dir}/nativescripting/"
+        COMMENT "Staging NativeBuildLock to SDK ($<CONFIG>)"
         VERBATIM
     )
 
@@ -834,10 +881,10 @@ endif()
     endif()
 
     # Self-containment: the engine's public headers pull in vcpkg headers (glm, nlohmann,
-    # concurrentqueue, …) and a few generated headers. Stage them INTO the SDK so a machine
-    # without the engine source tree can still compile native C++ user scripts. The manifest
-    # references these SDK-relative (vcpkg-include / generated-include). Engine .a libs are
-    # NOT needed — libEngine.dylib is self-contained — so only headers are staged.
+    # concurrentqueue, …). Stage them INTO the SDK so a machine without the engine source tree
+    # can still compile native C++ user scripts. The manifest and GameEngineConfig.cmake name
+    # them SDK-relative (_GE_SDK_ENGINE_INCLUDE_DIRS). Engine .a libs are NOT needed —
+    # libEngine.dylib is self-contained — so only headers are staged.
     set(_ge_vcpkg_include "")
     if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET AND
        IS_DIRECTORY "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
@@ -879,7 +926,7 @@ endif()
         )
     endif()
 
-    # Generated headers referenced by the public interface.
+    # The generated headers, the generated-include folder of _GE_SDK_ENGINE_INCLUDE_DIRS.
     if(IS_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
         _ge_sdk_stage_header_mirror(${host_target} "${sdk_output_dir}/generated-include"
             "${CMAKE_BINARY_DIR}/generated")

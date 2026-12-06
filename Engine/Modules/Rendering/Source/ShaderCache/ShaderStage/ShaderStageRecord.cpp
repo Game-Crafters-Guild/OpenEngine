@@ -7,7 +7,6 @@
 #include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
 
-#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -181,13 +180,12 @@ ShaderStageRecord MakeShaderStageRecord(std::span<const uint8_t> spirv, std::str
     }
     if (specialization != nullptr)
     {
+        // The entries walk in ascending id order, so the record's constants are sorted by id.
         for (const auto& [id, entry] : specialization->GetEntries())
         {
             const uint8_t* value = specialization->GetDataPtr() + entry.Offset;
             record.Constants.push_back({id, std::vector<uint8_t>(value, value + entry.Size)});
         }
-        std::sort(record.Constants.begin(), record.Constants.end(),
-                  [](const ShaderStageRecord::Constant& a, const ShaderStageRecord::Constant& b) { return a.Id < b.Id; });
     }
     return record;
 }

@@ -109,7 +109,7 @@ void ResampleFieldIntoTile(const TerrainFieldUploadDesc& desc, const TerrainFiel
         return;
     }
     const BakeBandRegion tile{0, 0, static_cast<int32>(tileRes) - 1, static_cast<int32>(tileRes) - 1};
-    RunRowBands(pool, std::span<const BakeBandRegion>(&tile, 1),
+    RunRowBands(pool, std::span<const BakeBandRegion>(&tile, 1), kBakeBandRows, ShortLastBand::Kept,
                 [&](std::size_t, int32, int32, int32 z0, int32 z1)
                 { ResampleRows(desc, source, window, tileRes, out.data(), z0, z1); });
 }

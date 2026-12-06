@@ -5,10 +5,16 @@
 #include "TerrainECS/DirtyRegionLog.h"
 #include "TerrainECS/GeneratedNoiseRelief.h"
 #include "TerrainECS/TerrainHeightFunction/TerrainHeightFunctionKey.h"
+#include "TerrainECS/TerrainHeightFunction/TerrainHeightRange.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfacePageSource.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainColorMap/TerrainColorMap.h"
+#include "TerrainECS/TerrainBakeFrame.h"
+#include "TerrainECS/TerrainCorner.h"
 #include "TerrainECS/TerrainZonePayload.h"
+#include "TerrainECS/ZoneTexelWriter.h"
+#include "TerrainECS/TerrainAtlasPatchCounts.h"
+#include "TerrainECS/TerrainNormalRemakeCounts.h"
 #include "TerrainECS/TerrainGpuBake.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassField.h"
 #include "TerrainECS/TerrainReprovisionDebounce.h" // TiledTerrainEdit
@@ -18,7 +24,9 @@
 #include "Terrain/CDLODQuadtree.h"
 #include "Terrain/TerrainNoiseStack.h"
 #include "AssetCore/AssetReloadInvalidator.h"
+#include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
+#include "ECS/ECS.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageAddress.h"
 #include "Types/FlatMap.h"
@@ -30,18 +38,26 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace GameEngine::Components
 {
 struct WorldTransform;
+}
+
+namespace GameEngine::PageStreaming
+{
+class HeightmapMipChain;
 }
 
 namespace GameEngine::TerrainECS
@@ -178,16 +194,46 @@ enum class TileLodState : uint8
     Full     // Full-resolution heightfield + splatmap + normalmap loaded
 };
 
-// Per-tile data within a tiled terrain. Each tile has its own heightfield and splatmap.
+// Per-tile data within a tiled terrain. Each tile has its own heightfield and splatmap. A tile stores no world
+// position: its corner is TileWorldOrigin of the terrain's corner and Coord, so a moved terrain moves every tile.
 struct TerrainTileData
 {
     TerrainGrassField GrassField;
     TileCoord Coord;
-    float32 WorldOriginX = 0.0f;    // world-space corner of this tile
-    float32 WorldOriginZ = 0.0f;
 
     Terrain::TerrainConfig Config;   // per-tile config (same resolution for all tiles)
-    Terrain::HeightfieldData Heightfield;
+
+    /// The tile's heights. The reference shows them until the next WritableHeightfield, SetHeightfield or
+    /// TakeHeightfield call on this tile.
+    const Terrain::HeightfieldData& Heightfield() const { return *m_Heightfield; }
+
+    /// The tile's heights to write. While a ShareHeightfield reference lives, the call first makes a copy for the tile,
+    /// and the holder keeps the heights it took. Call it once for each write, on one thread: a bake that fans one tile's
+    /// rows out to workers calls it before the fan-out and gives the bands the reference.
+    Terrain::HeightfieldData& WritableHeightfield()
+    {
+        if (HeightfieldIsShared())
+            m_Heightfield = std::make_shared<Terrain::HeightfieldData>(*m_Heightfield);
+        return *m_Heightfield;
+    }
+
+    /// A reference to the tile's heights that a job reads on another thread while the tile is written, replaced or
+    /// dropped. The heights it shows never change. Call it on the thread that writes the tile, and not while a
+    /// WritableHeightfield reference is in use: the holder would read those writes.
+    std::shared_ptr<const Terrain::HeightfieldData> ShareHeightfield() const { return m_Heightfield; }
+
+    /// Replaces the tile's heights. A ShareHeightfield holder keeps the heights it took.
+    void SetHeightfield(Terrain::HeightfieldData&& heights)
+    {
+        if (HeightfieldIsShared())
+            m_Heightfield = std::make_shared<Terrain::HeightfieldData>(std::move(heights));
+        else
+            *m_Heightfield = std::move(heights);
+    }
+
+    /// Moves the heights out (a copy while a ShareHeightfield reference lives). The tile keeps its width and height
+    /// with no samples until the next SetHeightfield call.
+    Terrain::HeightfieldData TakeHeightfield() { return std::move(WritableHeightfield()); }
 
     std::vector<uint8> Splatmap;
     uint32 SplatmapWidth = 0;
@@ -208,14 +254,16 @@ struct TerrainTileData
     std::vector<uint8> Normalmap;
     uint32 NormalmapWidth = 0;
     uint32 NormalmapHeight = 0;
-    // The HeightfieldVersion the Normalmap was generated for. The cook bakes the normal on the JOB
-    // thread and integration sets this equal to HeightfieldVersion, so a freshly-streamed tile does
-    // NOT re-generate the normal on the extraction thread (it only re-generates when a modifier bumps
-    // HeightfieldVersion — heights actually changed). Guards the O(tileRes^2) extraction-thread stall.
+    // The HeightfieldVersion the Normalmap was made for at the component's height scale; 0 is a normal not current.
+    // A Height Scale edit sets it to 0 on every resident tile. The extraction makes the normal when it packs a tile
+    // whose two versions differ; TileStreamingManager makes the normal of a Full tile at 0 on the job system.
     uint64 NormalmapVersion = 0;
 
     bool HeightfieldDirty = true;
     uint64 HeightfieldVersion = 0;
+    // True while the due upload carries the heights that the GPU already holds for this tile (an applied normal). Its
+    // pack publishes no height change, so the CBT keeps the tile's corners until their heights or the scale change.
+    bool UploadKeepsHeights = false;
 
     // Per-version dirty-region journal for this tile's heightfield, consumed by
     // the extraction's normal regeneration. Mirrors TerrainData::HeightfieldDirtyLog:
@@ -243,7 +291,7 @@ struct TerrainTileData
     std::vector<float32> HeightBlockMaxH;
     uint32 HeightBlockDim = 0; // blocks per axis (0 = grid not built)
 
-    // A Coarse tile's full-resolution heights and normal, built by the coarse streaming job.
+    // A Coarse tile's full-resolution heights, normal and splat, built by the coarse streaming job.
     // The extraction consumes it on the tile's first coarse patch and releases it; a new
     // heightfield (SetTileHeightfield) releases it too.
     std::shared_ptr<const CoarseTileStandIn> CoarseStandIn;
@@ -302,10 +350,11 @@ struct TerrainTileData
     {
         ++HeightfieldVersion;
         HeightfieldDirty = true;
+        UploadKeepsHeights = false;
         HeightfieldDirtyLog.Append(HeightfieldVersion,
                                    {0, 0,
-                                    static_cast<int32>(Heightfield.GetWidth()),
-                                    static_cast<int32>(Heightfield.GetHeight())});
+                                    static_cast<int32>(Heightfield().GetWidth()),
+                                    static_cast<int32>(Heightfield().GetHeight())});
     }
 
     // Mark a sub-region of this tile's heightfield dirty (E6 region bake). Max
@@ -315,10 +364,49 @@ struct TerrainTileData
     {
         ++HeightfieldVersion;
         HeightfieldDirty = true;
+        UploadKeepsHeights = false;
         HeightfieldDirtyLog.Append(HeightfieldVersion, {minX, minZ, maxX, maxZ});
     }
 
-    void ClearDirty() { HeightfieldDirty = false; }
+    // Marks the heights, splat and normal for one whole upload. The heights do not change, so the version stays. The
+    // whole-tile log entry makes a region edit that waits for this upload take the whole tile.
+    void MarkForWholeUpload()
+    {
+        HeightfieldDirty = true;
+        UploadKeepsHeights = false;
+        HeightfieldDirtyLog.Append(HeightfieldVersion,
+                                   {0, 0,
+                                    static_cast<int32>(Heightfield().GetWidth()),
+                                    static_cast<int32>(Heightfield().GetHeight())});
+        MarkSplatChanged();
+    }
+
+    // Marks one whole upload for a remade normal (a Coarse tile: its stand-in). The GPU holds these heights already.
+    void MarkAppliedNormalForUpload()
+    {
+        MarkForWholeUpload();
+        UploadKeepsHeights = true;
+    }
+
+    void ClearDirty()
+    {
+        HeightfieldDirty = false;
+        UploadKeepsHeights = false;
+    }
+
+private:
+    // True while a ShareHeightfield holder lives. Only the owner thread copies the pointer, so a count of 1 means that
+    // no holder is left; the fence then orders the last holder's reads ahead of the owner's writes.
+    bool HeightfieldIsShared() const
+    {
+        if (m_Heightfield.use_count() > 1)
+            return true;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return false;
+    }
+
+    // Never null. Shared only with ShareHeightfield's holders, which read it; never written while shared.
+    std::shared_ptr<Terrain::HeightfieldData> m_Heightfield = std::make_shared<Terrain::HeightfieldData>();
 };
 
 // The ground every tile of a tiled terrain starts from before the modifier stack
@@ -357,6 +445,9 @@ struct TiledTerrainBase
     // so a hot reload is seen without resolving the heightmap again.
     GUID HeightmapGuid;
     uint64 HeightmapContentVersion = 0;
+    // HeightmapAsset only: the lowest and highest finite sample of Heightmap, read once at its decode.
+    // The terrain's range always holds it (BaseNormalizedHeightRange).
+    TerrainHeightRange NormalizedHeightmapRange;
     // Function only: the built height function (null when no module registers the name: the base is
     // then flat), the name, registration and context it was built for, and the names its warnings carry.
     std::shared_ptr<const RevocableTerrainHeightFunction> HeightFunction;
@@ -369,6 +460,8 @@ struct TiledTerrainConfig
 {
     float32 WorldSizeX = 1024.0f;
     float32 WorldSizeZ = 1024.0f;
+    // The component's Height Scale when the set is made, which a height function's base is made at. The extraction
+    // does not keep it current: every bake and streaming job of the set takes the component's value.
     float32 HeightScale = 256.0f;
     float32 SamplesPerMeter = 1.0f;
     uint32 PatchGridSize = Terrain::kDefaultGridSize;
@@ -388,11 +481,32 @@ struct TiledTerrainConfig
     uint32 TilesPerAxisZ = 0;
 };
 
-/// How the surface stream shows a changed surface rect: an edit at once, a refinement faded in.
-enum class SurfaceRefreshReason : uint8
+/// Where a tiled terrain's lattice sits and what its base is: its config, the corner of tile (0, 0) in the
+/// terrain's bake frame (TerrainBakeFrame::CornerX) and the frame's anchor in 32 bits, which the base noise reads
+/// with each sample's frame position. A compose reads this copy, not the live tile data.
+struct TiledTerrainPlacement
 {
-    Edit,
-    Refinement,
+    TiledTerrainConfig Config;
+    float32 WorldOriginX = 0.0f;
+    float32 WorldOriginZ = 0.0f;
+    float32 NoiseAnchorX = 0.0f;
+    float32 NoiseAnchorZ = 0.0f;
+    /// The world corner of tile (0, 0), exact (TerrainBakeFrame::ExactCorner), Y 0: a modifier sample past the near
+    /// band takes its position from it.
+    Mathematics::WorldPosition ExactCorner;
+};
+
+struct ModifierStack; // TerrainModifierSystem.h; a bake job holds it through ModifierBakeInputs.h
+
+/// The keys of the modifier stack a tiled terrain carries. A bake result made under other keys is not the
+/// terrain's current bake. The base is not a key: a base change makes a new set (CompareTiledTerrainConfig).
+struct ModifierBakeKeys
+{
+    uint64 StackGeneration = 0;       ///< G: TerrainModifierSystem::GetGatherCount at the stack's gather.
+    uint64 TerrainStateHash = 0;      ///< S: this terrain's own state hash at the publish (the change gate's).
+    uint64 WorldGeneration = 0;       ///< W: World::GetLifecycleResetGeneration at the publish.
+
+    bool operator==(const ModifierBakeKeys&) const = default;
 };
 
 // All data for a tiled terrain: the tile grid and the whole-terrain fields built over it.
@@ -409,8 +523,28 @@ struct TiledTerrainData
     TerrainColorMap ColorCoarseMap;
     bool ColorMapActive = false;
     TiledTerrainConfig Config;
-    float32 WorldOriginX = 0.0f;     // world-space corner of tile (0,0)
-    float32 WorldOriginZ = 0.0f;
+
+    /// Sets the world corner of tile (0, 0) and the bake frame from the terrain's size and its transform's position
+    /// (the center). TerrainModifierSystem calls it first in its update; the extraction system calls it only in the
+    /// frame that it makes the set. A system that runs before TerrainModifierSystem reads the corner of the frame
+    /// before.
+    void SetCorner(const Components::Terrain& terrain, const Components::WorldTransform& transform);
+    /// The world corner of tile (0, 0): exact for a reader that subtracts in double, 32-bit for every other.
+    const TerrainCorner& Corner() const { return m_Corner; }
+    /// The frame in which the terrain's tiles, pages and color maps bake (TerrainBakeFrame).
+    const TerrainBakeFrame& BakeFrame() const { return m_BakeFrame; }
+    /// A copy of Config, the corner in the bake frame and the frame's anchor, for a compose.
+    TiledTerrainPlacement GetPlacement() const
+    {
+        return {Config, m_BakeFrame.CornerX(), m_BakeFrame.CornerZ(), m_BakeFrame.AnchorX(), m_BakeFrame.AnchorZ(),
+                m_BakeFrame.ExactCorner()};
+    }
+
+    // The last gather's stack and its keys, for a bake job of this terrain. TerrainModifierSystem writes them at the
+    // end of its update; the systems after it read them, and a job reads only its copy. Null, with zero keys, until
+    // the first modifier system update after the set is made.
+    std::shared_ptr<const ModifierStack> GatheredModifierStack;
+    ModifierBakeKeys GatheredModifierKeys;
 
     // Active (loaded) tiles, keyed by TileCoord.
     std::unordered_map<TileCoord, std::unique_ptr<TerrainTileData>, TileCoordHash> Tiles;
@@ -426,9 +560,19 @@ struct TiledTerrainData
     uint32 GlobalGpuHandleIndex = 0;
     uint32 GlobalGpuHandleGeneration = 0;
 
-    // Resident height range in normalized units (GetHeightRangeMeters reads it for level selection
-    // and the default-rules placement). Seeded to the noise band [0, NominalHeightBandTop], or to the
-    // height function's range for a Function base; the bakes re-derive it, widened to the same band.
+    // The whole terrain's height range in normalized units as its base records it, whatever is resident:
+    // BaseNormalizedHeightRange, or a Function base's range over its footprint. Set at creation.
+    TerrainHeightRange WholeTerrainNormalizedRange{0.0f, kNominalHeightBandTop};
+
+    // The lowest and highest point of the composed ground on a coarse grid of the whole terrain, whatever is resident.
+    // ComposedGroundKey names the inputs it was made from (0: not evaluated yet, the range is the base's).
+    // ComposedGroundRequestedKey names the newest inputs that an evaluation was asked for.
+    TerrainHeightRange ComposedGroundNormalizedRange{0.0f, kNominalHeightBandTop};
+    uint64 ComposedGroundKey = 0;
+    uint64 ComposedGroundRequestedKey = 0;
+
+    // The resident height bound in normalized units: WholeTerrainNormalizedRange at creation, then
+    // BaseNormalizedHeightRange joined with the Full tiles' ranges. It grows as tiles become Full.
     float32 CachedGlobalMinH = 0.0f;
     float32 CachedGlobalMaxH = kNominalHeightBandTop;
 
@@ -449,6 +593,12 @@ struct TiledTerrainData
     // The last height bake's path and refusals (TerrainModifierSystem); read by the debug readback
     // and the volume inspector.
     TerrainHeightBakeReport HeightBakeReport;
+    // The slot packs, upload staging and coarse field rebuilds of the newest atlas frame
+    // (TerrainExtractionSystem); read by the debug readback.
+    TerrainAtlasPatchCounts AtlasPatchCounts;
+    // The remake jobs started, the remade normals taken and the tiles due in the newest streaming update
+    // (TileStreamingManager); read by the debug readback.
+    TerrainNormalRemakeCounts NormalRemakeCounts;
 
     // ---- Height page overlay (TerrainModifierSystem, BakeHeightPageOverlay) ----
     // What the modifiers add to this terrain's base height pages: the baked minus the base under
@@ -485,7 +635,6 @@ struct TiledTerrainData
     PageStreaming::PageSampleRect SurfaceChanged;
     uint8 SurfaceChangedPlanes = 0; // SurfacePlaneBit of each plane
     uint64 SurfaceChangedSince = 0;
-    SurfaceRefreshReason SurfaceRefresh = SurfaceRefreshReason::Edit;
     // The surface stores as the surface page stream reads them: set by TerrainSurfacePageDriver each frame.
     TerrainSurfacePageSource SurfacePages;
 
@@ -496,10 +645,15 @@ struct TiledTerrainData
         return PageOverlayByteCap != 0 && !PageOverlayCurrent && PageOverlayRefusedBytes == 0 &&
                !PageOverlayRefusedOffGrid;
     }
+
+private:
+    TerrainCorner m_Corner;
+    TerrainBakeFrame m_BakeFrame;
 };
 
 // The world position of the first sample of tile `tile` along one axis, for a terrain whose tile 0
-// starts at `terrainOrigin`. Every tile and every surface page place their samples from it.
+// starts at `terrainOrigin`. Every tile and every surface page place their samples from it, in 32-bit
+// world: `terrainOrigin` is the corner of TiledTerrainData::GetPlacement.
 inline float32 TileWorldOrigin(float32 terrainOrigin, int32 tile, float32 tileWorldSize)
 {
     return terrainOrigin + static_cast<float32>(tile) * tileWorldSize;
@@ -541,6 +695,8 @@ struct TerrainHeightRangeMeters
 {
     float32 Min = 0.0f;
     float32 Max = 0.0f;
+    /// True while a tiled terrain has no composed range yet: Min and Max are then its base's range.
+    bool Pending = false;
 };
 
 // Singleton service owning all terrain data. Follows the PhysicsWorldService /
@@ -563,7 +719,7 @@ public:
 
     // Creates a single-tile terrain and fills its heights from `terrain`'s base source with the
     // modifier bake's base fill, so the first bake does not move the ground. Resolves a
-    // heightmap base on the calling thread (main thread only, as ResolveHeightmapAsset).
+    // heightmap base on the calling thread. One caller at a time, like ResolveHeightmapAsset.
     TerrainHandle CreateTerrainFromBase(const Terrain::TerrainConfig& config, const Components::Terrain& terrain);
 
     // Destroy a terrain by handle.
@@ -664,6 +820,10 @@ public:
         // read: a region update reads the page changes and the overlay edits since. Unused on a planet.
         SurfaceHeightPageStamp ReadAt;
         uint64 OverlayVersion = 0;
+        // A planar page: the terrain's declared height band in sample units (SurfaceHeightQuery::HeightRange),
+        // the encode range of a body built over flat samples. None on a planet (HeightBandMin >= HeightBandMax).
+        float32 HeightBandMin = 0.0f;
+        float32 HeightBandMax = 0.0f;
     };
 
     // Reads finest page (pageX, pageZ) of the paged terrain `query` reads into a new slot. No slot
@@ -686,8 +846,9 @@ public:
     // dirty. Main thread.
     PagePhysicsHandle AcquirePlanetPagePhysicsHandle(std::vector<float32>&& meters);
 
-    // Replaces the samples of planet page body `handle` with `meters` as a new version, all dirty: the
-    // physics rebuilds the body from them. Main thread; a stale handle does nothing.
+    // Replaces the samples of planet page body `handle` with `meters`. The samples that differ make one
+    // region of a new version, and equal samples make none: the physics then updates a small change in
+    // place (PhysicsWorld::UpdateHeightFieldRegion). Main thread; a stale handle does nothing.
     void RefillPlanetPagePhysicsHandle(PagePhysicsHandle handle, std::span<const float32> meters);
 
     // Release a page handle (the page left every window, or its collider was torn down). The
@@ -704,7 +865,8 @@ public:
 
     // ---- Planet height page layer ----
     /// What a planet's layers add to its height pages, the version the pages compare, and each face's
-    /// level-0 samples the versions after ChangedSince changed (ChangedSince zero: a layer is new).
+    /// level-0 samples the versions after ChangedSince changed. ChangedSince zero means "since no layer":
+    /// Changed then holds every sample that the layers hold.
     struct PlanetPageOverlay
     {
         std::shared_ptr<PageStreaming::HeightPageLayer> Layer;     ///< the sculpt: brush dabs add to it
@@ -719,56 +881,58 @@ public:
         uint64 SavedSculptVersion = 0; ///< the SculptVersion the layer asset holds
     };
     /// Writes `deltas` (row-major over level-0 rect `rect` of face `face`) into the layer of the planet
-    /// whose terrain entity id is `planet`, a six-face layer of the pyramid `levels`; an empty layer made
+    /// whose terrain entity is `planet`, a six-face layer of the pyramid `levels`; an empty layer made
     /// for another pyramid is replaced. Writes nothing while PlanetSculptRefusal is not empty. The pages
     /// the write reaches are rewritten. Main thread, as the page requests read it.
-    void WritePlanetPageLayer(uint32 planet, std::span<const PageStreaming::PageStoreLevel> levels, uint8 face,
-                              const PageStreaming::PageSampleRect& rect, std::span<const float32> deltas);
+    void WritePlanetPageLayer(ECS::EntityHandle planet, std::span<const PageStreaming::PageStoreLevel> levels,
+                              uint8 face, const PageStreaming::PageSampleRect& rect, std::span<const float32> deltas);
     /// Removes the sculpt layer of planet `planet`: the pages it reached are rewritten without it.
-    void ClearPlanetPageLayer(uint32 planet);
+    void ClearPlanetPageLayer(ECS::EntityHandle planet);
     /// Gives `write` the modifier layer of planet `planet` (`faceSamples` level-0 samples a side), and
     /// `write` appends the face rects it changes. `fresh`, or a layer of another pyramid, starts from an
     /// empty layer. The pages the rects reach are rewritten. Main thread.
     void WritePlanetModifierLayer(
-        uint32 planet, uint32 faceSamples, bool fresh,
+        ECS::EntityHandle planet, uint32 faceSamples, bool fresh,
         FunctionRef<void(PageStreaming::HeightPageLayer&, std::vector<PageStreaming::PageFaceRect>&)> write);
     /// The layer of planet `planet`, or null when it has none.
-    const PlanetPageOverlay* FindPlanetPageOverlay(uint32 planet) const;
+    const PlanetPageOverlay* FindPlanetPageOverlay(ECS::EntityHandle planet) const;
     /// A count that moves whenever any planet's layer changes. Main thread.
     uint64 PlanetLayerVersion() const { return m_PlanetPageOverlayVersion; }
     /// Adds `dab` to the layer of planet `planet`, whose height pages have `faceSamples` level-0 samples
     /// a side (PlanetFaceSamples); an empty layer made for another pyramid is replaced. Adds nothing
     /// while PlanetSculptRefusal is not empty. The pages the dab reaches are rewritten. Main thread.
-    void ApplyPlanetSculptDab(uint32 planet, uint32 faceSamples, const PlanetSculptDab& dab);
+    void ApplyPlanetSculptDab(ECS::EntityHandle planet, uint32 faceSamples, const PlanetSculptDab& dab);
     /// Starts to keep the layer pages a sculpt stroke on planet `planet` changes, for its undo; makes
     /// the layer for `faceSamples` (as ApplyPlanetSculptDab) when the planet has none. Does nothing
     /// while PlanetSculptRefusal is not empty.
-    void BeginPlanetSculptStroke(uint32 planet, uint32 faceSamples);
+    void BeginPlanetSculptStroke(ECS::EntityHandle planet, uint32 faceSamples);
     /// Why the brush may not change the sculpt of planet `planet`, whose height pages have `faceSamples`
     /// level-0 samples a side at a level-0 texel of `level0Texel` meters: its height layer asset did not
     /// load, or the layer it holds has pages made for another pyramid. The text states the fix, with the
     /// Planet Radius range the sculpt fits. Empty when the brush may change it.
-    std::string PlanetSculptRefusal(uint32 planet, uint32 faceSamples, float32 level0Texel) const;
+    std::string PlanetSculptRefusal(ECS::EntityHandle planet, uint32 faceSamples, float32 level0Texel) const;
     /// The layer pages the stroke changed, as they were before it; ends the stroke. Empty when it
     /// changed nothing.
-    std::vector<PageStreaming::HeightPageLayerPage> TakePlanetSculptStroke(uint32 planet);
+    std::vector<PageStreaming::HeightPageLayerPage> TakePlanetSculptStroke(ECS::EntityHandle planet);
     /// The layer pages of planet `planet` that `keys` name, as they are now.
     std::vector<PageStreaming::HeightPageLayerPage> CopyPlanetSculptPages(
-        uint32 planet, std::span<const PageStreaming::HeightPageLayerPage> keys) const;
+        ECS::EntityHandle planet, std::span<const PageStreaming::HeightPageLayerPage> keys) const;
     /// Puts `pages` back into the layer of planet `planet` byte for byte; the pages they reach are
     /// rewritten.
-    void RestorePlanetSculptPages(uint32 planet, std::span<const PageStreaming::HeightPageLayerPage> pages);
+    void RestorePlanetSculptPages(ECS::EntityHandle planet,
+                                  std::span<const PageStreaming::HeightPageLayerPage> pages);
     /// True when the sculpt of planet `planet` changed after its height layer asset was loaded or saved.
-    bool PlanetHeightLayerNeedsSave(uint32 planet) const;
+    bool PlanetHeightLayerNeedsSave(ECS::EntityHandle planet) const;
     /// True when PlanetHeightLayerNeedsSave holds for any planet.
     bool AnyPlanetHeightLayerNeedsSave() const;
     /// Records that the height layer asset `asset` (null: no asset, the sculpt is empty) holds the
     /// sculpt of planet `planet` as of SculptVersion `sculptVersion`.
-    void MarkPlanetHeightLayerSaved(uint32 planet, const GUID& asset, uint64 sculptVersion);
-    /// Loads the height layer asset `asset` as the sculpt of planet `planet` (`faceSamples` level-0 samples
-    /// a side), unless it came from `asset`. A refused file, or one without six faces, is not read again; a
-    /// layer of another pyramid is held. Both warn and set PlanetSculptRefusal. Main thread.
-    void EnsurePlanetHeightLayerLoaded(uint32 planet, uint32 faceSamples, const GUID& asset);
+    void MarkPlanetHeightLayerSaved(ECS::EntityHandle planet, const GUID& asset, uint64 sculptVersion);
+    /// Loads height layer `asset` as the sculpt of planet `planet` (`faceSamples` level-0 samples a side,
+    /// `level0Texel` m apart) unless it came from `asset`. A refused file, one without six faces, or a layer of
+    /// another pyramid warns: `planetName`, the file, PlanetSculptRefusal. A refused file is not read again. Main thread.
+    void EnsurePlanetHeightLayerLoaded(ECS::EntityHandle planet, std::string_view planetName, uint32 faceSamples,
+                                       float32 level0Texel, const GUID& asset);
 
     // ---- Planet edits: the CBT's dirty regions ----
     static constexpr uint32 kPlanetSculptFaceCount = 6u; // the six cube faces
@@ -813,16 +977,27 @@ public:
     // raw on the grid its import settings declare, RawHeightmap.h) and caches until a
     // hot-reload eviction. Returns null when the GUID can't be resolved or
     // decoded (negative-cached until eviction, the reason in
-    // GetHeightmapDecodeError). Main-thread only — the
-    // modifier and extraction systems that consume it run sequentially. The
+    // GetHeightmapDecodeError). One caller at a time (CallerScope): CBTUpdate, TerrainModifiers
+    // and TerrainExtraction call it in successive waves of the ECS update (on the main thread or a pool
+    // worker), each in its scope, and the editor calls it on the home thread outside that update. The
     // result is shared: an eviction drops the cache's reference, and a holder
     // (a tiled terrain's base, a streaming job) keeps reading the content it
     // was given until it lets go.
     std::shared_ptr<const Terrain::HeightfieldData> ResolveHeightmapAsset(const GUID& guid);
 
+    // The tent mips of the decoded heightmap of `base`, built on the calling thread at the first call after each
+    // decode and shared until the decode is evicted. Null when `base` reads no decode or a decode that is not the
+    // cache's (a stale base). One caller at a time, like ResolveHeightmapAsset.
+    std::shared_ptr<const PageStreaming::HeightmapMipChain> ResolveHeightmapMips(const TiledTerrainBase& base);
+
     // Why the heightmap `guid` last failed to decode, worded as the fix ("set the heightmap's
     // width and height in its import settings"); empty when it decoded or has not been resolved.
     std::string GetHeightmapDecodeError(const GUID& guid) const;
+
+    /// True for an asset that ResolveHeightmapAsset decodes: a raw .r16 or .r32 (TerrainHeightmap), or a
+    /// texture in a format the image decoder reads (PNG, JPEG, TGA, BMP, HDR, PSD, GIF, PIC, PNM).
+    /// An 8-bit image counts (256 height steps); an SVG, DDS, EXR or KTX texture does not.
+    static bool ReadsHeightmapAsset(AssetType type, const std::filesystem::path& path);
 
     // ---- Height pages (TerrainPages.h; design page-streaming D-c) ----
 
@@ -840,15 +1015,15 @@ public:
     /// valid until the next height-page Update: its pages when it is tiled (unsampled while they have no
     /// source), its heightfield when it is one map; an invalid query when it has no height data yet.
     SurfaceHeightQuery SurfaceQuery(const Components::Terrain& terrain, const Components::WorldTransform& transform);
-    /// The height range of the planar `terrain` in meters above its base, the unit of every height rule: [0, HeightScale]
-    /// widened to its resident heights. Before its tiles exist, a Flat terrain under `generatedNoise`
-    /// (ResolveGeneratedNoiseRelief) reports the noise stack's RealizedTop.
+    /// The height range of the planar `terrain` in meters above its origin, never narrower than its nominal band: a tiled
+    /// terrain's ComposedGroundNormalizedRange, a one-map terrain's heightfield range, or, before either exists, the
+    /// RealizedTop of a Flat terrain under `generatedNoise` (ResolveGeneratedNoiseRelief).
     TerrainHeightRangeMeters GetHeightRangeMeters(const Components::Terrain& terrain,
                                                   std::optional<GeneratedNoiseRelief> generatedNoise) const;
     /// Fetches the finest CPU height page under `worldPoint` of the paged terrain `terrain` describes
     /// now, on the main thread (TerrainPages::FetchFinestPage): a pick reads the finest height
     /// where it lands, wherever the cameras are. Returns whether that page is then on the CPU.
-    bool FetchFinestHeightPage(const Components::Terrain& terrain, const Mathematics::Vector3& worldPoint);
+    bool FetchFinestHeightPage(const Components::Terrain& terrain, const Mathematics::WorldPosition& worldPoint);
     /// The level-0 pages of the CPU windows of the paged terrain `terrain` describes
     /// (TerrainPages::CpuWindowPages): the pages its colliders stand on. Empty when it is not
     /// paged.
@@ -882,7 +1057,7 @@ public:
 
     // The base a tiled terrain's tiles start from, for a terrain authored with `source`
     // and the heightmap asset `heightmapGuid` (read for HeightmapAsset only). The
-    // heightmap comes from the decode cache above. Main-thread only, like the cache.
+    // heightmap comes from the decode cache above. One caller at a time, like ResolveHeightmapAsset.
     TiledTerrainBase ResolveTiledTerrainBase(Components::TerrainBaseSource source,
                                              const GUID& heightmapGuid);
 
@@ -901,7 +1076,7 @@ public:
 
     // The config for the tiled terrain of `terrain`: size, height scale, samples per meter, streaming radius,
     // patch grid, LOD range and base. A Flat base takes `generatedNoise` as its relief. `terrainName` labels
-    // the base's warnings. Main thread only.
+    // the base's warnings. One caller at a time, like ResolveHeightmapAsset.
     TiledTerrainConfig BuildTiledTerrainConfig(const Components::Terrain& terrain, std::string_view terrainName,
                                                std::optional<GeneratedNoiseRelief> generatedNoise);
 
@@ -927,9 +1102,8 @@ public:
                                                std::optional<GeneratedNoiseRelief> generatedNoise);
 
     // Asset-reload lane (design §9.1/§9.2). The invalidator handlers only
-    // ENQUEUE here — they can fire on the file-watcher thread.
-    // TerrainModifierSystem drains on the main thread at Update start and
-    // evicts the decoded caches there.
+    // ENQUEUE here — they can fire on the file-watcher thread. TerrainModifierSystem
+    // drains the queue and evicts the decoded caches in its update, ordered with the main thread by the wave join.
     void EnqueueAssetInvalidation(const GUID& guid);
     std::vector<GUID> TakePendingAssetInvalidations();
 
@@ -937,11 +1111,21 @@ public:
     //
     // Brush-authored sculpt/paint payloads keyed by the zone component's
     // payload GUID. The bake resolves payloads here; the brush writes here.
-    // Main-thread only, like the heightmap cache — the modifier/extraction/tool
-    // paths that touch it run sequentially.
+    // One caller at a time (CallerScope), like the heightmap cache: the editor's brush, stroke undo, saver,
+    // scene document and debug commands call it on the home thread outside the ECS update, and the modifier bake
+    // calls it inside that update in its scope (on the main thread or a pool worker).
+    // A payload pointer or reference that a call returns is valid until the next call that adds or removes a payload.
 
-    // Fetch an already-resident payload (no asset load). Null when absent.
-    TerrainZonePayload* GetZonePayload(const GUID& guid);
+    // Fetch an already-resident payload (no asset load). Null when absent. Only the store's calls change it.
+    const TerrainZonePayload* GetZonePayload(const GUID& guid) const;
+
+    // A writer for the texels of a resident payload; empty when the GUID isn't resident. A shared table is
+    // first replaced by one that inherits its chunks, so every other holder keeps its texels. Valid until the
+    // next store call. Record the written rect with NotifyZonePayloadEdited.
+    std::optional<ZoneTexelWriter> EditZoneTexels(const GUID& guid);
+
+    // The saver wrote the payload: the editor stops asking to save it.
+    void MarkZonePayloadSaved(const GUID& guid);
 
     // Any resident payload with unsaved brush edits. Brush strokes never touch
     // ECS state, so the editor's dirty prompts must ask here — the scene
@@ -956,62 +1140,88 @@ public:
     // .tzone files. Bumps the edit epoch so the modifier gate re-bakes.
     void ClearZonePayloads();
 
-    // Resolve a payload: return the resident one, or decode it from its .tzone
-    // asset on a miss. Null when the GUID can't be resolved/decoded.
+    // Resolve a payload: return the resident one, or decode it from its .tzone asset on a miss.
+    // A decoded payload is a whole replacement. Null when the GUID can't be resolved/decoded.
     const TerrainZonePayload* ResolveZonePayload(const GUID& guid);
 
-    // Create (or reset) a resident payload for a new zone. Bumps the edit epoch
-    // so the modifier gate wakes and bakes the fresh zone.
-    TerrainZonePayload& EnsureZonePayload(const GUID& guid, ZonePayloadFormat format,
+    // Create (or reset) a resident payload for a new zone: a whole replacement with a new zeroed table.
+    const TerrainZonePayload& EnsureZonePayload(const GUID& guid, ZonePayloadFormat format,
                                           uint32 width, uint32 height);
 
-    // Record a brush write: bump DataVersion, accumulate the dirty texel rect,
-    // bump the global edit epoch (a payload write changes no ECS state, so the
-    // modifier gate has nothing else to wake on), and flag NeedsSave. Max
-    // bounds are exclusive. No-op when the GUID isn't resident.
+    // Record a brush write: the payload takes the next edit epoch as its version, logs the texel rect
+    // under it (max bounds exclusive, clamped to the payload) and flags NeedsSave. A payload write
+    // changes no ECS state, so the modifier gate wakes on the epoch. No-op when the GUID isn't resident.
     void NotifyZonePayloadEdited(const GUID& guid, int32 minX, int32 minZ, int32 maxX, int32 maxZ);
 
-    // Clear a payload's accumulated dirty rect after the bake consumed it.
-    void ClearZonePayloadDirty(const GUID& guid);
+    /// What a reader repairs: the payload's texels to repair and its size, or the whole footprint.
+    struct ZonePayloadRepair
+    {
+        bool Whole = false;
+        DirtyRegionLog::Region Texels; // max exclusive
+        uint32 Width = 0;
+        uint32 Height = 0;
+    };
+    /// The texels a reader that read the payload `guid` at `version` must repair: the union of the changes
+    /// since (the whole payload after a whole replacement; empty when none). Whole when the payload is absent.
+    /// The home thread, or the thread of the open CallerScope (CheckOneCaller).
+    ZonePayloadRepair ZonePayloadRepairSince(const GUID& guid, uint64 version) const;
 
     // Drop a resident payload. Returns true when one existed (a re-bake is
     // warranted); bumps the edit epoch so the gate re-reads.
     bool EvictZonePayload(const GUID& guid);
 
-    // Monotonic epoch bumped on any zone-payload edit/create/evict/restore.
-    // TerrainModifierSystem's change gate compares it to detect brush strokes.
-    uint64 GetZonePayloadEditEpoch() const { return m_ZonePayloadEditEpoch; }
+    /// Monotonic epoch, moved by every change of the store. Each payload change takes the moved value
+    /// as the payload's version. TerrainModifierSystem's change gate compares it to detect brush strokes.
+    /// The home thread, or the thread of the open CallerScope (CheckOneCaller).
+    uint64 GetZonePayloadEditEpoch() const
+    {
+        CheckOneCaller("GetZonePayloadEditEpoch");
+        return m_ZonePayloadEditEpoch;
+    }
 
-    // Replace a resident payload wholesale (undo/redo restore path). Bumps
-    // DataVersion + the edit epoch but records NO dirty rect, so the next bake
-    // re-applies the full zone footprint (a stroke undo reverts the whole zone).
+    // Replace a resident payload whole (undo, redo, regrow, save re-key): a new version that logs the
+    // whole payload, so the next bake repairs the whole zone footprint.
     void SetZonePayload(const GUID& guid, TerrainZonePayload payload);
 
-    // Test seam: inject a resident payload directly (no AssetManager).
+    // Test seam: inject a resident payload directly (no AssetManager), as a whole replacement.
     void SeedZonePayloadForTests(const GUID& guid, TerrainZonePayload payload);
+
+    // Test seam: stands in for the asset registry in ResolveZonePayload. While set, a payload that is
+    // not in the store comes from `source`, which returns false while the registry does not hold it.
+    void SetZonePayloadSourceForTests(std::function<bool(const GUID&, TerrainZonePayload&)> source);
 
     // Play-mode snapshot/restore (design §7/§10): zone payloads mutated during
     // Play restore on Play-exit by default. Snapshot deep-copies the whole
-    // store on Play-enter; restore swaps it back and bumps the edit epoch so
-    // the next bake reflects the reverted payloads.
+    // store on Play-enter; restore swaps it back as a whole replacement of every payload.
     void SnapshotZonePayloadsForPlay();
     void RestoreZonePayloadsFromPlaySnapshot();
 
-    // ---- Thread safety guards ----
-    // The modifier and extraction systems both mutate terrain data (heightfields,
-    // quadtrees, splatmaps) and MUST NOT run concurrently. Today they run
-    // sequentially via system dependencies (Modifiers → Extraction). These guards
-    // assert that invariant at runtime so a future parallelization mistake is
-    // caught immediately.
-    //
-    // Future async support: to allow concurrent modifier + extraction, adopt a
-    // staging pattern — the modifier writes to a staging heightfield, and
-    // extraction atomically swaps the staging data into the live slot. This
-    // eliminates shared mutable state entirely. See the design doc's caching
-    // strategy (Section 3) for the conceptual foundation.
-    void BeginModifierAccess()  { assert(!m_ModifierAccessActive.exchange(true)); }
-    void EndModifierAccess()    { m_ModifierAccessActive.store(false); }
-    void AssertNoModifierAccess() const { assert(!m_ModifierAccessActive.load()); }
+    // ---- One caller of the heightmap cache and the zone store ----
+    /// One caller at a time uses the heightmap cache and the zone store: the thread of the open CallerScope, else
+    /// the home thread (the thread that made the service). Where GE_DEBUG_INSTRUMENTATION is 1, any other caller
+    /// aborts and names both callers; elsewhere CallerScope is empty.
+#if GE_DEBUG_INSTRUMENTATION
+    class CallerScope
+    {
+    public:
+        // Does nothing when `service` is null. `caller` must outlive the scope.
+        CallerScope(TerrainService* service, const char* caller);
+        ~CallerScope();
+        CallerScope(const CallerScope&) = delete;
+        CallerScope& operator=(const CallerScope&) = delete;
+
+    private:
+        TerrainService* m_Service;
+    };
+#else
+    class CallerScope
+    {
+    public:
+        CallerScope(TerrainService*, const char*) {}
+        CallerScope(const CallerScope&) = delete;
+        CallerScope& operator=(const CallerScope&) = delete;
+    };
+#endif
 
     // ---- Interactive modifier-drag signal ----
     // Set by the editor while an interactive edit is in progress.
@@ -1057,7 +1267,7 @@ public:
 private:
     // UpdateHeightPages adds the planets' height page changes to the render dirty union.
     friend void UpdateHeightPages(TerrainService& service, TerrainRenderFeature& terrainFeature,
-                                  TerrainPageFeature& pages, uint64 frameIndex, float32 deltaSeconds,
+                                  TerrainPageFeature& pages, uint64 frameIndex, float32 deltaSeconds, bool teleport,
                                   uint32 framesInFlight);
 
     /// Adds the planet's height page changes (TerrainPages::PlanetDirtyRegions) to the render
@@ -1070,7 +1280,17 @@ private:
     // service standalone and the lane stays inactive there.
     void InstallAssetReloadInvalidators();
 
-    std::atomic<bool> m_ModifierAccessActive{false};
+#if GE_DEBUG_INSTRUMENTATION
+    // Aborts unless the calling thread is the caller now (CallerScope); `function` names the call.
+    void CheckOneCaller(const char* function) const;
+
+    const std::thread::id m_HomeThread = std::this_thread::get_id();
+    // The open CallerScope's name and thread; null while the home thread is the caller.
+    std::atomic<const char*> m_ScopeCaller{nullptr};
+    std::atomic<std::thread::id> m_ScopeThread{};
+#else
+    void CheckOneCaller(const char*) const {}
+#endif
 
     // One bit per InteractiveEditSource, held for the duration of that source's
     // gesture (see SetInteractiveModifierEdit). Single-threaded main-thread state
@@ -1084,12 +1304,16 @@ private:
         // Null when the decode failed: a negative cache entry, so a failing
         // source is not re-decoded every bake (until its eviction).
         std::shared_ptr<const Terrain::HeightfieldData> Heightfield;
+        // Heightfield's lowest and highest finite sample; {0, 0} when it is null or has no finite sample.
+        TerrainHeightRange NormalizedSampleRange;
+        // Built from Heightfield at the first ResolveHeightmapMips; null until then.
+        std::shared_ptr<const PageStreaming::HeightmapMipChain> Mips;
         uint64 ContentVersion = 0;
         std::string DecodeError; // why Heightfield is null; empty when it decoded
     };
-    std::unordered_map<GUID, DecodedHeightmapEntry> m_HeightmapCache;
+    FlatMap<GUID, DecodedHeightmapEntry> m_HeightmapCache;
     // Content versions survive eviction (see GetHeightmapContentVersion).
-    std::unordered_map<GUID, uint64> m_HeightmapVersions;
+    FlatMap<GUID, uint64> m_HeightmapVersions;
 
     std::mutex m_PendingAssetInvalidationsMutex;
     std::vector<GUID> m_PendingAssetInvalidations;
@@ -1098,9 +1322,10 @@ private:
     AssetReloadInvalidator m_ZonePayloadReloadInvalidator;
 
     // Zone payload store (see the public zone API above).
-    std::unordered_map<GUID, TerrainZonePayload> m_ZonePayloads;
+    FlatMap<GUID, TerrainZonePayload> m_ZonePayloads;
+    std::function<bool(const GUID&, TerrainZonePayload&)> m_ZonePayloadSourceForTests;
     uint64 m_ZonePayloadEditEpoch = 0;
-    std::unordered_map<GUID, TerrainZonePayload> m_ZonePayloadPlaySnapshot;
+    FlatMap<GUID, TerrainZonePayload> m_ZonePayloadPlaySnapshot;
     bool m_HasZonePayloadPlaySnapshot = false;
 
     struct Slot
@@ -1129,15 +1354,16 @@ private:
 
     // The layer of planet `planet` for the pyramid `levels`; a layer made for another pyramid is
     // replaced. `derived` is false when the layer is new.
-    PlanetPageOverlay& PlanetLayerFor(uint32 planet, std::span<const PageStreaming::PageStoreLevel> levels,
-                                      bool& derived);
-    // A new version of `overlay` that changed `rects`, as the pages of planet `planet` read it.
-    void RecordPlanetLayerChange(uint32 planet, PlanetPageOverlay& overlay, bool derived,
+    PlanetPageOverlay& PlanetLayerFor(ECS::EntityHandle planet,
+                                      std::span<const PageStreaming::PageStoreLevel> levels, bool& derived);
+    // A new version of `overlay` that changed `rects`, as the pages of planet `planet` read it. A change that
+    // is not `derived` (a layer made, loaded or removed) records every sample of the layers since version 0.
+    void RecordPlanetLayerChange(ECS::EntityHandle planet, PlanetPageOverlay& overlay, bool derived,
                                  std::span<const PageStreaming::PageFaceRect> rects);
     // RecordPlanetLayerChange for a change of the sculpt layer: the sculpt then needs a save.
-    void RecordPlanetSculptChange(uint32 planet, PlanetPageOverlay& overlay, bool derived,
+    void RecordPlanetSculptChange(ECS::EntityHandle planet, PlanetPageOverlay& overlay, bool derived,
                                   std::span<const PageStreaming::PageFaceRect> rects);
-    FlatMap<uint32, PlanetPageOverlay> m_PlanetPageOverlays; // by terrain entity id
+    FlatMap<ECS::EntityHandle, PlanetPageOverlay> m_PlanetPageOverlays; // by terrain entity
     std::vector<PageStreaming::PageFaceRect> m_PlanetLayerRects; // reused by the planet layer writes
     uint64 m_PlanetPageOverlayVersion = 0;                   // the last version given, from 1
 
@@ -1202,6 +1428,11 @@ void FillHeightfieldBaseRegion(Terrain::HeightfieldData& heightfield,
 // move the range.
 void WidenToNominalHeightBand(float32& minH, float32& maxH, float32 bandTop);
 
+/// The normalized height range of the tiles of `tiled` with LodState Full, not widened to the nominal band;
+/// a world height is SurfaceHeightQuery::OriginY() plus the normalized height times HeightScale().
+/// False, with the outputs unchanged, while no Full tile holds a range. One caller at a time, ordered by the frame.
+bool FullTileHeightRange(const TiledTerrainData& tiled, float32& outMinH, float32& outMaxH);
+
 // The stack a Generated noise `relief` gives `terrain`: the preset's gain at the terrain's longer side's
 // size, with the relief's Weight as the stack's Amplitude.
 Terrain::TerrainNoiseStack GeneratedNoiseStackOf(const Components::Terrain& terrain, const GeneratedNoiseRelief& relief);
@@ -1210,14 +1441,20 @@ Terrain::TerrainNoiseStack GeneratedNoiseStackOf(const Components::Terrain& terr
 // Generated noise base, kNominalHeightBandTop for the other bases.
 float32 NominalHeightBandTop(const TiledTerrainConfig& config);
 
+// The normalized height range a tiled terrain always holds, whatever is resident: the nominal band
+// [0, NominalHeightBandTop], joined with a heightmap base's samples (TiledTerrainBase::NormalizedHeightmapRange).
+TerrainHeightRange BaseNormalizedHeightRange(const TiledTerrainConfig& config);
+
 /// Fills samples [minX, maxX] x [minZ, maxZ] (inclusive, clamped) of `field`, a grid over the world rect
 /// (fieldOriginX, fieldOriginZ) + (fieldSizeX, fieldSizeZ), from `config.Base` of the terrain whose corner is
-/// (terrainOriginX, terrainOriginZ). A value depends only on its world position, so tiles agree on their edges.
+/// (terrainOriginX, terrainOriginZ). The corner and the field are in the terrain's bake frame, whose anchor in 32 bits
+/// is (noiseAnchorX, noiseAnchorZ): a noise base reads anchor + frame position. A value depends only on its position,
+/// so tiles agree on their edges.
 /// @param minResolvedCellMeters In meters. A noise octave whose cell is shorter is replaced by its
 ///        mean (Terrain::SampleWorldSpaceNoise); a Function base takes it as its minResolvedWavelength.
 ///        0 for a tile; twice the sample spacing for a coarse field. A heightmap base ignores it.
 void FillTiledBaseRegion(Terrain::HeightfieldData& field, const TiledTerrainConfig& config,
-                         float32 terrainOriginX, float32 terrainOriginZ,
+                         float32 terrainOriginX, float32 terrainOriginZ, float32 noiseAnchorX, float32 noiseAnchorZ,
                          float32 fieldOriginX, float32 fieldOriginZ,
                          float32 fieldSizeX, float32 fieldSizeZ,
                          int32 minX, int32 minZ, int32 maxX, int32 maxZ, float32 minResolvedCellMeters);
@@ -1239,17 +1476,9 @@ FunctionBaseRowFill FillFunctionBaseRow(const RevocableTerrainHeightFunction& fu
                                         float32 minResolvedWavelength, float32 heightBand,
                                         std::span<float32> outNormalized);
 
-// Reset a splatmap to the unbaked state: sized to the heightfield, RGBA8, all zero.
-// Surface rules composite the material placement on top (ApplySplatModifiers).
-//
-// ZERO IS THE ONLY CORRECT BASE, for two independent reasons. CompositeSplatTexel
-// with Replace off adds a row's weight then renormalizes the texel (with Replace on it
-// reads an all-zero texel as the first material at 255), so a channel-0-full base would
-// pin channel 0 at 1.0 in the accumulator and cap any row targeting another channel
-// at 50%. And an all-zero texel is not "no data" — the surface resolves it to
-// channel 0 (cbt_surface.glsl's wSum guard, normalizeLayerWeights in the grass
-// shaders), so "unbaked reads as the first material" is the shipped convention and
-// a texel no rule claims already renders correctly.
+// Resets a splatmap to the unbaked state: sized to the heightfield, RGBA8, all zero. Zero is the only correct
+// base: a row adds its weight, so a full channel 0 would cap other rows at 50%, and the surface reads an all-zero
+// texel as channel 0 (the wSum guard of cbt_surface.glsl). ApplySplatModifiers composites the rules onto it.
 void ResetSplatmap(const Terrain::HeightfieldData& heightfield,
                    std::vector<uint8>& outSplatmap,
                    uint32& outWidth, uint32& outHeight);

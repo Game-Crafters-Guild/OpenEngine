@@ -1,7 +1,5 @@
 #include "Ocean/OceanSettingsAsset.h"
 
-#include "AssetCore/SharedFileRead.h"
-
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -116,14 +114,8 @@ bool OceanSettingsAsset::SaveJson(const std::filesystem::path& path, std::string
     return static_cast<bool>(stream);
 }
 
-bool OceanSettingsAsset::LoadJson(const std::filesystem::path& path, std::string* error)
+bool OceanSettingsAsset::ParseJson(std::string_view text, std::string* error)
 {
-    String text;
-    if (!ReadFileTextShared(path, text))
-    {
-        SetOceanSettingsError(error, "failed to open ocean settings asset");
-        return false;
-    }
     nlohmann::json data = nlohmann::json::parse(text, nullptr, false);
     if (data.is_discarded())
     {

@@ -40,7 +40,7 @@ void OceanInputDrawRegistry::Sort(std::span<OceanInputDrawPacket> packets)
                      [](const OceanInputDrawPacket& a, const OceanInputDrawPacket& b) {
                          if (a.Priority != b.Priority)
                              return a.Priority < b.Priority;
-                         return a.EntityId < b.EntityId;
+                         return a.Entity < b.Entity;
                      });
 }
 
@@ -58,6 +58,22 @@ float32 OceanInputDrawRegistry::ApplyBlend(float32 current, float32 value,
     case OceanInputBlendMode::Replace: break;
     }
     return current + (combined - current) * w;
+}
+
+float32 OceanInputDrawRegistry::ApplyBlendRate(float32 current, float32 value,
+                                               float32 weight, OceanInputBlendMode blend)
+{
+    const float32 clampedWeight = Math::Clamp01(weight);
+    float32 combinedRate = 0.0f;
+    switch (blend)
+    {
+    case OceanInputBlendMode::Additive: combinedRate = 1.0f; break;
+    case OceanInputBlendMode::Multiply: combinedRate = value; break;
+    case OceanInputBlendMode::Minimum: combinedRate = value < current ? 0.0f : 1.0f; break;
+    case OceanInputBlendMode::Maximum: combinedRate = current < value ? 0.0f : 1.0f; break;
+    case OceanInputBlendMode::Replace: break;
+    }
+    return 1.0f + (combinedRate - 1.0f) * clampedWeight;
 }
 
 void OceanNativeInputDrawSource::CollectOceanInputDraws(

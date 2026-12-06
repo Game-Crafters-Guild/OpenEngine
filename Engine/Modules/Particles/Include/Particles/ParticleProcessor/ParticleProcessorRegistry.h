@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ECS/Reflection.h"
+#include "Mathematics/WorldPosition.h"
 #include "Particles/ParticleChannels.h"
 #include "Particles/ParticleValue.h"
 #include "Types/Types.h"
@@ -155,9 +156,12 @@ class ParticleScratch
 };
 
 /// The emitter a batch belongs to, as the runtime resolved it for this tick. Particles live in
-/// simulation space: world space, or emitter-local space when the emitter simulates locally.
+/// simulation space: world space, or emitter-local space when the emitter simulates locally. A
+/// world-space point of this frame is relative to SimulationOrigin, not to the world's origin.
 struct ParticleEmitterFrame
 {
+    /// The exact world position that the world-space points of this frame are relative to.
+    Mathematics::WorldPosition SimulationOrigin{};
     Mathematics::Vector3 Origin{};
     Mathematics::Vector3 Velocity{};
     /// Columns of the emitter's world transform (linear part) and its inverse.

@@ -43,6 +43,16 @@ UIElement* FindElementById(StringId id, uint64_t* outOwnerEntityId)
     return g_Host ? g_Host->FindElementById(id, outOwnerEntityId) : nullptr;
 }
 
+UIElement* FindPointerTargetAt(Mathematics::Vector2 position)
+{
+    UIManager* ui = GetUIManager();
+    if (!ui)
+        return nullptr;
+    // The host's root fills the window and belongs to no document: open screen finds nothing.
+    UIElement* target = ui->FindPointerTargetAt(position.x, position.y);
+    return target == ui->GetRootElement() ? nullptr : target;
+}
+
 uint64_t GetBindGeneration()
 {
     return g_Host ? g_Host->GetBindGeneration() : 0;

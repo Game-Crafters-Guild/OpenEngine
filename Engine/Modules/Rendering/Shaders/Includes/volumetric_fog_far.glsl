@@ -33,7 +33,7 @@ vec4 FogExtendBeyondGrid(vec4 gridFog, vec2 uv, float sceneDistance)
     const float kFarRange = 40000.0; // cap for sky / degenerate far depths
     // Feather width of the fog->sky join (VolumetricFogEffect.SkyFade); min keeps
     // the smoothstep well-formed so 0 reads as a near-hard horizon edge.
-    float skyFadeBand = max(GE_VOLUMETRIC_FOG.uLocalVolumeParams.z, 0.02);
+    float skyFadeBand = max(GE_VOLUMETRIC_FOG.uFogExtraParams.z, 0.02);
 
     float maxDist = GE_VOLUMETRIC_FOG.uVolumeParams.x;
     float farEnd = min(sceneDistance, maxDist + kFarRange);
@@ -66,13 +66,10 @@ vec4 FogExtendBeyondGrid(vec4 gridFog, vec2 uv, float sceneDistance)
     vec3 ambient;
     if (GE_VOLUMETRIC_FOG.uDensityParams.w > 0.5)
     {
-        // GE_TAP_LOD0: WGSL's uniformity analysis cannot prove this branch
-        // uniform (naga routes the UBO read through a private) and allows
-        // implicit-derivative sampling only in uniform flow, so the compat arm
-        // needs the explicit level. The irradiance cube is mip-less, so level 0
-        // is the same fetch either way.
-        vec3 skyIrr = GE_VOLUMETRIC_FOG_IRRADIANCE_TAP(GE_VOLUMETRIC_FOG_IRRADIANCE, vec3(0.0, 1.0, 0.0)).rgb;
-        vec3 groundIrr = GE_VOLUMETRIC_FOG_IRRADIANCE_TAP(GE_VOLUMETRIC_FOG_IRRADIANCE, vec3(0.0, -1.0, 0.0)).rgb;
+        // GE_TAP_LOD0: WGSL cannot prove this branch uniform, so the compat arm takes the explicit level 0 of
+        // the mip-less cube. The cube is on world axes: its sky and ground lie along the bake eye's up.
+        vec3 skyIrr = GE_VOLUMETRIC_FOG_IRRADIANCE_TAP(GE_VOLUMETRIC_FOG_IRRADIANCE, GE_VOLUMETRIC_FOG.uIblUp.xyz).rgb;
+        vec3 groundIrr = GE_VOLUMETRIC_FOG_IRRADIANCE_TAP(GE_VOLUMETRIC_FOG_IRRADIANCE, -GE_VOLUMETRIC_FOG.uIblUp.xyz).rgb;
         ambient = mix(groundIrr, skyIrr, clamp(0.5 * (ya + yb) / H, 0.0, 1.0)) * GE_VOLUMETRIC_FOG.uAmbientColor.rgb;
     }
     else

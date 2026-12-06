@@ -19,11 +19,16 @@
 #include <vector>
 
 #include "AssetCore/AssetEvents.h"
+#include "Assets/AssetManager.h"
 #include "AssetCore/AssetTypes.h"
 #include "Assets/MaterialAsset.h"
 #include "Assets/ModelAsset.h"
+#include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/Material.h"
+#include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/MaterialSsboLayout.h"
+#include "Engine/Rendering/MaterialVertexAnimation.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/RenderServices.h"
@@ -34,9 +39,11 @@
 #include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
+#include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Vector3.h"
 #include "Engine/Rendering/ShaderCompilationCache.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
 #include "Rendering/Materials/MaterialBuildService.h"
@@ -53,6 +60,8 @@ using namespace GameEngine::Rendering;
 #include "EngineLogCapture.h"
 #include "TestDeviceHelper.h"
 #include "StagedTestPaths.h"
+#include "TestTempDir.h"
+#include "Rendering/Materials/LegacyMaterialLanes.h"
 
 class MaterialBridgeIntegrationTest : public ::testing::Test
 {
@@ -471,22 +480,8 @@ TEST_F(MaterialPipelineCompilationTest, BlendMode_CompilesShaders)
         << "Blend mode disables depth writes";
 }
 
-// Async base-shader registration (feat/async-material-registration).
-//
-// The model/scene-load path drives RegisterAndPrewarmMaterial, which requests
-// BaseCompileMode::Async so a cold load's base-shader compiles run off the main
-// thread; the material is skipped by the draw stream (dark) until its pipeline
-// publishes on a later BeginFrame, then swaps in automatically.
-//
-// The real off-thread invalid->valid transition needs a live JobSystem, which
-// this headless target cannot stand up (EngineCore::Initialize has a documented
-// slow teardown here — see RenderPipelineDeclareTests). It is runtime-verified in
-// the editor instead (the compile pill counts base compiles; frames keep pumping;
-// the scene resolves once compiles publish). What this test locks down is the
-// determinism seam that keeps the rest of the suite green: when the engine/job
-// system is NOT up, CanSubmitAsyncBaseCompile() is false, so an Async request
-// falls back to the inline synchronous compile — the material is never left dark
-// in a headless/test context — and FlushAsyncMaterialCompiles() is a safe seam.
+// With the engine down, CanSubmitAsyncBaseCompile() is false: an Async request compiles inline, so the
+// material never stays dark in a headless test, and FlushAsyncMaterialCompiles() is safe with nothing queued.
 TEST_F(MaterialPipelineCompilationTest, AsyncRequest_FallsBackToSyncWhenEngineDown_AndFlushIsUsable)
 {
     // Flush with nothing outstanding must be a safe no-op (no engine, no submits).
@@ -2878,7 +2873,7 @@ TEST_F(MaterialPipelineCompilationTest, PublishGate_VariantMissEnqueuesAsync_Dra
     // Miss -> enqueue + skip. The variant is NOT compiled inline.
     const auto key = variants.EnqueueColorVariantCompileForTesting(
         *mat, vf, PrimitiveTopology::TriangleList, passKw, /*sampleCount=*/1u,
-        FrontFace::CounterClockwise);
+        FrontFace::CounterClockwise, ColorDepthTest::Material);
     EXPECT_FALSE(variants.HasColorVariantForTesting(key))
         << "a missed variant must not be compiled inline on the record path";
     EXPECT_EQ(variants.PendingVariantCompileCount(), 1u);
@@ -2889,7 +2884,7 @@ TEST_F(MaterialPipelineCompilationTest, PublishGate_VariantMissEnqueuesAsync_Dra
     // Re-request the same key -> deduped (still one pending, still not compiled).
     variants.EnqueueColorVariantCompileForTesting(
         *mat, vf, PrimitiveTopology::TriangleList, passKw, 1u,
-        FrontFace::CounterClockwise);
+        FrontFace::CounterClockwise, ColorDepthTest::Material);
     EXPECT_EQ(variants.PendingVariantCompileCount(), 1u)
         << "an in-flight variant compile must not be requested twice";
 
@@ -2912,6 +2907,211 @@ TEST_F(MaterialPipelineCompilationTest, PublishGate_VariantMissEnqueuesAsync_Dra
     EXPECT_TRUE(variants.HasColorVariantForTesting(key))
         << "the serial apply must warm the variant cache so the draw self-heals";
     EXPECT_FALSE(variants.HasPipelineBuildsInFlight(*mat)) << "the publish ends the in-flight window";
+}
+
+namespace
+{
+// The sky light's twins: a sphere's views draw their IBL colour passes with SkyLightSphere or without it.
+constexpr PipelineVariantCache::TwinRule kSkyLightTwinRule{MaterialKeyword::SkyLightSphere, MaterialKeyword::IBL,
+                                                           MaterialKeyword::SkyLightFlatHeight};
+constexpr MaterialKeyword kTwinPass =
+    MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows | MaterialKeyword::IBL;
+
+PipelineVariantCache::InstancedVariantKey WithSkyLightSphere(PipelineVariantCache::InstancedVariantKey key)
+{
+    key.PassKeywords |= MaterialKeyword::SkyLightSphere;
+    return key;
+}
+} // namespace
+
+// A variant built while no twin rule held (a flat scene before a planet scene, the frames before the sky light's
+// table lands) gets its twin at the first serial frame begin under the rule, with no draw. A flat planet's key and
+// a key without IBL get none.
+TEST_F(MaterialPipelineCompilationTest, TwinsOfVariantsBuiltBeforeATwinRuleCompileWhenTheRuleIsSet)
+{
+    MaterialDocument doc{};
+    doc.materialName = "TwinRulePBR";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    Material* mat = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    auto& variants = m_rs->Materials().Variants();
+    const auto compile = [&variants, mat](MaterialKeyword pass)
+    {
+        constexpr VertexAttributeFlags vf = VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor;
+        return variants.EnqueueColorVariantCompileForTesting(*mat, vf, PrimitiveTopology::TriangleList, pass, 1u,
+                                                             FrontFace::CounterClockwise, ColorDepthTest::Material);
+    };
+    const auto plain = compile(kTwinPass);
+    const auto flat = compile(kTwinPass | MaterialKeyword::SkyLightFlatHeight);
+    const auto withoutIbl = compile(kTwinPass & ~MaterialKeyword::IBL);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    ASSERT_TRUE(variants.HasColorVariantForTesting(plain));
+    ASSERT_FALSE(variants.HasColorVariantForTesting(WithSkyLightSphere(plain))) << "a twin compiled with no rule";
+
+    variants.SetTwinRule(kSkyLightTwinRule);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    EXPECT_TRUE(variants.HasColorVariantForTesting(WithSkyLightSphere(plain)))
+        << "the twin of a variant built before the rule waits for a draw";
+    EXPECT_FALSE(variants.HasColorVariantForTesting(WithSkyLightSphere(flat))) << "a flat planet's key has a twin";
+    EXPECT_FALSE(variants.HasColorVariantForTesting(WithSkyLightSphere(withoutIbl))) << "a key without IBL has a twin";
+}
+
+// While a twin rule holds, a colour compile that a draw queued submits its twin with it, in the same serial
+// frame begin, so the frame a view switches compiles nothing.
+TEST_F(MaterialPipelineCompilationTest, ACompileQueuedUnderATwinRuleSubmitsItsTwinWithIt)
+{
+    MaterialDocument doc{};
+    doc.materialName = "TwinQueuePBR";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    Material* mat = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    auto& variants = m_rs->Materials().Variants();
+    variants.SetTwinRule(kSkyLightTwinRule);
+    variants.SubmitPendingVariantCompiles();
+    const auto plain = variants.EnqueueColorVariantCompileForTesting(
+        *mat, VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor, PrimitiveTopology::TriangleList,
+        kTwinPass, 1u, FrontFace::CounterClockwise, ColorDepthTest::Material);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    EXPECT_TRUE(variants.HasColorVariantForTesting(plain));
+    EXPECT_TRUE(variants.HasColorVariantForTesting(WithSkyLightSphere(plain)))
+        << "the twin of a queued compile waits for another frame";
+}
+
+// A twin rule set after a variant was built for a pass format builds the twin's pipeline for that format at the
+// serial frame begin, so the first frame a view switches finds the twin's pipeline warm.
+TEST_F(MaterialPipelineCompilationTest, ATwinRuleBuildsTheTwinsPipelineForEachPassFormatItsVariantWasBuiltFor)
+{
+    MaterialDocument doc{};
+    doc.materialName = "TwinFormatPBR";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    Material* mat = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    auto& variants = m_rs->Materials().Variants();
+    PipelineFormatKey fk{};
+    fk.ColorCount = 1;
+    fk.ColorFormats[0] = TextureFormat::R16G16B16A16_FLOAT;
+    fk.DepthFormat = TextureFormat::D32_FLOAT;
+    const VertexAttributeFlags vf = VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor;
+    variants.WarmColorVariant(*mat, vf, PrimitiveTopology::TriangleList, kTwinPass, FrontFace::CounterClockwise,
+                              ColorDepthTest::Material, fk);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    variants.PruneSettledConcreteWarmWaits();
+    const auto plain = variants.EnqueueColorVariantCompileForTesting(
+        *mat, vf, PrimitiveTopology::TriangleList, kTwinPass, fk.RasterizationSamples, FrontFace::CounterClockwise,
+        ColorDepthTest::Material);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(plain));
+    ASSERT_FALSE(variants.HasColorVariantForTesting(WithSkyLightSphere(plain))) << "a twin compiled with no rule";
+
+    variants.SetTwinRule(kSkyLightTwinRule);
+    for (int frame = 0; frame < 2; ++frame)
+    {
+        variants.SubmitPendingVariantCompiles();
+        variants.ApplyPendingVariantPublishes();
+        variants.PruneSettledConcreteWarmWaits();
+    }
+    ASSERT_TRUE(variants.HasColorVariantForTesting(WithSkyLightSphere(plain))) << "the rule compiled no twin";
+    const GraphicsPipelineId twin = variants.SnapshotColorVariantForTesting(WithSkyLightSphere(plain)).CurrentPipelineId;
+    ASSERT_TRUE(twin.IsValid());
+    EXPECT_TRUE(m_device->TryGetWarmGraphicsPipeline(twin, fk).IsValid())
+        << "the twin's pipeline is not built for the pass format its variant was built for";
+}
+
+// An Equal key and a Material key that differ in nothing else keep their own pass formats: the twin rule builds
+// each twin's pipeline only for the formats its own key was built for.
+TEST_F(MaterialPipelineCompilationTest, AnEqualKeyAndAMaterialKeyKeepTheirOwnPassFormatsForTheTwinRule)
+{
+    MaterialDocument doc{};
+    doc.materialName = "TwinDepthTestPBR";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    Material* mat = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    auto& variants = m_rs->Materials().Variants();
+    PipelineFormatKey materialFormats{};
+    materialFormats.ColorCount = 1;
+    materialFormats.ColorFormats[0] = TextureFormat::R16G16B16A16_FLOAT;
+    materialFormats.DepthFormat = TextureFormat::D32_FLOAT;
+    PipelineFormatKey equalFormats = materialFormats;
+    equalFormats.ColorFormats[0] = TextureFormat::RGBA8_UNORM;
+    const VertexAttributeFlags vf = VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor;
+    variants.WarmColorVariant(*mat, vf, PrimitiveTopology::TriangleList, kTwinPass, FrontFace::CounterClockwise,
+                              ColorDepthTest::Material, materialFormats);
+    variants.WarmColorVariant(*mat, vf, PrimitiveTopology::TriangleList, kTwinPass, FrontFace::CounterClockwise,
+                              ColorDepthTest::EqualToPrepass, equalFormats);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    variants.PruneSettledConcreteWarmWaits();
+    const auto plain = variants.EnqueueColorVariantCompileForTesting(
+        *mat, vf, PrimitiveTopology::TriangleList, kTwinPass, 1u, FrontFace::CounterClockwise, ColorDepthTest::Material);
+    const auto equal = variants.EnqueueColorVariantCompileForTesting(
+        *mat, vf, PrimitiveTopology::TriangleList, kTwinPass, 1u, FrontFace::CounterClockwise,
+        ColorDepthTest::EqualToPrepass);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(plain));
+    ASSERT_TRUE(variants.HasColorVariantForTesting(equal));
+
+    variants.SetTwinRule(kSkyLightTwinRule);
+    for (int frame = 0; frame < 2; ++frame)
+    {
+        variants.SubmitPendingVariantCompiles();
+        variants.ApplyPendingVariantPublishes();
+        variants.PruneSettledConcreteWarmWaits();
+    }
+    ASSERT_TRUE(variants.HasColorVariantForTesting(WithSkyLightSphere(plain)));
+    ASSERT_TRUE(variants.HasColorVariantForTesting(WithSkyLightSphere(equal)));
+    const GraphicsPipelineId plainTwin =
+        variants.SnapshotColorVariantForTesting(WithSkyLightSphere(plain)).CurrentPipelineId;
+    const GraphicsPipelineId equalTwin =
+        variants.SnapshotColorVariantForTesting(WithSkyLightSphere(equal)).CurrentPipelineId;
+    ASSERT_TRUE(plainTwin.IsValid());
+    ASSERT_TRUE(equalTwin.IsValid());
+    ASSERT_NE(plainTwin, equalTwin);
+    EXPECT_TRUE(m_device->TryGetWarmGraphicsPipeline(plainTwin, materialFormats).IsValid());
+    EXPECT_TRUE(m_device->TryGetWarmGraphicsPipeline(equalTwin, equalFormats).IsValid());
+    EXPECT_FALSE(m_device->TryGetWarmGraphicsPipeline(plainTwin, equalFormats).IsValid())
+        << "the Material twin was built for the Equal key's pass format";
+    EXPECT_FALSE(m_device->TryGetWarmGraphicsPipeline(equalTwin, materialFormats).IsValid())
+        << "the Equal twin was built for the Material key's pass format";
+}
+
+// A draw that asks for its colour variant's pipeline under a twin rule hands its pass format to the twin: the next
+// prune requests the twin's pipeline for that format.
+TEST_F(MaterialPipelineCompilationTest, ADrawsPipelineBuildUnderATwinRuleBuildsTheTwinsPipelineForItsPassFormat)
+{
+    MaterialDocument doc{};
+    doc.materialName = "TwinDrawPBR";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    Material* mat = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    auto& variants = m_rs->Materials().Variants();
+    PipelineFormatKey fk{};
+    fk.ColorCount = 1;
+    fk.ColorFormats[0] = TextureFormat::R16G16B16A16_FLOAT;
+    fk.DepthFormat = TextureFormat::D32_FLOAT;
+    variants.SetTwinRule(kSkyLightTwinRule);
+    variants.SubmitPendingVariantCompiles();
+    const auto plain = variants.EnqueueColorVariantCompileForTesting(
+        *mat, VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor, PrimitiveTopology::TriangleList,
+        kTwinPass, fk.RasterizationSamples, FrontFace::CounterClockwise, ColorDepthTest::Material);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    ASSERT_TRUE(variants.HasColorVariantForTesting(WithSkyLightSphere(plain)));
+    const GraphicsPipelineId twin = variants.SnapshotColorVariantForTesting(WithSkyLightSphere(plain)).CurrentPipelineId;
+    ASSERT_FALSE(m_device->TryGetWarmGraphicsPipeline(twin, fk).IsValid()) << "the twin's pipeline started warm";
+
+    HeldPipelineBuilds held(*m_device);
+    variants.RequestColorBuildForTesting(plain, fk);
+    variants.PruneSettledConcreteWarmWaits();
+    held.RunAll();
+    EXPECT_TRUE(m_device->TryGetWarmGraphicsPipeline(twin, fk).IsValid())
+        << "the draw's pass format did not reach the twin's pipeline";
 }
 
 // A draw that finds a backend pipeline cold records its material as waiting on
@@ -2998,7 +3198,7 @@ TEST_F(MaterialPipelineCompilationTest, SceneWarm_CompilesTheDrawsVariantAndRequ
     const VertexAttributeFlags vf = VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor;
     const MaterialKeyword passKw = MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows;
 
-    variants.WarmColorVariant(*mat, vf, PrimitiveTopology::TriangleList, passKw, FrontFace::CounterClockwise, fk);
+    variants.WarmColorVariant(*mat, vf, PrimitiveTopology::TriangleList, passKw, FrontFace::CounterClockwise, ColorDepthTest::Material, fk);
     EXPECT_EQ(variants.PendingVariantCompileCount(), 1u) << "the warm queues the variant's compile";
     EXPECT_TRUE(held.Jobs.empty()) << "no pipeline can build before its variant has compiled";
     variants.SubmitPendingVariantCompiles();
@@ -3006,7 +3206,7 @@ TEST_F(MaterialPipelineCompilationTest, SceneWarm_CompilesTheDrawsVariantAndRequ
 
     // The key the draw path looks the variant up by.
     const auto key = variants.EnqueueColorVariantCompileForTesting(
-        *mat, vf, PrimitiveTopology::TriangleList, passKw, fk.RasterizationSamples, FrontFace::CounterClockwise);
+        *mat, vf, PrimitiveTopology::TriangleList, passKw, fk.RasterizationSamples, FrontFace::CounterClockwise, ColorDepthTest::Material);
     ASSERT_TRUE(variants.HasColorVariantForTesting(key)) << "the warm compiled a different variant than the draw asks for";
     const GraphicsPipelineId id = variants.SnapshotColorVariantForTesting(key).CurrentPipelineId;
     ASSERT_TRUE(id.IsValid());
@@ -3015,6 +3215,63 @@ TEST_F(MaterialPipelineCompilationTest, SceneWarm_CompilesTheDrawsVariantAndRequ
     held.RunAll();
     EXPECT_TRUE(m_device->TryGetWarmGraphicsPipeline(id, fk).IsValid())
         << "the warmed pipeline is not the one the pass draws with";
+}
+
+// WarmPrepassVariant compiles the camera-prepass depth variant on a miss, requests its backend
+// pipeline for the warmed depth format at publish, and requests new format keys once published.
+TEST_F(MaterialPipelineCompilationTest, SceneWarm_CompilesThePrepassVariantAndRequestsItsPipelineForThePass)
+{
+    MaterialDocument doc{};
+    doc.materialName = "SceneWarmPrepassMask";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    doc.alphaMode = MaterialAlphaMode::Mask;
+    doc.doubleSided = true;
+    doc.properties["alphaCutoff"] = 0.5f;
+    Material* material = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(material, nullptr);
+
+    auto& variants = m_rs->Materials().Variants();
+    HeldPipelineBuilds held(*m_device);
+    const VertexAttributeFlags vertexFlags = VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor;
+    const MaterialKeyword prepassKeywords = kEntityDepthPassKeywords | MaterialKeyword::DepthOnlyFragment;
+
+    // A format key without a depth format warms nothing.
+    variants.WarmPrepassVariant(*material, vertexFlags, PrimitiveTopology::TriangleList, prepassKeywords,
+                                FrontFace::CounterClockwise, PipelineFormatKey{});
+    EXPECT_EQ(variants.PendingVariantCompileCount(), 0u);
+
+    PipelineFormatKey formats1x{};
+    formats1x.DepthFormat = TextureFormat::D32_FLOAT;
+    formats1x.RasterizationSamples = 1u;
+    variants.WarmPrepassVariant(*material, vertexFlags, PrimitiveTopology::TriangleList, prepassKeywords,
+                                FrontFace::CounterClockwise, formats1x);
+    EXPECT_EQ(variants.PendingVariantCompileCount(), 1u) << "the warm queues the prepass variant compile";
+    EXPECT_TRUE(held.Jobs.empty()) << "no concrete pipeline can build before its variant publishes";
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+
+    const PipelineVariantCache::VariantServeUnit* unit = variants.FindOrRequestPrepassVariant(
+        *material, vertexFlags, PrimitiveTopology::TriangleList, prepassKeywords, FrontFace::CounterClockwise);
+    ASSERT_NE(unit, nullptr) << "the warm compiled a different key than FindOrRequestPrepassVariant asks for";
+    ASSERT_TRUE(unit->PipelineId.IsValid());
+    ASSERT_EQ(held.Jobs.size(), 1u) << "the published prepass variant did not request its concrete pipeline build";
+    EXPECT_FALSE(m_device->TryGetWarmGraphicsPipeline(unit->PipelineId, formats1x).IsValid())
+        << "the concrete build ran on the calling thread";
+    held.RunAll();
+    EXPECT_TRUE(m_device->TryGetWarmGraphicsPipeline(unit->PipelineId, formats1x).IsValid())
+        << "the warmed prepass pipeline is not the one the prepass draws with";
+
+    // A second view with 4x MSAA reuses the published prepass variant and builds only the 4x concrete pipeline.
+    PipelineFormatKey formats4x = formats1x;
+    formats4x.RasterizationSamples = 4u;
+    held.Jobs.clear();
+    variants.WarmPrepassVariant(*material, vertexFlags, PrimitiveTopology::TriangleList, prepassKeywords,
+                                FrontFace::CounterClockwise, formats4x);
+    EXPECT_EQ(variants.PendingVariantCompileCount(), 0u) << "already-published prepass variant must not recompile";
+    ASSERT_EQ(held.Jobs.size(), 1u) << "already-published prepass variant did not request the 4x concrete build";
+    held.RunAll();
+    EXPECT_TRUE(m_device->TryGetWarmGraphicsPipeline(unit->PipelineId, formats4x).IsValid());
 }
 
 namespace
@@ -3052,7 +3309,7 @@ TEST_F(MaterialPipelineCompilationTest, ADrawVariantHoldsTheShaderVariantGateUnt
     fk.DepthFormat = TextureFormat::D32_FLOAT;
     const VertexAttributeFlags vf = VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor;
     const MaterialKeyword passKw = MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows;
-    variants.WarmColorVariant(*mat, vf, PrimitiveTopology::TriangleList, passKw, FrontFace::CounterClockwise, fk);
+    variants.WarmColorVariant(*mat, vf, PrimitiveTopology::TriangleList, passKw, FrontFace::CounterClockwise, ColorDepthTest::Material, fk);
     ASSERT_EQ(variants.PendingVariantCompileCount(), 1u);
     EXPECT_TRUE(VariantGateWaits(tracker)) << "a request that is not submitted does not hold";
 
@@ -3064,7 +3321,8 @@ TEST_F(MaterialPipelineCompilationTest, ADrawVariantHoldsTheShaderVariantGateUnt
 }
 
 // The scene's colour keys for a material: one head per mesh layout it draws on, and the crossfading
-// tail (LodCrossfade, which the world pass adds per tail segment) only on a mesh with an LOD chain.
+// tail (LodCrossfade, which the world pass adds per tail segment) only on a mesh with an LOD chain. A
+// Mask material after a readable prepass also warms the head that tests Equal; its tail does not.
 TEST_F(MaterialPipelineCompilationTest, SceneWarm_EnumeratesAHeadPerLayoutAndATailOnlyWithAnLodChain)
 {
     MaterialDocument doc{};
@@ -3083,10 +3341,54 @@ TEST_F(MaterialPipelineCompilationTest, SceneWarm_EnumeratesAHeadPerLayoutAndATa
     const VertexAttributeFlags tangent = VertexAttributeFlags::StandardMeshWithTangent;
     const MaterialKeyword head = world | MaterialKeyword::Instanced;
 
-    EXPECT_EQ(EnumerateSceneColorDrawKeys(*first, plain, 1u, world, ReliefDepthSource::PrepassReadable),
+    EXPECT_EQ(EnumerateSceneColorDrawKeys(*first, plain, false, world, ReliefDepthSource::PrepassReadable),
               (std::vector<SceneColorDrawKey>{{plain, head}}));
-    EXPECT_EQ(EnumerateSceneColorDrawKeys(*second, tangent, 2u, world, ReliefDepthSource::PrepassReadable),
-              (std::vector<SceneColorDrawKey>{{tangent, head}, {tangent, head | MaterialKeyword::LodCrossfade}}));
+    EXPECT_EQ(EnumerateSceneColorDrawKeys(*second, tangent, true, world, ReliefDepthSource::PrepassReadable),
+              (std::vector<SceneColorDrawKey>{{tangent, head, ColorDepthTest::Material},
+                                              {tangent, head, ColorDepthTest::EqualToPrepass},
+                                              {tangent, head | MaterialKeyword::LodCrossfade, ColorDepthTest::Material}}));
+}
+
+// A Mask head's colour variant that tests the prepass's coverage tests depth Equal and writes none; the
+// plain variant keeps the material's nearer-or-equal test and its depth write. Both run the same shader.
+TEST_F(MaterialPipelineCompilationTest, AMaskCoverageColorVariantTestsDepthEqualAndWritesNone)
+{
+    MaterialDocument doc{};
+    doc.materialName = "MaskCoveragePBR";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    doc.alphaMode = MaterialAlphaMode::Mask;
+    Material* mat = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    ASSERT_TRUE(mat->GetGraphicsPipelineId().IsValid());
+
+    auto& variants = m_rs->Materials().Variants();
+    const VertexAttributeFlags vf = VertexAttributeFlags::StandardMesh;
+    const MaterialKeyword passKw = MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows;
+    const auto plainKey = variants.EnqueueColorVariantCompileForTesting(
+        *mat, vf, PrimitiveTopology::TriangleList, passKw, 1u, FrontFace::CounterClockwise, ColorDepthTest::Material);
+    const auto coverageKey = variants.EnqueueColorVariantCompileForTesting(
+        *mat, vf, PrimitiveTopology::TriangleList, passKw, 1u, FrontFace::CounterClockwise,
+        ColorDepthTest::EqualToPrepass);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    ASSERT_TRUE(variants.HasColorVariantForTesting(plainKey));
+    ASSERT_TRUE(variants.HasColorVariantForTesting(coverageKey));
+
+    const auto* plain =
+        m_device->LookupGraphicsPipeline(variants.SnapshotColorVariantForTesting(plainKey).CurrentPipelineId);
+    const auto* coverage =
+        m_device->LookupGraphicsPipeline(variants.SnapshotColorVariantForTesting(coverageKey).CurrentPipelineId);
+    ASSERT_NE(plain, nullptr);
+    ASSERT_NE(coverage, nullptr);
+    EXPECT_EQ(plain->DepthStencil.depthCompareOp, ReverseZ::kNearerOrEqual);
+    EXPECT_TRUE(plain->DepthStencil.depthWriteEnable);
+    EXPECT_EQ(coverage->DepthStencil.depthCompareOp, CompareOp::Equal);
+    EXPECT_FALSE(coverage->DepthStencil.depthWriteEnable);
+    EXPECT_TRUE(coverage->DepthStencil.depthTestEnable);
+    ASSERT_TRUE(plain->PixelShader && coverage->PixelShader && plain->VertexShader && coverage->VertexShader);
+    EXPECT_EQ(*plain->PixelShader, *coverage->PixelShader);
+    EXPECT_EQ(*plain->VertexShader, *coverage->VertexShader);
 }
 
 // Depth mirror of the publish-gate success path: a depth-variant miss enqueues,
@@ -3167,7 +3469,7 @@ TEST_F(MaterialPipelineCompilationTest, PublishGate_VariantPublishNotifiesListen
     variants.EnqueueColorVariantCompileForTesting(
         *mat, vf, PrimitiveTopology::TriangleList,
         MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows,
-        /*sampleCount=*/1u, FrontFace::CounterClockwise);
+        /*sampleCount=*/1u, FrontFace::CounterClockwise, ColorDepthTest::Material);
     {
         std::lock_guard lock(publishedMutex);
         EXPECT_TRUE(published.empty()) << "enqueue alone must not publish";
@@ -3416,7 +3718,7 @@ TEST_F(MaterialPipelineCompilationTest, VariantRepublish_RewritesLiveEntryOnlyIn
     // First publication: compile + apply — the entry serves unit A.
     const auto key = variants.EnqueueColorVariantCompileForTesting(
         *mat, vf, PrimitiveTopology::TriangleList, passKw, /*sampleCount=*/1u,
-        FrontFace::CounterClockwise);
+        FrontFace::CounterClockwise, ColorDepthTest::Material);
     variants.SubmitPendingVariantCompiles();
     variants.ApplyPendingVariantPublishes();
     const auto unitA = variants.SnapshotColorVariantForTesting(key);
@@ -3435,7 +3737,7 @@ TEST_F(MaterialPipelineCompilationTest, VariantRepublish_RewritesLiveEntryOnlyIn
 
     variants.EnqueueColorVariantCompileForTesting(
         *mat, vf, PrimitiveTopology::TriangleList, passKw, 1u,
-        FrontFace::CounterClockwise);
+        FrontFace::CounterClockwise, ColorDepthTest::Material);
     variants.SubmitPendingVariantCompiles(); // inline compile ran; publish queued
 
     const auto beforeApply = variants.SnapshotColorVariantForTesting(key);
@@ -3479,7 +3781,7 @@ TEST_F(MaterialPipelineCompilationTest, VariantRepublish_PreviousUnitKeepsItsOwn
 
     const auto key = variants.EnqueueColorVariantCompileForTesting(
         *mat, vf, PrimitiveTopology::TriangleList, passKw, /*sampleCount=*/1u,
-        FrontFace::CounterClockwise);
+        FrontFace::CounterClockwise, ColorDepthTest::Material);
     variants.SubmitPendingVariantCompiles();
     variants.ApplyPendingVariantPublishes();
     const auto unitA = variants.SnapshotColorVariantForTesting(key);
@@ -3495,7 +3797,7 @@ TEST_F(MaterialPipelineCompilationTest, VariantRepublish_PreviousUnitKeepsItsOwn
     ASSERT_GT(mat->GetVersion(), unitA.MaterialVersion) << "precondition: the edit recompiled";
 
     variants.EnqueueColorVariantCompileForTesting(
-        *mat, vf, PrimitiveTopology::TriangleList, passKw, 1u, FrontFace::CounterClockwise);
+        *mat, vf, PrimitiveTopology::TriangleList, passKw, 1u, FrontFace::CounterClockwise, ColorDepthTest::Material);
     variants.SubmitPendingVariantCompiles();
     variants.ApplyPendingVariantPublishes();
 
@@ -4131,7 +4433,7 @@ TEST_F(MaterialBridgeIntegrationTest, UnknownTextureKey_UpdateMaterialTexturesDe
     edited.textures["baseColorMap"] = "";
     m_rs->Textures().UpdateMaterialTextures(guid, edited);
 
-    EXPECT_EQ(mat->GetTextureBindings().count("baseColorMap"_sid), 0u)
+    EXPECT_FALSE(mat->GetTextureBindings().Contains("baseColorMap"_sid))
         << "a skipped key must not leave a phantom binding entry";
     EXPECT_EQ(warnings.Count(), 1);
 }
@@ -4165,4 +4467,386 @@ TEST_F(MaterialBridgeIntegrationTest, UnknownTextureKey_DecodeCompleteBindDegrad
 
     m_rs->Textures().DiscardTextureDeferred(tex);
     m_rs->Textures().FlushPendingUploads();
+}
+
+// ---- A zero deformation envelope: the per-frame snapshot ----
+//
+// Every reader of one frame (the depth class, the depth recorder's program, the
+// census and the deformer lane) reads the snapshot MaterialSystem takes at
+// BeginFrame. The pack writes the uniform later in that frame, so it keeps the
+// snapshot's zero scale for a material that the frame draws as rigid.
+
+namespace
+{
+// A position-only modifier that moves a vertex by at most |windStrength.xyz| meters.
+constexpr std::string_view kScaledWindModifier = R"(// @deformationEnvelope 1.0 scaledBy=windStrength
+vec3 ModifyVertex(vec3 position, InstanceData inst)
+{
+    return position + Mat.uParams1.xyz * sin(inst.deformationTimeSeconds);
+}
+)";
+
+constexpr std::string_view kUndeclaredWindModifier = R"(vec3 ModifyVertex(vec3 position, InstanceData inst)
+{
+    return position + Mat.uParams1.xyz * sin(inst.deformationTimeSeconds);
+}
+)";
+
+// More frames than the MaterialParams ring has slots, so each slot packs again.
+constexpr int kRingFrames = 6;
+
+// Writes a shader source and announces the edit, as the file watcher does.
+void WriteShaderSource(const std::filesystem::path& path, std::string_view text)
+{
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+    }
+    Rendering::NotifyShaderSourcesChanged();
+}
+
+uint32_t LegacyLaneOffset(std::string_view name)
+{
+    for (const LegacyMaterialLane& lane : kLegacyMaterialLanes)
+        if (lane.Name == name)
+            return LegacyLaneByteOffset(lane);
+    return 0;
+}
+} // namespace
+
+class ZeroEnvelopeSnapshotTest : public MaterialPipelineCompilationTest
+{
+  protected:
+    // What the readers and the pack of the last frame saw for one material.
+    struct FrameView
+    {
+        bool StillClass = false;    // a shared depth class (not MaterialDependent)
+        bool SharedDepth = false;   // the depth recorder's program for a cascade
+        bool Census = false;        // WorldDrawBuilder's deforming-caster predicate
+        bool Motion = false;        // the deformer lane
+        bool OwnColorClass = false; // drawn in its own color batch, not a merged class
+        Mathematics::Vector3 PackedWind{}; // windStrength.xyz in this frame's packed row
+    };
+
+    void SetUp() override
+    {
+        MaterialPipelineCompilationTest::SetUp();
+        if (IsSkipped() || HasFatalFailure())
+            return;
+        if (!m_rs->Textures().IsBindlessEnabled())
+            GTEST_SKIP() << "Bindless unavailable: PackMaterialSSBO is gated on it";
+        m_dir = TestUtils::MakeUniqueTempDirectory("ge_zero_envelope");
+        std::filesystem::create_directories(m_dir);
+        m_modifier = m_dir / "scaled_wind.glsl";
+        WriteShaderSource(m_modifier, kScaledWindModifier);
+        MaterialBuildContext ctx{};
+        ctx.AdapterShaderDir = m_shaderDir;
+        ctx.CacheRoot = std::filesystem::temp_directory_path() / "ge_test_shader_cache";
+        ctx.IncludeDirs = {m_shaderDir};
+        ctx.ProjectRoots = {m_dir};
+        m_rs->Materials().SetMaterialBuildContext(ctx);
+    }
+
+    void TearDown() override
+    {
+        MaterialPipelineCompilationTest::TearDown();
+        std::error_code ec;
+        if (!m_dir.empty())
+            std::filesystem::remove_all(m_dir, ec);
+    }
+
+    MaterialDocument WindDocument(float windX) const
+    {
+        MaterialDocument doc{};
+        doc.materialName = "ScaledWind";
+        doc.lightingModel = "StandardPBR";
+        doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+        doc.vertexModifier = m_modifier.filename().string();
+        doc.properties["windStrength"] = std::vector<float>{windX, 0.0f, 0.0f, 1.0f};
+        return doc;
+    }
+
+    Material* RegisterWind(float windX)
+    {
+        Material* mat = m_rs->Materials().RegisterMaterialFromDocument(m_guid, WindDocument(windX));
+        if (mat)
+        {
+            EXPECT_TRUE(HasKeyword(mat->GetVariantKey().materialKeywords, MaterialKeyword::HasVertexMod));
+        }
+        return mat;
+    }
+
+    void WriteWind(Material& mat, float windX, float windY = 0.0f, float windZ = 0.0f)
+    {
+        const float wind[4] = {windX, windY, windZ, 1.0f};
+        mat.SetVector(HashStringId("windStrength"), wind, 4u);
+    }
+
+    // One frame in schedule order. `inSchedule` runs where a game system's write
+    // lands: after BeginFrame's snapshot and before the pack.
+    void RunFrame(const std::function<void()>& inSchedule = {})
+    {
+        m_rs->BeginWorldDrawFrame();
+        m_rs->GetPerFrameWritePool().BeginFrame(m_frame++);
+        if (inSchedule)
+            inSchedule();
+        m_rs->BuildWorldBatchKeys();
+        m_rs->Materials().FinalizeFrameBuffers();
+    }
+
+    FrameView Observe(const Material& mat)
+    {
+        FrameView view{};
+        MaterialSystem& materials = m_rs->Materials();
+        const uint32_t idx = mat.GetGpuSceneMaterialIndex();
+        view.StillClass = materials.GetMaterialDepthClass(idx) != MaterialDepthClass::MaterialDependent;
+        view.SharedDepth = ChooseDepthHeadPipeline(MaterialKeyword::None, DepthPassType::ShadowCascade,
+                                                   /*alphaTest=*/false, MaterialDeformsVertices(mat),
+                                                   /*sharedDepthOffered=*/true, /*writesReliefDepth=*/false,
+                                                   /*shadesAlongRay=*/false)
+                               .UseSharedDepth;
+        view.Census = MaterialDeformsVertices(mat);
+        view.Motion = materials.SupportsDeformationMotionAt(idx);
+        const std::span<const uint32_t> colorClasses = materials.MaterialColorClassSpan();
+        view.OwnColorClass = idx < colorClasses.size() && colorClasses[idx] == idx;
+        const MaterialSystem::PackedSSBO packed = materials.PackedMaterialParams();
+        if (const auto* base = static_cast<const uint8_t*>(m_device->MapBuffer(packed.Buffer)))
+        {
+            std::memcpy(&view.PackedWind,
+                        base + packed.Offset + idx * kMaterialEntryStride + LegacyLaneOffset("windStrength"),
+                        sizeof(view.PackedWind));
+            m_device->UnmapBuffer(packed.Buffer);
+        }
+        return view;
+    }
+
+    // The readers of one frame agree, and a frame that draws the material as rigid
+    // never packs a non-zero scale.
+    void ExpectFrameAgrees(const FrameView& view, const std::string& when)
+    {
+        EXPECT_EQ(view.SharedDepth, view.StillClass) << when;
+        EXPECT_EQ(view.Census, !view.StillClass) << when;
+        EXPECT_EQ(view.Motion, !view.StillClass) << when;
+        EXPECT_EQ(view.OwnColorClass, !view.StillClass) << when << ": a still opaque material merges its color class";
+        if (view.StillClass)
+        {
+            EXPECT_TRUE(view.PackedWind.x == 0.0f && view.PackedWind.y == 0.0f && view.PackedWind.z == 0.0f)
+                << when << ": the frame draws the material as rigid and packs windStrength.xyz " << view.PackedWind.x
+                << ", " << view.PackedWind.y << ", " << view.PackedWind.z;
+        }
+    }
+
+    std::filesystem::path m_dir;
+    std::filesystem::path m_modifier;
+    GUID m_guid = GUID::Generate();
+    uint32_t m_frame = 0;
+};
+
+// UpdateRuntimeProperty (the inspector's drag, MaterialInspector.cpp) writes through
+// Material::SetFloat and Material::SetVector only, so those two calls stand for it.
+TEST_F(ZeroEnvelopeSnapshotTest, TheClassFollowsEachPropertyWritePathOnTheNextFrame)
+{
+    Material* mat = RegisterWind(0.0f);
+    ASSERT_NE(mat, nullptr);
+    ASSERT_TRUE(mat->GetDeformationEnvelope().Declared) << "the modifier's declaration did not reach the material";
+
+    RunFrame();
+    FrameView view = Observe(*mat);
+    ExpectFrameAgrees(view, "wind off at registration");
+    EXPECT_TRUE(view.StillClass) << "a zero envelope draws like rigid geometry";
+
+    const StringId wind = HashStringId("windStrength");
+    AssetManager assets;
+    MaterialCompiler compiler(assets);
+    const std::pair<std::string, std::function<void(float)>> paths[] = {
+        {"SetVector", [&](float x) { WriteWind(*mat, x); }},
+        {"SetFloat", [&](float x) { mat->SetFloat(wind, x); }},
+        {"PushMaterialDocumentPropertiesToRuntime",
+         [&](float x) { compiler.PushMaterialDocumentPropertiesToRuntime(m_guid, WindDocument(x), *m_rs); }},
+    };
+    for (const auto& [name, write] : paths)
+    {
+        write(0.5f);
+        RunFrame();
+        view = Observe(*mat);
+        ExpectFrameAgrees(view, name + " to 0.5");
+        EXPECT_FALSE(view.StillClass) << name << ": a non-zero scale deforms on the next frame";
+        EXPECT_EQ(view.PackedWind.x, 0.5f) << name;
+
+        write(0.0f);
+        RunFrame();
+        view = Observe(*mat);
+        ExpectFrameAgrees(view, name + " to 0");
+        EXPECT_TRUE(view.StillClass) << name << ": a zero scale draws as rigid on the next frame";
+    }
+}
+
+// A game system writes the scale after the snapshot and before the pack. That frame
+// keeps the snapshot's class and its zero scale; the next frame moves both.
+TEST_F(ZeroEnvelopeSnapshotTest, AWriteInsideTheScheduleMovesClassAndUniformTogether)
+{
+    Material* mat = RegisterWind(0.0f);
+    ASSERT_NE(mat, nullptr);
+    for (int i = 0; i < kRingFrames; ++i)
+        RunFrame();
+
+    // Every component moves: the held row must zero all three that the verdict reads.
+    RunFrame([&] { WriteWind(*mat, 0.5f, 0.25f, 0.125f); });
+    FrameView view = Observe(*mat);
+    ExpectFrameAgrees(view, "the frame of the write");
+    EXPECT_TRUE(view.StillClass) << "the frame keeps the class its readers already read";
+    for (int i = 0; i < kRingFrames; ++i)
+    {
+        RunFrame();
+        view = Observe(*mat);
+        ExpectFrameAgrees(view, "frame " + std::to_string(i + 1) + " after the write");
+        EXPECT_FALSE(view.StillClass);
+        EXPECT_TRUE(view.PackedWind.x == 0.5f && view.PackedWind.y == 0.25f && view.PackedWind.z == 0.125f)
+            << "each ring slot packs the written scale";
+    }
+
+    RunFrame([&] { WriteWind(*mat, 0.0f); });
+    view = Observe(*mat);
+    ExpectFrameAgrees(view, "the frame of the zero write");
+    EXPECT_FALSE(view.StillClass) << "the frame keeps the deforming class; a zero scale is safe in it";
+    EXPECT_EQ(view.PackedWind.x, 0.0f);
+    RunFrame();
+    view = Observe(*mat);
+    ExpectFrameAgrees(view, "the frame after the zero write");
+    EXPECT_TRUE(view.StillClass);
+}
+
+// The snapshot costs one epoch compare on a frame with no material write: BeginFrame
+// walks the property-scaled list only when some material's content moved.
+TEST_F(ZeroEnvelopeSnapshotTest, AFrameWithNoMaterialWriteDoesNotWalkTheList)
+{
+    Material* mat = RegisterWind(0.0f);
+    ASSERT_NE(mat, nullptr);
+    MaterialDocument plainDoc{};
+    plainDoc.materialName = "Plain";
+    plainDoc.lightingModel = "StandardPBR";
+    plainDoc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    Material* plain = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), plainDoc);
+    ASSERT_NE(plain, nullptr);
+    for (int i = 0; i < kRingFrames; ++i)
+        RunFrame();
+
+    const MaterialSystem& materials = m_rs->Materials();
+    const uint64_t walks = materials.GetPropertyScaledEnvelopeWalkCount();
+    for (int i = 0; i < kRingFrames; ++i)
+        RunFrame();
+    EXPECT_EQ(materials.GetPropertyScaledEnvelopeWalkCount(), walks) << "an idle frame walked the list";
+
+    plain->SetFloat(HashStringId("roughness"), 0.37f);
+    RunFrame();
+    RunFrame();
+    EXPECT_EQ(materials.GetPropertyScaledEnvelopeWalkCount(), walks + 1u) << "one write walks the list once";
+}
+
+// A modifier edit that adds the declaration installs the envelope through the
+// recompile, not through a registration, and the snapshot follows that install.
+TEST_F(ZeroEnvelopeSnapshotTest, AnEnvelopeAddedByAModifierEditReclassifies)
+{
+    WriteShaderSource(m_modifier, kUndeclaredWindModifier);
+    Material* mat = RegisterWind(0.0f);
+    ASSERT_NE(mat, nullptr);
+    ASSERT_FALSE(mat->GetDeformationEnvelope().Declared);
+    RunFrame();
+    EXPECT_FALSE(Observe(*mat).StillClass) << "an undeclared modifier deforms";
+
+    WriteShaderSource(m_modifier, kScaledWindModifier);
+    m_rs->Materials().NotifyShaderSourceEdited(m_modifier);
+    for (int i = 0; i < kRingFrames && !mat->GetDeformationEnvelope().Declared; ++i)
+        RunFrame();
+    ASSERT_TRUE(mat->GetDeformationEnvelope().Declared) << "the edit did not reach the material";
+    RunFrame();
+    const FrameView view = Observe(*mat);
+    ExpectFrameAgrees(view, "after the edit");
+    EXPECT_TRUE(view.StillClass) << "the snapshot must follow an envelope that a recompile installed";
+}
+
+// ---- A shader graph with a vertex sink is in the deformer lane ----
+//
+// A graph surface that emits ModifyVertex is its own vertex modifier: its key takes the simple
+// form, so every reader of the key (the depth class, the deformer lane, the deforming batch keys)
+// treats it as the same modifier written by hand.
+
+namespace
+{
+// A materialized graph surface with a vertex sink, as SgGraphCompiler writes one.
+constexpr std::string_view kGraphWindSurface = R"(// @sg-graph     GraphWind
+// @sg-version   1
+// @sg-stage     both
+// @sg-lighting  StandardPBR
+// @sg-materialized true
+// @sg-variant   HAS_VERTEX_MODIFIER
+//
+#ifndef GE_STAGE_VERTEX
+SurfaceOutput EvaluateSurface(SurfaceInput sIn)
+{
+    return DefaultSurfaceOutput();
+}
+#endif // !GE_STAGE_VERTEX
+
+#ifdef GE_STAGE_VERTEX
+vec3 ModifyVertex(vec3 position, InstanceData inst)
+{
+    return position + vec3(0.1 * sin(inst.deformationTimeSeconds), 0.0, 0.0);
+}
+#endif // GE_STAGE_VERTEX
+)";
+} // namespace
+
+TEST_F(MaterialPipelineCompilationTest, AGraphWithAVertexSinkIsInTheDeformerLane)
+{
+    const std::filesystem::path root = TestUtils::MakeUniqueTempDirectory("ge_graph_wind");
+    WriteShaderSource(root / "graph_wind_built.glsl", kGraphWindSurface);
+    MaterialBuildContext buildContext{};
+    buildContext.AdapterShaderDir = m_shaderDir;
+    buildContext.CacheRoot = std::filesystem::temp_directory_path() / "ge_test_shader_cache";
+    buildContext.IncludeDirs = {m_shaderDir};
+    buildContext.ProjectRoots = {root};
+    MaterialSystem& materials = m_rs->Materials();
+    materials.SetMaterialBuildContext(buildContext);
+
+    MaterialDocument doc{};
+    doc.materialName = "GraphWind";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "graph_wind_built.glsl";
+    Material* mat = materials.RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    EXPECT_TRUE(mat->GetGraphicsPipelineId().IsValid()) << "the graph surface did not compile";
+    EXPECT_TRUE(HasKeyword(mat->GetVariantKey().materialKeywords, MaterialKeyword::HasVertexMod))
+        << "the graph's vertex sink did not reach the variant key";
+    const uint32_t materialIndex = mat->GetGpuSceneMaterialIndex();
+    EXPECT_EQ(materials.GetMaterialDepthClass(materialIndex), MaterialDepthClass::MaterialDependent)
+        << "a shared depth program would draw the mesh without the graph's offset";
+    EXPECT_TRUE(materials.SupportsDeformationMotionAt(materialIndex)) << "the graph material is not in the deformer lane";
+
+    Mesh mesh{};
+    mesh.Name = "GraphWindTriangle";
+    Vertex v0{}, v1{}, v2{};
+    v0.Position[1] = 1.0f;
+    v1.Position[0] = -1.0f;
+    v1.Position[1] = -1.0f;
+    v2.Position[0] = 1.0f;
+    v2.Position[1] = -1.0f;
+    v0.Normal[2] = v1.Normal[2] = v2.Normal[2] = 1.0f;
+    mesh.Vertices = {v0, v1, v2};
+    mesh.Indices = {0, 1, 2};
+    constexpr Rendering::ViewId kView = 11u;
+    WorldSubmissionRecord rec{};
+    rec.viewId = kView;
+    rec.meshHandle = m_rs->GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, mesh);
+    rec.material = mat;
+    WorldDrawBuilder builder(nullptr);
+    builder.BeginFrame();
+    builder.Submit(std::span<const WorldSubmissionRecord>(&rec, 1u));
+    builder.BuildBatchKeys(m_rs->GetMeshGPURegistry(), /*materialColorClass=*/{}, /*materialIndexGeneration=*/1u);
+    const std::span<const WorldDrawBuilder::BatchKey> deforming = builder.GetDeformingBatchKeys(kView);
+    ASSERT_EQ(deforming.size(), 1u) << "the motion pass draws no key of the graph material";
+    EXPECT_EQ(deforming[0].material, mat);
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }

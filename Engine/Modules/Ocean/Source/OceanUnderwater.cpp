@@ -4,6 +4,9 @@
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
 #include "Ocean/OceanTypes.h"
 #include "OceanShader/OceanShaderDirectory.h"
+#include "OceanPatternFrame.h"
+#include "OceanUnderwaterParams.h"
+#include "OceanWaveSample.h"
 
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
@@ -35,45 +38,17 @@ using namespace ::GameEngine::Rendering;
 namespace
 {
 constexpr uint32_t kUnderwaterFragmentStage = kShaderStageFragment;
-
-// std140 mirror of OceanUnderwaterParams in ocean_underwater.frag. Filled CPU-
-// side each frame; the shader reads it at set 0 binding 2.
-struct alignas(16) OceanUnderwaterParamsGPU
-{
-    Mathematics::Matrix4x4 InvViewProj;
-    Mathematics::Matrix4x4 ViewProj;    // world -> clip (god-ray sun projection)
-    Mathematics::Matrix4x4 View;        // world -> view (shadow cascade selection)
-    Mathematics::Vector4 CameraPos;    // xyz world camera; w unused
-    Mathematics::Vector4 FogDensity;   // rgb extinction; w = max fog distance (m)
-    Mathematics::Vector4 FogFalloff;   // x start, y end, z power, w mode
-    Mathematics::Vector4 DeepTint;     // rgb deep body colour; a unused
-    Mathematics::Vector4 ShallowTint;  // rgb shallow scatter; a = meniscus brightness
-    Mathematics::Vector4 Misc;         // x seaLevel, y meniscusWidth, z submergedDepth, w time
-    Mathematics::Vector4 SunDirection; // xyz toward the sun
-    Mathematics::Vector4 SunColor;     // rgb light colour * intensity
-    Mathematics::Vector4 FFTParams;    // x waveMode, y fftCascadeCount, z shapeWeight, w maxVertical
-    Mathematics::Vector4 LocalFFT; // x = ready local FFT stream bit mask, yzw pad
-    Mathematics::Vector4 LocalFFTMaskCascadeOriginScale[kMaxOceanLodCascades];
-    Mathematics::Vector4 LocalFFTMaskCascadeMeta; // x lod count
-    Mathematics::Vector4 Shape;        // x maxHorizontal, y iorWater, z probeReach, w waterlineEdge
-    Mathematics::Vector4 Inscatter;    // x enable, y strength, z HG phase g, w camera-depth falloff
-    Mathematics::Vector4 Distortion;   // x enable, y lensK1, z lensK2, w intersection strength
-    Mathematics::Vector4 GodRays;      // x mode, y strength, z density, w secondary density
-    Mathematics::Vector4 ReflectedCaustics; // x strength, y height, z falloff, w pad
-    Mathematics::Vector4 Caustics;     // scale, average, strength, focal depth
-    Mathematics::Vector4 CausticsFocus; // depth of field, distortion strength/scale, pad
-    Mathematics::Vector4 Gerstner;     // pad
-    Mathematics::Vector4 Portal;       // x enabled, y volume count, z exclusion count, w polygon count
-    Mathematics::Vector4 PortalExtra;  // x occluder count, y ribbon count, z 1 = dry camera (portal-only), w pad
-    float PortalVolumeBoxes[kMaxOceanUnderwaterPortalVolumes * 8]{};       // min/max vec4 pairs
-    float PortalExclusionBoxes[kMaxOceanUnderwaterPortalExclusions * 8]{}; // min/max vec4 pairs
-    float PortalOccluderBoxes[kMaxOceanUnderwaterPortalOccluders * 8]{};   // min/max vec4 pairs
-    float PortalPolygons[kMaxOceanUnderwaterPortalPolygons *
-                         (1u + kMaxOceanUnderwaterPortalPolygonPoints) * 4u]{}; // meta + point vec4s
-    float Waves[128]{};      // legacy ABI pad
-};
-static_assert(sizeof(OceanUnderwaterParamsGPU) == 2368,
-              "OceanUnderwaterParamsGPU must match the std140 UBO in ocean_underwater.frag");
+// The lattice scale of each octave of GodRaySurfaceMask (ocean_underwater.frag) against the first.
+constexpr float32 kGodRayOctaveScales[3] = {1.0f, 2.13f, 4.31f};
+// The first octave's lattice cells a meter at density 1: `max(density, 1.0) * 0.0125` in GodRaySurfaceMask.
+constexpr float32 kGodRayCellsPerMeter = 0.0125f;
+// The band direction in X and Z before it is normalized: `normalize(vec2(0.62, -0.78))` in GodRaySurfaceMask.
+constexpr float32 kGodRayBandDirectionX = 0.62f;
+constexpr float32 kGodRayBandDirectionZ = -0.78f;
+// The band frequency against the lattice scale: `* scale * 9.0` in GodRaySurfaceMask.
+constexpr float64 kGodRayBandFrequency = 9.0;
+// The smallest caustics scale the underwater pass reads: `max(uCaustics.x, 0.01)` in ocean_underwater.frag.
+constexpr float32 kUnderwaterCausticsScaleFloor = 0.01f;
 
 // Never-read dummy bindings: a 1x1 zero texture, array-viewed for the FFT
 // cascade slots and plain 2D for the caustics slot.
@@ -300,22 +275,19 @@ bool OceanUnderwater::EnsurePipeline(IDevice& device)
            m_DummyArrayTexture.IsValid() && m_DummyTexture2D.IsValid();
 }
 
-namespace
-{
 // Finalize this frame's UBO contents. Called at DECLARE time; the result lands
 // in a render-graph upload-ring allocation and the composite pass captures only
 // {buffer, offset} — no per-class buffer ring.
 void FillUnderwaterParams(OceanUnderwaterParamsGPU& out, const OceanParamsGPU& params,
                           float submergedDepth, const Mathematics::Matrix4x4& invViewProj,
-                          const Mathematics::Matrix4x4& viewProj, const Mathematics::Matrix4x4& view,
-                          const Mathematics::Vector3& cameraPos, bool causticsAvailable,
+                          const Mathematics::Matrix4x4& view, const Mathematics::Vector3& cameraPos,
+                          bool causticsAvailable,
                           const OceanUnderwaterSettings& settings, uint32_t localFFTReadyMask,
                           const OceanCascadeLayoutGPU* localFFTMaskLayout,
                           const OceanUnderwaterPortalData* portalData)
 {
     OceanUnderwaterParamsGPU u{};
     u.InvViewProj = invViewProj;
-    u.ViewProj = viewProj;
     u.View = view;
     u.CameraPos[0] = cameraPos[0];
     u.CameraPos[1] = cameraPos[1];
@@ -508,6 +480,64 @@ void FillUnderwaterParams(OceanUnderwaterParamsGPU& out, const OceanParamsGPU& p
     out = u;
 }
 
+OceanPassFrameTerms ComputeOceanPassFrameTerms(const OceanParamsGPU& params, const OceanAnchor& viewFrame,
+                                               float causticsPerMeter)
+{
+    const Mathematics::WorldPosition origin = OceanAnchorOrigin(viewFrame);
+    OceanPassFrameTerms terms{};
+    terms.PatternOffset[0] = OceanFFTPatternOffset(origin.X);
+    terms.PatternOffset[1] = OceanFFTPatternOffset(origin.Z);
+    const OceanGerstnerSectorPhases phases = ComputeOceanGerstnerSectorPhases(params, origin.X, origin.Z);
+    for (uint32_t i = 0; i < kMaxGerstnerWaves; ++i)
+        terms.WavePhases[i / 4u][i % 4u] = phases.Phase[i];
+    const Mathematics::Vector2 firstLayer = OceanFrameTileOffset(viewFrame, causticsPerMeter);
+    const Mathematics::Vector2 secondLayer =
+        OceanFrameTileOffset(viewFrame, static_cast<float64>(kOceanCausticsSecondLayerScale) * causticsPerMeter);
+    terms.CausticsOffset = Mathematics::Vector4(firstLayer.x, firstLayer.y, secondLayer.x, secondLayer.y);
+    return terms;
+}
+
+void BuildUnderwaterParams(OceanUnderwaterParamsGPU& out, const CameraData& camera, const OceanParamsGPU& params,
+                           float submergedDepth, bool causticsAvailable, const OceanUnderwaterSettings& settings,
+                           uint32_t localFFTReadyMask, const OceanCascadeLayoutGPU* localFFTMaskLayout,
+                           const OceanUnderwaterPortalData* portalData)
+{
+    const OceanAnchor viewFrame = OceanCameraSector(camera);
+    const OceanSnapEye eye = OceanEyeInAnchor(camera, viewFrame);
+    const Mathematics::Matrix4x4 invViewProj = Mathematics::Inverse(OceanAnchorViewProjection(camera, viewFrame));
+    OceanUnderwaterParamsGPU u{};
+    FillUnderwaterParams(u, params, submergedDepth, invViewProj, OceanAnchorView(camera, viewFrame),
+                         Mathematics::Vector3(eye.X, camera.cameraPos.y, eye.Z), causticsAvailable, settings,
+                         localFFTReadyMask, localFFTMaskLayout, portalData);
+
+    // The clamps of the pass: the caustics scale at 0.01 (Caustics.x), the distortion scale at 0.01
+    // (CausticsFocus.z), the god-ray density at 1.
+    const OceanPassFrameTerms terms =
+        ComputeOceanPassFrameTerms(params, viewFrame, 1.0f / std::max(u.Caustics[0], kUnderwaterCausticsScaleFloor));
+    u.PatternOffset = terms.PatternOffset;
+    std::copy(std::begin(terms.WavePhases), std::end(terms.WavePhases), std::begin(u.WavePhases));
+    u.CausticsOffset = terms.CausticsOffset;
+
+    const Mathematics::WorldPosition origin = OceanAnchorOrigin(viewFrame);
+    const float64 distortionScale = static_cast<float64>(u.CausticsFocus[2]);
+    u.CausticsDistortionPhase[0] = OceanReducePhase(origin.Z / distortionScale);
+    u.CausticsDistortionPhase[1] = OceanReducePhase(origin.X / distortionScale);
+
+    const float32 godRayScale = std::max(u.GodRays[2], 1.0f) * kGodRayCellsPerMeter;
+    for (uint32_t octave = 0; octave < 3u; ++octave)
+        u.GodRayCells[octave] = OceanFrameCellOffset(
+            viewFrame, static_cast<float64>(godRayScale) * static_cast<float64>(kGodRayOctaveScales[octave]));
+    const float32 bandLength =
+        std::sqrt(kGodRayBandDirectionX * kGodRayBandDirectionX + kGodRayBandDirectionZ * kGodRayBandDirectionZ);
+    const float64 bandAlong = origin.X * static_cast<float64>(kGodRayBandDirectionX / bandLength) +
+                              origin.Z * static_cast<float64>(kGodRayBandDirectionZ / bandLength);
+    u.GodRayBandPhase[0] = OceanReducePhase(bandAlong * static_cast<float64>(godRayScale) * kGodRayBandFrequency);
+    out = u;
+}
+
+namespace
+{
+
 // The overlay's fullscreen inputs, collected in a list of fixed capacity. An input past the
 // capacity is written to a slot outside the list and marks it overflowed, so a collection that
 // grows past what the pass can bind never writes out of bounds: the overlay refuses the pass.
@@ -557,12 +587,14 @@ bool IsUnderwaterPortalInView(const OceanUnderwaterPortalData& data, const Mathe
                                box.CenterY + box.HalfY, box.CenterZ + box.HalfZ))
             return true;
     }
+    std::array<Mathematics::Vector2, kMaxOceanUnderwaterPortalPolygonPoints> pointsXZ;
     for (const OceanUnderwaterPortalPolygon& polygon : data.Polygons)
     {
-        if (frustum.IntersectsPolygon(
-                polygon.X, polygon.Z,
-                std::min(polygon.PointCount, kMaxOceanUnderwaterPortalPolygonPoints),
-                polygon.SurfaceY - polygon.Depth, polygon.SurfaceY, 0.0f))
+        const uint32 count = std::min(polygon.PointCount, kMaxOceanUnderwaterPortalPolygonPoints);
+        for (uint32 i = 0; i < count; ++i)
+            pointsXZ[i] = Mathematics::Vector2(polygon.X[i], polygon.Z[i]);
+        if (frustum.IntersectsPolygon(std::span<const Mathematics::Vector2>(pointsXZ.data(), count),
+                                      polygon.SurfaceY - polygon.Depth, polygon.SurfaceY, 0.0f))
             return true;
     }
     return false;
@@ -620,9 +652,6 @@ bool OceanUnderwater::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
     if (!camera)
         return false;
 
-    Mathematics::Matrix4x4 vp = camera->viewProj;
-    const Mathematics::Matrix4x4 invVp = Mathematics::Inverse(vp);
-
     uint32_t validLocalFFTMask =
         shape.LocalFFTReadyMask & ((1u << kMaxOceanLocalFFTStreams) - 1u);
     if (!shape.LocalFFTMaskLayout || shape.LocalFFTMaskLayout->LodCount == 0u)
@@ -654,10 +683,8 @@ bool OceanUnderwater::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
     const auto paramsAlloc = d.Frame.AllocUpload<OceanUnderwaterParamsGPU>();
     if (!paramsAlloc.Valid())
         return false;
-    const Mathematics::Vector3 cameraPos(camera->cameraPos.x, camera->cameraPos.y, camera->cameraPos.z);
-    FillUnderwaterParams(*paramsAlloc.Ptr, params, submergedDepth, invVp, vp,
-                         camera->view, cameraPos, caustics.IsValid(), settings,
-                         validLocalFFTMask, shape.LocalFFTMaskLayout, portalData);
+    BuildUnderwaterParams(*paramsAlloc.Ptr, *camera, params, submergedDepth, caustics.IsValid(), settings,
+                          validLocalFFTMask, shape.LocalFFTMaskLayout, portalData);
 
     const uint32_t renderW = d.RenderWidth;
     const uint32_t renderH = d.RenderHeight;
@@ -677,7 +704,7 @@ bool OceanUnderwater::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
 
     // Scene copy: the overlay reads the scene-as-built while writing back into the
     // same target, so snapshot it first (mirrors the fullscreen-copy pattern
-    // / OceanSceneGrab). A straight passthrough copy via the stock copy program.
+    // / SceneColorGrab). A straight passthrough copy via the stock copy program.
     TextureDesc copyDesc{};
     copyDesc.width = renderW;
     copyDesc.height = renderH;
@@ -704,14 +731,14 @@ bool OceanUnderwater::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d,
     d.MarkPreExposed(compositeTarget);
 
     const GraphicsPipelineId overlayPipe = useShadowedGodRays ? m_ShadowPipelineId : m_PipelineId;
-    const DescriptorSetLayoutDesc overlayLayout = useShadowedGodRays ? m_ShadowLayout : m_Layout;
+    const DescriptorSetLayoutDesc* overlayLayout = useShadowedGodRays ? &m_ShadowLayout : &m_Layout;
     const SamplerHandle sampler = m_Sampler;
 
     // AddCopyPass picks the sampler2DMS resolve fork off the source's
     // SampleCount — the same `msaa` condition used above to gate declining.
     RenderGraph::AddCopyPass(d.Frame, sceneColor, sceneCopy, sceneCopyName.c_str(),
                              Rendering::PassPhase::kPostProcess, m_CopyPipelineId,
-                             m_ResolvePipelineId, m_CopyLayout, m_ResolveLayout, sampler,
+                             m_ResolvePipelineId, &m_CopyLayout, &m_ResolveLayout, sampler,
                              renderW, renderH);
 
     // Composite: read the snapshot + depth, apply fog-from-below / tint / meniscus,

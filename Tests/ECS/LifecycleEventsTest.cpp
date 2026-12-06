@@ -28,7 +28,7 @@ namespace
 std::size_t CountOf(std::span<const EntityHandle> events, EntityHandle e)
 {
     return static_cast<std::size_t>(std::count_if(
-        events.begin(), events.end(), [&](EntityHandle h) { return h.id == e.id; }));
+        events.begin(), events.end(), [&](EntityHandle h) { return h == e; }));
 }
 
 } // namespace

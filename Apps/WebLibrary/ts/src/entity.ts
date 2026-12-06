@@ -1,12 +1,13 @@
 // An Entity handle: an engine entity id and the scene it belongs to. Everything it returns
-// reads the engine at access; destroying it invalidates the handle.
+// reads the engine at access; destroying it invalidates the handle. The id is a bigint inside the
+// facade; a page sees only its text, "index:version".
 
 import type { AddableComponentType, Bounds, ComponentType, ComponentView, Entity, NoAdd } from '../opengine.js';
-import { kInvalidEntity, type EntityId } from './abi.js';
+import { entityText, kInvalidEntity, type EntityId } from './abi.js';
 import { AnimationViewImpl } from './animation-view.js';
 import type { Bridge } from './bridge.js';
 import { OpenEngineError } from './errors.js';
-import { matrixMultiply, transformBox, type Mat4 } from './math.js';
+import { matrixFromPositionBasis, matrixMultiply, transformBox, type Mat3, type Mat4, type Vec3 } from './math.js';
 import type { ComponentInfo, FieldInfo } from './reflection.js';
 import { TransformViewImpl } from './transform-view.js';
 import { Vector3 } from './vector3.js';
@@ -27,25 +28,46 @@ function refuseFixed(component: ComponentType, call: 'add' | 'remove'): void {
         `Every entity has a ${component.name}, so entity.${call}(${component.name}) is refused; use entity.set(${component.name}, values) to change it.`);
 }
 
+/** The engine id of `value`, an Entity or null (no entity); plain JavaScript gets the type check at runtime. */
+function engineIdOf(value: unknown, what: string): EntityId {
+    if (value === null) return kInvalidEntity;
+    if (value instanceof EntityImpl) return value.engineId;
+    throw new OpenEngineError('InvalidArgument', `${what} takes an Entity or null; got ${String(value)}.`);
+}
+
 export class EntityImpl implements Entity, FieldAccess {
-    readonly id: EntityId;
+    /** The id every engine call takes. */
+    readonly engineId: EntityId;
     readonly owner: EntityOwner;
     readonly transform: TransformViewImpl;
     readonly animation: AnimationViewImpl;
     private m_Alive = true;
+    private m_Text: string | null = null;
 
     constructor(owner: EntityOwner, id: EntityId) {
         this.owner = owner;
-        this.id = id;
+        this.engineId = id;
         this.animation = new AnimationViewImpl(owner.bridge, id, () => this.assertAlive());
         this.transform = new TransformViewImpl({
-            readMatrix: () => this.readField(this.component('Transform'), 'matrix') as Mat4,
-            writeMatrix: (matrix) => this.writeField(this.component('Transform'), 'matrix', matrix),
+            readPosition: () => this.readField(this.component('Transform'), 'position') as Vec3,
+            writePosition: (position) => this.writeField(this.component('Transform'), 'position', position),
+            readBasis: () => this.readField(this.component('Transform'), 'basis') as Mat3,
+            writeBasis: (basis) => this.writeField(this.component('Transform'), 'basis', basis),
             readParent: () => this.readParent(),
             readChildren: () => this.readChildren(),
             readParentWorldMatrix: () => this.readParentWorldMatrix(),
             writeParent: (parent) => this.writeParent(parent),
         });
+    }
+
+    /** The entity's text, "index:version": made on the first read, then kept. */
+    get id(): string {
+        this.m_Text ??= entityText(this.engineId);
+        return this.m_Text;
+    }
+
+    toString(): string {
+        return this.id;
     }
 
     get name(): string {
@@ -55,10 +77,9 @@ export class EntityImpl implements Entity, FieldAccess {
 
     get bounds(): Bounds | null {
         this.assertAlive();
-        const box = this.owner.bridge.entityBounds(this.id);
+        const box = this.owner.bridge.entityBounds(this.engineId);
         if (!box) return null;
-        const matrix = this.readField(this.component('Transform'), 'matrix') as Mat4;
-        const { center, half } = transformBox(matrix, box.center, box.half);
+        const { center, half } = transformBox(this.localMatrix(), box.center, box.half);
         return {
             center: new Vector3(...center),
             size: new Vector3(2 * half[0], 2 * half[1], 2 * half[2]),
@@ -80,8 +101,8 @@ export class EntityImpl implements Entity, FieldAccess {
             const field = bridge.reflection.field(info, jsName);
             return { field, bytes: bridge.encode(field, this.toEngineValue(field, value)) };
         });
-        if (!this.hasInfo(info)) bridge.check(bridge.abi.ge_component_add(this.id, info.typeId), `set(${info.name})`);
-        for (const { field, bytes } of writes) bridge.setFieldBytes(this.id, info, field, bytes);
+        if (!this.hasInfo(info)) bridge.check(bridge.abi.ge_component_add(this.engineId, info.typeId), `set(${info.name})`);
+        for (const { field, bytes } of writes) bridge.setFieldBytes(this.engineId, info, field, bytes);
         return componentView<T>(info, this);
     }
 
@@ -91,7 +112,7 @@ export class EntityImpl implements Entity, FieldAccess {
         if (this.hasInfo(info)) {
             throw new OpenEngineError('InvalidArgument', `The entity already has ${info.name}; use entity.set(${info.name}, values) to change it.`);
         }
-        this.owner.bridge.check(this.owner.bridge.abi.ge_component_add(this.id, info.typeId), `add(${info.name})`);
+        this.owner.bridge.check(this.owner.bridge.abi.ge_component_add(this.engineId, info.typeId), `add(${info.name})`);
         return componentView<T>(info, this);
     }
 
@@ -99,7 +120,7 @@ export class EntityImpl implements Entity, FieldAccess {
         refuseFixed(component, 'remove');
         const info = this.component(component.name);
         if (!this.hasInfo(info)) return;
-        this.owner.bridge.check(this.owner.bridge.abi.ge_component_remove(this.id, info.typeId), `remove(${info.name})`);
+        this.owner.bridge.check(this.owner.bridge.abi.ge_component_remove(this.engineId, info.typeId), `remove(${info.name})`);
     }
 
     has(component: ComponentType): boolean {
@@ -108,16 +129,16 @@ export class EntityImpl implements Entity, FieldAccess {
 
     destroy(): void {
         this.assertAlive();
-        this.owner.bridge.check(this.owner.bridge.abi.ge_entity_destroy(this.id), 'destroy()');
+        this.owner.bridge.check(this.owner.bridge.abi.ge_entity_destroy(this.engineId), 'destroy()');
         this.m_Alive = false;
-        this.owner.forget(this.id);
+        this.owner.forget(this.engineId);
     }
 
     readField(component: ComponentInfo, jsName: string): unknown {
         this.assertAlive();
         const bridge = this.owner.bridge;
         const field = bridge.reflection.field(component, jsName);
-        const value = bridge.getField(this.id, component, field);
+        const value = bridge.getField(this.engineId, component, field);
         if (field.kind !== 'EntityHandle') return value;
         return value === kInvalidEntity ? null : this.owner.entityFor(value as EntityId);
     }
@@ -126,15 +147,13 @@ export class EntityImpl implements Entity, FieldAccess {
         this.assertAlive();
         const bridge = this.owner.bridge;
         const field = bridge.reflection.field(component, jsName);
-        bridge.setField(this.id, component, field, this.toEngineValue(field, value));
+        bridge.setField(this.engineId, component, field, this.toEngineValue(field, value));
     }
 
     /** An EntityHandle field takes an Entity (or null for none); every other field its value as is. */
     private toEngineValue(field: FieldInfo, value: unknown): unknown {
         if (field.kind !== 'EntityHandle') return value;
-        if (value === null) return kInvalidEntity;
-        if (value instanceof EntityImpl) return value.id;
-        throw new OpenEngineError('InvalidArgument', `${field.jsName} takes an Entity or null; got ${String(value)}.`);
+        return engineIdOf(value, field.jsName);
     }
 
     private component(name: string): ComponentInfo {
@@ -143,7 +162,7 @@ export class EntityImpl implements Entity, FieldAccess {
 
     private hasInfo(info: ComponentInfo): boolean {
         this.assertAlive();
-        return this.owner.bridge.hasComponent(this.id, info);
+        return this.owner.bridge.hasComponent(this.engineId, info);
     }
 
     private readParent(): Entity | null {
@@ -154,20 +173,26 @@ export class EntityImpl implements Entity, FieldAccess {
 
     private readChildren(): Entity[] {
         this.assertAlive();
-        return this.owner.bridge.entityChildren(this.id).map((id) => this.owner.entityFor(id));
+        return this.owner.bridge.entityChildren(this.engineId).map((id) => this.owner.entityFor(id));
     }
 
     private readParentWorldMatrix(): Mat4 {
         let world: Mat4 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
         for (let parent = this.readParent() as EntityImpl | null; parent; parent = parent.readParent() as EntityImpl | null)
-            world = matrixMultiply(parent.readField(parent.component('Transform'), 'matrix') as Mat4, world);
+            world = matrixMultiply(parent.localMatrix(), world);
         return world;
+    }
+
+    /** The Transform as an affine matrix, in double: the position is not narrowed. */
+    private localMatrix(): Mat4 {
+        const transform = this.component('Transform');
+        return matrixFromPositionBasis(this.readField(transform, 'position') as Vec3, this.readField(transform, 'basis') as Mat3);
     }
 
     private writeParent(parent: Entity | null): void {
         this.assertAlive();
-        const parentId = parent === null ? kInvalidEntity : parent.id;
-        this.owner.bridge.check(this.owner.bridge.abi.ge_entity_parent(this.id, parentId), 'transform.parent');
+        const parentId = engineIdOf(parent, 'transform.parent');
+        this.owner.bridge.check(this.owner.bridge.abi.ge_entity_parent(this.engineId, parentId), 'transform.parent');
     }
 
     private assertAlive(): void {

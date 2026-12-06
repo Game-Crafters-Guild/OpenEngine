@@ -1,14 +1,15 @@
 #pragma once
 
-#include <chrono>
-#include <memory>
-#include <set>
-#include <string>
-#include <unordered_map>
-#include <vector>
-
 #include "Core/DebugMetrics.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "UI/Controls/DockPanel.h"
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace GameEngine {
 
@@ -38,8 +39,8 @@ class MonitorsPanel : public DockPanel {
 
     struct ChartLayoutSnapshot {
         std::vector<std::string> order;
-        std::set<std::string> rowBreaks;
-        std::set<std::string> checked;
+        FlatSet<std::string> rowBreaks;
+        FlatSet<std::string> checked;
     };
 
   private:
@@ -117,20 +118,15 @@ class MonitorsPanel : public DockPanel {
     Label* m_HdrStatusLabel = nullptr;
 
     // Per-row widgets, keyed by full monitor name ("Time/FPS" ...).
-    std::unordered_map<std::string, RowWidgets> m_Rows;
+    FlatMap<std::string, RowWidgets> m_Rows;
 
-    // Per-row group membership (full monitor name -> group prefix). Used to
-    // hide/show rows when their group is collapsed.
-    std::unordered_map<std::string, std::string> m_RowGroup;
     // Group prefixes that the user has collapsed (children hidden).
-    std::set<std::string> m_CollapsedGroups;
-    // Group header element pointers, keyed by group prefix.
-    std::unordered_map<std::string, UIElement*> m_GroupHeaders;
+    FlatSet<std::string> m_CollapsedGroups;
 
     // Per-chart strip widgets for currently displayed monitors.
-    std::unordered_map<std::string, ChartWidgets> m_Charts;
+    FlatMap<std::string, ChartWidgets> m_Charts;
     std::vector<std::string> m_ChartOrder;
-    std::set<std::string> m_ChartRowBreaks;
+    FlatSet<std::string> m_ChartRowBreaks;
 
     // Chart reorder drag state.
     std::string m_DragChartName;
@@ -140,14 +136,14 @@ class MonitorsPanel : public DockPanel {
     bool m_ChartDragActive = false;
 
     // Which monitors are currently checked / displayed.
-    std::set<std::string> m_Checked;
+    FlatSet<std::string> m_Checked;
 
     // Scrub state: when m_Paused is true, charts and value labels read from
     // m_FrozenSeries[name] at m_CursorFrame instead of live history / Latest.
     bool m_Paused = false;
     int m_CursorFrame = -1;
     ChartView* m_ScrubbingChart = nullptr;
-    std::unordered_map<std::string, std::vector<float>> m_FrozenSeries;
+    FlatMap<std::string, std::vector<float>> m_FrozenSeries;
 
     // Double-click detection on chart strips (resume from pause on double-click).
     std::chrono::steady_clock::time_point m_LastChartClickTime{};
@@ -157,7 +153,7 @@ class MonitorsPanel : public DockPanel {
 
     // Rebuild cadence + signature-based change detection.
     int m_FrameCounter = 0;
-    std::size_t m_LastListSignature = 0;
+    std::uint64_t m_LastListSignature = 0;
     bool m_MonitorListRebuildPending = false;
 
     bool m_StyleAttached = false;

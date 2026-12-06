@@ -6,7 +6,6 @@
 #include "Editor/Settings/Render/RenderPipelineSettings.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Engine/Build/GameConfig.h"
-#include "Engine/GameUI/UIScaleProjectSettings.h"
 #include "GameView/GameViewController.h"
 #include "Logger/Logger.h"
 #include "Panels/MovieRecorderPanel.h"
@@ -159,8 +158,9 @@ MovieRecorderController::Settings MovieRecorderController::LoadSettings()
     };
     settings.Fps = std::max(1, loadInt(MovieRecorderPrefs::kFps, settings.Fps));
     settings.FrameCount = std::max(1, loadInt(MovieRecorderPrefs::kFrameCount, settings.FrameCount));
-    settings.Width = std::clamp(loadInt(MovieRecorderPrefs::kWidth, settings.Width), 16, 16384);
-    settings.Height = std::clamp(loadInt(MovieRecorderPrefs::kHeight, settings.Height), 16, 16384);
+    constexpr int kMaxExtent = static_cast<int>(kMaxPlayerFrameExtent);
+    settings.Width = std::clamp(loadInt(MovieRecorderPrefs::kWidth, settings.Width), 16, kMaxExtent);
+    settings.Height = std::clamp(loadInt(MovieRecorderPrefs::kHeight, settings.Height), 16, kMaxExtent);
     settings.BitrateKbps = std::clamp(loadInt(MovieRecorderPrefs::kBitrateKbps, settings.BitrateKbps), 100, 1000000);
     settings.FadeDurationSeconds = std::clamp(loadInt(MovieRecorderPrefs::kFadeDurationSeconds, settings.FadeDurationSeconds), 0, 60);
     prefs.TryGetBool(MovieRecorderPrefs::kConstantQuality, settings.ConstantQuality);
@@ -768,13 +768,14 @@ std::filesystem::path MovieRecorderController::WriteMovieGameConfig(const Settin
         return {};
     }
 
-    GameConfig cfg{};
+    // The project's game config, with the recording's own window, vsync off and HDR off.
+    GameConfig cfg = LoadProjectGameConfig(wsRoot);
     cfg.gameName = "Movie Recorder";
     cfg.windowWidth = static_cast<uint32_t>(settings.Width);
     cfg.windowHeight = static_cast<uint32_t>(settings.Height);
     cfg.windowMode = WindowMode::Windowed;
     cfg.vsync = false;
-    cfg.uiScale = UIScaleProjectSettings::Load(wsRoot);
+    cfg.hdrEnabled = false;
     cfg.renderPipeline = LoadActiveRenderPipelinePathFromProjectSettings(wsRoot).generic_string();
     if (cfg.renderPipeline.empty())
     {

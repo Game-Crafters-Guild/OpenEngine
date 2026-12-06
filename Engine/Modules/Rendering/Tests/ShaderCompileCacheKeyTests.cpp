@@ -21,13 +21,19 @@
 #include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
+#include "Logger/CallbackSink.h"
+#include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -124,6 +130,36 @@ TEST(ShaderCompileCacheKey, DebugNameStaysOutOfKey)
     EXPECT_EQ(ShaderCompileService::GetTotalCompilations(), afterFirst)
         << "second request must be a cache HIT, not a recompile";
     EXPECT_FALSE(resB.stageBytes.at("vs").empty());
+}
+
+// The far form's bake keys its shader with ComputeProgramKey, and a compile names its cache folder with
+// the same key: the two never part ways.
+TEST(ShaderCompileCacheKey, ComputeProgramKeyIsTheCacheFolderName)
+{
+    TempTree tree("ge_cachekey_folder");
+    const fs::path cache = tree.Root / "Cache";
+    const fs::path include = tree.Root / "Includes" / "probe_include.glsl";
+    WriteTextFile(include, "float ProbeValue() { return 1.0; }\n");
+    ShaderProgramCompileRequest req = MakeInlineRequest(
+        cache, tree.Root / "probe.frag", "probe",
+        "#version 450\n#include \"Includes/probe_include.glsl\"\nlayout(location = 0) out vec4 o;\n"
+        "void main() { o = vec4(ProbeValue()); }\n",
+        "fs");
+    req.stages[0].defines = {"GE_PROBE_DEFINE"};
+
+    ShaderProgramCompileResult result{};
+    COMPILE_OR_SKIP(req, result);
+    std::string key;
+    std::string err;
+    ASSERT_TRUE(ShaderCompileService::ComputeProgramKey(req, key, &err)) << err;
+    EXPECT_EQ(result.outputDir.filename().string(), key);
+    EXPECT_EQ(key.size(), 16u) << key;
+    EXPECT_EQ(key.find_first_not_of("0123456789abcdef"), std::string::npos) << "the key is lower-case hex: " << key;
+
+    req.stages[0].defines = {"GE_OTHER_DEFINE"};
+    std::string otherKey;
+    ASSERT_TRUE(ShaderCompileService::ComputeProgramKey(req, otherKey, &err)) << err;
+    EXPECT_NE(otherKey, key) << "a define is a compile input";
 }
 
 TEST(ShaderCompileCacheKey, SourceFileNameStaysOutOfKey)
@@ -300,6 +336,31 @@ TEST(ShaderCompileCacheKey, CookedEntryServesARuntimeWithNoCompiler)
         << "a cook-only miss must name the cache entry it expected: " << missErr;
     EXPECT_NE(missErr.find("Cook"), std::string::npos)
         << "a cook-only miss must say how to fix it: " << missErr;
+}
+
+// A cook-only miss lists each stage with its file name and its defines, so that it can be compared with a cook.
+TEST(ShaderCompileCacheKey, ACookOnlyMissListsEachStageWithItsDefines)
+{
+    TempTree tree("ge_cachekey_miss_stages");
+    ShaderProgramCompileRequest request =
+        MakeInlineRequest(tree.Root / "Cache", tree.Root / "probe.vert", "uncooked", kMinimalGlsl, "vs");
+    request.stages[0].defines = {"A", "B"};
+    ShaderStageCompileSpec fragment{};
+    fragment.stage = "fs";
+    fragment.sourcePath = tree.Root / "probe.frag";
+    fragment.inlineSource = kMinimalGlsl;
+    request.stages.push_back(std::move(fragment));
+
+    struct CompilerOff
+    {
+        CompilerOff() { ShaderCompileService::SetCompilerAvailable(false); }
+        ~CompilerOff() { ShaderCompileService::SetCompilerAvailable(true); }
+    } compilerOff;
+    ShaderProgramCompileResult miss{};
+    std::string missErr;
+    ASSERT_FALSE(ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, miss, &missErr));
+    EXPECT_NE(missErr.find("'uncooked' (vs:probe.vert [defines: A B], fs:probe.frag [defines:])"), std::string::npos)
+        << missErr;
 }
 
 TEST(ShaderCompileCacheKey, StageStaysInKey)
@@ -807,6 +868,109 @@ TEST(ShaderCompileCacheKey, UnchangedIncludeClosureStaysACacheHit)
     std::cout << "[warm-path] " << kHits << " cache hits over a " << kChainLength
               << "-file include closure: " << totalMs << " ms total, " << (totalMs / kHits)
               << " ms/hit" << std::endl;
+}
+
+// An include that the textual scan does not see stays out of the key. The compile records it, and a hit lists
+// it and reads it again, so a same-length edit of it recompiles under the same key.
+TEST(ShaderCompileCacheKey, AnIncludeTheScanDoesNotSeeIsListedAndRevalidatedOnAHit)
+{
+    TempTree tree("ge_cachekey_unscanned_include");
+    const fs::path cache = tree.Root / "Cache";
+    const fs::path unscanned = tree.Root / "probe_unscanned.glsl";
+    WriteTextFile(tree.Root / "probe_surface.glsl", kProbeSurfaceV1);
+    WriteTextFile(unscanned, kProbeBrdfV1);
+
+    // The compiler's preprocessor reads the comment as a blank. The scan accepts only a space, a tab or a
+    // carriage return between `#` and `include`.
+    constexpr const char* kFrag = "#version 450\n"
+                                  "#include \"probe_surface.glsl\"\n"
+                                  "#/**/include \"probe_unscanned.glsl\"\n"
+                                  "layout(location = 0) out vec4 oColor;\n"
+                                  "void main() { oColor = vec4(GE_Probe() + GE_ProbeBrdf()); }\n";
+    const ShaderProgramCompileRequest request = MakeInlineRequest(cache, tree.Root / "probe.frag", "probe", kFrag, "fs");
+
+    ShaderProgramCompileResult first{};
+    COMPILE_OR_SKIP(request, first);
+    ASSERT_EQ(first.includeClosurePaths.size(), 2u);
+    EXPECT_EQ(fs::path(first.includeClosurePaths[1]).filename().string(), "probe_unscanned.glsl");
+    const uint64_t afterFirst = ShaderCompileService::GetTotalCompilations();
+
+    ShaderProgramCompileResult hit{};
+    std::string err;
+    ASSERT_TRUE(ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, hit, &err)) << err;
+    EXPECT_EQ(ShaderCompileService::GetTotalCompilations(), afterFirst) << "an unchanged program must hit";
+    EXPECT_EQ(hit.includeClosurePaths, first.includeClosurePaths) << "the hit did not list the unscanned include";
+
+    RewritePreservingMtimeAndLength(unscanned, kProbeBrdfV2);
+    ShaderProgramCompileResult edited{};
+    ASSERT_TRUE(ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, edited, &err)) << err;
+    EXPECT_EQ(edited.outputDir, first.outputDir) << "the unscanned include entered the key";
+    EXPECT_EQ(ShaderCompileService::GetTotalCompilations(), afterFirst + 1)
+        << "the hit served a program built from the unscanned include before its edit";
+}
+
+// A failed compile names its defines in order, joined by ", ", so that they can be compared with a cook's.
+TEST(ShaderCompileCacheKey, AFailedCompileNamesItsDefines)
+{
+    if (!ShaderCompileService::IsCompilerAvailable())
+        GTEST_SKIP() << "no shader compiler in this target";
+    TempTree tree("ge_cachekey_failed_defines");
+    ShaderProgramCompileRequest request = MakeInlineRequest(tree.Root / "Cache", tree.Root / "probe.vert", "probe",
+                                                            "#version 450\nvoid main() { GE_Undefined(); }\n");
+    request.stages[0].defines = {"GE_FIRST=1", "", "GE_THIRD"};
+
+    ShaderProgramCompileResult result{};
+    std::string err;
+    ASSERT_FALSE(ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, result, &err));
+    EXPECT_NE(err.find("\nDefines: GE_FIRST=1, , GE_THIRD\n"), std::string::npos) << err;
+}
+
+namespace
+{
+// The error lines that a log sink receives while it is registered.
+struct CapturedErrors
+{
+    std::mutex Mutex;
+    std::vector<std::string> Lines;
+};
+} // namespace
+
+// An include that resolves nowhere is logged with every path that the compiler searched, in search order.
+TEST(ShaderCompileCacheKey, AnUnresolvedIncludeLogsEverySearchedPath)
+{
+    TempTree tree("ge_cachekey_unresolved_include");
+    const fs::path rootA = tree.Root / "RootA";
+    const fs::path rootB = tree.Root / "RootB";
+    auto request = MakeInlineRequest(tree.Root / "Cache", tree.Root / "probe.vert", "probe",
+                                     "#version 450\n#include \"probe_missing.glsl\"\nvoid main() { }\n");
+    request.includeDirs = {rootA, rootB};
+
+    Logger::Log::Initialize({});
+    auto sink = std::make_unique<Logger::CallbackSink>();
+    Logger::CallbackSink* sinkPointer = sink.get();
+    auto captured = std::make_shared<CapturedErrors>();
+    const std::uint64_t callbackId = sinkPointer->RegisterCallback(
+        [captured](const Logger::LogMessage& message)
+        {
+            std::lock_guard lock(captured->Mutex);
+            captured->Lines.emplace_back(message.Message.c_str());
+        });
+    Logger::Log::AddSink(std::move(sink));
+
+    ShaderProgramCompileResult result{};
+    COMPILE_OR_SKIP(request, result);
+    Logger::Log::Flush();
+    sinkPointer->UnregisterCallback(callbackId);
+
+    const std::string operand = "probe_missing.glsl";
+    const std::string searched = "Searched: [" + GameEngine::PathToUtf8(tree.Root / operand) + ", " +
+                                 GameEngine::PathToUtf8(rootA / operand) + ", " +
+                                 GameEngine::PathToUtf8(rootB / operand) + ", " +
+                                 GameEngine::PathToUtf8(tree.Root / operand) + "]";
+    std::lock_guard lock(captured->Mutex);
+    const bool logged = std::any_of(captured->Lines.begin(), captured->Lines.end(),
+                                    [&searched](const std::string& line) { return line.find(searched) != std::string::npos; });
+    EXPECT_TRUE(logged) << "no error line holds " << searched;
 }
 
 // --- Shared includes are read once ------------------------------------------

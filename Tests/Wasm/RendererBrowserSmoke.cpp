@@ -128,10 +128,10 @@ void Frame()
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
     const float phase = static_cast<float>(s.Frame) * 0.02f;
-    pass.clearColorValue[0][0] = 0.1f;
-    pass.clearColorValue[0][1] = 0.2f + 0.15f * std::sin(phase);
-    pass.clearColorValue[0][2] = 0.45f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 0.1f;
+    pass.clearColorValue[0].g = 0.2f + 0.15f * std::sin(phase);
+    pass.clearColorValue[0].b = 0.45f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     commandList->BeginRenderPass(pass);

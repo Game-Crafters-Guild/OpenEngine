@@ -29,12 +29,12 @@ bool BuildCircleBasis(const Vector3& normal, Vector3& outTangent, Vector3& outBi
 }
 
 // Point `index` of a `segments`-segment circle; index `segments` closes it.
-Vector3 CirclePoint(const Vector3& center,
-                    const Vector3& tangent,
-                    const Vector3& bitangent,
-                    float radius,
-                    int index,
-                    int segments)
+GizmoPoint CirclePoint(const GizmoPoint& center,
+                       const Vector3& tangent,
+                       const Vector3& bitangent,
+                       float radius,
+                       int index,
+                       int segments)
 {
     const float t = static_cast<float>(index) / static_cast<float>(segments);
     const float a = t * 2.0f * Mathematics::Pi;
@@ -44,31 +44,30 @@ Vector3 CirclePoint(const Vector3& center,
 }
 } // namespace
 
-bool BuildThickLineQuad(const GizmoRenderContext& context,
-                        const Mathematics::Vector3& a,
-                        const Mathematics::Vector3& b,
-                        float thickness,
-                        bool constantScreenSpaceWidth,
-                        bool smartDistanceScaling,
-                        std::array<Mathematics::Vector3, 6>& outVertices)
+std::optional<std::array<GizmoPoint, 6>> BuildThickLineQuad(const GizmoRenderContext& context,
+                                                            const GizmoPoint& a,
+                                                            const GizmoPoint& b,
+                                                            float thickness,
+                                                            bool constantScreenSpaceWidth,
+                                                            bool smartDistanceScaling)
 {
-    const Vector3* camPos = context.GetCameraWorldPosition();
-    if (!camPos)
-        return false;
+    const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition();
+    if (!eye)
+        return std::nullopt;
 
     const Vector3 seg = b - a;
     if (seg.LengthSquared() < kDegenerateLengthSq)
-        return false;
+        return std::nullopt;
 
     // Compute a screen-aligned perpendicular: cross(segDir, viewDir) gives a
     // vector that lies in the segment plane and is perpendicular to the view
     // direction, which makes the quad face the camera.
-    const Vector3 mid = (a + b) * 0.5f;
-    const Vector3 view = mid - *camPos;
+    const GizmoPoint mid = GizmoPoint::Midpoint(a, b);
+    const Vector3 view = mid - context.ToDrawFrame(*eye);
     Vector3 perp = Vector3::Cross(seg, view);
     const float perpLenSq = perp.LengthSquared();
     if (perpLenSq < kDegenerateLengthSq)
-        return false;
+        return std::nullopt;
     perp = perp * (1.0f / std::sqrt(perpLenSq));
 
     // In ortho mode (2D view, ortho 3D), camera-to-segment distance no longer
@@ -94,17 +93,16 @@ bool BuildThickLineQuad(const GizmoRenderContext& context,
     }
 
     const Vector3 offset = perp * worldHalfWidth;
-    const Vector3 p0 = a - offset;
-    const Vector3 p1 = a + offset;
-    const Vector3 p2 = b + offset;
-    const Vector3 p3 = b - offset;
-    outVertices = {p0, p1, p2, p0, p2, p3};
-    return true;
+    const GizmoPoint p0 = a - offset;
+    const GizmoPoint p1 = a + offset;
+    const GizmoPoint p2 = b + offset;
+    const GizmoPoint p3 = b - offset;
+    return std::array<GizmoPoint, 6>{p0, p1, p2, p0, p2, p3};
 }
 
 void DrawThickLine(GizmoRenderContext& context,
-                   const Mathematics::Vector3& a,
-                   const Mathematics::Vector3& b,
+                   const GizmoPoint& a,
+                   const GizmoPoint& b,
                    const Color& color,
                    float thickness,
                    bool constantScreenSpaceWidth,
@@ -116,10 +114,10 @@ void DrawThickLine(GizmoRenderContext& context,
     {
         if ((b - a).LengthSquared() < kDegenerateLengthSq)
             return;
-        std::array<Vector3, 6> quad;
-        if (BuildThickLineQuad(context, a, b, thickness, constantScreenSpaceWidth, smartDistanceScaling, quad))
+        if (const auto quad =
+                BuildThickLineQuad(context, a, b, thickness, constantScreenSpaceWidth, smartDistanceScaling))
         {
-            context.DrawTriangles(quad.data(), quad.size(), color);
+            context.DrawTriangles(quad->data(), quad->size(), color);
             return;
         }
     }
@@ -128,24 +126,24 @@ void DrawThickLine(GizmoRenderContext& context,
 }
 
 void AppendThickLineTriangles(const GizmoRenderContext& context,
-                              const Mathematics::Vector3& a,
-                              const Mathematics::Vector3& b,
+                              const GizmoPoint& a,
+                              const GizmoPoint& b,
                               float thickness,
                               bool constantScreenSpaceWidth,
                               bool smartDistanceScaling,
-                              std::vector<Mathematics::Vector3>& outVertices)
+                              std::vector<GizmoPoint>& outVertices)
 {
     if (thickness <= kThinLineThickness)
         return;
 
-    std::array<Vector3, 6> quad;
-    if (!BuildThickLineQuad(context, a, b, thickness, constantScreenSpaceWidth, smartDistanceScaling, quad))
+    const auto quad = BuildThickLineQuad(context, a, b, thickness, constantScreenSpaceWidth, smartDistanceScaling);
+    if (!quad)
         return;
-    outVertices.insert(outVertices.end(), quad.begin(), quad.end());
+    outVertices.insert(outVertices.end(), quad->begin(), quad->end());
 }
 
 void DrawThickWireCircle(GizmoRenderContext& context,
-                         const Mathematics::Vector3& center,
+                         const GizmoPoint& center,
                          const Mathematics::Vector3& normal,
                          float radius,
                          const Color& color,
@@ -161,23 +159,23 @@ void DrawThickWireCircle(GizmoRenderContext& context,
     if (!BuildCircleBasis(normal, tangent, bitangent))
         return;
 
-    Vector3 prev = CirclePoint(center, tangent, bitangent, radius, 0, segments);
+    GizmoPoint prev = CirclePoint(center, tangent, bitangent, radius, 0, segments);
     for (int i = 1; i <= segments; ++i)
     {
-        const Vector3 p = CirclePoint(center, tangent, bitangent, radius, i, segments);
+        const GizmoPoint p = CirclePoint(center, tangent, bitangent, radius, i, segments);
         DrawThickLine(context, prev, p, color, thickness, constantScreenSpaceLineWidth, smartDistanceScaling);
         prev = p;
     }
 }
 
 void AppendThickWireCircleTriangles(const GizmoRenderContext& context,
-                                    const Mathematics::Vector3& center,
+                                    const GizmoPoint& center,
                                     const Mathematics::Vector3& normal,
                                     float radius,
                                     float thickness,
                                     bool constantScreenSpaceLineWidth,
                                     bool smartDistanceScaling,
-                                    std::vector<Mathematics::Vector3>& outVertices,
+                                    std::vector<GizmoPoint>& outVertices,
                                     int segments)
 {
     if (radius <= 0.0f || segments < 3)
@@ -187,10 +185,10 @@ void AppendThickWireCircleTriangles(const GizmoRenderContext& context,
     if (!BuildCircleBasis(normal, tangent, bitangent))
         return;
 
-    Vector3 prev = CirclePoint(center, tangent, bitangent, radius, 0, segments);
+    GizmoPoint prev = CirclePoint(center, tangent, bitangent, radius, 0, segments);
     for (int i = 1; i <= segments; ++i)
     {
-        const Vector3 p = CirclePoint(center, tangent, bitangent, radius, i, segments);
+        const GizmoPoint p = CirclePoint(center, tangent, bitangent, radius, i, segments);
         AppendThickLineTriangles(context, prev, p, thickness, constantScreenSpaceLineWidth,
                                  smartDistanceScaling, outVertices);
         prev = p;

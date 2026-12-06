@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine
 {
@@ -46,6 +47,20 @@ struct BuildCacheRecord
 
 inline constexpr const char* kBuildCacheFileName = "last_build.txt";
 
+// <cacheRoot>/NativeScripts/<configuration>: the native module cache of one engine build configuration.
+// `cacheRoot` is a project's .Cache folder or a package module's CacheDir.
+std::filesystem::path NativeModuleCacheDir(const std::filesystem::path& cacheRoot, std::string_view configuration);
+
+// The record of `configuration` that names a DLL under `root` (a project root, whose caches are in
+// its .Cache folder, or a package module's CacheDir), and its build folder in `outBuildDir`.
+// nullopt, with `outBuildDir` empty, when no cache of that configuration has one.
+std::optional<BuildCacheRecord> FindNativeModuleBuildRecord(const std::filesystem::path& root,
+                                                            std::string_view configuration,
+                                                            std::filesystem::path& outBuildDir);
+
+// The configurations, sorted, whose cache under `root` (as above) has a record that names a DLL.
+std::vector<std::string> FindNativeModuleBuildConfigurations(const std::filesystem::path& root);
+
 // Packaged games stage this marker beside the record, naming the engine identity the
 // game actually ships. The Player refuses the recorded DLL when it differs from the
 // record's AbiDigest — a stale user DLL against a patched engine is UB otherwise.
@@ -58,14 +73,19 @@ std::optional<BuildCacheRecord> ReadBuildCacheRecord(const std::filesystem::path
 // Writes <dir>/last_build.txt (creating <dir>); false on I/O failure.
 bool WriteBuildCacheRecord(const std::filesystem::path& dir, const BuildCacheRecord& record);
 
+// The copy that <activeDir>/<moduleName>.stamp names: the image of the module's newest link, which the
+// step after the link copied with its debug data into a folder of its own (StampNativeModule.cmake).
+// Empty when there is no stamp.
+std::filesystem::path ReadModuleStamp(const std::filesystem::path& activeDir, std::string_view moduleName);
+
+// The extension of the stamp file above: <moduleName>.stamp.
+inline constexpr const char* kModuleStampExtension = ".stamp";
+
 // First line of <dir>/engine_abi.txt, or empty when absent (dev caches have none).
 std::string ReadEngineAbiMarker(const std::filesystem::path& dir);
 bool WriteEngineAbiMarker(const std::filesystem::path& dir, const std::string& abiDigest);
 
-// FNV-1a over `data`, chainable via `seed`: pass a prior result to keep hashing one
-// logical stream across several pieces. Shared by the digests below, the manager's
-// content-addressed shadow-copy naming, and the full staleness digest.
-std::uint64_t Fnv1aHash(std::string_view data, std::uint64_t seed = 0xcbf29ce484222325ULL);
+// The 16 lowercase hex digits of `hash`: the digests and the stamps that the records store.
 std::string ToHexDigest(std::uint64_t hash);
 
 // Hash of the ABI inputs alone: config + the Engine binary's link stamp + compile

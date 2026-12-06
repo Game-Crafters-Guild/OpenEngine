@@ -27,8 +27,10 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 
 The full `SurfaceInput` / `SurfaceOutput` field lists live in `Engine/Modules/Rendering/Shaders/Includes/surface_io.glsl`: the input carries UVs, world position/normal/tangent, view direction, vertex color, per-slot UV transforms. The output carries the complete OpenPBR surface (base/metallic/roughness/normal/emissive/opacity plus coat, sheen, fuzz, anisotropy, subsurface, transmission, thin-film lanes). Start from `DefaultSurfaceOutput()` and write only what you use.
 
+A surface that writes no normal shades with the mesh normal: `DefaultSurfaceOutput()` starts `normalWS`, `coatNormalWS` and `bentNormalWS` from the interpolated normal of the fragment (`sIn.normalWS`). Write `o.normalWS` only when the surface changes the normal, for example from a normal map.
+
 :::caution[Rules]
-No `#version`, no `layout(...)` declarations, no descriptor bindings: the adapter owns those. Read material parameters only through `Mat` (the per-instance material row the adapter fetches for you). Helper functions are fine. The file is included into the adapter as-is.
+No `#version`, no `layout(...)` declarations, no descriptor bindings: the adapter owns those. Read material parameters through the properties you declare (`Props.<name>`, §4). A surface that declares none reads the material row `Mat` directly. Helper functions are fine. The file is included into the adapter as-is.
 :::
 
 ### Where the file can live
@@ -125,8 +127,15 @@ A vertex modifier that moves vertices declares the largest distance it can move 
 
 - The first value is a distance in meters in the mesh's local space, at any time, on any instance. Culling widens each instance's bounding sphere by this distance times the instance's largest axis scale.
 - `scaledBy=` names a property the displacement grows with. The distance is multiplied by the absolute value of a `float` property, or by the length of the first three components of a vector property.
-- A modifier with no declaration culls on its mesh bounds alone. For a modifier that moves positions, `vec3 ModifyVertex(vec3 position, InstanceData inst)`, the log and the material inspector's **Deformation Envelope** row say so. A modifier that writes the whole vertex output belongs to a draw path that culls its own geometry, so neither reports it. A declaration that is negative, not a number, declared twice, or scaled by a `bool`, `int` or `enum` property or by a property the shader does not declare is refused with the fix in the message, and culling uses the mesh bounds alone. The shader still compiles.
-- The envelope changes culling only. Level-of-detail selection keeps using the mesh bounds.
+- A modifier with no declaration culls on its mesh bounds alone. For a modifier that moves positions, `vec3 ModifyVertex(vec3 position, InstanceData inst)`, the log and the material inspector's **Deformation Envelope** row (the row below **Deformation** in the Advanced Shader section) say so; hover its value for the message. A modifier that writes the whole vertex output belongs to a draw path that culls its own geometry, so neither reports it. A declaration that is negative, not a number, declared twice, or scaled by a `bool`, `int` or `enum` property or by a property the shader does not declare is refused with the fix in the message, and culling uses the mesh bounds alone. The shader still compiles.
+- When the envelope of a modifier that moves positions comes to exactly 0 m (a declared `0`, or a `scaledBy=` property at 0), the engine draws the material as still: an opaque material's shadows draw without the modifier, and the material writes no motion vectors for the modifier. At that value the modifier must return the input position unchanged. Nothing checks this: a modifier that still moves vertices at 0 m draws correctly on screen, but its shadows stay at the rest pose.
+- Level-of-detail selection keeps using the mesh bounds.
+
+### Motion vectors of a vertex modifier
+
+A material whose `vec3 ModifyVertex(vec3 position, InstanceData inst)` moves vertices writes motion vectors that follow the moved vertices, so TAA and screen-space reflections track them. The engine runs the modifier for this frame and for the previous frame. Each run gets its own `inst.modelMatrix` and its own deformation time: `inst.deformationTimeSeconds` and `inst.deformationScrollSeconds`. Animate a modifier with these two fields. Everything else the modifier reads takes this frame's value in both runs: `Light.uTimeParams`, material properties. A modifier that animates with `Light.uTimeParams` writes no motion for that animation.
+
+On a skinned mesh, each run gets that frame's skin pose, so the motion vectors carry the animation and the modifier together. On the first frame of an animation there is no previous pose, and the vectors carry only the modifier and the transform. Under the compatibility profile, a view writes the skin's and the transform's motion, but not the modifier's. A letterboxed view writes no exact motion: its pixels reproject from the camera alone.
 
 ## 5 · Keywords (static variants)
 
@@ -139,7 +148,7 @@ A material enables named keywords; the surface consumes them as `GE_USER_<NAME>`
 #endif
 ```
 
-Names are sanitized to uppercase identifiers, reserved engine defines are rejected, and each material compiles *one* fixed set (max 8): no combinatorial variant explosion.
+Names are sanitized to uppercase identifiers. A name that is an engine define (such as `ALPHA_TEST`), or that starts with `LIGHTING_MODEL_`, is skipped with a warning. Each material compiles *one* fixed set (max 8): no combinatorial variant explosion.
 
 :::caution[Silent-typo caveat: this section's "keywords" list only]
 Nothing yet cross-checks that a material keyword is consumed by the surface (or that an `#ifdef GE_USER_X` has a matching keyword), so a misspelled entry in the `.material` `"keywords"` array is a silent no-op: check the spelling on both sides. This is a different mechanism from `@property` declarations (§4), where a typo is a *hard compile error* with a `file:line` in the Shader Errors panel, including `keyword=` itself, which §4's parser rejects outright until the variant-key plumbing lands.
@@ -179,7 +188,9 @@ Nothing yet cross-checks that a material keyword is consumed by the surface (or 
 }
 ```
 
-The editor writes GUID references alongside paths when you assign assets through the inspector. Hand-authored paths self-heal into GUIDs. `alphaMode` owns blending: the shader just writes `o.opacity` (`Mask` discards below the adapter's `alphaCutoff` property; declare it in your surface to expose the slider; `Blend` composites it). A key no declaration owns is stored but never reaches the shader. The inspector lists it with the nearest declared name.
+The editor writes GUID references alongside paths when you assign assets through the inspector. Hand-authored paths self-heal into GUIDs. `alphaMode` owns blending: the shader just writes `o.opacity` (`Mask` discards below the adapter's `alphaCutoff` property; declare it in your surface to expose the slider; `Blend` composites it by the material's [blend](material-properties-and-emission.mdx#blend)). A key no declaration owns is stored but never reaches the shader. The inspector lists it with the nearest declared name.
+
+`specularIor`, `transmissionWeight` and `transmissionColor` work the same way: declare one in your surface (for example `// @property float transmissionWeight default=0 range=0,1`) and `DefaultSurfaceOutput()` starts from the material's value, which your surface can still overwrite per pixel. A surface that declares other properties but not this one uses the default (IOR 1.5, no transmission). When the material file sets a different value, the inspector names the value in one warning line ("1 value in this material is not used by its shader: `specularIor`."); its tooltip gives the value the shader uses in its place. Two buttons follow: **Remove Unused Values** takes the values out of the material file and changes nothing else in it (Undo brings them back), and **Copy Shader Lines** copies the declaration lines to paste into your surface file. The transmission keys are named only on a material with transmission on, and `alphaCutoff` only on a material with `alphaMode` `Mask`. A surface that declares no properties reads these values from the material row.
 
 ## 8 · The iteration loop
 

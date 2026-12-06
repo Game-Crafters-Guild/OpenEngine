@@ -8,10 +8,14 @@
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Core/WebGpuPushConstantRing.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
+#include "Rendering/Materials/MaterialHelper.h"
 #include "Engine/Rendering/LensFlareRenderFeature.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Sky/SkyRenderer.h"
+#include "Source/Materials/Shader/SpirvInstructions.h"
+#include "Types/Color.h"
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -19,9 +23,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -188,10 +196,10 @@ TEST(WebGpuDeviceSmoke, RenderPassClearReadsBackExactColor)
     pass.clearColor[0] = true;
     // 0.25/0.5/0.75/1 land on exact 8-bit values (64/128/191... 0.75*255 =
     // 191.25 → use values with exact byte mappings instead).
-    pass.clearColorValue[0][0] = 64.0f / 255.0f;
-    pass.clearColorValue[0][1] = 128.0f / 255.0f;
-    pass.clearColorValue[0][2] = 192.0f / 255.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 64.0f / 255.0f;
+    pass.clearColorValue[0].g = 128.0f / 255.0f;
+    pass.clearColorValue[0].b = 192.0f / 255.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     commandList->BeginRenderPass(pass);
@@ -337,6 +345,25 @@ const uint32_t kStorageWriteKernel[] = {
 0x000100fd, 0x00010038,
 };
 } // namespace
+
+// wgpu-native returns a module for a shader it cannot compile, and a pipeline built from that
+// module aborts the process; the device refuses the module, so the pipeline comes back invalid.
+TEST(WebGpuDeviceSmoke, AComputeShaderWgpuCannotCompileIsRefusedRatherThanBuilt)
+{
+    auto device = CreateWebGpuDevice();
+    ASSERT_NE(device, nullptr);
+
+    constexpr std::string_view kUncompilableKernel =
+        "@compute @workgroup_size(1) fn main() { let value: u32 = noSuchValue; }";
+    ComputePipelineDesc pipelineDesc{};
+    pipelineDesc.ComputeShader =
+        std::make_shared<const std::vector<uint8_t>>(kUncompilableKernel.begin(), kUncompilableKernel.end());
+    pipelineDesc.DebugName = "WebGpuSmoke.UncompilableCompute";
+    const ComputePipelineId pipelineId = device->InternComputePipeline(pipelineDesc);
+    EXPECT_FALSE(device->GetOrCreateComputePipeline(pipelineId).IsValid());
+
+    device->Shutdown();
+}
 
 TEST(WebGpuDeviceSmoke, ComputeDispatchThroughSpirvIngestion)
 {
@@ -492,10 +519,10 @@ void CheckTriangleCoverage(bool indirect)
     pass.colorTargets[0] = target;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][0] = 0.0f;
-    pass.clearColorValue[0][1] = 0.0f;
-    pass.clearColorValue[0][2] = 0.0f;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].r = 0.0f;
+    pass.clearColorValue[0].g = 0.0f;
+    pass.clearColorValue[0].b = 0.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     commandList->BeginRenderPass(pass);
@@ -609,7 +636,7 @@ TEST(WebGpuDeviceSmoke, DrawWithoutARenderPipelineIsRefusedRatherThanDrawnWithTh
     pass.colorTargets[0] = target;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     pass.clearDepth = false;
     commandList->BeginRenderPass(pass);
@@ -785,7 +812,7 @@ void ExpectGreenTriangleThroughVertexLayout(const GraphicsPipelineDesc& layout)
     pass.colorTargets[0] = target;
     pass.colorTargetCount = 1;
     pass.clearColor[0] = true;
-    pass.clearColorValue[0][3] = 1.0f;
+    pass.clearColorValue[0].a = 1.0f;
     pass.depthTarget = INVALID_TEXTURE_HANDLE;
     commandList->BeginRenderPass(pass);
     commandList->SetPipeline(pipeline);
@@ -966,10 +993,10 @@ TEST(WebGpuDeviceSmoke, WindowedPresentation)
         pass.colorTargets[0] = backbuffer;
         pass.colorTargetCount = 1;
         pass.clearColor[0] = true;
-        pass.clearColorValue[0][0] = 0.1f;
-        pass.clearColorValue[0][1] = 0.1f + 0.8f * (static_cast<float>(frame) / 60.0f);
-        pass.clearColorValue[0][2] = 0.3f;
-        pass.clearColorValue[0][3] = 1.0f;
+        pass.clearColorValue[0].r = 0.1f;
+        pass.clearColorValue[0].g = 0.1f + 0.8f * (static_cast<float>(frame) / 60.0f);
+        pass.clearColorValue[0].b = 0.3f;
+        pass.clearColorValue[0].a = 1.0f;
         pass.depthTarget = INVALID_TEXTURE_HANDLE;
         pass.clearDepth = false;
         commandList->BeginRenderPass(pass);
@@ -1378,8 +1405,8 @@ TEST(WebGpuDeviceSmoke, PushConstantRingRefusesDrawsPastItsSlotsAndKeepsTheFrame
 
     constexpr uint32_t kRingSlots = kWebGpuPushConstantSlotsPerFrame;
     constexpr uint32_t kRefused = 37;
-    const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
-    const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    constexpr ColorLinear red(1.0f, 0.0f, 0.0f);
+    constexpr ColorLinear green(0.0f, 1.0f, 0.0f);
     constexpr const char* kLiveLine = "ring probe capture live";
 
     std::vector<std::string> lines;
@@ -1389,20 +1416,20 @@ TEST(WebGpuDeviceSmoke, PushConstantRingRefusesDrawsPastItsSlotsAndKeepsTheFrame
         ASSERT_TRUE(device->BeginFrame());
         auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
         commandList->Begin();
-        const auto drawPass = [&](const char* name, TextureHandle target, uint32_t draws, const float* shade) {
+        const auto drawPass = [&](const char* name, TextureHandle target, uint32_t draws, const ColorLinear& shade) {
             commandList->BeginEvent(name);
             RenderPassDesc pass{};
             pass.colorTargets[0] = target;
             pass.colorTargetCount = 1;
             pass.clearColor[0] = true;
-            pass.clearColorValue[0][2] = 1.0f;
-            pass.clearColorValue[0][3] = 1.0f;
+            pass.clearColorValue[0].b = 1.0f;
+            pass.clearColorValue[0].a = 1.0f;
             pass.depthTarget = INVALID_TEXTURE_HANDLE;
             commandList->BeginRenderPass(pass);
             commandList->SetPipeline(pipeline);
             commandList->SetViewport(0.0f, 0.0f, static_cast<float>(kSize), 1.0f);
             commandList->SetScissor(0, 0, kSize, 1);
-            commandList->SetConstants(0, 0, 4 * sizeof(float), shade);
+            commandList->SetConstants(0, 0, sizeof(shade), &shade);
             for (uint32_t draw = 0; draw < draws; ++draw)
                 commandList->Draw(3, 1);
             commandList->EndRenderPass();
@@ -1456,14 +1483,14 @@ namespace
 PipelineHandle CreateStorageWriteKernel(IDevice& device, uint32_t x, uint32_t y, const char* name)
 {
     std::vector<uint32_t> words(std::begin(kStorageWriteKernel), std::end(kStorageWriteKernel));
-    for (size_t at = 0; at + 5 < words.size(); ++at)
+    const std::optional<std::span<const uint32_t>> localSize =
+        SpirvExecutionModeOperands(words, Spirv::kExecutionModeLocalSize);
+    EXPECT_TRUE(localSize.has_value() && localSize->size() == 3u);
+    if (localSize && localSize->size() == 3u)
     {
-        if (words[at] == 0x00060010u && words[at + 2] == 0x11u)
-        {
-            words[at + 3] = x;
-            words[at + 4] = y;
-            break;
-        }
+        const size_t operandOffset = static_cast<size_t>(localSize->data() - words.data());
+        words[operandOffset] = x;
+        words[operandOffset + 1u] = y;
     }
     DescriptorSetLayoutDesc layoutDesc{};
     DescriptorBinding binding{};
@@ -1594,7 +1621,7 @@ TEST(WebGpuDeviceSmoke, HandBuiltPassLayoutsDeclareTheShadersReadOnlyStorage)
 // (sun_glare.vert's probe of the scene depth): the texture at its binding, the split sampler at
 // binding + 64, and a textureLoad whose result reaches the position, so the binding stays live.
 // One triangle covers the whole target at the fetched depth (0: WebGPU zero-fills a new texture).
-// WGSL rather than SPIR-V: the native backend's SPIR-V front end does not take a combined sampler.
+// WGSL rather than SPIR-V: keeps the probe readable without embedding SPIR-V words.
 // The GLSL it stands for:
 //
 //     layout(set = 0, binding = 0) uniform sampler2D uDepth;
@@ -1693,7 +1720,7 @@ TEST(WebGpuDeviceSmoke, ATexelFetchedCombinedSamplerBindsADepthTexture)
         pass.colorTargets[0] = target;
         pass.colorTargetCount = 1;
         pass.clearColor[0] = true;
-        pass.clearColorValue[0][3] = 1.0f;
+        pass.clearColorValue[0].a = 1.0f;
         pass.depthTarget = INVALID_TEXTURE_HANDLE;
         commandList->BeginRenderPass(pass);
         commandList->SetPipeline(pipeline);
@@ -1723,5 +1750,305 @@ TEST(WebGpuDeviceSmoke, ATexelFetchedCombinedSamplerBindsADepthTexture)
     device->DestroySampler(sampler);
     device->DestroyTexture(depth);
     device->DestroyTexture(target);
+    device->Shutdown();
+}
+
+// Each DepthMinMax compute package (32x32, 16x16 and 8x8) must compile into a
+// valid compute pipeline on native WebGPU and write the expected per-tile
+// reverse-Z (Zmin, Zmax) bounds, reporting (UINT_MAX, 0) for a tile showing sky.
+TEST(WebGpuDeviceSmoke, DepthMinMaxComputePackagesBuildAndReduceDepth)
+{
+    auto device = CreateWebGpuDevice();
+    if (!device)
+        GTEST_SKIP() << "WebGPU adapter not available";
+
+    constexpr uint32_t kWidth = 64;
+    constexpr uint32_t kHeight = 32;
+    constexpr uint32_t kTileSize = 32;
+    constexpr uint32_t kTilesX = kWidth / kTileSize;
+    constexpr uint32_t kTilesY = kHeight / kTileSize;
+    constexpr float kFarOpaque = 0.25f;
+    constexpr float kNearOpaque = 0.75f;
+
+    // Tile 0 (left 32x32): all opaque in [kFarOpaque, kNearOpaque].
+    // Tile 1 (right 32x32): contains a sky pixel (0.0), so no far bound.
+    std::vector<float> depth(kWidth * kHeight, kNearOpaque);
+    depth[0] = kFarOpaque;
+    depth[kTileSize] = ReverseZ::kClearFar;
+
+    TextureDesc depthDesc{};
+    depthDesc.width = kWidth;
+    depthDesc.height = kHeight;
+    depthDesc.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
+    depthDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
+    depthDesc.debugName = "WebGpuSmoke.DepthMinMax.Depth";
+    const TextureHandle depthTexture = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(depthTexture.IsValid());
+
+    BufferDesc uploadDesc{};
+    uploadDesc.size = depth.size() * sizeof(float);
+    uploadDesc.usage = static_cast<uint32_t>(BufferUsage::TransferSrc);
+    uploadDesc.memoryUsage = BufferMemoryUsage::Upload;
+    const BufferHandle uploadBuffer = device->CreateBuffer(uploadDesc);
+    ASSERT_TRUE(uploadBuffer.IsValid());
+    device->UpdateBuffer(uploadBuffer, 0, uploadDesc.size, depth.data());
+
+    constexpr uint64_t kResultBytes = kTilesX * kTilesY * 2 * sizeof(uint32_t);
+    BufferDesc storageDesc{};
+    storageDesc.size = kResultBytes;
+    storageDesc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferSrc | BufferUsage::TransferDst);
+    storageDesc.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    const BufferHandle storageBuffer = device->CreateBuffer(storageDesc);
+    ASSERT_TRUE(storageBuffer.IsValid());
+
+    BufferDesc readbackDesc{};
+    readbackDesc.size = kResultBytes;
+    readbackDesc.usage = static_cast<uint32_t>(BufferUsage::TransferDst);
+    readbackDesc.memoryUsage = BufferMemoryUsage::Readback;
+    const BufferHandle readbackBuffer = device->CreateBuffer(readbackDesc);
+    ASSERT_TRUE(readbackBuffer.IsValid());
+
+    const SamplerHandle sampler = device->CreateSampler(SamplerDesc::PointClamp("WebGpuSmoke.DepthMinMax"));
+    ASSERT_TRUE(sampler.IsValid());
+
+    struct Variant
+    {
+        const char* Package;
+        uint32_t Threads;
+    };
+    const Variant variants[] = {
+        {"Shaders/cluster_depth_minmax.shaderpkg", 32u},
+        {"Shaders/cluster_depth_minmax_t16.shaderpkg", 16u},
+        {"Shaders/cluster_depth_minmax_t8.shaderpkg", 8u},
+    };
+    const uint32_t maxInvocations = device->GetCapabilities().maxComputeWorkGroupSize;
+
+    for (const Variant& variant : variants)
+    {
+        if (variant.Threads * variant.Threads > maxInvocations)
+            continue;
+        SCOPED_TRACE(variant.Package);
+
+        ShaderPackage package{};
+        std::string error;
+        ASSERT_TRUE(LoadShaderPkg(variant.Package, device->PreferredShaderSource(), package, &error)) << error;
+        const auto computeStage = package.stageBytes.find("cs");
+        ASSERT_NE(computeStage, package.stageBytes.end());
+
+        ComputePipelineDesc pipelineDesc{};
+        pipelineDesc.ComputeShader = std::make_shared<const std::vector<uint8_t>>(computeStage->second);
+        pipelineDesc.DebugName = std::string("Pipeline.ComputeShader.DepthMinMax.") + std::to_string(variant.Threads);
+
+        DescriptorSetLayoutDesc set0Layout{};
+        auto captureSet0 = [&set0Layout](uint32_t setIndex, DescriptorSetLayoutDesc& layout) {
+            if (setIndex == 0)
+                set0Layout = layout;
+        };
+        ASSERT_TRUE(MaterialHelper::ApplyShaderMetaToComputeDesc(
+            *device, package.meta, pipelineDesc, MaterialBuilder::MergeMode::Auto, {true, 128}, captureSet0, &error))
+            << error;
+
+        std::vector<std::string> errorLines;
+        PipelineHandle pipeline{};
+        {
+            TestLog::ScopedEngineLogCapture capture(&errorLines, Logger::LogLevel::Error);
+            pipeline = device->GetOrCreateComputePipeline(device->InternComputePipeline(pipelineDesc));
+            Logger::Log::Flush();
+        }
+        ASSERT_TRUE(pipeline.IsValid()) << TestLog::FirstLineContaining(errorLines, "WebGPU error");
+        EXPECT_EQ(TestLog::CountLinesContaining(errorLines, "WebGPU error"), 0u)
+            << TestLog::FirstLineContaining(errorLines, "WebGPU error");
+
+        DescriptorSetDesc setDesc{};
+        setDesc.layout = set0Layout;
+        const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
+        ASSERT_TRUE(set.IsValid());
+
+        uint32_t depthBinding = 0;
+        DescriptorType depthType = DescriptorType::CombinedImageSampler;
+        ASSERT_TRUE(TryGetSet0BindingByName(package.meta, "DepthTex", depthBinding, depthType));
+        for (const auto& layoutBinding : set0Layout.bindings)
+        {
+            if (layoutBinding.binding == depthBinding)
+                depthType = layoutBinding.type;
+        }
+        DescriptorWrite depthWrite{.Binding = depthBinding, .Type = depthType, .Texture = depthTexture};
+        if (depthType == DescriptorType::CombinedImageSampler)
+            depthWrite.Sampler = sampler;
+        DescriptorWrite bufferWrite{.Binding = 1,
+                                    .Type = DescriptorType::StorageBuffer,
+                                    .Buffer = storageBuffer,
+                                    .Offset = 0,
+                                    .Range = kResultBytes};
+        const DescriptorWrite writes[] = {depthWrite, bufferWrite};
+        device->WriteDescriptorSet(set, writes);
+
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        commandList->CopyBufferToTextureSubresource(uploadBuffer, depthTexture, 0, 0, kWidth, kHeight);
+        commandList->FillBuffer(storageBuffer, 0, kResultBytes, 0xDEADBEEFu);
+        commandList->SetPipeline(pipeline);
+        commandList->BindDescriptorSet(0, set, pipeline);
+        commandList->Dispatch(kTilesX, kTilesY, 1);
+        commandList->CopyBuffer(storageBuffer, readbackBuffer, kResultBytes);
+        commandList->End();
+        device->ExecuteCommandLists({commandList.get()});
+        device->WaitForIdle();
+
+        std::array<std::array<uint32_t, 2>, kTilesX * kTilesY> tiles{};
+        const void* mapped = device->MapBuffer(readbackBuffer);
+        ASSERT_NE(mapped, nullptr);
+        std::memcpy(tiles.data(), mapped, kResultBytes);
+        device->UnmapBuffer(readbackBuffer);
+
+        EXPECT_EQ(tiles[0], (std::array<uint32_t, 2>{std::bit_cast<uint32_t>(kFarOpaque),
+                                                     std::bit_cast<uint32_t>(kNearOpaque)}));
+        EXPECT_EQ(tiles[1], (std::array<uint32_t, 2>{0xFFFFFFFFu, 0u}));
+
+        device->DestroyDescriptorSet(set);
+    }
+
+    device->DestroySampler(sampler);
+    device->DestroyBuffer(readbackBuffer);
+    device->DestroyBuffer(storageBuffer);
+    device->DestroyBuffer(uploadBuffer);
+    device->DestroyTexture(depthTexture);
+    device->Shutdown();
+}
+
+// copy.shaderpkg samples through the split layout on native WebGPU; depth_resolve (multisampled)
+// and visibility_union (write-only storage buffer) build with no WebGPU error.
+TEST(WebGpuDeviceSmoke, CombinedImageSamplerSpirvPackagesBuildAndSampleOnNativeWebGpu)
+{
+    auto device = CreateWebGpuDevice();
+    if (!device)
+        GTEST_SKIP() << "WebGPU adapter not available";
+
+    // Filtered combined sampler: Shaders/copy.shaderpkg samples uTex with texture(uTex, vUV).
+    ShaderPackage copyPackage{};
+    std::string error;
+    ASSERT_TRUE(LoadShaderPkg("Shaders/copy.shaderpkg", device->PreferredShaderSource(), copyPackage, &error)) << error;
+    const auto vertexStage = copyPackage.stageBytes.find("vs");
+    const auto fragmentStage = copyPackage.stageBytes.find("fs");
+    ASSERT_NE(vertexStage, copyPackage.stageBytes.end());
+    ASSERT_NE(fragmentStage, copyPackage.stageBytes.end());
+
+    GraphicsPipelineDesc copyDesc{};
+    copyDesc.VertexShader = std::make_shared<const std::vector<uint8_t>>(vertexStage->second);
+    copyDesc.PixelShader = std::make_shared<const std::vector<uint8_t>>(fragmentStage->second);
+    copyDesc.Rasterization.cullMode = CullModeFlagBits::None;
+    copyDesc.ColorBlend.attachments.emplace_back();
+    copyDesc.DebugName = "WebGpuSmoke.CopySpirv";
+    DescriptorSetLayoutDesc copySet0Layout{};
+    auto captureCopySet0 = [&copySet0Layout](uint32_t setIndex, DescriptorSetLayoutDesc& layout) {
+        if (setIndex == 0)
+            copySet0Layout = layout;
+    };
+    ASSERT_TRUE(MaterialHelper::ApplyShaderMetaToGraphicsDesc(
+        *device, copyPackage.meta, copyDesc, MaterialBuilder::MergeMode::Auto, {true, 128}, captureCopySet0, &error))
+        << error;
+
+    PipelineFormatKey formatKey{};
+    formatKey.ColorFormats[0] = TextureFormat::RGBA8_UNORM;
+    formatKey.ColorCount = 1;
+
+    constexpr uint32_t kSize = 64;
+    TextureDesc sourceDesc{};
+    sourceDesc.width = kSize;
+    sourceDesc.height = kSize;
+    sourceDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    sourceDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
+    const TextureHandle sourceTexture = device->CreateTexture(sourceDesc);
+    ASSERT_TRUE(sourceTexture.IsValid());
+
+    TextureDesc targetDesc{};
+    targetDesc.width = kSize;
+    targetDesc.height = kSize;
+    targetDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    targetDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::TransferSrc);
+    const TextureHandle targetTexture = device->CreateTexture(targetDesc);
+    ASSERT_TRUE(targetTexture.IsValid());
+
+    std::vector<uint8_t> greenPixels(kSize * kSize * 4u, 0u);
+    for (size_t pixelIndex = 0; pixelIndex < kSize * kSize; ++pixelIndex)
+    {
+        greenPixels[pixelIndex * 4u + 1u] = 255u;
+        greenPixels[pixelIndex * 4u + 3u] = 255u;
+    }
+    BufferDesc uploadDesc{};
+    uploadDesc.size = greenPixels.size();
+    uploadDesc.usage = static_cast<uint32_t>(BufferUsage::TransferSrc);
+    uploadDesc.memoryUsage = BufferMemoryUsage::Upload;
+    const BufferHandle uploadBuffer = device->CreateBuffer(uploadDesc);
+    ASSERT_TRUE(uploadBuffer.IsValid());
+    device->UpdateBuffer(uploadBuffer, 0, uploadDesc.size, greenPixels.data());
+
+    const SamplerHandle sampler = device->CreateSampler(SamplerDesc::MaterialLinearClamp("WebGpuSmoke.Copy"));
+    ASSERT_TRUE(sampler.IsValid());
+
+    std::vector<std::string> errorLines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&errorLines, Logger::LogLevel::Error);
+
+        const PipelineHandle copyPipeline =
+            device->GetOrCreateGraphicsPipeline(device->InternGraphicsPipeline(copyDesc), formatKey);
+        ASSERT_TRUE(copyPipeline.IsValid());
+
+        DescriptorSetDesc setDesc{};
+        setDesc.layout = copySet0Layout;
+        const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
+        ASSERT_TRUE(set.IsValid());
+        device->UpdateCombinedImageSamplerBinding(set, 0, sourceTexture, sampler);
+
+        auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+        commandList->Begin();
+        commandList->CopyBufferToTextureSubresource(uploadBuffer, sourceTexture, 0, 0, kSize, kSize);
+        RenderPassDesc pass{};
+        pass.colorTargets[0] = targetTexture;
+        pass.colorTargetCount = 1;
+        pass.clearColor[0] = true;
+        pass.clearColorValue[0].r = 1.0f;
+        pass.clearColorValue[0].a = 1.0f;
+        pass.depthTarget = INVALID_TEXTURE_HANDLE;
+        commandList->BeginRenderPass(pass);
+        commandList->SetPipeline(copyPipeline);
+        commandList->BindDescriptorSet(0, set, copyPipeline);
+        commandList->SetViewport(0.0f, 0.0f, static_cast<float>(kSize), static_cast<float>(kSize));
+        commandList->SetScissor(0, 0, kSize, kSize);
+        commandList->Draw(3);
+        commandList->EndRenderPass();
+        const std::vector<uint8_t> outputPixels = ReadTarget(*device, *commandList, targetTexture, kSize, kSize);
+        ASSERT_EQ(outputPixels.size(), kSize * kSize * 4u);
+        const uint8_t* center = outputPixels.data() + ((kSize / 2) * kSize + kSize / 2) * 4u;
+        EXPECT_LT(center[0], 10u) << "copy shader did not sample source texture";
+        EXPECT_GT(center[1], 245u) << "copy shader did not sample green source texture";
+        EXPECT_LT(center[2], 10u);
+        device->DestroyDescriptorSet(set);
+
+        // Multisampled combined sampler (sampler2DMS) and write-only storage buffer packages build cleanly.
+        for (const char* packagePath : {"Shaders/depth_resolve.shaderpkg", "Shaders/visibility_union.shaderpkg"})
+        {
+            SCOPED_TRACE(packagePath);
+            ShaderPackage package{};
+            ASSERT_TRUE(LoadShaderPkg(packagePath, device->PreferredShaderSource(), package, &error)) << error;
+            const auto computeStage = package.stageBytes.find("cs");
+            ASSERT_NE(computeStage, package.stageBytes.end());
+            ComputePipelineDesc computeDesc{};
+            computeDesc.ComputeShader = std::make_shared<const std::vector<uint8_t>>(computeStage->second);
+            computeDesc.DebugName = packagePath;
+            ASSERT_TRUE(MaterialHelper::ApplyShaderMetaToComputeDesc(
+                *device, package.meta, computeDesc, MaterialBuilder::MergeMode::Auto, {true, 128}, {}, &error))
+                << error;
+            EXPECT_TRUE(device->GetOrCreateComputePipeline(device->InternComputePipeline(computeDesc)).IsValid());
+        }
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(errorLines, "WebGPU error"), 0u)
+        << TestLog::FirstLineContaining(errorLines, "WebGPU error");
+
+    device->DestroySampler(sampler);
+    device->DestroyBuffer(uploadBuffer);
+    device->DestroyTexture(targetTexture);
+    device->DestroyTexture(sourceTexture);
     device->Shutdown();
 }

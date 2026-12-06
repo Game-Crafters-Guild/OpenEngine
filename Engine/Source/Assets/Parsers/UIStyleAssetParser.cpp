@@ -187,10 +187,9 @@ bool UIStyleAssetParser::ExtractDependencies(const GUID& referrer,
 
         // Skip data: URIs and external http(s) — those don't resolve
         // through the asset registry.
-        if (rawUrl.size() >= 5 && (rawUrl.substr(0, 5) == "data:" ||
-                                    rawUrl.substr(0, 5) == "http:"))
+        if (rawUrl.starts_with("data:") || rawUrl.starts_with("http:"))
             return;
-        if (rawUrl.size() >= 6 && rawUrl.substr(0, 6) == "https:")
+        if (rawUrl.starts_with("https:"))
             return;
 
         const std::string_view stripped = StripMountPrefix(rawUrl);

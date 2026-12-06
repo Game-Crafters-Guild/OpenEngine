@@ -5,6 +5,7 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <atomic>
 #include <chrono>
@@ -114,9 +115,9 @@ TEST_F(AssetDbPublish, PersistentReadHandleKeepsPreviousStoreAndAllowsLaterSave)
     const auto started = std::chrono::steady_clock::now();
     EXPECT_FALSE(store.SaveToFile(m_File, &error));
     EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(3));
-    EXPECT_NE(error.find(m_File.string()), std::string::npos);
+    EXPECT_NE(error.find(GameEngine::PathToUtf8(m_File)), std::string::npos);
     EXPECT_EQ(ReadContents(), previous);
-    EXPECT_FALSE(std::filesystem::exists(m_File.string() + ".tmp"));
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(m_File) += ".tmp"));
 
     held.close();
     ASSERT_TRUE(store.SaveToFile(m_File, &error)) << error;

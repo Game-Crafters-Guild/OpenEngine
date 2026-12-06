@@ -292,47 +292,6 @@ std::span<const uint32> OceanSplineRaster::TrianglesAt(float x, float z) const
     const uint32 slot = (static_cast<uint32>(fz) * m_Grid.Width + static_cast<uint32>(fx)) * 2u;
     return {m_Grid.Cells.data() + m_Grid.Cells[slot], m_Grid.Cells[slot + 1u]};
 }
-void OceanSplineRaster::RebaseOrigin(float x, float z, float y)
-{
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    ++m_Revision;
-    m_Grid.OriginX -= x;
-    m_Grid.OriginZ -= z;
-    m_SurfaceBounds[0] -= x;
-    m_SurfaceBounds[1] -= z;
-    m_SurfaceBounds[2] -= x;
-    m_SurfaceBounds[3] -= z;
-    m_ClipBounds[0] -= x;
-    m_ClipBounds[1] -= z;
-    m_ClipBounds[2] -= x;
-    m_ClipBounds[3] -= z;
-    for (auto &t : m_Triangles)
-        for (float *v : {t.A.v, t.B.v, t.C.v})
-        {
-            v[0] -= x;
-            v[1] -= z;
-            v[3] -= y;
-        }
-    for (auto &t : m_UnderwaterTree)
-    {
-        if (t.Meta[0] & 0x80000000u)
-        {
-            t.A[0] -= x;
-            t.A[1] -= y;
-            t.A[2] -= z;
-            t.B[0] -= x;
-            t.B[1] -= y;
-            t.B[2] -= z;
-        }
-        else
-            for (float *v : {t.A.v, t.B.v, t.C.v})
-            {
-                v[0] -= x;
-                v[1] -= z;
-                v[3] -= y;
-            }
-    }
-}
 bool OceanSplineRaster::Contains(float x, float z) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);

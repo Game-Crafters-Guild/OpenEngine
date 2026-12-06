@@ -23,11 +23,12 @@
 // would miss the table row its instances were scattered into.
 
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Types/Types.h"
 
 #include <array>
 #include <cstdint>
 #include <span>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -138,10 +139,13 @@ class MeshPoolGroupPlan
 
     static PoolIdentity MakeIdentity(const MeshGPUEntry& entry);
 
-    std::unordered_map<PoolIdentity, uint32_t, PoolIdentityHash> m_KeyToGroup;
+    FastHashMap<PoolIdentity, uint32_t, PoolIdentityHash> m_KeyToGroup;
     std::vector<uint32_t> m_MeshToGroup;
     std::vector<uint32_t> m_MeshToOrdered;
     std::vector<uint32_t> m_OrderedToGroup;
+    // Refilled by each Refresh: which groups the live census has seen, and the live (groupId, gpuMeshIndex) pairs.
+    std::vector<bool> m_SeenGroups;
+    std::vector<std::pair<uint32_t, uint32_t>> m_LiveMeshes;
     uint32_t m_LiveGroupCount          = 0;
     uint32_t m_SkippedNonResident      = 0;
     uint64_t m_SkippedNonResidentTotal = 0;

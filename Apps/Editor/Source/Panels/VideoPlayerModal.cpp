@@ -52,20 +52,6 @@ Rendering::TextureFormat TextureFormatForVideo(Video::VideoPixelFormat format)
         ? Rendering::TextureFormat::BGRA8_SRGB
         : Rendering::TextureFormat::RGBA8_SRGB;
 }
-
-// Backends differ in the row pitch a texture upload requires. The copy's source
-// row pitch must match what the staging buffer was filled with, so both the
-// staging fill and the copy pass derive it from this single function.
-size_t UploadRowPitch(Rendering::IDevice* device, size_t tightRowPitchBytes)
-{
-    if (device && device->GetAPI() == Rendering::GraphicsAPI::DirectX12)
-    {
-        constexpr size_t kD3D12TextureDataPitchAlignment = 256;
-        return (tightRowPitchBytes + kD3D12TextureDataPitchAlignment - 1u) &
-               ~(kD3D12TextureDataPitchAlignment - 1u);
-    }
-    return tightRowPitchBytes;
-}
 }
 
 // Format seconds as "M:SS".
@@ -345,30 +331,17 @@ void VideoPlayerModal::Update()
                     return;
 
                 const size_t tightRowPitch = static_cast<size_t>(w) * 4;
-                const size_t uploadRowPitch = UploadRowPitch(m_Device, tightRowPitch);
 
                 // Stage the pixels now; the GPU copy is declared in the
                 // render-graph frame by TickRenderRG so the graph orders it
                 // before the UI samples the texture this frame.
-                if (uploadRowPitch == tightRowPitch)
-                {
-                    m_Device->UpdateBuffer(slot.staging, 0,
-                        static_cast<size_t>(h) * uploadRowPitch, pixels);
-                }
-                else
-                {
-                    std::vector<unsigned char> padded(static_cast<size_t>(h) * uploadRowPitch, 0);
-                    for (int y = 0; y < h; ++y)
-                        std::memcpy(padded.data() + static_cast<size_t>(y) * uploadRowPitch,
-                                    pixels + static_cast<size_t>(y) * tightRowPitch,
-                                    tightRowPitch);
-                    m_Device->UpdateBuffer(slot.staging, 0, padded.size(), padded.data());
-                }
+                m_Device->UpdateBuffer(slot.staging, 0,
+                    static_cast<size_t>(h) * tightRowPitch, pixels);
 
                 m_PendingUploadSlot = m_FrameTextureCursor;
                 m_PendingUploadWidth = static_cast<uint32_t>(w);
                 m_PendingUploadHeight = static_cast<uint32_t>(h);
-                m_PendingUploadRowPitch = uploadRowPitch;
+                m_PendingUploadRowPitch = tightRowPitch;
 
                 m_FrameTextureCursor = (m_FrameTextureCursor + 1u) % m_FrameTextures.size();
             }
@@ -663,7 +636,7 @@ void VideoPlayerModal::EnsureTexture(int w, int h, Video::VideoPixelFormat forma
     // Each slot owns its own staging buffer so a slot's pixels are never
     // overwritten while its copy is still pending in a render-graph frame.
     const size_t tightRowPitch = static_cast<size_t>(w) * 4;
-    const size_t stagingSize = static_cast<size_t>(h) * UploadRowPitch(m_Device, tightRowPitch);
+    const size_t stagingSize = static_cast<size_t>(h) * tightRowPitch;
     for (auto& slot : m_FrameTextures)
     {
         slot.handle = m_Device->CreateTexture(desc);

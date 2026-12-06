@@ -24,6 +24,28 @@ class SceneSchemaOwnership : public testing::Test
     void SetUp() override { Scene::EnsureBuiltInSchemasRegistered(); }
 };
 
+// What one hand-written schema reports for an entity: its presence and the lines a save writes.
+struct SchemaOutput
+{
+    bool Present = false;
+    std::vector<std::string> Lines;
+    bool operator==(const SchemaOutput&) const = default;
+};
+
+std::vector<SchemaOutput> OutputsOf(const std::vector<const Scene::ISceneComponentSchema*>& schemas,
+                                    const ECS::World& world,
+                                    ECS::EntityHandle entity)
+{
+    const Scene::SceneWriteContext context = Scene::SceneWriteContext::WithoutWorld();
+    std::vector<SchemaOutput> outputs(schemas.size());
+    for (size_t i = 0; i < schemas.size(); ++i)
+    {
+        outputs[i].Present = schemas[i]->IsPresent(world, entity);
+        schemas[i]->Serialize(world, entity, context, outputs[i].Lines);
+    }
+    return outputs;
+}
+
 TEST_F(SceneSchemaOwnership, TokenOwnedTypeHasOneSchemaReachedByItsToken)
 {
     struct Owned
@@ -77,9 +99,9 @@ TEST_F(SceneSchemaOwnership, RegistrationLookupNeverSynthesizesAReflectionSchema
 }
 
 // The class the type claim exists for, enumerated mechanically: for every reflected, serializable
-// component type that the reflection fallback would write, no hand-written schema may also report
-// it present on an entity holding only that component. A hit means a save writes the component
-// twice under two names and a load applies the second block over the first.
+// component type that the reflection fallback would write, no hand-written schema may change its
+// presence or its lines when that component is removed from an entity. A hit means a save writes
+// the component twice under two names and a load applies the second block over the first.
 TEST_F(SceneSchemaOwnership, NoReflectedComponentIsWrittenByBothAHandWrittenSchemaAndReflection)
 {
     const std::vector<const Scene::ISceneComponentSchema*> handWritten =
@@ -102,11 +124,16 @@ TEST_F(SceneSchemaOwnership, NoReflectedComponentIsWrittenByBothAHandWrittenSche
             ++notCreatable; // reflected but not an ECS component of this process
             continue;
         }
-        for (const Scene::ISceneComponentSchema* schema : handWritten)
+        // The required components stay on the entity, so the schemas that write them do not change.
+        const std::vector<SchemaOutput> withType = OutputsOf(handWritten, world, entity);
+        ASSERT_TRUE(world.RemoveComponentByTypeIdImmediate(entity, typeId))
+            << ECS::ComponentFieldRegistry::GetCanonicalName(typeId);
+        const std::vector<SchemaOutput> withoutType = OutputsOf(handWritten, world, entity);
+        for (size_t i = 0; i < handWritten.size(); ++i)
         {
-            if (schema->IsPresent(world, entity))
+            if (withType[i] != withoutType[i])
                 doubleWritten.push_back(std::string(ECS::ComponentFieldRegistry::GetCanonicalName(typeId)) +
-                                        " is written by '" + std::string(schema->GetComponentName()) +
+                                        " is written by '" + std::string(handWritten[i]->GetComponentName()) +
                                         "' and by reflection as '" +
                                         std::string(fallback->GetComponentName()) + "'");
         }

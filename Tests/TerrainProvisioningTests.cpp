@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include "CBTTerrain/CBTDeepDecode.h"
 #include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/CBTSphereRoots.h"
+#include "CBTPlanetPageParams.h" // CBTTerrainECS/Source: PlanetPageAnchor
 #include "CBTTerrainECS/TerrainProvisioning.h"
 #include "Components/Terrain/Terrain.h"
 #include "Core/EngineLoggerBridge.h"
@@ -43,6 +45,13 @@
 #include "TerrainECS/TerrainDefaultSurfaceRules.h"
 #include "TerrainECS/TerrainEntityProvisioning.h"
 #include "TerrainECS/TerrainSizingPlan.h"
+#include "Mathematics/CubeFaces.h"
+#include "Rendering/Camera/CameraTypes.h"
+#include "Engine/Rendering/RenderOrigin.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/WorldPosition.h"
+#include "PageStreaming/PageStore/PageStoreFormat.h"
 
 using GameEngine::ECS::World;
 using GameEngine::Components::Terrain;
@@ -170,10 +179,9 @@ uint64_t MakeSphereHeapID(uint32_t rootIndex, uint64_t pathBits, uint32_t subdiv
     return (rootHeap << subdiv) | (pathBits & mask);
 }
 
-double Dist3(const double a[3], const double b[3])
+double Dist3(const GameEngine::Mathematics::WorldPosition& a, const GameEngine::Mathematics::WorldPosition& b)
 {
-    const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
-    return std::sqrt(dx * dx + dy * dy + dz * dz);
+    return a.ExactOffsetFrom(b).Length();
 }
 
 constexpr uint32_t kSampleRoots[3] = {0u, 9u, 17u};
@@ -215,18 +223,18 @@ TEST(TerrainMaxDepth, DecodeCapMatchesWhatTheRepresentationCanCarry)
             {
                 const uint64_t h = MakeSphereHeapID(root, path, cap);
                 const DD::Bary bary = DD::WalkBary(h, kSphereBaseDepth);
-                double c[3][3];
+                GameEngine::Mathematics::WorldPosition c[3];
                 for (int corner = 0; corner < 3; ++corner)
                 {
                     const DD::CubeNum num = DD::CornerNumerator(bary, corner, roots[root]);
-                    DD::DecodeExact(num, kEarthR, 0.0, c[corner]);
+                    c[corner] = DD::DecodeExact(num, kEarthR, 0.0);
                     if (!deep)
                     {
                         // fp32 world store: one float cast per component (what the narrow
                         // arm's Kernel_VertexEval persists into gVertex).
-                        const double f[3] = {double(float(c[corner][0])),
-                                             double(float(c[corner][1])),
-                                             double(float(c[corner][2]))};
+                        const GameEngine::Mathematics::WorldPosition f{double(float(c[corner].X)),
+                                                                       double(float(c[corner].Y)),
+                                                                       double(float(c[corner].Z))};
                         maxErr = std::max(maxErr, Dist3(c[corner], f));
                     }
                     else
@@ -235,12 +243,13 @@ TEST(TerrainMaxDepth, DecodeCapMatchesWhatTheRepresentationCanCarry)
                         // sector-local remainder against the exact geometry (origin = the
                         // corner's own sector -> the reconstruction is just Local).
                         const DD::DeepVertex v = DD::DecodeCorner(
-                            num, static_cast<float>(kEarthR), 0.0f);
+                            num, static_cast<float>(kEarthR), 0.0f, {}, {});
                         double err2 = 0.0;
+                        const GameEngine::Mathematics::Vector3F64 exact = c[corner].ExactOffsetFrom({});
                         for (int k = 0; k < 3; ++k)
                         {
                             const double exactLocal =
-                                c[corner][k] - 1024.0 * static_cast<double>(v.Sector[k]);
+                                exact[k] - 1024.0 * static_cast<double>(v.Sector[k]);
                             const double d = exactLocal - static_cast<double>(v.Local[k]);
                             err2 += d * d;
                         }
@@ -866,12 +875,10 @@ TEST(TerrainSchemaLiveEdit, HandlesZeroWithoutService)
 }
 
 // ---------------------------------------------------------------------------
-// Pre-volume modifier -> modifier volume + effect, at load
+// Modifier volume and effect blocks, at load
 //
-// The scene loader hands a whole component block to ApplyProperties, so the
-// migration sees every authored field at once. These oracles drive that exact
-// call and assert the resulting components — the field mapping the bake-side
-// byte-identity oracles (TerrainModifierVolumeTests) assume.
+// The scene loader hands a whole component block to ApplyProperties. These
+// oracles drive that exact call and assert the resulting components.
 // ---------------------------------------------------------------------------
 
 namespace
@@ -881,7 +888,6 @@ using GameEngine::Components::TerrainHeightOffsetEffect;
 using GameEngine::Components::TerrainModifierBlend;
 using GameEngine::Components::TerrainModifierVolume;
 using GameEngine::Components::TerrainNoiseEffect;
-using GameEngine::Components::TerrainPaintLayerEffect;
 using GameEngine::Components::TerrainVolumeShape;
 
 // Load one authored component block exactly as SceneIO does: property keys
@@ -940,7 +946,7 @@ std::vector<std::pair<std::string, std::string>> SerializedProps(
     GameEngine::ECS::EntityHandle entity)
 {
     std::vector<std::string> lines;
-    GameEngine::Scene::SceneWriteContext saveCtx{};
+    GameEngine::Scene::SceneWriteContext saveCtx = GameEngine::Scene::SceneWriteContext::WithoutWorld();
     schema.Serialize(world, entity, saveCtx, lines);
 
     std::vector<std::pair<std::string, std::string>> props;
@@ -962,240 +968,6 @@ std::vector<std::pair<std::string, std::string>> SerializedProps(
     return props;
 }
 } // namespace
-
-TEST(TerrainModifierMigration, FlattenModifierBlockLoadsAsVolumePlusEffect)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    // targetHeight deliberately precedes useEntityHeight: a per-property
-    // migration could not know the flag was coming.
-    LoadComponentBlock(w, e, "TerrainFlattenModifier",
-                       {{"shape", "1"}, {"radius", "30"}, {"rectHalfX", "12"}, {"rectHalfZ", "18"},
-                        {"falloff", "6"}, {"priority", "3"}, {"targetHeight", "17"},
-                        {"useEntityHeight", "false"}});
-
-    EXPECT_FALSE(GameEngine::Scene::SceneSchemaRegistry::Find("TerrainFlattenModifier")->IsPresent(w, e))
-        << "the pre-volume component must not survive the load";
-
-    const auto* vol = w.GetComponent<TerrainModifierVolume>(e);
-    ASSERT_NE(vol, nullptr);
-    EXPECT_EQ(vol->Shape, TerrainVolumeShape::Rectangle);
-    EXPECT_FLOAT_EQ(vol->Radius, 30.0f);
-    EXPECT_FLOAT_EQ(vol->RectHalfX, 12.0f);
-    EXPECT_FLOAT_EQ(vol->RectHalfZ, 18.0f);
-    EXPECT_FLOAT_EQ(vol->Falloff, 6.0f);
-    EXPECT_FLOAT_EQ(vol->Priority, 3.0f);
-    EXPECT_FLOAT_EQ(vol->FalloffInward, 0.0f);
-    EXPECT_FLOAT_EQ(vol->Weight, 1.0f);
-
-    const auto* fx = w.GetComponent<TerrainFlattenEffect>(e);
-    ASSERT_NE(fx, nullptr);
-    EXPECT_FALSE(fx->UseVolumeHeight);
-    EXPECT_FLOAT_EQ(fx->TargetHeight, 17.0f);
-    EXPECT_TRUE(fx->Enabled);
-}
-
-// useEntityHeight made the pre-volume component IGNORE targetHeight, so the
-// migrated effect must carry a zero offset from the volume reference — not the
-// stale authored value, which would move the terrain.
-TEST(TerrainModifierMigration, FlattenUseEntityHeightDropsTheIgnoredTarget)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainFlattenModifier",
-                       {{"targetHeight", "17"}, {"useEntityHeight", "true"}});
-
-    const auto* fx = w.GetComponent<TerrainFlattenEffect>(e);
-    ASSERT_NE(fx, nullptr);
-    EXPECT_TRUE(fx->UseVolumeHeight);
-    EXPECT_FLOAT_EQ(fx->TargetHeight, 0.0f);
-}
-
-TEST(TerrainModifierMigration, NoiseModifierBlockLoadsAsVolumePlusEffect)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainNoiseModifier",
-                       {{"shape", "0"}, {"radius", "25"}, {"falloff", "8"}, {"blend", "2"},
-                        {"frequency", "6.5"}, {"amplitude", "12"}, {"octaves", "5"},
-                        {"seed", "77"}, {"lacunarity", "2.5"}, {"persistence", "0.4"}});
-
-    EXPECT_FALSE(GameEngine::Scene::SceneSchemaRegistry::Find("TerrainNoiseModifier")->IsPresent(w, e));
-    const auto* vol = w.GetComponent<TerrainModifierVolume>(e);
-    ASSERT_NE(vol, nullptr);
-    EXPECT_EQ(vol->Shape, TerrainVolumeShape::Circle);
-
-    const auto* fx = w.GetComponent<TerrainNoiseEffect>(e);
-    ASSERT_NE(fx, nullptr);
-    EXPECT_EQ(fx->Blend, TerrainModifierBlend::Subtract);
-    EXPECT_FLOAT_EQ(fx->Frequency, 6.5f);
-    EXPECT_FLOAT_EQ(fx->Amplitude, 12.0f);
-    EXPECT_EQ(fx->Octaves, 5u);
-    EXPECT_EQ(fx->Seed, 77u);
-    EXPECT_FLOAT_EQ(fx->Lacunarity, 2.5f);
-    EXPECT_FLOAT_EQ(fx->Persistence, 0.4f);
-}
-
-// Shape::Spline filled a closed loop interior, so the faithful migration is
-// SplineArea. SplinePath would silently hollow out every migrated closed region.
-TEST(TerrainModifierMigration, SplineShapeMigratesToSplineArea)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainNoiseModifier", {{"shape", "2"}, {"falloff", "5"}});
-
-    const auto* vol = w.GetComponent<TerrainModifierVolume>(e);
-    ASSERT_NE(vol, nullptr);
-    EXPECT_EQ(vol->Shape, TerrainVolumeShape::SplineArea);
-}
-
-TEST(TerrainModifierMigration, SplineModifierFlattenModeLoadsAsFlattenEffect)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainSplineModifier",
-                       {{"falloff", "5"}, {"priority", "2"}, {"heightOffset", "-4"},
-                        {"flatten", "true"}, {"paintLayer", "true"},
-                        {"paintLayerIndex", "3"}, {"paintStrength", "0.7"}});
-
-    EXPECT_FALSE(GameEngine::Scene::SceneSchemaRegistry::Find("TerrainSplineModifier")->IsPresent(w, e));
-    const auto* vol = w.GetComponent<TerrainModifierVolume>(e);
-    ASSERT_NE(vol, nullptr);
-    EXPECT_EQ(vol->Shape, TerrainVolumeShape::SplineArea);
-    EXPECT_FLOAT_EQ(vol->Falloff, 5.0f);
-    EXPECT_FLOAT_EQ(vol->Priority, 2.0f);
-
-    const auto* flatten = w.GetComponent<TerrainFlattenEffect>(e);
-    ASSERT_NE(flatten, nullptr);
-    EXPECT_TRUE(flatten->UseVolumeHeight);
-    EXPECT_FLOAT_EQ(flatten->TargetHeight, -4.0f);
-    EXPECT_EQ(w.GetComponent<TerrainHeightOffsetEffect>(e), nullptr);
-
-    const auto* paint = w.GetComponent<TerrainPaintLayerEffect>(e);
-    ASSERT_NE(paint, nullptr);
-    EXPECT_EQ(paint->LayerIndex, 3u);
-    EXPECT_FLOAT_EQ(paint->Strength, 0.7f);
-    EXPECT_TRUE(paint->Replace) << "spline painting replaced the layer, so the effect must too";
-    // The paint effect runs after the height effect it was authored alongside.
-    EXPECT_GT(paint->StackOrder, flatten->StackOrder);
-}
-
-TEST(TerrainModifierMigration, SplineModifierOffsetModeLoadsAsHeightOffsetEffect)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    // Offset mode always accumulated, whatever Blend said — blend 0 (Set) here
-    // must NOT become the effect blend.
-    LoadComponentBlock(w, e, "TerrainSplineModifier",
-                       {{"blend", "0"}, {"falloff", "5"}, {"heightOffset", "9"}, {"flatten", "false"}});
-
-    EXPECT_EQ(w.GetComponent<TerrainFlattenEffect>(e), nullptr);
-    const auto* fx = w.GetComponent<TerrainHeightOffsetEffect>(e);
-    ASSERT_NE(fx, nullptr);
-    EXPECT_FLOAT_EQ(fx->Offset, 9.0f);
-    EXPECT_EQ(fx->Blend, TerrainModifierBlend::Add);
-}
-
-// A disabled pre-volume modifier migrates to a disabled effect, which the gather
-// drops — the volume then has nothing to do.
-TEST(TerrainModifierMigration, DisabledModifierMigratesToDisabledEffect)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainNoiseModifier", {{"enabled", "false"}, {"amplitude", "5"}});
-
-    const auto* fx = w.GetComponent<TerrainNoiseEffect>(e);
-    ASSERT_NE(fx, nullptr);
-    EXPECT_FALSE(fx->Enabled);
-}
-
-// Two pre-volume modifiers on ONE entity migrate onto one volume as two stacked
-// effects, in the order the blocks were loaded.
-TEST(TerrainModifierMigration, TwoModifiersOnOneEntityStackInLoadOrder)
-{
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainFlattenModifier",
-                       {{"radius", "30"}, {"falloff", "6"}, {"targetHeight", "5"},
-                        {"useEntityHeight", "false"}});
-    LoadComponentBlock(w, e, "TerrainNoiseModifier",
-                       {{"radius", "30"}, {"falloff", "6"}, {"amplitude", "4"}});
-
-    const auto* flatten = w.GetComponent<TerrainFlattenEffect>(e);
-    const auto* noise = w.GetComponent<TerrainNoiseEffect>(e);
-    ASSERT_NE(flatten, nullptr);
-    ASSERT_NE(noise, nullptr);
-    EXPECT_LT(flatten->StackOrder, noise->StackOrder);
-    // One region for the entity, not two.
-    const auto* vol = w.GetComponent<TerrainModifierVolume>(e);
-    ASSERT_NE(vol, nullptr);
-    EXPECT_FLOAT_EQ(vol->Radius, 30.0f);
-}
-
-// SceneIO reads a component block with NO properties as "add defaults"
-// (schema->AddDefault) and one with properties through ApplyProperties. Both
-// spell the same authored concept, so they have to land the same region — with
-// two independent constructions they were free to disagree, and did: a bare
-// block produced SplinePath while an authored one produced SplineArea, so the
-// same closed spline meant a swept band in one scene and a filled area in the
-// next. AddDefault, the IPC's create_component and prefab overrides all
-// arrive here.
-TEST(TerrainModifierMigration, BareSplineModifierBlockLoadsTheSameRegionAsADefaultOne)
-{
-    GameEngine::Scene::EnsureTerrainSceneSchemasRegistered();
-    const auto* schema = GameEngine::Scene::SceneSchemaRegistry::Find("TerrainSplineModifier");
-    ASSERT_NE(schema, nullptr);
-
-    // Arm A — the block spelled out at exactly the pre-volume spline block's
-    // declared defaults (TerrainSceneSchemas' LegacyModifierBlocks).
-    // Keys are lower-cased, as SceneIO hands them to a schema.
-    const std::vector<std::pair<std::string_view, std::string_view>> pairs = {
-        {"blend", "1"},  // TerrainModifierBlend::Add
-        {"falloff", "5"}, {"priority", "0"}, {"heightoffset", "0"},
-        {"flatten", "true"}, {"enabled", "true"},
-        {"paintlayer", "false"}, {"paintlayerindex", "2"}, {"paintstrength", "0.8"}};
-
-    World spelled;
-    const auto a = spelled.CreateEntity();
-    GameEngine::Scene::SceneReadContext loadCtx{};
-    std::string err;
-    std::size_t failed = 0;
-    ASSERT_TRUE(schema->ApplyProperties(spelled, a, loadCtx, pairs, &err, &failed)) << err;
-
-    // Arm B — the same block with no properties at all.
-    World bare;
-    const auto b = bare.CreateEntity();
-    std::string addErr;
-    ASSERT_TRUE(schema->AddDefault(bare, b, &addErr)) << addErr;
-
-    const auto* spelledVol = spelled.GetComponent<TerrainModifierVolume>(a);
-    const auto* bareVol = bare.GetComponent<TerrainModifierVolume>(b);
-    ASSERT_NE(spelledVol, nullptr);
-    ASSERT_NE(bareVol, nullptr) << "a bare block must still provision the region";
-
-    EXPECT_EQ(bareVol->Shape, spelledVol->Shape)
-        << "a bare TerrainSplineModifier block and a default authored one disagree "
-           "about the region's shape";
-    EXPECT_FLOAT_EQ(bareVol->Falloff, spelledVol->Falloff);
-    EXPECT_FLOAT_EQ(bareVol->Priority, spelledVol->Priority);
-
-    // Which shape, on its own terms — agreeing on SplinePath would be agreeing on
-    // the wrong answer. TerrainVolumeShape::SplineArea is what Shape::Spline has
-    // always baked as, pinned against a real bake by
-    // TerrainVolumeMigration.ClosedSplineShapeMigratesToSplineAreaNotPath.
-    EXPECT_EQ(bareVol->Shape, TerrainVolumeShape::SplineArea);
-
-    // The effect half lands as well, and identically: a default modifier flattens
-    // to the spline's own height.
-    const auto* spelledFx = spelled.GetComponent<TerrainFlattenEffect>(a);
-    const auto* bareFx = bare.GetComponent<TerrainFlattenEffect>(b);
-    ASSERT_NE(spelledFx, nullptr);
-    ASSERT_NE(bareFx, nullptr);
-    EXPECT_EQ(bareFx->UseVolumeHeight, spelledFx->UseVolumeHeight);
-    EXPECT_FLOAT_EQ(bareFx->TargetHeight, spelledFx->TargetHeight);
-    EXPECT_EQ(bareFx->Enabled, spelledFx->Enabled);
-    EXPECT_EQ(bareFx->StackOrder, spelledFx->StackOrder);
-}
 
 // The volume model round-trips through its own schemas: save what load produced,
 // reload it, get the same components.
@@ -1229,7 +1001,7 @@ TEST(TerrainModifierMigration, VolumeAndEffectsRoundTripThroughTheirOwnSchemas)
         const auto* schema = GameEngine::Scene::SceneSchemaRegistry::Find(name);
         ASSERT_NE(schema, nullptr) << name;
         std::vector<std::string> lines;
-        GameEngine::Scene::SceneWriteContext saveCtx{};
+        GameEngine::Scene::SceneWriteContext saveCtx = GameEngine::Scene::SceneWriteContext::WithoutWorld();
         schema->Serialize(src, a, saveCtx, lines);
         ASSERT_FALSE(lines.empty()) << name;
 
@@ -1267,99 +1039,55 @@ TEST(TerrainModifierMigration, VolumeAndEffectsRoundTripThroughTheirOwnSchemas)
     EXPECT_EQ(rtNoise->Seed, 909u);
 }
 
-// ---------------------------------------------------------------------------
-// Bare block vs authored block — the two paths must agree on the region
-// ---------------------------------------------------------------------------
-//
-// SceneIO treats a component block with no properties as "add defaults" and
-// calls AddDefault; a block WITH properties goes through ApplyProperties. Both
-// have to produce the same volume for a default-valued component, and the only
-// thing that guarantees it is that both derive the region from the pre-volume
-// component's own defaults. A hand-written TerrainModifierVolume{} in AddDefault
-// agrees only while two independent sets of default literals happen to match,
-// and nothing fails when they stop.
-
-namespace
-{
-// Drive the schema's no-properties path exactly as SceneIO does.
-void AddDefaultBlock(World& world, GameEngine::ECS::EntityHandle entity,
-                     std::string_view componentName)
+// StackOrder is signed and the bake runs a lower value first, so a value below zero
+// must load back as the same value.
+TEST(TerrainModifierMigration, NegativeEffectStackOrderRoundTrips)
 {
     GameEngine::Scene::EnsureTerrainSceneSchemasRegistered();
-    const auto* schema = GameEngine::Scene::SceneSchemaRegistry::Find(componentName);
-    ASSERT_NE(schema, nullptr) << componentName;
+    const auto* schema = GameEngine::Scene::SceneSchemaRegistry::Find("TerrainNoiseEffect");
+    ASSERT_NE(schema, nullptr);
+
+    World src;
+    const auto a = src.CreateEntity();
+    TerrainNoiseEffect noise{};
+    noise.StackOrder = -3;
+    src.AddComponentImmediate(a, noise);
+
+    const auto props = SerializedProps(*schema, src, a);
+    std::vector<std::pair<std::string_view, std::string_view>> pairs(props.begin(), props.end());
+
+    World dst;
+    const auto b = dst.CreateEntity();
+    GameEngine::Scene::SceneReadContext loadCtx{};
     std::string err;
-    ASSERT_TRUE(schema->AddDefault(world, entity, &err)) << err;
+    std::size_t failed = 0;
+    ASSERT_TRUE(schema->ApplyProperties(dst, b, loadCtx, pairs, &err, &failed)) << err;
+
+    const auto* loaded = dst.GetComponent<TerrainNoiseEffect>(b);
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->StackOrder, -3);
 }
 
-// The region half of a volume — what MigrateRegion writes and AddDefault must
-// reproduce. Weight/FalloffInward are excluded: they belong to the volume alone,
-// and no pre-volume component can express them.
-void ExpectSameRegion(const TerrainModifierVolume& bare, const TerrainModifierVolume& authored)
+// The whole int32 range loads; a value past it is refused with the range, and the field keeps its value.
+TEST(TerrainModifierMigration, EffectStackOrderLoadsTheInt32RangeAndRefusesPastIt)
 {
-    EXPECT_EQ(bare.Shape, authored.Shape);
-    EXPECT_FLOAT_EQ(bare.Radius, authored.Radius);
-    EXPECT_FLOAT_EQ(bare.RectHalfX, authored.RectHalfX);
-    EXPECT_FLOAT_EQ(bare.RectHalfZ, authored.RectHalfZ);
-    EXPECT_FLOAT_EQ(bare.Falloff, authored.Falloff);
-    EXPECT_FLOAT_EQ(bare.Priority, authored.Priority);
+    GameEngine::Scene::EnsureTerrainSceneSchemasRegistered();
+    const auto* schema = GameEngine::Scene::SceneSchemaRegistry::Find("TerrainNoiseEffect");
+    ASSERT_NE(schema, nullptr);
+
+    constexpr GameEngine::int32 kLowest = std::numeric_limits<GameEngine::int32>::min();
+    World world;
+    const auto entity = world.CreateEntity();
+    GameEngine::Scene::SceneReadContext loadCtx{};
+    std::string err;
+    ASSERT_TRUE(schema->ApplyProperty(world, entity, loadCtx, "stackorder", std::to_string(kLowest), &err)) << err;
+    ASSERT_NE(world.GetComponent<TerrainNoiseEffect>(entity), nullptr);
+    EXPECT_EQ(world.GetComponent<TerrainNoiseEffect>(entity)->StackOrder, kLowest);
+
+    EXPECT_FALSE(schema->ApplyProperty(world, entity, loadCtx, "stackorder", "2147483648", &err));
+    EXPECT_EQ(err, "stackOrder must be from -2147483648 to 2147483647");
+    EXPECT_EQ(world.GetComponent<TerrainNoiseEffect>(entity)->StackOrder, kLowest);
 }
-
-// One schema's two arms: a bare block, and a block spelling out the same
-// component's declared defaults, so the authored arm is default-valued too.
-void ExpectBareMatchesAuthored(
-    std::string_view componentName,
-    const std::vector<std::pair<std::string_view, std::string_view>>& defaults)
-{
-    World bareWorld;
-    const auto bareEntity = bareWorld.CreateEntity();
-    AddDefaultBlock(bareWorld, bareEntity, componentName);
-    const auto* bare = bareWorld.GetComponent<TerrainModifierVolume>(bareEntity);
-    ASSERT_NE(bare, nullptr) << componentName << " (bare)";
-
-    World authoredWorld;
-    const auto authoredEntity = authoredWorld.CreateEntity();
-    LoadComponentBlock(authoredWorld, authoredEntity, componentName, defaults);
-    const auto* authored = authoredWorld.GetComponent<TerrainModifierVolume>(authoredEntity);
-    ASSERT_NE(authored, nullptr) << componentName << " (authored)";
-
-    ExpectSameRegion(*bare, *authored);
-}
-
-// The pre-volume common shape fields at their declared defaults
-// (GE_TERRAIN_MODIFIER_COMMON_FIELDS), spelled as scene properties.
-const std::vector<std::pair<std::string_view, std::string_view>>& CommonShapeDefaults()
-{
-    static const std::vector<std::pair<std::string_view, std::string_view>> props = {
-        {"shape", "0"}, {"radius", "50"}, {"rectHalfX", "50"}, {"rectHalfZ", "50"},
-        {"falloff", "10"}, {"priority", "0"}};
-    return props;
-}
-} // namespace
-
-TEST(TerrainModifierBareBlock, FlattenBareBlockMatchesAuthoredDefaults)
-{
-    ExpectBareMatchesAuthored("TerrainFlattenModifier", CommonShapeDefaults());
-}
-
-TEST(TerrainModifierBareBlock, NoiseBareBlockMatchesAuthoredDefaults)
-{
-    ExpectBareMatchesAuthored("TerrainNoiseModifier", CommonShapeDefaults());
-}
-
-TEST(TerrainModifierBareBlock, StampBareBlockMatchesAuthoredDefaults)
-{
-    ExpectBareMatchesAuthored("TerrainStampModifier", CommonShapeDefaults());
-}
-
-TEST(TerrainModifierBareBlock, PaintLayerBareBlockMatchesAuthoredDefaults)
-{
-    ExpectBareMatchesAuthored("TerrainPaintLayerModifier", CommonShapeDefaults());
-}
-
-// ---------------------------------------------------------------------------
-// Losing a region to a second modifier is reported, never silent
-// ---------------------------------------------------------------------------
 
 namespace
 {
@@ -1404,143 +1132,7 @@ class ScopedEngineLogCapture
     ScopedEngineLogCapture(const ScopedEngineLogCapture&) = delete;
     ScopedEngineLogCapture& operator=(const ScopedEngineLogCapture&) = delete;
 };
-
-bool AnyLineMentionsSeveralModifiers(const std::vector<std::string>& lines)
-{
-    return std::any_of(lines.begin(), lines.end(), [](const std::string& l) {
-        return l.find("several terrain modifiers") != std::string::npos;
-    });
-}
-
-bool AnyLineMentionsMigratedModifier(const std::vector<std::string>& lines,
-                                     std::string_view blockName)
-{
-    return std::any_of(lines.begin(), lines.end(), [&](const std::string& l) {
-        return l.find("retired pre-volume terrain modifier") != std::string::npos
-            && l.find(std::string(blockName)) != std::string::npos;
-    });
-}
 } // namespace
-
-// A legacy block converts on load and rewrites the entity into a volume plus an
-// effect. Saying nothing about that leaves a scene re-converting on every load
-// with nobody told that a re-save would settle it, so the conversion reports —
-// naming the block, which is what points at the entity to fix.
-//
-// Each of the five is checked, because the warning sits at five separate
-// conversion points and a missed one is silent by construction. A load with no
-// scene file always reports (there is no file key to dedupe on), which is what
-// makes this deterministic per test.
-TEST(TerrainModifierMigration, EveryMigratedPreVolumeModifierReportsItself)
-{
-    const std::vector<std::pair<std::string, std::vector<std::pair<std::string_view, std::string_view>>>>
-        blocks = {
-            {"TerrainFlattenModifier", {{"radius", "30"}}},
-            {"TerrainNoiseModifier", {{"radius", "30"}}},
-            {"TerrainStampModifier", {{"radius", "30"}}},
-            {"TerrainPaintLayerModifier", {{"radius", "30"}}},
-            {"TerrainSplineModifier", {{"falloff", "5"}}},
-        };
-
-    for (const auto& [name, props] : blocks)
-    {
-        std::vector<std::string> logLines;
-        ScopedEngineLogCapture capture(&logLines);
-
-        World w;
-        const auto e = w.CreateEntity();
-        LoadComponentBlock(w, e, name, props);
-        Logger::Log::Flush();
-
-        EXPECT_TRUE(AnyLineMentionsMigratedModifier(logLines, name))
-            << name << " migrated without reporting it";
-    }
-}
-
-// The counterpart: a scene that carries no legacy block must stay quiet, or the
-// warning is noise that trains people to ignore it.
-TEST(TerrainModifierMigration, AVolumeSceneMigratesNothingAndSaysNothing)
-{
-    std::vector<std::string> logLines;
-    ScopedEngineLogCapture capture(&logLines);
-
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainModifierVolume", {{"radius", "30"}});
-    LoadComponentBlock(w, e, "TerrainNoiseEffect", {{"amplitude", "12"}});
-    Logger::Log::Flush();
-
-    EXPECT_FALSE(AnyLineMentionsMigratedModifier(logLines, "Terrain"))
-        << "a volume scene reported a migration it did not perform";
-}
-
-// A volume owns ONE region per entity, so a second modifier with a different
-// region silently costs the first one its shape. Both migration paths must say
-// so — the shaped path always did; the spline path used to overwrite in silence.
-TEST(TerrainModifierMigration, SplineRegionOverwriteWarnsLikeTheShapedPath)
-{
-    std::vector<std::string> logLines;
-    ScopedEngineLogCapture capture(&logLines);
-
-    World w;
-    const auto e = w.CreateEntity();
-
-    // A shaped modifier lands a Circle region first.
-    LoadComponentBlock(w, e, "TerrainNoiseModifier", {{"shape", "0"}, {"falloff", "9"}});
-    Logger::Log::Flush();
-    logLines.clear();
-
-    // The spline modifier then replaces it with SplineArea. Last one wins by
-    // design; what must not happen is it going unreported.
-    LoadComponentBlock(w, e, "TerrainSplineModifier", {{"falloff", "4"}});
-    Logger::Log::Flush();
-
-    const auto* vol = w.GetComponent<TerrainModifierVolume>(e);
-    ASSERT_NE(vol, nullptr);
-    EXPECT_EQ(vol->Shape, TerrainVolumeShape::SplineArea);
-    EXPECT_FLOAT_EQ(vol->Falloff, 4.0f);
-    EXPECT_TRUE(AnyLineMentionsSeveralModifiers(logLines))
-        << "a spline modifier overwrote an existing region without reporting it";
-
-}
-
-// The same conflict through the shaped path, so the two arms are pinned by one
-// oracle and cannot drift apart again.
-TEST(TerrainModifierMigration, ShapedRegionOverwriteWarns)
-{
-    std::vector<std::string> logLines;
-    ScopedEngineLogCapture capture(&logLines);
-
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainNoiseModifier", {{"shape", "0"}, {"radius", "30"}});
-    Logger::Log::Flush();
-    logLines.clear();
-
-    LoadComponentBlock(w, e, "TerrainFlattenModifier", {{"shape", "1"}, {"radius", "77"}});
-    Logger::Log::Flush();
-
-    EXPECT_TRUE(AnyLineMentionsSeveralModifiers(logLines))
-        << "a shaped modifier overwrote an existing region without reporting it";
-
-}
-
-// A single modifier on a fresh entity is the ordinary case and must stay quiet —
-// without this, both oracles above would pass on a schema that warned always.
-TEST(TerrainModifierMigration, SingleModifierMigrationDoesNotWarn)
-{
-    std::vector<std::string> logLines;
-    ScopedEngineLogCapture capture(&logLines);
-
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainNoiseModifier", {{"shape", "0"}, {"radius", "30"}});
-    Logger::Log::Flush();
-
-    EXPECT_FALSE(AnyLineMentionsSeveralModifiers(logLines))
-        << "migrating a lone modifier reported a region conflict that does not exist";
-
-}
 
 // ---------------------------------------------------------------------------
 // The retired Smooth blend (3) migrates rather than failing the load
@@ -1556,30 +1148,8 @@ bool AnyLineMentionsRetiredSmooth(const std::vector<std::string>& lines)
 }
 } // namespace
 
-// Smooth never had its own dispatch — every blend switch let it fall through to Add — so
-// a scene carrying 3 must keep loading, and must land on the value it always baked as.
-// Rejecting it would make old scenes unopenable for a mode that never did anything.
-TEST(TerrainBlendMigration, LegacySmoothOnModifierLoadsAsAdd)
-{
-    std::vector<std::string> logLines;
-    ScopedEngineLogCapture capture(&logLines);
-
-    World w;
-    const auto e = w.CreateEntity();
-    LoadComponentBlock(w, e, "TerrainNoiseModifier",
-                       {{"shape", "0"}, {"radius", "30"}, {"blend", "3"}, {"amplitude", "12"}});
-    Logger::Log::Flush();
-
-    const auto* fx = w.GetComponent<TerrainNoiseEffect>(e);
-    ASSERT_NE(fx, nullptr);
-    EXPECT_EQ(fx->Blend, TerrainModifierBlend::Add);
-    EXPECT_TRUE(AnyLineMentionsRetiredSmooth(logLines))
-        << "a legacy blend value was rewritten without reporting it";
-
-}
-
-// The sculpt zone keeps its component (no pre-volume migration), so the stored value is
-// observable directly — and it is the other of the two guard shapes in the schema file.
+// The sculpt zone parses its blend with the blend set that has no pool. The flatten
+// effect's test below covers the set with the pool.
 TEST(TerrainBlendMigration, LegacySmoothOnSculptZoneLoadsAsAdd)
 {
     World w;
@@ -1633,15 +1203,15 @@ TEST(TerrainBlendMigration, BlendAboveTheEnumIsRejectedNamingTheNewRange)
     World w;
     const auto e = w.CreateEntity();
 
-    // A pre-volume modifier has no pool of its own — its bake is a per-texel blend
-    // switch with a fall-through arm, so an Average reaching it would bake as Add.
+    // The sculpt zone has no pool of its own — its bake is a per-texel blend switch
+    // with a fall-through arm, so an Average reaching it would bake as Add.
     std::string err;
-    EXPECT_FALSE(TryLoadComponentBlock(w, e, "TerrainNoiseModifier", {{"blend", "8"}}, &err));
+    EXPECT_FALSE(TryLoadComponentBlock(w, e, "TerrainSculptZone", {{"blend", "8"}}, &err));
     EXPECT_NE(err.find("only the height effects"), std::string::npos) << err;
     EXPECT_NE(err.find("Use 0-2 or 4-7 here"), std::string::npos) << err;
 
     err.clear();
-    EXPECT_FALSE(TryLoadComponentBlock(w, e, "TerrainSplineModifier", {{"blend", "9"}}, &err));
+    EXPECT_FALSE(TryLoadComponentBlock(w, e, "TerrainNoiseEffect", {{"blend", "9"}}, &err));
     EXPECT_NE(err.find("blend must be 0-2, 4-7 or 8"), std::string::npos) << err;
 }
 
@@ -1991,8 +1561,8 @@ using GameEngine::Components::kTerrainPoolGroupCapacity;
 // Average is POOLING, and the loader refuses it wherever no pool accumulator
 // exists — a fail-close that matters, because every other blend switch in the
 // engine has a fall-through arm that would bake an Average as Add. The four
-// HEIGHT effects have a pool; the pre-volume modifiers and the sculpt zone do
-// not, and must still be refused.
+// HEIGHT effects have a pool; the sculpt zone does not, and must still be
+// refused.
 
 namespace
 {
@@ -2004,7 +1574,7 @@ void RoundTripBlock(const char* name, World& src, GameEngine::ECS::EntityHandle 
     const auto* schema = GameEngine::Scene::SceneSchemaRegistry::Find(name);
     ASSERT_NE(schema, nullptr) << name;
     std::vector<std::string> lines;
-    GameEngine::Scene::SceneWriteContext saveCtx{};
+    GameEngine::Scene::SceneWriteContext saveCtx = GameEngine::Scene::SceneWriteContext::WithoutWorld();
     schema->Serialize(src, a, saveCtx, lines);
     ASSERT_FALSE(lines.empty()) << name;
 
@@ -2109,15 +1679,9 @@ TEST(TerrainEffectPoolSchema, AverageIsAcceptedByTheHeightEffectsAndRefusedEvery
     EXPECT_TRUE(SchemaAcceptsAverage("TerrainNoiseEffect"));
     EXPECT_TRUE(SchemaAcceptsAverage("TerrainStampEffect"));
 
-    // The pre-volume modifiers and the sculpt zone have no pool, and their blend
-    // switches fall through to Add — so an Average reaching one would bake a
-    // silent wrong answer. The loader must keep refusing it.
-    EXPECT_FALSE(SchemaAcceptsAverage("TerrainNoiseModifier"))
-        << "a pre-volume modifier has no pool; Average there would bake as Add";
-    EXPECT_FALSE(SchemaAcceptsAverage("TerrainStampModifier"))
-        << "a pre-volume modifier has no pool; Average there would bake as Add";
-    EXPECT_FALSE(SchemaAcceptsAverage("TerrainSplineModifier"))
-        << "a pre-volume modifier has no pool; Average there would bake as Add";
+    // The sculpt zone has no pool, and its blend switch falls through to Add — so
+    // an Average reaching it would bake a silent wrong answer. The loader must
+    // keep refusing it.
     EXPECT_FALSE(SchemaAcceptsAverage("TerrainSculptZone"))
         << "the sculpt zone bakes its payload on its own Add/Set path; Average would bake as Add";
 }
@@ -2400,6 +1964,9 @@ TEST(TerrainEntityProvisioning, TheDensityLimitAndTheExtentLimitAreOneRule)
     EXPECT_NE(PlanarTerrainSizeError(1048577.0f, 16.0f, 1.0f), "") << "one sample more than 2^20 intervals";
     EXPECT_EQ(PlanarTerrainSizeError(524288.0f, 524288.0f, 2.0f), "");
     EXPECT_NE(PlanarTerrainSizeError(524288.0f, 524288.0f, over * 2.0f), "");
+    EXPECT_EQ(PlanarTerrainSizeError(104857600.0f, 4096.0f, 0.005f), "");
+    EXPECT_NE(PlanarTerrainSizeError(105000000.0f, 4096.0f, 0.005f), "")
+        << "a sub-minimum density still uses the 0.01 minimum for the extent ceiling";
     EXPECT_EQ(PlanarTerrainSizeError(1000.0f, 1000.0f, std::numeric_limits<float>::quiet_NaN()),
               "The terrain's samples per meter is not a number. Enter a number.");
     EXPECT_EQ(PlanarTerrainSizeError(std::numeric_limits<float>::quiet_NaN(), 1000.0f, 1.0f),
@@ -2423,4 +1990,241 @@ TEST(TerrainEntityProvisioning, TheSizingPlanCountsTilesWithinRangeForAnySize)
     EXPECT_TRUE(GameEngine::Terrain::TerrainNeedsTiling(1e30f, 256.0f, 1.0f)) << "a side past the cast range still tiles";
     const auto nan = GameEngine::TerrainECS::DeriveTerrainSizingPlan(std::nanf(""), 256.0f, 1.0f);
     EXPECT_LE(nan.TilesPerAxisX, GameEngine::TerrainECS::kMaxDerivedTilesPerAxis);
+}
+
+// ---- Planet page anchor: past a face edge on both sides ----
+
+namespace
+{
+// The eye of an Earth-size planet over `face`: 6,371,000 m along its normal and 7,645,200 m (gnomonic 1.2)
+// along each face axis, times signX and signZ. Both distances are 32-bit floats exactly.
+GameEngine::Mathematics::Vector3 EyeOnFace(uint32_t face, float signX, float signZ)
+{
+    constexpr float kNormal = 6371000.0f;
+    constexpr float kAlong = 7645200.0f;
+    const GameEngine::Mathematics::CubeFaceAxes& axes = GameEngine::Mathematics::kCubeFaceAxes[face];
+    GameEngine::Mathematics::Vector3 eye(0.0f, 0.0f, 0.0f);
+    eye[axes.NormalAxis] = float(axes.NormalSign) * kNormal;
+    eye[axes.XAxis] = float(axes.XSign) * signX * kAlong;
+    eye[axes.ZAxis] = float(axes.ZSign) * signZ * kAlong;
+    return eye;
+}
+
+// The anchor coordinate of one face axis, in the order of operations of PlanetPageAnchor: the equal-angle
+// coordinate of the eye's gnomonic coordinate, scaled to the face's samples.
+double AnchorCoordinate(double along, double normal, uint32_t samples)
+{
+    const double halfSpan = 0.5 * static_cast<double>(samples - 1u);
+    return (GameEngine::PageStreaming::EqualAngleFaceCoordinate(along / normal) + 1.0) * halfSpan;
+}
+
+// A camera whose exact eye is `eye`, set the way the renderer sets it.
+GameEngine::Rendering::CameraData CameraAtEye(const GameEngine::Mathematics::WorldPosition& eye)
+{
+    GameEngine::Rendering::CameraData camera{};
+    GameEngine::Engine::Renderer::SetCameraEye(camera, eye);
+    return camera;
+}
+
+// The face whose outward normal is world axis `axis`, positive.
+uint32_t PositiveFaceOf(uint32_t axis)
+{
+    for (uint32_t face = 0; face < GameEngine::Mathematics::kCubeFaceCount; ++face)
+        if (GameEngine::Mathematics::kCubeFaceAxes[face].NormalAxis == axis &&
+            GameEngine::Mathematics::kCubeFaceAxes[face].NormalSign > 0)
+            return face;
+    return GameEngine::Mathematics::kCubeFaceCount;
+}
+
+// The anchor coordinates in double, along the X and Z axes of `face`, of an eye `fromCenter` from the center.
+std::pair<double, double> ExactAnchorCoordinates(uint32_t face, const GameEngine::Mathematics::Vector3F64& fromCenter,
+                                                 uint32_t samples)
+{
+    const GameEngine::Mathematics::CubeFaceAxes& axes = GameEngine::Mathematics::kCubeFaceAxes[face];
+    const double normal = double(axes.NormalSign) * fromCenter[axes.NormalAxis];
+    return {AnchorCoordinate(double(axes.XSign) * fromCenter[axes.XAxis], normal, samples),
+            AnchorCoordinate(double(axes.ZSign) * fromCenter[axes.ZAxis], normal, samples)};
+}
+
+// The lattice coordinates of an anchor: its texels plus its fractions.
+std::pair<double, double> AnchorLattice(const GameEngine::CBTTerrain::CBTPlanetPageAnchor& anchor)
+{
+    return {double(anchor.TexelX) + double(anchor.FractionX), double(anchor.TexelZ) + double(anchor.FractionZ)};
+}
+} // namespace
+
+TEST(PlanetPageAnchor, AnEyePastAFaceEdgeKeepsItsTexelsOutsideTheFaceOnBothSides)
+{
+    // A face of 4,097 samples. Gnomonic 1.2 lies past the face's edge and inside the 1.25 anchor limit:
+    // x = 4,337.743609 (a texel above samples - 1) and x = -241.743609 (a texel below 0).
+    constexpr uint32_t kSamples = 4097u;
+    for (uint32_t face = 0; face < GameEngine::Mathematics::kCubeFaceCount; ++face)
+        for (const float side : {1.0f, -1.0f})
+        {
+            const GameEngine::Mathematics::Vector3 eye = EyeOnFace(face, side, -side);
+            const GameEngine::Mathematics::CubeFaceAxes& axes = GameEngine::Mathematics::kCubeFaceAxes[face];
+            const double normal = double(axes.NormalSign) * double(eye[axes.NormalAxis]);
+            const double x = AnchorCoordinate(double(axes.XSign) * double(eye[axes.XAxis]), normal, kSamples);
+            const double z = AnchorCoordinate(double(axes.ZSign) * double(eye[axes.ZAxis]), normal, kSamples);
+            const GameEngine::CBTTerrain::CBTPlanetPageAnchor anchor =
+                GameEngine::CBTTerrainECS::PlanetPageAnchor(face, GameEngine::Mathematics::Vector3F64(eye), kSamples);
+            ASSERT_NE(anchor.TexelX, GameEngine::CBTTerrain::kCBTPlanetPageNoAnchor) << "face " << face << " side " << side;
+            EXPECT_EQ(anchor.TexelX, static_cast<int32_t>(std::floor(x))) << "face " << face << " side " << side;
+            EXPECT_EQ(anchor.TexelZ, static_cast<int32_t>(std::floor(z))) << "face " << face << " side " << side;
+            EXPECT_EQ(anchor.FractionX, static_cast<float>(x - std::floor(x))) << "face " << face << " side " << side;
+            EXPECT_EQ(anchor.FractionZ, static_cast<float>(z - std::floor(z))) << "face " << face << " side " << side;
+            EXPECT_TRUE(side > 0.0f ? anchor.TexelX > int32_t(kSamples - 1u) : anchor.TexelX < 0)
+                << "face " << face << ": the eye is past the face's edge, so its texel lies off the face";
+        }
+}
+
+// A 2 km planet whose entity stands at (8192, 0, -4096), with the eye about 1,500 m over its ground: the page eye and
+// every face's anchor are those of the eye from the entity, within 1 mm. The eye relative to the render origin does
+// not read the center.
+TEST(PlanetPageAnchor, ThePageEyeOfAPlanetAwayFromTheOriginIsTakenFromItsEntity)
+{
+    constexpr uint32_t kSamples = 4097u;
+    const GameEngine::Mathematics::WorldPosition center{8192.0, 0.0, -4096.0};
+    const GameEngine::Mathematics::Vector3 fromCenter(1200.0f, 3200.0f, -900.0f);
+    const GameEngine::Rendering::CameraData camera = CameraAtEye(center + fromCenter);
+    GameEngine::CBTTerrain::CBTSurfaceParams params{};
+    GameEngine::CBTTerrainECS::FillPlanetPageParams(camera, center, kSamples, params);
+    EXPECT_NEAR(params.PageEye.x, fromCenter.x, 1.0e-3f);
+    EXPECT_NEAR(params.PageEye.y, fromCenter.y, 1.0e-3f);
+    EXPECT_NEAR(params.PageEye.z, fromCenter.z, 1.0e-3f);
+    EXPECT_NEAR(params.PageEyeRelative.x, GameEngine::Engine::Renderer::CameraEyeRelativeToOrigin(camera).x, 1.0e-3f);
+    for (uint32_t face = 0; face < GameEngine::CBTTerrain::kCubeFaceCount6; ++face)
+    {
+        const GameEngine::CBTTerrain::CBTPlanetPageAnchor expected =
+            GameEngine::CBTTerrainECS::PlanetPageAnchor(face, GameEngine::Mathematics::Vector3F64(fromCenter), kSamples);
+        EXPECT_EQ(params.PageAnchors[face].TexelX, expected.TexelX) << "face " << face;
+        EXPECT_EQ(params.PageAnchors[face].TexelZ, expected.TexelZ) << "face " << face;
+    }
+}
+
+// A planet at the world origin keeps the bits of its page eye, its eye relative to the sector and its anchors for a
+// 32-bit eye: they are those of the 32-bit eye. Its altitude is the double altitude, rounded once.
+TEST(PlanetPageAnchor, ThePageEyeOfAPlanetAtTheOriginKeepsItsBits)
+{
+    constexpr uint32_t kSamples = 4097u;
+    for (const GameEngine::Mathematics::Vector3& eye :
+         {GameEngine::Mathematics::Vector3(1200.37f, 1810.5f, -400.125f),
+          GameEngine::Mathematics::Vector3(-33.25f, -2047.75f, 512.0625f),
+          GameEngine::Mathematics::Vector3(0.0f, 2600.0f, 0.0f)})
+    {
+        const GameEngine::Rendering::CameraData camera =
+            CameraAtEye(GameEngine::Mathematics::WorldPosition::FromVector3(eye));
+        GameEngine::CBTTerrain::CBTSurfaceParams params{};
+        GameEngine::CBTTerrainECS::FillPlanetPageParams(camera, GameEngine::Mathematics::WorldPosition{}, kSamples,
+                                                        params);
+        EXPECT_EQ(std::bit_cast<uint32_t>(params.PageEye.x), std::bit_cast<uint32_t>(eye.x));
+        EXPECT_EQ(std::bit_cast<uint32_t>(params.PageEye.y), std::bit_cast<uint32_t>(eye.y));
+        EXPECT_EQ(std::bit_cast<uint32_t>(params.PageEye.z), std::bit_cast<uint32_t>(eye.z));
+        for (uint32_t axis = 0; axis < 3u; ++axis)
+        {
+            const double sectorOrigin =
+                static_cast<double>(camera.renderOriginSector[axis]) * GameEngine::Mathematics::kWorldSectorSize;
+            const float expected = static_cast<float>(static_cast<double>(eye[axis]) - sectorOrigin);
+            EXPECT_EQ(std::bit_cast<uint32_t>(params.PageEyeRelative[axis]), std::bit_cast<uint32_t>(expected))
+                << "axis " << axis;
+        }
+        constexpr float kRadius = 2000.0f;
+        const float altitude =
+            static_cast<float>(GameEngine::Mathematics::Vector3F64(eye).Length() - static_cast<double>(kRadius));
+        EXPECT_EQ(std::bit_cast<uint32_t>(GameEngine::CBTTerrainECS::PlanetCameraAltitude(
+                      camera, GameEngine::Mathematics::WorldPosition{}, kRadius)),
+                  std::bit_cast<uint32_t>(altitude));
+        for (uint32_t face = 0; face < GameEngine::CBTTerrain::kCubeFaceCount6; ++face)
+        {
+            const GameEngine::CBTTerrain::CBTPlanetPageAnchor expected =
+                GameEngine::CBTTerrainECS::PlanetPageAnchor(face, GameEngine::Mathematics::Vector3F64(eye), kSamples);
+            EXPECT_EQ(std::memcmp(&params.PageAnchors[face], &expected, sizeof(expected)), 0) << "face " << face;
+        }
+    }
+}
+
+// A 2 km planet at (1e9, 0, 0), where a 32-bit coordinate keeps 64 m steps. Two eyes 20 m apart share one 32-bit
+// x: each gets the page eye, the eye relative to its sector, the anchor and the altitude of its own exact eye.
+TEST(PlanetPageAnchor, TwoEyesThatShareOneFloatFarFromTheOriginKeepTheirOwnPageEye)
+{
+    constexpr uint32_t kSamples = 4097u;
+    constexpr float kRadius = 2000.0f;
+    const GameEngine::Mathematics::WorldPosition center{1.0e9, 0.0, 0.0};
+    const uint32_t face = PositiveFaceOf(1u);
+    for (const GameEngine::Mathematics::Vector3F64& fromCenter :
+         {GameEngine::Mathematics::Vector3F64(10.0, 2001.5, 20.0),
+          GameEngine::Mathematics::Vector3F64(30.0, 2001.5, 20.0)})
+    {
+        const GameEngine::Mathematics::WorldPosition eye = center + fromCenter;
+        ASSERT_EQ(static_cast<float>(eye.X), 1.0e9f) << "both eyes share one 32-bit x";
+        const GameEngine::Rendering::CameraData camera = CameraAtEye(eye);
+        GameEngine::CBTTerrain::CBTSurfaceParams params{};
+        GameEngine::CBTTerrainECS::FillPlanetPageParams(camera, center, kSamples, params);
+        EXPECT_NEAR(params.PageEye.x, fromCenter.X, 1.0e-3) << "x " << fromCenter.X;
+        EXPECT_NEAR(params.PageEye.y, fromCenter.Y, 1.0e-3) << "x " << fromCenter.X;
+        EXPECT_NEAR(params.PageEye.z, fromCenter.Z, 1.0e-3) << "x " << fromCenter.X;
+        const GameEngine::Mathematics::Vector3 relative = GameEngine::Engine::Renderer::ViewRelativePoint(camera, eye);
+        for (uint32_t axis = 0; axis < 3u; ++axis)
+            EXPECT_EQ(std::bit_cast<uint32_t>(params.PageEyeRelative[axis]), std::bit_cast<uint32_t>(relative[axis]))
+                << "x " << fromCenter.X << " axis " << axis;
+        const auto [exactX, exactZ] = ExactAnchorCoordinates(face, fromCenter, kSamples);
+        const auto [anchorX, anchorZ] = AnchorLattice(params.PageAnchors[face]);
+        EXPECT_NEAR(anchorX, exactX, 1.0e-4) << "x " << fromCenter.X;
+        EXPECT_NEAR(anchorZ, exactZ, 1.0e-4) << "x " << fromCenter.X;
+        EXPECT_NEAR(GameEngine::CBTTerrainECS::PlanetCameraAltitude(camera, center, kRadius),
+                    fromCenter.Length() - kRadius, 1.0e-3)
+            << "x " << fromCenter.X;
+    }
+}
+
+// An Earth-radius planet at the origin, the eye 2 m over its ground at a direction where every coordinate is past
+// 2.7e6 m (32-bit steps of 0.25 m and 0.5 m). An eye move of 5 mm along the ground, inside one 32-bit cell, moves
+// the anchor by the move.
+TEST(PlanetPageAnchor, TheAnchorOfAnEarthRadiusPlanetFollowsAFiveMillimeterEyeMove)
+{
+    constexpr uint32_t kSamples = (1u << 22) + 1u;
+    constexpr double kRadius = 6371000.0;
+    const GameEngine::Mathematics::Vector3F64 up = GameEngine::Mathematics::Vector3F64(1.0, 0.8, 0.6).Normalize();
+    const GameEngine::Mathematics::Vector3F64 start(
+        static_cast<GameEngine::Mathematics::Vector3>(up * (kRadius + 2.0)));
+    const GameEngine::Mathematics::Vector3F64 along =
+        GameEngine::Mathematics::Vector3F64::Cross(up, GameEngine::Mathematics::Vector3F64(0.0, 1.0, 0.0)).Normalize();
+    const GameEngine::Mathematics::Vector3F64 moved = start + along * 0.005;
+    const GameEngine::Mathematics::Vector3 start32 = static_cast<GameEngine::Mathematics::Vector3>(start);
+    const GameEngine::Mathematics::Vector3 moved32 = static_cast<GameEngine::Mathematics::Vector3>(moved);
+    ASSERT_TRUE(start32.x == moved32.x && start32.y == moved32.y && start32.z == moved32.z)
+        << "both eyes share one 32-bit value";
+    const uint32_t face = PositiveFaceOf(0u);
+    const GameEngine::Mathematics::WorldPosition center{};
+    GameEngine::CBTTerrain::CBTSurfaceParams atStart{};
+    GameEngine::CBTTerrain::CBTSurfaceParams atMoved{};
+    const GameEngine::Rendering::CameraData startCamera = CameraAtEye(center + start);
+    const GameEngine::Rendering::CameraData movedCamera = CameraAtEye(center + moved);
+    GameEngine::CBTTerrainECS::FillPlanetPageParams(startCamera, center, kSamples, atStart);
+    GameEngine::CBTTerrainECS::FillPlanetPageParams(movedCamera, center, kSamples, atMoved);
+    const auto [startX, startZ] = ExactAnchorCoordinates(face, start, kSamples);
+    const auto [movedX, movedZ] = ExactAnchorCoordinates(face, moved, kSamples);
+    const auto [anchorStartX, anchorStartZ] = AnchorLattice(atStart.PageAnchors[face]);
+    const auto [anchorMovedX, anchorMovedZ] = AnchorLattice(atMoved.PageAnchors[face]);
+    const double move = std::max(std::abs(movedX - startX), std::abs(movedZ - startZ));
+    ASSERT_GT(move, 1.0e-3) << "the move crosses a thousandth of a texel";
+    EXPECT_NEAR(anchorMovedX - anchorStartX, movedX - startX, 0.1 * move);
+    EXPECT_NEAR(anchorMovedZ - anchorStartZ, movedZ - startZ, 0.1 * move);
+}
+
+// An Earth-radius planet at the origin, eyes 2 m to 20 m over its radius at a direction where every coordinate is
+// past 2.7e6 m: the altitude is the exact one within 1 mm. A 32-bit length there keeps steps of 0.5 m.
+TEST(PlanetPageAnchor, TheAltitudeOverAnEarthRadiusPlanetIsTheExactOne)
+{
+    constexpr double kRadius = 6371000.0;
+    const GameEngine::Mathematics::Vector3F64 up = GameEngine::Mathematics::Vector3F64(1.0, 0.8, 0.6).Normalize();
+    const GameEngine::Mathematics::WorldPosition center{};
+    for (double height = 2.0; height <= 20.0; height += 0.37)
+    {
+        const GameEngine::Mathematics::Vector3F64 fromCenter = up * (kRadius + height);
+        const GameEngine::Rendering::CameraData camera = CameraAtEye(center + fromCenter);
+        EXPECT_NEAR(GameEngine::CBTTerrainECS::PlanetCameraAltitude(camera, center, static_cast<float>(kRadius)),
+                    height, 1.0e-3)
+            << "height " << height;
+    }
 }

@@ -10,13 +10,14 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-// The JSON field readers of the AI data files. Each one writes the field, the rule and the fix to
-// `outError` when it refuses; `where` names the object for that text.
+// The JSON field readers of the AI data files, and the cell rule that they share with AiRegistry. Each
+// reader writes the field, the rule and the fix to `outError` when it refuses; `where` names the object.
 namespace GameEngine::AIECS
 {
 
@@ -93,5 +94,14 @@ bool ParseConsideration(const Json& value, const std::string& where, AI::OptionS
 // Writes one consideration with its curve as ParseConsideration reads it.
 OrderedJson WriteConsideration(const AI::OptionSet::Consideration& consideration, const AiStateTreeSource::Curve& curve,
                                const std::vector<std::string>& inputNames);
+
+// Reads the optional "entityCells" list of `root`: the first cell of each pair of cells that holds an entity.
+bool ReadEntityCellList(const Json& root, std::vector<uint16>& out, std::string& outError);
+
+// The first conflict of a program's entity cells, or an empty string when there is none. Each entity takes
+// two cells of AiCellsLarge from its first cell. Two pairs cannot share a cell, and a pair cannot share a
+// cell with the `optionCount` cooldown cells from `cooldownCell` (AiProgram::kNoCell: no cooldown cells).
+// The text states the rule and the fix; the caller adds the name of the file or the program in front.
+std::string FindEntityCellConflict(std::span<const uint16> entityCells, uint16 cooldownCell, size_t optionCount);
 
 } // namespace GameEngine::AIECS

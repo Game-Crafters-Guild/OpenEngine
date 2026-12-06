@@ -150,7 +150,7 @@ void ObjectPoolStorage::MarkLive(void* slot)
 void ObjectPoolStorage::CheckLiveAndMarkFree([[maybe_unused]] void* slot)
 {
 #if GE_DEBUG_INSTRUMENTATION
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     const SlotLocation location = Locate(slot);
     std::uint64_t* bitmap = m_Blocks[location.Block].Bitmap;
     assert(TestBit(bitmap, location.Slot) && "this object was already returned to the pool");
@@ -160,7 +160,7 @@ void ObjectPoolStorage::CheckLiveAndMarkFree([[maybe_unused]] void* slot)
 
 bool ObjectPoolStorage::ClaimWhileDestroying(void* slot)
 {
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     const SlotLocation location = Locate(slot);
     std::uint64_t* bitmap = m_Blocks[location.Block].Bitmap;
     if (!TestBit(bitmap, location.Slot))

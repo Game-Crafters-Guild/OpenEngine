@@ -91,12 +91,12 @@ bool ClearColorBackdrop::Declare(ViewDeclare& d)
     buffers[1].Size = exposure.Size;
     buffers[1].Declare = exposure.Graph;
 
-    const std::string name = d.PassName("ClearColorBackdrop");
+    const std::string& name = d.PassName("ClearColorBackdrop");
     Rendering::RenderGraph::RGFullscreenDesc desc{};
     desc.Name = name.c_str();
     desc.Phase = Rendering::PassPhase::kSkyRender;
     desc.Pipeline = m_PipelineId;
-    desc.Layout = m_Layout;
+    desc.Layout = &m_Layout;
     desc.Buffers = buffers;
     desc.Target = target;
     desc.Ops.Load = Rendering::RenderGraph::RGLoadOp::DontCare; // every texel is written

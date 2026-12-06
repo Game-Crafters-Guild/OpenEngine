@@ -1,14 +1,17 @@
 #include "SceneView/SceneViewport/SceneViewportEdits.h"
 
 #include "EditorChangeNotifications.h"
+#include "SceneView/MeasureSceneGizmo.h"
 #include "UndoRedo/CreateMeasureEntitiesCommand.h"
 #include "UndoRedo/SceneViewDropUndoCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Measure/MeasureComponent.h"
 #include "Components/Name.h"
 #include "Components/Transform.h"
+#include "Components/TransformDirtyFeed.h"
 #include "ECS/World.h"
 #include "Types/ColorUtils.h"
 
@@ -22,10 +25,10 @@ namespace GameEngine
 namespace
 {
 
-Components::Transform MakeTransform(const Mathematics::Vector3& point)
+Components::Transform MakeTransform(const Mathematics::WorldPosition& point)
 {
     Components::Transform transform{};
-    transform.Position = Mathematics::WorldPosition::FromVector3(point);
+    transform.Position = point;
     return transform;
 }
 
@@ -33,7 +36,7 @@ void AddMeasureEndpoint(ECS::World& world,
                         ECS::EntityHandle endpoint,
                         ECS::EntityHandle root,
                         std::string_view name,
-                        const Mathematics::Vector3& localPoint,
+                        const Mathematics::WorldPosition& localPoint,
                         std::uint32_t order)
 {
     Components::Parent parent{};
@@ -54,11 +57,13 @@ SceneViewportEdits::SceneViewportEdits(ECS::World& world, const SceneViewportBin
 {
 }
 
-ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::Vector3& start,
-                                                    const Mathematics::Vector3& end,
+ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::WorldPosition& start,
+                                                    const Mathematics::WorldPosition& end,
                                                     bool is2D,
                                                     std::uint32_t colorArgb)
 {
+    if (m_Binding.Undo)
+        m_Binding.Undo->CommitPendingEdit();
     constexpr float kMinLengthSquared = 1.0e-8f;
     if ((end - start).LengthSquared() < kMinLengthSquared)
         return {};
@@ -68,7 +73,9 @@ ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::Vector3& 
     if (!root.IsValid())
         return {};
 
-    const Mathematics::Vector3 center = (start + end) * 0.5f;
+    // The center is exact in double; each end is its offset from it in double, so an end composes to its saved
+    // point within one rounding of a double.
+    const Mathematics::WorldPosition center = start + end.ExactOffsetFrom(start) * 0.5;
     world.AddComponentImmediate(root, Components::MakeName("Measure"));
     world.AddComponentImmediate(root, MakeTransform(center));
 
@@ -76,8 +83,10 @@ ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::Vector3& 
     const ECS::EntityHandle endEntity = world.CreateEntity();
     if (!startEntity.IsValid() || !endEntity.IsValid())
         return root;
-    AddMeasureEndpoint(world, startEntity, root, "Measure Start", start - center, 0);
-    AddMeasureEndpoint(world, endEntity, root, "Measure End", end - center, 1);
+    AddMeasureEndpoint(world, startEntity, root, "Measure Start",
+                       Mathematics::WorldPosition{} + start.ExactOffsetFrom(center), 0);
+    AddMeasureEndpoint(world, endEntity, root, "Measure End",
+                       Mathematics::WorldPosition{} + end.ExactOffsetFrom(center), 1);
 
     const ColorLinear color = ColorUtils::UnpackArgb(colorArgb);
     Components::MeasureComponent measure{};
@@ -85,12 +94,8 @@ ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::Vector3& 
     measure.Color[1] = color.g;
     measure.Color[2] = color.b;
     measure.Color[3] = color.a;
-    measure.Start[0] = start.x;
-    measure.Start[1] = start.y;
-    measure.Start[2] = start.z;
-    measure.End[0] = end.x;
-    measure.End[1] = end.y;
-    measure.End[2] = end.z;
+    measure.Start = start;
+    measure.End = end;
     measure.StartEntity = startEntity;
     measure.EndEntity = endEntity;
     measure.Is2D = is2D;
@@ -103,6 +108,26 @@ ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::Vector3& 
     }
     MarkStructureChanged();
     return root;
+}
+
+void SceneViewportEdits::MoveMeasureEnd(ECS::World& world, ECS::EntityHandle measureEntity, std::uint8_t endpoint,
+                                        const Mathematics::WorldPosition& point)
+{
+    auto* measure = world.GetComponentForWrite<Components::MeasureComponent>(measureEntity);
+    if (!measure)
+        return;
+    (endpoint == 1u ? measure->Start : measure->End) = point;
+    const ECS::EntityHandle endEntity = Editor::SceneTools::MeasureSceneGizmo::EndEntity(world, *measure, endpoint);
+    if (!endEntity.IsValid())
+        return;
+
+    if (auto* transform = world.GetComponentForWrite<Components::Transform>(endEntity))
+        transform->Position = Components::LocalPositionUnder(Components::ComputeParentWorldPose(world, endEntity), point);
+    if (auto* worldTransform = world.GetComponentForWrite<Components::WorldTransform>(endEntity))
+    {
+        worldTransform->Position = point;
+        Components::BumpWorldTransform(world, endEntity, *worldTransform);
+    }
 }
 
 void SceneViewportEdits::RecordDrop(std::vector<ECS::EntityHandle> roots,

@@ -71,6 +71,11 @@ void Execute(ParticleProcessorContext& context)
     const float keep = 1.0f - Math::Clamp01(parameters.Damping);
     const bool settles = parameters.Damping >= 1.0f && bounce <= 0.0f;
     const auto& frame = context.Emitter;
+    // The plane is in world space; the particles are relative to the simulation's origin.
+    const Mathematics::WorldPosition& origin = frame.SimulationOrigin;
+    const float planeOffset = static_cast<float>(
+        static_cast<double>(parameters.PlaneOffset) -
+        (planeNormal.x * origin.X + planeNormal.y * origin.Y + planeNormal.z * origin.Z));
     for (const uint32 i : context.Particles)
     {
         if (settled[i])
@@ -84,7 +89,7 @@ void Execute(ParticleProcessorContext& context)
             contact = context.Collision->Sweep(context.Collision->Context, from, to, radius, parameters.LayerMask, hit);
         else
         {
-            const float distance = Vector3::Dot(to, planeNormal) - parameters.PlaneOffset;
+            const float distance = Vector3::Dot(to, planeNormal) - planeOffset;
             contact = distance <= radius;
             hit.Normal = planeNormal;
             hit.Position = to - planeNormal * distance;

@@ -1,7 +1,19 @@
 #include "HexGridHelpers.h"
 
+#include "Mathematics/Interpolation.h"
+
 #include <algorithm>
 #include <cmath>
+
+namespace GameEngine::Pathfinding
+{
+
+bool FloorToCellIndex(float32 value, int32& outIndex)
+{
+    return Math::TryFloorToInteger(value, outIndex);
+}
+
+} // namespace GameEngine::Pathfinding
 
 namespace GameEngine::Pathfinding::HexGrid
 {
@@ -55,44 +67,42 @@ float32 Distance(uint32 ax, uint32 az, uint32 bx, uint32 bz)
     return static_cast<float32>(std::max({dq, dr, ds}));
 }
 
-void WorldToHex(float32 worldX, float32 worldZ, float32 cellSize,
-                float32 originX, float32 originZ,
-                int32& outCol, int32& outRow)
+bool LocalToHex(float32 localX, float32 localZ, float32 cellSize, int32& outCol, int32& outRow)
 {
-    const float32 relX = worldX - originX;
-    const float32 relZ = worldZ - originZ;
-
     const float32 vertSpacing = cellSize * kSqrt3Over2;
 
     // Approximate row from Z
-    const int32 row = static_cast<int32>(std::floor(relZ / vertSpacing));
+    int32 row = 0;
+    if (!FloorToCellIndex(localZ / vertSpacing, row))
+        return false;
 
     // Offset X for odd rows
-    float32 adjustedX = relX;
+    float32 adjustedX = localX;
     if (row >= 0 && (row & 1) != 0)
     {
         adjustedX -= cellSize * 0.5f;
     }
 
-    const int32 col = static_cast<int32>(std::floor(adjustedX / cellSize));
+    int32 col = 0;
+    if (!FloorToCellIndex(adjustedX / cellSize, col))
+        return false;
 
     outCol = col;
     outRow = row;
+    return true;
 }
 
-void HexToWorld(uint32 col, uint32 row, float32 cellSize,
-                float32 originX, float32 originZ,
-                float32& outX, float32& outZ)
+void HexToLocal(uint32 col, uint32 row, float32 cellSize, float32& outX, float32& outZ)
 {
     const float32 vertSpacing = cellSize * kSqrt3Over2;
 
-    outX = originX + static_cast<float32>(col) * cellSize + cellSize * 0.5f;
+    outX = static_cast<float32>(col) * cellSize + cellSize * 0.5f;
     if ((row & 1) != 0)
     {
         outX += cellSize * 0.5f;
     }
 
-    outZ = originZ + static_cast<float32>(row) * vertSpacing + vertSpacing * 0.5f;
+    outZ = static_cast<float32>(row) * vertSpacing + vertSpacing * 0.5f;
 }
 
 } // namespace GameEngine::Pathfinding::HexGrid

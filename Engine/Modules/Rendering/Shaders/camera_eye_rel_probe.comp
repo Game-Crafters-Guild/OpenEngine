@@ -1,0 +1,25 @@
+#version 450
+
+// Test-only device coverage for GE_CameraEyeRel (camera_relative.glsl): reads one camera block through the
+// shipped field list and writes the eye relative to the render origin. w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer CameraBlock
+{
+#include "Includes/camera_ubo_fields.glsl"
+} Cam;
+
+#include "Includes/camera_relative.glsl"
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer EyeOut
+{
+    vec4 eyeRel;
+};
+
+void main()
+{
+    eyeRel = vec4(GE_CameraEyeRel(), 1.0);
+}

@@ -296,6 +296,11 @@ public:
     static std::size_t CountSupersededModuleComponents(std::string_view moduleId,
                                                        std::uint64_t currentGeneration);
 
+    // True when a module that reloads inside a session registered `typeId`: a native game or
+    // package module, or the managed side (kManagedModuleId). Such a type can gain a field
+    // without an engine restart. False for an engine type and for an unregistered id.
+    static bool IsOwnedByReloadableModule(ComponentTypeId typeId);
+
     // Update a registered (blob) component's recorded size after a hot-reload changed its
     // layout. Updates ComponentInfo.Size and the BlobComponentHandler's size. Returns false
     // if the id isn't registered. The caller (World::MigrateComponentLayout) must also resize

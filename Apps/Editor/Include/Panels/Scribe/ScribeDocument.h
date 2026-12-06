@@ -44,19 +44,28 @@ struct ScribeOutlineRow
     Kind RowKind = Kind::State;
     /// The index of the state in the definition; kNoState for a program, group or name row.
     uint16 State = kNoState;
-    /// The index of the task or the transition in its state's list, or of the consideration in its option.
+    /// The index of the task or the transition in its state's list, or of the consideration in its option. For a
+    /// program, group or name row: its place among the rows of no state, so that each of them has a key of its own.
     uint16 Item = 0;
     uint8 Depth = 0;
+    /// The words of the row. For an input that the game registers with a caption, the caption.
     std::string Text;
+    /// The muted words after Text: a range and a curve, a rank and a weight, the unit of an input.
     std::string Detail;
+    /// The name that the file gives, for a consideration row and an event or input row; empty for other rows.
+    std::string Identifier;
     /// The refusal that this row holds, with its fix; empty when the row holds none.
     std::string Refusal;
+    /// The refusal without the path of the row, for the notice under the heading that names the row.
+    std::string Reason;
     /// The kind ("input", "condition", "event" or "task") and the name that no module registers, when that is the
     /// cause of the refusal; null and empty for another refusal.
     const char* UnregisteredKind = nullptr;
     std::string UnregisteredName;
     /// True for the row of a state that is an option of its Utility parent.
     bool IsOption = false;
+    /// True for the row of a transition whose target is not in the program. Its Text names no state.
+    bool MissingTarget = false;
 };
 
 /// A state-tree program file (.scribe) open in the Scribe panel: the authored form, the refusal of its
@@ -104,15 +113,32 @@ class ScribeDocument : public std::enable_shared_from_this<ScribeDocument>
     static const char* CurveWord(AI::CurvePreset preset);
     /// The muted word before the row's name ("Option", "Consider"); empty for a row whose name is its kind.
     static const char* KindWord(const ScribeOutlineRow& row);
+    /// The binding of a shortcut catalog entry for a sentence, " (Ctrl+Z)"; empty for an entry with no binding.
+    static std::string BindingInParentheses(const char* group, const char* name);
+    /// The binding of the editor's Undo (Global > Undo) in the form of BindingInParentheses.
+    static std::string UndoBindingInParentheses();
     /// The option that scores `state` in its Utility parent, with the parent in `outUtility`; null when the state
     /// has no option.
     const AI::OptionSet::Option* FindOption(uint16 state, uint16& outUtility) const;
 
+    /// The index of the state with the stable id `id`; ScribeOutlineRow::kNoState when no state has it.
+    uint16 FindState(uint32 id) const;
+    /// True when `state` runs no program (its "program") and a child of it stays within StateTreeProgram::kMaxDepth
+    /// levels.
+    bool CanAddChildState(uint16 state) const;
+    /// Adds a state as the last child of `parent`, as one undo step. Its id is one that no state and no transition
+    /// uses; its name is "New State", with a number when a state has that name. A child of a Utility state gets an
+    /// option of weight 1. Returns the index of the new state; kNoState when `parent` cannot take a child.
+    uint16 AddChildState(uint16 parent);
+    /// Removes `state` and the states under it, as one undo step. The option of a child of a Utility state goes with
+    /// it. A transition of another state to a removed state stays, and its row is refused. Returns the number of
+    /// states removed, `state` included; 0 when nothing is removed, as for the root, which a program keeps.
+    uint16 RemoveState(uint16 state);
     /// An empty name removes the name.
     void RenameState(uint16 state, std::string name);
     /// An empty name removes the enter condition.
     void SetEnterCondition(uint16 state, std::string_view conditionName);
-    /// Applies to an event transition only.
+    /// Applies to an event transition only, not to a signal row.
     void SetTransitionEvent(uint16 state, uint16 transition, std::string_view eventName);
 
     /// The option edits take the state that the option scores in its Utility parent; they change nothing for a

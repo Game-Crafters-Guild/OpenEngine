@@ -407,6 +407,27 @@ struct Probe
     EXPECT_NE(std::string::npos, ReadFile(CppPath()).find("GE_REGISTER_COMPONENT_FIELD(GameEngine::Components::GpuSlot, Slot)"));
 }
 
+// A world position has its own kind: the JSON names it, and the types give it its three doubles.
+TEST_F(WebEmitterTest, AWorldPositionFieldHasItsOwnKindAndThreeDoubles)
+{
+    const char* header = R"(namespace GameEngine::Components {
+struct Beacon
+{
+    Mathematics::WorldPosition Point;
+};
+}
+)";
+    ASSERT_EQ(0, Scan(header)) << m_Err.str();
+    EXPECT_EQ(std::string::npos, m_Err.str().find("Beacon.Point")) << m_Err.str();
+    const std::string dts = ReadFile(DtsPath());
+    EXPECT_NE(std::string::npos, dts.find("import type { ComponentType } from './opengine';")) << dts;
+    EXPECT_NE(std::string::npos, dts.find("export interface Beacon {\n    point: [number, number, number];\n}\n")) << dts;
+    const std::string json = ReadFile(JsonPath());
+    EXPECT_NE(std::string::npos, json.find("\"name\": \"Point\",\n          \"tsName\": \"point\",\n          \"kind\": \"WorldPosition\""))
+        << json;
+    EXPECT_NE(std::string::npos, json.find("\"omitted\": []")) << json;
+}
+
 TEST_F(WebEmitterTest, FieldWithoutAKindIsOmittedAndListedWithWhyTheScannerCannotTypeIt)
 {
     const char* header = R"(namespace GameEngine::Rendering {
@@ -505,6 +526,45 @@ struct Layered
     EXPECT_NE(std::string::npos, json.find(R"("kind": "RenderLayerMask")")) << json;
     EXPECT_NE(std::string::npos, ReadFile(DtsPath()).find("    renderLayers: number;"));
     EXPECT_EQ(std::string::npos, m_Err.str().find("warning")) << m_Err.str();
+}
+
+// A WorldPosition is its own kind of three doubles and a Matrix3x3 nine floats, as
+// Components/MathReflectionTraits.h gives them to the registry: the JSON counts the elements, and the types are tuples
+// and arrays of tuples.
+TEST_F(WebEmitterTest, WorldPositionReflectsAsItsKindOfThreeDoublesAndMatrix3x3AsNineFloats)
+{
+    ASSERT_EQ(0, Scan(R"(#pragma once
+namespace GameEngine::Components {
+struct Placed
+{
+    Mathematics::WorldPosition Position;
+    Mathematics::Matrix3x3 Basis;
+    Mathematics::WorldPosition Path[2];
+    static constexpr int kStopCount = 2;
+    Mathematics::WorldPosition Stops[kStopCount];
+};
+}
+)")) << m_Err.str();
+    const std::string json = ReadFile(JsonPath());
+    // A position is one WorldPosition element; an array of them counts its positions.
+    EXPECT_NE(std::string::npos, json.find(R"("tsName": "position",
+          "kind": "WorldPosition"
+        })")) << json;
+    EXPECT_NE(std::string::npos, json.find(R"("kind": "WorldPosition",
+          "count": 2)")) << json;
+    EXPECT_NE(std::string::npos, json.find(R"("kind": "Float",
+          "count": 9)")) << json;
+    // An extent that is not a literal keeps its text.
+    EXPECT_NE(std::string::npos, json.find(R"("kind": "WorldPosition",
+          "count": "kStopCount")")) << json;
+    const std::string dts = ReadFile(DtsPath());
+    // A position reads as its three doubles.
+    EXPECT_NE(std::string::npos, dts.find("    position: [number, number, number];")) << dts;
+    EXPECT_NE(std::string::npos,
+              dts.find("    basis: [number, number, number, number, number, number, number, number, number];"))
+        << dts;
+    EXPECT_NE(std::string::npos, dts.find("    path: [number, number, number][];")) << dts;
+    EXPECT_NE(std::string::npos, dts.find("    stops: [number, number, number][];")) << dts;
 }
 
 // AssetRef<...> is the one templated field type the registry classifies (Components/AssetRef.h):
@@ -676,6 +736,56 @@ TEST_F(WebEmitterTest, IncludedEnumIsMatchedByScopeAndATieNamesBothHeaders)
     EXPECT_NE(std::string::npos, warning.find("warning: the enum name `Mode` stands for two enums")) << warning;
     EXPECT_NE(std::string::npos, warning.find("Power/Modes.h:2 (GameEngine::Power::Mode)")) << warning;
     EXPECT_NE(std::string::npos, warning.find("Speed/Modes.h:2 (GameEngine::Speed::Mode)")) << warning;
+}
+
+// Three included enums sharing one name list their headers as "A, B and C", both when one field
+// names the enum without qualification and when three fields each name a different scoped one.
+TEST_F(WebEmitterTest, ThreeIncludedEnumsSharingOneNameListHeadersWithSharedJoin)
+{
+    const fs::path moduleInclude = m_Root.Path() / "Modules";
+    fs::create_directories(moduleInclude / "Power");
+    fs::create_directories(moduleInclude / "Speed");
+    fs::create_directories(moduleInclude / "Thermal");
+    std::ofstream(moduleInclude / "Power" / "Modes.h", std::ios::binary)
+        << "#pragma once\nnamespace GameEngine::Power { enum class Mode : uint8 { Off = 0, On = 1 }; }\n";
+    std::ofstream(moduleInclude / "Speed" / "Modes.h", std::ios::binary)
+        << "#pragma once\nnamespace GameEngine::Speed { enum class Mode : uint8 { Slow = 0, Fast = 1 }; }\n";
+    std::ofstream(moduleInclude / "Thermal" / "Modes.h", std::ios::binary)
+        << "#pragma once\nnamespace GameEngine::Thermal { enum class Mode : uint8 { Cool = 0, Hot = 1 }; }\n";
+    const std::string expectedList =
+        "Power/Modes.h:2 (GameEngine::Power::Mode), Speed/Modes.h:2 (GameEngine::Speed::Mode) and "
+        "Thermal/Modes.h:2 (GameEngine::Thermal::Mode)";
+
+    fs::create_directories(ComponentsDir());
+    std::ofstream(ComponentsDir() / "Console.h", std::ios::binary)
+        << "#pragma once\n#include \"Power/Modes.h\"\n#include \"Speed/Modes.h\"\n#include \"Thermal/Modes.h\"\n"
+           "namespace GameEngine::Components {\n"
+           "struct Console { Mode Active = Mode::Off; };\n}\n";
+    const std::vector<std::string> args{"--in", ComponentsDir().string(), "--enum-include-root", moduleInclude.string(),
+                                        "--out", CppPath().string()};
+
+    ASSERT_EQ(0, GameEngine::ComponentScanner::Run(args, m_Out, m_Err)) << m_Err.str();
+    EXPECT_NE(std::string::npos,
+              m_Err.str().find("warning: Console.Active names the enum `Mode`, which more than one included header declares: " +
+                               expectedList + "."))
+        << m_Err.str();
+
+    fs::remove(ComponentsDir() / "Console.h");
+    std::ofstream(ComponentsDir() / "Alpha.h", std::ios::binary)
+        << "#pragma once\n#include \"Power/Modes.h\"\nnamespace GameEngine::Components {\n"
+           "struct Alpha { Power::Mode State = Power::Mode::Off; };\n}\n";
+    std::ofstream(ComponentsDir() / "Beta.h", std::ios::binary)
+        << "#pragma once\n#include \"Speed/Modes.h\"\nnamespace GameEngine::Components {\n"
+           "struct Beta { Speed::Mode Gear = Speed::Mode::Slow; };\n}\n";
+    std::ofstream(ComponentsDir() / "Gamma.h", std::ios::binary)
+        << "#pragma once\n#include \"Thermal/Modes.h\"\nnamespace GameEngine::Components {\n"
+           "struct Gamma { Thermal::Mode Level = Thermal::Mode::Cool; };\n}\n";
+    m_Err.str("");
+    ASSERT_EQ(0, GameEngine::ComponentScanner::Run(args, m_Out, m_Err)) << m_Err.str();
+    EXPECT_NE(std::string::npos,
+              m_Err.str().find("warning: the enum name `Mode` stands for two enums the components' fields name: " +
+                               expectedList + "."))
+        << m_Err.str();
 }
 
 TEST(FieldKind, MatchesTheEnginesFieldTypeId)

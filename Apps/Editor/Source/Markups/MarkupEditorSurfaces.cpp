@@ -20,7 +20,7 @@
 #include "SceneView/SplineTool/SplineOwnerQuery.h"
 #include "UI/EditorIcons.h"
 #include "UI/UIElement.h"
-#include "UI/ViewOverlayHost.h"
+#include "UI/ViewOverlay/ViewOverlayHost.h"
 
 #include <algorithm>
 #include <chrono>
@@ -139,11 +139,10 @@ SceneViewCameraPose MarkupFramePose(const MarkupWorldVolume& volume, const Scene
                                     float tanHalfFov)
 {
     const double pitch = std::min(static_cast<double>(current.PitchDeg), -static_cast<double>(kMarkupFrameMinDownPitchDeg));
-    const CameraRig::Vec3d look = CameraRig::LookDirection(current.YawDeg, pitch);
-    const Mathematics::Vector3 direction(static_cast<float>(look.X), static_cast<float>(look.Y),
-                                         static_cast<float>(look.Z));
+    const Mathematics::Vector3 direction(CameraRig::LookDirection(current.YawDeg, pitch));
     SceneViewCameraPose pose = current;
-    ComputeLookAtPose(volume.Center, direction, MarkupFrameDistance(volume, tanHalfFov), pose);
+    ComputeLookAtPose(volume.Anchor + volume.FrameCenter, direction,
+                      MarkupFrameDistance(volume, tanHalfFov), pose);
     return pose;
 }
 

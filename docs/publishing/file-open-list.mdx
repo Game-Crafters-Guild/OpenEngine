@@ -1,0 +1,46 @@
+---
+title: Listing the files a game opens
+description: The Player's --file-open-list flag writes every file the run opened through the engine's file reader, so a build's files that the game never reads can be found.
+---
+
+An exported game ships every file its build collected. Nothing in the export tells which of those files the game reads. Run the exported Player with `--file-open-list <path>`, play the parts of the game to check, and quit: the Player writes the list of files it opened to the path. A shipped file that is not on the list after a full play-through is a candidate to remove from the build.
+
+## Command line
+
+```text title="Write the list of opened files"
+Player --file-open-list opened-files.txt [--headless] [--quit-after <frames>]
+```
+
+The flag works in a windowed and a headless run. A `--file-open-list` with no path after it, or with another flag where the path goes, is refused: the Player logs the fix and exits with code 1. A path that the Player cannot create, for example in a folder that does not exist, is refused the same way, before the game starts. Without the flag, nothing is recorded.
+
+A relative path is taken from the folder the command runs in, as a relative `--config` path is. An absolute path is used as given.
+
+## The list
+
+The Player creates the file and starts the record before the engine starts. It writes the list once, when the run ends, after the game and the engine have shut down. A run that ends in a crash, or that a signal stops (Ctrl+C in a terminal, `kill`), writes no list. End the run with `--quit-after <frames>` or with the game's own quit.
+
+```text title="opened-files.txt"
+# file-open list: 3 file(s) opened through the engine's shared file reader; a path under /Games/MyGame.app/Contents/Resources is relative to it, any other path is absolute
+# opens	bytes	path
+1	9216	/Users/me/Library/Caches/MyGame/ShaderCache/index.bin
+1	2048	Assets/Scenes/Menu.scene
+2	1048576	Assets/Textures/Ground.png
+```
+
+- One line for each file: the number of times it was opened, the bytes read from it, and its path, separated by tabs. The lines are sorted by the path as the list writes it.
+- A backslash, a tab, a line feed or a carriage return in a path is written as `\\`, `\t`, `\n` or `\r`. Thus each file is on one line.
+- A path under the folder that holds `game.config` is relative to that folder. A path outside it (a cache or a user folder) is absolute. The engine records each file by its absolute path, also when the code opened it by a relative path.
+- On every platform, the list writes `/` between folders. On Windows, an absolute path starts with its drive letter, for example `C:/Users/me/AppData/Local/MyGame/ShaderCache/index.bin`.
+- The list and its header line hold absolute paths of the machine that ran the game, for example a user or cache folder and the game's folder. A list that you share or commit shares these paths.
+- Lexically equal spellings of one path (`Assets/./a.png` and `Assets/a.png`) are one line. Two spellings that differ in letter case, or a Windows short (8.3) name and the long name, stay two lines.
+
+## What is not recorded
+
+The record holds the files that the engine opens through its shared file reader: asset loads, texture and model payloads (a glTF model's external buffers too), shader programs, streamed pages, and the reads of the job system's file-read queue. Some files are opened another way and are not on the list, so a file that is missing from the list is not proof that the game never reads it:
+
+- `game.config`, which the Player reads before the record starts.
+- Files that engine code opens with the standard library (`std::ifstream`, `fopen`) or maps into memory, for example the shader program index, the project settings files (anti-aliasing, level of detail, render layers, UI scale), UI layout and XML files, image headers, terrain heightfields, mesh acceleration caches, the sky's data, package resolution files and the Metal shader libraries.
+- Files that a library opens itself: fonts (FreeType), and native modules and the .NET runtime that the operating system loads.
+- Files that a game's own code opens without the engine.
+
+Check a candidate for removal against these routes before removing it.

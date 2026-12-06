@@ -19,6 +19,10 @@
 //      certify unchanged coverage.
 // History layout: rgb = resolved color, a = this frame's raster depth.
 
+// With GE_TAA_HISTORY_TILE (package taa_resolve_upscale_tile) the two history
+// neighborhood tests read a tile that each group loads once. Both packages
+// write the same pixels; TemporalAANode::UpscaleResolvePackage picks one.
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D uOutHistory;
@@ -58,7 +62,11 @@ layout(std140, set = 0, binding = 6) uniform TaaResolveParams
 } Taa;
 
 #include "Includes/screen_position.glsl"
+#ifdef GE_TAA_HISTORY_TILE
+#include "Includes/taa_history_tile.glsl"
+#else
 #include "Includes/taa_history.glsl"
+#endif
 
 const float kMVSentinel = 50.0;
 
@@ -156,8 +164,15 @@ void main()
 {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 outExtent = ivec2(Taa.uOutExtent.xy);
+#ifdef GE_TAA_HISTORY_TILE
+    // An invocation past the extent joins the history tile's barriers as its
+    // clamped neighbor and stores nothing.
+    bool insideExtent = px.x < outExtent.x && px.y < outExtent.y;
+    px = min(px, outExtent - 1);
+#else
     if (px.x >= outExtent.x || px.y >= outExtent.y)
         return;
+#endif
 
     ivec2 inExtent = ivec2(Taa.uExtent.xy);
     // Display pixel center in normalized viewport UV — the shared coordinate
@@ -167,13 +182,20 @@ void main()
     ivec2 pxIn = clamp(ivec2(uv * Taa.uExtent.xy), ivec2(0), inExtent - 1);
     float depth = texelFetch(uDepth, pxIn, 0).r;
 
+    // The whole dispatch takes this branch or none of it. Its one return is
+    // in uniform control flow, as the history tile's barriers require.
     if (Taa.uParams0.y < 0.5)
     {
         // Seed history on the output grid even on reset; storing a jittered
         // frame here otherwise causes a phase jump as accumulation resumes.
-        vec3 raw = texture(uSceneColor, uv + Taa.uParams2.xy).rgb;
-        imageStore(uOutHistory, px, vec4(raw, depth));
-        imageStore(uOutColor, px, vec4(raw, 1.0));
+#ifdef GE_TAA_HISTORY_TILE
+        if (insideExtent)
+#endif
+        {
+            vec3 raw = texture(uSceneColor, uv + Taa.uParams2.xy).rgb;
+            imageStore(uOutHistory, px, vec4(raw, depth));
+            imageStore(uOutColor, px, vec4(raw, 1.0));
+        }
         return;
     }
 
@@ -217,6 +239,18 @@ void main()
 
     vec2 prevUv = uv - mv;
     bool offscreen = any(lessThan(prevUv, vec2(0.0))) || any(greaterThan(prevUv, vec2(1.0)));
+#ifdef GE_TAA_HISTORY_TILE
+
+    // Only a pixel without motion runs the history neighborhood tests. Their
+    // reads come from a tile that the group loads once.
+    ivec2 shadingRadius = ivec2(ceil(2.0 * Taa.uOutExtent.xy / Taa.uExtent.xy));
+    bool wantsHistoryTile = insideExtent && !offscreen && expectedPrevDepth >= 0.0 &&
+                            length(mv * Taa.uExtent.xy) < 0.01;
+    bool historyTileLoaded = TaaLoadHistoryTile(uHistory, outExtent, wantsHistoryTile,
+                                                max(shadingRadius.x, shadingRadius.y));
+    if (!insideExtent)
+        return;
+#endif
 
     // Match the unjittered reconstruction grid when gathering clip bounds.
     // Raster-phase neighborhoods otherwise erase stable accumulated detail.
@@ -268,6 +302,12 @@ void main()
     bool stationaryScene = Taa.uParams2.w < -0.5;
     ivec2 historyPx = ivec2(clamp(prevUv * Taa.uOutExtent.xy, vec2(0.0), Taa.uOutExtent.xy - 1.0));
     float footprintHistoryDepth = texelFetch(uHistory, historyPx, 0).a;
+#ifdef GE_TAA_HISTORY_TILE
+    // The tile border holds the shading radius down to render scale 0.5. At a
+    // lower scale the group reads per pixel, and so does a pixel whose history
+    // position is not its own: its neighborhood can fall outside the tile.
+    bool historyFromTile = historyTileLoaded && all(equal(historyPx, px));
+#endif
     bool stationaryFootprint = !offscreen && expectedPrevDepth >= 0.0 && length(mv * Taa.uExtent.xy) < 0.01 &&
         (stationaryScene || TaaStaticHistoryMatches(uDepth, pxIn, inExtent, uHistory, historyPx,
                                 ivec2(Taa.uOutExtent.xy), footprintHistoryDepth));
@@ -276,16 +316,31 @@ void main()
     // When the scene is certified unchanged, even disjoint color bounds can
     // be different phases of thin coverage. Keep the uniform stale-lighting
     // check below for untracked shading changes on otherwise static surfaces.
+#ifdef GE_TAA_HISTORY_TILE
+    ivec2 shadingChangeRadius = interior < 0.999 ? shadingRadius : ivec2(1);
+    bool shadingChanged = stationaryFootprint && !stationaryScene &&
+        (historyFromTile ? TaaShadingChangedTile(historyPx, outExtent, minCurrent, maxCurrent, shadingChangeRadius,
+                                                 historyScale, GE_PreExposure())
+                         : TaaShadingChanged(uHistory, historyPx, outExtent, minCurrent, maxCurrent,
+                                             shadingChangeRadius, historyScale, GE_PreExposure()));
+#else
     bool shadingChanged = stationaryFootprint && !stationaryScene &&
         TaaShadingChanged(uHistory, historyPx, ivec2(Taa.uOutExtent.xy), minCurrent, maxCurrent,
                          interior < 0.999 ? ivec2(ceil(2.0 * Taa.uOutExtent.xy / Taa.uExtent.xy)) : ivec2(1),
                          historyScale, GE_PreExposure());
+#endif
     float mvPixels = length(mv * Taa.uExtent.xy);
     vec3 clippedHistory = clamp(YCoCgToRGB(clampedYCoCg), minCurrent, maxCurrent);
     vec3 coverageHistory = max(historySample.rgb, vec3(0.0));
     bool staleLighting = stationaryFootprint &&
+#ifdef GE_TAA_HISTORY_TILE
+        (historyFromTile ? TaaHistoryNeighborhoodUniformTile(historyPx, outExtent, historyScale, GE_PreExposure())
+                         : TaaHistoryNeighborhoodUniform(uHistory, historyPx, outExtent, historyScale,
+                                                         GE_PreExposure())) &&
+#else
         TaaHistoryNeighborhoodUniform(uHistory, historyPx, ivec2(Taa.uOutExtent.xy), historyScale,
                                       GE_PreExposure()) &&
+#endif
         TaaSampleOutsideCurrent(historySample.rgb, minCurrent, maxCurrent, GE_PreExposure());
     // A moving caster changes lighting on zero-motion receivers. Preserve
     // phase-missed coverage only without movers or evidence of stale lighting;

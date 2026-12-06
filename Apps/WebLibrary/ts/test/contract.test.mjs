@@ -19,7 +19,7 @@ test('the contract guard refuses a field write while ge_create is suspended, and
     abi.createGate = deferred();
     const bridge = new Bridge(abi);
     const creating = bridge.contract.suspend('ge_create', () => abi.ge_create(bridge.writeString('#c'), 0));
-    assert.throws(() => bridge.abi.ge_field_set(1, 0x1000n, 0, 16),
+    assert.throws(() => bridge.abi.ge_field_set(1n, 0x1000n, 0, 16),
         { code: 'CallOrder', message: /ge_field_set was called while ge_create is suspended: no engine call may run until Engine.create resolves/ });
     assert.equal(abi.calls.filter((c) => c.startsWith('ge_field_set')).length, 0);
     abi.createGate.resolve(0);

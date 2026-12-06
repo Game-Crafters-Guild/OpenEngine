@@ -1,35 +1,24 @@
 #include <gtest/gtest.h>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <cstdlib>
 
 #include "Logger/FileSink.h"
 #include "Logger/Logger.h"
 #include "Scripting/ScriptingABI.h"
 #include "Scripting/ScriptingTestHooks.h"
+#include "TestEnvVar.h"
+#include "TestTempDir.h"
 
 using namespace std::filesystem;
 
-#ifdef _DEBUG
+// The logger bridge seam exists only where GE_DEBUG_INSTRUMENTATION is 1, so these tests do too.
+// The helpers stay inside the guard: outside it they are unreferenced (C4505, an error where warnings are errors).
+#if GE_DEBUG_INSTRUMENTATION
 
-// Only the _DEBUG tests below use these. Defining them outside the guard leaves them
-// unreferenced in every other config, which is C4505 — an error wherever warnings are
-// errors (DebugFast), so the whole target stops building.
 namespace
 {
-
-#ifdef _WIN32
-static void SetEnvGeLogFile(const std::string& path)
-{
-    _putenv_s("GE_LOGFILE", path.c_str());
-}
-#else
-static void SetEnvGeLogFile(const std::string& path)
-{
-    setenv("GE_LOGFILE", path.c_str(), 1);
-}
-#endif
 
 static std::string ReadAllText(const path& p)
 {
@@ -41,7 +30,17 @@ static std::string ReadAllText(const path& p)
 
 } // namespace
 
-TEST(ScriptingAbiLoggerBridge, AttachesFileSinkWhenNoSinksAndGeLogFileSet)
+// Each test logs into its own temporary folder. TearDown detaches every sink before the folder is removed,
+// so no later test in the process inherits a sink or an open log file.
+class ScriptingAbiLoggerBridge : public ::testing::Test
+{
+  protected:
+    void TearDown() override { GameEngine::ResetNativeLoggerBridgeForTests(); }
+
+    GameEngine::TestUtils::ScopedTempDir m_Folder{GameEngine::TestUtils::MakeUniqueTempDirectory("GE_LoggerBridgeTests")};
+};
+
+TEST_F(ScriptingAbiLoggerBridge, AttachesFileSinkWhenNoSinksAndGeLogFileSet)
 {
     using Logger::Log;
 
@@ -51,15 +50,8 @@ TEST(ScriptingAbiLoggerBridge, AttachesFileSinkWhenNoSinksAndGeLogFileSet)
     // Ensure no sinks are present before the first GE_Log call.
     EXPECT_EQ(Log::GetSinkCount(), static_cast<size_t>(0));
 
-    path tmpDir = temp_directory_path() / "GE_LoggerBridgeTests";
-    create_directories(tmpDir);
-    path logPath = tmpDir / "bridge_no_sinks.log";
-    if (exists(logPath))
-    {
-        remove(logPath);
-    }
-
-    SetEnvGeLogFile(logPath.string());
+    const path logPath = m_Folder.Path() / "bridge_no_sinks.log";
+    const GameEngine::Testing::ScopedEnvVar logFile("GE_LOGFILE", logPath.string());
 
     const char* msg = "[BridgeTest] Hello from GE_Log";
     ASSERT_EQ(GE_Log(GE_Log_Info, msg, static_cast<uint32_t>(strlen(msg))), GE_Result_Ok);
@@ -70,20 +62,15 @@ TEST(ScriptingAbiLoggerBridge, AttachesFileSinkWhenNoSinksAndGeLogFileSet)
     EXPECT_NE(text.find("[BridgeTest] Hello from GE_Log"), std::string::npos);
 }
 
-TEST(ScriptingAbiLoggerBridge, RespectsPreconfiguredSinksAndIgnoresGeLogFile)
+TEST_F(ScriptingAbiLoggerBridge, RespectsPreconfiguredSinksAndIgnoresGeLogFile)
 {
     using Logger::Log;
 
     GameEngine::ResetNativeLoggerBridgeForTests();
 
     // Manually configure a file sink before the first GE_Log call.
-    path tmpDir = temp_directory_path() / "GE_LoggerBridgeTests";
-    create_directories(tmpDir);
-    path preconfiguredPath = tmpDir / "bridge_preconfigured.log";
-    path ignoredPath = tmpDir / "bridge_ignored.log";
-
-    if (exists(preconfiguredPath)) remove(preconfiguredPath);
-    if (exists(ignoredPath)) remove(ignoredPath);
+    const path preconfiguredPath = m_Folder.Path() / "bridge_preconfigured.log";
+    const path ignoredPath = m_Folder.Path() / "bridge_ignored.log";
 
     Logger::Log::Config cfg;
     cfg.GlobalMinLevel = Logger::LogLevel::Debug;
@@ -100,7 +87,7 @@ TEST(ScriptingAbiLoggerBridge, RespectsPreconfiguredSinksAndIgnoresGeLogFile)
 
     // Set GE_LOGFILE to a different path; the bridge should detect existing
     // sinks and *not* attach a new FileSink using this value.
-    SetEnvGeLogFile(ignoredPath.string());
+    const GameEngine::Testing::ScopedEnvVar logFile("GE_LOGFILE", ignoredPath.string());
 
     const char* msg = "[BridgeTest] Preconfigured sink only";
     ASSERT_EQ(GE_Log(GE_Log_Info, msg, static_cast<uint32_t>(strlen(msg))), GE_Result_Ok);
@@ -118,12 +105,4 @@ TEST(ScriptingAbiLoggerBridge, RespectsPreconfiguredSinksAndIgnoresGeLogFile)
     }
 }
 
-#else
-
-TEST(ScriptingAbiLoggerBridge, SkippedInNonDebugBuilds)
-{
-    GTEST_SKIP() << "Native logger bridge tests rely on debug-only test hooks";
-}
-
 #endif
-

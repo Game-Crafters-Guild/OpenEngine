@@ -27,19 +27,12 @@ Mesh MakeMergeTriangle() {
     return mesh;
 }
 
-// Column-major translation matrix.
-void MakeTranslation(float x, float y, float z, float out[16]) {
-    for (int i = 0; i < 16; ++i) out[i] = 0.0f;
-    out[0] = out[5] = out[10] = out[15] = 1.0f;
-    out[12] = x; out[13] = y; out[14] = z;
-}
-
-MergeMember Member(const Mesh& mesh, const GUID& mat, const float xf[16], uint32 lod = 0) {
+MergeMember Member(const Mesh& mesh, const GUID& mat, const Mathematics::Matrix4x4& transform, uint32 lod = 0) {
     MergeMember m;
     m.Source = &mesh;
     m.MaterialGuid = mat;
     m.ChosenLod = lod;
-    for (int i = 0; i < 16; ++i) m.Transform[i] = xf[i];
+    m.Transform = transform;
     return m;
 }
 
@@ -49,9 +42,8 @@ GUID Mat(const char* s) { return GUID::Derive(GUID::Null(), s); }
 
 TEST(HlodMeshMerge, BakesTranslatedPositions) {
     Mesh tri = MakeMergeTriangle();
-    float xf[16];
-    MakeTranslation(10.0f, 20.0f, 30.0f, xf);
-    MergeMember members[] = {Member(tri, Mat("m/a"), xf)};
+    const Mathematics::Matrix4x4 translation = Mathematics::Matrix4x4::Translation({10.0f, 20.0f, 30.0f});
+    MergeMember members[] = {Member(tri, Mat("m/a"), translation)};
 
     MergedProxy proxy = MergeClusterMembers(members);
     ASSERT_EQ(proxy.Submeshes.size(), 1u);
@@ -72,9 +64,9 @@ TEST(HlodMeshMerge, BakesTranslatedPositions) {
 TEST(HlodMeshMerge, NegativeDeterminantFlipsWindingAndTangentW) {
     Mesh tri = MakeMergeTriangle();
     // Mirror across X (scale x by -1) → det(R) < 0.
-    float xf[16] = {0};
-    xf[0] = -1.0f; xf[5] = 1.0f; xf[10] = 1.0f; xf[15] = 1.0f;
-    MergeMember members[] = {Member(tri, Mat("m/a"), xf)};
+    Mathematics::Matrix4x4 mirror;
+    mirror[0][0] = -1.0f;
+    MergeMember members[] = {Member(tri, Mat("m/a"), mirror)};
 
     MergedProxy proxy = MergeClusterMembers(members);
     const Mesh& out = proxy.Submeshes[0];
@@ -90,12 +82,12 @@ TEST(HlodMeshMerge, MultiMaterialProducesOneSubmeshPerMaterial) {
     Mesh a = MakeMergeTriangle();
     Mesh b = MakeMergeTriangle();
     Mesh c = MakeMergeTriangle();
-    float id[16]; MakeTranslation(0, 0, 0, id);
+    const Mathematics::Matrix4x4 identity = Mathematics::Matrix4x4::Identity();
     // Two members share material "m/a", one uses "m/b".
     MergeMember members[] = {
-        Member(a, Mat("m/a"), id),
-        Member(b, Mat("m/b"), id),
-        Member(c, Mat("m/a"), id),
+        Member(a, Mat("m/a"), identity),
+        Member(b, Mat("m/b"), identity),
+        Member(c, Mat("m/a"), identity),
     };
 
     MergedProxy proxy = MergeClusterMembers(members);
@@ -129,9 +121,9 @@ TEST(HlodMeshMerge, UsesCoarsestLodIndices) {
     // Make LOD1 distinguishable: reverse index order in the source LOD.
     mesh.ExtraLODs[0] = Vector<uint32>{2, 1, 0};
 
-    float id[16]; MakeTranslation(0, 0, 0, id);
-    MergeMember lod0[] = {Member(mesh, Mat("m/a"), id, 0)};
-    MergeMember lod1[] = {Member(mesh, Mat("m/a"), id, 1)};
+    const Mathematics::Matrix4x4 identity = Mathematics::Matrix4x4::Identity();
+    MergeMember lod0[] = {Member(mesh, Mat("m/a"), identity, 0)};
+    MergeMember lod1[] = {Member(mesh, Mat("m/a"), identity, 1)};
 
     EXPECT_EQ(MergeClusterMembers(lod0).Submeshes[0].Indices, (Vector<uint32>{0, 1, 2}));
     EXPECT_EQ(MergeClusterMembers(lod1).Submeshes[0].Indices, (Vector<uint32>{2, 1, 0}));
@@ -152,8 +144,8 @@ TEST(HlodMeshMerge, OwnVertexChosenLodBakesItsBlock) {
     mesh.ExtraLODErrors = {0.5f};
     mesh.ExtraLODSloppy = {1u};
 
-    float id[16]; MakeTranslation(0, 0, 0, id);
-    MergeMember members[] = {Member(mesh, Mat("m/shell"), id, /*lod=*/1u)};
+    const Mathematics::Matrix4x4 identity = Mathematics::Matrix4x4::Identity();
+    MergeMember members[] = {Member(mesh, Mat("m/shell"), identity, /*lod=*/1u)};
 
     MergedProxy proxy = MergeClusterMembers(members);
     ASSERT_EQ(proxy.Submeshes.size(), 1u);
@@ -167,9 +159,9 @@ TEST(HlodMeshMerge, OwnVertexChosenLodBakesItsBlock) {
 
 TEST(HlodMeshMerge, NullSourceMembersSkipped) {
     Mesh tri = MakeMergeTriangle();
-    float id[16]; MakeTranslation(0, 0, 0, id);
+    const Mathematics::Matrix4x4 identity = Mathematics::Matrix4x4::Identity();
     MergeMember members[2];
-    members[0] = Member(tri, Mat("m/a"), id);
+    members[0] = Member(tri, Mat("m/a"), identity);
     members[1].Source = nullptr; // skipped
     members[1].MaterialGuid = Mat("m/b");
 

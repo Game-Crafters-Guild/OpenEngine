@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AssetCore/GUID.h"
+#include "ECS/ECS.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Mathematics/Geometry.h"
 #include "SplineRecipes/FenceEmission.h"
@@ -9,7 +10,6 @@
 
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine
@@ -62,7 +62,7 @@ struct FenceMiterCut
     // Vertex and index bytes the variant holds, counted against the budget.
     uint64 Bytes = 0;
 };
-using FenceMiterCuts = std::unordered_map<Rendering::MeshGPUKey, FenceMiterCut>;
+using FenceMiterCuts = FastHashMap<Rendering::MeshGPUKey, FenceMiterCut>;
 
 struct FenceMiterVariants
 {
@@ -96,7 +96,7 @@ struct FenceMiterSources
 // later one is left unregistered.
 FenceMiterVariants CommitFenceMiterVariants(Rendering::MeshGPURegistry& registry,
                                             SplineChunkCommit& commit, FenceMiterCuts& cuts,
-                                            uint32 entityId,
+                                            ECS::EntityHandle entity,
                                             const SplineLayout::MiterVariantPlan& plan,
                                             const FenceMiterSources& sources,
                                             uint64 byteBudget = kMaxMiterVariantBytes);

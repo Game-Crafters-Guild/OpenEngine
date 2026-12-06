@@ -3,8 +3,10 @@
 #include "Editor/Entities/EditorComponentTraits.h"
 #include "InspectorRegistry.h"
 
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "ECS/ECSTemplates.h" // brings in ECS::World definition (via Entity.h)
 #include "PhysicsECS/Components/PhysicsBody.h"
@@ -89,6 +91,60 @@ static void ApplyCollider(Components::PhysicsCollider& c, const PhysicsColliderS
     c.material = s.material;
 }
 
+// What a PhysicsCollider undo step keeps: the world and the edited entities, never the section.
+struct PhysicsColliderEditTarget
+{
+    ECS::World* World = nullptr;
+    std::vector<ECS::EntityHandle> Entities;
+    Editor::EditorChangeNotifications* Changes = nullptr;
+};
+
+bool CapturePhysicsColliders(const PhysicsColliderEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    constexpr std::size_t kSize = sizeof(PhysicsColliderSnapshot);
+    if (!target.World)
+        return false;
+    out.resize(target.Entities.size() * kSize);
+    for (std::size_t i = 0; i < target.Entities.size(); ++i)
+    {
+        const auto* component = target.World->GetComponent<Components::PhysicsCollider>(target.Entities[i]);
+        if (!component)
+            return false;
+        const PhysicsColliderSnapshot s = CaptureCollider(*component);
+        std::memcpy(out.data() + i * kSize, &s, kSize);
+    }
+    return true;
+}
+
+bool ApplyPhysicsColliders(const PhysicsColliderEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    constexpr std::size_t kSize = sizeof(PhysicsColliderSnapshot);
+    if (!target.World || in.size() != target.Entities.size() * kSize)
+        return false;
+    for (std::size_t i = 0; i < target.Entities.size(); ++i)
+    {
+        const ECS::EntityHandle entity = target.Entities[i];
+        if (!entity.IsValid() || !target.World->IsValid(entity))
+            continue;
+        auto* component = target.World->GetComponentForWrite<Components::PhysicsCollider>(entity);
+        if (!component)
+            continue;
+        PhysicsColliderSnapshot s{};
+        std::memcpy(&s, in.data() + i * kSize, kSize);
+        ApplyCollider(*component, s);
+        MarkOwningBodyNeedsRebuild(target.World, entity);
+    }
+    return true;
+}
+
+void NotifyPhysicsColliders(const PhysicsColliderEditTarget& target, Editor::EditorChangeNotifications::ChangeKind kind)
+{
+    if (!target.Changes)
+        return;
+    for (const ECS::EntityHandle entity : target.Entities)
+        target.Changes->NotifyComponentChange<Components::PhysicsCollider>(target.World, entity, kind);
+}
+
 class PhysicsColliderInspectorSection final : public UIElement
 {
   public:
@@ -114,6 +170,7 @@ class PhysicsColliderInspectorSection final : public UIElement
             m_Layer = InspectorPhysicsUI::AddInt(field, static_cast<int>(col->layer));
             m_Layer->SetOnValueChanging([this](int v) { OnLayerChanging(v); });
             m_Layer->SetOnValueChanged([this](int v) { OnLayerChanged(v); });
+            InspectorPhysicsUI::CancelEditOnEscape(*m_Layer, m_Undo, m_ActiveEdit);
         }
 
         {
@@ -161,59 +218,15 @@ class PhysicsColliderInspectorSection final : public UIElement
         outField = InspectorPhysicsUI::AddFloat(field, initial);
         outField->SetOnValueChanging(std::forward<ChangingFn>(onChanging));
         outField->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
+        InspectorPhysicsUI::CancelEditOnEscape(*outField, m_Undo, m_ActiveEdit);
     }
 
-    UndoRedoService::SnapshotTarget MakeSnapshotTarget()
+    UndoRedoService::SnapshotTarget MakeSnapshotTarget() const
     {
-        std::vector<ECS::EntityHandle> allEntities;
-        allEntities.push_back(m_Entity);
-        for (auto& ex : m_AdditionalEntities)
-            allEntities.push_back(ex);
-
-        UndoRedoService::SnapshotTarget t{};
-        t.debugLabel = "PhysicsCollider";
-        t.Capture = [this, allEntities](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-        {
-            constexpr std::size_t kSize = sizeof(PhysicsColliderSnapshot);
-            out.resize(allEntities.size() * kSize);
-            for (std::size_t i = 0; i < allEntities.size(); ++i)
-            {
-                auto* col = m_World->GetComponent<Components::PhysicsCollider>(allEntities[i]);
-                if (!col)
-                    return false;
-                const PhysicsColliderSnapshot s = CaptureCollider(*col);
-                std::memcpy(out.data() + i * kSize, &s, kSize);
-            }
-            return true;
-        };
-        t.Apply = [this, allEntities](const UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-        {
-            constexpr std::size_t kSize = sizeof(PhysicsColliderSnapshot);
-            if (in.size() != allEntities.size() * kSize)
-                return false;
-            for (std::size_t i = 0; i < allEntities.size(); ++i)
-            {
-                auto ent = allEntities[i];
-                if (!m_World || !ent.IsValid() || !m_World->IsValid(ent))
-                    continue;
-                auto* col = m_World->GetComponentForWrite<Components::PhysicsCollider>(ent);
-                if (!col)
-                    continue;
-                PhysicsColliderSnapshot s{};
-                std::memcpy(&s, in.data() + i * kSize, kSize);
-                ApplyCollider(*col, s);
-                MarkOwningBodyNeedsRebuild(m_World, ent);
-            }
-            return true;
-        };
-        t.Notify = [this, allEntities](Editor::EditorChangeNotifications::ChangeKind kind)
-        {
-            if (!m_Changes)
-                return;
-            for (auto& ent : allEntities)
-                m_Changes->NotifyComponentChange<Components::PhysicsCollider>(m_World, ent, kind);
-        };
-        return t;
+        PhysicsColliderEditTarget target{m_World, {m_Entity}, m_Changes};
+        target.Entities.insert(target.Entities.end(), m_AdditionalEntities.begin(), m_AdditionalEntities.end());
+        return UndoRedoService::SnapshotTarget(std::move(target), &CapturePhysicsColliders,
+                                               &ApplyPhysicsColliders, &NotifyPhysicsColliders);
     }
 
     template <typename ApplyFn>
@@ -355,6 +368,112 @@ struct PlaneShapeSnapshot
     float32 he{};
 };
 
+// What a collider shape undo step keeps: the world and the entity, never the section.
+struct ColliderShapeEditTarget
+{
+    ECS::World* World = nullptr;
+    ECS::EntityHandle Entity;
+    Editor::EditorChangeNotifications* Changes = nullptr;
+};
+
+template <typename TShape>
+void NotifyColliderShape(const ColliderShapeEditTarget& target, Editor::EditorChangeNotifications::ChangeKind kind)
+{
+    if (target.Changes)
+        target.Changes->NotifyComponentChange<TShape>(target.World, target.Entity, kind);
+}
+
+bool CaptureBoxShape(const ColliderShapeEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    auto* s = target.World->GetComponent<Components::BoxColliderShape>(target.Entity);
+    if (!s)
+        return false;
+    BoxShapeSnapshot snap{ s->halfExtentsX, s->halfExtentsY, s->halfExtentsZ };
+    InspectorPhysicsUI::WriteBytes(out, snap);
+    return true;
+}
+
+bool ApplyBoxShape(const ColliderShapeEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    auto* s = target.World->GetComponentForWrite<Components::BoxColliderShape>(target.Entity);
+    if (!s)
+        return false;
+    BoxShapeSnapshot snap{};
+    if (!InspectorPhysicsUI::ReadBytes(in, snap))
+        return false;
+    s->halfExtentsX = snap.hx;
+    s->halfExtentsY = snap.hy;
+    s->halfExtentsZ = snap.hz;
+    MarkOwningBodyNeedsRebuild(target.World, target.Entity);
+    return true;
+}
+
+bool CaptureSphereShape(const ColliderShapeEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    auto* s = target.World->GetComponent<Components::SphereColliderShape>(target.Entity);
+    if (!s) return false;
+    SphereShapeSnapshot snap{ s->radius };
+    InspectorPhysicsUI::WriteBytes(out, snap);
+    return true;
+}
+
+bool ApplySphereShape(const ColliderShapeEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    auto* s = target.World->GetComponentForWrite<Components::SphereColliderShape>(target.Entity);
+    if (!s) return false;
+    SphereShapeSnapshot snap{};
+    if (!InspectorPhysicsUI::ReadBytes(in, snap)) return false;
+    s->radius = snap.r;
+    MarkOwningBodyNeedsRebuild(target.World, target.Entity);
+    return true;
+}
+
+bool CaptureCapsuleShape(const ColliderShapeEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    auto* s = target.World->GetComponent<Components::CapsuleColliderShape>(target.Entity);
+    if (!s) return false;
+    CapsuleShapeSnapshot snap{ s->radius, s->halfHeight, s->axis };
+    InspectorPhysicsUI::WriteBytes(out, snap);
+    return true;
+}
+
+bool ApplyCapsuleShape(const ColliderShapeEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    auto* s = target.World->GetComponentForWrite<Components::CapsuleColliderShape>(target.Entity);
+    if (!s) return false;
+    CapsuleShapeSnapshot snap{};
+    if (!InspectorPhysicsUI::ReadBytes(in, snap)) return false;
+    s->radius = snap.r;
+    s->halfHeight = snap.hh;
+    s->axis = snap.axis;
+    MarkOwningBodyNeedsRebuild(target.World, target.Entity);
+    return true;
+}
+
+bool CapturePlaneShape(const ColliderShapeEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    auto* s = target.World->GetComponent<Components::PlaneColliderShape>(target.Entity);
+    if (!s) return false;
+    PlaneShapeSnapshot snap{ s->normalX, s->normalY, s->normalZ, s->d, s->halfExtent };
+    InspectorPhysicsUI::WriteBytes(out, snap);
+    return true;
+}
+
+bool ApplyPlaneShape(const ColliderShapeEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    auto* s = target.World->GetComponentForWrite<Components::PlaneColliderShape>(target.Entity);
+    if (!s) return false;
+    PlaneShapeSnapshot snap{};
+    if (!InspectorPhysicsUI::ReadBytes(in, snap)) return false;
+    s->normalX = snap.nx;
+    s->normalY = snap.ny;
+    s->normalZ = snap.nz;
+    s->d = snap.d;
+    s->halfExtent = snap.he;
+    MarkOwningBodyNeedsRebuild(target.World, target.Entity);
+    return true;
+}
+
 static void RegisterBoxShapeInspector()
 {
     InspectorFn fn = [](const InspectorContext& ctx)
@@ -371,39 +490,11 @@ static void RegisterBoxShapeInspector()
         UndoRedoService* undo = ctx.Undo;
         Editor::EditorChangeNotifications* changes = ctx.ChangeNotifications;
 
-        auto makeTarget = [world, entity, changes]() -> UndoRedoService::SnapshotTarget
+        auto makeTarget = [world, entity, changes]()
         {
-            UndoRedoService::SnapshotTarget t{};
-            t.debugLabel = "BoxColliderShape";
-            t.Capture = [world, entity](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-            {
-                auto* s = world->GetComponent<Components::BoxColliderShape>(entity);
-                if (!s)
-                    return false;
-                BoxShapeSnapshot snap{ s->halfExtentsX, s->halfExtentsY, s->halfExtentsZ };
-                InspectorPhysicsUI::WriteBytes(out, snap);
-                return true;
-            };
-            t.Apply = [world, entity](const UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-            {
-                auto* s = world->GetComponentForWrite<Components::BoxColliderShape>(entity);
-                if (!s)
-                    return false;
-                BoxShapeSnapshot snap{};
-                if (!InspectorPhysicsUI::ReadBytes(in, snap))
-                    return false;
-                s->halfExtentsX = snap.hx;
-                s->halfExtentsY = snap.hy;
-                s->halfExtentsZ = snap.hz;
-                MarkOwningBodyNeedsRebuild(world, entity);
-                return true;
-            };
-            t.Notify = [changes, world, entity](Editor::EditorChangeNotifications::ChangeKind kind)
-            {
-                if (changes)
-                    changes->NotifyComponentChange<Components::BoxColliderShape>(world, entity, kind);
-            };
-            return t;
+            return UndoRedoService::SnapshotTarget(ColliderShapeEditTarget{world, entity, changes},
+                                                   &CaptureBoxShape, &ApplyBoxShape,
+                                                   &NotifyColliderShape<Components::BoxColliderShape>);
         };
 
         auto activePtr = std::make_shared<UndoRedoService::InteractiveEdit>();
@@ -501,34 +592,11 @@ static void RegisterSphereShapeInspector()
         UndoRedoService* undo = ctx.Undo;
         Editor::EditorChangeNotifications* changes = ctx.ChangeNotifications;
 
-        auto makeTarget = [world, entity, changes]() -> UndoRedoService::SnapshotTarget
+        auto makeTarget = [world, entity, changes]()
         {
-            UndoRedoService::SnapshotTarget t{};
-            t.debugLabel = "SphereColliderShape";
-            t.Capture = [world, entity](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-            {
-                auto* s = world->GetComponent<Components::SphereColliderShape>(entity);
-                if (!s) return false;
-                SphereShapeSnapshot snap{ s->radius };
-                InspectorPhysicsUI::WriteBytes(out, snap);
-                return true;
-            };
-            t.Apply = [world, entity](const UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-            {
-                auto* s = world->GetComponentForWrite<Components::SphereColliderShape>(entity);
-                if (!s) return false;
-                SphereShapeSnapshot snap{};
-                if (!InspectorPhysicsUI::ReadBytes(in, snap)) return false;
-                s->radius = snap.r;
-                MarkOwningBodyNeedsRebuild(world, entity);
-                return true;
-            };
-            t.Notify = [changes, world, entity](Editor::EditorChangeNotifications::ChangeKind kind)
-            {
-                if (changes)
-                    changes->NotifyComponentChange<Components::SphereColliderShape>(world, entity, kind);
-            };
-            return t;
+            return UndoRedoService::SnapshotTarget(ColliderShapeEditTarget{world, entity, changes},
+                                                   &CaptureSphereShape, &ApplySphereShape,
+                                                   &NotifyColliderShape<Components::SphereColliderShape>);
         };
 
         auto activePtr = std::make_shared<UndoRedoService::InteractiveEdit>();
@@ -593,36 +661,11 @@ static void RegisterCapsuleShapeInspector()
         UndoRedoService* undo = ctx.Undo;
         Editor::EditorChangeNotifications* changes = ctx.ChangeNotifications;
 
-        auto makeTarget = [world, entity, changes]() -> UndoRedoService::SnapshotTarget
+        auto makeTarget = [world, entity, changes]()
         {
-            UndoRedoService::SnapshotTarget t{};
-            t.debugLabel = "CapsuleColliderShape";
-            t.Capture = [world, entity](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-            {
-                auto* s = world->GetComponent<Components::CapsuleColliderShape>(entity);
-                if (!s) return false;
-                CapsuleShapeSnapshot snap{ s->radius, s->halfHeight, s->axis };
-                InspectorPhysicsUI::WriteBytes(out, snap);
-                return true;
-            };
-            t.Apply = [world, entity](const UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-            {
-                auto* s = world->GetComponentForWrite<Components::CapsuleColliderShape>(entity);
-                if (!s) return false;
-                CapsuleShapeSnapshot snap{};
-                if (!InspectorPhysicsUI::ReadBytes(in, snap)) return false;
-                s->radius = snap.r;
-                s->halfHeight = snap.hh;
-                s->axis = snap.axis;
-                MarkOwningBodyNeedsRebuild(world, entity);
-                return true;
-            };
-            t.Notify = [changes, world, entity](Editor::EditorChangeNotifications::ChangeKind kind)
-            {
-                if (changes)
-                    changes->NotifyComponentChange<Components::CapsuleColliderShape>(world, entity, kind);
-            };
-            return t;
+            return UndoRedoService::SnapshotTarget(ColliderShapeEditTarget{world, entity, changes},
+                                                   &CaptureCapsuleShape, &ApplyCapsuleShape,
+                                                   &NotifyColliderShape<Components::CapsuleColliderShape>);
         };
 
         auto activePtr = std::make_shared<UndoRedoService::InteractiveEdit>();
@@ -731,38 +774,11 @@ static void RegisterPlaneShapeInspector()
         UndoRedoService* undo = ctx.Undo;
         Editor::EditorChangeNotifications* changes = ctx.ChangeNotifications;
 
-        auto makeTarget = [world, entity, changes]() -> UndoRedoService::SnapshotTarget
+        auto makeTarget = [world, entity, changes]()
         {
-            UndoRedoService::SnapshotTarget t{};
-            t.debugLabel = "PlaneColliderShape";
-            t.Capture = [world, entity](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-            {
-                auto* s = world->GetComponent<Components::PlaneColliderShape>(entity);
-                if (!s) return false;
-                PlaneShapeSnapshot snap{ s->normalX, s->normalY, s->normalZ, s->d, s->halfExtent };
-                InspectorPhysicsUI::WriteBytes(out, snap);
-                return true;
-            };
-            t.Apply = [world, entity](const UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-            {
-                auto* s = world->GetComponentForWrite<Components::PlaneColliderShape>(entity);
-                if (!s) return false;
-                PlaneShapeSnapshot snap{};
-                if (!InspectorPhysicsUI::ReadBytes(in, snap)) return false;
-                s->normalX = snap.nx;
-                s->normalY = snap.ny;
-                s->normalZ = snap.nz;
-                s->d = snap.d;
-                s->halfExtent = snap.he;
-                MarkOwningBodyNeedsRebuild(world, entity);
-                return true;
-            };
-            t.Notify = [changes, world, entity](Editor::EditorChangeNotifications::ChangeKind kind)
-            {
-                if (changes)
-                    changes->NotifyComponentChange<Components::PlaneColliderShape>(world, entity, kind);
-            };
-            return t;
+            return UndoRedoService::SnapshotTarget(ColliderShapeEditTarget{world, entity, changes},
+                                                   &CapturePlaneShape, &ApplyPlaneShape,
+                                                   &NotifyColliderShape<Components::PlaneColliderShape>);
         };
 
         auto activePtr = std::make_shared<UndoRedoService::InteractiveEdit>();

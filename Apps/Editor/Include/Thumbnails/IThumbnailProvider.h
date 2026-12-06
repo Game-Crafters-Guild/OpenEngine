@@ -27,9 +27,14 @@ public:
     // A feature registers the handler of the asset kind it owns.
     virtual void RegisterHandler(AssetType type, std::unique_ptr<AssetThumbnailHandler> handler) = 0;
 
-    // Returns a relative path (from Assets/) to a thumbnail or representative image if already cached.
-    // If not cached, starts an async request and invokes onReady with the relative path when ready.
-    // Implementations should call onReady on a background thread; the UI side should marshal to UI thread.
+    // Returns the path (relative to Assets/, or absolute) of a thumbnail or representative image the
+    // provider has now; else starts the work. onReady runs at most once per request, and exactly once
+    // for a request that returns empty, unless the provider refuses it (no project open, a size it does
+    // not serve): a refused request returns empty and never calls onReady, so a caller cannot tell it
+    // from a wait. onReady runs at once on the calling thread, possibly inside the thumbnail service's
+    // lock, when the answer is known now (a cached copy, a source declined before); else later, on a job
+    // thread. It must not call the provider, and a callback that touches the UI posts its work. A
+    // repeated request is answered as the first one was.
     // When \p StaticModelListThumbnail is true (models only), use a separate cached
     // engine texture that does not share the rotating Asset View preview.
     virtual std::string GetOrRequest(const std::filesystem::path& assetPath,

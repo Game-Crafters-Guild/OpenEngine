@@ -1,5 +1,6 @@
 #include "CBTTerrain/TerrainShadowGrid.h"
 
+#include "Mathematics/Vector3.h"
 #include "Mathematics/VectorOps.h"
 
 #include <algorithm>
@@ -56,12 +57,12 @@ float TerrainShadowTexel(const TerrainShadowExtent& extent)
 }
 
 std::optional<TerrainShadowGrid> ComputeTerrainShadowGrid(const TerrainShadowExtent& extent,
-                                                          const float towardSun[3], float tanHalfAngle)
+                                                          const Mathematics::Vector3& towardSun, float tanHalfAngle)
 {
     if (IsEmpty(extent))
         return std::nullopt;
-    const float horizontal = std::sqrt(towardSun[0] * towardSun[0] + towardSun[2] * towardSun[2]);
-    const float up = towardSun[1];
+    const float horizontal = std::sqrt(towardSun.x * towardSun.x + towardSun.z * towardSun.z);
+    const float up = towardSun.y;
     if (up <= 0.0f)
         return std::nullopt;
     const float length = std::sqrt(horizontal * horizontal + up * up);
@@ -69,8 +70,8 @@ std::optional<TerrainShadowGrid> ComputeTerrainShadowGrid(const TerrainShadowExt
         return std::nullopt;
 
     TerrainShadowGrid grid;
-    grid.SunX = towardSun[0] / horizontal;
-    grid.SunZ = towardSun[2] / horizontal;
+    grid.SunX = towardSun.x / horizontal;
+    grid.SunZ = towardSun.z / horizontal;
     grid.TanElevation = up / horizontal;
     grid.TanLowerEdge = grid.TanElevation;
     if (tanHalfAngle > 0.0f)

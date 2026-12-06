@@ -1,0 +1,61 @@
+---
+title: Buffer residency
+description: How to read where the engine's GPU buffers live in memory, and how to emulate a GPU with a small host-visible window.
+---
+
+The CPU writes many of the engine's GPU buffers every frame: the per-frame instance buffers, the upload rings, and the mesh pools when meshes load. Each such buffer lives in one of two places. It lives in video memory that the CPU can write directly (the host-visible device-local window), or in system memory that the GPU reads across the bus. On a GPU with resizable BAR the window covers all video memory. On a GPU without it the window is about 256 MiB, and buffers that do not fit go to system memory. A vertex shader that reads a buffer in system memory is slower.
+
+The Vulkan device reports where each buffer lives. This page tells you how to read that report and how to make a GPU with a large window behave like one with a small window.
+
+## The spill line
+
+The allocator has a first-choice memory type for each buffer. When a new buffer gets a different type, for example because the window is full, the log shows one line:
+
+```text title="A per-frame instance buffer that did not get the window"
+VulkanDevice buffer 'GPUScene_InstanceBuffer_PerFrame' (3932160 B, Upload) landed in memory type 2 [HOST_VISIBLE|HOST_COHERENT] heap 1 (102855 MiB), not in first-choice type 4 [DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT] heap 0 (15977 MiB): preferred DEVICE_LOCAL not met
+```
+
+The line appears when the buffer is created, never per frame. A buffer that the residency policy sends to system memory on purpose is not a spill. On a GPU with a small window, the mesh pools go to system memory by rule, and the `VulkanDevice device-local host-write gate` line at start-up says so.
+
+When the allocator cannot create a buffer at all, the log shows one Error line with the buffer name, its size, its memory usage, and the Vulkan result. To fix it, lower the capacity that sizes the buffer, or free video memory: close other programs that use the GPU.
+
+## The bufferResidency block
+
+`get_render_stats` returns the report as `renderServices.bufferResidency`. The editor builds it only when you ask for it.
+
+| Field | Meaning |
+|---|---|
+| `bufferSpillCount` | The number of spill lines since the device was created. |
+| `heaps[]` | One entry per memory heap: `index`, `sizeBytes`, `deviceLocal`, `usageBytes`, and `budgetBytes`. The use and the budget are the allocator's estimate for this process. The budget is not the driver's figure. |
+| `buffers[]` | One entry per group of live buffers that have the same debug name and the same memory type, heap, and write path. |
+| `buffers[].name` | The buffer's debug name, for example `GPUScene_InstanceBuffer_PerFrame`, `PerFramePool.MaterialParams.Frame0`, `RenderGraph.UploadRing`, `Terrain.PageTableRing`, or a mesh pool name. |
+| `buffers[].count` and `buffers[].bytes` | How many buffers the group holds, and their total size. |
+| `buffers[].memoryType` and `buffers[].heapIndex` | The memory type and the heap that hold the group. |
+| `buffers[].properties` | The memory's property flags, for example `DEVICE_LOCAL\|HOST_VISIBLE\|HOST_COHERENT`. `DEVICE_LOCAL` with `HOST_VISIBLE` is the window. `HOST_VISIBLE` without `DEVICE_LOCAL` is system memory. |
+| `buffers[].writes` | `mapped` when the CPU writes the buffer through a mapping, `staged` when the device copies through a staging buffer. |
+
+A frame slot has its own instance buffer. When the slots of one buffer land in different places, the block shows one entry for each place.
+
+The Player writes the same report to its log, one line per heap and one line per group, each line starting with `Player: buffer residency`. It writes the report when the startup scene is ready and again at shutdown. A spill between the two shows as its own spill line. Send these lines with a performance report from a machine without the editor.
+
+## Emulating a small window
+
+Set the environment variable `GE_VK_HOST_WINDOW` before you start the editor or the Player. The device reads it once, when it is created.
+
+| Value | Effect |
+|---|---|
+| `device` or unset | The default. The device uses the window that the GPU declares. |
+| A size in MiB, from `1` to `1048576`, for example `214` | The device acts as a GPU with a separate window of that size. The residency policy takes its small-window path, and buffers fill the window and then spill to system memory. Use the window size from the `VulkanDevice memory topology` line of the machine you want to reproduce. |
+| `none` | No buffer gets window memory. Every buffer that the CPU writes through a mapping goes to system memory. |
+
+The start-up log states the value in force, before the memory topology line:
+
+```text title="The resolved state"
+VulkanDevice host window: 214 MiB (GE_VK_HOST_WINDOW)
+```
+
+Read this line, not your shell, to know what a run used. Any other value logs an Error line that states the accepted values, and the device runs as `device`.
+
+On a GPU with unified memory, or one whose host-visible memory is all inside the window, the switch has no meaning: refusing the window would refuse every mapped buffer. A size or `none` then logs a Warning line, and the device runs as `device`.
+
+The emulation reproduces where buffers go and in which order they spill. The window count is approximate. It counts the requested size of each buffer that the device creates through `CreateBuffer`, not the allocator's block size. Two buffers that are created at the same time can take the window over its size by about one buffer. Textures and the descriptor buffers keep their usual memory and are not counted. The emulation does not reproduce another machine's bus speed, so a frame time measured under an emulated window shows the shape of the cost, not the cost on that machine.

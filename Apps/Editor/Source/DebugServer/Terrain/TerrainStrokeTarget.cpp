@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace GameEngine::Editor
 {
@@ -18,9 +19,15 @@ using json = nlohmann::json;
 // every downstream comparison guard.
 constexpr float kMinDirectionLength = 1e-6f;
 
-// Parse a [x,y,z] number array parameter. Absent -> false with err untouched; present but
-// malformed -> false with err set (the caller distinguishes the two via err).
-bool TryReadVec3(const json& params, const char* key, Mathematics::Vector3& out, std::string& err)
+// Whether `value` is a finite number inside the float range.
+bool IsFiniteInFloatRange(double value)
+{
+    return std::isfinite(value) && std::abs(value) <= static_cast<double>(std::numeric_limits<float>::max());
+}
+
+// Parse a [x,y,z] number array parameter in double. Absent -> false with err untouched; present
+// but malformed -> false with err set (the caller distinguishes the two via err).
+bool TryReadVec3(const json& params, const char* key, Mathematics::WorldPosition& out, std::string& err)
 {
     if (!params.contains(key))
         return false;
@@ -30,14 +37,13 @@ bool TryReadVec3(const json& params, const char* key, Mathematics::Vector3& out,
         err = std::string(key) + " must be a [x,y,z] number array";
         return false;
     }
-    const Mathematics::Vector3 v{a[0].get<float>(), a[1].get<float>(), a[2].get<float>()};
-    // A JSON number outside float range parses as a number and narrows to inf, and inf clears a
-    // `length < epsilon` test as easily as zero fails it — so a non-finite component would reach
-    // the sculpt as a NaN target. Rejecting it here covers every key the resolver reads, and it
-    // is ungated: no terrain of either shape has a non-finite point.
-    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z))
+    const Mathematics::WorldPosition v{a[0].get<double>(), a[1].get<double>(), a[2].get<double>()};
+    // A non-finite component, or one past the float range that the planet and the brush narrow to,
+    // reaches the sculpt as a NaN target: it clears every `length < epsilon` test. No terrain of
+    // either shape has such a point, so the rejection covers every key and both domains.
+    if (!IsFiniteInFloatRange(v.X) || !IsFiniteInFloatRange(v.Y) || !IsFiniteInFloatRange(v.Z))
     {
-        err = std::string(key) + " is not finite — it names no surface point";
+        err = std::string(key) + " is not finite in the float range — it names no surface point";
         return false;
     }
     out = v;
@@ -57,18 +63,19 @@ Mathematics::Vector3 SlerpDir(const Mathematics::Vector3& a, const Mathematics::
 }
 
 bool ResolveStrokeTarget(const json& params, const char* posKey, const char* dirKey,
-                         bool spherical, Mathematics::Vector3& out, std::string& err)
+                         const std::optional<Mathematics::WorldPosition>& planetCenter,
+                         Mathematics::WorldPosition& out, std::string& err)
 {
-    Mathematics::Vector3 v{};
+    const bool spherical = planetCenter.has_value();
+    Mathematics::WorldPosition v{};
     if (TryReadVec3(params, posKey, v, err))
     {
-        // A planet is centred at the world origin, so its centre names no surface point and
-        // normalizes to NaN. Reject it here: downstream every guard is a `length < epsilon`
-        // test, all of which a NaN passes, so the stroke would report dabs it never wrote.
-        // A planar terrain has no such singularity — the origin is an ordinary position there.
-        if (spherical && v.Length() < kMinDirectionLength)
+        // A planet's center names no surface point and normalizes to NaN. Reject it here:
+        // downstream every guard is a `length < epsilon` test, all of which a NaN passes, so the
+        // stroke would report dabs it never wrote. A planar terrain has no such singularity.
+        if (spherical && (v - *planetCenter).Length() < kMinDirectionLength)
         {
-            err = std::string(posKey) + " is at the planet centre — it names no surface point";
+            err = std::string(posKey) + " is at the planet center — it names no surface point";
             return false;
         }
         out = v;
@@ -84,18 +91,32 @@ bool ResolveStrokeTarget(const json& params, const char* posKey, const char* dir
     }
     if (TryReadVec3(params, dirKey, v, err))
     {
-        if (v.Length() < kMinDirectionLength)
+        if ((v - Mathematics::WorldPosition{}).Length() < kMinDirectionLength)
         {
             err = std::string(dirKey) + " is the zero vector — it names no surface direction";
             return false;
         }
-        out = v;
+        out = *planetCenter + v.ExactOffsetFrom(Mathematics::WorldPosition{});
         return true;
     }
     return false;
 }
 
-std::string DescribePlanetDabRefusal(const TerrainECS::TerrainService& service, uint32 planet,
+Mathematics::WorldPosition StrokeDabTarget(const Mathematics::WorldPosition& start, const Mathematics::WorldPosition& end,
+                                           bool hasEnd, const std::optional<Mathematics::WorldPosition>& planetCenter,
+                                           double t)
+{
+    if (!hasEnd)
+        return start;
+    if (!planetCenter)
+        return start + end.ExactOffsetFrom(start) * t;
+    // Each direction is the target from the planet's center, subtracted in double and rounded once.
+    const Mathematics::Vector3 startDir = (start - *planetCenter).Normalize();
+    const Mathematics::Vector3 endDir = (end - *planetCenter).Normalize();
+    return *planetCenter + SlerpDir(startDir, endDir, static_cast<float>(t));
+}
+
+std::string DescribePlanetDabRefusal(const TerrainECS::TerrainService& service, ECS::EntityHandle planet,
                                      const Components::Terrain& terrain)
 {
     const float32 texel = terrain.SamplesPerMeter > 0.0f ? 1.0f / terrain.SamplesPerMeter : 0.0f;

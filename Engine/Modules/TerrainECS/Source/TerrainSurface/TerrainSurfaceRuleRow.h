@@ -34,4 +34,11 @@ void EvaluatePlanetSurfaceRuleWeightRow(const Components::TerrainSurfaceRule& ru
                                         std::span<const Mathematics::WorldPosition> positions,
                                         std::span<float32> weights);
 
+// EvaluateTerrainSurfaceRuleWeight over a row of planar texels of a bake frame, eight at a time: the noise is
+// SurfaceRuleNoiseSample at the frame point (anchor, `worldX[i]`, `worldZ`). Each plane that a condition of
+// `rule` reads, and `worldX` when a condition is Noise, has the row's length.
+void EvaluatePlanarSurfaceRuleWeightRow(const Components::TerrainSurfaceRule& rule, const TerrainRuleSampleRow& samples,
+                                        std::span<const float32> worldX, float32 worldZ, float32 noiseAnchorX,
+                                        float32 noiseAnchorZ, std::span<float32> weights);
+
 } // namespace GameEngine::TerrainECS

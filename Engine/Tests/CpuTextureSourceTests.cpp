@@ -5,6 +5,7 @@
 #include "Components/Transform.h"
 #include "CpuTextureSources.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/SystemScheduling.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/Pipeline/Nodes/CpuTextureInputNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/EngineNodeTypes.h"
@@ -18,9 +19,9 @@
 #include "PathfindingECS/NavigationSurfaceRuntime.h"
 #include "PathfindingECS/NavigationService.h"
 #include "PathfindingECS/Systems/NavigationSurfaceSystem.h"
-#include "PathfindingECS/Systems/NavigationMovementSystem.h"
 #include "PathfindingECS/Systems/NavigationPathfindingSystem.h"
 #include "PathfindingECS/Systems/NavigationWorldHooks.h"
+#include "PathfindingECS/Systems/RegisterPathfindingSystems.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "PhysicsECS/Components/PlaneColliderShape.h"
@@ -66,13 +67,15 @@ TEST(CpuTexturePipeline, AuthoredOutputsResolveForFullscreenConsumers)
 class UploadDevice : public VulkanDevice
 {
   public:
-    bool RefuseStaging = false, RefuseCommands = false, SimulateLost = false;
+    bool RefuseStaging = false, RefuseCommands = false, SimulateLost = false, SimulateHung = false;
     bool ThrowDuringStaging = false, ThrowAfterDispatch = false;
     uint32_t Submits = 0, Created = 0, Destroyed = 0, Buffers = 0, RetiredBuffers = 0;
     uint32_t StagingRequests = 0, RefuseStagingAt = 0;
     DeviceHealth GetDeviceHealth() const override
     {
-        return SimulateLost ? DeviceHealth::Rebuilding : VulkanDevice::GetDeviceHealth();
+        if (SimulateLost)
+            return DeviceHealth::Rebuilding;
+        return SimulateHung ? DeviceHealth::Hung : VulkanDevice::GetDeviceHealth();
     }
     BufferHandle CreateBuffer(const BufferDesc& desc) override
     {
@@ -589,6 +592,50 @@ TEST_F(CpuTextureTest, ActualTextureServiceAndPipelinePublishOnlyCoherentViewSco
     EXPECT_FALSE(source);
 }
 
+// While Hung a new submit can block the render thread in the driver, so the frame's upload flush
+// submits nothing and keeps the revision; the first flush on a Healthy device uploads it.
+TEST_F(CpuTextureTest, HungDeviceHoldsTheFrameUploadFlushUntilHealthy)
+{
+    RenderServices services;
+    ASSERT_TRUE(services.Initialize(&Device));
+    auto source = services.Textures().CreateCpuTextureSource(Desc());
+    ASSERT_TRUE(source);
+    ASSERT_TRUE(source.Publish(2, 2, std::array<std::byte, 8>{std::byte{5}}, Bytes(Params{1, 2, 3, 4})));
+    services.Textures().ObserveCpuTextureWorld(Desc().Scope);
+    const auto before = Device.Submits;
+    Device.SimulateHung = true;
+    services.Textures().FlushPendingUploads();
+    EXPECT_EQ(Device.Submits, before);
+    EXPECT_FALSE(services.Textures().GetCpuTextureForView(21, HashStringId("Sight")).Texture.IsValid());
+    Device.SimulateHung = false;
+    services.Textures().FlushPendingUploads();
+    EXPECT_EQ(Device.Submits, before + 1);
+    EXPECT_TRUE(services.Textures().GetCpuTextureForView(21, HashStringId("Sight")).Texture.IsValid());
+    services.Shutdown();
+}
+
+// Takes the place of a system another module owns, or of the surface bake the test runs itself.
+class StandInSystem : public ECS::ISystem
+{
+public:
+    const char* GetName() const override { return "StandIn"; }
+    void Update(ECS::World&, float32) override {}
+};
+
+// The navigation systems as the module schedules them. The test bakes the surface itself, and a
+// scheduled bake would bake it again, so a stand-in takes its name; the first registration wins.
+void ScheduleNavigation(ECS::SystemManager& systems)
+{
+    ECS::SystemScheduleBuilder schedule;
+    schedule.Add<StandInSystem>("TransformHierarchy", ECS::SystemPhase::Extraction, 1, {});
+    schedule.Add<StandInSystem>("PhysicsWriteback", ECS::SystemPhase::Extraction, 7, {});
+    schedule.Add<StandInSystem>("NavigationSurfaceSystem", ECS::SystemPhase::Early, 10,
+                                {"TransformHierarchy", "PhysicsWriteback"});
+    schedule.Add<StandInSystem>("NavigationDebugSystem", ECS::SystemPhase::Render, 5, {});
+    PathfindingECS::AddPathfindingSystemsToSchedule(schedule);
+    schedule.BuildAndRegisterWithWaves(systems);
+}
+
 TEST_F(CpuTextureTest, ActualNavigationThenLateHookUploadsItsFirstRevisionInTheSameFrame)
 {
     namespace ns = NativeScripting;
@@ -643,14 +690,14 @@ TEST_F(CpuTextureTest, ActualNavigationThenLateHookUploadsItsFirstRevisionInTheS
     agent.Acceleration = 100.f;
     agent.StoppingDistance = .3f;
     agent.Radius = .25f;
-    agent.AgentId = actor.GetHandle().id;
+    agent.AgentId = static_cast<uint32>(actor.GetHandle().Bits());
     Components::NavigationAgentState nav;
     nav.NavMapIndex = sourceMap.Index;
     nav.NavMapGeneration = sourceMap.Generation;
     nav.HasDestination = true;
     nav.PathDirty = true;
-    nav.DestinationX = 10.5f;
-    nav.DestinationZ = 10.5f;
+    nav.Destination.X = 10.5f;
+    nav.Destination.Z = 10.5f;
     actor.Set(transform);
     actor.Set(worldTransform);
     actor.Set(agent);
@@ -696,7 +743,10 @@ TEST_F(CpuTextureTest, ActualNavigationThenLateHookUploadsItsFirstRevisionInTheS
     // This is the real early drain: the late publisher has no lease yet.
     services.Textures().ObserveCpuTextureWorld({world.GetWorldId(), world.GetLifecycleResetGeneration()});
     services.Textures().FlushPendingUploads();
-    PathfindingECS::NavigationMovementSystem{}.Update(world, .1f);
+    // The walk runs on the world's clock, and the pose blend draws the walker before the hook reads it.
+    ECS::SystemManager navigation;
+    ScheduleNavigation(navigation);
+    navigation.Update(world, .1f);
     ASSERT_GT(actor.Get<Components::WorldTransform>()->Position.X, publisher.InputX);
     NativePostSimulationSystem bridge(&services);
     bridge.Update(world, .1f);

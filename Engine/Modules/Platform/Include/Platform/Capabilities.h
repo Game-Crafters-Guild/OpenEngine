@@ -35,10 +35,10 @@ std::uint32_t RecommendedWorkerCount();
  * @brief The most blocking threads the engine JobSystem creates for its job
  * channels (JobSystem::JobChannel): the threads that run work whose thread is
  * off-CPU for most of the job (builds, compiles, process waits). The pool's
- * ceiling, JobSystem::kMaxBlockingThreadBudget, on desktop; 1 on threaded
+ * ceiling, JobSystem::kMaxBlockingThreadBudget, on desktop; 2 on threaded
  * wasm, whose threads all come from the pre-spawned pthread pool (the compute
- * workers, this thread and the asset reader threads fit it); 0 on
- * single-threaded wasm, where channel jobs run inline.
+ * workers and these two threads fit it); 0 on single-threaded wasm, where
+ * channel jobs run inline.
  */
 std::uint32_t BlockingThreadBudget();
 

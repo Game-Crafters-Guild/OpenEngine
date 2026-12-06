@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <optional>
 #include <vector>
 
@@ -204,6 +205,20 @@ TEST(GeometryTests, GroundDistanceIgnoresHeight)
     using GameEngine::Mathematics::GroundPoint;
     EXPECT_EQ(GroundPoint(Vector3(1.0f, 7.0f, -2.0f)), Vector2(1.0f, -2.0f));
     EXPECT_FLOAT_EQ(GroundDistance(Vector3(0.0f, 0.0f, 0.0f), Vector3(3.0f, 100.0f, 4.0f)), 5.0f);
+}
+
+// Two exact positions 300 km out keep their ground distance: on X their ends round to the 32-bit grid
+// in opposite directions there. Two 32-bit values give the bits of the Vector3 form.
+TEST(GeometryTests, GroundDistanceOfWorldPositionsSubtractsInDouble)
+{
+    using GameEngine::Mathematics::GroundDistance;
+    using GameEngine::Mathematics::WorldPosition;
+    const WorldPosition far{300000.012, 2.0, 299999.987};
+    EXPECT_FLOAT_EQ(GroundDistance(far, WorldPosition{far.X + 3.02, 100.0, far.Z + 4.0}),
+                    static_cast<float>(std::hypot(3.02, 4.0)));
+    const Vector3 a(1000.3f, 0.7f, -2000.9f);
+    const Vector3 b(-15.1f, 3.0f, 812.6f);
+    EXPECT_EQ(GroundDistance(WorldPosition::FromVector3(a), WorldPosition::FromVector3(b)), GroundDistance(a, b));
 }
 
 TEST(GeometryTests, ConvexHullKeepsTheCornersCounterClockwiseAndDropsInnerAndCollinearPoints)

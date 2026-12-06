@@ -1,10 +1,13 @@
+#include "CBTTerrain/CBTLayout.h"
+#include "Mathematics/WorldPosition.h"
+#include "TerrainECS/TerrainCorner.h"
 #include "TerrainECS/TerrainRenderFeature.h"
 #include "TerrainECS/TerrainService.h"
 #include "Terrain/TerrainMaterialRecord.h"
 #include "Terrain/TerrainTypes.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/CommandList.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <gtest/gtest.h>
 
@@ -23,33 +26,31 @@ class TerrainRenderFeatureTest : public ::testing::Test
 protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = SharedHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
     }
 
     void TearDown() override
     {
-        m_Feature = nullptr; // must destroy before device
-        if (m_Device)
-            m_Device->Shutdown();
+        m_Feature = nullptr;
     }
 
-    std::unique_ptr<IDevice> m_Device;
+    IDevice* m_Device = nullptr;
     std::unique_ptr<TerrainRenderFeature> m_Feature;
 };
 
 TEST_F(TerrainRenderFeatureTest, Initialize_Succeeds)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    EXPECT_TRUE(m_Feature->Initialize(m_Device.get()));
+    EXPECT_TRUE(m_Feature->Initialize(m_Device));
     EXPECT_TRUE(m_Feature->IsInitialized());
 }
 
 TEST_F(TerrainRenderFeatureTest, UploadHeightmap_CreatesTexture)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     const uint32 width = 33, height = 33;
     std::vector<float32> samples(width * height, 0.5f);
@@ -64,7 +65,7 @@ TEST_F(TerrainRenderFeatureTest, UploadHeightmap_CreatesTexture)
 TEST_F(TerrainRenderFeatureTest, TerrainParams_UploadAndRetrieve)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     TerrainGPUParams params{};
     const TerrainInstanceInfo info{};
@@ -82,7 +83,7 @@ TEST_F(TerrainRenderFeatureTest, TerrainParams_UploadAndRetrieve)
 TEST_F(TerrainRenderFeatureTest, ActiveTerrains_SetGet)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     std::vector<TerrainInstanceInfo> terrains(2);
     terrains[0].SizeX = 512.0f;
@@ -161,7 +162,7 @@ void FlushAndReadHeightmap(TerrainRenderFeature& feat, IDevice* dev, TerrainHand
 TEST_F(TerrainRenderFeatureTest, UnifiedTiledHeightmap_ReadbackMatchesStitchedTiles)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     constexpr uint32 kTileRes = 5;              // interior 4
     constexpr uint32 kTilesX = 2, kTilesZ = 2;
@@ -185,7 +186,7 @@ TEST_F(TerrainRenderFeatureTest, UnifiedTiledHeightmap_ReadbackMatchesStitchedTi
     }
 
     std::vector<float32> readback;
-    FlushAndReadHeightmap(*m_Feature, m_Device.get(), handle, unifiedW, unifiedH, readback);
+    FlushAndReadHeightmap(*m_Feature, m_Device, handle, unifiedW, unifiedH, readback);
     ASSERT_EQ(readback.size(), static_cast<size_t>(unifiedW) * unifiedH);
 
     // Every unified texel must equal the stitched height at its global position.
@@ -198,7 +199,7 @@ TEST_F(TerrainRenderFeatureTest, UnifiedTiledHeightmap_ReadbackMatchesStitchedTi
 TEST_F(TerrainRenderFeatureTest, UnifiedTiledHeightmap_RegionRebakePatchesOneTile)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     constexpr uint32 kTileRes = 5;
     constexpr uint32 kTilesX = 2, kTilesZ = 2;
@@ -219,7 +220,7 @@ TEST_F(TerrainRenderFeatureTest, UnifiedTiledHeightmap_RegionRebakePatchesOneTil
                                          tx * kInterior, tz * kInterior);
     }
     std::vector<float32> baseline;
-    FlushAndReadHeightmap(*m_Feature, m_Device.get(), handle, unifiedW, unifiedH, baseline);
+    FlushAndReadHeightmap(*m_Feature, m_Device, handle, unifiedW, unifiedH, baseline);
 
     // Region re-bake: bump only tile (1,1) by a constant and re-upload just it.
     constexpr float32 kBump = 100.0f;
@@ -233,7 +234,7 @@ TEST_F(TerrainRenderFeatureTest, UnifiedTiledHeightmap_RegionRebakePatchesOneTil
                                      rbx * kInterior, rbz * kInterior);
 
     std::vector<float32> after;
-    FlushAndReadHeightmap(*m_Feature, m_Device.get(), handle, unifiedW, unifiedH, after);
+    FlushAndReadHeightmap(*m_Feature, m_Device, handle, unifiedW, unifiedH, after);
     ASSERT_EQ(after.size(), baseline.size());
 
     const uint32 dstX0 = rbx * kInterior, dstY0 = rbz * kInterior;
@@ -252,7 +253,7 @@ TEST_F(TerrainRenderFeatureTest, UnifiedTiledHeightmap_RegionRebakePatchesOneTil
 TEST_F(TerrainRenderFeatureTest, UnifiedTiledTextures_ResizeReseedsSource)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     const TerrainHandle handle{0, 1};
 
@@ -277,7 +278,7 @@ TEST_F(TerrainRenderFeatureTest, UnifiedTiledTextures_ResizeReseedsSource)
     }
 
     std::vector<float32> readback;
-    FlushAndReadHeightmap(*m_Feature, m_Device.get(), handle, 9, 9, readback);
+    FlushAndReadHeightmap(*m_Feature, m_Device, handle, 9, 9, readback);
     for (uint32 z = 0; z < 9; ++z)
     for (uint32 x = 0; x < 9; ++x)
         EXPECT_FLOAT_EQ(readback[z * 9 + x], StitchedHeight(x, z));
@@ -291,7 +292,7 @@ TEST_F(TerrainRenderFeatureTest, UnifiedTiledTextures_ResizeReseedsSource)
 TEST_F(TerrainRenderFeatureTest, ReleaseTerrainResources_AdvancesRetireGeneration)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     const TerrainHandle handle{0, 1};
     m_Feature->EnsureUnifiedTiledTextures(handle, 9, 9);
@@ -311,7 +312,7 @@ TEST_F(TerrainRenderFeatureTest, ReleaseTerrainResources_AdvancesRetireGeneratio
 TEST_F(TerrainRenderFeatureTest, EnsureUnifiedTiledTextures_IdempotentNoReupload)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     const TerrainHandle handle{0, 1};
     m_Feature->EnsureUnifiedTiledTextures(handle, 9, 9);
@@ -351,7 +352,7 @@ TEST_F(TerrainRenderFeatureTest, EnsureUnifiedTiledTextures_IdempotentNoReupload
 TEST_F(TerrainRenderFeatureTest, EnsureUnifiedTiledTextures_ReportsRecreatedOnAllocateNotReuse)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     const TerrainHandle handle{0, 1};
     EXPECT_TRUE(m_Feature->EnsureUnifiedTiledTextures(handle, 9, 9))
@@ -374,7 +375,7 @@ TEST_F(TerrainRenderFeatureTest, EnsureUnifiedTiledTextures_ReportsRecreatedOnAl
 TEST_F(TerrainRenderFeatureTest, EnsureUnifiedTiledTextures_WithheldWhileStagingBarrierPending)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     const TerrainHandle handle{0, 1};
     ASSERT_TRUE(m_Feature->EnsureUnifiedTiledTextures(handle, 9, 9));
@@ -423,10 +424,10 @@ TEST_F(TerrainRenderFeatureTest, ReprovisionRecreate_UnifiedContentEquivalent)
     std::vector<float32> createReadback;
     {
         TerrainRenderFeature feat;
-        ASSERT_TRUE(feat.Initialize(m_Device.get()));
+        ASSERT_TRUE(feat.Initialize(m_Device));
         ASSERT_TRUE(feat.EnsureUnifiedTiledTextures(handle, unifiedW, unifiedH));
         uploadAllTiles(feat);
-        FlushAndReadHeightmap(feat, m_Device.get(), handle, unifiedW, unifiedH, createReadback);
+        FlushAndReadHeightmap(feat, m_Device, handle, unifiedW, unifiedH, createReadback);
     }
 
     // RE-PROVISION: allocate the old (smaller) grid holding pre-edit content, then recreate at
@@ -434,14 +435,14 @@ TEST_F(TerrainRenderFeatureTest, ReprovisionRecreate_UnifiedContentEquivalent)
     std::vector<float32> reprovReadback;
     {
         TerrainRenderFeature feat;
-        ASSERT_TRUE(feat.Initialize(m_Device.get()));
+        ASSERT_TRUE(feat.Initialize(m_Device));
         ASSERT_TRUE(feat.EnsureUnifiedTiledTextures(handle, 5, 5)); // old grid, recreated
         std::vector<float32> stale(5 * 5, -999.0f);                 // pre-edit content
         feat.UploadHeightmapRegion(handle, stale.data(), 5, 5, 0, 0);
         ASSERT_TRUE(feat.EnsureUnifiedTiledTextures(handle, unifiedW, unifiedH))
             << "the re-provision resize must report recreated so the extraction re-uploads";
         uploadAllTiles(feat); // the extraction's re-mark -> full re-upload
-        FlushAndReadHeightmap(feat, m_Device.get(), handle, unifiedW, unifiedH, reprovReadback);
+        FlushAndReadHeightmap(feat, m_Device, handle, unifiedW, unifiedH, reprovReadback);
     }
 
     ASSERT_EQ(createReadback.size(), reprovReadback.size());
@@ -461,7 +462,7 @@ TEST_F(TerrainRenderFeatureTest, ReprovisionRecreate_UnifiedContentEquivalent)
 TEST_F(TerrainRenderFeatureTest, TerrainParamsRingRotatesThroughEveryElement)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     const uint32 pacing = m_Device->GetFramesInFlight();
     ASSERT_GT(pacing, 1u) << "a paced device is the premise of this test";
@@ -511,7 +512,7 @@ TEST_F(TerrainRenderFeatureTest, TerrainParamsRingRotatesThroughEveryElement)
 TEST_F(TerrainRenderFeatureTest, TerrainParamsRepeatedDeviceIndexHoldsTheElement)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     TerrainGPUParams params{};
     const TerrainInstanceInfo info{};
@@ -548,7 +549,7 @@ void ExpectLastUploadBytes(const TerrainRenderFeature& feature, const TerrainGPU
 TEST_F(TerrainRenderFeatureTest, LastUploadBytesAreTheParamsAndMaterialsItWasGiven)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     TerrainGPUParams params{};
     const TerrainInstanceInfo info{};
@@ -569,7 +570,7 @@ TEST_F(TerrainRenderFeatureTest, LastUploadBytesAreTheParamsAndMaterialsItWasGiv
 TEST_F(TerrainRenderFeatureTest, TheGrassBoxSpansTheHeightsTheTerrainHolds)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     TerrainGPUParams params{};
     params.WorldSizeX = 512.0f;
@@ -598,7 +599,7 @@ TEST_F(TerrainRenderFeatureTest, TheGrassBoxSpansTheHeightsTheTerrainHolds)
 TEST_F(TerrainRenderFeatureTest, TheGrassSummaryCarriesTheCardRuleAndTheBladeExtremes)
 {
     m_Feature = std::make_unique<TerrainRenderFeature>();
-    ASSERT_TRUE(m_Feature->Initialize(m_Device.get()));
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
 
     TerrainGPUParams blades{};
     blades.WorldSizeX = 512.0f;
@@ -627,4 +628,126 @@ TEST_F(TerrainRenderFeatureTest, TheGrassSummaryCarriesTheCardRuleAndTheBladeExt
     EXPECT_FLOAT_EQ(summary.MinFarThinning, 0.25f) << "the ring bound needs the lowest dial";
     EXPECT_FLOAT_EQ(summary.MaxBladeReach, std::max(TerrainGrassBladeReach(blades), TerrainGrassBladeReach(cards)))
         << "every cell box must hold the farthest vertex of every row";
+}
+
+namespace
+{
+struct LiveDeviceResources
+{
+    size_t Buffers = 0;
+    size_t Textures = 0;
+    size_t TextureViews = 0;
+    size_t Samplers = 0;
+};
+
+// Retires every release on the shared device first, so the counts hold only live resources.
+LiveDeviceResources CountLiveDeviceResources(const IDevice& device)
+{
+    RetireSharedDeviceReleases();
+    const IDevice::ResourcePoolStats stats = device.GetResourcePoolStats();
+    return {stats.liveBuffers, stats.liveTextures, stats.liveTextureViews, stats.liveSamplers};
+}
+} // namespace
+
+// The feature owns its samplers, its params and material rings, every terrain texture set with
+// its storage views, and its own deferred-destroy queues. Destroying it releases all of them.
+TEST_F(TerrainRenderFeatureTest, DestroyingTheFeatureReleasesEveryGpuResourceItCreated)
+{
+    const LiveDeviceResources before = CountLiveDeviceResources(*m_Device);
+
+    m_Feature = std::make_unique<TerrainRenderFeature>();
+    ASSERT_TRUE(m_Feature->Initialize(m_Device));
+
+    TerrainGPUParams params{};
+    const TerrainInstanceInfo info{};
+    m_Feature->UploadTerrainParamsArray({&params, 1u}, {&info, 1u}, Terrain::kDefaultTerrainMaterials, 0);
+
+    const TerrainHandle kept{0, 1};
+    const TerrainHandle retired{1, 1};
+    for (const TerrainHandle handle : {kept, retired})
+    {
+        ASSERT_TRUE(m_Feature->EnsureUnifiedTiledTextures(handle, 9, 9));
+        m_Feature->EnsureAtlasHeightTexture(handle, 16);
+        m_Feature->EnsureAtlasCoarseTexture(handle, 4);
+        m_Feature->EnsureAtlasSplatTexture(handle, 16);
+        m_Feature->EnsureAtlasNormalTexture(handle, 16);
+        m_Feature->EnsureAtlasSplatCoarseTexture(handle, 4);
+        m_Feature->EnsureAtlasNormalCoarseTexture(handle, 4);
+    }
+    const std::vector<float32> tile(5 * 5, 1.0f);
+    m_Feature->UploadHeightmapRegion(kept, tile.data(), 5, 5, 0, 0);
+    // The retired set waits in the feature's own deferred queues when the feature dies.
+    m_Feature->ReleaseTerrainResources(retired);
+
+    const LiveDeviceResources alive = CountLiveDeviceResources(*m_Device);
+    ASSERT_GT(alive.Buffers, before.Buffers) << "the premise: the feature created buffers";
+    ASSERT_GT(alive.Textures, before.Textures) << "the premise: the feature created textures";
+    ASSERT_GT(alive.Samplers, before.Samplers) << "the premise: the feature created samplers";
+
+    m_Feature.reset();
+
+    const LiveDeviceResources after = CountLiveDeviceResources(*m_Device);
+    EXPECT_EQ(after.Buffers, before.Buffers);
+    EXPECT_EQ(after.Textures, before.Textures);
+    EXPECT_EQ(after.TextureViews, before.TextureViews);
+    EXPECT_EQ(after.Samplers, before.Samplers);
+}
+
+namespace
+{
+// The bound the frame upload asserts (CBTResources::UploadFrameParams) against the residual of one axis of a corner.
+void ExpectResidualInsideItsBound(const Mathematics::WorldPosition& center, float32 size)
+{
+    const TerrainCorner corner(center, size, size);
+    CBTTerrain::CBTFrameParams params{};
+    CBTTerrain::SetPlanarTerrainCorner(params, corner.ExactX(), corner.ExactZ(), corner.Float32X(), corner.Float32Z());
+    EXPECT_LE(std::abs(params.TerrainCornerResidual.x), CBTTerrain::PlanarCornerResidualBound(corner.Float32X(), size))
+        << "center " << center.X << " size " << size << " residual " << params.TerrainCornerResidual.x;
+    EXPECT_LE(std::abs(params.TerrainCornerResidual.y), CBTTerrain::PlanarCornerResidualBound(corner.Float32Z(), size))
+        << "center " << center.Z << " size " << size << " residual " << params.TerrainCornerResidual.y;
+}
+
+// The next value in [0, 1) of a fixed-seed generator.
+float64 NextUnit(uint64_t& state)
+{
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<float64>(state >> 11) * 0x1.0p-53;
+}
+} // namespace
+
+// The residual of a terrain's corner (TerrainInstanceInfo::Corner, the exact corner less the 32-bit corner) stays
+// inside the bound the frame upload asserts, over the documented range |x| < 2^24 m. The center and the subtraction
+// round once each, so the residual reaches one full 32-bit step: the first case is -1 m, the second is a corner of
+// 0 m with a residual of 0.03 m.
+TEST(TerrainInstanceCorner, TheResidualStaysInsideTheBoundTheFrameUploadAsserts)
+{
+    {
+        const TerrainCorner corner(Mathematics::WorldPosition{9000001.5, 0.0, 0.0}, 1001.0f, 1001.0f);
+        EXPECT_EQ(corner.ExactX() - static_cast<float64>(corner.Float32X()), -1.0);
+    }
+    ExpectResidualInsideItsBound(Mathematics::WorldPosition{9000001.5, 0.0, 9000001.5}, 1001.0f);
+    ExpectResidualInsideItsBound(Mathematics::WorldPosition{600000.03, 0.0, -600000.03}, 1200000.0f);
+
+    constexpr float64 kRange = 16777216.0; // 2^24 m
+    uint64_t state = 0xC0F2E2ull;
+    uint32_t checked = 0;
+    while (checked < 100000u)
+    {
+        const float32 size = static_cast<float32>(std::exp2(24.0 * NextUnit(state)));
+        float64 center = (2.0 * NextUnit(state) - 1.0) * kRange;
+        if (checked % 2u == 1u)
+        {
+            // A center within two 32-bit steps of a power of two, where the corner and the center fall in different
+            // octaves.
+            const float64 sign = NextUnit(state) < 0.5 ? -1.0 : 1.0;
+            const float64 edge = std::exp2(std::floor(23.0 * NextUnit(state)) + 1.0) * sign;
+            const float32 edge32 = static_cast<float32>(edge);
+            const float64 step = static_cast<float64>(std::nextafter(edge32, 2.0f * edge32) - edge32);
+            center = edge + (4.0 * NextUnit(state) - 2.0) * std::abs(step);
+        }
+        if (std::abs(center) + 0.5 * size >= kRange)
+            continue;
+        ExpectResidualInsideItsBound(Mathematics::WorldPosition{center, 0.0, -center}, size);
+        ++checked;
+    }
 }

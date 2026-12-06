@@ -11,12 +11,12 @@
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/Transform.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Geometry.h"
 
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 
-#include <limits>
 #include <string>
 
 namespace GameEngine {
@@ -46,24 +46,15 @@ Mesh MeshFromBakedSubmesh(const BakedSubmesh& sub) {
         mesh.TexCoords1 = sub.TexCoords1;
     mesh.PrimitiveTopology = MeshPrimitiveTopology::Triangles;
 
-    float lo[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                   std::numeric_limits<float>::max()};
-    float hi[3] = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
-                   std::numeric_limits<float>::lowest()};
-    for (const Vertex& v : sub.Vertices) {
-        for (int c = 0; c < 3; ++c) {
-            lo[c] = std::min(lo[c], v.Position[c]);
-            hi[c] = std::max(hi[c], v.Position[c]);
-        }
-    }
-    if (sub.Vertices.empty()) {
-        for (int c = 0; c < 3; ++c)
-            lo[c] = hi[c] = 0.0f;
-    }
-    for (int c = 0; c < 3; ++c) {
-        mesh.MinBounds[c] = lo[c];
-        mesh.MaxBounds[c] = hi[c];
-    }
+    Mathematics::AABB bounds = sub.Vertices.empty() ? Mathematics::AABB{} : Mathematics::AABB::Empty();
+    for (const Vertex& vertex : sub.Vertices)
+        bounds.Expand(Mathematics::Vector3{vertex.Position[0], vertex.Position[1], vertex.Position[2]});
+    mesh.MinBounds[0] = bounds.min.x;
+    mesh.MinBounds[1] = bounds.min.y;
+    mesh.MinBounds[2] = bounds.min.z;
+    mesh.MaxBounds[0] = bounds.max.x;
+    mesh.MaxBounds[1] = bounds.max.y;
+    mesh.MaxBounds[2] = bounds.max.z;
     return mesh;
 }
 
@@ -75,18 +66,7 @@ LiveMemberIndex BuildLiveIndex(GameEngine::ECS::World& world, const ModelResolve
     live.reserve(gathered.Members.size());
     for (size_t i = 0; i < gathered.Members.size(); ++i) {
         const MemberInput& m = gathered.Members[i];
-        LiveMemberState state;
-        state.Entity = gathered.Entities[i];
-        state.Resolved.StableId = m.StableId;
-        state.Resolved.MeshContentHash = m.MeshContentHash;
-        state.Resolved.MaterialGuid = m.MaterialGuid;
-        state.Resolved.MeshHandleKey = m.MeshHandleKey;
-        for (int k = 0; k < 16; ++k)
-            state.Resolved.Transform[k] = m.WorldMatrix[k];
-        state.Resolved.ChosenLod = m.ChosenLod;
-        state.Resolved.CastsShadow = m.CastsShadow ? 1u : 0u;
-        state.Resolved.RenderLayers = m.RenderLayers;
-        live.emplace(m.StableId, state);
+        live.emplace(m.StableId, LiveMemberState{gathered.Entities[i], m});
     }
     return live;
 }
@@ -148,8 +128,15 @@ uint32 HlodRuntime::ReconcileScene(GameEngine::ECS::World& world,
     }
     if (status == HlodCacheStatus::FormatMismatch) {
         Logger::Log::Warning(
-            "Hlod: '{}' was baked in an older .gehlod format and is not read; members render "
+            "Hlod: '{}' was baked in another .gehlod format version and is not read; members render "
             "directly. Re-run Bake HLOD to restore proxies.",
+            cacheFile.string());
+        return 0u;
+    }
+    if (status == HlodCacheStatus::NotHlodFile || status == HlodCacheStatus::Corrupt) {
+        Logger::Log::Warning(
+            "Hlod: '{}' is not a readable .gehlod file; members render directly. Re-run Bake HLOD to "
+            "replace it.",
             cacheFile.string());
         return 0u;
     }
@@ -167,8 +154,7 @@ uint32 HlodRuntime::ReconcileScene(GameEngine::ECS::World& world,
 
         const uint32 runtimeId = static_cast<uint32>(m_Clusters.size());
         RuntimeCluster cluster;
-        for (int c = 0; c < 3; ++c)
-            cluster.SphereCenter[c] = rc.SphereCenter[c];
+        cluster.SphereCenter = rc.SphereCenter;
         cluster.SphereRadius = rc.SphereRadius;
         cluster.Members = rc.Members;
         cluster.Stale = rc.Stale;
@@ -205,10 +191,8 @@ uint32 HlodRuntime::ReconcileScene(GameEngine::ECS::World& world,
                 cluster.ProxyMeshKeys.push_back(key);
 
                 GameEngine::ECS::Entity proxy = world.Create();
-                proxy.Set(Components::Transform::FromTRS(
-                    Mathematics::WorldPosition{cluster.SphereCenter[0], cluster.SphereCenter[1],
-                                               cluster.SphereCenter[2]},
-                    Mathematics::Quaternion{}, Mathematics::Vector3{1.0f, 1.0f, 1.0f}));
+                proxy.Set(Components::Transform::FromTRS(cluster.SphereCenter, Mathematics::Quaternion{},
+                                                         Mathematics::Vector3{1.0f, 1.0f, 1.0f}));
 
                 Components::MeshRenderer mr{};
                 mr.meshGpuHandleId = static_cast<uint64>(handle);

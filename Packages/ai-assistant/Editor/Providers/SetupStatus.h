@@ -24,10 +24,12 @@ enum class SetupStepState : uint8_t
 /// Where a setup check's fixes are shown: a fix names only the controls that place has.
 enum class SetupSurface : uint8_t
 {
-    /// Settings > AI Assistant, with the executable fields and their Browse buttons.
+    /// Settings > AI Assistant, with the executable fields, Find it, Browse and Check again.
     SettingsPage,
-    /// The AI Assistant panel, which has no executable field.
+    /// The AI Assistant panel's reply to a prompt: no executable field and no Check.
     Panel,
+    /// The AI Assistant panel's setup notice: no executable field, and its own Check.
+    PanelNotice,
 };
 
 /// One check a provider runs before a turn: the program, the login, the editor's tools.
@@ -40,6 +42,8 @@ struct SetupStep
     std::string Found;
     /// Empty unless the step failed or warns: the action that fixes it.
     std::string Fix;
+    /// The fix is to pick another program (Find it or Browse); a list of programs to use can stand for it.
+    bool PicksProgram = false;
     /// The executable the step ran; empty when it ran none.
     std::string Program;
     /// The program's exit code; -1 when it ran none or could not start.
@@ -49,6 +53,20 @@ struct SetupStep
     std::string FirstOutput;
 
     static constexpr std::size_t kMaxFirstOutputBytes = 200;
+};
+
+/// One program that Find it found for a CLI (CliSessionProvider::FindCandidates).
+struct ProgramCandidate
+{
+    /// The program's full path, UTF-8, with this platform's separators.
+    std::string Path;
+    /// It answered as the CLI, at a version a turn can use: Use sets it as the executable.
+    bool Usable = false;
+    /// The first line it printed for its version, without control characters; empty when it
+    /// printed none or was not started.
+    std::string Version;
+    /// Empty when Usable; otherwise why it does not fit, with the fix when there is one.
+    std::string Reason;
 };
 
 /// Gets each step of a setup check when the step ends, in check order, on the check's thread.

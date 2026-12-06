@@ -5,16 +5,23 @@
 // controls we don't want to pull into the test target. Compiled EditorTests
 // TUs reach:
 //   - SettingsPanel::NotifyActivePipelineChanged (RenderPipelineInspector)
-//   - Editor::MatchesCatalogShortcut (SceneViewTransformTool)
-//   - Editor::CatalogShortcutLabel (the Hierarchy's and the folder tree's menu rows)
+//   - Editor::MatchesCatalogShortcut (SceneViewTransformTool, the Scribe outline's Remove State)
+//   - Editor::CatalogShortcutLabel (the Hierarchy's and the folder tree's menu rows, the Scribe hint)
 //   - Editor::ShouldSuppressEditorShortcutActions (SceneEditorController)
 //   - Editor::ItemResizeGestureBindings, ItemResizeGestureCatalogEntry,
 //     ShortcutBindingsSaved and FormatShortcutBinding (ItemSizeSlider's tooltip)
-// Catalog lookup needs SettingsStore; returning false is enough to link
-// and to keep TransformTool tests off the catalog path.
+// Catalog lookup needs SettingsStore. The stub catalog matches no key and
+// gives no label, which keeps TransformTool tests off the catalog path; a
+// test binds one entry with TestStubs::ScopedCatalogShortcut.
+
+#include "SettingsPanelStub.h"
 
 #include "Editor/Shortcuts/EditorShortcuts.h"
 #include "Panels/SettingsPanel.h"
+
+#include <cassert>
+#include <optional>
+#include <utility>
 
 namespace GameEngine
 {
@@ -22,15 +29,52 @@ namespace GameEngine
 
     namespace Editor
     {
-        bool MatchesCatalogShortcut(const char*, const char*, int, int)
+        namespace
         {
-            return false;
+            struct BoundShortcut
+            {
+                std::string GroupLabel;
+                std::string DisplayName;
+                int Key = 0;
+                int Mods = 0;
+                std::string Label;
+            };
+
+            // The entry that a live ScopedCatalogShortcut binds; empty with none.
+            std::optional<BoundShortcut>& Bound()
+            {
+                static std::optional<BoundShortcut> bound;
+                return bound;
+            }
+
+            bool IsBound(const char* groupLabel, const char* displayName)
+            {
+                const std::optional<BoundShortcut>& bound = Bound();
+                return bound && bound->GroupLabel == groupLabel && bound->DisplayName == displayName;
+            }
+        } // namespace
+
+        TestStubs::ScopedCatalogShortcut::ScopedCatalogShortcut(std::string groupLabel, std::string displayName,
+                                                                int key, int mods, std::string label)
+        {
+            assert(!Bound() && "one ScopedCatalogShortcut lives at a time");
+            Bound() = BoundShortcut{std::move(groupLabel), std::move(displayName), key, mods, std::move(label)};
         }
 
-        // No catalog: menu rows show no key.
-        std::string CatalogShortcutLabel(const char*, const char*)
+        TestStubs::ScopedCatalogShortcut::~ScopedCatalogShortcut()
         {
-            return {};
+            Bound().reset();
+        }
+
+        bool MatchesCatalogShortcut(const char* groupLabel, const char* displayName, int key, int mods)
+        {
+            return IsBound(groupLabel, displayName) && Bound()->Key == key && Bound()->Mods == mods;
+        }
+
+        // With no bound entry, menu rows show no key.
+        std::string CatalogShortcutLabel(const char* groupLabel, const char* displayName)
+        {
+            return IsBound(groupLabel, displayName) ? Bound()->Label : std::string();
         }
 
         bool ShouldSuppressEditorShortcutActions()

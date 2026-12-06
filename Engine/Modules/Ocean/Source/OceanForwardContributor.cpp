@@ -22,6 +22,7 @@
 #include "AssetCore/GUID.h"
 
 #include <array>
+#include <cassert>
 #include <cstring>
 
 namespace GameEngine::Ocean
@@ -42,6 +43,8 @@ OceanForwardContributor::OceanForwardContributor(
     OceanRenderFeature& feature, Engine::Renderer::RenderServices& renderServices)
     : m_Feature(feature)
     , m_RenderServices(renderServices)
+    , m_ViewReleased(renderServices.Views().RegisterViewReleased(
+          [this](::GameEngine::Rendering::ViewId viewId) { ReleaseView(viewId); }))
 {
     // Do not inject the ocean into reflection-probe captures. The surface also
     // consumes those probes, so capturing it creates recursive self-reflection;
@@ -51,29 +54,54 @@ OceanForwardContributor::OceanForwardContributor(
     // probes. Planar reflections already exclude the ocean for the same reason.
 }
 
+OceanForwardContributor::ViewScratch& OceanForwardContributor::ScratchForView(::GameEngine::Rendering::ViewId viewId)
+{
+    return m_Scratch.GetOrInsert(viewId);
+}
+
+void OceanForwardContributor::ReleaseView(::GameEngine::Rendering::ViewId viewId)
+{
+    m_Scratch.Erase(viewId);
+}
+
+OceanForwardContributor::~OceanForwardContributor()
+{
+    if (!m_FallbackCascadeDevice)
+        return;
+    if (m_FallbackCascade.IsValid())
+        m_FallbackCascadeDevice->DestroyTexture(m_FallbackCascade);
+    if (m_FallbackCascadeSampler.IsValid())
+        m_FallbackCascadeDevice->DestroySampler(m_FallbackCascadeSampler);
+}
+
 bool OceanForwardContributor::EnsureFallbackCascade(::GameEngine::Rendering::IDevice& device)
 {
     if (m_FallbackCascade.IsValid() && m_FallbackCascadeSampler.IsValid())
         return true;
 
+    m_FallbackCascadeDevice = &device;
     using namespace ::GameEngine::Rendering;
-    TextureDesc d{};
-    d.width = 1;
-    d.height = 1;
-    d.arrayLayers = 1;
-    d.mipLevels = 1;
-    d.format = static_cast<uint32>(TextureFormat::R16G16B16A16_FLOAT);
-    d.usage = static_cast<uint32>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
-    d.flags = TextureCreateFlags::ForceArrayView;
-    d.persistent = true;
-    d.initialState = ResourceState::ShaderResource;
-    d.debugName = "Ocean_FallbackCascade";
-    m_FallbackCascade = device.CreateTexture(d);
-    if (m_FallbackCascade.IsValid())
+    // A retry after a failed sampler keeps the texture it made before.
+    if (!m_FallbackCascade.IsValid())
     {
-        const uint16_t zeroTexel[4] = {0, 0, 0, 0};
-        UploadTexture2D(&device, m_FallbackCascade, zeroTexel, 1, 1, sizeof(zeroTexel),
-                        "Ocean_FallbackCascade_Upload");
+        TextureDesc d{};
+        d.width = 1;
+        d.height = 1;
+        d.arrayLayers = 1;
+        d.mipLevels = 1;
+        d.format = static_cast<uint32>(TextureFormat::R16G16B16A16_FLOAT);
+        d.usage = static_cast<uint32>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
+        d.flags = TextureCreateFlags::ForceArrayView;
+        d.persistent = true;
+        d.initialState = ResourceState::ShaderResource;
+        d.debugName = "Ocean_FallbackCascade";
+        m_FallbackCascade = device.CreateTexture(d);
+        if (m_FallbackCascade.IsValid())
+        {
+            const uint16_t zeroTexel[4] = {0, 0, 0, 0};
+            UploadTexture2D(&device, m_FallbackCascade, zeroTexel, 1, 1, sizeof(zeroTexel),
+                            "Ocean_FallbackCascade_Upload");
+        }
     }
     if (!m_FallbackCascadeSampler.IsValid())
         m_FallbackCascadeSampler =
@@ -119,6 +147,12 @@ Engine::Renderer::Material* OceanForwardContributor::EnsureMaterial(Rendering::M
                       reflectionSlices ? "reflection slices " : "",
                       compileOnWorker ? "its pipeline builds on a worker" : "its pipeline is built");
     return m_Materials[index];
+}
+
+const Rendering::CameraData* OceanForwardContributor::ViewCamera(Rendering::ViewId viewId) const
+{
+    const Rendering::ViewDesc* view = m_RenderServices.Views().FindViewDesc(viewId);
+    return view && view->cameraId != 0 ? m_RenderServices.Views().FindCameraData(view->cameraId) : nullptr;
 }
 
 bool OceanForwardContributor::DrawsSurfaceInto(Rendering::ViewId viewId) const
@@ -188,6 +222,17 @@ bool OceanForwardContributor::RequestSurfacePipeline(Rendering::ViewId viewId, R
     return true;
 }
 
+bool OceanForwardContributor::RequestBoundSurfacePipeline(Rendering::ViewId viewId,
+                                                          const Rendering::PipelineFormatKey& formats)
+{
+    Rendering::IDevice* device = m_RenderServices.GetDevice();
+    const ViewScratch* scratch = m_Scratch.Find(viewId);
+    if (!device || !scratch || !scratch->SurfacePipeline.IsValid())
+        return false;
+    device->RequestGraphicsPipeline(scratch->SurfacePipeline, formats);
+    return true;
+}
+
 bool OceanForwardContributor::BuildForwardCommand(
     Engine::Renderer::ForwardEmitContext& ctx, Rendering::MaterialKeyword passKeywords,
     Engine::Renderer::DrawCommand& outCommand,
@@ -208,15 +253,17 @@ bool OceanForwardContributor::BuildForwardCommand(
         return false;
 
     const uint32 frameIndex = ctx.FrameIndex;
+    // The mirror is stamped with the render-graph frame it was produced in.
+    const uint64 graphFrame = ctx.Frame ? ctx.Frame->FrameIndex() : OceanFrameStamp::kNever;
 
     const auto gridVB = m_Feature.GetGridVB();
     const auto gridIB = m_Feature.GetGridIB();
     const uint32 indexCount = m_Feature.GetGridIndexCount();
 
-    // Refraction grab: bound only when the node built a grab texture this frame
-    // (SceneColor resolved + copy shader present). When it declined, the surface
+    // Refraction grab: bound only when the node grabbed this view in this frame
+    // (a source colour and the copy or resolve package). When it declined, the surface
     // reads opaque — the flag stamped into the params buffer gates the shader.
-    const bool refractionReady = m_Feature.GetSceneGrab().IsReady(viewId, frameIndex);
+    const bool refractionReady = ctx.Frame && m_Feature.GetSceneGrab().GetGrabTexture(viewId, *ctx.Frame).IsValid();
 
     // Seabed depth: bound + sampled only when the bake is ready AND at least one
     // depth content was supplied this frame. Otherwise the surface reads deep
@@ -279,11 +326,19 @@ bool OceanForwardContributor::BuildForwardCommand(
         allowPlanarReflection && m_Feature.GetParams().PlanarReflections != 0u
             ? m_Feature.GetPlanarReflection().Find(viewId)
             : nullptr;
-    const bool planarReflectionReady = planarReflection && planarReflection->IsReady(frameIndex);
+    const bool planarReflectionReady = planarReflection && planarReflection->IsReady(graphFrame);
 
     // Combine cascade: currently only bound if a world-stable bake was scheduled.
     // Otherwise the surface sums the FFT cascades directly (CombineWavesAvailable 0).
     const bool combineReady = m_Feature.IsCombineReadyForFrame(frameIndex);
+
+    // The surface draws in the frame of its view's sector: every XZ it reads is relative to that
+    // sector's origin, and every anchor-frame layout and footprint below is moved into it.
+    const ::GameEngine::Rendering::CameraData* camera = ViewCamera(viewId);
+    assert(camera && "a view that draws the ocean surface has a camera");
+    if (!camera)
+        return false;
+    const OceanAnchor viewFrame = OceanCameraSector(*camera);
 
     // Per-view params live in the frame's upload ring (host-coherent, written
     // here at declare/emit time) — no per-view persistent buffer ring.
@@ -292,13 +347,13 @@ bool OceanForwardContributor::BuildForwardCommand(
     const auto paramsAlloc = ctx.Frame->AllocUpload<OceanParamsGPU>();
     if (!paramsAlloc.Valid())
         return false;
-    m_Feature.FillViewParams(*paramsAlloc.Ptr, viewId, frameIndex, refractionReady, seabedReady,
-                             causticsReady, flowReady, dynWavesReady, waveMaskReady, clipReady,
+    m_Feature.FillViewParams(*paramsAlloc.Ptr, *camera, viewFrame, viewId, frameIndex, refractionReady,
+                             seabedReady, causticsReady, flowReady, dynWavesReady, waveMaskReady, clipReady,
                              albedoReady, foamTextureReady, causticsTextureReady,
                              planarReflectionReady);
     paramsAlloc.Ptr->NormalTextureAvailable = m_Feature.HasUserNormalTexture() ? 1u : 0u;
     paramsAlloc.Ptr->RefractionDepthMatched =
-        refractionReady && m_Feature.GetSceneGrab().IsDepthMatched(viewId) ? 1u : 0u;
+        refractionReady && m_Feature.GetSceneGrab().IsDepthMatched(viewId, *ctx.Frame) ? 1u : 0u;
 
     // Two-sided only while this view's camera can see the underside: from above a height
     // field, a view ray meets a front face first. Overhanging choppy crests cull from above.
@@ -311,27 +366,17 @@ bool OceanForwardContributor::BuildForwardCommand(
 
     using namespace Engine::Renderer;
 
-    // Sweep view scratch whose view stopped emitting (forward-contributor scratch pattern).
-    constexpr uint32_t kStaleFrameThreshold = 8;
-    if (frameIndex > kStaleFrameThreshold)
-    {
-        const uint32_t cutoff = frameIndex - kStaleFrameThreshold;
-        for (auto it = m_Scratch.begin(); it != m_Scratch.end();)
-        {
-            if (it->second.LastFrameUsed < cutoff)
-                it = m_Scratch.erase(it);
-            else
-                ++it;
-        }
-    }
-    auto& scratch = m_Scratch[viewId];
-    scratch.LastFrameUsed = frameIndex;
+    ViewScratch& scratch = ScratchForView(viewId);
+    // The reflection slices add attachments that the view's world colour and depth key lacks.
+    scratch.SurfacePipeline = Rendering::HasKeyword(passKeywords, Rendering::MaterialKeyword::SSSRNormalRoughness)
+                                  ? Rendering::GraphicsPipelineId{}
+                                  : oceanPipelineId;
     scratch.Buffers.clear();
     scratch.Buffers.push_back({HashStringId("OceanParamsBuffer"), paramsAlloc.Buffer,
                                paramsAlloc.Offset, static_cast<uint64_t>(sizeof(OceanParamsGPU))});
 
     uint64 materialBytes = 0;
-    const auto materialUpload = m_Feature.UploadWaterMaterials(*ctx.Frame, materialBytes);
+    const auto materialUpload = m_Feature.UploadWaterMaterials(*ctx.Frame, viewFrame, materialBytes);
     if (!materialUpload.Valid())
         return false;
     scratch.Buffers.push_back(
@@ -480,7 +525,7 @@ bool OceanForwardContributor::BuildForwardCommand(
     if (const auto layoutAlloc = ctx.Frame->AllocUpload<OceanSampledCascadeLayoutsGPU>();
         layoutAlloc.Valid())
     {
-        *layoutAlloc.Ptr = m_Feature.SampledCascadeLayouts(available);
+        *layoutAlloc.Ptr = m_Feature.SampledCascadeLayouts(available, viewFrame);
         scratch.Buffers.push_back({HashStringId("OceanCascadeLayout"), layoutAlloc.Buffer,
                                    layoutAlloc.Offset,
                                    static_cast<uint64_t>(sizeof(OceanSampledCascadeLayoutsGPU))});
@@ -507,7 +552,7 @@ bool OceanForwardContributor::BuildForwardCommand(
     }
     OceanCascadeLayoutGPU combineLayout{};
     if (combineReady)
-        combineLayout = m_Feature.GetCombineSim().GetLayout();
+        combineLayout = m_Feature.GetCombineSim().LayoutInAnchor(viewFrame);
     if (const auto combineAlloc = ctx.Frame->AllocUpload<OceanCascadeLayoutGPU>();
         combineAlloc.Valid())
     {
@@ -523,7 +568,7 @@ bool OceanForwardContributor::BuildForwardCommand(
     // unbound case exactly like uOceanDisplacement / uOceanFoam.
     if (refractionReady)
     {
-        const auto grabTex = m_Feature.GetSceneGrab().GetGrabTexture(static_cast<uint32_t>(viewId));
+        const auto grabTex = m_Feature.GetSceneGrab().GetGrabTexture(viewId, *ctx.Frame);
         if (grabTex.IsValid())
         {
             DrawBindings::TextureEntry tex{};
@@ -532,7 +577,7 @@ bool OceanForwardContributor::BuildForwardCommand(
             tex.Sampler = m_Feature.GetSceneGrab().GetSampler();
             tex.ArrayIndex = 0;
             scratch.Textures.push_back(tex);
-            collectRG([&] { return m_Feature.GetSceneGrab().ImportForSampling( *ctx.Frame, static_cast<uint32_t>(viewId), frameIndex); });
+            collectRG([&] { return m_Feature.GetSceneGrab().GetGrabTextureRG(viewId, *ctx.Frame); });
         }
     }
 
@@ -614,7 +659,7 @@ bool OceanForwardContributor::BuildForwardCommand(
         tex.Sampler = m_Feature.GetPlanarReflection().GetSampler();
         tex.ArrayIndex = 0;
         scratch.Textures.push_back(tex);
-        collectRG([&] { return m_Feature.GetPlanarReflection().ImportForSampling(*ctx.Frame, viewId, frameIndex); });
+        collectRG([&] { return m_Feature.GetPlanarReflection().ImportForSampling(*ctx.Frame, viewId); });
     }
 
     // Image-based lighting: ocean uses an interned custom grid pipeline, so it

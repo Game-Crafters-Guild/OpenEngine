@@ -1,7 +1,11 @@
 // The script API scan end to end (--emit-api): the per-module description of a fixture tree
 // with every kind of the table, and the named refusal of each declaration the vocabulary does
 // not allow. The expected files are the scanner's committed output for Fixtures/ScriptApi/Good.
+#include "ApiJsonEmitter.h"
+#include "ApiKindResolver.h"
+#include "ApiMarkerLines.h"
 #include "ComponentScanner.h"
+#include "FunctionParser.h"
 
 #include "TestTempDir.h"
 
@@ -88,6 +92,10 @@ const Refusal kRefusals[] = {
     {"Ambiguous", "", nullptr, "Gamma/Include/Gamma/GammaScriptApi.h", 10,
      "parameter `hit`: `Hit` names Alpha.Hit and Beta.Hit. Fix: qualify the name (`GameEngine::Alpha::Script::Hit` or "
      "`GameEngine::Beta::Script::Hit`), or rename one of the types"},
+    {"AmbiguousThree", "", nullptr, "Gamma/Include/Gamma/GammaScriptApi.h", 10,
+     "parameter `hit`: `Hit` names Alpha.Hit, Beta.Hit and Delta.Hit. Fix: qualify the name "
+     "(`GameEngine::Alpha::Script::Hit`, `GameEngine::Beta::Script::Hit` or `GameEngine::Delta::Script::Hit`), or "
+     "rename one of the types"},
     {"TripleSlash", "", nullptr, "Bad/Include/Bad/BadScriptApi.h", 8,
      "a marker on a `///` line is documentation. Fix: write the marker on its own `//` line"},
     {"MisspelledMarker", "", nullptr, "Bad/Include/Bad/BadScriptApi.h", 8,
@@ -113,6 +121,8 @@ const Refusal kRefusals[] = {
      "of results there are, which is more than the span holds when it is too short"},
     {"PointerOut", "", nullptr, "Bad/Include/Bad/BadScriptApi.h", 10,
      "parameter `value`: `float*` is an address. Fix: take T& for the value the function writes"},
+    {"QualifiedHandleName", "", nullptr, "Bad/Include/Bad/BadScriptApi.h", 10,
+     "the alias has no plain name. Fix: write `using Name = StrongHandle<NameTag>;`"},
     {"FlagsOnStruct", "", nullptr, "Bad/Include/Bad/BadScriptApi.h", 10,
      "@ge-script-flags marks an enum class whose values combine with |. Fix: remove it, or put it on a marked enum class"},
     {"DuplicateModule", "", nullptr, "Beta/Include/Beta/SoundScriptApi.h", 1,
@@ -169,6 +179,22 @@ TEST_P(ScriptApiRefusal, NamesTheLineAndTheFixAndWritesNothing)
 INSTANTIATE_TEST_SUITE_P(Fixtures, ScriptApiRefusal, testing::ValuesIn(kRefusals),
                          [](const testing::TestParamInfo<Refusal>& info) { return std::string(info.param.Case); });
 
+// A module's hash holds the size of an entity, so the binding table refuses a binding built for another width.
+TEST(ScriptApi, TheModuleHashHoldsTheSizeOfAnEntity)
+{
+    using namespace GameEngine::ComponentScanner;
+    ApiFunction function;
+    function.Name = "Push";
+    function.CppName = "GameEngine::Probe::Script::Push";
+    function.Params.push_back({"entity", ApiType{ApiKind::Entity, {}, {}}, false, std::nullopt});
+    ApiModule module;
+    module.Name = "Probe";
+    module.Functions.push_back(function);
+
+    const std::string entityKey = "entity:Entity[" + std::to_string(ApiKindResolver::SizeOf(ApiKind::Entity)) + "]";
+    EXPECT_NE(std::string::npos, ApiJsonEmitter::ModuleHashInput(module).find(entityKey)) << ApiJsonEmitter::ModuleHashInput(module);
+}
+
 TEST(ScriptApi, RunsAsItsOwnInvocation)
 {
     std::ostringstream out;
@@ -178,4 +204,203 @@ TEST(ScriptApi, RunsAsItsOwnInvocation)
                                                     "--in", Utf8Text(kFixture)},
                                                    out, err));
     EXPECT_NE(std::string::npos, err.str().find("--emit-api <dir> takes --api-modules <dir>"));
+}
+
+// A vertical tab and a form feed are C++ white space: a line of markers between them is a comment-only marker line,
+// and a doc line between them keeps its words.
+TEST(ScriptApi, MarkerAndDocLinesBetweenVerticalTabsAndFormFeedsAreRead)
+{
+    using namespace GameEngine::ComponentScanner;
+    const LineMarkers line = ApiMarkerLines::ReadLine("\f//\v@ge-script\f@ge-context\v");
+    EXPECT_TRUE(line.CommentOnly);
+    EXPECT_EQ((std::vector<Marker>{Marker::Script, Marker::Context}), line.Markers);
+    EXPECT_EQ("Fills a value.\nAnd more.", ApiMarkerLines::JoinDoc({"\vFills a value.\f", "\f\v", "\vAnd more.\f"}));
+}
+
+// A vertical tab and a form feed are C++ white space: around a parameter's type and its `const` and `&` they go.
+TEST(ScriptApi, AParameterTypeBetweenVerticalTabsAndFormFeedsResolves)
+{
+    using namespace GameEngine::ComponentScanner;
+    const std::vector<ApiNamedType> named;
+    DeclarationProblem problem;
+    const std::optional<ApiParamShape> shape =
+        ApiKindResolver::ResolveParameter("\vconst\ffloat\v&\f", ApiLookup{named, "GameEngine::Probe::Script"}, problem);
+    ASSERT_TRUE(shape.has_value()) << problem.Problem;
+    EXPECT_EQ(ApiKind::Float, shape->Type.Kind);
+    EXPECT_FALSE(shape->Out);
+}
+
+// `const` is a whole word: a span of a type whose name only starts with those letters is a span the function writes,
+// and the name keeps all its letters.
+TEST(ScriptApi, ASpanOfATypeWhoseNameStartsWithConstIsWritten)
+{
+    using namespace GameEngine::ComponentScanner;
+    const std::vector<ApiNamedType> named{{ApiKind::Record, "Probe.Value", "GameEngine::Probe::Script::constants::Value"}};
+    const ApiLookup lookup{named, "GameEngine::Probe::Script"};
+    for (const std::string_view text : {"std::span<constants::Value>", "std::span<const constants::Value>"})
+    {
+        DeclarationProblem problem;
+        const std::optional<ApiParamShape> shape = ApiKindResolver::ResolveParameter(text, lookup, problem);
+        ASSERT_TRUE(shape.has_value()) << text << ": " << problem.Problem;
+        ASSERT_EQ(ApiKind::Span, shape->Type.Kind) << text;
+        ASSERT_EQ(1u, shape->Type.Element.size()) << text;
+        EXPECT_EQ("Probe.Value", shape->Type.Element[0].TypeId) << text;
+        EXPECT_EQ(text == "std::span<constants::Value>", shape->Out) << text;
+    }
+}
+
+// `const` followed by any C++ white space, by `::` or by nothing is read as const. The parameter reader turns a tab or a
+// new line into one space before the span reader runs, so those two cases pin the whole path from the parameter text.
+TEST(ScriptApi, ASpanElementConstBeforeWhiteSpaceScopeOrTheEndIsRead)
+{
+    using namespace GameEngine::ComponentScanner;
+    const std::vector<ApiNamedType> named{{ApiKind::Record, "Probe.Value", "GameEngine::Probe::Script::Value"}};
+    const ApiLookup lookup{named, "GameEngine::Probe::Script"};
+    {
+        // A rooted name has no space after `const` once the text is collapsed: "const::GameEngine::...".
+        DeclarationProblem problem;
+        const std::optional<ApiParamShape> shape =
+            ApiKindResolver::ResolveParameter("std::span<const ::GameEngine::Probe::Script::Value>", lookup, problem);
+        ASSERT_TRUE(shape.has_value()) << problem.Problem;
+        EXPECT_EQ("Probe.Value", shape->Type.Element.at(0).TypeId);
+        EXPECT_FALSE(shape->Out);
+    }
+    for (const std::string_view text : {"std::span<const\tfloat>", "std::span<const\nfloat>"})
+    {
+        DeclarationProblem problem;
+        const std::optional<ApiParamShape> shape = ApiKindResolver::ResolveParameter(text, lookup, problem);
+        ASSERT_TRUE(shape.has_value()) << problem.Problem;
+        EXPECT_EQ(ApiKind::Float, shape->Type.Element.at(0).Kind);
+        EXPECT_FALSE(shape->Out);
+    }
+    // A span of `const` alone is read only, so the element it names is empty.
+    DeclarationProblem problem;
+    EXPECT_FALSE(ApiKindResolver::ResolveParameter("std::span<const>", lookup, problem).has_value());
+    EXPECT_EQ("`` is not in the kinds", problem.Problem);
+}
+
+// A `const` after the element type also makes the span read only.
+TEST(ScriptApi, ASpanElementWithATrailingConstIsReadOnly)
+{
+    using namespace GameEngine::ComponentScanner;
+    const std::vector<ApiNamedType> named{{ApiKind::Record, "Probe.Value", "GameEngine::Probe::Script::constants::Value"},
+                                          {ApiKind::Record, "Probe.Nonconst", "GameEngine::Probe::Script::Nonconst"}};
+    const ApiLookup lookup{named, "GameEngine::Probe::Script"};
+    for (const auto& [text, kind] : {std::pair<std::string_view, ApiKind>{"std::span<float const>", ApiKind::Float},
+                                     std::pair<std::string_view, ApiKind>{"std::span<constants::Value const>", ApiKind::Record}})
+    {
+        DeclarationProblem problem;
+        const std::optional<ApiParamShape> shape = ApiKindResolver::ResolveParameter(text, lookup, problem);
+        ASSERT_TRUE(shape.has_value()) << text << ": " << problem.Problem;
+        ASSERT_EQ(ApiKind::Span, shape->Type.Kind) << text;
+        EXPECT_EQ(kind, shape->Type.Element.at(0).Kind) << text;
+        EXPECT_FALSE(shape->Out) << text;
+    }
+    // A name that only ends in the letters `const` is a span the function writes, and the name keeps all its letters.
+    DeclarationProblem problem;
+    const std::optional<ApiParamShape> shape = ApiKindResolver::ResolveParameter("std::span<Nonconst>", lookup, problem);
+    ASSERT_TRUE(shape.has_value()) << problem.Problem;
+    EXPECT_EQ("Probe.Nonconst", shape->Type.Element.at(0).TypeId);
+    EXPECT_TRUE(shape->Out);
+}
+
+// A vertical tab and a form feed are C++ white space: around a handle alias's name and target they go.
+TEST(ScriptApi, AHandleAliasBetweenVerticalTabsAndFormFeedsIsRead)
+{
+    using namespace GameEngine::ComponentScanner;
+    DeclarationProblem problem;
+    const std::optional<ParsedAlias> alias =
+        FunctionParser::ParseAlias("\vusing\fVoice\v=\fStrongHandle<VoiceTag>\v;\n", 1, problem);
+    ASSERT_TRUE(alias.has_value()) << problem.Problem;
+    EXPECT_EQ("Voice", alias->Name);
+    EXPECT_EQ("StrongHandle<VoiceTag>", alias->Target);
+}
+
+// A word that starts with `operator` makes the declaration an operator, which is refused.
+TEST(ScriptApi, AnOperatorDeclarationIsRefusedAsAnOperator)
+{
+    using namespace GameEngine::ComponentScanner;
+    DeclarationProblem problem;
+    EXPECT_FALSE(FunctionParser::ParseFunction("bool operator==(std::int32_t a, std::int32_t b);\n", 0, problem).has_value());
+    EXPECT_EQ("an operator or a friend declaration cannot be bound", problem.Problem);
+}
+
+// The words of a return type keep one space between each pair, and `static` and `inline` go.
+TEST(ScriptApi, AReturnTypeOfSeveralWordsKeepsOneSpaceBetweenThem)
+{
+    using namespace GameEngine::ComponentScanner;
+    DeclarationProblem problem;
+    const std::optional<ParsedFunction> function =
+        FunctionParser::ParseFunction("static inline unsigned \t long  long Count();\n", 0, problem);
+    ASSERT_TRUE(function.has_value()) << problem.Problem;
+    EXPECT_EQ("unsigned long long", function->ReturnType);
+    EXPECT_EQ("Count", function->Name);
+}
+
+// A tail that starts with `->` after the parameter list is a trailing return type, which is refused.
+TEST(ScriptApi, ATrailingReturnTypeIsRefusedAsATrailingReturnType)
+{
+    using namespace GameEngine::ComponentScanner;
+    DeclarationProblem problem;
+    EXPECT_FALSE(FunctionParser::ParseFunction("float Get() -> float;\n", 0, problem).has_value());
+    EXPECT_EQ("a trailing return type cannot be bound", problem.Problem);
+}
+
+// A vertical tab and a form feed are C++ white space: a field's and a parameter's default between them keep their
+// value in the description.
+TEST(ScriptApi, DefaultsBetweenVerticalTabsAndFormFeedsKeepTheirValue)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerApiBlanks"));
+    const fs::path include = scratch.Path() / "Modules" / "Probe" / "Include" / "Probe";
+    fs::create_directories(include);
+    std::ofstream(include / "ProbeScriptApi.h", std::ios::binary) << "#pragma once\n"
+                                                                     "namespace GameEngine::Probe::Script\n"
+                                                                     "{\n"
+                                                                     "/// A gain.\n"
+                                                                     "// @ge-script\n"
+                                                                     "struct Gain\n"
+                                                                     "{\n"
+                                                                     "    float value =\v1.5f\f;\n"
+                                                                     "};\n"
+                                                                     "/// Sets the gain.\n"
+                                                                     "// @ge-script\n"
+                                                                     "void SetGain(float gain =\f2.5f\v);\n"
+                                                                     "} // namespace GameEngine::Probe::Script\n";
+    const fs::path apiDir = scratch.Path() / "engine-api";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--api-modules", Utf8Text(scratch.Path() / "Modules"), "--emit-api", Utf8Text(apiDir)}, out, err);
+
+    ASSERT_EQ(0, exitCode) << err.str();
+    const std::string description = ReadFile(apiDir / "Probe.json");
+    EXPECT_NE(std::string::npos, description.find("\"default\": \"1.5\"")) << description;
+    EXPECT_NE(std::string::npos, description.find("\"default\": \"2.5\"")) << description;
+}
+
+// A line of vertical tabs and form feeds is a blank line: a marker above it has no declaration and is refused.
+TEST(ScriptApi, AMarkerAboveALineOfVerticalTabsAndFormFeedsIsRefused)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerApiBlankLine"));
+    const fs::path include = scratch.Path() / "Modules" / "Probe" / "Include" / "Probe";
+    fs::create_directories(include);
+    std::ofstream(include / "ProbeScriptApi.h", std::ios::binary) << "#pragma once\n"
+                                                                     "namespace GameEngine::Probe::Script\n"
+                                                                     "{\n"
+                                                                     "/// Plays a sound.\n"
+                                                                     "// @ge-script\n"
+                                                                     "\v\f\n"
+                                                                     "void Play(std::int32_t sound);\n"
+                                                                     "} // namespace GameEngine::Probe::Script\n";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--api-modules", Utf8Text(scratch.Path() / "Modules"), "--emit-api", Utf8Text(scratch.Path() / "engine-api")}, out, err);
+
+    EXPECT_EQ(1, exitCode);
+    EXPECT_NE(std::string::npos, err.str().find("ProbeScriptApi.h:5: the marker has no declaration directly below it: a blank line "
+                                                "ends the run"))
+        << err.str();
 }

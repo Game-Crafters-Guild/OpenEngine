@@ -51,6 +51,7 @@ std::unique_ptr<IDevice> MakeHeadlessDevice()
     dd.enableDynamicRendering = true;
     dd.enableSwapchain = false;
     dd.enableDebugLayer = false;
+    dd.allowFaultInjectionFromEnvironment = true;
     auto dev = DeviceFactory::CreateDevice(dd);
     if (!dev || !dev->Initialize(dd))
         return nullptr;

@@ -147,7 +147,7 @@ TEST_F(RemovalHookLifetime, EntityAwareHookCanBeRemovedAndReplaced)
     entity.Remove<OwnedResource>();
     world.ProcessCommands();
     EXPECT_EQ(released, 11);
-    EXPECT_EQ(releasedEntity.id, expected.id);
+    EXPECT_EQ(releasedEntity, expected);
 }
 
 TEST_F(RemovalHookLifetime, WorldAwareRemoveHookNamesTheWorldTheComponentLeaves)
@@ -161,7 +161,7 @@ TEST_F(RemovalHookLifetime, WorldAwareRemoveHookNamesTheWorldTheComponentLeaves)
     inSecond.Remove<OwnedResource>();
     second.ProcessCommands();
     EXPECT_EQ(releasedFrom, &second);
-    EXPECT_EQ(releasedEntity.id, expected.id);
+    EXPECT_EQ(releasedEntity, expected);
     EXPECT_EQ(released, 5);
 
     first.Create(OwnedResource{7});

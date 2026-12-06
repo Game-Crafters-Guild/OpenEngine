@@ -4,6 +4,10 @@
 
 namespace GameEngine {
 
+namespace Mathematics {
+struct Vector2;
+}
+
 /**
  * @brief Single-channel alpha view over decoded texel data.
  *
@@ -40,9 +44,9 @@ uint8 PlaneMinAlpha(const AlphaPlaneView& plane);
  * keep more texels in the test.
  */
 bool TriangleFootprintIsOpaque(const AlphaPlaneView& plane,
-                               const float uvA[2],
-                               const float uvB[2],
-                               const float uvC[2],
+                               const Mathematics::Vector2& uvA,
+                               const Mathematics::Vector2& uvB,
+                               const Mathematics::Vector2& uvC,
                                uint8 opaqueThreshold,
                                float dilationTexels,
                                uint8 planeMinAlpha);

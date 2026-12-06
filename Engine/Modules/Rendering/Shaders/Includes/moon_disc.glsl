@@ -13,8 +13,9 @@
 #define GE_SKY_PI 3.14159265359
 #endif
 
-// The moon's color at unit luminance (SkySystemConfig::moonColor, the same values): sunlight off a
-// surface redder than grey. sky_view_lut.comp lights the sky with the same tint.
+// The color of the moon's disc at unit luminance, linear Rec.709: sunlight off a surface redder than grey
+// (lunar B-V 0.92 against the sun's 0.65), sampled at 680, 550 and 440 nm. The moon's light has its own
+// color (GE_MOON_LIGHT_TINT in sky_view_lut.comp, SkySystemConfig::moonColor).
 const vec3 GE_MOON_TINT = vec3(1.2142, 0.9614, 0.7521);
 
 // The real moon's angular radius, radians (0.2595 degrees at its mean distance). The disc may be

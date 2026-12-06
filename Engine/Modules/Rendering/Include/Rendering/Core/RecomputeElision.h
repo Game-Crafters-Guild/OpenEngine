@@ -132,24 +132,19 @@ class RecomputeElisionGate
         ElisionCause Cause = ElisionCause::FirstEvaluate;
     };
 
-    // Evaluate this frame's inputs against the previous frame's. `frameStamp`
-    // is a monotonic per-frame index for THIS gate's callsite; consecutive
-    // matching is only trusted when stamps advance by exactly one (a gap means
-    // the callsite's retained arena/GPU regions may have been rewritten by
-    // other callsites while it was absent). With `enabled` false the decision
-    // is never Skip but the would-be cause is still counted, so a disabled run
-    // measures the achievable skip rate. `settleFrames` is the number of
-    // consecutive matches required BEFORE the first skip (>= 1); each unit
-    // buys one extra executed frame so GPU feedback consumed one-frame-stale
-    // (prevVisible, SDSM bounds) is stationary by induction when the skip
-    // finally engages.
-    Decision Evaluate(uint64_t frameStamp, ElisionInputBlob&& inputs, bool enabled,
-                      uint32_t settleFrames);
+    // Matches count only when `frameStamp` advances by one; the first skip comes after `settleFrames` (>= 1) of them.
+    // With `enabled` false it never skips but counts the cause.
+    // It copies `inputs` into its last record, so the caller keeps its blob and the blob's storage.
+    Decision Evaluate(uint64_t frameStamp, const ElisionInputBlob& inputs, bool enabled, uint32_t settleFrames);
 
     // Next Evaluate recomputes regardless of input equality and restarts the
     // settle count. For invalidations the blob cannot see (device rebuild
     // freed every physical without changing recorded handle bits).
     void ForceRecompute() { m_Forced = true; }
+
+    // Reclassifies the latest Evaluate when a deferred input changes after a skip decision.
+    // Rolls back the skip count, records `cause` instead, and restarts the settle window.
+    void RevokeLastSkip(ElisionCause cause);
 
     struct Stats
     {
@@ -177,6 +172,7 @@ class RecomputeElisionGate
     uint32_t m_ConsecutiveMatches = 0;
     bool m_HasLast = false;
     bool m_Forced = false;
+    bool m_LastSkipped = false;
     ElisionCause m_LastCause = ElisionCause::FirstEvaluate;
     Stats m_Stats;
     uint64_t m_WindowBaseEvaluated = 0;

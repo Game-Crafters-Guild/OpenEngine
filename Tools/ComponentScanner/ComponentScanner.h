@@ -44,8 +44,8 @@
 // A struct is skipped, and named in the report, when its fields look non-POD (pointers,
 // references, templates other than AssetRef<...>, std:: containers, virtual members) or hide
 // behind an unexpanded field-injection macro. The report ends with a stable summary line
-// ("ComponentScanner.summary reflected=N skipped=N sourcewarnings=N") the native-script
-// build pipeline parses.
+// ("ComponentScanner.summary reflected=N skipped=N sourcewarnings=N elements=N") the
+// native-script build pipeline parses.
 namespace GameEngine::ComponentScanner
 {
 

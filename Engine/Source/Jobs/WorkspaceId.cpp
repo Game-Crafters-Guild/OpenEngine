@@ -1,27 +1,32 @@
 #include "Jobs/WorkspaceId.h"
-#include <array>
-#include <sstream>
+#include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 #include <filesystem>
+#include <span>
 #include <vector>
-#include <iomanip>
 
 namespace GameEngine {
 
 // Very small SHA-1 implementation for stable ID (not for cryptographic security)
 static void Sha1(const uint8_t* data, size_t len, uint8_t out[20]);
 
-std::string WorkspaceId::Compute(const std::string& projectRootAbsUtf8)
+// The id keeps the first 8 bytes of the digest: 16 hex digits.
+constexpr std::size_t kIdDigestBytes = 8;
+
+std::string WorkspaceId::Compute(const std::filesystem::path& projectRoot)
 {
-    std::filesystem::path p(projectRootAbsUtf8);
-    std::string norm = std::filesystem::weakly_canonical(p).string();
+    // A root whose query fails (a link loop, a folder without search permission) hashes its lexically normal form.
+    std::error_code ec;
+    std::filesystem::path hashedRoot = std::filesystem::weakly_canonical(projectRoot, ec);
+    if (ec)
+        hashedRoot = projectRoot.lexically_normal();
+    // The native form: the generic form of PathToUtf8 would change the id of every Windows root.
+    const std::string norm = PathToNativeUtf8(hashedRoot);
     uint8_t hash[20];
     Sha1(reinterpret_cast<const uint8_t*>(norm.data()), norm.size(), hash);
-    std::ostringstream oss;
-    oss << std::hex << std::nouppercase;
-    for (int i = 0; i < 8; ++i) {
-        oss << std::setw(2) << std::setfill('0') << (int)hash[i];
-    }
-    return oss.str();
+    std::string id;
+    AppendHexBytes(id, std::span(hash).first<kIdDigestBytes>());
+    return id;
 }
 
 // Minimal SHA-1 (RFC 3174) — trimmed and not timing-safe; good enough for IDs

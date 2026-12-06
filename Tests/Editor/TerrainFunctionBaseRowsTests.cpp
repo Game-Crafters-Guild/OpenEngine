@@ -26,6 +26,7 @@
 #include "UI/Controls/IntField.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
@@ -85,16 +86,7 @@ public:
     }
 };
 
-template <typename T>
-T* FindFirst(UIElement& element)
-{
-    if (auto* found = dynamic_cast<T*>(&element))
-        return found;
-    for (const auto& child : element.GetChildren())
-        if (T* found = FindFirst<T>(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 UIElement* FindById(UIElement& element, const std::string& id)
 {

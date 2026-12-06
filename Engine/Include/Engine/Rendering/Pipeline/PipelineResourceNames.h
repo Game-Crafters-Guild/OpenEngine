@@ -26,7 +26,8 @@ inline constexpr const char* Resolve = "View.Resolve";
 // The plain sample mean minus the weighted mean, written by the MSAA color resolve. Published only
 // when the view is multisampled and bloom is on; BloomThreshold adds it to the scene color it reads.
 inline constexpr const char* BloomSampleDelta = "View.BloomSampleDelta";
-// Single-sample R32F copy of the view depth: everything the colour pass depth-tests against.
+// Single-sample R32F copy of the view depth: everything the colour pass depth-tests against. After the colour
+// pass, also the depth that pass wrote itself (DepthResolveNode::RetakeAfterColourPass).
 inline constexpr const char* DepthResolved = "View.DepthResolved";
 // The occluders' depth GTAO and the world pass's contact shadows read: View.DepthResolved without the
 // non-occluding prepass heads (grass). The same texture when the view has none (DepthResolveNode).
@@ -87,6 +88,9 @@ namespace Res
 {
 inline constexpr const char* SceneColor = "SceneColor";
 inline constexpr const char* ViewParams = "ViewParams";
+// The view's ViewParams with the coverage threshold's phase at 0, for the view's shadow passes.
+// BuildShadowPassResources binds it under the name ViewParams; no other pass binds it.
+inline constexpr const char* ShadowViewParams = "ShadowViewParams";
 inline constexpr const char* LightBuffer = "LightBuffer";
 inline constexpr const char* HeightFogParams = "HeightFogParams";
 inline constexpr const char* CloudParams = "CloudParams";
@@ -106,10 +110,6 @@ inline constexpr const char* SkyBackdrop = "SkyBackdrop";
 // by froxel. Absent without the fog.
 inline constexpr const char* VolumetricFogParams = "VolumetricFogParams";
 inline constexpr const char* VolumetricFog = "VolumetricFog";
-// The light the star pass added to scene colour, as luminance at the frame's pre-exposure (R16F at the
-// view's render extent), published per view by SkyRender; a black texture when no stars are drawn.
-// The tonemap's night tint reads it to keep the stars' colour.
-inline constexpr const char* SkyStarLight = "SkyStarLight";
 } // namespace Res
 
 // Pipeline output-slot names (RenderPipelineBlueprint::outputs keys).

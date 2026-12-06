@@ -2,7 +2,7 @@
 
 #include "SceneView/SceneViewToolStripRegistry.h"
 #include "SceneView/SplineTool/SplineToolStripEntry.h"
-#include "Terrain/TerrainBrushToolStripEntry.h"
+#include "Terrain/TerrainBrush/TerrainBrushToolStripEntry.h"
 
 namespace GameEngine::Editor
 {

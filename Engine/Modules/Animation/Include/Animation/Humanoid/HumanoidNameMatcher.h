@@ -4,6 +4,7 @@
 #include "Types/Types.h"
 
 #include <array>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,6 +13,8 @@ namespace GameEngine
 {
 namespace Animation
 {
+
+class SkeletonProfile;
 
 // Bone-name heuristic matcher. Maps a source-rig bone name (Mixamo / Synty /
 // MetaHuman / Maya / VRM / glTF conventions) onto a HumanBone canonical slot.
@@ -31,6 +34,8 @@ class HumanoidNameMatcher
         HumanBone Canonical = HumanBone::None;
         std::string SourceBoneName;
         uint32 CachedSourceIndex = ~0u;
+        // Which bone of that name, counted from 0 in skeleton order.
+        uint32 SourceBoneOccurrence = 0;
     };
 
     // Whole-skeleton match summary. Mappings is parallel to canonical-slot
@@ -63,9 +68,11 @@ class HumanoidNameMatcher
     // HumanBone::None if no pattern matches. Case-insensitive.
     HumanBone Match(std::string_view boneName) const;
 
-    // Match a whole list of bone names. Each canonical slot is claimed by at
-    // most one source bone (first-match-wins by canonical iteration order).
-    Result MatchSkeleton(const std::vector<std::string>& boneNames) const;
+    // Match a whole skeleton. parents[i] is bone i's parent (-1: a root), empty (no hierarchy) or one per bone.
+    // A non-empty parents of another size is a caller error (asserted; a release build treats it as empty).
+    // A limb or head slot takes the match nearest under its parent slot's bone in profile, else the first match.
+    Result MatchSkeleton(const std::vector<std::string>& boneNames, std::span<const int32> parents,
+                         const SkeletonProfile& profile) const;
 
     // Return true if HumanBone is a "required" body bone (Hips, Spine, Head,
     // arms, legs). Required bones drive the auto-import coverage gate.

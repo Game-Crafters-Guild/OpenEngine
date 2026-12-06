@@ -1,15 +1,24 @@
 #include "NativeScripting/CMakeInvoker.h"
 
 #include "Engine/Build/CancellableShellProcess.h"
+#include "FileSystem/ScopedFileLock.h"
+#include "IdeWorkspaceFiles.h" // ReadEnvBatchEdits
 #include "Logger/Logger.h"
+#include "NativeScripting/BuildCacheRecord.h" // ReadModuleStamp
+#include "Platform/Process.h" // EnvironmentEdit
+#include "Types/PathUtils.h" // PathToUtf8
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace GameEngine
 {
@@ -18,20 +27,6 @@ namespace NativeScripting
 
 namespace
 {
-// The path as UTF-8 text with forward slashes: the encoding the shell process converts a command
-// from on Windows (CancellableShellProcess), where generic_string() would mean the ANSI code page
-// and fail on a folder that page cannot spell.
-std::string Utf8(const std::filesystem::path& p)
-{
-    const std::u8string text = p.generic_u8string();
-    return std::string(text.begin(), text.end());
-}
-
-std::string Quote(const std::filesystem::path& p)
-{
-    return "\"" + Utf8(p) + "\"";
-}
-
 std::mutex& ProcessRunnerMutex()
 {
     static std::mutex mutex;
@@ -44,72 +39,37 @@ CMakeInvoker::ProcessRunner& ProcessRunnerForTests()
     return runner;
 }
 
-// Run a command via the platform shell (or the test runner, when one is set),
-// capturing merged stdout+stderr. Returns the exit code; appends the captured
-// log to outOutput.
-int RunCaptured(const std::string& command, std::string& outOutput, std::function<bool()> shouldCancel)
+// Run `launch` without a shell (or hand it to the test runner, when one is set) and append its stdout
+// and stderr to outOutput as one stream, in write order. Returns the exit code; -2 when canceled.
+int RunCaptured(ProcessLaunch launch, std::string& outOutput, const std::function<bool()>& shouldCancel)
 {
+    launch.StderrJoinsStdout = true;
     CMakeInvoker::ProcessRunner runner;
     {
         std::lock_guard<std::mutex> lock(ProcessRunnerMutex());
         runner = ProcessRunnerForTests();
     }
     if (runner)
-        return runner(command, outOutput);
+        return runner(launch, outOutput);
 
     CancellableShellProcess proc;
     auto cancelFn = shouldCancel ? shouldCancel : std::function<bool()>([] { return false; });
-    // "2>&1" merges stderr into the captured output (see ShellProcessResult docs).
-    ShellProcessResult result = proc.Run(command + " 2>&1", cancelFn, {});
-    outOutput += result.output;
+    const ShellProcessResult result = proc.Run(launch, cancelFn, [&outOutput](const std::string& line) {
+        outOutput += line;
+        outOutput += '\n';
+    });
     if (result.cancelled)
         return -2;
     return result.exitCode;
 }
 
-// Parse the scanner's "ComponentScanner.summary reflected=N skipped=N sourcewarnings=N"
-// line (last occurrence) out of the captured output. Missing keys stay -1.
-ComponentScanStats ParseScanSummary(const std::string& output)
+// The error of a cmake step that ended with `exitCode`; a launch that cannot start names the program.
+std::string StepFailure(const std::string& step, int exitCode, const NativeBuildConfig& config)
 {
-    ComponentScanStats stats;
-    constexpr const char* kKey = "ComponentScanner.summary";
-    const std::size_t pos = output.rfind(kKey);
-    if (pos == std::string::npos)
-        return stats;
-
-    std::istringstream iss(output.substr(pos));
-    std::string token;
-    while (iss >> token)
-    {
-        const std::size_t eq = token.find('=');
-        if (eq == std::string::npos)
-            continue;
-        const std::string key = token.substr(0, eq);
-        int value = 0;
-        try
-        {
-            value = std::stoi(token.substr(eq + 1));
-        }
-        catch (...)
-        {
-            continue;
-        }
-        if (key == "reflected")
-            stats.Reflected = value;
-        else if (key == "skipped")
-            stats.Skipped = value;
-        else if (key == "sourcewarnings")
-            stats.SourceFileWarnings = value;
-    }
-    return stats;
-}
-
-// The cmake build dir for the selected generator. Ninja and the VS generator can't share a
-// build dir (incompatible CMakeCache), so the Ninja build uses a 'ninja' subdir; the VS
-// generator keeps the configured BuildDir.
-std::filesystem::path EffectiveBuildDir(const NativeBuildConfig& config)
-{
-    return config.NinjaExe.empty() ? config.BuildDir : (config.BuildDir / "ninja");
+    if (exitCode == ShellProcessResult::kNotStarted)
+        return step + ": the editor cannot start " + PathToUtf8(config.CMakeExe) +
+               ". Install CMake, or add the folder that holds it to PATH.";
+    return step + " failed (exit " + std::to_string(exitCode) + ")";
 }
 
 void ResetCacheForProjectMove(const std::filesystem::path& buildDir,
@@ -154,129 +114,159 @@ void ResetCacheForProjectMove(const std::filesystem::path& buildDir,
     }
 }
 
-// False, with outError naming the missing file and the fix, when the scanner the SDK manifest
-// names is not on disk: the shell's own "not recognized" line would otherwise be the only clue.
-bool ScannerPresent(const NativeBuildConfig& config, std::string& outError)
+// The configure of `projectDir` into `buildDir`. Its environment tells the configure's CMake process
+// that the editor holds the build lock `lockFile` (kLockHeldEnvironmentVariable), so the generated
+// project does not wait for it. `program` is cmake and `compilerEnvironment` the edits of the MSVC environment.
+ProcessLaunch ConfigureLaunch(const NativeBuildConfig& config, const std::string& program,
+                              const std::vector<Platform::EnvironmentEdit>& compilerEnvironment,
+                              const std::filesystem::path& projectDir,
+                              const std::filesystem::path& buildDir, const std::filesystem::path& activeDir,
+                              const std::filesystem::path& lockFile)
 {
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(config.ComponentScannerExe, ec))
-        return true;
-    outError = "the component scanner is missing at '" + config.ComponentScannerExe.generic_string() +
-               "'; build the Editor again, which stages it into the SDK";
-    return false;
+    ProcessLaunch launch;
+    launch.Arguments = {"-S", PathToUtf8(projectDir), "-B", PathToUtf8(buildDir), "-DCMAKE_BUILD_TYPE=" + config.Config,
+                        "-D" + std::string(kActiveDirCacheVariable) + "=" + PathToUtf8(activeDir)};
+    // The generated project references engine paths through GAMEENGINE_SDK_DIR; pass
+    // the LIVE SDK root on every engine-driven configure so the baked last-known-good
+    // default (an IDE convenience) is never load-bearing here.
+    if (!config.SdkRoot.empty())
+        launch.Arguments.push_back("-DGAMEENGINE_SDK_DIR=" + PathToUtf8(config.SdkRoot));
+    if (!config.NinjaExe.empty())
+    {
+        // Ninja: minimal per-build overhead (no MSBuild/ZERO_CHECK). The MSVC environment edits let
+        // cmake's compiler probe and cl.exe work. The make program is the build lock tool, which runs
+        // this Ninja under the lock, as the generated presets name it.
+        launch.Arguments.insert(launch.Arguments.end(),
+                                {"-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + PathToUtf8(config.BuildLockTool),
+                                 "-D" + std::string(kNinjaCacheVariable) + "=" + PathToUtf8(config.NinjaExe)});
+    }
+#if defined(_WIN32)
+    else
+    {
+        // VS generator defaults to Win32; force x64 so the user DLL matches the host.
+        launch.Arguments.insert(launch.Arguments.end(), {"-A", "x64"});
+    }
+#endif
+    launch.Executable = program;
+    launch.Environment = compilerEnvironment;
+    launch.Environment.push_back({kLockHeldEnvironmentVariable, PathToUtf8(lockFile)});
+    return launch;
 }
 
-// 'call "<env.bat>" && ' prefix that loads the cached MSVC environment so cl.exe finds its
-// headers/libs without re-running vcvars; empty when no env batch (POSIX / VS generator).
-// The batch path uses the native (backslash) form for cmd's `call`.
-std::string MsvcEnvPrefix(const NativeBuildConfig& config)
+// The build of `buildDir`, with ConfigureLaunch's `program` and `compilerEnvironment`.
+ProcessLaunch BuildLaunch(const NativeBuildConfig& config, const std::string& program,
+                          const std::vector<Platform::EnvironmentEdit>& compilerEnvironment,
+                          const std::filesystem::path& buildDir)
 {
-    if (config.MsvcEnvBatch.empty())
-        return {};
-    return "call \"" + config.MsvcEnvBatch.string() + "\" && ";
+    ProcessLaunch launch;
+    launch.Arguments = {"--build", PathToUtf8(buildDir)};
+    if (config.NinjaExe.empty())
+        launch.Arguments.insert(launch.Arguments.end(), {"--config", config.Config}); // VS is multi-config
+    else
+        launch.Arguments.insert(launch.Arguments.end(), {"--", "-k", "0"}); // Ninja goes on past a failed unit
+    launch.Executable = program;
+    launch.Environment = compilerEnvironment;
+    return launch;
+}
+
+// How often the editor's configure tries the build lock again while another build holds it. The lock
+// cannot wake a waiter in another process, and a cancel (shutdown) must stop the wait.
+constexpr std::chrono::milliseconds kBuildLockRetryPeriod{100};
+
+// The module's build lock for the editor's configure, taken when no other build holds it. Null when
+// `shouldCancel` stopped the wait or the lock file cannot be opened; `outError` says which.
+std::unique_ptr<FileSystem::ScopedFileLock> TakeBuildLock(const std::filesystem::path& lockFile,
+                                                          const std::function<bool()>& shouldCancel,
+                                                          std::string& outOutput, std::string& outError)
+{
+    bool announced = false;
+    for (;;)
+    {
+        auto lock = std::make_unique<FileSystem::ScopedFileLock>(lockFile, FileSystem::ScopedFileLock::Mode::Exclusive,
+                                                                 /*wait=*/false);
+        if (lock->IsLocked())
+            return lock;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(lockFile, ec))
+        {
+            outError = "cannot take the build lock: " + lock->FailureReason();
+            return nullptr;
+        }
+        if (!announced)
+        {
+            outOutput += "Another build of this project is running. This configure starts when it ends.\n";
+            announced = true;
+        }
+        if (shouldCancel && shouldCancel())
+        {
+            outError = "the configure was canceled while another build of the project ran";
+            return nullptr;
+        }
+        std::this_thread::sleep_for(kBuildLockRetryPeriod);
+    }
 }
 } // namespace
 
-bool CMakeInvoker::CachePresent(const NativeBuildConfig& config)
+std::filesystem::path CMakeInvoker::BuildTreeDir(const NativeBuildConfig& config)
 {
-    std::error_code ec;
-    return std::filesystem::exists(EffectiveBuildDir(config) / "CMakeCache.txt", ec);
+    // Ninja and the VS generator can't share a build dir (incompatible CMakeCache), so the Ninja
+    // build uses a 'ninja' subdir; the VS generator keeps the configured BuildDir.
+    return config.NinjaExe.empty() ? config.BuildDir : (config.BuildDir / "ninja");
 }
 
-std::filesystem::path CMakeInvoker::RunComponentScanner(const NativeBuildConfig& config,
-                                                        std::string& outOutput,
-                                                        std::string& outError,
-                                                        ComponentScanStats& outStats)
+ComponentScanStats CMakeInvoker::ScanSummaryOf(const std::string& buildOutput)
 {
-    std::error_code ec;
-    std::filesystem::create_directories(config.BuildDir, ec);
-    // The scanner errors if --in is absent; ensure it exists so a not-yet-populated
-    // project scans as zero components (matching how Generate tolerates an empty dir).
-    std::filesystem::create_directories(config.SourceDir, ec);
-    const std::filesystem::path genCpp = config.BuildDir / "UserComponentReflection.gen.cpp";
-    if (!ScannerPresent(config, outError))
-        return {};
+    ComponentScanStats stats;
+    // The component scan's line; the system scan prints a summary of its own ("summary systems=N").
+    constexpr const char* kKey = "ComponentScanner.summary reflected=";
+    const std::size_t pos = buildOutput.rfind(kKey);
+    if (pos == std::string::npos)
+        return stats;
 
-    std::ostringstream cmd;
-    cmd << Quote(config.ComponentScannerExe)
-        << " --in " << Quote(config.SourceDir)
-        << " --out " << Quote(genCpp)
-        << " --detect-base \"" << config.DetectBase << "\"";
-    Logger::Log::Info("[NativeScripting] scanning components in {} with {}", Utf8(config.SourceDir),
-                      Utf8(config.ComponentScannerExe));
-    const int rc = RunCaptured(cmd.str(), outOutput, {});
-    if (rc != 0)
+    std::istringstream iss(buildOutput.substr(pos));
+    std::string token;
+    while (iss >> token)
     {
-        outError = "component scanner failed (exit " + std::to_string(rc) + ")";
-        return {};
-    }
-    outStats = ParseScanSummary(outOutput);
-    return genCpp;
-}
-
-std::filesystem::path CMakeInvoker::RunSystemScanner(const NativeBuildConfig& config,
-                                                     std::string& outOutput,
-                                                     std::string& outError)
-{
-    std::error_code ec;
-    std::filesystem::create_directories(config.BuildDir, ec);
-    std::filesystem::create_directories(config.SourceDir, ec);
-    const std::filesystem::path genCpp = config.BuildDir / "UserSystemRegistration.gen.cpp";
-    if (!ScannerPresent(config, outError))
-        return {};
-
-    constexpr const char* kSystemDetectBase = "SystemBase";
-    std::ostringstream cmd;
-    cmd << Quote(config.ComponentScannerExe)
-        << " --in " << Quote(config.SourceDir)
-        << " --out " << Quote(genCpp)
-        << " --detect-system-base \"" << kSystemDetectBase << "\"";
-    Logger::Log::Info("[NativeScripting] scanning systems in {} with {}", Utf8(config.SourceDir),
-                      Utf8(config.ComponentScannerExe));
-
-    // RunCaptured appends, so pass outOutput straight through (it already holds the component scan).
-    const int rc = RunCaptured(cmd.str(), outOutput, {});
-    if (rc != 0)
-    {
-        outError = "system scanner failed (exit " + std::to_string(rc) + ")";
-        return {};
-    }
-    return genCpp;
-}
-
-std::filesystem::path CMakeInvoker::FindBuiltDll(const NativeBuildConfig& config)
-{
-#if defined(_WIN32)
-    const std::string ext = ".dll";
-#elif defined(__APPLE__)
-    const std::string ext = ".dylib";
-#else
-    const std::string ext = ".so";
-#endif
-    // The generated project lands the DLL in <BuildDir>/out, but be tolerant of
-    // generator-specific config subdirs by walking the whole build dir for the
-    // newest matching artifact.
-    std::filesystem::path best;
-    std::filesystem::file_time_type bestTime{};
-    std::error_code ec;
-    for (auto it = std::filesystem::recursive_directory_iterator(EffectiveBuildDir(config), ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); ++it)
-    {
-        const auto& p = it->path();
-        if (p.extension() != ext)
+        const std::size_t eq = token.find('=');
+        if (eq == std::string::npos)
             continue;
-        if (p.stem().generic_string().find(config.ModuleName) == std::string::npos)
-            continue;
-        const auto t = std::filesystem::last_write_time(p, ec);
-        if (ec)
-            continue;
-        if (best.empty() || t > bestTime)
+        const std::string key = token.substr(0, eq);
+        int value = 0;
+        try
         {
-            best = p;
-            bestTime = t;
+            value = std::stoi(token.substr(eq + 1));
         }
+        catch (...)
+        {
+            continue;
+        }
+        if (key == "reflected")
+            stats.Reflected = value;
+        else if (key == "skipped")
+            stats.Skipped = value;
+        else if (key == "sourcewarnings")
+            stats.SourceFileWarnings = value;
+        else if (key == "elements")
+            stats.Elements = value;
     }
-    return best;
+    return stats;
+}
+
+bool CMakeInvoker::TreeConfigured(const NativeBuildConfig& config)
+{
+    // The cache line reads "GE_NATIVE_ACTIVE_DIR:<type>=<path>".
+    const std::string key = std::string(kActiveDirCacheVariable) + ":";
+    const std::string activeDir = PathToUtf8(EffectiveActiveDir(config));
+    std::ifstream cache(BuildTreeDir(config) / "CMakeCache.txt");
+    for (std::string line; std::getline(cache, line);)
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        const std::size_t equals = line.find('=');
+        if (line.rfind(key, 0) == 0 && equals != std::string::npos)
+            return line.substr(equals + 1) == activeDir;
+    }
+    return false;
 }
 
 void CMakeInvoker::SetProcessRunnerForTests(ProcessRunner runner)
@@ -291,71 +281,68 @@ std::filesystem::path CMakeInvoker::ConfigureAndBuild(const NativeBuildConfig& c
                                                       std::string& outError,
                                                       std::function<bool()> shouldCancel)
 {
-    const std::filesystem::path buildDir = EffectiveBuildDir(config);
+    const std::filesystem::path buildDir = BuildTreeDir(config);
     const std::filesystem::path projectDir = EffectiveProjectDir(config);
+    const std::filesystem::path activeDir = EffectiveActiveDir(config);
     std::error_code ec;
-    std::filesystem::create_directories(buildDir, ec);
-    if (ec)
+    for (const std::filesystem::path& folder : {buildDir, activeDir})
     {
-        outError = "cannot create build dir " + buildDir.string() + ": " + ec.message();
-        return {};
-    }
-
-    ResetCacheForProjectMove(buildDir, projectDir);
-
-    const bool useNinja = !config.NinjaExe.empty();
-    const std::string envPrefix = MsvcEnvPrefix(config); // loads the cached MSVC env (Ninja)
-    const std::string cmake = Quote(config.CMakeExe);
-
-    if (forceConfigure || !CachePresent(config))
-    {
-        std::ostringstream cfg;
-        cfg << envPrefix << cmake << " -S " << Quote(projectDir) << " -B " << Quote(buildDir)
-            << " -DCMAKE_BUILD_TYPE=" << config.Config;
-        // The generated project references engine paths through GAMEENGINE_SDK_DIR; pass
-        // the LIVE SDK root on every engine-driven configure so the baked last-known-good
-        // default (an IDE convenience) is never load-bearing here.
-        if (!config.SdkRoot.empty())
-            cfg << " -DGAMEENGINE_SDK_DIR=" << Quote(config.SdkRoot);
-        if (useNinja)
+        std::filesystem::create_directories(folder, ec);
+        if (ec)
         {
-            // Ninja: minimal per-build overhead (no MSBuild/ZERO_CHECK). The MSVC env is
-            // supplied by envPrefix so cmake's compiler probe + cl.exe work.
-            cfg << " -G Ninja -DCMAKE_MAKE_PROGRAM=" << Quote(config.NinjaExe);
-        }
-#if defined(_WIN32)
-        else
-        {
-            // VS generator defaults to Win32; force x64 so the user DLL matches the host.
-            cfg << " -A x64";
-        }
-#endif
-        Logger::Log::Info("[NativeScripting] cmake configure ({}): {}",
-                          useNinja ? "Ninja" : "default", projectDir.string());
-        const int rc = RunCaptured(cfg.str(), outOutput, shouldCancel);
-        if (rc != 0)
-        {
-            outError = "cmake configure failed (exit " + std::to_string(rc) + ")";
+            outError = "cannot create the folder " + PathToUtf8(folder) + ": " + ec.message();
             return {};
         }
     }
 
-    std::ostringstream build;
-    build << envPrefix << cmake << " --build " << Quote(buildDir);
-    if (!useNinja)
-        build << " --config " << config.Config; // VS is multi-config; Ninja is single-config
+    // The MSVC environment's edits let cmake's compiler probe and cl.exe work without vcvars; none on POSIX.
+    const std::vector<Platform::EnvironmentEdit> compilerEnvironment = ReadEnvBatchEdits(config.MsvcEnvBatch);
+    // A bare cmake starts from the PATH that these edits give the child (Visual Studio's own CMake).
+    const std::string program = PathToUtf8(config.CMakeExe);
+    const bool useNinja = !config.NinjaExe.empty();
+    {
+        // The configure takes turns with every other build of the tree. An IDE's build holds the lock
+        // through the make program; the configure's own CMake process skips the lock that the
+        // generated project takes for an IDE's configure.
+        const std::filesystem::path lockFile = activeDir / kNativeBuildLockFileName;
+        const std::unique_ptr<FileSystem::ScopedFileLock> lock = TakeBuildLock(lockFile, shouldCancel, outOutput, outError);
+        if (!lock)
+            return {};
+        ResetCacheForProjectMove(buildDir, projectDir);
+        if (forceConfigure || !TreeConfigured(config))
+        {
+            Logger::Log::Info("[NativeScripting] cmake configure ({}): {}",
+                              useNinja ? "Ninja" : "default", projectDir.string());
+            const int rc = RunCaptured(
+                ConfigureLaunch(config, program, compilerEnvironment, projectDir, buildDir, activeDir, lockFile),
+                outOutput, shouldCancel);
+            if (rc != 0)
+            {
+                outError = StepFailure("cmake configure", rc, config);
+                return {};
+            }
+        }
+    }
+
     Logger::Log::Info("[NativeScripting] cmake --build ({}): {}", useNinja ? "Ninja" : "default", buildDir.string());
-    const int rc = RunCaptured(build.str(), outOutput, shouldCancel);
+    const int rc = RunCaptured(BuildLaunch(config, program, compilerEnvironment, buildDir), outOutput, shouldCancel);
     if (rc != 0)
     {
-        outError = "cmake --build failed (exit " + std::to_string(rc) + ")";
+        outError = StepFailure("cmake --build", rc, config);
         return {};
     }
 
-    std::filesystem::path dll = FindBuiltDll(config);
-    if (dll.empty())
-        outError = "build succeeded but no '" + config.ModuleName + "' DLL found under " + buildDir.string();
-    return dll;
+    // The newest link stamped its copy; a build with no work leaves the stamp of the last link.
+    std::filesystem::path copy = ReadModuleStamp(activeDir, config.ModuleName);
+    if (copy.empty() || !std::filesystem::is_regular_file(copy, ec))
+    {
+        outError = "the build of '" + config.ModuleName + "' finished, but " +
+                   PathToUtf8(activeDir / (config.ModuleName + kModuleStampExtension)) +
+                   " names no copy on disk. Delete the folder " + PathToUtf8(buildDir / "out") +
+                   " and save a source file to link the module again.";
+        return {};
+    }
+    return copy;
 }
 
 } // namespace NativeScripting

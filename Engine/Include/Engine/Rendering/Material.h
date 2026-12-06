@@ -40,6 +40,7 @@
 #include "Rendering/Materials/MaterialAlphaMode.h"
 #include "Rendering/Materials/MaterialBlend/MaterialBlend.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "Types/FlatMap.h"
 #include "Types/StringId.h"
 #include "Types/Types.h"
 
@@ -55,7 +56,6 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "Rendering/Materials/Shader/ShaderMeta.h"
@@ -238,7 +238,7 @@ class Material
     // Read-only access to every named texture this material owns. Used by the
     // hot-reload path to find slots no longer present in a re-parsed document
     // and revert them to the bindless defaults.
-    const std::unordered_map<StringId, Rendering::TextureHandle>& GetTextureBindings() const
+    const FlatMap<StringId, Rendering::TextureHandle>& GetTextureBindings() const
     {
         return m_Textures;
     }
@@ -290,6 +290,11 @@ class Material
     // revision, so the culling margin follows the shader in the frame it binds.
     void SetDeformationEnvelope(const Rendering::DeformationEnvelopeDeclaration& envelope);
     const Rendering::DeformationEnvelopeDeclaration& GetDeformationEnvelope() const { return m_DeformationEnvelope; }
+
+    // MaterialSystem's snapshot of DeformationEnvelopeResolvesToZero, taken where the envelope or its scale is
+    // installed and at the start of each frame, so every reader in one frame sees one verdict. False until the
+    // first snapshot.
+    bool HasZeroDeformationEnvelope() const { return m_HasZeroDeformationEnvelope; }
 
     // Store one document value by its declared type: int/enum land as int bits,
     // bool as 0/1, vectors clamped to the declared width (missing components keep
@@ -492,7 +497,12 @@ class Material
 
         static void AddPropertyLayout(Material& mat, StringId name, uint32_t offset, uint32_t size)
         {
-            mat.m_PropertyLayouts[name] = PropertyLayout{offset, size};
+            mat.m_PropertyLayouts.InsertOrAssign(name, PropertyLayout{offset, size});
+        }
+
+        static void SetHasZeroDeformationEnvelope(Material& mat, bool zero)
+        {
+            mat.m_HasZeroDeformationEnvelope = zero;
         }
 
         static void SetCompileSpec(Material& mat, const MaterialCompileSpec& spec)
@@ -615,20 +625,22 @@ class Material
     uint8_t m_SlotSamplerOverride[kTextureSlotArraySize]{};
 
     // Reflection metadata: StringId -> property layout.
-    std::unordered_map<StringId, PropertyLayout> m_PropertyLayouts;
+    FlatMap<StringId, PropertyLayout> m_PropertyLayouts;
 
     // The declared-property table this material's layouts come from (null for a
     // surface still wired through the registry's hand-typed table) and the
     // document values last applied — the inputs SetDeclaredProperties replays.
     std::shared_ptr<const Rendering::ShaderPropertyTable> m_DeclaredProperties;
-    std::unordered_map<std::string, MaterialValue> m_AuthoredProperties;
+    // A copy of MaterialDocument::properties, in the document's own map type.
+    MaterialPropertyMap m_AuthoredProperties;
     Rendering::DeformationEnvelopeDeclaration m_DeformationEnvelope;
+    bool m_HasZeroDeformationEnvelope = false;
 
     void WriteDeclaredComponents(const Rendering::ShaderProperty& property, const float* components,
                                  uint32_t componentCount);
 
     // Texture bindings: StringId -> texture handle.
-    std::unordered_map<StringId, Rendering::TextureHandle> m_Textures;
+    FlatMap<StringId, Rendering::TextureHandle> m_Textures;
     uint32_t m_AwaitedTextureSlots = 0; // bit per slot ordinal: MarkTextureAwaited
     std::array<SlotDefaultTexture, kTextureSlotArraySize> m_AwaitedTextureDefaults{};
 
@@ -639,7 +651,7 @@ class Material
     // route to the ordinal the shader compiled against. Empty for legacy surfaces
     // (no @texture declarations) — those fall through to TextureSlotFromName with
     // zero behavior change.
-    std::unordered_map<StringId, uint8_t> m_UserTextureSlotMap;
+    FlatMap<StringId, uint8_t> m_UserTextureSlotMap;
 
     // The declared @texture names as authored (declaration order). StringIds
     // are one-way hashes, so ValidateDocumentTextureKey needs the strings to
@@ -650,7 +662,7 @@ class Material
     // (documents re-apply per frame, the report must not). A key that resolves
     // again — e.g. the surface gained its @texture declaration — is removed,
     // so a later relapse reports again.
-    std::unordered_set<StringId> m_WarnedUnknownTextureKeys;
+    FastHashSet<StringId> m_WarnedUnknownTextureKeys;
 
     // The parallax refusal last reported for this material ("" when none).
     // Registration re-derives it on every call and runtime materials re-register
@@ -698,17 +710,8 @@ class Material
     // `GetGraphicsPipelineIdForFlags`. Invalidated when `m_Version`
     // changes (shader recompile) — see `MaterialRegistry`. Mutex is
     // heap-allocated so `Material` remains movable (std::mutex is not).
-    struct VariantKeyHash
-    {
-        size_t operator()(Rendering::VertexAttributeFlags f) const noexcept
-        {
-            return std::hash<uint32_t>{}(static_cast<uint32_t>(f));
-        }
-    };
     mutable std::unique_ptr<std::mutex> m_PerFlagsIdMutex = std::make_unique<std::mutex>();
-    mutable std::unordered_map<Rendering::VertexAttributeFlags,
-                               Rendering::GraphicsPipelineId,
-                               VariantKeyHash> m_PerFlagsId;
+    mutable FlatMap<Rendering::VertexAttributeFlags, Rendering::GraphicsPipelineId> m_PerFlagsId;
 
     // GPUScene material index (for scene-buffer-backed materials).
     uint32_t m_GpuSceneMaterialIndex = kInvalidSSBOIndex;

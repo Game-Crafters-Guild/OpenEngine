@@ -61,7 +61,9 @@ void WindowDockingController::Tick()
                 if (!ctx || !ctx->ui)
                     continue;
                 auto* dd = ctx->ui->GetDragDropManager();
-                if (dd && dd->IsDragging())
+                // A system drag reports its own moves and release to its window; the button state read here
+                // is not its pointer, and a commit here would drop its files a second time.
+                if (dd && dd->FollowsWindowPointer())
                 {
                     m_CrossDnd.active = true;
                     m_CrossDnd.payload = dd->GetPayload(); // copy (std::any)
@@ -172,7 +174,8 @@ void WindowDockingController::Tick()
         if (!Platform::Window::IsLeftMouseButtonDown())
         {
             m_TearOff.active = false;
-            m_TearOff.floatingWindow->Focus();
+            if (m_Deps.MayAskForForeground())
+                m_TearOff.floatingWindow->Focus();
         }
     }
     // Docking preview during tear-off: show overlay hint when ALT is held and

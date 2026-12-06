@@ -115,11 +115,13 @@ bool OceanDynWavesReadback::Initialize(IDevice* device)
     return true;
 }
 
-void OceanDynWavesReadback::BeginFrame(float cameraX, float cameraZ)
+void OceanDynWavesReadback::BeginFrame(const OceanSnapEye& eye)
 {
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(eye.Anchor);
     const float halfTile = kTileMeters * 0.5f;
-    m_OriginX = std::floor((cameraX - halfTile) / m_TexelSize) * m_TexelSize;
-    m_OriginZ = std::floor((cameraZ - halfTile) / m_TexelSize) * m_TexelSize;
+    m_OriginX = OceanSnapToAnchorGrid(anchorOrigin.X, eye.X - halfTile, m_TexelSize);
+    m_OriginZ = OceanSnapToAnchorGrid(anchorOrigin.Z, eye.Z - halfTile, m_TexelSize);
+    m_Anchor = eye.Anchor;
 }
 
 void OceanDynWavesReadback::SetFrameInputs(TextureHandle dynWaves, SamplerHandle dynSampler,
@@ -161,6 +163,7 @@ void OceanDynWavesReadback::RecordDispatch(IDevice* device, CommandList* cl,
     ReadbackMeta meta{};
     meta.OriginX = m_OriginX;
     meta.OriginZ = m_OriginZ;
+    meta.Anchor = m_Anchor;
     const BufferHandle outBuf = m_Ring.BeginWrite(frame, meta);
     if (!outBuf.IsValid())
         return;
@@ -195,19 +198,21 @@ void OceanDynWavesReadback::RecordDispatch(IDevice* device, CommandList* cl,
                     sizeof(float) * size_t(kResolution) * size_t(kResolution));
         m_ReadOriginX = ready.OriginX;
         m_ReadOriginZ = ready.OriginZ;
+        m_ReadAnchor = ready.Anchor;
         m_HasData = true;
         m_Ring.Unmap(device);
     }
 }
 
-bool OceanDynWavesReadback::Sample(float worldX, float worldZ, float& outHeight) const
+bool OceanDynWavesReadback::Sample(const OceanAnchor& frame, float x, float z, float& outHeight) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     if (!m_HasData)
         return false;
 
-    const float gx = (worldX - m_ReadOriginX) / m_TexelSize - 0.5f;
-    const float gz = (worldZ - m_ReadOriginZ) / m_TexelSize - 0.5f;
+    const Mathematics::Vector3 point = OceanPointInAnchor(Mathematics::Vector3(x, 0.0f, z), frame, m_ReadAnchor);
+    const float gx = (point.x - m_ReadOriginX) / m_TexelSize - 0.5f;
+    const float gz = (point.z - m_ReadOriginZ) / m_TexelSize - 0.5f;
     const float fi = std::floor(gx);
     const float fj = std::floor(gz);
     const int i0 = static_cast<int>(fi);
@@ -227,23 +232,6 @@ bool OceanDynWavesReadback::Sample(float worldX, float worldZ, float& outHeight)
     const float h1 = h01 + (h11 - h01) * tx;
     outHeight = h0 + (h1 - h0) * tz;
     return true;
-}
-
-void OceanDynWavesReadback::OnOriginShift(float32 shiftX, float32 shiftZ, bool invalidate)
-{
-    m_OriginX -= shiftX;
-    m_OriginZ -= shiftZ;
-    for (uint32 lod = 0u; lod < m_CascadeLayout.LodCount; ++lod)
-    {
-        m_CascadeLayout.CascadeOriginScale[lod][0] -= shiftX;
-        m_CascadeLayout.CascadeOriginScale[lod][1] -= shiftZ;
-    }
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    m_ReadOriginX -= shiftX;
-    m_ReadOriginZ -= shiftZ;
-    m_Ring.DropPendings();
-    if (invalidate)
-        m_HasData = false;
 }
 
 } // namespace GameEngine::Ocean

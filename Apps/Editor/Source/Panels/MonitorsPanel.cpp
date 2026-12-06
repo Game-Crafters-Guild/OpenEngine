@@ -1,18 +1,5 @@
 #include "Panels/MonitorsPanel.h"
 
-#include "Mathematics/Interpolation.h"
-#include "Platform/SystemMetrics.h"
-
-#include <algorithm>
-#include <cmath>
-#include <cstdio>
-#include <filesystem>
-#include <functional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <utility>
-
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
@@ -22,7 +9,13 @@
 #include "ECS/Entity.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Input/KeyCodes.h"
+#include "Mathematics/Interpolation.h"
+#include "Platform/SystemMetrics.h"
 #include "Rendering/Core/DeviceFormatting.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/Fnv1a.h"
+#include "Types/FormatNumber.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/ChartView.h"
@@ -36,52 +29,58 @@
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <format>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 namespace GameEngine {
 
 namespace {
 
+// Places after the point in a value label. A fixed count keeps the width of the label the same from frame to frame.
+constexpr int kTimeDecimals = 2;
+constexpr int kPercentDecimals = 1;
+constexpr int kQuantityDecimals = 2;
+// A quantity from this value up shows as a whole number.
+constexpr float kWholeQuantityFrom = 1000.0f;
+
 std::string FormatValue(float value, Debug::MonitorType type)
 {
-    char buf[64];
     switch (type)
     {
     case Debug::MonitorType::TimeMs:
-        std::snprintf(buf, sizeof(buf), "%.2f ms", value);
-        break;
+        return FormatFixedPlaces(value, kTimeDecimals) + " ms";
     case Debug::MonitorType::Memory:
-    {
-        const double bytes = static_cast<double>(value);
-        if (bytes >= 1024.0 * 1024.0 * 1024.0)
-            std::snprintf(buf, sizeof(buf), "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0));
-        else if (bytes >= 1024.0 * 1024.0)
-            std::snprintf(buf, sizeof(buf), "%.2f MB", bytes / (1024.0 * 1024.0));
-        else if (bytes >= 1024.0)
-            std::snprintf(buf, sizeof(buf), "%.2f KB", bytes / 1024.0);
-        else
-            std::snprintf(buf, sizeof(buf), "%.0f B", bytes);
-        break;
-    }
+        return FormatByteSize(value > 0.0f ? static_cast<std::uint64_t>(value) : 0);
     case Debug::MonitorType::Percent:
-        std::snprintf(buf, sizeof(buf), "%.1f%%", value);
-        break;
+        return FormatFixedPlaces(value, kPercentDecimals) + "%";
     case Debug::MonitorType::Quantity:
     default:
-        if (value >= 1000.0f)
-            std::snprintf(buf, sizeof(buf), "%.0f", value);
-        else
-            std::snprintf(buf, sizeof(buf), "%.2f", value);
-        break;
+        return FormatFixedPlaces(value, value >= kWholeQuantityFrom ? 0 : kQuantityDecimals);
     }
-    return std::string(buf);
+}
+
+// "Time/FPS" -> "Time"; a name with no separator has no group, "".
+std::string_view GroupOf(std::string_view name)
+{
+    const auto slash = name.find('/');
+    return slash == std::string_view::npos ? std::string_view() : name.substr(0, slash);
 }
 
 // "Time/FPS" -> ("Time", "FPS"); no separator -> ("", name).
 std::pair<std::string, std::string> SplitName(const std::string& name)
 {
-    const auto slash = name.find('/');
-    if (slash == std::string::npos)
+    if (name.find('/') == std::string::npos)
         return {"", name};
-    return {name.substr(0, slash), name.substr(slash + 1)};
+    const std::string_view group = GroupOf(name);
+    return {std::string(group), name.substr(group.size() + 1)};
 }
 
 struct ChartAnnotation
@@ -127,22 +126,19 @@ std::string FormatHdrStatus(Rendering::IDevice* device)
     const float peakNits = Rendering::GetHdrOutputPeakLuminanceNits(state);
     const float outputMax = Rendering::GetHdrOutputMaxLinearValue(state);
     const int bitDepth = display.swapchainBitDepth == Rendering::HdrSwapchainBitDepth::Float16 ? 16 : 10;
+    constexpr int kNitsDecimals = 0;
+    constexpr int kOutputMaxDecimals = 2;
 
-    char buf[512];
-    std::snprintf(buf,
-                  sizeof(buf),
-                  "HDR %s (%s -> %s)  fmt %s/%d-bit  paper %.0f nits  peak %.0f nits  max %.2fx  spaces %s",
-                  Rendering::IsHdrOutputModeActive(state.activeMode) ? "on" : "off",
-                  Rendering::HdrOutputModeToString(state.requestedMode),
-                  Rendering::HdrOutputModeToString(state.activeMode),
-                  Rendering::ToString(device->GetSwapchainTextureFormat()),
-                  bitDepth,
-                  paperWhite,
-                  peakNits,
-                  outputMax,
-                  JoinColorSpaces(display.colorSpaces).c_str());
-
-    std::string status = buf;
+    std::string status = std::format("HDR {} ({} -> {})  fmt {}/{}-bit  paper {} nits  peak {} nits  max {}x  spaces {}",
+                                     Rendering::IsHdrOutputModeActive(state.activeMode) ? "on" : "off",
+                                     Rendering::HdrOutputModeToString(state.requestedMode),
+                                     Rendering::HdrOutputModeToString(state.activeMode),
+                                     Rendering::ToString(device->GetSwapchainTextureFormat()),
+                                     bitDepth,
+                                     FormatFixedPlaces(paperWhite, kNitsDecimals),
+                                     FormatFixedPlaces(peakNits, kNitsDecimals),
+                                     FormatFixedPlaces(outputMax, kOutputMaxDecimals),
+                                     JoinColorSpaces(display.colorSpaces));
     for (const std::string& hint : display.diagnosticHints)
     {
         status += "  ·  ";
@@ -239,6 +235,7 @@ MonitorsPanel::MonitorsPanel()
     metrics.RegisterMonitor("Render/DrawCalls", Debug::MonitorType::Quantity);
     metrics.RegisterMonitor("Render/Instances", Debug::MonitorType::Quantity);
     metrics.RegisterMonitor("Render/Triangles", Debug::MonitorType::Quantity);
+    metrics.RegisterMonitor("Render/SkippedIndirectDraws", Debug::MonitorType::Quantity);
     metrics.RegisterMonitor("HDR/Active", Debug::MonitorType::Percent);
     metrics.RegisterMonitor("HDR/PaperWhiteNits", Debug::MonitorType::Quantity, "nits");
     metrics.RegisterMonitor("HDR/PeakNits", Debug::MonitorType::Quantity, "nits");
@@ -248,7 +245,7 @@ MonitorsPanel::MonitorsPanel()
     metrics.RegisterMonitor("Audio/OutputLatencyMs", Debug::MonitorType::TimeMs, "ms");
     metrics.RegisterMonitor("Pipeline/Compilations", Debug::MonitorType::Quantity);
 
-    m_Checked.insert("Time/FPS");
+    m_Checked.Insert("Time/FPS");
 
     BuildUI();
 }
@@ -352,32 +349,30 @@ void MonitorsPanel::RebuildMonitorList()
 
     std::vector<Debug::MonitorInfo> snapshot;
     Debug::DebugMetrics::Get().Snapshot(snapshot);
+    // No monitor means no list and no chart, so the panel builds nothing.
+    if (snapshot.empty())
+        return;
     std::sort(snapshot.begin(), snapshot.end(),
-              [](const auto& a, const auto& b) {
-                  auto groupOf = [](const std::string& n) {
-                      auto pos = n.find('/');
-                      return pos == std::string::npos ? std::string() : n.substr(0, pos);
-                  };
-                  const std::string ga = groupOf(a.Name);
-                  const std::string gb = groupOf(b.Name);
-                  const bool aTime = (ga == "Time");
-                  const bool bTime = (gb == "Time");
+              [](const Debug::MonitorInfo& a, const Debug::MonitorInfo& b) {
+                  const bool aTime = GroupOf(a.Name) == "Time";
+                  const bool bTime = GroupOf(b.Name) == "Time";
                   if (aTime != bTime)
                       return aTime;
                   return a.Name < b.Name;
               });
 
-    std::size_t sig = snapshot.size();
-    for (const auto& m : snapshot)
-        sig = sig * 131ull + std::hash<std::string>{}(m.Name);
-    if (sig == m_LastListSignature)
+    // The signature folds each name's length before its text, so two lists whose names join to one text differ.
+    std::uint64_t signature =
+        Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, static_cast<std::uint64_t>(snapshot.size()));
+    for (const auto& monitor : snapshot)
+        signature = Hashing::Fnv1a64(monitor.Name,
+                                     Hashing::Fnv1a64Value(signature, static_cast<std::uint64_t>(monitor.Name.size())));
+    if (signature == m_LastListSignature)
         return;
-    m_LastListSignature = sig;
+    m_LastListSignature = signature;
 
     m_ListContainer->RemoveAllChildren();
-    m_Rows.clear();
-    m_RowGroup.clear();
-    m_GroupHeaders.clear();
+    m_Rows.Clear();
 
     std::string currentGroup;
     bool firstGroup = true;
@@ -389,7 +384,7 @@ void MonitorsPanel::RebuildMonitorList()
         {
             currentGroup = group;
             const std::string groupKey = group.empty() ? std::string("Other") : group;
-            currentGroupCollapsed = m_CollapsedGroups.count(groupKey) != 0;
+            currentGroupCollapsed = m_CollapsedGroups.Contains(groupKey);
 
             auto header = std::make_unique<Label>();
             header->AddClass("monitors-group-header");
@@ -399,7 +394,6 @@ void MonitorsPanel::RebuildMonitorList()
                 header->AddClass("monitors-group-header-spaced");
             firstGroup = false;
 
-            Label* headerPtr = header.get();
             const std::string keyCopy = groupKey;
             header->RegisterEventHandler(kEventMouseDown, [this, keyCopy](UIEvent& e) {
                 if (e.Button != 0)
@@ -407,12 +401,9 @@ void MonitorsPanel::RebuildMonitorList()
                 ToggleGroupCollapsed(keyCopy);
                 e.Stop();
             });
-            m_GroupHeaders[groupKey] = headerPtr;
             m_ListContainer->AddChild(std::move(header));
         }
 
-        const std::string groupKey = group.empty() ? std::string("Other") : group;
-        m_RowGroup[info.Name] = groupKey;
         if (currentGroupCollapsed)
             continue;
 
@@ -422,7 +413,8 @@ void MonitorsPanel::RebuildMonitorList()
         auto check = std::make_unique<Checkbox>();
         check->AddClass("monitors-row-check");
         check->SetText(leaf.empty() ? info.Name : leaf);
-        check->SetChecked(m_Checked.count(info.Name) != 0);
+        check->GetLabel()->AddClass("monitors-row-label");
+        check->SetChecked(m_Checked.Contains(info.Name));
         const std::string nameCopy = info.Name;
         check->SetOnValueChanged([this, nameCopy](bool on) { ToggleMonitor(nameCopy, on); });
         Checkbox* checkPtr = check.get();
@@ -439,13 +431,13 @@ void MonitorsPanel::RebuildMonitorList()
         row->AddChild(std::move(value));
 
         m_ListContainer->AddChild(std::move(row));
-        m_Rows[info.Name] = RowWidgets{checkPtr, valuePtr, info.Type};
+        m_Rows.InsertOrAssign(info.Name, RowWidgets{checkPtr, valuePtr, info.Type});
     }
 
     // Make sure any pre-checked monitors have a chart strip.
     for (const auto& name : m_Checked)
     {
-        if (m_Charts.find(name) == m_Charts.end())
+        if (!m_Charts.Contains(name))
             AddChartFor(name);
     }
 }
@@ -474,10 +466,10 @@ void MonitorsPanel::RequestMonitorListRebuild()
 
 void MonitorsPanel::ToggleGroupCollapsed(const std::string& groupKey)
 {
-    if (m_CollapsedGroups.count(groupKey))
-        m_CollapsedGroups.erase(groupKey);
+    if (m_CollapsedGroups.Contains(groupKey))
+        m_CollapsedGroups.Erase(groupKey);
     else
-        m_CollapsedGroups.insert(groupKey);
+        m_CollapsedGroups.Insert(groupKey);
     RequestMonitorListRebuild();
 }
 
@@ -491,12 +483,12 @@ void MonitorsPanel::UpdateValues()
     auto resolveValue = [&](const std::string& name, Debug::MonitorType type, float& outValue) {
         if (m_Paused && m_CursorFrame >= 0)
         {
-            auto it = m_FrozenSeries.find(name);
-            if (it != m_FrozenSeries.end() && !it->second.empty())
+            const std::vector<float>* series = m_FrozenSeries.Find(name);
+            if (series && !series->empty())
             {
-                const std::size_t n = it->second.size();
-                const std::size_t idx = std::min(static_cast<std::size_t>(m_CursorFrame), n - 1);
-                outValue = it->second[idx];
+                const std::size_t sampleCount = series->size();
+                const std::size_t sampleIndex = std::min(static_cast<std::size_t>(m_CursorFrame), sampleCount - 1);
+                outValue = (*series)[sampleIndex];
                 return true;
             }
         }
@@ -530,8 +522,6 @@ void MonitorsPanel::UpdateValues()
         float v = 0.0f;
         if (!resolveValue(name, row.Type, v))
             continue;
-        // Row value labels have a fixed 80px width — paint-only update avoids
-        // a Yoga relayout pass for the entire panel each frame.
         row.Value->SetText(FormatValue(v, row.Type));
     }
 
@@ -603,7 +593,7 @@ void MonitorsPanel::AttachChartScrubHandlers(ChartView* chart)
 
 void MonitorsPanel::SnapshotSeriesForFreeze()
 {
-    m_FrozenSeries.clear();
+    m_FrozenSeries.Clear();
     auto& metrics = Debug::DebugMetrics::Get();
     // Freeze every monitor we have a chart strip for so scrubbing the cursor
     // updates the value labels even for monitors whose rows are unchecked.
@@ -611,7 +601,7 @@ void MonitorsPanel::SnapshotSeriesForFreeze()
     {
         std::vector<float> series;
         metrics.CopyHistory(name, series);
-        m_FrozenSeries[name] = std::move(series);
+        m_FrozenSeries.InsertOrAssign(name, std::move(series));
     }
 }
 
@@ -643,20 +633,20 @@ void MonitorsPanel::OnChartClicked(ChartView* chart, float localX, float chartWi
     }
     // Use the clicked chart's own series length to map localX → frame index.
     auto it = m_FrozenSeries.end();
-    for (auto sit = m_FrozenSeries.begin(); sit != m_FrozenSeries.end(); ++sit)
+    for (auto seriesIt = m_FrozenSeries.begin(); seriesIt != m_FrozenSeries.end(); ++seriesIt)
     {
-        auto ch = m_Charts.find(sit->first);
-        if (ch != m_Charts.end() && ch->second.Chart == chart)
+        const ChartWidgets* widgets = m_Charts.Find(seriesIt->first);
+        if (widgets && widgets->Chart == chart)
         {
-            it = sit;
+            it = seriesIt;
             break;
         }
     }
     if (it == m_FrozenSeries.end() || it->second.empty())
         return;
-    const std::size_t n = it->second.size();
+    const std::size_t sampleCount = it->second.size();
     const float t = Math::Clamp01(localX / chartWidth);
-    const int frame = static_cast<int>(t * static_cast<float>(n - 1) + 0.5f);
+    const int frame = static_cast<int>(t * static_cast<float>(sampleCount - 1) + 0.5f);
     m_CursorFrame = frame;
     ApplyCursorToCharts();
 }
@@ -666,7 +656,7 @@ void MonitorsPanel::ClearCursor()
     m_Paused = false;
     m_CursorFrame = -1;
     m_ScrubbingChart = nullptr;
-    m_FrozenSeries.clear();
+    m_FrozenSeries.Clear();
     for (auto& [name, widgets] : m_Charts)
     {
         if (widgets.Chart)
@@ -717,7 +707,7 @@ void MonitorsPanel::ToggleMonitor(const std::string& name, bool on)
     bool changed = false;
     if (on)
     {
-        if (m_Checked.insert(name).second)
+        if (m_Checked.Insert(name))
         {
             AddChartFor(name);
             changed = true;
@@ -725,7 +715,7 @@ void MonitorsPanel::ToggleMonitor(const std::string& name, bool on)
     }
     else
     {
-        if (m_Checked.erase(name) > 0)
+        if (m_Checked.Erase(name))
         {
             RemoveChartFor(name);
             changed = true;
@@ -738,7 +728,7 @@ void MonitorsPanel::ToggleMonitor(const std::string& name, bool on)
 
 void MonitorsPanel::AddChartFor(const std::string& name)
 {
-    if (!m_ChartsContainer || m_Charts.find(name) != m_Charts.end())
+    if (!m_ChartsContainer || m_Charts.Contains(name))
         return;
     if (std::find(m_ChartOrder.begin(), m_ChartOrder.end(), name) == m_ChartOrder.end())
         m_ChartOrder.push_back(name);
@@ -791,9 +781,8 @@ void MonitorsPanel::AddChartFor(const std::string& name)
     chart->SetProvider([this, nameCopy](std::vector<float>& out) {
         if (m_Paused)
         {
-            auto it = m_FrozenSeries.find(nameCopy);
-            if (it != m_FrozenSeries.end())
-                out = it->second;
+            if (const std::vector<float>* series = m_FrozenSeries.Find(nameCopy))
+                out = *series;
             else
                 out.clear();
             return;
@@ -814,7 +803,7 @@ void MonitorsPanel::AddChartFor(const std::string& name)
     if (!annotation.tooltip.empty())
         stripPtr->SetTooltip(std::string(annotation.tooltip));
     m_ChartsContainer->AddChild(std::move(strip));
-    m_Charts[name] = ChartWidgets{rowStartPtr, stripPtr, namePtr, valuePtr, chartPtr, monitorType};
+    m_Charts.InsertOrAssign(name, ChartWidgets{rowStartPtr, stripPtr, namePtr, valuePtr, chartPtr, monitorType});
     AttachChartDragHandlers(stripPtr, headerPtr, name);
     ReorderChartElements();
 
@@ -822,7 +811,7 @@ void MonitorsPanel::AddChartFor(const std::string& name)
     {
         std::vector<float> series;
         Debug::DebugMetrics::Get().CopyHistory(name, series);
-        m_FrozenSeries[name] = std::move(series);
+        m_FrozenSeries.InsertOrAssign(name, std::move(series));
         if (m_CursorFrame >= 0)
             chartPtr->SetCursorIndex(m_CursorFrame);
     }
@@ -830,26 +819,28 @@ void MonitorsPanel::AddChartFor(const std::string& name)
 
 void MonitorsPanel::RemoveChartFor(const std::string& name)
 {
-    auto it = m_Charts.find(name);
-    if (it == m_Charts.end())
+    const ChartWidgets* widgets = m_Charts.Find(name);
+    if (!widgets)
         return;
+    UIElement* rowStart = widgets->RowStart;
+    UIElement* strip = widgets->Strip;
     if (m_DragChartName == name || m_ChartDropTarget.Name == name)
         ClearChartDragState();
     auto orderIt = std::find(m_ChartOrder.begin(), m_ChartOrder.end(), name);
-    if (orderIt != m_ChartOrder.end() && m_ChartRowBreaks.count(name) != 0)
+    if (orderIt != m_ChartOrder.end() && m_ChartRowBreaks.Contains(name))
     {
         auto nextIt = std::next(orderIt);
         if (nextIt != m_ChartOrder.end())
-            m_ChartRowBreaks.insert(*nextIt);
+            m_ChartRowBreaks.Insert(*nextIt);
     }
-    if (m_ChartsContainer && it->second.RowStart)
-        m_ChartsContainer->RemoveChild(it->second.RowStart);
-    if (m_ChartsContainer && it->second.Strip)
-        m_ChartsContainer->RemoveChild(it->second.Strip);
-    m_Charts.erase(it);
+    if (m_ChartsContainer && rowStart)
+        m_ChartsContainer->RemoveChild(rowStart);
+    if (m_ChartsContainer && strip)
+        m_ChartsContainer->RemoveChild(strip);
+    m_Charts.Erase(name);
     m_ChartOrder.erase(std::remove(m_ChartOrder.begin(), m_ChartOrder.end(), name), m_ChartOrder.end());
-    m_ChartRowBreaks.erase(name);
-    m_FrozenSeries.erase(name);
+    m_ChartRowBreaks.Erase(name);
+    m_FrozenSeries.Erase(name);
     ReorderChartElements();
 }
 
@@ -919,11 +910,11 @@ MonitorsPanel::ChartDropTarget MonitorsPanel::HitTestChartDropTarget(float x, fl
 {
     for (const auto& name : m_ChartOrder)
     {
-        auto it = m_Charts.find(name);
-        if (it == m_Charts.end() || !it->second.Strip)
+        const ChartWidgets* widgets = m_Charts.Find(name);
+        if (!widgets || !widgets->Strip)
             continue;
 
-        const UIElement* strip = it->second.Strip;
+        const UIElement* strip = widgets->Strip;
         const float sx = strip->GetLayoutX();
         const float sy = strip->GetLayoutY();
         const float sw = strip->GetLayoutWidth();
@@ -985,11 +976,11 @@ MonitorsPanel::ChartDropTarget MonitorsPanel::HitTestChartDropTarget(float x, fl
             {
                 if (*it == ignoreName)
                     continue;
-                auto chartIt = m_Charts.find(*it);
-                if (chartIt == m_Charts.end() || !chartIt->second.Strip)
+                const ChartWidgets* widgets = m_Charts.Find(*it);
+                if (!widgets || !widgets->Strip)
                     continue;
 
-                const UIElement* strip = chartIt->second.Strip;
+                const UIElement* strip = widgets->Strip;
                 appendTop = strip->GetLayoutY() + strip->GetLayoutHeight() + kGap;
                 appendHeight = strip->GetLayoutHeight();
                 break;
@@ -1046,8 +1037,8 @@ bool MonitorsPanel::IsChartDropNoOp(const std::string& source, const ChartDropTa
     if (sourceIt == m_ChartOrder.end() || targetIt == m_ChartOrder.end())
         return false;
 
-    const bool targetStartsRow = m_ChartRowBreaks.count(target.Name) != 0;
-    const bool sourceStartsRow = m_ChartRowBreaks.count(source) != 0;
+    const bool targetStartsRow = m_ChartRowBreaks.Contains(target.Name);
+    const bool sourceStartsRow = m_ChartRowBreaks.Contains(source);
     if (target.Placement == ChartDropPlacement::After)
     {
         auto nextIt = std::next(targetIt);
@@ -1067,13 +1058,13 @@ void MonitorsPanel::SetChartDropTarget(const ChartDropTarget& target)
 
     if (!m_ChartDropTarget.Name.empty())
     {
-        auto oldIt = m_Charts.find(m_ChartDropTarget.Name);
-        if (oldIt != m_Charts.end() && oldIt->second.Strip)
+        const ChartWidgets* oldTarget = m_Charts.Find(m_ChartDropTarget.Name);
+        if (oldTarget && oldTarget->Strip)
         {
-            oldIt->second.Strip->RemoveClass("swap-target");
-            oldIt->second.Strip->RemoveClass("drop-before");
-            oldIt->second.Strip->RemoveClass("drop-after");
-            oldIt->second.Strip->RemoveClass("drop-new-row");
+            oldTarget->Strip->RemoveClass("swap-target");
+            oldTarget->Strip->RemoveClass("drop-before");
+            oldTarget->Strip->RemoveClass("drop-after");
+            oldTarget->Strip->RemoveClass("drop-new-row");
         }
     }
     if (m_ChartsContainer)
@@ -1082,16 +1073,16 @@ void MonitorsPanel::SetChartDropTarget(const ChartDropTarget& target)
     m_ChartDropTarget = target;
     if (!m_ChartDropTarget.Name.empty())
     {
-        auto newIt = m_Charts.find(m_ChartDropTarget.Name);
-        if (newIt != m_Charts.end() && newIt->second.Strip)
+        const ChartWidgets* newTarget = m_Charts.Find(m_ChartDropTarget.Name);
+        if (newTarget && newTarget->Strip)
         {
-            newIt->second.Strip->AddClass("swap-target");
+            newTarget->Strip->AddClass("swap-target");
             if (m_ChartDropTarget.Placement == ChartDropPlacement::Before)
-                newIt->second.Strip->AddClass("drop-before");
+                newTarget->Strip->AddClass("drop-before");
             else if (m_ChartDropTarget.Placement == ChartDropPlacement::After)
-                newIt->second.Strip->AddClass("drop-after");
+                newTarget->Strip->AddClass("drop-after");
             if (m_ChartDropTarget.NewRow)
-                newIt->second.Strip->AddClass("drop-new-row");
+                newTarget->Strip->AddClass("drop-new-row");
         }
     }
     else if (m_ChartDropTarget.Placement == ChartDropPlacement::Append && m_ChartsContainer)
@@ -1106,11 +1097,11 @@ void MonitorsPanel::ClearChartDragState()
 {
     if (!m_DragChartName.empty())
     {
-        auto dragIt = m_Charts.find(m_DragChartName);
-        if (dragIt != m_Charts.end() && dragIt->second.Strip)
+        const ChartWidgets* dragged = m_Charts.Find(m_DragChartName);
+        if (dragged && dragged->Strip)
         {
-            dragIt->second.Strip->RemoveClass("drag-source");
-            dragIt->second.Strip->RemoveClass("dragging");
+            dragged->Strip->RemoveClass("drag-source");
+            dragged->Strip->RemoveClass("dragging");
         }
     }
     SetChartDropTarget({});
@@ -1131,13 +1122,13 @@ void MonitorsPanel::ApplyChartDrop(const std::string& source, const ChartDropTar
     if (sourceIt == m_ChartOrder.end())
         return;
 
-    const bool sourceStartedRow = m_ChartRowBreaks.count(source) != 0;
+    const bool sourceStartedRow = m_ChartRowBreaks.Contains(source);
     if (sourceStartedRow)
     {
         auto nextIt = std::next(sourceIt);
         if (nextIt != m_ChartOrder.end())
-            m_ChartRowBreaks.insert(*nextIt);
-        m_ChartRowBreaks.erase(source);
+            m_ChartRowBreaks.Insert(*nextIt);
+        m_ChartRowBreaks.Erase(source);
     }
 
     m_ChartOrder.erase(sourceIt);
@@ -1162,28 +1153,28 @@ void MonitorsPanel::ApplyChartDrop(const std::string& source, const ChartDropTar
 
     if (target.NewRow)
     {
-        m_ChartRowBreaks.insert(source);
+        m_ChartRowBreaks.Insert(source);
         auto insertedIt = std::find(m_ChartOrder.begin(), m_ChartOrder.end(), source);
         if (insertedIt != m_ChartOrder.end())
         {
             auto nextIt = std::next(insertedIt);
             if (nextIt != m_ChartOrder.end())
-                m_ChartRowBreaks.insert(*nextIt);
+                m_ChartRowBreaks.Insert(*nextIt);
         }
     }
     else
     {
-        m_ChartRowBreaks.erase(source);
+        m_ChartRowBreaks.Erase(source);
         if (!target.Name.empty() &&
             target.Placement == ChartDropPlacement::Before &&
-            m_ChartRowBreaks.count(target.Name) != 0)
+            m_ChartRowBreaks.Contains(target.Name))
         {
-            m_ChartRowBreaks.erase(target.Name);
-            m_ChartRowBreaks.insert(source);
+            m_ChartRowBreaks.Erase(target.Name);
+            m_ChartRowBreaks.Insert(source);
         }
     }
 
-    if (m_Charts.find(source) == m_Charts.end())
+    if (!m_Charts.Contains(source))
         return;
 
     ReorderChartElements();
@@ -1201,62 +1192,62 @@ void MonitorsPanel::ApplyChartLayoutSnapshot(const ChartLayoutSnapshot& snapshot
 {
     m_SuppressChartLayoutUndo = true;
 
-    std::set<std::string> checked;
+    FlatSet<std::string> checked;
     for (const auto& name : snapshot.checked)
     {
-        if (m_Rows.find(name) != m_Rows.end() || m_Charts.find(name) != m_Charts.end())
-            checked.insert(name);
+        if (m_Rows.Contains(name) || m_Charts.Contains(name))
+            checked.Insert(name);
     }
 
     std::vector<std::string> toRemove;
     for (const auto& name : m_Checked)
     {
-        if (checked.count(name) == 0)
+        if (!checked.Contains(name))
             toRemove.push_back(name);
     }
     for (const auto& name : toRemove)
     {
-        m_Checked.erase(name);
-        if (auto rowIt = m_Rows.find(name); rowIt != m_Rows.end() && rowIt->second.Check)
-            rowIt->second.Check->SetValueWithoutNotify(false);
+        m_Checked.Erase(name);
+        if (const RowWidgets* row = m_Rows.Find(name); row && row->Check)
+            row->Check->SetValueWithoutNotify(false);
         RemoveChartFor(name);
     }
     for (const auto& name : checked)
     {
-        if (m_Checked.insert(name).second)
+        if (m_Checked.Insert(name))
         {
-            if (auto rowIt = m_Rows.find(name); rowIt != m_Rows.end() && rowIt->second.Check)
-                rowIt->second.Check->SetValueWithoutNotify(true);
+            if (const RowWidgets* row = m_Rows.Find(name); row && row->Check)
+                row->Check->SetValueWithoutNotify(true);
             AddChartFor(name);
         }
-        else if (auto rowIt = m_Rows.find(name); rowIt != m_Rows.end() && rowIt->second.Check)
+        else if (const RowWidgets* row = m_Rows.Find(name); row && row->Check)
         {
-            rowIt->second.Check->SetValueWithoutNotify(true);
+            row->Check->SetValueWithoutNotify(true);
         }
     }
 
     std::vector<std::string> order;
-    order.reserve(m_Charts.size());
-    std::set<std::string> seen;
+    order.reserve(m_Charts.Size());
+    FlatSet<std::string> seen;
     for (const auto& name : snapshot.order)
     {
-        if (m_Charts.find(name) == m_Charts.end() || seen.count(name) != 0)
+        if (!m_Charts.Contains(name) || seen.Contains(name))
             continue;
         order.push_back(name);
-        seen.insert(name);
+        seen.Insert(name);
     }
     for (const auto& [name, _] : m_Charts)
     {
-        if (seen.count(name) != 0)
+        if (seen.Contains(name))
             continue;
         order.push_back(name);
     }
 
-    std::set<std::string> rowBreaks;
+    FlatSet<std::string> rowBreaks;
     for (const auto& name : snapshot.rowBreaks)
     {
-        if (m_Charts.find(name) != m_Charts.end())
-            rowBreaks.insert(name);
+        if (m_Charts.Contains(name))
+            rowBreaks.Insert(name);
     }
 
     m_ChartOrder = std::move(order);
@@ -1271,8 +1262,8 @@ void MonitorsPanel::CommitChartLayoutUndo(const ChartLayoutSnapshot& before, con
     if (!m_Undo)
         return;
     if (before.order == after.order &&
-        before.rowBreaks == after.rowBreaks &&
-        before.checked == after.checked)
+        std::ranges::equal(before.rowBreaks, after.rowBreaks) &&
+        std::ranges::equal(before.checked, after.checked))
         return;
 
     auto token = m_LifetimeToken;
@@ -1292,27 +1283,27 @@ void MonitorsPanel::ReorderChartElements()
     if (!m_ChartsContainer)
         return;
 
-    std::unordered_map<UIElement*, std::size_t> orderByElement;
+    FlatMap<UIElement*, std::size_t> orderByElement;
     std::size_t visibleChartCount = 0;
     for (std::size_t i = 0; i < m_ChartOrder.size(); ++i)
     {
-        auto it = m_Charts.find(m_ChartOrder[i]);
-        if (it != m_Charts.end() && it->second.Strip)
+        const ChartWidgets* widgets = m_Charts.Find(m_ChartOrder[i]);
+        if (widgets && widgets->Strip)
         {
             ++visibleChartCount;
-            if (it->second.RowStart)
+            if (widgets->RowStart)
             {
-                orderByElement[it->second.RowStart] = i * 2;
-                if (i > 0 && m_ChartRowBreaks.count(m_ChartOrder[i]) != 0)
-                    it->second.RowStart->AddClass("active");
+                orderByElement.InsertOrAssign(widgets->RowStart, i * 2);
+                if (i > 0 && m_ChartRowBreaks.Contains(m_ChartOrder[i]))
+                    widgets->RowStart->AddClass("active");
                 else
-                    it->second.RowStart->RemoveClass("active");
+                    widgets->RowStart->RemoveClass("active");
             }
-            orderByElement[it->second.Strip] = i * 2 + 1;
-            if (m_ChartRowBreaks.count(m_ChartOrder[i]) != 0)
-                it->second.Strip->AddClass("row-break");
+            orderByElement.InsertOrAssign(widgets->Strip, i * 2 + 1);
+            if (m_ChartRowBreaks.Contains(m_ChartOrder[i]))
+                widgets->Strip->AddClass("row-break");
             else
-                it->second.Strip->RemoveClass("row-break");
+                widgets->Strip->RemoveClass("row-break");
         }
     }
 
@@ -1324,10 +1315,10 @@ void MonitorsPanel::ReorderChartElements()
     auto& children = m_ChartsContainer->GetMutableChildren();
     std::stable_sort(children.begin(), children.end(),
                      [&orderByElement](const std::unique_ptr<UIElement>& a, const std::unique_ptr<UIElement>& b) {
-                         const auto ai = orderByElement.find(a.get());
-                         const auto bi = orderByElement.find(b.get());
-                         const std::size_t av = ai == orderByElement.end() ? static_cast<std::size_t>(-1) : ai->second;
-                         const std::size_t bv = bi == orderByElement.end() ? static_cast<std::size_t>(-1) : bi->second;
+                         const std::size_t* ai = orderByElement.Find(a.get());
+                         const std::size_t* bi = orderByElement.Find(b.get());
+                         const std::size_t av = ai == nullptr ? static_cast<std::size_t>(-1) : *ai;
+                         const std::size_t bv = bi == nullptr ? static_cast<std::size_t>(-1) : *bi;
                          return av < bv;
                      });
     m_ChartsContainer->MarkDirty(UIElement::ChildrenDirty | UIElement::LayoutDirty | UIElement::VisualDirty);
@@ -1461,8 +1452,7 @@ void MonitorsPanel::ShowChartDropIndicator(const ChartDropTarget& target)
 
     if (!target.Name.empty())
     {
-        auto it = m_Charts.find(target.Name);
-        if (it != m_Charts.end())
+        if (const ChartWidgets* widgets = m_Charts.Find(target.Name))
         {
             bool fullStrip = false;
             if (!m_DragChartName.empty() && !target.NewRow)
@@ -1473,7 +1463,7 @@ void MonitorsPanel::ShowChartDropIndicator(const ChartDropTarget& target)
                             targetIt != m_ChartOrder.end() &&
                             (std::next(sourceIt) == targetIt || std::next(targetIt) == sourceIt);
             }
-            useStrip(it->second.Strip, target.Placement, target.NewRow, fullStrip);
+            useStrip(widgets->Strip, target.Placement, target.NewRow, fullStrip);
         }
     }
     else if (target.Placement == ChartDropPlacement::Append)
@@ -1481,10 +1471,10 @@ void MonitorsPanel::ShowChartDropIndicator(const ChartDropTarget& target)
         UIElement* fallback = nullptr;
         for (auto it = m_ChartOrder.rbegin(); it != m_ChartOrder.rend(); ++it)
         {
-            auto chartIt = m_Charts.find(*it);
-            if (chartIt == m_Charts.end())
+            const ChartWidgets* widgets = m_Charts.Find(*it);
+            if (!widgets)
                 continue;
-            fallback = chartIt->second.Strip;
+            fallback = widgets->Strip;
             if (*it != m_DragChartName)
                 break;
         }
@@ -1590,8 +1580,7 @@ void MonitorsPanel::Update()
 
     UpdateValues();
 
-    // Charts no longer ride on SetText invalidation (SetText infers
-    // content-only impact for fixed-size labels). Repaint every other
+    // Chart lines do not repaint through SetText. Repaint every other
     // frame (~30Hz) so the line animates without per-frame primitive churn.
     if (!m_Paused && (m_FrameCounter & 1) == 0)
     {

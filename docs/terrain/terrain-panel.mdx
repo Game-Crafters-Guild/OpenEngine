@@ -1,0 +1,60 @@
+---
+title: The Terrain panel
+description: See every modifier that changes a terrain, in the order the terrain applies them, and switch each one on or off.
+---
+
+The Terrain panel lists the modifiers that change one terrain. The list is in the order the terrain applies them, as layers: the bottom row is applied first, and the top row is applied last, so it is on top of the rows under it. A line under the title says so: "Applied bottom to top".
+
+![The Terrain panel with eight rows of the terrain Valley: a painted sculpt and a painted material on top, a spline area that the terrain skips with a warning mark, a rectangle switched off, a circle, a spline road, a Global material, and the Base at the bottom](img/terrain-panel-stack.png)
+
+*The Terrain panel. The painted sculpt on top is applied last. The row marked Base at the bottom is the base of the terrain. The dim row Pond is switched off. The dim row Lake Shore is skipped, so it shows a warning mark and Skipped in place of its shape. Its only effect is switched off, so its Effects column reads Effects Off.*
+
+To open the panel, choose **Window > Terrain**. The Default layout does not hold the panel; it opens in the column of the Hierarchy.
+
+## Which terrain the panel shows
+
+The panel shows the terrain that you select in the Hierarchy or in the Scene View. When you select something that is not a terrain, the panel keeps the terrain it shows.
+
+When the scene has more than one terrain, the header holds a terrain picker. Use it to show the modifiers of another terrain.
+
+## What a row shows
+
+| Column | What it shows |
+|---|---|
+| Switch | The dot at the left. A filled dot is on, a ring is off. |
+| Name | The name of the entity that holds the modifier. |
+| Shape | An icon and a word for where the modifier changes the terrain, with the name the Inspector gives it: **Rectangle**, **Circle**, **Spline Path**, **Spline Area**, or **Global**. An area that you paint with the Terrain Brush, stroke by stroke, reads **Painted** and has a brush icon. The base of the terrain reads **Base**. A row that the terrain skips shows a warning mark and **Skipped** in place of its shape. |
+| Effects | The name of the effect that is switched on, or the number of effects that are on when there are more. An effect that is switched off is not in the column. Hold the pointer on it to see every effect that is on, in the order the modifier applies them. A modifier whose effects are all switched off reads **Effects Off**. A modifier that has no effects yet reads **No Effect**. A **Painted** row reads **Sculpt**, **Paint**, or **Color**. |
+
+Hold the pointer on a row to see its shape and what the shape does: a **Global** modifier covers the whole terrain.
+
+A row that has no effect now is dim: its name, its shape and its effects are faded. The switch keeps its own look: a ring when it is off. Its switch is off, its entity is off in the Hierarchy, or the terrain skips it: its spline is off, it has no effect that is switched on, a **Global** modifier has only a **Stamp**, or its **Generated** noise is not the base. A row that the terrain skips shows a yellow warning mark and reads **Skipped** in its Shape column. The mark is not faded, so it stands out from a row that is switched off. Hold the pointer on the row to see its shape and why the terrain skips it. A dim row stays in its place, and you can select it.
+
+When the panel is narrow, the rows hide whole columns: first the Effects column, then the word of the shape. The icon of the shape and the name stay. A row that the terrain skips keeps its warning mark at every width. When the word is hidden too, hold the pointer on the dim row to see that the terrain skips it, and why.
+
+## Which modifiers a terrain lists
+
+- A **Global** modifier appears under every terrain of the scene except a planet.
+- A **Rectangle**, **Circle**, **Spline Path**, **Spline Area**, or **Painted** modifier appears under each terrain that its shape touches. The falloff is part of the shape.
+- A planet lists the **Circle** and **Rectangle** modifiers that have a **Flatten**, a **Noise**, or a **Stamp** effect, and the **Sculpt** rows. Only those effects apply on a planet, and an effect whose **Blend** is **Average** does not. A planet does not apply a **Spline Path**, a **Spline Area**, a **Global** modifier, or **Paint** and **Color** rows.
+- A modifier that is switched off keeps its row. When you switch it on again, it applies at the same place in the list.
+- A modifier whose **Weight** is 0 keeps a normal row, but it does not change the terrain.
+- The **Generated** noise of a terrain whose **Base** is **Flat** is the base of the terrain. Its row reads **Base** in the Shape column and is at the bottom, because the terrain applies it first. When you switch the base's modifier off, the terrain takes as its base the **Global** modifier with a **Generated** noise that is on, a **Weight** above 0 and the highest **Priority**, and that row reads **Base**. When its modifier has other effects, they have a row of their own at the place of the modifier's **Priority**.
+
+The order comes from the **Priority** of each modifier. A higher Priority is applied later. When two modifiers have the same Priority, the order follows the identity that the scene gives each entity. The order stays the same each time you open the scene.
+
+A **Color** effect and a **Color** row of brush strokes change only the color of the ground. Their place in the list counts only against the other color rows.
+
+## Switch a modifier on or off
+
+Click the dot of a row. The terrain is made again without the modifier, and the modifier keeps all its settings. **Edit > Undo** puts the switch back.
+
+The switch of a **Global** modifier, the **Base** row included, acts on every terrain that the modifier reaches, not only on the terrain the panel shows.
+
+## Select a modifier
+
+Click a row. The editor selects the entity of the modifier, and the Inspector shows its components. Double-click a row to also frame the modifier in the Scene View.
+
+## When the list is empty
+
+When the scene has no terrain, the panel tells you how to add one. When no modifier reaches the terrain, the panel tells you how to add the first modifier: select an entity, and choose **Add Component > Terrain: Flatten Area**.

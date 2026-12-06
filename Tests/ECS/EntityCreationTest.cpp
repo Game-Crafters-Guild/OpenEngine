@@ -310,12 +310,12 @@ TEST_F(EntityCreationTest, FreeIndexRecyclingIsLifo) {
     EntityHandle r2 = world->CreateEntity();
 
     // LIFO: c's index first, then b's, then a's — each with a bumped version.
-    EXPECT_EQ(r0.index, c.index);
-    EXPECT_EQ(r1.index, b.index);
-    EXPECT_EQ(r2.index, a.index);
-    EXPECT_EQ(r0.version, c.version + 1);
-    EXPECT_EQ(r1.version, b.version + 1);
-    EXPECT_EQ(r2.version, a.version + 1);
+    EXPECT_EQ(r0.Index, c.Index);
+    EXPECT_EQ(r1.Index, b.Index);
+    EXPECT_EQ(r2.Index, a.Index);
+    EXPECT_EQ(r0.Version, c.Version + 1);
+    EXPECT_EQ(r1.Version, b.Version + 1);
+    EXPECT_EQ(r2.Version, a.Version + 1);
 
     // Old handles must not resolve to the recycled entities.
     EXPECT_FALSE(world->IsValid(a));

@@ -15,11 +15,14 @@
 
 #include "Engine/Rendering/IEnvironmentSource.h" // complete type for the feature's unique_ptr member
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
+#include "Mathematics/Vector3.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFrameCounter.h"
+#include "Rendering/Sky/SkyIrradianceTable.h"
 #include "TestDeviceHelper.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <vector>
@@ -193,4 +196,82 @@ TEST(IblEnvDataRingDomain, OnlyTheUnwrappedCounterReachesEveryElement)
         EXPECT_EQ(unwrapped.size(), (pacing > 1 ? ringDepth : 1u))
             << "pacing " << pacing << ": the unwrapped counter must rotate the whole ring";
     }
+}
+
+// The block carries the sky bake eye's up at iblUp (env_data_ubo.glsl, byte 240), under which the plain reads darken.
+TEST_F(IblEnvDataRingTest, TheBlockCarriesTheSkyBakeEyesUp)
+{
+    constexpr size_t kIblUpByte = 240; // offsetof(EnvDataGpu, iblUp), static_asserted in ImageBasedLightingFeature.cpp
+    const GameEngine::Mathematics::Vector3 up(0.6f, 0.0f, 0.8f);
+    m_Feature->SetSkyBakeEye(up, 0.0f);
+    m_Device->BeginFrame();
+    const BufferHandle bound = m_Feature->UploadEnvData(m_Device.get());
+    m_Device->Present();
+    ASSERT_TRUE(bound.IsValid());
+    const auto* mapped = static_cast<const uint8_t*>(m_Device->MapBuffer(bound));
+    ASSERT_NE(mapped, nullptr) << "EnvData is host-visible and persistently mapped";
+    float written[3] = {};
+    std::memcpy(written, mapped + kIblUpByte, sizeof(written));
+    m_Device->UnmapBuffer(bound);
+    EXPECT_TRUE(written[0] == up.x && written[1] == up.y && written[2] == up.z) << "the block holds another up";
+}
+
+namespace
+{
+// A sky source whose environment block holds a spherical planet's sky light, with no bake.
+class SphereSkyLight final : public GameEngine::Engine::Renderer::IEnvironmentSource
+{
+  public:
+    explicit SphereSkyLight(const GameEngine::Engine::Renderer::EnvironmentSkyLightScale& scale) : m_Scale(scale) {}
+    const char* Name() const override { return "SphereSkyLight"; }
+    GameEngine::Engine::Renderer::EnvironmentSourceIdentity Identity() const override
+    {
+        return {GameEngine::Engine::Renderer::EnvironmentSourceKind::Sky};
+    }
+    uint64_t InputDigest() const override { return 1u; }
+    bool HasActiveContent() const override { return true; }
+    GameEngine::Engine::Renderer::EnvironmentSkyLightScale SkyLightScale() const override { return m_Scale; }
+    void ScheduleBake(const GameEngine::Engine::Renderer::EnvironmentBakeContext&) override {}
+
+  private:
+    GameEngine::Engine::Renderer::EnvironmentSkyLightScale m_Scale;
+};
+} // namespace
+
+// On a sphere the block's column (env_data_ubo.glsl, byte 320) holds the table at the bake eye's sun cosine, with
+// the sun 1 degree over the eye's horizon: a point at the bake eye divides its term by the same term.
+TEST_F(IblEnvDataRingTest, ASpheresBlockHoldsTheTableAtTheBakeEyesSunCosine)
+{
+    using namespace GameEngine::Rendering;
+    constexpr size_t kColumnByte = 320; // offsetof(EnvDataGpu, skyLightColumn), static_asserted in ImageBasedLightingFeature.cpp
+    GameEngine::Engine::Renderer::EnvironmentSkyLightScale scale{};
+    scale.PlanetRadius = 600000.0f;
+    scale.AtmosphereThickness = 100000.0f;
+    scale.SunDirectionWS = GameEngine::Mathematics::Vector3(0.017452f, -0.999848f, 0.0f);
+    scale.CubeFloorLuminance = 1.0e-4f;
+    for (uint32_t cell = 0; cell < kSkyIrradianceTableCells; ++cell)
+    {
+        const float value = static_cast<float>(cell + 1u) * 1.0e-3f;
+        scale.Irradiance[cell] = GameEngine::ColorLinear(value, 2.0f * value, 3.0f * value);
+    }
+    m_Feature->SetEnvironmentSource(std::make_unique<SphereSkyLight>(scale));
+    const GameEngine::Mathematics::Vector3 up(1.0f, 0.0f, 0.0f);
+    m_Feature->SetSkyBakeEye(up, 1088.0f);
+    m_Device->BeginFrame();
+    const BufferHandle bound = m_Feature->UploadEnvData(m_Device.get());
+    m_Device->Present();
+    ASSERT_TRUE(bound.IsValid());
+    const auto* mapped = static_cast<const uint8_t*>(m_Device->MapBuffer(bound));
+    ASSERT_NE(mapped, nullptr) << "EnvData is host-visible and persistently mapped";
+    float written[kSkyIrradianceTableHeights][4] = {};
+    std::memcpy(written, mapped + kColumnByte, sizeof(written));
+    m_Device->UnmapBuffer(bound);
+    const SkyIrradianceColumn expected =
+        SkyIrradianceColumnAt(scale.Irradiance, GameEngine::Mathematics::Vector3::Dot(up, scale.SunDirectionWS));
+    for (uint32_t row = 0; row < kSkyIrradianceTableHeights; ++row)
+        EXPECT_TRUE(written[row][0] == expected[row].r && written[row][1] == expected[row].g &&
+                    written[row][2] == expected[row].b)
+            << "row " << row << " holds " << written[row][0] << ", " << written[row][1] << ", " << written[row][2]
+            << "; the table at the bake eye's sun cosine is " << expected[row].r << ", " << expected[row].g << ", "
+            << expected[row].b;
 }

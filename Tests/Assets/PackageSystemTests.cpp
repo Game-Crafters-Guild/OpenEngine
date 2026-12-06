@@ -20,9 +20,13 @@
 #include "Engine/Rendering/PackageShaderDirs.h"
 #include "Logger/LogSink.h"
 #include "Logger/Logger.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "NativeScripting/EngineBuildIdentity.h"
+#include "NativeScripting/NativeBuildConfig.h"
 #include "TestEnvVar.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -30,10 +34,13 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -161,6 +168,20 @@ bool RangeMatches(const std::string& range, const std::string& version)
     return r.Matches(V(version));
 }
 
+// The value of the variable `name` as UTF-8, or nullopt when it is unset. Read wide on Windows.
+std::optional<std::string> EnvironmentValueUtf8(const char* name)
+{
+#if defined(_WIN32)
+    const std::wstring wideName(name, name + std::strlen(name));
+    const wchar_t* value = _wgetenv(wideName.c_str());
+#else
+    const char* value = std::getenv(name);
+#endif
+    if (!value)
+        return std::nullopt;
+    return PathToUtf8(fs::path(value));
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -193,6 +214,7 @@ TEST(PackageVersionRanges, OperatorsMatchNpmSemantics)
     // >=
     EXPECT_TRUE(RangeMatches(">=1.2.0", "2.0.0"));
     EXPECT_FALSE(RangeMatches(">=1.2.0", "1.1.9"));
+    EXPECT_TRUE(RangeMatches(" >= 1.2.0 ", "2.0.0")) << "white space around the operator and the version is trimmed";
 
     // any
     EXPECT_TRUE(RangeMatches("*", "0.0.1"));
@@ -203,6 +225,7 @@ TEST(PackageVersionRanges, OperatorsMatchNpmSemantics)
     PackageVersionRange r;
     EXPECT_FALSE(PackageVersionRange::TryParse("abc", r));
     EXPECT_FALSE(PackageVersionRange::TryParse("1.2.3.4", r));
+    EXPECT_FALSE(PackageVersionRange::TryParse("10000000000.0.0", r)) << "a part past the range of int is refused";
 }
 
 // ---------------------------------------------------------------------------
@@ -362,6 +385,36 @@ TEST(PackageManifestParse, MalformedManifestsProducePreciseErrors)
     EXPECT_NE(error.find("'assets'"), std::string::npos);
 }
 
+// "publicInclude" is a list of folders inside the package. An absent key and an empty list differ:
+// the first keeps the default folder, the second makes every header private.
+TEST(PackageManifestParse, PublicIncludeIsAListOfPackageFolders)
+{
+    PackageManifest manifest;
+    std::string error;
+    ASSERT_TRUE(TryParsePackageManifest(PackageJson("sim-core", "1.0.0"), "mem://package.json", manifest, error))
+        << error;
+    EXPECT_FALSE(manifest.PublicInclude.has_value());
+
+    ASSERT_TRUE(TryParsePackageManifest(R"({"name":"sim-core","version":"1.0.0","publicInclude":[]})",
+                                        "mem://package.json", manifest, error))
+        << error;
+    ASSERT_TRUE(manifest.PublicInclude.has_value());
+    EXPECT_TRUE(manifest.PublicInclude->empty());
+
+    ASSERT_TRUE(TryParsePackageManifest(
+        R"({"name":"sim-core","version":"1.0.0","publicInclude":["Native/Include","Editor/Include"]})",
+        "mem://package.json", manifest, error))
+        << error;
+    EXPECT_EQ(manifest.PublicInclude, (std::vector<std::string>{"Native/Include", "Editor/Include"}));
+
+    EXPECT_FALSE(TryParsePackageManifest(R"({"name":"sim-core","version":"1.0.0","publicInclude":["../Shared"]})",
+                                         "mem://package.json", manifest, error));
+    EXPECT_NE(error.find("'publicInclude'"), std::string::npos) << error;
+    EXPECT_FALSE(TryParsePackageManifest(R"({"name":"sim-core","version":"1.0.0","publicInclude":"Native"})",
+                                         "mem://package.json", manifest, error));
+    EXPECT_NE(error.find("'publicInclude'"), std::string::npos) << error;
+}
+
 TEST(PackageManifestParse, NameValidationAndAliasSanitization)
 {
     EXPECT_TRUE(IsValidPackageName("ocean-pack"));
@@ -394,6 +447,54 @@ TEST(ProjectPackagesManifestLoad, MissingFileIsQuietEmpty)
     EXPECT_TRUE(manifest.Disabled.empty());
 }
 
+// A test writes into the directory it gets at once, with no create of its own.
+TEST(TestTempRoot, MakeUniqueTempDirectoryCreatesTheDirectory)
+{
+    const fs::path directory = TestUtils::MakeUniqueTempDirectory("ge_tmproot_created");
+    EXPECT_TRUE(fs::is_directory(directory)) << directory.string();
+
+    std::error_code error;
+    fs::remove_all(directory, error);
+}
+
+// A failed create stops the test at the helper with the path: here the parent is a file.
+TEST(TestTempRoot, MakeUniqueTempDirectoryThrowsWhenTheCreateFails)
+{
+    const TestUtils::ScopedTempDir scratch(TestUtils::MakeUniqueTempDirectory("ge_tmproot_fails"));
+    const fs::path blocker = scratch.Path() / "blocker";
+    WriteTextFile(blocker, "a file, not a directory");
+    const std::string prefix = (scratch.Path().filename() / "blocker" / "leaf").generic_string();
+    try
+    {
+        TestUtils::MakeUniqueTempDirectory(prefix);
+        FAIL() << "no throw for a directory under the file " << blocker.string();
+    }
+    catch (const fs::filesystem_error& failure)
+    {
+        EXPECT_EQ(failure.path1().parent_path(), blocker) << failure.what();
+    }
+}
+
+// Each guard gives back the state it found: a value outside the active code page comes back
+// unchanged, and a variable that was not set is removed again.
+TEST(TestEnvVar, ScopedEnvVarRestoresTheFormerStateOnEveryExit)
+{
+    constexpr const char* kName = "GE_TEST_SCOPED_ENV_VAR";
+    ASSERT_FALSE(EnvironmentValueUtf8(kName)) << kName << " is set before the test";
+    // U+00E9 and U+65E5 in UTF-8: code page 1252 has no character for U+65E5.
+    const std::string outsideAscii = "caf\xC3\xA9-\xE6\x97\xA5";
+    {
+        const Testing::ScopedEnvVar outer(kName, outsideAscii);
+        EXPECT_EQ(EnvironmentValueUtf8(kName), outsideAscii);
+        {
+            const Testing::ScopedEnvVar inner(kName, "inner");
+            EXPECT_EQ(EnvironmentValueUtf8(kName), "inner");
+        }
+        EXPECT_EQ(EnvironmentValueUtf8(kName), outsideAscii);
+    }
+    EXPECT_FALSE(EnvironmentValueUtf8(kName));
+}
+
 // Guards the precondition the package tests below depend on: the temp root
 // is already canonical, so expectations built from it and the paths the
 // engine hands back are one spelling (macOS: /var/folders/… is a symlink to
@@ -401,7 +502,6 @@ TEST(ProjectPackagesManifestLoad, MissingFileIsQuietEmpty)
 TEST(TestTempRoot, IsCanonicalSoEngineResolvedPathsCompareEqual)
 {
     const fs::path tmp = TestUtils::MakeUniqueTempDirectory("ge_tmproot_canonical");
-    ASSERT_TRUE(fs::create_directories(tmp));
 
     std::error_code ec;
     const fs::path canonical = fs::canonical(tmp, ec);
@@ -1871,6 +1971,200 @@ TEST(PackageCodeModules, CollectAllPackageDefinesUnionsEnabledPackages)
     EXPECT_EQ(defines[1], "GE_PACKAGE_OCEAN_PACK");
 }
 
+namespace
+{
+// The folders `dependency` puts on its dependent's include path, compare-normalized.
+std::vector<std::string> IncludeDirsOf(const NativeScripting::NativeModuleDependency& dependency)
+{
+    std::vector<std::string> dirs;
+    for (const fs::path& dir : dependency.IncludeDirs)
+        dirs.push_back(NormalizeForCompare(dir));
+    return dirs;
+}
+
+std::vector<std::string> ModuleNamesOf(const std::vector<NativeScripting::NativeModuleDependency>& dependencies)
+{
+    std::vector<std::string> names;
+    for (const NativeScripting::NativeModuleDependency& dependency : dependencies)
+        names.push_back(dependency.ModuleName);
+    return names;
+}
+} // namespace
+
+// A package's C++ module includes the runtime modules of its whole dependency closure, dependencies
+// first, each through its public folders: the default Include folder, or the "publicInclude" list.
+// Every header under the dependency's root is a source of the dependent.
+TEST(PackageCodeModules, ANativeModuleIncludesTheRuntimeModulesOfItsDependencyClosure)
+{
+    using ML = PackageModuleRecord::ModuleLang;
+
+    const TestUtils::ScopedTempDir tmp(TestUtils::MakeUniqueTempDirectory("ge_pkg_native_closure"));
+    const fs::path base = tmp.Path() / "base";
+    const fs::path mid = tmp.Path() / "mid";
+    PackageResolution resolution;
+    resolution.MountOrder.push_back(MakeResolvedPackage("base", base, {{ML::Cpp, "Native/"}}));
+    WriteTextFile(base / "Native" / "Include" / "Base" / "Base.h", "#pragma once\n");
+    resolution.MountOrder.push_back(MakeResolvedPackage("other", tmp.Path() / "other", {{ML::Cpp, "Native/"}}));
+    resolution.MountOrder.push_back(MakeResolvedPackage("mid", mid, {{ML::Cpp, "Native/"}}, {"base"}));
+    resolution.MountOrder.back().Manifest.PublicInclude = std::vector<std::string>{"Native/Api/"};
+    resolution.MountOrder.push_back(MakeResolvedPackage("top", tmp.Path() / "top", {{ML::Cpp, "Native/"}}, {"mid"}));
+
+    const std::vector<PackageCodeModule> modules = CollectPackageCodeModules(resolution, /*editorContext=*/true);
+    const PackageCodeModule* top = FindModule(modules, "Top");
+    ASSERT_NE(top, nullptr);
+    EXPECT_TRUE(top->PublicIncludeDirs.empty()) << "no Include folder and no key: no public headers";
+    const std::vector<NativeScripting::NativeModuleDependency> topDependencies = NativeDependenciesOf(*top, modules);
+    ASSERT_EQ(ModuleNamesOf(topDependencies), (std::vector<std::string>{"Base", "Mid"}));
+    EXPECT_EQ(IncludeDirsOf(topDependencies[0]), std::vector<std::string>{NormalizeForCompare(base / "Native" / "Include")});
+    EXPECT_EQ(IncludeDirsOf(topDependencies[1]), std::vector<std::string>{NormalizeForCompare(mid / "Native" / "Api")});
+    EXPECT_EQ(NormalizeForCompare(topDependencies[0].SourceDir), NormalizeForCompare(base / "Native"));
+    EXPECT_EQ(NormalizeForCompare(topDependencies[0].PackageRootDir), NormalizeForCompare(base));
+    EXPECT_EQ(topDependencies[0].PackageName, "base");
+
+    const PackageCodeModule* baseModule = FindModule(modules, "Base");
+    ASSERT_NE(baseModule, nullptr);
+    EXPECT_TRUE(baseModule->NativeDependencyModules.empty());
+    ASSERT_EQ(baseModule->PublicIncludeDirs.size(), 1u) << "a module's own code gets its public folders too";
+    EXPECT_EQ(NormalizeForCompare(baseModule->PublicIncludeDirs[0]), NormalizeForCompare(base / "Native" / "Include"));
+}
+
+// An editor half includes the whole root of its own runtime half, and the runtime and editor halves
+// of its dependencies by their public folders. A listed folder with an Editor segment is of the
+// editor half: a runtime dependent never gets it.
+TEST(PackageCodeModules, AnEditorHalfIncludesItsRuntimeHalfAndTheEditorHalvesOfItsDependencies)
+{
+    using ML = PackageModuleRecord::ModuleLang;
+
+    const TestUtils::ScopedTempDir tmp(TestUtils::MakeUniqueTempDirectory("ge_pkg_native_editor"));
+    const fs::path base = tmp.Path() / "base";
+    const fs::path tools = tmp.Path() / "tools";
+    PackageResolution resolution;
+    resolution.MountOrder.push_back(MakeResolvedPackage("base", base, {{ML::Cpp, "Native/"}, {ML::Cpp, "Editor/"}}));
+    resolution.MountOrder.back().Manifest.PublicInclude = std::vector<std::string>{"Native/Include", "Editor/Include"};
+    resolution.MountOrder.push_back(
+        MakeResolvedPackage("tools", tools, {{ML::Cpp, "Native/"}, {ML::Cpp, "Editor/"}}, {"base"}));
+    WriteTextFile(tools / "Native" / "Include" / "Tools" / "Tools.h", "#pragma once\n");
+
+    const std::vector<PackageCodeModule> modules = CollectPackageCodeModules(resolution, /*editorContext=*/true);
+    const PackageCodeModule* toolsEditor = FindModule(modules, "Tools.Editor");
+    ASSERT_NE(toolsEditor, nullptr);
+    const std::vector<NativeScripting::NativeModuleDependency> editorDependencies =
+        NativeDependenciesOf(*toolsEditor, modules);
+    ASSERT_EQ(ModuleNamesOf(editorDependencies), (std::vector<std::string>{"Base", "Base.Editor", "Tools"}));
+    EXPECT_EQ(IncludeDirsOf(editorDependencies[0]),
+              std::vector<std::string>{NormalizeForCompare(base / "Native" / "Include")});
+    EXPECT_EQ(IncludeDirsOf(editorDependencies[1]),
+              std::vector<std::string>{NormalizeForCompare(base / "Editor" / "Include")});
+    EXPECT_EQ(IncludeDirsOf(editorDependencies[2]),
+              (std::vector<std::string>{NormalizeForCompare(tools / "Native" / "Include"),
+                                        NormalizeForCompare(tools / "Native")}))
+        << "the editor half sees every header of its own runtime half";
+
+    const PackageCodeModule* toolsRuntime = FindModule(modules, "Tools");
+    ASSERT_NE(toolsRuntime, nullptr);
+    const std::vector<NativeScripting::NativeModuleDependency> runtimeDependencies =
+        NativeDependenciesOf(*toolsRuntime, modules);
+    ASSERT_EQ(ModuleNamesOf(runtimeDependencies), std::vector<std::string>{"Base"});
+    EXPECT_EQ(IncludeDirsOf(runtimeDependencies[0]),
+              std::vector<std::string>{NormalizeForCompare(base / "Native" / "Include")});
+}
+
+// A listed public folder must be the module's folder or inside it: the digest and the watcher of a
+// dependent cover that folder only. A folder outside it is not used, and one Error names it and the fix.
+TEST(PackageCodeModules, APublicFolderOutsideTheModuleFolderIsRefusedWithTheFix)
+{
+    using ML = PackageModuleRecord::ModuleLang;
+
+    const TestUtils::ScopedTempDir tmp(TestUtils::MakeUniqueTempDirectory("ge_pkg_native_outside"));
+    const fs::path base = tmp.Path() / "base";
+    PackageResolution resolution;
+    resolution.MountOrder.push_back(MakeResolvedPackage("base", base, {{ML::Cpp, "Native/"}}));
+    resolution.MountOrder.back().Manifest.PublicInclude = std::vector<std::string>{"Native/Api", "Native", "Shared"};
+
+    std::vector<std::string> logLines;
+    Logger::Log::RedirectToSharedState(GameEngine::GetEngineLoggerState());
+    Logger::Log::Initialize({});
+    Logger::Log::AddSink(std::make_unique<CapturingLogSink>(&logLines));
+    const std::vector<PackageCodeModule> modules = CollectPackageCodeModules(resolution, /*editorContext=*/true);
+    Logger::Log::Flush();
+    const auto refusals = std::count_if(logLines.begin(), logLines.end(), [](const std::string& line) {
+        return line.find("public include folder 'Shared' is not inside the folder of its C++ module, 'Native'") !=
+                   std::string::npos &&
+               line.find("Move the folder into 'Native', or remove it from \"publicInclude\"") != std::string::npos;
+    });
+    Logger::Log::ClearSinks();
+
+    const PackageCodeModule* module = FindModule(modules, "Base");
+    ASSERT_NE(module, nullptr);
+    std::vector<std::string> dirs;
+    for (const fs::path& dir : module->PublicIncludeDirs)
+        dirs.push_back(NormalizeForCompare(dir));
+    EXPECT_EQ(dirs, (std::vector<std::string>{NormalizeForCompare(base / "Native" / "Api"),
+                                              NormalizeForCompare(base / "Native")}));
+    EXPECT_EQ(refusals, 1) << "the refusal names the folder, the module folder and the fix";
+}
+
+// A listed folder is inside the module folder by the letter case rule of the platform's default volume. Where that
+// volume ignores case (Windows and macOS), a folder spelled in another case is used, with the module folder's spelling.
+TEST(PackageCodeModules, APublicFolderFollowsTheCaseRuleOfThePlatformsDefaultVolume)
+{
+    using ML = PackageModuleRecord::ModuleLang;
+
+    const TestUtils::ScopedTempDir tmp(TestUtils::MakeUniqueTempDirectory("ge_pkg_native_case"));
+    const fs::path base = tmp.Path() / "base";
+    PackageResolution resolution;
+    resolution.MountOrder.push_back(MakeResolvedPackage("base", base, {{ML::Cpp, "Native/"}}));
+    resolution.MountOrder.back().Manifest.PublicInclude = std::vector<std::string>{"native/Api"};
+
+    const std::vector<PackageCodeModule> modules = CollectPackageCodeModules(resolution, /*editorContext=*/true);
+    const PackageCodeModule* module = FindModule(modules, "Base");
+    ASSERT_NE(module, nullptr);
+    if (GameEngine::kDefaultVolumeLetterCase == GameEngine::PathLetterCase::Kept)
+    {
+        EXPECT_TRUE(module->PublicIncludeDirs.empty()) << "a case-sensitive file system has no folder 'native'";
+        return;
+    }
+    ASSERT_EQ(module->PublicIncludeDirs.size(), 1u) << "the folder is the module's Native folder";
+    EXPECT_EQ(module->PublicIncludeDirs[0].generic_string(), (module->RootDir / "Api").generic_string())
+        << "the module folder's spelling is kept, so a header under it compares inside the folder";
+}
+
+// The project's module includes the runtime C++ module of every enabled package that has public
+// headers, with no declaration: an editor half, a module that ships binaries only, a C# module and
+// a module with an empty "publicInclude" give it nothing, and the last gives a dependent package nothing.
+TEST(PackageCodeModules, TheProjectModuleIncludesEveryEnabledRuntimeNativeModule)
+{
+    using MK = PackageModuleRecord::ModuleKind;
+    using ML = PackageModuleRecord::ModuleLang;
+
+    const TestUtils::ScopedTempDir tmp(TestUtils::MakeUniqueTempDirectory("ge_pkg_native_project"));
+    const fs::path ocean = tmp.Path() / "ocean";
+    PackageResolution resolution;
+    resolution.MountOrder.push_back(MakeResolvedPackage("ocean", ocean, {{ML::Cpp, "Native/"}, {ML::Cpp, "Editor/"}}));
+    WriteTextFile(ocean / "Native" / "Include" / "Ocean" / "Wave.h", "#pragma once\n");
+    resolution.MountOrder.push_back(MakeResolvedPackage("sealed", tmp.Path() / "sealed", {{ML::Cpp, "Native/"}}));
+    resolution.MountOrder.back().Manifest.PublicInclude = std::vector<std::string>{};
+    WriteTextFile(tmp.Path() / "sealed" / "Native" / "Include" / "Sealed.h", "#pragma once\n");
+    resolution.MountOrder.push_back(MakeResolvedPackage("closed", tmp.Path() / "closed", {}));
+    PackageModuleRecord binariesOnly;
+    binariesOnly.Kind = MK::Runtime;
+    binariesOnly.Lang = ML::Cpp;
+    binariesOnly.Root = "Native/";
+    binariesOnly.Prebuilt = "Binaries/";
+    resolution.MountOrder.back().Manifest.Modules.push_back(binariesOnly);
+    resolution.MountOrder.push_back(MakeResolvedPackage("scripts", tmp.Path() / "scripts", {{ML::CSharp, "Runtime/"}}));
+    resolution.MountOrder.push_back(
+        MakeResolvedPackage("reader", tmp.Path() / "reader", {{ML::Cpp, "Native/"}}, {"sealed"}));
+
+    const std::vector<PackageCodeModule> modules = CollectPackageCodeModules(resolution, /*editorContext=*/true);
+    const std::vector<NativeScripting::NativeModuleDependency> project = CollectProjectNativeDependencies(modules);
+    ASSERT_EQ(ModuleNamesOf(project), std::vector<std::string>{"Ocean"}) << "an empty list makes every header private";
+    EXPECT_EQ(IncludeDirsOf(project[0]), std::vector<std::string>{NormalizeForCompare(ocean / "Native" / "Include")});
+    const PackageCodeModule* reader = FindModule(modules, "Reader");
+    ASSERT_NE(reader, nullptr);
+    EXPECT_TRUE(NativeDependenciesOf(*reader, modules).empty()) << "a module with no public headers gives no input";
+}
+
 // MAX_PATH mitigation: MSVC's FileTracker (FTK1011/C1083) cannot use \\?\ long
 // paths, so the native build root under the package cache must keep its entry
 // segment short no matter how long the content-addressed entry name gets. The
@@ -2278,6 +2572,11 @@ TEST(PackageRuntimeAssetStaging, RuntimeAssetsShipOnlyForAComponentTheScenesUse)
                   "[scene name=\"bare\"]\n\n[entity id=\"e1\"]\nTransform.position = (0, 0, 0)\n");
     WriteTextFile(project.Root / "Assets" / "Scenes" / "forest.scene",
                   "[scene name=\"forest\"]\n\n[entity id=\"e1\"]\nTree.seed = 7\n");
+    // The component names come from entity headers read as the scene load reads them.
+    WriteTextFile(project.Root / "Assets" / "Scenes" / "bareId.scene",
+                  "[scene name=\"bareId\"]\n\n[entity id=e1]\nTree.seed = 7\n");
+    WriteTextFile(project.Root / "Assets" / "Scenes" / "upperType.scene",
+                  "[scene name=\"upperType\"]\n\n[ENTITY id=\"e1\"]\nTree.seed = 7\n");
 
     ASSERT_TRUE(project.Initialize());
     auto& am = project.Manager;
@@ -2301,6 +2600,14 @@ TEST(PackageRuntimeAssetStaging, RuntimeAssetsShipOnlyForAComponentTheScenesUse)
     EXPECT_EQ(forest.FindByGuid(rock), nullptr) << "an unlisted, unreferenced asset stays out";
     ASSERT_EQ(unmatched.size(), 1u);
     EXPECT_EQ(unmatched[0], "Tree: Textures/Missing.png");
+
+    for (const char* scene : {"Scenes/bareId.scene", "Scenes/upperType.scene"})
+    {
+        AssetManifest manifest = collector.CollectFromScenes({scene});
+        collector.CollectPackageRuntimeAssets(res.MountOrder[0], AssetCollector::CollectComponentNames(manifest),
+                                              manifest);
+        EXPECT_NE(manifest.FindByGuid(oak), nullptr) << scene << " uses Tree, so the listed folder ships";
+    }
 }
 
 // An editor-only package (editor icons at its asset root) ships nothing and is left
@@ -2368,6 +2675,43 @@ TEST(PackageRuntimeAssetStaging, PackagedGameReportsAMissingAssetOnce)
     Logger::Log::ClearSinks();
     EXPECT_EQ(guidReports, 1) << "a GUID load miss";
     EXPECT_EQ(pathReports, 1) << "a path load miss";
+}
+
+// A frame system asks for a missing asset every frame: the packaged game warns once, and the
+// asks after the first make no heap request.
+TEST(PackageRuntimeAssetStaging, PackagedGameWarnsOnceForAMissingAssetAskedEveryFrame)
+{
+    E2EProject project("ge_pkg_not_in_build_each_frame");
+    WriteTextFile(project.Root / "Assets" / ".assetmanifest", "{}");
+    ASSERT_TRUE(project.Initialize());
+
+    std::vector<std::string> logLines;
+    Logger::Log::RedirectToSharedState(GameEngine::GetEngineLoggerState());
+    Logger::Log::Initialize({});
+    Logger::Log::AddSink(std::make_unique<CapturingLogSink>(&logLines));
+
+    const GUID missing = AssetRegistry::DeriveGuidForSourcePath("project", "Textures/asked-each-frame.png");
+    EXPECT_EQ(project.Manager.GetAssetOrRequestLoad(missing).State, AssetRequestState::CannotLoad);
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int frame = 0; frame < 2; ++frame)
+            (void)project.Manager.GetAssetOrRequestLoad(missing);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(project.Manager.LoadAssetAsync(missing).get(), nullptr);
+
+    Logger::Log::Flush();
+    const std::string id(missing.ToString());
+    const auto reports = std::count_if(logLines.begin(), logLines.end(), [&id](const std::string& line) {
+        return line.find(id) != std::string::npos && line.find("is not in this build") != std::string::npos;
+    });
+    Logger::Log::ClearSinks();
+    EXPECT_EQ(reports, 1) << "the asks and the load of one missing GUID";
+    EXPECT_EQ(project.Manager.GetInFlightLoadCount(), 0u);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u) << "a repeated ask for a missing GUID made heap requests";
 }
 
 // Outside a packaged game a miss has other causes (a deleted or renamed asset), so

@@ -13,7 +13,7 @@ and when the derived value is valid.
 
 ## Architecture
 
-- `Transform` stores the local placement: an exact `Position` in doubles and a 3x3 `Basis` (rotation times scale).
+- `Transform` stores the local placement: an exact `Position` in doubles and a 3x3 `Basis` (a rotation times a scale, or a basis with a shear).
 - `WorldTransform` stores the derived world-space placement in the same form, used by rendering and other world-space consumers.
 - `Parent` defines transform hierarchy edges as well as editor hierarchy relationships.
 - `TransformHierarchySystem` owns propagation and version/dirty-feed emission.
@@ -28,9 +28,25 @@ and when the derived value is valid.
 - Stores a `Position` (a `WorldPosition`, meters in doubles, exact at any distance from the origin) and a column-major 3x3 `Basis` whose columns are the X, Y and Z axes. The bottom row of the pose is always 0, 0, 0, 1, so there is no fourth row to read or write.
 - Changes are detected through ECS component-column versions and an exact cached local-matrix snapshot. No per-component `isDirty` flag is required.
 
+### Transform in a scene or prefab file
+
+A `Transform` block in a `.scene` or `.prefab` file holds `Transform.position` and one of two forms of the basis:
+
+- `Transform.rotation` and `Transform.scale` when the basis is a rotation times a scale. Almost every entity has this form.
+- `Transform.basis` when the basis has a shear: two of its columns are not perpendicular. A mesh node of an imported model has a shear when its parent node has an unequal scale and the node turns. The line holds the nine numbers of `Basis`, column by column: `(x0, y0, z0, x1, y1, z1, x2, y2, z2)`. Column 0 is the X axis, column 1 is the Y axis, and column 2 is the Z axis.
+
+```ini title="A mesh node under a parent with the scale (2, 1, 1), turned 45 degrees about Z"
+[entity id="mesh" parent="model"]
+Transform.position = (1, 1, 0)
+Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)
+```
+
+A save writes `Transform.basis` when the cosine of the angle between two columns is larger than 1e-5 or smaller than -1e-5, or when a value of the basis is not finite. In a block that holds both forms, the key of the first `rotation`, `scale` or `basis` line decides the form, whatever the values are: a load refuses each line of the other form, and reads the lines of the kept form as in a block with one form. A save keeps the text of a refused line only when it writes a line for the same field. A load also refuses a `Transform.basis` line that is a rotation times a scale or that holds a value that is not finite, so the next load of a saved basis that is not finite reports it. The load report names the entity, the file, and the line of each refused line, and states the fix.
+
 ### WorldTransform (world)
 
 - The ECS component holding the **world-space** `Position` and `Basis` of an entity.
+- Required by `Transform`. ECS adds `WorldTransform` automatically when an entity gains a `Transform`, and refuses to remove `WorldTransform` while `Transform` stays on the entity. Remove `Transform` first to remove `WorldTransform`.
 - Owned and maintained **only** by `TransformHierarchySystem` (and possibly physics/animation systems in clearly defined ways).
 - Consumers such as:
   - Render extraction / GPUScene upload,
@@ -41,7 +57,7 @@ and when the derived value is valid.
 ### Parent
 
 - The component that encodes the hierarchy:
-  - `ECS::EntityHandle parent; // 0 = no parent / root`
+  - `ECS::EntityHandle Entity{}; // EntityHandle{} = no parent / root`
 - `TransformHierarchySystem` interprets it as the parent in transform space.
 - The editor's hierarchy uses it for the logical structure, and the transform semantics line up with it.
 

@@ -34,7 +34,7 @@ C# has no call that sets a tooltip ([OpenEngine issue #82](https://github.com/Ga
 
 By default, the tooltip shows after the pointer rests for 0.5 seconds. When a tooltip closes and the pointer reaches another element with a tooltip within 0.5 seconds, the next tooltip shows at once. In the editor, Settings > Tooltips sets both times. A game sets them with `UIManager::SetTooltipConfigProvider`: the function it gives returns a `UIManager::TooltipConfig` with `HoverDelaySeconds` and `HoverResetDelaySeconds`. An empty text removes the tooltip.
 
-A label that `text-overflow: ellipsis` shortens shows its full text as its tooltip, when neither the label nor an element that contains it has a tooltip of its own. An open popup, such as the list of a dropdown, does not show the tooltip of the control that opened it.
+A label that `text-overflow: ellipsis` or `ellipsis-middle` shortens shows its full text as its tooltip, when neither the label nor an element that contains it has a tooltip of its own. An open popup, such as the list of a dropdown, does not show the tooltip of the control that opened it.
 
 ## Choose the side
 

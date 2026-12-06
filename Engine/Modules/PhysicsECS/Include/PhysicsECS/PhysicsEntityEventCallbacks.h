@@ -15,7 +15,7 @@ namespace GameEngine::PhysicsECS
 // - Avoid buffering every collision by default.
 //
 // Notes:
-// - PhysicsECS reserves backend `BodySettings.userData` for the ECS entity id, so we can map
+// - PhysicsECS reserves backend `BodySettings.userData` for the entity handle's `Bits()`, so we can map
 //   physics events back to `ECS::EntityHandle` cheaply.
 // - Callbacks are invoked on the main thread during `PhysicsWorld::Step()` (after the simulation step).
 // - A callback may subscribe or unsubscribe, itself or another, while it runs. A subscription that

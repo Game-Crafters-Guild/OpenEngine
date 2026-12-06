@@ -5,9 +5,12 @@ if(NOT GTest_FOUND)
 endif()
 
 add_executable(NoiseTests
+    FractalNoise2DTests.cpp
     FractalNoise3DTests.cpp
     GradientCurl3DTests.cpp
+    InterleavedGradientNoiseTests.cpp
     NoiseGoldenTests.cpp
+    SimplexNoise2DTests.cpp
 )
 
 target_link_libraries(NoiseTests

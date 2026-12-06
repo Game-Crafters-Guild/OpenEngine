@@ -1,5 +1,6 @@
 #include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
 
+#include "ECSModules/Rendering/Systems/TransformHierarchyLateSystem.h"
 #include "ECS/World.h"
 #include "ECS/Query.h"
 #include "ECS/ECSTemplates.h"
@@ -37,7 +38,8 @@ static_assert(sizeof(Transform) == sizeof(std::array<uint64, 8>), "Node::localSn
 
 inline bool WriteRootWorldTransform(const Transform& local, WorldTransform& out) {
     if (out.Version == 0u || std::memcmp(&out, &local, Components::kTransformPoseBytes) != 0) {
-        std::memcpy(&out, &local, Components::kTransformPoseBytes);
+        out.Position = local.Position;
+        out.Basis = local.Basis;
         ++out.Version;
         return true;
     }
@@ -136,6 +138,17 @@ TransformHierarchySystem::TransformHierarchySystem() = default;
 TransformHierarchySystem::TransformHierarchySystem(bool forceSerial)
     : m_ForceSerial(forceSerial) {}
 
+TransformHierarchySystem::TransformHierarchySystem(std::shared_ptr<TransformHierarchySlot> slot)
+    : m_Slot(std::move(slot)) {
+    m_Slot->System = this;
+}
+
+TransformHierarchySystem::~TransformHierarchySystem() {
+    // A replacement in the same slot may already hold it.
+    if (m_Slot && m_Slot->System == this)
+        m_Slot->System = nullptr;
+}
+
 void TransformHierarchySystem::Update(ECS::World& world, float32 /*deltaTime*/) {
     // Gates pair with the world whose counters produced them.
     if (m_GateWorldId != world.GetWorldId()) {
@@ -195,6 +208,9 @@ void TransformHierarchySystem::Update(ECS::World& world, float32 /*deltaTime*/) 
     m_ChangedFlatRoots.clear();
     if (!m_ForceSerial)
         ResolveFlatParallel(world, FlatScope::Unparented);
+    // Sampled after the flat pass's stamps, so they do not open the late pass. A WorldTransform writer in this
+    // wave would race the hierarchy's own writes, so no root move falls between the entry and this sample.
+    m_MovedRootGate.LastRunVersion = world.GetGlobalSystemVersion();
 
     if (rebuilt) {
         const auto tPropagateStart = Mark();
@@ -207,6 +223,50 @@ void TransformHierarchySystem::Update(ECS::World& world, float32 /*deltaTime*/) 
     }
 
     ResolveChangedSubtrees(world);
+}
+
+void TransformHierarchySystem::ResolveMovedRoots(ECS::World& world) {
+    m_LastLateReadCount = 0;
+    if (!m_HasHierarchy || !IsCacheCurrentSinceUpdate(world))
+        return;
+
+    // A writer reaches a WorldTransform through a write visit or GetComponentForWrite, which stamps its
+    // chunk, so only the rows of chunks stamped since the flat pass of Update are read; with the change
+    // filter off, every root row. The roots are disjoint subtrees: no topmost filter is owed.
+    m_DirtyNodes.clear();
+    auto movedQuery = world.Query<ECS::Read<WorldTransform>>();
+    movedQuery.IncludeDisabled();
+    movedQuery.Without<Parent>();
+    if (ECS::ChangeFilter::Enabled())
+        movedQuery.Changed<WorldTransform>(m_MovedRootGate);
+    movedQuery.Each([this](ECS::EntityHandle entity, const WorldTransform& worldTransform) {
+        ++m_LastLateReadCount;
+        RecordMovedRoot(entity, worldTransform);
+    });
+    if (!m_DirtyNodes.empty())
+        PropagateRoots(world, m_DirtyNodes);
+}
+
+void TransformHierarchySystem::RecordMovedRoot(ECS::EntityHandle entity, const WorldTransform& worldTransform) {
+    // Recording the Version keeps the next Update from walking this subtree again.
+    const size_t index = FindNodeIndex(entity);
+    if (index == SIZE_MAX || !m_Nodes[index].flatOwned || m_Nodes[index].composedWorldVersion == worldTransform.Version)
+        return;
+    m_Nodes[index].composedWorldVersion = worldTransform.Version;
+    m_DirtyNodes.push_back(index);
+}
+
+bool TransformHierarchySystem::IsCacheCurrentSinceUpdate(ECS::World& world) const {
+    if (!m_TopologyValid || m_GateWorldId != world.GetWorldId())
+        return false;
+    if (world.GetStructuralChangeVersion() != m_TopologyStructuralVersion && !IsTopologyCacheCurrent(world))
+        return false;
+    if (!ECS::ChangeFilter::Enabled())
+        return !HasCachedParentEdit(world);
+    // Update leaves the gate at its entry version, so only a Parent write after its start opens it.
+    auto parentQuery = world.Query<ECS::Read<Parent>>();
+    parentQuery.IncludeDisabled();
+    return !parentQuery.ColumnChangedSince<Parent>(m_ParentGate);
 }
 
 void TransformHierarchySystem::ResolveFlatParallel(ECS::World& world, FlatScope scope) {
@@ -332,18 +392,11 @@ bool TransformHierarchySystem::HasParentColumnChange(ECS::World& world,
             m_ParentGate.LastRunVersion = 0;
         auto q = world.Query<Read<Parent>>();
         q.IncludeDisabled();
-        q.Changed<Parent>(m_ParentGate);
-        q.BatchEach([&](const Parent*, std::size_t) { changed = true; });
+        changed = q.ColumnChangedSince<Parent>(m_ParentGate);
     } else if (m_HasHierarchy) {
         // Diagnostic filter-off mode still preserves cached topology. Compare
         // the actual Parent handles instead of rebuilding every frame.
-        auto q = world.Query<Read<Parent>>();
-        q.IncludeDisabled();
-        q.Each([&](EntityHandle entity, const Parent& parent) {
-            const size_t index = FindNodeIndex(entity);
-            if (index != SIZE_MAX && m_Nodes[index].parentEntity != parent.Entity)
-                changed = true;
-        });
+        changed = HasCachedParentEdit(world);
     } else {
         // A flat world only needs rebuilding if a real edge appears.
         changed = HasAnyValidParent(world);
@@ -354,10 +407,24 @@ bool TransformHierarchySystem::HasParentColumnChange(ECS::World& world,
     return changed;
 }
 
+bool TransformHierarchySystem::HasCachedParentEdit(ECS::World& world) const {
+    using namespace GameEngine::ECS;
+
+    bool changed = false;
+    auto parentQuery = world.Query<Read<Parent>>();
+    parentQuery.IncludeDisabled();
+    parentQuery.Each([this, &changed](EntityHandle entity, const Parent& parent) {
+        const size_t index = FindNodeIndex(entity);
+        if (index != SIZE_MAX && m_Nodes[index].parentEntity != parent.Entity)
+            changed = true;
+    });
+    return changed;
+}
+
 size_t TransformHierarchySystem::FindNodeIndex(ECS::EntityHandle entity) const {
-    if (entity.index >= m_NodeIndexByEntityIndex.size())
+    if (entity.Index >= m_NodeIndexByEntityIndex.size())
         return SIZE_MAX;
-    const uint32 nodeIndex = m_NodeIndexByEntityIndex[entity.index];
+    const uint32 nodeIndex = m_NodeIndexByEntityIndex[entity.Index];
     if (nodeIndex != std::numeric_limits<uint32>::max() &&
         nodeIndex < m_Nodes.size() && m_Nodes[nodeIndex].entity == entity) {
         return static_cast<size_t>(nodeIndex);
@@ -423,10 +490,10 @@ void TransformHierarchySystem::AddFlatOwnedRoots(ECS::World& world) {
         node.flatOwned = true;
         node.composedWorldVersion = worldTransform->Version;
         std::memcpy(node.localSnapshot.data(), local, sizeof(Transform));
-        if (parent.index >= m_NodeIndexByEntityIndex.size())
-            m_NodeIndexByEntityIndex.resize(static_cast<size_t>(parent.index) + 1,
+        if (parent.Index >= m_NodeIndexByEntityIndex.size())
+            m_NodeIndexByEntityIndex.resize(static_cast<size_t>(parent.Index) + 1,
                                             std::numeric_limits<uint32>::max());
-        m_NodeIndexByEntityIndex[parent.index] = static_cast<uint32>(m_Nodes.size());
+        m_NodeIndexByEntityIndex[parent.Index] = static_cast<uint32>(m_Nodes.size());
         m_Nodes.push_back(node);
     }
 }
@@ -450,7 +517,8 @@ size_t TransformHierarchySystem::PropagateSubtree(size_t rootIndex, std::vector<
             Components::ComposeWorldPose(*m_Nodes[parentIndex].worldRead, *node.local, next);
             if (node.world->Version == 0u ||
                 std::memcmp(node.world, &next, Components::kTransformPoseBytes) != 0) {
-                std::memcpy(node.world, &next, Components::kTransformPoseBytes);
+                node.world->Position = next.Position;
+                node.world->Basis = next.Basis;
                 ++node.world->Version;
                 changed.push_back(node.entity);
             }
@@ -559,12 +627,12 @@ void TransformHierarchySystem::RebuildTopology(ECS::World& world) {
 
     size_t maxEntityIndex = 0;
     for (const Node& node : m_Nodes)
-        maxEntityIndex = std::max(maxEntityIndex, static_cast<size_t>(node.entity.index));
+        maxEntityIndex = std::max(maxEntityIndex, static_cast<size_t>(node.entity.Index));
     m_NodeIndexByEntityIndex.assign(
         m_Nodes.empty() ? 0 : maxEntityIndex + 1,
         std::numeric_limits<uint32>::max());
     for (size_t index = 0; index < m_Nodes.size(); ++index) {
-        m_NodeIndexByEntityIndex[m_Nodes[index].entity.index] =
+        m_NodeIndexByEntityIndex[m_Nodes[index].entity.Index] =
             static_cast<uint32>(index);
     }
     if (!m_ForceSerial)
@@ -582,7 +650,7 @@ void TransformHierarchySystem::RebuildTopology(ECS::World& world) {
         } else {
             Logger::Log::Warning(
                 "TransformHierarchySystem: parent entity {} for child {} missing Transform; treating child as root",
-                parent.id, m_Nodes[index].entity.id);
+                parent.ToString(), m_Nodes[index].entity.ToString());
         }
     }
 
@@ -604,7 +672,7 @@ void TransformHierarchySystem::RebuildTopology(ECS::World& world) {
         if (cursor != SIZE_MAX && m_TopologyState[cursor] == 1u) {
             Logger::Log::Error(
                 "TransformHierarchySystem: cycle detected involving entity {}; treating it as a root",
-                m_Nodes[cursor].entity.id);
+                m_Nodes[cursor].entity.ToString());
             m_ResolvedParent[cursor] = SIZE_MAX;
         }
         for (size_t index : m_TraversalStack)

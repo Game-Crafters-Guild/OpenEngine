@@ -1,13 +1,15 @@
 #include "Assets/AssetRegistry.h"
+#include "Audio/AudioDecoderConfig.h"
 #include "FileSystem/FileSystem.h"
 #include "Assets/FbxLoaderOptions.h"
-#include "Assets/AsyncRegistryTasks.h"
+#include "AssetMetaReadCounts.h"
+#include "AsyncRegistryTasks.h"
 #include "Assets/AssetDependencyExtractor.h"
-#include "FileWatcher/FileIdentity.h"
+#include "FileSystem/FileIdentity.h"
 #include "Assets/ParserRegistry.h"
 #include "AssetCore/FoldedPathIndex.h"
 #include "AssetCore/PathNormalization.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "AssetCore/SubassetDeriveKeys.h"
 #include "AssetDatabase/AssetDatabasePaths.h"
 #include "AssetDatabase/IAssetDbCache.h"
@@ -17,13 +19,16 @@
 #include "AssetDatabase/RedirectChain.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cstdint>
-#include <cstdio>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <chrono>
@@ -31,6 +36,7 @@
 #include <unordered_map>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -38,14 +44,12 @@ namespace GameEngine
 
 namespace
 {
-// Releases a FlushInProgress claim on every exit path. A claim that outlived
-// a throwing SaveToFile would stay set forever, and every later wait on it
-// would spin.
-struct FlushClaimRelease
+// A failed startup scan logs its error text; a complete or cancelled scan logs nothing here.
+static void WarnIfStartupScanFailed(const AssetScanResult& scan)
 {
-    std::atomic<bool>& Flag;
-    ~FlushClaimRelease() { Flag.store(false, std::memory_order_release); }
-};
+    if (scan.Status == AssetScanStatus::Failed)
+        Logger::Log::Warning("AssetRegistry: startup scan failed: {}", scan.Error);
+}
 
 // The source and store must outlive their background save. A timeout cannot
 // authorize replacing or destroying either object: the save retains raw
@@ -70,45 +74,80 @@ static void WaitForFlushRelease(const std::atomic<bool>& flushInProgress,
     }
 }
 
-static std::filesystem::path NormalizePathForMap(const std::filesystem::path& p)
+// One writer per source store: only the holder of the source's FlushInProgress
+// claim writes the store's file. The holder releases the claim on every exit; a
+// claim that outlived a throwing save would stay set, and every wait on it would spin.
+class FlushClaim
 {
-    if (p.empty())
-        return p;
-    // Match the platform's native fs case behavior so m_PathToGuid lookups
-    // align with what the filesystem itself accepts:
-    //   - Linux: case-sensitive fs → preserve real case (lex-normalize only).
-    //   - Windows / macOS: case-insensitive fs → case-fold so "UI/theme.css"
-    //     and "ui/theme.css" hash to the same key, matching how fs::open
-    //     itself resolves them.
-    //
-    // Cross-platform GUID stability for path-derived identities is a
-    // separate concern handled at the GUID::Derive callsites (which apply
-    // NormalizeForRegistryKey explicitly). Splitting the two avoids the
-    // Phase 0a regression where casefolding at this layer produced paths
-    // that didn't exist on the case-sensitive Linux filesystem.
-    //
-    // F.8: skip the absolute() syscall when the input is already absolute.
-    std::error_code ec;
-    std::filesystem::path abs;
-    if (p.is_absolute())
+  public:
+    // Takes over a claim that the caller won with a compare-exchange.
+    explicit FlushClaim(std::atomic<bool>& flushInProgress) : m_Flag(&flushInProgress) {}
+
+    // Waits for the writer in flight, then claims. The wait has no time limit,
+    // so a holder of the claim must not ask for it again.
+    FlushClaim(std::atomic<bool>& flushInProgress, const std::string& alias, const char* site)
+        : m_Flag(&flushInProgress)
     {
-        abs = p;
+        bool expected = false;
+        while (!m_Flag->compare_exchange_strong(expected, true))
+        {
+            WaitForFlushRelease(*m_Flag, alias, site);
+            expected = false;
+        }
     }
-    else
+
+    // A move hands the claim on; the moved-from guard releases nothing.
+    FlushClaim(FlushClaim&& other) noexcept : m_Flag(std::exchange(other.m_Flag, nullptr)) {}
+
+    ~FlushClaim()
     {
-        abs = std::filesystem::absolute(p, ec);
-        if (ec)
-            abs = p;
+        if (m_Flag)
+            m_Flag->store(false, std::memory_order_release);
     }
-    if (FileSystem::IsCaseSensitive())
-        return abs.lexically_normal();
-    // UTF-8 safety: NormalizeForRegistryKey returns a UTF-8 string;
-    // construct the fs::path through char8_t* so Windows interprets the
-    // bytes as UTF-8 (not ACP) for non-ASCII paths.
-    const std::string s = AssetPaths::NormalizeForRegistryKey(abs);
-    const auto* u8data = reinterpret_cast<const char8_t*>(s.data());
-    return std::filesystem::path(u8data, u8data + s.size());
-}
+
+    FlushClaim(const FlushClaim&) = delete;
+    FlushClaim& operator=(const FlushClaim&) = delete;
+    FlushClaim& operator=(FlushClaim&&) = delete;
+
+  private:
+    std::atomic<bool>* m_Flag;
+};
+
+// The periodic flush's job. It owns the source's claim from the tick's compare-exchange on, so a job that the pool
+// destroys unrun releases the claim and leaves the dirty flag for the close.
+class FlushJob
+{
+  public:
+    FlushJob(SharedPtr<AssetRegistry::SourceEntry> source, AssetDatabase::IAssetStore* store,
+             std::filesystem::path dbFile, FlushClaim claim)
+        : m_Source(std::move(source)), m_Store(store), m_DbFile(std::move(dbFile)), m_Claim(std::move(claim))
+    {
+    }
+
+    void operator()()
+    {
+        const FlushClaim release = std::move(m_Claim);
+        // Clear the flag when the write starts: a job that never runs leaves it set for the close,
+        // and a change after the store takes its rows sets it again.
+        m_Source->StoreDirty.store(false, std::memory_order_relaxed);
+        std::string err;
+        // Never park a job worker on another process's write lock: the
+        // retry below is what this path has instead of waiting.
+        if (!m_Store->SaveToFile(m_DbFile, &err, AssetDatabase::StoreSaveWait::NonBlocking))
+        {
+            Logger::Log::Warning("AssetRegistry: async flush failed for '{}': {}", PathToUtf8(m_DbFile), err);
+            // Restore dirty flag so a future tick retries the write.
+            m_Source->StoreDirty.store(true, std::memory_order_relaxed);
+        }
+    }
+
+  private:
+    SharedPtr<AssetRegistry::SourceEntry> m_Source;
+    AssetDatabase::IAssetStore* m_Store;
+    std::filesystem::path m_DbFile;
+    // Declared last, so it is destroyed first: the claim is released while m_Source still keeps its flag alive.
+    FlushClaim m_Claim;
+};
 
 // E4: UTF-8 map key for a path that is ALREADY normalized via
 // NormalizePathForMap. Pure encoding conversion — no re-normalization, no
@@ -116,15 +155,16 @@ static std::filesystem::path NormalizePathForMap(const std::filesystem::path& p)
 // lookups hash a flat UTF-8 buffer instead of a wide fs::path.
 static std::string PathMapKey(const std::filesystem::path& normPath)
 {
-    const std::u8string u8 = normPath.generic_u8string();
-    return std::string(u8.begin(), u8.end());
+    return PathToUtf8(normPath);
 }
+
+// The longest path whose map key is written on the stack; a longer path builds its key on the heap.
+constexpr size_t kPathMapKeyBufferSize = 1024;
 
 // Reconstruct the fs::path form of a PathMapKey (UTF-8 → platform encoding).
 static std::filesystem::path PathFromMapKey(std::string_view key)
 {
-    const auto* u8data = reinterpret_cast<const char8_t*>(key.data());
-    return std::filesystem::path(u8data, u8data + key.size());
+    return PathFromUtf8(key);
 }
 
 // True when `pathKey` denotes a path strictly inside the root whose
@@ -133,7 +173,7 @@ static bool PathKeyHasRootPrefix(std::string_view pathKey, std::string_view root
 {
     return !rootPrefix.empty() &&
            pathKey.size() > rootPrefix.size() &&
-           pathKey.compare(0, rootPrefix.size(), rootPrefix) == 0;
+           pathKey.starts_with(rootPrefix);
 }
 
 // True when two root prefix keys name the same directory or one nests inside
@@ -149,16 +189,7 @@ static bool RootPrefixKeysNest(std::string_view a, std::string_view b)
 // itself keeps its on-disk spelling because files are opened from it.
 static std::string MakeRootPrefixKey(const std::filesystem::path& root)
 {
-    return PathMapKey(NormalizePathForMap(root)) + '/';
-}
-
-// The path with every symlink resolved, or the path unchanged when it cannot be
-// resolved. One walk of the path on the filesystem.
-static std::filesystem::path ResolveThroughLinks(const std::filesystem::path& path)
-{
-    std::error_code ec;
-    std::filesystem::path resolved = std::filesystem::weakly_canonical(path, ec);
-    return ec ? path : resolved;
+    return PathMapKey(AssetPaths::NormalizePathForMap(root)) + '/';
 }
 
 // The overlap policy's second key for a root: the prefix key of the path with
@@ -169,18 +200,12 @@ static std::filesystem::path ResolveThroughLinks(const std::filesystem::path& pa
 // resolved.
 static std::string MakeCanonicalRootPrefixKey(const std::filesystem::path& root)
 {
-    return MakeRootPrefixKey(ResolveThroughLinks(root));
+    return MakeRootPrefixKey(FileSystem::PathAsOnDisk(root));
 }
 
 static std::string NormalizeRegistryAssetSourceAlias(std::string_view alias)
 {
-    size_t begin = 0;
-    size_t end = alias.size();
-    while (begin < end && std::isspace(static_cast<unsigned char>(alias[begin])))
-        ++begin;
-    while (end > begin && std::isspace(static_cast<unsigned char>(alias[end - 1])))
-        --end;
-    std::string out(alias.substr(begin, end - begin));
+    std::string out(TrimWhitespaceView(alias));
     return ToLowerAscii(std::move(out));
 }
 
@@ -202,12 +227,12 @@ static GUID BuildRegistryAssetSourceNamespaceGuid(std::string_view sourceAlias)
     return GUID::Derive(GUID::Null(), String("asset-source-namespace:") + std::string(sourceAlias));
 }
 
-// Forward declarations for the hash helpers defined later in this anon
-// namespace (ComputePartialHash_Fnv1a64, ComputeSparseHash_Fnv1a64). Lets
-// ComputeOrReuseHash live next to the snapshot-related code without a
-// large hoist of the existing hash routines.
-static std::string ComputePartialHash_Fnv1a64(const std::filesystem::path& path, size_t maxBytes, uint64_t sizeForMix);
-static std::string ComputeSparseHash_Fnv1a64(const std::filesystem::path& path, int64_t fileSize);
+// The scan's fingerprint of the file at path with `size` bytes; empty when the file does not open.
+static std::string ComputeFingerprint(const std::filesystem::path& path, int64_t size)
+{
+    return AssetCore::SnapshotFingerprint::ReadHash(path, size,
+                                                    AssetCore::SnapshotFingerprint::kScanPrefixFormMaxFileBytes);
+}
 
 // Compute the content hash for an asset, reusing a cached snapshot hash
 // when the disk fingerprint provably hasn't changed since the snapshot was
@@ -243,11 +268,36 @@ static std::string ComputeOrReuseHash(
     {
         return cachedHash;
     }
-    if (currentSize <= (256 * 1024))
+    return ComputeFingerprint(absPath, currentSize);
+}
+
+// FNV-1a-64 of every byte of the file, read through a fixed buffer; nullopt when it cannot be read.
+static std::optional<uint64_t> ComputeWholeFileHash(const std::filesystem::path& path)
+{
+    constexpr size_t kChunkBytes = 64 * 1024;
+    SharedFileReader reader;
+    if (!reader.Open(path))
+        return std::nullopt;
+    std::array<uint8_t, kChunkBytes> chunk;
+    uint64_t hash = Hashing::kFnv1a64OffsetBasis;
+    for (;;)
     {
-        return ComputePartialHash_Fnv1a64(absPath, 64 * 1024, static_cast<uint64_t>(currentSize));
+        const int64_t read = reader.Read(chunk.data(), chunk.size());
+        if (read < 0)
+            return std::nullopt;
+        if (read == 0)
+            return hash;
+        hash = Hashing::Fnv1a64(chunk.data(), static_cast<size_t>(read), hash);
     }
-    return ComputeSparseHash_Fnv1a64(absPath, currentSize);
+}
+
+// The memo's whole-file hash when the memo describes the same file as the cache's `fingerprint`.
+static std::optional<uint64_t> WholeFileHashForFingerprint(const AssetRegistry::SnapshotFingerprint& memo,
+                                                           const AssetDatabase::IAssetDbCache::FileFingerprint& fingerprint)
+{
+    if (memo.Mtime != fingerprint.mtime || memo.Size != fingerprint.size || memo.FileId != fingerprint.fileId)
+        return std::nullopt;
+    return memo.WholeFileHash;
 }
 
 // Buffering sink for AssetParser::ExtractDependencies. Collects Emit()'d
@@ -393,134 +443,35 @@ static int64_t FileTimeToInt64(const std::filesystem::file_time_type& t)
     return static_cast<int64_t>(t.time_since_epoch().count());
 }
 
+// A file time is stamped from a clock that advances in steps: up to 15.625 ms on Windows, one
+// kernel tick on Linux. Two changes in one step get the same time.
+constexpr std::chrono::milliseconds kFileClockStep{16};
+
+// The snapshot stores this time for a folder that its time cannot prove unchanged. No stat returns
+// it, so the next scan and reconcile see the folder as changed.
+constexpr int64_t kUnprovenDirectoryMtime = std::numeric_limits<int64_t>::min();
+
 static std::filesystem::file_time_type Int64ToFileTime(int64_t t)
 {
     using clock = std::filesystem::file_time_type;
     return clock(clock::duration(t));
 }
 
-static bool TryGetFileStats(const std::filesystem::path& path, int64_t& outSize, int64_t& outMtime)
+// The scan's size and write time of the file at path, with a zero one read from the disk, and the file's identity.
+static FileSystem::FileFacts ScannedFileFacts(const std::filesystem::path& path, int64_t size, int64_t writeTime)
 {
-    outSize = 0;
-    outMtime = 0;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || !std::filesystem::is_regular_file(path, ec))
+    if (size == 0 || writeTime == 0)
     {
-        return false;
-    }
-    std::error_code ec2;
-    outMtime = FileTimeToInt64(std::filesystem::last_write_time(path, ec2));
-    std::error_code ec3;
-    outSize = static_cast<int64_t>(std::filesystem::file_size(path, ec3));
-    return true;
-}
-
-static std::string HashToHex(uint64_t h)
-{
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "%016llX", static_cast<unsigned long long>(h));
-    return std::string(buf);
-}
-
-static std::string ComputePartialHash_Fnv1a64(const std::filesystem::path& path, size_t maxBytes, uint64_t sizeForMix)
-{
-    SharedFileReader in(path);
-    if (!in.IsOpen())
-        return {};
-
-    uint64_t h = 14695981039346656037ULL;
-    auto fnvStep = [&](uint8_t b)
-    {
-        h ^= static_cast<uint64_t>(b);
-        h *= 1099511628211ULL;
-    };
-
-    // Mix in file size (helps distinguish small collisions).
-    for (int i = 0; i < 8; ++i)
-    {
-        fnvStep(static_cast<uint8_t>((sizeForMix >> (i * 8)) & 0xFF));
-    }
-
-    std::vector<uint8_t> buf;
-    buf.resize(maxBytes);
-    const int64_t got = in.Read(buf.data(), buf.size());
-    for (int64_t i = 0; i < got; ++i)
-    {
-        fnvStep(buf[static_cast<size_t>(i)]);
-    }
-
-    return HashToHex(h);
-}
-
-/**
- * @brief Compute a sparse sampling hash for large files.
- *
- * Reads small samples from multiple positions in the file (start, 25%, 50%, 75%, end)
- * to create a distinctive fingerprint without reading the entire file.
- * Total I/O is ~20KB regardless of file size.
- *
- * @param path Path to the file
- * @param fileSize Size of the file in bytes
- * @return A hex string hash, or empty string on failure
- */
-static std::string ComputeSparseHash_Fnv1a64(const std::filesystem::path& path, int64_t fileSize)
-{
-    constexpr size_t kSampleSize = 4096;
-    constexpr size_t kNumSamples = 5;
-
-    if (fileSize <= 0)
-        return {};
-
-    SharedFileReader in(path);
-    if (!in.IsOpen())
-        return {};
-
-    // Compute sample offsets: start, 25%, 50%, 75%, end
-    const auto usize = static_cast<size_t>(fileSize);
-    std::array<size_t, kNumSamples> offsets = {
-        0,
-        usize / 4,
-        usize / 2,
-        (usize * 3) / 4,
-        usize > kSampleSize ? usize - kSampleSize : 0
-    };
-
-    uint64_t h = 14695981039346656037ULL;
-    auto fnvStep = [&](uint8_t b)
-    {
-        h ^= static_cast<uint64_t>(b);
-        h *= 1099511628211ULL;
-    };
-
-    // Mix in file size first.
-    for (int i = 0; i < 8; ++i)
-    {
-        fnvStep(static_cast<uint8_t>((static_cast<uint64_t>(fileSize) >> (i * 8)) & 0xFF));
-    }
-
-    // Mix in offset marker to distinguish samples at different positions.
-    std::vector<uint8_t> buf(kSampleSize);
-    for (size_t sampleIdx = 0; sampleIdx < kNumSamples; ++sampleIdx)
-    {
-        const size_t offset = offsets[sampleIdx];
-
-        // Mix in offset as a position marker.
-        for (int i = 0; i < 8; ++i)
+        if (std::optional<FileSystem::FileFacts> onDisk = FileSystem::ReadFileFacts(path))
         {
-            fnvStep(static_cast<uint8_t>((offset >> (i * 8)) & 0xFF));
-        }
-
-        if (!in.SeekTo(offset))
-            continue;
-
-        const int64_t got = in.Read(buf.data(), kSampleSize);
-        for (int64_t i = 0; i < got; ++i)
-        {
-            fnvStep(buf[static_cast<size_t>(i)]);
+            if (size != 0)
+                onDisk->Size = size;
+            if (writeTime != 0)
+                onDisk->WriteTime = writeTime;
+            return std::move(*onDisk);
         }
     }
-
-    return HashToHex(h);
+    return {size, writeTime, ReadFileIdentity(path).ToString()};
 }
 
 static std::vector<std::filesystem::path> EnumerateAssetFilesOnDisk(const std::filesystem::path& root,
@@ -613,6 +564,18 @@ void AssetRegistry::RefreshProjectRedirectFlagLocked()
                                 std::memory_order_relaxed);
 }
 
+void AssetRegistry::RefreshOtherSourceRedirectFlagLocked()
+{
+    const AssetDatabase::IAssetStore* projectStore = ProjectStore();
+    const bool any = std::any_of(m_Sources.begin(), m_Sources.end(),
+                                 [projectStore](const SharedPtr<SourceEntry>& source)
+                                 {
+                                     const AssetDatabase::IAssetStore* store = source ? source->Store.get() : nullptr;
+                                     return store && store != projectStore && !store->EnumerateRedirects().empty();
+                                 });
+    m_OtherSourceHasRedirects.store(any, std::memory_order_relaxed);
+}
+
 SharedPtr<AssetRegistry::SourceEntry> AssetRegistry::ProjectSourcePinned() const
 {
     // Block A.2 pin point. Copy the SharedPtr under shared_lock so the
@@ -655,7 +618,7 @@ AssetRegistry::SourceEntry* AssetRegistry::FindSourceForPath(const std::filesyst
     // source against the precomputed RootPrefixKey. No syscalls — the old
     // shape ran TryMakeCanonicalRelativePath (2× fs::absolute) per source.
     // m_Sources is sorted by priority descending; first match wins.
-    const std::string pathKey = PathMapKey(NormalizePathForMap(absPath));
+    const std::string pathKey = PathMapKey(AssetPaths::NormalizePathForMap(absPath));
     for (auto& src : m_Sources)
     {
         if (PathKeyHasRootPrefix(pathKey, src->RootPrefixKey))
@@ -679,11 +642,79 @@ std::optional<std::filesystem::path> AssetRegistry::TryResolveIntoSource(const s
         if (FindSourceForPath(path))
             return std::nullopt;
     }
-    std::filesystem::path resolved = ResolveThroughLinks(path).lexically_normal();
-    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-    if (!FindSourceForPath(resolved))
+    std::filesystem::path resolved = FileSystem::PathAsOnDisk(path).lexically_normal();
+    const std::string resolvedKey = PathMapKey(AssetPaths::NormalizePathForMap(resolved));
+    std::filesystem::path linkedRoot;
+    {
+        std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+        if (FindSourceForPath(resolved))
+            return resolved;
+        // A source root spelled through a symbolic link holds the resolved path under its canonical key.
+        for (const auto& source : m_Sources)
+        {
+            if (PathKeyHasRootPrefix(resolvedKey, source->CanonicalRootPrefixKey))
+            {
+                linkedRoot = source->Root;
+                break;
+            }
+        }
+    }
+    if (linkedRoot.empty())
         return std::nullopt;
-    return resolved;
+    const std::filesystem::path linkedTarget = FileSystem::PathAsOnDisk(linkedRoot).lexically_normal();
+    std::filesystem::path spelled = linkedRoot / resolved.lexically_relative(linkedTarget);
+    // A link moved after the mount spells the path outside its root: give no answer, so that a caller does not recurse.
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    if (!FindSourceForPath(spelled))
+        return std::nullopt;
+    return spelled;
+}
+
+bool AssetRegistry::IsInsideAssetSource(const std::filesystem::path& path) const
+{
+    {
+        std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+        if (FindSourceForPath(path))
+            return true;
+    }
+    return IsOnAssetSourceDrive(path) && TryResolveIntoSource(path).has_value();
+}
+
+// The key of the root of `path`: on Windows its drive (for a share, its server), elsewhere "/". Empty for no root.
+static std::string RootPathKey(const std::filesystem::path& path)
+{
+    return PathMapKey(AssetPaths::NormalizePathForMap(path.root_path()));
+}
+
+bool AssetRegistry::IsOnAssetSourceDrive(const std::filesystem::path& path) const
+{
+    const std::string rootKey = RootPathKey(path);
+    if (rootKey.empty())
+        return false;
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    for (const auto& source : m_Sources)
+    {
+        if (rootKey == RootPathKey(PathFromMapKey(source->RootPrefixKey)) ||
+            rootKey == RootPathKey(PathFromMapKey(source->CanonicalRootPrefixKey)))
+            return true;
+    }
+    return false;
+}
+
+void AssetRegistry::WarnFileOutsideProject(const std::filesystem::path& asset, const std::filesystem::path& file) const
+{
+    const std::string assetText = PathToUtf8(FileSystem::PathAsOnDisk(asset));
+    // A file on no source's drive keeps its spelling: the warning reads no other drive or machine.
+    const std::string fileText = PathToUtf8(IsOnAssetSourceDrive(file) ? FileSystem::PathAsOnDisk(file) : file);
+    {
+        std::lock_guard<std::mutex> lock(m_OutsideFileWarnMutex);
+        if (!m_OutsideFilesWarned.insert(assetText + '\n' + fileText).second)
+            return;
+    }
+    Logger::Log::Warning("'{0}' names '{1}', which is outside the project: an export ships only files "
+                         "inside the project. Move '{1}' into the project's Assets folder and name it from '{0}' by "
+                         "its new place.",
+                         assetText, fileText);
 }
 
 bool AssetRegistry::TryBuildSourceScopedKeyForPath(const std::filesystem::path& absPath,
@@ -701,7 +732,7 @@ bool AssetRegistry::TryBuildSourceScopedKeyForPath(const std::filesystem::path& 
     // E4: prefix compare against the precomputed root keys; the source-
     // relative path is the suffix past the prefix (both sides are
     // NormalizePathForMap-normalized, so the suffix is already canonical).
-    const std::string pathKey = PathMapKey(NormalizePathForMap(absPath));
+    const std::string pathKey = PathMapKey(AssetPaths::NormalizePathForMap(absPath));
     for (const auto& src : m_Sources)
     {
         if (!src->DerivedIdentity)
@@ -756,7 +787,7 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
     // A store file other processes can reach gets an advisory lock beside it
     // before anything can write through it (see AssetSourceDesc).
     if (entry.StoreIsSharedAcrossProcesses)
-        store->SetCrossProcessWriteLockFile(entry.DbFile.string() + ".lock");
+        store->SetCrossProcessWriteLockFile(std::filesystem::path(entry.DbFile) += ".lock");
     {
         // F.1: time the JSONL load — at 50K records this is suspected to
         // dominate init residual.
@@ -766,23 +797,22 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
         std::string err;
         if (!store->LoadFromFile(entry.DbFile, &err))
         {
-            Logger::Log::Error("AssetRegistry: failed to load asset database '{}': {}", entry.DbFile.string(), err);
+            Logger::Log::Error("AssetRegistry: failed to load asset database '{}': {}", PathToUtf8(entry.DbFile), err);
             return false;
         }
         const auto fT1 = fclock::now();
         const size_t recCount = store->CountAssets();
         if (recCount >= 1000)
         {
-            std::fprintf(stderr,
-                "[F.1 init-prof] alias=%s jsonl-load=%.1fms records=%zu\n",
-                entry.Alias.c_str(), fmsd(fT1 - fT0).count(), recCount);
+            Logger::Log::Info("[F.1 init-prof] alias={} jsonl-load={:.1f}ms records={}",
+                              entry.Alias, fmsd(fT1 - fT0).count(), recCount);
         }
 
         const auto conflicts = store->GetLoadConflicts();
         if (!conflicts.empty())
         {
             Logger::Log::Error("AssetRegistry: detected {} conflicts while loading '{}'",
-                               conflicts.size(), entry.DbFile.string());
+                               conflicts.size(), PathToUtf8(entry.DbFile));
             for (const auto& c : conflicts)
             {
                 Logger::Log::Error("  {}", c);
@@ -812,7 +842,7 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
                 // mount: falling back to derived identity would silently mint
                 // different GUIDs and break every stored reference.
                 Logger::Log::Error("AssetRegistry: failed to load identity manifest '{}' for source '{}': {}",
-                                   entry.IdentityManifestFile.string(), entry.Alias, err);
+                                   PathToUtf8(entry.IdentityManifestFile), entry.Alias, err);
                 return false;
             }
 
@@ -858,20 +888,20 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
                 // the move is followed by an unconditional dirty reset.
                 manifestMergeDirty = true;
                 Logger::Log::Info("AssetRegistry: merged {} identity records from manifest '{}' into source '{}'",
-                                  merged, entry.IdentityManifestFile.string(), entry.Alias);
+                                  merged, PathToUtf8(entry.IdentityManifestFile), entry.Alias);
             }
             if (conflicts > 0)
             {
                 Logger::Log::Warning("AssetRegistry: source '{}' had {} local rows whose GUID diverged from "
                                      "the published manifest '{}'; published identity wins",
-                                     entry.Alias, conflicts, entry.IdentityManifestFile.string());
+                                     entry.Alias, conflicts, PathToUtf8(entry.IdentityManifestFile));
             }
         }
         else
         {
             Logger::Log::Warning("AssetRegistry: identity manifest '{}' for source '{}' does not exist; "
                                  "mounting with the local store only",
-                                 entry.IdentityManifestFile.string(), entry.Alias);
+                                 PathToUtf8(entry.IdentityManifestFile), entry.Alias);
         }
     }
 
@@ -893,7 +923,7 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
             if (!cache->Open(entry.CacheDbFile, &err))
             {
                 Logger::Log::Warning("AssetDbCache: failed to open '{}': {} (continuing without cache)",
-                                     entry.CacheDbFile.string(), err);
+                                     PathToUtf8(entry.CacheDbFile), err);
                 cache.reset();
             }
         }
@@ -959,6 +989,7 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
     // same behavior as before Phase 5.
     entry.SnapshotByPath.clear();
     entry.SnapshotDirMtimeByPath.clear();
+    entry.SnapshotNamesFilesTheStoreLacks = false;
     if (!entry.CacheDbFile.empty())
     {
         const std::filesystem::path snapshotFile = SourceSnapshotFilePath(entry.CacheDbFile);
@@ -1019,7 +1050,7 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
                 if (!mountMatches)
                 {
                     Logger::Log::Trace("AssetRegistry: snapshot for '{}' had mismatched mount root ('{}' vs '{}')",
-                                       entry.Alias, snapshotMountRoot.string(), entry.Root.string());
+                                       entry.Alias, PathToUtf8(snapshotMountRoot), PathToUtf8(entry.Root));
                 }
                 else if (!ignoreSigMatches)
                 {
@@ -1029,29 +1060,47 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
                 }
                 else
                 {
+                    // The snapshot is written from the store at shutdown. A store replaced outside the editor
+                    // (a version-control checkout) can lack files that the snapshot names.
+                    size_t filesNotInStore = 0;
                     entry.SnapshotByPath.reserve(records.size());
                     for (auto& r : records)
                     {
                         if (r.CanonicalPath.empty())
                             continue;
                         SnapshotFingerprint fp;
+                        fp.StoreHadRowAtLoad = entry.Store && entry.Store->LookupGuidByPath(r.CanonicalPath).has_value();
+                        if (!fp.StoreHadRowAtLoad)
+                            ++filesNotInStore;
                         fp.Mtime = r.Mtime;
                         fp.Size = r.Size;
                         fp.FileId = std::move(r.FileId);
                         fp.Hash = std::move(r.Hash);
+                        fp.WholeFileHash = r.WholeFileHash;
                         entry.SnapshotByPath.emplace(
                             AssetPaths::FoldStorePathKey(r.CanonicalPath), std::move(fp));
                     }
-                    entry.SnapshotDirMtimeByPath.reserve(directories.size());
-                    for (auto& d : directories)
+                    // The scan skips a folder that did not change. Keep the folder list only when the store holds
+                    // every file of the snapshot; otherwise the scan walks every folder and registers the files the
+                    // store lacks. The fingerprints stay, so these files keep their hashes.
+                    entry.SnapshotNamesFilesTheStoreLacks = filesNotInStore > 0;
+                    if (filesNotInStore > 0)
                     {
-                        if (d.CanonicalPath.empty())
-                            continue;
-                        entry.SnapshotDirMtimeByPath.emplace(std::move(d.CanonicalPath), d.Mtime);
+                        Logger::Log::Info("AssetRegistry: the asset database of '{}' has no record for {} file(s) "
+                                          "of the last session; this session scans every folder.",
+                                          entry.Alias, filesNotInStore);
                     }
-                    // F.5: capture the cache's mutation count baseline so the
-                    // Shutdown writer can detect "nothing changed since load"
-                    // and skip the rewrite.
+                    else
+                    {
+                        entry.SnapshotDirMtimeByPath.reserve(directories.size());
+                        for (auto& d : directories)
+                        {
+                            if (d.CanonicalPath.empty())
+                                continue;
+                            entry.SnapshotDirMtimeByPath.emplace(std::move(d.CanonicalPath), d.Mtime);
+                        }
+                    }
+                    // Shutdown compares this count to detect a session that changed nothing.
                     if (entry.Cache)
                         entry.SnapshotLoadTimeMutationCount = entry.Cache->GetMutationCount();
                     Logger::Log::Trace("AssetRegistry: loaded snapshot for '{}' ({} records, {} dirs)",
@@ -1062,7 +1111,7 @@ bool AssetRegistry::SetupSourceStore(SourceEntry& entry)
             else
             {
                 Logger::Log::Trace("AssetRegistry: skipping snapshot for '{}' at '{}': {}",
-                                   entry.Alias, snapshotFile.string(), err);
+                                   entry.Alias, PathToUtf8(snapshotFile), err);
             }
         }
     }
@@ -1145,11 +1194,11 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
     // run against a full-mount scan — never a partial view of the tree.
     SharedPtr<SourceEntry> scanned;
     {
-        const std::filesystem::path normDir = NormalizePathForMap(scanDirectory);
+        const std::filesystem::path normDir = AssetPaths::NormalizePathForMap(scanDirectory);
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
         for (const auto& src : m_Sources)
         {
-            if (src->HasStore() && NormalizePathForMap(src->Root) == normDir)
+            if (src->HasStore() && AssetPaths::NormalizePathForMap(src->Root) == normDir)
             {
                 scanned = src;
                 break;
@@ -1167,10 +1216,12 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
     if (DrainDisplacedIdentities(*scanned) > 0)
     {
         std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
-        // ResolveGuid chases the PROJECT store's redirects only, so only the
-        // project source arms the seam.
+        // ResolveGuid chases the PROJECT store's redirects only; another
+        // source's redirects arm the record lookup's reverse step only.
         if (scanned.get() == m_ProjectSource.get())
             m_ProjectHasRedirects.store(true, std::memory_order_relaxed);
+        else
+            m_OtherSourceHasRedirects.store(true, std::memory_order_relaxed);
     }
 
     SharedPtr<SourceEntry> pinned;
@@ -1193,7 +1244,8 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
     const bool storeDirty = AssetDatabase::StartupReconcileAssetDatabase(
         pinned->Root, pinned->IgnoreRules, *pinned->Store, pinned->Cache.get(),
         AssetDatabase::ReconcileIdentityScheme::Derived,
-        pinned->SnapshotByPath.empty() ? nullptr : &pinned->SnapshotByPath,
+        // The derived scheme reads no file snapshot, and loads write SnapshotByPath while this runs.
+        /*snapshotByPath*/ nullptr,
         pinned->SnapshotDirMtimeByPath.empty() ? nullptr : &pinned->SnapshotDirMtimeByPath,
         scanNewFiles, retention, stats, &heals, &collectedGhosts);
     const double reconMs =
@@ -1205,11 +1257,11 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
     // Threshold mirrors the F.1/F.3a 1000-record gate.
     if (const size_t reconRecords = pinned->Store->CountAssets(); reconRecords >= 1000)
     {
-        std::fprintf(stderr,
-            "[recon-prof] alias=%s scheme=derived records=%zu reconcile=%.1fms exist-checks=%zu "
-            "redirected=%zu heals-completed=%zu subasset-redirects=%zu stale-removed=%zu "
-            "ambiguous=%zu suggested=%zu\n",
-            pinned->Alias.c_str(), reconRecords, reconMs, stats.ExistenceChecks,
+        Logger::Log::Info(
+            "[recon-prof] alias={} scheme=derived records={} reconcile={:.1f}ms exist-checks={} "
+            "redirected={} heals-completed={} subasset-redirects={} stale-removed={} "
+            "ambiguous={} suggested={}",
+            pinned->Alias, reconRecords, reconMs, stats.ExistenceChecks,
             stats.Redirected, stats.HealsCompleted, stats.SubassetRedirects,
             stats.StaleRedirectsRemoved, stats.Ambiguous, stats.Suggested);
     }
@@ -1222,10 +1274,12 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
         std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
 
         // Redirects landed in this source's store; arm the resolve seam.
-        // ResolveGuid chases the PROJECT store's redirects only, so only the
-        // project source flips the flag.
+        // ResolveGuid chases the PROJECT store's redirects only; another
+        // source's redirects arm the record lookup's reverse step only.
         if (pinned.get() == m_ProjectSource.get())
             m_ProjectHasRedirects.store(true, std::memory_order_relaxed);
+        else
+            m_OtherSourceHasRedirects.store(true, std::memory_order_relaxed);
 
         // Healed ghosts were resident in-memory: PopulateHotCachesFromSource
         // loads every journal record whose (cache-resting) missing flag it
@@ -1238,6 +1292,7 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
                 const std::string pathKey = PathMapKey(meta->Path);
                 m_AssetSourceOwner.erase(pathKey);
                 ErasePathMappingLocked(pathKey);
+                RecordPathChangeLocked(pathKey);
             }
             UnindexResidentGuidLocked(heal.From);
             if (EraseAssetEntryLocked(heal.From))
@@ -1261,6 +1316,7 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
                     const std::string pathKey = PathMapKey(meta->Path);
                     m_AssetSourceOwner.erase(pathKey);
                     ErasePathMappingLocked(pathKey);
+                    RecordPathChangeLocked(pathKey);
                 }
                 UnindexResidentGuidLocked(ghost);
                 if (EraseAssetEntryLocked(ghost))
@@ -1283,6 +1339,8 @@ void AssetRegistry::ReconcileDerivedSourceAfterScan(
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
         if (pinned.get() == m_ProjectSource.get())
             RefreshProjectRedirectFlagLocked();
+        else
+            RefreshOtherSourceRedirectFlagLocked();
     }
 
     if (stats.Redirected > 0 || stats.HealsCompleted > 0)
@@ -1375,7 +1433,7 @@ bool AssetRegistry::ReconcileSourceStore(SourceEntry& entry)
             if (AssetDatabase::PruneIgnoredStoreRecords(entry.IgnoreRules, store, entry.Cache.get(), removed))
                 anyDirty = true;
             if (removed > 0)
-                Logger::Log::Info("AssetRegistry: pruned {} ignored records from '{}'", removed, entry.DbFile.string());
+                Logger::Log::Info("AssetRegistry: pruned {} ignored records from '{}'", removed, PathToUtf8(entry.DbFile));
         }
 
         // Normalize legacy "Assets/..." prefixed paths.
@@ -1384,7 +1442,7 @@ bool AssetRegistry::ReconcileSourceStore(SourceEntry& entry)
             if (AssetDatabase::NormalizeLegacyStorePathsIfNeeded(entry.Root, store, entry.Cache.get(), fixed, conflicts))
                 anyDirty = true;
             if (fixed > 0)
-                Logger::Log::Info("AssetRegistry: normalized {} legacy paths in '{}'", fixed, entry.DbFile.string());
+                Logger::Log::Info("AssetRegistry: normalized {} legacy paths in '{}'", fixed, PathToUtf8(entry.DbFile));
         }
 
         // Re-prune after normalization.
@@ -1430,10 +1488,10 @@ bool AssetRegistry::ReconcileSourceStore(SourceEntry& entry)
         // mirrors the F.1/F.3a 1000-record gate.
         if (const size_t reconRecords = store.CountAssets(); reconRecords >= 1000)
         {
-            std::fprintf(stderr,
-                "[recon-prof] alias=%s scheme=stored records=%zu reconcile=%.1fms exist-checks=%zu "
-                "moved=%zu hashes-reused=%zu ambiguous=%zu suggested=%zu\n",
-                entry.Alias.c_str(), reconRecords, reconMs, stats.ExistenceChecks,
+            Logger::Log::Info(
+                "[recon-prof] alias={} scheme=stored records={} reconcile={:.1f}ms exist-checks={} "
+                "moved={} hashes-reused={} ambiguous={} suggested={}",
+                entry.Alias, reconRecords, reconMs, stats.ExistenceChecks,
                 stats.Moved, stats.HashesReused, stats.Ambiguous, stats.Suggested);
         }
         if (stats.Moved > 0)
@@ -1467,15 +1525,8 @@ bool AssetRegistry::ReconcileSourceStore(SourceEntry& entry)
             if (!storedUnknown)
                 continue;
             const std::string ext = GetCompoundExtensionFromPath(rec.path);
-            AssetType inferred = AssetType::Unknown;
-            if (m_ParserRegistry)
-            {
-                const std::filesystem::path abs = NormalizePathForMap(entry.Root / std::filesystem::path(rec.path));
-                if (auto parser = m_ParserRegistry->FindParser(abs))
-                    inferred = parser->GetAssetType();
-            }
-            if (inferred == AssetType::Unknown)
-                inferred = m_TypeRegistry.GetAssetTypeFromExtension(ext);
+            const AssetType inferred =
+                ClassifyNormalizedPath(m_ParserRegistry, AssetPaths::NormalizePathForMap(entry.Root / PathFromUtf8(rec.path)));
             if (inferred == AssetType::Unknown)
                 continue;
             const bool allowUpgrade =
@@ -1559,7 +1610,7 @@ void AssetRegistry::PopulateHotCachesFromSource(SourceEntry& entry, Vector<Asset
                 md.Guid = derived;
         }
         // The record's spelling, which names the asset; md.Path is its map-key form.
-        std::filesystem::path spelledPath = entry.Root / std::filesystem::path(rec.path);
+        std::filesystem::path spelledPath = entry.Root / PathFromUtf8(rec.path);
         // Stored identity only: a package manifest's paths are folded by the
         // publishing host, so on a case-sensitive filesystem they must be
         // matched back to the real on-disk spelling. A derived-identity source
@@ -1573,20 +1624,20 @@ void AssetRegistry::PopulateHotCachesFromSource(SourceEntry& entry, Vector<Asset
                 if (!foldedPaths)
                     foldedPaths = AssetPaths::BuildFoldedPathIndex(entry.Root);
                 auto realIt = foldedPaths->find(ToLowerAscii(
-                    std::filesystem::path(rec.path).generic_string()));
+                    PathToUtf8(PathFromUtf8(rec.path))));
                 if (realIt != foldedPaths->end())
                     spelledPath = realIt->second;
             }
         }
-        md.Path = NormalizePathForMap(spelledPath);
+        md.Path = AssetPaths::NormalizePathForMap(spelledPath);
         if (snapFp)
         {
             md.LastModified = Int64ToFileTime(snapFp->Mtime);
             md.FileSize = static_cast<size_t>(snapFp->Size);
         }
 
-        md.Name = spelledPath.stem().string();
-        md.Extension = GetCompoundExtensionFromPath(md.Path.string());
+        md.Name = PathToUtf8(spelledPath.stem());
+        md.Extension = GetCompoundExtensionFromPath(PathToUtf8(md.Path));
         md.Type = (IsRecognizedAssetType(rec.type) && rec.type != AssetType::Unknown)
                       ? rec.type
                       : m_TypeRegistry.GetAssetTypeFromExtension(md.Extension);
@@ -1710,11 +1761,11 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
         if (ec)
         {
             Logger::Log::Warning("AssetRegistry::RegisterSource: could not create source directory '{}' for alias '{}': {}",
-                                 root.string(), normalizedAlias, ec.message());
+                                 PathToUtf8(root), normalizedAlias, ec.message());
         }
         else if (created)
         {
-            Logger::Log::Info("AssetRegistry: created source directory: {}", root.string());
+            Logger::Log::Info("AssetRegistry: created source directory: {}", PathToUtf8(root));
         }
     }
 
@@ -1778,7 +1829,7 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
                 Logger::Log::Error(
                     "AssetRegistry::RegisterSource: root '{}' of source '{}' overlaps existing "
                     "source '{}' at '{}' and one of them rejects overlapping roots",
-                    root.string(), normalizedAlias, existing->Alias, existing->Root.string());
+                    PathToUtf8(root), normalizedAlias, existing->Alias, PathToUtf8(existing->Root));
             }
             else
             {
@@ -1787,8 +1838,8 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
                     "symlink to '{}', which overlaps existing source '{}' at '{}' (resolves to '{}'), "
                     "and one of them rejects overlapping roots; mount a directory outside every "
                     "registered root",
-                    root.string(), normalizedAlias, canonicalRootPrefixKey, existing->Alias,
-                    existing->Root.string(), existing->CanonicalRootPrefixKey);
+                    PathToUtf8(root), normalizedAlias, canonicalRootPrefixKey, existing->Alias,
+                    PathToUtf8(existing->Root), existing->CanonicalRootPrefixKey);
             }
             return false;
         }
@@ -1828,6 +1879,7 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
         entry->RejectOverlappingRoots = source.RejectOverlappingRoots;
         entry->GhostRetentionSessions = source.GhostRetentionSessions;
         entry->CollectNeverHealableGhosts = source.CollectNeverHealableGhosts;
+        entry->InterfaceFolders = source.InterfaceFolders;
 
         // Compute DB paths.
         ResolveSourceDbPaths(source, *entry);
@@ -1874,9 +1926,9 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
             const size_t recCount = entry->Store->CountAssets();
             if (recCount >= 1000)
             {
-                std::fprintf(stderr,
-                    "[F.3a init-prof] alias=%s records=%zu setup-store=%.1fms reconcile=%.1fms populate=%.1fms\n",
-                    normalizedAlias.c_str(), recCount,
+                Logger::Log::Info(
+                    "[F.3a init-prof] alias={} records={} setup-store={:.1f}ms reconcile={:.1f}ms populate={:.1f}ms",
+                    normalizedAlias, recCount,
                     fmsd(fT1 - fT0).count(),
                     fmsd(fT2 - fT1).count(),
                     fmsd(fT3 - fT2).count());
@@ -1937,6 +1989,10 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
                 m_ProjectSource = entry;
                 RefreshProjectRedirectFlagLocked();
             }
+            else
+            {
+                RefreshOtherSourceRedirectFlagLocked();
+            }
             publishMs = fmsd(fclock::now() - sT0).count();
         }
 
@@ -1950,11 +2006,10 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
 
         if (stagedCount >= 1000)
         {
-            std::fprintf(stderr,
-                         "[S10 splice-prof] alias=%s records=%zu publish=%.2fms drain=%.2fms "
-                         "sections=%zu max-section=%.2fms sections>1ms=%zu\n",
-                         normalizedAlias.c_str(), stagedCount, publishMs, drainMs,
-                         drainStats.Sections, drainStats.MaxSectionMs, drainStats.SectionsOverMs);
+            Logger::Log::Info("[S10 splice-prof] alias={} records={} publish={:.2f}ms drain={:.2f}ms "
+                              "sections={} max-section={:.2f}ms sections>1ms={}",
+                              normalizedAlias, stagedCount, publishMs, drainMs,
+                              drainStats.Sections, drainStats.MaxSectionMs, drainStats.SectionsOverMs);
         }
     }
 
@@ -1999,7 +2054,7 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
                     else if (!err.empty())
                     {
                         Logger::Log::Warning("AssetDbCache: lazy open of '{}' failed: {} (continuing without cache)",
-                                             entry->CacheDbFile.string(), err);
+                                             PathToUtf8(entry->CacheDbFile), err);
                     }
                 }
             }
@@ -2028,7 +2083,7 @@ bool AssetRegistry::RegisterSource(const AssetSourceDesc& source)
         ScanDirectory(root, true);
     }
 
-    Logger::Log::Info("AssetRegistry: mounted source '{}' at '{}'", normalizedAlias, root.string());
+    Logger::Log::Info("AssetRegistry: mounted source '{}' at '{}'", normalizedAlias, PathToUtf8(root));
     return true;
 }
 
@@ -2082,7 +2137,7 @@ AssetRegistry::DrainStats AssetRegistry::DrainMountOverlay(std::string_view alia
                 // RetireStaleAliasesOnRegistrationLocked here: an interrupted
                 // heal's ghost record still carries the redirect the completion
                 // sweep finishes the heal with (InterruptedHealIsCompletedNextSession).
-                sectionDelta += CommitToGlobalMapsLocked(std::move(md)) - 1; // -1: left the overlay
+                sectionDelta += CommitToGlobalMapsLocked(std::move(md)).OccupancyDelta - 1; // -1: left the overlay
                 if (!m_PathClaims.empty())
                     m_PathClaims.erase(mdKey);
                 if (std::chrono::steady_clock::now() >= deadline)
@@ -2133,7 +2188,7 @@ bool AssetRegistry::IsStartupScanRunning(std::string_view sourceAlias) const
 
 void AssetRegistry::WaitForStartupScan(std::string_view sourceAlias)
 {
-    std::vector<std::future<size_t>> scans;
+    std::vector<std::future<AssetScanResult>> scans;
     {
         std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
         if (!m_Initialized)
@@ -2155,7 +2210,7 @@ void AssetRegistry::WaitForStartupScan(std::string_view sourceAlias)
     {
         try
         {
-            (void)scan.get();
+            WarnIfStartupScanFailed(scan.get());
         }
         catch (const std::exception& e)
         {
@@ -2202,7 +2257,7 @@ bool AssetRegistry::UnregisterSource(std::string_view sourceAlias)
     // transient a file-deleted-but-not-yet-unregistered asset already
     // presents, and the shape a streaming unmount needs (no frame hitch).
     SharedPtr<SourceEntry> pinned;
-    std::future<size_t> scanFuture;
+    std::future<AssetScanResult> scanFuture;
     {
         std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
         auto it = std::find_if(m_Sources.begin(), m_Sources.end(),
@@ -2222,25 +2277,21 @@ bool AssetRegistry::UnregisterSource(std::string_view sourceAlias)
             scanFuture = std::move(pinned->StartupScanFuture);
     }
 
-    // Off-lock: wait for the startup scan, then flush the store (same
-    // FlushInProgress claim protocol as TickPersistence, so an in-flight
-    // async flush is waited out rather than raced).
+    // Off-lock: wait for the startup scan, then flush the store under the
+    // source's one-writer claim, so an in-flight async flush is waited out
+    // rather than raced.
     if (scanFuture.valid())
     {
         try { (void)scanFuture.get(); } catch (...) {}
     }
-    WaitForFlushRelease(pinned->FlushInProgress, pinned->Alias, "UnregisterSource");
-    // IsReadOnly gate for consistency with Shutdown's flush: read-only
-    // mounts skip persistent writes. Moot in practice — immutable/read-only
-    // mounts reject mutations and never go dirty — but unmount must not be
-    // the one path that could write to a read-only mount's DB.
-    if (pinned->HasStore() && pinned->StoreDirty.load(std::memory_order_relaxed) &&
-        !pinned->IsReadOnly)
     {
-        bool expected = false;
-        if (pinned->FlushInProgress.compare_exchange_strong(expected, true))
+        const FlushClaim claim{pinned->FlushInProgress, pinned->Alias, "UnregisterSource"};
+        // A read-only mount is never written, as in Shutdown. It never goes
+        // dirty, but unmount must not be the one path that writes its
+        // database.
+        if (pinned->HasStore() && pinned->StoreDirty.load(std::memory_order_relaxed) &&
+            !pinned->IsReadOnly)
         {
-            FlushClaimRelease release{pinned->FlushInProgress};
             pinned->StoreDirty.store(false, std::memory_order_relaxed);
             std::string err;
             // This is the mount's last flush: there is no later tick to retry
@@ -2251,13 +2302,9 @@ bool AssetRegistry::UnregisterSource(std::string_view sourceAlias)
                                            AssetDatabase::StoreSaveWait::WaitForPeers))
             {
                 Logger::Log::Warning("AssetRegistry: failed to flush '{}' on unmount: {}",
-                                     pinned->DbFile.string(), err);
+                                     PathToUtf8(pinned->DbFile), err);
                 pinned->StoreDirty.store(true, std::memory_order_relaxed);
             }
-        }
-        else
-        {
-            WaitForFlushRelease(pinned->FlushInProgress, pinned->Alias, "UnregisterSource");
         }
     }
 
@@ -2289,21 +2336,21 @@ bool AssetRegistry::UnregisterSource(std::string_view sourceAlias)
             m_ProjectHasRedirects.store(false, std::memory_order_relaxed);
         }
         m_Sources.erase(it);
+        RefreshOtherSourceRedirectFlagLocked();
     }
 
     const size_t removedAssetCount = ownedGuids.size();
     const DrainStats evictStats = EvictSourceRecordsPaced(std::move(ownedGuids), {});
     if (removedAssetCount >= 1000)
     {
-        std::fprintf(stderr,
-                     "[S11 unmount-prof] alias=%s records=%zu evict-sections=%zu evict-max-section=%.2fms evict>1ms=%zu\n",
-                     normalized.c_str(), removedAssetCount,
-                     evictStats.Sections, evictStats.MaxSectionMs, evictStats.SectionsOverMs);
+        Logger::Log::Info("[S11 unmount-prof] alias={} records={} evict-sections={} evict-max-section={:.2f}ms evict>1ms={}",
+                          normalized, removedAssetCount,
+                          evictStats.Sections, evictStats.MaxSectionMs, evictStats.SectionsOverMs);
     }
 
     Logger::Log::Info("AssetRegistry: removed source '{}' mounted at '{}' (evicted {} hot-cache entries)",
                       normalized,
-                      removedRoot.string(),
+                      PathToUtf8(removedRoot),
                       removedAssetCount);
     return true;
 }
@@ -2329,7 +2376,7 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
     // budget-boxed section. [was: the entire rebind under the writer lock —
     // 23.6 s reader stall at 100k records.]
     SharedPtr<SourceEntry> oldEntry;
-    std::future<size_t> scanFuture;
+    std::future<AssetScanResult> scanFuture;
     {
         std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
         SourceEntry* entry = FindSourceByAlias(normalized);
@@ -2358,24 +2405,20 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
             scanFuture = std::move(oldEntry->StartupScanFuture);
     }
 
-    // Off-lock: wait for the startup scan, then flush the old store (same
-    // FlushInProgress claim protocol as TickPersistence). The old store
-    // stays OPEN and serving until the flip below, so identity resolution
-    // never degrades during the staging window.
+    // Off-lock: wait for the startup scan, then flush the old store under the
+    // source's one-writer claim. The old store serves lookups until the flip
+    // below, so identity resolution does not degrade while the new one stages.
     if (scanFuture.valid())
     {
         try { (void)scanFuture.get(); } catch (...) {}
     }
-    WaitForFlushRelease(oldEntry->FlushInProgress, oldEntry->Alias, "RebindSource");
-    // Same IsReadOnly gate as UnregisterSource/Shutdown: read-only mounts
-    // skip persistent writes (moot in practice — they never go dirty).
-    if (oldEntry->HasStore() && oldEntry->StoreDirty.load(std::memory_order_relaxed) &&
-        !oldEntry->IsReadOnly)
     {
-        bool expected = false;
-        if (oldEntry->FlushInProgress.compare_exchange_strong(expected, true))
+        const FlushClaim claim{oldEntry->FlushInProgress, oldEntry->Alias, "RebindSource"};
+        // Same IsReadOnly gate as UnregisterSource/Shutdown: read-only mounts
+        // skip persistent writes (moot in practice — they never go dirty).
+        if (oldEntry->HasStore() && oldEntry->StoreDirty.load(std::memory_order_relaxed) &&
+            !oldEntry->IsReadOnly)
         {
-            FlushClaimRelease release{oldEntry->FlushInProgress};
             oldEntry->StoreDirty.store(false, std::memory_order_relaxed);
             std::string err;
             // The old incarnation is about to be replaced and never ticks
@@ -2384,13 +2427,9 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
                                              AssetDatabase::StoreSaveWait::WaitForPeers))
             {
                 Logger::Log::Warning("AssetRegistry: failed to flush '{}' on rebind: {}",
-                                     oldEntry->DbFile.string(), err);
+                                     PathToUtf8(oldEntry->DbFile), err);
                 oldEntry->StoreDirty.store(true, std::memory_order_relaxed);
             }
-        }
-        else
-        {
-            WaitForFlushRelease(oldEntry->FlushInProgress, oldEntry->Alias, "RebindSource");
         }
     }
 
@@ -2420,6 +2459,7 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
     newEntry->RejectOverlappingRoots = oldEntry->RejectOverlappingRoots;
     newEntry->GhostRetentionSessions = oldEntry->GhostRetentionSessions;
     newEntry->CollectNeverHealableGhosts = oldEntry->CollectNeverHealableGhosts;
+    newEntry->InterfaceFolders = oldEntry->InterfaceFolders;
     newEntry->IdentityManifestFile = oldEntry->IdentityManifestFile;
 
     std::error_code ec;
@@ -2434,6 +2474,7 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
         std::lock_guard<std::mutex> logLock(m_MissingAssetLogMutex);
         m_IgnoredFolderWarnings.clear();
         m_IgnoredFolderByParent.clear();
+        m_UnsupportedAssetWarnings.clear();
     }
 
     const bool setupOk = SetupSourceStore(*newEntry);
@@ -2499,6 +2540,10 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
             m_ProjectSource = newEntry;
             RefreshProjectRedirectFlagLocked();
         }
+        else
+        {
+            RefreshOtherSourceRedirectFlagLocked();
+        }
     }
 
     // Paced: evict records the new DB no longer carries (GUIDs present in
@@ -2510,12 +2555,11 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
     const DrainStats drainStats = DrainMountOverlay(normalized);
     if (evictCandidates >= 1000)
     {
-        std::fprintf(stderr,
-                     "[S11 rebind-prof] alias=%s old-records=%zu evict-sections=%zu evict-max-section=%.2fms "
-                     "evict>1ms=%zu drain-sections=%zu drain-max-section=%.2fms drain>1ms=%zu\n",
-                     normalized.c_str(), evictCandidates,
-                     evictStats.Sections, evictStats.MaxSectionMs, evictStats.SectionsOverMs,
-                     drainStats.Sections, drainStats.MaxSectionMs, drainStats.SectionsOverMs);
+        Logger::Log::Info("[S11 rebind-prof] alias={} old-records={} evict-sections={} evict-max-section={:.2f}ms "
+                          "evict>1ms={} drain-sections={} drain-max-section={:.2f}ms drain>1ms={}",
+                          normalized, evictCandidates,
+                          evictStats.Sections, evictStats.MaxSectionMs, evictStats.SectionsOverMs,
+                          drainStats.Sections, drainStats.MaxSectionMs, drainStats.SectionsOverMs);
     }
 
     // The old incarnation's store/cache close when the last pin releases
@@ -2552,8 +2596,8 @@ bool AssetRegistry::RebindSource(std::string_view sourceAlias, const AssetSource
 
     Logger::Log::Info("AssetRegistry: remounted source '{}' from '{}' to '{}'",
                       normalized,
-                      oldRoot.string(),
-                      reboundRoot.string());
+                      PathToUtf8(oldRoot),
+                      PathToUtf8(reboundRoot));
     return true;
 }
 
@@ -2601,7 +2645,7 @@ AssetRegistry::TryGetCacheRoot(const std::filesystem::path& absPath) const
         return std::nullopt;
 
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-    const auto owner = m_AssetSourceOwner.find(PathMapKey(NormalizePathForMap(absPath)));
+    const auto owner = m_AssetSourceOwner.find(PathMapKey(AssetPaths::NormalizePathForMap(absPath)));
     const SourceEntry* src = owner != m_AssetSourceOwner.end()
         ? FindSourceByAlias(owner->second) : FindSourceForPath(absPath);
     if (!src)
@@ -2615,10 +2659,89 @@ bool AssetRegistry::AcceptsDerivedRecords(const std::filesystem::path& absPath) 
         return false;
 
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-    const auto owner = m_AssetSourceOwner.find(PathMapKey(NormalizePathForMap(absPath)));
+    const auto owner = m_AssetSourceOwner.find(PathMapKey(AssetPaths::NormalizePathForMap(absPath)));
     const SourceEntry* src = owner != m_AssetSourceOwner.end()
         ? FindSourceByAlias(owner->second) : FindSourceForPath(absPath);
     return src && !src->IsImmutable && !src->IsReadOnly;
+}
+
+// The SnapshotByPath key of absPath when the file is under the project source; false for any other file.
+// The key does not need the fingerprint cache: without it, the records stay in memory for the session.
+static bool TryMakeProjectSnapshotKey(const AssetRegistry::SourceEntry* project, const std::filesystem::path& assetRoot,
+                                      const std::filesystem::path& absPath, std::string& outKey)
+{
+    std::string canonicalRel;
+    if (!project || absPath.is_relative() ||
+        !AssetPaths::TryMakeCanonicalRelativePath(assetRoot, absPath, canonicalRel) || canonicalRel.empty())
+        return false;
+    outKey = AssetPaths::FoldStorePathKey(canonicalRel);
+    return true;
+}
+
+std::optional<AssetRegistry::WholeFileRecord> AssetRegistry::FindWholeFileRecord(
+    const std::filesystem::path& absPath) const
+{
+    const SharedPtr<SourceEntry> project = ProjectSourcePinned();
+    std::string key;
+    if (!TryMakeProjectSnapshotKey(project.get(), GetAssetRoot(), absPath, key))
+        return std::nullopt;
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    const auto it = project->SnapshotByPath.find(key);
+    if (it == project->SnapshotByPath.end())
+        return std::nullopt;
+    const SnapshotFingerprint& recorded = it->second;
+    return WholeFileRecord{{recorded.Size, recorded.Mtime, recorded.FileId}, recorded.WholeFileHash, recorded.Hash};
+}
+
+void AssetRegistry::RecordWholeFileHash(const GUID& guid, const std::filesystem::path& absPath,
+                                        const FileSystem::FileFacts& facts, uint64_t wholeFileHash,
+                                        std::string fingerprint) const
+{
+    const SharedPtr<SourceEntry> project = ProjectSourcePinned();
+    std::string key;
+    if (!TryMakeProjectSnapshotKey(project.get(), GetAssetRoot(), absPath, key))
+        return;
+    std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
+    const auto [it, added] = project->SnapshotByPath.try_emplace(key);
+    SnapshotFingerprint& record = it->second;
+    const FileSystem::FileFacts replacedFacts{record.Size, record.Mtime, record.FileId};
+    // Only a cache takes the refreshed rows, at shutdown.
+    if (project->Cache && !added && !guid.IsNull() && replacedFacts != facts)
+        project->RefreshedFingerprintRows.push_back({guid, facts, fingerprint, replacedFacts});
+    record.Size = facts.Size;
+    record.Mtime = facts.WriteTime;
+    record.FileId = facts.Id;
+    record.Hash = std::move(fingerprint);
+    record.WholeFileHash = wholeFileHash;
+    project->SnapshotGainedWholeFileHashes = true;
+}
+
+std::optional<uint64_t> AssetRegistry::TryGetWholeFileHash(const std::filesystem::path& absPath) const
+{
+    // Only the project source keeps whole-file records; any other file is hashed on each call.
+    std::string key;
+    if (!TryMakeProjectSnapshotKey(ProjectSourcePinned().get(), GetAssetRoot(), absPath, key))
+        return ComputeWholeFileHash(absPath);
+
+    const std::optional<FileSystem::FileFacts> facts = FileSystem::ReadFileFacts(absPath);
+    if (!facts)
+        return std::nullopt;
+    const std::optional<WholeFileRecord> recorded = FindWholeFileRecord(absPath);
+    if (recorded && recorded->WholeFileHash && recorded->Facts == *facts)
+        return recorded->WholeFileHash;
+
+    const std::optional<uint64_t> wholeFileHash = ComputeWholeFileHash(absPath);
+    if (!wholeFileHash)
+        return std::nullopt;
+    // The scan may have skipped this file (same size and time, or an unchanged folder), so the
+    // registry's fingerprint can be stale: take it again the way RegisterAsset does.
+    const bool stale = recorded && recorded->Facts != *facts;
+    std::string fingerprint = recorded ? recorded->Fingerprint : std::string{};
+    if (stale)
+        fingerprint = ComputeFingerprint(absPath, facts->Size);
+    RecordWholeFileHash(stale ? GetAssetGUID(absPath) : GUID::Null(), absPath, *facts, *wholeFileHash,
+                        std::move(fingerprint));
+    return wholeFileHash;
 }
 
 DerivedArtifactPolicy AssetRegistry::GetDerivedArtifactPolicy(const GUID& guid) const
@@ -2706,6 +2829,7 @@ std::vector<AssetSourceDesc> AssetRegistry::GetRegisteredSources() const
         desc.RejectOverlappingRoots = src->RejectOverlappingRoots;
         desc.GhostRetentionSessions = src->GhostRetentionSessions;
         desc.CollectNeverHealableGhosts = src->CollectNeverHealableGhosts;
+        desc.InterfaceFolders = src->InterfaceFolders;
         out.push_back(std::move(desc));
     }
     return out;
@@ -2734,6 +2858,47 @@ bool AssetRegistry::VisitSourceStoreRecords(
     return true;
 }
 
+std::vector<AssetDatabase::FolderShipRuleRecord> AssetRegistry::ListSourceFolderShipRules(
+    std::string_view sourceAlias) const
+{
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    const SourceEntry* src = FindSourceByAlias(sourceAlias);
+    if (!src || !src->HasStore())
+        return {};
+    return src->Store->ListFolderShipRules();
+}
+
+std::vector<std::string> AssetRegistry::ListSourceUnreadableFolderShipRules(std::string_view sourceAlias) const
+{
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    const SourceEntry* src = FindSourceByAlias(sourceAlias);
+    if (!src || !src->HasStore())
+        return {};
+    return src->Store->ListUnreadableFolderShipRules();
+}
+
+bool AssetRegistry::TryFindSourceOf(const std::filesystem::path& path, std::string& outAlias,
+                                    std::string& outRelativePath) const
+{
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    const SourceEntry* src = FindSourceForPath(path);
+    if (!src || !AssetPaths::TryMakeCanonicalRelativePath(src->Root, path, outRelativePath))
+        return false;
+    outAlias = src->Alias;
+    return true;
+}
+
+bool AssetRegistry::SetSourceFolderShipRule(std::string_view sourceAlias, const std::string& folder,
+                                            const std::string& ship)
+{
+    return WriteSourceFolderShipRule(sourceAlias, folder, &ship);
+}
+
+bool AssetRegistry::ClearSourceFolderShipRule(std::string_view sourceAlias, const std::string& folder)
+{
+    return WriteSourceFolderShipRule(sourceAlias, folder, nullptr);
+}
+
 GUID AssetRegistry::DeriveGuidForSourcePath(std::string_view sourceAlias,
                                             std::string_view relativePath)
 {
@@ -2753,7 +2918,7 @@ bool AssetRegistry::IsAssetPathAvailable(const std::filesystem::path& absolutePa
     if (std::filesystem::exists(absolutePath, error))
         return true;
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-    const auto normalized = NormalizePathForMap(absolutePath);
+    const auto normalized = AssetPaths::NormalizePathForMap(absolutePath);
     const auto* guid = FindPathGuidLocked(PathMapKey(normalized));
     const auto* source = FindSourceForPath(normalized);
     return guid && source && source->IsReadOnly;
@@ -2810,7 +2975,7 @@ std::string AssetRegistry::GetAssetSourceOwnerAlias(const std::filesystem::path&
 
     // Lock for the entire ProjectRoot() deref + map lookup.
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         path.is_relative() ? (ProjectRoot() / path) : path);
     auto ownerIt = m_AssetSourceOwner.find(PathMapKey(normPath));
     if (ownerIt == m_AssetSourceOwner.end())
@@ -2861,11 +3026,29 @@ bool AssetRegistry::Initialize(const std::filesystem::path& assetRoot,
 
     if (!RegisterSource(projectDesc))
     {
-        Logger::Log::Error("AssetRegistry: failed to register project source at '{}'", assetRoot.string());
+        Logger::Log::Error("AssetRegistry: failed to register project source at '{}'", PathToUtf8(assetRoot));
         return false;
     }
 
     return true;
+}
+
+// Writes the rows that TryGetWholeFileHash refreshed to the cache. A row is skipped when the cache row does not have
+// the facts it replaced: a later scan or registration wrote a newer row.
+static void WriteRefreshedFingerprintRows(AssetRegistry::SourceEntry& entry)
+{
+    if (!entry.Cache)
+        return;
+    for (const AssetRegistry::SourceEntry::RefreshedFingerprintRow& row : entry.RefreshedFingerprintRows)
+    {
+        AssetDatabase::IAssetDbCache::FileFingerprint current;
+        if (entry.Cache->TryGetFileFingerprint(row.Guid, current) && current.valid &&
+            FileSystem::FileFacts{current.size, current.mtime, current.fileId} != row.ReplacedFacts)
+            continue;
+        (void)entry.Cache->UpdateFileFingerprint(row.Guid, row.Facts.WriteTime, row.Facts.Size, row.Fingerprint,
+                                                 row.Facts.Id, nullptr);
+    }
+    entry.RefreshedFingerprintRows.clear();
 }
 
 void AssetRegistry::Shutdown()
@@ -2884,7 +3067,7 @@ void AssetRegistry::Shutdown()
             m_AsyncCoordinator->CancelScans();
 
         // Collect all scan futures so we can wait outside the lock.
-        std::vector<std::pair<SharedPtr<SourceEntry>, std::future<size_t>>> scans;
+        std::vector<std::pair<SharedPtr<SourceEntry>, std::future<AssetScanResult>>> scans;
         for (auto& src : m_Sources)
         {
             if (src->StartupScanFuture.valid())
@@ -2894,12 +3077,16 @@ void AssetRegistry::Shutdown()
 
         for (auto& [source, scan] : scans)
         {
-            try { (void)scan.get(); }
-            catch (const AssetScanCancelled&)
+            try
             {
-                Logger::Log::Info("AssetRegistry: shutdown stopped the startup scan of '{}' before it finished",
-                                  source->Alias);
-                cancelledScanSources.push_back(source);
+                const AssetScanResult result = scan.get();
+                if (result.Status == AssetScanStatus::Cancelled)
+                {
+                    Logger::Log::Info("AssetRegistry: shutdown stopped the startup scan of '{}' before it finished",
+                                      source->Alias);
+                    cancelledScanSources.push_back(source);
+                }
+                WarnIfStartupScanFailed(result);
             }
             catch (const std::exception& e)
             {
@@ -2912,37 +3099,6 @@ void AssetRegistry::Shutdown()
         }
     }
 
-    // Wait for any in-flight async flushes to complete before destroying sources.
-    // Bounded spin so a wedged job (e.g. JobSystem already torn down, unrecoverable
-    // disk error on the worker) can't deadlock shutdown. Individual flushes are
-    // seconds at most; 30s is a generous ceiling that still beats a hang.
-    {
-        constexpr auto kFlushWaitTimeout = std::chrono::seconds(30);
-        constexpr auto kPollInterval = std::chrono::milliseconds(5);
-
-        std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-        for (auto& src : m_Sources)
-        {
-            if (!src->FlushInProgress.load(std::memory_order_acquire))
-                continue;
-
-            const auto deadline = std::chrono::steady_clock::now() + kFlushWaitTimeout;
-            while (src->FlushInProgress.load(std::memory_order_acquire))
-            {
-                if (std::chrono::steady_clock::now() >= deadline)
-                {
-                    Logger::Log::Warning(
-                        "AssetRegistry: flush for source '{}' did not complete within {}s; "
-                        "proceeding with shutdown (in-flight write may leave a stale .tmp file)",
-                        src->Alias,
-                        std::chrono::duration_cast<std::chrono::seconds>(kFlushWaitTimeout).count());
-                    break;
-                }
-                std::this_thread::sleep_for(kPollInterval);
-            }
-        }
-    }
-
     // Block A.2: collect SharedPtr<SourceEntry> co-owners so the entries
     // outlive any pinned callers that grabbed them via ProjectSourcePinned()
     // before Shutdown ran. The actual flush + snapshot write happens
@@ -2951,11 +3107,34 @@ void AssetRegistry::Shutdown()
     // cache out of the SourceEntry (the previous pattern) would null the
     // UniquePtrs that pinned callers still expect to dereference.
     std::vector<SharedPtr<SourceEntry>> toFlush;
+    // Declared before the claims, so each source outlives its claim.
+    std::vector<SharedPtr<SourceEntry>> claimedSources;
+    std::vector<FlushClaim> claims;
 
     {
+        // One writer per store: shutdown writes each source under its claim, and waits for a background save that
+        // holds it. No path waits for a claim while it holds the registry's lock (the tick only tries the claim).
         std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
-        if (!m_Initialized)
-            return;
+        for (;;)
+        {
+            if (!m_Initialized)
+                return;
+            std::vector<SharedPtr<SourceEntry>> unclaimed;
+            for (auto& src : m_Sources)
+            {
+                if (src->Store && std::find(claimedSources.begin(), claimedSources.end(), src) == claimedSources.end())
+                    unclaimed.push_back(src);
+            }
+            if (unclaimed.empty())
+                break;
+            writeLock.unlock();
+            for (auto& src : unclaimed)
+            {
+                claims.emplace_back(src->FlushInProgress, src->Alias, "Shutdown");
+                claimedSources.push_back(std::move(src));
+            }
+            writeLock.lock();
+        }
 
         Logger::Log::Info("Shutting down Asset Registry");
 
@@ -2976,39 +3155,31 @@ void AssetRegistry::Shutdown()
         for (auto& sfPtr : toFlush)
         {
             auto& entry = *sfPtr;
+            WriteRefreshedFingerprintRows(entry);
             // Read-only mounts skip persistent writes (no flush, no snapshot).
             const bool dirty = entry.StoreDirty.load(std::memory_order_relaxed);
-            if (dirty && entry.Store && !entry.DbFile.empty() && !entry.IsReadOnly)
+            const bool writes = dirty && entry.Store && !entry.DbFile.empty() && !entry.IsReadOnly;
+            if (writes)
             {
                 std::string err;
                 // The last write this process will make: a refused save here
                 // is the edit gone, so it waits out a peer holding the store's
                 // write lock instead of warning and dropping it.
-                if (!entry.Store->SaveToFile(entry.DbFile, &err,
-                                             AssetDatabase::StoreSaveWait::WaitForPeers))
+                if (!entry.Store->SaveToFile(entry.DbFile, &err, AssetDatabase::StoreSaveWait::WaitForPeers))
                 {
                     Logger::Log::Warning("AssetRegistry: failed to flush '{}' on shutdown: {}",
-                                         entry.DbFile.string(), err);
+                                         PathToUtf8(entry.DbFile), err);
                 }
             }
 
-            // F.5: skip snapshot write when nothing has changed since the
-            // snapshot was loaded. Conditions:
-            //   - Snapshot was successfully loaded at Initialize
-            //     (entry.SnapshotByPath non-empty → there's a current
-            //     on-disk snapshot to keep using).
-            //   - Store hasn't been mutated (storeDirty == false).
-            //   - Cache hasn't been mutated since Initialize (mutation
-            //     count matches the load-time baseline).
-            //
-            // The dir-mtime trailer can drift slightly under this gate
-            // (e.g. someone touches a project dir mid-session via the
-            // file system without changing records), but the worst-case
-            // outcome is a no-op skip in next session's warm-start scan.
-            // Saves ~400ms at 50K shutdown.
+            // Shutdown skips the snapshot write when a snapshot loaded, the store is clean,
+            // the cache did not change since load, and the store holds every file that the
+            // snapshot names.
             const bool snapshotCanSkip =
                 !entry.SnapshotByPath.empty() &&
                 !entry.StoreDirty.load(std::memory_order_relaxed) &&
+                !entry.SnapshotGainedWholeFileHashes &&
+                !entry.SnapshotNamesFilesTheStoreLacks &&
                 entry.Cache &&
                 entry.Cache->GetMutationCount() == entry.SnapshotLoadTimeMutationCount;
 
@@ -3078,6 +3249,9 @@ void AssetRegistry::Shutdown()
                     r.Hash = fp.contentHash;
                     r.Guid = ar.guid.ToString();
                     r.TypeId = ar.typeId;
+                    if (const auto memo = entry.SnapshotByPath.find(AssetPaths::FoldStorePathKey(ar.path));
+                        memo != entry.SnapshotByPath.end())
+                        r.WholeFileHash = WholeFileHashForFingerprint(memo->second, fp);
                     records.push_back(std::move(r));
                 }
                 const auto fT2 = fclock::now();
@@ -3109,35 +3283,39 @@ void AssetRegistry::Shutdown()
                 std::vector<AssetDatabase::AssetSourceSnapshotDirectory> directories;
                 if (!scanCancelled)
                 {
-                    std::unordered_set<std::string> dirSet;
+                    FastHashSet<std::string> dirSet;
                     for (const auto& r : records)
                     {
-                        std::filesystem::path p(r.CanonicalPath);
+                        std::filesystem::path p = PathFromUtf8(r.CanonicalPath);
                         while (p.has_parent_path())
                         {
                             std::filesystem::path parent = p.parent_path();
                             if (parent.empty() || parent == p)
                                 break;
-                            std::string parentStr = parent.generic_string();
+                            std::string parentStr = PathToUtf8(parent);
                             if (parentStr.empty() || parentStr == ".")
                                 break;
-                            dirSet.insert(parentStr);
+                            dirSet.insert(std::move(parentStr));
                             p = std::move(parent);
                         }
                     }
 
+                    // A folder time proves "unchanged" only when it is one clock step older than these stats:
+                    // a later change then gets a later time. A change in the step of a newer time keeps that
+                    // time, so such a folder is stored as unproven and the next start walks it.
+                    const auto provenBefore = std::filesystem::file_time_type::clock::now() - kFileClockStep;
                     directories.reserve(dirSet.size());
                     for (const auto& canonicalRel : dirSet)
                     {
                         const std::filesystem::path absDir =
-                            entry.Root / std::filesystem::path(canonicalRel);
+                            entry.Root / PathFromUtf8(canonicalRel);
                         std::error_code mtEc;
                         const auto mtime = std::filesystem::last_write_time(absDir, mtEc);
                         if (mtEc)
                             continue;
                         AssetDatabase::AssetSourceSnapshotDirectory d;
                         d.CanonicalPath = canonicalRel;
-                        d.Mtime = FileTimeToInt64(mtime);
+                        d.Mtime = mtime <= provenBefore ? FileTimeToInt64(mtime) : kUnprovenDirectoryMtime;
                         directories.push_back(std::move(d));
                     }
                 }
@@ -3151,9 +3329,9 @@ void AssetRegistry::Shutdown()
 
                 if (records.size() >= 1000)
                 {
-                    std::fprintf(stderr,
-                        "[F.1 shutdown-prof] alias=%s records=%zu enumerate=%.1fms fingerprint-loop=%.1fms dir-stats=%.1fms binary-save=%.1fms\n",
-                        entry.Alias.c_str(), records.size(),
+                    Logger::Log::Info(
+                        "[F.1 shutdown-prof] alias={} records={} enumerate={:.1f}ms fingerprint-loop={:.1f}ms dir-stats={:.1f}ms binary-save={:.1f}ms",
+                        entry.Alias, records.size(),
                         fmsd(fT1 - fT0).count(),
                         fmsd(fT2 - fT1).count(),
                         fmsd(fT3 - fT2).count(),
@@ -3163,7 +3341,7 @@ void AssetRegistry::Shutdown()
                 if (!saveOk)
                 {
                     Logger::Log::Warning("AssetRegistry: failed to write snapshot for '{}' at '{}': {}",
-                                         entry.Alias, snapshotFile.string(), err);
+                                         entry.Alias, PathToUtf8(snapshotFile), err);
                 }
                 else
                 {
@@ -3172,10 +3350,13 @@ void AssetRegistry::Shutdown()
                 }
             }
         }
+        // The claims cover the writes only.
+        claims.clear();
 
         m_Sources.clear();
         m_ProjectSource.reset();
         m_ProjectHasRedirects.store(false, std::memory_order_relaxed);
+        m_OtherSourceHasRedirects.store(false, std::memory_order_relaxed);
         m_Initialized = false;
         m_AsyncCoordinator.reset();
         m_JobSystem = nullptr;
@@ -3188,7 +3369,17 @@ void AssetRegistry::Shutdown()
         m_MountOverlays.clear();
         m_PathClaims.clear();
         m_GuidRemaps.clear();
+        m_HasGuidRemaps.store(false, std::memory_order_relaxed);
         m_AssetCount.store(0, std::memory_order_relaxed);
+        m_MetaValueChanges.fetch_add(1u, std::memory_order_relaxed);
+    }
+    {
+        const auto lock = LockSessionMetaValues();
+        m_SessionMetaValues.Clear();
+    }
+    {
+        std::lock_guard<std::mutex> logLock(m_MissingAssetLogMutex);
+        m_UnsupportedAssetWarnings.clear();
     }
 
     // Drop our co-ownership of the captured entries. If any pinned callers
@@ -3235,24 +3426,29 @@ AssetType AssetRegistry::ClassifyAssetType(const std::filesystem::path& path) co
         assetRoot = ProjectRoot();
     }
 
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         path.is_relative() ? (assetRoot / path) : path);
+    return ClassifyNormalizedPath(parserRegistry, normPath);
+}
 
-    // Prefer parser-based classification when available (supports sniffing and multiple parsers per extension).
+AssetType AssetRegistry::ClassifyNormalizedPath(ParserRegistry* parserRegistry,
+                                                const std::filesystem::path& normPath) const
+{
+    // A parser can sniff the file. A parser that reads several types (the binary parser) gives Unknown, and the
+    // extension table names the type.
     if (parserRegistry)
     {
         if (auto parser = parserRegistry->FindParser(normPath))
         {
-            return parser->GetAssetType();
+            if (const AssetType parsed = parser->GetAssetType(); parsed != AssetType::Unknown)
+                return parsed;
         }
     }
 
-    // Fallback: extension-based mapping (fast and deterministic).
-    // Use compound-extension lookup so .humanoidrig.json / .profile.json /
-    // .retargetmap.json / .anim.json resolve to their registered types
-    // instead of collapsing to .json (Phase 16).
+    // The compound extension, so .humanoidrig.json, .profile.json and .retargetmap.json resolve to their registered
+    // types and not to .json.
     return m_TypeRegistry.GetAssetTypeFromExtension(
-        GetCompoundExtensionFromPath(normPath.string()));
+        GetCompoundExtensionFromPath(PathToUtf8(normPath)));
 }
 
 std::optional<AssetIgnoreRules::IgnoredFolder> AssetRegistry::FindIgnoredFolderCached(
@@ -3272,6 +3468,24 @@ std::optional<AssetIgnoreRules::IgnoredFolder> AssetRegistry::FindIgnoredFolderC
     return ignoredFolder;
 }
 
+void AssetRegistry::WarnUnsupportedAssetOnce(const std::filesystem::path& path,
+                                             std::string_view name,
+                                             std::string_view extension)
+{
+    const std::string_view unsupportedAudio = Audio::FindUnsupportedAudioExtensionFormat(extension);
+    if (unsupportedAudio.empty())
+        return;
+
+    const std::string key = PathMapKey(path);
+    {
+        std::lock_guard<std::mutex> logLock(m_MissingAssetLogMutex);
+        if (!m_UnsupportedAssetWarnings.insert(key).second)
+            return;
+    }
+
+    Logger::Log::Warning("{}", Audio::FormatUnsupportedAudioMessage(name, path, unsupportedAudio));
+}
+
 bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
 {
     // GetAssetRoot() takes a brief shared_lock + returns a copy, so the
@@ -3281,7 +3495,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
     // system; spelledPath keeps the caller's spelling for the store record and
     // the name (the store folds at comparison, AssetPaths::FoldStorePathKey).
     const std::filesystem::path spelledPath = path.is_relative() ? (projectRoot / path) : path;
-    const std::filesystem::path normPath = NormalizePathForMap(spelledPath);
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(spelledPath);
     const std::string normKey = PathMapKey(normPath);
 
     // Fast path: if the asset is already registered at this path, skip all
@@ -3308,7 +3522,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
         {
             Logger::Log::Trace("AssetRegistry::RegisterAsset: source '{}' is immutable; "
                                "rejecting registration of '{}'",
-                               src->Alias, normPath.string());
+                               src->Alias, PathToUtf8(normPath));
             return false;
         }
     }
@@ -3323,7 +3537,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
         {
             Logger::Log::Error("Asset file does not exist: {} (repeat misses "
                                "for this path are suppressed until it appears)",
-                               normPath.string());
+                               PathToUtf8(normPath));
         }
         return false;
     }
@@ -3335,7 +3549,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
         if (m_MissingAssetLogEpisodes.erase(normKey) > 0)
         {
             Logger::Log::Info("Asset file appeared: {} (missing-file episode cleared)",
-                              normPath.string());
+                              PathToUtf8(normPath));
         }
     }
 
@@ -3347,7 +3561,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
     // Directories are not assets; skip to avoid file_size() and other file-only operations.
     if (std::filesystem::is_directory(normPath))
     {
-        Logger::Log::Trace("Skipping directory (not an asset): {}", normPath.string());
+        Logger::Log::Trace("Skipping directory (not an asset): {}", PathToUtf8(normPath));
         return false;
     }
 
@@ -3367,7 +3581,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
             if (ignoredFolder)
             {
                 // A user sees the folder on disk, so the first skipped file says why.
-                const std::string folder = ignoredFolder->Folder.generic_string();
+                const std::string folder = PathToUtf8(ignoredFolder->Folder);
                 std::lock_guard<std::mutex> logLock(m_MissingAssetLogMutex);
                 if (m_IgnoredFolderWarnings.insert(folder).second)
                     Logger::Log::Warning("Files in {} are not registered as assets: {}. Rename or move the folder "
@@ -3377,7 +3591,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
             }
             if (rules.ShouldIgnoreCanonicalRelativePath(canonicalRel))
             {
-                Logger::Log::Trace("Skipping ignored asset file: {}", normPath.string());
+                Logger::Log::Trace("Skipping ignored asset file: {}", PathToUtf8(normPath));
                 return false;
             }
         }
@@ -3464,7 +3678,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
                 }
             }
 
-            Logger::Log::Trace("Asset already registered (non-persistent): {}", normPath.string());
+            Logger::Log::Trace("Asset already registered (non-persistent): {}", PathToUtf8(normPath));
             return true;
         }
 
@@ -3506,15 +3720,14 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
         {
             (void)pinnedCache->UpsertAsset(rec, nullptr);
 
-            int64_t size = 0;
-            int64_t mtime = 0;
-            if (TryGetFileStats(normPath, size, mtime))
+            if (const std::optional<FileSystem::FileFacts> onDisk = FileSystem::ReadFileFacts(normPath))
             {
-                const std::string fileId = ReadFileIdentity(normPath).ToString();
+                const int64_t size = onDisk->Size;
+                const int64_t mtime = onDisk->WriteTime;
+                const std::string& fileId = onDisk->Id;
 
-                // Phase 5 step 3: try snapshot-based hash reuse before
-                // recomputing. snapshotByPath is mutated only by
-                // SetupSourceStore under m_RegistryMutex writer lock; the
+                // Reuse the snapshot's hash before a new read. snapshotByPath is mutated only under the
+                // m_RegistryMutex writer lock (SetupSourceStore, TryGetWholeFileHash); the
                 // pin keeps the SourceEntry alive but doesn't synchronize
                 // with that writer. Take a shared lock to read snapshotByPath
                 // safely.
@@ -3550,7 +3763,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
             }
         }
 
-        Logger::Log::Trace("Asset already registered: {}", normPath.string());
+        Logger::Log::Trace("Asset already registered: {}", PathToUtf8(normPath));
         return true;
     }
 
@@ -3578,10 +3791,12 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
     metadata.Type = ClassifyAssetType(normPath);
     metadata.TypeId = AssetTypeToString(metadata.Type);
 
-    metadata.Name = spelledPath.stem().string();
-    metadata.Extension = GetCompoundExtensionFromPath(normPath.string());
+    metadata.Name = PathToUtf8(spelledPath.stem());
+    metadata.Extension = GetCompoundExtensionFromPath(PathToUtf8(normPath));
     metadata.LastModified = std::filesystem::last_write_time(normPath);
     metadata.FileSize = std::filesystem::file_size(normPath);
+    if (metadata.Type == AssetType::Unknown)
+        WarnUnsupportedAssetOnce(normPath, metadata.Name, metadata.Extension);
 
     // Resolve or create the GUID from the authoritative store / derived path id.
     std::string canonicalRel;
@@ -3760,8 +3975,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
         const int64_t mtime = FileTimeToInt64(metadata.LastModified);
         const std::string fileId = ReadFileIdentity(normPath).ToString();
 
-        // Phase 5 step 3: snapshot hash reuse on the new-asset path too.
-        // snapshotByPath is mutated only under m_RegistryMutex writer lock,
+        // Reuse the snapshot's hash on the new-asset path too. snapshotByPath is mutated only under m_RegistryMutex writer lock,
         // so we still need the shared lock to read it safely (the pin keeps
         // the SourceEntry alive but doesn't synchronize with that writer).
         std::string cachedHash;
@@ -3808,21 +4022,18 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
     std::filesystem::path healedRemapPath;
     {
         std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
-        // Another thread may have registered this asset while we were parsing
-        // metadata. If it committed the same GUID we adopted, this is a plain
-        // idempotent re-register. Otherwise converge the maps on our resolved
-        // GUID (with the S10 claim, a disagreement here means a deliberate
-        // rebind — relink/reconcile — landed mid-flight; racing fresh mints
-        // already converged at the claim).
+        // A path bound to our GUID, or to a GUID that the remaps lead to from ours,
+        // is an idempotent re-register. Any other binding is a rebind (relink or
+        // reconcile) that landed while we resolved: the maps converge on our GUID.
         if (const GUID* existingBinding = FindPathGuidLocked(normKey))
         {
             m_PathClaims.erase(normKey);
-            if (*existingBinding == metadata.Guid)
+            if (*existingBinding == metadata.Guid || ChaseSessionAliasLocked(metadata.Guid) == *existingBinding)
                 return true;
             ptrdiff_t occupancyDelta = 0;
             const GUID staleGuid = *existingBinding;
             if (const AssetMetadata* stale = FindAssetLocked(staleGuid);
-                stale && NormalizePathForMap(stale->Path) == normPath)
+                stale && AssetPaths::NormalizePathForMap(stale->Path) == normPath)
             {
                 UnindexResidentGuidLocked(staleGuid);
                 if (EraseAssetEntryLocked(staleGuid))
@@ -3883,8 +4094,8 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
                         "Asset identity is corrupt; rename one of the files.",
                         pinnedSource->Alias,
                         metadata.Guid.ToString(),
-                        existing->Path.string(),
-                        normPath.string());
+                        PathToUtf8(existing->Path),
+                        PathToUtf8(normPath));
                     return false;
                 }
             }
@@ -3915,7 +4126,6 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path)
     }
 
     Logger::Log::Trace("Registered asset: {} ({})", metadata.Name, metadata.Guid.ToString());
-    EnsureFbxMirrorAxesMeta(normPath);
     return true;
 }
 
@@ -3941,7 +4151,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path, std::string
         return false;
 
     const std::filesystem::path projectRoot = GetAssetRoot();
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         path.is_relative() ? (projectRoot / path) : path);
     const std::string normKey = PathMapKey(normPath);
 
@@ -4008,8 +4218,8 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path, std::string
             "this project won't open correctly on case-insensitive filesystems "
             "(Windows/macOS).",
             normalizedAlias,
-            mdCheck->Path.string(),
-            normPath.string());
+            PathToUtf8(mdCheck->Path),
+            PathToUtf8(normPath));
     }
 
     if (const GUID* boundGuid = FindPathGuidLocked(normKey))
@@ -4048,6 +4258,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path, std::string
             // two overlapping sources must not form a lookup cycle.
             m_GuidRemaps.erase(derivedGuid);
             m_GuidRemaps[existingGuid] = derivedGuid;
+            m_HasGuidRemaps.store(true, std::memory_order_relaxed);
 
             // Persist into the source's local store / cache if configured.
             if (src->HasStore())
@@ -4068,7 +4279,7 @@ bool AssetRegistry::RegisterAsset(const std::filesystem::path& path, std::string
 
             Logger::Log::Info(
                 "AssetRegistry: reassigned '{}' from {} to derived {} (source '{}')",
-                normPath.string(),
+                PathToUtf8(normPath),
                 existingGuid.ToString(),
                 derivedGuid.ToString(),
                 normalizedAlias);
@@ -4142,11 +4353,11 @@ bool AssetRegistry::TryComputeCanonicalRelativePath(const std::filesystem::path&
 std::unordered_map<std::string, AssetRegistry::SnapshotFingerprint>
 AssetRegistry::CopySnapshotByPathForRoot(const std::filesystem::path& directory) const
 {
-    const std::filesystem::path normDir = NormalizePathForMap(directory);
+    const std::filesystem::path normDir = AssetPaths::NormalizePathForMap(directory);
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
     for (const auto& src : m_Sources)
     {
-        if (NormalizePathForMap(src->Root) == normDir && !src->SnapshotByPath.empty())
+        if (AssetPaths::NormalizePathForMap(src->Root) == normDir && !src->SnapshotByPath.empty())
         {
             // Single copy under shared lock; callers can use it lock-free.
             return src->SnapshotByPath;
@@ -4158,11 +4369,11 @@ AssetRegistry::CopySnapshotByPathForRoot(const std::filesystem::path& directory)
 std::unordered_map<std::string, int64_t>
 AssetRegistry::CopyDirectoryMtimesByPathForRoot(const std::filesystem::path& directory) const
 {
-    const std::filesystem::path normDir = NormalizePathForMap(directory);
+    const std::filesystem::path normDir = AssetPaths::NormalizePathForMap(directory);
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
     for (const auto& src : m_Sources)
     {
-        if (NormalizePathForMap(src->Root) == normDir && !src->SnapshotDirMtimeByPath.empty())
+        if (AssetPaths::NormalizePathForMap(src->Root) == normDir && !src->SnapshotDirMtimeByPath.empty())
         {
             return src->SnapshotDirMtimeByPath;
         }
@@ -4190,9 +4401,8 @@ Result<GUID, AssetError> AssetRegistry::RegisterAssetByPath(const std::filesyste
 // S10 overlay-aware accessors (contracts in AssetRegistry.h).
 // ------------------------------------------------------------------
 
-// Chain cap for S10c remap aliases: overlap re-claims are one hop in
-// practice (project GUID -> derived editor GUID); the cap only guards a
-// pathological alias cycle from ever spinning a lookup.
+// Chain cap for the session's remap aliases, shared by the chase and the two record lookups.
+// Each source over one folder adds at most one hop. The chase logs a chain longer than the cap.
 static constexpr int kGuidRemapMaxChase = 4;
 
 const GUID* AssetRegistry::FindPathGuidLocked(std::string_view pathKey) const
@@ -4213,10 +4423,20 @@ const GUID* AssetRegistry::FindPathGuidLocked(std::string_view pathKey) const
     return (it != shard.end()) ? &it->second : nullptr;
 }
 
+const GUID* AssetRegistry::FindGuidAtPathLocked(const std::filesystem::path& path) const
+{
+    std::array<char, kPathMapKeyBufferSize> buffer;
+    // The stack key equals PathMapKey(AssetPaths::NormalizePathForMap(path)) for every path that it accepts.
+    if (const std::string_view key = AssetPaths::TryWriteNormalPathKey(path, !FileSystem::IsCaseSensitive(), buffer);
+        !key.empty())
+        return FindPathGuidLocked(key);
+    return FindPathGuidLocked(PathMapKey(AssetPaths::NormalizePathForMap(path.is_relative() ? (ProjectRoot() / path) : path)));
+}
+
 const AssetMetadata* AssetRegistry::FindAssetLocked(const GUID& guid) const
 {
-    // Primary probes first; the S10c remap-alias chase below runs only on a
-    // total miss, so direct hits never pay for it.
+    // ChaseSessionAliasLocked's walk, inline: it returns the record of the probe that finds it,
+    // so a direct hit costs one probe, and it finds nothing past kGuidRemapMaxChase.
     GUID current = guid;
     for (int depth = 0; depth < kGuidRemapMaxChase; ++depth)
     {
@@ -4238,6 +4458,28 @@ const AssetMetadata* AssetRegistry::FindAssetLocked(const GUID& guid) const
     return nullptr;
 }
 
+GUID AssetRegistry::ChaseSessionAliasLocked(const GUID& guid) const
+{
+    if (m_GuidRemaps.empty())
+        return guid;
+    GUID current = guid;
+    for (int depth = 0; depth < kGuidRemapMaxChase; ++depth)
+    {
+        if (FindAssetPrimaryLocked(current))
+            return current;
+        auto remapIt = m_GuidRemaps.find(current);
+        if (remapIt == m_GuidRemaps.end() || remapIt->second == current)
+            return current;
+        current = remapIt->second;
+    }
+    // A longer chain stops short of its newest GUID, so a commit can evict that GUID's binding.
+    if (const auto remapIt = m_GuidRemaps.find(current);
+        !FindAssetPrimaryLocked(current) && remapIt != m_GuidRemaps.end() && remapIt->second != current)
+        Logger::Log::Warning("AssetRegistry: the remap chain from {} is longer than {} steps and stops at {}",
+                             guid.ToString(), kGuidRemapMaxChase, current.ToString());
+    return current;
+}
+
 const AssetMetadata* AssetRegistry::FindAssetPrimaryLocked(const GUID& guid) const
 {
     const AssetShardMap& shard = AssetShard(guid);
@@ -4253,6 +4495,7 @@ const AssetMetadata* AssetRegistry::FindAssetPrimaryLocked(const GUID& guid) con
 
 AssetMetadata* AssetRegistry::FindAssetMutableLocked(const GUID& guid)
 {
+    // The walk of FindAssetLocked, for a record that the caller can change.
     GUID current = guid;
     for (int depth = 0; depth < kGuidRemapMaxChase; ++depth)
     {
@@ -4299,14 +4542,13 @@ bool AssetRegistry::ErasePathMappingLocked(std::string_view pathKey)
 
 bool AssetRegistry::EraseAssetEntryLocked(const GUID& guid)
 {
-    if (AssetShard(guid).erase(guid) > 0)
-        return true;
-    for (const auto& overlay : m_MountOverlays)
-    {
-        if (overlay->Assets.erase(guid) > 0)
-            return true;
-    }
-    return false;
+    bool erased = AssetShard(guid).erase(guid) > 0;
+    for (auto overlay = m_MountOverlays.begin(); !erased && overlay != m_MountOverlays.end(); ++overlay)
+        erased = (*overlay)->Assets.erase(guid) > 0;
+    // A rebind or a remap erases one record and inserts another, so the asset count can stay the same.
+    if (erased)
+        m_MetaValueChanges.fetch_add(1u, std::memory_order_relaxed);
+    return erased;
 }
 
 GUID AssetRegistry::ClaimPathGuidLocked(const std::string& pathKey, const GUID& candidate)
@@ -4435,6 +4677,7 @@ AssetRegistry::DrainStats AssetRegistry::EvictSourceRecordsPaced(FastHashSet<GUI
                     bindIt != pathShard.end() && bindIt->second == guid)
                 {
                     pathShard.erase(bindIt);
+                    RecordPathChangeLocked(pathKey);
                 }
                 shard.erase(guid);
                 --sectionDelta;
@@ -4485,7 +4728,10 @@ void AssetRegistry::RetireStaleAliasesOnRegistrationLocked(const GUID& guid)
     // resurfacing — and answering with the migrated asset — once the
     // registration is unregistered again.
     if (!m_GuidRemaps.empty())
+    {
         m_GuidRemaps.erase(guid);
+        m_HasGuidRemaps.store(!m_GuidRemaps.empty(), std::memory_order_relaxed);
+    }
 
     // TryGetAssetMetadata prefers a redirect's chased target over a direct
     // record whenever the target record is live, so a redirect whose source
@@ -4576,6 +4822,8 @@ bool AssetRegistry::TryHealRenameKeptIdentityLocked(const GUID& collidingGuid,
         ++occupancyDelta;
     ApplyAssetCountDelta(occupancyDelta);
     PathShard(holderKey)[holderKey] = holderDerived;
+    // A scan can hold the holder's path under the colliding GUID.
+    RecordPathChangeLocked(holderKey);
     IndexResidentGuidLocked(holderDerived, md.Path);
 
     // No session alias from the colliding GUID: the registrant claims it as
@@ -4583,6 +4831,7 @@ bool AssetRegistry::TryHealRenameKeptIdentityLocked(const GUID& collidingGuid,
     // carries. An alias FROM the migrated asset's new identity would be
     // stale the moment it becomes a primary.
     m_GuidRemaps.erase(holderDerived);
+    m_HasGuidRemaps.store(!m_GuidRemaps.empty(), std::memory_order_relaxed);
 
     // Store: the migrated asset's row moves to its path-derived identity,
     // carrying its kv whole (subasset derive keys included — the stale-redirect
@@ -4620,7 +4869,7 @@ bool AssetRegistry::TryHealRenameKeptIdentityLocked(const GUID& collidingGuid,
     Logger::Log::Info(
         "AssetRegistry: rename-kept identity {} released for re-registration; the renamed "
         "asset at '{}' now owns its path-derived GUID {}",
-        collidingGuid.ToString(), md.Path.string(), holderDerived.ToString());
+        collidingGuid.ToString(), PathToUtf8(md.Path), holderDerived.ToString());
     outMigratedTo = holderDerived;
     return true;
 }
@@ -4650,45 +4899,37 @@ void AssetRegistry::CommitMetadataToMapsLocked(const AssetMetadata& md)
             }
             overlay->Assets.erase(md.Guid);
             --occupancyDelta;
-            occupancyDelta += CommitToGlobalMapsLocked(std::move(promoted));
+            occupancyDelta += CommitToGlobalMapsLocked(std::move(promoted)).OccupancyDelta;
             break;
         }
     }
-    occupancyDelta += CommitToGlobalMapsLocked(md);
+    const GlobalMapsCommit commit = CommitToGlobalMapsLocked(md);
+    occupancyDelta += commit.OccupancyDelta;
     ApplyAssetCountDelta(occupancyDelta);
     // S10 claim consumption: the path's identity is now committed; any
     // pending first-mint claim for it is settled.
     if (!m_PathClaims.empty())
         m_PathClaims.erase(PathMapKey(md.Path));
-    RetireStaleAliasesOnRegistrationLocked(md.Guid);
+    // Retire by the committed GUID: a record that carries a superseded GUID commits under the GUID
+    // its remaps lead to, and the aliases to that GUID must stay.
+    RetireStaleAliasesOnRegistrationLocked(commit.Guid);
 }
 
-ptrdiff_t AssetRegistry::CommitToGlobalMapsLocked(AssetMetadata md)
+AssetRegistry::GlobalMapsCommit AssetRegistry::CommitToGlobalMapsLocked(AssetMetadata md)
 {
     // Update in-memory maps. If the asset is already registered, refresh its
     // metadata (especially derived dependencies computed by async tasks).
-    //
-    // A registration can arrive carrying a GUID this registry has already
-    // superseded: the async scan resolves identities OUTSIDE the writer lock,
-    // so a chunk resolved before a derived-identity reassignment still holds
-    // the old snapshot GUID when it commits (cold-boot TOCTOU). If the remap
-    // table says the incoming GUID was superseded by the GUID currently bound
-    // to the SAME path, this is a stale-identity metadata refresh, not a new
-    // binding — re-key it to the superseding identity. Without this, the
-    // path-eviction below destroys the derived mapping that consumers (e.g.
-    // the UI stylesheet cascade) captured moments earlier, and their GUIDs
-    // resolve to nothing for the rest of the session.
-    if (!m_GuidRemaps.empty())
+
+    // A scan resolves GUIDs outside the writer lock, so a record can carry a GUID that a
+    // remap replaced since then. When the remaps lead to the GUID bound at the record's
+    // path, the record commits under that GUID, so the eviction below keeps the remap.
+    if (m_GuidRemaps.find(md.Guid) != m_GuidRemaps.end())
     {
-        auto remapIt = m_GuidRemaps.find(md.Guid);
-        if (remapIt != m_GuidRemaps.end() && remapIt->second != md.Guid)
-        {
-            const std::string staleKey = PathMapKey(md.Path);
-            PathShardMap& staleShard = PathShard(staleKey);
-            auto itStale = staleShard.find(staleKey);
-            if (itStale != staleShard.end() && itStale->second == remapIt->second)
-                md.Guid = remapIt->second;
-        }
+        const std::string staleKey = PathMapKey(md.Path);
+        PathShardMap& staleShard = PathShard(staleKey);
+        auto itStale = staleShard.find(staleKey);
+        if (itStale != staleShard.end() && ChaseSessionAliasLocked(md.Guid) == itStale->second)
+            md.Guid = itStale->second;
     }
 
     // Mutation ordering note: the shards are FastHashMap (open addressing) —
@@ -4728,11 +4969,13 @@ ptrdiff_t AssetRegistry::CommitToGlobalMapsLocked(AssetMetadata md)
         {
             const GUID other = itPath->second;
             Logger::Log::Warning("AssetRegistry: RegisterAssetMetadata path '{}' is already registered ({}); overriding mapping",
-                                 md.Path.string(), other.ToString());
+                                 PathToUtf8(md.Path), other.ToString());
             UnindexResidentGuidLocked(other);
             if (AssetShard(other).erase(other) > 0) // may invalidate itExisting (same shard case)
                 --occupancyDelta;
             destShard.erase(itPath);
+            // The path now names another GUID, also when the insert below keeps the asset count the same.
+            m_MetaValueChanges.fetch_add(1u, std::memory_order_relaxed);
         }
     }
 
@@ -4789,14 +5032,14 @@ ptrdiff_t AssetRegistry::CommitToGlobalMapsLocked(AssetMetadata md)
         ++occupancyDelta;
     }
     PathShard(mdKey)[mdKey] = mdGuid;
-    return occupancyDelta;
+    return {occupancyDelta, mdGuid};
 }
 
 bool AssetRegistry::RegisterAssetMetadata(const AssetMetadata& metadata)
 {
     if (metadata.Guid.IsNull())
     {
-        Logger::Log::Error("Cannot register asset with null GUID: {}", metadata.Path.string());
+        Logger::Log::Error("Cannot register asset with null GUID: {}", PathToUtf8(metadata.Path));
         return false;
     }
 
@@ -4805,7 +5048,7 @@ bool AssetRegistry::RegisterAssetMetadata(const AssetMetadata& metadata)
     // the map-key form (see RegisterAsset).
     const std::filesystem::path spelledPath =
         metadata.Path.is_relative() ? (projectRoot / metadata.Path) : metadata.Path;
-    const std::filesystem::path normPath = NormalizePathForMap(spelledPath);
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(spelledPath);
 
     // F.1 (defense-in-depth): if the path falls under an immutable source,
     // refuse the registration. RegisterAsset's gate already covers the
@@ -4819,7 +5062,7 @@ bool AssetRegistry::RegisterAssetMetadata(const AssetMetadata& metadata)
         {
             Logger::Log::Trace("AssetRegistry::RegisterAssetMetadata: source '{}' is immutable; "
                                "rejecting metadata registration of '{}'",
-                               src->Alias, normPath.string());
+                               src->Alias, PathToUtf8(normPath));
             return false;
         }
     }
@@ -4894,33 +5137,13 @@ bool AssetRegistry::RegisterAssetMetadata(const AssetMetadata& metadata)
             {
                 (void)cache->UpsertAsset(rec, nullptr);
 
-                // Populate the file fingerprint here too. RegisterAsset has
-                // a parallel block that does this for the test-thread / hot
-                // path, but the scan-driven RegistryUpdateTask comes through
-                // here, and without fingerprint persistence cross-session
-                // reconciliation (rename detection, move-by-hash) can't find
-                // the asset's prior identity. Fixed bug surfaced by
-                // SparseHashReconciliationForLargeFiles: scan would win the
-                // race vs the test's direct RegisterAsset, leaving the cache
-                // with the asset record but no fingerprint, so session 2's
-                // missingByFileId/missingByHashSize maps were empty and the
-                // moved file got re-GUID'd as brand-new.
-                int64_t size = static_cast<int64_t>(metadata.FileSize);
-                int64_t mtime = FileTimeToInt64(metadata.LastModified);
-                if (size == 0 || mtime == 0)
-                {
-                    // Scan path passes us metadata that may have been
-                    // computed long before this task ran. Re-stat now so
-                    // the fingerprint matches current disk state.
-                    int64_t curSize = 0;
-                    int64_t curMtime = 0;
-                    if (TryGetFileStats(normPath, curSize, curMtime))
-                    {
-                        if (size == 0)  size  = curSize;
-                        if (mtime == 0) mtime = curMtime;
-                    }
-                }
-                const std::string fileId = ReadFileIdentity(normPath).ToString();
+                // The scan saves the file's fingerprint with its record, so the next session's reconcile can find
+                // a moved file by its file id or by its hash and size. The scan's metadata can be older than this task: a zero size or time is read from the disk now.
+                const FileSystem::FileFacts scanned = ScannedFileFacts(
+                    normPath, static_cast<int64_t>(metadata.FileSize), FileTimeToInt64(metadata.LastModified));
+                const int64_t size = scanned.Size;
+                const int64_t mtime = scanned.WriteTime;
+                const std::string& fileId = scanned.Id;
 
                 std::string cachedHash;
                 int64_t cachedMtime = 0;
@@ -4986,7 +5209,7 @@ bool AssetRegistry::RegisterAssetMetadata(const AssetMetadata& metadata)
         {
             Logger::Log::Trace("AssetRegistry::RegisterAssetMetadata: '{}' is outside the project root "
                                "and has no writable owning store; registering in-memory only",
-                               normPath.string());
+                               PathToUtf8(normPath));
         }
     }
 
@@ -5002,11 +5225,11 @@ bool AssetRegistry::RegisterAssetMetadata(const AssetMetadata& metadata)
     md.Path = normPath;
     if (md.Name.empty())
     {
-        md.Name = spelledPath.stem().string();
+        md.Name = PathToUtf8(spelledPath.stem());
     }
     if (md.Extension.empty())
     {
-        md.Extension = GetCompoundExtensionFromPath(normPath.string());
+        md.Extension = GetCompoundExtensionFromPath(PathToUtf8(normPath));
     }
     if (!IsRecognizedAssetType(md.Type) || md.Type == AssetType::Unknown)
     {
@@ -5048,9 +5271,159 @@ bool AssetRegistry::RegisterAssetMetadata(const AssetMetadata& metadata)
     return true;
 }
 
+AssetRegistry::ScanRead::ScanRead(ScanRead&& other) noexcept
+    : m_Registry(std::exchange(other.m_Registry, nullptr)), m_Mark(other.m_Mark)
+{
+}
+
+void AssetRegistry::ScanRead::End()
+{
+    if (AssetRegistry* registry = std::exchange(m_Registry, nullptr))
+        registry->EndScanRead();
+}
+
+AssetRegistry::ScanRead AssetRegistry::BeginScanRead()
+{
+    std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
+    ++m_OpenScanReads;
+    return ScanRead(*this, m_PathChangeCount);
+}
+
+void AssetRegistry::EndScanRead()
+{
+    std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
+    assert(m_OpenScanReads > 0);
+    if (--m_OpenScanReads == 0)
+        m_PathChangesDuringScanReads.clear();
+}
+
+// Requires the writer lock. Records the change only while a scan read is open: no commit can hold older facts otherwise.
+void AssetRegistry::RecordPathChangeLocked(std::string_view pathKey)
+{
+    if (m_OpenScanReads > 0)
+        m_PathChangesDuringScanReads[std::string(pathKey)] = ++m_PathChangeCount;
+}
+
+bool AssetRegistry::IsPathChangedAfterLocked(std::string_view pathKey, std::optional<uint64_t> scanReadMark) const
+{
+    if (!scanReadMark || m_PathChangesDuringScanReads.empty())
+        return false;
+    const auto it = m_PathChangesDuringScanReads.find(pathKey);
+    return it != m_PathChangesDuringScanReads.end() && it->second > *scanReadMark;
+}
+
+// Call with no registry lock held. The same durable state as TryUnregisterAssetByPath writes for a
+// source that keeps tombstones, or the removal for one that does not. The dirty flag is set after each store
+// change: a save that clears it earlier leaves that change out of the file.
+void AssetRegistry::RewriteUnregisterTombstone(SourceEntry& source, const GUID& guid, const std::string& rel)
+{
+    AssetDatabase::IAssetStore& store = *source.Store;
+    if (!source.TracksTombstones)
+    {
+        (void)store.RemoveAsset(guid, nullptr);
+        source.StoreDirty.store(true, std::memory_order_relaxed);
+        if (source.Cache)
+            (void)source.Cache->RemoveAsset(guid, nullptr);
+        return;
+    }
+    AssetDatabase::AssetRecord rec{};
+    if (!store.TryGetAsset(guid, rec))
+        return;
+    rec.path = rel;
+    rec.missing = !source.DerivedIdentity;
+    if (!source.DerivedIdentity)
+    {
+        (void)store.MarkMissing(guid, true, nullptr);
+        source.StoreDirty.store(true, std::memory_order_relaxed);
+    }
+    if (source.Cache)
+        (void)source.Cache->SetAssetMissing(rec, true, source.Cache->GetSessionCounter(), nullptr);
+}
+
+namespace
+{
+// The write that the maps call for a GUID, copied under the registry's reader lock.
+struct RecordWriteFromMaps
+{
+    enum class Kind : uint8_t
+    {
+        Nothing,   // the GUID is live outside the source, or another record holds the path
+        Live,      // the live record at Rel with its type
+        Tombstone, // the unregister's tombstone at the removed path
+    };
+    Kind What = Kind::Nothing;
+    std::string Rel;
+    AssetType Type = AssetType::Unknown;
+    String TypeId;
+    bool operator==(const RecordWriteFromMaps&) const = default;
+};
+} // namespace
+
+// Call with no registry lock held. Each pass copies the write under the reader lock and does it with no lock held. A
+// pass that copies the last write again stops; a new write needs a rename, register or removal of this GUID or path
+// during the write before it, so the loop ends at the first write that no such change overtakes.
+void AssetRegistry::RewriteRecordFromMaps(SourceEntry& source, const GUID& guid, const std::filesystem::path& path,
+                                          const std::string& rel, bool persistent,
+                                          const std::filesystem::path& projectRoot)
+{
+    // A cap for a GUID that other threads change during each write; the warning names the path.
+    constexpr int kMaxWrites = 8;
+    std::optional<RecordWriteFromMaps> written;
+    for (int writes = 0;; ++writes)
+    {
+        RecordWriteFromMaps write;
+        {
+            std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+            if (const AssetMetadata* live = FindAssetLocked(guid))
+            {
+                if (persistent)
+                    (void)AssetPaths::TryMakeCanonicalRelativePath(projectRoot, live->Path, write.Rel);
+                else if (const std::string liveKey = PathMapKey(live->Path);
+                         PathKeyHasRootPrefix(liveKey, source.RootPrefixKey))
+                    write.Rel = liveKey.substr(source.RootPrefixKey.size());
+                if (!write.Rel.empty())
+                {
+                    write.What = RecordWriteFromMaps::Kind::Live;
+                    write.Type = live->Type;
+                    write.TypeId = live->TypeId;
+                }
+            }
+            else if (FindPathGuidLocked(PathMapKey(path)) == nullptr)
+                write.What = RecordWriteFromMaps::Kind::Tombstone;
+        }
+        if (written == write)
+            return;
+        if (writes == kMaxWrites)
+        {
+            Logger::Log::Warning("AssetRegistry: the record of '{}' changed during each of {} writes; the asset "
+                                 "database can hold an older record of it until the next scan",
+                                 PathToUtf8(path), kMaxWrites);
+            return;
+        }
+        if (write.What == RecordWriteFromMaps::Kind::Tombstone)
+            RewriteUnregisterTombstone(source, guid, rel);
+        else if (write.What == RecordWriteFromMaps::Kind::Live)
+        {
+            AssetDatabase::AssetObservation obs{};
+            obs.guid = guid;
+            obs.path = write.Rel;
+            obs.type = write.Type;
+            obs.typeId = write.TypeId;
+            AssetDatabase::AssetRecord rec{};
+            const AssetDatabase::StoreMergeResult result = source.Store->MergeObservation(obs, rec, nullptr);
+            if (result == AssetDatabase::StoreMergeResult::Changed)
+                source.StoreDirty.store(true, std::memory_order_relaxed);
+            if (result != AssetDatabase::StoreMergeResult::Failed && source.Cache)
+                (void)source.Cache->UpsertAsset(rec, nullptr);
+        }
+        written = std::move(write);
+    }
+}
+
 size_t AssetRegistry::RegisterAssetMetadataBatch(
     Vector<AssetMetadata>&& batch,
-    std::vector<AssetDatabase::ReconcileScanNewFile>* outDerivedNewFiles)
+    std::vector<AssetDatabase::ReconcileScanNewFile>* outDerivedNewFiles,
+    std::optional<uint64_t> scanReadMark)
 {
     if (batch.empty())
         return 0;
@@ -5063,6 +5436,8 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
         std::string CanonicalRel;         // project-relative when Persistent
         bool Persistent = false;
         bool Skip = false;
+        // Its path changed after pass 3's check: pass 4 wrote the record, and pass 5 does not commit it.
+        bool ChangedDuringWrites = false;
         AssetType InferredType = AssetType::Unknown;
         // Snapshot fingerprint copy for hash reuse (persistent entries only).
         std::string CachedHash;
@@ -5088,7 +5463,7 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
         // map-key form (see RegisterAsset).
         const std::filesystem::path spelledPath =
             e.Md.Path.is_relative() ? (projectRoot / e.Md.Path) : e.Md.Path;
-        e.Md.Path = NormalizePathForMap(spelledPath);
+        e.Md.Path = AssetPaths::NormalizePathForMap(spelledPath);
         e.Persistent = AssetPaths::TryMakeCanonicalRelativePath(projectRoot, spelledPath, e.CanonicalRel);
         staged.push_back(std::move(e));
     }
@@ -5105,6 +5480,13 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
         if (t == AssetType::Unknown)
             t = ClassifyAssetType(e.Md.Path);
         e.InferredType = t;
+        if (e.InferredType == AssetType::Unknown)
+        {
+            if (!e.Md.Extension.empty())
+                WarnUnsupportedAssetOnce(e.Md.Path, e.Md.Name, e.Md.Extension);
+            else
+                WarnUnsupportedAssetOnce(e.Md.Path, e.Md.Name, GetCompoundExtensionFromPath(PathToUtf8(e.Md.Path)));
+        }
     }
 
     // Pass 3 (one shared lock): immutable-source gate, snapshot fingerprint
@@ -5116,11 +5498,17 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
         projectPin = m_ProjectSource;
         for (StagedEntry& e : staged)
         {
+            // The registry removed or bound this path again after the scan read it: that change stands.
+            if (IsPathChangedAfterLocked(PathMapKey(e.Md.Path), scanReadMark))
+            {
+                e.Skip = true;
+                continue;
+            }
             if (const SourceEntry* src = FindSourceForPath(e.Md.Path); src && src->IsImmutable)
             {
                 Logger::Log::Trace("AssetRegistry::RegisterAssetMetadataBatch: source '{}' is immutable; "
                                    "rejecting metadata registration of '{}'",
-                                   src->Alias, e.Md.Path.string());
+                                   src->Alias, PathToUtf8(e.Md.Path));
                 e.Skip = true;
                 continue;
             }
@@ -5159,6 +5547,9 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
             }
         }
     }
+
+    if (m_BeforeBatchStoreWritesForTest)
+        m_BeforeBatchStoreWritesForTest();
 
     // What this scan chunk observed about an entry, for the store to merge onto
     // its row. Same shape as the single-asset path.
@@ -5217,21 +5608,11 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
 
             if (projectPin->Cache)
             {
-                int64_t size = static_cast<int64_t>(e.Md.FileSize);
-                int64_t mtime = FileTimeToInt64(e.Md.LastModified);
-                if (size == 0 || mtime == 0)
-                {
-                    int64_t curSize = 0;
-                    int64_t curMtime = 0;
-                    if (TryGetFileStats(e.Md.Path, curSize, curMtime))
-                    {
-                        if (size == 0)
-                            size = curSize;
-                        if (mtime == 0)
-                            mtime = curMtime;
-                    }
-                }
-                const std::string fileId = ReadFileIdentity(e.Md.Path).ToString();
+                const FileSystem::FileFacts scanned = ScannedFileFacts(
+                    e.Md.Path, static_cast<int64_t>(e.Md.FileSize), FileTimeToInt64(e.Md.LastModified));
+                const int64_t size = scanned.Size;
+                const int64_t mtime = scanned.WriteTime;
+                const std::string& fileId = scanned.Id;
 
                 AssetDatabase::IAssetDbCache::AssetUpsertBatchEntry ce;
                 ce.Record = rec;
@@ -5342,6 +5723,12 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
         {
             if (e.Skip)
                 continue;
+            // Pass 3's check, again under the writer lock: an unregister, a rename or a register can land while pass 4 writes.
+            if (IsPathChangedAfterLocked(PathMapKey(e.Md.Path), scanReadMark))
+            {
+                e.ChangedDuringWrites = true;
+                continue;
+            }
 
             AssetMetadata md = std::move(e.Md);
             // Same write-time identity confirm as pass 4, re-checked at map
@@ -5360,9 +5747,9 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
                 }
             }
             if (md.Name.empty())
-                md.Name = (e.CanonicalRel.empty() ? md.Path : std::filesystem::path(e.CanonicalRel)).stem().string();
+                md.Name = PathToUtf8((e.CanonicalRel.empty() ? md.Path : PathFromUtf8(e.CanonicalRel)).stem());
             if (md.Extension.empty())
-                md.Extension = GetCompoundExtensionFromPath(md.Path.string());
+                md.Extension = GetCompoundExtensionFromPath(PathToUtf8(md.Path));
             if ((!IsRecognizedAssetType(md.Type) || md.Type == AssetType::Unknown) &&
                 e.InferredType != AssetType::Unknown)
             {
@@ -5393,6 +5780,19 @@ size_t AssetRegistry::RegisterAssetMetadataBatch(
         (void)pin->Cache->ReplaceDependencies(guid, deps, nullptr);
     }
 
+    // A change of the path that landed while pass 4 wrote a record can have written the store before pass 4 did.
+    // Write the GUID again as the maps hold it now: a live GUID at its path in this source, else the
+    // unregister's tombstone, unless another record holds the path now.
+    for (StagedEntry& e : staged)
+    {
+        if (!e.ChangedDuringWrites)
+            continue;
+        const SharedPtr<SourceEntry>& source = e.Persistent ? projectPin : e.Owner;
+        const std::string& rel = e.Persistent ? e.CanonicalRel : e.OwnerRel;
+        if (source && source->Store && !rel.empty())
+            RewriteRecordFromMaps(*source, e.Md.Guid, e.Md.Path, rel, e.Persistent, projectRoot);
+    }
+
     return registered;
 }
 
@@ -5415,99 +5815,112 @@ void AssetRegistry::UnregisterAsset(const GUID& guid)
     // marking-missing in the store. TracksTombstones=true (default)
     // preserves the in-memory entry being removed but lets MarkMissing
     // bookkeeping fire elsewhere as needed.
+    std::string removedUnsupportedKey;
     {
         const std::string pathKey = PathMapKey(md->Path);
+        if (!Audio::FindUnsupportedAudioExtensionFormat(md->Extension).empty())
+            removedUnsupportedKey = pathKey;
         m_AssetSourceOwner.erase(pathKey);
         ErasePathMappingLocked(pathKey);
+        RecordPathChangeLocked(pathKey);
     }
     UnindexResidentGuidLocked(guid);
     if (EraseAssetEntryLocked(guid))
         ApplyAssetCountDelta(-1);
+    writeLock.unlock();
+    if (!removedUnsupportedKey.empty())
+    {
+        std::lock_guard<std::mutex> logLock(m_MissingAssetLogMutex);
+        m_UnsupportedAssetWarnings.erase(removedUnsupportedKey);
+    }
     Logger::Log::Debug("Unregistered asset: {}", guid.ToString());
 }
 
 bool AssetRegistry::TryGetAssetMetadata(const GUID& guid, AssetMetadata& outMetadata) const
 {
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-    // Redirect-aware resolution (Unreal-style). If a redirect exists for this GUID,
-    // always prefer the target GUID's metadata.
-    // E6a: skip the up-to-8 store probes entirely when no redirects exist —
-    // the overwhelmingly common case for every metadata lookup.
-    AssetDatabase::IAssetStore* store = ProjectStore();
-    if (store && m_ProjectHasRedirects.load(std::memory_order_relaxed) && !guid.IsNull())
+    return TryGetAssetMetadataLocked(guid, outMetadata);
+}
+
+bool AssetRegistry::TryGetAssetMetadataLocked(const GUID& guid, AssetMetadata& outMetadata) const
+{
+    GUID chainEnd;
+    const AssetMetadata* md = FindAssetMetadataLocked(guid, chainEnd);
+    if (!md)
+        return false;
+    outMetadata = *md;
+    return true;
+}
+
+bool AssetRegistry::HasAssetMetadata(const GUID& guid) const
+{
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    GUID chainEnd;
+    return FindAssetMetadataLocked(guid, chainEnd) != nullptr;
+}
+
+const AssetMetadata* AssetRegistry::FindAssetMetadataLocked(const GUID& guid, GUID& outChainEnd) const
+{
+    // E6a: no store probes when the project has no redirects.
+    outChainEnd = guid;
+    const AssetDatabase::IAssetStore* projectStore = ProjectStore();
+    if (projectStore && m_ProjectHasRedirects.load(std::memory_order_relaxed) && !guid.IsNull())
     {
         const AssetMetadata* target = nullptr;
         const AssetDatabase::RedirectChain chain = AssetDatabase::ChaseRedirectChain(
-            *store, guid, AssetDatabase::RedirectTargetCheck::ResidentRecord,
+            *projectStore, guid, AssetDatabase::RedirectTargetCheck::ResidentRecord,
             [&](const GUID& resolved)
             {
                 target = FindAssetLocked(resolved);
                 return target != nullptr;
             });
+        outChainEnd = chain.Final;
         if (chain.TargetAccepted)
-        {
-            outMetadata = *target;
-            return true;
-        }
+            return target;
     }
 
     if (const AssetMetadata* md = FindAssetLocked(guid))
-    {
-        outMetadata = *md; // copy to stable output
-        return true;
-    }
+        return md;
+    if (guid.IsNull())
+        return nullptr;
 
-    // Reverse-redirect fallback. GetAssetGUID hands out the STABLE identity for
-    // a freshly registered asset (GUID-in-store), recording `derived -> stable`
-    // in the store; that stable GUID lands in scenes (e.g. a terrain zone's
-    // PayloadRef). But a store reload re-derives metadata keys from the
-    // canonical path (derived identity), so the stable GUID has no direct
-    // record of its own in the next session — every metadata lookup through it
-    // silently fails until the redirect SOURCE's record is surfaced here.
-    // Only runs when both direct lookups missed, so the enumeration cost stays
-    // off the hot path.
-    if (!guid.IsNull())
+    // A rename keeps the record under the redirect's source for the session, so the redirect's
+    // target has no record of its own. The walk starts at the chain end: a chain can pass through
+    // the record. The project store can exist without an m_Sources entry.
+    if (const AssetMetadata* md = FindRedirectSourceRecordLocked(projectStore, outChainEnd))
+        return md;
+    for (const auto& source : m_Sources)
     {
-        const auto tryReverseLookup = [&](const AssetDatabase::IAssetStore* store) -> bool {
-            if (!store)
-                return false;
-            for (const auto& redirect : store->EnumerateRedirects())
-            {
-                if (redirect.to != guid || redirect.from.IsNull())
-                    continue;
-                if (const AssetMetadata* md = FindAssetLocked(redirect.from))
-                {
-                    outMetadata = *md;
-                    return true;
-                }
-            }
-            return false;
-        };
-
-        // The project store may exist without a m_Sources entry (legacy
-        // Initialize() convenience path), so consult it explicitly first.
-        const AssetDatabase::IAssetStore* projectStore = ProjectStore();
-        if (tryReverseLookup(projectStore))
-            return true;
-        for (const auto& source : m_Sources)
-        {
-            const AssetDatabase::IAssetStore* sourceStore = source ? source->Store.get() : nullptr;
-            if (sourceStore == projectStore)
-                continue;
-            if (tryReverseLookup(sourceStore))
-                return true;
-        }
+        const AssetDatabase::IAssetStore* sourceStore = source ? source->Store.get() : nullptr;
+        if (sourceStore == projectStore)
+            continue;
+        if (const AssetMetadata* md = FindRedirectSourceRecordLocked(sourceStore, outChainEnd))
+            return md;
     }
-    return false;
+    return nullptr;
+}
+
+const AssetMetadata* AssetRegistry::FindRedirectSourceRecordLocked(const AssetDatabase::IAssetStore* store,
+                                                                   const GUID& target) const
+{
+    if (!store)
+        return nullptr;
+    // FindAssetLocked reads only the registry's maps, so it is safe under the store's lock.
+    const AssetMetadata* found = nullptr;
+    store->VisitRedirectSourcesTo(target,
+                                  [this, &found](const GUID& source)
+                                  {
+                                      found = FindAssetLocked(source);
+                                      return found != nullptr;
+                                  });
+    return found;
 }
 
 bool AssetRegistry::TryGetAssetMetadata(const std::filesystem::path& path, AssetMetadata& outMetadata) const
 {
     {
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-        const std::filesystem::path normPath = NormalizePathForMap(
-            path.is_relative() ? (ProjectRoot() / path) : path);
-        if (const GUID* guid = FindPathGuidLocked(PathMapKey(normPath)))
+        if (const GUID* guid = FindGuidAtPathLocked(path))
         {
             const AssetMetadata* md = FindAssetLocked(*guid);
             if (!md)
@@ -5520,15 +5933,17 @@ bool AssetRegistry::TryGetAssetMetadata(const std::filesystem::path& path, Asset
     return resolved && TryGetAssetMetadata(*resolved, outMetadata);
 }
 
+GUID AssetRegistry::FindRegisteredGuid(const std::filesystem::path& path) const
+{
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    const GUID* guid = FindGuidAtPathLocked(path);
+    return guid ? *guid : GUID::Null();
+}
+
 GUID AssetRegistry::GetAssetGUID(const std::filesystem::path& path) const
 {
-    {
-        std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-        const std::filesystem::path normPath = NormalizePathForMap(
-            path.is_relative() ? (ProjectRoot() / path) : path);
-        if (const GUID* guid = FindPathGuidLocked(PathMapKey(normPath)))
-            return *guid;
-    }
+    if (const GUID guid = FindRegisteredGuid(path); !guid.IsNull())
+        return guid;
     const std::optional<std::filesystem::path> resolved = TryResolveIntoSource(path);
     return resolved ? GetAssetGUID(*resolved) : GUID::Null();
 }
@@ -5553,7 +5968,7 @@ GUID AssetRegistry::GetOrCreateAssetGUID(const std::filesystem::path& path)
             return GUID::Null();
 
         const std::filesystem::path projectRoot = m_ProjectSource ? m_ProjectSource->Root : std::filesystem::path{};
-        const std::filesystem::path normPath = NormalizePathForMap(
+        const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
             path.is_relative() ? (projectRoot.empty() ? path : (projectRoot / path)) : path);
         // E4: normalize once, prefix-compare per source (no per-source syscalls).
         pathKey = PathMapKey(normPath);
@@ -5677,9 +6092,7 @@ bool AssetRegistry::IsAssetRegistered(const std::filesystem::path& path) const
 {
     {
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-        const std::filesystem::path normPath = NormalizePathForMap(
-            path.is_relative() ? (ProjectRoot() / path) : path);
-        if (FindPathGuidLocked(PathMapKey(normPath)) != nullptr)
+        if (FindGuidAtPathLocked(path) != nullptr)
             return true;
     }
     const std::optional<std::filesystem::path> resolved = TryResolveIntoSource(path);
@@ -5708,19 +6121,7 @@ std::vector<std::filesystem::path> AssetRegistry::GetRegisteredAssetPaths() cons
 GUID AssetRegistry::ResolveSessionAlias(const GUID& guid) const
 {
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-    if (m_GuidRemaps.empty())
-        return guid;
-    GUID current = guid;
-    for (int depth = 0; depth < kGuidRemapMaxChase; ++depth)
-    {
-        if (FindAssetPrimaryLocked(current))
-            return current;
-        auto remapIt = m_GuidRemaps.find(current);
-        if (remapIt == m_GuidRemaps.end() || remapIt->second == current)
-            return current;
-        current = remapIt->second;
-    }
-    return current;
+    return ChaseSessionAliasLocked(guid);
 }
 
 GUID AssetRegistry::ResolveGuid(const GUID& guid) const
@@ -5749,6 +6150,20 @@ GUID AssetRegistry::ResolveGuid(const GUID& guid) const
     return AssetDatabase::ChaseRedirectChain(*store, guid,
                                              AssetDatabase::RedirectTargetCheck::None, {})
         .Final;
+}
+
+GUID AssetRegistry::ResolveRecordGuid(const GUID& guid) const
+{
+    // The reverse step reads every source's store, not only the project's; the record lookup also
+    // follows the session remaps.
+    if (guid.IsNull() || (!m_ProjectHasRedirects.load(std::memory_order_relaxed) &&
+                          !m_OtherSourceHasRedirects.load(std::memory_order_relaxed) &&
+                          !m_HasGuidRemaps.load(std::memory_order_relaxed)))
+        return guid;
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    GUID chainEnd;
+    const AssetMetadata* md = FindAssetMetadataLocked(guid, chainEnd);
+    return md ? md->Guid : chainEnd;
 }
 
 std::vector<GUID> AssetRegistry::FindRedirectsTo(const GUID& resolvedGuid) const
@@ -5786,7 +6201,7 @@ GUID AssetRegistry::ResolveByAlias(std::string_view aliasUrl) const
     // The old lexically_normal-only form bypassed casefolding, so uppercase
     // alias URLs could never match on Windows.
     const std::string pathKey = PathMapKey(
-        NormalizePathForMap(source->Root / std::filesystem::path(relPath)));
+        AssetPaths::NormalizePathForMap(source->Root / PathFromUtf8(relPath)));
 
     const GUID* bound = FindPathGuidLocked(pathKey);
     if (!bound)
@@ -5804,11 +6219,20 @@ GUID AssetRegistry::ResolveByAlias(std::string_view aliasUrl) const
 
 Vector<GUID> AssetRegistry::RefreshDependencies(const GUID& assetGuid)
 {
-    // Strategy: try parser-driven format-aware extraction first (richer
-    // edge_kind + field_locator metadata). Fall back to the syntactic
-    // GUID/path-text scanner if no parser opts in. Phase 3 staged migration:
-    // parsers individually adopt the format-aware path; until they do, the
-    // syntactic fallback is what populates the dep graph.
+    // Null targets are path-form edges that resolved to nothing: not dependencies.
+    const std::vector<DepEdge> edges = RefreshDependencyEdges(assetGuid);
+    Vector<GUID> out;
+    out.reserve(edges.size());
+    for (const DepEdge& edge : edges)
+        if (!edge.Target.IsNull())
+            out.push_back(edge.Target);
+    return out;
+}
+
+std::vector<DepEdge> AssetRegistry::RefreshDependencyEdges(const GUID& assetGuid)
+{
+    // A parser that handles the format gives edges with a kind and a field locator. Other files go
+    // through the syntactic GUID and path scanner, which gives targets only.
     AssetMetadata md;
     {
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
@@ -5834,13 +6258,19 @@ Vector<GUID> AssetRegistry::RefreshDependencies(const GUID& assetGuid)
         {
             if (!e.Target.IsNull() || e.TargetPath.empty())
                 continue;
-            std::filesystem::path abs(e.TargetPath);
+            std::filesystem::path abs = PathFromUtf8(e.TargetPath);
             std::error_code ec;
+            // An export ships only files inside an asset source: an absolute path outside them is refused unread.
+            if (abs.is_absolute() && !IsInsideAssetSource(abs))
+            {
+                WarnFileOutsideProject(md.Path, abs);
+                continue;
+            }
             if (abs.is_relative())
             {
-                // The project root, then the referrer's own folder (a glTF image URI
-                // is relative to the .gltf), then the other mounts (an editor-mount
-                // pipeline names editor-mount textures by path).
+                // The project root, then the referrer's own folder (a scene names a resource relative to its own
+                // folder, as SceneIO's ResolveAuthoredAssetPath reads it), then the other mounts (an
+                // editor-mount pipeline names editor-mount textures by path).
                 std::filesystem::path candidate =
                     assetRoot.empty() ? std::filesystem::path{} : (assetRoot / abs).lexically_normal();
                 if (candidate.empty() || !std::filesystem::exists(candidate, ec))
@@ -5859,7 +6289,13 @@ Vector<GUID> AssetRegistry::RefreshDependencies(const GUID& assetGuid)
             {
                 Logger::Log::Debug(
                     "AssetRegistry: dependency path '{}' of '{}' did not resolve to a file",
-                    e.TargetPath, md.Path.string());
+                    e.TargetPath, PathToUtf8(md.Path));
+                continue;
+            }
+            // An export ships only files inside an asset source, so an edge to a file outside them is refused.
+            if (!IsInsideAssetSource(abs))
+            {
+                WarnFileOutsideProject(md.Path, abs);
                 continue;
             }
             const GUID g = GetOrCreateAssetGUID(abs);
@@ -5903,14 +6339,19 @@ Vector<GUID> AssetRegistry::RefreshDependencies(const GUID& assetGuid)
         }
     }
 
-    // Return the freshly extracted targets directly (null targets are path-form
-    // edges that resolved to nothing — not dependencies).
-    Vector<GUID> out;
-    out.reserve(info.Dependencies.size());
+    // Return the freshly extracted edges directly, so the result does not depend on the cache.
+    if (parserHandled)
+        return parserEdges;
+    std::vector<DepEdge> edges;
+    edges.reserve(info.Dependencies.size());
     for (const GUID& dep : info.Dependencies)
-        if (!dep.IsNull())
-            out.push_back(dep);
-    return out;
+    {
+        DepEdge edge;
+        edge.Referrer = assetGuid;
+        edge.Target = dep;
+        edges.push_back(std::move(edge));
+    }
+    return edges;
 }
 
 Vector<GUID> AssetRegistry::GetDependencies(const GUID& assetGuid)
@@ -5976,7 +6417,7 @@ GUID AssetRegistry::ResolvePathTarget(std::string_view canonicalRel) const
     if (canonicalRel.empty())
         return GUID::Null();
 
-    const std::filesystem::path rel(canonicalRel);
+    const std::filesystem::path relativePath = PathFromUtf8(canonicalRel);
 
     // Iterate registered sources in priority order; first mount that has the
     // path registered wins. Mirrors GetOrCreateAssetGUID so dep edges authored
@@ -5988,7 +6429,7 @@ GUID AssetRegistry::ResolvePathTarget(std::string_view canonicalRel) const
     {
         if (!src)
             continue;
-        const std::filesystem::path absPath = NormalizePathForMap(src->Root / rel);
+        const std::filesystem::path absPath = AssetPaths::NormalizePathForMap(src->Root / relativePath);
         if (const GUID* bound = FindPathGuidLocked(PathMapKey(absPath)))
             return *bound;
     }
@@ -6069,7 +6510,7 @@ Vector<AssetRegistry::MissingAssetInfo> AssetRegistry::GetMissingAssets() const
         MissingAssetInfo mi{};
         mi.guid = rec.guid;
         mi.type = rec.type;
-        mi.lastKnownPath = NormalizePathForMap(assetRoot / std::filesystem::path(rec.path));
+        mi.lastKnownPath = AssetPaths::NormalizePathForMap(assetRoot / PathFromUtf8(rec.path));
         mi.dependentCount = cache ? cache->CountDependents(rec.guid) : 0;
         out.push_back(std::move(mi));
     }
@@ -6085,7 +6526,7 @@ bool AssetRegistry::TryRelinkAssetPath(const GUID& guid, const std::filesystem::
     }
 
     const std::filesystem::path projectRoot = GetAssetRoot();
-    const std::filesystem::path normNew = NormalizePathForMap(
+    const std::filesystem::path normNew = AssetPaths::NormalizePathForMap(
         newPath.is_relative() ? (projectRoot / newPath) : newPath);
 
     std::error_code ec;
@@ -6112,7 +6553,7 @@ bool AssetRegistry::TryRelinkAssetPath(const GUID& guid, const std::filesystem::
     std::string canonicalRel;
     if (!AssetPaths::TryMakeCanonicalRelativePath(assetRoot, normNew, canonicalRel))
     {
-        canonicalRel = AssetDatabase::AssetStore_TextJsonl::NormalizeCanonicalPath(normNew.generic_string());
+        canonicalRel = AssetDatabase::AssetStore_TextJsonl::NormalizeCanonicalPath(PathToUtf8(normNew));
     }
 
     AssetDatabase::AssetRecord rec{};
@@ -6142,22 +6583,10 @@ bool AssetRegistry::TryRelinkAssetPath(const GUID& guid, const std::filesystem::
     {
         (void)cache->UpsertAsset(rec, nullptr);
 
-        int64_t size = 0;
-        int64_t mtime = 0;
-        if (TryGetFileStats(normNew, size, mtime))
+        if (const std::optional<FileSystem::FileFacts> onDisk = FileSystem::ReadFileFacts(normNew))
         {
-            const std::string fileId = ReadFileIdentity(normNew).ToString();
-            std::string hash;
-            if (size <= (256 * 1024))
-            {
-                hash = ComputePartialHash_Fnv1a64(normNew, 64 * 1024, static_cast<uint64_t>(size));
-            }
-            else
-            {
-                // For large files, use sparse sampling for future reconciliation.
-                hash = ComputeSparseHash_Fnv1a64(normNew, size);
-            }
-            (void)cache->UpdateFileFingerprint(guid, mtime, size, hash, fileId, nullptr);
+            const std::string hash = ComputeFingerprint(normNew, onDisk->Size);
+            (void)cache->UpdateFileFingerprint(guid, onDisk->WriteTime, onDisk->Size, hash, onDisk->Id, nullptr);
         }
     }
 
@@ -6477,6 +6906,7 @@ void AssetRegistry::CleanupOrphanedDependenciesCascade(const GUID& startGuid,
                 const std::string removedKey = PathMapKey(meta->Path);
                 m_AssetSourceOwner.erase(removedKey);
                 ErasePathMappingLocked(removedKey);
+                RecordPathChangeLocked(removedKey);
                 UnindexResidentGuidLocked(guid);
                 if (EraseAssetEntryLocked(guid))
                     ApplyAssetCountDelta(-1);
@@ -6849,9 +7279,7 @@ size_t AssetRegistry::FixUpRedirects()
             }
 
             // Only attempt fix-up for text-based assets (best-effort).
-            std::string ext = md.Extension;
-            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c)
-                           { return static_cast<char>(std::tolower(c)); });
+            const std::string ext = ToLowerAscii(md.Extension);
 
             if (!IsTextBasedAssetType(md.Type) || ext == ".spv")
             {
@@ -6924,9 +7352,9 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
     }
 
     const std::filesystem::path projectRoot = GetAssetRoot();
-    const std::filesystem::path normOld = NormalizePathForMap(
+    const std::filesystem::path normOld = AssetPaths::NormalizePathForMap(
         oldPath.is_relative() ? (projectRoot / oldPath) : oldPath);
-    const std::filesystem::path normNew = NormalizePathForMap(
+    const std::filesystem::path normNew = AssetPaths::NormalizePathForMap(
         newPath.is_relative() ? (projectRoot / newPath) : newPath);
 
     // F.1: reject if either endpoint falls under an immutable source.
@@ -6935,13 +7363,13 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
         if (const SourceEntry* srcOld = FindSourceForPath(normOld); srcOld && srcOld->IsImmutable)
         {
             Logger::Log::Warning("AssetRegistry::TryRenameAssetPath: source '{}' is immutable; "
-                                 "rejecting rename from '{}'", srcOld->Alias, normOld.string());
+                                 "rejecting rename from '{}'", srcOld->Alias, PathToUtf8(normOld));
             return false;
         }
         if (const SourceEntry* srcNew = FindSourceForPath(normNew); srcNew && srcNew->IsImmutable)
         {
             Logger::Log::Warning("AssetRegistry::TryRenameAssetPath: source '{}' is immutable; "
-                                 "rejecting rename to '{}'", srcNew->Alias, normNew.string());
+                                 "rejecting rename to '{}'", srcNew->Alias, PathToUtf8(normNew));
             return false;
         }
     }
@@ -6997,7 +7425,7 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
             Logger::Log::Debug(
                 "AssetRegistry: rename '{}' -> '{}' replaces registered asset {}; "
                 "keeping the target's identity and unregistering source entry {}",
-                normOld.string(), normNew.string(), targetGuid.ToString(), guid.ToString());
+                PathToUtf8(normOld), PathToUtf8(normNew), targetGuid.ToString(), guid.ToString());
             // Takes registry locks itself. Watcher events are delivered
             // serially, so the source path can't be re-registered between the
             // check above and this call in practice; a lost race self-heals on
@@ -7028,7 +7456,7 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
                 Logger::Log::Debug(
                     "AssetRegistry: rename '{}' -> '{}' lands on a path whose identity {} the "
                     "store still owns; restoring it and unregistering source entry {}",
-                    normOld.string(), normNew.string(), destDerived.ToString(), guid.ToString());
+                    PathToUtf8(normOld), PathToUtf8(normNew), destDerived.ToString(), guid.ToString());
                 (void)TryUnregisterAssetByPath(normOld);
                 return RegisterAsset(newPath);
             }
@@ -7047,9 +7475,12 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
 
         // Remove old mapping first to avoid transient duplicate mapping to the same GUID.
         ErasePathMappingLocked(PathMapKey(normOld));
+        RecordPathChangeLocked(PathMapKey(normOld));
 
         const std::string newKey = PathMapKey(normNew);
         PathShard(newKey)[newKey] = guid;
+        // A scan can hold the new path under the GUID that the path derives.
+        RecordPathChangeLocked(newKey);
 
         // S11: a rename can cross source roots; re-attribute the index
         // membership from the old path's source to the new path's.
@@ -7064,21 +7495,10 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
 
         AssetMetadata& metadata = *metaPtr;
         metadata.Path = normNew;
-        metadata.Name = newPath.stem().string();
-        metadata.Extension = GetCompoundExtensionFromPath(normNew.string());
-        // Avoid calling ClassifyAssetType() under the registry lock (it also locks). Inline classification.
-        AssetType newType = AssetType::Unknown;
-        if (m_ParserRegistry)
-        {
-            if (auto parser = m_ParserRegistry->FindParser(normNew))
-            {
-                newType = parser->GetAssetType();
-            }
-        }
-        if (newType == AssetType::Unknown)
-        {
-            newType = m_TypeRegistry.GetAssetTypeFromExtension(metadata.Extension);
-        }
+        metadata.Name = PathToUtf8(newPath.stem());
+        metadata.Extension = GetCompoundExtensionFromPath(PathToUtf8(normNew));
+        // ClassifyAssetType locks the registry, so under the lock the classification takes no lock.
+        const AssetType newType = ClassifyNormalizedPath(m_ParserRegistry, normNew);
         metadata.Type = newType;
         metadata.TypeId = AssetTypeToString(newType);
 
@@ -7150,7 +7570,7 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
                     !canonicalRelNew.empty())
                 {
                     AssetMetadata md{};
-                    if (TryGetAssetMetadata(guid, md))
+                    if (TryGetAssetMetadataLocked(guid, md))
                     {
                         AssetDatabase::AssetRecord rec{};
                         if (!npStore->TryGetAsset(guid, rec))
@@ -7207,6 +7627,16 @@ bool AssetRegistry::TryRenameAssetPath(const std::filesystem::path& oldPath,
     return true;
 }
 
+void AssetRegistry::EraseAssetRecordLocked(const GUID& guid, const std::filesystem::path& normPath)
+{
+    m_AssetSourceOwner.erase(PathMapKey(normPath));
+    ErasePathMappingLocked(PathMapKey(normPath));
+    RecordPathChangeLocked(PathMapKey(normPath));
+    UnindexResidentGuidLocked(guid);
+    if (EraseAssetEntryLocked(guid))
+        ApplyAssetCountDelta(-1);
+}
+
 bool AssetRegistry::TryUnregisterAssetByPath(const std::filesystem::path& path)
 {
     if (path.empty())
@@ -7215,7 +7645,7 @@ bool AssetRegistry::TryUnregisterAssetByPath(const std::filesystem::path& path)
     }
 
     const std::filesystem::path projectRoot = GetAssetRoot();
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         path.is_relative() ? (projectRoot / path) : path);
 
     GUID guid = GUID::Null();
@@ -7233,7 +7663,7 @@ bool AssetRegistry::TryUnregisterAssetByPath(const std::filesystem::path& path)
         {
             Logger::Log::Warning("AssetRegistry::TryUnregisterAssetByPath: source '{}' is "
                                  "immutable; rejecting unregister of '{}'",
-                                 src->Alias, normPath.string());
+                                 src->Alias, PathToUtf8(normPath));
             return false;
         }
         const GUID* bound = FindPathGuidLocked(PathMapKey(normPath));
@@ -7254,12 +7684,7 @@ bool AssetRegistry::TryUnregisterAssetByPath(const std::filesystem::path& path)
             haveMetadata = true;
         }
 
-        // Remove from in-memory registry maps.
-        m_AssetSourceOwner.erase(PathMapKey(normPath));
-        ErasePathMappingLocked(PathMapKey(normPath));
-        UnindexResidentGuidLocked(guid);
-        if (EraseAssetEntryLocked(guid))
-            ApplyAssetCountDelta(-1);
+        EraseAssetRecordLocked(guid, normPath);
 
         // Store/cache pointers for post-unlock durable update.
         store = ProjectStore();
@@ -7393,8 +7818,6 @@ bool AssetRegistry::TryUnregisterAssetByPath(const std::filesystem::path& path)
             // maps stay consistent. No registry lock is held in this path,
             // so the wrapper's own lock acquisition is safe.
             UnregisterProvenance(guid);
-            if (auto pinnedDirty = ProjectSourcePinned())
-                pinnedDirty->StoreDirty.store(true, std::memory_order_relaxed);
             // Cascade: this asset's outgoing deps may now be orphaned.
             if (cache && projectAggressiveCleanup)
             {
@@ -7402,6 +7825,10 @@ bool AssetRegistry::TryUnregisterAssetByPath(const std::filesystem::path& path)
                 for (const GUID& o : outgoing)
                     CleanupOrphanedDependenciesCascade(o, store, cache);
             }
+            // Set the flag after the last store change: a save that clears it earlier leaves that change out of
+            // the file.
+            if (auto pinnedDirty = ProjectSourcePinned())
+                pinnedDirty->StoreDirty.store(true, std::memory_order_relaxed);
             return true;
         }
 
@@ -7476,13 +7903,13 @@ bool AssetRegistry::TryUnregisterAssetByPath(const std::filesystem::path& path)
 
                 writeLock.unlock();
 
-                // Mark store dirty AFTER releasing the registry lock — the
-                // pre-acquired pin lets us touch the atomic safely.
-                if (projectPin)
-                    projectPin->StoreDirty.store(true, std::memory_order_relaxed);
-
                 for (const GUID& o : outgoing)
                     CleanupOrphanedDependenciesCascade(o, store, cache);
+
+                // Set the flag after the cascade's removals: a save that clears it earlier leaves them out of the
+                // file. The pin taken before the registry lock keeps the source alive here.
+                if (projectPin)
+                    projectPin->StoreDirty.store(true, std::memory_order_relaxed);
                 return true;
             }
         }
@@ -7550,7 +7977,7 @@ bool AssetRegistry::TryUpdateFilesystemMetadata(const std::filesystem::path& pat
     }
 
     const std::filesystem::path projectRoot = GetAssetRoot();
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         path.is_relative() ? (projectRoot / path) : path);
 
     {
@@ -7609,7 +8036,7 @@ void AssetRegistry::ScanDirectory(const std::filesystem::path& directory, bool r
         return;
     }
 
-    Logger::Log::Debug("Scanning directory: {}", directory.string());
+    Logger::Log::Debug("Scanning directory: {}", PathToUtf8(directory));
     {
         std::lock_guard<std::mutex> logLock(m_MissingAssetLogMutex);
         m_IgnoredFolderByParent.clear();
@@ -7620,7 +8047,7 @@ void AssetRegistry::ScanDirectory(const std::filesystem::path& directory, bool r
     AssetIgnoreRules rules = AssetIgnoreRules::CreateDefault();
     {
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-        if (NormalizePathForMap(directory) == NormalizePathForMap(ProjectRoot()))
+        if (AssetPaths::NormalizePathForMap(directory) == AssetPaths::NormalizePathForMap(ProjectRoot()))
         {
             rules = ProjectIgnoreRules();
         }
@@ -7655,7 +8082,7 @@ void AssetRegistry::ScanDirectory(const std::filesystem::path& directory, bool r
     }
     catch (const std::filesystem::filesystem_error& e)
     {
-        Logger::Log::Error("Error scanning directory {}: {}", directory.string(), e.what());
+        Logger::Log::Error("Error scanning directory {}: {}", PathToUtf8(directory), e.what());
     }
 
     // Same tail contract as the async pipeline (RegistryUpdateTask): a
@@ -7666,7 +8093,100 @@ void AssetRegistry::ScanDirectory(const std::filesystem::path& directory, bool r
     ReconcileDerivedSourceAfterScan(directory, nullptr);
 }
 
-std::future<size_t> AssetRegistry::ScanDirectoryAsync(const std::filesystem::path& directory, bool recursive)
+AssetRegistry::IgnoreRulesChange AssetRegistry::ReloadProjectIgnoreRules(IgnoreFileEdit edit)
+{
+    std::lock_guard<std::mutex> reloadLock(m_IgnoreRulesReloadMutex);
+    IgnoreRulesChange change;
+    // Only the project's file is applied: an open scans another root with the built-in rules
+    // (ScanDirectory) or the project's (the async scan), so its own file sets none of its records.
+    SharedPtr<SourceEntry> entry;
+    {
+        std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+        entry = m_ProjectSource;
+    }
+    if (!entry)
+        return change;
+
+    AssetIgnoreRules rules;
+    const AssetIgnoreFileState state = AssetIgnoreRules::LoadIgnoreFile(entry->Root, rules);
+    // A save that replaces the file can leave it missing or held for a moment: only the file's
+    // removal returns the project to the built-in rules.
+    if (state == AssetIgnoreFileState::Missing && edit != IgnoreFileEdit::Removed)
+        return change;
+    if (state == AssetIgnoreFileState::Unreadable || state == AssetIgnoreFileState::Utf16)
+    {
+        AssetIgnoreRules::WarnIgnoreFileNotRead(entry->Root, state, "the current ignore rules stay");
+        return change;
+    }
+
+    // The records that leave are found under the shared lock; a frame-thread reader waits only
+    // for the erasure. No registry lock is held across the walk below.
+    AssetIgnoreRules oldRules;
+    std::vector<IgnoreRulesAsset> leaving;
+    {
+        std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+        if (entry->IgnoreRules.Signature() == rules.Signature())
+            return change;
+        oldRules = entry->IgnoreRules;
+        for (const GUID& guid : entry->ResidentGuids)
+        {
+            const AssetMetadata* meta = FindAssetLocked(guid);
+            if (!meta)
+                continue;
+            std::filesystem::path assetPath(meta->Path);
+            if (assetPath.is_relative())
+                assetPath = entry->Root / assetPath;
+            if (rules.ShouldIgnoreFile(assetPath, entry->Root))
+                leaving.push_back({guid, assetPath});
+        }
+    }
+    {
+        // A registration on another thread that read the old rules before this swap keeps its
+        // record until the next reload or open.
+        std::unique_lock<std::shared_mutex> writeLock(m_RegistryMutex);
+        entry->IgnoreRules = rules;
+        // The warm-start snapshot was taken under the old rules.
+        entry->SnapshotByPath.clear();
+        entry->SnapshotDirMtimeByPath.clear();
+        for (const IgnoreRulesAsset& asset : leaving)
+        {
+            // Skip a record that another thread moved or removed after the shared read.
+            const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(asset.Path);
+            const GUID* bound = FindPathGuidLocked(PathMapKey(normPath));
+            if (!bound || *bound != asset.Guid)
+                continue;
+            EraseAssetRecordLocked(asset.Guid, normPath);
+            change.Removed.push_back(asset);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> logLock(m_MissingAssetLogMutex);
+        m_IgnoredFolderWarnings.clear();
+        m_IgnoredFolderByParent.clear();
+        m_UnsupportedAssetWarnings.clear();
+    }
+
+    // The open-time prune removes the records from the store and the cache.
+    if (entry->HasStore())
+    {
+        size_t pruned = 0;
+        if (AssetDatabase::PruneIgnoredStoreRecords(rules, *entry->Store, entry->Cache.get(), pruned))
+            entry->StoreDirty.store(true, std::memory_order_relaxed);
+    }
+
+    // The scan's own walk, with the new rules, registers each file that the old rules ignored. Any
+    // other file that is not registered, such as one that a save writes now, waits for its own event.
+    for (const std::filesystem::path& file : EnumerateAssetFilesOnDisk(entry->Root, rules))
+    {
+        if (oldRules.ShouldIgnoreFile(file, entry->Root) && !IsAssetRegistered(file) && RegisterAsset(file))
+            change.Added.push_back({GetAssetGUID(file), file});
+    }
+    Logger::Log::Info("AssetRegistry: '{}' changed: assets that left the registry: {}; assets that came in: {}.",
+                      PathToUtf8(entry->Root / ".assetignore"), change.Removed.size(), change.Added.size());
+    return change;
+}
+
+std::future<AssetScanResult> AssetRegistry::ScanDirectoryAsync(const std::filesystem::path& directory, bool recursive)
 {
     AsyncRegistryCoordinator* coordinator = nullptr;
     {
@@ -7679,9 +8199,9 @@ std::future<size_t> AssetRegistry::ScanDirectoryAsync(const std::filesystem::pat
         Logger::Log::Warning("No async coordinator available, falling back to synchronous scan");
 
         // Fallback to synchronous operation
-        std::promise<size_t> promise;
+        std::promise<AssetScanResult> promise;
         ScanDirectory(directory, recursive);
-        promise.set_value(GetAssetCount());
+        promise.set_value({.Status = AssetScanStatus::Complete, .RegisteredCount = GetAssetCount()});
         return promise.get_future();
     }
 
@@ -7708,15 +8228,22 @@ std::future<bool> AssetRegistry::SaveAssetMetadataAsync(const AssetMetadata& met
 
 bool AssetRegistry::SaveToFile(const std::filesystem::path& path)
 {
+    // Any path: the save drains the store's changes, so it waits for a flush in flight and holds the claim to the end.
+    const SharedPtr<SourceEntry> project = ProjectSourcePinned();
+    std::optional<FlushClaim> claim;
+    if (project)
+        claim.emplace(project->FlushInProgress, project->Alias, "SaveToFile");
+
+    // The store and its file come from the claimed entry, so the claim and the store belong to one source.
     AssetDatabase::IAssetStore* store = nullptr;
-    std::filesystem::path filePath;
     std::filesystem::path defaultPath;
+    if (project)
     {
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-        store = ProjectStore();
-        defaultPath = ProjectDbFile();
-        filePath = path.empty() ? defaultPath : path;
+        store = project->Store.get();
+        defaultPath = project->DbFile;
     }
+    const std::filesystem::path filePath = path.empty() ? defaultPath : path;
 
     if (!store)
     {
@@ -7724,22 +8251,24 @@ bool AssetRegistry::SaveToFile(const std::filesystem::path& path)
         return false;
     }
 
+    // Only a write of the authoritative file clears the dirty flag. Clear it before the write: a change that lands
+    // after the store takes its rows sets the flag again, so the next flush or Shutdown writes that change.
+    const bool authoritative = path.empty() || filePath == defaultPath;
+    const bool wasDirty = authoritative && project->StoreDirty.exchange(false, std::memory_order_relaxed);
+
     std::string err;
     if (!store->SaveToFile(filePath, &err))
     {
-        Logger::Log::Error("AssetRegistry::SaveToFile: failed to write '{}': {}", filePath.string(), err);
+        if (wasDirty)
+            project->StoreDirty.store(true, std::memory_order_relaxed);
+        Logger::Log::Error("AssetRegistry::SaveToFile: failed to write '{}': {}", PathToUtf8(filePath), err);
         return false;
     }
 
-    // Only clear dirty when we wrote the authoritative file.
-    if (path.empty() || filePath == defaultPath)
+    if (authoritative)
     {
-        if (auto pinned = ProjectSourcePinned())
-        {
-            pinned->StoreDirty.store(false, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lk(pinned->StoreFlushMutex);
-            pinned->LastStoreFlush = std::chrono::steady_clock::now();
-        }
+        std::lock_guard<std::mutex> lk(project->StoreFlushMutex);
+        project->LastStoreFlush = std::chrono::steady_clock::now();
     }
 
     return true;
@@ -7776,7 +8305,7 @@ void AssetRegistry::TickPersistence()
     //
     // Additionally, even when the scan just finished, skip ONE tick so the first frame after completion
     // doesn't pay the full flush cost (tests measure worst-case Update() time during scanning).
-    std::future<size_t> finishedStartupScan;
+    std::future<AssetScanResult> finishedStartupScan;
     {
         std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
         if (m_ProjectSource && m_ProjectSource->StartupScanFuture.valid())
@@ -7801,7 +8330,7 @@ void AssetRegistry::TickPersistence()
     {
         try
         {
-            (void)finishedStartupScan.get();
+            WarnIfStartupScanFailed(finishedStartupScan.get());
         }
         catch (const std::exception& e)
         {
@@ -7821,49 +8350,32 @@ void AssetRegistry::TickPersistence()
 
     // Helper: submit an async flush for a source. Returns immediately; the
     // actual SaveToFile runs on a JobSystem worker so the main thread never
-    // stalls on database writes. Uses flushInProgress to prevent concurrent
-    // flushes on the same source.
-    auto submitAsyncFlush = [this](SourceEntry* src, AssetDatabase::IAssetStore* store,
+    // stalls on database writes. It writes only when it wins the source's
+    // one-writer claim (FlushClaim).
+    auto submitAsyncFlush = [this](const SharedPtr<SourceEntry>& src, AssetDatabase::IAssetStore* store,
                                     std::filesystem::path dbFile) {
         // Atomic claim: only one thread proceeds if multiple ticks see dirty=true
         // before any flush starts.
         bool expected = false;
         if (!src->FlushInProgress.compare_exchange_strong(expected, true))
             return;
-
-        // Clear dirty BEFORE submitting. If RegisterAsset happens during the flush,
-        // it'll set dirty=true again, and the next tick will pick it up.
-        src->StoreDirty.store(false, std::memory_order_relaxed);
+        // The guard owns the claim from here. A job that the pool destroys unrun releases it.
+        FlushClaim claim{src->FlushInProgress};
         src->LastStoreFlush = std::chrono::steady_clock::now();
-
-        std::string alias = src->Alias;
 
         if (m_JobSystem)
         {
-            m_JobSystem->Submit([src, store, dbFile = std::move(dbFile), alias]() {
-                FlushClaimRelease release{src->FlushInProgress};
-                std::string err;
-                // Never park a job worker on another process's write lock: the
-                // retry below is what this path has instead of waiting.
-                if (!store->SaveToFile(dbFile, &err,
-                                       AssetDatabase::StoreSaveWait::NonBlocking))
-                {
-                    Logger::Log::Warning("AssetRegistry: async flush failed for '{}': {}",
-                                         dbFile.string(), err);
-                    // Restore dirty flag so a future tick retries the write.
-                    src->StoreDirty.store(true, std::memory_order_relaxed);
-                }
-            });
+            m_JobSystem->Submit(FlushJob{src, store, std::move(dbFile), std::move(claim)});
         }
         else
         {
             // No job system (e.g. unit tests) — do it synchronously.
-            FlushClaimRelease release{src->FlushInProgress};
+            src->StoreDirty.store(false, std::memory_order_relaxed);
             std::string err;
             if (!store->SaveToFile(dbFile, &err, AssetDatabase::StoreSaveWait::NonBlocking))
             {
                 Logger::Log::Warning("AssetRegistry: sync flush failed for '{}': {}",
-                                     dbFile.string(), err);
+                                     PathToUtf8(dbFile), err);
                 src->StoreDirty.store(true, std::memory_order_relaxed);
             }
         }
@@ -7888,7 +8400,7 @@ void AssetRegistry::TickPersistence()
 
             if (store && !dbFile.empty())
             {
-                submitAsyncFlush(m_ProjectSource.get(), store, std::move(dbFile));
+                submitAsyncFlush(m_ProjectSource, store, std::move(dbFile));
             }
         }
     }
@@ -7935,7 +8447,7 @@ void AssetRegistry::TickPersistence()
             std::filesystem::path dbFile = src->DbFile;
             if (store && !dbFile.empty())
             {
-                submitAsyncFlush(src, store, std::move(dbFile));
+                submitAsyncFlush(PinSourceLocked(src), store, std::move(dbFile));
             }
         }
     }
@@ -7949,7 +8461,7 @@ bool AssetRegistry::LoadFromFile(const std::filesystem::path& path)
     std::string err;
     if (!newStore->LoadFromFile(filePath, &err))
     {
-        Logger::Log::Error("AssetRegistry::LoadFromFile: failed to read '{}': {}", filePath.string(), err);
+        Logger::Log::Error("AssetRegistry::LoadFromFile: failed to read '{}': {}", PathToUtf8(filePath), err);
         return false;
     }
 
@@ -7969,23 +8481,25 @@ bool AssetRegistry::LoadFromFile(const std::filesystem::path& path)
         if (fixed > 0)
         {
             Logger::Log::Info("AssetRegistry: normalized {} legacy 'Assets/'-prefixed paths while loading '{}'",
-                              fixed, filePath.string());
+                              fixed, PathToUtf8(filePath));
         }
         if (conflicts > 0)
         {
             Logger::Log::Warning("AssetRegistry: skipped {} legacy path normalizations due to existing path collisions while loading '{}'",
-                                 conflicts, filePath.string());
+                                 conflicts, PathToUtf8(filePath));
         }
     }
 
-    // Type fix-up on load: upgrade Unknown/invalid persisted types using extension inference.
+    // Type fix-up on load: give a stored Unknown or invalid type the type that ClassifyNormalizedPath finds.
     bool typesDirty = false;
     {
         size_t upgraded = 0;
         AssetDatabase::IAssetDbCache* cachePtr = nullptr;
+        std::filesystem::path assetRoot;
         {
             std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
             cachePtr = ProjectCache();
+            assetRoot = ProjectRoot();
         }
 
         const std::vector<AssetDatabase::AssetRecord> recs = newStore->EnumerateAssets();
@@ -8004,27 +8518,8 @@ bool AssetRegistry::LoadFromFile(const std::filesystem::path& path)
             if (!storedUnknown)
                 continue;
 
-            const std::string ext = GetCompoundExtensionFromPath(rec.path);
-
-            // Prefer parser-based classification when possible (enables .xml sniffing for UI layouts).
-            AssetType inferred = AssetType::Unknown;
-            if (m_ParserRegistry)
-            {
-                std::filesystem::path assetRoot;
-                {
-                    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
-                    assetRoot = ProjectRoot();
-                }
-                const std::filesystem::path abs = NormalizePathForMap(assetRoot / std::filesystem::path(rec.path));
-                if (auto parser = m_ParserRegistry->FindParser(abs))
-                {
-                    inferred = parser->GetAssetType();
-                }
-            }
-            if (inferred == AssetType::Unknown)
-            {
-                inferred = m_TypeRegistry.GetAssetTypeFromExtension(ext);
-            }
+            const AssetType inferred =
+                ClassifyNormalizedPath(m_ParserRegistry, AssetPaths::NormalizePathForMap(assetRoot / PathFromUtf8(rec.path)));
             if (inferred == AssetType::Unknown)
                 continue;
 
@@ -8043,7 +8538,7 @@ bool AssetRegistry::LoadFromFile(const std::filesystem::path& path)
         }
         if (upgraded > 0)
         {
-            Logger::Log::Info("AssetRegistry: upgraded {} asset types while loading '{}'", upgraded, filePath.string());
+            Logger::Log::Info("AssetRegistry: upgraded {} asset types while loading '{}'", upgraded, PathToUtf8(filePath));
             typesDirty = true;
         }
     }
@@ -8064,7 +8559,7 @@ bool AssetRegistry::LoadFromFile(const std::filesystem::path& path)
         ignoredRecordsDirty = AssetDatabase::PruneIgnoredStoreRecords(rules, *newStore, cachePtr, removed);
         if (removed > 0)
         {
-            Logger::Log::Info("AssetRegistry: pruned {} ignored records while loading '{}'", removed, filePath.string());
+            Logger::Log::Info("AssetRegistry: pruned {} ignored records while loading '{}'", removed, PathToUtf8(filePath));
         }
     }
 
@@ -8097,9 +8592,11 @@ bool AssetRegistry::LoadFromFile(const std::filesystem::path& path)
         m_MountOverlays.clear();
         m_PathClaims.clear();
         m_GuidRemaps.clear();
+        m_HasGuidRemaps.store(false, std::memory_order_relaxed);
         for (const auto& src : m_Sources)
             src->ResidentGuids.clear();
         m_AssetCount.store(0, std::memory_order_relaxed);
+        m_MetaValueChanges.fetch_add(1u, std::memory_order_relaxed);
 
         for (const auto& rec : records)
         {
@@ -8108,9 +8605,9 @@ bool AssetRegistry::LoadFromFile(const std::filesystem::path& path)
 
             AssetMetadata md{};
             md.Guid = rec.guid;
-            md.Path = NormalizePathForMap(ProjectRoot() / std::filesystem::path(rec.path));
-            md.Name = std::filesystem::path(rec.path).stem().string();
-            md.Extension = GetCompoundExtensionFromPath(md.Path.string());
+            md.Path = AssetPaths::NormalizePathForMap(ProjectRoot() / PathFromUtf8(rec.path));
+            md.Name = PathToUtf8(PathFromUtf8(rec.path).stem());
+            md.Extension = GetCompoundExtensionFromPath(PathToUtf8(md.Path));
             md.Type = (IsRecognizedAssetType(rec.type) && rec.type != AssetType::Unknown)
                           ? rec.type
                           : m_TypeRegistry.GetAssetTypeFromExtension(md.Extension);
@@ -8170,14 +8667,14 @@ static void LogMetaWriteRefusalLocked(AssetRegistry::SourceEntry* source,
         Logger::Log::Warning(
             "AssetRegistry: source '{}' publishes no .assetmanifest, so it has no metadata store; "
             "import settings for '{}' cannot be saved. Publish the package's manifest to author them.",
-            source->Alias, assetPath.string());
+            source->Alias, PathToUtf8(assetPath));
         return;
     }
     Logger::Log::Warning(
         "AssetRegistry: source '{}' is mounted read-only (a package cache entry or shipped content); "
         "import settings for '{}' cannot be saved here. Edit them in the package's own repository "
         "and republish it.",
-        source->Alias, assetPath.string());
+        source->Alias, PathToUtf8(assetPath));
 }
 
 AssetImportSettingsOrigin AssetRegistry::GetImportSettingsOrigin(
@@ -8195,7 +8692,7 @@ AssetImportSettingsOrigin AssetRegistry::GetImportSettingsOrigin(
         assetRoot = ProjectRoot();
     }
 
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         assetPath.is_relative() ? (assetRoot / assetPath) : assetPath);
 
     std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
@@ -8240,15 +8737,44 @@ bool WriteKeyValue(AssetDatabase::IAssetStore& store, AssetDatabase::IAssetDbCac
 
 } // namespace
 
+#if GE_DEBUG_INSTRUMENTATION
+namespace
+{
+// SetAssetMetaReadCountsForTest's counts for this thread; null outside a counting test.
+thread_local AssetMetaReadCounts* t_MetaReadCounts = nullptr;
+} // namespace
+
+void SetAssetMetaReadCountsForTest(AssetMetaReadCounts* counts)
+{
+    t_MetaReadCounts = counts;
+}
+#endif
+
 bool AssetRegistry::TryGetMetaValue(const std::filesystem::path& assetPath,
                                     const std::string& key,
                                     std::string& outValue) const
+{
+    return FindMetaValue(assetPath, key, outValue, /*resolvesLinks=*/true).value_or(false);
+}
+
+std::optional<bool> AssetRegistry::TryGetMetaValueWithoutDisk(const std::filesystem::path& assetPath,
+                                                              const std::string& key, std::string& outValue) const
+{
+    return FindMetaValue(assetPath, key, outValue, /*resolvesLinks=*/false);
+}
+
+std::optional<bool> AssetRegistry::FindMetaValue(const std::filesystem::path& assetPath, const std::string& key,
+                                                 std::string& outValue, bool resolvesLinks) const
 {
     outValue.clear();
     if (assetPath.empty() || key.empty())
     {
         return false;
     }
+#if GE_DEBUG_INSTRUMENTATION
+    if (t_MetaReadCounts)
+        ++t_MetaReadCounts->StoredLookups;
+#endif
 
     AssetDatabase::IAssetStore* store = nullptr;
     std::filesystem::path assetRoot;
@@ -8263,7 +8789,7 @@ bool AssetRegistry::TryGetMetaValue(const std::filesystem::path& assetPath,
         return false;
     }
 
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         assetPath.is_relative() ? (assetRoot / assetPath) : assetPath);
 
     std::string canonicalRel;
@@ -8288,6 +8814,13 @@ bool AssetRegistry::TryGetMetaValue(const std::filesystem::path& assetPath,
         }
         if (!npStore)
         {
+            // A path under no source root is known only through the disk: TryResolveIntoSource walks its links.
+            if (!resolvesLinks && !assetPath.is_relative())
+            {
+                std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+                if (!FindSourceForPath(assetPath))
+                    return std::nullopt;
+            }
             const std::optional<std::filesystem::path> resolved = TryResolveIntoSource(assetPath);
             return resolved && TryGetMetaValue(*resolved, key, outValue);
         }
@@ -8320,6 +8853,30 @@ bool AssetRegistry::SetMetaValue(const std::filesystem::path& assetPath,
 bool AssetRegistry::RemoveMetaValue(const std::filesystem::path& assetPath, const std::string& key)
 {
     return WriteMetaValue(assetPath, key, nullptr);
+}
+
+bool AssetRegistry::WriteSourceFolderShipRule(std::string_view sourceAlias, const std::string& folder,
+                                              const std::string* ship)
+{
+    // The store's own mutex guards the write. The shared lock keeps the source mounted during it.
+    std::shared_lock<std::shared_mutex> readLock(m_RegistryMutex);
+    SourceEntry* src = FindSourceByAlias(sourceAlias);
+    if (!SourceAcceptsMetaWrites(src))
+    {
+        LogMetaWriteRefusalLocked(src, src ? src->Root / PathFromUtf8(folder) : PathFromUtf8(folder));
+        return false;
+    }
+    std::string error;
+    if (!ship)
+        src->Store->ClearFolderShipRule(folder);
+    else if (!src->Store->SetFolderShipRule(folder, *ship, &error))
+    {
+        Logger::Log::Error("Ship rules: the asset database of '{}' did not take the rule of folder '{}': {}",
+                           sourceAlias, folder, error);
+        return false;
+    }
+    src->StoreDirty.store(true, std::memory_order_relaxed);
+    return true;
 }
 
 bool AssetRegistry::WriteMetaValue(const std::filesystem::path& assetPath,
@@ -8368,7 +8925,7 @@ bool AssetRegistry::WriteMetaValue(const std::filesystem::path& assetPath,
     // asset's path as the caller spelled it, not a lookup key.
     const std::filesystem::path absolutePath =
         (assetPath.is_relative() ? (assetRoot / assetPath) : assetPath).lexically_normal();
-    const std::filesystem::path normPath = NormalizePathForMap(absolutePath);
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(absolutePath);
     std::string canonicalRel;
     if (!AssetPaths::TryMakeCanonicalRelativePath(assetRoot, normPath, canonicalRel))
     {
@@ -8419,6 +8976,8 @@ bool AssetRegistry::WriteMetaValue(const std::filesystem::path& assetPath,
         if (!WriteKeyValue(*npStore, npCache, guid, key, value))
             return false;
         npSrc->StoreDirty.store(true, std::memory_order_relaxed);
+        m_MetaValueChanges.fetch_add(1u, std::memory_order_relaxed);
+        ForgetSessionMetaValue(guid, key);
         return true;
     }
 
@@ -8428,8 +8987,84 @@ bool AssetRegistry::WriteMetaValue(const std::filesystem::path& assetPath,
     }
     if (auto pinnedDirty = ProjectSourcePinned())
         pinnedDirty->StoreDirty.store(true, std::memory_order_relaxed);
+    m_MetaValueChanges.fetch_add(1u, std::memory_order_relaxed);
+    ForgetSessionMetaValue(guid, key);
 
     return true;
+}
+
+void AssetRegistry::SetSessionMetaValue(const GUID& guid, const std::string& key, const std::string& value)
+{
+    if (guid.IsNull() || key.empty())
+        return;
+    const GUID resolved = ResolveGuid(guid);
+    const auto lock = LockSessionMetaValues();
+    m_SessionMetaValues.GetOrInsert(resolved).InsertOrAssign(key, value);
+}
+
+bool AssetRegistry::TryGetSessionOrStoredMetaValue(const std::filesystem::path& assetPath, const std::string& key,
+                                                   std::string& outValue) const
+{
+    if (FindSessionMetaValue(assetPath, key, outValue, /*resolvesLinks=*/true).value_or(false))
+        return true;
+    return TryGetMetaValue(assetPath, key, outValue);
+}
+
+std::optional<bool> AssetRegistry::TryGetSessionOrStoredMetaValueWithoutDisk(const std::filesystem::path& assetPath,
+                                                                             const std::string& key,
+                                                                             std::string& outValue) const
+{
+    const std::optional<bool> session = FindSessionMetaValue(assetPath, key, outValue, /*resolvesLinks=*/false);
+    if (!session || *session)
+        return session;
+    return TryGetMetaValueWithoutDisk(assetPath, key, outValue);
+}
+
+std::optional<bool> AssetRegistry::FindSessionMetaValue(const std::filesystem::path& assetPath, const std::string& key,
+                                                        std::string& outValue, bool resolvesLinks) const
+{
+    {
+        const auto lock = LockSessionMetaValues();
+        if (m_SessionMetaValues.Empty())
+            return false;
+    }
+#if GE_DEBUG_INSTRUMENTATION
+    if (t_MetaReadCounts)
+        ++t_MetaReadCounts->PathLookups;
+#endif
+    // GetAssetGUID resolves a path the registry does not hold through its links on the disk.
+    const GUID registered = resolvesLinks ? GetAssetGUID(assetPath) : FindRegisteredGuid(assetPath);
+    if (registered.IsNull() && !resolvesLinks)
+        return std::nullopt;
+    const GUID guid = ResolveGuid(registered);
+    const auto lock = LockSessionMetaValues();
+    const auto* values = m_SessionMetaValues.Find(guid);
+    const std::string* value = values ? values->Find(key) : nullptr;
+    if (!value)
+        return false;
+    outValue = *value;
+    return true;
+}
+
+void AssetRegistry::ForgetSessionMetaValue(const GUID& guid, const std::string& key)
+{
+    const GUID resolved = ResolveGuid(guid);
+    const auto lock = LockSessionMetaValues();
+    auto* values = m_SessionMetaValues.Find(resolved);
+    if (!values)
+        return;
+    values->Erase(key);
+    if (values->Empty())
+        m_SessionMetaValues.Erase(resolved);
+}
+
+std::unique_lock<std::mutex> AssetRegistry::LockSessionMetaValues() const
+{
+#if GE_DEBUG_INSTRUMENTATION
+    if (t_MetaReadCounts)
+        ++t_MetaReadCounts->SessionLockTakes;
+#endif
+    return std::unique_lock(m_SessionMetaMutex);
 }
 
 bool AssetRegistry::RegisterSubassetDeriveKeys(const std::filesystem::path& assetPath,
@@ -8443,13 +9078,13 @@ bool AssetRegistry::RegisterSubassetDeriveKeys(const std::filesystem::path& asse
         {
             Logger::Log::Warning(
                 "AssetRegistry::RegisterSubassetDeriveKeys: rejecting malformed derive key for '{}'",
-                assetPath.string());
+                PathToUtf8(assetPath));
             return false;
         }
     }
 
     const std::filesystem::path assetRoot = GetAssetRoot();
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         assetPath.is_relative() ? (assetRoot / assetPath) : assetPath);
 
     AssetDatabase::IAssetStore* store = nullptr;
@@ -8477,14 +9112,28 @@ bool AssetRegistry::RegisterSubassetDeriveKeys(const std::filesystem::path& asse
     if (guid.IsNull())
         return false;
 
-    const String joined = JoinSubassetDeriveKeys(keys);
+    // The journal is a union: load routes work out different lists, so a load only adds the keys
+    // the row lacks. A row that gains a key is stored sorted, so copies of a project that met the
+    // keys in different orders save the same row; a row that gains none is not rewritten.
     String previous;
     const bool hadRow = store->TryGetKeyValue(guid, kSubassetDeriveKeysKvKey, previous);
-    if (!hadRow && keys.empty())
+    Vector<String> journaled = hadRow ? SplitSubassetDeriveKeys(previous) : Vector<String>{};
+    Vector<String> added;
+    for (const String& key : keys)
+    {
+        if (std::find(journaled.begin(), journaled.end(), key) == journaled.end())
+        {
+            journaled.push_back(key);
+            added.push_back(key);
+        }
+    }
+    if (journaled.empty())
         return true; // no subassets, no row: nothing to journal or clear.
 
-    if (!hadRow || previous != joined)
+    if (!added.empty())
     {
+        std::sort(journaled.begin(), journaled.end());
+        const String joined = JoinSubassetDeriveKeys(journaled);
         if (!store->SetKeyValue(guid, kSubassetDeriveKeysKvKey, joined, nullptr))
             return false;
         if (cache)
@@ -8494,12 +9143,7 @@ bool AssetRegistry::RegisterSubassetDeriveKeys(const std::filesystem::path& asse
         std::lock_guard indexLock(m_SubassetContainerMutex);
         if (m_SubassetContainersBuilt)
         {
-            if (hadRow)
-            {
-                for (const String& key : SplitSubassetDeriveKeys(previous))
-                    m_SubassetContainers.erase(GUID::Derive(guid, key));
-            }
-            for (const String& key : keys)
+            for (const String& key : added)
                 m_SubassetContainers[GUID::Derive(guid, key)] = guid;
         }
     }
@@ -8512,16 +9156,9 @@ bool AssetRegistry::RegisterSubassetDeriveKeys(const std::filesystem::path& asse
     if (!store->ResolveRedirect(guid).has_value())
     {
         std::vector<GUID> victims;
-        victims.reserve(keys.size());
-        for (const String& key : keys)
+        victims.reserve(journaled.size());
+        for (const String& key : journaled)
             victims.push_back(GUID::Derive(guid, key));
-        // Keys that vanished since the last registration can still source
-        // stale cascades; sweep the previous list too.
-        if (hadRow && previous != joined)
-        {
-            for (const String& key : SplitSubassetDeriveKeys(previous))
-                victims.push_back(GUID::Derive(guid, key));
-        }
 
         // Cascade redirects are ordinary redirects: hops that reached a
         // subasset identity inherit its chain-final target so the rename
@@ -8544,7 +9181,7 @@ bool AssetRegistry::RegisterSubassetDeriveKeys(const std::filesystem::path& asse
             Logger::Log::Info(
                 "AssetRegistry: cleared stale subasset redirects for reborn container {} ('{}'); "
                 "{} incoming hop(s) retargeted",
-                guid.ToString(), normPath.string(), retargeted);
+                guid.ToString(), PathToUtf8(normPath), retargeted);
         }
     }
 
@@ -8607,7 +9244,7 @@ bool AssetRegistry::SaveAssetMetadata(const AssetMetadata& metadata)
         return false;
     }
 
-    const std::filesystem::path normPath = NormalizePathForMap(
+    const std::filesystem::path normPath = AssetPaths::NormalizePathForMap(
         metadata.Path.is_relative() ? (assetRoot / metadata.Path) : metadata.Path);
 
     std::string canonicalRel;

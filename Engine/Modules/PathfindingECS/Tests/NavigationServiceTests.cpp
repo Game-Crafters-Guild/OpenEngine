@@ -62,7 +62,8 @@ TEST_F(NavigationServiceTest, GetDebugDataReturnsWritableReference)
     EXPECT_TRUE(debugData.Triangles.empty());
 
     // Verify we can write to it
-    debugData.Lines.push_back({0, 0, 0, 1, 1, 1, 1, 0, 0, 1});
+    debugData.Lines.push_back(
+        {Mathematics::WorldPosition{}, Mathematics::WorldPosition{1.0, 1.0, 1.0}, Color(1.0f, 0.0f, 0.0f, 1.0f)});
     EXPECT_EQ(NavigationService::GetDebugData().Lines.size(), 1u);
 
     // Shutdown discards the instance (and its debug data). A subsequent

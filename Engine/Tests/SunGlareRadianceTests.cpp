@@ -358,10 +358,12 @@ class SunGlareRadianceTest : public ::testing::Test
 
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::Undefined, ResourceState::DepthWrite));
         cl->BeginRenderPass(rp);
         cl->EndRenderPass();
+        // A sampled depth image is in DepthSampled: the layout the engine's depth descriptors claim.
         cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::DepthWrite,
-                                                          ResourceState::ShaderResource));
+                                                          ResourceState::DepthSampled));
         cl->End();
         m_Device->ExecuteCommandLists({cl.get()});
         m_Device->WaitForIdle();

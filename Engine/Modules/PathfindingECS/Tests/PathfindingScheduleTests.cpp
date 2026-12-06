@@ -3,6 +3,8 @@
 #include "ECS/SystemScheduling.h"
 #include "ECS/Systems.h"
 #include "ECS/World.h"
+#include "PathfindingECS/Systems/NavigationMovementSystem.h"
+#include "PathfindingECS/Systems/NavigationPathfindingSystem.h"
 #include "PathfindingECS/Systems/RegisterPathfindingSystems.h"
 #include "PhysicsECS/Systems/RegisterPhysicsSystems.h"
 
@@ -116,14 +118,53 @@ TEST(PathfindingScheduleTests, NavigationSystemsFormAStrictChain)
     const size_t buildWave = FindWaveOf(manager, "NavigationSurfaceSystem");
     const size_t pathWave = FindWaveOf(manager, "NavigationPathfindingSystem");
     const size_t moveWave = FindWaveOf(manager, "NavigationMovementSystem");
+    const size_t blendWave = FindWaveOf(manager, "NavigationPoseBlendSystem");
     const size_t debugWave = FindWaveOf(manager, "NavigationDebugSystem");
 
     ASSERT_NE(buildWave, kWaveNotFound);
     ASSERT_NE(pathWave, kWaveNotFound);
     ASSERT_NE(moveWave, kWaveNotFound);
+    ASSERT_NE(blendWave, kWaveNotFound);
     ASSERT_NE(debugWave, kWaveNotFound);
 
     EXPECT_GT(pathWave, buildWave);
     EXPECT_GT(moveWave, pathWave);
-    EXPECT_GT(debugWave, moveWave);
+    EXPECT_GT(blendWave, moveWave);
+    EXPECT_GT(debugWave, blendWave);
+}
+
+// Pathfinding and movement run once per simulation step, after the physics writeback and the
+// character writeback of the frame, so a step starts from the poses physics wrote. The blend runs
+// once per frame after them and draws each agent between its last two steps.
+TEST(PathfindingScheduleTests, AgentsStepAfterThePhysicsWritebackAndAreDrawnOncePerFrame)
+{
+    ECS::SystemScheduleBuilder builder;
+    builder.Add<StubSystem>("TransformHierarchy", ECS::SystemPhase::Extraction, 1, {});
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    PathfindingECS::AddPathfindingSystemsToSchedule(builder);
+
+    ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager, ECS::ScheduleCompleteness::Complete);
+    const auto& waves = manager.GetExecutionPlan().Waves;
+
+    const size_t pathWave = FindWaveOf(manager, "NavigationPathfindingSystem");
+    const size_t moveWave = FindWaveOf(manager, "NavigationMovementSystem");
+    const size_t blendWave = FindWaveOf(manager, "NavigationPoseBlendSystem");
+    ASSERT_NE(pathWave, kWaveNotFound);
+    ASSERT_NE(moveWave, kWaveNotFound);
+    ASSERT_NE(blendWave, kWaveNotFound);
+
+    EXPECT_EQ(waves[pathWave].Cadence, ECS::SystemCadence::Simulation);
+    EXPECT_EQ(waves[moveWave].Cadence, ECS::SystemCadence::Simulation);
+    EXPECT_EQ(waves[blendWave].Cadence, ECS::SystemCadence::Frame);
+    EXPECT_GT(pathWave, FindWaveOf(manager, "PhysicsWriteback"));
+    EXPECT_GT(pathWave, FindWaveOf(manager, "CharacterControllerWriteback"));
+    EXPECT_GT(blendWave, moveWave);
+}
+
+// The walker movement and its path solves run only in Play: in the editor's edit mode no walker moves.
+TEST(PathfindingScheduleTests, TheMovementAndPathSystemsRunOnlyInPlay)
+{
+    EXPECT_EQ(ECS::RunsInOf<PathfindingECS::NavigationMovementSystem>(), ECS::SystemRunsIn::PlayOnly);
+    EXPECT_EQ(ECS::RunsInOf<PathfindingECS::NavigationPathfindingSystem>(), ECS::SystemRunsIn::PlayOnly);
 }

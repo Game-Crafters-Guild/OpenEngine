@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <filesystem>
 #include <string>
@@ -39,10 +41,8 @@ MemberInput Member(uint32 tag, float cx, float cy, float cz, uint64 meshHash,
     m.VertexCount = 3u;
     m.ChosenLod = 0u;
     m.CastsShadow = true;
-    for (int i = 0; i < 16; ++i) m.WorldMatrix[i] = (i % 5 == 0) ? 1.0f : 0.0f;
-    m.WorldMatrix[12] = cx; m.WorldMatrix[13] = cy; m.WorldMatrix[14] = cz;
-    m.WorldAabbMin[0] = cx - 0.5f; m.WorldAabbMin[1] = cy - 0.5f; m.WorldAabbMin[2] = cz - 0.5f;
-    m.WorldAabbMax[0] = cx + 0.5f; m.WorldAabbMax[1] = cy + 0.5f; m.WorldAabbMax[2] = cz + 0.5f;
+    m.Position = Mathematics::WorldPosition{cx, cy, cz};
+    m.LocalBounds = Mathematics::BoundingBox{{0.0f, 0.0f, 0.0f}, {0.5f, 0.5f, 0.5f}};
     return m;
 }
 
@@ -158,7 +158,7 @@ TEST(HlodBaker, ClusterRelativeBakePreservesSmallVertexMagnitude) {
         for (const Vertex& v : sm.Vertices)
             EXPECT_LT(std::abs(v.Position[0]), 100.0f);
     // The proxy origin (SphereCenter) carries the world offset.
-    EXPECT_GT(c.SphereCenter[0], 9000.0f);
+    EXPECT_GT(c.SphereCenter.x, 9000.0f);
 }
 
 TEST(HlodBaker, FullBakeWriteReadRoundTrip) {
@@ -183,4 +183,74 @@ TEST(HlodBaker, FullBakeWriteReadRoundTrip) {
     EXPECT_EQ(loaded.Clusters[0].ClusterSourceHash, scene.Clusters[0].ClusterSourceHash);
     std::error_code ec;
     std::filesystem::remove(file, ec);
+}
+
+// 300 km out, a proxy vertex placed at its cluster's anchor plus its frame center lands within 0.25 mm of
+// the member vertex it bakes; a 32-bit world bake is off by up to 15.6 mm per axis there.
+TEST(HlodBaker, FarClusterBakesWithinAQuarterMillimeter) {
+    Mesh tri = MakeBakerTriangle();
+    std::vector<MemberInput> members;
+    std::vector<const Mesh*> geometry;
+    std::vector<Mathematics::WorldPosition> exact;
+    for (uint32 i = 0; i < 10; ++i) {
+        members.push_back(Member(i, 0.0f, 0.0f, 0.0f, 0x1000 + i, ("m/" + std::to_string(i)).c_str()));
+        members.back().Position = Mathematics::WorldPosition{300000.012 + 3.0 * i, 2.0, 299999.987};
+        geometry.push_back(&tri);
+        for (const Vertex& v : tri.Vertices)
+            exact.push_back(members.back().Position + Mathematics::Vector3{v.Position[0], v.Position[1], v.Position[2]});
+    }
+    HlodBakedScene scene = BakeScene(members, geometry, Config(), nullptr);
+    ASSERT_EQ(scene.Clusters.size(), 1u);
+    const BakedCluster& c = scene.Clusters[0];
+    const Mathematics::WorldPosition proxy = Mathematics::WorldPosition::FromSector(c.AnchorSector, c.SphereCenter);
+    double worst = 0.0;
+    for (const BakedSubmesh& sm : c.Submeshes) {
+        for (const Vertex& v : sm.Vertices) {
+            const Mathematics::WorldPosition drawn =
+                proxy + Mathematics::Vector3{v.Position[0], v.Position[1], v.Position[2]};
+            double nearest = 1.0e30;
+            for (const Mathematics::WorldPosition& e : exact)
+                nearest = std::min(nearest, drawn.ExactOffsetFrom(e).Length());
+            worst = std::max(worst, nearest);
+        }
+    }
+    EXPECT_LT(worst, 0.00025) << "a baked vertex 300 km out is " << worst * 1000.0 << " mm from its member";
+}
+
+// Within 16,384 m of the origin the anchor is 0: the cluster center and each member's transform are the
+// 32-bit world values, bit for bit.
+TEST(HlodBaker, NearOriginBakeKeepsThirtyTwoBitWorldValues) {
+    Mesh tri = MakeBakerTriangle();
+    std::vector<MemberInput> members;
+    std::vector<const Mesh*> geometry;
+    for (uint32 i = 0; i < 10; ++i) {
+        members.push_back(Member(i, 0.0f, 0.0f, 0.0f, 0x1000 + i, ("m/" + std::to_string(i)).c_str()));
+        members.back().Position = Mathematics::WorldPosition{1234.567 + 3.3 * i, 7.25, -8765.4321};
+        geometry.push_back(&tri);
+    }
+    // The 32-bit world reference: each member's float translation and its float bounds union.
+    Mathematics::AABB bounds = Mathematics::AABB::Empty();
+    for (const MemberInput& m : members) {
+        const Mathematics::Vector3 world = m.Position - Mathematics::WorldPosition{};
+        bounds.Expand(Mathematics::AABB{world - Mathematics::Vector3{0.5f, 0.5f, 0.5f},
+                                        world + Mathematics::Vector3{0.5f, 0.5f, 0.5f}});
+    }
+    const Mathematics::Vector3 center = (bounds.min + bounds.max) * 0.5f;
+
+    HlodBakedScene scene = BakeScene(members, geometry, Config(), nullptr);
+    ASSERT_EQ(scene.Clusters.size(), 1u);
+    const BakedCluster& c = scene.Clusters[0];
+    EXPECT_EQ(c.AnchorSector.x, 0);
+    EXPECT_EQ(c.AnchorSector.y, 0);
+    EXPECT_EQ(c.AnchorSector.z, 0);
+    EXPECT_EQ(std::bit_cast<uint32>(c.SphereCenter.x), std::bit_cast<uint32>(center.x));
+    EXPECT_EQ(std::bit_cast<uint32>(c.SphereCenter.y), std::bit_cast<uint32>(center.y));
+    EXPECT_EQ(std::bit_cast<uint32>(c.SphereCenter.z), std::bit_cast<uint32>(center.z));
+    ASSERT_EQ(c.Members.size(), members.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+        const Mathematics::Vector3 world = members[i].Position - Mathematics::WorldPosition{};
+        EXPECT_EQ(std::bit_cast<uint32>(c.Members[i].Transform[3][0]), std::bit_cast<uint32>(world.x - center.x));
+        EXPECT_EQ(std::bit_cast<uint32>(c.Members[i].Transform[3][1]), std::bit_cast<uint32>(world.y - center.y));
+        EXPECT_EQ(std::bit_cast<uint32>(c.Members[i].Transform[3][2]), std::bit_cast<uint32>(world.z - center.z));
+    }
 }

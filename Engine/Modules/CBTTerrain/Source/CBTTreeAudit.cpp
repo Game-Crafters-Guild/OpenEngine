@@ -9,14 +9,20 @@
 #include "Mathematics/Vector3Int.h"
 #include "Mathematics/Vector4.h"
 #include "Mathematics/WorldPosition.h"
+#include "Rendering/Common/Frustum.h"
+#include "Types/Fnv1a.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <tuple>
 #include <type_traits>
-#include <unordered_set>
+#include <utility>
+
+#include <ankerl/unordered_dense.h>
 
 namespace GameEngine::CBTTerrain
 {
@@ -34,74 +40,69 @@ constexpr uint32_t kAuditMaxSubdiv = 52u;
 // A cached corner UV within this of the decode is the same dyadic point: the finest live facet
 // edge at kMaxDecodeSubdiv is 2^-20 in UV, four decades above this.
 constexpr float kCornerUvTolerance = 2.5e-7f;
+// Planar coordinates in [0, 2^31] fit in uint32_t per axis (64 bits per 2D point).
+constexpr uint32_t kPackedPlanarMaxSubdiv = 31u;
+// Shifted spherical coordinates in [0, 2^20] fit in 21 bits per axis (63 bits per 3D point).
+constexpr uint32_t kPackedSphereMaxSubdiv = 19u;
+constexpr uint32_t kPackedSphereAxisBits = 21u;
+constexpr uint32_t kPackedPlanarAxisBits = 32u;
+// Counts saturate at 3 so any edge owned by 3 or more leaves stays non-conforming.
+constexpr uint8_t kSaturatedEdgeCount = 3u;
+constexpr uint32_t kHeapIdTopBit = 63u;
+constexpr size_t kEdgeReserveSlack = 16u;
+// Large trees partition edges into 256 buckets so one reused FastHashMap stays cache-resident.
+constexpr uint32_t kEdgeBucketBits = 8u;
+constexpr size_t kEdgeBucketCount = size_t{1} << kEdgeBucketBits;
+constexpr size_t kBucketedEdgeLeafThreshold = 8192u;
+constexpr uint32_t kBitsPerUint64 = 64u;
+// The start value of the tree signature. It is not the FNV-1a offset basis.
+constexpr uint64_t kTreeSignatureSeed = 1469598103934665603ull;
 
-uint32_t HeapDepth(uint64_t h)
+uint32_t HeapDepth(uint64_t heapId)
 {
-    uint32_t d = 0;
-    while (h > 1u)
-    {
-        h >>= 1;
-        ++d;
-    }
-    return d;
+    return heapId <= 1u ? 0u : static_cast<uint32_t>(std::bit_width(heapId) - 1u);
 }
 
-using Point = std::array<int64_t, 3>;
+using PackedEdgeKey = std::pair<uint64_t, uint64_t>;
+using PackedEdgeCountMap = FastHashMap<PackedEdgeKey, uint8_t, ankerl::unordered_dense::hash<PackedEdgeKey>>;
+using WidePoint = std::tuple<int64_t, int64_t, int64_t>;
+using WideEdgeKey = std::pair<WidePoint, WidePoint>;
+using WideEdgeCountMap = FastHashMap<WideEdgeKey, uint8_t, ankerl::unordered_dense::hash<WideEdgeKey>>;
 
-// An undirected edge between two exact lattice points; endpoints ordered so the key is canonical.
-struct EdgeKey
+struct PlanarLeafCorners
 {
-    Point A;
-    Point B;
-    bool operator<(const EdgeKey& o) const { return A != o.A ? A < o.A : B < o.B; }
-    bool operator==(const EdgeKey& o) const { return A == o.A && B == o.B; }
+    int64_t U[3];
+    int64_t V[3];
 };
 
-EdgeKey MakeEdge(const Point& a, const Point& b)
+struct AlignedHeapLeaf
 {
-    return (b < a) ? EdgeKey{b, a} : EdgeKey{a, b};
-}
+    uint64_t Aligned = 0u;
+    uint32_t Depth = 0u;
 
-// The two unit-square roots as integer corners (the table CBT_PlanarBaryToUV in cbt_domain.glsl
-// folds into its scalar sums).
-void PlanarRootCorners(uint32_t rootIndex, std::array<int64_t, 2>& c0, std::array<int64_t, 2>& c1,
-                       std::array<int64_t, 2>& c2)
-{
-    if ((rootIndex & 1u) == 0u)
+    bool operator<(const AlignedHeapLeaf& other) const
     {
-        c0 = {1, 0};
-        c1 = {0, 0};
-        c2 = {0, 1};
+        return Aligned != other.Aligned ? Aligned < other.Aligned : Depth < other.Depth;
     }
-    else
-    {
-        c0 = {0, 1};
-        c1 = {1, 1};
-        c2 = {1, 0};
-    }
-}
-
-struct DecodedLeaf
-{
-    uint32_t Depth = 0;
-    uint32_t NumSubdiv = 0;
-    uint32_t RootIndex = 0;
-    DeepDecode::Bary Weights{};
 };
 
-bool DecodeLeaf(uint64_t h, uint32_t baseDepth, uint32_t rootCount, DecodedLeaf& out)
+struct LeafAddress
 {
-    out.Depth = HeapDepth(h);
+    uint32_t Depth = 0u;
+    uint32_t NumSubdiv = 0u;
+    uint32_t RootIndex = 0u;
+};
+
+bool DecodeLeafAddress(uint64_t heapId, uint32_t baseDepth, uint32_t rootCount, LeafAddress& out)
+{
+    out.Depth = HeapDepth(heapId);
     if (out.Depth < baseDepth)
         return false;
     out.NumSubdiv = out.Depth - baseDepth;
     if (out.NumSubdiv > kAuditMaxSubdiv)
         return false;
-    out.RootIndex = static_cast<uint32_t>(h >> out.NumSubdiv) - (1u << baseDepth);
-    if (out.RootIndex >= rootCount)
-        return false;
-    out.Weights = DeepDecode::WalkBary(h, baseDepth);
-    return true;
+    out.RootIndex = static_cast<uint32_t>(heapId >> out.NumSubdiv) - (1u << baseDepth);
+    return out.RootIndex < rootCount;
 }
 
 const int64_t* CornerWeights(const DeepDecode::Bary& bary, uint32_t corner)
@@ -109,58 +110,145 @@ const int64_t* CornerWeights(const DeepDecode::Bary& bary, uint32_t corner)
     return corner == 0u ? bary.B0 : corner == 1u ? bary.B1 : bary.B2;
 }
 
-// One corner as an exact lattice point at the common scale 2^commonSubdiv (planar: unit-square
-// UV numerators, z = 0; spherical: cube numerators, the integer both faces of a cube edge share).
-Point CornerPoint(const DecodedLeaf& leaf, uint32_t corner, uint32_t domainMode,
-                  uint32_t commonSubdiv, const std::array<CBTSphereRoot, kSphereRootCount>& roots)
+// Planar root 0 has corners {(1,0),(0,0),(0,1)}; root 1 has {(0,1),(1,1),(1,0)}.
+PlanarLeafCorners DecodePlanarCorners(const DeepDecode::Bary& weights, uint32_t rootIndex)
 {
-    const int64_t* b = CornerWeights(leaf.Weights, corner);
-    const uint32_t shift = commonSubdiv - leaf.NumSubdiv;
-    Point p{0, 0, 0};
-    if (domainMode == kDomainSpherical)
+    if ((rootIndex & 1u) == 0u)
     {
-        const CBTSphereRoot& root = roots[leaf.RootIndex];
-        for (int c = 0; c < 3; ++c)
-            p[static_cast<size_t>(c)] =
-                (b[0] * root.V0[static_cast<size_t>(c)] + b[1] * root.V1[static_cast<size_t>(c)] +
-                 b[2] * root.V2[static_cast<size_t>(c)])
-                << shift;
-        return p;
+        return {
+            {weights.B0[0], weights.B1[0], weights.B2[0]},
+            {weights.B0[2], weights.B1[2], weights.B2[2]},
+        };
     }
-    std::array<int64_t, 2> rc0, rc1, rc2;
-    PlanarRootCorners(leaf.RootIndex, rc0, rc1, rc2);
-    p[0] = (b[0] * rc0[0] + b[1] * rc1[0] + b[2] * rc2[0]) << shift;
-    p[1] = (b[0] * rc0[1] + b[1] * rc1[1] + b[2] * rc2[1]) << shift;
-    return p;
+    return {
+        {weights.B0[1] + weights.B0[2], weights.B1[1] + weights.B1[2], weights.B2[1] + weights.B2[2]},
+        {weights.B0[0] + weights.B0[1], weights.B1[0] + weights.B1[1], weights.B2[0] + weights.B2[1]},
+    };
 }
 
-// A planar edge on the terrain boundary has both endpoints on ONE side of the unit square; it is
-// legitimately owned by a single leaf. The sphere is closed: no edge is.
-bool IsBoundaryEdge(const EdgeKey& e, uint32_t domainMode, int64_t extent)
+uint64_t PackPlanarPoint(int64_t coordU, int64_t coordV)
+{
+    return (static_cast<uint64_t>(coordU) << kPackedPlanarAxisBits) | static_cast<uint64_t>(coordV);
+}
+
+uint64_t PackSphereCorner(const DeepDecode::Bary& weights, const CBTSphereRoot& root, uint32_t corner, uint32_t shift,
+                          int64_t extent)
+{
+    const int64_t* bary = CornerWeights(weights, corner);
+    const uint64_t coordX = static_cast<uint64_t>(
+        ((bary[0] * root.V0.x + bary[1] * root.V1.x + bary[2] * root.V2.x) << shift) + extent);
+    const uint64_t coordY = static_cast<uint64_t>(
+        ((bary[0] * root.V0.y + bary[1] * root.V1.y + bary[2] * root.V2.y) << shift) + extent);
+    const uint64_t coordZ = static_cast<uint64_t>(
+        ((bary[0] * root.V0.z + bary[1] * root.V1.z + bary[2] * root.V2.z) << shift) + extent);
+    return (coordX << (kPackedSphereAxisBits * 2u)) | (coordY << kPackedSphereAxisBits) | coordZ;
+}
+
+WidePoint WideSphereCornerPoint(const DeepDecode::Bary& weights, const CBTSphereRoot& root, uint32_t corner,
+                                uint32_t shift)
+{
+    const int64_t* bary = CornerWeights(weights, corner);
+    return {
+        (bary[0] * root.V0.x + bary[1] * root.V1.x + bary[2] * root.V2.x) << shift,
+        (bary[0] * root.V0.y + bary[1] * root.V1.y + bary[2] * root.V2.y) << shift,
+        (bary[0] * root.V0.z + bary[1] * root.V1.z + bary[2] * root.V2.z) << shift,
+    };
+}
+
+PackedEdgeKey MakePackedEdge(uint64_t pointA, uint64_t pointB)
+{
+    return (pointB < pointA) ? PackedEdgeKey{pointB, pointA} : PackedEdgeKey{pointA, pointB};
+}
+
+// Independent of ankerl::unordered_dense::hash so keys in one bucket do not share high map-index bits and cluster.
+size_t PackedEdgeBucketIndex(const PackedEdgeKey& edge)
+{
+    const uint64_t mixed = Hashing::SplitMix64(Hashing::HashCombine(edge.first, edge.second));
+    return static_cast<size_t>(mixed >> (kBitsPerUint64 - kEdgeBucketBits));
+}
+
+void RecordPackedEdge(PackedEdgeCountMap& edgeCounts, uint64_t pointA, uint64_t pointB)
+{
+    uint8_t& edgeCount = edgeCounts[MakePackedEdge(pointA, pointB)];
+    if (edgeCount < kSaturatedEdgeCount)
+        ++edgeCount;
+}
+
+void PushBucketedPackedEdge(std::array<std::vector<PackedEdgeKey>, kEdgeBucketCount>& buckets, uint64_t pointA,
+                            uint64_t pointB)
+{
+    const PackedEdgeKey key = MakePackedEdge(pointA, pointB);
+    buckets[PackedEdgeBucketIndex(key)].push_back(key);
+}
+
+void RecordWideEdge(WideEdgeCountMap& edgeCounts, const WidePoint& pointA, const WidePoint& pointB)
+{
+    const WideEdgeKey key = (pointB < pointA) ? WideEdgeKey{pointB, pointA} : WideEdgeKey{pointA, pointB};
+    uint8_t& edgeCount = edgeCounts[key];
+    if (edgeCount < kSaturatedEdgeCount)
+        ++edgeCount;
+}
+
+// A planar edge on the terrain boundary has both endpoints on one side of the unit square.
+bool IsPackedPlanarBoundaryEdge(const PackedEdgeKey& edge, uint32_t extent)
+{
+    const uint32_t firstU = static_cast<uint32_t>(edge.first >> kPackedPlanarAxisBits);
+    const uint32_t firstV = static_cast<uint32_t>(edge.first);
+    const uint32_t secondU = static_cast<uint32_t>(edge.second >> kPackedPlanarAxisBits);
+    const uint32_t secondV = static_cast<uint32_t>(edge.second);
+    return (firstU == 0u && secondU == 0u) || (firstU == extent && secondU == extent) ||
+           (firstV == 0u && secondV == 0u) || (firstV == extent && secondV == extent);
+}
+
+bool IsWideBoundaryEdge(const WideEdgeKey& edge, uint32_t domainMode, int64_t extent)
 {
     if (domainMode == kDomainSpherical)
         return false;
-    return (e.A[0] == 0 && e.B[0] == 0) || (e.A[0] == extent && e.B[0] == extent) ||
-           (e.A[1] == 0 && e.B[1] == 0) || (e.A[1] == extent && e.B[1] == extent);
+    const int64_t firstU = std::get<0>(edge.first);
+    const int64_t firstV = std::get<1>(edge.first);
+    const int64_t secondU = std::get<0>(edge.second);
+    const int64_t secondV = std::get<1>(edge.second);
+    return (firstU == 0 && secondU == 0) || (firstU == extent && secondU == extent) ||
+           (firstV == 0 && secondV == 0) || (firstV == extent && secondV == extent);
 }
 
-void SampleBad(CBTTreeAuditResult& r, uint64_t heapId)
+uint32_t CountNonConformingPackedEdges(const PackedEdgeCountMap& edgeCounts, uint32_t domainMode, uint32_t planarExtent)
 {
-    if (r.SampleBadHeapIds.size() < kSampleBadLimit)
-        r.SampleBadHeapIds.push_back(heapId);
+    uint32_t nonConforming = 0u;
+    if (domainMode == kDomainPlanar)
+    {
+        for (const auto& [edge, edgeCount] : edgeCounts)
+        {
+            const uint8_t expected = IsPackedPlanarBoundaryEdge(edge, planarExtent) ? 1u : 2u;
+            if (edgeCount != expected)
+                ++nonConforming;
+        }
+        return nonConforming;
+    }
+    for (const auto& [edge, edgeCount] : edgeCounts)
+    {
+        if (edgeCount != 2u)
+            ++nonConforming;
+    }
+    return nonConforming;
 }
 
-// Kernel_VertexEval's planar corner UV for one corner: the exact numerator cast once to float,
-// scaled by the exact power-of-two reciprocal.
-std::array<float, 2> PlanarCornerUv(const DecodedLeaf& leaf, uint32_t corner)
+void SampleBad(CBTTreeAuditResult& result, uint64_t heapId)
 {
-    const int64_t* b = CornerWeights(leaf.Weights, corner);
-    std::array<int64_t, 2> rc0, rc1, rc2;
-    PlanarRootCorners(leaf.RootIndex, rc0, rc1, rc2);
-    const int64_t nu = b[0] * rc0[0] + b[1] * rc1[0] + b[2] * rc2[0];
-    const int64_t nv = b[0] * rc0[1] + b[1] * rc1[1] + b[2] * rc2[1];
-    const float invScale = 1.0f / static_cast<float>(leaf.Weights.Scale);
-    return {static_cast<float>(nu) * invScale, static_cast<float>(nv) * invScale};
+    if (result.SampleBadHeapIds.size() < kSampleBadLimit)
+        result.SampleBadHeapIds.push_back(heapId);
+}
+
+// Kernel_VertexEval's planar corner UV: exact integer numerator scaled by the power-of-two reciprocal.
+bool HasStalePlanarCornerUv(const PlanarLeafCorners& corners, int64_t scale, const CBTVertexData& vertex)
+{
+    const float invScale = 1.0f / static_cast<float>(scale);
+    return std::fabs(vertex.Corner0[3] - static_cast<float>(corners.U[0]) * invScale) > kCornerUvTolerance ||
+           std::fabs(vertex.Meta[0] - static_cast<float>(corners.V[0]) * invScale) > kCornerUvTolerance ||
+           std::fabs(vertex.Corner1[3] - static_cast<float>(corners.U[1]) * invScale) > kCornerUvTolerance ||
+           std::fabs(vertex.Meta[1] - static_cast<float>(corners.V[1]) * invScale) > kCornerUvTolerance ||
+           std::fabs(vertex.Corner2[3] - static_cast<float>(corners.U[2]) * invScale) > kCornerUvTolerance ||
+           std::fabs(vertex.Meta[2] - static_cast<float>(corners.V[2]) * invScale) > kCornerUvTolerance;
 }
 
 bool IsLive(const CBTTreeSnapshot& s, uint32_t slot)
@@ -265,6 +353,22 @@ Mathematics::Vector3 CornerFromOrigin(const CBTVertexData& v, uint32_t k, const 
     return local + sectorOffset;
 }
 
+// CBT_TriangleInFrustum's rule on the planes of Rendering::ExtractFrustumPlanes: culled only when the three
+// corners are all outside one plane. Classify takes the same planes (FrustumPlanesFromViewProjection), not normalized.
+bool CornersInFrustum(const std::array<Mathematics::Vector4, 6>& planes, const Mathematics::Vector3& c0,
+                      const Mathematics::Vector3& c1, const Mathematics::Vector3& c2)
+{
+    for (const Mathematics::Vector4& plane : planes)
+    {
+        const Mathematics::Vector3 normal(plane.x, plane.y, plane.z);
+        const auto outside = [&normal, &plane](const Mathematics::Vector3& point)
+        { return Mathematics::Vector3::Dot(normal, point) + plane.w < 0.0f; };
+        if (outside(c0) && outside(c1) && outside(c2))
+            return false;
+    }
+    return true;
+}
+
 // The point in viewport pixels; false at or behind the eye plane (clip w <= 1e-5, as CBT_ProjectPixels).
 bool ProjectToPixels(const Mathematics::Matrix4x4& viewProjectionRel, const Mathematics::Vector3& point, float widthPx,
                      float heightPx, Mathematics::Vector2& outPixels)
@@ -274,6 +378,233 @@ bool ProjectToPixels(const Mathematics::Matrix4x4& viewProjectionRel, const Math
         return false;
     outPixels = Mathematics::Vector2((clip.x / clip.w * 0.5f + 0.5f) * widthPx, (clip.y / clip.w * 0.5f + 0.5f) * heightPx);
     return true;
+}
+
+// Left-aligned binary heap intervals nest, so sorting by (Aligned, Depth) finds every live leaf with a live ancestor.
+void AuditOverlappingLeaves(const CBTTreeSnapshot& snapshot, const std::vector<uint32_t>& liveSlots,
+                            uint64_t liveDepthMask, CBTTreeAuditResult& result)
+{
+    if (std::popcount(liveDepthMask) <= 1)
+        return;
+
+    std::vector<AlignedHeapLeaf> alignedLeaves;
+    alignedLeaves.reserve(liveSlots.size());
+    for (uint32_t slot : liveSlots)
+    {
+        const uint64_t heapId = snapshot.HeapIds[slot];
+        const uint32_t depth = HeapDepth(heapId);
+        alignedLeaves.push_back(AlignedHeapLeaf{heapId << (kHeapIdTopBit - depth), depth});
+    }
+    std::sort(alignedLeaves.begin(), alignedLeaves.end());
+
+    bool hasCover = false;
+    uint64_t coverLast = 0u;
+    uint32_t coverDepth = 0u;
+    for (const AlignedHeapLeaf& entry : alignedLeaves)
+    {
+        if (hasCover && entry.Aligned <= coverLast)
+        {
+            if (entry.Depth > coverDepth)
+            {
+                ++result.OverlappingLeaves;
+                SampleBad(result, entry.Aligned >> (kHeapIdTopBit - entry.Depth));
+            }
+            continue;
+        }
+        hasCover = true;
+        coverLast = entry.Aligned | ((uint64_t(1) << (kHeapIdTopBit - entry.Depth)) - 1u);
+        coverDepth = entry.Depth;
+    }
+}
+
+void AuditLeafLinks(const CBTTreeSnapshot& snapshot, uint32_t slot, uint64_t heapId, uint32_t depth,
+                    CBTTreeAuditResult& result)
+{
+    if (!LinksReciprocal(snapshot, slot, depth))
+    {
+        ++result.NonReciprocalLinks;
+        SampleBad(result, heapId);
+    }
+}
+
+struct DecodedLeaf
+{
+    DeepDecode::Bary Weights;
+    PlanarLeafCorners PlanarCorners;
+    uint32_t RootIndex = 0u;
+    uint32_t Shift = 0u;
+};
+
+DecodedLeaf AuditLeafAndDecode(const CBTTreeSnapshot& snapshot, uint32_t slot, uint32_t commonSubdiv, uint64_t rootFull,
+                               bool checkPlanarUvs, std::vector<uint64_t>& rootCoverage, CBTTreeAuditResult& result)
+{
+    const uint32_t rootBand = 1u << snapshot.BaseDepth;
+    const uint64_t heapId = snapshot.HeapIds[slot];
+    const uint32_t depth = HeapDepth(heapId);
+    const uint32_t numSubdiv = depth - snapshot.BaseDepth;
+    const uint32_t rootIndex = static_cast<uint32_t>(heapId >> numSubdiv) - rootBand;
+    const DeepDecode::Bary weights = DeepDecode::WalkBary(heapId, snapshot.BaseDepth);
+
+    uint64_t& cover = rootCoverage[rootIndex];
+    if (cover <= rootFull)
+        cover += uint64_t(1) << (commonSubdiv - numSubdiv);
+
+    AuditLeafLinks(snapshot, slot, heapId, depth, result);
+
+    DecodedLeaf decoded;
+    decoded.Weights = weights;
+    decoded.RootIndex = rootIndex;
+    decoded.Shift = commonSubdiv - numSubdiv;
+    if (snapshot.DomainMode == kDomainPlanar)
+    {
+        decoded.PlanarCorners = DecodePlanarCorners(weights, rootIndex);
+        if (checkPlanarUvs && HasStalePlanarCornerUv(decoded.PlanarCorners, weights.Scale, snapshot.Vertices[slot]))
+        {
+            ++result.StaleCornerUVs;
+            SampleBad(result, heapId);
+        }
+    }
+    return decoded;
+}
+
+std::array<uint64_t, 3> PackLeafCorners(const DecodedLeaf& leaf, uint32_t domainMode,
+                                        const std::array<CBTSphereRoot, kSphereRootCount>& sphereRoots,
+                                        uint64_t rootFull)
+{
+    if (domainMode == kDomainPlanar)
+    {
+        return {
+            PackPlanarPoint(leaf.PlanarCorners.U[0] << leaf.Shift, leaf.PlanarCorners.V[0] << leaf.Shift),
+            PackPlanarPoint(leaf.PlanarCorners.U[1] << leaf.Shift, leaf.PlanarCorners.V[1] << leaf.Shift),
+            PackPlanarPoint(leaf.PlanarCorners.U[2] << leaf.Shift, leaf.PlanarCorners.V[2] << leaf.Shift),
+        };
+    }
+
+    const int64_t extent = static_cast<int64_t>(rootFull);
+    const CBTSphereRoot& root = sphereRoots[leaf.RootIndex];
+    return {
+        PackSphereCorner(leaf.Weights, root, 0u, leaf.Shift, extent),
+        PackSphereCorner(leaf.Weights, root, 1u, leaf.Shift, extent),
+        PackSphereCorner(leaf.Weights, root, 2u, leaf.Shift, extent),
+    };
+}
+
+uint32_t AuditPackedEdgesDirect(const CBTTreeSnapshot& snapshot, const std::vector<uint32_t>& liveSlots,
+                                const std::array<CBTSphereRoot, kSphereRootCount>& sphereRoots, uint32_t commonSubdiv,
+                                uint64_t rootFull, bool checkPlanarUvs, std::vector<uint64_t>& rootCoverage,
+                                CBTTreeAuditResult& result)
+{
+    PackedEdgeCountMap edgeCounts;
+    edgeCounts.reserve(liveSlots.size() * 3u / 2u + kEdgeReserveSlack);
+    for (uint32_t slot : liveSlots)
+    {
+        const DecodedLeaf leaf =
+            AuditLeafAndDecode(snapshot, slot, commonSubdiv, rootFull, checkPlanarUvs, rootCoverage, result);
+        const std::array<uint64_t, 3> points = PackLeafCorners(leaf, snapshot.DomainMode, sphereRoots, rootFull);
+        RecordPackedEdge(edgeCounts, points[0], points[1]);
+        RecordPackedEdge(edgeCounts, points[1], points[2]);
+        RecordPackedEdge(edgeCounts, points[2], points[0]);
+    }
+    return CountNonConformingPackedEdges(edgeCounts, snapshot.DomainMode, static_cast<uint32_t>(rootFull));
+}
+
+uint32_t AuditPackedEdgesBucketed(const CBTTreeSnapshot& snapshot, const std::vector<uint32_t>& liveSlots,
+                                  const std::array<CBTSphereRoot, kSphereRootCount>& sphereRoots, uint32_t commonSubdiv,
+                                  uint64_t rootFull, bool checkPlanarUvs, std::vector<uint64_t>& rootCoverage,
+                                  CBTTreeAuditResult& result)
+{
+    std::array<std::vector<PackedEdgeKey>, kEdgeBucketCount> buckets;
+    const size_t edgesPerBucketHint = (liveSlots.size() * 3u) / kEdgeBucketCount + kEdgeReserveSlack;
+    for (std::vector<PackedEdgeKey>& bucket : buckets)
+        bucket.reserve(edgesPerBucketHint);
+
+    for (uint32_t slot : liveSlots)
+    {
+        const DecodedLeaf leaf =
+            AuditLeafAndDecode(snapshot, slot, commonSubdiv, rootFull, checkPlanarUvs, rootCoverage, result);
+        const std::array<uint64_t, 3> points = PackLeafCorners(leaf, snapshot.DomainMode, sphereRoots, rootFull);
+        PushBucketedPackedEdge(buckets, points[0], points[1]);
+        PushBucketedPackedEdge(buckets, points[1], points[2]);
+        PushBucketedPackedEdge(buckets, points[2], points[0]);
+    }
+
+    PackedEdgeCountMap edgeCounts;
+    edgeCounts.reserve(edgesPerBucketHint / 2u + kEdgeReserveSlack);
+    const uint32_t planarExtent = static_cast<uint32_t>(rootFull);
+    uint32_t nonConforming = 0u;
+    for (const std::vector<PackedEdgeKey>& bucket : buckets)
+    {
+        edgeCounts.clear();
+        for (const PackedEdgeKey& edge : bucket)
+        {
+            uint8_t& edgeCount = edgeCounts[edge];
+            if (edgeCount < kSaturatedEdgeCount)
+                ++edgeCount;
+        }
+        nonConforming += CountNonConformingPackedEdges(edgeCounts, snapshot.DomainMode, planarExtent);
+    }
+    return nonConforming;
+}
+
+uint32_t AuditPackedEdgesAndCaches(const CBTTreeSnapshot& snapshot, const std::vector<uint32_t>& liveSlots,
+                                   const std::array<CBTSphereRoot, kSphereRootCount>& sphereRoots,
+                                   uint32_t commonSubdiv, uint64_t rootFull, bool checkPlanarUvs,
+                                   std::vector<uint64_t>& rootCoverage, CBTTreeAuditResult& result)
+{
+    if (liveSlots.size() >= kBucketedEdgeLeafThreshold)
+    {
+        return AuditPackedEdgesBucketed(snapshot, liveSlots, sphereRoots, commonSubdiv, rootFull, checkPlanarUvs,
+                                        rootCoverage, result);
+    }
+    return AuditPackedEdgesDirect(snapshot, liveSlots, sphereRoots, commonSubdiv, rootFull, checkPlanarUvs,
+                                  rootCoverage, result);
+}
+
+uint32_t AuditWideEdgesAndCaches(const CBTTreeSnapshot& snapshot, const std::vector<uint32_t>& liveSlots,
+                                 const std::array<CBTSphereRoot, kSphereRootCount>& sphereRoots, uint32_t commonSubdiv,
+                                 uint64_t rootFull, bool checkPlanarUvs, std::vector<uint64_t>& rootCoverage,
+                                 CBTTreeAuditResult& result)
+{
+    WideEdgeCountMap edgeCounts;
+    edgeCounts.reserve(liveSlots.size() * 3u / 2u + kEdgeReserveSlack);
+    const int64_t extent = static_cast<int64_t>(rootFull);
+
+    for (uint32_t slot : liveSlots)
+    {
+        const DecodedLeaf leaf =
+            AuditLeafAndDecode(snapshot, slot, commonSubdiv, rootFull, checkPlanarUvs, rootCoverage, result);
+        if (snapshot.DomainMode == kDomainPlanar)
+        {
+            const WidePoint point0{leaf.PlanarCorners.U[0] << leaf.Shift, leaf.PlanarCorners.V[0] << leaf.Shift,
+                                   int64_t{0}};
+            const WidePoint point1{leaf.PlanarCorners.U[1] << leaf.Shift, leaf.PlanarCorners.V[1] << leaf.Shift,
+                                   int64_t{0}};
+            const WidePoint point2{leaf.PlanarCorners.U[2] << leaf.Shift, leaf.PlanarCorners.V[2] << leaf.Shift,
+                                   int64_t{0}};
+            RecordWideEdge(edgeCounts, point0, point1);
+            RecordWideEdge(edgeCounts, point1, point2);
+            RecordWideEdge(edgeCounts, point2, point0);
+        }
+        else
+        {
+            const CBTSphereRoot& root = sphereRoots[leaf.RootIndex];
+            const WidePoint point0 = WideSphereCornerPoint(leaf.Weights, root, 0u, leaf.Shift);
+            const WidePoint point1 = WideSphereCornerPoint(leaf.Weights, root, 1u, leaf.Shift);
+            const WidePoint point2 = WideSphereCornerPoint(leaf.Weights, root, 2u, leaf.Shift);
+            RecordWideEdge(edgeCounts, point0, point1);
+            RecordWideEdge(edgeCounts, point1, point2);
+            RecordWideEdge(edgeCounts, point2, point0);
+        }
+    }
+
+    uint32_t nonConforming = 0u;
+    for (const auto& [edge, edgeCount] : edgeCounts)
+    {
+        const uint8_t expected = IsWideBoundaryEdge(edge, snapshot.DomainMode, extent) ? 1u : 2u;
+        if (edgeCount != expected)
+            ++nonConforming;
+    }
+    return nonConforming;
 }
 
 } // namespace
@@ -319,160 +650,110 @@ CBTTreeSnapshot ReadTreeSnapshot(CBTInstance& instance, bool withCorners)
     s.ModifiedCount = streamCount(kDrawStreamModified);
     s.IndicesAll = instance.DebugReadWords(CBTBinding::IndicesAll, s.AllCount);
     s.IndicesVisible = instance.DebugReadWords(CBTBinding::IndicesVisible, s.VisibleCount);
+    const uint32_t streams = instance.GetResources().GetCullViewStreams();
+    for (uint32_t view = 1u; view < streams; ++view)
+    {
+        s.CullViewCounts[view - 1u] = streamCount(CBTCullViewDrawStream(view));
+        s.IndicesCullViews[view - 1u] =
+            instance.DebugReadWords(CBTBinding::IndicesVisible, s.CullViewCounts[view - 1u], view * s.PoolSize);
+    }
     return s;
 }
 
-CBTTreeAuditResult AuditTree(const CBTTreeSnapshot& s)
+Mathematics::WorldPosition CornerWorldPosition(const CBTVertexData& vertex, uint32_t corner)
 {
-    CBTTreeAuditResult r;
-    if (s.PoolSize == 0u || s.HeapIds.size() < s.PoolSize || s.Neighbors.size() < s.PoolSize ||
-        s.Bisectors.size() < s.PoolSize)
-        return r;
-    const std::array<CBTSphereRoot, kSphereRootCount> sphereRoots = BuildSphereRoots();
-
-    // Pass 1: decode every live leaf; the common scale is the deepest live leaf's.
-    std::vector<uint32_t> liveSlots;
-    std::vector<DecodedLeaf> leaves;
-    liveSlots.reserve(s.AllCount);
-    leaves.reserve(s.AllCount);
-    std::unordered_set<uint64_t> liveIds;
-    liveIds.reserve(s.AllCount * 2u);
-    uint32_t commonSubdiv = 0;
-    uint32_t visibleLive = 0;
-    for (uint32_t slot = 0; slot < s.PoolSize; ++slot)
-    {
-        const uint64_t h = s.HeapIds[slot];
-        const bool live = h != kFreeSlotHeapID;
-        const bool bit = ((s.Bitfield[slot / 32u] >> (slot % 32u)) & 1u) != 0u;
-        if (bit != live)
-            ++r.Zombies;
-        if (!live)
-            continue;
-        ++r.LiveCount;
-        if ((s.Bisectors[slot].Flags & kFlagVisible) != 0u)
-            ++visibleLive;
-        DecodedLeaf leaf;
-        if (!DecodeLeaf(h, s.BaseDepth, s.RootCount, leaf))
-        {
-            ++r.MalformedLeaves;
-            SampleBad(r, h);
-            continue;
-        }
-        r.MaxDepth = std::max(r.MaxDepth, leaf.Depth);
-        commonSubdiv = std::max(commonSubdiv, leaf.NumSubdiv);
-        liveSlots.push_back(slot);
-        leaves.push_back(leaf);
-        liveIds.insert(h);
-    }
-
-    // Pass 2: the topology — overlaps, per-root coverage, and the edge multiset.
-    std::vector<uint64_t> rootCoverage(s.RootCount, 0u);
-    const uint64_t rootFull = uint64_t(1) << commonSubdiv;
-    std::vector<EdgeKey> edges;
-    edges.reserve(leaves.size() * 3u);
-    const uint32_t rootBand = 1u << s.BaseDepth;
-    for (size_t i = 0; i < leaves.size(); ++i)
-    {
-        const DecodedLeaf& leaf = leaves[i];
-        const uint64_t h = s.HeapIds[liveSlots[i]];
-        bool overlapping = false;
-        for (uint64_t a = h >> 1; a >= rootBand; a >>= 1)
-        {
-            if (liveIds.count(a) != 0u)
-            {
-                overlapping = true;
-                break;
-            }
-        }
-        if (overlapping)
-        {
-            ++r.OverlappingLeaves;
-            SampleBad(r, h);
-        }
-        uint64_t& cover = rootCoverage[leaf.RootIndex];
-        if (cover <= rootFull)
-            cover += uint64_t(1) << (commonSubdiv - leaf.NumSubdiv);
-
-        const Point p0 = CornerPoint(leaf, 0u, s.DomainMode, commonSubdiv, sphereRoots);
-        const Point p1 = CornerPoint(leaf, 1u, s.DomainMode, commonSubdiv, sphereRoots);
-        const Point p2 = CornerPoint(leaf, 2u, s.DomainMode, commonSubdiv, sphereRoots);
-        edges.push_back(MakeEdge(p0, p1));
-        edges.push_back(MakeEdge(p1, p2));
-        edges.push_back(MakeEdge(p2, p0));
-    }
-    for (uint64_t cover : rootCoverage)
-        if (cover != rootFull)
-            ++r.IncompleteRoots;
-
-    std::sort(edges.begin(), edges.end());
-    const int64_t extent = static_cast<int64_t>(rootFull);
-    for (size_t i = 0; i < edges.size();)
-    {
-        size_t j = i + 1;
-        while (j < edges.size() && edges[j] == edges[i])
-            ++j;
-        const size_t count = j - i;
-        const size_t expected = IsBoundaryEdge(edges[i], s.DomainMode, extent) ? 1u : 2u;
-        if (count != expected)
-            ++r.NonConformingEdges;
-        i = j;
-    }
-
-    // Pass 3: the caches against that topology.
-    for (size_t i = 0; i < leaves.size(); ++i)
-    {
-        const uint32_t slot = liveSlots[i];
-        const DecodedLeaf& leaf = leaves[i];
-        if (!LinksReciprocal(s, slot, leaf.Depth))
-        {
-            ++r.NonReciprocalLinks;
-            SampleBad(r, s.HeapIds[slot]);
-        }
-        if (s.DomainMode == kDomainPlanar && s.Vertices.size() >= s.PoolSize)
-        {
-            const CBTVertexData& v = s.Vertices[slot];
-            const float* cornerW[3] = {v.Corner0, v.Corner1, v.Corner2};
-            bool stale = false;
-            for (uint32_t k = 0; k < 3u && !stale; ++k)
-            {
-                const std::array<float, 2> uv = PlanarCornerUv(leaf, k);
-                stale = std::fabs(cornerW[k][3] - uv[0]) > kCornerUvTolerance ||
-                        std::fabs(v.Meta[k] - uv[1]) > kCornerUvTolerance;
-            }
-            if (stale)
-            {
-                ++r.StaleCornerUVs;
-                SampleBad(r, s.HeapIds[slot]);
-            }
-        }
-    }
-
-    std::vector<uint8_t> visited(s.PoolSize, 0u);
-    r.StreamAllErrors = AuditStream(s, s.IndicesAll, s.AllCount, r.LiveCount, visited, LiveMember);
-    r.StreamVisibleErrors =
-        AuditStream(s, s.IndicesVisible, s.VisibleCount, visibleLive, visited, VisibleMember);
-    return r;
+    // The GPU vertex record holds each corner as raw floats; the corner becomes a WorldPosition below.
+    const float* const locals[] = {vertex.Corner0, vertex.Corner1, vertex.Corner2};
+    const float* local = locals[corner];
+    if (vertex.DeepTag[0] == 0u)
+        return Mathematics::WorldPosition{local[0], local[1], local[2]};
+    const uint32_t* const sectors[] = {vertex.Sector0, vertex.Sector1, vertex.Sector2};
+    const uint32_t* words = sectors[corner];
+    const double size = Mathematics::kWorldSectorSize;
+    return Mathematics::WorldPosition{size * UnpackSectorLo(words[0]) + local[0], size * UnpackSectorHi(words[0]) + local[1],
+                                      size * UnpackSectorLo(words[1]) + local[2]};
 }
 
-uint64_t TreeSignature(const CBTTreeSnapshot& s)
+CBTTreeAuditResult AuditTree(const CBTTreeSnapshot& snapshot)
+{
+    CBTTreeAuditResult result;
+    if (snapshot.PoolSize == 0u || snapshot.HeapIds.size() < snapshot.PoolSize ||
+        snapshot.Neighbors.size() < snapshot.PoolSize || snapshot.Bisectors.size() < snapshot.PoolSize)
+        return result;
+    const std::array<CBTSphereRoot, kSphereRootCount> sphereRoots = BuildSphereRoots();
+
+    // Pass 1: validate live leaves and find the deepest subdivision scale.
+    std::vector<uint32_t> liveSlots;
+    liveSlots.reserve(std::min(snapshot.AllCount, snapshot.PoolSize));
+    uint32_t commonSubdiv = 0u;
+    uint32_t visibleLive = 0u;
+    uint64_t liveDepthMask = 0u;
+    for (uint32_t slot = 0u; slot < snapshot.PoolSize; ++slot)
+    {
+        const uint64_t heapId = snapshot.HeapIds[slot];
+        const bool isLive = heapId != kFreeSlotHeapID;
+        const bool bitSet = ((snapshot.Bitfield[slot / 32u] >> (slot % 32u)) & 1u) != 0u;
+        if (bitSet != isLive)
+            ++result.Zombies;
+        if (!isLive)
+            continue;
+        ++result.LiveCount;
+        if ((snapshot.Bisectors[slot].Flags & kFlagVisible) != 0u)
+            ++visibleLive;
+        LeafAddress address{};
+        if (!DecodeLeafAddress(heapId, snapshot.BaseDepth, snapshot.RootCount, address))
+        {
+            ++result.MalformedLeaves;
+            SampleBad(result, heapId);
+            continue;
+        }
+        result.MaxDepth = std::max(result.MaxDepth, address.Depth);
+        commonSubdiv = std::max(commonSubdiv, address.NumSubdiv);
+        liveDepthMask |= uint64_t(1) << address.Depth;
+        liveSlots.push_back(slot);
+    }
+
+    // Pass 2: overlaps, per-root coverage, edge multiplicity, and per-leaf caches.
+    AuditOverlappingLeaves(snapshot, liveSlots, liveDepthMask, result);
+
+    std::vector<uint64_t> rootCoverage(snapshot.RootCount, 0u);
+    const uint64_t rootFull = uint64_t(1) << commonSubdiv;
+    const bool checkPlanarUvs = snapshot.DomainMode == kDomainPlanar && snapshot.Vertices.size() >= snapshot.PoolSize;
+    const bool usePackedEdges = (snapshot.DomainMode == kDomainPlanar && commonSubdiv <= kPackedPlanarMaxSubdiv) ||
+                                (snapshot.DomainMode == kDomainSpherical && commonSubdiv <= kPackedSphereMaxSubdiv);
+    result.NonConformingEdges =
+        usePackedEdges
+            ? AuditPackedEdgesAndCaches(snapshot, liveSlots, sphereRoots, commonSubdiv, rootFull, checkPlanarUvs,
+                                        rootCoverage, result)
+            : AuditWideEdgesAndCaches(snapshot, liveSlots, sphereRoots, commonSubdiv, rootFull, checkPlanarUvs,
+                                      rootCoverage, result);
+    for (uint64_t cover : rootCoverage)
+    {
+        if (cover != rootFull)
+            ++result.IncompleteRoots;
+    }
+
+    // Pass 3: live and visible compact index streams.
+    std::vector<uint8_t> visited(snapshot.PoolSize, 0u);
+    result.StreamAllErrors =
+        AuditStream(snapshot, snapshot.IndicesAll, snapshot.AllCount, result.LiveCount, visited, LiveMember);
+    result.StreamVisibleErrors =
+        AuditStream(snapshot, snapshot.IndicesVisible, snapshot.VisibleCount, visibleLive, visited, VisibleMember);
+    return result;
+}
+
+uint64_t TreeSignature(const CBTTreeSnapshot& snapshot)
 {
     std::vector<uint64_t> ids;
-    ids.reserve(s.AllCount);
-    for (uint64_t h : s.HeapIds)
-        if (h != kFreeSlotHeapID)
-            ids.push_back(h);
+    ids.reserve(snapshot.AllCount);
+    for (uint64_t heapId : snapshot.HeapIds)
+        if (heapId != kFreeSlotHeapID)
+            ids.push_back(heapId);
     std::sort(ids.begin(), ids.end());
-    uint64_t hash = 1469598103934665603ull; // FNV-1a
-    for (uint64_t h : ids)
-    {
-        for (uint32_t byte = 0; byte < 8u; ++byte)
-        {
-            hash ^= (h >> (byte * 8u)) & 0xFFull;
-            hash *= 1099511628211ull;
-        }
-    }
-    hash ^= ids.size();
-    return hash;
+    // The bytes of each id in memory order: the low byte first, because the engine builds little-endian only.
+    static_assert(std::endian::native == std::endian::little);
+    const uint64_t hash = Hashing::Fnv1a64(ids.data(), ids.size() * sizeof(uint64_t), kTreeSignatureSeed);
+    return hash ^ ids.size();
 }
 
 CBTVisibleAreaBands CountVisibleLeavesByArea(const CBTTreeSnapshot& s, const Mathematics::Matrix4x4& viewProjectionRel,
@@ -503,6 +784,31 @@ CBTVisibleAreaBands CountVisibleLeavesByArea(const CBTTreeSnapshot& s, const Mat
             ++bands.AboveSixteenPx;
     }
     return bands;
+}
+
+uint32_t CountFrustumLeavesMissingFromStream(const CBTTreeSnapshot& s, std::span<const uint32_t> stream,
+                                             const Mathematics::Matrix4x4& viewProjectionRel,
+                                             const Mathematics::Vector3Int& renderOriginSector)
+{
+    if (s.Vertices.size() < s.PoolSize || s.HeapIds.size() < s.PoolSize)
+        return 0u;
+    std::vector<uint8_t> inStream(s.PoolSize, 0u);
+    for (const uint32_t slot : stream)
+        if (slot < s.PoolSize)
+            inStream[slot] = 1u;
+    std::array<Mathematics::Vector4, 6> planes;
+    Rendering::ExtractFrustumPlanes(viewProjectionRel, planes.data());
+    uint32_t missing = 0u;
+    for (uint32_t slot = 0; slot < s.PoolSize; ++slot)
+    {
+        if (s.HeapIds[slot] == kFreeSlotHeapID || inStream[slot] != 0u)
+            continue;
+        const CBTVertexData& v = s.Vertices[slot];
+        if (CornersInFrustum(planes, CornerFromOrigin(v, 0u, renderOriginSector),
+                             CornerFromOrigin(v, 1u, renderOriginSector), CornerFromOrigin(v, 2u, renderOriginSector)))
+            ++missing;
+    }
+    return missing;
 }
 
 } // namespace GameEngine::CBTTerrain

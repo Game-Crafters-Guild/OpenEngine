@@ -185,6 +185,11 @@ TEST(ComputeShaderWorkgroupSelection, ADeviceThatAllows256InvocationsRunsThe16Pa
     const ScopedEnvironmentVariable clamp("GE_WEBGPU_MAX_COMPUTE_INVOCATIONS", "256");
     auto device = CreateWebGpuDevice();
     ASSERT_NE(device, nullptr);
+    if (device->GetAPI() != GraphicsAPI::WebGPU)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "GE_GFX_API replaced the WebGPU device this test needs";
+    }
     ASSERT_EQ(device->GetCapabilities().maxComputeWorkGroupSize, 256u);
     const std::vector<std::string> lines = DeclareComputeNode(*device, kDepthMinMaxJson, 1);
     ASSERT_EQ(CountContaining(lines, kCaptureLive), 1u);
@@ -193,6 +198,8 @@ TEST(ComputeShaderWorkgroupSelection, ADeviceThatAllows256InvocationsRunsThe16Pa
                                      "'Shaders/cluster_depth_minmax_t16.shaderpkg'"),
               1u);
     EXPECT_EQ(CountContaining(lines, "trying 'Shaders/cluster_depth_minmax_t8.shaderpkg'"), 0u);
+    EXPECT_EQ(CountContaining(lines, "WebGPU error"), 0u);
+    EXPECT_EQ(CountContaining(lines, "is refused"), 0u);
     device->Shutdown();
 }
 
@@ -203,6 +210,11 @@ TEST(ComputeShaderWorkgroupSelection, AFallbackThatFailsToLoadIsReportedOnce)
     const ScopedEnvironmentVariable clamp("GE_WEBGPU_MAX_COMPUTE_INVOCATIONS", "256");
     auto device = CreateWebGpuDevice();
     ASSERT_NE(device, nullptr);
+    if (device->GetAPI() != GraphicsAPI::WebGPU)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "GE_GFX_API replaced the WebGPU device this test needs";
+    }
     const std::vector<std::string> lines = DeclareComputeNode(*device, kMissingFallbackJson, 2);
     ASSERT_EQ(CountContaining(lines, kCaptureLive), 1u);
     EXPECT_EQ(CountContaining(lines, "trying 'Shaders/does_not_exist.shaderpkg'"), 1u);

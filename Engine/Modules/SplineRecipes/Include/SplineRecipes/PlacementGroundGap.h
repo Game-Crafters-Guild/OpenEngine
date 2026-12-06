@@ -12,9 +12,9 @@ namespace GameEngine::ECS
 class World;
 }
 
-namespace GameEngine::Mathematics
+namespace GameEngine::Components
 {
-struct Matrix4x4;
+struct WorldTransform;
 }
 
 namespace GameEngine::TerrainECS
@@ -105,24 +105,12 @@ struct PieceGroundGap
     }
 };
 
-// Measure one piece against the composed ground.
-//
-// The underside is the piece's own lower face — the oriented box's lower local-Y
-// quad, taken from the world matrix's columns — and every probe is a point of
-// that quad. A world AABB cannot stand in for it: under rotation the AABB's
-// min.y is the lowest UNDERSIDE CORNER rather than the underside beneath each
-// probe, and the AABB's XZ footprint is wider than the piece, so its corners
-// sample ground the piece does not cover. Both errors grow with tilt.
-//
-// Raising the piece raises every gap by the same amount, whatever its
-// orientation — the metric stays monotonic in the piece's height.
-//
-// `out.Status` says whether the reading is usable; on anything but Measured the
-// gaps are left at zero rather than filled with a number that reads like a
-// measurement.
+// Measures one piece against the composed ground. Each probe is a point of the piece's lower face (the
+// oriented box's lower local-Y quad), read at the piece's exact position plus its offset, so a raise of
+// the piece raises every gap by the same amount. On any `out.Status` but Measured, the gaps stay zero.
 void MeasurePieceGroundGap(const TerrainECS::SurfaceHeightQuery& ground,
                            const Mathematics::BoundingBox& localBox,
-                           const Mathematics::Matrix4x4& worldMatrix, PieceGroundGap& out);
+                           const Components::WorldTransform& transform, PieceGroundGap& out);
 
 // Measure every placed piece parented to `route`.
 //

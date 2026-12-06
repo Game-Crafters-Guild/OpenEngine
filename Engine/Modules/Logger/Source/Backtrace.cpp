@@ -1,4 +1,5 @@
 #include "Logger/Backtrace.h"
+#include "Logger/CrashDump.h"
 
 #include <algorithm>
 #include <atomic>
@@ -7,7 +8,9 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(__APPLE__) || defined(__linux__)
@@ -119,6 +122,70 @@ std::wstring LoadedModuleSearchPath(HANDLE process)
     }
     return searchPath;
 }
+
+#if defined(_M_X64)
+DWORD64 ProgramCounter(const CONTEXT& context)
+{
+    return context.Rip;
+}
+
+// A function with no unwind data is a leaf, or the target of a call through a bad pointer: the return address is on
+// top of the stack.
+void UnwindLeaf(CONTEXT& context)
+{
+    context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+    context.Rsp += sizeof(DWORD64);
+}
+#elif defined(_M_ARM64)
+DWORD64 ProgramCounter(const CONTEXT& context)
+{
+    return context.Pc;
+}
+
+// A function with no unwind data is a leaf, or the target of a call through a bad pointer: the return address is in
+// the link register.
+void UnwindLeaf(CONTEXT& context)
+{
+    context.Pc = context.Lr;
+}
+#endif
+
+// Unwinds `context` frame by frame into `frames`. `count` holds the frames found, also when an unwind step faults.
+void WalkFromContext(CONTEXT& context, std::span<std::uint64_t> frames, int& count)
+{
+    while (static_cast<std::size_t>(count) < frames.size())
+    {
+        const DWORD64 programCounter = ProgramCounter(context);
+        if (count > 0 && (programCounter == 0 || programCounter == frames[static_cast<std::size_t>(count - 1)]))
+            return;
+        frames[static_cast<std::size_t>(count)] = programCounter;
+        ++count;
+
+        DWORD64 imageBase = 0;
+        const PRUNTIME_FUNCTION function = ::RtlLookupFunctionEntry(programCounter, &imageBase, nullptr);
+        if (function == nullptr)
+        {
+            UnwindLeaf(context);
+            continue;
+        }
+        void* handlerData = nullptr;
+        DWORD64 establisherFrame = 0;
+        ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, programCounter, function, &context, &handlerData,
+                           &establisherFrame, nullptr);
+    }
+}
+
+// All thread stacks, the memory they point to and the globals, without the size of all memory.
+constexpr MINIDUMP_TYPE kReferencedMemoryDump = static_cast<MINIDUMP_TYPE>(
+    MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
+    MiniDumpWithUnloadedModules);
+#ifdef _DEBUG
+constexpr MINIDUMP_TYPE kDebugBuildDump = static_cast<MINIDUMP_TYPE>(
+    MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
+    MiniDumpWithUnloadedModules);
+#else
+constexpr MINIDUMP_TYPE kDebugBuildDump = kReferencedMemoryDump;
+#endif
 
 #endif
 
@@ -269,5 +336,53 @@ std::vector<BacktraceFrame> CaptureBacktrace(int maxFrames, int skipFrames)
     return out;
 #endif
 }
+
+#if defined(_WIN32)
+// The header names the type by its tag, so that it needs no system header.
+static_assert(std::is_same_v<CONTEXT, _CONTEXT>, "Backtrace.h declares CaptureBacktraceFromContext with _CONTEXT");
+
+int CaptureBacktraceFromContext(_CONTEXT& context, std::span<std::uint64_t> frames)
+{
+    int count = 0;
+    __try
+    {
+        WalkFromContext(context, frames, count);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return count;
+}
+
+CrashDumpResult WriteCrashDump(const std::filesystem::path& file, _EXCEPTION_POINTERS* exception,
+                               CrashDumpMemory memory)
+{
+    const MINIDUMP_TYPE dumpType =
+        memory == CrashDumpMemory::AllInDebugBuilds ? kDebugBuildDump : kReferencedMemoryDump;
+    const HANDLE handle =
+        ::CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return {CrashDumpOutcome::FileNotCreated, static_cast<uint32_t>(::GetLastError())};
+
+    MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
+    exceptionInfo.ThreadId = ::GetCurrentThreadId();
+    exceptionInfo.ExceptionPointers = exception;
+    exceptionInfo.ClientPointers = FALSE;
+
+    // A fault handler must not wait: a thread that holds the lock can be the one that faulted.
+    std::mutex& dbgHelp = DbgHelpMutex();
+    const bool locked = dbgHelp.try_lock();
+    const BOOL written = ::MiniDumpWriteDump(::GetCurrentProcess(), ::GetCurrentProcessId(), handle, dumpType,
+                                             exception ? &exceptionInfo : nullptr, nullptr, nullptr);
+    const DWORD error = written ? ERROR_SUCCESS : ::GetLastError();
+    if (locked)
+        dbgHelp.unlock();
+    ::CloseHandle(handle);
+
+    if (!written)
+        return {CrashDumpOutcome::DumpNotWritten, static_cast<uint32_t>(error)};
+    return {CrashDumpOutcome::Written, 0};
+}
+#endif
 
 } // namespace Logger

@@ -160,7 +160,7 @@ void AddSplineShapedNoise(ECS::World& world, ECS::EntityHandle e, float32 fallof
     world.AddComponentImmediate<Components::TerrainModifierVolume>(e, vol);
 
     Components::TerrainNoiseEffect fx{};
-    fx.Frequency = 4.0f;
+    fx.FeatureSize = 64.0f;
     fx.Amplitude = 24.0f;
     fx.Octaves = 2;
     fx.Seed = 7u;
@@ -535,14 +535,14 @@ TEST(TerrainSplineGate, IdleSplineVolumeSceneStopsGatheringButASplineEditWakesIt
         world.SwapLifecycleEvents();
     }
 
-    const uint64 settled = TerrainModifierSystem::GetGatherCountForTests();
+    const uint64 settled = TerrainModifierSystem::GetGatherCount();
     for (int i = 0; i < 8; ++i)
     {
         extraction.Update(world, 1.0f / 60.0f);
         modifiers.Update(world, 1.0f / 60.0f);
         world.SwapLifecycleEvents();
     }
-    EXPECT_EQ(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled)
         << "idle frames still ran the modifier gather in a spline-volume scene";
 
     const std::vector<float32> beforeEdit = CopyHeights(*data);
@@ -558,7 +558,7 @@ TEST(TerrainSplineGate, IdleSplineVolumeSceneStopsGatheringButASplineEditWakesIt
     extraction.Update(world, 1.0f / 60.0f);
     modifiers.Update(world, 1.0f / 60.0f);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "a spline control-point edit did not wake the modifier gather";
     const std::vector<float32> afterEdit = CopyHeights(*data);
     ASSERT_EQ(afterEdit.size(), beforeEdit.size());
@@ -603,14 +603,14 @@ TEST(TerrainSplineGate, IdleSplineSceneStopsGatheringButASplineEditWakesIt)
         world.SwapLifecycleEvents();
     }
 
-    const uint64 settled = TerrainModifierSystem::GetGatherCountForTests();
+    const uint64 settled = TerrainModifierSystem::GetGatherCount();
     for (int i = 0; i < 8; ++i)
     {
         extraction.Update(world, 1.0f / 60.0f);
         modifiers.Update(world, 1.0f / 60.0f);
         world.SwapLifecycleEvents();
     }
-    EXPECT_EQ(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled)
         << "idle frames still ran the modifier gather in a spline scene";
 
     // A real spline edit: move a control point through the service. No ECS column
@@ -628,7 +628,7 @@ TEST(TerrainSplineGate, IdleSplineSceneStopsGatheringButASplineEditWakesIt)
     extraction.Update(world, 1.0f / 60.0f);
     modifiers.Update(world, 1.0f / 60.0f);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "a spline control-point edit did not wake the modifier gather";
     const std::vector<float32> afterEdit = CopyHeights(*data);
     ASSERT_EQ(afterEdit.size(), beforeEdit.size());

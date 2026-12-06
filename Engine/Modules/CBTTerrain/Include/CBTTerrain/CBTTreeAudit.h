@@ -14,13 +14,15 @@
 // and the next update dereference.
 //
 // A debugging primitive: ReadTreeSnapshot copies every SoA buffer through DebugReadWords
-// (a graphics timeline wait for each copy), and AuditTree sorts three edges per live leaf. Tests run it per frame;
-// the editor exposes it as a one-shot query, never per frame.
+// (a graphics timeline wait for each copy), and AuditTree counts three edges per live leaf in a
+// flat hash map. Tests run it per frame; the editor exposes it as a one-shot query, never per frame.
 //
 // Wide-heap arm only (64-bit HeapIDs, unpacked uvec4 neighbour records): the narrow arm's
 // packed records and 32-bit heap have no readback consumer today.
 
+#include <array>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "CBTTerrain/CBTLayout.h"
@@ -29,6 +31,7 @@ namespace GameEngine::Mathematics
 {
 struct Matrix4x4;
 struct Vector3Int;
+struct WorldPosition;
 }
 
 namespace GameEngine::CBTTerrain
@@ -52,11 +55,19 @@ struct CBTTreeSnapshot
     uint32_t AllCount = 0;
     uint32_t VisibleCount = 0;
     uint32_t ModifiedCount = 0;
+    // The streams of cull views 1 to kCBTMaxExtraCullViews, each [CullViewCounts[k]]; empty where the
+    // buffer holds no stream for the view (CBTResources::GetCullViewStreams).
+    std::array<std::vector<uint32_t>, kCBTMaxExtraCullViews> IndicesCullViews;
+    std::array<uint32_t, kCBTMaxExtraCullViews> CullViewCounts{};
 };
 
 // One readback of the tree. `withCorners` adds the 96-byte-per-slot corner cache (the stale-UV
 // check needs it; the topology checks do not).
 CBTTreeSnapshot ReadTreeSnapshot(CBTInstance& instance, bool withCorners);
+
+/// The world position of corner `corner` (0 to 2) of a corner-cache record: its 32-bit world position, or its
+/// sector and sector-local offset added in double when the record carries the deep tag.
+Mathematics::WorldPosition CornerWorldPosition(const CBTVertexData& vertex, uint32_t corner);
 
 struct CBTTreeAuditResult
 {
@@ -110,5 +121,12 @@ CBTVisibleAreaBands CountVisibleLeavesByArea(const CBTTreeSnapshot& snapshot,
                                              const Mathematics::Matrix4x4& viewProjectionRel,
                                              const Mathematics::Vector3Int& renderOriginSector, uint32_t widthPx,
                                              uint32_t heightPx);
+
+/// The live leaves whose cached corners (`snapshot` must carry them) are in the frustum of `viewProjectionRel`
+/// (relative to `renderOriginSector`, as CameraData::viewProjRel) and missing from `stream`. Classify also drops
+/// leaves past a planar terrain's size or behind a planet's horizon, so there a count above 0 is not a defect.
+uint32_t CountFrustumLeavesMissingFromStream(const CBTTreeSnapshot& snapshot, std::span<const uint32_t> stream,
+                                             const Mathematics::Matrix4x4& viewProjectionRel,
+                                             const Mathematics::Vector3Int& renderOriginSector);
 
 } // namespace GameEngine::CBTTerrain

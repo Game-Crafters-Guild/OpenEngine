@@ -1,10 +1,6 @@
-// GPU compute skinning parity: the production AnimationComputePass, declared on a
-// real render-graph frame and fed by GPUAnimationDataStore, must write the same
-// skin matrices into the palette atlas as the CPU SampleAnimationPose reference,
-// from a three-bone chain up to the kernel's 256-bone and 64-level limits, for
-// rigs whose nodes outside the joint closure the kernel never evaluates, on the
-// desktop kernel and on its compat-profile arm (the one the web cook translates).
-// The store's refusal of what the kernel cannot hold needs no device.
+// GPU compute skinning against the CPU sampler, up to the kernel's bone and level limits, on the
+// desktop and compat kernels. The store refuses what the kernel cannot hold without a device, and
+// its per-frame marks ask for no memory once warm.
 
 #include <gtest/gtest.h>
 
@@ -15,9 +11,12 @@
 #include "Engine/Rendering/BonePaletteLayout.h"
 #include "Engine/Rendering/GPUAnimationDataStore.h"
 #include "Engine/Rendering/AnimationSampling.h"
+#include "Animation/Skeleton/ClipChannelBones.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "Assets/AnimationClip.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "StagedTestPaths.h"
 
 #include <glm/glm.hpp>
@@ -81,8 +80,8 @@ uint32 CreateTestSkeleton()
         std::memcpy(&skeleton->RestLocalMatrix[i * 16], glm::value_ptr(local), sizeof(glm::mat4));
         std::memcpy(&skeleton->InverseBind[i * 16], glm::value_ptr(identity), sizeof(glm::mat4));
     }
-    std::memcpy(skeleton->MeshRootWorld, glm::value_ptr(identity), sizeof(glm::mat4));
-    std::memcpy(skeleton->SkeletonRootWorld, glm::value_ptr(identity), sizeof(glm::mat4));
+    skeleton->MeshRootWorld = Mathematics::Matrix4x4::Identity();
+    skeleton->SkeletonRootWorld = Mathematics::Matrix4x4::Identity();
     skeleton->ComputeTopologicalSort();
     return skeletonId;
 }
@@ -314,7 +313,8 @@ std::vector<float> SampleCpuReference(uint32 skeletonId, uint32 clipIndex, float
     const auto clip = ClipStore::Instance().Get(clipIndex);
     std::vector<float> skinMatrices;
     PoseSampleWorkspace workspace;
-    SampleAnimationPose(*skeleton, clip.get(), time, nullptr, &skinMatrices, workspace);
+    SampleAnimationPose(*skeleton, clip.get(), GameEngine::Animation::BindClipChannels(*skeleton, *clip).Bones, time,
+                        nullptr, &skinMatrices, workspace);
     return skinMatrices;
 }
 
@@ -514,4 +514,52 @@ TEST(GPUAnimationDataStoreTest, RefusesSkeletonsTheKernelCannotHold)
     EXPECT_NE(store.EnsureSkeletonUploaded(atBoneLimit), GPUAnimationDataStore::kNotUploaded);
     store.InvalidateSkeleton(atBoneLimit);
     EXPECT_EQ(store.EnsureSkeletonUploaded(atBoneLimit), GPUAnimationDataStore::kNotUploaded);
+}
+
+namespace
+{
+// Begins a frame, marks the runtimes 1 to runtimeCount and returns the memory requests of both.
+std::uint64_t CountRequestsOfMarkFrame(GPUAnimationDataStore& store, uint32& frame, uint32 runtimeCount)
+{
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    store.BeginFrame(frame++);
+    for (uint32 runtimeId = 1; runtimeId <= runtimeCount; ++runtimeId)
+        store.MarkGPUHandled(runtimeId);
+    return scope.Count();
+}
+} // namespace
+
+// The store marks each GPU-skinned runtime once a frame. Once warm, a frame of marks asks for
+// no memory, however many runtimes it marks, and a mark lasts until the next BeginFrame.
+TEST(GPUAnimationDataStoreTest, MarkingRuntimesEachFrameAsksNoMemoryOnceWarm)
+{
+    DeviceDesc desc{};
+    desc.applicationName = "GPUAnimationDataStoreTest";
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        GTEST_SKIP() << "No Vulkan device available";
+
+    GPUAnimationDataStore store;
+    ASSERT_TRUE(store.Initialize(device.get()));
+    constexpr uint32 kMostRuntimes = 64;
+    uint32 frame = 0;
+    const std::uint64_t cold = CountRequestsOfMarkFrame(store, frame, kMostRuntimes);
+    const std::uint64_t few = CountRequestsOfMarkFrame(store, frame, 8);
+    const std::uint64_t many = CountRequestsOfMarkFrame(store, frame, kMostRuntimes);
+
+    EXPECT_TRUE(store.IsGPUHandled(kMostRuntimes));
+    EXPECT_FALSE(store.IsGPUHandled(kMostRuntimes + 1));
+    store.BeginFrame(frame++);
+    EXPECT_FALSE(store.IsGPUHandled(1)) << "a mark must not outlive its frame";
+    store.MarkGPUHandled(kMostRuntimes + 8);
+    EXPECT_FALSE(store.IsGPUHandled(kMostRuntimes + 1)) << "a mark of a new highest runtime marks none below it";
+
+    store.Shutdown();
+    device->Shutdown();
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_GT(cold, 0u) << "the first frame grows the entries";
+    EXPECT_EQ(few, 0u);
+    EXPECT_EQ(many, few) << "the requests of a frame grow with the number of GPU-skinned runtimes";
 }

@@ -61,7 +61,14 @@ bool SameTasks(const StateTreeProgram& oldProgram, const State& oldState, const 
         return false;
     for (uint16 task = 0; task < oldState.TaskCount; ++task)
     {
-        if (oldProgram.GetTasks()[oldState.FirstTask + task].Kind != newProgram.GetTasks()[newState.FirstTask + task].Kind)
+        const uint32 oldTask = oldState.FirstTask + task;
+        const uint32 newTask = newState.FirstTask + task;
+        const StateTreeProgram::Task& oldEntry = oldProgram.GetTasks()[oldTask];
+        const StateTreeProgram::Task& newEntry = newProgram.GetTasks()[newTask];
+        // A kind is an index in one program; the id names the same task in both. Memory is kept only in place.
+        if (oldEntry.Id != newEntry.Id || oldEntry.MemoryCells != newEntry.MemoryCells ||
+            (oldEntry.MemoryCells > 0 &&
+             oldProgram.GetTaskMemoryFromEnd(oldTask) != newProgram.GetTaskMemoryFromEnd(newTask)))
             return false;
     }
     return true;
@@ -101,6 +108,7 @@ bool IsPathIn(const StateTreeState& state, const StateTreeProgram& program)
 void StateTreeInterpreter::Bind(StateTreeState& state, std::span<uint32> readyTicks, uint64 agent, uint64 seed)
 {
     m_State = &state;
+    m_Move = {};
     m_ReadyTicks = readyTicks;
     m_Agent = agent;
     m_Seed = seed;
@@ -112,6 +120,7 @@ void StateTreeInterpreter::Start(const StateTreeProgram& program, const StateTre
     m_State->Depth = 0;
     m_State->Result = StateTreeTaskStatus::Running;
     std::fill(m_ReadyTicks.begin(), m_ReadyTicks.end(), 0u);
+    m_Move = {.Target = 0, .Cause = StateTreeMoveCause::Start};
     PushState(program, host, 0, tick);
     Descend(program, host, tick);
 }
@@ -124,13 +133,22 @@ void StateTreeInterpreter::Step(const StateTreeProgram& program, const StateTree
         if (CheckFrame(program, host, events, depth, tick))
             return;
     }
-    if (m_State->Depth == 0 || Descend(program, host, tick))
+    if (m_State->Depth == 0)
         return;
+    const uint8 leafDepth = static_cast<uint8>(m_State->Depth - 1);
+    if (Descend(program, host, tick))
+    {
+        m_Move = {.Source = m_State->Path[leafDepth].State,
+                  .Target = m_State->Path[leafDepth + 1].State,
+                  .Cause = StateTreeMoveCause::Choice};
+        return;
+    }
     for (uint8 depth = 0; depth < m_State->Depth; ++depth)
     {
         const StateTreeTaskStatus result = TickTasks(program, host, m_State->Path[depth]);
         if (result != StateTreeTaskStatus::Running)
         {
+            m_Move = {.Source = m_State->Path[depth].State, .Cause = StateTreeMoveCause::Completed, .Result = result};
             Complete(program, host, depth, result, tick);
             return;
         }
@@ -160,25 +178,34 @@ bool StateTreeInterpreter::Remap(const StateTreeProgram& oldProgram, const State
     assert(m_ReadyTicks.size() >= std::max(oldProgram.GetCooldownSlotCount(), newProgram.GetCooldownSlotCount()) &&
            "StateTreeInterpreter: bind a cell per cooldown slot of both programs");
     PopTo(oldProgram, host, keep, StateTreeExitReason::Reloaded, tick);
-    for (uint8 depth = 0; depth < keep; ++depth)
+    // All old tasks exit and the cooldowns end before a new task enters: the new task memory can overlap the old
+    // memory and the old cooldown cells.
+    std::array<bool, StateTreeProgram::kMaxDepth> restart{};
+    for (uint8 depth = keep; depth-- > 0;)
     {
         Frame& frame = m_State->Path[depth];
-        const State& oldState = oldProgram.GetStates()[frame.State];
-        const State& newState = newProgram.GetStates()[newStates[depth]];
-        if (SameTasks(oldProgram, oldState, newProgram, newState))
-        {
-            frame.State = newStates[depth];
-            continue;
-        }
-        StopTasks(oldProgram, host, frame, StateTreeExitReason::Reloaded);
+        restart[depth] = !SameTasks(oldProgram, oldProgram.GetStates()[frame.State], newProgram,
+                                    newProgram.GetStates()[newStates[depth]]);
+        if (restart[depth])
+            StopTasks(oldProgram, host, frame, StateTreeExitReason::Reloaded);
         frame.State = newStates[depth];
-        StartTasks(newProgram, host, frame);
     }
-    std::fill(m_ReadyTicks.begin(), m_ReadyTicks.end(), 0u);
+    EndCooldowns(m_ReadyTicks, oldProgram.GetCooldownSlotCount(), newProgram.GetCooldownSlotCount());
+    for (uint8 depth = 0; depth < keep; ++depth)
+    {
+        if (restart[depth])
+            StartTasks(newProgram, host, m_State->Path[depth]);
+    }
     if (keep == 0)
         PushState(newProgram, host, 0, tick);
     Descend(newProgram, host, tick);
     return true;
+}
+
+void StateTreeInterpreter::EndCooldowns(std::span<uint32> cells, uint16 oldSlots, uint16 newSlots)
+{
+    const size_t cleared = std::min<size_t>(std::max(oldSlots, newSlots), cells.size());
+    std::fill(cells.end() - static_cast<std::ptrdiff_t>(cleared), cells.end(), 0u);
 }
 
 bool StateTreeInterpreter::Stop(const StateTreeProgram& program, const StateTreeHost& host)
@@ -200,8 +227,7 @@ void StateTreeInterpreter::PushState(const StateTreeProgram& program, const Stat
     frame = {};
     frame.State = state;
     frame.EnteredTick = tick;
-    const StateTreeModifier* repeat = FindModifier(program, program.GetStates()[state], StateTreeModifierKind::Repeat);
-    frame.RepeatsLeft = repeat ? static_cast<uint16>(repeat->Value) : 0;
+    frame.RepeatsLeft = program.GetRepeatCount(state);
     StartTasks(program, host, frame);
 }
 
@@ -371,16 +397,21 @@ bool StateTreeInterpreter::CheckFrame(const StateTreeProgram& program, const Sta
     {
         if (modifier.Kind != StateTreeModifierKind::AbortIf || !host.TestCondition(host.User, modifier.Condition))
             continue;
+        m_Move = {.Source = frame.State, .Cause = StateTreeMoveCause::AbortIf, .Result = StateTreeTaskStatus::Failed};
         PopTo(program, host, static_cast<uint8>(depth + 1), StateTreeExitReason::Preempted, tick);
         StopTasks(program, host, m_State->Path[depth], StateTreeExitReason::Preempted);
         Complete(program, host, depth, StateTreeTaskStatus::Failed, tick);
         return true;
     }
-    for (const StateTreeProgram::Transition& transition :
-         program.GetTransitions().subspan(state.FirstTransition, state.TransitionCount))
+    for (uint16 index = state.FirstTransition; index < state.FirstTransition + state.TransitionCount; ++index)
     {
+        const StateTreeProgram::Transition& transition = program.GetTransitions()[index];
         if (Fires(transition, host, events, tick - frame.EnteredTick))
         {
+            m_Move = {.Source = frame.State,
+                      .Target = transition.Target,
+                      .Transition = index,
+                      .Cause = StateTreeMoveCause::Transition};
             TransitionTo(program, host, transition.Target, tick);
             return true;
         }
@@ -390,6 +421,7 @@ bool StateTreeInterpreter::CheckFrame(const StateTreeProgram& program, const Sta
     const uint16 chosen = ChooseUtilityChild(program, host, depth, tick);
     if (chosen == kStateTreeNone || chosen == m_State->Path[depth + 1].State)
         return false;
+    m_Move = {.Source = frame.State, .Target = chosen, .Cause = StateTreeMoveCause::Utility};
     PopTo(program, host, static_cast<uint8>(depth + 1), StateTreeExitReason::Preempted, tick);
     PushState(program, host, chosen, tick);
     Descend(program, host, tick);
@@ -452,10 +484,8 @@ StateTreeTaskStatus StateTreeInterpreter::TickTasks(const StateTreeProgram& prog
         if (decides)
             result = status;
     }
-    const uint32 allTasks = state.TaskCount == StateTreeProgram::kMaxTasksPerState ? 0xFFFFFFFFu
-                                                                                : (1u << state.TaskCount) - 1u;
     if (state.Join == StateTreeJoin::All && result == StateTreeTaskStatus::Running && state.TaskCount > 0 &&
-        frame.DoneTasks == allTasks)
+        frame.DoneTasks == program.GetAllTasksMask(frame.State))
         result = StateTreeTaskStatus::Succeeded;
     if (result != StateTreeTaskStatus::Running)
         StopTasks(program, host, frame, StateTreeExitReason::Preempted);
@@ -474,15 +504,21 @@ void StateTreeInterpreter::Complete(const StateTreeProgram& program, const State
         {
             --frame.RepeatsLeft;
             frame.EnteredTick = tick;
+            m_Move.Target = frame.State;
             StartTasks(program, host, frame);
             Descend(program, host, tick);
             return;
         }
-        for (const StateTreeProgram::Transition& transition :
-             program.GetTransitions().subspan(state.FirstTransition, state.TransitionCount))
+        for (uint16 index = state.FirstTransition; index < state.FirstTransition + state.TransitionCount; ++index)
         {
+            const StateTreeProgram::Transition& transition = program.GetTransitions()[index];
             if (transition.Trigger == StateTreeTrigger::Completion && CompletionMatches(transition.On, result))
             {
+                m_Move = {.Source = frame.State,
+                          .Target = transition.Target,
+                          .Transition = index,
+                          .Cause = StateTreeMoveCause::Transition,
+                          .Result = result};
                 TransitionTo(program, host, transition.Target, tick);
                 return;
             }
@@ -502,6 +538,7 @@ void StateTreeInterpreter::Complete(const StateTreeProgram& program, const State
             {
                 if (CanEnter(program, host, next, tick))
                 {
+                    m_Move.Target = next;
                     PushState(program, host, next, tick);
                     Descend(program, host, tick);
                     return;

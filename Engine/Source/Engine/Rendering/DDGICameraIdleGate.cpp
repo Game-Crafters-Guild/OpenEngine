@@ -1,6 +1,7 @@
 #include "Engine/Rendering/DDGICameraIdleGate.h"
 
 #include "Engine/Rendering/DDGIEligibleView.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ViewRegistry.h"
 
 #include <algorithm>
@@ -40,9 +41,10 @@ bool DDGICameraIdleGate::UpdateAndIsMoving(const ViewRegistry& views, uint64 wor
 
         ViewPose pose{};
         pose.ViewId = view.id;
-        pose.PositionWS = Mathematics::Vector3(cam->cameraPos.x, cam->cameraPos.y, cam->cameraPos.z);
+        // The stored eye rounded once to fp32 in world meters, the bits of cameraPos.
+        pose.PositionWS = CameraEye(*cam) - Mathematics::WorldPosition{};
         // Column-major view matrix: columns 0..2 carry the rotation basis,
-        // column 3 the translation (which cameraPos above already covers).
+        // column 3 the translation (which the eye above already covers).
         for (int col = 0; col < 3; ++col)
             pose.Basis[col] = glm::vec3(cam->view[col]);
         pose.SeenSerial = m_Serial;

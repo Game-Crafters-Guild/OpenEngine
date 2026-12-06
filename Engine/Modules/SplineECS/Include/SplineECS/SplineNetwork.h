@@ -5,6 +5,7 @@
 #include "Events/Event.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/FlatMap.h"
 #include "Types/Types.h"
 
@@ -71,9 +72,9 @@ struct SplineNode
     ECS::EntityHandle Members[2] = {};
     // The node along each member, world meters from that member's start.
     Mathematics::Vector2 ArcLengthMetres{};
-    // Where the members' sampled centerlines meet: a crossing lies off the curves by up to the
-    // chords' sag divided by the sine of the angle the two members cross at.
-    Mathematics::Vector3 Position{};
+    // Where the members' sampled centerlines meet, in the world: a crossing lies off the curves by
+    // up to the chords' sag divided by the sine of the angle the two members cross at.
+    Mathematics::WorldPosition Position{};
     // Sorted by AngleRadians ascending: counter-clockwise seen from above (+Y), with +X right
     // and +Z up the screen.
     uint32 ArmCount = 0;
@@ -96,8 +97,8 @@ struct SplineHeldRecord
     ECS::EntityHandle Holder{};
     uint32 Slot = 0;
     Components::SplineNetworkOverride Record{};
-    // Where its node was last seen, or where its saved keys place it.
-    Mathematics::Vector3 LastPosition{};
+    // Where its node was last seen, or where its saved keys place it, in the world.
+    Mathematics::WorldPosition LastPosition{};
     // Nodes of its pair within kNodeMatchMetres that it cannot choose between, or the node a
     // second record also claims; empty when nothing is near. Keep lands it on one.
     std::vector<uint32> CandidateNodes;
@@ -134,8 +135,8 @@ struct SplineNodeChange
 struct SplineSnapTarget
 {
     ECS::EntityHandle Member{};
-    // On an Area's outline, or on the edge of a Road's width band; at the member's height.
-    Mathematics::Vector3 Point{};
+    // On an Area's outline, or on the edge of a Road's width band; at the member's height; in the world.
+    Mathematics::WorldPosition Point{};
     // From the queried point to Point in the ground plane, in world meters.
     float32 DistanceMetres = 0.0f;
 };
@@ -147,7 +148,10 @@ struct SplineSnapTarget
 /// the service re-keys it on every match, and any other write to it (a load, an undo, a
 /// duplicate, a snapshot, a script) is a load for that entity's records, matched again by their
 /// saved arc lengths. A record is matched by position, held when nothing is near and never
-/// reassigned: a match is made only when it is mutual and unique.
+/// reassigned: a match is made only when it is mutual and unique. Each member is sampled in the
+/// frame of its anchor (Mathematics::WorldPosition::FrameAnchor of its position), so a far member
+/// keeps the precision of one near the origin; the positions the network gives are WorldPosition
+/// values: within 1 mm far from the origin.
 class SplineNetwork
 {
 public:
@@ -164,7 +168,7 @@ public:
     /// changed, then raise NodesChanged with the nodes that were added, changed or removed.
     /// Re-keys the records in the components. Runs after SplineExtraction and TransformHierarchy.
     /// Only the pairs of a changed member are searched again; every other pair keeps its nodes.
-    /// Each pair searched is one call of the profiler scope "SplineNetwork.SearchPair".
+    /// Profiler scopes: "SplineNetwork.SearchPair" per pair searched, "SplineNetwork.RefreshCurves".
     void Update(ECS::World& world);
 
     /// The nearest point within `reachMetres` of `point`, in the ground plane, where an end
@@ -172,7 +176,7 @@ public:
     /// Road's width band (the point itself, at the Road's height, when it already lies inside
     /// the band). Reads the members as the last Update sampled them; a member edited since
     /// then is skipped until the next Update.
-    std::optional<SplineSnapTarget> FindSnapTarget(const ECS::World& world, const Mathematics::Vector3& point,
+    std::optional<SplineSnapTarget> FindSnapTarget(const ECS::World& world, const Mathematics::WorldPosition& point,
                                                    float32 reachMetres, ECS::EntityHandle exclude) const;
 
     /// The world's nodes at its last Update; empty for a world never updated.
@@ -194,7 +198,7 @@ public:
     /// holder's other records keep their bindings, so the write disturbs none of them. Adds the
     /// component when the holder has none.
     void SetRecord(ECS::World& world, ECS::EntityHandle holder, uint32 slot,
-                   const Components::SplineNetworkOverride& record, const Mathematics::Vector3& position);
+                   const Components::SplineNetworkOverride& record, const Mathematics::WorldPosition& position);
 
     /// Raised after every derivation of a world that added, changed or removed a node, on the
     /// thread that ran Update.

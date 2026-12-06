@@ -10,6 +10,21 @@ namespace GameEngine::ECS
 
 class Archetype;
 
+/// Why World::CreateBatchFromWorld created nothing, or Created when it created every planned entity.
+enum class CloneResult : std::uint8_t
+{
+    /// Every entity of the plan was created.
+    Created,
+    /// The plan does not describe the source as it is now (it was built from another world, or a planned entity
+    /// died or changed archetype): build a new plan with World::PlanClone. Also returned when the source is this
+    /// world: use World::CloneEntity.
+    StalePlan,
+    /// The entities do not fit under the entity limit of this world (World::DescribeEntityLimit).
+    NoRoom,
+    /// The process has no memory for the entities.
+    NoMemory,
+};
+
 /**
  * What World::CreateBatchFromWorld copies, worked out once for a list of
  * source entities by World::PlanClone: the entities grouped by archetype, and
@@ -28,6 +43,10 @@ class Archetype;
  */
 class ClonePlan
 {
+  public:
+    /// The entities a clone through this plan creates.
+    std::size_t GetEntityCount() const { return m_Sources.size(); }
+
   private:
     friend class World;
 

@@ -7,9 +7,16 @@
 #include <string>
 #include "Core/ApplicationPaths.h"
 #include "Engine/Build/DotnetHost.h"
+#include "EngineLogCapture.h"
 #include "Jobs/CompileServerUtil.h"
 #include "Jobs/CompileServerClient.h"
+#include "Jobs/WorkspaceId.h"
+#include "ScopedCurrentPath.h"
+#include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #ifdef _WIN32
 #include "Jobs/PipeTransport.h"
 #include "Jobs/CompileServerVersion.h"
@@ -53,6 +60,61 @@ TEST(CompileServerUtilTests, IdenticalNamesForEquivalentPaths) {
 #endif
 }
 
+// The workspace id names the folder of a project's user settings and its compile server's pipe, so the
+// id of an ASCII root stays the same. Neither root exists: only the root's own text reaches the hash.
+TEST(WorkspaceIdTests, AnAsciiRootKeepsItsId)
+{
+#ifdef _WIN32
+    const std::filesystem::path root = PathFromUtf8("C:\\ge-workspace-id-pin\\Project");
+    const std::string expected = "454d72ba270795a9";
+#else
+    const std::filesystem::path root = PathFromUtf8("/ge-workspace-id-pin/Project");
+    const std::string expected = "4f0f32b2d64db3f9";
+#endif
+    EXPECT_EQ(WorkspaceId::Compute(root), expected);
+}
+
+// A root with letters outside ASCII (Greek, CJK and one letter outside the basic plane) hashes its
+// native text as UTF-8 on every platform. The literal is the first 16 hex digits of the SHA-1 of that text.
+TEST(WorkspaceIdTests, ARootOutsideAsciiHashesItsNativeTextAsUtf8)
+{
+#ifdef _WIN32
+    const std::filesystem::path root =
+        PathFromUtf8("C:\\ge-workspace-id-pin\\\xCE\x95\xCE\xBB\xE6\xB4\x9E\xF0\x9D\x84\x9E\\Project");
+    const std::string expected = "89678451bfbe08ed";
+#else
+    const std::filesystem::path root =
+        PathFromUtf8("/ge-workspace-id-pin/\xCE\x95\xCE\xBB\xE6\xB4\x9E\xF0\x9D\x84\x9E/Project");
+    const std::string expected = "5677a1c0c21a55aa";
+#endif
+    EXPECT_EQ(WorkspaceId::Compute(root), expected);
+}
+
+// A root whose file system query fails (here a link that points at itself) gets the id of its lexically normal
+// form. The folder is canonical, so that id is also the id the root gets after the link is removed.
+TEST(WorkspaceIdTests, ARootWhoseQueryFailsGetsTheIdOfItsLexicallyNormalForm)
+{
+    const TestUtils::ScopedTempDir folder(TestUtils::MakeUniqueTempDirectory("GE_WorkspaceIdLoop"));
+    const std::filesystem::path link = folder.Path() / "Loop";
+    std::error_code linkError;
+    std::filesystem::create_symlink("Loop", link, linkError);
+    if (linkError)
+        GTEST_SKIP() << "this machine cannot make a symbolic link (" << linkError.message()
+                     << "); on Windows that needs developer mode or the privilege to create symbolic links";
+    const std::filesystem::path root = link / "Scripts" / ".." / "Project";
+    std::error_code queryError;
+    static_cast<void>(std::filesystem::weakly_canonical(root, queryError));
+    if (!queryError)
+        GTEST_SKIP() << "a link that points at itself does not make the query fail on this platform";
+
+    std::string idWithLoop;
+    EXPECT_NO_THROW(idWithLoop = WorkspaceId::Compute(root));
+
+    std::error_code removeError;
+    ASSERT_TRUE(std::filesystem::remove(link, removeError)) << removeError.message();
+    EXPECT_EQ(idWithLoop, WorkspaceId::Compute(link / "Project"));
+}
+
 static void WritePidFile(const std::filesystem::path& path, long long pid)
 {
     std::ofstream ofs(path, std::ios::binary);
@@ -88,17 +150,163 @@ TEST(CompileServerUtilTests, PruneRemovesPidFilesOfExitedHostsOnly)
     EXPECT_TRUE(std::filesystem::exists(dir / "GE_CompileServer_Dead.pid.42.tmp"));
 }
 
+// The folder below a root where the build stages the host for this test's configuration.
+static std::filesystem::path HostFolderUnder(const std::filesystem::path& root)
+{
+    return root / "Managed" / "CompileServerHost" / "bin" / GE_TEST_CONFIG_NAME / "net10.0";
+}
+
+// An empty stand-in file at the host's staged location under root.
+static std::filesystem::path PlaceHostStandIn(const std::filesystem::path& root)
+{
+    const std::filesystem::path folder = HostFolderUnder(root);
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path file = folder / "GameEngine.CompileServerHost.dll";
+    std::ofstream(file, std::ios::binary).flush();
+    return file;
+}
+
+TEST(CompileServerUtilTests, StagedHostSearchIgnoresTheWorkingDirectory)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("GE_StagedHost"));
+    const std::filesystem::path executableDirectory = root.Path() / "Install";
+    const std::filesystem::path stagedHost = PlaceHostStandIn(executableDirectory);
+    PlaceHostStandIn(root.Path() / "WorkingDirectory");
+
+    const TestUtils::ScopedCurrentPath workingDirectory(root.Path() / "WorkingDirectory");
+    ASSERT_TRUE(workingDirectory.IsActive());
+
+    EXPECT_EQ(PathToUtf8(FindStagedCompileServerHost(executableDirectory)), PathToUtf8(stagedHost));
+}
+
+TEST(CompileServerUtilTests, StagedHostMissNamesTheStagedFolderAndSkipsParentAndWorkingFolders)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("GE_StagedHost"));
+    const std::filesystem::path executableDirectory = root.Path() / "Install" / "Bin";
+    std::filesystem::create_directories(executableDirectory);
+    PlaceHostStandIn(root.Path() / "Install");
+    PlaceHostStandIn(root.Path() / "WorkingDirectory");
+
+    const TestUtils::ScopedCurrentPath workingDirectory(root.Path() / "WorkingDirectory");
+    ASSERT_TRUE(workingDirectory.IsActive());
+
+    std::vector<std::string> lines;
+    std::filesystem::path found;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        found = FindStagedCompileServerHost(executableDirectory);
+        Logger::Log::Flush();
+    }
+
+    EXPECT_TRUE(found.empty()) << PathToUtf8(found);
+    const std::string searchedFolder = PathToUtf8(executableDirectory / "Managed" / "CompileServerHost" / "bin");
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, searchedFolder), 1u) << "the error must name the staged folder " << searchedFolder;
+}
+
+TEST(CompileServerUtilTests, StagedHostSearchRefusesARelativeOrEmptyFolder)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("GE_StagedHost"));
+    PlaceHostStandIn(root.Path());
+    PlaceHostStandIn(root.Path() / "Install");
+
+    const TestUtils::ScopedCurrentPath workingDirectory(root.Path());
+    ASSERT_TRUE(workingDirectory.IsActive());
+
+    std::vector<std::string> lines;
+    std::filesystem::path fromRelative;
+    std::filesystem::path fromEmpty;
+    std::filesystem::path fromDriveRelative;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        fromRelative = FindStagedCompileServerHost("Install");
+        fromEmpty = FindStagedCompileServerHost({});
 #ifdef _WIN32
+        // "<drive>:Install" names a drive and no root folder, so it resolves against the working directory.
+        fromDriveRelative = FindStagedCompileServerHost(root.Path().root_name() / "Install");
+#endif
+        Logger::Log::Flush();
+    }
+
+    EXPECT_TRUE(fromRelative.empty()) << PathToUtf8(fromRelative);
+    EXPECT_TRUE(fromEmpty.empty()) << PathToUtf8(fromEmpty);
+    EXPECT_TRUE(fromDriveRelative.empty()) << PathToUtf8(fromDriveRelative);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "'Install' is not an absolute folder"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "'' is not an absolute folder"), 1u);
+}
+
+TEST(CompileServerUtilTests, StagedHostSearchKeepsANonAsciiFolderName)
+{
+    // "café-日本" in UTF-8: no single-byte or East Asian code page holds both names.
+    const std::string nonAscii = "caf\xC3\xA9-\xE6\x97\xA5\xE6\x9C\xAC";
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("GE_StagedHost"));
+    const std::filesystem::path installed = root.Path() / PathFromUtf8("Install-" + nonAscii);
+    const std::filesystem::path empty = root.Path() / PathFromUtf8("Empty-" + nonAscii);
+    const std::filesystem::path stagedHost = PlaceHostStandIn(installed);
+    std::filesystem::create_directories(empty);
+
+    std::vector<std::string> lines;
+    std::filesystem::path found;
+    std::filesystem::path missing;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        found = FindStagedCompileServerHost(installed);
+        missing = FindStagedCompileServerHost(empty);
+        Logger::Log::Flush();
+    }
+
+    EXPECT_EQ(PathToUtf8(found), PathToUtf8(stagedHost));
+    EXPECT_TRUE(missing.empty()) << PathToUtf8(missing);
+    const std::string searchedFolder = PathToUtf8(empty / "Managed" / "CompileServerHost" / "bin");
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, searchedFolder), 1u) << "the error must name the staged folder " << searchedFolder;
+}
+
+#ifdef _WIN32
+// A stand-in dotnet.exe under a relative DOTNET_ROOT ("<drive>:RelativeDotnet" when drive-relative) makes the
+// .NET lookup give a relative path. True when the host start is refused and the error names that path.
+static bool HostStartRefusesRelativeDotnetRoot(bool driveRelative)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("GE_RelativeDotnet"));
+    const std::filesystem::path folder = "RelativeDotnet";
+    const std::filesystem::path dotnetRoot = driveRelative ? root.Path().root_name() / folder : folder;
+    const std::filesystem::path relativeDotnet = dotnetRoot / "dotnet.exe";
+    std::filesystem::create_directories(root.Path() / folder);
+    std::ofstream(root.Path() / folder / "dotnet.exe", std::ios::binary).flush();
+    const TestUtils::ScopedCurrentPath workingDirectory(root.Path());
+    _putenv_s("DOTNET_ROOT", dotnetRoot.string().c_str());
+
+    std::vector<std::string> lines;
+    bool started = true;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        started = CompileServerClient::StartServerForPipe("GE_CompileServer_RelativeDotnetTest");
+        Logger::Log::Flush();
+    }
+    for (const std::string& line : lines)
+        std::fprintf(stderr, "captured: %s\n", line.c_str());
+    const std::string refusal = "the .NET lookup gave the relative path '" + relativeDotnet.string() + "'";
+    return workingDirectory.IsActive() && !started && TestLog::CountLinesContaining(lines, refusal) == 1;
+}
+
+// DotnetHostCommand() resolves once per process, so the start runs in a child process.
+static void HostStartRefusesRelativeDotnetRootAndExit(bool driveRelative)
+{
+    std::_Exit(HostStartRefusesRelativeDotnetRoot(driveRelative) ? 0 : 1);
+}
+
+TEST(CompileServerUtilTests, HostStartRefusesARelativeDotnetPath)
+{
+    EXPECT_EXIT(HostStartRefusesRelativeDotnetRootAndExit(false), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(HostStartRefusesRelativeDotnetRootAndExit(true), ::testing::ExitedWithCode(0), "");
+}
+
 static std::wstring Widen(const std::string& s) {
     std::wstring w; w.reserve(s.size());
     for (unsigned char c : s) w.push_back((wchar_t)c);
     return w;
 }
 
-// Staged beside the exe by this target's POST_BUILD step — the same layout the
-// Editor stages and CompileServerClient::FindHostPath probes. Resolved from the
-// executable directory only: climbing from the CWD into the source tree's
-// Managed/ works on a dev machine and breaks the moment the build is relocated.
+// Staged beside the exe by StageTestCompileServerHost, in the layout the Editor stages and
+// FindStagedCompileServerHost searches. Resolved from the executable directory only.
 static std::filesystem::path StagedCompileServerHostDll()
 {
     return ApplicationPaths::GetExecutableDirectory() / "Managed" / "CompileServerHost" / "bin" /
@@ -111,7 +319,7 @@ static bool StartServerWithSpoofVersion(const std::string& pipe, const std::stri
     std::error_code ec;
     if (!std::filesystem::exists(host, ec)) {
         ADD_FAILURE() << "Staged CompileServerHost missing: " << host.string()
-                      << " — the EngineCompileServerUtilTests POST_BUILD staging should have "
+                      << " — StageTestCompileServerHost should have "
                          "copied it from Managed/CompileServerHost/bin/" << GE_TEST_CONFIG_NAME
                       << "/net10.0";
         return false;

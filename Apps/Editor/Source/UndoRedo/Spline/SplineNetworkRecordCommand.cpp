@@ -20,14 +20,14 @@ using Components::SplineNetworkOverride;
 using Components::SplineNetworkOverrides;
 using Components::SplineNodeRule;
 using Mathematics::GroundDistance;
-using Mathematics::Vector3;
+using Mathematics::WorldPosition;
 using SplineECS::SplineNetwork;
 using SplineECS::SplineNode;
 
 // Where the network last placed the record in `slot` of `holder`: the junction it rides on, or
 // the place it is held. Empty when the network has not derived it.
-std::optional<Vector3> RecordPosition(const SplineNetwork& network, const ECS::World& world, ECS::EntityHandle holder,
-                                      uint32 slot)
+std::optional<WorldPosition> RecordPosition(const SplineNetwork& network, const ECS::World& world,
+                                            ECS::EntityHandle holder, uint32 slot)
 {
     for (const SplineNode& node : network.GetNodes(world))
         if (node.Rule != SplineNodeRule::None && node.RuleHolder == holder && node.RuleSlot == slot)
@@ -100,7 +100,7 @@ std::unique_ptr<SplineNetworkRecordCommand> SplineNetworkRecordCommand::Attach(E
                                                                                float32 roadArcLengthMetres,
                                                                                ECS::EntityHandle body,
                                                                                float32 bodyArcLengthMetres,
-                                                                               const Vector3& bodyPoint)
+                                                                               const WorldPosition& bodyPoint)
 {
     if (road == body || !world.IsValid(road) || !world.IsValid(body))
         return nullptr;
@@ -137,7 +137,7 @@ std::unique_ptr<SplineNetworkRecordCommand> SplineNetworkRecordCommand::Clear(EC
     auto command =
         std::make_unique<SplineNetworkRecordCommand>(ConstructionKey{}, world, holder, "Clear Junction Override");
     if (const SplineNetwork* network = SplineNetwork::TryGet())
-        if (const std::optional<Vector3> position = RecordPosition(*network, world, holder, slot))
+        if (const std::optional<WorldPosition> position = RecordPosition(*network, world, holder, slot))
             command->m_Position = *position;
     command->m_Before = overrides->Records[slot];
     command->m_LastSlot = slot;
@@ -271,7 +271,7 @@ std::optional<uint32> SplineNetworkRecordCommand::FindSlot(const SplineNetworkOv
             const SplineNetworkOverride& record = overrides->Records[slot];
             if (record.Other != expected.Other || record.Rule != expected.Rule)
                 continue;
-            const std::optional<Vector3> position = RecordPosition(*network, *m_World, m_Holder, slot);
+            const std::optional<WorldPosition> position = RecordPosition(*network, *m_World, m_Holder, slot);
             if (position && GroundDistance(*position, m_Position) <= SplineECS::kNodeMatchMetres)
             {
                 found = slot;
@@ -286,7 +286,7 @@ std::optional<uint32> SplineNetworkRecordCommand::FindSlot(const SplineNetworkOv
     return std::nullopt;
 }
 
-const Vector3& SplineNetworkRecordCommand::PositionOf(const SplineNetworkOverride& record) const
+const WorldPosition& SplineNetworkRecordCommand::PositionOf(const SplineNetworkOverride& record) const
 {
     return m_KeepNodeId != 0 && m_After && record == *m_After ? m_KeepPosition : m_Position;
 }

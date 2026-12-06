@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <optional>
 
 namespace GameEngine
 {
@@ -31,17 +30,6 @@ std::vector<const std::string*> LabelsWhere(const std::vector<MaskOption>& optio
             labels.push_back(&option.Label);
     }
     return labels;
-}
-
-// Checkbox draws its text in its child with the class checkbox-label. MaskField.css styles an option's text
-// through the class this adds, so no other checkbox changes.
-void AddOptionLabelClass(Checkbox& row)
-{
-    for (const auto& child : row.GetChildren())
-    {
-        if (child->HasClass("checkbox-label"))
-            child->AddClass("mask-field-option-label");
-    }
 }
 } // namespace
 
@@ -213,8 +201,9 @@ void MaskField::BuildPopup()
     rule->AddClass("dropdown-separator");
     m_Popup->AddChild(std::move(rule));
 
-    // The option rows scroll when the popup is bounded (UpdatePopupPlacement); Everything and Nothing stay.
+    // The option rows scroll vertically when the popup is bounded (UpdatePopupPlacement); Everything and Nothing stay.
     auto list = std::make_unique<ScrollView>();
+    list->AddClass("dropdown-items-scroll");
     list->AddClass("mask-field-options");
     list->SetFocusProxy(this);
     m_OptionList = list.get();
@@ -242,7 +231,7 @@ void MaskField::RebuildOptionRows()
         // Build returns null only when the Checkbox registration is missing; the log names the fix.
         if (!row)
             return;
-        AddOptionLabelClass(*row);
+        row->GetLabel()->AddClass("mask-field-option-label");
         row->SetOnValueChanged([this, index](const bool& on) { OnOptionRowChanged(index, on); });
         m_OptionRows.push_back(row.get());
         m_OptionList->AddContent(std::move(row));
@@ -329,9 +318,8 @@ void MaskField::OnPostLayout()
         UpdatePopupPlacement();
 }
 
-// Opens the popup by the dropdown's rule (UI::Layout::PlaceDropdownPopup). When the popup is still taller
-// than the room on its side, the option list gets that room and scrolls, and Everything and Nothing stay.
-// The bound is set only when it changes, so a converged layout is not dirtied again.
+// Places the popup against its header and caps the option list to the available room (layout pixels).
+// Everything and Nothing stay above the list; each change is applied only when it differs.
 void MaskField::UpdatePopupPlacement()
 {
     constexpr float kEstimatedRowHeight = 24.0f;
@@ -339,23 +327,14 @@ void MaskField::UpdatePopupPlacement()
     // Everything, Nothing and the rule above the option list.
     constexpr float kFixedRows = 3.0f;
 
-    // The flip is decided on the popup's whole height, list unbounded.
-    const float fixedHeight = kEstimatedPopupPadding + kFixedRows * kEstimatedRowHeight;
-    const float requiredHeight = fixedHeight + static_cast<float>(m_Options.size()) * kEstimatedRowHeight;
-    const UI::Layout::DropdownPopupRoom room = UI::Layout::PlaceDropdownPopup(*this, *m_Popup, requiredHeight);
-    const float roomLayout = room.Height / room.WindowPerLayoutY;
-
-    const std::optional<StyleLength> bound = m_OptionList->Style().Get(Style::MaxHeight);
-    if (requiredHeight > roomLayout && GetOwnerManager())
-    {
-        const StyleLength wanted = StyleLength::Px(std::max(kEstimatedRowHeight, roomLayout - fixedHeight));
-        if (!bound || *bound != wanted)
-            m_OptionList->Style().Set(Style::MaxHeight, wanted);
-    }
-    else if (bound)
-    {
-        m_OptionList->Style().Reset(Style::MaxHeight);
-    }
+    const float fixedHeight = kFixedRows * kEstimatedRowHeight;
+    const float estimatedHeight =
+        kEstimatedPopupPadding + fixedHeight + static_cast<float>(m_Options.size()) * kEstimatedRowHeight;
+    UI::Layout::PlaceDropdownPopup(
+        *this, *m_Popup, *m_OptionList,
+        {.TotalHeight = estimatedHeight,
+         .FixedSiblingsHeight = fixedHeight,
+         .EstimatedRowHeight = kEstimatedRowHeight});
 }
 
 void MaskField::OnEvent(UIEvent& event)

@@ -77,9 +77,7 @@ layout(set = 0, binding = 5, std140) uniform ViewParamsBlock
 {
 #define GE_VP_MAT4(name) mat4 name;
 #define GE_VP_VEC4(name) vec4 name;
-#define GE_VIEWPARAMS_CORE_ONLY 1
 #include "../../Rendering/Shaders/Includes/view_params_fields.glsl"
-#undef GE_VIEWPARAMS_CORE_ONLY
 #undef GE_VP_VEC4
 #undef GE_VP_MAT4
 } ViewParams;

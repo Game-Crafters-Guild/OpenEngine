@@ -9,6 +9,16 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGGraph.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
+#include "PageStreaming/PagePoolCounts.h"
+#include "PageStreaming/PageResidency.h"
+#include "TerrainECS/TerrainPages.h"
+#include "TerrainECS/TerrainService.h"
+#include "Types/StringUtils.h"
+
+#include <array>
+#include <cstddef>
+#include <format>
+#include <string>
 
 #if defined(__APPLE__) || defined(__linux__)
 #include <sys/resource.h>
@@ -24,6 +34,60 @@ namespace GameEngine
 // RSS query interval — syscall is cheap but not free; once per ~0.5s at 60fps is plenty.
 // CollectEditorDebugMetrics is called only from the main thread.
 static constexpr int kRssSampleIntervalFrames = 30;
+
+#if GE_ENABLE_METRICS
+namespace
+{
+
+// The Monitors panel's series of one terrain page pool, named once.
+struct PagePoolMonitorNames
+{
+    std::string Wanted;
+    std::string Held;
+    std::string Releasing;
+    std::array<std::string, PageStreaming::kPageWentWithoutCauses> WentWithout;
+};
+
+std::array<PagePoolMonitorNames, TerrainECS::kTerrainPagePools.size()> MakePagePoolMonitorNames()
+{
+    std::array<PagePoolMonitorNames, TerrainECS::kTerrainPagePools.size()> names;
+    for (std::size_t pool = 0; pool < names.size(); ++pool)
+    {
+        const std::string poolName = CapitalizeFirstAscii(TerrainECS::kTerrainPagePools[pool].Name);
+        names[pool].Wanted = std::format("Pages/{}/Wanted", poolName);
+        names[pool].Held = std::format("Pages/{}/Held", poolName);
+        names[pool].Releasing = std::format("Pages/{}/Releasing", poolName);
+        for (std::size_t cause = 0; cause < PageStreaming::kPageWentWithoutCauses; ++cause)
+        {
+            const char* causeName = PageStreaming::PageWentWithoutName(static_cast<PageStreaming::PageWentWithout>(cause));
+            names[pool].WentWithout[cause] = std::format("Pages/{}/{}", poolName, CapitalizeFirstAscii(causeName));
+        }
+    }
+    return names;
+}
+
+// Each terrain page pool's wanted, held and releasing pages this frame, and its wanted pages gone without by each
+// cause the pool has met since it started.
+void PushPagePoolSamples(Debug::DebugMetrics& metrics, const PageStreaming::PageResidencyManager& residency)
+{
+    static const std::array<PagePoolMonitorNames, TerrainECS::kTerrainPagePools.size()> names = MakePagePoolMonitorNames();
+    for (std::size_t pool = 0; pool < names.size(); ++pool)
+    {
+        const PageStreaming::PageCache* cache = residency.FindFieldCache(TerrainECS::kTerrainPagePools[pool].Field);
+        if (cache == nullptr)
+            continue; // the pool starts at the terrain pages' first Update
+        const PageStreaming::PagePoolCounts& counts = cache->Counts();
+        metrics.PushSample(names[pool].Wanted, static_cast<float>(counts.Wanted));
+        metrics.PushSample(names[pool].Held, static_cast<float>(counts.Held));
+        metrics.PushSample(names[pool].Releasing, static_cast<float>(counts.Releasing));
+        for (std::size_t cause = 0; cause < PageStreaming::kPageWentWithoutCauses; ++cause)
+            if (counts.WentWithoutTotal[cause] != 0)
+                metrics.PushSample(names[pool].WentWithout[cause], static_cast<float>(counts.WentWithout[cause]));
+    }
+}
+
+} // namespace
+#endif
 
 void CollectEditorDebugMetrics(Rendering::IDevice* device,
                                Rendering::RenderGraph::RGFrame* frame)
@@ -43,6 +107,11 @@ void CollectEditorDebugMetrics(Rendering::IDevice* device,
         metrics.PushSample("Memory/VRAM",          static_cast<float>(device->DebugGetAllocatedBytes()));
         metrics.PushSample("Memory/VRAM/Textures", static_cast<float>(device->DebugGetTextureBytes()));
         metrics.PushSample("Memory/VRAM/Buffers",  static_cast<float>(device->DebugGetBufferBytes()));
+        // The frame's count, like the other Render/* rows: a spike is a frame that lost draws.
+        static uint64_t s_SkippedIndirectDrawsAtLastSample = 0;
+        const uint64_t skippedThisFrame = TakeSkippedIndirectDrawsSinceLastSample(
+            device->GetSkippedIndirectDrawCount(), s_SkippedIndirectDrawsAtLastSample);
+        metrics.PushSample("Render/SkippedIndirectDraws", static_cast<float>(skippedThisFrame));
 
         // Frame-to-frame period, not GPU-busy time: a display-paced frame plots
         // ~260 ms here while the GPU is idle at its lowest power state. Named for
@@ -133,6 +202,10 @@ void CollectEditorDebugMetrics(Rendering::IDevice* device,
 
     metrics.PushSample("Pipeline/Compilations",
                        static_cast<float>(Rendering::ShaderCompileService::GetTotalCompilations()));
+
+    if (const auto* terrain = TerrainECS::TerrainService::TryGet())
+        if (const TerrainECS::TerrainPages* pages = terrain->FindTerrainPages())
+            PushPagePoolSamples(metrics, pages->Residency());
 #else
     (void)device;
 #endif

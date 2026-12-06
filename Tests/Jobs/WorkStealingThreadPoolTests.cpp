@@ -261,6 +261,76 @@ TEST(TaskHandleTest, ACompletionCallbackCanRegisterAnotherOnTheSameHandle) {
 }
 
 /**
+ * @brief An empty handle refers to no task: IsValid() is false, and it reads
+ * neither failed nor canceled.
+ */
+TEST(TaskHandleTest, AnEmptyHandleIsNeitherFailedNorCancelled) {
+    const TaskHandle handle;
+    EXPECT_FALSE(handle.IsValid());
+    EXPECT_FALSE(handle.HasFailed());
+    EXPECT_FALSE(handle.IsCancelled());
+    EXPECT_FALSE(handle.IsCompleted());
+}
+
+/**
+ * @brief A task canceled before its body ran reads canceled, not failed.
+ */
+TEST(TaskHandleTest, ACancelledTaskReadsCancelledNotFailed) {
+    // Declared before the pool: the blocker can still be inside set_value() after the wait returns.
+    std::promise<void> blockerEntered;
+    std::atomic<bool> victimRan{false};
+    WorkStealingThreadPool pool(1);
+    constexpr auto kTimeout = std::chrono::seconds(10);
+
+    std::promise<void> releaseBlocker;
+    auto blocker = pool.Submit([&blockerEntered, gate = releaseBlocker.get_future().share()]() {
+        blockerEntered.set_value();
+        gate.wait();
+    });
+    ASSERT_EQ(blockerEntered.get_future().wait_for(kTimeout), std::future_status::ready);
+
+    auto victim = pool.Submit([&victimRan]() { victimRan.store(true); });
+    ASSERT_TRUE(victim.Cancel());
+    releaseBlocker.set_value();
+    blocker.Wait();
+
+    EXPECT_TRUE(victim.IsCancelled());
+    EXPECT_FALSE(victim.HasFailed());
+    EXPECT_FALSE(victim.IsCompleted());
+    EXPECT_TRUE(victim.GetErrorMessage().empty());
+    EXPECT_FALSE(victimRan.load());
+}
+
+/**
+ * @brief A task whose body throws reads failed with the exception's message,
+ * not canceled.
+ */
+TEST(TaskHandleTest, ATaskWhoseBodyThrowsReadsFailedNotCancelled) {
+    WorkStealingThreadPool pool(1);
+    auto handle = pool.Submit([]() { throw std::runtime_error("body threw"); });
+    handle.Wait();
+
+    EXPECT_TRUE(handle.HasFailed());
+    EXPECT_FALSE(handle.IsCancelled());
+    EXPECT_FALSE(handle.IsCompleted());
+    EXPECT_EQ(handle.GetErrorMessage(), "body threw");
+}
+
+/**
+ * @brief A task whose body returns reads completed, neither failed nor
+ * canceled.
+ */
+TEST(TaskHandleTest, ACompletedTaskReadsNeitherFailedNorCancelled) {
+    WorkStealingThreadPool pool(1);
+    auto handle = pool.Submit([]() {});
+    handle.Wait();
+
+    EXPECT_TRUE(handle.IsCompleted());
+    EXPECT_FALSE(handle.HasFailed());
+    EXPECT_FALSE(handle.IsCancelled());
+}
+
+/**
  * @brief The cancel path runs failure callbacks outside the handle's callback
  * lock too, so a failure callback may register another on the same handle.
  */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rendering/Core/Device.h"
+#include "Types/StringUtils.h"
 
 #include <cstdint>
 #include <optional>
@@ -26,7 +27,7 @@ enum class BlendMode : uint8_t
     Additive
 };
 
-// One string->enum row. Names are stored lowercase; Lookup lowercases input.
+// One string->enum row. Names are stored lowercase; Lookup ignores case.
 template <typename T>
 struct EnumTableEntry
 {
@@ -49,7 +50,7 @@ class EnumStringTable
     std::optional<T> Lookup(std::string_view name) const
     {
         for (const auto& e : m_Entries)
-            if (CaseInsensitiveEquals(e.Name, name))
+            if (EqualsIgnoreCase(e.Name, name))
                 return e.Value;
         return std::nullopt;
     }
@@ -66,21 +67,6 @@ class EnumStringTable
     }
 
   private:
-    static bool CaseInsensitiveEquals(std::string_view lowerKey, std::string_view input)
-    {
-        if (lowerKey.size() != input.size())
-            return false;
-        for (size_t i = 0; i < lowerKey.size(); ++i)
-        {
-            char c = input[i];
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-            if (lowerKey[i] != c)
-                return false;
-        }
-        return true;
-    }
-
     std::span<const EnumTableEntry<T>> m_Entries;
 };
 
@@ -89,6 +75,18 @@ const EnumStringTable<::GameEngine::Rendering::TextureUsage>& TextureUsageTable(
 const EnumStringTable<::GameEngine::Rendering::BufferUsage>& BufferUsageTable();
 const EnumStringTable<::GameEngine::Rendering::BufferMemoryUsage>& BufferMemoryUsageTable();
 const EnumStringTable<BlendMode>& BlendModeTable();
+
+// How a pass touches a bound resource, from its "inputUsages" or "bufferUsages" entry.
+enum class PipelineBindingAccess : uint8_t
+{
+    Read,
+    Write,
+    ReadWrite
+};
+
+// "StorageWrite" and "UAV" write, "StorageReadWrite" reads and writes, any other usage reads; the
+// match ignores case. The compiler and the shader nodes read a usage only through this function.
+PipelineBindingAccess ParsePipelineBindingAccess(std::string_view usage);
 
 // Runtime lenient-default diagnostic: the validating compiler front-stops
 // invalid enum strings, so this only fires for in-code/direct blueprints that

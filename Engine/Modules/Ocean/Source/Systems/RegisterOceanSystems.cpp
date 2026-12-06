@@ -27,11 +27,11 @@ void AddOceanSystemsToSchedule(ECS::SystemScheduleBuilder& builder,
     builder.Add<OceanExtractionSystem>("OceanExtraction", ECS::SystemPhase::Extraction, 1,
                                        {"TransformHierarchy", "Camera", "SplineExtraction"},
                                        renderServices);
-    // Buoyancy runs after the physics pipeline (PhysicsWriteback) so it never
-    // touches Jolt concurrently with the step; forces apply on the next step
-    // (one-frame latency, imperceptible for floating bodies).
+    // Buoyancy is a simulation system: the physics backend clears the forces of a
+    // body after each step, so it applies them once per step. PhysicsStep declares
+    // the edge that puts buoyancy before the step it feeds, never concurrent with it.
     builder.Add<OceanBuoyancySystem>("OceanBuoyancy", ECS::SystemPhase::Extraction, 6,
-                                     {"OceanExtraction", "PhysicsWriteback"}, renderServices);
+                                     {"OceanExtraction"}, renderServices);
 }
 
 void RegisterOceanPipelineNodes(Engine::Renderer::Pipeline::RenderPipelineNodeRegistry& registry)

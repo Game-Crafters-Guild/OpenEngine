@@ -184,7 +184,7 @@ TEST(MarkupRegionMesh, TheCacheRebuildsOnlyWhatAChangedKeyNeedsAndEvictsUnseenRe
         return MarkupECS::MarkupFootprintKey{};
     };
     MarkupRegionDisplayCache cache;
-    const ECS::EntityHandle region(7u);
+    const ECS::EntityHandle region(7, 1);
     MarkupRegionGroundKey key;
     key.SplineVersion = 1;
 
@@ -198,7 +198,7 @@ TEST(MarkupRegionMesh, TheCacheRebuildsOnlyWhatAChangedKeyNeedsAndEvictsUnseenRe
     EXPECT_NE(taller, first) << "a height change kept the old mesh";
 
     for (const auto change : {+[](MarkupRegionGroundKey& k) { ++k.SplineVersion; },
-                              +[](MarkupRegionGroundKey& k) { k.Matrix[12] += 1.0f; },
+                              +[](MarkupRegionGroundKey& k) { k.FrameMatrix[3].x += 1.0f; },
                               +[](MarkupRegionGroundKey& k) { k.SeaLevel += 1.0f; },
                               +[](MarkupRegionGroundKey& k) { ++k.GroundRevision; }})
     {
@@ -261,13 +261,13 @@ TEST(MarkupRegionMesh, TheCacheFollowsTheMemberListAndForgetsADroppedMember)
     for (MarkupECS::MarkupFootprintKey& footprint : footprints)
         footprint.Shape = MarkupECS::MarkupFootprintKey::Kind::Box;
     const MarkupRegionDisplayCache::MemberKeyReader readMember = [&](ECS::EntityHandle member) {
-        return footprints[member.id - 1u];
+        return footprints[member.Index - 1u];
     };
-    const ECS::EntityHandle pond(1u);
-    const ECS::EntityHandle yard(2u);
+    const ECS::EntityHandle pond(1, 1);
+    const ECS::EntityHandle yard(2, 1);
     MarkupRegionDisplayCache cache;
-    const ECS::EntityHandle forest(7u);
-    const ECS::EntityHandle village(8u);
+    const ECS::EntityHandle forest(7, 1);
+    const ECS::EntityHandle village(8, 1);
     MarkupRegionGroundKey forestKey;
     forestKey.MemberCount = 1;
     forestKey.Members[0] = {pond, Components::MarkupMemberMode::Exclude};
@@ -295,7 +295,7 @@ TEST(MarkupRegionMesh, TheCacheFollowsTheMemberListAndForgetsADroppedMember)
     const uint64 villageRevision = revisionOf(village, villageKey);
 
     ++frame;
-    footprints[pond.id - 1u].Matrix[12] += 5.0f;
+    footprints[pond.Index - 1u].FrameMatrix[3].x += 5.0f;
     EXPECT_NE(revisionOf(village, villageKey), villageRevision) << "the region still listing the pond kept its ground";
     EXPECT_EQ(revisionOf(forest, forestKey), forestRevision) << "the region that dropped the pond was rebuilt";
 }

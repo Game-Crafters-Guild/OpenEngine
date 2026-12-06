@@ -54,7 +54,7 @@ std::uint32_t BlockingThreadBudget()
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
     return 0;
 #elif defined(__EMSCRIPTEN__)
-    return 1;
+    return 2;
 #else
     return static_cast<std::uint32_t>(JobSystem::kMaxBlockingThreadBudget);
 #endif

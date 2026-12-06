@@ -135,7 +135,7 @@ Mouth BuildMouth(float32 mouthRadius, bool verged)
     for (const SG::SplineStripStation& station : stations)
         distances.push_back(station.Distance);
     const std::vector<PavingRoadTrim> trims = {trim};
-    const TrimmedSweepStations trimmed = TrimSweepStations(stations, distances, 0.0f, trims, Mathematics::Matrix4x4());
+    const TrimmedSweepStations trimmed = TrimSweepStations(stations, distances, 0.0f, trims, Mathematics::WorldPosition{}, Mathematics::Matrix4x4());
     if (trimmed.Runs.empty() || !trimmed.RunEdges[0].second.Open)
     {
         ADD_FAILURE() << "the road's first run does not end on the Open edge";

@@ -32,16 +32,17 @@ test('a written column changes the entities; a read column is a copy', async () 
     const lamps = Array.from({ length: 4 }, () => engine.scene.create());
     lamps.forEach((lamp) => lamp.set(Light, { intensity: 2 }));
     engine.scene.query([Light], { write: [Transform] }).forEachChunk((chunk) => {
-        const matrix = chunk.floats(Transform, 'matrix');
+        const position = chunk.doubles(Transform, 'position');
         const intensity = chunk.floats(Light, 'intensity');
         for (let i = 0; i < chunk.count; ++i) {
-            matrix.values[matrix.offset + i * matrix.stride + 12] = 10 + chunk.entity(i).id;
+            position.values[position.offset + i * position.stride] = 1e9 + 0.25 + lamps.indexOf(chunk.entity(i));
             intensity.values[intensity.offset + i * intensity.stride] = 99;
         }
     });
-    for (const lamp of lamps) {
-        assert.equal(abi.floats(lamp.id, 'Transform', 'matrix')[12], 10 + lamp.id, 'the write did not land');
-        assert.equal(lamp.transform.position.x, 10 + lamp.id);
+    for (const [i, lamp] of lamps.entries()) {
+        // 1e9 + 0.25 has no float32 form: the doubles column keeps the quarter.
+        assert.equal(abi.doubles(lamp.engineId, 'Transform', 'Position')[0], 1e9 + 0.25 + i, 'the write did not land');
+        assert.equal(lamp.transform.position.x, 1e9 + 0.25 + i);
         assert.equal(lamp.get(Light).intensity, 2, 'a read column was written through');
     }
 });
@@ -61,8 +62,16 @@ test('a callback that throws ends the query in the engine, and misuse names the 
     assert.throws(() => engine.scene.query([]), { code: 'InvalidArgument', message: /needs at least one component/ });
     query.forEachChunk((chunk) => {
         assert.throws(() => chunk.floats(Light, 'type'), { code: 'InvalidArgument', message: /reads float fields; Light.type is UInt32/ });
+        assert.throws(() => chunk.doubles(Light, 'type'), { code: 'InvalidArgument', message: /reads double fields; Light.type is UInt32. Use entity.get\(Light\) for it/ });
         assert.throws(() => chunk.floats(MeshRenderer, 'meshId'), { code: 'InvalidArgument', message: /This query's components are Light; MeshRenderer is not one of them/ });
         assert.throws(() => chunk.entity(chunk.count), { code: 'InvalidArgument', message: /chunk.entity takes 0 to \d+; got \d+/ });
+    });
+    // Each of the two column readers names the other for a field of the other kind.
+    engine.scene.query([Light], { write: [Transform] }).forEachChunk((chunk) => {
+        assert.throws(() => chunk.floats(Transform, 'position'), { code: 'InvalidArgument',
+            message: /reads float fields; Transform.position is WorldPosition. Use chunk.doubles\(Transform, 'position'\) for it/ });
+        assert.throws(() => chunk.doubles(Transform, 'basis'), { code: 'InvalidArgument',
+            message: /reads double fields; Transform.basis is Float. Use chunk.floats\(Transform, 'basis'\) for it/ });
     });
 });
 

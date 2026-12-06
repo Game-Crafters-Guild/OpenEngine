@@ -4,12 +4,23 @@
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector4.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/RenderGraph/RGReadbackRing.h"
+#include "Rendering/Sky/SkyIrradianceTable.h"
 #include "Rendering/Sky/SkySettings.h"
 #include "Rendering/Sky/SkySystem.h"
 #include "Rendering/Sky/StarCatalog.h"
+#include "Rendering/Sky/SkyViewLutDigestState.h"
 
 #include <cstddef>
 #include <filesystem>
+#include <optional>
+
+namespace GameEngine::Rendering::RenderGraph
+{
+class RGFrame;
+struct RGBuffer;
+struct RGTexture;
+} // namespace GameEngine::Rendering::RenderGraph
 
 namespace GameEngine
 {
@@ -91,11 +102,8 @@ static_assert(offsetof(AtmosphereParametersGPU, ozoneAbsorption) == 224, "Atmosp
 static_assert(offsetof(AtmosphereParametersGPU, ozoneHalfWidth) == 236, "AtmosphereUBO ozoneHalfWidth offset mismatch");
 static_assert(offsetof(AtmosphereParametersGPU, planetCenter) == 240, "AtmosphereUBO planetCenter offset mismatch");
 
-// Camera + celestial + star upload block. Hand-padded so C++ tight-packing
-// matches the GLSL SkyUBO std140 layout byte-for-byte (272 B). Shared by the
-// sky-view, render and star-billboard passes; the capture pass uses the smaller
-// CaptureSkyUbo prefix instead. Keep in lock-step with the SkyUBO block in
-// sky_render.frag / sky_stars_billboard.{vert,frag}.
+// The GLSL SkyUBO block in std140 (288 B), padded by hand. sky_render.frag and sky_stars_billboard.vert
+// declare all of it; sky_stars_billboard.frag and sky_view_lut.comp declare a prefix.
 struct SkyUBOGPU
 {
     Mathematics::Vector3 cameraPosition; float exposureEV;
@@ -127,11 +135,14 @@ struct SkyUBOGPU
     Mathematics::Vector4 gradientSkyHorizon;
     Mathematics::Vector4 gradientSkyBottom;
     // x = star core size (1 = physical), y = the spikes' share of the glow, z = spike length in glow
-    // radii, w = the star shape (0 = point, 1 = sparkle). Only the star billboard declares it.
+    // radii, w = the star shape (0 = point, 1 = sparkle). Only the star billboard reads it.
     Mathematics::Vector4 starShape;
+    // The unit direction from the planet's center to cameraPosition (SkyPlanetEye::Up): the up of the sky and the
+    // stars. The render pass fills it; the sky-view LUT pass leaves it zero and its shader does not declare it.
+    Mathematics::Vector3 eyeRadial; float eyeRadialPad;
 };
 
-static_assert(sizeof(SkyUBOGPU) == 272, "SkyUBOGPU must match GLSL SkyUBO std140 layout");
+static_assert(sizeof(SkyUBOGPU) == 288, "SkyUBOGPU must match GLSL SkyUBO std140 layout");
 static_assert(offsetof(SkyUBOGPU, sunColor) == 112, "SkyUBO sunColor offset mismatch");
 static_assert(offsetof(SkyUBOGPU, starModel) == 160, "SkyUBO starModel offset mismatch");
 static_assert(offsetof(SkyUBOGPU, skyboxParams) == 176, "SkyUBO skyboxParams offset mismatch");
@@ -140,6 +151,17 @@ static_assert(offsetof(SkyUBOGPU, gradientSkyTop) == 208, "SkyUBO gradientSkyTop
 static_assert(offsetof(SkyUBOGPU, gradientSkyHorizon) == 224, "SkyUBO gradientSkyHorizon offset mismatch");
 static_assert(offsetof(SkyUBOGPU, gradientSkyBottom) == 240, "SkyUBO gradientSkyBottom offset mismatch");
 static_assert(offsetof(SkyUBOGPU, starShape) == 256, "SkyUBO starShape offset mismatch");
+static_assert(offsetof(SkyUBOGPU, eyeRadial) == 272, "SkyUBO eyeRadial offset mismatch");
+
+// std140 parameters for sky_horizon_mean.comp (16 bytes).
+struct SkyHorizonMeanParamsGPU
+{
+    float azimuthOffsetRadians = 0.0f;
+    uint32_t averageAlongRow = 0u;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
+};
+static_assert(sizeof(SkyHorizonMeanParamsGPU) == 16, "SkyHorizonMeanParamsGPU must be 16 bytes");
 
 // Engine-owned moon art, relative to the install assets root. The Editor's and Player's
 // asset staging copy the repo's Engine/Assets/Textures tree next to the executable, so this is a
@@ -196,6 +218,19 @@ class SkyRenderer
             uint32_t Sky = 3;              // uSky (UBO)
             uint32_t MultiscatterLUT = 4;  // uMultiscatterLUT (sampler)
         } SkyViewLut;
+        struct
+        {
+            uint32_t Table = 0;            // oTable (SSBO)
+            uint32_t TransmittanceLUT = 1; // uTransmittanceLUT (sampler)
+            uint32_t Atmos = 2;            // uAtmos (UBO)
+            uint32_t MultiscatterLUT = 4;  // uMultiscatterLUT (sampler)
+        } IrradianceTable;
+        struct
+        {
+            uint32_t Mean = 0;        // oMean (SSBO, vec4)
+            uint32_t SkyBackdrop = 1; // uSkyBackdrop (sampler)
+            uint32_t Params = 2;      // uParams (UBO, SkyHorizonMeanParamsGPU)
+        } HorizonMean;
         struct
         {
             uint32_t Sky = 0;        // uSky (UBO)
@@ -286,6 +321,17 @@ class SkyRenderer
     ComputePipelineId  EnsureTransmittanceId(IDevice& device);
     ComputePipelineId  EnsureMultiscatterId(IDevice& device);
     ComputePipelineId  EnsureSkyViewLutId(IDevice& device);
+    ComputePipelineId  EnsureSkyHorizonMeanId(IDevice& device);
+    ComputePipelineId  EnsureSkyIrradianceTableId(IDevice& device);
+    /// Imports the horizon ring mean (one vec4) from the frame's persistent pool, so each window's pool holds
+    /// its own mean. The frame's first import of a fresh buffer declares a zero fill ahead of every reader.
+    /// The frame's PersistentBufferContentKey of the import is SkyHorizonMeanContentKey of the sky digest that the
+    /// mean pass committed after its last recorded dispatch, 0 for none.
+    static RenderGraph::RGBuffer ImportSkyHorizonMean(RenderGraph::RGFrame& frame);
+    /// The content key that the mean pass compares and commits for a sky digest. 0 is a buffer that no pass wrote,
+    /// so a digest of 0 takes the key 1.
+    static constexpr uint64_t SkyHorizonMeanContentKey(uint64_t digest) { return digest != 0 ? digest : 1; }
+    void CountSkyHorizonMeanDispatch() { ++m_SkyHorizonMeanDispatchCount; }
     // The sky, with the height fog's sky fill over it when heightFog is set (sky_render_fog). The
     // height fog variants exist only where their packages were built (HasHeightFogPipelines).
     GraphicsPipelineId EnsureSkyRenderId(IDevice& device, bool heightFog);
@@ -314,32 +360,46 @@ class SkyRenderer
         m_TransmittanceAtmosphereHeight = planet.AtmosphereHeight;
     }
 
-    // Sky-view LUT dirty tracking. The LUT is a function of SkySettings
-    // (sun direction, atmosphere, etc.) and of the LUT's eye (the camera's band and, on
-    // a spherical planet, its ground point: Rendering/Sky/SkyViewLutAltitude.h). The pipeline
-    // node computes a digest of those inputs each frame and
-    // calls IsSkyViewLutCurrentFor() in its activation predicate; if the
-    // digest matches the last-computed value, the dispatch is skipped.
-    // MarkSkyViewLutComputed() is called from the execute lambda after
-    // a successful dispatch.
-    bool IsSkyViewLutCurrentFor(uint64_t inputDigest) const
+    /// The digest state of one sky-view LUT: SkyRenderNode skips the dispatch while it is current and
+    /// marks it after the dispatch runs. Capture readers fold HeldDigest() into their digests, so
+    /// they bake again once the LUT catches up with a change.
+    SkyViewLutDigestState& SkyViewLutState(SkyViewLut lut)
     {
-        return m_SkyViewLutComputedOnce && m_SkyViewLutInputDigest == inputDigest;
+        return lut == SkyViewLut::Surface ? m_SurfaceSkyViewLutState : m_CameraSkyViewLutState;
     }
-    void MarkSkyViewLutComputed(uint64_t inputDigest)
+    const SkyViewLutDigestState& SkyViewLutState(SkyViewLut lut) const
     {
-        m_SkyViewLutInputDigest = inputDigest;
-        m_SkyViewLutComputedOnce = true;
+        return lut == SkyViewLut::Surface ? m_SurfaceSkyViewLutState : m_CameraSkyViewLutState;
     }
-    // The digest of the sky state the LUT currently CONTAINS (stamped after the
-    // compute executes; 0 until first computed). Consumers that capture the LUT
-    // (probe bakes) fold this into their own input digests so a capture
-    // triggered on the frame the settings change re-triggers once the LUT
-    // catches up — instead of silently keeping the previous sky forever.
-    uint64_t GetSkyViewLutComputedDigest() const
+
+    /// Creates the surface sky-view LUT (the sky over the ground under the camera) on first use. The
+    /// renderer owns it beside its digest state, so every window reads the one texture the state
+    /// describes. False when the device cannot create it.
+    bool EnsureSurfaceSkyViewLut();
+    /// Imports the surface sky-view LUT that SkyRenderNode writes while the camera's eye is not at the
+    /// lighting's bake height and the image-based lighting samples. Call EnsureSurfaceSkyViewLut first.
+    RenderGraph::RGTexture ImportSurfaceSkyViewLut(RenderGraph::RGFrame& frame) const;
+    /// Set by SkyRenderNode on every frame it declares: true while the camera's eye is not at the bake
+    /// height of the ground under it, where the image-based lighting needs the sky over the ground.
+    void SetLightingNeedsSurfaceSkyViewLut(bool needed) { m_LightingNeedsSurfaceSkyViewLut = needed; }
+    /// The sky-view LUT the image-based lighting bakes from: the surface LUT while the lighting needs
+    /// it and it holds a computed sky, else the camera's LUT.
+    SkyViewLut LightingSkyViewLut() const
     {
-        return m_SkyViewLutComputedOnce ? m_SkyViewLutInputDigest : 0;
+        if (m_LightingNeedsSurfaceSkyViewLut && m_SurfaceSkyViewLutState.IsComputed())
+            return SkyViewLut::Surface;
+        return SkyViewLut::Camera;
     }
+    /// The local up of the eye the lighting's sky-view LUT holds the sky of once this frame's
+    /// dispatches run: the +Y of cubes baked from it.
+    const Mathematics::Vector3& LightingBakeEyeUp() const { return SkyViewLutState(LightingSkyViewLut()).HeldEyeUp(); }
+    /// Meters: the height of that eye over the planet's surface.
+    float LightingBakeEyeAltitude() const { return SkyViewLutState(LightingSkyViewLut()).HeldEyeAltitude(); }
+    /// Meters (Earth's atmosphere): the lighting's bake height for `settings`' ground, walked at
+    /// kSkyLightingBakeMetersPerSecond on the clock once the cubes hold it (`cubesBakeAltitudeMeters`); at once with
+    /// no cubes or after IsSkyLightCut (the main camera, a new planet or ground world). One memory for every window.
+    float TrackSurfaceBakeAltitude(const SkySettings& settings, const Mathematics::Vector3& camera, double timeSeconds,
+                                   std::optional<float> cubesBakeAltitudeMeters);
 
     // Multiscatter LUT dirty tracking. Takes the sky-view LUT's settings digest
     // without the altitude band (the multiscatter LUT is a function of the same
@@ -354,6 +414,30 @@ class SkyRenderer
         m_MultiscatterInputDigest = inputDigest;
         m_MultiscatterComputedOnce = true;
     }
+
+    /// The sky irradiance table (SkyIrradianceTable.h) is a function of the atmosphere only. The node
+    /// dispatches it when `atmosphereDigest` differs from the digest of the last dispatch.
+    bool IsSkyIrradianceTableCurrentFor(uint64_t atmosphereDigest) const
+    {
+        return m_SkyIrradianceTableDispatched && m_SkyIrradianceTableDigest == atmosphereDigest;
+    }
+    /// Begins one table readback into the next ring slot at declaration, tagged with the digest the
+    /// dispatch is for. Invalid when the ring cannot be created or has no free slot.
+    BufferHandle BeginSkyIrradianceTableWrite(const RenderGraph::RGFrame& frame, uint64_t atmosphereDigest);
+    /// Records the slot's resolve after the dispatch and marks the table dispatched for the digest.
+    void FinishSkyIrradianceTableWrite(CommandList* commandList, BufferHandle slot, uint64_t atmosphereDigest);
+    /// Takes the newest landed table reading, if any. Called once per frame on the render thread.
+    void PollSkyIrradianceTable();
+    /// The landed table for the atmosphere of the last dispatch, or null while none has landed: a
+    /// reading of an older atmosphere is never returned, and a slot is read only after its frame completed.
+    const SkyIrradianceTable* LandedSkyIrradianceTable() const
+    {
+        return m_HasSkyIrradianceTable && m_SkyIrradianceTableReadingDigest == m_SkyIrradianceTableDigest
+                   ? &m_SkyIrradianceTable
+                   : nullptr;
+    }
+    void OnFrameSubmitted(const RenderGraph::RGFrame& frame, const IDevice::GpuSyncToken& token);
+    void OnFrameStreamRetired(const RenderGraph::RGFrame& frame);
 
     const SkySettings& GetSettings() const { return m_Settings; }
     const SkySystemState& GetSystemState() const { return m_State; }
@@ -383,6 +467,11 @@ class SkyRenderer
     BufferHandle GetRenderAtmoUBO(uint32_t slot) const { return m_RenderAtmoUBO[slot]; }
 
   private:
+    friend struct SkyRendererTestAccess;
+
+    // A sky-view LUT texture at the configured size, in the format the device's kernels write.
+    TextureHandle CreateSkyViewLut(const char* debugName) const;
+
     // A sky draw pipeline: its description, the descriptor set its node binds against it, and the
     // interned id (on first Ensure).
     struct SkyDrawPipeline
@@ -402,6 +491,7 @@ class SkyRenderer
 
     TextureHandle m_TransmittanceLutTex;
     TextureHandle m_SkyViewLutTex;
+    TextureHandle m_SurfaceSkyViewLutTex;
     TextureHandle m_MultiscatterLutTex;
     TextureHandle m_MoonFullTexture;
     SamplerHandle m_LinearSampler;
@@ -413,6 +503,8 @@ class SkyRenderer
     PipelineDesc m_TransmittancePipe;
     PipelineDesc m_MultiscatterPipe;
     PipelineDesc m_SkyViewLutPipe;
+    PipelineDesc m_SkyHorizonMeanPipe;
+    PipelineDesc m_SkyIrradianceTablePipe;
     SkyDrawPipeline m_SkyRender;
     SkyDrawPipeline m_SkyRenderFog;
     SkyDrawPipeline m_StarBillboard;
@@ -422,6 +514,9 @@ class SkyRenderer
     ComputePipelineId  m_TransmittanceId{};
     ComputePipelineId  m_MultiscatterId{};
     ComputePipelineId  m_SkyViewLutId{};
+    ComputePipelineId  m_SkyHorizonMeanId{};
+    ComputePipelineId  m_SkyIrradianceTableId{};
+    uint32_t m_SkyHorizonMeanDispatchCount = 0;
     BufferHandle m_StarSSBO;
     uint32_t m_StarCount = 0;
     // The drawn field's magnitudes, brightest first: GetStarInstanceCount's prefix search.
@@ -440,10 +535,43 @@ class SkyRenderer
     bool m_TransmittanceComputed = false;
     float m_TransmittancePlanetRadius = 0.0f;
     float m_TransmittanceAtmosphereHeight = 0.0f;
-    uint64_t m_SkyViewLutInputDigest = 0;
-    bool m_SkyViewLutComputedOnce = false;
+    SkyViewLutDigestState m_CameraSkyViewLutState;
+    SkyViewLutDigestState m_SurfaceSkyViewLutState;
+    float m_SurfaceBakeAltitude = 0.0f;
+    // The height the walk moves toward: SkyLightingBakeAltitude held against its own last value.
+    float m_SurfaceBakeTarget = 0.0f;
+    // The main camera, the clock, the planet and the ground's world at the last call, for the cut; false before the
+    // first call.
+    bool m_SurfaceBakeTracked = false;
+    Mathematics::Vector3 m_SurfaceBakeCamera{};
+    double m_SurfaceBakeTimeSeconds = 0.0;
+    SkyPlanet m_SurfaceBakePlanet{};
+    uint64_t m_SurfaceBakeWorldId = 0;
+    // Seconds on the clock: the time of the last move of the bake height, or of the last call while it rested.
+    double m_SurfaceBakeStepTimeSeconds = 0.0;
+    // Calls since the bake height last moved while the cubes did not hold it.
+    uint32_t m_SurfaceBakeHeldCalls = 0;
+    bool m_LightingNeedsSurfaceSkyViewLut = false;
     uint64_t m_MultiscatterInputDigest = 0;
     bool m_MultiscatterComputedOnce = false;
+
+    // The table's readback: the dispatch writes a ring slot, read once its frame completed. Each write
+    // has a sequence number; a slot is read only when its write's dispatch was recorded.
+    struct SkyIrradianceTableSlotTag
+    {
+        uint64_t AtmosphereDigest = 0;
+        uint64_t Sequence = 0;
+    };
+    RenderGraph::RGReadbackRing<SkyIrradianceTableSlotTag> m_SkyIrradianceTableRing;
+    uint64_t m_SkyIrradianceTableBegunSequence = 0;
+    BufferHandle m_SkyIrradianceTableBegunSlot{};
+    uint64_t m_SkyIrradianceTableFinishedSequence = 0;
+    uint64_t m_SkyIrradianceTableDigest = 0;
+    bool m_SkyIrradianceTableDispatched = false;
+    uint32_t m_SkyIrradianceTableDispatchCount = 0;
+    SkyIrradianceTable m_SkyIrradianceTable{};
+    uint64_t m_SkyIrradianceTableReadingDigest = 0;
+    bool m_HasSkyIrradianceTable = false;
 
     bool CreatePipelines();
     void GenerateStarCatalog();

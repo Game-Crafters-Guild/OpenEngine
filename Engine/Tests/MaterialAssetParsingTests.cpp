@@ -464,6 +464,30 @@ TEST(MaterialAssetParsingTest, DoubleSided_DefaultsFalse)
     EXPECT_FALSE(asset.GetDocument().doubleSided);
 }
 
+// ---- Texture filter ----
+
+TEST(MaterialAssetParsingTest, TextureFilter_TrilinearIsotropicSurvivesSerializeRoundTrip)
+{
+    const std::string json = R"JSON({
+        "schemaVersion": 3,
+        "materialName": "Atlas",
+        "lightingModel": "StandardPBR",
+        "textureFilter": "TrilinearIsotropic",
+        "properties": {}
+    })JSON";
+
+    MaterialAsset asset(GUID::Generate(), "test.material");
+    ASSERT_TRUE(ParseMaterialJson(json, asset));
+    EXPECT_EQ(asset.GetDocument().textureFilter, MaterialTextureFilter::TrilinearIsotropic);
+
+    const nlohmann::json serialized = SerializeMaterialDocument(asset.GetDocument());
+    ASSERT_TRUE(serialized.contains("textureFilter"));
+    EXPECT_EQ(serialized["textureFilter"].get<std::string>(), "TrilinearIsotropic");
+    MaterialAsset reparsed(GUID::Generate(), "test.material");
+    ASSERT_TRUE(ParseMaterialJson(serialized.dump(), reparsed));
+    EXPECT_EQ(reparsed.GetDocument().textureFilter, MaterialTextureFilter::TrilinearIsotropic);
+}
+
 // ---- Properties: various types ----
 
 TEST(MaterialAssetParsingTest, Properties_BoolIntFloat)

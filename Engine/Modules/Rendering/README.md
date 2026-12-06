@@ -1,6 +1,6 @@
 # Modern GPU-Driven Rendering Library
 
-A cutting-edge rendering library implementing modern GPU-driven techniques with Vulkan and DirectX 12 support.
+A cutting-edge rendering library implementing modern GPU-driven techniques with Vulkan, Metal, and WebGPU support.
 
 ## Features
 
@@ -8,7 +8,7 @@ A cutting-edge rendering library implementing modern GPU-driven techniques with 
 - **Render Graph**: Automatic resource management and barrier generation
 - **GPU-Driven Pipeline**: CPU orchestrates, GPU does all work
 - **Bindless Resources**: No descriptor set changes during frame
-- **Modern APIs**: Vulkan and DirectX 12 support
+- **Modern APIs**: Vulkan, Metal, and WebGPU support
 
 ### UI Rendering
 - **GPU-Batched UI**: Efficient batching with <1ms overhead
@@ -28,7 +28,6 @@ A cutting-edge rendering library implementing modern GPU-driven techniques with 
 - C++20 compatible compiler
 - CMake 3.20+
 - Vulkan SDK (optional but recommended)
-- DirectX 12 SDK (Windows only)
 
 ### Building
 ```bash
@@ -78,7 +77,7 @@ while (running) {
 ## Architecture Overview
 
 ### Device Abstraction
-The `IDevice` interface provides unified access to Vulkan and DirectX 12:
+The `IDevice` interface provides unified access to Vulkan, Metal, and WebGPU:
 - Automatic API selection
 - Bindless resource management
 - Modern GPU features detection
@@ -160,11 +159,12 @@ private:
 
 ## Platform Support
 
-| Platform | Vulkan | DirectX 12 | Status |
-|----------|--------|-------------|--------|
-| Windows  | ✅     | ✅          | Full   |
-| Linux    | ✅     | ❌          | Vulkan |
-| macOS    | 🔄     | ❌          | Planned|
+| Platform | Vulkan | Metal | WebGPU | Auto default |
+|----------|--------|-------|--------|--------------|
+| Windows  | Supported | — | Experimental, opt-in (`GE_GFX_API=webgpu`) | Vulkan |
+| Linux    | Supported | — | Experimental, opt-in (`GE_GFX_API=webgpu`) | Vulkan |
+| macOS    | Supported (MoltenVK) | Experimental | Experimental, opt-in (`GE_GFX_API=webgpu`) | Metal |
+| Browser (WebAssembly) | — | — | Experimental | WebGPU |
 
 ## Development Status
 
@@ -174,7 +174,6 @@ private:
 - [x] Render graph interface with automatic barriers
 - [x] UI renderer interface
 - [x] **Vulkan implementation** - Complete with VMA integration
-- [x] **DirectX 12 implementation** - Complete with resource management
 - [x] **Bindless resource system** - Production-ready with 100K+ resources
 - [x] **Memory management** - VMA integration for optimal performance
 - [x] **Example applications** - Multiple working examples
@@ -188,7 +187,6 @@ private:
 
 ### Current Status: **Production Ready Foundation**
 - **Vulkan**: Full implementation with real GPU rendering at 54.5 FPS
-- **DirectX 12**: Complete backend with window integration
 - **Bindless Resources**: 5000x performance improvement achieved
 - **Memory Management**: Production-quality VMA integration
 - **Code Quality**: All stubs removed, comprehensive error handling

@@ -59,7 +59,7 @@ void OceanPresetOverrideValidator::Validate(ECS::World& world)
     const uint64 resetGeneration = world.GetLifecycleResetGeneration();
     if (resetGeneration != m_ResetGeneration)
     {
-        m_Reported.clear();
+        m_Reported.Clear();
         m_ResetGeneration = resetGeneration;
     }
     if (m_PresetFields.empty())
@@ -83,11 +83,8 @@ bool OceanPresetOverrideValidator::HasChangedSince(ECS::World& world) const
     // covers it because column stamps cannot.
     if (world.GetStructuralChangeVersion() != m_StructuralVersion)
         return true;
-    bool changed = false;
-    auto query = world.Query<ECS::Read<Components::OceanPresetBinding>>();
-    query.Changed<Components::OceanPresetBinding>(m_Gate);
-    query.Each([&](const Components::OceanPresetBinding&) { changed = true; });
-    return changed;
+    return world.Query<ECS::Read<Components::OceanPresetBinding>>()
+        .ColumnChangedSince<Components::OceanPresetBinding>(m_Gate);
 }
 
 void OceanPresetOverrideValidator::ReportUnknownOverrides(
@@ -98,7 +95,7 @@ void OceanPresetOverrideValidator::ReportUnknownOverrides(
         const StringId identity = binding.Overrides[slot].FieldIdentifier;
         if (identity == 0u || std::ranges::binary_search(m_PresetFields, identity))
             continue;
-        if (!m_Reported.emplace(entity.id, identity).second)
+        if (!m_Reported.Insert({entity, identity}))
             continue;
         // Named as the scene file writes it, so the line can be found and removed.
         Logger::Log::Warning(
@@ -106,7 +103,7 @@ void OceanPresetOverrideValidator::ReportUnknownOverrides(
             "\"OceanPresetBinding.Overrides{}.FieldIdentifier = {}\" names no field an ocean "
             "preset drives, so the override has no effect. Remove the line from the scene to "
             "drop it.",
-            entity.id, slot, identity);
+            entity.ToString(), slot, identity);
     }
 }
 

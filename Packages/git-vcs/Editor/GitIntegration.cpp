@@ -9,6 +9,7 @@
 #include <thread>
 #include <chrono>
 #include <sstream>
+#include <string_view>
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
@@ -20,6 +21,16 @@
 
 namespace GameEngine
 {
+namespace
+{
+// `git status --porcelain --branch` writes this header, never translated, while
+// the current branch has no commit.
+bool IsUnbornBranchHeader(std::string_view line)
+{
+    return line.starts_with("## No commits yet on ");
+}
+} // namespace
+
 GitIntegration& GitIntegration::GetInstance()
 {
     static GitIntegration instance;
@@ -50,7 +61,7 @@ bool GitIntegration::Initialize(const std::filesystem::path& projectRoot,
 
         if (m_GitExecutable.empty())
         {
-            Logger::Log::Warning("Git executable not found. Git integration disabled.");
+            Logger::Log::Warning("Git was not found in a PATH folder or in its install folder, so the Git integration is off. Install Git, put the folder of git.exe on PATH, or set the full path of git.exe in the version control settings.");
             m_IsAvailable = false;
             return false;
         }
@@ -101,9 +112,10 @@ void GitIntegration::Shutdown()
     m_IsRepository = false;
     m_StatusPoller.Stop();
     m_StatusChangedCallback = nullptr;
-    
+
     // Clear all state to allow proper reinitialization
     m_IsAvailable = false;
+    m_HeadIsUnborn.store(false, std::memory_order_release);
     m_RepositoryRoot.clear();
     m_ProjectRoot.clear();
     
@@ -173,6 +185,19 @@ VCSFileStatus GitIntegration::GetFileStatus(const std::filesystem::path& filePat
     if (entry)
     {
         return entry->second;
+    }
+
+    // git writes an untracked or ignored folder as one line ("?? Assets/"), so
+    // the folder and every path under it take the status of the innermost such
+    // line: "!! Assets/Cache/" inside "?? Assets/" is Ignored.
+    key.push_back('/');
+    const std::string_view keyView = key;
+    for (size_t slash = keyView.size() - 1; slash != std::string_view::npos;
+         slash = slash == 0 ? std::string_view::npos : keyView.rfind('/', slash - 1))
+    {
+        const auto* folder = FindInSnapshot(*snapshot, keyView.substr(0, slash + 1));
+        if (folder && (folder->second == VCSFileStatus::Unversioned || folder->second == VCSFileStatus::Ignored))
+            return folder->second;
     }
 
     // Cache miss - return Clean immediately to avoid blocking the caller (often UI thread).
@@ -403,6 +428,27 @@ bool GitIntegration::Fetch()
     return result.success;
 }
 
+std::string GitIntegration::ReadHeadContent(const std::filesystem::path& filePath) const
+{
+    // A branch with no commit has no base revision: no content, no process.
+    if (!m_IsRepository || IsHeadUnborn())
+        return {};
+
+    std::error_code ec;
+    const std::filesystem::path relPath = std::filesystem::relative(filePath, m_RepositoryRoot, ec);
+    if (ec)
+        return {};
+
+    const std::vector<std::string> showArgs = {"show", "HEAD:" + relPath.generic_string()};
+    auto result = GitCommandExecutor::Execute(m_GitExecutable, m_RepositoryRoot, showArgs, true);
+    if (!result.success)
+    {
+        Logger::Log::Warning("Git: show failed for {}", relPath.string());
+        return {};
+    }
+    return result.output;
+}
+
 bool GitIntegration::OpenDiff(const std::filesystem::path& filePath,
                                const std::filesystem::path& externalDiffTool)
 {
@@ -429,30 +475,19 @@ bool GitIntegration::OpenDiff(const std::filesystem::path& filePath,
 
     if (!externalDiffTool.empty() && std::filesystem::exists(externalDiffTool))
     {
-        // Use external diff tool directly
-        // First, get the original file content from git
-        std::vector<std::string> showArgs = {"show", "HEAD:" + relPath.generic_string()};
-        auto showResult = GitCommandExecutor::Execute(
-            m_GitExecutable,
-            m_RepositoryRoot,
-            showArgs,
-            true);
-
-        if (!showResult.success)
-        {
-            Logger::Log::Warning("OpenDiff: Failed to get original file content for {}", relPath.string());
-            // File might be new/untracked, just open the diff tool anyway
-        }
+        // An empty original stands for a file with no base: a new file, or a
+        // branch with no commit. The diff tool opens either way.
+        const std::string original = ReadHeadContent(filePath);
 
         // Create a temp file with the original content
         std::filesystem::path tempDir = std::filesystem::temp_directory_path();
         std::filesystem::path originalFile = tempDir / ("original_" + filePath.filename().string());
-        
+
         {
             std::ofstream ofs(originalFile);
             if (ofs.is_open())
             {
-                ofs << showResult.output;
+                ofs << original;
                 ofs.close();
             }
         }
@@ -679,12 +714,10 @@ void GitIntegration::UpdateStatusCache()
         return;
     }
 
-    // Fast path: `git status --porcelain` without --ignored. The --ignored
-    // flag forces git to walk every ignored path (build/, .vcpkg/, caches)
-    // and is ~35x slower (~2s vs ~60ms on a typical engine checkout). The
-    // ignored set is refreshed separately at a much lower cadence by
-    // RefreshIgnoredSet and merged into the snapshot below.
-    std::vector<std::string> args = {"status", "--porcelain"};
+    // No --ignored here: it walks every ignored path, so RefreshIgnoredSet runs it
+    // at a lower cadence. --branch adds the "## " header that tells whether the
+    // branch has a commit; --no-ahead-behind skips the upstream count it costs.
+    std::vector<std::string> args = {"status", "--porcelain", "--branch", "--no-ahead-behind"};
     auto result = GitCommandExecutor::Execute(
         m_GitExecutable,
         m_RepositoryRoot,
@@ -716,10 +749,16 @@ void GitIntegration::UpdateStatusCache()
 
     std::istringstream iss(result.output);
     std::string line;
+    bool headIsUnborn = false;
     while (std::getline(iss, line))
     {
         if (line.length() < 3)
         {
+            continue;
+        }
+        if (line.starts_with("## "))
+        {
+            headIsUnborn = IsUnbornBranchHeader(line);
             continue;
         }
 
@@ -852,13 +891,11 @@ void GitIntegration::UpdateStatusCache()
 #else
     m_StatusCacheSnapshot.store(newSnapshot, std::memory_order_release);
 #endif
+    m_HeadIsUnborn.store(headIsUnborn, std::memory_order_release);
     m_LastStatusUpdate = std::chrono::steady_clock::now();
 
     // Notify callbacks. Fire exactly once per refresh (matching SVN/Diversion);
     // listeners should treat this as "snapshot updated, re-query what you need".
-    // Previously we iterated every entry and fired per file, which on a repo
-    // with a large ignored set produced hundreds of listener invocations per
-    // poll and dominated VCS-panel CPU usage.
     if (m_StatusPoller.IsStopping())
     {
         Logger::Log::Debug("Git: UpdateStatusCache aborted - stop tracking requested after cache update");

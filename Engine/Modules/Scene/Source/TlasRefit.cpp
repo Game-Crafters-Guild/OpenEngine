@@ -9,16 +9,16 @@ namespace
 // Recompute a leaf-node's bounds from all its leaves.
 AABB RecomputeLeafNodeBounds(const SectorState& sector, const TlasNode& node)
 {
-    AABB out = sector.Leaves[node.FirstLeaf].WorldBounds;
+    AABB out = sector.Leaves[node.FirstLeaf].Bounds;
     for (uint32 i = 1; i < node.LeafCount; ++i)
-        out.Expand(sector.Leaves[node.FirstLeaf + i].WorldBounds);
+        out.Expand(sector.Leaves[node.FirstLeaf + i].Bounds);
     return out;
 }
 
 }  // anon namespace
 
 // Refit propagates updated leaf bounds up to the root. Called after dirty
-// leaves' WorldBounds have been re-derived from their entities'
+// leaves' Bounds have been re-derived from their entities'
 // WorldTransform * LocalBounds.
 //
 // Strategy: collect unique leaf-node indices for all dirty leaves, then

@@ -112,8 +112,8 @@ struct Camera {
     bool isActive = true;
     
     Camera() = default;
-    Camera(float32 fovDegrees, float32 aspect, float32 near, float32 far)
-        : fov(fovDegrees), aspectRatio(aspect), nearPlane(near), farPlane(far) {}
+    Camera(float32 fovDegrees, float32 aspect, float32 nearDistance, float32 farDistance)
+        : fov(fovDegrees), aspectRatio(aspect), nearPlane(nearDistance), farPlane(farDistance) {}
 };
 
 struct Light {

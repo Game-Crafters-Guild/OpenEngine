@@ -11,8 +11,8 @@ namespace GameEngine::ECS { class World; }
 namespace GameEngine::Editor
 {
 
-// Tracks per-entity animation preview state and manages the AnimationSystem
-// enable/disable lifecycle for edit-mode preview.
+// Tracks per-entity animation preview state. While a preview runs, it lets the
+// Play-only AnimationSystem run in edit mode.
 class AnimationPreviewManager
 {
 public:
@@ -48,9 +48,6 @@ public:
 
     // Disable all active previews (called when entering play mode).
     static void DisableAllPreviews(ECS::World& world);
-
-    // True if any preview is active (for SimulationRefresh gating).
-    static bool AnyPreviewActive();
 
     // Retry previews whose model wasn't resident when EnablePreview ran. Loads
     // are non-blocking, so the first EnablePreview call may register a "pending"

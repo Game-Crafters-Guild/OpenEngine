@@ -67,7 +67,7 @@ bool ValidatePackagedBuild(const AssetManifest& manifest,
                            std::vector<std::string>& warnings);
 
 // Stage each package's built native runtime modules from
-// <pkgRoot>/.Cache/NativeScripts/build into <contentRoot>/Packages/<alias>/
+// the running configuration's cache in the module's CacheDir into <contentRoot>/Packages/<alias>/
 // NativeScripts (DLL + optional PDB + RELATIVE record + engine_abi marker — the exact
 // layout LoadPrebuiltUserModule(<gameRoot>/Packages/<alias>, module) reads).
 // `engineAbiDigestsForModule` yields the shipping engine's ABI digest set

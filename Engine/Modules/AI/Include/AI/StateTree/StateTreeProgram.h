@@ -18,6 +18,9 @@ struct StateTreeDefinition;
 /// A compiled state tree: flat arrays that the interpreter reads by index. State 0 is the root, and
 /// the children of a state are contiguous. Immutable after Compile; any number of agents and threads
 /// may read one program at once.
+/// Task memory: each agent keeps GetTaskMemoryCellCount() cells directly in front of its cooldown cells, which are
+/// its last cells. Each use of a task with memory has its own range in them. Two states that are never active
+/// together (neither is an ancestor of the other) share their ranges.
 class StateTreeProgram
 {
 public:
@@ -53,6 +56,11 @@ public:
     {
         uint16 Kind = 0;
         uint16 State = 0;
+        /// The host's id of the task (StateTreeDefinition::TaskKind::Id).
+        uint16 Id = 0;
+        /// The first cell of the use's memory in the agent's task memory, and the cell count of its kind.
+        uint16 MemoryOffset = 0;
+        uint16 MemoryCells = 0;
     };
 
     struct Transition
@@ -76,7 +84,8 @@ public:
     /// than 65534 states, tasks, transitions or modifiers in total; a repeated id; no root or two roots; a
     /// parent or transition target not in the list; a state not under the root; a path deeper than kMaxDepth;
     /// more than kMaxTasksPerState tasks; a Condition transition or AbortIf with no condition; an Event
-    /// transition with no event; a negative weight; a Utility state whose option count is not its child count.
+    /// transition with no event; a negative weight; a Utility state whose option count is not its child count;
+    /// task memory on one path of more than 65535 cells.
     static bool Compile(const StateTreeDefinition& definition, StateTreeProgram& out, StateTreeCompileError& outError);
 
     std::span<const State> GetStates() const { return m_States; }
@@ -85,9 +94,21 @@ public:
     std::span<const StateTreeModifier> GetModifiers() const { return m_Modifiers; }
     std::span<const UtilitySet> GetUtilitySets() const { return m_UtilitySets; }
     uint16 GetCooldownSlotCount() const { return m_CooldownSlotCount; }
+    /// The cells of task memory that each agent keeps: the most that the uses of one path from the root take.
+    uint16 GetTaskMemoryCellCount() const { return m_TaskMemoryCellCount; }
+    /// The first cell of the memory of task `task`, counted back from the end of the agent's cells. Two programs
+    /// place a use's memory in the same cells when this and the cell count are equal.
+    uint32 GetTaskMemoryFromEnd(uint32 task) const
+    {
+        return uint32{m_CooldownSlotCount} + m_TaskMemoryCellCount - m_Tasks[task].MemoryOffset;
+    }
 
     /// The index of the state with the stable id `stableId`, or kStateTreeNone.
     uint16 FindState(uint32 stableId) const;
+    /// The more runs of state `state` after it succeeds: the count of its first Repeat modifier, or 0.
+    uint16 GetRepeatCount(uint16 state) const;
+    /// Bit i is set for each task i of state `state`.
+    uint32 GetAllTasksMask(uint16 state) const;
 
 private:
     std::vector<State> m_States;
@@ -98,6 +119,7 @@ private:
     // (stable id, state index), sorted by id.
     std::vector<std::pair<uint32, uint16>> m_StatesById;
     uint16 m_CooldownSlotCount = 0;
+    uint16 m_TaskMemoryCellCount = 0;
 };
 
 } // namespace GameEngine::AI

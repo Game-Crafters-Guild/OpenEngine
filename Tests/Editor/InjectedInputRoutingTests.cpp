@@ -1,10 +1,5 @@
-// Debug-server input injection must take the route real input takes.
-//
-// Injection used to call UIManager directly, which reaches the UI and nothing
-// else: the editor InputSystem never saw the pointer, and the runtime input sink
-// — what gameplay reads, behind the play-pointer remap — received nothing at
-// all. No tool could drive or observe play-mode mouse input, and the remap had
-// no automated coverage because nothing could reach it.
+// Debug-server input injection takes the route real input takes: the UI, the editor
+// InputSystem and, behind the play-pointer remap, the runtime sink that gameplay reads.
 //
 // These drive the real seam (InjectedInput.cpp) over a real UIManager, real
 // InputSystems and the real remap transform. The window is null, so the scale
@@ -34,28 +29,31 @@ constexpr float kViewportLogicalY = 60.0f;
 
 struct InjectionFixture
 {
-    std::unique_ptr<Rendering::IDevice> device;
-    std::unique_ptr<UIManager> ui;
-    Input::InputSystem editorInput;
-    Input::InputSystem runtimeInput;
-    WindowInputRouterConfig config;
+    // First member: destroyed last, after the UIManager released its buffers.
+    SharedDeviceReleaseRetirement ReleaseRetirement;
+    std::unique_ptr<UIManager> Ui;
+    Input::InputSystem EditorInput;
+    Input::InputSystem RuntimeInput;
+    WindowInputRouterConfig Config;
+    bool PointerLocked = false; // the game holds the pointer locked
 
     bool Init()
     {
-        device = MakeHeadlessDevice();
+        Rendering::IDevice* device = SharedHeadlessDevice();
         if (!device)
             return false;
-        ui = std::make_unique<UIManager>(device.get());
-        config.getUi = [this]() { return ui.get(); };
-        config.getInput = [this]() { return &editorInput; };
-        config.getPlaySurface = [this]() {
+        Ui = std::make_unique<UIManager>(device);
+        Config.getUi = [this]() { return Ui.get(); };
+        Config.getInput = [this]() { return &EditorInput; };
+        Config.getPlaySurface = [this]() {
             WindowInputRouterConfig::PlaySurface surface;
-            surface.gameplaySink = &runtimeInput;
+            surface.gameplaySink = &RuntimeInput;
+            surface.pointerLocked = PointerLocked;
             // The transform the editor's play-surface map runs once it has
             // resolved the Game View. Only the viewport origin is supplied,
             // because resolving the panel needs a docked editor.
             surface.mapGameplayPointer = [this](float clientX, float clientY, float& playX, float& playY) {
-                WindowInputRouter::ClientToSurfaceLocal(/*window=*/nullptr, ui.get(), kViewportLogicalX,
+                WindowInputRouter::ClientToSurfaceLocal(/*window=*/nullptr, Ui.get(), kViewportLogicalX,
                                                         kViewportLogicalY, clientX, clientY, playX, playY);
             };
             return surface;
@@ -73,22 +71,22 @@ TEST(InjectedInputRoutingTests, InjectedMoveReachesEditorInputAndTheRemappedRunt
         GTEST_SKIP() << "Device init failed";
     }
 
-    Editor::InjectMouseMove(f.config, /*window=*/nullptr, f.ui.get(), 200.0f, 150.0f);
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 200.0f, 150.0f);
 
     // The UI still receives the UI-logical coordinate it always did: the
     // coordinate contract every existing MCP caller depends on is unchanged.
-    const Mathematics::Vector2 uiPosition = f.ui->GetMousePosition();
+    const Mathematics::Vector2 uiPosition = f.Ui->GetMousePosition();
     EXPECT_FLOAT_EQ(uiPosition.x, 200.0f);
     EXPECT_FLOAT_EQ(uiPosition.y, 150.0f);
 
     // The two sinks injection never used to reach.
-    ASSERT_TRUE(f.editorInput.IsPointerInWindow());
-    const Mathematics::Vector2 editorPosition = f.editorInput.GetMousePosition();
+    ASSERT_TRUE(f.EditorInput.IsPointerInWindow());
+    const Mathematics::Vector2 editorPosition = f.EditorInput.GetMousePosition();
     EXPECT_FLOAT_EQ(editorPosition.x, 200.0f);
     EXPECT_FLOAT_EQ(editorPosition.y, 150.0f);
 
-    ASSERT_TRUE(f.runtimeInput.IsPointerInWindow());
-    const Mathematics::Vector2 playPosition = f.runtimeInput.GetMousePosition();
+    ASSERT_TRUE(f.RuntimeInput.IsPointerInWindow());
+    const Mathematics::Vector2 playPosition = f.RuntimeInput.GetMousePosition();
     EXPECT_FLOAT_EQ(playPosition.x, 200.0f - kViewportLogicalX);
     EXPECT_FLOAT_EQ(playPosition.y, 150.0f - kViewportLogicalY);
 }
@@ -101,10 +99,10 @@ TEST(InjectedInputRoutingTests, InjectedButtonReachesTheRuntimeSink)
         GTEST_SKIP() << "Device init failed";
     }
 
-    Editor::InjectMouseButton(f.config, f.ui.get(), Input::kMouseButton_Left, /*pressed=*/true);
-    f.runtimeInput.Update(0.016f);
+    Editor::InjectMouseButton(f.Config, f.Ui.get(), Input::kMouseButton_Left, /*pressed=*/true);
+    f.RuntimeInput.Update(0.016f);
 
-    EXPECT_TRUE(f.runtimeInput.IsMouseButtonDown(Input::kMouseButton_Left));
+    EXPECT_TRUE(f.RuntimeInput.IsMouseButtonDown(Input::kMouseButton_Left));
 }
 
 TEST(InjectedInputRoutingTests, InjectedClickKeepsAModifierOnlyThePointerMaskReported)
@@ -119,13 +117,85 @@ TEST(InjectedInputRoutingTests, InjectedClickKeepsAModifierOnlyThePointerMaskRep
     // event masks and by no key event, so it has no physical key state backing
     // it. An injected click carries no platform mask; passing zero would derive
     // the state away.
-    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/true, Input::kModShift);
-    WindowInputRouter::RouteMouseButton(f.config, Input::kMouseButton_Left, /*pressed=*/false, Input::kModShift);
-    ASSERT_EQ(f.ui->GetModifierKeys(), Input::kModShift);
+    WindowInputRouter::RouteMouseButton(f.Config, Input::kMouseButton_Left, /*pressed=*/true, Input::kModShift);
+    WindowInputRouter::RouteMouseButton(f.Config, Input::kMouseButton_Left, /*pressed=*/false, Input::kModShift);
+    ASSERT_EQ(f.Ui->GetModifierKeys(), Input::kModShift);
 
-    Editor::InjectMouseButton(f.config, f.ui.get(), Input::kMouseButton_Left, /*pressed=*/true);
+    Editor::InjectMouseButton(f.Config, f.Ui.get(), Input::kMouseButton_Left, /*pressed=*/true);
 
-    EXPECT_EQ(f.ui->GetModifierKeys(), Input::kModShift);
+    EXPECT_EQ(f.Ui->GetModifierKeys(), Input::kModShift);
+}
+
+// A drag's start places the pointer: the editor and the game read no mouse delta for the jump from the
+// last position, so a look held from the press does not turn by it. The drag's own steps still move.
+TEST(InjectedInputRoutingTests, PlacedPointerCarriesNoMouseDeltaForTheJump)
+{
+    InjectionFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 200.0f, 150.0f);
+    f.EditorInput.Update(0.016f);
+    f.RuntimeInput.Update(0.016f);
+
+    Editor::InjectPointerPlacement(f.Config, /*window=*/nullptr, f.Ui.get(), 600.0f, 400.0f);
+    f.EditorInput.Update(0.016f);
+    f.RuntimeInput.Update(0.016f);
+
+    EXPECT_FLOAT_EQ(f.EditorInput.GetMouseDelta().x, 0.0f);
+    EXPECT_FLOAT_EQ(f.EditorInput.GetMouseDelta().y, 0.0f);
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetMouseDelta().x, 0.0f);
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetMouseDelta().y, 0.0f);
+    EXPECT_FLOAT_EQ(f.EditorInput.GetMousePosition().x, 600.0f);
+    EXPECT_FLOAT_EQ(f.Ui->GetMousePosition().x, 600.0f);
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetMousePosition().x, 600.0f - kViewportLogicalX);
+
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 610.0f, 400.0f);
+    f.EditorInput.Update(0.016f);
+    EXPECT_FLOAT_EQ(f.EditorInput.GetMouseDelta().x, 10.0f);
+}
+
+// Under a pointer lock only the game hears the placement: its delta for the jump is zero, and the editor input
+// keeps the pointer in the window where it was. The UI is not checked: with a null window the move feeds it directly.
+TEST(InjectedInputRoutingTests, PlacementUnderAPointerLockReachesOnlyTheLockedSink)
+{
+    InjectionFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 200.0f, 150.0f);
+    f.PointerLocked = true;
+    f.RuntimeInput.Update(0.016f);
+
+    Editor::InjectPointerPlacement(f.Config, /*window=*/nullptr, f.Ui.get(), 600.0f, 400.0f);
+    f.RuntimeInput.Update(0.016f);
+
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetMouseDelta().x, 0.0f);
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetMouseDelta().y, 0.0f);
+    EXPECT_TRUE(f.EditorInput.IsPointerInWindow());
+    EXPECT_FLOAT_EQ(f.EditorInput.GetMousePosition().x, 200.0f);
+}
+
+// While a grab outside the chain holds the pointer, no sink hears the placement: no leave reaches the editor
+// input or the game, and the router drops the move.
+TEST(InjectedInputRoutingTests, PlacementUnderAGrabHeldElsewhereReachesNoInputSink)
+{
+    InjectionFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 200.0f, 150.0f);
+    f.Config.isPointerGrabbed = []() { return true; };
+
+    Editor::InjectPointerPlacement(f.Config, /*window=*/nullptr, f.Ui.get(), 600.0f, 400.0f);
+
+    EXPECT_TRUE(f.EditorInput.IsPointerInWindow());
+    EXPECT_FLOAT_EQ(f.EditorInput.GetMousePosition().x, 200.0f);
+    EXPECT_TRUE(f.RuntimeInput.IsPointerInWindow());
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetMousePosition().x, 200.0f - kViewportLogicalX);
 }
 
 // Characterization, not a red-green guard: with a null window the direct feed
@@ -141,9 +211,9 @@ TEST(InjectedInputRoutingTests, UnboundConfigStillFeedsTheUi)
     }
 
     WindowInputRouterConfig unbound;
-    Editor::InjectMouseMove(unbound, /*window=*/nullptr, f.ui.get(), 42.0f, 24.0f);
+    Editor::InjectMouseMove(unbound, /*window=*/nullptr, f.Ui.get(), 42.0f, 24.0f);
 
-    const Mathematics::Vector2 uiPosition = f.ui->GetMousePosition();
+    const Mathematics::Vector2 uiPosition = f.Ui->GetMousePosition();
     EXPECT_FLOAT_EQ(uiPosition.x, 42.0f);
     EXPECT_FLOAT_EQ(uiPosition.y, 24.0f);
 }
@@ -168,26 +238,26 @@ TEST(InjectedInputRoutingTests, NonFinitePositionReachesNoSink)
         GTEST_SKIP() << "Device init failed";
     }
 
-    Editor::InjectMouseMove(f.config, /*window=*/nullptr, f.ui.get(), 200.0f, 150.0f);
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 200.0f, 150.0f);
 
-    Editor::InjectMouseMove(f.config, /*window=*/nullptr, f.ui.get(), static_cast<float>(1.0e300), 150.0f);
-    Editor::InjectMouseMove(f.config, /*window=*/nullptr, f.ui.get(), 200.0f,
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), static_cast<float>(1.0e300), 150.0f);
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 200.0f,
                             std::numeric_limits<float>::quiet_NaN());
 
     // Every sink still holds the last position that was injectable — the
     // rejected pair reached neither the UI, the editor InputSystem, nor the
     // remapped runtime sink gameplay reads.
-    const Mathematics::Vector2 uiPosition = f.ui->GetMousePosition();
+    const Mathematics::Vector2 uiPosition = f.Ui->GetMousePosition();
     EXPECT_FLOAT_EQ(uiPosition.x, 200.0f);
     EXPECT_FLOAT_EQ(uiPosition.y, 150.0f);
 
-    ASSERT_TRUE(f.editorInput.IsPointerInWindow());
-    const Mathematics::Vector2 editorPosition = f.editorInput.GetMousePosition();
+    ASSERT_TRUE(f.EditorInput.IsPointerInWindow());
+    const Mathematics::Vector2 editorPosition = f.EditorInput.GetMousePosition();
     EXPECT_FLOAT_EQ(editorPosition.x, 200.0f);
     EXPECT_FLOAT_EQ(editorPosition.y, 150.0f);
 
-    ASSERT_TRUE(f.runtimeInput.IsPointerInWindow());
-    const Mathematics::Vector2 playPosition = f.runtimeInput.GetMousePosition();
+    ASSERT_TRUE(f.RuntimeInput.IsPointerInWindow());
+    const Mathematics::Vector2 playPosition = f.RuntimeInput.GetMousePosition();
     EXPECT_FLOAT_EQ(playPosition.x, 200.0f - kViewportLogicalX);
     EXPECT_FLOAT_EQ(playPosition.y, 150.0f - kViewportLogicalY);
 }
@@ -202,13 +272,13 @@ TEST(InjectedInputRoutingTests, InjectedScrollCarriesItsModifiersAndRefusesNonFi
     {
         GTEST_SKIP() << "Device init failed";
     }
-    ASSERT_EQ(f.ui->GetModifierKeys(), 0);
+    ASSERT_EQ(f.Ui->GetModifierKeys(), 0);
 
-    Editor::InjectScroll(f.config, f.ui.get(), 0.0f, std::numeric_limits<float>::quiet_NaN(), Input::kModControl);
-    EXPECT_EQ(f.ui->GetModifierKeys(), 0);
+    Editor::InjectScroll(f.Config, f.Ui.get(), 0.0f, std::numeric_limits<float>::quiet_NaN(), Input::kModControl);
+    EXPECT_EQ(f.Ui->GetModifierKeys(), 0);
 
-    Editor::InjectScroll(f.config, f.ui.get(), 0.0f, 1.0f, Input::kModControl);
-    EXPECT_EQ(f.ui->GetModifierKeys(), Input::kModControl);
+    Editor::InjectScroll(f.Config, f.Ui.get(), 0.0f, 1.0f, Input::kModControl);
+    EXPECT_EQ(f.Ui->GetModifierKeys(), Input::kModControl);
 }
 
 // One injected detent over the Game View is one frame's vertical scroll delta for gameplay,
@@ -226,14 +296,14 @@ TEST(InjectedInputRoutingTests, InjectedDetentIsOneFrameOfGameplayScroll)
     zoom.id = kZoom;
     zoom.isAxis = true;
     zoom.bindings.push_back({Input::DeviceType::Mouse, Input::kMouseScrollAxisY, 1.0f});
-    f.runtimeInput.RegisterAction(kGameplayContext, zoom);
-    f.runtimeInput.PushContext(kGameplayContext);
+    f.RuntimeInput.RegisterAction(kGameplayContext, zoom);
+    f.RuntimeInput.PushContext(kGameplayContext);
 
-    Editor::InjectMouseMove(f.config, /*window=*/nullptr, f.ui.get(), 200.0f, 150.0f);
-    Editor::InjectScroll(f.config, f.ui.get(), /*dx=*/0.0f, /*dy=*/1.0f, /*mods=*/0);
-    f.runtimeInput.Update(0.016f);
-    EXPECT_FLOAT_EQ(f.runtimeInput.GetActionState(kZoom).value, 1.0f);
+    Editor::InjectMouseMove(f.Config, /*window=*/nullptr, f.Ui.get(), 200.0f, 150.0f);
+    Editor::InjectScroll(f.Config, f.Ui.get(), /*dx=*/0.0f, /*dy=*/1.0f, /*mods=*/0);
+    f.RuntimeInput.Update(0.016f);
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetActionState(kZoom).value, 1.0f);
 
-    f.runtimeInput.Update(0.016f);
-    EXPECT_FLOAT_EQ(f.runtimeInput.GetActionState(kZoom).value, 0.0f);
+    f.RuntimeInput.Update(0.016f);
+    EXPECT_FLOAT_EQ(f.RuntimeInput.GetActionState(kZoom).value, 0.0f);
 }

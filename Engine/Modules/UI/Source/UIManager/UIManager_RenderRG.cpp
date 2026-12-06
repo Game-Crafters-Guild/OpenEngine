@@ -14,6 +14,8 @@
 #include "UI/UIPrimitive.h"
 #include "UI/UITextureRegistry.h"
 
+#include <cassert>
+
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
 
@@ -132,16 +134,16 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
     // keeps every draw early-out; the attachment ClearOps run regardless.
     const SdfFrameData fd = PrepareSdfFrameData();
 
-    // Resolve each deferred binding against this frame's publish map; a stale
-    // publish is skipped and its slot keeps its last texture. The execute step
-    // writes through the reservation, so a slot released before it runs stays as is.
-    struct ResolvedBinding
+    // Resolve each deferred binding into the retained buffer; skip a stale publish,
+    // so its slot keeps its last texture. Execute writes through the reservation,
+    // so a slot released before it runs stays as is.
+    if (!m_SdfResolvedRGBindingsFrame.IsFor(frame))
     {
-        ::GenerationalVector::Handle Reservation;
-        RenderGraph::RGTexture Tex{};
-    };
-    std::vector<ResolvedBinding> resolved;
-    resolved.reserve(m_SdfDeferredRGBindings.size());
+        m_SdfResolvedRGBindings.clear();
+        m_SdfResolvedRGBindingsFrame.Stamp(frame);
+    }
+    const RenderGraph::RGFrameStamp resolvedFrame = m_SdfResolvedRGBindingsFrame;
+    const size_t resolvedStart = m_SdfResolvedRGBindings.size();
     for (const auto& binding : m_SdfDeferredRGBindings)
     {
         if (binding.ExternalName.empty())
@@ -152,8 +154,9 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
         const PublishedRGTexture& pub = itPub->second;
         if (!pub.For.IsFor(frame) || pub.TexId == RenderGraph::kInvalidId)
             continue; // stale publish — never consume a foreign frame's id
-        resolved.push_back({binding.Reservation, RenderGraph::RGTexture{pub.TexId}});
+        m_SdfResolvedRGBindings.push_back({binding.Reservation, pub.TexId});
     }
+    const size_t resolvedCount = m_SdfResolvedRGBindings.size() - resolvedStart;
 
     const BufferHandle primBuf      = m_SdfPrimRing ? m_SdfPrimRing->GetBuffer() : BufferHandle{};
     const BufferHandle clipBuf      = m_SdfClipRing ? m_SdfClipRing->GetBuffer() : BufferHandle{};
@@ -233,10 +236,7 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
             RenderGraph::RGAttachmentOps ops{};
             ops.Load = loadOp;
             ops.Store = RenderGraph::RGStoreOp::Store;
-            ops.Clear.Color[0] = 0.0f;
-            ops.Clear.Color[1] = 0.0f;
-            ops.Clear.Color[2] = 0.0f;
-            ops.Clear.Color[3] = 1.0f;
+            ops.Clear.Color = ColorLinear(0.0f, 0.0f, 0.0f, 1.0f);
             p.AttachColor(0, target, ops);
 
             if (opaqueDepth.IsValid())
@@ -269,11 +269,12 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
             // barrier that orders the producers (scene/game pipelines) before
             // the UI samples them; in the hybrid era that ordering came from
             // executing the RenderGraph frame before the old graph compiled.
-            for (const ResolvedBinding& rb : resolved)
-                p.Read(rb.Tex, RenderGraph::RGTextureRead::Sampled);
+            for (size_t index = 0; index < resolvedCount; ++index)
+                p.Read(RenderGraph::RGTexture{m_SdfResolvedRGBindings[resolvedStart + index].TexId},
+                       RenderGraph::RGTextureRead::Sampled);
         },
-        [this, resolved, primBuf, clipBuf, drawOrderBuf, transformBuf, uploadsOk, outputEncoding,
-         subpixelActive, blendEncoded, textCoverage, opaqueBuf, opaqueCount,
+        [this, resolvedStart, resolvedCount, resolvedFrame, primBuf, clipBuf, drawOrderBuf, transformBuf, uploadsOk,
+         outputEncoding, subpixelActive, blendEncoded, textCoverage, opaqueBuf, opaqueCount,
          opaquePrePass = opaqueDepth.IsValid()](RenderGraph::RGContext& ctx)
         {
             // Slot updates run even on draw-skipped frames: the published
@@ -281,11 +282,19 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
             // track the current physicals for the NEXT drawn frame.
             if (m_SdfTextureRegistry)
             {
-                for (const ResolvedBinding& rb : resolved)
+                assert(m_SdfResolvedRGBindingsFrame.Frame == resolvedFrame.Frame &&
+                       m_SdfResolvedRGBindingsFrame.FrameIndex == resolvedFrame.FrameIndex &&
+                       "RenderRG execute ran after another frame cleared resolved bindings");
+                assert(resolvedStart + resolvedCount <= m_SdfResolvedRGBindings.size() &&
+                       "RenderRG resolved binding range exceeds retained buffer");
+                (void)resolvedFrame;
+                const size_t resolvedEnd = resolvedStart + resolvedCount;
+                for (size_t index = resolvedStart; index < resolvedEnd; ++index)
                 {
-                    const TextureHandle physical = ctx.GetTexture(rb.Tex);
+                    const ResolvedRGTextureBinding& binding = m_SdfResolvedRGBindings[index];
+                    const TextureHandle physical = ctx.GetTexture(RenderGraph::RGTexture{binding.TexId});
                     if (physical.IsValid())
-                        m_SdfTextureRegistry->UpdateSlot(rb.Reservation, physical);
+                        m_SdfTextureRegistry->UpdateSlot(binding.Reservation, physical);
                 }
             }
             const size_t drawCount = m_DrawOrder.size();

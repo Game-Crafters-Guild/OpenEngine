@@ -1,6 +1,14 @@
 #pragma once
 
+#include "Mathematics/Geometry.h"
 #include "Types/Types.h"
+
+#include <cstddef>
+
+namespace GameEngine::Mathematics
+{
+struct Vector3Int;
+} // namespace GameEngine::Mathematics
 
 namespace GameEngine::Rendering
 {
@@ -8,6 +16,9 @@ struct SkySettings;
 } // namespace GameEngine::Rendering
 
 namespace GameEngine::Engine::Renderer {
+
+// The octaves of the height fog's density noise (GE_HeightFogFbm, height_fog_term.glsl: the loop count).
+inline constexpr int32 kHeightFogNoiseOctaves = 3;
 
 // std140 layout of the HeightFogParams UBO: filled by HeightFogParamsUploadNode, mirrored field for
 // field by height_fog_params_fields.glsl.
@@ -80,12 +91,26 @@ struct HeightFogParamsUBO
     float skyHorizonColorR = 0.0f;
     float skyHorizonColorG = 0.0f;
     float skyHorizonColorB = 0.0f;
-    float _pad0 = 0.0f;
-    float _pad1 = 0.0f;
-    float _pad2 = 0.0f;
+    // Precomputed azimuthal mean of the sky backdrop's horizon row (v = 0.5), before night glow and exposure.
+    // SkyRenderNode patches these three floats on the GPU from Sky_Horizon_Mean.
+    float skyHorizonMeanR = 0.0f;
+    float skyHorizonMeanG = 0.0f;
+    float skyHorizonMeanB = 0.0f;
+    // The noise coordinate of the view's render origin in each octave, split into a whole lattice cell
+    // (xyz) and a fraction in [0, 1) (xyz); w unused. SetHeightFogRenderOrigin writes them.
+    float noiseOriginCell[kHeightFogNoiseOctaves][4] = {};
+    float noiseOriginFraction[kHeightFogNoiseOctaves][4] = {};
+    // The forward fog counts only the part of the camera ray where dot(normal, p) + d >= 0, p relative to the
+    // view's render origin (a vec4 in std140). All zero: the whole ray. SetHeightFogStartPlane writes it.
+    Mathematics::Plane startPlane{Mathematics::Vector3{0.0f, 0.0f, 0.0f}, 0.0f};
 };
 
-static_assert(sizeof(HeightFogParamsUBO) == 256, "HeightFogParamsUBO must be 256 bytes");
+static_assert(sizeof(Mathematics::Plane) == 4 * sizeof(float), "startPlane is one std140 vec4");
+static_assert(sizeof(HeightFogParamsUBO) == 368, "HeightFogParamsUBO must be 368 bytes");
+static_assert(offsetof(HeightFogParamsUBO, skyHorizonMeanR) == 244,
+              "skyHorizonMeanR must stay 4-byte aligned at byte 244 for GPU CopyBuffer");
+static_assert(offsetof(HeightFogParamsUBO, skyHorizonMeanB) == 252,
+              "skyHorizonMeanRGB must stay 12 contiguous bytes before noiseOriginCell");
 
 // Values of HeightFogParamsUBO::colorSource. The sky values are sky_composite.glsl's
 // GE_SKY_HORIZON_SOURCE_* values, which the fog term (height_fog_term.glsl) hands to
@@ -111,6 +136,16 @@ enum HeightFogFlags : int32
 };
 
 void FillHeightFogParamsUBO(const struct PostProcessSettings& settings, HeightFogParamsUBO& out);
+
+// Moves the fog's world-space terms, in double, into the frame of the render origin of `sector`: the base
+// height along the fog axis, and per octave the origin's noise coordinate as a lattice cell and a fraction.
+// Call it after FillHeightFogParamsUBO. In sector (0,0,0) it changes no bit.
+void SetHeightFogRenderOrigin(const Mathematics::Vector3Int& sector, HeightFogParamsUBO& out);
+
+// Starts the forward fog where the camera ray rises through the horizontal plane at world height `height`
+// (meters), for an eye under that plane: a planar mirror's camera, whose ray to a reflected point crosses the
+// water there. `sector` is the view's render origin.
+void SetHeightFogStartPlane(float64 height, const Mathematics::Vector3Int& sector, HeightFogParamsUBO& out);
 
 // Fills colorSource and the sky colour fields: in the sky horizon colour mode, the source the sky
 // draws its horizon from and the terms it draws it with, so the fog's colour is the sky's at the

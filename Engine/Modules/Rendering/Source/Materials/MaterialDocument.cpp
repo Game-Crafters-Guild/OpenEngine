@@ -12,6 +12,7 @@ const char* MaterialTextureFilterToString(MaterialTextureFilter f)
     {
     case MaterialTextureFilter::Bilinear: return "Bilinear";
     case MaterialTextureFilter::Point:    return "Point";
+    case MaterialTextureFilter::TrilinearIsotropic: return "TrilinearIsotropic";
     case MaterialTextureFilter::Trilinear:
     default:                              return "Trilinear";
     }
@@ -25,6 +26,7 @@ MaterialTextureFilter MaterialTextureFilterFromString(const std::string& s)
         lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     if (lower == "point" || lower == "nearest") return MaterialTextureFilter::Point;
     if (lower == "bilinear")                    return MaterialTextureFilter::Bilinear;
+    if (lower == "trilinearisotropic")          return MaterialTextureFilter::TrilinearIsotropic;
     return MaterialTextureFilter::Trilinear;
 }
 
@@ -54,6 +56,24 @@ float MaterialDocument::DefaultOpacity() const
             return (*rgba)[3];
     }
     return 1.0f;
+}
+
+std::optional<float> MaterialDocument::AuthoredAlphaCutoff() const
+{
+    const auto it = properties.find("alphaCutoff");
+    if (it == properties.end())
+        return kDefaultAlphaCutoff;
+    const auto* value = std::get_if<float>(&it->second);
+    if (!value)
+        return std::nullopt;
+    return *value;
+}
+
+std::optional<float> MaterialDocument::MaskCutoff() const
+{
+    if (alphaMode != MaterialAlphaMode::Mask)
+        return std::nullopt;
+    return AuthoredAlphaCutoff();
 }
 
 void MaterialDocument::FillMissingStandardPBRDefaults()

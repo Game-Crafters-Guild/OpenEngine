@@ -12,6 +12,7 @@
 #include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
 
 #include <algorithm>
 #include <array>
@@ -53,7 +54,9 @@ public:
             const uint32 z = firstRow + static_cast<uint32>(bandRow);
             for (uint32 x = 0; x < samples; ++x)
             {
-                row[x] = m_Request.Height(face, x, z, GnomonicFaceDirection(face, m_Gnomonic[x], m_Gnomonic[z]));
+                row[x] = m_Request.Height(face, x, z,
+                                          static_cast<Mathematics::Vector3>(
+                                              GnomonicFaceDirection(face, m_Gnomonic[x], m_Gnomonic[z])));
                 if (!std::isfinite(row[x]))
                     finite.store(false);
             }
@@ -95,7 +98,8 @@ public:
 
     bool Create()
     {
-        m_File = OpenNonInheritedFile(m_Path, NonInheritedFileMode::CreateWrite);
+        std::error_code error;
+        m_File = OpenNonInheritedFile(m_Path, NonInheritedFileMode::CreateWrite, error);
         return m_File != nullptr;
     }
 

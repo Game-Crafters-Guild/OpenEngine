@@ -3,6 +3,7 @@
 #include "PathfindingECS/NavigationService.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "PathfindingECS/Components/NavigationAgentState.h"
+#include "Systems/Navigation/NavigationStepPosition.h"
 #include "PathfindingECS/Systems/NavigationWorldHooks.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
@@ -29,13 +30,14 @@ namespace
 // prove a large body, so the whole footprint is tested. Cells outside the map
 // are excluded, matching the edge clipping the stamp itself performs.
 bool HasCurrentBody(const Pathfinding::GridMap& grid, const Components::NavigationAgent& agent,
-                    float32 posX, float32 posZ, float32 currentTime)
+                    const Mathematics::WorldPosition& position, float32 currentTime)
 {
     uint32 x = 0, z = 0;
-    if (!grid.WorldToCell(posX, posZ, x, z))
+    const Mathematics::Vector3 here = grid.GetSettings().ToLocal(position);
+    if (!grid.LocalToCell(here, x, z))
         return false;
 
-    // WorldToCell succeeded, so the centre is inside the map and Width/Depth are
+    // LocalToCell succeeded, so the centre is inside the map and Width/Depth are
     // at least one. Clamping the reach to the map first keeps x + radius from
     // wrapping for an agent whose radius dwarfs the grid.
     const Pathfinding::GridSettings& settings = grid.GetSettings();
@@ -68,39 +70,17 @@ void CacheWaypointsFromPath(Components::NavigationAgentState& state, const Pathf
     if (currentIdx >= pointCount)
         currentIdx = pointCount - 1;
 
-    Pathfinding::PathPoint current = pathBuffer.GetPoint(pathHandle, currentIdx);
-    state.CurrentWaypointX = current.X;
-    state.CurrentWaypointY = current.Y;
-    state.CurrentWaypointZ = current.Z;
-
-    uint32 nextIdx = currentIdx + 1;
-    if (nextIdx < pointCount)
-    {
-        Pathfinding::PathPoint next = pathBuffer.GetPoint(pathHandle, nextIdx);
-        state.NextWaypointX = next.X;
-        state.NextWaypointY = next.Y;
-        state.NextWaypointZ = next.Z;
-    }
-    else
-    {
-        state.NextWaypointX = current.X;
-        state.NextWaypointY = current.Y;
-        state.NextWaypointZ = current.Z;
-    }
+    state.CurrentWaypoint = pathBuffer.GetPoint(pathHandle, currentIdx);
+    const uint32 nextIdx = currentIdx + 1;
+    state.NextWaypoint = nextIdx < pointCount ? pathBuffer.GetPoint(pathHandle, nextIdx) : state.CurrentWaypoint;
 }
 
 Pathfinding::PathRequest BuildPathRequest(const Components::NavigationAgent& agent,
-                                          const Components::NavigationAgentState& state,
-                                          const Components::WorldTransform& wt, float32 currentTime)
+                                          const Components::NavigationAgentState& state, float32 currentTime)
 {
-    const Mathematics::Vector3 start = wt.GetPosition() - Mathematics::WorldPosition{};
     Pathfinding::PathRequest request;
-    request.StartX = start.x;
-    request.StartY = start.y;
-    request.StartZ = start.z;
-    request.EndX = state.DestinationX;
-    request.EndY = state.DestinationY;
-    request.EndZ = state.DestinationZ;
+    request.Start = state.StepPosition;
+    request.End = state.Destination;
     request.AgentRadius = agent.Radius;
     request.AgentHeight = agent.Height;
     request.ExcludeAgentId = agent.AgentId;
@@ -149,7 +129,7 @@ void NavigationPathfindingSystem::Update(ECS::World& world, float32 deltaTime)
     // Re-evaluation - periodically mark agents for re-pathing. The
     // marks are not limited here: every request, whatever marked it, shares
     // the solve budget below. Timers are staggered on first init so agents
-    // spread their replans across frames. A timer does not re-arm while its
+    // spread their replans across steps. A timer does not re-arm while its
     // request waits; it keeps counting down and fires again once the
     // request is solved.
     world.Query<ECS::Read<Components::NavigationAgent>,
@@ -184,15 +164,15 @@ void NavigationPathfindingSystem::Update(ECS::World& world, float32 deltaTime)
 
             // Stagger timer initialization: on first tick (timer == 0 and path
             // is active), set the timer to a fraction of the interval based on a
-            // simple hash of the agent's ID. This spreads replans across frames
+            // simple hash of the agent's ID. This spreads replans across steps
             // instead of all agents replanning simultaneously.
             if (state.ReplanTimer <= 0.0f && !state.PathDirty && !state.ReplanRequested)
             {
                 state.ReplanRequested = true;
 
-                // Stagger the next replan using a cheap hash to distribute across frames.
-                // Use AgentId if set, otherwise fall back to entity ID to avoid all-zero hash.
-                uint32 hashInput = (agent.AgentId != 0) ? agent.AgentId : static_cast<uint32>(e.id);
+                // Stagger the next replan using a cheap hash to distribute across steps.
+                // The hash reads AgentId when it is set, else the entity's index: a spread, not an identity.
+                uint32 hashInput = (agent.AgentId != 0) ? agent.AgentId : e.Index;
                 uint32 hash = hashInput * 2654435761u; // Knuth multiplicative hash
                 float32 jitter = static_cast<float32>(hash & 0xFFu) / 255.0f; // 0..1
                 state.ReplanTimer = agent.ReplanInterval * (0.5f + 0.5f * jitter);
@@ -205,7 +185,7 @@ void NavigationPathfindingSystem::Update(ECS::World& world, float32 deltaTime)
 
     // Bodies are prepared after queuing, which changes no input the
     // preparation reads, and before the first grid solve, so every solve in
-    // a frame sees the same occupancy.
+    // a step sees the same occupancy.
     if (CollectRequests(world))
         PrepareBodies(world);
 
@@ -227,9 +207,11 @@ bool NavigationPathfindingSystem::CollectRequests(ECS::World& world)
     bool hasGridRequest = false;
     world.Query<ECS::Read<Components::NavigationAgent>,
                 ECS::Write<Components::NavigationAgentState>,
+                ECS::Optional<Components::Transform>,
                 ECS::Read<Components::WorldTransform>>().Each(
         [&](ECS::EntityHandle e, const Components::NavigationAgent& agent,
-            Components::NavigationAgentState& state, const Components::WorldTransform& wt)
+            Components::NavigationAgentState& state, const Components::Transform* transform,
+            const Components::WorldTransform& wt)
         {
             if (!state.HasDestination || (!state.PathDirty && !state.ReplanRequested))
             {
@@ -274,15 +256,16 @@ bool NavigationPathfindingSystem::CollectRequests(ECS::World& world)
                 state.PathRequestSequence = IssueSequence();
                 ++m_Statistics.NewRequests;
             }
+            TakeStepPosition(world, e, state, transform, wt);
             m_Queue.push_back({e, state.PathRequestSequence, map,
-                               BuildPathRequest(agent, state, wt, m_AccumulatedTime)});
+                               BuildPathRequest(agent, state, m_AccumulatedTime)});
         });
     m_Statistics.TotalNewRequests += m_Statistics.NewRequests;
     return hasGridRequest;
 }
 
 // Stamps the bodies a solve must see. NavigationMovementSystem owns ordinary
-// frame-to-frame stamps; this restores the ones a request or a missing stamp
+// step-to-step stamps; this restores the ones a request or a missing stamp
 // left out.
 void NavigationPathfindingSystem::PrepareBodies(ECS::World& world)
 {
@@ -290,9 +273,11 @@ void NavigationPathfindingSystem::PrepareBodies(ECS::World& world)
     auto& pathBuffer = navWorld.GetPathBuffer();
     world.Query<ECS::Read<Components::NavigationAgent>,
                 ECS::Write<Components::NavigationAgentState>,
+                ECS::Optional<Components::Transform>,
                 ECS::Read<Components::WorldTransform>>().Each(
-        [&](ECS::EntityHandle, const Components::NavigationAgent& agent,
-            Components::NavigationAgentState& state, const Components::WorldTransform& wt)
+        [&](ECS::EntityHandle entity, const Components::NavigationAgent& agent,
+            Components::NavigationAgentState& state, const Components::Transform* transform,
+            const Components::WorldTransform& wt)
         {
             if (agent.AgentId == 0)
                 return;
@@ -311,10 +296,10 @@ void NavigationPathfindingSystem::PrepareBodies(ECS::World& world)
             // Idle/direct peers need rebuilding only if actual body cells
             // are missing, expired or at their previous position. The
             // CellReservationOwner hint can outlive its expired cells.
-            const Mathematics::Vector3 position = wt.GetPosition() - Mathematics::WorldPosition{};
-            if (!requesting && HasCurrentBody(*grid, agent, position.x, position.z, m_AccumulatedTime))
+            const Mathematics::WorldPosition& position = TakeStepPosition(world, entity, state, transform, wt);
+            if (!requesting && HasCurrentBody(*grid, agent, position, m_AccumulatedTime))
                 return;
-            StampNavigationAgentOccupancy(agent, state, position.x, position.z, m_AccumulatedTime);
+            StampNavigationAgentOccupancy(agent, state, position, m_AccumulatedTime);
         });
 }
 

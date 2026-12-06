@@ -13,6 +13,10 @@ struct SceneViewCameraGesture
 {
     /// The pointer travel in pixels at which a right press becomes a drag. A drag opens no context menu.
     static constexpr float kMenuClickTravelPx = 4.0f;
+    /// The keys, with no modifier, that step the pane's camera history back and forward. The shortcut catalog
+    /// shows them as read-only rows.
+    static constexpr int kPreviousViewKey = Input::kKeyCode_LeftBracket;
+    static constexpr int kNextViewKey = Input::kKeyCode_RightBracket;
 
     float YawDeg = 0.0f;
     float PitchDeg = 0.0f;

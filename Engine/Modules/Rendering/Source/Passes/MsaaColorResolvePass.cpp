@@ -12,6 +12,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -41,16 +42,17 @@ struct ResolveDeviceResources
 };
 
 std::mutex g_ResolveMutex;
-FlatMap<IDevice*, ResolveDeviceResources> g_ResolvePerDevice;
+// Each entry has its own allocation, so a declared pass keeps a pointer to its layout while other devices are added.
+FlatMap<IDevice*, std::unique_ptr<ResolveDeviceResources>> g_ResolvePerDevice;
 
 void DropResolveResources(IDevice* device)
 {
     std::lock_guard lock(g_ResolveMutex);
-    ResolveDeviceResources* resources = g_ResolvePerDevice.Find(device);
+    const std::unique_ptr<ResolveDeviceResources>* resources = g_ResolvePerDevice.Find(device);
     if (!resources)
         return;
-    if (resources->Sampler.IsValid())
-        device->DestroySampler(resources->Sampler);
+    if ((*resources)->Sampler.IsValid())
+        device->DestroySampler((*resources)->Sampler);
     g_ResolvePerDevice.Erase(device);
 }
 
@@ -107,29 +109,43 @@ bool LoadResolveResources(IDevice& device, ResolveDeviceResources& out)
     return out.Sampler.IsValid() && out.Aces2Tables.IsValid();
 }
 
-// Copies this device's resources into `out`, loading them on first use. A failed load is
-// retried on the next declaration, so staging the package mid-session recovers.
-bool EnsureResolveResources(IDevice& device, ResolveDeviceResources& out)
+// This device's resources, loaded on first use; null when the load fails, and a later declaration retries.
+// Only the device's cleanup erases them, and it runs before a frame declares, so a pass reads them unlocked.
+const ResolveDeviceResources* EnsureResolveResources(IDevice& device)
 {
     std::lock_guard lock(g_ResolveMutex);
-    if (const ResolveDeviceResources* cached = g_ResolvePerDevice.Find(&device))
+    if (const std::unique_ptr<ResolveDeviceResources>* cached = g_ResolvePerDevice.Find(&device))
+        return cached->get();
+    auto resources = std::make_unique<ResolveDeviceResources>();
+    if (!LoadResolveResources(device, *resources))
     {
-        out = *cached;
-        return true;
-    }
-    ResolveDeviceResources resources{};
-    if (!LoadResolveResources(device, resources))
-    {
-        if (resources.Sampler.IsValid())
-            device.DestroySampler(resources.Sampler);
-        return false;
+        if (resources->Sampler.IsValid())
+            device.DestroySampler(resources->Sampler);
+        return nullptr;
     }
     device.RegisterPerDeviceCacheCleanup("Passes.MsaaColorResolve", DropResolveResources);
-    out = g_ResolvePerDevice.InsertOrAssign(&device, std::move(resources));
-    return true;
+    return g_ResolvePerDevice.InsertOrAssign(&device, std::move(resources)).get();
+}
+
+GraphicsPipelineId ResolvePipeline(const ResolveDeviceResources& resources, bool withBloomSampleDelta)
+{
+    return withBloomSampleDelta ? resources.BloomDeltaPipeline : resources.Pipeline;
 }
 
 } // namespace
+
+void RequestMsaaColorResolvePipeline(IDevice& device, TextureFormat resolvedFormat, bool withBloomSampleDelta)
+{
+    const ResolveDeviceResources* resources = EnsureResolveResources(device);
+    if (!resources)
+        return;
+    // The attachments of the fullscreen pass: the resolved target at slot 0, the bloom sample delta at slot 1.
+    const std::array<RenderGraph::RGAttachmentKeyInput, 2> targets{
+        {{0u, false, resolvedFormat, 1u}, {1u, false, resolvedFormat, 1u}}};
+    device.RequestGraphicsPipeline(ResolvePipeline(*resources, withBloomSampleDelta),
+                                   RenderGraph::DeriveFormatKey(targets.data(), withBloomSampleDelta ? 2u : 1u,
+                                                                device.GetSwapchainTextureFormat()));
+}
 
 RenderGraph::RGPass AddMsaaColorResolvePassRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture multisampled,
                                               RenderGraph::RGTexture resolved, RenderGraph::RGTexture bloomSampleDelta,
@@ -157,20 +173,20 @@ RenderGraph::RGPass AddMsaaColorResolvePassRG(RenderGraph::RGFrame& frame, Rende
                            target.SampleCount, target.MipLevels, target.ArrayLayers);
         return {};
     }
-    ResolveDeviceResources resources{};
-    if (!EnsureResolveResources(*device, resources))
+    const ResolveDeviceResources* resources = EnsureResolveResources(*device);
+    if (!resources)
         return {};
 
     RenderGraph::RGFullscreenTextureInput input{};
     input.Binding = 0;
     input.Texture = multisampled;
-    input.Sampler = resources.Sampler;
+    input.Sampler = resources->Sampler;
     input.Required = true;
 
     // The ACES 2 tables are static engine data, uploaded once, so the graph tracks no access to them.
     RenderGraph::RGFullscreenBufferInput tables{};
     tables.Binding = kAces2TablesBinding;
-    tables.Buffer = resources.Aces2Tables;
+    tables.Buffer = resources->Aces2Tables;
     tables.Size = GetAces2TablesBufferBytes();
     tables.IsStorage = true;
     std::array<RenderGraph::RGFullscreenBufferInput, 3> buffers{tables, view.ViewParams, view.ExposureHistory};
@@ -182,8 +198,8 @@ RenderGraph::RGPass AddMsaaColorResolvePassRG(RenderGraph::RGFrame& frame, Rende
     RenderGraph::RGFullscreenDesc desc{};
     desc.Name = passName;
     desc.Phase = PassPhase::kWorldRender;
-    desc.Pipeline = bloomSampleDelta.IsValid() ? resources.BloomDeltaPipeline : resources.Pipeline;
-    desc.Layout = resources.Layout;
+    desc.Pipeline = ResolvePipeline(*resources, bloomSampleDelta.IsValid());
+    desc.Layout = &resources->Layout;
     desc.Textures = {&input, 1};
     desc.Buffers = buffers;
     desc.Target = resolved;

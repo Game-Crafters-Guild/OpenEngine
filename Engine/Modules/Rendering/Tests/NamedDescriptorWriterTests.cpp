@@ -3,6 +3,8 @@
 #include "Rendering/Core/NamedDescriptorWriter.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 
+#include <type_traits>
+
 using namespace GameEngine::Rendering;
 
 static ShaderMeta MakeSimpleMeta() {
@@ -59,3 +61,7 @@ TEST(NamedDescriptorWriter, ResolvesBindingsAndFlushes) {
     SUCCEED();
 }
 
+
+// The writer reads the meta at each Add, so a temporary meta, const or not, cannot construct one.
+static_assert(!std::is_constructible_v<NamedDescriptorWriter, IDevice*, DescriptorSetHandle, ShaderMeta&&, uint32_t>);
+static_assert(!std::is_constructible_v<NamedDescriptorWriter, IDevice*, DescriptorSetHandle, const ShaderMeta&&, uint32_t>);

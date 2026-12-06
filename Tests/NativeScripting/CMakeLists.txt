@@ -219,6 +219,8 @@ add_executable(NativeScriptManagerTests
     RuntimeDependencyStagingTests.cpp
     # Packaged-C# dotnet preflight: SDK-manifest-first discovery, never a bare PATH spawn.
     DotnetPreflightTests.cpp
+    # The one cmake search: the recorded path, PATH, the install folders; it starts nothing.
+    CMakeSearchTests.cpp
     # Persisted user-project CMakeLists shape (#370): SDK paths through GAMEENGINE_SDK_DIR,
     # refreshed last-known-good default, dead-SDK regeneration.
     UserProjectGeneratorTests.cpp
@@ -245,8 +247,14 @@ add_executable(NativeScriptManagerTests
     MaterialVariantCookToolTests.cpp
     # The tools an export needs on the build machine: their check and the warning without them.
     ExportRequirementsTests.cpp
-    # The Web export's player template: the WebPlayer files and the notices every game ships.
-    WebExportRunnerTests.cpp)
+    # The Web export's inputs: the WebPlayer files, the notices every game ships, and GE_PYTHON.
+    WebExportRunnerTests.cpp
+    # The Python interpreter that engine tools start: GE_PYTHON, then PATH, never a Store alias.
+    FindPythonExecutableTests.cpp
+    # The IDE presets beside a generated module project: the editor's tree, and the overwrite rule.
+    IdeWorkspaceFilesTests.cpp
+    # The build lock of a module: the NativeBuildLock make program and the editor's configure.
+    NativeBuildLockTests.cpp)
 set_target_properties(NativeScriptManagerTests PROPERTIES UNITY_BUILD OFF)
 # PlayerBuildConfigTests asserts per-configuration truths, so it needs the one
 # source that can name this binary's configuration. Preprocessor state cannot:
@@ -272,6 +280,9 @@ if(WIN32)
     target_compile_definitions(TerrainHeightFunctionRefusedProbe PRIVATE GE_PROBE_REFUSED)
     # The AI names a user module registers with the GameSDK macros: a probe and a newer version that drops names.
     target_sources(NativeScriptManagerTests PRIVATE AiNamesModuleTests.cpp)
+    # GameSDK/AiNames.h: the test that ties the macro names of the refusal text to the macros.
+    target_include_directories(NativeScriptManagerTests PRIVATE
+        ${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Include)
     foreach(probe IN ITEMS AiNamesProbe AiNamesDroppedProbe)
         add_library(${probe} SHARED AiNamesProbe.cpp)
         set_target_properties(${probe} PROPERTIES UNITY_BUILD OFF)
@@ -284,18 +295,60 @@ if(WIN32)
                 $<TARGET_FILE_DIR:NativeScriptManagerTests>/$<TARGET_FILE_NAME:${probe}>)
     endforeach()
     target_compile_definitions(AiNamesDroppedProbe PRIVATE GE_PROBE_DROPPED)
+    # GE_REGISTER_AI_TASK_WITH_MEMORY stops the build for a count of 0 and for one above the largest cell class.
+    # Counts 0 and 65 are object targets that must fail to compile; count 1, from the same source, must compile, so
+    # the two cases can never pass because the source itself is broken.
+    foreach(count IN ITEMS 0 1 65)
+        add_library(AiTaskMemoryCountProbe_${count} OBJECT AiTaskMemoryCountProbe.cpp)
+        set_target_properties(AiTaskMemoryCountProbe_${count} PROPERTIES
+            EXCLUDE_FROM_ALL TRUE
+            EXCLUDE_FROM_DEFAULT_BUILD TRUE
+            UNITY_BUILD OFF)
+        target_link_libraries(AiTaskMemoryCountProbe_${count} PRIVATE Engine)
+        target_include_directories(AiTaskMemoryCountProbe_${count} PRIVATE
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Include)
+        target_compile_definitions(AiTaskMemoryCountProbe_${count} PRIVATE GE_PROBE_MEMORY_CELLS=${count})
+        if(count EQUAL 1)
+            set(countTest AiTaskMemoryCountRefused.PositiveControl)
+        else()
+            set(countTest AiTaskMemoryCountRefused.${count})
+        endif()
+        add_test(NAME ${countTest}
+                 COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                         --target AiTaskMemoryCountProbe_${count} --config $<CONFIG>)
+        set_tests_properties(${countTest} PROPERTIES
+            LABELS "CompileFail"
+            RUN_SERIAL TRUE)
+        if(NOT count EQUAL 1)
+            set_tests_properties(${countTest} PROPERTIES WILL_FAIL TRUE)
+        endif()
+    endforeach()
 endif()
-# The component scanner CMakeInvoker runs, for the scan of a project under a non-ASCII path.
+# The component scanner, whose summary line the scan-count test reads.
 if(TARGET ComponentScanner)
     add_dependencies(NativeScriptManagerTests ComponentScanner)
     target_compile_definitions(NativeScriptManagerTests PRIVATE GE_COMPONENT_SCANNER_EXE="$<TARGET_FILE:ComponentScanner>")
 else()
     target_compile_definitions(NativeScriptManagerTests PRIVATE GE_COMPONENT_SCANNER_EXE="${GE_COMPONENT_SCANNER_EXECUTABLE}")
 endif()
+add_dependencies(NativeScriptManagerTests NativeScriptingProbe NativeBuildLock ProcessStreamProbe)
+# ArgvEcho prints its arguments: it stands in for cmake in the project folder test on every platform.
+if(TARGET ArgvEcho)
+    add_dependencies(NativeScriptManagerTests ArgvEcho)
+    target_compile_definitions(NativeScriptManagerTests PRIVATE GE_TEST_ARGV_ECHO="$<TARGET_FILE:ArgvEcho>")
+endif()
+# NativeBuildLockTests runs the build lock tool with CMake standing in for Ninja. WebExportRunnerTests runs
+# ProcessStreamProbe (Tests/Editor) as a native stand-in for a tool that the export starts.
+target_compile_definitions(NativeScriptManagerTests PRIVATE
+    GE_NATIVE_ABORT_PROBE="$<TARGET_FILE:NativeScriptingProbe>"
+    GE_TEST_NATIVE_BUILD_LOCK="$<TARGET_FILE:NativeBuildLock>"
+    GE_TEST_CMAKE_COMMAND="${CMAKE_COMMAND}"
+    GE_TEST_PROCESS_STREAM_PROBE="$<TARGET_FILE:ProcessStreamProbe>")
 # Mathematics + Types are header-only INTERFACE libs Engine does not re-export; the reflection
 # test needs their headers (Vector3/Quaternion/ColorLinear field types via MathReflectionTraits).
+find_package(nlohmann_json CONFIG REQUIRED)
 target_link_libraries(NativeScriptManagerTests PRIVATE
-    Engine Mathematics Types GTest::gtest GTest::gtest_main)
+    Engine Mathematics Types nlohmann_json::nlohmann_json GTest::gtest GTest::gtest_main)
 target_include_directories(NativeScriptManagerTests PRIVATE
     ${CMAKE_SOURCE_DIR}/Engine/Include
     # GltfTestFiles.h: in-memory glTF clips for AnimatorEventsAbiTests.
@@ -303,7 +356,9 @@ target_include_directories(NativeScriptManagerTests PRIVATE
     # TestTempDir.h.
     ${CMAKE_SOURCE_DIR}/Tests
     # ShippedScriptSources.h: the export's C# decision, private to the engine's build code.
-    ${CMAKE_SOURCE_DIR}/Engine/Source/Engine/Build)
+    ${CMAKE_SOURCE_DIR}/Engine/Source/Engine/Build
+    # NativeSourceTree.h: the sources of a module, private to NativeScripting.
+    ${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/Source)
 
 # D1: blob (C#) components registered with a field schema through the scripting ABI —
 # scene round-trip, hot-reload layout migration, snapshot round-trip. The ABI entry points
@@ -319,6 +374,11 @@ if(TARGET GameEngine.Native)
         AnimatorEventsAbiTests.cpp AnimatorInputAbiTests.cpp UiElementTypeThreadRuleAbiTests.cpp
         ScriptComponentWriteAbiTests.cpp)
     target_link_libraries(NativeScriptManagerTests PRIVATE GameEngine.Native)
+    # The animator ABI tests start an engine on the shipped content that StageTestAssets mirrors into the
+    # build root. This directory is added after the central fixture list in Tests/CMakeLists.txt.
+    if(TARGET StageTestAssets)
+        add_dependencies(NativeScriptManagerTests StageTestAssets)
+    endif()
 endif()
 
 # A dependency-free Mach-O dylib for MacExportNativeModuleIsWhereThePlayerLoadsIt and
@@ -356,15 +416,24 @@ set_target_properties(UserModuleBuildLoadTest PROPERTIES UNITY_BUILD OFF)
 target_link_libraries(UserModuleBuildLoadTest PRIVATE
     Engine Types GTest::gtest GTest::gtest_main)
 target_include_directories(UserModuleBuildLoadTest PRIVATE
-    ${CMAKE_SOURCE_DIR}/Engine/Include)
+    ${CMAKE_SOURCE_DIR}/Engine/Include
+    ${CMAKE_SOURCE_DIR}/Engine/Tests)
 
 ge_set_output_tests(UserModuleBuildLoadTest)
 ge_stage_runtime_dependencies(UserModuleBuildLoadTest)
+# A Ninja build of a module runs through the build lock tool.
+add_dependencies(UserModuleBuildLoadTest NativeBuildLock)
+# The harness fixture test builds the scripts of the Editor harness fixtures that StageTestAssets mirrors.
+if(TARGET StageTestAssets)
+    add_dependencies(UserModuleBuildLoadTest StageTestAssets)
+endif()
 
 # Hand the engine build interface to the test via a generated key=value file placed
 # next to the test exe (a generated file avoids string-literal escaping of Windows
 # paths, and per-config exe dirs keep each config's paths separate). The genex
 # values capture EXACTLY the engine's include/link/define interface a consumer needs.
+# globaldefs and options are the same lists that the SDK manifest writes.
+ge_engine_interface_compile_options_text(_c10_options)
 set(_c10_sdk_inc "${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Include")
 set(_c10_sdk_entry "${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Source/UserModuleEntry.cpp")
 file(GENERATE
@@ -376,10 +445,13 @@ enginebinary=$<TARGET_FILE:Engine>
 config=$<CONFIG>
 sdkinc=${_c10_sdk_inc}
 sdkentry=${_c10_sdk_entry}
+stampscript=${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/CMake/StampNativeModule.cmake
+buildlock=$<TARGET_FILE:NativeBuildLock>
 workdir=${CMAKE_BINARY_DIR}/Tests/NativeScripting/c10work
 includes=$<TARGET_PROPERTY:Engine,INTERFACE_INCLUDE_DIRECTORIES>
 defs=$<TARGET_PROPERTY:Engine,INTERFACE_COMPILE_DEFINITIONS>
-globaldefs=GLM_FORCE_DEPTH_ZERO_TO_ONE;NOMINMAX;WIN32_LEAN_AND_MEAN;GE_DEBUG_INSTRUMENTATION=${GE_DEBUG_INSTRUMENTATION_VALUE}
+globaldefs=${GE_SHARED_COMPILE_DEFINITIONS}
+options=${_c10_options}
 scanner=$<TARGET_FILE:ComponentScanner>
 ")
 

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Image/ImageHeader.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -31,8 +34,11 @@ inline constexpr uint64_t kMaxPngSide = 1ull << 24;
 inline constexpr uint64_t kMaxPngSamples = 1ull << 30;
 inline constexpr uint64_t kMaxPngRowBytes = 2147483647ull;
 
-// Reads the IHDR from a file's leading bytes (the first 29 are enough). Nullopt when
-// they are not the PNG signature followed by an IHDR stb_image accepts.
+// The leading bytes that hold a PNG's signature and its whole IHDR.
+inline constexpr size_t kPngDeclarationBytes = 29;
+
+// Reads the IHDR from a file's leading bytes (the first kPngDeclarationBytes are enough).
+// Nullopt when they are not the PNG signature followed by an IHDR stb_image accepts.
 std::optional<PngDeclaration> ReadPngDeclaration(std::span<const uint8_t> leadingBytes);
 
 } // namespace GameEngine::Image

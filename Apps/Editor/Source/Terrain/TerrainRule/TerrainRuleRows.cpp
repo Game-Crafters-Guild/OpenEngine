@@ -14,8 +14,9 @@
 #include "Inspectors/InspectorComponent/InspectorComponentSection.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "Terrain/TerrainRule/TerrainRuleAddPicker.h"
+#include "Terrain/TerrainRule/TerrainRuleEdit.h"
 #include "Terrain/TerrainRule/TerrainRuleNotices.h"
-#include "Terrain/TerrainRule/TerrainRulePresetPicker.h"
 #include "Terrain/TerrainInteractiveModifierEdit.h"
 #include "Terrain/TerrainRoleMaterials.h"
 #include "Terrain/TerrainRule/TerrainRuleConditionVocabulary.h"
@@ -25,10 +26,11 @@
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainService.h"
 #include "Thumbnails/IThumbnailProvider.h"
-#include "UI/Controls/Button.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/ReorderableSectionList.h"
 #include "UI/EditorIcons.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/InfoCard.h"
@@ -63,7 +65,7 @@ using RulesEffect = TerrainSurfaceRulesEffect;
 using Kind = TerrainRuleConditionKind;
 using Curve = TerrainRuleFalloffCurve;
 
-constexpr float kProfileStripHeightPx = 26.0f;
+constexpr const char* kRulesStyleAssetPath = "UI/inspectors/TerrainSurfaceRules/TerrainSurfaceRules.css";
 
 // The albedo thumbnail beside the result-material picker. Sized to the picker's
 // own row rather than to the image: it identifies the material at a glance and
@@ -79,12 +81,6 @@ constexpr int kMaterialThumbnailRequestPx = 32;
 // accepts — the slider covers the useful range rather than the legal one.
 constexpr float kFeatherSliderMaxFraction = 0.25f;
 
-// The flex gap ApplySliderWithValueContainerStyle puts between a slider and its
-// value field. Mirrored rather than shared because that helper writes the number
-// inline; if it moves, the strip drifts off the track and the band edge stops
-// sitting under its own handle.
-constexpr float kSliderValueGapPx = 4.0f;
-
 // Digits a numeric field shows. FloatField's UNFOCUSED formatter is already
 // adaptive, but its FOCUSED one is a shortest-round-trip print — and a label
 // scrub leaves the field focused, so mid-drag it rendered the raw float
@@ -96,14 +92,49 @@ constexpr int kUnitFieldDecimals = 2; // Strength, which has no condition kind
 // never disagree about how precise this kind is.
 int BandFieldDecimals(Kind kind) { return Vocab::ConditionDecimals(kind); }
 
-// The slider's high handle stops at the top of the terrain. A height band with no
-// upper limit keeps it while that handle stays at the top.
-float32 BandHighFromSlider(const Slider& band, const FloatField& highField, float32 domainMax)
+// True when a band's high value is a height band's "No limit".
+bool BandHighHasNoLimit(Kind kind, float32 high)
 {
-    const float32 high = band.GetValue();
-    if (high >= domainMax && highField.GetValue() >= TerrainECS::kDefaultHeightDomainMaxMeters)
-        return highField.GetValue();
+    return kind == Kind::HeightMeters && high == TerrainECS::kDefaultHeightDomainMaxMeters;
+}
+
+// `text` and the unit of the measure by name: ", in meters." or ", in degrees."; a 0 to 1 measure names its scale.
+std::string WithConditionUnit(std::string_view text, Kind kind)
+{
+    const std::string_view unit = Vocab::ConditionUnitName(kind);
+    return std::string(text) + (unit.empty() ? std::string(", on the measure's scale of 0 to 1.")
+                                             : ", in " + std::string(unit) + ".");
+}
+
+// Shows the condition's unit after a band or Feather value, spaced as the summary card writes it: the
+// degree sign joins the number and a meter keeps a space. A field that reads "No limit" shows no unit.
+void ShowConditionUnit(FloatField& field, Kind kind, bool noLimit)
+{
+    const std::string_view unit = Vocab::ConditionUnitSuffix(kind);
+    field.SetSuffix(noLimit ? std::string() : TrimWhitespace(std::string(unit)));
+    field.SetSuffixAlignment(SuffixAlignment::AfterText);
+    if (!unit.empty() && unit.front() != ' ')
+        field.AddClass("suffix-joined");
+}
+
+// The slider and the High field stop at the top of the domain. A height band with no upper limit keeps
+// it while its high edge stays at the top. `storedHigh` is the high edge before the edit.
+float32 KeepNoLimitAtTop(float32 high, float32 storedHigh, float32 domainMax)
+{
+    if (high >= domainMax && storedHigh >= TerrainECS::kDefaultHeightDomainMaxMeters)
+        return storedHigh;
     return high;
+}
+
+// The rule as the primary entity stores it now, or null when the entity or the rule is gone.
+const TerrainSurfaceRule* StoredRule(const RuleEditTarget& target, uint32 ruleIndex)
+{
+    if (!target.World || !target.World->IsValid(target.Entity))
+        return nullptr;
+    const auto* live = target.World->GetComponent<RulesEffect>(target.Entity);
+    if (!live || ruleIndex >= live->RuleCount)
+        return nullptr;
+    return &live->Rules[ruleIndex];
 }
 
 // The band a two-handle drag reports: both handles move through one callback, so
@@ -114,35 +145,43 @@ struct RuleBand
     float32 High = 1.0f;
 };
 
-// ---- shared edit plumbing --------------------------------------------------
-
-// What a callback needs to commit a rules edit.
-//
-// Not the InspectorContext itself: that carries a std::function for every editor
-// service an inspector might reach for, plus the selection vector, and a full
-// rule set builds a couple of hundred callbacks, every one of which would copy
-// all of it. The Inspector rebuilds on each discrete edit, so
-// that cost lands on every dropdown change rather than once. The refresh is held
-// behind a shared_ptr so copying this stays a pointer bump.
-struct RuleEditTarget
+// Gives `edit` the band `edges` and puts the slider's handles on it. The slider's own handlers do not
+// run, so one gesture is one edit. A low edge above the high edge is stored as typed.
+void EditBand(Slider& band, RuleBand edges, const std::function<void(RuleBand)>& edit)
 {
-    ECS::World* World = nullptr;
-    ECS::EntityHandle Entity{};
-    Editor::EditorChangeNotifications* Notifications = nullptr;
-    Editor::UndoRedoService* Undo = nullptr;
-    std::shared_ptr<std::function<void()>> Refresh;
+    edit(edges);
+    band.SetRangeValuesWithoutNotify(edges.Low, edges.High);
+}
+
+// The band's Low and High fields. The edge handlers and the band's refresh outlive the builder, so
+// they reach the fields through this holder, which the builder fills once both rows exist.
+struct BandEdgeFields
+{
+    FloatField* Low = nullptr;
+    FloatField* High = nullptr;
 };
 
-RuleEditTarget MakeEditTarget(const InspectorContext& ctx)
+// The handler of a Low edit: the band from `low` to the High field's value.
+std::function<void(float)> LowEdgeEdit(Slider* band, std::shared_ptr<const BandEdgeFields> fields,
+                                       std::function<void(RuleBand)> edit)
 {
-    RuleEditTarget target;
-    target.World = ctx.World;
-    target.Entity = ctx.Entity;
-    target.Notifications = ctx.ChangeNotifications;
-    target.Undo = ctx.Undo;
-    target.Refresh = std::make_shared<std::function<void()>>(ctx.RequestInspectorRefresh);
-    return target;
+    return [band, fields, edit](float low) { EditBand(*band, RuleBand{low, fields->High->GetValue()}, edit); };
 }
+
+// The handler of a High edit: the band from the Low field's value to `high`, with a height band's
+// stored "No limit" kept while `high` is at the top of the domain.
+std::function<void(float)> HighEdgeEdit(Slider* band, std::shared_ptr<const BandEdgeFields> fields,
+                                        RuleEditTarget target, uint32 ruleIndex, uint32 conditionIndex,
+                                        float32 domainMax, std::function<void(RuleBand)> edit)
+{
+    return [band, fields, target, ruleIndex, conditionIndex, domainMax, edit](float high) {
+        const TerrainSurfaceRule* stored = StoredRule(target, ruleIndex);
+        const float32 storedHigh = stored ? stored->Conditions[conditionIndex].Max : high;
+        EditBand(*band, RuleBand{fields->Low->GetValue(), KeepNoLimitAtTop(high, storedHigh, domainMax)}, edit);
+    };
+}
+
+// ---- shared edit plumbing --------------------------------------------------
 
 // Drops keyboard focus (and with it the reverse-video selection and the caret)
 // off whatever numeric field held it.
@@ -158,29 +197,6 @@ void DropNumericFieldFocus(UIElement* anyElementInRow)
         return;
     if (UIManager* manager = anyElementInRow->GetOwnerManager())
         manager->ClearFocus();
-}
-
-// Rebuilds the Inspector. Only for edits that change what rows EXIST or what a
-// row is called — never for a drag, which would destroy the widget under the
-// pointer mid-gesture.
-void RequestRebuild(const RuleEditTarget& target)
-{
-    if (target.Refresh && *target.Refresh)
-        (*target.Refresh)();
-}
-
-// A discrete edit: one undo entry, applied immediately. Used by every control
-// that is not dragged (dropdowns, add / remove).
-// An edited row is the author's: the rows stop following the terrain's height range.
-template <typename MutateFn>
-void EditRules(const RuleEditTarget& target, const std::string& name, MutateFn&& mutate)
-{
-    CommitComponentWithUndo<RulesEffect>(target.World, target.Entity, target.Notifications,
-                                         target.Undo, name,
-                                         [mutate = std::forward<MutateFn>(mutate)](RulesEffect& u) {
-                                             mutate(u);
-                                             u.ProvisionedDefaults = false;
-                                         });
 }
 
 // Wraps an interactive (preview, commit) pair so the terrain preview-cadence
@@ -200,12 +216,12 @@ void EditRules(const RuleEditTarget& target, const std::string& name, MutateFn&&
 // no Inspector.
 template <typename V>
 std::pair<std::function<void(V)>, std::function<void(V)>>
-HoldThrottleForGesture(std::pair<std::function<void(V)>, std::function<void(V)>> handlers,
+HoldThrottleForGesture(ComponentInteractiveHandlers<V> handlers,
                        UIElement* focusHost)
 {
     auto arm = std::make_shared<Editor::TerrainInteractiveModifierEditArm>();
-    auto preview = std::move(handlers.first);
-    auto commit = std::move(handlers.second);
+    auto preview = std::move(handlers.Preview);
+    auto commit = std::move(handlers.Commit);
     return {[arm, preview, focusHost](V v) {
                 // First preview of a gesture: whatever numeric field still holds
                 // focus is not the thing being dragged, and its selection and
@@ -232,15 +248,15 @@ std::pair<std::function<void(V)>, std::function<void(V)>>
 MakeRuleDragHandlers(const InspectorContext& ctx, const std::string& name, ApplyFn&& apply,
                      std::function<void()> onAfter = {})
 {
-    auto handlers = HoldThrottleForGesture<V>(
-        MakeComponentInteractiveHandlers<RulesEffect, V>(
-            ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, name,
-            [apply = std::forward<ApplyFn>(apply)](RulesEffect& u, V v) {
-                apply(u, v);
-                u.ProvisionedDefaults = false;
-            },
-            GetAdditionalEntities(ctx), ctx.GetWorld),
-        ctx.Parent);
+    auto componentHandlers = MakeComponentInteractiveHandlers<RulesEffect, V>(
+        ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, name,
+        [apply = std::forward<ApplyFn>(apply)](RulesEffect& u, V v) {
+            apply(u, v);
+            u.ProvisionedDefaults = false;
+        },
+        GetAdditionalEntities(ctx), ctx.GetWorld);
+    auto handlers = HoldThrottleForGesture<V>({std::move(componentHandlers.Preview), std::move(componentHandlers.Commit)},
+                                              ctx.Parent);
 
     if (!onAfter)
         return handlers;
@@ -269,48 +285,6 @@ std::vector<Dropdown::Option> ChannelIndexOptions()
     for (uint32 i = 0; i < ::GameEngine::Terrain::kMaxTerrainMaterialLayers; ++i)
         options.push_back({std::to_string(i), "Channel " + std::to_string(i)});
     return options;
-}
-
-// The one thing this panel is for, in the shape the panel above it already gives that role: the
-// wide centred button "Add Effect" wears one level up. Adding a rule is the same kind of act as
-// adding an effect — it is what the author came here to do — so it gets the same affordance
-// rather than a field-column button that reads as one more property.
-//
-// A button that vanishes at the cap leaves the author hunting for it, and one that stays and
-// silently does nothing is worse; `disabled` keeps it in place, greyed and inert.
-//
-// Disabled carries NO tooltip. At the cap the notice directly beneath states the reason
-// permanently, and a bubble anchored to the button opened straight over that notice, hiding its
-// second line. One always-visible surface beats two when one of them covers the other.
-Button* AddPrimaryAddButton(UIElement* parent, const std::string& text, const char* tooltip,
-                            UIElement::EventHandler onClick, bool disabled = false)
-{
-    if (!parent)
-        return nullptr;
-
-    auto button = std::make_unique<Button>();
-    Button* raw = button.get();
-    raw->SetText(text);
-    raw->AddClass("inspector-add-component-button");
-    raw->Style()
-        .Set(Style::Width, StyleLength::Px(kTerrainRuleActionWidthPx))
-        .Set(Style::MaxWidth, StyleLength::Percent(100.0f))
-        .Set(Style::AlignSelf, AlignItems::Center)
-        .Set(Style::MarginTop, StyleLength::Px(kTerrainRuleActionMarginTopPx));
-
-    if (disabled)
-    {
-        raw->AddClass("disabled");
-    }
-    else
-    {
-        if (tooltip)
-            raw->SetTooltip(tooltip);
-        raw->RegisterEventHandler(kEventButtonClick, std::move(onClick));
-    }
-
-    parent->AddChild(std::move(button));
-    return raw;
 }
 
 // The albedo the rule's result material shades with, as a small image beside the
@@ -481,25 +455,16 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
         InspectorUI::AddInfoCard(parent, std::string(Vocab::ConditionKindHelp(condition.Kind, terrainDomain)));
     }
 
-    // ---- the band: one row, two handles ----
-    // Low field | two-handle slider | high field. The slider is for reaching a
-    // value, the fields are for STATING one: an author cannot type 30 into a
-    // track, and two rules cannot share an exact edge (grass <=30, rock >30 —
-    // the second thing anyone authors) when the only input is 0.18 deg per pixel
-    // of hand precision.
+    // ---- the band: the slider, its weight strip, then one field for each edge ----
+    // A field holds an exact edge, so two rules can share one (grass to 30, rock from 30). Each field has its own
+    // row: two fields with their units and a usable slider do not fit in one field column.
     UIElement* bandRow = InspectorUI::AddRow(parent);
     InspectorUI::AddLabel(bandRow, "Band",
-             "The range this condition is fully open over. Type an exact edge in either field, or "
-             "drag a handle. The strip below plots the weight every value in the range receives.");
+             "The range over which this condition gives full weight. Drag a handle, or type an exact edge "
+             "in Low or High. The strip below plots the weight of each value of the measure, the feather "
+             "included.");
     UIElement* bandField = InspectorUI::AddFieldContainer(bandRow);
     ApplySliderWithValueContainerStyle(bandField);
-
-    auto lowFieldOwned = std::make_unique<FloatField>();
-    FloatField* lowField = lowFieldOwned.get();
-    lowField->SetValue(condition.Min);
-    lowField->SetFixedDecimalPlaces(BandFieldDecimals(condition.Kind));
-    ApplySliderFloatValueFieldStyle(lowField);
-    bandField->AddChild(std::move(lowFieldOwned));
 
     Slider* band = AddInspectorSlider(bandField, condition.Max, domain.Min, domain.Max,
                                       /*step=*/0.0f, /*showValueBubble=*/true,
@@ -514,29 +479,8 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
     // authored values, so the inversion stays visible as numbers.
     band->SetRangeValues(condition.Min, condition.Max);
 
-    auto highFieldOwned = std::make_unique<FloatField>();
-    FloatField* highField = highFieldOwned.get();
-    highField->SetValue(condition.Max);
-    highField->SetFixedDecimalPlaces(BandFieldDecimals(condition.Kind));
-    if (condition.Kind == Kind::HeightMeters)
-        highField->SetNoneValue(TerrainECS::kDefaultHeightDomainMaxMeters, std::string(Vocab::kNoUpperLimitText));
-    ApplySliderFloatValueFieldStyle(highField);
-    bandField->AddChild(std::move(highFieldOwned));
-
-    // The strip is a second view of the SLIDER'S axis, so its plot box has to be
-    // the slider's TRACK box — not merely the same column.
-    //
-    // Sharing the column is not enough: that column also holds the two 50 px
-    // value fields, so the strip's box is wider than the track by a field and a
-    // gap at each end. Mapping the same domain fraction across two different
-    // widths puts the handle and its own edge together at 0 and at the domain
-    // maximum, where the ends pin, and furthest apart in the middle — which is
-    // exactly where a band edge usually sits.
-    //
-    // So the strip is inset by what stands between the column edge and the track:
-    // the value field, the flex gap, and the slider's own track padding. The
-    // Slider header states this obligation for exactly this case — companion UI
-    // that maps values to x "must mirror" GetTrackPaddingPx().
+    // The strip is a second view of the slider's axis, so its plot box is the slider's track box.
+    // TerrainSurfaceRules.css places it under the track. TerrainRuleBandRowLayoutTests pins that.
     UIElement* profileRow = InspectorUI::AddRow(parent);
     // A refused band has no unit, so the row hides its weight preview. A kind pick rebuilds the row.
     if (condition.RefusedKind != 0)
@@ -544,25 +488,20 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
     InspectorUI::AddLabel(profileRow, "");
     UIElement* profileField = InspectorUI::AddFieldContainer(profileRow);
     ApplySliderWithValueContainerStyle(profileField);
-
-    const float32 trackInset =
-        kInspectorSliderValueFieldWidthPx + kSliderValueGapPx + band->GetTrackPaddingPx();
+    // On the cell, because the strip takes no pointer events.
+    profileField->SetTooltip("The weight that this condition gives to each value of the measure: full in the band, "
+                             "and falling to nothing over the feather.");
 
     auto profile = std::make_unique<Editor::TerrainRuleWeightProfileStrip>();
     auto* profileRaw = profile.get();
-    profileRaw->Style()
-        .Set(Style::Height, StyleLength::Px(kProfileStripHeightPx))
-        .Set(Style::MinHeight, StyleLength::Px(kProfileStripHeightPx))
-        .Set(Style::FlexGrow, 1.0f)
-        .Set(Style::MarginLeft, StyleLength::Px(trackInset))
-        .Set(Style::MarginRight, StyleLength::Px(trackInset));
     profileRaw->SetCondition(condition, domain);
     profileField->AddChild(std::move(profile));
 
+    auto edges = std::make_shared<BandEdgeFields>();
+    // Made before the Low and High rows so that the refresh can reach it, and placed under them.
     auto summary = std::make_unique<EditorUI::CollapsibleInfoCard>(
         std::string(Vocab::ConditionBandSummary(condition, rule)));
     auto* summaryRaw = summary.get();
-    parent->AddChild(std::move(summary));
 
     // Live redraw of the strip, the sentence, the two fields and the band
     // tooltip from the values being dragged.
@@ -572,7 +511,7 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
     // mirrored to each of them in turn, so refreshing from inside apply would
     // leave the strip showing whichever entity happened to be applied last.
     // The row is drawn for the primary, so the primary is what it must show.
-    auto refreshVisuals = [profileRaw, summaryRaw, lowField, highField, band, domain, target,
+    auto refreshVisuals = [profileRaw, summaryRaw, edges, band, domain, target,
                            ruleIndex, conditionIndex]() {
         if (!target.World || !target.World->IsValid(target.Entity))
             return;
@@ -587,8 +526,9 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
         // stop claiming "full weight" when the row scales it or replaces outright.
         summaryRaw->SetText(Vocab::ConditionBandSummary(c, liveRule));
         // WithoutNotify: these are mirrors of the edit in flight, not new edits.
-        lowField->SetValueWithoutNotify(c.Min);
-        highField->SetValueWithoutNotify(c.Max);
+        edges->Low->SetValueWithoutNotify(c.Min);
+        edges->High->SetValueWithoutNotify(c.Max);
+        ShowConditionUnit(*edges->High, c.Kind, BandHighHasNoLimit(c.Kind, c.Max));
         // The tooltip used to repeat the row's own name over the strip it
         // covered. It carries the live band instead, and nothing else does.
         band->SetTooltip(Vocab::ConditionBandRangeText(c));
@@ -643,24 +583,38 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
     // BOTH handles route through this one callback, and its argument is always
     // the HIGH value (the low thumb notifies without changing Field's value), so
     // the pair is read off the slider rather than taken from the argument.
-    band->SetOnValueChanging([band, highField, bandPreview, domain](const float&) {
-        bandPreview(RuleBand{band->GetRangeStart(), BandHighFromSlider(*band, *highField, domain.Max)});
+    band->SetOnValueChanging([band, edges, bandPreview, domain](const float&) {
+        bandPreview(RuleBand{band->GetRangeStart(), KeepNoLimitAtTop(band->GetValue(), edges->High->GetValue(), domain.Max)});
     });
-    band->SetOnValueChanged([band, highField, bandCommit, domain](const float&) {
-        bandCommit(RuleBand{band->GetRangeStart(), BandHighFromSlider(*band, *highField, domain.Max)});
+    band->SetOnValueChanged([band, edges, bandCommit, domain](const float&) {
+        bandCommit(RuleBand{band->GetRangeStart(), KeepNoLimitAtTop(band->GetValue(), edges->High->GetValue(), domain.Max)});
     });
 
-    // Typed edges commit directly. Each field owns ONE end, and neither reorders
-    // the pair: typing a low above the high is how an author says "empty band",
-    // and the row notice already names that state and its fix.
-    lowField->SetOnValueChanged([band, highField, bandCommit](const float& v) {
-        bandCommit(RuleBand{v, highField->GetValue()});
-        band->SetRangeValues(v, highField->GetValue());
-    });
-    highField->SetOnValueChanged([band, lowField, bandCommit](const float& v) {
-        bandCommit(RuleBand{lowField->GetValue(), v});
-        band->SetRangeValues(lowField->GetValue(), v);
-    });
+    // A typed edge commits directly, and a Low above the High is stored as typed: the band is empty,
+    // and the row notice names that state and its fix. A drag on the Low or High label scrubs that
+    // edge within the domain, as the Feather label scrubs the Feather.
+    const std::string lowTooltip = WithConditionUnit("The low edge of the band", condition.Kind);
+    edges->Low = AddFloatRowWithDrag(parent, "Low", condition.Min, LowEdgeEdit(band, edges, bandPreview),
+                                     LowEdgeEdit(band, edges, bandCommit), condition.Min,
+                                     lowTooltip.c_str(), domain.Min, domain.Max);
+    edges->Low->SetFixedDecimalPlaces(BandFieldDecimals(condition.Kind));
+    ShowConditionUnit(*edges->Low, condition.Kind, /*noLimit=*/false);
+
+    std::string highTooltip = WithConditionUnit("The high edge of the band", condition.Kind);
+    if (condition.Kind == Kind::HeightMeters)
+        highTooltip += " No limit: the band reaches every height above its low edge. To set No limit again, "
+                       "clear the field or type \"No limit\".";
+    edges->High = AddFloatRowWithDrag(
+        parent, "High", condition.Max,
+        HighEdgeEdit(band, edges, target, ruleIndex, conditionIndex, domain.Max, bandPreview),
+        HighEdgeEdit(band, edges, target, ruleIndex, conditionIndex, domain.Max, bandCommit), condition.Max,
+        highTooltip.c_str(), domain.Min, domain.Max);
+    edges->High->SetFixedDecimalPlaces(BandFieldDecimals(condition.Kind));
+    if (condition.Kind == Kind::HeightMeters)
+        edges->High->SetNoneValue(TerrainECS::kDefaultHeightDomainMaxMeters, std::string(Vocab::kNoUpperLimitText));
+    ShowConditionUnit(*edges->High, condition.Kind, BandHighHasNoLimit(condition.Kind, condition.Max));
+
+    parent->AddChild(std::move(summary));
 
     // ---- feather + curve ----
     {
@@ -673,17 +627,24 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
         // Field AND slider, like the band and Strength. Feather was the one
         // field-only control in the row, so the three quantities an author
         // tunes together each took a different gesture.
+        const std::string featherTooltip =
+            WithConditionUnit("The distance past each edge of the band over which the rule fades to nothing",
+                              condition.Kind) +
+            " A larger value gives a wider border. At 0, a border between materials is still about 2 meters "
+            "wide on the ground. That 2 meters is fixed. To make a feature narrower than that, paint it with a "
+            "paint layer. Type a value to exceed the slider's range.";
         auto row = AddSliderWithFloatValueRow(
             parent, "Feather", condition.Feather, 0.0f, kFeatherSliderMaxFraction * domainSpan,
-            "How far PAST each edge the weight takes to reach zero, in this condition's own unit. "
-            "0 is a hard edge - and a hard edge between two materials is a hard seam on the "
-            "ground. Type a value to exceed the slider's range.");
+            featherTooltip.c_str());
         auto preview = std::move(handlers.first);
         auto commit = std::move(handlers.second);
         row.Slider->SetOnValueChanging([preview](const float& v) { preview(v); });
         row.Slider->SetOnValueChanged([commit](const float& v) { commit(v); });
         row.ValueField->SetOnValueChanged([commit](const float& v) { commit(v); });
         row.ValueField->SetFixedDecimalPlaces(BandFieldDecimals(condition.Kind));
+        ShowConditionUnit(*row.ValueField, condition.Kind, /*noLimit=*/false);
+        // The percent rows' width holds a value and its unit.
+        ApplySliderFloatValueFieldStyle(row.ValueField, kInspectorPercentValueFieldWidthPx);
         featherMirrors->Track = row.Slider;
         featherMirrors->Value = row.ValueField;
     }
@@ -788,39 +749,63 @@ void RemoveRule(const RuleEditTarget& target, uint32 ruleIndex)
 
 // ---- one rule row ----------------------------------------------------------
 
-void AddRuleRow(const InspectorContext& ctx, UIElement* parent, const RulesEffect& effect,
-                uint32 ruleIndex, const Components::Terrain* terrain,
+// The name the rows give material slot `slot`: the terrain's label for it, else the slot number.
+std::string MaterialName(uint32 slot, const Components::Terrain* terrain, TerrainMaterialLibraryAsset* library)
+{
+    return terrain ? Editor::TerrainRoleMaterials::RoleLabel(*terrain, library, slot) : std::to_string(slot);
+}
+
+// A rule's name: its material, with "Polar " before it for a polar band ("Polar Snow").
+std::string RuleName(const TerrainSurfaceRule& rule, const Components::Terrain* terrain,
+                     TerrainMaterialLibraryAsset* library)
+{
+    return std::string(Vocab::RuleHeadingQualifier(rule)) + MaterialName(rule.MaterialSlot, terrain, library);
+}
+
+// The rule's row heading: its place, its name and where it applies, so the closed list reads
+// without opening a rule: "3. Polar Snow · latitude 70° to 90°".
+std::string RuleRowTitle(const TerrainSurfaceRule& rule, uint32 ruleIndex, const Components::Terrain* terrain,
+                         TerrainMaterialLibraryAsset* library)
+{
+    return std::to_string(ruleIndex + 1) + ". " + RuleName(rule, terrain, library) + " \xC2\xB7 "
+         + Vocab::RuleBandWords(rule); // U+00B7 MIDDLE DOT
+}
+
+void AddRuleRow(const InspectorContext& ctx, EditorUI::ReorderableSectionList& list, const RulesEffect& effect,
+                uint32 ruleIndex, uint32 ruleCount, const Components::Terrain* terrain,
                 TerrainMaterialLibraryAsset* library, Vocab::ConditionDomain heightRangeMeters)
 {
     const RuleEditTarget target = MakeEditTarget(ctx);
     const TerrainSurfaceRule& rule = effect.Rules[ruleIndex];
     auto conditionRefreshers = std::make_shared<std::vector<std::function<void()>>>();
 
-    // A section, not a bare foldout: the rule reads as one of the panel's own blocks, headed by
-    // the same bar every other terrain heading wears. Keyed by index so a rule the author
-    // collapsed stays collapsed through the rebuild every discrete edit triggers.
+    // One closed row per rule: a click on the heading opens the rule, a drag on it moves the rule.
+    // Keyed by the block and the rule's place. A move carries the state with the rule; Remove Rule
+    // and Undo do not, so after them the state stays with the place.
+    const std::string sectionKey = RuleSectionKey(ctx.Entity, ruleIndex);
     Foldout* section = InspectorUI::AddComponentSection(
-        parent, "TerrainSurfaceRules/Rule" + std::to_string(ruleIndex),
-        "Rule " + std::to_string(ruleIndex + 1) + " - " + std::string(Vocab::RuleHeadingQualifier(rule))
-            + (terrain ? Editor::TerrainRoleMaterials::RoleLabel(*terrain, library,
-                                                                rule.MaterialSlot)
-                       : std::to_string(rule.MaterialSlot)));
+        &list, sectionKey, RuleRowTitle(rule, ruleIndex, terrain, library), /*expandedByDefault=*/false);
     if (!section)
         return;
+    list.AddEntry(ruleIndex, section, "Drag to move this rule. Rules apply top to bottom.");
 
     UIElement* body = section->GetContentContainer();
     if (!body)
         return;
 
-    // The rule's own actions, on its header. Laid out as buttons they cost a row each and stacked
-    // up between this rule's last condition and the next rule's heading, where they read as the
-    // rule's content rather than as things you do to it.
+    // The rule's own actions, on its header. Move Up and Move Down move the rule as a drag does.
     const uint32 conditionCount =
         std::min<uint32>(rule.ConditionCount, kMaxTerrainRuleConditions);
     const bool conditionsFull = conditionCount >= kMaxTerrainRuleConditions;
+    const bool first = ruleIndex == 0;
+    const bool last = ruleIndex + 1 >= ruleCount;
     InspectorUI::AddSectionHeaderMenu(
         section, ctx.Window,
-        {{"Add Condition", EditorIcons::kPlus, !conditionsFull,
+        {{"Move Up", EditorIcons::kArrowUp, !first, "first rule",
+          [target, ruleIndex] { MoveRule(target, ruleIndex, ruleIndex - 1, false); }},
+         {"Move Down", EditorIcons::kArrowDown, !last, "last rule",
+          [target, ruleIndex] { MoveRule(target, ruleIndex, ruleIndex + 1, true); }},
+         {"Add Condition", EditorIcons::kPlus, !conditionsFull,
           conditionsFull ? "limit reached" : "",
           [target, ruleIndex, heightRangeMeters] {
               AddCondition(target, ruleIndex, heightRangeMeters);
@@ -896,9 +881,10 @@ void AddRuleRow(const InspectorContext& ctx, UIElement* parent, const RulesEffec
         };
         auto* dd = InspectorUI::AddDropdownRow(
             body, "Mode", kModeOptions, rule.Replace ? 1 : 0,
-            "Blend adds this rule's weight to what earlier rules and paint left, then "
-            "renormalizes. Replace lerps every channel toward this material, so the rule reads "
-            "as that material alone.");
+            "Blend adds this rule's weight to what earlier rules and paint left. Where the weights "
+            "add up to more than 1, they are scaled back to 1; where less, the first material fills "
+            "the rest. Replace moves every material toward this material, so at full weight the "
+            "ground is this material alone.");
         dd->SetOnValueChanged([target, ruleIndex, conditionRefreshers](const std::string& value) {
             EditRules(target, "Rule Mode", [=](RulesEffect& u) {
                 u.Rules[ruleIndex].Replace = value == "1";
@@ -949,11 +935,11 @@ void AddRuleRow(const InspectorContext& ctx, UIElement* parent, const RulesEffec
         // Nested inside the rule's section, so the stylesheet indents its bar under the rule's
         // title rather than pulling it back out to the panel edges.
         Foldout* conditionSection = InspectorUI::AddComponentSection(
-            body,
-            "TerrainSurfaceRules/Rule" + std::to_string(ruleIndex) + "/Condition"
-                + std::to_string(c),
+            body, sectionKey + "/Condition" + std::to_string(c),
             "Condition " + std::to_string(c + 1) + " - "
                 + std::string(Vocab::ConditionKindLabel(rule.Conditions[c].Kind)));
+        if (conditionSection)
+            conditionSection->GetHeader()->AddClass("terrain-rule-condition-header");
 
         InspectorUI::AddSectionHeaderMenu(
             conditionSection, ctx.Window,
@@ -1007,7 +993,6 @@ void AddTerrainSurfaceRuleRows(const InspectorContext& ctx, const RulesEffect& e
 
     const Components::Terrain* terrain =
         ctx.World && terrainEntity.IsValid() ? ctx.World->GetComponent<Components::Terrain>(terrainEntity) : nullptr;
-    const RuleEditTarget target = MakeEditTarget(ctx);
     const Components::TerrainDomain terrainDomain = terrain ? terrain->Domain : Components::TerrainDomain::Planar;
     const Vocab::ConditionDomain heightRangeMeters = TerrainHeightRangeMeters(ctx.World, terrainEntity, terrain);
     const uint32 ruleCount = std::min<uint32>(effect.RuleCount, kMaxTerrainSurfaceRules);
@@ -1019,32 +1004,29 @@ void AddTerrainSurfaceRuleRows(const InspectorContext& ctx, const RulesEffect& e
     if (const std::string rangeNote = Vocab::HeightRangeNote(heightRangeMeters, terrainDomain); !rangeNote.empty())
         InspectorUI::AddInfoCard(ctx.Parent, rangeNote);
 
-    // Add Rule LEADS the list. Under every rule and condition foldout it sat
-    // roughly a fifth of a panel below the fold, so the affordance that starts
-    // the whole workflow was the least reachable thing in the panel. The section
-    // header would be its ideal home, but no Inspector API lets a component
-    // inspector place a widget there — recorded as deferred rather than done.
-    const bool rulesFull = ruleCount >= kMaxTerrainSurfaceRules;
-    AddPrimaryAddButton(ctx.Parent, "Add Rule",
-                    "Add a rule. A new rule starts with no conditions, so it covers the whole "
-                    "volume until you give it one.",
-                    [target](UIEvent&) {
-                        EditRules(target, "Add Surface Rule", [](RulesEffect& u) {
-                            if (u.RuleCount >= kMaxTerrainSurfaceRules)
-                                return;
-                            const TerrainSurfaceRule rule{};
-                            u.Rules[u.RuleCount] = rule;
-                            ++u.RuleCount;
-                        });
-                        RequestRebuild(target);
-                    },
-                    rulesFull);
-    AddTerrainRulePresetRow(ctx, terrainDomain, {heightRangeMeters.Min, heightRangeMeters.Max});
-    if (rulesFull)
+    // Add Rule sits above the list, so it stays in view however many rules are open below it.
+    TerrainRuleAddBlock addBlock;
+    addBlock.Domain = terrainDomain;
+    addBlock.HeightRangeMeters = {heightRangeMeters.Min, heightRangeMeters.Max};
+    addBlock.RuleCount = ruleCount;
+    addBlock.EmptyRuleMaterial = MaterialName(TerrainSurfaceRule{}.MaterialSlot, terrain, library);
+    if (ruleCount == 1)
+        addBlock.OnlyRuleName = RuleName(effect.Rules[0], terrain, library);
+    AddTerrainRuleAddButton(ctx, addBlock);
+    if (ruleCount >= kMaxTerrainSurfaceRules)
         Editor::AddRuleCapNotice(ctx.Parent, ruleCount);
 
+    // Drags land only in the list they start in, so the owner names this entity's block.
+    auto list = std::make_unique<EditorUI::ReorderableSectionList>(
+        "TerrainSurfaceRules/" + ctx.Entity.ToString(),
+        [target = MakeEditTarget(ctx)](uint64_t source, uint64_t destination, bool after) {
+            MoveRule(target, static_cast<uint32>(source), static_cast<uint32>(destination), after);
+        });
+    list->RequestSubtreeStyleAssetPath(kRulesStyleAssetPath, "editor");
+    EditorUI::ReorderableSectionList& rules = *list;
+    ctx.Parent->AddChild(std::move(list));
     for (uint32 r = 0; r < ruleCount; ++r)
-        AddRuleRow(ctx, ctx.Parent, effect, r, terrain, library, heightRangeMeters);
+        AddRuleRow(ctx, rules, effect, r, ruleCount, terrain, library, heightRangeMeters);
 }
 
 } // namespace GameEngine

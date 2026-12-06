@@ -231,7 +231,7 @@ TEST(RGContext, ExternalImportResolvesFormatExplicitlyOrViaDeviceQuery)
     const TextureHandle ext = dev->CreateTexture(extDesc);
     ASSERT_TRUE(ext.IsValid());
 
-    // Unknown format: the key build falls back to the backend's GetTextureFormat.
+    // Unknown format: ImportExternalTexture queries the device's GetTextureFormat at import.
     frame.BeginFrame(0);
     RGTexture t0 = frame.ImportExternalTexture("Ext", ext, ResourceState::Common, TextureFormat{});
     PipelineFormatKey fk{};

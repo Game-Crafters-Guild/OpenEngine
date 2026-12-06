@@ -16,6 +16,8 @@
 #include "Sky/SkySun/SkySunPathCaptions.h"
 #include "Sky/SkySun/SkySunDayKind.h"
 #include "Sky/SkySun/SkySunPathSwitch.h"
+#include "Sky/SkySun/SkySunReadoutCard.h"
+#include "Sky/SkySun/SkySunReadoutText.h"
 #include "Mathematics/Curve.h"
 #include "Rendering/Sky/SolarPath.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
@@ -23,6 +25,7 @@
 #include "UI/Controls/EnumField.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/IntField.h"
+#include "UI/Controls/Label.h"
 
 #include <algorithm>
 #include <cmath>
@@ -234,6 +237,8 @@ struct SunPathWidgets
     // The Custom path's hint, which says what the path does: null on the Earth path.
     EditorUI::CollapsibleInfoCard* CustomHint = nullptr;
     CurveField* Graph = nullptr;
+    // The graph's label, which names the planet's top when the sky draws over a planet.
+    Label* GraphLabel = nullptr;
 
     // What the rows last showed, so a refresh only formats text and rebuilds the graph when an input
     // moved.
@@ -264,6 +269,9 @@ void Refresh(SunPathWidgets& widgets, ECS::World& world, const Components::SkyEn
 
     if (!widgets.Graph)
         return;
+    const std::string label = SkySunOverTheDayLabel(CurrentSkyIsOverAPlanet());
+    if (widgets.GraphLabel && widgets.GraphLabel->GetText() != label)
+        widgets.GraphLabel->SetText(label);
     const PreviewInputs inputs = ReadPreviewInputs(world, sky);
     const bool rebuilt = !(inputs == widgets.ShownInputs);
     if (rebuilt)
@@ -317,11 +325,11 @@ void AddDegreesRow(UIElement* parent, const InspectorContext& ctx, const std::sh
     ShownField* edited = &shown;
     shown.Field = InspectorDrag::AddFloatRowWithDrag(
         parent, row.Label, value,
-        [widgets, edited, preview = std::move(handlers.first)](float degrees) {
+        [widgets, edited, preview = std::move(handlers.Preview)](float degrees) {
             edited->Editing = true;
             preview(degrees);
         },
-        [widgets, edited, world = ctx.World, entity = ctx.Entity, commit = std::move(handlers.second)](float degrees) {
+        [widgets, edited, world = ctx.World, entity = ctx.Entity, commit = std::move(handlers.Commit)](float degrees) {
             commit(degrees);
             edited->Editing = false;
             edited->HasShown = false;
@@ -330,6 +338,11 @@ void AddDegreesRow(UIElement* parent, const InspectorContext& ctx, const std::sh
         row.Default, row.Tooltip, row.Minimum, row.Maximum);
     shown.Field->SetSuffixAlignment(SuffixAlignment::AfterText);
     shown.Field->SetSuffixRole(SuffixRole::Caption);
+    // A cancelled edit ends unmarked; the inspector's next poll shows the restored sky.
+    InspectorDrag::SetCancelAfterResync(shown.Field, std::move(handlers.Cancel), [widgets, edited]() {
+        edited->Editing = false;
+        edited->HasShown = false;
+    });
 }
 
 void AddEarthRows(UIElement* parent, const InspectorContext& ctx, const Components::SkyEnvironment& sky,
@@ -432,7 +445,7 @@ void AddSkySunPathRows(UIElement* parent, const InspectorContext& ctx)
     if (sky->SunIlluminanceSource == Components::SkySunIlluminanceSource::Light)
     {
         UIElement* graphRow = InspectorUI::AddRow(parent);
-        InspectorUI::AddLabel(graphRow, "Over the day", kOverTheDayTooltip);
+        widgets->GraphLabel = InspectorUI::AddLabel(graphRow, SkySunOverTheDayLabel(false), kOverTheDayTooltip);
         auto graph = std::make_unique<CurveField>();
         widgets->Graph = graph.get();
         InspectorUI::AddFieldContainer(graphRow)->AddChild(std::move(graph));

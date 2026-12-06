@@ -18,11 +18,13 @@
 // the prefix from the view automatically.
 
 #include "Rendering/Core/Device.h"
+#include "Types/StringHash.h"
 #include "Types/Types.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine::Rendering::RenderGraph
@@ -45,9 +47,9 @@ class RGResourcePool
     // persists across declared-but-abandoned frames: only MarkTextureInitialized,
     // which RGFrame calls after a frame that declared the write actually
     // executed, clears it.
-    TextureHandle GetOrCreateTexture(const std::string& name, const TextureDesc& desc,
+    TextureHandle GetOrCreateTexture(std::string_view name, const TextureDesc& desc,
                                      uint64_t frameIndex, bool* outNeedsFreshInit = nullptr);
-    void MarkTextureInitialized(const std::string& name)
+    void MarkTextureInitialized(std::string_view name)
     {
         if (auto it = m_Tex.find(name); it != m_Tex.end())
             it->second.NeedsFreshInit = false;
@@ -59,18 +61,32 @@ class RGResourcePool
     // across declared-but-abandoned frames (swapchain-acquire failure, HDR
     // recheck): it is cleared only by MarkBufferZeroFilled, which RGFrame calls
     // after a frame that declared the fill actually executed.
-    BufferHandle GetOrCreateBuffer(const std::string& name, const BufferDesc& desc, uint64_t frameIndex,
+    BufferHandle GetOrCreateBuffer(std::string_view name, const BufferDesc& desc, uint64_t frameIndex,
                                    bool* outNeedsZeroInit = nullptr);
-    void MarkBufferZeroFilled(const std::string& name)
+    void MarkBufferZeroFilled(std::string_view name)
     {
         if (auto it = m_Buf.find(name); it != m_Buf.end())
             it->second.NeedsZeroInit = false;
     }
+    /// The key of what the buffer holds, as its last committing pass named it: 0 for a new or reallocated buffer
+    /// and for a name that the pool does not hold. RGFrame sets it after the frame executes, only for a pass whose
+    /// record committed it (RGContext::CommitContentKey).
+    uint64_t GetBufferContentKey(std::string_view name) const
+    {
+        const auto it = m_Buf.find(name);
+        return it != m_Buf.end() ? it->second.ContentKey : 0;
+    }
+    /// Sets the buffer's content key; RGFrame::Execute calls it for each committed key.
+    void SetBufferContentKey(std::string_view name, uint64_t key)
+    {
+        if (auto it = m_Buf.find(name); it != m_Buf.end())
+            it->second.ContentKey = key;
+    }
 
     // ResourceState carried across frames so barrier generation starts from the
     // real current state rather than assuming Undefined (no execute-time staleness).
-    ResourceState GetState(const std::string& name) const;
-    void SetState(const std::string& name, ResourceState state);
+    ResourceState GetState(std::string_view name) const;
+    void SetState(std::string_view name, ResourceState state);
 
     // Usage the named texture's physical must carry beyond the desc its importer
     // states, from its next GetOrCreateTexture on. An import's physical is
@@ -78,7 +94,7 @@ class RGResourcePool
     // from its declared copies can only reach the physical one materialization
     // late: one realloc (the freshness arm reports it), after which the widened
     // desc matches the importer's unwidened one every frame.
-    void RequireTextureUsage(const std::string& name, TextureUsage usage);
+    void RequireTextureUsage(std::string_view name, TextureUsage usage);
 
     // Single-mip view of a pooled texture (mip-chain compute writes bind one
     // level at a time) — 2D for a single-layer image, 2D array covering every
@@ -89,7 +105,11 @@ class RGResourcePool
     // across frames. Consumers ask per use; the handle is stable for as long as
     // the physical is. Returns an invalid handle for a texture this pool does
     // not currently own, since it could not guarantee that lifetime.
-    TextureViewHandle GetOrCreateMipView(TextureHandle texture, uint32_t mip);
+    // A `layer` narrows the view to that one layer of the level (a 2D array of
+    // one layer for an array image), for a pass that declares and binds a single
+    // layer; it is cached and released beside the whole-level view.
+    static constexpr uint32_t kEveryLayer = ~0u;
+    TextureViewHandle GetOrCreateMipView(TextureHandle texture, uint32_t mip, uint32_t layer = kEveryLayer);
 
     // Age out entries unused for more than maxIdleFrames and flush deferred
     // destroys whose in-flight retire window has elapsed. Call once per frame.
@@ -118,7 +138,7 @@ class RGResourcePool
     uint64_t BytesInPool() const;
     size_t DeferredCount() const { return m_DeferredTex.size() + m_DeferredBuf.size(); }
 
-    // Introspection (VRAM panel / MCP resource listing): one row per entry.
+    // Introspection: one row per entry.
     // Name pointers are valid only during the callback.
     struct EntryInfo
     {
@@ -155,8 +175,9 @@ class RGResourcePool
         // forgotten with the entry (age-out, device rebuild) and re-learned
         // by the next frame that copies or requires it.
         uint32_t RequiredUsage = 0;
-        // Single-mip views of Handle, indexed by mip. Owned here so they are
-        // released by the same code path that releases Handle.
+        // Single-mip views of Handle, one slot per (mip, layer selection): the
+        // whole level, then each layer (GetOrCreateMipView). Owned here so they
+        // are released by the same code path that releases Handle.
         std::vector<TextureViewHandle> MipViews;
     };
     struct BufEntry
@@ -168,6 +189,8 @@ class RGResourcePool
         ResourceState State = ResourceState::Undefined;
         // Fresh physical whose contents no executed frame has zero-filled yet.
         bool NeedsZeroInit = false;
+        // The key that the last recorded commit named (SetBufferContentKey); 0 when no pass committed one.
+        uint64_t ContentKey = 0;
     };
     template <class H>
     struct Deferred
@@ -189,7 +212,7 @@ class RGResourcePool
     void ReleaseTextureAndViews(TextureHandle handle, std::vector<TextureViewHandle>& views);
 
     IDevice* m_Device = nullptr;
-    std::unordered_map<std::string, TexEntry> m_Tex;
+    FastHashMap<std::string, TexEntry, StringHash, std::equal_to<>> m_Tex;
     // Reverse index onto m_Tex's key, so the mip-view path resolves a physical
     // handle without scanning: the pool is name-keyed, but consumers arrive
     // holding only the handle the graph already resolved for them.
@@ -199,7 +222,7 @@ class RGResourcePool
     // than served — a handle that is no longer the live physical (realloc'd,
     // aged out, foreign) can never be vended a view.
     FastHashMap<TextureHandle, std::string> m_TexNameByHandle;
-    std::unordered_map<std::string, BufEntry> m_Buf;
+    FastHashMap<std::string, BufEntry, StringHash, std::equal_to<>> m_Buf;
     std::vector<DeferredTexture> m_DeferredTex;
     std::vector<Deferred<BufferHandle>> m_DeferredBuf;
 };

@@ -1,9 +1,10 @@
 #include "TerrainECS/TerrainColorMap/TerrainColorMap.h"
 
 #include "Mathematics/Interpolation.h"
-#include "Mathematics/Transcendental.h"
+#include "Mathematics/YawRotation.h"
 #include "TerrainColorMapCompose.h"
 
+#include "ModifierStack/TerrainModifierFootprint.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassField.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainZonePayload.h"
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 
 namespace GameEngine::TerrainECS
@@ -38,13 +40,15 @@ const std::array<uint8, kSrgbEncodeSteps + 1>& SrgbEncodeTable()
     return kTable;
 }
 
-// One colour zone, hoisted out of the per-texel loop: the inverse rotation and extents that map a
-// world sample into the payload's UV, and its premultiplied texels.
+// One color zone, hoisted out of the per-texel loop: the zone's turn and extents that map a world
+// sample into the payload's UV, and its premultiplied texels. A zone in the near band evaluates at the
+// frame values with no test per texel; past it a texel evaluates the zone in its own frame (SampleFrameOf).
 struct ZoneSampler
 {
     const ResolvedModifier* Zone = nullptr;
-    float32 Cos = 1.0f, Sin = 0.0f;
+    Mathematics::YawRotation Turn;
     float32 InvExtX = 0.0f, InvExtZ = 0.0f;
+    bool InBand = true;
 };
 
 // Bilinear read of byte channel `channel` of a `channels`-wide lattice at UV (u, v), texel centres
@@ -128,51 +132,47 @@ bool ZoneReaches(const ResolvedModifier& zone, const TerrainColorComposeInputs& 
 {
     const bool hasContent = IsColorEffectWriter(zone)
         ? zone.Effects[0].Color.Strength > 0.0f
-        : zone.ModType == ResolvedModifier::Type::ColorZone && zone.ColorZone.Color != nullptr
-              && zone.ColorZone.Width > 0 && zone.ColorZone.Height > 0;
-    return zone.Enabled && hasContent && zone.BoundsMaxX >= in.OriginX && zone.BoundsMinX <= in.OriginX + in.SizeX
-        && zone.BoundsMaxZ >= in.OriginZ && zone.BoundsMinZ <= in.OriginZ + in.SizeZ;
+        : zone.ModType == ResolvedModifier::Type::ColorZone && zone.ZoneTexels.IsLoaded()
+              && zone.ZoneTexels.Width() > 0 && zone.ZoneTexels.Height() > 0;
+    return zone.Enabled && hasContent
+        && ModifierBoundsOverlap(zone, in.OriginX, in.OriginZ, in.OriginX + in.SizeX, in.OriginZ + in.SizeZ);
 }
 
-// The zone's premultiplied colour (rgb x weight) and weight at payload UV (u, v), bilinear with
-// texel centres on the UV corners, as the sculpt and paint zones sample. Premultiplied before the
+// The zone's premultiplied color (xyz, rgb x weight) and weight (w) at payload UV (u, v), bilinear with
+// texel centers on the UV corners, as the sculpt and paint zones sample. Premultiplied before the
 // filter, so a written texel beside an unwritten one filters to the half mix.
-void SampleZonePremultiplied(const ModifierColorZoneParams& zone, float32 u, float32 v, float32 (&out)[4])
+Mathematics::Vector4 SampleZonePremultiplied(const ZoneTexelView& texels, float32 u, float32 v)
 {
-    u = Math::Clamp01(u);
-    v = Math::Clamp01(v);
-    const float32 fx = u * static_cast<float32>(zone.Width - 1);
-    const float32 fz = v * static_cast<float32>(zone.Height - 1);
-    const uint32 x0 = static_cast<uint32>(fx);
-    const uint32 z0 = static_cast<uint32>(fz);
-    const uint32 x1 = std::min(x0 + 1, zone.Width - 1);
-    const uint32 z1 = std::min(z0 + 1, zone.Height - 1);
-    const float32 tx = fx - static_cast<float32>(x0);
-    const float32 tz = fz - static_cast<float32>(z0);
-    const float32 corners[4] = {(1.0f - tx) * (1.0f - tz), tx * (1.0f - tz), (1.0f - tx) * tz, tx * tz};
-    const uint32 xs[4] = {x0, x1, x0, x1};
-    const uint32 zs[4] = {z0, z0, z1, z1};
-    out[0] = out[1] = out[2] = out[3] = 0.0f;
-    for (uint32 c = 0; c < 4; ++c)
+    const ZoneBilinearCorners c = texels.BilinearCorners(u, v);
+    const float32 corners[4] = {(1.0f - c.Tx) * (1.0f - c.Tz), c.Tx * (1.0f - c.Tz), (1.0f - c.Tx) * c.Tz, c.Tx * c.Tz};
+    Mathematics::Vector4 sum(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32 i = 0; i < 4; ++i)
     {
-        const float32* texel =
-            zone.Color + (static_cast<size_t>(zs[c]) * zone.Width + xs[c]) * kZonePayloadColorChannels;
+        const float32* texel = reinterpret_cast<const float32*>(c.Texels[i]);
         const float32 weight = Math::Clamp01(texel[3]);
-        const float32 k = corners[c] * weight;
-        out[0] += Math::Clamp01(texel[0]) * k;
-        out[1] += Math::Clamp01(texel[1]) * k;
-        out[2] += Math::Clamp01(texel[2]) * k;
-        out[3] += k;
+        const float32 k = corners[i] * weight;
+        sum.x += Math::Clamp01(texel[0]) * k;
+        sum.y += Math::Clamp01(texel[1]) * k;
+        sum.z += Math::Clamp01(texel[2]) * k;
+        sum.w += k;
     }
+    return sum;
 }
 
-void ComposeZone(const ZoneSampler& sampler, float32 worldX, float32 worldZ, float32 (&texel)[4])
+// Composes `sampler`'s zone over `texel` at the frame values (worldX, worldZ), whose exact world position is
+// (exactX, exactZ); a zone in the near band does not read the exact position.
+void ComposeZone(const ZoneSampler& sampler, float32 worldX, float32 worldZ, float64 exactX, float64 exactZ,
+                 Mathematics::Vector4& texel)
 {
     const ResolvedModifier& zone = *sampler.Zone;
     if (worldX < zone.BoundsMinX || worldX > zone.BoundsMaxX || worldZ < zone.BoundsMinZ
         || worldZ > zone.BoundsMaxZ)
         return;
-    const float32 rawFalloff = ComputeWeight(zone, worldX, worldZ);
+    float32 sampleX = worldX;
+    float32 sampleZ = worldZ;
+    const ResolvedModifier& evaluated =
+        sampler.InBand ? zone : SampleFrameOf(zone, worldX, worldZ, exactX, exactZ, sampleX, sampleZ);
+    const float32 rawFalloff = ComputeWeight(evaluated, sampleX, sampleZ);
     const float32 falloff = std::isfinite(rawFalloff) ? Math::Clamp01(rawFalloff) : 0.0f;
     if (falloff <= 0.0f)
         return;
@@ -180,19 +180,15 @@ void ComposeZone(const ZoneSampler& sampler, float32 worldX, float32 worldZ, flo
     {
         const ResolvedEffect::ColorParams& effect = zone.Effects[0].Color;
         const float32 weight = effect.Strength * falloff;
-        const float32 color[3] = {effect.Linear[0] * weight, effect.Linear[1] * weight, effect.Linear[2] * weight};
-        CompositePremultipliedOver(texel, color, weight);
+        const Mathematics::Vector4 linear(effect.Linear.r, effect.Linear.g, effect.Linear.b, 1.0f);
+        CompositePremultipliedOver(texel, linear * weight);
         return;
     }
-    const float32 dx = worldX - zone.Position.x;
-    const float32 dz = worldZ - zone.Position.z;
-    const float32 lx = sampler.Cos * dx - sampler.Sin * dz;
-    const float32 lz = sampler.Sin * dx + sampler.Cos * dz;
-    float32 sample[4];
-    SampleZonePremultiplied(zone.ColorZone, 0.5f + 0.5f * lx * sampler.InvExtX, 0.5f + 0.5f * lz * sampler.InvExtZ,
-                            sample);
-    const float32 color[3] = {sample[0] * falloff, sample[1] * falloff, sample[2] * falloff};
-    CompositePremultipliedOver(texel, color, sample[3] * falloff);
+    const Mathematics::Vector2 local =
+        sampler.Turn.ToLocal(sampleX - evaluated.Position.x, sampleZ - evaluated.Position.z);
+    const Mathematics::Vector4 sample = SampleZonePremultiplied(zone.ZoneTexels, 0.5f + 0.5f * local.x * sampler.InvExtX,
+                                                                0.5f + 0.5f * local.y * sampler.InvExtZ);
+    CompositePremultipliedOver(texel, sample * falloff);
 }
 
 // The ground write's weight at one sample: Amount x the Darken Ground scale x the field coverage
@@ -238,13 +234,13 @@ uint8 EncodeLinearToSrgbByte(float32 linear)
     return SrgbEncodeTable()[static_cast<uint32>(clamped * static_cast<float32>(kSrgbEncodeSteps) + 0.5f)];
 }
 
-void CompositePremultipliedOver(float32 (&texel)[4], const float32 (&premultipliedColor)[3], float32 weight)
+void CompositePremultipliedOver(Mathematics::Vector4& texel, const Mathematics::Vector4& premultiplied)
 {
-    const float32 keep = 1.0f - Math::Clamp01(weight);
-    texel[0] = premultipliedColor[0] + texel[0] * keep;
-    texel[1] = premultipliedColor[1] + texel[1] * keep;
-    texel[2] = premultipliedColor[2] + texel[2] * keep;
-    texel[3] = Math::Clamp01(weight) + texel[3] * keep;
+    const float32 keep = 1.0f - Math::Clamp01(premultiplied.w);
+    texel.x = premultiplied.x + texel.x * keep;
+    texel.y = premultiplied.y + texel.y * keep;
+    texel.z = premultiplied.z + texel.z * keep;
+    texel.w = Math::Clamp01(premultiplied.w) + texel.w * keep;
 }
 
 void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInputs& inputs, int32 minX, int32 minZ,
@@ -255,6 +251,10 @@ void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInput
     if (width < 2 || height < 2 || !std::isfinite(inputs.SizeX) || !std::isfinite(inputs.SizeZ)
         || inputs.SizeX <= 0.0f || inputs.SizeZ <= 0.0f)
         return;
+    const bool exact = !inputs.ExactX.empty();
+    assert((!exact && inputs.ExactZ.empty()
+            && LatticeInNearBand(inputs.OriginX, inputs.OriginZ, inputs.SizeX, inputs.SizeZ))
+           || (inputs.ExactX.size() == width && inputs.ExactZ.size() == height));
 
     const bool resized = map.Width != width || map.Height != height;
     const auto markWhole = [&]
@@ -302,11 +302,10 @@ void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInput
             continue;
         ZoneSampler& sampler = zones.emplace_back();
         sampler.Zone = &zone;
-        const Math::SinAndCos inverseYaw = Math::SinCos(-zone.YawRadians);
-        sampler.Cos = inverseYaw.Cos;
-        sampler.Sin = inverseYaw.Sin;
+        sampler.Turn = Mathematics::YawRotation::FromRadians(zone.YawRadians);
         sampler.InvExtX = zone.RectHalfX > 0.0f ? 1.0f / zone.RectHalfX : 0.0f;
         sampler.InvExtZ = zone.RectHalfZ > 0.0f ? 1.0f / zone.RectHalfZ : 0.0f;
+        sampler.InBand = !exact || BoxInNearBand(zone.BoundsMinX, zone.BoundsMinZ, zone.BoundsMaxX, zone.BoundsMaxZ);
     }
 
     const bool writeOn = inputs.Write.Enabled && inputs.Write.Amount > 0.0f;
@@ -316,10 +315,12 @@ void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInput
     for (int32 z = minZ; z <= maxZ; ++z)
     {
         const float32 worldZ = inputs.OriginZ + stepZ * static_cast<float32>(z);
+        const float64 exactZ = exact ? inputs.ExactZ[static_cast<std::size_t>(z)] : 0.0;
         for (int32 x = minX; x <= maxX; ++x)
         {
             const float32 worldX = inputs.OriginX + stepX * static_cast<float32>(x);
-            float32 texel[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const float64 exactX = exact ? inputs.ExactX[static_cast<std::size_t>(x)] : 0.0;
+            Mathematics::Vector4 texel(0.0f, 0.0f, 0.0f, 0.0f);
             if (writeOn)
             {
                 float32 weights[4];
@@ -330,16 +331,16 @@ void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInput
                                                                      heightScale, densityScale, darkeningScale);
                 if (weight > 0.0f)
                 {
-                    const float32 soil[3] = {inputs.Write.SoilLinear[0] * weight, inputs.Write.SoilLinear[1] * weight,
-                                             inputs.Write.SoilLinear[2] * weight};
-                    CompositePremultipliedOver(texel, soil, weight);
+                    const Mathematics::Vector4 soil(inputs.Write.SoilLinear[0], inputs.Write.SoilLinear[1],
+                                                    inputs.Write.SoilLinear[2], 1.0f);
+                    CompositePremultipliedOver(texel, soil * weight);
                 }
             }
             for (const ZoneSampler& zone : zones)
-                ComposeZone(zone, worldX, worldZ, texel);
-            const uint8 encoded[4] = {EncodeLinearToSrgbByte(texel[0]), EncodeLinearToSrgbByte(texel[1]),
-                                      EncodeLinearToSrgbByte(texel[2]),
-                                      static_cast<uint8>(std::lround(Math::Clamp01(texel[3]) * 255.0f))};
+                ComposeZone(zone, worldX, worldZ, exactX, exactZ, texel);
+            const uint8 encoded[4] = {EncodeLinearToSrgbByte(texel.x), EncodeLinearToSrgbByte(texel.y),
+                                      EncodeLinearToSrgbByte(texel.z),
+                                      static_cast<uint8>(std::lround(Math::Clamp01(texel.w) * 255.0f))};
             uint8* stored = map.Pixels.data() + (static_cast<size_t>(z) * width + x) * kTerrainColorMapChannels;
             if (std::equal(encoded, encoded + 4, stored))
                 continue;

@@ -45,7 +45,7 @@ TEST(ScriptingAbi_TokenCache, PurgedOnDomainUnload)
     ASSERT_EQ(GE_ScriptsDomainCreateFromPackage(&entry, 1, GE_Pkg_Collectible, &dom), GE_Result_Ok);
     ASSERT_NE(dom, 0ull);
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     ASSERT_EQ(GE_Debug_ResetScriptingCounters(), 0);
 #endif
 
@@ -56,7 +56,7 @@ TEST(ScriptingAbi_TokenCache, PurgedOnDomainUnload)
     int32_t res = -1;
     ASSERT_EQ(GE_InvokeByToken(dom, token, &res), GE_Result_Ok);
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     EXPECT_EQ(GE_Debug_GetScriptingCounter(1), 1); // by token once
 #endif
 
@@ -66,7 +66,7 @@ TEST(ScriptingAbi_TokenCache, PurgedOnDomainUnload)
     // Token must be invalid now
     EXPECT_EQ(GE_InvokeByToken(dom, token, &res), GE_Result_Fail);
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     ASSERT_EQ(GE_Debug_ResetScriptingCounters(), 0);
 #endif
 
@@ -78,7 +78,7 @@ TEST(ScriptingAbi_TokenCache, PurgedOnDomainUnload)
     ASSERT_EQ(GE_Invoke(dom, "GameEngine.Scripts.ScriptsEntryPoint.GetValue", (uint32_t)strlen("GameEngine.Scripts.ScriptsEntryPoint.GetValue"), &res), GE_Result_Ok);
     ASSERT_EQ(GE_Invoke(dom, "GameEngine.Scripts.ScriptsEntryPoint.GetValue", (uint32_t)strlen("GameEngine.Scripts.ScriptsEntryPoint.GetValue"), &res), GE_Result_Ok);
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     // After two name-based invokes, at least one should have used token (second call) and no slow-name was necessary if managed succeeded first call
     EXPECT_GE(GE_Debug_GetScriptingCounter(1), 1);
     EXPECT_EQ(GE_Debug_GetScriptingCounter(2), 0);

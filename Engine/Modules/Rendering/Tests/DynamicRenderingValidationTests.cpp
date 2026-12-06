@@ -7,9 +7,15 @@
 
 using namespace GameEngine::Rendering;
 
-// Ensure dynamic rendering runtime validation does not crash and surfaces mismatches gracefully
-TEST(DynamicRenderingValidation, Graphics_PipelineFormatMismatch_DoesNotCrash)
+// A draw with a pipeline whose color formats differ from the render targets stops the process. The check is
+// compiled out where NDEBUG is defined (VulkanCommandList::ValidatePipelineMatchesActiveScope), so the test skips there.
+TEST(DynamicRenderingValidation, Graphics_PipelineFormatMismatch_StopsTheProcess)
 {
+#ifdef NDEBUG
+    GTEST_SKIP() << "the check of pipeline formats against the active render targets stops a mismatched draw "
+                    "through an assert, which this configuration compiles out (here the draw is recorded "
+                    "unchecked, so the test does not make it); Debug and DebugFast check the stop";
+#else
 #if defined(_WIN32)
     _putenv_s("GE_HEADLESS_TEST", "1");
 #else
@@ -46,17 +52,11 @@ TEST(DynamicRenderingValidation, Graphics_PipelineFormatMismatch_DoesNotCrash)
     cl->BeginRenderPass(rp);
     cl->SetViewport(0,0,32,32); cl->SetScissor(0,0,32,32);
 
-    // Bind mismatched pipeline and draw.
-    // Debug builds assert; release builds log an error and continue.
-#ifndef NDEBUG
+    // Bind the mismatched pipeline and draw.
     ASSERT_DEATH({
         cl->SetPipeline(pipe);
         cl->Draw(3,1);
     }, "DynamicRendering format mismatch");
-#else
-    cl->SetPipeline(pipe);
-    cl->Draw(3,1);
-#endif
 
     cl->EndRenderPass();
     cl->End();
@@ -64,7 +64,7 @@ TEST(DynamicRenderingValidation, Graphics_PipelineFormatMismatch_DoesNotCrash)
     dev->ExecuteCommandLists(std::vector<CommandList*>{ cl.get() });
     dev->FinalizeFrame();
 
-    // If we reached here without device loss or crash, validation path is robust
     dev->DestroyTexture(rt);
+#endif
 }
 

@@ -70,6 +70,16 @@ TEST(DayOfYearText, ASlashDateReadsDayFirst)
     EXPECT_EQ(ParsedDay("1/12"), 335);
 }
 
+// White space around a typed date, as a paste carries, reads as the bare date.
+TEST(DayOfYearText, WhiteSpaceAroundADateReadsAsTheBareDate)
+{
+    for (const char* date : {"2026-06-21", "21/6", "21 June"})
+    {
+        const std::string padded = std::string(" \t") + date + " \r\n";
+        EXPECT_EQ(ParsedDay(padded), ParsedDay(date)) << date;
+    }
+}
+
 TEST(DayOfYearText, EveryDayReadsBackFromItsDate)
 {
     for (int day = 1; day <= 365; ++day)

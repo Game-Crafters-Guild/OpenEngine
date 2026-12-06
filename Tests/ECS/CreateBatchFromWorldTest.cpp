@@ -1,4 +1,5 @@
 // World::CreateBatchFromWorld: the cross-world batch clone the prefab library spawns through.
+// World::ClearEntityReferences: the clear of the fields that name the members a placement removes.
 
 #include <gtest/gtest.h>
 
@@ -27,6 +28,12 @@ namespace
 struct CloneParentLink
 {
     uint32 Depth = 0;
+    EntityHandle Parent{};
+};
+
+// A parent relation that is also a reflected entity field, as the scene's parent link is.
+struct ReflectedParentLink
+{
     EntityHandle Parent{};
 };
 
@@ -164,7 +171,7 @@ TEST(CreateBatchFromWorld, CopiesEveryComponentAndRepointsEntityFields)
     ClonePlan plan;
     ASSERT_TRUE(source.PlanClone(sources, plan));
     EntityRemap remap;
-    ASSERT_TRUE(target.CreateBatchFromWorld(source, plan, remap));
+    ASSERT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::Created);
 
     const std::span<const EntityHandle> targets = remap.GetTargets();
     ASSERT_EQ(targets.size(), kTemplateSize);
@@ -188,7 +195,7 @@ TEST(CreateBatchFromWorld, EachCopyPointsAtItsOwnEntities)
     ClonePlan plan;
     ASSERT_TRUE(source.PlanClone(span, plan));
     EntityRemap remap;
-    ASSERT_TRUE(target.CreateBatchFromWorld(source, plan, remap));
+    ASSERT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::Created);
 
     ASSERT_EQ(remap.GetTargets().size(), 3 * kTemplateSize);
     for (std::size_t copy = 0; copy < 3; ++copy)
@@ -214,7 +221,7 @@ TEST(CreateBatchFromWorld, AFieldThatNamesItsOwnEntityNamesTheCopyAndANullFieldS
     ClonePlan plan;
     ASSERT_TRUE(source.PlanClone(twice, plan));
     EntityRemap remap;
-    ASSERT_TRUE(target.CreateBatchFromWorld(source, plan, remap));
+    ASSERT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::Created);
 
     ASSERT_EQ(remap.GetTargets().size(), 2u);
     for (const EntityHandle clone : remap.GetTargets())
@@ -241,7 +248,7 @@ TEST(CreateBatchFromWorld, RecordsOneAddedPerClonedEntity)
     ClonePlan plan;
     ASSERT_TRUE(source.PlanClone(sources, plan));
     EntityRemap remap;
-    ASSERT_TRUE(target.CreateBatchFromWorld(source, plan, remap));
+    ASSERT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::Created);
     target.SwapLifecycleEvents();
 
     const auto addedPositions = target.GetAdded<Position>();
@@ -261,7 +268,7 @@ TEST(CreateBatchFromWorld, EmptyPlanCreatesNothing)
     ClonePlan plan;
     ASSERT_TRUE(source.PlanClone({}, plan));
     EntityRemap remap;
-    EXPECT_TRUE(target.CreateBatchFromWorld(source, plan, remap));
+    EXPECT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::Created);
 
     EXPECT_TRUE(remap.GetTargets().empty());
     EXPECT_EQ(target.GetEntityCount(), 0u);
@@ -280,7 +287,7 @@ TEST(CreateBatchFromWorld, RefusesAPlannedEntityNoLongerAliveInTheSource)
     source.DestroyEntityImmediate(sources[7]);
 
     EntityRemap remap;
-    EXPECT_FALSE(target.CreateBatchFromWorld(source, plan, remap));
+    EXPECT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::StalePlan);
 
     EXPECT_TRUE(remap.GetTargets().empty());
     EXPECT_EQ(target.GetEntityCount(), 0u);
@@ -306,7 +313,7 @@ TEST(CreateBatchFromWorld, CopiesPreservedUnknownComponentsAndFields)
     ClonePlan plan;
     ASSERT_TRUE(source.PlanClone(std::span<const EntityHandle>(&entity, 1), plan));
     EntityRemap remap;
-    ASSERT_TRUE(target.CreateBatchFromWorld(source, plan, remap));
+    ASSERT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::Created);
 
     const UnresolvedComponentStore* cloned = target.TryGetUnresolvedComponents();
     ASSERT_NE(cloned, nullptr);
@@ -354,7 +361,7 @@ TEST(CreateBatchFromWorld, CopiesEachRowAsAPerEntityCloneDoes)
     ClonePlan plan;
     ASSERT_TRUE(source.PlanClone(sources, plan));
     EntityRemap remap;
-    ASSERT_TRUE(target.CreateBatchFromWorld(source, plan, remap));
+    ASSERT_EQ(target.CreateBatchFromWorld(source, plan, remap), CloneResult::Created);
 
     const std::span<const EntityHandle> targets = remap.GetTargets();
     ASSERT_EQ(targets.size(), sources.size());
@@ -364,4 +371,64 @@ TEST(CreateBatchFromWorld, CopiesEachRowAsAPerEntityCloneDoes)
         ExpectSameBytes<Position>(source, clone, target, targets[i], i);
         ExpectSameBytes<Velocity>(source, clone, target, targets[i], i);
     }
+}
+
+TEST(ClearEntityReferences, ClearsEachFieldAndKeptNameOfAHolderThatNamesATarget)
+{
+    World world;
+    RegisterCloneComponents(world);
+    const EntityHandle root = world.CreateEntity();
+    const EntityHandle door = world.CreateEntity();
+    const EntityHandle holder = world.CreateEntity();
+    const EntityHandle bystander = world.CreateEntity();
+    CloneTargets targets;
+    targets.Weight = 1.5f;
+    targets.Target = door;
+    targets.Others[0] = door;
+    targets.Others[1] = root;
+    world.AddComponentImmediate(holder, targets);
+    world.AddComponentImmediate(holder, CloneParentLink{1, door});
+    world.AddComponentImmediate(bystander, targets);
+    UnresolvedComponentStore& store = world.GetUnresolvedComponents();
+    store.Add(holder, PreservedComponent{"Jumpable", {{"target", "\"door\""}}, {{"door", door}, {"root", root}}});
+    PreservedField field;
+    field.Component = "CloneTargets";
+    field.Field = "later";
+    field.AwaitsField = true;
+    field.NamedEntities = {{"door", door}};
+    store.AddField(holder, field);
+
+    const EntityHandle cleared[] = {door};
+    world.ClearEntityReferences(std::span<const EntityHandle>(&holder, 1), cleared);
+
+    const CloneTargets* fields = world.GetComponent<CloneTargets>(holder);
+    ASSERT_NE(fields, nullptr);
+    EXPECT_FALSE(fields->Target.IsValid());
+    EXPECT_FALSE(fields->Others[0].IsValid());
+    EXPECT_EQ(fields->Others[1], root);
+    EXPECT_EQ(fields->Weight, 1.5f);
+    EXPECT_EQ(world.GetComponent<CloneParentLink>(holder)->Parent, door) << "the parent relation is not changed";
+    EXPECT_EQ(world.GetComponent<CloneTargets>(bystander)->Target, door) << "an entity that is no holder keeps its field";
+    const auto kept = store.Map().find(holder);
+    ASSERT_NE(kept, store.Map().end());
+    EXPECT_FALSE(kept->second[0].NamedEntities[0].second.IsValid());
+    EXPECT_EQ(kept->second[0].NamedEntities[1].second, root);
+    EXPECT_FALSE((*store.FieldsFor(holder))[0].NamedEntities[0].second.IsValid());
+}
+
+TEST(ClearEntityReferences, KeepsAParentRelationThatIsAReflectedField)
+{
+    AutoComponentRegistrar<ReflectedParentLink>::EnsureRegistered();
+    static const std::array<FieldInfo, 1> kFields = {
+        FieldInfo{"Parent", 0, sizeof(EntityHandle), FieldTypeId::EntityHandle}};
+    ComponentFieldRegistry::Register(GetComponentTypeId<ReflectedParentLink>(), kFields, "ReflectedParentLink");
+    World world;
+    world.SetParentRelation(GetComponentTypeId<ReflectedParentLink>(), 0);
+    const EntityHandle parent = world.CreateEntity();
+    const EntityHandle child = world.CreateEntity();
+    world.AddComponentImmediate(child, ReflectedParentLink{parent});
+
+    world.ClearEntityReferences(std::span<const EntityHandle>(&child, 1), std::span<const EntityHandle>(&parent, 1));
+
+    EXPECT_EQ(world.GetComponent<ReflectedParentLink>(child)->Parent, parent);
 }

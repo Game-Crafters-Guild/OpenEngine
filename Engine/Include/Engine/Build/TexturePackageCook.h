@@ -3,8 +3,9 @@
 #include "Assets/TextureCook.h"
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Engine/Build/AssetCollector.h"
+#include "Types/FlatMap.h"
 
-#include <unordered_map>
+#include <optional>
 
 namespace JobSystem
 {
@@ -15,16 +16,24 @@ namespace GameEngine
 {
 class AssetRegistry;
 
+// What the packaged materials need of one texture: the cook usage that serves every slot that
+// binds it, and the lowest cutoff of the Mask materials that read it as opacity.
+struct PackagedTextureBinding
+{
+    TextureCookUsage Usage = TextureCookUsage::Auto;
+    std::optional<float> MaskCutoff;
+};
+
 // Read staged CPU material documents; resolve paths through the existing source-aware
 // AssetManager resolver. All bindings participate: ambiguous/custom use stays Auto.
-std::unordered_map<GUID, TextureCookUsage> CollectPackagedTextureUsages(
+FlatMap<GUID, PackagedTextureBinding> CollectPackagedTextureBindings(
     const std::filesystem::path& contentRoot, const AssetManifest& manifest, const AssetManager& manager);
 
-// Copy authored texture metadata, then fill unresolved usage and colour, widening an
-// authored usage that a material slot needs wider (WidenTextureCookUsage).
+// Copy authored texture metadata, then fill the usage and color the slots need (WidenTextureCookUsage)
+// and, where the source infers import settings as the editor does, the Mask coverage default.
 // Never writes back into the authoring registry.
 void StageTextureImportMetadata(const AssetRegistry& registry, const AssetManifestEntry& entry,
-                                TextureCookUsage materialUsage, AssetDatabase::AssetRecord& record);
+                                const PackagedTextureBinding& binding, AssetDatabase::AssetRecord& record);
 
 struct TexturePackageCookStats
 {

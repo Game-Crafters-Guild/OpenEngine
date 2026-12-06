@@ -17,27 +17,22 @@ bool GrassWindVolumeExtractor::HasChangedSince(ECS::World& world) const
     // structural version covers them because column stamps cannot.
     if (world.GetStructuralChangeVersion() != m_StructuralVersion)
         return true;
-    bool changed = false;
-    auto query = world.Query<ECS::Read<Components::WindVolume>,
-                             ECS::Read<Components::WorldTransform>>();
-    query.Changed<Components::WindVolume, Components::WorldTransform>(m_Gate);
-    query.Each([&](const Components::WindVolume&, const Components::WorldTransform&)
-    {
-        changed = true;
-    });
-    return changed;
+    return world.Query<ECS::Read<Components::WindVolume>, ECS::Read<Components::WorldTransform>>()
+        .ColumnChangedSince<Components::WindVolume, Components::WorldTransform>(m_Gate);
 }
 
-const std::vector<Rendering::WindVolumeGPU>& GrassWindVolumeExtractor::Extract(ECS::World& world)
+const std::vector<Rendering::WindVolumeGPU>& GrassWindVolumeExtractor::Extract(
+    ECS::World& world, const Mathematics::WorldPosition& bladeFrameOrigin)
 {
     // Entry-sample the gate before iterating (ChangeGate contract): a writer
     // that stamps during this tick is seen on the next run, never skipped.
     const uint64 entryVersion = world.GetGlobalSystemVersion();
     const std::size_t structuralVersion = world.GetStructuralChangeVersion();
-    if (!HasChangedSince(world))
+    if (bladeFrameOrigin == m_BladeFrameOrigin && !HasChangedSince(world))
         return m_Volumes;
 
-    Engine::Renderer::WindVolumeResolver::ExtractGPU(world, m_Volumes);
+    Engine::Renderer::WindVolumeResolver::ExtractGPU(world, bladeFrameOrigin, m_Volumes);
+    m_BladeFrameOrigin = bladeFrameOrigin;
     m_Gate.LastRunVersion = entryVersion;
     m_StructuralVersion = structuralVersion;
     m_Primed = true;

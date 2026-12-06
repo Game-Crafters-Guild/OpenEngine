@@ -3,14 +3,13 @@
 #include "AssetCore/Asset.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
-#include "Assets/AssetDecodeInputFiles.h"
+#include "Assets/AssetLoadStep.h"
 #include "JobSystem/TaskHandle.h"
 #include "Types/ByteBuffer.h"
 #include "Types/Types.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -114,20 +113,9 @@ SharedPtr<Asset> DecodeAssetPayload(AssetManager& assetManager, const GUID& asse
                                     const AssetMetadata& metadata, ByteBuffer data,
                                     const std::shared_ptr<std::atomic<bool>>& cancelRequested = {});
 
-/**
- * @brief The AssetIOService::ReadRequest::ResolveDecodeInputs of a load or reload of `metadata`:
- * the files its parser names for the read bytes, with the plan that names them
- * (AssetParser::ResolveDecodeInputs).
- */
-Function<AssetDecodeInputs(std::span<const uint8>)> MakeDecodeInputResolver(AssetManager& assetManager,
-                                                                          const AssetMetadata& metadata);
-
-/**
- * @brief The AssetIOService::ReadRequest::ResolveDecodeInputsWithoutBytes of a load or reload of `metadata`
- * (AssetParser::ResolveDecodeInputsWithoutBytes).
- */
-Function<AssetDecodeInputs()> MakeDecodeInputWithoutBytesResolver(AssetManager& assetManager,
-                                                                  const AssetMetadata& metadata);
+/// AssetIOService::ReadRequest::NextLoadStep of a load or reload of `metadata`: its parser's
+/// AssetParser::NextLoadStep with the asset registry; null when no parser takes the path.
+Function<AssetLoadStep(AssetLoadState&)> MakeLoadStep(AssetManager& assetManager, const AssetMetadata& metadata);
 
 /**
  * @brief Asset task performance monitor for optimization and debugging

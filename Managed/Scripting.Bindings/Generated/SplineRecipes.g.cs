@@ -24,7 +24,7 @@ namespace GameEngine.Scripting
     /// <summary>
     /// A recipe entity and its build state.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 8)]
+    [StructLayout(LayoutKind.Explicit, Size = 12)]
     public struct RecipeStatus
     {
         /// <summary>
@@ -35,8 +35,8 @@ namespace GameEngine.Scripting
         }
 
         [FieldOffset(0)]
-        public Entity Recipe = Entity.None;
-        [FieldOffset(4)]
+        public Entity Recipe;
+        [FieldOffset(8)]
         public BuildState State;
     }
 
@@ -45,11 +45,11 @@ namespace GameEngine.Scripting
     /// </summary>
     public static unsafe partial class SplineRecipes
     {
-        private static readonly BindingTable s_Table = BindingTable.Acquire("SplineRecipes", 0xE32C85C1A9C247D5UL, 4);
+        private static readonly BindingTable s_Table = BindingTable.Acquire("SplineRecipes", 0xC5CCDFBDAC0A2DDAUL, 4);
         private static readonly delegate* unmanaged[Cdecl]<RecipeStatus*, int, int*, int> s_Failures = (delegate* unmanaged[Cdecl]<RecipeStatus*, int, int*, int>)s_Table[0];
         private static readonly delegate* unmanaged[Cdecl]<byte*, int> s_IsSceneSettled = (delegate* unmanaged[Cdecl]<byte*, int>)s_Table[1];
-        private static readonly delegate* unmanaged[Cdecl]<uint, byte*, int, int*, int> s_ReasonOf = (delegate* unmanaged[Cdecl]<uint, byte*, int, int*, int>)s_Table[2];
-        private static readonly delegate* unmanaged[Cdecl]<uint, RecipeStatus*, int> s_StateOf = (delegate* unmanaged[Cdecl]<uint, RecipeStatus*, int>)s_Table[3];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, byte*, int, int*, int> s_ReasonOf = (delegate* unmanaged[Cdecl]<ulong, byte*, int, int*, int>)s_Table[2];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, RecipeStatus*, int> s_StateOf = (delegate* unmanaged[Cdecl]<ulong, RecipeStatus*, int>)s_Table[3];
 
         /// <summary>
         /// Writes every Failed recipe into `failures` and returns how many there are, also when that is more than `failures` holds.
@@ -110,7 +110,7 @@ namespace GameEngine.Scripting
                         int resultLength = 0;
                         int code;
                         fixed (byte* resultPointer = resultUtf8.Bytes)
-                            code = s_ReasonOf(m_Entity.Id, resultPointer, resultUtf8.Bytes.Length, &resultLength);
+                            code = s_ReasonOf(m_Entity.Bits, resultPointer, resultUtf8.Bytes.Length, &resultLength);
                         if (code != 0 && code != BindingErrors.NotInitialized)
                             BindingErrors.Throw(code, "SplineRecipes.ReasonOf");
                         if (!resultUtf8.TryRead(resultLength, out string result))
@@ -131,22 +131,25 @@ namespace GameEngine.Scripting
             public RecipeStatus StateOf()
             {
                 RecipeStatus result = default;
-                int code = s_StateOf(m_Entity.Id, &result);
+                int code = s_StateOf(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "SplineRecipes.StateOf");
                 return result;
             }
         }
     }
-}
 
-namespace GameEngine
-{
-    public readonly partial struct Entity
+    /// <summary>
+    /// The SplineRecipes script API of an entity: `entity.SplineRecipes`.
+    /// </summary>
+    public static class SplineRecipesEntityExtensions
     {
-        /// <summary>
-        /// The SplineRecipes script API of this entity.
-        /// </summary>
-        public global::GameEngine.Scripting.SplineRecipes.View SplineRecipes => new global::GameEngine.Scripting.SplineRecipes.View(this);
+        extension(Entity entity)
+        {
+            /// <summary>
+            /// The SplineRecipes script API of this entity.
+            /// </summary>
+            public global::GameEngine.Scripting.SplineRecipes.View SplineRecipes => new global::GameEngine.Scripting.SplineRecipes.View(entity);
+        }
     }
 }

@@ -5,6 +5,11 @@
 #include <cstdint>
 #include <optional>
 
+namespace GameEngine::AIECS
+{
+class AiRegistry;
+}
+
 namespace GameEngine::Components
 {
 struct AiPathTrace;
@@ -29,10 +34,11 @@ namespace GameEngine::Editor
 // and chosen (option indices, null when none), score, outcome and the commands the tasks issued.
 nlohmann::json BuildAiTraceReport(const Components::AiTrace& trace, std::uint32_t maxRecords);
 
-// The get_ai_trace reply part for a state-tree agent's AiPathTrace: pathRecorded (decisions since the trace was
-// added) and pathRecords, the newest `maxRecords` records, oldest first. A record holds tick, program, result
-// (running, succeeded or failed) and states (the active state indices from the root down).
-nlohmann::json BuildAiPathTraceReport(const Components::AiPathTrace& trace, std::uint32_t maxRecords);
+// The get_ai_trace reply part for AiPathTrace: pathRecorded and pathRecords, the newest `maxRecords` records,
+// oldest first. A record holds tick, program, result, states ({index, name, file}, from the root down) and move.
+// `registry` names the states and the triggers when the tool reads.
+nlohmann::json BuildAiPathTraceReport(const Components::AiPathTrace& trace, const AIECS::AiRegistry& registry,
+                                      std::uint32_t maxRecords);
 
 // The get_ai_trace `ticks` parameter: AiTrace::kCapacity when absent, the value when it is a whole
 // number from 1 to AiTrace::kCapacity, and std::nullopt for any other value.

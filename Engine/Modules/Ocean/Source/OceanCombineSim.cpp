@@ -108,20 +108,17 @@ bool OceanCombineSim::Initialize(IDevice* device)
     return true;
 }
 
-void OceanCombineSim::BeginFrame(float cameraX, float cameraZ)
+void OceanCombineSim::BeginFrame(const OceanSnapEye& eye)
 {
-    m_Combine.SnapToCamera(cameraX, cameraZ);
+    m_Combine.SnapToCamera(eye);
 }
 
 void OceanCombineSim::SetFrameInputs(TextureHandle fftDisplacement, SamplerHandle fftSampler,
-                                     uint32 fftCascadeCount, float waveOriginOffsetX,
-                                     float waveOriginOffsetZ)
+                                     uint32 fftCascadeCount)
 {
     m_FFTDisplacement = fftDisplacement;
     m_FFTSampler = fftSampler;
     m_Params.FFTCascadeCount = fftCascadeCount;
-    m_Params.WaveOriginOffsetX = waveOriginOffsetX;
-    m_Params.WaveOriginOffsetZ = waveOriginOffsetZ;
 }
 
 void OceanCombineSim::FillParams(OceanCombineParamsGPU& out)
@@ -129,6 +126,9 @@ void OceanCombineSim::FillParams(OceanCombineParamsGPU& out)
     m_Params.Resolution = m_Resolution;
     m_Params.LodCount = m_LodCount;
     m_Params.Cascade = m_Combine.GetLayout();
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(m_Combine.GetAnchor());
+    m_Params.PatternOffsetX = OceanFFTPatternOffset(anchorOrigin.X);
+    m_Params.PatternOffsetZ = OceanFFTPatternOffset(anchorOrigin.Z);
     out = m_Params;
 }
 

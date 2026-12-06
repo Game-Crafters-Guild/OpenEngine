@@ -231,10 +231,9 @@ class CBTContentAwareSplit : public ::testing::Test
         {
             c.GateVertexEval = (f == 0u && forceFirst) ? 0u : 1u;
             const bool edit = editFirst && f == 0u;
-            c.DirtyMinU = 0.0f;
-            c.DirtyMinV = 0.0f;
-            c.DirtyMaxU = edit ? 1.0f : 0.0f;
-            c.DirtyMaxV = edit ? 1.0f : 0.0f;
+            c.TexelCells.Clear();
+            if (edit)
+                c.TexelCells.MarkAll();
             auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
             cl->Begin();
             inst.RecordUpdate(*cl, c, p, firstFrame + f);

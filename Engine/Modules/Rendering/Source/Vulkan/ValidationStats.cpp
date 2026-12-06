@@ -9,12 +9,6 @@ namespace GameEngine
 namespace Rendering
 {
 
-ValidationStatsStore& ValidationStatsStore::Get()
-{
-    static ValidationStatsStore s_Store;
-    return s_Store;
-}
-
 ValidationRecordOutcome ValidationStatsStore::Record(const ValidationMessageInfo& info)
 {
     (info.IsError ? m_ErrorTotal : m_WarningTotal).fetch_add(1, std::memory_order_relaxed);

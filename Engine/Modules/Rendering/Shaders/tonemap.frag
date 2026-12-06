@@ -3,7 +3,6 @@
 #include "Includes/tonemap_aces2.glsl"
 #include "Includes/tonemap_look.glsl"
 #include "Includes/cube_lut.glsl"
-#include "Includes/night_tint.glsl"
 
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 oColor;
@@ -17,21 +16,11 @@ layout(set = 0, binding = 0) uniform sampler2D uHDRColor;
 #define GE_EXPOSURE_HISTORY_BINDING 1
 #include "Includes/exposure_history.glsl"
 
-// The meter's reading, for the night tint's adaptation gate (bound by the engine, FullscreenShaderNode).
-#define GE_EXPOSURE_COMPENSATION_BINDING 7
-#include "Includes/exposure_compensation.glsl"
-
 // The volume's Cube LUT (set 0, bindings 3 and 4; identity textures when none is bound). At the
 // Finish stage it runs here, on the look's display-referred output before the HDR highlight
 // extension; at the Grade stage hdr_color_fx.frag samples it instead.
 layout(set = 0, binding = 3) uniform sampler3D uLut3d;
 layout(set = 0, binding = 4) uniform sampler2D uLut1d;
-
-// The night tint's inputs (Includes/night_tint.glsl): the light the star pass added (SkyStarLight,
-// luminance at the frame's pre-exposure; black when no stars are drawn) and the view's depth
-// (reverse-Z, 0 = sky).
-layout(set = 0, binding = 5) uniform sampler2D uStarLight;
-layout(set = 0, binding = 6) uniform sampler2D uDepth;
 
 layout(push_constant) uniform TonemapPC {
     float exposure;
@@ -47,10 +36,6 @@ layout(push_constant) uniform TonemapPC {
     float maxOutputNits;
     int preserveAlpha; // 0 = opaque; 1 = pass source .a; 2 = derive RGB coverage for UI
     int useAutoExposure; // 0 = use pc.exposure; 1 = read the metered exposure from uExposure
-    float nightTintStrength; // the artistic night tint's strength (PostProcessVolume::NightTintStrength), 0 = none
-    float nightTintR;        // its hue, linear Rec.709 at luminance 1
-    float nightTintG;
-    float nightTintB;
     GE_CUBE_LUT_PUSH_MEMBERS // the Cube LUT: intensity 0 = none; sampled here at the Finish stage
 } pc;
 
@@ -266,25 +251,6 @@ vec3 LuminanceHeatmap(vec3 sceneLinear)
     return mix(vec3(0.0, 0.1, 0.8), mix(vec3(0.0, 0.9, 0.2), vec3(1.0, 0.1, 0.0), smoothstep(0.45, 1.0, t)), smoothstep(0.0, 0.55, t));
 }
 
-// The artistic night tint (Includes/night_tint.glsl). Its two reads (an explicit-LOD sample and a texel
-// fetch) are legal after the per-pixel early-outs: WGSL refuses implicit-LOD sampling in non-uniform
-// flow. The depth is fetched, not filtered, so WebGPU binds the depth texture as unfilterable.
-vec3 ApplyNightTint(vec3 lin, float adaptationNits, vec2 uv, vec3 storedColor)
-{
-    const vec3 kY = vec3(0.2126, 0.7152, 0.0722);
-    vec3 tint = max(vec3(pc.nightTintR, pc.nightTintG, pc.nightTintB), vec3(0.0));
-    if (pc.nightTintStrength <= 0.0 || dot(tint, kY) <= 0.0)
-        return lin;
-    float sceneNits = GE_NightTintSceneNits(dot(storedColor, kY), GE_PreExposure());
-    // Skip the fetches where the rest of the rule already spares the pixel.
-    if (GE_NightTintAmount(pc.nightTintStrength, adaptationNits, sceneNits, 0.0) <= 0.0)
-        return lin;
-    ivec2 depthTexel = min(ivec2(uv * vec2(textureSize(uDepth, 0))), textureSize(uDepth, 0) - 1);
-    float contrast = GE_NightTintStarContrast(dot(storedColor, kY), textureLod(uStarLight, uv, 0.0).r,
-                                              texelFetch(uDepth, depthTexel, 0).r);
-    return GE_NightTintApply(lin, tint, GE_NightTintAmount(pc.nightTintStrength, adaptationNits, sceneNits, contrast));
-}
-
 void main()
 {
     vec2 uv = vec2(vUV.x, vUV.y);
@@ -305,16 +271,9 @@ void main()
     if (pc.ditherMode == 99) { oColor = vec4(1.0, 0.0, 1.0, 1.0); return; }
     if (pc.ditherMode == 98) { vec3 raw = texture(uHDRColor, uv).rgb * exposure; oColor = vec4(raw, 1.0); return; }
 
-    vec3 stored = texture(uHDRColor, uv).rgb;
-    vec3 hdr = max(stored * exposure, vec3(0.0));
+    vec3 hdr = max(texture(uHDRColor, uv).rgb * exposure, vec3(0.0));
     vec3 lin = ApplyTonemap(hdr);
     lin = ApplyCubeLutFinish(lin);
-    // The gate's adaptation: the meter's reading while Auto exposure runs (before the clamps and the
-    // curve), else what the exposure maps to mid-grey. exposure x P is the scale from absolute
-    // scene-linear to display.
-    float meteredNits = pc.useAutoExposure != 0 ? GE_MeteredNits() : -1.0;
-    float adaptationNits = GE_NightTintAdaptationNits(meteredNits, exposure * GE_PreExposure());
-    lin = ApplyNightTint(lin, adaptationNits, uv, stored);
     lin = ApplyOutputRangeTonemap(hdr, lin);
     // Default to opaque (1.0) so the main view is unchanged. Lens-flare thumbnails
     // use mode 2 because their RGB atlas is luminous data on black rather than a

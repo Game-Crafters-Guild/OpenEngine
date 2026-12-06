@@ -1,7 +1,9 @@
 #pragma once
 
+#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector4.h"
+#include "Mathematics/WorldPosition.h"
 #include "Particles/CompiledParticleStack.h"
 #include "Particles/ParticleChannels.h"
 #include "Particles/ParticleProcessor/ParticleProcessorRegistry.h"
@@ -10,7 +12,6 @@
 #include "Types/StringId.h"
 #include "Types/Types.h"
 
-#include <array>
 #include <memory>
 #include <span>
 #include <utility>
@@ -29,15 +30,16 @@ inline constexpr uint32 kMaxParticlesPerEmitter = 4096;
 /// Addresses every particle of an emitter in SendEvent.
 inline constexpr uint32 kAllParticles = 0xFFFFFFFFu;
 
-/// A contact a collision query reports, in world space.
+/// A contact a collision query reports, in world space relative to the simulation's origin.
 struct CollisionHit
 {
     Mathematics::Vector3 Position{};
     Mathematics::Vector3 Normal{0.0f, 1.0f, 0.0f};
 };
 
-/// A swept-sphere query into the world the emitter lives in. The caller owns Context; Sweep is
-/// called once per particle and collision processor per tick, so it is a plain function pointer.
+/// A swept-sphere query into the world the emitter lives in, with points relative to the simulation's
+/// origin. The caller owns Context; Sweep is called once per particle and collision processor per
+/// tick, so it is a plain function pointer.
 struct ParticleCollisionWorld
 {
     bool (*Sweep)(const void* context, const Mathematics::Vector3& from, const Mathematics::Vector3& to, float radius,
@@ -45,7 +47,7 @@ struct ParticleCollisionWorld
     const void* Context = nullptr;
 };
 
-/// A first contact of a particle this tick, in world space, for gameplay listeners.
+/// A first contact of a particle this tick, relative to the simulation's origin, for gameplay listeners.
 struct ParticleCollisionRecord
 {
     uint32 ParticleId = 0;
@@ -55,7 +57,7 @@ struct ParticleCollisionRecord
 };
 
 /// An Emit action: `Count` particles for the sub-emitter slot the rule names, carrying what the child
-/// inherits. Positions and velocities are in world space.
+/// inherits. Positions are relative to the simulation's origin; velocities are in world space.
 struct ParticleSpawnEvent
 {
     ParticleEventTrigger Trigger = ParticleEventTrigger::Birth;
@@ -74,7 +76,8 @@ struct ParticleSpawnEvent
     bool AlignToNormal = false;
 };
 
-/// A parent's spawn event queued on the child emitter for its next tick.
+/// A parent's spawn event queued on the child emitter for its next tick. Position is relative to the
+/// child's simulation origin.
 struct ParticleSpawnRequest
 {
     Mathematics::Vector3 Position{};
@@ -92,8 +95,11 @@ struct ParticleSpawnRequest
 /// What one emitter's simulation reads this frame.
 struct ParticleSimulationInput
 {
-    /// Column-major world transform of the emitter; null is the identity.
-    const float* Transform = nullptr;
+    /// The exact world position that Transform and every simulated position are relative to. When it
+    /// changes, the runtime moves its stored positions by the difference.
+    Mathematics::WorldPosition SimulationOrigin{};
+    /// World transform of the emitter, relative to SimulationOrigin; null is the identity.
+    const Mathematics::Matrix4x4* Transform = nullptr;
     uint32 Seed = 1;
     /// Live particles the world budget allows this emitter this frame.
     uint32 Budget = kMaxParticlesPerEmitter;
@@ -206,8 +212,9 @@ class ParticleRuntime
     void Configure();
     bool BeginFrame(const ParticleSimulationInput& input);
     void UpdateFrame(const ParticleSimulationInput& input);
-    void SetFrameTransform(const float* transform);
-    void SetFrameBetweenFrames(const float* current, double fraction);
+    void MoveOrigin(const ParticleSimulationInput& input);
+    void SetFrameTransform(const Mathematics::Matrix4x4& transform);
+    void SetFrameBetweenFrames(const Mathematics::Matrix4x4& current, double fraction);
     void RestartMotion(const ParticleSimulationInput& input);
     uint32 Limit(const ParticleSimulationInput& input) const;
     void TrimTo(uint32 count);
@@ -280,11 +287,13 @@ class ParticleRuntime
     float m_Interpolation = 1.0f;
     float m_LastTickSeconds = 0.0f;
     bool m_Initialized = false;
-    // The emitter's transform at the end of the previous frame, and its origin where the last tick
-    // ended: the ticks a frame runs place the emitter between the two frames' transforms, and a
-    // tick's emitted particles spread from the last tick's origin to its own.
-    std::array<float, 16> m_PreviousTransform{};
+    // The emitter's transform at the end of the previous frame, and the origin that the next tick's
+    // emitted particles spread from: the end of the last tick or of the last frame that was paused or
+    // did not emit, whichever is later. A frame's ticks place the emitter between the two frames' transforms.
+    Mathematics::Matrix4x4 m_PreviousTransform;
     Mathematics::Vector3 m_TickOrigin{};
+    // The exact world position that every stored position is relative to.
+    Mathematics::WorldPosition m_SimulationOrigin{};
     PreviewSeek m_Prewarm;
 };
 

@@ -39,16 +39,6 @@ bool IsControl(char c)
     return u < 0x20 || u == 0x7F;
 }
 
-// Characters that may start inline syntax; every other byte is text, copied in runs.
-constexpr std::array<bool, 256> MakeSyntaxTable()
-{
-    std::array<bool, 256> table{};
-    for (const char c : std::string_view("\\`*_[!]<\nh"))
-        table[static_cast<unsigned char>(c)] = true;
-    return table;
-}
-constexpr std::array<bool, 256> kStartsSyntax = MakeSyntaxTable();
-
 // One piece of a block's inline content before emphasis and links are resolved: text (a slice
 // of the parser's pool) with its look, or a run of `*` or `_` that may open or close emphasis.
 struct InlineNode
@@ -167,7 +157,7 @@ private:
     void ReadTextRun()
     {
         size_t end = m_At + 1;
-        while (end < m_Text.size() && !kStartsSyntax[static_cast<unsigned char>(m_Text[end])])
+        while (end < m_Text.size() && !kStartsInlineSyntax[static_cast<unsigned char>(m_Text[end])])
             ++end;
         m_Pool.append(m_Text.data() + m_At, end - m_At);
         m_At = end;

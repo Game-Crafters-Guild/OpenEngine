@@ -42,6 +42,7 @@ class DeleteEntitiesSelectionCommand final : public IEditorCommand
     }
 
     const char* GetName() const override { return m_Name.c_str(); }
+    std::string GetTitle() const override { return m_Delete ? m_Delete->GetTitle() : m_Name; }
     const char* GetTypeName() const override { return "DeleteEntitiesCommand"; }
 
     void Do() override { Redo(); }

@@ -118,6 +118,7 @@ StagingView StagingViewPool::Acquire(const StagingViewDesc& desc)
         entry.View = views.AllocateView(entry.DebugName.c_str(), entry.Camera, Rendering::ViewPurpose::EditorPreview,
                                         Rendering::ViewParticipation::OnDemand);
         views.SetViewCullingStrategy(entry.View, std::make_shared<Rendering::NoneCullingStrategy>());
+        views.SetViewSchedulesOwnScatter(entry.View);
     }
     views.SetViewWorldId(entry.View, entry.World->GetWorldId());
     WriteCameraData(entry);

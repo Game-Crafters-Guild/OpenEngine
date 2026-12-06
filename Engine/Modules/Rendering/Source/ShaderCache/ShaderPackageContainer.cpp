@@ -1,8 +1,11 @@
 #include "Rendering/ShaderCache/ShaderPackageContainer.h"
+#include "ShaderCacheArchivePrivate.h"
+
+#include "Types/FlatSet.h"
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_set>
+#include <string_view>
 #include <utility>
 
 namespace GameEngine::Rendering
@@ -80,7 +83,7 @@ bool WriteShaderPackageContainer(std::span<const ShaderPackageChunkSource> chunk
                                  std::string* outError)
 {
     std::vector<ChunkRecord> records(chunks.size());
-    std::unordered_set<std::string_view> names;
+    FlatSet<std::string_view> names;
     uint64_t payloadOffset = kHeaderSize + chunks.size() * sizeof(ChunkRecord);
     for (size_t i = 0; i < chunks.size(); ++i)
     {
@@ -91,7 +94,7 @@ bool WriteShaderPackageContainer(std::span<const ShaderPackageChunkSource> chunk
                                       std::to_string(kShaderPackageChunkNameMax) + " characters");
         if (!TypeForName(chunk.Name, type))
             return Fail(outError, "shaderpkg chunk name '" + chunk.Name + "' is not a known chunk kind");
-        if (!names.insert(chunk.Name).second)
+        if (!names.Insert(chunk.Name))
             return Fail(outError, "shaderpkg chunk '" + chunk.Name + "' appears twice");
 
         ChunkRecord& record = records[i];
@@ -177,6 +180,42 @@ ShaderPackageReadResult ReadShaderPackageContainer(std::span<const uint8_t> byte
         view.Bytes = bytes.subspan(static_cast<size_t>(record.Offset), static_cast<size_t>(record.Size));
     }
     return ShaderPackageReadResult::Read;
+}
+
+bool SplitShaderPackageAtStages(std::span<const uint8_t> bytes,
+                                std::vector<ByteRun>& out,
+                                std::string* outError)
+{
+    out.clear();
+    std::vector<ShaderPackageChunkView> chunks;
+    if (ReadShaderPackageContainer(bytes, chunks, outError) != ShaderPackageReadResult::Read)
+        return false;
+    // File order; an empty chunk sorts before the chunk that starts at its offset.
+    std::sort(chunks.begin(), chunks.end(), [](const ShaderPackageChunkView& a, const ShaderPackageChunkView& b) {
+        return std::pair(a.Bytes.data(), a.Bytes.size()) < std::pair(b.Bytes.data(), b.Bytes.size());
+    });
+
+    uint64_t runStart = 0;
+    uint64_t end = kHeaderSize + chunks.size() * sizeof(ChunkRecord);
+    for (const ShaderPackageChunkView& chunk : chunks)
+    {
+        const auto offset = static_cast<uint64_t>(chunk.Bytes.data() - bytes.data());
+        if (offset != end)
+            return Fail(outError, "shaderpkg has bytes that no chunk holds before chunk '" + chunk.Name + "'");
+        end += chunk.Bytes.size();
+        const bool stage = chunk.Name.ends_with(kShaderPackageSpirvSuffix) || chunk.Name.ends_with(kShaderPackageWgslSuffix);
+        if (!stage || chunk.Bytes.empty())
+            continue;
+        if (offset > runStart)
+            out.push_back({runStart, offset - runStart});
+        out.push_back({offset, chunk.Bytes.size()});
+        runStart = end;
+    }
+    if (end != bytes.size())
+        return Fail(outError, "shaderpkg has bytes that no chunk holds after its last chunk");
+    if (end > runStart)
+        out.push_back({runStart, end - runStart});
+    return true;
 }
 
 } // namespace GameEngine::Rendering

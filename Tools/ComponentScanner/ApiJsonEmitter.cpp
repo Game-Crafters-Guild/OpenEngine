@@ -1,5 +1,6 @@
 #include "ApiJsonEmitter.h"
 
+#include "ApiKindResolver.h"
 #include "JsonWriter.h"
 
 #include "Types/Fnv1a.h"
@@ -183,9 +184,13 @@ void WriteRecord(JsonWriter& w, const ApiModule& module, const ApiRecord& record
     w.EndObject();
 }
 
+// The kind, and the size of an entity: a binding built for another width of the engine's handle gets another hash, and
+// the binding table refuses it.
 std::string TypeKey(const ApiType& type)
 {
     std::string key(ApiKindName(type.Kind));
+    if (type.Kind == ApiKind::Entity)
+        key += "[" + std::to_string(ApiKindResolver::SizeOf(ApiKind::Entity)) + "]";
     if (!type.TypeId.empty())
         key += "(" + type.TypeId + ")";
     if (!type.Element.empty())

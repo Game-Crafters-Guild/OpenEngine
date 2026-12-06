@@ -3,19 +3,23 @@
 #include "FieldKind.h"
 #include "ReflectedModel.h"
 
-#include <map>
+#include "Types/FlatMap.h"
+
+#include <optional>
 #include <string>
 
 namespace GameEngine::ComponentScanner
 {
 
 // The field's kind; for an enum field with a scanned enumerator table, that enum; and the
-// type name the resolution ended on (aliases followed, namespace dropped).
+// type name the resolution ended on (aliases followed, namespace dropped). ElementCount is set
+// for a type that reflects as several elements of a scalar kind (Matrix3x3: 9 floats).
 struct ResolvedKind
 {
     FieldKind Kind = FieldKind::Unknown;
     const EnumDecl* Enum = nullptr;
     std::string TypeName;
+    std::optional<int> ElementCount;
 };
 
 // Resolves a reflected field's C++ type text to the FieldKind its registration gets from
@@ -29,11 +33,12 @@ struct ResolvedKind
 //                    the engine's scalar aliases (Types/Types.h, Types/StringId.h)
 //   - arrays      -> the element's kind; a plain char array is String
 //   - composites  -> the types that carry a FieldTypeTraits specialization (ColorLinear,
-//                    EntityHandle, the Mathematics vectors and quaternion, AssetRef)
+//                    EntityHandle, the Mathematics vectors and quaternion, WorldPosition,
+//                    AssetRef); a Matrix3x3 is 9 Floats (ElementCount)
 //   - otherwise   -> Unknown
 namespace FieldKindResolver
 {
-ResolvedKind Resolve(const ReflectedField& field, const std::map<std::string, std::string>& aliases,
+ResolvedKind Resolve(const ReflectedField& field, const FlatMap<std::string, std::string>& aliases,
                      const EnumTable& enums);
 }
 

@@ -130,8 +130,8 @@ PolyhavenPlaceholderFactory::PlaceholderResult PolyhavenPlaceholderFactory::Crea
     AssetManager* assets,
     const std::string& slug,
     const std::string& assetType,
-    const Mathematics::Vector3& worldPos,
-    const Mathematics::Vector3& cameraPos,
+    const Mathematics::WorldPosition& worldPos,
+    const Mathematics::WorldPosition& cameraPos,
     const std::filesystem::path& thumbnailPath,
     ECS::EntityHandle parent,
     bool addPlaceholderComponent)
@@ -167,8 +167,9 @@ PolyhavenPlaceholderFactory::PlaceholderResult PolyhavenPlaceholderFactory::Crea
     // Transform at drop position, oriented toward camera
     Components::Transform xf{};
     xf.SetIdentity();
-    xf.Position = Mathematics::WorldPosition::FromVector3(worldPos);
-    OrientBillboard(xf, worldPos, cameraPos, scaleX, scaleY);
+    xf.Position = worldPos;
+    // The billboard faces the camera by the camera's offset from it, so the drop point stays exact.
+    OrientBillboard(xf, Mathematics::Vector3{}, cameraPos - worldPos, scaleX, scaleY);
     world.AddComponentImmediate(e, xf);
 
     // Billboard plane mesh with thumbnail material (dedicated mesh GUID,

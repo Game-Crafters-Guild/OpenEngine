@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/ObstacleAvoidance.h"
+#include "Pathfinding/PathBuffer.h"
 
 #include <DetourNavMesh.h>
 #include <DetourNavMeshQuery.h>
@@ -73,11 +74,11 @@ Triangles TileInput(const NavMeshSettings& settings, const NavMeshChart& chart, 
     {
         for (int32 x = x0; x <= x1; ++x)
         {
-            const float32 world[3] = {offset + static_cast<float32>(x), HillHeight(static_cast<float32>(x), static_cast<float32>(z)),
-                                      offset + static_cast<float32>(z)};
-            float32 local[3];
-            chart.ToChart(world[0], world[1], world[2], local);
-            out.Vertices.insert(out.Vertices.end(), local, local + 3);
+            const Mathematics::Vector3 world(offset + static_cast<float32>(x),
+                                             HillHeight(static_cast<float32>(x), static_cast<float32>(z)),
+                                             offset + static_cast<float32>(z));
+            const Mathematics::Vector3 local = chart.ToChart(Mathematics::WorldPosition::FromVector3(world));
+            out.Vertices.insert(out.Vertices.end(), local.v, local.v + 3);
         }
     }
     for (int32 z = 0; z + 1 <= z1 - z0; ++z)
@@ -133,29 +134,52 @@ float64 CrowdDistance(float32 offset, DetourNavMap& map)
     params.Height = 1.8f;
     params.MaxSpeed = kCrowdSpeed;
     params.MaxAcceleration = 1000.0f;
-    const CrowdAgentHandle agent = crowd.AddAgent(offset + 8.0f, HillHeight(8.0f, 8.0f), offset + 8.0f, params);
+    const CrowdAgentHandle agent = crowd.AddAgent({offset + 8.0f, HillHeight(8.0f, 8.0f), offset + 8.0f}, params);
     EXPECT_NE(agent, kInvalidCrowdAgent);
-    crowd.SetAgentTarget(agent, offset + 248.0f, HillHeight(248.0f, 248.0f), offset + 248.0f);
+    crowd.SetAgentTarget(agent, {offset + 248.0f, HillHeight(248.0f, 248.0f), offset + 248.0f});
     // The path request is served inside the first updates; the walk is timed from the first step
     // the agent moves.
-    float32 startX = 0.0f, startY = 0.0f, startZ = 0.0f;
-    crowd.GetAgentPosition(agent, startX, startY, startZ);
+    Mathematics::WorldPosition start;
+    start = crowd.GetAgentPosition(agent);
     int32 steps = 0;
     for (int32 i = 0; i < 100 && steps == 0; ++i)
     {
         crowd.Update(kCrowdStep);
-        float32 vx = 0.0f, vy = 0.0f, vz = 0.0f;
-        crowd.GetAgentVelocity(agent, vx, vy, vz);
-        if (vx * vx + vz * vz > 0.0f)
+        const Mathematics::Vector3 velocity = crowd.GetAgentVelocity(agent);
+        if (velocity.x * velocity.x + velocity.z * velocity.z > 0.0f)
             steps = 1;
     }
     for (; steps < kCrowdSteps; ++steps)
         crowd.Update(kCrowdStep);
-    float32 endX = 0.0f, endY = 0.0f, endZ = 0.0f;
-    crowd.GetAgentPosition(agent, endX, endY, endZ);
-    const float64 dx = static_cast<float64>(endX) - startX;
-    const float64 dz = static_cast<float64>(endZ) - startZ;
+    Mathematics::WorldPosition end;
+    end = crowd.GetAgentPosition(agent);
+    const float64 dx = static_cast<float64>(end.X) - start.X;
+    const float64 dz = static_cast<float64>(end.Z) - start.Z;
     return std::sqrt(dx * dx + dz * dz);
+}
+
+// The path ends sit off the 0.5 m cell grid, so the first and last corners keep a fraction that a
+// 32-bit world value 300 km out cannot hold: two adjacent values there are 31.25 mm apart.
+constexpr float32 kFarPathOffset = 300000.0f;
+constexpr float32 kPathStart = 8.3f;
+constexpr float32 kPathEnd = 247.7f;
+constexpr float64 kCornerTolerance = 0.001;
+
+// The corners of the path across the patch built at `offset`, from (kPathStart, kPathStart) to
+// (kPathEnd, kPathEnd), as exact offsets from the patch's corner.
+std::vector<Mathematics::Vector3F64> PathCornerOffsets(float32 offset, const DetourNavMap& map)
+{
+    const Mathematics::WorldPosition patchCorner{offset, 0.0, offset};
+    PathRequest request;
+    request.Start = patchCorner + Mathematics::Vector3(kPathStart, HillHeight(kPathStart, kPathStart), kPathStart);
+    request.End = patchCorner + Mathematics::Vector3(kPathEnd, HillHeight(kPathEnd, kPathEnd), kPathEnd);
+    PathBuffer pathBuffer;
+    PathHandle path;
+    EXPECT_EQ(map.FindPath(request, pathBuffer, path), PathStatus::Complete);
+    std::vector<Mathematics::Vector3F64> corners;
+    for (uint32 i = 0; i < pathBuffer.GetPointCount(path); ++i)
+        corners.push_back(pathBuffer.GetPoint(path, i).ExactOffsetFrom(patchCorner));
+    return corners;
 }
 
 } // namespace
@@ -184,6 +208,49 @@ TEST(DetourNavMapChartTests, FarChartBuildsTheSameTilesAndTheCrowdWalksTheSameDi
     EXPECT_NEAR(farDistance, nearDistance, 0.03);
 }
 
+// FindPath returns each corner as an exact world position, so a path across a patch 300 km out
+// has the corners of the same path at the origin, moved by the patch's offset.
+TEST(DetourNavMapChartTests, FarChartPathHasTheCornersOfThePathAtTheOrigin)
+{
+    DetourNavMap nearMap;
+    DetourNavMap farMap;
+    BuildPatch(0.0f, nearMap);
+    BuildPatch(kFarPathOffset, farMap);
+
+    const std::vector<Mathematics::Vector3F64> nearCorners = PathCornerOffsets(0.0f, nearMap);
+    const std::vector<Mathematics::Vector3F64> farCorners = PathCornerOffsets(kFarPathOffset, farMap);
+    ASSERT_GE(nearCorners.size(), 2u);
+    ASSERT_EQ(farCorners.size(), nearCorners.size());
+    for (size_t i = 0; i < nearCorners.size(); ++i)
+    {
+        EXPECT_NEAR(farCorners[i].X, nearCorners[i].X, kCornerTolerance) << "corner " << i;
+        EXPECT_NEAR(farCorners[i].Y, nearCorners[i].Y, kCornerTolerance) << "corner " << i;
+        EXPECT_NEAR(farCorners[i].Z, nearCorners[i].Z, kCornerTolerance) << "corner " << i;
+    }
+}
+
+// 300 km out, two adjacent 32-bit values are 31.25 mm apart. ToChart subtracts the origin in double
+// and rounds once, and ToWorld adds the local in double, so a point keeps its fraction through both.
+TEST(DetourNavMapChartTests, ChartConversionsKeepTheFractionOfAPoint300KilometersOut)
+{
+    NavMeshChart chart;
+    chart.Origin = Mathematics::WorldPosition{300000.0, 12.0, -300000.0};
+    const Mathematics::WorldPosition point{300123.4567, 15.25, -299876.54321};
+
+    const Mathematics::Vector3 local = chart.ToChart(point);
+    EXPECT_EQ(local.x, static_cast<float32>(point.X - chart.Origin.X));
+    EXPECT_EQ(local.y, 3.25f);
+    EXPECT_EQ(local.z, static_cast<float32>(point.Z - chart.Origin.Z));
+
+    const Mathematics::WorldPosition world = chart.ToWorld(local);
+    EXPECT_EQ(world.X, chart.Origin.X + local.x);
+    EXPECT_EQ(world.Y, chart.Origin.Y + local.y);
+    EXPECT_EQ(world.Z, chart.Origin.Z + local.z);
+    const Mathematics::Vector3F64 error = world.ExactOffsetFrom(point);
+    EXPECT_LT(std::abs(error.X), 1.0e-5);
+    EXPECT_LT(std::abs(error.Z), 1.0e-5);
+}
+
 TEST(DetourNavMapChartTests, BuildTileTakesANegativeTileCoordinate)
 {
     const NavMeshSettings settings = PatchSettings();
@@ -204,8 +271,8 @@ TEST(DetourNavMapChartTests, BuildTileTakesANegativeTileCoordinate)
     ASSERT_TRUE(map.Initialize(settings, chart));
     ASSERT_TRUE(map.AddTile(tile));
     EXPECT_EQ(map.GetTileCount(), 1u);
-    EXPECT_TRUE(map.IsPointNavigable(-16.0f, 0.0f, -48.0f, 0.5f));
-    EXPECT_FALSE(map.IsPointNavigable(16.0f, 0.0f, 48.0f, 0.5f));
+    EXPECT_TRUE(map.IsPointNavigable({-16.0f, 0.0f, -48.0f}, 0.5f));
+    EXPECT_FALSE(map.IsPointNavigable({16.0f, 0.0f, 48.0f}, 0.5f));
     EXPECT_TRUE(map.RemoveTile(key));
     EXPECT_EQ(map.GetTileCount(), 0u);
 }
@@ -230,11 +297,11 @@ TEST(DetourNavMapChartTests, AReferenceHeldAcrossTheSaltWrapIsRefused)
     const auto* navMesh = static_cast<const dtNavMesh*>(map.GetDetourNavMesh());
     const auto* query = static_cast<const dtNavMeshQuery*>(map.GetDetourNavMeshQuery());
     dtQueryFilter filter;
-    const float32 centre[3] = {48.0f, HillHeight(48.0f, 48.0f), 48.0f};
-    const float32 extent[3] = {2.0f, 4.0f, 2.0f};
+    const Mathematics::Vector3 centre(48.0f, HillHeight(48.0f, 48.0f), 48.0f);
+    const Mathematics::Vector3 extent(2.0f, 4.0f, 2.0f);
     dtPolyRef held = 0;
-    float32 nearest[3];
-    ASSERT_TRUE(dtStatusSucceed(query->findNearestPoly(centre, extent, &filter, &held, nearest)));
+    Mathematics::Vector3 nearest;
+    ASSERT_TRUE(dtStatusSucceed(query->findNearestPoly(centre.v, extent.v, &filter, &held, nearest.v)));
     ASSERT_NE(held, 0u);
 
     for (int32 swap = 1; swap <= 1100; ++swap)
@@ -246,4 +313,40 @@ TEST(DetourNavMapChartTests, AReferenceHeldAcrossTheSaltWrapIsRefused)
         ASSERT_TRUE(dtStatusFailed(navMesh->getTileAndPolyByRef(held, &heldTile, &heldPoly))) << "swap " << swap;
     }
     EXPECT_EQ(map.GetTileCount(), 1u);
+}
+
+// Chart conversions add and subtract the chart origin in double on all three axes, so a point
+// round-trips between chart-local floats and world coordinates even past fp32 precision.
+TEST(DetourNavMapChartTests, ToWorldAndToChartRoundTripAtFarOriginOnAllAxes)
+{
+    NavMeshChart chart;
+    chart.Origin = Mathematics::WorldPosition{100000.0, -250000.5, 420000.0};
+
+    const Mathematics::Vector3 localPoint(12.00390625f, -3.00390625f, 45.00390625f);
+    const Mathematics::WorldPosition worldPoint = chart.ToWorld(localPoint);
+    EXPECT_DOUBLE_EQ(worldPoint.X, chart.Origin.X + static_cast<float64>(localPoint.x));
+    EXPECT_DOUBLE_EQ(worldPoint.Y, chart.Origin.Y + static_cast<float64>(localPoint.y));
+    EXPECT_DOUBLE_EQ(worldPoint.Z, chart.Origin.Z + static_cast<float64>(localPoint.z));
+
+    Mathematics::Vector3 roundTripLocal;
+    roundTripLocal = chart.ToChart(worldPoint);
+    EXPECT_FLOAT_EQ(roundTripLocal.x, localPoint.x);
+    EXPECT_FLOAT_EQ(roundTripLocal.y, localPoint.y);
+    EXPECT_FLOAT_EQ(roundTripLocal.z, localPoint.z);
+
+    const Mathematics::WorldPosition farWorldPoint{
+        chart.Origin.X - 18.00390625,
+        chart.Origin.Y + 7.00390625,
+        chart.Origin.Z - 63.00390625};
+    Mathematics::Vector3 chartLocal;
+    chartLocal = chart.ToChart(farWorldPoint);
+    EXPECT_FLOAT_EQ(chartLocal.x, -18.00390625f);
+    EXPECT_FLOAT_EQ(chartLocal.y, 7.00390625f);
+    EXPECT_FLOAT_EQ(chartLocal.z, -63.00390625f);
+
+    const Mathematics::WorldPosition roundTripWorld = chart.ToWorld(chartLocal);
+    EXPECT_DOUBLE_EQ(roundTripWorld.X, farWorldPoint.X);
+    EXPECT_DOUBLE_EQ(roundTripWorld.Y, farWorldPoint.Y);
+    EXPECT_DOUBLE_EQ(roundTripWorld.Z, farWorldPoint.Z);
+    EXPECT_EQ(roundTripWorld, farWorldPoint);
 }

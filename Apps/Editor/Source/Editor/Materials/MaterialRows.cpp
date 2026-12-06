@@ -351,7 +351,7 @@ bool IsSlider01Property(const std::string& name)
 std::string TextureSlotLabel(const std::string& slot)
 {
     std::string s = slot;
-    if (s.size() > 3 && s.compare(s.size() - 3, 3, "Map") == 0)
+    if (s.size() > 3 && s.ends_with("Map"))
         s.erase(s.size() - 3);
     return Rendering::MaterialPropertyBinding::PropertyKeyLabel(s);
 }

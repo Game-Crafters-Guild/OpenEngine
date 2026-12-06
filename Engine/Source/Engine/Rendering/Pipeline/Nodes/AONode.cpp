@@ -60,9 +60,8 @@ constexpr char kPoolPrefix[] = "Pipeline.GTAO.View";
 
 bool CameraContinuous(const CameraData& previous, const CameraData& current, float radius)
 {
-    const Mathematics::Vector3 delta(current.cameraPos.x - previous.cameraPos.x,
-                                     current.cameraPos.y - previous.cameraPos.y,
-                                     current.cameraPos.z - previous.cameraPos.z);
+    // The exact move of the eye, rounded once. cameraPos steps by 0.5 m at an Earth radius.
+    const Mathematics::Vector3 delta = current.Eye - previous.Eye;
     const float distanceSquared = delta.LengthSquared();
     const float maxTranslation = std::max(2.0f * radius, 1.0f);
     if (distanceSquared > maxTranslation * maxTranslation)
@@ -131,12 +130,8 @@ void AONode::DeclareForView(ViewDeclare& d)
     if (!m_Sampler.IsValid())
         return;
     for (size_t i = 0; i < StageCount; ++i)
-    {
-        if ((i == Temporal && !m_Temporal) || (i == Upsample && quality.ResolutionDivisor == 1))
-            continue;
-        if (!m_Shaders[i].Pipeline.IsValid())
+        if (DispatchesStage(i, quality) && !m_Shaders[i].Pipeline.IsValid())
             return;
-    }
     const auto settings = d.Services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId);
     const uint32_t viewId = static_cast<uint32_t>(d.View.id);
     ViewState& view = ViewStateFor(viewId);
@@ -146,7 +141,8 @@ void AONode::DeclareForView(ViewDeclare& d)
         return;
     }
     // The occluders' depth: grass heads neither occlude GTAO nor receive it (DepthResolveNode).
-    const auto depth = d.ViewOccluderDepthResolved;
+    const auto depth = d.ViewOccluderDepthResolved.IsValid() ? d.ViewOccluderDepthResolved
+                                                             : d.ResolveTexture(Names::View::DepthResolved);
     if (!depth.IsValid())
         return;
     const auto& dd = d.Frame.Graph().ResourceDesc(depth.Id);
@@ -247,11 +243,7 @@ void AONode::DeclareForView(ViewDeclare& d)
                 const auto& shader = m_Shaders[stage];
                 auto pipe = ctx.GetOrCreatePipelineVariant(shader.Pipeline);
                 if (!pipe.IsValid() || !shader.Meta) return;
-                DescriptorSetDesc setDesc{};
-                setDesc.layout = shader.Layout;
-                setDesc.transient = true;
-                setDesc.debugName = "GTAO.Set0";
-                auto ds = dev->CreateDescriptorSet(setDesc);
+                auto ds = dev->CreateDescriptorSet(shader.Set0);
                 if (!ds.IsValid()) return;
                 NamedDescriptorWriter wd(dev, ds, *shader.Meta, 0);
                 if (wd.Has("ViewParams")) wd.AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset, viewParams.Size);
@@ -324,9 +316,36 @@ void AONode::DeclareForView(ViewDeclare& d)
         d.Frame.MarkPersistentTextureInitialized(surfaceWrite);
     }
     const auto filtered = m_Temporal ? historyWrite : denoised;
-    if (quality.ResolutionDivisor == 2)
+    const bool upsample = DispatchesStage(Upsample, quality);
+    if (upsample)
         addPass(Upsample, "GTAOUpsample", {{"uAOIn", filtered, Access::Sampled}, {"uDepth", depth, Access::Sampled}, {"uGuide", guide, Access::Sampled}, {"uAOOut", spatial, Access::StorageWrite}}, w, h);
-    d.PublishTexture(m_OutputKey, quality.ResolutionDivisor == 2 ? spatial : filtered);
+    d.PublishTexture(m_OutputKey, upsample ? spatial : filtered);
+}
+
+bool AONode::DispatchesStage(size_t stage, const GtaoQualitySettings& quality) const
+{
+    return (stage != Temporal || m_Temporal) && (stage != Upsample || quality.ResolutionDivisor != 1);
+}
+
+void AONode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
+{
+    // The gates of DeclareForView: a loaded shader for each stage it dispatches, the view's AO settings and
+    // no letterbox.
+    IDevice* device = ahead.Services.GetDevice();
+    if (!device)
+        return;
+    LoadShaders(device);
+    if (!m_Sampler.IsValid() ||
+        !ahead.Services.GetEffectivePostProcessSettings(ahead.View.id, ahead.View.worldId).IsAOActive() ||
+        ahead.Services.Views().GetViewLetterbox(ahead.View.id).active)
+        return;
+    const auto quality = GetGtaoQualitySettings(m_Quality);
+    for (size_t i = 0; i < StageCount; ++i)
+        if (DispatchesStage(i, quality) && !m_Shaders[i].Pipeline.IsValid())
+            return;
+    for (size_t i = 0; i < StageCount; ++i)
+        if (DispatchesStage(i, quality))
+            device->RequestComputePipeline(m_Shaders[i].Pipeline);
 }
 
 void AONode::LoadShaders(IDevice* device)
@@ -365,7 +384,7 @@ void AONode::LoadShaders(IDevice* device)
         cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(it->second));
         cd.DebugName = paths[i];
         auto patchLayout = [&](uint32_t set, DescriptorSetLayoutDesc& layout)
-        { if (set == 0) shader.Layout = layout; };
+        { if (set == 0) shader.Set0.layout = layout; };
         if (!MaterialHelper::ApplyShaderMetaToComputeDesc(*device, *shader.Meta, cd, MaterialBuilder::MergeMode::Auto,
                                                           {true, 128}, patchLayout, &err))
         {

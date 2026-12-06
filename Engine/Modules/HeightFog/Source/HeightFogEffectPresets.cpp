@@ -1,78 +1,27 @@
 #include "Components/Rendering/PostProcessEffects/HeightFogEffectPresets.h"
 
+#include "Components/Rendering/SkyDayKeys.h"
 #include "Mathematics/Interpolation.h"
-
-#include <algorithm>
-#include <cmath>
 
 namespace GameEngine::Components {
 namespace {
 
-float LerpFloat(float a, float b, float t)
-{
-    return a + (b - a) * t;
-}
+constexpr SkyScalarDayKeys kDefaultDayKeyTimes{0.0f, 6.0f, 12.0f, 18.0f};
 
 void LerpFloat3(const float* a, const float* b, float t, float* out)
 {
-    out[0] = LerpFloat(a[0], b[0], t);
-    out[1] = LerpFloat(a[1], b[1], t);
-    out[2] = LerpFloat(a[2], b[2], t);
+    out[0] = Math::Lerp(a[0], b[0], t);
+    out[1] = Math::Lerp(a[1], b[1], t);
+    out[2] = Math::Lerp(a[2], b[2], t);
 }
 
-float SampleDayScalar(float timeOfDayHours, const float dayKeyTimesHours[4],
-                      float midnight, float dawn, float midday, float sunset)
-{
-    constexpr float kDayHours = 24.0f;
-    constexpr float kEpsilon = 1e-4f;
-
-    float t = std::fmod(timeOfDayHours, kDayHours);
-    if (t < 0.0f)
-        t += kDayHours;
-
-    const float values[4] = {midnight, dawn, midday, sunset};
-    const float keys[4] = {
-        dayKeyTimesHours ? dayKeyTimesHours[0] : 0.0f,
-        dayKeyTimesHours ? dayKeyTimesHours[1] : 6.0f,
-        dayKeyTimesHours ? dayKeyTimesHours[2] : 12.0f,
-        dayKeyTimesHours ? dayKeyTimesHours[3] : 18.0f,
-    };
-    float keyTimes[4] = {
-        std::clamp(keys[0], 0.0f, kDayHours - kEpsilon),
-        std::clamp(keys[1], 0.0f, kDayHours - kEpsilon),
-        std::clamp(keys[2], 0.0f, kDayHours - kEpsilon),
-        std::clamp(keys[3], 0.0f, kDayHours - kEpsilon),
-    };
-    keyTimes[1] = std::max(keyTimes[1], keyTimes[0] + kEpsilon);
-    keyTimes[2] = std::max(keyTimes[2], keyTimes[1] + kEpsilon);
-    keyTimes[3] = std::max(keyTimes[3], keyTimes[2] + kEpsilon);
-    keyTimes[3] = std::min(keyTimes[3], kDayHours - kEpsilon);
-
-    for (int i = 0; i < 3; ++i)
-    {
-        const float t0 = keyTimes[i];
-        const float t1 = keyTimes[i + 1];
-        if (t >= t0 && t < t1)
-        {
-            const float u = (t - t0) / std::max(kEpsilon, t1 - t0);
-            return LerpFloat(values[i], values[i + 1], u);
-        }
-    }
-
-    const float wrapStart = keyTimes[3];
-    const float wrapEnd = keyTimes[0] + kDayHours;
-    const float wrappedT = (t < keyTimes[0]) ? (t + kDayHours) : t;
-    const float u = Math::Clamp01((wrappedT - wrapStart) / std::max(kEpsilon, wrapEnd - wrapStart));
-    return LerpFloat(values[3], values[0], u);
-}
-
-void SampleDayFloat3(float timeOfDayHours, const float dayKeyTimesHours[4],
+void SampleDayFloat3(float timeOfDayHours, const SkyScalarDayKeys& dayKeyTimesHours,
                      const float* midnight, const float* dawn, const float* midday, const float* sunset,
                      float* out)
 {
-    out[0] = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, midnight[0], dawn[0], midday[0], sunset[0]);
-    out[1] = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, midnight[1], dawn[1], midday[1], sunset[1]);
-    out[2] = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, midnight[2], dawn[2], midday[2], sunset[2]);
+    out[0] = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, midnight[0], dawn[0], midday[0], sunset[0]);
+    out[1] = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, midnight[1], dawn[1], midday[1], sunset[1]);
+    out[2] = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, midnight[2], dawn[2], midday[2], sunset[2]);
 }
 
 } // namespace
@@ -337,49 +286,48 @@ void ApplyHeightFogPreset(HeightFogEffect& effect, HeightFogPreset preset)
 
 float ComputeHeightFogNightBlend(float timeOfDayHours)
 {
-    constexpr float kDefaultDayKeyTimes[4] = {0.0f, 6.0f, 12.0f, 18.0f};
-    return SampleDayScalar(timeOfDayHours, kDefaultDayKeyTimes, 1.0f, 0.25f, 0.0f, 0.30f);
+    return SampleSkyScalarKeyframeCurve(timeOfDayHours, kDefaultDayKeyTimes, 1.0f, 0.25f, 0.0f, 0.30f);
 }
 
 void LerpHeightFogEffect(const HeightFogEffect& a, const HeightFogEffect& b, float t, HeightFogEffect& out)
 {
     const float u = Math::Clamp01(t);
     out = a;
-    out.Intensity = LerpFloat(a.Intensity, b.Intensity, u);
-    out.Density = LerpFloat(a.Density, b.Density, u);
-    out.MaxOpacity = LerpFloat(a.MaxOpacity, b.MaxOpacity, u);
-    out.MinDistance = LerpFloat(a.MinDistance, b.MinDistance, u);
-    out.SmoothLength = LerpFloat(a.SmoothLength, b.SmoothLength, u);
-    out.MaxDistance = LerpFloat(a.MaxDistance, b.MaxDistance, u);
-    out.HorizonHeightOffset = LerpFloat(a.HorizonHeightOffset, b.HorizonHeightOffset, u);
-    out.HorizonHeightBlendStart = LerpFloat(a.HorizonHeightBlendStart, b.HorizonHeightBlendStart, u);
-    out.HorizonHeightBlendEnd = LerpFloat(a.HorizonHeightBlendEnd, b.HorizonHeightBlendEnd, u);
-    out.BaseHeight = LerpFloat(a.BaseHeight, b.BaseHeight, u);
-    out.TransitionLength = LerpFloat(a.TransitionLength, b.TransitionLength, u);
+    out.Intensity = Math::Lerp(a.Intensity, b.Intensity, u);
+    out.Density = Math::Lerp(a.Density, b.Density, u);
+    out.MaxOpacity = Math::Lerp(a.MaxOpacity, b.MaxOpacity, u);
+    out.MinDistance = Math::Lerp(a.MinDistance, b.MinDistance, u);
+    out.SmoothLength = Math::Lerp(a.SmoothLength, b.SmoothLength, u);
+    out.MaxDistance = Math::Lerp(a.MaxDistance, b.MaxDistance, u);
+    out.HorizonHeightOffset = Math::Lerp(a.HorizonHeightOffset, b.HorizonHeightOffset, u);
+    out.HorizonHeightBlendStart = Math::Lerp(a.HorizonHeightBlendStart, b.HorizonHeightBlendStart, u);
+    out.HorizonHeightBlendEnd = Math::Lerp(a.HorizonHeightBlendEnd, b.HorizonHeightBlendEnd, u);
+    out.BaseHeight = Math::Lerp(a.BaseHeight, b.BaseHeight, u);
+    out.TransitionLength = Math::Lerp(a.TransitionLength, b.TransitionLength, u);
     LerpFloat3(a.Emissive, b.Emissive, u, out.Emissive);
-    out.GradientStrength = LerpFloat(a.GradientStrength, b.GradientStrength, u);
+    out.GradientStrength = Math::Lerp(a.GradientStrength, b.GradientStrength, u);
     LerpFloat3(a.GradientLowColor, b.GradientLowColor, u, out.GradientLowColor);
     LerpFloat3(a.GradientHighColor, b.GradientHighColor, u, out.GradientHighColor);
     LerpFloat3(a.SunDirection, b.SunDirection, u, out.SunDirection);
     LerpFloat3(a.SunColor, b.SunColor, u, out.SunColor);
-    out.SunIntensity = LerpFloat(a.SunIntensity, b.SunIntensity, u);
-    out.SunIntensityScale = LerpFloat(a.SunIntensityScale, b.SunIntensityScale, u);
-    out.Phase = LerpFloat(a.Phase, b.Phase, u);
-    out.PhaseWeight0 = LerpFloat(a.PhaseWeight0, b.PhaseWeight0, u);
-    out.PhaseWeight1 = LerpFloat(a.PhaseWeight1, b.PhaseWeight1, u);
-    out.NoiseScale = LerpFloat(a.NoiseScale, b.NoiseScale, u);
-    out.NoiseStrength = LerpFloat(a.NoiseStrength, b.NoiseStrength, u);
+    out.SunIntensity = Math::Lerp(a.SunIntensity, b.SunIntensity, u);
+    out.SunIntensityScale = Math::Lerp(a.SunIntensityScale, b.SunIntensityScale, u);
+    out.Phase = Math::Lerp(a.Phase, b.Phase, u);
+    out.PhaseWeight0 = Math::Lerp(a.PhaseWeight0, b.PhaseWeight0, u);
+    out.PhaseWeight1 = Math::Lerp(a.PhaseWeight1, b.PhaseWeight1, u);
+    out.NoiseScale = Math::Lerp(a.NoiseScale, b.NoiseScale, u);
+    out.NoiseStrength = Math::Lerp(a.NoiseStrength, b.NoiseStrength, u);
     LerpFloat3(a.NoiseVelocity, b.NoiseVelocity, u, out.NoiseVelocity);
-    out.NoiseContrast = LerpFloat(a.NoiseContrast, b.NoiseContrast, u);
-    out.NoiseMin = LerpFloat(a.NoiseMin, b.NoiseMin, u);
-    out.NoiseMax = LerpFloat(a.NoiseMax, b.NoiseMax, u);
-    out.NoiseFadeStart = LerpFloat(a.NoiseFadeStart, b.NoiseFadeStart, u);
-    out.NoiseFadeEnd = LerpFloat(a.NoiseFadeEnd, b.NoiseFadeEnd, u);
-    out.SkyPower = LerpFloat(a.SkyPower, b.SkyPower, u);
-    out.SkyFillStart = LerpFloat(a.SkyFillStart, b.SkyFillStart, u);
-    out.SkyFillEnd = LerpFloat(a.SkyFillEnd, b.SkyFillEnd, u);
-    out.SkyHorizonOffset = LerpFloat(a.SkyHorizonOffset, b.SkyHorizonOffset, u);
-    out.SkyBottomStrength = LerpFloat(a.SkyBottomStrength, b.SkyBottomStrength, u);
+    out.NoiseContrast = Math::Lerp(a.NoiseContrast, b.NoiseContrast, u);
+    out.NoiseMin = Math::Lerp(a.NoiseMin, b.NoiseMin, u);
+    out.NoiseMax = Math::Lerp(a.NoiseMax, b.NoiseMax, u);
+    out.NoiseFadeStart = Math::Lerp(a.NoiseFadeStart, b.NoiseFadeStart, u);
+    out.NoiseFadeEnd = Math::Lerp(a.NoiseFadeEnd, b.NoiseFadeEnd, u);
+    out.SkyPower = Math::Lerp(a.SkyPower, b.SkyPower, u);
+    out.SkyFillStart = Math::Lerp(a.SkyFillStart, b.SkyFillStart, u);
+    out.SkyFillEnd = Math::Lerp(a.SkyFillEnd, b.SkyFillEnd, u);
+    out.SkyHorizonOffset = Math::Lerp(a.SkyHorizonOffset, b.SkyHorizonOffset, u);
+    out.SkyBottomStrength = Math::Lerp(a.SkyBottomStrength, b.SkyBottomStrength, u);
 
     if (u >= 0.5f)
     {
@@ -397,11 +345,10 @@ void LerpHeightFogEffect(const HeightFogEffect& a, const HeightFogEffect& b, flo
 
 void ApplyHeightFogTimeOfDay(HeightFogEffect& effect, float timeOfDayHours)
 {
-    constexpr float kDefaultDayKeyTimes[4] = {0.0f, 6.0f, 12.0f, 18.0f};
     ApplyHeightFogTimeOfDay(effect, timeOfDayHours, kDefaultDayKeyTimes);
 }
 
-void ApplyHeightFogTimeOfDay(HeightFogEffect& effect, float timeOfDayHours, const float dayKeyTimesHours[4])
+void ApplyHeightFogTimeOfDay(HeightFogEffect& effect, float timeOfDayHours, const SkyScalarDayKeys& dayKeyTimesHours)
 {
     HeightFogEffect day{};
     HeightFogEffect night{};
@@ -416,42 +363,42 @@ void ApplyHeightFogTimeOfDay(HeightFogEffect& effect, float timeOfDayHours, cons
     const HeightFogColorMode colorMode = effect.ColorMode;
     effect = day;
     effect.ColorMode = colorMode;
-    effect.Intensity = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.Intensity, dawn.Intensity, day.Intensity, sunset.Intensity);
-    effect.Density = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.Density, dawn.Density, day.Density, sunset.Density);
-    effect.MaxOpacity = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.MaxOpacity, dawn.MaxOpacity, day.MaxOpacity, sunset.MaxOpacity);
-    effect.MinDistance = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.MinDistance, dawn.MinDistance, day.MinDistance, sunset.MinDistance);
-    effect.SmoothLength = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SmoothLength, dawn.SmoothLength, day.SmoothLength, sunset.SmoothLength);
-    effect.MaxDistance = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.MaxDistance, dawn.MaxDistance, day.MaxDistance, sunset.MaxDistance);
-    effect.HorizonHeightOffset = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.HorizonHeightOffset, dawn.HorizonHeightOffset, day.HorizonHeightOffset, sunset.HorizonHeightOffset);
-    effect.HorizonHeightBlendStart = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.HorizonHeightBlendStart, dawn.HorizonHeightBlendStart, day.HorizonHeightBlendStart, sunset.HorizonHeightBlendStart);
-    effect.HorizonHeightBlendEnd = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.HorizonHeightBlendEnd, dawn.HorizonHeightBlendEnd, day.HorizonHeightBlendEnd, sunset.HorizonHeightBlendEnd);
-    effect.BaseHeight = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.BaseHeight, dawn.BaseHeight, day.BaseHeight, sunset.BaseHeight);
-    effect.TransitionLength = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.TransitionLength, dawn.TransitionLength, day.TransitionLength, sunset.TransitionLength);
+    effect.Intensity = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.Intensity, dawn.Intensity, day.Intensity, sunset.Intensity);
+    effect.Density = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.Density, dawn.Density, day.Density, sunset.Density);
+    effect.MaxOpacity = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.MaxOpacity, dawn.MaxOpacity, day.MaxOpacity, sunset.MaxOpacity);
+    effect.MinDistance = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.MinDistance, dawn.MinDistance, day.MinDistance, sunset.MinDistance);
+    effect.SmoothLength = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SmoothLength, dawn.SmoothLength, day.SmoothLength, sunset.SmoothLength);
+    effect.MaxDistance = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.MaxDistance, dawn.MaxDistance, day.MaxDistance, sunset.MaxDistance);
+    effect.HorizonHeightOffset = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.HorizonHeightOffset, dawn.HorizonHeightOffset, day.HorizonHeightOffset, sunset.HorizonHeightOffset);
+    effect.HorizonHeightBlendStart = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.HorizonHeightBlendStart, dawn.HorizonHeightBlendStart, day.HorizonHeightBlendStart, sunset.HorizonHeightBlendStart);
+    effect.HorizonHeightBlendEnd = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.HorizonHeightBlendEnd, dawn.HorizonHeightBlendEnd, day.HorizonHeightBlendEnd, sunset.HorizonHeightBlendEnd);
+    effect.BaseHeight = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.BaseHeight, dawn.BaseHeight, day.BaseHeight, sunset.BaseHeight);
+    effect.TransitionLength = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.TransitionLength, dawn.TransitionLength, day.TransitionLength, sunset.TransitionLength);
     SampleDayFloat3(timeOfDayHours, dayKeyTimesHours, night.Emissive, dawn.Emissive, day.Emissive, sunset.Emissive, effect.Emissive);
     effect.GradientMode = HeightFogGradientMode::MainLight;
-    effect.GradientStrength = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.GradientStrength, dawn.GradientStrength, day.GradientStrength, sunset.GradientStrength);
+    effect.GradientStrength = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.GradientStrength, dawn.GradientStrength, day.GradientStrength, sunset.GradientStrength);
     SampleDayFloat3(timeOfDayHours, dayKeyTimesHours, night.GradientLowColor, dawn.GradientLowColor, day.GradientLowColor, sunset.GradientLowColor, effect.GradientLowColor);
     SampleDayFloat3(timeOfDayHours, dayKeyTimesHours, night.GradientHighColor, dawn.GradientHighColor, day.GradientHighColor, sunset.GradientHighColor, effect.GradientHighColor);
     SampleDayFloat3(timeOfDayHours, dayKeyTimesHours, night.SunDirection, dawn.SunDirection, day.SunDirection, sunset.SunDirection, effect.SunDirection);
     SampleDayFloat3(timeOfDayHours, dayKeyTimesHours, night.SunColor, dawn.SunColor, day.SunColor, sunset.SunColor, effect.SunColor);
-    effect.SunIntensity = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SunIntensity, dawn.SunIntensity, day.SunIntensity, sunset.SunIntensity);
-    effect.SunIntensityScale = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SunIntensityScale, dawn.SunIntensityScale, day.SunIntensityScale, sunset.SunIntensityScale);
-    effect.Phase = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.Phase, dawn.Phase, day.Phase, sunset.Phase);
-    effect.PhaseWeight0 = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.PhaseWeight0, dawn.PhaseWeight0, day.PhaseWeight0, sunset.PhaseWeight0);
-    effect.PhaseWeight1 = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.PhaseWeight1, dawn.PhaseWeight1, day.PhaseWeight1, sunset.PhaseWeight1);
-    effect.NoiseScale = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.NoiseScale, dawn.NoiseScale, day.NoiseScale, sunset.NoiseScale);
-    effect.NoiseStrength = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.NoiseStrength, dawn.NoiseStrength, day.NoiseStrength, sunset.NoiseStrength);
+    effect.SunIntensity = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SunIntensity, dawn.SunIntensity, day.SunIntensity, sunset.SunIntensity);
+    effect.SunIntensityScale = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SunIntensityScale, dawn.SunIntensityScale, day.SunIntensityScale, sunset.SunIntensityScale);
+    effect.Phase = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.Phase, dawn.Phase, day.Phase, sunset.Phase);
+    effect.PhaseWeight0 = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.PhaseWeight0, dawn.PhaseWeight0, day.PhaseWeight0, sunset.PhaseWeight0);
+    effect.PhaseWeight1 = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.PhaseWeight1, dawn.PhaseWeight1, day.PhaseWeight1, sunset.PhaseWeight1);
+    effect.NoiseScale = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.NoiseScale, dawn.NoiseScale, day.NoiseScale, sunset.NoiseScale);
+    effect.NoiseStrength = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.NoiseStrength, dawn.NoiseStrength, day.NoiseStrength, sunset.NoiseStrength);
     SampleDayFloat3(timeOfDayHours, dayKeyTimesHours, night.NoiseVelocity, dawn.NoiseVelocity, day.NoiseVelocity, sunset.NoiseVelocity, effect.NoiseVelocity);
-    effect.NoiseContrast = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.NoiseContrast, dawn.NoiseContrast, day.NoiseContrast, sunset.NoiseContrast);
-    effect.NoiseMin = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.NoiseMin, dawn.NoiseMin, day.NoiseMin, sunset.NoiseMin);
-    effect.NoiseMax = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.NoiseMax, dawn.NoiseMax, day.NoiseMax, sunset.NoiseMax);
-    effect.NoiseFadeStart = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.NoiseFadeStart, dawn.NoiseFadeStart, day.NoiseFadeStart, sunset.NoiseFadeStart);
-    effect.NoiseFadeEnd = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.NoiseFadeEnd, dawn.NoiseFadeEnd, day.NoiseFadeEnd, sunset.NoiseFadeEnd);
-    effect.SkyPower = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SkyPower, dawn.SkyPower, day.SkyPower, sunset.SkyPower);
-    effect.SkyFillStart = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SkyFillStart, dawn.SkyFillStart, day.SkyFillStart, sunset.SkyFillStart);
-    effect.SkyFillEnd = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SkyFillEnd, dawn.SkyFillEnd, day.SkyFillEnd, sunset.SkyFillEnd);
-    effect.SkyHorizonOffset = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SkyHorizonOffset, dawn.SkyHorizonOffset, day.SkyHorizonOffset, sunset.SkyHorizonOffset);
-    effect.SkyBottomStrength = SampleDayScalar(timeOfDayHours, dayKeyTimesHours, night.SkyBottomStrength, dawn.SkyBottomStrength, day.SkyBottomStrength, sunset.SkyBottomStrength);
+    effect.NoiseContrast = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.NoiseContrast, dawn.NoiseContrast, day.NoiseContrast, sunset.NoiseContrast);
+    effect.NoiseMin = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.NoiseMin, dawn.NoiseMin, day.NoiseMin, sunset.NoiseMin);
+    effect.NoiseMax = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.NoiseMax, dawn.NoiseMax, day.NoiseMax, sunset.NoiseMax);
+    effect.NoiseFadeStart = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.NoiseFadeStart, dawn.NoiseFadeStart, day.NoiseFadeStart, sunset.NoiseFadeStart);
+    effect.NoiseFadeEnd = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.NoiseFadeEnd, dawn.NoiseFadeEnd, day.NoiseFadeEnd, sunset.NoiseFadeEnd);
+    effect.SkyPower = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SkyPower, dawn.SkyPower, day.SkyPower, sunset.SkyPower);
+    effect.SkyFillStart = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SkyFillStart, dawn.SkyFillStart, day.SkyFillStart, sunset.SkyFillStart);
+    effect.SkyFillEnd = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SkyFillEnd, dawn.SkyFillEnd, day.SkyFillEnd, sunset.SkyFillEnd);
+    effect.SkyHorizonOffset = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SkyHorizonOffset, dawn.SkyHorizonOffset, day.SkyHorizonOffset, sunset.SkyHorizonOffset);
+    effect.SkyBottomStrength = SampleSkyScalarKeyframeCurve(timeOfDayHours, dayKeyTimesHours, night.SkyBottomStrength, dawn.SkyBottomStrength, day.SkyBottomStrength, sunset.SkyBottomStrength);
     effect.DistanceFogEnabled = true;
     effect.HeightFogEnabled = true;
     effect.LayerMode = HeightFogLayerMode::Dominant;

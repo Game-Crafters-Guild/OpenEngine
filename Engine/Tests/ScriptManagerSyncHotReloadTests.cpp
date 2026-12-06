@@ -509,12 +509,14 @@ namespace
 // held can only succeed by waiting for it outside the pipe.
 constexpr auto kFirstCompileHold = 2s;
 constexpr auto kComputeJobDeadline = 5s;
+constexpr std::string_view kEditorAssemblyNameField = "\"AssemblyName\":\"GameEngine.Editor\"";
 
 // A compile server that serves one connection at a time, as the host does
 // (one pipe instance, or one accepted socket, at a time). A connect while a
 // connection is open is refused, the way a busy Windows pipe instance refuses
 // it; on Unix the real host would leave that client in its listen backlog. The
-// first compile request is held for kFirstCompileHold.
+// first compile request is held for kFirstCompileHold. The editor assembly's
+// compile fails; every other compile answers with the two bytes "MZ".
 struct OneConnectionHost
 {
     std::mutex Mutex;
@@ -522,6 +524,7 @@ struct OneConnectionHost
     int MostOpenAtOnce = 0;
     int RefusedConnects = 0;
     int CompileRequests = 0;
+    int EditorCompileRequests = 0;
     std::atomic<bool> FirstCompileEntered{false};
 };
 
@@ -565,6 +568,17 @@ class OneConnectionTransport : public IHotReloadTransport
         {
             m_Host->FirstCompileEntered.store(true);
             std::this_thread::sleep_for(kFirstCompileHold);
+        }
+        // The script manager writes the editor assembly beside the test executables, where other
+        // suites reference it, so that compile fails and writes nothing.
+        if (requestJson.find(kEditorAssemblyNameField) != std::string::npos)
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_Host->Mutex);
+                ++m_Host->EditorCompileRequests;
+            }
+            outResponse = "{\"Success\":false}";
+            return true;
         }
         // "MZ", base64.
         outResponse = "{\"Success\":true,\"AssemblyBytes\":\"TVo=\"}";
@@ -773,5 +787,6 @@ TEST(ScriptCompilesChannel, TwoCompilesOfOneProjectNeverMeetAtThePipe)
     EXPECT_EQ(host->RefusedConnects, 0) << "A second compile reached the pipe while the first connection was open";
     EXPECT_EQ(host->MostOpenAtOnce, 1);
     EXPECT_GE(host->CompileRequests, 2) << "Both compiles are served";
+    EXPECT_GE(host->EditorCompileRequests, 1) << "No editor assembly compile was refused, so its bytes landed beside the tests";
     EXPECT_NE(pipelineStats.result, HotReloadResult::CompilationFailed) << pipelineStats.errorMessage;
 }

@@ -69,26 +69,23 @@ std::string DescribeTerrainResidency(const TerrainECS::TerrainSizingPlan& plan)
 
     const std::string vram = FormatMebibytes(plan.PredictedVramBytes);
 
+    // The terrain draws its height pages. A pyramid pinned whole has every page loaded, so all of it is at full
+    // detail; one that streams draws its pinned pages wherever no finer page is loaded.
+    const bool streams = plan.PinnedHeightPages < plan.HeightPages;
+    const std::string fullDetail = streams ? std::string{} : std::string(" at full detail");
+    std::string text;
     if (plan.Source != TerrainECS::TerrainHeightSource::Atlas)
-        return "Costs " + vram + " of terrain textures, all of it at full detail.";
+        text = "Costs " + vram + " of terrain textures" + (streams ? "." : ", all of it at full detail.");
+    else if (plan.FullyResident())
+        text = "Streams all " + FormatGroupedInteger(plan.TotalTiles) + " tiles" + fullDetail + " for " + vram + ".";
+    else
+        text = "Streams " + FormatGroupedInteger(plan.ResidentSlots) + " of " + FormatGroupedInteger(plan.TotalTiles) +
+               " tiles" + fullDetail + " (a " + FormatLength(plan.ResidentWindowMetres) + " window) for " + vram + ".";
 
-    // Engaging the atlas does NOT by itself cost detail: just past the unified ceiling the slot
-    // budget still covers the whole tile grid. Only a grid that outruns the budget has a coarse
-    // far field, so the two cases must not share a sentence — saying "beyond the window" of a
-    // terrain that has no outside is a contradiction the author would have to disprove.
-    if (plan.FullyResident())
-        return "Streams all " + FormatGroupedInteger(plan.TotalTiles) + " tiles at full detail for " +
-               vram + ". Nothing falls back to the coarse field at this size.";
-
-    // Past that point the window is what stays sharp, and everything beyond it resolves through
-    // one coarse field spanning the whole world. That trade is the decision this notice exists
-    // to surface.
-    return "Streams " + FormatGroupedInteger(plan.ResidentSlots) + " of " +
-           FormatGroupedInteger(plan.TotalTiles) + " tiles at full detail (a " +
-           FormatLength(plan.ResidentWindowMetres) + " window) for " + vram +
-           ". Beyond the window the terrain falls back to " +
-           FormatLength(plan.MetresPerTexelFar) +
-           " per texel, so distant ground reads smooth rather than detailed.";
+    if (streams)
+        text += " Ground whose detail is not loaded draws from coarse heights kept in GPU memory: one sample every " +
+                FormatLength(plan.MetresPerTexelFar) + ", in " + FormatMebibytes(plan.PinnedHeightBytes) + ".";
+    return text;
 }
 
 void AddTerrainSizingNotice(UIElement* parent, float32 sizeX, float32 sizeZ, float32 samplesPerMeter)

@@ -77,6 +77,9 @@ enum class FieldTypeId : std::uint16_t
     // Rendering::RenderLayerMask: a 32-bit layer word, written in scenes as layer numbers
     // in brackets or all/none (Components/RenderLayerMaskReflectionTraits.h).
     RenderLayerMask = 22,
+    // Mathematics::WorldPosition: three doubles in meters, one 24-byte element
+    // (Components/MathReflectionTraits.h).
+    WorldPosition = 23,
 };
 
 // Per-field editor/runtime policy. Orthogonal to FieldTypeId and defaulted to
@@ -314,10 +317,10 @@ constexpr std::uint32_t FieldElementSize(FieldTypeId type)
         case FieldTypeId::Int32:
         case FieldTypeId::UInt32:
         case FieldTypeId::Float:
-        case FieldTypeId::EntityHandle:
         case FieldTypeId::RenderLayerMask: return 4;
         case FieldTypeId::Int64:
         case FieldTypeId::UInt64:
+        case FieldTypeId::EntityHandle:
         case FieldTypeId::Double:      return 8;
         case FieldTypeId::Vec2:        return 8;
         case FieldTypeId::Vec3:        return 12;
@@ -326,16 +329,51 @@ constexpr std::uint32_t FieldElementSize(FieldTypeId type)
         case FieldTypeId::Color:       return 16;
         case FieldTypeId::Mat4:        return 64;
         case FieldTypeId::AssetGuid:   return 16;
+        case FieldTypeId::WorldPosition: return 24;
         case FieldTypeId::Unknown:
         case FieldTypeId::Bytes:
         default:                       return 0;
     }
 }
 
+// The kind's enumerator name ("Float", "AssetGuid"), as diagnostics and the web library's
+// FieldKind (abi.ts) spell it; "Unknown" for a value outside the enum.
+constexpr std::string_view FieldTypeName(FieldTypeId type)
+{
+    switch (type)
+    {
+        case FieldTypeId::Bool:            return "Bool";
+        case FieldTypeId::Int8:            return "Int8";
+        case FieldTypeId::Int16:           return "Int16";
+        case FieldTypeId::Int32:           return "Int32";
+        case FieldTypeId::Int64:           return "Int64";
+        case FieldTypeId::UInt8:           return "UInt8";
+        case FieldTypeId::UInt16:          return "UInt16";
+        case FieldTypeId::UInt32:          return "UInt32";
+        case FieldTypeId::UInt64:          return "UInt64";
+        case FieldTypeId::Float:           return "Float";
+        case FieldTypeId::Double:          return "Double";
+        case FieldTypeId::Vec2:            return "Vec2";
+        case FieldTypeId::Vec3:            return "Vec3";
+        case FieldTypeId::Vec4:            return "Vec4";
+        case FieldTypeId::Quat:            return "Quat";
+        case FieldTypeId::Mat4:            return "Mat4";
+        case FieldTypeId::Color:           return "Color";
+        case FieldTypeId::AssetGuid:       return "AssetGuid";
+        case FieldTypeId::EntityHandle:    return "EntityHandle";
+        case FieldTypeId::String:          return "String";
+        case FieldTypeId::Bytes:           return "Bytes";
+        case FieldTypeId::RenderLayerMask: return "RenderLayerMask";
+        case FieldTypeId::WorldPosition:   return "WorldPosition";
+        case FieldTypeId::Unknown:         break;
+    }
+    return "Unknown";
+}
+
 // A composite's hardcoded element size must match the mapped C++ type's layout,
 // or array-count derivation silently truncates. Pin each mapped composite here as
-// its trait is added. (EntityHandle is pinned by sizeof(EntityHandle)==4 in ECS.h;
-// Mathematics vector/quat/mat types get their assert with their traits later.)
+// its trait is added. (EntityHandle is pinned by sizeof(EntityHandle)==8 in ECS.h;
+// the Mathematics types are pinned beside their traits in Components/MathReflectionTraits.h.)
 static_assert(FieldElementSize(FieldTypeId::Color) == sizeof(ColorLinear),
               "FieldElementSize(Color) must equal sizeof(ColorLinear)");
 

@@ -18,6 +18,7 @@
 #include "Components/Rendering/SkinnedMeshRenderer.h"
 #include "Components/Transform.h"
 #include "Components/TransformDirtyFeed.h"
+#include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/Systems/AnimationSystem.h"
@@ -30,6 +31,7 @@
 #include "Engine/Rendering/LensFlareRenderFeature.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/ModelEntityFactory.h"
+#include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/Pipeline/Nodes/LensFlareRenderNode.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderOrigin.h"
@@ -53,6 +55,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace GameEngine
@@ -167,19 +170,19 @@ void ModelThumbnailHandler::SpawnOrUpdateModel(RenderLane& lane, Slot& slot, con
         thumbWorld.Clear();
         lane.isSpawnedLensFlare = false;
         lane.spawnedLensFlareGuid = GUID{};
-        lane.lensFlareEntity = ECS::EntityHandle::Invalid();
-        lane.orbitRootEntity = ECS::EntityHandle::Invalid();
-        lane.keyLightEntity = ECS::EntityHandle::Invalid();
-        lane.ambientLightEntity = ECS::EntityHandle::Invalid();
+        lane.lensFlareEntity = ECS::EntityHandle{};
+        lane.orbitRootEntity = ECS::EntityHandle{};
+        lane.keyLightEntity = ECS::EntityHandle{};
+        lane.ambientLightEntity = ECS::EntityHandle{};
     }
 
     if (lane.isSpawnedMaterial)
     {
         TeardownSpawnedMaterial(lane);
         thumbWorld.Clear();
-        lane.orbitRootEntity = ECS::EntityHandle::Invalid();
-        lane.keyLightEntity = ECS::EntityHandle::Invalid();
-        lane.ambientLightEntity = ECS::EntityHandle::Invalid();
+        lane.orbitRootEntity = ECS::EntityHandle{};
+        lane.keyLightEntity = ECS::EntityHandle{};
+        lane.ambientLightEntity = ECS::EntityHandle{};
         lane.isSpawnedMaterial = false;
     }
 
@@ -188,9 +191,9 @@ void ModelThumbnailHandler::SpawnOrUpdateModel(RenderLane& lane, Slot& slot, con
         TeardownSpawnedModel(lane);
         thumbWorld.Clear();
         lane.spawnedSettleFrames = 0; // restart the upload settle window for the new model
-        lane.orbitRootEntity = ECS::EntityHandle::Invalid();
-        lane.keyLightEntity = ECS::EntityHandle::Invalid();
-        lane.ambientLightEntity = ECS::EntityHandle::Invalid();
+        lane.orbitRootEntity = ECS::EntityHandle{};
+        lane.keyLightEntity = ECS::EntityHandle{};
+        lane.ambientLightEntity = ECS::EntityHandle{};
 
         // Create persistent light entities.
         {
@@ -494,6 +497,7 @@ void ModelThumbnailHandler::EnsureViewAndCamera(RenderLane& lane)
         // submit and a visibility-buffer slot.
         m_RenderServices->Views().SetViewCullingStrategy(
             lane.viewId, std::make_shared<Rendering::NoneCullingStrategy>());
+        m_RenderServices->Views().SetViewSchedulesOwnScatter(lane.viewId);
     }
     else
     {
@@ -564,16 +568,30 @@ bool ModelThumbnailHandler::IsSpawnedModelGpuReady(const RenderLane& lane) const
     return false;
 }
 
+std::vector<GUID> ModelThumbnailShared::DrawnMaterialsOf(const Rendering::MeshGPURegistry& registry,
+                                                         const ECS::World& world,
+                                                         std::span<const ECS::EntityHandle> parts)
+{
+    std::vector<GUID> drawn;
+    drawn.reserve(parts.size());
+    for (const ECS::EntityHandle& part : parts)
+    {
+        const auto* mr = part.IsValid() ? world.GetComponent<Components::MeshRenderer>(part) : nullptr;
+        const GUID material = mr ? Engine::Renderer::DrawnMaterialGuid(registry, *mr) : GUID::Null();
+        if (!material.IsNull())
+            drawn.push_back(material);
+    }
+    return drawn;
+}
+
 bool ModelThumbnailHandler::AreSpawnedModelPipelinesCompiling(const RenderLane& lane) const
 {
     if (!lane.world || !m_RenderServices)
         return false;
-    for (const ECS::EntityHandle& entity : lane.spawnedResult.submeshEntities)
+    for (const GUID& material : ModelThumbnailShared::DrawnMaterialsOf(m_RenderServices->GetMeshGPURegistry(),
+                                                                        *lane.world, lane.spawnedResult.submeshEntities))
     {
-        if (!entity.IsValid())
-            continue;
-        const auto* mr = lane.world->GetComponent<Components::MeshRenderer>(entity);
-        if (mr && !mr->materialAssetGuid.IsNull() && IsMaterialPipelineCompiling(mr->materialAssetGuid.ToGuid()))
+        if (IsMaterialPipelineCompiling(material))
             return true;
     }
     return false;
@@ -594,14 +612,10 @@ bool ModelThumbnailHandler::AreSpawnedModelTexturesReady(const RenderLane& lane)
 {
     if (!lane.world || !m_RenderServices)
         return true;
-    for (const ECS::EntityHandle& entity : lane.spawnedResult.submeshEntities)
+    for (const GUID& material : ModelThumbnailShared::DrawnMaterialsOf(m_RenderServices->GetMeshGPURegistry(),
+                                                                        *lane.world, lane.spawnedResult.submeshEntities))
     {
-        if (!entity.IsValid())
-            continue;
-        const auto* mr = lane.world->GetComponent<Components::MeshRenderer>(entity);
-        if (!mr || mr->materialAssetGuid.IsNull())
-            continue;
-        if (!m_RenderServices->Textures().IsMaterialTextureBindingComplete(mr->materialAssetGuid.ToGuid()))
+        if (!m_RenderServices->Textures().IsMaterialTextureBindingComplete(material))
             return false;
     }
     return true;
@@ -1047,7 +1061,7 @@ void ModelThumbnailHandler::TeardownSpawnedMaterial(RenderLane& lane)
         lane.isSpawnedMaterial = false;
         lane.spawnedMaterialGuid = GUID{};
         lane.spawnedMaterialShapeGuid = GUID{};
-        lane.primitiveEntity = ECS::EntityHandle::Invalid();
+        lane.primitiveEntity = ECS::EntityHandle{};
         return;
     }
 
@@ -1065,7 +1079,30 @@ void ModelThumbnailHandler::TeardownSpawnedMaterial(RenderLane& lane)
     lane.isSpawnedMaterial = false;
     lane.spawnedMaterialGuid = GUID{};
     lane.spawnedMaterialShapeGuid = GUID{};
-    lane.primitiveEntity = ECS::EntityHandle::Invalid();
+    lane.primitiveEntity = ECS::EntityHandle{};
+}
+
+void ModelThumbnailHandler::ReleaseLaneRowsAfterSceneReplace()
+{
+    const ECS::World* primary = EngineCore::GetInstance().GetPrimaryWorld();
+    Rendering::GPUScene* scene = m_RenderServices ? m_RenderServices->GetGPUScene() : nullptr;
+    if (!primary || !scene)
+        return;
+    const uint64_t reset = primary->GetLifecycleResetGeneration();
+    if (reset == m_PrimaryWorldResetSeen)
+        return;
+    m_PrimaryWorldResetSeen = reset;
+
+    // A lane world outlives the replace. Its rows above the live count keep the scan bound at
+    // the old scene's size; the lane's next extraction adds them again at the lowest free slots.
+    const uint32_t liveRows = scene->GetLiveInstanceCount();
+    for (auto& [windowId, ws] : m_Windows)
+    {
+        (void)windowId;
+        for (RenderLane& lane : ws.lanes)
+            if (lane.world)
+                Engine::Renderer::ReleaseMeshGpuInstancesFrom(*lane.world, *scene, liveRows);
+    }
 }
 
 void ModelThumbnailHandler::SpawnOrUpdateLensFlareEntity(RenderLane& lane,
@@ -1087,9 +1124,9 @@ void ModelThumbnailHandler::SpawnOrUpdateLensFlareEntity(RenderLane& lane,
         TeardownSpawnedModel(lane);
         TeardownSpawnedMaterial(lane);
         thumbWorld.Clear();
-        lane.orbitRootEntity = ECS::EntityHandle::Invalid();
-        lane.keyLightEntity = ECS::EntityHandle::Invalid();
-        lane.ambientLightEntity = ECS::EntityHandle::Invalid();
+        lane.orbitRootEntity = ECS::EntityHandle{};
+        lane.keyLightEntity = ECS::EntityHandle{};
+        lane.ambientLightEntity = ECS::EntityHandle{};
 
         lane.lensFlareEntity = thumbWorld.CreateEntity();
 
@@ -1154,10 +1191,10 @@ void ModelThumbnailHandler::SpawnOrUpdateMaterialEntity(RenderLane& lane,
         thumbWorld.Clear();
         lane.isSpawnedLensFlare = false;
         lane.spawnedLensFlareGuid = GUID{};
-        lane.lensFlareEntity = ECS::EntityHandle::Invalid();
-        lane.orbitRootEntity = ECS::EntityHandle::Invalid();
-        lane.keyLightEntity = ECS::EntityHandle::Invalid();
-        lane.ambientLightEntity = ECS::EntityHandle::Invalid();
+        lane.lensFlareEntity = ECS::EntityHandle{};
+        lane.orbitRootEntity = ECS::EntityHandle{};
+        lane.keyLightEntity = ECS::EntityHandle{};
+        lane.ambientLightEntity = ECS::EntityHandle{};
     }
 
     const GUID shapeGuid = [&]() -> GUID {
@@ -1180,9 +1217,9 @@ void ModelThumbnailHandler::SpawnOrUpdateMaterialEntity(RenderLane& lane,
         TeardownSpawnedModel(lane);
         TeardownSpawnedMaterial(lane);
         thumbWorld.Clear();
-        lane.orbitRootEntity = ECS::EntityHandle::Invalid();
-        lane.keyLightEntity = ECS::EntityHandle::Invalid();
-        lane.ambientLightEntity = ECS::EntityHandle::Invalid();
+        lane.orbitRootEntity = ECS::EntityHandle{};
+        lane.keyLightEntity = ECS::EntityHandle{};
+        lane.ambientLightEntity = ECS::EntityHandle{};
 
         // Lights.
         {

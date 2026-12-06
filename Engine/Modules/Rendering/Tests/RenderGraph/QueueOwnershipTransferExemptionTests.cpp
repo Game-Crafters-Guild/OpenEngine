@@ -345,10 +345,8 @@ TEST(QueueOwnershipTransferExemption, StageValidityExemptionKeysOnFamilyIndicesN
         GTEST_SKIP() << "validation layer not present on this machine";
     }
 
-    // Resolved layer state, read rather than assumed. The line is emitted once per
-    // instance creation, and this device shares an instance with any earlier test in
-    // the binary whose instance configuration matched, so the line is absent then —
-    // run this test filtered for the armed evidence run.
+    // Resolved layer state, read rather than assumed. The line is emitted at instance
+    // creation, and a validating device never shares its instance, so it is this device's.
     const std::string syncValLine = FindLine(logLines, "synchronization validation");
     if (!syncValLine.empty())
     {

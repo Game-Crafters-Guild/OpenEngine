@@ -5,6 +5,10 @@ description: The ocean features that add to the analytic surface (a normal-mappe
 
 The ocean renders an analytic surface by default. This guide covers the features that add to it: a detailed surface driven by a normal texture, materials on individual water bodies, continuous spline rivers, accumulated water shadows, and crest spray. Each one is off until you use it, so an ocean that uses none of them renders and costs what it did without them. The one exception is the shallow clarity window below, which is on by default. The last section describes how the water reflects the sky and the scene.
 
+## Turning the ocean off
+
+The `OceanRenderer` component holds the scene's ocean settings: quality tier, wind, mesh density, and the settings assets. To turn the ocean off for the scene, switch the component off in the inspector or deactivate its entity. The sea then does not draw and its simulations do not run. A scene with an `OceanSurface` and no `OceanRenderer` draws the sea with the default settings.
+
 ## Example scenes
 
 | Scene | Shows |
@@ -27,12 +31,25 @@ Assign a tangent-space normal map to `OceanSurface.NormalTexture` (X/Y slopes in
 | `FoamNormalStrength` | Relief taken from the foam pattern; 0 keeps foam flat. |
 | `FoamRoughness` | Roughness of white foam, independent of the water. |
 | `FoamBubbleCoverage`, `FoamBubbleParallax` | Visibility and apparent depth of the submerged bubbles. |
+| `IntersectionFoamDepth`, `IntersectionFoamStrength` | The depth range in meters and the strength of the foam line where the water meets a rock, terrain or a pier. Far from the camera, where the line is thinner than a pixel, each pixel shows the line's average over its area, so the line looks thinner and fainter there. For a wider line that stays visible farther away, raise `IntersectionFoamDepth`; this also widens the foam near the camera. Works with or without a normal texture. |
 
 A current advects the texture detail in two overlapping phases, so the pattern never stretches however long the current runs.
 
 ## Materials on water bodies
 
 Assign an `.oceanpreset` to `OceanWaterBody.MaterialOverride` or `OceanPolygonWaterBody.MaterialOverride`. A preset is sparse: values it omits are the ocean's. It can set the water, scatter, shallow and foam colors, fog density, refraction, reflection, index of refraction, Fresnel power, roughness, specular, ripple and foam detail, and its own `Surface.FoamTexture` / `Surface.NormalTexture` (an asset GUID; an empty string selects the procedural fallback). Where footprints overlap, the higher `MaterialPriority` wins. Waves, simulations and feature toggles stay shared. Edited preset files reload.
+
+## Hiding a water body
+
+`Drawn` on `OceanWaterBody` and `OceanPolygonWaterBody` is on by default. Off hides the body's water from every view. No surface, refraction grab, depth resolve, planar reflection or underwater effect is drawn for it. A drawn body that overlaps a hidden body still restores the water in the overlap, so that water stays drawn. A hidden body's wave override still shapes the drawn water that it overlaps.
+
+With an underwater volume, a camera inside a hidden body is not under water. With no underwater volume, the underwater look follows the sea level while any confining water is drawn. It is off when every confining body is hidden. An ocean that no body confines is drawn everywhere, and `Drawn` does not hide it.
+
+Surface queries (height, buoyancy), the body's confinement of the ocean, and its wave override stay. The wave simulation keeps running while a query reads it. When every body that confines the ocean is hidden and no spline river draws, a frame draws no water.
+
+From C++: `world.GetComponentForWrite<Components::OceanWaterBody>(entity)->Drawn = false;`. From C#: set `Drawn` on the component. A body hidden by terrain or other geometry is still drawn. Hide it with this field.
+
+`Drawn` hides the water that a body confines. A body with `ConfineSurface` off draws no surface of its own, so `Drawn` off stops only its underwater effect. A spline river is not a water body, and it stays drawn.
 
 ## Rivers from splines
 
@@ -47,7 +64,7 @@ Add `OceanSplineInput` next to a `SplineComponent`. The curve becomes a continuo
 | `UnderwaterVolume`, `UnderwaterDepth` | Extrudes a confined ribbon downward so the camera can dive into the river. | `ConfineSurface` |
 | `Albedo`, `Color`, `AlbedoCoverage` | Paints the surface along the curve. | Ocean Albedo on |
 
-The ribbon does not use the analytic source budgets, and its fields are rebuilt only when the spline, the ribbon settings, or the ocean origin change. Very sharp reversals fold a wide ribbon. Smooth the curve or narrow the ribbon there.
+The ribbon does not use the analytic source budgets, and its fields are rebuilt only when the spline or the ribbon settings change, or when the viewpoint camera moves into another 1,024 m world sector. Very sharp reversals fold a wide ribbon. Smooth the curve or narrow the ribbon there.
 
 To run a river through terrain, give the same spline entity a `TerrainModifierVolume` with shape SplinePath and a `TerrainHeightOffsetEffect` that lowers the ground: one curve then carves the channel and carries the water. Set the spline height to the water level and make `Width` reach past the point where the banks rise above it, so the edge of a confined surface ends inside the bank instead of standing in the open as a cut edge.
 
@@ -79,7 +96,7 @@ Seen from above, the surface eases its depth fog in over the first meters of the
 
 ## Reflection
 
-The water reflects its surroundings, weighted by the Fresnel term of the air and water boundary. The base reflectance comes from `OceanSurface.IorAir` and `IorWater` (about 0.02 at the defaults 1.0 and 1.333) and rises toward 1 at grazing angles; `FresnelPower` sets how fast it rises (5 is the physical curve). What the water reflects is the scene's environment, blurred by `Roughness`, with the planar capture blended over it when `PlanarReflections` is on and a capture was rendered this frame. Without an environment source, the procedural sky colors stand in.
+The water reflects its surroundings, weighted by the Fresnel term of the air and water boundary. The base reflectance comes from `OceanSurface.IorAir` and `IorWater` (about 0.02 at the defaults 1.0 and 1.333) and rises toward 1 at grazing angles; `FresnelPower` sets how fast it rises (5 is the physical curve). What the water reflects is the scene's environment, blurred by `Roughness`, with the planar capture blended over it when `PlanarReflections` is on and a capture was rendered this frame. The objects in the planar capture take the sun and the environment light of the camera that sees the water, without shadows. The planar capture is rendered at `PlanarReflectionScale` of the screen resolution (half by default). Where the water meets land, the water reads only the capture texels that lie over water, so the scene behind a shore does not show as a bright line at the edge of the water. Without an environment source, the procedural sky colors stand in.
 
 | Field | Effect |
 |---|---|
@@ -97,3 +114,13 @@ Foam and painted albedo are ordinary surfaces: they take the scene's lighting an
 The water is one mesh of square rings around the camera. Each ring is twice the size of the ring inside it, so the cells are small near the camera and large far away. Below 20 m above the sea the cell under the camera is about 0.83 m at the default density. Above 20 m the rings grow smoothly with the camera height, so the water looks the same on screen at every height and nothing jumps while the camera rises.
 
 `OceanRenderer.GeometryUpSampleFactor` and `GeometryDownSampleFactor` set the cells per tile side of each ring's square tiles: 8 x Up / Down, kept even, from 8 to 64. The default (Up 3, Down 1) gives 24, which keeps the near crests and the far ridge line sharp. Up 2 (16 cells) costs less and softens the far sea; Up 4 (32 cells) suits close-up cutscenes. Down 2 halves the cells per side and quarters the triangles, for low-end hardware. The wave lighting is computed per pixel, so the density changes the shape of the waves, not their shading.
+
+## Far from the world origin
+
+The water draws at any distance from the world origin as it does near it. Each view places the rings and reads the waves, the foam, the detail normals and the caustics relative to the 1,024 m world sector of its own camera, and the textures that follow the camera (foam, flow, dynamic waves, shore depth, clip, albedo, wave masks) are kept relative to the sector of the scene's viewpoint camera. 300 km out the rings and the fine waves do not step while the camera moves, and nothing jumps when the camera crosses a sector edge.
+
+- The FFT waves, the Gerstner waves, the detail normals (texture or analytic ripples), the foam (texture or procedural cells), the caustics and the wavy edge of a water material each read the pattern at their exact world point, at the ocean's own `NormalsScale` and `FoamScale`.
+- A water material with a `NormalsScale` or `FoamScale` of its own reads its detail normals and foam at its own scale and at their exact world point. In the 4 m band where it fades into the water around it, the water reads both patterns, each at its own scale, and blends the two results. This is also true when the material lies inside another material with scales of its own. A point reads at most two patterns. Where three patterns meet at one point (for example, where the bands of two materials with different scales overlap over the open sea), the material with the highest `MaterialPriority` keeps its pattern, and of the two other patterns the one with the larger share of the blend at that point takes the second place. So where three water materials with scales of their own overlap, or two of them over the open sea, a line can show at the outer edge of the third blend band, and the detail normals and the foam change along it. To prevent this, keep the bands of such materials apart, or give the materials the same scales. A material with the ocean's scales reads the ocean's patterns and costs nothing more.
+- A view far from the viewpoint camera, such as a second game view in another region, reads the camera-following textures with the precision of its distance from that camera: about 0.5 mm at 10 km.
+- The underwater view (fog, caustics on submerged surfaces, light shafts and their sun shadow) and the reflected caustics above the water read positions relative to the sector of their own camera, as the water surface does: 300 km out they read the waves, the caustics and the light shaft pattern at the exact world point, and the bounded underwater volumes, the exclusion boxes, the river ribbons and the water materials hold their place. The test of whether the camera is under the water uses them at their exact place.
+- Spray uses 32-bit world positions: 300 km out it moves in steps of about 3 cm.

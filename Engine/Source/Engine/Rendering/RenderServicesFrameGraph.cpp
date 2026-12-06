@@ -208,14 +208,19 @@ bool RenderServices::HasUnversionedMotion(Rendering::ViewId viewId) const
 
 void RenderServices::BeginWorldDrawFrame()
 {
-    // Per-view per-frame resets coalesce into ViewRegistry::BeginFrame at the
-    // step-1 position: OnDemand participation aging (expiring lapsed requests
-    // before extraction), the pipeline-view flag sets, per-view WorldPassKeywords,
-    // and the per-view shadow-resource map. CONTRACT: BeginWorldDrawFrame runs
-    // exactly once per app frame (RenderingLoop::Update) and NEVER from the
-    // per-window BuildFrameGraph — moving these resets there would let window 1
-    // wipe window 0's per-frame view flags mid-frame.
+    // ViewRegistry::BeginFrame ages OnDemand view requests, advances the frame serial (last frame's per-view marks
+    // read as unset) and resets each view's WorldPassKeywords. CONTRACT: this function runs once per app frame, never
+    // from the per-window BuildFrameGraph, where window 1 would reset window 0's per-frame view state mid-frame.
     m_ViewRegistry.BeginFrame();
+
+    // The previous app frame's indirect-count passes become the reading. The draw attribution
+    // switch also asks for the tally.
+    if (m_DrawStreamBuilder)
+    {
+        if (DrawAttributionEnabled())
+            m_DrawStreamBuilder->IndirectSlots().StartCounting();
+        m_DrawStreamBuilder->IndirectSlots().EndFrame();
+    }
 
     // Fresh movers list for this frame's extraction (TAA motion-vector pass).
     {
@@ -237,12 +242,11 @@ void RenderServices::BeginWorldDrawFrame()
         m_GpuScene->AdvanceFrameSlot();
 
     // App-frame tick (spine half): epoch bump + blackboard ABA resets + the
-    // three RS-resident frame-local clears (culling gate, m_FrameRG, m_ViewFrameRG).
+    // two RS-resident frame-local clears (culling gate, m_FrameRG).
     m_FrameOrchestrator.BeginAppFrame();
-    // The per-frame pipeline-view flag clears + per-view WorldPassKeywords reset
-    // moved into ViewRegistry::BeginFrame (called at the top of this function),
-    // coalesced with the OnDemand participation aging and the shadow-resource
-    // clear — all observation-equivalent at the step-1 position.
+    // ViewRegistry::BeginFrame (called at the top of this function) advances the
+    // frame serial, so last frame's per-view marks read as unset, and resets each
+    // view's WorldPassKeywords.
 
     // Run deferred asset invalidations first: evictions queue rebinds that
     // the upload flush below then services in the same frame.
@@ -267,16 +271,17 @@ void RenderServices::BeginWorldDrawFrame()
     // Rebuilt from this frame's submissions; a world that stops submitting
     // deforming content must stop forcing its caches to recompute.
     m_AnimatedVertexModifierWorlds.clear();
+    // Before the frame's first writer: this frame's caster changes start a new advance per world.
+    m_ShadowCasterChanges.CloseAll();
     for (auto& [worldId, lights] : m_WorldLights)
         lights.clear();
     m_WorldPostProcess.clear();
     // Cleared with the other per-world extraction state so destroyed worlds
     // (thumbnail/preview churn) can't accumulate entries; every live world's
     // extraction republishes before probes read it later the same frame.
-    m_WorldRenderContentDigests.clear();
-    m_WorldVolumetricFogVolumes.clear();
+    m_WorldRenderContentDigests.Clear();
+    m_WorldVolumetricFogVolumes.Clear();
     m_WorldShadowSettings.clear();
-    // m_ViewShadowResources.clear() moved into ViewRegistry::BeginFrame (step 8).
     m_WorldDrawBuilder.BeginFrame();
 
     // Advance the MeshGPURegistry frame counter so its bucket pools'
@@ -295,10 +300,12 @@ RenderServices::ViewFrameRG& RenderServices::ViewFrameRGFor(Rendering::RenderGra
                                                             Rendering::ViewId viewId)
 {
     auto& vfr = m_ViewFrameRG[viewId];
-    if (!vfr.For.IsFor(frame))
+    const uint64_t appFrame = m_FrameOrchestrator.WorldFrameEpoch();
+    if (!vfr.For.IsFor(frame) || vfr.AppFrame != appFrame)
     {
         vfr = ViewFrameRG{}; // foreign/stale-incarnation entry: ids are dead
         vfr.For.Stamp(frame);
+        vfr.AppFrame = appFrame;
     }
     return vfr;
 }
@@ -307,8 +314,9 @@ const RenderServices::ViewFrameRG* RenderServices::FindViewFrameRGFor(
     Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId) const
 {
     const auto it = m_ViewFrameRG.find(viewId);
-    if (it == m_ViewFrameRG.end() || !it->second.For.IsFor(frame))
-        return nullptr; // absent or stale incarnation: treat as empty
+    if (it == m_ViewFrameRG.end() || !it->second.For.IsFor(frame) ||
+        it->second.AppFrame != m_FrameOrchestrator.WorldFrameEpoch())
+        return nullptr; // absent, stale incarnation or an earlier app frame: treat as empty
     return &it->second;
 }
 

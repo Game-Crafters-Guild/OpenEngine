@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "Navigation",
-  "hash": "0xbb709207a2b9729e",
+  "hash": "0x0ea1cdcabbc21084",
   "constants": [],
   "enums": [
     {
@@ -82,7 +82,7 @@
       "name": "ClearDestination",
       "cpp": "GameEngine::Navigation::ClearDestination",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 90,
+      "line": 92,
       "doc": "Stops the entity's NavigationAgent where it stands and drops its order: the agent is Idle.",
       "thread": "main",
       "context": "ECS::World",
@@ -101,7 +101,7 @@
       "name": "GetStatus",
       "cpp": "GameEngine::Navigation::GetStatus",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 96,
+      "line": 98,
       "doc": "The order of the entity's NavigationAgent. Idle, with Reason None, when it has no order or the entity has no agent. Read it each frame: an order is solved on a later frame than the one that gave it.",
       "thread": "main",
       "context": "ECS::World",
@@ -121,8 +121,8 @@
       "name": "MarkDirty",
       "cpp": "GameEngine::Navigation::MarkDirty",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 113,
-      "doc": "Rebakes the tiles of the entity's mesh NavigationSurface under the box from `min` to `max` (X and Z; a tile spans every height, so Y is not read), for a change the surface does not watch: geometry a game placed or moved that is not a carving obstacle. The surface watches the terrain and its carving obstacles itself. The tiles join the surface's dirty queue, also while it bakes or loads; a few a frame, each whose content changed is rebuilt and replaces the old one, which serves until then, and agents whose path crosses a replaced tile replan. Returns false when the entity has no NavigationSurface in Mesh mode: a grid surface rebakes through RequestBake only.",
+      "line": 111,
+      "doc": "Rebakes the tiles under the box from `min` to `max` (exact world positions, any corner order; X and Z only) for geometry that a game placed or moved. Terrain and carving obstacles need no call. A few tiles rebake each frame; the old tiles serve until then. Returns false unless the entity has a Mesh-mode NavigationSurface.",
       "thread": "main",
       "context": "ECS::World",
       "returns": {
@@ -135,11 +135,11 @@
         },
         {
           "name": "min",
-          "kind": "Vec3"
+          "kind": "WorldPosition"
         },
         {
           "name": "max",
-          "kind": "Vec3"
+          "kind": "WorldPosition"
         }
       ]
     },
@@ -148,7 +148,7 @@
       "name": "RequestBake",
       "cpp": "GameEngine::Navigation::RequestBake",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 103,
+      "line": 105,
       "doc": "Asks the entity's NavigationSurface to bake again from the current terrain, static collider shapes and mesh renderers. The bake starts on the next frame; a mesh keeps its current tiles until each new one is built. Returns false when the entity has no NavigationSurface.",
       "thread": "main",
       "context": "ECS::World",
@@ -167,8 +167,8 @@
       "name": "SetDestination",
       "cpp": "GameEngine::Navigation::SetDestination",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 86,
-      "doc": "Orders the entity's NavigationAgent to walk to `worldPoint`, in place of any order it has. The agent walks on the surface its Surface names, or on the only surface in the scene when Surface is empty. The order is always stored: GetStatus says, on this frame and later ones, whether it waits, walks, arrived or failed, and why. The destination moves onto the walkable ground under or beside it; when there is none within 5 m above or below and twice the agent's Radius across, the order fails with DestinationOffSurface. Returns false only when the entity has no NavigationAgent.",
+      "line": 88,
+      "doc": "Orders the entity's NavigationAgent to walk to `worldPoint` (an exact world position), in place of any order it has. The agent walks on the surface its Surface names, or on the only surface in the scene when Surface is empty. The order is always stored: GetStatus says, on this frame and later ones, whether it waits, walks, arrived or failed, and why. The destination moves onto the walkable ground under or beside it; when there is none within 5 m above or below and twice the agent's Radius across, the order fails with DestinationOffSurface. Returns false only when the entity has no NavigationAgent.",
       "thread": "main",
       "context": "ECS::World",
       "returns": {
@@ -181,7 +181,7 @@
         },
         {
           "name": "worldPoint",
-          "kind": "Vec3"
+          "kind": "WorldPosition"
         }
       ]
     }

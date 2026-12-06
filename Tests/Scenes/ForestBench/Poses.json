@@ -1,0 +1,110 @@
+{
+  "layouts": {
+    "1000": {
+      "halfExtent": 93,
+      "poses": {
+        "inside": { "position": [0, 1.7, 0], "yawDeg": 90, "pitchDeg": 0 },
+        "edge": { "position": [0, 1.7, -113], "yawDeg": 90, "pitchDeg": 0 },
+        "overview": { "position": [0, 150, -150], "yawDeg": 90, "pitchDeg": -45 },
+        "away": { "position": [0, 1.7, -90], "yawDeg": 270, "pitchDeg": 0 }
+      },
+      "flights": {
+        "walk": {
+          "from": { "position": [0, 1.7, -60], "yawDeg": 90, "pitchDeg": 0 },
+          "to": { "position": [0, 1.7, 60], "yawDeg": 90, "pitchDeg": 0 },
+          "steps": 240
+        },
+        "over": {
+          "from": { "position": [-150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "to": { "position": [150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "steps": 240
+        }
+      }
+    },
+    "10000": {
+      "halfExtent": 297,
+      "poses": {
+        "inside": { "position": [0, 1.7, 0], "yawDeg": 90, "pitchDeg": 0 },
+        "edge": { "position": [0, 1.7, -317], "yawDeg": 90, "pitchDeg": 0 },
+        "overview": { "position": [0, 150, -150], "yawDeg": 90, "pitchDeg": -45 },
+        "away": { "position": [0, 1.7, -294], "yawDeg": 270, "pitchDeg": 0 }
+      },
+      "flights": {
+        "walk": {
+          "from": { "position": [0, 1.7, -60], "yawDeg": 90, "pitchDeg": 0 },
+          "to": { "position": [0, 1.7, 60], "yawDeg": 90, "pitchDeg": 0 },
+          "steps": 240
+        },
+        "over": {
+          "from": { "position": [-150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "to": { "position": [150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "steps": 240
+        }
+      }
+    },
+    "100000": {
+      "halfExtent": 948,
+      "poses": {
+        "inside": { "position": [3, 1.7, 0], "yawDeg": 90, "pitchDeg": 0 },
+        "edge": { "position": [3, 1.7, -968], "yawDeg": 90, "pitchDeg": 0 },
+        "overview": { "position": [0, 150, -150], "yawDeg": 90, "pitchDeg": -45 },
+        "away": { "position": [3, 1.7, -945], "yawDeg": 270, "pitchDeg": 0 }
+      },
+      "flights": {
+        "walk": {
+          "from": { "position": [3, 1.7, -60], "yawDeg": 90, "pitchDeg": 0 },
+          "to": { "position": [3, 1.7, 60], "yawDeg": 90, "pitchDeg": 0 },
+          "steps": 240
+        },
+        "over": {
+          "from": { "position": [-150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "to": { "position": [150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "steps": 240
+        }
+      }
+    },
+    "400000": {
+      "halfExtent": 1896,
+      "poses": {
+        "inside": { "position": [3, 1.7, 0], "yawDeg": 90, "pitchDeg": 0 },
+        "edge": { "position": [3, 1.7, -1916], "yawDeg": 90, "pitchDeg": 0 },
+        "overview": { "position": [0, 150, -150], "yawDeg": 90, "pitchDeg": -45 },
+        "away": { "position": [3, 1.7, -1893], "yawDeg": 270, "pitchDeg": 0 }
+      },
+      "flights": {
+        "walk": {
+          "from": { "position": [3, 1.7, -60], "yawDeg": 90, "pitchDeg": 0 },
+          "to": { "position": [3, 1.7, 60], "yawDeg": 90, "pitchDeg": 0 },
+          "steps": 240
+        },
+        "over": {
+          "from": { "position": [-150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "to": { "position": [150, 300, -150], "yawDeg": 90, "pitchDeg": -45 },
+          "steps": 240
+        }
+      }
+    },
+    "props_size_cull": {
+      "poses": {
+        "sizes": { "position": [0, 1.7, 0], "yawDeg": 90, "pitchDeg": 0 }
+      },
+      "flights": {
+        "retreat": {
+          "from": { "position": [0, 1.7, 0], "yawDeg": 90, "pitchDeg": 0 },
+          "to": { "position": [0, 1.7, -400], "yawDeg": 90, "pitchDeg": 0 },
+          "steps": 240
+        }
+      }
+    },
+    "building_cascades": {
+      "halfExtent": 150,
+      "poses": {
+        "cascade0": { "position": [17.32, 5.0, 10.0], "yawDeg": 210.0, "pitchDeg": 8.53 },
+        "boundary01": { "position": [29.44, 7.1, 17.0], "yawDeg": 210.0, "pitchDeg": 1.52 },
+        "cascade1": { "position": [46.77, 10.1, 27.0], "yawDeg": 210.0, "pitchDeg": -2.23 },
+        "cascade2": { "position": [91.8, 17.9, 53.0], "yawDeg": 210.0, "pitchDeg": -5.34 },
+        "cascade3": { "position": [147.22, 27.5, 85.0], "yawDeg": 210.0, "pitchDeg": -6.54 }
+      }
+    }
+  }
+}

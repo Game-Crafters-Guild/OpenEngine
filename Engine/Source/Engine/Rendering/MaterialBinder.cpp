@@ -9,6 +9,7 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Materials/MaterialBuilder.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <shared_mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine::Engine::Renderer
@@ -24,12 +24,28 @@ namespace GameEngine::Engine::Renderer
 namespace
 {
 
-// Bindings this many and above get no warn-once diagnostic, because the
-// warn-once bookkeeping is a bitmask of this width. The SKIP itself is never
-// gated on it — a binding past the window still drops the draw, just quietly,
-// so keep this at or above the highest binding any set declares (the world
-// pass's DDGI keyword currently reaches b37, Includes/ddgi_probes.glsl).
-constexpr uint32_t kMaxWarnTrackedBinding = 64;
+// Width of the per-(owner, set) warn-once bitmask. A binding at or past it is
+// tracked in a set instead (ClaimFirstUnresolvedReport), so every binding warns once on each thread.
+constexpr uint32_t kWarnMaskBits = 64;
+
+// True the first time this thread reports `binding` of the owner's set unresolved. The owner is a
+// material, or a set meta on the materialless path. Bindings below kWarnMaskBits use the caller's
+// mask; higher bindings use a set, so no skipped draw is quiet.
+bool ClaimFirstUnresolvedReport(uint64_t& warnedMask, const void* owner, uint32_t set, uint32_t binding)
+{
+    if (binding < kWarnMaskBits)
+    {
+        const uint64_t bit = 1ull << binding;
+        const bool first = (warnedMask & bit) == 0;
+        warnedMask |= bit;
+        return first;
+    }
+    // Reached only on an unresolved binding: thread_local because record workers report at the same time.
+    // The key is the hash of (owner, set, binding); two keys that collide share one report.
+    thread_local FastHashSet<uint64_t> warnedHighBindings;
+    const uint64_t ownerSet = Hashing::HashCombine(reinterpret_cast<uintptr_t>(owner), set);
+    return warnedHighBindings.insert(Hashing::HashCombine(ownerSet, binding)).second;
+}
 
 // Fibonacci-hash a cache-key hash to a power-of-two L1 slot index (256 slots).
 // Mirrors PipelineVariantCache.cpp / the device PipelineCache's L1IndexFor.
@@ -432,7 +448,11 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
 {
     using namespace ::GameEngine::Rendering;
 
-    auto layout = ::GameEngine::Rendering::MaterialBuilder::BuildSetLayout(setMeta);
+    // Kept between calls so that a steady bind builds its layout again without memory requests.
+    // thread_local because record workers build sets at the same time without a lock.
+    thread_local DescriptorSetDesc dsDesc{};
+    MaterialBuilder::FillSetLayout(setMeta, dsDesc.layout);
+    const DescriptorSetLayoutDesc& layout = dsDesc.layout;
 
     // Skip layouts that require UPDATE_AFTER_BIND (e.g. the bindless texture
     // layout). Those can only come from the persistent pool — the binder's
@@ -447,11 +467,10 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
     if (needsUpdateAfterBind)
         return {};
 
-    // Warn-once diagnostics are per-worker thread_local (A2.4-D6): operator[]
-    // mutates on every lookup (default-constructs the slot), so a shared map is
-    // racy under concurrent record. A genuinely-missing binding may then log
-    // once per worker that hits it — harmless, and no lock / no shared state.
-    thread_local std::unordered_map<WarnKey, uint64_t, WarnKeyHash> warnedBindings;
+    // Warn-once mask per worker thread (A2.4-D6): operator[] inserts, so a shared map races under concurrent record.
+    // Only the first bind of a key on a thread inserts; a later bind finds the key and requests no memory.
+    // warnedMask points into the map's storage and stays valid: this call does no other insert.
+    thread_local FastHashMap<WarnKey, uint64_t, WarnKeyHash> warnedBindings;
     uint64_t& warnedMask = warnedBindings[WarnKey{&material, setMeta.Set}];
 
     // One write per resolved binding, in the meta's binding order: the device keys a per-pass set
@@ -490,19 +509,13 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                                       .Offset = e->Offset, .Range = e->Range});
                     break;
                 }
-                // Material params live in the shared MaterialParams SSBO (a
-                // PassResource), so a buffer that resolves from neither
-                // DrawBindings nor PassResources is genuinely unbound. Binding a draw
-                // with an unbound uniform/storage buffer is fatal under descriptor
-                // buffers (garbage device address on fetch), so flag the draw for skip
-                // rather than issuing it — BindMaterialForDraw drops it. Error (not
-                // Warning): a dropped draw + loud log beats a device lost. Throttled
-                // per (material,set,binding) via warnedMask, same as before.
+                // Material params are a PassResource, so a buffer from neither DrawBindings nor PassResources
+                // is unbound, which is fatal under descriptor buffers. Flag the draw for skip (BindMaterialForDraw
+                // drops it) and log an error once per (material, set, binding) on each recording thread.
                 if (outUnresolvable)
                     *outUnresolvable = true;
-                if (b.Binding < kMaxWarnTrackedBinding && !(warnedMask & (1ull << b.Binding)))
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
                 {
-                    warnedMask |= (1ull << b.Binding);
                     Logger::Log::Error(
                         "MaterialBinder: set={} binding={} ('{}') buffer resolves from neither "
                         "DrawBindings nor PassResources — SKIPPING the draw (an unbound descriptor "
@@ -562,9 +575,8 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                 {
                     *outUnresolvable = true;
                 }
-                if (b.Binding < kMaxWarnTrackedBinding && !(warnedMask & (1ull << b.Binding)))
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
                 {
-                    warnedMask |= (1ull << b.Binding);
                     if (fallback.Texture.IsValid())
                         Logger::Log::Warning(
                             "MaterialBinder: set={} binding={} ('{}') texture not resolvable — bound the "
@@ -608,9 +620,8 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                 {
                     writes.push_back({.Binding = b.Binding, .Type = type, .Sampler = sampler});
                 }
-                if (b.Binding < kMaxWarnTrackedBinding && !(warnedMask & (1ull << b.Binding)))
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
                 {
-                    warnedMask |= (1ull << b.Binding);
                     Logger::Log::Warning(
                         "MaterialBinder: set={} binding={} ('{}') sampler not resolvable — bound the "
                         "material sampler",
@@ -628,9 +639,8 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                 // draw rather than issue it, same rule as an unbound buffer.
                 if (outUnresolvable)
                     *outUnresolvable = true;
-                if (b.Binding < kMaxWarnTrackedBinding && !(warnedMask & (1ull << b.Binding)))
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
                 {
-                    warnedMask |= (1ull << b.Binding);
                     Logger::Log::Error(
                         "MaterialBinder: set={} binding={} ('{}') is an acceleration structure, which "
                         "this path has no provider for — SKIPPING the draw. Bind it from the owning "
@@ -651,10 +661,9 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
     if (scope == SetScope::PerPass)
         return m_Device.GetOrCreateDescriptorSet(layout, writes, "MaterialBinder.PassSet");
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout    = std::move(layout);
     dsDesc.transient = true;
     dsDesc.debugName = "MaterialBinder.Set";
+    dsDesc.poolFlags = DescriptorPoolFlags::None;
     const DescriptorSetHandle handle = m_Device.CreateDescriptorSet(dsDesc);
     if (handle.IsValid())
         m_Device.WriteDescriptorSet(handle, writes);
@@ -866,23 +875,24 @@ MaterialBinder::SlotDefault MaterialBinder::ResolveSlotDefault(const DescriptorB
 {
     using namespace ::GameEngine::Rendering;
 
-    auto layout = ::GameEngine::Rendering::MaterialBuilder::BuildSetLayout(setMeta);
+    // Kept between calls, as in BuildSetInternal. thread_local because record workers call this at the same time.
+    thread_local DescriptorSetDesc dsDesc{};
+    MaterialBuilder::FillSetLayout(setMeta, dsDesc.layout);
 
     // UAB layouts can only come from the persistent pool. The bindless
     // short-circuit upstream catches the engine's canonical case; this is a
     // defensive guard mirroring BuildSetInternal.
     const bool needsUpdateAfterBind = std::any_of(
-        layout.bindings.begin(), layout.bindings.end(),
+        dsDesc.layout.bindings.begin(), dsDesc.layout.bindings.end(),
         [](const DescriptorBinding& b) {
             return (b.flags & kDescriptorBindingUpdateAfterBind) != 0;
         });
     if (needsUpdateAfterBind)
         return {};
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout    = std::move(layout);
     dsDesc.transient = true;
     dsDesc.debugName = "MaterialBinder.PipelineSet";
+    dsDesc.poolFlags = DescriptorPoolFlags::None;
     auto handle = m_Device.CreateDescriptorSet(dsDesc);
     if (!handle.IsValid())
         return {};
@@ -898,17 +908,16 @@ MaterialBinder::SlotDefault MaterialBinder::ResolveSlotDefault(const DescriptorB
     // materialless path has no Material* to key on, so it gets its own
     // bookkeeping. A contributor that forgets to populate a required
     // binding would otherwise produce a GPU-side garbage read with zero
-    // CPU diagnostic. Per-worker thread_local (A2.4-D6): operator[] mutates on
-    // every lookup, so a shared map is racy under concurrent record.
-    thread_local std::unordered_map<const ::GameEngine::Rendering::DescriptorSetMeta*, uint64_t>
+    // CPU diagnostic. Per-worker thread_local (A2.4-D6), as in BuildSetInternal: only a key's
+    // first use on a thread inserts, and warnedMask stays valid because this call does no other insert.
+    thread_local FastHashMap<const ::GameEngine::Rendering::DescriptorSetMeta*, uint64_t>
         warnedPipelineBindings;
     uint64_t& warnedMask = warnedPipelineBindings[&setMeta];
     auto warnUnresolved = [&](const ::GameEngine::Rendering::DescriptorBindingMeta& b,
                               const char* kind)
     {
-        if (b.Binding < kMaxWarnTrackedBinding && !(warnedMask & (1ull << b.Binding)))
+        if (ClaimFirstUnresolvedReport(warnedMask, &setMeta, setMeta.Set, b.Binding))
         {
-            warnedMask |= (1ull << b.Binding);
             Logger::Log::Warning(
                 "MaterialBinder.PipelineSet: set={} binding={} ('{}') {} not resolvable",
                 setMeta.Set, b.Binding, b.Name, kind);

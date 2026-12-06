@@ -341,7 +341,7 @@ TEST_F(SplineRecipeBuildStateTests, ARecipeOnASplineOfOnePointFailsWithTheReason
     EXPECT_EQ(m_Controllers.BuildStates().ReasonOf(m_World, road), kSplineTooShortReason);
     const auto failures = m_Controllers.BuildStates().Failures(m_World);
     ASSERT_EQ(failures.size(), 1u);
-    EXPECT_EQ(failures[0].Recipe.id, road.id);
+    EXPECT_EQ(failures[0].Recipe, road);
     EXPECT_TRUE(m_Controllers.BuildStates().IsSceneSettled(m_World)) << "a Failed recipe kept the scene unsettled";
 }
 

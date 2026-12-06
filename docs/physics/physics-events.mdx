@@ -81,8 +81,8 @@ PhysicsEntityEventCallbacks::SubscribeTriggerExit(
 
 ## The data model (ECS mapping)
 
-- `PhysicsECS` reserves backend `BodySettings.userData` for the **ECS entity id**.
-- The Physics backend emits events containing `userDataA/userDataB`, which PhysicsECS converts to `ECS::EntityHandle`.
+- `PhysicsECS` reserves backend `BodySettings.userData` for the body's **entity handle**, stored as `EntityHandle::Bits()`.
+- The Physics backend emits events containing `userDataA/userDataB`, which PhysicsECS converts back with `ECS::EntityHandle::FromBits`.
 
 ## Buffered events (optional, “listen to everything”)
 

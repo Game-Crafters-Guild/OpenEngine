@@ -3,8 +3,10 @@
 #include "Rendering/Core/DescriptorWriter.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
-#include <string>
-#include <unordered_map>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
 
 namespace GameEngine
 {
@@ -12,7 +14,7 @@ namespace Rendering
 {
 
 // Name-based descriptor writer built on top of DescriptorWriter.
-// Resolves binding indices from ShaderMeta for a given set index.
+// Resolves binding names in one set of a ShaderMeta, which must outlive the writer.
 class NamedDescriptorWriter
 {
   public:
@@ -20,191 +22,177 @@ class NamedDescriptorWriter
                           DescriptorSetHandle set,
                           const ShaderMeta& meta,
                           uint32_t setIndex)
-        : m_Writer(device, set)
+        : m_Writer(device, set), m_Meta(&meta), m_SetIndex(setIndex)
     {
-        // Build name -> binding map for the requested set
-        for (const auto& s : meta.Sets)
-        {
-            if (s.Set == setIndex)
-            {
-                for (const auto& b : s.Bindings)
-                {
-                    if (!b.Name.empty())
-                        m_NameToBinding[b.Name] = b.Binding;
-                }
-            }
-        }
     }
+    // The writer reads the meta at each Add, so it cannot keep a temporary.
+    NamedDescriptorWriter(IDevice*, DescriptorSetHandle, const ShaderMeta&&, uint32_t) = delete;
 
-    bool Has(const std::string& name) const { return m_NameToBinding.find(name) != m_NameToBinding.end(); }
+    bool Has(std::string_view name) const { return FindBinding(name).has_value(); }
 
     // Optional guard: allow caller to check if any writes are pending before Flush
     bool HasPendingUpdates() const { return m_Writer.HasPendingUpdates(); }
 
     // Single element helpers
-    NamedDescriptorWriter& AddUniformBuffer(const std::string& name, BufferHandle buf, size_t offset, size_t size)
+    NamedDescriptorWriter& AddUniformBuffer(std::string_view name, BufferHandle buf, size_t offset, size_t size)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddUniformBuffer(it->second, buf, offset, size);
+        TryAddUniformBuffer(name, buf, offset, size);
         return *this;
     }
-    NamedDescriptorWriter& AddStorageBuffer(const std::string& name, BufferHandle buf, size_t offset, size_t size)
+    NamedDescriptorWriter& AddStorageBuffer(std::string_view name, BufferHandle buf, size_t offset, size_t size)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddStorageBuffer(it->second, buf, offset, size);
+        TryAddStorageBuffer(name, buf, offset, size);
         return *this;
     }
-    NamedDescriptorWriter& AddTexture(const std::string& name, TextureHandle tex, uint32_t arrayElement = 0)
+    NamedDescriptorWriter& AddTexture(std::string_view name, TextureHandle tex, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddTexture(it->second, tex, arrayElement);
+        TryAddTexture(name, tex, arrayElement);
         return *this;
     }
-    NamedDescriptorWriter& AddSampler(const std::string& name, SamplerHandle samp, uint32_t arrayElement = 0)
+    NamedDescriptorWriter& AddSampler(std::string_view name, SamplerHandle samp, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddSampler(it->second, samp, arrayElement);
+        TryAddSampler(name, samp, arrayElement);
         return *this;
     }
-    NamedDescriptorWriter& AddCombinedImageSampler(const std::string& name, TextureHandle tex, SamplerHandle samp, uint32_t arrayElement = 0)
+    NamedDescriptorWriter& AddCombinedImageSampler(std::string_view name, TextureHandle tex, SamplerHandle samp, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddCombinedImageSampler(it->second, tex, samp, arrayElement);
+        TryAddCombinedImageSampler(name, tex, samp, arrayElement);
         return *this;
     }
 
     // Array helpers
-    NamedDescriptorWriter& AddUniformBuffers(const std::string& name,
+    NamedDescriptorWriter& AddUniformBuffers(std::string_view name,
                                              const std::vector<BufferHandle>& bufs,
                                              const std::vector<size_t>& offs,
                                              const std::vector<size_t>& sizes)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddUniformBuffers(it->second, bufs, offs, sizes);
+        TryAddUniformBuffers(name, bufs, offs, sizes);
         return *this;
     }
-    NamedDescriptorWriter& AddStorageBuffers(const std::string& name,
+    NamedDescriptorWriter& AddStorageBuffers(std::string_view name,
                                              const std::vector<BufferHandle>& bufs,
                                              const std::vector<size_t>& offs,
                                              const std::vector<size_t>& sizes)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddStorageBuffers(it->second, bufs, offs, sizes);
+        TryAddStorageBuffers(name, bufs, offs, sizes);
         return *this;
     }
-    NamedDescriptorWriter& AddTextures(const std::string& name, const std::vector<TextureHandle>& texs, uint32_t arrayElement = 0)
+    NamedDescriptorWriter& AddTextures(std::string_view name, const std::vector<TextureHandle>& texs, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
-            return *this;
-        m_Writer.AddTextures(it->second, texs, arrayElement);
+        TryAddTextures(name, texs, arrayElement);
         return *this;
     }
 
     // TryAdd variants that return false when the binding name is missing
-    bool TryAddUniformBuffer(const std::string& name, BufferHandle buf, size_t offset, size_t size)
+    bool TryAddUniformBuffer(std::string_view name, BufferHandle buf, size_t offset, size_t size)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddUniformBuffer(it->second, buf, offset, size);
+        m_Writer.AddUniformBuffer(*binding, buf, offset, size);
         return true;
     }
-    bool TryAddStorageBuffer(const std::string& name, BufferHandle buf, size_t offset, size_t size)
+    bool TryAddStorageBuffer(std::string_view name, BufferHandle buf, size_t offset, size_t size)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddStorageBuffer(it->second, buf, offset, size);
+        m_Writer.AddStorageBuffer(*binding, buf, offset, size);
         return true;
     }
-    bool TryAddTexture(const std::string& name, TextureHandle tex, uint32_t arrayElement = 0)
+    bool TryAddTexture(std::string_view name, TextureHandle tex, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddTexture(it->second, tex, arrayElement);
+        m_Writer.AddTexture(*binding, tex, arrayElement);
         return true;
     }
     // No silent Add* twin on purpose: an unbound acceleration structure is not
     // a dimmer frame, it is a ray query reading an unwritten descriptor slot.
     // Callers must handle the miss.
-    bool TryAddAccelerationStructure(const std::string& name, TlasSlotHandle tlas)
+    bool TryAddAccelerationStructure(std::string_view name, TlasSlotHandle tlas)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddAccelerationStructure(it->second, tlas);
+        m_Writer.AddAccelerationStructure(*binding, tlas);
         return true;
     }
-    bool TryAddSampler(const std::string& name, SamplerHandle samp, uint32_t arrayElement = 0)
+    bool TryAddSampler(std::string_view name, SamplerHandle samp, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddSampler(it->second, samp, arrayElement);
+        m_Writer.AddSampler(*binding, samp, arrayElement);
         return true;
     }
-    bool TryAddCombinedImageSampler(const std::string& name, TextureHandle tex, SamplerHandle samp, uint32_t arrayElement = 0)
+    bool TryAddCombinedImageSampler(std::string_view name, TextureHandle tex, SamplerHandle samp, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddCombinedImageSampler(it->second, tex, samp, arrayElement);
+        m_Writer.AddCombinedImageSampler(*binding, tex, samp, arrayElement);
         return true;
     }
-    bool TryAddTextures(const std::string& name, const std::vector<TextureHandle>& texs, uint32_t arrayElement = 0)
+    bool TryAddTextures(std::string_view name, const std::vector<TextureHandle>& texs, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddTextures(it->second, texs, arrayElement);
+        m_Writer.AddTextures(*binding, texs, arrayElement);
         return true;
     }
-    bool TryAddSamplers(const std::string& name, const std::vector<SamplerHandle>& samps, uint32_t arrayElement = 0)
+    bool TryAddSamplers(std::string_view name, const std::vector<SamplerHandle>& samps, uint32_t arrayElement = 0)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddSamplers(it->second, samps, arrayElement);
+        m_Writer.AddSamplers(*binding, samps, arrayElement);
         return true;
     }
-    bool TryAddUniformBuffers(const std::string& name, const std::vector<BufferHandle>& bufs, const std::vector<size_t>& offs, const std::vector<size_t>& sizes)
+    bool TryAddUniformBuffers(std::string_view name, const std::vector<BufferHandle>& bufs, const std::vector<size_t>& offs, const std::vector<size_t>& sizes)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddUniformBuffers(it->second, bufs, offs, sizes);
+        m_Writer.AddUniformBuffers(*binding, bufs, offs, sizes);
         return true;
     }
-    bool TryAddStorageBuffers(const std::string& name, const std::vector<BufferHandle>& bufs, const std::vector<size_t>& offs, const std::vector<size_t>& sizes)
+    bool TryAddStorageBuffers(std::string_view name, const std::vector<BufferHandle>& bufs, const std::vector<size_t>& offs, const std::vector<size_t>& sizes)
     {
-        auto it = m_NameToBinding.find(name);
-        if (it == m_NameToBinding.end())
+        const std::optional<uint32_t> binding = FindBinding(name);
+        if (!binding)
             return false;
-        m_Writer.AddStorageBuffers(it->second, bufs, offs, sizes);
+        m_Writer.AddStorageBuffers(*binding, bufs, offs, sizes);
         return true;
     }
 
     void Flush() { m_Writer.Flush(); }
 
   private:
+    // The binding that `name` has in the set; the last declaration of a name wins. An empty name has none.
+    std::optional<uint32_t> FindBinding(std::string_view name) const
+    {
+        std::optional<uint32_t> found;
+        if (name.empty())
+            return found;
+        for (const auto& s : m_Meta->Sets)
+        {
+            if (s.Set != m_SetIndex)
+                continue;
+            for (const auto& b : s.Bindings)
+            {
+                if (b.Name == name)
+                    found = b.Binding;
+            }
+        }
+        return found;
+    }
+
     DescriptorWriter m_Writer;
-    std::unordered_map<std::string, uint32_t> m_NameToBinding;
+    const ShaderMeta* m_Meta = nullptr;
+    uint32_t m_SetIndex = 0;
 };
 
 } // namespace Rendering

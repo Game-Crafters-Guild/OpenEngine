@@ -20,6 +20,10 @@ namespace GameEngine::Editor::TestStubs
 /// SceneViewportLeafStubs.cpp defines it. It is empty by default. A test that sets it clears it at the end.
 std::string& OverlayHoverText();
 
+/// The camera history steps SceneViewController took in SceneViewportTests: -1 for each step back, +1 for each step
+/// forward. A test that reads it sets it to 0 first.
+int& CameraHistorySteps();
+
 /// What one overlay of a pane last read in SceneViewportTests: the stub overlays of SceneViewportLeafStubs.cpp
 /// write it on Tick and on each setter call.
 struct OverlayRecord

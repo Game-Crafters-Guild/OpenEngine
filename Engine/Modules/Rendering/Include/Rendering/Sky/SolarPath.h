@@ -17,7 +17,8 @@ namespace Rendering {
 ///
 /// The hour is local apparent solar time: 12:00 is always solar noon. There is no longitude, time
 /// zone or equation of time. Up is world +Y everywhere, so the path does not follow a curved
-/// planet's local vertical.
+/// planet's local vertical; the sky reads a planet's hour from a direction in the horizon frame of the
+/// ground under the camera (SkyHorizonDirection).
 
 /// 21 March in a non-leap year: the day the declination is exactly zero.
 inline constexpr int32_t kMarchEquinoxDay = 80;
@@ -125,6 +126,14 @@ inline Mathematics::Vector3 SolarDirection(const SolarFrame& frame, float cosThe
         frame.CosDeclination * (cosTheta * frame.East.y + sinTheta * frame.Meridian.y) + frame.SinDeclination * frame.Pole.y,
         frame.CosDeclination * (cosTheta * frame.East.z + sinTheta * frame.Meridian.z) + frame.SinDeclination * frame.Pole.z);
 }
+
+/// The angle theta of `hours` of solar time on the day's circle: (hours / 24 - 1/4) * 2 pi, with the
+/// hour wrapped into [0, 24). The one mapping from an hour to the sun's place.
+float SolarHourAngleRadians(float hours);
+
+/// The direction toward the sun at `hours` of solar time on `frame`'s day: SolarDirection at
+/// SolarHourAngleRadians(hours).
+Mathematics::Vector3 SolarDirectionAtHour(const SolarFrame& frame, float hours);
 
 /// The solar hour, in [0, 24), whose direction is nearest `direction`: the hour angle of its
 /// projection onto the celestial equator. Exact for a direction on the day's circle.

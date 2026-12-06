@@ -19,6 +19,8 @@
 #include "Spline/SplineEvaluator.h"
 #include "SplineGeometry/SplineProfile.h"
 #include "SplineGeometry/SplineStripBuilder.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 
 #include <gtest/gtest.h>
 
@@ -26,10 +28,9 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
-#include <map>
-#include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -96,7 +97,7 @@ WallRun BuildWall(const Spline::SplineData& data, const Ground& ground,
 {
     const SG::SplineProfile profile = SplineRecipes::BuildWallProfile(recipe);
     const Mathematics::Matrix4x4& placer = options.Placer;
-    const Mathematics::Matrix4x4 invPlacer = SplineLayout::InvertPlacerWorld(placer.Data());
+    const Mathematics::Matrix4x4 invPlacer = SplineLayout::InvertPlacerWorld(placer);
     const SplineRecipes::SweepShape shape = SplineRecipes::SweepShapeForWall(recipe);
     const SplineRecipes::SweepSamples samples = SplineRecipes::SampleSweepCenterline(
         data, SplineLayout::CenterlineSampleCount(data.TotalArcLength), placer, shape);
@@ -178,7 +179,7 @@ uint32 InvertedSideTriangles(const SG::SplineStripMesh& mesh)
 // at each ring position, keyed by the position's bits: a welded surface reaches
 // every ring position from both sides. Crease pairs and a welded loop's seam put
 // two rings on one set of positions, which this counts as one.
-std::map<std::tuple<uint32, uint32, uint32>, uint32> BandsPerRingPosition(const WallRun& run)
+FlatMap<std::tuple<uint32, uint32, uint32>, uint32> BandsPerRingPosition(const WallRun& run)
 {
     const auto key = [](const V3& p)
     {
@@ -186,15 +187,15 @@ std::map<std::tuple<uint32, uint32, uint32>, uint32> BandsPerRingPosition(const 
         std::memcpy(bits, &p, sizeof(bits));
         return std::tuple<uint32, uint32, uint32>{bits[0], bits[1], bits[2]};
     };
-    std::map<std::tuple<uint32, uint32, uint32>, uint32> bands;
+    FlatMap<std::tuple<uint32, uint32, uint32>, uint32> bands;
     for (const SG::SplineStripMesh& mesh : run.Chunks)
     {
         const uint32 ringVertices = mesh.RingCount * mesh.RingVertexCount;
         for (uint32 v = 0; v < ringVertices; ++v)
-            bands.emplace(key(mesh.Vertices[v].Position), 0u);
+            bands.GetOrInsert(key(mesh.Vertices[v].Position));
         // Each band is two triangles per profile edge; count a band once per
         // ring position it touches.
-        std::set<std::pair<uint32, std::tuple<uint32, uint32, uint32>>> seen;
+        FlatSet<std::pair<uint32, std::tuple<uint32, uint32, uint32>>> seen;
         for (size_t t = 0; t + 2u < mesh.Indices.size(); t += 3u)
         {
             for (size_t i = t; i < t + 3u; ++i)
@@ -206,8 +207,8 @@ std::map<std::tuple<uint32, uint32, uint32>, uint32> BandsPerRingPosition(const 
                                               mesh.Indices[t + 2u]}) /
                                     mesh.RingVertexCount;
                 const auto position = key(mesh.Vertices[v].Position);
-                if (seen.emplace(band, position).second)
-                    ++bands[position];
+                if (seen.Insert({band, position}))
+                    ++bands.GetOrInsert(position);
             }
         }
     }
@@ -442,18 +443,18 @@ TEST(SplineSweepWall, ACornerPastTheMiterLimitIsReportedOncePerChange)
         << hairpin[0];
     EXPECT_EQ(hairpin[0].rfind("SplineWall: ", 0), 0u) << "the line opens with the recipe's name";
 
-    EXPECT_TRUE(SplineRecipes::ReportRecipeValidation(hairpin, "Keep Wall", 7u, logged));
+    EXPECT_TRUE(SplineRecipes::ReportRecipeValidation(hairpin, "Keep Wall", GameEngine::ECS::EntityHandle{7u, 1u}, logged));
     EXPECT_FALSE(SplineRecipes::ReportRecipeValidation(SplineRecipes::CornerValidation("SplineWall", wallTurning(150.0f).Issues),
-                                                "Keep Wall", 7u, logged));
+                                                "Keep Wall", GameEngine::ECS::EntityHandle{7u, 1u}, logged));
     EXPECT_FALSE(SplineRecipes::ReportRecipeValidation(SplineRecipes::CornerValidation("SplineWall", wallTurning(140.0f).Issues),
-                                                "Keep Wall", 7u, logged));
+                                                "Keep Wall", GameEngine::ECS::EntityHandle{7u, 1u}, logged));
 
     const std::vector<std::string> fixed = SplineRecipes::CornerValidation("SplineWall", wallTurning(90.0f).Issues);
     EXPECT_TRUE(fixed.empty());
-    EXPECT_FALSE(SplineRecipes::ReportRecipeValidation(fixed, "Keep Wall", 7u, logged));
+    EXPECT_FALSE(SplineRecipes::ReportRecipeValidation(fixed, "Keep Wall", GameEngine::ECS::EntityHandle{7u, 1u}, logged));
     EXPECT_TRUE(logged.empty());
 
-    EXPECT_TRUE(SplineRecipes::ReportRecipeValidation(hairpin, "Keep Wall", 7u, logged));
+    EXPECT_TRUE(SplineRecipes::ReportRecipeValidation(hairpin, "Keep Wall", GameEngine::ECS::EntityHandle{7u, 1u}, logged));
 }
 
 // The wall reads no width channel: a 2 m wall on a spline whose points carry a

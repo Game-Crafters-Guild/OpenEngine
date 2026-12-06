@@ -27,7 +27,7 @@ namespace GameEngine.Scripting
     {
         private sealed class Listener
         {
-            public Listener(string eventLabel, uint scope, Delegate handler, AssemblyLoadContext? owner)
+            public Listener(string eventLabel, Entity scope, Delegate handler, AssemblyLoadContext? owner)
             {
                 EventLabel = eventLabel;
                 Scope = scope;
@@ -36,7 +36,7 @@ namespace GameEngine.Scripting
             }
 
             public string EventLabel { get; }
-            public uint Scope { get; }
+            public Entity Scope { get; }
             // Null once the owner's context unloads: the listener waits for the engine to end it, and is not called.
             public Delegate? Handler { get; set; }
             public AssemblyLoadContext? Owner { get; }
@@ -66,7 +66,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>Records a listener before its subscribe call and returns its token.</summary>
-        public static nint Add(string eventLabel, uint scope, Delegate handler)
+        public static nint Add(string eventLabel, Entity scope, Delegate handler)
         {
             AssemblyLoadContext? owner = ResolveCollectibleOwner(handler);
             nint token;
@@ -107,7 +107,7 @@ namespace GameEngine.Scripting
         /// The engine's subscription of the listener a `-=` removes: the newest live one with the same event, entity and
         /// handler, as a C# event removes the last matching handler.
         /// </summary>
-        public static bool TryFind(string eventLabel, uint scope, Delegate handler, out nint token, out ulong subscription)
+        public static bool TryFind(string eventLabel, Entity scope, Delegate handler, out nint token, out ulong subscription)
         {
             token = 0;
             subscription = 0;

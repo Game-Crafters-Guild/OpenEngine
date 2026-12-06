@@ -1,7 +1,11 @@
 #include "Assets/Packages/PackageVersion.h"
 
+#include "Types/ParseNumber.h"
+#include "Types/StringUtils.h"
+
 #include <cctype>
-#include <charconv>
+#include <cstdint>
+#include <optional>
 
 namespace GameEngine
 {
@@ -19,8 +23,11 @@ bool TryParseNumericPart(std::string_view text, int& out)
             return false;
     }
     // Leading zeros are tolerated (npm forbids them; not worth a loud error here).
-    const auto result = std::from_chars(text.data(), text.data() + text.size(), out);
-    return result.ec == std::errc{};
+    const std::optional<uint64_t> value = ParseUnsigned(text);
+    if (!value)
+        return false;
+    out = static_cast<int>(*value);
+    return true;
 }
 
 void SetError(std::string* outError, std::string message)
@@ -110,11 +117,7 @@ bool PackageVersionRange::TryParse(std::string_view text, PackageVersionRange& o
 {
     out = PackageVersionRange{};
 
-    // Trim whitespace.
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
-        text.remove_prefix(1);
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
-        text.remove_suffix(1);
+    text = TrimWhitespaceView(text);
 
     if (text.empty() || text == "*")
     {
@@ -132,12 +135,11 @@ bool PackageVersionRange::TryParse(std::string_view text, PackageVersionRange& o
         out.RangeKind = Kind::Tilde;
         text.remove_prefix(1);
     }
-    else if (text.rfind(">=", 0) == 0)
+    else if (text.starts_with(">="))
     {
         out.RangeKind = Kind::GreaterOrEqual;
         text.remove_prefix(2);
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
-            text.remove_prefix(1);
+        text = TrimWhitespaceView(text);
     }
     else
     {

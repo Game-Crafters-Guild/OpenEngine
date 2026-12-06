@@ -1,18 +1,19 @@
-// Regression tests for World::Clear() side-table state.
-//
-// World::Clear() resets archetypes/metadata/freeIndices but historically never
-// touched the UnresolvedComponentStore (preserved scene components whose type
-// was unknown at load time) or the singleton map. Because entity indices AND
-// versions restart after Clear, a stale preserved-component entry keyed by an
-// old EntityHandle would attach to whichever new entity recycles that handle,
-// and reopening a scene accumulated duplicate preserved sections.
+// World::Clear() side-table state: the UnresolvedComponentStore, the singletons and the command
+// buffers. Entity indices and versions restart after Clear, so an entry keyed by an old
+// EntityHandle must not survive it.
 
 #include "ECS/Entity.h"
 #include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "WorldTestAccess.h"
+
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+using namespace GameEngine;
 using namespace GameEngine::ECS;
 
 namespace WorldClearStateTestTypes
@@ -52,7 +53,7 @@ TEST(WorldClearStateTest, RecycledHandleDoesNotInheritPreservedComponents)
     // Entity indices and versions restart after Clear, so the first entity
     // created afterwards recycles the exact same packed handle.
     EntityHandle recycled = world.CreateEntity();
-    ASSERT_EQ(recycled.id, before.id)
+    ASSERT_EQ(recycled, before)
         << "precondition: handle must actually be recycled for this test to bite";
 
     const UnresolvedComponentStore* store = world.TryGetUnresolvedComponents();
@@ -72,6 +73,58 @@ TEST(WorldClearStateTest, ClearRemovesSingletons)
     world.Clear();
 
     EXPECT_FALSE(world.HasSingleton<ClearProbeSingleton>());
+}
+
+// Each scene load clears the world. A thread that defers a command in every round keeps the one
+// command buffer it made in the first round.
+TEST(WorldClearStateTest, ClearKeepsTheCallingThreadsCommandBuffer)
+{
+    constexpr std::size_t kRounds = 8;
+    World world;
+
+    std::vector<std::size_t> buffersAfterRound;
+    for (std::size_t round = 0; round < kRounds; ++round)
+    {
+        world.DestroyEntity(world.CreateEntity());
+        world.ProcessCommands();
+        ASSERT_EQ(world.GetEntityCount(), 0u) << "the deferred destroy was not applied";
+        world.Clear();
+        buffersAfterRound.push_back(WorldTestAccess::CommandBufferCount(world));
+    }
+
+    EXPECT_EQ(buffersAfterRound, std::vector<std::size_t>(kRounds, 1u));
+}
+
+// A Clear on another thread leaves a worker's entry for the world valid: the entry names the
+// worker's drained buffer, the worker defers into it again, and the next drain applies the command.
+TEST(WorldClearStateTest, AWorkerKeepsItsCommandBufferAcrossAClear)
+{
+    JobSystem::WorkStealingThreadPool jobSystem(1);
+    World world(&jobSystem);
+    std::thread::id firstThread;
+    std::thread::id secondThread;
+
+    const EntityHandle first = world.CreateEntity();
+    jobSystem.Submit([&world, &firstThread, first] {
+        firstThread = std::this_thread::get_id();
+        world.DestroyEntity(first);
+    }).Wait();
+    world.ProcessCommands();
+    ASSERT_EQ(world.GetEntityCount(), 0u);
+    world.Clear();
+
+    const EntityHandle second = world.CreateEntity();
+    jobSystem.Submit([&world, &secondThread, second] {
+        secondThread = std::this_thread::get_id();
+        world.DestroyEntity(second);
+    }).Wait();
+    ASSERT_NE(firstThread, std::this_thread::get_id()) << "precondition: the job ran on a worker";
+    ASSERT_EQ(firstThread, secondThread) << "precondition: one worker deferred both commands";
+
+    EXPECT_EQ(WorldTestAccess::CommandBufferCount(world), 1u);
+    world.ProcessCommands();
+    EXPECT_FALSE(world.IsValid(second));
+    EXPECT_EQ(world.GetEntityCount(), 0u);
 }
 
 // A snapshot restore (leaving play mode, a snapshot undo or redo) brings back the same document with

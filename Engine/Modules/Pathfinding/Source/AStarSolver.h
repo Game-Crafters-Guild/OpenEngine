@@ -48,8 +48,6 @@ private:
 
     GoalSideStep ExpandGoalSide(const GridMap::ReadView& grid, uint32 agentCellRadius,
                                 std::vector<uint32>& goalSideCells, size_t& goalSideNext);
-    void GetNeighbors(const GridMap::ReadView& grid, uint32 cellIndex,
-                      uint32* outNeighbors, float32* outBaseCosts, uint32& outCount) const;
     float32 Heuristic(const GridMap::ReadView& grid, uint32 from, uint32 to) const;
     void BeginGeneration();
     void Visit(uint32 cellIndex);

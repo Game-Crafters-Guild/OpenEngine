@@ -5,10 +5,15 @@
 // still holds is read by the next session.
 #include <gtest/gtest.h>
 
+#include "Core/WindowInputRouter.h"
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
+#include "IsolatedUIFixture.h"
 #include "Mathematics/Vector2.h"
+#include "Platform/Window.h"
 #include "PlayMode/RuntimeInputConnection.h"
+
+#include <cmath>
 
 using namespace GameEngine;
 
@@ -57,4 +62,39 @@ TEST(RuntimeInputConnectionTests, ConnectingReportsTheWindowsFocus)
     Editor::DisconnectRuntimeInput(runtimeInput);
     Editor::ConnectRuntimeInput(runtimeInput, /*windowFocused=*/false);
     EXPECT_FALSE(runtimeInput.IsWindowFocused());
+}
+
+// The game reads the pointer local to the Game View's viewport, in UI units (the router's map). At a UI
+// scale of 1.5 the published size is the pointer's position at the viewport's far corner, and its pixels
+// per unit give the pixels the Game View draws (layout size times the UI scale, rounded).
+TEST(RuntimeInputConnectionTests, ThePublishedSurfaceIsTheViewportInThePointersUnitsAndPixels)
+{
+    constexpr float kUiScale = 1.5f;
+    UITesting::IsolatedUIFixture fx;
+    const bool built = fx.Build(kUiScale, R"(<uielement id="root"><uielement id="viewport"/></uielement>)",
+                                R"(#root { width: 100%; height: 100%; }
+#viewport { position: absolute; left: 120px; top: 60px; width: 641px; height: 361px; })");
+    if (!fx.DeviceAvailable())
+        GTEST_SKIP() << fx.Diagnostic();
+    ASSERT_TRUE(built) << fx.Diagnostic();
+    const UIElement* viewport = fx.Element("viewport");
+    ASSERT_NE(viewport, nullptr);
+
+    Input::InputSystem runtimeInput{Input::SinkRole::Gameplay};
+    Editor::PublishPlaySurfaceSize(runtimeInput, *viewport, fx.Manager().GetContentScale());
+
+    // A window with no platform window behind it has one client unit per pixel, as on Windows.
+    Platform::Window window;
+    const float farClientX = (viewport->GetLayoutX() + viewport->GetLayoutWidth()) * kUiScale;
+    const float farClientY = (viewport->GetLayoutY() + viewport->GetLayoutHeight()) * kUiScale;
+    float farX = 0.0f;
+    float farY = 0.0f;
+    WindowInputRouter::ClientToSurfaceLocal(&window, &fx.Manager(), viewport->GetLayoutX(), viewport->GetLayoutY(),
+                                            farClientX, farClientY, farX, farY);
+    const Mathematics::Vector2 size = runtimeInput.GetPlaySurfaceSize();
+    EXPECT_NEAR(size.x, farX, 1e-3f);
+    EXPECT_NEAR(size.y, farY, 1e-3f);
+    EXPECT_FLOAT_EQ(runtimeInput.GetPlaySurfacePixelsPerUnit(), kUiScale);
+    EXPECT_EQ(std::lround(size.x * runtimeInput.GetPlaySurfacePixelsPerUnit()),
+              std::lround(viewport->GetLayoutWidth() * fx.Manager().GetContentScale()));
 }

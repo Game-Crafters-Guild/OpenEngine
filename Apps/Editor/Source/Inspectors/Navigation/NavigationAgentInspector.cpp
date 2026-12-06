@@ -27,9 +27,9 @@ namespace
 using Components::NavigationAgent;
 using InspectorDrag::CommitComponentWithUndo;
 
-constexpr std::array<std::string_view, 9> kMovementFields = {
-    "Speed",       "Acceleration",     "StoppingDistance", "Radius",        "Height",
-    "SmoothPaths", "AvoidanceQuality", "SeparationWeight", "ReplanInterval",
+constexpr std::array<std::string_view, 10> kMovementFields = {
+    "Speed",  "Acceleration", "TurnSpeed",        "StoppingDistance", "Radius",
+    "Height", "SmoothPaths",  "AvoidanceQuality", "SeparationWeight", "ReplanInterval",
 };
 
 // Failed orders read as errors, orders held back by a reason as warnings, the rest as information.

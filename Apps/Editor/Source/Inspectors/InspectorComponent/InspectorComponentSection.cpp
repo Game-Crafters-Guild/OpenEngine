@@ -9,11 +9,13 @@
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace GameEngine::InspectorUI
 {
@@ -102,6 +104,34 @@ Foldout* AddComponentSection(UIElement* parent, std::string_view key, std::strin
 
     parent->AddChild(std::move(section));
     return raw;
+}
+
+void MoveSectionExpandedState(std::string_view keyPrefix, std::string_view keySuffix, std::uint32_t source,
+                              std::uint32_t destination, bool expandedByDefault)
+{
+    if (source == destination)
+        return;
+    std::vector<bool*> flags;
+    std::vector<bool> states;
+    for (std::uint32_t i = std::min(source, destination); i <= std::max(source, destination); ++i)
+    {
+        std::string key(keyPrefix);
+        key += std::to_string(i);
+        key += keySuffix;
+        flags.push_back(&ExpandedFlag(key, expandedByDefault));
+        states.push_back(*flags.back());
+    }
+    if (destination > source)
+        std::rotate(states.begin(), states.begin() + 1, states.end());
+    else
+        std::rotate(states.begin(), states.end() - 1, states.end());
+    for (size_t i = 0; i < flags.size(); ++i)
+        *flags[i] = states[i];
+}
+
+void SetSectionExpanded(std::string_view key, bool expanded)
+{
+    ExpandedFlag(key, expanded) = expanded;
 }
 
 void AddSectionEnableToggle(Foldout* section, bool enabled, const std::string& tooltip,

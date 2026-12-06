@@ -112,3 +112,15 @@ TEST(NumberFormat, CanonicalNumbersRoundTripIncludingSubnormals)
     EXPECT_EQ("1.25", NumberFormat::CanonicalFloat("1.25f").Text);
     EXPECT_EQ("2.5", NumberFormat::CanonicalDouble("2.50").Text);
 }
+
+// A vertical tab and a form feed are C++ white space: around a literal, and between a minus and its digits, they go.
+TEST(NumberFormat, LiteralsBetweenVerticalTabsAndFormFeedsKeepTheirValue)
+{
+    using NumberFormat::LiteralStatus;
+    const auto integer = NumberFormat::CanonicalInteger("\v-\f42u\f");
+    EXPECT_EQ(LiteralStatus::Ok, integer.Status);
+    EXPECT_EQ("-42", integer.Text);
+    EXPECT_EQ("1.25", NumberFormat::CanonicalFloat("\f1.25f\v").Text);
+    EXPECT_EQ("2.5", NumberFormat::CanonicalDouble("\v2.5\f").Text);
+    EXPECT_EQ(3.5, NumberFormat::ParseDouble("\f3.5\v").value_or(0.0));
+}

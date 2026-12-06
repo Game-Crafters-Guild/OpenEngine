@@ -2,11 +2,7 @@
 
 #include "TerrainECS/TerrainAtlas.h"
 #include "TerrainECS/TerrainService.h"
-#include "Components/Transform.h"
 #include "Core/CpuProfiler.h"
-#include "ECS/Query.h"
-#include "ECS/World.h"
-#include "PhysicsECS/Components/PhysicsBody.h"
 #include "CBTTerrain/CBTLayout.h"
 #include "PageStreaming/PageCache.h"
 #include "PageStreaming/PageTableEntry.h"
@@ -22,6 +18,7 @@
 #include <cstring>
 #include <format>
 #include <iterator>
+#include <numbers>
 
 namespace GameEngine::TerrainECS
 {
@@ -59,22 +56,6 @@ struct FaceSideReach
     float32 AlongMax = 0.0f;
 };
 
-// Grows `rect` (or starts it, when `any` is false) to hold terrain-UV rect [minU, maxU] x [minV, maxV].
-void UniteDirty(uint32 terrainKey, uint32 generation, float32 minU, float32 minV, float32 maxU, float32 maxV,
-                HeightPageDirtyRect& rect, bool& any)
-{
-    if (!any)
-    {
-        rect = HeightPageDirtyRect{terrainKey, generation, minU, minV, maxU, maxV};
-        any = true;
-        return;
-    }
-    rect.MinU = std::min(rect.MinU, minU);
-    rect.MinV = std::min(rect.MinV, minV);
-    rect.MaxU = std::max(rect.MaxU, maxU);
-    rect.MaxV = std::max(rect.MaxV, maxV);
-}
-
 // The page table's budget under `profile`.
 PageTableBudget TableBudget(const HeightPageProfile& profile)
 {
@@ -91,15 +72,83 @@ PageStreaming::PageResidencyBudget ResidencyBudget(const HeightPageProfile& prof
     return budget;
 }
 
-// The level-0 pages of one CPU window.
-constexpr uint64 kPagesPerWindow = 4;
-// Body windows may hold 1 / this of the CPU height pages' budget (desktop 64 MiB: 62 bodies; Steam
-// Deck 32 MiB: 31), and so may a whole level 0; the rest stays with the camera windows and the
-// pinned levels.
-constexpr uint64 kBodyWindowBudgetDivisor = 4;
+// The ground points' windows may add level-0 pages for 1 / this of the CPU height pages' budget
+// (desktop 64 MiB: 248 pages; Steam Deck 32 MiB: 124), and a whole level 0 may hold as much; the rest
+// stays with the camera windows and the pinned levels.
+constexpr uint64 kPointWindowBudgetDivisor = 4;
+// The most pages that one point's window costs the share: a flat window's four. A planet window past a
+// cube edge holds up to six, so the share serves 62 separate places on desktop and 31 on Steam Deck
+// on every terrain, and holds up to 1.5 times its pages on a planet.
+constexpr std::size_t kMostSharePagesPerWindow = 4;
+// A rise of the points with no window logs again at twice the last logged count.
+constexpr std::size_t kPointsPastShareLogAgainFactor = 2;
+// The look-ahead of a fast body (design ground-collision-streaming 7): its windows where it will be after
+// this time and halfway there. A new page takes about 0.1 to 0.2 s to get a built collider (estimated).
+constexpr float32 kLookAheadSeconds = 0.25f;
+constexpr float32 kLookAheadHalfway = 0.5f;
+
+// The level-0 pages that the ground points' windows may add under `profile`.
+std::size_t PointWindowSharePages(const HeightPageProfile& profile)
+{
+    const uint64 pageBytes = static_cast<uint64>(PageStreaming::kPageSampleCount) * sizeof(float32);
+    return static_cast<std::size_t>(profile.CpuBytes / kPointWindowBudgetDivisor / pageBytes);
+}
+
+// The ground streaming sources' windows take at most 1 / this of the point windows' share, so sources
+// never take the windows of the bodies and characters (design ground-collision-streaming 4.1).
+constexpr std::size_t kSourceShareDivisor = 4;
+
+std::size_t SourceSharePages(const HeightPageProfile& profile)
+{
+    return PointWindowSharePages(profile) / kSourceShareDivisor;
+}
+
+// The tangent axes of a planet source's disc start from world +Y, or from +X where the planet's up is within
+// this cosine of +Y.
+constexpr float32 kPlanetDiscReferenceLimit = 0.9f;
+
+// The centers of the windows that cover the disc of `radius` meters around `center` in the plane of the
+// unit axes `axisA` and `axisB`: one center per `spacing` meters on each axis, each covering the square of
+// `spacing` around it; only `center` for a radius of 0.
+void AppendDiscWindowCenters(const Mathematics::Vector3& center, float32 radius, float32 spacing,
+                             const Mathematics::Vector3& axisA, const Mathematics::Vector3& axisB,
+                             std::vector<Mathematics::Vector3>& out)
+{
+    const int32 reach = static_cast<int32>(std::ceil(radius / spacing));
+    for (int32 b = -reach; b <= reach; ++b)
+        for (int32 a = -reach; a <= reach; ++a)
+        {
+            // The point of the center's square nearest `center`.
+            const float32 nearA = std::max(static_cast<float32>(std::abs(a)) - 0.5f, 0.0f) * spacing;
+            const float32 nearB = std::max(static_cast<float32>(std::abs(b)) - 0.5f, 0.0f) * spacing;
+            if (nearA * nearA + nearB * nearB <= radius * radius)
+                out.push_back(center + axisA * (static_cast<float32>(a) * spacing) +
+                              axisB * (static_cast<float32>(b) * spacing));
+        }
+}
+
+// What the log says about a count of points with no window against the count it named last: a line each
+// time the count leaves zero and each time it returns to zero. Between those, a new line comes only when
+// the count is at least twice the logged count.
+enum class PastShareLog
+{
+    None,
+    Rise,
+    Clear,
+};
+
+PastShareLog PastShareLogChange(std::size_t pastShare, std::size_t logged)
+{
+    if (pastShare != 0 && (logged == 0 || pastShare >= kPointsPastShareLogAgainFactor * logged))
+        return PastShareLog::Rise;
+    if (pastShare == 0 && logged != 0)
+        return PastShareLog::Clear;
+    return PastShareLog::None;
+}
+
 // A terrain whose level 0 has at most one tile's pages (kMaxTileResolution samples a side: 9 x 9)
 // keeps its whole level 0 in its CPU window, so every point of it has a page collider, while the
-// level fits 1 / kBodyWindowBudgetDivisor of the CPU budget: 81 float pages are 5.2 MiB, inside the
+// level fits 1 / kPointWindowBudgetDivisor of the CPU budget: 81 float pages are 5.2 MiB, inside the
 // 16 MiB of desktop and the 8 MiB of Steam Deck.
 constexpr uint32 kTilePagesPerAxis =
     (Terrain::kMaxTileResolution + PageStreaming::kPageOwnedSamples - 1u) / PageStreaming::kPageOwnedSamples;
@@ -119,14 +168,15 @@ void WindowAxis(float32 c, uint32 pages, uint32& own, uint32& neighbor)
 // The level-0 pages of the CPU window around `center` (design D3: two pages wide): on each axis the
 // page under the center and its neighbor on the nearer side, so the center has at least half a page
 // of level-0 samples on every side; the page under the center first. Nothing for a center more than
-// a page off the footprint.
+// a page off the footprint. The offset from the exact corner, where the CPU readers find their page,
+// is subtracted in double and rounded once.
 void AppendWindowPages(const PageRequestTerrain& shape, const PageStreaming::PageStoreLevel& level0,
-                       const Mathematics::Vector3& center, std::vector<PageStreaming::PageAddress>& out)
+                       const Mathematics::WorldPosition& center, std::vector<PageStreaming::PageAddress>& out)
 {
-    const float32 pageMetersX = shape.Level0TexelX * static_cast<float32>(PageStreaming::kPageOwnedSamples);
-    const float32 pageMetersZ = shape.Level0TexelZ * static_cast<float32>(PageStreaming::kPageOwnedSamples);
-    const float32 x = (center.x - shape.OriginX) / pageMetersX;
-    const float32 z = (center.z - shape.OriginZ) / pageMetersZ;
+    const float32 pageMetersX = shape.Level0TexelX() * static_cast<float32>(PageStreaming::kPageOwnedSamples);
+    const float32 pageMetersZ = shape.Level0TexelZ() * static_cast<float32>(PageStreaming::kPageOwnedSamples);
+    const float32 x = static_cast<float32>(center.X - shape.Corner.ExactX()) / pageMetersX;
+    const float32 z = static_cast<float32>(center.Z - shape.Corner.ExactZ()) / pageMetersZ;
     const float32 pagesX = static_cast<float32>(level0.PagesX);
     const float32 pagesZ = static_cast<float32>(level0.PagesZ);
     if (!(x >= -1.0f && x <= pagesX + 1.0f && z >= -1.0f && z <= pagesZ + 1.0f))
@@ -155,7 +205,44 @@ void AppendWholeLevel0(const PageStreaming::PageStoreLevel& level0, uint64 cpuBy
 }
 
 // Whether `a` and `b` hold the same points bit for bit.
-bool SameBits(std::span<const Mathematics::Vector3> a, std::span<const Mathematics::Vector3> b)
+template <typename Point>
+bool SameBits(std::span<const Point> a, std::span<const Point> b)
+{
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size_bytes()) == 0);
+}
+
+// A camera at `eye` that looks every way, so the requester refines the whole disc around it.
+PageRequestCamera DiscCamera(const Mathematics::WorldPosition& eye)
+{
+    return PageRequestCamera{eye, {}, 0.0f, false};
+}
+
+// Sets `order` to each of the `pointCount` ground points with its squared distance to the nearest of the
+// `cameraCount` cameras: the first `sourceCount` points (the sources) first, then the others, each group
+// nearest first. `offsetOf(point, camera)` is the offset from the camera to the point.
+template <typename OffsetOf>
+void OrderNearestFirst(std::size_t pointCount, std::size_t sourceCount, std::size_t cameraCount,
+                       const OffsetOf& offsetOf, std::vector<std::pair<float32, uint32>>& order)
+{
+    order.clear();
+    for (uint32 point = 0; point < pointCount; ++point)
+    {
+        float32 nearest = 0.0f;
+        for (std::size_t camera = 0; camera < cameraCount; ++camera)
+        {
+            const Mathematics::Vector3 offset = offsetOf(point, camera);
+            const float32 squared = Mathematics::Vector3::Dot(offset, offset);
+            nearest = camera == 0 ? squared : std::min(nearest, squared);
+        }
+        order.emplace_back(nearest, point);
+    }
+    const auto firstOther = order.begin() + static_cast<std::ptrdiff_t>(std::min(sourceCount, order.size()));
+    std::sort(order.begin(), firstOther);
+    std::sort(firstOther, order.end());
+}
+
+// Whether `a` and `b` hold the same values bit for bit.
+bool SameBits(std::span<const float32> a, std::span<const float32> b)
 {
     return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size_bytes()) == 0);
 }
@@ -203,6 +290,15 @@ bool PinnedPagesHaveEntries(const PageTable& table, uint32 firstPinned)
                         return false;
                 }
     return true;
+}
+
+// Logs `refusal` when it is not `logged`, the refusal last logged for its terrain or planet.
+void LogChangedRefusal(std::string& logged, const std::string& refusal)
+{
+    if (logged == refusal)
+        return;
+    logged = refusal;
+    Logger::Log::Warning("Terrain pages: {}", refusal);
 }
 
 } // namespace
@@ -278,9 +374,9 @@ void PackPageTableWords(const PageTable& table, const PageCacheGeometry& geometr
     std::memcpy(fadeWords + fades.size(), words.data(), words.size() * sizeof(uint32));
 }
 
-TerrainPages::TerrainPages(JobSystem::WorkStealingThreadPool* pool, AssetIOService* io,
-                           const HeightPageProfile& profile, const SurfacePageProfile& surfaceProfile)
-    : m_Residency(pool, io, ResidencyBudget(profile))
+TerrainPages::TerrainPages(FileSystem::FileReadQueue* reads, const HeightPageProfile& profile,
+                           const SurfacePageProfile& surfaceProfile)
+    : m_Residency(reads, ResidencyBudget(profile))
     , m_Profile(profile)
     , m_SlotCount(profile.Slots)
     , m_Geometry(MakePageCacheGeometry(profile.Slots))
@@ -290,11 +386,12 @@ TerrainPages::TerrainPages(JobSystem::WorkStealingThreadPool* pool, AssetIOServi
 
 void TerrainPages::ReportRefusal(uint32 terrain, const std::string& refusal)
 {
-    std::string& logged = m_Refusals.GetOrInsert(terrain);
-    if (logged == refusal)
-        return;
-    logged = refusal;
-    Logger::Log::Warning("Terrain pages: {}", refusal);
+    LogChangedRefusal(m_Refusals.GetOrInsert(terrain), refusal);
+}
+
+void TerrainPages::ReportPlanetRefusal(ECS::EntityHandle planet, const std::string& refusal)
+{
+    LogChangedRefusal(m_PlanetRefusals.GetOrInsert(planet), refusal);
 }
 
 void TerrainPages::Configure(PagedTerrain& terrain, const PagedTerrainRequest& request)
@@ -336,7 +433,7 @@ void TerrainPages::Configure(PagedTerrain& terrain, const PagedTerrainRequest& r
 
 void TerrainPages::AddWholeTerrainDirty(uint32 terrainKey, const PagedTerrain& terrain)
 {
-    m_DirtyRects.push_back(HeightPageDirtyRect{terrainKey, terrain.Generation, 0.0f, 0.0f, 1.0f, 1.0f});
+    m_HeightChanges.emplace_back(HeightPageChange{terrainKey, terrain.Generation, {}}).Cells.MarkAll();
     m_ChangeRects.push_back(PageChangeRect{terrainKey});
 }
 
@@ -346,7 +443,7 @@ bool TerrainPages::NeedsSource(uint32 terrain, uint64 sourceIdentity) const
     return !paged || paged->Identity != sourceIdentity;
 }
 
-void TerrainPages::Request(const PagedTerrainRequest& request, std::span<const Mathematics::Vector3> cameras,
+void TerrainPages::Request(const PagedTerrainRequest& request, std::span<const Mathematics::WorldPosition> cameras,
                            const PageLevelView& view)
 {
     if (m_FramesInFlight == 0)
@@ -405,7 +502,9 @@ void TerrainPages::Request(const PagedTerrainRequest& request, std::span<const M
     m_Wants.clear();
     if (terrain.GpuPages)
     {
-        SetDiscCameras(cameras);
+        m_Cameras.clear();
+        for (const Mathematics::WorldPosition& eye : cameras)
+            m_Cameras.push_back(DiscCamera(eye));
         if (!terrain.Requester.Build(m_Cameras, view, m_Wants))
             return; // a parked camera: the last request stands
     }
@@ -427,7 +526,7 @@ void TerrainPages::RequestPlanet(const PlanetPagedRequest& request, std::span<co
         if (planet.Stream == 0)
             planet.Stream = m_NextStream++;
         planet.Identity = request.SourceIdentity;
-        planet.Label = request.Name.empty() ? std::format("planet {}", request.Planet) : std::string(request.Name);
+        planet.Label = request.Name.empty() ? "planet " + request.Planet.ToString() : std::string(request.Name);
         m_Residency.Configure(planet.Stream, kHeightPageField, request.Source);
         PlanetPageRequestTerrain shape = request.Shape;
         shape.CacheSlots = m_SlotCount;
@@ -439,10 +538,15 @@ void TerrainPages::RequestPlanet(const PlanetPagedRequest& request, std::span<co
         planet.CpuWindowOf.clear();
         planet.BodyPagesBuilt = false;
         planet.GpuPages = request.GpuPages;
+        // The residency forgot the old stream's request: with no view, none is built until a view renders.
+        planet.WantedPages.clear();
+        planet.FitPasses = 0;
         // A restarted stream loads every page with the layers.
         planet.Overlay = FittingOverlay(planet, request.Overlay);
         planet.Modifiers = FittingOverlay(planet, request.Modifiers);
         planet.OverlayVersion = request.OverlayVersion;
+        planet.OverlayChanged = request.OverlayChanged;
+        planet.OverlayChangedSince = request.OverlayChangedSince;
         ResetPlanetTable(planet);
         Logger::Log::Info("Terrain pages: {} streams its height pages on six faces ({} samples a side, {} levels, "
                           "levels {} and coarser pinned){}",
@@ -461,11 +565,23 @@ void TerrainPages::RequestPlanet(const PlanetPagedRequest& request, std::span<co
         planet.Overlay = std::move(overlay);
         planet.Modifiers = std::move(modifiers);
         planet.OverlayVersion = request.OverlayVersion;
+        planet.OverlayChanged = request.OverlayChanged;
+        planet.OverlayChangedSince = request.OverlayChangedSince;
     }
     planet.RenderTerrain = request.RenderTerrain;
     planet.Center = request.Center;
     planet.Requested = true;
-    SetDiscCameras(cameras);
+    if (cameras.empty())
+    {
+        // No view: the last GPU request stands, and the CPU windows keep the last view's cameras. A copy,
+        // because the window build writes the planet's camera list.
+        m_LastViewCameras.assign(planet.BodyPagesCameras.begin(), planet.BodyPagesCameras.end());
+        RequestPlanetCpuWindows(planet, m_LastViewCameras);
+        return;
+    }
+    m_Cameras.clear();
+    for (const Mathematics::Vector3& camera : cameras)
+        m_Cameras.push_back(DiscCamera(Mathematics::WorldPosition::FromVector3(camera)));
     planet.FitPasses = 0;
     if (request.FitToSlots)
         planet.FitPasses = planet.Requester.BuildWithinSlots(m_Cameras, view, m_SlotCount, m_Wants).Passes;
@@ -473,7 +589,7 @@ void TerrainPages::RequestPlanet(const PlanetPagedRequest& request, std::span<co
         planet.Requester.Build(m_Cameras, view, m_Wants);
     m_Residency.Request(planet.Stream, m_Wants);
     planet.WantedPages = m_Wants;
-    RequestPlanetCpuWindows(planet, request.Center, cameras);
+    RequestPlanetCpuWindows(planet, cameras);
 }
 
 void TerrainPages::RequestPlanetSurface(const PlanetSurfacePagedRequest& request,
@@ -491,37 +607,60 @@ void TerrainPages::RequestPlanetSurface(const PlanetSurfacePagedRequest& request
     m_Surface.RequestPlanet(request, heights, cameras, view);
 }
 
-// The geometry's cameras: each looks every way, so the requester refines the whole disc.
-void TerrainPages::SetDiscCameras(std::span<const Mathematics::Vector3> cameras)
-{
-    m_Cameras.clear();
-    for (const Mathematics::Vector3& camera : cameras)
-        m_Cameras.push_back(PageRequestCamera{camera, {}, 0.0f, false});
-}
-
-void TerrainPages::RequestPlanetCpuWindows(PagedPlanet& planet, const Mathematics::Vector3& center,
-                                           std::span<const Mathematics::Vector3> cameras)
+void TerrainPages::RequestPlanetCpuWindows(PagedPlanet& planet, std::span<const Mathematics::Vector3> cameras)
 {
     GE_CPU_PROFILE_SCOPE("Terrain.PlanetCpuWindows");
     // The window pages are a function of these points: while none moves, the pages stay and the
     // residency gets the same window again.
-    if (!planet.BodyPagesBuilt || !SameBits(planet.BodyPagesCameras, cameras) ||
-        !SameBits(planet.BodyPagesBodies, m_BodyWindowCenters) ||
-        !SameBits(std::span(&planet.BodyPagesCenter, 1), std::span(&center, 1)))
-        BuildPlanetCpuWindow(planet, center, cameras);
+    if (!planet.BodyPagesBuilt || !SameBits<Mathematics::Vector3>(planet.BodyPagesCameras, cameras) ||
+        !SameBits<Mathematics::WorldPosition>(planet.BodyPagesPoints, m_GroundPoints) ||
+        planet.BodyPagesSourceCount != m_GroundSourceCount ||
+        !SameBits(planet.BodyPagesSourceRadii, m_GroundSourceRadii) ||
+        !SameBits<Mathematics::WorldPosition>(std::span(&planet.BodyPagesCenter, 1), std::span(&planet.Center, 1)))
+        BuildPlanetCpuWindow(planet, cameras);
     m_Residency.RequestCpu(planet.Stream, static_cast<uint32>(planet.Requester.Levels().size()), planet.CpuWindow);
 }
 
-void TerrainPages::BuildPlanetCpuWindow(PagedPlanet& planet, const Mathematics::Vector3& center,
-                                        std::span<const Mathematics::Vector3> cameras)
+void TerrainPages::BuildPlanetCpuWindow(PagedPlanet& planet, std::span<const Mathematics::Vector3> cameras)
 {
     GE_CPU_PROFILE_SCOPE("Terrain.PlanetCpuWindowPages");
     planet.BodyPages.clear();
     for (const Mathematics::Vector3& camera : cameras)
         AppendPlanetWindowPages(planet.Layout, camera, planet.BodyPages);
-    OrderBodyWindows(cameras, center);
-    for (const auto& [squaredDistance, body] : m_BodyOrder)
-        AppendPlanetWindowPages(planet.Layout, m_BodyWindowCenters[body] - center, planet.BodyPages);
+    // The cameras are relative to the center; each ground point is subtracted from the exact center in
+    // double and rounded once to 32 bits.
+    const Mathematics::WorldPosition& center = planet.Center;
+    OrderNearestFirst(
+        m_GroundPoints.size(), m_GroundSourceCount, cameras.size(),
+        [this, &center, cameras](uint32 point, std::size_t camera) {
+            return (m_GroundPoints[point] - center) - cameras[camera];
+        },
+        m_PointOrder);
+    StartPointWindows(planet.BodyPages);
+    PointShareCounts counts;
+    for (std::size_t order = 0; order < m_PointOrder.size(); ++order)
+    {
+        if (order == m_GroundSourceCount)
+            StartBodyWindows();
+        const uint32 point = m_PointOrder[order].second;
+        m_PointWindow.clear();
+        if (order < m_GroundSourceCount)
+        {
+            const std::size_t windows = AppendPlanetSourceWindowPages(planet, center, point, m_GroundSourceRadii[point]);
+            const bool discTaken = TakePointWindow(m_PointWindow, planet.BodyPages, windows);
+            if (!discTaken && windows > 1)
+            {
+                m_PointWindow.clear();
+                AppendPlanetSourceWindowPages(planet, center, point, 0.0f);
+            }
+            CountSourceWindow(counts, planet.BodyPages, discTaken, windows > 1);
+            continue;
+        }
+        AppendPlanetWindowPages(planet.Layout, m_GroundPoints[point] - center, m_PointWindow);
+        CountPointWindow(counts.Bodies, planet.BodyPages, 1);
+    }
+    ReportPastShare(planet.Label, counts, planet.SourcesPastShareLogged, planet.PointsPastShareLogged);
+    ReportRadiiCut(planet.Label, counts.RadiiCut, planet.RadiiCutLogged);
     // The pages the bodies read change only when the body pages do; RequestCpu keeps a repeated page
     // at its first place.
     if (planet.BodyPages != planet.CpuWindowOf)
@@ -536,12 +675,14 @@ void TerrainPages::BuildPlanetCpuWindow(PagedPlanet& planet, const Mathematics::
         planet.CpuWindowOf = planet.BodyPages;
     }
     planet.BodyPagesCameras.assign(cameras.begin(), cameras.end());
-    planet.BodyPagesBodies.assign(m_BodyWindowCenters.begin(), m_BodyWindowCenters.end());
+    planet.BodyPagesPoints.assign(m_GroundPoints.begin(), m_GroundPoints.end());
+    planet.BodyPagesSourceCount = m_GroundSourceCount;
+    planet.BodyPagesSourceRadii.assign(m_GroundSourceRadii.begin(), m_GroundSourceRadii.end());
     planet.BodyPagesCenter = center;
     planet.BodyPagesBuilt = true;
 }
 
-bool TerrainPages::FindPlanetCpuView(uint32 planet, PlanetCpuView& out) const
+bool TerrainPages::FindPlanetCpuView(ECS::EntityHandle planet, PlanetCpuView& out) const
 {
     const PagedPlanet* paged = m_Planets.Find(planet);
     if (!paged || paged->Stream == 0)
@@ -554,7 +695,33 @@ bool TerrainPages::FindPlanetCpuView(uint32 planet, PlanetCpuView& out) const
     return true;
 }
 
-bool TerrainPages::PlanetPageHeights(uint32 planet, const PageStreaming::PageAddress& address,
+bool TerrainPages::PlanetLayerChangeReaches(ECS::EntityHandle planet, uint64 since,
+                                            std::span<const PageStreaming::PageAddress> pages,
+                                            std::vector<PageStreaming::PageFaceRect>& scratch) const
+{
+    const PagedPlanet* paged = m_Planets.Find(planet);
+    if (!paged || since == paged->OverlayVersion)
+        return false;
+    // Any layer of the planet places the neighbor faces' edge bands: they depend on its pyramid alone.
+    const PageStreaming::HeightPageLayer* layer = paged->Modifiers ? paged->Modifiers.get() : paged->Overlay.get();
+    if (since != paged->OverlayChangedSince || !layer)
+        return true;
+    for (uint8 face = 0; face < paged->OverlayChanged.size(); ++face)
+    {
+        if (!paged->OverlayChanged[face])
+            continue;
+        scratch.clear();
+        layer->RefreshRects(face, *paged->OverlayChanged[face], PageStreaming::kPageApronSamples, scratch);
+        for (const PageStreaming::PageFaceRect& rect : scratch)
+            for (const PageStreaming::PageAddress& page : pages)
+                if (page.Face == rect.Face &&
+                    PageStreaming::PageReadsLevel0Rect(page, rect.Level0Rect, PageStreaming::kPageApronSamples))
+                    return true;
+    }
+    return false;
+}
+
+bool TerrainPages::PlanetPageHeights(ECS::EntityHandle planet, const PageStreaming::PageAddress& address,
                                      std::vector<float32>& heights) const
 {
     const PagedPlanet* paged = m_Planets.Find(planet);
@@ -569,7 +736,7 @@ bool TerrainPages::PlanetPageHeights(uint32 planet, const PageStreaming::PageAdd
     return true;
 }
 
-SurfaceHeightQuery TerrainPages::PlanetSurfaceQuery(uint32 planet) const
+SurfaceHeightQuery TerrainPages::PlanetSurfaceQuery(ECS::EntityHandle planet) const
 {
     const PagedPlanet* paged = m_Planets.Find(planet);
     if (!paged || paged->Stream == 0)
@@ -601,13 +768,13 @@ TerrainPages::FittingOverlay(const PagedPlanet& planet,
     return nullptr;
 }
 
-uint64 TerrainPages::PlanetOverlayVersion(uint32 planet) const
+uint64 TerrainPages::PlanetOverlayVersion(ECS::EntityHandle planet) const
 {
     const PagedPlanet* paged = m_Planets.Find(planet);
     return paged ? paged->OverlayVersion : 0u;
 }
 
-bool TerrainPages::NeedsPlanetSource(uint32 planet, uint64 sourceIdentity) const
+bool TerrainPages::NeedsPlanetSource(ECS::EntityHandle planet, uint64 sourceIdentity) const
 {
     const PagedPlanet* paged = m_Planets.Find(planet);
     return !paged || paged->Identity != sourceIdentity;
@@ -632,13 +799,15 @@ void CountWantedPages(const PageStreaming::PageCache& cache, uint32 stream,
 void TerrainPages::StreamCounts(std::vector<PageStreamCounts>& out) const
 {
     out.clear();
-    const PageStreaming::PageCache& cache = m_Residency.FieldCache(kHeightPageField);
+    const PageStreaming::PageCache* cache = m_Residency.FindFieldCache(kHeightPageField);
+    if (cache == nullptr)
+        return; // the height and surface fields are configured at the first Update
     for (const auto& [key, terrain] : m_Terrains)
     {
         PageStreamCounts& counts = out.emplace_back();
         counts.Label = terrain.Label;
         counts.PagesProduced = m_Residency.PagesProduced(terrain.Stream);
-        CountWantedPages(cache, terrain.Stream, terrain.WantedPages,
+        CountWantedPages(*cache, terrain.Stream, terrain.WantedPages,
                          static_cast<uint32>(terrain.Table.Levels().size()), counts);
     }
     for (const auto& [key, planet] : m_Planets)
@@ -648,7 +817,7 @@ void TerrainPages::StreamCounts(std::vector<PageStreamCounts>& out) const
         counts.Planet = true;
         counts.FitPasses = planet.FitPasses;
         counts.PagesProduced = m_Residency.PagesProduced(planet.Stream);
-        CountWantedPages(cache, planet.Stream, planet.WantedPages,
+        CountWantedPages(*cache, planet.Stream, planet.WantedPages,
                          static_cast<uint32>(planet.Requester.Levels().size()), counts);
         AppendPlanetTable(planet, counts);
     }
@@ -702,83 +871,262 @@ void TerrainPages::AppendPlanetTable(const PagedPlanet& planet, PageStreamCounts
     }
 }
 
-void TerrainPages::RequestCpuWindows(const PagedTerrain& terrain, std::span<const Mathematics::Vector3> cameras)
+void TerrainPages::RequestCpuWindows(PagedTerrain& terrain, std::span<const Mathematics::WorldPosition> cameras)
 {
     m_WindowPages.clear();
     const PageStreaming::PageStoreLevel& level0 = terrain.Table.Levels().front();
-    for (const Mathematics::Vector3& camera : cameras)
+    for (const Mathematics::WorldPosition& camera : cameras)
         AppendWindowPages(terrain.Shape, level0, camera, m_WindowPages);
-    for (const Mathematics::Vector3& center : m_ReaderWindowCenters)
+    for (const Mathematics::WorldPosition& center : m_ReaderWindowCenters)
         AppendWindowPages(terrain.Shape, level0, center, m_WindowPages);
-    AppendBodyWindows(terrain, cameras);
-    // After the point windows: a synchronous fetch serves the pages near a camera or a body first.
-    AppendWholeLevel0(level0, m_Profile.CpuBytes / kBodyWindowBudgetDivisor, m_WindowPages);
+    AppendPointWindows(terrain, cameras);
+    // After the point windows: a synchronous fetch serves the pages near a camera or a ground point first.
+    AppendWholeLevel0(level0, m_Profile.CpuBytes / kPointWindowBudgetDivisor, m_WindowPages);
     m_Residency.RequestCpu(terrain.Stream, terrain.Requester.FirstPinnedLevel(), m_WindowPages);
 }
 
-void TerrainPages::AppendBodyWindows(const PagedTerrain& terrain, std::span<const Mathematics::Vector3> cameras)
+void TerrainPages::AppendPointWindows(PagedTerrain& terrain, std::span<const Mathematics::WorldPosition> cameras)
 {
-    OrderBodyWindows(cameras, Mathematics::Vector3());
+    OrderNearestFirst(
+        m_GroundPoints.size(), m_GroundSourceCount, cameras.size(),
+        [this, cameras](uint32 point, std::size_t camera) { return m_GroundPoints[point] - cameras[camera]; },
+        m_PointOrder);
+    StartPointWindows(m_WindowPages);
     const PageStreaming::PageStoreLevel& level0 = terrain.Table.Levels().front();
-    for (const auto& [squaredDistance, body] : m_BodyOrder)
-        AppendWindowPages(terrain.Shape, level0, m_BodyWindowCenters[body], m_WindowPages);
-}
-
-void TerrainPages::OrderBodyWindows(std::span<const Mathematics::Vector3> cameras, const Mathematics::Vector3& origin)
-{
-    // The bodies nearest a camera first, as many as a quarter of the CPU budget holds windows for. The
-    // cameras are relative to `origin`, the bodies in world space.
-    const uint64 bodyBytes = kPagesPerWindow * static_cast<uint64>(PageStreaming::kPageSampleCount) * sizeof(float32);
-    const std::size_t bound = static_cast<std::size_t>(m_Profile.CpuBytes / kBodyWindowBudgetDivisor / bodyBytes);
-    m_BodyOrder.clear();
-    for (uint32 body = 0; body < m_BodyWindowCenters.size(); ++body)
+    PointShareCounts counts;
+    for (std::size_t order = 0; order < m_PointOrder.size(); ++order)
     {
-        float32 nearest = 0.0f;
-        for (std::size_t camera = 0; camera < cameras.size(); ++camera)
+        if (order == m_GroundSourceCount)
+            StartBodyWindows();
+        const uint32 point = m_PointOrder[order].second;
+        m_PointWindow.clear();
+        if (order < m_GroundSourceCount)
         {
-            const Mathematics::Vector3 offset = m_BodyWindowCenters[body] - origin - cameras[camera];
-            const float32 squared = Mathematics::Vector3::Dot(offset, offset);
-            nearest = camera == 0 ? squared : std::min(nearest, squared);
+            const std::size_t windows = AppendSourceWindowPages(terrain, point, m_GroundSourceRadii[point]);
+            const bool discTaken = TakePointWindow(m_PointWindow, m_WindowPages, windows);
+            if (!discTaken && windows > 1)
+            {
+                m_PointWindow.clear();
+                AppendSourceWindowPages(terrain, point, 0.0f);
+            }
+            CountSourceWindow(counts, m_WindowPages, discTaken, windows > 1);
+            continue;
         }
-        m_BodyOrder.emplace_back(nearest, body);
+        AppendWindowPages(terrain.Shape, level0, m_GroundPoints[point], m_PointWindow);
+        CountPointWindow(counts.Bodies, m_WindowPages, 1);
     }
-    const bool overBound = m_BodyOrder.size() > bound;
-    if (overBound)
-    {
-        std::nth_element(m_BodyOrder.begin(), m_BodyOrder.begin() + static_cast<std::ptrdiff_t>(bound), m_BodyOrder.end());
-        m_BodyOrder.resize(bound);
-        if (!m_BodiesOverBound)
-            Logger::Log::Warning("Terrain CPU height pages: {} dynamic bodies; the {} nearest a camera keep their finest "
-                                 "pages, the others read the pinned levels until fewer bodies move.",
-                                 m_BodyWindowCenters.size(), bound);
-    }
-    m_BodiesOverBound = overBound;
-    std::sort(m_BodyOrder.begin(), m_BodyOrder.end());
+    ReportPastShare(terrain.Label, counts, terrain.SourcesPastShareLogged, terrain.PointsPastShareLogged);
+    ReportRadiiCut(terrain.Label, counts.RadiiCut, terrain.RadiiCutLogged);
+    AppendLookAheadWindows(terrain);
 }
 
-void TerrainPages::GatherBodyWindows(ECS::World& world)
+std::size_t TerrainPages::AppendSourceWindowPages(const PagedTerrain& terrain, uint32 source, float32 radius)
 {
-    m_BodyWindowCenters.clear();
-    world.Query<ECS::Read<Components::PhysicsBody>, ECS::Read<Components::WorldTransform>>().Each(
-        [this](const Components::PhysicsBody& body, const Components::WorldTransform& transform) {
-            if (body.motionType == Physics::MotionType::Dynamic)
-                m_BodyWindowCenters.push_back(transform.GetPosition() - Mathematics::WorldPosition{});
-        });
+    // A flat window reaches at least half a page on every side of its center.
+    const PageRequestTerrain& shape = terrain.Shape;
+    const float32 page = static_cast<float32>(PageStreaming::kPageOwnedSamples) *
+                         std::min(shape.Level0TexelX(), shape.Level0TexelZ());
+    // The disc's centers are offsets from the exact source, added to it in double.
+    m_DiscCenters.clear();
+    AppendDiscWindowCenters(Mathematics::Vector3(), radius, page, Mathematics::Vector3(1.0f, 0.0f, 0.0f),
+                            Mathematics::Vector3(0.0f, 0.0f, 1.0f), m_DiscCenters);
+    const PageStreaming::PageStoreLevel& level0 = terrain.Table.Levels().front();
+    for (const Mathematics::Vector3& offset : m_DiscCenters)
+        AppendWindowPages(shape, level0, m_GroundPoints[source] + offset, m_PointWindow);
+    return m_DiscCenters.size();
 }
 
-void TerrainPages::RequestReaderWindow(const Mathematics::Vector3& center)
+std::size_t TerrainPages::AppendPlanetSourceWindowPages(const PagedPlanet& planet,
+                                                        const Mathematics::WorldPosition& center, uint32 source,
+                                                        float32 radius)
+{
+    // The disc lies in the plane tangent to the planet at the source. A planet window reaches half a page
+    // of samples, which is shorter on the ground away from a face's center, so the centers are half a page apart.
+    const Mathematics::Vector3 local = m_GroundPoints[source] - center;
+    const float32 length = std::sqrt(Mathematics::Vector3::Dot(local, local));
+    if (!(length > 0.0f))
+        return 0;
+    const Mathematics::Vector3 up = local / length;
+    const Mathematics::Vector3 reference =
+        std::abs(up.y) < kPlanetDiscReferenceLimit ? Mathematics::Vector3(0.0f, 1.0f, 0.0f) : Mathematics::Vector3(1.0f, 0.0f, 0.0f);
+    const Mathematics::Vector3 axisA = Mathematics::Vector3::Cross(up, reference).Normalize();
+    const Mathematics::Vector3 axisB = Mathematics::Vector3::Cross(up, axisA);
+    const float64 pageAngle = 0.5 * std::numbers::pi * static_cast<float64>(PageStreaming::kPageOwnedSamples) /
+                              static_cast<float64>(planet.Layout.FaceSamples - 1u);
+    const float32 spacing = static_cast<float32>(0.5 * pageAngle * planet.ReferenceRadius);
+    m_DiscCenters.clear();
+    AppendDiscWindowCenters(local, radius, spacing, axisA, axisB, m_DiscCenters);
+    for (const Mathematics::Vector3& discCenter : m_DiscCenters)
+        AppendPlanetWindowPages(planet.Layout, discCenter, m_PointWindow);
+    return m_DiscCenters.size();
+}
+
+void TerrainPages::AppendLookAheadWindows(const PagedTerrain& terrain)
+{
+    // A body whose move in kLookAheadSeconds passes half a page, the least reach of its own window, also
+    // gets the windows where it will be then and halfway there, after every point's own window.
+    const PageRequestTerrain& shape = terrain.Shape;
+    const float32 owned = static_cast<float32>(PageStreaming::kPageOwnedSamples);
+    const float32 reach = 0.5f * owned * std::min(shape.Level0TexelX(), shape.Level0TexelZ());
+    const PageStreaming::PageStoreLevel& level0 = terrain.Table.Levels().front();
+    for (const auto& [squaredDistance, point] : m_PointOrder)
+    {
+        const Mathematics::Vector3 lead = m_GroundVelocities[point] * kLookAheadSeconds;
+        if (lead.x * lead.x + lead.z * lead.z <= reach * reach)
+            continue;
+        for (const float32 fraction : {kLookAheadHalfway, 1.0f})
+        {
+            m_PointWindow.clear();
+            AppendWindowPages(shape, level0, m_GroundPoints[point] + lead * fraction, m_PointWindow);
+            TakePointWindow(m_PointWindow, m_WindowPages);
+        }
+    }
+}
+
+void TerrainPages::StartPointWindows(std::span<const PageStreaming::PageAddress> window)
+{
+    // A page that `window` holds already (a camera's, a reader's) costs the share nothing.
+    m_HeldPages.Clear();
+    for (const PageStreaming::PageAddress& page : window)
+        m_HeldPages.Insert(page);
+    m_SharePagesLeft = SourceSharePages(m_Profile);
+}
+
+void TerrainPages::StartBodyWindows()
+{
+    // The bodies and characters take the whole share less what the sources took.
+    m_SharePagesLeft += PointWindowSharePages(m_Profile) - SourceSharePages(m_Profile);
+}
+
+void TerrainPages::CountPointWindow(PastShareCount& count, std::vector<PageStreaming::PageAddress>& window,
+                                    std::size_t windowCount)
+{
+    count.Points += m_PointWindow.empty() ? 0u : 1u;
+    count.PastShare += TakePointWindow(m_PointWindow, window, windowCount) ? 0u : 1u;
+}
+
+void TerrainPages::CountSourceWindow(PointShareCounts& counts, std::vector<PageStreaming::PageAddress>& window,
+                                     bool discTaken, bool hadDisc)
+{
+    // A refused disc of more than one window falls back to the source's own window, which m_PointWindow
+    // then holds, so the source keeps the ground that a radius of 0 gives it.
+    counts.Sources.Points += m_PointWindow.empty() ? 0u : 1u;
+    if (discTaken)
+        return;
+    const bool ownTaken = hadDisc && TakePointWindow(m_PointWindow, window);
+    counts.Sources.PastShare += ownTaken ? 0u : 1u;
+    counts.RadiiCut += ownTaken ? 1u : 0u;
+}
+
+bool TerrainPages::TakePointWindow(std::span<const PageStreaming::PageAddress> pointWindow,
+                                   std::vector<PageStreaming::PageAddress>& window, std::size_t windowCount)
+{
+    // The pages of the point's windows that the window lacks. A point window can repeat a page at the
+    // footprint's edge, and the windows of one source overlap.
+    std::size_t added = 0;
+    for (auto page = pointWindow.begin(); page != pointWindow.end(); ++page)
+        if (std::find(pointWindow.begin(), page, *page) == page && !m_HeldPages.Contains(*page))
+            ++added;
+    const std::size_t charged = std::min(added, kMostSharePagesPerWindow * windowCount);
+    if (charged > m_SharePagesLeft)
+        return false;
+    for (const PageStreaming::PageAddress& page : pointWindow)
+        if (m_HeldPages.Insert(page))
+            window.push_back(page);
+    m_SharePagesLeft -= charged;
+    return true;
+}
+
+void TerrainPages::ReportPastShare(std::string_view label, const PointShareCounts& counts, std::size_t& sourcesLogged,
+                                   std::size_t& bodiesLogged) const
+{
+    switch (PastShareLogChange(counts.Sources.PastShare, sourcesLogged))
+    {
+    case PastShareLog::Rise:
+        Logger::Log::Warning("Terrain pages: {}: {} of the {} ground streaming sources on it have no ground collider. "
+                             "Their places need more than the {} finest height pages that the terrain keeps for "
+                             "sources. Use fewer sources or a smaller Radius, or put them closer together.",
+                             label, counts.Sources.PastShare, counts.Sources.Points, SourceSharePages(m_Profile));
+        sourcesLogged = counts.Sources.PastShare;
+        break;
+    case PastShareLog::Clear:
+        Logger::Log::Info("Terrain pages: {}: every ground streaming source on it has its ground collider again.",
+                          label);
+        sourcesLogged = 0;
+        break;
+    case PastShareLog::None:
+        break;
+    }
+    switch (PastShareLogChange(counts.Bodies.PastShare, bodiesLogged))
+    {
+    case PastShareLog::Rise:
+        Logger::Log::Warning("Terrain pages: {}: {} of the {} dynamic bodies and characters it serves have no ground "
+                             "collider and fall through. Their places need more than the {} finest height pages "
+                             "that the terrain keeps for them. Keep them in fewer separate places, or near a camera.",
+                             label, counts.Bodies.PastShare, counts.Bodies.Points, PointWindowSharePages(m_Profile));
+        bodiesLogged = counts.Bodies.PastShare;
+        break;
+    case PastShareLog::Clear:
+        Logger::Log::Info("Terrain pages: {}: every dynamic body and character on it has its ground collider again.",
+                          label);
+        bodiesLogged = 0;
+        break;
+    case PastShareLog::None:
+        break;
+    }
+}
+
+void TerrainPages::ReportRadiiCut(std::string_view label, std::size_t radiiCut, std::size_t& logged) const
+{
+    switch (PastShareLogChange(radiiCut, logged))
+    {
+    case PastShareLog::Rise:
+        Logger::Log::Warning("Terrain pages: {}: {} of its ground streaming sources have a Radius that needs more of "
+                             "the {} finest height pages kept for sources than are left, so each keeps only the ground "
+                             "around its own place. Use a smaller Radius, or fewer sources.",
+                             label, radiiCut, SourceSharePages(m_Profile));
+        logged = radiiCut;
+        break;
+    case PastShareLog::Clear:
+        logged = 0;
+        break;
+    case PastShareLog::None:
+        break;
+    }
+}
+
+void TerrainPages::SetGroundPoints(const GroundPointList& points)
+{
+    assert((points.Velocities.empty() || points.Velocities.size() == points.Positions.size()) &&
+           "a ground point list has one velocity per position, or none");
+    assert(points.SourceCount <= points.Positions.size() && "a ground point list has more sources than positions");
+    m_GroundPoints.assign(points.Positions.begin(), points.Positions.end());
+    if (points.Velocities.size() == points.Positions.size())
+        m_GroundVelocities.assign(points.Velocities.begin(), points.Velocities.end());
+    else
+        m_GroundVelocities.assign(points.Positions.size(), Mathematics::Vector3());
+    m_GroundSourceCount = std::min(points.SourceCount, points.Positions.size());
+    assert((points.SourceRadii.empty() || points.SourceRadii.size() == points.SourceCount) &&
+           "a ground point list has one radius per source, or none");
+    if (points.SourceRadii.size() == m_GroundSourceCount)
+        m_GroundSourceRadii.assign(points.SourceRadii.begin(), points.SourceRadii.end());
+    else
+        m_GroundSourceRadii.assign(m_GroundSourceCount, 0.0f);
+}
+
+void TerrainPages::RequestReaderWindow(const Mathematics::WorldPosition& center)
 {
     m_ReaderWindowCenters.push_back(center);
 }
 
-bool TerrainPages::FetchFinestPage(const TerrainHandle& terrain, const Mathematics::Vector3& worldPoint)
+bool TerrainPages::FetchFinestPage(const TerrainHandle& terrain, const Mathematics::WorldPosition& worldPoint)
 {
     const PagedTerrain* paged = m_Terrains.Find(terrain.Index);
     if (!paged || paged->Generation != terrain.Generation)
         return false;
     uint32 pageX = 0;
     uint32 pageZ = 0;
-    if (!SurfaceQuery(terrain).FinestPageAt(worldPoint.x, worldPoint.z, pageX, pageZ))
+    if (!SurfaceQuery(terrain).FinestPageAt(worldPoint, pageX, pageZ))
         return false;
     return m_Residency.FetchCpuPage(paged->Stream, PageStreaming::PageAddress{0, 0, pageX, pageZ});
 }
@@ -876,14 +1224,14 @@ void TerrainPages::Update(uint64 frameIndex, float32 deltaSeconds, bool teleport
         m_Terrains.Erase(key);
     }
 
-    m_Forgotten.clear();
+    m_ForgottenPlanets.clear();
     for (auto& [key, planet] : m_Planets)
     {
         if (!planet.Requested)
-            m_Forgotten.push_back(key);
+            m_ForgottenPlanets.push_back(key);
         planet.Requested = false;
     }
-    for (uint32 key : m_Forgotten)
+    for (ECS::EntityHandle key : m_ForgottenPlanets)
     {
         PagedPlanet& forgotten = *m_Planets.Find(key);
         Logger::Log::Info("Terrain pages: {} stops streaming its height pages", forgotten.Label);
@@ -1068,20 +1416,18 @@ void TerrainPages::CollectPlanetChanges(PagedPlanet& planet)
         m_ChangeRects.push_back(PageChangeRect{planet.RenderTerrain});
 }
 
-void TerrainPages::AddDirtyPage(uint32 terrainKey, const PagedTerrain& terrain,
-                                const PageStreaming::PageAddress& address, HeightPageDirtyRect& rect,
-                                bool& any) const
+void TerrainPages::MarkDirtyPage(const PagedTerrain& terrain, const PageStreaming::PageAddress& address,
+                                 CBTTerrain::HeightChangeCells& cells)
 {
     const PageStreaming::PageStoreLevel& level0 = terrain.Table.Levels().front();
     float32 minU = 0.0f, maxU = 0.0f, minV = 0.0f, maxV = 0.0f;
     PageAxisUV(address.X, address.Level, level0.SamplesX, minU, maxU);
     PageAxisUV(address.Z, address.Level, level0.SamplesZ, minV, maxV);
-    UniteDirty(terrainKey, terrain.Generation, minU, minV, maxU, maxV, rect, any);
+    cells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
 }
 
-void TerrainPages::AddDirtyRewrite(uint32 terrainKey, const PagedTerrain& terrain,
-                                   const PageStreaming::PageRewrite& rewrite, HeightPageDirtyRect& rect,
-                                   bool& any) const
+void TerrainPages::MarkDirtyRewrite(const PagedTerrain& terrain, const PageStreaming::PageRewrite& rewrite,
+                                    CBTTerrain::HeightChangeCells& cells)
 {
     // Only the samples of the page's level that the edit reaches changed: a coarse page covers a
     // large part of the terrain, the edit's reach at its level a few of its samples.
@@ -1101,7 +1447,7 @@ void TerrainPages::AddDirtyRewrite(uint32 terrainKey, const PagedTerrain& terrai
     maxV = std::min(maxV, pageMaxV);
     if (minU > maxU || minV > maxV)
         return; // nothing under the page's footprint changed
-    UniteDirty(terrainKey, terrain.Generation, minU, minV, maxU, maxV, rect, any);
+    cells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
 }
 
 void TerrainPages::CollectStreamChanges(uint32 terrainKey, PagedTerrain& terrain)
@@ -1119,21 +1465,20 @@ void TerrainPages::CollectStreamChanges(uint32 terrainKey, PagedTerrain& terrain
     {
         // An assigned or released page changes the height source over its whole footprint, and a fading
         // page blends its whole footprint with its parent; a rewritten page changed where its edit reaches.
-        HeightPageDirtyRect rect;
-        bool any = false;
+        HeightPageChange& change = m_HeightChanges.emplace_back(HeightPageChange{terrainKey, terrain.Generation, {}});
         for (const PageStreaming::CachedPage& page : cache.Transitions())
             if (page.Stream == terrain.Stream)
-                AddDirtyPage(terrainKey, terrain, page.Address, rect, any);
+                MarkDirtyPage(terrain, page.Address, change.Cells);
         for (const PageStreaming::CachedPage& page : cache.FadeChanges())
             if (page.Stream == terrain.Stream)
-                AddDirtyPage(terrainKey, terrain, page.Address, rect, any);
+                MarkDirtyPage(terrain, page.Address, change.Cells);
         for (const PageStreaming::PageAddress& address : m_LateEntries)
-            AddDirtyPage(terrainKey, terrain, address, rect, any); // a waiting page took its entry
+            MarkDirtyPage(terrain, address, change.Cells); // a waiting page took its entry
         for (const PageStreaming::PageRewrite& rewrite : cache.Rewrites())
             if (rewrite.Page.Stream == terrain.Stream)
-                AddDirtyRewrite(terrainKey, terrain, rewrite, rect, any);
-        if (any)
-            m_DirtyRects.push_back(rect);
+                MarkDirtyRewrite(terrain, rewrite, change.Cells);
+        if (!change.Cells.AnyCellMarked())
+            m_HeightChanges.pop_back();
         AppendPageChangeRects(terrainKey, terrain.Stream, terrain.Table.Levels(), cache, m_LateEntries, m_ChangeRects);
     }
 

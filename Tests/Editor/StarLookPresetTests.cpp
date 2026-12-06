@@ -1,15 +1,14 @@
 // The night stars' looks (Sky/StarLookPresets): the values each look sets, that a look is one undo step
-// over the sky and every global volume, that a look never touches the rest of the sky, and that the
-// looks' pictures were taken with the values the looks have.
+// over the sky's star dials, that a look never touches the rest of the sky, and that the looks' pictures
+// were taken with the values the looks have.
 
 #include "Sky/StarLookPresets.h"
 
-#include "AssetCore/SharedFileRead.h"
-#include "Components/Rendering/PostProcessVolume.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "EditorChangeNotifications.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
 #include "UndoRedo/UndoRedoService.h"
@@ -79,19 +78,14 @@ TEST(StarLookPresets, TheLooksAreVividRestrainedClassicAndPhysical)
     }
 }
 
-// The engine's default is the Vivid look: a new Sky Environment and a new Post Process Volume carry its
-// values, so a new scene matches the Vivid button.
+// The engine's default is the Vivid look: a new Sky Environment carries its values, so a new scene
+// matches the Vivid button.
 TEST(StarLookPresets, TheComponentsDefaultsAreTheVividLook)
 {
     const StarLookPreset& vivid = Look("Vivid");
-    EXPECT_TRUE(MatchesStarLook(Components::SkyEnvironment{}, vivid));
+    EXPECT_EQ(FindStarLook(Components::SkyEnvironment{}), &vivid);
     EXPECT_EQ(Components::SkyEnvironment{}.StarObserver, Components::StarObserverKind::Camera)
         << "a new sky is seen by a camera, so every star keeps its color";
-    const Components::PostProcessVolume volume{};
-    EXPECT_FLOAT_EQ(volume.NightTintStrength, vivid.NightTintStrength);
-    EXPECT_FLOAT_EQ(volume.NightTintColor.r, vivid.NightTintColor.r);
-    EXPECT_FLOAT_EQ(volume.NightTintColor.g, vivid.NightTintColor.g);
-    EXPECT_FLOAT_EQ(volume.NightTintColor.b, vivid.NightTintColor.b);
     EXPECT_GT(vivid.Spikes, 0.0f) << "Vivid carries the diffraction spikes";
     EXPECT_LT(vivid.CoreScale, 1.0f) << "Vivid's core is tighter than the physical one";
 }
@@ -105,14 +99,13 @@ TEST(StarLookPresets, PhysicalIsEveryArtisticDialAtItsNeutralValue)
     EXPECT_FLOAT_EQ(physical.Spikes, 0.0f);
     EXPECT_FLOAT_EQ(physical.CoreScale, 1.0f);
     EXPECT_EQ(physical.Shape, Components::StarShapeKind::Point);
-    EXPECT_FLOAT_EQ(physical.NightTintStrength, 0.0f);
     EXPECT_FLOAT_EQ(physical.LimitingMagnitude, 6.5f) << "the naked eye's limit";
     EXPECT_FLOAT_EQ(physical.TwinkleRate, Components::kStarTwinkleRateMax) << "the fastest flicker-free twinkle";
     EXPECT_EQ(Look("Classic").Shape, Components::StarShapeKind::Sparkle);
 }
 
-// One click is one undo step: the sky's dials and every global volume's night tint change together, a
-// local volume keeps its own, the sky's exposure trim is untouched, and one undo puts all of it back.
+// One click is one undo step: the sky's dials change, the sky's exposure trim is untouched, and one
+// undo puts the dials back.
 TEST(StarLookPresets, ALookIsOneUndoStepAndLeavesTheRestOfTheSkyAlone)
 {
     ECS::World world;
@@ -123,85 +116,29 @@ TEST(StarLookPresets, ALookIsOneUndoStepAndLeavesTheRestOfTheSkyAlone)
     skyValues.SkyExposureTrim = 0.7f;
     skyValues.StarGlow = 0.1f;
     world.AddComponentImmediate(sky, skyValues);
-    const ECS::EntityHandle globalA = world.CreateEntity();
-    const ECS::EntityHandle globalB = world.CreateEntity();
-    const ECS::EntityHandle local = world.CreateEntity();
-    Components::PostProcessVolume globalVolume{};
-    globalVolume.NightTintStrength = 0.25f;
-    world.AddComponentImmediate(globalA, globalVolume);
-    world.AddComponentImmediate(globalB, globalVolume);
-    Components::PostProcessVolume localVolume = globalVolume;
-    localVolume.IsGlobal = false;
-    world.AddComponentImmediate(local, localVolume);
 
     const StarLookPreset& physical = Look("Physical");
-    EXPECT_TRUE(HasGlobalPostProcessVolume(world));
     ApplyStarLookPreset(physical, world, sky, &notifications, &undo);
     EXPECT_EQ(undo.GetUndoCount(), 1u) << "one click, one undo step";
-    EXPECT_TRUE(MatchesStarLook(*world.GetComponent<Components::SkyEnvironment>(sky), physical));
+    EXPECT_EQ(FindStarLook(*world.GetComponent<Components::SkyEnvironment>(sky)), &physical);
     EXPECT_FLOAT_EQ(world.GetComponent<Components::SkyEnvironment>(sky)->SkyExposureTrim, 0.7f)
         << "a look never touches the sky's exposure trim";
-    EXPECT_FLOAT_EQ(world.GetComponent<Components::PostProcessVolume>(globalA)->NightTintStrength, 0.0f);
-    EXPECT_FLOAT_EQ(world.GetComponent<Components::PostProcessVolume>(globalB)->NightTintStrength, 0.0f);
-    EXPECT_FLOAT_EQ(world.GetComponent<Components::PostProcessVolume>(local)->NightTintStrength, 0.25f);
 
     undo.Undo();
     EXPECT_FLOAT_EQ(world.GetComponent<Components::SkyEnvironment>(sky)->StarGlow, 0.1f);
-    EXPECT_FLOAT_EQ(world.GetComponent<Components::PostProcessVolume>(globalA)->NightTintStrength, 0.25f);
-    EXPECT_FLOAT_EQ(world.GetComponent<Components::PostProcessVolume>(globalB)->NightTintStrength, 0.25f);
-}
-
-// Without a global volume a look reaches no night tint, and says so.
-TEST(StarLookPresets, WithoutAGlobalVolumeALookSetsTheStarDialsOnly)
-{
-    ECS::World world;
-    const ECS::EntityHandle sky = world.CreateEntity();
-    world.AddComponentImmediate(sky, Components::SkyEnvironment{});
-    EXPECT_FALSE(HasGlobalPostProcessVolume(world));
-    ApplyStarLookPreset(Look("Restrained"), world, sky, nullptr, nullptr);
-    EXPECT_TRUE(MatchesStarLook(*world.GetComponent<Components::SkyEnvironment>(sky), Look("Restrained")));
 }
 
 // The Preset row reads Custom when a star dial differs from every look, and names the look otherwise.
 TEST(StarLookPresets, AHandChangedDialReadsCustom)
 {
-    ECS::World world;
     Components::SkyEnvironment sky{};
-    ASSERT_NE(FindStarLook(sky, world), nullptr);
-    EXPECT_STREQ(FindStarLook(sky, world)->Name, "Vivid");
+    ASSERT_NE(FindStarLook(sky), nullptr);
+    EXPECT_STREQ(FindStarLook(sky)->Name, "Vivid");
     sky.StarGlow = 0.5f;
-    EXPECT_EQ(FindStarLook(sky, world), nullptr) << "a dial no look has is Custom";
+    EXPECT_EQ(FindStarLook(sky), nullptr) << "a dial no look has is Custom";
     sky.StarGlow = Look("Vivid").Glow;
     sky.StarShape = Components::StarShapeKind::Sparkle;
-    EXPECT_EQ(FindStarLook(sky, world), nullptr);
-}
-
-// A hand-tuned night tint on a global volume reads Custom too, so picking the look again resets it.
-TEST(StarLookPresets, AHandTunedNightTintReadsCustomAndTheLookResetsIt)
-{
-    ECS::World world;
-    const ECS::EntityHandle sky = world.CreateEntity();
-    world.AddComponentImmediate(sky, Components::SkyEnvironment{});
-    const ECS::EntityHandle volume = world.CreateEntity();
-    world.AddComponentImmediate(volume, Components::PostProcessVolume{});
-    const Components::SkyEnvironment skyValues{};
-    ASSERT_NE(FindStarLook(skyValues, world), nullptr);
-
-    Components::PostProcessVolume tuned{};
-    tuned.NightTintStrength = 0.6f;
-    world.AddComponentImmediate(volume, tuned);
-    EXPECT_EQ(FindStarLook(skyValues, world), nullptr) << "a tint no look has is Custom";
-    tuned.NightTintStrength = Look("Vivid").NightTintStrength;
-    tuned.NightTintColor.r = 0.5f;
-    world.AddComponentImmediate(volume, tuned);
-    EXPECT_EQ(FindStarLook(skyValues, world), nullptr) << "a hue no look has is Custom";
-
-    ApplyStarLookPreset(Look("Vivid"), world, sky, nullptr, nullptr);
-    const StarLookPreset* after = FindStarLook(*world.GetComponent<Components::SkyEnvironment>(sky), world);
-    ASSERT_NE(after, nullptr);
-    EXPECT_STREQ(after->Name, "Vivid");
-    EXPECT_FLOAT_EQ(world.GetComponent<Components::PostProcessVolume>(volume)->NightTintColor.r,
-                    Look("Vivid").NightTintColor.r);
+    EXPECT_EQ(FindStarLook(sky), nullptr);
 }
 
 // Seen by and the preset are independent: a look applies its dials and leaves the observer, and the
@@ -220,18 +157,16 @@ TEST(StarLookPresets, ALookLeavesSeenByAndSeenByLeavesTheLook)
     const auto* after = world.GetComponent<Components::SkyEnvironment>(sky);
     EXPECT_EQ(after->StarObserver, Components::StarObserverKind::Camera) << "a look never changes Seen by";
     EXPECT_EQ(after->StarShape, Components::StarShapeKind::Sparkle);
-    ASSERT_NE(FindStarLook(*after, world), nullptr);
-    EXPECT_STREQ(FindStarLook(*after, world)->Name, "Classic");
+    ASSERT_NE(FindStarLook(*after), nullptr);
+    EXPECT_STREQ(FindStarLook(*after)->Name, "Classic");
 
     const float exposureTrim = after->SkyExposureTrim;
     ApplyStarObserver(Components::StarObserverKind::Eye, world, sky, &notifications, &undo);
     EXPECT_EQ(undo.GetUndoCount(), 2u) << "a look and a Seen by pick are one undo step each";
     after = world.GetComponent<Components::SkyEnvironment>(sky);
     EXPECT_EQ(after->StarObserver, Components::StarObserverKind::Eye);
-    EXPECT_TRUE(MatchesStarLook(*after, Look("Classic"))) << "Seen by changes no star dial";
+    EXPECT_EQ(FindStarLook(*after), &Look("Classic")) << "Seen by changes no star dial; the look stays selected";
     EXPECT_FLOAT_EQ(after->SkyExposureTrim, exposureTrim);
-    ASSERT_NE(FindStarLook(*after, world), nullptr);
-    EXPECT_STREQ(FindStarLook(*after, world)->Name, "Classic") << "the look stays selected with either observer";
 
     undo.Undo();
     EXPECT_EQ(world.GetComponent<Components::SkyEnvironment>(sky)->StarObserver, Components::StarObserverKind::Camera);
@@ -262,13 +197,7 @@ TEST(StarLookPresets, ThePicturesWereTakenWithTheLooksValues)
         ExpectRecordedNumber(line, "core", look.CoreScale);
         ExpectRecordedNumber(line, "spikes", look.Spikes);
         ExpectRecordedNumber(line, "spike-length", look.SpikeLength);
-        ExpectRecordedNumber(line, "tint", look.NightTintStrength);
         EXPECT_EQ(RecordValue(line, "shape"), std::string_view(ShapeName(look.Shape))) << line;
-        const std::vector<std::string_view> hue = Split(RecordValue(line, "tint-color"), ',');
-        ASSERT_EQ(hue.size(), 3u) << line;
-        EXPECT_NEAR(ParseFloat(hue[0]).value_or(-1.0f), look.NightTintColor.r, 1e-4f) << line;
-        EXPECT_NEAR(ParseFloat(hue[1]).value_or(-1.0f), look.NightTintColor.g, 1e-4f) << line;
-        EXPECT_NEAR(ParseFloat(hue[2]).value_or(-1.0f), look.NightTintColor.b, 1e-4f) << line;
         ++checked;
     }
     for (const StarLookPreset& look : StarLookPresets())

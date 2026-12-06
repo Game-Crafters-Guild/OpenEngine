@@ -13,7 +13,7 @@ SceneProbeWorldEpochs SceneProbeWorldEpochs::Read(const RenderServices& services
 {
     SceneProbeWorldEpochs epochs{};
     epochs.RenderContent = services.RenderContentVersion(worldId);
-    epochs.ShadowCasters = services.ShadowCasterContentVersion(worldId);
+    epochs.ShadowCasters = services.ReadShadowCasterContentVersion(worldId);
     epochs.Lights = services.WorldLightListVersion(worldId);
     epochs.DynamicDepth = services.GetIdleElisionFrameState().DepthDynamicEpoch;
     epochs.Materials = Material::GetGlobalContentEpoch();

@@ -142,6 +142,13 @@ class WorldDrawBuilder
     // already walks.
     bool HasAnimatedVertexModifierSubmissions(Rendering::ViewId viewId) const;
     bool HasAnimatedVertexModifierCasterSubmissions(Rendering::ViewId viewId) const;
+    // The GPUScene instance index of every shadow-casting submission of the view
+    // whose material moves its own vertices, drawable or not. The span is valid
+    // until the next BeginFrame or key derivation.
+    std::span<const uint32_t> GetDeformingCasterInstances(Rendering::ViewId viewId) const;
+    // A hash of the set of GetDeformingCasterInstances, the same in any order: it
+    // changes when a deforming caster joins or leaves the view.
+    uint64_t GetDeformingCasterSetHash(Rendering::ViewId viewId) const;
 
     // Per-instance merged submissions for a view (pre-dedup, unlike GetBatchKeys).
     // The sorted transparent path (T2) needs per-instance identity — the GPUScene
@@ -167,10 +174,12 @@ class WorldDrawBuilder
         std::vector<BatchKey> Keys;
         // The deforming subset of Keys.
         std::vector<BatchKey> DeformingKeys;
+        // GetDeformingCasterInstances.
+        std::vector<uint32_t> DeformingCasterInstances;
+        uint64_t DeformingCasterSetHash = 0;
         bool ShadowCaster = false;
         bool TransmissiveCaster = false;
         bool AnimatedVertexModifier = false;
-        bool AnimatedVertexModifierCaster = false;
 
         // Empties the state and keeps the vector capacity.
         void Reset();

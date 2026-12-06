@@ -16,12 +16,17 @@
 #include "TerrainECS/TerrainService.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <limits>
 
 #include <gtest/gtest.h>
 
 using GameEngine::Mathematics::Ray3D;
 using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::Vector3F64;
+using GameEngine::Mathematics::WorldPosition;
+using GameEngine::Mathematics::WorldRay;
 using GameEngine::Scene::MarchTerrainSurface;
 using GameEngine::Scene::RaycastTerrain;
 using GameEngine::Scene::SolvePlanetSurfaceHit;
@@ -52,6 +57,13 @@ Ray3D MakeRay(const Vector3& origin, Vector3 dir)
     r.origin = origin;
     r.direction = dir;
     return r;
+}
+
+// MakeRay's ray with its origin as a world position (exact: a float widens).
+WorldRay MakeWorldRay(const Vector3& origin, const Vector3& dir)
+{
+    const Ray3D ray = MakeRay(origin, dir);
+    return WorldRay{WorldPosition::FromVector3(ray.origin), ray.direction};
 }
 } // namespace
 
@@ -175,11 +187,11 @@ TEST(TerrainPickingRay, PlanarTerrainWithHeightfieldIsPickable)
     const auto entity = MakeHeightfieldTerrainEntity(world, TerrainService::Get(),
                                                      Components::TerrainDomain::Planar);
 
-    const Ray3D ray = MakeRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
+    const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
     ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit));
-    EXPECT_EQ(hit.Entity.id, entity.id);
-    EXPECT_NEAR(hit.Point.y, 0.0f, 0.1f); // flat zero-filled heightfield
+    EXPECT_EQ(hit.Entity, entity);
+    EXPECT_NEAR(hit.Point.Y, 0.0f, 0.1f); // flat zero-filled heightfield
 }
 
 // ---- Unclamped baked heights: the march slab must follow the real surface ----
@@ -229,12 +241,12 @@ TEST(TerrainPickingRay, PlanarPickFindsGroundLoweredBelowTheEntityOrigin)
     const float surfaceY = FillTerrainHeight(world, svc, entity, -0.25f);
     ASSERT_LT(surfaceY, -1.0f) << "fixture must place the surface below the legacy slab floor";
 
-    const Ray3D ray = MakeRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
+    const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
     ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit))
         << "ground lowered below the entity origin reported a silent miss";
-    EXPECT_EQ(hit.Entity.id, entity.id);
-    EXPECT_NEAR(hit.Point.y, surfaceY, 0.1f);
+    EXPECT_EQ(hit.Entity, entity);
+    EXPECT_NEAR(hit.Point.Y, surfaceY, 0.1f);
 }
 
 // The mirror: a raise past HeightScale (1.5 * 16 = 24 m, lid was 17 m). This one never missed
@@ -250,11 +262,11 @@ TEST(TerrainPickingRay, PlanarPickFindsGroundRaisedAboveTheHeightScaleCeiling)
     ASSERT_GT(surfaceY, kTestHeightScale + 1.0f)
         << "fixture must place the surface above the legacy slab lid";
 
-    const Ray3D ray = MakeRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
+    const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
     ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit));
-    EXPECT_EQ(hit.Entity.id, entity.id);
-    EXPECT_NEAR(hit.Point.y, surfaceY, 0.1f)
+    EXPECT_EQ(hit.Entity, entity);
+    EXPECT_NEAR(hit.Point.Y, surfaceY, 0.1f)
         << "the cast answered with the slab lid, not the ground the renderer draws";
 }
 
@@ -298,12 +310,125 @@ TEST(TerrainPickingRay, PlanarPickFindsGroundUnderAHeightOffsetVolumeAtSceneScal
 
     // The conform ray's own geometry: it starts 100 m above an authored sample at y = 6 and
     // probes 1000 m down (SplineSurfaceConform's kConformRayLift / kConformRayMaxDistance).
-    const Ray3D ray = MakeRay(Vector3(10.0f, 6.0f + 100.0f, -20.0f), Vector3(0.0f, -1.0f, 0.0f));
+    const WorldRay ray = MakeWorldRay(Vector3(10.0f, 6.0f + 100.0f, -20.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
     ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit))
         << "the conform ray found no ground under a lowered volume — the reported miss";
-    EXPECT_EQ(hit.Entity.id, entity.id);
-    EXPECT_NEAR(hit.Point.y, surfaceY, 0.1f);
+    EXPECT_EQ(hit.Entity, entity);
+    EXPECT_NEAR(hit.Point.Y, surfaceY, 0.1f);
+}
+
+// ---- A pick far from the world origin ----
+
+namespace
+{
+// A plane 327,680 m along X and 80 m along Z with 40 m texels, and a zigzag of slope 1 along X:
+// sample i has height (i mod 2) x 40 m, so a sample point that rounds reads another height.
+constexpr GameEngine::uint32 kSlopeSamplesX = 8193u;
+constexpr GameEngine::uint32 kSlopeSamplesZ = 3u;
+constexpr float kSlopeTexel = 40.0f;
+constexpr float kSlopeSizeX = kSlopeTexel * static_cast<float>(kSlopeSamplesX - 1u);
+constexpr float kSlopeSizeZ = kSlopeTexel * static_cast<float>(kSlopeSamplesZ - 1u);
+
+// The tolerance of a pick far from the world origin: 1 mm.
+constexpr double kFarPickTolerance = 0.001;
+
+// The tolerance of a far pick's normal, per component.
+constexpr double kFarNormalTolerance = 1e-5;
+
+// Asserts that two offsets agree within kFarPickTolerance on each axis.
+void ExpectNearOffset(const Vector3F64& actual, const Vector3F64& expected, const char* what)
+{
+    EXPECT_NEAR(actual.X, expected.X, kFarPickTolerance) << what;
+    EXPECT_NEAR(actual.Y, expected.Y, kFarPickTolerance) << what;
+    EXPECT_NEAR(actual.Z, expected.Z, kFarPickTolerance) << what;
+}
+
+// The slope as a planar terrain with its minimum corner at `corner` (its Y is not read). The footprint
+// is centered on the transform.
+GameEngine::ECS::EntityHandle MakeSlopeTerrainEntity(World& world, TerrainService& svc, const WorldPosition& corner)
+{
+    const TerrainHandle handle = svc.CreateTerrain(GameEngine::Terrain::TerrainConfig::FromSamplesPerMeter(
+        kTestTerrainSize, kTestTerrainSize, kSlopeTexel, /*samplesPerMeter*/ 1.0f));
+    auto* data = svc.GetTerrainData(handle);
+    data->Heightfield = GameEngine::Terrain::HeightfieldData(kSlopeSamplesX, kSlopeSamplesZ);
+    for (GameEngine::uint32 z = 0; z < kSlopeSamplesZ; ++z)
+        for (GameEngine::uint32 x = 0; x < kSlopeSamplesX; ++x)
+            data->Heightfield.SetSample(x, z, static_cast<float>(x % 2u));
+    svc.RebuildQuadtree(handle);
+
+    Components::Terrain terrain{};
+    terrain.SizeX = kSlopeSizeX;
+    terrain.SizeZ = kSlopeSizeZ;
+    terrain.HeightScale = kSlopeTexel;
+    terrain.SamplesPerMeter = 1.0f / kSlopeTexel;
+    terrain.Domain = Components::TerrainDomain::Planar;
+    terrain.TerrainDataHandle = handle.Index;
+    terrain.TerrainDataGeneration = handle.Generation;
+
+    Components::WorldTransform transform{};
+    transform.Position.X = corner.X + 0.5 * static_cast<double>(kSlopeSizeX);
+    transform.Position.Z = corner.Z + 0.5 * static_cast<double>(kSlopeSizeZ);
+
+    const GameEngine::ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, terrain);
+    world.AddComponentImmediate(entity, transform);
+    return entity;
+}
+} // namespace
+
+// The same pick on a slope, 300 km from the terrain's corner, with the terrain placed once so that the
+// pick is 300 km from the world origin and once so that it is at the world origin. Both land on the
+// exact hit with the exact normal, so they land on the same point of the terrain.
+TEST(TerrainPickingRay, APickOnASlope300KilometersFromTheCornerLandsWhereItLandsAtTheOrigin)
+{
+    // The ray, relative to the terrain's corner, comes down on the face that rises from x = 300,000 m
+    // (texel 7,500), where the height is x - 300,000 m. The exact hit lies between two 32-bit values
+    // 300 km out.
+    const Vector3F64 rayFromCorner(300005.34375, 30.0416259765625, 40.5);
+    constexpr double kFaceStartX = 300000.0;
+    const Vector3 direction(0.48f, -0.8f, 0.36f);
+    const double exactDistance = (rayFromCorner.Y - (rayFromCorner.X - kFaceStartX)) /
+                                 (static_cast<double>(direction.x) - static_cast<double>(direction.y));
+    const Vector3F64 exactFromCorner(rayFromCorner.X + static_cast<double>(direction.x) * exactDistance,
+                                     rayFromCorner.Y + static_cast<double>(direction.y) * exactDistance,
+                                     rayFromCorner.Z + static_cast<double>(direction.z) * exactDistance);
+    // The normal's taps lie 20 m to each side of the hit (the widest tap of the pick): along X on this
+    // face and on the face that falls to x = 300,000 m, along Z on flat ground.
+    constexpr double kTapStep = 20.0;
+    const double heightPlusX = exactFromCorner.X + kTapStep - kFaceStartX;
+    const double heightMinusX = kFaceStartX - (exactFromCorner.X - kTapStep);
+    const Vector3F64 exactNormal = Vector3F64((heightMinusX - heightPlusX) / (2.0 * kTapStep), 1.0, 0.0).Normalize();
+
+    struct Placement
+    {
+        const char* Name;
+        WorldPosition Corner;
+    };
+    const Placement placements[] = {{"300 km from the world origin", WorldPosition{0.0, 0.0, 300000.0}},
+                                    {"at the world origin", WorldPosition{-300000.0, 0.0, -40.0}}};
+    Vector3F64 hitsFromCorner[2];
+    for (int arm = 0; arm < 2; ++arm)
+    {
+        const Placement& placement = placements[arm];
+        TerrainServiceScope scope;
+        World world;
+        const auto entity = MakeSlopeTerrainEntity(world, TerrainService::Get(), placement.Corner);
+
+        const WorldRay ray{WorldPosition{placement.Corner.X + rayFromCorner.X, rayFromCorner.Y,
+                                         placement.Corner.Z + rayFromCorner.Z},
+                           direction};
+        TerrainPickHit hit{};
+        ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit)) << placement.Name;
+        EXPECT_EQ(hit.Entity, entity) << placement.Name;
+        hitsFromCorner[arm] = hit.Point.ExactOffsetFrom(placement.Corner);
+        ExpectNearOffset(hitsFromCorner[arm], exactFromCorner, placement.Name);
+        EXPECT_NEAR(hit.Distance, exactDistance, kFarPickTolerance) << placement.Name;
+        EXPECT_NEAR(hit.WorldNormal.x, exactNormal.X, kFarNormalTolerance) << placement.Name;
+        EXPECT_NEAR(hit.WorldNormal.y, exactNormal.Y, kFarNormalTolerance) << placement.Name;
+        EXPECT_NEAR(hit.WorldNormal.z, exactNormal.Z, kFarNormalTolerance) << placement.Name;
+    }
+    ExpectNearOffset(hitsFromCorner[0], hitsFromCorner[1], "the two placements");
 }
 
 // The discriminating case: identical state except Domain == Spherical must NOT return a
@@ -315,7 +440,7 @@ TEST(TerrainPickingRay, SphericalTerrainWithResidualHeightfieldIsNotPlanarPicked
     MakeHeightfieldTerrainEntity(world, TerrainService::Get(),
                                  Components::TerrainDomain::Spherical);
 
-    const Ray3D ray = MakeRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
+    const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
     EXPECT_FALSE(RaycastTerrain(ray, world, 1000.0f, hit))
         << "spherical terrain's residual heightfield must not be planar-pickable";
@@ -350,10 +475,10 @@ TEST(TerrainPickingRay, SphericalTerrainNeverReportsItsResidualFootprintPosition
     world.AddComponentImmediate(e, terrain);
     world.AddComponentImmediate(e, xf);
 
-    const Ray3D ray = MakeRay(Vector3(0.0f, kFootprintY + 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
+    const WorldRay ray = MakeWorldRay(Vector3(0.0f, kFootprintY + 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
     const bool anyHit = RaycastTerrain(ray, world, 100000.0f, hit);
-    EXPECT_FALSE(anyHit && std::abs(hit.Point.y - kFootprintY) < 1.0f)
+    EXPECT_FALSE(anyHit && std::abs(hit.Point.Y - kFootprintY) < 1.0f)
         << "the flat footprint of a spherical terrain is not drawn, so it is not a pick target";
 }
 
@@ -376,6 +501,19 @@ float ClosedFormHeight(float dx, float dy, float dz)
     const Vector3 unit = Vector3(dx, dy, dz).Normalize();
     return GameEngine::CBTTerrain::PlanetRelief(unit.x, unit.y, unit.z, kTestReliefAmplitude, kTestReliefFrequency,
                                                 kTestReliefOctaves);
+}
+
+// SolvePlanetSurfaceHit of a 32-bit ray from the planet's center, with the hit rounded to 32 bits for the checks.
+template <typename HeightFn>
+bool SolveFromCenter(const Ray3D& ray, float radius, float tMax, HeightFn&& heightAboveRadius, float& outT,
+                     Vector3& outPos, Vector3& outNormal)
+{
+    Vector3F64 offset;
+    if (!SolvePlanetSurfaceHit(Vector3F64(ray.origin), ray.direction, radius, tMax, heightAboveRadius, outT, offset,
+                               outNormal))
+        return false;
+    outPos = Vector3(offset);
+    return true;
 }
 
 // A direction whose relief is far from zero, so "landed on the base sphere" and "landed on
@@ -422,7 +560,7 @@ TEST(TerrainPickingRay, PlanetHitLandsOnDisplacedSurfaceNotTheReferenceSphere)
 
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    ASSERT_TRUE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, ClosedFormHeight, t, pos, normal));
+    ASSERT_TRUE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, ClosedFormHeight, t, pos, normal));
 
     const float hitRadius = pos.Length();
     EXPECT_NEAR(hitRadius, kTestPlanetRadius + relief, 0.5f);
@@ -434,6 +572,116 @@ TEST(TerrainPickingRay, PlanetHitLandsOnDisplacedSurfaceNotTheReferenceSphere)
     EXPECT_NEAR(t, kTestPlanetRadius * 3.0f - hitRadius, 0.5f);
 }
 
+// A 2 km planet whose entity stands at (8192, 0, -4096): a pick from 6 km out along each axis and along a slanted ray
+// lands on the sphere about the entity within 1 mm.
+TEST(TerrainPickingRay, APickOnAPlanetAwayFromTheOriginLandsOnTheSphereAboutItsEntity)
+{
+    using GameEngine::Scene::SolvePlanetWorldHit;
+    const WorldPosition center{8192.0, 0.0, -4096.0};
+    const auto noRelief = [](float, float, float) { return 0.0f; };
+    const Vector3 directions[] = {Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), Vector3(0.0f, 0.0f, -1.0f),
+                                  Vector3(-0.48f, 0.6f, 0.64f)};
+    for (const Vector3& direction : directions)
+    {
+        const Vector3 outward = direction.Normalize();
+        const WorldRay ray{center + outward * (kTestPlanetRadius * 3.0f), outward * -1.0f};
+        float t = 0.0f;
+        WorldPosition hit{};
+        Vector3 normal{};
+        ASSERT_TRUE(SolvePlanetWorldHit(ray, center, kTestPlanetRadius, 100000.0f, noRelief, t, hit, normal));
+        const Vector3F64 fromCenter = hit.ExactOffsetFrom(center);
+        EXPECT_NEAR(fromCenter.Length(), kTestPlanetRadius, 1.0e-3);
+        EXPECT_NEAR(fromCenter.X, outward.x * kTestPlanetRadius, 1.0e-3);
+        EXPECT_NEAR(fromCenter.Y, outward.y * kTestPlanetRadius, 1.0e-3);
+        EXPECT_NEAR(fromCenter.Z, outward.z * kTestPlanetRadius, 1.0e-3);
+        EXPECT_NEAR(Vector3::Dot(normal, outward), 1.0f, 1e-5f);
+    }
+}
+
+// A planet at the world origin keeps the pick's bits: the solve about a center of 0 gives the t, the point and
+// the normal that the solve from the ray's origin gives, with no center term.
+TEST(TerrainPickingRay, APickOnAPlanetAtTheOriginKeepsItsBits)
+{
+    using GameEngine::Scene::SolvePlanetWorldHit;
+    const auto bits = [](double value) { return std::bit_cast<uint64_t>(value); };
+    uint32_t hits = 0u;
+    for (int rayIndex = 0; rayIndex < 24; ++rayIndex)
+    {
+        const float angle = 0.2618f * static_cast<float>(rayIndex);
+        const Vector3 origin(std::cos(angle) * 5300.25f, 1700.5f + 40.0f * static_cast<float>(rayIndex),
+                             std::sin(angle) * 4900.75f);
+        const WorldRay ray = MakeWorldRay(origin, Vector3(0.1f, -0.2f, 0.05f) - origin * (1.0f / 3000.0f));
+        float tBefore = 0.0f;
+        Vector3F64 posBefore{};
+        Vector3 normalBefore{};
+        const bool before = SolvePlanetSurfaceHit(Vector3F64(ray.Origin.X, ray.Origin.Y, ray.Origin.Z), ray.Direction,
+                                                  kTestPlanetRadius, 100000.0f, ClosedFormHeight, tBefore, posBefore,
+                                                  normalBefore);
+        float tAfter = 0.0f;
+        WorldPosition posAfter{};
+        Vector3 normalAfter{};
+        const bool after = SolvePlanetWorldHit(ray, WorldPosition{}, kTestPlanetRadius, 100000.0f, ClosedFormHeight,
+                                               tAfter, posAfter, normalAfter);
+        ASSERT_EQ(after, before) << "ray " << rayIndex;
+        if (!before)
+            continue;
+        ++hits;
+        const WorldPosition expected = WorldPosition{} + posBefore;
+        EXPECT_EQ(std::bit_cast<uint32_t>(tAfter), std::bit_cast<uint32_t>(tBefore)) << "ray " << rayIndex;
+        EXPECT_TRUE(bits(posAfter.X) == bits(expected.X) && bits(posAfter.Y) == bits(expected.Y) &&
+                    bits(posAfter.Z) == bits(expected.Z))
+            << "ray " << rayIndex;
+        EXPECT_TRUE(normalAfter.x == normalBefore.x && normalAfter.y == normalBefore.y &&
+                    normalAfter.z == normalBefore.z)
+            << "ray " << rayIndex;
+    }
+    EXPECT_GT(hits, 12u);
+}
+
+// A ray from 10 m above the ground of a 600 km and an Earth-radius planet, each about 1e9 m from the world origin, hits
+// within 1 mm of the analytic ground: down and 45 degrees down, over ground above the reference radius (the seed and
+// its refinement) and below it (the chord march), with no reach, as the default pick and the brush cast.
+TEST(TerrainPickingRay, APickFrom10MetersAboveTheGroundOfAFarLargePlanetLandsWithin1MillimeterOfTheGround)
+{
+    using GameEngine::Scene::SolvePlanetWorldHit;
+    constexpr double kAltitude = 10.0;
+    const WorldPosition center{1.0e9, -3.0e8, 2.5e8};
+    const float radii[] = {600000.0f, 6371000.0f};
+    const float groundHeights[] = {37.5f, -40.0f};
+    const Vector3 ups[] = {Vector3(1.0f, 1.0f, 1.0f).Normalize(), Vector3(0.0f, 1.0f, 0.0f),
+                           Vector3(-0.48f, 0.6f, 0.64f).Normalize()};
+    for (const float radius : radii)
+        for (const float height : groundHeights)
+            for (const Vector3& up : ups)
+                for (int look = 0; look < 2; ++look)
+                {
+                    SCOPED_TRACE(testing::Message() << "radius " << radius << ", ground " << height << ", up ("
+                                                    << up.x << ", " << up.y << ", " << up.z << "), look " << look);
+                    const double ground = static_cast<double>(radius) + height;
+                    const Vector3F64 eye = Vector3F64(up).Normalize() * (ground + kAltitude);
+                    const Vector3 direction =
+                        look == 0 ? up * -1.0f : (GameEngine::CBTTerrain::AnyTangent(up) - up).Normalize();
+                    // The analytic hit of the ray's own direction: |eye + t unit| = ground, with
+                    // |eye|^2 - ground^2 written as altitude x (2 ground + altitude).
+                    const Vector3F64 unit = Vector3F64(direction).Normalize();
+                    const double b = Vector3F64::Dot(eye, unit);
+                    const double tUnit = -b - std::sqrt(b * b - kAltitude * (2.0 * ground + kAltitude));
+                    const Vector3F64 expected = eye + unit * tUnit;
+
+                    const auto groundHeight = [height](float, float, float) { return height; };
+                    float t = 0.0f;
+                    WorldPosition hit{};
+                    Vector3 normal{};
+                    ASSERT_TRUE(SolvePlanetWorldHit(WorldRay{center + eye, direction}, center, radius,
+                                                    std::numeric_limits<float>::infinity(), groundHeight, t, hit,
+                                                    normal));
+                    const Vector3F64 offset = hit.ExactOffsetFrom(center);
+                    EXPECT_NEAR(offset.Length(), ground, 1.0e-3);
+                    EXPECT_NEAR((offset - expected).Length(), 0.0, 1.0e-3);
+                    EXPECT_NEAR(t, tUnit / Vector3F64(direction).Length(), 1.0e-3);
+                }
+}
+
 // A ray aimed past the planet reports no hit rather than a point in empty space.
 TEST(TerrainPickingRay, PlanetSolveMissesWhenTheRayClearsTheSphere)
 {
@@ -442,7 +690,7 @@ TEST(TerrainPickingRay, PlanetSolveMissesWhenTheRayClearsTheSphere)
                               Vector3(0.0f, -1.0f, 0.0f));
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    EXPECT_FALSE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, ClosedFormHeight, t, pos, normal));
+    EXPECT_FALSE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, ClosedFormHeight, t, pos, normal));
 }
 
 // tMax caps the planet solve the same way it caps the planar march, so a mesh in front of
@@ -455,12 +703,12 @@ TEST(TerrainPickingRay, PlanetSolveRespectsTMaxCap)
                               Vector3(0.0f, -1.0f, 0.0f));
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    ASSERT_TRUE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
+    ASSERT_TRUE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
     ASSERT_GT(t, 1000.0f);
 
     float cappedT = 0.0f;
-    EXPECT_FALSE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, t * 0.5f, heightFn, cappedT, pos,
-                                       normal));
+    EXPECT_FALSE(SolveFromCenter(ray, kTestPlanetRadius, t * 0.5f, heightFn, cappedT, pos,
+                                 normal));
 }
 
 // t is reported in the caller's ray parameter units, not in unit-direction units — the same
@@ -479,10 +727,10 @@ TEST(TerrainPickingRay, PlanetSolveReportsTInTheRaysOwnUnits)
 
     float tUnit = 0.0f, tScaled = 0.0f;
     Vector3 posUnit{}, posScaled{}, normal{};
-    ASSERT_TRUE(SolvePlanetSurfaceHit(unitRay, kTestPlanetRadius, 100000.0f, heightFn, tUnit,
-                                      posUnit, normal));
-    ASSERT_TRUE(SolvePlanetSurfaceHit(scaledRay, kTestPlanetRadius, 100000.0f, heightFn, tScaled,
-                                      posScaled, normal));
+    ASSERT_TRUE(SolveFromCenter(unitRay, kTestPlanetRadius, 100000.0f, heightFn, tUnit,
+                                posUnit, normal));
+    ASSERT_TRUE(SolveFromCenter(scaledRay, kTestPlanetRadius, 100000.0f, heightFn, tScaled,
+                                posScaled, normal));
 
     EXPECT_NEAR(tScaled, tUnit * 0.25f, 1e-3f);
     EXPECT_NEAR(posScaled.y, posUnit.y, 1e-2f);
@@ -580,7 +828,7 @@ TEST(TerrainPickingRay, PlanetPickFromInsideTheReferenceSphereHitsTheGroundAhead
 
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    ASSERT_TRUE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
+    ASSERT_TRUE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
 
     EXPECT_GT(Vector3::Dot(pos.Normalize(), up), 0.99f)
         << "pick landed on the far hemisphere instead of on the ground in front of the camera";
@@ -611,7 +859,7 @@ TEST(TerrainPickingRay, PlanetPickFromInsideTheReferenceSphereLandsAtTheCameraAl
 
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    ASSERT_TRUE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
+    ASSERT_TRUE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
 
     EXPECT_NEAR(t, kAltitude, 0.05f);
     EXPECT_NEAR(pos.Length(), kTestPlanetRadius + valleyH, 0.05f);
@@ -634,7 +882,7 @@ TEST(TerrainPickingRay, PlanetSolveReportsNothingFromUnderTheSurface)
 
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    EXPECT_FALSE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
+    EXPECT_FALSE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
 }
 
 // Control for the split: the mirror-image pose OUTSIDE the reference sphere — a camera the
@@ -657,7 +905,7 @@ TEST(TerrainPickingRay, PlanetPickFromOverAPeakStillHitsTheGroundAhead)
 
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    ASSERT_TRUE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
+    ASSERT_TRUE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
     EXPECT_GT(Vector3::Dot(pos.Normalize(), up), 0.99f);
     EXPECT_LT(t, 1000.0f);
 }
@@ -771,7 +1019,7 @@ TEST(TerrainPickingRay, PlanetPickJustOutsideTheReferenceSphereLandsOnTheReferen
     ray.direction = dir;
     float t = 0.0f;
     Vector3 pos{}, normal{};
-    ASSERT_TRUE(SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
+    ASSERT_TRUE(SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos, normal));
 
     EXPECT_NEAR(valleyH, -56.11f, 0.05f);
     EXPECT_NEAR(oracleT, 339.60f, 0.5f);
@@ -836,8 +1084,8 @@ TEST(TerrainPickingRay, PlanetPickNearTheLimbLandsShortOfTheDrawnGround)
             ray.direction = dir;
             float t = 0.0f;
             Vector3 pos{}, normal{};
-            if (!SolvePlanetSurfaceHit(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos,
-                                       normal))
+            if (!SolveFromCenter(ray, kTestPlanetRadius, 100000.0f, heightFn, t, pos,
+                                 normal))
             {
                 ++unreportedRays;
                 continue;

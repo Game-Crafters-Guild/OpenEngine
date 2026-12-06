@@ -3,13 +3,13 @@
 #include "Core/Engine.h"
 #include "Core/Application.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/AssetTasks.h"
 #include "Assets/AudioAsset.h"
 #include "Assets/ParserRegistry.h"
-#include "Assets/Parsers/AudioAssetParser.h"
+#include "FileSystem/FileReadQueue.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include "Audio/AudioSystem.h"
 
@@ -19,7 +19,6 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <span>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -125,35 +124,6 @@ protected:
     AssetManager* assetManager = nullptr;
 };
 
-// Records the address of the buffer that a load reads a WAV file into: the reader thread gives that buffer
-// to ResolveDecodeInputs before it moves the buffer to the decode job. The audio parser does the rest.
-class ReadBufferProbeParser : public AssetParser
-{
-public:
-    AssetType GetAssetType() const override { return AssetType::Audio; }
-    std::vector<std::string> GetSupportedExtensions() const override { return {".wav"}; }
-    int GetPriority() const override { return 1000; }
-    std::string GetName() const override { return "ReadBufferProbeParser"; }
-
-    AssetParseResult Parse(const AssetMetadata& metadata, AssetManager& assetManager) override
-    {
-        return m_Inner.Parse(metadata, assetManager);
-    }
-
-    AssetDecodeInputs ResolveDecodeInputs([[maybe_unused]] const AssetMetadata& metadata, std::span<const uint8> bytes,
-                                          [[maybe_unused]] AssetManager& assetManager) const override
-    {
-        ReadBuffer.store(bytes.data(), std::memory_order_release);
-        return {};
-    }
-
-    /// The address of the bytes of the last read, set on the reader thread.
-    mutable std::atomic<const uint8*> ReadBuffer{nullptr};
-
-private:
-    AudioAssetParser m_Inner;
-};
-
 } // namespace
 
 // Auto decodes a WAV to PCM whatever its length: streaming uncompressed PCM gains nothing and
@@ -233,26 +203,35 @@ TEST_F(AudioAssetPolicyTests, StreamedDecodeKeepsTheBufferItIsHanded)
     EXPECT_EQ(audio->GetEncodedDataSize(), handedSize);
 }
 
-// A streamed clip that a load through the AssetManager decodes keeps the buffer that the file is read into.
-// Each hop from the reader to the clip moves the buffer, so a copy on any hop gives a different address.
-TEST_F(AudioAssetPolicyTests, StreamedLoadKeepsTheBufferTheFileIsReadInto)
+// A streamed clip that a load through the AssetManager decodes keeps the buffer that the read queue reads
+// the file into. Each hop from the read to the clip moves the buffer, so a copy on any hop gives a
+// different address.
+TEST_F(AudioAssetPolicyTests, StreamedChainLoadKeepsTheBufferTheFileIsReadInto)
 {
-    const auto path = testDir / "load_stream.wav";
+    const auto path = testDir / "chain_stream.wav";
     WriteTestWavFile(path, 44100, 2, 16, 1.0f);
     const GUID guid = RegisterAudio(path);
     ASSERT_TRUE(assetManager->GetRegistry().SetMetaValue(path, "audio.loadPolicy", "Stream"));
 
-    const auto probe = std::make_shared<ReadBufferProbeParser>();
-    ASSERT_TRUE(assetManager->GetParserRegistry().RegisterParser(probe, probe->GetPriority()));
+    FileSystem::FileReadQueue* reads = engine->GetFileReadQueue();
+    ASSERT_NE(reads, nullptr);
+    auto readBuffer = std::make_shared<std::atomic<const uint8*>>(nullptr);
+    reads->SetAfterReadHookForTests(
+        [readBuffer, name = path.filename()](const FileSystem::FileRead& read, const FileSystem::FileReadResult& result)
+        {
+            if (read.Path->filename() == name && result.Status == FileSystem::FileReadStatus::Complete)
+                readBuffer->store(result.Bytes.Data(), std::memory_order_release);
+        });
 
     auto asset = assetManager->LoadAssetAsync(guid, AssetLoadPriority::High).get();
+    reads->SetAfterReadHookForTests({});
     ASSERT_TRUE(asset);
     auto* audio = dynamic_cast<AudioAsset*>(asset.get());
     ASSERT_TRUE(audio);
     ASSERT_TRUE(audio->HasEncodedData());
-    const uint8* const readBuffer = probe->ReadBuffer.load(std::memory_order_acquire);
-    ASSERT_NE(readBuffer, nullptr);
-    EXPECT_EQ(audio->GetEncodedData(), readBuffer);
+    const uint8* const read = readBuffer->load(std::memory_order_acquire);
+    ASSERT_NE(read, nullptr) << "the load did not read on the read queue";
+    EXPECT_EQ(audio->GetEncodedData(), read);
 }
 
 TEST_F(AudioAssetPolicyTests, AudioSystemInitializeFailureIsGraceful)

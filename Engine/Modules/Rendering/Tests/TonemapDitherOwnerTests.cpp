@@ -32,11 +32,13 @@
 // SetPreferTenBitSwapchain(false) (VulkanDevice.cpp), which this suite calls
 // directly, per the discipline WindowTargetPresentedFormatTests established.
 
+#include "Source/Passes/KeptPassObjects.h"
 #include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
 
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
+#include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Core/PassPhase.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGResourcePool.h"
@@ -45,6 +47,8 @@
 #include "Rendering/Passes/FinalizeContract.h"
 #include "Rendering/Passes/SRGBEncodePass.h"
 #include "Rendering/Passes/TonemapPass.h"
+#include "Rendering/Utils/CubeLut/CubeLutGpuUpload.h"
+#include "Memory/AllocationCountScope.h"
 
 #include <gtest/gtest.h>
 
@@ -55,6 +59,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -318,6 +323,97 @@ Difference Compare(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
 }
 
 } // namespace
+
+// The tonemap pipeline is made once per device: a later declaration asks for no
+// memory and gets the same pipeline. After the device cleanup it is made again.
+TEST(TonemapPass, PipelineIsMadeOncePerDevice)
+{
+	PinEnvironment();
+	auto device = CreateDeviceOrNull();
+	if (!device)
+		GTEST_SKIP() << "Vulkan device unavailable on this machine";
+
+	const GraphicsPipelineId first = Passes::GetOrCreateTonemapPipeline(*device);
+	ASSERT_TRUE(first.IsValid()) << "tonemap.shaderpkg not staged next to the test";
+
+	GraphicsPipelineId second{};
+	uint64_t secondRequests = 0;
+	{
+		GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+		second = Passes::GetOrCreateTonemapPipeline(*device);
+		secondRequests = scope.Count();
+	}
+	std::printf("[tonemap-pipeline] second call: %llu requests\n", static_cast<unsigned long long>(secondRequests));
+	EXPECT_EQ(secondRequests, 0u) << "the second declaration made the pipeline again";
+	EXPECT_EQ(second, first);
+
+	Passes::CleanupTonemapPassForDevice(device.get());
+	uint64_t afterCleanupRequests = 0;
+	{
+		GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+		const GraphicsPipelineId remade = Passes::GetOrCreateTonemapPipeline(*device);
+		afterCleanupRequests = scope.Count();
+		EXPECT_TRUE(remade.IsValid());
+	}
+	EXPECT_GT(afterCleanupRequests, 0u) << "the cleanup kept the pipeline of the dropped device objects";
+}
+
+// The record binds a set the device keeps: a later record with the same source and LUT asks for no
+// memory and binds the same set. Another source or a LUT texture pair binds another set.
+TEST(TonemapPass, DescriptorSetIsMadeOncePerSourceAndLut)
+{
+	PinEnvironment();
+	auto device = CreateDeviceOrNull();
+	if (!device)
+		GTEST_SKIP() << "Vulkan device unavailable on this machine";
+
+	ASSERT_TRUE(Passes::GetOrCreateTonemapPipeline(*device).IsValid()) << "tonemap.shaderpkg not staged next to the test";
+	const TextureHandle ramp = CreateLinearRamp(*device);
+	ASSERT_TRUE(ramp.IsValid());
+	const DescriptorSetHandle first = Passes::GetOrCreateTonemapDescriptorSet(*device, ramp, {});
+	ASSERT_TRUE(first.IsValid());
+
+	DescriptorSetHandle second{};
+	uint64_t secondRequests = 0;
+	{
+		GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+		second = Passes::GetOrCreateTonemapDescriptorSet(*device, ramp, {});
+		secondRequests = scope.Count();
+	}
+	std::printf("[tonemap-set] second record: %llu requests\n", static_cast<unsigned long long>(secondRequests));
+	EXPECT_EQ(secondRequests, 0u) << "the second record made the descriptor set again";
+	EXPECT_EQ(second, first);
+
+	const TextureHandle otherSource = CreateLinearRamp(*device);
+	ASSERT_TRUE(otherSource.IsValid());
+	EXPECT_NE(Passes::GetOrCreateTonemapDescriptorSet(*device, otherSource, {}), first)
+		<< "a second source bound the set of the first source";
+
+	const CubeLutGpuTextures tables = CreateIdentityCubeLutTextures(device.get());
+	ASSERT_TRUE(tables.Lut3D.IsValid() && tables.Lut1DStrip.IsValid());
+	const CubeLutGpuBindingState lut{.Lut3D = tables.Lut3D, .Lut1DStrip = tables.Lut1DStrip};
+	EXPECT_NE(Passes::GetOrCreateTonemapDescriptorSet(*device, ramp, lut), first)
+		<< "a LUT texture pair bound the set of no LUT";
+}
+
+// A shader hot reload clears the device's pipeline cache. The kept tonemap and encode ids are
+// pinned, so each still resolves after it.
+TEST(TonemapPass, KeptPipelinesResolveAfterAShaderHotReload)
+{
+	PinEnvironment();
+	auto device = CreateDeviceOrNull();
+	if (!device)
+		GTEST_SKIP() << "Vulkan device unavailable on this machine";
+
+	const GraphicsPipelineId tonemap = Passes::GetOrCreateTonemapPipeline(*device);
+	ASSERT_TRUE(tonemap.IsValid()) << "tonemap.shaderpkg not staged next to the test";
+	const GraphicsPipelineId encode = Passes::GetOrCreateSRGBEncodePipeline(*device);
+	ASSERT_TRUE(encode.IsValid()) << "encode_srgb.shaderpkg not staged next to the test";
+
+	NotifyShadersHotReloaded(*device);
+	EXPECT_NE(device->LookupGraphicsPipeline(tonemap), nullptr) << "the kept tonemap id is a tombstone";
+	EXPECT_NE(device->LookupGraphicsPipeline(encode), nullptr) << "the kept encode id is a tombstone";
+}
 
 // ── 1. The pixel witness. ──────────────────────────────────────────────────
 // tonemap.frag's SDR arms 0 and 1 both emit display-referred LINEAR and must

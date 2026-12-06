@@ -1,7 +1,7 @@
 // The planar split demand (cbt_planar_demand.glsl): a child never demands more than its parent, and the
 // height term r bounds the surface's distance from the facet's own plane.
 //
-// The shared block of cbt_planar_demand.glsl is extracted at build time (Tests/ExtractShaderBlock.cmake)
+// The shared block of cbt_planar_demand.glsl is extracted at build time (cmake/ExtractShaderBlock.cmake)
 // and compiled here through GlslShim.h, so the oracle runs the shader's own demand, depth bound, flat
 // veto, plane fold and curvature bound. It walks random LEB paths from the two roots and asks each
 // parent and child the same question under random cameras: eye height looking along the ground, a

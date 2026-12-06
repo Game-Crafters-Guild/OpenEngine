@@ -1,15 +1,18 @@
 #pragma once
 
+#include "Engine/Rendering/ViewRegistry.h" // ViewRegistry::DerivedCullView
+#include "Ocean/OceanFrameStamp.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Materials/Shader/ShaderVariantKey.h"
 
 #include "Types/FlatMap.h"
 
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace GameEngine::Rendering
 {
@@ -29,9 +32,21 @@ struct ViewDeclare;
 namespace GameEngine::Ocean
 {
 
-// Renders the opaque world a second time, reflected across the sea plane, into a
-// scaled colour texture the ocean surface samples for mirror-like reflections
-// (the reference's planar OceanPlanarReflection + _ReflectionTex).
+/// The pass keywords of the planar mirror's world pass: the IBL and sky light of the view it reflects
+/// (`declaringWorldPass`) and that view's height fog (`fog`). The mirror runs no cluster cull, cascade pass or
+/// depth prepass, so it draws without ForwardPlus, Shadows and the other per-view keywords.
+constexpr Rendering::MaterialKeyword PlanarReflectionWorldPassKeywords(Rendering::MaterialKeyword declaringWorldPass,
+                                                                       Rendering::MaterialKeyword fog)
+{
+    using Rendering::MaterialKeyword;
+    constexpr MaterialKeyword kDeclaringViewLight =
+        MaterialKeyword::IBL | MaterialKeyword::SkyLightSphere | MaterialKeyword::SkyLightFlatHeight;
+    return MaterialKeyword::Instanced | (declaringWorldPass & kDeclaringViewLight) | (fog & MaterialKeyword::HeightFog);
+}
+
+// Renders the world a second time, reflected across the sea plane, into a scaled color texture the ocean
+// surface samples for mirror-like reflections (the reference's planar OceanPlanarReflection + _ReflectionTex).
+// Its world pass draws the blended meshes too, in the batched order.
 //
 // One mirror per view that draws water, keyed by that view's id, because each
 // view's reflection is its own camera mirrored: the editor's Scene View and Game
@@ -56,15 +71,11 @@ namespace GameEngine::Ocean
 //
 // The colour targets are owned here (stable physicals) so the forward
 // contributor can bind a view's target descriptor-direct on that view's surface
-// draw, exactly like OceanSceneGrab's refraction grab; a settle pass returns it
-// to ShaderResource each frame. A mirror whose view goes longer than
-// kOceanViewHistoryIdleTimeout without declaring (the view closed or stopped
-// seeing water) is released with its view, camera and target. IsOceanViewIdle
-// measures that time up to the declaring view's previous declare, because a
-// re-created mirror draws nothing on its first frame and one long frame must not
-// cost a view its reflection. The sweep runs inside a view's declare, so while
-// no view sees water the mirrors of the views that saw it stay allocated until
-// the feature is destroyed. Degrades cleanly: any decline (no
+// draw, exactly like the SceneColorGrab refraction grab; a settle pass returns it
+// to ShaderResource each frame. A view's mirror is made at its first declare and
+// released with its hidden view, camera and target when the view is released
+// (ViewRegistry::RegisterViewReleased). A view that stops seeing water keeps its
+// mirror until the view is released. Degrades cleanly: any decline (no
 // camera, the bucketer can't schedule this frame) leaves the surface on the
 // procedural sky dome (the PlanarReflectionAvailable gate stays 0).
 class OceanPlanarReflection
@@ -79,19 +90,18 @@ public:
         ::GameEngine::Rendering::TextureHandle ColorTexture; // scaled RGBA16F
         uint32_t Width = 0;
         uint32_t Height = 0;
-        // The device frame slot the reflection was produced in; UINT32_MAX when
-        // it declined.
-        uint32_t ReadyFrameIndex = UINT32_MAX;
-        std::chrono::steady_clock::time_point LastDeclared{};
+        // The render-graph frame the reflection was produced in; kNever when it declined.
+        OceanFrameStamp Ready;
         // "Ocean_PlanarReflection_View<id>": the reflection view, its camera, its
         // colour target and its render-graph import. The view registry holds it by
         // pointer.
         std::string Name;
         std::string DepthName;
 
-        bool IsReady(uint32_t frameIndex) const
+        // True when the reflection was produced in render-graph frame `frame` (RGFrame::FrameIndex).
+        bool IsReady(uint64 frame) const
         {
-            return ColorTexture.IsValid() && ReadyFrameIndex == frameIndex;
+            return ColorTexture.IsValid() && Ready.IsFrame(frame);
         }
     };
 
@@ -99,14 +109,24 @@ public:
 
     // Records the reflection capture of d.View for this frame. Returns true when
     // the view's reflection texture is available to bind on its ocean surface
-    // this frame. seaLevel is the calm water plane the camera is mirrored across;
-    // now is the steady-clock time the mirrors' idle release is judged against.
-    bool DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d, float seaLevel,
-                        float resolutionScale, uint32_t frameIndex,
-                        std::chrono::steady_clock::time_point now);
+    // this frame. seaLevel is the calm water plane the camera is mirrored across.
+    bool DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d, float seaLevel, float resolutionScale);
 
     // The mirror of a main view; null when the view has none.
     const Mirror* Find(::GameEngine::Rendering::ViewId viewId) const;
+
+    /// Appends the mirror of `source` with the camera DeclareForView gives it (`sourceCamera` mirrored across
+    /// y = `seaLevel`). Nothing before the first DeclareForView allocates the mirror view, or for a camera
+    /// with no projection. The caller applies the ocean's per-view gate.
+    void AppendMirrorCullView(::GameEngine::Rendering::ViewId source,
+                              const ::GameEngine::Rendering::CameraData& sourceCamera, float seaLevel,
+                              std::vector<Engine::Renderer::ViewRegistry::DerivedCullView>& out) const;
+
+    /// Registers `provider` once as the source of the mirrors' cull views
+    /// (ViewRegistry::RegisterDerivedCullViews); a later call keeps the first registration. The
+    /// registration ends with this object.
+    void EnsureCullViewProvider(Engine::Renderer::ViewRegistry& views,
+                                Engine::Renderer::ViewRegistry::DerivedCullViewProvider provider);
 
     // True for a hidden reflection view this object owns. The ocean's own
     // contributor skips the surface there (water must not reflect itself).
@@ -120,10 +140,11 @@ public:
     // declared RAW edge orders the consumer after the mirror world pass). Invalid
     // when the view's reflection isn't ready this frame.
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportForSampling(
-        ::GameEngine::Rendering::RenderGraph::RGFrame& frame, ::GameEngine::Rendering::ViewId viewId,
-        uint32_t frameIndex) const;
+        ::GameEngine::Rendering::RenderGraph::RGFrame& frame, ::GameEngine::Rendering::ViewId viewId) const;
 
 private:
+    friend struct OceanPlanarReflectionTestAccess;
+
     // Allocate the mirror's persistent reflection view + camera, configured to
     // receive extraction submissions but skip the active pipeline.
     void EnsureView(Engine::Renderer::RenderServices& rs, Mirror& mirror,
@@ -134,9 +155,9 @@ private:
     bool EnsureColorTexture(::GameEngine::Rendering::IDevice& device, Mirror& mirror, uint32_t width,
                             uint32_t height);
 
-    // Release every mirror that IsOceanViewIdle judges idle against the declaring
-    // view's previous declare.
-    void ReleaseIdleMirrors(std::chrono::steady_clock::time_point declarerPrevious);
+    // Releases the mirror of a released main view (ViewRegistry::RegisterViewReleased). The release of the
+    // mirror's own hidden view calls this again with that id, which keys no mirror.
+    void ReleaseView(::GameEngine::Rendering::ViewId viewId);
     void ReleaseMirror(Mirror& mirror);
 
     // Build the mirrored camera from the main camera by reflecting across the
@@ -151,6 +172,10 @@ private:
     ::GameEngine::Rendering::SamplerHandle m_Sampler;
     // Boxed so each mirror's names keep their address while the map grows.
     FlatMap<::GameEngine::Rendering::ViewId, std::unique_ptr<Mirror>> m_MirrorsByView;
+    // The registration of the mirrors as derived cull views (EnsureCullViewProvider).
+    ScopedSubscription m_CullViewProvider;
+    // Releases a view's mirror when the view is released; made at the first mirror.
+    ScopedSubscription m_ViewReleased;
 };
 
 } // namespace GameEngine::Ocean

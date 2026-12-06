@@ -39,23 +39,26 @@ void DebugRequestGateRegistry::Register(DebugRequestGate gate)
                            gate.GateId);
         return;
     }
+    // The stamp is read now: a module's registration bracket closes before the request's scope does.
+    Entry entry{std::move(gate), ECS::GetActiveRegistrationModule()};
     if (m_OpenScopes > 0)
     {
-        Logger::Log::Error("DebugRequestGateRegistry: refusing gate registration '{}' while a request is "
-                           "being gated; register gates at startup or module load",
-                           gate.GateId);
+        m_Held.push_back(std::move(entry));
         return;
     }
+    AddOrReplace(std::move(entry));
+}
 
-    const auto sameId = [&](const Entry& existing) { return existing.Gate.GateId == gate.GateId; };
+void DebugRequestGateRegistry::AddOrReplace(Entry entry)
+{
+    const auto sameId = [&](const Entry& existing) { return existing.Gate.GateId == entry.Gate.GateId; };
     const auto existing = std::find_if(m_Gates.begin(), m_Gates.end(), sameId);
     if (existing != m_Gates.end())
     {
-        existing->Gate = std::move(gate);
-        existing->Module = ECS::GetActiveRegistrationModule();
+        *existing = std::move(entry);
         return;
     }
-    m_Gates.push_back(Entry{std::move(gate), ECS::GetActiveRegistrationModule()});
+    m_Gates.push_back(std::move(entry));
 }
 
 bool DebugRequestGateRegistry::IsClaimed(std::string_view method) const
@@ -91,18 +94,35 @@ void DebugRequestGateRegistry::NotifyUpdate(UndoRedoService* undo) const
             entry.Gate.Update(undo);
 }
 
+std::size_t DebugRequestGateRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+    std::size_t purged = std::erase_if(m_Held, [moduleId, generation](const Entry& entry)
+                                       { return entry.Module.Matches(moduleId, generation); });
+    if (m_OpenScopes == 0)
+    {
+        purged += std::erase_if(m_Gates, [moduleId, generation](const Entry& entry)
+                                { return entry.Module.Matches(moduleId, generation); });
+    }
+    return purged;
+}
+
 void DebugRequestGateRegistry::AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const
 {
     if (moduleId.empty())
         return;
-    for (const Entry& entry : m_Gates)
+    for (const std::vector<Entry>* entries : {&m_Gates, &m_Held})
     {
-        if (entry.Module.ModuleId == moduleId)
-            outPins.push_back("debug request gate '" + entry.Gate.GateId + "'");
+        for (const Entry& entry : *entries)
+        {
+            if (entry.Module.ModuleId == moduleId)
+                outPins.push_back("debug request gate '" + entry.Gate.GateId + "'");
+        }
     }
 }
 
-DebugRequestGateRegistry::RequestScope::RequestScope(const DebugRequestGateRegistry& registry,
+DebugRequestGateRegistry::RequestScope::RequestScope(DebugRequestGateRegistry& registry,
                                                      const DebugRequestGateContext& context)
     : m_Registry(registry), m_Context(context)
 {
@@ -117,7 +137,12 @@ DebugRequestGateRegistry::RequestScope::~RequestScope()
         if (gate.Handled)
             gate.Handled(m_Context);
     }
-    --m_Registry.m_OpenScopes;
+    if (--m_Registry.m_OpenScopes > 0)
+        return;
+    std::vector<Entry> held = std::move(m_Registry.m_Held);
+    m_Registry.m_Held.clear();
+    for (Entry& entry : held)
+        m_Registry.AddOrReplace(std::move(entry));
 }
 
 DebugRequestVerdict DebugRequestGateRegistry::RequestScope::Admit()

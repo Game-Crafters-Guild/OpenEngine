@@ -124,7 +124,7 @@ bool OceanClipSim::Initialize(IDevice* device)
     return true;
 }
 
-bool OceanClipSim::BeginFrame(float cameraX, float cameraZ)
+bool OceanClipSim::BeginFrame(const OceanSnapEye& eye)
 {
     // The union of every source's XZ bounds: outside it the bake writes the
     // default state, so a coarsest layer over it holds all authored water.
@@ -145,7 +145,7 @@ bool OceanClipSim::BeginFrame(float cameraX, float cameraZ)
     else
         m_Clip.ClearCoarsestAnchor();
 
-    if (m_Clip.SnapToCamera(cameraX, cameraZ))
+    if (m_Clip.SnapToCamera(eye))
         m_DispatchDirty = true;
     return m_DispatchDirty;
 }

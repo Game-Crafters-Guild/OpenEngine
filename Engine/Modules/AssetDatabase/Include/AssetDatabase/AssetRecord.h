@@ -3,11 +3,14 @@
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
 #include "AssetCore/SnapshotFingerprint.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
-#include <unordered_map>
+#include <type_traits>
 
 namespace GameEngine::AssetDatabase
 {
@@ -22,6 +25,13 @@ using SnapshotFingerprint = AssetCore::SnapshotFingerprint;
 // - Volatile/derived info (hashes, mtimes, extracted deps) lives in the derived cache.
 struct AssetRecord
 {
+    // Vector and flat-map growth moves records only when moving cannot throw.
+    AssetRecord() = default;
+    AssetRecord(const AssetRecord&) = default;
+    AssetRecord(AssetRecord&&) noexcept = default;
+    AssetRecord& operator=(const AssetRecord&) = default;
+    AssetRecord& operator=(AssetRecord&&) noexcept = default;
+
     GUID guid = GUID::Null();
 
     // Canonical path relative to asset root (generic string with '/')
@@ -41,7 +51,7 @@ struct AssetRecord
 
     // Arbitrary custom metadata (authoritative). Example keys used today:
     // - shader_stage, shader_entry, shader_defines
-    std::unordered_map<std::string, std::string> kv;
+    FastHashMap<std::string, std::string, StringHash, std::equal_to<>> kv;
 
     // Every field is persisted, so equal records serialize to byte-identical
     // journal lines. The store's re-journal suppression and the registry's
@@ -49,6 +59,8 @@ struct AssetRecord
     // struct's fields.
     bool operator==(const AssetRecord&) const = default;
 };
+static_assert(std::is_nothrow_move_constructible_v<AssetRecord>);
+static_assert(std::is_nothrow_move_assignable_v<AssetRecord>);
 
 // What a registrar observed about an asset whose file it has just seen.
 // IAssetStore::MergeObservation folds it onto the stored row inside the store's
@@ -86,6 +98,13 @@ struct RedirectRecord
 {
     GUID from = GUID::Null();
     GUID to = GUID::Null();
+};
+
+/// The ship rule of one folder: a record of its own kind, not an asset record.
+struct FolderShipRuleRecord
+{
+    std::string folder; ///< Canonical root-relative path, without a trailing '/'; "" is the asset root.
+    std::string ship;   ///< The stored rule text; never empty.
 };
 
 } // namespace GameEngine::AssetDatabase

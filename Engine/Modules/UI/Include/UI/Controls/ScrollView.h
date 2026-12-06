@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 
 #include "UI/UIElement.h"
@@ -292,6 +293,13 @@ class ScrollView : public UIElement
     // viewHeight: viewport height in pixels
     void EnsureYVisible(float contentY, float viewTop, float viewHeight) const;
 
+    /// For a drag over the view: after the pointer stays 0.35 s in the 28 px band at the top or bottom of the
+    /// clip viewport, scrolls toward that edge. The speed grows over 0.3 s to its full value: 240 px/s at the
+    /// inner side of the band, 600 px/s at the edge.
+    /// @param pointer The pointer in absolute logical pixels.
+    /// @param elapsed The time since the previous step of this drag; zero on the first step starts the dwell.
+    void ScrollTowardPointerNearEdge(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed) const;
+
     // Post-layout hook: compute viewport/content extents and update scrollbar
     // visibility based on the most recent Yoga layout.
     void OnPostLayout() override;
@@ -324,6 +332,8 @@ class ScrollView : public UIElement
     mutable std::function<void(float, float)> m_OnScrollChanged;
     // Pending callback flag (coalesced).
     mutable bool m_ScrollChangedPending = false;
+    // How long the pointer of a drag has stayed in an edge band (ScrollTowardPointerNearEdge).
+    mutable std::chrono::duration<float> m_DragEdgeHeld{};
 };
 
 } // namespace GameEngine

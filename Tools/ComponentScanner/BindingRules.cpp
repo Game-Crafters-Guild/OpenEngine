@@ -1,6 +1,8 @@
 #include "BindingRules.h"
 
+#include <algorithm>
 #include <cctype>
+#include <iterator>
 
 namespace GameEngine::ComponentScanner::BindingRules
 {
@@ -41,6 +43,7 @@ bool Emitted(ApiKind kind)
     case ApiKind::RenderLayerMask:
     case ApiKind::String:
     case ApiKind::ColorLinear:
+    case ApiKind::AssetGuid:
         return true;
     case ApiKind::Span:
     case ApiKind::Handle:
@@ -77,6 +80,27 @@ void RefuseSpan(std::vector<ApiRefusal>& refusals, const ApiSource& source, cons
                         "write the results as a marked record, or as entities"});
 }
 
+// The public members of GameEngine.Entity (Managed/ECS.ABI/Entity.cs), its own and those of object. A member
+// hides an extension property of the same name, so `entity.<Name>` of a module with one of these names is no view.
+constexpr std::string_view kEntityMembers[] = {"Equals", "GetHashCode", "GetType", "IsValid", "None", "ToString"};
+
+void RefuseHiddenView(std::vector<ApiRefusal>& refusals, const ApiModule& module)
+{
+    if (std::find(std::begin(kEntityMembers), std::end(kEntityMembers), module.Name) == std::end(kEntityMembers))
+        return;
+    const auto member = std::find_if(module.Functions.begin(), module.Functions.end(), IsEntityMember);
+    const ApiSource* view = member != module.Functions.end() ? &member->Source
+                            : module.Events.empty()           ? nullptr
+                                                              : &module.Events.front().Source;
+    if (view == nullptr)
+        return;
+    refusals.push_back({view->File, view->Line,
+                        "the view of an entity of the script module `" + module.Name + "`, `entity." + module.Name +
+                            "`, is hidden by the member `Entity." + module.Name + "`",
+                        "rename the header: each <Name>ScriptApi.h is the <Name> script module, and its view of an entity is "
+                        "`entity.<Name>`"});
+}
+
 std::string IntegerType(ApiKind kind)
 {
     switch (kind)
@@ -109,8 +133,9 @@ std::string CSharpInteger(ApiKind kind)
     }
 }
 
-// The value kinds of the Mathematics types and the linear color, which cross by pointer. The float
-// kinds take their defaults one component each; a world position takes the origin only.
+// The value kinds of the Mathematics types, the linear color and the asset GUID, which cross by
+// pointer. The float kinds take their defaults one component each; a world position takes the origin
+// only, and an asset GUID takes no default.
 std::string_view CSharpMath(ApiKind kind)
 {
     switch (kind)
@@ -122,6 +147,7 @@ std::string_view CSharpMath(ApiKind kind)
     case ApiKind::Mat4: return "Matrix4x4";
     case ApiKind::WorldPosition: return "WorldPosition";
     case ApiKind::ColorLinear: return "ColorLinear";
+    case ApiKind::AssetGuid: return "AssetGuid";
     default: return {};
     }
 }
@@ -137,6 +163,7 @@ std::string_view NativeMath(ApiKind kind)
     case ApiKind::Mat4: return "GameEngine::Mathematics::Matrix4x4";
     case ApiKind::WorldPosition: return "GameEngine::Mathematics::WorldPosition";
     case ApiKind::ColorLinear: return "GameEngine::ColorLinear";
+    case ApiKind::AssetGuid: return "GameEngine::GUID";
     default: return {};
     }
 }
@@ -186,11 +213,11 @@ Index BuildIndex(const ApiDescription& description)
     for (const ApiModule& module : description.Modules)
     {
         for (const ApiRecord& record : module.Records)
-            index.Records[module.Name + "." + record.Name] = &record;
+            index.Records.InsertOrAssign(module.Name + "." + record.Name, &record);
         for (const ApiEnum& e : module.Enums)
-            index.Enums[module.Name + "." + e.Name] = &e;
+            index.Enums.InsertOrAssign(module.Name + "." + e.Name, &e);
         for (const ApiConstant& constant : module.Constants)
-            index.Constants[module.Name + "." + constant.Name] = &constant;
+            index.Constants.InsertOrAssign(module.Name + "." + constant.Name, &constant);
     }
     return index;
 }
@@ -233,6 +260,7 @@ std::vector<ApiRefusal> Unsupported(const ApiDescription& description)
                                     "the binding generators emit events with no @ge-context (`" + event.Name + "`)",
                                     "reach the system from the facade body, or leave the event unmarked"});
         }
+        RefuseHiddenView(refusals, module);
     }
     return refusals;
 }
@@ -342,8 +370,8 @@ std::string NativeValueType(const ApiType& type, const Index& index)
     case ApiKind::StringId: return "std::uint64_t";
     case ApiKind::Entity: return "GameEngine::ECS::EntityHandle";
     case ApiKind::RenderLayerMask: return "GameEngine::Rendering::RenderLayerMask";
-    case ApiKind::Record: return index.Records.at(type.TypeId)->CppName;
-    case ApiKind::Enum: return index.Enums.at(type.TypeId)->CppName;
+    case ApiKind::Record: return Indexed(index.Records, type.TypeId).CppName;
+    case ApiKind::Enum: return Indexed(index.Enums, type.TypeId).CppName;
     default: break;
     }
     if (const std::string integer = IntegerType(type.Kind); !integer.empty())
@@ -360,7 +388,9 @@ std::string NativeInType(const ApiType& type, const Index& index)
 {
     if (type.Kind == ApiKind::Bool)
         return "std::uint8_t";
-    if (type.Kind == ApiKind::Entity || type.Kind == ApiKind::RenderLayerMask)
+    if (type.Kind == ApiKind::Entity)
+        return "GE_ECS_Entity";
+    if (type.Kind == ApiKind::RenderLayerMask)
         return "std::uint32_t";
     if (CrossesByPointer(type))
         return "const " + NativeValueType(type, index) + "*";
@@ -371,14 +401,11 @@ std::string NativeOutType(const ApiType& type, const Index& index)
 {
     if (type.Kind == ApiKind::Bool)
         return "std::uint8_t*";
-    if (type.Kind == ApiKind::Entity || type.Kind == ApiKind::RenderLayerMask)
+    if (type.Kind == ApiKind::Entity)
+        return "GE_ECS_Entity*";
+    if (type.Kind == ApiKind::RenderLayerMask)
         return "std::uint32_t*";
     return NativeValueType(type, index) + "*";
-}
-
-std::string NativeOutDefault(const ApiType& type)
-{
-    return type.Kind == ApiKind::Entity ? "::GameEngine::ECS::kInvalidEntity" : "{}";
 }
 
 bool OutConverts(const ApiType& type)
@@ -391,7 +418,7 @@ std::string NativeToCrossing(const ApiType& type, const std::string& value)
     if (type.Kind == ApiKind::Bool)
         return value + " ? 1u : 0u";
     if (type.Kind == ApiKind::Entity)
-        return value + ".id";
+        return "static_cast<GE_ECS_Entity>(" + value + ".Bits())";
     if (type.Kind == ApiKind::RenderLayerMask)
         return value + ".Bits";
     return value;
@@ -399,7 +426,7 @@ std::string NativeToCrossing(const ApiType& type, const std::string& value)
 
 std::string NativeCallbackType(const ApiEvent& event, const Index& index)
 {
-    return "const GameEngine::ScriptCallback<" + index.Records.at(event.PayloadId)->CppName + ">*";
+    return "const GameEngine::ScriptCallback<" + Indexed(index.Records, event.PayloadId).CppName + ">*";
 }
 
 std::string_view CSharpNamespace()
@@ -464,8 +491,8 @@ std::string CSharpPublicType(const ApiType& type, const Index& index)
     case ApiKind::RenderLayerMask: return "RenderLayerMask";
     case ApiKind::String: return "string";
     case ApiKind::Span: return "Span<" + CSharpPublicType(type.Element.front(), index) + ">";
-    case ApiKind::Record: return index.Records.at(type.TypeId)->Name;
-    case ApiKind::Enum: return index.Enums.at(type.TypeId)->Name;
+    case ApiKind::Record: return Indexed(index.Records, type.TypeId).Name;
+    case ApiKind::Enum: return Indexed(index.Enums, type.TypeId).Name;
     default: break;
     }
     if (const std::string integer = CSharpInteger(type.Kind); !integer.empty())
@@ -477,9 +504,9 @@ std::string CSharpInType(const ApiType& type, const Index& index)
 {
     if (type.Kind == ApiKind::Bool)
         return "byte";
-    if (type.Kind == ApiKind::StringId)
+    if (type.Kind == ApiKind::StringId || type.Kind == ApiKind::Entity)
         return "ulong";
-    if (type.Kind == ApiKind::Entity || type.Kind == ApiKind::RenderLayerMask)
+    if (type.Kind == ApiKind::RenderLayerMask)
         return "uint";
     if (type.Kind == ApiKind::String)
         return "byte*, int";
@@ -500,18 +527,13 @@ std::string_view CSharpTextHelper()
     return "ScriptText";
 }
 
-std::string CSharpSlotDefault(const ApiType& type)
-{
-    return type.Kind == ApiKind::Entity ? "0xFFFFFFFFu" : "default";
-}
-
 std::string CSharpSlotType(const ApiType& type, const Index& index)
 {
     if (type.Kind == ApiKind::Bool)
         return "byte";
-    if (type.Kind == ApiKind::StringId)
+    if (type.Kind == ApiKind::StringId || type.Kind == ApiKind::Entity)
         return "ulong";
-    if (type.Kind == ApiKind::Entity || type.Kind == ApiKind::RenderLayerMask)
+    if (type.Kind == ApiKind::RenderLayerMask)
         return "uint";
     return CSharpPublicType(type, index);
 }
@@ -523,7 +545,7 @@ std::string CSharpLiteral(const ApiType& type, std::string_view literal, const I
     case ApiKind::Float:
     case ApiKind::Angle: return FloatLiteral(literal);
     case ApiKind::Double: return std::string(literal) + "d";
-    case ApiKind::Enum: return index.Enums.at(type.TypeId)->Name + "." + std::string(literal);
+    case ApiKind::Enum: return Indexed(index.Enums, type.TypeId).Name + "." + std::string(literal);
     case ApiKind::UInt32: return std::string(literal) + "u";
     case ApiKind::Int64: return std::string(literal) + "L";
     case ApiKind::UInt64: return std::string(literal) + "UL";
@@ -534,7 +556,7 @@ std::string CSharpLiteral(const ApiType& type, std::string_view literal, const I
 std::string CSharpConstantReference(const std::string& constantId, const Index& index)
 {
     const std::size_t dot = constantId.find('.');
-    return constantId.substr(0, dot) + "." + CSharpConstant(index.Constants.at(constantId)->Name);
+    return constantId.substr(0, dot) + "." + CSharpConstant(Indexed(index.Constants, constantId).Name);
 }
 
 std::string CSharpFieldDefault(const ApiField& field, const Index& index)
@@ -543,9 +565,6 @@ std::string CSharpFieldDefault(const ApiField& field, const Index& index)
         return CSharpConstantReference(*field.DefaultConstantId, index);
     if (field.Type.Kind == ApiKind::Record)
         return "new " + CSharpPublicType(field.Type, index) + "()";
-    // EntityHandle{} is the invalid entity; C# default(Entity) would be the valid id 0.
-    if (field.Type.Kind == ApiKind::Entity)
-        return "Entity.None";
     if (field.Default.empty())
         return {};
     if (!CSharpMath(field.Type.Kind).empty())
@@ -566,7 +585,7 @@ std::string CSharpFieldDefault(const ApiField& field, const Index& index)
         return {};
     if (field.Type.Kind == ApiKind::Enum)
     {
-        const ApiEnum& e = *index.Enums.at(field.Type.TypeId);
+        const ApiEnum& e = Indexed(index.Enums, field.Type.TypeId);
         for (const ApiEnumValue& value : e.Values)
             if (value.Name == literal && value.Value == 0)
                 return {};
@@ -604,9 +623,14 @@ std::string CSharpViewProperty(const ApiModule& module)
     return module.Name;
 }
 
+std::string CSharpViewExtensionClass(const ApiModule& module)
+{
+    return module.Name + "EntityExtensions";
+}
+
 std::string CSharpHandlerType(const std::string& payloadId, const Index& index)
 {
-    return index.Records.at(payloadId)->Name + "Handler";
+    return Indexed(index.Records, payloadId).Name + "Handler";
 }
 
 std::string CSharpTrampoline(const ApiEvent& event)

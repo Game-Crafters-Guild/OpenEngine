@@ -1,5 +1,5 @@
-// CSS value/keyword parsers and declaration expansion. Split out of
-// CSSParser.cpp (P4f); cold parse-time code, not on the per-frame cascade path.
+// CSS value and keyword parsers and declaration expansion. They run when a sheet or an inline style is parsed, when a
+// custom color is first read, and in the cascade for a var() declaration when its memo misses.
 
 #include "Mathematics/Interpolation.h"
 #include "UI/Parsers/CSSParser.h"
@@ -90,7 +90,7 @@ std::optional<uint32_t> TryParseColorValue(const std::string& v)
         return (uint32_t(a) << 24) | (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
     };
 
-    std::string s = Trim(v);
+    std::string s = TrimWhitespace(v);
     std::string sl = ToLowerAscii(s);
 
     // Full CSS Level 4 named colors (ARGB) + transparent.
@@ -205,14 +205,14 @@ std::optional<uint32_t> TryParseColorValue(const std::string& v)
         {
             if (inner[i] == ',')
             {
-                out.push_back(Trim(inner.substr(start, i - start)));
+                out.push_back(TrimWhitespace(inner.substr(start, i - start)));
                 start = i + 1;
                 anyComma = true;
             }
         }
         if (start <= inner.size())
         {
-            out.push_back(Trim(inner.substr(start)));
+            out.push_back(TrimWhitespace(inner.substr(start)));
         }
         if (!anyComma)
         { // split on whitespace
@@ -381,7 +381,7 @@ static uint32_t ParseColor(const std::string& v)
 static std::string_view UnitSuffixOf(std::string_view token)
 {
     size_t start = token.size();
-    while (start > 0 && std::isalpha(static_cast<unsigned char>(token[start - 1])))
+    while (start > 0 && IsAsciiLetter(token[start - 1]))
         --start;
     return token.substr(start);
 }
@@ -405,7 +405,7 @@ static float ParseFloatPx(const std::string& v, bool* ok = nullptr)
     if (ok)
         *ok = false;
 
-    const std::string s = Trim(v);
+    const std::string s = TrimWhitespace(v);
     if (s.empty())
         return 0.f;
 
@@ -421,7 +421,7 @@ static float ParseFloatPx(const std::string& v, bool* ok = nullptr)
     // Returns the numeric prefix and ignores an unknown unit. A viewport unit sets
     // *ok to false, because its number is not px. A property that takes a unit
     // reads its own StyleLength (ParseLengthComponent, ParseGapToken and their kin).
-    const std::string suf = end ? Trim(std::string(end)) : std::string{};
+    const std::string suf = end ? TrimWhitespace(end) : std::string{};
     if (ViewportUnitFromSuffix(suf))
         return 0.f;
 
@@ -434,7 +434,7 @@ static float ParseTimeSec(const std::string& raw, bool* ok = nullptr)
 {
     if (ok)
         *ok = false;
-    std::string s = Trim(raw);
+    std::string s = TrimWhitespace(raw);
     if (s.empty())
         return 0.0f;
 
@@ -547,7 +547,7 @@ static StyleValue ParseFloat01Value(const std::string& value)
 
 static StyleValue ParseColorValue(const std::string& value)
 {
-    return ParseColor(Trim(value));
+    return ParseColor(TrimWhitespace(value));
 }
 
 // css-values-3 math functions — calc(), min(), max() — constant-folded at
@@ -866,7 +866,7 @@ static StyleValue ParseLengthComponent(const std::string& raw, ViewportUnits vie
     const auto toks = TokenizeWhitespaceOutsideParens(raw);
     if (toks.size() != 1)
         return std::monostate{};
-    const std::string v = ToLowerAscii(Trim(toks[0]));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(toks[0]));
     if (v == "auto")
         return StyleLength::Auto();
     if (CssMath::IsMathFunctionToken(v))
@@ -917,7 +917,7 @@ static StyleValue ParseSizeValue(const std::string& raw)
     StyleLength* len = std::get_if<StyleLength>(&parsed);
     if (!len || len->Value >= 0.0f)
         return parsed;
-    if (!CssMath::IsMathFunctionToken(ToLowerAscii(Trim(raw))))
+    if (!CssMath::IsMathFunctionToken(ToLowerAscii(TrimWhitespaceView(raw))))
         return std::monostate{};
     len->Value = 0.0f;
     return parsed;
@@ -928,7 +928,7 @@ static StyleValue ParseSizeValue(const std::string& raw)
 // unconstrained.
 static StyleValue ParseMaxLengthValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     if (v == "none" || v == "auto")
         return StyleLength::Auto();
     return ParseSizeValue(value);
@@ -942,7 +942,7 @@ static StyleValue ParseMaxLengthValue(const std::string& value)
 // would take another component's unit for this one's.
 static bool ParseRadiusToken(const std::string& tok, StyleLength& out)
 {
-    const std::string v = ToLowerAscii(Trim(tok));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(tok));
     if (v.empty() || v == "auto")
         return false;
     bool ok = false;
@@ -988,7 +988,7 @@ static StyleValue ParseRadiusLengthValue(const std::string& raw)
 // it would take another component's unit for this one's.
 static bool ParseGapToken(const std::string& tok, StyleLength& out)
 {
-    const std::string v = ToLowerAscii(Trim(tok));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(tok));
     if (v.empty() || v == "auto")
         return false;
     bool ok = false;
@@ -1025,7 +1025,7 @@ static StyleValue ParseFontSizeValue(const std::string& raw)
     const auto toks = TokenizeWhitespaceOutsideParens(raw);
     if (toks.size() != 1)
         return std::monostate{};
-    const std::string v = ToLowerAscii(Trim(toks[0]));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(toks[0]));
     if (v.empty() || v == "auto")
         return std::monostate{};
     // Math functions fold as they do for every length (ParseLengthComponent): after var()
@@ -1113,12 +1113,12 @@ static StyleValue ParseVisibilityValue(const std::string& value)
 
 static StyleValue ParsePointerEventsValue(const std::string& value)
 {
-    return ToLowerAscii(Trim(value)) != "none";
+    return ToLowerAscii(TrimWhitespaceView(value)) != "none";
 }
 
 static StyleValue ParseOverflowValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     // `overlay` is a legacy alias of `auto`: it scrolls, so it clips.
     return (v == "hidden" || v == "clip" || v == "scroll" || v == "auto" || v == "overlay")
                ? Overflow::Hidden
@@ -1129,7 +1129,7 @@ static StyleValue ParseOverflowValue(const std::string& value)
 // scroll/auto stay Visible per-axis.
 static StyleValue ParseOverflowAxisValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     return (v == "hidden" || v == "clip") ? Overflow::Hidden : Overflow::Visible;
 }
 
@@ -1137,7 +1137,7 @@ static StyleValue ParseOverflowAxisValue(const std::string& value)
 // suppress the stroke entirely.
 static StyleValue ParseBorderStyleValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     if (v == "dotted")
         return BorderStyle::Dotted;
     if (v == "dashed")
@@ -1153,7 +1153,7 @@ static StyleValue ParseBorderStyleValue(const std::string& value)
 // outline rect; no shipped stylesheet asks for them, so they render solid.
 static StyleValue ParseOutlineStyleValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     if (v == "none" || v == "hidden")
         return BorderStyle::None;
     return BorderStyle::Solid;
@@ -1163,7 +1163,7 @@ static StyleValue ParseOutlineStyleValue(const std::string& value)
 // Negative widths are invalid in CSS; clamp rather than invert the ring.
 static StyleValue ParseLineWidthValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     if (v == "thin")
         return kThinLineWidthPx;
     if (v == "medium")
@@ -1179,7 +1179,7 @@ static StyleValue ParseLineWidthValue(const std::string& value)
 
 static StyleValue ParseCursorValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     CursorStyle cursor = CursorStyle::Auto;
     if (v == "pointer" || v == "hand")
         cursor = CursorStyle::Pointer;
@@ -1207,7 +1207,7 @@ static StyleValue ParseCursorValue(const std::string& value)
 
 static StyleValue ParseTextAlignValue(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     if (Ieq(v, "center"))
         return TextAlign::Center;
     if (Ieq(v, "right"))
@@ -1221,7 +1221,7 @@ static StyleValue ParseTextAlignValue(const std::string& value)
 
 static StyleValue ParseWordBreakValue(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     if (Ieq(v, "break-all"))
         return WordBreak::BreakAll;
     if (Ieq(v, "keep-all"))
@@ -1233,7 +1233,7 @@ static StyleValue ParseWordBreakValue(const std::string& value)
 
 static StyleValue ParseOverflowWrapValue(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     // `anywhere` differs from `break-word` only in the min-content
     // contribution, which layout here does not compute separately.
     if (Ieq(v, "break-word") || Ieq(v, "anywhere"))
@@ -1243,7 +1243,7 @@ static StyleValue ParseOverflowWrapValue(const std::string& value)
 
 static StyleValue ParseWhiteSpaceValue(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     if (Ieq(v, "nowrap") || Ieq(v, "no-wrap"))
         return WhiteSpace::NoWrap;
     if (Ieq(v, "pre"))
@@ -1254,9 +1254,11 @@ static StyleValue ParseWhiteSpaceValue(const std::string& value)
 
 static StyleValue ParseTextOverflowValue(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     if (Ieq(v, "ellipsis"))
         return TextOverflowMode::Ellipsis;
+    if (Ieq(v, "ellipsis-middle"))
+        return TextOverflowMode::EllipsisMiddle;
     // clip, and anything unrecognized (custom ellipsis strings), paints as clip.
     return TextOverflowMode::Clip;
 }
@@ -1265,7 +1267,7 @@ static StyleValue ParseLineHeightValue(const std::string& value)
 {
     // 0 is the resolver's "normal" sentinel. A value ParseFloatPx refuses
     // (no number, or a viewport unit) is ignored.
-    if (ToLowerAscii(Trim(value)) == "normal")
+    if (ToLowerAscii(TrimWhitespaceView(value)) == "normal")
         return 0.0f;
 
     bool ok = false;
@@ -1276,11 +1278,11 @@ static StyleValue ParseLineHeightValue(const std::string& value)
     // Distinguish unitless multiplier from pixel value. CSS "line-height: 1.5"
     // means 1.5x the font size, while "line-height: 21px" means 21 pixels.
     // Store unitless multipliers as negative; consumers check the sign.
-    const std::string trimmed = Trim(value);
+    const std::string trimmed = TrimWhitespace(value);
     bool hasUnit = false;
     for (char c : trimmed)
     {
-        if (std::isalpha(static_cast<unsigned char>(c)) || c == '%')
+        if (IsAsciiLetter(c) || c == '%')
         {
             hasUnit = true;
             break;
@@ -1296,7 +1298,7 @@ static StyleValue ParseLetterSpacingValue(const std::string& value)
     // `normal` is the initial value and computes to zero extra spacing.
     // Recognise the keyword explicitly (see ParseLineHeightValue). Lengths are
     // px, like font-size; negative values legitimately tighten tracking.
-    if (ToLowerAscii(Trim(value)) == "normal")
+    if (ToLowerAscii(TrimWhitespaceView(value)) == "normal")
         return 0.0f;
 
     bool ok = false;
@@ -1314,7 +1316,7 @@ static StyleValue ParseFontFamilyValue(const std::string& value)
     std::string tok;
     while (std::getline(ss, tok, ','))
     {
-        tok = Trim(tok);
+        tok = TrimWhitespace(std::move(tok));
         if (!tok.empty() && tok.front() == '"' && tok.back() == '"' && tok.size() >= 2)
             tok = tok.substr(1, tok.size() - 2);
         if (!tok.empty() && tok.front() == '\'' && tok.back() == '\'' && tok.size() >= 2)
@@ -1327,7 +1329,7 @@ static StyleValue ParseFontFamilyValue(const std::string& value)
 
 static StyleValue ParseFontWeightValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     int weight = 400;
     if (v == "bold" || v == "bolder")
         weight = 700; // best-effort (no parent-relative resolution yet)
@@ -1344,7 +1346,7 @@ static StyleValue ParseFontWeightValue(const std::string& value)
 
 static StyleValue ParseFontStyleValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     if (v == "italic")
         return FontStyle::Italic;
     if (v == "oblique")
@@ -1354,7 +1356,7 @@ static StyleValue ParseFontStyleValue(const std::string& value)
 
 static StyleValue ParseFontVariantValue(const std::string& value)
 {
-    return (ToLowerAscii(Trim(value)) == "small-caps") ? FontVariant::SmallCaps
+    return (ToLowerAscii(TrimWhitespaceView(value)) == "small-caps") ? FontVariant::SmallCaps
                                                        : FontVariant::Normal;
 }
 
@@ -1397,7 +1399,7 @@ static StyleValue ParseJustifyContentValue(const std::string& value)
 // substituting some other keyword's value.
 static std::optional<AlignItems> ParseAlignKeyword(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     if (Ieq(v, "normal") || Ieq(v, "stretch"))
         return AlignItems::Stretch;
     if (Ieq(v, "flex-start") || Ieq(v, "start") || Ieq(v, "self-start"))
@@ -1419,7 +1421,7 @@ static StyleValue ParseAlignItemsValue(const std::string& value)
 
 static StyleValue ParseAlignSelfValue(const std::string& value)
 {
-    if (Ieq(Trim(value), "auto"))
+    if (Ieq(TrimWhitespaceView(value), "auto"))
         return AlignItems::Auto;
     const std::optional<AlignItems> align = ParseAlignKeyword(value);
     return align ? StyleValue{*align} : StyleValue{};
@@ -1453,7 +1455,7 @@ static StyleValue ParseDirectionValue(const std::string& value)
 
 static StyleValue ParsePositionValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     // `fixed` is viewport-anchored; with no viewport-relative containing block
     // modelled, out-of-flow absolute is the closest behaviour.
     return (v == "absolute" || v == "fixed") ? PositionType::Absolute : PositionType::Relative;
@@ -1461,7 +1463,7 @@ static StyleValue ParsePositionValue(const std::string& value)
 
 static StyleValue ParseOrderValue(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     if (const std::optional<int> integer = ReadIntPrefix(v))
         return *integer;
     if (const std::optional<float> number = ParseLeadingFloat(v))
@@ -1472,7 +1474,7 @@ static StyleValue ParseOrderValue(const std::string& value)
 static StyleValue ParseZIndexValue(const std::string& value)
 {
     bool ok = false;
-    const float f = ParseFloatPx(Trim(value), &ok);
+    const float f = ParseFloatPx(TrimWhitespace(value), &ok);
     // Fractional z-index values (e.g. 1.7) round to the nearest integer.
     return ok ? static_cast<int>(std::round(f)) : 0;
 }
@@ -1500,7 +1502,7 @@ static StyleValue ParseAspectRatioValue(const std::string& value)
 
 static StyleValue ParseBackgroundImageValue(const std::string& value)
 {
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     BackgroundImageSource src{};
     if (!Ieq(v, "none"))
     {
@@ -1510,7 +1512,7 @@ static StyleValue ParseBackgroundImageValue(const std::string& value)
         {
             auto l = v.find('(');
             auto r = v.rfind(')');
-            std::string inner = (l != std::string::npos && r != std::string::npos && r > l) ? Trim(v.substr(l + 1, r - l - 1)) : std::string();
+            std::string inner = (l != std::string::npos && r != std::string::npos && r > l) ? TrimWhitespace(v.substr(l + 1, r - l - 1)) : std::string();
             if (!inner.empty() && (inner.front() == '"' || inner.front() == '\''))
                 inner = inner.substr(1, inner.size() - 2);
             src.Kind = BackgroundImageSource::SourceKind::ResourceName;
@@ -1521,13 +1523,13 @@ static StyleValue ParseBackgroundImageValue(const std::string& value)
             // Expect url(...) possibly quoted. Accept guid:... or project-relative path
             auto l = v.find('(');
             auto r = v.rfind(')');
-            std::string inner = (l != std::string::npos && r != std::string::npos && r > l) ? Trim(v.substr(l + 1, r - l - 1)) : v;
+            std::string inner = (l != std::string::npos && r != std::string::npos && r > l) ? TrimWhitespace(v.substr(l + 1, r - l - 1)) : v;
             if (!inner.empty() && (inner.front() == '"' || inner.front() == '\''))
                 inner = inner.substr(1, inner.size() - 2);
             // Strip optional url: prefix if present
             if (inner.rfind("url:", 0) == 0)
                 inner = inner.substr(4);
-            inner = Trim(inner);
+            inner = TrimWhitespace(std::move(inner));
             // Optional explicit asset-source alias: "editor:path" or
             // "@editor/path". Lets a stylesheet escape the implicit
             // source-priority resolution and target a specific mount
@@ -1551,7 +1553,7 @@ static StyleValue ParseBackgroundImageValue(const std::string& value)
                         if (aliasOk)
                         {
                             sourceAlias = std::move(a);
-                            inner = Trim(inner.substr(slash + 1));
+                            inner = TrimWhitespace(inner.substr(slash + 1));
                         }
                     }
                 }
@@ -1582,7 +1584,7 @@ static StyleValue ParseBackgroundImageValue(const std::string& value)
                         if (aliasOk)
                         {
                             sourceAlias = std::move(prefix);
-                            inner = Trim(inner.substr(colon + 1));
+                            inner = TrimWhitespace(inner.substr(colon + 1));
                         }
                     }
                 }
@@ -1603,7 +1605,7 @@ static StyleValue ParseBackgroundImageValue(const std::string& value)
             if (inner.rfind("guid:", 0) == 0 || inner.rfind("GUID:", 0) == 0)
                 inner = inner.substr(5);
             // Trim again
-            inner = Trim(inner);
+            inner = TrimWhitespace(std::move(inner));
             // GUID's string constructor reads a malformed GUID as the null GUID; it never throws.
             GameEngine::GUID g{GameEngine::String(inner)};
             if (!g.IsNull())
@@ -1628,7 +1630,7 @@ static StyleValue ParseBackgroundImageValue(const std::string& value)
 
 static StyleValue ParseBackgroundRepeatValue(const std::string& value)
 {
-    const std::string v = ToLowerAscii(Trim(value));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(value));
     // `space` and `round` tile the image with different gap/scale handling,
     // neither of which is modelled; they still tile, so they map to Repeat.
     if (v == "repeat" || v == "space" || v == "round")
@@ -1644,7 +1646,7 @@ static StyleValue ParseBackgroundSizeValue(const std::string& value)
 {
     if (HasViewportDimension(value))
         return std::monostate{};
-    std::istringstream ss(Trim(value));
+    std::istringstream ss(TrimWhitespace(value));
     std::string a, b;
     ss >> a;
     ss >> b;
@@ -1712,7 +1714,7 @@ static StyleValue ParseBackgroundPositionValue(const std::string& value)
 {
     if (HasViewportDimension(value))
         return std::monostate{};
-    std::istringstream ss(ToLowerAscii(Trim(value)));
+    std::istringstream ss(ToLowerAscii(TrimWhitespaceView(value)));
     std::string xTok, yTok;
     ss >> xTok;
     ss >> yTok;
@@ -1807,7 +1809,7 @@ static StyleValue ParseBorderImageSliceValue(const std::string& value)
         return std::monostate{};
     BorderImageSliceValue s{};
     s.Fill = false;
-    std::istringstream ss(ToLowerAscii(Trim(value)));
+    std::istringstream ss(ToLowerAscii(TrimWhitespaceView(value)));
     std::string tok;
     float nums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     int nc = 0;
@@ -1828,7 +1830,7 @@ static StyleValue ParseBorderImageSliceValue(const std::string& value)
 static StyleValue ParseBorderImageRepeatValue(const std::string& value)
 {
     // 1-2 keywords (stretch | repeat | round | space). `space` maps to tile.
-    std::istringstream ss(ToLowerAscii(Trim(value)));
+    std::istringstream ss(ToLowerAscii(TrimWhitespaceView(value)));
     std::string a, b;
     ss >> a;
     ss >> b;
@@ -1859,20 +1861,20 @@ static std::vector<std::string> SplitTransformArgs(const std::string& args)
             --depth;
         if (c == ',' && depth == 0)
         {
-            out.push_back(Trim(cur));
+            out.push_back(TrimWhitespace(cur));
             cur.clear();
             continue;
         }
         cur.push_back(c);
     }
-    out.push_back(Trim(cur));
+    out.push_back(TrimWhitespace(cur));
     return out;
 }
 
 // An <angle> in degrees: deg, rad, grad or turn, or a bare 0.
 static bool ParseTransformAngle(const std::string& tok, float& outDegrees)
 {
-    const std::string v = ToLowerAscii(Trim(tok));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(tok));
     const char* begin = v.c_str();
     char* end = nullptr;
     const float f = std::strtof(begin, &end);
@@ -1897,7 +1899,7 @@ static bool ParseTransformAngle(const std::string& tok, float& outDegrees)
 // A <number> or <percentage> (scale() takes either; 50% is 0.5).
 static bool ParseTransformNumber(const std::string& tok, float& out)
 {
-    const std::string v = Trim(tok);
+    const std::string v = TrimWhitespace(tok);
     const char* begin = v.c_str();
     char* end = nullptr;
     const float f = std::strtof(begin, &end);
@@ -1930,7 +1932,7 @@ static bool ParseTransformFunction(const std::string& token, TransformOpList& ou
     const size_t open = token.find('(');
     if (open == std::string::npos || token.back() != ')')
         return false;
-    const std::string name = ToLowerAscii(Trim(token.substr(0, open)));
+    const std::string name = ToLowerAscii(TrimWhitespace(token.substr(0, open)));
     const std::vector<std::string> args = SplitTransformArgs(token.substr(open + 1, token.size() - open - 2));
     const size_t n = args.size();
     if (n == 1 && args[0].empty())
@@ -1997,7 +1999,7 @@ static bool ParseTransformFunction(const std::string& token, TransformOpList& ou
             return false;
         for (size_t i = 0; i < 6; ++i)
         {
-            const std::string v = Trim(args[i]);
+            const std::string v = TrimWhitespace(args[i]);
             const char* begin = v.c_str();
             char* end = nullptr;
             op.Args[i] = std::strtof(begin, &end);
@@ -2020,7 +2022,7 @@ static bool ParseTransformFunction(const std::string& token, TransformOpList& ou
 // rule survives instead of a partial list.
 static StyleValue ParseTransformValue(const std::string& value)
 {
-    const std::string trimmed = Trim(value);
+    const std::string trimmed = TrimWhitespace(value);
     if (ToLowerAscii(trimmed) == "none")
         return TransformValue{};
     const auto toks = TokenizeWhitespaceOutsideParens(trimmed);
@@ -2051,7 +2053,7 @@ static StyleValue ParseTransformOriginValue(const std::string& value)
 
 static StyleValue ParseBoxShadowValue(const std::string& value)
 {
-    if (ToLowerAscii(Trim(value)) == "none")
+    if (ToLowerAscii(TrimWhitespaceView(value)) == "none")
         return BoxShadowValue{};
     if (HasViewportDimension(value))
         return std::monostate{};
@@ -2069,20 +2071,20 @@ static StyleValue ParseBoxShadowValue(const std::string& value)
     if (rest.size() >= 1) sv.OffsetX = ParseFloatPx(rest[0]);
     if (rest.size() >= 2) sv.OffsetY = ParseFloatPx(rest[1]);
     if (rest.size() >= 3) sv.Blur = std::max(0.0f, ParseFloatPx(rest[2]));
-    if (rest.size() >= 4) sv.Color = ParseColor(Trim(rest[3]));
+    if (rest.size() >= 4) sv.Color = ParseColor(TrimWhitespace(rest[3]));
     return sv;
 }
 
 static StyleValue ParseGlowValue(const std::string& value)
 {
-    if (ToLowerAscii(Trim(value)) == "none")
+    if (ToLowerAscii(TrimWhitespaceView(value)) == "none")
         return GlowValue{};
     if (HasViewportDimension(value))
         return std::monostate{};
     const auto toks = TokenizeWhitespaceOutsideParens(value);
     GlowValue gv{};
     if (toks.size() >= 1) gv.Radius = std::max(0.0f, ParseFloatPx(toks[0]));
-    if (toks.size() >= 2) gv.Color = ParseColor(Trim(toks[1]));
+    if (toks.size() >= 2) gv.Color = ParseColor(TrimWhitespace(toks[1]));
     return gv;
 }
 
@@ -2103,7 +2105,7 @@ static void WarnIgnoredTextEffect(std::string_view property, const std::string& 
 {
     static std::mutex mutex;
     static std::unordered_set<std::string> warned;
-    std::string declaration = std::string(property) + ": " + Trim(value);
+    std::string declaration = std::string(property) + ": " + TrimWhitespace(value);
     {
         std::lock_guard lock(mutex);
         if (!warned.insert(declaration).second)
@@ -2133,7 +2135,7 @@ static bool ParseTextShadow(const std::string& value, BoxShadowValue& shadow)
         char* end = nullptr;
         const float length = std::strtof(token.c_str(), &end);
         if (end == token.c_str() || !std::isfinite(length)) return false;
-        const std::string suffix = ToLowerAscii(Trim(end));
+        const std::string suffix = ToLowerAscii(TrimWhitespaceView(end));
         if (!suffix.empty() && suffix != "px") return false;
         lengths[i] = length;
     }
@@ -2148,7 +2150,7 @@ static bool ParseTextShadow(const std::string& value, BoxShadowValue& shadow)
 static void ExpandTextShadow(const std::string& value, std::vector<StyleProperty>& out)
 {
     BoxShadowValue shadow{};
-    if (ToLowerAscii(Trim(value)) != "none" && !ParseTextShadow(value, shadow))
+    if (ToLowerAscii(TrimWhitespaceView(value)) != "none" && !ParseTextShadow(value, shadow))
     {
         WarnIgnoredTextEffect("text-shadow", value, "<x>px <y>px [<blur>px] <color>");
         return;
@@ -2167,7 +2169,7 @@ static bool ParseTextRadiusEffect(const std::string& value, float& radius, uint3
     char* end = nullptr;
     radius = std::strtof(tokens[0].c_str(), &end);
     if (end == tokens[0].c_str() || !std::isfinite(radius) || radius < 0) return false;
-    const auto suffix = ToLowerAscii(Trim(end));
+    const auto suffix = ToLowerAscii(TrimWhitespaceView(end));
     if (!suffix.empty() && suffix != "px") return false;
     const auto parsedColor = TryParseColorValue(tokens[1]);
     if (!parsedColor) return false;
@@ -2181,7 +2183,7 @@ static void ExpandTextRadiusEffect(const std::string& value, std::string_view pr
 {
     float radius = 0.0f;
     uint32_t color = 0;
-    if (ToLowerAscii(Trim(value)) != "none" && !ParseTextRadiusEffect(value, radius, color))
+    if (ToLowerAscii(TrimWhitespaceView(value)) != "none" && !ParseTextRadiusEffect(value, radius, color))
     {
         WarnIgnoredTextEffect(property, value, form);
         return;
@@ -2205,7 +2207,7 @@ static void ExpandTextOutline(const std::string& value, std::vector<StylePropert
 static StyleValue ParseTransitionValue(const std::string& value)
 {
     std::vector<TransitionEntry> entries;
-    if (ToLowerAscii(Trim(value)) != "none")
+    if (ToLowerAscii(TrimWhitespaceView(value)) != "none")
     {
         // Split by comma for multiple transitions
         std::vector<std::string> segments;
@@ -2215,7 +2217,7 @@ static StyleValue ParseTransitionValue(const std::string& value)
             {
                 if (c == ',')
                 {
-                    std::string t = Trim(cur);
+                    std::string t = TrimWhitespace(cur);
                     if (!t.empty())
                         segments.push_back(std::move(t));
                     cur.clear();
@@ -2225,7 +2227,7 @@ static StyleValue ParseTransitionValue(const std::string& value)
                     cur.push_back(c);
                 }
             }
-            std::string t = Trim(cur);
+            std::string t = TrimWhitespace(cur);
             if (!t.empty())
                 segments.push_back(std::move(t));
         }
@@ -2305,7 +2307,7 @@ static BorderShorthandParts ScanBorderShorthand(const std::string& value)
 
     for (const std::string& tokRaw : TokenizeWhitespaceOutsideParens(value))
     {
-        const std::string tok = Trim(tokRaw);
+        const std::string tok = TrimWhitespace(tokRaw);
         if (tok.empty())
             continue;
 
@@ -2354,7 +2356,7 @@ static void WarnPerSideBorderStyle(std::string_view property, const std::string&
 {
     static std::mutex mutex;
     static FlatSet<std::string> warned;
-    std::string declaration = std::string(property) + ": " + Trim(value);
+    std::string declaration = std::string(property) + ": " + TrimWhitespace(value);
     {
         std::lock_guard lock(mutex);
         if (!warned.Insert(declaration))
@@ -2462,7 +2464,7 @@ static void ExpandOutlineValue(const std::string& value, std::vector<StyleProper
 
     for (const std::string& tokRaw : TokenizeWhitespaceOutsideParens(value))
     {
-        const std::string tok = Trim(tokRaw);
+        const std::string tok = TrimWhitespace(tokRaw);
         if (tok.empty())
             continue;
         const std::string tl = ToLowerAscii(tok);
@@ -2579,7 +2581,7 @@ static void ExpandBorderColorValue(const std::string& value, std::vector<StylePr
     std::vector<uint32_t> cols;
     cols.reserve(std::min<size_t>(4, toks.size()));
     for (size_t i = 0; i < toks.size() && i < 4; ++i)
-        cols.push_back(ParseColor(Trim(toks[i])));
+        cols.push_back(ParseColor(TrimWhitespace(toks[i])));
 
     uint32_t t = 0, r = 0, b = 0, l = 0;
     if (cols.size() == 1)
@@ -2725,7 +2727,7 @@ static void ExpandFlexValue(const std::string& value, std::vector<StyleProperty>
         outProps.push_back(std::move(p));
     };
 
-    const std::string v = Trim(value);
+    const std::string v = TrimWhitespace(value);
     if (Ieq(v, "none"))
     {
         push(StylePropertyId::FlexGrow, 0.0f);
@@ -3127,7 +3129,7 @@ static std::vector<std::string> TokenizeWhitespaceOutsideParens(const std::strin
 
     auto flush = [&]()
     {
-        std::string t = Trim(cur);
+        std::string t = TrimWhitespace(cur);
         if (!t.empty())
             out.push_back(std::move(t));
         cur.clear();
@@ -3202,13 +3204,13 @@ static bool SplitAtTopLevelSlash(const std::string& value, std::string& before, 
                 parenDepth = std::max(0, parenDepth - 1);
             else if (c == '/' && parenDepth == 0)
             {
-                before = Trim(value.substr(0, i));
-                after = Trim(value.substr(i + 1));
+                before = TrimWhitespace(value.substr(0, i));
+                after = TrimWhitespace(value.substr(i + 1));
                 return true;
             }
         }
     }
-    before = Trim(value);
+    before = TrimWhitespace(value);
     after.clear();
     return false;
 }
@@ -3286,12 +3288,12 @@ static void AppendBorderRadiusLonghands(const CornerRadiusValue& tl, const Corne
 
 std::optional<uint32_t> CSSDetail::TryParseColor(const std::string& value)
 {
-    return TryParseColorValue(Trim(value));
+    return TryParseColorValue(TrimWhitespace(value));
 }
 
 StyleKeyword CSSDetail::ParseStyleKeyword(const std::string& rawValue)
 {
-    const std::string v = ToLowerAscii(Trim(rawValue));
+    const std::string v = ToLowerAscii(TrimWhitespaceView(rawValue));
     if (v == "inherit")
         return StyleKeyword::Inherit;
     if (v == "initial")

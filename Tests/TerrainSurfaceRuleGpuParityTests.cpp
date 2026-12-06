@@ -34,12 +34,15 @@
 #include "TerrainECS/TerrainRuleNoise.h"
 #include "TerrainECS/TerrainSplatComposite.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRuleEval.h"
+#include "TerrainTestHelpers.h"
 
 #include "GlslShim.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace
@@ -50,7 +53,9 @@ using GameEngine::GlslShim::abs;
 using GameEngine::GlslShim::atan;
 using GameEngine::GlslShim::clamp;
 using GameEngine::GlslShim::cos;
+using GameEngine::GlslShim::floatBitsToUint;
 using GameEngine::GlslShim::floor;
+using GameEngine::GlslShim::imulExtended;
 using GameEngine::GlslShim::max;
 using GameEngine::GlslShim::min;
 using GameEngine::GlslShim::sin;
@@ -171,6 +176,9 @@ Glsl::GESurfaceRuleSample ToGlsl(const TerrainRuleSample& s)
     g.HeightMeters = s.HeightMeters;
     g.WorldX = s.WorldX;
     g.WorldZ = s.WorldZ;
+    // The scalar CPU weight reads the noise in world 32 bits: a frame with the anchor 0.
+    g.NoiseAnchorX = 0.0f;
+    g.NoiseAnchorZ = 0.0f;
     return g;
 }
 
@@ -211,20 +219,48 @@ TEST(TerrainSurfaceRuleGpuParity, NoiseFieldMatchesExactly)
     const float32 coords[] = {-4096.5f, -101.25f, -1.0f, -0.5f, 0.0f, 0.25f, 37.75f, 8192.0f};
     const float32 frequencies[] = {0.002f, 0.02f, 0.5f, 3.0f};
     const uint32 seeds[] = {0u, 1u, 12345u, 0xFFFFFFFFu};
+    // The world frame, and bake frames anchored at 292 sectors, at minus 977 sectors and near the Earth's radius.
+    const float32 anchors[] = {0.0f, 299008.0f, -1000448.0f, 6371328.0f};
 
     size_t compared = 0;
-    for (float32 x : coords)
-        for (float32 z : coords)
-            for (float32 f : frequencies)
-                for (uint32 seed : seeds)
-                {
-                    const float32 cpu = SurfaceRuleNoiseSample(x, z, f, seed);
-                    const float32 gpu = Glsl::GE_SurfaceRuleNoise(x, z, f, seed);
-                    ASSERT_EQ(cpu, gpu) << "noise divergence at (" << x << ", " << z
-                                        << ") freq=" << f << " seed=" << seed;
-                    ++compared;
-                }
-    EXPECT_EQ(compared, 1024u) << "the sweep did not run the case count it declares";
+    for (float32 anchor : anchors)
+        for (float32 x : coords)
+            for (float32 z : coords)
+                for (float32 f : frequencies)
+                    for (uint32 seed : seeds)
+                    {
+                        const float32 cpu = SurfaceRuleNoiseSample(
+                            Noise::NoiseAnchorCells2D::Split({anchor, -anchor}, f), {x, z}, f, seed);
+                        const float32 gpu = Glsl::GE_SurfaceRuleNoise(anchor, -anchor, x, z, f, seed);
+                        ASSERT_EQ(cpu, gpu) << "noise divergence at anchor " << anchor << ", (" << x << ", " << z
+                                            << ") freq=" << f << " seed=" << seed;
+                        ++compared;
+                    }
+    EXPECT_EQ(compared, 4096u) << "the sweep did not run the case count it declares";
+}
+
+// The anchor's lattice cells: the GLSL split, on 32-bit words, against the C++ split on 64-bit integers, bit for
+// bit. The cases reach each branch of the shift: a whole product, shifts under and over 32 bits, the 63-bit cap,
+// both signs, and the factors that give {0, 0}.
+TEST(TerrainSurfaceRuleGpuParity, AnchorCellsMatchExactly)
+{
+    const float32 anchors[] = {0.0f,      1024.0f,     -1024.0f,     299008.0f,   -299008.0f, 6371328.0f,
+                               -6371328.0f, 17179869184.0f, 1.5f,      -0.75f,      3.0e-3f,    1.0e-30f,
+                               1.0e-40f,  std::numeric_limits<float32>::infinity()};
+    const float32 frequencies[] = {0.004f, 0.064f, 1.0f / 12.0f, 0.5f, 1.0f, 3.0f, 1.0e-6f, 1.0e-20f, 3.0e5f, -0.25f,
+                                   0.0f};
+    size_t compared = 0;
+    for (float32 anchor : anchors)
+        for (float32 frequency : frequencies)
+        {
+            const Noise::NoiseLatticeAxis cpu = Noise::GradientNoise2DDetail::SplitAnchorCells(anchor, frequency);
+            const Glsl::GENoiseLatticeAxis gpu = Glsl::GE_NoiseAnchorCells(anchor, frequency);
+            ASSERT_EQ(cpu.Cell, gpu.Cell) << anchor << " * " << frequency;
+            ASSERT_EQ(std::bit_cast<uint32>(cpu.Fraction), std::bit_cast<uint32>(gpu.Fraction))
+                << anchor << " * " << frequency;
+            ++compared;
+        }
+    EXPECT_EQ(compared, 154u) << "the sweep did not run the case count it declares";
 }
 
 TEST(TerrainSurfaceRuleGpuParity, NoiseFieldIsNotConstant)
@@ -234,7 +270,7 @@ TEST(TerrainSurfaceRuleGpuParity, NoiseFieldIsNotConstant)
     float32 lo = 2.0f, hi = -1.0f;
     for (int i = 0; i < 64; ++i)
     {
-        const float32 v = Glsl::GE_SurfaceRuleNoise(static_cast<float32>(i) * 7.3f - 100.0f,
+        const float32 v = Glsl::GE_SurfaceRuleNoise(0.0f, 0.0f, static_cast<float32>(i) * 7.3f - 100.0f,
                                                     static_cast<float32>(i) * -3.1f, 0.05f, 7u);
         lo = std::min(lo, v);
         hi = std::max(hi, v);
@@ -259,12 +295,15 @@ TEST(TerrainSurfaceRuleGpuParity, SampleConstructionMatchesExactly)
     {
         const TerrainRuleSample cpu = MakeTerrainRuleSample(c.nx, c.ny, c.nz, c.h, c.scale, c.wx, c.wz);
         const Glsl::GESurfaceRuleSample gpu =
-            Glsl::GE_MakeSurfaceRuleSample(c.nx, c.ny, c.nz, c.h, c.scale, c.wx, c.wz);
+            Glsl::GE_MakeSurfaceRuleSample(c.nx, c.ny, c.nz, c.h, c.scale, 1024.0f, -2048.0f, c.wx, c.wz);
         EXPECT_EQ(cpu.SlopeNormalized, gpu.SlopeNormalized);
         EXPECT_EQ(cpu.SlopeDegrees, gpu.SlopeDegrees);
         EXPECT_EQ(cpu.HeightMeters, gpu.HeightMeters);
         EXPECT_EQ(cpu.WorldX, gpu.WorldX);
         EXPECT_EQ(cpu.WorldZ, gpu.WorldZ);
+        // The anchor comes before the frame position, and each lands in its own field.
+        EXPECT_EQ(gpu.NoiseAnchorX, 1024.0f);
+        EXPECT_EQ(gpu.NoiseAnchorZ, -2048.0f);
     }
 }
 
@@ -276,7 +315,7 @@ TEST(TerrainSurfaceRuleGpuParity, HeightMetersIsTerrainLocalNotWorldY)
     // would be handed the same numbers — this is the case that pins WHICH numbers.
     const float32 heightScale = 250.0f;
     const Glsl::GESurfaceRuleSample gpu =
-        Glsl::GE_MakeSurfaceRuleSample(0.0f, 1.0f, 0.0f, 0.4f, heightScale, 0.0f, 0.0f);
+        Glsl::GE_MakeSurfaceRuleSample(0.0f, 1.0f, 0.0f, 0.4f, heightScale, 0.0f, 0.0f, 0.0f, 0.0f);
     EXPECT_FLOAT_EQ(gpu.HeightMeters, 0.4f * heightScale);
     EXPECT_FLOAT_EQ(gpu.HeightMeters, 100.0f);
 }
@@ -334,7 +373,7 @@ TEST(TerrainSurfaceRuleGpuParity, RowWeightMatchesExactlyAcrossTheConditionVocab
             for (const TerrainRuleSample& s : samples)
             {
                 const float32 cpu =
-                    EvaluateTerrainSurfaceRuleWeight(rule, s, SurfaceRuleNoiseSample);
+                    EvaluateTerrainSurfaceRuleWeight(rule, s, TerrainTests::WorldRuleNoise);
                 const float32 gpu = Glsl::GE_EvaluateSurfaceRuleWeight(0u, ToGlsl(s));
                 ASSERT_EQ(cpu, gpu)
                     << "row weight divergence: strength=" << strength
@@ -373,7 +412,7 @@ TEST(TerrainSurfaceRuleGpuParity, ConditionCountCapIsAppliedIdenticallyOnBothArm
     ASSERT_EQ(Glsl::gSurfaceRules.Items[0].ConditionCount, Components::kMaxTerrainRuleConditions);
 
     for (const TerrainRuleSample& s : SweepSamples())
-        ASSERT_EQ(EvaluateTerrainSurfaceRuleWeight(rule, s, SurfaceRuleNoiseSample),
+        ASSERT_EQ(EvaluateTerrainSurfaceRuleWeight(rule, s, TerrainTests::WorldRuleNoise),
                   Glsl::GE_EvaluateSurfaceRuleWeight(0u, ToGlsl(s)));
 }
 
@@ -574,8 +613,7 @@ TEST(TerrainSurfaceRuleGpuParity, ClaimMaskedWeightsCompositeIdenticallyOnBothAr
     // Ownership as the buffer holds it: saturated into [0, 1].
     const float32 claims[] = {0.0f, 0.1f, 0.5f, 0.9999f, 1.0f};
 
-    size_t compared = 0, fullClaimCases = 0, additiveDrifted = 0;
-    int worstAdditiveDrift = 0;
+    size_t compared = 0, fullClaimCases = 0;
     for (const auto& start : pixels)
         for (uint32 layer = 0; layer < 4; ++layer)
             for (float32 rowWeight : rowWeights)
@@ -600,72 +638,17 @@ TEST(TerrainSurfaceRuleGpuParity, ClaimMaskedWeightsCompositeIdenticallyOnBothAr
                         if (owned == 1.0f)
                         {
                             ++fullClaimCases;
-                            if (replace)
-                            {
-                                // lerp by zero, channel by channel: an exact no-op.
-                                EXPECT_EQ(0, std::memcmp(cpu, start.data(), 4))
-                                    << "the replace arm at zero weight must be exact";
-                            }
-                            else if (std::memcmp(cpu, start.data(), 4) != 0)
-                            {
-                                // The additive arm RENORMALIZES, so it is not a
-                                // no-op at zero weight even though it adds
-                                // nothing: dividing by a channel sum that is not
-                                // exactly 1.0f in float and truncating back to
-                                // uint8 can drop an LSB. Bounded, and reported.
-                                ++additiveDrifted;
-                                for (int c = 0; c < 4; ++c)
-                                    worstAdditiveDrift = std::max(
-                                        worstAdditiveDrift,
-                                        std::abs(static_cast<int>(cpu[c])
-                                                 - static_cast<int>(start[c])));
-                            }
+                            // Both arms are exact at zero weight: the replace arm lerps by
+                            // zero, and the additive arm adds nothing and does not scale down.
+                            EXPECT_EQ(0, std::memcmp(cpu, start.data(), 4))
+                                << "the composite at zero weight must be exact: replace=" << replace;
                         }
                         ++compared;
                     }
 
-    std::printf("[CLAIM-COMPOSITE] additive arm re-quantized %zu of %zu zero-weight cases, "
-                "worst drift %d LSB\n",
-                additiveDrifted, fullClaimCases / 2, worstAdditiveDrift);
-    std::fflush(stdout);
-
     EXPECT_EQ(compared, 4u * 4u * 3u * 5u * 2u);
     EXPECT_EQ(fullClaimCases, 4u * 4u * 3u * 2u)
         << "every fully-claimed case must have been exercised, or the mask arm is not covered";
-    EXPECT_LE(worstAdditiveDrift, 1)
-        << "zero-weight renormalization must stay within one LSB; more than that is a composite "
-           "bug, not quantization";
-}
-
-// WHY THE ZERO-WEIGHT EARLY-OUT IN THE SPLAT PASS IS LOAD-BEARING.
-//
-// The composite's ADDITIVE arm renormalizes, so calling it with zero weight is
-// NOT a no-op on a texel whose channels do not divide 255 exactly — it can drop
-// an LSB, and a region bake replays the whole stack, so a claimed texel under a
-// deferring additive stroke would drift a little further every bake.
-//
-// Both apply paths therefore early-out on `weight <= 0` BEFORE compositing, and
-// that is what makes "a fully claimed texel is left exactly as it was" true at
-// the pass level (TerrainSplatClaim.ClaimedGroundKeepsTheMaterialItsClaimantPainted
-// measures it end to end). This test is the counter-example that keeps the
-// early-out from looking like an optimization someone may delete.
-TEST(TerrainSurfaceRuleGpuParity, TheAdditiveArmIsNotANoOpAtZeroWeight)
-{
-    // Channels that do not survive a divide-and-truncate round trip.
-    const uint8 start[4] = {64, 64, 64, 63};
-
-    uint8 composited[4] = {start[0], start[1], start[2], start[3]};
-    CompositeSplatTexel(composited, /*layerIdx=*/0, /*weight=*/0.0f, /*replace=*/false);
-
-    EXPECT_NE(0, std::memcmp(composited, start, 4))
-        << "if the additive arm ever becomes an exact no-op at zero weight, the splat pass's "
-           "`weight <= 0` early-out stops being load-bearing and this test should be deleted "
-           "along with the comment that cites it";
-
-    // The replace arm, for contrast, IS exact at zero.
-    uint8 replaced[4] = {start[0], start[1], start[2], start[3]};
-    CompositeSplatTexel(replaced, /*layerIdx=*/0, /*weight=*/0.0f, /*replace=*/true);
-    EXPECT_EQ(0, std::memcmp(replaced, start, 4));
 }
 
 // ---------------------------------------------------------------------------
@@ -767,7 +750,7 @@ TEST(TerrainSurfaceRuleGpuParity, WholeRowStackProducesIdenticalSplatBytes)
                     if (volumeWeight <= 0.0f)
                         continue;
                     const float32 weight =
-                        EvaluateTerrainSurfaceRuleWeight(row, sample, SurfaceRuleNoiseSample) *
+                        EvaluateTerrainSurfaceRuleWeight(row, sample, TerrainTests::WorldRuleNoise) *
                         volumeWeight;
                     if (weight <= 0.0f)
                         continue;
@@ -777,13 +760,18 @@ TEST(TerrainSurfaceRuleGpuParity, WholeRowStackProducesIdenticalSplatBytes)
                     CompositeSplatTexel(cpu, row.MaterialSlot, weight, row.Replace);
                 }
             }
+            FillSplatRemainder(cpu);
 
             // GPU arm — the shipped shader over the packed rows, in buffer order.
             vec4 gpu(static_cast<float>(base[0]), static_cast<float>(base[1]),
                      static_cast<float>(base[2]), static_cast<float>(base[3]));
             const Glsl::GESurfaceRuleSample gs = ToGlsl(sample);
             for (uint32 r = 0; r < Glsl::gSurfaceRules.Items.size(); ++r)
-                gpu = Glsl::GE_ApplySurfaceRuleRow(gpu, r, gs);
+                gpu = Glsl::GE_ApplySurfaceRuleRow(
+                    gpu, r,
+                    Glsl::GE_EvaluateSurfaceRuleWeight(r, gs) *
+                        Glsl::GE_SurfaceRuleShapeWeight(Glsl::gSurfaceRules.Items[r], gs.WorldX, gs.WorldZ));
+            gpu = Glsl::GE_FillSplatRemainder(gpu);
 
             for (int c = 0; c < 4; ++c)
                 ASSERT_EQ(static_cast<int>(cpu[c]), static_cast<int>(gpu[c]))

@@ -35,7 +35,7 @@ enum class DDGICascadeMode : int32 {
 /// the transform's scale.
 ///
 /// FollowCamera snaps the centre to whole probe cells (see
-/// DDGIProbeFeature::SnapCentreToProbeGrid). Sub-cell camera motion therefore
+/// DDGIProbeFeature::SnapToProbeGrid). Sub-cell camera motion therefore
 /// moves no probe at all, which is what keeps a following grid from
 /// re-converging every frame.
 enum class DDGIVolumeFit : int32 {

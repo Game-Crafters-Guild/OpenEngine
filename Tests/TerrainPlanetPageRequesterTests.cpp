@@ -8,10 +8,12 @@
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfacePages.h"
+#include "Types/Fnv1a.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <numbers>
@@ -83,7 +85,7 @@ Mathematics::Vector3 At(const Mathematics::Vector3& direction, float64 radius)
 // A camera that looks every way: the geometry's request.
 PageRequestCamera DiscCamera(const Mathematics::Vector3& position)
 {
-    return PageRequestCamera{position, {}, 0.0f, false};
+    return PageRequestCamera{Mathematics::WorldPosition::FromVector3(position), {}, 0.0f, false};
 }
 
 std::set<std::tuple<uint8, uint8, uint32, uint32>> Keys(const std::vector<PageStreaming::PageWant>& wants)
@@ -153,8 +155,8 @@ PageRequestCamera P600LandingEye(float32 aspect, const Components::TerrainPlanet
 {
     const Mathematics::Vector3 up(0, 1, 0);
     const float32 halfFov = std::atan(aspect * std::tan(std::numbers::pi_v<float32> / 6.0f));
-    return PageRequestCamera{At(up, 600000.0 + ReliefAt(up, relief) + 1.7), Mathematics::Vector3(0, 0, 1), halfFov,
-                             true};
+    return PageRequestCamera{Mathematics::WorldPosition::FromVector3(At(up, 600000.0 + ReliefAt(up, relief) + 1.7)),
+                             Mathematics::Vector3(0, 0, 1), halfFov, true};
 }
 
 } // namespace
@@ -198,6 +200,7 @@ TEST(PlanetPageRequester, TheHorizonNeverDropsAPageARayFromTheCameraReaches)
         {
             const PageRequestCamera camera =
                 DiscCamera(At(direction, planet.ReferenceRadius + ReliefAt(direction, relief) + altitude));
+            const Mathematics::Vector3 eye = camera.Position - Mathematics::WorldPosition{};
             std::vector<PageStreaming::PageWant> wants;
             requester.Build(std::span(&camera, 1), view, wants);
             const auto keys = Keys(wants);
@@ -208,9 +211,9 @@ TEST(PlanetPageRequester, TheHorizonNeverDropsAPageARayFromTheCameraReaches)
                     {
                         const Mathematics::Vector3 unit = PageStreaming::EqualAngleSampleDirection(face, x, z, samples);
                         const Mathematics::Vector3 point = At(unit, planet.ReferenceRadius + ReliefAt(unit, relief));
-                        if (!RayClearsFloor(camera.Position, point, floor))
+                        if (!RayClearsFloor(eye, point, floor))
                             continue;
-                        const float32 distance = (point - camera.Position).Length();
+                        const float32 distance = (point - eye).Length();
                         const float32 needed = GeometryPageLevel(distance, smallestTexel, view);
                         const uint32 coarsest = static_cast<uint32>(std::max(std::floor(needed), 0.0f));
                         if (coarsest >= pinned)
@@ -317,8 +320,8 @@ TEST(PlanetPageRequester, TheShadingWedgeRequestsWithinAQuarterOfTheModelAtTheEy
         PlanetPageRequester requester;
         requester.Configure(planet, PageRequestArea::Wedge);
         const Mathematics::Vector3 across = Mathematics::Vector3::Cross(pose.Direction, Mathematics::Vector3(0, 1, 0));
-        const PageRequestCamera camera{At(pose.Direction, pose.Radius + ReliefAt(pose.Direction, relief) + 1.7),
-                                       across.Normalize(), halfFov, true};
+        const Mathematics::Vector3 eye = At(pose.Direction, pose.Radius + ReliefAt(pose.Direction, relief) + 1.7);
+        const PageRequestCamera camera{Mathematics::WorldPosition::FromVector3(eye), across.Normalize(), halfFov, true};
         std::vector<PageStreaming::PageWant> wants;
         requester.Build(std::span(&camera, 1), view, wants);
         const uint32 count = Unpinned(wants);
@@ -373,6 +376,43 @@ TEST(PlanetPageRequester, TheDesktopSurfaceSlotsHoldTheP600LandingWedge)
     RecordProperty("requested_editor", static_cast<int>(wants.size()));
     RecordProperty("passes_editor", static_cast<int>(passes));
     EXPECT_LE(passes, 1u);
+}
+
+// The desktop planet slots and the P-600 wants of three views are pinned: the landing eye in a 16:9 view
+// and in the editor's view, and an eye over the cube corner that looks along the corner's tangent.
+TEST(PlanetPageRequester, TheP600WantsAndTheDesktopSlotsArePinned)
+{
+    constexpr uint64 kPinnedWants = 0x2f601a66f20f07d4ull;
+    const Components::TerrainPlanetRelief relief{4000.0f, 6.0f, 4u};
+    const uint32 slots = DesktopSurfacePageProfile().PlanetSlots;
+    EXPECT_EQ(slots, 4096u);
+    PlanetPageRequester requester;
+    requester.Configure(P600(slots, relief), PageRequestArea::Wedge);
+    const Mathematics::Vector3 corner = Unit(1.0f, 1.0f, 1.0f);
+    const float32 halfFov = std::atan(16.0f / 9.0f * std::tan(std::numbers::pi_v<float32> / 6.0f));
+    const std::array<PageRequestCamera, 3> views = {
+        P600LandingEye(16.0f / 9.0f, relief), P600LandingEye(kEditorViewAspect, relief),
+        PageRequestCamera{
+            Mathematics::WorldPosition::FromVector3(At(corner, 600000.0 + ReliefAt(corner, relief) + 1.7)),
+            Unit(-1.0f, 0.0f, 1.0f), halfFov, true}};
+    uint64 hash = Hashing::kFnv1a64OffsetBasis;
+    std::vector<PageStreaming::PageWant> wants;
+    for (const PageRequestCamera& view : views)
+    {
+        requester.Build(std::span(&view, 1), SurfaceView(), wants);
+        hash = Hashing::Fnv1a64Value(hash, static_cast<uint64>(wants.size()));
+        for (const PageStreaming::PageWant& want : wants)
+        {
+            hash = Hashing::Fnv1a64Value(hash, want.Address.Face);
+            hash = Hashing::Fnv1a64Value(hash, want.Address.Level);
+            hash = Hashing::Fnv1a64Value(hash, want.Address.X);
+            hash = Hashing::Fnv1a64Value(hash, want.Address.Z);
+            hash = Hashing::Fnv1a64Value(hash, want.Distance);
+            hash = Hashing::Fnv1a64Value(hash, want.Pinned);
+        }
+    }
+    EXPECT_EQ(hash, kPinnedWants) << std::hex << "the wants changed (now 0x" << hash
+                                  << "): when the change is meant, pin the new value";
 }
 
 TEST(PlanetPageRequester, ARequesterThatWalkedElsewhereRequestsWhatAFreshOneRequests)

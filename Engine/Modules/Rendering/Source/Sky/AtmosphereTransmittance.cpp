@@ -123,9 +123,8 @@ SkyBodyGroundColors EvaluateBodyGroundColors(const AtmosphereParametersGPU& atmo
     SkyBodyGroundColors bodies;
     bodies.Sun = EvaluateGroundLevelSunColor(atmosphere, sunTint, state.sunDirWS.y);
 
-    // The moon's source is its own colour, NOT the sun's tint times it. The tint is art direction
-    // for the sun, and the moon disc is drawn from this same untinted colour, so tinting moonlight
-    // here would light the ground in a colour the visible moon does not have.
+    // The moon's source is the colour of its own light, NOT the sun's tint times it: the tint is art
+    // direction for the sun.
     bodies.Moon = EvaluateGroundLevelSunColor(atmosphere, config.moonColor, state.moonDirWS.y);
 
     bodies.MoonBlend =

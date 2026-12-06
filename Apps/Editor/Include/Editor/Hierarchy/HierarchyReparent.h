@@ -43,6 +43,12 @@ HierarchyEntityState CaptureReparentState(ECS::World& world, ECS::EntityHandle e
 // other children.
 inline constexpr std::size_t kInsertAtEnd = std::numeric_limits<std::size_t>::max();
 
+// The `insertIndex` for MoveEntitiesKeepingWorldPose of a drop of `moved` before `target` (after it when
+// `afterTarget`), a child of `destParent`: the count of the children before `target` that do not move, plus
+// one after a target that stays. A target that moves keeps its place. `kInsertAtEnd` when `target` is not a child.
+std::size_t InsertIndexBesideSibling(ECS::World& world, ECS::EntityHandle destParent, ECS::EntityHandle target,
+                                     bool afterTarget, std::span<const ECS::EntityHandle> moved);
+
 // The states of every entity a hierarchy move changed, before and after it, sorted by entity id.
 struct HierarchyMoveStates
 {

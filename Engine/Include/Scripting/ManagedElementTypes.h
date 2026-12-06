@@ -120,7 +120,6 @@ public:
     ManagedElementProxy(StringId tagId, std::string_view displayTag, std::uint64_t owner);
     ~ManagedElementProxy() override;
 
-    StringId TagId() const { return m_TagId; }
     std::uint64_t Owner() const { return m_Owner; }
     ManagedTypeState State() const { return m_State; }
     std::intptr_t Handle() const { return m_Handle; }

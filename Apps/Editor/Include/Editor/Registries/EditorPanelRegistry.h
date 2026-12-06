@@ -2,6 +2,8 @@
 
 #include "ECS/ModuleRegistration.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -15,6 +17,7 @@ class UIElement;
 
 namespace GameEngine::Editor
 {
+class EditorModuleRegistries;
 
 // What a package module registers to add a dockable panel to the editor —
 // the module-facing mirror of the layout.uxml <DockablePanel> inventory row,
@@ -132,7 +135,13 @@ public:
     void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
 
 private:
+    friend class EditorModuleRegistries;
+
     EditorPanelRegistry() = default;
+
+    /// Drops every panel, stylesheet, overlay and panel type stamped with `{moduleId, generation}`,
+    /// including undelivered pending entries, before an aborted module image is unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
 
     // Registration + the module stamp active when it was made (attribution is
     // registry bookkeeping — not part of the module-facing descriptor).

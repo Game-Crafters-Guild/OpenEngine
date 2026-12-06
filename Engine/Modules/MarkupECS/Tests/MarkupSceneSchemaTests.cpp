@@ -68,7 +68,7 @@ class MarkupSceneSchemaTest : public ::testing::Test
 
     static ECS::EntityHandle FindByTag(ECS::World& world, std::string_view tag)
     {
-        ECS::EntityHandle found = ECS::EntityHandle::Invalid();
+        ECS::EntityHandle found{};
         world.Query<ECS::Read<Components::SceneEntityTag>>().Each(
             [&](ECS::EntityHandle entity, const Components::SceneEntityTag& entityTag)
             {

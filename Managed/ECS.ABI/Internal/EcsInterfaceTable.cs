@@ -5,18 +5,17 @@ using GameEngine.Interop;
 namespace GameEngine.ECS.Internal
 {
     /// <summary>
-    /// Mirror of the native GE_ECS_Interface_v2 struct layout (ECSABI.h). Field offsets, not
+    /// Mirror of the native GE_ECS_Interface_v4 struct layout (ECSABI.h). Field offsets, not
     /// names, are the contract: the order must match ECSABI.h exactly, and new native fields
     /// are appended at the end.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
-    internal struct GE_ECS_Interface_v2
+    internal struct GE_ECS_Interface_v4
     {
         public uint sizeBytes;
         public uint abiVersion;
 
-        // v1.0-1.2 fields (15 function pointers; legacy QueryCreate/QueryDestroy/
-        // QueryNext were deleted in v2.0 — CachedQuery is the sole query surface)
+        // v1.0-1.2 fields (13 function pointers; CachedQuery is the only query surface)
         public nint GetPrimaryWorld;
         public nint GetEntityCount;
         public nint CreateEmptyEntity;
@@ -25,8 +24,6 @@ namespace GameEngine.ECS.Internal
         public nint DestroyEntity;
         public nint SetName;
         public nint GetName;
-        public nint GetTransform;
-        public nint SetTransform;
         public nint RegisterBlobComponent;
         public nint GetComponentTypeIdByName;
         public nint SetComponentBytes;
@@ -87,8 +84,8 @@ namespace GameEngine.ECS.Internal
     /// </summary>
     internal static class EcsInterfaceTable
     {
-        private const uint kAbiMajor = 2;
-        private const uint kAbiMinor = 5;
+        private const uint kAbiMajor = 4;
+        private const uint kAbiMinor = 0;
         private static readonly uint kAbi = (kAbiMajor << 16) | kAbiMinor;
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -98,7 +95,7 @@ namespace GameEngine.ECS.Internal
         /// Returns a copy of the native interface table. Throws when the native engine cannot
         /// be loaded, lacks the export, rejects the ABI version, or is older than this mirror.
         /// </summary>
-        internal static GE_ECS_Interface_v2 Acquire()
+        internal static GE_ECS_Interface_v4 Acquire()
         {
             nint nativeHandle = NativeEngineLibrary.Load(null, out _);
 
@@ -107,11 +104,15 @@ namespace GameEngine.ECS.Internal
 
             var getIface = Marshal.GetDelegateForFunctionPointer<GE_ECS_GetInterface_Delegate>(getIfacePtr);
             int rc = getIface(kAbi, out nint tablePtr, out uint sizeBytes);
+            if (rc == (int)NativeResult.NotFound)
+                throw new InvalidOperationException(
+                    $"The engine library refused ECS interface {kAbiMajor}.{kAbiMinor} that GameEngine.ECS.ABI was built for. " +
+                    "Build the engine and the managed assemblies from the same source tree.");
             if (rc != 0 || tablePtr == 0 || sizeBytes == 0)
                 throw new InvalidOperationException($"GE_ECS_GetInterface failed rc={rc}");
 
-            var iface = Marshal.PtrToStructure<GE_ECS_Interface_v2>(tablePtr);
-            int csSize = Marshal.SizeOf<GE_ECS_Interface_v2>();
+            var iface = Marshal.PtrToStructure<GE_ECS_Interface_v4>(tablePtr);
+            int csSize = Marshal.SizeOf<GE_ECS_Interface_v4>();
             // A larger native table is fine: fields are only ever appended.
             if (iface.sizeBytes < (uint)csSize)
                 throw new InvalidOperationException(

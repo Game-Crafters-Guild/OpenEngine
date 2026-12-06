@@ -5,8 +5,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <unordered_map>
-#include <unordered_set>
 
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
@@ -15,8 +13,12 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Mathematics/WorldRay.h"
+#include "Types/FlatMap.h"
+#include "Types/Types.h"
 
 #include "TlasInternal.h"
 
@@ -30,12 +32,10 @@ using Internal::TlasNode;
 namespace
 {
 
-// Canonical TLAS world-AABB derivation, shared by the refit fast paths and
-// ReconcileFromRecords so their bitwise bounds compares stay coherent.
-// (Extraction's per-instance bounds are a SPHERE — local center transformed,
-// radius scaled by the max axis scale — so there is no cross-system AABB
-// derivation to stay in lockstep with; refit design review A3.)
-inline Mathematics::AABB DeriveWorldAabb(
+// The one box derivation of the refit and ReconcileFromRecords, so their bitwise compares agree. It
+// uses the GPU instance's matrix (SectorLocalMatrix): a leaf and its instance share their sector and
+// translation bits, and the box is in that sector's frame.
+inline Internal::SectorBox DeriveSectorBox(
     const Components::WorldTransform& wt,
     const Components::LocalBounds& localBounds)
 {
@@ -49,8 +49,8 @@ inline Mathematics::AABB DeriveWorldAabb(
         box.center.x + box.halfExtents.x,
         box.center.y + box.halfExtents.y,
         box.center.z + box.halfExtents.z};
-    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-    const float32* m = worldMatrix.Data();
+    Internal::SectorBox out;
+    const Mathematics::Matrix4x4 matrix = Engine::Renderer::SectorLocalMatrix(wt, out.Sector);
 
     const Mathematics::Vector3 corners[8] = {
         {minP.x, minP.y, minP.z}, {maxP.x, minP.y, minP.z},
@@ -58,13 +58,13 @@ inline Mathematics::AABB DeriveWorldAabb(
         {minP.x, minP.y, maxP.z}, {maxP.x, minP.y, maxP.z},
         {minP.x, maxP.y, maxP.z}, {maxP.x, maxP.y, maxP.z},
     };
-    Mathematics::AABB out = Mathematics::AABB::Empty();
-    for (int i = 0; i < 8; ++i)
+    out.Local = Mathematics::AABB::Empty();
+    for (const Mathematics::Vector3& corner : corners)
     {
-        out.Expand(Mathematics::Vector3(
-            m[0] * corners[i].x + m[4] * corners[i].y + m[8]  * corners[i].z + m[12],
-            m[1] * corners[i].x + m[5] * corners[i].y + m[9]  * corners[i].z + m[13],
-            m[2] * corners[i].x + m[6] * corners[i].y + m[10] * corners[i].z + m[14]));
+        out.Local.Expand(Mathematics::Vector3(
+            matrix[0][0] * corner.x + matrix[1][0] * corner.y + matrix[2][0] * corner.z + matrix[3][0],
+            matrix[0][1] * corner.x + matrix[1][1] * corner.y + matrix[2][1] * corner.z + matrix[3][1],
+            matrix[0][2] * corner.x + matrix[1][2] * corner.y + matrix[2][2] * corner.z + matrix[3][2]));
     }
     return out;
 }
@@ -130,7 +130,7 @@ SceneTlas::~SceneTlas()
         work.Wait();
 }
 
-uint32 SceneTlas::TraverseRay(const Mathematics::Ray3D& ray,
+uint32 SceneTlas::TraverseRay(const Mathematics::WorldRay& ray,
                               const TraverseRayOptions& options,
                               FunctionRef<bool(const TlasInstance&,
                                                float32 tEnter,
@@ -144,20 +144,8 @@ uint32 SceneTlas::TraverseRay(const Mathematics::Ray3D& ray,
     return Internal::TraverseRayAcrossSectors(*m_Impl, ray, options, visit);
 }
 
-uint32 SceneTlas::TraverseSphere(const Mathematics::Vector3& center,
-                                 float32 radius,
-                                 const TraverseSphereOptions& options,
-                                 FunctionRef<void(const TlasInstance&)> visit) const
-{
-    GE_CPU_PROFILE_SCOPE("SceneTlas.TraverseSphere");
-    assert(!m_Impl->IsWorkInFlight() &&
-           "SceneTlas traversed while work is in flight: wait for RequestCurrent to report Ready "
-           "(or call WaitCurrent) first");
-    std::shared_lock lock(m_Impl->Mutex);
-    return Internal::TraverseSphereAcrossSectors(*m_Impl, center, radius, options, visit);
-}
-
-uint32 SceneTlas::TraverseFrustum(std::span<const Mathematics::Plane> planes,
+uint32 SceneTlas::TraverseFrustum(const Mathematics::WorldPosition& planeOrigin,
+                                  std::span<const Mathematics::Plane> planes,
                                   const TraverseFrustumOptions& options,
                                   FunctionRef<void(const TlasInstance&)> visit) const
 {
@@ -166,13 +154,13 @@ uint32 SceneTlas::TraverseFrustum(std::span<const Mathematics::Plane> planes,
            "SceneTlas traversed while work is in flight: wait for RequestCurrent to report Ready "
            "(or call WaitCurrent) first");
     std::shared_lock lock(m_Impl->Mutex);
-    return Internal::TraverseFrustumAcrossSectors(*m_Impl, planes, options, visit);
+    return Internal::TraverseFrustumAcrossSectors(*m_Impl, planeOrigin, planes, options, visit);
 }
 
 bool SceneTlas::Contains(GameEngine::ECS::EntityHandle entity) const
 {
     std::shared_lock lock(m_Impl->Mutex);
-    return m_Impl->EntityToSectors.find(entity.id) != m_Impl->EntityToSectors.end();
+    return m_Impl->EntityToSectors.find(entity) != m_Impl->EntityToSectors.end();
 }
 
 uint32 SceneTlas::InstanceCount() const
@@ -198,30 +186,6 @@ bool SceneTlas::IsEmpty() const
     return m_Impl->EntityToSectors.empty();
 }
 
-void SceneTlas::SetSectorSizeForTesting(float32 sectorSize)
-{
-    std::unique_lock lock(m_Impl->Mutex);
-    // Guard the documented invariant: changing sectorSize on a populated
-    // TLAS would leave the existing replica sets indexed by the old size,
-    // silently desynchronizing routing. Force the caller to Clear() first.
-    assert(m_Impl->EntityToSectors.empty()
-           && m_Impl->Sectors.empty()
-           && m_Impl->PrimarySector.Leaves.empty()
-           && m_Impl->EntityStableAabb.empty()
-           && "SetSectorSizeForTesting requires an empty TLAS — call Clear() first");
-    assert(sectorSize > 0.0f && "sectorSize must be positive");
-    m_Impl->SectorSize.store(sectorSize, std::memory_order_relaxed);
-}
-
-float32 SceneTlas::GetSectorSize() const
-{
-    // Lock-free read: SectorSize is std::atomic, and the only writer
-    // (SetSectorSizeForTesting) gates on an empty-TLAS assert under the
-    // unique_lock so a load racing with a write at runtime would have
-    // already violated other invariants.
-    return m_Impl->SectorSize.load(std::memory_order_relaxed);
-}
-
 void SceneTlas::Clear()
 {
     std::unique_lock lock(m_Impl->Mutex);
@@ -233,6 +197,9 @@ void SceneTlas::Clear()
     m_Impl->Sectors.clear();
     m_Impl->EntityToSectors.clear();
     m_Impl->EntityStableAabb.clear();
+    m_Impl->Oversize.clear();
+    m_Impl->OversizeIndex.clear();
+    Internal::BuildTopLevel(*m_Impl);
     m_Impl->Version.fetch_add(1u, std::memory_order_release);
 }
 
@@ -249,21 +216,18 @@ void SceneTlas::SyncFromRecords(
 namespace
 {
 
-// Per-leaf refit body. The caller has passed the Version gate and pushes the
-// leaf into its dirty list after this returns. This stores the candidate's
-// world bounds (DeriveCandidateBounds, computed where its components were
-// read) and raises the sector-crossing reconcile flag.
+// Per-leaf refit body, after the caller's Version gate: stores the candidate's box in the leaf's
+// sector frame and raises the sector-crossing reconcile flag. The caller queues the leaf as dirty.
 void RefitLeaf(Internal::SceneTlasImpl& impl,
                Internal::SectorState& sector,
                uint32 leafIndex,
                const Internal::SceneTlasImpl::RefitInput& candidate,
-               std::span<const Internal::SectorKey> replicas,
-               float32 sectorSize,
+               std::span<const Internal::Vector3Int> replicas,
                bool& needsReconcile)
 {
     Internal::TlasLeaf& leaf = sector.Leaves[leafIndex];
 
-    leaf.WorldBounds     = candidate.WorldBounds;
+    leaf.Bounds          = Internal::ShiftToSector(candidate.Bounds, leaf.OwningSector);
     leaf.CachedXfVersion = candidate.Version;
 
     // Sector-crossing feedback: the refit updated bounds in-place but
@@ -274,9 +238,83 @@ void RefitLeaf(Internal::SceneTlasImpl& impl,
     // inserts), so the caller skips it before calling here.
     if (!needsReconcile
         && Internal::ReplicaSetWouldChange(
-               impl, replicas, leaf.Entity.id, leaf.WorldBounds, sectorSize))
+               impl, replicas, leaf.Entity, candidate.Bounds))
     {
         needsReconcile = true;
+    }
+}
+
+// Refit body of an entity in the oversize list, after the caller found its empty replica set: stores
+// the candidate's box when its version changed, and raises the reconcile flag when the box fits the
+// replica cap again. Returns true when it stored the box.
+bool RefitOversizeEntry(Internal::SceneTlasImpl& impl,
+                        const Internal::SceneTlasImpl::RefitInput& candidate,
+                        bool& needsReconcile)
+{
+    const auto indexIt = impl.OversizeIndex.find(candidate.Entity);
+    if (indexIt == impl.OversizeIndex.end())
+        return false;
+    Internal::TlasLeaf& entry = impl.Oversize[indexIt->second];
+    if (entry.CachedXfVersion == candidate.Version)
+        return false;
+    entry.Bounds          = candidate.Bounds.Local;
+    entry.OwningSector    = candidate.Bounds.Sector;
+    entry.CachedXfVersion = candidate.Version;
+    if (Internal::SectorRangeForBox(candidate.Bounds).Count() <= Internal::kMaxReplicaSectors)
+        needsReconcile = true;
+    return true;
+}
+
+// Entries of the oversize list whose live WorldTransform.Version differs from CachedXfVersion.
+uint32 CountStaleOversizeEntries(const Internal::SceneTlasImpl& impl, GameEngine::ECS::World& world)
+{
+    uint32 stale = 0u;
+    for (const Internal::TlasLeaf& entry : impl.Oversize)
+    {
+        if (!world.IsValid(entry.Entity))
+            continue;
+        const auto* wt = world.GetComponent<Components::WorldTransform>(entry.Entity);
+        if (wt && wt->Version != entry.CachedXfVersion)
+            ++stale;
+    }
+    return stale;
+}
+
+// Per-candidate refit body of the serial loop and the parallel chunks; only the dirty sink and the
+// flags differ. A worker reads the candidates and the maps (a reconcile, the only structural writer,
+// takes the same unique lock) and writes only its own entities' leaves and the caller's sink and flags.
+template <class PushDirty>
+void RefitCandidate(Internal::SceneTlasImpl& impl,
+                    const Internal::SceneTlasImpl::RefitInput& candidate,
+                    PushDirty&& pushDirty,
+                    bool& reconcileFlag,
+                    uint64& oversizeRefits)
+{
+    const GameEngine::ECS::EntityHandle entity = candidate.Entity;
+    // Non-TLAS entities miss the replica find: legal candidates, a cheap skip.
+    auto replicaIt = impl.EntityToSectors.find(entity);
+    if (replicaIt == impl.EntityToSectors.end())
+        return;
+    if (replicaIt->second.Empty())
+    {
+        if (RefitOversizeEntry(impl, candidate, reconcileFlag))
+            ++oversizeRefits;
+        return;
+    }
+
+    for (const Internal::Vector3Int& key : replicaIt->second)
+    {
+        Internal::SectorState* sector = Internal::TryGetSector(impl, key);
+        if (!sector)
+            continue;
+        auto leafIt = sector->EntityToLeaf.find(entity);
+        if (leafIt == sector->EntityToLeaf.end())
+            continue;
+        if (candidate.Version == sector->Leaves[leafIt->second].CachedXfVersion)
+            continue;
+
+        RefitLeaf(impl, *sector, leafIt->second, candidate, replicaIt->second, reconcileFlag);
+        pushDirty(sector, leafIt->second);
     }
 }
 
@@ -341,13 +379,13 @@ SceneTlas::SyncResult SceneTlas::SyncEntities(
         dedup.reserve(entities.size());
         for (const GameEngine::ECS::EntityHandle entity : entities)
         {
-            if (entity.index < stamps.size())
+            if (entity.Index < stamps.size())
             {
-                Internal::DedupStamp& stamp = stamps[entity.index];
-                if (stamp.Generation == generation && stamp.Id == entity.id)
+                Internal::DedupStamp& stamp = stamps[entity.Index];
+                if (stamp.Generation == generation && stamp.Entity == entity)
                     continue;
                 stamp.Generation = generation;
-                stamp.Id         = entity.id;
+                stamp.Entity     = entity;
             }
             dedup.push_back(entity);
         }
@@ -390,8 +428,7 @@ SceneTlas::SyncResult SceneTlas::SyncEntities(
 SceneTlas::SyncResult SceneTlas::RefitResolvedCandidates(JobSystem::WorkStealingThreadPool* pool)
 {
     // Caller holds the unique lock and has filled RefitCandidates (unique
-    // live entities, each with its version and world bounds).
-    const float32 sectorSize = m_Impl->SectorSize.load(std::memory_order_relaxed);
+    // live entities, each with its version and box).
     bool needsReconcile = false;
     const auto& dedup = m_Impl->RefitCandidates;
 
@@ -399,43 +436,11 @@ SceneTlas::SyncResult SceneTlas::RefitResolvedCandidates(JobSystem::WorkStealing
     for (auto& kv : m_Impl->Sectors)
         kv.second->DirtyLeavesScratch.clear();
 
-    // Per-candidate refit body, shared verbatim by the serial loop and the
-    // parallel chunks; only the dirty sink and the reconcile flag differ.
-    // Workers touch: the candidate table (read), the TLAS maps (read — the
-    // only structural writer is reconcile, which takes this same
-    // unique_lock), their exclusive leaves (post-dedup an entity appears
-    // in exactly one chunk, and all its replica leaves with it), and the
-    // caller-owned sink/flag. Zero worldMutex traffic (S1b).
-    auto refitCandidate = [&](std::size_t i, auto&& pushDirty, bool& reconcileFlag)
-    {
-        const Internal::SceneTlasImpl::RefitInput& candidate = dedup[i];
-        const GameEngine::ECS::EntityHandle entity = candidate.Entity;
-        // Non-TLAS entities miss the replica find: legal candidates, a cheap skip.
-        auto replicaIt = m_Impl->EntityToSectors.find(entity.id);
-        if (replicaIt == m_Impl->EntityToSectors.end())
-            return;
-
-        for (const Internal::SectorKey& key : replicaIt->second)
-        {
-            Internal::SectorState* sector = Internal::TryGetSector(*m_Impl, key);
-            if (!sector)
-                continue;
-            auto leafIt = sector->EntityToLeaf.find(entity.id);
-            if (leafIt == sector->EntityToLeaf.end())
-                continue;
-            if (candidate.Version == sector->Leaves[leafIt->second].CachedXfVersion)
-                continue;
-
-            RefitLeaf(*m_Impl, *sector, leafIt->second, candidate, replicaIt->second, sectorSize,
-                      reconcileFlag);
-            pushDirty(sector, leafIt->second);
-        }
-    };
-
     // S2 execution decision: a pool means Parallel was asked and one is
     // reachable. The per-instance test seam overrides the shape AND bypasses
     // the auto-serial threshold; the GE_TLAS_PARALLEL_CHUNKS bench knob only
     // overrides the shape above it.
+    uint64 oversizeRefits = 0u;
     std::size_t numChunks = 1;
     if (pool && !dedup.empty())
     {
@@ -482,16 +487,17 @@ SceneTlas::SyncResult SceneTlas::RefitResolvedCandidates(JobSystem::WorkStealing
         {
             Internal::SceneTlasImpl::RefitChunkScratch& scratch = chunks[c];
             scratch.Dirty.clear();  // retains capacity across frames
+            scratch.OversizeRefits = 0u;
             scratch.NeedsReconcile = false;
             const std::size_t begin = c * chunkSize;
             const std::size_t end   = std::min(begin + chunkSize, dedup.size());
             for (std::size_t i = begin; i < end; ++i)
             {
-                refitCandidate(
-                    i,
+                RefitCandidate(
+                    *m_Impl, dedup[i],
                     [&scratch](Internal::SectorState* sector, uint32 leafIndex)
                     { scratch.Dirty.emplace_back(sector, leafIndex); },
-                    scratch.NeedsReconcile);
+                    scratch.NeedsReconcile, scratch.OversizeRefits);
             }
         };
 
@@ -508,7 +514,10 @@ SceneTlas::SyncResult SceneTlas::RefitResolvedCandidates(JobSystem::WorkStealing
             Logger::Log::Error("SceneTlas: a parallel refit chunk threw; reconciling");
             needsReconcile = true;
             for (std::size_t c = 0; c < numChunks; ++c)
+            {
                 chunks[c].Dirty.clear();
+                chunks[c].OversizeRefits = 0u;
+            }
         }
 
         // Merge in chunk-index order: the concatenation of contiguous
@@ -523,6 +532,7 @@ SceneTlas::SyncResult SceneTlas::RefitResolvedCandidates(JobSystem::WorkStealing
         {
             for (const auto& [sector, leafIndex] : chunks[c].Dirty)
                 sector->DirtyLeavesScratch.push_back(leafIndex);
+            oversizeRefits += chunks[c].OversizeRefits;
             needsReconcile = needsReconcile || chunks[c].NeedsReconcile;
         }
     }
@@ -530,15 +540,16 @@ SceneTlas::SyncResult SceneTlas::RefitResolvedCandidates(JobSystem::WorkStealing
     {
         for (std::size_t i = 0; i < dedup.size(); ++i)
         {
-            refitCandidate(
-                i,
+            RefitCandidate(
+                *m_Impl, dedup[i],
                 [](Internal::SectorState* sector, uint32 leafIndex)
                 { sector->DirtyLeavesScratch.push_back(leafIndex); },
-                needsReconcile);
+                needsReconcile, oversizeRefits);
         }
     }
 
     const uint64 refitLeavesBefore = m_Impl->RefitLeafCount;
+    m_Impl->RefitLeafCount += oversizeRefits;
     m_Impl->RefitLeafCount += m_Impl->PrimarySector.DirtyLeavesScratch.size();
     for (auto& kv : m_Impl->Sectors)
         m_Impl->RefitLeafCount += kv.second->DirtyLeavesScratch.size();
@@ -575,7 +586,7 @@ uint32 SceneTlas::CountStaleLeavesForValidation(GameEngine::ECS::World& world) c
     scanSector(m_Impl->PrimarySector);
     for (const auto& kv : m_Impl->Sectors)
         scanSector(*kv.second);
-    return stale;
+    return stale + CountStaleOversizeEntries(*m_Impl, world);
 }
 
 uint32 SceneTlas::CountStaleLeavesForValidationWindow(GameEngine::ECS::World& world,
@@ -594,11 +605,13 @@ uint32 SceneTlas::CountStaleLeavesForValidationWindow(GameEngine::ECS::World& wo
     for (const auto& kv : m_Impl->Sectors)
         sectors.push_back(kv.second.get());
 
+    // The oversize list is short, so every window scans it whole.
+    const uint32 staleOversize = CountStaleOversizeEntries(*m_Impl, world);
     std::size_t total = 0;
     for (const auto* s : sectors)
         total += s->Leaves.size();
     if (total == 0)
-        return 0;
+        return staleOversize;
 
     const std::size_t count = std::min<std::size_t>(budget, total);
     std::size_t flat = static_cast<std::size_t>(cursor % total);
@@ -632,7 +645,7 @@ uint32 SceneTlas::CountStaleLeavesForValidationWindow(GameEngine::ECS::World& wo
             } while (sectors[sectorIdx]->Leaves.empty());
         }
     }
-    return stale;
+    return stale + staleOversize;
 }
 
 void SceneTlas::SetParallelRefitChunkCountForTesting(uint32 chunks)
@@ -671,6 +684,11 @@ uint64 SceneTlas::GetRequestCountForTesting() const
     return m_Impl->RequestCount;
 }
 
+uint32 SceneTlas::GetSectorsVisitedByLastRayForTesting() const
+{
+    return Internal::SectorsVisitedByLastRayOnThisThread();
+}
+
 uint64 SceneTlas::GetReconcileCountForTesting() const
 {
     std::shared_lock lock(m_Impl->Mutex);
@@ -702,10 +720,10 @@ void SceneTlas::SnapshotTreeForTesting(std::vector<uint8>& out) const
         append(box.min.x); append(box.min.y); append(box.min.z);
         append(box.max.x); append(box.max.y); append(box.max.z);
     };
-    auto appendSector = [&](const Internal::SectorKey& key,
+    auto appendSector = [&](const Internal::Vector3Int& key,
                             const Internal::SectorState& sector)
     {
-        append(key.X); append(key.Y); append(key.Z);
+        append(key.x); append(key.y); append(key.z);
         append(static_cast<uint32>(sector.Nodes.size()));
         for (const Internal::TlasNode& node : sector.Nodes)
         {
@@ -720,34 +738,45 @@ void SceneTlas::SnapshotTreeForTesting(std::vector<uint8>& out) const
         append(static_cast<uint32>(sector.Leaves.size()));
         for (const Internal::TlasLeaf& leaf : sector.Leaves)
         {
-            append(leaf.Entity.id);
-            appendAabb(leaf.WorldBounds);
+            append(leaf.Entity);
+            appendAabb(leaf.Bounds);
             append(leaf.LayerMask.Bits);
             append(leaf.InstanceMask);
             append(leaf.CachedXfVersion);
             append(leaf.ParentNode);
-            append(leaf.OwningSector.X);
-            append(leaf.OwningSector.Y);
-            append(leaf.OwningSector.Z);
+            append(leaf.OwningSector.x);
+            append(leaf.OwningSector.y);
+            append(leaf.OwningSector.z);
         }
     };
 
     // Canonical sector order: primary first, then map sectors sorted by
     // key — two instances built from the same data can differ in map
     // iteration order.
-    appendSector(Internal::SectorKey{}, m_Impl->PrimarySector);
-    std::vector<std::pair<Internal::SectorKey, const Internal::SectorState*>> sorted;
+    appendSector(Internal::Vector3Int{}, m_Impl->PrimarySector);
+    std::vector<std::pair<Internal::Vector3Int, const Internal::SectorState*>> sorted;
     sorted.reserve(m_Impl->Sectors.size());
     for (const auto& kv : m_Impl->Sectors)
         sorted.emplace_back(kv.first, kv.second.get());
     std::sort(sorted.begin(), sorted.end(),
               [](const auto& a, const auto& b)
               {
-                  return std::tie(a.first.X, a.first.Y, a.first.Z)
-                       < std::tie(b.first.X, b.first.Y, b.first.Z);
+                  return std::tie(a.first.x, a.first.y, a.first.z)
+                       < std::tie(b.first.x, b.first.y, b.first.z);
               });
     for (const auto& [key, sector] : sorted)
         appendSector(key, *sector);
+
+    append(static_cast<uint32>(m_Impl->Oversize.size()));
+    for (const Internal::TlasLeaf& entry : m_Impl->Oversize)
+    {
+        append(entry.Entity);
+        appendAabb(entry.Bounds);
+        append(entry.CachedXfVersion);
+        append(entry.OwningSector.x);
+        append(entry.OwningSector.y);
+        append(entry.OwningSector.z);
+    }
 }
 
 namespace
@@ -759,7 +788,7 @@ namespace
 struct TlasRegistry
 {
     std::mutex                                         Mutex;
-    std::unordered_map<uint64, std::unique_ptr<SceneTlas>> Map;
+    FlatMap<uint64, std::unique_ptr<SceneTlas>> Map;
 };
 
 TlasRegistry& Registry()
@@ -774,7 +803,7 @@ SceneTlas& GetSceneTlas(GameEngine::ECS::World& world)
 {
     auto& reg = Registry();
     std::lock_guard guard(reg.Mutex);
-    auto& slot = reg.Map[world.GetWorldId()];
+    auto& slot = reg.Map.GetOrInsert(world.GetWorldId());
     if (!slot)
         slot = std::make_unique<SceneTlas>();
     return *slot;
@@ -789,14 +818,14 @@ void ReleaseSceneTlas(GameEngine::ECS::World& world)
 {
     auto& reg = Registry();
     std::lock_guard guard(reg.Mutex);
-    reg.Map.erase(world.GetWorldId());
+    reg.Map.Erase(world.GetWorldId());
 }
 
 void ClearAllSceneTlasForTesting()
 {
     auto& reg = Registry();
     std::lock_guard guard(reg.Mutex);
-    reg.Map.clear();
+    reg.Map.Clear();
 }
 
 // ---- Full reconciliation (SyncFromRecords and RequestCurrent's job) ----
@@ -804,38 +833,43 @@ void ClearAllSceneTlasForTesting()
 namespace Internal
 {
 
-AABB DeriveCandidateBounds(const Components::WorldTransform& transform,
-                           const Components::LocalBounds* bounds)
+SectorBox DeriveCandidateBounds(const Components::WorldTransform& transform,
+                                const Components::LocalBounds* bounds)
 {
     static const Components::LocalBounds kDefaultLocalBounds{};
-    return DeriveWorldAabb(transform, bounds ? *bounds : kDefaultLocalBounds);
+    return DeriveSectorBox(transform, bounds ? *bounds : kDefaultLocalBounds);
 }
 
-SectorState& GetOrCreateSector(SceneTlasImpl& impl, const SectorKey& key)
+SectorState& GetOrCreateSector(SceneTlasImpl& impl, const Vector3Int& key, bool& created)
 {
-    if (key.X == 0 && key.Y == 0 && key.Z == 0)
+    created = false;
+    if (key == Vector3Int{})
         return impl.PrimarySector;
-    auto it = impl.Sectors.find(key);
-    if (it != impl.Sectors.end())
-        return *it->second;
-    auto inserted = impl.Sectors.emplace(key, std::make_unique<SectorState>());
-    return *inserted.first->second;
+    std::unique_ptr<SectorState>& slot = impl.Sectors[key];
+    if (!slot)
+    {
+        slot = std::make_unique<SectorState>();
+        created = true;
+    }
+    return *slot;
 }
 
 namespace
 {
 
-// Build a TlasLeaf from a record + pre-computed world AABB. The leaf is
-// initially un-parented (ParentNode left at 0, which BuildFromLeaves will
-// overwrite during the next rebuild).
+using WorldRenderableRecord = Engine::Renderer::RenderExtractionSystem::WorldRenderableRecord;
+
+// Build a TlasLeaf from a record + pre-computed box, stored in the frame of
+// `owningSector`. The leaf is initially un-parented (ParentNode left at 0,
+// which BuildFromLeaves will overwrite during the next rebuild).
 TlasLeaf MakeLeafFromRecord(
-    const Engine::Renderer::RenderExtractionSystem::WorldRenderableRecord& rec,
-    const AABB& worldBounds,
-    const SectorKey& owningSector)
+    const WorldRenderableRecord& rec,
+    const SectorBox& bounds,
+    const Vector3Int& owningSector)
 {
     TlasLeaf leaf{};
     leaf.Entity          = rec.entity;
-    leaf.WorldBounds     = worldBounds;
+    leaf.Bounds          = ShiftToSector(bounds, owningSector);
     leaf.LayerMask       = rec.meshRenderer.RenderLayers;
     leaf.InstanceMask    = static_cast<uint8>(rec.meshRenderer.RenderLayers.Bits & 0xFFu);
     leaf.CachedXfVersion = rec.worldTransform.Version;
@@ -855,130 +889,278 @@ void CompactAndRebuildSector(SectorState& sector)
         return;
     }
 
-    // In-place compaction via std::erase_if: keep leaves whose EntityId
-    // is still present in EntityToLeaf, drop the rest. Avoids the prior
-    // ~80KB-per-1000-leaves allocation churn on every despawn frame.
-    // EntityToLeaf is then re-derived from the compacted layout.
+    // Compact Leaves in place: keep each leaf whose entity is still in EntityToLeaf.
+    // Then rebuild EntityToLeaf from the compacted layout.
     std::erase_if(sector.Leaves, [&sector](const TlasLeaf& leaf) {
-        return sector.EntityToLeaf.find(leaf.Entity.id) == sector.EntityToLeaf.end();
+        return sector.EntityToLeaf.find(leaf.Entity) == sector.EntityToLeaf.end();
     });
     sector.EntityToLeaf.clear();
     for (uint32 i = 0; i < sector.Leaves.size(); ++i)
-        sector.EntityToLeaf[sector.Leaves[i].Entity.id] = i;
+        sector.EntityToLeaf[sector.Leaves[i].Entity] = i;
     Internal::BuildFromLeaves(sector);
 }
 
-// True if the two replica sets contain the exact same SectorKeys.
-// Positional compare works because BuildReplicaSet always emits keys in
-// row-major iteration order, AND because E.5.4 hysteresis keeps the
-// previous (already row-major) replica set verbatim when held — it
-// never injects out-of-order keys.
-bool ReplicaSetsEqual(std::span<const SectorKey> a, std::span<const SectorKey> b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i)
-        if (!(a[i] == b[i])) return false;
-    return true;
-}
-
-bool ReplicaSetContains(std::span<const SectorKey> set, const SectorKey& key)
+bool ReplicaSetContains(std::span<const Vector3Int> set, const Vector3Int& key)
 {
     for (const auto& k : set) if (k == key) return true;
     return false;
 }
 
-// E.5.4: hysteresis test. Returns true when the new world AABB has not
-// drifted by more than kReplicaHysteresisFraction * sectorSize on any
-// axis (min or max corner) since the snapshot was taken. Caller can
-// then keep the current replica set even if floor-rounding would
-// otherwise migrate it.
-bool WithinHysteresis(const Mathematics::AABB& newAabb,
-                      const Mathematics::AABB& stableAabb,
-                      float32 sectorSize)
+// True when every sector of `subset` is in `set`. A replica set holds no sector twice.
+bool ReplicaSetHolds(std::span<const Vector3Int> set, std::span<const Vector3Int> subset)
 {
-    const float32 threshold = kReplicaHysteresisFraction * sectorSize;
-    return std::abs(newAabb.min.x - stableAabb.min.x) <= threshold
-        && std::abs(newAabb.min.y - stableAabb.min.y) <= threshold
-        && std::abs(newAabb.min.z - stableAabb.min.z) <= threshold
-        && std::abs(newAabb.max.x - stableAabb.max.x) <= threshold
-        && std::abs(newAabb.max.y - stableAabb.max.y) <= threshold
-        && std::abs(newAabb.max.z - stableAabb.max.z) <= threshold;
+    for (const Vector3Int& key : subset)
+        if (!ReplicaSetContains(set, key)) return false;
+    return true;
 }
 
-// Build a replica set: all sectors whose 3D extent overlaps the world
-// AABB. Iteration is row-major (Z outermost). Caps at kMaxReplicaSectors;
-// returns true if the cap was hit (callers should skip + warn the entity).
-bool BuildReplicaSet(const AABB& worldAabb,
-                     float32 sectorSize,
+// The drift of one corner on one axis between two boxes in sector frames, in
+// meters: the sector difference times the sector size plus the local
+// difference, in double.
+double CornerDrift(float32 newLocal, int32 newSector, float32 stableLocal, int32 stableSector)
+{
+    return (static_cast<double>(newSector) - static_cast<double>(stableSector)) * Mathematics::kWorldSectorSize
+         + (static_cast<double>(newLocal) - static_cast<double>(stableLocal));
+}
+
+// True when no corner of the new box moved more than kReplicaHysteresisFraction of a sector on any
+// axis since the snapshot: the caller then keeps the sectors of the current replica set.
+bool WithinHysteresis(const SectorBox& newBox, const SectorBox& stableBox)
+{
+    constexpr double threshold = static_cast<double>(kReplicaHysteresisFraction * kSectorMeters);
+    const Vector3Int& newSector = newBox.Sector;
+    const Vector3Int& oldSector = stableBox.Sector;
+    const AABB& newLocal = newBox.Local;
+    const AABB& oldLocal = stableBox.Local;
+    return std::abs(CornerDrift(newLocal.min.x, newSector.x, oldLocal.min.x, oldSector.x)) <= threshold
+        && std::abs(CornerDrift(newLocal.min.y, newSector.y, oldLocal.min.y, oldSector.y)) <= threshold
+        && std::abs(CornerDrift(newLocal.min.z, newSector.z, oldLocal.min.z, oldSector.z)) <= threshold
+        && std::abs(CornerDrift(newLocal.max.x, newSector.x, oldLocal.max.x, oldSector.x)) <= threshold
+        && std::abs(CornerDrift(newLocal.max.y, newSector.y, oldLocal.max.y, oldSector.y)) <= threshold
+        && std::abs(CornerDrift(newLocal.max.z, newSector.z, oldLocal.max.z, oldSector.z)) <= threshold;
+}
+
+// Build a replica set: all sectors whose 3D extent overlaps the box, in row-major order (Z outermost).
+// Returns true, with an empty set, when the box overlaps more than kMaxReplicaSectors: it then goes
+// into the oversize list.
+bool BuildReplicaSet(const SectorBox& box,
                      SceneTlasImpl::ReplicaSet& out)
 {
     out.Clear();
-    const SectorRange range = SectorRangeForAabb(worldAabb, sectorSize);
+    const SectorRange range = SectorRangeForBox(box);
     const uint32 count = range.Count();
     if (count == 0u)
     {
-        // Degenerate AABB (shouldn't happen with finite inputs); fall
-        // back to centroid-like assignment so the entity still appears
-        // somewhere.
-        const Vector3 c{
-            (worldAabb.min.x + worldAabb.max.x) * 0.5f,
-            (worldAabb.min.y + worldAabb.max.y) * 0.5f,
-            (worldAabb.min.z + worldAabb.max.z) * 0.5f,
-        };
-        out.PushBack(SectorKey{
-            SectorIndexForCoord(c.x, sectorSize),
-            SectorIndexForCoord(c.y, sectorSize),
-            SectorIndexForCoord(c.z, sectorSize),
-        });
+        // Degenerate box (shouldn't happen with finite inputs): the entity
+        // goes to its home sector so it still appears somewhere.
+        out.PushBack(box.Sector);
         return false;
     }
     if (count > kMaxReplicaSectors)
         return true;
     out.Reserve(count);
-    for (int32 z = range.Min.Z; z <= range.Max.Z; ++z)
-    for (int32 y = range.Min.Y; y <= range.Max.Y; ++y)
-    for (int32 x = range.Min.X; x <= range.Max.X; ++x)
-        out.PushBack(SectorKey{x, y, z});
+    for (int32 z = range.Min.z; z <= range.Max.z; ++z)
+    for (int32 y = range.Min.y; y <= range.Max.y; ++y)
+    for (int32 x = range.Min.x; x <= range.Max.x; ++x)
+        out.PushBack(Vector3Int{x, y, z});
     return false;
+}
+
+// What one reconcile changes, beyond the leaves: the sectors to rebuild or refit, and whether the set
+// of occupied sectors may have changed, so that the tree over them is rebuilt.
+struct ReconcileChanges
+{
+    FastHashSet<Vector3Int, SectorKeyHash>& Rebuild;
+    FastHashSet<Vector3Int, SectorKeyHash>& Refit;
+    bool                                    SectorCreated = false;
+};
+
+// Inserts a leaf of `rec` into each sector of `replicas`.
+void InsertReplicas(SceneTlasImpl& impl, const WorldRenderableRecord& rec, const SectorBox& bounds,
+                    std::span<const Vector3Int> replicas, ReconcileChanges& changes)
+{
+    for (const Vector3Int& key : replicas)
+    {
+        bool created = false;
+        SectorState& sector = GetOrCreateSector(impl, key, created);
+        changes.SectorCreated = changes.SectorCreated || created;
+        sector.EntityToLeaf[rec.entity] = static_cast<uint32>(sector.Leaves.size());
+        sector.Leaves.push_back(MakeLeafFromRecord(rec, bounds, key));
+        changes.Rebuild.insert(key);
+    }
+}
+
+// Drops `eid`'s leaf from each sector of `replicas`.
+void RemoveReplicas(SceneTlasImpl& impl, GameEngine::ECS::EntityHandle eid, std::span<const Vector3Int> replicas,
+                    ReconcileChanges& changes)
+{
+    for (const Vector3Int& key : replicas)
+    {
+        SectorState* sector = TryGetSector(impl, key);
+        if (!sector) continue;
+        // The compaction at the end of the reconcile reads the map; the leaf goes then.
+        sector->EntityToLeaf.erase(eid);
+        changes.Rebuild.insert(key);
+    }
+}
+
+// Stores `rec`'s box, version and masks in its leaf of each sector of `replicas` whose box or version
+// changed. DeriveSectorBox and the shift are deterministic, so a bitwise difference means a move.
+void RefitReplicas(SceneTlasImpl& impl, const WorldRenderableRecord& rec, const SectorBox& bounds,
+                   std::span<const Vector3Int> replicas, ReconcileChanges& changes)
+{
+    for (const Vector3Int& key : replicas)
+    {
+        SectorState* sector = TryGetSector(impl, key);
+        if (!sector) continue;
+        auto leafIt = sector->EntityToLeaf.find(rec.entity);
+        if (leafIt == sector->EntityToLeaf.end()) continue;
+        const uint32 leafIndex = leafIt->second;
+        TlasLeaf& leaf = sector->Leaves[leafIndex];
+        leaf.LayerMask    = rec.meshRenderer.RenderLayers;
+        leaf.InstanceMask = static_cast<uint8>(rec.meshRenderer.RenderLayers.Bits & 0xFFu);
+        const AABB local = ShiftToSector(bounds, key);
+        if (rec.worldTransform.Version != leaf.CachedXfVersion || !(local == leaf.Bounds))
+        {
+            leaf.Bounds          = local;
+            leaf.CachedXfVersion = rec.worldTransform.Version;
+            sector->DirtyLeavesScratch.push_back(leafIndex);
+            changes.Refit.insert(key);
+        }
+    }
+}
+
+// Moves `eid`'s leaves from `current` to `target`: drops the sectors only in `current`, refits the
+// shared ones and inserts the new ones. The caller then stores `target` as the replica set.
+void MigrateReplicas(SceneTlasImpl& impl, const WorldRenderableRecord& rec, const SectorBox& bounds,
+                     std::span<const Vector3Int> current, std::span<const Vector3Int> target,
+                     ReconcileChanges& changes)
+{
+    SceneTlasImpl::ReplicaSet dropped;
+    SceneTlasImpl::ReplicaSet shared;
+    SceneTlasImpl::ReplicaSet added;
+    for (const Vector3Int& key : current)
+        (ReplicaSetContains(target, key) ? shared : dropped).PushBack(key);
+    for (const Vector3Int& key : target)
+        if (!ReplicaSetContains(current, key)) added.PushBack(key);
+    RemoveReplicas(impl, rec.entity, dropped, changes);
+    RefitReplicas(impl, rec, bounds, shared, changes);
+    InsertReplicas(impl, rec, bounds, added, changes);
+}
+
+// Writes `rec`'s entry in the oversize list, adding it when the entity has none.
+void StoreOversizeEntry(SceneTlasImpl& impl, const WorldRenderableRecord& rec, const SectorBox& bounds)
+{
+    TlasLeaf entry = MakeLeafFromRecord(rec, bounds, bounds.Sector);
+    const auto [indexIt, inserted] = impl.OversizeIndex.try_emplace(rec.entity, static_cast<uint32>(impl.Oversize.size()));
+    if (inserted)
+        impl.Oversize.push_back(entry);
+    else
+        impl.Oversize[indexIt->second] = entry;
+}
+
+// Removes `eid`'s entry from the oversize list, if it has one: the last entry takes its place.
+void EraseOversizeEntry(SceneTlasImpl& impl, GameEngine::ECS::EntityHandle eid)
+{
+    const auto indexIt = impl.OversizeIndex.find(eid);
+    if (indexIt == impl.OversizeIndex.end())
+        return;
+    const uint32 index = indexIt->second;
+    impl.OversizeIndex.erase(indexIt);
+    if (index + 1u != impl.Oversize.size())
+    {
+        impl.Oversize[index] = impl.Oversize.back();
+        impl.OversizeIndex[impl.Oversize[index].Entity] = index;
+    }
+    impl.Oversize.pop_back();
+}
+
+// Routes one record: the oversize list for a box over kMaxReplicaSectors, else a leaf in every sector
+// that the box overlaps. Under the hysteresis the set keeps its sectors and gains new ones; past it, or
+// when that union passes kMaxReplicaSectors, the set is the split's set and the snapshot is taken again.
+void ReconcileRecord(SceneTlasImpl& impl, const WorldRenderableRecord& rec, const SectorBox& bounds,
+                     SceneTlasImpl::ReplicaSet& newReplicas, ReconcileChanges& changes)
+{
+    const GameEngine::ECS::EntityHandle eid = rec.entity;
+    const bool oversize = BuildReplicaSet(bounds, newReplicas);
+    SceneTlasImpl::ReplicaSet& currentReplicas = impl.EntityToSectors[eid];
+
+    if (oversize)
+    {
+        RemoveReplicas(impl, eid, currentReplicas, changes);
+        currentReplicas.Clear();
+        impl.EntityStableAabb.erase(eid);
+        StoreOversizeEntry(impl, rec, bounds);
+        return;
+    }
+
+    if (currentReplicas.Empty())
+    {
+        // A new entity, or one that leaves the oversize list.
+        EraseOversizeEntry(impl, eid);
+        InsertReplicas(impl, rec, bounds, newReplicas, changes);
+        currentReplicas = newReplicas;
+        impl.EntityStableAabb[eid] = bounds;
+        return;
+    }
+
+    if (currentReplicas.Size() == newReplicas.Size() && ReplicaSetHolds(currentReplicas, newReplicas))
+    {
+        RefitReplicas(impl, rec, bounds, currentReplicas, changes);
+        return;
+    }
+
+    const auto stableIt = impl.EntityStableAabb.find(eid);
+    if (stableIt != impl.EntityStableAabb.end() && WithinHysteresis(bounds, stableIt->second))
+    {
+        if (ReplicaSetHolds(currentReplicas, newReplicas))
+        {
+            RefitReplicas(impl, rec, bounds, currentReplicas, changes);
+            return;
+        }
+        SceneTlasImpl::ReplicaSet held = currentReplicas;
+        for (const Vector3Int& key : newReplicas)
+            if (!ReplicaSetContains(held, key)) held.PushBack(key);
+        if (held.Size() <= kMaxReplicaSectors)
+        {
+            MigrateReplicas(impl, rec, bounds, currentReplicas, held, changes);
+            currentReplicas = held;
+            return;
+        }
+    }
+
+    MigrateReplicas(impl, rec, bounds, currentReplicas, newReplicas, changes);
+    currentReplicas = newReplicas;
+    impl.EntityStableAabb[eid] = bounds;
 }
 
 }  // anon namespace
 
 bool ReplicaSetWouldChange(
     SceneTlasImpl& impl,
-    std::span<const SectorKey> currentReplicas,
-    GameEngine::ECS::EntityId eid,
-    const AABB& newBounds,
-    float32 sectorSize)
+    std::span<const Vector3Int> currentReplicas,
+    GameEngine::ECS::EntityHandle eid,
+    const SectorBox& newBounds)
 {
     // The caller passes the EntityToSectors entry it already holds (S1.b);
     // the no-current-replicas early-out lives at the call sites.
     SceneTlasImpl::ReplicaSet desired;
-    const bool capExceeded = BuildReplicaSet(newBounds, sectorSize, desired);
-    if (capExceeded)
-        return false;  // reconcile also refits-in-place (no migration) at the cap.
-
-    if (ReplicaSetsEqual(currentReplicas, desired))
+    if (BuildReplicaSet(newBounds, desired))
+        return true;  // the box goes into the oversize list
+    if (!ReplicaSetHolds(currentReplicas, desired))
+        return true;  // a sector that the box newly overlaps gets its leaf at once
+    if (desired.Size() == currentReplicas.size())
         return false;
 
-    // Floor-rounded set changed. Apply the same hysteresis reconcile uses:
-    // if the bounds barely drifted since the last replica snapshot, reconcile
-    // would hold the current set, so no migration would actually occur — don't
-    // force a (pointless, thrash-inducing) reconcile.
+    // Only removals: under the hysteresis the reconcile keeps the current set.
     auto stableIt = impl.EntityStableAabb.find(eid);
-    if (stableIt != impl.EntityStableAabb.end()
-        && WithinHysteresis(newBounds, stableIt->second, sectorSize))
-        return false;
-
-    return true;
+    return stableIt == impl.EntityStableAabb.end() || !WithinHysteresis(newBounds, stableIt->second);
 }
 
 void ReconcileFromRecords(
     SceneTlasImpl& impl,
-    std::span<const Engine::Renderer::RenderExtractionSystem::WorldRenderableRecord> records)
+    std::span<const WorldRenderableRecord> records)
 {
-    using Internal::TlasLeaf;
-
     // Boundsless entities (no LocalBounds component) get a default unit-
     // cube bound at the entity's local origin — matches the legacy
     // RaycastScene fallback for primitives like Sphere/Plane that
@@ -986,202 +1168,34 @@ void ReconcileFromRecords(
     // primitives become invisible to broad-phase picking.
     static const Components::LocalBounds kDefaultLocalBounds{};
 
-    const float32 sectorSize = impl.SectorSize.load(std::memory_order_relaxed);
-
-    // Per-thread reusable scratch sets — clear() preserves bucket capacity
-    // so allocations amortize across Syncs. ReconcileFromRecords runs under
-    // SceneTlasImpl::Mutex's unique_lock so concurrent calls on the same
-    // thread are serialized; thread-local works because each TLAS instance
-    // takes the same scratch in turn (no nesting expected at this layer).
-    thread_local std::unordered_set<SectorKey, SectorKeyHash> tl_SectorsRebuild;
-    thread_local std::unordered_set<SectorKey, SectorKeyHash> tl_SectorsRefit;
-    thread_local std::unordered_set<GameEngine::ECS::EntityId> tl_SeenEntities;
-    auto& sectorsRebuild = tl_SectorsRebuild;
-    auto& sectorsRefit   = tl_SectorsRefit;
-    auto& seenEntities   = tl_SeenEntities;
-    sectorsRebuild.clear();
-    sectorsRefit.clear();
+    // Per-thread scratch sets that keep their capacity across calls. A call runs under the TLAS's
+    // unique lock and does not nest, so the TLAS instances of one thread take them in turn.
+    thread_local FastHashSet<Vector3Int, SectorKeyHash> tl_SectorsRebuild;
+    thread_local FastHashSet<Vector3Int, SectorKeyHash> tl_SectorsRefit;
+    thread_local FastHashSet<GameEngine::ECS::EntityHandle, GameEngine::ECS::EntityHandleHash> tl_SeenEntities;
+    auto& seenEntities = tl_SeenEntities;
+    tl_SectorsRebuild.clear();
+    tl_SectorsRefit.clear();
     seenEntities.clear();
     seenEntities.reserve(records.size());
+    ReconcileChanges changes{tl_SectorsRebuild, tl_SectorsRefit};
+    const bool primaryWasOccupied = !impl.PrimarySector.Leaves.empty();
 
     // Reusable scratch for per-record replica computation.
     SceneTlasImpl::ReplicaSet newReplicas;
 
-    // 1. Walk records: route each entity into its (potentially replicated)
-    //    set of sectors. Diff against the current replica set so we only
-    //    touch sectors that gained/lost the entity.
+    // 1. Route each record into its replica sectors or the oversize list.
     for (const auto& rec : records)
     {
-        const auto eid = rec.entity.id;
-        seenEntities.insert(eid);
-
-        const Components::LocalBounds& effectiveBounds =
-            rec.hasBounds ? rec.bounds : kDefaultLocalBounds;
-
-        const Mathematics::AABB worldBounds =
-            DeriveWorldAabb(rec.worldTransform, effectiveBounds);
-
-        const bool capExceeded = BuildReplicaSet(worldBounds, sectorSize, newReplicas);
-        if (capExceeded)
-        {
-            // Pathological: an entity AABB so large it would replicate into
-            // more than kMaxReplicaSectors. Skip MIGRATION but still REFIT
-            // the leaves in the entity's current replica set (if any) so the
-            // TLAS reports world-fresh bounds on the existing replicas. A
-            // ragdoll explosion or similar in-place AABB growth gets correct
-            // bounds in its current sectors; rays clipping NEW sectors that
-            // the entity now overlaps will miss it (cap's design intent).
-            // The caller should reduce the entity's footprint, raise the
-            // cap, or shrink sectorSize.
-            auto stableIt = impl.EntityStableAabb.find(eid);
-            if (stableIt != impl.EntityStableAabb.end())
-            {
-                auto curIt = impl.EntityToSectors.find(eid);
-                if (curIt != impl.EntityToSectors.end())
-                {
-                    for (const auto& key : curIt->second)
-                    {
-                        SectorState* sec = TryGetSector(impl, key);
-                        if (!sec) continue;
-                        auto leafIt = sec->EntityToLeaf.find(eid);
-                        if (leafIt == sec->EntityToLeaf.end()) continue;
-                        const uint32 leafIdx = leafIt->second;
-                        TlasLeaf& leaf = sec->Leaves[leafIdx];
-                        leaf.WorldBounds     = worldBounds;
-                        leaf.CachedXfVersion = rec.worldTransform.Version;
-                        leaf.LayerMask       = rec.meshRenderer.RenderLayers;
-                        leaf.InstanceMask    = static_cast<uint8>(rec.meshRenderer.RenderLayers.Bits & 0xFFu);
-                        sec->DirtyLeavesScratch.push_back(leafIdx);
-                        sectorsRefit.insert(key);
-                    }
-                }
-                // Refresh the hysteresis snapshot so a later shrink below the
-                // cap doesn't compare against pre-explosion bounds.
-                stableIt->second = worldBounds;
-            }
-            continue;
-        }
-
-        auto& currentReplicas = impl.EntityToSectors[eid];
-
-        if (currentReplicas.Empty())
-        {
-            // Brand new entity: insert leaves into each replica sector.
-            for (const auto& key : newReplicas)
-            {
-                SectorState& sec = GetOrCreateSector(impl, key);
-                TlasLeaf leaf = MakeLeafFromRecord(rec, worldBounds, key);
-                const uint32 newIdx = static_cast<uint32>(sec.Leaves.size());
-                sec.Leaves.push_back(leaf);
-                sec.EntityToLeaf[eid] = newIdx;
-                sectorsRebuild.insert(key);
-            }
-            currentReplicas = newReplicas;
-            impl.EntityStableAabb[eid] = worldBounds;
-            continue;
-        }
-
-        // Existing entity: compare replica sets.
-        bool sameReplicas = ReplicaSetsEqual(currentReplicas, newReplicas);
-
-        // E.5.4: hysteresis. If the floor-rounded set changed but the
-        // world AABB only drifted by < kReplicaHysteresisFraction *
-        // sectorSize on every axis since the last replica-set snapshot,
-        // hold the current replicas. This eliminates per-frame
-        // migration on an entity oscillating exactly at a sector edge.
-        if (!sameReplicas)
-        {
-            auto stableIt = impl.EntityStableAabb.find(eid);
-            if (stableIt != impl.EntityStableAabb.end()
-                && WithinHysteresis(worldBounds, stableIt->second, sectorSize))
-            {
-                sameReplicas = true;  // pretend nothing changed; refit only.
-            }
-        }
-
-        if (sameReplicas)
-        {
-            // Hot path. Refit each replica leaf if AABB or version changed.
-            // The same FP-bitwise-compare rationale as E.5.0 applies:
-            // DeriveWorldAabb is deterministic for an unchanged entity, so
-            // a difference on any axis means real movement (or LocalBounds
-            // change). Switch to epsilon compare if FP nondeterminism is
-            // ever introduced.
-            for (const auto& key : currentReplicas)
-            {
-                SectorState* sec = TryGetSector(impl, key);
-                if (!sec) continue;  // shouldn't happen — defensive.
-                auto leafIt = sec->EntityToLeaf.find(eid);
-                if (leafIt == sec->EntityToLeaf.end()) continue;
-                const uint32 leafIdx = leafIt->second;
-                TlasLeaf& leaf = sec->Leaves[leafIdx];
-                leaf.LayerMask    = rec.meshRenderer.RenderLayers;
-                leaf.InstanceMask = static_cast<uint8>(rec.meshRenderer.RenderLayers.Bits & 0xFFu);
-                const auto& wb = worldBounds;
-                const auto& lb = leaf.WorldBounds;
-                const bool boundsChanged =
-                    wb.min.x != lb.min.x || wb.min.y != lb.min.y || wb.min.z != lb.min.z ||
-                    wb.max.x != lb.max.x || wb.max.y != lb.max.y || wb.max.z != lb.max.z;
-                if (rec.worldTransform.Version != leaf.CachedXfVersion || boundsChanged)
-                {
-                    leaf.WorldBounds     = worldBounds;
-                    leaf.CachedXfVersion = rec.worldTransform.Version;
-                    sec->DirtyLeavesScratch.push_back(leafIdx);
-                    sectorsRefit.insert(key);
-                }
-            }
-            continue;
-        }
-
-        // Replica set changed: entity migrated across at least one boundary.
-        // Remove leaves from sectors only in old set, insert into sectors
-        // only in new set, refit in shared sectors.
-        for (const auto& oldKey : currentReplicas)
-        {
-            if (ReplicaSetContains(newReplicas, oldKey))
-                continue;  // shared, handled below
-            SectorState* sec = TryGetSector(impl, oldKey);
-            if (!sec) continue;
-            sec->EntityToLeaf.erase(eid);
-            // Don't compact yet — we batch all per-sector compactions at
-            // end. EntityToLeaf removal is enough to mark the entity gone
-            // from this sector's BVH; CompactAndRebuildSector reads the
-            // updated map.
-            sectorsRebuild.insert(oldKey);
-        }
-        for (const auto& newKey : newReplicas)
-        {
-            SectorState& sec = GetOrCreateSector(impl, newKey);
-            if (sec.EntityToLeaf.find(eid) != sec.EntityToLeaf.end())
-            {
-                // Shared: just refit.
-                const uint32 leafIdx = sec.EntityToLeaf[eid];
-                TlasLeaf& leaf = sec.Leaves[leafIdx];
-                leaf.WorldBounds     = worldBounds;
-                leaf.CachedXfVersion = rec.worldTransform.Version;
-                leaf.LayerMask       = rec.meshRenderer.RenderLayers;
-                leaf.InstanceMask    = static_cast<uint8>(rec.meshRenderer.RenderLayers.Bits & 0xFFu);
-                sec.DirtyLeavesScratch.push_back(leafIdx);
-                sectorsRefit.insert(newKey);
-            }
-            else
-            {
-                // New replica in this sector.
-                TlasLeaf leaf = MakeLeafFromRecord(rec, worldBounds, newKey);
-                const uint32 newIdx = static_cast<uint32>(sec.Leaves.size());
-                sec.Leaves.push_back(leaf);
-                sec.EntityToLeaf[eid] = newIdx;
-                sectorsRebuild.insert(newKey);
-            }
-        }
-        currentReplicas = newReplicas;
-        impl.EntityStableAabb[eid] = worldBounds;  // refresh hysteresis snapshot
+        seenEntities.insert(rec.entity);
+        const Components::LocalBounds& effectiveBounds = rec.hasBounds ? rec.bounds : kDefaultLocalBounds;
+        ReconcileRecord(impl, rec, DeriveSectorBox(rec.worldTransform, effectiveBounds), newReplicas, changes);
     }
 
     // 2. Despawn pass: entities in EntityToSectors but not in `seenEntities`
     //    were removed from the renderable set this frame. Drop their leaves
-    //    from every replica sector and erase the entry.
-    std::vector<GameEngine::ECS::EntityId> despawnIds;
+    //    from every replica sector or their oversize entry, and erase the entry.
+    std::vector<GameEngine::ECS::EntityHandle> despawnIds;
     for (const auto& kv : impl.EntityToSectors)
     {
         if (seenEntities.find(kv.first) == seenEntities.end())
@@ -1189,29 +1203,23 @@ void ReconcileFromRecords(
     }
     for (auto eid : despawnIds)
     {
-        const auto& replicas = impl.EntityToSectors[eid];
-        for (const auto& key : replicas)
-        {
-            SectorState* sec = TryGetSector(impl, key);
-            if (!sec) continue;
-            sec->EntityToLeaf.erase(eid);
-            sectorsRebuild.insert(key);
-        }
+        RemoveReplicas(impl, eid, impl.EntityToSectors[eid], changes);
+        EraseOversizeEntry(impl, eid);
         impl.EntityToSectors.erase(eid);
         impl.EntityStableAabb.erase(eid);
     }
 
     // 3. Per-sector finalization. Rebuild dominates: a sector that had
     //    both a structural change and a refit only needs the rebuild.
-    for (const auto& key : sectorsRebuild)
+    for (const auto& key : changes.Rebuild)
     {
         SectorState* sec = TryGetSector(impl, key);
         if (!sec) continue;
         sec->DirtyLeavesScratch.clear();  // discard refit work, rebuild covers it
         CompactAndRebuildSector(*sec);
-        sectorsRefit.erase(key);
+        changes.Refit.erase(key);
     }
-    for (const auto& key : sectorsRefit)
+    for (const auto& key : changes.Refit)
     {
         SectorState* sec = TryGetSector(impl, key);
         if (!sec) continue;
@@ -1222,13 +1230,21 @@ void ReconcileFromRecords(
     // 4. Empty-sector GC: remove non-primary sectors that lost their last
     //    entity. PrimarySector stays even when empty (cheap scaffolding,
     //    matches the E.5.0 single-sector behavior).
+    bool sectorErased = false;
     for (auto it = impl.Sectors.begin(); it != impl.Sectors.end(); )
     {
         if (it->second->Leaves.empty() && it->second->EntityToLeaf.empty())
+        {
             it = impl.Sectors.erase(it);
+            sectorErased = true;
+        }
         else
             ++it;
     }
+
+    // 5. The tree over the occupied sectors follows the set of occupied sectors.
+    if (changes.SectorCreated || sectorErased || primaryWasOccupied != !impl.PrimarySector.Leaves.empty())
+        BuildTopLevel(impl);
 }
 
 }  // namespace Internal

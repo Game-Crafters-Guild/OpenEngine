@@ -28,9 +28,9 @@ namespace GameEngine::Ocean
 // butterfly IFFT rows -> cols). Owns its GPU textures (stable handles, so the
 // displacement can be bound on the ocean surface draw) and compute pipelines.
 //
-// One instance lives on OceanRenderFeature. RecordDispatch() records all passes
-// onto a command list (called inside one render-graph pass); the surface samples
-// GetDisplacementTexture() (Repeat/Linear), summing cascades in the vertex modifier.
+// OceanRenderFeature holds one instance for the ocean and one per local stream
+// (m_LocalFFT). RecordDispatch() records all passes inside one render-graph pass; the
+// surface samples GetDisplacementTexture() (Repeat/Linear) and sums the cascades.
 class OceanFFT
 {
 public:
@@ -48,13 +48,15 @@ public:
 
     // Finalize this frame's GPU params. Called at DECLARE time; the caller writes
     // the result into a render-graph upload-ring allocation and hands the
-    // {buffer, offset} to RecordDispatch.
+    // {buffer, offset} to RecordDispatch. After a spectrum change it also sets how many
+    // cascades can hold energy.
     void FillParams(OceanFFTParamsGPU& out);
 
     // Records SpectrumInit (when dirty) -> SpectrumUpdate -> FFT rows -> FFT cols,
     // with barriers, leaving the displacement array sampleable by the world pass.
     // All four dispatches bind the same params. Params come from the frame's
-    // upload ring (FillParams above) — no per-class buffer ring.
+    // upload ring (FillParams above) — no per-class buffer ring. A spectrum change
+    // transforms every cascade; later frames transform only the cascades with energy.
     void RecordDispatch(::GameEngine::Rendering::IDevice* device,
                         ::GameEngine::Rendering::CommandList* cl,
                         ::GameEngine::Rendering::BufferHandle paramsBuffer,
@@ -71,26 +73,43 @@ public:
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
 
 private:
+    friend struct OceanFFTTestAccess;
+
+    // How many cascades, counted from the smallest, can hold wave energy for these spectrum
+    // params. In each larger cascade the wind term of the initial spectrum is exactly zero
+    // at every texel, so its update and transform write only zeros for all time.
+    static uint32 CascadesWithEnergy(const OceanFFTParamsGPU& params);
+
     bool CreateTextures();
     bool CreateButterflyTable();
     bool CompilePipelines();
 
     // Records one compute pass: bind UBO (binding 0) + the given storage images,
-    // then dispatch. images[i] binds at slot startSlot+i.
-    void RecordPass(::GameEngine::Rendering::IDevice* device,
-                    ::GameEngine::Rendering::CommandList* cl,
-                    ::GameEngine::Rendering::ComputePipelineId pipeline,
-                    const ::GameEngine::Rendering::DescriptorSetLayoutDesc& layout,
-                    ::GameEngine::Rendering::BufferHandle paramsBuffer,
-                    uint64 paramsOffset,
-                    const ::GameEngine::Rendering::TextureHandle* images,
-                    const uint32* slots, uint32 imageCount,
-                    uint32 groupsX, uint32 groupsY, uint32 groupsZ);
+    // then dispatch. images[i] binds at slot startSlot+i. Returns false when the
+    // device has no pipeline for it; a pass with zero layers has no work and returns true.
+    bool TryRecordPass(::GameEngine::Rendering::IDevice* device,
+                       ::GameEngine::Rendering::CommandList* cl,
+                       ::GameEngine::Rendering::ComputePipelineId pipeline,
+                       const ::GameEngine::Rendering::DescriptorSetLayoutDesc& layout,
+                       ::GameEngine::Rendering::BufferHandle paramsBuffer,
+                       uint64 paramsOffset,
+                       const ::GameEngine::Rendering::TextureHandle* images,
+                       const uint32* slots, uint32 imageCount,
+                       uint32 groupsX, uint32 groupsY, uint32 groupsZ);
 
     ::GameEngine::Rendering::IDevice* m_Device = nullptr;
     bool m_Ready = false;
     bool m_SpectrumDirty = true;
     bool m_DisplacementWritten = false;
+    // The usage that CreateTextures adds to each cascade texture. The engine reads no FFT texture back; a test that
+    // copies them adds TransferSrc before Initialize.
+    ::GameEngine::Rendering::TextureUsage m_ExtraTextureUsage = ::GameEngine::Rendering::TextureUsage::None;
+    // The staged shader that CompilePipelines finds first; its folder holds the other FFT shaders. A test names a file
+    // that is not staged, so the init fails as with a missing shader.
+    const char* m_FirstShaderFile = "ocean_fft_spectrum_init.comp";
+    // FillParams sets it from the params of each spectrum change (CascadesWithEnergy).
+    uint32 m_CascadesWithEnergy = kOceanFFTCascades;
+    uint32 m_DispatchedCascades = 0;
 
     // Cascade textures (all kOceanFFTResolution^2 x kOceanFFTCascades arrays).
     ::GameEngine::Rendering::TextureHandle m_H0;          // rgba32f (ampPos, ampNeg)

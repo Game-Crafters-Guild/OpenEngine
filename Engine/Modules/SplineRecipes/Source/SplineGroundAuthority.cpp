@@ -227,7 +227,7 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
                 "terrain to its own heights, like a path. If this run is WATER rather than a path, "
                 "set its Ground Authority to None -- a fixed-width stream left on Auto has its bed "
                 "graded away to the water surface.",
-                p.Entity.id);
+                p.Entity.ToString());
         }
 
         // The SplineGroundProvisioned marker records which pieces the recipe made. It, not this
@@ -255,7 +255,7 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
                     "SplineGroundAuthority: entity {} no longer grades (authority {}); removed "
                     "the recipe-created {}. Undo restores them; hand-authored components were "
                     "not touched.",
-                    p.Entity.id, AuthorityName(p.Authority), Join(removed, ", "));
+                    p.Entity.ToString(), AuthorityName(p.Authority), Join(removed, ", "));
 
             const bool handPiecesRemain =
                 (!owned.Flatten
@@ -274,7 +274,7 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
                     "terrain effects the recipe did not create (hand-authored, or from a scene "
                     "saved before provenance was recorded). They keep grading; remove them by "
                     "hand if unwanted.",
-                    p.Entity.id, AuthorityName(p.Authority));
+                    p.Entity.ToString(), AuthorityName(p.Authority));
 
             Record(world, journal, p.Entity, before);
             m_Provisioned.GetOrInsert(p.Entity).Authority = p.Authority;
@@ -405,7 +405,7 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
                 "SplineGroundAuthority: entity {} moved to authority {}, which keeps the "
                 "grade but does not own the ground; removed the recipe-created {}. Undo "
                 "restores them.",
-                p.Entity.id, AuthorityName(p.Authority), Join(droppedNames, ", "));
+                p.Entity.ToString(), AuthorityName(p.Authority), Join(droppedNames, ", "));
         }
 
         if ((handFlattenConflict || handVolumeConflict || handClaimConflict)
@@ -424,7 +424,7 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
                 "components are hand-authored, and the recipe does not rewrite what it did not "
                 "create: {}. Tune the fields yourself, or remove the components to let the "
                 "recipe provision its own.",
-                p.Entity.id, AuthorityName(p.Authority), Join(pieces, "; "));
+                p.Entity.ToString(), AuthorityName(p.Authority), Join(pieces, "; "));
         }
 
         Record(world, journal, p.Entity, before);

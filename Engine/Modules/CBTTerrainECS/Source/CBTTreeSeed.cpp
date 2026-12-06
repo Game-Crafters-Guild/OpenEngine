@@ -40,6 +40,13 @@ bool CBTTreeSeed::NoteDrawnTerrain(uint32_t index, uint32_t generation)
     return switched;
 }
 
+bool CBTTreeSeed::NoteHeightSource(bool paged)
+{
+    const bool changed = paged != m_HeightSourcePaged;
+    m_HeightSourcePaged = paged;
+    return changed;
+}
+
 CBTTreeRestart CBTTreeSeed::RestartReason(uint32_t domain, uint32_t maxDepth, uint32_t frameCounter)
 {
     CBTTreeRestart reason = CBTTreeRestart::None;

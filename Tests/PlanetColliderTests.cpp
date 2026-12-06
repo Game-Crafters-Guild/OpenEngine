@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include "Mathematics/Vector3F64.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "TerrainECS/Planet/PlanetChart.h"
+#include "TerrainECS/Planet/PlanetPageRequester.h"
 #include "Planet/PlanetPageBodyFill.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 
@@ -18,37 +20,55 @@ using namespace GameEngine::TerrainECS;
 namespace
 {
 
-// The 2 km default planet: radius and level-0 samples a face side.
-constexpr float64 kRadius = 2000.0;
-constexpr uint32 kFaceSamples = 6337;
-// A body one page off its chart's center, on face +Z, away from the face edges.
-constexpr PageStreaming::PageAddress kBodyPage{4, 0, 24, 25};
-// The drawn surface may differ from a body sample by this much, in meters.
-constexpr float64 kSurfaceTolerance = 0.01;
+// A planet's radius, its level-0 samples a face side, and the page whose body a test fills.
+struct BodyPlanet
+{
+    float64 Radius = 0.0;
+    uint32 FaceSamples = 0;
+    PageStreaming::PageAddress Page;
+};
 
-// Page heights linear in the face lattice coordinates: the bilinear page read reproduces them exactly,
-// so the drawn surface is known at any direction.
+// The 2 km default planet, with a body one page off its chart's center, on face +Z, away from the face edges.
+constexpr BodyPlanet kSmallPlanet{2000.0, 6337, {4, 0, 24, 25}};
+// The drawn surface may differ from a body sample of the 2 km planet by this much, in meters.
+constexpr float64 kSurfaceTolerance = 0.01;
+// The same bound on a 600 km and on an Earth-radius planet, in meters.
+constexpr float64 kFarSurfaceTolerance = 0.001;
+
+// A planet of `radius` at a 2 m level-0 texel, with a body on face +Z at 0.7 and 0.6 of its side, where
+// each component of a sample's direction is far from zero.
+BodyPlanet LargePlanet(float64 radius)
+{
+    const uint32 faceSamples = PlanetFaceSamples(radius, 2.0f);
+    const PlanetChartLayout layout = ComputePlanetChartLayout(radius, faceSamples);
+    return BodyPlanet{radius, faceSamples,
+                      {4, 0, layout.PagesPerSide * 7u / 10u, layout.PagesPerSide * 6u / 10u}};
+}
+
+// Page heights linear in the face lattice coordinates about (OriginX, OriginZ): the bilinear page read
+// reproduces them exactly, so the drawn surface is known at any direction.
 struct LatticeHeights
 {
     float64 Base = 0.0;
     float64 PerX = 0.0;
     float64 PerZ = 0.0;
+    float64 OriginX = 0.5 * (kSmallPlanet.FaceSamples - 1);
+    float64 OriginZ = 0.5 * (kSmallPlanet.FaceSamples - 1);
 
     float64 At(float64 x, float64 z) const
     {
-        constexpr float64 kCenterSample = 0.5 * (kFaceSamples - 1);
-        return Base + PerX * (x - kCenterSample) + PerZ * (z - kCenterSample);
+        return Base + PerX * (x - OriginX) + PerZ * (z - OriginZ);
     }
 };
 
-PlanetPageBodyInput MakeBodyInput(const LatticeHeights& heights)
+PlanetPageBodyInput MakeBodyInput(const BodyPlanet& planet, const LatticeHeights& heights)
 {
     PlanetPageBodyInput input;
-    input.Layout = ComputePlanetChartLayout(kRadius, kFaceSamples);
-    input.ReferenceRadius = kRadius;
-    input.Page = kBodyPage;
+    input.Layout = ComputePlanetChartLayout(planet.Radius, planet.FaceSamples);
+    input.ReferenceRadius = planet.Radius;
+    input.Page = planet.Page;
     std::vector<PageStreaming::PageAddress> reads;
-    AppendPlanetPageBodyReads(input.Layout, kRadius, kBodyPage.Face, kBodyPage.X, kBodyPage.Z, reads);
+    AppendPlanetPageBodyReads(input.Layout, planet.Radius, planet.Page.Face, planet.Page.X, planet.Page.Z, reads);
     constexpr uint32 kStride = PageStreaming::kPageStrideSamples;
     constexpr uint32 kOwned = PageStreaming::kPageOwnedSamples;
     constexpr uint32 kApron = PageStreaming::kPageApronSamples;
@@ -68,28 +88,15 @@ PlanetPageBodyInput MakeBodyInput(const LatticeHeights& heights)
     return input;
 }
 
-// A planet-local point in float64.
-struct WidePoint
-{
-    float64 X = 0.0;
-    float64 Y = 0.0;
-    float64 Z = 0.0;
-
-    float64 Length() const { return std::sqrt(X * X + Y * Y + Z * Z); }
-};
-
 // A body sample's planet-local point: the plane point of grid sample (column, row) moved `height`
 // meters along the chart's Up.
-WidePoint BodySamplePoint(const PlanetChart& chart, const PlanetPageBodyRect& rect, uint32 column, uint32 row,
-                          float64 height)
+Mathematics::Vector3F64 BodySamplePoint(const PlanetChart& chart, const PlanetPageBodyRect& rect, float64 radius,
+                                        uint32 column, uint32 row, float64 height)
 {
     constexpr float64 kLast = kFinestPageGridSamples - 1u;
     const float64 x = rect.MinX + rect.SizeX * column / kLast;
     const float64 z = rect.MinZ + rect.SizeZ * row / kLast;
-    const float64 along = kRadius + height;
-    return {chart.Up.x * along + chart.TangentX.x * x + chart.TangentZ.x * z,
-            chart.Up.y * along + chart.TangentX.y * x + chart.TangentZ.y * z,
-            chart.Up.z * along + chart.TangentX.z * x + chart.TangentZ.z * z};
+    return chart.Up * (radius + height) + chart.TangentX * x + chart.TangentZ * z;
 }
 
 std::vector<float32> FillBody(const PlanetPageBodyInput& input)
@@ -99,9 +106,32 @@ std::vector<float32> FillBody(const PlanetPageBodyInput& input)
     return samples;
 }
 
+// The worst distance, in meters, of a body sample of `planet` from the surface `heights` draws, each
+// sample measured at its own exact direction.
+float64 WorstDistanceFromTheDrawnSurface(const BodyPlanet& planet, const LatticeHeights& heights)
+{
+    const PlanetPageBodyInput input = MakeBodyInput(planet, heights);
+    const std::vector<float32> samples = FillBody(input);
+    const PageStreaming::PageAddress& page = planet.Page;
+    const PlanetChart chart = MakePlanetChartOfPage(input.Layout, planet.Radius, page.Face, page.X, page.Z);
+    const PlanetPageBodyRect rect = PlanetPageBodyRectOf(input.Layout, planet.Radius, chart, page.X, page.Z);
+    float64 worst = 0.0;
+    for (uint32 row = 0; row < kFinestPageGridSamples; ++row)
+        for (uint32 column = 0; column < kFinestPageGridSamples; ++column)
+        {
+            const float64 height = samples[static_cast<size_t>(row) * kFinestPageGridSamples + column];
+            const Mathematics::Vector3F64 point = BodySamplePoint(chart, rect, planet.Radius, column, row, height);
+            const PageStreaming::PageFacePoint facePoint =
+                PageStreaming::EqualAngleFacePointOf(point, planet.FaceSamples);
+            EXPECT_EQ(facePoint.Face, page.Face);
+            worst = std::max(worst, std::abs(point.Length() - planet.Radius - heights.At(facePoint.X, facePoint.Z)));
+        }
+    return worst;
+}
+
 bool IsBodyPage(const PlanetPageBodyPage& page)
 {
-    return page.Address == kBodyPage;
+    return page.Address == kSmallPlanet.Page;
 }
 
 } // namespace
@@ -110,17 +140,18 @@ bool IsBodyPage(const PlanetPageBodyPage& page)
 TEST(PlanetPageBody, SamplesLieOnTheSphereOfAConstantHeight)
 {
     constexpr float64 kHeight = 35.0;
-    const PlanetPageBodyInput input = MakeBodyInput(LatticeHeights{kHeight, 0.0, 0.0});
+    const PlanetPageBodyInput input = MakeBodyInput(kSmallPlanet, LatticeHeights{kHeight, 0.0, 0.0});
     const std::vector<float32> samples = FillBody(input);
-    const PlanetChart chart = MakePlanetChartOfPage(input.Layout, kRadius, kBodyPage.Face, kBodyPage.X, kBodyPage.Z);
-    const PlanetPageBodyRect rect = PlanetPageBodyRectOf(input.Layout, kRadius, chart, kBodyPage.X, kBodyPage.Z);
+    const PageStreaming::PageAddress& page = kSmallPlanet.Page;
+    const PlanetChart chart = MakePlanetChartOfPage(input.Layout, kSmallPlanet.Radius, page.Face, page.X, page.Z);
+    const PlanetPageBodyRect rect = PlanetPageBodyRectOf(input.Layout, kSmallPlanet.Radius, chart, page.X, page.Z);
     float64 worst = 0.0;
     for (uint32 row = 0; row < kFinestPageGridSamples; ++row)
         for (uint32 column = 0; column < kFinestPageGridSamples; ++column)
         {
             const float64 height = samples[static_cast<size_t>(row) * kFinestPageGridSamples + column];
-            const float64 length = BodySamplePoint(chart, rect, column, row, height).Length();
-            worst = std::max(worst, std::abs(length - kRadius - kHeight));
+            const float64 length = BodySamplePoint(chart, rect, kSmallPlanet.Radius, column, row, height).Length();
+            worst = std::max(worst, std::abs(length - kSmallPlanet.Radius - kHeight));
         }
     EXPECT_LT(worst, kSurfaceTolerance) << "worst distance from the sphere of radius R + H, meters";
 }
@@ -129,32 +160,32 @@ TEST(PlanetPageBody, SamplesLieOnTheSphereOfAConstantHeight)
 // height at a plane point is read where the sample's line meets the surface, not under the plane point.
 TEST(PlanetPageBody, SamplesLieOnTheDrawnSurfaceWithinOneCentimeter)
 {
-    const LatticeHeights heights{40.0, 0.12, -0.08};
-    const PlanetPageBodyInput input = MakeBodyInput(heights);
-    const std::vector<float32> samples = FillBody(input);
-    const PlanetChart chart = MakePlanetChartOfPage(input.Layout, kRadius, kBodyPage.Face, kBodyPage.X, kBodyPage.Z);
-    const PlanetPageBodyRect rect = PlanetPageBodyRectOf(input.Layout, kRadius, chart, kBodyPage.X, kBodyPage.Z);
-    float64 worst = 0.0;
-    for (uint32 row = 0; row < kFinestPageGridSamples; ++row)
-        for (uint32 column = 0; column < kFinestPageGridSamples; ++column)
-        {
-            const float64 height = samples[static_cast<size_t>(row) * kFinestPageGridSamples + column];
-            const WidePoint point = BodySamplePoint(chart, rect, column, row, height);
-            const float64 length = point.Length();
-            const Mathematics::Vector3 direction(static_cast<float32>(point.X / length),
-                                                 static_cast<float32>(point.Y / length),
-                                                 static_cast<float32>(point.Z / length));
-            const PageStreaming::PageFacePoint facePoint = PageStreaming::EqualAngleFacePointOf(direction, kFaceSamples);
-            ASSERT_EQ(facePoint.Face, kBodyPage.Face);
-            worst = std::max(worst, std::abs(length - kRadius - heights.At(facePoint.X, facePoint.Z)));
-        }
-    EXPECT_LT(worst, kSurfaceTolerance) << "worst distance from the drawn surface, meters";
+    EXPECT_LT(WorstDistanceFromTheDrawnSurface(kSmallPlanet, LatticeHeights{40.0, 0.12, -0.08}), kSurfaceTolerance)
+        << "worst distance from the drawn surface, meters";
+}
+
+// The body samples of a 600 km planet and of an Earth-radius planet lie on the drawn surface within a
+// millimeter: the fill reads each sample's height at its direction in double, so a 32-bit direction's
+// error of up to 2^-25 R along the ground (18 mm at 600 km) does not move it on a slope.
+TEST(PlanetPageBody, SamplesOfA600KilometerAndAnEarthRadiusPlanetLieOnTheDrawnSurfaceWithinOneMillimeter)
+{
+    for (const float64 radius : {600000.0, 6371000.0})
+    {
+        const BodyPlanet planet = LargePlanet(radius);
+        ASSERT_GT(planet.FaceSamples, 0u) << "radius " << radius;
+        constexpr float64 kHalfPage = 0.5 * PageStreaming::kPageOwnedSamples;
+        const float64 originX = planet.Page.X * PageStreaming::kPageOwnedSamples + kHalfPage;
+        const float64 originZ = planet.Page.Z * PageStreaming::kPageOwnedSamples + kHalfPage;
+        const LatticeHeights heights{40.0, 0.5, -0.3, originX, originZ};
+        EXPECT_LT(WorstDistanceFromTheDrawnSurface(planet, heights), kFarSurfaceTolerance)
+            << "worst distance from the drawn surface, meters, at radius " << radius;
+    }
 }
 
 // A body whose reads lack a page it needs is not filled.
 TEST(PlanetPageBody, FillRefusesAMissingPage)
 {
-    PlanetPageBodyInput input = MakeBodyInput(LatticeHeights{10.0, 0.0, 0.0});
+    PlanetPageBodyInput input = MakeBodyInput(kSmallPlanet, LatticeHeights{10.0, 0.0, 0.0});
     std::erase_if(input.Pages, IsBodyPage);
     std::vector<float32> samples(static_cast<size_t>(kFinestPageGridSamples) * kFinestPageGridSamples);
     EXPECT_FALSE(FillPlanetPageBody(input, samples));

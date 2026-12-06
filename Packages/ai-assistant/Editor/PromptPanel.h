@@ -21,12 +21,15 @@ class AgentConnectionDropdown;
 class AgentConversationController;
 class AgentConversationRow;
 class AgentModelPopover;
+class AgentSetupNotice;
+class AgentSetupWatch;
 class AgentSessionPicker;
 class MarkupTokenPicker;
 class Button;
 class Dropdown;
 class Label;
 class ScrollView;
+class PromptFileStrip;
 class PromptMicButton;
 class PromptTextArea;
 namespace EditorUI
@@ -77,6 +80,7 @@ private:
     void UpdateConversation();
     void SyncRows();
     void RemoveRows();
+    /// The status line and the setup notice, both from the current state.
     void UpdateStatus();
     void RefreshHistoryTextVisuals();
     void OnHistoryKeyDown(UIEvent& e);
@@ -91,6 +95,8 @@ private:
     void AbandonDictation();
     void ShowDictationState(bool listening, const std::string& message);
     void BindSpeechLevels(UIElement* left, UIElement* right);
+    void BindFiles(UIElement* strip, UIElement* stripScroll, UIElement* stripDropArea, UIElement* inputRow,
+                   Button* attach);
     void ShowSpeechLevels(const Platform::SpeechInput::LevelArray& levels);
     void StepTextSize(float scrollY);
     void ApplyTextSize(float px);
@@ -107,6 +113,10 @@ private:
     void ApplyPromptInputPaneHeight(float heightPx);
 
     std::unique_ptr<AgentConversationController> m_Controller;
+    /// The connection's setup, checked when the panel opens and when it changes.
+    std::unique_ptr<AgentSetupWatch> m_SetupWatch;
+    /// The notice above the prompt; UpdateStatus() shows it from m_SetupWatch's state.
+    std::unique_ptr<AgentSetupNotice> m_SetupNotice;
 
     Dropdown* m_ProviderDropdown = nullptr;
     std::unique_ptr<AgentConnectionDropdown> m_Connections;
@@ -182,6 +192,9 @@ private:
     bool m_SettingPromptText = false;
     Button* m_SendButton = nullptr;
     Button* m_ClearPromptButton = nullptr;
+    // The files for the next prompt, picked with + or dropped on the input row; null when the
+    // layout lacks the strip.
+    PromptFileStrip* m_FileStrip = nullptr;
 
     // One row per conversation message, same index.
     std::vector<AgentConversationRow*> m_Rows;

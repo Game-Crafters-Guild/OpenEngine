@@ -20,6 +20,7 @@ using GameEngine::Engine::Renderer::kPointShadowFaceProjScaleY;
 using GameEngine::Engine::Renderer::MakePointFaceLodParams;
 using GameEngine::Engine::Renderer::PointShadowLodKey;
 using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::WorldPosition;
 
 constexpr uint32_t kLodAuto = 0xFFFFFFFFu;
 constexpr uint32_t kTileHigh = 1024u; // kPointAtlasTileResolution (tier High/Inherit)
@@ -48,7 +49,7 @@ float ScatterCoverage(const GameEngine::Rendering::GPUDrawStreamBuilder::ViewLOD
     const float dy = p.cameraPos.y - casterCenter.y;
     const float dz = p.cameraPos.z - casterCenter.z;
     const float dist = std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-4f);
-    return casterRadius * p.projScaleY / dist * std::exp2(p.lodBiasGlobal);
+    return casterRadius * p.projection.ScaleY / dist * std::exp2(p.lodBiasGlobal);
 }
 } // namespace
 
@@ -78,11 +79,43 @@ TEST(PointShadowLodSelection, SelectsFromTheLightNotTheCamera)
 {
     // The whole point: the params carry the LIGHT's position. There is no camera
     // parameter to pass, so no camera term can reach selection.
-    const Vector3 lightPos{12.0f, 3.5f, -40.0f};
+    const WorldPosition lightPos{12.0, 3.5, -40.0};
     const auto p = MakePointFaceLodParams(lightPos, kTileHigh, Knobs());
-    EXPECT_FLOAT_EQ(p.cameraPos.x, lightPos.x);
-    EXPECT_FLOAT_EQ(p.cameraPos.y, lightPos.y);
-    EXPECT_FLOAT_EQ(p.cameraPos.z, lightPos.z);
+    EXPECT_FLOAT_EQ(p.cameraPos.x, 12.0f);
+    EXPECT_FLOAT_EQ(p.cameraPos.y, 3.5f);
+    EXPECT_FLOAT_EQ(p.cameraPos.z, -40.0f);
+}
+
+// In sector (0,0,0) the eye is the light's position rounded to fp32, bit for bit, as the world
+// position the scatter composed against sector (0,0,0) before.
+TEST(PointShadowLodSelection, InSectorZeroTheEyeIsTheFp32WorldPosition)
+{
+    const WorldPosition lightPos{12.3456789, 3.51, -40.0123};
+    const auto p = MakePointFaceLodParams(lightPos, kTileHigh, Knobs());
+    EXPECT_EQ(p.originSector.x, 0);
+    EXPECT_EQ(p.originSector.y, 0);
+    EXPECT_EQ(p.originSector.z, 0);
+    EXPECT_EQ(p.cameraPos.x, static_cast<float>(lightPos.X));
+    EXPECT_EQ(p.cameraPos.y, static_cast<float>(lightPos.Y));
+    EXPECT_EQ(p.cameraPos.z, static_cast<float>(lightPos.Z));
+}
+
+// 300 km out a face measures a caster from the light's exact position, as near the origin. There the
+// fp32 grid is 31.25 mm, and the light is 15 mm from its nearest grid point.
+TEST(PointShadowLodSelection, AFarFaceMeasuresTheCasterFromTheExactLight)
+{
+    constexpr float kRadius = 2.0f;
+    constexpr double kDistance = 4.015;
+    for (const WorldPosition& base : {WorldPosition{100.0, 2.0, 100.0}, WorldPosition{300000.0, 2.0, 300000.0}})
+    {
+        const WorldPosition light{base.X + 0.015, base.Y, base.Z};
+        const WorldPosition caster{light.X + kDistance, base.Y, base.Z};
+        const auto p = MakePointFaceLodParams(light, kTileHigh, Knobs());
+        // The scatter composes the caster against the slice's sector.
+        const Vector3 casterRelative = caster - WorldPosition::FromSector(p.originSector, Vector3{});
+        EXPECT_NEAR(ScatterCoverage(p, casterRelative, kRadius), kRadius / kDistance, 1e-5)
+            << "light at x = " << light.X;
+    }
 }
 
 TEST(PointShadowLodSelection, CoverageIsAngularHalfExtentSeenFromTheLight)
@@ -90,7 +123,7 @@ TEST(PointShadowLodSelection, CoverageIsAngularHalfExtentSeenFromTheLight)
     // With projScaleY == 1 the scatter metric reduces to radius / distance-to-light
     // — the caster's angular half-extent in the face's NDC, which is exactly the
     // fraction of the shadow map it occupies.
-    const Vector3 lightPos{0.0f, 0.0f, 0.0f};
+    const WorldPosition lightPos{};
     const auto p = MakePointFaceLodParams(lightPos, kTileHigh, Knobs());
 
     const Vector3 near{0.0f, 0.0f, 4.0f};
@@ -107,7 +140,7 @@ TEST(PointShadowLodSelection, SseBudgetIsSpentInFaceTexels)
 {
     // LodSseThresholdToCoverage(h, budget) = 2*budget/h with h = the FACE tile,
     // so the error budget buys the same number of SHADOW-MAP texels at every tier.
-    const Vector3 lightPos{0.0f, 0.0f, 0.0f};
+    const WorldPosition lightPos{};
     const auto high = MakePointFaceLodParams(lightPos, kTileHigh, Knobs());
     EXPECT_NEAR(high.sseThresholdToCoverage, 2.0f * kBudgetPx / static_cast<float>(kTileHigh),
                 1e-9f);
@@ -121,7 +154,7 @@ TEST(PointShadowLodSelection, LowerTierSelectsCoarser)
     // every SSE switch point, so a demoted (low-tier) slot coarsens earlier. The
     // tier is quantized, hysteresis-damped and cache-keyed — unlike a per-frame
     // camera position, which is why it can influence selection safely.
-    const Vector3 lightPos{0.0f, 0.0f, 0.0f};
+    const WorldPosition lightPos{};
     const auto high = MakePointFaceLodParams(lightPos, kTileHigh, Knobs());
     const auto low = MakePointFaceLodParams(lightPos, kTileLow, Knobs());
     EXPECT_GT(low.sseThresholdToCoverage, high.sseThresholdToCoverage);
@@ -133,7 +166,7 @@ TEST(PointShadowLodSelection, ZeroBudgetKeepsDetail)
 {
     // The scatter's keep-detail fail-safe: <= 0 makes SSE slots match at any
     // coverage, so a tools/test path that never sets a budget never coarsens.
-    const auto p = MakePointFaceLodParams(Vector3{0.0f, 0.0f, 0.0f}, kTileHigh,
+    const auto p = MakePointFaceLodParams(WorldPosition{}, kTileHigh,
                                           Knobs(0.0f, kLodAuto, 0.0f, kSkinnedScale));
     EXPECT_FLOAT_EQ(p.sseThresholdToCoverage, 0.0f);
     EXPECT_FLOAT_EQ(p.sseThresholdToCoverageTight, 0.0f);
@@ -143,7 +176,7 @@ TEST(PointShadowLodSelection, NeverSmallObjectCulls)
 {
     // A culled caster's shadow can be far larger than the caster's own coverage,
     // so no shadow slice may small-object cull — including these.
-    const auto p = MakePointFaceLodParams(Vector3{1.0f, 2.0f, 3.0f}, kTileHigh, Knobs());
+    const auto p = MakePointFaceLodParams(WorldPosition{1.0, 2.0, 3.0}, kTileHigh, Knobs());
     EXPECT_FLOAT_EQ(p.smallCullCoverage, 0.0f);
 }
 
@@ -151,15 +184,15 @@ TEST(PointShadowLodSelection, BiasAndForceLevelReachTheSlice)
 {
     // Both knobs are keyed, so both must actually arrive — a dropped one would
     // key an invalidation the slices never honored.
-    const auto p = MakePointFaceLodParams(Vector3{0.0f, 0.0f, 0.0f}, kTileHigh,
+    const auto p = MakePointFaceLodParams(WorldPosition{}, kTileHigh,
                                           Knobs(-1.5f, 2u));
     EXPECT_FLOAT_EQ(p.lodBiasGlobal, -1.5f);
     EXPECT_EQ(p.forceLod, 2u);
 
     // A negative bias scales coverage by exp2(bias): half the coverage at -1.
-    const auto biased = MakePointFaceLodParams(Vector3{0.0f, 0.0f, 0.0f}, kTileHigh,
+    const auto biased = MakePointFaceLodParams(WorldPosition{}, kTileHigh,
                                                Knobs(-1.0f));
-    const auto plain = MakePointFaceLodParams(Vector3{0.0f, 0.0f, 0.0f}, kTileHigh, Knobs(0.0f));
+    const auto plain = MakePointFaceLodParams(WorldPosition{}, kTileHigh, Knobs(0.0f));
     const Vector3 caster{0.0f, 0.0f, 8.0f};
     EXPECT_NEAR(ScatterCoverage(biased, caster, 2.0f),
                 0.5f * ScatterCoverage(plain, caster, 2.0f), 1e-6f);

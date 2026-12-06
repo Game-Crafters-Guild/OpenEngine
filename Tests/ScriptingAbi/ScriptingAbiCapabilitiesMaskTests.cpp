@@ -7,9 +7,7 @@ TEST(ScriptingAbi_CapabilitiesMask, ReportsDomainSwapBit)
     GE_Result rc = GE_Capabilities(&mask);
     ASSERT_EQ(rc, GE_Result_Ok);
 
-    // Domain swap capability must be reported during the transition period
+    // The mask can hold more bits. This test checks only the domain swap bit.
     EXPECT_NE(mask & GE_Cap_HasDomainSwap, 0u);
-
-    // Mask may include additional bits in the future; test is forward-compatible
 }
 

@@ -8,6 +8,7 @@
 
 #include <Mathematics/Vector3.h>
 #include <Mathematics/Quaternion.h>
+#include <Mathematics/WorldPosition.h>
 
 #include <memory>
 
@@ -57,6 +58,33 @@ AnimationPose MakeLegPose()
 std::vector<int32_t> MakeLegParentIndices()
 {
     return {-1, 0, 1, 2};
+}
+
+// A character with no rotation or scale at `characterPosition` and a world ground hit 0.02 m below its foot.
+// For such a character, the subtraction in double is the conversion that FootIKGroundResult names. Returns the foot's model-space Y.
+float FootModelYOverWorldGroundBelowFoot(const WorldPosition& characterPosition)
+{
+    FootIKNode footIK;
+    footIK.SetSource(MakeFixed(MakeLegPose()));
+    footIK.SetParentIndices(MakeLegParentIndices());
+    footIK.SetHipBoneIndex(1);
+    footIK.SetMaxHipOffset(1.0f);
+
+    FootIKLeg leg;
+    leg.HipBone = 1;
+    leg.KneeBone = 2;
+    leg.FootBone = 3;
+    footIK.AddLeg(leg);
+
+    const WorldPosition worldHit = characterPosition + Vector3(0.0f, -0.02f, 0.0f);
+    FootIKGroundResult ground;
+    ground.Hit = true;
+    ground.Position = worldHit - characterPosition;
+    footIK.SetGroundResult(0, ground);
+
+    AnimationPose result;
+    footIK.Evaluate(MakeCtx(1.0f / 60.0f), result);
+    return PoseUtilities::ComputeWorldSpace(result, MakeLegParentIndices()).Positions[3].y;
 }
 
 } // namespace
@@ -117,4 +145,10 @@ TEST(FootIKNodeTests, GroundHit_AdjustsFoot)
     // The hip bone's local Y should have been adjusted downward to accommodate
     // the lower foot (negative hip offset translates to negative local Y delta).
     EXPECT_LT(result.Positions[1].y, 0.0f);
+}
+
+TEST(FootIKNodeTests, WorldGroundHit300KmOut_PlacesFootLikeAtOrigin)
+{
+    EXPECT_NEAR(FootModelYOverWorldGroundBelowFoot(WorldPosition{}), -0.02f, 1e-4f);
+    EXPECT_NEAR(FootModelYOverWorldGroundBelowFoot(WorldPosition{300000.0, 300000.0, 300000.0}), -0.02f, 1e-4f);
 }

@@ -1,13 +1,13 @@
 import { z } from "zod";
 import type { ToolDef } from "../registry.js";
-import { flexibleObject, quatSchema, vec3Schema } from "../schema.js";
+import { entityHandle, flexibleObject, quatSchema, vec3Schema } from "../schema.js";
 import { proxyTool } from "./proxy.js";
 
 export const tools: ToolDef[] = [
   proxyTool({
     name: "create_entity",
     category: "scene",
-    description: "Create a new entity in the scene. A Transform is always added (identity by default). The `components` map accepts the same components as set_component: reflected ones (Camera, Light, PostProcessVolume, SkyEnvironment, VolumetricFogEffect, ...), the hand-handled ones (SplineComponent, particles, physics) and the schema-driven Terrain. Enums take the enumerator name or its integer value; see set_component for the full value vocabulary. One undo step: a following `undo` removes the entity.",
+    description: "Create a new entity in the scene. A Transform is always added (identity by default). The `components` map accepts the same components as set_component: reflected ones (Camera, Light, PostProcessVolume, SkyEnvironment, VolumetricFogEffect, ...), the hand-handled ones (particles, physics) and the schema-driven Terrain and SplineComponent. Enums take the enumerator name or its integer value; see set_component for the full value vocabulary. One undo step: a following `undo` removes the entity.",
     schema: {
       name: z.string().optional().describe("Entity name"),
       position: vec3Schema.optional().describe("Position (default {x:0,y:0,z:0})"),
@@ -22,9 +22,9 @@ export const tools: ToolDef[] = [
   proxyTool({
     name: "set_component",
     category: "scene",
-    description: "Set or update a component on an entity, adding it if absent. Reflected components (Name, Camera, Light, MeshRenderer, TerrainGrass, PostProcessVolume, SkyEnvironment, VolumetricFogEffect, ...) are set by field name, matched case-insensitively; an EntityHandle field such as SkyEnvironment.SunLight takes a numeric entity id. A few components are handled by name with exact-case keys: Transform (position, rotation, scale), SplineComponent (DefaultRadius, Enabled, closed, type, points), and the physics components (PhysicsBody: enabled, mass, linearDamping, angularDamping, gravityScale, centerOfMassOffset, motionType as \"Static\"/\"Kinematic\"/\"Dynamic\" or 0/1/2 — any other motionType is an error; PhysicsCollider: enabled, isTrigger; Box/Sphere/CapsuleColliderShape: their camelCase field names). Terrain has no field table and is set through its scene schema. Enums take the enumerator NAME, matched case-insensitively ({\"RenderMode\": \"Blend\"} or \"blend\"), or its integer value as a number or a numeric string; a value the enum does not declare is an error that lists the declared names and values. AssetRef fields (textures, materials, models) take a GUID string, {\"guid\": \"...\"}, or an asset path to resolve; \"\" CLEARS the reference (the form a read emits for an unset one), while JSON null means \"no value supplied\" and leaves it alone. get_entity_components output is therefore writable back as-is, including for a default component, except an enum value read as a number because its enum does not declare it. Fields with authored ranges are clamped to them, so a value out of range is accepted and bounded rather than refused. Pass field values as object, e.g. {\"ExposureControl\": 3}. Omit values or pass {} to add a component with defaults. Any key naming no writable field is reported as an error rather than silently ignored. One undo step: a following `undo` puts back the values from before, and removes the component if the call added it.",
+    description: "Set or update a component on an entity, adding it if absent. Reflected components (Name, Camera, Light, MeshRenderer, TerrainGrass, PostProcessVolume, SkyEnvironment, VolumetricFogEffect, ...) are set by field name, matched case-insensitively; an EntityHandle field such as SkyEnvironment.SunLight takes the text of a live entity as get_scene_hierarchy names it (\"5123:1\"), and null (what a read shows for an unset link) clears it. A few components are handled by name with exact-case keys: Transform (position {x, y, z}, rotation {w, x, y, z}, scale {x, y, z}; a component not given keeps its value) and the physics components (PhysicsBody: enabled, mass, linearDamping, angularDamping, gravityScale, centerOfMassOffset, motionType as \"Static\"/\"Kinematic\"/\"Dynamic\" or 0/1/2 — any other motionType is an error; PhysicsCollider: enabled, isTrigger; Box/Sphere/CapsuleColliderShape: their camelCase field names). Terrain and SplineComponent (also named Spline) are set through their scene schemas, with the scene file's key names matched case-insensitively. A spline takes enabled, defaultRadius, type (0 CatmullRom, 1 CubicBezier, 2 Linear), closed, pointCount, and per knot N: pointN.position, pointN.tangentIn, pointN.tangentOut, pointN.rotation and pointN.scale as [x, y, z] or {x, y, z}, and pointN.radius and pointN.roll as numbers, e.g. {\"point1.tangentIn\": [0, 0, 2]}. A key not named keeps its value, and a refused key leaves the component and the spline's knots as they were; on an entity with no spline yet, a refused write adds no component but can leave an unused spline in the spline service. Enums take the enumerator NAME, matched case-insensitively ({\"RenderMode\": \"Blend\"} or \"blend\"), or its integer value as a number or a numeric string; a value the enum does not declare is an error that lists the declared names and values. AssetRef fields (textures, materials, models) take a GUID string, {\"guid\": \"...\"}, or an asset path to resolve; \"\" CLEARS the reference (the form a read emits for an unset one), while JSON null means \"no value supplied\" and leaves it alone. A field of several primitive elements (a C++ array) takes an array of exactly that many elements, each in the element's own form, as get_entity_components shows it; an array of reflected structures (such as SplineFence.Parts) takes an array of 0 to its capacity of JSON objects keyed by sub-field name (matched case-insensitively), where sub-fields not named in an object keep their stored values (hidden and read-only sub-fields included), trailing slots reset their writable sub-fields to the element struct's defaults, and [] clears every slot's writable sub-fields; one vector, quaternion or color takes [x, y, z, ...], and a short array of at least one number keeps the components it does not give. An integer field takes a whole number that its kind holds (0 to 255 for a UInt8), and a float a number within float's range. Any other count, form or number is an error that names the field, its kind, its element count and the value, and the field keeps its value. get_entity_components output is therefore writable back as-is, including for a default component, with two exceptions: an enum value read as a number because its enum does not declare it, and a float that is not finite, which reads as null and is refused as a number. Fields with authored ranges are clamped to them after that check, so a value inside the kind's range but outside the authored range is accepted and bounded rather than refused. Pass field values as object, e.g. {\"ExposureControl\": 3}. Omit values or pass {} to add a component with defaults. Any key naming no writable field is reported as an error rather than silently ignored. One undo step: a following `undo` puts back the values from before, and removes the component if the call added it.",
     schema: {
-      entityId: z.coerce.number().describe("Entity handle ID"),
+      entityId: entityHandle().describe("The entity, as get_scene_hierarchy names it (\"5123:1\")"),
       component: z.string().describe("Component name"),
       values: flexibleObject.optional().describe("Component field values to set (object or JSON string)"),
     },
@@ -36,7 +36,7 @@ export const tools: ToolDef[] = [
     category: "scene",
     description: "Delete an entity (and its subtree) from the scene, routed through the editor undo system — exactly like the Hierarchy/Scene-View delete key. The delete lands on the undo stack, so a following `undo` restores it and `redo` deletes it again. Returns deletedCount and canUndo.",
     schema: {
-      entityId: z.coerce.number().describe("Entity handle ID (uint32); the full parent+descendant subtree is deleted, like the delete key"),
+      entityId: entityHandle().describe("The entity, as get_scene_hierarchy names it (\"5123:1\"); the full parent+descendant subtree is deleted, like the delete key"),
     },
   }),
 
@@ -44,14 +44,14 @@ export const tools: ToolDef[] = [
     name: "select_entity",
     category: "scene",
     description: "Select an entity in the editor (updates Inspector and Scene View gizmos)",
-    schema: { entityId: z.coerce.number().describe("Entity handle ID") },
+    schema: { entityId: entityHandle().describe("The entity, as get_scene_hierarchy names it (\"5123:1\")") },
   }),
 
   proxyTool({
     name: "get_entity_components",
     category: "scene",
-    description: "Get all component data for a specific entity. Reflected components read back by field name in canonical PascalCase — the same shape set_component accepts, so output feeds straight back in. Enums read as their enumerator name, a set AssetRef as a 32-char hex GUID and an unset one as \"\" (all forms set_component parses back). A field whose type has no JSON form, and any component with no reflected field table at all (physics, and anything the component scanner skipped), reads as {size, data} with data an opaque hex dump of its bytes.",
-    schema: { entityId: z.coerce.number().describe("Entity handle ID (uint32)") },
+    description: "Get all component data for a specific entity. Reflected components read back by field name in canonical PascalCase — the same shape set_component accepts, so output feeds straight back in. Enums read as their enumerator name, arrays of reflected structures read as JSON arrays of objects with their visible sub-fields, a set AssetRef as a 32-char hex GUID and an unset one as \"\" (all forms set_component parses back). A field whose type has no JSON form, and any component with no reflected field table at all (physics, and anything the component scanner skipped), reads as {size, data} with data an opaque hex dump of its bytes.",
+    schema: { entityId: entityHandle().describe("The entity, as get_scene_hierarchy names it (\"5123:1\")") },
   }),
 
   proxyTool({
@@ -92,7 +92,7 @@ export const tools: ToolDef[] = [
   proxyTool({
     name: "get_undo_stack",
     category: "scene",
-    description: "Dump the editor undo/redo stacks. Each entry has its command type (e.g. DeleteEntitiesCommand, WorldSnapshotCommand, Compound), a label, and (undo side) a timestamp. `cursor` = number of applied commands (boundary between undo and redo). Use to see which command a delete/undo produced.",
+    description: "Dump the editor undo/redo stacks. Each undo and redo entry has its step id, its command type (e.g. DeleteEntitiesCommand, WorldSnapshotCommand, Compound), the title the Undo History panel shows as its label, and (undo side) a timestamp. `nodes` lists every step of every branch with its id, its number (the step number the panel shows), its parent id and its title. `nextUndo` and `nextRedo` are the titles of the steps Undo and Redo take next, the same text the Edit menu shows. `cursor` = number of applied commands (boundary between undo and redo). Use to see which command a delete/undo produced.",
     schema: {},
   }),
 ];

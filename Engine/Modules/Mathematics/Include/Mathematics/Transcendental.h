@@ -376,33 +376,40 @@ inline float Atan(float x)
 }
 
 // The C rules for zeros and infinities: Atan2(+-0, +x) is +-0 and Atan2(+-0, -x) is +-pi, for
-// x >= 0 including +-0; Atan2(y, +-0) is +-pi/2 for y != 0.
-inline float Atan2(float y, float x)
+// x >= 0 including +-0; Atan2(y, +-0) is +-pi/2 for y != 0. Within 2 ulp of the exact value.
+inline double Atan2(double y, double x)
 {
     namespace D = TranscendentalDetail;
     if (std::isnan(x) || std::isnan(y))
-        return std::numeric_limits<float>::quiet_NaN();
+        return std::numeric_limits<double>::quiet_NaN();
     const bool yNegative = std::signbit(y);
     const bool xNegative = std::signbit(x);
     double result = 0.0;
-    if (y == 0.0f)
+    if (y == 0.0)
     {
         if (!xNegative)
             return y;
         result = D::kPi;
     }
-    else if (x == 0.0f || (std::isinf(y) && !std::isinf(x)))
+    else if (x == 0.0 || (std::isinf(y) && !std::isinf(x)))
         result = 0.5 * D::kPi;
     else if (std::isinf(x))
         result = std::isinf(y) ? (xNegative ? 0.75 : 0.25) * D::kPi : (xNegative ? D::kPi : 0.0);
     else
     {
-        result = D::Atan(std::fabs(static_cast<double>(y) / static_cast<double>(x)));
+        result = D::Atan(std::fabs(y / x));
         if (xNegative)
             result = D::kPi - (result - D::kPiLow);
     }
-    const float magnitude = static_cast<float>(result);
-    return yNegative ? -magnitude : magnitude;
+    return yNegative ? -result : result;
+}
+
+// Atan2 of the two floats in double, rounded once to a float.
+inline float Atan2(float y, float x)
+{
+    if (std::isnan(x) || std::isnan(y))
+        return std::numeric_limits<float>::quiet_NaN();
+    return static_cast<float>(Atan2(static_cast<double>(y), static_cast<double>(x)));
 }
 
 // The C rules for special operands: Pow(x, +-0) and Pow(1, y) are 1 (even for NaN), a negative

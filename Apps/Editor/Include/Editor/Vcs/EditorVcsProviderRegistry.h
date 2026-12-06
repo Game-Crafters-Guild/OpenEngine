@@ -2,12 +2,12 @@
 
 #include "ECS/ModuleRegistration.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace GameEngine
@@ -18,6 +18,7 @@ class ScrollView;
 
 namespace GameEngine::Editor
 {
+class EditorModuleRegistries;
 
 // Per-provider status-badge display preferences, loaded from the provider's
 // settings. Pure data: the AssetsPanel renders badges identically for every
@@ -155,12 +156,21 @@ public:
     void AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const;
 
 private:
+    friend class EditorModuleRegistries;
+
     EditorVcsProviderRegistry() = default;
 
-    std::vector<EditorVcsProviderDescriptor> m_Providers; // kept in detection order
-    // Module stamp per provider TypeId (registry bookkeeping — the descriptor
-    // stays a pure module-authored value).
-    std::unordered_map<std::string, ECS::ModuleRegistrationStamp> m_ModuleOwners;
+    /// Drops every VCS provider stamped with `{moduleId, generation}` before an aborted module
+    /// image is unmapped.
+    std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
+
+    struct Entry
+    {
+        EditorVcsProviderDescriptor Descriptor;
+        ECS::ModuleRegistrationStamp Module;
+    };
+
+    std::vector<Entry> m_Providers; // kept in detection order
     RegistrationObserver m_Observer;
     std::function<void()> m_BadgeSettingsChangedHandler;
 };

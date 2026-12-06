@@ -89,6 +89,7 @@ layout(std140, set = 0, binding = 30) uniform DDGIVolumeData
     ivec4 uParams3;      // x=Components::DDGIDebugView (0 = off); read only by
                          // the resolve kernel, never by a forward fragment
                          // y=depth atlas interior tile resolution (GE_DDGIDepthTexelUV)
+    ivec4 uGridMinCell;  // xyz = world cell of uGridMinWS (GE_DDGIGridInfo.minCell)
 } DDGIVolume;
 
 layout(set = 0, binding = 31) uniform sampler2D ge_ddgiDepthAtlas;
@@ -117,6 +118,7 @@ layout(std140, set = 0, binding = 34) uniform DDGIVolumeDataFine
     ivec4 uParams2;      // x=glossyTilesX, yz=glossy atlas size (texels); x==0 ⇒ no sharp C1 lobe
     ivec4 uParams3;      // x=debug view (the fine block's copy is unused),
                          // y=depth atlas interior tile resolution
+    ivec4 uGridMinCell;  // xyz = world cell of uGridMinWS
 } DDGIVolumeFine;
 layout(set = 0, binding = 35) uniform sampler2D ge_ddgiDepthAtlasFine;
 layout(std430, set = 0, binding = 36) readonly buffer DDGIProbeStateFineRO
@@ -227,6 +229,7 @@ vec3 GE_DDGISampleC0(vec3 posWS, vec3 N)
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolume.uGridMinWS.xyz;
+    grid.minCell = DDGIVolume.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolume.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolume.uProbeCount.xyz;
     grid.probeTotal = DDGIVolume.uProbeCount.w;
@@ -294,6 +297,7 @@ vec3 GE_DDGISampleC1(vec3 posWS, vec3 N)
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolumeFine.uGridMinWS.xyz;
+    grid.minCell = DDGIVolumeFine.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolumeFine.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolumeFine.uProbeCount.xyz;
     grid.probeTotal = DDGIVolumeFine.uProbeCount.w;
@@ -387,6 +391,7 @@ void GE_DDGIGatherReflectionC0(vec3 posWS, vec3 reflectDir, bool wantRough, bool
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolume.uGridMinWS.xyz;
+    grid.minCell = DDGIVolume.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolume.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolume.uProbeCount.xyz;
     grid.probeTotal = DDGIVolume.uProbeCount.w;
@@ -473,6 +478,7 @@ void GE_DDGIGatherReflectionC1(vec3 posWS, vec3 reflectDir, bool wantRough, bool
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolumeFine.uGridMinWS.xyz;
+    grid.minCell = DDGIVolumeFine.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolumeFine.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolumeFine.uProbeCount.xyz;
     grid.probeTotal = DDGIVolumeFine.uProbeCount.w;
@@ -618,6 +624,7 @@ float GE_DDGIDebugCoverage(vec3 posWS, vec3 N)
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolume.uGridMinWS.xyz;
+    grid.minCell = DDGIVolume.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolume.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolume.uProbeCount.xyz;
     grid.probeTotal = DDGIVolume.uProbeCount.w;
@@ -658,6 +665,7 @@ vec3 GE_DDGIDebugProbeState(vec3 posWS)
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolume.uGridMinWS.xyz;
+    grid.minCell = DDGIVolume.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolume.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolume.uProbeCount.xyz;
     grid.probeTotal = DDGIVolume.uProbeCount.w;
@@ -684,6 +692,7 @@ vec3 GE_DDGIDebugNearestIrradiance(vec3 posWS, vec3 N)
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolume.uGridMinWS.xyz;
+    grid.minCell = DDGIVolume.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolume.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolume.uProbeCount.xyz;
     grid.probeTotal = DDGIVolume.uProbeCount.w;
@@ -704,6 +713,7 @@ vec3 GE_DDGIDebugProbeStateFine(vec3 posWS)
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolumeFine.uGridMinWS.xyz;
+    grid.minCell = DDGIVolumeFine.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolumeFine.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolumeFine.uProbeCount.xyz;
     grid.probeTotal = DDGIVolumeFine.uProbeCount.w;
@@ -725,6 +735,7 @@ vec3 GE_DDGIDebugNearestIrradianceFine(vec3 posWS, vec3 N)
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolumeFine.uGridMinWS.xyz;
+    grid.minCell = DDGIVolumeFine.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolumeFine.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolumeFine.uProbeCount.xyz;
     grid.probeTotal = DDGIVolumeFine.uProbeCount.w;
@@ -745,6 +756,7 @@ vec3 GE_DDGIDebugFineProbeAddress(vec3 posWS, int mode)
         return vec3(0.0);
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIVolumeFine.uGridMinWS.xyz;
+    grid.minCell = DDGIVolumeFine.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIVolumeFine.uGridSizeWS.xyz;
     grid.probeCount = DDGIVolumeFine.uProbeCount.xyz;
     grid.probeTotal = DDGIVolumeFine.uProbeCount.w;

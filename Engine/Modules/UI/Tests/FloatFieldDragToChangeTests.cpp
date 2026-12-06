@@ -17,6 +17,7 @@ void Send(UIElement& el, EventId id, float x, int button = 0)
     e.Id = id;
     e.X = x;
     e.Button = button;
+    e.ButtonDown = id == kEventMouseDown || id == kEventMouseMove;
     e.Target = &el;
     e.CurrentTarget = &el;
     el.DispatchEvent(e);
@@ -201,6 +202,26 @@ TEST(Vector3FieldLabelDragTests, DoubleClickResetsWhenLabelDragDisabled)
     Send(*xLabel, kEventMouseDown, 8.0f);
     EXPECT_FLOAT_EQ(field.GetValue().x, 0.0f);
     EXPECT_FLOAT_EQ(field.GetValue().y, 5.0f);
+}
+
+TEST(Vector3FieldLabelDragTests, DoubleClickOnEachLabelResetsItsOwnAxis)
+{
+    Vector3Field field;
+    field.SetLabelDragEnabled(false);
+    field.SetDefaultValue({0.0f, 0.0f, 0.0f});
+    field.SetValue({4.0f, 5.0f, 6.0f});
+
+    for (const char* labelClass : {"vector3-label-y", "vector3-label-z"})
+    {
+        auto* label = FindChildByClass<Label>(field, labelClass);
+        ASSERT_NE(label, nullptr);
+        Send(*label, kEventMouseDown, 8.0f);
+        Send(*label, kEventMouseUp, 8.0f);
+        Send(*label, kEventMouseDown, 8.0f);
+    }
+    EXPECT_FLOAT_EQ(field.GetValue().x, 4.0f);
+    EXPECT_FLOAT_EQ(field.GetValue().y, 0.0f);
+    EXPECT_FLOAT_EQ(field.GetValue().z, 0.0f);
 }
 
 TEST(FloatFieldDragToChangeTests, DragClampsToValueRange)

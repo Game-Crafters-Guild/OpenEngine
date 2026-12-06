@@ -3,27 +3,12 @@
 #include "Assets/HlodMeshMerge.h"
 #include "Assets/ModelAsset.h"
 #include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
 
 #include <vector>
 
 namespace GameEngine {
 namespace Hlod {
-
-namespace {
-
-// Cluster-relative world matrix: subtract the cluster origin from the (column-
-// major) translation column. Left-multiplication by a pure translation shifts
-// only cols 12..14, preserving rotation/scale. Keeps baked vertices small-magnitude around the proxy origin,
-// preserving float precision + composing with camera-relative rendering.
-void ClusterRelative(const float world[16], const float origin[3], float out[16]) {
-    for (int i = 0; i < 16; ++i)
-        out[i] = world[i];
-    out[12] -= origin[0];
-    out[13] -= origin[1];
-    out[14] -= origin[2];
-}
-
-} // namespace
 
 HlodBakedScene BakeScene(std::span<const MemberInput> members,
                          std::span<const Mesh* const> memberGeometry,
@@ -31,9 +16,7 @@ HlodBakedScene BakeScene(std::span<const MemberInput> members,
                          BakeStats* outStats) {
     HlodBakedScene scene;
     scene.CellSize = config.CellSize;
-    scene.GridOrigin[0] = config.GridOrigin[0];
-    scene.GridOrigin[1] = config.GridOrigin[1];
-    scene.GridOrigin[2] = config.GridOrigin[2];
+    scene.GridOrigin = config.GridOrigin;
 
     const ClusterTable table = BuildClusters(members, config);
     std::vector<ClusterBenefit> benefits;
@@ -56,31 +39,22 @@ HlodBakedScene BakeScene(std::span<const MemberInput> members,
 
         BakedCluster baked;
         baked.Cell = cluster.Cell;
-        for (int c = 0; c < 3; ++c) {
-            baked.SphereCenter[c] = cluster.SphereCenter[c];
-            baked.BoundsMin[c] = cluster.BoundsMin[c];
-            baked.BoundsMax[c] = cluster.BoundsMax[c];
-        }
+        baked.AnchorSector = cluster.AnchorSector;
+        baked.SphereCenter = cluster.SphereCenter;
+        baked.BoundsMin = cluster.BoundsMin;
+        baked.BoundsMax = cluster.BoundsMax;
         baked.SphereRadius = cluster.SphereRadius;
         baked.RenderLayers = cluster.RenderLayers;
 
-        // Member records (cluster-relative transforms — the C3 key inputs) +
-        // the parallel merge inputs.
+        // Member records (frame transforms less the frame center — the C3 key
+        // inputs) + the parallel merge inputs, which bake the same transforms.
         std::vector<MergeMember> mergeMembers;
         mergeMembers.reserve(cluster.MemberIndices.size());
         baked.Members.reserve(cluster.MemberIndices.size());
         for (uint32 mi : cluster.MemberIndices) {
             const MemberInput& m = members[mi];
 
-            BakedMemberRef ref;
-            ref.StableId = m.StableId;
-            ref.MeshContentHash = m.MeshContentHash;
-            ref.MaterialGuid = m.MaterialGuid;
-            ref.MeshHandleKey = m.MeshHandleKey;
-            ClusterRelative(m.WorldMatrix, cluster.SphereCenter, ref.Transform);
-            ref.ChosenLod = m.ChosenLod;
-            ref.CastsShadow = m.CastsShadow ? 1u : 0u;
-            ref.RenderLayers = m.RenderLayers;
+            const BakedMemberRef ref = MakeBakedMemberRef(m, cluster.AnchorSector, cluster.SphereCenter);
             baked.Members.push_back(ref);
 
             const Mesh* geometry = mi < memberGeometry.size() ? memberGeometry[mi] : nullptr;
@@ -89,7 +63,7 @@ HlodBakedScene BakeScene(std::span<const MemberInput> members,
                 mm.Source = geometry;
                 mm.MaterialGuid = m.MaterialGuid;
                 mm.ChosenLod = m.ChosenLod;
-                ClusterRelative(m.WorldMatrix, cluster.SphereCenter, mm.Transform);
+                mm.Transform = ref.Transform;
                 mergeMembers.push_back(mm);
             }
         }
@@ -104,11 +78,11 @@ HlodBakedScene BakeScene(std::span<const MemberInput> members,
             continue;
         }
 
-        baked.ClusterSourceHash = ComputeClusterSourceHash(baked.Members);
+        baked.ClusterSourceHash = ComputeClusterSourceHash(baked.AnchorSector, baked.Members);
         // Order-dependent combine over the admitted clusters (deterministic cell
         // order from BuildClusters), robust against the XOR-cancellation two
         // equal cluster hashes would cause.
-        sceneSourceHash ^= baked.ClusterSourceHash + 0x9e3779b97f4a7c15ull +
+        sceneSourceHash ^= baked.ClusterSourceHash + Hashing::kGoldenRatio64 +
                            (sceneSourceHash << 6) + (sceneSourceHash >> 2);
 
         baked.Submeshes.reserve(merged.Submeshes.size());

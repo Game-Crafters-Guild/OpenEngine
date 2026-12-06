@@ -9,6 +9,8 @@
 #include "PageStreaming/PageLoader.h"
 #include "PageStreaming/PageResidency.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Transcendental.h"
+#include "Rendering/Sky/SkyPlanet.h"
 #include "Types/ParseNumber.h"
 #include "PageWedge.h"
 
@@ -25,9 +27,9 @@ namespace GameEngine::TerrainECS
 
 SurfacePageProfile DesktopSurfacePageProfile()
 {
-    // The landing eye 1.7 m over an Earth of 4,000 m relief amplitude (0.5 m texel, 15 streamed levels): the
-    // reach ends at the horizon over the floor sphere, from the eye and from the top of the relief.
-    constexpr float64 kRadius = 6371000.0;
+    // The landing eye 1.7 m over the sky's Earth with 4,000 m relief amplitude (0.5 m texel, 15 streamed
+    // levels): the reach ends at the horizon over the floor sphere, from the eye and from the top of the relief.
+    constexpr float64 kRadius = Rendering::SkyPlanet::kEarthRadiusMeters;
     constexpr float64 kReliefReach = 6000.0; ///< 4,000 m of amplitude reaches 1.5 x that either way
     constexpr float64 kEyeHeight = 1.7;
     constexpr float32 kTexel = 0.5f;
@@ -39,7 +41,7 @@ SurfacePageProfile DesktopSurfacePageProfile()
     const float64 top = kRadius + kReliefReach;
     const float64 floorSquared = floorRadius * floorRadius;
     const float64 horizon = std::sqrt(eye * eye - floorSquared) + std::sqrt(top * top - floorSquared);
-    const float32 halfFov = std::atan(kAspect * std::tan(0.5f * kVerticalFov));
+    const float32 halfFov = Math::Atan(kAspect * std::tan(0.5f * kVerticalFov));
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, kVerticalFov, kSurfacePageTargetPixels);
     constexpr uint32 kPlanarSlots = 2048u;
     return SurfacePageProfile{
@@ -179,7 +181,7 @@ void TerrainSurfacePages::ConfigurePlanet(uint32 terrain, PagedSurface& surface,
         surface.Stream = m_NextStream++;
     surface.Planet = true;
     surface.PlanetEntity = request.Planet;
-    surface.Label = request.Name.empty() ? std::format("planet {}", request.Planet) : std::string(request.Name);
+    surface.Label = request.Name.empty() ? "planet " + request.Planet.ToString() : std::string(request.Name);
     surface.Planes.clear();
     surface.PlaneMask = kPlanetSurfacePlaneMask;
     surface.ShownPlaneMask = kPlanetSurfacePlaneMask;
@@ -228,6 +230,11 @@ void TerrainSurfacePages::RequestPlanet(const PlanetSurfacePagedRequest& request
 {
     if (m_FramesInFlight == 0 || request.Rules == nullptr || !heights.Shape.Heights)
         return; // the field's cache is configured by the first Update
+    if (cameras.empty())
+    {
+        KeepLastRequest(heights.RenderTerrain);
+        return;
+    }
     SizeField(std::max(m_Profile.Slots, m_Profile.PlanetSlots));
     const bool inserted = !m_Surfaces.Contains(heights.RenderTerrain);
     PagedSurface& surface = m_Surfaces.GetOrInsert(heights.RenderTerrain);
@@ -246,6 +253,11 @@ void TerrainSurfacePages::Request(const SurfacePagedRequest& request, std::span<
 {
     if (m_FramesInFlight == 0 || request.Source == nullptr)
         return; // the field's cache is configured by the first Update
+    if (cameras.empty())
+    {
+        KeepLastRequest(request.Terrain);
+        return;
+    }
     const bool inserted = !m_Surfaces.Contains(request.Terrain);
     PagedSurface& surface = m_Surfaces.GetOrInsert(request.Terrain);
     surface.Generation = request.TerrainGeneration;
@@ -276,6 +288,13 @@ void TerrainSurfacePages::Request(const SurfacePagedRequest& request, std::span<
         return; // a parked camera: the last request stands
     m_Residency.Request(surface.Stream, m_Wants);
     surface.WantedPages = m_Wants;
+}
+
+void TerrainSurfacePages::KeepLastRequest(uint32 terrain)
+{
+    // The residency keeps the stream's last request while no new one comes.
+    if (PagedSurface* surface = m_Surfaces.Find(terrain))
+        surface->Requested = true;
 }
 
 std::span<const PageStreaming::PageWant> TerrainSurfacePages::WantedPages(uint32 terrain) const
@@ -407,7 +426,9 @@ void TerrainSurfacePages::PagedTerrains(std::vector<uint32>& out) const
 
 void TerrainSurfacePages::StreamCounts(std::vector<PageStreamCounts>& out) const
 {
-    const PageStreaming::PageCache& cache = m_Residency.FieldCache(kSurfacePageField);
+    const PageStreaming::PageCache* cache = m_Residency.FindFieldCache(kSurfacePageField);
+    if (cache == nullptr)
+        return; // the field is configured at the first Update
     for (const auto& [key, surface] : m_Surfaces)
     {
         PageStreamCounts& counts = out.emplace_back();
@@ -416,12 +437,12 @@ void TerrainSurfacePages::StreamCounts(std::vector<PageStreamCounts>& out) const
         counts.FitPasses = surface.Planet ? surface.Fit.Passes : 0u;
         counts.FullDetailPages = surface.Planet ? surface.Fit.FullDetailPages : 0u;
         counts.PagesProduced = m_Residency.PagesProduced(surface.Stream);
-        CountWantedPages(cache, surface.Stream, surface.WantedPages,
+        CountWantedPages(*cache, surface.Stream, surface.WantedPages,
                          static_cast<uint32>(surface.Table.Levels().size()), counts);
     }
 }
 
-PageSlotFit TerrainSurfacePages::PlanetFit(uint32 planet) const
+PageSlotFit TerrainSurfacePages::PlanetFit(ECS::EntityHandle planet) const
 {
     for (const auto& [key, surface] : m_Surfaces)
         if (surface.Planet && surface.PlanetEntity == planet)

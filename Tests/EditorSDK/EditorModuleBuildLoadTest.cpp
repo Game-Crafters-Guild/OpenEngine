@@ -17,68 +17,46 @@
 
 #include "Core/ApplicationPaths.h"
 #include "Editor/Entities/EditorComponentTraits.h"
+#include "Editor/Registries/AssetOpenerRegistry.h"
 #include "Editor/Registries/BuildExporterRegistry.h"
+#include "Editor/Registries/DebugRequestGateRegistry.h"
 #include "Editor/Registries/EditorMenuRegistry.h"
+#include "Editor/Registries/EditorModuleRegistries.h"
 #include "Editor/Registries/EditorPanelRegistry.h"
 #include "Editor/Registries/EditorPluginRegistry.h"
+#include "Editor/Registries/MarkupActionRegistry.h"
+#include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "InspectorRegistry.h"
+#include "Picking/EditorPickProviders.h"
 #include "UI/Controls/DockPanel.h"
 #include "UI/Controls/ScrollView.h"
+#include "EngineLogCapture.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "Engine/Build/BuildPipeline.h"
 
+#include "../ModuleBuildConfigFile.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace ns = GameEngine::NativeScripting;
+namespace tu = GameEngine::TestUtils;
 namespace ed = GameEngine::Editor;
 namespace fs = std::filesystem;
 
 namespace
 {
-
-std::vector<std::string> SplitList(const std::string& v, char sep)
-{
-    std::vector<std::string> out;
-    std::string cur;
-    std::istringstream in(v);
-    while (std::getline(in, cur, sep))
-        if (!cur.empty())
-            out.push_back(cur);
-    return out;
-}
-
-std::map<std::string, std::string> ReadConfigFile(const fs::path& path, std::string& err)
-{
-    std::map<std::string, std::string> kv;
-    std::ifstream in(path);
-    if (!in)
-    {
-        err = "cannot open config file " + path.string();
-        return kv;
-    }
-    std::string line;
-    while (std::getline(in, line))
-    {
-        if (line.empty())
-            continue;
-        const auto eq = line.find('=');
-        if (eq == std::string::npos)
-            continue;
-        kv[line.substr(0, eq)] = line.substr(eq + 1);
-    }
-    return kv;
-}
 
 // The fixture editor module: an IEditorPlugin whose inspector registration
 // must arrive via the late-registration replay, plus a traits registration at
@@ -149,22 +127,22 @@ FixtureRegistrar s_Registrar;
 } // namespace
 )cpp";
 
-std::map<std::string, std::string> LoadConfigOrFail()
+tu::ModuleBuildConfigValues LoadConfigOrFail()
 {
     const fs::path exeDir = GameEngine::ApplicationPaths::GetExecutableDirectory();
     std::string cfgErr;
-    auto kv = ReadConfigFile(exeDir / "editorsdk_config.txt", cfgErr);
+    auto kv = tu::ReadModuleBuildConfigFile(exeDir / "editorsdk_config.txt", cfgErr);
     EXPECT_TRUE(cfgErr.empty()) << cfgErr;
     for (const char* required :
-         {"cmake", "importlib", "editorimportlib", "config", "sdkentry", "workdir", "includes",
+         {"cmake", "importlib", "editorimportlib", "config", "sdkentry", "stampscript", "buildlock", "workdir", "includes",
           "editorincludes"})
-        EXPECT_TRUE(kv.count(required)) << "missing config key: " << required;
+        EXPECT_TRUE(kv.Contains(required)) << "missing config key: " << required;
     return kv;
 }
 
 // The Editor-kind module build shape — exactly what the editor's package
 // wiring produces: engine interface + EditorSDK import lib + editor headers.
-ns::NativeBuildConfig MakeEditorModuleConfig(const std::map<std::string, std::string>& kv,
+ns::NativeBuildConfig MakeEditorModuleConfig(const tu::ModuleBuildConfigValues& kv,
                                              const fs::path& root,
                                              const fs::path& sourceDir,
                                              const std::string& moduleName)
@@ -173,30 +151,38 @@ ns::NativeBuildConfig MakeEditorModuleConfig(const std::map<std::string, std::st
     config.SourceDir = sourceDir;
     config.BuildDir = root / "build";
     config.ActiveDir = root / "active";
-    config.CMakeExe = kv.at("cmake");
-    config.Config = kv.at("config");
-    config.EngineImportLib = kv.at("importlib");
-    config.EngineBinary = kv.at("enginebinary");
-    config.SdkEntrySource = kv.at("sdkentry");
+    config.CMakeExe = tu::ModuleBuildConfigValue(kv, "cmake");
+    config.Config = tu::ModuleBuildConfigValue(kv, "config");
+    config.EngineImportLib = tu::ModuleBuildConfigValue(kv, "importlib");
+    config.EngineBinary = tu::ModuleBuildConfigValue(kv, "enginebinary");
+    config.SdkEntrySource = tu::ModuleBuildConfigValue(kv, "sdkentry");
+    config.StampScript = tu::ModuleBuildConfigValue(kv, "stampscript");
+    config.BuildLockTool = tu::ModuleBuildConfigValue(kv, "buildlock");
     config.ModuleName = moduleName;
-    for (const auto& d : SplitList(kv.at("includes"), ';'))
+    for (const auto& d : tu::ModuleBuildConfigList(kv, "includes"))
         config.IncludeDirs.emplace_back(d);
-    if (kv.count("sdkinc"))
-        config.IncludeDirs.emplace_back(kv.at("sdkinc"));
-    for (const auto& d : SplitList(kv.count("defs") ? kv.at("defs") : "", ';'))
+    if (kv.Contains("sdkinc"))
+        config.IncludeDirs.emplace_back(tu::ModuleBuildConfigValue(kv, "sdkinc"));
+    for (const auto& d : tu::ModuleBuildConfigList(kv, "defs"))
         config.CompileDefinitions.push_back(d);
-    for (const auto& d : SplitList(kv.count("globaldefs") ? kv.at("globaldefs") : "", ';'))
+    for (const auto& d : tu::ModuleBuildConfigList(kv, "globaldefs"))
         config.CompileDefinitions.push_back(d);
-    config.EditorImportLib = kv.at("editorimportlib");
-    config.EditorBinary = kv.at("editorbinary");
-    for (const auto& d : SplitList(kv.at("editorincludes"), ';'))
+    for (const auto& option : tu::ModuleBuildConfigList(kv, "options"))
+        config.CompileOptions.push_back(option);
+    config.EditorImportLib = tu::ModuleBuildConfigValue(kv, "editorimportlib");
+    config.EditorBinary = tu::ModuleBuildConfigValue(kv, "editorbinary");
+    for (const auto& d : tu::ModuleBuildConfigList(kv, "editorincludes"))
         config.EditorIncludeDirs.emplace_back(d);
     return config;
 }
 
+// A failed ASSERT here returns from this helper only. Call it through
+// ASSERT_NO_FATAL_FAILURE, so that a failed load also ends the test.
 void RunAndExpectSuccess(ns::NativeScriptManager& manager, const ns::NativeBuildConfig& config,
                          ns::NativeBuildResult* outResult = nullptr)
 {
+    const GameEngine::EventSubscription editorPurge = manager.AddModuleRegistrationPurgeHandler(
+        &ed::EditorModuleRegistries::PurgeModuleRegistrations);
     const ns::NativeBuildResult result = manager.BuildAndLoad(config);
     if (outResult)
         *outResult = result;
@@ -227,7 +213,7 @@ TEST(EditorModuleBuildLoad, AiAssistantEditorModuleBuildsAndRegistersPanel)
     const fs::path sourceDir = exeDir / "TestData" / "Packages" / "ai-assistant" / "Editor";
     ASSERT_TRUE(fs::is_directory(sourceDir)) << sourceDir.string();
 
-    const fs::path root = fs::path(kv.at("workdir")) / "ai-assistant";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "ai-assistant";
     std::error_code ec;
     fs::remove_all(root, ec);
 
@@ -236,7 +222,7 @@ TEST(EditorModuleBuildLoad, AiAssistantEditorModuleBuildsAndRegistersPanel)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
-    RunAndExpectSuccess(manager, config);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     ed::EditorPanelDescriptor panel;
     ASSERT_TRUE(ed::EditorPanelRegistry::Get().TryGetPanel("AIAssistant", panel))
@@ -258,7 +244,7 @@ TEST(EditorModuleBuildLoad, AiAssistantEditorModuleBuildsAndRegistersPanel)
 TEST(EditorModuleBuildLoad, EditorKindModuleBuildsAgainstEditorSdkAndRegisters)
 {
     const auto kv = LoadConfigOrFail();
-    const fs::path root = fs::path(kv.at("workdir")) / "fixture";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "fixture";
     std::error_code ec;
     fs::remove_all(root, ec);
     const fs::path sourceDir = root / "EditorModule";
@@ -281,7 +267,7 @@ TEST(EditorModuleBuildLoad, EditorKindModuleBuildsAgainstEditorSdkAndRegisters)
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
     ns::NativeBuildResult buildResult;
-    RunAndExpectSuccess(manager, config, &buildResult);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config, &buildResult));
 
     EXPECT_EQ(buildResult.ModuleId, config.ModuleName);
     EXPECT_TRUE(buildResult.RegistrationsChanged)
@@ -331,6 +317,207 @@ TEST(EditorModuleBuildLoad, EditorKindModuleBuildsAgainstEditorSdkAndRegisters)
     manager.Shutdown();
 }
 
+namespace
+{
+void WriteHalfFile(const fs::path& file, const char* text)
+{
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+    std::ofstream(file, std::ios::trunc) << text;
+}
+
+// Requests a rebuild and ticks `manager` as the editor's frame loop does, until `results` (filled by
+// the build-completed callback) holds `completions` results or five minutes pass.
+void RebuildUntilCompleted(ns::NativeScriptManager& manager, const std::vector<ns::NativeBuildResult>& results,
+                           std::size_t completions)
+{
+    manager.RequestRebuild();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    while (results.size() < completions && std::chrono::steady_clock::now() < deadline)
+    {
+        manager.Tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+} // namespace
+
+namespace
+{
+// A package with a runtime half and an editor half that includes the runtime half's header, under
+// `<workdir>/<folder>`, configured as the package collector configures them.
+struct TwoHalfPackage
+{
+    fs::path Header;
+    fs::path EditorSource;
+    ns::NativeBuildConfig Runtime;
+    ns::NativeBuildConfig Editor;
+};
+
+TwoHalfPackage MakeTwoHalfPackage(const tu::ModuleBuildConfigValues& kv, const char* folder)
+{
+    // Short segment names: the object path of a source holds the absolute source path a second time.
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / folder;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path packageRoot = root / "sc";
+    const fs::path native = packageRoot / "Native";
+    TwoHalfPackage package;
+    package.Header = native / "Include" / "Sim" / "Queue.h";
+    package.EditorSource = packageRoot / "Editor";
+    WriteHalfFile(package.Header, "#pragma once\nnamespace sim { inline constexpr int kQueueDepth = 4; }\n");
+    WriteHalfFile(native / "Source" / "Queue.cpp",
+                  "#include \"Sim/Queue.h\"\nint GeSimQueueDepth() { return sim::kQueueDepth; }\n");
+    WriteHalfFile(package.EditorSource / "Tools.cpp",
+                  "#include \"Sim/Queue.h\"\nint GeSimToolsDepth() { return sim::kQueueDepth; }\n");
+
+    package.Runtime = MakeEditorModuleConfig(kv, packageRoot / "rb", native, "SimCore");
+    package.Runtime.EditorImportLib.clear();
+    package.Runtime.EditorBinary.clear();
+    package.Runtime.EditorIncludeDirs.clear();
+    package.Runtime.PackageRootDir = packageRoot;
+    package.Runtime.PublicIncludeDirs = {native / "Include"};
+    package.Editor = MakeEditorModuleConfig(kv, packageRoot / "eb", package.EditorSource, "SimCore.Editor");
+    package.Editor.PackageRootDir = packageRoot;
+    package.Editor.Dependencies = {
+        ns::NativeModuleDependency{"SimCore", "sim-core", native, packageRoot, {native / "Include", native}}};
+    return package;
+}
+
+// An edit of the runtime half's header (a new value) and a compile error in the editor half.
+void EditTheHeaderAndBreakTheEditorHalf(const TwoHalfPackage& package)
+{
+    WriteHalfFile(package.Header, "#pragma once\nnamespace sim { inline constexpr int kQueueDepth = 8; }\n");
+    WriteHalfFile(package.EditorSource / "Tools.cpp", "#include \"Sim/Queue.h\"\nint GeSimToolsDepth() { return ; }\n");
+}
+
+constexpr std::string_view kEditorHalfWarning =
+    "Native module 'SimCore.Editor' keeps its earlier build, which uses older headers of 'SimCore' (package "
+    "'sim-core'). Code of the earlier build can read the types that the modules share with the old layout. Fix the "
+    "errors of 'SimCore.Editor' before you enter Play mode.";
+
+// The captured log lines that hold kEditorHalfWarning, after the queued lines are written.
+std::ptrdiff_t CountEditorHalfWarnings(const std::vector<std::string>& lines)
+{
+    Logger::Log::Flush();
+    return std::count_if(lines.begin(), lines.end(),
+                         [](const std::string& line) { return line.find(kEditorHalfWarning) != std::string::npos; });
+}
+} // namespace
+
+// The editor half of a package builds in a batch after its runtime half. When a header of the runtime
+// half changes and the editor half then fails its build, the editor half keeps its earlier build,
+// built against the older header, beside the new runtime half; its output says so with the fix.
+TEST(EditorModuleBuildLoad, AnEditorHalfThatKeepsItsBuildAfterItsRuntimeHalfLoadedANewerOneWarns)
+{
+    const auto kv = LoadConfigOrFail();
+    const TwoHalfPackage package = MakeTwoHalfPackage(kv, "hv");
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(&pool));
+    manager.SetPackageModuleConfigs({package.Runtime, package.Editor});
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    RebuildUntilCompleted(manager, results, 2);
+    ASSERT_EQ(results.size(), 2u) << "the first two batches did not complete";
+    for (const ns::NativeBuildResult& result : results)
+        ASSERT_TRUE(result.Success()) << result.ModuleId << ": " << result.Error << "\n" << result.Output;
+
+    EditTheHeaderAndBreakTheEditorHalf(package);
+    RebuildUntilCompleted(manager, results, 4);
+    ASSERT_EQ(results.size(), 4u) << "the batches after the edit did not complete";
+    EXPECT_EQ(results[2].ModuleId, "SimCore");
+    EXPECT_TRUE(results[2].Success()) << results[2].Error;
+    EXPECT_EQ(results[3].ModuleId, "SimCore.Editor");
+    EXPECT_FALSE(results[3].Success());
+    EXPECT_NE(results[3].Output.find(kEditorHalfWarning), std::string::npos) << results[3].Output;
+    manager.Shutdown();
+}
+
+// In Play mode the runtime half's new build waits for the play exit, while the editor half's build
+// fails at once. The flush then loads the runtime half, and the Log warns once for the editor half,
+// which keeps its earlier build; a second flush, with nothing to load, does not warn again. A flush
+// while the editor half's build waits or runs leaves the warning to that build, and a flush that loads
+// only a module the editor half does not include does not warn it.
+TEST(EditorModuleBuildLoad, ThePlayExitFlushWarnsAnEditorHalfOnlyWhenItsOwnBuildIsDone)
+{
+    const auto kv = LoadConfigOrFail();
+    const TwoHalfPackage package = MakeTwoHalfPackage(kv, "hf");
+    JobSystem::WorkStealingThreadPool pool(2);
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(&pool));
+    manager.SetPackageModuleConfigs({package.Runtime, package.Editor});
+    std::vector<ns::NativeBuildResult> results;
+    manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
+    RebuildUntilCompleted(manager, results, 2);
+    ASSERT_EQ(results.size(), 2u) << "the first two batches did not complete";
+    for (const ns::NativeBuildResult& result : results)
+        ASSERT_TRUE(result.Success()) << result.ModuleId << ": " << result.Error << "\n" << result.Output;
+
+    std::vector<std::string> warnings;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+    manager.SetHotReloadDeferred(true);
+    EditTheHeaderAndBreakTheEditorHalf(package);
+    RebuildUntilCompleted(manager, results, 3);
+    ASSERT_EQ(results.size(), 3u) << "the editor half's build did not complete";
+    EXPECT_EQ(results[2].ModuleId, "SimCore.Editor");
+    EXPECT_FALSE(results[2].Success());
+    EXPECT_EQ(results[2].Output.find("keeps its earlier build"), std::string::npos)
+        << "the runtime half's new build is not loaded yet";
+
+    manager.SetHotReloadDeferred(false);
+    ASSERT_TRUE(manager.TriggerDeferredHotReloadIfPending());
+    ASSERT_EQ(results.size(), 4u);
+    EXPECT_EQ(results[3].ModuleId, "SimCore");
+    EXPECT_TRUE(results[3].Success()) << results[3].Error;
+    EXPECT_FALSE(manager.TriggerDeferredHotReloadIfPending()) << "nothing was left to flush";
+    EXPECT_EQ(CountEditorHalfWarnings(warnings), 1);
+
+    // Play exits while the editor half's build waits or runs: the flush does not warn it, because
+    // that build decides; when it fails, its own output warns, once.
+    manager.SetHotReloadDeferred(true);
+    WriteHalfFile(package.Header, "#pragma once\nnamespace sim { inline constexpr int kQueueDepth = 12; }\n");
+    manager.RequestRebuild();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    while (manager.AreShippedModuleBuildsPending() && std::chrono::steady_clock::now() < deadline)
+    {
+        manager.Tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_FALSE(manager.AreShippedModuleBuildsPending()) << "the runtime half's build did not complete";
+    manager.SetHotReloadDeferred(false);
+    ASSERT_TRUE(manager.TriggerDeferredHotReloadIfPending());
+    ASSERT_EQ(results.size(), 5u);
+    EXPECT_EQ(results[4].ModuleId, "SimCore");
+    EXPECT_EQ(CountEditorHalfWarnings(warnings), 1) << "the flush warned a module whose build is not done";
+    RebuildUntilCompleted(manager, results, 6);
+    ASSERT_EQ(results.size(), 6u) << "the editor half's build did not complete";
+    EXPECT_EQ(results[5].ModuleId, "SimCore.Editor");
+    EXPECT_NE(results[5].Output.find(kEditorHalfWarning), std::string::npos) << results[5].Output;
+    EXPECT_EQ(CountEditorHalfWarnings(warnings), 2);
+
+    // A package that the editor half does not include is enabled during play. Its stashed build loads
+    // at the flush; the editor half's own failed build warns, and the flush does not warn it again.
+    const fs::path otherSource = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "hf" / "oc" / "Native";
+    WriteHalfFile(otherSource / "Other.cpp", "int GeOtherDepth() { return 1; }\n");
+    ns::NativeBuildConfig other = MakeEditorModuleConfig(kv, otherSource.parent_path() / "b", otherSource, "OtherCore");
+    other.EditorImportLib.clear();
+    other.EditorBinary.clear();
+    other.EditorIncludeDirs.clear();
+    manager.SetPackageModuleConfigs({package.Runtime, package.Editor, other});
+    manager.SetHotReloadDeferred(true);
+    RebuildUntilCompleted(manager, results, 8);
+    ASSERT_EQ(results.size(), 8u) << "the cached runtime half and the editor half's build did not complete";
+    EXPECT_EQ(results[7].ModuleId, "SimCore.Editor");
+    EXPECT_EQ(CountEditorHalfWarnings(warnings), 3) << "the editor half's failed build warns";
+    manager.SetHotReloadDeferred(false);
+    ASSERT_TRUE(manager.TriggerDeferredHotReloadIfPending());
+    ASSERT_EQ(results.size(), 9u);
+    EXPECT_EQ(results[8].ModuleId, "OtherCore");
+    EXPECT_TRUE(results[8].Success()) << results[8].Error;
+    EXPECT_EQ(CountEditorHalfWarnings(warnings), 3) << "the flush warned a module that includes no module it loaded";
+    manager.Shutdown();
+}
+
 // The real customer: the eztree package's Editor-kind module — the migrated
 // EZTreeEditorPlugin — compiles and links against ONLY the Engine + EditorSDK
 // interfaces, loads through the standard pipeline, and registers the Tree
@@ -345,7 +532,7 @@ TEST(EditorModuleBuildLoad, EztreeEditorModuleBuildsAndRegistersRealPlugin)
     ASSERT_TRUE(fs::is_directory(pkgRoot / "Editor")) << (pkgRoot / "Editor").string();
     ASSERT_TRUE(fs::is_directory(pkgRoot / "Native"));
 
-    const fs::path root = fs::path(kv.at("workdir")) / "eztree";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "eztree";
     std::error_code ec;
     fs::remove_all(root, ec);
 
@@ -358,7 +545,7 @@ TEST(EditorModuleBuildLoad, EztreeEditorModuleBuildsAndRegistersRealPlugin)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
-    RunAndExpectSuccess(manager, config);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     EXPECT_TRUE(PluginRegisteredWithId("ezTree"))
         << "the migrated Tree Generator plugin must register from the package module";
@@ -423,7 +610,7 @@ TEST(EditorModuleBuildLoad, UnityImportEditorModuleBuildsAndRegistersMenuAndOver
     const fs::path pkgRoot = exeDir / "TestData" / "Packages" / "unity-import";
     ASSERT_TRUE(fs::is_directory(pkgRoot / "Editor")) << (pkgRoot / "Editor").string();
 
-    const fs::path root = fs::path(kv.at("workdir")) / "unity-import";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "unity-import";
     std::error_code ec;
     fs::remove_all(root, ec);
 
@@ -432,7 +619,7 @@ TEST(EditorModuleBuildLoad, UnityImportEditorModuleBuildsAndRegistersMenuAndOver
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
-    RunAndExpectSuccess(manager, config);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The Tools-menu item registered with a native-range command id.
     const auto menuItems = ed::EditorMenuRegistry::Get().Snapshot();
@@ -483,7 +670,7 @@ TEST(EditorModuleBuildLoad, GitVcsEditorModuleBuildsAndRegistersProvider)
     const fs::path pkgRoot = exeDir / "TestData" / "Packages" / "git-vcs";
     ASSERT_TRUE(fs::is_directory(pkgRoot / "Editor")) << (pkgRoot / "Editor").string();
 
-    const fs::path root = fs::path(kv.at("workdir")) / "gitvcs";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "gitvcs";
     std::error_code ec;
     fs::remove_all(root, ec);
 
@@ -496,7 +683,7 @@ TEST(EditorModuleBuildLoad, GitVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
-    RunAndExpectSuccess(manager, config);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     ASSERT_TRUE(ed::EditorVcsProviderRegistry::Get().TryGet("git", provider));
     EXPECT_EQ(provider.DisplayName, "Git");
@@ -572,7 +759,7 @@ TEST(EditorModuleBuildLoad, SvnVcsEditorModuleBuildsAndRegistersProvider)
     const fs::path pkgRoot = exeDir / "TestData" / "Packages" / "svn-vcs";
     ASSERT_TRUE(fs::is_directory(pkgRoot / "Editor")) << (pkgRoot / "Editor").string();
 
-    const fs::path root = fs::path(kv.at("workdir")) / "svnvcs";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "svnvcs";
     std::error_code ec;
     fs::remove_all(root, ec);
 
@@ -585,7 +772,7 @@ TEST(EditorModuleBuildLoad, SvnVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
-    RunAndExpectSuccess(manager, config);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The provider descriptor registered into the process-wide registry with
     // the legacy precedence slot intact (mixed workspaces: git > svn > ...).
@@ -646,7 +833,7 @@ TEST(EditorModuleBuildLoad, DiversionVcsEditorModuleBuildsAndRegistersProvider)
     const fs::path pkgRoot = exeDir / "TestData" / "Packages" / "diversion-vcs";
     ASSERT_TRUE(fs::is_directory(pkgRoot / "Editor")) << (pkgRoot / "Editor").string();
 
-    const fs::path root = fs::path(kv.at("workdir")) / "diversionvcs";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "diversionvcs";
     std::error_code ec;
     fs::remove_all(root, ec);
 
@@ -659,7 +846,7 @@ TEST(EditorModuleBuildLoad, DiversionVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
-    RunAndExpectSuccess(manager, config);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The provider descriptor registered into the process-wide registry with
     // the legacy precedence slot intact (git > svn > diversion > lore).
@@ -722,7 +909,7 @@ TEST(EditorModuleBuildLoad, LoreVcsEditorModuleBuildsAndRegistersProvider)
     const fs::path pkgRoot = exeDir / "TestData" / "Packages" / "lore-vcs";
     ASSERT_TRUE(fs::is_directory(pkgRoot / "Editor")) << (pkgRoot / "Editor").string();
 
-    const fs::path root = fs::path(kv.at("workdir")) / "lorevcs";
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "lorevcs";
     std::error_code ec;
     fs::remove_all(root, ec);
 
@@ -735,7 +922,7 @@ TEST(EditorModuleBuildLoad, LoreVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
-    RunAndExpectSuccess(manager, config);
+    ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The provider descriptor registered into the process-wide registry.
     ASSERT_TRUE(ed::EditorVcsProviderRegistry::Get().TryGet("lore", provider));
@@ -782,6 +969,303 @@ TEST(EditorModuleBuildLoad, LoreVcsEditorModuleBuildsAndRegistersProvider)
                                        c.StyleAssetPath == "Editor/UI/LoreVcsChrome.css";
                             }))
         << "the package module must contribute its chrome stylesheet";
+
+    manager.Shutdown();
+}
+
+namespace
+{
+constexpr const char* kRefusedEditorModuleSource = R"cpp(
+#include "Editor/Entities/EditorComponentTraits.h"
+#include "Editor/Registries/AssetOpenerRegistry.h"
+#include "Editor/Registries/BuildExporterRegistry.h"
+#include "Editor/Registries/DebugRequestGateRegistry.h"
+#include "Editor/Registries/EditorMenuRegistry.h"
+#include "Editor/Registries/EditorPanelRegistry.h"
+#include "Editor/Registries/EditorPluginRegistry.h"
+#include "Editor/Registries/MarkupActionRegistry.h"
+#include "Editor/Settings/EditorSettingsRegistry.h"
+#include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "InspectorRegistry.h"
+#include "Picking/EditorPickProviders.h"
+#include "UI/Controls/DockPanel.h"
+#include "VCSIntegration/IVCSIntegration.h"
+
+namespace
+{
+
+constexpr GameEngine::ECS::ComponentTypeId kRefusedTypeId = 0xEDF9;
+constexpr uint32_t kRefusedCommandId = 0xF0FE8566u;
+
+class RefusedEditorPlugin final : public GameEngine::Editor::IEditorPlugin
+{
+public:
+    const GameEngine::Plugins::PluginDescriptor& GetDescriptor() const override
+    {
+        static const GameEngine::Plugins::PluginDescriptor descriptor{
+            "editorSdkRefusedFixture", "Refused EditorSDK Fixture", "1.0.0", true};
+        return descriptor;
+    }
+
+    void RegisterInspectors() override
+    {
+        GameEngine::InspectorRegistry::Get().RegisterComponentInspectorByTypeId(
+            kRefusedTypeId, [](const GameEngine::InspectorContext&) {});
+    }
+
+    bool ContributesSelectionMask() const override { return true; }
+};
+
+class RefusedVcsIntegration final : public GameEngine::IVCSIntegration
+{
+public:
+    bool Initialize(const std::filesystem::path&, const std::filesystem::path&) override { return false; }
+    void Shutdown() override {}
+    bool IsAvailable() const override { return false; }
+    bool IsRepository() const override { return false; }
+    GameEngine::VCSFileStatus GetFileStatus(const std::filesystem::path&) override
+    {
+        return GameEngine::VCSFileStatus::Clean;
+    }
+    bool Add(const std::filesystem::path&) override { return false; }
+    bool Remove(const std::filesystem::path&) override { return false; }
+    bool Move(const std::filesystem::path&, const std::filesystem::path&) override { return false; }
+    bool Commit(const std::string&) override { return false; }
+    bool Update() override { return false; }
+    bool Revert(const std::filesystem::path&) override { return false; }
+    bool IsIgnored(const std::filesystem::path&) override { return false; }
+    void RefreshStatus(const std::filesystem::path&) override {}
+    std::filesystem::path GetRepositoryRoot() const override { return {}; }
+    std::string GetCurrentBranch() const override { return {}; }
+    std::vector<GameEngine::VCSLogEntry> GetLog(const std::filesystem::path&, int) override { return {}; }
+    std::filesystem::path GetExecutable() const override { return {}; }
+    void SetStatusChangedCallback(StatusChangedCallback) override {}
+};
+
+struct RefusedRegistrar
+{
+    GameEngine::ScopedSubscription MenuHandle;
+
+    RefusedRegistrar()
+    {
+        static RefusedEditorPlugin plugin;
+        GameEngine::Editor::EditorPluginRegistry::Get().RegisterPlugin(plugin);
+
+        GameEngine::Editor::EditorPanelDescriptor panel;
+        panel.PanelId = "RefusedFixturePanel";
+        panel.Title = "Refused Fixture";
+        panel.Factory = []() -> std::unique_ptr<GameEngine::UIElement> {
+            return std::make_unique<GameEngine::DockPanel>("Refused");
+        };
+        GameEngine::Editor::EditorPanelRegistry::Get().RegisterPanel(std::move(panel));
+        GameEngine::Editor::EditorPanelRegistry::Get().RegisterEditorStyleSheet(
+            {"refused-fixture", "Editor/UI/Refused.css"});
+        GameEngine::Editor::EditorPanelRegistry::Get().RegisterOverlay(
+            {"refusedFixture.overlay",
+             []() -> std::unique_ptr<GameEngine::UIElement> {
+                 return std::make_unique<GameEngine::DockPanel>("RefusedOverlay");
+             }});
+        GameEngine::Editor::EditorPanelRegistry::Get().RegisterPanelType(
+            {"RefusedFixturePanelType",
+             []() -> std::unique_ptr<GameEngine::UIElement> {
+                 return std::make_unique<GameEngine::DockPanel>("RefusedType");
+             }});
+
+        GameEngine::Editor::EditorComponentTraits traits;
+        traits.DisplayName = "Refused Fixture";
+        GameEngine::Editor::EditorComponentTraitsRegistry::Get().Register(kRefusedTypeId, std::move(traits));
+
+        GameEngine::Editor::Picking::EditorPickProvider pickProvider;
+        pickProvider.Resolve = [](GameEngine::ECS::World&, GameEngine::ECS::EntityHandle,
+                                  GameEngine::Editor::Picking::SyntheticMeshPick&) { return false; };
+        GameEngine::Editor::Picking::EditorPickProviderRegistry::Get().Register(
+            kRefusedTypeId, std::move(pickProvider));
+
+        MenuHandle = GameEngine::Editor::EditorMenuRegistry::Get().RegisterMenuItem(
+            {.Path = "Tools/Refused Fixture Item", .Action = [] {}});
+        GameEngine::Editor::EditorMenuRegistry::Get().RegisterDirectoryMenuItem(
+            {.Path = "Refused Fixture Folder Item",
+             .Action = [](const std::filesystem::path&) {
+                 return GameEngine::Editor::EditorDirectoryItemOutcome::NoFile();
+             }});
+        GameEngine::Editor::EditorMenuRegistry::Get().RegisterCommand(
+            {kRefusedCommandId, [](std::string*) { return true; }});
+
+        GameEngine::Editor::SettingsCategoryDescriptor settingsCategory;
+        settingsCategory.CategoryId = "refusedFixtureSettings";
+        settingsCategory.Title = "Refused Fixture";
+        GameEngine::Editor::EditorSettingsRegistry::Get().RegisterCategory(std::move(settingsCategory));
+
+        static RefusedVcsIntegration vcsIntegration;
+        GameEngine::Editor::EditorVcsProviderDescriptor vcsProvider;
+        vcsProvider.TypeId = "refused-fixture-vcs";
+        vcsProvider.DisplayName = "Refused VCS";
+        vcsProvider.Detect = [](const std::filesystem::path&) { return false; };
+        vcsProvider.Integration = []() -> GameEngine::IVCSIntegration& { return vcsIntegration; };
+        vcsProvider.Initialize = [](const std::filesystem::path&, std::function<void()>) { return false; };
+        GameEngine::Editor::EditorVcsProviderRegistry::Get().RegisterProvider(std::move(vcsProvider));
+
+        GameEngine::Editor::DebugRequestGate gate;
+        gate.GateId = "refusedFixture.gate";
+        gate.Before = [](const GameEngine::Editor::DebugRequestGateContext&) {
+            return GameEngine::Editor::DebugRequestVerdict{};
+        };
+        gate.ClaimedMethods = {"refused_fixture_method"};
+        GameEngine::Editor::DebugRequestGateRegistry::Get().Register(std::move(gate));
+
+        GameEngine::Editor::MarkupAction action;
+        action.Id = "refusedFixture.action";
+        action.Label = "Refused Action";
+        action.Action = [](const GameEngine::ECS::World&, GameEngine::ECS::EntityHandle) {};
+        GameEngine::Editor::MarkupActionRegistry::Get().Register(std::move(action));
+
+        GameEngine::Editor::BuildExporterDescriptor exporter;
+        exporter.ExporterId = "refusedFixture.exporter";
+        exporter.DisplayName = "Refused Export";
+        exporter.HandlesPlatform = [](std::string_view name) { return name == "refusedFixture.platform"; };
+        exporter.Run = [](const GameEngine::BuildSettings&, GameEngine::BuildPipeline&,
+                          const GameEngine::Editor::BuildExporterDescriptor::ProgressCallback&) { return false; };
+        GameEngine::Editor::BuildExporterRegistry::Get().Register(std::move(exporter));
+
+        GameEngine::Editor::AssetOpenerDescriptor opener;
+        opener.OpenerId = "refusedFixture.opener";
+        opener.HandlesExtension = [](std::string_view extension) { return extension == ".refusedfixture"; };
+        opener.Open = [](const std::filesystem::path&) { return true; };
+        GameEngine::Editor::AssetOpenerRegistry::Get().Register(std::move(opener));
+    }
+};
+
+RefusedRegistrar s_RefusedRegistrar;
+
+} // namespace
+)cpp";
+
+constexpr const char* kRefusedEntrySource = R"cpp(
+#include "NativeScripting/NativeScriptingABI.h"
+
+extern "C" {
+
+GE_USERAPI uint32_t GE_UserModule_AbiVersion_v1(void)
+{
+    return GE_USERMODULE_ABI_VERSION;
+}
+
+GE_USERAPI void GE_UserModule_ToolchainFingerprint_v1(GE_ToolchainFingerprint* out)
+{
+    GE_FillToolchainFingerprint(out);
+    out->CrtId ^= 1u;
+}
+
+GE_USERAPI int GE_UserModule_Register_v1(const GE_UserModuleHostApi*)
+{
+    return 0;
+}
+
+GE_USERAPI void GE_UserModule_Unregister_v1(const GE_UserModuleHostApi*)
+{
+}
+
+}
+)cpp";
+} // namespace
+
+TEST(EditorModuleBuildLoad, RefusedEditorModuleLeavesNoDanglingRegistrations)
+{
+    const auto kv = LoadConfigOrFail();
+    const fs::path root = fs::path(tu::ModuleBuildConfigValue(kv, "workdir")) / "refused-fixture";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path sourceDir = root / "EditorModule";
+    fs::create_directories(sourceDir, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    {
+        std::ofstream src(sourceDir / "RefusedEditorModule.cpp", std::ios::binary);
+        ASSERT_TRUE(src.is_open());
+        src << kRefusedEditorModuleSource;
+    }
+    const fs::path entryPath = root / "RefusedEntry.cpp";
+    {
+        std::ofstream entry(entryPath, std::ios::binary);
+        ASSERT_TRUE(entry.is_open());
+        entry << kRefusedEntrySource;
+    }
+
+    ns::NativeBuildConfig config = MakeEditorModuleConfig(kv, root, sourceDir, "RefusedFixture.Editor");
+    config.SdkEntrySource = entryPath;
+
+    // Real ordering: startup inspector pass already ran before project open.
+    ed::EditorPluginRegistry::Get().RegisterInspectors();
+    const std::size_t pluginsBefore = ed::EditorPluginRegistry::Get().GetPlugins().size();
+    const std::size_t pickProvidersBefore = ed::Picking::EditorPickProviderRegistry::Get().Snapshot().size();
+
+    ns::NativeScriptManager manager;
+    ASSERT_TRUE(manager.Initialize());
+    const GameEngine::EventSubscription editorPurge = manager.AddModuleRegistrationPurgeHandler(
+        &ed::EditorModuleRegistries::PurgeModuleRegistrations);
+
+    const ns::NativeBuildResult result = manager.BuildAndLoad(config);
+    ASSERT_TRUE(result.Compiled) << "refused fixture failed to compile: " << result.Error
+                                 << "\n--- build output tail ---\n"
+                                 << (result.Output.size() > 4000
+                                         ? result.Output.substr(result.Output.size() - 4000)
+                                         : result.Output);
+    EXPECT_FALSE(result.Loaded) << "mismatched CrtId must be refused by the handshake";
+    EXPECT_FALSE(result.Success());
+    EXPECT_EQ(manager.LoadedModuleImageCount(), 0u);
+
+    // Every editor registry entry from the refused image must be purged before unmap.
+    EXPECT_EQ(ed::EditorPluginRegistry::Get().GetPlugins().size(), pluginsBefore)
+        << "refused module plugin survived in EditorPluginRegistry";
+    ed::EditorPanelDescriptor panel;
+    EXPECT_FALSE(ed::EditorPanelRegistry::Get().TryGetPanel("RefusedFixturePanel", panel));
+    const auto sheets = ed::EditorPanelRegistry::Get().StyleSheetSnapshot();
+    EXPECT_FALSE(std::any_of(sheets.begin(), sheets.end(), [](const ed::EditorStyleSheetContribution& c) {
+        return c.AssetSourceAlias == "refused-fixture";
+    }));
+    const auto overlays = ed::EditorPanelRegistry::Get().OverlaySnapshot();
+    EXPECT_FALSE(std::any_of(overlays.begin(), overlays.end(), [](const ed::EditorOverlayDescriptor& o) {
+        return o.OverlayId == "refusedFixture.overlay";
+    }));
+    EXPECT_EQ(ed::EditorPanelRegistry::Get().CreatePanelOfType("RefusedFixturePanelType"), nullptr);
+
+    ed::EditorComponentTraits traits;
+    EXPECT_FALSE(ed::EditorComponentTraitsRegistry::Get().TryGet(0xEDF9, traits));
+    EXPECT_EQ(ed::Picking::EditorPickProviderRegistry::Get().Snapshot().size(), pickProvidersBefore);
+    EXPECT_EQ(GameEngine::InspectorRegistry::Get().TryGetComponentInspector(0xEDF9), nullptr);
+
+    const auto menuItems = ed::EditorMenuRegistry::Get().Snapshot();
+    EXPECT_FALSE(std::any_of(menuItems.begin(), menuItems.end(), [](const ed::EditorMenuItemSnapshot& item) {
+        return item.Path == "Tools/Refused Fixture Item";
+    }));
+    const auto folderItems = ed::EditorMenuRegistry::Get().DirectoryMenuSnapshot();
+    EXPECT_FALSE(
+        std::any_of(folderItems.begin(), folderItems.end(), [](const ed::EditorDirectoryMenuItemSnapshot& item) {
+            return item.Path == "Refused Fixture Folder Item";
+        }));
+    EXPECT_EQ(ed::EditorMenuRegistry::Get().InvokeCommand(0xF0FE8566u, nullptr), ed::EditorCommandResult::NotFound);
+
+    ed::SettingsCategoryDescriptor settingsCategory;
+    EXPECT_FALSE(ed::EditorSettingsRegistry::Get().TryGet("refusedFixtureSettings", settingsCategory));
+
+    ed::EditorVcsProviderDescriptor vcsProvider;
+    EXPECT_FALSE(ed::EditorVcsProviderRegistry::Get().TryGet("refused-fixture-vcs", vcsProvider));
+
+    EXPECT_FALSE(ed::DebugRequestGateRegistry::Get().IsClaimed("refused_fixture_method"));
+
+    const auto markupActions = ed::MarkupActionRegistry::Get().GetActions();
+    EXPECT_FALSE(std::any_of(markupActions.begin(), markupActions.end(), [](const ed::MarkupAction* action) {
+        return action && action->Id == "refusedFixture.action";
+    }));
+
+    ed::BuildExporterDescriptor exporter;
+    EXPECT_FALSE(ed::BuildExporterRegistry::Get().TryFindForPlatform("refusedFixture.platform", exporter));
+    EXPECT_FALSE(ed::AssetOpenerRegistry::Get().Open("sample.refusedfixture"));
+
+    // Only read through plugin vtables once the refused plugin is confirmed absent.
+    ASSERT_EQ(ed::EditorPluginRegistry::Get().GetPlugins().size(), pluginsBefore);
+    EXPECT_FALSE(PluginRegisteredWithId("editorSdkRefusedFixture"));
+    (void)ed::EditorPluginRegistry::Get().GetEnabledPlugins();
+    EXPECT_EQ(ed::EditorPluginRegistry::Get().HierarchyCommandForKey(0, 0), 0u);
 
     manager.Shutdown();
 }

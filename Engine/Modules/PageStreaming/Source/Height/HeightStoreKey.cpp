@@ -2,10 +2,10 @@
 
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "FileSystem/FileSystem.h"
 #include "NonInheritedFile.h"
-#include "FileWatcher/FileIdentity.h"
+#include "FileSystem/FileIdentity.h"
 #include "Types/Fnv1a.h"
 
 #include <cstdio>
@@ -113,7 +113,7 @@ bool WriteHeightSourceMemo(const std::filesystem::path& directory, const GUID& a
     std::filesystem::create_directories(directory, ec);
     const std::filesystem::path target = MemoFile(directory, asset);
     const std::filesystem::path temp = FileSystem::MakeTemporarySiblingPath(target);
-    std::FILE* out = OpenNonInheritedFile(temp, NonInheritedFileMode::CreateWrite);
+    std::FILE* out = OpenNonInheritedFile(temp, NonInheritedFileMode::CreateWrite, ec);
     if (!out)
         return false;
     const uint32 version = kPageStoreFormatVersion;

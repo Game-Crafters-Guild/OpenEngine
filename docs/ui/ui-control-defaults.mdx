@@ -5,7 +5,7 @@ sidebar:
   order: 3
 ---
 
-A game UI document ships only its own stylesheet. So that a `<slider>`, `<toggle>`, or `<checkbox>` you have not styled is still visible and usable, the UI module has a **default stylesheet** that every UI manager loads under your sheets, the way a browser's built-in sheet sits under every page. It gives each control the parts that would otherwise draw nothing: a slider's track and thumb, a toggle's knob, a checkbox's box, a scrollbar's thumb, and a progress bar's track and fill. It also defines the `hidden` class, which controls put on parts they are not showing.
+A game UI document ships only its own stylesheet. So that a `<slider>`, `<toggle>`, or `<checkbox>` you have not styled is still visible and usable, the UI module has a **default stylesheet** that every UI manager loads under your sheets, the way a browser's built-in sheet sits under every page. It gives each control the parts that would otherwise draw nothing: a slider's track and thumb, a toggle's knob, a checkbox's box, a scrollbar's thumb, a progress bar's track and fill, a tree view's drop line and the rows a drag moves, and the plates that a drag shows under the pointer. It also defines the `hidden` class, which controls put on parts they are not showing.
 
 The sheet is compiled into the engine, so every game and every exported build has it with nothing to copy. It is engine code: an edit to `Engine/Modules/UI/Assets/defaults.css` takes a rebuild, and it is not hot-reloaded.
 
@@ -41,6 +41,11 @@ Every color in the default sheet is a custom property set on `:root`. Set the pr
 | `--ui_color_progress_track` | `var(--slider-track)` | A progress bar's track (`.progress-bar`) |
 | `--ui_color_progress_fill` | `var(--slider-track-fill)` | A progress bar's fill (`.progress-bar-fill`) |
 | `--ui_progress_radius` | `999px` | The corner radius of a progress bar's track and fill. The default makes round ends at any height |
+| `--ui_color_accent_blue_hover` | `#4C9AFF` | A tree view's drop line (`.tree-drop-indicator`) |
+| `--ui_color_error_text` | `#FF6B6B` | The drop line of a refused drop (`.tree-drop-indicator-refused`) and the edge of a refused drop's reason (`.dnd-tooltip`) |
+| `--ui_color_drag_plate` | `var(--ui_color_tooltip)` | The plates of a drag: the ghost that names what moves (`.dnd-ghost`) and a refused drop's reason (`.dnd-tooltip`) |
+| `--ui_color_drag_plate_border` | `var(--ui_color_tooltip_border)` | The edge of the drag's ghost |
+| `--ui_color_bg_selected` | `#333333` | The plate of the rows a tree drag moves (`.tree-item-moving`) |
 
 ```css title="Recolor every slider, or one"
 :root {
@@ -64,6 +69,12 @@ The track properties take any color `background-color` takes: hex, a color name,
 ### The thumb, knob and box
 
 These are child elements with ordinary classes, so any property can be restyled on them, sizes included: `.slider-thumb` (8×8 px by default), `.toggle-knob` (12×12 px), `.checkbox-box` (16×16 px), and `.scrollbar-thumb`. A checked toggle moves its knob to the end with `.toggle:checked { justify-content: flex-end; }`. A rule of yours on the toggle's `justify-content` replaces that.
+
+### Tree view drag feedback
+
+While a drag moves rows of a `TreeView`, the rows it moves (each with the rows under it) carry `.tree-item-moving`, which draws them at 45% opacity on a faint row plate, so they do not look like disabled rows. The row that a drop lands on is not dimmed. A drop between two rows shows a 2 px line (`.tree-drop-indicator`). The line starts under the icons of the rows at the depth where the item lands and ends at the right edge of the rows. The top quarter of a row is the gap before it and the bottom quarter the gap after it. The bottom quarter of an open row that shows children is the gap before its first child, so the line stays at the pointer. A tree whose rows are in a fixed order, such as one sorted by name, calls `SetDropsBetweenRows(false)`: the whole row then takes the drop, no line is drawn, and the space under the rows is empty space, not the last row. A refused drop adds `.tree-drop-indicator-refused`. The ghost of the drag and the reason of a refused drop sit under and right of the pointer on the plates `.dnd-ghost` and `.dnd-tooltip`. Restyle any of these classes in your sheet, or recolor them through the properties above.
+
+A drag held in the 28 px band at the top or bottom edge of a tree, list or grid view scrolls the view toward that edge after 0.35 s. The scroll starts slowly and reaches its full speed 0.3 s later, so you can still drop on a row at the edge. The full speed grows from 240 px per second at the inner side of the band to 600 px per second at the edge.
 
 ### The progress bar
 
@@ -122,11 +133,13 @@ Every text control (a `<textinput>`, a `<textarea>`, and the controls built on t
 }
 ```
 
-A control draws the color at 40% of its alpha while it has the focus, so the text stays legible over it. A text area keeps its selection after it loses the focus and draws it at 27%. A single-line field hides its selection until it has the focus again. An `rgba()` color is scaled the same way. Without a stylesheet the selection is `#3A8FFF`. The editor theme sets it to its accent.
+A control draws the color at 40% of its alpha while it has the focus, so the text stays legible over it. A text area and Markdown text keep their selection after they lose the focus and draw it at 27%. A single-line field hides its selection until it has the focus again. An `rgba()` color is scaled the same way. Without a stylesheet the selection is `#3A8FFF`. The editor theme sets it to its accent.
 
 ## Markdown text
 
 A `<MarkdownText>` element shows read-only text written in Markdown, the way a chat reply or a patch note is written: paragraphs, headings, bold and italic, inline code, code blocks, bulleted and numbered lists (nested one level), quotes, rules, tables, and links. A web link (`http` or `https`) opens in the player's browser when clicked. A link to any other address shows as its text. Markdown it does not know, and a delimiter that never closes (`**bold` without its end), shows as the characters written.
+
+The player can select the text: a press and a drag highlight it across blocks in the [selection color](#selected-text), Ctrl+C (Cmd+C on macOS) copies it as plain text without the Markdown marks, Ctrl+A (Cmd+A on macOS) selects the whole element, and Esc clears the selection. A click on a link with no drag still opens the link. A click gives the element the focus, so the keys reach it, but Tab never stops on it. A selection stays when more text arrives at the end. A new selection clears the selection of every other Markdown text in the window; a text field keeps its own. Text inside a button leaves the press to the button, so the button keeps its click. The pointer shows the text cursor over the words and the code, and the hand over a link.
 
 The element takes its font, size, line height, and color from your stylesheet like any text, and every block inherits them. The default sheet adds only what Markdown changes: bold and italic faces, the monospace face for code (`--ui_font_mono` when your theme defines it, else the system's monospace font), heading sizes (130% and 115% for the first two levels), the list indent, and the code tint. A code block keeps its lines and scrolls sideways. A vertical wheel over it scrolls the page around it.
 

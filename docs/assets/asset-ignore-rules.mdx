@@ -44,4 +44,10 @@ ThirdParty/Tests/**
 Scratch/
 ```
 
-The registry reads `.assetignore` when the project opens. Reopen the project after you change the file.
+The registry reads `.assetignore` when the project opens, and again when the file is created, changed or deleted while the project is open. Assets that the new rules ignore leave the registry, and files that the old rules ignored and the new rules do not are registered. A file that is not registered for another reason waits for its own change event. One log line says how many assets left and how many came in. Listeners get an asset-destroyed event for each asset that left and an asset-created event for each asset that came in, as for a file that is deleted or created. An asset that is loaded when it leaves stays loaded and usable until it is unloaded or the project is reopened, as for a deleted file.
+
+Save the file as UTF-8 text. A UTF-8 byte order mark is allowed. If the file exists but cannot be read, or it is UTF-16 text, a warning names the file and says how to fix it. When the project opens, only the built-in rules apply. When the file changes while the project is open, the current rules stay. A line that gives no rule, such as `/` alone, or a line that is not UTF-8 text, is skipped with a warning that names its line number. The rules return to the built-in rules while the project is open only when the file is deleted or renamed. A save that leaves the file missing for a moment does not change the rules.
+
+The `.assetignore` at the project's asset root applies to the project's assets. A change to it while the project is open applies to the project's asset root only. A file at the root of another asset source (a mounted folder or a package) is read when that source mounts, and only to remove ignored records from that source's database. A scan of another source does not use that source's file. The scan uses the project's rules or the built-in ones. A change to that file while the project is open does not change the registry.
+
+The C++ script build reads each rule as the registry reads it. A line that is not UTF-8 text, such as a line that holds a null character, is skipped with the same warning. The other rules of the file apply to the C++ script build.

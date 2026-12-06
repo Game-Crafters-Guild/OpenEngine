@@ -12,6 +12,7 @@
 #  include <windows.h>
 #elif defined(__APPLE__)
 #  include <pthread.h>
+#  include <pthread/qos.h>
 #elif defined(__linux__)
 #  include <pthread.h>
 #  include <sched.h>
@@ -56,6 +57,29 @@ inline void SetCurrentThreadName([[maybe_unused]] const char* name)
         truncated[15] = '\0';
         pthread_setname_np(pthread_self(), truncated);
     }
+#endif
+}
+
+// The calling thread's scheduling class: a larger value runs sooner, and 0 means "no class; do not change
+// this thread". macOS: the quality-of-service class, read from thread-local data (no system call).
+// Other platforms: always 0. A platform that adds classes maps its "normal" to a value above 0.
+inline int GetCurrentThreadSchedulingClass()
+{
+#if defined(__APPLE__)
+    return static_cast<int>(qos_class_self());
+#else
+    return 0;
+#endif
+}
+
+// Gives the calling thread a scheduling class that GetCurrentThreadSchedulingClass returned (one system
+// call on macOS). Returns false when the system refuses it, and always on other platforms.
+inline bool SetCurrentThreadSchedulingClass([[maybe_unused]] int schedulingClass)
+{
+#if defined(__APPLE__)
+    return pthread_set_qos_class_self_np(static_cast<qos_class_t>(schedulingClass), 0) == 0;
+#else
+    return false;
 #endif
 }
 

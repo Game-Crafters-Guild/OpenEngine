@@ -8,7 +8,14 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const uint GE_GPU_QUERY_POINTS = 256u;
 const uint GE_FFT_CASCADES = 16u;
+// Meters along each axis of one world sector (kWorldSectorSize).
+const float GE_SECTOR_SIZE = 1024.0;
+// The period of the FFT pattern: the largest cascade tile.
+const float GE_FFT_PATTERN_PERIOD = 0.5 * float(1u << (GE_FFT_CASCADES - 1u));
 
+// Each point is X and Z relative to the origin of its own sector, then that sector minus the request's reference
+// sector, in sectors. The pattern offset is the reference sector's origin modulo the pattern period. The combined
+// layout is in the reference sector's frame.
 layout(std140, set = 0, binding = 0) uniform OceanGPUQueryParams
 {
     uint uPointCount;
@@ -19,10 +26,10 @@ layout(std140, set = 0, binding = 0) uniform OceanGPUQueryParams
     float uWeight;
     float uMaxHorizontal;
     float uMaxVertical;
-    float uWaveOriginOffsetX;
-    float uWaveOriginOffsetZ;
+    float uPatternOffsetX;
+    float uPatternOffsetZ;
     float uNormalStep;
-    float _uPad1;
+    float uMinimumSpatialLength;
     vec4 uCombinedOriginScale[GE_OCEAN_LOD_CASCADES];
     uvec4 uCombinedMeta;
     vec4 uPoints[GE_GPU_QUERY_POINTS];
@@ -42,9 +49,10 @@ layout(std430, set = 0, binding = 3) GE_STORAGE_WRITEONLY buffer QueryResults
     QueryResult uResults[];
 };
 
-vec3 SampleRaw(vec2 worldXZ, float minimumSpatialLength)
+// localXZ: relative to the origin of the point's own sector. patternOffset: that origin modulo the pattern period,
+// exact in 32 bits. The offset is added last, so in sector 0 the coordinate is the 32-bit world coordinate.
+vec3 SampleRaw(vec2 localXZ, vec2 patternOffset, float minimumSpatialLength)
 {
-    vec2 phaseXZ = worldXZ + vec2(uWaveOriginOffsetX, uWaveOriginOffsetZ);
     vec3 displacement = vec3(0.0);
     uint count = min(uFFTCascadeCount, GE_FFT_CASCADES);
     for (uint cascade = 0u; cascade < count; ++cascade)
@@ -53,12 +61,14 @@ vec3 SampleRaw(vec2 worldXZ, float minimumSpatialLength)
         float wavelength = worldSize / 8.0;
         if (minimumSpatialLength > 0.0 && wavelength < minimumSpatialLength)
             continue;
-        displacement += textureLod(uFFT, vec3(phaseXZ / worldSize, float(cascade)), 0.0).xyz;
+        vec2 uv = localXZ / worldSize + fract(patternOffset / worldSize);
+        displacement += textureLod(uFFT, vec3(uv, float(cascade)), 0.0).xyz;
     }
     return displacement;
 }
 
-vec3 SampleCombined(vec2 worldXZ, float minimumSpatialLength, out bool covered)
+// referenceXZ: relative to the origin of the request's reference sector, the frame of the combined layout.
+vec3 SampleCombined(vec2 referenceXZ, float minimumSpatialLength, out bool covered)
 {
     covered = false;
     uint count = min(uCombinedMeta.x, uint(GE_OCEAN_LOD_CASCADES));
@@ -70,7 +80,7 @@ vec3 SampleCombined(vec2 worldXZ, float minimumSpatialLength, out bool covered)
         if (minimumSpatialLength > 0.0 && layer.z * 2.0 < minimumSpatialLength)
             continue;
         float resolution = float(textureSize(uCombined, 0).x);
-        vec2 uv = OceanCascadeUV(worldXZ, layer.xy, layer.z, resolution);
+        vec2 uv = OceanCascadeUV(referenceXZ, layer.xy, layer.z, resolution);
         if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))))
         {
             covered = true;
@@ -80,12 +90,12 @@ vec3 SampleCombined(vec2 worldXZ, float minimumSpatialLength, out bool covered)
     return vec3(0.0);
 }
 
-vec3 SampleDisplacement(vec2 worldXZ, float minimumSpatialLength)
+vec3 SampleDisplacement(vec2 localXZ, vec2 sectorDelta, vec2 patternOffset, float minimumSpatialLength)
 {
     bool covered = false;
-    vec3 displacement = SampleCombined(worldXZ, minimumSpatialLength, covered);
+    vec3 displacement = SampleCombined(localXZ + sectorDelta * GE_SECTOR_SIZE, minimumSpatialLength, covered);
     if (!covered)
-        displacement = SampleRaw(worldXZ, minimumSpatialLength);
+        displacement = SampleRaw(localXZ, patternOffset, minimumSpatialLength);
     displacement *= uWeight;
     displacement.xz = clamp(displacement.xz, vec2(-uMaxHorizontal), vec2(uMaxHorizontal));
     displacement.y = clamp(displacement.y, -uMaxVertical, uMaxVertical);
@@ -98,7 +108,11 @@ void main()
     if (index >= uPointCount)
         return;
     vec2 queryXZ = uPoints[index].xy;
-    float minimumSpatialLength = max(uPoints[index].z, 0.0);
+    vec2 sectorDelta = uPoints[index].zw;
+    // The point's own pattern offset. Exact while the reference offset is whole sectors (no wave origin offset).
+    vec2 patternOffset = mod(vec2(uPatternOffsetX, uPatternOffsetZ) + sectorDelta * GE_SECTOR_SIZE,
+                             vec2(GE_FFT_PATTERN_PERIOD));
+    float minimumSpatialLength = max(uMinimumSpatialLength, 0.0);
 
     // Fixed-point horizontal inversion maps the undisplaced query coordinate to
     // the source coordinate whose displaced XZ lands at the requested point.
@@ -106,18 +120,23 @@ void main()
     vec3 displacement = vec3(0.0);
     for (uint iteration = 0u; iteration < 4u; ++iteration)
     {
-        displacement = SampleDisplacement(sourceXZ, minimumSpatialLength);
+        displacement = SampleDisplacement(sourceXZ, sectorDelta, patternOffset, minimumSpatialLength);
         sourceXZ = queryXZ - displacement.xz;
     }
-    displacement = SampleDisplacement(sourceXZ, minimumSpatialLength);
+    displacement = SampleDisplacement(sourceXZ, sectorDelta, patternOffset, minimumSpatialLength);
 
-    float e = max(uNormalStep, 0.05);
-    float hL = SampleDisplacement(sourceXZ - vec2(e, 0.0), minimumSpatialLength).y;
-    float hR = SampleDisplacement(sourceXZ + vec2(e, 0.0), minimumSpatialLength).y;
-    float hD = SampleDisplacement(sourceXZ - vec2(0.0, e), minimumSpatialLength).y;
-    float hU = SampleDisplacement(sourceXZ + vec2(0.0, e), minimumSpatialLength).y;
-    vec3 normal = normalize(vec3(hL - hR, 2.0 * e, hD - hU));
+    float normalStep = max(uNormalStep, 0.05);
+    float heightLeft =
+        SampleDisplacement(sourceXZ - vec2(normalStep, 0.0), sectorDelta, patternOffset, minimumSpatialLength).y;
+    float heightRight =
+        SampleDisplacement(sourceXZ + vec2(normalStep, 0.0), sectorDelta, patternOffset, minimumSpatialLength).y;
+    float heightDown =
+        SampleDisplacement(sourceXZ - vec2(0.0, normalStep), sectorDelta, patternOffset, minimumSpatialLength).y;
+    float heightUp =
+        SampleDisplacement(sourceXZ + vec2(0.0, normalStep), sectorDelta, patternOffset, minimumSpatialLength).y;
+    vec3 normal = normalize(vec3(heightLeft - heightRight, 2.0 * normalStep, heightDown - heightUp));
 
+    // Position.xz is the query point relative to its own sector; the CPU adds the sector origin in double.
     uResults[index].Position = vec4(queryXZ.x, uSeaLevel + displacement.y, queryXZ.y, 1.0);
     uResults[index].Normal = vec4(normal, 0.0);
     uResults[index].Displacement = vec4(displacement, 0.0);

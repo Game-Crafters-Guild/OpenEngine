@@ -3,6 +3,7 @@
 #include "Components/AssetRef.h"
 #include "ECS/Entity.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Types/StringId.h"
 #include "Types/Types.h"
 
@@ -22,7 +23,6 @@ enum class ParticleEmitterDimension : uint32
 };
 
 /// One child emitter slot of a ParticleEmitter3D.
-// @ge-no-add  A slot nested in ParticleEmitter3D, not a component of its own.
 struct ParticleSubEmitter
 {
     // @ge-tooltip The emitter a spawn rule naming this slot spawns its particles in
@@ -100,14 +100,15 @@ struct ParticleWorldSettings
     uint32 MaxParticles = 65536u;
 };
 
-// @ge-no-add  Per-collision event record stored in ParticleCollisionEventsBuffer, not a standalone component.
+// Per-collision event record stored in ParticleCollisionEventsBuffer.
 // [DoNotSerialize] — per-frame collision record written fresh each frame during simulation; never authored.
 struct ParticleCollisionEvent
 {
     ECS::EntityHandle Emitter{};
     uint32 ParticleId = 0u;
     bool KilledParticle = false;
-    Mathematics::Vector3 Position = {0.0f, 0.0f, 0.0f};
+    /// The exact world position of the contact.
+    Mathematics::WorldPosition Position{};
     Mathematics::Vector3 Normal = {0.0f, 1.0f, 0.0f};
     Mathematics::Vector3 Velocity = {0.0f, 0.0f, 0.0f};
     float32 Speed = 0.0f;

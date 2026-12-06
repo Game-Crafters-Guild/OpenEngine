@@ -2,10 +2,11 @@
 
 #include "ApiJsonEmitter.h"
 
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <cstdint>
 #include <cstdio>
-#include <map>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -31,17 +32,17 @@ std::string Namespace(const std::string& cppName)
     return end == std::string::npos ? std::string() : cppName.substr(0, end);
 }
 
-std::set<std::string> Headers(const ApiModule& module)
+FlatSet<std::string> Headers(const ApiModule& module)
 {
-    std::set<std::string> headers;
+    FlatSet<std::string> headers;
     for (const ApiFunction& function : module.Functions)
-        headers.insert(function.Source.Header);
+        headers.Insert(function.Source.Header);
     for (const ApiRecord& record : module.Records)
-        headers.insert(record.Source.Header);
+        headers.Insert(record.Source.Header);
     for (const ApiEnum& e : module.Enums)
-        headers.insert(e.Source.Header);
+        headers.Insert(e.Source.Header);
     for (const ApiEvent& event : module.Events)
-        headers.insert(event.Source.Header);
+        headers.Insert(event.Source.Header);
     return headers;
 }
 
@@ -190,7 +191,7 @@ std::string Argument(const ApiParam& param, const BindingRules::Index& index)
     if (param.Type.Kind == ApiKind::Bool)
         return param.Name + " != 0";
     if (param.Type.Kind == ApiKind::Entity)
-        return "::GameEngine::ECS::EntityHandle(" + param.Name + ")";
+        return "::GameEngine::ECS::EntityHandle::FromBits(" + param.Name + ")";
     if (param.Type.Kind == ApiKind::RenderLayerMask)
         return "::GameEngine::Rendering::RenderLayerMask{" + param.Name + "}";
     if (param.Type.Kind == ApiKind::String)
@@ -277,11 +278,11 @@ void EmitThunk(std::string& out, const ApiModule& module, const ApiFunction& fun
         out += "    if (outResult == nullptr)\n        return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, \"outResult\");\n";
     for (const ApiParam& param : function.Params)
         if (param.Out && !BindingRules::IsSpanOut(param))
-            out += "    *" + param.Name + " = " + BindingRules::NativeOutDefault(param.Type) + ";\n";
+            out += "    *" + param.Name + " = {};\n";
     if (textResult)
         out += "    *" + BindingRules::TextLength("outResult") + " = 0;\n";
     else if (HasResult(function))
-        out += "    *outResult = " + BindingRules::NativeOutDefault(function.Returns) + ";\n";
+        out += "    *outResult = {};\n";
     out += "    try\n    {\n";
     EmitEngineEntry(out, function.Thread);
     std::string arguments;
@@ -319,7 +320,7 @@ void EmitThunk(std::string& out, const ApiModule& module, const ApiFunction& fun
 
 std::string SubscribeParameters(const ApiEvent& event, const BindingRules::Index& index, bool names)
 {
-    return "std::uint32_t" + std::string(names ? " scope" : "") + ", " + BindingRules::NativeCallbackType(event, index) +
+    return "GE_ECS_Entity" + std::string(names ? " scope" : "") + ", " + BindingRules::NativeCallbackType(event, index) +
            (names ? " callback" : "") + ", std::uint64_t*" + (names ? " outResult" : "");
 }
 
@@ -338,10 +339,10 @@ void EmitEventThunks(std::string& out, const ApiModule& module, const ApiEvent& 
     out += "    if (callback == nullptr || callback->Invoke == nullptr)\n        return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, \"callback\");\n";
     out += "    if (outResult == nullptr)\n        return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, \"outResult\");\n";
     out += "    *outResult = 0;\n";
-    out += "    if (!::GameEngine::ECS::EntityHandle(scope).IsValid())\n        return ::GameEngine::ScriptingAbi::RefuseNoEntity(kFunction, \"scope\");\n";
+    out += "    if (!::GameEngine::ECS::EntityHandle::FromBits(scope).IsValid())\n        return ::GameEngine::ScriptingAbi::RefuseNoEntity(kFunction, \"scope\");\n";
     out += "    try\n    {\n";
     EmitEngineEntry(out, ApiThread::Main);
-    out += "        *outResult = ::" + event.SubscribeCpp + "(::GameEngine::ECS::EntityHandle(scope), *callback);\n";
+    out += "        *outResult = ::" + event.SubscribeCpp + "(::GameEngine::ECS::EntityHandle::FromBits(scope), *callback);\n";
     out += "        return GE_Result_Ok;\n    }\n";
     EmitCatch(out);
     out += "}\n\n";
@@ -425,26 +426,26 @@ std::string EmitSource(const ApiModule& module, const BindingRules::Index& index
     out += "#if defined(__EMSCRIPTEN__)\n#include <emscripten/emscripten.h>\n#endif\n\n";
     EmitLayoutAsserts(out, module, index);
 
-    std::map<std::string, std::vector<const ApiFunction*>> functionsByNamespace;
+    FlatMap<std::string, std::vector<const ApiFunction*>> functionsByNamespace;
     for (const ApiFunction& function : module.Functions)
-        functionsByNamespace[Namespace(function.CppName)].push_back(&function);
-    std::map<std::string, std::vector<const ApiEvent*>> eventsByNamespace;
+        functionsByNamespace.GetOrInsert(Namespace(function.CppName)).push_back(&function);
+    FlatMap<std::string, std::vector<const ApiEvent*>> eventsByNamespace;
     for (const ApiEvent& event : module.Events)
-        eventsByNamespace[Namespace(event.SubscribeCpp)].push_back(&event);
-    std::set<std::string> namespaces;
+        eventsByNamespace.GetOrInsert(Namespace(event.SubscribeCpp)).push_back(&event);
+    FlatSet<std::string> namespaces;
     for (const auto& [ns, functions] : functionsByNamespace)
-        namespaces.insert(ns);
+        namespaces.Insert(ns);
     for (const auto& [ns, events] : eventsByNamespace)
-        namespaces.insert(ns);
+        namespaces.Insert(ns);
     for (const std::string& ns : namespaces)
     {
         out += "\nnamespace " + ns + "\n{\nnamespace\n{\n";
-        for (const ApiFunction* function : functionsByNamespace[ns])
+        for (const ApiFunction* function : functionsByNamespace.GetOrInsert(ns))
         {
             out += "\n";
             EmitThunk(out, module, *function, index);
         }
-        for (const ApiEvent* event : eventsByNamespace[ns])
+        for (const ApiEvent* event : eventsByNamespace.GetOrInsert(ns))
         {
             out += "\n";
             EmitEventThunks(out, module, *event, index);

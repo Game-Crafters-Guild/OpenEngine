@@ -2,7 +2,8 @@
 
 #include "ComponentMirror.h"
 
-#include <map>
+#include "Types/FlatMap.h"
+
 #include <string>
 
 namespace GameEngine::ComponentScanner
@@ -16,7 +17,7 @@ namespace GameEngine::ComponentScanner
 namespace ComponentMirrorCSharpEmitter
 {
 // The files by their path relative to Generated/Components ("Rendering/MeshRenderer.g.cs").
-std::map<std::string, std::string> Emit(const ComponentMirrors& mirrors);
+FlatMap<std::string, std::string> Emit(const ComponentMirrors& mirrors);
 } // namespace ComponentMirrorCSharpEmitter
 
 } // namespace GameEngine::ComponentScanner

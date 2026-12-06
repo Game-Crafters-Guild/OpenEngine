@@ -1,6 +1,7 @@
 #include "MarkdownParser.h"
 
 #include "MarkdownSyntax.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -38,21 +39,9 @@ constexpr size_t kMaxTableColumns = 32;
 // table, and the lines from there on are text.
 constexpr size_t kMaxTablePaddingCells = 1024;
 
-bool IsDigit(char c)
-{
-    return c >= '0' && c <= '9';
-}
-
 bool IsBlank(std::string_view line)
 {
     return std::all_of(line.begin(), line.end(), IsWhitespace);
-}
-
-std::string_view Trim(std::string_view text)
-{
-    while (!text.empty() && IsWhitespace(text.front()))
-        text.remove_prefix(1);
-    return TrimEnd(text);
 }
 
 // A line's indentation in columns, and where its content starts.
@@ -113,7 +102,7 @@ std::optional<ListMarker> ReadListMarker(std::string_view line, size_t at)
     {
         size_t digits = 0;
         uint32_t number = 0;
-        while (at + digits < line.size() && IsDigit(line[at + digits]) && digits < kMaxOrderedMarkerDigits)
+        while (at + digits < line.size() && IsAsciiDigit(line[at + digits]) && digits < kMaxOrderedMarkerDigits)
         {
             number = number * 10 + static_cast<uint32_t>(line[at + digits] - '0');
             ++digits;
@@ -161,7 +150,7 @@ uint8_t SetextLevel(std::string_view content)
 
 std::vector<std::string_view> SplitTableCells(std::string_view line)
 {
-    std::string_view row = Trim(line);
+    std::string_view row = TrimWhitespaceView(line);
     if (row.starts_with('|'))
         row.remove_prefix(1);
     if (row.ends_with('|') && !row.ends_with("\\|"))
@@ -177,7 +166,7 @@ std::vector<std::string_view> SplitTableCells(std::string_view line)
         }
         if (at == row.size() || row[at] == '|')
         {
-            cells.push_back(Trim(row.substr(start, at - start)));
+            cells.push_back(TrimWhitespaceView(row.substr(start, at - start)));
             start = at + 1;
         }
     }
@@ -296,7 +285,7 @@ private:
         m_FenceIndent = indentColumns;
         m_Code.clear();
         m_FenceLines = 0;
-        const std::string_view info = Trim(content.substr(length));
+        const std::string_view info = TrimWhitespaceView(content.substr(length));
         m_FenceLanguage = std::string(info.substr(0, info.find_first_of(" \t")));
         return true;
     }
@@ -357,7 +346,7 @@ private:
         constexpr size_t kMaxHeadingLevel = 6;
         if (hashes == 0 || hashes > kMaxHeadingLevel || (hashes < content.size() && !IsSpaceOrTab(content[hashes])))
             return false;
-        std::string_view title = Trim(content.substr(hashes));
+        std::string_view title = TrimWhitespaceView(content.substr(hashes));
         // A closing sequence of '#' after a space is not part of the title.
         const size_t closing = title.find_last_not_of('#');
         if (closing == std::string_view::npos)

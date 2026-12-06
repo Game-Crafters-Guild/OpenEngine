@@ -7,13 +7,17 @@
 #include "AIECS/Assets/AiStateTree/AiStateTreeData.h"
 #include "AssetCore/AssetRegistry.h"
 #include "AssetCore/AssetTypes.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/CoreAssetRegistrations.h"
+#include "Assets/ParserRegistry.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -69,4 +73,33 @@ TEST(AiStateTreeAssetType, TheCoreFactoryLoadsTheFileAndAReloadPublishesTheEdit)
     WriteText(path, R"({ "root": { "id": 1, "policy": "best" } })");
     EXPECT_EQ(asset->Reload(), ReloadOutcome::Failed);
     EXPECT_EQ(StateCount(*asset), 2u);
+}
+
+// The program that a state runs is a dependency of the file in the project's asset registry, so an export that ships
+// the file ships that program.
+TEST(AiStateTreeAssetType, TheDependenciesOfAProgramFileHoldTheProgramThatAStateRuns)
+{
+    const std::filesystem::path dir = TestUtils::MakeUniqueTempDirectory("ge_ai_state_tree_dependencies");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    WriteText(dir / "Flee.scribe", kOneState);
+    JobSystem::WorkStealingThreadPool pool(2);
+    ParserRegistry parsers;
+    ASSERT_TRUE(parsers.Initialize());
+    AssetRegistry registry;
+    registry.SetParserRegistry(&parsers);
+    ASSERT_TRUE(registry.Initialize(dir, &pool));
+    ASSERT_TRUE(registry.RegisterAsset(dir / "Flee.scribe"));
+    const GUID flee = registry.GetAssetGUID(dir / "Flee.scribe");
+    ASSERT_FALSE(flee.IsNull());
+    WriteText(dir / "Deer.scribe", R"({ "root": { "id": 1, "children": [
+        { "id": 2, "program": { "asset": ")" + flee.ToString() + R"(" } } ] } })");
+    ASSERT_TRUE(registry.RegisterAsset(dir / "Deer.scribe"));
+    const GUID deer = registry.GetAssetGUID(dir / "Deer.scribe");
+
+    const Vector<GUID> dependencies = registry.GetDependencies(deer);
+
+    EXPECT_EQ(std::vector<GUID>(dependencies.begin(), dependencies.end()), std::vector<GUID>{flee});
+    registry.Shutdown();
+    std::filesystem::remove_all(dir, ec);
 }

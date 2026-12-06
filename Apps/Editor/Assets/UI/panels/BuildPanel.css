@@ -160,7 +160,9 @@
 }
 
 /* Output folder row: keep label + field on one line; same height + font as inner TextInput so baselines match */
+/* The row keeps its full height: a short panel shrinks the platform list, so Browse stays clear of the status line. */
 .build-panel-output-row {
+    flex-shrink: 0;
     display: flex;
     flex-direction: row;
     flex-wrap: nowrap;
@@ -432,9 +434,16 @@
     opacity: 1;
 }
 
-/* The line under the Requirements section that tells how the latest build went. */
+/* The line under the Requirements section that tells how the latest build went. It is one line high: a longer
+   message ends in an ellipsis, and its hover text holds the whole message. With a platform's Requirements shown, the
+   panel's fixed rows leave room for one line, so the Settings and Build buttons stay in view. */
 .build-panel-status-label {
-    padding: 0 12px 4px 12px;
+    flex: 0 0 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 0 12px;
+    margin-bottom: 2px;
     font-size: var(--ui_font_size_small);
     color: var(--ui_color_text_dim);
 }

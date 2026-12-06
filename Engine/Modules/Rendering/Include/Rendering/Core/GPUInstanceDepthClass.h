@@ -45,7 +45,13 @@ enum class MaterialDepthClass : uint8_t
 //   bit  6     DDGI GI emitter
 //   bit  7     shadows only               (no color pass draws it; bit 0 is set too)
 //   bit  8     editor hidden              (the Scene View eye; the Scene View's color culls drop it)
+//   bit  9     shadow dynamic             (drawn every frame; never kept in a static shadow layer)
+//   bit 10     far quad                   (the quad of a far form, which faces the eye; no GI trace)
 //   bits 16..31  16-bit world tag
+/// Set when the instance casts shadows. A shadow pass draws only such instances.
+inline constexpr uint32_t kInstanceFlagCastsShadows = 1u << 0;
+/// Set when the instance receives shadows.
+inline constexpr uint32_t kInstanceFlagReceivesShadows = 1u << 1;
 inline constexpr uint32_t kInstanceFlagDepthMaterialDependent = 1u << 2;
 inline constexpr uint32_t kInstanceFlagDepthDoubleSided       = 1u << 3;
 
@@ -90,6 +96,23 @@ inline constexpr uint32_t kInstanceFlagShadowsOnly = 1u << 7;
 /// motion-vector movers).
 inline constexpr uint32_t kInstanceFlagEditorHidden = 1u << 8;
 
+/// Set when the caster's depth can change while its instance record does not (a skinned mesh, or a material
+/// that deforms its vertices), and on a caster that changed recently (RecentlyChangedCasters::kRecentlyChangedFrames).
+/// A kept cascade's scatter writes such casters to the dynamic range, drawn every frame, and others to the static one.
+inline constexpr uint32_t kInstanceFlagShadowDynamic = 1u << 9;
+
+/// Set on the far row of a far form: a quad that its surface turns to face each view's eye. A reader that draws or
+/// traces the raw mesh with the row's transform (the GI scene, the motion-vector movers) sees a flat quad at the root,
+/// so the GI trace leaves it out and no mover is added for it.
+inline constexpr uint32_t kInstanceFlagFarQuad = 1u << 10;
+
+/// Whether an instance with these flags is a static caster: it casts shadows and is not dynamic, so a
+/// kept cascade holds it in the static layer.
+inline constexpr bool IsStaticShadowCaster(uint32_t instanceFlags)
+{
+    return (instanceFlags & (kInstanceFlagCastsShadows | kInstanceFlagShadowDynamic)) == kInstanceFlagCastsShadows;
+}
+
 /// Whether a color pass draws an instance with these flags: never a shadows-only one, and in a view
 /// that drops what the Scene View eye hides, never an editor-hidden one. The CPU twin of the color
 /// branch of cull_pass_membership.glsl, for the paths that select instances on the CPU.
@@ -106,7 +129,7 @@ inline constexpr bool InstanceInShadowPass(uint32_t instanceFlags, bool dropEdit
 {
     if (dropEditorHidden && (instanceFlags & kInstanceFlagEditorHidden) != 0u)
         return false;
-    return (instanceFlags & 1u) != 0u;
+    return (instanceFlags & kInstanceFlagCastsShadows) != 0u;
 }
 
 /// Kill switch: GE_MIRRORED_WINDING=0 disables the parity stamp at extraction,

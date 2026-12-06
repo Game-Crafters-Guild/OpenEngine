@@ -9,7 +9,7 @@
 namespace GameEngine::Particles
 {
 
-/// One recorded point of a trail, in world space.
+/// One recorded point of a trail, in world space relative to the simulation's origin.
 struct ParticleTrailPoint
 {
     Mathematics::Vector3 Position{};
@@ -39,6 +39,8 @@ class ParticleTrailStore
     void ReleaseOwner(uint32 handle);
     /// Drops points older than their trail's lifetime and frees faded trails without an owner.
     void Expire(double now);
+    /// Moves every recorded point by `offset`, for a simulation whose origin moved.
+    void Translate(const Mathematics::Vector3& offset);
 
     uint32 PointsPerTrail() const { return m_PointsPerTrail; }
     uint32 SlotCount() const { return static_cast<uint32>(m_Trails.size()); }

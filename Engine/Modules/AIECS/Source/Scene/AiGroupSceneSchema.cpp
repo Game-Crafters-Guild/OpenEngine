@@ -18,8 +18,9 @@ namespace GameEngine::AIECS
 namespace
 {
 
-// A record is (subject, owner, kind, x, y, z, strength, value0, value1, firstSeen, lastSeen).
-constexpr size_t kRecordFields = 11;
+// A record is (subject, owner, kind, (x, y, z), strength, value0, value1, firstSeen, lastSeen). The
+// position is a world position in doubles, in the form of Transform.position.
+constexpr size_t kRecordFields = 9;
 
 const AiGroupStore::Group* FindKnowledge(const ECS::World& world, ECS::EntityHandle entity, const Components::AiGroup& group)
 {
@@ -45,10 +46,9 @@ AiGroupStore::Group& FindOrMakeKnowledge(ECS::World& world, ECS::EntityHandle en
 std::string FormatRecord(const Scene::SceneWriteContext& ctx, const AI::RecordStore& records, uint32 index,
                          const std::string& subject, bool idsAreEntities)
 {
-    const Mathematics::Vector3& position = records.GetPositions()[index];
     return "(" + subject + ", " + FormatAiValue(ctx, records.GetOwners()[index], idsAreEntities) + ", " +
-           std::to_string(records.GetKinds()[index]) + ", " + Scene::FormatFloat(position.x) + ", " +
-           Scene::FormatFloat(position.y) + ", " + Scene::FormatFloat(position.z) + ", " +
+           std::to_string(records.GetKinds()[index]) + ", " +
+           Scene::FormatWorldPosition(records.GetPositions()[index]) + ", " +
            Scene::FormatFloat(records.GetStrengths()[index]) + ", " + Scene::FormatFloat(records.GetValues0()[index]) +
            ", " + Scene::FormatFloat(records.GetValues1()[index]) + ", " +
            std::to_string(records.GetFirstSeen()[index]) + ", " + std::to_string(records.GetLastSeen()[index]) + ")";
@@ -72,16 +72,21 @@ bool ReadRecord(const Scene::SceneReadContext& ctx, const Scene::SceneValue& tup
     if (tuple.Kind != Scene::SceneValueKind::Tuple || tuple.Items.size() != kRecordFields)
         return false;
     const std::vector<Scene::SceneValue>& items = tuple.Items;
-    uint32 kind = 0;
+    uint64 kind = 0;
+    uint64 firstSeen = 0;
+    uint64 lastSeen = 0;
     const bool read = ReadAiValue(ctx, items[0], out.Last.Subject) && ReadAiValue(ctx, items[1], out.Last.Owner) &&
                       ReadAiValue(ctx, items[2], kind) && kind <= std::numeric_limits<uint16>::max() &&
-                      ReadNumber(items[3], out.Last.Position.x) &&
-                      ReadNumber(items[4], out.Last.Position.y) && ReadNumber(items[5], out.Last.Position.z) &&
-                      ReadNumber(items[6], out.Last.Strength) && ReadNumber(items[7], out.Last.Value0) &&
-                      ReadNumber(items[8], out.Last.Value1) && ReadAiValue(ctx, items[9], out.FirstSeen) &&
-                      ReadAiValue(ctx, items[10], out.LastSeen);
+                      Scene::ReadWorldPosition(items[3], out.Last.Position) &&
+                      ReadNumber(items[4], out.Last.Strength) && ReadNumber(items[5], out.Last.Value0) &&
+                      ReadNumber(items[6], out.Last.Value1) && ReadAiValue(ctx, items[7], firstSeen) &&
+                      firstSeen <= std::numeric_limits<uint32>::max() && ReadAiValue(ctx, items[8], lastSeen) &&
+                      lastSeen <= std::numeric_limits<uint32>::max();
     out.Last.Kind = static_cast<uint16>(kind);
-    outKeep = items[0].Kind != Scene::SceneValueKind::String || ECS::EntityHandle(out.Last.Subject).IsValid();
+    out.FirstSeen = static_cast<uint32>(firstSeen);
+    out.LastSeen = static_cast<uint32>(lastSeen);
+    // ReadAiValue gives 0, the invalid handle's id, for a subject entity that is not in the load.
+    outKeep = items[0].Kind != Scene::SceneValueKind::String || out.Last.Subject != 0;
     return read;
 }
 
@@ -105,7 +110,10 @@ bool ReadRecords(const Scene::SceneReadContext& ctx, std::string_view value, std
         {
             if (outError)
                 *outError = "record " + std::to_string(index) +
-                            " is not (subject, owner, kind, x, y, z, strength, value0, value1, firstSeen, lastSeen)";
+                            " is not (subject, owner, kind, (x, y, z), strength, value0, value1, firstSeen, lastSeen)"
+                            " with finite x, y and z. A subject or an owner is a quoted entity id or a whole number from "
+                            "-9223372036854775808 to 9223372036854775807: an id of 2^63 or more saves as its "
+                            "negative signed form";
             return false;
         }
         if (keep)
@@ -128,10 +136,10 @@ bool ReadScalar(std::string_view value, T& out, std::string* outError)
             return true;
         }
     }
-    else if (parsed.Kind == Scene::SceneValueKind::Int && parsed.IntValue >= 0 &&
-             parsed.IntValue <= std::numeric_limits<T>::max())
+    else if (long long intValue = 0; Scene::TryReadIntValue(parsed, intValue) && intValue >= 0 &&
+             intValue <= std::numeric_limits<T>::max())
     {
-        out = static_cast<T>(parsed.IntValue);
+        out = static_cast<T>(intValue);
         return true;
     }
     if (!outError)
@@ -178,6 +186,7 @@ class AiGroupSceneSchema final : public Scene::ISceneComponentSchema
         outLines.push_back("AiGroup.planCells = " + std::to_string(group->PlanCells));
         outLines.push_back("AiGroup.recordCapacity = " + std::to_string(group->RecordCapacity));
         outLines.push_back("AiGroup.forgetTicks = " + std::to_string(group->ForgetTicks));
+        outLines.push_back("AiGroup.tickKey = " + std::to_string(group->TickKey));
         outLines.push_back(std::string("AiGroup.clearOnSight = ") + (group->ClearOnSight ? "true" : "false"));
         outLines.push_back(std::string("AiGroup.idsAreEntities = ") + (group->IdsAreEntities ? "true" : "false"));
         const AiGroupStore::Group* knowledge = FindKnowledge(world, entity, *group);
@@ -218,9 +227,8 @@ class AiGroupSceneSchema final : public Scene::ISceneComponentSchema
             FindOrMakeKnowledge(world, entity).Records.Restore(records);
             return true;
         }
-        Components::AiGroup group;
-        if (const Components::AiGroup* existing = world.GetComponent<Components::AiGroup>(entity))
-            group = *existing;
+        Components::AiGroup group{};
+        Scene::CopyStoredComponent(group, world.GetComponent<Components::AiGroup>(entity));
         bool read = true;
         if (property == "plancells")
             read = ReadScalar(value, group.PlanCells, outError);
@@ -228,6 +236,8 @@ class AiGroupSceneSchema final : public Scene::ISceneComponentSchema
             read = ReadScalar(value, group.RecordCapacity, outError);
         else if (property == "forgetticks")
             read = ReadScalar(value, group.ForgetTicks, outError);
+        else if (property == "tickkey")
+            read = ReadScalar(value, group.TickKey, outError);
         else if (property == "clearonsight")
             read = ReadScalar(value, group.ClearOnSight, outError);
         else if (property == "idsareentities")

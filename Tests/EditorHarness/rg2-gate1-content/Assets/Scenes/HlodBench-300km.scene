@@ -1,0 +1,829 @@
+[scene name="HlodBench-300km" version=1]
+; An HLOD volume over an 8 by 8 grid of 2 m quads (5 m apart; two quad models with
+; authored LODs, alternating; red, green and blue by column) under one root; the grid spans four 64 m cells.
+; A proxy merges each quad's coarsest LOD, half its size, so a proxy reads apart from its members.
+; Bake HLOD, then frame the grid from far away for the proxies and from near for the members.
+; The root is at (300032.015, 0, 300032.015): the same grid 300 km out. 300032 m is a cell corner, so the grid
+; spans four cells as at the origin. The 15 mm puts each member between two 32-bit steps (31.25 mm apart).
+
+[entity id="e_sun"]
+Light.type = 0
+Light.color = (1, 0.96, 0.9)
+Light.intensity = 2.5
+Light.castsShadows = true
+Light.castsLight = true
+Light.cascadeCount = 4
+Name.value = "Sun"
+Transform.position = (0, 10, 0)
+Transform.rotation = (0.35, 0.27, -0.1, 0.89)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_ambient"]
+Light.type = 3
+Light.color = (0.6, 0.65, 0.75)
+Light.intensity = 0.35
+Name.value = "Ambient"
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_sky"]
+SkyEnvironment.TimeOfDayHours = 14.5
+SkyEnvironment.AutoSunMoon = false
+Name.value = "Sky"
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_hlod"]
+HLODVolume.CellSize = 64
+HLODVolume.MaxInstancingRatio = 8
+HLODVolume.MinMembers = 8
+HLODVolume.VBBudgetMB = 64
+HLODVolume.SwitchCoverage = 0.08
+HLODVolume.SwitchHysteresis = 0.25
+Name.value = "HLOD Volume"
+
+[entity id="e_root"]
+Name.value = "Bench Root"
+Transform.position = (300032.015, 0, 300032.015)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_ground" parent="e_root"]
+MeshRenderer.meshPrimitive = Plane
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = Off
+MeshRenderer.receiveShadows = true
+Name.value = "Ground"
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (60, 1, 60)
+
+[entity id="e_m00" parent="e_root"]
+HierarchyOrder.order = 0
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-0"
+Transform.position = (-17.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m01" parent="e_root"]
+HierarchyOrder.order = 10
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-1"
+Transform.position = (-12.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m02" parent="e_root"]
+HierarchyOrder.order = 20
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-2"
+Transform.position = (-7.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m03" parent="e_root"]
+HierarchyOrder.order = 30
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-3"
+Transform.position = (-2.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m04" parent="e_root"]
+HierarchyOrder.order = 40
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-4"
+Transform.position = (2.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m05" parent="e_root"]
+HierarchyOrder.order = 50
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-5"
+Transform.position = (7.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m06" parent="e_root"]
+HierarchyOrder.order = 60
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-6"
+Transform.position = (12.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m07" parent="e_root"]
+HierarchyOrder.order = 70
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 0-7"
+Transform.position = (17.5, 1, -17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m10" parent="e_root"]
+HierarchyOrder.order = 80
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-0"
+Transform.position = (-17.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m11" parent="e_root"]
+HierarchyOrder.order = 90
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-1"
+Transform.position = (-12.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m12" parent="e_root"]
+HierarchyOrder.order = 100
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-2"
+Transform.position = (-7.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m13" parent="e_root"]
+HierarchyOrder.order = 110
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-3"
+Transform.position = (-2.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m14" parent="e_root"]
+HierarchyOrder.order = 120
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-4"
+Transform.position = (2.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m15" parent="e_root"]
+HierarchyOrder.order = 130
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-5"
+Transform.position = (7.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m16" parent="e_root"]
+HierarchyOrder.order = 140
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-6"
+Transform.position = (12.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m17" parent="e_root"]
+HierarchyOrder.order = 150
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 1-7"
+Transform.position = (17.5, 1, -12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m20" parent="e_root"]
+HierarchyOrder.order = 160
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-0"
+Transform.position = (-17.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m21" parent="e_root"]
+HierarchyOrder.order = 170
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-1"
+Transform.position = (-12.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m22" parent="e_root"]
+HierarchyOrder.order = 180
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-2"
+Transform.position = (-7.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m23" parent="e_root"]
+HierarchyOrder.order = 190
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-3"
+Transform.position = (-2.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m24" parent="e_root"]
+HierarchyOrder.order = 200
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-4"
+Transform.position = (2.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m25" parent="e_root"]
+HierarchyOrder.order = 210
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-5"
+Transform.position = (7.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m26" parent="e_root"]
+HierarchyOrder.order = 220
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-6"
+Transform.position = (12.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m27" parent="e_root"]
+HierarchyOrder.order = 230
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 2-7"
+Transform.position = (17.5, 1, -7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m30" parent="e_root"]
+HierarchyOrder.order = 240
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-0"
+Transform.position = (-17.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m31" parent="e_root"]
+HierarchyOrder.order = 250
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-1"
+Transform.position = (-12.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m32" parent="e_root"]
+HierarchyOrder.order = 260
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-2"
+Transform.position = (-7.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m33" parent="e_root"]
+HierarchyOrder.order = 270
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-3"
+Transform.position = (-2.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m34" parent="e_root"]
+HierarchyOrder.order = 280
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-4"
+Transform.position = (2.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m35" parent="e_root"]
+HierarchyOrder.order = 290
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-5"
+Transform.position = (7.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m36" parent="e_root"]
+HierarchyOrder.order = 300
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-6"
+Transform.position = (12.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m37" parent="e_root"]
+HierarchyOrder.order = 310
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 3-7"
+Transform.position = (17.5, 1, -2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m40" parent="e_root"]
+HierarchyOrder.order = 320
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-0"
+Transform.position = (-17.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m41" parent="e_root"]
+HierarchyOrder.order = 330
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-1"
+Transform.position = (-12.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m42" parent="e_root"]
+HierarchyOrder.order = 340
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-2"
+Transform.position = (-7.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m43" parent="e_root"]
+HierarchyOrder.order = 350
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-3"
+Transform.position = (-2.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m44" parent="e_root"]
+HierarchyOrder.order = 360
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-4"
+Transform.position = (2.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m45" parent="e_root"]
+HierarchyOrder.order = 370
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-5"
+Transform.position = (7.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m46" parent="e_root"]
+HierarchyOrder.order = 380
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-6"
+Transform.position = (12.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m47" parent="e_root"]
+HierarchyOrder.order = 390
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 4-7"
+Transform.position = (17.5, 1, 2.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m50" parent="e_root"]
+HierarchyOrder.order = 400
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-0"
+Transform.position = (-17.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m51" parent="e_root"]
+HierarchyOrder.order = 410
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-1"
+Transform.position = (-12.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m52" parent="e_root"]
+HierarchyOrder.order = 420
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-2"
+Transform.position = (-7.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m53" parent="e_root"]
+HierarchyOrder.order = 430
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-3"
+Transform.position = (-2.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m54" parent="e_root"]
+HierarchyOrder.order = 440
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-4"
+Transform.position = (2.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m55" parent="e_root"]
+HierarchyOrder.order = 450
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-5"
+Transform.position = (7.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m56" parent="e_root"]
+HierarchyOrder.order = 460
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-6"
+Transform.position = (12.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m57" parent="e_root"]
+HierarchyOrder.order = 470
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 5-7"
+Transform.position = (17.5, 1, 7.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m60" parent="e_root"]
+HierarchyOrder.order = 480
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-0"
+Transform.position = (-17.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m61" parent="e_root"]
+HierarchyOrder.order = 490
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-1"
+Transform.position = (-12.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m62" parent="e_root"]
+HierarchyOrder.order = 500
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-2"
+Transform.position = (-7.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m63" parent="e_root"]
+HierarchyOrder.order = 510
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-3"
+Transform.position = (-2.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m64" parent="e_root"]
+HierarchyOrder.order = 520
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-4"
+Transform.position = (2.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m65" parent="e_root"]
+HierarchyOrder.order = 530
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-5"
+Transform.position = (7.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m66" parent="e_root"]
+HierarchyOrder.order = 540
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-6"
+Transform.position = (12.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m67" parent="e_root"]
+HierarchyOrder.order = 550
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 6-7"
+Transform.position = (17.5, 1, 12.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m70" parent="e_root"]
+HierarchyOrder.order = 560
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-0"
+Transform.position = (-17.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m71" parent="e_root"]
+HierarchyOrder.order = 570
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-1"
+Transform.position = (-12.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m72" parent="e_root"]
+HierarchyOrder.order = 580
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-2"
+Transform.position = (-7.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m73" parent="e_root"]
+HierarchyOrder.order = 590
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-3"
+Transform.position = (-2.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m74" parent="e_root"]
+HierarchyOrder.order = 600
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-4"
+Transform.position = (2.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m75" parent="e_root"]
+HierarchyOrder.order = 610
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-5"
+Transform.position = (7.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m76" parent="e_root"]
+HierarchyOrder.order = 620
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-6"
+Transform.position = (12.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="e_m77" parent="e_root"]
+HierarchyOrder.order = 630
+MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
+MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+Name.value = "Member 7-7"
+Transform.position = (17.5, 1, 17.5)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)

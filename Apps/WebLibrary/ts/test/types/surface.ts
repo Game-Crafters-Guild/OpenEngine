@@ -33,7 +33,9 @@ export function componentDoor(entity: Entity): void {
     entity.transform.parent = null;
     entity.set(SkyEnvironment, { sunLight: entity });
     entity.set(SkyEnvironment, { sunLight: null });
-    entity.set(Transform, { matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
+    entity.set(Transform, { position: [1e9 + 0.25, 0, 0], basis: [1, 0, 0, 0, 1, 0, 0, 0, 1] });
+    // @ts-expect-error a position is three numbers
+    entity.set(Transform, { position: [0, 0] });
 }
 
 export function animation(model: Entity): void {
@@ -50,15 +52,18 @@ export function animation(model: Entity): void {
 export function batched(scene: Scene): void {
     const turning = scene.query([Light], { write: [Transform] });
     turning.forEachChunk((chunk) => {
-        const { values, offset, stride } = chunk.floats(Transform, 'matrix');
-        for (let i = 0; i < chunk.count; ++i) values[offset + i * stride + 12] += 1;
+        const { values, offset, stride } = chunk.doubles(Transform, 'position');
+        const precise: Float64Array = values;
+        for (let i = 0; i < chunk.count; ++i) precise[offset + i * stride] += 1;
+        const basis: Float32Array = chunk.floats(Transform, 'basis').values;
+        void basis;
         const first: Entity = chunk.entity(0);
         void first;
     });
     // @ts-expect-error the written components are a list
     scene.query([Light], { write: Transform });
     // @ts-expect-error a chunk's columns are floats, not a component view
-    turning.forEachChunk((chunk) => chunk.floats(Transform, 'matrix').intensity);
+    turning.forEachChunk((chunk) => chunk.floats(Transform, 'basis').intensity);
 }
 
 export function misuse(entity: Entity, error: OpenEngineError): void {
@@ -78,6 +83,9 @@ export function misuse(entity: Entity, error: OpenEngineError): void {
     entity.remove(Transform);
     // @ts-expect-error an EntityHandle field takes an Entity, not an id
     entity.set(SkyEnvironment, { sunLight: 3 });
+    // @ts-expect-error an entity's id is its text "index:version", not a number
+    const index: number = entity.id;
+    void index;
     // @ts-expect-error the error codes are a closed set
     const code: 'Oops' = error.code;
     void code;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <concepts>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -163,6 +164,28 @@ template <typename Tag>
 inline constexpr Handle ToGeneric(StrongHandle<Tag> h) { return Handle(h.id); }
 template <typename Tag>
 inline constexpr StrongHandle<Tag> FromGeneric(Handle h) { return StrongHandle<Tag>(static_cast<Detail::HandleType>(h)); }
+
+// Pack and unpack opaque 64-bit generational handles (such as ::GenerationalVector::Handle)
+// inside StrongHandle<Tag> without pulling their namespace into Handle.h.
+template <typename GenerationalHandle>
+concept OpaqueGenerationalHandle =
+    std::constructible_from<GenerationalHandle, Detail::HandleType> &&
+    requires(GenerationalHandle handle) {
+        { handle.Value() } -> std::same_as<Detail::HandleType>;
+        { handle.Index() };
+        { handle.Generation() };
+    };
+
+template <typename Tag, OpaqueGenerationalHandle GenerationalHandle>
+inline constexpr StrongHandle<Tag> ToStrongHandle(GenerationalHandle handle)
+{
+    return StrongHandle<Tag>(handle.Value());
+}
+template <OpaqueGenerationalHandle GenerationalHandle, typename Tag>
+inline constexpr GenerationalHandle ToGenerationalHandle(StrongHandle<Tag> handle)
+{
+    return GenerationalHandle(static_cast<Detail::HandleType>(handle));
+}
 
 // Direct comparison helpers between strong handles and generic Handle.
 // These remove ambiguity when comparing StrongHandle<Tag> against INVALID_HANDLE

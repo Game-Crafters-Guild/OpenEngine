@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Types/StringUtils.h"
+
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,19 +12,13 @@
 namespace GameEngine::ComponentScanner::Lexical
 {
 
+// The C++ white space: space, tab, line feed, carriage return, vertical tab and form feed. Each byte is compared by
+// value, so the locale does not change what the scanner reads.
+inline constexpr std::string_view kWhiteSpace = " \t\n\r\v\f";
+
 inline bool IsWhiteSpace(char c)
 {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
-}
-
-inline bool IsAsciiLetter(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-inline bool IsAsciiDigit(char c)
-{
-    return c >= '0' && c <= '9';
+    return kWhiteSpace.find(c) != std::string_view::npos;
 }
 
 inline bool IsUpper(char c)
@@ -52,16 +48,7 @@ inline bool IsIdentifierChar(char c)
     return IsIdentifierStart(c) || IsAsciiDigit(c);
 }
 
-// ^[A-Za-z_][A-Za-z0-9_]*$
-bool IsIdentifier(std::string_view text);
-
-std::string_view TrimView(std::string_view text);
-std::string Trim(std::string_view text);
-std::string TrimStart(std::string_view text);
 std::string TrimEnd(std::string_view text);
-
-bool StartsWith(std::string_view text, std::string_view prefix);
-bool EndsWith(std::string_view text, std::string_view suffix);
 
 // True when `word` occurs in `text` delimited by non-identifier characters on both sides
 // (the \bword\b test).
@@ -80,7 +67,12 @@ std::string FirstToken(std::string_view text);
 // "A::B::C" -> "C"; a text without "::" is returned as is.
 std::string_view LastScopeSegment(std::string_view text);
 
-std::string ToLowerAscii(std::string_view text);
+// "::A::B::C" and "A::B::C" -> {"A", "B", "C"}; every "::" after a leading one splits, so "" -> {""},
+// "A::" -> {"A", ""} and "A::::B" -> {"A", "", "B"}. Each segment views `name`.
+std::vector<std::string_view> ScopeSegments(std::string_view name);
+
+template <TemporaryString Text>
+std::vector<std::string_view> ScopeSegments(Text&& name) = delete;
 
 // Ordinal comparison that folds ASCII letters to upper case first ('_' sorts after 'Z',
 // before 'a' folds away): the order the header list is scanned in.

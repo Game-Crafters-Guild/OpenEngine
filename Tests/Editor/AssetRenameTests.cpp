@@ -10,13 +10,16 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Engine/Rendering/ShaderCompileErrorLog.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Platform/ContextMenu.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleProperties.h"
 
+#include "../ScopedFileRangeHold.h"
 #include "../TestTempDir.h"
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -89,13 +92,15 @@ protected:
         m_Dir = MakeUniqueTempDirectory("asset_rename_registry");
         std::filesystem::create_directories(m_Dir);
         m_Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        m_ReadQueue = std::make_unique<GameEngine::FileSystem::FileReadQueue>(*m_Pool);
         m_Assets = std::make_unique<GameEngine::AssetManager>();
-        ASSERT_TRUE(m_Assets->Initialize(m_Pool.get()));
+        ASSERT_TRUE(m_Assets->Initialize(m_ReadQueue.get()));
     }
 
     void TearDown() override
     {
         m_Assets.reset();
+        m_ReadQueue.reset();
         m_Pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(m_Dir, ec);
@@ -122,6 +127,7 @@ protected:
 
     std::filesystem::path m_Dir;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
+    std::unique_ptr<GameEngine::FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<GameEngine::AssetManager> m_Assets;
 };
 
@@ -293,6 +299,21 @@ TEST_F(AssetRenameTests, RewriteFollowsTheVertexModifierPairToTheSameFile)
     EXPECT_NE(text.find("\"vertexModifierGuid\": \"" + std::string(kPairShaderGuid) + "\""), std::string::npos)
         << text;
 }
+
+#if defined(_WIN32)
+// Another program holds the material, so it can be neither written past its end nor replaced: the
+// rewrite returns false and the file keeps its bytes.
+TEST_F(AssetRenameTests, RewriteOfAMaterialAnotherProgramHoldsFailsAndKeepsTheFile)
+{
+    const std::string authored = "{\"surfaceShader\":\"Foo.glsl\"}";
+    const std::filesystem::path mat = Write("Foo.material", authored);
+    const GameEngine::TestUtils::ScopedFileRangeHold hold(mat, authored.size());
+    ASSERT_TRUE(hold.IsHeld());
+
+    EXPECT_FALSE(RewriteMaterialShaderReferences(mat, "Foo.glsl", "Bar.glsl"));
+    EXPECT_EQ(ReadAll(mat), authored) << "the failed rewrite changed the file";
+}
+#endif
 
 TEST_F(AssetRenameTests, MaterialNameFollowsTheStemOnlyWhileItStillMatches)
 {
@@ -520,6 +541,34 @@ TEST_F(AssetRenameRegistryTests, AFolderRenameKeepsEachAssetsGuidAtItsNewPath)
     command.Undo();
     ASSERT_TRUE(m_Assets->GetRegistry().TryGetAssetMetadata(guid, metadata));
     EXPECT_TRUE(std::filesystem::equivalent(metadata.Path, onDisk)) << metadata.Path.string();
+}
+
+// The command reports its own move, so a holder of the asset gets one change notice on a host
+// with no file watcher too.
+TEST_F(AssetRenameRegistryTests, AFileRenameKeepsItsGuidAndSendsOneChangeNotice)
+{
+    const std::filesystem::path onDisk = m_Dir / "Rock.bin";
+    {
+        std::ofstream out(onDisk, std::ios::binary);
+        out << "payload";
+    }
+    RegisterProjectSource();
+    const GameEngine::GUID guid = m_Assets->GetRegistry().GetAssetGUID(onDisk);
+    ASSERT_FALSE(guid.IsNull());
+
+    std::atomic<int> changes{0};
+    const auto handle = m_Assets->GetEventDispatcher().AddCallback(
+        [&changes, guid](const GameEngine::AssetEvent& event)
+        {
+            if (event.EventType == GameEngine::AssetEventType::AssetModified && event.AssetGuid == guid)
+                changes.fetch_add(1, std::memory_order_acq_rel);
+        });
+    RenameAssetCommand command(PlanAssetRename(onDisk, "Stone"), m_Assets.get(), {});
+    command.Do();
+    m_Assets->GetEventDispatcher().RemoveCallback(handle);
+
+    EXPECT_EQ(m_Assets->GetRegistry().GetAssetGUID(m_Dir / "Stone.bin"), guid) << "the rename did not keep the GUID";
+    EXPECT_EQ(changes.load(std::memory_order_acquire), 1) << "a holder of the asset got other than one change notice";
 }
 
 // F2 renames a folder in the folder tree; the folder's context menu offers the same.

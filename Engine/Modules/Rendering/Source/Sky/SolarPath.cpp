@@ -162,16 +162,25 @@ float SolarBearingRadians(const SolarFrame& frame, const Mathematics::Vector3& d
     return std::atan2(towardEast, towardNorth);
 }
 
-SolarPosition SolarPositionAtHour(const SolarFrame& frame, float hours)
+float SolarHourAngleRadians(float hours)
 {
     constexpr float kPiFloat = 3.14159265f;
     constexpr float kTwoPi = 2.0f * kPiFloat;
 
-    // The same hour-to-angle mapping ComputeSimpleSunMoon uses, so the position is the rendered sun's.
     float t = hours / 24.0f;
     t = t - std::floor(t);
-    const float theta = (t - 0.25f) * kTwoPi;
-    const Mathematics::Vector3 direction = SolarDirection(frame, std::cos(theta), std::sin(theta));
+    return (t - 0.25f) * kTwoPi;
+}
+
+Mathematics::Vector3 SolarDirectionAtHour(const SolarFrame& frame, float hours)
+{
+    const float theta = SolarHourAngleRadians(hours);
+    return SolarDirection(frame, std::cos(theta), std::sin(theta));
+}
+
+SolarPosition SolarPositionAtHour(const SolarFrame& frame, float hours)
+{
+    const Mathematics::Vector3 direction = SolarDirectionAtHour(frame, hours);
 
     SolarPosition position;
     position.ElevationDegrees =

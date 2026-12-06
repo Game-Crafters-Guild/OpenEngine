@@ -19,7 +19,10 @@
 # mirrors that share a manifest directory, never share a record. It lives
 # beside DST as <DST>.<key>.mirror-manifest, or — when DST is what ships or is
 # mirrored onward — under MANIFEST_DIR as <DST name>.<key>.mirror-manifest.
-# Args: -DSRC=<dir> -DDST=<dir> [-DMANIFEST_DIR=<dir>]
+# Args: -DSRC=<dir> -DDST=<dir> [-DMANIFEST_DIR=<dir>] [-DSTAGE_EXCLUSIVE=ON]
+# With STAGE_EXCLUSIVE=ON, no other build target stages into DST: when no
+# manifest exists yet, DST is cleared once before copying SRC, then later runs
+# prune only manifest entries so runtime files tests write into DST survive.
 if(NOT SRC OR NOT DST)
     message(FATAL_ERROR "PruneStagedMirrorOrphans.cmake: SRC and DST are required and must not be empty")
 endif()
@@ -37,6 +40,17 @@ if(DEFINED MANIFEST_DIR)
     set(_manifest "${MANIFEST_DIR}/${_dst_name}.${_key}.mirror-manifest")
 else()
     set(_manifest "${DST}.${_key}.mirror-manifest")
+endif()
+
+if(STAGE_EXCLUSIVE)
+    if(NOT EXISTS "${_manifest}" AND IS_DIRECTORY "${DST}")
+        file(REMOVE_RECURSE "${DST}")
+    endif()
+    if(IS_DIRECTORY "${SRC}")
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" -E copy_directory_if_different "${SRC}" "${DST}"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
 endif()
 
 set(_current "")
@@ -87,7 +101,7 @@ endforeach()
 
 set(_record ${_current} ${_retained})
 list(SORT _record)
-if(NOT "${_previous}" STREQUAL "${_record}")
+if((STAGE_EXCLUSIVE AND NOT EXISTS "${_manifest}") OR NOT "${_previous}" STREQUAL "${_record}")
     string(JOIN "\n" _content ${_record})
     file(WRITE "${_manifest}" "${_content}\n")
 endif()

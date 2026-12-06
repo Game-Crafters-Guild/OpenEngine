@@ -51,14 +51,14 @@ void MarkupSearchProvider::BeginSearch(const std::string& query, ResultSink sink
             ToLowerAscii(tag).find(needle) == std::string::npos)
             continue;
         SearchResultItem item;
-        const uint32_t entityId = row.value("entityId", 0u);
-        item.Id = entityId;
+        const ECS::EntityHandle entity = MarkupContext::EntityOf(row);
+        item.Id = entity.Bits();
         item.Label = !title.empty() ? title : !tag.empty() ? tag : std::string("Untitled mark-up");
         item.Detail = row.value("status", "") + kSeparator + row.value("kind", "");
         if (!tag.empty())
             item.Detail += kSeparator + std::string("tag ") + tag;
         item.Icon.SwatchArgb = SwatchOf(row);
-        item.UserData = MarkupContext::NameOf({.EntityId = entityId,
+        item.UserData = MarkupContext::NameOf({.Entity = entity,
                                                .Title = title,
                                                .Tag = tag,
                                                .SameTitle = titleCounts[title],

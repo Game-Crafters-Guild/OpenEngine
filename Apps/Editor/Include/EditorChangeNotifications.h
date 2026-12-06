@@ -10,6 +10,7 @@
 
 #include "Core/CpuProfiler.h"
 #include "ECS/ECS.h"
+#include "UndoRedo/History/EditChangeKind.h"
 
 namespace GameEngine::ECS
 {
@@ -24,13 +25,7 @@ namespace GameEngine::Editor
 class EditorChangeNotifications
 {
 public:
-    enum class ChangeKind : std::uint8_t
-    {
-        Preview,         // live preview (dragging / scrubbing)
-        Commit,          // committed change from user interaction (end of drag, field commit)
-        UndoRedo,        // committed change from undo or redo — recipients may need to rebuild UI
-        InspectorRebuild // scene data unchanged; inspector UI should refresh (e.g. async download status)
-    };
+    using ChangeKind = EditChangeKind;
 
     struct ComponentChangedEvent
     {
@@ -38,16 +33,28 @@ public:
         ECS::EntityHandle entity{};
         ECS::ComponentTypeId componentType = 0;
         ChangeKind kind = ChangeKind::Commit;
+        // Observer-authored data outside the active history snapshot.
+        bool Untracked = false;
     };
 
     using ComponentChangedCallback = std::function<void(const ComponentChangedEvent&)>;
 
-    // Structural changes that affect world membership/hierarchy (create/destroy/reparent).
-    // These are not tied to a single component type.
+    // What a structural change did to the world.
+    enum class StructureChange : std::uint8_t
+    {
+        Composition, // entities, components or parents were added, removed or moved
+        EnableState, // entities were only switched on or off: no entity, component or asset reference changed
+        PlayBegan,   // Play began: the game's start hooks can have made entities; the scene's own entities are unchanged
+        PlayEnded    // Play ended: the scene is restored as it was before Play, and the entities that Play made are gone
+    };
+
+    // A structural change of a world: entities created, destroyed, reparented or switched on or off.
+    // `change` tells a switch and the two ends of Play from the others. The event is not tied to a single component type.
     struct WorldStructureChangedEvent
     {
         ECS::World* world = nullptr;
         ChangeKind kind = ChangeKind::Commit;
+        StructureChange change = StructureChange::Composition;
     };
 
     using WorldStructureChangedCallback = std::function<void(const WorldStructureChangedEvent&)>;
@@ -236,14 +243,23 @@ private:
 };
 
 /** Publish a committed structure change of `world`. A null `notifications` is a no-op. */
-inline void NotifyWorldStructure(EditorChangeNotifications* notifications, ECS::World* world)
+inline void NotifyWorldStructure(EditorChangeNotifications* notifications, ECS::World* world,
+                                 EditorChangeNotifications::StructureChange change =
+                                     EditorChangeNotifications::StructureChange::Composition)
 {
     if (!notifications)
         return;
     EditorChangeNotifications::WorldStructureChangedEvent e{};
     e.world = world;
     e.kind = EditorChangeNotifications::ChangeKind::Commit;
+    e.change = change;
     notifications->NotifyWorldStructureChanged(e);
+}
+
+/** NotifyWorldStructure for `world`, as a call an API makes later: the announcement of a recorded command. */
+inline std::function<void()> WorldStructureNotifier(EditorChangeNotifications* notifications, ECS::World* world)
+{
+    return [notifications, world]() { NotifyWorldStructure(notifications, world); };
 }
 
 } // namespace GameEngine::Editor

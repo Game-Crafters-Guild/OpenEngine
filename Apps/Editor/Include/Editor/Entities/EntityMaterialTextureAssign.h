@@ -22,11 +22,9 @@ namespace GameEngine::Editor
 // re-save upgrades a guid-only material into a self-healing [path,guid] one.
 void BackfillMaterialTexturePaths(MaterialDocument& doc);
 
-// Single chokepoint for writing a material to disk: back-fills the path
-// companions (so the save is self-heal-ready) and returns the serialized JSON
-// text (dumped, 2-space indent). Every editor save path should go through this
-// rather than calling SerializeMaterialDocument directly, so none can forget the
-// back-fill.
+// The whole-file form of a new material, with the path companions back-filled
+// (2-space indent). An edit of an existing file goes through
+// MaterialRows::WriteMaterialEdit (Editor/Materials/MaterialFile.h).
 std::string SerializeMaterialDocumentForSave(const MaterialDocument& doc);
 
 // Captured state for a single texture-slot assignment so the action can be
@@ -113,5 +111,10 @@ void SetEntityMaterialPointer(ECS::World& world,
 bool RewriteMaterialTextureSlot(const GUID& matGuid,
                                 std::string_view slotKey,
                                 std::string_view slotValue);
+
+// Replays an assignment from its captured state: recreates the material file when the
+// assignment made it, points the entity's MeshRenderer at the material and writes the slot.
+// False when the material file cannot be recreated; the entity and the slot stay unchanged then.
+bool ReplayTextureOnMeshAssign(ECS::World& world, const TextureOnMeshAssignState& state);
 
 } // namespace GameEngine::Editor

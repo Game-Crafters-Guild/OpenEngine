@@ -15,6 +15,8 @@
 #include "UI/UIManager.h"
 
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 namespace GameEngine
 {
@@ -114,6 +116,60 @@ static void ApplyAuthoring(Components::PhysicsBody& b, const PhysicsBodyAuthorin
     b.continuousCollision = s.continuousCollision;
 }
 
+// What a PhysicsBody undo step keeps: the world and the edited entities, never the section.
+struct PhysicsBodyEditTarget
+{
+    ECS::World* World = nullptr;
+    std::vector<ECS::EntityHandle> Entities;
+    Editor::EditorChangeNotifications* Changes = nullptr;
+};
+
+bool CapturePhysicsBodies(const PhysicsBodyEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    constexpr std::size_t kSize = sizeof(PhysicsBodyAuthoringSnapshot);
+    if (!target.World)
+        return false;
+    out.resize(target.Entities.size() * kSize);
+    for (std::size_t i = 0; i < target.Entities.size(); ++i)
+    {
+        const auto* body = target.World->GetComponent<Components::PhysicsBody>(target.Entities[i]);
+        if (!body)
+            return false;
+        const PhysicsBodyAuthoringSnapshot s = CaptureAuthoring(*body);
+        std::memcpy(out.data() + i * kSize, &s, kSize);
+    }
+    return true;
+}
+
+bool ApplyPhysicsBodies(const PhysicsBodyEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    constexpr std::size_t kSize = sizeof(PhysicsBodyAuthoringSnapshot);
+    if (!target.World || in.size() != target.Entities.size() * kSize)
+        return false;
+    for (std::size_t i = 0; i < target.Entities.size(); ++i)
+    {
+        const ECS::EntityHandle entity = target.Entities[i];
+        if (!entity.IsValid() || !target.World->IsValid(entity))
+            continue;
+        auto* body = target.World->GetComponentForWrite<Components::PhysicsBody>(entity);
+        if (!body)
+            continue;
+        PhysicsBodyAuthoringSnapshot s{};
+        std::memcpy(&s, in.data() + i * kSize, kSize);
+        ApplyAuthoring(*body, s);
+        MarkPhysicsBodyNeedsRebuild(target.World, entity);
+    }
+    return true;
+}
+
+void NotifyPhysicsBodies(const PhysicsBodyEditTarget& target, Editor::EditorChangeNotifications::ChangeKind kind)
+{
+    if (!target.Changes)
+        return;
+    for (const ECS::EntityHandle entity : target.Entities)
+        target.Changes->NotifyComponentChange<Components::PhysicsBody>(target.World, entity, kind);
+}
+
 class PhysicsBodyInspectorSection final : public UIElement
 {
   public:
@@ -132,7 +188,7 @@ class PhysicsBodyInspectorSection final : public UIElement
         if (!body)
             return;
 
-        // Motion type (simple int for now: 0=Static, 1=Kinematic, 2=Dynamic)
+        // Motion type: an integer field, 0 = Static, 1 = Kinematic, 2 = Dynamic.
         {
             UIElement* row = InspectorPhysicsUI::AddRow(this);
             InspectorPhysicsUI::AddLabel(row, "Motion Type", "0 = Static, 1 = Kinematic, 2 = Dynamic");
@@ -140,6 +196,7 @@ class PhysicsBodyInspectorSection final : public UIElement
             m_MotionType = InspectorPhysicsUI::AddInt(field, static_cast<int>(body->motionType));
             m_MotionType->SetOnValueChanging([this](int v) { OnMotionTypeChanging(v); });
             m_MotionType->SetOnValueChanged([this](int v) { OnMotionTypeChanged(v); });
+            InspectorPhysicsUI::CancelEditOnEscape(*m_MotionType, m_Undo, m_ActiveEdit);
         }
 
         // Mass / damping / gravity
@@ -232,7 +289,7 @@ class PhysicsBodyInspectorSection final : public UIElement
         {
             if (!field || InspectorUI::ContainsFocusedElement(field, focusId))
                 return;
-            if (std::fabs(field->GetValue() - value) > 1.0e-4f)
+            if (std::fabs(field->GetValue() - value) > InspectorPhysicsUI::kFloatRefreshTolerance)
                 field->SetValue(value);
         };
 
@@ -275,6 +332,7 @@ class PhysicsBodyInspectorSection final : public UIElement
         outField = InspectorPhysicsUI::AddFloat(field, initial);
         outField->SetOnValueChanging(std::forward<ChangingFn>(onChanging));
         outField->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
+        InspectorPhysicsUI::CancelEditOnEscape(*outField, m_Undo, m_ActiveEdit);
     }
 
     template <typename ChangedFn>
@@ -287,58 +345,12 @@ class PhysicsBodyInspectorSection final : public UIElement
         outToggle->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
     }
 
-    UndoRedoService::SnapshotTarget MakeSnapshotTarget()
+    UndoRedoService::SnapshotTarget MakeSnapshotTarget() const
     {
-        // Build list of all entities to snapshot (primary + additional).
-        std::vector<ECS::EntityHandle> allEntities;
-        allEntities.push_back(m_Entity);
-        for (auto& ex : m_AdditionalEntities)
-            allEntities.push_back(ex);
-
-        UndoRedoService::SnapshotTarget t{};
-        t.debugLabel = "PhysicsBody";
-        t.Capture = [this, allEntities](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-        {
-            constexpr std::size_t kSize = sizeof(PhysicsBodyAuthoringSnapshot);
-            out.resize(allEntities.size() * kSize);
-            for (std::size_t i = 0; i < allEntities.size(); ++i)
-            {
-                auto* body = m_World->GetComponent<Components::PhysicsBody>(allEntities[i]);
-                if (!body)
-                    return false;
-                const PhysicsBodyAuthoringSnapshot s = CaptureAuthoring(*body);
-                std::memcpy(out.data() + i * kSize, &s, kSize);
-            }
-            return true;
-        };
-        t.Apply = [this, allEntities](const UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-        {
-            constexpr std::size_t kSize = sizeof(PhysicsBodyAuthoringSnapshot);
-            if (in.size() != allEntities.size() * kSize)
-                return false;
-            for (std::size_t i = 0; i < allEntities.size(); ++i)
-            {
-                auto ent = allEntities[i];
-                if (!m_World || !ent.IsValid() || !m_World->IsValid(ent))
-                    continue;
-                auto* body = m_World->GetComponentForWrite<Components::PhysicsBody>(ent);
-                if (!body)
-                    continue;
-                PhysicsBodyAuthoringSnapshot s{};
-                std::memcpy(&s, in.data() + i * kSize, kSize);
-                ApplyAuthoring(*body, s);
-                MarkPhysicsBodyNeedsRebuild(m_World, ent);
-            }
-            return true;
-        };
-        t.Notify = [this, allEntities](Editor::EditorChangeNotifications::ChangeKind kind)
-        {
-            if (!m_Changes)
-                return;
-            for (auto& ent : allEntities)
-                m_Changes->NotifyComponentChange<Components::PhysicsBody>(m_World, ent, kind);
-        };
-        return t;
+        PhysicsBodyEditTarget target{m_World, {m_Entity}, m_Changes};
+        target.Entities.insert(target.Entities.end(), m_AdditionalEntities.begin(), m_AdditionalEntities.end());
+        return UndoRedoService::SnapshotTarget(std::move(target), &CapturePhysicsBodies,
+                                               &ApplyPhysicsBodies, &NotifyPhysicsBodies);
     }
 
     template <typename ApplyFn>

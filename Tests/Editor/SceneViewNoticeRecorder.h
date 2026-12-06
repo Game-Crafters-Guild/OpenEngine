@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <string>
 
@@ -19,5 +20,12 @@ struct RecordedNoticeAction
     std::function<void()> OnInvoke;
 };
 RecordedNoticeAction& LastSceneViewNoticeAction();
+
+/// The count of notices shown, with or without a button. A test sets it to 0 before the action it counts.
+std::size_t& SceneViewNoticeCount();
+
+/// Whether the stubbed Scene View is on screen for ShowSceneViewNoticeOrDialog (defaults to true).
+/// When false, ShowSceneViewNoticeOrDialog invokes the dialog registered via SetSceneViewNoticeDialog.
+bool& SceneViewOnScreen();
 
 } // namespace GameEngine::Editor::TestStubs

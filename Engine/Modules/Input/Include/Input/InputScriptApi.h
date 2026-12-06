@@ -301,12 +301,19 @@ bool WasKeyPressed(InputSystem& input, Key key);
 // @ge-script @ge-context @ge-engine-thread
 bool WasKeyReleased(InputSystem& input, Key key);
 
-/// Where the last move put the pointer, in pixels of the play surface, with the origin at the
-/// top-left corner and +Y down. It is (0, 0) before the first move. It stays where it is when
-/// the pointer leaves the window or the window loses focus: read IsPointerInWindow and
-/// IsWindowFocused before you act on it.
+/// Where the last move put the pointer on the play surface, from its top-left corner, +Y down: in the
+/// editor in UI units (the Game View's pixels divided by the UI scale), in the Player in the window's
+/// cursor units. It is (0, 0) before the first move. It stays where it is when the pointer leaves the
+/// window or the window loses focus: read IsPointerInWindow and IsWindowFocused before you act on it.
 // @ge-script @ge-context @ge-engine-thread
 Mathematics::Vector2 GetMousePosition(InputSystem& input);
+
+/// The width and height of the play surface in the units of GetMousePosition: a position with x
+/// from 0 to the width and y from 0 to the height is on the surface. It is (0, 0) until the host
+/// has the surface and while the Player's window is minimized, so check it before you divide by it.
+/// It follows a resize of the Game View or the window.
+// @ge-script @ge-context @ge-engine-thread
+Mathematics::Vector2 GetPlaySurfaceSize(InputSystem& input);
 
 /// True from the first move into the window until the pointer leaves it.
 // @ge-script @ge-context @ge-engine-thread
@@ -348,6 +355,20 @@ void UnlockPointer(InputSystem& input);
 /// asks and the host has not granted the lock, Locked while the host holds the pointer.
 // @ge-script @ge-context @ge-engine-thread
 PointerLockState GetPointerLockState(InputSystem& input);
+
+/// True while a gamepad is connected in slot gamepadIndex (0 to 3). Out-of-range slots return false.
+// @ge-script @ge-context @ge-engine-thread
+bool IsGamepadConnected(InputSystem& input, std::int32_t gamepadIndex);
+
+/// The current value of a stick (-1 to 1) or trigger (0 to 1) on gamepadIndex (0 to 3), or 0 when
+/// disconnected or out of range.
+// @ge-script @ge-context @ge-engine-thread
+float GetGamepadAxis(InputSystem& input, std::int32_t gamepadIndex, GamepadAxis axis);
+
+/// True while the button is held down on gamepadIndex (0 to 3), or false when disconnected or out of
+/// range.
+// @ge-script @ge-context @ge-engine-thread
+bool IsGamepadButtonDown(InputSystem& input, std::int32_t gamepadIndex, GamepadButton button);
 
 /// Whether gamepads can be read on this PC. Read it before you ask the player for a gamepad:
 /// RuntimeMissing means the player must install Microsoft GameInput first.

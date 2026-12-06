@@ -62,20 +62,15 @@ void SnapshotMovedChunks(std::span<const MovedChunk> chunks,
             Internal::SceneTlasImpl::RefitInput& input = snapshot[chunk.Offset + row];
             input.Entity      = chunk.Entities[row];
             input.Version     = chunk.Transforms[row].Version;
-            input.WorldBounds = Internal::DeriveCandidateBounds(
+            input.Bounds      = Internal::DeriveCandidateBounds(
                 chunk.Transforms[row], chunk.Bounds ? &chunk.Bounds[row] : nullptr);
         }
     }
 }
 
-// The renderables whose WorldTransform column was written since `gate`, as
-// the refit needs them: entity, transform version and world bounds (32 bytes
-// each, where their components are about 110). One pass over the changed
-// chunks records where each chunk's rows are (O(chunks)); the bounds are then
-// computed in a fork-join over the chunks on `pool`, the main thread
-// participating. The leaf's cached transform version decides later whether
-// each one actually moved. Runs between frames, so no structural change can
-// move the chunks it read.
+// The renderables whose WorldTransform was written since `gate`, as the refit reads them: entity,
+// transform version and box in its home sector's frame, 44 bytes each. The boxes are derived in a
+// fork-join over the changed chunks on `pool`; it runs between frames, so the chunks do not move.
 void SnapshotMovedRenderables(ECS::World& world, ECS::ChangeGate& gate,
                               JobSystem::WorkStealingThreadPool* pool, std::vector<MovedChunk>& chunks,
                               std::vector<Internal::SceneTlasImpl::RefitInput>& snapshot)
@@ -119,12 +114,9 @@ void SnapshotMovedRenderables(ECS::World& world, ECS::ChangeGate& gate,
 bool AnyBoundsWritten(ECS::World& world, ECS::ChangeGate& gate)
 {
     using namespace GameEngine::ECS;
-    bool written = false;
     auto query = world.Query<Read<Components::LocalBounds>>();
     query.With<Components::MeshRenderer>();
-    query.Changed<Components::LocalBounds>(gate);
-    query.BatchEach([&written](const Components::LocalBounds*, std::size_t count) { written = written || count > 0; });
-    return written;
+    return query.ColumnChangedSince<Components::LocalBounds>(gate);
 }
 
 } // namespace
@@ -141,7 +133,7 @@ SceneTlas::Readiness SceneTlas::RequestCurrent(GameEngine::ECS::World& world)
     // failed): only a reconcile restores coverage, so the tree is not ready
     // until one has run.
     bool reconcile = impl.InFlightNeedsReconcile.exchange(false, std::memory_order_acq_rel) ||
-                     impl.HasInFlightFailed();
+                     impl.InFlightFailedOrCancelled();
     impl.InFlight = {};
 
     // Entry-sampled, as ECS/ChangeFilter.h requires: a write after this
@@ -213,7 +205,7 @@ SceneTlas::Readiness SceneTlas::CheckRequest(GameEngine::ECS::World& world)
     Internal::SceneTlasImpl& impl = *m_Impl;
     if (impl.IsWorkInFlight())
         return Readiness::Updating;
-    const bool followUp = impl.InFlightNeedsReconcile.load(std::memory_order_acquire) || impl.HasInFlightFailed();
+    const bool followUp = impl.InFlightNeedsReconcile.load(std::memory_order_acquire) || impl.InFlightFailedOrCancelled();
     return followUp ? RequestCurrent(world) : Readiness::Ready;
 }
 
@@ -249,8 +241,8 @@ void SceneTlas::JoinRequestedWork()
         work.Wait();
         return;
     }
-    // No worker had started it: it runs here. The cancelled handle reads as
-    // failed, which would make the next request reconcile, so it is dropped.
+    // No worker had started it: it runs here. The canceled handle would make
+    // the next request reconcile, so it is dropped.
     RunRequestedWork();
     work = {};
 }

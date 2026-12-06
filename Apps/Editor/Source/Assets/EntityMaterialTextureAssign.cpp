@@ -12,13 +12,16 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Editor/EditorPaths.h"
+#include "Editor/Materials/MaterialFile.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 
 #include <nlohmann/json.hpp>
 
-#include <fstream>
+#include <cstdint>
+#include <vector>
 
 namespace GameEngine::Editor
 {
@@ -89,7 +92,10 @@ GUID CreateAndAssignFreshMaterial(ECS::World& world, ECS::EntityHandle entity,
     auto& assetMgr = EngineCore::GetInstance().GetAssetManager();
     auto result = CreateDefaultMaterialFile(dir, "NewMaterial", nullptr, &assetMgr);
     if (result.path.empty())
+    {
+        ReportFailedCreate("Material", dir);
         return GUID::Null();
+    }
 
     // Resolve through AssetManager, which registers the just-created file when
     // nothing has yet: a raw registry lookup finds nothing for an unregistered path.
@@ -115,31 +121,18 @@ GUID CreateAndAssignFreshMaterial(ECS::World& world, ECS::EntityHandle entity,
     return newGuid;
 }
 
-// Writes doc to disk at the given material asset path (matches
-// MaterialInspector::SaveDocToDisk). Returns true on success. When outJson is
-// non-null, also fills it with the serialized JSON written to disk.
-bool WriteDocToDisk(const std::filesystem::path& path,
+// Writes the edit from the asset's loaded document to `doc` into its file, through the writer the
+// Material Inspector uses. When outJson is non-null, also fills it with the file's text after the
+// write.
+bool WriteDocToDisk(const MaterialAsset& asset,
                     const MaterialDocument& doc,
                     std::string* outJson = nullptr)
 {
-    try
-    {
-        std::string text = SerializeMaterialDocumentForSave(doc);
-        std::ofstream out(path, std::ios::binary);
-        if (!out.is_open())
-        {
-            Logger::Log::Warning("EntityMaterialTextureAssign: failed to open '{}'", path.string());
-            return false;
-        }
-        out << text;
-        if (outJson)
-            *outJson = std::move(text);
-    }
-    catch (const std::exception& e)
-    {
-        Logger::Log::Warning("EntityMaterialTextureAssign: serialize failed: {}", e.what());
+    if (!MaterialRows::WriteMaterialEdit(asset, doc))
         return false;
-    }
+    std::vector<std::uint8_t> bytes;
+    if (outJson && MaterialRows::ReadMaterialFileSnapshot(asset.GetPath(), bytes))
+        outJson->assign(bytes.begin(), bytes.end());
     return true;
 }
 
@@ -168,15 +161,12 @@ bool RecreateMaterialFile(const std::filesystem::path& path, const std::string& 
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
 
+    if (!FileSystem::ReplaceFileContents(path, serializedJson))
     {
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out.is_open())
-        {
-            Logger::Log::Warning("EntityMaterialTextureAssign: failed to open '{}' for recreate",
-                                 path.string());
-            return false;
-        }
-        out << serializedJson;
+        Logger::Log::Warning("Material: {} could not be written, so the redo did not restore the material that the "
+                             "texture drop made. {}",
+                             path.string(), MaterialRows::kMaterialWriteFix);
+        return false;
     }
 
     auto& engine = EngineCore::GetInstance();
@@ -252,7 +242,7 @@ bool RewriteMaterialTextureSlot(const GUID& matGuid,
     doc.textures[std::string(slotKey)] = std::string(slotValue);
     doc.texturePaths.erase(std::string(slotKey)); // drop stale companion; back-fill re-derives
 
-    if (!WriteDocToDisk(matAsset->GetPath(), doc))
+    if (!WriteDocToDisk(*matAsset, doc))
         return false;
 
     (void)matAsset->Reload();
@@ -262,6 +252,17 @@ bool RewriteMaterialTextureSlot(const GUID& matGuid,
         rs->Materials().Compiler().Clear(matGuid);
         rs->Textures().UpdateMaterialTextures(matGuid, doc);
     }
+    return true;
+}
+
+bool ReplayTextureOnMeshAssign(ECS::World& world, const TextureOnMeshAssignState& state)
+{
+    if (state.createdNewMaterial && !RecreateMaterialFile(state.newMaterialPath, state.newMaterialJson))
+        return false;
+
+    SetEntityMaterialPointer(world, state.entity, state.newMaterialGuid);
+    const std::string slotValue = state.textureGuid.IsNull() ? std::string() : state.textureGuid.ToString();
+    (void)RewriteMaterialTextureSlot(state.newMaterialGuid, state.slotKey, slotValue);
     return true;
 }
 
@@ -352,7 +353,7 @@ bool AssignTextureToEntityMaterialSlot(ECS::World& world,
     doc.texturePaths.erase(slot);
 
     std::string serializedJson;
-    if (!WriteDocToDisk(matAsset->GetPath(), doc,
+    if (!WriteDocToDisk(*matAsset, doc,
                         createdNewMaterial ? &serializedJson : nullptr))
         return false;
 

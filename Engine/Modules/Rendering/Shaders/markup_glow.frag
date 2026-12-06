@@ -33,10 +33,11 @@ layout(push_constant) uniform PC {
     mat4 uModel;
     vec4 uColor; // rgb = the mark-up's color (linear), a = body alpha
     vec4 uRim;   // x = rim power, y = rim gain, z = rim budget, w = shape (0 box, 1 sphere, 2 mesh)
+    vec4 uEye;   // xyz = the eye relative to the render origin
 } pc;
 
 layout(location = 0) in vec3 vNormalWS;
-layout(location = 1) in vec3 vPositionWS;
+layout(location = 1) in vec3 vPositionRel; // relative to the render origin
 layout(location = 2) in vec2 vFacePoint;               // a box face's point in [-1, 1]; a mesh's rim in x
 layout(location = 3) flat in vec2 vFaceHalfExtents;    // the face's half extents (meters)
 
@@ -65,8 +66,8 @@ vec4 BodyColor(float alpha)
         // Toward the camera: from the point for a perspective view, against the view's forward
         // (row 2 of the view matrix, +Z forward) for an orthographic one.
         bool orthographic = cam.uP[3][3] > 0.5;
-        vec3 toCamera = orthographic ? -vec3(cam.uV[0][2], cam.uV[1][2], cam.uV[2][2])
-                                     : cam.uCameraPos.xyz - vPositionWS;
+        vec3 toCamera = orthographic ? -vec3(cam.uVRel[0][2], cam.uVRel[1][2], cam.uVRel[2][2])
+                                     : pc.uEye.xyz - vPositionRel;
         float nDotV = dot(normalize(vNormalWS), normalize(toCamera));
         float rim = MarkupGlowRim(nDotV, pc.uRim.x, pc.uRim.y);
         return vec4(pc.uColor.rgb * (alpha + pc.uRim.z * rim), alpha);

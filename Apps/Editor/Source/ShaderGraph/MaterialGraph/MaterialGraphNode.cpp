@@ -192,7 +192,7 @@ void MaterialGraphNode::BindSyntheticDetailRow(const Graph::Node& node, int extr
         if (!host)
             return;
         if (label)
-            label->SetTooltip("Click the swatch to pick the node's colour");
+            label->SetTooltip("Click the swatch to pick the node's color");
         const float rgb[3] = {static_cast<float>(node.Parameters.GetFloat("r", 1.0)),
                               static_cast<float>(node.Parameters.GetFloat("g", 1.0)),
                               static_cast<float>(node.Parameters.GetFloat("b", 1.0))};
@@ -206,7 +206,7 @@ void MaterialGraphNode::BindSyntheticDetailRow(const Graph::Node& node, int extr
         if (!swatch->HasClass("graph-detail-swatch-pickable"))
         {
             swatch->AddClass("graph-detail-swatch-pickable");
-            swatch->SetTooltip("Pick colour");
+            swatch->SetTooltip("Pick color");
             swatch->RegisterEventHandler(kEventMouseDown, [this](UIEvent& e)
             {
                 if (e.Button != 0)

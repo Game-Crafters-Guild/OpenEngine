@@ -20,11 +20,11 @@ ivec3 ge_UnpackInstanceSector(uint p0, uint p1)
                  bitfieldExtract(int(uz), 0, 21));
 }
 
-// A point local to the sector packed in (p0, p1), moved to the frame of the origin of
-// `originSector`. The integer sectors subtract first, so a near point stays exact at any distance.
-vec3 ge_SectorRelativePoint(vec3 local, uint p0, uint p1, ivec3 originSector)
+// A point local to `sector`, moved to the frame of the origin of `originSector`. The integer
+// sectors subtract first, so a near point stays exact at any distance.
+vec3 ge_SectorRelativePoint(vec3 local, ivec3 sector, ivec3 originSector)
 {
-    return vec3(ge_UnpackInstanceSector(p0, p1) - originSector) * GE_SECTOR_SIZE + local;
+    return vec3(sector - originSector) * GE_SECTOR_SIZE + local;
 }
 
 #endif // GE_INSTANCE_SECTOR_GLSL

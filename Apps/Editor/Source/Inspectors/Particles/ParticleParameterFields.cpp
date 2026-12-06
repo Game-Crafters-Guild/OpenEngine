@@ -229,8 +229,6 @@ void AddPhaseField(UIElement* parent, const FieldBinding& binding, const StackDo
 void AddVectorField(UIElement* parent, const FieldBinding& binding, const Mathematics::Vector3& initial)
 {
     const auto& field = *binding.Parameter.Presentation;
-    auto* row = InspectorUI::AddRow(parent);
-    InspectorUI::AddLabel(row, binding.Label, Tooltip(field).c_str());
     auto vector = std::make_unique<Vector3Field>();
     vector->AddClass("inspector-vector3");
     vector->SetDefaultValue(Rendering::Vector3(initial.x, initial.y, initial.z));
@@ -247,7 +245,7 @@ void AddVectorField(UIElement* parent, const FieldBinding& binding, const Mathem
                                { PreviewParameter(binding, write(value)); });
     vector->SetOnValueChanged([binding, write](const Rendering::Vector3& value)
                               { CommitParameter(binding, write(value)); });
-    InspectorUI::AddFieldContainer(row)->AddChild(std::move(vector));
+    InspectorUI::AddVector3Row(parent, binding.Label, Tooltip(field).c_str(), std::move(vector));
 }
 
 void AddTextField(UIElement* parent, const FieldBinding& binding, const char* initial)

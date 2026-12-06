@@ -232,6 +232,30 @@ TEST(SceneEnumLegacyInteger, AcceptsAValueThatFitsAndRefusesOneThatDoesNot)
     }
 }
 
+TEST(SceneEnumLegacyInteger, AcceptsNegativeZeroAsZeroAndRefusesOtherFloats)
+{
+    const ECS::FieldInfo field = ProbeModeField();
+    const Scene::IFieldSerializer* codec = Scene::FieldSerializerRegistry::Resolve(field);
+    ASSERT_NE(codec, nullptr);
+
+    auto read = [&](std::string_view text, SceneIntegerProbeMode& value, std::string& error)
+    { return codec->Read(text, reinterpret_cast<std::byte*>(&value), field, {}, &error); };
+
+    SceneIntegerProbeMode value = SceneIntegerProbeMode::On;
+    std::string error;
+    ASSERT_TRUE(read("-0", value, error)) << error;
+    EXPECT_EQ(value, SceneIntegerProbeMode::Off);
+
+    for (const auto text : {"0.0", "1.0", "nan", "inf", "-inf"})
+    {
+        value = SceneIntegerProbeMode::On;
+        error.clear();
+        EXPECT_FALSE(read(text, value, error)) << text;
+        EXPECT_EQ(value, SceneIntegerProbeMode::On) << text;
+        EXPECT_FALSE(error.empty()) << text;
+    }
+}
+
 // The registries are process-wide, so the probe joins them once. Registering per test would log
 // an override warning for every case after the first.
 void EnsureProbeRegistered()

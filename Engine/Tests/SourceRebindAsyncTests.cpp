@@ -19,6 +19,7 @@
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h" // AssetSourceDesc
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Jobs/JoinOnScopeExit.h"
 
@@ -180,8 +181,9 @@ TEST(SourceRebindAsync, RebindWithNothingInFlightCompletesInsideTheCall)
     const ProjectDirs projectB = MakeProject(root, "ProjectB", 2);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(&pool));
+    ASSERT_TRUE(assets.Initialize(&readQueue));
     ASSERT_TRUE(assets.RegisterSource(MakeSource(projectA, "project")));
     assets.WaitForStartupScan("project");
 
@@ -211,8 +213,9 @@ TEST(SourceRebindAsync, RejectedRebindChangesNothing)
     const ProjectDirs projectA = MakeProject(root, "ProjectA", 1);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(&pool));
+    ASSERT_TRUE(assets.Initialize(&readQueue));
     ASSERT_TRUE(assets.RegisterSource(MakeSource(projectA, "project")));
     assets.WaitForStartupScan("project");
 
@@ -239,8 +242,9 @@ TEST(SourceRebindAsync, RebindWithARunningDecodeReturnsBeforeTheDecodeDoes)
     WriteAssetFile(projectA.Assets, "hold_0.bin", "held inside its decode");
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(&pool));
+    ASSERT_TRUE(assets.Initialize(&readQueue));
 
     auto held = std::make_shared<HeldBinaryParser>();
     std::promise<void> release;
@@ -306,8 +310,9 @@ TEST(SourceRebindAsync, ASecondBeginForAnAliasWithAPendingEjectIsRefused)
     WriteAssetFile(projectA.Assets, "hold_0.bin", "held inside its decode");
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(&pool));
+    ASSERT_TRUE(assets.Initialize(&readQueue));
 
     auto held = std::make_shared<HeldBinaryParser>();
     std::promise<void> release;
@@ -381,8 +386,9 @@ TEST(SourceRebindAsync, ALoadRequestedWhileTheEjectIsPendingIsRefusedAndRetriesA
     WriteAssetFile(projectB.Assets, "shared_0.bin", "the incoming root's bytes");
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(&pool));
+    ASSERT_TRUE(assets.Initialize(&readQueue));
 
     auto held = std::make_shared<HeldBinaryParser>();
     std::promise<void> release;
@@ -459,8 +465,9 @@ TEST(SourceRebindAsync, RebindWaitsForAStoreSaveWithoutBlockingTheCaller)
 
     // One worker, so the save the registry submits cannot run until released.
     JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(&pool));
+    ASSERT_TRUE(assets.Initialize(&readQueue));
 
     AssetSourceDesc source = MakeSource(projectA, "project");
     source.AuthoritativeDbFile = projectA.Root / "AssetDatabase.assetdb";
@@ -511,8 +518,9 @@ TEST(SourceRebindAsync, UnregisterSourceCompletesThroughUpdate)
     const ProjectDirs projectA = MakeProject(root, "ProjectA", 1);
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(&pool));
+    ASSERT_TRUE(assets.Initialize(&readQueue));
     ASSERT_TRUE(assets.RegisterSource(MakeSource(projectA, "package-under-test")));
     assets.WaitForStartupScan("package-under-test");
 

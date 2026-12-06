@@ -24,8 +24,8 @@ inline void UnsetEnvVar(const char* key)
 #endif
 }
 
-/// Sets an environment variable for the enclosing scope and restores the prior
-/// state on every exit path.
+/// Sets an environment variable for the enclosing scope, or removes it for a null
+/// value, and restores the prior state on every exit path.
 ///
 /// The environment is process-wide, so a test that sets a fault-injection
 /// variable and clears it at the end of its body still leaks that variable
@@ -40,7 +40,10 @@ public:
         m_HadValue = previous != nullptr;
         if (previous)
             m_Saved = previous;
-        SetEnvVar(key, value);
+        if (value)
+            SetEnvVar(key, value);
+        else
+            UnsetEnvVar(key);
     }
 
     ~ScopedEnvVar()

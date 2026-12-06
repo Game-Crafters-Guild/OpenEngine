@@ -27,6 +27,7 @@
 #include <cmath>
 #include <format>
 #include <span>
+#include <vector>
 
 namespace GameEngine::TerrainECS
 {
@@ -40,7 +41,6 @@ PageStreaming::GeneratedHeightLattice MakeGeneratedHeightLattice(const TiledTerr
     {
     case Components::TerrainBaseSource::HeightmapAsset:
         lattice.Source = PageStreaming::GeneratedHeightSource::Heightmap;
-        lattice.Heightmap = tiled.Config.Base.Heightmap;
         lattice.AuthoredSizeX = tiled.Config.WorldSizeX;
         lattice.AuthoredSizeZ = tiled.Config.WorldSizeZ;
         break;
@@ -68,8 +68,10 @@ PageStreaming::GeneratedHeightLattice MakeGeneratedHeightLattice(const TiledTerr
                                                  : PageStreaming::GeneratedHeightSource::Flat;
         break;
     }
-    lattice.TerrainOriginX = tiled.WorldOriginX;
-    lattice.TerrainOriginZ = tiled.WorldOriginZ;
+    lattice.TerrainOriginX = tiled.BakeFrame().CornerX();
+    lattice.TerrainOriginZ = tiled.BakeFrame().CornerZ();
+    lattice.NoiseAnchorX = tiled.BakeFrame().AnchorX();
+    lattice.NoiseAnchorZ = tiled.BakeFrame().AnchorZ();
     lattice.TileWorldSize = tiled.Config.TileWorldSize;
     lattice.TileSamples = tiled.Config.TileConfig.HeightmapWidth;
     lattice.TilesX = tiled.Config.TilesPerAxisX;
@@ -84,6 +86,8 @@ uint64 GeneratedHeightIdentity(const PageStreaming::GeneratedHeightLattice& latt
     uint64 hash = HashCombine(0x9E3779B97F4A7C15ull, static_cast<uint64>(lattice.Source));
     hash = HashCombine(hash, std::bit_cast<uint32>(lattice.TerrainOriginX));
     hash = HashCombine(hash, std::bit_cast<uint32>(lattice.TerrainOriginZ));
+    hash = HashCombine(hash, std::bit_cast<uint32>(lattice.NoiseAnchorX));
+    hash = HashCombine(hash, std::bit_cast<uint32>(lattice.NoiseAnchorZ));
     hash = HashCombine(hash, std::bit_cast<uint32>(lattice.TileWorldSize));
     hash = HashCombine(hash, lattice.TileSamples);
     hash = HashCombine(hash, lattice.TilesX);
@@ -112,13 +116,15 @@ uint64 PlanetIdentity(float64 radius, uint32 faceSamples, const Components::Terr
 }
 
 
-// The surface pages of the terrain of `height` over the wedges of `views`, one texel a pixel
-// (kSurfacePageTargetPixels). The surface stores lie on the tile lattice, which a cooked height store
-// on its own grid does not.
+// The surface pages of the terrain of `height` over the wedges of `views`, one texel a pixel (kSurfacePageTargetPixels),
+// on the tile lattice, which a cooked height store on its own grid is not. With no view, or a `focalScale` of 0
+// (no view's camera is set yet), the stream keeps its last request, as the heights and the planet do.
 void RequestSurfacePages(TerrainSurfacePages& pages, const PagedTerrainRequest& height,
                          const TerrainSurfacePageSource& source, const TiledRenderExtent& extent,
                          std::span<const PageRequestCamera> views, float32 focalScale)
 {
+    if (focalScale <= 0.0f)
+        views = {};
     const PageStreaming::PageStoreLevel& level0 = source.Planes.front()->Levels().front();
     SurfacePagedRequest request;
     request.Terrain = height.Terrain;
@@ -128,17 +134,19 @@ void RequestSurfacePages(TerrainSurfacePages& pages, const PagedTerrainRequest& 
     request.Shape = height.Shape;
     request.Shape.SamplesX = level0.SamplesX;
     request.Shape.SamplesZ = level0.SamplesZ;
-    request.Shape.Level0TexelX = extent.WorldSizeX / static_cast<float32>(level0.SamplesX - 1u);
-    request.Shape.Level0TexelZ = extent.WorldSizeZ / static_cast<float32>(level0.SamplesZ - 1u);
-    const PageLevelView view =
-        MakePageLevelView(kPageLevelReferenceRows, 2.0f * std::atan(1.0f / focalScale), kSurfacePageTargetPixels);
+    request.Shape.LatticeSizeX = extent.WorldSizeX;
+    request.Shape.LatticeSizeZ = extent.WorldSizeZ;
+    const PageLevelView view = views.empty() ? PageLevelView{}
+                                             : MakePageLevelView(kPageLevelReferenceRows,
+                                                                 2.0f * std::atan(1.0f / focalScale),
+                                                                 kSurfacePageTargetPixels);
     pages.Request(request, views, view);
 }
-// The surface pages of planet `height` over the view wedges of `views`, generated from the default rows
-// of its relief, one texel a pixel (kSurfacePageTargetPixels).
+// The surface pages of planet `height` over the view wedges of `views` at the level view `view`, generated
+// from the default rows of its relief. With no view, the stream keeps its last request.
 void RequestPlanetSurfacePages(TerrainPages& pages, const PlanetPagedRequest& height,
                                const Components::TerrainPlanetRelief& relief, std::span<const PageRequestCamera> views,
-                               float32 fieldOfView)
+                               const PageLevelView& view)
 {
     const TerrainHeightRangeMeters range = PlanetHeightRangeMeters(relief);
     const Components::TerrainSurfaceRulesEffect rules = MakeDefaultPlanetSurfaceRules(range.Min, range.Max);
@@ -149,31 +157,29 @@ void RequestPlanetSurfacePages(TerrainPages& pages, const PlanetPagedRequest& he
     request.RulesIdentity = HashCombine(std::bit_cast<uint32>(range.Min), std::bit_cast<uint32>(range.Max));
     request.LayerChanged = height.OverlayChanged;
     request.LayerChangedSince = height.OverlayChangedSince;
-    pages.RequestPlanetSurface(request, views,
-                               MakePageLevelView(kPageLevelReferenceRows, fieldOfView, kSurfacePageTargetPixels));
+    pages.RequestPlanetSurface(request, views, view);
 }
 } // namespace
 
-void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice& device, uint32 planet,
-                              const Mathematics::Vector3& center, uint32 renderTerrain, std::string_view name,
+void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice& device, ECS::EntityHandle planet,
+                              const Mathematics::WorldPosition& center, uint32 renderTerrain, std::string_view name,
                               const Components::Terrain& terrain,
                               const Components::TerrainPlanetRelief& relief,
-                              std::span<const Mathematics::Vector3> cameras,
+                              std::span<const Mathematics::WorldPosition> cameras,
                               std::span<const PageRequestCamera> views, float32 focalScale)
 {
-    if (focalScale <= 0.0f || cameras.empty())
-        return;
     TerrainPages& pages = service.GetTerrainPages();
     const float64 radius = terrain.PlanetRadius;
     const float32 texel = terrain.SamplesPerMeter > 0.0f ? 1.0f / terrain.SamplesPerMeter : 0.0f;
     const uint32 faceSamples = PlanetFaceSamples(radius, texel);
     if (faceSamples == 0)
     {
-        pages.ReportRefusal(planet, std::format("{} does not stream height pages: a planet of radius {} m at {} "
-                                                "samples a meter passes the page store's samples a side; lower its "
-                                                "Samples Per Meter",
-                                                name.empty() ? std::string_view("A planet") : name, radius,
-                                                terrain.SamplesPerMeter));
+        pages.ReportPlanetRefusal(planet,
+                                  std::format("{} does not stream height pages: a planet of radius {} m at {} "
+                                              "samples a meter passes the page store's samples a side; lower its "
+                                              "Samples Per Meter",
+                                              name.empty() ? std::string_view("A planet") : name, radius,
+                                              terrain.SamplesPerMeter));
         return;
     }
 
@@ -217,18 +223,37 @@ void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice&
         request.OverlayChanged = overlay->Changed;
         request.OverlayChangedSince = overlay->ChangedSince;
     }
+    // No view renders this frame: the planet stays requested with no camera, so its collision keeps its ground
+    // and its surface stream keeps its last request.
+    if (focalScale <= 0.0f || cameras.empty())
+    {
+        pages.RequestPlanet(request, {}, PageLevelView{});
+        if (request.GpuPages)
+            RequestPlanetSurfacePages(pages, request, relief, {}, PageLevelView{});
+        return;
+    }
+    // The pages read the cameras and the views from the planet's center: each is subtracted in double, and
+    // a camera is rounded once.
+    std::vector<Mathematics::Vector3> planetCameras;
+    planetCameras.reserve(cameras.size());
+    for (const Mathematics::WorldPosition& camera : cameras)
+        planetCameras.push_back(camera - center);
+    std::vector<PageRequestCamera> planetViews(views.begin(), views.end());
+    for (PageRequestCamera& planetView : planetViews)
+        planetView.Position = Mathematics::WorldPosition{} + planetView.Position.ExactOffsetFrom(center);
     const float32 fieldOfView = 2.0f * std::atan(1.0f / focalScale);
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, fieldOfView, terrain.TargetPixelError);
-    pages.RequestPlanet(request, cameras, view);
+    pages.RequestPlanet(request, planetCameras, view);
     if (request.GpuPages)
-        RequestPlanetSurfacePages(pages, request, relief, views, fieldOfView);
+        RequestPlanetSurfacePages(pages, request, relief, planetViews,
+                                  MakePageLevelView(kPageLevelReferenceRows, fieldOfView, kSurfacePageTargetPixels));
 }
 
 void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice& device, TiledTerrainData& tiled,
                               const TiledRenderExtent& extent, const TerrainHandle& renderTerrain,
                               std::string_view name, float32 originY, float32 heightScale, float32 targetPixelError,
-                              std::span<const Mathematics::Vector3> cameras, std::span<const PageRequestCamera> views,
-                              float32 focalScale)
+                              std::span<const Mathematics::WorldPosition> cameras,
+                              std::span<const PageRequestCamera> views, float32 focalScale)
 {
     const bool gpuReadsPages = !CBTTerrain::CBTDeviceRunsNarrowArm(
         device.PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
@@ -265,13 +290,18 @@ void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice&
         else if (base.Heightmap && !base.Heightmap->IsEmpty() &&
                  service.GetHeightPageStores().NeverOpensStore(base.HeightmapGuid))
         {
-            // No store will open: its CPU pages read the decoded heightmap on the tile lattice, as its
-            // tiles do. The provider holds the decoded field, so its address names it while it streams.
+            // No store will open: its pages read the decoded heightmap on the tile lattice, as its tiles do.
+            // Every provider of the decode reads its one mip chain, whose address names the source while it
+            // streams. A stale base has no chain and pages nothing until the extraction provisions it again.
             lattice = MakeGeneratedHeightLattice(tiled);
-            request.SourceIdentity = GeneratedHeightIdentity(lattice);
-            samplesX = lattice.TilesX * (lattice.TileSamples - 1u) + 1u;
-            samplesZ = lattice.TilesZ * (lattice.TileSamples - 1u) + 1u;
-            decoded = true;
+            lattice.Heightmap = service.ResolveHeightmapMips(base);
+            if (lattice.Heightmap)
+            {
+                request.SourceIdentity = GeneratedHeightIdentity(lattice);
+                samplesX = lattice.TilesX * (lattice.TileSamples - 1u) + 1u;
+                samplesZ = lattice.TilesZ * (lattice.TileSamples - 1u) + 1u;
+                decoded = true;
+            }
         }
     }
 
@@ -320,10 +350,9 @@ void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice&
     request.OverlayVersion = tiled.PageOverlayVersion;
     request.OverlayChanged = tiled.PageOverlayChanged;
     request.OverlayChangedSince = tiled.PageOverlayChangedSince;
-    request.Shape.OriginX = tiled.WorldOriginX;
-    request.Shape.OriginZ = tiled.WorldOriginZ;
-    request.Shape.Level0TexelX = extent.WorldSizeX / static_cast<float32>(samplesX - 1u);
-    request.Shape.Level0TexelZ = extent.WorldSizeZ / static_cast<float32>(samplesZ - 1u);
+    request.Shape.Corner = tiled.Corner();
+    request.Shape.LatticeSizeX = extent.WorldSizeX;
+    request.Shape.LatticeSizeZ = extent.WorldSizeZ;
     request.Shape.SamplesX = samplesX;
     request.Shape.SamplesZ = samplesZ;
     const float32 low = tiled.CachedGlobalMinH * heightScale + originY;
@@ -337,21 +366,20 @@ void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice&
                                                                     targetPixelError)
                                                 : PageLevelView{};
     pages.Request(request, cameras, view);
-    if (TerrainSurfaceIsPaged(inputs, tiled.SurfacePages) && focalScale > 0.0f && !views.empty())
+    if (TerrainSurfaceIsPaged(inputs, tiled.SurfacePages))
         RequestSurfacePages(pages.Surface(), request, tiled.SurfacePages, extent, views, focalScale);
 }
 
 void UpdateHeightPages(TerrainService& service, TerrainRenderFeature& terrainFeature, TerrainPageFeature& pages,
-                       uint64 frameIndex, float32 deltaSeconds, uint32 framesInFlight)
+                       uint64 frameIndex, float32 deltaSeconds, bool teleport, uint32 framesInFlight)
 {
     TerrainPages& heightPages = service.GetTerrainPages();
-    heightPages.Update(frameIndex, deltaSeconds, false, framesInFlight);
+    heightPages.Update(frameIndex, deltaSeconds, teleport, framesInFlight);
     heightPages.RestartOnDeviceEpoch(pages.DeviceEpoch());
     pages.Publish(heightPages);
-    for (const HeightPageDirtyRect& rect : heightPages.DirtyRects())
-        terrainFeature.AccumulateAtlasHeightDirtyUV(TerrainHandle{rect.Terrain, rect.TerrainGeneration}, rect.MinU,
-                                                    rect.MinV, rect.MaxU, rect.MaxV);
-    heightPages.DirtyRects().clear();
+    for (const HeightPageChange& change : heightPages.HeightChanges())
+        terrainFeature.AccumulateHeightChanges(TerrainHandle{change.Terrain, change.TerrainGeneration}, change.Cells);
+    heightPages.HeightChanges().clear();
     if (heightPages.PlanetDirtyRegions().Count != 0u)
         service.AccumulatePlanetPageDirtyRegions(heightPages.PlanetDirtyRegions());
     heightPages.PlanetDirtyRegions() = {};

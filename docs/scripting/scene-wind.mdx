@@ -1,0 +1,135 @@
+---
+title: Scene wind
+description: The one wind of a scene, how its direction, speed, gusts and layers by height are set, and how a script reads the wind at a point and changes it.
+sidebar:
+  order: 12
+---
+
+A scene has one wind. The `SceneWind` component sets it: the direction the air moves to, its speed, its gusts, and up to four layers of wind by height. A script reads the wind at any point in the world and changes it by setting the component.
+
+A scene without a `SceneWind` has the default wind: 8 meters per second toward 30 degrees, with moderate gusts. If a scene has more than one `SceneWind`, the one on the entity with the lowest handle applies, and the log names it with a warning. Handles compare by version first and then by index, so the entity `7:1` comes before `3:2`. Remove the others.
+
+The engine's grass, trees, water and clouds have their own wind settings. They do not read the scene wind yet.
+
+Add Component does not list `SceneWind`. Add it to an entity in the scene file (the lines in [Layers by height](#layers-by-height)) or from a script.
+
+## The SceneWind component
+
+| Field | Unit | Default | What it does |
+|---|---|---|---|
+| `BlowsToward` | degrees | 30 | The direction the air moves to. 0 is +X (east) and 90 is +Z (north). Any angle: it wraps. |
+| `Speed` | meters per second, 0 to 200 | 8 | The steady speed at height 0. 8 is a fresh breeze and 20 is a gale. |
+| `Gustiness` | 0 to 1 | 0.35 | The share of the speed that rises and falls. At 0.35 the wind moves between 65% and 135% of its speed, and averages its speed. |
+| `GustSize` | meters, 1 to 10000 | 70 | The length of the largest gust. |
+| `GustSeed` | none | 3 | Picks the gust pattern. Two scenes with the same seed have the same gusts. |
+| `LayerCount` | 0 to 4 | 0 | The number of layers in use, from the first. |
+| `Layers` | | | Four slots. Each layer has a `Height` in meters (world Y on a flat world, meters above the radius on a planet), a `BlowsToward` and a `Speed` from 0 to 200 meters per second. |
+
+`BlowsToward` names where the air goes, not where it comes from. A weather report names where the wind comes from, so a north wind of a weather report is a `BlowsToward` of -90.
+
+Each value has one range, the same in the Inspector and in the engine. A value out of its range is replaced by the nearest valid value, and the log gives the field and the range: a speed is 0 to 200 meters per second, a gustiness 0 to 1, a gust size 1 to 10000 meters, and a layer count 0 to 4. A direction wraps into 0 to 360 degrees, so 450 is 90 and -90 is 270. A height and a gust seed take any number. A value that is not a number is replaced: a speed and a layer's values by 0, the other values by their defaults.
+
+## Gusts
+
+The wind now at a point is the steady wind times a gust factor:
+
+```text title="The wind now"
+now = steady x (1 + Gustiness x gust)
+```
+
+The gust is a value from -1 to 1 that rises and falls over the ground in a pattern of gusts up to `GustSize` meters long. Over the ground it averages 0, so the wind now averages the steady wind, and `SampleMean` is the mean of `SampleNow`. On a flat world the pattern moves downwind with the air, so a gust reaches a field, a flag and a sail at the same moment. When the wind turns, the gusts that are there stay where they are and move off in the new direction. The steady wind never changes direction with a gust: a gust only changes the speed.
+
+The gusts move on the engine's animation clock. The clock does not jump after a slow frame, and it runs while the game is paused in the editor.
+
+## Layers by height
+
+With no layer, the wind is the same at every height. The component's own fields are the wind at height 0, and each layer is the wind at its height. Between two heights the wind is the blend of the two. Below the lowest height and above the highest, that height's wind holds. A layer at height 0 holds at 0 and above. The layers can be in any order in the component.
+
+```text title="A wind that turns and grows with height"
+SceneWind.BlowsToward = 30
+SceneWind.Speed = 6
+SceneWind.LayerCount = 2
+SceneWind.Layers0.Height = 500
+SceneWind.Layers0.BlowsToward = 60
+SceneWind.Layers0.Speed = 14
+SceneWind.Layers1.Height = 3000
+SceneWind.Layers1.BlowsToward = 75
+SceneWind.Layers1.Speed = 30
+```
+
+A layer with a speed of 0 at the top of the air stops the wind above it.
+
+## On a planet
+
+On a flat world, the height is the world Y and the wind is level. In a scene with a planet terrain, the wind follows the planet's surface. Up points away from the planet's center, and the height is the distance above the planet's radius. East goes around the planet's axis (the world Y axis), and north goes toward the top pole. A wind toward 0 degrees goes around the planet like a trade wind. The wind gets weaker toward the poles and is 0 at the poles, where east has no direction.
+
+On a planet the gust pattern is the flat world's pattern, read at the point's world X and Z and moving in world X and Z. So on a planet the gusts do not follow the steady wind: where the wind blows along a meridian, the pattern moves across it. The gust pattern on a planet is not final.
+
+## Read the wind from a script
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="WindECS/WindScriptApi.h"
+Mathematics::Vector3 SampleNow(ECS::World& world, Mathematics::WorldPosition point);
+WindSample SampleMean(ECS::World& world, Mathematics::WorldPosition point);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+public static Vector3 SampleNow(WorldPosition point);
+public static WindSample SampleMean(WorldPosition point);
+```
+
+::::
+:::::
+
+`SampleNow` gives the wind at a point now, with the gust of this moment, in meters per second in world axes. Use it for what the wind pushes: a sail, a flag, smoke, or a thrown object.
+
+`SampleMean` gives the steady wind at a point, without the gust, and the gustiness there. `WindSample` holds the steady `Velocity` in meters per second and the `Gustiness` from 0 to 1. Use it for what follows the wind slowly: the sound of the wind, a weather display, or the sea.
+
+Call both on the main thread or in a system. The wind is built once at the start of each frame, so two calls in one frame at one point give the same answer.
+
+```csharp title="Push a sail with the wind"
+Vector3 wind = Wind.SampleNow(boatPosition);
+float push = Vector3.Dot(wind, sailNormal) * sailArea;
+```
+
+```csharp title="Play the sound of the wind louder where the air is fast and gusty"
+WindSample air = Wind.SampleMean(listenerPosition);
+windLoop.Volume = air.Velocity.Length() / 20f + air.Gustiness * 0.3f;
+```
+
+## Change the wind from a script
+
+Set the fields of the scene's `SceneWind`. The wind changes from the next frame, for every reader.
+
+```csharp title="Bring in a storm over a minute"
+public partial struct StormSystem : IEntitySystem
+{
+    void Execute(ref SceneWind wind, float deltaTime)
+    {
+        wind.Speed = MathF.Min(wind.Speed + deltaTime * 12f / 60f, 20f);
+        wind.Gustiness = MathF.Min(wind.Gustiness + deltaTime * 0.4f / 60f, 0.75f);
+    }
+}
+```
+
+In C++, write the component of the entity that holds it:
+
+```cpp title="Turn the wind to blow toward the harbor"
+world.Query<ECS::Write<Components::SceneWind>>().Each(
+    [](Components::SceneWind& wind) { wind.BlowsToward = 210.0f; });
+```
+
+A scene without a `SceneWind` gets one when a script adds the component to an entity.
+
+## Check the wind at a point
+
+The editor's `sample_wind` tool, which the `ge` command line and the MCP server call, gives the steady wind, the gustiness and the wind now at world points, with the wind that answered. It reads the same wind as `Wind.SampleMean` and `Wind.SampleNow`.
+
+```text title="The wind at two points"
+node mcp/ge.mjs sample_wind --points "[[0, 2, 0], [250, 40, -120]]"
+```

@@ -1,18 +1,25 @@
 #include "Assets/HlodCache.h"
+
 #include "Assets/ModelAsset.h"
+#include "EngineLogCapture.h"
+#include "FileSystem/FileSystem.h"
+#include "Memory/AllocationCountScope.h"
+#include "Platform/Process.h"
+#include "PublishTemporaryNameCapture.h"
 #include "Scene/SceneValue.h"
 
-#include <gtest/gtest.h>
-
-#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
+#include <string>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 using namespace GameEngine::Hlod;
@@ -22,14 +29,16 @@ namespace {
 
 GUID Guid(const char* s) { return GUID::Derive(GUID::Null(), s); }
 
+// The anchor of a cluster within 16,384 m of the origin on every axis.
+constexpr Mathematics::Vector3Int kNoAnchor{};
+
 BakedMemberRef MakeMember(const char* id, uint64 contentHash, const char* material) {
     BakedMemberRef m;
     m.StableId = Guid(id);
     m.MeshContentHash = contentHash;
     m.MaterialGuid = Guid(material);
     m.MeshHandleKey = 0x1234;
-    for (int i = 0; i < 16; ++i) m.Transform[i] = (i % 5 == 0) ? 1.0f : 0.0f;
-    m.Transform[12] = 3.0f; m.Transform[13] = 4.0f; m.Transform[14] = 5.0f;
+    m.Transform[3][0] = 3.0f; m.Transform[3][1] = 4.0f; m.Transform[3][2] = 5.0f;
     m.ChosenLod = 2u;
     m.CastsShadow = 1u;
     return m;
@@ -58,24 +67,25 @@ BakedSubmesh MakeSubmesh(const char* material, uint32 verts, bool withColor, boo
 HlodBakedScene MakeScene() {
     HlodBakedScene scene;
     scene.CellSize = 64.0f;
-    scene.GridOrigin[0] = 1.0f; scene.GridOrigin[1] = 2.0f; scene.GridOrigin[2] = 3.0f;
+    scene.GridOrigin = Mathematics::WorldPosition{1.0, 2.0, 3.0};
 
     BakedCluster c0;
     c0.Cell = {1, -2, 3};
-    c0.SphereCenter[0] = 10.0f; c0.SphereRadius = 5.5f;
-    c0.BoundsMin[0] = 0.0f; c0.BoundsMax[0] = 20.0f;
+    c0.AnchorSector = Mathematics::Vector3Int(293, 0, -7);
+    c0.SphereCenter.x = 10.0f; c0.SphereRadius = 5.5f;
+    c0.BoundsMin.x = 0.0f; c0.BoundsMax.x = 20.0f;
     c0.Members = {MakeMember("e/0", 0xAA, "m/a"), MakeMember("e/1", 0xBB, "m/b")};
-    c0.ClusterSourceHash = ComputeClusterSourceHash(c0.Members);
+    c0.ClusterSourceHash = ComputeClusterSourceHash(c0.AnchorSector, c0.Members);
     c0.Submeshes = {MakeSubmesh("m/a", 6, /*color*/ true, /*uv1*/ false),
                     MakeSubmesh("m/b", 5, /*color*/ false, /*uv1*/ true)};
 
     BakedCluster c1;
     c1.Cell = {4, 0, 0};
-    c1.SphereCenter[0] = 60.0f; c1.SphereRadius = 2.0f;
+    c1.SphereCenter.x = 60.0f; c1.SphereRadius = 2.0f;
     c1.Members = {MakeMember("e/2", 0xCC, "m/c")};
     c1.Members[0].RenderLayers = Rendering::RenderLayerMask::FromLayer(5);
     c1.RenderLayers = Rendering::RenderLayerMask::FromLayer(5);
-    c1.ClusterSourceHash = ComputeClusterSourceHash(c1.Members);
+    c1.ClusterSourceHash = ComputeClusterSourceHash(c1.AnchorSector, c1.Members);
     c1.Submeshes = {MakeSubmesh("m/c", 4, false, false)};
 
     scene.Clusters = {c0, c1};
@@ -113,6 +123,25 @@ std::string ReadAllBytes(const fs::path& p) {
     std::ostringstream ss;
     ss << is.rdbuf();
     return ss.str();
+}
+
+struct CutRead {
+    HlodCacheStatus Status = HlodCacheStatus::Missing;
+    uint64 Allocations = 0;
+};
+
+// Writes the first `size` bytes of `bytes` to `file`, then reads it and counts the allocations of the read.
+CutRead ReadCutFile(const fs::path& file, const std::string& bytes, size_t size) {
+    {
+        std::ofstream os(file, std::ios::binary | std::ios::trunc);
+        os.write(bytes.data(), static_cast<std::streamsize>(size));
+    }
+    CutRead result;
+    HlodBakedScene loaded;
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    result.Status = ReadHlodCache(file, nullptr, loaded);
+    result.Allocations = scope.Count();
+    return result;
 }
 
 } // namespace
@@ -205,13 +234,89 @@ TEST_F(HlodCacheTest, TruncatedBlobRejected) {
     }
 }
 
-TEST_F(HlodCacheTest, WrongMagicIsFormatMismatch) {
+TEST_F(HlodCacheTest, WrongMagicIsNotAHlodFile) {
     std::ofstream os(File(), std::ios::binary | std::ios::trunc);
     const uint32 garbage[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
     os.write(reinterpret_cast<const char*>(garbage), sizeof(garbage));
     os.close();
     HlodBakedScene loaded;
+    EXPECT_EQ(ReadHlodCache(File(), nullptr, loaded), HlodCacheStatus::NotHlodFile);
+}
+
+// A whole file of format version 2 (32-bit grid origin, no cluster anchors) with no cluster.
+TEST_F(HlodCacheTest, VersionTwoFileIsFormatMismatch) {
+    std::ofstream os(File(), std::ios::binary | std::ios::trunc);
+    const uint32 magic = 0x4745484Cu;
+    const uint32 version = 2u;
+    const uint64 sourceHash = 0x1u;
+    const uint64 configHash = 0x2u;
+    const float cellSize = 64.0f;
+    const float gridOrigin[3] = {0.0f, 0.0f, 0.0f};
+    const uint32 clusterCount = 0u;
+    os.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+    os.write(reinterpret_cast<const char*>(&version), sizeof(version));
+    os.write(reinterpret_cast<const char*>(&sourceHash), sizeof(sourceHash));
+    os.write(reinterpret_cast<const char*>(&configHash), sizeof(configHash));
+    os.write(reinterpret_cast<const char*>(&cellSize), sizeof(cellSize));
+    os.write(reinterpret_cast<const char*>(gridOrigin), sizeof(gridOrigin));
+    os.write(reinterpret_cast<const char*>(&clusterCount), sizeof(clusterCount));
+    os.close();
+    HlodBakedScene loaded;
     EXPECT_EQ(ReadHlodCache(File(), nullptr, loaded), HlodCacheStatus::FormatMismatch);
+}
+
+// A cluster 300 km out: its anchor sector, frame center and the grid origin come back bit for bit.
+TEST_F(HlodCacheTest, RoundTripKeepsAnchorsAndCentersBitForBit) {
+    HlodBakedScene scene = MakeScene();
+    scene.GridOrigin = Mathematics::WorldPosition{300000.0625, -1.5, 299999.987};
+    scene.Clusters[0].AnchorSector = Mathematics::Vector3Int(293, 0, 293);
+    scene.Clusters[0].SphereCenter = Mathematics::Vector3{-31.988f, 2.0f, -32.013f};
+    ASSERT_TRUE(WriteHlodCache(File(), scene));
+
+    HlodBakedScene loaded;
+    ASSERT_EQ(ReadHlodCache(File(), nullptr, loaded), HlodCacheStatus::Hit);
+    EXPECT_EQ(loaded.GridOrigin, scene.GridOrigin);
+    ASSERT_EQ(loaded.Clusters.size(), scene.Clusters.size());
+    for (size_t c = 0; c < scene.Clusters.size(); ++c) {
+        const BakedCluster& a = scene.Clusters[c];
+        const BakedCluster& b = loaded.Clusters[c];
+        EXPECT_EQ(a.AnchorSector, b.AnchorSector) << "cluster " << c;
+        EXPECT_EQ(std::bit_cast<uint32>(a.SphereCenter.x), std::bit_cast<uint32>(b.SphereCenter.x));
+        EXPECT_EQ(std::bit_cast<uint32>(a.SphereCenter.y), std::bit_cast<uint32>(b.SphereCenter.y));
+        EXPECT_EQ(std::bit_cast<uint32>(a.SphereCenter.z), std::bit_cast<uint32>(b.SphereCenter.z));
+        for (size_t member = 0; member < a.Members.size(); ++member)
+            EXPECT_EQ(a.Members[member].Transform, b.Members[member].Transform);
+    }
+}
+
+// The reader checks a spatial value before use: a cluster center that is not a number is Corrupt.
+TEST_F(HlodCacheTest, NonFiniteClusterCenterIsCorrupt) {
+    HlodBakedScene scene = MakeScene();
+    scene.Clusters[1].SphereCenter.y = std::numeric_limits<float>::quiet_NaN();
+    ASSERT_TRUE(WriteHlodCache(File(), scene));
+    HlodBakedScene loaded;
+    EXPECT_EQ(ReadHlodCache(File(), nullptr, loaded), HlodCacheStatus::Corrupt);
+    EXPECT_TRUE(loaded.Clusters.empty());
+}
+
+// A member transform that is not finite is Corrupt.
+TEST_F(HlodCacheTest, NonFiniteMemberTransformIsCorrupt) {
+    HlodBakedScene scene = MakeScene();
+    scene.Clusters[0].Members[1].Transform[3][2] = std::numeric_limits<float>::infinity();
+    ASSERT_TRUE(WriteHlodCache(File(), scene));
+    HlodBakedScene loaded;
+    EXPECT_EQ(ReadHlodCache(File(), nullptr, loaded), HlodCacheStatus::Corrupt);
+    EXPECT_TRUE(loaded.Clusters.empty());
+}
+
+// A proxy vertex position that is not finite is Corrupt.
+TEST_F(HlodCacheTest, NonFiniteProxyVertexIsCorrupt) {
+    HlodBakedScene scene = MakeScene();
+    scene.Clusters[1].Submeshes[0].Vertices[2].Position[1] = std::numeric_limits<float>::quiet_NaN();
+    ASSERT_TRUE(WriteHlodCache(File(), scene));
+    HlodBakedScene loaded;
+    EXPECT_EQ(ReadHlodCache(File(), nullptr, loaded), HlodCacheStatus::Corrupt);
+    EXPECT_TRUE(loaded.Clusters.empty());
 }
 
 TEST_F(HlodCacheTest, OutOfBoundsIndexRejected) {
@@ -224,6 +329,47 @@ TEST_F(HlodCacheTest, OutOfBoundsIndexRejected) {
     EXPECT_TRUE(loaded.Clusters.empty());
 }
 
+// A count larger than the bytes after it is Corrupt before the reader allocates for it. A file cut just after
+// a count reads with the allocations of the same file cut inside that count.
+TEST_F(HlodCacheTest, CountPastTheFileEndIsCorruptBeforeAllocation) {
+    HlodBakedScene noCluster = MakeScene();
+    noCluster.Clusters.clear();
+    ASSERT_TRUE(WriteHlodCache(File(), noCluster));
+    const size_t clusterCountEnd = ReadAllBytes(File()).size();
+
+    HlodBakedScene emptyCluster = MakeScene();
+    emptyCluster.Clusters.resize(1);
+    emptyCluster.Clusters[0].Members.clear();
+    emptyCluster.Clusters[0].Submeshes.clear();
+    ASSERT_TRUE(WriteHlodCache(File(), emptyCluster));
+    const size_t submeshCountEnd = ReadAllBytes(File()).size();
+    const size_t memberCountEnd = submeshCountEnd - sizeof(uint32);
+
+    HlodBakedScene noMember = MakeScene();
+    noMember.Clusters[0].Members.clear();
+    ASSERT_TRUE(WriteHlodCache(File(), noMember));
+    const std::string noMemberBytes = ReadAllBytes(File());
+    ASSERT_TRUE(WriteHlodCache(File(), MakeScene()));
+    const std::string sceneBytes = ReadAllBytes(File());
+
+    struct Case {
+        const char* Count;
+        const std::string& Bytes;
+        size_t CountEnd;
+    };
+    const Case cases[] = {{"clusters", sceneBytes, clusterCountEnd},
+                          {"members", sceneBytes, memberCountEnd},
+                          {"submeshes", noMemberBytes, submeshCountEnd}};
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.Count);
+        const CutRead insideCount = ReadCutFile(File(), c.Bytes, c.CountEnd - 1);
+        const CutRead afterCount = ReadCutFile(File(), c.Bytes, c.CountEnd);
+        EXPECT_EQ(insideCount.Status, HlodCacheStatus::Corrupt);
+        EXPECT_EQ(afterCount.Status, HlodCacheStatus::Corrupt);
+        EXPECT_EQ(afterCount.Allocations, insideCount.Allocations);
+    }
+}
+
 TEST_F(HlodCacheTest, MissingFileReported) {
     HlodBakedScene loaded;
     EXPECT_EQ(ReadHlodCache(m_Dir / "nope.gehlod", nullptr, loaded), HlodCacheStatus::Missing);
@@ -234,50 +380,50 @@ TEST_F(HlodCacheTest, MissingFileReported) {
 TEST(HlodClusterSourceHash, PerturbingAnyMemberFieldChangesHash) {
     std::vector<BakedMemberRef> base = {MakeMember("e/0", 0xAA, "m/a"),
                                         MakeMember("e/1", 0xBB, "m/b")};
-    const uint64 h0 = ComputeClusterSourceHash(base);
+    const uint64 h0 = ComputeClusterSourceHash(kNoAnchor, base);
 
     auto perturbed = base;
-    perturbed[0].Transform[12] += 1.0f; // moved member
-    EXPECT_NE(ComputeClusterSourceHash(perturbed), h0);
+    perturbed[0].Transform[3][0] += 1.0f; // moved member
+    EXPECT_NE(ComputeClusterSourceHash(kNoAnchor, perturbed), h0);
 
     perturbed = base;
     perturbed[0].MeshContentHash ^= 0x1; // content changed
-    EXPECT_NE(ComputeClusterSourceHash(perturbed), h0);
+    EXPECT_NE(ComputeClusterSourceHash(kNoAnchor, perturbed), h0);
 
     perturbed = base;
     perturbed[0].MaterialGuid = Guid("m/reassigned"); // material reassignment (C3)
-    EXPECT_NE(ComputeClusterSourceHash(perturbed), h0);
+    EXPECT_NE(ComputeClusterSourceHash(kNoAnchor, perturbed), h0);
 
     perturbed = base;
     perturbed[0].MeshHandleKey ^= 0x1; // mesh handle / submesh selector
-    EXPECT_NE(ComputeClusterSourceHash(perturbed), h0);
+    EXPECT_NE(ComputeClusterSourceHash(kNoAnchor, perturbed), h0);
 
     perturbed = base;
     perturbed[0].ChosenLod += 1; // chosen LOD
-    EXPECT_NE(ComputeClusterSourceHash(perturbed), h0);
+    EXPECT_NE(ComputeClusterSourceHash(kNoAnchor, perturbed), h0);
 
     perturbed = base;
     perturbed[0].RenderLayers = Rendering::RenderLayerMask::FromLayer(3); // layer edit
-    EXPECT_NE(ComputeClusterSourceHash(perturbed), h0);
+    EXPECT_NE(ComputeClusterSourceHash(kNoAnchor, perturbed), h0);
+
+    // The cluster's anchor is part of the key.
+    EXPECT_NE(ComputeClusterSourceHash(Mathematics::Vector3Int(0, 0, 1), base), h0);
 
     // Unrelated: re-hashing the untouched set is stable.
-    EXPECT_EQ(ComputeClusterSourceHash(base), h0);
+    EXPECT_EQ(ComputeClusterSourceHash(kNoAnchor, base), h0);
 }
 
 TEST(HlodClusterSourceHash, SubGridTransformNoiseDoesNotStale) {
     std::vector<BakedMemberRef> base = {MakeMember("e/0", 0xAA, "m/a")};
-    const uint64 h0 = ComputeClusterSourceHash(base);
+    const uint64 h0 = ComputeClusterSourceHash(kNoAnchor, base);
     auto jittered = base;
-    jittered[0].Transform[12] += 1e-6f; // below the 1/4096 quantization grid
-    EXPECT_EQ(ComputeClusterSourceHash(jittered), h0);
+    jittered[0].Transform[3][0] += 1e-6f; // below the 1/4096 quantization grid
+    EXPECT_EQ(ComputeClusterSourceHash(kNoAnchor, jittered), h0);
 }
 
-// A reload recomputes the C3 hash from WorldTransforms parsed back out of the
-// scene file, and serialization drift lives in the world-ABSOLUTE translation
-// (the cluster-origin subtraction cannot cancel it). The scene serializer writes
-// shortest-exact (std::to_chars via FormatFloat3) and parses correctly-rounded
-// (strtof), so the round trip must be bit-exact even at large world coordinates —
-// otherwise an unmodified scene would reload permanently members-only.
+// A reload hashes the world-absolute translations read back from the scene file. FormatFloat3 writes the shortest
+// exact text, and ParseFloat3 reads each part as a double, then rounds it to a float. The round trip must keep every
+// bit at large coordinates, or an unmodified scene always reloads members-only.
 TEST(HlodClusterSourceHash, StableAcrossSceneFloatRoundTripAtLargeCoordinates) {
     const float coords[] = {1500.0f,
                             1234.5678f,
@@ -297,20 +443,20 @@ TEST(HlodClusterSourceHash, StableAcrossSceneFloatRoundTripAtLargeCoordinates) {
     // Hash level: a member translated ~1.5 km from the origin keeps an identical
     // cluster source hash after its translation makes the save→load round trip.
     std::vector<BakedMemberRef> base = {MakeMember("e/far", 0xAA, "m/a")};
-    base[0].Transform[12] = 1500.03125f;
-    base[0].Transform[13] = 12.7f;
-    base[0].Transform[14] = -1499.4f;
-    const uint64 h0 = ComputeClusterSourceHash(base);
+    base[0].Transform[3][0] = 1500.03125f;
+    base[0].Transform[3][1] = 12.7f;
+    base[0].Transform[3][2] = -1499.4f;
+    const uint64 h0 = ComputeClusterSourceHash(kNoAnchor, base);
 
     auto reloaded = base;
     const std::string text = Scene::FormatFloat3(
-        base[0].Transform[12], base[0].Transform[13], base[0].Transform[14]);
+        base[0].Transform[3][0], base[0].Transform[3][1], base[0].Transform[3][2]);
     Scene::Float3 parsed{};
     ASSERT_TRUE(Scene::ParseFloat3(text, parsed));
-    reloaded[0].Transform[12] = parsed.X;
-    reloaded[0].Transform[13] = parsed.Y;
-    reloaded[0].Transform[14] = parsed.Z;
-    EXPECT_EQ(ComputeClusterSourceHash(reloaded), h0);
+    reloaded[0].Transform[3][0] = parsed.X;
+    reloaded[0].Transform[3][1] = parsed.Y;
+    reloaded[0].Transform[3][2] = parsed.Z;
+    EXPECT_EQ(ComputeClusterSourceHash(kNoAnchor, reloaded), h0);
 }
 
 TEST(HlodConfigHash, PerturbingConfigChangesHash) {
@@ -325,7 +471,7 @@ TEST(HlodConfigHash, PerturbingConfigChangesHash) {
     EXPECT_NE(ComputeHlodConfigHash(c), h0);
     c = base; c.VbBudgetBytes += 1;
     EXPECT_NE(ComputeHlodConfigHash(c), h0);
-    c = base; c.GridOrigin[1] += 1.0f;
+    c = base; c.GridOrigin.Y += 1.0;
     EXPECT_NE(ComputeHlodConfigHash(c), h0);
 
     EXPECT_EQ(ComputeHlodConfigHash(base), h0);
@@ -366,4 +512,47 @@ TEST(HlodConfigHash, FoldsBakerVersion) {
     EXPECT_NE(ComputeHlodConfigHash(base, kFbxImportGeometryVersion, kLodGeneratorVersion,
                                     kHlodBakerVersion + 1u),
               current);
+}
+
+// A failed publish onto a directory reports the temporary sibling name, pinning
+// MakeTemporarySiblingPath and the sweep shape. On Windows, rename onto a
+// directory retries access errors in PublishFile (~1.6 s for two calls).
+TEST_F(HlodCacheTest, StagedTemporaryMatchesOrphanedTemporarySweepShape) {
+    const HlodBakedScene scene = MakeScene();
+    const fs::path blockedTarget = m_Dir / "blocked.gehlod";
+    ASSERT_TRUE(fs::create_directories(blockedTarget));
+
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        EXPECT_FALSE(WriteHlodCache(blockedTarget, scene));
+        EXPECT_FALSE(WriteHlodCache(blockedTarget, scene));
+        Logger::Log::Flush();
+    }
+
+    const std::vector<std::string> stagedNames = TestLog::ExtractFailedPublishTemporaryNames(warnings);
+    ASSERT_EQ(stagedNames.size(), 2u);
+    EXPECT_NE(stagedNames[0], stagedNames[1]);
+
+    const std::string expectedPrefix =
+        "blocked.gehlod." + std::to_string(Platform::GetCurrentProcessId()) + "-";
+    for (const std::string& stagedName : stagedNames) {
+        EXPECT_FALSE(fs::exists(m_Dir / stagedName)) << "failed publish left temporary behind: " << stagedName;
+        ASSERT_TRUE(FileSystem::IsTemporarySiblingName(stagedName)) << "staged=" << stagedName;
+        EXPECT_EQ(FileSystem::TemporarySiblingTarget(stagedName), "blocked.gehlod");
+        ASSERT_TRUE(stagedName.starts_with(expectedPrefix)) << "staged=" << stagedName;
+    }
+
+    // Recreate a live-process temporary and a dead-process temporary using the
+    // exact name shape emitted by WriteHlodCache; the sweep removes only the orphan.
+    const std::string liveName = stagedNames[0];
+    const std::string deadName = "blocked.gehlod.2147483600-" + liveName.substr(expectedPrefix.size());
+    const fs::path liveFile = m_Dir / liveName;
+    const fs::path deadFile = m_Dir / deadName;
+    { std::ofstream(liveFile, std::ios::binary) << "live"; }
+    { std::ofstream(deadFile, std::ios::binary) << "dead"; }
+
+    EXPECT_EQ(FileSystem::RemoveOrphanedTemporaryFiles(m_Dir, ".gehlod"), 1u);
+    EXPECT_FALSE(fs::exists(deadFile));
+    EXPECT_TRUE(fs::exists(liveFile));
 }

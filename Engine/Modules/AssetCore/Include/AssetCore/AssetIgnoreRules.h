@@ -12,6 +12,15 @@
 namespace GameEngine
 {
 
+/// How AssetIgnoreRules::LoadIgnoreFile found <asset root>/.assetignore.
+enum class AssetIgnoreFileState
+{
+    Loaded,     ///< The file was read; its rules apply.
+    Missing,    ///< There is no file.
+    Unreadable, ///< The file exists, but a read failed.
+    Utf16,      ///< The file starts with a UTF-16 byte order mark; the parser reads only UTF-8.
+};
+
 /**
  * Asset ignore rules used by the asset database + scanners.
  *
@@ -57,8 +66,19 @@ struct AssetIgnoreRules
 
     static AssetIgnoreRules CreateDefault();
 
-    // Loads defaults + optional <assetRoot>/.assetignore.
+    // Loads defaults + optional <assetRoot>/.assetignore. A file that exists but is not read
+    // gives a warning, and only the built-in rules apply.
     static AssetIgnoreRules LoadForAssetRoot(const std::filesystem::path& assetRoot);
+
+    // Sets @p rules to defaults + optional <assetRoot>/.assetignore and returns how the file was
+    // found. Logs each line that gives no rule or is not UTF-8. Logs nothing for a file that it
+    // does not read: then @p rules holds only the built-in rules.
+    static AssetIgnoreFileState LoadIgnoreFile(const std::filesystem::path& assetRoot, AssetIgnoreRules& rules);
+
+    // Logs that <assetRoot>/.assetignore was not read (@p state is Unreadable or Utf16), the fix,
+    // and @p whatApplies: the rules that apply in place of the file's.
+    static void WarnIgnoreFileNotRead(const std::filesystem::path& assetRoot, AssetIgnoreFileState state,
+                                      std::string_view whatApplies);
 
     // Adds a package's top-level Tests folder (any case) as an ignored path prefix
     // for a walk rooted at `sourceRoot`, when that folder lies under it. Its sources

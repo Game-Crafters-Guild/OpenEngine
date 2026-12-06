@@ -2,6 +2,7 @@
 
 #include "Rendering/Materials/MaterialAlphaMode.h"
 #include "Rendering/Materials/MaterialBlend/MaterialBlend.h"
+#include "Rendering/Materials/Shader/ShaderVariantKey.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -18,10 +19,11 @@ struct MaterialDocument;
 namespace GameEngine::Rendering
 {
 struct MaterialBuildContext;
-struct ShaderVariantKey;
-enum class MaterialKeyword : uint64_t;
 
-/// Set the one vertex-modifier keyword a variant key may carry for `vertexModifierRef`.
+/// Set the one vertex-modifier keyword a variant key may carry for `doc`: the form of its
+/// `vertexModifier`, or, when it names none, the simple form for a shader graph surface that
+/// emits ModifyVertex (ShaderGraph::SgGraphCompiler::EmitsVertexModifier). ShaderComposer binds
+/// such a surface as the vertex modifier, so the key and the compiled program agree.
 ///
 /// The modifier form is a property of the resolved FILE — whether it defines the extended
 /// `void ModifyVertex(inout VertexOutput, InstanceData)` or the simple
@@ -37,12 +39,13 @@ enum class MaterialKeyword : uint64_t;
 /// idempotent and clears before it sets, which is what lets it normalise a key that
 /// reached it with the other form already on (pipeline keywords merged in by a caller).
 ///
-/// An unresolvable or unreadable reference takes the simple form.
+/// An unresolvable or unreadable modifier reference takes the simple form. A surface that
+/// cannot be read is not a modifier.
 ///
 /// `materialDir` may be empty when the material has no asset path; the material-relative
 /// probe is then skipped and resolution walks project roots -> packages -> engine tree.
 void ApplyVertexModifierKeyword(ShaderVariantKey& key,
-                                const std::string& vertexModifierRef,
+                                const MaterialDocument& doc,
                                 const std::filesystem::path& materialDir,
                                 const MaterialBuildContext& context);
 
@@ -87,15 +90,117 @@ ParallaxRefusal ApplyParallaxKeyword(ShaderVariantKey& key,
 /// ("Surfaces/triplanar_pbr").
 std::string DescribeParallaxRefusal(ParallaxRefusal refusal, const std::string& surfaceName);
 
-/// The pass keywords a colour variant of a material whose own keywords are `materialKeywords`
+/// The pass keywords a color variant of a material whose own keywords are `materialKeywords`
 /// compiles with. The Parallax steps view (MaterialKeyword::ParallaxStepsView) and the relief's depth
 /// (ParallaxDepthOffset, ParallaxDepthFromPrepass, ParallaxPrepassDepthMultisample, ParallaxDepthTolerance) reach only a material that marches, so turning the
 /// view on recompiles the parallax variants alone and every other material keeps the variant it
-/// already draws. The compatibility profile never carries the relief's depth: WGSL has no conservative
+/// already draws. A surface shaded along the view ray (SurfaceShadesAlongRay) keeps the depth offset
+/// and its tolerance, and never the prepass read. The compatibility profile never carries the relief's depth: WGSL has no conservative
 /// depth, and a depth-writing fragment there would lose early depth testing. The forward volumetric fog
 /// (MaterialKeyword::VolumetricFog) reaches only blended and transmissive materials: every other
 /// surface takes the volumetric fog from its composite. The clouds in front of a far blended surface
 /// (MaterialKeyword::VolumetricClouds) reach only blended materials.
 MaterialKeyword NarrowColorPassKeywords(MaterialKeyword materialKeywords, MaterialKeyword passKeywords);
+
+/// The state of a view that adds keywords to its world pass. The renderer reads it from the view each
+/// frame (Pipeline::Nodes::ReadWorldPassViewState); the material cook gives the states it cooks for.
+struct WorldPassViewState
+{
+    /// The world pass writes the reflection slices: screen-space reflections are active, or a DDGI volume
+    /// keeps a shading-normal history (ReflectionsProvider::ContributeWorldPassTargets).
+    bool Reflections = false;
+    /// An ambient occlusion volume is active for the view.
+    bool AmbientOcclusion = false;
+    /// The height fog is active for the view and its parameters are published.
+    bool HeightFog = false;
+    /// A converged DDGI volume lights the view's world. Only an IBL pass takes it.
+    bool DDGI = false;
+    /// The sky light keyword of the pass (SkyLightSphere, SkyLightFlatHeight or None). Only an IBL pass takes it.
+    MaterialKeyword SkyLight = MaterialKeyword::None;
+    /// The Parallax steps debug view is on for the view.
+    bool ParallaxStepsView = false;
+};
+
+/// The keywords of a world pass with `passKeywords` in a view with `state`. The renderer and the material
+/// cook both form the world pass's key with this function, so a cooked row is the key the renderer asks for.
+constexpr MaterialKeyword ComposeWorldPassViewKeywords(MaterialKeyword passKeywords, const WorldPassViewState& state)
+{
+    MaterialKeyword keywords = passKeywords;
+    if (state.Reflections)
+        keywords |= MaterialKeyword::SSSRNormalRoughness;
+    if (state.AmbientOcclusion)
+        keywords |= MaterialKeyword::GTAO;
+    if (state.HeightFog)
+        keywords |= MaterialKeyword::HeightFog;
+    if (HasKeyword(passKeywords, MaterialKeyword::IBL))
+    {
+        if (state.DDGI)
+            keywords |= MaterialKeyword::DDGI;
+        keywords |= state.SkyLight;
+    }
+    if (state.ParallaxStepsView)
+        keywords |= MaterialKeyword::ParallaxStepsView;
+    return keywords;
+}
+
+/// The keywords that ComposeWorldPassViewKeywords sets from the view's state.
+inline constexpr MaterialKeyword kWorldPassViewStateKeywords =
+    MaterialKeyword::SSSRNormalRoughness | MaterialKeyword::GTAO | MaterialKeyword::HeightFog | MaterialKeyword::DDGI |
+    MaterialKeyword::SkyLightSphere | MaterialKeyword::SkyLightFlatHeight | MaterialKeyword::ParallaxStepsView;
+static_assert((ComposeWorldPassViewKeywords(MaterialKeyword::IBL,
+                                            {true, true, true, true,
+                                             MaterialKeyword::SkyLightSphere | MaterialKeyword::SkyLightFlatHeight,
+                                             true}) &
+               ~MaterialKeyword::IBL) == kWorldPassViewStateKeywords,
+              "kWorldPassViewStateKeywords names each keyword that ComposeWorldPassViewKeywords sets");
+
+/// What the content of a project can turn on in the views of one world pass. The export reads it from the
+/// staged render graph and the staged scenes and prefabs; the material cook cooks the world pass of each
+/// state it gives. A view-state input that is true gives its keyword both on and off, as a view can be in either.
+struct WorldPassViewReach
+{
+    /// The keywords the graph's world pass node declares.
+    MaterialKeyword PassKeywords = MaterialKeyword::None;
+    bool AmbientOcclusion = false;
+    bool HeightFog = false;
+    bool Reflections = false;
+    bool DDGI = false;
+    /// True when an ocean in these views can draw the planar reflection pass: a world pass of its own, derived from
+    /// this one (Ocean::PlanarReflectionWorldPassKeywords). It is not a view state.
+    bool PlanarReflectionPass = false;
+};
+
+/// Every view state that `reach` gives: each combination of the view-state inputs it can turn on. The sky light and
+/// the Parallax steps debug view stay off: the material cook adds the sky light rows to every IBL row itself.
+inline std::vector<WorldPassViewState> ReachedWorldPassViewStates(const WorldPassViewReach& reach)
+{
+    std::vector<WorldPassViewState> states;
+    for (const bool reflections : {false, true})
+        for (const bool ambientOcclusion : {false, true})
+            for (const bool heightFog : {false, true})
+                for (const bool ddgi : {false, true})
+                {
+                    if ((reflections && !reach.Reflections) || (ambientOcclusion && !reach.AmbientOcclusion) ||
+                        (heightFog && !reach.HeightFog) || (ddgi && !reach.DDGI))
+                        continue;
+                    states.push_back({.Reflections = reflections,
+                                      .AmbientOcclusion = ambientOcclusion,
+                                      .HeightFog = heightFog,
+                                      .DDGI = ddgi});
+                }
+    return states;
+}
+
+/// Keywords the color-variant cache uses for a forward contributor draw.
+/// Strips Instanced for mesh-free contributors (CBT, ocean, grass) to match cooked rows.
+constexpr MaterialKeyword ContributorColorKeywords(MaterialKeyword passKeywords,
+                                                   MaterialKeyword commandKeywords,
+                                                   bool meshBacked)
+{
+    MaterialKeyword keywords = passKeywords | commandKeywords;
+    if (!meshBacked)
+        keywords = keywords & ~MaterialKeyword::Instanced;
+    return keywords;
+}
 
 } // namespace GameEngine::Rendering

@@ -19,7 +19,7 @@ TEST(DynamicRendering, OffscreenSmoke_ClearOnly)
     cl->Begin();
 
     RenderPassDesc rp{}; rp.colorTargets[0] = offscreen; rp.colorTargetCount = 1; rp.clearColor[0] = true;
-    rp.clearColorValue[0][0] = 0.2f; rp.clearColorValue[0][1] = 0.4f; rp.clearColorValue[0][2] = 0.6f; rp.clearColorValue[0][3] = 1.0f;
+    rp.clearColorValue[0] = GameEngine::ColorLinear(0.2f, 0.4f, 0.6f, 1.0f);
     cl->BeginRenderPass(rp);
     cl->EndRenderPass();
 

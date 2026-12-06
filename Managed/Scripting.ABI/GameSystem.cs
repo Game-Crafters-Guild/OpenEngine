@@ -37,7 +37,11 @@ namespace GameEngine.Scripting
         /// <summary>Called when the system is enabled.</summary>
         public virtual void OnEnable() { }
 
-        /// <summary>Called every frame while enabled.</summary>
+        /// <summary>
+        /// Called once every frame while enabled, after the engine's systems of the frame. deltaTime is the gameplay
+        /// frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused, in the
+        /// editor's Play as in a built game.
+        /// </summary>
         public virtual void OnUpdate(float deltaTime) { }
 
         /// <summary>Called when the system is disabled.</summary>

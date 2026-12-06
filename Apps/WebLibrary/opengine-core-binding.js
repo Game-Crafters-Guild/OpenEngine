@@ -3,12 +3,13 @@
 // canvas and adapts the module's exports to the Abi interface. Served beside the glue files.
 
 // A wasm export's 32-bit result reaches JavaScript signed. These return unsigned values
-// (entity ids, asset handles, pointers), so their results are read back as unsigned:
-// kInvalidEntity is 0xffffffff, not -1.
+// (asset handles, pointers), so their results are read back as unsigned.
 const kUnsignedExports = [
-    'ge_load_asset', 'ge_instantiate_model', 'ge_entity_create', 'ge_reflection_json', 'ge_last_error',
-    'ge_animation_clips',
+    'ge_load_asset', 'ge_reflection_json', 'ge_last_error', 'ge_animation_clips',
 ];
+// These return a 64-bit entity id, which reaches JavaScript as a signed BigInt; it is read back
+// as the unsigned 64-bit value, whole. An entity id argument is a bigint too, as a type id is.
+const kEntityExports = ['ge_instantiate_model', 'ge_entity_create'];
 const kSignedExports = [
     'ge_tick', 'ge_update_assets', 'ge_resize', 'ge_asset_status', 'ge_model_emissive_strength',
     'ge_entity_bounds', 'ge_entity_destroy', 'ge_entity_parent', 'ge_entity_children', 'ge_entity_set_mesh',
@@ -16,6 +17,31 @@ const kSignedExports = [
     'ge_field_get', 'ge_field_set', 'ge_query_begin', 'ge_query_next_chunk', 'ge_query_end',
     'ge_animation_play', 'ge_animation_pause',
 ];
+// The position of each entity id argument, by export. A wasm i64 argument takes any bigint modulo
+// 2^64 and refuses a number with a text that names no export, so the binding checks these first.
+const kEntityArguments = {
+    ge_instantiate_model: [1],
+    ge_entity_bounds: [0], ge_entity_destroy: [0], ge_entity_children: [0], ge_entity_set_mesh: [0],
+    ge_entity_parent: [0, 1],
+    ge_component_add: [0], ge_component_remove: [0], ge_component_has: [0],
+    ge_field_get: [0], ge_field_set: [0],
+    ge_animation_clips: [0], ge_animation_play: [0], ge_animation_pause: [0],
+};
+
+/** `call` with every entity id argument of the export `name` checked first: a bigint from 0 to 2^64 - 1. */
+function checkEntityArguments(name, call) {
+    const positions = kEntityArguments[name];
+    return (...args) => {
+        for (const i of positions) {
+            const value = args[i];
+            if (typeof value !== 'bigint' || BigInt.asUintN(64, value) !== value) {
+                const shown = typeof value === 'bigint' ? `${value}n` : String(value);
+                throw new TypeError(`${name}: an entity id is a bigint from 0n to 2n ** 64n - 1n, as ge_entity_create returns it; got ${shown} (${typeof value}).`);
+            }
+        }
+        return call(...args);
+    };
+}
 
 /** Adapts an instantiated engine module to the Abi interface. */
 export function adaptModule(module) {
@@ -35,12 +61,17 @@ export function adaptModule(module) {
         const exported = module[`_${name}`];
         abi[name] = (...args) => exported(...args) >>> 0;
     }
+    for (const name of kEntityExports) {
+        const exported = module[`_${name}`];
+        abi[name] = (...args) => BigInt.asUintN(64, exported(...args));
+    }
+    for (const name of Object.keys(kEntityArguments)) abi[name] = checkEntityArguments(name, abi[name]);
     return abi;
 }
 
 /**
  * FNV-1a 64 of `bytes` continued from `hash` (four 16-bit limbs, lowest first), as
- * Tools/Web/gepak.py computes it: 16-bit limbs keep every product inside a double's integer range.
+ * Tools/Web/content_archive.py computes it: 16-bit limbs keep every product inside a double's integer range.
  */
 function fnv1a64(bytes, hash) {
     let [h0, h1, h2, h3] = hash;

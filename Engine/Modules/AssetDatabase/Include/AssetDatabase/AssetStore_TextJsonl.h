@@ -1,12 +1,13 @@
 #pragma once
 
 #include "AssetDatabase/IAssetStore.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/Types.h"
 
 #include <chrono>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace JobSystem
 {
@@ -28,6 +29,9 @@ namespace GameEngine::AssetDatabase
 //     Asset delete:    {"guid":"...","deleted":true}
 //     Redirect upsert: {"redirect_from":"...","redirect_to":"..."}
 //     Redirect delete: {"redirect_from":"...","redirect_to":""}
+//     Folder ship rule set:   {"folder_rule":"Data/Dev","ship":"never"}
+//     Folder ship rule clear: {"folder_rule":"Data/Dev","ship":""}
+//   A change to a folder ship rule makes the next save a snapshot.
 //
 // SaveToFile flushes the dirty-set as delta-append records when the file
 // is already v2 and the post-write append count is under the compaction
@@ -111,7 +115,12 @@ class AssetStore_TextJsonl final : public IAssetStore
     bool RemoveRedirect(const GUID& from, std::string* outError) override;
     std::optional<GUID> ResolveRedirect(const GUID& from) const override;
     std::vector<RedirectRecord> EnumerateRedirects() const override;
-    std::vector<GUID> FindRedirectSourcesTo(const GUID& target) const override;
+    bool VisitRedirectSourcesTo(const GUID& target, FunctionRef<bool(const GUID&)> visit) const override;
+
+    bool SetFolderShipRule(const std::string& folder, const std::string& ship, std::string* outError) override;
+    void ClearFolderShipRule(const std::string& folder) override;
+    std::vector<FolderShipRuleRecord> ListFolderShipRules() const override;
+    std::vector<std::string> ListUnreadableFolderShipRules() const override;
 
     // Conflict / diagnostics
     std::vector<std::string> GetLoadConflicts() const override;
@@ -154,16 +163,24 @@ class AssetStore_TextJsonl final : public IAssetStore
     // we keep it simple for now: AssetRegistry is the high-level concurrency boundary.
     mutable std::mutex m_Mutex;
 
-    std::unordered_map<GUID, AssetRecord> m_Assets;
+    // No code keeps an iterator or a pointer into these tables across an insert or an erase.
+    FastHashMap<GUID, AssetRecord> m_Assets;
     // Keyed by AssetPaths::FoldStorePathKey(record.path), not by the stored
     // spelling — see the class comment.
-    std::unordered_map<std::string, GUID> m_PathToGuid;
-    std::unordered_map<GUID, GUID> m_Redirects;
+    FastHashMap<std::string, GUID> m_PathToGuid;
+    FastHashMap<GUID, GUID> m_Redirects;
     // The reverse of m_Redirects (target -> the GUIDs redirected straight to it). Rebuilt on the
-    // first FindRedirectSourcesTo after any redirect change, so a project whose redirects do not
+    // first VisitRedirectSourcesTo after any redirect change, so a project whose redirects do not
     // change pays the O(redirects) build once. Guarded by m_Mutex like m_Redirects.
-    mutable std::unordered_map<GUID, std::vector<GUID>> m_RedirectSourcesByTarget;
+    mutable FastHashMap<GUID, std::vector<GUID>> m_RedirectSourcesByTarget;
     mutable bool m_RedirectIndexStale = true;
+    // Keyed by AssetPaths::FoldStorePathKey of the folder.
+    FlatMap<std::string, FolderShipRuleRecord> m_FolderShipRules;
+    // The folded keys of the rules changed since the last snapshot. Only a snapshot clears them.
+    mutable FlatSet<std::string> m_DirtyFolderShipRules;
+    // Lines that name a folder ship rule but hold no valid one. Every snapshot writes them back and
+    // keeps the list of the file it wrote. Guarded by m_Mutex.
+    mutable std::vector<std::string> m_UnreadableFolderShipRules;
 
     std::vector<std::string> m_LoadConflicts;
     std::vector<AssetRecord> m_LoadQuarantined;
@@ -183,8 +200,8 @@ class AssetStore_TextJsonl final : public IAssetStore
     //
     // The sets are protected by m_Mutex; mutated under the same lock that
     // guards the in-memory maps.
-    mutable std::unordered_set<GUID> m_DirtyAssets;
-    mutable std::unordered_set<GUID> m_DirtyRedirects; // by redirect_from guid
+    mutable FastHashSet<GUID> m_DirtyAssets;
+    mutable FastHashSet<GUID> m_DirtyRedirects; // by redirect_from guid
 
     // Snapshot-or-append decision: the in-memory format version of the
     // last file we read or wrote. v1 (pre-header) means we must compact on

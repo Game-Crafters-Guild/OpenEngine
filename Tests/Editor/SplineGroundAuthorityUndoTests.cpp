@@ -180,7 +180,7 @@ TEST(SplineGroundAuthority, PickingNoneIsOneUndoStepWithTheCleanupItCauses)
     controller.Update(world, &journal);
     ASSERT_EQ(world.GetComponent<Components::TerrainGrassEffect>(area), nullptr);
     EXPECT_EQ(undo.GetUndoCount(), 1u) << "the cleanup joins the edit that caused it";
-    EXPECT_STREQ(undo.PeekUndoName(), "Change Spline Paving Ground Authority");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Change Spline Paving Ground Authority");
 
     undo.Undo();
     controller.Update(world, &journal);

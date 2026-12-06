@@ -3,6 +3,7 @@
 #include "PathfindingECS/Systems/NavigationSurfaceSystem.h"
 #include "PathfindingECS/Systems/NavigationPathfindingSystem.h"
 #include "PathfindingECS/Systems/NavigationMovementSystem.h"
+#include "PathfindingECS/Systems/Navigation/NavigationPoseBlendSystem.h"
 #include "PathfindingECS/Systems/NavigationDebugSystem.h"
 
 namespace GameEngine::PathfindingECS
@@ -24,10 +25,16 @@ void AddPathfindingSystemsToSchedule(ECS::SystemScheduleBuilder& schedule)
                                            ECS::OptionalDependency("TerrainExtraction")});
     schedule.Add<NavigationPathfindingSystem>("NavigationPathfindingSystem", ECS::SystemPhase::Early, 20,
                                  {"NavigationSurfaceSystem"});
+    // Pathfinding and Movement run once per simulation step, in a run of steps after the frame
+    // systems above; the blend then draws each agent between its last two steps in the frame.
     schedule.Add<NavigationMovementSystem>("NavigationMovementSystem", ECS::SystemPhase::Early, 30,
                               {"NavigationPathfindingSystem"});
+    schedule.Add<NavigationPoseBlendSystem>("NavigationPoseBlendSystem", ECS::SystemPhase::Early, 40,
+                                            {"NavigationMovementSystem"});
+    // The drawing reads the agents' WorldTransform, which TransformHierarchyLate writes for a child agent.
+    // Optional: a schedule without the rendering module has no late pass.
     schedule.Add<NavigationDebugSystem>("NavigationDebugSystem", ECS::SystemPhase::Render, 5,
-                               {"NavigationMovementSystem"});
+                               {"NavigationPoseBlendSystem", ECS::OptionalDependency("TransformHierarchyLate")});
 }
 
 } // namespace GameEngine::PathfindingECS

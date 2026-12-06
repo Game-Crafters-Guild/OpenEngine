@@ -127,10 +127,10 @@ uint64_t HashColorBlendState(uint64_t h, const ColorBlendState& s) noexcept
     h = Fnv1a64Value(h, s.attachments.size());
     for (const auto& a : s.attachments)
         h = HashColorBlendAttachment(h, a);
-    h = Fnv1a64Value(h, s.blendConstants[0]);
-    h = Fnv1a64Value(h, s.blendConstants[1]);
-    h = Fnv1a64Value(h, s.blendConstants[2]);
-    h = Fnv1a64Value(h, s.blendConstants[3]);
+    h = Fnv1a64Value(h, s.blendConstants.r);
+    h = Fnv1a64Value(h, s.blendConstants.g);
+    h = Fnv1a64Value(h, s.blendConstants.b);
+    h = Fnv1a64Value(h, s.blendConstants.a);
     return h;
 }
 

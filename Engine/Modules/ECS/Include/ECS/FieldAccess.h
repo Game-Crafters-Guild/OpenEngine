@@ -36,7 +36,7 @@ T ReadUnaligned(const std::byte* bytes)
 
 // The field kind a C++ value type reads and writes as: the kind reflection gives the type
 // (FieldTypeIdOf: bool, float, double, and the FieldTypeTraits composites, ColorLinear and
-// EntityHandle here, the Mathematics vectors and Quaternion in Components/MathReflectionTraits.h),
+// EntityHandle here, the Mathematics vectors, Quaternion and WorldPosition in Components/MathReflectionTraits.h),
 // and AssetGuid for GUID, which reflection leaves opaque. Unknown for integers, enums and arrays:
 // integers go through ReadFieldInteger, and an array is a field of elements, not an element.
 template <class T>
@@ -74,7 +74,7 @@ concept FieldElementType = FieldAccessType<T>() != FieldTypeId::Unknown && std::
 } // namespace Detail
 
 /// Read element `element` of `field` from the component bytes `bytes` into `out`. T is one of
-/// bool, float, double, Vector2, Vector3, Vector4, ColorLinear, Quaternion, GUID or EntityHandle,
+/// bool, float, double, Vector2, Vector3, Vector4, ColorLinear, Quaternion, WorldPosition, GUID or EntityHandle,
 /// checked against field.Type. False on a type mismatch or an element outside the field or the
 /// span.
 template <Detail::FieldElementType T>

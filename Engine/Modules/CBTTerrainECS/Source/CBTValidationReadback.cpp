@@ -35,15 +35,20 @@ void CBTValidationReadback::Tick(RG::RGFrame& frame, Rendering::IDevice* device,
                 Logger::Log::Info(
                     "CBT.Validate links={}/{} linksCur={} budget={} zombie={} "
                     "compact={} parity={}->{} depths={}/{} (frame {})",
-                    counters[CBTTerrain::kValidationErrorCounter], counters[10], counters[11],
+                    counters[CBTTerrain::kValidationErrorCounter],
+                    counters[CBTTerrain::kValidationLiveDenominator],
+                    counters[CBTTerrain::kValidationCurrentLinkErrors],
                     counters[CBTTerrain::kValidationBudgetCounter],
                     counters[CBTTerrain::kValidationZombieCounter],
-                    counters[CBTTerrain::kValidationCompactCounter], counters[12], counters[13],
-                    counters[14] >> 16u, counters[14] & 0xFFFFu, m_Frames);
+                    counters[CBTTerrain::kValidationCompactCounter], counters[CBTTerrain::kValidationResetParity],
+                    counters[CBTTerrain::kValidationTailParity],
+                    counters[CBTTerrain::kValidationFirstFailureDepths] >> 16u,
+                    counters[CBTTerrain::kValidationFirstFailureDepths] & 0xFFFFu, m_Frames);
+                const uint32_t* work = counters + CBTTerrain::kValidationWorkWordsBegin;
                 Logger::Log::Info(
                     "CBT.Validate.work split={} alloc={} propBisect={} "
                     "propSimplify={} simplify={} simplifyClass={}",
-                    counters[4], counters[5], counters[6], counters[7], counters[8], counters[9]);
+                    work[0], work[1], work[2], work[3], work[4], work[5]);
             }
             m_Ticket.reset();
         }

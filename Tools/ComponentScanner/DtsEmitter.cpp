@@ -2,9 +2,12 @@
 
 #include "NumberFormat.h"
 
-#include <charconv>
-#include <set>
+#include "Types/FlatSet.h"
+#include "Types/ParseNumber.h"
+
+#include <cstdint>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::ComponentScanner::DtsEmitter
@@ -48,6 +51,8 @@ std::string_view ScalarType(FieldKind kind)
     case FieldKind::Int64:
     case FieldKind::UInt64:
         return "bigint";
+    case FieldKind::WorldPosition: // x, y, z in meters as three doubles: a script number is a double
+        return "[number, number, number]";
     default:
         return ImportedViewType(kind);
     }
@@ -58,11 +63,10 @@ std::optional<int> LiteralExtent(const std::string& extent)
 {
     if (extent.empty() || extent[0] == '-')
         return std::nullopt;
-    int value = 0;
-    const auto [ptr, ec] = std::from_chars(extent.data(), extent.data() + extent.size(), value);
-    if (ec != std::errc{} || ptr != extent.data() + extent.size())
+    const std::optional<std::int64_t> value = GameEngine::ParseInt(extent);
+    if (!value || !std::in_range<int>(*value))
         return std::nullopt;
-    return value;
+    return static_cast<int>(*value);
 }
 
 std::string FieldType(const WebField& f)
@@ -74,7 +78,7 @@ std::string FieldType(const WebField& f)
         element = f.ArrayExtent ? "(Entity | null)" : "Entity | null";
     if (!f.ArrayExtent)
         return element;
-    if (f.Kind == FieldKind::Float && !f.Enum)
+    if ((f.Kind == FieldKind::Float || f.Kind == FieldKind::Double) && !f.Enum)
     {
         if (const std::optional<int> extent = LiteralExtent(*f.ArrayExtent))
         {
@@ -168,25 +172,25 @@ std::string Emit(const WebComponentModel& model)
 
     // An engine-internal component is no game API: it and the enums only it uses stay out.
     std::vector<const WebComponent*> components;
-    std::set<const EnumDecl*> enums;
-    std::set<std::string> imports;
+    FlatSet<const EnumDecl*> enums;
+    FlatSet<std::string> imports;
     for (const WebComponent& c : model.Components)
     {
         if (c.EngineInternal)
             continue;
         components.push_back(&c);
-        imports.insert("ComponentType");
+        imports.Insert("ComponentType");
         if (c.NoAdd)
-            imports.insert("NoAdd");
+            imports.Insert("NoAdd");
         for (const WebField& f : c.Fields)
         {
             if (f.Enum)
-                enums.insert(f.Enum);
+                enums.Insert(f.Enum);
             else if (const std::string_view view = ImportedViewType(f.Kind); !view.empty())
-                imports.insert(std::string(view));
+                imports.Insert(std::string(view));
         }
     }
-    if (!imports.empty())
+    if (!imports.Empty())
     {
         out += "\nimport type { ";
         bool first = true;
@@ -202,7 +206,7 @@ std::string Emit(const WebComponentModel& model)
 
     for (const EnumDecl* e : model.Enums)
     {
-        if (enums.count(e) == 0)
+        if (!enums.Contains(e))
             continue;
         out += "\n";
         AppendEnumDoc(out, *e);

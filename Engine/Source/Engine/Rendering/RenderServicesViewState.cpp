@@ -38,6 +38,7 @@
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Logger/Logger.h"
+#include "Memory/ScratchScope.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/BindlessResourceManager.h"
 #include "Rendering/Core/Device.h"
@@ -78,10 +79,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <span>
 #include <sstream>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include "RenderServicesDetail.h"
 
@@ -93,7 +93,7 @@ using namespace ::GameEngine::Rendering;
 
 void RenderServices::SubmitLight(uint64 worldId, const ExtractedLight& light)
 {
-    auto& lights = m_WorldLights[worldId];
+    auto& lights = m_WorldLights.GetOrInsert(worldId);
     if (lights.empty())
         lights.reserve(100);
     lights.push_back(light);
@@ -133,10 +133,10 @@ float LightContribution(const ExtractedLight& l)
 
 void RenderServices::FinalizeWorldLights(uint64 worldId)
 {
-    const auto it = m_WorldLights.find(worldId);
-    if (it == m_WorldLights.end())
+    std::vector<ExtractedLight>* const submitted = m_WorldLights.Find(worldId);
+    if (!submitted)
         return;
-    auto& lights = it->second;
+    auto& lights = *submitted;
     const size_t count = lights.size();
 
     // Fail-visible: the engine lights up to kMaxDirectionalLights directionals
@@ -151,7 +151,7 @@ void RenderServices::FinalizeWorldLights(uint64 worldId)
     }
     if (directionalCount > kMaxDirectionalLights)
     {
-        if (m_MultiDirectionalWarnedWorlds.insert(worldId).second)
+        if (m_MultiDirectionalWarnedWorlds.Insert(worldId))
         {
             Logger::Log::Warning(
                 "RenderServices: world {} extracted {} directional lights; lighting the strongest "
@@ -162,22 +162,24 @@ void RenderServices::FinalizeWorldLights(uint64 worldId)
     }
     else
     {
-        m_MultiDirectionalWarnedWorlds.erase(worldId);
+        m_MultiDirectionalWarnedWorlds.Erase(worldId);
     }
 
     if (count >= 2)
     {
-        // Sort 12-byte keys (contribution, then id) instead of whole light records, then apply
-        // the permutation in one pass. The O(N log N) swaps stay cheap at the 1024-light cap.
+        // Sort 16-byte keys (contribution, then id) in place of whole light records: the O(N log N) swaps stay
+        // cheap at the kMaxClusteredLights cap. The records then go through a copy in the thread's scratch memory
+        // back into the world's list, so the list keeps its storage from frame to frame.
         struct SortKey
         {
             float Contribution;
-            uint32 SortId;
             uint32 Index;
+            uint64 SortId;
         };
-        std::vector<SortKey> keys(count);
+        Memory::ScratchScope scratch;
+        const std::span<SortKey> keys = scratch.AllocateArrayForOverwrite<SortKey>(count);
         for (size_t i = 0; i < count; ++i)
-            keys[i] = SortKey{LightContribution(lights[i]), lights[i].SortId, static_cast<uint32>(i)};
+            keys[i] = SortKey{LightContribution(lights[i]), static_cast<uint32>(i), lights[i].SortId};
 
         std::sort(keys.begin(), keys.end(),
                   [](const SortKey& a, const SortKey& b)
@@ -187,11 +189,9 @@ void RenderServices::FinalizeWorldLights(uint64 worldId)
                       return a.SortId < b.SortId;                  // deterministic tie-break
                   });
 
-        std::vector<ExtractedLight> sorted;
-        sorted.reserve(count);
-        for (const auto& k : keys)
-            sorted.push_back(std::move(lights[k.Index]));
-        lights = std::move(sorted);
+        const std::span<const ExtractedLight> unsorted = scratch.CopyArray<ExtractedLight>(lights);
+        for (size_t i = 0; i < count; ++i)
+            lights[i] = unsorted[keys[i].Index];
     }
 
     // Light-list version: compares the bytes of the final sorted list with last frame's list, also
@@ -200,14 +200,14 @@ void RenderServices::FinalizeWorldLights(uint64 worldId)
     static_assert(sizeof(ExtractedLight) == 160,
                   "ExtractedLight layout changed — re-verify it stays padding-free "
                   "(the light-list version memcmp requires it) and update this size");
-    std::vector<ExtractedLight>& snapshot = m_WorldLightSnapshots[worldId];
+    std::vector<ExtractedLight>& snapshot = m_WorldLightSnapshots.GetOrInsert(worldId);
     const bool lightsChanged =
         snapshot.size() != lights.size() ||
         (!lights.empty() &&
          std::memcmp(snapshot.data(), lights.data(), lights.size() * sizeof(ExtractedLight)) != 0);
     if (lightsChanged)
     {
-        uint64_t& version = m_WorldLightVersions[worldId];
+        uint64_t& version = m_WorldLightVersions.GetOrInsert(worldId);
         ++version;
         // Churn diagnostic (rate-limited): a version advancing every frame in
         // a static scene blocks the light-keyed elision families — name the
@@ -241,10 +241,10 @@ void RenderServices::FinalizeWorldLights(uint64 worldId)
 
 std::span<const ExtractedLight> RenderServices::GetWorldLights(uint64 worldId) const
 {
-    const auto it = m_WorldLights.find(worldId);
-    if (it == m_WorldLights.end())
+    const std::vector<ExtractedLight>* const lights = m_WorldLights.Find(worldId);
+    if (!lights)
         return {};
-    return it->second;
+    return *lights;
 }
 
 const ExtractedLight* SelectPrimaryDirectional(std::span<const ExtractedLight> sortedLights)
@@ -357,13 +357,13 @@ const ResolvedShadowSettings& RenderServices::GetWorldShadowSettings(uint64 worl
 
 void RenderServices::SetWorldRenderContentDigest(uint64 worldId, uint64 digest)
 {
-    m_WorldRenderContentDigests[worldId] = digest;
+    m_WorldRenderContentDigests.InsertOrAssign(worldId, digest);
 }
 
 uint64 RenderServices::GetWorldRenderContentDigest(uint64 worldId) const
 {
-    const auto it = m_WorldRenderContentDigests.find(worldId);
-    return it != m_WorldRenderContentDigests.end() ? it->second : 0;
+    const uint64* const digest = m_WorldRenderContentDigests.Find(worldId);
+    return digest ? *digest : 0;
 }
 
 const PostProcessSettings& RenderServices::GetEffectivePostProcessSettings(Rendering::ViewId viewId, uint64 worldId) const
@@ -378,15 +378,15 @@ const PostProcessSettings& RenderServices::GetEffectivePostProcessSettings(Rende
 
 void RenderServices::SetWorldVolumetricFogVolumes(uint64 worldId, std::vector<VolumetricFogLocalVolume> volumes)
 {
-    m_WorldVolumetricFogVolumes[worldId] = std::move(volumes);
+    m_WorldVolumetricFogVolumes.InsertOrAssign(worldId, std::move(volumes));
 }
 
 std::span<const VolumetricFogLocalVolume> RenderServices::GetWorldVolumetricFogVolumes(uint64 worldId) const
 {
-    const auto it = m_WorldVolumetricFogVolumes.find(worldId);
-    if (it == m_WorldVolumetricFogVolumes.end())
+    const std::vector<VolumetricFogLocalVolume>* const volumes = m_WorldVolumetricFogVolumes.Find(worldId);
+    if (!volumes)
         return {};
-    return it->second;
+    return *volumes;
 }
 
 std::span<const VolumetricFogLocalVolume> RenderServices::GetEffectiveVolumetricFogVolumes(Rendering::ViewId viewId, uint64 worldId) const

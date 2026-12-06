@@ -9,8 +9,8 @@ const Logger::LogChannel& QuietTestLogInSecondUnit()
     return QuietTestLog();
 }
 
-void LogDebugInSecondUnit(int value)
+void LogInfoInSecondUnit(int value)
 {
-    GE_LOG(QuietTestLog, Debug, "second unit {}", value);
+    GE_LOG(QuietTestLog, Info, "second unit {}", value);
 }
 } // namespace LoggerTests

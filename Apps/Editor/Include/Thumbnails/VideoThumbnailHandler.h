@@ -1,13 +1,19 @@
 #pragma once
 
 #include "Thumbnails/AssetThumbnailHandler.h"
+#include "Types/FlatMap.h"
 
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_set>
+#include <vector>
+
+namespace JobSystem
+{
+class WorkStealingThreadPool;
+}
 
 namespace GameEngine
 {
@@ -18,7 +24,8 @@ namespace GameEngine
 class VideoThumbnailHandler : public AssetThumbnailHandler
 {
 public:
-    VideoThumbnailHandler();
+    /// Extracts frames on `jobs`, which must outlive the extractions it runs.
+    explicit VideoThumbnailHandler(JobSystem::WorkStealingThreadPool& jobs);
     ~VideoThumbnailHandler() override = default;
 
     void SetCacheRoot(const std::filesystem::path& root) override { m_CacheRoot = root; }
@@ -33,15 +40,18 @@ private:
 
     std::filesystem::path m_CacheRoot;
 
-    // Track in-flight generation to avoid duplicate work. Held on the heap behind
-    // a shared_ptr so the background job captures a copy and clears its entry
-    // through it without dereferencing `this` — the handler can be destroyed
-    // while a generation is still running.
+    using ReadyCallback = std::function<void(const std::string& relPath)>;
+
+    // The extractions in flight, by source path, with the callbacks of every request that waits for
+    // one. Held behind a shared_ptr so the job reaches it without `this`: the handler can be destroyed
+    // while an extraction runs.
     struct InFlightState
     {
         std::mutex Mutex;
-        std::unordered_set<std::string> InFlight;
+        FlatMap<std::string, std::vector<ReadyCallback>> InFlight;
     };
+
+    JobSystem::WorkStealingThreadPool& m_Jobs;
 
     std::shared_ptr<InFlightState> m_State = std::make_shared<InFlightState>();
 };

@@ -5,7 +5,7 @@
 // discriminating test that fails when the mitigation is disabled — the disable
 // step is documented in each test's comment.
 #include "TerrainECS/AtlasSlotPool.h"
-#include "TerrainECS/AtlasTileNormal.h"
+#include "AtlasTileNormal.h" // TerrainECS/Source
 #include "TerrainECS/TerrainAtlas.h"
 #include "TerrainECS/TerrainSizingPlan.h" // height-source engagement rule + author-facing sizing
 #include "TerrainECS/TerrainRenderPublication.h" // did the terrain reach the renderer at all
@@ -27,16 +27,21 @@
 #include "TerrainECS/TerrainPages.h" // PlatformHeightPageProfile
 #include "Components/Terrain/TerrainSurfaceRules.h" // kMaxTerrainSurfaceRules (binding-size sweep)
 #include "GrassSurfaceParams.h" // TerrainGrass/Source
+#include "TerrainGrass/TerrainGrassRenderFeature.h" // GrassPlaceParamsGPU, the place block
 #include "Terrain/Heightfield.h"
+#include "Mathematics/Vector3Int.h"
+#include "Mathematics/WorldPosition.h" // kWorldSectorSize
 #include "Mathematics/MatrixOps.h" // MakeLookAtLH (tile-priority +Z look pin)
 #include "PageStreaming/PageStore/PageStoreFormat.h" // the level bound of the sizing plan
+#include "Types/FlatMap.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <unordered_map>
+#include <format>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -1018,7 +1023,7 @@ TEST(TerrainRenderPublication, ATerrainCreatedAfterADeleteDoesNotTakeTheDraw)
     Components::Terrain added = live;
     added.DrawOrderFrame = 0; // not visited by extraction yet
     const ECS::EntityHandle second = world.Create<Components::Terrain>(added).GetHandle();
-    ASSERT_LT(second.index, first.index) << "the case under test: the new terrain reuses the freed index";
+    ASSERT_LT(second.Index, first.Index) << "the case under test: the new terrain reuses the freed index";
     EXPECT_EQ(FindDrawnTerrain(world), first);
 
     world.GetComponentForWrite<Components::Terrain>(second)->DrawOrderFrame = 2;
@@ -1167,9 +1172,9 @@ TEST(TerrainHeightSourceRule, EveryUnifiedSupportedTerrainWouldBeFullyResidentIn
         }
 }
 
-// Past the ceiling the resident window is a genuine subset, and the far field is the coarse
-// whole-terrain source. This is the island-scale limitation, stated as an oracle so a future
-// change to the budget or the coarse dim cannot quietly alter what the author was promised.
+// Past the ceiling the resident window is a genuine subset, and the far field is the pinned
+// height pages. This is the island-scale limitation, stated as an oracle so a future change to
+// the budget or the pin rule cannot quietly alter what the author was promised.
 TEST(TerrainHeightSourceRule, IslandScaleIsPartiallyResidentWithACoarseFarField)
 {
     const TerrainSizingPlan plan = DeriveTerrainSizingPlan(8192.0f, 8192.0f, 2.0f);
@@ -1180,6 +1185,19 @@ TEST(TerrainHeightSourceRule, IslandScaleIsPartiallyResidentWithACoarseFarField)
     EXPECT_LT(plan.MetresPerTexelNear, 1.0f) << "full detail inside the window";
     EXPECT_GT(plan.MetresPerTexelFar, plan.MetresPerTexelNear * 10.0f)
         << "the far field is dramatically coarser — the call the author has to make";
+}
+
+// Issue 2971: the far field of a 16 km by 1 km terrain at 4 samples per meter is its pinned height pages,
+// priced by the terrain's own sides. Its 0.25 m pyramid pins level 6 (16 m texels, 8 x 1 pages) and the
+// three levels above it, 15 pages; the square field of its longer side would read 16000 / 127 m per texel.
+TEST(TerrainHeightSourceRule, ALongNarrowTerrainIsPricedByThePinnedPagesOfItsOwnSides)
+{
+    const TerrainSizingPlan plan = DeriveTerrainSizingPlan(16000.0f, 1000.0f, 4.0f);
+
+    EXPECT_FLOAT_EQ(plan.MetresPerTexelNear, 0.25f);
+    EXPECT_FLOAT_EQ(plan.MetresPerTexelFar, 16.0f);
+    EXPECT_EQ(plan.PinnedHeightPages, 15u);
+    EXPECT_EQ(plan.PinnedHeightBytes, 15u * PageStreaming::kPageSampleCount * sizeof(float32));
 }
 
 // Atlas VRAM is a function of the WINDOW, not the world: past the ceiling, doubling the world
@@ -1275,8 +1293,8 @@ TEST(AtlasResidencyController, EvictionChurnNoLeakNoWrongTerrain)
     AtlasResidencyController ctrl;
     ctrl.Configure(/*tileRes*/ 33, kSlots, kFIF, /*tilesX*/ 64, /*tilesZ*/ 64, false, kNoFade);
 
-    std::unordered_map<uint32, TileCoord> slotTile;   // slot -> current table tile
-    std::unordered_map<uint32, uint64> slotLastFrame; // slot -> frame it last held a tile
+    FlatMap<uint32, TileCoord> slotTile;   // slot -> current table tile
+    FlatMap<uint32, uint64> slotLastFrame; // slot -> frame it last held a tile
 
     for (uint64 f = 1; f <= 3000; ++f)
     {
@@ -1307,17 +1325,17 @@ TEST(AtlasResidencyController, EvictionChurnNoLeakNoWrongTerrain)
             const TileAtlasSlot& row = table.Row(t.Coord.X, t.Coord.Z);
             if (row.Slot == kAtlasNoSlot)
                 continue;
-            auto it = slotTile.find(row.Slot);
-            if (it != slotTile.end() && !(it->second == t.Coord))
+            const TileCoord* held = slotTile.Find(row.Slot);
+            if (held != nullptr && !(*held == t.Coord))
             {
-                const uint64 gap = f - slotLastFrame[row.Slot];
+                const uint64 gap = f - slotLastFrame.GetOrInsert(row.Slot);
                 ASSERT_GE(gap, static_cast<uint64>(kFIF))
-                    << "slot " << row.Slot << " reassigned from (" << it->second.X << ","
-                    << it->second.Z << ") to (" << t.Coord.X << "," << t.Coord.Z
+                    << "slot " << row.Slot << " reassigned from (" << held->X << ","
+                    << held->Z << ") to (" << t.Coord.X << "," << t.Coord.Z
                     << ") after only " << gap << " frames (< framesInFlight)";
             }
-            slotTile[row.Slot] = t.Coord;
-            slotLastFrame[row.Slot] = f;
+            slotTile.InsertOrAssign(row.Slot, t.Coord);
+            slotLastFrame.InsertOrAssign(row.Slot, f);
         }
     }
 }
@@ -1738,8 +1756,8 @@ TEST(TilePriorityViewDirection, LookAtLhTowardPlusZScoresPlusZTileInFront)
     const Matrix4x4 view = MakeLookAtLH(eye, eye + Vector3(0.0f, 0.0f, 1.0f), Vector3(0.0f, 1.0f, 0.0f));
     const Vector3 d = TilePriorityViewDirectionXZ(view);
     EXPECT_GT(d.z, 0.0f);
-    EXPECT_TRUE(TileIsInFrontOfCameraXZ(0.0f, 50.0f, eye.x, eye.z, d));
-    EXPECT_FALSE(TileIsInFrontOfCameraXZ(0.0f, -50.0f, eye.x, eye.z, d));
+    EXPECT_TRUE(TileIsInFrontOfCameraXZ(0.0f, 50.0f, d)) << "a tile 50 m ahead of the eye";
+    EXPECT_FALSE(TileIsInFrontOfCameraXZ(0.0f, -50.0f, d)) << "a tile 50 m behind the eye";
 }
 
 // ---------------------------------------------------------------------------
@@ -2202,27 +2220,70 @@ TEST(GrassSurfaceParams, APagedHeightPublishesRowZeroAndTheSurfaceTableAfterTheH
     EXPECT_EQ(Grass::BuildSurfaceParams(Grass::SurfacePageSource{}).PagedTerrainRow, Grass::kGrassNoPagedTerrain);
 }
 
+namespace
+{
+// A place block in render origin sector `sector` whose window is five cells a side about the eye's cell
+// (cellX, cellZ), counted from the render origin's cell.
+GameEngine::TerrainGrass::TerrainGrassRenderFeature::GrassPlaceParamsGPU GrassPlaceBlockAt(
+    const GameEngine::Mathematics::Vector3Int& sector, int32 cellX, int32 cellZ)
+{
+    GameEngine::TerrainGrass::TerrainGrassRenderFeature::GrassPlaceParamsGPU place{};
+    place.RenderOriginSector[0] = sector.x;
+    place.RenderOriginSector[1] = sector.y;
+    place.RenderOriginSector[2] = sector.z;
+    place.RenderOriginSector[3] = static_cast<int32>(GameEngine::Mathematics::kWorldSectorSize);
+    place.CellWindow[0] = cellX;
+    place.CellWindow[1] = cellZ;
+    place.CellWindow[2] = 5;
+    return place;
+}
+} // namespace
+
 TEST(GrassSurfaceParams, ThePlacementWindowIsItsCellWindowInTerrainUVOneCellWiderAndClampedToTheTerrain)
 {
     // Five 8 m cells a side about camera cell (10, 70) are cells 8 to 12 and 68 to 72; one cell wider,
     // world x 56 to 112 m and z 536 to 592 m, on a 4000 x 2000 m terrain whose min corner is (-1000, 500).
+    // In render origin sector (0, 0, 0) the window's cells are world cells.
     namespace Grass = GameEngine::TerrainGrass;
     Grass::SurfacePageSource source{};
-    source.WorldOriginX = -1000.0f;
-    source.WorldOriginZ = 500.0f;
-    source.WorldSizeX = 4000.0f;
-    source.WorldSizeZ = 2000.0f;
-    const GameEngine::Mathematics::Rect window = Grass::PlacementWindowUV(source, 10, 70, 5, 8.0f);
+    source.WorldOriginXZ = GameEngine::Mathematics::Vector2(-1000.0f, 500.0f);
+    source.WorldSizeXZ = GameEngine::Mathematics::Vector2(4000.0f, 2000.0f);
+    const GameEngine::Mathematics::Rect window =
+        Grass::PlacementWindowUV(source, GrassPlaceBlockAt({0, 0, 0}, 10, 70));
     EXPECT_FLOAT_EQ(window.X, 1056.0f / 4000.0f);
     EXPECT_FLOAT_EQ(window.Right(), 1112.0f / 4000.0f);
     EXPECT_FLOAT_EQ(window.Y, 36.0f / 2000.0f);
     EXPECT_FLOAT_EQ(window.Bottom(), 92.0f / 2000.0f);
 
     // A window over the terrain's min corner stops at UV 0.
-    const GameEngine::Mathematics::Rect corner = Grass::PlacementWindowUV(source, -125, 62, 5, 8.0f);
+    const GameEngine::Mathematics::Rect corner =
+        Grass::PlacementWindowUV(source, GrassPlaceBlockAt({0, 0, 0}, -125, 62));
     EXPECT_FLOAT_EQ(corner.X, 0.0f);
     EXPECT_FLOAT_EQ(corner.Y, 0.0f);
     EXPECT_GT(corner.Right(), 0.0f);
+}
+
+TEST(GrassSurfaceParams, ThePlacementWindowThreeHundredKilometersOutIsTheWindowOfItsWorldCell)
+{
+    // The render origin of sector (293, 1, 293) is 300,032 m out on X and Z, and its cell is world cell
+    // (37504, 37504). Five cells a side about it, one cell wider, are world x and z 300,008 to 300,064 m,
+    // on a 2048 m terrain whose min corner is (299,008, 299,008).
+    namespace Grass = GameEngine::TerrainGrass;
+    Grass::SurfacePageSource source{};
+    source.WorldOriginXZ = GameEngine::Mathematics::Vector2(299008.0f, 299008.0f);
+    source.WorldSizeXZ = GameEngine::Mathematics::Vector2(2048.0f, 2048.0f);
+    const GameEngine::Mathematics::Rect farOut =
+        Grass::PlacementWindowUV(source, GrassPlaceBlockAt({293, 1, 293}, 0, 0));
+    const GameEngine::Mathematics::Rect worldCell =
+        Grass::PlacementWindowUV(source, GrassPlaceBlockAt({0, 0, 0}, 37504, 37504));
+    EXPECT_FLOAT_EQ(farOut.X, worldCell.X);
+    EXPECT_FLOAT_EQ(farOut.Right(), worldCell.Right());
+    EXPECT_FLOAT_EQ(farOut.Y, worldCell.Y);
+    EXPECT_FLOAT_EQ(farOut.Bottom(), worldCell.Bottom());
+    EXPECT_FLOAT_EQ(farOut.X, 1000.0f / 2048.0f);
+    EXPECT_FLOAT_EQ(farOut.Right(), 1056.0f / 2048.0f);
+    EXPECT_FLOAT_EQ(farOut.Y, 1000.0f / 2048.0f);
+    EXPECT_FLOAT_EQ(farOut.Bottom(), 1056.0f / 2048.0f);
 }
 
 namespace
@@ -2289,7 +2350,9 @@ TEST(GrassSplatBake, GrassIsPluralityWhereSurfaceReadsGrassy)
                 for (uint32 r = 0; r < rules.RuleCount; ++r)
                 {
                     const float32 wgt = EvaluateTerrainSurfaceRuleWeight(
-                        rules.Rules[r], sample, SurfaceRuleNoiseSample);
+                        rules.Rules[r], sample, [](float32 x, float32 z, float32 frequency, uint32 seed) {
+                            return SurfaceRuleNoiseSample(Noise::NoiseAnchorCells2D{}, {x, z}, frequency, seed);
+                        });
                     if (wgt > 0.0f)
                         CompositeSplatTexel(pixel, rules.Rules[r].MaterialSlot, wgt,
                                             rules.Rules[r].Replace);
@@ -2299,7 +2362,7 @@ TEST(GrassSplatBake, GrassIsPluralityWhereSurfaceReadsGrassy)
 
     const float32 spacingX = worldSize / static_cast<float32>(dim - 1);
     uint32 grassPlurality = 0, rockPlurality = 0, dirtPlurality = 0, snowPlurality = 0, total = 0;
-    // "Grassy" ground: gently sloped, low altitude, with grass a big colour contributor — exactly the
+    // "Grassy" ground: on the grass row's plateau, with grass a big colour contributor — exactly the
     // ground the user reads as grass. Count how much of it grass does NOT hold the plurality on.
     uint32 grassyTexels = 0, grassyButNotGrassPlurality = 0;
     for (uint32 z = 1; z + 1 < dim; ++z)
@@ -2312,7 +2375,8 @@ TEST(GrassSplatBake, GrassIsPluralityWhereSurfaceReadsGrassy)
             const float32 s = splat[idx + 3] / 255.0f;
             const auto normal = hf.ComputeNormal(static_cast<int32>(x), static_cast<int32>(z),
                                                  spacingX, spacingX);
-            const float32 slope = 1.0f - std::max(normal.y, 0.0f);
+            const float32 slopeDegrees =
+                MakeTerrainRuleSample(normal.x, normal.y, normal.z, 0.0f, heightScale, 0.0f, 0.0f).SlopeDegrees;
 
             ++total;
             int plurality = 0;
@@ -2325,7 +2389,9 @@ TEST(GrassSplatBake, GrassIsPluralityWhereSurfaceReadsGrassy)
             dirtPlurality += (plurality == 2);
             snowPlurality += (plurality == 3);
 
-            if (slope < 0.30f && g > 0.30f)
+            // The grass row's plateau: there the rows author full grass, and the shoulder rows only
+            // fade in. Steeper, the rows author dirt at full weight over a fading grass.
+            if (slopeDegrees <= kDefaultGrassSlopeMax && g > 0.30f)
             {
                 ++grassyTexels;
                 if (plurality != 0)
@@ -2334,11 +2400,13 @@ TEST(GrassSplatBake, GrassIsPluralityWhereSurfaceReadsGrassy)
         }
 
     auto pct = [](uint32 n, uint32 t) -> uint32 { return t ? n * 100u / t : 0u; };
-    std::printf("[SplatBake] total=%u grass=%u%% rock=%u%% dirt=%u%% snow=%u%% | grassy=%u "
-                "grassy-but-not-grass=%u (%u%%)\n",
-                total, pct(grassPlurality, total), pct(rockPlurality, total),
-                pct(dirtPlurality, total), pct(snowPlurality, total),
-                grassyTexels, grassyButNotGrassPlurality, pct(grassyButNotGrassPlurality, grassyTexels));
+    // The shares go to the test's XML record: this test starts no engine logger, so a log line is lost.
+    RecordProperty("splatBake",
+                   std::format("total={} grass={}% rock={}% dirt={}% snow={}% | grassy={} "
+                               "grassy-but-not-grass={} ({}%)",
+                               total, pct(grassPlurality, total), pct(rockPlurality, total),
+                               pct(dirtPlurality, total), pct(snowPlurality, total), grassyTexels,
+                               grassyButNotGrassPlurality, pct(grassyButNotGrassPlurality, grassyTexels)));
 
     // The invariant + disable-and-fail: gently-sloped grass-tinted ground must be grass-plurality
     // (so grass can grow where the surface reads grassy).
@@ -2634,6 +2702,144 @@ TEST(AtlasRegionPatch, RegionNormalBoundaryBitEqualAcrossSlotsWithNeighbors)
     }
 }
 
+namespace
+{
+constexpr uint32 kEdgeTileRes = 17;
+constexpr float32 kEdgeTileWorld = 512.0f;
+constexpr float32 kEdgeHeightScale = 100.0f;
+
+// A Coarse, resident tile whose heights come from WorldHeight, so two tiles share their edge
+// samples exactly.
+void AddCoarseResidentTile(TiledTerrainData& tiled, AtlasSlotPool& pool, TileCoord coord)
+{
+    const std::vector<float32> heights = MakeFullTile(kEdgeTileRes, coord.X, coord.Z);
+    auto tile = std::make_unique<TerrainTileData>();
+    tile->SetHeightfield(Terrain::HeightfieldData(kEdgeTileRes, kEdgeTileRes));
+    for (uint32 z = 0; z < kEdgeTileRes; ++z)
+        for (uint32 x = 0; x < kEdgeTileRes; ++x)
+            tile->WritableHeightfield().SetSample(x, z, heights[static_cast<size_t>(z) * kEdgeTileRes + x]);
+    tile->LodState = TileLodState::Coarse;
+    tiled.Tiles[coord] = std::move(tile);
+    ASSERT_TRUE(pool.Acquire(coord, 0.0f).IsResident());
+}
+
+// The normal half of the extraction's whole Full patch: the tile's own normal, then the edge
+// strips of its neighbors. Returns how many neighbor strips were regenerated.
+size_t TurnTileFull(TiledTerrainData& tiled, const AtlasSlotPool& pool, TileCoord coord)
+{
+    TerrainTileData& tile = *tiled.Tiles.at(coord);
+    tile.LodState = TileLodState::Full;
+    RegenerateAtlasTileNormal(tile, kEdgeTileWorld, kEdgeHeightScale,
+                              FindAtlasNormalNeighbors(tiled, coord, kEdgeTileRes));
+    return RegenerateAtlasNeighborEdgeNormals(tiled, pool, coord, kEdgeTileRes, kEdgeTileWorld, kEdgeHeightScale)
+        .Size();
+}
+
+// The packed normal texels along one tile edge: column `index` when `column` is set, else row `index`.
+std::vector<uint8> EdgeNormalTexels(const std::vector<uint8>& normalmap, bool column, uint32 index)
+{
+    std::vector<uint8> out(static_cast<size_t>(kEdgeTileRes) * 4u);
+    for (uint32 i = 0; i < kEdgeTileRes; ++i)
+    {
+        const uint32 x = column ? index : i;
+        const uint32 z = column ? i : index;
+        std::memcpy(&out[static_cast<size_t>(i) * 4u],
+                    &normalmap[(static_cast<size_t>(z) * kEdgeTileRes + x) * 4u], 4u);
+    }
+    return out;
+}
+
+// The heights of the grid tile at `coord`, or null where the grid has no tile.
+const Terrain::HeightfieldData* GridTileHeights(const TiledTerrainData& tiled, TileCoord coord)
+{
+    const auto it = tiled.Tiles.find(coord);
+    return it == tiled.Tiles.end() ? nullptr : &it->second->Heightfield();
+}
+
+// The oracle: the normal of the tile at `coord` built in one call with every grid tile beside it,
+// as if all of them were Full before the tile arrived.
+std::vector<uint8> NormalWithAllNeighbors(const TiledTerrainData& tiled, TileCoord coord)
+{
+    std::vector<uint8> normal;
+    uint32 width = 0;
+    uint32 height = 0;
+    GenerateNormalmapFromHeightfield(tiled.Tiles.at(coord)->Heightfield(), kEdgeTileWorld, kEdgeTileWorld,
+                                     kEdgeHeightScale, normal, width, height,
+                                     GridTileHeights(tiled, {coord.X - 1, coord.Z}),
+                                     GridTileHeights(tiled, {coord.X + 1, coord.Z}),
+                                     GridTileHeights(tiled, {coord.X, coord.Z - 1}),
+                                     GridTileHeights(tiled, {coord.X, coord.Z + 1}));
+    return normal;
+}
+
+// `low` is the tile at the lower X or Z of an axis pair. Both copies of their shared edge normal
+// must hold the same bytes, and those bytes must equal the oracle's edge.
+void ExpectSharedEdgeNormalBitEqual(const TiledTerrainData& tiled, TileCoord low, TileCoord high)
+{
+    const bool column = high.X != low.X;
+    const uint32 last = kEdgeTileRes - 1;
+    const std::vector<uint8> lowEdge = EdgeNormalTexels(tiled.Tiles.at(low)->Normalmap, column, last);
+    const std::vector<uint8> highEdge = EdgeNormalTexels(tiled.Tiles.at(high)->Normalmap, column, 0);
+    EXPECT_EQ(0, std::memcmp(lowEdge.data(), highEdge.data(), lowEdge.size()))
+        << "tiles (" << low.X << "," << low.Z << ") and (" << high.X << "," << high.Z
+        << ") disagree on their shared edge normal";
+    EXPECT_EQ(lowEdge, EdgeNormalTexels(NormalWithAllNeighbors(tiled, low), column, last))
+        << "tile (" << low.X << "," << low.Z << ") edge normal differs from the all-neighbors-Full oracle";
+    EXPECT_EQ(highEdge, EdgeNormalTexels(NormalWithAllNeighbors(tiled, high), column, 0))
+        << "tile (" << high.X << "," << high.Z << ") edge normal differs from the all-neighbors-Full oracle";
+}
+
+// Two axis neighbors turn Full in two steps: the second step regenerates the first tile's edge.
+void RunTwoTileArrival(TileCoord first, TileCoord second)
+{
+    TiledTerrainData tiled;
+    AtlasSlotPool pool;
+    pool.Initialize(/*slots*/ 4, /*framesInFlight*/ 2);
+    pool.BeginFrame(1);
+    AddCoarseResidentTile(tiled, pool, first);
+    AddCoarseResidentTile(tiled, pool, second);
+
+    EXPECT_EQ(TurnTileFull(tiled, pool, first), 0u) << "a Coarse neighbor got an edge strip";
+    EXPECT_EQ(TurnTileFull(tiled, pool, second), 1u);
+    const bool firstIsLow = first.X < second.X || first.Z < second.Z;
+    ExpectSharedEdgeNormalBitEqual(tiled, firstIsLow ? first : second, firstIsLow ? second : first);
+}
+} // namespace
+
+// Issue #7386: a tile patched Full while its neighbor is Coarse clamps its edge normal to half the
+// slope. When the neighbor turns Full, its patch regenerates that edge, so both copies of the
+// shared edge normal are bit-equal in either arrival order, along X and along Z.
+TEST(AtlasRegionPatch, ASharedEdgeNormalIsBitEqualWhicheverTileTurnsFullFirst)
+{
+    RunTwoTileArrival({0, 0}, {1, 0});
+    RunTwoTileArrival({1, 0}, {0, 0});
+    RunTwoTileArrival({0, 0}, {0, 1});
+    RunTwoTileArrival({0, 1}, {0, 0});
+}
+
+// A 2x2 grid where tile (1,1) turns Full first and its left and up neighbors arrive in two later
+// steps. The texel at the shared corner sits on both edge strips of each tile, so the last
+// arrival repairs it. The four edges agree, so the four copies of the corner texel agree.
+TEST(AtlasRegionPatch, ACornerTileWhoseNeighborsArriveInTwoStepsHasBitEqualEdgeNormals)
+{
+    TiledTerrainData tiled;
+    AtlasSlotPool pool;
+    pool.Initialize(/*slots*/ 4, /*framesInFlight*/ 2);
+    pool.BeginFrame(1);
+    for (const TileCoord coord : {TileCoord{0, 0}, TileCoord{1, 0}, TileCoord{0, 1}, TileCoord{1, 1}})
+        AddCoarseResidentTile(tiled, pool, coord);
+
+    EXPECT_EQ(TurnTileFull(tiled, pool, {0, 0}), 0u);
+    EXPECT_EQ(TurnTileFull(tiled, pool, {1, 1}), 0u);
+    EXPECT_EQ(TurnTileFull(tiled, pool, {0, 1}), 2u); // the edges of (0,0) and (1,1)
+    EXPECT_EQ(TurnTileFull(tiled, pool, {1, 0}), 2u); // the edges of (0,0) and (1,1)
+
+    ExpectSharedEdgeNormalBitEqual(tiled, {0, 0}, {1, 0});
+    ExpectSharedEdgeNormalBitEqual(tiled, {0, 1}, {1, 1});
+    ExpectSharedEdgeNormalBitEqual(tiled, {0, 0}, {0, 1});
+    ExpectSharedEdgeNormalBitEqual(tiled, {1, 0}, {1, 1});
+}
+
 // A freshly streamed Full tile carries the streaming job's normal, and a whole slot patch
 // regenerates only its border ring. A height modifier that changes the tile before that patch
 // moves HeightfieldVersion past NormalmapVersion (MarkFullDirty, as the arrival compose does):
@@ -2643,8 +2849,8 @@ TEST(AtlasRegionPatch, AFreshFullTileWhoseHeightsChangedRegeneratesItsWholeNorma
     constexpr uint32 tileRes = 17;
     const float32 tileWorld = 512.0f, heightScale = 100.0f;
     TerrainTileData tile;
-    tile.Heightfield = MakeNoiseTile(tileRes, tileWorld, 0.0f, 0.0f, 4242);
-    GenerateNormalmapFromHeightfield(tile.Heightfield, tileWorld, tileWorld, heightScale, tile.Normalmap,
+    tile.SetHeightfield(MakeNoiseTile(tileRes, tileWorld, 0.0f, 0.0f, 4242));
+    GenerateNormalmapFromHeightfield(tile.Heightfield(), tileWorld, tileWorld, heightScale, tile.Normalmap,
                                      tile.NormalmapWidth, tile.NormalmapHeight);
     tile.NormalmapVersion = tile.HeightfieldVersion;
     const std::vector<uint8> jobNormal = tile.Normalmap;
@@ -2652,52 +2858,22 @@ TEST(AtlasRegionPatch, AFreshFullTileWhoseHeightsChangedRegeneratesItsWholeNorma
 
     for (uint32 z = 4; z <= 12; ++z)
         for (uint32 x = 4; x <= 12; ++x)
-            tile.Heightfield.SetSample(x, z, tile.Heightfield.GetSample(x, z) + 0.25f);
+            tile.WritableHeightfield().SetSample(x, z, tile.Heightfield().GetSample(x, z) + 0.25f);
     tile.MarkFullDirty();
 
     AtlasNormalNeighbors neighbors;
     neighbors.Right = &right;
-    RegenerateAtlasTileNormal(tile, tileWorld, heightScale, heightScale, neighbors);
+    RegenerateAtlasTileNormal(tile, tileWorld, heightScale, neighbors);
 
     std::vector<uint8> expected;
     uint32 w = 0, h = 0;
-    GenerateNormalmapFromHeightfield(tile.Heightfield, tileWorld, tileWorld, heightScale, expected, w, h,
+    GenerateNormalmapFromHeightfield(tile.Heightfield(), tileWorld, tileWorld, heightScale, expected, w, h,
                                      nullptr, &right, nullptr, nullptr);
     ASSERT_NE(0, std::memcmp(expected.data(), jobNormal.data(), jobNormal.size()))
         << "the height change left the normal as it was: nothing to regenerate";
     ASSERT_EQ(tile.Normalmap.size(), expected.size());
     EXPECT_EQ(0, std::memcmp(tile.Normalmap.data(), expected.data(), expected.size()))
         << "the patch kept the job's stale interior normal";
-}
-
-// The streaming job computes a tile's normal at the tiled terrain's height scale. When the
-// terrain draws at another height scale, the job's normal is wrong everywhere although it is
-// current for the heights, so the patch regenerates the whole normal at the drawn scale.
-TEST(AtlasRegionPatch, AFreshFullTileStreamedAtAnotherHeightScaleRegeneratesItsWholeNormal)
-{
-    constexpr uint32 tileRes = 17;
-    const float32 tileWorld = 512.0f, streamedHeightScale = 100.0f, heightScale = 150.0f;
-    TerrainTileData tile;
-    tile.Heightfield = MakeNoiseTile(tileRes, tileWorld, 0.0f, 0.0f, 4242);
-    GenerateNormalmapFromHeightfield(tile.Heightfield, tileWorld, tileWorld, streamedHeightScale, tile.Normalmap,
-                                     tile.NormalmapWidth, tile.NormalmapHeight);
-    tile.NormalmapVersion = tile.HeightfieldVersion;
-    const std::vector<uint8> jobNormal = tile.Normalmap;
-    const Terrain::HeightfieldData right = MakeNoiseTile(tileRes, tileWorld, tileWorld, 0.0f, 4242);
-
-    AtlasNormalNeighbors neighbors;
-    neighbors.Right = &right;
-    RegenerateAtlasTileNormal(tile, tileWorld, heightScale, streamedHeightScale, neighbors);
-
-    std::vector<uint8> expected;
-    uint32 w = 0, h = 0;
-    GenerateNormalmapFromHeightfield(tile.Heightfield, tileWorld, tileWorld, heightScale, expected, w, h,
-                                     nullptr, &right, nullptr, nullptr);
-    ASSERT_NE(0, std::memcmp(expected.data(), jobNormal.data(), jobNormal.size()))
-        << "the two height scales give one normal: nothing to regenerate";
-    ASSERT_EQ(tile.Normalmap.size(), expected.size());
-    EXPECT_EQ(0, std::memcmp(tile.Normalmap.data(), expected.data(), expected.size()))
-        << "the patch kept the job's interior normal from the other height scale";
 }
 
 // ---------------------------------------------------------------------------
@@ -2837,6 +3013,25 @@ TEST(TerrainGrassContentEpoch, AQueuedAtlasBakeBumpsTheEpoch)
     // Control on the instrument itself: a retirement, which has always bumped, still does.
     feature.ReleaseTerrainResources(terrain);
     EXPECT_GT(feature.GetGrassPlacementContentEpoch(), afterBake);
+}
+
+// The debug server reports the GPU splat bake's queued work: the tiles of the splat-eligible bakes
+// that wait for the upload pass. A bake that keeps the CPU splat (paint) runs no splat pass and is not
+// counted. Device-less: the queue is CPU-side.
+TEST(TerrainGpuSplatBakeCounts, QueuedSplatTilesArePendingUntilTheUploadPassRecordsThem)
+{
+    TerrainRenderFeature feature;
+    const TerrainHandle terrain{4u, 1u};
+    EXPECT_EQ(feature.GetGpuSplatBakeCounts().TilesPending, 0u);
+
+    std::vector<GpuHeightBakeDispatch> threeTiles(3);
+    feature.QueueGpuHeightBake(terrain, {}, threeTiles, /*settle=*/false, /*splatEligible=*/true, {}, {});
+    std::vector<GpuHeightBakeDispatch> paintedTile(1);
+    feature.QueueGpuHeightBake(terrain, {}, paintedTile, /*settle=*/false, /*splatEligible=*/false, {}, {});
+
+    const TerrainRenderFeature::GpuSplatBakeCounts counts = feature.GetGpuSplatBakeCounts();
+    EXPECT_EQ(counts.TilesPending, 3u);
+    EXPECT_EQ(counts.TilesRecorded, 0u);
 }
 
 // The RULES-FREE binding decision — the commonest bake there is under the atlas opt-in, and the

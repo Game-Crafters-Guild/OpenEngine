@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace GameEngine.Scripting.Runtime
 {
     /// <summary>
-    /// Native-callable exports for standalone builds.
+    /// Native-callable exports for ManagedSystemBridge, in the Player and in the editor's Play.
     ///
     /// Under CoreCLR: ManagedSystemBridge resolves these via
     /// CoreCLRHost::GetManagedFunction() (by .NET type+method name).
@@ -13,8 +13,6 @@ namespace GameEngine.Scripting.Runtime
     ///
     /// Under NativeAOT: These appear in the DLL export table by EntryPoint name.
     /// The Player calls LoadLibrary + GetProcAddress("ge_scripts_*").
-    ///
-    /// In editor builds, PlayModeDriver calls GameSystemRunner directly instead.
     /// </summary>
     public static class GameSystemRunnerExports
     {

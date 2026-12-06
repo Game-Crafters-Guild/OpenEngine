@@ -3,13 +3,14 @@
 #include "AssetCore/PathNormalization.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Components/HierarchyQueries.h"
 #include "Core/Engine.h"
 #include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
 #include "Logger/Logger.h"
-#include "Scene/AssetManagerSceneResolver.h"
+#include "Scene/EngineSceneLoadOptions.h"
+#include "Scene/PrefabOverrideWriter.h"
 #include "Scene/PrefabPlacement.h"
-#include "Scene/SceneEngineEmbedMaterializer.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "Scripting/AbiMainThread.h"
 
@@ -283,6 +284,7 @@ bool PrefabLibrary::PropagateToHolder(std::uint64_t worldId, WorldHolds& holds)
 {
     if (ECS::World::FindLiveEntityHandleEpoch(worldId) != holds.Epoch)
         return false;
+    Components::ParentRelationIndex parentIndex;
     bool changed = false;
     for (std::size_t index = 0; index < holds.Prefabs.size(); ++index)
     {
@@ -292,7 +294,7 @@ bool PrefabLibrary::PropagateToHolder(std::uint64_t worldId, WorldHolds& holds)
         const PrefabTemplate& before = *holds.Prefabs[index].Shown;
         const PrefabTemplate& after = *record->second->Current;
         holds.Prefabs[index].Shown = &after;
-        changed = PropagatePrefabGeneration(*holds.World, *this, before, after) || changed;
+        changed = PropagatePrefabGeneration(*holds.World, *this, before, after, parentIndex) || changed;
     }
     return changed;
 }
@@ -314,22 +316,18 @@ void PrefabLibrary::RebuildTemplates(std::span<const PrefabTemplate* const> stal
         return;
 
     EngineCore& engine = EngineCore::GetInstance();
-    AssetManagerSceneResolver resolver(*m_AssetManager, engine.GetResolvedAssetRoot(),
-                                       AssetManagerSceneResolver::UnknownFile::AssignGuid);
-    SceneEngineEmbedMaterializer materializer(*m_AssetManager);
-    SceneLoadOptions options;
-    options.Read.AssetResolver = &resolver;
-    options.Read.AssetRootOverride = resolver.GetAssetRoot();
-    options.Read.ProjectRoot = engine.GetWorkspaceRoot();
-    options.EmbedMaterializer = &materializer;
+    const EngineSceneLoadOptions load(*m_AssetManager, engine.GetResolvedAssetRoot(), engine.GetWorkspaceRoot());
+    std::vector<PrefabFileToBuild> files;
+    files.reserve(stale.size());
     for (const PrefabTemplate* prefab : stale)
+        files.push_back({prefab->Path, prefab->Source});
+    // A rebuild retires the old generations, which stay alive while a world's instances show them.
+    const std::vector<std::string> errors = BuildTemplatesFromFiles(*this, files, load.Options);
+    for (std::size_t index = 0; index < files.size(); ++index)
     {
-        // A rebuild retires the old generation, which stays alive while a world's instances show it.
-        const std::filesystem::path& path = prefab->Path;
-        std::string error;
-        if (!BuildTemplateFromFile(*this, path, prefab->Source, options, error))
+        if (!errors[index].empty())
             Logger::Log::Error("Prefab {} could not be rebuilt, so spawns and loads still use the previous version: {}",
-                               path.filename().string(), error);
+                               files[index].Path.filename().string(), errors[index]);
     }
 
     // A propagation can hold prefabs, which adds holders: walk a copy of the world ids.

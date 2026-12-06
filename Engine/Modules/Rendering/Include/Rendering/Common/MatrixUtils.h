@@ -9,14 +9,10 @@
 namespace GameEngine {
 namespace Rendering {
 
-    /// A canonical column-major matrix in the layout the graphics API expects
-    /// for a shader upload: unchanged for Vulkan, Metal and WebGPU (GLSL and
-    /// its kin read column-major), transposed for DirectX 12. An API not
-    /// listed uploads as-is.
-    inline Matrix4x4 ConvertMatrixForShader(const Matrix4x4& matrix, GraphicsAPI api)
+    /// Returns a canonical column-major matrix for shader upload.
+    /// Vulkan, Metal, and WebGPU all consume column-major matrices as-is.
+    inline Matrix4x4 ConvertMatrixForShader(const Matrix4x4& matrix, GraphicsAPI /*api*/)
     {
-        if (api == GraphicsAPI::DirectX12)
-            return GameEngine::Mathematics::Transpose(matrix);
         return matrix;
     }
 
@@ -50,7 +46,6 @@ namespace Rendering {
 	        inline const char* GetConversionMethodName(GraphicsAPI api) noexcept {
 	            switch (api) {
 	                case GraphicsAPI::Vulkan:   return "ConvertMatrixForShader(matrix, GraphicsAPI::Vulkan)";
-	                case GraphicsAPI::DirectX12:return "ConvertMatrixForShader(matrix, GraphicsAPI::DirectX12)";
 	                default:                    return "ConvertMatrixForShader(matrix, api)";
 	            }
 	        }
@@ -59,17 +54,11 @@ namespace Rendering {
          * @brief Check if an API requires matrix transposition
          *
          * @param api The graphics API
-         * @return True if the API requires transposition (column-major)
+         * @return True if the API requires transposition
          */
-	        inline bool RequiresTransposition(GraphicsAPI api) noexcept {
-	            // With Mathematics::Matrix4x4 as the canonical column-major
-	            // representation, we now transpose only for DirectX-style row-
-	            // major expectations.
-	            switch (api) {
-	                case GraphicsAPI::Vulkan:   return false; // Column-major, no transpose needed
-	                case GraphicsAPI::DirectX12:return true;  // Row-major, transpose from canonical
-	                default:                    return false; // Treat unknown like Vulkan
-	            }
+	        inline bool RequiresTransposition(GraphicsAPI /*api*/) noexcept {
+	            // Mathematics::Matrix4x4 is column-major, matching all active backends.
+	            return false;
 	        }
 
         // Compute the normal matrix = transpose(inverse(upper3x3(m))) from a

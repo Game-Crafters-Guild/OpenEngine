@@ -3,6 +3,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Types/FormatNumber.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <charconv>
@@ -15,15 +16,6 @@ namespace {
 
 bool ParseBool(const std::string& value) {
     return !(value == "0" || value == "false" || value == "False");
-}
-
-std::string_view Trim(std::string_view s) {
-    const auto notSpace = [](unsigned char c) { return c != ' ' && c != '\t'; };
-    size_t begin = 0;
-    while (begin < s.size() && !notSpace(static_cast<unsigned char>(s[begin]))) ++begin;
-    size_t end = s.size();
-    while (end > begin && !notSpace(static_cast<unsigned char>(s[end - 1]))) --end;
-    return s.substr(begin, end - begin);
 }
 
 bool ParseFloat(std::string_view value, float& out) {
@@ -63,19 +55,15 @@ std::string LodAssetSettings::EncodeFloatCsv(const float* values, uint32 count) 
 
 void LodAssetSettings::DecodeFloatCsv(std::string_view csv, float* out, uint32 maxCount) {
     uint32 index = 0;
-    size_t pos = 0;
-    while (index < maxCount && pos <= csv.size()) {
-        const size_t comma = csv.find(',', pos);
-        const size_t tokenEnd = (comma == std::string_view::npos) ? csv.size() : comma;
-        const std::string_view token = Trim(csv.substr(pos, tokenEnd - pos));
+    for (const std::string_view field : Split(csv, ',')) {
+        if (index == maxCount) break;
+        const std::string_view token = TrimWhitespaceView(field);
         if (!token.empty()) {
             float parsed = 0.0f;
             if (ParseFloat(token, parsed))
                 out[index] = parsed; // else leave the caller's default
         }
         ++index;
-        if (comma == std::string_view::npos) break;
-        pos = comma + 1;
     }
 }
 
@@ -108,7 +96,13 @@ LodAssetSettings LodAssetSettings::Load(const AssetRegistry& registry,
     }
     if (registry.TryGetMetaValue(assetPath, kSkinnedKey, value))
         settings.GenerateSkinned = ParseBool(value);
+    settings.Impostor = LoadImpostor(registry, assetPath);
     return settings;
+}
+
+bool LodAssetSettings::LoadImpostor(const AssetRegistry& registry, const std::filesystem::path& assetPath) {
+    std::string value;
+    return !assetPath.empty() && registry.TryGetMetaValue(assetPath, kImpostorKey, value) && ParseBool(value);
 }
 
 bool LodAssetSettings::Save(AssetRegistry& registry,
@@ -125,6 +119,7 @@ bool LodAssetSettings::Save(AssetRegistry& registry,
     ok &= registry.SetMetaValue(assetPath, kBorderRuleKey,
                                 std::to_string(static_cast<uint32>(BorderRule)));
     ok &= registry.SetMetaValue(assetPath, kSkinnedKey, GenerateSkinned ? "1" : "0");
+    ok &= registry.SetMetaValue(assetPath, kImpostorKey, Impostor ? "1" : "0");
     return ok;
 }
 

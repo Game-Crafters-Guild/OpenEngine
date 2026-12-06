@@ -73,7 +73,8 @@ class MeshRetirementTest : public testing::Test
     void WithScene()
     {
         Scene = std::make_unique<GPUScene>(Device.get());
-        ASSERT_TRUE(Scene->Initialize(16, 16));
+        // The instance row limit holds the 130 rows the largest test adds.
+        ASSERT_TRUE(Scene->Initialize(256, 16));
         Registry.SetGPUScene(Scene.get());
     }
     std::unique_ptr<IDevice> Device;

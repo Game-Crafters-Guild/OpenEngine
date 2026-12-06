@@ -578,6 +578,9 @@ namespace GameEngine.Scripting
         [FieldOffset(8)]
         public bool ConfineSurface;
 
+        [FieldOffset(9)]
+        public bool Drawn;
+
         [FieldOffset(12)]
         public float ClipFeather;
 
@@ -695,6 +698,9 @@ namespace GameEngine.Scripting
 
         [FieldOffset(68)]
         public bool ConfineSurface;
+
+        [FieldOffset(69)]
+        public bool Drawn;
 
         [FieldOffset(72)]
         public float ClipFeather;
@@ -1253,7 +1259,7 @@ namespace GameEngine.Scripting
         public float SlopeZ;
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 344)]
+    [StructLayout(LayoutKind.Explicit, Size = 80)]
     [BuiltInComponent("GameEngine::Components::OceanDepthCacheSource")]
     public partial struct OceanDepthCacheSource : IComponent
     {
@@ -1268,78 +1274,61 @@ namespace GameEngine.Scripting
         [FieldOffset(0)]
         public bool UseWhenStale;
 
-        [InlineArray(260)]
-        private struct PathArray
-        {
-            private byte m_Element;
-        }
-
         [FieldOffset(1)]
-        private PathArray m_Path;
-        public string Path
-        {
-            readonly get => ComponentText.Read(m_Path);
-            set => ComponentText.Write(m_Path, value, "OceanDepthCacheSource.Path");
-        }
-
-        [FieldOffset(261)]
         public AssetGuid CacheAsset;
 
-        [FieldOffset(280)]
+        [FieldOffset(20)]
         public uint SourceRevision;
 
-        [FieldOffset(284)]
+        [FieldOffset(24)]
         public uint BakedRevision;
 
-        [FieldOffset(288)]
-        public uint CacheRevision;
-
-        [FieldOffset(292)]
+        [FieldOffset(28)]
         public uint BakeWidth;
 
-        [FieldOffset(296)]
+        [FieldOffset(32)]
         public uint BakeHeight;
 
-        [FieldOffset(300)]
+        [FieldOffset(36)]
         public RenderLayerMask SourceLayers;
 
-        [FieldOffset(304)]
+        [FieldOffset(40)]
         public bool BakeOnlyMeshDepthContributors;
 
-        [FieldOffset(305)]
+        [FieldOffset(41)]
         public bool BakeLoadMissingAssets;
 
-        [FieldOffset(306)]
+        [FieldOffset(42)]
         public bool BakeIncludeDisabledRenderers;
 
-        [FieldOffset(307)]
+        [FieldOffset(43)]
         public bool BakeIncludeSkinnedMeshes;
 
-        [FieldOffset(308)]
+        [FieldOffset(44)]
         public bool BakeIncludeTerrainHeightfields;
 
-        [FieldOffset(312)]
+        [FieldOffset(48)]
         public float BakeOriginX;
 
-        [FieldOffset(316)]
+        [FieldOffset(52)]
         public float BakeOriginZ;
 
-        [FieldOffset(320)]
+        [FieldOffset(56)]
         public float BakeSizeX;
 
-        [FieldOffset(324)]
+        [FieldOffset(60)]
         public float BakeSizeZ;
 
-        [FieldOffset(328)]
+        [FieldOffset(64)]
         public float BakeSeaLevel;
 
-        [FieldOffset(332)]
+        [FieldOffset(68)]
         public float BakeDeepWaterDepth;
 
-        [FieldOffset(336)]
+        [FieldOffset(72)]
         public float StreamRadius;
 
-        [FieldOffset(340)]
+        [FieldOffset(76)]
         public uint StreamPriority;
     }
 

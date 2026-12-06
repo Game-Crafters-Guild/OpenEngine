@@ -50,7 +50,7 @@
 //     one field list (view_params_fields.glsl), so locking a packaged prefix
 //     against the shared C++ mirror transitively locks the canonical block too.
 //     The packaged clustered_light_cull declares the full block at binding 5;
-//     heat_distortion declares the 256 B prefix (adds ge_screenSize/ge_viewProj).
+//     heat_distortion declares the 192 B prefix (adds ge_screenSize).
 //     The ViewParams rows below diff those interior offsets (shape 2) against the
 //     shared mirror.
 //
@@ -69,6 +69,8 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/ScatterSliceLevel.h"
+#include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/ViewParamsLayout.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
@@ -88,7 +90,7 @@ namespace
 
 // The packaged Forward+/post-FX shaders declare inline prefixes of the shared
 // per-view block (block `ViewParamsBlock`, instance `ViewParams`) — the full
-// block at binding 5 (clustered_light_cull), 256 B at binding 2
+// block at binding 5 (clustered_light_cull), 192 B at binding 2
 // (heat_distortion). Both derive from view_params_fields.glsl, so the rows below
 // diff the reflected interior offsets straight against the shared C++ mirror
 // Rendering::ViewParamsUBO (ViewParamsLayout.h, std140 offsets static_asserted).
@@ -151,26 +153,54 @@ const std::vector<MemberExpectation>& ExpectationTable()
         //    under the block's INSTANCE name ("stats"), not its type name: that is
         //    what SPIRV-Reflect reports whenever a block declares one.
         { "Shaders/draw_command_scatter.shaderpkg","stats",             "sliceStats",    0u, sizeof(GPUDrawStreamBuilder::ScatterSliceStats) },
+        //    The stats package's row continues with the level counts the builder
+        //    reads at the same stride (GPUDrawStreamBuilder::StatsRowBytes).
+        { "Shaders/draw_command_scatter_stats.shaderpkg","stats",       "sliceStats",    0u,
+          sizeof(GPUDrawStreamBuilder::ScatterSliceStats) + sizeof(GPUDrawStreamBuilder::ScatterSliceLevelStats) },
         //    Dwell-band history: a uint per instance, at binding 10 (same
         //    binding-count argument as lodFade).
         { "Shaders/draw_command_scatter.shaderpkg","PrevLodBuffer",     "prevLod",       0u, sizeof(uint32_t) },
+        //    The far spheres at binding 15: five floats, 20 B per instance (GPUFarSphere).
+        { "Shaders/draw_command_scatter.shaderpkg","FarSphereBuffer",   "farSpheres",    0u, sizeof(GPUFarSphere) },
+        //    A slice's level inputs at binding 14: an inline block, so every field's
+        //    offset is reflected and diffed against the shared ScatterSliceLevel mirror.
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "projScaleY",                  offsetof(ScatterSliceLevel, projScaleY),                  sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "lodBiasGlobal",               offsetof(ScatterSliceLevel, lodBiasGlobal),               sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "forceLod",                    offsetof(ScatterSliceLevel, forceLod),                    sizeof(uint32_t) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "smallCullCoverage",           offsetof(ScatterSliceLevel, smallCullCoverage),           sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "sseThresholdToCoverage",      offsetof(ScatterSliceLevel, sseThresholdToCoverage),      sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "sseThresholdToCoverageTight", offsetof(ScatterSliceLevel, sseThresholdToCoverageTight), sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "lodHysteresisBand",           offsetof(ScatterSliceLevel, lodHysteresisBand),           sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "densityToCoverage",           offsetof(ScatterSliceLevel, densityToCoverage),           sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "densityToRadius",             offsetof(ScatterSliceLevel, densityToRadius),             sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "clipWPerDistance",            offsetof(ScatterSliceLevel, clipWPerDistance),            sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "clipWConstant",               offsetof(ScatterSliceLevel, clipWConstant),               sizeof(float) },
+        { "Shaders/draw_command_scatter.shaderpkg","sliceLevel", "pixelsToCoverage",            offsetof(ScatterSliceLevel, pixelsToCoverage),            sizeof(float) },
 
-        // -- ViewParams inline block: the one place a GPU struct's INTERIOR
-        //    offsets are reflected, so these rows diff field-by-field against the
-        //    shared Rendering::ViewParamsUBO mirror. Core prefix locked in both
-        //    binding-5 consumers; heat_distortion extends coverage through the
-        //    256 B prefix (ge_screenSize/ge_viewProj).
-        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_invProj",     offsetof(ViewParamsUBO, ge_invProj),     sizeof(decltype(ViewParamsUBO::ge_invProj)) },
-        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_view",        offsetof(ViewParamsUBO, ge_view),        sizeof(decltype(ViewParamsUBO::ge_view)) },
-        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_depthTerms",  offsetof(ViewParamsUBO, ge_depthTerms),  sizeof(decltype(ViewParamsUBO::ge_depthTerms)) },
-        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_viewRanges",  offsetof(ViewParamsUBO, ge_viewRanges),  sizeof(decltype(ViewParamsUBO::ge_viewRanges)) },
-        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_cameraPosWS", offsetof(ViewParamsUBO, ge_cameraPosWS), sizeof(decltype(ViewParamsUBO::ge_cameraPosWS)) },
-        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_viewRel",     offsetof(ViewParamsUBO, ge_viewRel),     sizeof(decltype(ViewParamsUBO::ge_viewRel)) },
-        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_invProj",     offsetof(ViewParamsUBO, ge_invProj),     sizeof(decltype(ViewParamsUBO::ge_invProj)) },
-        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_depthTerms",  offsetof(ViewParamsUBO, ge_depthTerms),  sizeof(decltype(ViewParamsUBO::ge_depthTerms)) },
-        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_viewRanges",  offsetof(ViewParamsUBO, ge_viewRanges),  sizeof(decltype(ViewParamsUBO::ge_viewRanges)) },
-        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_screenSize",  offsetof(ViewParamsUBO, ge_screenSize),  sizeof(decltype(ViewParamsUBO::ge_screenSize)) },
-        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_viewProj",    offsetof(ViewParamsUBO, ge_viewProj),    sizeof(decltype(ViewParamsUBO::ge_viewProj)) },
+        // -- ViewParams inline block: its INTERIOR offsets are reflected, so these
+        //    rows diff field-by-field against the shared Rendering::ViewParamsUBO
+        //    mirror. Core prefix locked in both consumers; clustered_light_cull carries
+        //    the full block to its last field, heat_distortion the 192 B prefix.
+        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_invProj",      offsetof(ViewParamsUBO, ge_invProj),      sizeof(decltype(ViewParamsUBO::ge_invProj)) },
+        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_viewRel",      offsetof(ViewParamsUBO, ge_viewRel),      sizeof(decltype(ViewParamsUBO::ge_viewRel)) },
+        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_depthTerms",   offsetof(ViewParamsUBO, ge_depthTerms),   sizeof(decltype(ViewParamsUBO::ge_depthTerms)) },
+        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_viewRanges",   offsetof(ViewParamsUBO, ge_viewRanges),   sizeof(decltype(ViewParamsUBO::ge_viewRanges)) },
+        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_cameraPosRel", offsetof(ViewParamsUBO, ge_cameraPosRel), sizeof(decltype(ViewParamsUBO::ge_cameraPosRel)) },
+        { "Shaders/clustered_light_cull.shaderpkg", "ViewParams", "ge_skyLight",     offsetof(ViewParamsUBO, ge_skyLight),     sizeof(decltype(ViewParamsUBO::ge_skyLight)) },
+        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_invProj",      offsetof(ViewParamsUBO, ge_invProj),      sizeof(decltype(ViewParamsUBO::ge_invProj)) },
+        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_viewRel",      offsetof(ViewParamsUBO, ge_viewRel),      sizeof(decltype(ViewParamsUBO::ge_viewRel)) },
+        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_depthTerms",   offsetof(ViewParamsUBO, ge_depthTerms),   sizeof(decltype(ViewParamsUBO::ge_depthTerms)) },
+        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_viewRanges",   offsetof(ViewParamsUBO, ge_viewRanges),   sizeof(decltype(ViewParamsUBO::ge_viewRanges)) },
+        { "Shaders/heat_distortion.shaderpkg",      "ViewParams", "ge_screenSize",   offsetof(ViewParamsUBO, ge_screenSize),   sizeof(decltype(ViewParamsUBO::ge_screenSize)) },
+
+        // -- The camera block (camera_ubo_fields.glsl): the first kCameraDataGpuBytes of
+        //    CameraData. markup_glow declares it inline as `cam`, so its interior offsets
+        //    are reflected and diffed against the CameraData members.
+        { "Shaders/markup_glow.shaderpkg", "cam", "uP",                  offsetof(CameraData, proj),               sizeof(CameraData::proj) },
+        { "Shaders/markup_glow.shaderpkg", "cam", "uVRel",               offsetof(CameraData, viewRel),            sizeof(CameraData::viewRel) },
+        { "Shaders/markup_glow.shaderpkg", "cam", "uVPRel",              offsetof(CameraData, viewProjRel),        sizeof(CameraData::viewProjRel) },
+        { "Shaders/markup_glow.shaderpkg", "cam", "uRenderOriginSector", offsetof(CameraData, renderOriginSector), sizeof(CameraData::renderOriginSector) },
+        { "Shaders/markup_glow.shaderpkg", "cam", "uShadowPass",         offsetof(CameraData, ShadowPass),         sizeof(CameraData::ShadowPass) },
     };
     // clang-format on
     return kRows;

@@ -1,8 +1,10 @@
 #include "DebugServer/DebugServerReply.h"
 
+#include "ECS/ECS.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace GameEngine::Editor
@@ -41,6 +43,27 @@ bool IsRefusal(const nlohmann::json& result)
 std::string RefusalReason(const nlohmann::json& result)
 {
     return IsRefusal(result) ? result.at(kRefusalKey).at(kReasonKey).get<std::string>() : std::string();
+}
+
+bool ReadEntityJson(const nlohmann::json& value, std::string_view key, ECS::EntityHandle& out, std::string& outError)
+{
+    if (value.is_string())
+    {
+        if (const std::optional<ECS::EntityHandle> entity = ECS::EntityHandle::Parse(value.get_ref<const std::string&>()))
+        {
+            out = *entity;
+            return true;
+        }
+    }
+    const std::string given = value.is_null() ? std::string("none is given") : value.dump() + " is not one";
+    outError = std::string(key) + " takes the entity's text as get_scene_hierarchy returns it, for example \"5123:1\"; " +
+               given;
+    return false;
+}
+
+nlohmann::json EntityJson(ECS::EntityHandle entity)
+{
+    return entity.IsValid() ? nlohmann::json(entity.ToString()) : nlohmann::json(nullptr);
 }
 
 nlohmann::json HandlerResponse(const std::string& id, const nlohmann::json& result)

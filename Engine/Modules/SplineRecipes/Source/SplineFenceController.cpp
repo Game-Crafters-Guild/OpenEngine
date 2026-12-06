@@ -31,6 +31,7 @@
 #include "Spline/SplineEvaluator.h"
 #include "SplineECS/SplineService.h"
 #include "SplineLayout/SpanMiter.h"
+#include "SplineSurfaceConformInternal.h"
 #include "Types/Fnv1a.h"
 
 #include <algorithm>
@@ -147,7 +148,7 @@ const FencePoolPiece& PoolPieceOfVariant(const SplineLayout::MiterVariantKey& ke
 bool ResolvePool(Engine::Renderer::RenderServices& renderServices,
                  Engine::Renderer::ModelResolveCache& cache,
                  const Components::ModelRef* pool, uint32 activeCount, const char* roleName,
-                 uint32 entityId, const Components::MaterialRef& overrideMaterial,
+                 ECS::EntityHandle entity, const Components::MaterialRef& overrideMaterial,
                  bool& loadFailureLogged, std::vector<FencePoolPiece>& outPieces)
 {
     constexpr uint32 kSubmeshIndex = 0u; // v1: first submesh; kit pieces are single-mesh
@@ -170,7 +171,7 @@ bool ResolvePool(Engine::Renderer::RenderServices& renderServices,
                 Logger::Log::Warning(
                     "SplineFence: {}-pool model {} failed to load — the fence on entity {} is "
                     "idle until the mesh reference is fixed",
-                    roleName, modelGuid.ToString(), entityId);
+                    roleName, modelGuid.ToString(), entity.ToString());
                 loadFailureLogged = true;
             }
             return false;
@@ -228,13 +229,13 @@ void AppendMeshBounds(std::vector<FenceMeshBounds>& out, const FencePool& pool,
 
 std::span<const FenceMeshBounds> SplineFenceController::PartBounds(ECS::EntityHandle entity) const
 {
-    const FenceState* state = m_States.Find(entity.id);
+    const FenceState* state = m_States.Find(entity);
     return state ? std::span<const FenceMeshBounds>(state->PartBounds) : std::span<const FenceMeshBounds>();
 }
 
 std::span<const uint32> SplineFenceController::RunSpanCounts(ECS::EntityHandle entity) const
 {
-    const FenceState* state = m_States.Find(entity.id);
+    const FenceState* state = m_States.Find(entity);
     return state ? std::span<const uint32>(state->RunSpanCounts) : std::span<const uint32>();
 }
 
@@ -249,7 +250,9 @@ SplineFenceController::Candidate SplineFenceController::MakeCandidate(ECS::Entit
     candidate.Recipe = SplineLayout::SanitizeFenceRecipe(fence);
     candidate.SplineDataIndex = spline.SplineDataIndex;
     candidate.SplineDataGeneration = spline.SplineDataGeneration;
-    candidate.WorldMatrix = transform.ToMatrix4x4(transform.GetPosition() - Mathematics::WorldPosition{});
+    // The frame of the anchor: 0 within 16,384 m of the origin keeps the 32-bit world values.
+    candidate.Anchor = transform.GetPosition().FrameAnchor();
+    candidate.FrameMatrix = transform.ToMatrix4x4(transform.GetPosition() - candidate.Anchor);
     return candidate;
 }
 
@@ -269,7 +272,7 @@ void SplineFenceController::Update(ECS::World& world,
     if (resetGeneration != m_LastWorldResetGeneration)
     {
         m_LastWorldResetGeneration = resetGeneration;
-        for (auto& [entityId, state] : m_States)
+        for (auto& [entity, state] : m_States)
             state.MiterVariants.DropAfterWorldReset(&renderServices.GetMeshGPURegistry());
         m_States.Clear();
     }
@@ -316,12 +319,13 @@ void SplineFenceController::Update(ECS::World& world,
 
     for (const Candidate& candidate : candidates)
     {
-        FenceState& state = m_States.GetOrInsert(candidate.Entity.id);
+        FenceState& state = m_States.GetOrInsert(candidate.Entity);
         state.VisitStamp = m_VisitStamp;
 
         ObservedState current;
         current.Spline = ObserveSpline(*splineService, candidate.SplineDataIndex,
-                                       candidate.SplineDataGeneration, candidate.WorldMatrix);
+                                       candidate.SplineDataGeneration, candidate.Anchor,
+                                       candidate.FrameMatrix);
         current.Recipe = candidate.Recipe;
         // Conforming is this recipe's only ground read — it has no width fit.
         const bool conforms =
@@ -352,22 +356,23 @@ void SplineFenceController::Update(ECS::World& world,
                         [&world](const FencePieceEntity& p) { return world.IsValid(p.Entity); });
         if (conforms && state.RunSpline != current.Spline)
         {
-            state.RunBounds = RunWorldBounds(*splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
-                                             candidate.WorldMatrix);
+            state.RunBounds = RunFrameBounds(*splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
+                                             candidate.FrameMatrix);
             state.RunSpline = current.Spline;
         }
         // Only the terrains near this run can hold its first build. A Scene conform also reads
         // the meshes under the run, so they join its surface term.
         const ConformSurfaceReadiness surfaceReadiness =
-            conforms ? ConformSurfaceState(world, state.RunBounds) : ConformSurfaceReadiness::NoSurface;
+            conforms ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor, state.RunBounds))
+                     : ConformSurfaceReadiness::NoSurface;
         if (conforms && candidate.Recipe.ConformTarget == Components::SplineConformTarget::Scene)
         {
-            RefreshSceneConformDigest(world, *sceneTlas, state.RunBounds, state.SceneDigest);
+            RefreshSceneConformDigest(world, *sceneTlas, candidate.Anchor, state.RunBounds, state.SceneDigest);
             current.SurfaceRevision = Hashing::Fnv1a64(&state.SceneDigest.Value, sizeof(state.SceneDigest.Value),
                                                        current.SurfaceRevision);
         }
         if (!state.Gate.ShouldRebuild(current, piecesAlive, surfaceReadiness, conforms, deltaSeconds,
-                                      candidate.Entity.id))
+                                      candidate.Entity))
         {
             const BuildState waiting = StateWhileGateWaits(state.Gate, current);
             states.Set(candidate.Entity, waiting,
@@ -393,7 +398,7 @@ void SplineFenceController::Update(ECS::World& world,
     }
 
     // Retire pieces whose recipe entity no longer matches the query.
-    m_States.EraseIf([&](uint32, FenceState& state)
+    m_States.EraseIf([&](ECS::EntityHandle, FenceState& state)
     {
         if (state.VisitStamp == m_VisitStamp)
             return false;
@@ -409,7 +414,7 @@ void SplineFenceController::Shutdown(ECS::World& world,
                                      Engine::Renderer::RenderServices* renderServices)
 {
     bool worldDirty = false;
-    for (auto& [entityId, state] : m_States)
+    for (auto& [entity, state] : m_States)
         worldDirty |= RetireAll(world, renderServices, state);
     m_States.Clear();
     if (worldDirty)
@@ -484,19 +489,19 @@ bool SplineFenceController::Rebuild(ECS::World& world,
     const Components::MaterialRef boundOverride =
         overrideRenderable ? recipe.OverrideMaterial : Components::MaterialRef{};
     if (!ResolvePool(renderServices, m_ModelCache, postPool.Meshes, activePosts, "post",
-                     candidate.Entity.id, boundOverride, state.LoadFailureLogged,
+                     candidate.Entity, boundOverride, state.LoadFailureLogged,
                      postPieces) ||
         !ResolvePool(renderServices, m_ModelCache, spanPool.Meshes, activeSpans, "span",
-                     candidate.Entity.id, boundOverride, state.LoadFailureLogged,
+                     candidate.Entity, boundOverride, state.LoadFailureLogged,
                      spanPieces) ||
         !ResolvePool(renderServices, m_ModelCache, crestPool.Meshes, activeCrests, "crest",
-                     candidate.Entity.id, boundOverride, state.LoadFailureLogged,
+                     candidate.Entity, boundOverride, state.LoadFailureLogged,
                      crestPieces) ||
         !ResolvePool(renderServices, m_ModelCache, capPool.Meshes, activeCaps, "cap",
-                     candidate.Entity.id, boundOverride, state.LoadFailureLogged,
+                     candidate.Entity, boundOverride, state.LoadFailureLogged,
                      capPieces) ||
         !ResolvePool(renderServices, m_ModelCache, gatePool.Meshes, activeGates, "gate",
-                     candidate.Entity.id, boundOverride, state.LoadFailureLogged,
+                     candidate.Entity, boundOverride, state.LoadFailureLogged,
                      gatePieces))
     {
         return RetireAll(world, &renderServices, state);
@@ -504,11 +509,11 @@ bool SplineFenceController::Rebuild(ECS::World& world,
     state.LoadFailureLogged = false;
 
     // The spline entity's world transform: SampleUniform frames are entity-local.
-    const Mathematics::Matrix4x4& worldM = candidate.WorldMatrix;
+    const Mathematics::Matrix4x4& placerFrame = candidate.FrameMatrix;
 
     // Pieces are children of this entity, so their Transform is parent-local
-    // while everything below lays out in world space (Placement/PieceEntity.h).
-    const Mathematics::Matrix4x4 invPlacerWorld = SplineLayout::InvertPlacerWorld(candidate.WorldMatrix.Data());
+    // while everything below lays out in the build frame (SplineLayout/PieceEntity.h).
+    const Mathematics::Matrix4x4 invPlacerFrame = SplineLayout::InvertPlacerWorld(candidate.FrameMatrix);
 
     // Everything runtime-only is invisible to conform rays.
     const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
@@ -518,7 +523,7 @@ bool SplineFenceController::Rebuild(ECS::World& world,
     ConformMissTally conformMisses;
 
     // ---- Draped centerline (shared with the tile recipe) ----
-    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(data->TotalArcLength, worldM);
+    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(data->TotalArcLength, placerFrame);
     const bool overCenterlineBudget = worldArcLength > SplineLayout::kMaxCenterlineLengthMetres;
     if (overCenterlineBudget && !state.CenterlineBudgetLogged)
     {
@@ -526,7 +531,7 @@ bool SplineFenceController::Rebuild(ECS::World& world,
             "SplineFence: entity {} has a {:.0f} m centerline, past the {:.0f} m drape budget — "
             "the {:.2f} m sampling step coarsens beyond it, so the drape measures short and "
             "station spacing there is approximate",
-            candidate.Entity.id, worldArcLength, SplineLayout::kMaxCenterlineLengthMetres, SplineLayout::kCenterlineStepMetres);
+            candidate.Entity.ToString(), worldArcLength, SplineLayout::kMaxCenterlineLengthMetres, SplineLayout::kCenterlineStepMetres);
     }
     state.CenterlineBudgetLogged = overCenterlineBudget;
 
@@ -543,13 +548,13 @@ bool SplineFenceController::Rebuild(ECS::World& world,
     for (const Spline::SplineFrame& frame : localFrames)
     {
         SplineLayout::CenterSample sample;
-        sample.Pos = worldM.TransformPoint(frame.Position);
+        sample.Pos = placerFrame.TransformPoint(frame.Position);
         sample.Normal = worldUp;
         if (conform)
         {
             Vector3 hit;
             Vector3 hitNormal;
-            if (ConformRayDown(world, sample.Pos, ignore, hit, &hitNormal, &conformMisses,
+            if (ConformRayDown(world, candidate.Anchor, sample.Pos, ignore, hit, &hitNormal, &conformMisses,
                                recipe.ConformTarget))
             {
                 sample.Pos.y = hit.y;
@@ -614,12 +619,13 @@ bool SplineFenceController::Rebuild(ECS::World& world,
         // measured, or the run's length and its stations answer to different
         // grounds.
         const Components::SplineConformTarget conformTarget = recipe.ConformTarget;
-        layout.Probe = [&world, &ignore, &conformMisses, conformTarget](
+        const Mathematics::WorldPosition anchor = candidate.Anchor;
+        layout.Probe = [&world, &ignore, &conformMisses, conformTarget, anchor](
                            const Vector3& at, float32& outAltitude, Vector3& outNormal)
         {
             Vector3 hit;
             Vector3 hitNormal;
-            if (!ConformRayDown(world, at, ignore, hit, &hitNormal, &conformMisses, conformTarget))
+            if (!ConformRayDown(world, anchor, at, ignore, hit, &hitNormal, &conformMisses, conformTarget))
                 return false;
             outAltitude = hit.y;
             outNormal = hitNormal;
@@ -633,12 +639,12 @@ bool SplineFenceController::Rebuild(ECS::World& world,
     const SplineLayout::FenceLayoutResult built = SplineLayout::BuildFenceLayout(center, layout);
     // Every conform ray for this rebuild has now been cast (the centerline drape plus
     // BuildFenceLayout's per-station probes), so the tally is complete.
-    if (HoldForPendingBvh(conformMisses, candidate.Entity.id, state.Hold))
+    if (HoldForPendingBvh(conformMisses, candidate.Entity, state.Hold))
         return false;
     state.RunSpanCounts = built.RunSpanCounts;
-    ReportConformMisses(conformMisses, candidate.Entity.id, state.LoggedConformMisses);
-    ReportTiltClamp(tiltClamp, candidate.Entity.id, layout.MaxTiltDegrees, state.LoggedTiltClamps);
-    ReportSpanRollBorrowed(built.RollBorrowedSpans, candidate.Entity.id,
+    ReportConformMisses(conformMisses, candidate.Entity, state.LoggedConformMisses);
+    ReportTiltClamp(tiltClamp, candidate.Entity, layout.MaxTiltDegrees, state.LoggedTiltClamps);
+    ReportSpanRollBorrowed(built.RollBorrowedSpans, candidate.Entity,
                            state.LoggedRollBorrowedSpans);
     // One report per rebuild, so the latch compares like with like: the layout's
     // lines, and on a fence that builds, the miter variants' lines after them.
@@ -647,7 +653,7 @@ bool SplineFenceController::Rebuild(ECS::World& world,
         entityName ? entityName->View() : std::string_view();
     if (built.Stations.empty() && built.Spans.empty())
     {
-        ReportRecipeValidation(built.Validation, name, candidate.Entity.id, state.LoggedValidation);
+        ReportRecipeValidation(built.Validation, name, candidate.Entity, state.LoggedValidation);
         return RetireAll(world, &renderServices, state);
     }
 
@@ -662,7 +668,7 @@ bool SplineFenceController::Rebuild(ECS::World& world,
         MiterSources(meshRegistry, gatePool.Meshes, gatePieces, gateBounds);
     const FenceMiterVariants variants = CommitFenceMiterVariants(
         renderServices.GetMeshGPURegistry(), state.MiterVariants, state.MiterCuts,
-        candidate.Entity.id, plan, {spanSources, crestSources, gateSources});
+        candidate.Entity, plan, {spanSources, crestSources, gateSources});
     std::vector<FencePoolPiece> variantPieces(variants.Meshes.size());
     for (size_t v = 0; v < variants.Meshes.size(); ++v)
         variantPieces[v] = MiterVariantPiece(
@@ -673,7 +679,7 @@ bool SplineFenceController::Rebuild(ECS::World& world,
 
     std::vector<std::string> report = built.Validation;
     report.insert(report.end(), variants.Report.begin(), variants.Report.end());
-    ReportRecipeValidation(report, name, candidate.Entity.id, state.LoggedValidation);
+    ReportRecipeValidation(report, name, candidate.Entity, state.LoggedValidation);
 
     FenceEmissionPools pools;
     pools.Posts = postPieces;
@@ -701,7 +707,7 @@ bool SplineFenceController::Rebuild(ECS::World& world,
     // Pieces keep their entities for as long as what they are survives
     // (SplineRecipes/FencePieceReuse.h), so a rebuild keeps the selection: the span
     // an author just made a gate is still the one selected.
-    return ReconcileFencePieces(world, candidate.Entity, invPlacerWorld, emissions, state.Pieces);
+    return ReconcileFencePieces(world, candidate.Entity, invPlacerFrame, emissions, state.Pieces);
 }
 
 } // namespace GameEngine::SplineRecipes

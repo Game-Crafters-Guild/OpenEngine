@@ -44,7 +44,7 @@ void Append(StrippedText& out, char c)
     }
     else if (!out.InToken)
     {
-        out.InNumberToken = Lexical::IsAsciiDigit(c);
+        out.InNumberToken = IsAsciiDigit(c);
         out.TokenStart = out.Text.size();
     }
     out.InToken = tokenChar;
@@ -200,12 +200,12 @@ std::size_t ReadDirective(std::string_view source, std::size_t i, StrippedText& 
 // close; a #define in a read region is recorded. `line` is the line of its '#'.
 void ApplyDirective(std::string_view text, int line, std::vector<Conditional>& conditionals, StrippedSource& result)
 {
-    const std::string_view body = Lexical::TrimView(text);
+    const std::string_view body = TrimAnyOfView(text, Lexical::kWhiteSpace);
     std::size_t nameEnd = 0;
     while (nameEnd < body.size() && Lexical::IsIdentifierChar(body[nameEnd]))
         ++nameEnd;
     const std::string_view name = body.substr(0, nameEnd);
-    const std::string_view rest = Lexical::TrimView(body.substr(nameEnd));
+    const std::string_view rest = TrimAnyOfView(body.substr(nameEnd), Lexical::kWhiteSpace);
 
     if (name == "if" || name == "ifdef" || name == "ifndef")
     {
@@ -247,7 +247,7 @@ void ApplyDirective(std::string_view text, int line, std::vector<Conditional>& c
         replacement = close == kNoMatch ? std::string_view() : replacement.substr(close + 1);
     }
     result.Macros.push_back(
-        MacroDefinition{std::string(rest.substr(0, macroNameEnd)), line, Lexical::Trim(replacement)});
+        MacroDefinition{std::string(rest.substr(0, macroNameEnd)), line, std::string(TrimAnyOfView(replacement, Lexical::kWhiteSpace))});
 }
 
 } // namespace
@@ -369,6 +369,47 @@ StrippedSource Strip(std::string_view source)
 
     result.Text = std::move(out.Text);
     return result;
+}
+
+std::size_t LineCommentStart(std::string_view line)
+{
+    // `out` tracks only the token before a quote: a digit separator or a raw string prefix.
+    StrippedText out;
+    const std::size_t n = line.size();
+    std::size_t i = 0;
+    while (i < n)
+    {
+        const char c = line[i];
+        if (c == '/' && i + 1 < n && line[i + 1] == '/')
+            return i;
+        // A digit separator (0xFFFF'FFFF) continues its number and opens no character literal.
+        if (c == '\'' && out.InNumberToken)
+        {
+            ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && line[i + 1] == '*')
+        {
+            i = SkipBlockComment(line, i, out);
+        }
+        else if (c == '"' && IsRawStringPrefix(CurrentToken(out)))
+        {
+            i = SkipRawString(line, i, out);
+        }
+        else if (c == '"' || c == '\'')
+        {
+            bool closed = false;
+            i = SkipLiteral(line, i, out, closed);
+        }
+        else
+        {
+            Append(out, c);
+            ++i;
+            continue;
+        }
+        Append(out, ' ');
+    }
+    return kNoMatch;
 }
 
 } // namespace GameEngine::ComponentScanner::CommentStripper

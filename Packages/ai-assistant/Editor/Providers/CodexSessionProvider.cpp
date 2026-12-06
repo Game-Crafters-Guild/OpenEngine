@@ -3,6 +3,13 @@
 #include "CliSessionFiles.h"
 #include "JsonFields.h"
 
+#include "Types/PathUtils.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <functional>
+#include <system_error>
+
 #include <nlohmann/json.hpp>
 
 namespace GameEngine
@@ -53,6 +60,24 @@ std::vector<std::string> ServerOverrides(const AgentToolAttachment& tools)
         arguments.push_back(entry);
     }
     return arguments;
+}
+
+// The folders under the home folder where code editors keep their extensions.
+constexpr const char* kExtensionFolders[] = {".vscode/extensions", ".vscode-insiders/extensions", ".cursor/extensions",
+                                             ".windsurf/extensions"};
+// The name every version of the Codex editor extension's folder starts with.
+constexpr std::string_view kExtensionPrefix = "openai.chatgpt-";
+
+// The subfolders of `folder`, by name, greatest first; none when it cannot be read.
+std::vector<std::filesystem::path> SubfoldersNewestFirst(const std::filesystem::path& folder)
+{
+    std::vector<std::filesystem::path> subfolders;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+        if (it->is_directory(error))
+            subfolders.push_back(it->path());
+    std::sort(subfolders.begin(), subfolders.end(), std::greater<>());
+    return subfolders;
 }
 
 // The first non-empty line of `text`, without its line ending.
@@ -175,18 +200,19 @@ void CodexSessionProvider::ReadItem(const nlohmann::json& item, TurnState& turn)
 SetupStep CodexSessionProvider::CheckLogin(const CancelToken& cancel, SetupSurface surface) const
 {
     const CommandOutput output = RunCommand({"login", "status"}, cancel);
-    SetupStep step{.Name = "Logged in", .State = SetupStepState::Failed, .Program = Executable(),
+    SetupStep step{.Name = std::string(kLoggedInStep), .State = SetupStepState::Failed, .Program = Executable(),
                    .ExitCode = output.ExitCode};
     if (!output.Failure.empty())
     {
         step.Found = output.Failure + ".";
         step.Fix = ProgramFix(surface);
+        step.PicksProgram = true;
         return step;
     }
     if (output.ExitCode != 0)
     {
         step.Found = "Not logged in.";
-        step.Fix = LoginFix("codex login", surface);
+        step.Fix = TerminalFix("codex login", surface);
         return step;
     }
 
@@ -214,6 +240,29 @@ SetupStep CodexSessionProvider::CheckProgram(const CancelToken& cancel, SetupSur
             .Program = Executable(), .ExitCode = output.ExitCode, .FirstOutput = output.FirstOutput};
 }
 
+std::vector<std::filesystem::path> CodexSessionProvider::InstallFolders(const SearchRoots& roots) const
+{
+    std::vector<std::filesystem::path> folders = roots.SystemFolders;
+    if (!roots.AppData.empty())
+        folders.push_back(roots.AppData / "npm");
+    if (roots.Home.empty())
+        return folders;
+    for (const char* extensions : kExtensionFolders)
+        for (const std::filesystem::path& extension : SubfoldersNewestFirst(roots.Home / extensions))
+            if (PathToUtf8(extension.filename()).starts_with(kExtensionPrefix))
+                for (const std::filesystem::path& bin : SubfoldersNewestFirst(extension / "bin"))
+                    folders.push_back(bin);
+    return folders;
+}
+
+std::string CodexSessionProvider::VersionRefusal(const CommandOutput& output) const
+{
+    if (output.ExitCode == 0)
+        return {};
+    return "Exited with code " + std::to_string(output.ExitCode) + " for \"codex --version\": this is not Codex. Use " +
+           ProgramToPick() + " instead.";
+}
+
 std::string CodexSessionProvider::ProgramToPick() const
 {
 #if defined(_WIN32)
@@ -228,9 +277,21 @@ std::string CodexSessionProvider::InstallSource() const
     return "install the Codex CLI from github.com/openai/codex";
 }
 
+std::string CodexSessionProvider::InstallProgramText() const
+{
+    return "Install the Codex CLI from github.com/openai/codex";
+}
+
 std::string CodexSessionProvider::DesktopAppHint(bool) const
 {
     return {};
+}
+
+ProviderCapabilities CodexSessionProvider::Capabilities() const
+{
+    ProviderCapabilities capabilities = CliSessionProvider::Capabilities();
+    capabilities.ReadsProjectFiles = true;
+    return capabilities;
 }
 
 CliSessionList CodexSessionProvider::ListSessions(const CancelToken& cancel) const

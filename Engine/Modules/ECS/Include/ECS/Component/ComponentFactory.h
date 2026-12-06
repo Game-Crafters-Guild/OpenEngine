@@ -30,55 +30,53 @@ using ComponentTypeId = std::uint64_t;
 class ComponentFactory
 {
 public:
-    // Default-construct the component and add it to the entity.
-    using CreateFn = std::function<void(World&, EntityHandle)>;
-    // Adjust a component's default bytes, in place, to the entity it is added
-    // to: a default that depends on what else the entity carries.
+    /// Default-construct the component and add it to the entity. Returns true when the entity holds the
+    /// component after the call, and false otherwise.
+    using CreateFn = std::function<bool(World&, EntityHandle)>;
+    /// Adjust a component's default bytes, in place, to the entity it is added
+    /// to: a default that depends on what else the entity carries.
     using DeriveDefaultsFn =
         std::function<void(const World&, EntityHandle, std::span<std::uint8_t> bytes)>;
 
+    /// Store the creator of typeId and replace an earlier one. Create calls the creator in place in the
+    /// registry, so a creator must not register a component.
     static void Register(ComponentTypeId typeId, CreateFn create);
 
-    // Register a creator from a snapshot of the component's default bytes (sizeof(T)
-    // bytes of a default-constructed, trivially-copyable T) instead of a typed
-    // closure. The stored creator adds the component via the type-erased
-    // World::SetComponentBytesImmediate path, so the registering translation unit
-    // never instantiates World::AddComponentImmediate<T> (and thus skips the World
-    // template surface). For user-script DLLs whose registration is compiled against
-    // a minimal SDK header; requires a handler registered for typeId (e.g.
-    // ComponentRegistry::RegisterBlobComponent). The bytes are copied into the registry.
-    // Record a component's default-value byte snapshot (sizeof(T) bytes of a default-constructed,
-    // trivially-copyable T). The bytes are always stored (so hot-reload migration works on hidden
-    // components too); `addable` controls whether an Add-Component-menu creator is registered.
-    // The creator adds via the type-erased World::SetComponentBytesImmediate path, so the
-    // registering TU never instantiates World::AddComponentImmediate<T>. Requires a handler for
-    // typeId (e.g. ComponentRegistry::RegisterBlobComponent).
+    /// Store a copy of the default bytes of a trivially copyable T, also when `addable` is false, so hot-reload
+    /// migration covers hidden components. `addable` also registers an Add Component creator that adds the
+    /// bytes through World::SetComponentBytesImmediate; it adds nothing until the ECS has a handler for typeId.
     static void RegisterDefaultBytes(ComponentTypeId typeId, const void* defaultBytes, std::size_t size,
                                      bool addable);
 
-    // Copy out the registered default bytes for a type (sized to the current sizeof(T)). Returns
-    // false if none recorded. Used by hot-reload migration to seed the new layout + new fields.
+    /// Copy the default bytes of typeId, sized to the current sizeof(T), into out. Returns false when
+    /// no bytes are recorded. Hot-reload migration seeds the new layout and the new fields from them.
     static bool GetDefaultBytes(ComponentTypeId typeId, std::vector<std::uint8_t>& out);
 
-    // Register how a type's defaults follow the entity it is added to. Create applies it to
-    // the default bytes whenever it adds that type; a load then applies the saved fields over
-    // them, so a saved value always wins.
+    /// Size in bytes of the recorded default bytes of typeId, or 0 when none are recorded.
+    static std::size_t GetDefaultByteSize(ComponentTypeId typeId);
+
+    /// Register how a type's defaults follow the entity it is added to. Create applies it to
+    /// the default bytes whenever it adds that type; a load then applies the saved fields over
+    /// them, so a saved value always wins.
     static void RegisterDerivedDefaults(ComponentTypeId typeId, DeriveDefaultsFn derive);
 
-    // All type ids with recorded default bytes (every reflected user component, addable or not).
-    // The hot-reload migration snapshots/migrates exactly this set — distinct from RegisteredTypes()
-    // (Add-menu creators only).
+    /// All type ids with recorded default bytes, addable or not, sorted by type id. Hot-reload migration
+    /// snapshots and migrates this set; RegisteredTypes() lists only the types with a creator.
     static std::vector<ComponentTypeId> DefaultByteTypes();
 
-    // Add a default-constructed component of typeId to the entity, with its defaults derived
-    // for the entity when the type registered a derivation. Returns false if no creator or
-    // default-byte snapshot is registered for the type.
+    /// Add a default-constructed component of typeId to the entity, with its defaults derived for the
+    /// entity when the type registered a derivation. Returns true only when the entity holds the
+    /// component after the call: false with no creator or default bytes, or no ECS handler for the type.
     static bool Create(World& world, EntityHandle entity, ComponentTypeId typeId);
 
+    /// True when typeId has a creator or default bytes.
     static bool Has(ComponentTypeId typeId);
 
-    // All component type ids with a registered Add Component menu creator (unordered).
+    /// All type ids with a creator, the types the Add Component menu can list, sorted by type id.
     static std::vector<ComponentTypeId> RegisteredTypes();
+
+    /// Test seam: drop the type's creator, default bytes and derivation so later tests start clean.
+    static void UnregisterForTests(ComponentTypeId typeId);
 };
 
 } // namespace ECS

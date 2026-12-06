@@ -157,7 +157,7 @@ class DDGIResolveBlurComputeTest : public ::testing::Test
         // Identity matrices: every texel reprojects onto itself at its own depth,
         // so the history always matches.
         ViewParamsUBO params{};
-        for (float* m : {params.ge_invProj, params.ge_invView, params.ge_prevViewProj})
+        for (float* m : {params.ge_invProj, params.ge_invViewRel, params.ge_prevViewProjRel})
             for (int i = 0; i < 4; ++i)
                 m[i * 5] = 1.0f;
         const BufferHandle viewParams = MakeBuffer(sizeof(params), BufferUsage::Uniform, BufferMemoryUsage::Upload);

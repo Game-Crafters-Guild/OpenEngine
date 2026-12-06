@@ -16,6 +16,8 @@
 #include "TerrainECS/Planet/PlanetChart.h"
 #include "TerrainECS/Planet/PlanetPageRequester.h"
 #include "TerrainSkyline.h"
+#include "Ground/GroundPoints.h"
+#include "Components/Terrain/GroundStreamingSource.h"
 #include "TerrainECS/TerrainPages.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/Systems/TerrainExtractionSystem.h"
@@ -34,12 +36,17 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 #include "Engine/Rendering/SunGlareRenderFeature.h"
+#include "Mathematics/CubeFaces.h"
 #include "Mathematics/Rect.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "PhysicsECS/Components/CharacterController.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "Terrain/TerrainTypes.h"
+#include "EngineLogCapture.h"
+#include "PagedTiledTerrain.h"
 #include "TestTempDir.h"
+#include "Types/FlatMap.h"
 
 #include <gtest/gtest.h>
 
@@ -51,7 +58,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <map>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <span>
@@ -84,8 +91,8 @@ constexpr uint32 kSamples = 1025;
 PageRequestTerrain NoiseShape()
 {
     PageRequestTerrain shape;
-    shape.Level0TexelX = 1.0f;
-    shape.Level0TexelZ = 1.0f;
+    shape.LatticeSizeX = static_cast<float32>(kSamples - 1u);
+    shape.LatticeSizeZ = static_cast<float32>(kSamples - 1u);
     shape.SamplesX = kSamples;
     shape.SamplesZ = kSamples;
     shape.MinHeight = -2.0f;
@@ -136,7 +143,7 @@ class CpuPages
 public:
     explicit CpuPages(const PageStreaming::PageResidencyBudget& budget,
                       PageStreaming::PageFetchClock clock = &std::chrono::steady_clock::now)
-        : Residency(nullptr, nullptr, budget, std::move(clock))
+        : Residency(nullptr, budget, std::move(clock))
     {
         Residency.ConfigureField(kField, 64, 2, 0.0f);
     }
@@ -218,7 +225,9 @@ void ExpectDirectoryMatchesResidency(const CpuPages& cpu, std::span<const PageSt
                           held ? PageStreaming::CpuPageState::Resident : PageStreaming::CpuPageState::Missing)
                     << when << ": level " << level << " page " << x << ", " << z;
                 if (held)
+                {
                     EXPECT_EQ(PageStreaming::Bytes(entry), held->data()) << when;
+                }
             }
 }
 
@@ -407,9 +416,9 @@ std::shared_ptr<const PageStreaming::HeightPageLayer> RaisedOverlay(const PageSt
 
 // Runs `frames` frames of `request`, keeping the latest upload of every level-0 page.
 void RunAndCollectLevel0Uploads(TerrainPages& pages, const PagedTerrainRequest& request, uint64& frame,
-                                uint64 frames, std::map<std::pair<uint32, uint32>, std::vector<float32>>& uploads)
+                                uint64 frames, FlatMap<std::pair<uint32, uint32>, std::vector<float32>>& uploads)
 {
-    const Mathematics::Vector3 camera{200.0f, 10.0f, 200.0f};
+    const Mathematics::WorldPosition camera{200.0f, 10.0f, 200.0f};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     for (const uint64 end = frame + frames; frame < end; ++frame)
     {
@@ -424,7 +433,8 @@ void RunAndCollectLevel0Uploads(TerrainPages& pages, const PagedTerrainRequest& 
                 if (samples.Slot == upload.Slot)
                 {
                     const std::span<const float32> heights = PageStreaming::HeightSamples(samples.Bytes);
-                    uploads[{upload.Page.Address.X, upload.Page.Address.Z}] = {heights.begin(), heights.end()};
+                    uploads.InsertOrAssign({upload.Page.Address.X, upload.Page.Address.Z},
+                                           std::vector<float32>(heights.begin(), heights.end()));
                 }
         }
     }
@@ -433,11 +443,11 @@ void RunAndCollectLevel0Uploads(TerrainPages& pages, const PagedTerrainRequest& 
 // Every level-0 sample the query answers is bit-equal to the GPU upload's sample (level-0 lattice
 // points: the query's bilinear weights are zero there, so it returns the page's sample).
 void ExpectQueryBitEqualToUploads(const TerrainPages& pages,
-                                  const std::map<std::pair<uint32, uint32>, std::vector<float32>>& uploads)
+                                  const FlatMap<std::pair<uint32, uint32>, std::vector<float32>>& uploads)
 {
     const SurfaceHeightQuery query = pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration});
     ASSERT_TRUE(query.IsValid());
-    ASSERT_EQ(uploads.size(), 81u) << "every level-0 page was uploaded";
+    ASSERT_EQ(uploads.Size(), 81u) << "every level-0 page was uploaded";
     uint32 compared = 0;
     for (const auto& [page, samples] : uploads)
         for (uint32 sampleZ = 0; sampleZ < PageStreaming::kPageOwnedSamples; ++sampleZ)
@@ -501,8 +511,7 @@ ECS::EntityHandle AddTiledPlanarTerrain(ECS::World& world, float32 sizeX, float3
     terrain.BaseSource = Components::TerrainBaseSource::Flat;
     const TiledTerrainHandle tiled = service.CreateTiledTerrain(service.BuildTiledTerrainConfig(terrain, "", std::nullopt));
     TiledTerrainData* data = service.GetTiledTerrainData(tiled);
-    data->WorldOriginX = -0.5f * sizeX;
-    data->WorldOriginZ = -0.5f * sizeZ;
+    data->SetCorner(terrain, Components::WorldTransform{});
     terrain.TiledTerrainHandle = tiled.Index;
     terrain.TiledTerrainGeneration = tiled.Generation;
     return AddTerrainEntity(world, terrain, 0.0f, 0.0f, 0.0f);
@@ -530,14 +539,136 @@ void AddBody(ECS::World& world, float32 x, float32 z, Physics::MotionType motion
     world.AddComponentImmediate(entity, transform);
 }
 
+// A ground streaming source at world (x, 0, z).
+void AddGroundStreamingSource(ECS::World& world, float32 x, float32 z)
+{
+    Components::WorldTransform transform;
+    transform.Position.X = x;
+    transform.Position.Z = z;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, transform);
+    world.AddComponentImmediate(entity, Components::GroundStreamingSource{});
+}
+
+// Hands `world`'s ground points to `pages`, as the extraction does before its page requests.
+void SetGroundPointsOf(ECS::World& world, TerrainPages& pages)
+{
+    GroundPoints points;
+    points.Gather(world);
+    pages.SetGroundPoints(points.List());
+}
+
+// A character controller at world point `at`: a ground point.
+void AddCharacter(ECS::World& world, const Mathematics::Vector3& at)
+{
+    Components::WorldTransform transform;
+    transform.Position = Mathematics::WorldPosition::FromVector3(at);
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Components::CharacterController{});
+    world.AddComponentImmediate(entity, transform);
+}
+
+// A dynamic physics body at world point `at`: a ground point.
+void AddDynamicBody(ECS::World& world, const Mathematics::WorldPosition& at)
+{
+    Components::PhysicsBody body;
+    body.motionType = Physics::MotionType::Dynamic;
+    Components::WorldTransform transform;
+    transform.Position = at;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, body);
+    world.AddComponentImmediate(entity, transform);
+}
+
+// Three frames of `request` with one camera at `camera` and the ground points `points`.
+void RequestFramesWithPoints(TerrainPages& pages, const PagedTerrainRequest& request,
+                             const Mathematics::WorldPosition& camera, std::span<const Mathematics::WorldPosition> points,
+                             uint64& frame)
+{
+    constexpr uint32 kFrames = 3;
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    for (uint32 step = 0; step < kFrames; ++step)
+    {
+        pages.SetGroundPoints(GroundPointList{points});
+        pages.Request(request, {&camera, 1}, view);
+        pages.Update(frame++, 1.0f / 60.0f, false, 2);
+    }
+}
+
+// The noise terrain's CPU pages alone (PinnedNoiseRequest) with its exact corner at (corner, corner).
+PagedTerrainRequest CpuNoiseRequestAt(float64 corner)
+{
+    PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
+    request.GpuPages = false;
+    const float32 size = request.Shape.LatticeSizeX;
+    const float64 center = corner + 0.5 * size;
+    request.Shape.Corner = TerrainCorner(Mathematics::WorldPosition{center, 0.0, center}, size, size);
+    return request;
+}
+
+// The CPU window of `request` after one frame with one camera at `camera`, a reader window at each
+// of `readers` and a dynamic body at each of `bodies`.
+std::vector<PageAddress> CpuWindowAfterOneFrame(const PagedTerrainRequest& request,
+                                                const Mathematics::WorldPosition& camera,
+                                                std::span<const Mathematics::WorldPosition> readers,
+                                                std::span<const Mathematics::WorldPosition> bodies)
+{
+    TerrainPages pages(nullptr,
+                       HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
+                       DesktopSurfacePageProfile());
+    ECS::World world;
+    for (const Mathematics::WorldPosition& body : bodies)
+        AddDynamicBody(world, body);
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    for (const Mathematics::WorldPosition& reader : readers)
+        pages.RequestReaderWindow(reader);
+    SetGroundPointsOf(world, pages);
+    pages.Request(request, {&camera, 1}, PageLevelView{});
+    pages.Update(2, 1.0f / 60.0f, false, 2);
+    const std::span<const PageAddress> window = pages.CpuWindowPages(TerrainHandle{kTerrain, kGeneration});
+    return {window.begin(), window.end()};
+}
+
+// A corner 300 km out on both axes, a 32-bit value: a 32-bit point near it steps by 31.25 mm.
+constexpr float64 kFarCorner = 299008.0;
+// A point 5 mm short of the middle of level-0 page 3 on both axes (pages are 128 m): its window's
+// neighbor is page 2. Rounded to 32 bits 300 km out it lands on the middle, whose neighbor is page 4.
+constexpr float64 kShortOfPageMiddle = 3.5 * PageStreaming::kPageOwnedSamples - 0.005;
+// A camera well inside page (0, 0), on a 32-bit value at both corners.
+constexpr float64 kCameraInset = 100.0;
+
+// The world point `offset` meters from corner (corner, corner) on both axes, `height` meters up.
+Mathematics::WorldPosition AtCornerOffset(float64 corner, float64 offset, float64 height)
+{
+    return Mathematics::WorldPosition{corner + offset, height, corner + offset};
+}
+
+// The CPU window of the noise terrain with its corner at (corner, corner), for a camera kCameraInset
+// in and a reader kShortOfPageMiddle in.
+std::vector<PageAddress> ReaderWindowAt(float64 corner)
+{
+    const Mathematics::WorldPosition reader = AtCornerOffset(corner, kShortOfPageMiddle, 0.0);
+    return CpuWindowAfterOneFrame(CpuNoiseRequestAt(corner), AtCornerOffset(corner, kCameraInset, 10.0), {&reader, 1},
+                                  {});
+}
+
+// The CPU window of the noise terrain with its corner at (corner, corner), for a camera kCameraInset
+// in and a dynamic body kShortOfPageMiddle in.
+std::vector<PageAddress> BodyWindowAt(float64 corner)
+{
+    const Mathematics::WorldPosition body = AtCornerOffset(corner, kShortOfPageMiddle, 0.0);
+    return CpuWindowAfterOneFrame(CpuNoiseRequestAt(corner), AtCornerOffset(corner, kCameraInset, 10.0), {},
+                                  {&body, 1});
+}
+
 } // namespace
 
 TEST(CpuHeightPages, TheCpuPagesHoldTheBytesTheGpuUploadsWithTheOverlayAndItsEdits)
 {
-    TerrainPages pages(nullptr, nullptr, kDesktopHeightPages, DesktopSurfacePageProfile());
+    TerrainPages pages(nullptr, kDesktopHeightPages, DesktopSurfacePageProfile());
     const PageStreaming::PageSource source = NoiseSource();
     const PageStreaming::PageSampleRect rect{300, 300, 420, 380};
-    std::map<std::pair<uint32, uint32>, std::vector<float32>> uploads;
+    FlatMap<std::pair<uint32, uint32>, std::vector<float32>> uploads;
     pages.Update(1, 1.0f / 60.0f, false, 2);
     uint64 frame = 2;
     RunAndCollectLevel0Uploads(pages, PinnedNoiseRequest(source, RaisedOverlay(rect, 5.0f), 3), frame, 30, uploads);
@@ -555,15 +686,32 @@ TEST(CpuHeightPages, TheCpuPagesHoldTheBytesTheGpuUploadsWithTheOverlayAndItsEdi
     EXPECT_GT(raised.Height, 7.0f) << "the edit reached the CPU page";
 }
 
+// The stats can read the pages before their first Update configures the page fields: they list no stream then.
+TEST(CpuHeightPages, StreamCountsListNoStreamBeforeTheFirstUpdate)
+{
+    TerrainPages pages(nullptr, kDesktopHeightPages, DesktopSurfacePageProfile());
+    std::vector<PageStreamCounts> streams;
+    pages.StreamCounts(streams);
+    EXPECT_TRUE(streams.empty());
+
+    const Mathematics::WorldPosition camera{200.0f, 10.0f, 200.0f};
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    pages.Request(PinnedNoiseRequest(NoiseSource(), nullptr, 0), {&camera, 1},
+                  MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f));
+    pages.Update(2, 1.0f / 60.0f, false, 2);
+    pages.StreamCounts(streams);
+    EXPECT_FALSE(streams.empty()) << "the requested terrain, once its field is configured";
+}
+
 TEST(CpuHeightPages, ADynamicBodyFarFromEveryCameraKeepsItsFinestPages)
 {
     // 64 slots: the pyramid streams (only the top page is pinned), so level 0 near the body comes
     // from its window alone.
-    TerrainPages pages(nullptr, nullptr,
+    TerrainPages pages(nullptr,
                        HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
                        DesktopSurfacePageProfile());
     PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
-    const Mathematics::Vector3 camera{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     // A dynamic body far from the camera, and a static one between them that opens no window.
     ECS::World world;
@@ -572,7 +720,7 @@ TEST(CpuHeightPages, ADynamicBodyFarFromEveryCameraKeepsItsFinestPages)
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < 6; ++frame)
     {
-        pages.GatherBodyWindows(world);
+        SetGroundPointsOf(world, pages);
         pages.Request(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
     }
@@ -593,11 +741,11 @@ TEST(CpuHeightPages, ADynamicBodyFarFromEveryCameraKeepsItsFinestPages)
 // CPU pages too.
 TEST(CpuHeightPages, ATerrainTheGpuDrawsFromItsTextureStillHasCpuPagesAndPublishesNoTable)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, 64ull << 20, 4u},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, 64ull << 20, 4u},
                        DesktopSurfacePageProfile());
     PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
     request.GpuPages = false;
-    const Mathematics::Vector3 camera{300.0f, 10.0f, 300.0f};
+    const Mathematics::WorldPosition camera{300.0f, 10.0f, 300.0f};
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < 6; ++frame)
     {
@@ -615,7 +763,7 @@ TEST(CpuHeightPages, ATerrainTheGpuDrawsFromItsTextureStillHasCpuPagesAndPublish
     pages.PagedTerrains(drawn);
     EXPECT_TRUE(drawn.empty()) << "the GPU draws its texture: no page table is published";
     EXPECT_EQ(pages.PackedTable(kTerrain), nullptr);
-    EXPECT_TRUE(pages.DirtyRects().empty()) << "the drawn height never changed source";
+    EXPECT_TRUE(pages.HeightChanges().empty()) << "the drawn height never changed source";
     EXPECT_TRUE(pages.Uploads().empty());
 
     // The GPU starts drawing its pages: the whole terrain changes source, the CPU pages stay.
@@ -624,7 +772,7 @@ TEST(CpuHeightPages, ATerrainTheGpuDrawsFromItsTextureStillHasCpuPagesAndPublish
     pages.Update(6, 1.0f / 60.0f, false, 2);
     pages.PagedTerrains(drawn);
     EXPECT_EQ(drawn.size(), 1u);
-    EXPECT_FALSE(pages.DirtyRects().empty());
+    EXPECT_FALSE(pages.HeightChanges().empty());
     ASSERT_TRUE(pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration})
                     .SampleHeight({300.0f, 0.0f, 300.0f}, SurfaceHeightPolicy::RequireFinest, sample));
 }
@@ -632,11 +780,11 @@ TEST(CpuHeightPages, ATerrainTheGpuDrawsFromItsTextureStillHasCpuPagesAndPublish
 // The CPU reads what the GPU fetched: a page the GPU wants beyond every CPU window answers finest.
 TEST(CpuHeightPages, APageTheGpuFetchedAnswersFinestOutsideEveryCpuWindow)
 {
-    TerrainPages pages(nullptr, nullptr,
+    TerrainPages pages(nullptr,
                        HeightPageProfile{512, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
                        DesktopSurfacePageProfile());
     const PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
-    const Mathematics::Vector3 camera{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < 40; ++frame)
@@ -678,12 +826,12 @@ TEST(CpuHeightPages, AFetchOfARestartedStreamsOldSourceNeverLands)
     const SurfaceHeightQuery query = cache.Query(NoiseShape());
     const Mathematics::Vector3 point{200.0f, 0.0f, 200.0f};
     SurfaceHeightSample sample;
-    for (uint64 frame = 2; frame < 5 && !query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample); ++frame)
+    for (uint64 frame = 2; frame < 5 && !query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::RequireFinest, sample); ++frame)
     {
         cache.Want(window);
         cache.Update(frame);
     }
-    ASSERT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample))
+    ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::RequireFinest, sample))
         << "the restarted stream's own window fetches never landed";
 
     CacheAndQuery reference(kRoomyBudget);
@@ -693,7 +841,7 @@ TEST(CpuHeightPages, AFetchOfARestartedStreamsOldSourceNeverLands)
         reference.Cache.Update(frame);
     }
     SurfaceHeightSample expected;
-    ASSERT_TRUE(reference.Query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, expected));
+    ASSERT_TRUE(reference.Query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::RequireFinest, expected));
     EXPECT_EQ(sample.Height, expected.Height) << "the old source's page landed in the restarted stream";
 }
 
@@ -729,8 +877,8 @@ TEST(CpuHeightPages, AFailedFetchLeavesACoarserPageAnsweringUntilARetryLands)
     cache.Update(1); // the top page
 
     PageRequestTerrain shape;
-    shape.Level0TexelX = 1.0f;
-    shape.Level0TexelZ = 1.0f;
+    shape.LatticeSizeX = static_cast<float32>(kWidth - 1u);
+    shape.LatticeSizeZ = static_cast<float32>(kHeight - 1u);
     shape.SamplesX = kWidth;
     shape.SamplesZ = kHeight;
     const SurfaceHeightQuery query = cache.Query(shape);
@@ -743,10 +891,10 @@ TEST(CpuHeightPages, AFailedFetchLeavesACoarserPageAnsweringUntilARetryLands)
     cache.Want(window);
     cache.Update(2);
     SurfaceHeightSample sample;
-    ASSERT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::AcceptCoarse, sample));
+    ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::AcceptCoarse, sample));
     EXPECT_EQ(sample.Detail, SurfaceHeightDetail::Coarse);
     EXPECT_EQ(sample.Level, top);
-    EXPECT_FALSE(query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample));
+    EXPECT_FALSE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::RequireFinest, sample));
 
     {
         std::ofstream out(store.Store, std::ios::binary | std::ios::trunc);
@@ -757,14 +905,14 @@ TEST(CpuHeightPages, AFailedFetchLeavesACoarserPageAnsweringUntilARetryLands)
         cache.Want(window);
         cache.Update(frame);
     }
-    ASSERT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample))
+    ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::RequireFinest, sample))
         << "the store is whole again, but the failed window page was never fetched again";
     EXPECT_EQ(sample.Level, 0u);
 }
 
 TEST(CpuHeightPages, AWindowIsTwoPagesWideWithTheNeighborOnTheNearerSide)
 {
-    TerrainPages pages(nullptr, nullptr,
+    TerrainPages pages(nullptr,
                        HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
                        DesktopSurfacePageProfile());
     // The CPU pages alone: the GPU's level-0 pages around the camera would be on the CPU too.
@@ -773,7 +921,7 @@ TEST(CpuHeightPages, AWindowIsTwoPagesWideWithTheNeighborOnTheNearerSide)
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     // The camera stands 12 m into level-0 page (6, 6), which starts at 768 m: its window holds that
     // page and page 5 on each axis, the nearer neighbors, so 4 m back across the edge is finest.
-    const Mathematics::Vector3 camera{780.0f, 10.0f, 780.0f};
+    const Mathematics::WorldPosition camera{780.0f, 10.0f, 780.0f};
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < 6; ++frame)
     {
@@ -785,7 +933,7 @@ TEST(CpuHeightPages, AWindowIsTwoPagesWideWithTheNeighborOnTheNearerSide)
     for (const Mathematics::Vector3 point : {Mathematics::Vector3{780.0f, 0.0f, 780.0f}, Mathematics::Vector3{764.0f, 0.0f, 780.0f},
                                              Mathematics::Vector3{780.0f, 0.0f, 764.0f}, Mathematics::Vector3{764.0f, 0.0f, 764.0f}})
     {
-        ASSERT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample))
+        ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::RequireFinest, sample))
             << "(" << point.x << ", " << point.z << ") is in the window";
         EXPECT_EQ(sample.Level, 0u);
     }
@@ -795,11 +943,11 @@ TEST(CpuHeightPages, AWindowIsTwoPagesWideWithTheNeighborOnTheNearerSide)
 
 TEST(CpuHeightPages, AChangeOfFramesInFlightKeepsTheCpuPages)
 {
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, 64ull << 20, 4u},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, 64ull << 20, 4u},
                        DesktopSurfacePageProfile());
     const PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
-    const Mathematics::Vector3 camera{200.0f, 10.0f, 200.0f};
+    const Mathematics::WorldPosition camera{200.0f, 10.0f, 200.0f};
     pages.Update(1, 1.0f / 60.0f, false, 2);
     uint64 frame = 2;
     for (; frame < 6; ++frame)
@@ -822,19 +970,19 @@ TEST(CpuHeightPages, BodyWindowsAreBoundedToTheBodiesNearestACamera)
 {
     // A CPU budget of 16 pages: body windows may hold a quarter of it, one body's window.
     constexpr uint64 kSixteenPages = 16ull * PageStreaming::kPageSampleCount * sizeof(float32);
-    TerrainPages pages(nullptr, nullptr,
+    TerrainPages pages(nullptr,
                        HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kSixteenPages, 4u},
                        DesktopSurfacePageProfile());
     const PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
-    const Mathematics::Vector3 camera{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
     ECS::World world;
     AddBody(world, 900.0f, 900.0f, Physics::MotionType::Dynamic);
     AddBody(world, 450.0f, 450.0f, Physics::MotionType::Dynamic);
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < 8; ++frame)
     {
-        pages.GatherBodyWindows(world);
+        SetGroundPointsOf(world, pages);
         pages.Request(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
     }
@@ -846,15 +994,310 @@ TEST(CpuHeightPages, BodyWindowsAreBoundedToTheBodiesNearestACamera)
     EXPECT_EQ(sample.Detail, SurfaceHeightDetail::Coarse) << "the farther body is past the bound";
 }
 
+// A ground streaming source is served before the dynamic bodies: with a share of four windows, a source far
+// from the camera keeps its finest pages, and of four bodies nearer the camera the farthest is past the bound.
+TEST(CpuHeightPages, AGroundStreamingSourceIsServedBeforeADynamicBodyNearerTheCamera)
+{
+    // A CPU budget of 64 pages: the point windows may add a quarter of it, four windows, and the sources a
+    // quarter of that, one window.
+    constexpr uint64 kSixtyFourPages = 64ull * PageStreaming::kPageSampleCount * sizeof(float32);
+    TerrainPages pages(nullptr,
+                       HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kSixtyFourPages, 4u},
+                       DesktopSurfacePageProfile());
+    const PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    const Mathematics::WorldPosition camera{100.0, 10.0, 100.0};
+    ECS::World world;
+    // Separate places, nearest the camera first: pages 3..4 x 3..4, 4..5 x 1..2, 6..7 x 1..2, 3..4 x 6..7.
+    AddBody(world, 450.0f, 450.0f, Physics::MotionType::Dynamic);
+    AddBody(world, 700.0f, 200.0f, Physics::MotionType::Dynamic);
+    AddBody(world, 900.0f, 300.0f, Physics::MotionType::Dynamic);
+    AddBody(world, 450.0f, 900.0f, Physics::MotionType::Dynamic);
+    AddGroundStreamingSource(world, 900.0f, 900.0f); // pages 6..7 x 6..7
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    for (uint64 frame = 2; frame < 8; ++frame)
+    {
+        SetGroundPointsOf(world, pages);
+        pages.Request(request, {&camera, 1}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    const SurfaceHeightQuery query = pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration});
+    SurfaceHeightSample sample;
+    EXPECT_TRUE(query.SampleHeight({900.0f, 0.0f, 900.0f}, SurfaceHeightPolicy::RequireFinest, sample))
+        << "the source has no finest page";
+    ASSERT_TRUE(query.SampleHeight({450.0f, 0.0f, 900.0f}, SurfaceHeightPolicy::AcceptCoarse, sample));
+    EXPECT_EQ(sample.Detail, SurfaceHeightDetail::Coarse) << "the bodies took the window before the source";
+}
+
+// The sources take at most a quarter of the point windows' share: four sources in separate places leave a
+// body its window, and the log names the sources past their bound apart from the bodies, with their own fix.
+TEST(CpuHeightPages, SourcesPastTheirQuarterOfTheShareLeaveABodyItsWindow)
+{
+    // A CPU budget of 64 pages: the point windows may add a quarter of it, four windows, and the sources a
+    // quarter of that, one window.
+    constexpr uint64 kSixtyFourPages = 64ull * PageStreaming::kPageSampleCount * sizeof(float32);
+    TerrainPages pages(nullptr,
+                       HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kSixtyFourPages, 4u},
+                       DesktopSurfacePageProfile());
+    PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
+    request.Name = "Valley";
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    const Mathematics::WorldPosition camera{100.0, 10.0, 100.0};
+    ECS::World world;
+    AddGroundStreamingSource(world, 700.0f, 200.0f);
+    AddGroundStreamingSource(world, 900.0f, 300.0f);
+    AddGroundStreamingSource(world, 450.0f, 900.0f);
+    AddGroundStreamingSource(world, 900.0f, 900.0f);
+    AddBody(world, 450.0f, 450.0f, Physics::MotionType::Dynamic);
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        pages.Update(1, 1.0f / 60.0f, false, 2);
+        for (uint64 frame = 2; frame < 8; ++frame)
+        {
+            SetGroundPointsOf(world, pages);
+            pages.Request(request, {&camera, 1}, view);
+            pages.Update(frame, 1.0f / 60.0f, false, 2);
+        }
+        Logger::Log::Flush();
+    }
+    const SurfaceHeightQuery query = pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration});
+    SurfaceHeightSample sample;
+    EXPECT_TRUE(query.SampleHeight({450.0f, 0.0f, 450.0f}, SurfaceHeightPolicy::RequireFinest, sample))
+        << "the sources took the body's window";
+    EXPECT_TRUE(query.SampleHeight({700.0f, 0.0f, 200.0f}, SurfaceHeightPolicy::RequireFinest, sample))
+        << "the source nearest the camera has no finest page";
+    const std::string line = TestLog::FirstLineContaining(lines, "ground streaming sources on it");
+    EXPECT_NE(line.find("Terrain pages: Valley: 3 of the 4 ground streaming sources on it have no ground collider"),
+              std::string::npos)
+        << line;
+    EXPECT_NE(line.find("more than the 4 finest height pages that the terrain keeps for sources"), std::string::npos)
+        << line;
+    EXPECT_NE(line.find("Use fewer sources"), std::string::npos) << line;
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "fall through"), 0u) << "a body was past the share";
+}
+
+namespace
+{
+// Whether the finest height answers at `probe` after frames with one ground streaming source of `radius`
+// meters at world (576, 0, 576), the middle of page (4, 4), and the camera at (100, 10, 100), under a CPU
+// budget of `cpuBytes`. `lines`, when given, gets the log of those frames.
+bool SourceWithRadiusHasFinestHeightAt(float32 radius, const Mathematics::Vector3& probe,
+                                       uint64 cpuBytes = kPointWindowCpuBytes, std::vector<std::string>* lines = nullptr)
+{
+    // At kPointWindowCpuBytes the point windows may add 62 pages and the sources 15; the whole level 0 (81
+    // pages) is not kept.
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, cpuBytes, 4u},
+                       DesktopSurfacePageProfile());
+    std::vector<std::string> unused;
+    TestLog::ScopedEngineLogCapture capture(lines ? lines : &unused, Logger::LogLevel::Info);
+    const PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    const Mathematics::WorldPosition camera{100.0, 10.0, 100.0};
+    ECS::World world;
+    Components::WorldTransform transform;
+    transform.Position.X = 576.0f;
+    transform.Position.Z = 576.0f;
+    const ECS::EntityHandle source = world.CreateEntity();
+    world.AddComponentImmediate(source, transform);
+    world.AddComponentImmediate(source, Components::GroundStreamingSource{radius});
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    for (uint64 frame = 2; frame < 8; ++frame)
+    {
+        SetGroundPointsOf(world, pages);
+        pages.Request(request, {&camera, 1}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    Logger::Log::Flush();
+    SurfaceHeightSample sample;
+    return pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration})
+        .SampleHeight(Mathematics::WorldPosition::FromVector3(probe), SurfaceHeightPolicy::RequireFinest, sample);
+}
+
+constexpr const char* kRadiusCutLine = "of its ground streaming sources have a Radius that needs more of";
+} // namespace
+
+// A source whose disc needs more pages than the sources' share keeps its own window, as with no radius, and
+// the log says once that its radius was cut. At 1 sample per meter a radius of 256 m needs more than Steam
+// Deck's 31 pages and no more than desktop's 62.
+TEST(CpuHeightPages, ASourceWhoseRadiusDoesNotFitTheShareKeepsTheGroundAroundItsPlace)
+{
+    const Mathematics::Vector3 place{576.0f, 0.0f, 576.0f};
+    std::vector<std::string> lines;
+    EXPECT_TRUE(SourceWithRadiusHasFinestHeightAt(256.0f, place, kPointWindowCpuBytes, &lines))
+        << "the source with a radius past the share has no ground at its place";
+    EXPECT_FALSE(SourceWithRadiusHasFinestHeightAt(256.0f, Mathematics::Vector3{501.0f, 0.0f, 576.0f}))
+        << "the source with a cut radius keeps pages past its own window, 75 m to the -X side";
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "1 of its ground streaming sources have a Radius that needs more of "
+                                                   "the 15 finest height pages kept for sources than are left"),
+              1u)
+        << "the cut radius is not said once";
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "Use a smaller Radius, or fewer sources."), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "have no ground collider"), 0u);
+
+    std::vector<std::string> steamDeck;
+    SourceWithRadiusHasFinestHeightAt(256.0f, place, kSteamDeckHeightPages.CpuBytes, &steamDeck);
+    EXPECT_EQ(TestLog::CountLinesContaining(steamDeck, kRadiusCutLine), 1u) << "256 m fits Steam Deck's 31 pages";
+    std::vector<std::string> desktop;
+    SourceWithRadiusHasFinestHeightAt(256.0f, place, kDesktopHeightPages.CpuBytes, &desktop);
+    EXPECT_EQ(TestLog::CountLinesContaining(desktop, kRadiusCutLine), 0u) << "256 m does not fit desktop's 62 pages";
+}
+
+// A source keeps the finest pages for its Radius around it: 75 m to the -X side, on page 3, a source with
+// no radius (its window is pages 4..5 of X) has no finest height, and one with a radius of 80 m has it.
+TEST(CpuHeightPages, AGroundStreamingSourceKeepsTheFinestPagesForItsRadius)
+{
+    const Mathematics::Vector3 probe{501.0f, 0.0f, 576.0f};
+    EXPECT_FALSE(SourceWithRadiusHasFinestHeightAt(0.0f, probe)) << "the premise: one window reaches the probe";
+    EXPECT_TRUE(SourceWithRadiusHasFinestHeightAt(80.0f, probe)) << "the radius did not reach 75 m";
+}
+
+// A Radius past 256 m is used as 256 m, and one that is not a number as 0; the log says so once while
+// they last, with the fix.
+TEST(CpuHeightPages, AGroundStreamingSourceRadiusOutOfRangeIsUsedAtTheNearestValueAndLoggedOnce)
+{
+    ECS::World world;
+    for (const float32 radius : {1000.0f, std::numeric_limits<float32>::quiet_NaN(), 30.0f})
+    {
+        const ECS::EntityHandle source = world.CreateEntity();
+        world.AddComponentImmediate(source, Components::WorldTransform{});
+        world.AddComponentImmediate(source, Components::GroundStreamingSource{radius});
+    }
+    GroundPoints points;
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        for (int frame = 0; frame < 3; ++frame)
+            points.Gather(world);
+        Logger::Log::Flush();
+    }
+    std::vector<float32> radii(points.List().SourceRadii.begin(), points.List().SourceRadii.end());
+    std::sort(radii.begin(), radii.end());
+    EXPECT_EQ(radii, (std::vector<float32>{0.0f, 30.0f, 256.0f}));
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "Ground streaming sources: 2 have a Radius outside 0 to 256 m"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "Set Radius from 0 to 256 m."), 1u);
+}
+
+// Two bodies in one place read the same four pages, so they cost the point windows' share one
+// window: with a share of two windows, a third body far from them keeps its finest pages.
+TEST(CpuHeightPages, BodiesInOnePlaceCostThePointWindowsOneWindow)
+{
+    // A CPU budget of 32 pages: the point windows may hold a quarter of it, two windows.
+    constexpr uint64 kThirtyTwoPages = 32ull * PageStreaming::kPageSampleCount * sizeof(float32);
+    TerrainPages pages(nullptr,
+                       HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kThirtyTwoPages, 4u},
+                       DesktopSurfacePageProfile());
+    const PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
+    ECS::World world;
+    // Both on page (3, 3), past its middle on both axes: one window, pages 3..4 x 3..4.
+    AddBody(world, 450.0f, 450.0f, Physics::MotionType::Dynamic);
+    AddBody(world, 452.0f, 452.0f, Physics::MotionType::Dynamic);
+    AddBody(world, 900.0f, 900.0f, Physics::MotionType::Dynamic);
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    for (uint64 frame = 2; frame < 8; ++frame)
+    {
+        SetGroundPointsOf(world, pages);
+        pages.Request(request, {&camera, 1}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    const SurfaceHeightQuery query = pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration});
+    SurfaceHeightSample sample;
+    EXPECT_TRUE(query.SampleHeight({450.0f, 0.0f, 450.0f}, SurfaceHeightPolicy::RequireFinest, sample))
+        << "the two bodies' place keeps its window";
+    EXPECT_TRUE(query.SampleHeight({900.0f, 0.0f, 900.0f}, SurfaceHeightPolicy::RequireFinest, sample))
+        << "the far body has no finest page: the two bodies in one place took both windows of the share";
+}
+
+// A page that a camera's window holds already costs the point windows' share nothing: with a share
+// of one window, a body on the camera's pages and a far body both keep their finest pages.
+TEST(CpuHeightPages, ABodyOnTheCamerasPagesCostsThePointWindowsNothing)
+{
+    // A CPU budget of 16 pages: the point windows may add a quarter of it, one window.
+    constexpr uint64 kSixteenPages = 16ull * PageStreaming::kPageSampleCount * sizeof(float32);
+    TerrainPages pages(nullptr,
+                       HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kSixteenPages, 4u},
+                       DesktopSurfacePageProfile());
+    const PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
+    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
+    ECS::World world;
+    // On the camera's window, pages 0..1 x 0..1, and nearest the camera: it is served first.
+    AddBody(world, 110.0f, 110.0f, Physics::MotionType::Dynamic);
+    AddBody(world, 900.0f, 900.0f, Physics::MotionType::Dynamic);
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    for (uint64 frame = 2; frame < 8; ++frame)
+    {
+        SetGroundPointsOf(world, pages);
+        pages.Request(request, {&camera, 1}, view);
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    const SurfaceHeightQuery query = pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration});
+    SurfaceHeightSample sample;
+    EXPECT_TRUE(query.SampleHeight({110.0f, 0.0f, 110.0f}, SurfaceHeightPolicy::RequireFinest, sample));
+    EXPECT_TRUE(query.SampleHeight({900.0f, 0.0f, 900.0f}, SurfaceHeightPolicy::RequireFinest, sample))
+        << "the far body has no finest page: the body on the camera's pages took the share";
+}
+
+// The log says when ground points first have no window, again only when their count at least
+// doubles, and once when every point has its window again.
+TEST(CpuHeightPages, TheLogSaysWhenGroundPointsLoseTheirWindowsAndWhenTheyGetThemBack)
+{
+    // A CPU budget of 16 pages: the point windows may add a quarter of it, one window.
+    constexpr uint64 kSixteenPages = 16ull * PageStreaming::kPageSampleCount * sizeof(float32);
+    TerrainPages pages(nullptr,
+                       HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kSixteenPages, 4u},
+                       DesktopSurfacePageProfile());
+    PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
+    request.Name = "Valley";
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
+    // Separate places, nearest the camera first: pages 3..4 x 3..4, 4..5 x 1..2, 6..7 x 1..2, 6..7 x 6..7.
+    const Mathematics::WorldPosition nearest{450.0f, 0.0f, 450.0f};
+    const Mathematics::WorldPosition second{700.0f, 0.0f, 200.0f};
+    const Mathematics::WorldPosition third{900.0f, 0.0f, 300.0f};
+    const Mathematics::WorldPosition farthest{900.0f, 0.0f, 900.0f};
+    const std::vector<Mathematics::WorldPosition> served{farthest};
+    const std::vector<Mathematics::WorldPosition> onePast{nearest, farthest};
+    const std::vector<Mathematics::WorldPosition> twoPast{nearest, second, farthest};
+    const std::vector<Mathematics::WorldPosition> threePast{nearest, second, third, farthest};
+
+    std::vector<std::string> lines;
+    std::vector<std::size_t> warningsAfter;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        uint64 frame = 1;
+        pages.Update(frame++, 1.0f / 60.0f, false, 2);
+        for (const std::vector<Mathematics::WorldPosition>* points : {&served, &onePast, &onePast, &twoPast, &threePast, &served})
+        {
+            RequestFramesWithPoints(pages, request, camera, *points, frame);
+            Logger::Log::Flush();
+            warningsAfter.push_back(TestLog::CountLinesContaining(lines, "fall through"));
+        }
+    }
+    const std::vector<std::size_t> expected{0u, 1u, 1u, 2u, 2u, 2u};
+    EXPECT_EQ(warningsAfter, expected) << "one line when points lose their windows, one more when their count doubles";
+    const std::string first = TestLog::FirstLineContaining(lines, "fall through");
+    EXPECT_NE(first.find("Terrain pages: Valley: 1 of the 2 dynamic bodies and characters it serves"),
+              std::string::npos)
+        << first;
+    EXPECT_NE(first.find("more than the 4 finest height pages"), std::string::npos) << first;
+    EXPECT_NE(first.find("Keep them in fewer separate places, or near a camera."), std::string::npos) << first;
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "2 of the 3 dynamic bodies and characters it serves"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "Terrain pages: Valley: every dynamic body and character on it has its "
+                                                   "ground collider again."),
+              1u);
+}
+
 TEST(CpuHeightPages, AReaderWindowBringsTheFinestPagesAwayFromEveryCamera)
 {
-    TerrainPages pages(nullptr, nullptr,
+    TerrainPages pages(nullptr,
                        HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
                        DesktopSurfacePageProfile());
     PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
     request.GpuPages = false; // only the CPU windows want level 0
-    const Mathematics::Vector3 camera{100.0f, 10.0f, 100.0f};
-    const Mathematics::Vector3 reader{900.0f, 0.0f, 900.0f};
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition reader{900.0f, 0.0f, 900.0f};
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < 6; ++frame)
     {
@@ -878,14 +1321,58 @@ TEST(CpuHeightPages, AReaderWindowBringsTheFinestPagesAwayFromEveryCamera)
     EXPECT_EQ(sample.Level, 0u);
 }
 
+// A camera 5 mm short of a page's middle keeps the neighbor on its nearer side 300 km out, as at the
+// origin: its window takes the exact eye from the exact corner.
+TEST(CpuHeightPages, ACameraWindow300KilometersOutHoldsThePagesItHoldsAtTheOrigin)
+{
+    const std::vector<PageAddress> nearerSide{PageAddress{0, 0, 3, 3}, PageAddress{0, 0, 2, 3},
+                                              PageAddress{0, 0, 3, 2}, PageAddress{0, 0, 2, 2}};
+    const std::vector<PageAddress> origin =
+        CpuWindowAfterOneFrame(CpuNoiseRequestAt(0.0), AtCornerOffset(0.0, kShortOfPageMiddle, 10.0), {}, {});
+    ASSERT_EQ(origin, nearerSide);
+    EXPECT_EQ(CpuWindowAfterOneFrame(CpuNoiseRequestAt(kFarCorner), AtCornerOffset(kFarCorner, kShortOfPageMiddle, 10.0),
+                                     {}, {}),
+              origin);
+}
+
+// A corner 12 mm past a 32-bit value: its 32-bit corner is 12 mm short of it. The window counts from
+// the exact corner, as the CPU readers do, so a camera 5 mm short of a page's middle keeps its nearer side.
+TEST(CpuHeightPages, ACameraWindowCountsFromTheExactCornerWhereItIsNotA32BitValue)
+{
+    constexpr float64 kOffGridCorner = kFarCorner + 0.012;
+    EXPECT_EQ(CpuWindowAfterOneFrame(CpuNoiseRequestAt(kOffGridCorner),
+                                     AtCornerOffset(kOffGridCorner, kShortOfPageMiddle, 10.0), {}, {}),
+              (std::vector<PageAddress>{PageAddress{0, 0, 3, 3}, PageAddress{0, 0, 2, 3}, PageAddress{0, 0, 3, 2},
+                                        PageAddress{0, 0, 2, 2}}));
+}
+
+// A reader 5 mm short of a page's middle gets the window 300 km out that it gets at the origin.
+TEST(CpuHeightPages, AReaderWindow300KilometersOutHoldsThePagesItHoldsAtTheOrigin)
+{
+    const std::vector<PageAddress> origin = ReaderWindowAt(0.0);
+    ASSERT_EQ(origin.size(), 8u) << "the camera's window and the reader's";
+    ASSERT_EQ(origin.back(), (PageAddress{0, 0, 2, 2})) << "the reader's neighbor on the nearer side";
+    EXPECT_EQ(ReaderWindowAt(kFarCorner), origin);
+}
+
+// A dynamic body 5 mm short of a page's middle gets the window 300 km out that it gets at the origin:
+// the ground points keep the body's exact position.
+TEST(CpuHeightPages, ABodyWindow300KilometersOutHoldsThePagesItHoldsAtTheOrigin)
+{
+    const std::vector<PageAddress> origin = BodyWindowAt(0.0);
+    ASSERT_EQ(origin.size(), 8u) << "the camera's window and the body's";
+    ASSERT_EQ(origin.back(), (PageAddress{0, 0, 2, 2})) << "the body's neighbor on the nearer side";
+    EXPECT_EQ(BodyWindowAt(kFarCorner), origin);
+}
+
 TEST(CpuHeightPages, AFetchOfTheFinestPageAnswersFinestBeforeTheNextUpdate)
 {
-    TerrainPages pages(nullptr, nullptr,
+    TerrainPages pages(nullptr,
                        HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
                        DesktopSurfacePageProfile());
     PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
     request.GpuPages = false;
-    const Mathematics::Vector3 camera{100.0f, 10.0f, 100.0f};
+    const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
     const Mathematics::Vector3 pick{900.0f, 0.0f, 600.0f};
     pages.Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < 6; ++frame)
@@ -895,14 +1382,14 @@ TEST(CpuHeightPages, AFetchOfTheFinestPageAnswersFinestBeforeTheNextUpdate)
     }
     SurfaceHeightSample sample;
     ASSERT_FALSE(pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration})
-                     .SampleHeight(pick, SurfaceHeightPolicy::RequireFinest, sample));
+                     .SampleHeight(Mathematics::WorldPosition::FromVector3(pick), SurfaceHeightPolicy::RequireFinest, sample));
 
-    ASSERT_TRUE(pages.FetchFinestPage(TerrainHandle{kTerrain, kGeneration}, pick));
+    ASSERT_TRUE(pages.FetchFinestPage(TerrainHandle{kTerrain, kGeneration}, Mathematics::WorldPosition::FromVector3(pick)));
     ASSERT_TRUE(pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration})
-                    .SampleHeight(pick, SurfaceHeightPolicy::RequireFinest, sample))
+                    .SampleHeight(Mathematics::WorldPosition::FromVector3(pick), SurfaceHeightPolicy::RequireFinest, sample))
         << "the fetched page answers at once";
     EXPECT_EQ(sample.Level, 0u);
-    EXPECT_FALSE(pages.FetchFinestPage(TerrainHandle{kTerrain, kGeneration + 1}, pick)) << "another terrain";
+    EXPECT_FALSE(pages.FetchFinestPage(TerrainHandle{kTerrain, kGeneration + 1}, Mathematics::WorldPosition::FromVector3(pick))) << "another terrain";
 }
 
 TEST(CpuHeightPages, AnEditCursorReportsTheOverlayRectAndTheWholeFootprintForAMissedStepOrANewSource)
@@ -962,7 +1449,8 @@ uint64 SettlePages(CpuPages& cpu, std::span<const PageAddress> window, uint64 fr
 float32 SkylineFrom(TerrainSkyline& skyline, const SurfaceHeightQuery& query, const Mathematics::Vector3& eye,
                     float32 dirX = 1.0f, float32 dirZ = 1.0f)
 {
-    return skyline.Tangent(query, eye, dirX, dirZ, kSkylineDistance, kSkylineStep, kSkylineTolerance);
+    return skyline.Tangent(query, Mathematics::WorldPosition::FromVector3(eye), dirX, dirZ, kSkylineDistance,
+                           kSkylineStep, kSkylineTolerance);
 }
 
 // A skyline that keeps nothing: the march from scratch.
@@ -987,6 +1475,276 @@ TEST(CpuHeightPages, AnEditCursorOverANewWholeMapAtTheSameAddressStartsThere)
     std::vector<Mathematics::Rect> edits;
     cursor.CollectEdits(SurfaceHeightQuery(map, TerrainHandle{3, 2}, NoiseShape(), 0.0f, 1.0f), edits);
     EXPECT_TRUE(edits.empty()) << "a new terrain at the same address read as an edit of the cursor's terrain";
+}
+
+TEST(CpuHeightPages, AQueryFarFromTheOriginReadsTheHeightAtThePointNotAtARoundedOne)
+{
+    // A ramp of slope 1 along X and along Z: the height in meters is the distance from the footprint's
+    // west edge plus the distance from its south edge, so a rounding on either axis shows.
+    TerrainData map;
+    map.Heightfield = Terrain::HeightfieldData(kSamples, kSamples);
+    const float32 rampTop = static_cast<float32>(2u * (kSamples - 1u));
+    for (uint32 z = 0; z < kSamples; ++z)
+        for (uint32 x = 0; x < kSamples; ++x)
+            map.Heightfield.SetSample(x, z, static_cast<float32>(x + z) / rampTop);
+    constexpr float32 kOrigin = 299488.0f; // a 32-bit float exactly
+    PageRequestTerrain shape = NoiseShape();
+    const float64 halfX = 0.5 * static_cast<float64>(shape.LatticeSizeX);
+    const float64 halfZ = 0.5 * static_cast<float64>(shape.LatticeSizeZ);
+    shape.Corner = TerrainCorner(Mathematics::WorldPosition{kOrigin + halfX, 0.0, kOrigin + halfZ}, shape.LatticeSizeX,
+                                 shape.LatticeSizeZ);
+    const SurfaceHeightQuery query(map, TerrainHandle{1, 1}, shape, 0.0f, rampTop);
+
+    // 300,000.26 m is not a 32-bit float: the nearest one, 300,000.25 m, is 10 mm away.
+    const Mathematics::WorldPosition point{300000.26, 0.0, 300000.26};
+    SurfaceHeightSample sample;
+    ASSERT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample));
+    EXPECT_NEAR(sample.Height, (point.X - kOrigin) + (point.Z - kOrigin), 0.001)
+        << "the query read the height at a rounded point";
+}
+
+namespace
+{
+
+// The tolerance of a query far from the terrain's corner: 1 mm at any distance.
+constexpr float64 kFarQueryTolerance = 0.001;
+
+// A zigzag of slope 1 per texel along one axis: level-0 sample i has height i mod 2, so the exact
+// height at lattice coordinate c is the distance from c to the nearest even sample.
+float64 ZigzagHeight(float64 coordinate)
+{
+    const float64 texel = std::floor(coordinate);
+    const float64 fraction = coordinate - texel;
+    return std::fmod(texel, 2.0) == 0.0 ? fraction : 1.0 - fraction;
+}
+
+// A thin lattice: `samples` samples over `size` meters along the tested axis (X when alongX, else Z),
+// with its minimum corner at `corner` there, and 2 samples over 1 m from 0 along the other axis.
+struct ThinLattice
+{
+    bool AlongX = true;
+    uint32 Samples = 0;
+    float32 Size = 0.0f;
+    float32 Corner = 0.0f;
+
+    uint32 SamplesX() const { return AlongX ? Samples : 2u; }
+    uint32 SamplesZ() const { return AlongX ? 2u : Samples; }
+
+    PageRequestTerrain Shape() const
+    {
+        PageRequestTerrain shape;
+        shape.LatticeSizeX = AlongX ? Size : 1.0f;
+        shape.LatticeSizeZ = AlongX ? 1.0f : Size;
+        const float64 cornerX = AlongX ? Corner : 0.0f;
+        const float64 cornerZ = AlongX ? 0.0f : Corner;
+        shape.Corner = TerrainCorner(Mathematics::WorldPosition{cornerX + 0.5 * shape.LatticeSizeX, 0.0,
+                                                                cornerZ + 0.5 * shape.LatticeSizeZ},
+                                     shape.LatticeSizeX, shape.LatticeSizeZ);
+        shape.SamplesX = SamplesX();
+        shape.SamplesZ = SamplesZ();
+        shape.MaxHeight = 1.0f;
+        return shape;
+    }
+
+    // The world point `offset` meters from the corner along the tested axis, half a meter in on the other.
+    Mathematics::WorldPosition PointAt(float64 offset) const
+    {
+        const float64 along = static_cast<float64>(Corner) + offset;
+        return AlongX ? Mathematics::WorldPosition{along, 0.0, 0.5} : Mathematics::WorldPosition{0.5, 0.0, along};
+    }
+
+    // The exact height of the zigzag at `point`.
+    float64 ExactHeight(const Mathematics::WorldPosition& point) const
+    {
+        const float64 offset = (AlongX ? point.X : point.Z) - static_cast<float64>(Corner);
+        return ZigzagHeight(offset * static_cast<float64>(Samples - 1u) / static_cast<float64>(Size));
+    }
+
+    // The zigzag as one heightfield.
+    Terrain::HeightfieldData Heightfield() const
+    {
+        Terrain::HeightfieldData field(SamplesX(), SamplesZ());
+        for (uint32 z = 0; z < SamplesZ(); ++z)
+            for (uint32 x = 0; x < SamplesX(); ++x)
+                field.SetSample(x, z, static_cast<float32>((AlongX ? x : z) % 2u));
+        return field;
+    }
+};
+
+// Asserts that the query reads the zigzag's exact height within 1 mm at `point`, on level 0.
+void ExpectExactZigzag(const SurfaceHeightQuery& query, const ThinLattice& lattice,
+                       const Mathematics::WorldPosition& point, const char* what)
+{
+    SurfaceHeightSample sample;
+    ASSERT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample))
+        << what << ": no ground at " << point.X << ", " << point.Z;
+    EXPECT_EQ(sample.Level, 0u) << what;
+    EXPECT_NEAR(sample.Height, lattice.ExactHeight(point), kFarQueryTolerance)
+        << what << ": the query read a rounded point at " << point.X << ", " << point.Z;
+}
+
+// The level-0 pages of a thin zigzag lattice under the points, each with its neighbor on either side,
+// as a stream's CPU page directory: every other page is Missing.
+class ThinZigzagPages
+{
+public:
+    ThinZigzagPages(const ThinLattice& lattice, std::span<const float64> offsets)
+        : m_Lattice(lattice)
+        , m_Levels(PageStreaming::BuildPageStoreLevels(lattice.SamplesX(), lattice.SamplesZ()))
+    {
+        const uint32 pages = lattice.AlongX ? m_Levels.front().PagesX : m_Levels.front().PagesZ;
+        const float64 texelsPerMeter = static_cast<float64>(lattice.Samples - 1u) / static_cast<float64>(lattice.Size);
+        for (const float64 offset : offsets)
+        {
+            const uint32 under = static_cast<uint32>(std::floor(offset * texelsPerMeter)) / PageStreaming::kPageOwnedSamples;
+            for (uint32 page = under > 0u ? under - 1u : 0u; page <= std::min(under + 1u, pages - 1u); ++page)
+                AddPage(page);
+        }
+    }
+
+    SurfaceHeightQuery Query() const
+    {
+        const PageStreaming::CpuPageDirectory directory{&m_Entries, 1u, {}, &m_ChangeCount,
+                                                        PageStreaming::PagePayloadBytes(PageStreaming::PageFieldFormat::HeightSteps)};
+        return SurfaceHeightQuery(directory, m_Levels, m_Lattice.Shape(), 0.0f, 1.0f, nullptr, SurfaceHeightEdits{});
+    }
+
+private:
+    void AddPage(uint32 page)
+    {
+        const PageAddress address{0, 0, m_Lattice.AlongX ? page : 0u, m_Lattice.AlongX ? 0u : page};
+        const uint64 key = PageStreaming::CpuPageDirectory::Key(address);
+        if (m_Entries.Entry(key) != PageStreaming::CpuPageEntry::Missing)
+            return;
+        std::vector<uint8>& bytes =
+            *m_Bytes.emplace_back(std::make_unique<std::vector<uint8>>(
+                PageStreaming::PagePayloadBytes(PageStreaming::PageFieldFormat::HeightSteps)));
+        const std::span<float32> samples = PageStreaming::HeightSamples(bytes);
+        // Stride sample s of a page is level-0 sample page x kPageOwnedSamples + s - kPageApronSamples, edge-clamped.
+        constexpr uint32 kStride = PageStreaming::kPageStrideSamples;
+        constexpr int64 kOwned = PageStreaming::kPageOwnedSamples;
+        constexpr int64 kApron = PageStreaming::kPageApronSamples;
+        for (uint32 row = 0; row < kStride; ++row)
+            for (uint32 column = 0; column < kStride; ++column)
+            {
+                const int64 sampleX = std::clamp<int64>(address.X * kOwned + column - kApron, 0, m_Lattice.SamplesX() - 1);
+                const int64 sampleZ = std::clamp<int64>(address.Z * kOwned + row - kApron, 0, m_Lattice.SamplesZ() - 1);
+                samples[row * kStride + column] = static_cast<float32>((m_Lattice.AlongX ? sampleX : sampleZ) % 2);
+            }
+        m_Entries.InsertOrAssign(key, PageStreaming::ResidentEntry(bytes.data()));
+    }
+
+    ThinLattice m_Lattice;
+    std::vector<PageStreaming::PageStoreLevel> m_Levels;
+    PageStreaming::CpuPageEntries m_Entries;
+    std::vector<std::unique_ptr<std::vector<uint8>>> m_Bytes;
+    uint64 m_ChangeCount = 0;
+};
+
+// A 600 km lattice at 1 m, its corner at -300 km: the world origin is at its center.
+ThinLattice SixHundredKilometers(bool alongX)
+{
+    return ThinLattice{alongX, 600001u, 600000.0f, -300000.0f};
+}
+
+// Offsets from the corner at 400 km, 600 km and 300 km: world 99,999.26 m, 299,999.26 m and -0.74 m.
+constexpr std::array<float64, 3> kFarOffsets = {399999.26, 599999.26, 299999.26};
+
+} // namespace
+
+TEST(CpuHeightPages, AWholeMapQuery300To600KmFromTheCornerReadsTheExactHeightOnEachAxis)
+{
+    for (const bool alongX : {true, false})
+    {
+        const ThinLattice lattice = SixHundredKilometers(alongX);
+        TerrainData map;
+        map.Heightfield = lattice.Heightfield();
+        const SurfaceHeightQuery query(map, TerrainHandle{1, 1}, lattice.Shape(), 0.0f, 1.0f);
+        for (const float64 offset : kFarOffsets)
+            ExpectExactZigzag(query, lattice, lattice.PointAt(offset), alongX ? "along X" : "along Z");
+    }
+}
+
+TEST(CpuHeightPages, APagedQuery300To600KmFromTheCornerReadsTheExactHeightAtPageEdgesAndTheFarEdge)
+{
+    // Texel 128,000 starts level-0 page 1,000; page 4,687 is the last; texel 600,000 is the far edge.
+    const std::array<float64, 8> offsets = {kFarOffsets[0], kFarOffsets[1], kFarOffsets[2], 128000.26,
+                                            127999.74,      599950.26,      599999.74,      600000.0};
+    for (const bool alongX : {true, false})
+    {
+        const ThinLattice lattice = SixHundredKilometers(alongX);
+        const ThinZigzagPages pages(lattice, offsets);
+        const SurfaceHeightQuery query = pages.Query();
+        for (const float64 offset : offsets)
+            ExpectExactZigzag(query, lattice, lattice.PointAt(offset), alongX ? "along X" : "along Z");
+    }
+}
+
+TEST(CpuHeightPages, TheQuerysLatticeIsTheDrawnSizeWhenTheTexelTimesTheSamplesIsShorter)
+{
+    // The 32-bit texel times the samples falls one 32-bit step short of the size the GPU draws.
+    const ThinLattice lattice{true, 533921u, 536482.0f, 0.0f};
+    const float32 product = static_cast<float32>(lattice.Samples - 1u) * (lattice.Size / static_cast<float32>(lattice.Samples - 1u));
+    ASSERT_LT(product, lattice.Size) << "the premise: the 32-bit product is short of the drawn size";
+    TerrainData map;
+    map.Heightfield = lattice.Heightfield();
+    const SurfaceHeightQuery query(map, TerrainHandle{1, 1}, lattice.Shape(), 0.0f, 1.0f);
+    const Mathematics::WorldPosition strip = lattice.PointAt(static_cast<float64>(lattice.Size) - 0.01);
+    EXPECT_TRUE(query.ContainsXZ(strip)) << "the drawn ground's far strip has no CPU ground";
+    ExpectExactZigzag(query, lattice, strip, "the far strip");
+}
+
+TEST(CpuHeightPages, TheQuerysLatticeIsTheDrawnSizeWhenTheTexelTimesTheSamplesIsLonger)
+{
+    // The 32-bit texel times the samples reaches one 32-bit step past the size the GPU draws.
+    const ThinLattice lattice{true, 637995u, 790638.9375f, 0.0f};
+    const float32 product = static_cast<float32>(lattice.Samples - 1u) * (lattice.Size / static_cast<float32>(lattice.Samples - 1u));
+    ASSERT_GT(product, lattice.Size) << "the premise: the 32-bit product is past the drawn size";
+    TerrainData map;
+    map.Heightfield = lattice.Heightfield();
+    const SurfaceHeightQuery query(map, TerrainHandle{1, 1}, lattice.Shape(), 0.0f, 1.0f);
+    ExpectExactZigzag(query, lattice, lattice.PointAt(static_cast<float64>(lattice.Size)), "the far edge");
+    ExpectExactZigzag(query, lattice, lattice.PointAt(0.5 * static_cast<float64>(lattice.Size)), "the center");
+}
+
+TEST(CpuHeightPages, AFetchFarFromTheOriginLoadsThePageTheSampleReads)
+{
+    if (!TerrainService::TryGet())
+        TerrainService::Initialize();
+    {
+        TerrainService& service = TerrainService::Get();
+        constexpr float32 kHeightScale = 128.0f;
+        TerrainECS::Test::PagedTiledTerrain paged = TerrainECS::Test::CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, kHeightScale);
+        paged.Request.GpuPages = false; // only the CPU windows want level 0: the GPU fetches none there
+        // The corner at 299,488 m, a 32-bit float exactly, where a 32-bit world value has a step of 1/32 m.
+        constexpr float32 kCornerX = 299488.0f;
+        TiledTerrainData& tiled = *service.GetTiledTerrainData(paged.Tiled);
+        Components::WorldTransform transform{};
+        transform.Position.X = kCornerX + 0.5 * static_cast<float64>(paged.Component.SizeX);
+        transform.Position.Z = 0.5 * static_cast<float64>(paged.Component.SizeZ);
+        tiled.SetCorner(paged.Component, transform);
+        paged.Request.Shape.Corner = tiled.Corner();
+        const float32 cornerZ = paged.Request.Shape.Corner.Float32Z();
+        ASSERT_TRUE(TerrainECS::Test::StreamPagesUntilTheCameraPageLands(
+            service, paged, Mathematics::Vector3(kCornerX + 1500.0f, 50.0f, cornerZ + 301.5f)));
+        ECS::World world;
+        AddTerrainEntity(world, paged.Component, 0.0f, 0.0f, 0.0f);
+
+        // 127.99 m from the corner, below the edge between level-0 pages 0 and 1: as a 32-bit world value
+        // it is 299,616.0 m, the edge itself, whose page is page 1.
+        const Mathematics::WorldPosition point{299615.99, 0.0, static_cast<float64>(cornerZ) + 301.5};
+        const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(world, point);
+        SurfaceHeightSample sample;
+        ASSERT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::AcceptCoarse, sample));
+        ASSERT_EQ(sample.Detail, SurfaceHeightDetail::Coarse) << "the premise: page 0 is outside every CPU window";
+
+        const FinestSurfaceHeightRead read = SampleFinestSurfaceHeight(world, point, query, sample);
+        EXPECT_TRUE(read.Sampled);
+        EXPECT_TRUE(read.Fetched);
+        EXPECT_EQ(sample.Detail, SurfaceHeightDetail::Finest) << "the fetch loaded another page than the sample reads";
+        EXPECT_EQ(sample.Level, 0u);
+    }
+    TerrainService::Shutdown();
 }
 
 TEST(CpuHeightPages, ASkylineSamplesNothingWhileItsEyeTheSunAndThePagesStayPut)
@@ -1152,6 +1910,152 @@ TEST(CpuHeightPages, ASkylineWhosePageRecordNoLongerReachesBackResamplesEverySta
     EXPECT_LT(skyline.LastSampleCount(), kSkylineStations);
 }
 
+namespace
+{
+
+// A plane 327,680 m along X and 320 m along Z with 40 m texels, and a zigzag of slope 1 along X:
+// sample i has height (i mod 2) x 40 m, so a station that rounds reads another height.
+constexpr uint32 kSlopeSamplesX = 8193;
+constexpr uint32 kSlopeSamplesZ = 9;
+constexpr float32 kSlopeTexel = 40.0f;
+
+Terrain::HeightfieldData SlopeHeightfield()
+{
+    Terrain::HeightfieldData field(kSlopeSamplesX, kSlopeSamplesZ);
+    for (uint32 z = 0; z < kSlopeSamplesZ; ++z)
+        for (uint32 x = 0; x < kSlopeSamplesX; ++x)
+            field.SetSample(x, z, static_cast<float32>(x % 2u));
+    return field;
+}
+
+// The slope's query with its minimum corner at (cornerX, cornerZ).
+SurfaceHeightQuery SlopeQuery(const TerrainData& map, float32 cornerX, float32 cornerZ)
+{
+    PageRequestTerrain shape;
+    shape.LatticeSizeX = kSlopeTexel * static_cast<float32>(kSlopeSamplesX - 1u);
+    shape.LatticeSizeZ = kSlopeTexel * static_cast<float32>(kSlopeSamplesZ - 1u);
+    const Mathematics::WorldPosition center{cornerX + 0.5 * shape.LatticeSizeX, 0.0, cornerZ + 0.5 * shape.LatticeSizeZ};
+    shape.Corner = TerrainCorner(center, shape.LatticeSizeX, shape.LatticeSizeZ);
+    shape.SamplesX = kSlopeSamplesX;
+    shape.SamplesZ = kSlopeSamplesZ;
+    shape.MaxHeight = kSlopeTexel;
+    return SurfaceHeightQuery(map, TerrainHandle{1, 1}, shape, 0.0f, kSlopeTexel);
+}
+
+// The skyline over the slope along the azimuth (dirX, dirZ), with `stations` stations one texel apart, each
+// at its exact place from `anchor` and seen from `eye`. Both points are relative to the corner.
+float64 ExactSlopeSkyline(const Mathematics::Vector3F64& anchor, const Mathematics::Vector3F64& eye, float32 dirX,
+                          float32 dirZ, uint32 stations)
+{
+    const float32 length = std::sqrt(dirX * dirX + dirZ * dirZ);
+    const float64 unitX = static_cast<float64>(dirX / length);
+    const float64 unitZ = static_cast<float64>(dirZ / length);
+    float64 best = TerrainSkyline::kNoSkyline;
+    for (uint32 station = 0; station < stations; ++station)
+    {
+        const float64 distance = static_cast<float64>(station + 1u) * kSlopeTexel;
+        const float64 x = anchor.X + unitX * distance;
+        const float64 z = anchor.Z + unitZ * distance;
+        const float64 height = kSlopeTexel * ZigzagHeight(x / kSlopeTexel);
+        best = std::max(best, (height - eye.Y) / std::hypot(x - eye.X, z - eye.Z));
+    }
+    return best;
+}
+
+} // namespace
+
+// The same skyline on a slope, the eye 300 km from the terrain's corner, with the terrain placed once
+// so that the eye is 300 km from the world origin and once so that it is at the world origin. Both
+// read the tangent of the exact stations, so they read the same tangent, also after the eye moves.
+TEST(CpuHeightPages, ASkylineOnASlope300KilometersFromTheCornerReadsTheTangentItReadsAtTheOrigin)
+{
+    // The eye, relative to the corner. Ten stations 40 m apart (the 1 m step floors to the lattice)
+    // along an azimuth that puts each station between two 32-bit values 300 km out.
+    const Mathematics::Vector3F64 eyeFromCorner(300005.25, 0.0, 20.25);
+    constexpr float32 kDirX = 1.0f;
+    constexpr float32 kDirZ = 0.4f;
+    constexpr uint32 kStations = 10;
+    constexpr float32 kMaxDistance = kSlopeTexel * static_cast<float32>(kStations);
+    // 1 mm of height at the nearest station.
+    constexpr float64 kTangentTolerance = kFarQueryTolerance / kSlopeTexel;
+    const float64 exact = ExactSlopeSkyline(eyeFromCorner, eyeFromCorner, kDirX, kDirZ, kStations);
+    // Less than the nearest ring's tolerance (5 mrad x 40 m = 0.2 m), so every station is kept; 300 km out
+    // a 32-bit float does not hold the moved eye.
+    const Mathematics::Vector3 eyeMove(0.1f, 0.0f, 0.0f);
+    const float64 exactMoved = ExactSlopeSkyline(eyeFromCorner, eyeFromCorner + Mathematics::Vector3F64(eyeMove), kDirX,
+                                                 kDirZ, kStations);
+
+    struct Placement
+    {
+        const char* Name;
+        float32 CornerX;
+        float32 CornerZ;
+    };
+    const Placement placements[] = {{"300 km from the world origin", 0.0f, 300000.0f},
+                                    {"at the world origin", -300000.0f, -20.0f}};
+    TerrainData map;
+    map.Heightfield = SlopeHeightfield();
+    float32 tangents[2] = {};
+    for (int arm = 0; arm < 2; ++arm)
+    {
+        const Placement& placement = placements[arm];
+        const Mathematics::WorldPosition eye{placement.CornerX + eyeFromCorner.X, eyeFromCorner.Y,
+                                             placement.CornerZ + eyeFromCorner.Z};
+        const SurfaceHeightQuery query = SlopeQuery(map, placement.CornerX, placement.CornerZ);
+        TerrainSkyline skyline;
+        tangents[arm] = skyline.Tangent(query, eye, kDirX, kDirZ, kMaxDistance, 1.0f, kSkylineTolerance);
+        EXPECT_EQ(skyline.LastSampleCount(), kStations) << placement.Name;
+        EXPECT_NEAR(tangents[arm], exact, kTangentTolerance) << placement.Name;
+
+        const float32 moved = skyline.Tangent(query, eye + eyeMove, kDirX, kDirZ, kMaxDistance, 1.0f, kSkylineTolerance);
+        EXPECT_EQ(skyline.LastSampleCount(), 0u) << placement.Name;
+        EXPECT_NEAR(moved, exactMoved, kTangentTolerance) << placement.Name << ", the eye moved";
+    }
+    EXPECT_NEAR(tangents[0], tangents[1], kTangentTolerance);
+}
+
+// A skyline 300 km from the world origin over a lattice whose spacing (0.3 m) is not a whole number of
+// 32-bit steps there. An edit's right edge rounds 12.5 mm inside its true place, and the nearest station
+// lies 5 mm inside the true edge: the edit changes the station's height, so the station is sampled again.
+TEST(CpuHeightPages, ASkylineResamplesAStationJustInsideAnEditsEdge300KilometersFromTheOrigin)
+{
+    constexpr uint32 kSamplesX = 33;
+    constexpr uint32 kSamplesZ = 3;
+    constexpr float32 kSpacing = 0.3f;
+    PageRequestTerrain shape;
+    shape.LatticeSizeX = kSpacing * static_cast<float32>(kSamplesX - 1u);
+    shape.LatticeSizeZ = kSpacing * static_cast<float32>(kSamplesZ - 1u);
+    // The corner at (300,000, 0): a center half the lattice from it, whose 32-bit corner is the corner too.
+    const Mathematics::WorldPosition center{300000.0 + 0.5 * shape.LatticeSizeX, 0.0, 0.5 * shape.LatticeSizeZ};
+    shape.Corner = TerrainCorner(center, shape.LatticeSizeX, shape.LatticeSizeZ);
+    shape.SamplesX = kSamplesX;
+    shape.SamplesZ = kSamplesZ;
+    shape.MaxHeight = 1.0f;
+    TerrainData map;
+    map.Heightfield = Terrain::HeightfieldData(kSamplesX, kSamplesZ, 0.0f);
+    const SurfaceHeightQuery query(map, TerrainHandle{1, 1}, shape, 0.0f, 1.0f);
+
+    // Stations 1 m apart along +X; the nearest at x = 300,002.695 m, the edit's true edge at 300,002.7 m.
+    const Mathematics::WorldPosition eye{300001.695, 0.0, 0.3};
+    constexpr float32 kMaxDistance = 4.0f;
+    TerrainSkyline skyline;
+    skyline.Tangent(query, eye, 1.0f, 0.0f, kMaxDistance, 1.0f, kSkylineTolerance);
+    ASSERT_EQ(skyline.LastSampleCount(), 4u);
+
+    // Samples 1..8 rise by 1 m: every quad from x = 300,000 m to x = 300,002.7 m changes.
+    for (uint32 z = 0; z < kSamplesZ; ++z)
+        for (uint32 x = 1; x < 9; ++x)
+            map.Heightfield.SetSample(x, z, 1.0f);
+    map.MarkRegionDirty(1, 0, 9, static_cast<int32>(kSamplesZ));
+    const float32 tangent = skyline.Tangent(query, eye, 1.0f, 0.0f, kMaxDistance, 1.0f, kSkylineTolerance);
+    EXPECT_EQ(skyline.LastSampleCount(), 1u) << "the station inside the edit kept its old height";
+
+    TerrainSkyline fresh;
+    const float32 freshTangent = fresh.Tangent(query, eye, 1.0f, 0.0f, kMaxDistance, 1.0f, kSkylineTolerance);
+    ASSERT_GT(freshTangent, 0.0f) << "the edit does not reach the nearest station";
+    EXPECT_EQ(tangent, freshTangent);
+}
+
 TEST(CpuHeightPages, ARecordExactlyFullReportsEveryChangeItHoldsAndNoReaderOneChangeOlder)
 {
     CpuPages cpu(kRoomyBudget);
@@ -1194,12 +2098,158 @@ TEST(SurfaceHeightTerrain, ThePointPicksTheTerrainUnderItInEveryStorageOrder)
         if (!islandFirst)
             island = AddPlanarTerrain(world, 512.0f, 0.0f, 0.0f);
 
-        EXPECT_EQ(FindSurfaceHeightTerrain(world, onIsland).Terrain, world.GetComponent<Components::Terrain>(island))
+        EXPECT_EQ(FindSurfaceHeightTerrain(world, Mathematics::WorldPosition::FromVector3(onIsland)).Terrain, world.GetComponent<Components::Terrain>(island))
             << "island first: " << islandFirst;
-        const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(world, onIsland);
+        const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(world, Mathematics::WorldPosition::FromVector3(onIsland));
         ASSERT_TRUE(query.IsValid()) << "island first: " << islandFirst;
-        EXPECT_FLOAT_EQ(query.FootprintOriginX(), -256.0f);
+        EXPECT_DOUBLE_EQ(query.FootprintOriginX(), -256.0);
         EXPECT_FLOAT_EQ(query.FootprintSizeX(), 512.0f);
+    }
+    TerrainService::Shutdown();
+}
+
+// Two 2 km planets, one at the origin and one whose entity stands at (8192, 0, -4096): a point on the far planet's
+// sphere, and a point 1 mm above it, find the far planet in either storage order. Each planet's distance to a point
+// is measured from its entity.
+TEST(SurfaceHeightTerrain, APointOnAPlanetAwayFromTheOriginFindsThatPlanet)
+{
+    if (!TerrainService::TryGet())
+        TerrainService::Initialize();
+    constexpr float32 kRadius = 2000.0f;
+    const Mathematics::WorldPosition farCenter{8192.0, 0.0, -4096.0};
+    Components::Terrain planet;
+    planet.Domain = Components::TerrainDomain::Spherical;
+    planet.PlanetRadius = kRadius;
+    for (const bool farFirst : {false, true})
+    {
+        ECS::World world;
+        ECS::EntityHandle farPlanet;
+        if (farFirst)
+            farPlanet = AddTerrainEntity(world, planet, 8192.0f, 0.0f, -4096.0f);
+        AddTerrainEntity(world, planet, 0.0f, 0.0f, 0.0f);
+        if (!farFirst)
+            farPlanet = AddTerrainEntity(world, planet, 8192.0f, 0.0f, -4096.0f);
+        for (const float64 above : {0.0, 1.0e-3})
+        {
+            const Mathematics::WorldPosition point = farCenter + Mathematics::Vector3F64(0.0, kRadius + above, 0.0);
+            EXPECT_EQ(FindSurfaceHeightTerrain(world, point).Entity, farPlanet)
+                << "far planet first: " << farFirst << ", " << above << " m above its ground";
+        }
+    }
+    TerrainService::Shutdown();
+}
+
+// A point 144 m beside a 512 m planar terrain, with a 2 km planet 10 km away: the planar terrain's surface is the
+// nearest at any distance, while the covering answer stays the planet, the only terrain that covers the point.
+// Without the planet nothing covers the point and the planar terrain is still the nearest.
+TEST(SurfaceHeightTerrain, ATerrainBesideThePointIsTheNearestWhileTheCoveringAnswerKeepsItsTerrain)
+{
+    if (!TerrainService::TryGet())
+        TerrainService::Initialize();
+    const Mathematics::WorldPosition beside{400.0, 300.0, 0.0};
+    Components::Terrain planet;
+    planet.Domain = Components::TerrainDomain::Spherical;
+    planet.PlanetRadius = 2000.0f;
+    for (const bool withPlanet : {true, false})
+    {
+        ECS::World world;
+        const ECS::EntityHandle island = AddPlanarTerrain(world, 512.0f, 0.0f, 0.0f);
+        const ECS::EntityHandle farPlanet =
+            withPlanet ? AddTerrainEntity(world, planet, 0.0f, 150.0f, -10000.0f) : ECS::EntityHandle{};
+        const SurfaceTerrainsAt found = FindSurfaceTerrainsAt(world, beside);
+        EXPECT_EQ(found.Nearest.Entity, island) << "with the planet: " << withPlanet;
+        EXPECT_EQ(found.Covering.Entity, farPlanet) << "with the planet: " << withPlanet;
+        EXPECT_EQ(FindSurfaceHeightTerrain(world, beside).Entity, found.Covering.Entity) << "with the planet: " << withPlanet;
+    }
+    TerrainService::Shutdown();
+}
+
+// With no terrain service a planet still counts for the nearest surface; a planar terrain and the covering answer
+// need the service.
+TEST(SurfaceHeightTerrain, WithNoTerrainServiceOnlyAPlanetIsTheNearest)
+{
+    if (TerrainService::TryGet())
+        TerrainService::Shutdown();
+    ECS::World world;
+    Components::Terrain planet;
+    planet.Domain = Components::TerrainDomain::Spherical;
+    planet.PlanetRadius = 2000.0f;
+    const ECS::EntityHandle onlyPlanet = AddTerrainEntity(world, planet, 0.0f, 0.0f, 0.0f);
+    const SurfaceTerrainsAt found = FindSurfaceTerrainsAt(world, Mathematics::WorldPosition{0.0, 2010.0, 0.0});
+    EXPECT_EQ(found.Nearest.Entity, onlyPlanet);
+    EXPECT_EQ(found.Covering.Terrain, nullptr);
+}
+
+// A whole-map planar terrain whose quadtree tiles its field keeps the range the quadtree's root holds, which is the
+// range a read of every sample gives.
+TEST(SurfaceHeightTerrain, AKeptHeightRangeIsTheQuadtreeRootsRangeWhereTheQuadtreeTilesTheField)
+{
+    if (!TerrainService::TryGet())
+        TerrainService::Initialize();
+    ECS::World world;
+    const ECS::EntityHandle island = AddPlanarTerrain(world, 512.0f, 0.0f, 0.0f);
+    const Mathematics::WorldPosition point{0.0, 10.0, 0.0};
+    ASSERT_EQ(FindSurfaceHeightTerrain(world, point).Entity, island);
+    const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(world, point);
+    ASSERT_TRUE(query.IsValid());
+    ASSERT_NE(query.WholeMap(), nullptr);
+    float32 rootMin = 0.0f;
+    float32 rootMax = 0.0f;
+    const Terrain::HeightfieldData& field = query.WholeMap()->Heightfield;
+    ASSERT_TRUE(query.WholeMap()->Quadtree.TryGetGlobalHeightRange(field.GetWidth(), field.GetHeight(), rootMin, rootMax))
+        << "the 33-sample field is tiled by its quadtree";
+    float32 keptLow = 0.0f;
+    float32 keptHigh = 0.0f;
+    query.KeptHeightRange(keptLow, keptHigh);
+    float32 exactLow = 0.0f;
+    float32 exactHigh = 0.0f;
+    query.HeightRange(exactLow, exactHigh);
+    EXPECT_EQ(keptLow, exactLow);
+    EXPECT_EQ(keptHigh, exactHigh);
+    TerrainService::Shutdown();
+}
+
+// A whole-map terrain of 256 m on 33 samples whose height is the distance from its west edge (a ramp
+// of slope 1 along X): at 300 km from the origin the query reads the same heights at the same
+// offsets from the exact corner as at the origin, and its footprint corner is the exact corner.
+TEST(SurfaceHeightTerrain, AWholeMapTerrain300KilometersOutReadsTheHeightsItReadsAtTheOrigin)
+{
+    if (!TerrainService::TryGet())
+        TerrainService::Initialize();
+    {
+        constexpr float32 kSize = 256.0f;
+        Terrain::TerrainConfig config;
+        config.HeightmapWidth = config.HeightmapHeight = 33;
+        config.WorldSizeX = config.WorldSizeZ = kSize;
+        const TerrainHandle handle = TerrainService::Get().CreateTerrain(config);
+        TerrainData* data = TerrainService::Get().GetTerrainData(handle);
+        ASSERT_NE(data, nullptr);
+        for (uint32 z = 0; z < 33u; ++z)
+            for (uint32 x = 0; x < 33u; ++x)
+                data->Heightfield.SetSample(x, z, static_cast<float32>(x) / 32.0f);
+        Components::Terrain terrain;
+        terrain.SizeX = terrain.SizeZ = kSize;
+        terrain.HeightScale = kSize;
+        terrain.TerrainDataHandle = handle.Index;
+        terrain.TerrainDataGeneration = handle.Generation;
+
+        // 300,000.01 m is not a 32-bit float: the nearest one, 300,000.0 m, is 10 mm away.
+        for (const float64 cornerX : {0.01, 300000.01})
+        {
+            Components::WorldTransform transform;
+            transform.Position.X = cornerX + 0.5 * kSize;
+            transform.Position.Z = 0.5 * kSize;
+            const SurfaceHeightQuery query = TerrainService::Get().SurfaceQuery(terrain, transform);
+            ASSERT_TRUE(query.IsValid());
+            EXPECT_NEAR(query.FootprintOriginX(), cornerX, 1.0e-6) << "corner " << cornerX;
+            for (const float64 offset : {0.26, 100.26, 255.74})
+            {
+                SurfaceHeightSample sample;
+                ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition{cornerX + offset, 0.0, 100.0},
+                                               SurfaceHeightPolicy::RequireFinest, sample));
+                EXPECT_NEAR(sample.Height, offset, 0.001) << "corner " << cornerX << ", offset " << offset;
+            }
+        }
     }
     TerrainService::Shutdown();
 }
@@ -1282,7 +2332,7 @@ Mathematics::Vector3 BetweenSamples(uint8 face, uint32 x, uint32 z, uint32 faceS
 }
 
 // The request of planet `planet`: pages generated from ArmRelief, `layer` as its modifier layer.
-PlanetPagedRequest ArmPlanetRequest(uint32 planet, uint32 faceSamples,
+PlanetPagedRequest ArmPlanetRequest(ECS::EntityHandle planet, uint32 faceSamples,
                                     std::shared_ptr<const PageStreaming::HeightPageLayer> layer)
 {
     PlanetPagedRequest request;
@@ -1319,13 +2369,13 @@ bool StreamUntilFinest(ECS::World& world, const PlanetPagedRequest& request,
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     for (uint64 frame = 1; frame < 2000; ++frame)
     {
-        pages.GatherBodyWindows(world);
+        SetGroundPointsOf(world, pages);
         pages.RequestPlanet(request, cameras, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         const SurfaceHeightQuery query = pages.PlanetSurfaceQuery(request.Planet);
         SurfaceHeightSample sample;
         if (std::ranges::all_of(directions, [&query, &sample](const Mathematics::Vector3& direction) {
-                return query.SampleHeight(direction * 100.0f, SurfaceHeightPolicy::RequireFinest, sample);
+                return query.SampleHeight(Mathematics::WorldPosition::FromVector3(direction * 100.0f), SurfaceHeightPolicy::RequireFinest, sample);
             }))
             return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1333,7 +2383,327 @@ bool StreamUntilFinest(ECS::World& world, const PlanetPagedRequest& request,
     return false;
 }
 
+// The level-0 page under world point `point` of a planet centered at the origin.
+PageAddress PlanetPageUnder(const PlanetChartLayout& layout, const Mathematics::Vector3& point)
+{
+    std::vector<PageAddress> window;
+    AppendPlanetWindowPages(layout, point, window);
+    return window.empty() ? PageAddress{} : window.front();
+}
+
+bool HoldsPage(std::span<const PageAddress> pages, const PageAddress& page)
+{
+    return std::find(pages.begin(), pages.end(), page) != pages.end();
+}
+
+// The unit direction, in the last page column and the first four page rows of `face`, whose window
+// holds the most pages: past the cube edge the sheared page grid adds pages.
+Mathematics::Vector3 LargestWindowAtACubeEdge(const PlanetChartLayout& layout, uint8 face, uint32 faceSamples)
+{
+    constexpr uint32 kOwned = PageStreaming::kPageOwnedSamples;
+    constexpr uint32 kSearchStep = kOwned / 8u;
+    constexpr uint32 kSearchRows = 4u;
+    std::vector<PageAddress> window;
+    Mathematics::Vector3 largest;
+    std::size_t largestPages = 0;
+    for (uint32 sampleZ = 0; sampleZ < kSearchRows * kOwned; sampleZ += kSearchStep)
+        for (uint32 sampleX = faceSamples - kOwned; sampleX < faceSamples; sampleX += kSearchStep)
+        {
+            const Mathematics::Vector3 direction = PageStreaming::EqualAngleSampleDirection(face, sampleX, sampleZ, faceSamples);
+            window.clear();
+            AppendPlanetWindowPages(layout, direction, window);
+            if (window.size() > largestPages)
+            {
+                largestPages = window.size();
+                largest = direction;
+            }
+        }
+    return largest;
+}
+
+// Under `profile`, of `places` ground points in separate places, a planet gives a window to the
+// `served` nearest the camera and to no other. The nearest is at a cube edge, whose window holds more
+// than four pages. The point farthest from the camera is a character.
+void ExpectAPlanetServesTheNearestSeparatePlaces(const HeightPageProfile& profile, uint32 places, uint32 served)
+{
+    TerrainPages pages(nullptr, profile, DesktopSurfacePageProfile());
+    const uint32 faceSamples = PlanetFaceSamples(kArmPlanetRadius, 0.5f);
+    const PlanetChartLayout layout = ComputePlanetChartLayout(kArmPlanetRadius, faceSamples);
+    constexpr ECS::EntityHandle kPlanet(7, 1);
+    const PlanetPagedRequest request = ArmPlanetRequest(kPlanet, faceSamples, nullptr);
+    const float32 surface = static_cast<float32>(kArmPlanetRadius) + 1.0f;
+    const Mathematics::Vector3 camera{0.0f, surface + 4.0f, 0.0f};
+
+    // On the face opposite the camera, places three pages apart, each 3/4 into its page on both axes:
+    // its window is that page and the next one on each axis, away from the face's edges.
+    const uint8 farFace =
+        PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(0.0, -1.0, 0.0), faceSamples).Face;
+    constexpr uint32 kStride = 3;
+    constexpr uint32 kOwned = PageStreaming::kPageOwnedSamples;
+    constexpr uint32 kIntoPage = 3u * kOwned / 4u;
+    std::vector<Mathematics::Vector3> points;
+    for (uint32 pageZ = 1; pageZ + 2u < layout.PagesPerSide && points.size() + 1u < places; pageZ += kStride)
+        for (uint32 pageX = 1; pageX + 2u < layout.PagesPerSide && points.size() + 1u < places; pageX += kStride)
+            points.push_back(PageStreaming::EqualAngleSampleDirection(farFace, pageX * kOwned + kIntoPage,
+                                                                       pageZ * kOwned + kIntoPage, faceSamples) *
+                             surface);
+    ASSERT_EQ(points.size() + 1u, places) << "the face holds too few places";
+    // And one at a cube edge of the camera's face, four pages and more from the camera's window.
+    const uint8 cameraFace =
+        PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(0.0, 1.0, 0.0), faceSamples).Face;
+    const Mathematics::Vector3 edge = LargestWindowAtACubeEdge(layout, cameraFace, faceSamples) * surface;
+
+    // The windows share no page, each place of the grid holds four and the edge's more than four.
+    std::vector<PageAddress> window;
+    AppendPlanetWindowPages(layout, edge, window);
+    ASSERT_GT(window.size(), 4u) << "no window at the cube edge holds more than four pages";
+    std::size_t summed = window.size();
+    std::vector<PageAddress> all = window;
+    window.clear();
+    AppendPlanetWindowPages(layout, camera, window);
+    summed += window.size();
+    AppendPlanetWindowPages(layout, camera, all);
+    for (const Mathematics::Vector3& point : points)
+    {
+        window.clear();
+        AppendPlanetWindowPages(layout, point, window);
+        ASSERT_EQ(window.size(), 4u);
+        summed += window.size();
+        AppendPlanetWindowPages(layout, point, all);
+    }
+    ASSERT_EQ(all.size(), summed) << "two windows share a page";
+    std::ranges::sort(points, {}, [&camera](const Mathematics::Vector3& point) { return (point - camera).LengthSquared(); });
+    ASSERT_LT((edge - camera).LengthSquared(), (points.front() - camera).LengthSquared())
+        << "the place at the cube edge is not the nearest the camera";
+
+    const auto farthest = std::prev(points.end());
+    ECS::World world;
+    for (auto point = points.begin(); point != points.end(); ++point)
+    {
+        if (point == farthest)
+            AddCharacter(world, *point);
+        else
+            AddDynamicBody(world, Mathematics::WorldPosition::FromVector3(*point));
+    }
+    AddDynamicBody(world, Mathematics::WorldPosition::FromVector3(edge));
+
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    SetGroundPointsOf(world, pages);
+    pages.RequestPlanet(request, {&camera, 1}, MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f));
+    PlanetCpuView view;
+    ASSERT_TRUE(pages.FindPlanetCpuView(kPlanet, view));
+    EXPECT_TRUE(HoldsPage(view.BodyPages, PlanetPageUnder(layout, edge))) << "the body at the cube edge has no window";
+    // The edge is the nearest place, so the grid's first `served` - 1 places nearest the camera are served.
+    for (auto point = points.begin(); point != points.end(); ++point)
+    {
+        const bool expectServed = static_cast<uint32>(point - points.begin()) + 1u < served;
+        EXPECT_EQ(HoldsPage(view.BodyPages, PlanetPageUnder(layout, *point)), expectServed)
+            << (point == farthest ? "the character farthest from the camera" : "a body") << " at (" << point->x << ", "
+            << point->y << ", " << point->z << ") " << (expectServed ? "has no window" : "has a window") << ", of "
+            << places << " places with " << served << " served";
+    }
+}
+
 } // namespace
+
+// A planet serves as many separate places as a flat terrain, 62 on desktop and 31 on Steam Deck, when
+// one of them is at a cube edge: a window there holds up to six pages and is charged four.
+TEST(CpuHeightPages, APlanetServesTheOldBoundOfSeparatePlacesWithOneAtACubeEdge)
+{
+    ExpectAPlanetServesTheNearestSeparatePlaces(kDesktopHeightPages, 62u, 62u);
+    ExpectAPlanetServesTheNearestSeparatePlaces(kSteamDeckHeightPages, 31u, 31u);
+}
+
+// Every window costs the share four pages, no fewer and no more: with a share of 12 pages, the window
+// at a cube edge and two flat windows fill it, and a fourth place has no window.
+TEST(CpuHeightPages, EveryPointWindowCostsTheShareFourPages)
+{
+    constexpr uint64 kFortyEightPages = 48ull * PageStreaming::kPageSampleCount * sizeof(float32);
+    HeightPageProfile profile = kDesktopHeightPages;
+    profile.CpuBytes = kFortyEightPages;
+    ExpectAPlanetServesTheNearestSeparatePlaces(profile, 4u, 3u);
+}
+
+namespace
+{
+
+// Level-0 samples 1/16 m apart: a planet page is 8 m wide, and its window reaches at most 12 m from its point.
+constexpr float32 kFinePlanetTexel = 1.0f / 16.0f;
+constexpr float32 kPlanetGround = static_cast<float32>(kArmPlanetRadius) + 1.0f;
+
+// The CPU window pages of planet `request` with one camera over its -Y pole and a dynamic body at each of
+// `points`, after one frame.
+std::vector<PageAddress> PlanetBodyPagesWithPoints(const PlanetPagedRequest& request,
+                                                   std::span<const Mathematics::WorldPosition> points)
+{
+    TerrainPages pages(nullptr, kDesktopHeightPages, DesktopSurfacePageProfile());
+    ECS::World world;
+    for (const Mathematics::WorldPosition& point : points)
+        AddDynamicBody(world, point);
+    const Mathematics::Vector3 camera{0.0f, -kPlanetGround - 4.0f, 0.0f};
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    SetGroundPointsOf(world, pages);
+    pages.RequestPlanet(request, {&camera, 1}, MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f));
+    PlanetCpuView view;
+    if (!pages.FindPlanetCpuView(request.Planet, view))
+        return {};
+    return {view.BodyPages.begin(), view.BodyPages.end()};
+}
+
+// A planet-local point near the +Y pole of a planet of `layout`, whose coordinate along the face's X axis
+// is not a 32-bit value, where the window's reach along X from the point and from its 32-bit value end on
+// two sides of a page edge.
+struct ReachAcrossAPageEdge
+{
+    Mathematics::WorldPosition Exact;
+    Mathematics::Vector3 Rounded;
+    PageAddress PastEdge;
+};
+
+constexpr float64 kReachPointAlongZ = 2.0;
+
+// World axis `axis` (0 = X, 1 = Y, 2 = Z) as a unit vector.
+Mathematics::Vector3F64 UnitAxis(uint8 axis)
+{
+    Mathematics::Vector3 unit;
+    unit[axis] = 1.0f;
+    return Mathematics::Vector3F64(unit);
+}
+
+// The planet-local point on the ground near the +Y pole, `along` meters on the X axis of `face` (the +Y
+// face) and 2 m on its Z axis.
+Mathematics::Vector3F64 PointNearThePole(uint8 face, float64 along)
+{
+    const Mathematics::CubeFaceAxes& axes = Mathematics::kCubeFaceAxes[face];
+    return UnitAxis(1u) * static_cast<float64>(kPlanetGround) + UnitAxis(axes.XAxis) * along +
+           UnitAxis(axes.ZAxis) * kReachPointAlongZ;
+}
+
+// The face X, in level-0 samples, where the window of PointNearThePole(face, along) reaches along X.
+float64 WindowReachX(const PlanetChartLayout& layout, uint8 face, float64 along)
+{
+    return PageStreaming::EqualAngleFacePointOf(PointNearThePole(face, along), layout.FaceSamples).X +
+           0.5 * PageStreaming::kPageOwnedSamples;
+}
+
+bool FindAReachThatRoundingMovesAcrossAPageEdge(const PlanetChartLayout& layout, ReachAcrossAPageEdge& out)
+{
+    constexpr float64 kOwned = PageStreaming::kPageOwnedSamples;
+    // Away from the edge by more than the window's round trip through a sample direction.
+    constexpr float64 kClearOfEdge = 1e-6;
+    const uint8 face =
+        PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(0.0, 1.0, 0.0), layout.FaceSamples).Face;
+    const PageStreaming::PageFacePoint pole =
+        PageStreaming::EqualAngleFacePointOf(PointNearThePole(face, 0.0), layout.FaceSamples);
+    for (float64 pagesOut = 2.0; pagesOut < 12.0; pagesOut += 1.0)
+    {
+        const float64 edge = (std::floor(pole.X / kOwned) + pagesOut) * kOwned;
+        // Where the reach meets the edge: the face X is monotonic along the face's X axis near the pole.
+        float64 low = -100.0;
+        float64 high = 100.0;
+        const bool rising = WindowReachX(layout, face, high) > WindowReachX(layout, face, low);
+        for (int32 step = 0; step < 100; ++step)
+        {
+            const float64 middle = 0.5 * (low + high);
+            if ((WindowReachX(layout, face, middle) < edge) == rising)
+                low = middle;
+            else
+                high = middle;
+        }
+        const float64 crossing = 0.5 * (low + high);
+        const float32 rounded = static_cast<float32>(crossing);
+        const float64 halfStep = 0.5 * (std::nextafter(rounded, std::numeric_limits<float32>::max()) - rounded);
+        // Past the crossing, halfway to where the value stops rounding to `rounded`.
+        const float64 exact = rounded < crossing ? 0.5 * (crossing + (rounded + halfStep))
+                                                 : 0.5 * (crossing + (rounded - halfStep));
+        const float64 exactReach = WindowReachX(layout, face, exact);
+        const float64 roundedReach = WindowReachX(layout, face, rounded);
+        if (static_cast<float32>(exact) != rounded || std::abs(exactReach - edge) < kClearOfEdge ||
+            std::abs(roundedReach - edge) < kClearOfEdge || (exactReach > edge) == (roundedReach > edge))
+            continue;
+        out.Exact = Mathematics::WorldPosition{} + PointNearThePole(face, exact);
+        out.Rounded = static_cast<Mathematics::Vector3>(PointNearThePole(face, rounded));
+        out.PastEdge = PageAddress{face, 0, static_cast<uint32>(edge / kOwned), static_cast<uint32>(pole.Z / kOwned)};
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// The ground points of a planet 1e9 m out, whose center is 25 m from its 32-bit value, get the windows of their
+// offsets from the exact center. The first point is a 32-bit value and the second is 25 m from its 32-bit
+// value: a 32-bit center misreads the first by 25 m, a 32-bit point the second.
+TEST(CpuHeightPages, APlanetFarFromTheOriginGivesEachGroundPointTheWindowOfItsOffsetFromTheExactCenter)
+{
+    const uint32 faceSamples = PlanetFaceSamples(kArmPlanetRadius, kFinePlanetTexel);
+    const PlanetChartLayout layout = ComputePlanetChartLayout(kArmPlanetRadius, faceSamples);
+    PlanetPagedRequest request = ArmPlanetRequest(ECS::EntityHandle::FromBits(7u), faceSamples, nullptr);
+    constexpr float64 kFar = 1.0e9;
+    request.Center = Mathematics::WorldPosition{kFar + 25.0, 0.0, 0.0};
+    const std::array<Mathematics::WorldPosition, 2> points = {Mathematics::WorldPosition{kFar + 64.0, kPlanetGround, 0.0},
+                                                              Mathematics::WorldPosition{kFar + 89.0, kPlanetGround, 0.0}};
+    const std::vector<PageAddress> bodyPages = PlanetBodyPagesWithPoints(request, points);
+    ASSERT_FALSE(bodyPages.empty());
+    for (const Mathematics::WorldPosition& point : points)
+    {
+        const Mathematics::Vector3F64 offset = point.ExactOffsetFrom(request.Center);
+        EXPECT_TRUE(HoldsPage(bodyPages, PlanetPageUnder(layout, point - request.Center)))
+            << "the ground point " << offset.X << " m from the center along X has no window";
+    }
+}
+
+// A planet 1e9 m out builds its windows again when its exact center moves and keeps its 32-bit value: a ground
+// point 39 m from the first center and 84 m from the second gets the window of its new offset, which the
+// window of the old one does not reach.
+TEST(CpuHeightPages, APlanetBuildsItsWindowsAgainWhenItsExactCenterMovesWithinOne32BitValue)
+{
+    const uint32 faceSamples = PlanetFaceSamples(kArmPlanetRadius, kFinePlanetTexel);
+    const PlanetChartLayout layout = ComputePlanetChartLayout(kArmPlanetRadius, faceSamples);
+    PlanetPagedRequest request = ArmPlanetRequest(ECS::EntityHandle::FromBits(7u), faceSamples, nullptr);
+    constexpr float64 kFar = 1.0e9;
+    constexpr float64 kFirstCenterX = kFar + 25.0;
+    constexpr float64 kSecondCenterX = kFar - 20.0;
+    ASSERT_EQ(static_cast<float32>(kFirstCenterX), static_cast<float32>(kSecondCenterX));
+    const Mathematics::WorldPosition point{kFar + 64.0, kPlanetGround, 0.0};
+    TerrainPages pages(nullptr, kDesktopHeightPages, DesktopSurfacePageProfile());
+    ECS::World world;
+    AddDynamicBody(world, point);
+    const Mathematics::Vector3 camera{0.0f, -kPlanetGround - 4.0f, 0.0f};
+    const PageLevelView levels = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    SetGroundPointsOf(world, pages);
+    request.Center = Mathematics::WorldPosition{kFirstCenterX, 0.0, 0.0};
+    pages.RequestPlanet(request, {&camera, 1}, levels);
+    pages.Update(2, 1.0f / 60.0f, false, 2);
+    SetGroundPointsOf(world, pages);
+    request.Center = Mathematics::WorldPosition{kSecondCenterX, 0.0, 0.0};
+    pages.RequestPlanet(request, {}, levels);
+    PlanetCpuView view;
+    ASSERT_TRUE(pages.FindPlanetCpuView(request.Planet, view));
+    EXPECT_TRUE(HoldsPage(view.BodyPages, PlanetPageUnder(layout, point - request.Center)))
+        << "the ground point has the window of its offset from the old center, not from the moved one";
+}
+
+// A ground point of a planet at the world origin gets the window of its 32-bit value. The point's exact reach
+// crosses a page edge that the reach of its 32-bit value does not: the window holds the page past that edge
+// only when the window of the 32-bit value does.
+TEST(CpuHeightPages, APlanetAtTheOriginGivesAGroundPointTheWindowOfIts32BitValue)
+{
+    const uint32 faceSamples = PlanetFaceSamples(kArmPlanetRadius, kFinePlanetTexel);
+    const PlanetChartLayout layout = ComputePlanetChartLayout(kArmPlanetRadius, faceSamples);
+    ReachAcrossAPageEdge found;
+    ASSERT_TRUE(FindAReachThatRoundingMovesAcrossAPageEdge(layout, found))
+        << "no point near the pole has a reach that its rounding moves across a page edge";
+    std::vector<PageAddress> roundedWindow;
+    AppendPlanetWindowPages(layout, found.Rounded, roundedWindow);
+    const std::vector<PageAddress> bodyPages =
+        PlanetBodyPagesWithPoints(ArmPlanetRequest(ECS::EntityHandle::FromBits(7u), faceSamples, nullptr), {&found.Exact, 1});
+    ASSERT_FALSE(bodyPages.empty());
+    EXPECT_EQ(HoldsPage(bodyPages, found.PastEdge), HoldsPage(roundedWindow, found.PastEdge))
+        << "the window of the point (" << found.Exact.X << ", " << found.Exact.Y << ", " << found.Exact.Z
+        << ") is not the window of its 32-bit value at page (" << found.PastEdge.X << ", " << found.PastEdge.Z << ")";
+}
 
 // A planet's query reads the pages it is drawn from by direction: on each face, across a chart edge and
 // at a cube corner it equals the drawn page (its bytes with the layer applied, ApplyToPage) within the
@@ -1352,7 +2722,7 @@ TEST(SurfaceHeightSphere, APlanetQueryEqualsTheDrawnPagesOnEveryFaceAtAChartEdge
         const uint32 faceSamples = PlanetFaceSamples(kArmPlanetRadius, 2.0f);
         const PlanetChartLayout layout = ComputePlanetChartLayout(kArmPlanetRadius, faceSamples);
         const uint8 poleFace =
-            PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3(0.0f, 1.0f, 0.0f), faceSamples).Face;
+            PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(0.0, 1.0, 0.0), faceSamples).Face;
         // The first chart edge on the +Y face: a page seam between two charts.
         const uint32 chartEdge = (1u << layout.Shift) * PageStreaming::kPageOwnedSamples;
         ASSERT_LT(chartEdge + 1u, faceSamples);
@@ -1375,7 +2745,8 @@ TEST(SurfaceHeightSphere, APlanetQueryEqualsTheDrawnPagesOnEveryFaceAtAChartEdge
         std::vector<PageStreaming::PageSampleRect> lifted(PageStreaming::kPageStoreMaxFaces);
         for (const std::size_t index : {kChartEdgePoint, kCornerPoint})
         {
-            const PageStreaming::PageFacePoint point = PageStreaming::EqualAngleFacePointOf(points[index], faceSamples);
+            const PageStreaming::PageFacePoint point =
+                PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(points[index]), faceSamples);
             const uint32 x = static_cast<uint32>(point.X);
             const uint32 z = static_cast<uint32>(point.Z);
             const PageStreaming::PageSampleRect rect{x > 4u ? x - 4u : 0u, z > 4u ? z - 4u : 0u,
@@ -1385,13 +2756,13 @@ TEST(SurfaceHeightSphere, APlanetQueryEqualsTheDrawnPagesOnEveryFaceAtAChartEdge
                                std::vector<float32>(std::size_t{rect.Width()} * rect.Height(), kArmLayerLift));
             lifted[point.Face] = rect;
         }
-        const PlanetPagedRequest request = ArmPlanetRequest(static_cast<uint32>(entity.id), faceSamples, layer);
+        const PlanetPagedRequest request = ArmPlanetRequest(entity, faceSamples, layer);
         ASSERT_TRUE(StreamUntilFinest(world, request, points)) << "the windows' level-0 pages never reached the CPU";
         TerrainPages& pages = TerrainService::Get().GetTerrainPages();
 
         // The planet is the terrain under a point on it, and its query is the spherical arm.
         const SurfaceHeightQuery query =
-            ResolveSurfaceHeightQuery(world, points[2] * static_cast<float32>(kArmPlanetRadius));
+            ResolveSurfaceHeightQuery(world, Mathematics::WorldPosition::FromVector3(points[2] * static_cast<float32>(kArmPlanetRadius)));
         ASSERT_TRUE(query.IsSpherical());
         EXPECT_FALSE(query.IsValid()) << "a planar caller sees no footprint";
         std::vector<float32> drawn;
@@ -1399,9 +2770,10 @@ TEST(SurfaceHeightSphere, APlanetQueryEqualsTheDrawnPagesOnEveryFaceAtAChartEdge
         {
             const Mathematics::Vector3& direction = points[index];
             SurfaceHeightSample sample;
-            ASSERT_TRUE(query.SampleHeight(direction * 1234.0f, SurfaceHeightPolicy::RequireFinest, sample)) << index;
+            ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(direction * 1234.0f), SurfaceHeightPolicy::RequireFinest, sample)) << index;
             EXPECT_EQ(sample.Level, 0u);
-            const PageStreaming::PageFacePoint point = PageStreaming::EqualAngleFacePointOf(direction, faceSamples);
+            const PageStreaming::PageFacePoint point =
+                PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(direction), faceSamples);
             const PlanetPageTexel texel = LocatePlanetPageTexel(faceSamples, point, 0u);
             ASSERT_TRUE(pages.PlanetPageHeights(request.Planet, texel.Address, drawn)) << index;
             EXPECT_NEAR(sample.Height, SamplePlanetPageTexel(drawn, texel), 1.0e-3) << "point " << index;
@@ -1415,10 +2787,10 @@ TEST(SurfaceHeightSphere, APlanetQueryEqualsTheDrawnPagesOnEveryFaceAtAChartEdge
         // Far from every window the answer is coarse, and a RequireFinest caller gets none.
         const Mathematics::Vector3 far = Mathematics::Vector3(0.3f, -1.0f, 0.55f).Normalize() * 2000.0f;
         SurfaceHeightSample coarse;
-        ASSERT_TRUE(query.SampleHeight(far, SurfaceHeightPolicy::AcceptCoarse, coarse));
+        ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(far), SurfaceHeightPolicy::AcceptCoarse, coarse));
         EXPECT_EQ(coarse.Detail, SurfaceHeightDetail::Coarse);
         EXPECT_GT(coarse.Level, 0u);
-        EXPECT_FALSE(query.SampleHeight(far, SurfaceHeightPolicy::RequireFinest, coarse));
+        EXPECT_FALSE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(far), SurfaceHeightPolicy::RequireFinest, coarse));
     }
     TerrainService::Shutdown();
 }
@@ -1437,19 +2809,135 @@ TEST(SurfaceHeightSphere, APointFarAboveAPlanetReadsTheDrawnHeightInItsDirection
         const ECS::EntityHandle entity = AddTerrainEntity(world, component, 0.0f, 0.0f, 0.0f);
         const uint32 faceSamples = PlanetFaceSamples(kArmPlanetRadius, 2.0f);
         const Mathematics::Vector3 direction = Mathematics::Vector3(0.05f, 1.0f, 0.03f).Normalize();
-        const PlanetPagedRequest request = ArmPlanetRequest(static_cast<uint32>(entity.id), faceSamples, nullptr);
+        const PlanetPagedRequest request = ArmPlanetRequest(entity, faceSamples, nullptr);
         ASSERT_TRUE(StreamUntilFinest(world, request, {direction}));
 
         const Mathematics::Vector3 far = direction * static_cast<float32>(3.0 * kArmPlanetRadius);
-        const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(world, far);
+        const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(world, Mathematics::WorldPosition::FromVector3(far));
         ASSERT_TRUE(query.IsSpherical()) << "the planet does not cover a point at three times its radius";
         SurfaceHeightSample sample;
-        ASSERT_TRUE(query.SampleHeight(far, SurfaceHeightPolicy::RequireFinest, sample));
+        ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(far), SurfaceHeightPolicy::RequireFinest, sample));
         const PlanetPageTexel texel =
-            LocatePlanetPageTexel(faceSamples, PageStreaming::EqualAngleFacePointOf(direction, faceSamples), 0u);
+            LocatePlanetPageTexel(faceSamples,
+                                  PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(direction), faceSamples), 0u);
         std::vector<float32> drawn;
         ASSERT_TRUE(TerrainService::Get().GetTerrainPages().PlanetPageHeights(request.Planet, texel.Address, drawn));
         EXPECT_NEAR(sample.Height, SamplePlanetPageTexel(drawn, texel), 1.0e-3);
+    }
+    TerrainService::Shutdown();
+}
+
+namespace
+{
+
+constexpr float64 kEarthRadius = 6371000.0;
+
+// The request of an Earth-radius planet `planet` whose generated pages are flat at the reference
+// radius, with `layer` as its modifier layer.
+PlanetPagedRequest FlatEarthRequest(ECS::EntityHandle planet, uint32 faceSamples,
+                                    std::shared_ptr<const PageStreaming::HeightPageLayer> layer)
+{
+    PlanetPagedRequest request;
+    request.Planet = planet;
+    request.GpuPages = false;
+    request.Name = "earth";
+    request.SourceIdentity = 1;
+    request.Shape.ReferenceRadius = kEarthRadius;
+    request.Shape.FaceSamples = faceSamples;
+    PageStreaming::GeneratedPlanetLattice lattice;
+    lattice.ReferenceRadius = kEarthRadius;
+    lattice.FaceSamples = faceSamples;
+    lattice.HeightRow = [](std::span<const Mathematics::Vector3>, float32, std::span<float32> outHeights) {
+        std::fill(outHeights.begin(), outHeights.end(), 0.0f);
+    };
+    lattice.HeightRange = [](const Mathematics::Vector3&, float32, float32) {
+        return PageStreaming::PageHeightRange{0.0f, 0.0f};
+    };
+    request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
+    request.Modifiers = std::move(layer);
+    request.OverlayVersion = 1;
+    return request;
+}
+
+// The finest height `query` reads at `point`; a failed read is a test failure and reads 0.
+float64 FinestHeightAt(const SurfaceHeightQuery& query, const Mathematics::WorldPosition& point)
+{
+    SurfaceHeightSample sample;
+    EXPECT_TRUE(query.SampleHeight(point, SurfaceHeightPolicy::RequireFinest, sample));
+    return static_cast<float64>(sample.Height);
+}
+
+} // namespace
+
+// On an Earth-radius planet whose ground slopes along a face axis, two points 0.1 m apart along the
+// ground read heights that differ by the slope times 0.1 m. Every component of the points is above
+// 2e6 m, where a 32-bit value steps by at least 0.25 m, and both points lie in one such cell.
+TEST(SurfaceHeightSphere, TwoPointsATenthOfAMeterApartOnAnEarthRadiusPlanetReadTheSlopeBetweenThem)
+{
+    if (!TerrainService::TryGet())
+        TerrainService::Initialize();
+    {
+        ECS::World world;
+        Components::Terrain component;
+        component.Domain = Components::TerrainDomain::Spherical;
+        component.PlanetRadius = static_cast<float32>(kEarthRadius);
+        const ECS::EntityHandle entity = AddTerrainEntity(world, component, 0.0f, 0.0f, 0.0f);
+        const uint32 faceSamples = PlanetFaceSamples(kEarthRadius, 2.0f);
+        ASSERT_GT(faceSamples, 0u);
+
+        // Face 0 (+X): its sample X runs along +Y and its sample Z along +Z. The point at 0.8 and 0.75 of
+        // the face has every component of its direction above 0.3.
+        constexpr uint8 kFace = 0;
+        const uint32 last = faceSamples - 1u;
+        const uint32 pointX = static_cast<uint32>(0.8 * last);
+        const uint32 pointZ = static_cast<uint32>(0.75 * last);
+        const Mathematics::Vector3 direction = PageStreaming::EqualAngleSampleDirection(kFace, pointX, pointZ, faceSamples);
+        ASSERT_GT(std::min({direction.x, direction.y, direction.z}), 0.3f);
+
+        // The layer raises the ground by 0.5 m for each sample along the face's X axis around the point.
+        constexpr uint32 kReach = 64u;
+        constexpr float32 kRisePerSample = 0.5f;
+        const PageStreaming::PageSampleRect rect{pointX - kReach, pointZ - kReach, pointX + kReach, pointZ + kReach};
+        std::vector<float32> ramp;
+        for (uint32 z = rect.MinZ; z <= rect.MaxZ; ++z)
+            for (uint32 x = rect.MinX; x <= rect.MaxX; ++x)
+                ramp.push_back(kRisePerSample * (static_cast<float32>(x) - static_cast<float32>(pointX)));
+        auto layer = std::make_shared<PageStreaming::HeightPageLayer>(
+            PageStreaming::kPageStoreMaxFaces, PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples));
+        layer->WriteLevel0(kFace, rect, ramp);
+
+        const PlanetPagedRequest request = FlatEarthRequest(entity, faceSamples, layer);
+        TerrainPages& pages = TerrainService::Get().GetTerrainPages();
+        const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
+        const std::vector<Mathematics::Vector3> cameras = {direction * static_cast<float32>(kEarthRadius + 5.0)};
+        const Mathematics::WorldPosition ground =
+            Mathematics::WorldPosition::FromVector3(direction * static_cast<float32>(kEarthRadius));
+        SurfaceHeightSample sample;
+        bool streamed = false;
+        for (uint64 frame = 1; frame < 2000 && !streamed; ++frame)
+        {
+            SetGroundPointsOf(world, pages);
+            pages.RequestPlanet(request, cameras, view);
+            pages.Update(frame, 1.0f / 60.0f, false, 2);
+            streamed = pages.PlanetSurfaceQuery(request.Planet)
+                           .SampleHeight(ground, SurfaceHeightPolicy::RequireFinest, sample);
+            if (!streamed)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(streamed) << "the level-0 page under the point never reached the CPU";
+        const SurfaceHeightQuery query = pages.PlanetSurfaceQuery(request.Planet);
+
+        // The unit tangent of the ground along +Y, the face's X axis: the ground rises along it.
+        const Mathematics::Vector3F64 up(direction.Normalize());
+        const Mathematics::Vector3F64 tangent =
+            (Mathematics::Vector3F64(0.0, 1.0, 0.0) - up * up.Y).Normalize();
+        // The slope over 100 m, where the 32-bit rounding of a point moves the height by under 1 %.
+        const float64 slope =
+            (FinestHeightAt(query, ground + tangent * 50.0) - FinestHeightAt(query, ground + tangent * -50.0)) / 100.0;
+        ASSERT_GT(slope, 0.1) << "the layer does not slope the ground along the tangent";
+        const float64 step = FinestHeightAt(query, ground + tangent * 0.1) - FinestHeightAt(query, ground);
+        EXPECT_NEAR(step, slope * 0.1, 0.1 * slope * 0.1)
+            << "two points 0.1 m apart along the ground read the height of one 32-bit point";
     }
     TerrainService::Shutdown();
 }
@@ -1472,21 +2960,23 @@ TEST(SurfaceHeightSphere, APlanetWithNoPageOnTheCpuGivesThePickAndTheBrushNoHit)
         CBTTerrainECS::CBTRenderFeature::DomainConfig domain{};
         domain.DomainMode = CBTTerrain::kDomainSpherical;
         domain.PlanetRadius = static_cast<float32>(kArmPlanetRadius);
-        domain.PlanetEntity = static_cast<uint32>(entity.id);
+        domain.PlanetEntity = entity;
         feature.SetActive(true, CBTTerrain::CBTClassifyDesc{}, 8.0f, Components::kNoTerrainSeaLevel, domain, 0u);
 
         const Mathematics::Vector3 direction = Mathematics::Vector3(0.05f, 1.0f, 0.03f).Normalize();
         const Mathematics::Ray3D ray{direction * 2500.0f, direction * -1.0f};
         float32 t = 0.0f;
-        Mathematics::Vector3 position;
+        Mathematics::Vector3F64 position;
         Mathematics::Vector3 normal;
         Scene::DrawnPlanetHeight pick{feature};
-        Scene::SolvePlanetSurfaceHit(ray, domain.PlanetRadius, 1.0e5f, pick, t, position, normal);
+        Scene::SolvePlanetSurfaceHit(Mathematics::Vector3F64(ray.origin), ray.direction, domain.PlanetRadius, 1.0e5f,
+                                     pick, t, position, normal);
         EXPECT_TRUE(pick.Missed) << "the pick hits a planet with no page on the CPU";
 
         Scene::DrawnPlanetHeight brush{feature};
-        float32 brushT = 2500.0f - domain.PlanetRadius;
-        CBTTerrain::RefinePlanetHit(ray.origin, ray.direction, domain.PlanetRadius, brush, brushT);
+        float64 brushT = 2500.0 - domain.PlanetRadius;
+        CBTTerrain::RefinePlanetHit(Mathematics::Vector3F64(ray.origin), Mathematics::Vector3F64(ray.direction),
+                                    domain.PlanetRadius, brush, brushT);
         EXPECT_TRUE(brush.Missed) << "the brush cursor lands on a planet with no page on the CPU";
     }
     TerrainService::Shutdown();
@@ -1509,16 +2999,17 @@ TEST(SurfaceHeightSphere, APickOnAPlanetLandsOnTheDrawnPageWithItsLayer)
         CBTTerrainECS::CBTRenderFeature::DomainConfig domain{};
         domain.DomainMode = CBTTerrain::kDomainSpherical;
         domain.PlanetRadius = static_cast<float32>(kArmPlanetRadius);
-        domain.PlanetEntity = static_cast<uint32>(entity.id);
+        domain.PlanetEntity = entity;
         feature.SetActive(true, CBTTerrain::CBTClassifyDesc{}, 8.0f, Components::kNoTerrainSeaLevel, domain, 0u);
 
         const Mathematics::Vector3 direction = Mathematics::Vector3(0.05f, 1.0f, 0.03f).Normalize();
         const Mathematics::Ray3D ray{direction * 2500.0f, direction * -1.0f};
         float32 t = 0.0f;
-        Mathematics::Vector3 position;
+        Mathematics::Vector3F64 position;
         Mathematics::Vector3 normal;
         const uint32 faceSamples = PlanetFaceSamples(kArmPlanetRadius, 2.0f);
-        const PageStreaming::PageFacePoint point = PageStreaming::EqualAngleFacePointOf(direction, faceSamples);
+        const PageStreaming::PageFacePoint point =
+            PageStreaming::EqualAngleFacePointOf(Mathematics::Vector3F64(direction), faceSamples);
         const uint32 x = static_cast<uint32>(point.X);
         const uint32 z = static_cast<uint32>(point.Z);
         const PageStreaming::PageSampleRect rect{x - 4u, z - 4u, x + 4u, z + 4u};
@@ -1526,14 +3017,15 @@ TEST(SurfaceHeightSphere, APickOnAPlanetLandsOnTheDrawnPageWithItsLayer)
             PageStreaming::kPageStoreMaxFaces, PageStreaming::BuildPageStoreLevels(faceSamples, faceSamples));
         layer->WriteLevel0(point.Face, rect,
                            std::vector<float32>(std::size_t{rect.Width()} * rect.Height(), kArmLayerLift));
-        const PlanetPagedRequest request = ArmPlanetRequest(static_cast<uint32>(entity.id), faceSamples, layer);
+        const PlanetPagedRequest request = ArmPlanetRequest(entity, faceSamples, layer);
         ASSERT_TRUE(StreamUntilFinest(world, request, {direction}));
 
         Scene::DrawnPlanetHeight drawnHeight{feature};
-        ASSERT_TRUE(Scene::SolvePlanetSurfaceHit(ray, domain.PlanetRadius, 1.0e5f, drawnHeight, t, position, normal));
+        ASSERT_TRUE(Scene::SolvePlanetSurfaceHit(Mathematics::Vector3F64(ray.origin), ray.direction, domain.PlanetRadius,
+                                                 1.0e5f, drawnHeight, t, position, normal));
         EXPECT_FALSE(drawnHeight.Missed);
-        const PlanetPageTexel texel = LocatePlanetPageTexel(
-            faceSamples, PageStreaming::EqualAngleFacePointOf(position.Normalize(), faceSamples), 0u);
+        const PlanetPageTexel texel =
+            LocatePlanetPageTexel(faceSamples, PageStreaming::EqualAngleFacePointOf(position.Normalize(), faceSamples), 0u);
         std::vector<float32> drawn;
         ASSERT_TRUE(TerrainService::Get().GetTerrainPages().PlanetPageHeights(request.Planet, texel.Address, drawn));
         const float64 expected = SamplePlanetPageTexel(drawn, texel);
@@ -1556,13 +3048,13 @@ TEST(SurfaceHeightTerrain, ATiledTerrainEndsAtItsAuthoredSizeNotAtItsTileLattice
     ASSERT_TRUE(query.IsValid());
     ASSERT_GE(static_cast<float32>(query.LatticeSamplesX() - 1u) * query.LatticeSpacingX(), 588.0f)
         << "the premise: the tile lattice reaches past x = 300 m";
-    EXPECT_FLOAT_EQ(query.FootprintOriginX(), -288.0f);
+    EXPECT_DOUBLE_EQ(query.FootprintOriginX(), -288.0);
     EXPECT_FLOAT_EQ(query.FootprintSizeX(), 576.0f);
     EXPECT_FLOAT_EQ(query.FootprintSizeZ(), 300.0f);
-    EXPECT_TRUE(query.ContainsXZ(288.0f, 0.0f));
-    EXPECT_TRUE(query.ContainsXZ(0.0f, 150.0f));
-    EXPECT_FALSE(query.ContainsXZ(300.0f, 0.0f));
-    EXPECT_FALSE(query.ContainsXZ(0.0f, 160.0f));
+    EXPECT_TRUE(query.ContainsXZ({288.0, 0.0, 0.0}));
+    EXPECT_TRUE(query.ContainsXZ({0.0, 0.0, 150.0}));
+    EXPECT_FALSE(query.ContainsXZ({300.0, 0.0, 0.0}));
+    EXPECT_FALSE(query.ContainsXZ({0.0, 0.0, 160.0}));
     EXPECT_NE(FindSurfaceHeightTerrain(world, {288.0f, 0.0f, 0.0f}).Terrain, nullptr);
     EXPECT_EQ(FindSurfaceHeightTerrain(world, {300.0f, 0.0f, 0.0f}).Terrain, nullptr);
     EXPECT_FALSE(ResolveSurfaceHeightQuery(world, {300.0f, 0.0f, 0.0f}).IsValid());
@@ -1575,8 +3067,8 @@ TEST(SurfaceHeightTerrain, ATiledTerrainEndsAtItsAuthoredSizeNotAtItsTileLattice
     ASSERT_GE(static_cast<float32>(swappedQuery.LatticeSamplesZ() - 1u) * swappedQuery.LatticeSpacingZ(), 588.0f)
         << "the premise: the tile lattice reaches past z = 300 m";
     EXPECT_FLOAT_EQ(swappedQuery.FootprintSizeZ(), 576.0f);
-    EXPECT_TRUE(swappedQuery.ContainsXZ(0.0f, 288.0f));
-    EXPECT_FALSE(swappedQuery.ContainsXZ(0.0f, 300.0f));
+    EXPECT_TRUE(swappedQuery.ContainsXZ({0.0, 0.0, 288.0}));
+    EXPECT_FALSE(swappedQuery.ContainsXZ({0.0, 0.0, 300.0}));
     TerrainService::Shutdown();
 }
 
@@ -1596,7 +3088,7 @@ TEST(SurfaceHeightTerrain, APlanetsReliefShellHoldsItsBaseReliefInEveryDirection
         const Components::TerrainPlanetRelief relief{50.0f, 6.0f, 4u};
         world.AddComponentImmediate(entity, relief);
 
-        const SurfaceHeightTerrain found = FindSurfaceHeightTerrain(world, Mathematics::Vector3(0.0f, 2100.0f, 0.0f));
+        const SurfaceHeightTerrain found = FindSurfaceHeightTerrain(world, Mathematics::WorldPosition{0.0, 2100.0, 0.0});
         ASSERT_NE(found.Relief, nullptr);
         EXPECT_FLOAT_EQ(found.Relief->Amplitude, 50.0f);
 

@@ -14,7 +14,7 @@ namespace GameEngine.Scripting
     /// <summary>
     /// Two solid bodies started or stopped touching: the entity you subscribed to (self), the entity it touches (other), and the contact point and normal in world space. The normal points from other into self: a body resting on the ground gets +Y.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 48)]
+    [StructLayout(LayoutKind.Explicit, Size = 56)]
     public struct ContactEvent
     {
         /// <summary>
@@ -25,12 +25,12 @@ namespace GameEngine.Scripting
         }
 
         [FieldOffset(0)]
-        public Entity Self = Entity.None;
-        [FieldOffset(4)]
-        public Entity Other = Entity.None;
+        public Entity Self;
         [FieldOffset(8)]
+        public Entity Other;
+        [FieldOffset(16)]
         public WorldPosition Point;
-        [FieldOffset(32)]
+        [FieldOffset(40)]
         public Vector3 Normal = new Vector3(0f, 1f, 0f);
     }
 
@@ -48,7 +48,7 @@ namespace GameEngine.Scripting
         }
 
         [FieldOffset(0)]
-        public Entity Entity = Entity.None;
+        public Entity Entity;
         [FieldOffset(8)]
         public WorldPosition Point;
         [FieldOffset(32)]
@@ -60,7 +60,7 @@ namespace GameEngine.Scripting
     /// <summary>
     /// A body entered or left a trigger: the entity you subscribed to (self), the other entity of the pair, and whether self is the trigger.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 12)]
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
     public struct TriggerEvent
     {
         /// <summary>
@@ -71,10 +71,10 @@ namespace GameEngine.Scripting
         }
 
         [FieldOffset(0)]
-        public Entity Self = Entity.None;
-        [FieldOffset(4)]
-        public Entity Other = Entity.None;
+        public Entity Self;
         [FieldOffset(8)]
+        public Entity Other;
+        [FieldOffset(16)]
         public bool SelfIsTrigger;
     }
 
@@ -95,26 +95,26 @@ namespace GameEngine.Scripting
     {
         public const uint AllLayers = 4294967295u;
 
-        private static readonly BindingTable s_Table = BindingTable.Acquire("Physics", 0xC7BDA1AD6879C3A3UL, 20);
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_AddImpulse = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[0];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, WorldPosition*, int> s_AddImpulseAtPosition = (delegate* unmanaged[Cdecl]<uint, Vector3*, WorldPosition*, int>)s_Table[1];
+        private static readonly BindingTable s_Table = BindingTable.Acquire("Physics", 0x1DAD1E799464748CUL, 20);
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_AddImpulse = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[0];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, WorldPosition*, int> s_AddImpulseAtPosition = (delegate* unmanaged[Cdecl]<ulong, Vector3*, WorldPosition*, int>)s_Table[1];
         private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, Quaternion*, Entity*, int, uint, byte, int*, int> s_BoxOverlap = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, Quaternion*, Entity*, int, uint, byte, int*, int>)s_Table[2];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_GetAngularVelocity = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[3];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_GetDesiredVelocity = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[4];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_GetLinearVelocity = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[5];
-        private static readonly delegate* unmanaged[Cdecl]<uint, byte*, int> s_IsGrounded = (delegate* unmanaged[Cdecl]<uint, byte*, int>)s_Table[6];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetAngularVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[3];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetDesiredVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[4];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetLinearVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[5];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, byte*, int> s_IsGrounded = (delegate* unmanaged[Cdecl]<ulong, byte*, int>)s_Table[6];
         private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, float, uint, byte, byte*, int> s_RayCast = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, float, uint, byte, byte*, int>)s_Table[7];
         private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, int, float, uint, byte, int*, int> s_RayCastAll = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, int, float, uint, byte, int*, int>)s_Table[8];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_SetAngularVelocity = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[9];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_SetDesiredVelocity = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[10];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_SetLinearVelocity = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[11];
-        private static readonly delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int> s_SubscribeContactBegin = (delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int>)s_Table[12];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetAngularVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[9];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetDesiredVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[10];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetLinearVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[11];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeContactBegin = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[12];
         private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeContactBegin = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[13];
-        private static readonly delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int> s_SubscribeContactEnd = (delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int>)s_Table[14];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeContactEnd = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[14];
         private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeContactEnd = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[15];
-        private static readonly delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerEnter = (delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int>)s_Table[16];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerEnter = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[16];
         private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTriggerEnter = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[17];
-        private static readonly delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerExit = (delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int>)s_Table[18];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerExit = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[18];
         private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTriggerExit = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[19];
 
         /// <summary>
@@ -133,7 +133,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Casts a ray and finds the nearest body it hits within maxDistance. False when it hits nothing, and outside play mode. The direction need not be of length 1. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.
+        /// Casts a ray and finds the nearest body it hits within maxDistance. False when it hits nothing, and outside play mode. The direction need not be of length 1. After a miss, hit holds its defaults. The call also returns false, with hit at its defaults, for a NaN or infinite origin or direction, a direction shorter than about 1e-19 or longer than about 1.8e19, and a maxDistance that is zero, negative, NaN or infinite. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static bool RayCast(WorldPosition origin, Vector3 direction, out RayHit hit, float maxDistance = 1000f, uint layerMask = Physics.AllLayers, bool ignoreTriggers = false)
@@ -148,7 +148,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Casts a ray and writes every body it hits within maxDistance into hits, nearest first, each body once at its nearest hit. Returns the number of bodies the ray hits. When that is more than hits holds, the nearest ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks the number only. 0 outside play mode. The direction need not be of length 1. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.
+        /// Casts a ray and writes every body it hits within maxDistance into hits, nearest first, each body once at its nearest hit. Returns the number of bodies the ray hits. When that is more than hits holds, the nearest ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks the number only. 0 outside play mode, and 0 with nothing written for the inputs RayCast refuses. The direction need not be of length 1. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static int RayCastAll(WorldPosition origin, Vector3 direction, Span<RayHit> hits, float maxDistance = 1000f, uint layerMask = Physics.AllLayers, bool ignoreTriggers = false)
@@ -166,10 +166,10 @@ namespace GameEngine.Scripting
         {
             if (handler == null)
                 return;
-            nint token = ScriptSubscriptionRegistry.Add("Physics.ContactBegin", scope.Id, handler);
+            nint token = ScriptSubscriptionRegistry.Add("Physics.ContactBegin", scope, handler);
             ScriptCallbackData callback = new ScriptCallbackData((void*)(delegate* unmanaged[Cdecl]<ContactEvent*, void*, void>)&OnContactBegin, token);
             ulong subscription = 0;
-            int code = s_SubscribeContactBegin(scope.Id, &callback, &subscription);
+            int code = s_SubscribeContactBegin(scope.Bits, &callback, &subscription);
             if (code != 0)
             {
                 ScriptSubscriptionRegistry.Discard(token);
@@ -182,7 +182,7 @@ namespace GameEngine.Scripting
 
         private static void UnsubscribeContactBegin(Entity scope, ContactEventHandler? handler)
         {
-            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.ContactBegin", scope.Id, handler, out nint token, out ulong subscription))
+            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.ContactBegin", scope, handler, out nint token, out ulong subscription))
                 return;
             int code = s_UnsubscribeContactBegin(subscription);
             if (code == BindingErrors.NotInitialized)
@@ -210,10 +210,10 @@ namespace GameEngine.Scripting
         {
             if (handler == null)
                 return;
-            nint token = ScriptSubscriptionRegistry.Add("Physics.ContactEnd", scope.Id, handler);
+            nint token = ScriptSubscriptionRegistry.Add("Physics.ContactEnd", scope, handler);
             ScriptCallbackData callback = new ScriptCallbackData((void*)(delegate* unmanaged[Cdecl]<ContactEvent*, void*, void>)&OnContactEnd, token);
             ulong subscription = 0;
-            int code = s_SubscribeContactEnd(scope.Id, &callback, &subscription);
+            int code = s_SubscribeContactEnd(scope.Bits, &callback, &subscription);
             if (code != 0)
             {
                 ScriptSubscriptionRegistry.Discard(token);
@@ -226,7 +226,7 @@ namespace GameEngine.Scripting
 
         private static void UnsubscribeContactEnd(Entity scope, ContactEventHandler? handler)
         {
-            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.ContactEnd", scope.Id, handler, out nint token, out ulong subscription))
+            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.ContactEnd", scope, handler, out nint token, out ulong subscription))
                 return;
             int code = s_UnsubscribeContactEnd(subscription);
             if (code == BindingErrors.NotInitialized)
@@ -254,10 +254,10 @@ namespace GameEngine.Scripting
         {
             if (handler == null)
                 return;
-            nint token = ScriptSubscriptionRegistry.Add("Physics.TriggerEnter", scope.Id, handler);
+            nint token = ScriptSubscriptionRegistry.Add("Physics.TriggerEnter", scope, handler);
             ScriptCallbackData callback = new ScriptCallbackData((void*)(delegate* unmanaged[Cdecl]<TriggerEvent*, void*, void>)&OnTriggerEnter, token);
             ulong subscription = 0;
-            int code = s_SubscribeTriggerEnter(scope.Id, &callback, &subscription);
+            int code = s_SubscribeTriggerEnter(scope.Bits, &callback, &subscription);
             if (code != 0)
             {
                 ScriptSubscriptionRegistry.Discard(token);
@@ -270,7 +270,7 @@ namespace GameEngine.Scripting
 
         private static void UnsubscribeTriggerEnter(Entity scope, TriggerEventHandler? handler)
         {
-            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.TriggerEnter", scope.Id, handler, out nint token, out ulong subscription))
+            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.TriggerEnter", scope, handler, out nint token, out ulong subscription))
                 return;
             int code = s_UnsubscribeTriggerEnter(subscription);
             if (code == BindingErrors.NotInitialized)
@@ -298,10 +298,10 @@ namespace GameEngine.Scripting
         {
             if (handler == null)
                 return;
-            nint token = ScriptSubscriptionRegistry.Add("Physics.TriggerExit", scope.Id, handler);
+            nint token = ScriptSubscriptionRegistry.Add("Physics.TriggerExit", scope, handler);
             ScriptCallbackData callback = new ScriptCallbackData((void*)(delegate* unmanaged[Cdecl]<TriggerEvent*, void*, void>)&OnTriggerExit, token);
             ulong subscription = 0;
-            int code = s_SubscribeTriggerExit(scope.Id, &callback, &subscription);
+            int code = s_SubscribeTriggerExit(scope.Bits, &callback, &subscription);
             if (code != 0)
             {
                 ScriptSubscriptionRegistry.Discard(token);
@@ -314,7 +314,7 @@ namespace GameEngine.Scripting
 
         private static void UnsubscribeTriggerExit(Entity scope, TriggerEventHandler? handler)
         {
-            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.TriggerExit", scope.Id, handler, out nint token, out ulong subscription))
+            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Physics.TriggerExit", scope, handler, out nint token, out ulong subscription))
                 return;
             int code = s_UnsubscribeTriggerExit(subscription);
             if (code == BindingErrors.NotInitialized)
@@ -361,7 +361,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void AddImpulse(Vector3 impulse)
             {
-                int code = s_AddImpulse(m_Entity.Id, &impulse);
+                int code = s_AddImpulse(m_Entity.Bits, &impulse);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.AddImpulse");
             }
@@ -372,7 +372,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void AddImpulseAtPosition(Vector3 impulse, WorldPosition position)
             {
-                int code = s_AddImpulseAtPosition(m_Entity.Id, &impulse, &position);
+                int code = s_AddImpulseAtPosition(m_Entity.Bits, &impulse, &position);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.AddImpulseAtPosition");
             }
@@ -384,7 +384,7 @@ namespace GameEngine.Scripting
             public Vector3 GetAngularVelocity()
             {
                 Vector3 result = default;
-                int code = s_GetAngularVelocity(m_Entity.Id, &result);
+                int code = s_GetAngularVelocity(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.GetAngularVelocity");
                 return result;
@@ -397,7 +397,7 @@ namespace GameEngine.Scripting
             public Vector3 GetDesiredVelocity()
             {
                 Vector3 result = default;
-                int code = s_GetDesiredVelocity(m_Entity.Id, &result);
+                int code = s_GetDesiredVelocity(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.GetDesiredVelocity");
                 return result;
@@ -410,7 +410,7 @@ namespace GameEngine.Scripting
             public Vector3 GetLinearVelocity()
             {
                 Vector3 result = default;
-                int code = s_GetLinearVelocity(m_Entity.Id, &result);
+                int code = s_GetLinearVelocity(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.GetLinearVelocity");
                 return result;
@@ -423,7 +423,7 @@ namespace GameEngine.Scripting
             public bool IsGrounded()
             {
                 byte result = default;
-                int code = s_IsGrounded(m_Entity.Id, &result);
+                int code = s_IsGrounded(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.IsGrounded");
                 return result != 0;
@@ -435,7 +435,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void SetAngularVelocity(Vector3 velocity)
             {
-                int code = s_SetAngularVelocity(m_Entity.Id, &velocity);
+                int code = s_SetAngularVelocity(m_Entity.Bits, &velocity);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.SetAngularVelocity");
             }
@@ -446,7 +446,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void SetDesiredVelocity(Vector3 velocity)
             {
-                int code = s_SetDesiredVelocity(m_Entity.Id, &velocity);
+                int code = s_SetDesiredVelocity(m_Entity.Bits, &velocity);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.SetDesiredVelocity");
             }
@@ -457,7 +457,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void SetLinearVelocity(Vector3 velocity)
             {
-                int code = s_SetLinearVelocity(m_Entity.Id, &velocity);
+                int code = s_SetLinearVelocity(m_Entity.Bits, &velocity);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.SetLinearVelocity");
             }
@@ -503,15 +503,18 @@ namespace GameEngine.Scripting
             }
         }
     }
-}
 
-namespace GameEngine
-{
-    public readonly partial struct Entity
+    /// <summary>
+    /// The Physics script API of an entity: `entity.Physics`.
+    /// </summary>
+    public static class PhysicsEntityExtensions
     {
-        /// <summary>
-        /// The Physics script API of this entity.
-        /// </summary>
-        public global::GameEngine.Scripting.Physics.View Physics => new global::GameEngine.Scripting.Physics.View(this);
+        extension(Entity entity)
+        {
+            /// <summary>
+            /// The Physics script API of this entity.
+            /// </summary>
+            public global::GameEngine.Scripting.Physics.View Physics => new global::GameEngine.Scripting.Physics.View(entity);
+        }
     }
 }

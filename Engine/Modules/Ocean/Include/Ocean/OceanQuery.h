@@ -1,6 +1,8 @@
 #pragma once
 
-#include "Ocean/OceanWaveSample.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Ocean/OceanTypes.h"
 
 namespace GameEngine::Ocean
 {
@@ -8,7 +10,7 @@ namespace GameEngine::Ocean
 enum class OceanQuerySource : uint32
 {
     None = 0,
-    // Legacy source value retained for callers that still use SampleOceanSurfaceAnalytic().
+    // The analytic Gerstner waves: the Gerstner wave mode, and the FFT mode before the first FFT readback.
     AnalyticGerstner = 1,
     BakedHeightField = 2,
     BakedFFTCPU = 3,
@@ -23,11 +25,14 @@ struct OceanSurfaceSample
     bool Valid = false;
     OceanQuerySource Source = OceanQuerySource::None;
 
-    Mathematics::Vector3 PositionWS{0.0f, 0.0f, 0.0f};
+    // The surface point: X and Z are the origin of the query point's sector plus the 32-bit surface point
+    // relative to it, Y is the height in world meters.
+    Mathematics::WorldPosition PositionWS{};
     Mathematics::Vector3 NormalWS{0.0f, 1.0f, 0.0f};
     Mathematics::Vector3 DisplacementWS{0.0f, 0.0f, 0.0f};
-    // Surface point velocity returned by provider-backed queries. Legacy direct
-    // samples leave this at zero when no temporal history is available.
+    // Velocity of the water surface at the fixed query point. Provider-backed queries:
+    // meters per world second; a readback (GPU query, baked height field) has no horizontal
+    // part. Direct samples: zero, or meters per ocean second from a baked FFT asset.
     Mathematics::Vector3 VelocityWS{0.0f, 0.0f, 0.0f};
 
     float32 Height = 0.0f;
@@ -48,12 +53,6 @@ struct OceanSurfaceSample
     float32 ShorelineFoamFactor = 0.0f;
 };
 
-struct OceanSurfaceQueryPoint
-{
-    float32 X = 0.0f;
-    float32 Z = 0.0f;
-};
-
 struct OceanCurrentSample
 {
     bool Valid = false;
@@ -68,52 +67,14 @@ struct OceanCurrentSample
     uint32 TextureFlowMapCount = 0;
 };
 
-inline OceanSurfaceSample MakeOceanSurfaceSample(const OceanParamsGPU& params, float32 x, float32 z,
-                                                 float32 height, float32 nx, float32 ny, float32 nz,
-                                                 OceanQuerySource source)
-{
-    OceanSurfaceSample sample;
-    sample.Valid = true;
-    sample.Source = source;
-    sample.PositionWS[0] = x;
-    sample.PositionWS[1] = height;
-    sample.PositionWS[2] = z;
-    sample.NormalWS[0] = nx;
-    sample.NormalWS[1] = ny;
-    sample.NormalWS[2] = nz;
-    sample.DisplacementWS[1] = height - params.SeaLevel;
-    sample.Height = height;
-    sample.SeaLevel = params.SeaLevel;
-    return sample;
-}
+/// The analytic surface at the X and Z of `point`. The waves are evaluated at the point relative to its
+/// sector, in 32 bits, with the sector's phases added last: exact at any distance from the origin, and
+/// within 512 m of it the bits of a 32-bit world point.
+OceanSurfaceSample SampleOceanSurfaceAnalytic(const OceanParamsGPU& params, const Mathematics::WorldPosition& point,
+                                              float32 normalEpsilon = 0.5f);
 
-inline OceanSurfaceSample SampleOceanSurfaceAnalytic(const OceanParamsGPU& params, float32 x, float32 z,
-                                                     float32 normalEpsilon = 0.5f)
-{
-    float32 height = params.SeaLevel;
-    float32 nx = 0.0f;
-    float32 ny = 1.0f;
-    float32 nz = 0.0f;
-    SampleOceanHeightAndNormal(params, x, z, height, nx, ny, nz, normalEpsilon);
-    OceanSurfaceSample sample =
-        MakeOceanSurfaceSample(params, x, z, height, nx, ny, nz,
-                               OceanQuerySource::AnalyticGerstner);
-    SampleOceanHorizontalDisplacement(params, x, z,
-                                      sample.DisplacementWS[0], sample.DisplacementWS[2]);
-    sample.PositionWS[0] = x + sample.DisplacementWS[0];
-    sample.PositionWS[2] = z + sample.DisplacementWS[2];
-    return sample;
-}
-
-inline void SampleOceanSurfaceAnalyticBatch(const OceanParamsGPU& params,
-                                            const OceanSurfaceQueryPoint* points,
-                                            uint32 count, OceanSurfaceSample* outSamples,
-                                            float32 normalEpsilon = 0.5f)
-{
-    if (!points || !outSamples)
-        return;
-    for (uint32 i = 0; i < count; ++i)
-        outSamples[i] = SampleOceanSurfaceAnalytic(params, points[i].X, points[i].Z, normalEpsilon);
-}
+/// SampleOceanSurfaceAnalytic for each of `count` points.
+void SampleOceanSurfaceAnalyticBatch(const OceanParamsGPU& params, const Mathematics::WorldPosition* points,
+                                     uint32 count, OceanSurfaceSample* outSamples, float32 normalEpsilon = 0.5f);
 
 } // namespace GameEngine::Ocean

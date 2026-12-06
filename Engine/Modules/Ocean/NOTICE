@@ -11,9 +11,10 @@ smooth LOD-transition logic in the ocean surface mesh are adapted from Crest's
 OceanBuilder and OceanVertHelpers under the MIT License. Foam2.png and
 WaveNormals.png from the same pinned source are included as crest_foam.png and
 crest_wave_normals.png in Apps/Editor/Assets/Examples/Materials/Ocean. The foam
-relief, bubble parallax, and two-phase flow sampling in ocean_surface.glsl are
-adapted from Crest's OceanFoam.hlsl and OceanNormalMapping.hlsl under MIT. A
-copy of the license accompanies the example textures.
+relief, bubble parallax, and two-phase flow sampling in the water shading
+(Engine/Modules/Rendering/Shaders/Water/water_shading.glsl, which the ocean
+surface calls) are adapted from Crest's OceanFoam.hlsl and OceanNormalMapping.hlsl
+under MIT. A copy of the license accompanies the example textures.
 
 The temporal hard/soft shadow fields and continuous spline ribbon input model
 follow Crest's LodDataMgrShadow and spline-input concepts. Their render-graph,
@@ -59,10 +60,10 @@ Three effects follow the approach of Wicked Engine's water effects:
 
 - the god-ray shafts of the underwater composite (ocean_underwater.frag);
 - the waterline distortion of the underwater composite (ocean_underwater.frag);
-- the intersection foam at the waterline of the ocean surface
-  (ocean_surface.glsl).
+- the intersection foam at the waterline of the water shading
+  (Engine/Modules/Rendering/Shaders/Water/water_shading.glsl).
 
-Both shader files are in Engine/Modules/Rendering/Shaders/Ocean.
+The underwater composite is in Engine/Modules/Rendering/Shaders/Ocean.
 
 Reference:
 

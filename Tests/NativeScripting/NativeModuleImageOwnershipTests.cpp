@@ -56,7 +56,7 @@
 
 namespace GameEngine
 {
-// The handler table is protected. Friended by UIElement (see UIElement.h) so a
+// The handler table is private. Friended by UIElement (see UIElement.h) so a
 // test can read what the public API deliberately hides. Each test binary defines
 // its own; they never coexist in one image.
 struct UIEventHandlerAccess
@@ -631,13 +631,16 @@ TEST_F(ModuleImageOwnership, LoadAbortRevokesHandlersFromTheRefusedImage)
                       ("GeAbortRevoke_" + std::to_string(::GetCurrentProcessId()));
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
-    std::filesystem::create_directories(root / ".Cache" / "NativeScripts" / "build", ec);
+    const auto buildDir = GameEngine::NativeScripting::NativeModuleCacheDir(
+                              root / ".Cache", GameEngine::NativeScripting::EngineBuildConfiguration()) /
+                          "build";
+    std::filesystem::create_directories(buildDir, ec);
     const auto dll = root / "RefusedModule.dll";
     std::filesystem::copy_file(ProbeModulePath(), dll,
                                std::filesystem::copy_options::overwrite_existing, ec);
     ASSERT_FALSE(ec) << ec.message();
     ASSERT_TRUE(GameEngine::NativeScripting::WriteBuildCacheRecord(
-        root / ".Cache" / "NativeScripts" / "build",
+        buildDir,
         // Stamped with THIS engine's identity so the dev-cache gate passes it through:
         // the subject here is the load-abort seam, which only runs once the image is
         // mapped and the ABI-export handshake then refuses it.

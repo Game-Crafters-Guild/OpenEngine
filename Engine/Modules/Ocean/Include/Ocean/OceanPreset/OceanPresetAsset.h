@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AssetCore/DataAsset.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "Types/Types.h"
 #include "Types/StringId.h"
@@ -44,7 +45,8 @@ public:
     const OceanPresetValue* Find(std::string_view fieldPath) const;
 
     bool SaveJson(const std::filesystem::path& path, std::string* error = nullptr) const;
-    bool LoadJson(const std::filesystem::path& path, std::string* error = nullptr);
+    // Reads the values from the text of a .oceanpreset file; false with the reason when it is not valid.
+    bool ParseJson(std::string_view text, std::string* error = nullptr);
 
     // Apply every value under `prefix` (for example "Renderer" or "Surface")
     // through the registered component reflection table. A field named by one of
@@ -90,5 +92,24 @@ private:
     std::shared_ptr<const OceanPresetAsset> m_Base;
     std::unordered_map<std::string, OceanPresetValue> m_Overrides;
 };
+
+} // namespace GameEngine::Ocean
+
+template <>
+struct GameEngine::DataAssetFormat<GameEngine::Ocean::OceanPresetAsset>
+{
+    static constexpr AssetType kType = AssetType::OceanPreset;
+    static constexpr const char* kNoun = "Ocean preset";
+    static bool Parse(std::span<const uint8> bytes, Ocean::OceanPresetAsset& preset, std::string& error)
+    {
+        return preset.ParseJson(DataAssetText(bytes), &error);
+    }
+};
+
+namespace GameEngine::Ocean
+{
+
+/// An ocean preset asset (<name>.oceanpreset). The asset manager parses it in its load and reload.
+using OceanPreset = DataAsset<OceanPresetAsset>;
 
 } // namespace GameEngine::Ocean

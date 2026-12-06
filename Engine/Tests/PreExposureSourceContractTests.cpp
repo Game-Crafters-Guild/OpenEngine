@@ -58,7 +58,7 @@ TEST(PreExposureSourceContract, EveryWriterStoresItsRadianceAtThePreExposure)
     const std::vector<const char*> writers = {
         "Engine/Modules/Rendering/Shaders/Adapters/adapter_forward.glsl",
         "Engine/Modules/Rendering/Shaders/Includes/ibl.glsl",
-        "Engine/Modules/Rendering/Shaders/Ocean/ocean_surface.glsl",
+        "Engine/Modules/Rendering/Shaders/Water/water_shading.glsl",
         "Engine/Modules/Rendering/Shaders/sky_render.frag",
         "Engine/Modules/Rendering/Shaders/sky_stars_billboard.frag",
         "Engine/Modules/Rendering/Shaders/clear_color_backdrop.frag",
@@ -230,29 +230,14 @@ TEST(PreExposureSourceContract, SceneColourGrabsAreScaledByThePreExposureOnce)
         << "glass transmission reads its grab back to absolute";
     EXPECT_TRUE(ContainsTokens(ibl, "textureLod(ge_sceneColor, uvE, 0.0).rgb / GE_PreExposure()"))
         << "the transmission's edge sample reads its grab back to absolute";
+    const std::string water = ReadSource("Engine/Modules/Rendering/Shaders/Water/water_shading.glsl");
+    EXPECT_TRUE(ContainsTokens(water, "vec3 sceneColour = WaterSampleRefraction(grabUV, sceneRaw) / GE_PreExposure();"))
+        << "water refraction reads its grab back to absolute";
     const std::string ocean = ReadSource("Engine/Modules/Rendering/Shaders/Ocean/ocean_surface.glsl");
-    EXPECT_TRUE(ContainsTokens(ocean, ": texture(uOceanSceneColor, grabUV).rgb) / GE_PreExposure();"))
-        << "ocean refraction reads its grab back to absolute";
+    EXPECT_EQ(ocean.find("GE_PreExposure"), std::string::npos)
+        << "the ocean's refraction hook returns its grab as stored: the shading divides by P once";
     const std::string adapter = ReadSource("Engine/Modules/Rendering/Shaders/Adapters/adapter_forward.glsl");
     EXPECT_TRUE(ContainsTokens(
         adapter, "oColor = vec4(texelFetch(ge_sceneColor, ivec2(gl_FragCoord.xy), 0).rgb, alpha); return;"))
         << "an occluded glass fragment passes the grab through, bypassing the multiply by P";
-}
-
-// The night tint reads the scene, not the exposure (Includes/night_tint.glsl): under Auto exposure its
-// gate takes the meter's reading (before the clamps and the curve) and its dark field takes the pixel's
-// stored luminance with the pre-exposure divided out. The helpers are probed on the device
-// (NightTintTests); this pins the tonemap's arguments to them.
-TEST(PreExposureSourceContract, TheTonemapGivesTheTintTheMetersReadingAndTheScenesLuminance)
-{
-    const std::string tonemap = ReadSource("Engine/Modules/Rendering/Shaders/tonemap.frag");
-    EXPECT_TRUE(ContainsTokens(tonemap, "float meteredNits = pc.useAutoExposure != 0 ? GE_MeteredNits() : -1.0;"))
-        << "under Auto exposure the gate must read the meter's reading";
-    EXPECT_TRUE(ContainsTokens(tonemap,
-                               "float adaptationNits = GE_NightTintAdaptationNits(meteredNits, exposure * GE_PreExposure());"))
-        << "the gate's fallback is the luminance the applied exposure maps to mid-grey";
-    EXPECT_TRUE(ContainsTokens(tonemap, "float sceneNits = GE_NightTintSceneNits(dot(storedColor, kY), GE_PreExposure());"))
-        << "the dark field reads the stored luminance with the pre-exposure divided out";
-    EXPECT_TRUE(ContainsTokens(tonemap, "lin = ApplyNightTint(lin, adaptationNits, uv, stored);"))
-        << "the tint takes the stored colour, not the exposed one";
 }

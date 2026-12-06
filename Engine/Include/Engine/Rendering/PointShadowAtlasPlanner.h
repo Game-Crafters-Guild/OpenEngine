@@ -33,11 +33,17 @@
 // unit-testable without a device (design §4.5 / A4).
 
 #include "Engine/Rendering/ShadowCasterChanges.h"
+#include "Mathematics/WorldPosition.h"
+#include "Types/FlatMap.h"
 
 #include <array>
 #include <cstdint>
 #include <span>
-#include <unordered_map>
+
+namespace GameEngine::Rendering
+{
+struct GPUInstance;
+}
 
 namespace GameEngine
 {
@@ -92,7 +98,8 @@ enum class PointShadowDirtyCause : uint8_t
     SlotReTenant,   // a different light now owns this slot
     LodSelectionChanged, // a LOD selection knob moved — see PointShadowLodKey
     CasterMoved,    // a changed caster's bounds intersected this light's influence
-                    // sphere (or the change was unattributed) — see L1b keying below
+                    // sphere, a deforming caster it holds swayed, or the change
+                    // was unattributed — see L1b keying below
     TierChanged,    // committed resolution tier changed
     ContentChanged, // light moved / range changed / camera face-visibility changed
     BudgetDeferred, // dirty but over the refresh budget this frame — retried next
@@ -188,30 +195,54 @@ struct PointShadowAtlasUV
 };
 PointShadowAtlasUV PointShadowTileToAtlasUV(float faceU, float faceV, uint32_t tileResolution);
 
+// A point light's range sphere, at its exact world position, never camera-relative.
+// A caster outside it cannot change the light's shadow map. The tests against it
+// run relative to the light's own sector.
+struct PointShadowInfluence
+{
+    Mathematics::WorldPosition Center{};
+    float Range = 0.0f;
+};
+
+/// The L1a content signature of a point light: FNV-1a over the raw bits of its sector, its fp32
+/// offset in that sector, its range, the 6-bit camera face mask and the view's layer mask.
+/// It reads no camera-relative value, so a light that does not move keeps its key.
+uint64_t HashPointShadowContent(const Mathematics::WorldPosition& position, float range, uint8_t faceMask,
+                                uint32_t renderLayerMask);
+
+// A shadowed point light as the deforming caster test reads it.
+struct PointShadowLightReach
+{
+    uint32_t Slot = 0; // < kMaxPointShadowSlots
+    PointShadowInfluence Influence{};
+};
+
+/// The slots of `lights` that a deforming caster reaches: a caster's sphere, widened as the culling
+/// widens it (DeformedCullRadius), meets the light's range sphere. `deformingCasters` holds indices
+/// into `instances`; `lights` holds at most one light per slot, so at most kMaxPointShadowSlots.
+uint32_t FindSlotsReachedByDeformingCasters(std::span<const uint32_t> deformingCasters,
+                                            std::span<const Rendering::GPUInstance> instances,
+                                            std::span<const float> deformationMargins,
+                                            std::span<const PointShadowLightReach> lights);
+
 class PointShadowAtlasPlanner
 {
   public:
     // One shadow-casting point light offered to the planner this frame.
     struct Candidate
     {
-        uint32_t SortId = 0;            // stable per-light id (ExtractedLight::SortId): hysteresis key
+        uint64_t SortId = 0;            // stable per-light id (ExtractedLight::SortId): hysteresis key
         uint32_t ClusterIndex = 0;      // packed clusterable index == the receiver shader's light index
         float CoverageRadiusPx = 0.0f;  // screen radius of the light's range sphere: tier + importance driver
         uint32_t ExplicitTier = 0;      // Light.ShadowResolutionTier as uint; 0 = Inherit (coverage-driven)
         uint32_t InheritResolution = 0; // node punctual resolution, used when the tier resolves to Inherit
         // L1a content signature: a stable hash of everything PER-LIGHT that makes
         // the cached depth stale, EXCEPT the committed tier, the caster epoch and
-        // the LOD key (which the planner folds in). The caller mixes the light's
-        // WORLD position + range + the 6-bit camera face mask — never a
-        // camera-relative value, or every camera move would defeat the cache.
+        // the LOD key (which the planner folds in): HashPointShadowContent.
         uint64_t ContentHash = 0;
-        // L1b caster-proximity keying: the light's WORLD-space influence sphere
-        // {x, y, z, range}. A caster change dirties this light only when the
-        // changed caster's bounds intersect this sphere — an occluder must sit
-        // between the light and a lit receiver, both within `range`, so a caster
-        // farther than range can never alter this light's shadow map. Same
-        // world-space discipline as ContentHash (never camera-relative).
-        float InfluenceSphere[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        // L1b: a caster change dirties this light only when the changed caster's
+        // sphere meets this one.
+        PointShadowInfluence Influence{};
     };
 
     // Per-frame L1a caching inputs. Bundled so the tier/slot Plan signature stays
@@ -229,12 +260,28 @@ class PointShadowAtlasPlanner
         // overflow) is treated as affecting every light. Span storage must outlive
         // the Plan() call; it is not retained.
         std::span<const ShadowCasterChangeSphere> ChangedCasters{};
-        // True => the epoch advance cannot be attributed to specific casters
-        // (structural / full-lane change, vertex-mod caster animation, sphere-list
-        // overflow): every candidate light is treated as affected — exactly the
-        // pre-L1b world-scoped behavior. Default true so callers that never
-        // attribute keep today's semantics.
+        // True: the advance names no casters (a structural or full-lane change, or
+        // a sphere list overflow), and every candidate light is affected. The
+        // default is true for a caller that does not attribute changes.
         bool Unattributed = true;
+        // True => material vertex motion (vegetation sway) is part of the latest
+        // advance. It affects a light whose slot holds a deforming caster (see
+        // RecordDeformingCasterReach), and a light with no rendered slot record.
+        bool VertexDeformation = false;
+        // The view's deforming caster set (WorldDrawBuilder::GetDeformingCasterSetHash)
+        // and the margin revision (MaterialSystem::MaterialDeformationMarginRevision).
+        // A change of either makes every slot hold a deforming caster until its next record.
+        uint64_t DeformingCasterSet = 0;
+        uint64_t DeformationMarginRevision = 0;
+        // Takes one world's caster changes: the version and, when every change
+        // is bounded, the spheres.
+        void TakeCasterChanges(const ShadowCasterChangeSet& changes)
+        {
+            CasterEpoch = changes.Version;
+            ChangedCasters = changes.Spheres;
+            Unattributed = changes.Unbounded;
+            VertexDeformation = changes.VertexDeformation;
+        }
         // LOD selection knobs in force for this view's point-face slices. A
         // change re-renders every slot in the view: the knobs are global, so
         // every retained slot's levels are equally stale.
@@ -244,7 +291,7 @@ class PointShadowAtlasPlanner
     // One committed atlas slot. Slot index == its position in PlanResult::Slots.
     struct SlotAssignment
     {
-        uint32_t SortId = 0;
+        uint64_t SortId = 0;
         uint32_t ClusterIndex = 0;
         uint32_t Tier = 0;           // committed tier (1=Low, 2=Medium, 3=High)
         uint32_t TileResolution = 0; // ResolvePointShadowTileResolution(Tier, inheritRes)
@@ -290,8 +337,13 @@ class PointShadowAtlasPlanner
     // be sampled as garbage while the key still matches.
     void InvalidateRenderCache();
 
+    /// Records which slots that rendered in the last Plan a deforming caster reaches
+    /// (bit `slot` of `reachedSlots`). Until a record clears it, a rendered slot
+    /// refreshes on every sway.
+    void RecordDeformingCasterReach(uint32_t reachedSlots);
+
     // Committed tier for a light (test/introspection). 0 if the light is unknown.
-    uint32_t CommittedTier(uint32_t sortId) const;
+    uint32_t CommittedTier(uint64_t sortId) const;
 
   private:
     struct LightState
@@ -324,12 +376,16 @@ class PointShadowAtlasPlanner
     // Reset()s the planner).
     struct SlotRenderState
     {
-        uint32_t SortId = 0;      // tenant whose content is cached in this slot's layers
+        uint64_t SortId = 0;      // tenant whose content is cached in this slot's layers
         uint64_t ContentHash = 0; // Candidate::ContentHash at last render
         uint32_t Tier = 0;        // committed tier at last render
         uint64_t CasterEpoch = 0; // the tenant's RELEVANT caster epoch at last render (L1b)
         PointShadowLodKey Lod{};  // LOD selection knobs at last render
         bool Rendered = false;    // false => never rendered => always dirty
+        // True when a deforming caster reached the light at the last record, or when
+        // no record exists. A render, a new deforming caster set or a new margin
+        // revision sets it to true; every other change to the reach posts a caster change.
+        bool HoldsDeformingCaster = true;
     };
 
     // Coverage → tier with per-current-tier hysteresis thresholds; `frozen`
@@ -337,13 +393,25 @@ class PointShadowAtlasPlanner
     // directly from coverage.
     static uint32_t DesiredTier(float coverageRadiusPx, uint32_t currentTier, bool frozen);
 
-    std::unordered_map<uint32_t, LightState> m_States;                 // by SortId
+    // True unless the light's slot holds a render of this light that no
+    // deforming caster reaches.
+    bool SlotHoldsDeformingCaster(const LightState& light, uint64_t sortId) const;
+
+    // The state of a light Step A kept or added. It asserts the light is there.
+    LightState& StateOf(uint64_t sortId);
+
+    FlatMap<uint64_t, LightState> m_States;                            // by SortId
     std::array<SlotRenderState, kMaxPointShadowSlots> m_SlotRenderStates{}; // by slot index
     // L1b: the caster epoch this planner last processed. ChangedCasters is applied
     // only across an exactly-one-step advance from here; any other transition
     // globalizes (the list cannot explain epochs this planner never saw).
     uint64_t m_LastCasterEpoch = 0;
     bool m_CasterEpochSeen = false;
+    // Bit `slot` set when the slot rendered in the last Plan.
+    uint32_t m_RenderedSlots = 0;
+    // CacheInputs::DeformingCasterSet and DeformationMarginRevision of the last Plan.
+    uint64_t m_DeformingCasterSet = 0;
+    uint64_t m_DeformationMarginRevision = 0;
 };
 
 } // namespace Engine::Renderer

@@ -16,6 +16,7 @@
 #include "Mathematics/Vector4.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
+#include "Scene/SceneValue.h"
 #include "Types/FormatNumber.h"
 #include "Types/StringUtils.h"
 
@@ -117,8 +118,7 @@ void DescribeTransformValue(const ECS::World& prefabWorld, ECS::EntityHandle pre
         return;
     if (EqualsIgnoreCase(key, "position"))
     {
-        const Vector3 position = transform->GetPosition() - Mathematics::WorldPosition{};
-        row.PrefabValue = FormatAxes(std::array{position.x, position.y, position.z});
+        row.PrefabValue = Scene::FormatWorldPosition(transform->GetPosition());
     }
     else if (EqualsIgnoreCase(key, "rotation"))
     {
@@ -183,8 +183,12 @@ void DescribeReflectedValue(const ECS::World& prefabWorld, const ECS::FieldInfo&
                 row.PrefabValue = AssetNameOf(GUID(data));
             break;
         case ECS::FieldTypeId::EntityHandle:
-            if (std::uint32_t id = 0; ReadAt(bytes, offset, id))
-                row.PrefabValue = id == 0 ? std::string("None") : EntityDisplayName(prefabWorld, ECS::EntityHandle(id));
+            if (ECS::EntityHandle entity; ReadAt(bytes, offset, entity))
+                row.PrefabValue = entity.IsValid() ? EntityDisplayName(prefabWorld, entity) : std::string("None");
+            break;
+        case ECS::FieldTypeId::WorldPosition:
+            if (Mathematics::WorldPosition value; ReadAt(bytes, offset, value))
+                row.PrefabValue = Scene::FormatWorldPosition(value);
             break;
         default:
             break;

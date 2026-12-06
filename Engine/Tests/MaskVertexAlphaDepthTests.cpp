@@ -14,7 +14,8 @@
 // vertex alpha, the other one that ignores vertex colour, whose depth draw must
 // leave the cut-out area covered as its colour pass does. The rule test pins
 // which depth draws read the colour stream, so the cost stays on the draws whose
-// coverage needs it.
+// coverage needs it. The range test draws two meshes of one pool group under one
+// material through the same path and counts the prepass's draws of their range.
 
 #include <gtest/gtest.h>
 
@@ -23,6 +24,7 @@
 #include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/MeshPoolGroupPlan.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Engine/Rendering/WorldDrawTypes.h"
@@ -293,12 +295,9 @@ void DrawTheCardOverTheFloor(IDevice* device, const MaterialDocument& cardDocume
         rs.ScheduleWorldBucketerDispatches(frame);
         const RenderGraph::RGPass prepass = rs.AddWorldDepthPrepassForView(frame, viewId, depth, 0.0f);
         ASSERT_TRUE(prepass.IsValid());
-        // The prepass narrows the view's world-pass keywords to the instanced
-        // fetch at execution. No world pass is declared, so the depth read
-        // back is the prepass's alone and no other draw binds the colour
-        // stream it must bind itself; the keywords a world pass records are
-        // recorded here the same way.
-        rs.Views().PerView(viewId).WorldPassKeywords = MaterialKeyword::Instanced;
+        // No world pass is declared, so the depth read back is the prepass's alone and no other draw binds the
+        // colour stream it must bind itself. The view records no world-pass keywords this frame: the heads
+        // still fetch their instances through the instanced path.
         frame.MarkOutput(depth);
 
         const auto ticket = RequestTextureReadbackRG(device, frame, depth, "MaskVertexAlpha.DepthReadback");
@@ -327,7 +326,296 @@ void DrawTheCardOverTheFloor(IDevice* device, const MaterialDocument& cardDocume
     std::filesystem::remove_all(cacheRoot, ec);
 }
 
+// One half of the floor. Two halves have one vertex layout, so the mesh pool
+// puts them in one group.
+Mesh MakeFloorHalfMesh(const char* name, float x0, float x1)
+{
+    Mesh mesh{};
+    mesh.Name = name;
+    AppendRectangle(mesh, x0, -1.0f, x1, 1.0f, kFloorDepth);
+    SetBounds(mesh);
+    return mesh;
+}
+
+// The number of oldest entries the mesh-draw diagnostics ring drops when it is
+// full (RenderServicesDetail.cpp). One frame of these scenes adds fewer.
+constexpr size_t kDiagnosticsRingDrop = 128u;
+
+// The depth draws issued for `viewId` among the ring entries added after the
+// ring held `ringBefore` entries.
+size_t DepthDrawsIssuedSince(const RenderServices& rs, size_t ringBefore, ViewId viewId)
+{
+    const std::vector<RenderServices::MeshDrawDiagnostic> ring = rs.GetRecentMeshDrawDiagnostics();
+    const size_t first = ring.size() >= ringBefore ? ringBefore : ringBefore - kDiagnosticsRingDrop;
+    return static_cast<size_t>(std::count_if(ring.begin() + static_cast<std::ptrdiff_t>(first), ring.end(),
+                                             [&](const RenderServices::MeshDrawDiagnostic& d)
+                                             {
+                                                 return d.pass == "depth" && d.reason == "issued" &&
+                                                        d.viewId == static_cast<uint32_t>(viewId);
+                                             }));
+}
+
+// The indirect-count tally of the frame that drew the halves, and of the frame after it, which records no pass.
+struct HalvesIndirectSlots
+{
+    IndirectSlotStats::Frame drawnFrame;
+    IndirectSlotStats::Frame emptyFrame;
+    uint32_t                                viewId = 0;
+};
+
+// Draws the two floor halves under one opaque material through the world path's
+// depth prepass until both reach the depth target. `issuedDepthDraws` gets the
+// depth draws that frame issued for the view.
+void DrawTwoFloorHalvesUnderOneMaterial(IDevice* device, size_t& issuedDepthDraws, HalvesIndirectSlots& slots)
+{
+    const std::filesystem::path shaderDir = TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::exists(shaderDir)) << "staged shader tree not found: " << shaderDir.string();
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device));
+    ASSERT_NE(rs.GetGPUScene(), nullptr);
+    rs.GetDrawStreamBuilder()->IndirectSlots().StartCounting();
+
+    const std::filesystem::path cacheRoot =
+        std::filesystem::temp_directory_path() / ("ge_mask_vertex_alpha_" + GUID::Generate().ToString());
+    MaterialBuildContext context{};
+    context.AdapterShaderDir = shaderDir;
+    context.CacheRoot = cacheRoot / "Shaders";
+    context.IncludeDirs = {shaderDir};
+    rs.Materials().SetMaterialBuildContext(context);
+
+    Material* floor = rs.Materials().RegisterMaterialFromDocument(
+        GUID::Generate(), StandardDocument("OpaqueFloor", MaterialAlphaMode::Opaque));
+    ASSERT_NE(floor, nullptr);
+    const Mesh leftMesh = MakeFloorHalfMesh("FloorLeft", -1.0f, 0.0f);
+    const Mesh rightMesh = MakeFloorHalfMesh("FloorRight", 0.0f, 1.0f);
+    const MeshGPUHandle leftHandle = rs.GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, leftMesh);
+    const MeshGPUHandle rightHandle = rs.GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, rightMesh);
+    const MeshGPUEntry* leftEntry = rs.GetMeshGPURegistry().Find(leftHandle);
+    const MeshGPUEntry* rightEntry = rs.GetMeshGPURegistry().Find(rightHandle);
+    ASSERT_NE(leftEntry, nullptr);
+    ASSERT_NE(rightEntry, nullptr);
+
+    const CameraId cameraId = rs.Views().AllocateCamera("MaskVertexAlpha.HalvesCamera");
+    CameraData camera{};
+    camera.view = Mathematics::Matrix4x4::Identity();
+    camera.proj = Mathematics::Matrix4x4::Identity();
+    camera.viewProj = Mathematics::Matrix4x4::Identity();
+    rs.Views().SetCameraData(cameraId, ::GameEngine::Tests::TestCameraWithEye(camera), {0.1f, 1000.0f});
+    const ViewId viewId = rs.Views().AllocateView("MaskVertexAlpha.HalvesView", cameraId);
+    rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
+    rs.Views().SetViewWorldId(viewId, kWorldId);
+    ViewClearConfig clear{};
+    clear.clearColor = true;
+    clear.clearColorValue.a = 1.0f;
+    clear.clearDepth = true;
+    clear.clearDepthValue = 0.0f;
+    rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
+
+    const uint32_t leftInstance = AddInstance(rs, *leftEntry, *floor, leftMesh);
+    const uint32_t rightInstance = AddInstance(rs, *rightEntry, *floor, rightMesh);
+    std::array<WorldSubmissionRecord, 2> submissions{};
+    submissions[0] = {viewId, leftHandle, floor, leftInstance, RenderLayerMask::Default(), 0u};
+    submissions[1] = {viewId, rightHandle, floor, rightInstance, RenderLayerMask::Default(), 0u};
+
+    FramePools pools(device);
+    RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    bool settled = false;
+    for (int frameIndex = 0; frameIndex < kMaxFrames && !settled; ++frameIndex)
+    {
+        const size_t ringBefore = rs.GetRecentMeshDrawDiagnostics().size();
+        frame.BeginFrame(static_cast<uint64_t>(frameIndex));
+        rs.BeginWorldDrawFrame();
+        rs.GetPerFrameWritePool().BeginFrame(static_cast<uint32_t>(frameIndex));
+        rs.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(submissions));
+        rs.BuildWorldBatchKeys();
+        rs.Materials().FinalizeFrameBuffers();
+        if (rs.GetGPUScene()->IsDirty())
+            rs.GetGPUScene()->FlushGPUBuffers();
+
+        const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(
+            "MaskVertexAlpha.HalvesDepth",
+            TargetDesc(TextureFormat::D32_FLOAT,
+                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource)));
+        rs.ScheduleGpuSkinningAndRetarget(frame);
+        rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+        rs.ScheduleWorldBucketerDispatches(frame);
+        const RenderGraph::RGPass prepass = rs.AddWorldDepthPrepassForView(frame, viewId, depth, 0.0f);
+        ASSERT_TRUE(prepass.IsValid());
+        frame.MarkOutput(depth);
+
+        const auto ticket = RequestTextureReadbackRG(device, frame, depth, "MaskVertexAlpha.HalvesReadback");
+        ASSERT_TRUE(ticket);
+        frame.Execute();
+        OnFrameSubmittedReadbacksRG(frame, frame.SubmissionToken());
+        device->WaitForIdle();
+
+        ViewReadbackResult result{};
+        ASSERT_TRUE(ticket->TryGet(result)) << "the depth readback did not resolve";
+        settled = std::abs(DepthAt(result, kCutOutX, kCentreY) - kFloorDepth) < kDepthTolerance &&
+                  std::abs(DepthAt(result, kKeptX, kCentreY) - kFloorDepth) < kDepthTolerance;
+        if (settled)
+        {
+            issuedDepthDraws = DepthDrawsIssuedSince(rs, ringBefore, viewId);
+            // The next app frame's start ends this one; a frame that records no pass ends empty.
+            rs.BeginWorldDrawFrame();
+            slots.drawnFrame = rs.GetDrawStreamBuilder()->IndirectSlots().Read();
+            slots.viewId     = static_cast<uint32_t>(viewId);
+            rs.BeginWorldDrawFrame();
+            slots.emptyFrame = rs.GetDrawStreamBuilder()->IndirectSlots().Read();
+        }
+    }
+
+    ASSERT_TRUE(settled) << "the two floor halves never both reached the depth target in " << kMaxFrames
+                         << " frames: the scene did not draw, so its draws cannot be counted";
+    rs.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(cacheRoot, ec);
+}
+
 } // namespace
+
+// Two meshes of one vertex layout under one material are two batch keys over one
+// mesh-pool group range. The prepass draws that range once: a second draw of the
+// range draws every instance in it again.
+TEST(MaskVertexAlphaDepth, ThePrepassDrawsARangeThatTwoBatchKeysShareOnce)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    size_t issuedDepthDraws = 0;
+    HalvesIndirectSlots slots;
+    ASSERT_NO_FATAL_FAILURE(DrawTwoFloorHalvesUnderOneMaterial(device.get(), issuedDepthDraws, slots));
+    const size_t expectedDraws = MeshPoolGroupPlan::ConsolidationEnabled() ? 1u : 2u;
+    EXPECT_EQ(issuedDepthDraws, expectedDraws)
+        << "with draw consolidation the two halves share one range, which the prepass must draw once; "
+           "without it each half has its own range";
+    device->Shutdown();
+}
+
+// The prepass that draws the two halves reserves one command slot for each live instance of its
+// batches: two halves, two slots, in one draw or two. The frame's sums are its passes' sums, and
+// a frame that records no pass reads zero.
+TEST(MaskVertexAlphaDepth, ThePrepassReportsTheCommandSlotsItsIndirectDrawsReserve)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    size_t issuedDepthDraws = 0;
+    HalvesIndirectSlots slots;
+    ASSERT_NO_FATAL_FAILURE(DrawTwoFloorHalvesUnderOneMaterial(device.get(), issuedDepthDraws, slots));
+    device->Shutdown();
+
+    const IndirectSlotStats::Frame& drawn = slots.drawnFrame;
+    ASSERT_EQ(drawn.passes.size(), 1u) << "the frame recorded one pass with indirect-count draws: the prepass";
+    const IndirectSlotStats::Pass& prepass = drawn.passes[0];
+    EXPECT_STREQ(prepass.pass, "depth-prepass");
+    EXPECT_EQ(prepass.viewId, slots.viewId);
+    EXPECT_EQ(prepass.cascadeIndex, GPUDrawStreamBuilder::kCascadeIndexNone);
+    EXPECT_EQ(prepass.phase, static_cast<uint8_t>(GPUDrawStreamBuilder::SlicePhase::A));
+    EXPECT_EQ(prepass.draws, static_cast<uint32_t>(issuedDepthDraws));
+    EXPECT_EQ(prepass.reservedSlots, 2u) << "one slot for each of the two live instances";
+    EXPECT_EQ(drawn.draws, prepass.draws);
+    EXPECT_EQ(drawn.reservedSlots, prepass.reservedSlots);
+
+    EXPECT_TRUE(slots.emptyFrame.passes.empty());
+    EXPECT_EQ(slots.emptyFrame.draws, 0u);
+    EXPECT_EQ(slots.emptyFrame.reservedSlots, 0u);
+}
+
+// Each pass with indirect-count draws adds its own row under its name and slice key: a cascade pass
+// under the cascade's name and index. The frame's sums are the rows' sums, and a pass that issued
+// no such draw adds no row.
+TEST(MaskVertexAlphaDepth, EachPassReportsItsOwnCommandSlotsAndTheFrameSumsThem)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        GPUDrawStreamBuilder* builder = rs.GetDrawStreamBuilder();
+        ASSERT_NE(builder, nullptr);
+        constexpr uint32_t kViewId       = 3u;
+        constexpr uint8_t  kCascadeIndex = 2u;
+        constexpr uint8_t  kPhaseA       = static_cast<uint8_t>(GPUDrawStreamBuilder::SlicePhase::A);
+        IndirectSlotStats* stats         = &builder->IndirectSlots();
+        stats->StartCounting();
+        rs.BeginWorldDrawFrame();
+        {
+            IndirectSlotStats::Tally prepass(stats, DepthPassTag(DepthPassType::Prepass), kViewId,
+                                             GPUDrawStreamBuilder::kCascadeIndexNone, kPhaseA);
+            prepass.Add(5u);
+            prepass.Add(7u);
+        }
+        {
+            IndirectSlotStats::Tally cascade(stats, DepthPassTag(DepthPassType::ShadowCascade), kViewId,
+                                             kCascadeIndex, kPhaseA);
+            cascade.Add(11u);
+        }
+        {
+            IndirectSlotStats::Tally idle(stats, "color", kViewId, GPUDrawStreamBuilder::kCascadeIndexNone, kPhaseA);
+        }
+        rs.BeginWorldDrawFrame();
+        const IndirectSlotStats::Frame frame = builder->IndirectSlots().Read();
+
+        ASSERT_EQ(frame.passes.size(), 2u) << "the pass with no indirect-count draw adds no row";
+        const IndirectSlotStats::Pass& prepass = frame.passes[0];
+        EXPECT_STREQ(prepass.pass, "depth-prepass");
+        EXPECT_EQ(prepass.cascadeIndex, GPUDrawStreamBuilder::kCascadeIndexNone);
+        EXPECT_EQ(prepass.draws, 2u);
+        EXPECT_EQ(prepass.reservedSlots, 12u);
+        const IndirectSlotStats::Pass& cascade = frame.passes[1];
+        EXPECT_STREQ(cascade.pass, "depth-cascade");
+        EXPECT_EQ(cascade.viewId, kViewId);
+        EXPECT_EQ(cascade.cascadeIndex, kCascadeIndex);
+        EXPECT_EQ(cascade.draws, 1u);
+        EXPECT_EQ(cascade.reservedSlots, 11u);
+        EXPECT_EQ(frame.draws, 3u);
+        EXPECT_EQ(frame.reservedSlots, 23u);
+
+        // Two frames that record no pass read zero: the second reuses the storage of the frame above.
+        rs.BeginWorldDrawFrame();
+        rs.BeginWorldDrawFrame();
+        EXPECT_EQ(builder->IndirectSlots().Read().reservedSlots, 0u);
+        EXPECT_EQ(builder->IndirectSlots().Read().draws, 0u);
+    }
+    device->Shutdown();
+}
+
+// The tally is off until a reader asks: a pass then adds no row and takes no lock. It starts at the
+// frame end after StartCounting, so every pass of one frame sees the same state.
+TEST(MaskVertexAlphaDepth, TheTallyCountsOnlyAfterAReaderAsks)
+{
+    constexpr uint8_t kPhaseA = static_cast<uint8_t>(GPUDrawStreamBuilder::SlicePhase::A);
+    IndirectSlotStats stats;
+    stats.EndFrame();
+    {
+        IndirectSlotStats::Tally unasked(&stats, "color", 1u, GPUDrawStreamBuilder::kCascadeIndexNone, kPhaseA);
+        unasked.Add(4u);
+    }
+    stats.EndFrame();
+    EXPECT_FALSE(stats.IsCounting());
+    EXPECT_TRUE(stats.Read().passes.empty()) << "no reader asked, so the pass added no row";
+
+    stats.StartCounting();
+    {
+        IndirectSlotStats::Tally beforeFrameEnd(&stats, "color", 1u, GPUDrawStreamBuilder::kCascadeIndexNone, kPhaseA);
+        beforeFrameEnd.Add(4u);
+    }
+    stats.EndFrame();
+    EXPECT_TRUE(stats.IsCounting());
+    EXPECT_TRUE(stats.Read().passes.empty()) << "the tally starts at the frame end after the ask";
+
+    {
+        IndirectSlotStats::Tally counted(&stats, "color", 1u, GPUDrawStreamBuilder::kCascadeIndexNone, kPhaseA);
+        counted.Add(4u);
+    }
+    stats.EndFrame();
+    const IndirectSlotStats::Frame frame = stats.Read();
+    ASSERT_EQ(frame.passes.size(), 1u);
+    EXPECT_EQ(frame.draws, 1u);
+    EXPECT_EQ(frame.reservedSlots, 4u);
+}
 
 // The card's left half is cut away by its vertex alpha, so the prepass depth
 // there must be the floor's: the colour pass discards those fragments, and a

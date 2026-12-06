@@ -1,19 +1,26 @@
 // Tests for PrimitiveGenerator: mesh generation correctness, well-known GUID
 // stability, and MeshGPURegistry registration.
 
-#include <gtest/gtest.h>
-
 #include "Components/Rendering/LocalBounds.h"
 #include "Engine/Rendering/MeshReprovisionSource.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Mathematics/Vector3.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Rendering/Core/Device.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <format>
 #include <functional>
+#include <span>
+#include <type_traits>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
@@ -67,6 +74,14 @@ TEST(PrimitiveGeneratorTest, Cube_HasCorrectTopology)
 
 namespace
 {
+// FNV-1a 64 over a packed vertex span. Vertex holds 12 floats with no padding bytes.
+std::uint64_t HashVertices(std::span<const Vertex> vertices)
+{
+    static_assert(sizeof(Vertex) == 12 * sizeof(float));
+    static_assert(std::is_trivially_copyable_v<Vertex>);
+    return Hashing::Fnv1a64Values(Hashing::kFnv1a64OffsetBasis, vertices);
+}
+
 Vector3 PositionOf(const Vertex& vertex)
 {
     return {vertex.Position[0], vertex.Position[1], vertex.Position[2]};
@@ -171,6 +186,26 @@ TEST(PrimitiveGeneratorTest, GuidFromName_AcceptsSerializedPlaneSpriteUv)
     EXPECT_EQ(PrimitiveGenerator::GuidFromName("plane_sprite"), PrimitiveGenerator::PlaneSpriteUvGuid());
 }
 
+// Particle extraction asks for the sprite plane's GUID in every frame, so a call after the first asks
+// for no memory and gives the same GUID.
+TEST(PrimitiveGeneratorTest, PlaneSpriteUvGuid_ACallAfterTheFirstAsksForNoMemory)
+{
+    const GUID first = PrimitiveGenerator::PlaneSpriteUvGuid();
+    GUID second;
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        second = PrimitiveGenerator::PlaneSpriteUvGuid();
+        requests = scope.Count();
+    }
+    RecordProperty("SecondCallRequests", static_cast<int>(requests));
+    EXPECT_EQ(second, first);
+    EXPECT_EQ(first, GUID::Derive(GUID::Null(), "engine/primitive/plane_sprite_uv"));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u);
+}
+
 TEST(PrimitiveGeneratorTest, SerializedPrimitiveNames_RoundTripThroughGuidLookup)
 {
     const GUID primitives[] = {
@@ -224,6 +259,39 @@ TEST(PrimitiveGeneratorTest, Capsule_HasVertices)
     EXPECT_GT(capsule.Vertices.size(), 0u);
     EXPECT_GT(capsule.Indices.size(), 0u);
     EXPECT_EQ(capsule.Name, "Capsule");
+}
+
+// Vertex bytes stay identical across platforms because GenerateSphere uses Math::SinCos.
+TEST(PrimitiveGeneratorTest, Sphere_VerticesMatchCrossPlatformPin)
+{
+    constexpr std::uint64_t kExpectedSphereHash = 0x17a1d5791bb423beull;
+    const Mesh sphere = PrimitiveGenerator::GenerateSphere();
+    ASSERT_EQ(sphere.Vertices.size(), 2145u);
+    ASSERT_EQ(sphere.Indices.size(), 12288u);
+
+    const std::uint64_t vertexHash = HashVertices(sphere.Vertices);
+    EXPECT_EQ(vertexHash, kExpectedSphereHash) << std::format("generated 0x{:016x}ull", vertexHash);
+}
+
+// The capsule's vertex bytes are the same on every platform, for both hemispheres and the cylinder body.
+TEST(PrimitiveGeneratorTest, Capsule_VerticesMatchCrossPlatformPin)
+{
+    constexpr std::uint64_t kExpectedCapsuleHash = 0xeefea8e62a25033bull;
+    constexpr std::uint64_t kExpectedCylinderBodyHash = 0xcc6782fb84eadfb7ull;
+    constexpr size_t kStride = 33;
+    constexpr size_t kCylinderOffset = 9 * kStride;
+    constexpr size_t kCylinderVertexCount = 2 * kStride;
+
+    const Mesh capsule = PrimitiveGenerator::GenerateCapsule();
+    ASSERT_EQ(capsule.Vertices.size(), 660u);
+    ASSERT_EQ(capsule.Indices.size(), 3648u);
+
+    const std::uint64_t vertexHash = HashVertices(capsule.Vertices);
+    EXPECT_EQ(vertexHash, kExpectedCapsuleHash) << std::format("generated 0x{:016x}ull", vertexHash);
+
+    const std::span<const Vertex> cylinderVertices(capsule.Vertices.data() + kCylinderOffset, kCylinderVertexCount);
+    const std::uint64_t cylinderHash = HashVertices(cylinderVertices);
+    EXPECT_EQ(cylinderHash, kExpectedCylinderBodyHash) << std::format("generated 0x{:016x}ull", cylinderHash);
 }
 
 TEST(PrimitiveGeneratorTest, AllPrimitives_HaveNormals)
@@ -511,24 +579,29 @@ TEST_F(PrimitiveRegistrationTest, LocalBounds_RegistryPathReadsActualMeshBounds)
 
 // ---- Built-in material names (inspector asset-field display) ----
 
-// The default scene's Sphere carries DefaultMaterialGuid() and SphereGuid().
-// Neither is a registry asset, so an inspector asset field's metadata lookup
-// misses both by design and used to fall back to a truncated GUID — the row read
-// "9aae4628-ba39..." with no way to tell what was assigned. These resolvers are
-// what let the field name them instead.
+// Built-in mesh and material GUIDs have no registry row. These names let an asset field show them.
 TEST(PrimitiveGeneratorTest, BuiltInMaterialGuidsResolveToNames)
 {
-    EXPECT_EQ(PrimitiveGenerator::MaterialNameFromGuid(PrimitiveGenerator::DefaultMaterialGuid()),
+    EXPECT_EQ(PrimitiveGenerator::BuiltInAssetName(PrimitiveGenerator::DefaultMaterialGuid()),
               "Default Material");
-    EXPECT_EQ(PrimitiveGenerator::MaterialNameFromGuid(
+    EXPECT_EQ(PrimitiveGenerator::BuiltInAssetName(
                   PrimitiveGenerator::ReflectionProbeTestMaterialGuid()),
               "Reflection Probe Test Material");
 }
 
 TEST(PrimitiveGeneratorTest, UnknownGuidHasNoBuiltInMaterialName)
 {
-    EXPECT_TRUE(PrimitiveGenerator::MaterialNameFromGuid(GUID::Generate()).empty());
-    EXPECT_TRUE(PrimitiveGenerator::MaterialNameFromGuid(GUID::Null()).empty());
+    EXPECT_TRUE(PrimitiveGenerator::BuiltInAssetName(GUID::Generate()).empty());
+    EXPECT_TRUE(PrimitiveGenerator::BuiltInAssetName(GUID::Null()).empty());
+}
+
+// One query names a built-in of either kind: a primitive mesh or a built-in material.
+TEST(PrimitiveGeneratorTest, BuiltInAssetNameNamesMeshesAndMaterials)
+{
+    EXPECT_EQ(PrimitiveGenerator::BuiltInAssetName(PrimitiveGenerator::CubeGuid()), "Cube");
+    EXPECT_EQ(PrimitiveGenerator::BuiltInAssetName(PrimitiveGenerator::DefaultMaterialGuid()), "Default Material");
+    EXPECT_TRUE(PrimitiveGenerator::BuiltInAssetName(GUID::Generate()).empty());
+    EXPECT_TRUE(PrimitiveGenerator::BuiltInAssetName(GUID::Null()).empty());
 }
 
 // Mutation guard: the material lookup must stay OUT of the primitive-mesh table.
@@ -540,8 +613,5 @@ TEST(PrimitiveGeneratorTest, BuiltInMaterialsAreNotPrimitiveMeshes)
     EXPECT_FALSE(PrimitiveGenerator::IsPrimitive(
         PrimitiveGenerator::ReflectionProbeTestMaterialGuid()));
     EXPECT_TRUE(PrimitiveGenerator::NameFromGuid(PrimitiveGenerator::DefaultMaterialGuid()).empty());
-
-    // And a primitive mesh has no built-in MATERIAL name.
-    EXPECT_TRUE(PrimitiveGenerator::MaterialNameFromGuid(PrimitiveGenerator::SphereGuid()).empty());
     EXPECT_TRUE(PrimitiveGenerator::IsPrimitive(PrimitiveGenerator::SphereGuid()));
 }

@@ -1,19 +1,14 @@
 #pragma once
 
+#include "Mathematics/WorldPosition.h"
 #include "UI/UIElement.h"
 
-#include <array>
 #include <cstdint>
 
 namespace GameEngine
 {
 
 class SceneViewController;
-
-namespace Mathematics
-{
-struct Vector3;
-}
 
 class SceneViewMeasureOverlay final : public UIElement
 {
@@ -45,12 +40,12 @@ public:
 
     void BeginMeasure(float viewX,
                       float viewY,
-                      const Mathematics::Vector3& world,
+                      const Mathematics::WorldPosition& world,
                       bool is2D,
                       bool showComponents);
     void UpdateMeasure(float viewX,
                        float viewY,
-                       const Mathematics::Vector3& world,
+                       const Mathematics::WorldPosition& world,
                        bool showComponents);
     void EndMeasure();
     void CancelMeasure();
@@ -64,7 +59,7 @@ private:
     // projection mode, FOV, measure-entity endpoints). Tick re-emits only
     // when it changes — see the comment there.
     uint64_t ComputeEmitKey() const;
-    bool ProjectWorldToView(const std::array<float, 3>& world,
+    bool ProjectWorldToView(const Mathematics::WorldPosition& world,
                             float w,
                             float h,
                             float& outX,
@@ -90,8 +85,8 @@ private:
     float m_StartViewY = 0.0f;
     float m_EndViewX = 0.0f;
     float m_EndViewY = 0.0f;
-    std::array<float, 3> m_StartWorld{0.0f, 0.0f, 0.0f};
-    std::array<float, 3> m_EndWorld{0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition m_StartWorld;
+    Mathematics::WorldPosition m_EndWorld;
 };
 
 } // namespace GameEngine

@@ -80,8 +80,8 @@ private:
 
     const Entry* Find(const ECS::World& world, ECS::EntityHandle recipe) const;
 
-    // Keyed by the packed entity id, so a recycled index with a new version is a new key.
-    FlatMap<uint32, Entry> m_Entries;
+    // Keyed by the handle, so a recycled index with a new version is a new key.
+    FlatMap<ECS::EntityHandle, Entry> m_Entries;
     std::vector<RecipeStatus> m_Failures;
     const ECS::World* m_World = nullptr;
     uint64 m_WorldResetGeneration = 0;

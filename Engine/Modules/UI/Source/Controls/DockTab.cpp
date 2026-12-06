@@ -7,6 +7,7 @@
 #include "Input/KeyCodes.h"
 #include "Platform/SystemMetrics.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Vector2.h"
 
 namespace GameEngine {
 
@@ -174,6 +175,8 @@ void DockTab::OnEvent(UIEvent& e) {
         m_DraggingForDock = false;
         m_ShowingGhost = false;
         m_LastLiveReorderSlot = -1;
+        std::string pressLeafPath;
+        m_PressTabIndex = FindModelTabIndex(pressLeafPath);
         e.Capture(this);
         e.Stop();
     } else if (e.Id == kEventMouseMove) {
@@ -183,9 +186,7 @@ void DockTab::OnEvent(UIEvent& e) {
         m_DragCurrentX = e.X;
         m_DragCurrentY = e.Y;
 
-        const float dx = std::abs(e.X - m_DragStartX);
-        const float dy = std::abs(e.Y - m_DragStartY);
-        const float totalDrag = std::sqrt(dx * dx + dy * dy);
+        const float totalDrag = Mathematics::Vector2(e.X - m_DragStartX, e.Y - m_DragStartY).Length();
 
         if (totalDrag < kDragThreshold) return;
 
@@ -197,7 +198,7 @@ void DockTab::OnEvent(UIEvent& e) {
         if (!dockspace) return;
 
         if (!HasClass("dragging"))
-            const_cast<DockTab*>(this)->AddClass("dragging");
+            AddClass("dragging");
 
         std::string ghostTitle = m_Label ? m_Label->GetText() : GetPanelIdFromSelf();
 
@@ -273,27 +274,23 @@ void DockTab::OnEvent(UIEvent& e) {
             }
         }
         e.Stop();
+    } else if (e.Id == kEventMouseCancel) {
+        // A cancelled drag docks nothing, activates nothing and puts back the tab order from the press.
+        if (!m_Armed) return;
+        EndDragFeedback();
+        RestorePressTabOrder();
+        m_DragTargetOffsetX = 0.0f;
+        m_DraggingForDock = false;
+        e.Stop();
     } else if (e.Id == kEventMouseUp) {
         if (!m_Armed) return;
-        m_Armed = false;
-        m_MagnetSnapped = false;
-        
-        // Remove visual feedback class
-        if (HasClass("dragging")) {
-            const_cast<DockTab*>(this)->RemoveClass("dragging");
-        }
+        EndDragFeedback();
 
         std::string panelId = GetPanelIdFromSelf();
 
         // Find owning tabbar and dockspace/model
         DockspaceElement* dockspace = FindDockspace();
         UIElement* barEl = GetParent();
-        DockTabBar* bar = dynamic_cast<DockTabBar*>(barEl);
-        
-        // Clear any visuals
-        if (bar) { bar->ClearInsertionIndicator(); bar->ClearReorderVisual(); bar->EndLiveDrag(); }
-        if (dockspace) { dockspace->ClearDropPreview(); dockspace->HideDockDragGhost(); }
-        m_ShowingGhost = false;
 
         if (!dockspace) { m_DragTargetOffsetX = 0.0f; m_DraggingForDock = false; e.Stop(); return; }
         auto* model = dockspace->GetModel();
@@ -408,6 +405,53 @@ void DockTab::OnEvent(UIEvent& e) {
         m_DraggingForDock = false;
         e.Stop();
     }
+}
+
+void DockTab::EndDragFeedback()
+{
+    m_Armed = false;
+    m_MagnetSnapped = false;
+    if (HasClass("dragging"))
+        RemoveClass("dragging");
+    if (auto* bar = dynamic_cast<DockTabBar*>(GetParent()))
+    {
+        bar->ClearInsertionIndicator();
+        bar->ClearReorderVisual();
+        bar->EndLiveDrag();
+    }
+    if (DockspaceElement* dockspace = FindDockspace())
+    {
+        dockspace->ClearDropPreview();
+        dockspace->HideDockDragGhost();
+    }
+    m_ShowingGhost = false;
+}
+
+int DockTab::FindModelTabIndex(std::string& outLeafPath) const
+{
+    const DockspaceElement* dockspace = FindDockspace();
+    const DockingManager* model = dockspace ? dockspace->GetModel() : nullptr;
+    const std::string panelId = GetPanelIdFromSelf();
+    const DockNode* leaf = model ? model->FindLeafContaining(panelId, outLeafPath) : nullptr;
+    if (!leaf)
+        return -1;
+    const auto& tabs = leaf->GetTabs();
+    const auto it = std::find(tabs.begin(), tabs.end(), panelId);
+    return it == tabs.end() ? -1 : static_cast<int>(it - tabs.begin());
+}
+
+void DockTab::RestorePressTabOrder()
+{
+    std::string leafPath;
+    const int index = FindModelTabIndex(leafPath);
+    if (m_PressTabIndex < 0 || index < 0 || index == m_PressTabIndex)
+        return;
+    DockspaceElement* dockspace = FindDockspace();
+    // The reorder takes an insertion slot: a move to a later index inserts after the tab there.
+    const int slot = m_PressTabIndex > index ? m_PressTabIndex + 1 : m_PressTabIndex;
+    if (dockspace->GetModel()->ReorderTabInLeafByPath(leafPath, static_cast<size_t>(index), static_cast<size_t>(slot))
+        && !dockspace->RequestTabReorder(leafPath))
+        dockspace->RequestRebuildFromModel();
 }
 
 DockTab::SlotCalcResult DockTab::ComputeInsertionSlot(DockTabBar* bar, float pointerX) const {

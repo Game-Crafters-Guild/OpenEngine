@@ -10,6 +10,7 @@
 #include "Engine/Build/TerrainPageExport.h"
 #include "AssetCore/GUID.h"
 #include "PageStreaming/PageStore/PageStoreReader.h"
+#include "PageStreaming/PageStore/PageStoreWriter.h"
 #include "PageStreaming/TerrainPageContainer.h"
 #include "Types/PathUtils.h"
 
@@ -77,6 +78,13 @@ class TerrainPageExportFolderEnvironment : public ::testing::Environment
 
 const ::testing::Environment* const s_TerrainPageExportFolderEnvironment =
     ::testing::AddGlobalTestEnvironment(new TerrainPageExportFolderEnvironment);
+
+// A file of `bytes` filler bytes at `file`: a stand-in for a store that the export only copies.
+void WriteFillerFile(const std::filesystem::path& file, std::size_t bytes)
+{
+    const std::vector<char> data(bytes, 'p');
+    std::ofstream(file, std::ios::binary).write(data.data(), std::streamsize(data.size()));
+}
 
 TEST_F(TerrainPageExportTests, EachShippedHeightmapShipsOneContainerOfItsCookedPages)
 {
@@ -153,16 +161,12 @@ TEST_F(TerrainPageExportTests, ASceneTerrainShipsItsSurfaceStoresAndNeverTheSamp
     std::filesystem::create_directories(cache);
     const GUID scene = GUID::Generate();
     const std::string stem = scene.ToString() + "-0123456789abcdef-";
-    const auto writeBytes = [](const std::filesystem::path& file, std::size_t bytes) {
-        const std::vector<char> data(bytes, 'p');
-        std::ofstream(file, std::ios::binary).write(data.data(), std::streamsize(data.size()));
-    };
     constexpr std::size_t kSplatBytes = 1000;
     constexpr std::size_t kNormalBytes = 2000;
     constexpr std::size_t kSamplesBytes = 50000;
-    writeBytes(cache / (stem + "splat-00000000000000aa.gepage"), kSplatBytes);
-    writeBytes(cache / (stem + "normal-00000000000000bb.gepage"), kNormalBytes);
-    writeBytes(cache / (stem + "normal-00000000000000bb.samples.gepage"), kSamplesBytes);
+    WriteFillerFile(cache / (stem + "splat-00000000000000aa.gepage"), kSplatBytes);
+    WriteFillerFile(cache / (stem + "normal-00000000000000bb.gepage"), kNormalBytes);
+    WriteFillerFile(cache / (stem + "normal-00000000000000bb.samples.gepage"), kSamplesBytes);
 
     AssetManifest manifest;
     AssetManifestEntry entry;
@@ -181,6 +185,70 @@ TEST_F(TerrainPageExportTests, ASceneTerrainShipsItsSurfaceStoresAndNeverTheSamp
     const uint64 bytes = std::filesystem::file_size(result.Containers.front());
     EXPECT_GE(bytes, kSplatBytes + kNormalBytes);
     EXPECT_LT(bytes, kSplatBytes + kNormalBytes + 256u);
+}
+
+// An export while a bake writes one plane of a terrain packs no container for that terrain, and says why.
+TEST_F(TerrainPageExportTests, AnExportDuringABakePacksNoPartialContainer)
+{
+    const std::filesystem::path cache = s_Root / ".Cache" / "TerrainPages";
+    std::filesystem::create_directories(cache);
+    const GUID scene = GUID::Generate();
+    const std::string stem = scene.ToString() + "-0123456789abcdef-";
+    WriteFillerFile(cache / (stem + "splat-00000000000000aa.gepage"), 1000u);
+    const std::filesystem::path normal = cache / (stem + "normal-00000000000000bb.gepage");
+    WriteFillerFile(normal, 1000u);
+    PageStreaming::PageStoreHeader header;
+    header.Format = PageStreaming::PageFieldFormat::Bc5;
+    header.Filter = PageStreaming::PageFieldFilter::NormalTent;
+    header.SamplesX = 129u;
+    header.SamplesZ = 129u;
+    PageStreaming::PageStoreWriter bake;
+    ASSERT_EQ(bake.OpenForPatch(normal, normal, PageStreaming::MakePageStoreLayout(header)), "");
+
+    AssetManifest manifest;
+    AssetManifestEntry entry;
+    entry.guid = scene;
+    entry.type = AssetType::Scene;
+    manifest.entries.push_back(entry);
+    const std::filesystem::path content = s_Root / "BakingPackage";
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    const TerrainPageExportResult result =
+        ExportTerrainPages(s_Root, content, manifest, assets.GetRegistry(), &EngineCore::GetInstance().GetJobSystem(),
+                           nullptr);
+    EXPECT_TRUE(result.Containers.empty());
+    EXPECT_FALSE(std::filesystem::exists(content / "Assets" / "Cooked" / "Terrain" /
+                                         (scene.ToString() + "-0123456789abcdef.geterrain")));
+    ASSERT_EQ(result.Warnings.size(), 1u);
+    EXPECT_NE(result.Warnings.front().find("normal"), std::string::npos) << result.Warnings.front();
+}
+
+// The temporary file of a writer that is gone is no bake in progress: the export removes it and ships the
+// terrain's stores.
+TEST_F(TerrainPageExportTests, ALeftoverOfAWriterThatNoLongerRunsDoesNotHoldBackTheTerrain)
+{
+    const std::filesystem::path cache = s_Root / ".Cache" / "TerrainPages";
+    std::filesystem::create_directories(cache);
+    const GUID scene = GUID::Generate();
+    const std::string stem = scene.ToString() + "-0123456789abcdef-";
+    WriteFillerFile(cache / (stem + "splat-00000000000000aa.gepage"), 1000u);
+    WriteFillerFile(cache / (stem + "normal-00000000000000bb.gepage"), 1000u);
+    // No process has this id (FileSystemTests uses the same one for a writer that is gone).
+    const std::filesystem::path leftover = cache / (stem + "grass-00000000000000cc.gepage.2147483600-77-0.tmp");
+    WriteFillerFile(leftover, 1000u);
+
+    AssetManifest manifest;
+    AssetManifestEntry entry;
+    entry.guid = scene;
+    entry.type = AssetType::Scene;
+    manifest.entries.push_back(entry);
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    const TerrainPageExportResult result =
+        ExportTerrainPages(s_Root, s_Root / "LeftoverPackage", manifest, assets.GetRegistry(),
+                           &EngineCore::GetInstance().GetJobSystem(), nullptr);
+    EXPECT_TRUE(result.Warnings.empty()) << result.Warnings.front();
+    ASSERT_EQ(result.Containers.size(), 1u);
+    EXPECT_EQ(result.Containers.front().filename().string(), scene.ToString() + "-0123456789abcdef.geterrain");
+    EXPECT_FALSE(std::filesystem::exists(leftover)) << "the leftover of a writer that is gone stays in the cache";
 }
 
 } // namespace

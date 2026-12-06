@@ -1,38 +1,21 @@
 #pragma once
 
-#include "Mathematics/Interpolation.h"
-#include "Types/Types.h"
-
-#include "ECS/Entity.h" // ECS::EntityHandle
-#include "Rendering/Sky/SkySettings.h" // Rendering::SkyBelowHorizonMode
-#include "Rendering/Sky/SolarPath.h" // Rendering::kMarchEquinoxDay
-#include "Rendering/Sky/SkySystemConfig.h" // Rendering::SkySystemConfig
 #include "Components/Rendering/LightPhotometry.h" // kClearNoonSunIlluminanceLux
+#include "Components/Rendering/SkyDayKeys.h" // SkyScalarDayKeys, SkyVec3DayKeys, SampleSky*KeyframeCurve
 #include "Components/Rendering/SkySunDrive.h" // SkySunDrive::DefaultSunIlluminanceCurve
+#include "ECS/Entity.h" // ECS::EntityHandle
 #include "Mathematics/Curve.h" // Math::Curve, Math::CurveKey
+#include "Mathematics/Interpolation.h"
+#include "Rendering/Sky/SkySettings.h" // Rendering::SkyBelowHorizonMode
+#include "Rendering/Sky/SkySystemConfig.h" // Rendering::SkySystemConfig
+#include "Rendering/Sky/SolarPath.h" // Rendering::kMarchEquinoxDay
 #include "Types/ColorUtils.h" // ColorUtils::LinearRec709Luminance
+#include "Types/Types.h"
 
 #include <cmath>
 
 namespace GameEngine {
 namespace Components {
-
-/// Three linear RGB values at midnight (0h), dawn (6h), midday (12h), and sunset (18h).
-// @ge-no-add  data helper, not user-addable in the editor
-struct SkyVec3DayKeys {
-    float32 Midnight[3];
-    float32 Dawn[3];
-    float32 Midday[3];
-    float32 Sunset[3];
-};
-
-// @ge-no-add  data helper, not user-addable in the editor
-struct SkyScalarDayKeys {
-    float32 Midnight;
-    float32 Dawn;
-    float32 Midday;
-    float32 Sunset;
-};
 
 enum class SkyScalarCurveShapeMode : uint8
 {
@@ -284,6 +267,11 @@ struct SkyEnvironment {
     /// 0.0 (here), ReflectionProbe 0.3, Skybox 1.0 -- because each bakes a different
     /// lower hemisphere; they are not copies of one setting.
     float32 IblLowerHemisphereDarkness = 0.0f;
+    /// A flat world only: lights each surface by the sky of its own height over sea level, not the sky
+    /// the cubes baked at the ground under the camera. It shows on relief far above or below that ground
+    /// (high cameras, tall mountains) and costs a little on every lit pixel. Off reads the cubes as they
+    /// baked. A spherical planet always reads the sky of each point's own height and sun angle.
+    bool IblHeightCorrection = false;
 
     /// Three-color ambient gradient TINT (scene-linear RGB) multiplied into the diffuse
     /// IBL irradiance ONLY (specular reflections stay physical). Blended by world-normal.y
@@ -316,10 +304,9 @@ struct SkyEnvironment {
     /// (VolumetricFogRenderer.cpp, ResolveFogAmbient), so it takes the tint's HUE once but not its
     /// magnitude. That wash is a hue blend by design, not a light being multiplied.
     ///
-    /// It tints the SUN only. The moon keeps SkySystemConfig::moonColor on every path — its light,
-    /// its in-scatter and its disc — because the disc is drawn untinted, and a tinted moonlight
-    /// under an untinted moon is an orange dome over a grey disc. So a night key changes nothing
-    /// once the moon owns the sky; author the night through the moon's own colour instead.
+    /// It tints the SUN only. The moon's light and its in-scatter keep SkySystemConfig::moonColor and
+    /// its disc keeps its own color (GE_MOON_TINT). So a night key changes nothing once the moon
+    /// owns the sky: the night's light is the moon's own colour.
     SkyVec3DayKeys SunTintKeys{
         {1.0f, 1.0f, 1.0f},
         {1.0f, 1.0f, 1.0f},

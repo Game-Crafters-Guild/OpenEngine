@@ -6,6 +6,8 @@
 
 #include "VariantRequests.h"
 
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
+
 namespace GameEngine::Tools::MaterialCook
 {
 
@@ -43,7 +45,7 @@ constexpr MaterialKeyword kDepthMask = kDepth | MaterialKeyword::DepthOnlyFragme
 // The ForwardPlus graph runs IBLGen, so materials composed under it carry the
 // IBL keyword; the non-IBL rows above stay for graphs without an environment.
 constexpr MaterialKeyword kForwardColorIbl = kForwardColor | MaterialKeyword::IBL;
-// The web player's Web.rendergraph world pass is kForwardColor (no IBL). A
+// A graph without IBLGen draws its world pass with kForwardColor. A
 // volume that activates SSSR re-keys every opaque material with the MRT
 // keyword; without these rows the cooked-only runtime has nothing to draw.
 constexpr MaterialKeyword kForwardColorSssr =
@@ -66,9 +68,14 @@ constexpr MaterialKeyword kForwardColorIblDdgiSssr = kForwardColorIblSssr | Mate
 constexpr MaterialKeyword kForwardColorIblDdgiGtao = kForwardColorIblGtao | MaterialKeyword::DDGI;
 constexpr MaterialKeyword kForwardColorIblDdgiGtaoSssr = kForwardColorIblGtaoSssr | MaterialKeyword::DDGI;
 // The height fog is evaluated in every surface's own shader, so a view whose height fog is active
-// re-keys its colour pass with the HeightFog keyword, as an AO volume does with GTAO. The shipped
-// templates draw the fog with no other per-view keyword.
+// re-keys its colour pass with the HeightFog keyword, as an AO volume does with GTAO.
 constexpr MaterialKeyword kForwardColorIblFog = kForwardColorIbl | MaterialKeyword::HeightFog;
+// A view with an AO volume and the height fog (the project templates turn the height fog on), with and
+// without contact shadows (ExpandOptionalPassVariants). The renderer's own ComposeWorldPassViewKeywords forms its key.
+constexpr Rendering::WorldPassViewState kAmbientOcclusionAndHeightFogView{.AmbientOcclusion = true,
+                                                                          .HeightFog = true};
+constexpr MaterialKeyword kForwardColorIblGtaoFog =
+    Rendering::ComposeWorldPassViewKeywords(kForwardColorIbl, kAmbientOcclusionAndHeightFogView);
 
 inline const VariantRequest kMeshVariants[] = {
     // The keyword-less base variant material registration prewarms before any
@@ -126,6 +133,10 @@ inline const VariantRequest kMeshVariants[] = {
     {"forward-color-ibl-fog+tangent", kForwardColorIblFog, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-fog+skin", kForwardColorIblFog, VertexAttributeFlags::SkinnedMesh},
     {"forward-color-ibl-fog+skin+tangent", kForwardColorIblFog, VertexAttributeFlags::SkinnedMeshWithTangent},
+    {"forward-color-ibl-gtao-fog", kForwardColorIblGtaoFog, VertexAttributeFlags::StandardMesh},
+    {"forward-color-ibl-gtao-fog+tangent", kForwardColorIblGtaoFog, VertexAttributeFlags::StandardMeshWithTangent},
+    {"forward-color-ibl-gtao-fog+skin", kForwardColorIblGtaoFog, VertexAttributeFlags::SkinnedMesh},
+    {"forward-color-ibl-gtao-fog+skin+tangent", kForwardColorIblGtaoFog, VertexAttributeFlags::SkinnedMeshWithTangent},
 
     {"depth", kDepth, VertexAttributeFlags::StandardMesh},
     {"depth+tangent", kDepth, VertexAttributeFlags::StandardMeshWithTangent},
@@ -136,9 +147,9 @@ inline const VariantRequest kMeshVariants[] = {
 // The variants an alpha-blended mesh material is asked for: the keyword-less base variant its
 // registration prewarms (without it the material never gets a base pipeline, and so never draws),
 // the world pass the web draws it in (IBL; IBL with DDGI; and IBL with DDGI and SSSR's
-// normal-roughness output, which a view lit by a DDGI volume asks for) and depth, across the four
-// vertex buckets material prewarm covers. Narrower than kMeshVariants: the blended stand-in
-// cooks only what the web requests of it.
+// normal-roughness output, which a view lit by a DDGI volume asks for), the fogged world passes (alone,
+// and with an AO volume) and depth, across the four vertex buckets material prewarm covers. Narrower
+// than kMeshVariants.
 inline const VariantRequest kBlendMeshVariants[] = {
     {"base", MaterialKeyword::None, VertexAttributeFlags::StandardMesh},
     {"forward-color-ibl", kForwardColorIbl, VertexAttributeFlags::StandardMesh},
@@ -157,6 +168,10 @@ inline const VariantRequest kBlendMeshVariants[] = {
     {"forward-color-ibl-fog+tangent", kForwardColorIblFog, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-fog+skin", kForwardColorIblFog, VertexAttributeFlags::SkinnedMesh},
     {"forward-color-ibl-fog+skin+tangent", kForwardColorIblFog, VertexAttributeFlags::SkinnedMeshWithTangent},
+    {"forward-color-ibl-gtao-fog", kForwardColorIblGtaoFog, VertexAttributeFlags::StandardMesh},
+    {"forward-color-ibl-gtao-fog+tangent", kForwardColorIblGtaoFog, VertexAttributeFlags::StandardMeshWithTangent},
+    {"forward-color-ibl-gtao-fog+skin", kForwardColorIblGtaoFog, VertexAttributeFlags::SkinnedMesh},
+    {"forward-color-ibl-gtao-fog+skin+tangent", kForwardColorIblGtaoFog, VertexAttributeFlags::SkinnedMeshWithTangent},
     {"depth", kDepth, VertexAttributeFlags::StandardMesh},
     {"depth+tangent", kDepth, VertexAttributeFlags::StandardMeshWithTangent},
     {"depth+skin", kDepth, VertexAttributeFlags::SkinnedMesh},
@@ -172,16 +187,15 @@ inline const VariantRequest kBlendMeshVariants[] = {
 // nothing on the web.
 struct ImportedMeshMaterialTarget
 {
-    const char* Name;
     const char* File;
     const char* DocumentName;
     MaterialAlphaMode AlphaMode;
     std::span<const VariantRequest> Rows;
 };
 inline const ImportedMeshMaterialTarget kImportedMeshMaterialTargets[] = {
-    {"engine-default-pbr", "default_pbr.material", "Default", MaterialAlphaMode::Opaque, {}},
-    {"engine-default-pbr-mask", "default_pbr_mask.material", "DefaultMask", MaterialAlphaMode::Mask, {}},
-    {"engine-default-pbr-blend", "default_pbr_blend.material", "DefaultBlend", MaterialAlphaMode::Blend, kBlendMeshVariants},
+    {"default_pbr.material", "Default", MaterialAlphaMode::Opaque, {}},
+    {"default_pbr_mask.material", "DefaultMask", MaterialAlphaMode::Mask, {}},
+    {"default_pbr_blend.material", "DefaultBlend", MaterialAlphaMode::Blend, kBlendMeshVariants},
 };
 
 inline const VariantRequest kDepthMaskRows[] = {

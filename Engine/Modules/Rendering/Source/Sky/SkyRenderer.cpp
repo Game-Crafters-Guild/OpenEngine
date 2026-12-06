@@ -7,13 +7,17 @@
 #include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/Pipeline/PipelineDescTranslator.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Sky/SkyViewLutAltitude.h"
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
 
 #include "Image/Decode.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Utils/TextureUploadHelpers.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -131,6 +135,13 @@ TextureHandle CreateSolidSkyTexture2D(IDevice* device, uint32_t rgba, TextureFor
         UploadTexture2D(device, texture, &rgba, td.width, td.height, sizeof(rgba), debugName);
     return texture;
 }
+
+// True when two planets are the same planet: center, radius, atmosphere and kind.
+bool IsSamePlanet(const SkyPlanet& a, const SkyPlanet& b)
+{
+    return a.Center == b.Center && a.Radius == b.Radius &&
+           a.AtmosphereHeight == b.AtmosphereHeight && a.Spherical == b.Spherical;
+}
 } // namespace
 
 SkyRenderer::SkyRenderer() = default;
@@ -147,8 +158,11 @@ void SkyRenderer::DestroyResources()
 
     if (m_TransmittanceLutTex.IsValid())
         m_Device->DestroyTexture(m_TransmittanceLutTex);
-    if (m_SkyViewLutTex.IsValid())
-        m_Device->DestroyTexture(m_SkyViewLutTex);
+    for (const TextureHandle skyViewLut : {m_SkyViewLutTex, m_SurfaceSkyViewLutTex})
+    {
+        if (skyViewLut.IsValid())
+            m_Device->DestroyTexture(skyViewLut);
+    }
     if (m_MultiscatterLutTex.IsValid())
         m_Device->DestroyTexture(m_MultiscatterLutTex);
     if (m_LinearSampler.IsValid())
@@ -159,6 +173,7 @@ void SkyRenderer::DestroyResources()
         m_Device->DestroyBuffer(m_StarSSBO);
     if (m_MoonFullTexture.IsValid())
         m_Device->DestroyTexture(m_MoonFullTexture);
+    m_SkyIrradianceTableRing.Destroy(m_Device);
 
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i)
     {
@@ -172,8 +187,10 @@ void SkyRenderer::DestroyResources()
 
     m_TransmittanceLutTex = {};
     m_SkyViewLutTex = {};
+    m_SurfaceSkyViewLutTex = {};
     m_MultiscatterLutTex = {};
     m_StarSSBO = {};
+    m_SkyHorizonMeanId = {};
     m_MoonFullTexture = {};
     m_StarCount = 0;
     m_LinearSampler = {};
@@ -197,10 +214,18 @@ void SkyRenderer::ReprovisionAfterDeviceRebuild()
     // Moon art is lazily loaded (EnsureMoonFullTexture guards on IsValid); zero the
     // dead handle so it reloads.
     m_MoonFullTexture = {};
-    // Initialize resets m_TransmittanceComputed but not the other two one-shot LUT
-    // flags — reset them so all three LUTs recompute into the fresh textures.
-    m_SkyViewLutComputedOnce   = false;
+    // The surface LUT is created on first use: zero the dead handle so it is created again.
+    m_SurfaceSkyViewLutTex = {};
+    // Initialize resets m_TransmittanceComputed only: reset the other LUT states so every LUT
+    // recomputes into its fresh texture.
+    m_CameraSkyViewLutState.Reset();
+    m_SurfaceSkyViewLutState.Reset();
     m_MultiscatterComputedOnce = false;
+    m_SkyHorizonMeanId = {};
+    // The table's ring died with the device: drop it and its reading, and dispatch the table again.
+    m_SkyIrradianceTableRing.Destroy(device);
+    m_SkyIrradianceTableDispatched = false;
+    m_HasSkyIrradianceTable = false;
     // Recreates every LUT/sampler/UBO/star handle over the dead ones (unconditional
     // overwrite, no destroy -> no double-free) and re-interns the pipelines.
     Initialize(device, m_Config);
@@ -245,6 +270,91 @@ TextureFormat SkyRenderer::SkyViewLutFormat(ShaderSourceKind kernels)
                                              : TextureFormat::R32G32B32A32_FLOAT;
 }
 
+float SkyRenderer::TrackSurfaceBakeAltitude(const SkySettings& settings, const Mathematics::Vector3& camera,
+                                            double timeSeconds, std::optional<float> cubesBakeAltitudeMeters)
+{
+    // Meters: the cubes hold the current height when their eye is this close to it.
+    constexpr float kCubesHoldToleranceMeters = 0.5f;
+    const SkyPlanet& planet = settings.planet;
+    const bool newScene = !m_SurfaceBakeTracked || settings.groundWorldId != m_SurfaceBakeWorldId ||
+                          !IsSamePlanet(planet, m_SurfaceBakePlanet);
+    // The target keeps the hold of SkyLightingBakeAltitude, so the walk ends where the rule without a walk would be.
+    m_SurfaceBakeTarget =
+        SkyLightingBakeAltitude(settings.groundAltitudeUnderCamera / planet.AtmosphereScale(), m_SurfaceBakeTarget);
+    const float target = m_SurfaceBakeTarget;
+    const bool cut =
+        IsSkyLightCut(newScene, (camera - m_SurfaceBakeCamera).Length(), timeSeconds - m_SurfaceBakeTimeSeconds);
+    m_SurfaceBakeTracked = true;
+    m_SurfaceBakeWorldId = settings.groundWorldId;
+    m_SurfaceBakePlanet = planet;
+    m_SurfaceBakeCamera = camera;
+    m_SurfaceBakeTimeSeconds = timeSeconds;
+    if (cut || !cubesBakeAltitudeMeters || target == m_SurfaceBakeAltitude)
+    {
+        m_SurfaceBakeAltitude = target;
+        m_SurfaceBakeHeldCalls = 0;
+        m_SurfaceBakeStepTimeSeconds = timeSeconds;
+        return m_SurfaceBakeAltitude;
+    }
+    // A step waits until the cubes hold the current height (or the hold times out) and the clock gives it time.
+    const bool cubesHoldIt = std::fabs(*cubesBakeAltitudeMeters - m_SurfaceBakeAltitude) <= kCubesHoldToleranceMeters;
+    if (!cubesHoldIt && ++m_SurfaceBakeHeldCalls < kSkyLightingBakeHoldCalls)
+        return m_SurfaceBakeAltitude;
+    const double sinceStep = timeSeconds - m_SurfaceBakeStepTimeSeconds;
+    if (sinceStep < kSkyLightingBakeStepSeconds)
+        return m_SurfaceBakeAltitude;
+    m_SurfaceBakeAltitude = StepSkyLightingBakeAltitude(m_SurfaceBakeAltitude, target, sinceStep);
+    m_SurfaceBakeHeldCalls = 0;
+    m_SurfaceBakeStepTimeSeconds = timeSeconds;
+    return m_SurfaceBakeAltitude;
+}
+
+bool SkyRenderer::EnsureSurfaceSkyViewLut()
+{
+    if (m_SurfaceSkyViewLutTex.IsValid())
+        return true;
+    m_SurfaceSkyViewLutTex = CreateSkyViewLut("Sky_View_LUT_Surface");
+    m_SurfaceSkyViewLutState.Reset();
+    return m_SurfaceSkyViewLutTex.IsValid();
+}
+
+TextureHandle SkyRenderer::CreateSkyViewLut(const char* debugName) const
+{
+    TextureDesc d{};
+    d.width = m_Config.skyViewLutWidth;
+    d.height = m_Config.skyViewLutHeight;
+    d.format = static_cast<uint32_t>(SkyViewLutFormat(m_Device->PreferredShaderSource()));
+    d.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource);
+    d.debugName = debugName;
+    return m_Device->CreateTexture(d);
+}
+
+RenderGraph::RGTexture SkyRenderer::ImportSurfaceSkyViewLut(RenderGraph::RGFrame& frame) const
+{
+    // A computed LUT rests at ShaderResource after its pass; an uncomputed one holds no texels yet.
+    return frame.ImportExternalTexture(
+        "Sky_View_LUT_Surface", m_SurfaceSkyViewLutTex,
+        m_SurfaceSkyViewLutState.IsComputed() ? ResourceState::ShaderResource : ResourceState::Common,
+        SkyViewLutFormat(m_Device->PreferredShaderSource()));
+}
+
+RenderGraph::RGBuffer SkyRenderer::ImportSkyHorizonMean(RenderGraph::RGFrame& frame)
+{
+    constexpr const char* kName = "Sky_Horizon_Mean";
+    // The first import of the frame decides the fill: a later importer of a fresh buffer comes after the writer.
+    const bool firstImportOfFrame = !frame.FindBuffer(kName).IsValid();
+    BufferDesc desc{};
+    desc.size = sizeof(Mathematics::Vector4);
+    desc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferSrc | BufferUsage::TransferDst);
+    desc.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    desc.debugName = kName;
+    bool needsZeroInit = false;
+    const RenderGraph::RGBuffer buffer = frame.ImportPersistentBuffer(kName, desc, &needsZeroInit);
+    if (buffer.IsValid() && needsZeroInit && firstImportOfFrame)
+        frame.AddBufferZeroInit(buffer, "ZeroInit.Sky_Horizon_Mean");
+    return buffer;
+}
+
 bool SkyRenderer::Initialize(IDevice* device, const Config& config)
 {
     m_Device = device;
@@ -274,15 +384,7 @@ bool SkyRenderer::Initialize(IDevice* device, const Config& config)
         d.debugName = "Sky_Transmittance_LUT";
         m_TransmittanceLutTex = m_Device->CreateTexture(d);
     }
-    {
-        TextureDesc d{};
-        d.width = m_Config.skyViewLutWidth;
-        d.height = m_Config.skyViewLutHeight;
-        d.format = static_cast<uint32_t>(skyViewFormat);
-        d.usage = (uint32_t)(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource);
-        d.debugName = "Sky_View_LUT";
-        m_SkyViewLutTex = m_Device->CreateTexture(d);
-    }
+    m_SkyViewLutTex = CreateSkyViewLut("Sky_View_LUT");
     {
         TextureDesc d{};
         d.width = m_Config.multiscatterLutSize;
@@ -483,6 +585,71 @@ bool SkyRenderer::CreatePipelines()
         m_SkyViewLutPipe.debugName = "Sky_View_LUT_Pipe";
     }
 
+    // Sky horizon ring mean compute (one workgroup per sky backdrop update)
+    {
+        ShaderPackage pkg{};
+        std::string err;
+        if (!LoadShaderPkg("Shaders/sky_horizon_mean.shaderpkg", sourceKind, pkg, &err))
+            return false;
+        auto itCs = pkg.stageBytes.find("cs");
+        if (itCs == pkg.stageBytes.end() || itCs->second.empty())
+            return false;
+
+        auto& slots = m_Bindings.HorizonMean;
+        slots.Mean = ResolveSet0Binding(pkg.meta, "oMean", 0, "sky_horizon_mean");
+        slots.SkyBackdrop = ResolveSet0Binding(pkg.meta, "uSkyBackdrop", 1, "sky_horizon_mean");
+        slots.Params = ResolveSet0Binding(pkg.meta, "uParams", 2, "sky_horizon_mean");
+
+        DescriptorSetLayoutDesc sl{};
+        sl.bindings = {
+            {slots.Mean, DescriptorType::StorageBuffer, 1, kShaderStageCompute},
+            {slots.SkyBackdrop, DescriptorType::CombinedImageSampler, 1, kShaderStageCompute},
+            {slots.Params, DescriptorType::UniformBuffer, 1, kShaderStageCompute}
+        };
+        for (auto& b : sl.bindings)
+            if (b.type == DescriptorType::CombinedImageSampler)
+                b.imageFilterableFloat = true;
+        ApplyMetaImageShapeToLayout(pkg.meta, sl);
+        m_SkyHorizonMeanPipe = {};
+        m_SkyHorizonMeanPipe.type = PipelineType::Compute;
+        m_SkyHorizonMeanPipe.computeShader = itCs->second;
+        m_SkyHorizonMeanPipe.descriptorSetLayouts.push_back(sl);
+        m_SkyHorizonMeanPipe.debugName = "Sky_Horizon_Mean_Pipe";
+        m_SkyHorizonMeanId = {};
+    }
+
+    // Sky irradiance table compute
+    {
+        ShaderPackage pkg{};
+        std::string err;
+        if (!LoadShaderPkg("Shaders/sky_irradiance_table.shaderpkg", sourceKind, pkg, &err))
+            return false;
+        auto itCs = pkg.stageBytes.find("cs");
+        if (itCs == pkg.stageBytes.end() || itCs->second.empty())
+            return false;
+
+        auto& slots = m_Bindings.IrradianceTable;
+        slots.Table = ResolveSet0Binding(pkg.meta, "oTable", 0, "sky_irradiance_table");
+        slots.TransmittanceLUT = ResolveSet0Binding(pkg.meta, "uTransmittanceLUT", 1, "sky_irradiance_table");
+        slots.Atmos = ResolveSet0Binding(pkg.meta, "uAtmos", 2, "sky_irradiance_table");
+        slots.MultiscatterLUT = ResolveSet0Binding(pkg.meta, "uMultiscatterLUT", 4, "sky_irradiance_table");
+
+        DescriptorSetLayoutDesc sl{};
+        sl.bindings = {
+            {slots.Table, DescriptorType::StorageBuffer, 1, 0x20},
+            {slots.TransmittanceLUT, DescriptorType::CombinedImageSampler, 1, 0x20},
+            {slots.Atmos, DescriptorType::UniformBuffer, 1, 0x20},
+            {slots.MultiscatterLUT, DescriptorType::CombinedImageSampler, 1, 0x20}
+        };
+        for (auto& b : sl.bindings)
+            if (b.type == DescriptorType::CombinedImageSampler)
+                b.imageFilterableFloat = true;
+        m_SkyIrradianceTablePipe.type = PipelineType::Compute;
+        m_SkyIrradianceTablePipe.computeShader = itCs->second;
+        m_SkyIrradianceTablePipe.descriptorSetLayouts.push_back(sl);
+        m_SkyIrradianceTablePipe.debugName = "Sky_Irradiance_Table_Pipe";
+    }
+
     if (!CreateSkyRenderPipeline("Shaders/sky_render.shaderpkg", false, m_SkyRender) ||
         !CreateStarBillboardPipeline("Shaders/sky_stars_billboard.shaderpkg", false, m_StarBillboard))
         return false;
@@ -614,10 +781,8 @@ bool SkyRenderer::CreateStarBillboardPipeline(const char* packagePath, bool heig
     out.Pipe.rasterizationSamples = 1;
     out.Pipe.EnableDepthTest(false);
     out.Pipe.SetCullingMode(CullModeFlagBits::None);
-    // Additive into scene colour (colour 0) and into the star light (colour 1): both attachments
-    // add, so they share one blend state.
+    // Additive into scene colour.
     out.Pipe.EnableBlending(true, BlendFactor::One, BlendFactor::One);
-    out.Pipe.colorBlendState.attachments.push_back(out.Pipe.colorBlendState.attachments[0]);
     out.Pipe.AddDynamicState(DynamicState::Viewport);
     out.Pipe.AddDynamicState(DynamicState::Scissor);
     out.Id = {};
@@ -684,7 +849,8 @@ void SkyRenderer::FillDefaultAtmosphere(AtmosphereParametersGPU& atmo, const Sky
     const float scale = planet.AtmosphereScale();
     atmo.planetRadius = planet.Radius;
     atmo.atmosphereRadius = planet.Radius + planet.AtmosphereHeight;
-    atmo.planetCenter = planet.Center;
+    // The atmosphere's frame on the GPU is the fp32 world: the center rounds once.
+    atmo.planetCenter = planet.Center - Mathematics::WorldPosition{};
     atmo.planetCenterStd140Pad = 0.0f;
     atmo.rayleighScaleHeight = 8000.0f * scale;
     atmo.mieScaleHeight = 1200.0f * scale;
@@ -783,6 +949,103 @@ ComputePipelineId SkyRenderer::EnsureSkyViewLutId(IDevice& device)
         m_SkyViewLutId = PipelineDescTranslator::InternCompute(device, m_SkyViewLutPipe);
     }
     return m_SkyViewLutId;
+}
+
+ComputePipelineId SkyRenderer::EnsureSkyHorizonMeanId(IDevice& device)
+{
+    if (!m_SkyHorizonMeanId.IsValid())
+    {
+        m_SkyHorizonMeanPipe.debugName = "Sky_Horizon_Mean_Pipe";
+        m_SkyHorizonMeanId = PipelineDescTranslator::InternCompute(device, m_SkyHorizonMeanPipe);
+    }
+    return m_SkyHorizonMeanId;
+}
+
+ComputePipelineId SkyRenderer::EnsureSkyIrradianceTableId(IDevice& device)
+{
+    if (!m_SkyIrradianceTableId.IsValid())
+        m_SkyIrradianceTableId = PipelineDescTranslator::InternCompute(device, m_SkyIrradianceTablePipe);
+    return m_SkyIrradianceTableId;
+}
+
+BufferHandle SkyRenderer::BeginSkyIrradianceTableWrite(const RenderGraph::RGFrame& frame, uint64_t atmosphereDigest)
+{
+    if (!m_Device)
+        return {};
+    if (!m_SkyIrradianceTableRing.IsInitialized())
+    {
+        BufferDesc bd{};
+        bd.size = kSkyIrradianceTableCells * sizeof(Mathematics::Vector4);
+        bd.usage = static_cast<uint32_t>(BufferUsage::Storage) | static_cast<uint32_t>(BufferUsage::TransferDst);
+        bd.memoryUsage = BufferMemoryUsage::Readback;
+        bd.flags = BufferCreateFlags::PersistentlyMapped;
+        bd.debugName = "Sky_Irradiance_Table.Readback";
+        // Frames in flight + 2: a reused slot's previous write has always retired (RGReadbackRing).
+        if (!m_SkyIrradianceTableRing.Init(m_Device, bd, std::max(1u, m_Device->GetFramesInFlight()) + 2u))
+            return {};
+    }
+    const BufferHandle slot =
+        m_SkyIrradianceTableRing.BeginWrite(frame, SkyIrradianceTableSlotTag{atmosphereDigest,
+                                                                              m_SkyIrradianceTableBegunSequence + 1u});
+    if (slot.IsValid())
+    {
+        ++m_SkyIrradianceTableBegunSequence;
+        m_SkyIrradianceTableBegunSlot = slot;
+    }
+    return slot;
+}
+
+void SkyRenderer::FinishSkyIrradianceTableWrite(CommandList* commandList, BufferHandle slot, uint64_t atmosphereDigest)
+{
+    m_SkyIrradianceTableRing.RecordResolve(commandList, slot);
+    if (slot == m_SkyIrradianceTableBegunSlot)
+        m_SkyIrradianceTableFinishedSequence = m_SkyIrradianceTableBegunSequence;
+    m_SkyIrradianceTableDigest = atmosphereDigest;
+    m_SkyIrradianceTableDispatched = true;
+    ++m_SkyIrradianceTableDispatchCount;
+}
+
+void SkyRenderer::PollSkyIrradianceTable()
+{
+    if (!m_Device || !m_SkyIrradianceTableRing.IsInitialized())
+        return;
+    SkyIrradianceTableSlotTag tag{};
+    const void* mapped = m_SkyIrradianceTableRing.MapNewestReady(m_Device, &tag);
+    if (!mapped)
+        return;
+    if (tag.Sequence != m_SkyIrradianceTableFinishedSequence)
+    {
+        m_SkyIrradianceTableRing.Unmap(m_Device);
+        return; // no dispatch wrote this slot
+    }
+    // Each cell is vec4(E.rgb, sun cosine), std430.
+    std::array<Mathematics::Vector4, kSkyIrradianceTableCells> cells{};
+    std::memcpy(cells.data(), mapped, sizeof(cells));
+    m_SkyIrradianceTableRing.Unmap(m_Device);
+    SkyIrradianceTable table{};
+    for (uint32_t i = 0; i < kSkyIrradianceTableCells; ++i)
+    {
+        const Mathematics::Vector4& cell = cells[i];
+        for (const float channel : {cell.x, cell.y, cell.z})
+        {
+            if (!std::isfinite(channel) || channel < 0.0f)
+                return; // a broken dispatch keeps the previous reading
+        }
+        table[i] = ColorLinear(cell.x, cell.y, cell.z);
+    }
+    m_SkyIrradianceTable = table;
+    m_SkyIrradianceTableReadingDigest = tag.AtmosphereDigest;
+    m_HasSkyIrradianceTable = true;
+}
+
+void SkyRenderer::OnFrameSubmitted(const RenderGraph::RGFrame& frame, const IDevice::GpuSyncToken& token)
+{
+    m_SkyIrradianceTableRing.OnFrameSubmitted(frame, token);
+}
+
+void SkyRenderer::OnFrameStreamRetired(const RenderGraph::RGFrame& frame)
+{
+    m_SkyIrradianceTableRing.OnFrameStreamRetired(frame);
 }
 
 GraphicsPipelineId SkyRenderer::EnsureDrawPipelineId(IDevice& device, SkyDrawPipeline& pipeline)

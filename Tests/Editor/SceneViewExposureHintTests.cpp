@@ -14,7 +14,7 @@
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
-#include "UI/ViewOverlayHost.h"
+#include "UI/ViewOverlay/ViewOverlayHost.h"
 
 #include <chrono>
 #include <memory>

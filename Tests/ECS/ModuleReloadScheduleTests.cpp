@@ -36,6 +36,13 @@ private:
     std::string m_Id;
 };
 
+class PlayOnlyRecordingSystem : public RecordingSystem
+{
+public:
+    static constexpr SystemRunsIn RunsIn = SystemRunsIn::PlayOnly;
+    using RecordingSystem::RecordingSystem;
+};
+
 // Lifecycle probe: counts constructions/destructions per tag so tests can
 // assert the swap destroys the OLD object exactly once and constructs the NEW
 // one exactly once. The destructor writes to the counters, so declare them
@@ -262,6 +269,29 @@ TEST(ModuleReloadSchedule, EnabledStateSurvivesSwap)
     sm.Update(world, 0.016f);
     EXPECT_EQ(Count(log, "PkgSys/v2"), 1) << "re-enable must tick the NEW instance";
     EXPECT_EQ(Count(log, "PkgSys/v1"), 0);
+}
+
+// A reloaded module's system that now declares SystemRunsIn::PlayOnly takes that rule in its slot at the swap.
+TEST(ModuleReloadSchedule, SwapTakesTheReplacementsPlayOnlyDeclaration)
+{
+    World world(nullptr);
+    SystemManager sm;
+    SystemScheduleBuilder builder;
+    std::vector<std::string> log;
+
+    builder.BeginOwnedRegistrations("test.pkg");
+    builder.Add<RecordingSystem>("PkgSys", SystemPhase::Extraction, 2, {}, &log, "PkgSys/v1");
+    builder.EndOwnedRegistrations();
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.SetRunPlayOnlySystems(false);
+
+    builder.BeginOwnedRegistrations("test.pkg");
+    builder.Add<PlayOnlyRecordingSystem>("PkgSys", SystemPhase::Extraction, 2, {}, &log, "PkgSys/v2");
+    builder.EndOwnedRegistrations();
+    builder.BuildAndRegisterWithWaves(sm);
+
+    sm.Update(world, 0.016f);
+    EXPECT_EQ(Count(log, "PkgSys/v2"), 0) << "the swap kept the old rule: the Play-only replacement ran";
 }
 
 // A replacement replay may change the replaced system's dependencies — the

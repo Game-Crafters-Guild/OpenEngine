@@ -4,6 +4,9 @@
 #include "UI/ControlLayoutLoader.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/MarkdownText.h"
+#include "UI/Controls/ScrollView.h"
+#include "UI/StyleUtil.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 
@@ -18,13 +21,20 @@ namespace
 {
 constexpr const char* kLayoutAssetPath = "UI/controls/SaveSceneChangesModal/SaveSceneChangesModal.uxml";
 // The ids the constructor looks up. A layout that lacks one does not load.
-constexpr std::array<std::string_view, 5> kRequiredIds = {
+constexpr std::array<std::string_view, 9> kRequiredIds = {
+    "save-changes-window",
     "save-changes-title",
+    "save-changes-scroll",
+    "save-changes-content",
     "save-changes-message",
+    "save-changes-markdown",
     "save-changes-cancel",
     "save-changes-dont-save",
     "save-changes-save",
 };
+constexpr const char* kHiddenClass = "hidden";
+// Modal.css: the window's width step, "modal-window-<px>".
+constexpr std::string_view kWindowWidthClassPrefix = "modal-window-";
 } // namespace
 
 SaveSceneChangesModal::SaveSceneChangesModal(std::string_view idPrefix)
@@ -37,12 +47,19 @@ SaveSceneChangesModal::SaveSceneChangesModal(std::string_view idPrefix)
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Window = m_Backdrop->FindById("save-changes-window"_sid);
     m_Title = m_Backdrop->FindById("save-changes-title"_sid);
+    m_ScrollView = dynamic_cast<ScrollView*>(m_Backdrop->FindById("save-changes-scroll"_sid));
+    UIElement* content = m_Backdrop->FindById("save-changes-content"_sid);
+    if (m_ScrollView && content)
+        m_ScrollView->AddContent(m_ScrollView->TakeChild(content));
     m_Message = m_Backdrop->FindById("save-changes-message"_sid);
+    m_Markdown = dynamic_cast<MarkdownText*>(m_Backdrop->FindById("save-changes-markdown"_sid));
     m_CancelButton = m_Backdrop->FindById("save-changes-cancel"_sid);
     m_DontSaveButton = m_Backdrop->FindById("save-changes-dont-save"_sid);
     m_SaveButton = m_Backdrop->FindById("save-changes-save"_sid);
-    for (UIElement* element : {m_Title, m_Message, m_CancelButton, m_DontSaveButton, m_SaveButton})
+    for (UIElement* element : {m_Window, m_Title, static_cast<UIElement*>(m_ScrollView), content, m_Message,
+                               static_cast<UIElement*>(m_Markdown), m_CancelButton, m_DontSaveButton, m_SaveButton})
         if (element)
             element->SetId(std::string(idPrefix) + "-" + element->GetId());
     if (m_CancelButton)
@@ -72,23 +89,16 @@ SaveSceneChangesModal::SaveSceneChangesModal(std::string_view idPrefix)
 }
 
 void SaveSceneChangesModal::Show(const std::string& title, const std::string& message,
-                                 const SaveSceneChangesModalLabels& labels)
+                                 const SaveSceneChangesModalLabels& labels, MessageFormat format)
 {
     if (!m_Backdrop)
         return;
     m_Visible = true;
-    if (auto* t = dynamic_cast<Label*>(m_Title))
-        t->SetText(title);
-    if (auto* m = dynamic_cast<Label*>(m_Message))
-        m->SetText(message);
-    // Re-applied on every Show, so a prompt that customised them does not leak its wording into the
-    // next caller's.
-    if (auto* b = dynamic_cast<Button*>(m_SaveButton))
-        b->SetText(labels.Save);
-    if (auto* b = dynamic_cast<Button*>(m_DontSaveButton))
-        b->SetText(labels.DontSave);
-    if (auto* b = dynamic_cast<Button*>(m_CancelButton))
-        b->SetText(labels.Cancel);
+    if (auto* titleLabel = dynamic_cast<Label*>(m_Title))
+        titleLabel->SetText(title);
+    UpdatePrompt(message, labels, format);
+    if (m_ScrollView)
+        m_ScrollView->SetScrollY(0.0f);
     AddClass("visible");
     if (GetOwnerManager())
     {
@@ -101,10 +111,55 @@ void SaveSceneChangesModal::Show(const std::string& title, const std::string& me
     }
 }
 
+void SaveSceneChangesModal::UpdatePrompt(const std::string& message, const SaveSceneChangesModalLabels& labels,
+                                         MessageFormat format)
+{
+    const bool useMarkdown = format == MessageFormat::Markdown && m_Markdown != nullptr;
+    if (m_Markdown)
+    {
+        if (useMarkdown)
+        {
+            m_Markdown->SetMarkdown(message);
+            m_Markdown->RemoveClass(kHiddenClass);
+        }
+        else
+        {
+            m_Markdown->SetMarkdown({});
+            m_Markdown->AddClass(kHiddenClass);
+        }
+    }
+    if (auto* messageLabel = dynamic_cast<Label*>(m_Message))
+    {
+        if (useMarkdown)
+        {
+            messageLabel->SetText({});
+            messageLabel->AddClass(kHiddenClass);
+        }
+        else
+        {
+            messageLabel->SetText(message);
+            messageLabel->RemoveClass(kHiddenClass);
+        }
+    }
+    // Re-applied on every call so customized wording never leaks across prompts.
+    if (auto* saveButton = dynamic_cast<Button*>(m_SaveButton))
+        saveButton->SetText(labels.Save);
+    if (auto* dontSaveButton = dynamic_cast<Button*>(m_DontSaveButton))
+        dontSaveButton->SetText(labels.DontSave);
+    if (auto* cancelButton = dynamic_cast<Button*>(m_CancelButton))
+        cancelButton->SetText(labels.Cancel);
+}
+
 void SaveSceneChangesModal::Hide()
 {
     m_Visible = false;
     RemoveClass("visible");
+}
+
+void SaveSceneChangesModal::SetWindowWidthClass(std::string_view widthClass)
+{
+    if (m_Window && !widthClass.empty())
+        UIUtil::ReplaceNumberedClass(*m_Window, kWindowWidthClassPrefix, std::string(widthClass));
 }
 
 void SaveSceneChangesModal::OnSaveClicked()

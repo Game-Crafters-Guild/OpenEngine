@@ -2,7 +2,7 @@
 #include "Rendering/Common/Utils.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "Types/StringUtils.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "Logger/Logger.h"
 
 #if defined(GE_HAVE_PUGIXML) && GE_HAVE_PUGIXML
@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
-#include <cctype>
+#include <string_view>
 
 
 
@@ -96,15 +96,10 @@ static std::unique_ptr<UIElement> BuildTreePugi(const pugi::xml_node& node, Layo
     }
     if (!idAttr.empty()) out->SetId(idAttr);
     // Split classes on spaces
+    for (const std::string_view cls : Split(classAttr, ' '))
     {
-        size_t start = 0;
-        while (start < classAttr.size()) {
-            size_t end = classAttr.find(' ', start);
-            std::string cls = classAttr.substr(start, (end == std::string::npos) ? std::string::npos : end - start);
-            if (!cls.empty()) out->AddClass(cls);
-            if (end == std::string::npos) break;
-            start = end + 1;
-        }
+        if (!cls.empty())
+            out->AddClass(std::string(cls));
     }
 
     // Collect inner text (pcdata & cdata)
@@ -125,14 +120,6 @@ static std::unique_ptr<UIElement> BuildTreePugi(const pugi::xml_node& node, Layo
         }
     }
     return out;
-}
-
-static std::string TrimCopy(const std::string& s)
-{
-    size_t a = 0, b = s.size();
-    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
-    return s.substr(a, b - a);
 }
 
 // Template parse: construct a lightweight UITemplateNode tree. No UIElement
@@ -181,23 +168,12 @@ static std::unique_ptr<UITemplateNode> BuildTreePugiTemplate(const pugi::xml_nod
             hasExplicitTextAttr = true;
     }
 
-    // Split classes on whitespace.
+    // Classes are separated by runs of white space: tab, line feed, vertical tab, form feed, carriage return, space.
+    constexpr std::string_view kClassSeparators = "\t\n\v\f\r ";
+    for (const std::string_view cls : SplitAtAnyOf(classAttr, kClassSeparators))
     {
-        size_t start = 0;
-        while (start < classAttr.size())
-        {
-            while (start < classAttr.size() && std::isspace(static_cast<unsigned char>(classAttr[start])))
-                ++start;
-            if (start >= classAttr.size())
-                break;
-            size_t end = start;
-            while (end < classAttr.size() && !std::isspace(static_cast<unsigned char>(classAttr[end])))
-                ++end;
-            std::string cls = classAttr.substr(start, end - start);
-            if (!cls.empty())
-                out->Classes.push_back(std::move(cls));
-            start = end;
-        }
+        if (!cls.empty())
+            out->Classes.emplace_back(cls);
     }
 
     // Collect inner text (pcdata & cdata) and store as a "text" attribute when present.
@@ -207,7 +183,7 @@ static std::unique_ptr<UITemplateNode> BuildTreePugiTemplate(const pugi::xml_nod
         if (child.type() == pugi::node_pcdata || child.type() == pugi::node_cdata)
             innerText += child.value();
     }
-    innerText = TrimCopy(innerText);
+    innerText = TrimWhitespace(std::move(innerText));
     if (!innerText.empty() && !hasExplicitTextAttr)
         out->Attributes["text"] = innerText;
 

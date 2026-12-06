@@ -5,6 +5,7 @@
 // a feed-subscribed world (the primary-world shape), one matching view, one registered mesh and
 // material. Fixed GUIDs keep digests comparable across harness instances.
 
+#include <functional>
 #include <gtest/gtest.h>
 
 #include "Engine/Rendering/Material.h"
@@ -88,11 +89,18 @@ struct ExtractionHarness
 
     // `pool` becomes the world's job system: extraction forks its parallel
     // lanes on it (null keeps every lane inline, as thumbnail worlds run).
+    // A nonzero `instanceRowLimit` starts the GPU scene again with that limit, before any mesh registers.
     bool Initialize(Rendering::IDevice* device, bool fastPath,
-                    JobSystem::WorkStealingThreadPool* pool = nullptr)
+                    JobSystem::WorkStealingThreadPool* pool = nullptr, uint32 instanceRowLimit = 0u)
     {
         if (!rs.Initialize(device))
             return false;
+        if (instanceRowLimit != 0u)
+        {
+            rs.GetGPUScene()->Shutdown();
+            if (!rs.GetGPUScene()->Initialize(instanceRowLimit, GPUScene::kMaxMeshRows))
+                return false;
+        }
 
         world = std::make_unique<World>(pool);
         worldId = world->GetWorldId();
@@ -153,17 +161,21 @@ struct ExtractionHarness
         return e;
     }
 
-    void StepFrame()
+    // `animation` runs where the animation systems run: before the extraction. A test
+    // that needs the frame boundary calls rs.BeginWorldDrawFrame() before the step.
+    void StepFrame(const std::function<void()>& animation = {})
     {
+        if (animation)
+            animation();
         world->ProcessCommands();
         hierarchy.Update(*world, kDt);
         extraction->Update(*world, kDt);
         world->SwapComponentDirtyFeed();
     }
 
-    const RenderServices::RenderExtractionStats& Stats() const
+    const RenderExtractionStats& Stats() const
     {
-        return rs.GetRenderExtractionStats();
+        return extraction->GetStats();
     }
 
     // Runs full frames until the fast path engages; fails the calling test

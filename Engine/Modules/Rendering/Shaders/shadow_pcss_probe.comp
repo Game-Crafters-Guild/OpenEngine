@@ -1,7 +1,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
+#include "Includes/shadow_quad_search.glsl"
 #include "Includes/shadow_pcss_decisions.glsl"
+#include "Includes/shadow_filter.glsl"
 
 // Evaluates the shipped PCSS decisions (shadow_pcss_decisions.glsl) for a list
 // of cases; ShadowPcssDecisionTests writes the cases and reads the results.
@@ -13,34 +15,216 @@
 //   2 = GE_PcssBoundedSearchTexels(a.x search texels, a.y cap texels, a.z min texels)
 //   3 = GE_PcssPenumbraTexels(a.x average blocker, a.y receiver depth, a.z depth
 //       span, a.w tan half angle, b.x world per texel, b.y cap world)
-layout(local_size_x = 1) in;
+//   4 = the pyramid early-out against the full filter over the depth field:
+//       a.xy receiver UV, a.z receiver depth, a.w rotation angle, b.xy
+//       receiver-plane gradient, b.z search texels. Result: x = full filter,
+//       y = early-out verdict (1 lit, 0 shadowed, -1 none).
+//   5 = the search a pixel quad shares (GE_QuadSearchAverageBlocker) against op 4's: cases 4q to 4q+3 are one quad
+//       in quad-index order, a and b as op 4, c.x the search key (the soft filter's cascade). Result: x = today's
+//       filter, y = the shared form's, z = the quad index
+//       this invocation ran at, plus 4 when its set searched and found no blocker, w = the lanes that shared its
+//       search.
+//   6 = GE_QuadSearchLanesAmong under a ballot that leaves out quad index a.x (4 = none), a.y the search key; cases
+//       4q to 4q+3 are one quad. Result: x = the mask, y = the quad index this invocation ran at.
+layout(local_size_x = 64) in;
 
 struct PcssProbeCase
 {
     vec4 a;
     vec4 b;
+    vec4 c;
 };
+
+const uint kProbeCases = 1024u;
+const int kFieldSize = 64;
 
 layout(std430, set = 0, binding = 0) buffer PcssProbe
 {
-    uvec4 meta; // x = case count
-    PcssProbeCase cases[16];
-    vec4 results[16];
+    uvec4 meta;       // x = case count, y = pyramid base downshift, z = pyramid level count, w = authored taps
+    vec4 fieldParams; // x = depth span world, y = tan half angle, z = world per texel, w = cap world
+    vec4 queryParams; // x = pyramid query margin in texels
+    PcssProbeCase cases[kProbeCases];
+    vec4 results[kProbeCases];
+    float depth[kFieldSize * kFieldSize]; // raw depth field, one shadow map, row-major
 };
+
+// The field's parameters, read once in main and passed down. If helpers read the buffer's
+// fields, glslc -O shares their pointers across blocks, and naga cannot keep a pointer in a local.
+struct ProbeField
+{
+    int baseShift;     // pyramid base downshift
+    int levelCount;    // pyramid level count
+    int authoredTaps;  // authored taps
+    float queryMargin; // pyramid query margin in texels
+    vec4 params;       // x = depth span world, y = tan half angle, z = world per texel, w = cap world
+};
+
+float FieldDepth(ivec2 c)
+{
+    return depth[c.y * kFieldSize + c.x];
+}
+
+// The shared search's depth read (shadow_quad_search.glsl): the one field, for every depthSource.
+float GE_QuadSearchDepth(int depthSource, ivec2 texel)
+{
+    return FieldDepth(texel);
+}
+
+// A model of the hardware comparison sampler's PCF tap, which the game reads
+// through GE_ShadowCompareTap: 1 outside the map, else the 2x2 compares at 8-bit
+// sub-texel weights, with border texels at depth 0.
+float CompareTap(vec2 uv, float refDepth)
+{
+    if (!GE_ShadowUVInBounds(uv))
+        return 1.0;
+    vec2 u = uv * float(kFieldSize) - 0.5;
+    vec2 base = floor(u);
+    vec2 w = floor((u - base) * 256.0 + 0.5) / 256.0;
+    float c[4];
+    for (int k = 0; k < 4; ++k)
+    {
+        ivec2 t = ivec2(base) + ivec2(k & 1, k >> 1);
+        bool inside = all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, ivec2(kFieldSize)));
+        c[k] = (refDepth >= (inside ? FieldDepth(t) : 0.0)) ? 1.0 : 0.0;
+    }
+    return mix(mix(c[0], c[1], w.x), mix(c[2], c[3], w.x), w.y);
+}
+
+// GE_PcssPyramidMinMax over the field: the 3x3 level texels around the
+// receiver's, each the min and max of its full-resolution block.
+vec2 PyramidMinMax(vec2 uv, ProbeField f, float radiusTexels)
+{
+    int level = GE_PcssPyramidLevel(radiusTexels + f.queryMargin, f.baseShift, f.levelCount);
+    if (level < 0)
+        return vec2(-1.0e30, 1.0e30);
+    int shift = f.baseShift + level;
+    int span = 1 << shift;
+    int levelSize = kFieldSize >> shift;
+    ivec2 centre = ivec2(uv * float(kFieldSize)) >> shift;
+    vec2 bound = vec2(1.0e30, -1.0e30);
+    for (int y = -1; y <= 1; ++y)
+    for (int x = -1; x <= 1; ++x)
+    {
+        ivec2 t = clamp(centre + ivec2(x, y), ivec2(0), ivec2(levelSize - 1));
+        for (int j = 0; j < span; ++j)
+        for (int i = 0; i < span; ++i)
+        {
+            float d = FieldDepth(t * span + ivec2(i, j));
+            bound = vec2(min(bound.x, d), max(bound.y, d));
+        }
+    }
+    return bound;
+}
+
+// The loop of GE_BlockerSearch over the field. Returns (blocker depth sum, blocker count).
+vec2 SearchField(vec2 uv, float refDepth, vec2 rpBias, vec2 sc, float searchTexels, int searchTaps)
+{
+    vec2 found = vec2(0.0);
+    for (int i = 0; i < searchTaps; ++i)
+    {
+        vec2 offset = GE_VogelDisk(i, searchTaps, sc) * searchTexels;
+        vec2 sampleUV = uv + offset / float(kFieldSize);
+        if (!GE_ShadowUVInBounds(sampleUV))
+            continue;
+        ivec2 coord = clamp(ivec2(sampleUV * float(kFieldSize)), ivec2(0), ivec2(kFieldSize - 1));
+        float d = FieldDepth(coord);
+        if (GE_PcssIsBlocker(d, refDepth, offset / float(kFieldSize), rpBias))
+            found += vec2(d, 1.0);
+    }
+    return found;
+}
+
+// The PCF of GE_SampleCascade's PCSS branch over the field, sized from the
+// average blocker depth (-1 when the search found none).
+float FilterField(float avgBlocker, vec2 uv, float refDepth, vec2 rpBias, vec2 sc, ProbeField f)
+{
+    float penumbraTexels = GE_PcssPenumbraTexels(avgBlocker, refDepth, f.params.x, f.params.y, f.params.z,
+                                                 f.params.w);
+    float filterRadius = penumbraTexels / float(kFieldSize);
+    int filterTaps = GE_PcssTapsForRadius(penumbraTexels, f.authoredTaps);
+    float shadow = 0.0;
+    for (int i = 0; i < filterTaps; ++i)
+    {
+        vec2 rotated = GE_VogelDisk(i, filterTaps, sc) * filterRadius;
+        shadow += CompareTap(uv + rotated, refDepth + dot(rotated, rpBias));
+    }
+    return shadow / float(filterTaps);
+}
+
+// A model of the full path of GE_SampleCascade's PCSS branch over the field: the
+// loops of GE_BlockerSearch and the PCF, with the shared decisions inside them.
+float FullFilter(vec2 uv, float refDepth, vec2 rpBias, vec2 sc, float searchTexels, ProbeField f)
+{
+    int searchTaps = GE_PcssTapsForRadius(searchTexels, f.authoredTaps);
+    vec2 found = SearchField(uv, refDepth, rpBias, sc, searchTexels, searchTaps);
+    return FilterField((found.y > 0.5) ? found.x / found.y : -1.0, uv, refDepth, rpBias, sc, f);
+}
+
+// The early-out of GE_SampleCascade's PCSS branch: its call sequence with the
+// branch's own names (PcssLitExitContract compares the two), and PyramidMinMax
+// as the pyramid read. Returns the verdict.
+int EarlyOut(vec2 shadowUV, float refDepth, vec2 rpBias, ProbeField f)
+{
+    float texelSize = 1.0 / float(kFieldSize);
+    float worldPerTexel = f.params.z;
+    float effectiveCapWorld = f.params.w;
+    float pcfCapTexels = GE_PcssKernelCapTexels(effectiveCapWorld, worldPerTexel);
+    vec2 mmKernel = PyramidMinMax(shadowUV, f, pcfCapTexels);
+    return GE_PcssQueryVerdict(mmKernel, refDepth, pcfCapTexels, f.queryMargin, texelSize, rpBias, shadowUV);
+}
 
 void main()
 {
-    for (uint i = 0u; i < min(meta.x, 16u); ++i)
+    uint i = gl_GlobalInvocationID.x;
+    ProbeField f = ProbeField(int(meta.y), int(meta.z), int(meta.w), queryParams.x, fieldParams);
+    if (i >= min(meta.x, kProbeCases))
+        return;
+    PcssProbeCase c = cases[i];
+    uint op = uint(c.b.w + 0.5);
+    if (op == 0u)
+        results[i] = vec4(GE_PcssIsBlocker(c.a.x, c.a.y, c.a.zw, c.b.xy) ? 1.0 : 0.0);
+    else if (op == 1u)
+        results[i] = vec4(GE_PcssKernelProvesLit(c.a.x, c.a.y, c.a.z, c.b.xy) ? 1.0 : 0.0);
+    else if (op == 2u)
+        results[i] = vec4(GE_PcssBoundedSearchTexels(c.a.x, c.a.y, c.a.z));
+    else if (op == 3u)
+        results[i] = vec4(GE_PcssPenumbraTexels(c.a.x, c.a.y, c.a.z, c.a.w, c.b.x, c.b.y));
+    else if (op == 4u)
     {
-        PcssProbeCase c = cases[i];
-        uint op = uint(c.b.w + 0.5);
-        if (op == 0u)
-            results[i] = vec4(GE_PcssIsBlocker(c.a.x, c.a.y, c.a.zw, c.b.xy) ? 1.0 : 0.0);
-        else if (op == 1u)
-            results[i] = vec4(GE_PcssKernelProvesLit(c.a.x, c.a.y, c.a.z, c.b.xy) ? 1.0 : 0.0);
-        else if (op == 2u)
-            results[i] = vec4(GE_PcssBoundedSearchTexels(c.a.x, c.a.y, c.a.z));
-        else if (op == 3u)
-            results[i] = vec4(GE_PcssPenumbraTexels(c.a.x, c.a.y, c.a.z, c.a.w, c.b.x, c.b.y));
+        vec2 sc = vec2(cos(c.a.w), sin(c.a.w));
+        // The Qualcomm 1.3.295 compiler converts this function's -1 to +1.0. Compare the integer
+        // and write -1.0 as a constant.
+        int earlyOut = EarlyOut(c.a.xy, c.a.z, c.b.xy, f);
+        float verdict = earlyOut == kPcssQueryUndecided ? -1.0 : float(earlyOut);
+        results[i] = vec4(FullFilter(c.a.xy, c.a.z, c.b.xy, sc, c.b.z, f), verdict, 0.0, 0.0);
+    }
+    else if (op == 5u)
+    {
+        // GE_SampleCascade's PCSS branch with the search of GE_QuadBlockerSearch, against today's.
+        vec2 sc = vec2(cos(c.a.w), sin(c.a.w));
+        int verdict = EarlyOut(c.a.xy, c.a.z, c.b.xy, f);
+        bool needsSearch = verdict == kPcssQueryUndecided;
+        int searchTaps = GE_PcssTapsForRadius(c.b.z, f.authoredTaps);
+        // As in GE_SampleCascade, only the lanes without a verdict reach the shared search.
+        uint lanes = 0u;
+        float avgBlocker = -1.0;
+        if (needsSearch)
+        {
+            lanes = GE_QuadSearchLanes(uint(c.c.x + 0.5));
+            avgBlocker = GE_QuadSearchAverageBlocker(lanes, sc, 0, ivec2(kFieldSize), c.a.xy, c.a.z, c.b.xy, c.b.z,
+                                                     searchTaps);
+        }
+        bool foundNone = needsSearch && avgBlocker < 0.0;
+        float verdictShadow = (verdict == kPcssQueryLit) ? 1.0 : 0.0;
+        float today = needsSearch ? FullFilter(c.a.xy, c.a.z, c.b.xy, sc, c.b.z, f) : verdictShadow;
+        float quadShared = needsSearch ? FilterField(avgBlocker, c.a.xy, c.a.z, c.b.xy, sc, f) : verdictShadow;
+        results[i] = vec4(today, quadShared, float(gl_SubgroupInvocationID & 3u) + (foundNone ? 4.0 : 0.0),
+                          float(bitCount(lanes)));
+    }
+    else if (op == 6u)
+    {
+        uint leftOut = 1u << uint(c.a.x + 0.5);
+        uint lanes = GE_QuadSearchLanesAmong(uint(c.a.y + 0.5), GE_QuadActiveLanes() & ~leftOut);
+        results[i] = vec4(float(lanes), float(gl_SubgroupInvocationID & 3u), 0.0, 0.0);
     }
 }

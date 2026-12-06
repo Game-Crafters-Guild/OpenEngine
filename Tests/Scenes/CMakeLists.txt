@@ -1,10 +1,7 @@
-# Tests/Scenes/ — manually-runnable benchmark / stress reference scenes.
-#
-# Each subdirectory is a self-contained editor project (open with
-# `--project Tests/Scenes/<Name>`) used to measure GPU-driven rendering
-# performance against known scenes. Source assets are fetched on demand from
-# the Khronos glTF-Sample-Assets repo via opt-in custom targets so the engine
-# repo stays small and fresh clones don't trigger multi-megabyte downloads.
+# Tests/Scenes/: benchmark reference scenes, each an editor project with opt-in targets that bring
+# its content (Sponza and ABeautifulGame fetch it, ForestBench generates it into the build root).
+# Each subdirectory's README.md says how to fetch or stage it and how to open it.
 
 add_subdirectory(Sponza)
 add_subdirectory(ABeautifulGame)
+add_subdirectory(ForestBench)

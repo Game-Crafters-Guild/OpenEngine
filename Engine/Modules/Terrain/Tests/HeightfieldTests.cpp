@@ -1,10 +1,13 @@
 #include "Terrain/Heightfield.h"
+#include "Terrain/TerrainNoiseFrame.h"
+#include "Terrain/TerrainNoiseStack.h"
 
 #include <gtest/gtest.h>
 
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <set>
 
 using namespace GameEngine;
 using namespace GameEngine::Terrain;
@@ -66,6 +69,15 @@ TEST(HeightfieldTests, SampleBilinear_ClampEdges)
     // Values outside [0,1] should clamp
     EXPECT_FLOAT_EQ(hf.SampleBilinear(-0.1f, 0.5f), 1.0f);
     EXPECT_FLOAT_EQ(hf.SampleBilinear(1.1f, 0.5f), 1.0f);
+}
+
+TEST(HeightfieldTests, SampleBilinearTexel_TexelOutsideTheFieldReadsTheEdgeSample)
+{
+    HeightfieldData hf(3, 3, 0.0f);
+    hf.SetSample(0, 2, 4.0f);
+    // Both X taps of texel -3 clamp to sample 0, both Z taps of texel 5 to sample 2.
+    EXPECT_FLOAT_EQ(hf.SampleBilinearTexel(-3, 0.5f, 2, 0.0f), 4.0f);
+    EXPECT_FLOAT_EQ(hf.SampleBilinearTexel(0, 0.0f, 5, 0.5f), 4.0f);
 }
 
 namespace
@@ -199,6 +211,43 @@ TEST(HeightfieldTests, FillRegionWithNoise_MatchesFullFillInRegion)
                     << "region fill touched sample outside region at (" << x << ", " << z << ")";
         }
     }
+}
+
+namespace
+{
+// The distinct values of 1,001 world-space noise samples 1 mm apart along X, in a frame at `anchor` on both axes.
+// The line starts 3.3 m into the frame: at a lattice node of every octave, as the frame's origin is, the slope is 0.
+std::size_t DistinctNoiseValuesOverOneMeter(float32 anchor)
+{
+    constexpr uint32 kSamples = 1001;
+    HeightfieldData field(kSamples, 2, 0.0f);
+    field.FillRegionWithNoiseWorldSpace(TerrainNoiseStack{}, anchor, anchor, 3.3f, 3.3f, 1.0f, 1.0f, 0, 0,
+                                        static_cast<int32>(kSamples) - 1, 0, 0.0f);
+    std::set<float32> values;
+    for (uint32 x = 0; x < kSamples; ++x)
+        values.insert(field.GetSample(x, 0));
+    return values.size();
+}
+} // namespace
+
+// The base noise keeps its detail far from the origin: 1 mm steps give distinct values, as they do at the origin.
+// A 32-bit world argument has a step of 7.8 mm at 100 km, 62.5 mm at 1,000 km and 0.5 m at an Earth radius.
+TEST(HeightfieldTests, WorldSpaceNoiseFarFromTheOriginKeepsItsMillimeterDetail)
+{
+    constexpr std::size_t kMinDistinct = 990;
+    EXPECT_GE(DistinctNoiseValuesOverOneMeter(0.0f), kMinDistinct) << "the instrument: the origin itself";
+    // Whole sectors of 1,024 m near 100 km, 1,000 km and the Earth's radius.
+    for (const float32 anchor : {98.0f * 1024.0f, 977.0f * 1024.0f, 6222.0f * 1024.0f})
+        EXPECT_GE(DistinctNoiseValuesOverOneMeter(anchor), kMinDistinct) << "anchor " << anchor << " m";
+}
+
+// A default frame is the world frame of the default stack: it holds an anchor for each of the stack's octaves.
+TEST(HeightfieldTests, ADefaultNoiseFrameSamplesAsTheWorldFrameOfTheDefaultStack)
+{
+    const TerrainNoiseFrame defaultFrame;
+    const TerrainNoiseFrame worldFrame(TerrainNoiseStack{}, {0.0f, 0.0f});
+    EXPECT_EQ(SampleWorldSpaceNoise(defaultFrame, {137.25f, -411.5f}),
+              SampleWorldSpaceNoise(worldFrame, {137.25f, -411.5f}));
 }
 
 TEST(HeightfieldTests, FillRegionWithNoise_ClampsOutOfRangeRegion)

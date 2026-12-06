@@ -20,11 +20,14 @@ namespace GameEngine::Ocean
 /// The keywords of its pass that the surface compiles in; the other pass keywords leave its program
 /// unchanged. HeightFog: the surface takes the view's height fog by its own distance.
 /// SSSRNormalRoughness: the pass keeps writing the screen-space reflection slices, so the
-/// reflections replace the water's own reflection.
+/// reflections replace the water's own reflection. SkyLightSphere: the water takes a spherical planet's
+/// sky light. SkyLightFlatHeight: the water takes a flat planet's sky light by height.
 inline constexpr Rendering::MaterialKeyword kOceanSurfacePassKeywords =
-    Rendering::MaterialKeyword::HeightFog | Rendering::MaterialKeyword::SSSRNormalRoughness;
+    Rendering::MaterialKeyword::HeightFog | Rendering::MaterialKeyword::SSSRNormalRoughness |
+    Rendering::MaterialKeyword::SkyLightSphere | Rendering::MaterialKeyword::SkyLightFlatHeight;
 
-/// The number of subsets of kOceanSurfacePassKeywords: the surface registers once per subset.
+/// The number of subsets of kOceanSurfacePassKeywords: the surface registers once per subset that a pass
+/// draws with, on first use. A pass never holds both sky light keywords.
 inline constexpr std::size_t kOceanSurfacePassKeywordSetCount =
     std::size_t{1} << std::popcount(static_cast<std::uint64_t>(kOceanSurfacePassKeywords));
 

@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "Rendering/Materials/MaterialBuildContext.h"
@@ -34,6 +36,9 @@ struct MaterialBuildResult
     // every later failure; 0 when the build stopped earlier. A cook records it beside the package
     // it built (ShaderProgramIndex).
     uint64_t programIndexKey = 0;
+    // The device shader inputs this variant's program reads (DeviceShaderInputsReadBy). A cook records them with
+    // the key, so a runtime can count the cooked programs its device composes as the cook's device did.
+    DeviceShaderInputMask programIndexDeviceInputs = 0;
 
     // Populated on success.
     std::unique_ptr<ShaderPackage, ShaderPackageDeleter> package;
@@ -82,5 +87,13 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
                                                  ShaderSourceKind kind,
                                                  MaterialKeyword pipelineKeywords = MaterialKeyword::None,
                                                  VertexAttributeFlags meshVertexFlags = VertexAttributeFlags::None);
-} // namespace GameEngine::Rendering
 
+// The content key of the program a build of `doc` with these keywords and vertex flags composes, by
+// ShaderCompileService::ComputeProgramKey, with each define named in `droppedDefines` left out of every
+// stage. The far form's bake keys its capture program this way and leaves out the process-wide profile
+// defines, so the editor and the build compute one key. Composes and reads sources; compiles nothing.
+bool ComputeMaterialProgramKey(const GameEngine::MaterialDocument& doc, const std::filesystem::path& materialPath,
+                               const MaterialBuildContext& context, MaterialKeyword pipelineKeywords,
+                               VertexAttributeFlags meshVertexFlags, std::span<const std::string_view> droppedDefines,
+                               std::string& outKey, std::vector<std::string>& errors);
+} // namespace GameEngine::Rendering

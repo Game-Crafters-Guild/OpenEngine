@@ -2,6 +2,7 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/FileWatchingService.h"
+#include "FileSystem/FileReadQueue.h"
 #include "FileWatcher/FileWatcher.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
@@ -54,8 +55,9 @@ protected:
         std::filesystem::create_directories(root);
 
         jobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        readQueue = std::make_unique<FileSystem::FileReadQueue>(*jobSystem);
         assetManager = std::make_unique<AssetManager>();
-        ASSERT_TRUE(assetManager->Initialize(root, jobSystem.get()));
+        ASSERT_TRUE(assetManager->Initialize(root, readQueue.get()));
 
         // Start centralized file watching (AssetManager is subscribed).
         FileWatchingService::GetInstance().StartWatching();
@@ -71,12 +73,14 @@ protected:
         }
 
         FileWatchingService::GetInstance().StopWatching();
+        readQueue.reset();
         jobSystem.reset();
         std::filesystem::remove_all(root);
     }
 
     std::filesystem::path root;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> jobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> readQueue;
     std::unique_ptr<AssetManager> assetManager;
 };
 

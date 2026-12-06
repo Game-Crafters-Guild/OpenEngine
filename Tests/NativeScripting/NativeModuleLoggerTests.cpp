@@ -42,7 +42,7 @@ void RejectLoggingModule(bool drainFirst, bool logOnDetach)
     const auto dll = fs::path(executable).parent_path() / "NativeLoggerModuleProbe.dll";
     const auto root =
         fs::temp_directory_path() / ("ge_logger_module_" + std::to_string(::GetCurrentProcessId()));
-    Check(ns::WriteBuildCacheRecord(root / "NativeScripts" / "build",
+    Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
                                     ns::BuildCacheRecord{"logger-test", dll.generic_string(), "",
                                                          ns::EngineBuildIdentity()}),
           "could not create isolated build record");
@@ -54,7 +54,7 @@ void RejectLoggingModule(bool drainFirst, bool logOnDetach)
     auto* spy = sink.get();
     Logger::Log::AddSink(std::move(sink));
     Logger::Log::Flush();
-    std::unique_lock sinkLock(Logger::Log::GetStateForSharing()->Mutex);
+    std::unique_lock sinkLock(Logger::Log::GetStateForSharing()->SinkWriteMutex);
     LoggerModuleProbeStats stats;
     std::uint64_t mappedBase = 0;
     ns::NativeScriptManager manager;

@@ -1,6 +1,7 @@
 #include "Projects/ProjectCatalog.h"
 
 #include "Logger/Logger.h"
+#include "Types/ColorUtils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -89,26 +90,12 @@ std::string GetString(const nlohmann::json& obj, const char* key)
     return it != obj.end() && it->is_string() ? it->get<std::string>() : std::string{};
 }
 
+// A catalog accent is "#RRGGBB"; any other text is 0, no accent.
 uint32_t ParseAccentColor(const std::string& hex)
 {
-    if (hex.size() != 7 || hex[0] != '#')
+    if (!hex.starts_with('#'))
         return 0;
-    uint32_t rgb = 0;
-    for (size_t i = 1; i < hex.size(); ++i)
-    {
-        const char c = hex[i];
-        uint32_t nibble = 0;
-        if (c >= '0' && c <= '9')
-            nibble = static_cast<uint32_t>(c - '0');
-        else if (c >= 'a' && c <= 'f')
-            nibble = static_cast<uint32_t>(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F')
-            nibble = static_cast<uint32_t>(c - 'A' + 10);
-        else
-            return 0;
-        rgb = (rgb << 4) | nibble;
-    }
-    return 0xFF000000u | rgb;
+    return ColorUtils::ParseHexColor(hex, ColorUtils::HexColorForm::Rgb).value_or(0);
 }
 
 } // namespace

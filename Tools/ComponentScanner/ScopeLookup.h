@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <cstddef>
 #include <limits>
 #include <string>
@@ -30,5 +33,13 @@ bool NamesFromScope(std::string_view written, std::string_view qualified, std::s
 // around the scope wins; a single match anywhere else is taken. kNotFound, or kAmbiguous when two
 // tie.
 std::size_t LookUp(std::string_view written, std::string_view scope, const std::vector<std::string>& names);
+
+// How many `using` steps FollowAliases takes before it stops.
+constexpr int kMaxAliasDepth = 8;
+
+// The bare type `written` names after the `using` aliases its last segment names. An alias in
+// `ambiguous` (declared with two targets) or a type with template arguments stops the walk.
+std::string FollowAliases(std::string_view written, const FlatMap<std::string, std::string>& aliases,
+                          const FlatSet<std::string>& ambiguous);
 
 } // namespace GameEngine::ComponentScanner::ScopeLookup

@@ -5,9 +5,10 @@
 
 #include "ECS/Entity.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
-#include <cstdint>
 
 namespace GameEngine::Editor
 {
@@ -35,24 +36,31 @@ class WorldSnapshotCommand final : public IEditorCommand
 
     void Do() override { Redo(); }
 
-    void Undo() override { Apply(m_Before); }
-    void Redo() override { Apply(m_After); }
+    void Undo() override { if (TryUndo() == ReplayResult::Written) NotifyReplay(); }
+    void Redo() override { if (TryRedo() == ReplayResult::Written) NotifyReplay(); }
+    ReplayResult TryUndo() override { return Apply(m_Before) ? ReplayResult::Written : ReplayResult::Refused; }
+    ReplayResult TryRedo() override { return Apply(m_After) ? ReplayResult::Written : ReplayResult::Refused; }
+    std::size_t EstimateMemoryBytes() const override { return m_Before.size() + m_After.size(); }
 
-  private:
-    void Apply(const std::vector<std::uint8_t>& snapshot)
+    void NotifyReplay() override
     {
-        if (!m_World)
-            return;
-        m_World->DeserializeWorld(snapshot);
-        m_World->ProcessCommands();
-
         if (m_Notifications)
         {
             EditorChangeNotifications::WorldStructureChangedEvent e{};
             e.world = m_World;
-            e.kind = EditorChangeNotifications::ChangeKind::Commit;
+            e.kind = EditorChangeNotifications::ChangeKind::UndoRedo;
             m_Notifications->NotifyWorldStructureChanged(e);
         }
+    }
+
+  private:
+    bool Apply(const std::vector<std::uint8_t>& snapshot)
+    {
+        if (!m_World)
+            return false;
+        m_World->DeserializeWorld(snapshot);
+        m_World->ProcessCommands();
+        return true;
     }
 
     std::string m_Name;

@@ -11,6 +11,7 @@
 #include "Editor/Hierarchy/HierarchyEnableState.h"
 #include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "SceneView/SceneViewNoticeOverlay.h"
+#include "Terrain/TerrainInView/TerrainInViewOverlay.h"
 #include "TerrainECS/TerrainEntityProvisioning.h"
 #include "UndoRedo/DuplicateEntitiesCommand.h"
 #include "UndoRedo/GenericEditUndo.h"
@@ -20,6 +21,7 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Logger/Logger.h"
+#include "Types/StringUtils.h"
 
 #include <cstring>
 #include <functional>
@@ -100,14 +102,11 @@ std::vector<ECS::EntityHandle> SwitchTemplateGroundOff(ECS::World& world, UndoRe
 // The switched-off entities by name, as a list: "A", "A and B", "A, B and C".
 std::string SwitchedOffNames(const ECS::World& world, const std::vector<ECS::EntityHandle>& switchedOff)
 {
-    std::string names;
-    for (std::size_t i = 0; i < switchedOff.size(); ++i)
-    {
-        if (i > 0)
-            names += i + 1 == switchedOff.size() ? " and " : ", ";
-        names += EntityDisplayName(world, switchedOff[i]);
-    }
-    return names;
+    std::vector<std::string> names;
+    names.reserve(switchedOff.size());
+    for (const ECS::EntityHandle entity : switchedOff)
+        names.push_back(EntityDisplayName(world, entity));
+    return Join(names, ", ", " and ");
 }
 
 // The notice's text: the switched-off entities by name, and why they are off.
@@ -124,12 +123,12 @@ std::string TurnOnTooltip(const std::string& names)
 }
 
 // The notice's "Turn on": switches `switchedOff` back on as its own undo step. It does nothing when the
-// world with id `worldId` is gone or has started a new handle run (a scene change), because an old
-// handle can then name another entity.
-void TurnGroundBackOn(ECS::World& world, uint64 worldId, uint64 handleEpoch, UndoRedoService* undo,
+// world of `handleRun` is gone or has started a new handle run (a scene change), because an old handle can
+// then name another entity.
+void TurnGroundBackOn(ECS::World& world, ECS::EntityHandleRun handleRun, UndoRedoService* undo,
                       EditorChangeNotifications* notifications, const std::vector<ECS::EntityHandle>& switchedOff)
 {
-    if (ECS::World::FindLiveEntityHandleEpoch(worldId) != handleEpoch)
+    if (!ECS::World::IsEntityHandleRunLive(handleRun))
         return;
     CommitEntityEnabledToggle(world, undo, notifications, switchedOff, true);
 }
@@ -151,7 +150,8 @@ ECS::EntityHandle AddTerrainAndSwitchGroundOff(ECS::World& world, UndoRedoServic
     // entities, and the terrain's data with them; redo revives the same handles.
     if (undo)
         undo->CommitAlreadyApplied(
-            std::make_unique<DuplicateEntitiesCommand>(label, &world, notifications, created, nullptr, nullptr));
+            std::make_unique<DuplicateEntitiesCommand>(label, NewEntitiesKind::Created, &world, notifications, created,
+                                                       nullptr, nullptr));
     if (provisioned)
         outSwitchedOff = SwitchTemplateGroundOff(world, undo, notifications);
     return created.front();
@@ -175,19 +175,25 @@ ECS::EntityHandle CreateTerrainEntity(ECS::World& world, UndoRedoService* undo,
     const char* label = config.Domain == Components::TerrainDomain::Spherical ? kCreatePlanetLabel : kCreateTerrainLabel;
     std::vector<ECS::EntityHandle> switchedOff;
     if (!undo)
-        return AddTerrainAndSwitchGroundOff(world, nullptr, notifications, label, config, relief, switchedOff);
+    {
+        const ECS::EntityHandle created =
+            AddTerrainAndSwitchGroundOff(world, nullptr, notifications, label, config, relief, switchedOff);
+        FrameNewTerrainInView(world, created);
+        return created;
+    }
 
     ECS::EntityHandle terrain{};
     CommitGenericEdit(world, *undo, label, [&]() {
         terrain = AddTerrainAndSwitchGroundOff(world, undo, notifications, label, config, relief, switchedOff);
     });
+    FrameNewTerrainInView(world, terrain);
     if (switchedOff.empty())
         return terrain;
     const std::string names = SwitchedOffNames(world, switchedOff);
     ShowSceneViewNoticeWithAction(GroundOffNotice(names, switchedOff.size()), kTurnOnLabel, TurnOnTooltip(names),
-                                  [&world, worldId = world.GetWorldId(), handleEpoch = world.GetEntityHandleEpoch(),
+                                  [&world, handleRun = world.GetEntityHandleRun(),
                                    undo, notifications, switchedOff]() {
-                                      TurnGroundBackOn(world, worldId, handleEpoch, undo, notifications, switchedOff);
+                                      TurnGroundBackOn(world, handleRun, undo, notifications, switchedOff);
                                   });
     return terrain;
 }
@@ -202,7 +208,8 @@ ECS::EntityHandle CreateGeneratedNoiseVolume(ECS::World& world, UndoRedoService*
     // Created before the command is built, so it is committed as already applied.
     if (undo)
         undo->CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
-            kAddReliefLabel, &world, notifications, std::vector<ECS::EntityHandle>{volume}, nullptr, nullptr));
+            kAddReliefLabel, NewEntitiesKind::Created, &world, notifications, std::vector<ECS::EntityHandle>{volume},
+            nullptr, nullptr));
     return volume;
 }
 

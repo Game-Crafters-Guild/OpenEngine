@@ -19,17 +19,31 @@ const float GE_EMISSION_PAPERWHITE_NITS = 203.0;
 // material and in its camera prepass shape (GE_DEPTH_ONLY_FRAGMENT with GE_PARALLAX_DEPTH_OFFSET),
 // which marches only to write the hit's depth. The other depth-only shapes, the motion and the
 // glass-tint shapes decide coverage (or tint) on the polygon: a light cascade carries no camera view
-// to march along. Coverage stays on the polygon in every shape, so under an alpha test each reads it
-// at the undisplaced UV.
+// to march along. The surface capture of a far representation bakes the polygon too. Coverage stays
+// on the polygon in every shape, so under an alpha test each reads it at the undisplaced UV.
 #if defined(GE_PARALLAX_ENABLED) && !defined(GE_MOTION_VECTORS) && !defined(GE_GLASS_SHADOW_COLOR) \
-    && (!defined(GE_DEPTH_ONLY_FRAGMENT) || defined(GE_PARALLAX_DEPTH_OFFSET))
+    && !defined(GE_SURFACE_CAPTURE) && (!defined(GE_DEPTH_ONLY_FRAGMENT) || defined(GE_PARALLAX_DEPTH_OFFSET))
 #define GE_PARALLAX_MARCH
 #endif
 
-// The relief's depth. Pass keyword ParallaxDepthOffset: a marching variant writes the depth of the
-// relief hit along the view ray as its fragment depth. Pass keyword ParallaxDepthFromPrepass: the
-// colour variant after a prepass that wrote it does not march; it rebuilds the hit from that depth.
-#if defined(GE_PARALLAX_MARCH) && defined(GE_PARALLAX_DEPTH_OFFSET)
+// A surface shaded along the view ray (material keyword SurfaceShadesAlongRay, the far form's quad) has its
+// shaded point behind its polygon, in the shading shapes and in the depth-offset prepass shape. The other
+// depth-only shapes, the motion, the glass-tint and the capture shapes keep the polygon.
+#if defined(GE_SURFACE_SHADES_ALONG_RAY) && !defined(GE_MOTION_VECTORS) && !defined(GE_GLASS_SHADOW_COLOR) \
+    && !defined(GE_SURFACE_CAPTURE) && (!defined(GE_DEPTH_ONLY_FRAGMENT) || defined(GE_PARALLAX_DEPTH_OFFSET))
+#define GE_SHADES_ALONG_RAY
+#endif
+
+// A surface whose pixel stands for many surfaces with normals that spread (the far form's quad, in every shape):
+// SurfaceOutput.meanNormalLength holds the length of the mean of their unit normals, and the lighting reads it.
+#if defined(GE_SURFACE_SHADES_ALONG_RAY)
+#define GE_SURFACE_NORMAL_DISTRIBUTION
+#endif
+
+// The relief's depth. Pass keyword ParallaxDepthOffset: a marching variant, or a surface shaded along the view
+// ray, writes the depth of its shaded point. Pass keyword ParallaxDepthFromPrepass: a marching colour variant
+// after a prepass rebuilds the hit from the depth the prepass wrote.
+#if (defined(GE_PARALLAX_MARCH) || defined(GE_SHADES_ALONG_RAY)) && defined(GE_PARALLAX_DEPTH_OFFSET)
 #define GE_PARALLAX_WRITES_DEPTH
 #endif
 #if defined(GE_PARALLAX_MARCH) && defined(GE_PARALLAX_DEPTH_FROM_PREPASS) && !defined(GE_DEPTH_ONLY_FRAGMENT)
@@ -57,6 +71,9 @@ struct SurfaceInput
     // quantization (0.5 m at Earth radius) shredding UVs and their derivatives.
     vec3 positionRelWS;
     vec3 viewDirWS;     // from surface point toward camera
+    // From the surface point to the eye of the camera that draws the pass, in meters, not normalized. Built
+    // in the frame of positionRelWS, so it is exact at any distance from the world origin.
+    vec3 viewVectorWS;
 
     // Extended fields (populated when the corresponding vertex attributes are present).
     // Adapters set these; surface shaders can read them conditionally.
@@ -92,10 +109,6 @@ struct SurfaceInput
     vec4 uvFootprint;        // xy = d(uv0)/dx, zw = d(uv0)/dy: repeats per pixel
     vec3 positionFootprintX; // d(positionRelWS)/dx: metres per pixel
     vec3 positionFootprintY; // d(positionRelWS)/dy: metres per pixel
-    // Unit, surface to the primary directional light, world space: the light the lighting shades as
-    // its shadowed directional term (Light.uLightDirWorld, which the sky blends sun to moon). Zero
-    // when that light delivers nothing, so the relief casts no shadow toward it.
-    vec3 primaryLightDirectionWS;
 #ifdef GE_PARALLAX_READS_DEPTH
     // Metres along the view ray from the polygon to the depth the camera prepass wrote at this pixel,
     // >= 0: the relief hit, unless something nearer stands inside the relief.
@@ -103,6 +116,12 @@ struct SurfaceInput
     // A bound on the error of prepassDepthOffset, metres (GE_ParallaxOffsetError).
     float prepassDepthOffsetError;
 #endif
+#endif
+#if defined(GE_PARALLAX_MARCH) || defined(GE_LIT_ALONG_RAY)
+    // Unit, surface to the primary directional light, world space: the light the lighting shades as
+    // its shadowed directional term (Light.uLightDirWorld, which the sky blends sun to moon). Zero
+    // when that light delivers nothing and in a shape that shades nothing.
+    vec3 primaryLightDirectionWS;
 #endif
 };
 
@@ -206,6 +225,11 @@ struct SurfaceOutput
     vec3 diffuseTransmissionAlbedo;
 #endif
 
+#ifdef GE_SURFACE_NORMAL_DISTRIBUTION
+    // The length of the mean of the unit normals that the pixel stands for, 0..1, default 1: 1 where they agree,
+    // toward 0 as they spread. normalWS is the direction of that mean. The diffuse light and the irradiance read it.
+    float meanNormalLength;
+#endif
 #ifdef GE_PARALLAX_MARCH
     // How much of the primary directional light reaches the shaded point past the surface's own
     // relief, 0..1 (1 unoccluded). Both lighting paths multiply the primary light's direct term by
@@ -217,13 +241,21 @@ struct SurfaceOutput
 #endif
 #ifdef GE_PARALLAX_WRITES_DEPTH
     // Metres along the view ray from the polygon to the shaded point, >= 0 (the relief is carved
-    // below the polygon); the adapter writes the depth there.
+    // below the polygon); the adapter writes the depth there. Under GE_SHADES_ALONG_RAY the
+    // adapter also lights, shadows and fogs the surface there.
     float depthOffset;
 #endif
 #if defined(GE_PARALLAX_WRITES_DEPTH) && defined(GE_PARALLAX_DEPTH_TOLERANCE)
     // Metres along the view ray one linear step of the march spans: the tolerant colour pass tests a
-    // step nearer than its own hit.
+    // step nearer than its own hit. 0 for a surface that computes its point without steps.
     float depthOffsetStep;
+#endif
+#ifdef GE_LIT_ALONG_RAY
+    // The point that reads the primary light's shadow, which the forward adapter (it defines GE_LIT_ALONG_RAY) hands
+    // to GE_SampleShadow: metres along the view ray from the shaded point, away from the eye, then a lift toward the
+    // light in world units. Both 0 by default. The cascade choice, the fade and the terrain term keep the shaded point.
+    float shadowReceiverAlongRay;
+    float shadowReceiverLift;
 #endif
 #ifdef GE_PARALLAX_READS_DEPTH
     // The depth the prepass wrote at this pixel is not this surface's relief but something in front of
@@ -232,18 +264,30 @@ struct SurfaceOutput
 #endif
 };
 
+// A program whose surface declares specularIor, transmissionWeight or transmissionColor
+// defines GE_SEED_DECLARED_SURFACE_OUTPUT. The composer then defines this function after
+// Props, and it copies each declared one into the default output.
+#ifdef GE_SEED_DECLARED_SURFACE_OUTPUT
+void GE_SeedDeclaredSurfaceOutput(inout SurfaceOutput o);
+#endif
+
+// The interpolated normal of the fragment, world space. The fragment adapter writes it before it calls
+// EvaluateSurface. DefaultSurfaceOutput starts the shading normals from it, so a surface that writes no
+// normal shades with the mesh normal.
+vec3 ge_InterpolatedNormalWS = vec3(0.0, 1.0, 0.0);
+
 SurfaceOutput DefaultSurfaceOutput()
 {
     SurfaceOutput o;
     o.baseColor = vec3(1.0);
     o.metallic = 0.0;
     o.roughness = 0.5;
-    o.normalWS = vec3(0.0, 1.0, 0.0);
-    o.coatNormalWS = vec3(0.0, 1.0, 0.0); // mirrors normalWS; the coat lobe reads it only under GE_COAT_NORMAL_ENABLED
+    o.normalWS = ge_InterpolatedNormalWS;
+    o.coatNormalWS = ge_InterpolatedNormalWS; // mirrors normalWS; the coat lobe reads it only under GE_COAT_NORMAL_ENABLED
     o.emissive = vec3(0.0);
     o.opacity = 1.0;
     o.ao = 1.0;
-    o.bentNormalWS = vec3(0.0, 1.0, 0.0);
+    o.bentNormalWS = ge_InterpolatedNormalWS;
     o.clearCoat = 0.0;
     o.clearCoatRoughness = 0.0;
     o.clearCoatIor = 1.5;
@@ -285,6 +329,9 @@ SurfaceOutput DefaultSurfaceOutput()
     o.diffuseTransmission = 0.0;
     o.diffuseTransmissionAlbedo = vec3(0.0);
 #endif
+#ifdef GE_SURFACE_NORMAL_DISTRIBUTION
+    o.meanNormalLength = 1.0;
+#endif
 #ifdef GE_PARALLAX_MARCH
     o.primaryLightOcclusion = 1.0;
 #endif
@@ -297,8 +344,15 @@ SurfaceOutput DefaultSurfaceOutput()
 #if defined(GE_PARALLAX_WRITES_DEPTH) && defined(GE_PARALLAX_DEPTH_TOLERANCE)
     o.depthOffsetStep = 0.0;
 #endif
+#ifdef GE_LIT_ALONG_RAY
+    o.shadowReceiverAlongRay = 0.0;
+    o.shadowReceiverLift = 0.0;
+#endif
 #ifdef GE_PARALLAX_READS_DEPTH
     o.reliefHidden = false;
+#endif
+#ifdef GE_SEED_DECLARED_SURFACE_OUTPUT
+    GE_SeedDeclaredSurfaceOutput(o);
 #endif
     return o;
 }
@@ -311,6 +365,7 @@ SurfaceInput DefaultSurfaceInput()
     si.positionWS = vec3(0.0);
     si.positionRelWS = vec3(0.0);
     si.viewDirWS = vec3(0.0, 0.0, 1.0);
+    si.viewVectorWS = vec3(0.0, 0.0, 1.0);
     si.uv1 = vec2(0.0);
     si.uv2 = vec2(0.0);
     si.uv3 = vec2(0.0);
@@ -350,11 +405,13 @@ SurfaceInput DefaultSurfaceInput()
     si.uvFootprint = vec4(0.0);
     si.positionFootprintX = vec3(0.0);
     si.positionFootprintY = vec3(0.0);
-    si.primaryLightDirectionWS = vec3(0.0);
 #ifdef GE_PARALLAX_READS_DEPTH
     si.prepassDepthOffset = 0.0;
     si.prepassDepthOffsetError = 0.0;
 #endif
+#endif
+#if defined(GE_PARALLAX_MARCH) || defined(GE_LIT_ALONG_RAY)
+    si.primaryLightDirectionWS = vec3(0.0);
 #endif
     return si;
 }

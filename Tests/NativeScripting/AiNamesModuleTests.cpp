@@ -3,11 +3,14 @@
 // in for a user module (AiNamesProbe.cpp).
 #include "AI/StateTree/StateTreeCompileError.h"
 #include "AIECS/AiRegistry.h"
+#include "AIECS/AiStateTreeProgram.h"
 #include "AIECS/Assets/AiOptionSetData.h"
+#include "AIECS/Assets/AiStateTree/AiStateTreeData.h"
 #include "AIECS/Assets/AiStateTree/AiStateTreeSource.h"
 #include "AIECS/Components/AiAgent.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "GameSDK/AiNames.h"
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeScriptManager.h"
@@ -20,6 +23,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <variant>
+#include <vector>
 
 namespace
 {
@@ -49,7 +54,7 @@ fs::path ExecutableDirectory()
 // Points the build record at `dll` and loads it as the next generation of kModuleId.
 bool LoadProbe(const fs::path& root, const fs::path& dll)
 {
-    Check(ns::WriteBuildCacheRecord(root / "NativeScripts" / "build",
+    Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
                                     ns::BuildCacheRecord{"ai-names-test", dll.generic_string(), "",
                                                          ns::EngineBuildIdentity()}),
           "could not write the build record");
@@ -124,10 +129,26 @@ void LoadRegistersEachNameWithItsCaptionAndUnit()
 
     Check(registry.CheckStateTreeNames(ProbeNames()).empty(), "a name of the probe does not resolve after its load");
     Check(registry.FindEventType("ProbeAlarm") != AIECS::AiRegistry::kNoId, "the probe's event has no id");
+    const uint16 strike = registry.FindCommand("ProbeStrike");
+    Check(strike != AIECS::AiRegistry::kNoId && registry.GetCommand(strike) != nullptr,
+          "the probe's command has no id under its name");
     const std::vector<AIECS::AiRegistry::NamedInput> inputs = registry.GetNamedInputs();
     const auto threat = std::ranges::find(inputs, std::string("ProbeThreat"), &AIECS::AiRegistry::NamedInput::Name);
     Check(threat != inputs.end() && threat->Caption == "Threat level" && threat->Unit == "m",
           "the probe's input does not list its caption and unit");
+    const std::vector<AIECS::AiRegistry::NamedArgument> walk = registry.GetTaskArguments("ProbeWalk");
+    Check(walk.size() == 1 && walk[0].Name == "speed" && walk[0].Type == AIECS::AiArgumentType::Number &&
+              walk[0].Default.has_value() && std::get<float32>(*walk[0].Default) == 1.5f &&
+              walk[0].Caption == "Walk speed" && walk[0].Unit == "m/s",
+          "the probe's task does not list its argument with its type, default, caption and unit");
+    AIECS::AiStateTreeData guard;
+    std::string error;
+    Check(AIECS::ParseAiStateTree(R"({ "root": { "id": 1, "tasks": ["ProbeGuard"] } })", guard, error),
+          "the program of the probe's task with memory does not parse");
+    const AIECS::AiStateTreeProgram* guardProgram =
+        registry.FindStateTree(AIECS::AiRegistry::Get().CompileStateTree(guard));
+    Check(guardProgram != nullptr && guardProgram->Program.GetTaskMemoryCellCount() == 3,
+          "the program does not give the probe's task the 3 memory cells of its macro");
     Finish(root);
 }
 
@@ -148,6 +169,8 @@ void ReloadRetiresTheNamesTheNewerCodeDropped()
     const std::vector<std::string> events = registry.GetEventTypeNames();
     Check(std::ranges::find(events, std::string("ProbeAlarm")) == events.end(),
           "the reload kept the event that the newer code dropped");
+    Check(registry.FindCommand("ProbeStrike") == AIECS::AiRegistry::kNoId,
+          "the reload kept the command that the newer code dropped");
     const std::vector<std::string> conditions = registry.GetConditionNames();
     Check(std::ranges::find(conditions, std::string("ProbeSeesEnemy")) != conditions.end(),
           "the reload retired the condition that the newer code keeps");
@@ -163,5 +186,27 @@ TEST(AiNamesModule, ALoadRegistersEachNameOfTheMacrosWithItsCaptionAndUnit)
 TEST(AiNamesModule, AReloadRetiresTheNamesThatTheNewerCodeDropped)
 {
     EXPECT_EXIT(ReloadRetiresTheNamesTheNewerCodeDropped(), ::testing::ExitedWithCode(0), "");
+}
+
+// The refusal of an unregistered name gives the macro of its kind. A rename of a macro stops the build here, and a
+// change of the table fails the test.
+#if !defined(GE_REGISTER_AI_INPUT)
+#error "GameSDK/AiNames.h has no GE_REGISTER_AI_INPUT: update the table of AIECS::RegistrationMacro and this test"
+#endif
+#if !defined(GE_REGISTER_AI_TASK)
+#error "GameSDK/AiNames.h has no GE_REGISTER_AI_TASK: update the table of AIECS::RegistrationMacro and this test"
+#endif
+#if !defined(GE_REGISTER_AI_CONDITION)
+#error "GameSDK/AiNames.h has no GE_REGISTER_AI_CONDITION: update the table of AIECS::RegistrationMacro and this test"
+#endif
+#if !defined(GE_REGISTER_AI_EVENT)
+#error "GameSDK/AiNames.h has no GE_REGISTER_AI_EVENT: update the table of AIECS::RegistrationMacro and this test"
+#endif
+TEST(AiNamesModule, TheRefusalTextNamesTheGameSdkMacroOfEachKind)
+{
+    EXPECT_EQ(AIECS::RegistrationMacro("input"), "GE_REGISTER_AI_INPUT");
+    EXPECT_EQ(AIECS::RegistrationMacro("task"), "GE_REGISTER_AI_TASK");
+    EXPECT_EQ(AIECS::RegistrationMacro("condition"), "GE_REGISTER_AI_CONDITION");
+    EXPECT_EQ(AIECS::RegistrationMacro("event"), "GE_REGISTER_AI_EVENT");
 }
 } // namespace

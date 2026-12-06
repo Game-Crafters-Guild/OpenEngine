@@ -3,7 +3,7 @@
 //
 // These drive the REAL production function, RenderServices::ComputeViewSseScales
 // — the one ShadowMapRenderFeature folds into the cascade static-cache key and
-// the one MakeViewLODParams feeds to the scatter — rather than the pure helper
+// the one ViewLodPolicy feeds to the scatter — rather than the pure helper
 // alone, because the thing that can actually break is the class lookup, not the
 // arithmetic.
 //
@@ -12,8 +12,10 @@
 // LodSseThresholdToCoverage. Deriving the expectation from the function under
 // test would pass no matter what that function did.
 
+#include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
 #include "Rendering/Camera/CameraTypes.h"
 
 #include <gtest/gtest.h>
@@ -168,7 +170,7 @@ TEST(LodViewBudgetScales, TheTightSkinnedScaleTracksTheOverrideToo)
 
     // The override scales the budget the skinned multiplier then tightens, so
     // characters keep their relationship to props inside the overridden class.
-    const RenderServices::ViewSseScales scales = rs.ComputeViewSseScales(game);
+    const auto scales = rs.ComputeViewSseScales(game);
     EXPECT_FLOAT_EQ(scales.Default, ExpectedScale(5.0f));
     EXPECT_FLOAT_EQ(scales.Tight, ExpectedScale(2.5f));
 }
@@ -188,4 +190,27 @@ TEST(LodViewBudgetScales, AnUnregisteredViewSpendsTheGlobalBudget)
     // would apply the Game override to a view that has no class at all.
     constexpr gr::ViewId kNeverAllocated = 4242u;
     EXPECT_FLOAT_EQ(rs.ComputeViewSseScales(kNeverAllocated).Default, ExpectedScale(10.0f));
+}
+
+// The view's pixel budget is the detail dial of the density budget too: a class that spends half
+// the budget allows twice the triangles per pixel. Mode Off draws LOD0, so it spends no density budget.
+TEST(LodViewBudgetScales, TheDensityBudgetFollowsTheViewsPixelBudgetAndModeOffDropsIt)
+{
+    RenderServices rs;
+    rs.SetLODErrorBudgetPx(10.0f);
+    rs.GetViewLodPolicy().SetDensityBudget(0.25f);
+    const gr::ViewId game = MakeView(rs, "Game", gr::ViewPurpose::Game);
+    const gr::ViewId scene = MakeView(rs, "Scene", gr::ViewPurpose::EditorScene);
+
+    gr::LodViewBudgetOverride budget;
+    budget.Enabled = true;
+    budget.BudgetPercent = 50.0f;
+    rs.SetLODViewBudgetOverride(gr::ViewPurpose::Game, budget);
+
+    EXPECT_FLOAT_EQ(rs.ComputeViewSseScales(game).DensityBudget, 0.5f);
+    EXPECT_FLOAT_EQ(rs.ComputeViewSseScales(scene).DensityBudget, 0.25f);
+
+    rs.GetMeshGPURegistry().SetLodSelectionMode(gr::LodSelectionMode::Off);
+    EXPECT_EQ(rs.ComputeViewSseScales(game).DensityBudget, 0.0f);
+    EXPECT_EQ(rs.ComputeViewSseScales(scene).DensityBudget, 0.0f);
 }

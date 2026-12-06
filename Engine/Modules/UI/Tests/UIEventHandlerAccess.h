@@ -2,7 +2,7 @@
 
 // Test-only census of UIElement's handler table.
 //
-// The table is protected and the public API reports only whether a handler fires, so an
+// The table is private and the public API reports only whether a handler fires, so an
 // entry that is unregistered but never swept — or one that was unregistered out from under
 // a different owner — is invisible from outside. Friended by UIElement (see the
 // `friend struct UIEventHandlerAccess` declaration there), and shared by the suites that

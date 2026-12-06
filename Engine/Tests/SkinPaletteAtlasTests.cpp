@@ -5,12 +5,16 @@
 #include <gtest/gtest.h>
 
 #include "Engine/Rendering/BonePaletteLayout.h"
-#include "Engine/Rendering/SkinPaletteAtlas.h"
 #include "Engine/Rendering/PerFrameWritePool.h"
+#include "Engine/Rendering/SkinPaletteAtlas.h"
+#include "EngineLogCapture.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace GameEngine;
@@ -88,6 +92,290 @@ TEST_F(SkinPaletteAtlasTest, Upload_NullDataOrZeroBones_ReturnsInvalid)
     EXPECT_FALSE(m_atlas.Upload(nullptr, 64).valid);
     float dummy = 0.0f;
     EXPECT_FALSE(m_atlas.Upload(&dummy, 0).valid);
+}
+
+class SkinPaletteAtlasOverflowTest : public ::testing::Test
+{
+  protected:
+    static constexpr uint32_t kCallerBoneCapacity = 64;
+    static constexpr size_t kPoolCapacityBytes =
+        (static_cast<size_t>(SkinPaletteAtlas::kIdentityBoneCount) + kCallerBoneCapacity) *
+        SkinPaletteAtlas::kBytesPerBone;
+
+    void SetUp() override
+    {
+        m_Device = CreateVulkanDeviceFast();
+        if (!m_Device)
+            GTEST_SKIP() << "No Vulkan device available";
+
+        PerFrameWritePoolConfig config{};
+        config.FramesInFlight = 2;
+        auto& bonePalette = config.usages[static_cast<size_t>(FrameWriteUsage::BonePalette)];
+        bonePalette.capacityBytes = kPoolCapacityBytes;
+        bonePalette.maxCapacityBytes = 0;
+        ASSERT_TRUE(m_Pool.Initialize(m_Device.get(), config));
+    }
+
+    void TearDown() override
+    {
+        m_Pool.Shutdown();
+        if (m_Device)
+            m_Device->Shutdown();
+    }
+
+    std::vector<float> MakeIdentityPalette(uint32_t boneCount) const
+    {
+        std::vector<float> palette(static_cast<size_t>(boneCount) * 16u, 0.0f);
+        for (uint32_t boneIndex = 0; boneIndex < boneCount; ++boneIndex)
+        {
+            const size_t base = static_cast<size_t>(boneIndex) * 16u;
+            palette[base + 0] = 1.0f;
+            palette[base + 5] = 1.0f;
+            palette[base + 10] = 1.0f;
+            palette[base + 15] = 1.0f;
+        }
+        return palette;
+    }
+
+    static size_t CountAtlasOverflowWarnings(const std::vector<Logger::LogMessage>& records)
+    {
+        return static_cast<size_t>(std::count_if(
+            records.begin(), records.end(),
+            [](const Logger::LogMessage& record)
+            {
+                return record.Level == Logger::LogLevel::Warning &&
+                       record.Message.find("SkinPaletteAtlas:") != std::string::npos;
+            }));
+    }
+
+    static std::string FirstAtlasOverflowWarning(const std::vector<Logger::LogMessage>& records)
+    {
+        for (const Logger::LogMessage& record : records)
+        {
+            if (record.Level == Logger::LogLevel::Warning &&
+                record.Message.find("SkinPaletteAtlas:") != std::string::npos)
+            {
+                return record.Message;
+            }
+        }
+        return {};
+    }
+
+    std::unique_ptr<IDevice> m_Device;
+    PerFrameWritePool m_Pool;
+    SkinPaletteAtlas m_Atlas;
+};
+
+TEST_F(SkinPaletteAtlasOverflowTest, ExactCapacityFitLogsNoWarningAndZeroDropped)
+{
+    std::vector<Logger::LogMessage> records;
+    TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+    Logger::Log::Warning("SkinPaletteAtlasOverflowTest sink live");
+
+    const std::vector<float> palette32 = MakeIdentityPalette(32);
+
+    m_Pool.BeginFrame(0);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    EXPECT_EQ(m_Atlas.GetMaxBoneCapacity(), static_cast<size_t>(kCallerBoneCapacity));
+    ASSERT_TRUE(m_Atlas.Upload(palette32.data(), 32).valid);
+    ASSERT_NE(m_Atlas.Reserve(32), UINT32_MAX);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(m_Atlas.GetCurrentFrameAllocCount(), 2u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameTotalBones(), kCallerBoneCapacity);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 0u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 0u);
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 0u);
+    EXPECT_GE(records.size(), 1u);
+}
+
+TEST_F(SkinPaletteAtlasOverflowTest, UploadOverflowLogsOncePerEpisodeAndResetsAfterCleanFrame)
+{
+    std::vector<Logger::LogMessage> records;
+    TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+    Logger::Log::Warning("SkinPaletteAtlasOverflowTest sink live");
+
+    const std::vector<float> palette64 = MakeIdentityPalette(64);
+    const std::vector<float> palette16 = MakeIdentityPalette(16);
+    const std::vector<float> palette24 = MakeIdentityPalette(24);
+    const std::vector<float> palette32 = MakeIdentityPalette(32);
+
+    // Frame 0: fill exact capacity, then overflow twice via Upload.
+    m_Pool.BeginFrame(0);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_TRUE(m_Atlas.Upload(palette64.data(), 64).valid);
+    EXPECT_FALSE(m_Atlas.Upload(palette16.data(), 16).valid);
+    EXPECT_FALSE(m_Atlas.Upload(palette24.data(), 24).valid);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(m_Atlas.GetCurrentFrameAllocCount(), 1u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameTotalBones(), 64u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 2u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 40u);
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 1u);
+
+    const std::string firstWarning = FirstAtlasOverflowWarning(records);
+    EXPECT_NE(firstWarning.find("2 palette"), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find("40 bone"), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find("104 requested"), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find("64 allocated"), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find(std::to_string(kCallerBoneCapacity)), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find(std::to_string(kPoolCapacityBytes)), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find("Draw fewer skinned characters at once, or use skeletons with fewer bones."),
+              std::string::npos)
+        << firstWarning;
+    EXPECT_EQ(firstWarning.find("PerFrameWritePoolConfig"), std::string::npos) << firstWarning;
+    EXPECT_EQ(firstWarning.find("maxCapacityBytes"), std::string::npos) << firstWarning;
+    EXPECT_EQ(firstWarning.find("BonePalette ring"), std::string::npos) << firstWarning;
+
+    // Frame 1: consecutive overflow frame in the same episode must not emit another warning.
+    m_Pool.BeginFrame(1);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_TRUE(m_Atlas.Upload(palette64.data(), 64).valid);
+    EXPECT_FALSE(m_Atlas.Upload(palette16.data(), 16).valid);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 1u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 16u);
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 1u);
+
+    // Frame 2: clean frame fits within capacity and resets the episode latch.
+    m_Pool.BeginFrame(2);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_TRUE(m_Atlas.Upload(palette32.data(), 32).valid);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 0u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 0u);
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 1u);
+
+    // Frame 3: overflow again in a new episode; must log a fresh warning.
+    m_Pool.BeginFrame(3);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_TRUE(m_Atlas.Upload(palette64.data(), 64).valid);
+    EXPECT_FALSE(m_Atlas.Upload(palette16.data(), 16).valid);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 1u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 16u);
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 2u);
+}
+
+TEST_F(SkinPaletteAtlasOverflowTest, ReserveOverflowIncrementsDroppedCountsAndLogsOncePerEpisode)
+{
+    std::vector<Logger::LogMessage> records;
+    TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+    Logger::Log::Warning("SkinPaletteAtlasOverflowTest sink live");
+
+    // Frame 0: fill capacity and overflow twice via Reserve.
+    m_Pool.BeginFrame(0);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_NE(m_Atlas.Reserve(64), UINT32_MAX);
+    EXPECT_EQ(m_Atlas.Reserve(16), UINT32_MAX);
+    EXPECT_EQ(m_Atlas.Reserve(8), UINT32_MAX);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(m_Atlas.GetCurrentFrameAllocCount(), 1u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameTotalBones(), 64u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 2u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 24u);
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 1u);
+
+    const std::string warning = FirstAtlasOverflowWarning(records);
+    EXPECT_NE(warning.find("2 palette"), std::string::npos) << warning;
+    EXPECT_NE(warning.find("24 bone"), std::string::npos) << warning;
+    EXPECT_NE(warning.find(std::to_string(kCallerBoneCapacity)), std::string::npos) << warning;
+    EXPECT_NE(warning.find(std::to_string(kPoolCapacityBytes)), std::string::npos) << warning;
+
+    // Frame 1: consecutive Reserve overflow stays muted in the same episode.
+    m_Pool.BeginFrame(1);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_NE(m_Atlas.Reserve(64), UINT32_MAX);
+    EXPECT_EQ(m_Atlas.Reserve(8), UINT32_MAX);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 1u);
+}
+
+TEST_F(SkinPaletteAtlasOverflowTest, OverflowViaUploadAndReserveLogsOncePerEpisodeWithCountsAndLimit)
+{
+    std::vector<Logger::LogMessage> records;
+    TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+    Logger::Log::Warning("SkinPaletteAtlasOverflowTest sink live");
+
+    const std::vector<float> palette32 = MakeIdentityPalette(32);
+    const std::vector<float> palette16 = MakeIdentityPalette(16);
+
+    // Frame 0: fill capacity (32 + 32 = 64), then overflow via Upload (16) and Reserve (24).
+    m_Pool.BeginFrame(0);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_TRUE(m_Atlas.Upload(palette32.data(), 32).valid);
+    ASSERT_NE(m_Atlas.Reserve(32), UINT32_MAX);
+    EXPECT_FALSE(m_Atlas.Upload(palette16.data(), 16).valid);
+    EXPECT_EQ(m_Atlas.Reserve(24), UINT32_MAX);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 2u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 40u);
+
+    // Frame 1: starting the next frame closes frame 0; continuing to overflow must not spam.
+    m_Pool.BeginFrame(1);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_TRUE(m_Atlas.Upload(palette32.data(), 32).valid);
+    ASSERT_TRUE(m_Atlas.Upload(palette32.data(), 32).valid);
+    EXPECT_FALSE(m_Atlas.Upload(palette16.data(), 16).valid);
+
+    // Frame 2: clean frame fits within capacity and closes the overflow episode.
+    m_Pool.BeginFrame(2);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_TRUE(m_Atlas.Upload(palette32.data(), 32).valid);
+
+    Logger::Log::Flush();
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 1u);
+    const std::string firstWarning = FirstAtlasOverflowWarning(records);
+    EXPECT_NE(firstWarning.find("2 palette"), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find("40 bone"), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find(std::to_string(kCallerBoneCapacity)), std::string::npos) << firstWarning;
+    EXPECT_NE(firstWarning.find(std::to_string(kPoolCapacityBytes)), std::string::npos) << firstWarning;
+
+    // Frame 3: overflow again in a new episode; Frame 4 closes frame 3 and must log a second warning.
+    m_Pool.BeginFrame(3);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    ASSERT_NE(m_Atlas.Reserve(64), UINT32_MAX);
+    EXPECT_EQ(m_Atlas.Reserve(16), UINT32_MAX);
+
+    m_Pool.BeginFrame(4);
+    m_Atlas.BeginFrame(m_Pool, 0);
+
+    Logger::Log::Flush();
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 2u);
+}
+
+TEST_F(SkinPaletteAtlasOverflowTest, InvalidArgumentsDoNotIncrementDroppedCountsOrWarn)
+{
+    std::vector<Logger::LogMessage> records;
+    TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+    Logger::Log::Warning("SkinPaletteAtlasOverflowTest sink live");
+
+    const std::vector<float> palette16 = MakeIdentityPalette(16);
+
+    m_Pool.BeginFrame(0);
+    m_Atlas.BeginFrame(m_Pool, 0);
+    EXPECT_FALSE(m_Atlas.Upload(nullptr, 16).valid);
+    EXPECT_FALSE(m_Atlas.Upload(palette16.data(), 0).valid);
+    EXPECT_EQ(m_Atlas.Reserve(0), UINT32_MAX);
+    m_Atlas.EndFrame();
+
+    Logger::Log::Flush();
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedCount(), 0u);
+    EXPECT_EQ(m_Atlas.GetCurrentFrameDroppedBones(), 0u);
+    EXPECT_EQ(CountAtlasOverflowWarnings(records), 0u);
+    EXPECT_GE(records.size(), 1u);
 }
 
 // =============================================================================

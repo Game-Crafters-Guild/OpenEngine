@@ -77,6 +77,7 @@ layout(std140, set = 0, binding = 0) uniform DDGIClassifyParams
     ivec4 uProbeCount;   // xyz = res; w = probeTotal
     vec4 uParams0;       // x = minCellWS
     uvec4 uDispatch0;    // x = probeBase, y = probesThisTick, z = frameIndex (ray-set rotation)
+    ivec4 uGridMinCell;  // xyz = world cell of uGridMinWS (GE_DDGIGridInfo.minCell)
     uvec4 uSwScene;      // x = tlasNodeCount, y = instanceBase, z = tlasBase (float-element offsets), w unused
 } DDGIParams;
 
@@ -336,6 +337,7 @@ void main()
 
     GE_DDGIGridInfo grid;
     grid.gridMinWS = DDGIParams.uGridMinWS.xyz;
+    grid.minCell = DDGIParams.uGridMinCell.xyz;
     grid.gridSizeWS = DDGIParams.uGridSizeWS.xyz;
     grid.probeCount = DDGIParams.uProbeCount.xyz;
     grid.probeTotal = DDGIParams.uProbeCount.w;

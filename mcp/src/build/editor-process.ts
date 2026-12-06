@@ -60,6 +60,7 @@ export interface RenderDocLaunch {
 // state at the executable directory because that mutates and invalidates bundles.
 export function launchEditorProcess(
   exe: string,
+  focused: boolean,
   extraArgs: string[] = [],
   renderdoc?: RenderDocLaunch,
 ): { pid: number | undefined; logFile: string; renderdoccmdLog?: string } {
@@ -67,7 +68,8 @@ export function launchEditorProcess(
   const logDir = path.join(repoRoot(), "build", "mcp-editor-logs");
   fs.mkdirSync(logDir, { recursive: true });
   const logFile = path.join(logDir, "Editor.log");
-  const args = ["-logfile", logFile, ...extraArgs];
+  // --start-unfocused: the person at the machine keeps the keyboard focus while the editor starts.
+  const args = ["-logfile", logFile, ...(focused ? [] : ["--start-unfocused"]), ...extraArgs];
 
   if (renderdoc) {
     fs.mkdirSync(renderdoc.captureDir, { recursive: true });

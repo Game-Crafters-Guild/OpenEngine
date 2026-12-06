@@ -7,11 +7,13 @@
 
 #include "Rendering/Core/QueryPool.h"
 #include "Types/StringId.h"
-#include <vulkan/vulkan.h>
-#include <vector>
+
+#include <cstdint>
+#include <span>
 #include <string>
-#include <chrono>
-#include <unordered_map>
+#include <vector>
+
+#include <vulkan/vulkan.h>
 
 namespace GameEngine {
 namespace Rendering {
@@ -19,23 +21,29 @@ namespace Rendering {
     // Forward declarations
     class VulkanCommandList;
 
-    /**
-     * @brief Vulkan implementation of GPU profiling and query management
-     * 
-     * Provides comprehensive GPU query support for performance profiling,
-     * occlusion testing, and pipeline statistics collection using Vulkan API.
-     * 
-     * Features:
-     * - Timestamp queries for GPU profiling
-     * - Occlusion queries for visibility testing
-     * - Pipeline statistics for performance analysis
-     * - Automatic query pool management
-     * - Frame-based query cycling
-     * - CPU/GPU time correlation
-     */
+    /// @brief Vulkan implementation of GPU profiling and query management.
     class VulkanQueryPool : public IQueryPool {
     public:
-        VulkanQueryPool(VkDevice device, VkPhysicalDevice physicalDevice, const Config& config = {});
+        /// @brief Per-queue-family timestamp width and wrap-safe tick arithmetic.
+        struct TimestampSupport
+        {
+            double PeriodNs = 0.0;
+            std::vector<uint32_t> QueueFamilyValidBits;
+
+            static TimestampSupport FromQueueFamilies(std::span<const VkQueueFamilyProperties> queueFamilies,
+                                                      double periodNs);
+
+            bool AnyFamilySupported() const;
+            bool SupportsQueueFamily(uint32_t queueFamilyIndex) const;
+            uint32_t ValidBitsForQueueFamily(uint32_t queueFamilyIndex) const;
+            bool TrySpanTicks(uint64_t beginTick, uint64_t endTick, uint32_t queueFamilyIndex,
+                              uint64_t& outTicks) const;
+            static bool TrySpanTicksForValidBits(uint64_t beginTick, uint64_t endTick, uint32_t validBits,
+                                                 uint64_t& outTicks);
+        };
+
+        VulkanQueryPool(VkDevice device, VkPhysicalDevice physicalDevice,
+                        TimestampSupport timestampSupport, const Config& config = {});
         ~VulkanQueryPool() override;
 
         // Non-copyable, non-movable
@@ -54,22 +62,20 @@ namespace Rendering {
         void EndFrame() override;
 
         // Query operations
+        bool SupportsTimestamps(const CommandList* commandList) const override;
         uint32_t WriteTimestamp(CommandList* commandList, TimestampPoint point,
                                 const std::string& name = "") override;
-        // vkCmdWriteTimestamp is a pipeline point, so a span's two ends need no
-        // different treatment and TimestampPoint is unused here.
+        // vkCmdWriteTimestamp is a pipeline point, so TimestampPoint is unused here.
         TimestampSemantics GetTimestampSemantics() const override
         {
             return TimestampSemantics::PipelinePoint;
         }
         uint32_t GetTimestampUnitId(uint32_t) const override { return kInvalidTimestampUnit; }
-        bool GetTimestampSpanTicks(uint32_t, uint32_t, uint64_t&) const override { return false; }
-        // Vulkan-specific raw-cmd-buffer variant used by the device's per-frame
-        // bracket (the present-transition cmd buffer doesn't go through a
-        // VulkanCommandList wrapper). Behaves identically to WriteTimestamp:
-        // claims a slot in the current frame's slice, records vkCmdWriteTimestamp,
-        // returns the query index (UINT32_MAX if the slot cap is hit).
-        uint32_t WriteTimestampRaw(VkCommandBuffer cmd, const std::string& name = "");
+        bool GetTimestampSpanTicks(uint32_t beginQuery, uint32_t endQuery,
+                                   uint64_t& outTicks) const override;
+        /// @brief Records a timestamp on a raw command buffer if `queueFamilyIndex` supports timestamps.
+        uint32_t WriteTimestampRaw(VkCommandBuffer commandBuffer, uint32_t queueFamilyIndex,
+                                   const std::string& name = "");
         uint32_t BeginOcclusionQuery(CommandList* commandList, const std::string& name = "") override;
         void EndOcclusionQuery(CommandList* commandList, uint32_t queryIndex) override;
         bool SupportsPipelineStatistics() const override { return m_PipelineStatsSupported; }
@@ -82,7 +88,6 @@ namespace Rendering {
         bool GetPipelineStatsResult(uint32_t queryIndex, PipelineStatistics& outStatistics) const override;
 
         // Statistics and utilities
-        const ProfilingStats& GetProfilingStats() const override;
         double GetTimestampPeriod() const override;
         double TimestampToMs(uint64_t timestamp) const override;
         std::vector<QueryResult> GetAllTimestampResults() const override;
@@ -109,7 +114,7 @@ namespace Rendering {
             StringId NameId = 0;
             QueryType Type;
             uint32_t FrameIndex;
-            std::chrono::high_resolution_clock::time_point CpuTimestamp;
+            uint32_t QueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             bool Active = false;
         };
 
@@ -117,10 +122,9 @@ namespace Rendering {
         std::vector<std::vector<QueryInfo>> m_OcclusionQueries;  // Per frame
         std::vector<std::vector<QueryInfo>> m_PipelineStatsQueries;  // Per frame
 
-        // Cached timestamp values (raw GPU ticks) for recently completed frames.
-        // This lets higher-level systems query per-pass timings without stalling
-        // or issuing many vkGetQueryPoolResults calls.
+        // Cached raw GPU ticks and writing queue family per completed frame slot.
         std::vector<std::vector<uint64_t>> m_CachedTimestampValues; // Per frame
+        std::vector<std::vector<uint32_t>> m_CachedTimestampQueueFamilies; // Per frame
         std::vector<bool> m_CachedTimestampValuesValid;             // Per frame
 
         // The counters of each slot's queries as of that slot's last collection,
@@ -134,13 +138,12 @@ namespace Rendering {
         uint32_t m_CurrentPipelineStatsQuery = 0;
 
         // Device properties
-        double m_TimestampPeriod = 1.0;
+        TimestampSupport m_TimestampSupport;
         bool m_TimestampSupported = false;
         bool m_OcclusionSupported = false;
         bool m_PipelineStatsSupported = false;
-
-        // Statistics
-        ProfilingStats m_ProfilingStats;
+        // One warning for a slot whose recorded query never executed; later ones are silent.
+        bool m_ReportedUnavailableSlot = false;
 
         // Private implementation methods
         bool CreateQueryPools();

@@ -9,13 +9,15 @@
 #include "Scene/PrefabLibrary.h"
 #include "Scene/SceneDoc.h"
 #include "Types/FlatMap.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -98,6 +100,13 @@ struct PlacedPrefab
     std::vector<std::pair<std::string, ECS::EntityHandle>> members;
 };
 
+// Resolves the template of `section` into `placement`'s library (reusing a resident one) and writes
+// its entity count to `outCount`. False, with the failure recorded, when the template cannot be built.
+bool ResolveInstanceEntityCount(PrefabPlacement& placement, const SceneReadContext& ownerContext,
+                                const std::filesystem::path& ownerFile, const SceneDoc& ownerDoc,
+                                const SceneDoc::PrefabInstanceSection& section, std::size_t& outCount,
+                                const LoadFailure& failure);
+
 // Places the prefab `section` names at `instancePath`; the section's override lines are the caller's.
 bool PlaceInstanceSection(PrefabPlacement& placement, const SceneReadContext& ownerCtx,
                           const std::filesystem::path& ownerFile, const SceneDoc& ownerDoc,
@@ -114,6 +123,19 @@ std::string PathAsSpelledOnDisk(const std::filesystem::path& file, const std::fi
 const PrefabTemplate* BuildTemplateFromFile(PrefabLibrary& library, const std::filesystem::path& path,
                                             const GUID& source, const SceneLoadOptions& options, std::string& error);
 
+// A prefab file whose template is built: its path (absolute, lexically normal) and its asset GUID, or null.
+struct PrefabFileToBuild
+{
+    std::filesystem::path Path;
+    GUID Source;
+};
+
+// Builds the template of each of `files` into `library`, as BuildTemplateFromFile does, through one
+// placement: a prefab nested in several of them is read once. Returns one error for each file, in order:
+// empty when its template was built.
+std::vector<std::string> BuildTemplatesFromFiles(PrefabLibrary& library, std::span<const PrefabFileToBuild> files,
+                                                 const SceneLoadOptions& options);
+
 // Holds in `library`, for `world`, every prefab a PrefabRef field of `entities` (in `world`) names,
 // building the ones that are not resident through `options.Read.AssetResolver` (and, through their own
 // PrefabRef fields, the prefabs they name). A prefab that cannot be read is logged and skipped.
@@ -127,7 +149,7 @@ ECS::EntityHandle SpawnTemplate(ECS::World& world, const PrefabLibrary& library,
                                 ECS::EntityRemap& remap);
 
 // The scene identities `world` uses, so a new instance gets an id no entity has.
-std::unordered_set<std::string> CollectSceneIdentities(ECS::World& world);
+FastHashSet<std::string, StringHash, std::equal_to<>> CollectSceneIdentities(ECS::World& world);
 
 // Places every [prefab] section of `doc` and applies its override lines.
 bool PlaceSceneInstances(PrefabPlacement& placement, SceneReadContext& sceneCtx,

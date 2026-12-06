@@ -1,9 +1,9 @@
 #include "BackgroundImageUpload.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/TextureAsset.h"
 #include "Assets/TextureCook.h"
 #include "Engine/Rendering/TextureMipUpload.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"

@@ -3,6 +3,7 @@
 #include "AIECS/AiTaskContext.h"
 #include "AIECS/AiTestWorld.h"
 #include "AIECS/Components/AiAgent.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/ModuleRegistration.h"
 #include "ECS/World.h"
 #include "EngineLogCapture.h"
@@ -92,7 +93,7 @@ TEST(AiModuleRegistrationTests, AbortedLoadRemovesItsTaskAndTheAgentIsSkippedWit
 {
     ResetCounters();
     AIECS::AiRegistry registry;
-    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiInputThreading::CallingThread);
+    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiCallThreading::CallingThread);
     const uint16 program = MakeProgram(registry, RegisterWork(registry, 1, &TickFirst), input);
     AIECS::AiTestWorld test(registry, 1);
     const ECS::EntityHandle agent = CreateAgent(test.GetWorld(), program);
@@ -117,7 +118,7 @@ TEST(AiModuleRegistrationTests, NewerGenerationReplacesTheTaskAndKeepsItsId)
 {
     ResetCounters();
     AIECS::AiRegistry registry;
-    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiInputThreading::CallingThread);
+    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiCallThreading::CallingThread);
     const uint16 first = RegisterWork(registry, 1, &TickFirst);
     const uint16 program = MakeProgram(registry, first, input);
     AIECS::AiTestWorld test(registry, 1);
@@ -136,7 +137,7 @@ TEST(AiModuleRegistrationTests, AbortedLoadRestoresTheTaskItReplaced)
 {
     ResetCounters();
     AIECS::AiRegistry registry;
-    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiInputThreading::CallingThread);
+    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiCallThreading::CallingThread);
     const uint16 first = RegisterWork(registry, 1, &TickFirst);
     const uint16 program = MakeProgram(registry, first, input);
     AIECS::AiTestWorld test(registry, 1);
@@ -156,17 +157,130 @@ TEST(AiModuleRegistrationTests, AbortedLoadRestoresTheTaskItReplaced)
 TEST(AiModuleRegistrationTests, ReloadRemovesWhatTheNewerGenerationDidNotRegister)
 {
     AIECS::AiRegistry registry;
-    const uint16 engineCommand = registry.RegisterCommand(&ApplyNothing);
+    const uint16 engineCommand = registry.RegisterCommand(&ApplyNothing, {});
     ECS::SetActiveRegistrationModule(kModule, 1);
-    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiInputThreading::CallingThread, "Distance");
-    const uint16 command = registry.RegisterCommand(&ApplyNothing);
+    const uint16 input = registry.RegisterInput(&ReadOne, AIECS::AiCallThreading::CallingThread, "Distance");
+    const uint16 command = registry.RegisterCommand(&ApplyNothing, {});
     registry.RegisterSensor(&SenseNothing);
     ECS::ClearActiveRegistrationModule();
 
     registry.RetireSupersededModuleRegistrations(kModule, 2);
 
-    EXPECT_EQ(registry.GetInput(input), nullptr);
+    EXPECT_FALSE(registry.HasInput(input));
     EXPECT_EQ(registry.GetCommand(command), nullptr);
     EXPECT_EQ(registry.GetSensors()[0], nullptr);
     EXPECT_EQ(registry.GetCommand(engineCommand), &ApplyNothing);
+}
+
+// The engine registers Wait and MoveTo when it loads. A game module that registers either name gets an error that
+// states the fix, and the programs keep the engine's task.
+TEST(AiModuleRegistrationTests, AGameModuleCannotTakeTheNameOfAnEngineTask)
+{
+    AIECS::AiRegistry& registry = AIECS::AiRegistry::Get();
+    const std::vector<std::string> before = registry.GetTaskNames();
+    ASSERT_EQ(std::ranges::count(before, std::string("Wait")), 1);
+    ASSERT_EQ(std::ranges::count(before, std::string("MoveTo")), 1);
+
+    std::vector<std::string> lines;
+    uint16 wait = 0;
+    uint16 moveTo = 0;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        ECS::SetActiveRegistrationModule(kModule, 1);
+        wait = registry.RegisterTask({nullptr, &TickFirst, nullptr, "Wait"});
+        moveTo = registry.RegisterTask({nullptr, &TickFirst, nullptr, "MoveTo"});
+        ECS::ClearActiveRegistrationModule();
+        Logger::Log::Flush();
+    }
+
+    EXPECT_EQ(wait, AIECS::AiRegistry::kNoId);
+    EXPECT_EQ(moveTo, AIECS::AiRegistry::kNoId);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "the task 'Wait' is registered by the engine, so no task is added. "
+                                                   "Give the task a name of its own."),
+              1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "the task 'MoveTo' is registered"), 1u);
+    EXPECT_EQ(registry.GetTaskNames(), before);
+}
+
+namespace
+{
+
+void ApplyOther(ECS::World&, ECS::EntityHandle, const AIECS::AiCommand&)
+{
+}
+
+// Registers the command "Strike" with `apply` as generation `generation` of `module`.
+uint16 RegisterStrike(AIECS::AiRegistry& registry, const char* module, uint64 generation, AIECS::AiCommandFunction apply)
+{
+    ECS::SetActiveRegistrationModule(module, generation);
+    const uint16 id = registry.RegisterCommand(apply, "Strike");
+    ECS::ClearActiveRegistrationModule();
+    return id;
+}
+
+} // namespace
+
+// A command with a name is found by the name, and a reload of its module keeps its id and runs the new code.
+TEST(AiModuleRegistrationTests, ACommandIsFoundByItsNameAndAReloadKeepsItsId)
+{
+    AIECS::AiRegistry registry;
+    const uint16 unnamed = registry.RegisterCommand(&ApplyNothing, {});
+    const uint16 strike = RegisterStrike(registry, kModule, 1, &ApplyNothing);
+
+    EXPECT_EQ(registry.FindCommand("Strike"), strike);
+    EXPECT_NE(strike, unnamed);
+    EXPECT_EQ(registry.FindCommand(""), AIECS::AiRegistry::kNoId);
+    EXPECT_EQ(RegisterStrike(registry, kModule, 2, &ApplyOther), strike);
+    registry.RetireSupersededModuleRegistrations(kModule, 2);
+    EXPECT_EQ(registry.FindCommand("Strike"), strike);
+    EXPECT_EQ(registry.GetCommand(strike), &ApplyOther);
+}
+
+// A command name that the engine, another module or another load has is refused with the fix, and the first command
+// stays.
+TEST(AiModuleRegistrationTests, ACommandNameOfAnotherOwnerIsRefusedWithTheFix)
+{
+    AIECS::AiRegistry registry;
+    const uint16 strike = registry.RegisterCommand(&ApplyNothing, "Strike");
+    ECS::SetActiveRegistrationModule(kModule, 1);
+    registry.RegisterCommand(&ApplyNothing, "Guard");
+    ECS::ClearActiveRegistrationModule();
+
+    std::vector<std::string> lines;
+    uint16 fromModule = 0;
+    uint16 fromOtherModule = 0;
+    uint16 fromLoad = 0;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        fromModule = RegisterStrike(registry, kModule, 1, &ApplyOther);
+        ECS::SetActiveRegistrationModule("OtherAiModule", 1);
+        fromOtherModule = registry.RegisterCommand(&ApplyOther, "Guard");
+        ECS::ClearActiveRegistrationModule();
+        fromLoad = RegisterStrike(registry, "managed:Game", 3, &ApplyOther);
+        Logger::Log::Flush();
+    }
+
+    EXPECT_EQ(fromModule, AIECS::AiRegistry::kNoId);
+    EXPECT_EQ(fromOtherModule, AIECS::AiRegistry::kNoId);
+    EXPECT_EQ(fromLoad, AIECS::AiRegistry::kNoId);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "AiRegistry::RegisterCommand: the command 'Strike' is registered by "
+                                                   "the engine, so no command is added. Give the command a name of "
+                                                   "its own."),
+              2u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "the command 'Guard' is registered by module 'FakeAiModule'"), 1u);
+    EXPECT_EQ(registry.GetCommand(strike), &ApplyNothing);
+    EXPECT_EQ(registry.FindCommand("Strike"), strike);
+}
+
+// The close of a load gives the name back to the load that it replaced, which is still open.
+TEST(AiModuleRegistrationTests, AClosedLoadGivesTheCommandNameBackToTheLoadItReplaced)
+{
+    AIECS::AiRegistry registry;
+    const uint16 strike = RegisterStrike(registry, kModule, 1, &ApplyNothing);
+    EXPECT_EQ(RegisterStrike(registry, kModule, 2, &ApplyOther), strike);
+
+    EXPECT_TRUE(registry.RetireModuleLoad(kModule, 2));
+
+    EXPECT_EQ(registry.FindCommand("Strike"), strike);
+    EXPECT_EQ(registry.GetCommand(strike), &ApplyNothing);
 }

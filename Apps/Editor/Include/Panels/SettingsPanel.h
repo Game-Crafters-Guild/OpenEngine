@@ -1,17 +1,17 @@
 #pragma once
 
+#include "Editor/Settings/SettingsRowVisibility.h"
 #include "UI/Controls/DockPanel.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/EditorSearchBars.h"
 #include "ColorPicker/ColorPickerScope.h"
 #include "InspectorRegistry.h"
 #include "UI/Interaction/Selection.h"
+#include "Types/FlatMap.h"
 #include <memory>
 #include <filesystem>
 #include <string>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <functional>
@@ -32,6 +32,7 @@ class Toggle;
 class Checkbox;
 class UIElement;
 class ScrollView;
+class SettingsTreeDataProvider;
 
 namespace Editor
 {
@@ -56,12 +57,12 @@ enum class SettingsCategory : uint64_t {
     VersionControl = 104,  // Parent category for VCS settings
     Rendering = 108,       // Project rendering settings (pipeline, quality, etc.)
     Tags = 109,            // Project tags (name + color for asset labeling)
-    Scene = 117,           // Scene auto-save backup (Project Settings)
     Physics = 118,         // Physics world settings (gravity, stepping, etc.)
     HDROutput = 120,       // Project HDR output settings and display diagnostics
     AssetImport = 121,      // Project asset import defaults
-    // 110 (Build, with its per-platform children) migrated to
-    // EditorSettingsRegistry — see Editor/Settings/BuildSettingsPage.h.
+    // 110 is reserved: the Build page and its platform pages register through EditorSettingsRegistry
+    // (Editor/Settings/BuildSettingsPage.h).
+    // 117 is reserved: the Scene page registers through EditorSettingsRegistry (Scene/SceneAutoSaveSettings.h).
     // User Settings subcategories
     Script = 200,
     UI = 201,
@@ -108,65 +109,6 @@ inline bool IsRegistrySettingsCategory(SettingsCategory category)
     return value >= kRegistrySettingsCategoryBase &&
            value < kRegistrySettingsCategoryBase + kRegistrySettingsCategoryMaxCount;
 }
-
-// Data provider for the settings tree
-class SettingsTreeDataProvider : public TreeChangeTrackingProvider {
-public:
-    SettingsTreeDataProvider();
-    
-    int GetRootCount() const override;
-    TreeId GetRootId(int index) const override;
-    int GetChildCount(TreeId parent) const override;
-    TreeId GetChildId(TreeId parent, int index) const override;
-    const char* GetLabel(TreeId id) const override;
-    bool IsExpandable(TreeId id) const override;
-
-    /** Returns set of tree ids that should be expanded so every node whose label contains \p query (case-insensitive) is visible. */
-    std::unordered_set<TreeId> GetAncestorIdsToExpandForSearch(const std::string& query) const;
-
-    /** Returns set of tree ids that should be expanded so every node in \p nodeIds is visible (ancestors of each node). */
-    std::unordered_set<TreeId> GetAncestorIdsToExpandForNodes(const std::unordered_set<TreeId>& nodeIds) const;
-
-    /**
-     * Appends categories for tree nodes whose titles match \p lowerQuery (already lowercased),
-     * in DFS order from roots. Skips ids already present in \p seen (typically curated search hits).
-     */
-    void AppendCategoriesMatchingTreeLabels(const std::string& lowerQuery,
-                                            std::vector<SettingsCategory>& outCategories,
-                                            std::unordered_set<SettingsCategory>& seen) const;
-
-    /**
-     * Row class of each registered category, indexed by its id minus
-     * kRegistrySettingsCategoryBase; empty where the category declares none.
-     * Filled by RefreshRegistryNodes, which runs before a registry id can
-     * enter the tree's flat list and on each registration, so a bound
-     * registry row always has its class here. Takes no registry snapshot.
-     */
-    const std::vector<std::string>& GetRegistryRowClasses() const { return m_RegistryRowClasses; }
-
-private:
-    struct TreeNode {
-        std::string Label;
-        std::vector<TreeId> Children;
-        bool Expandable = false;
-    };
-
-    // Rebuilds the dynamic per-provider VCS tab nodes from the
-    // EditorVcsProviderRegistry so tabs registered after construction (package
-    // modules load at project open) appear on the next tree query.
-    void RefreshVcsProviderNodes() const;
-
-    // Same for categories registered through Editor::EditorSettingsRegistry:
-    // upserts one node per snapshot entry and re-merges each root's children.
-    void RefreshRegistryNodes() const;
-
-    mutable std::unordered_map<TreeId, TreeNode> m_Nodes;
-    mutable std::vector<std::string> m_RegistryRowClasses;
-    std::vector<TreeId> m_Roots;
-    // Hand-built children per root, captured at construction; registered
-    // categories merge into these on every refresh.
-    mutable std::unordered_map<TreeId, std::vector<TreeId>> m_LegacyRootChildren;
-};
 
 enum class LayoutMode {
     Vertical,    // Tree on top, content below
@@ -397,7 +339,6 @@ private:
     void CreateAudioSettingsContent();
     void CreateCameraSettingsContent();
     void SyncCameraSettingsControls();
-    void CreateSceneSettingsContent();
     void CreateAnimationSettingsContent();
     void CreateInputSettingsContent();
     void CreateAssetImportSettingsContent();
@@ -596,7 +537,7 @@ private:
     SettingsCategory m_CurrentCategory = SettingsCategory::UIAppearance;
     
     // Track last used child for each parent category
-    std::unordered_map<SettingsCategory, SettingsCategory> m_LastUsedChild;
+    FlatMap<SettingsCategory, SettingsCategory> m_LastUsedChild;
     
     // Track last panel height for responsive updates
     float m_LastPanelHeight = 0.0f;
@@ -685,9 +626,9 @@ private:
     };
     std::vector<SearchSegmentReplacement> m_SearchSegmentReplacements;
 
-    // Registered button rows with a visibility condition, polled after layout
-    // so a row can hide while its page stays open. Cleared with the content.
-    std::vector<std::pair<UIElement*, std::function<bool()>>> m_RegistryButtonRows;
+    // Registered rows with a visibility condition, polled after layout so a
+    // row can hide while its page stays open. Cleared with the content.
+    Editor::SettingsRowVisibility m_RegistryRowVisibility;
 
     // Gizmo thickness callbacks
     std::function<void(float)> m_OnTranslateGizmoThicknessChanged;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Types/StringUtils.h"
+
 #include <array>
 #include <string>
 #include <string_view>
@@ -42,20 +44,6 @@ inline constexpr std::array<WordAbbreviation, 15> kWordAbbreviations = {{
     {"Multiplier", "Mult"},
 }};
 
-inline bool EqualsIgnoreCase(std::string_view a, std::string_view b)
-{
-    if (a.size() != b.size())
-        return false;
-    for (size_t i = 0; i < a.size(); ++i)
-    {
-        const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + 32) : a[i];
-        const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + 32) : b[i];
-        if (ca != cb)
-            return false;
-    }
-    return true;
-}
-
 inline std::string AbbreviateForNode(std::string_view name, int maxChars = kMaxNodeLabelChars)
 {
     if (static_cast<int>(name.size()) <= maxChars)
@@ -63,12 +51,8 @@ inline std::string AbbreviateForNode(std::string_view name, int maxChars = kMaxN
 
     std::string out;
     out.reserve(name.size());
-    size_t pos = 0;
-    while (pos <= name.size())
+    for (std::string_view word : Split(name, ' '))
     {
-        const size_t space = name.find(' ', pos);
-        const size_t end = space == std::string_view::npos ? name.size() : space;
-        std::string_view word = name.substr(pos, end - pos);
         for (const WordAbbreviation& abbr : kWordAbbreviations)
         {
             if (EqualsIgnoreCase(word, abbr.Word))
@@ -80,9 +64,6 @@ inline std::string AbbreviateForNode(std::string_view name, int maxChars = kMaxN
         if (!out.empty())
             out += ' ';
         out.append(word);
-        if (space == std::string_view::npos)
-            break;
-        pos = space + 1;
     }
     return out;
 }

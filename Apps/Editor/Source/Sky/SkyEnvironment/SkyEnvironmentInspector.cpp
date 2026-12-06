@@ -7,8 +7,8 @@
 
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/SkyEnvironment.h"
-#include "Components/Rendering/SkySunIlluminance.h"
 #include "Core/Engine.h"
+#include "ECSModules/Rendering/Systems/SkyEnvironmentSystem.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 
@@ -22,6 +22,7 @@
 #include "Sky/SkyStarSeenByRow.h"
 #include "Sky/SkySun/SkySunDriveRows.h"
 #include "Sky/SkySun/SkySunIlluminanceRow.h"
+#include "Sky/SkySun/SkySunLightCard.h"
 #include "Sky/SkyEnvironment/SkyEnvironmentComponentTraits.h"
 #include "Sky/SkyEnvironment/SkyEnvironmentEdit.h"
 #include "Sky/SkyPathGizmo.h"
@@ -225,6 +226,7 @@ static void AddSkyColorRow(const InspectorContext& ctx, UIElement* parent, const
     InspectorUI::ComponentColorBinding<Components::SkyEnvironment> binding;
     binding.World = ctx.World;
     binding.Entity = ctx.Entity;
+    binding.AdditionalEntities = InspectorDrag::GetAdditionalEntities(ctx);
     binding.Notifications = ctx.ChangeNotifications;
     binding.Undo = ctx.Undo;
     binding.OpenPicker = ctx.OpenColorPickerWindow;
@@ -353,12 +355,11 @@ static void AddSkyEnvironmentDayKeyGradientRow(
                                   world,
                                   (*targets)[0],
                                   std::vector<ECS::EntityHandle>(targets->begin() + 1, targets->end()),
-                                  notifications,
-                                  resetLabel.c_str()))
+                                  notifications))
                         : undo->BeginInteractiveEdit(
                               resetLabel.c_str(),
                               InspectorDrag::MakeComponentSnapshotTarget<Components::SkyEnvironment>(
-                                  world, (*targets)[0], notifications, resetLabel.c_str()));
+                                  world, (*targets)[0], notifications));
 
                     for (ECS::EntityHandle h : *targets)
                     {
@@ -421,12 +422,11 @@ static void AddSkyEnvironmentDayKeyGradientRow(
                               world,
                               (*targets)[0],
                               std::vector<ECS::EntityHandle>(targets->begin() + 1, targets->end()),
-                              notifications,
-                              "Change Sky Day Key Time"))
+                              notifications))
                     : undo->BeginInteractiveEdit(
                           "Change Sky Day Key Time",
                           InspectorDrag::MakeComponentSnapshotTarget<Components::SkyEnvironment>(
-                              world, (*targets)[0], notifications, "Change Sky Day Key Time"));
+                              world, (*targets)[0], notifications));
             }
 
             auto applyOne = [accessTimeCopy, stop, requestedHour](Components::SkyEnvironment& env) {
@@ -534,12 +534,11 @@ static void AddSkyEnvironmentDayKeyGradientRow(
                                   world,
                                   (*targets)[0],
                                   std::vector<ECS::EntityHandle>(targets->begin() + 1, targets->end()),
-                                  notifications,
-                                  fullChangeLabel.c_str()))
+                                  notifications))
                         : undo->BeginInteractiveEdit(
                               fullChangeLabel.c_str(),
                               InspectorDrag::MakeComponentSnapshotTarget<Components::SkyEnvironment>(
-                                  world, (*targets)[0], notifications, fullChangeLabel.c_str()));
+                                  world, (*targets)[0], notifications));
         }
 
         ColorPickerCallbacks cbs;
@@ -644,6 +643,26 @@ bool ActivePipelineHasSkyRenderNode()
     // guaranteed-false "no sky pass" warning. If a central/per-view introspection
     // accessor is added later, a real check can run here.
     return true;
+}
+
+// The flat world's sky light by height (SkyEnvironment::IblHeightCorrection): one toggle under one undo
+// step for every selected sky.
+void AddSkyHeightCorrectionRow(UIElement* parent, const InspectorContext& context, bool initial)
+{
+    ECS::World* world = context.World;
+    const ECS::EntityHandle entity = context.Entity;
+    Editor::EditorChangeNotifications* notifications = context.ChangeNotifications;
+    Editor::UndoRedoService* undo = context.Undo;
+    InspectorDrag::AddToggleRow(
+        parent, "IBL by height", initial,
+        [world, entity, notifications, undo, extras = InspectorDrag::GetAdditionalEntities(context)](bool on) {
+            Editor::CommitSkyEnvironmentEdit(world, entity, extras, notifications, undo,
+                                             "Change Sky IBL Height Correction",
+                                             [on](Components::SkyEnvironment& sky) { sky.IblHeightCorrection = on; });
+        },
+        "Lights the ground by its own height, not the camera's: for high cameras and tall relief. Off, every "
+        "surface takes the sky light of the ground under the camera. Flat worlds only: a spherical planet always "
+        "does this. On costs a little on every lit pixel and on water.");
 }
 
 } // namespace
@@ -854,6 +873,7 @@ void RegisterSkyEnvironmentInspector()
                   }}});
         }
 
+        auto clockRows = std::make_shared<SkyClockRows>();
         {
             using OptEdit = std::optional<Editor::UndoRedoService::InteractiveEdit>;
             auto todEditPtr = std::make_shared<OptEdit>();
@@ -881,14 +901,12 @@ void RegisterSkyEnvironmentInspector()
                             ? MakeComponentSnapshotTarget<Components::SkyEnvironment>(
                                   w,
                                   e,
-                                  n,
-                                  "Change Sky Animate Time Of Day")
+                                  n)
                             : MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(
                                   w,
                                   e,
                                   extras,
-                                  n,
-                                  "Change Sky Animate Time Of Day");
+                                  n);
                     auto edit = undo->BeginInteractiveEdit("Change Sky Animate Time Of Day", std::move(target));
                     auto* prim = w->GetComponent<Components::SkyEnvironment>(e);
                     if (!prim)
@@ -990,14 +1008,12 @@ void RegisterSkyEnvironmentInspector()
                             ? MakeComponentSnapshotTarget<Components::SkyEnvironment>(
                                   w,
                                   e,
-                                  n,
-                                  "Change Sky Time Of Day")
+                                  n)
                             : MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(
                                   w,
                                   e,
                                   extras,
-                                  n,
-                                  "Change Sky Time Of Day");
+                                  n);
                     todEditPtr->emplace(undo->BeginInteractiveEdit("Change Sky Time Of Day", std::move(target)));
                 }
 
@@ -1223,7 +1239,10 @@ void RegisterSkyEnvironmentInspector()
                 .Set(Style::AlignItems, AlignItems::Center)
                 .Set(Style::Gap, StyleLength::Px(8.0f));
 
-            const int initialDayStop = nearestDayStop(*sky, wrapTimeHours(sky->TimeOfDayHours));
+            // The stop nearest the hour the sky reads its keys at (the followed light's while it follows one).
+            const int initialDayStop = nearestDayStop(
+                *sky, wrapTimeHours(Engine::Renderer::SkyEnvironmentSystem::KeyHoursNow(
+                          *w, *sky, EngineCore::GetInstance().GetRenderServices())));
             Slider* dayStopSliderRaw = InspectorDrag::AddInspectorSlider(
                 dayStopWrap,
                 static_cast<float>(initialDayStop),
@@ -1287,18 +1306,24 @@ void RegisterSkyEnvironmentInspector()
                         return;
 
                     auto* comp = world->GetComponent<Components::SkyEnvironment>(e);
-                    if (!comp || !comp->AnimateTimeOfDay)
+                    if (!comp)
                         return;
+                    // The stop follows the hour the sky reads its keys at, which moves while it animates and
+                    // while the sky follows a light.
+                    const float keyHours = Engine::Renderer::SkyEnvironmentSystem::KeyHoursNow(
+                        *world, *comp, EngineCore::GetInstance().GetRenderServices());
 
-                    const int stopIndex = nearestDayStop(*comp, comp->TimeOfDayHours);
+                    const int stopIndex = nearestDayStop(*comp, keyHours);
                     if (std::fabs(dayStopSliderRaw->GetValue() - static_cast<float>(stopIndex)) > 0.001f)
                         dayStopSliderRaw->SetValueWithoutNotify(static_cast<float>(stopIndex));
                     setDayStopLabel(dayStopValueLabelRaw, stopIndex);
                 });
             }
+            AddSkyClockRow(*clockRows, todRow);
+            AddSkyClockRow(*clockRows, dayStopRow);
         }
 
-        AddComponentFloatRowWithDrag<Components::SkyEnvironment>(
+        FloatField* dayCycleField = AddComponentFloatRowWithDrag<Components::SkyEnvironment>(
             physical,
             "Day cycle (seconds)",
             sky->TimeOfDayCycleSeconds,
@@ -1314,6 +1339,7 @@ void RegisterSkyEnvironmentInspector()
             sky->TimeOfDayCycleSeconds,
             "Seconds per full day.",
             extras);
+        AddSkyClockRow(*clockRows, dayCycleField);
 
         AddComponentFloatRowWithDrag<Components::SkyEnvironment>(
             physical,
@@ -1546,29 +1572,30 @@ void RegisterSkyEnvironmentInspector()
                 };
 
                 valueField->SetOnValueChanging(
-                    [syncControls, preview = handlers.first](const float& v) mutable
+                    [syncControls, preview = handlers.Preview](const float& v) mutable
                     {
                         syncControls(v);
                         preview(v);
                     });
                 valueField->SetOnValueChanged(
-                    [syncControls, commit = handlers.second](const float& v) mutable
+                    [syncControls, commit = handlers.Commit](const float& v) mutable
                     {
                         syncControls(v);
                         commit(v);
                     });
                 slider->SetOnValueChanging(
-                    [syncControls, preview = handlers.first](const float& v) mutable
+                    [syncControls, preview = handlers.Preview](const float& v) mutable
                     {
                         syncControls(v);
                         preview(v);
                     });
                 slider->SetOnValueChanged(
-                    [syncControls, commit = handlers.second](const float& v) mutable
+                    [syncControls, commit = handlers.Commit](const float& v) mutable
                     {
                         syncControls(v);
                         commit(v);
                     });
+                InspectorDrag::SetSliderRowCancel(slider, valueField, handlers.Cancel);
                 Components::SkyEnvironment defaults{};
                 InspectorDrag::SetupLabelDragSlider(
                     rowLabel,
@@ -1588,6 +1615,7 @@ void RegisterSkyEnvironmentInspector()
             &Components::SkyEnvironment::IblIntensity,
             "Multiplier on the sky's image-based ambient lighting and reflections. "
             "Lower it to tame an over-bright or over-blue sky fill.");
+        AddSkyHeightCorrectionRow(physical, ctx, sky->IblHeightCorrection);
 
         addSkyFloatSlider(
             stylistic,
@@ -1619,8 +1647,10 @@ void RegisterSkyEnvironmentInspector()
             [w, e, n, undo, extras](ECS::EntityHandle h) { LinkSkySunLight(w, e, extras, n, undo, h); },
             {ECS::GetComponentTypeId<Components::Light>()},
             "Link a directional light to two-way sync with the sun: rotating the light sets "
-            "Time of Day (and the sun direction); changing Time of Day rotates the light.");
+            "Time of Day (and the sun direction); changing Time of Day rotates the light. "
+            "With no light linked, the sky follows the scene's brightest directional light.");
         sunLightField->SetOnReveal(ctx.SelectEntity);
+        AddSkySunLightCard(physical, ctx, clockRows);
 
         AddSkySunDriveRows(physical, ctx);
         if (sky->SunIlluminanceSource == Components::SkySunIlluminanceSource::Light)
@@ -1648,14 +1678,14 @@ void RegisterSkyEnvironmentInspector()
                 tooltip);
         };
 
-        AddToggleRow(physical, "Auto Sun/Moon", sky->AutoSunMoon,
+        Toggle* autoSunMoon = AddToggleRow(physical, "Auto Sun/Moon", sky->AutoSunMoon,
             [w, e, n, undo, extras](bool v) {
                 if (undo)
                 {
                     auto target = extras.empty()
-                        ? MakeComponentSnapshotTarget<Components::SkyEnvironment>(w, e, n, "Change Sky Auto Sun Moon")
+                        ? MakeComponentSnapshotTarget<Components::SkyEnvironment>(w, e, n)
                         : MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(
-                              w, e, extras, n, "Change Sky Auto Sun Moon");
+                              w, e, extras, n);
                     auto edit = undo->BeginInteractiveEdit("Change Sky Auto Sun Moon", std::move(target));
                     auto* prim = w->GetComponent<Components::SkyEnvironment>(e);
                     if (!prim)
@@ -1694,6 +1724,7 @@ void RegisterSkyEnvironmentInspector()
                     Editor::CommitComponentUpdate(w, ex, n, u);
                 }
             }, "Use Time of Day.");
+        AddSkyClockRow(*clockRows, autoSunMoon);
 
         addSkyDiskToggle(physical, "Show Sun", sky->ShowSun, &Components::SkyEnvironment::ShowSun, "Change Sky Show Sun", "Show the visible sun disk.");
 
@@ -1760,14 +1791,12 @@ void RegisterSkyEnvironmentInspector()
                         auto target = extras.empty()
                             ? MakeComponentSnapshotTarget<Components::SkyEnvironment>(w,
                                                                                        e,
-                                                                                       n,
-                                                                                       "Change Sky Auto Moon Cycle")
+                                                                                       n)
                             : MakeMultiComponentSnapshotTarget<Components::SkyEnvironment>(
                                   w,
                                   e,
                                   extras,
-                                  n,
-                                  "Change Sky Auto Moon Cycle");
+                                  n);
                         auto edit = undo->BeginInteractiveEdit("Change Sky Auto Moon Cycle", std::move(target));
                         auto* prim = w->GetComponent<Components::SkyEnvironment>(e);
                         if (!prim)
@@ -1940,18 +1969,18 @@ void RegisterSkyEnvironmentInspector()
 
         if (!sky->AutoSunMoon)
         {
-            AddComponentFloatRowWithDrag<Components::SkyEnvironment>(physical, "Sun Dir X", sky->SunDirOverride[0], w, e, n,
-                undo, "Change Sky Sun Dir X",
+            AddSkyClockRow(*clockRows, AddComponentFloatRowWithDrag<Components::SkyEnvironment>(
+                physical, "Sun Dir X", sky->SunDirOverride[0], w, e, n, undo, "Change Sky Sun Dir X",
                 [](Components::SkyEnvironment& u, float v) { u.SunDirOverride[0] = v; },
-                sky->SunDirOverride[0], "Sun direction X.", extras);
-            AddComponentFloatRowWithDrag<Components::SkyEnvironment>(physical, "Sun Dir Y", sky->SunDirOverride[1], w, e, n,
-                undo, "Change Sky Sun Dir Y",
+                sky->SunDirOverride[0], "Sun direction X.", extras));
+            AddSkyClockRow(*clockRows, AddComponentFloatRowWithDrag<Components::SkyEnvironment>(
+                physical, "Sun Dir Y", sky->SunDirOverride[1], w, e, n, undo, "Change Sky Sun Dir Y",
                 [](Components::SkyEnvironment& u, float v) { u.SunDirOverride[1] = v; },
-                sky->SunDirOverride[1], "Sun direction Y.", extras);
-            AddComponentFloatRowWithDrag<Components::SkyEnvironment>(physical, "Sun Dir Z", sky->SunDirOverride[2], w, e, n,
-                undo, "Change Sky Sun Dir Z",
+                sky->SunDirOverride[1], "Sun direction Y.", extras));
+            AddSkyClockRow(*clockRows, AddComponentFloatRowWithDrag<Components::SkyEnvironment>(
+                physical, "Sun Dir Z", sky->SunDirOverride[2], w, e, n, undo, "Change Sky Sun Dir Z",
                 [](Components::SkyEnvironment& u, float v) { u.SunDirOverride[2] = v; },
-                sky->SunDirOverride[2], "Sun direction Z.", extras);
+                sky->SunDirOverride[2], "Sun direction Z.", extras));
         }
 
         AddComponentFloatRowWithDrag<Components::SkyEnvironment>(

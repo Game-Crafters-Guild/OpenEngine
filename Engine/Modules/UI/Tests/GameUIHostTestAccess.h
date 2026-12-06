@@ -29,10 +29,12 @@ struct GameUIHostTestAccess
         if (down != host.m_PrimaryDown)
             host.DispatchMouseButton(Input::kMouseButton_Left, down);
     }
-    // The production leave transition, which CancelPointer runs when the pointer stops
-    // being over the surface. Driven directly here: the input-path tests hold no pointer
-    // source to take away.
-    static void PointerLeftSurface(GameUIHost& host) { host.PointerLeftSurface(); }
+    // The production end of the pointer stream, which CancelPointer runs when the surface
+    // stops receiving the pointer. Driven directly here: the input-path tests hold no
+    // pointer source to take away.
+    static void EndPointerStream(GameUIHost& host) { host.EndPointerStream(); }
+    // Whether Update runs its interactive path (hit test, hover, dispatch).
+    static bool IsInteractive(const GameUIHost& host) { return host.m_Interactive; }
     static void Update(GameUIHost& host, float dt, uint32_t w, uint32_t h) { host.Update(dt, w, h); }
     static void SyncFromWorld(GameUIHost& host, ECS::World& world) { host.SyncFromWorld(world); }
     static bool AnyReadyFullscreenSubtree(const GameUIHost& host) { return host.AnyReadyFullscreenSubtree(); }

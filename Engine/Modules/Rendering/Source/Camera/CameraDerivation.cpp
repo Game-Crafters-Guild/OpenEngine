@@ -19,17 +19,9 @@ CameraDerivedData DeriveCameraData(const CameraData& source, const CameraRanges&
     out.ProjMatrix = source.proj;
     out.ViewProjMatrix = out.ProjMatrix * out.ViewMatrix;
 
-    // Camera position = inverse(view) * origin.
+    // Camera forward = inverse(view) * +Z, then normalized. Left-handed: camera-space forward is +Z
+    // (MakeLookAtLH), so a point ahead of the camera has a positive view depth.
     const Matrix4x4 worldFromCamera = GameEngine::Mathematics::Inverse(out.ViewMatrix);
-    out.Position = worldFromCamera.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
-
-    // Camera forward = inverse(view) * +Z, then normalise. This engine is
-    // LEFT-HANDED with +Z forward (MakeLookAtLH), so camera-space forward is
-    // +Z — the previous -Z here was the right-handed convention and pointed
-    // this vector AWAY from the view, silently negating every consumer's
-    // view-depth dot (caught by the sorted transparent drain's per-run depth
-    // log: dot(centre - camPos, Forward) came out negative for content dead
-    // ahead, inverting the blend sort front-to-back).
     const Vector4 forward4 = worldFromCamera.Transform(Vector4(0.0f, 0.0f, 1.0f, 0.0f));
     out.Forward = Vector3(forward4.x, forward4.y, forward4.z).Normalize();
 

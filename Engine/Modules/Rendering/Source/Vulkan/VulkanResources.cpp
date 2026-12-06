@@ -70,6 +70,8 @@ VkFormat GetVulkanFormat(TextureFormat format)
     // 16-bit
     case TextureFormat::R16_FLOAT:
         return VK_FORMAT_R16_SFLOAT;
+    case TextureFormat::R16_UNORM:
+        return VK_FORMAT_R16_UNORM;
     case TextureFormat::R16G16_FLOAT:
         return VK_FORMAT_R16G16_SFLOAT;
     case TextureFormat::R32_FLOAT:

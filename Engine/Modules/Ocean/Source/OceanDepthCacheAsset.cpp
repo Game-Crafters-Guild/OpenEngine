@@ -1,7 +1,7 @@
 #include "Ocean/OceanDepthCacheAsset.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Mathematics/Interpolation.h"
+#include "OceanByteReader.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <span>
 
 namespace GameEngine::Ocean
 {
@@ -33,9 +34,9 @@ bool WriteValue(std::ofstream& out, const T& value)
 }
 
 template <typename T>
-bool ReadValue(SharedFileReader& in, T& value)
+bool ReadValue(OceanByteReader& in, T& value)
 {
-    return in.Read(&value, sizeof(T)) == static_cast<int64>(sizeof(T));
+    return in.Read(&value, sizeof(T));
 }
 
 bool IsValidHeightfieldSource(const OceanDepthCacheHeightfieldSource& source, Rendering::RenderLayerMask layerMask)
@@ -435,17 +436,11 @@ bool OceanDepthCacheAsset::SaveBinary(const std::filesystem::path& path, std::st
     return true;
 }
 
-bool OceanDepthCacheAsset::LoadBinary(const std::filesystem::path& path, std::string* error)
+bool OceanDepthCacheAsset::ParseBinary(std::span<const uint8> bytes, std::string* error)
 {
-    SharedFileReader in(path);
-    if (!in.IsOpen())
-    {
-        SetOceanDepthCacheError(error, "failed to open ocean depth cache for reading");
-        return false;
-    }
-
+    OceanByteReader in{bytes};
     char magic[8] = {};
-    if (in.Read(magic, sizeof(magic)) != static_cast<int64>(sizeof(magic)) ||
+    if (!in.Read(magic, sizeof(magic)) ||
         std::memcmp(magic, kMagic, sizeof(magic)) != 0)
     {
         SetOceanDepthCacheError(error, "invalid ocean depth cache magic");
@@ -484,10 +479,16 @@ bool OceanDepthCacheAsset::LoadBinary(const std::filesystem::path& path, std::st
         SetOceanDepthCacheError(error, "invalid ocean depth cache data count");
         return false;
     }
+    // The file holds every depth that the count asks for, so a bad count reserves no memory.
+    if (count > in.Remaining() / sizeof(float32))
+    {
+        SetOceanDepthCacheError(error, "failed to read ocean depth cache data");
+        return false;
+    }
 
     std::vector<float32> depths(static_cast<size_t>(count));
     const uint64 depthBytes = depths.size() * sizeof(float32);
-    if (in.Read(depths.data(), depthBytes) != static_cast<int64>(depthBytes))
+    if (!in.Read(depths.data(), depthBytes))
     {
         SetOceanDepthCacheError(error, "failed to read ocean depth cache data");
         return false;

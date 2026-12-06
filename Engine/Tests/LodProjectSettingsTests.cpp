@@ -18,25 +18,42 @@
 // Fixtures are authored as raw JSON text, never by calling the writer under
 // test — a fixture produced by the code being tested cannot disprove it.
 
+#include "EngineLogCapture.h"
+
 #include "Engine/Build/GameConfig.h"
 #include "Engine/Rendering/LodProjectSettings.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
+#include "Engine/Rendering/ViewRegistry.h"
+#include "Mathematics/MatrixOps.h"
+#include "Rendering/Camera/CameraTypes.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 namespace gr = GameEngine::Rendering;
 using GameEngine::GameConfig;
 using GameEngine::Engine::Renderer::RenderServices;
+using GameEngine::Engine::Renderer::ViewRegistry;
 
 namespace
 {
+
+// The warning of an unknown Impostor Match value "medium".
+constexpr const char* kMediumPresetWarning = "Project Settings: Impostor Match (rendering.lodFarMatch) is \"medium\". "
+                                             "Use \"strict\", \"default\" or \"loose\". Using \"default\".";
 
 class LodProjectSettingsTest : public ::testing::Test
 {
@@ -178,6 +195,9 @@ gr::LodProjectSettings ShippedSettings()
     settings.SceneViewBudget = {true, 50.0f};
     settings.CrossfadeDuration = 0.35f;
     settings.HysteresisBand = 0.25f;
+    settings.GlobalBias = -0.75f;
+    settings.ShadowCasterDetail = 0.5f;
+    settings.SizeCullPx = 1.5f;
     return settings;
 }
 
@@ -192,8 +212,11 @@ void ExpectRendererMatches(const RenderServices& rs, const gr::LodProjectSetting
     EXPECT_FLOAT_EQ(game.BudgetPercent, expected.GameViewBudget.BudgetPercent);
     EXPECT_EQ(scene.Enabled, expected.SceneViewBudget.Enabled);
     EXPECT_FLOAT_EQ(scene.BudgetPercent, expected.SceneViewBudget.BudgetPercent);
-    EXPECT_FLOAT_EQ(rs.GetLODCrossfadeDuration(), expected.EffectiveCrossfadeDuration());
-    EXPECT_FLOAT_EQ(rs.GetLODHysteresisBand(), expected.EffectiveHysteresisBand());
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetCrossfadeDuration(), expected.EffectiveCrossfadeDuration());
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetHysteresisBand(), expected.EffectiveHysteresisBand());
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetGlobalBias(), expected.EffectiveGlobalBias());
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetShadowCasterDetail(), expected.EffectiveShadowCasterDetail());
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetSizeCullPx(), expected.EffectiveSizeCullPx());
 }
 
 TEST_F(LodProjectSettingsTest, ShipChainCarriesEveryKnobFromProjectFileToShippedRenderer)
@@ -206,7 +229,10 @@ TEST_F(LodProjectSettingsTest, ShipChainCarriesEveryKnobFromProjectFileToShipped
                                       "lodSceneViewBudgetEnabled": true,
                                       "lodSceneViewBudgetPercent": 50.0,
                                       "lodCrossfadeDuration": 0.35,
-                                      "lodHysteresisBand": 0.25})");
+                                      "lodHysteresisBand": 0.25,
+                                      "lodGlobalBias": -0.75,
+                                      "shadowCasterDetail": 0.5,
+                                      "lodSizeCullPx": 1.5})");
 
     // Hop 2: the cook (BuildPipeline::WriteGameConfig) reads the project file.
     GameConfig cooked;
@@ -242,6 +268,12 @@ TEST_F(LodProjectSettingsTest, ShipChainCarriesEveryKnobFromProjectFileToShipped
         EXPECT_TRUE(rendering["lodGameViewBudgetEnabled"].get<bool>());
         EXPECT_FLOAT_EQ(rendering["lodGameViewBudgetPercent"].get<float>(), 200.0f);
         EXPECT_FLOAT_EQ(rendering["lodSceneViewBudgetPercent"].get<float>(), 50.0f);
+        ASSERT_TRUE(rendering.contains("lodGlobalBias"));
+        EXPECT_FLOAT_EQ(rendering["lodGlobalBias"].get<float>(), -0.75f);
+        ASSERT_TRUE(rendering.contains("shadowCasterDetail"));
+        EXPECT_FLOAT_EQ(rendering["shadowCasterDetail"].get<float>(), 0.5f);
+        ASSERT_TRUE(rendering.contains("lodSizeCullPx"));
+        EXPECT_FLOAT_EQ(rendering["lodSizeCullPx"].get<float>(), 1.5f);
     }
 
     const GameConfig shipped = GameEngine::LoadGameConfig(GameConfigPath());
@@ -267,7 +299,7 @@ TEST_F(LodProjectSettingsTest, AGameConfigWithNoRenderingObjectShipsTheEngineDef
     shipped.lodSelection.ApplyTo(rs);
     EXPECT_FLOAT_EQ(rs.GetLODErrorBudgetPx(), gr::kDefaultLodErrorBudgetPx);
     EXPECT_FLOAT_EQ(rs.GetLODSkinnedBudgetScale(), gr::kDefaultLodSkinnedBudgetScale);
-    EXPECT_FLOAT_EQ(rs.GetLODCrossfadeDuration(),
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetCrossfadeDuration(),
                     gr::LodProjectSettings::kDefaultCrossfadeDuration)
         << "a game.config with no rendering object must still ship the crossfade default";
 }
@@ -283,6 +315,9 @@ TEST_F(LodProjectSettingsTest, ShippedApplyIsTotalOverAPreLoadedRenderer)
     rs.GetMeshGPURegistry().SetLodSelectionMode(gr::LodSelectionMode::Off);
     rs.SetLODViewBudgetOverride(gr::ViewPurpose::Game, {true, 33.0f});
     rs.SetLODViewBudgetOverride(gr::ViewPurpose::EditorScene, {true, 333.0f});
+    rs.GetViewLodPolicy().SetGlobalBias(gr::LodProjectSettings::kMaxLodGlobalBias);
+    rs.GetViewLodPolicy().SetShadowCasterDetail(gr::LodProjectSettings::kMaxShadowCasterDetail);
+    rs.GetViewLodPolicy().SetSizeCullPx(gr::LodProjectSettings::kMaxLodSizeCullPx);
 
     GameConfig cooked;
     cooked.lodSelection = ShippedSettings();
@@ -300,8 +335,11 @@ TEST_F(LodProjectSettingsTest, ShippedApplyOfAnAbsentKeyOverwritesAStandingValue
     rs.SetLODErrorBudgetPx(30.0f);
     rs.SetLODSkinnedBudgetScale(0.1f);
     rs.SetLODViewBudgetOverride(gr::ViewPurpose::Game, {true, 200.0f});
-    rs.SetLODCrossfadeDuration(1.5f);
-    rs.SetLODHysteresisBand(0.4f);
+    rs.GetViewLodPolicy().SetCrossfadeDuration(1.5f);
+    rs.GetViewLodPolicy().SetHysteresisBand(0.4f);
+    rs.GetViewLodPolicy().SetGlobalBias(1.0f);
+    rs.GetViewLodPolicy().SetShadowCasterDetail(0.5f);
+    rs.GetViewLodPolicy().SetSizeCullPx(2.0f);
 
     GameConfig cooked;
     cooked.lodSelection.SelectionMode = gr::LodSelectionMode::Off;
@@ -313,11 +351,15 @@ TEST_F(LodProjectSettingsTest, ShippedApplyOfAnAbsentKeyOverwritesAStandingValue
     EXPECT_FLOAT_EQ(rs.GetLODSkinnedBudgetScale(), gr::kDefaultLodSkinnedBudgetScale);
     EXPECT_FALSE(rs.GetLODViewBudgetOverride(gr::ViewPurpose::Game).Enabled)
         << "a standing override must not survive a config that stores none";
-    EXPECT_FLOAT_EQ(rs.GetLODCrossfadeDuration(),
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetCrossfadeDuration(),
                     gr::LodProjectSettings::kDefaultCrossfadeDuration)
         << "a standing crossfade must not survive a config that stores none";
-    EXPECT_FLOAT_EQ(rs.GetLODHysteresisBand(), gr::LodProjectSettings::kDefaultHysteresisBand)
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetHysteresisBand(), gr::LodProjectSettings::kDefaultHysteresisBand)
         << "a standing hysteresis band must not survive a config that stores none";
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetGlobalBias(), gr::LodProjectSettings::kDefaultLodGlobalBias);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetShadowCasterDetail(),
+                    gr::LodProjectSettings::kDefaultShadowCasterDetail);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetSizeCullPx(), gr::LodProjectSettings::kDefaultLodSizeCullPx);
 }
 
 // The shipped crossfade default is ON at 0.25 s. Pinned as a literal so a
@@ -332,7 +374,7 @@ TEST(RenderServicesLodKnobs, CrossfadeShipsOnByDefault)
     EXPECT_FLOAT_EQ(gr::LodProjectSettings{}.EffectiveCrossfadeDuration(),
                     gr::LodProjectSettings::kDefaultCrossfadeDuration);
     RenderServices rs;
-    EXPECT_FLOAT_EQ(rs.GetLODCrossfadeDuration(),
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetCrossfadeDuration(),
                     gr::LodProjectSettings::kDefaultCrossfadeDuration)
         << "a fresh renderer must construct at the settings default";
 }
@@ -343,14 +385,337 @@ TEST(RenderServicesLodKnobs, CrossfadeShipsOnByDefault)
 TEST(RenderServicesLodKnobs, HysteresisBandSetterClampsToTheSettingsDomain)
 {
     RenderServices rs;
-    rs.SetLODHysteresisBand(0.4f);
-    EXPECT_FLOAT_EQ(rs.GetLODHysteresisBand(), 0.4f);
-    rs.SetLODHysteresisBand(1.7f);
-    EXPECT_FLOAT_EQ(rs.GetLODHysteresisBand(), gr::LodProjectSettings::kMaxHysteresisBand);
-    rs.SetLODHysteresisBand(-0.5f);
-    EXPECT_FLOAT_EQ(rs.GetLODHysteresisBand(), 0.0f);
-    rs.SetLODHysteresisBand(std::numeric_limits<float>::quiet_NaN());
-    EXPECT_FLOAT_EQ(rs.GetLODHysteresisBand(), 0.0f);
+    rs.GetViewLodPolicy().SetHysteresisBand(0.4f);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetHysteresisBand(), 0.4f);
+    rs.GetViewLodPolicy().SetHysteresisBand(1.7f);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetHysteresisBand(), gr::LodProjectSettings::kMaxHysteresisBand);
+    rs.GetViewLodPolicy().SetHysteresisBand(-0.5f);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetHysteresisBand(), 0.0f);
+    rs.GetViewLodPolicy().SetHysteresisBand(std::numeric_limits<float>::quiet_NaN());
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetHysteresisBand(), 0.0f);
+}
+
+// --- The global bias, the shadow caster detail and the size cull ------------
+
+// A perspective camera at the world origin whose focal term is projScaleY.
+gr::CameraData MakeLodCamera(float projScaleY)
+{
+    gr::CameraData camera{};
+    camera.proj[1][1] = projScaleY;
+    camera.proj[2][3] = 1.0f;
+    GameEngine::Engine::Renderer::SetCameraEye(camera, GameEngine::Mathematics::WorldPosition{0.0, 0.0, 0.0});
+    return camera;
+}
+
+TEST_F(LodProjectSettingsTest, TheSelectionKnobsRoundTripAndClampOnRead)
+{
+    const gr::LodProjectSettings absent = gr::LodProjectSettings::Load(m_Root);
+    EXPECT_FALSE(absent.GlobalBias.has_value());
+    EXPECT_FALSE(absent.ShadowCasterDetail.has_value());
+    EXPECT_FALSE(absent.SizeCullPx.has_value());
+    EXPECT_FALSE(absent.DensityBudget.has_value());
+    EXPECT_FLOAT_EQ(absent.EffectiveDensityBudget(), gr::LodProjectSettings::kDefaultLodDensityBudget);
+
+    nlohmann::json rendering = nlohmann::json::object();
+    gr::LodProjectSettings settings;
+    settings.GlobalBias = 1.25f;
+    settings.ShadowCasterDetail = 0.6f;
+    settings.SizeCullPx = 2.5f;
+    settings.DensityBudget = 0.5f;
+    settings.WriteTo(rendering);
+    EXPECT_FLOAT_EQ(rendering["lodDensityBudget"].get<float>(), 0.5f);
+    const gr::LodProjectSettings reloaded = gr::LodProjectSettings::ReadFrom(rendering, {});
+    ASSERT_TRUE(reloaded.GlobalBias.has_value());
+    EXPECT_FLOAT_EQ(*reloaded.GlobalBias, 1.25f);
+    ASSERT_TRUE(reloaded.ShadowCasterDetail.has_value());
+    EXPECT_FLOAT_EQ(*reloaded.ShadowCasterDetail, 0.6f);
+    ASSERT_TRUE(reloaded.SizeCullPx.has_value());
+    EXPECT_FLOAT_EQ(*reloaded.SizeCullPx, 2.5f);
+    ASSERT_TRUE(reloaded.DensityBudget.has_value());
+    EXPECT_FLOAT_EQ(*reloaded.DensityBudget, 0.5f);
+
+    AuthorProjectSettings(m_Root, R"({"lodGlobalBias": -9.0, "shadowCasterDetail": 0.0,
+                                      "lodSizeCullPx": 500.0, "lodDensityBudget": 50.0})");
+    const gr::LodProjectSettings clamped = gr::LodProjectSettings::Load(m_Root);
+    EXPECT_FLOAT_EQ(clamped.EffectiveGlobalBias(), gr::LodProjectSettings::kMinLodGlobalBias);
+    EXPECT_FLOAT_EQ(clamped.EffectiveShadowCasterDetail(), gr::LodProjectSettings::kMinShadowCasterDetail);
+    EXPECT_FLOAT_EQ(clamped.EffectiveSizeCullPx(), gr::LodProjectSettings::kMaxLodSizeCullPx);
+    EXPECT_FLOAT_EQ(clamped.EffectiveDensityBudget(), gr::LodProjectSettings::kMaxLodDensityBudget);
+
+    RenderServices rs;
+    clamped.ApplyTo(rs);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetDensityBudget(), gr::LodProjectSettings::kMaxLodDensityBudget);
+}
+
+// Each preset writes its token, reads back, loads from a project file and reaches the policy; the apply is total, so a
+// project with no key takes the outgoing project's preset away.
+TEST_F(LodProjectSettingsTest, TheImpostorMatchPresetRoundTrips)
+{
+    using GameEngine::Engine::Renderer::FarMatchPreset;
+    const std::pair<FarMatchPreset, const char*> presets[] = {
+        {FarMatchPreset::Strict, "strict"}, {FarMatchPreset::Default, "default"}, {FarMatchPreset::Loose, "loose"}};
+    for (const auto& [preset, token] : presets)
+    {
+        gr::LodProjectSettings settings;
+        settings.FarMatch = preset;
+        nlohmann::json rendering = nlohmann::json::object();
+        settings.WriteTo(rendering);
+        EXPECT_EQ(rendering[gr::LodProjectSettings::kFarMatchKey], token);
+        EXPECT_EQ(gr::LodProjectSettings::ReadFrom(rendering, {}).FarMatch, std::optional(preset)) << token;
+    }
+
+    AuthorProjectSettings(m_Root, R"({"lodFarMatch": "loose"})");
+    RenderServices rs;
+    gr::LodProjectSettings::Load(m_Root).ApplyTo(rs);
+    EXPECT_EQ(rs.GetViewLodPolicy().GetFarMatchPreset(), FarMatchPreset::Loose);
+
+    std::filesystem::remove_all(m_Root / ".Editor");
+    gr::LodProjectSettings::Load(m_Root).ApplyTo(rs);
+    EXPECT_EQ(rs.GetViewLodPolicy().GetFarMatchPreset(), FarMatchPreset::Default)
+        << "a project with no preset kept the outgoing project's";
+}
+
+// No key, a token that is not a preset and a value of another type all read as absent: the preset in effect is
+// Default, and nothing writes the key back.
+TEST_F(LodProjectSettingsTest, AnAbsentPresetReadsDefault)
+{
+    using GameEngine::Engine::Renderer::FarMatchPreset;
+    for (const char* body : {R"({})", R"({"lodFarMatch": "medium"})", R"({"lodFarMatch": 2})"})
+    {
+        AuthorProjectSettings(m_Root, body);
+        const gr::LodProjectSettings settings = gr::LodProjectSettings::Load(m_Root);
+        EXPECT_FALSE(settings.FarMatch.has_value()) << body;
+        EXPECT_EQ(settings.EffectiveFarMatch(), FarMatchPreset::Default) << body;
+        nlohmann::json rendering = nlohmann::json::object();
+        settings.WriteTo(rendering);
+        EXPECT_FALSE(rendering.contains(gr::LodProjectSettings::kFarMatchKey)) << body;
+    }
+    EXPECT_EQ(GameEngine::Engine::Renderer::ViewLodPolicy{}.GetFarMatchPreset(), FarMatchPreset::Default);
+}
+
+// The settings page reads the file once for each row: twelve reads of one unknown value log one line, and only a read
+// that finds another value logs again.
+TEST_F(LodProjectSettingsTest, AnUnknownPresetWarnsOncePerValueInTheFile)
+{
+    constexpr int kPageReads = 12;
+    AuthorProjectSettings(m_Root, R"({})");
+    gr::LodProjectSettings::Load(m_Root);
+
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        AuthorProjectSettings(m_Root, R"({"lodFarMatch": "medium"})");
+        for (int read = 0; read < kPageReads; ++read)
+            gr::LodProjectSettings::Load(m_Root);
+        AuthorProjectSettings(m_Root, R"({"lodFarMatch": "strict"})");
+        gr::LodProjectSettings::Load(m_Root);
+        AuthorProjectSettings(m_Root, R"({"lodFarMatch": "medium"})");
+        gr::LodProjectSettings::Load(m_Root);
+        gr::LodProjectSettings::Load(m_Root);
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, kMediumPresetWarning), 2u)
+        << "one line for the first value and one after the file changed";
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "lodFarMatch"), 2u);
+}
+
+// One process that reads two projects with the same unknown value logs one line for each project.
+TEST_F(LodProjectSettingsTest, AnUnknownPresetWarnsOncePerProject)
+{
+    const std::filesystem::path otherRoot = m_Root / "other";
+    AuthorProjectSettings(m_Root, R"({})");
+    gr::LodProjectSettings::Load(m_Root);
+
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        AuthorProjectSettings(m_Root, R"({"lodFarMatch": "medium"})");
+        AuthorProjectSettings(otherRoot, R"({"lodFarMatch": "medium"})");
+        gr::LodProjectSettings::Load(m_Root);
+        gr::LodProjectSettings::Load(m_Root);
+        gr::LodProjectSettings::Load(otherRoot);
+        gr::LodProjectSettings::Load(otherRoot);
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, kMediumPresetWarning), 2u)
+        << "the second project's value was read as the first project's";
+}
+
+// The defaults are today's selection: no bias, casters at the camera's level, no size cull.
+// A shadow slice at the default caster detail selects with exactly the global bias.
+TEST(ViewLodPolicy, TheDefaultsLeaveEverySliceAsItSelectedBefore)
+{
+    const gr::CameraData camera = MakeLodCamera(1.5f);
+    const GameEngine::Engine::Renderer::ViewLodPolicy policy;
+    EXPECT_EQ(policy.ShadowLodBias(), 0.0f);
+    const auto cameraSlice = policy.CameraSlice(camera, ViewRegistry::kAutomaticLod, {0.02f, 0.01f}, 900u, true);
+    EXPECT_EQ(cameraSlice.lodBiasGlobal, 0.0f);
+    EXPECT_EQ(cameraSlice.smallCullCoverage, 0.0f);
+    EXPECT_FLOAT_EQ(cameraSlice.projection.ScaleY, 1.5f);
+    EXPECT_FLOAT_EQ(cameraSlice.crossfadeDuration, gr::LodProjectSettings::kDefaultCrossfadeDuration);
+    EXPECT_EQ(cameraSlice.lodHysteresisBand, 0.0f);
+    const auto shadowSlice = policy.ShadowSlice(camera, ViewRegistry::kAutomaticLod, {0.02f, 0.01f}, 900u, 2u, 0.1f);
+    EXPECT_EQ(shadowSlice.lodBiasGlobal, 0.0f);
+    EXPECT_FLOAT_EQ(shadowSlice.sseThresholdToCoverage, 0.02f);
+    EXPECT_FLOAT_EQ(shadowSlice.sseThresholdToCoverageTight, 0.01f);
+    EXPECT_EQ(cameraSlice.densityToCoverage, 0.0f) << "a view that spends no density budget has no factor";
+    EXPECT_EQ(shadowSlice.densityToRadius, 0.0f);
+}
+
+// One definition of the coverage terms for each view kind. A perspective camera keeps
+// coverage = radius * |proj[1][1]| / distance bit for bit, and its shadow slices select from the
+// same terms. An orthographic camera divides by 1, and an editor 2D view selects LOD0.
+TEST(ViewLodPolicy, TheProjectionTermsFollowTheCamerasProjection)
+{
+    using GameEngine::Engine::Renderer::ViewLodPolicy;
+    const ViewLodPolicy policy;
+    gr::CameraData perspective{};
+    perspective.proj = GameEngine::Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0471976f, 1.5f, 0.1f, 500.0f);
+    GameEngine::Engine::Renderer::SetCameraEye(perspective, GameEngine::Mathematics::WorldPosition{0.0, 0.0, 0.0});
+    const gr::LodProjection perspectiveTerms = ViewLodPolicy::Projection(perspective);
+    EXPECT_EQ(perspectiveTerms.ScaleY, std::abs(perspective.proj[1][1]));
+    EXPECT_EQ(perspectiveTerms.ClipWPerDistance, 1.0f);
+    EXPECT_EQ(perspectiveTerms.ClipWConstant, 0.0f);
+    for (const float distance : {0.0f, 0.37f, 12.5f, 3071.0f})
+        EXPECT_EQ(perspectiveTerms.Coverage(2.25f, distance),
+                  2.25f * std::abs(perspective.proj[1][1]) / std::max(distance, 1e-4f));
+    const auto shadowSlice = policy.ShadowSlice(perspective, ViewRegistry::kAutomaticLod, {}, 900u, 1u, 0.1f);
+    EXPECT_EQ(shadowSlice.projection.ScaleY, perspectiveTerms.ScaleY);
+    EXPECT_EQ(shadowSlice.projection.ClipWPerDistance, 1.0f);
+    EXPECT_EQ(shadowSlice.projection.ClipWConstant, 0.0f);
+
+    gr::CameraData orthographic{};
+    orthographic.proj = GameEngine::Mathematics::MakeOrthographicLH_ZO_ReverseZ(-30.0f, 30.0f, -20.0f, 20.0f, 0.1f, 500.0f);
+    const gr::LodProjection orthographicTerms = ViewLodPolicy::Projection(orthographic);
+    EXPECT_FLOAT_EQ(orthographicTerms.ScaleY, 2.0f / 40.0f);
+    EXPECT_EQ(orthographicTerms.ClipWPerDistance, 0.0f);
+    EXPECT_EQ(orthographicTerms.ClipWConstant, 1.0f);
+    EXPECT_EQ(orthographicTerms.Coverage(2.0f, 3.0f), orthographicTerms.Coverage(2.0f, 3000.0f));
+
+    gr::CameraData editor2D = orthographic;
+    editor2D.cameraPos.w = 1.0f;
+    EXPECT_EQ(ViewLodPolicy::Projection(editor2D).ScaleY, 0.0f) << "an editor 2D view selects LOD0";
+}
+
+// A retained cascade selects with the eye and the projection terms it froze, so the cascade of an
+// orthographic camera keeps dividing by 1 while the live camera moves.
+TEST(ViewLodPolicy, AFrozenCascadeSelectsWithTheProjectionItFroze)
+{
+    using GameEngine::Engine::Renderer::ViewLodPolicy;
+    gr::CameraData orthographic{};
+    orthographic.proj = GameEngine::Mathematics::MakeOrthographicLH_ZO_ReverseZ(-10.0f, 10.0f, -10.0f, 10.0f, 0.1f, 500.0f);
+    const gr::LodProjection frozen = ViewLodPolicy::Projection(orthographic);
+    gr::GPUDrawStreamBuilder::ViewLODParams slice{};
+    ViewLodPolicy::UseFrozenCascadeEye(slice, GameEngine::Mathematics::Vector3{3.0f, 4.0f, -5.0f},
+                                       GameEngine::Mathematics::Vector3Int{0, 0, 0}, frozen);
+    EXPECT_EQ(slice.cameraPos.x, 3.0f);
+    EXPECT_EQ(slice.cameraPos.z, -5.0f);
+    EXPECT_EQ(slice.projection.ScaleY, frozen.ScaleY);
+    EXPECT_EQ(slice.projection.ClipWPerDistance, 0.0f);
+    EXPECT_EQ(slice.projection.ClipWConstant, 1.0f);
+}
+
+// The density budget reaches every slice that selects from the camera as its pixel factor,
+// 2 / (H * sqrt(budget)). Only cascades 1 and up take the texel factor, texel / sqrt(budget).
+TEST(ViewLodPolicy, TheDensityBudgetReachesTheCameraAndTheFarCascades)
+{
+    const gr::CameraData camera = MakeLodCamera(1.0f);
+    const GameEngine::Engine::Renderer::ViewLodPolicy policy;
+    GameEngine::Engine::Renderer::ViewSseScales sse{};
+    sse.DensityBudget = 0.25f;
+    const float pixelFactor = 2.0f / (800.0f * 0.5f);
+
+    EXPECT_FLOAT_EQ(policy.CameraSlice(camera, ViewRegistry::kAutomaticLod, sse, 800u, true).densityToCoverage,
+                    pixelFactor);
+    EXPECT_FLOAT_EQ(policy.CameraSlice(camera, ViewRegistry::kAutomaticLod, sse, 0u, true).densityToCoverage,
+                    2.0f / (static_cast<float>(gr::kLodSseFallbackViewportH) * 0.5f))
+        << "before the first world pass the budget converts at the fallback height";
+    for (const uint8_t cascade : {uint8_t{0u}, uint8_t{1u}, uint8_t{3u}})
+    {
+        const auto slice = policy.ShadowSlice(camera, ViewRegistry::kAutomaticLod, sse, 800u, cascade, 0.1f);
+        EXPECT_FLOAT_EQ(slice.densityToCoverage, pixelFactor) << "cascade " << int(cascade);
+        EXPECT_FLOAT_EQ(slice.densityToRadius, cascade == 0u ? 0.0f : 0.1f / 0.5f) << "cascade " << int(cascade);
+    }
+    EXPECT_EQ(policy.ShadowSlice(camera, ViewRegistry::kAutomaticLod, sse, 800u, 2u, 0.0f).densityToRadius, 0.0f)
+        << "a spot or area slice has no texel size";
+}
+
+// The pixel budget is the detail dial: twice the budget halves the triangles per pixel, and a
+// budget of 0 (keep detail) turns the density budget off. The setter clamps like the others.
+TEST(ViewLodPolicy, ThePixelBudgetScalesTheDensityBudget)
+{
+    GameEngine::Engine::Renderer::ViewLodPolicy policy;
+    EXPECT_FLOAT_EQ(policy.GetDensityBudget(), gr::LodProjectSettings::kDefaultLodDensityBudget);
+    policy.SetDensityBudget(0.5f);
+    EXPECT_FLOAT_EQ(policy.EffectiveDensityBudget(gr::kDefaultLodErrorBudgetPx), 0.5f);
+    EXPECT_FLOAT_EQ(policy.EffectiveDensityBudget(2.0f * gr::kDefaultLodErrorBudgetPx), 0.25f);
+    EXPECT_FLOAT_EQ(policy.EffectiveDensityBudget(0.5f * gr::kDefaultLodErrorBudgetPx), 1.0f);
+    EXPECT_EQ(policy.EffectiveDensityBudget(0.0f), 0.0f);
+    policy.SetDensityBudget(0.0f);
+    EXPECT_EQ(policy.EffectiveDensityBudget(gr::kDefaultLodErrorBudgetPx), 0.0f);
+
+    policy.SetDensityBudget(99.0f);
+    EXPECT_FLOAT_EQ(policy.GetDensityBudget(), gr::LodProjectSettings::kMaxLodDensityBudget);
+    policy.SetDensityBudget(std::numeric_limits<float>::quiet_NaN());
+    EXPECT_FLOAT_EQ(policy.GetDensityBudget(), gr::LodProjectSettings::kDefaultLodDensityBudget);
+}
+
+// The size cull is a width in render-target pixels: a sphere px wide has the scatter coverage
+// px / viewportHeight. Shadow slices never take the cull, the crossfade or the band.
+TEST(ViewLodPolicy, TheKnobsReachTheirSlicesOnly)
+{
+    const gr::CameraData camera = MakeLodCamera(1.0f);
+    GameEngine::Engine::Renderer::ViewLodPolicy policy;
+    policy.SetGlobalBias(-0.5f);
+    policy.SetShadowCasterDetail(0.5f);
+    policy.SetSizeCullPx(2.0f);
+    policy.SetHysteresisBand(0.25f);
+
+    const auto cameraSlice = policy.CameraSlice(camera, ViewRegistry::kAutomaticLod, {}, 800u, true);
+    EXPECT_FLOAT_EQ(cameraSlice.lodBiasGlobal, -0.5f);
+    EXPECT_FLOAT_EQ(cameraSlice.smallCullCoverage, 2.0f / 800.0f);
+    EXPECT_FLOAT_EQ(cameraSlice.lodHysteresisBand, 0.25f);
+    EXPECT_EQ(policy.CameraSlice(camera, ViewRegistry::kAutomaticLod, {}, 800u, false).lodHysteresisBand, 0.0f);
+    EXPECT_EQ(policy.CameraSlice(camera, ViewRegistry::kAutomaticLod, {}, 0u, true).smallCullCoverage, 0.0f)
+        << "before the first world pass the view has no height, and the cull stays off";
+
+    const auto shadowSlice = policy.ShadowSlice(camera, ViewRegistry::kAutomaticLod, {}, 800u, 0u, 0.0f);
+    EXPECT_FLOAT_EQ(shadowSlice.lodBiasGlobal, -1.5f) << "the global bias plus log2(0.5)";
+    EXPECT_FLOAT_EQ(policy.ShadowLodBias(), -1.5f);
+    EXPECT_EQ(shadowSlice.smallCullCoverage, 0.0f);
+    EXPECT_EQ(shadowSlice.crossfadeDuration, 0.0f);
+    EXPECT_EQ(shadowSlice.lodHysteresisBand, 0.0f);
+}
+
+// The policy's setters, which set_lod calls, clamp to the persisted ranges, and a project apply
+// replaces what they wrote.
+TEST(ViewLodPolicy, TheSettersClampAndAProjectApplyReplacesThem)
+{
+    RenderServices rs;
+    gr::LodProjectSettings settings;
+    settings.GlobalBias = 0.5f;
+    settings.ShadowCasterDetail = 0.75f;
+    settings.SizeCullPx = 1.0f;
+    settings.ApplyTo(rs);
+    GameEngine::Engine::Renderer::ViewLodPolicy& policy = rs.GetViewLodPolicy();
+    EXPECT_FLOAT_EQ(policy.GetGlobalBias(), 0.5f);
+
+    policy.SetGlobalBias(-1.0f);
+    policy.SetShadowCasterDetail(0.25f);
+    policy.SetSizeCullPx(3.0f);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetGlobalBias(), -1.0f);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().ShadowLodBias(), -3.0f);
+    EXPECT_FLOAT_EQ(rs.GetViewLodPolicy().GetSizeCullPx(), 3.0f);
+
+    policy.SetGlobalBias(9.0f);
+    policy.SetShadowCasterDetail(2.0f);
+    policy.SetSizeCullPx(std::numeric_limits<float>::quiet_NaN());
+    EXPECT_FLOAT_EQ(policy.GetGlobalBias(), gr::LodProjectSettings::kMaxLodGlobalBias);
+    EXPECT_FLOAT_EQ(policy.GetShadowCasterDetail(), gr::LodProjectSettings::kMaxShadowCasterDetail);
+    EXPECT_FLOAT_EQ(policy.GetSizeCullPx(), gr::LodProjectSettings::kDefaultLodSizeCullPx);
+
+    settings.ApplyTo(rs);
+    EXPECT_FLOAT_EQ(policy.GetGlobalBias(), 0.5f) << "a project apply replaces a debug-port value";
 }
 
 // --- The editor's project switch, unchanged by the move ---------------------
@@ -427,7 +792,7 @@ TEST_F(LodProjectSettingsTest, ViewClassOverridesRoundTripThroughWriteToAndReadF
     EXPECT_FLOAT_EQ(rendering["lodGameViewBudgetPercent"].get<float>(), 200.0f);
     EXPECT_FLOAT_EQ(rendering["lodSceneViewBudgetPercent"].get<float>(), 50.0f);
 
-    const gr::LodProjectSettings reloaded = gr::LodProjectSettings::ReadFrom(rendering);
+    const gr::LodProjectSettings reloaded = gr::LodProjectSettings::ReadFrom(rendering, {});
     EXPECT_TRUE(reloaded.GameViewBudget.Enabled);
     EXPECT_FLOAT_EQ(reloaded.GameViewBudget.BudgetPercent, 200.0f);
     EXPECT_TRUE(reloaded.SceneViewBudget.Enabled);
@@ -455,7 +820,7 @@ TEST_F(LodProjectSettingsTest, OutOfRangePercentClampsOnRead)
                                       {"lodGameViewBudgetPercent", 100000.0f},
                                       {"lodSceneViewBudgetEnabled", true},
                                       {"lodSceneViewBudgetPercent", 0.001f}};
-    const gr::LodProjectSettings settings = gr::LodProjectSettings::ReadFrom(rendering);
+    const gr::LodProjectSettings settings = gr::LodProjectSettings::ReadFrom(rendering, {});
     EXPECT_FLOAT_EQ(settings.GameViewBudget.BudgetPercent,
                     gr::LodProjectSettings::kMaxBudgetPercent);
     EXPECT_FLOAT_EQ(settings.SceneViewBudget.BudgetPercent,

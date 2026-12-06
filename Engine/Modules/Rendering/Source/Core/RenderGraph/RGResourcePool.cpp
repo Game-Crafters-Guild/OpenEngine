@@ -31,7 +31,7 @@ void RGResourcePool::ReleaseTextureAndViews(TextureHandle handle,
     m_Device->DestroyTexture(handle);
 }
 
-TextureViewHandle RGResourcePool::GetOrCreateMipView(TextureHandle texture, uint32_t mip)
+TextureViewHandle RGResourcePool::GetOrCreateMipView(TextureHandle texture, uint32_t mip, uint32_t layer)
 {
     if (!texture.IsValid())
         return {};
@@ -48,11 +48,18 @@ TextureViewHandle RGResourcePool::GetOrCreateMipView(TextureHandle texture, uint
         return {};
     if (mip >= e.Desc.mipLevels)
         return {};
-    if (e.MipViews.size() <= mip)
-        e.MipViews.resize(mip + 1u);
-    if (!e.MipViews[mip].IsValid())
+    const uint32_t layers = std::max(1u, e.Desc.arrayLayers);
+    const bool wholeLevel = layer == kEveryLayer;
+    if (!wholeLevel && layer >= layers)
+        return {};
+    // One slot per (mip, layer selection): the whole level first, then each layer.
+    const size_t slot = static_cast<size_t>(mip) * (layers + 1u) + (wholeLevel ? 0u : layer + 1u);
+    if (e.MipViews.size() <= slot)
+        e.MipViews.resize(slot + 1u);
+    if (!e.MipViews[slot].IsValid())
     {
-        const std::string debugName = name + ".Mip" + std::to_string(mip);
+        const std::string debugName =
+            name + ".Mip" + std::to_string(mip) + (wholeLevel ? "" : ".Layer" + std::to_string(layer));
         // An array image's mip view spans the WHOLE level: a compute pass
         // writing one level of an array pyramid selects its slice through the
         // image2DArray coordinate, so a layer-0 2D view would drop every store
@@ -69,15 +76,15 @@ TextureViewHandle RGResourcePool::GetOrCreateMipView(TextureHandle texture, uint
                         : TextureAspect::Color;
         vd.baseMip = mip;
         vd.levelCount = 1u;
-        vd.baseLayer = 0u;
-        vd.layerCount = isArray ? e.Desc.arrayLayers : 1u;
+        vd.baseLayer = wholeLevel ? 0u : layer;
+        vd.layerCount = (wholeLevel && isArray) ? e.Desc.arrayLayers : 1u;
         vd.debugName = debugName.c_str();
-        e.MipViews[mip] = m_Device->CreateTextureView(e.Handle, vd);
+        e.MipViews[slot] = m_Device->CreateTextureView(e.Handle, vd);
     }
-    return e.MipViews[mip];
+    return e.MipViews[slot];
 }
 
-TextureHandle RGResourcePool::GetOrCreateTexture(const std::string& name, const TextureDesc& desc,
+TextureHandle RGResourcePool::GetOrCreateTexture(std::string_view name, const TextureDesc& desc,
                                                  uint64_t frameIndex, bool* outNeedsFreshInit)
 {
     auto it = m_Tex.find(name);
@@ -124,14 +131,14 @@ TextureHandle RGResourcePool::GetOrCreateTexture(const std::string& name, const 
     e.State = ResourceState::Undefined;
     e.NeedsFreshInit = true;
     const TextureHandle h = e.Handle;
-    m_Tex.emplace(name, e);
+    m_Tex.emplace(std::string(name), e);
     m_TexNameByHandle[h] = name;
     if (outNeedsFreshInit)
         *outNeedsFreshInit = true;
     return h;
 }
 
-BufferHandle RGResourcePool::GetOrCreateBuffer(const std::string& name, const BufferDesc& desc,
+BufferHandle RGResourcePool::GetOrCreateBuffer(std::string_view name, const BufferDesc& desc,
                                                uint64_t frameIndex, bool* outNeedsZeroInit)
 {
     auto it = m_Buf.find(name);
@@ -156,6 +163,7 @@ BufferHandle RGResourcePool::GetOrCreateBuffer(const std::string& name, const Bu
         e.LastUsedFrame = frameIndex;
         e.State = ResourceState::Undefined;
         e.NeedsZeroInit = true;
+        e.ContentKey = 0;
         if (outNeedsZeroInit)
             *outNeedsZeroInit = true;
         return e.Handle;
@@ -169,13 +177,13 @@ BufferHandle RGResourcePool::GetOrCreateBuffer(const std::string& name, const Bu
     e.State = ResourceState::Undefined;
     e.NeedsZeroInit = true;
     const BufferHandle h = e.Handle;
-    m_Buf.emplace(name, e);
+    m_Buf.emplace(std::string(name), e);
     if (outNeedsZeroInit)
         *outNeedsZeroInit = true;
     return h;
 }
 
-ResourceState RGResourcePool::GetState(const std::string& name) const
+ResourceState RGResourcePool::GetState(std::string_view name) const
 {
     auto t = m_Tex.find(name);
     if (t != m_Tex.end())
@@ -186,7 +194,7 @@ ResourceState RGResourcePool::GetState(const std::string& name) const
     return ResourceState::Undefined;
 }
 
-void RGResourcePool::SetState(const std::string& name, ResourceState state)
+void RGResourcePool::SetState(std::string_view name, ResourceState state)
 {
     auto t = m_Tex.find(name);
     if (t != m_Tex.end())
@@ -205,7 +213,7 @@ void RGResourcePool::SetState(const std::string& name, ResourceState state)
                          name);
 }
 
-void RGResourcePool::RequireTextureUsage(const std::string& name, TextureUsage usage)
+void RGResourcePool::RequireTextureUsage(std::string_view name, TextureUsage usage)
 {
     // Transfer bits only: everything else is the importer's own declaration,
     // and widening a pooled desc's identity from outside it would be drift in

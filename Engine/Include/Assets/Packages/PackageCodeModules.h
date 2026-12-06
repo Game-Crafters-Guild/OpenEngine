@@ -20,6 +20,11 @@
 namespace GameEngine
 {
 
+namespace NativeScripting
+{
+struct NativeModuleDependency; // NativeScripting/NativeBuildConfig.h
+}
+
 // One code module of a resolved, enabled package.
 struct PackageCodeModule
 {
@@ -65,6 +70,13 @@ struct PackageCodeModule
     // Direct dependency PACKAGE names (for failure propagation: a package whose
     // dependency failed to compile is skipped too).
     std::vector<std::string> DependencyPackages;
+    // C++ only. Absolute public include folders, all under RootDir: the module half's
+    // "publicInclude" folders, or RootDir/Include when the key is absent and it exists.
+    std::vector<std::filesystem::path> PublicIncludeDirs;
+    // C++ only. AssemblyNames of the C++ modules this module includes, dependencies first
+    // (NativeDependenciesOf): the closure's runtime modules, and for an Editor-kind module
+    // also the closure's editor modules and its own runtime half.
+    std::vector<std::string> NativeDependencyModules;
 };
 
 // Deterministic package-name -> assembly/module-name mapping:
@@ -112,5 +124,16 @@ std::vector<PackageCodeModule> CollectPackageCodeModules(const PackageResolution
 // module) receive these — the project is an implicit dependent of every
 // enabled package.
 std::vector<std::string> CollectAllPackageDefines(const PackageResolution& resolution);
+
+// The build inputs of `dependent`'s NativeDependencyModules found in `modules`, its own
+// collection: each module that has public include folders, and the whole root of an
+// Editor-kind dependent's own runtime half.
+std::vector<NativeScripting::NativeModuleDependency> NativeDependenciesOf(
+    const PackageCodeModule& dependent, const std::vector<PackageCodeModule>& modules);
+
+// The inputs of the project's own module, in `modules` order: every runtime C++ module that
+// has public include folders. The project depends on every enabled package, as for the defines.
+std::vector<NativeScripting::NativeModuleDependency> CollectProjectNativeDependencies(
+    const std::vector<PackageCodeModule>& modules);
 
 } // namespace GameEngine

@@ -14,9 +14,11 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AudioAsset.h"
 #include "Audio/AudioSystem.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
+#include "AudioSlotVersion.h"
 #include "AudioTestTone.h"
 
 #include <atomic>
@@ -94,6 +96,24 @@ protected:
         const Audio::AudioEmitterHandle voice = m_Audio->Play2D(m_Clip, opts);
         EXPECT_TRUE(m_Audio->IsPlaying(voice)) << "a ready clip starts inside Play2D";
         return voice;
+    }
+
+    // Plays a looping voice on the fixture's clip and one on a second clip, sends the asset
+    // event for the fixture's clip, and checks that only the fixture clip's voice stops.
+    void ExpectClipEventStopsOnlyItsOwnVoices(GameEngine::AssetEventType eventType)
+    {
+        auto otherAsset = std::make_shared<AudioAsset>(GUID::Generate(), std::filesystem::path("other-test-tone.wav"));
+        ASSERT_TRUE(otherAsset->LoadFromData(AudioTestSupport::MakeTestToneWav()));
+        const Audio::AudioEmitterHandle voice = PlayStarted(LoopingOptions());
+        const Audio::AudioEmitterHandle otherVoice = m_Audio->Play2D(m_Audio->ResolveClip(*otherAsset), LoopingOptions());
+        ASSERT_TRUE(m_Audio->IsPlaying(otherVoice));
+
+        const GameEngine::AssetEvent event(eventType, m_ClipAsset->GetGUID(), GameEngine::AssetType::Audio, {});
+        m_Assets->GetEventDispatcher().DispatchEvent(event);
+        m_Audio->Update(0.0f);
+
+        EXPECT_FALSE(m_Audio->IsAlive(voice)) << "the voice of the changed clip still plays";
+        EXPECT_TRUE(m_Audio->IsPlaying(otherVoice)) << "the voice of another clip stopped";
     }
 
     std::unique_ptr<AssetManager> m_Assets;
@@ -182,7 +202,7 @@ TEST_F(AudioVoiceControlTest, NonFiniteValuesAreRefusedAndTheMixStaysFinite)
 TEST_F(AudioVoiceControlTest, SetPanLeavesSpatializedVoiceUntouched)
 {
     const Audio::AudioEmitterHandle voice =
-        m_Audio->Play3D(m_Clip, 0, GameEngine::Mathematics::Vector3{1.0f, 0.0f, 0.0f},
+        m_Audio->Play3D(m_Clip, 0, GameEngine::Mathematics::WorldPosition{1.0, 0.0, 0.0},
                         GameEngine::Mathematics::Vector3{}, LoopingOptions());
     ASSERT_TRUE(m_Audio->IsPlaying(voice));
 
@@ -196,7 +216,7 @@ TEST_F(AudioVoiceControlTest, StaleHandleIsIgnored)
     const Audio::AudioEmitterHandle stale = PlayStarted(LoopingOptions());
     m_Audio->Stop(stale);
 
-    // The next voice reuses the freed slot under a new generation.
+    // The next voice reuses the freed slot under a new version.
     const Audio::AudioEmitterHandle live = PlayStarted(LoopingOptions());
     ASSERT_EQ(live.Index(), stale.Index());
 
@@ -214,9 +234,68 @@ TEST_F(AudioVoiceControlTest, StaleHandleIsIgnored)
     EXPECT_FALSE(m_Audio->IsPaused(live));
     EXPECT_TRUE(m_Audio->IsPlaying(live));
 
-    m_Audio->SetVolume(Audio::INVALID_AUDIO_EMITTER_HANDLE, 0.5f);
-    m_Audio->Pause(Audio::INVALID_AUDIO_EMITTER_HANDLE);
-    EXPECT_FALSE(m_Audio->IsPaused(Audio::INVALID_AUDIO_EMITTER_HANDLE));
+    m_Audio->SetVolume(Audio::AudioEmitterHandle{}, 0.5f);
+    m_Audio->Pause(Audio::AudioEmitterHandle{});
+    EXPECT_FALSE(m_Audio->IsPaused(Audio::AudioEmitterHandle{}));
+}
+
+// One slot takes 256 sounds in a row: each sound ends before the next one plays. The handle of
+// the first sound must stay stale while the 256th sound plays in its slot.
+TEST_F(AudioVoiceControlTest, HandleOfEndedSoundStaysStaleAfter255ReusesOfItsSlot)
+{
+    constexpr int kSoundsThroughOneSlot = 256;
+
+    const Audio::AudioEmitterHandle first = PlayStarted({});
+    m_Audio->Stop(first);
+    for (int sound = 2; sound < kSoundsThroughOneSlot; ++sound)
+    {
+        const Audio::AudioEmitterHandle ended = PlayStarted({});
+        ASSERT_EQ(ended.Index(), first.Index()) << "the free list reuses the last slot freed";
+        m_Audio->Stop(ended);
+    }
+    const Audio::AudioEmitterHandle newest = PlayStarted(LoopingOptions());
+    ASSERT_EQ(newest.Index(), first.Index());
+
+    EXPECT_FALSE(m_Audio->IsAlive(first)) << "the first sound's handle names the newest sound";
+    m_Audio->SetVolume(first, 0.25f);
+    m_Audio->Stop(first);
+    EXPECT_TRUE(m_Audio->IsPlaying(newest)) << "a stop through the first sound's handle ended the newest sound";
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(newest), 1.0f);
+}
+
+// After its last version a slot stays in use and issues version 1: 0 names no voice.
+TEST(AudioSlotVersion, SkipsZeroAfterTheLastVersion)
+{
+    constexpr std::uint32_t kLast = std::numeric_limits<std::uint32_t>::max();
+    EXPECT_EQ(Audio::NextSlotVersion(1), 2u);
+    EXPECT_EQ(Audio::NextSlotVersion(kLast - 1), kLast);
+    EXPECT_EQ(Audio::NextSlotVersion(kLast), 1u);
+}
+
+// At the voice limit, a new sound stops the oldest sound that does not loop. The handle of the stopped sound is stale.
+TEST_F(AudioVoiceControlTest, SoundAtTheVoiceLimitStopsTheOldestSoundThatDoesNotLoop)
+{
+    constexpr int kVoiceLimit = 32; // the fixture's maxVoices
+    const Audio::AudioEmitterHandle oldestLoop = PlayStarted(LoopingOptions());
+    const Audio::AudioEmitterHandle oneShot = PlayStarted({});
+    m_Audio->Pause(oneShot); // a paused sound does not end by itself
+    for (int voice = 2; voice < kVoiceLimit; ++voice)
+        PlayStarted(LoopingOptions());
+
+    const Audio::AudioEmitterHandle newest = PlayStarted(LoopingOptions());
+    ASSERT_EQ(newest.Index(), oneShot.Index()) << "the sound that does not loop stops first";
+    EXPECT_FALSE(m_Audio->IsAlive(oneShot)) << "the stopped sound's handle names the newest sound";
+    EXPECT_TRUE(m_Audio->IsAlive(oldestLoop));
+}
+
+TEST_F(AudioVoiceControlTest, DestroyedClipStopsOnlyItsOwnVoices)
+{
+    ExpectClipEventStopsOnlyItsOwnVoices(GameEngine::AssetEventType::AssetDestroyed);
+}
+
+TEST_F(AudioVoiceControlTest, ReloadedClipStopsOnlyItsOwnVoices)
+{
+    ExpectClipEventStopsOnlyItsOwnVoices(GameEngine::AssetEventType::AssetReloaded);
 }
 
 TEST_F(AudioVoiceControlTest, PauseKeepsVoiceAliveAndResumePlaysIt)
@@ -287,8 +366,9 @@ protected:
         m_JobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(1);
         m_JobSystem->Submit([gate = m_Gate] { gate.wait(); });
 
+        m_ReadQueue = std::make_unique<GameEngine::FileSystem::FileReadQueue>(*m_JobSystem);
         m_Assets = std::make_unique<AssetManager>();
-        ASSERT_TRUE(m_Assets->Initialize(m_JobSystem.get()));
+        ASSERT_TRUE(m_Assets->Initialize(m_ReadQueue.get()));
 
         m_Audio = std::make_unique<Audio::AudioSystem>(*m_Assets);
         Audio::AudioSystemConfig config{};
@@ -327,6 +407,7 @@ protected:
         if (m_Assets)
             m_Assets->Shutdown();
         m_Assets.reset();
+        m_ReadQueue.reset();
         if (m_JobSystem)
             m_JobSystem->Shutdown();
         m_JobSystem.reset();
@@ -357,6 +438,7 @@ protected:
     std::shared_future<void> m_Gate;
     bool m_GateOpened = false;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_JobSystem;
+    std::unique_ptr<GameEngine::FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Assets;
     std::unique_ptr<Audio::AudioSystem> m_Audio;
     std::filesystem::path m_Dir;

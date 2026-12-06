@@ -32,10 +32,11 @@ class DirectoryTreeWalk
     ~DirectoryTreeWalk();
 
     /**
-     * @brief Open root and close what a previous walk left open.
-     * Throws std::filesystem::filesystem_error when root cannot be opened.
+     * @brief Open the folder `under` of root (root itself when empty), and close what a previous
+     * walk left open. Relative paths stay relative to root.
+     * Throws std::filesystem::filesystem_error when the folder cannot be opened.
      */
-    void Begin(const std::filesystem::path& root);
+    void Begin(const std::filesystem::path& root, std::string_view under = {});
 
     /**
      * @brief Move to the next entry, and close each directory that has no more entries.

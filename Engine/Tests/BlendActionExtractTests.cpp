@@ -1,9 +1,6 @@
-// bAction -> AnimationClip extraction tests.
-//
-// Validates the FCurve walker, RNA-path bone-name parser, Euler/quaternion
-// handling, coord-system conversion, and ClipStore + sidecar emission.
-//
-// Skip-gated when blend-samples/ is not extracted on this machine.
+// Tests of the .blend Action extraction: FCurve paths, rotations, axis conversion, and one
+// ClipStore entry per Action under its model's embedded clip GUID; a load writes no clip file.
+// The tests skip when the Blender samples (Tests/BlendSamples) are not fetched.
 
 #include <gtest/gtest.h>
 
@@ -11,9 +8,13 @@
 #include "Assets/AssetManager.h"
 #include "Assets/ModelAsset.h"
 #include "AssetCore/GUID.h"
+#include "Components/Animation/Animator.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "Engine/Rendering/AnimatorScenePlayback.h"
 #include "Animation/Skeleton/SkeletonData.h"
+#include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include "EngineLogCapture.h"
 #include "StagedTestPaths.h"
 
 namespace fs = std::filesystem;
@@ -100,13 +102,13 @@ protected:
 // landmarks (Hips + Spine + a leg bone — names depend on the rig).
 TEST_F(BlendActionExtractTests, EllieAnimation_ExtractsManyClipsAndChannels)
 {
-    if (!m_HasSamples) GTEST_SKIP() << "blend-samples/ not extracted; skipping.";
+    if (!m_HasSamples) GTEST_SKIP() << "Tests/BlendSamples not fetched; skipping.";
 
     const fs::path file = m_SamplesRoot
         / "ellie" / "asset-demo-bundle-4.0-ellie-animation"
         / "ellie_animation" / "ellie_animation.blend";
     std::error_code ec;
-    if (!fs::exists(file, ec)) GTEST_SKIP() << "Sample missing: " << file.string();
+    if (!fs::exists(file, ec)) GTEST_SKIP() << "Sample missing: " << PathToUtf8(file);
 
     const auto result = LoadModelDirect(file);
     ASSERT_TRUE(result.ok);
@@ -158,7 +160,7 @@ TEST_F(BlendActionExtractTests, EllieAnimation_ExtractsManyClipsAndChannels)
 // "no animation" gracefully without registering bogus clips.
 TEST_F(BlendActionExtractTests, Pendulum_ProducesZeroOrFewActionsCleanly)
 {
-    if (!m_HasSamples) GTEST_SKIP() << "blend-samples/ not extracted; skipping.";
+    if (!m_HasSamples) GTEST_SKIP() << "Tests/BlendSamples not fetched; skipping.";
 
     const fs::path file = m_SamplesRoot
         / "anim-fund-rigs" / "animation_fundamental_rigs_release_01" / "pendulum.blend";
@@ -172,10 +174,8 @@ TEST_F(BlendActionExtractTests, Pendulum_ProducesZeroOrFewActionsCleanly)
     const auto& names  = result.asset->GetAnimationNames();
     const auto& guids  = result.asset->GetEmbeddedClipGuids();
 
-    // Whatever the count, name + guid arrays must be consistent — guids
-    // only emitted for Actions with at least one channel, but names list
-    // every Action regardless. So |guids| <= |names|.
-    EXPECT_LE(guids.size(), names.size());
+    // Only an action with channels is a clip of the model, and each clip has one name.
+    EXPECT_EQ(guids.size(), names.size());
 
     // If pendulum did emit any clips, every clip must have non-empty
     // channels and positive duration (no zombie clips).
@@ -205,7 +205,7 @@ TEST_F(BlendActionExtractTests, Pendulum_ProducesZeroOrFewActionsCleanly)
 // keyframe (Y in the engine corresponds to Z in Blender).
 TEST_F(BlendActionExtractTests, EllieAnimation_CoordConversion_TranslationKeysAreFinite)
 {
-    if (!m_HasSamples) GTEST_SKIP() << "blend-samples/ not extracted; skipping.";
+    if (!m_HasSamples) GTEST_SKIP() << "Tests/BlendSamples not fetched; skipping.";
 
     const fs::path file = m_SamplesRoot
         / "ellie" / "asset-demo-bundle-4.0-ellie-animation"
@@ -260,7 +260,7 @@ TEST_F(BlendActionExtractTests, EllieAnimation_CoordConversion_TranslationKeysAr
 // finite + roughly unit-length (slerp-safe).
 TEST_F(BlendActionExtractTests, EllieAnimation_RotationKeys_AreNonTrivialAndUnit)
 {
-    if (!m_HasSamples) GTEST_SKIP() << "blend-samples/ not extracted; skipping.";
+    if (!m_HasSamples) GTEST_SKIP() << "Tests/BlendSamples not fetched; skipping.";
 
     const fs::path file = m_SamplesRoot
         / "ellie" / "asset-demo-bundle-4.0-ellie-animation"
@@ -310,67 +310,167 @@ TEST_F(BlendActionExtractTests, EllieAnimation_RotationKeys_AreNonTrivialAndUnit
            "or the (W,X,Y,Z)->(X,Y,Z,W) reorder collapsed everything to identity";
 }
 
-// Sidecar emission: at least one .anim.json file should appear next to the
-// .blend after a successful Action extraction. We check the presence of
-// any sidecar matching the expected naming pattern; cleanup happens in
-// SetUp via ClipStore::ClearForTest (which doesn't touch disk — sidecars
-// persist across runs by design).
-TEST_F(BlendActionExtractTests, EllieAnimation_SidecarFilesEmitted)
+// A copy of the Ellie sample in an empty folder of its own, so that files
+// that earlier runs left beside the staged sample do not hide a write.
+class BlendActionCopyTests : public BlendActionExtractTests
 {
-    if (!m_HasSamples) GTEST_SKIP() << "blend-samples/ not extracted; skipping.";
-
-    const fs::path file = m_SamplesRoot
-        / "ellie" / "asset-demo-bundle-4.0-ellie-animation"
-        / "ellie_animation" / "ellie_animation.blend";
-    std::error_code ec;
-    if (!fs::exists(file, ec)) GTEST_SKIP();
-
-    const fs::path modelDir = file.parent_path();
-    const std::string stemPrefix = file.stem().string() + "__";
-
-    // Snapshot pre-load sidecar count.
-    size_t sidecarsBefore = 0;
-    for (const auto& entry : fs::directory_iterator(modelDir, ec))
+protected:
+    void SetUp() override
     {
-        if (!ec && entry.is_regular_file())
-        {
-            const std::string name = entry.path().filename().string();
-            if (name.rfind(stemPrefix, 0) == 0
-                && name.size() > 10
-                && name.compare(name.size() - 10, 10, ".anim.json") == 0)
-            {
-                ++sidecarsBefore;
-            }
-        }
+        BlendActionExtractTests::SetUp();
+        const fs::path source = m_SamplesRoot / "ellie" / "asset-demo-bundle-4.0-ellie-animation"
+                                / "ellie_animation" / "ellie_animation.blend";
+        std::error_code ec;
+        if (!m_HasSamples || !fs::exists(source, ec))
+            return;
+        m_Folder = fs::temp_directory_path() / ("BlendActionCopyTests-" + GUID::Generate().ToString());
+        fs::create_directories(m_Folder);
+        m_File = m_Folder / source.filename();
+        fs::copy_file(source, m_File);
     }
 
-    const auto result = LoadModelDirect(file);
-    ASSERT_TRUE(result.ok);
-
-    size_t sidecarsAfter = 0;
-    for (const auto& entry : fs::directory_iterator(modelDir, ec))
+    void TearDown() override
     {
-        if (!ec && entry.is_regular_file())
-        {
-            const std::string name = entry.path().filename().string();
-            if (name.rfind(stemPrefix, 0) == 0
-                && name.size() > 10
-                && name.compare(name.size() - 10, 10, ".anim.json") == 0)
-            {
-                ++sidecarsAfter;
-            }
-        }
+        std::error_code ec;
+        if (!m_Folder.empty())
+            fs::remove_all(m_Folder, ec);
     }
 
-    EXPECT_GT(sidecarsAfter, 0u)
-        << "No sidecar files written next to ellie_animation.blend";
-    // sidecarsAfter should be >= sidecarsBefore (idempotent — re-import
-    // overwrites or skips, never deletes).
-    EXPECT_GE(sidecarsAfter, sidecarsBefore);
+    FlatSet<fs::path> FilesInFolder() const
+    {
+        FlatSet<fs::path> files;
+        for (const auto& entry : fs::recursive_directory_iterator(m_Folder))
+            files.Insert(fs::relative(entry.path(), m_Folder));
+        return files;
+    }
 
-    std::printf("[BlendActionExtractTests] sidecars: before=%zu, after=%zu, in dir=%s\n",
-                sidecarsBefore, sidecarsAfter, modelDir.string().c_str());
-    std::fflush(stdout);
+    std::shared_ptr<ModelAsset> Load(const GUID& modelGuid) const
+    {
+        Vector<uint8> bytes;
+        if (!ReadFileBytes(m_File, bytes))
+            return nullptr;
+        auto model = std::make_shared<ModelAsset>(modelGuid, m_File);
+        return model->LoadFromData(bytes) ? model : nullptr;
+    }
+
+    fs::path m_Folder;
+    fs::path m_File;
+};
+
+TEST_F(BlendActionCopyTests, LoadWritesNoFileIntoTheProject)
+{
+    if (m_File.empty()) GTEST_SKIP() << "Tests/BlendSamples not fetched; skipping.";
+
+    const FlatSet<fs::path> before = FilesInFolder();
+    const GUID modelGuid = GUID::Generate();
+    ASSERT_NE(Load(modelGuid), nullptr);
+    ASSERT_NE(Load(modelGuid), nullptr);
+
+    const FlatSet<fs::path> after = FilesInFolder();
+    EXPECT_EQ(after.Size(), before.Size());
+    for (const fs::path& file : after)
+        EXPECT_TRUE(before.Contains(file)) << "the load wrote " << PathToUtf8(file);
+}
+
+// The sample holds 58 actions; "Shader NodetreeAction.003" animates a shader node tree and has
+// no channels for the model. The model's clips are the other 57, each under the GUID of its
+// place in the clip list, and the load names the one left out.
+TEST_F(BlendActionCopyTests, ClipsAreTheActionsWithChannelsAndTheLoadNamesTheOneLeftOut)
+{
+    if (m_File.empty()) GTEST_SKIP() << "Tests/BlendSamples not fetched; skipping.";
+
+    constexpr std::string_view kActionWithNoChannels = "Shader NodetreeAction.003";
+    const GUID modelGuid = GUID::Generate();
+    auto& clipStore = ::GameEngine::Engine::Renderer::ClipStore::Instance();
+    std::vector<std::string> lines;
+    std::shared_ptr<ModelAsset> first;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        first = Load(modelGuid);
+        Logger::Log::Flush();
+    }
+    ASSERT_NE(first, nullptr);
+    const auto second = Load(modelGuid);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->GetEmbeddedClipGuids(), first->GetEmbeddedClipGuids());
+
+    const auto& names = first->GetAnimationNames();
+    const auto& guids = first->GetEmbeddedClipGuids();
+    EXPECT_EQ(names.size(), 57u);
+    ASSERT_EQ(guids.size(), names.size());
+    for (uint32 clipIndex = 0; clipIndex < guids.size(); ++clipIndex)
+    {
+        EXPECT_NE(names[clipIndex], kActionWithNoChannels);
+        EXPECT_EQ(guids[clipIndex], ModelAsset::DeriveEmbeddedClipGuid(modelGuid, clipIndex)) << names[clipIndex];
+        const uint32 slot = clipStore.GetIndexIfPresent(guids[clipIndex]);
+        ASSERT_NE(slot, 0u) << names[clipIndex] << " has no clip";
+        const auto clip = clipStore.Get(slot);
+        ASSERT_NE(clip, nullptr);
+        EXPECT_FALSE(clip->GetChannels().empty()) << names[clipIndex];
+        EXPECT_EQ(clip->GetPath(), m_File) << names[clipIndex] << " names a file other than its model";
+        EXPECT_EQ(clip->GetSourceAnimationIndex(), clipIndex) << names[clipIndex];
+    }
+
+    size_t linesNamingTheAction = 0;
+    for (const std::string& line : lines)
+    {
+        if (line.find(kActionWithNoChannels) != std::string::npos)
+        {
+            ++linesNamingTheAction;
+            EXPECT_NE(line.find("ellie_animation"), std::string::npos) << line;
+            EXPECT_NE(line.find("no channels"), std::string::npos) << line;
+        }
+    }
+    EXPECT_EQ(linesNamingTheAction, 1u);
+}
+
+// An Animator that names the model and an action, or picks the action's place in the
+// model's clip list, plays that action's own clip.
+TEST_F(BlendActionCopyTests, AnimatorThatNamesAnActionGetsThatActionsClip)
+{
+    if (m_File.empty()) GTEST_SKIP() << "Tests/BlendSamples not fetched; skipping.";
+
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(m_Folder));
+    ASSERT_TRUE(assets.GetRegistry().RegisterAsset(m_File));
+    const GUID modelGuid = assets.GetRegistry().GetAssetGUID(m_File);
+    ASSERT_FALSE(modelGuid.IsNull());
+    auto model = std::make_shared<ModelAsset>(modelGuid, m_File);
+    ASSERT_TRUE(model->Load());
+    assets.RegisterLoadedAsset(modelGuid, model);
+
+    auto& clipStore = ::GameEngine::Engine::Renderer::ClipStore::Instance();
+    const auto& names = model->GetAnimationNames();
+    ASSERT_FALSE(names.empty());
+    FlatSet<uint32> distinctClips;
+    for (uint32 clipIndex = 0; clipIndex < names.size(); ++clipIndex)
+    {
+        const uint32 expected =
+            clipStore.GetIndexIfPresent(ModelAsset::DeriveEmbeddedClipGuid(modelGuid, clipIndex));
+        ASSERT_NE(expected, 0u) << names[clipIndex] << " is listed but has no clip";
+        distinctClips.Insert(expected);
+
+        Components::Animator byName;
+        byName.clipGuid.Set(modelGuid);
+        byName.SetAssignedAnimation(names[clipIndex]);
+        Components::Animator byPlace;
+        byPlace.SelectEmbeddedClip(modelGuid, clipIndex);
+        std::vector<std::string> lines;
+        {
+            TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+            bool pending = true;
+            EXPECT_EQ(::GameEngine::Engine::Renderer::ResolveAnimatorClipIndex(byName, GUID::Null(), assets, &pending),
+                      expected) << names[clipIndex];
+            EXPECT_FALSE(pending) << names[clipIndex];
+            pending = true;
+            EXPECT_EQ(::GameEngine::Engine::Renderer::ResolveAnimatorClipIndex(byPlace, GUID::Null(), assets, &pending),
+                      expected) << names[clipIndex];
+            EXPECT_FALSE(pending) << names[clipIndex];
+            Logger::Log::Flush();
+        }
+        EXPECT_EQ(TestLog::FirstLineContaining(lines, "is not an AnimationClip"), "") << names[clipIndex];
+    }
+    EXPECT_EQ(distinctClips.Size(), names.size());
 }
 
 } // namespace

@@ -2,12 +2,16 @@
 
 #include "UI/UIElement.h"
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
 
 namespace GameEngine
 {
+
+class MarkdownText;
+class ScrollView;
 
 // Wording for the three buttons. The ACTIONS are fixed — confirm, alternative, cancel — and only
 // their labels vary, so a prompt like "Save Anyway / Save As... / Cancel" reuses this modal rather
@@ -27,10 +31,22 @@ class SaveSceneChangesModal final : public UIElement
     /// prompt in the window has its own ids.
     explicit SaveSceneChangesModal(std::string_view idPrefix);
 
+    enum class MessageFormat : uint8_t
+    {
+        Plain,
+        Markdown,
+    };
+
     void Show(const std::string& title, const std::string& message,
-              const SaveSceneChangesModalLabels& labels = {});
+              const SaveSceneChangesModalLabels& labels = {},
+              MessageFormat format = MessageFormat::Plain);
+    // Refreshes the message and button labels in place without moving keyboard focus or scroll offset.
+    void UpdatePrompt(const std::string& message, const SaveSceneChangesModalLabels& labels = {},
+                      MessageFormat format = MessageFormat::Plain);
     void Hide();
     bool IsVisible() const { return m_Visible; }
+    // Replaces the modal window's width class from its layout template on this instance only.
+    void SetWindowWidthClass(std::string_view widthClass);
 
     void SetOnSave(std::function<void()> cb) { m_OnSave = std::move(cb); }
     void SetOnDontSave(std::function<void()> cb) { m_OnDontSave = std::move(cb); }
@@ -47,8 +63,11 @@ class SaveSceneChangesModal final : public UIElement
     void OnCancelClicked();
 
     UIElement* m_Backdrop = nullptr;
+    UIElement* m_Window = nullptr;
     UIElement* m_Title = nullptr;
+    ScrollView* m_ScrollView = nullptr;
     UIElement* m_Message = nullptr;
+    MarkdownText* m_Markdown = nullptr;
     UIElement* m_SaveButton = nullptr;
     UIElement* m_DontSaveButton = nullptr;
     UIElement* m_CancelButton = nullptr;

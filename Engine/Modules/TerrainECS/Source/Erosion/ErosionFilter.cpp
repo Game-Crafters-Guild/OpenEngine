@@ -96,9 +96,14 @@ float32 JitterFromHash(uint32 h)
 // direction — that is the point of the cell grid: it keeps the rotation arm
 // (sample minus pivot) short, instead of rotating the whole plane about one
 // distant origin.
-void BlendedStripes(float32 px, float32 pz, float32 axisX, float32 axisZ, uint32 seed,
+//
+// The cells and the pivots are counted from the coordinate's base cell, and
+// only the hash reads the base, so the arm keeps its precision far out.
+void BlendedStripes(const Noise::NoiseLatticeCoordinate2D& coordinate, float32 axisX, float32 axisZ, uint32 seed,
                     float32& outCos, float32& outSin)
 {
+    const float32 px = coordinate.OffsetX;
+    const float32 pz = coordinate.OffsetZ;
     const float32 gx = px - 0.5f;
     const float32 gz = pz - 0.5f;
     const int32 cx = static_cast<int32>(std::floor(gx));
@@ -114,7 +119,8 @@ void BlendedStripes(float32 px, float32 pz, float32 axisX, float32 axisZ, uint32
     {
         for (int32 dx = 0; dx <= 1; ++dx)
         {
-            const uint32 h = Noise::LatticeHash(cx + dx, cz + dz, seed);
+            const uint32 h = Noise::LatticeHash(Noise::WrappedLatticeCell(coordinate.BaseCellX, cx + dx),
+                                                Noise::WrappedLatticeCell(coordinate.BaseCellZ, cz + dz), seed);
             const float32 pivotX = static_cast<float32>(cx + dx) + 0.5f +
                                    JitterFromHash(h) * kCellJitter;
             const float32 pivotZ = static_cast<float32>(cz + dz) + 0.5f +
@@ -145,12 +151,12 @@ void PartialNormalize(float32& waveCos, float32& waveSin)
 
 } // namespace
 
-float32 ErodedFBMNoise2D(float32 x, float32 z, float32 frequency, float32 amplitude,
+float32 ErodedFBMNoise2D(const Noise::NoiseFramePoint2D& point, float32 frequency, float32 amplitude,
                          uint32 octaves, uint32 seed, float32 lacunarity, float32 persistence,
                          const ErosionParams& params)
 {
     const Noise::NoiseSample base = Noise::FBMNoise2DWithDerivatives(
-        x, z, frequency, amplitude, octaves, seed, lacunarity, persistence);
+        point, frequency, amplitude, octaves, seed, lacunarity, persistence);
     if (params.Strength <= 0.0f || params.Octaves == 0u || frequency <= 0.0f)
         return base.Value;
 
@@ -213,8 +219,8 @@ float32 ErodedFBMNoise2D(float32 x, float32 z, float32 frequency, float32 amplit
 
         float32 waveCos = 0.0f;
         float32 waveSin = 0.0f;
-        BlendedStripes(x * eFreq, z * eFreq, axisX, axisZ, seed + i * kOctaveSeedStride,
-                       waveCos, waveSin);
+        BlendedStripes(Noise::NoiseLatticeCoordinate2D::FromFramePoint(point, eFreq), axisX, axisZ,
+                       seed + i * kOctaveSeedStride, waveCos, waveSin);
         PartialNormalize(waveCos, waveSin);
 
         total += eAmp * waveCos * combiMask;

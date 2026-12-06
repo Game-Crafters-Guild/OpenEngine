@@ -19,7 +19,8 @@ class CliSessionProvider;
 class AssistantAttachment
 {
 public:
-    /// The server script staged beside the editor by the McpServer target.
+    /// The server script that the McpServer target stages in the editor's content root
+    /// (ApplicationPaths::InstallContentRootFor: Contents/Resources inside a macOS bundle).
     static std::filesystem::path StagedServerScript();
     /// Empty when this editor can attach its tools to a conversation; otherwise why
     /// not, with the fix (no debug server running, no staged server). Cheap: reads no

@@ -2,15 +2,15 @@
 
 #include "Components/Hierarchy.h"
 #include "ECS/Entity.h"
+#include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
 #include "Panels/HierarchyPanel.h"
+#include "Types/Types.h"
 #include "UI/Controls/TreeView.h"
-#include "VersionControl/Ui/HierarchyVcsController.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -67,16 +67,20 @@ class HierarchyDataProvider final : public TreeChangeTrackingProvider
     struct DiffOutcome
     {
         bool AnyDestroyed = false;        // a tracked row vanished → caller revalidates selection
-        bool AnyMembershipChange = false; // any entity created OR destroyed this batch
+        bool AnyMembershipChange = false; // any listed entity created OR destroyed this batch
         bool Escalate = false;            // delta too large for per-entity ops → caller full-rebuilds
+        // A tracked entity gained or lost a component other than its enable-state and Scene View eye
+        // tags, so its row or an ancestor's row can show something else.
+        bool AnyRowComponentsChange = false;
+
+        // True when no incremental lane can apply the batch: a mass create or destroy, or a component
+        // a row shows (order, name, parent, icon) changed with no create or destroy.
+        bool AsksForRebuild() const { return Escalate || (!AnyMembershipChange && AnyRowComponentsChange); }
     };
 
-    // Entity create/destroy authority (there are no entity-level lifecycle events, only
-    // per-component ones). Merge-diffs the live entity set against the tracked set — no
-    // component reads, no sorting — then applies per-delta ops. Also the swap-generation
-    // gap-heal backstop. Nothing is applied when the delta exceeds kIncrementalDeltaMax
-    // (F1: per-entity inserts into large sibling lists are O(list), so a mass spawn/despawn
-    // would be O(N^2)); the caller full-rebuilds instead.
+    // Diffs the live entity set against the tracked rows, applies each create and destroy, and
+    // compares each tracked row's RowComponentsOf with the last diff's. It applies nothing when
+    // the delta exceeds kIncrementalDeltaMax (an O(N^2) mass insert); the caller rebuilds then.
     DiffOutcome ApplyIdentityDiff();
 
     // C6 (visibility inversion): an entity can be query-visible a frame before its Added
@@ -99,6 +103,11 @@ class HierarchyDataProvider final : public TreeChangeTrackingProvider
     // move stamps every column of source+dest chunks, so Changed<Name> reports ~a chunk of
     // unrelated entities per unrelated create/destroy) costs one string compare, not a resort.
     void ApplyRenamed(const EntityHandle& e);
+
+    // True when tracked entity `e`'s HierarchyOrder differs from the one its row was placed by. A
+    // chunk-stamp over-report (an archetype move, such as an enable switch, stamps every column of
+    // the source and destination chunks) reads false, so the caller rebuilds only for a real move.
+    bool OrderMoved(const EntityHandle& e) const;
 
     // Sort each sibling list recorded by ApplyRenamed exactly once. Called by the panel after a
     // rename batch (the Changed<Name> scan and the editor Name-commit path both flush).
@@ -141,13 +150,6 @@ class HierarchyDataProvider final : public TreeChangeTrackingProvider
     const char* GetLabel(TreeId id) const override;
     bool IsExpandable(TreeId id) const override;
 
-    std::unordered_map<TreeId, std::vector<TreeId>> m_GhostChildren;
-    std::unordered_map<TreeId, std::string> m_GhostLabels;
-
-    static TreeId Encode(const EntityHandle& e);
-
-    static EntityHandle Decode(TreeId id);
-
   private:
     // Decorated sort key for one entity under the active sort mode. Only the field(s) the mode
     // needs are filled; KeyLess reads only those. Shared by Rebuild's decorate-sort AND the
@@ -155,10 +157,11 @@ class HierarchyDataProvider final : public TreeChangeTrackingProvider
     // ordering paths cannot diverge (the correctness crux, design §3).
     struct SortKey
     {
-        uint32_t Id = 0;         // unique tie-break (EntityHandle::id) — makes KeyLess a total order
+        EntityHandle Entity{};   // unique tie-break: makes KeyLess a total order
         std::int32_t Order = 0;  // Custom mode
         int TypeRank = 0;        // Type mode
         std::string NameKey;     // lowercased; Alphabetical / Type modes
+        bool Unnamed = false;    // no name: these rows sort by index as a number
     };
     struct SortScratchEntry
     {
@@ -167,13 +170,15 @@ class HierarchyDataProvider final : public TreeChangeTrackingProvider
     };
 
     std::int32_t OrderOf(const EntityHandle& h) const;
-    std::string LowerNameOf(const EntityHandle& h) const;
+    // The name fields of `key`: the lowercased name, or the lowercased kEntityIdLabelPrefix and
+    // Unnamed for no name.
+    void SetNameKey(const EntityHandle& entity, SortKey& key) const;
     int TypeRankOf(const EntityHandle& h) const;
 
     // Read one entity's sort key (per active mode) from the ECS. One read per key field.
-    SortKey KeyOf(const EntityHandle& e) const;
+    SortKey KeyOf(const EntityHandle& entity) const;
 
-    // Strict total order matching Rebuild's old `entryLess` exactly, with direction applied.
+    // Strict total order of the sort keys, with direction applied.
     bool KeyLess(const SortKey& a, const SortKey& b) const;
     bool KeyLessAsc(const SortKey& a, const SortKey& b) const;
 
@@ -190,30 +195,51 @@ class HierarchyDataProvider final : public TreeChangeTrackingProvider
     // rename), so a key-based binary search could miss it.
     void RemoveFromSiblingList(TreeId storedParent, const EntityHandle& e);
 
-    // Desired sibling-list key for e's CURRENT Parent: the parent's key if it is a tracked
-    // (alive + visible) entity, else kRootId. Absent/invalid/dangling Parent ⇒ root — matches
-    // Rebuild's alive-check semantics.
+    // Desired sibling-list key for e's CURRENT Parent: the parent's key if it is a tracked, listed
+    // entity, else kRootId. Absent/invalid/dangling Parent ⇒ root — matches Rebuild's alive-check
+    // semantics.
     TreeId DesiredParentKey(const EntityHandle& e) const;
 
     // Label rule shared by Rebuild/ApplyCreated (unconditional set) and ApplyRenamed (compare
     // first, F2). Name component if present, else the entity-id fallback.
     void ComputeLabel(const EntityHandle& e, std::string& out) const;
 
-    void BuildLabel(const EntityHandle& e) { ComputeLabel(e, m_Labels[Encode(e)]); }
+    void BuildLabel(const EntityHandle& e) { ComputeLabel(e, m_Labels[Editor::EncodeHierarchyTreeId(e)]); }
 
-    // (Re)build the child→parent position index from the current adjacency. Called at the end
-    // of every full Rebuild so the incremental ops have correct bookkeeping to mutate.
-    void SeedParentKeyIndex();
+    // Adds a tracked row for each listed entity in the current adjacency. Rebuild calls it last, after
+    // it clears m_TrackedRows and tracks the unlisted entities.
+    void SeedTrackedRows();
+
+    // Tracks `e`, which IsListed refuses, with no row.
+    void TrackUnlisted(const EntityHandle& e);
+
+    // A hash sum of e's components without the enable-state and Scene View eye tags, which
+    // HierarchyRowActivity repaints. Memoized per archetype signature.
+    std::uint64_t RowComponentsOf(const EntityHandle& e);
 
     World* m_World = nullptr; // not owned
     std::vector<EntityHandle> m_Roots;
-    std::unordered_map<uint32_t, std::vector<EntityHandle>> m_Children; // key = parent id
-    std::unordered_map<TreeId, std::string> m_Labels;
+    FastHashMap<uint32_t, std::vector<EntityHandle>> m_Children; // key = parent id
+    FastHashMap<TreeId, std::string> m_Labels;
+    FastHashMap<TreeId, std::vector<TreeId>> m_GhostChildren;
+    FastHashMap<TreeId, std::string> m_GhostLabels;
 
-    // Child key (Encode as uint32) → its sibling list key: kRootId for a root, else the parent's
-    // TreeId. Doubles as the tracked-entity membership set for the identity diff and the O(1)
-    // position lookup the reparent/destroy ops need. Kept in lockstep with m_Roots/m_Children.
-    std::unordered_map<uint32_t, TreeId> m_EntityParentKey;
+    // Where a tracked entity's row sits and what it was built from. An entity that IsListed refuses
+    // is tracked with Listed false and no row, so a diff does not read it as created again.
+    struct TrackedRow
+    {
+        TreeId ParentKey = kRootId;   // its sibling list: kRootId for a root, else the parent's TreeId
+        std::uint64_t Components = 0; // RowComponentsOf at the last Rebuild or diff
+        std::int32_t Order = 0;       // the HierarchyOrder the row was placed by
+        std::uint32_t SeenAtDiff = 0; // the last identity diff that found the entity alive
+        bool Listed = true;
+    };
+    // Tracked entity key (Encode as uint32) → its TrackedRow: the identity diff's membership set and
+    // the O(1) position lookup of the per-entity ops. Kept in lockstep with m_Roots/m_Children.
+    FastHashMap<uint32_t, TrackedRow> m_TrackedRows;
+    std::uint32_t m_DiffNumber = 0; // counts identity diffs; TrackedRow::SeenAtDiff holds one
+    // RowComponentsOf per archetype signature. The sum depends on the signature only.
+    FastHashMap<ECS::ComponentSignature, std::uint64_t, ECS::ComponentSignatureHash> m_RowComponentsBySignature;
 
     std::vector<EntityHandle> m_SnapshotScratch; // reused alive-snapshot buffer (Rebuild + diff)
     std::vector<EntityHandle> m_DiffCreated;     // reused identity-diff delta buffers

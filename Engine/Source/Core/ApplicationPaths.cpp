@@ -1,12 +1,16 @@
 #include "Core/ApplicationPaths.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #if defined(__EMSCRIPTEN__)
 #include "Platform/WebPersistentStorage.h"
 #endif
+#include <algorithm>
 #include <cstdlib> // getenv
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #ifdef _WIN32
 #include <Windows.h> // For GetModuleFileNameW and related Win32 APIs
@@ -23,6 +27,29 @@
 namespace GameEngine
 {
 
+namespace
+{
+// The first buffer holds the classic Windows path limit; the last holds the longest path Windows opens (32767 units).
+constexpr std::size_t kFirstPathUnits = 256;
+constexpr std::size_t kLongestPathUnits = 65536;
+} // namespace
+
+std::filesystem::path ApplicationPaths::ReadPathIntoGrowingBuffer(
+    FunctionRef<std::ptrdiff_t(std::filesystem::path::value_type* buffer, std::size_t size)> read)
+{
+    std::vector<std::filesystem::path::value_type> buffer;
+    for (std::size_t size = kFirstPathUnits; size <= kLongestPathUnits; size *= 2)
+    {
+        buffer.resize(size);
+        const std::ptrdiff_t length = read(buffer.data(), size);
+        if (length < 0)
+            return {};
+        if (static_cast<std::size_t>(length) < size)
+            return std::filesystem::path::string_type(buffer.data(), static_cast<std::size_t>(length));
+    }
+    return {};
+}
+
 std::filesystem::path ApplicationPaths::GetExecutableDirectory()
 {
     static std::filesystem::path cachedPath;
@@ -34,26 +61,30 @@ std::filesystem::path ApplicationPaths::GetExecutableDirectory()
     }
 
 #ifdef _WIN32
-    // Windows implementation
-    wchar_t exePath[MAX_PATH];
-    DWORD result = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    // The call gives the length without the terminator, or the size when it cut the path.
+    const std::filesystem::path exePath = ReadPathIntoGrowingBuffer([](wchar_t* buffer, std::size_t size) {
+        const DWORD length = GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(size));
+        return length == 0 ? std::ptrdiff_t{-1} : static_cast<std::ptrdiff_t>(length);
+    });
 
-    if (result == 0 || result == MAX_PATH)
+    if (exePath.empty())
     {
         Logger::Log::Error("Failed to get executable path on Windows");
         cachedPath = std::filesystem::current_path(); // Fallback
         return cachedPath;
     }
 
-    std::filesystem::path fullPath(exePath);
-    cachedPath = fullPath.parent_path();
+    cachedPath = exePath.parent_path();
 
 #elif defined(__APPLE__)
-    // macOS implementation using _NSGetExecutablePath
-    char exePath[PATH_MAX];
-    uint32_t size = static_cast<uint32_t>(sizeof(exePath));
+    // The call fails when the buffer is too small; that is a cut path.
+    const std::filesystem::path exePath = ReadPathIntoGrowingBuffer([](char* buffer, std::size_t size) {
+        uint32_t capacity = static_cast<uint32_t>(size);
+        return _NSGetExecutablePath(buffer, &capacity) == 0 ? static_cast<std::ptrdiff_t>(std::strlen(buffer))
+                                                             : static_cast<std::ptrdiff_t>(size);
+    });
 
-    if (_NSGetExecutablePath(exePath, &size) != 0)
+    if (exePath.empty())
     {
         Logger::Log::Error("Failed to get executable path on macOS");
         cachedPath = std::filesystem::current_path(); // Fallback
@@ -67,8 +98,7 @@ std::filesystem::path ApplicationPaths::GetExecutableDirectory()
     {
         Logger::Log::Warning(
             "Failed to canonicalize executable path on macOS: {}", ec.message());
-        std::filesystem::path fullPath(exePath);
-        cachedPath = fullPath.parent_path();
+        cachedPath = exePath.parent_path();
     }
     else
     {
@@ -85,37 +115,24 @@ std::filesystem::path ApplicationPaths::GetExecutableDirectory()
 
 #else
     // Linux (and other Unix-like systems with /proc/self/exe)
-    char exePath[PATH_MAX];
-    ssize_t len = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+    // readlink fills the whole buffer when it cut the path.
+    const std::filesystem::path exePath = ReadPathIntoGrowingBuffer([](char* buffer, std::size_t size) {
+        return static_cast<std::ptrdiff_t>(readlink("/proc/self/exe", buffer, size));
+    });
 
-    if (len == -1)
+    if (exePath.empty())
     {
         Logger::Log::Error("Failed to get executable path on Unix");
         cachedPath = std::filesystem::current_path(); // Fallback
         return cachedPath;
     }
 
-    exePath[len] = '\0';
-    std::filesystem::path fullPath(exePath);
-    cachedPath = fullPath.parent_path();
+    cachedPath = exePath.parent_path();
 #endif
 
     Logger::Log::Debug("Executable directory: {}", cachedPath.string());
     return cachedPath;
 }
-
-namespace
-{
-// "<dir>/" and "<dir>" name the same directory, but only the second has the filename the
-// bundle shape below compares, so callers may spell a directory either way.
-std::filesystem::path NormalizeDirectory(const std::filesystem::path& directory)
-{
-    std::filesystem::path normalized = directory.lexically_normal();
-    if (normalized.filename().empty())
-        normalized = normalized.parent_path();
-    return normalized;
-}
-} // namespace
 
 std::filesystem::path ApplicationPaths::GetBundleResourcesDirectory(const std::filesystem::path& executableDirectory)
 {
@@ -155,10 +172,9 @@ std::filesystem::path ApplicationPaths::InstallContentRootFor(const std::filesys
         return {};
     }
 
-    // Both app bundles (Editor and Player, and every game exported from the Player) stage
-    // their data as resources. Outside a bundle the primitive is empty: every test executable
-    // shares bin/<Config>/Tests, and a directory another target staged beside that tree must
-    // not become this executable's content root.
+    // A bundle's content root is Contents/Resources; any other executable's is its own directory.
+    // GetBundleResourcesDirectory() reads only the path, so a Resources folder that another target
+    // staged beside a flat tree (bin/<Config>/Tests) never becomes the content root.
     const std::filesystem::path bundleResources = GetBundleResourcesDirectory(exeDir);
     return bundleResources.empty() ? exeDir : bundleResources;
 }
@@ -468,11 +484,6 @@ std::string ApplicationPaths::SanitizeForFolderName(std::string_view name)
             out.push_back('_');
             continue;
         }
-        if (ch == '\t' || ch == '\r' || ch == '\n')
-        {
-            out.push_back(' ');
-            continue;
-        }
         out.push_back(ch);
     }
 
@@ -486,14 +497,16 @@ std::string ApplicationPaths::SanitizeForFolderName(std::string_view name)
     if (start != 0 || end != out.size())
         out = out.substr(start, end - start);
 
-#if defined(_WIN32)
-    // Windows disallows trailing '.' and ' ' in a path segment.
+    // Windows renames a name that ends in '.' or ' '. Strip them on every host, so that a name made on macOS
+    // for Windows is the same name.
     while (!out.empty() && (out.back() == ' ' || out.back() == '.'))
         out.pop_back();
-#endif
 
     if (out.empty())
         out = "App";
+    // A device name gets '_' before its first dot, or at its end: "Aux" gives "Aux_", "con.game" gives "con_.game".
+    if (IsWindowsSpecialPathPart(out))
+        out.insert(std::min(out.find('.'), out.size()), 1, '_');
     return out;
 }
 

@@ -35,7 +35,9 @@ struct AssetEvent {
     AssetType Type;                ///< Type of the affected asset
     String AssetPath;                   ///< Path to the asset file
     String Message;                     ///< Optional message or error description
-    /// Other GUIDs that name the same asset: every redirect source that resolves to AssetGuid.
+    /// Other GUIDs that name the same asset: the end of AssetGuid's redirect chain (after a rename
+    /// the record keeps the old GUID, and ResolveGuid gives the new one) and every redirect source
+    /// that resolves to that end.
     /// Filled by the asset manager on the events a cache drops entries on (AssetReloaded,
     /// AssetUnloaded, and the file-change events AssetModified, AssetCreated and AssetDestroyed);
     /// empty on the rest and in a project without redirects. A consumer may hold an asset under

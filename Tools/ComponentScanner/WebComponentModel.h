@@ -3,9 +3,10 @@
 #include "FieldKind.h"
 #include "ReflectedModel.h"
 
-#include <map>
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -29,12 +30,12 @@ struct WebField
     std::optional<FieldRange> Range;
 };
 
-// NoAdd: the component is marked // @ge-no-add (every entity has one; a page cannot add or
-// remove it). EngineInternal: the component is marked // @ge-engine-internal (engine runtime
-// state, no game API): components.json lists it, marked, and components.d.ts leaves it out.
+// EngineInternal: the component is marked // @ge-engine-internal (engine runtime state, no game
+// API): components.json lists it, marked, and components.d.ts leaves it out.
 struct WebComponent
 {
     std::string Name;
+    // A page cannot add or remove the component: it is marked // @ge-no-add, or it is an element.
     bool NoAdd = false;
     bool EngineInternal = false;
     std::vector<WebField> Fields;
@@ -83,8 +84,8 @@ struct WebComponentModel
     // simple names of every struct declared in the scanned headers, in any namespace. The
     // model points into `enums`, which must outlive it.
     static std::optional<WebComponentModel> Build(const std::vector<ReflectedStruct>& reflected,
-                                                  const std::map<std::string, std::string>& aliases,
-                                                  const EnumTable& enums, const std::set<std::string>& knownStructs,
+                                                  const FlatMap<std::string, std::string>& aliases,
+                                                  const EnumTable& enums, const FlatSet<std::string>& knownStructs,
                                                   std::vector<std::string>& errors);
 };
 

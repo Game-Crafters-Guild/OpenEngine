@@ -30,11 +30,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/packing.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <map>
 #include <memory>
 #include <string>
@@ -124,10 +126,11 @@ class GtaoComputeTest : public ::testing::Test
         const glm::mat4 identity(1.0f);
         std::memcpy(Params.ge_proj, &proj[0][0], 64);
         std::memcpy(Params.ge_invProj, &inverse[0][0], 64);
-        std::memcpy(Params.ge_viewProj, &proj[0][0], 64);
-        std::memcpy(Params.ge_prevViewProj, &proj[0][0], 64);
-        std::memcpy(Params.ge_view, &identity[0][0], 64);
-        std::memcpy(Params.ge_invView, &identity[0][0], 64);
+        // An eye at the world origin: the relative frame holds the bits of the full-world one.
+        std::memcpy(Params.ge_prevViewProjRel, &proj[0][0], 64);
+        std::memcpy(Params.ge_viewRel, &identity[0][0], 64);
+        std::memcpy(Params.ge_invViewRel, &identity[0][0], 64);
+        Params.ge_renderOrigin[3] = 1024.0f;
         const auto depthTerms = GameEngine::Engine::Renderer::ProjectionDepthTerms::Of(proj);
         Params.ge_depthTerms[0] = depthTerms.M22;
         Params.ge_depthTerms[1] = depthTerms.M32;
@@ -353,13 +356,9 @@ class GtaoComputeTest : public ::testing::Test
         if (queries)
         {
             queries->EndFrame();
-            QueryResult a{}, b{};
-            if (queries->GetTimestampResult(begin, a) && queries->GetTimestampResult(end, b) && b.Value >= a.Value)
-            {
-                uint64_t ticks = b.Value - a.Value;
-                (void)queries->GetTimestampSpanTicks(begin, end, ticks);
+            uint64_t ticks = 0;
+            if (queries->GetTimestampSpanTicks(begin, end, ticks))
                 Timings.emplace_back(name, queries->TimestampToMs(ticks) / BenchmarkRepeats);
-            }
         }
     }
     struct Frame
@@ -448,6 +447,101 @@ class GtaoComputeTest : public ::testing::Test
             EXPECT_GE(ao[i + 3], minimum) << "pixel " << i / 4;
             EXPECT_LE(ao[i + 3], 1.0f);
         }
+    }
+    // Sets a camera with no rotation at `eye`, with the projection SetCamera built.
+    void SetUnrotatedCameraAt(RenderServices& services, CameraId cameraId,
+                              const GameEngine::Mathematics::WorldPosition& eye)
+    {
+        CameraData camera{};
+        std::memcpy(camera.proj.Data(), Params.ge_proj, 16 * sizeof(float));
+        camera.view = glm::translate(glm::mat4(1.0f), -glm::vec3(static_cast<float>(eye.X), static_cast<float>(eye.Y),
+                                                                 static_cast<float>(eye.Z)));
+        camera.viewProj = camera.proj * camera.view;
+        SetCameraEye(camera, eye);
+        services.Views().SetCameraData(cameraId, camera, {Near, Far});
+    }
+    // Runs the production AO node with temporal history over a size x size sphere-on-a-plane depth for frames
+    // 0..frameCount-1, the camera's eye at eyeAt(frame) and no rotation, and returns the AO output of each
+    // frame in `readFrames`, in their order. The noise phase repeats every eight frames.
+    void RunProductionAONode(uint32_t size, float radius, uint32_t frameCount,
+                             const std::function<GameEngine::Mathematics::WorldPosition(uint32_t)>& eyeAt,
+                             const std::vector<uint32_t>& readFrames, std::vector<std::vector<float>>& outFrames)
+    {
+        namespace P = GameEngine::Engine::Renderer::Pipeline;
+        SetCamera(size, size, true);
+        auto depth = MakeImage(size, size, TextureFormat::R32_FLOAT);
+        std::vector<float> data(size * size, Raw(6.0f));
+        for (uint32_t y = 0; y < size; ++y)
+            for (uint32_t x = 0; x < size; ++x)
+            {
+                const float px = (float(x) + 0.5f) / size * 4 - 2;
+                const float py = (float(y) + 0.5f) / size * 4 - 2;
+                const float r2 = px * px + py * py;
+                if (r2 < 0.75f * 0.75f)
+                    data[y * size + x] = Raw(5.2f - std::sqrt(0.75f * 0.75f - r2));
+            }
+        Upload(depth, data);
+
+        RenderServices services;
+        ASSERT_TRUE(services.Initialize(Device.get()));
+        {
+            const auto cameraId = services.Views().AllocateCamera("GtaoHistoryCamera");
+            SetUnrotatedCameraAt(services, cameraId, eyeAt(0));
+            const auto view = services.Views().AllocateView("GtaoHistoryView", cameraId);
+            services.Views().SetViewRenderLayerMask(view, GameEngine::Rendering::RenderLayerMask::Default());
+            PostProcessSettings settings{};
+            settings.AOIntensity = 1.0f;
+            settings.AORadius = radius;
+            services.Views().SetViewPostProcessOverride(view, settings);
+
+            P::RenderPipelineNodeRegistry registry;
+            ASSERT_TRUE(registry.Register("ViewParamsUpload", []
+                                          { return std::make_unique<P::Nodes::ViewParamsUploadNode>(); }, true));
+            ASSERT_TRUE(registry.Register("AmbientOcclusion", []
+                                          { return std::make_unique<P::Nodes::AONode>(); }, true));
+            P::RenderPipelineBlueprint blueprint;
+            blueprint.pipelineName = "GtaoHistory";
+            P::RenderPipelineBlueprint::Pass upload;
+            upload.id = "Params";
+            upload.type = "ViewParamsUpload";
+            upload.enabled = upload.perView = true;
+            upload.passJson = R"({"buffer":"ViewParams"})";
+            P::RenderPipelineBlueprint::Pass ao;
+            ao.id = "AO";
+            ao.type = "AmbientOcclusion";
+            ao.enabled = ao.perView = true;
+            ao.passJson = R"({"quality":"medium","temporal":true})";
+            blueprint.passes = {upload, ao};
+            blueprint.outputs.push_back({"AO", "View.GTAO"});
+            P::RenderPipelineInstance pipeline(services, registry);
+            pipeline.SetBlueprint(blueprint);
+
+            RenderGraph::RGResourcePool persistent(Device.get());
+            RenderGraph::RGTransientPool transient(Device.get());
+            RenderGraph::RGUploadRing ring(Device.get(), 2, 262144);
+            RenderGraph::RGFrame frame(Device.get(), &persistent, &transient, &ring);
+            auto color = MakeImage(size, size, TextureFormat::R16G16B16A16_FLOAT);
+            for (uint32_t index = 0; index < frameCount; ++index)
+            {
+                SetUnrotatedCameraAt(services, cameraId, eyeAt(index));
+                frame.BeginFrame(index);
+                const auto d = frame.ImportExternalTexture("Depth", depth->Handle, depth->States[0], TextureFormat::R32_FLOAT);
+                const auto c = frame.ImportExternalTexture("Color", color->Handle, color->States[0], TextureFormat::R16G16B16A16_FLOAT);
+                std::vector<P::ViewTargetsRG> targets{{view, c, d, {}}};
+                pipeline.Declare(frame, targets, services.Views().GetViews());
+                const auto out = pipeline.GetOutputRG(view, "AO");
+                ASSERT_TRUE(out.IsValid()) << "frame " << index;
+                frame.MarkOutput(out);
+                const auto texture = frame.PhysicalTexture(out);
+                frame.Execute();
+                Device->WaitForIdle();
+                depth->States[0] = ResourceState::ShaderResource;
+                ASSERT_TRUE(texture.IsValid()) << "frame " << index;
+                if (std::find(readFrames.begin(), readFrames.end(), index) != readFrames.end())
+                    outFrames.push_back(ReadPooled(texture, size, size));
+            }
+        }
+        services.Shutdown();
     }
     std::unique_ptr<IDevice> Device;
     SamplerHandle Sampler;
@@ -894,8 +988,53 @@ TEST_F(GtaoComputeTest, TemporalBlendsMatchingSurfaceAndRejectsDepthNormalAndOff
     for (size_t i = 0; i < 64; ++i)
         guide[i * 2 + 1] = kPackedTowardCamera;
     Upload(surface, guide);
-    Params.ge_prevViewProj[12] = 20.0f;
+    Params.ge_prevViewProjRel[12] = 20.0f;
     EXPECT_NEAR(dispatch(1)[pixel], 0.45f, 0.001f);
+}
+
+// A still camera 67,108 km out (2^26 m, where the fp32 step is 8 m) keeps its history. The full-world point
+// of a surface 5 m ahead rounds 3 m deeper there and fails the depth test; the point relative to the render
+// origin does not.
+TEST_F(GtaoComputeTest, TemporalKeepsAStillCamerasHistoryFarFromTheOrigin)
+{
+    SetCamera(8, 8);
+    constexpr float kFar = 67108864.0f;
+    const glm::mat4 proj = glm::make_mat4(Params.ge_proj);
+    const glm::mat4 viewRel = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -2.0f, 0.0f));
+    const glm::mat4 viewProjRel = proj * viewRel;
+    const glm::mat4 invViewRel = glm::inverse(viewRel);
+    std::memcpy(Params.ge_viewRel, &viewRel[0][0], 64);
+    std::memcpy(Params.ge_prevViewProjRel, &viewProjRel[0][0], 64);
+    std::memcpy(Params.ge_invViewRel, &invViewRel[0][0], 64);
+    Params.ge_cameraPosRel[1] = 2.0f;
+    Params.ge_renderOrigin[0] = kFar / 1024.0f;
+    Params.ge_renderOrigin[2] = kFar / 1024.0f;
+
+    auto depth = MakeImage(8, 8, TextureFormat::R32_FLOAT);
+    Upload(depth, std::vector<float>(64, Raw(5)));
+    auto current = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto history = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto surface = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
+    auto output = MakeImage(8, 8, TextureFormat::R16G16B16A16_FLOAT);
+    auto surfaceOut = MakeImage(8, 8, TextureFormat::R32G32_FLOAT);
+    std::vector<float> now(256, 0.0f), old(256, 0.0f), guide(128, 0.0f);
+    for (size_t i = 0; i < 64; ++i)
+    {
+        now[i * 4 + 2] = old[i * 4 + 2] = -1.0f;
+        now[i * 4 + 3] = ((i / 8 + i % 8) & 1u) ? 0.55f : 0.45f;
+        old[i * 4 + 3] = 0.5f;
+        guide[i * 2] = Raw(5);
+        guide[i * 2 + 1] = kPackedTowardCamera;
+    }
+    Upload(current, now);
+    Upload(history, old);
+    Upload(surface, guide);
+    Run("gtao_temporal", 8, 8, {{"uDepth", depth}, {"uCurrent", current}, {"uHistory", history}, {"uHistorySurface", surface}},
+        {{"uAOOut", output}, {"uSurfaceOut", surfaceOut}}, GetGtaoQualitySettings(GtaoQuality::Medium), 2.0f, 0, 1);
+    const size_t pixel = (3 * 8 + 3) * 4 + 3;
+    const float blended = Read(output)[pixel];
+    EXPECT_GT(blended, 0.47f) << "the history was rejected";
+    EXPECT_LT(blended, 0.5f);
 }
 
 // A history tap is kept only when its stored normal is within the surface test's
@@ -1307,9 +1446,10 @@ TEST_F(GtaoComputeTest, ProductionNodeExecutesBothResolutionPathsAndKeepsViewHis
     {
         const auto cameraId = services.Views().AllocateCamera("GtaoTestCamera");
         CameraData camera{};
-        camera.view = GameEngine::Mathematics::Matrix4x4::FromColumnMajor(Params.ge_view);
+        // The eye is at the world origin with an identity view, so viewProj is the projection.
+        camera.view = GameEngine::Mathematics::Matrix4x4::FromColumnMajor(Params.ge_viewRel);
         camera.proj = GameEngine::Mathematics::Matrix4x4::FromColumnMajor(Params.ge_proj);
-        camera.viewProj = GameEngine::Mathematics::Matrix4x4::FromColumnMajor(Params.ge_viewProj);
+        camera.viewProj = camera.proj;
         services.Views().SetCameraData(cameraId, ::GameEngine::Tests::TestCameraWithEye(camera), {Near, Far});
         const auto viewA = services.Views().AllocateView("GtaoTestA", cameraId);
         const auto viewB = services.Views().AllocateView("GtaoTestB", cameraId);
@@ -1423,126 +1563,75 @@ TEST_F(GtaoComputeTest, ProductionNodeExecutesBothResolutionPathsAndKeepsViewHis
 // and has to come back bit-identical to frame 0.
 TEST_F(GtaoComputeTest, ProductionNodeAppliesHistoryAndDropsItOnTheFirstFrameAfterACut)
 {
-    namespace P = GameEngine::Engine::Renderer::Pipeline;
     constexpr uint32_t kSize = 64;
     constexpr uint32_t kNoisePeriod = 8;
     constexpr float kRadius = 2.0f;
     // Beyond CameraContinuous's max(2 * radius, 1) translation gate.
-    constexpr float kCutDistance = 10.0f;
-    SetCamera(kSize, kSize, true);
-    auto depth = MakeImage(kSize, kSize, TextureFormat::R32_FLOAT);
-    std::vector<float> data(kSize * kSize, Raw(6.0f));
-    for (uint32_t y = 0; y < kSize; ++y)
-        for (uint32_t x = 0; x < kSize; ++x)
-        {
-            const float px = (float(x) + 0.5f) / kSize * 4 - 2;
-            const float py = (float(y) + 0.5f) / kSize * 4 - 2;
-            const float r2 = px * px + py * py;
-            if (r2 < 0.75f * 0.75f)
-                data[y * kSize + x] = Raw(5.2f - std::sqrt(0.75f * 0.75f - r2));
-        }
-    Upload(depth, data);
-
-    RenderServices services;
-    ASSERT_TRUE(services.Initialize(Device.get()));
+    constexpr double kCutDistance = 10.0;
+    // Away for the middle stretch, back for the last frame: the return is a
+    // jump the node has to reject, and it restores frame 0's exact inputs.
+    const auto eyeAt = [](uint32_t index)
     {
-        const auto cameraId = services.Views().AllocateCamera("GtaoCutCamera");
-        auto SetCameraAt = [&](float x)
-        {
-            CameraData camera{};
-            const glm::mat4 view = glm::translate(glm::mat4(1.0f), glm::vec3(x, 0.0f, 0.0f));
-            glm::mat4 proj(1.0f);
-            std::memcpy(&proj[0][0], Params.ge_proj, 64);
-            const glm::mat4 viewProj = proj * view;
-            camera.view = view;
-            camera.proj = proj;
-            camera.viewProj = viewProj;
-            camera.viewRel = view;
-            camera.viewProjRel = viewProj;
-            camera.cameraPos.x = x;
-            services.Views().SetCameraData(cameraId, ::GameEngine::Tests::TestCameraWithEye(camera), {Near, Far});
-        };
-        SetCameraAt(0.0f);
-        const auto view = services.Views().AllocateView("GtaoCutView", cameraId);
-        services.Views().SetViewRenderLayerMask(view, GameEngine::Rendering::RenderLayerMask::Default());
-        PostProcessSettings settings{};
-        settings.AOIntensity = 1.0f;
-        settings.AORadius = kRadius;
-        services.Views().SetViewPostProcessOverride(view, settings);
-
-        P::RenderPipelineNodeRegistry registry;
-        ASSERT_TRUE(registry.Register("ViewParamsUpload", []
-                                      { return std::make_unique<P::Nodes::ViewParamsUploadNode>(); }, true));
-        ASSERT_TRUE(registry.Register("AmbientOcclusion", []
-                                      { return std::make_unique<P::Nodes::AONode>(); }, true));
-        P::RenderPipelineBlueprint blueprint;
-        blueprint.pipelineName = "GtaoCut";
-        P::RenderPipelineBlueprint::Pass upload;
-        upload.id = "Params";
-        upload.type = "ViewParamsUpload";
-        upload.enabled = upload.perView = true;
-        upload.passJson = R"({"buffer":"ViewParams"})";
-        P::RenderPipelineBlueprint::Pass ao;
-        ao.id = "AO";
-        ao.type = "AmbientOcclusion";
-        ao.enabled = ao.perView = true;
-        ao.passJson = R"({"quality":"medium","temporal":true})";
-        blueprint.passes = {upload, ao};
-        blueprint.outputs.push_back({"AO", "View.GTAO"});
-        P::RenderPipelineInstance pipeline(services, registry);
-        pipeline.SetBlueprint(blueprint);
-
-        RenderGraph::RGResourcePool persistent(Device.get());
-        RenderGraph::RGTransientPool transient(Device.get());
-        RenderGraph::RGUploadRing ring(Device.get(), 2, 262144);
-        RenderGraph::RGFrame frame(Device.get(), &persistent, &transient, &ring);
-        auto color = MakeImage(kSize, kSize, TextureFormat::R16G16B16A16_FLOAT);
-        std::vector<float> first, accumulated, afterCut;
-        for (uint32_t index = 0; index <= 2 * kNoisePeriod; ++index)
-        {
-            // Away for the middle stretch, back for the last frame: the return is a
-            // jump the node has to reject, and it restores frame 0's exact inputs.
-            SetCameraAt(index > kNoisePeriod && index < 2 * kNoisePeriod ? kCutDistance : 0.0f);
-            frame.BeginFrame(index);
-            const auto d = frame.ImportExternalTexture("Depth", depth->Handle, depth->States[0], TextureFormat::R32_FLOAT);
-            const auto c = frame.ImportExternalTexture("Color", color->Handle, color->States[0], TextureFormat::R16G16B16A16_FLOAT);
-            std::vector<P::ViewTargetsRG> targets{{view, c, d, {}}};
-            pipeline.Declare(frame, targets, services.Views().GetViews());
-            const auto out = pipeline.GetOutputRG(view, "AO");
-            ASSERT_TRUE(out.IsValid()) << "frame " << index;
-            frame.MarkOutput(out);
-            const auto texture = frame.PhysicalTexture(out);
-            frame.Execute();
-            Device->WaitForIdle();
-            depth->States[0] = ResourceState::ShaderResource;
-            ASSERT_TRUE(texture.IsValid()) << "frame " << index;
-            if (index == 0)
-                first = ReadPooled(texture, kSize, kSize);
-            else if (index == kNoisePeriod)
-                accumulated = ReadPooled(texture, kSize, kSize);
-            else if (index == 2 * kNoisePeriod)
-                afterCut = ReadPooled(texture, kSize, kSize);
-        }
-        ASSERT_EQ(first.size(), accumulated.size());
-        ASSERT_EQ(first.size(), afterCut.size());
-        size_t blended = 0, differsAfterCut = 0, occluded = 0;
-        for (size_t i = 3; i < first.size(); i += 4)
-        {
-            occluded += first[i] < 0.999f;
-            blended += std::abs(first[i] - accumulated[i]) > 1e-3f;
-            differsAfterCut += first[i] != afterCut[i];
-        }
-        const size_t pixels = first.size() / 4;
-        RecordProperty("occluded_pixels", std::to_string(occluded));
-        RecordProperty("history_blended_pixels", std::to_string(blended));
-        // The fixture has to occlude something, or nothing below discriminates.
-        ASSERT_GT(occluded, pixels / 20);
-        // Same noise phase, same inputs, seven frames of history in between.
-        EXPECT_GT(blended, pixels / 20) << "the node never applied history";
-        // The cut is rejected, so this frame is the un-accumulated sweep again.
-        EXPECT_EQ(differsAfterCut, 0u) << "history survived a camera cut";
+        return GameEngine::Mathematics::WorldPosition{
+            index > kNoisePeriod && index < 2 * kNoisePeriod ? kCutDistance : 0.0, 0.0, 0.0};
+    };
+    std::vector<std::vector<float>> frames;
+    RunProductionAONode(kSize, kRadius, 2 * kNoisePeriod + 1, eyeAt, {0, kNoisePeriod, 2 * kNoisePeriod}, frames);
+    if (HasFatalFailure())
+        return;
+    ASSERT_EQ(frames.size(), 3u);
+    const std::vector<float>& first = frames[0];
+    const std::vector<float>& accumulated = frames[1];
+    const std::vector<float>& afterCut = frames[2];
+    ASSERT_EQ(first.size(), accumulated.size());
+    ASSERT_EQ(first.size(), afterCut.size());
+    size_t blended = 0, differsAfterCut = 0, occluded = 0;
+    for (size_t i = 3; i < first.size(); i += 4)
+    {
+        occluded += first[i] < 0.999f;
+        blended += std::abs(first[i] - accumulated[i]) > 1e-3f;
+        differsAfterCut += first[i] != afterCut[i];
     }
-    services.Shutdown();
+    const size_t pixels = first.size() / 4;
+    RecordProperty("occluded_pixels", std::to_string(occluded));
+    RecordProperty("history_blended_pixels", std::to_string(blended));
+    // The fixture has to occlude something, or nothing below discriminates.
+    ASSERT_GT(occluded, pixels / 20);
+    // Same noise phase, same inputs, seven frames of history in between.
+    EXPECT_GT(blended, pixels / 20) << "the node never applied history";
+    // The cut is rejected, so this frame is the un-accumulated sweep again.
+    EXPECT_EQ(differsAfterCut, 0u) << "history survived a camera cut";
+}
+
+// At an Earth radius an eye that moves 4.01 m, past the 4 m floor of a 2 m radius, drops the history.
+// The fp32 eyes there, R + 0.5 m and R + 4.5 m, are 4.0 m apart and would keep it.
+TEST_F(GtaoComputeTest, ProductionNodeDropsHistoryForAMovePastTheFloorAtAnEarthRadius)
+{
+    constexpr uint32_t kSize = 64;
+    constexpr uint32_t kNoisePeriod = 8;
+    constexpr float kRadius = 2.0f;
+    constexpr double kEarthRadius = 6371000.0;
+    // Frame kNoisePeriod repeats frame 0's noise phase one move later.
+    const auto eyeAt = [](uint32_t index)
+    {
+        return GameEngine::Mathematics::WorldPosition{0.0, kEarthRadius + (index < kNoisePeriod ? 0.26 : 4.27), 0.0};
+    };
+    std::vector<std::vector<float>> frames;
+    RunProductionAONode(kSize, kRadius, kNoisePeriod + 1, eyeAt, {0, kNoisePeriod}, frames);
+    if (HasFatalFailure())
+        return;
+    ASSERT_EQ(frames.size(), 2u);
+    const std::vector<float>& first = frames[0];
+    const std::vector<float>& afterMove = frames[1];
+    ASSERT_EQ(first.size(), afterMove.size());
+    size_t occluded = 0, differsAfterMove = 0;
+    for (size_t i = 3; i < first.size(); i += 4)
+    {
+        occluded += first[i] < 0.999f;
+        differsAfterMove += first[i] != afterMove[i];
+    }
+    ASSERT_GT(occluded, first.size() / 4 / 20) << "the fixture has to occlude something";
+    EXPECT_EQ(differsAfterMove, 0u) << "history survived a 4.01 m move with a 2 m radius";
 }
 
 TEST_F(GtaoComputeTest, DISABLED_CaptureQualityComparison)

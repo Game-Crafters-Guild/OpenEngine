@@ -1,8 +1,8 @@
 #pragma once
 
 #include "Memory/AddressSanitizer.h"
-#include "Memory/SerialUseCheck.h"
 #include "Memory/StatsRecord.h"
+#include "Types/SerialUseCheck.h"
 
 #include <cassert>
 #include <cstddef>
@@ -96,30 +96,6 @@ class ObjectPoolStorage
     void DeriveLiveSet();
     void PublishStats(std::size_t liveCount);
 
-    /// Holds the serial-use word for one state change (Debug and DebugFast; empty otherwise).
-    class UseScope
-    {
-      public:
-        explicit UseScope([[maybe_unused]] ObjectPoolStorage& storage)
-#if GE_DEBUG_INSTRUMENTATION
-            : m_Storage(storage)
-        {
-            m_Storage.m_SerialUse.Enter("ObjectPool");
-        }
-        ~UseScope() { m_Storage.m_SerialUse.Exit(); }
-#else
-        {
-        }
-#endif
-        UseScope(const UseScope&) = delete;
-        UseScope& operator=(const UseScope&) = delete;
-
-      private:
-#if GE_DEBUG_INSTRUMENTATION
-        ObjectPoolStorage& m_Storage;
-#endif
-    };
-
     /// Sorted by `Begin`: block addresses are not monotonic.
     std::vector<BlockDescriptor> m_Blocks;
     void* m_FreeHead = nullptr;
@@ -135,13 +111,13 @@ class ObjectPoolStorage
     bool m_Destroying = false;
     Detail::StatsRecord m_Record;
 #if GE_DEBUG_INSTRUMENTATION
-    Detail::SerialUseCheck m_SerialUse;
+    SerialUseCheck m_SerialUse{"ObjectPool"};
 #endif
 };
 
 inline void* ObjectPoolStorage::Take()
 {
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
     assert(!m_Destroying && "New during the pool's destruction; create the object before or after the pool");
     void* slot = m_FreeHead;
     if (slot != nullptr)
@@ -170,7 +146,7 @@ inline void* ObjectPoolStorage::Take()
 
 inline void ObjectPoolStorage::Return(void* slot)
 {
-    const UseScope use(*this);
+    GE_SERIAL_USE_SCOPE(m_SerialUse);
 #if GE_DEBUG_INSTRUMENTATION
     std::memset(slot, 0xDD, m_SlotBytes);
 #endif

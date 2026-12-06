@@ -321,12 +321,6 @@ void ReadParameter(const Json& source, void* parameters, const ParticleParameter
     }
 }
 
-bool FieldEqualsDefault(const void* parameters, const void* defaults, const ECS::FieldInfo& field)
-{
-    return std::memcmp(static_cast<const std::byte*>(parameters) + field.Offset,
-                       static_cast<const std::byte*>(defaults) + field.Offset, field.Size) == 0;
-}
-
 Json WriteProcessor(const ParticleProcessorInstance& processor)
 {
     const auto& descriptor = *processor.Descriptor;
@@ -342,11 +336,13 @@ Json WriteProcessor(const ParticleProcessorInstance& processor)
         out["end"] = *processor.End;
     const auto defaults = MakeProcessorInstance(descriptor);
     Json parameters = Json::object();
+    // A parameter is written when its text differs from the default's text. Bytes do not decide it:
+    // padding and unused value storage can differ while every value is the default.
     ForEachParticleParameter(descriptor, [&](const ParticleParameter& parameter)
                              {
-        if (!FieldEqualsDefault(processor.Parameters.data(), defaults.Parameters.data(), *parameter.Field))
-            parameters[ParticleParameterKey(parameter.Presentation->Name)] =
-                WriteParameter(processor.Parameters.data(), parameter); });
+        Json written = WriteParameter(processor.Parameters.data(), parameter);
+        if (written.dump() != WriteParameter(defaults.Parameters.data(), parameter).dump())
+            parameters[ParticleParameterKey(parameter.Presentation->Name)] = std::move(written); });
     if (!parameters.empty())
         out["parameters"] = std::move(parameters);
     if (descriptor.UsesGeometry && !processor.Geometry.Vertices.empty())

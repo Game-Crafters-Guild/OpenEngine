@@ -21,6 +21,7 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Scene/TerrainPicking.h"
 #include "TerrainECS/TerrainModifierComponents.h"
+#include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
 
 namespace GameEngine::Editor::SceneTools
@@ -46,15 +47,15 @@ namespace
 constexpr std::uint32_t kRingSegments = 48u;
 
 // Footprint outline color (teal) and its dimmer falloff-ring variant.
-constexpr float kFootprintRGB[3] = {0.20f, 0.85f, 0.78f};
+constexpr Color kFootprintColor{0.20f, 0.85f, 0.78f};
 // Draped surface-projection color (amber) — "what it affects" on the ground.
-constexpr float kSurfaceRGB[3] = {1.00f, 0.78f, 0.25f};
+constexpr Color kSurfaceColor{1.00f, 0.78f, 0.25f};
 // Placed-but-inert on this planet (a type the sphere bake does not apply yet).
-constexpr float kInertRGB[3] = {0.62f, 0.62f, 0.66f};
+constexpr Color kInertColor{0.62f, 0.62f, 0.66f};
 
 // The active terrain the modifiers apply to, resolved once per Render. Planar
 // terrains carry a heightfield the footprint is draped onto; a planet carries a
-// radius (centre = world origin, matching MakeSpherePlacement / RaycastPlanet).
+// radius and its center, the entity's exact position (as the bake and the brush read it).
 struct TerrainContext
 {
     bool  Valid = false;
@@ -62,6 +63,7 @@ struct TerrainContext
 
     // Planet (Spherical).
     float PlanetRadius = 0.0f;
+    Mathematics::WorldPosition PlanetCenter{};
     CBTTerrainECS::CBTRenderFeature* Feature = nullptr;
 
     // Planar heightfield sampling, shared with the spline fill.
@@ -71,14 +73,14 @@ struct TerrainContext
 // The domain flag and the planet's radius come from the first terrain, as
 // CBTTerrainECS::FindActiveTerrain draws it. The planar half (the heightfield the
 // footprint drapes onto) is the shared query's terrain under `point`.
-TerrainContext ResolveTerrainContext(ECS::World& world, const Mathematics::Vector3& point)
+TerrainContext ResolveTerrainContext(ECS::World& world, const Mathematics::WorldPosition& point)
 {
     TerrainContext ctx{};
     ctx.Planar = TerrainECS::ResolveSurfaceHeightQuery(world, point);
 
     bool found = false;
     world.Query<ECS::Read<Terrain>, ECS::Read<WorldTransform>>()
-        .Each([&](const Terrain& terrain, const WorldTransform&)
+        .Each([&](const Terrain& terrain, const WorldTransform& transform)
         {
             if (found)
                 return;
@@ -86,6 +88,7 @@ TerrainContext ResolveTerrainContext(ECS::World& world, const Mathematics::Vecto
             ctx.Valid = true;
             ctx.Spherical = terrain.Domain == TerrainDomain::Spherical;
             ctx.PlanetRadius = terrain.PlanetRadius;
+            ctx.PlanetCenter = transform.GetPosition();
         });
 
     if (ctx.Valid && ctx.Spherical)
@@ -99,15 +102,13 @@ TerrainContext ResolveTerrainContext(ECS::World& world, const Mathematics::Vecto
 struct Footprint
 {
     Geo::FootprintShape Shape = Geo::FootprintShape::Disc;
-    float WorldX = 0.0f, WorldY = 0.0f, WorldZ = 0.0f;
+    Mathematics::WorldPosition Position{}; // the entity's exact position
     float Radius = 0.0f, RectHalfX = 0.0f, RectHalfZ = 0.0f, Falloff = 0.0f, Yaw = 0.0f;
     bool  SphereSupported = false; // does the sphere bake apply this modifier type?
 };
 
-float ExtractYaw(const WorldTransform& xf)
-{
-    return std::atan2(xf.Basis[2].x, xf.Basis[2].z);
-}
+// The footprints are 32-bit world geometry, so every planar footprint line draws from the world origin
+// (`ToDrawFrame(WorldPosition{})`). The planet ring draws from the planet's center.
 
 // Draw a planar footprint: the authored outline at the entity Y (teal, inner +
 // falloff), both of those boundaries draped onto the terrain surface (amber, the
@@ -118,6 +119,8 @@ void DrawPlanar(GizmoRenderContext& ctx, const TerrainContext& terrain, const Fo
 {
     const float alpha = selected ? 1.0f : 0.6f;
     const float thickness = selected ? 2.0f : 1.4f;
+    const GizmoPoint worldOrigin = ctx.ToDrawFrame(Mathematics::WorldPosition{});
+    const Mathematics::Vector3 position = fp.Position - Mathematics::WorldPosition{};
 
     const float outerRadius = fp.Radius + std::max(fp.Falloff, 0.0f);
     const float outerHX = fp.RectHalfX + std::max(fp.Falloff, 0.0f);
@@ -125,15 +128,15 @@ void DrawPlanar(GizmoRenderContext& ctx, const TerrainContext& terrain, const Fo
 
     // Authored footprint outline at the entity Y (the "where it is" volume).
     {
-        const Color color(kFootprintRGB[0], kFootprintRGB[1], kFootprintRGB[2], alpha);
+        const Color color(kFootprintColor.r, kFootprintColor.g, kFootprintColor.b, alpha);
         std::vector<Mathematics::Vector3> lines;
-        Geo::AppendPlanarFootprint(lines, fp.Shape, fp.WorldX, fp.WorldY, fp.WorldZ, fp.Radius,
+        Geo::AppendPlanarFootprint(lines, fp.Shape, position.x, position.y, position.z, fp.Radius,
                                    fp.RectHalfX, fp.RectHalfZ, fp.Yaw, kRingSegments);
         if (fp.Falloff > 0.0f)
-            Geo::AppendPlanarFootprint(lines, fp.Shape, fp.WorldX, fp.WorldY, fp.WorldZ, outerRadius,
+            Geo::AppendPlanarFootprint(lines, fp.Shape, position.x, position.y, position.z, outerRadius,
                                        outerHX, outerHZ, fp.Yaw, kRingSegments);
         if (!lines.empty())
-            ctx.DrawColoredLines(lines.data(), lines.size() / 2u, color, thickness);
+            ctx.DrawColoredLines(worldOrigin, lines.data(), lines.size() / 2u, color, thickness);
     }
 
     // Affected region draped onto the terrain surface (the "what it affects").
@@ -147,7 +150,7 @@ void DrawPlanar(GizmoRenderContext& ctx, const TerrainContext& terrain, const Fo
     {
         ring.clear();
         draped.clear();
-        Geo::ComputePlanarRingPoints(ring, fp.Shape, fp.WorldX, fp.WorldY, fp.WorldZ, radius,
+        Geo::ComputePlanarRingPoints(ring, fp.Shape, position.x, position.y, position.z, radius,
                                      halfX, halfZ, fp.Yaw, kRingSegments);
         draped.reserve(ring.size());
         anyDraped = false;
@@ -156,7 +159,7 @@ void DrawPlanar(GizmoRenderContext& ctx, const TerrainContext& terrain, const Fo
             // A drawn ring takes a coarse answer (AcceptCoarse): far from the camera the GPU draws a
             // coarse level there too, so the ring lies on the ground the user sees.
             TerrainECS::SurfaceHeightSample sample;
-            if (terrain.Planar.SampleHeight(Mathematics::Vector3(p.x, 0.0f, p.z),
+            if (terrain.Planar.SampleHeight(Mathematics::WorldPosition{p.x, 0.0, p.z},
                                             TerrainECS::SurfaceHeightPolicy::AcceptCoarse, sample))
             {
                 draped.emplace_back(p.x, sample.Height, p.z);
@@ -174,25 +177,25 @@ void DrawPlanar(GizmoRenderContext& ctx, const TerrainContext& terrain, const Fo
         drapeRing(outerRadius, outerHX, outerHZ);
         if (anyDraped)
         {
-            const Color outerColor(kSurfaceRGB[0], kSurfaceRGB[1], kSurfaceRGB[2], alpha * 0.5f);
+            const Color outerColor(kSurfaceColor.r, kSurfaceColor.g, kSurfaceColor.b, alpha * 0.5f);
             std::vector<Mathematics::Vector3> outerLines;
             Geo::AppendClosedLoopSegments(outerLines, draped);
-            ctx.DrawColoredLines(outerLines.data(), outerLines.size() / 2u, outerColor, thickness);
+            ctx.DrawColoredLines(worldOrigin, outerLines.data(), outerLines.size() / 2u, outerColor, thickness);
         }
     }
 
     drapeRing(fp.Radius, fp.RectHalfX, fp.RectHalfZ);
     if (anyDraped)
     {
-        const Color color(kSurfaceRGB[0], kSurfaceRGB[1], kSurfaceRGB[2], alpha);
+        const Color color(kSurfaceColor.r, kSurfaceColor.g, kSurfaceColor.b, alpha);
         std::vector<Mathematics::Vector3> lines;
         Geo::AppendClosedLoopSegments(lines, draped);
-        ctx.DrawColoredLines(lines.data(), lines.size() / 2u, color, thickness);
+        ctx.DrawColoredLines(worldOrigin, lines.data(), lines.size() / 2u, color, thickness);
 
         // Vertical spokes at up to four ring points connect the authored footprint
         // to the draped region so the affected column is legible when the entity
         // floats above the surface.
-        const Color spokeColor(kFootprintRGB[0], kFootprintRGB[1], kFootprintRGB[2], alpha * 0.6f);
+        const Color spokeColor(kFootprintColor.r, kFootprintColor.g, kFootprintColor.b, alpha * 0.6f);
         std::vector<Mathematics::Vector3> spokes;
         const std::size_t n = ring.size();
         const std::size_t step = std::max<std::size_t>(1u, n / 4u);
@@ -202,7 +205,7 @@ void DrawPlanar(GizmoRenderContext& ctx, const TerrainContext& terrain, const Fo
             spokes.push_back(draped[i]);
         }
         if (!spokes.empty())
-            ctx.DrawColoredLines(spokes.data(), spokes.size() / 2u, spokeColor, thickness);
+            ctx.DrawColoredLines(worldOrigin, spokes.data(), spokes.size() / 2u, spokeColor, thickness);
     }
 }
 
@@ -215,16 +218,18 @@ void DrawSpherical(GizmoRenderContext& ctx, const TerrainContext& terrain, const
 {
     if (terrain.PlanetRadius <= 0.0f || !terrain.Feature)
         return;
+    // The ring is built in the frame of the planet's center: the center is 0, and the bake's frame comes from the
+    // entity's exact position and the exact center. The lines draw from the center.
     const Mathematics::Vector3 planetCenter = {0.0f, 0.0f, 0.0f};
-    const Mathematics::Vector3 modPos = {fp.WorldX, fp.WorldY, fp.WorldZ};
-    const Geo::SphereFrame frame = Geo::MakeSphereFrame(planetCenter, modPos);
+    const TerrainECS::PlanetModifierFrame frame(fp.Position, terrain.PlanetCenter);
     if (!frame.Valid)
         return; // modifier at the planet centre has no radial direction
 
     const float alpha = selected ? 1.0f : 0.6f;
     const float thickness = selected ? 2.0f : 1.4f;
-    const float* rgb = fp.SphereSupported ? kFootprintRGB : kInertRGB;
-    const Color color(rgb[0], rgb[1], rgb[2], alpha);
+    const Color& baseColor = fp.SphereSupported ? kFootprintColor : kInertColor;
+    const Color color(baseColor.r, baseColor.g, baseColor.b, alpha);
+    const GizmoPoint worldOrigin = ctx.ToDrawFrame(terrain.PlanetCenter);
 
     // Lift the ring onto the drawn surface; no ring while a page under it is not on the CPU.
     Scene::DrawnPlanetHeight heightAbove{*terrain.Feature};
@@ -241,16 +246,16 @@ void DrawSpherical(GizmoRenderContext& ctx, const TerrainContext& terrain, const
         return;
     if (fp.Falloff > 0.0f)
     {
-        const Color outerColor(rgb[0], rgb[1], rgb[2], alpha * 0.5f);
+        const Color outerColor(baseColor.r, baseColor.g, baseColor.b, alpha * 0.5f);
         std::vector<Mathematics::Vector3> outer;
         Geo::AppendSphereFootprint(outer, planetCenter, frame, terrain.PlanetRadius, fp.Shape,
                                    outerRadius, outerHX, outerHZ, fp.Yaw, kRingSegments,
                                    heightAbove);
         if (!outer.empty() && !heightAbove.Missed)
-            ctx.DrawColoredLines(outer.data(), outer.size() / 2u, outerColor, thickness);
+            ctx.DrawColoredLines(worldOrigin, outer.data(), outer.size() / 2u, outerColor, thickness);
     }
     if (!lines.empty())
-        ctx.DrawColoredLines(lines.data(), lines.size() / 2u, color, thickness);
+        ctx.DrawColoredLines(worldOrigin, lines.data(), lines.size() / 2u, color, thickness);
 }
 
 void DrawFootprint(GizmoRenderContext& ctx, const TerrainContext& terrain, const Footprint& fp,
@@ -286,16 +291,13 @@ void DrawZoneModifiers(GizmoRenderContext& ctx, ECS::World& world, const Terrain
                 return;
             const float scaleX = Mathematics::Vector3(xf.Basis[0]).Length();
             const float scaleZ = Mathematics::Vector3(xf.Basis[2]).Length();
-            const Mathematics::Vector3 position = xf.GetPosition() - Mathematics::WorldPosition{};
             Footprint fp{};
             fp.Shape = Geo::FootprintShape::Rect;
-            fp.WorldX = position.x;
-            fp.WorldY = position.y;
-            fp.WorldZ = position.z;
+            fp.Position = xf.GetPosition();
             fp.RectHalfX = zone.ExtentX * scaleX;
             fp.RectHalfZ = zone.ExtentZ * scaleZ;
             fp.Falloff = zone.Falloff;
-            fp.Yaw = ExtractYaw(xf);
+            fp.Yaw = TerrainECS::ExtractYaw(xf);
             fp.SphereSupported = sphereSupported;
             DrawFootprint(ctx, terrain, fp, sel);
         });
@@ -333,15 +335,12 @@ void DrawModifierVolumes(GizmoRenderContext& ctx, ECS::World& world, const Terra
             Footprint fp{};
             fp.Shape = vol.Shape == TerrainVolumeShape::Rectangle ? Geo::FootprintShape::Rect
                                                                  : Geo::FootprintShape::Disc;
-            const Mathematics::Vector3 position = xf.GetPosition() - Mathematics::WorldPosition{};
-            fp.WorldX = position.x;
-            fp.WorldY = position.y;
-            fp.WorldZ = position.z;
+            fp.Position = xf.GetPosition();
             fp.Radius = vol.Radius;
             fp.RectHalfX = vol.RectHalfX;
             fp.RectHalfZ = vol.RectHalfZ;
             fp.Falloff = vol.Falloff;
-            fp.Yaw = ExtractYaw(xf);
+            fp.Yaw = TerrainECS::ExtractYaw(xf);
             fp.SphereSupported = sphereSupported;
             DrawFootprint(ctx, terrain, fp, sel);
         });
@@ -370,9 +369,8 @@ void TerrainModifierGizmo::Render(GizmoRenderContext& context)
 
     const ECS::EntityHandle focus = m_HoveredEntity.IsValid() ? m_HoveredEntity : m_SelectedEntities.front();
     const auto* focusTransform = world->GetComponent<WorldTransform>(focus);
-    const TerrainContext terrain =
-        ResolveTerrainContext(*world, focusTransform ? focusTransform->GetPosition() - Mathematics::WorldPosition{}
-                                                    : Mathematics::Vector3{});
+    const TerrainContext terrain = ResolveTerrainContext(
+        *world, focusTransform ? focusTransform->GetPosition() : Mathematics::WorldPosition{});
     if (!terrain.Valid)
         return;
 

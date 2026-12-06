@@ -235,18 +235,9 @@ void RegisterBenchSceneHandlers(EditorDebugServer& server)
             const GUID meshGuids[2] = {Engine::Renderer::PrimitiveGenerator::CubeGuid(),
                                        Engine::Renderer::PrimitiveGenerator::SphereGuid()};
 
-            // lod-content lane (design P0.2 Option A). Regenerate the two unique
-            // bench meshes with simplified LOD chains and re-register them under
-            // the same well-known GUIDs BEFORE the prototypes are built, so every
-            // instance references a mesh with lodCount > 1 and ge_SelectLOD picks
-            // coarser geometry for distant casters (the far cascades). This
-            // validates the shadow-BIAS lever in isolation: bench spawns carry NO
-            // LODGroup component, so the per-entity LODGroup.Bias term stays
-            // pinned 0 — the three-term LOD composition (global + shadowBias[c] +
-            // perEntityBias) is NOT exercised here; that belongs to a separate
-            // project-content check (design F5 / Q1). RegisterSubmesh re-uploads
-            // in place on content-hash change (ExtraLODs added), keeping the
-            // handle + GPUScene mesh index stable.
+            // The two bench meshes get simplified chains under their GUIDs before the prototypes
+            // are built, so far casters select coarser levels. Bench spawns carry no LODGroup, so
+            // the per-entity bias stays 0. RegisterSubmesh re-uploads in place; the handle stays.
             json lodResult = json::object();
             if (ctx.params.value("lods", false))
             {

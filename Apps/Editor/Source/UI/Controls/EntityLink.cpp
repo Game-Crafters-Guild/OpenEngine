@@ -20,6 +20,7 @@ constexpr const char* kStyleAssetPath = "UI/controls/EntityLink/EntityLink.css";
 constexpr int kLeftButton = 0;
 
 EntityLinkActions s_EditorActions;
+std::function<std::vector<ECS::EntityHandle>()> s_EditorSelection;
 
 std::unique_ptr<Label> MakeText(std::string text, const char* cssClass)
 {
@@ -82,6 +83,16 @@ const EntityLinkActions& EditorEntityLinkActions()
 void SetEditorEntityLinkActions(EntityLinkActions actions)
 {
     s_EditorActions = std::move(actions);
+}
+
+std::vector<ECS::EntityHandle> EditorSelectedEntities()
+{
+    return s_EditorSelection ? s_EditorSelection() : std::vector<ECS::EntityHandle>{};
+}
+
+void SetEditorSelectedEntities(std::function<std::vector<ECS::EntityHandle>()> selection)
+{
+    s_EditorSelection = std::move(selection);
 }
 
 } // namespace GameEngine::EditorUI

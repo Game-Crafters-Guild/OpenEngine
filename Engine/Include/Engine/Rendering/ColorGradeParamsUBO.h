@@ -27,11 +27,12 @@ struct ColorGradeParamsUBO
     float shadowsR = 0.0f, shadowsG = 0.0f, shadowsB = 0.0f, shadowsMaster = 0.0f;
     float midtonesR = 0.0f, midtonesG = 0.0f, midtonesB = 0.0f, midtonesMaster = 0.0f;
     float highlightsR = 0.0f, highlightsG = 0.0f, highlightsB = 0.0f, highlightsMaster = 0.0f;
-    // vec4 globals: contrast-1, saturation-1, gradeInLinear (0 = log), pad.
+    // vec4 globals: contrast-1, saturation-1, gradeInLinear (0 = log), hue rotation in turns
+    // (degrees / 360).
     float contrastMinusOne = 0.0f;
     float saturationMinusOne = 0.0f;
     float gradeInLinear = 0.0f;
-    float _pad0 = 0.0f;
+    float hueShiftTurns = 0.0f;
     // vec4 band limits, encoded-log domain, stored as sanitized-value MINUS the
     // matching kColorGrade*Default (so zero-filled == defaults). Sanitized by
     // FillColorGradeParamsUBO: start clamped to [0,1], end >= start + minimum
@@ -40,22 +41,20 @@ struct ColorGradeParamsUBO
     float shadowsEndDelta = 0.0f;
     float highlightsStartDelta = 0.0f;
     float highlightsEndDelta = 0.0f;
-    // vec4 white balance + hue: von Kries LMS gains minus 1 (URP's
-    // ColorBalanceToLMSCoeffs, computed CPU-side from Temperature/Tint; exactly
-    // zero at neutral so the shader's gate and the zero-filled placeholder both
-    // read identity), hue rotation in turns (degrees / 360) in .w.
-    float whiteBalanceLMinusOne = 0.0f;
-    float whiteBalanceMMinusOne = 0.0f;
-    float whiteBalanceSMinusOne = 0.0f;
-    float hueShiftTurns = 0.0f;
+    // Rows of the white balance matrix minus identity in xyz: linear Rec.709 RGB under the
+    // corrected light to RGB under D65. Row 0's w is 1 when the stage runs, 0 at neutral, so a
+    // zero-filled buffer reads identity.
+    float whiteBalanceRow0X = 0.0f, whiteBalanceRow0Y = 0.0f, whiteBalanceRow0Z = 0.0f, whiteBalanceActive = 0.0f;
+    float whiteBalanceRow1X = 0.0f, whiteBalanceRow1Y = 0.0f, whiteBalanceRow1Z = 0.0f, _pad1 = 0.0f;
+    float whiteBalanceRow2X = 0.0f, whiteBalanceRow2Y = 0.0f, whiteBalanceRow2Z = 0.0f, _pad2 = 0.0f;
 };
 
-static_assert(sizeof(ColorGradeParamsUBO) == 96, "ColorGradeParamsUBO must be 96 bytes (6 std140 vec4)");
+static_assert(sizeof(ColorGradeParamsUBO) == 128, "ColorGradeParamsUBO must be 128 bytes (8 std140 vec4)");
 static_assert(offsetof(ColorGradeParamsUBO, midtonesR) == 16, "midtones vec4 must start at offset 16");
 static_assert(offsetof(ColorGradeParamsUBO, highlightsR) == 32, "highlights vec4 must start at offset 32");
 static_assert(offsetof(ColorGradeParamsUBO, contrastMinusOne) == 48, "globals vec4 must start at offset 48");
 static_assert(offsetof(ColorGradeParamsUBO, shadowsStartDelta) == 64, "band-limits vec4 must start at offset 64");
-static_assert(offsetof(ColorGradeParamsUBO, whiteBalanceLMinusOne) == 80, "white-balance vec4 must start at offset 80");
+static_assert(offsetof(ColorGradeParamsUBO, whiteBalanceRow0X) == 80, "white-balance rows must start at offset 80");
 
 // Default band partition on the encoded-log axis (EncodeGradeLog domain, exposed
 // mid-grey = 0.4136). Shadows fade out over [start, end]; highlights fade in over
@@ -74,8 +73,7 @@ inline constexpr float kColorGradeHighlightsEndDefault = 0.95f;
 inline constexpr float kColorGradeMinBandWidth = 1e-3f;
 
 // Authoring ranges shared by the descriptor clamps, extraction and the inspector.
-// Temperature/Tint mirror URP WhiteBalance (+-100 around neutral 0); HueShift is
-// a +-half-turn in degrees like URP ColorAdjustments.hueShift.
+// Temperature and Tint are +-100 around neutral 0; HueShift is +-half a turn in degrees.
 inline constexpr float kColorGradeTemperatureTintRange = 100.0f;
 inline constexpr float kColorGradeHueShiftRangeDegrees = 180.0f;
 

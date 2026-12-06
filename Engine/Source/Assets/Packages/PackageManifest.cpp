@@ -1,6 +1,6 @@
 #include "Assets/Packages/PackageManifest.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <cctype>
 #include <fstream>
@@ -248,6 +248,31 @@ bool TryParseRuntimeAssets(const nlohmann::json& doc,
     return true;
 }
 
+// "publicInclude": ["<package-relative folder>", ...]. An absent key keeps the default.
+bool TryParsePublicInclude(const nlohmann::json& doc,
+                           const std::filesystem::path& manifestPath,
+                           std::optional<std::vector<std::string>>& out,
+                           std::string& outError)
+{
+    if (!doc.contains("publicInclude"))
+        return true;
+    std::vector<std::string> folders;
+    if (!TryReadStringArray(doc, "publicInclude", manifestPath, folders, outError))
+        return false;
+    for (const std::string& folder : folders)
+    {
+        if (!IsSafeRelativeDir(folder))
+        {
+            outError = MakeError(manifestPath, "publicInclude",
+                                 "'" + folder + "' must be a folder relative to the package root (no absolute "
+                                 "paths, no '..')");
+            return false;
+        }
+    }
+    out = std::move(folders);
+    return true;
+}
+
 } // namespace
 
 bool IsValidPackageName(std::string_view name)
@@ -423,6 +448,9 @@ bool TryParsePackageManifest(std::string_view jsonText,
         return false;
 
     if (!RejectRemovedKeys(doc, manifestPathForErrors, outError))
+        return false;
+
+    if (!TryParsePublicInclude(doc, manifestPathForErrors, out.PublicInclude, outError))
         return false;
 
     if (!TryReadStringArray(doc, "platforms", manifestPathForErrors, out.Platforms, outError))

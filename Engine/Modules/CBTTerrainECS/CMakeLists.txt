@@ -9,6 +9,7 @@ project(CBTTerrainECS LANGUAGES CXX)
 # these pieces need Engine's RenderServices/Material/DrawCommand — exactly the
 # Terrain (headless) vs TerrainECS (Engine-integrated) split.
 add_library(CBTTerrainECS OBJECT
+    Source/CBTPlanetPageParams.cpp
     Source/CBTRenderFeature.cpp
     Source/CBTTerrainMaterial.cpp
     Source/CBTRenderNode.cpp

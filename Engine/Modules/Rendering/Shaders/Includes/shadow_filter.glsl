@@ -148,4 +148,11 @@ float GE_ShadowNormalBiasWorld(float authoredWorld, float texelWorld, float refe
     return min(authoredOffset, footprintWorld * sqrt(max(1.0 - cosine * cosine, 0.0)));
 }
 
+// The receiver moved by `lift` world units along lightDirWS, the unit direction toward the light. A positive lift
+// moves it toward the light, past the casters between it and that point; 0 returns the receiver unchanged.
+vec3 GE_ShadowLiftAlongLight(vec3 receiverPos, vec3 lightDirWS, float lift)
+{
+    return receiverPos + lightDirWS * lift;
+}
+
 #endif // GE_SHADOW_FILTER_GLSL

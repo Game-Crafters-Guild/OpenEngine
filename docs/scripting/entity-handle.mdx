@@ -1,0 +1,70 @@
+---
+title: The entity handle and its text
+description: What an ECS::EntityHandle holds, how it crosses an interface, and the text "index:version" that names an entity in the tools, the logs, the editor, C#, and the web library, and the mistakes that no compiler finds.
+---
+
+`ECS::EntityHandle` names one entity of a world. It holds two 32-bit numbers:
+
+- `Index` is the slot that the world keeps the entity in.
+- `Version` tells apart the entities that the slot holds in turn. A slot issues the versions 1 to 2,147,483,647.
+
+`EntityHandle{}` has both numbers at 0 and names no entity. `IsValid()` is false for version 0 only. It does not tell whether the entity is alive: ask the world with `World::IsValid(entity)`. The limits of a world are in [the entity limit](ecs-immediate-deferred-reserve.mdx#the-entity-limit).
+
+```cpp title="ECS/ECS.h"
+struct EntityHandle
+{
+    EntityIndex Index = 0;
+    EntityVersion Version = 0;
+
+    constexpr EntityHandle(EntityIndex index, EntityVersion version);
+    constexpr uint64 Bits() const;
+    static constexpr EntityHandle FromBits(uint64 bits);
+    std::string ToString() const;
+    static std::optional<EntityHandle> Parse(std::string_view text);
+    constexpr bool IsValid() const;
+};
+```
+
+## Across an interface
+
+`Bits()` gives the handle as one 64-bit value: the index in the low 32 bits, the version in the high 32 bits. `FromBits()` gives the handle back. Use them when a handle goes through a 64-bit field, a C interface or physics user data. Do not keep a handle in a 32-bit integer: that drops the version. Handles compare with `==` and `<` in the order of their `Bits()`, and `ECS::EntityHandleHash` hashes them, so a map or a sort keys on the handle itself.
+
+- The C interface of the scripts names this value `GE_ECS_Entity` (`uint64_t`), and 0 names no entity.
+- The C# script API takes and returns `GameEngine.Entity`, which has the same 8 bytes. [The Entity type](entity.mdx) says what a script can do with it.
+- An `EntityHandle` field in a component holds 8 bytes, with alignment 4.
+
+## The text
+
+`ToString()` writes the handle as `index:version` in decimal, for example `5123:1`. `EntityHandle{}` writes `0:0`. `Parse()` reads only the text that `ToString()` writes:
+
+- Each part is decimal digits, with no sign, no space, and no leading zero.
+- The index is below 4,294,967,295, and the version is 2,147,483,647 or less.
+- `0:0` gives `EntityHandle{}`. A version of 0 with any other index is refused.
+
+A refused text gives an empty `std::optional`.
+
+A text names an entity of the running world only. A scene file names an entity by its scene id, not by this text, so do not save the text to find an entity in a later session.
+
+## Where you see the text
+
+| Place | What it shows |
+|---|---|
+| The editor's debug port and the MCP tools | Every entity in a request or a reply is the text, for example `"entityId": "5123:1"`. `null` names no entity: a `parentId` of `null` makes a root. A request that gives an entity as a number is refused, and the error gives the text to send. |
+| Log lines | An entity shows as its text, for example `entity=5123:1`. A line that names the entity shows its name, and shows the text when the entity has no name. |
+| The Hierarchy panel | An entity with no name shows as `Entity 5123:1`. |
+| The Inspector | An entity field that cannot be edited shows `Entity 5123:1`, or `(none)` when it names no entity. |
+| Mark-up comments | The token `[[entity:5123:1]]` shows as a chip with the entity's name. See [the agent's methods](../editor/world-markups.mdx#the-agents-methods). |
+| C# | `Entity.ToString()` gives the text. `Entity.None` gives `0:0`. |
+| The web library | `Entity.id` and `toString()` give the text. `null` names no entity. The library's guide is `Apps/WebLibrary/README.md`. |
+
+A tool reply gives the text, so a script that reads an entity from one reply sends that same text to the next call.
+
+## Mistakes that no compiler finds
+
+| Mistake | Do this |
+|---|---|
+| `uint32 key = handle.Bits();` in C++, or a `GE_ECS_Entity` kept in a 32-bit integer in C. The compiler converts the value with no error and drops the version. | Keep the handle itself, or its whole `uint64` value. A save file, a network message, or a map key holds 64 bits. A map or a sort keys on the handle: handles compare with `==` and `<`, and `ECS::EntityHandleHash` hashes them. |
+| `entity.id` used as a number in plain JavaScript. `entity.id === 5` is false for every entity, a `Map` keyed by numbers finds nothing, `entity.id + 1` gives a longer text such as `5123:11`, and `entity.id * 2` gives `NaN`. A sort by `a.id - b.id` does not sort, because a sort reads `NaN` as equal. | Compare entities as objects: a scene gives one `Entity` object for each entity, so `a === b` is true for the same entity. Key a `Map` by the `Entity` object or by its `id` text. Write `null` for no entity, for example as the parent of a root. |
+| Two texts compared with `<`, in any language. The texts compare character by character, so `10:1` comes before `9:1`. | Compare the handles in C++, and the `Entity` values in C# and JavaScript. A text is for people to read and for the tools to send back. |
+| A debug-port reply tested against a number for no entity. | Test for `null`. Send `null` for no entity too, for example as a `parentId`. A number such as `0` is refused. |
+| The printed text of a C# `Entity` parsed or compared to find the entity. `Entity.ToString()` is for people to read. | Keep the `Entity` itself, and compare it with `==`. |

@@ -46,7 +46,7 @@ nlohmann::ordered_json FieldJson(const ECS::FieldInfo& field)
     nlohmann::ordered_json json;
     json["name"] = std::string(field.Name);
     json["tsName"] = TsName(field.Name);
-    json["kind"] = std::string(KindName(field.Type));
+    json["kind"] = std::string(ECS::FieldTypeName(field.Type));
     json["offset"] = field.Offset;
     json["size"] = field.Size;
     // A byte-run kind with no element width (Bytes) counts its bytes.
@@ -140,38 +140,6 @@ std::vector<PageComponent> ListPageComponents()
     std::sort(components.begin(), components.end(),
               [](const PageComponent& a, const PageComponent& b) { return a.Name < b.Name; });
     return components;
-}
-
-std::string_view KindName(ECS::FieldTypeId type)
-{
-    using ECS::FieldTypeId;
-    switch (type)
-    {
-    case FieldTypeId::Bool: return "Bool";
-    case FieldTypeId::Int8: return "Int8";
-    case FieldTypeId::Int16: return "Int16";
-    case FieldTypeId::Int32: return "Int32";
-    case FieldTypeId::Int64: return "Int64";
-    case FieldTypeId::UInt8: return "UInt8";
-    case FieldTypeId::UInt16: return "UInt16";
-    case FieldTypeId::UInt32: return "UInt32";
-    case FieldTypeId::UInt64: return "UInt64";
-    case FieldTypeId::Float: return "Float";
-    case FieldTypeId::Double: return "Double";
-    case FieldTypeId::Vec2: return "Vec2";
-    case FieldTypeId::Vec3: return "Vec3";
-    case FieldTypeId::Vec4: return "Vec4";
-    case FieldTypeId::Quat: return "Quat";
-    case FieldTypeId::Mat4: return "Mat4";
-    case FieldTypeId::Color: return "Color";
-    case FieldTypeId::AssetGuid: return "AssetGuid";
-    case FieldTypeId::EntityHandle: return "EntityHandle";
-    case FieldTypeId::String: return "String";
-    case FieldTypeId::Bytes: return "Bytes";
-    case FieldTypeId::RenderLayerMask: return "RenderLayerMask";
-    case FieldTypeId::Unknown: break;
-    }
-    return "Unknown";
 }
 
 std::string BuildReflectionJson()

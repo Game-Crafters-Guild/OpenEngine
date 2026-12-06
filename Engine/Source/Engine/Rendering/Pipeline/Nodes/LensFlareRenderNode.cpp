@@ -5,6 +5,7 @@
 #include "Mathematics/Curve.h" // ::GameEngine::Math::EvaluateCurveKeys
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/ViewExposureHistory.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SunScreenProjection.h"
 #include "Mathematics/Interpolation.h"
@@ -110,8 +111,8 @@ void BuildViewInstances(const std::vector<ResolvedFlare>& flares,
 
         const std::optional<Mathematics::Vector3> ndc =
             rf.SunMode
-                ? ProjectSunDirectionToNdc(cam, Mathematics::Vector3(rf.Forward[0], rf.Forward[1], rf.Forward[2]))
-                : ProjectToNdc(cam, Mathematics::Vector3(rf.WorldPos[0], rf.WorldPos[1], rf.WorldPos[2]));
+                ? ProjectSunDirectionToNdc(cam, rf.Forward)
+                : ProjectToNdc(cam, rf.WorldPos);
         if (!ndc)
             continue;
         const float ndcX = ndc->x;
@@ -128,22 +129,18 @@ void BuildViewInstances(const std::vector<ResolvedFlare>& flares,
         if (g.MultiplyScaleByTransformScale)
             flareSize *= rf.TransformScale;
 
-        // Camera->source vector; the distance fade uses VIEW DEPTH (projection
-        // onto the camera forward), not euclidean distance, per the source's
-        // dot(heading, cam.forward). Forward = view matrix Z row (LH).
-        const float dx = rf.SunMode ? rf.Forward[0] : rf.WorldPos[0] - cam.cameraPos.x;
-        const float dy = rf.SunMode ? rf.Forward[1] : rf.WorldPos[1] - cam.cameraPos.y;
-        const float dz = rf.SunMode ? rf.Forward[2] : rf.WorldPos[2] - cam.cameraPos.z;
-        const float camFwdX = cam.view[0][2];
-        const float camFwdY = cam.view[1][2];
-        const float camFwdZ = cam.view[2][2];
+        // Camera->source vector, both points relative to the camera's render origin. The distance fade
+        // uses its view depth (the dot with the camera forward, the view matrix Z row, LH), not its length.
+        const Mathematics::Vector3 toSource =
+            rf.SunMode ? rf.Forward : ViewRelativePoint(cam, rf.WorldPos) - CameraEyeRelativeToOrigin(cam);
+        const Mathematics::Vector3 cameraForward(cam.view[0][2], cam.view[1][2], cam.view[2][2]);
 
         const float maxDistance =
             rf.MaxDistanceOverride > 0.0f ? rf.MaxDistanceOverride : g.MaxDistance;
         float distanceFalloff = 1.0f;
         if (!rf.SunMode && g.UseMaxDistance && maxDistance > 0.0f)
         {
-            const float viewDepth = dx * camFwdX + dy * camFwdY + dz * camFwdZ;
+            const float viewDepth = Mathematics::Vector3::Dot(toSource, cameraForward);
             distanceFalloff = 1.0f - viewDepth / maxDistance;
             if (distanceFalloff < 0.001f && !g.NeverCull)
                 continue;
@@ -156,12 +153,11 @@ void BuildViewInstances(const std::vector<ResolvedFlare>& flares,
         float angleFalloff = 1.0f;
         if (!rf.SunMode && g.UseAngleLimit && g.MaxAngle > 0.0f)
         {
-            const float toCamLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float toCamLen = toSource.Length();
             if (toCamLen > 1e-6f)
             {
-                const float cosA = std::clamp((-dx * rf.Forward[0] - dy * rf.Forward[1] -
-                                               dz * rf.Forward[2]) / toCamLen,
-                                              -1.0f, 1.0f);
+                const float cosA =
+                    std::clamp(-Mathematics::Vector3::Dot(toSource, rf.Forward) / toCamLen, -1.0f, 1.0f);
                 const float angleDeg = std::acos(cosA) / kDegToRad;
                 angleFalloff = angleDeg > g.MaxAngle
                                    ? 0.0f
@@ -294,10 +290,10 @@ void BuildViewInstances(const std::vector<ResolvedFlare>& flares,
             inst.BasisYProbe[2] = probeU;
             inst.BasisYProbe[3] = probeV;
 
-            inst.UVRect[0] = e.UVRect[0];
-            inst.UVRect[1] = e.UVRect[1];
-            inst.UVRect[2] = e.UVRect[2];
-            inst.UVRect[3] = e.UVRect[3];
+            inst.UVRect[0] = e.UVRect.x;
+            inst.UVRect[1] = e.UVRect.y;
+            inst.UVRect[2] = e.UVRect.z;
+            inst.UVRect[3] = e.UVRect.w;
 
             // Per-element brightness boost added to the element's alpha term
             // (source convention: boosts add AFTER the tint-alpha product),
@@ -310,14 +306,14 @@ void BuildViewInstances(const std::vector<ResolvedFlare>& flares,
                     coefOr(e.CenterBrightnessBoost, g.DynamicCenterBrightness) * centerBoost;
 
             const float alphaTerm =
-                flareBright * e.Brightness * e.Tint[3] * g.GlobalTint.A * rf.Tint[3] +
+                flareBright * e.Brightness * e.Tint.a * g.GlobalTint.A * rf.Tint.a +
                 elemBrightBoost;
             const float bright = std::max(0.0f, alphaTerm) * brightFadeMul * invExposure;
             if (bright <= 0.0f)
                 continue;
-            inst.ColorDepth[0] = g.GlobalTint.R * e.Tint[0] * rf.Tint[0] * bright;
-            inst.ColorDepth[1] = g.GlobalTint.G * e.Tint[1] * rf.Tint[1] * bright;
-            inst.ColorDepth[2] = g.GlobalTint.B * e.Tint[2] * rf.Tint[2] * bright;
+            inst.ColorDepth[0] = g.GlobalTint.R * e.Tint.r * rf.Tint.r * bright;
+            inst.ColorDepth[1] = g.GlobalTint.G * e.Tint.g * rf.Tint.g * bright;
+            inst.ColorDepth[2] = g.GlobalTint.B * e.Tint.b * rf.Tint.b * bright;
             inst.ColorDepth[3] = probeDepth;
 
             out.push_back(inst);
@@ -406,7 +402,7 @@ void LensFlareRenderNode::DeclareForView(ViewDeclare& d)
     float exposureScale = pp.Exposure;
     if (pp.IsAutoExposureActive())
     {
-        auto& readback = rs.EnsureFeature<ExposureReadbackFeature>();
+        auto& readback = rs.EnsureFeature<ExposureReadbackFeature>(rs.Views());
         readback.SetReadbackEnabled(d.View.id, true);
         float adapted = 0.0f;
         if (readback.TryResolveAdaptedExposure(d.View.id, adapted))

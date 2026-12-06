@@ -154,7 +154,7 @@ EditorRelief MakeEditorRelief()
     EditorRelief r;
     const int32_t last = static_cast<int32_t>(kEditorReliefDim - 1u);
     const float spacingM = kEditorSizeM / static_cast<float>(last);
-    r.Heights.FillRegionWithNoiseWorldSpace(stack, r.OriginM, r.OriginM, kEditorSizeM, kEditorSizeM, 0, 0, last, last,
+    r.Heights.FillRegionWithNoiseWorldSpace(stack, 0.0f, 0.0f, r.OriginM, r.OriginM, kEditorSizeM, kEditorSizeM, 0, 0, last, last,
                                             2.0f * spacingM);
     return r;
 }
@@ -432,7 +432,7 @@ struct Census
     CBTTessellationStats Final{};
     double FinalOcc = 0.0;
     double PeakOcc = 0.0;
-    int32_t OverflowDeltaTail = 0; // overflowTotal growth over the final tail window
+    int64_t RefusedNeedTail = 0; // the refused split need summed over the final tail window
     uint32_t TailFrames = 0;
     // Live-count spread across the tail window. Zero spread == an exact fixed point: the topology
     // stopped changing, which is what separates an honest steady state from a churning treadmill.
@@ -612,7 +612,7 @@ class CBTPlanarDemandGate : public ::testing::Test
     }
 
     // Converge `frames` updates at `p`, then census the live pool. `tailFrames` sets the window the
-    // overflow-growth reading covers (the treadmill signal). `label` non-null => print the curve.
+    // refused split need covers (the treadmill signal). `label` non-null => print the curve.
     Census ConvergeAndCensus(CBTInstance& inst, CBTClassifyDesc& c, const CBTFrameParams& p,
                              uint32_t maxDepth, uint32_t frames, uint32_t tailFrames,
                              const char* label)
@@ -622,7 +622,6 @@ class CBTPlanarDemandGate : public ::testing::Test
             std::printf("\n[%s] frame     live      occ  splitDemand  splitServed  mergeDemand  "
                         "mergeServed  overflowTot\n",
                         label);
-        int32_t overflowAtTailStart = 0;
         for (uint32_t f = 0; f < frames; ++f)
         {
             c.GateVertexEval = (f == 0u) ? 0u : 1u;
@@ -642,9 +641,8 @@ class CBTPlanarDemandGate : public ::testing::Test
                     r.TailLiveMax = std::max(r.TailLiveMax, s.LiveCount);
                     if (s.MergeDemand > 0 && s.MergeServed == 0)
                         ++r.TailMergeStallFrames;
+                    r.RefusedNeedTail += s.RefusedSplitNeed;
                 }
-                if (f + tailFrames == frames)
-                    overflowAtTailStart = s.OverflowTotal;
                 if (show)
                     std::printf("[%s] %5u %8u %8.4f %12d %12d %12d %12d %12d\n", label, f,
                                 s.LiveCount, occ, s.SplitDemand, s.SplitServed, s.MergeDemand,
@@ -655,7 +653,6 @@ class CBTPlanarDemandGate : public ::testing::Test
         r.Final = inst.ReadTessellationStats();
         r.FinalOcc = static_cast<double>(r.Final.LiveCount) / r.Final.PoolSize;
         r.PeakOcc = std::max(r.PeakOcc, r.FinalOcc);
-        r.OverflowDeltaTail = r.Final.OverflowTotal - overflowAtTailStart;
 
         const std::vector<uint64_t> heap = ReadHeap(inst);
         const std::vector<uint32_t> verts = inst.DebugReadWords(
@@ -723,11 +720,11 @@ class CBTPlanarDemandGate : public ::testing::Test
         const uint64_t wantTotal = r.WantBehind + r.WantStraddle + r.WantFrontOff + r.WantFrontIn;
         const uint64_t removable = r.WantBehind + r.WantFrontOff;
         std::printf("[%s] CONVERGED: live=%u/%u occ=%.4f free=%d splitDemand=%d splitServed=%d "
-                    "mergeDemand=%d mergeServed=%d overflowTotal=%d overflowGrowthTail=%d "
+                    "mergeDemand=%d mergeServed=%d overflowTotal=%d refusedNeedTail=%lld "
                     "mergeStallTail=%u/%u mergeServedPeak=%d tailLiveSpread=%u\n",
                     label, r.Final.LiveCount, r.Final.PoolSize, r.FinalOcc, r.Final.FreeCount,
                     r.Final.SplitDemand, r.Final.SplitServed, r.Final.MergeDemand,
-                    r.Final.MergeServed, r.Final.OverflowTotal, r.OverflowDeltaTail,
+                    r.Final.MergeServed, r.Final.OverflowTotal, static_cast<long long>(r.RefusedNeedTail),
                     r.TailMergeStallFrames, r.TailFrames, r.MergeServedPeak,
                     r.TailLiveMax - r.TailLiveMin);
         std::printf("[%s] LIVE census: total=%llu atCap=%llu | behindEye=%llu straddle=%llu "
@@ -883,10 +880,16 @@ TEST_F(CBTPlanarDemandGate, TerrainBehindTheEyeRefinesLikeTheFieldInView)
         Shipped,
         PinnedPose,
     };
+    // A phase's stats at its end, and the refused split need summed over its updates.
+    struct BehindEyePhase
+    {
+        CBTTessellationStats Stats{};
+        int64_t RefusedNeed = 0;
+    };
     // One instance driven through one eye Z per phase, kPhaseFrames each; stats after every phase.
     auto run = [&](float altitudeM, std::initializer_list<float> eyeZs, const char* label,
                    KeepCeilSource keepCeilSource = KeepCeilSource::Shipped) {
-        std::vector<CBTTessellationStats> out;
+        std::vector<BehindEyePhase> out;
         CBTInstance inst;
         if (!inst.Initialize(*m_Device, m_KernelSet) || !inst.InitializeRoots(kDomainPlanar))
         {
@@ -905,6 +908,8 @@ TEST_F(CBTPlanarDemandGate, TerrainBehindTheEyeRefinesLikeTheFieldInView)
         const Matrix4x4 proj =
             MakePerspectiveLH_ZO_ReverseZ(1.05f, kScreenW / kScreenH, 0.5f, 20000.0f);
         uint32_t frame = 0;
+        // The update that engages the keep step counts toward the phase after it.
+        int64_t refusedNeed = 0;
         for (float eyeZ : eyeZs)
         {
             const Vector3 eye(kLiveSizeM * 0.5f, altitudeM, eyeZ);
@@ -917,20 +922,23 @@ TEST_F(CBTPlanarDemandGate, TerrainBehindTheEyeRefinesLikeTheFieldInView)
             {
                 c.GateVertexEval = (frame == 0u) ? 0u : 1u;
                 RunFrame(inst, c, p, frame);
+                refusedNeed += inst.ReadWorkQueueCounter(kWQSplitRefusedNeed);
             }
             const CBTTessellationStats s = inst.ReadTessellationStats();
             const double occ = static_cast<double>(s.LiveCount) / s.PoolSize;
             std::printf("[behind-eye alt %.0f %s phase %zu] live=%u/%u (occ %.4f) keepCeil=%.4f "
-                        "overflow=%d mergeDemand=%d\n",
+                        "refusedNeed=%lld mergeDemand=%d\n",
                         altitudeM, label, out.size(), s.LiveCount, s.PoolSize, occ,
-                        p.DemandTuning[1], s.OverflowTotal, s.MergeDemand);
-            out.push_back(s);
+                        p.DemandTuning[1], static_cast<long long>(refusedNeed), s.MergeDemand);
+            out.push_back({s, refusedNeed});
+            refusedNeed = 0;
             if (keepCeilSource == KeepCeilSource::PinnedPose && out.size() == 1u)
             {
                 EXPECT_EQ(inst.ReadWorkQueueCounter(kWQOffFrustumKeepStep), 0)
                     << label << ": the keep step engaged with the keep ceiling out of reach";
                 p.DemandTuning[1] = kKeepCeilUnderPinned;
                 RunFrame(inst, c, p, frame++);
+                refusedNeed += inst.ReadWorkQueueCounter(kWQSplitRefusedNeed);
                 const int32_t keepStep = inst.ReadWorkQueueCounter(kWQOffFrustumKeepStep);
                 EXPECT_GE(keepStep, 1) << label << ": the keep step did not engage on the pinned pose";
                 EXPECT_LE(keepStep, static_cast<int32_t>(kOffFrustumKeepSaturatedStride))
@@ -951,55 +959,56 @@ TEST_F(CBTPlanarDemandGate, TerrainBehindTheEyeRefinesLikeTheFieldInView)
     constexpr float kBehindZ = kLiveSizeM + 1.0f;
     for (const float altitudeM : kAltitudesM)
     {
-        const CBTTessellationStats front = run(altitudeM, {kFrontZ}, "front").back();
-        const CBTTessellationStats behind = run(altitudeM, {kBehindZ}, "behind").back();
+        const CBTTessellationStats front = run(altitudeM, {kFrontZ}, "front").back().Stats;
+        const BehindEyePhase behindPhase = run(altitudeM, {kBehindZ}, "behind").back();
+        const CBTTessellationStats& behind = behindPhase.Stats;
         EXPECT_GT(behind.LiveCount, behind.RootCount * 1000u)
             << "altitude " << altitudeM
             << ": the plane behind the camera did not refine at all — shadow casters lost their "
                "tessellation";
         // The flood exceeds the pool and pins it; the bounded field never brings the pool under
         // the off-frustum keep policy's pressure, and — the sharp clause — never has a split
-        // rolled back.
+        // refused for want of slots.
         EXPECT_LT(static_cast<double>(behind.LiveCount) / behind.PoolSize, kOffFrustumKeepOcc)
             << "altitude " << altitudeM
             << ": the plane behind the camera refined toward the near-field target instead of the "
                "screen's";
-        EXPECT_EQ(behind.OverflowTotal, 0)
-            << "altitude " << altitudeM << ": the bounded behind-eye demand should never roll back";
+        EXPECT_EQ(behindPhase.RefusedNeed, 0)
+            << "altitude " << altitudeM << ": the bounded behind-eye demand should never be refused";
         std::printf("[behind-eye alt %.0f] behind/front live ratio %.2f\n", altitudeM,
                     front.LiveCount ? static_cast<double>(behind.LiveCount) / front.LiveCount : 0.0);
 
         // Turn around: the tree the front pose refined is now wholly behind the eye, with the keep
         // gate's window centred on the density that pose pinned at. The behind-eye merge term
         // coarsens the tree to the bounded density (without the term the window holds it at the
-        // front count) and raises no split of its own, so the rollback counter does not move.
-        const std::vector<CBTTessellationStats> turned =
+        // front count) and raises no split of its own, so no split need is refused.
+        const std::vector<BehindEyePhase> turned =
             run(altitudeM, {kFrontZ, kBehindZ}, "turned", KeepCeilSource::PinnedPose);
         ASSERT_EQ(turned.size(), 2u);
         std::printf("[behind-eye alt %.0f turned] front live=%u (occ %.4f) -> behind live=%u "
                     "(turned/front %.3f, bounded from roots %u, turned/bounded %.3f) "
                     "mergeDemand=%d\n",
-                    altitudeM, turned[0].LiveCount,
-                    static_cast<double>(turned[0].LiveCount) / turned[0].PoolSize,
-                    turned[1].LiveCount,
-                    turned[0].LiveCount
-                        ? static_cast<double>(turned[1].LiveCount) / turned[0].LiveCount
+                    altitudeM, turned[0].Stats.LiveCount,
+                    static_cast<double>(turned[0].Stats.LiveCount) / turned[0].Stats.PoolSize,
+                    turned[1].Stats.LiveCount,
+                    turned[0].Stats.LiveCount
+                        ? static_cast<double>(turned[1].Stats.LiveCount) / turned[0].Stats.LiveCount
                         : 0.0,
                     behind.LiveCount,
                     behind.LiveCount
-                        ? static_cast<double>(turned[1].LiveCount) / behind.LiveCount
+                        ? static_cast<double>(turned[1].Stats.LiveCount) / behind.LiveCount
                         : 0.0,
-                    turned[1].MergeDemand);
-        EXPECT_LT(static_cast<double>(turned[1].LiveCount),
+                    turned[1].Stats.MergeDemand);
+        EXPECT_LT(static_cast<double>(turned[1].Stats.LiveCount),
                   behind.LiveCount * kTurnedOverBoundedCeil)
             << "altitude " << altitudeM
             << ": turning the camera away did not coarsen the field behind it to the bounded "
                "density (front live "
-            << turned[0].LiveCount << ", behind live " << turned[1].LiveCount
+            << turned[0].Stats.LiveCount << ", behind live " << turned[1].Stats.LiveCount
             << ", bounded from roots " << behind.LiveCount << ", mergeDemand "
-            << turned[1].MergeDemand << ")";
-        EXPECT_EQ(turned[1].OverflowTotal, turned[0].OverflowTotal)
-            << "altitude " << altitudeM << ": a facet behind the eye asked for a split after the turn";
+            << turned[1].Stats.MergeDemand << ")";
+        EXPECT_EQ(turned[1].RefusedNeed, 0)
+            << "altitude " << altitudeM << ": a split was refused for want of slots after the turn";
     }
 }
 
@@ -1043,16 +1052,16 @@ TEST_F(CBTPlanarDemandGate, ConvergedPlanarTreeServesItsSplitDemand)
         const Census r = ConvergeAndCensus(inst, c, p, a.MaxDepth, 120u, 20u, nullptr);
 
         std::printf("[split:%s] live=%u occ=%.4f free=%d splitDemand=%d splitServed=%d "
-                    "overflowGrowthTail=%d\n",
+                    "refusedNeedTail=%lld\n",
                     a.Label, r.Final.LiveCount, r.FinalOcc, r.Final.FreeCount, r.Final.SplitDemand,
-                    r.Final.SplitServed, r.OverflowDeltaTail);
+                    r.Final.SplitServed, static_cast<long long>(r.RefusedNeedTail));
 
         // The demand must be starved for want of a decision, not for want of slots — otherwise
         // this asserts nothing about the bail predicate.
         ASSERT_LT(r.FinalOcc, 0.90) << a.Label << ": pool under pressure, not the regime under test";
         ASSERT_GT(r.Final.FreeCount, 100000) << a.Label << ": too few free slots to attribute";
-        ASSERT_EQ(r.OverflowDeltaTail, 0) << a.Label << ": splits are being rolled back for want of "
-                                             "slots — a capacity limit, not a starved decision";
+        ASSERT_EQ(r.RefusedNeedTail, 0) << a.Label << ": splits are being refused for want of "
+                                           "slots — a capacity limit, not a starved decision";
 
         EXPECT_EQ(r.Final.SplitDemand, 0)
             << a.Label << ": " << r.Final.SplitDemand << " split candidates stand unserved against "
@@ -1256,10 +1265,10 @@ TEST_F(CBTPlanarDemandGate, SiblingMergeMetricCensus)
 
         const uint64_t rated = onlyEven - blockerEyePlane;
         std::printf("\n[sib:%s] converged live=%u occ=%.4f | mergeDemand=%d mergeServed=%d "
-                    "splitDemand=%d splitServed=%d overflowTail=%d\n",
+                    "splitDemand=%d splitServed=%d refusedNeedTail=%lld\n",
                     a.Label, r.Final.LiveCount, r.FinalOcc, r.Final.MergeDemand,
                     r.Final.MergeServed, r.Final.SplitDemand, r.Final.SplitServed,
-                    r.OverflowDeltaTail);
+                    static_cast<long long>(r.RefusedNeedTail));
         std::printf("[sib:%s] sibling pairs=%llu | bothMerge=%llu onlyEven=%llu onlyOdd=%llu "
                     "neither=%llu | GPU mergeDemand=%d (onlyEven+bothMerge=%llu, remainder has no "
                     "live sibling)\n",
@@ -1369,16 +1378,16 @@ TEST_F(CBTPlanarDemandGate, SiblingMergeMetricCensus)
 
 // ============================================================================
 // The planar pool-pressure scale. A planar view whose VISIBLE field alone exceeds the pool used to
-// pin it at 100% and freeze the topology (#1450): every split rolled back, no merge freeing
+// pin it at 100% and freeze the topology (#1450): every split refused, no merge freeing
 // anything, an edit or target change in view unable to re-tessellate. The fixture is the editor's
 // "Terrain — Large (4 km)" preset — 4096 m, HeightScale 512, the tiled world-space value noise the
 // terrain service fills it with — seen from (0, 650, 0) looking 55 degrees down through a 3067x900
 // viewport at TargetPixelError 8, which holds 92% of the pool in the frustum. The control arm holds
 // the scale at 1x and must pin; the treatment arm must reach a fixed point inside the hold band with
-// headroom and zero rolled-back splits, and must reach one again after a turn-and-back. The STEP is
-// not the invariant — the climb happens while the pool is still filling, so it lands within one step
-// of itself depending on the excursion; the pool resting under the full mark with nothing rolled
-// back is what holds on every path.
+// headroom and zero refused splits, and must reach one again after a turn-and-back. The STEP is
+// not the invariant — the climb happens while the pool is still filling, so where it lands depends
+// on the excursion; the pool resting under the full mark with nothing refused is what holds on
+// every path.
 // ============================================================================
 namespace
 {
@@ -1519,7 +1528,7 @@ struct PresetPhase
 {
     CBTTessellationStats Final{};
     double FinalOcc = 0.0;
-    int32_t WindowOverflowDelta = 0;
+    int64_t WindowRefusedNeed = 0; // the refused split need summed over the window
     uint32_t WindowLiveMin = 0xFFFFFFFFu, WindowLiveMax = 0;
     int32_t WindowSplitDemand = 0, WindowSplitServed = 0;
 };
@@ -1802,7 +1811,6 @@ TEST_F(CBTPlanarDemandGate, OverDemandingPlanarPoseConvergesUnderThePoolPressure
         for (const auto& pose : poses)
         {
             PresetPhase r;
-            int32_t overflowAtWindowStart = 0;
             for (uint32_t f = 0; f < pose.Frames; ++f, ++frame)
             {
                 c.GateVertexEval = (frame == 0u) ? 0u : 1u;
@@ -1810,24 +1818,22 @@ TEST_F(CBTPlanarDemandGate, OverDemandingPlanarPoseConvergesUnderThePoolPressure
                 if (f + pose.Window >= pose.Frames)
                 {
                     const CBTTessellationStats s = inst.ReadTessellationStats();
-                    if (f + pose.Window == pose.Frames)
-                        overflowAtWindowStart = s.OverflowTotal;
                     r.WindowLiveMin = std::min(r.WindowLiveMin, s.LiveCount);
                     r.WindowLiveMax = std::max(r.WindowLiveMax, s.LiveCount);
                     r.WindowSplitDemand += s.SplitDemand;
                     r.WindowSplitServed += s.SplitServed;
+                    r.WindowRefusedNeed += s.RefusedSplitNeed;
                 }
             }
             r.Final = inst.ReadTessellationStats();
             r.FinalOcc = static_cast<double>(r.Final.LiveCount) / r.Final.PoolSize;
-            r.WindowOverflowDelta = r.Final.OverflowTotal - overflowAtWindowStart;
             std::printf("[pool-pressure %s %s] live=%u occ=%.4f free=%d step=%d scale=%.3f "
-                        "window=%uf split=%d/%d overflow=%d liveSpread=%u mergeDemand=%d\n",
+                        "window=%uf split=%d/%d refusedNeed=%lld liveSpread=%u mergeDemand=%d\n",
                         label, pose.Name, r.Final.LiveCount, r.FinalOcc, r.Final.FreeCount,
                         r.Final.PressureStep,
                         std::exp2(r.Final.PressureStep / static_cast<double>(kPressureStepsPerOctave)),
                         pose.Window, r.WindowSplitDemand, r.WindowSplitServed,
-                        r.WindowOverflowDelta, r.WindowLiveMax - r.WindowLiveMin,
+                        static_cast<long long>(r.WindowRefusedNeed), r.WindowLiveMax - r.WindowLiveMin,
                         r.Final.MergeDemand);
             phases.push_back(r);
         }
@@ -1843,16 +1849,14 @@ TEST_F(CBTPlanarDemandGate, OverDemandingPlanarPoseConvergesUnderThePoolPressure
     ASSERT_EQ(scaled.size(), 3u);
 
     // ---- POSITIVE CONTROL: with the scale held at 1x this pose really is over-demanding ----
-    EXPECT_GT(pinned[0].FinalOcc, 0.99)
+    // Split admission refuses whole bins, so the pinned pool stops short of the last slot: its free slots
+    // are fewer than the refused bins need.
+    EXPECT_GT(pinned[0].Final.RefusedSplitNeed, pinned[0].Final.FreeCount)
         << "control arm did not pin — the pose cannot discriminate the scale";
-    EXPECT_GT(pinned[0].WindowOverflowDelta, 0)
-        << "control arm rolls back no splits — there is no frozen frontier to cure";
     EXPECT_GT(pinned[0].WindowSplitDemand, 0);
-    // Frozen, not literally motionless: the pinned pool stands at one free slot, so over a long
-    // window a handful of splits do land as merges hand slots back (16 of 1.53M demanded across the
-    // measured 100 frames). What makes it frozen is that essentially everything it is asked for is
-    // rolled back instead — a threshold, not an exact zero, or the assertion just measures the
-    // window length.
+    // Frozen: essentially everything the pinned pool is asked for is refused. A merge that hands slots
+    // back can still let a few splits land over a long window, so this is a threshold, not an exact zero,
+    // or the assertion just measures the window length.
     EXPECT_LT(pinned[0].WindowSplitServed, 1 + pinned[0].WindowSplitDemand / 1000)
         << "control arm serves a real share of its split demand — the pool is not frozen";
     EXPECT_EQ(pinned[0].Final.PressureStep, 0) << "the off arm must hold the scale at 1x";
@@ -1863,19 +1867,19 @@ TEST_F(CBTPlanarDemandGate, OverDemandingPlanarPoseConvergesUnderThePoolPressure
     EXPECT_LT(scaled[0].FinalOcc, kPressureFullOcc) << "the pool is still at the full mark";
     EXPECT_GE(scaled[0].FinalOcc, kPressureRecoverOcc)
         << "the scale overshot: the pool sits below the recover mark at rest";
-    // 2. Nothing is frozen: every split the metric asks for is served and none is rolled back.
+    // 2. Nothing is frozen: every split the metric asks for is served and none is refused.
     EXPECT_EQ(scaled[0].WindowSplitDemand, scaled[0].WindowSplitServed)
         << "splits still go unserved at rest";
-    EXPECT_EQ(scaled[0].WindowOverflowDelta, 0) << "splits are still rolled back at rest";
+    EXPECT_EQ(scaled[0].WindowRefusedNeed, 0) << "splits are still refused for want of slots at rest";
     // 3. A fixed point, not a churning equilibrium: the live count does not move at all across the
     //    100-frame window.
     EXPECT_EQ(scaled[0].WindowLiveMax, scaled[0].WindowLiveMin)
         << "live count still moving across the rest window — the scale is oscillating";
     // 4. The same contract after an excursion, on a pool the turn drained and the return refilled.
     //    The STEP is not part of the contract: the controller climbs while the pool is still
-    //    filling and holds anywhere inside the band between the recover and full marks, so the
-    //    return keeps the step the turned view climbed to (3 cold, 9 after the return at this pose).
-    //    The two landings hold fields a few percent apart (5.0% measured), which is what sets the
+    //    filling and holds anywhere inside the band between the recover and full marks, so the two
+    //    landings can hold different steps (3 cold and 3 after the return at this pose, measured).
+    //    The two landings hold fields a few percent apart (1.2% measured), which is what sets the
     //    live-count band below.
     EXPECT_GT(scaled[2].Final.PressureStep, 0) << "the scale did not re-engage after the return";
     EXPECT_LT(scaled[2].FinalOcc, kPressureFullOcc) << "the pool is back at the full mark after the return";
@@ -1886,8 +1890,75 @@ TEST_F(CBTPlanarDemandGate, OverDemandingPlanarPoseConvergesUnderThePoolPressure
         << "the field after turn-and-back differs from the field at rest by more than 6%";
     EXPECT_EQ(scaled[2].WindowSplitDemand, scaled[2].WindowSplitServed)
         << "splits go unserved after the return";
-    EXPECT_EQ(scaled[2].WindowOverflowDelta, 0) << "splits still rolled back after the return";
+    EXPECT_EQ(scaled[2].WindowRefusedNeed, 0) << "splits still refused for want of slots after the return";
     EXPECT_EQ(scaled[2].WindowLiveMax, scaled[2].WindowLiveMin) << "not a fixed point after the return";
+}
+
+// The preset pose at TargetPixelError 4 asks for about 800,000 splits per update in two levels, so one admission
+// bin needs more than the free count when the pool is at 95 %. Split admission then refuses every split under the
+// full mark. The pressure scale must read that refused need as a full pool, climb until the view fits, and hold
+// still there. The camera arrives in motion and then holds still, as the render feature records it; the held
+// threshold settles a new tree in about 15 updates, so the window starts 100 updates into the rest.
+TEST_F(CBTPlanarDemandGate, APoolThatRestsOneBinShortOfTheViewStartsThePressureScale)
+{
+    using namespace GameEngine::Mathematics;
+    constexpr uint32_t kFillFrames = 300u;
+    constexpr uint32_t kRestFrames = 300u;
+    constexpr uint32_t kRestWindow = 200u;
+    constexpr float kFineTpe = 4.0f;
+
+    CBTInstance inst;
+    ASSERT_TRUE(inst.Initialize(*m_Device, m_KernelSet) && inst.InitializeRoots(kDomainPlanar));
+    const TextureHandle relief = MakePresetHeightTexture(*m_Device, kPresetReliefDim, -0.5f * kPresetSizeM,
+                                                         -0.5f * kPresetSizeM, kPresetSizeM, TilePresetHeight);
+    ASSERT_TRUE(relief.IsValid());
+    for (uint32_t slot = 0; slot < kCBTFrameParamsRing; ++slot)
+        inst.SetHeightSource(slot, relief);
+    CBTClassifyDesc c{};
+    c.Mode = kClassifyScreenSpace;
+    c.TargetDepth = kPresetMaxDepth;
+    c.NearFieldGate = 1u;
+    c.PoolPressure = 1u;
+    CBTFrameParams front;
+    BuildPresetParams(front, Vector3(0.0f, kPresetAltM, 0.0f), 0.0f, kPresetPitchDeg, kFineTpe);
+    // The flat veto off, as in the pool-pressure test: with it, this pose fits the pool.
+    front.WaterPlane[3] = 0.0f;
+
+    PresetPhase rest;
+    int32_t stepMin = std::numeric_limits<int32_t>::max(), stepMax = 0;
+    for (uint32_t frame = 0; frame < kFillFrames + kRestFrames; ++frame)
+    {
+        c.GateVertexEval = frame == 0u ? 0u : 1u;
+        c.Settle = frame < kFillFrames ? kSettleMoved : kSettleHeld;
+        RunFrame(inst, c, front, frame);
+        if (frame + kRestWindow < kFillFrames + kRestFrames)
+            continue;
+        const CBTTessellationStats s = inst.ReadTessellationStats();
+        rest.WindowLiveMin = std::min(rest.WindowLiveMin, s.LiveCount);
+        rest.WindowLiveMax = std::max(rest.WindowLiveMax, s.LiveCount);
+        rest.WindowSplitDemand += s.SplitDemand;
+        rest.WindowSplitServed += s.SplitServed;
+        rest.WindowRefusedNeed += s.RefusedSplitNeed;
+        stepMin = std::min(stepMin, s.PressureStep);
+        stepMax = std::max(stepMax, s.PressureStep);
+    }
+    rest.Final = inst.ReadTessellationStats();
+    rest.FinalOcc = static_cast<double>(rest.Final.LiveCount) / rest.Final.PoolSize;
+    std::printf("[one-bin-short] live=%u occ=%.4f free=%d step=%d..%d window=%uf split=%d/%d refusedNeed=%lld "
+                "liveSpread=%u\n",
+                rest.Final.LiveCount, rest.FinalOcc, rest.Final.FreeCount, stepMin, stepMax, kRestWindow,
+                rest.WindowSplitDemand, rest.WindowSplitServed, static_cast<long long>(rest.WindowRefusedNeed),
+                rest.WindowLiveMax - rest.WindowLiveMin);
+
+    EXPECT_GT(rest.Final.PressureStep, 0) << "the pool rests short of the view and the scale did not start";
+    EXPECT_EQ(rest.WindowRefusedNeed, 0) << "splits are still refused for want of slots at rest";
+    EXPECT_EQ(rest.WindowSplitDemand, rest.WindowSplitServed) << "splits go unserved at rest";
+    EXPECT_LT(rest.FinalOcc, kPressureFullOcc) << "the pool is still at the full mark";
+    EXPECT_EQ(stepMin, stepMax) << "the pressure step moves at a still pose";
+    EXPECT_EQ(rest.WindowLiveMax, rest.WindowLiveMin) << "the live count moves at a still pose";
+    EXPECT_EQ(ValidationErrors(inst), 0u) << "the tree must stay conforming";
+    inst.Shutdown();
+    m_Device->DestroyTexture(relief);
 }
 
 

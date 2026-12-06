@@ -3,7 +3,13 @@
 
 #include "EngineLogCapture.h"
 
+#include "Scene/FieldSerializerRegistry.h"
 #include "Scene/ReflectionSceneSchema.h"
+#include "Scene/RenderLayerMaskText.h"
+#include "Scene/SceneDoc.h"
+#include "Scene/SceneEngineEmbedMaterializer.h"
+#include "Scene/DrivenFieldListerLedger.h"
+#include "Scene/DrivenFields.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "Scene/SceneValue.h"
@@ -13,16 +19,24 @@
 #include <atomic>
 #include <thread>
 
+#include <nlohmann/json.hpp>
+
 #include "AssetCore/GUID.h"
 #include "Assets/AssetDependencyExtractor.h"
+#include "Assets/AssetManager.h"
+#include "Assets/MaterialAsset.h"
+#include "Assets/ModelMaterialSlotTable.h"
 #include "Assets/Packages/ProjectPackagesManifest.h"
 
 #include "Components/Audio/AudioEmitter.h"
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/PrefabInstance.h"
+#include "Animation/AnimationTimeline.h"
+#include "Animation/TimelineSerializer.h"
 #include "Components/Animation/AnimatedNodeRef.h"
 #include "Components/Animation/AnimatedSprite2D.h"
+#include "Components/Animation/Animator.h"
 #include "Components/Animation/HumanoidRetargeterComponent.h"
 #include "Components/Animation/ValueCurve.h"
 #include "Components/Rendering/Camera.h"
@@ -30,10 +44,12 @@
 #include "Components/Rendering/Ocean.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/SkySunDrive.h"
+#include "Components/Rendering/FarRepresentation.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "Components/Navigation/NavigationSurface.h"
 #include "Engine/Rendering/MeshNameRegistry.h"
+#include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "Components/Rendering/ParticleRenderer.h"
 #include "Components/Rendering/Particles.h"
 #include "Components/Rendering/PostProcessVolume.h"
@@ -65,7 +81,9 @@
 #include "Components/Rendering/SkyEnvironment.h"
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/SceneEntityTag.h"
+#include "Components/SceneSubsceneInstance.h"
 #include "Components/SceneViewHidden.h"
+#include "Components/SceneWind.h"
 #include "Components/Spline/SplineExtrude.h"
 #include "Components/Spline/SplineFence.h"
 #include "Components/Spline/SplineWall.h"
@@ -74,6 +92,9 @@
 #include "Components/Terrain/Terrain.h"
 #include "Terrain/TerrainTypes.h" // kMaxTerrainMaterialLayers (the paint-layer clamp bound)
 #include "TerrainGrass/TerrainGrassPresets.h"
+#include "Engine/Build/GameConfig.h"
+#include "FileSystem/FileSystem.h"
+#include "Types/PathUtils.h"
 #include "Components/Terrain/TerrainGrass.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
@@ -89,12 +110,19 @@
 #include "ECS/UnresolvedComponentStore.h"
 #include "Logger/Logger.h"
 #include "MarkupECS/MarkupService.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Components/Navigation/NavigationSource.h"
+#include "Components/Terrain/GroundStreamingSource.h"
+#include "PhysicsECS/Components/BoxColliderShape.h"
+#include "PhysicsECS/Components/PhysicsBody.h"
 #include "SplineECS/SplineService.h"
 #include "TerrainECS/Scene/TerrainSceneSchemas.h"
+#include "TerrainECS/TerrainSizingPlan.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainGrass/Scene/TerrainGrassSceneSchemas.h"
 #include "Types/Fnv1a.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -112,9 +140,42 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "ShearedNodeBasis.h"
 #include "StagedTestPaths.h"
 
 using namespace GameEngine;
+
+struct ClampedSplitRgbProbe
+{
+    float Tint[3] = {0.25f, 0.5f, 0.75f};
+};
+GE_REFLECT(ClampedSplitRgbProbe, Tint);
+
+// A component that only reflection saves. Its fields register in the one test that reads it, so no reflection
+// schema of it exists before that test. The name fits in a string with no heap buffer.
+struct BlockScanProbe
+{
+    std::int32_t Value = 0;
+};
+GE_REFLECT(BlockScanProbe, Value);
+
+// Components of the switch line tests. Only reflection saves SwitchLineProbe, so its lines come after the lines of
+// the hand-written schemas; the token of SwitchLineProbeTail starts with its token.
+struct SwitchLineProbe
+{
+    std::int32_t Value = 0;
+};
+GE_REFLECT(SwitchLineProbe, Value);
+
+struct SwitchLineProbeTail
+{
+    std::int32_t Value = 0;
+};
+
+struct SwitchLineCaseProbe
+{
+    std::int32_t Value = 0;
+};
 
 namespace
 {
@@ -419,6 +480,7 @@ class FakeAssetResolver final : public Scene::ISceneAssetResolver
     void AddRedirect(const GUID& from, const GUID& to) { m_Redirects[from] = to; }
 
     std::filesystem::path GetAssetRoot() const override { return m_Root; }
+    std::vector<std::filesystem::path> GetSourceRoots() const override { return {m_Root}; }
     // Mirrors AssetManager::ResolveAssetPath: the primary root is the project mount,
     // the first root holding the file wins, and nothing found anchors to the primary.
     std::filesystem::path ResolveAssetPath(const std::filesystem::path& authoredPath) const override
@@ -553,7 +615,7 @@ static ECS::EntityHandle FindByTag(ECS::World& world, const std::string& tag)
             }
         }
     }
-    return ECS::EntityHandle::Invalid();
+    return ECS::EntityHandle{};
 }
 // Writes `text` to `path` and loads it; the load must succeed. Returns the load report.
 static Scene::SceneDegradation LoadSceneTextWithReport(ECS::World& world, const std::filesystem::path& path,
@@ -657,6 +719,59 @@ TEST(SceneIO, Save_NameAndTagWithNoTerminatorWriteOnlyTheirOwnBytes)
     EXPECT_EQ(body.find("aNeighbour"), std::string::npos) << body;
 }
 
+// The far mark that the model placement path writes on a placement's root saves with its model and reads back.
+TEST(SceneIO, ASceneKeepsTheFarMarkThroughSaveAndLoad)
+{
+    const auto scenePath = MakeTempPath("far_mark.scene");
+    const GUID model = GUID::Derive(GUID{}, "scene-io-test/far-mark-tree");
+    {
+        ECS::World world;
+        const ECS::EntityHandle root = world.CreateEntity();
+        world.AddComponentImmediate(root, Components::Transform{});
+        Components::SceneEntityTag tag{};
+        std::memcpy(tag.value, "tree", 5);
+        world.AddComponentImmediate(root, tag);
+        Components::FarRepresentation mark;
+        mark.Model.Set(model);
+        world.AddComponentImmediate(root, mark);
+        ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    }
+    std::string body;
+    ASSERT_TRUE(ReadFile(scenePath, body));
+    EXPECT_NE(body.find("FarRepresentation.Model = "), std::string::npos) << body;
+
+    ECS::World loaded;
+    ASSERT_TRUE(Scene::ReadSceneInto(loaded, scenePath, Scene::SceneReadOptions{}));
+    const ECS::EntityHandle root = FindByTag(loaded, "tree");
+    ASSERT_TRUE(root.IsValid());
+    const auto* mark = loaded.GetComponent<Components::FarRepresentation>(root);
+    ASSERT_NE(mark, nullptr) << body;
+    EXPECT_EQ(mark->Model.ToGuid(), model);
+}
+
+// A save that names another file to preserve from carries that file's comments into the target.
+TEST(SceneIO, Save_PreserveFromCarriesTheNamedFilesComments)
+{
+    const auto source = MakeTempPath("preserve_from_source.scene");
+    const auto target = MakeTempPath("preserve_from_target.scene");
+    std::error_code ec;
+    std::filesystem::remove(target, ec);
+    {
+        std::ofstream out(source, std::ios::binary | std::ios::trunc);
+        out << "[scene name=\"preserve_from_source\" version=1]\n\n; the source's closing comment\n";
+    }
+
+    ECS::World world;
+    Scene::SceneWriteOptions options{};
+    options.preserveFrom = source;
+    ASSERT_TRUE(Scene::WriteSceneFile(world, target, options));
+    std::string body;
+    ASSERT_TRUE(ReadFile(target, body));
+    EXPECT_NE(body.find("; the source's closing comment"), std::string::npos) << body;
+    std::filesystem::remove(source, ec);
+    std::filesystem::remove(target, ec);
+}
+
 TEST(SceneIO, Load_VideoTexture_MigratesLegacyUniformName)
 {
     const auto scenePath = MakeTempPath("videotex_legacy.scene");
@@ -732,6 +847,140 @@ TEST(SceneIO, Load_AutoNumericEntityId_DoesNotCopyToName)
     EXPECT_EQ(world.GetComponent<Components::Name>(h), nullptr);
 }
 
+// An id that only starts like a generated one is an authored id: with no saved Name, the load copies it into Name.
+TEST(SceneIO, Load_IdLikeGeneratedButNotGenerated_CopiesToName)
+{
+    const auto scenePath = MakeTempPath("autoid_lookalike.scene");
+    const std::string src =
+        "[scene name=\"Lookalike\" version=1]\n"
+        "\n"
+        "[entity id=\"e_7_gate\"]\n"
+        "Transform.position = (0, 0, 0)\n"
+        "\n"
+        "[entity id=\"e_7_\"]\n"
+        "Transform.position = (0, 0, 0)\n"
+        "\n"
+        "[entity id=\"e_7_2_3\"]\n"
+        "Transform.position = (0, 0, 0)\n";
+    ASSERT_TRUE(WriteFile(scenePath, src));
+
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}));
+
+    for (const std::string id : {"e_7_gate", "e_7_", "e_7_2_3"})
+    {
+        const ECS::EntityHandle h = FindByTag(world, id);
+        ASSERT_TRUE(h.IsValid()) << id;
+        const auto* name = world.GetComponent<Components::Name>(h);
+        ASSERT_NE(name, nullptr) << id;
+        EXPECT_EQ(name->View(), id);
+    }
+}
+
+// The scene id of an entity with no tag and no name is "e_" and its index.
+TEST(SceneIO, Save_UntaggedUnnamedEntity_TakesSceneIdFromIndex)
+{
+    const auto scenePath = MakeTempPath("fallback_id_from_index.scene");
+
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    ASSERT_TRUE(entity.IsValid());
+    world.AddComponentImmediate(entity, Components::Transform{});
+    const std::string expectedId = "e_" + std::to_string(entity.Index);
+
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(scenePath, saved));
+    EXPECT_NE(saved.find("[entity id=\"" + expectedId + "\"]"), std::string::npos) << saved;
+
+    ECS::World reloaded;
+    ASSERT_TRUE(Scene::ReadSceneInto(reloaded, scenePath, Scene::SceneReadOptions{}));
+    EXPECT_TRUE(FindByTag(reloaded, expectedId).IsValid()) << saved;
+}
+
+// A fallback id that collides with a tag gets a suffix (e_5_2). A reload does not copy that generated id into Name.
+TEST(SceneIO, Save_FallbackIdCollision_ReloadLeavesNameEmpty)
+{
+    const auto scenePath = MakeTempPath("fallback_id_collision.scene");
+
+    ECS::World world;
+    const ECS::EntityHandle tagged = world.CreateEntity();
+    const ECS::EntityHandle untagged = world.CreateEntity();
+    world.AddComponentImmediate(tagged, Components::Transform{});
+    world.AddComponentImmediate(untagged, Components::Transform{});
+    const std::string collidingId = "e_" + std::to_string(untagged.Index);
+    Components::SceneEntityTag tag{};
+    std::memcpy(tag.value, collidingId.data(), collidingId.size());
+    world.AddComponentImmediate(tagged, tag);
+    const std::string suffixedId = collidingId + "_2";
+
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(scenePath, saved));
+    ASSERT_NE(saved.find("[entity id=\"" + suffixedId + "\"]"), std::string::npos) << saved;
+
+    ECS::World reloaded;
+    ASSERT_TRUE(Scene::ReadSceneInto(reloaded, scenePath, Scene::SceneReadOptions{}));
+    const ECS::EntityHandle h = FindByTag(reloaded, suffixedId);
+    ASSERT_TRUE(h.IsValid()) << saved;
+    EXPECT_EQ(reloaded.GetComponent<Components::Name>(h), nullptr) << saved;
+}
+
+// A save that assigns no tags writes an untagged entity, prefab instance and subscene instance under the id
+// from the index, in the writer's branch that keeps instances and in the branch that flattens them.
+TEST(SceneIO, Save_WithoutTagAssignment_UntaggedSectionsTakeSceneIdFromIndex)
+{
+    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
+    const auto prefabPath = MakeTempPath("fallback_id_crate.prefab");
+    const auto scenePath = MakeTempPath("fallback_id_sections.scene");
+    ASSERT_TRUE(WriteFile(prefabPath, "[prefab version=1]\n"
+                                      "[entity id=\"root\"]\n"
+                                      "Name.value = \"Crate\"\n"));
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"S\" version=1]\n"
+                                     "[resource id=\"p\" path=\"fallback_id_crate.prefab\"]\n"
+                                     "[prefab id=\"crate\" source=\"p\"]\n"));
+
+    ECS::World world;
+    FakeAssetResolver resolver;
+    resolver.SetRoot(dir);
+    Scene::SceneReadOptions loadOptions{};
+    loadOptions.AssetResolver = &resolver;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, loadOptions));
+    const ECS::EntityHandle instance = FindByTag(world, "crate");
+    ASSERT_TRUE(instance.IsValid());
+    world.RemoveComponentImmediate<Components::SceneEntityTag>(instance);
+
+    const ECS::EntityHandle plain = world.CreateEntity();
+    world.AddComponentImmediate(plain, Components::Transform{});
+    const ECS::EntityHandle subscene = world.CreateEntity();
+    Components::SceneSubsceneInstance marker{};
+    const std::string_view source = "fallback_id_chunk.scene";
+    std::memcpy(marker.sourcePath, source.data(), source.size());
+    world.AddComponentImmediate(subscene, marker);
+
+    Scene::SceneWriteOptions keepInstances{};
+    keepInstances.ensureSceneEntityTags = false;
+    keepInstances.assetResolver = &resolver;
+    const auto keptPath = MakeTempPath("fallback_id_sections_kept.scene");
+    const auto keptResult = Scene::WriteSceneFile(world, keptPath, keepInstances);
+    ASSERT_TRUE(keptResult) << keptResult.Error->message;
+    std::string kept;
+    ASSERT_TRUE(ReadFile(keptPath, kept));
+    EXPECT_NE(kept.find("[entity id=\"e_" + std::to_string(plain.Index) + "\"]"), std::string::npos) << kept;
+    EXPECT_NE(kept.find("[prefab id=\"e_" + std::to_string(instance.Index) + "\""), std::string::npos) << kept;
+    EXPECT_NE(kept.find("[subscene id=\"e_" + std::to_string(subscene.Index) + "\""), std::string::npos) << kept;
+
+    Scene::SceneWriteOptions flatten = keepInstances;
+    flatten.preservePrefabInstances = false;
+    flatten.preserveSubscenes = false;
+    const auto flatPath = MakeTempPath("fallback_id_sections_flat.scene");
+    const auto flatResult = Scene::WriteSceneFile(world, flatPath, flatten);
+    ASSERT_TRUE(flatResult) << flatResult.Error->message;
+    std::string flat;
+    ASSERT_TRUE(ReadFile(flatPath, flat));
+    EXPECT_NE(flat.find("[entity id=\"e_" + std::to_string(plain.Index) + "\"]"), std::string::npos) << flat;
+}
+
 TEST(SceneIO, Load_NoAddReflectedComponentFromScene)
 {
     const auto scenePath = MakeTempPath("no_add_reflected_component.scene");
@@ -794,7 +1043,7 @@ TEST(SceneIO, LoadBasicScene_EntitiesAndParenting)
         EXPECT_EQ(n->View(), "Child");
         auto* p = world.GetComponent<Components::Parent>(child);
         ASSERT_NE(p, nullptr);
-        EXPECT_EQ(p->Entity.id, root.id);
+        EXPECT_EQ(p->Entity, root);
     }
 }
 
@@ -867,6 +1116,138 @@ TEST(SceneIO, SaveThenLoad_ComponentSwitchLinesReadEitherSpellingAndSaveOnlyOff)
     ExpectComponentsEnabled(w2, "meshOn", true, true);
     ExpectComponentsEnabled(w2, "probeOff", true, false);
     ExpectComponentsEnabled(w2, "probeOn", true, true);
+}
+
+// A save writes a component's switch line just before the first line of that component.
+TEST(SceneIO, TheSwitchLineGoesBeforeTheFirstLineOfItsComponent)
+{
+    const auto scenePath = MakeTempPath("switch_line_place.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"SwitchLinePlace\" version=1]\n"
+                                     "\n"
+                                     "[entity id=\"lamp\"]\n"
+                                     "Transform.position = (1, 2, 3)\n"
+                                     "Light.intensity = 2\n"
+                                     "Light.enabled = false\n"));
+    ECS::World world;
+    const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(scenePath, saved));
+    constexpr std::string_view kSwitchLine = "Light.enabled = false\n";
+    const std::size_t at = saved.find(kSwitchLine);
+    ASSERT_NE(at, std::string::npos) << saved;
+    EXPECT_EQ(saved.find("Light.", at + kSwitchLine.size()), at + kSwitchLine.size()) << saved;
+    EXPECT_EQ(saved.find("Light."), at) << saved;
+}
+
+namespace
+{
+// A schema that writes one line, "<linePrefix>.value = 1", for its component. The prefix can differ from the token
+// in letter case, as the lines of a schema from outside the engine can.
+class SwitchLineProbeSchema final : public Scene::ISceneComponentSchema
+{
+  public:
+    SwitchLineProbeSchema(ECS::ComponentTypeId typeId, std::string token, std::string linePrefix)
+        : m_TypeId(typeId), m_Token(std::move(token)), m_LinePrefix(std::move(linePrefix))
+    {
+    }
+
+    std::string_view GetComponentName() const override { return m_Token; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return m_TypeId; }
+
+    void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext&,
+                   std::vector<std::string>& outLines) const override
+    {
+        if (world.HasComponent(entity, m_TypeId))
+            outLines.push_back(m_LinePrefix + ".value = 1");
+    }
+
+    // The component has no field a scene line sets.
+    bool ApplyProperty(ECS::World&, ECS::EntityHandle, const Scene::SceneReadContext& ctx, std::string_view property,
+                       std::string_view, std::string* outError) const override
+    {
+        return Scene::ReportUnknownField(ctx, GetComponentName(), property, outError);
+    }
+
+  private:
+    ECS::ComponentTypeId m_TypeId = 0;
+    std::string m_Token;
+    std::string m_LinePrefix;
+};
+
+// Joins the switch line probes to the registries that a save reads. The registries are process-wide.
+bool JoinSwitchLineProbes()
+{
+    const ECS::ComponentTypeId probeType = ECS::GetComponentTypeId<SwitchLineProbe>();
+    ECS::ComponentFieldRegistry::Register(probeType, ECS::Reflection<SwitchLineProbe>::Fields,
+                                          ECS::ComponentTypeName<SwitchLineProbe>());
+    ECS::ComponentRegistry::RegisterComponent<SwitchLineProbe>(std::string(ECS::ComponentTypeName<SwitchLineProbe>()));
+    ECS::ComponentRegistry::RegisterComponent<SwitchLineCaseProbe>(
+        std::string(ECS::ComponentTypeName<SwitchLineCaseProbe>()));
+    Scene::SceneSchemaRegistry::Register(std::make_unique<SwitchLineProbeSchema>(
+        ECS::GetComponentTypeId<SwitchLineProbeTail>(), "SwitchLineProbeTail", "SwitchLineProbeTail"));
+    Scene::SceneSchemaRegistry::Register(std::make_unique<SwitchLineProbeSchema>(
+        ECS::GetComponentTypeId<SwitchLineCaseProbe>(), "SwitchLineCaseProbe", "SWITCHLINECASEPROBE"));
+    return true;
+}
+
+void EnsureSwitchLineProbesJoined()
+{
+    static const bool joined = JoinSwitchLineProbes();
+    ASSERT_TRUE(joined);
+}
+
+// The text that a save of `world` writes.
+std::string SavedSceneText(ECS::World& world, const char* fileName)
+{
+    const auto scenePath = MakeTempPath(fileName);
+    EXPECT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    EXPECT_TRUE(ReadFile(scenePath, saved));
+    return saved;
+}
+} // namespace
+
+// The switch line goes before its own component's first line, not before an earlier line of a component whose token
+// starts with its token.
+TEST(SceneIO, TheSwitchLineSkipsALineOfALongerTokenThatStartsWithItsToken)
+{
+    EnsureSwitchLineProbesJoined();
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Components::SceneEntityTag{{'p', 'a', 'i', 'r', '\0'}});
+    world.AddComponentImmediate(entity, SwitchLineProbeTail{});
+    world.AddComponentImmediate(entity, SwitchLineProbe{5});
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(entity, ECS::GetComponentTypeId<SwitchLineProbe>(), false));
+
+    const std::string saved = SavedSceneText(world, "switch_line_token_prefix.scene");
+    const std::size_t longerLine = saved.find("SwitchLineProbeTail.value = 1\n");
+    const std::size_t ownLine = saved.find("SwitchLineProbe.Value = 5\n");
+    ASSERT_NE(longerLine, std::string::npos) << saved;
+    ASSERT_NE(ownLine, std::string::npos) << saved;
+    ASSERT_LT(longerLine, ownLine) << "the line of the longer token must come first\n" << saved;
+    constexpr std::string_view kSwitchLine = "SwitchLineProbe.enabled = false\n";
+    EXPECT_EQ(saved.find(kSwitchLine), ownLine - kSwitchLine.size()) << saved;
+}
+
+// The switch line goes before its component's first line also when the schema writes its lines in another letter
+// case than its token, as the reader accepts.
+TEST(SceneIO, TheSwitchLineFindsLinesWrittenInAnotherLetterCase)
+{
+    EnsureSwitchLineProbesJoined();
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Components::SceneEntityTag{{'c', 'a', 's', 'e', '\0'}});
+    world.AddComponentImmediate(entity, SwitchLineCaseProbe{});
+    ASSERT_TRUE(world.SetComponentEnabledImmediate(entity, ECS::GetComponentTypeId<SwitchLineCaseProbe>(), false));
+
+    const std::string saved = SavedSceneText(world, "switch_line_letter_case.scene");
+    const std::size_t ownLine = saved.find("SWITCHLINECASEPROBE.value = 1\n");
+    ASSERT_NE(ownLine, std::string::npos) << saved;
+    constexpr std::string_view kSwitchLine = "SwitchLineCaseProbe.enabled = false\n";
+    EXPECT_EQ(saved.find(kSwitchLine), ownLine - kSwitchLine.size()) << saved;
 }
 
 namespace
@@ -1005,6 +1386,25 @@ TEST(SceneIO, SaveThenLoad_OceanPresetFieldIdentities)
         EXPECT_EQ(loaded->Overrides[index].FieldIdentifier, binding.Overrides[index].FieldIdentifier);
 }
 
+// A ground streaming source is authored data: its radius survives a save and a load.
+TEST(SceneIO, SaveThenLoad_GroundStreamingSourceRadius)
+{
+    const auto scenePath = MakeTempPath("ground_streaming_source.scene");
+    ECS::World originalWorld;
+    const auto entity = originalWorld.CreateEntity();
+    originalWorld.AddComponentImmediate(entity, Components::SceneEntityTag{{'s', 'p', 'a', 'w', 'n', '\0'}});
+    originalWorld.AddComponentImmediate(entity, Components::GroundStreamingSource{50.0f});
+    ASSERT_TRUE(Scene::WriteSceneFile(originalWorld, scenePath, Scene::SceneWriteOptions{}));
+
+    ECS::World loadedWorld;
+    ASSERT_TRUE(Scene::ReadSceneInto(loadedWorld, scenePath, Scene::SceneReadOptions{}));
+    const auto loadedEntity = FindByTag(loadedWorld, "spawn");
+    ASSERT_TRUE(loadedEntity.IsValid());
+    const auto* loaded = loadedWorld.GetComponent<Components::GroundStreamingSource>(loadedEntity);
+    ASSERT_NE(loaded, nullptr) << "the scene did not keep the source";
+    EXPECT_EQ(loaded->Radius, 50.0f);
+}
+
 // The ocean's shallow clarity window saves and loads as authored values, and a
 // scene written without the two lines loads the defaults the shader used as
 // literals (8 m of path, floor 0.22).
@@ -1102,7 +1502,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripCoreComponents)
 
     auto* p2 = w2.GetComponent<Components::Parent>(c2);
     ASSERT_NE(p2, nullptr);
-    EXPECT_EQ(p2->Entity.id, r2.id);
+    EXPECT_EQ(p2->Entity, r2);
 }
 
 // The scene text keeps the position's doubles: an entity at 300 km reloads at the same bits, where a
@@ -1153,7 +1553,7 @@ TEST(SceneIO, SaveThenLoad_NavigationAgentSurfaceIsAnEntityReference)
     ASSERT_TRUE(loadedAgent.IsValid());
     const auto* loaded = w2.GetComponent<Components::NavigationAgent>(loadedAgent);
     ASSERT_NE(loaded, nullptr);
-    EXPECT_EQ(loaded->Surface.id, loadedSurface.id);
+    EXPECT_EQ(loaded->Surface, loadedSurface);
     EXPECT_FLOAT_EQ(loaded->Speed, 5.0f);
 }
 
@@ -1279,6 +1679,483 @@ TEST(SceneIO, Load_NonUnitQuaternionRotatesWithoutScaling)
         Mathematics::Quaternion{-0.50013775f, -0.4000374f, -0.5477298f, 0.5383534f},
         Mathematics::Vector3{1.383391f, 17.767937f, 13.4303055f});
     ExpectSameTransformWithinRoundTripBound(*loaded, unit);
+}
+
+namespace
+{
+// The load-report message of a line of the second basis form in a Transform block.
+constexpr const char* kBothBasisFormsMessage =
+    "Transform.basis and Transform.rotation or Transform.scale cannot be in one block: keep Transform.basis for a "
+    "transform with a shear, or Transform.rotation and Transform.scale for one without, and delete the other lines";
+
+// Expects one load-report row on the Transform block of entity `entityId`, at the line of `field`, with `message`.
+void ExpectTransformRow(const Scene::SceneDegradation& report, const std::filesystem::path& path,
+                        const std::string& entityId, const std::string& field, int line, const std::string& message)
+{
+    const auto row = std::find_if(report.skips.begin(), report.skips.end(),
+                                  [&entityId, &field](const Scene::SceneDegradation::Skip& skip)
+                                  { return skip.entityId == entityId && skip.field == field; });
+    ASSERT_NE(row, report.skips.end()) << entityId << "." << field << " is not in the load report";
+    EXPECT_EQ(row->component, "Transform") << entityId;
+    EXPECT_EQ(row->file, path) << entityId;
+    EXPECT_EQ(row->line, line) << entityId;
+    EXPECT_EQ(row->message, message) << entityId;
+}
+
+// The section of entity `entityId` in the scene text `text`: its header line and its lines up to the next header.
+std::string EntitySection(const std::string& text, const std::string& entityId)
+{
+    const std::size_t begin = text.find("[entity id=\"" + entityId + "\"");
+    if (begin == std::string::npos)
+        return std::string();
+    const std::size_t end = text.find("\n[", begin);
+    return text.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+}
+} // namespace
+
+// A basis with a shear saves as one basis line in place of the rotation and scale lines, and loads with the same bits.
+TEST(SceneIO, SaveThenLoad_AShearedBasisRoundTripsExactly)
+{
+    const auto scenePath = MakeTempPath("sheared-basis.scene");
+    Components::Transform sheared;
+    sheared.Position = Mathematics::WorldPosition{1.0, 1.0, 0.0};
+    sheared.Basis = Testing::ShearedNodeBasis();
+
+    ECS::World w1;
+    const ECS::EntityHandle e = w1.CreateEntity();
+    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'h', 'e', 'a', 'r', '\0'}});
+    w1.AddComponentImmediate(e, sheared);
+    ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
+    std::string text;
+    ASSERT_TRUE(ReadFile(scenePath, text));
+    EXPECT_NE(text.find("Transform.basis = "), std::string::npos) << text;
+    EXPECT_EQ(text.find("Transform.rotation"), std::string::npos) << text;
+    EXPECT_EQ(text.find("Transform.scale"), std::string::npos) << text;
+
+    ECS::World w2;
+    ASSERT_TRUE(Scene::ReadSceneInto(w2, scenePath, Scene::SceneReadOptions{}));
+    const auto* loaded = w2.GetComponent<Components::Transform>(FindByTag(w2, "shear"));
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(0, std::memcmp(&loaded->Position, &sheared.Position, sizeof(sheared.Position)));
+    for (int element = 0; element < 9; ++element)
+        EXPECT_EQ(loaded->Basis.Data()[element], sheared.Basis.Data()[element]) << "basis element " << element;
+}
+
+// A rotation times an unequal scale keeps the rotation and scale lines at several angles, at large scales and at
+// small ones: float rounding does not make a basis line.
+TEST(SceneIO, Save_ARotationTimesAnUnequalScaleWritesRotationAndScale)
+{
+    const Mathematics::Vector3 axes[] = {{0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}, {0.26726124f, 0.53452248f, 0.80178373f}};
+    const float anglesDegrees[] = {17.0f, 45.0f, 90.0f, 133.0f};
+    const Mathematics::Vector3 scales[] = {{3.0f, 0.5f, 1.25f}, {4000.0f, 0.002f, 25.0f}, {0.003f, 0.0005f, 0.02f}};
+    const auto scenePath = MakeTempPath("rotation-times-scale.scene");
+    for (const Mathematics::Vector3& axis : axes)
+    {
+        for (const float angle : anglesDegrees)
+        {
+            for (const Mathematics::Vector3& scale : scales)
+            {
+                SCOPED_TRACE(testing::Message() << "axis (" << axis.x << ", " << axis.y << ", " << axis.z << "), "
+                                                << angle << " degrees, scale (" << scale.x << ", " << scale.y << ", "
+                                                << scale.z << ")");
+                ECS::World world;
+                const ECS::EntityHandle e = world.CreateEntity();
+                world.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'l', 'a', 'i', 'n', '\0'}});
+                world.AddComponentImmediate(
+                    e, Components::Transform::FromTRS(Mathematics::WorldPosition{2.0, -3.0, 5.0},
+                                                      Mathematics::Quaternion::FromAxisAngle(axis, Mathematics::ToRadians(angle)),
+                                                      scale));
+                ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+                std::string text;
+                ASSERT_TRUE(ReadFile(scenePath, text));
+                EXPECT_NE(text.find("Transform.rotation = "), std::string::npos) << text;
+                EXPECT_NE(text.find("Transform.scale = "), std::string::npos) << text;
+                EXPECT_EQ(text.find("Transform.basis"), std::string::npos) << text;
+            }
+        }
+    }
+}
+
+// A Transform block holds one form: a basis line beside a rotation or a scale line is refused at the line where the
+// block stops being one form, and the load report names the entity and the fix. The refused line does not apply, so
+// the entity keeps the first form of its block, and a save writes that form alone.
+TEST(SceneIO, Load_ABasisLineBesideARotationOrScaleLineIsRefused)
+{
+    const auto scenePath = MakeTempPath("basis-beside-rotation.scene");
+    const std::string src =
+        "[scene name=\"BothForms\" version=1]\n"
+        "\n"
+        "[entity id=\"turned\"]\n"
+        "Transform.position = (1, 2, 3)\n"
+        "Transform.rotation = (0, 0, 0.38268343, 0.9238795)\n"
+        "Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)\n"
+        "\n"
+        "[entity id=\"scaled\"]\n"
+        "Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)\n"
+        "Transform.scale = (1, 2, 1)\n";
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, src);
+    EXPECT_EQ(report.skips.size(), 2u);
+    ExpectTransformRow(report, scenePath, "turned", "basis", 6, kBothBasisFormsMessage);
+    ExpectTransformRow(report, scenePath, "scaled", "scale", 10, kBothBasisFormsMessage);
+
+    const Components::Transform turnedExpected = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{1.0, 2.0, 3.0}, Mathematics::Quaternion{0.9238795f, 0.0f, 0.0f, 0.38268343f},
+        Mathematics::Vector3{1.0f, 1.0f, 1.0f});
+    const Mathematics::Matrix3x3 scaledExpected = Testing::ShearedNodeBasis();
+    const auto* turned = world.GetComponent<Components::Transform>(FindByTag(world, "turned"));
+    const auto* scaled = world.GetComponent<Components::Transform>(FindByTag(world, "scaled"));
+    ASSERT_NE(turned, nullptr);
+    ASSERT_NE(scaled, nullptr);
+    EXPECT_EQ(0, std::memcmp(&turned->Position, &turnedExpected.Position, sizeof(turnedExpected.Position)));
+    for (int element = 0; element < 9; ++element)
+    {
+        EXPECT_EQ(turned->Basis.Data()[element], turnedExpected.Basis.Data()[element]) << "turned, basis element " << element;
+        EXPECT_EQ(scaled->Basis.Data()[element], scaledExpected.Data()[element]) << "scaled, basis element " << element;
+    }
+
+    const auto savedPath = MakeTempPath("basis-beside-rotation-saved.scene");
+    ASSERT_TRUE(Scene::WriteSceneFile(world, savedPath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(savedPath, saved));
+    const std::string turnedSection = EntitySection(saved, "turned");
+    const std::string scaledSection = EntitySection(saved, "scaled");
+    EXPECT_NE(turnedSection.find("Transform.rotation = "), std::string::npos) << saved;
+    EXPECT_NE(turnedSection.find("Transform.scale = "), std::string::npos) << saved;
+    EXPECT_EQ(turnedSection.find("Transform.basis"), std::string::npos) << saved;
+    EXPECT_NE(scaledSection.find("Transform.basis = "), std::string::npos) << saved;
+    EXPECT_EQ(scaledSection.find("Transform.rotation"), std::string::npos) << saved;
+    EXPECT_EQ(scaledSection.find("Transform.scale"), std::string::npos) << saved;
+}
+
+// A block with both forms keeps the form of its first form key beside a malformed position line or a malformed later
+// line of that form. Each line of the other form and each malformed line has a row. A save writes the kept form, and
+// the text of each malformed line whose row says that the text is kept.
+TEST(SceneIO, Load_BothBasisFormsBesideAMalformedLineKeepTheFirstForm)
+{
+    const auto scenePath = MakeTempPath("both-forms-beside-a-malformed-line.scene");
+    const std::string src =
+        "[scene name=\"BothFormsAndAMalformedLine\" version=1]\n"
+        "\n"
+        "[entity id=\"turned\"]\n"
+        "Transform.position = (1, 2, 3)\n"
+        "Transform.rotation = (0, 0, 0.38268343, 0.9238795)\n"
+        "Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)\n"
+        "Transform.scale = (1, oops, 1)\n"
+        "\n"
+        "[entity id=\"moved\"]\n"
+        "Transform.position = (1, oops, 3)\n"
+        "Transform.rotation = (0, 0, 0.38268343, 0.9238795)\n"
+        "Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)\n"
+        "\n"
+        "[entity id=\"kept\"]\n"
+        "Transform.position = (4, 5, 6)\n"
+        "Transform.rotation = (0, 0, 0.38268343, 0.9238795)\n"
+        "Transform.scale = (1, oops, 1)\n"
+        "Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)\n";
+    const std::string malformedScale = "Transform.scale must be (x, y, z)";
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, src);
+    EXPECT_EQ(report.skips.size(), 6u);
+    ExpectTransformRow(report, scenePath, "turned", "basis", 6, kBothBasisFormsMessage);
+    ExpectTransformRow(report, scenePath, "turned", "scale", 7, malformedScale);
+    ExpectTransformRow(report, scenePath, "moved", "position", 10, "Transform.position must be (x, y, z)");
+    ExpectTransformRow(report, scenePath, "moved", "basis", 12, kBothBasisFormsMessage);
+    ExpectTransformRow(report, scenePath, "kept", "scale", 17, malformedScale);
+    ExpectTransformRow(report, scenePath, "kept", "basis", 18, kBothBasisFormsMessage);
+
+    struct Case
+    {
+        const char* EntityId;
+        Mathematics::WorldPosition Position;
+        const char* FailedField;
+        const char* FailedLine;
+        // False when the line fails before a line of its block adds the component: no saved line holds its field yet.
+        bool TextKept;
+    };
+    const Case cases[] = {{"turned", {1.0, 2.0, 3.0}, "scale", "Transform.scale = (1, oops, 1)", true},
+                          {"moved", {}, "position", "Transform.position = (1, oops, 3)", false},
+                          {"kept", {4.0, 5.0, 6.0}, "scale", "Transform.scale = (1, oops, 1)", true}};
+    const auto savedPath = MakeTempPath("both-forms-beside-a-malformed-line-saved.scene");
+    ASSERT_TRUE(Scene::WriteSceneFile(world, savedPath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(savedPath, saved));
+    for (const Case& block : cases)
+    {
+        const Components::Transform expected = Components::Transform::FromTRS(
+            block.Position, Mathematics::Quaternion{0.9238795f, 0.0f, 0.0f, 0.38268343f}, Mathematics::Vector3{1.0f, 1.0f, 1.0f});
+        const auto* loaded = world.GetComponent<Components::Transform>(FindByTag(world, block.EntityId));
+        ASSERT_NE(loaded, nullptr) << block.EntityId;
+        EXPECT_EQ(0, std::memcmp(&loaded->Position, &expected.Position, sizeof(expected.Position))) << block.EntityId;
+        for (int element = 0; element < 9; ++element)
+            EXPECT_EQ(loaded->Basis.Data()[element], expected.Basis.Data()[element]) << block.EntityId << ", basis element " << element;
+
+        const auto row = std::find_if(report.skips.begin(), report.skips.end(),
+                                      [&block](const Scene::SceneDegradation::Skip& skip)
+                                      { return skip.entityId == block.EntityId && skip.field == block.FailedField; });
+        ASSERT_NE(row, report.skips.end()) << block.EntityId;
+        EXPECT_EQ(row->preserved, block.TextKept) << block.EntityId;
+        const std::string section = EntitySection(saved, block.EntityId);
+        EXPECT_EQ(section.find(block.FailedLine) != std::string::npos, block.TextKept) << saved;
+        EXPECT_NE(section.find("Transform.rotation = "), std::string::npos) << saved;
+        EXPECT_NE(section.find("Transform.scale = "), std::string::npos) << saved;
+        EXPECT_EQ(section.find("Transform.basis"), std::string::npos) << saved;
+    }
+}
+
+namespace
+{
+// The form lines of a Transform block in the matrix of the two basis forms, and a malformed copy of each.
+constexpr const char* kRotationLine = "Transform.rotation = (0, 0, 0.38268343, 0.9238795)";
+constexpr const char* kMalformedRotationLine = "Transform.rotation = (0, 0, oops, 0.9238795)";
+constexpr const char* kScaleLine = "Transform.scale = (1, 2, 1)";
+constexpr const char* kMalformedScaleLine = "Transform.scale = (1, oops, 1)";
+constexpr const char* kBasisLine = "Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)";
+constexpr const char* kMalformedBasisLine =
+    "Transform.basis = (1.4142135, oops, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)";
+constexpr const char* kMalformedRotation = "Transform.rotation must be (x, y, z, w)";
+constexpr const char* kMalformedScale = "Transform.scale must be (x, y, z)";
+constexpr const char* kMalformedBasis =
+    "Transform.basis must be nine numbers, column by column: (x0, y0, z0, x1, y1, z1, x2, y2, z2)";
+
+// The basis that a block of the matrix loads.
+enum class LoadedBasis
+{
+    Sheared,         // the basis line: ShearedNodeBasis
+    TurnedAndScaled, // the rotation line times the scale line
+    Turned,          // the rotation line times the scale (1, 1, 1)
+    Scaled,          // no rotation times the scale line
+    Identity,        // no form line applies
+};
+
+// A load-report row of the block: its field, its line in the file, its message, and whether a save writes its text
+// back.
+struct BlockRow
+{
+    const char* Field;
+    int Line;
+    const char* Message;
+    bool Preserved;
+};
+
+// One cell of the matrix. The form lines follow the position line (line 4), so the first form line is line 5. Each
+// saved line is a Transform line that a save writes, in order: a key alone for a value that the save computes, or a
+// whole line for the authored text of a refused line that the save writes back.
+struct TransformBlockCell
+{
+    const char* Name;
+    std::vector<const char*> FormLines;
+    LoadedBasis Basis;
+    std::vector<BlockRow> Rows;
+    std::vector<const char*> SavedLines;
+};
+
+void PrintTo(const TransformBlockCell& cell, std::ostream* out)
+{
+    *out << cell.Name;
+}
+
+std::string TransformBlockCellName(const testing::TestParamInfo<TransformBlockCell>& info)
+{
+    return info.param.Name;
+}
+
+Mathematics::Matrix3x3 ExpectedBasis(LoadedBasis basis)
+{
+    const Mathematics::WorldPosition position{1.0, 2.0, 3.0};
+    const Mathematics::Quaternion turn{0.9238795f, 0.0f, 0.0f, 0.38268343f};
+    const Mathematics::Vector3 scale{1.0f, 2.0f, 1.0f};
+    const Mathematics::Vector3 unit{1.0f, 1.0f, 1.0f};
+    switch (basis)
+    {
+    case LoadedBasis::Sheared:
+        return Testing::ShearedNodeBasis();
+    case LoadedBasis::TurnedAndScaled:
+        return Components::Transform::FromTRS(position, turn, scale).Basis;
+    case LoadedBasis::Turned:
+        return Components::Transform::FromTRS(position, turn, unit).Basis;
+    case LoadedBasis::Scaled:
+        return Components::Transform::FromTRS(position, Mathematics::Quaternion{}, scale).Basis;
+    case LoadedBasis::Identity:
+        break;
+    }
+    return Components::Transform::FromTRS(position, Mathematics::Quaternion{}, unit).Basis;
+}
+
+// The lines of `section` that start with "Transform.".
+std::vector<std::string> TransformLinesOf(const std::string& section)
+{
+    std::vector<std::string> lines;
+    for (const std::string_view line : Split(section, '\n'))
+    {
+        if (line.starts_with("Transform."))
+            lines.emplace_back(line);
+    }
+    return lines;
+}
+
+// The forms that the keys of a block name, times the malformed line. The basis form has one line, so a cell with a
+// malformed later line of a dropped basis form does not exist.
+const TransformBlockCell kTransformBlockCells[] = {
+    {"RotationAndScale_NoMalformedLine", {kRotationLine, kScaleLine}, LoadedBasis::TurnedAndScaled, {},
+     {"Transform.position", "Transform.rotation", "Transform.scale"}},
+    {"RotationAndScale_MalformedFirstLineOfTheKeptForm", {kMalformedRotationLine, kScaleLine}, LoadedBasis::Scaled,
+     {{"rotation", 5, kMalformedRotation, true}}, {"Transform.position", kMalformedRotationLine, "Transform.scale"}},
+
+    {"BasisOnly_NoMalformedLine", {kBasisLine}, LoadedBasis::Sheared, {}, {"Transform.position", "Transform.basis"}},
+    {"BasisOnly_MalformedFirstLineOfTheKeptForm", {kMalformedBasisLine}, LoadedBasis::Identity,
+     {{"basis", 5, kMalformedBasis, false}}, {"Transform.position", "Transform.rotation", "Transform.scale"}},
+
+    {"BasisFirst_NoMalformedLine", {kBasisLine, kRotationLine, kScaleLine}, LoadedBasis::Sheared,
+     {{"rotation", 6, kBothBasisFormsMessage, false}, {"scale", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.basis"}},
+    {"BasisFirst_MalformedFirstLineOfTheKeptForm", {kMalformedBasisLine, kRotationLine, kScaleLine},
+     LoadedBasis::Identity,
+     {{"basis", 5, kMalformedBasis, false},
+      {"rotation", 6, kBothBasisFormsMessage, true},
+      {"scale", 7, kBothBasisFormsMessage, true}},
+     {"Transform.position", kRotationLine, kScaleLine}},
+    {"BasisFirst_MalformedFirstLineOfTheDroppedForm", {kBasisLine, kMalformedRotationLine, kScaleLine},
+     LoadedBasis::Sheared,
+     {{"rotation", 6, kBothBasisFormsMessage, false}, {"scale", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.basis"}},
+    {"BasisFirst_MalformedLaterLineOfTheDroppedForm", {kBasisLine, kRotationLine, kMalformedScaleLine},
+     LoadedBasis::Sheared,
+     {{"rotation", 6, kBothBasisFormsMessage, false}, {"scale", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.basis"}},
+    {"BasisFirst_MalformedLineOfEachForm", {kMalformedBasisLine, kMalformedRotationLine, kScaleLine},
+     LoadedBasis::Identity,
+     {{"basis", 5, kMalformedBasis, false},
+      {"rotation", 6, kBothBasisFormsMessage, true},
+      {"scale", 7, kBothBasisFormsMessage, true}},
+     {"Transform.position", kMalformedRotationLine, kScaleLine}},
+
+    {"RotationFirst_NoMalformedLine", {kRotationLine, kScaleLine, kBasisLine}, LoadedBasis::TurnedAndScaled,
+     {{"basis", 7, kBothBasisFormsMessage, false}}, {"Transform.position", "Transform.rotation", "Transform.scale"}},
+    {"RotationFirst_MalformedFirstLineOfTheKeptForm", {kMalformedRotationLine, kScaleLine, kBasisLine},
+     LoadedBasis::Scaled, {{"rotation", 5, kMalformedRotation, true}, {"basis", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", kMalformedRotationLine, "Transform.scale"}},
+    {"RotationFirst_MalformedFirstLineOfTheDroppedForm", {kRotationLine, kScaleLine, kMalformedBasisLine},
+     LoadedBasis::TurnedAndScaled, {{"basis", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.rotation", "Transform.scale"}},
+    {"RotationFirst_MalformedLineOfEachForm", {kMalformedRotationLine, kScaleLine, kMalformedBasisLine},
+     LoadedBasis::Scaled, {{"rotation", 5, kMalformedRotation, true}, {"basis", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", kMalformedRotationLine, "Transform.scale"}},
+
+    {"ScaleFirst_NoMalformedLine", {kScaleLine, kRotationLine, kBasisLine}, LoadedBasis::TurnedAndScaled,
+     {{"basis", 7, kBothBasisFormsMessage, false}}, {"Transform.position", "Transform.rotation", "Transform.scale"}},
+    {"ScaleFirst_MalformedFirstLineOfTheKeptForm", {kMalformedScaleLine, kRotationLine, kBasisLine},
+     LoadedBasis::Turned, {{"scale", 5, kMalformedScale, true}, {"basis", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.rotation", kMalformedScaleLine}},
+    {"ScaleFirst_MalformedFirstLineOfTheDroppedForm", {kScaleLine, kRotationLine, kMalformedBasisLine},
+     LoadedBasis::TurnedAndScaled, {{"basis", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.rotation", "Transform.scale"}},
+    {"ScaleFirst_MalformedLineOfEachForm", {kMalformedScaleLine, kRotationLine, kMalformedBasisLine},
+     LoadedBasis::Turned, {{"scale", 5, kMalformedScale, true}, {"basis", 7, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.rotation", kMalformedScaleLine}},
+
+    {"Interleaved_NoMalformedLine", {kRotationLine, kBasisLine, kScaleLine}, LoadedBasis::TurnedAndScaled,
+     {{"basis", 6, kBothBasisFormsMessage, false}}, {"Transform.position", "Transform.rotation", "Transform.scale"}},
+    {"Interleaved_MalformedFirstLineOfTheKeptForm", {kMalformedRotationLine, kBasisLine, kScaleLine},
+     LoadedBasis::Scaled, {{"rotation", 5, kMalformedRotation, true}, {"basis", 6, kBothBasisFormsMessage, false}},
+     {"Transform.position", kMalformedRotationLine, "Transform.scale"}},
+    {"Interleaved_MalformedFirstLineOfTheDroppedForm", {kRotationLine, kMalformedBasisLine, kScaleLine},
+     LoadedBasis::TurnedAndScaled, {{"basis", 6, kBothBasisFormsMessage, false}},
+     {"Transform.position", "Transform.rotation", "Transform.scale"}},
+    {"Interleaved_MalformedLineOfEachForm", {kMalformedRotationLine, kMalformedBasisLine, kScaleLine},
+     LoadedBasis::Scaled, {{"rotation", 5, kMalformedRotation, true}, {"basis", 6, kBothBasisFormsMessage, false}},
+     {"Transform.position", kMalformedRotationLine, "Transform.scale"}},
+};
+
+class SceneIOTransformBlock : public testing::TestWithParam<TransformBlockCell>
+{
+};
+} // namespace
+
+// The keys of a Transform block decide its form, whatever any value is: the first rotation, scale or basis key keeps
+// its form, and each line of the other form is refused with the fix. The lines of the kept form apply as in a block
+// with one form. A save writes the form of the loaded basis, with the text of each refused line whose field it writes.
+TEST_P(SceneIOTransformBlock, Load_TheFirstFormKeyDecidesTheForm)
+{
+    const TransformBlockCell& cell = GetParam();
+    std::string src = "[scene name=\"TransformBlock\" version=1]\n\n[entity id=\"block\"]\n"
+                      "Transform.position = (1, 2, 3)\n";
+    for (const char* line : cell.FormLines)
+        src.append(line).append(1, '\n');
+    const auto scenePath = MakeTempPath((std::string("transform-block-") + cell.Name + ".scene").c_str());
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, src);
+    ASSERT_EQ(report.skips.size(), cell.Rows.size());
+    for (std::size_t index = 0; index < cell.Rows.size(); ++index)
+    {
+        const BlockRow& expected = cell.Rows[index];
+        const Scene::SceneDegradation::Skip& row = report.skips[index];
+        EXPECT_EQ(row.entityId, "block");
+        EXPECT_EQ(row.component, "Transform");
+        EXPECT_EQ(row.field, expected.Field);
+        EXPECT_EQ(row.file, scenePath);
+        EXPECT_EQ(row.line, expected.Line) << expected.Field;
+        EXPECT_EQ(row.message, expected.Message) << expected.Field;
+        EXPECT_EQ(row.preserved, expected.Preserved) << expected.Field;
+    }
+
+    const auto* loaded = world.GetComponent<Components::Transform>(FindByTag(world, "block"));
+    ASSERT_NE(loaded, nullptr);
+    const Mathematics::WorldPosition position{1.0, 2.0, 3.0};
+    EXPECT_EQ(0, std::memcmp(&loaded->Position, &position, sizeof(position)));
+    const Mathematics::Matrix3x3 basis = ExpectedBasis(cell.Basis);
+    for (int element = 0; element < 9; ++element)
+        EXPECT_EQ(loaded->Basis.Data()[element], basis.Data()[element]) << "basis element " << element;
+
+    const auto savedPath = MakeTempPath((std::string("transform-block-") + cell.Name + "-saved.scene").c_str());
+    ASSERT_TRUE(Scene::WriteSceneFile(world, savedPath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(savedPath, saved));
+    const std::vector<std::string> savedLines = TransformLinesOf(EntitySection(saved, "block"));
+    ASSERT_EQ(savedLines.size(), cell.SavedLines.size()) << saved;
+    for (std::size_t index = 0; index < savedLines.size(); ++index)
+    {
+        const std::string_view expected = cell.SavedLines[index];
+        const std::string_view line = savedLines[index];
+        const bool keyAlone = expected.find(" = ") == std::string_view::npos;
+        EXPECT_EQ(keyAlone ? line.substr(0, line.find(" = ")) : line, expected) << saved;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(BasisForms, SceneIOTransformBlock, testing::ValuesIn(kTransformBlockCells),
+                         TransformBlockCellName);
+
+// A basis line that is a rotation times a scale is refused with the fix, as is a basis line that does not hold nine
+// numbers or that holds a value that is not finite.
+TEST(SceneIO, Load_ABasisLineThatIsARotationTimesAScaleOrNotNineFiniteNumbersIsRefused)
+{
+    const auto scenePath = MakeTempPath("basis-without-shear.scene");
+    const std::string src =
+        "[scene name=\"BasisLines\" version=1]\n"
+        "\n"
+        "[entity id=\"plain\"]\n"
+        "Transform.basis = (0, 2, 0, -3, 0, 0, 0, 0, 1)\n"
+        "\n"
+        "[entity id=\"short\"]\n"
+        "Transform.basis = (1, 0, 0, 0, 1, 0, 0, 0)\n"
+        "\n"
+        "[entity id=\"unbounded\"]\n"
+        "Transform.basis = (1, 0, 0, 0.5, 1, 0, 0, 0, inf)\n";
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, src);
+    EXPECT_EQ(report.skips.size(), 3u);
+    ExpectTransformRow(report, scenePath, "plain", "basis", 4,
+                       "Transform.basis holds a rotation times a scale: write Transform.rotation and Transform.scale in "
+                       "its place");
+    ExpectTransformRow(report, scenePath, "short", "basis", 7,
+                       "Transform.basis must be nine numbers, column by column: (x0, y0, z0, x1, y1, z1, x2, y2, z2)");
+    ExpectTransformRow(report, scenePath, "unbounded", "basis", 10,
+                       "Transform.basis must be nine finite numbers, column by column: (x0, y0, z0, x1, y1, z1, x2, y2, "
+                       "z2)");
 }
 
 namespace
@@ -1511,6 +2388,63 @@ TEST(SceneIO, ReflectionSchema_SplinePlacementElementKeys)
     ASSERT_TRUE(schema.ApplyProperty(
         w, e, loadCtx, "meshguid",
         "[guid=\"000000aa-0000-0000-0000-000000000003\"]", &err)) << err;
+}
+
+// A key names a reflected field in any case of its ASCII letters: a field, an element of an array field, the
+// reflected name of a renamed field, one channel of a split color, and a sub-field of a struct-array element.
+// A byte over 127 matches no letter: "l\xC1teraloffset" names no field, and the field keeps its value.
+TEST(SceneIO, ReflectionSchema_AKeyMatchesItsFieldInAnyAsciiLetterCase)
+{
+    Scene::SceneReadContext loadCtx{};
+    std::string err;
+    {
+        const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("SplinePlacement");
+        ASSERT_NE(typeId, 0u);
+        const Scene::ReflectionSceneSchema schema(typeId, "SplinePlacement");
+        ECS::World w;
+        const ECS::EntityHandle e = w.CreateEntity();
+
+        ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "lateraloffset", "1.5", &err)) << err;
+        EXPECT_EQ(w.GetComponent<Components::SplinePlacement>(e)->LateralOffset, 1.5f);
+        ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "LATERALOFFSET", "2.5", &err)) << err;
+        EXPECT_EQ(w.GetComponent<Components::SplinePlacement>(e)->LateralOffset, 2.5f);
+        ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "l\xC1teraloffset", "9", &err)) << err;
+        EXPECT_EQ(w.GetComponent<Components::SplinePlacement>(e)->LateralOffset, 2.5f);
+
+        ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "STRAIGHTPOOL2",
+                                         "[guid=\"000000aa-0000-0000-0000-000000000004\"]", &err))
+            << err;
+        EXPECT_FALSE(w.GetComponent<Components::SplinePlacement>(e)->StraightPool[2].IsNull());
+    }
+    {
+        // LongitudinalIntensity saves as "longitudinal" and still reads by its reflected name.
+        const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("ChromaticAberrationEffect");
+        ASSERT_NE(typeId, 0u);
+        const Scene::ReflectionSceneSchema schema(typeId, "ChromaticAberrationEffect");
+        ECS::World w;
+        const ECS::EntityHandle e = w.CreateEntity();
+        ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "LONGITUDINALINTENSITY", "2.5", &err)) << err;
+        EXPECT_EQ(w.GetComponent<Components::ChromaticAberrationEffect>(e)->LongitudinalIntensity, 2.5f);
+    }
+    {
+        // Color is split into one line for each channel: "colorR", "colorG", "colorB".
+        const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("ColorFilterEffect");
+        ASSERT_NE(typeId, 0u);
+        const Scene::ReflectionSceneSchema schema(typeId, "ColorFilterEffect");
+        ECS::World w;
+        const ECS::EntityHandle e = w.CreateEntity();
+        ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "COLORG", "0.25", &err)) << err;
+        EXPECT_EQ(w.GetComponent<Components::ColorFilterEffect>(e)->Color[1], 0.25f);
+    }
+    {
+        const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("SceneWind");
+        ASSERT_NE(typeId, 0u);
+        const Scene::ReflectionSceneSchema schema(typeId, "SceneWind");
+        ECS::World w;
+        const ECS::EntityHandle e = w.CreateEntity();
+        ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "LAYERS1.SPEED", "17", &err)) << err;
+        EXPECT_EQ(w.GetComponent<Components::SceneWind>(e)->Layers[1].Speed, 17.0f);
+    }
 }
 
 // SplineFence carries its parts list, the span-override table AND the enum fields
@@ -2007,6 +2941,38 @@ TEST(SceneIO, SaveThenLoad_AnUnregisteredBareNameIsKept)
     EXPECT_NE(text.find("\nNoModuleRegistersThisTag\n"), std::string::npos) << text;
 }
 
+// A registered type that the ECS cannot hold (an element struct, which lives only in its owner's
+// table) is not on the entity after the load, and the load report says the component was not created.
+TEST(SceneIO, Load_AComponentThatCannotBeAddedIsReportedAsNotCreated)
+{
+    const auto scenePath = MakeTempPath("component_not_created.scene");
+    const std::string src = "[scene name=\"ComponentNotCreated\" version=1]\n"
+                            "\n"
+                            "[entity id=\"bare\"]\n"
+                            "SplinePavingMember\n"
+                            "\n"
+                            "[entity id=\"keyed\"]\n"
+                            "SplinePavingMember.Mode = 1\n";
+
+    ECS::World w;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(w, scenePath, src);
+    const ECS::ComponentTypeId member = ECS::ComponentFieldRegistry::FindByName("SplinePavingMember");
+    ASSERT_NE(member, 0u);
+    ASSERT_EQ(report.skips.size(), 2u);
+    for (const char* entityId : {"bare", "keyed"})
+    {
+        const ECS::EntityHandle entity = FindByTag(w, entityId);
+        ASSERT_TRUE(entity.IsValid()) << entityId;
+        EXPECT_FALSE(w.HasComponent(entity, member)) << entityId;
+        const auto skip = std::find_if(report.skips.begin(), report.skips.end(),
+                                       [entityId](const Scene::SceneDegradation::Skip& s)
+                                       { return s.entityId == entityId; });
+        ASSERT_NE(skip, report.skips.end()) << entityId << " is not in the load report";
+        EXPECT_EQ(skip->component, "SplinePavingMember") << entityId;
+        EXPECT_NE(skip->message.find("cannot create component"), std::string::npos) << skip->message;
+    }
+}
+
 // Duplicating a tagged entity keeps the tag, so a cloned proxy stays runtime-only (and
 // stays out of saves). CloneEntity is the primitive under editor duplicate/undo.
 TEST(SceneIO, CloneEntity_KeepsRuntimeOnlyTag)
@@ -2018,7 +2984,7 @@ TEST(SceneIO, CloneEntity_KeepsRuntimeOnlyTag)
 
     const ECS::EntityHandle clone = world.CloneEntity(src);
     ASSERT_TRUE(clone.IsValid());
-    EXPECT_NE(clone.id, src.id);
+    EXPECT_NE(clone, src);
     EXPECT_TRUE(world.HasComponent<Components::RuntimeOnlyEntity>(clone));
 }
 
@@ -2104,6 +3070,24 @@ TEST(SceneIO, SaveThenLoad_RuntimeOnlyChildrenOfSavedParentExcluded)
     EXPECT_FALSE(FindByTag(w2, "piece_1").IsValid());
     EXPECT_FALSE(FindByTag(w2, "piece_2").IsValid());
     EXPECT_EQ(CountRuntimeOnlyEntities(w2), 0);
+}
+
+// A saved child under a generated parent stops the save. The error names an unnamed parent by its text index:version.
+TEST(SceneIO, Save_ChildOfUnnamedGeneratedParentNamesTheParentByIndexAndVersion)
+{
+    const auto scenePath = MakeTempPath("child_of_unnamed_generated.scene");
+
+    ECS::World world;
+    const ECS::EntityHandle parent = world.CreateEntity();
+    world.AddComponentImmediate(parent, Components::RuntimeOnlyEntity{});
+    const ECS::EntityHandle child = world.CreateEntity();
+    world.AddComponentImmediate(child, MakeSceneTag("lamp"));
+    world.AddComponentImmediate(child, Components::Parent{parent});
+
+    const Scene::SceneIOResult result = Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{});
+    ASSERT_FALSE(result);
+    EXPECT_NE(result.Error->message.find("generated entity 'entity " + parent.ToString() + "'"), std::string::npos)
+        << result.Error->message;
 }
 
 // The exclusion is built unconditionally, so it must be APPLIED unconditionally. The
@@ -2218,6 +3202,35 @@ TEST(SceneIO, Save_AuthoredSiblingOrderIsIndependentOfGeneratedPieceCount)
     const std::string orderMany = SavedHierarchyOrderLine(many, "authored_child");
     ASSERT_FALSE(orderFew.empty()) << few;
     EXPECT_EQ(orderFew, orderMany) << "few:\n" << few << "\nmany:\n" << many;
+}
+
+// Siblings with no HierarchyOrder keep the order of their handles, which is creation order in a new world.
+// The tags sort by name in the reverse of creation order, so an order by tag name fails here.
+TEST(SceneIO, Save_SiblingsWithNoHierarchyOrderAreWrittenInCreationOrder)
+{
+    const auto scenePath = MakeTempPath("sibling_creation_order.scene");
+
+    ECS::World w;
+    const ECS::EntityHandle parent = w.CreateEntity();
+    w.AddComponentImmediate(parent, MakeSceneTag("parent"));
+    w.AddComponentImmediate(parent, Components::Transform{});
+    for (const char* tag : {"child_c", "child_b", "child_a"})
+    {
+        const ECS::EntityHandle child = w.CreateEntity();
+        w.AddComponentImmediate(child, MakeSceneTag(tag));
+        w.AddComponentImmediate(child, Components::Parent{parent});
+        w.AddComponentImmediate(child, Components::Transform{});
+    }
+    ASSERT_TRUE(Scene::WriteSceneFile(w, scenePath, Scene::SceneWriteOptions{}));
+
+    std::string text;
+    ASSERT_TRUE(ReadFile(scenePath, text));
+    const size_t first = text.find("[entity id=\"child_c\"");
+    const size_t second = text.find("[entity id=\"child_b\"");
+    const size_t third = text.find("[entity id=\"child_a\"");
+    ASSERT_NE(third, std::string::npos) << text;
+    EXPECT_LT(first, second) << text;
+    EXPECT_LT(second, third) << text;
 }
 
 // Duplicating an entity copies its SceneEntityTag, so two live entities can share the same scene id.
@@ -3211,57 +4224,37 @@ TEST(SceneIO, SkyEnvironmentFallingStarIntervalRoundTripsClampedAndAnUnknownKeyI
     }
 }
 
-// The night tint is authored as a strength and a color: the color is what a picker shows (each channel
-// 0 to 1) and only its hue is used. Both round-trip by name.
-TEST(SceneIO, PostProcessVolumeNightTintIsAStrengthAndAColor)
+// Scene lines with keys that the volume does not have (nightTintStrength, nightTintColor) take the loader's
+// unknown-property skip; the rest of the volume applies, and a save writes neither line.
+TEST(SceneIO, PostProcessVolumeNightTintLinesAreUnknownFields)
 {
     const auto scenePath = MakeTempPath("volume_night_tint.scene");
     ASSERT_TRUE(WriteFile(scenePath,
                           "[scene name=\"NightTint\" version=1]\n\n"
                           "[entity id=\"ppv\"]\n"
-                          "PostProcessVolume.nightTintStrength = 0.75\n"
-                          "PostProcessVolume.nightTintColor = (0.25, 0.5, 1)\n"));
-    ECS::World world;
-    Scene::SceneReadOptions opts{};
-    const Scene::SceneInstantiateResult loadResult = Scene::ReadSceneInto(world, scenePath, opts);
-    ASSERT_TRUE(loadResult);
-    const Scene::SceneDegradation& degradation = loadResult.Degradation;
-    EXPECT_TRUE(degradation.skips.empty()) << degradation.skips.size() << " skip(s)";
-
-    const auto resavedPath = MakeTempPath("volume_night_tint_resaved.scene");
-    ASSERT_TRUE(Scene::WriteSceneFile(world, resavedPath, Scene::SceneWriteOptions{}));
-    std::string saved;
-    ASSERT_TRUE(ReadFile(resavedPath, saved));
-    EXPECT_NE(saved.find("PostProcessVolume.nightTintStrength = 0.75\n"), std::string::npos) << saved;
-    EXPECT_NE(saved.find("PostProcessVolume.nightTintColor = (0.25, 0.5, 1)\n"), std::string::npos) << saved;
-}
-
-// A night tint color outside 0 to 1 is not a color a picker can show (a hue written at luminance 1, for
-// example): it keeps the default and records one skip whose message states the fix.
-TEST(SceneIO, PostProcessVolumeNightTintColorOutsideZeroToOneIsRefusedWithTheFix)
-{
-    const auto scenePath = MakeTempPath("volume_night_tint_out_of_range.scene");
-    ASSERT_TRUE(WriteFile(scenePath,
-                          "[scene name=\"NightTintRange\" version=1]\n\n"
-                          "[entity id=\"ppv\"]\n"
                           "PostProcessVolume.priority = 3\n"
-                          "PostProcessVolume.nightTintColor = (0.547, 0.879, 3.532)\n"));
+                          "PostProcessVolume.nightTintStrength = 0.5\n"
+                          "PostProcessVolume.nightTintColor = (0.25, 0.5, 1)\n"));
     ECS::World world;
     Scene::SceneReadOptions opts{};
     const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, opts);
     ASSERT_TRUE(readResult);
     const Scene::SceneDegradation& degradation = readResult.Degradation;
 
-    ASSERT_EQ(degradation.skips.size(), 1u);
-    EXPECT_EQ(degradation.skips[0].field, "nightTintColor");
-    EXPECT_EQ(degradation.skips[0].message,
-              "PostProcessVolume.nightTintColor is a color: each channel is 0 to 1, and only its hue is used. "
-              "Fix: divide every channel by the largest one.");
-    const auto resavedPath = MakeTempPath("volume_night_tint_out_of_range_resaved.scene");
+    ASSERT_EQ(degradation.skips.size(), 2u);
+    EXPECT_EQ(degradation.skips[0].component, "PostProcessVolume");
+    EXPECT_EQ(degradation.skips[0].field, "nightTintStrength");
+    EXPECT_EQ(degradation.skips[1].field, "nightTintColor");
+    const auto* volume = world.GetComponent<Components::PostProcessVolume>(FindByTag(world, "ppv"));
+    ASSERT_NE(volume, nullptr);
+    EXPECT_EQ(volume->Priority, 3);
+
+    const auto resavedPath = MakeTempPath("volume_night_tint_resaved.scene");
     ASSERT_TRUE(Scene::WriteSceneFile(world, resavedPath, Scene::SceneWriteOptions{}));
     std::string saved;
     ASSERT_TRUE(ReadFile(resavedPath, saved));
     EXPECT_NE(saved.find("PostProcessVolume.priority = 3\n"), std::string::npos) << saved;
+    EXPECT_EQ(saved.find("nightTint"), std::string::npos) << saved;
 }
 
 // The numbered `tonemap` property no longer exists: a scene that still carries it takes the
@@ -3330,7 +4323,7 @@ TEST(SceneIO, PostProcessVolumeExposureKeysAreRecordedSkips)
         << "none of these keys authors an exposure adjustment";
 }
 
-// VignetteEffect round-trips every authored field (URP-exact optical falloff parameters).
+// VignetteEffect round-trips every authored field.
 TEST(SceneIO, SaveThenLoad_RoundTripVignetteEffect)
 {
     const auto scenePath = MakeTempPath("vignette.scene");
@@ -3345,9 +4338,9 @@ TEST(SceneIO, SaveThenLoad_RoundTripVignetteEffect)
     vig.Smoothness = 0.2f;
     vig.Rounded = true;
     vig.StackOrder = 3;
-    vig.Color[0] = 0.1f;
-    vig.Color[1] = 0.0f;
-    vig.Color[2] = 0.2f;
+    vig.Color.r = 0.1f;
+    vig.Color.g = 0.0f;
+    vig.Color.b = 0.2f;
     w1.AddComponentImmediate(e, vig);
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
 
@@ -3362,9 +4355,9 @@ TEST(SceneIO, SaveThenLoad_RoundTripVignetteEffect)
     EXPECT_FLOAT_EQ(v2->Smoothness, 0.2f);
     EXPECT_TRUE(v2->Rounded);
     EXPECT_EQ(v2->StackOrder, 3);
-    EXPECT_FLOAT_EQ(v2->Color[0], 0.1f);
-    EXPECT_FLOAT_EQ(v2->Color[1], 0.0f);
-    EXPECT_FLOAT_EQ(v2->Color[2], 0.2f);
+    EXPECT_FLOAT_EQ(v2->Color.r, 0.1f);
+    EXPECT_FLOAT_EQ(v2->Color.g, 0.0f);
+    EXPECT_FLOAT_EQ(v2->Color.b, 0.2f);
 }
 
 TEST(SceneIO, ShadowDistanceFadeAuthoredRangeRoundTrips)
@@ -4281,6 +5274,7 @@ TEST(SceneIO, APrefabUsedManyTimesIsParsedOnce)
         mutable int prefabResolves = 0;
 
         std::filesystem::path GetAssetRoot() const override { return prefab.parent_path(); }
+        std::vector<std::filesystem::path> GetSourceRoots() const override { return {prefab.parent_path()}; }
         std::filesystem::path ResolveAssetPath(const std::filesystem::path& authoredPath) const override
         {
             if (authoredPath == prefab.filename() && ++prefabResolves == 2)
@@ -4385,6 +5379,37 @@ TEST(SceneIO, DuplicateEntityIdNamesBothLinesAndTheFix)
         << err.message;
     EXPECT_NE(err.message.find("Give one of the two entities a different id."), std::string::npos)
         << err.message;
+}
+
+// Entities whose parents form a cycle are refused, and a chain of the same entities without the cycle loads.
+TEST(SceneIO, AParentCycleIsRefused)
+{
+    const auto cyclePath = MakeTempPath("parent_cycle.scene");
+    ASSERT_TRUE(WriteFile(cyclePath,
+                          "[scene name=\"Cycle\" version=1]\n"
+                          "\n"
+                          "[entity id=\"a\" parent=\"c\"]\n"
+                          "\n"
+                          "[entity id=\"b\" parent=\"a\"]\n"
+                          "\n"
+                          "[entity id=\"c\" parent=\"b\"]\n"));
+    ECS::World cycleWorld;
+    const auto refused = Scene::ReadSceneInto(cycleWorld, cyclePath, Scene::SceneReadOptions{});
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.Error->message, "Cycle detected in parent chain");
+
+    const auto chainPath = MakeTempPath("parent_chain.scene");
+    ASSERT_TRUE(WriteFile(chainPath,
+                          "[scene name=\"Chain\" version=1]\n"
+                          "\n"
+                          "[entity id=\"a\"]\n"
+                          "\n"
+                          "[entity id=\"b\" parent=\"a\"]\n"
+                          "\n"
+                          "[entity id=\"c\" parent=\"b\"]\n"));
+    ECS::World chainWorld;
+    const auto loaded = Scene::ReadSceneInto(chainWorld, chainPath, Scene::SceneReadOptions{});
+    EXPECT_TRUE(loaded) << loaded.Error->message;
 }
 
 // The mirror case, and the reason the flag cannot just be "mode == Replace":
@@ -4898,6 +5923,32 @@ TEST(SceneIO, RemovingTheComponentRetiresItsPreservedFields)
         << "the component the override described is gone; a save cannot write it back";
 }
 
+// A preserved row matches the store by its authored names in any letter case, as a discard does.
+// A name of another length is another field.
+TEST(SceneIO, APreservedSkipMatchesTheStoreInAnyLetterCase)
+{
+    const auto scenePath = MakeTempPath("degraded_letter_case.scene");
+    ASSERT_TRUE(WriteFile(scenePath, kSceneWithUnknownEnumValue));
+
+    ECS::World world;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(readResult);
+    ASSERT_EQ(readResult.Degradation.skips.size(), 1u);
+    const Scene::SceneDegradation::Skip& skip = readResult.Degradation.skips[0];
+    ASSERT_EQ(skip.component, "SplineFence");
+    ASSERT_EQ(skip.field, "SpanGrade");
+    ASSERT_TRUE(Scene::SkipIsOutstanding(world, skip));
+
+    Scene::SceneDegradation::Skip otherCase = skip;
+    otherCase.component = "SPLINEfence";
+    otherCase.field = "spanGRADE";
+    EXPECT_TRUE(Scene::SkipIsOutstanding(world, otherCase));
+
+    Scene::SceneDegradation::Skip longerField = skip;
+    longerField.field = "SpanGrades";
+    EXPECT_FALSE(Scene::SkipIsOutstanding(world, longerField));
+}
+
 // The filter's safety property. Only PRESERVED rows can retire — a row whose text was never kept
 // describes text still sitting in the file that this build cannot read, and a save still drops it.
 // Deriving that one from the store would delete every real data-loss warning the census carries.
@@ -5190,7 +6241,7 @@ TEST(SceneIO, LoadLegacyVolumeExposure_RevivesAsExposureAdjustment)
 // enum-semantics drift). CrtEffect and ExposureAdjustmentEffect pass; the
 // other effect schemas keep hand-written overrides because the generic
 // fallback does not reproduce their semantics: split-vector keys
-// (colorR/G/B — the reflection pass skips float[3] fields entirely),
+// (colorR/G/B — the plain reflection pass writes a float[3] as one list),
 // load-time clamps (Deband/AO/ChromaticAberration/DoF/CAS/FastBlur/
 // HeatDistortion/ShadowSettings), enum future-value fallbacks
 // (ShadowSettings mode, FilmSimulation grainMode/gateMask), and legacy key
@@ -5211,10 +6262,7 @@ static std::vector<std::pair<std::string, std::string>> ParseSchemaLines(
         EXPECT_NE(eq, std::string::npos) << line;
         if (line.rfind(prefix, 0) != 0 || eq == std::string::npos)
             continue;
-        std::string key = line.substr(prefix.size(), eq - prefix.size());
-        for (char& ch : key)
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        out.emplace_back(std::move(key), line.substr(eq + 3));
+        out.emplace_back(ToLowerAscii(line.substr(prefix.size(), eq - prefix.size())), line.substr(eq + 3));
     }
     return out;
 }
@@ -5238,7 +6286,7 @@ static void ExpectReflectionSchemaParity(const char* componentName, const TCompo
     ASSERT_NE(registered, nullptr);
     const Scene::ReflectionSceneSchema reflection(typeId, componentName);
 
-    Scene::SceneWriteContext saveCtx{};
+    Scene::SceneWriteContext saveCtx = Scene::SceneWriteContext::WithoutWorld();
     std::vector<std::string> registeredLines;
     registered->Serialize(w1, e1, saveCtx, registeredLines);
     std::vector<std::string> reflectionLines;
@@ -5307,7 +6355,7 @@ TEST(SceneIO, CrtEffectSavesNoStackOrder)
     world.AddComponentImmediate(e, Components::CrtEffect{});
     const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find("CrtEffect");
     ASSERT_NE(schema, nullptr);
-    Scene::SceneWriteContext saveCtx{};
+    Scene::SceneWriteContext saveCtx = Scene::SceneWriteContext::WithoutWorld();
     std::vector<std::string> lines;
     schema->Serialize(world, e, saveCtx, lines);
     ASSERT_FALSE(lines.empty());
@@ -5441,9 +6489,8 @@ TEST(SceneIO, PostProcessSchemaCollapse_HeatDistortionEffectReflectionParity)
         });
 }
 
-// First split-vector migration: Color[3] must serialize as colorR/colorG/colorB
-// scalar lines (the reflection pass previously skipped float[3] fields
-// entirely) and load each element back into place.
+// The reflection schema saves every authored field, Color as one four-float line, and loads each
+// field back into place.
 TEST(SceneIO, PostProcessSchemaCollapse_VignetteEffectReflectionParity)
 {
     Components::VignetteEffect vig{};
@@ -5452,9 +6499,9 @@ TEST(SceneIO, PostProcessSchemaCollapse_VignetteEffectReflectionParity)
     vig.Intensity = 0.45f;
     vig.Smoothness = 0.75f;
     vig.Rounded = true;
-    vig.Color[0] = 0.125f;
-    vig.Color[1] = 0.25f;
-    vig.Color[2] = 0.5f;
+    vig.Color.r = 0.125f;
+    vig.Color.g = 0.25f;
+    vig.Color.b = 0.5f;
     ExpectReflectionSchemaParity("VignetteEffect", vig,
                                  [](const Components::VignetteEffect& a, const Components::VignetteEffect& b)
                                  {
@@ -5463,9 +6510,9 @@ TEST(SceneIO, PostProcessSchemaCollapse_VignetteEffectReflectionParity)
                                      EXPECT_FLOAT_EQ(a.Intensity, b.Intensity);
                                      EXPECT_FLOAT_EQ(a.Smoothness, b.Smoothness);
                                      EXPECT_EQ(a.Rounded, b.Rounded);
-                                     EXPECT_FLOAT_EQ(a.Color[0], b.Color[0]);
-                                     EXPECT_FLOAT_EQ(a.Color[1], b.Color[1]);
-                                     EXPECT_FLOAT_EQ(a.Color[2], b.Color[2]);
+                                     EXPECT_FLOAT_EQ(a.Color.r, b.Color.r);
+                                     EXPECT_FLOAT_EQ(a.Color.g, b.Color.g);
+                                     EXPECT_FLOAT_EQ(a.Color.b, b.Color.b);
                                  });
 }
 
@@ -6175,8 +7222,7 @@ TEST(SceneIO, PostProcessSchemaCollapse_ReflectionAppliesRegisteredLoadClamps)
     }
     {
         // ColorGrade white-balance/hue clamps: hand-edited out-of-range values
-        // land on the descriptor bounds (URP ranges) instead of reaching the
-        // extraction unclamped.
+        // land on the descriptor bounds instead of reaching the extraction unclamped.
         const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("ColorGradeEffect");
         ASSERT_NE(typeId, 0u);
         const Scene::ReflectionSceneSchema reflection(typeId, "ColorGradeEffect");
@@ -6307,8 +7353,8 @@ TEST(SceneIO, PostProcessSchemaCollapse_SceneResaveIsByteIdentical)
     w1.AddComponentImmediate(e, bloom);
     Components::VignetteEffect vig{};
     vig.Intensity = 0.35f;
-    vig.Color[0] = 0.1f;
-    vig.Color[2] = 0.2f;
+    vig.Color.r = 0.1f;
+    vig.Color.b = 0.2f;
     w1.AddComponentImmediate(e, vig);
     Components::DebandEffect deband{};
     deband.ThresholdLsb = 4.0f;
@@ -6378,8 +7424,8 @@ TEST(SceneIO, PostProcessSchemaCollapse_SceneResaveIsByteIdentical)
     EXPECT_FLOAT_EQ(adj2->MinEv, 5.0f);
     const auto* vig2 = w2.GetComponent<Components::VignetteEffect>(e2);
     ASSERT_NE(vig2, nullptr);
-    EXPECT_FLOAT_EQ(vig2->Color[0], 0.1f);
-    EXPECT_FLOAT_EQ(vig2->Color[2], 0.2f);
+    EXPECT_FLOAT_EQ(vig2->Color.r, 0.1f);
+    EXPECT_FLOAT_EQ(vig2->Color.b, 0.2f);
 
     ASSERT_TRUE(Scene::WriteSceneFile(w2, resavePath, Scene::SceneWriteOptions{}));
     std::string secondSave;
@@ -6692,16 +7738,12 @@ TEST(SceneIO, TerrainDebugViewAppliesWithoutSerializing)
     EXPECT_EQ(w.GetComponent<Components::Terrain>(e)->DebugView,
               Components::TerrainDebugView::AtlasSlots);
 
-    const Scene::SceneWriteContext saveCtx{};
+    const Scene::SceneWriteContext saveCtx = Scene::SceneWriteContext::WithoutWorld();
     std::vector<std::string> lines;
     schema->Serialize(w, e, saveCtx, lines);
     ASSERT_FALSE(lines.empty());
-    for (std::string line : lines)
-    {
-        std::transform(line.begin(), line.end(), line.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        EXPECT_EQ(line.find("debugview"), std::string::npos) << line;
-    }
+    for (const std::string& line : lines)
+        EXPECT_EQ(ToLowerAscii(line).find("debugview"), std::string::npos) << line;
 }
 
 // The atmosphere share is a share of the planet radius: above 0 and at most 1. A refused value leaves
@@ -6787,7 +7829,7 @@ std::vector<std::string> SerializeTerrainLines(const Components::Terrain& terrai
     const ECS::EntityHandle e = w.CreateEntity();
     w.AddComponentImmediate(e, terrain);
     std::vector<std::string> lines;
-    schema->Serialize(w, e, Scene::SceneWriteContext{}, lines);
+    schema->Serialize(w, e, Scene::SceneWriteContext::WithoutWorld(), lines);
     return lines;
 }
 
@@ -6803,9 +7845,7 @@ Components::Terrain ApplyTerrainLines(const std::vector<std::string>& lines)
         const size_t equals = line.find(" = ");
         if (line.rfind(prefix, 0) != 0 || equals == std::string::npos)
             continue;
-        std::string property = line.substr(prefix.size(), equals - prefix.size());
-        std::transform(property.begin(), property.end(), property.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        const std::string property = ToLowerAscii(line.substr(prefix.size(), equals - prefix.size()));
         std::string err;
         EXPECT_TRUE(schema->ApplyProperty(w, e, Scene::SceneReadContext{}, property, line.substr(equals + 3), &err))
             << line << ": " << err;
@@ -7529,25 +8569,14 @@ TEST(SceneIO, Load_TerrainLayerAlbedoRejectsMalformedGuid)
 // kMaxTerrainMaterialLayers of them. Scene text is hand-editable and script-writable, so an
 // out-of-range value has to be clamped at the door the way the grass layer index already is —
 // otherwise it reaches the bake, which used to drop the whole modifier and paint nothing at all.
-// All four paint-carrying schemas parse the value independently, so all four are checked.
+// Both paint-carrying schemas parse the value independently, so both are checked.
 TEST(SceneIO, Load_PaintLayerIndexClampsToTheChannelCount)
 {
     const auto scenePath = MakeTempPath("terrain_paint_layer_clamp.scene");
     Scene::EnsureTerrainSceneSchemasRegistered();
 
-    // TerrainPaintLayerModifier and TerrainSplineModifier are legacy shapes: the schema migrates
-    // them into a TerrainPaintLayerEffect and removes itself during the load, so the clamp has to
-    // hold on the MIGRATED value, which is what the bake actually reads. TerrainPaintZone and
-    // TerrainPaintLayerEffect survive the load as themselves.
     const std::string src =
         "[scene name=\"PaintClamp\" version=1]\n"
-        "\n"
-        "[entity id=\"paintmod\"]\n"
-        "TerrainPaintLayerModifier.layerIndex = 99\n"
-        "\n"
-        "[entity id=\"splinemod\"]\n"
-        "TerrainSplineModifier.paintLayer = true\n"
-        "TerrainSplineModifier.paintLayerIndex = 7\n"
         "\n"
         "[entity id=\"paintzone\"]\n"
         "TerrainPaintZone.layerIndex = 250\n"
@@ -7562,16 +8591,6 @@ TEST(SceneIO, Load_PaintLayerIndexClampsToTheChannelCount)
         << readResult.Error->message;
 
     const uint32 lastChannel = Terrain::kMaxTerrainMaterialLayers - 1u;
-
-    const auto* pm =
-        w.GetComponent<Components::TerrainPaintLayerEffect>(FindByTag(w, "paintmod"));
-    ASSERT_NE(pm, nullptr) << "the legacy paint modifier must migrate into a paint effect";
-    EXPECT_EQ(pm->LayerIndex, lastChannel);
-
-    const auto* sm =
-        w.GetComponent<Components::TerrainPaintLayerEffect>(FindByTag(w, "splinemod"));
-    ASSERT_NE(sm, nullptr) << "a painting spline modifier must migrate into a paint effect";
-    EXPECT_EQ(sm->LayerIndex, lastChannel);
 
     const auto* pz = w.GetComponent<Components::TerrainPaintZone>(FindByTag(w, "paintzone"));
     ASSERT_NE(pz, nullptr);
@@ -7593,8 +8612,8 @@ TEST(SceneIO, Load_PaintLayerIndexLeavesInRangeValuesAlone)
     const std::string src =
         "[scene name=\"PaintInRange\" version=1]\n"
         "\n"
-        "[entity id=\"paintmod\"]\n"
-        "TerrainPaintLayerModifier.layerIndex = 0\n"
+        "[entity id=\"painteffect\"]\n"
+        "TerrainPaintLayerEffect.layerIndex = 0\n"
         "\n"
         "[entity id=\"paintzone\"]\n"
         "TerrainPaintZone.layerIndex = 2\n";
@@ -7605,10 +8624,10 @@ TEST(SceneIO, Load_PaintLayerIndexLeavesInRangeValuesAlone)
     ASSERT_TRUE(readResult)
         << readResult.Error->message;
 
-    const auto* pm =
-        w.GetComponent<Components::TerrainPaintLayerEffect>(FindByTag(w, "paintmod"));
-    ASSERT_NE(pm, nullptr);
-    EXPECT_EQ(pm->LayerIndex, 0u);
+    const auto* pe =
+        w.GetComponent<Components::TerrainPaintLayerEffect>(FindByTag(w, "painteffect"));
+    ASSERT_NE(pe, nullptr);
+    EXPECT_EQ(pe->LayerIndex, 0u);
 
     const auto* pz = w.GetComponent<Components::TerrainPaintZone>(FindByTag(w, "paintzone"));
     ASSERT_NE(pz, nullptr);
@@ -8796,7 +9815,7 @@ TEST(SceneIO, PrefabInstance_InstantiatesWithPrefixAndOverrides)
 
     auto* p = world.GetComponent<Components::Parent>(instChild);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(p->Entity.id, inst.id);
+    EXPECT_EQ(p->Entity, inst);
 }
 
 TEST(SceneIO, Save_PreservesPrefabInstanceAndRemovalDirectives)
@@ -9027,7 +10046,7 @@ TEST(SceneIO, PrefabInstanceOverridesOfEveryKindRoundTrip)
     EXPECT_FALSE(FindByTag(reloaded, "crate2.lid.handle").IsValid()) << saved;
     const auto* ropeParent = reloaded.GetComponent<Components::Parent>(FindByTag(reloaded, "rope"));
     ASSERT_NE(ropeParent, nullptr) << saved;
-    EXPECT_EQ(ropeParent->Entity.id, lid.id);
+    EXPECT_EQ(ropeParent->Entity, lid);
 }
 
 // A component with no fields added to an instance saves as its "+" line alone and survives a load.
@@ -9266,7 +10285,7 @@ TEST(SceneIO, NestedPrefabInstanceTwoDeepRoundTrips)
     EXPECT_EQ(EntityName(reloaded, FindByTag(reloaded, "cart2.wheel_l.hub")), "Edited hub") << saved;
     const auto* hubParent = reloaded.GetComponent<Components::Parent>(FindByTag(reloaded, "cart2.wheel_l.hub"));
     ASSERT_NE(hubParent, nullptr);
-    EXPECT_EQ(hubParent->Entity.id, FindByTag(reloaded, "cart2.wheel_l").id);
+    EXPECT_EQ(hubParent->Entity, FindByTag(reloaded, "cart2.wheel_l"));
 }
 
 // A variant is a prefab whose root is an instance of another prefab: its lines override the base,
@@ -9368,7 +10387,7 @@ TEST(SceneIO, TwoInstancesOfOnePrefabGiveDistinctTags)
     const ECS::EntityHandle b = FindByTag(world, "b.lid.handle");
     ASSERT_TRUE(a.IsValid());
     ASSERT_TRUE(b.IsValid());
-    EXPECT_NE(a.id, b.id);
+    EXPECT_NE(a, b);
 }
 
 // A component no module registers, authored inside a prefab, is kept on every placed instance with
@@ -9497,7 +10516,7 @@ TEST(SceneIO, EntityDraggedIntoAnotherInstanceSavesAsAnAddedEntity)
     EXPECT_TRUE(FindByTag(reloaded, "b.hinge").IsValid()) << saved;
     const auto* parent = reloaded.GetComponent<Components::Parent>(FindByTag(reloaded, "hinge"));
     ASSERT_NE(parent, nullptr) << saved;
-    EXPECT_EQ(parent->Entity.id, FindByTag(reloaded, "b").id);
+    EXPECT_EQ(parent->Entity, FindByTag(reloaded, "b"));
 }
 
 // Two paths whose hashed scene identities are equal are refused, naming both. The two ids below
@@ -9839,6 +10858,37 @@ TEST(SceneIO, Save_PreservesEmbedBlocksOnOverwrite)
     ASSERT_TRUE(ReadFile(scenePath, saved));
     EXPECT_NE(saved.find("[embed id=\"mat\" type=\"Material\"]"), std::string::npos);
     EXPECT_NE(saved.find("albedo = (1, 0, 0)"), std::string::npos);
+}
+
+// A save over a file with an [include] section keeps the include line and the comment above it.
+TEST(SceneIO, Save_PreservesIncludeAndItsCommentOnOverwrite)
+{
+    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
+    const auto includePath = (dir / "include_preserve_common.scene").lexically_normal();
+    const auto scenePath = (dir / "include_preserve.scene").lexically_normal();
+    ASSERT_TRUE(WriteFile(includePath, "[scene name=\"Common\" version=1]\n"));
+
+    const std::string scene =
+        "[scene name=\"Main\" version=1]\n"
+        "\n"
+        "; Comment before include\n"
+        "[include path=\"include_preserve_common.scene\"]\n"
+        "\n"
+        "[entity id=\"e\"]\n"
+        "Name.value = \"E\"\n";
+    ASSERT_TRUE(WriteFile(scenePath, scene));
+
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}));
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+
+    std::string saved;
+    ASSERT_TRUE(ReadFile(scenePath, saved));
+    const size_t comment = saved.find("; Comment before include");
+    const size_t include = saved.find("[include path=\"include_preserve_common.scene\"]");
+    ASSERT_NE(include, std::string::npos) << saved;
+    ASSERT_NE(comment, std::string::npos) << saved;
+    EXPECT_LT(comment, include);
 }
 
 // One blank line separates two sections, and a second save of an unchanged scene writes the same bytes.
@@ -10184,7 +11234,7 @@ TEST(SceneIO, EmbedConsumer_ResolvesMaterialEmbedToAssetReference)
         int calls = 0;
         std::unordered_map<GUID, int> callsByGuid;
 
-        bool Materialize(const std::filesystem::path& /*owningSceneFile*/,
+        bool Materialize(const Scene::SceneReadContext& /*ctx*/,
                          const GUID& embedGuid,
                          std::string_view /*embedId*/,
                          AssetType assetType,
@@ -10238,7 +11288,7 @@ TEST(SceneIO, EmbedMaterialization_CachesPerEmbedGuid)
     struct TestEmbedMaterializer final : Scene::ISceneEmbedMaterializer
     {
         int calls = 0;
-        bool Materialize(const std::filesystem::path& /*owningSceneFile*/,
+        bool Materialize(const Scene::SceneReadContext& /*ctx*/,
                          const GUID& embedGuid,
                          std::string_view /*embedId*/,
                          AssetType assetType,
@@ -10275,6 +11325,58 @@ TEST(SceneIO, EmbedMaterialization_CachesPerEmbedGuid)
     EXPECT_EQ(mat.calls, 1);
 }
 
+// A materializer that resolves the embed under construction through the load context is refused there,
+// so no embed reaches itself through its own lines.
+TEST(SceneIO, EmbedMaterialization_RefusesAnEmbedThatNamesItselfWhileItIsBuilt)
+{
+    const auto scenePath = MakeTempPath("embed_material_names_itself.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"EmbedSelf\" version=1]\n\n"
+                                     "[embed id=\"mat\" type=\"Material\"]\nalbedo = (1, 0, 0)\n\n"
+                                     "[entity id=\"e\"]\nMatUser.material = #mat\n"));
+
+    // Resolves its own embed once more from inside Materialize; the depth bound stops the test, not the engine.
+    constexpr int kDepthBound = 2;
+    struct SelfNamingMaterializer final : Scene::ISceneEmbedMaterializer
+    {
+        int depth = 0;
+        int deepest = 0;
+        std::string innerError;
+        bool Materialize(const Scene::SceneReadContext& ctx,
+                         const GUID& embedGuid,
+                         std::string_view embedId,
+                         AssetType assetType,
+                         std::string_view /*embedTypeName*/,
+                         const std::unordered_map<std::string, std::string>& /*properties*/,
+                         AssetReference& outRef,
+                         std::string* outError) override
+        {
+            deepest = std::max(deepest, ++depth);
+            const bool resolved = depth <= kDepthBound && ResolveItself(ctx, embedId, outError);
+            --depth;
+            if (resolved)
+                outRef = AssetReference(embedGuid, assetType, "<test-embed>");
+            return resolved;
+        }
+        bool ResolveItself(const Scene::SceneReadContext& ctx, std::string_view embedId, std::string* outError)
+        {
+            AssetReference inner;
+            if (Scene::TryResolveResourceIdToAssetReference(ctx, embedId, inner, &innerError))
+                return true;
+            *outError = innerError;
+            return false;
+        }
+    } mat;
+
+    ECS::World world;
+    Scene::SceneInstantiateOptions opts{};
+    opts.ClearWorldFirst = true;
+    opts.EmbedMaterializer = &mat;
+    (void)Scene::ReadSceneInto(world, scenePath, {}, opts);
+
+    EXPECT_EQ(mat.deepest, 1);
+    EXPECT_NE(mat.innerError.find("names itself"), std::string::npos) << mat.innerError;
+}
+
 TEST(SceneIO, EmbedConsumer_DegradesOnUnsupportedEmbedAssetType)
 {
     const auto scenePath = MakeTempPath("embed_unknown_ref.scene");
@@ -10299,6 +11401,357 @@ TEST(SceneIO, EmbedConsumer_DegradesOnUnsupportedEmbedAssetType)
     EXPECT_EQ(degradation.skips[0].line, 7);
     EXPECT_NE(degradation.skips[0].message.find("unsupported asset type"), std::string::npos)
         << degradation.skips[0].message;
+}
+
+// A scene whose only entity renders with the material embed "mat", whose body is `embedBody`.
+static std::string MakeMaterialEmbedScene(const std::string& embedBody)
+{
+    return "[scene name=\"EmbeddedMaterial\" version=1]\n"
+           "\n"
+           "[embed id=\"mat\" type=\"Material\"]\n" +
+           embedBody +
+           "\n"
+           "[entity id=\"e\"]\n"
+           "MeshRenderer.material = #mat\n";
+}
+
+// A load through the engine's embed materializer: the material that the entity renders with (null
+// when it has none) and the lines that did not apply.
+struct EmbeddedMaterialLoad
+{
+    SharedPtr<MaterialAsset> Material;
+    Scene::SceneDegradation Degradation;
+};
+
+static EmbeddedMaterialLoad LoadWithEngineEmbedMaterializer(const std::filesystem::path& scenePath, AssetManager& assets)
+{
+    Scene::SceneEngineEmbedMaterializer materializer(assets);
+    ECS::World world;
+    Scene::SceneInstantiateOptions options;
+    options.ClearWorldFirst = true;
+    options.EmbedMaterializer = &materializer;
+    Scene::SceneInstantiateResult result = Scene::ReadSceneInto(world, scenePath, {}, options);
+    EXPECT_TRUE(result);
+
+    EmbeddedMaterialLoad load;
+    load.Degradation = std::move(result.Degradation);
+    const ECS::EntityHandle entity = FindByTag(world, "e");
+    const auto* renderer = entity.IsValid() ? world.GetComponent<Components::MeshRenderer>(entity) : nullptr;
+    if (renderer && !renderer->materialAssetGuid.IsNull())
+        load.Material = std::dynamic_pointer_cast<MaterialAsset>(assets.GetAsset(renderer->materialAssetGuid.ToGuid()));
+    return load;
+}
+
+static std::string FirstSkipMessage(const EmbeddedMaterialLoad& load)
+{
+    return load.Degradation.skips.empty() ? std::string() : load.Degradation.skips[0].message;
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_LoadsMaterialEmbedWithItsColor)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_color.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("baseColor = (1, 0, 0, 1)\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    ASSERT_NE(load.Material, nullptr) << FirstSkipMessage(load);
+    EXPECT_TRUE(load.Degradation.skips.empty()) << FirstSkipMessage(load);
+    EXPECT_TRUE(load.Material->IsLoaded());
+    const MaterialDocument& document = load.Material->GetDocument();
+    EXPECT_EQ(document.materialName, "mat");
+    ASSERT_TRUE(document.properties.contains("baseColor"));
+    EXPECT_EQ(document.properties.at("baseColor"), MaterialValue(std::vector<float>{1.0f, 0.0f, 0.0f, 1.0f}));
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_LoadsBooleanProperty)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_bool.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("enableClearCoat = true\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    ASSERT_NE(load.Material, nullptr) << FirstSkipMessage(load);
+    const MaterialDocument& document = load.Material->GetDocument();
+    ASSERT_TRUE(document.properties.contains("enableClearCoat"));
+    EXPECT_EQ(document.properties.at("enableClearCoat"), MaterialValue(true));
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_LoadsNumberProperty)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_number.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("roughness = 0.25\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    ASSERT_NE(load.Material, nullptr) << FirstSkipMessage(load);
+    const MaterialDocument& document = load.Material->GetDocument();
+    ASSERT_TRUE(document.properties.contains("roughness"));
+    EXPECT_EQ(document.properties.at("roughness"), MaterialValue(0.25f));
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_LoadsTextureSlot)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_texture.scene");
+    const std::string textureGuid = "0123456f-89ab-cdef-0123-456789abcdef";
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("texture.albedoMap = [path=\"Textures/albedo.png\" guid=\"" +
+                                                            textureGuid + "\"]\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    ASSERT_NE(load.Material, nullptr) << FirstSkipMessage(load);
+    const MaterialDocument& document = load.Material->GetDocument();
+    ASSERT_TRUE(document.textures.contains("albedoMap"));
+    EXPECT_EQ(document.textures.at("albedoMap"), textureGuid);
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_RefusedEmbedNamesTheSceneAndTheEmbed)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_refused.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("roughness = \"rough\"\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    EXPECT_EQ(load.Material, nullptr);
+    ASSERT_EQ(load.Degradation.skips.size(), 1u);
+    const std::string& message = load.Degradation.skips[0].message;
+    EXPECT_NE(message.find("embed_material_engine_refused.scene"), std::string::npos) << message;
+    EXPECT_NE(message.find("'mat'"), std::string::npos) << message;
+    EXPECT_NE(message.find("roughness"), std::string::npos) << message;
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_OpacityFollowsTheAuthoredBaseColorAlpha)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_opacity.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("baseColor = (1, 0, 0, 0.5)\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    ASSERT_NE(load.Material, nullptr) << FirstSkipMessage(load);
+    const MaterialDocument& document = load.Material->GetDocument();
+    ASSERT_TRUE(document.properties.contains("opacity"));
+    EXPECT_EQ(document.properties.at("opacity"), MaterialValue(0.5f));
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_RefusesTheQuotedTextureForm)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_texture_quoted.scene");
+    ASSERT_TRUE(
+        WriteFile(scenePath, MakeMaterialEmbedScene("texture.albedoMap = \"0123456f-89ab-cdef-0123-456789abcdef\"\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    EXPECT_EQ(load.Material, nullptr);
+    ASSERT_EQ(load.Degradation.skips.size(), 1u);
+    EXPECT_NE(FirstSkipMessage(load).find("albedoMap"), std::string::npos) << FirstSkipMessage(load);
+    EXPECT_NE(FirstSkipMessage(load).find("[path="), std::string::npos) << FirstSkipMessage(load);
+}
+
+// An id names a resource or an embed of any type, so a texture line takes the path form only.
+TEST(SceneIO, EngineEmbedMaterializer_RefusesATextureNamedById)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_texture_id.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"EmbeddedMaterial\" version=1]\n\n"
+                                     "[embed id=\"other\" type=\"Material\"]\nroughness = 0.5\n\n"
+                                     "[embed id=\"mat\" type=\"Material\"]\ntexture.albedoMap = #other\n\n"
+                                     "[entity id=\"e\"]\nMeshRenderer.material = #mat\n"));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    EXPECT_EQ(load.Material, nullptr);
+    ASSERT_EQ(load.Degradation.skips.size(), 1u);
+    EXPECT_NE(FirstSkipMessage(load).find("[path="), std::string::npos) << FirstSkipMessage(load);
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_RefusesAKeyThatNoPropertyHasAndNamesTheNearest)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_unknown_key.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("basecolor = (1, 0, 0, 1)\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    EXPECT_EQ(load.Material, nullptr);
+    ASSERT_EQ(load.Degradation.skips.size(), 1u);
+    EXPECT_NE(FirstSkipMessage(load).find("Did you mean baseColor?"), std::string::npos) << FirstSkipMessage(load);
+}
+
+// Mounts `folder` as the editor source of `assets`, with a standard surface that declares `slots`. The
+// folder is unique per test: the shader source cache keeps the first text that it reads for a path.
+static void MountStandardSurfaceDeclaring(AssetManager& assets, const char* folder,
+                                          const std::vector<std::string>& slots)
+{
+    const std::filesystem::path root = MakeTempPath(folder);
+    std::filesystem::create_directories(root / "Shaders" / "Surfaces");
+    std::string surface;
+    for (const std::string& slot : slots)
+        surface += "// @texture " + slot + " linear\n";
+    ASSERT_TRUE(WriteFile(root / "Shaders" / "Surfaces" / "standard_pbr.glsl", surface));
+    ASSERT_TRUE(assets.Initialize());
+    AssetSourceDesc editor;
+    editor.Alias = std::string(kAssetSourceAliasEditor);
+    editor.Root = root;
+    ASSERT_TRUE(assets.RegisterSource(editor));
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_RefusesATextureSlotThatTheSurfaceDoesNotDeclare)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_texture_unknown_slot.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("texture.albedoMp = [path=\"Textures/albedo.png\" "
+                                                            "guid=\"0123456f-89ab-cdef-0123-456789abcdef\"]\n")));
+
+    AssetManager assets;
+    MountStandardSurfaceDeclaring(assets, "embed_slots_unknown", {"albedoMap", "heightMap"});
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    EXPECT_EQ(load.Material, nullptr);
+    ASSERT_EQ(load.Degradation.skips.size(), 1u);
+    EXPECT_NE(FirstSkipMessage(load).find("Unknown key: texture.albedoMp. Did you mean texture.albedoMap?"),
+              std::string::npos)
+        << FirstSkipMessage(load);
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_LoadsEachTextureSlotThatTheSurfaceDeclares)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_texture_declared_slots.scene");
+    const std::string textureGuid = "0123456f-89ab-cdef-0123-456789abcdef";
+    const std::string reference = " = [path=\"Textures/albedo.png\" guid=\"" + textureGuid + "\"]\n";
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("texture.albedoMap" + reference + "textures.heightMap" +
+                                                            reference)));
+
+    AssetManager assets;
+    MountStandardSurfaceDeclaring(assets, "embed_slots_declared", {"albedoMap", "heightMap"});
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    ASSERT_NE(load.Material, nullptr) << FirstSkipMessage(load);
+    const MaterialDocument& document = load.Material->GetDocument();
+    for (const char* slot : {"albedoMap", "heightMap"})
+    {
+        ASSERT_TRUE(document.textures.contains(slot)) << slot;
+        EXPECT_EQ(document.textures.at(slot), textureGuid) << slot;
+    }
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_TexturePrefixIsCaseSensitive)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_texture_case.scene");
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("Texture.albedoMap = [path=\"Textures/albedo.png\" "
+                                                            "guid=\"0123456f-89ab-cdef-0123-456789abcdef\"]\n")));
+
+    AssetManager assets;
+    MountStandardSurfaceDeclaring(assets, "embed_slots_prefix_case", {"albedoMap"});
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    EXPECT_EQ(load.Material, nullptr);
+    ASSERT_EQ(load.Degradation.skips.size(), 1u);
+    EXPECT_NE(FirstSkipMessage(load).find("Did you mean texture.albedoMap?"), std::string::npos)
+        << FirstSkipMessage(load);
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_RefusesAKeyThatIsNotUtf8)
+{
+    const auto scenePath = MakeTempPath("embed_material_engine_key_not_utf8.scene");
+    const std::string notUtf8(1, static_cast<char>(0xFF));
+    ASSERT_TRUE(WriteFile(scenePath, MakeMaterialEmbedScene("texture.albedo" + notUtf8 +
+                                                            " = [path=\"Textures/albedo.png\" "
+                                                            "guid=\"0123456f-89ab-cdef-0123-456789abcdef\"]\n")));
+
+    AssetManager assets;
+    const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(scenePath, assets);
+    EXPECT_EQ(load.Material, nullptr);
+    ASSERT_EQ(load.Degradation.skips.size(), 1u);
+    EXPECT_NE(FirstSkipMessage(load).find("not valid UTF-8"), std::string::npos) << FirstSkipMessage(load);
+}
+
+TEST(SceneIO, EngineEmbedMaterializer_RefusesAnIdThatIsNotUtf8)
+{
+    const std::filesystem::path sceneFile = MakeTempPath("embed_material_engine_id_not_utf8.scene");
+    Scene::SceneReadContext ctx;
+    ctx.SceneFile = &sceneFile;
+    const std::string notUtf8(1, static_cast<char>(0xFF));
+
+    AssetManager assets;
+    Scene::SceneEngineEmbedMaterializer materializer(assets);
+    AssetReference reference;
+    std::string error;
+    EXPECT_FALSE(materializer.Materialize(ctx, GUID::Generate(), "mat" + notUtf8, AssetType::Material, "Material",
+                                          {{"roughness", "0.25"}}, reference, &error));
+    EXPECT_NE(error.find("not valid UTF-8"), std::string::npos) << error;
+}
+
+// The embed type matches in any ASCII case; a letter outside ASCII is kept, so it matches no type.
+TEST(SceneIO, EmbedConsumer_TypeMatchesInAnyAsciiCaseOnly)
+{
+    const auto scenePath = MakeTempPath("embed_type_case.scene");
+    const std::string src = "[scene name=\"EmbedTypeCase\" version=1]\n"
+                            "\n"
+                            "[embed id=\"upper\" type=\"MATERIAL\"]\n"
+                            "roughness = 0.25\n"
+                            "\n"
+                            "[embed id=\"accented\" type=\"Mat\xC3\xA9rial\"]\n"
+                            "roughness = 0.25\n"
+                            "\n"
+                            "[entity id=\"a\"]\n"
+                            "MatUser.material = #upper\n"
+                            "\n"
+                            "[entity id=\"b\"]\n"
+                            "MatUser.material = #accented\n";
+    ASSERT_TRUE(WriteFile(scenePath, src));
+
+    ECS::World world;
+    const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(result);
+    const auto* upper = world.GetComponent<MatUser>(FindByTag(world, "a"));
+    ASSERT_NE(upper, nullptr);
+    EXPECT_EQ(upper->type, AssetType::Material);
+    ASSERT_EQ(result.Degradation.skips.size(), 1u);
+    EXPECT_NE(result.Degradation.skips[0].message.find("unsupported asset type"), std::string::npos)
+        << result.Degradation.skips[0].message;
+}
+
+// An [editor_camera] number is a strict decimal (ParseStrictDecimal): a leading '+' reads, and a value with text
+// after the number or with no number keeps the default.
+TEST(SceneIO, EditorCameraNumberReadsAStrictDecimal)
+{
+    const auto scenePath = MakeTempPath("editor_camera_numbers.scene");
+    const std::string src = "[scene name=\"EditorCameraNumbers\" version=1]\n"
+                            "\n"
+                            "[editor_camera]\n"
+                            "pos_x = 1.5m\n"
+                            "pos_y = +2\n"
+                            "pos_z = far\n"
+                            "yaw_deg = 90\n";
+    ASSERT_TRUE(WriteFile(scenePath, src));
+
+    const Scene::SceneReadResult read = Scene::ReadSceneDocument(scenePath);
+    ASSERT_TRUE(read);
+    ASSERT_TRUE(read.Document.EditorCamera.has_value());
+    EXPECT_EQ(read.Document.EditorCamera->Position.X, 0.0);
+    EXPECT_EQ(read.Document.EditorCamera->Position.Y, 2.0);
+    EXPECT_EQ(read.Document.EditorCamera->Position.Z, 0.0);
+    EXPECT_EQ(read.Document.EditorCamera->YawDeg, 90.0f);
+}
+
+// The text a save of an empty world writes with `hierarchyUi`.
+static std::string SavedWithHierarchyUi(const Scene::SceneHierarchyUi& hierarchyUi)
+{
+    ECS::World world;
+    const auto scenePath = MakeTempPath("hierarchy_ui_joined.scene");
+    Scene::SceneWriteOptions options{};
+    options.hierarchyUi = &hierarchyUi;
+    EXPECT_TRUE(Scene::WriteSceneFile(world, scenePath, options));
+    std::string saved;
+    EXPECT_TRUE(ReadFile(scenePath, saved));
+    return saved;
+}
+
+// A save writes the expanded tags sorted and joined by ',', and the selected tags in their order
+// joined by ';'. An empty list writes an empty string.
+TEST(SceneIO, HierarchyUiTagListsSaveJoined)
+{
+    Scene::SceneHierarchyUi hierarchyUi{};
+    hierarchyUi.expandedSceneEntityTags = {"b", "a"};
+    hierarchyUi.selectionSceneEntityTagsOrdered = {"d", "c"};
+    const std::string saved = SavedWithHierarchyUi(hierarchyUi);
+    EXPECT_NE(saved.find("[hierarchy_ui]\nexpanded = \"a,b\"\nselection = \"d;c\"\n"), std::string::npos) << saved;
+
+    const std::string empty = SavedWithHierarchyUi(Scene::SceneHierarchyUi{});
+    EXPECT_NE(empty.find("[hierarchy_ui]\nexpanded = \"\"\nselection = \"\"\n"), std::string::npos) << empty;
 }
 
 TEST(SceneIO, ParseFails_OnGarbageFile)
@@ -10526,11 +11979,11 @@ TEST(SceneIO, AssetDependencyExtractor_FindsSceneAndPrefabPathRefs)
     ASSERT_TRUE(WriteFile(scenePath, src));
 
     AssetMetadata md{};
-    md.Guid = GUID::Derive(GUID::Null(), scenePath.string());
+    md.Guid = GUID::Derive(GUID::Null(), PathToUtf8(scenePath));
     md.Type = AssetType::Scene;
     md.Path = scenePath;
-    md.Name = scenePath.stem().string();
-    md.Extension = scenePath.extension().string();
+    md.Name = PathToUtf8(scenePath.stem());
+    md.Extension = PathToUtf8(scenePath.extension());
 
     const auto info = AssetDependencyExtractor::ExtractDependencies(md);
     // We don't require the registry to be initialized here; we just want path refs recorded.
@@ -10725,6 +12178,37 @@ TEST(SceneValue, ParseAssetRef_RejectsUnknownKey)
     EXPECT_NE(err.find("unknown key"), std::string::npos) << err;
 }
 
+// Every byte value: an identifier is made of ASCII letters, ASCII digits, '_', '-' and '.'; a byte over 127 is none of them.
+TEST(SceneValue, AnIdentifierIsAsciiLettersDigitsUnderscoreHyphenAndDot)
+{
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        const bool letterOrDigit =
+            (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9');
+        EXPECT_EQ(Scene::IsIdentifier(std::string(1, c)), letterOrDigit || c == '_' || c == '-' || c == '.') << byte;
+    }
+    EXPECT_TRUE(Scene::IsIdentifier("Lamp_01-b.v2"));
+    EXPECT_FALSE(Scene::IsIdentifier("caf\xC3\xA9"));
+}
+
+// Every byte value at both ends of a value: scene white space is space, tab, CR and LF only. A vertical tab or a form
+// feed stays, and a text of only white space gives the empty view at its own end.
+TEST(SceneValue, SceneWhitespaceIsSpaceTabCarriageReturnAndLineFeed)
+{
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        const std::string text = std::string(1, c) + "x" + std::string(1, c);
+        const bool white = c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        EXPECT_EQ(Scene::TrimSceneWhitespace(text), white ? std::string_view("x") : std::string_view(text)) << byte;
+    }
+    const std::string blank = " \t\r\n\n\r\t ";
+    const std::string_view trimmed = Scene::TrimSceneWhitespace(blank);
+    EXPECT_TRUE(trimmed.empty());
+    EXPECT_EQ(trimmed.data(), blank.data() + blank.size());
+}
+
 TEST(SceneValue, ParseValue_ArrayStillWorks)
 {
     // Ensure the disambiguation didn't break array parsing.
@@ -10733,6 +12217,392 @@ TEST(SceneValue, ParseValue_ArrayStillWorks)
     ASSERT_TRUE(Scene::ParseValue("[1, 2, 3]", v, &err)) << err;
     ASSERT_EQ(v.Kind, Scene::SceneValueKind::Array);
     ASSERT_EQ(v.Items.size(), 3u);
+}
+
+// A number is the whole token. Text after a number makes it no number: a comma list is no value, and
+// "1.5f" or "infinite" is an identifier, not 1.5 or infinity.
+TEST(SceneValue, ParseValue_TextAfterANumberIsNotTheNumber)
+{
+    Scene::SceneValue v;
+    EXPECT_FALSE(Scene::ParseValue("0.25,1.4,0.75,1.8,2.3,2.3", v));
+    EXPECT_FALSE(Scene::ParseValue("-4.25,-2.5,0,0,1,0;0.5,0,0,0,1,0", v));
+    ASSERT_TRUE(Scene::ParseValue("1.5f", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Identifier);
+    ASSERT_TRUE(Scene::ParseValue("infinite", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Identifier);
+}
+
+// A decimal number is read the same on every platform: hex and a number past a double's range are no number.
+TEST(SceneValue, ParseValue_HexAndOutOfRangeAreNotNumbers)
+{
+    Scene::SceneValue v;
+    ASSERT_TRUE(Scene::ParseValue("0x1e", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Identifier);
+    ASSERT_TRUE(Scene::ParseValue("1e999", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Identifier);
+}
+
+// A part of a scale tuple is a number only when the whole part is the number, in the float range. Of the
+// non-finite spellings, only the writer's words read.
+TEST(SceneValue, ParseFloat3_EachPartIsTheWholeNumber)
+{
+    Scene::Float3 f{};
+    ASSERT_TRUE(Scene::ParseFloat3("( 1, -2.5, 1e+05 )", f));
+    EXPECT_EQ(f.Y, -2.5f);
+    EXPECT_EQ(f.Z, 100000.0f);
+    EXPECT_FALSE(Scene::ParseFloat3("(1, 2m, 3)", f));
+    EXPECT_FALSE(Scene::ParseFloat3("(0x10, 1, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat3("(1e39, 1, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat3("(infinity, 1, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat3("(INF, 1, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat3("(+inf, 1, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat3("(infinite, 1, 1)", f));
+}
+
+// A part of a rotation tuple follows the same rule as a scale part.
+TEST(SceneValue, ParseFloat4_EachPartIsTheWholeNumber)
+{
+    Scene::Float4 f{};
+    ASSERT_TRUE(Scene::ParseFloat4("(0, 0, -0.5, 1)", f));
+    EXPECT_EQ(f.Z, -0.5f);
+    EXPECT_FALSE(Scene::ParseFloat4("(0, 0, 0, 1f)", f));
+    EXPECT_FALSE(Scene::ParseFloat4("(0, 0x1, 0, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat4("(nan(1), 0, 0, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat4("(NaN, 0, 0, 1)", f));
+    EXPECT_FALSE(Scene::ParseFloat4("(nan(ind), 0, 0, 1)", f));
+}
+
+// A float tuple of any length reads back the bits it was written with, and a tuple with another count of parts or a
+// part that is not a number is refused.
+TEST(SceneValue, AFloatTupleReadsBackTheBitsItWasWrittenWith)
+{
+    const float written[] = {0.1f, -0.0f, 1e-30f, -3.4e38f, std::numeric_limits<float>::infinity(),
+                             0.70710678f, 4000.0f, -1.0f / 3.0f, 0.0f};
+    const std::string text = Scene::FormatFloatTuple(written);
+    float read[9] = {};
+    ASSERT_TRUE(Scene::ParseFloatTuple(text, read)) << text;
+    EXPECT_EQ(0, std::memcmp(read, written, sizeof(written))) << text;
+
+    float eight[8] = {};
+    float ten[10] = {};
+    EXPECT_FALSE(Scene::ParseFloatTuple(text, eight)) << text;
+    EXPECT_FALSE(Scene::ParseFloatTuple(text, ten)) << text;
+    EXPECT_FALSE(Scene::ParseFloatTuple("(1, 2, 3m, 4, 5, 6, 7, 8, 9)", read));
+    EXPECT_FALSE(Scene::ParseFloatTuple("1, 2, 3, 4, 5, 6, 7, 8, 9", read));
+}
+
+// A tuple with an infinite part, saved by the writer, loads with the same values. ParseNonFiniteWord
+// reads the words std::to_chars gives with libc++ and with MSVC.
+TEST(SceneValue, ATupleWithAnInfinitePartLoadsAsSaved)
+{
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    Scene::Float3 f3{};
+    ASSERT_TRUE(Scene::ParseFloat3(Scene::FormatFloat3(kInf, 1.5f, -kInf), f3)) << Scene::FormatFloat3(kInf, 1.5f, -kInf);
+    EXPECT_EQ(f3.X, kInf);
+    EXPECT_EQ(f3.Y, 1.5f);
+    EXPECT_EQ(f3.Z, -kInf);
+    Scene::Float4 f4{};
+    ASSERT_TRUE(Scene::ParseFloat4(Scene::FormatFloat4(0.0f, -kInf, 0.25f, kInf), f4));
+    EXPECT_EQ(f4.Y, -kInf);
+    EXPECT_EQ(f4.W, kInf);
+    const Mathematics::WorldPosition saved{-std::numeric_limits<double>::infinity(), 2.0, 300132.0001};
+    Mathematics::WorldPosition p{};
+    ASSERT_TRUE(Scene::ParseWorldPosition(Scene::FormatWorldPosition(saved), p)) << Scene::FormatWorldPosition(saved);
+    EXPECT_EQ(p.X, saved.X);
+    EXPECT_EQ(p.Z, saved.Z);
+    float scalar = 0.0f;
+    ASSERT_TRUE(Scene::ParseFloat(Scene::FormatFloat(-kInf), scalar));
+    EXPECT_EQ(scalar, -kInf);
+}
+
+// A tuple with a NaN part, saved by the writer, loads as a NaN with the saved sign, for each NaN the writer
+// spells differently: quiet ("nan"), the negative default ("-nan(ind)" with MSVC) and signaling ("nan(snan)").
+TEST(SceneValue, ATupleWithANaNPartLoadsAsANaNWithItsSign)
+{
+    for (const uint32_t bits : {0x7fc00000u, 0xffc00000u, 0xffc00001u, 0x7f800001u, 0xff800001u})
+    {
+        float nan = 0.0f;
+        std::memcpy(&nan, &bits, sizeof(nan));
+        const std::string text = Scene::FormatFloat3(1.0f, nan, 2.0f);
+        Scene::Float3 f{};
+        ASSERT_TRUE(Scene::ParseFloat3(text, f)) << text;
+        EXPECT_TRUE(std::isnan(f.Y)) << text;
+        EXPECT_EQ(std::signbit(f.Y), std::signbit(nan)) << text;
+        EXPECT_EQ(f.Z, 2.0f) << text;
+    }
+    Mathematics::WorldPosition p{};
+    ASSERT_TRUE(Scene::ParseWorldPosition("(-nan(ind), 0, -nan)", p));
+    EXPECT_TRUE(std::isnan(p.X) && std::signbit(p.X));
+    EXPECT_TRUE(std::isnan(p.Z) && std::signbit(p.Z));
+}
+
+// The writer's shortest text of a float reads back as the same bits, though ParseFloat rounds the text to a double
+// and then the double to a float. A fixed stride steps through the finite floats of both signs, normal and
+// subnormal, with the range's ends.
+TEST(SceneValue, EveryFloatTheWriterSavesLoadsWithTheSameBits)
+{
+    constexpr uint32_t kFirstInfinity = 0x7f800000u;
+    constexpr uint32_t kFirstNormal = 0x00800000u;
+    std::vector<uint32_t> magnitudes{1u, kFirstNormal - 1u, kFirstNormal, kFirstInfinity - 1u};
+    for (uint32_t bits = 1u; bits < kFirstNormal; bits += 97u)
+        magnitudes.push_back(bits);
+    for (uint32_t bits = kFirstNormal; bits < kFirstInfinity; bits += 7919u)
+        magnitudes.push_back(bits);
+
+    std::size_t mismatches = 0;
+    std::string firstMismatch;
+    for (const uint32_t magnitude : magnitudes)
+    {
+        const uint32_t saved[3] = {magnitude, magnitude | 0x80000000u, kFirstInfinity - 1u - magnitude};
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        std::memcpy(&x, &saved[0], sizeof(x));
+        std::memcpy(&y, &saved[1], sizeof(y));
+        std::memcpy(&z, &saved[2], sizeof(z));
+        const std::string text = Scene::FormatFloat3(x, y, z);
+        Scene::Float3 back{};
+        uint32_t loaded[3] = {};
+        if (Scene::ParseFloat3(text, back))
+        {
+            std::memcpy(&loaded[0], &back.X, sizeof(back.X));
+            std::memcpy(&loaded[1], &back.Y, sizeof(back.Y));
+            std::memcpy(&loaded[2], &back.Z, sizeof(back.Z));
+        }
+        if (std::memcmp(loaded, saved, sizeof(saved)) != 0 && mismatches++ == 0)
+            firstMismatch = text;
+    }
+    testing::Test::RecordProperty("floats_checked", static_cast<int>(magnitudes.size() * 3));
+    EXPECT_EQ(mismatches, 0u) << "first: " << firstMismatch << " of " << magnitudes.size() << " tuples";
+}
+
+// A part of a position follows the same rule as a scale part, in a double's range.
+TEST(SceneValue, ParseWorldPosition_EachPartIsTheWholeNumber)
+{
+    Mathematics::WorldPosition p{};
+    ASSERT_TRUE(Scene::ParseWorldPosition("(300132.0001, -2, 0)", p));
+    EXPECT_EQ(p.X, 300132.0001);
+    EXPECT_FALSE(Scene::ParseWorldPosition("(1, 2m, 3)", p));
+    EXPECT_FALSE(Scene::ParseWorldPosition("(0x10, 0, 0)", p));
+    EXPECT_FALSE(Scene::ParseWorldPosition("(1e999, 0, 0)", p));
+}
+
+// The number forms the scene writers make (std::to_chars) read as numbers: spaces around a token, an exponent,
+// a sign, -0 and the non-finite words. "1,5" is no value.
+TEST(SceneValue, ParseValue_TheWritersNumberFormsReadAsNumbers)
+{
+    Scene::SceneValue v;
+    ASSERT_TRUE(Scene::ParseValue(" \t1.5\r\n", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(v.FloatValue, 1.5);
+    EXPECT_FALSE(Scene::ParseValue("", v));
+    ASSERT_TRUE(Scene::ParseValue("1e3", v));
+    EXPECT_EQ(v.FloatValue, 1000.0);
+    ASSERT_TRUE(Scene::ParseValue("1e+05", v));
+    EXPECT_EQ(v.FloatValue, 100000.0);
+    ASSERT_TRUE(Scene::ParseValue("+1.5", v));
+    EXPECT_EQ(v.FloatValue, 1.5);
+    ASSERT_TRUE(Scene::ParseValue("-0.0", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(v.FloatValue, 0.0);
+    EXPECT_TRUE(std::signbit(v.FloatValue));
+    ASSERT_TRUE(Scene::ParseValue("-0", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(v.FloatValue, 0.0);
+    EXPECT_TRUE(std::signbit(v.FloatValue));
+    ASSERT_TRUE(Scene::ParseValue("inf", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(v.FloatValue, std::numeric_limits<double>::infinity());
+    ASSERT_TRUE(Scene::ParseValue("nan", v));
+    EXPECT_EQ(v.Kind, Scene::SceneValueKind::Float);
+    EXPECT_TRUE(std::isnan(v.FloatValue));
+    EXPECT_FALSE(std::signbit(v.FloatValue));
+    EXPECT_FALSE(Scene::ParseValue("1,5", v));
+}
+
+// ParseValue reads -0 and every non-finite word the writer gives across platforms as Float, keeps
+// positive zero as Int, and leaves non-writer spellings as identifiers or refused tokens.
+TEST(SceneValue, ParseValue_NonFiniteAndNegativeZeroRoundTripAndKeepIdentifierBoundaries)
+{
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    Scene::SceneValue parsed{};
+
+    ASSERT_TRUE(Scene::ParseValue(Scene::FormatFloat(kInf), parsed));
+    EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(parsed.FloatValue, std::numeric_limits<double>::infinity());
+
+    ASSERT_TRUE(Scene::ParseValue(Scene::FormatFloat(-kInf), parsed));
+    EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(parsed.FloatValue, -std::numeric_limits<double>::infinity());
+
+    ASSERT_TRUE(Scene::ParseValue(Scene::FormatFloat(-0.0f), parsed));
+    EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(parsed.FloatValue, 0.0);
+    EXPECT_TRUE(std::signbit(parsed.FloatValue));
+
+    ASSERT_TRUE(Scene::ParseValue(Scene::FormatFloat(0.0f), parsed));
+    EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Int);
+    EXPECT_EQ(parsed.IntValue, 0);
+
+    ASSERT_TRUE(Scene::ParseValue("+0", parsed));
+    EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Int);
+    EXPECT_EQ(parsed.IntValue, 0);
+
+    ASSERT_TRUE(Scene::ParseValue("-00", parsed));
+    EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(parsed.FloatValue, 0.0);
+    EXPECT_TRUE(std::signbit(parsed.FloatValue));
+
+    for (const uint32_t bits : {0x7fc00000u, 0xffc00000u, 0xffc00001u, 0x7f800001u, 0xff800001u})
+    {
+        float nanValue = 0.0f;
+        std::memcpy(&nanValue, &bits, sizeof(nanValue));
+        const std::string text = Scene::FormatFloat(nanValue);
+        ASSERT_TRUE(Scene::ParseValue(text, parsed)) << text;
+        EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float) << text;
+        EXPECT_TRUE(std::isnan(parsed.FloatValue)) << text;
+        EXPECT_EQ(std::signbit(parsed.FloatValue), std::signbit(nanValue)) << text;
+    }
+
+    for (const char* text : {" \t-inf\r\n", "-inf"})
+    {
+        ASSERT_TRUE(Scene::ParseValue(text, parsed)) << text;
+        EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float) << text;
+        EXPECT_EQ(parsed.FloatValue, -std::numeric_limits<double>::infinity()) << text;
+    }
+    for (const char* text : {"nan", "nan(snan)"})
+    {
+        ASSERT_TRUE(Scene::ParseValue(text, parsed)) << text;
+        EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float) << text;
+        EXPECT_TRUE(std::isnan(parsed.FloatValue) && !std::signbit(parsed.FloatValue)) << text;
+    }
+    for (const char* text : {"-nan", "-nan(snan)", "-nan(ind)"})
+    {
+        ASSERT_TRUE(Scene::ParseValue(text, parsed)) << text;
+        EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Float) << text;
+        EXPECT_TRUE(std::isnan(parsed.FloatValue) && std::signbit(parsed.FloatValue)) << text;
+    }
+
+    ASSERT_TRUE(Scene::ParseValue("(nan, -inf, inf, -0)", parsed));
+    ASSERT_EQ(parsed.Kind, Scene::SceneValueKind::Tuple);
+    ASSERT_EQ(parsed.Items.size(), 4u);
+    EXPECT_EQ(parsed.Items[0].Kind, Scene::SceneValueKind::Float);
+    EXPECT_TRUE(std::isnan(parsed.Items[0].FloatValue));
+    EXPECT_EQ(parsed.Items[1].Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(parsed.Items[1].FloatValue, -std::numeric_limits<double>::infinity());
+    EXPECT_EQ(parsed.Items[2].Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(parsed.Items[2].FloatValue, std::numeric_limits<double>::infinity());
+    EXPECT_EQ(parsed.Items[3].Kind, Scene::SceneValueKind::Float);
+    EXPECT_EQ(parsed.Items[3].FloatValue, 0.0);
+    EXPECT_TRUE(std::signbit(parsed.Items[3].FloatValue));
+
+    ASSERT_TRUE(Scene::ParseValue("[nan, -inf, inf, -0]", parsed));
+    ASSERT_EQ(parsed.Kind, Scene::SceneValueKind::Array);
+    ASSERT_EQ(parsed.Items.size(), 4u);
+    EXPECT_EQ(parsed.Items[0].Kind, Scene::SceneValueKind::Float);
+    EXPECT_TRUE(std::isnan(parsed.Items[0].FloatValue));
+    EXPECT_EQ(parsed.Items[3].Kind, Scene::SceneValueKind::Float);
+    EXPECT_TRUE(std::signbit(parsed.Items[3].FloatValue));
+
+    for (const char* word : {"infinite", "nano", "infantry", "NaN", "INF", "Infinity"})
+    {
+        ASSERT_TRUE(Scene::ParseValue(word, parsed)) << word;
+        EXPECT_EQ(parsed.Kind, Scene::SceneValueKind::Identifier) << word;
+        EXPECT_EQ(parsed.StringValue, word);
+    }
+    for (const char* refused : {"+inf", "nan(1)", "nan(ind)"})
+        EXPECT_FALSE(Scene::ParseValue(refused, parsed)) << refused;
+}
+
+namespace
+{
+const Scene::IFieldSerializer* ResolveFieldCodec(ECS::FieldTypeId type, uint32_t size)
+{
+    ECS::FieldInfo field{};
+    field.Type = type;
+    field.Size = size;
+    return Scene::FieldSerializerRegistry::Resolve(field);
+}
+} // namespace
+
+// Reflected float, double and Vec2 field codecs preserve NaN with sign, infinities and -0.
+TEST(SceneValue, ReflectedFloatDoubleAndVec2CodecsPreserveSpecialValues)
+{
+    const Scene::IFieldSerializer* floatCodec = ResolveFieldCodec(ECS::FieldTypeId::Float, sizeof(float));
+    const Scene::IFieldSerializer* doubleCodec = ResolveFieldCodec(ECS::FieldTypeId::Double, sizeof(double));
+    const Scene::IFieldSerializer* vec2Codec = ResolveFieldCodec(ECS::FieldTypeId::Vec2, 2 * sizeof(float));
+    ASSERT_NE(floatCodec, nullptr);
+    ASSERT_NE(doubleCodec, nullptr);
+    ASSERT_NE(vec2Codec, nullptr);
+
+    const float floatCases[] = {
+        std::numeric_limits<float>::quiet_NaN(),
+        -std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        -0.0f,
+    };
+    ECS::FieldInfo floatField{};
+    floatField.Type = ECS::FieldTypeId::Float;
+    floatField.Size = sizeof(float);
+    for (const float expected : floatCases)
+    {
+        const std::string saved = floatCodec->Write(reinterpret_cast<const std::byte*>(&expected), floatField, Scene::SceneWriteContext::WithoutWorld());
+        float actual = 1.0f;
+        std::string error;
+        ASSERT_TRUE(floatCodec->Read(saved, reinterpret_cast<std::byte*>(&actual), floatField, {}, &error))
+            << saved << ": " << error;
+        if (std::isnan(expected))
+        {
+            EXPECT_TRUE(std::isnan(actual)) << saved;
+            EXPECT_EQ(std::signbit(actual), std::signbit(expected)) << saved;
+        }
+        else
+        {
+            EXPECT_EQ(actual, expected) << saved;
+            EXPECT_EQ(std::signbit(actual), std::signbit(expected)) << saved;
+        }
+    }
+
+    const double doubleCases[] = {
+        std::numeric_limits<double>::quiet_NaN(),
+        -std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+        -0.0,
+    };
+    ECS::FieldInfo doubleField{};
+    doubleField.Type = ECS::FieldTypeId::Double;
+    doubleField.Size = sizeof(double);
+    for (const double expected : doubleCases)
+    {
+        const std::string saved = doubleCodec->Write(reinterpret_cast<const std::byte*>(&expected), doubleField, Scene::SceneWriteContext::WithoutWorld());
+        double actual = 1.0;
+        std::string error;
+        ASSERT_TRUE(doubleCodec->Read(saved, reinterpret_cast<std::byte*>(&actual), doubleField, {}, &error))
+            << saved << ": " << error;
+        if (std::isnan(expected))
+        {
+            EXPECT_TRUE(std::isnan(actual)) << saved;
+            EXPECT_EQ(std::signbit(actual), std::signbit(expected)) << saved;
+        }
+        else
+        {
+            EXPECT_EQ(actual, expected) << saved;
+            EXPECT_EQ(std::signbit(actual), std::signbit(expected)) << saved;
+        }
+    }
+
+    ECS::FieldInfo vec2Field{};
+    vec2Field.Type = ECS::FieldTypeId::Vec2;
+    vec2Field.Size = sizeof(Mathematics::Vector2);
+    const Mathematics::Vector2 vec2Expected{std::numeric_limits<float>::infinity(), -0.0f};
+    const std::string vec2Saved = vec2Codec->Write(reinterpret_cast<const std::byte*>(&vec2Expected), vec2Field, Scene::SceneWriteContext::WithoutWorld());
+    Mathematics::Vector2 vec2Actual{1.0f, 1.0f};
+    std::string vec2Error;
+    ASSERT_TRUE(vec2Codec->Read(vec2Saved, reinterpret_cast<std::byte*>(&vec2Actual), vec2Field, {}, &vec2Error))
+        << vec2Saved << ": " << vec2Error;
+    EXPECT_EQ(vec2Actual.x, std::numeric_limits<float>::infinity());
+    EXPECT_EQ(vec2Actual.y, 0.0f);
+    EXPECT_TRUE(std::signbit(vec2Actual.y));
 }
 
 // A bare (sigil-free) GUID is the token the debug server's set_component hands a schema —
@@ -10803,6 +12673,65 @@ TEST(SceneValue, FormatAssetRef_GuidOnly)
 TEST(SceneValue, FormatAssetRef_PathOnly)
 {
     EXPECT_EQ(Scene::FormatAssetRef("p", ""), "[path=\"p\"]");
+}
+
+namespace
+{
+Scene::SceneValue FloatItem(double value)
+{
+    Scene::SceneValue item;
+    item.Kind = Scene::SceneValueKind::Float;
+    item.FloatValue = value;
+    return item;
+}
+
+Scene::SceneValue IntItem(long long value)
+{
+    Scene::SceneValue item;
+    item.Kind = Scene::SceneValueKind::Int;
+    item.IntValue = value;
+    return item;
+}
+
+Scene::SceneValue TupleOf(std::vector<Scene::SceneValue> items)
+{
+    Scene::SceneValue tuple;
+    tuple.Kind = Scene::SceneValueKind::Tuple;
+    tuple.Items = std::move(items);
+    return tuple;
+}
+} // namespace
+
+// A tuple of three numbers reads in double, a whole number included.
+TEST(SceneValue, ReadWorldPosition_ReadsThreeNumbersInDouble)
+{
+    Mathematics::WorldPosition position;
+    ASSERT_TRUE(Scene::ReadWorldPosition(TupleOf({FloatItem(300000.0 + 17.0 / 1024.0), IntItem(-12), FloatItem(4.25)}),
+                                         position));
+    EXPECT_EQ(position, (Mathematics::WorldPosition{300000.0 + 17.0 / 1024.0, -12.0, 4.25}));
+}
+
+// Another item count, an item that is not a number, and an axis that is not finite are refused, and the
+// position stays as it was.
+TEST(SceneValue, ReadWorldPosition_RefusesAnotherCountANonNumberAndANonFiniteAxis)
+{
+    Scene::SceneValue text;
+    text.Kind = Scene::SceneValueKind::String;
+    const std::vector<Scene::SceneValue> refused = {
+        TupleOf({FloatItem(1.0), FloatItem(2.0)}),
+        TupleOf({FloatItem(1.0), FloatItem(2.0), FloatItem(3.0), FloatItem(4.0)}),
+        FloatItem(1.0),
+        TupleOf({FloatItem(1.0), text, FloatItem(3.0)}),
+        TupleOf({FloatItem(1.0), FloatItem(std::numeric_limits<double>::infinity()), FloatItem(3.0)}),
+        TupleOf({FloatItem(std::numeric_limits<double>::quiet_NaN()), FloatItem(2.0), FloatItem(3.0)}),
+    };
+    const Mathematics::WorldPosition before{7.0, 8.0, 9.0};
+    for (size_t index = 0; index < refused.size(); ++index)
+    {
+        Mathematics::WorldPosition position = before;
+        EXPECT_FALSE(Scene::ReadWorldPosition(refused[index], position)) << "case " << index;
+        EXPECT_EQ(position, before) << "case " << index;
+    }
 }
 
 namespace
@@ -10956,6 +12885,35 @@ TEST(SceneIO_HealOnSave, NoResolver_EmitsAuthoredFieldsAsIs)
     EXPECT_NE(saved.find(h.matGuid.ToString()), std::string::npos) << saved;
 }
 
+// A folder name that starts with two dots is inside the asset root: the save
+// writes the path relative to the root, never the root's own text.
+TEST(SceneIO_HealOnSave, FolderNameStartingWithTwoDots_SavesRelativePath)
+{
+    HealHarness h("dotdotfolder");
+    const GUID dotFolderGuid = GUID::Derive(GUID::Null(), "dot-folder-material");
+    h.resolver.Bind(dotFolderGuid, "..data/Mat.material", AssetType::Material);
+    std::error_code error;
+    std::filesystem::create_directories(h.projectRoot / "..data", error);
+    ASSERT_FALSE(error) << error.message();
+    ASSERT_TRUE(WriteFile(h.projectRoot / "..data/Mat.material", "{}"));
+
+    const std::string saved = SaveMatUserV2AndReadBack(h, dotFolderGuid, /*path*/ "");
+    ASSERT_FALSE(saved.empty());
+    EXPECT_NE(saved.find("path=\"..data/Mat.material\""), std::string::npos) << saved;
+    EXPECT_EQ(saved.find(h.projectRoot.generic_string()), std::string::npos) << saved;
+}
+
+// An authored path that folds back to the asset root, with no GUID the resolver
+// knows, saves as a single dot, never the root's own text.
+TEST(SceneIO_HealOnSave, AuthoredPathEqualToAssetRoot_SavesSingleDot)
+{
+    HealHarness h("rootpath");
+    const std::string saved = SaveMatUserV2AndReadBack(h, GUID::Null(), "Materials/..");
+    ASSERT_FALSE(saved.empty());
+    EXPECT_NE(saved.find("MatUserV2.mat = [path=\".\"]"), std::string::npos) << saved;
+    EXPECT_EQ(saved.find(h.projectRoot.generic_string()), std::string::npos) << saved;
+}
+
 TEST(SceneIO_LoadFallback, CrossProjectGuidMiss_FallsBackToPath)
 {
     HealHarness h("xprojload");
@@ -11091,26 +13049,8 @@ TEST(SceneIO_LoadFallback, ResolvedAssetWritesItsOwnPathOverTheRecordedOne)
 
 namespace
 {
-// The five retired pre-volume modifier block names, as they are spelled in a
-// scene file. A scene carrying any of them is a scene the loader must migrate.
-constexpr const char* kRetiredModifierBlockNames[] = {
-    "TerrainFlattenModifier", "TerrainNoiseModifier", "TerrainStampModifier",
-    "TerrainPaintLayerModifier", "TerrainSplineModifier"};
-
-// The retired FILE FORMAT fixture. Deliberately the only scene in the tree that
-// still carries these blocks: no shipped scene does, so this is what keeps the
-// load path they exist for exercised against a real file rather than only
-// against text a test synthesizes.
-std::filesystem::path LegacyModifierFixturePath()
-{
-    return ResolveStagedFixturePath(
-        "Engine/Tests/Fixtures/TerrainLegacyModifierScene/LegacyTerrainModifiers.scene");
-}
-
-// Copies a scene to a unique temp path. WarnMigratedPreVolumeModifier reports
-// once per scene FILE for the life of the process, so a test that reads the
-// warning must load through a path no other test uses — otherwise it measures
-// which test ran first.
+// Copies a scene to a unique temp path, so a test loads it from a path that no other
+// test uses.
 std::filesystem::path CopySceneToTemp(const std::filesystem::path& source, const char* name)
 {
     const auto destination = MakeTempPath(name);
@@ -11121,269 +13061,57 @@ std::filesystem::path CopySceneToTemp(const std::filesystem::path& source, const
 }
 } // namespace
 
-// Every retired pre-volume modifier block, loaded from a real scene file.
-//
-// The migration parity oracles in TerrainModifierVolumeTests drive these blocks
-// through the schema as in-memory property lists; this is the half that proves a
-// FILE spelling them still parses and still arrives at the volume model, which
-// is the whole reason the block names are still registered.
-//
-// Values in the fixture are off their defaults, so a migration that dropped a
-// field lands on the default and fails here rather than agreeing by coincidence
-// — the pre-volume components and the effects share most of their default
-// values, so equal-to-default assertions prove nothing.
-TEST(SceneIO, LoadLegacyTerrainModifierScene_MigratesEveryRetiredBlock)
+// No schema reads a pre-volume modifier block or a TerrainCorridorEffect block: each is a
+// component no registered type is named, which the load warns about and keeps, and the save
+// writes back. It adds no volume and no effect to its entity.
+TEST(SceneIO, Load_ARemovedTerrainModifierBlockIsAComponentNoTypeRegisters)
 {
-    const auto scenePath = LegacyModifierFixturePath();
-    ASSERT_TRUE(std::filesystem::exists(scenePath)) << scenePath.string();
-
-    ECS::World world;
-    Scene::SceneReadOptions opts;
-    Scene::SceneInstantiateOptions instantiateOptions;
-    instantiateOptions.ClearWorldFirst = true;
-    opts.AssetRootOverride = scenePath.parent_path();
-
     Scene::EnsureTerrainSceneSchemasRegistered();
-
-    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, opts, instantiateOptions);
-    ASSERT_TRUE(readResult) << readResult.Error->file.string() << ":" << readResult.Error->line << " "
-                            << readResult.Error->message;
-
-    const auto terrain = FindByTag(world, "terrain");
-    ASSERT_TRUE(terrain.IsValid());
-    EXPECT_NE(world.GetComponent<Components::Terrain>(terrain), nullptr);
-
-    // The schemas are the only things that still understand these blocks, and
-    // each reports IsPresent off its own Serialize — so a false everywhere is
-    // both "no pre-volume component survived the load" and "a re-save of this
-    // scene emits no legacy block".
-    const std::vector<std::string> migratedEntities = {
-        "flat_middle", "pad_absolute", "noise_dunes",
-        "stamp_crater", "paint_scree", "road_cut", "road_berm"};
-    for (const auto& tag : migratedEntities)
-    {
-        const auto entity = FindByTag(world, tag);
-        ASSERT_TRUE(entity.IsValid()) << tag;
-        for (const char* blockName : kRetiredModifierBlockNames)
-        {
-            const auto* schema = Scene::SceneSchemaRegistry::Find(blockName);
-            ASSERT_NE(schema, nullptr) << blockName;
-            EXPECT_FALSE(schema->IsPresent(world, entity)) << tag << " kept " << blockName;
-        }
-        EXPECT_NE(world.GetComponent<Components::TerrainModifierVolume>(entity), nullptr) << tag;
-    }
-
-    // Two blocks over ONE shared region on one entity: they migrate into a single
-    // volume carrying two stacked effects, in file order.
-    const auto flatMiddle = FindByTag(world, "flat_middle");
-    const auto* sharedVolume = world.GetComponent<Components::TerrainModifierVolume>(flatMiddle);
-    ASSERT_NE(sharedVolume, nullptr);
-    EXPECT_EQ(sharedVolume->Shape, Components::TerrainVolumeShape::Circle);
-    EXPECT_FLOAT_EQ(sharedVolume->Radius, 75.0f);
-    EXPECT_FLOAT_EQ(sharedVolume->Falloff, 100.0f);
-
-    const auto* sharedFlatten = world.GetComponent<Components::TerrainFlattenEffect>(flatMiddle);
-    const auto* sharedNoise = world.GetComponent<Components::TerrainNoiseEffect>(flatMiddle);
-    ASSERT_NE(sharedFlatten, nullptr);
-    ASSERT_NE(sharedNoise, nullptr);
-    EXPECT_TRUE(sharedFlatten->UseVolumeHeight);
-    EXPECT_LT(sharedFlatten->StackOrder, sharedNoise->StackOrder);
-    // A pre-erosion scene migrates with the block disarmed, which is what keeps
-    // every authored scene baking exactly what it baked before.
-    EXPECT_FLOAT_EQ(sharedNoise->ErosionStrength, 0.0f);
-
-    // useEntityHeight false is the branch that carries targetHeight across; true
-    // maps it to a zero offset from the volume's reference height, whatever the
-    // stale authored value was.
-    const auto padAbsolute = FindByTag(world, "pad_absolute");
-    const auto* padVolume = world.GetComponent<Components::TerrainModifierVolume>(padAbsolute);
-    const auto* padFlatten = world.GetComponent<Components::TerrainFlattenEffect>(padAbsolute);
-    ASSERT_NE(padVolume, nullptr);
-    ASSERT_NE(padFlatten, nullptr);
-    EXPECT_EQ(padVolume->Shape, Components::TerrainVolumeShape::Rectangle);
-    EXPECT_FLOAT_EQ(padVolume->RectHalfX, 34.0f);
-    EXPECT_FLOAT_EQ(padVolume->RectHalfZ, 22.0f);
-    EXPECT_FLOAT_EQ(padVolume->Falloff, 7.5f);
-    EXPECT_FLOAT_EQ(padVolume->Priority, 6.0f);
-    EXPECT_FALSE(padFlatten->UseVolumeHeight);
-    EXPECT_FLOAT_EQ(padFlatten->TargetHeight, 42.5f);
-
-    // Every noise field, each authored away from its default.
-    const auto dunes = FindByTag(world, "noise_dunes");
-    const auto* dunesNoise = world.GetComponent<Components::TerrainNoiseEffect>(dunes);
-    ASSERT_NE(dunesNoise, nullptr);
-    EXPECT_EQ(dunesNoise->Blend, Components::TerrainModifierBlend::Subtract);
-    EXPECT_FLOAT_EQ(dunesNoise->Frequency, 6.5f);
-    EXPECT_FLOAT_EQ(dunesNoise->Amplitude, 18.0f);
-    EXPECT_EQ(dunesNoise->Octaves, 3u);
-    EXPECT_EQ(dunesNoise->Seed, 91u);
-    EXPECT_FLOAT_EQ(dunesNoise->Lacunarity, 2.1f);
-    EXPECT_FLOAT_EQ(dunesNoise->Persistence, 0.45f);
-    EXPECT_FLOAT_EQ(dunesNoise->BlendSmoothing, 1.75f);
-
-    // The stamp is authored DISABLED: `enabled` is a shared base field and its
-    // carry-over onto the effect is what a scene turning a modifier off relies on.
-    const auto crater = FindByTag(world, "stamp_crater");
-    const auto* craterStamp = world.GetComponent<Components::TerrainStampEffect>(crater);
-    ASSERT_NE(craterStamp, nullptr);
-    EXPECT_FALSE(craterStamp->Enabled);
-    EXPECT_EQ(craterStamp->Blend, Components::TerrainModifierBlend::Max);
-    EXPECT_FLOAT_EQ(craterStamp->HeightScale, 22.0f);
-    EXPECT_FLOAT_EQ(craterStamp->Rotation, 37.0f);
-    EXPECT_FLOAT_EQ(craterStamp->BlendSmoothing, 2.5f);
-    EXPECT_EQ(craterStamp->StampAssetGuid.ToGuid(),
-              GUID("3f7c1d20-95a4-4e6b-9a11-6c8d2b4f0e77"));
-
-    const auto scree = FindByTag(world, "paint_scree");
-    const auto* screePaint = world.GetComponent<Components::TerrainPaintLayerEffect>(scree);
-    ASSERT_NE(screePaint, nullptr);
-    EXPECT_EQ(screePaint->LayerIndex, 2u);
-    EXPECT_FLOAT_EQ(screePaint->Strength, 0.65f);
-    EXPECT_TRUE(screePaint->Replace);
-
-    // A spline modifier's region is its spline, and Shape::Spline resolved
-    // through a fill — so it migrates to SplineArea, never SplinePath. Its
-    // flatten branch targets the height offset from the volume's own height.
-    const auto roadCut = FindByTag(world, "road_cut");
-    const auto* cutVolume = world.GetComponent<Components::TerrainModifierVolume>(roadCut);
-    const auto* cutFlatten = world.GetComponent<Components::TerrainFlattenEffect>(roadCut);
-    const auto* cutPaint = world.GetComponent<Components::TerrainPaintLayerEffect>(roadCut);
-    ASSERT_NE(cutVolume, nullptr);
-    ASSERT_NE(cutFlatten, nullptr);
-    ASSERT_NE(cutPaint, nullptr);
-    EXPECT_EQ(cutVolume->Shape, Components::TerrainVolumeShape::SplineArea);
-    EXPECT_FLOAT_EQ(cutVolume->Falloff, 7.5f);
-    EXPECT_FLOAT_EQ(cutVolume->Priority, 4.0f);
-    EXPECT_TRUE(cutFlatten->UseVolumeHeight);
-    EXPECT_FLOAT_EQ(cutFlatten->TargetHeight, 1.25f);
-    EXPECT_EQ(cutPaint->LayerIndex, 1u);
-    EXPECT_FLOAT_EQ(cutPaint->Strength, 0.45f);
-    // Spline painting replaced the layer so grass masks could exclude the path.
-    EXPECT_TRUE(cutPaint->Replace);
-
-    // flatten = false is the other branch: a height offset, and offset mode
-    // always accumulated whatever the block's blend said.
-    const auto roadBerm = FindByTag(world, "road_berm");
-    const auto* bermOffset = world.GetComponent<Components::TerrainHeightOffsetEffect>(roadBerm);
-    ASSERT_NE(bermOffset, nullptr);
-    EXPECT_FLOAT_EQ(bermOffset->Offset, -2.5f);
-    EXPECT_EQ(bermOffset->Blend, Components::TerrainModifierBlend::Add);
-    EXPECT_EQ(world.GetComponent<Components::TerrainFlattenEffect>(roadBerm), nullptr);
-    EXPECT_EQ(world.GetComponent<Components::TerrainPaintLayerEffect>(roadBerm), nullptr);
-}
-
-// The conversion changes what a re-save writes, and a scene nobody re-saves
-// converts again on every load — so it reports, once per scene file.
-TEST(SceneIO, LoadLegacyTerrainModifierScene_ReportsTheMigration)
-{
-    // Its own copy: the warn-once set is keyed on the scene path and lives for
-    // the process, so loading the staged fixture here would read whichever test
-    // ran first rather than the warning.
-    const auto scenePath = CopySceneToTemp(LegacyModifierFixturePath(), "legacy_modifiers_warn.scene");
-    ASSERT_FALSE(scenePath.empty());
-    Scene::EnsureTerrainSceneSchemasRegistered();
+    const auto scenePath = MakeTempPath("terrain_removed_modifier_blocks.scene");
+    const std::string src =
+        "[scene name=\"RemovedTerrainModifierBlocks\" version=1]\n"
+        "\n"
+        "[entity id=\"pad\"]\n"
+        "TerrainFlattenModifier.radius = 30\n"
+        "TerrainFlattenModifier.targetHeight = 12\n"
+        "\n"
+        "[entity id=\"approach\"]\n"
+        "TerrainCorridorEffect.group = \"Approaches\"\n"
+        "TerrainCorridorEffect.targetHeight = 2.5\n";
 
     std::vector<std::string> logLines;
-    ScopedEngineLogCapture capture(&logLines);
-
-    // Positive control on the instrument before any zero is read out of it.
-    Logger::Log::Warning("SceneIO legacy-modifier capture self test");
+    TestLog::ScopedEngineLogCapture capture(&logLines, Logger::LogLevel::Warning);
+    Logger::Log::Warning("SceneIO removed-modifier capture self test");
     Logger::Log::Flush();
-    ASSERT_EQ(CountLinesContaining(logLines, "SceneIO legacy-modifier capture self test"), 1u)
-        << "the log capture is not receiving engine warnings";
+    ASSERT_EQ(TestLog::CountLinesContaining(logLines, "SceneIO removed-modifier capture self test"), 1u)
+        << "the capture is not receiving engine warnings";
     logLines.clear();
 
-    ECS::World world;
-    Scene::SceneReadOptions opts;
-    Scene::SceneInstantiateOptions instantiateOptions;
-    instantiateOptions.ClearWorldFirst = true;
-    opts.AssetRootOverride = scenePath.parent_path();
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, opts, instantiateOptions);
-    ASSERT_TRUE(readResult)
-        << readResult.Error->message;
+    ECS::World w;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(w, scenePath, src);
     Logger::Log::Flush();
+    EXPECT_TRUE(report.skips.empty());
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "no registered type is named 'TerrainFlattenModifier'"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "no registered type is named 'TerrainCorridorEffect'"), 1u);
 
-    EXPECT_EQ(CountLinesContaining(logLines, "retired pre-volume terrain modifier"), 1u)
-        << "seven legacy blocks across seven entities must report once for the scene, not once "
-           "each and not never";
-    EXPECT_NE(FirstLineContaining(logLines, "retired pre-volume terrain modifier")
-                  .find(scenePath.string()),
-              std::string::npos)
-        << "the report must name the scene, which is what points at the file to re-save";
-}
-
-// The real-content counterpart to the fixture above: an authored project scene,
-// saved in the volume model, so it neither carries a retired block nor converts
-// anything on load. A retirement whose warning fires on authored content is a
-// warning people learn to ignore, and a block left in a saved scene is a
-// conversion running on every load forever.
-TEST(SceneIO, AuthoredProjectScenesCarryNoRetiredTerrainModifierBlock)
-{
-    const auto scenesDir = ResolveStagedFixturePath("Tests/Projects/Biggles/Assets/Scenes");
-    ASSERT_TRUE(std::filesystem::is_directory(scenesDir)) << scenesDir.string();
-
-    std::vector<std::filesystem::path> scenes;
-    for (const auto& entry : std::filesystem::directory_iterator(scenesDir))
-        if (entry.is_regular_file() && entry.path().extension() == ".scene")
-            scenes.push_back(entry.path());
-    ASSERT_FALSE(scenes.empty()) << "no staged project scene to check — " << scenesDir.string();
-
-    for (const auto& scene : scenes)
+    const std::pair<const char*, const char*> kept[] = {{"pad", "TerrainFlattenModifier"},
+                                                        {"approach", "TerrainCorridorEffect"}};
+    for (const auto& [tag, blockName] : kept)
     {
-        std::string text;
-        ASSERT_TRUE(ReadFile(scene, text)) << scene.string();
-        for (const char* blockName : kRetiredModifierBlockNames)
-            EXPECT_EQ(text.find(blockName), std::string::npos)
-                << scene.filename().string() << " still carries " << blockName
-                << " — load it in the editor and re-save it";
+        const auto e = FindByTag(w, tag);
+        ASSERT_TRUE(e.IsValid()) << tag;
+        EXPECT_EQ(w.GetComponent<Components::TerrainModifierVolume>(e), nullptr) << tag;
+        EXPECT_EQ(w.GetComponent<Components::TerrainFlattenEffect>(e), nullptr) << tag;
+        ASSERT_EQ(w.GetUnresolvedComponents().Map().count(e), 1u) << tag;
+        EXPECT_EQ(w.GetUnresolvedComponents().Map().at(e).front().Name, blockName);
     }
 
-    // The load half. A file grep says nothing about what the loader does with
-    // the scene; this is the assertion that the retirement stays quiet on it.
-    const auto landscape = CopySceneToTemp(scenesDir / "Lanscape.scene", "biggles_quiet.scene");
-    ASSERT_FALSE(landscape.empty());
-    Scene::EnsureTerrainSceneSchemasRegistered();
-
-    std::vector<std::string> logLines;
-    ScopedEngineLogCapture capture(&logLines);
-
-    Logger::Log::Warning("SceneIO project-scene capture self test");
-    Logger::Log::Flush();
-    ASSERT_EQ(CountLinesContaining(logLines, "SceneIO project-scene capture self test"), 1u)
-        << "the log capture is not receiving engine warnings — the zero below would be false";
-    logLines.clear();
-
-    ECS::World world;
-    Scene::SceneReadOptions opts;
-    Scene::SceneInstantiateOptions instantiateOptions;
-    instantiateOptions.ClearWorldFirst = true;
-    opts.AssetRootOverride = landscape.parent_path();
-    const auto readResult = Scene::ReadSceneInto(world, landscape, opts, instantiateOptions);
-    ASSERT_TRUE(readResult)
-        << readResult.Error->message;
-    Logger::Log::Flush();
-
-    EXPECT_EQ(CountLinesContaining(logLines, "retired pre-volume terrain modifier"), 0u)
-        << FirstLineContaining(logLines, "retired pre-volume terrain modifier");
-
-    // ... and the terrain the re-save was supposed to preserve is still authored:
-    // a clean-up that dropped the modifier would also pass every check above.
-    const auto flatMiddle = FindByTag(world, "flat_middle");
-    ASSERT_TRUE(flatMiddle.IsValid());
-    const auto* volume = world.GetComponent<Components::TerrainModifierVolume>(flatMiddle);
-    ASSERT_NE(volume, nullptr);
-    EXPECT_EQ(volume->Shape, Components::TerrainVolumeShape::Circle);
-    EXPECT_FLOAT_EQ(volume->Radius, 75.0f);
-    EXPECT_FLOAT_EQ(volume->Falloff, 100.0f);
-
-    const auto* flatten = world.GetComponent<Components::TerrainFlattenEffect>(flatMiddle);
-    const auto* noise = world.GetComponent<Components::TerrainNoiseEffect>(flatMiddle);
-    ASSERT_NE(flatten, nullptr);
-    ASSERT_NE(noise, nullptr);
-    EXPECT_TRUE(flatten->UseVolumeHeight);
-    EXPECT_FLOAT_EQ(noise->Amplitude, 5.0f);
-    EXPECT_LT(flatten->StackOrder, noise->StackOrder);
-    EXPECT_FLOAT_EQ(noise->ErosionStrength, 0.0f);
+    const auto savedPath = MakeTempPath("terrain_removed_modifier_blocks_saved.scene");
+    ASSERT_TRUE(Scene::WriteSceneFile(w, savedPath, Scene::SceneWriteOptions{}));
+    std::string text;
+    ASSERT_TRUE(ReadFile(savedPath, text));
+    EXPECT_NE(text.find("TerrainFlattenModifier.targetHeight = 12\n"), std::string::npos) << text;
+    EXPECT_NE(text.find("TerrainCorridorEffect.group = \"Approaches\"\n"), std::string::npos) << text;
 }
 
 // The committed project scene renders with the engine's default look, which it does not author.
@@ -11440,9 +13168,74 @@ class ScopedSplineService
 // can hold it as "assets".
 bool IsAssetFolderName(const std::filesystem::path& name)
 {
-    const std::string text = name.string();
-    return text.size() == 6 && std::equal(text.begin(), text.end(), "assets",
-                                          [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+    return EqualsIgnoreCase(name.string(), "assets");
+}
+
+// Reads the committed scene `file` of the repository `repo` into `world`. The scene resolves its asset references
+// against its own project's Assets folder and the editor's, as the editor does; a path reference must name a file on
+// disk.
+Scene::SceneInstantiateResult ReadCommittedScene(ECS::World& world, const std::filesystem::path& file,
+                                                 const std::filesystem::path& repo)
+{
+    const std::filesystem::path editorAssets = repo / "Apps/Editor/Assets";
+    std::filesystem::path assetRoot = file.parent_path();
+    while (!IsAssetFolderName(assetRoot.filename()) && assetRoot != repo)
+        assetRoot = assetRoot.parent_path();
+    if (assetRoot == repo)
+        assetRoot = file.parent_path();
+
+    FakeAssetResolver resolver;
+    resolver.SetRoot(assetRoot);
+    resolver.SetMintRequiresFileOnDisk(true);
+    if (assetRoot != editorAssets)
+        resolver.AddMountRoot(editorAssets);
+
+    Scene::SceneReadOptions opts{};
+    opts.AssetResolver = &resolver;
+    opts.AssetRootOverride = assetRoot;
+    opts.ProjectRoot = assetRoot.parent_path();
+    return Scene::ReadSceneInto(world, file, opts);
+}
+
+// The committed scene and prefab files under the folders of the repository that hold them.
+std::vector<std::filesystem::path> CommittedScenesAndPrefabs(const std::filesystem::path& repo)
+{
+    std::vector<std::filesystem::path> scenes;
+    for (const char* root : {"Apps", "Engine/Tests/Fixtures", "Tests/Projects", "Tests/EditorHarness", "Tools/Web"})
+    {
+        std::error_code error;
+        for (std::filesystem::recursive_directory_iterator entries(repo / root, error), end; !error && entries != end;
+             entries.increment(error))
+        {
+            const std::filesystem::path extension = entries->path().extension();
+            if (entries->is_regular_file() && (extension == ".scene" || extension == ".prefab"))
+                scenes.push_back(entries->path());
+        }
+        EXPECT_FALSE(error) << "cannot list committed scenes under " << (repo / root).generic_string() << ": "
+                            << error.message();
+    }
+    return scenes;
+}
+
+// True when the block of the entity `id` in the scene text `text` holds a line whose key is `key`, without case.
+bool EntityBlockHoldsKey(const std::string& text, std::string_view id, std::string_view key)
+{
+    const std::string header = "[entity id=\"" + std::string(id) + "\"";
+    std::size_t at = text.find(header);
+    if (at == std::string::npos)
+        return false;
+    at = text.find('\n', at);
+    while (at != std::string::npos && at + 1 < text.size() && text[at + 1] != '[')
+    {
+        const std::size_t end = text.find('\n', at + 1);
+        const std::string_view line = std::string_view(text).substr(at + 1, end == std::string::npos ? std::string::npos
+                                                                                                      : end - at - 1);
+        const std::size_t equals = line.find('=');
+        if (equals != std::string_view::npos && EqualsIgnoreCase(TrimWhitespaceView(line.substr(0, equals)), key))
+            return true;
+        at = end;
+    }
+    return false;
 }
 } // namespace
 
@@ -11457,7 +13250,6 @@ TEST(SceneIO, CommittedScenesLoadWithNoSkippedFieldAndNoUnknownComponent)
     const ScopedSplineService splines;
 
     const std::filesystem::path repo(GE_REPO_SOURCE_DIR);
-    const std::filesystem::path editorAssets = repo / "Apps/Editor/Assets";
     int scenes = 0;
     for (const char* root : {"Apps", "Engine/Tests/Fixtures", "Tests/Projects", "Tests/EditorHarness", "Tools/Web"})
     {
@@ -11471,24 +13263,8 @@ TEST(SceneIO, CommittedScenesLoadWithNoSkippedFieldAndNoUnknownComponent)
                 continue;
             ++scenes;
             const auto relative = entry.path().lexically_relative(repo).generic_string();
-            std::filesystem::path assetRoot = entry.path().parent_path();
-            while (!IsAssetFolderName(assetRoot.filename()) && assetRoot != repo)
-                assetRoot = assetRoot.parent_path();
-            if (assetRoot == repo)
-                assetRoot = entry.path().parent_path();
-
-            FakeAssetResolver resolver;
-            resolver.SetRoot(assetRoot);
-            resolver.SetMintRequiresFileOnDisk(true);
-            if (assetRoot != editorAssets)
-                resolver.AddMountRoot(editorAssets);
-
             ECS::World world;
-            Scene::SceneReadOptions opts{};
-            opts.AssetResolver = &resolver;
-            opts.AssetRootOverride = assetRoot;
-            opts.ProjectRoot = assetRoot.parent_path();
-            const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, entry.path(), opts);
+            const Scene::SceneInstantiateResult readResult = ReadCommittedScene(world, entry.path(), repo);
             const Scene::SceneDegradation& degradation = readResult.Degradation;
             if (!readResult)
             {
@@ -11504,6 +13280,335 @@ TEST(SceneIO, CommittedScenesLoadWithNoSkippedFieldAndNoUnknownComponent)
         }
     }
     EXPECT_GT(scenes, 0) << "no committed scene found under " << repo.generic_string();
+}
+
+// Design driven fields 3e: no committed scene or prefab holds a line of a field that another component drives, such
+// as the rotation and the color of a sun that a Sky Environment drives. A save leaves such a line out, so a file that
+// held one would change at its first save with no edit.
+TEST(SceneIO, CommittedScenesHoldNoLineOfAFieldThatAnotherComponentDrives)
+{
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    const ScopedSplineService splines;
+    const std::filesystem::path repo(GE_REPO_SOURCE_DIR);
+    int drivenFields = 0;
+    for (const std::filesystem::path& file : CommittedScenesAndPrefabs(repo))
+    {
+        const auto relative = file.lexically_relative(repo).generic_string();
+        ECS::World world;
+        const Scene::SceneInstantiateResult readResult = ReadCommittedScene(world, file, repo);
+        if (!readResult)
+        {
+            ADD_FAILURE() << relative << ": " << readResult.Error->message;
+            continue;
+        }
+        Scene::DrivenFieldList list;
+        Scene::CollectDrivenFields(world, list);
+        std::ifstream stream(file, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+        for (const Scene::DrivenFieldList::Entry& entry : list.Entries)
+        {
+            const auto* tag = world.GetComponent<Components::SceneEntityTag>(entry.Target);
+            const std::string_view token = Scene::SceneSchemaRegistry::SchemaTokenForComponentType(entry.TargetType);
+            if (!tag || token.empty())
+                continue;
+            ++drivenFields;
+            const std::string key = std::string(token) + "." + entry.Property;
+            EXPECT_FALSE(EntityBlockHoldsKey(text, tag->View(), key))
+                << relative << ": the entity " << tag->View() << " holds " << key << ", which another component sets "
+                << "each frame. Delete the line.";
+        }
+    }
+    ::testing::Test::RecordProperty("DrivenFields", drivenFields);
+    EXPECT_GT(drivenFields, 0) << "no committed scene holds a driven field, so the test checks nothing";
+}
+
+// The tiled-stream fixture (Engine/Tests/Fixtures/TerrainTiledStream, made by its generate_fixture.py):
+// one 8192 m terrain at 1 sample a meter, which streams as 8 x 8 tiles, and one copy of the 32 modifier
+// volumes of ComposedIsland-mintgate.scene on each of the 13 tiles the camera path crosses.
+TEST(SceneIO, TiledStreamFixtureHasEightByEightTilesAndModifiersOnEveryPathTile)
+{
+    const auto scenePath =
+        ResolveStagedFixturePath("Engine/Tests/Fixtures/TerrainTiledStream/Assets/Scenes/TiledStream.scene");
+    ASSERT_TRUE(std::filesystem::exists(scenePath)) << scenePath.string();
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    const ScopedSplineService splines;
+
+    ECS::World world;
+    Scene::SceneReadOptions opts;
+    opts.AssetRootOverride = scenePath.parent_path().parent_path();
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, opts);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+
+    const auto* terrain = world.GetComponent<Components::Terrain>(FindByTag(world, "terrain"));
+    ASSERT_NE(terrain, nullptr);
+    const TerrainECS::TerrainSizingPlan plan =
+        TerrainECS::DeriveTerrainSizingPlan(terrain->SizeX, terrain->SizeZ, terrain->SamplesPerMeter);
+    constexpr uint32 kTilesPerAxis = 8;
+    EXPECT_EQ(plan.TilesPerAxisX, kTilesPerAxis);
+    EXPECT_EQ(plan.TilesPerAxisZ, kTilesPerAxis);
+
+    // A local volume belongs to the tile under its entity position: the copies are moved by their
+    // tile's centre, and a spline's points are local to that position.
+    uint32 globalVolumes = 0;
+    std::vector<Mathematics::WorldPosition> localVolumePositions;
+    world.Query<ECS::Read<Components::TerrainModifierVolume>, ECS::Read<Components::Transform>>().Each(
+        [&globalVolumes, &localVolumePositions](const Components::TerrainModifierVolume& volume,
+                                                const Components::Transform& transform)
+        {
+            if (volume.Shape == Components::TerrainVolumeShape::Global)
+                ++globalVolumes;
+            else
+                localVolumePositions.push_back(transform.GetPosition());
+        });
+    EXPECT_EQ(globalVolumes, 2u) << "the Generated noise and the surface rules";
+
+    uint32 volumesPerTile[kTilesPerAxis][kTilesPerAxis] = {};
+    for (const Mathematics::WorldPosition& position : localVolumePositions)
+    {
+        const double tileX = std::floor((position.X + terrain->SizeX * 0.5) / plan.TileWorldSize);
+        const double tileZ = std::floor((position.Z + terrain->SizeZ * 0.5) / plan.TileWorldSize);
+        ASSERT_TRUE(tileX >= 0.0 && tileX < kTilesPerAxis && tileZ >= 0.0 && tileZ < kTilesPerAxis)
+            << "a modifier volume outside the terrain at (" << position.X << ", " << position.Z << ')';
+        ++volumesPerTile[static_cast<uint32>(tileZ)][static_cast<uint32>(tileX)];
+    }
+
+    constexpr uint32 kPathTiles = 13;
+    constexpr uint32 kModifiersPerTile = 32;
+    uint32 tilesWithModifiers = 0;
+    for (uint32 tileZ = 0; tileZ < kTilesPerAxis; ++tileZ)
+    {
+        for (uint32 tileX = 0; tileX < kTilesPerAxis; ++tileX)
+        {
+            if (volumesPerTile[tileZ][tileX] == 0)
+                continue;
+            ++tilesWithModifiers;
+            EXPECT_EQ(volumesPerTile[tileZ][tileX], kModifiersPerTile) << "tile " << tileX << ',' << tileZ;
+        }
+    }
+    EXPECT_EQ(tilesWithModifiers, kPathTiles);
+}
+
+namespace
+{
+// True when the probe accepts a camera at `point`, by the rule of ReflectionProbeSystem::Update: with box
+// projection the point is inside the unit box under the transform; without it, inside the ellipsoid that
+// the box bounds.
+bool ProbeVolumeHolds(const Components::ReflectionProbe& probe, const Components::Transform& transform,
+                      const Mathematics::WorldPosition& point)
+{
+    const Mathematics::Vector3 scale = transform.GetScale();
+    const Mathematics::Vector3 local = transform.GetRotation().Conjugated().Rotate(point - transform.GetPosition());
+    const float32 nx = local.x / (scale.x * 0.5f);
+    const float32 ny = local.y / (scale.y * 0.5f);
+    const float32 nz = local.z / (scale.z * 0.5f);
+    if (probe.BoxProjection)
+        return std::abs(nx) <= 1.0f && std::abs(ny) <= 1.0f && std::abs(nz) <= 1.0f;
+    return nx * nx + ny * ny + nz * nz <= 1.0f;
+}
+
+// The regular file that `relative` names under `root`, when the disk spells each name as `relative` does: a name in
+// another letter case is not found, as on a case-sensitive file system, also where the file system ignores case.
+std::filesystem::path FindFileSpelledExactly(const std::filesystem::path& root, const std::filesystem::path& relative)
+{
+    const std::filesystem::path file = FileSystem::PathAsOnDisk(root / relative);
+    std::error_code error;
+    const bool spelledSo = file.lexically_relative(FileSystem::PathAsOnDisk(root)) == relative;
+    return spelledSo && std::filesystem::is_regular_file(file, error) ? file : std::filesystem::path{};
+}
+
+// Adds each path that `file` names, as the export's dependency walk reads it, with `file` beside it.
+void AddPathsNamedBy(std::vector<std::pair<std::string, std::filesystem::path>>& named,
+                     const std::filesystem::path& file, AssetType type)
+{
+    AssetMetadata md{};
+    md.Guid = GUID::Derive(GUID::Null(), PathToUtf8(file));
+    md.Type = type;
+    md.Path = file;
+    md.Name = PathToUtf8(file.stem());
+    md.Extension = PathToUtf8(file.extension());
+    for (std::string& path : AssetDependencyExtractor::ExtractDependencies(md).DependencyPaths)
+        named.emplace_back(std::move(path), file);
+}
+} // namespace
+
+// The handle frame bench (Engine/Tests/Fixtures/HandleFrameBench, made by its generate_fixture.py) holds what
+// its timing pose reads: buoyant bodies for the buoyancy queries, the water interaction map and the
+// extraction's movers, animated skinned models for the always-refresh set, emitters for the particle caches,
+// and a probe that accepts the camera of the pose `harbor/dock`. A count that drops makes the pose read less.
+TEST(SceneIO, HandleFrameBenchHoldsTheContentItsPoseReads)
+{
+    constexpr uint32 kCrates = 1024;
+    constexpr uint32 kFoxes = 256;
+    constexpr uint32 kEmitters = 256;
+    constexpr uint32 kOceans = 1;
+    constexpr uint32 kProbesHoldingCamera = 1;
+
+    const auto scenePath =
+        ResolveStagedFixturePath("Engine/Tests/Fixtures/HandleFrameBench/Assets/Scenes/HandleFrame.scene");
+    ASSERT_TRUE(std::filesystem::exists(scenePath)) << scenePath.string();
+
+    // The resolver gives the Fox model a GUID only because its file is in the fixture.
+    const std::filesystem::path assetRoot = scenePath.parent_path().parent_path();
+    FakeAssetResolver resolver;
+    resolver.SetRoot(assetRoot);
+    resolver.SetMintRequiresFileOnDisk(true);
+    ECS::World world;
+    Scene::SceneReadOptions opts;
+    opts.AssetResolver = &resolver;
+    opts.AssetRootOverride = assetRoot;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, opts);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+
+    uint32 buoyantBodies = 0;
+    world.Query<ECS::Read<Components::OceanBuoyancy>, ECS::Read<Components::PhysicsBody>,
+                ECS::Read<Components::BoxColliderShape>>()
+        .Each(
+            [&buoyantBodies](const Components::OceanBuoyancy&, const Components::PhysicsBody& body,
+                             const Components::BoxColliderShape&)
+            {
+                if (body.motionType == Physics::MotionType::Dynamic && !body.allowSleep)
+                    ++buoyantBodies;
+            });
+    EXPECT_EQ(buoyantBodies, kCrates) << "awake dynamic bodies with buoyancy and a box collider";
+
+    uint32 waterInteractions = 0;
+    world.Query<ECS::Read<Components::OceanWaterInteraction>, ECS::Read<Components::OceanBuoyancy>>().Each(
+        [&waterInteractions](const Components::OceanWaterInteraction&, const Components::OceanBuoyancy&)
+        { ++waterInteractions; });
+    EXPECT_EQ(waterInteractions, kCrates) << "crates that keep an entry in the water interaction map";
+
+    uint32 playingAnimators = 0;
+    uint32 animatedModels = 0;
+    world.Query<ECS::Read<Components::Animator>, ECS::Read<Components::MeshRenderer>>().Each(
+        [&playingAnimators, &animatedModels](const Components::Animator& animator, const Components::MeshRenderer& renderer)
+        {
+            if (!animator.active || animator.AssignedAnimation().empty())
+                return;
+            ++playingAnimators;
+            if (!renderer.modelAssetGuid.ToGuid().IsNull())
+                ++animatedModels;
+        });
+    EXPECT_EQ(playingAnimators, kFoxes) << "animators that play a clip";
+    EXPECT_EQ(animatedModels, kFoxes) << "of those, renderers with a model";
+
+    uint32 emitters = 0;
+    world.Query<ECS::Read<Components::ParticleEmitter3D>>().Each([&emitters](const Components::ParticleEmitter3D&)
+                                                                  { ++emitters; });
+    EXPECT_EQ(emitters, kEmitters);
+
+    uint32 oceans = 0;
+    world.Query<ECS::Read<Components::OceanSurface>>().Each([&oceans](const Components::OceanSurface&) { ++oceans; });
+    EXPECT_EQ(oceans, kOceans);
+
+    std::ifstream posesFile(assetRoot.parent_path() / "Poses.json");
+    const nlohmann::json poses = nlohmann::json::parse(posesFile, nullptr, /*allow_exceptions=*/false);
+    const nlohmann::json position = poses.value(nlohmann::json::json_pointer("/layouts/harbor/poses/dock/position"),
+                                                nlohmann::json::array());
+    ASSERT_EQ(position.size(), 3u) << "Poses.json holds no position for harbor/dock";
+    const Mathematics::WorldPosition camera{position[0].get<double>(), position[1].get<double>(),
+                                            position[2].get<double>()};
+    uint32 probesHoldingCamera = 0;
+    world.Query<ECS::Read<Components::ReflectionProbe>, ECS::Read<Components::Transform>>().Each(
+        [&camera, &probesHoldingCamera](const Components::ReflectionProbe& probe, const Components::Transform& transform)
+        {
+            if (ProbeVolumeHolds(probe, transform, camera))
+                ++probesHoldingCamera;
+        });
+    EXPECT_EQ(probesHoldingCamera, kProbesHoldingCamera);
+}
+
+// Every path that the handle frame bench's scene, each prefab it instantiates and each material names, as the
+// export's dependency walk reads them, is a file of the fixture spelled in its letter case on disk. A name that
+// only a file system which ignores case finds loads on macOS and Windows and is missing on Linux.
+TEST(SceneIO, HandleFrameBenchNamesOnlyFilesItHoldsInTheirLetterCase)
+{
+    // The scene names 2 textures, a material and its 4 prefabs; the prefabs name 2 materials and the Fox model.
+    constexpr size_t kNamedPaths = 10;
+
+    const auto fixtureRoot = ResolveStagedFixturePath("Engine/Tests/Fixtures/HandleFrameBench");
+    const std::filesystem::path assetRoot = fixtureRoot / "Assets";
+    const std::string startupScene = LoadGameConfig(fixtureRoot / "game.config").startupScene;
+    const std::filesystem::path scenePath = FindFileSpelledExactly(assetRoot, PathFromUtf8(startupScene));
+    ASSERT_FALSE(scenePath.empty()) << "game.config names \"" << startupScene << "\", no file spelled so";
+
+    // Each path, with the file that names it.
+    std::vector<std::pair<std::string, std::filesystem::path>> named;
+    AddPathsNamedBy(named, scenePath, AssetType::Scene);
+
+    // The paths of a prefab or a material join the list as its file is found.
+    for (size_t i = 0; i < named.size(); ++i)
+    {
+        const std::string path = named[i].first;
+        const std::filesystem::path namedBy = named[i].second;
+        const std::filesystem::path file = FindFileSpelledExactly(assetRoot, PathFromUtf8(path));
+        EXPECT_FALSE(file.empty()) << "\"" << path << "\", named by "
+                                   << PathToUtf8(namedBy.lexically_relative(assetRoot))
+                                   << ", is no file under " << PathToUtf8(assetRoot) << " spelled in that letter case";
+        if (file.extension() == ".prefab")
+            AddPathsNamedBy(named, file, AssetType::Prefab);
+        else if (file.extension() == ".material")
+            AddPathsNamedBy(named, file, AssetType::Material);
+    }
+    EXPECT_EQ(named.size(), kNamedPaths);
+}
+
+// The values of generate_fixture.py that set what the fixture measures: the streaming radius, the far
+// clip, and the camera path from tile (0,2) east along the row to tile (7,2), then north-west to tile (2,7).
+TEST(SceneIO, TiledStreamFixtureKeepsItsStreamingRadiusFarClipAndCameraPath)
+{
+    const auto assetRoot = ResolveStagedFixturePath("Engine/Tests/Fixtures/TerrainTiledStream/Assets");
+    const auto scenePath = assetRoot / "Scenes/TiledStream.scene";
+    ASSERT_TRUE(std::filesystem::exists(scenePath)) << scenePath.string();
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    const ScopedSplineService splines;
+
+    ECS::World world;
+    Scene::SceneReadOptions opts;
+    opts.AssetRootOverride = assetRoot;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, opts);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+
+    constexpr float32 kStreamingRadius = 2048.0f;
+    constexpr float32 kFarClip = 1000.0f;
+    const auto* terrain = world.GetComponent<Components::Terrain>(FindByTag(world, "terrain"));
+    ASSERT_NE(terrain, nullptr);
+    EXPECT_EQ(terrain->StreamingRadius, kStreamingRadius);
+    const auto* camera = world.GetComponent<Components::Camera>(FindByTag(world, "main_camera"));
+    ASSERT_NE(camera, nullptr);
+    EXPECT_EQ(camera->FarZ, kFarClip);
+
+    std::ifstream file(assetRoot / "Timelines/TiledStreamPath.timeline");
+    const nlohmann::json document = nlohmann::json::parse(file, nullptr, /*allow_exceptions=*/false);
+    Animation::Timeline timeline;
+    std::string error;
+    ASSERT_TRUE(Animation::LoadTimelineFromJson(document, timeline, &error)) << error;
+    const auto path = std::find_if(timeline.Tracks.begin(), timeline.Tracks.end(),
+                                   [](const Animation::TimelineTrack& track)
+                                   { return track.Type == Animation::TimelineTrackType::Position3D; });
+    ASSERT_NE(path, timeline.Tracks.end());
+    // The keys: the start, the end of the hold at the start, the corner at tile (7,2), the end.
+    constexpr std::size_t kPathKeyCount = 4;
+    constexpr std::size_t kCornerKey = 2;
+    ASSERT_EQ(path->ValueKeys.size(), kPathKeyCount);
+
+    constexpr float32 kPathEndSeconds = 298.175469f;
+    constexpr float32 kTimeTolerance = 1.0e-3f;
+    const Mathematics::Vector3 pathStart(-3584.0f, 300.0f, -1536.0f);
+    const Mathematics::Vector3 pathCorner(3584.0f, 300.0f, -1536.0f);
+    const Mathematics::Vector3 pathEnd(-1536.0f, 300.0f, 3584.0f);
+    const Animation::TimelineValueKey& first = path->ValueKeys.front();
+    const Animation::TimelineValueKey& corner = path->ValueKeys[kCornerKey];
+    const Animation::TimelineValueKey& last = path->ValueKeys.back();
+    EXPECT_EQ(corner.Value[0], pathCorner.x);
+    EXPECT_EQ(corner.Value[1], pathCorner.y);
+    EXPECT_EQ(corner.Value[2], pathCorner.z);
+    EXPECT_NEAR(last.Time, kPathEndSeconds, kTimeTolerance);
+    EXPECT_EQ(first.Value[0], pathStart.x);
+    EXPECT_EQ(first.Value[1], pathStart.y);
+    EXPECT_EQ(first.Value[2], pathStart.z);
+    EXPECT_EQ(last.Value[0], pathEnd.x);
+    EXPECT_EQ(last.Value[1], pathEnd.y);
+    EXPECT_EQ(last.Value[2], pathEnd.z);
 }
 
 TEST(SceneIO, SaveThenLoad_RoundTripTerrainNoiseErosionFields)
@@ -11522,7 +13627,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripTerrainNoiseErosionFields)
     w1.AddComponentImmediate(e, volume);
 
     Components::TerrainNoiseEffect noise{};
-    noise.Frequency = 6.5f;
+    noise.FeatureSize = 37.5f;
     noise.Amplitude = 14.0f;
     // Every erosion field set to something distinct from its default, so a field
     // dropped from either the writer or the reader shows up as a mismatch rather
@@ -11540,6 +13645,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripTerrainNoiseErosionFields)
 
     std::string saved;
     ASSERT_TRUE(ReadFile(scenePath, saved));
+    EXPECT_NE(saved.find("TerrainNoiseEffect.featureSize = 37.5\n"), std::string::npos) << saved;
     EXPECT_NE(saved.find("TerrainNoiseEffect.erosionStrength = "), std::string::npos);
     EXPECT_NE(saved.find("TerrainNoiseEffect.erosionOctaves = 6"), std::string::npos);
     EXPECT_NE(saved.find("TerrainNoiseEffect.erosionEdgeRounding = "), std::string::npos);
@@ -11553,7 +13659,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripTerrainNoiseErosionFields)
     ASSERT_TRUE(loaded.IsValid());
     const auto* out = w2.GetComponent<Components::TerrainNoiseEffect>(loaded);
     ASSERT_NE(out, nullptr);
-    EXPECT_FLOAT_EQ(out->Frequency, 6.5f);
+    EXPECT_FLOAT_EQ(out->FeatureSize, 37.5f);
     EXPECT_FLOAT_EQ(out->Amplitude, 14.0f);
     EXPECT_FLOAT_EQ(out->ErosionStrength, 0.85f);
     EXPECT_EQ(out->ErosionOctaves, 6u);
@@ -11564,178 +13670,596 @@ TEST(SceneIO, SaveThenLoad_RoundTripTerrainNoiseErosionFields)
     EXPECT_FLOAT_EQ(out->ErosionFade, 0.55f);
 }
 
-// TerrainCorridorEffect is RETIRED — the corridor dissolved into a Flatten whose
-// blend is Average plus the volume's own StationSpacing — but scenes written
-// before that carry the old block, so the schema keeps the retired NAME and
-// translates it on the way in.
-//
-// The failure this guards is SILENT LOSS ON SAVE, and it needs BOTH halves. A
-// schema that simply stopped recognising the name would let those entities load
-// without the effect and then be written back without it: a road network that
-// quietly stops grading, with no error anywhere. So this asserts the fold on the
-// way IN and then saves, and requires the new form on disk and no trace of the
-// old one.
-TEST(SceneIO, LoadRetiredTerrainCorridor_FoldsIntoAPooledFlattenAndSavesInTheNewForm)
+// A save writes a terrain float as the shortest text that loads back to the same value, so a load and a
+// save keep a converted Feature Size as it was written.
+TEST(SceneIO, LoadThenSave_KeepsATerrainFloatThatNeedsEightDigits)
 {
-    const auto scenePath = MakeTempPath("terrain_retired_corridor.scene");
+    const auto scenePath = MakeTempPath("terrain_noise_feature_size_digits.scene");
     Scene::EnsureTerrainSceneSchemasRegistered();
-
-    // Pre-dissolution scene text, with every corridor property set to something
-    // distinct from BOTH components' defaults, so a property dropped by either
-    // side of the fold shows up as a mismatch rather than as an agreeing default.
-    // stationSpacing is the one that changes owner: it was the corridor's, and it
-    // belongs to the volume now.
-    const std::string src =
-        "[scene name=\"RetiredCorridor\" version=1]\n"
-        "\n"
-        "[entity id=\"approach\"]\n"
-        "Transform.position = (0, 0, 0)\n"
-        "Transform.rotation = (0, 0, 0, 1)\n"
-        "Transform.scale = (1, 1, 1)\n"
-        "TerrainCorridorEffect.stackOrder = 3\n"
-        "TerrainCorridorEffect.group = \"Approaches\"\n"
-        "TerrainCorridorEffect.targetHeight = 2.5\n"
-        "TerrainCorridorEffect.useRouteHeight = true\n"
-        "TerrainCorridorEffect.respectClaims = false\n"
-        "TerrainCorridorEffect.stationSpacing = 0.25\n"
-        "TerrainModifierVolume.shape = 2\n"
-        "TerrainModifierVolume.falloff = 4\n"
-        "TerrainModifierVolume.priority = 7\n";
-    ASSERT_TRUE(WriteFile(scenePath, src));
-
-    ECS::World w1;
-    ASSERT_TRUE(Scene::ReadSceneInto(w1, scenePath,
-                                     Scene::SceneReadOptions{}));
-
-    const auto loaded = FindByTag(w1, "approach");
-    ASSERT_TRUE(loaded.IsValid());
-
-    const auto* flatten = w1.GetComponent<Components::TerrainFlattenEffect>(loaded);
-    ASSERT_NE(flatten, nullptr) << "the retired corridor did not fold into a flatten at all";
-    EXPECT_EQ(flatten->Blend, Components::TerrainModifierBlend::Average)
-        << "a corridor was always pooled, so the fold must pin Average — Set would make it "
-           "overwrite its neighbours instead of averaging with them";
-    EXPECT_EQ(Components::EffectPoolName(*flatten), std::string_view("Approaches"));
-    EXPECT_TRUE(flatten->UseVolumeHeight) << "useRouteHeight maps onto useVolumeHeight";
-    EXPECT_FLOAT_EQ(flatten->TargetHeight, 2.5f);
-    EXPECT_FALSE(flatten->RespectClaims);
-    EXPECT_EQ(flatten->StackOrder, 3);
-
-    // Geometry moved to the volume, and the volume's own block must not have
-    // clobbered it: saved scenes write component blocks in NAME order, so
-    // TerrainCorridorEffect is applied before TerrainModifierVolume.
-    const auto* volume = w1.GetComponent<Components::TerrainModifierVolume>(loaded);
-    ASSERT_NE(volume, nullptr);
-    EXPECT_FLOAT_EQ(volume->StationSpacing, 0.25f)
-        << "the corridor's station spacing must land on the volume and survive the volume block "
-           "that follows it";
-    EXPECT_EQ(volume->Shape, Components::TerrainVolumeShape::SplinePath);
-    EXPECT_FLOAT_EQ(volume->Falloff, 4.0f);
-    EXPECT_FLOAT_EQ(volume->Priority, 7.0f);
-
-    // SAVE. The retired schema serializes nothing; the flatten's own schema is
-    // what writes the entity now.
-    const auto savedPath = MakeTempPath("terrain_retired_corridor_saved.scene");
-    ASSERT_TRUE(Scene::WriteSceneFile(w1, savedPath, Scene::SceneWriteOptions{}));
-
-    std::string saved;
-    ASSERT_TRUE(ReadFile(savedPath, saved));
-    EXPECT_EQ(saved.find("TerrainCorridorEffect"), std::string::npos)
-        << "a re-saved scene must contain no trace of the retired component";
-    EXPECT_NE(saved.find("TerrainFlattenEffect.poolGroup = \"Approaches\""), std::string::npos);
-    EXPECT_NE(saved.find("TerrainFlattenEffect.blend = 8"), std::string::npos)
-        << "Average is blend id 8; the route must be written back as a POOLED flatten";
-    EXPECT_NE(saved.find("TerrainModifierVolume.stationSpacing = "), std::string::npos);
-
-    // And the round trip closes: loading what was written reproduces the entity.
-    ECS::World w2;
-    ASSERT_TRUE(Scene::ReadSceneInto(w2, savedPath,
-                                     Scene::SceneReadOptions{}));
-    const auto reloaded = FindByTag(w2, "approach");
-    ASSERT_TRUE(reloaded.IsValid());
-    const auto* out = w2.GetComponent<Components::TerrainFlattenEffect>(reloaded);
-    ASSERT_NE(out, nullptr) << "the route was lost on save — the failure this test exists for";
-    EXPECT_EQ(out->Blend, Components::TerrainModifierBlend::Average);
-    EXPECT_EQ(Components::EffectPoolName(*out), std::string_view("Approaches"));
-    EXPECT_FLOAT_EQ(out->TargetHeight, 2.5f);
-    EXPECT_TRUE(out->UseVolumeHeight);
-    EXPECT_FALSE(out->RespectClaims);
-    const auto* outVolume = w2.GetComponent<Components::TerrainModifierVolume>(reloaded);
-    ASSERT_NE(outVolume, nullptr);
-    EXPECT_FLOAT_EQ(outVolume->StationSpacing, 0.25f);
-}
-
-// An entity carrying BOTH a retired TerrainCorridorEffect and a
-// TerrainFlattenEffect is a conflict one component of a type per entity cannot
-// express, and the documented resolution is that the ROUTE wins, loudly. That
-// outcome must not depend on which block the file lists first: a saved scene
-// writes blocks in name order (corridor before flatten), a hand-edited one can
-// order them either way, and a resolution that flips with the order would make
-// the load warning a lie in one of the two.
-namespace
-{
-void ExpectRouteWinsOverAuthoredFlatten(const char* sceneName, const std::string& blocks)
-{
-    const auto scenePath = MakeTempPath(sceneName);
-    Scene::EnsureTerrainSceneSchemasRegistered();
-    const std::string src =
-        "[scene name=\"CorridorPlusFlatten\" version=1]\n"
-        "\n"
-        "[entity id=\"clash\"]\n"
-        "Transform.position = (0, 0, 0)\n"
-        "Transform.rotation = (0, 0, 0, 1)\n"
-        "Transform.scale = (1, 1, 1)\n"
-        + blocks +
-        "TerrainModifierVolume.shape = 2\n"
-        "TerrainModifierVolume.priority = 7\n";
-    ASSERT_TRUE(WriteFile(scenePath, src));
+    const std::string src = "[scene name=\"NoiseDigits\" version=1]\n"
+                            "\n"
+                            "[entity id=\"bumps\"]\n"
+                            "TerrainModifierVolume.shape = 1\n"
+                            "TerrainNoiseEffect.featureSize = 42.666668\n";
 
     ECS::World w;
-    ASSERT_TRUE(Scene::ReadSceneInto(w, scenePath,
-                                     Scene::SceneReadOptions{}));
-    const auto loaded = FindByTag(w, "clash");
-    ASSERT_TRUE(loaded.IsValid());
-
-    const auto* flatten = w.GetComponent<Components::TerrainFlattenEffect>(loaded);
-    ASSERT_NE(flatten, nullptr);
-    EXPECT_EQ(flatten->Blend, Components::TerrainModifierBlend::Average)
-        << "the route's pooled fold must win the slot";
-    EXPECT_EQ(Components::EffectPoolName(*flatten), std::string_view("Approaches"))
-        << "the surviving component must be the ROUTE's, not the authored flatten";
-    EXPECT_FLOAT_EQ(flatten->TargetHeight, 2.5f)
-        << "the authored flatten's target height must be dropped, as the load warning says";
-    EXPECT_FALSE(flatten->RespectClaims) << "the corridor's authored respectClaims must survive";
-}
-} // namespace
-
-TEST(SceneIO, RetiredCorridorPlusFlatten_RouteWinsWhenTheCorridorBlockComesFirst)
-{
-    // Name order — what every saved scene contains.
-    ExpectRouteWinsOverAuthoredFlatten(
-        "terrain_corridor_flatten_nameorder.scene",
-        "TerrainCorridorEffect.group = \"Approaches\"\n"
-        "TerrainCorridorEffect.targetHeight = 2.5\n"
-        "TerrainCorridorEffect.respectClaims = false\n"
-        "TerrainCorridorEffect.stationSpacing = 0.25\n"
-        "TerrainFlattenEffect.blend = 0\n"
-        "TerrainFlattenEffect.targetHeight = 99\n"
-        "TerrainFlattenEffect.poolGroup = \"HandAuthored\"\n"
-        "TerrainFlattenEffect.respectClaims = true\n");
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(w, scenePath, src);
+    EXPECT_TRUE(report.skips.empty());
+    const auto savedPath = MakeTempPath("terrain_noise_feature_size_digits_saved.scene");
+    ASSERT_TRUE(Scene::WriteSceneFile(w, savedPath, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(savedPath, saved));
+    EXPECT_NE(saved.find("TerrainNoiseEffect.featureSize = 42.666668\n"), std::string::npos) << saved;
 }
 
-TEST(SceneIO, RetiredCorridorPlusFlatten_RouteWinsWhenTheFlattenBlockComesFirst)
+// Saving and reloading a scene preserves NaN (with sign), infinities and -0 across a terrain schema,
+// a built-in schema and a reflected schema with no degradation skips.
+TEST(SceneIO, SaveAndLoad_PreservesNonFiniteAndNegativeZeroFloatsAcrossSchemas)
 {
-    // Hand-edited order: the flatten block precedes the corridor's.
-    ExpectRouteWinsOverAuthoredFlatten(
-        "terrain_corridor_flatten_handorder.scene",
-        "TerrainFlattenEffect.blend = 0\n"
-        "TerrainFlattenEffect.targetHeight = 99\n"
-        "TerrainFlattenEffect.poolGroup = \"HandAuthored\"\n"
-        "TerrainFlattenEffect.respectClaims = true\n"
-        "TerrainCorridorEffect.group = \"Approaches\"\n"
-        "TerrainCorridorEffect.targetHeight = 2.5\n"
-        "TerrainCorridorEffect.respectClaims = false\n"
-        "TerrainCorridorEffect.stationSpacing = 0.25\n");
+    Scene::EnsureBuiltInSchemasRegistered();
+    Scene::EnsureTerrainSceneSchemasRegistered();
+
+    constexpr float kPosNan = std::numeric_limits<float>::quiet_NaN();
+    const float kNegNan = -std::numeric_limits<float>::quiet_NaN();
+    constexpr float kPosInf = std::numeric_limits<float>::infinity();
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+    constexpr float kNegZero = -0.0f;
+
+    const auto scenePath = MakeTempPath("scene_float_special_values_roundtrip.scene");
+    ECS::World source;
+    const ECS::EntityHandle entity = source.CreateEntity();
+    ASSERT_TRUE(entity.IsValid());
+    source.AddComponentImmediate(entity, Components::SceneEntityTag{{'s', 'p', 'e', 'c', '\0'}});
+
+    Components::TerrainModifierVolume volume{};
+    volume.Shape = Components::TerrainVolumeShape::Global;
+    source.AddComponentImmediate(entity, volume);
+
+    Components::TerrainNoiseEffect noise{};
+    noise.Amplitude = kPosNan;
+    noise.FeatureSize = kNegNan;
+    noise.Lacunarity = kPosInf;
+    noise.Persistence = kNegInf;
+    noise.BlendSmoothing = kNegZero;
+    source.AddComponentImmediate(entity, noise);
+
+    Components::PhysicsBody body{};
+    body.mass = kPosNan;
+    body.linearDamping = kNegNan;
+    body.angularDamping = kPosInf;
+    body.gravityScale = kNegInf;
+    body.material.friction = kNegZero;
+    source.AddComponentImmediate(entity, body);
+
+    const float singleCases[] = {kPosNan, kPosInf, kNegInf, kNegZero};
+    constexpr std::string_view kSingleTags[] = {"lod0", "lod1", "lod2", "lod3"};
+    for (size_t caseIndex = 0; caseIndex < 4; ++caseIndex)
+    {
+        const ECS::EntityHandle probe = source.CreateEntity();
+        Components::SceneEntityTag tag{};
+        ASSERT_LT(kSingleTags[caseIndex].size(), sizeof(tag.value));
+        std::memcpy(tag.value, kSingleTags[caseIndex].data(), kSingleTags[caseIndex].size());
+        source.AddComponentImmediate(probe, tag);
+        Components::LODGroup lodGroup{};
+        lodGroup.Bias = singleCases[caseIndex];
+        source.AddComponentImmediate(probe, lodGroup);
+        Components::GroundStreamingSource streamingSource{};
+        streamingSource.Radius = singleCases[caseIndex];
+        source.AddComponentImmediate(probe, streamingSource);
+    }
+
+    ASSERT_TRUE(Scene::WriteSceneFile(source, scenePath, Scene::SceneWriteOptions{}));
+
+    ECS::World loaded;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(loaded, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    EXPECT_TRUE(readResult.Degradation.skips.empty());
+
+    const ECS::EntityHandle loadedEntity = FindByTag(loaded, "spec");
+    ASSERT_TRUE(loadedEntity.IsValid());
+
+    const auto* loadedNoise = loaded.GetComponent<Components::TerrainNoiseEffect>(loadedEntity);
+    ASSERT_NE(loadedNoise, nullptr);
+    EXPECT_TRUE(std::isnan(loadedNoise->Amplitude) && !std::signbit(loadedNoise->Amplitude));
+    EXPECT_TRUE(std::isnan(loadedNoise->FeatureSize) && std::signbit(loadedNoise->FeatureSize));
+    EXPECT_EQ(loadedNoise->Lacunarity, kPosInf);
+    EXPECT_EQ(loadedNoise->Persistence, kNegInf);
+    EXPECT_EQ(loadedNoise->BlendSmoothing, 0.0f);
+    EXPECT_TRUE(std::signbit(loadedNoise->BlendSmoothing));
+
+    const auto* loadedBody = loaded.GetComponent<Components::PhysicsBody>(loadedEntity);
+    ASSERT_NE(loadedBody, nullptr);
+    EXPECT_TRUE(std::isnan(loadedBody->mass) && !std::signbit(loadedBody->mass));
+    EXPECT_TRUE(std::isnan(loadedBody->linearDamping) && std::signbit(loadedBody->linearDamping));
+    EXPECT_EQ(loadedBody->angularDamping, kPosInf);
+    EXPECT_EQ(loadedBody->gravityScale, kNegInf);
+    EXPECT_EQ(loadedBody->material.friction, 0.0f);
+    EXPECT_TRUE(std::signbit(loadedBody->material.friction));
+
+    for (size_t caseIndex = 0; caseIndex < 4; ++caseIndex)
+    {
+        const ECS::EntityHandle loadedProbe = FindByTag(loaded, std::string(kSingleTags[caseIndex]));
+        ASSERT_TRUE(loadedProbe.IsValid()) << kSingleTags[caseIndex];
+        const auto* loadedLod = loaded.GetComponent<Components::LODGroup>(loadedProbe);
+        const auto* loadedStreaming = loaded.GetComponent<Components::GroundStreamingSource>(loadedProbe);
+        ASSERT_NE(loadedLod, nullptr);
+        ASSERT_NE(loadedStreaming, nullptr);
+        const float expected = singleCases[caseIndex];
+        for (const float actual : {loadedLod->Bias, loadedStreaming->Radius})
+        {
+            if (std::isnan(expected))
+            {
+                EXPECT_TRUE(std::isnan(actual));
+                EXPECT_EQ(std::signbit(actual), std::signbit(expected));
+            }
+            else
+            {
+                EXPECT_EQ(actual, expected);
+                EXPECT_EQ(std::signbit(actual), std::signbit(expected));
+            }
+        }
+    }
+}
+
+// Non-finite float tokens in integer fields are refused cleanly without converting NaN or infinity.
+TEST(SceneIO, Load_NonFiniteValuesInIntegerFieldsAreRefused)
+{
+    Scene::EnsureBuiltInSchemasRegistered();
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    Scene::EnsureTerrainGrassSceneSchemasRegistered();
+
+    const auto scenePath = MakeTempPath("scene_nonfinite_integer_refused.scene");
+    const std::string text = "[scene name=\"NonFiniteInt\" version=1]\n"
+                             "\n"
+                             "[entity id=\"badints\"]\n"
+                             "TerrainModifierVolume.shape = 1\n"
+                             "TerrainNoiseEffect.amplitude = 2.0\n"
+                             "TerrainNoiseEffect.octaves = nan\n"
+                             "TerrainNoiseEffect.seed = inf\n"
+                             "PhysicsBody.mass = 3.0\n"
+                             "PhysicsBody.motionType = nan\n"
+                             "TerrainGrass.bladeHeight = 0.5\n"
+                             "TerrainGrass.bladeSegments = -inf\n";
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, text);
+    EXPECT_EQ(report.skips.size(), 4u);
+
+    const ECS::EntityHandle entity = FindByTag(world, "badints");
+    ASSERT_TRUE(entity.IsValid());
+    const auto* noise = world.GetComponent<Components::TerrainNoiseEffect>(entity);
+    ASSERT_NE(noise, nullptr);
+    EXPECT_EQ(noise->Octaves, Components::TerrainNoiseEffect{}.Octaves);
+    EXPECT_EQ(noise->Seed, Components::TerrainNoiseEffect{}.Seed);
+    const auto* body = world.GetComponent<Components::PhysicsBody>(entity);
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(body->motionType, Components::PhysicsBody{}.motionType);
+    const auto* grass = world.GetComponent<Components::TerrainGrass>(entity);
+    ASSERT_NE(grass, nullptr);
+    EXPECT_EQ(grass->BladeSegments, Components::TerrainGrass{}.BladeSegments);
+}
+
+// A reflected field with a declared load range refuses NaN and infinity on both the scalar
+// ApplyLoadClamp path and the split-element RGB path, keeping the value it held before the
+// line while finite out-of-range values still clamp to the declared bounds.
+TEST(SceneIO, Load_NonFiniteValuesInClampedReflectedFieldsAreRefusedAndKeepPriorValues)
+{
+    static const bool probeRegistered = []
+    {
+        const ECS::ComponentTypeId typeId = ECS::GetComponentTypeId<ClampedSplitRgbProbe>();
+        ECS::ComponentFieldRegistry::Register(typeId, ECS::Reflection<ClampedSplitRgbProbe>::Fields,
+                                              ECS::ComponentTypeName<ClampedSplitRgbProbe>());
+        const ClampedSplitRgbProbe defaults{};
+        ECS::ComponentFactory::RegisterDefaultBytes(typeId, &defaults, sizeof(defaults), true);
+        static constexpr Rendering::EffectFieldIO kProbeIO[] = {
+            {.FieldName = "Tint", .HasClamp = true, .ClampMin = 0.0f, .ClampMax = 1.0f, .SplitRgb = true},
+        };
+        Rendering::PostProcessEffectDescriptor desc{};
+        desc.Type = typeId;
+        desc.ComponentName = "ClampedSplitRgbProbe";
+        desc.DisplayName = "Clamped Split RGB Probe";
+        desc.FieldIO = kProbeIO;
+        Rendering::PostProcessEffectRegistry::Register(desc);
+        return true;
+    }();
+    ASSERT_TRUE(probeRegistered);
+
+    const auto scenePath = MakeTempPath("scene_nonfinite_clamped_reflected.scene");
+    const std::string text = "[scene name=\"NonFiniteClamped\" version=1]\n"
+                             "\n"
+                             "[entity id=\"badclamp\"]\n"
+                             "VignetteEffect.rounded = true\n"
+                             "VignetteEffect.intensity = nan\n"
+                             "VignetteEffect.smoothness = inf\n"
+                             "DebandEffect.thresholdLsb = -inf\n"
+                             "ClampedSplitRgbProbe.tintR = nan\n"
+                             "ClampedSplitRgbProbe.tintG = inf\n"
+                             "ClampedSplitRgbProbe.tintB = -inf\n"
+                             "\n"
+                             "[entity id=\"finiteclamp\"]\n"
+                             "VignetteEffect.intensity = 2.5\n"
+                             "DebandEffect.thresholdLsb = 99\n"
+                             "ClampedSplitRgbProbe.tintR = 2.5\n"
+                             "ClampedSplitRgbProbe.tintG = -1.0\n"
+                             "ClampedSplitRgbProbe.tintB = 0.4\n";
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, text);
+    EXPECT_EQ(report.skips.size(), 6u);
+
+    const ECS::EntityHandle badEntity = FindByTag(world, "badclamp");
+    ASSERT_TRUE(badEntity.IsValid());
+
+    const auto* vignette = world.GetComponent<Components::VignetteEffect>(badEntity);
+    ASSERT_NE(vignette, nullptr);
+    EXPECT_TRUE(vignette->Rounded);
+    EXPECT_TRUE(std::isfinite(vignette->Intensity));
+    EXPECT_FLOAT_EQ(vignette->Intensity, Components::VignetteEffect{}.Intensity);
+    EXPECT_TRUE(std::isfinite(vignette->Smoothness));
+    EXPECT_FLOAT_EQ(vignette->Smoothness, Components::VignetteEffect{}.Smoothness);
+
+    const auto* deband = world.GetComponent<Components::DebandEffect>(badEntity);
+    ASSERT_NE(deband, nullptr);
+    EXPECT_TRUE(std::isfinite(deband->ThresholdLsb));
+    EXPECT_FLOAT_EQ(deband->ThresholdLsb, Components::DebandEffect{}.ThresholdLsb);
+
+    const auto* splitProbe = world.GetComponent<ClampedSplitRgbProbe>(badEntity);
+    ASSERT_NE(splitProbe, nullptr);
+    const ClampedSplitRgbProbe splitDefaults{};
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        EXPECT_TRUE(std::isfinite(splitProbe->Tint[channel])) << "channel " << channel;
+        EXPECT_FLOAT_EQ(splitProbe->Tint[channel], splitDefaults.Tint[channel]) << "channel " << channel;
+    }
+
+    const ECS::EntityHandle finiteEntity = FindByTag(world, "finiteclamp");
+    ASSERT_TRUE(finiteEntity.IsValid());
+    const auto* finiteVignette = world.GetComponent<Components::VignetteEffect>(finiteEntity);
+    ASSERT_NE(finiteVignette, nullptr);
+    EXPECT_FLOAT_EQ(finiteVignette->Intensity, 1.0f);
+    const auto* finiteDeband = world.GetComponent<Components::DebandEffect>(finiteEntity);
+    ASSERT_NE(finiteDeband, nullptr);
+    EXPECT_FLOAT_EQ(finiteDeband->ThresholdLsb, 16.0f);
+    const auto* finiteSplit = world.GetComponent<ClampedSplitRgbProbe>(finiteEntity);
+    ASSERT_NE(finiteSplit, nullptr);
+    EXPECT_FLOAT_EQ(finiteSplit->Tint[0], 1.0f);
+    EXPECT_FLOAT_EQ(finiteSplit->Tint[1], 0.0f);
+    EXPECT_FLOAT_EQ(finiteSplit->Tint[2], 0.4f);
+}
+
+// Hand-written built-in schemas refuse non-finite values at clamped float fields and keep
+// the value held before the refused line (here, authored in a prefab), while finite
+// out-of-range values still clamp.
+TEST(SceneIO, Load_NonFiniteValuesInClampedBuiltInSchemaFieldsAreRefusedAndKeepPriorValues)
+{
+    Scene::EnsureBuiltInSchemasRegistered();
+
+    const auto scenePath = MakeTempPath("scene_nonfinite_clamped_builtin.scene");
+    const auto prefabPath = scenePath.parent_path() / "scene_nonfinite_clamped_builtin_base.prefab";
+    ASSERT_TRUE(WriteFile(prefabPath,
+                          "[prefab version=1]\n"
+                          "\n"
+                          "[entity id=\"root\"]\n"
+                          "Camera.aperture = 4.0\n"
+                          "Camera.apertureRotation = 90\n"
+                          "Camera.sensorHeightMm = 36\n"
+                          "SkyEnvironment.sunSize2D = 2.5\n"
+                          "SkyEnvironment.skyPan2D = 0.25\n"
+                          "VolumetricFogEffect.heatHazeStrength = 0.4\n"
+                          "VolumetricFogEffect.heatHazeScale = 2.0\n"
+                          "BloomEffect.radius = 4.0\n"));
+
+    const std::string text = "[scene name=\"NonFiniteClampedBuiltIn\" version=1]\n"
+                             "[resource id=\"base\" path=\"scene_nonfinite_clamped_builtin_base.prefab\"]\n"
+                             "\n"
+                             "[prefab id=\"bad\" source=\"base\"]\n"
+                             "Camera.aperture = nan\n"
+                             "Camera.apertureRotation = inf\n"
+                             "Camera.sensorHeightMm = -inf\n"
+                             "SkyEnvironment.sunSize2D = nan\n"
+                             "SkyEnvironment.skyPan2D = inf\n"
+                             "VolumetricFogEffect.heatHazeStrength = nan\n"
+                             "VolumetricFogEffect.heatHazeScale = -inf\n"
+                             "BloomEffect.radius = nan\n"
+                             "\n"
+                             "[entity id=\"finite\"]\n"
+                             "Camera.aperture = 0.1\n"
+                             "Camera.apertureRotation = 500\n"
+                             "Camera.focusDistance = 0\n"
+                             "SkyEnvironment.skyPan2D = -5\n"
+                             "BloomEffect.radius = 99\n";
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, text);
+    EXPECT_EQ(report.skips.size(), 8u);
+
+    const ECS::EntityHandle bad = FindByTag(world, "bad");
+    ASSERT_TRUE(bad.IsValid());
+
+    const auto* cam = world.GetComponent<Components::Camera>(bad);
+    ASSERT_NE(cam, nullptr);
+    EXPECT_TRUE(std::isfinite(cam->Aperture));
+    EXPECT_FLOAT_EQ(cam->Aperture, 4.0f);
+    EXPECT_TRUE(std::isfinite(cam->ApertureRotation));
+    EXPECT_FLOAT_EQ(cam->ApertureRotation, 90.0f);
+    EXPECT_TRUE(std::isfinite(cam->SensorHeightMm));
+    EXPECT_FLOAT_EQ(cam->SensorHeightMm, 36.0f);
+
+    const auto* sky = world.GetComponent<Components::SkyEnvironment>(bad);
+    ASSERT_NE(sky, nullptr);
+    EXPECT_TRUE(std::isfinite(sky->SunSize2D));
+    EXPECT_FLOAT_EQ(sky->SunSize2D, 2.5f);
+    EXPECT_TRUE(std::isfinite(sky->SkyPan2D));
+    EXPECT_FLOAT_EQ(sky->SkyPan2D, 0.25f);
+
+    const auto* heat = world.GetComponent<Components::HeatDistortionEffect>(bad);
+    ASSERT_NE(heat, nullptr);
+    EXPECT_TRUE(std::isfinite(heat->Strength));
+    EXPECT_FLOAT_EQ(heat->Strength, 0.4f);
+    EXPECT_TRUE(std::isfinite(heat->Scale));
+    EXPECT_FLOAT_EQ(heat->Scale, 2.0f);
+
+    const auto* bloom = world.GetComponent<Components::BloomEffect>(bad);
+    ASSERT_NE(bloom, nullptr);
+    EXPECT_TRUE(std::isfinite(bloom->Radius));
+    EXPECT_FLOAT_EQ(bloom->Radius, 4.0f);
+
+    const ECS::EntityHandle finite = FindByTag(world, "finite");
+    ASSERT_TRUE(finite.IsValid());
+    const auto* finiteCam = world.GetComponent<Components::Camera>(finite);
+    ASSERT_NE(finiteCam, nullptr);
+    EXPECT_FLOAT_EQ(finiteCam->Aperture, Components::Camera::kApertureMin);
+    EXPECT_FLOAT_EQ(finiteCam->ApertureRotation, 360.0f);
+    EXPECT_FLOAT_EQ(finiteCam->FocusDistance, Components::Camera::kFocusDistanceMin);
+    const auto* finiteSky = world.GetComponent<Components::SkyEnvironment>(finite);
+    ASSERT_NE(finiteSky, nullptr);
+    EXPECT_FLOAT_EQ(finiteSky->SkyPan2D, -1.0f);
+    const auto* finiteBloom = world.GetComponent<Components::BloomEffect>(finite);
+    ASSERT_NE(finiteBloom, nullptr);
+    EXPECT_FLOAT_EQ(finiteBloom->Radius, 7.0f);
+}
+
+// Terrain and TerrainGrass hand-written schemas refuse non-finite values at clamped float
+// fields and keep the value held before the refused line (here, authored in a prefab), while
+// finite out-of-range values still clamp.
+TEST(SceneIO, Load_NonFiniteValuesInClampedTerrainSchemaFieldsAreRefusedAndKeepPriorValues)
+{
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    Scene::EnsureTerrainGrassSceneSchemasRegistered();
+
+    const auto scenePath = MakeTempPath("scene_nonfinite_clamped_terrain.scene");
+    const auto terrainPrefabPath = scenePath.parent_path() / "scene_nonfinite_clamped_terrain_base.prefab";
+    const auto grassPrefabPath = scenePath.parent_path() / "scene_nonfinite_clamped_grass_base.prefab";
+    ASSERT_TRUE(WriteFile(terrainPrefabPath,
+                          "[prefab version=1]\n"
+                          "\n"
+                          "[entity id=\"root\"]\n"
+                          "Terrain.layerTiling0 = 2.5\n"
+                          "Terrain.grassTranslucency = 0.4\n"
+                          "Terrain.grassBladeHeight = 0.8\n"));
+    ASSERT_TRUE(WriteFile(grassPrefabPath,
+                          "[prefab version=1]\n"
+                          "\n"
+                          "[entity id=\"root\"]\n"
+                          "TerrainGrass.hueVariation = 0.3\n"
+                          "TerrainGrass.range = 80\n"));
+
+    const std::string text = "[scene name=\"NonFiniteClampedTerrain\" version=1]\n"
+                             "[resource id=\"terrainBase\" path=\"scene_nonfinite_clamped_terrain_base.prefab\"]\n"
+                             "[resource id=\"grassBase\" path=\"scene_nonfinite_clamped_grass_base.prefab\"]\n"
+                             "\n"
+                             "[prefab id=\"badterrain\" source=\"terrainBase\"]\n"
+                             "Terrain.layerTiling0 = nan\n"
+                             "Terrain.grassTranslucency = nan\n"
+                             "Terrain.grassBladeHeight = inf\n"
+                             "\n"
+                             "[prefab id=\"badgrass\" source=\"grassBase\"]\n"
+                             "TerrainGrass.hueVariation = nan\n"
+                             "TerrainGrass.range = inf\n"
+                             "\n"
+                             "[entity id=\"finiteterrain\"]\n"
+                             "Terrain.layerTiling0 = -3\n"
+                             "Terrain.grassTranslucency = 5\n"
+                             "TerrainGrass.hueVariation = 2.5\n";
+
+    ECS::World world;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(world, scenePath, text);
+    EXPECT_EQ(report.skips.size(), 5u);
+
+    const ECS::EntityHandle badTerrain = FindByTag(world, "badterrain");
+    ASSERT_TRUE(badTerrain.IsValid());
+    const auto* terrain = world.GetComponent<Components::Terrain>(badTerrain);
+    ASSERT_NE(terrain, nullptr);
+    EXPECT_TRUE(std::isfinite(terrain->LayerTiling[0]));
+    EXPECT_FLOAT_EQ(terrain->LayerTiling[0], 2.5f);
+    const auto* legacyGrass = world.GetComponent<Components::TerrainGrass>(badTerrain);
+    ASSERT_NE(legacyGrass, nullptr);
+    EXPECT_TRUE(std::isfinite(legacyGrass->Translucency));
+    EXPECT_FLOAT_EQ(legacyGrass->Translucency, 0.4f);
+    EXPECT_TRUE(std::isfinite(legacyGrass->BladeHeight));
+    EXPECT_FLOAT_EQ(legacyGrass->BladeHeight, 0.8f);
+
+    const ECS::EntityHandle badGrass = FindByTag(world, "badgrass");
+    ASSERT_TRUE(badGrass.IsValid());
+    const auto* grass = world.GetComponent<Components::TerrainGrass>(badGrass);
+    ASSERT_NE(grass, nullptr);
+    EXPECT_TRUE(std::isfinite(grass->HueVariation));
+    EXPECT_FLOAT_EQ(grass->HueVariation, 0.3f);
+    EXPECT_TRUE(std::isfinite(grass->Range));
+    EXPECT_FLOAT_EQ(grass->Range, 80.0f);
+
+    const ECS::EntityHandle finite = FindByTag(world, "finiteterrain");
+    ASSERT_TRUE(finite.IsValid());
+    const auto* finiteTerrain = world.GetComponent<Components::Terrain>(finite);
+    ASSERT_NE(finiteTerrain, nullptr);
+    EXPECT_FLOAT_EQ(finiteTerrain->LayerTiling[0], 0.0f);
+    const auto* finiteGrass = world.GetComponent<Components::TerrainGrass>(finite);
+    ASSERT_NE(finiteGrass, nullptr);
+    EXPECT_FLOAT_EQ(finiteGrass->Translucency, Components::kMaxTerrainGrassTranslucency);
+    EXPECT_FLOAT_EQ(finiteGrass->HueVariation, 1.0f);
+}
+
+// ParseValue keeps -0 as Float(-0.0) for float fields, while SceneValue integer readers
+// (asset-reference clear-slot, subscene enabled flag, render layer mask, model material slot
+// index) accept -0 as integer 0 and still refuse +0.0, non-zero floats, and non-finite tokens.
+TEST(SceneIO, NegativeZeroIsAcceptedAsIntegerZeroAcrossSceneValueReaders)
+{
+    // 1. Asset reference clear-slot: TryResolveAssetReference and schema clear-slot both accept -0.
+    {
+        Scene::SceneValue negZero{};
+        ASSERT_TRUE(Scene::ParseValue("-0", negZero));
+        AssetReference resolved{};
+        resolved.guid = GUID::Generate();
+        std::string err;
+        ASSERT_TRUE(Scene::TryResolveAssetReference(Scene::SceneReadContext{}, negZero, AssetType::Material, resolved,
+                                                    &err))
+            << err;
+        EXPECT_TRUE(resolved.guid.IsNull());
+
+        for (const char* refused : {"0.0", "1.0", "nan", "inf"})
+        {
+            Scene::SceneValue bad{};
+            ASSERT_TRUE(Scene::ParseValue(refused, bad)) << refused;
+            AssetReference ref{};
+            EXPECT_FALSE(Scene::TryResolveAssetReference(Scene::SceneReadContext{}, bad, AssetType::Material, ref,
+                                                         &err))
+                << refused;
+        }
+
+        const auto clearPath = MakeTempPath("scene_asset_clear_negzero.scene");
+        const std::string clearText = "[scene name=\"ClearNegZero\" version=1]\n"
+                                      "\n"
+                                      "[entity id=\"mesh\"]\n"
+                                      "MeshRenderer.material = -0\n";
+        ECS::World clearWorld;
+        const Scene::SceneDegradation clearReport = LoadSceneTextWithReport(clearWorld, clearPath, clearText);
+        EXPECT_TRUE(clearReport.skips.empty());
+        const auto* mr = clearWorld.GetComponent<Components::MeshRenderer>(FindByTag(clearWorld, "mesh"));
+        ASSERT_NE(mr, nullptr);
+        EXPECT_TRUE(mr->materialAssetGuid.ToGuid().IsNull());
+    }
+
+    // 2. Subscene enabled flag accepts -0 as disabled (false) and refuses non-integer floats.
+    {
+        Scene::SceneDoc doc{};
+        std::string err;
+        int errLine = 0;
+        const std::string okSubscene = "[scene name=\"SubsceneNegZero\" version=1]\n"
+                                       "\n"
+                                       "[subscene id=\"area\" source=\"chunk.scene\"]\n"
+                                       "enabled = -0\n";
+        ASSERT_TRUE(Scene::ParseDocument("subscene_negzero.scene", okSubscene, doc, &err, &errLine)) << err;
+        ASSERT_EQ(doc.subscenes.size(), 1u);
+        EXPECT_FALSE(doc.subscenes[0].enabled);
+
+        for (const char* refused : {"0.0", "1.0", "nan", "inf"})
+        {
+            Scene::SceneDoc badDoc{};
+            const std::string badSubscene = "[scene name=\"SubsceneBad\" version=1]\n"
+                                            "\n"
+                                            "[subscene id=\"area\" source=\"chunk.scene\"]\n"
+                                            "enabled = " +
+                                            std::string(refused) + "\n";
+            EXPECT_FALSE(Scene::ParseDocument("subscene_bad.scene", badSubscene, badDoc, &err, &errLine)) << refused;
+        }
+    }
+
+    // 3. Render layer mask accepts -0 as layer 0 and refuses duplicates or other float spellings.
+    {
+        Rendering::RenderLayerMask mask = Rendering::RenderLayerMask::None();
+        std::string err;
+        ASSERT_TRUE(Scene::ParseRenderLayerMask("[-0]", "renderLayers", mask, &err)) << err;
+        EXPECT_EQ(mask, Rendering::RenderLayerMask::FromLayer(0));
+
+        ASSERT_TRUE(Scene::ParseRenderLayerMask("[-0, 3]", "renderLayers", mask, &err)) << err;
+        EXPECT_EQ(mask, Rendering::RenderLayerMask::FromLayer(0) | Rendering::RenderLayerMask::FromLayer(3));
+
+        for (const char* refused : {"[0, -0]", "[0.0]", "[1.0]", "[nan]", "[inf]"})
+        {
+            Rendering::RenderLayerMask untouched = Rendering::RenderLayerMask::FromLayer(5);
+            EXPECT_FALSE(Scene::ParseRenderLayerMask(refused, "renderLayers", untouched, &err)) << refused;
+            EXPECT_EQ(untouched, Rendering::RenderLayerMask::FromLayer(5)) << refused;
+        }
+    }
+
+    // 4. Model material slot table accepts -0 as slot index 0 and refuses other float spellings.
+    {
+        const GUID matGuid = GUID::Generate();
+        const std::string matRef = "[guid=\"" + matGuid.ToString() + "\"]";
+        std::vector<ModelMaterialSlotAssignment> slots;
+        ASSERT_TRUE(DecodeModelMaterialSlots("[(\"Bark\", -0, " + matRef + ")]", slots));
+        ASSERT_EQ(slots.size(), 1u);
+        EXPECT_EQ(slots[0].SlotName, "Bark");
+        EXPECT_EQ(slots[0].SlotIndex, 0u);
+        EXPECT_EQ(slots[0].Material, matGuid);
+
+        for (const char* refused : {"0.0", "1.0", "nan", "inf"})
+        {
+            std::vector<ModelMaterialSlotAssignment> badSlots;
+            EXPECT_FALSE(DecodeModelMaterialSlots("[(\"Bark\", " + std::string(refused) + ", " + matRef + ")]",
+                                                  badSlots))
+                << refused;
+        }
+    }
+
+    // 5. Embedded materializer accepts -0 as integer 0 (matching whole-number property storage).
+    {
+        const auto embedPath = MakeTempPath("embed_material_negzero.scene");
+        ASSERT_TRUE(WriteFile(embedPath, MakeMaterialEmbedScene("user0 = -0\n")));
+        AssetManager assets;
+        const EmbeddedMaterialLoad load = LoadWithEngineEmbedMaterializer(embedPath, assets);
+        ASSERT_NE(load.Material, nullptr) << FirstSkipMessage(load);
+        EXPECT_TRUE(load.Degradation.skips.empty()) << FirstSkipMessage(load);
+        const MaterialDocument& document = load.Material->GetDocument();
+        ASSERT_TRUE(document.properties.contains("user0"));
+        EXPECT_EQ(document.properties.at("user0"), MaterialValue(int32_t{0}));
+    }
+}
+
+// Header version is parsed through Scene::ParseInteger rather than std::atoi so malformed or
+// overflowing tokens (including trailing text like "1abc") are refused cleanly with line 1.
+TEST(SceneIO, ParseDocument_RefusesMalformedAndOutOfRangeHeaderVersion)
+{
+    for (const char* badVersion : {"abc", "1abc", "999999999999", "1.0"})
+    {
+        Scene::SceneDoc doc{};
+        std::string err;
+        int errLine = 0;
+        const std::string text = std::string("[scene name=\"BadVer\" version=") + badVersion + "]\n";
+        EXPECT_FALSE(Scene::ParseDocument("bad_version.scene", text, doc, &err, &errLine)) << badVersion;
+        EXPECT_EQ(errLine, 1) << badVersion;
+        EXPECT_FALSE(err.empty()) << badVersion;
+    }
+
+    Scene::SceneDoc v2Doc{};
+    std::string err;
+    int errLine = 0;
+    ASSERT_TRUE(Scene::ParseDocument("v2.scene", "[scene name=\"V2\" version=2]\n", v2Doc, &err, &errLine)) << err;
+    EXPECT_EQ(v2Doc.version, 2);
+    EXPECT_FALSE(Scene::ValidateDocument(v2Doc, &err, &errLine));
+    EXPECT_EQ(err, "Unsupported version");
+}
+
+// A Noise effect line with a field the effect does not have (a frequency) is a load report row; the
+// effect loads with the rest of its lines and the default Feature Size.
+TEST(SceneIO, Load_ANoiseEffectFieldItDoesNotHaveIsReportedAndTheRestApplies)
+{
+    const auto scenePath = MakeTempPath("terrain_noise_unknown_field.scene");
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    const std::string src = "[scene name=\"NoiseUnknownField\" version=1]\n"
+                            "\n"
+                            "[entity id=\"bumps\"]\n"
+                            "TerrainModifierVolume.shape = 1\n"
+                            "TerrainNoiseEffect.frequency = 8\n"
+                            "TerrainNoiseEffect.amplitude = 7\n";
+
+    ECS::World w;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(w, scenePath, src);
+    ExpectOnlyUnknownFieldRows(report, scenePath, "bumps", "TerrainNoiseEffect", {{"frequency", 5}});
+    const auto* noise = w.GetComponent<Components::TerrainNoiseEffect>(FindByTag(w, "bumps"));
+    ASSERT_NE(noise, nullptr);
+    EXPECT_EQ(noise->FeatureSize, Components::TerrainNoiseEffect{}.FeatureSize);
+    EXPECT_EQ(noise->Amplitude, 7.0f);
 }
 
 // respectClaims round-trips on a NON-pooled blend.
@@ -12314,6 +14838,19 @@ TEST(SceneIO, MeshRenderer_LegacyMeshNameHashStillLoads)
     auto* mr = w.GetComponent<Components::MeshRenderer>(e);
     ASSERT_NE(mr, nullptr);
     EXPECT_EQ(mr->MeshNameId, legacyId);
+}
+
+// A scene's `meshNameHash` binds only while HashMeshName gives the number it holds, so
+// these values stay: FNV-1a 64 of the name with A to Z folded and an interior "_LOD<N>" removed.
+TEST(SceneIO, MeshRenderer_MeshNameHashKeepsItsValues)
+{
+    EXPECT_EQ(Components::HashMeshName("SEAT"), 3245108620458275816ull);
+    EXPECT_EQ(Components::HashMeshName(""), 14695981039346656037ull);
+    EXPECT_EQ(Components::HashMeshName("Caf\xC3\x89_Table"), 18096791024904672182ull);
+    EXPECT_EQ(Components::HashMeshName("Tree_LOD1_1"), 15340881559090272637ull) << "the name without its token";
+    EXPECT_EQ(Components::HashMeshName("Tree_LoD12_3"), 15340879360067016215ull) << "the token in any case";
+    EXPECT_EQ(Components::HashMeshName("Tree_LOD_1"), 15208501131942802309ull) << "no digits, no token";
+    EXPECT_EQ(Components::HashMeshName("Torso_LOD1"), 14541742397925672207ull) << "a trailing token stays";
 }
 
 // A hash-form selector that is valid but has not bound yet (a save before
@@ -13162,4 +15699,214 @@ TEST(SceneIO, AReadErrorCarriesFileAndLineAcrossThreads)
     EXPECT_EQ(read.Error->line, 4);
     EXPECT_FALSE(read.Error->message.empty());
     EXPECT_FALSE(read.Document.Files);
+}
+
+namespace
+{
+std::string BuildValidationBenchmarkScene(int entityCount, int extraScalarPropertiesPerEntity)
+{
+    std::string sceneText =
+        "[scene name=\"ValidationCounts\" version=1]\n"
+        "[resource id=\"resource_material_long_identifier_exceeding_small_string_buffer\" path=\"Materials/bark.mat\"]\n"
+        "[resource id=\"resource_prefab_long_identifier_exceeding_small_string_buffer\" path=\"Prefabs/crate.prefab\"]\n"
+        "[embed id=\"embed_material_long_identifier_exceeding_small_string_buffer\" type=\"material\"]\n"
+        "albedoMap = #resource_material_long_identifier_exceeding_small_string_buffer\n"
+        "roughness = 0.45\n"
+        "label = \"Embedded Material #1 costs $10\"\n";
+
+    for (int entityIndex = 0; entityIndex < entityCount; ++entityIndex)
+    {
+        const std::string entityId =
+            "entity_long_identifier_exceeding_small_string_buffer_" + std::to_string(entityIndex);
+        sceneText += "[entity id=\"" + entityId + "\"";
+        if (entityIndex > 0)
+        {
+            const std::string parentId =
+                "entity_long_identifier_exceeding_small_string_buffer_" + std::to_string(entityIndex - 1);
+            sceneText += " parent=\"" + parentId + "\"";
+        }
+        sceneText += "]\n";
+        sceneText += "Transform.position = (1.5, 2.5, 3.5)\n";
+        sceneText += "Transform.rotation = (0, 0, 0, 1)\n";
+        sceneText += "Name.value = \"Prop #" + std::to_string(entityIndex) +
+                     " with a long display name costing $25\"\n";
+        sceneText += "MeshRenderer.material = #resource_material_long_identifier_exceeding_small_string_buffer\n";
+        sceneText += "MeshRenderer.fallback = #embed_material_long_identifier_exceeding_small_string_buffer\n";
+        sceneText += "Link.target = $entity_long_identifier_exceeding_small_string_buffer_0\n";
+        for (int propertyIndex = 0; propertyIndex < extraScalarPropertiesPerEntity; ++propertyIndex)
+        {
+            sceneText += "CustomData.field_" + std::to_string(propertyIndex) + " = " +
+                         std::to_string(propertyIndex) + "\n";
+        }
+    }
+
+    sceneText +=
+        "[prefab id=\"prefab_instance_long_identifier_exceeding_small_string_buffer\" "
+        "source=\"resource_prefab_long_identifier_exceeding_small_string_buffer\" "
+        "parent=\"entity_long_identifier_exceeding_small_string_buffer_0\"]\n"
+        "Transform.position = (4, 5, 6)\n"
+        "MeshRenderer.material = #resource_material_long_identifier_exceeding_small_string_buffer\n"
+        "Link.target = $entity_long_identifier_exceeding_small_string_buffer_0\n";
+    return sceneText;
+}
+
+std::uint64_t MeasureValidateDocumentAllocations(const Scene::SceneDoc& document)
+{
+    std::string errorText;
+    int errorLine = 0;
+    EXPECT_TRUE(Scene::ValidateDocument(document, &errorText, &errorLine)) << errorText;
+
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    const bool valid = Scene::ValidateDocument(document, &errorText, &errorLine);
+    const std::uint64_t allocations = scope.Count();
+    EXPECT_TRUE(valid) << errorText;
+    return allocations;
+}
+
+void ExpectValidateDocumentFailure(const std::string& sceneText, const std::string& expectedMessage, int expectedLine)
+{
+    Scene::SceneDoc document;
+    std::string parseError;
+    ASSERT_TRUE(Scene::ParseDocument("invalid.scene", sceneText, document, &parseError)) << parseError;
+
+    std::string errorText;
+    int errorLine = 0;
+    EXPECT_FALSE(Scene::ValidateDocument(document, &errorText, &errorLine));
+    EXPECT_EQ(errorText, expectedMessage);
+    EXPECT_EQ(errorLine, expectedLine);
+}
+} // namespace
+
+// Validating a scene formats no reference context on valid properties and allocates at most
+// constant hash-table storage independent of entity and property counts.
+TEST(SceneIO, ValidateDocumentDoesNotAllocatePerPropertyOrEntity)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+
+    constexpr int kBaseEntityCount = 20;
+    constexpr int kDoubledEntityCount = 40;
+    constexpr int kExtraPropertiesPerEntity = 18;
+    constexpr std::uint64_t kMaxReservedTableAllocations = 4u;
+
+    Scene::SceneDoc baseDoc;
+    Scene::SceneDoc morePropsDoc;
+    Scene::SceneDoc moreEntitiesDoc;
+    std::string errorText;
+    ASSERT_TRUE(Scene::ParseDocument("base.scene", BuildValidationBenchmarkScene(kBaseEntityCount, 0), baseDoc, &errorText))
+        << errorText;
+    ASSERT_TRUE(Scene::ParseDocument("more_props.scene",
+                                     BuildValidationBenchmarkScene(kBaseEntityCount, kExtraPropertiesPerEntity),
+                                     morePropsDoc, &errorText))
+        << errorText;
+    ASSERT_TRUE(Scene::ParseDocument("more_entities.scene", BuildValidationBenchmarkScene(kDoubledEntityCount, 0),
+                                     moreEntitiesDoc, &errorText))
+        << errorText;
+
+    const std::uint64_t baseAllocations = MeasureValidateDocumentAllocations(baseDoc);
+    const std::uint64_t morePropsAllocations = MeasureValidateDocumentAllocations(morePropsDoc);
+    const std::uint64_t moreEntitiesAllocations = MeasureValidateDocumentAllocations(moreEntitiesDoc);
+
+    RecordProperty("BaseAllocations", std::to_string(baseAllocations));
+    RecordProperty("MorePropsAllocations", std::to_string(morePropsAllocations));
+    RecordProperty("MoreEntitiesAllocations", std::to_string(moreEntitiesAllocations));
+
+    EXPECT_EQ(morePropsAllocations, baseAllocations)
+        << "adding 360 valid properties must not add allocations inside ValidateDocument";
+    EXPECT_EQ(moreEntitiesAllocations, baseAllocations)
+        << "doubling entities must keep ValidateDocument at constant map-reserve allocations";
+    EXPECT_LE(baseAllocations, kMaxReservedTableAllocations)
+        << "validating a 20-entity scene must only allocate the reserved entity lookup table";
+}
+
+// A read checks no block of a component that only reflection saves, so the first read of such a block makes no
+// reflection schema and allocates no more than the same document without the block.
+TEST(SceneIO, ValidateDocumentMakesNoReflectionSchemaForABlock)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    const ECS::ComponentTypeId probeType = ECS::GetComponentTypeId<BlockScanProbe>();
+    ECS::ComponentFieldRegistry::Register(probeType, ECS::Reflection<BlockScanProbe>::Fields,
+                                          ECS::ComponentTypeName<BlockScanProbe>());
+
+    const std::string sceneText = "[scene name=\"BlockScan\" version=1]\n"
+                                  "[entity id=\"probe\"]\n"
+                                  "Transform.position = (1, 2, 3)\n";
+    Scene::SceneDoc documentWithoutBlock;
+    Scene::SceneDoc documentWithBlock;
+    std::string errorText;
+    ASSERT_TRUE(Scene::ParseDocument("without_block.scene", sceneText, documentWithoutBlock, &errorText)) << errorText;
+    ASSERT_TRUE(Scene::ParseDocument("with_block.scene", sceneText + "BlockScanProbe.Value = 7\n", documentWithBlock,
+                                     &errorText))
+        << errorText;
+    const std::uint64_t allocationsWithoutBlock = MeasureValidateDocumentAllocations(documentWithoutBlock);
+
+    int errorLine = 0;
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    const bool valid = Scene::ValidateDocument(documentWithBlock, &errorText, &errorLine);
+    const std::uint64_t allocationsWithBlock = scope.Count();
+
+    EXPECT_TRUE(valid) << "line " << errorLine << ": " << errorText;
+    EXPECT_EQ(allocationsWithBlock, allocationsWithoutBlock) << "the first read of the block made a reflection schema";
+}
+
+// Validation errors report the exact owner context, reference name, and source line across
+// entities, nested arrays, prefab instances, and embeds.
+TEST(SceneIO, ValidateDocumentFormatsExactContextOnInvalidReferencesAndSyntax)
+{
+    ExpectValidateDocumentFailure(
+        "[scene name=\"Invalid\" version=1]\n"
+        "[entity id=\"hero\"]\n"
+        "MeshRenderer.target = $missing_ent\n",
+        "Dangling entity reference '$missing_ent' in entity 'hero' meshrenderer.target at line 3", 3);
+
+    ExpectValidateDocumentFailure(
+        "[scene name=\"Invalid\" version=1]\n"
+        "[entity id=\"hero\"]\n"
+        "MeshRenderer.material = #missing_res\n",
+        "Dangling resource reference '#missing_res' in entity 'hero' meshrenderer.material at line 3", 3);
+
+    ExpectValidateDocumentFailure(
+        "[scene name=\"Invalid\" version=1]\n"
+        "[entity id=\"hero\"]\n"
+        "MeshRenderer.targets = [$hero, $missing_nested]\n",
+        "Dangling entity reference '$missing_nested' in entity 'hero' meshrenderer.targets at line 3", 3);
+
+    ExpectValidateDocumentFailure(
+        "[scene name=\"Invalid\" version=1]\n"
+        "[resource id=\"crate\" path=\"crate.prefab\"]\n"
+        "[prefab id=\"crate_inst\" source=\"crate\"]\n"
+        "MeshRenderer.material = #missing_prefab_res\n",
+        "Dangling resource reference '#missing_prefab_res' in prefab instance 'crate_inst' meshrenderer.material at line 4",
+        4);
+
+    ExpectValidateDocumentFailure(
+        "[scene name=\"Invalid\" version=1]\n"
+        "[embed id=\"emb_mat\" type=\"material\"]\n"
+        "albedoMap = #missing_embed_res\n",
+        "Dangling resource reference '#missing_embed_res' in embed 'emb_mat' albedoMap at line 3", 3);
+
+    ExpectValidateDocumentFailure(
+        "[scene name=\"Invalid\" version=1]\n"
+        "[embed id=\"emb_mat\" type=\"material\"]\n"
+        "broken = @not_quoted\n",
+        "Invalid value syntax for embed 'emb_mat' broken at line 3: File ref must be @\"path\"", 3);
+
+    ExpectValidateDocumentFailure(
+        "[scene name=\"Invalid\" version=1]\n"
+        "[entity id=\"alpha\" parent=\"beta\"]\n"
+        "[entity id=\"beta\" parent=\"alpha\"]\n",
+        "Cycle detected in parent chain", 0);
+}
+
+// A display name gives an id of its ASCII letters, lowered, and digits. A run of spaces, '-', '.' and
+// '/' between two kept characters gives one '_'; every other byte, '_', a tab and a byte over 127 too,
+// is dropped.
+TEST(SceneIO, ASlugKeepsAsciiLettersAndDigitsLoweredAndJoinsRunsWithOneUnderscore)
+{
+    EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId("Big Rock-02.LOD/A"), "big_rock_02_lod_a");
+    EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId("  Tree -- 7 "), "tree_7");
+    EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId("Caf\xC3\xA9 Bar"), "caf_bar");
+    EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId("a_b!c\td"), "abcd");
+    EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId(""), "");
 }

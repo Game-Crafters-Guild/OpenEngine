@@ -5,15 +5,16 @@
 namespace GameEngine
 {
 
+class Label;
 class SceneViewController;
 
 // Overlay drawn on top of the Scene View viewport. Active only in 2D mode:
 //   - Horizontal ruler band along the top edge with adaptive tick spacing
 //   - Vertical ruler band along the left edge
 //   - Live cursor position indicator on each ruler
-//   - Magnification readout in the top-left intersection square (zoom in
-//     pixels-per-world-unit, or integer pixel scale when pixel-perfect mode
-//     is active)
+//   - Magnification readout in the top-left corner (zoom in physical pixels
+//     per world unit, or integer pixel scale when pixel-perfect mode is
+//     active), a label child that grows past the corner square to fit its text
 //
 // The element fills the viewport (position:absolute; inset:0) but has
 // pointer-events:none so it does not steal pan/orbit input. The pane that
@@ -25,6 +26,16 @@ public:
     ~SceneViewRulerOverlay() override = default;
 
     void SetSceneController(SceneViewController* controller) { m_Controller = controller; }
+
+    // The children of this element (SceneViewport.uxml) that the pane binds by their ids. Each band draws where its
+    // box lies, as thick as its box; without both, no band draws. The readout is the corner label: this overlay sets
+    // its text, and its box is sized from that text, so the readout always fits.
+    void SetParts(const UIElement* top, const UIElement* left, Label* readout)
+    {
+        m_TopBand = top;
+        m_LeftBand = left;
+        m_Readout = readout;
+    }
 
     // Called every frame by the owning pane so the overlay reacts to
     // camera/zoom/mode changes and re-emits primitives when needed.
@@ -41,7 +52,13 @@ public:
                               float x, float y, float w, float h) override;
 
 private:
+    // Sets the readout's text for the camera distance and the pane height, and fades it with the ruler opacity.
+    void UpdateReadout(float distance, float contentScale, float opacity);
+
     SceneViewController* m_Controller = nullptr; // not owned
+    const UIElement* m_TopBand = nullptr;        // a child of this element
+    const UIElement* m_LeftBand = nullptr;       // a child of this element
+    Label* m_Readout = nullptr;                  // a child of this element
 
     // Last camera state seen during Tick(); used for dirty tracking so we
     // only re-emit primitives when something visible actually changed.
@@ -56,6 +73,7 @@ private:
     float m_LastOpacity  = -1.0f;
     uint32_t m_LastIndicatorColor = 0u;
     float    m_LastIndicatorThickness = -1.0f;
+    float    m_LastContentScale = 0.0f;
 
     // Cursor state, in this element's local logical CSS px.
     float m_CursorX      = 0.0f;

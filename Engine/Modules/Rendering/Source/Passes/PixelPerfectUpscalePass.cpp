@@ -150,6 +150,13 @@ int32_t SelectOutputEncoding(IDevice* device, bool useBackbuffer)
 
 } // namespace
 
+// Columns grow with world X, so a camera right of its snap reads further right.
+// Rows grow against world Y, so a camera above its snap reads further up.
+Mathematics::Vector2 PixelPerfectSampleWindowOrigin(float fracX, float fracY)
+{
+    return {1.0f + fracX, 1.0f - fracY};
+}
+
 void CleanupPixelPerfectUpscalePassForDevice(IDevice* device)
 {
     if (!device)
@@ -264,13 +271,7 @@ RenderGraph::RGPass AddPixelPerfectUpscalePassRG(RenderGraph::RGFrame& frame,
     pc.sourceSize[1] = static_cast<float>(std::max(1u, params.SourceHeight));
     pc.referenceSize[0] = refW;
     pc.referenceSize[1] = refH;
-    // Sample-window origin = the one-texel border, moved by the sub-pixel
-    // remainder in the direction the camera moved. Texel columns grow with
-    // world X, so a camera to the right of its snap reads further right; texel
-    // rows grow downward against world Y, so a camera above its snap reads
-    // further up.
-    pc.sampleOrigin[0] = 1.0f + params.FracX;
-    pc.sampleOrigin[1] = 1.0f - params.FracY;
+    pc.sampleOrigin = PixelPerfectSampleWindowOrigin(params.FracX, params.FracY);
     pc.outputOrigin[0] = outOriginX;
     pc.outputOrigin[1] = outOriginY;
     pc.outputSize[0] = outW;

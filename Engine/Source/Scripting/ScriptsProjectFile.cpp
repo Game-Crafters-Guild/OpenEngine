@@ -39,7 +39,14 @@ std::string_view LineEnding(std::string_view text)
 
 bool IsNameChar(char c)
 {
-    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.' || c == ':';
+    return IsAsciiAlphanumeric(c) || c == '_' || c == '-' || c == '.' || c == ':';
+}
+
+// A character of a NuGet version or version range: "2.0.0-beta.1+sha", "[1.0, 2.0)", "1.*".
+bool IsPackageVersionChar(char c)
+{
+    return IsAsciiAlphanumeric(c) || c == '.' || c == '-' || c == '+' || c == '*' || c == ',' || c == '[' || c == ']' ||
+           c == '(' || c == ')' || c == ' ';
 }
 
 // A tag that starts with `name` followed by whitespace, '/' or '>' (so "<PackageReference"
@@ -169,7 +176,7 @@ bool HasImport(std::string_view masked, std::string_view fileName)
         if (const std::optional<ValueSpan> project = FindAttribute(masked, pos, close, "Project"))
         {
             const std::string_view value = Slice(masked, *project);
-            if (value.size() >= fileName.size() && value.substr(value.size() - fileName.size()) == fileName)
+            if (value.ends_with(fileName))
             {
                 const std::size_t before = value.size() - fileName.size();
                 if (before == 0 || value[before - 1] == '/' || value[before - 1] == '\\' || value[before - 1] == ')')
@@ -398,11 +405,7 @@ bool SetsCentralPackageVersions(std::string_view text)
         const std::size_t end = masked.find('<', begin);
         if (end == std::string::npos)
             return false;
-        std::string_view value = std::string_view(masked).substr(begin, end - begin);
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
-            value.remove_prefix(1);
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
-            value.remove_suffix(1);
+        const std::string_view value = TrimWhitespaceView(std::string_view(masked).substr(begin, end - begin));
         if (EqualsIgnoreCase(value, "true"))
             return true;
     }
@@ -414,22 +417,16 @@ bool IsValidPackageId(std::string_view id)
     if (id.empty() || id.size() > 100)
         return false;
     const char first = id.front();
-    if (!(std::isalnum(static_cast<unsigned char>(first)) || first == '_'))
+    if (!(IsAsciiAlphanumeric(first) || first == '_'))
         return false;
-    return std::all_of(id.begin(), id.end(),
-                       [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-'; });
+    return std::all_of(id.begin(), id.end(), [](char c) { return IsAsciiAlphanumeric(c) || c == '.' || c == '_' || c == '-'; });
 }
 
 bool IsValidPackageVersion(std::string_view version)
 {
     if (version.empty() || version.size() > 64)
         return false;
-    return std::all_of(version.begin(), version.end(),
-                       [](char c)
-                       {
-                           return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '+' ||
-                                  c == '*' || c == ',' || c == '[' || c == ']' || c == '(' || c == ')' || c == ' ';
-                       });
+    return std::all_of(version.begin(), version.end(), IsPackageVersionChar);
 }
 
 } // namespace GameEngine::ScriptsProjectFile

@@ -42,8 +42,8 @@ bool DrawEntityBoundsBox(GizmoRenderContext& context,
     const GameEngine::Mathematics::BoundingBox kDefault{};
     const auto& bb = bounds ? bounds->Box : kDefault;
     const auto aabb = bb.ToAABB();
-    context.DrawTransformedWireBox(aabb.min, aabb.max, worldXf->ToMatrix4x4(worldXf->GetPosition() - Mathematics::WorldPosition{}),
-                                   color, thickness);
+    context.DrawTransformedWireBox(context.ToDrawFrame(worldXf->GetPosition(), worldXf->ToMatrix4x4(Vector3{})),
+                                   aabb.min, aabb.max, color, thickness);
     return true;
 }
 } // namespace
@@ -142,16 +142,18 @@ void MarqueeGizmo::Render(GizmoRenderContext& context)
     // triangles, below it lines.
     GizmoDepthModeScope depthScope(context, GizmoDepthMode::AlwaysOnTop);
 
+    // The marquee's corners are offsets from its anchor.
+    const GizmoPoint anchor = context.ToDrawFrame(m_Anchor);
     if (m_Shape == 0)
     {
         const Vector3 d = m_Current - m_Start;
         const float uExtent = Vector3::Dot(d, m_PlaneU);
         const float vExtent = Vector3::Dot(d, m_PlaneV);
 
-        const Vector3 c0 = m_Start;
-        const Vector3 c1 = m_Start + m_PlaneU * uExtent;
-        const Vector3 c2 = c1 + m_PlaneV * vExtent;
-        const Vector3 c3 = m_Start + m_PlaneV * vExtent;
+        const GizmoPoint c0 = anchor + m_Start;
+        const GizmoPoint c1 = c0 + m_PlaneU * uExtent;
+        const GizmoPoint c2 = c1 + m_PlaneV * vExtent;
+        const GizmoPoint c3 = c0 + m_PlaneV * vExtent;
 
         DrawThickLine(context, c0, c1, kColor, kThickness);
         DrawThickLine(context, c1, c2, kColor, kThickness);
@@ -161,9 +163,9 @@ void MarqueeGizmo::Render(GizmoRenderContext& context)
     else
     {
         for (size_t i = 0; i + 1 < m_Lasso.size(); ++i)
-            DrawThickLine(context, m_Lasso[i], m_Lasso[i + 1], kColor, kThickness);
+            DrawThickLine(context, anchor + m_Lasso[i], anchor + m_Lasso[i + 1], kColor, kThickness);
         if (m_Lasso.size() >= 3)
-            DrawThickLine(context, m_Lasso.back(), m_Lasso.front(), kColor, kThickness);
+            DrawThickLine(context, anchor + m_Lasso.back(), anchor + m_Lasso.front(), kColor, kThickness);
     }
 }
 
@@ -231,10 +233,10 @@ void SelectionTool::OnPointerEvent(const ScenePointerEvent& event)
     m_Owner.PickViaClickThrough(event);
 }
 
-void SelectionTool::OnKeyEvent(const SceneKeyEvent& /*event*/)
+bool SelectionTool::OnKeyEvent(const SceneKeyEvent& /*event*/)
 {
-    // No keyboard handling for selection yet. This can later support multi-
-    // select modifiers (Ctrl, Shift), focus shortcuts, etc.
+    // The selection tool uses no key.
+    return false;
 }
 
 

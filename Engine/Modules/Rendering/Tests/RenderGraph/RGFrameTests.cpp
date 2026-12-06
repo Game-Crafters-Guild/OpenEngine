@@ -3,17 +3,20 @@
 // post-cull realization from the pools, scheduled lambda invocation, and the
 // C3 cross-frame pool state write-back.
 
+#include "Mathematics/Matrix4x4.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGWindowFrame.h"
 #include "Tests/RenderGraph/RGTestDevice.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 using namespace GameEngine::Rendering;     // TextureDesc/BufferDesc/handles/enums/IDevice
 using namespace GameEngine::Rendering::RenderGraph;
+using GameEngine::Rendering::RenderGraph::Test::FramePools;
 using GameEngine::Rendering::RenderGraph::Test::MakeHeadlessDevice;
 
 namespace
@@ -27,20 +30,18 @@ TextureDesc ColorDesc(uint32_t w = 64, uint32_t h = 64)
     d.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::RenderTarget);
     return d;
 }
+
+// A pass that draws into target.
+void DeclareDraw(RGFrame& frame, RGTexture target)
+{
+    frame.AddPass("Draw", 0, [&](RGPassBuilder& p) { p.AttachColor(0, target); }, [](RGContext&) {});
+}
 } // namespace
 
 #define RG_REQUIRE_DEVICE(dev)                                                                        \
     auto dev = MakeHeadlessDevice();                                                                   \
     if (!dev)                                                                                          \
     GTEST_SKIP() << "no headless device available"
-
-struct FramePools
-{
-    RGResourcePool Persistent;
-    RGTransientPool Transient;
-    RGUploadRing Ring;
-    explicit FramePools(IDevice* d) : Persistent(d), Transient(d), Ring(d, 2, 4096) {}
-};
 
 TEST(RGFrame, ExecuteRunsLambdasInScheduledOrderWithRealizedResources)
 {
@@ -287,11 +288,6 @@ TEST(RGFrame, PersistentImportCopyAccessWidensThePoolEntryForTheNextFrame)
     RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
 
     const TextureDesc desc = ColorDesc();
-    auto drawInto = [&](RGTexture target)
-    {
-        frame.AddPass("Draw", 0, [&](RGPassBuilder& p) { p.AttachColor(0, target); },
-                      [](RGContext&) {});
-    };
     auto copyOut = [&](RGTexture src)
     {
         RGTexture dst = frame.CreateTexture("Snapshot", desc);
@@ -308,7 +304,7 @@ TEST(RGFrame, PersistentImportCopyAccessWidensThePoolEntryForTheNextFrame)
     // Frame 0 — imported and drawn; nothing copies it.
     frame.BeginFrame(0);
     RGTexture t0 = frame.ImportPersistentTexture("Output", desc);
-    drawInto(t0);
+    DeclareDraw(frame, t0);
     frame.MarkOutput(t0);
     frame.Execute();
     const TextureHandle h0 = frame.PhysicalTexture(t0);
@@ -318,7 +314,7 @@ TEST(RGFrame, PersistentImportCopyAccessWidensThePoolEntryForTheNextFrame)
     // realized at import, before the copy was declared.
     frame.BeginFrame(1);
     RGTexture t1 = frame.ImportPersistentTexture("Output", desc);
-    drawInto(t1);
+    DeclareDraw(frame, t1);
     copyOut(t1);
     EXPECT_EQ(frame.PhysicalTexture(t1), h0) << "an import's physical cannot change after declaration";
     frame.Execute();
@@ -330,7 +326,7 @@ TEST(RGFrame, PersistentImportCopyAccessWidensThePoolEntryForTheNextFrame)
     const TextureHandle h2 = frame.PhysicalTexture(t2);
     EXPECT_NE(h2, h0) << "the derived TransferSrc must reach the next materialization";
     EXPECT_EQ(pools.Persistent.DeferredCount(), 1u);
-    drawInto(t2);
+    DeclareDraw(frame, t2);
     copyOut(t2);
     frame.Execute();
 
@@ -339,7 +335,7 @@ TEST(RGFrame, PersistentImportCopyAccessWidensThePoolEntryForTheNextFrame)
     RGTexture t3 = frame.ImportPersistentTexture("Output", desc);
     EXPECT_EQ(frame.PhysicalTexture(t3), h2) << "widening is one realloc, not per-frame churn";
     EXPECT_EQ(pools.Persistent.DeferredCount(), 1u);
-    drawInto(t3);
+    DeclareDraw(frame, t3);
     frame.MarkOutput(t3);
     frame.Execute();
     dev->WaitForIdle();
@@ -378,6 +374,52 @@ TEST(RGFrame, CulledCopyOfAPersistentImportWidensNothing)
     frame.AddPass("Draw", 0, [&](RGPassBuilder& p) { p.AttachColor(0, t1); },
                   [](RGContext&) {});
     frame.MarkOutput(t1);
+    frame.Execute();
+    dev->WaitForIdle();
+}
+
+// The transfer usage of one frame does not stay for the next frame: an import
+// that nothing copies, at the id of a copied import from the frame before, is not widened.
+TEST(RGFrame, ACopyLastFrameWidensNoImportThatTakesItsIdThisFrame)
+{
+    RG_REQUIRE_DEVICE(dev);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    const TextureDesc desc = ColorDesc();
+
+    // Frame 0: import A is copied.
+    frame.BeginFrame(0);
+    RGTexture a = frame.ImportPersistentTexture("Copied", desc);
+    RGTexture snapshot = frame.CreateTexture("Snapshot", desc);
+    DeclareDraw(frame, a);
+    frame.AddPass("Copy", 1,
+                  [&](RGPassBuilder& p)
+                  {
+                      p.Read(a, RGTextureRead::CopySrc);
+                      p.Write(snapshot, RGTextureWrite::CopyDst);
+                  },
+                  [](RGContext&) {});
+    frame.MarkOutput(snapshot);
+    frame.Execute();
+    ASSERT_EQ(frame.Graph().CullReason(RGPassId{1}), RGCullReason::NotCulled);
+
+    // Frame 1: import B takes A's id, and nothing copies it.
+    frame.BeginFrame(1);
+    RGTexture b1 = frame.ImportPersistentTexture("NotCopied", desc);
+    ASSERT_EQ(b1.Id, a.Id);
+    DeclareDraw(frame, b1);
+    frame.MarkOutput(b1);
+    frame.Execute();
+    const TextureHandle h1 = frame.PhysicalTexture(b1);
+    ASSERT_TRUE(h1.IsValid());
+
+    // Frame 2: B keeps its physical.
+    frame.BeginFrame(2);
+    RGTexture b2 = frame.ImportPersistentTexture("NotCopied", desc);
+    EXPECT_EQ(frame.PhysicalTexture(b2), h1) << "a copy from the frame before must not widen B";
+    EXPECT_EQ(pools.Persistent.DeferredCount(), 0u);
+    DeclareDraw(frame, b2);
+    frame.MarkOutput(b2);
     frame.Execute();
     dev->WaitForIdle();
 }
@@ -578,6 +620,82 @@ TEST(RGFrame, PersistentTextureFreshnessDischargesOnlyThroughAnExecutedFrame)
     // of Execute -> second assert red.
 }
 
+namespace
+{
+// A compute pass that writes `buffer` and reserves its content key; its record commits `key` when `commits` holds.
+void DeclareContentKeyPass(RGFrame& frame, RGBuffer buffer, uint64_t key, bool commits)
+{
+    frame.AddComputePass(
+        "WriteContent", 0,
+        [buffer](RGPassBuilder& p)
+        {
+            p.Write(buffer);
+            p.CommitsContentKey(buffer);
+        },
+        [buffer, key, commits](RGContext& ctx)
+        {
+            if (commits)
+                ctx.CommitContentKey(buffer, key);
+        });
+}
+} // namespace
+
+// A buffer's content key reaches the pool only from a pass whose record committed it, once the frame executes.
+TEST(RGFrame, PersistentBufferContentKeyTakesOnlyAnExecutedFramesKey)
+{
+    RG_REQUIRE_DEVICE(dev);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    BufferDesc desc;
+    desc.size = 16;
+    desc.usage = static_cast<uint32_t>(BufferUsage::Storage);
+    constexpr uint64_t kAbandonedKey = 7u;
+    constexpr uint64_t kCommittedKey = 11u;
+    constexpr uint64_t kNotCommittedKey = 13u;
+
+    // Frame 0 declares a committing pass and is abandoned before Execute.
+    frame.BeginFrame(0);
+    RGBuffer b0 = frame.ImportPersistentBuffer("Content.Buffer", desc);
+    EXPECT_EQ(frame.PersistentBufferContentKey(b0), 0u) << "a fresh buffer has no key";
+    DeclareContentKeyPass(frame, b0, kAbandonedKey, /*commits=*/true);
+
+    // Frame 1: a pass commits; the key is not in the pool before Execute.
+    frame.BeginFrame(1);
+    RGBuffer b1 = frame.ImportPersistentBuffer("Content.Buffer", desc);
+    EXPECT_EQ(frame.PersistentBufferContentKey(b1), 0u) << "an abandoned frame takes no key";
+    DeclareContentKeyPass(frame, b1, kCommittedKey, /*commits=*/true);
+    EXPECT_EQ(frame.PersistentBufferContentKey(b1), 0u) << "the key is taken at Execute, not at the declare";
+    frame.Execute();
+
+    // Frame 2: the committed key is in the pool; a pass reserves a commit and records none.
+    frame.BeginFrame(2);
+    RGBuffer b2 = frame.ImportPersistentBuffer("Content.Buffer", desc);
+    EXPECT_EQ(frame.PersistentBufferContentKey(b2), kCommittedKey) << "the recorded commit reached the pool";
+    DeclareContentKeyPass(frame, b2, kNotCommittedKey, /*commits=*/false);
+    frame.Execute();
+
+    frame.BeginFrame(3);
+    RGBuffer b3 = frame.ImportPersistentBuffer("Content.Buffer", desc);
+    EXPECT_EQ(frame.PersistentBufferContentKey(b3), kCommittedKey) << "a pass that records no commit leaves the key";
+    DeclareContentKeyPass(frame, b3, kCommittedKey, /*commits=*/true);
+    frame.Execute();
+
+    // Frame 4 imports another pool buffer first, so it takes the resource id of frame 3's commit, and commits nothing.
+    frame.BeginFrame(4);
+    RGBuffer other = frame.ImportPersistentBuffer("Content.Other", desc);
+    frame.AddComputePass("WriteOther", 0, [other](RGPassBuilder& p) { p.Write(other); }, [](RGContext&) {});
+    frame.Execute();
+    frame.BeginFrame(5);
+    RGBuffer otherNext = frame.ImportPersistentBuffer("Content.Other", desc);
+    EXPECT_EQ(frame.PersistentBufferContentKey(otherNext), 0u) << "a frame hands over only the commits of its own passes";
+
+    // A resource that is not a pool import reads 0, also under the pool entry's name.
+    frame.BeginFrame(6);
+    RGBuffer transient = frame.CreateBuffer("Content.Buffer", desc);
+    EXPECT_EQ(frame.PersistentBufferContentKey(transient), 0u) << "only a pool import answers with the pool's key";
+    dev->WaitForIdle();
+}
+
 TEST(RGFrame, TypedUploadAllocIsWritable)
 {
     RG_REQUIRE_DEVICE(dev);
@@ -587,14 +705,14 @@ TEST(RGFrame, TypedUploadAllocIsWritable)
 
     struct CameraUBO
     {
-        float View[16];
-        float Proj[16];
+        GameEngine::Mathematics::Matrix4x4 View;
+        GameEngine::Mathematics::Matrix4x4 Proj;
     };
     auto cam = frame.AllocUpload<CameraUBO>();
     ASSERT_TRUE(cam.Valid());
     EXPECT_TRUE(cam.Buffer.IsValid());
-    cam.Ptr->View[0] = 1.0f; // really writable, real mapped memory
-    cam.Ptr->Proj[15] = 2.0f;
+    cam.Ptr->View = GameEngine::Mathematics::Matrix4x4::Identity(); // really writable, real mapped memory
+    cam.Ptr->Proj = GameEngine::Mathematics::Matrix4x4::Identity();
     EXPECT_EQ(pools.Ring.BytesUsedThisFrame(), sizeof(CameraUBO));
 }
 
@@ -1042,6 +1160,15 @@ TEST(RGFrame, SameDescTransientsGetDistinctPhysicalsWithinAFrame)
     EXPECT_NE(frame.PhysicalTexture(a), frame.PhysicalTexture(b));
 }
 
+// A color clear that sets no value clears to all zero, alpha too.
+TEST(RGFrame, ClearColorDefaultsToAllZero)
+{
+    const GameEngine::ColorLinear kAllZero(0.0f, 0.0f, 0.0f, 0.0f);
+    EXPECT_EQ(RGClearValue{}.Color, kAllZero);
+    const RGAttachmentOps depthOnly{.Clear = {.Depth = 0.0f}};
+    EXPECT_EQ(depthOnly.Clear.Color, kAllZero);
+}
+
 TEST(RGFrame, AttachmentOpsAreRecordedAndDriveLayouts)
 {
     RG_REQUIRE_DEVICE(dev);
@@ -1071,7 +1198,7 @@ TEST(RGFrame, AttachmentOpsAreRecordedAndDriveLayouts)
     EXPECT_FALSE(c.IsDepth);
     EXPECT_EQ(c.Slot, 0u);
     EXPECT_EQ(c.Ops.Load, RGLoadOp::Clear);
-    EXPECT_FLOAT_EQ(c.Ops.Clear.Color[2], 0.3f);
+    EXPECT_FLOAT_EQ(c.Ops.Clear.Color.b, 0.3f);
     EXPECT_TRUE(d.IsDepth);
     EXPECT_FLOAT_EQ(d.Ops.Clear.Depth, 0.0f); // reverse-Z far
 
@@ -1221,4 +1348,143 @@ TEST(RGWindowFrame, MakeWindowRGFrameBuildsAFrameStreamThatExecutes)
         window.Frame->Execute();
         EXPECT_TRUE(ran) << "frame " << frameIndex;
     }
+}
+
+// The transient pool creates a frame buffer after cull, when a caller's name built on its
+// stack is gone: the device must still name the buffer with the text the caller passed.
+TEST(RGFrame, TransientBufferKeepsTheDebugNameTextAfterTheCallersStorageChanges)
+{
+    RG_REQUIRE_DEVICE(dev);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(0);
+
+    const std::string expected = "RGFrameTest.TransientVisibility";
+    std::string callerName = expected;
+    BufferDesc bd;
+    bd.size = 4096;
+    bd.usage = static_cast<uint32_t>(BufferUsage::Storage);
+    bd.debugName = callerName.c_str();
+    const RGBuffer visibility = frame.CreateBuffer("Visibility", bd);
+    std::fill(callerName.begin(), callerName.end(), '#');
+
+    frame.AddComputePass("WriteVisibility", 0, [&](RGPassBuilder& p) { p.Write(visibility); },
+                         [](RGContext&) {});
+    frame.MarkOutput(visibility);
+    frame.Execute();
+    dev->WaitForIdle();
+    ASSERT_TRUE(frame.PhysicalBuffer(visibility).IsValid());
+
+    const IDevice::MemoryResidencyReport report = dev->GetMemoryResidencyReport();
+    if (report.buffers.empty())
+        GTEST_SKIP() << "the device reports no live buffers";
+    std::vector<std::string> names;
+    for (const IDevice::BufferResidencyGroup& group : report.buffers)
+        names.push_back(group.name);
+    EXPECT_NE(std::find(names.begin(), names.end(), expected), names.end())
+        << "no live buffer is named '" << expected << "'";
+    EXPECT_EQ(std::find(names.begin(), names.end(), callerName), names.end())
+        << "a live buffer is named with the caller's overwritten storage '" << callerName << "'";
+}
+
+// The transient pool creates a frame texture after cull, when a caller's name built in a
+// local string is gone: the device must still name the texture with the text the caller passed.
+TEST(RGFrame, TransientTextureKeepsTheDebugNameTextAfterTheCallersStorageChanges)
+{
+    RG_REQUIRE_DEVICE(dev);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(0);
+
+    const std::string expected = "RGFrameTest.TransientStripColor";
+    std::string callerName = expected;
+    TextureDesc td = ColorDesc();
+    td.debugName = callerName.c_str();
+    const RGTexture color = frame.CreateTexture("StripColor", td);
+    std::fill(callerName.begin(), callerName.end(), '#');
+
+    DeclareDraw(frame, color);
+    frame.MarkOutput(color);
+    frame.Execute();
+    dev->WaitForIdle();
+    ASSERT_TRUE(frame.PhysicalTexture(color).IsValid());
+
+    std::vector<std::string> names;
+    dev->DebugEnumerateResources([&names](const DebugResourceInfo& info) {
+        if (info.Type == DebugResourceInfo::Kind::Texture)
+            names.push_back(info.Name);
+    });
+    if (names.empty())
+        GTEST_SKIP() << "the device lists no live textures";
+    EXPECT_NE(std::find(names.begin(), names.end(), expected), names.end())
+        << "no live texture is named '" << expected << "'";
+    EXPECT_EQ(std::find(names.begin(), names.end(), callerName), names.end())
+        << "a live texture is named with the caller's overwritten storage '" << callerName << "'";
+}
+
+// External imports that omit format (or pass TextureFormat::Unknown) query the
+// device at import time so declaration-time descriptor readers see the texture format.
+TEST(RGFrame, ImportExternalTextureQueriesDeviceFormatWhenFormatIsUnknown)
+{
+    RG_REQUIRE_DEVICE(dev);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+
+    constexpr uint32_t kFloatWidth = 16u;
+    constexpr uint32_t kFloatHeight = 8u;
+    TextureDesc floatDesc{};
+    floatDesc.width = kFloatWidth;
+    floatDesc.height = kFloatHeight;
+    floatDesc.mipLevels = 1u;
+    floatDesc.arrayLayers = 1u;
+    floatDesc.sampleCount = 1u;
+    floatDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
+    floatDesc.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource);
+    floatDesc.debugName = "RGFrameTest.ExternalFloat";
+    const TextureHandle floatTexture = dev->CreateTexture(floatDesc);
+    ASSERT_TRUE(floatTexture.IsValid());
+
+    constexpr uint32_t kRgbaWidth = 32u;
+    constexpr uint32_t kRgbaHeight = 16u;
+    TextureDesc rgbaDesc{};
+    rgbaDesc.width = kRgbaWidth;
+    rgbaDesc.height = kRgbaHeight;
+    rgbaDesc.mipLevels = 1u;
+    rgbaDesc.arrayLayers = 1u;
+    rgbaDesc.sampleCount = 1u;
+    rgbaDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    rgbaDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
+    rgbaDesc.debugName = "RGFrameTest.ExternalRgba";
+    const TextureHandle rgbaTexture = dev->CreateTexture(rgbaDesc);
+    ASSERT_TRUE(rgbaTexture.IsValid());
+
+    frame.BeginFrame(0);
+    const RGTexture defaultImported =
+        frame.ImportExternalTexture("External.DefaultFormat", floatTexture, ResourceState::UnorderedAccess);
+    ASSERT_TRUE(defaultImported.IsValid());
+    const RGResourceDesc& defaultDesc = frame.Graph().ResourceDesc(defaultImported.Id);
+    EXPECT_EQ(static_cast<TextureFormat>(defaultDesc.Format), TextureFormat::R16G16B16A16_FLOAT);
+    EXPECT_EQ(static_cast<TextureFormat>(defaultDesc.Format), dev->GetTextureFormat(floatTexture));
+    EXPECT_GT(BytesPerPixel(static_cast<TextureFormat>(defaultDesc.Format)), 0u);
+    EXPECT_EQ(defaultDesc.Width, kFloatWidth);
+    EXPECT_EQ(defaultDesc.Height, kFloatHeight);
+
+    const RGTexture unknownImported = frame.ImportExternalTexture(
+        "External.ExplicitUnknown", rgbaTexture, ResourceState::ShaderResource, TextureFormat::Unknown);
+    ASSERT_TRUE(unknownImported.IsValid());
+    const RGResourceDesc& unknownDesc = frame.Graph().ResourceDesc(unknownImported.Id);
+    EXPECT_EQ(static_cast<TextureFormat>(unknownDesc.Format), TextureFormat::RGBA8_UNORM);
+    EXPECT_EQ(static_cast<TextureFormat>(unknownDesc.Format), dev->GetTextureFormat(rgbaTexture));
+    EXPECT_EQ(unknownDesc.Width, kRgbaWidth);
+    EXPECT_EQ(unknownDesc.Height, kRgbaHeight);
+
+    frame.BeginFrame(1);
+    const RGTexture explicitImported = frame.ImportExternalTexture(
+        "External.ExplicitFormat", floatTexture, ResourceState::UnorderedAccess, TextureFormat::R16G16B16A16_FLOAT);
+    ASSERT_TRUE(explicitImported.IsValid());
+    const RGResourceDesc& explicitDesc = frame.Graph().ResourceDesc(explicitImported.Id);
+    EXPECT_EQ(static_cast<TextureFormat>(explicitDesc.Format), TextureFormat::R16G16B16A16_FLOAT);
+
+    dev->DestroyTexture(rgbaTexture);
+    dev->DestroyTexture(floatTexture);
 }

@@ -31,7 +31,7 @@ TEST(CommandBufferRing, FifoOrderAcrossWrap) {
         Command out;
         for (int i = 0; i < 5; ++i) {
             ASSERT_TRUE(ring.TryPop(out));
-            ASSERT_EQ(out.entity.index, nextPop++);
+            ASSERT_EQ(out.entity.Index, nextPop++);
             ASSERT_EQ(out.type, Command::DESTROY_ENTITY);
         }
     }
@@ -55,7 +55,7 @@ TEST(CommandBufferRing, FullAndEmptyBounds) {
     Command out;
     for (uint32_t i = 0; i < pushed; ++i) {
         ASSERT_TRUE(ring.TryPop(out));
-        ASSERT_EQ(out.entity.index, i);
+        ASSERT_EQ(out.entity.Index, i);
     }
     EXPECT_FALSE(ring.TryPop(out));
     EXPECT_TRUE(ring.IsEmpty());
@@ -64,7 +64,7 @@ TEST(CommandBufferRing, FullAndEmptyBounds) {
     // Reusable after a full drain (positions wrap; they are never reset).
     EXPECT_TRUE(ring.TryPush(MakeDestroy(999)));
     ASSERT_TRUE(ring.TryPop(out));
-    EXPECT_EQ(out.entity.index, 999u);
+    EXPECT_EQ(out.entity.Index, 999u);
 }
 
 TEST(CommandBufferRing, NonPowerOfTwoCapacityRoundsUp) {

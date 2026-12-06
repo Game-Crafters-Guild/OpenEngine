@@ -35,6 +35,7 @@
 
 #include "Types/FlatMap.h"
 #include "Types/ScopedSubscription.h"
+#include "Types/Types.h"
 #include "AssetCore/GUID.h"
 #include "Engine/Rendering/MeshGPUResidency.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
@@ -51,6 +52,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -58,6 +60,7 @@ namespace GameEngine
 {
 class ModelAsset;
 struct Mesh;
+struct MeshLODGeometry;
 
 namespace Engine::Renderer
 {
@@ -68,6 +71,7 @@ namespace Rendering
 {
 class IDevice;
 class GPUScene;
+struct GPUMesh;
 
 // A bucket groups meshes that share the same vertex-attribute layout.
 // `BucketKey` is just the VertexAttributeFlags set the mesh owns -- meshes
@@ -78,6 +82,17 @@ class GPUScene;
 using MeshGPUBucketKey = VertexAttributeFlags;
 
 inline constexpr uint32_t kInvalidMeshGPUPoolIndex = UINT32_MAX;
+
+// A model's material state: the materials its parts with no material of their own draw.
+struct ModelMaterialState
+{
+    // The file's materials as converted, one per file material, shared with every spawn.
+    std::shared_ptr<const std::vector<Engine::Renderer::ConvertedModelMaterial>> Converted;
+    // Per file material: the slot's assigned material asset, else the converted material's GUID.
+    std::vector<GUID> SlotMaterials;
+    // Per submesh: the slot material of its file material, or null when the model has none for it.
+    std::vector<GUID> FollowMaterials;
+};
 
 // One GPU buffer + suballocator for a bucket stream. A stream can own
 // multiple sibling pools so large meshes and later overflow do not invalidate
@@ -243,6 +258,14 @@ struct MeshGPUEntry
     // GPUInstance.meshIndex.
     uint32_t gpuMeshIndex = ~0u;
 
+    // What a part with no material of its own draws for this submesh: its model's slot material.
+    // Null when the model has no material for the submesh, or the mesh is not a model's.
+    // Written only by KeepModelMaterials; kept across a re-upload.
+    GUID FollowMaterial;
+    // True once KeepModelMaterials has written FollowMaterial: a later change can reach parts that
+    // draw this entry, so it raises the reload event.
+    bool FollowMaterialKept = false;
+
     // FNV-1a hash of the source mesh's geometry (vertices, indices, LODs,
     // optional streams). RegisterSubmesh compares this on a dedup hit to detect
     // in-place content changes (e.g. LOD generation) and re-upload, since the
@@ -281,14 +304,45 @@ struct MeshGPUEntryBindings
     bool operator==(const MeshGPUEntryBindings&) const = default;
 };
 
-// The vertex layout a draw that binds every valid stream of `bindings` at its fixed slot satisfies:
-// the entry's vertexFlags without the streams that are not bound, so a pipeline keyed on the result
-// declares no binding the draw leaves empty (VUID-vkCmdDrawIndexed-04007). Core (position, normal,
-// UV0) has no flag and is always bound. `ignoreVertexColor` (MaterialDocument::ignoreVertexColor)
-// also drops HasColor: the variant compiles without HAS_COLOR and the bound colour stream goes
-// unread at its slot, which shifts nothing since every stream's slot is fixed.
+// The vertex layout `entry` provides with `bindings` at fixed slots: `entry.vertexFlags`
+// without streams that have no valid buffer, so pipelines and CollectOptionalStreamBinds agree on
+// every bound stream. The material's colour rule applies too (MaterialVertexFlags).
 VertexAttributeFlags BoundStreamVertexFlags(const MeshGPUEntry& entry, const MeshGPUEntryBindings& bindings,
                                             bool ignoreVertexColor);
+
+// `flags` as a material draws them: without HasColor when it ignores vertex colour (MaterialDocument::
+// ignoreVertexColor). The variant then compiles without HAS_COLOR and the bound colour stream goes unread at
+// its fixed slot. It needs no device.
+VertexAttributeFlags MaterialVertexFlags(VertexAttributeFlags flags, bool ignoreVertexColor);
+
+// The vertex layout of the GPU entry the registry makes for `mesh`: Position, Normal, UV0 and each optional stream
+// with a full set of values per vertex (a non-zero tangent, finite colours), bound at every level. None when
+// `geometry` (ResolveMeshLODGeometry of `mesh`) admits no level. It needs no device.
+VertexAttributeFlags MeshVertexFlags(const Mesh& mesh, const MeshLODGeometry& geometry);
+
+// A vertex stream a draw binds beyond Core and skinning, at its fixed slot (VertexLayoutBuilder.h).
+struct OptionalStreamBind
+{
+    BufferHandle Buffer{};
+    uint32_t Slot = 0;
+};
+
+// The tangent, colour and UV1..7 streams a draw binds; at most nine.
+struct OptionalStreamBinds
+{
+    std::array<OptionalStreamBind, 9> Items{};
+    uint32_t Count = 0;
+
+    // The span points into this object; the object must outlive the span. View() of a temporary does not compile.
+    std::span<const OptionalStreamBind> View() const& { return {Items.data(), Count}; }
+    std::span<const OptionalStreamBind> View() const&& = delete;
+};
+
+// The tangent, colour and UV1..7 streams `drawVertexFlags` carries: exactly the bindings the draw's
+// pipeline declares beyond Core and skinning, so none is left empty (VUID-vkCmdDrawIndexed-04007) and
+// none is bound unread.
+OptionalStreamBinds CollectOptionalStreamBinds(VertexAttributeFlags drawVertexFlags,
+                                               const MeshGPUEntryBindings& bindings);
 
 // Lightweight handle to a registered GPU mesh entry.
 // This is the canonical geometry draw key used for instanced bucketing.
@@ -426,6 +480,25 @@ struct MeshGPUPoolStats
     Memory::RangeAllocator::Stats Allocator{};
 };
 
+// What a derived row (MeshGPURegistry::AcquireDerivedRow) carries in place of its source's: the bounding sphere in
+// the source's local frame, which also scales the level coverage (lodCoverageScale = lodReferenceRadius /
+// BoundingRadius), the far terms (GPUMesh::farTerms) and the far quad bit. A BoundingRadius of 0 keeps the source's
+// sphere and level scale.
+struct MeshGPURowOverride
+{
+    Mathematics::Vector3 BoundingCenter;
+    float BoundingRadius = 0.0f;
+    uint32_t FarTerms = 0u;
+    bool FarQuad = false;
+
+    bool operator==(const MeshGPURowOverride& other) const
+    {
+        return BoundingCenter.x == other.BoundingCenter.x && BoundingCenter.y == other.BoundingCenter.y &&
+               BoundingCenter.z == other.BoundingCenter.z && BoundingRadius == other.BoundingRadius &&
+               FarTerms == other.FarTerms && FarQuad == other.FarQuad;
+    }
+};
+
 class MeshGPURegistry
 {
   public:
@@ -505,12 +578,13 @@ class MeshGPURegistry
     std::vector<MeshGPUHandle> RegisterModelMeshes(const GUID& assetGuid,
                                                     const ModelAsset& asset);
 
-    // The model's embedded materials as its first spawn converted and registered
-    // them, or null before that spawn. Kept with the model's mesh handles and
-    // dropped with them, so the next spawn of a reloaded model registers again.
-    using ModelMaterialList = std::vector<Engine::Renderer::ConvertedModelMaterial>;
-    std::shared_ptr<const ModelMaterialList> FindModelMaterials(const GUID& assetGuid) const;
-    void KeepModelMaterials(const GUID& assetGuid, std::shared_ptr<const ModelMaterialList> materials);
+    // The model's material state as its last registration built it, or null before that.
+    // Kept with the model's mesh handles and dropped with them or by a reload of the model.
+    std::shared_ptr<const ModelMaterialState> FindModelMaterials(const GUID& assetGuid) const;
+    // Keeps `state` for the model and writes each of its submesh entries' FollowMaterial.
+    // When an entry's follow material changes, it raises the reload event, so extraction
+    // rebuilds the parts that draw it. Does nothing for a model with no registered meshes.
+    void KeepModelMaterials(const GUID& assetGuid, std::shared_ptr<const ModelMaterialState> state);
 
     // Register a single submesh by key. Used internally and for manual registration.
     // `mesh` is the CPU-side mesh data to upload. Set retainCpuMesh for
@@ -548,6 +622,7 @@ class MeshGPURegistry
     // Iterate every live entry WITH its composite key (asset GUID + submesh).
     // Same walk contract as ForEachEntry. Diagnostics/introspection: the key is
     // what maps a GPUScene mesh row back to its source asset.
+    // A derived row (AcquireDerivedRow) is visited with its source's key: it draws that geometry.
     template <typename Func>
     void ForEachKeyedEntry(Func&& func) const
     {
@@ -556,6 +631,43 @@ class MeshGPURegistry
         {
             if (const MeshGPUEntry* entry = Find(handle))
                 func(key, *entry);
+        }
+        for (const DerivedRow& derived : m_DerivedRows)
+        {
+            if (const MeshGPUEntry* entry = Find(derived.Handle))
+                func(derived.SourceKey, *entry);
+        }
+    }
+
+    // A row of its own (handle and GPUScene row) that draws the buffers of `source` with `row`'s sphere, far terms and
+    // far quad bit; one per (source, row), counted per holder. It follows its source through a reload, a selection
+    // change and a device rebuild, and goes with it. Invalid for a source with no GPUScene row or a derived source.
+    MeshGPUHandle AcquireDerivedRow(MeshGPUHandle source, const MeshGPURowOverride& row);
+
+    // Drops one holder of `derived`; the last holder frees its row. A row that its source's unregistration freed
+    // already is skipped.
+    void ReleaseDerivedRow(MeshGPUHandle derived);
+
+    // Whether the row of `handle` carries far terms (a derived row of a far form), so it fades to and from its far
+    // form even with one level.
+    bool CarriesFarTerms(MeshGPUHandle handle) const;
+
+    // The derived GPUScene row of `entry` with `derived`'s sphere, far terms and far quad bit, under the selection
+    // `mode`: the switch points and the level ranges that the scatter's level scan reads.
+    static GPUMesh BuildRow(const MeshGPUEntry& entry, LodSelectionMode mode, const MeshGPURowOverride& derived);
+
+    // Calls `func(derivedGpuMeshIndex, sourceGpuMeshIndex)` for each derived row with a GPUScene row: the readers
+    // that build per-geometry data (acceleration structures, the GI scene) key a derived row by its source.
+    template <typename Func>
+    void ForEachDerivedRowSource(Func&& func) const
+    {
+        TableScope scope(*this);
+        for (const DerivedRow& derived : m_DerivedRows)
+        {
+            const MeshGPUEntry* entry = Find(derived.Handle);
+            const MeshGPUEntry* source = Find(derived.Source);
+            if (entry && source && entry->gpuMeshIndex != ~0u && source->gpuMeshIndex != ~0u)
+                func(entry->gpuMeshIndex, source->gpuMeshIndex);
         }
     }
 
@@ -745,7 +857,8 @@ class MeshGPURegistry
     //
     // Subscribers receive an event whenever a registered asset's GPU
     // geometry stops being the geometry they last saw: the asset is
-    // unregistered/destroyed, or its .glb is hot-reloaded in place. In the
+    // unregistered/destroyed, or its .glb is hot-reloaded in place. They also
+    // receive it when an entry's FollowMaterial changes (KeepModelMaterials). In the
     // unregister case the affected handles become invalid; in the reload
     // case they stay valid but every buffer range, GPU row and bound behind
     // them is new. Either way subscribers must drop cached state keyed by
@@ -855,6 +968,25 @@ class MeshGPURegistry
     // belonged to.
     void ReleaseEntryToBucket(MeshGPUEntry& entry);
 
+    // One derived row: its source, what its row carries, its holders, and the source's key.
+    struct DerivedRow
+    {
+        MeshGPUHandle Source;
+        MeshGPURowOverride Row;
+        MeshGPUHandle Handle;
+        uint32_t Holders = 0;
+        MeshGPUKey SourceKey;
+    };
+
+    // The override of the derived row `handle`; null for an entry that owns its geometry.
+    const MeshGPURowOverride* FindDerivedOverride(MeshGPUHandle handle) const;
+    // Copies the geometry of `source` into each of its derived rows and writes their GPUScene rows again.
+    void RefreshDerivedRows(MeshGPUHandle source);
+    // Frees the derived rows of each of `sources`: their entries and their GPUScene rows. The buffers are the sources'.
+    void DropDerivedRows(std::span<const MeshGPUHandle> sources);
+    // Frees the entry and the GPUScene row of the derived row `derived`; its record stays for the caller to erase.
+    void FreeDerivedRowEntry(MeshGPUHandle derived);
+
     // THE mutual-exclusion point for m_Entries, m_KeyToHandle, m_ModelHandles,
     // m_ModelMaterials, m_Buckets, the GPUScene mesh rows and m_Residency's
     // writer half. Taken through TableScope and never directly, so scope entry
@@ -911,14 +1043,18 @@ class MeshGPURegistry
     uint64_t m_ComputedContentHashCount = 0;
 
     // Dedup map: composite key -> handle.
-    std::unordered_map<MeshGPUKey, MeshGPUHandle> m_KeyToHandle;
+    FastHashMap<MeshGPUKey, MeshGPUHandle> m_KeyToHandle;
+
+    // The derived rows, at most one per (source, row). Few: one per mesh of a far form and its placement scale, and
+    // one quad row per far form.
+    std::vector<DerivedRow> m_DerivedRows;
 
     // Per-asset index: GUID -> list of submesh handles (in submesh order).
-    std::unordered_map<GUID, std::vector<MeshGPUHandle>> m_ModelHandles;
+    FastHashMap<GUID, std::vector<MeshGPUHandle>> m_ModelHandles;
 
-    // Per-asset materials: GUID -> the converted materials its first spawn registered.
+    // Per-asset material state: GUID -> the state its last registration kept.
     // Invariant: an entry exists only beside an m_ModelHandles entry and is erased with it.
-    FlatMap<GUID, std::shared_ptr<const ModelMaterialList>> m_ModelMaterials;
+    FlatMap<GUID, std::shared_ptr<const ModelMaterialState>> m_ModelMaterials;
 
     // Bucket storage. Keyed by the vertex-attribute flag set; one bucket
     // per layout. Buckets are created lazily by UploadMesh and live until

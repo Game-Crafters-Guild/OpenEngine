@@ -257,7 +257,7 @@ namespace GameEngine.Scripting
     /// </summary>
     public static unsafe partial class Input
     {
-        private static readonly BindingTable s_Table = BindingTable.Acquire("Input", 0xA32113C2CD8DE176UL, 26);
+        private static readonly BindingTable s_Table = BindingTable.Acquire("Input", 0xFF4A80C9EEF76142UL, 30);
         private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, GamepadAxis, float, int> s_BindGamepadAxis = (delegate* unmanaged[Cdecl]<ulong, ulong, GamepadAxis, float, int>)s_Table[0];
         private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, GamepadButton, int> s_BindGamepadButton = (delegate* unmanaged[Cdecl]<ulong, ulong, GamepadButton, int>)s_Table[1];
         private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, Key, float, ModifierFlags, ModifierFlags, int> s_BindKey = (delegate* unmanaged[Cdecl]<ulong, ulong, Key, float, ModifierFlags, ModifierFlags, int>)s_Table[2];
@@ -265,25 +265,29 @@ namespace GameEngine.Scripting
         private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, MouseButton, float, ModifierFlags, ModifierFlags, int> s_BindMouseButton = (delegate* unmanaged[Cdecl]<ulong, ulong, MouseButton, float, ModifierFlags, ModifierFlags, int>)s_Table[4];
         private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, int> s_ClearBindings = (delegate* unmanaged[Cdecl]<ulong, ulong, int>)s_Table[5];
         private static readonly delegate* unmanaged[Cdecl]<ulong, ActionState*, int> s_GetActionState = (delegate* unmanaged[Cdecl]<ulong, ActionState*, int>)s_Table[6];
-        private static readonly delegate* unmanaged[Cdecl]<GamepadRuntimeState*, int> s_GetGamepadRuntimeState = (delegate* unmanaged[Cdecl]<GamepadRuntimeState*, int>)s_Table[7];
-        private static readonly delegate* unmanaged[Cdecl]<Vector2*, int> s_GetMouseDelta = (delegate* unmanaged[Cdecl]<Vector2*, int>)s_Table[8];
-        private static readonly delegate* unmanaged[Cdecl]<Vector2*, int> s_GetMousePosition = (delegate* unmanaged[Cdecl]<Vector2*, int>)s_Table[9];
-        private static readonly delegate* unmanaged[Cdecl]<PointerLockState*, int> s_GetPointerLockState = (delegate* unmanaged[Cdecl]<PointerLockState*, int>)s_Table[10];
-        private static readonly delegate* unmanaged[Cdecl]<Key, byte*, int> s_IsKeyDown = (delegate* unmanaged[Cdecl]<Key, byte*, int>)s_Table[11];
-        private static readonly delegate* unmanaged[Cdecl]<MouseButton, byte*, int> s_IsMouseButtonDown = (delegate* unmanaged[Cdecl]<MouseButton, byte*, int>)s_Table[12];
-        private static readonly delegate* unmanaged[Cdecl]<byte*, int> s_IsPointerInWindow = (delegate* unmanaged[Cdecl]<byte*, int>)s_Table[13];
-        private static readonly delegate* unmanaged[Cdecl]<byte*, int> s_IsWindowFocused = (delegate* unmanaged[Cdecl]<byte*, int>)s_Table[14];
-        private static readonly delegate* unmanaged[Cdecl]<int> s_LockPointer = (delegate* unmanaged[Cdecl]<int>)s_Table[15];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_PopContext = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[16];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_PushContext = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[17];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, ActionKind, int> s_RegisterAction = (delegate* unmanaged[Cdecl]<ulong, ulong, ActionKind, int>)s_Table[18];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, int> s_RemoveAction = (delegate* unmanaged[Cdecl]<ulong, ulong, int>)s_Table[19];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, byte, int> s_SetContextEnabled = (delegate* unmanaged[Cdecl]<ulong, byte, int>)s_Table[20];
-        private static readonly delegate* unmanaged[Cdecl]<int> s_UnlockPointer = (delegate* unmanaged[Cdecl]<int>)s_Table[21];
-        private static readonly delegate* unmanaged[Cdecl]<Key, byte*, int> s_WasKeyPressed = (delegate* unmanaged[Cdecl]<Key, byte*, int>)s_Table[22];
-        private static readonly delegate* unmanaged[Cdecl]<Key, byte*, int> s_WasKeyReleased = (delegate* unmanaged[Cdecl]<Key, byte*, int>)s_Table[23];
-        private static readonly delegate* unmanaged[Cdecl]<MouseButton, byte*, int> s_WasMouseButtonPressed = (delegate* unmanaged[Cdecl]<MouseButton, byte*, int>)s_Table[24];
-        private static readonly delegate* unmanaged[Cdecl]<MouseButton, byte*, int> s_WasMouseButtonReleased = (delegate* unmanaged[Cdecl]<MouseButton, byte*, int>)s_Table[25];
+        private static readonly delegate* unmanaged[Cdecl]<int, GamepadAxis, float*, int> s_GetGamepadAxis = (delegate* unmanaged[Cdecl]<int, GamepadAxis, float*, int>)s_Table[7];
+        private static readonly delegate* unmanaged[Cdecl]<GamepadRuntimeState*, int> s_GetGamepadRuntimeState = (delegate* unmanaged[Cdecl]<GamepadRuntimeState*, int>)s_Table[8];
+        private static readonly delegate* unmanaged[Cdecl]<Vector2*, int> s_GetMouseDelta = (delegate* unmanaged[Cdecl]<Vector2*, int>)s_Table[9];
+        private static readonly delegate* unmanaged[Cdecl]<Vector2*, int> s_GetMousePosition = (delegate* unmanaged[Cdecl]<Vector2*, int>)s_Table[10];
+        private static readonly delegate* unmanaged[Cdecl]<Vector2*, int> s_GetPlaySurfaceSize = (delegate* unmanaged[Cdecl]<Vector2*, int>)s_Table[11];
+        private static readonly delegate* unmanaged[Cdecl]<PointerLockState*, int> s_GetPointerLockState = (delegate* unmanaged[Cdecl]<PointerLockState*, int>)s_Table[12];
+        private static readonly delegate* unmanaged[Cdecl]<int, GamepadButton, byte*, int> s_IsGamepadButtonDown = (delegate* unmanaged[Cdecl]<int, GamepadButton, byte*, int>)s_Table[13];
+        private static readonly delegate* unmanaged[Cdecl]<int, byte*, int> s_IsGamepadConnected = (delegate* unmanaged[Cdecl]<int, byte*, int>)s_Table[14];
+        private static readonly delegate* unmanaged[Cdecl]<Key, byte*, int> s_IsKeyDown = (delegate* unmanaged[Cdecl]<Key, byte*, int>)s_Table[15];
+        private static readonly delegate* unmanaged[Cdecl]<MouseButton, byte*, int> s_IsMouseButtonDown = (delegate* unmanaged[Cdecl]<MouseButton, byte*, int>)s_Table[16];
+        private static readonly delegate* unmanaged[Cdecl]<byte*, int> s_IsPointerInWindow = (delegate* unmanaged[Cdecl]<byte*, int>)s_Table[17];
+        private static readonly delegate* unmanaged[Cdecl]<byte*, int> s_IsWindowFocused = (delegate* unmanaged[Cdecl]<byte*, int>)s_Table[18];
+        private static readonly delegate* unmanaged[Cdecl]<int> s_LockPointer = (delegate* unmanaged[Cdecl]<int>)s_Table[19];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_PopContext = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[20];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_PushContext = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[21];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, ActionKind, int> s_RegisterAction = (delegate* unmanaged[Cdecl]<ulong, ulong, ActionKind, int>)s_Table[22];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ulong, int> s_RemoveAction = (delegate* unmanaged[Cdecl]<ulong, ulong, int>)s_Table[23];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, byte, int> s_SetContextEnabled = (delegate* unmanaged[Cdecl]<ulong, byte, int>)s_Table[24];
+        private static readonly delegate* unmanaged[Cdecl]<int> s_UnlockPointer = (delegate* unmanaged[Cdecl]<int>)s_Table[25];
+        private static readonly delegate* unmanaged[Cdecl]<Key, byte*, int> s_WasKeyPressed = (delegate* unmanaged[Cdecl]<Key, byte*, int>)s_Table[26];
+        private static readonly delegate* unmanaged[Cdecl]<Key, byte*, int> s_WasKeyReleased = (delegate* unmanaged[Cdecl]<Key, byte*, int>)s_Table[27];
+        private static readonly delegate* unmanaged[Cdecl]<MouseButton, byte*, int> s_WasMouseButtonPressed = (delegate* unmanaged[Cdecl]<MouseButton, byte*, int>)s_Table[28];
+        private static readonly delegate* unmanaged[Cdecl]<MouseButton, byte*, int> s_WasMouseButtonReleased = (delegate* unmanaged[Cdecl]<MouseButton, byte*, int>)s_Table[29];
 
         /// <summary>
         /// Binds a gamepad stick or trigger to an axis action: the action's value is the axis times the scale. A negative scale inverts the axis.
@@ -365,6 +369,19 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
+        /// The current value of a stick (-1 to 1) or trigger (0 to 1) on gamepadIndex (0 to 3), or 0 when disconnected or out of range.
+        /// </summary>
+        /// <remarks>Call it on the main thread or from a system the engine runs. A call from a thread the engine does not run (Task.Run, a timer) throws EngineCallException.</remarks>
+        public static float GetGamepadAxis(int gamepadIndex, GamepadAxis axis)
+        {
+            float result = default;
+            int code = s_GetGamepadAxis(gamepadIndex, axis, &result);
+            if (code != 0 && code != BindingErrors.NotInitialized)
+                BindingErrors.Throw(code, "Input.GetGamepadAxis");
+            return result;
+        }
+
+        /// <summary>
         /// Whether gamepads can be read on this PC. Read it before you ask the player for a gamepad: RuntimeMissing means the player must install Microsoft GameInput first.
         /// </summary>
         /// <remarks>Call it on the main thread or from a system the engine runs. A call from a thread the engine does not run (Task.Run, a timer) throws EngineCallException.</remarks>
@@ -391,7 +408,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Where the last move put the pointer, in pixels of the play surface, with the origin at the top-left corner and +Y down. It is (0, 0) before the first move. It stays where it is when the pointer leaves the window or the window loses focus: read IsPointerInWindow and IsWindowFocused before you act on it.
+        /// Where the last move put the pointer on the play surface, from its top-left corner, +Y down: in the editor in UI units (the Game View's pixels divided by the UI scale), in the Player in the window's cursor units. It is (0, 0) before the first move. It stays where it is when the pointer leaves the window or the window loses focus: read IsPointerInWindow and IsWindowFocused before you act on it.
         /// </summary>
         /// <remarks>Call it on the main thread or from a system the engine runs. A call from a thread the engine does not run (Task.Run, a timer) throws EngineCallException.</remarks>
         public static Vector2 GetMousePosition()
@@ -400,6 +417,19 @@ namespace GameEngine.Scripting
             int code = s_GetMousePosition(&result);
             if (code != 0 && code != BindingErrors.NotInitialized)
                 BindingErrors.Throw(code, "Input.GetMousePosition");
+            return result;
+        }
+
+        /// <summary>
+        /// The width and height of the play surface in the units of GetMousePosition: a position with x from 0 to the width and y from 0 to the height is on the surface. It is (0, 0) until the host has the surface and while the Player's window is minimized, so check it before you divide by it. It follows a resize of the Game View or the window.
+        /// </summary>
+        /// <remarks>Call it on the main thread or from a system the engine runs. A call from a thread the engine does not run (Task.Run, a timer) throws EngineCallException.</remarks>
+        public static Vector2 GetPlaySurfaceSize()
+        {
+            Vector2 result = default;
+            int code = s_GetPlaySurfaceSize(&result);
+            if (code != 0 && code != BindingErrors.NotInitialized)
+                BindingErrors.Throw(code, "Input.GetPlaySurfaceSize");
             return result;
         }
 
@@ -414,6 +444,32 @@ namespace GameEngine.Scripting
             if (code != 0 && code != BindingErrors.NotInitialized)
                 BindingErrors.Throw(code, "Input.GetPointerLockState");
             return result;
+        }
+
+        /// <summary>
+        /// True while the button is held down on gamepadIndex (0 to 3), or false when disconnected or out of range.
+        /// </summary>
+        /// <remarks>Call it on the main thread or from a system the engine runs. A call from a thread the engine does not run (Task.Run, a timer) throws EngineCallException.</remarks>
+        public static bool IsGamepadButtonDown(int gamepadIndex, GamepadButton button)
+        {
+            byte result = default;
+            int code = s_IsGamepadButtonDown(gamepadIndex, button, &result);
+            if (code != 0 && code != BindingErrors.NotInitialized)
+                BindingErrors.Throw(code, "Input.IsGamepadButtonDown");
+            return result != 0;
+        }
+
+        /// <summary>
+        /// True while a gamepad is connected in slot gamepadIndex (0 to 3). Out-of-range slots return false.
+        /// </summary>
+        /// <remarks>Call it on the main thread or from a system the engine runs. A call from a thread the engine does not run (Task.Run, a timer) throws EngineCallException.</remarks>
+        public static bool IsGamepadConnected(int gamepadIndex)
+        {
+            byte result = default;
+            int code = s_IsGamepadConnected(gamepadIndex, &result);
+            if (code != 0 && code != BindingErrors.NotInitialized)
+                BindingErrors.Throw(code, "Input.IsGamepadConnected");
+            return result != 0;
         }
 
         /// <summary>

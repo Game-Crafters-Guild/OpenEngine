@@ -9,6 +9,8 @@
 #include "Assets/RenderPipelineAsset.h"
 #include "Assets/RuntimeAssetMetadata.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 #include <algorithm>
 #include <chrono>
 #include <format>
@@ -65,7 +67,7 @@ std::string GetAssetLogLabel(const GUID& assetGuid,
     }
     absPath = absPath.lexically_normal();
 
-    std::string display = absPath.generic_string();
+    std::string display = PathToUtf8(absPath);
 
     auto tryRelToRoot = [&](const std::filesystem::path& root) -> bool
     {
@@ -84,7 +86,7 @@ std::string GetAssetLogLabel(const GUID& assetGuid,
         absRoot = absRoot.lexically_normal();
 
         auto rel = std::filesystem::relative(absPath, absRoot, rec);
-        const std::string relDisplay = rel.generic_string();
+        const std::string relDisplay = PathToUtf8(rel);
         if (rec || relDisplay.empty() || relDisplay == "." || relDisplay.rfind("..", 0) == 0)
         {
             return false;
@@ -121,8 +123,8 @@ std::string GetAssetLogLabel(const GUID& assetGuid,
 // MERGED PROCESSING + REGISTRATION JOB
 // ========================================
 //
-// The CPU half of the load pipeline. Runs as one JobPriority::Background pool
-// job submitted by the AssetIOService after the blocking read completes
+// The CPU half of the load pipeline. Runs as one pool job (JobPriority::Awaited for
+// a load something waits on, else Background) submitted by the AssetIOService after the blocking read completes
 // (read-then-submit — no dependency-graph edges). Type-specific decode below;
 // each path constructs the asset, calls LoadFromData (or a type-specific
 // variant), then invokes Asset::PostLoad so derived classes can run
@@ -136,7 +138,7 @@ SharedPtr<Asset> ProcessAudioAsset(AssetManager& assetManager,
     if (!asset)
     {
         LogDecodeFailure(CurrentAssetDecodeCancellation(), "AssetDecodeJob: Failed to create Audio asset instance for '{}'",
-                         metadata.Path.string());
+                         PathToUtf8(metadata.Path));
         return SharedPtr<Asset>{};
     }
 
@@ -153,10 +155,7 @@ SharedPtr<Asset> ProcessAudioAsset(AssetManager& assetManager,
             std::string v;
             if (reg.TryGetMetaValue(path, kAudioLoadPolicyMetaKey, v))
             {
-                std::string lower = v;
-                std::transform(lower.begin(), lower.end(), lower.begin(),
-                               [](unsigned char c)
-                               { return static_cast<char>(std::tolower(c)); });
+                const std::string lower = ToLowerAscii(v);
                 if (lower == "decodetopcm" || lower == "decode" || lower == "pcm")
                     s.loadPolicy = AudioLoadPolicy::DecodeToPCM;
                 else if (lower == "stream")
@@ -182,7 +181,7 @@ SharedPtr<Asset> ProcessAudioAsset(AssetManager& assetManager,
         if (!audio->LoadFromDataWithRuntimeSettings(std::move(data), s, metadata.FileSize))
         {
             LogDecodeFailure(CurrentAssetDecodeCancellation(), "AssetDecodeJob: Failed to load Audio data from '{}'",
-                             metadata.Path.string());
+                             PathToUtf8(metadata.Path));
             return SharedPtr<Asset>{};
         }
     }
@@ -192,7 +191,7 @@ SharedPtr<Asset> ProcessAudioAsset(AssetManager& assetManager,
         if (!asset->LoadFromData(data))
         {
             LogDecodeFailure(CurrentAssetDecodeCancellation(), "AssetDecodeJob: Failed to load Audio data from '{}'",
-                             metadata.Path.string());
+                             PathToUtf8(metadata.Path));
             return SharedPtr<Asset>{};
         }
     }
@@ -210,14 +209,14 @@ SharedPtr<Asset> ProcessTypedAsset(AssetManager& assetManager,
     if (!asset)
     {
         LogDecodeFailure(CurrentAssetDecodeCancellation(), "AssetDecodeJob: Failed to create {} asset instance for '{}'",
-                         typeName, metadata.Path.string());
+                         typeName, PathToUtf8(metadata.Path));
         return SharedPtr<Asset>{};
     }
 
     if (!asset->LoadFromData(data))
     {
         LogDecodeFailure(CurrentAssetDecodeCancellation(), "AssetDecodeJob: Failed to load {} data from '{}'",
-                         typeName, metadata.Path.string());
+                         typeName, PathToUtf8(metadata.Path));
         return SharedPtr<Asset>{};
     }
 
@@ -235,7 +234,7 @@ SharedPtr<Asset> ProcessGenericAsset(AssetManager& assetManager, const GUID& ass
                            " (typeId='{}', type='{}', path='{}', guid={})",
                            std::string(metadata.TypeId),
                            std::string(AssetTypeToString(metadata.Type)),
-                           metadata.Path.string(),
+                           PathToUtf8(metadata.Path),
                            assetGuid.ToString());
         return SharedPtr<Asset>{};
     }
@@ -248,7 +247,7 @@ SharedPtr<Asset> ProcessGenericAsset(AssetManager& assetManager, const GUID& ass
         std::error_code pathError;
         const auto sourcePath = std::filesystem::canonical(metadata.Path, pathError);
         std::string reason = "Failed to load '" +
-            (pathError ? metadata.Path : sourcePath).generic_string() + "'";
+            PathToUtf8(pathError ? metadata.Path : sourcePath) + "'";
         const std::vector<std::string>* errors = nullptr;
         std::string_view errorPrefix;
         if (const auto* pipeline = dynamic_cast<const RenderPipelineAsset*>(asset.get()))
@@ -424,29 +423,24 @@ SharedPtr<Asset> DecodeAssetPayload(AssetManager& assetManager, const GUID& asse
     catch (const std::exception& e)
     {
         LogDecodeFailure(cancelRequested, "DecodeAssetPayload: decode failed for '{}': {}",
-                         metadata.Path.string(), e.what());
+                         PathToUtf8(metadata.Path), e.what());
         return SharedPtr<Asset>{};
     }
     catch (...)
     {
         LogDecodeFailure(cancelRequested, "DecodeAssetPayload: decode failed for '{}'",
-                         metadata.Path.string());
+                         PathToUtf8(metadata.Path));
         return SharedPtr<Asset>{};
     }
 }
 
-Function<AssetDecodeInputs(std::span<const uint8>)> MakeDecodeInputResolver(AssetManager& assetManager,
-                                                                          const AssetMetadata& metadata)
+Function<AssetLoadStep(AssetLoadState&)> MakeLoadStep(AssetManager& assetManager, const AssetMetadata& metadata)
 {
-    return [manager = &assetManager, metadata](std::span<const uint8> bytes)
-    { return manager->GetParserRegistry().ResolveDecodeInputs(metadata, bytes, *manager); };
-}
-
-Function<AssetDecodeInputs()> MakeDecodeInputWithoutBytesResolver(AssetManager& assetManager,
-                                                                  const AssetMetadata& metadata)
-{
-    return [manager = &assetManager, metadata]
-    { return manager->GetParserRegistry().ResolveDecodeInputsWithoutBytes(metadata, *manager); };
+    std::shared_ptr<const AssetParser> parser = assetManager.GetParserRegistry().FindParser(metadata.Path);
+    if (!parser)
+        return {};
+    return [parser = std::move(parser), registry = &assetManager.GetRegistry(), metadata](AssetLoadState& state)
+    { return parser->NextLoadStep(metadata, state, *registry); };
 }
 
 // ========================================
@@ -536,8 +530,7 @@ void AssetBatchCoordinator::LoadAsset(const AssetMetadata& metadata, AssetLoadPr
     {
         return ExecuteAssetDecodeJob(*manager, assetGuid, metadata, std::move(data), cancelRequested);
     };
-    request.ResolveDecodeInputs = MakeDecodeInputResolver(m_AssetManager, metadata);
-    request.ResolveDecodeInputsWithoutBytes = MakeDecodeInputWithoutBytesResolver(m_AssetManager, metadata);
+    request.NextLoadStep = MakeLoadStep(m_AssetManager, metadata);
     request.OnSubmitted = [manager = &m_AssetManager, assetGuid,
                            onComplete = std::move(onComplete), onFailure](const JobSystem::TaskHandle& handle)
     {

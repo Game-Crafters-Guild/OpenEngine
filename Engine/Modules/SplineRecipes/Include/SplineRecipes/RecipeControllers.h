@@ -37,8 +37,9 @@ public:
     RecipeControllers(const RecipeControllers&) = delete;
     RecipeControllers& operator=(const RecipeControllers&) = delete;
 
-    // `journal` takes the destructive transitions as undo steps, or is null. With no
-    // `renderServices`, no generator runs and every recipe is Failed with kNoRenderDeviceReason.
+    // `journal` takes the destructive transitions as undo steps, or is null. With no `renderServices`,
+    // or with render services that have no device, no generator runs and every recipe is Failed with
+    // kNoRenderDeviceReason.
     void Update(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
                 RecipeEditJournal* journal, float32 deltaSeconds);
 

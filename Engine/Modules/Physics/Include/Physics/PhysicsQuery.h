@@ -63,11 +63,18 @@ struct OverlapResult
     bool HasHit() const { return body.IsValid(); }
 };
 
+/// An axis-aligned box in the world: an exact center and the half size on each axis, in meters.
+struct WorldBox
+{
+    WorldPosition Center{};
+    Vector3 HalfExtents{};
+};
+
 /// A body and its world-space bounding box.
 struct BodyBounds
 {
     BodyHandle body{};
-    AABB bounds{};
+    WorldBox bounds{};
 };
 
 } // namespace GameEngine::Physics

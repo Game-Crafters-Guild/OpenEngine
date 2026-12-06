@@ -204,17 +204,8 @@ private:
     // Shared by the constructor and the post-rebuild heal.
     void CreateDeviceResourcesLocked();
 
-    // Drop every handle minted on a dead device generation and re-provision, once
-    // per rebuild. Called under m_Mutex from each entry point rather than from a
-    // device callback: RegisterDeviceRebuiltCallback / RegisterPerDeviceCacheCleanup
-    // registrations are permanent and idempotent per id, so a per-instance
-    // registration would both dangle once this registry died and be silently
-    // dropped for the second registry on the same device (one per window, and one
-    // per test in the UI fixtures). GetDeviceRebuildGeneration is the seam the
-    // engine provides for exactly that case.
-    //
-    // Dead handles are dropped, never destroyed: the rebuild already destroyed the
-    // VkObjects, so a Destroy* here would resolve to nothing anyway.
+    // Drop every handle minted on a dead device generation and re-provision, once per rebuild, under m_Mutex from
+    // each entry point. Dead handles are dropped, never destroyed: the rebuild already destroyed their Vulkan objects.
     void HealIfDeviceRebuiltLocked();
 
     // Internal variants of RegisterPreUploaded / Unregister that do NOT take

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanRecentMaximum.h"
 #include "Rendering/Core/Device.h" // DescriptorSetLayoutDesc
 #include "Rendering/Core/Handle.h"
@@ -34,8 +35,9 @@ struct OceanHeightQueryParamsGPU
     float MaxHorizontal;
 
     float MaxVertical;
-    float WaveOriginOffsetX;
-    float WaveOriginOffsetZ;
+    // The FFT pattern offset of the tile's anchor (OceanFFTPatternOffset).
+    float PatternOffsetX;
+    float PatternOffsetZ;
     float Pad2;
 };
 static_assert(sizeof(OceanHeightQueryParamsGPU) == 48,
@@ -63,18 +65,16 @@ public:
     ::GameEngine::Rendering::ComputePipelineId GetPipelineId() const { return m_Pipe; }
     bool IsReady() const { return m_Ready; }
 
-    // Snap the query tile to the camera (texel-aligned, stable frame-to-frame).
+    // Snap the query tile to the eye on the world texel grid, in the eye's anchor frame (stable frame-to-frame).
     // Call once per frame at schedule time, before RecordDispatch.
-    void BeginFrame(float cameraX, float cameraZ);
+    void BeginFrame(const OceanSnapEye& eye);
 
     // Stash this frame's FFT inputs + the surface's shape controls (from the ocean
     // params) so the baked height matches OceanShapeDisplacement.
     void SetFrameInputs(::GameEngine::Rendering::TextureHandle fftDisplacement,
                         ::GameEngine::Rendering::SamplerHandle fftSampler, uint32 fftCascadeCount,
-                        float seaLevel, float weight, float maxHorizontal, float maxVertical,
-                        float waveOriginOffsetX = 0.0f, float waveOriginOffsetZ = 0.0f);
+                        float seaLevel, float weight, float maxHorizontal, float maxVertical);
 
-    void OnOriginShift(float32 shiftX, float32 shiftZ, bool invalidate);
     // Drops the CPU copy and the bakes still in flight, so samples report no data
     // until a newer bake reads back.
     void DiscardCpuData();
@@ -107,11 +107,12 @@ public:
         m_Readback.OnFrameStreamRetired(frame);
     }
 
-    // Bilinear sample of the last-read displacement field at world XZ. Returns false
-    // (leaves outHeight untouched) when the field isn't ready yet or the query is
-    // outside the current tile — the caller then keeps its flat/base sample.
-    bool Sample(float worldX, float worldZ, float& outHeight) const;
-    bool SampleDisplacement(float worldX, float worldZ,
+    // Bilinear sample of the last-read displacement field at (x, z) of the anchor frame `frame`. The field
+    // is read in the anchor it was baked in, so a bake that lands after a sector crossing reads the same
+    // world point. Returns false (leaves outHeight untouched) when the field isn't ready yet or the query is
+    // outside the read tile — the caller then keeps its flat/base sample.
+    bool Sample(const OceanAnchor& frame, float x, float z, float& outHeight) const;
+    bool SampleDisplacement(const OceanAnchor& frame, float x, float z,
                             float& outDx, float& outDy, float& outDz,
                             float& outHeight) const;
 
@@ -122,7 +123,12 @@ public:
     // that needs a bound widens this value. False until a slot has been read.
     bool GetRecentMaxVerticalDisplacement(float& outMeters) const;
 
+    // Spacing of the baked height data, in meters: the tile over its texels per axis.
+    static constexpr float TexelMeters() { return kTileMeters / float(kResolution); }
+
 private:
+    friend struct OceanReadbackTestAccess;
+
     static constexpr uint32 kResolution = 256;   // texels per axis
     static constexpr float kTileMeters = 512.0f; // world extent -> 2 m / texel
 
@@ -132,12 +138,13 @@ private:
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
     ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
 
-    // Tile origin stamped when the bake is recorded; the CPU sample window must
+    // Tile origin and its anchor stamped when the bake is recorded; the CPU sample window must
     // match the tile the slot was BAKED for, not the current camera tile.
     struct ReadbackMeta
     {
         float OriginX = 0.0f;
         float OriginZ = 0.0f;
+        OceanAnchor Anchor;
     };
 
     // Host-visible storage ring (GPU UAV-writes, CPU maps the oldest). Sized
@@ -154,11 +161,10 @@ private:
     float m_Weight = 1.0f;
     float m_MaxHorizontal = 15.0f;
     float m_MaxVertical = 10.0f;
-    float m_WaveOriginOffsetX = 0.0f;
-    float m_WaveOriginOffsetZ = 0.0f;
-    float m_OriginX = 0.0f; // this frame's snapped tile origin (min corner)
+    float m_OriginX = 0.0f; // this frame's snapped tile origin (min corner), in m_Anchor
     float m_OriginZ = 0.0f;
-    const float m_TexelSize = kTileMeters / float(kResolution);
+    OceanAnchor m_Anchor;
+    const float m_TexelSize = TexelMeters();
 
     struct DisplacementSample
     {
@@ -178,6 +184,7 @@ private:
     mutable OceanRecentMaximum m_RecentMaxVertical;
     float m_ReadOriginX = 0.0f;
     float m_ReadOriginZ = 0.0f;
+    OceanAnchor m_ReadAnchor;
 };
 
 } // namespace GameEngine::Ocean

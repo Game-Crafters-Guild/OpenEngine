@@ -7,11 +7,13 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <utility>
 #include <vector>
@@ -20,8 +22,14 @@
 #include "CBTTerrain/CBTInstance.h"
 #include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
+#include "CBTTerrain/CBTTreeAudit.h"
+#include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
+#include "Mathematics/Vector4.h"
+#include "Rendering/Common/Frustum.h"
 #include "Rendering/Core/CommandList.h"
 #include "Terrain/Heightfield.h"
 #include "CBTReliefHeightSource.h"
@@ -156,22 +164,22 @@ TextureHandle MakeHeightTextureN(IDevice& device, uint32_t n, float baseline)
     return tex;
 }
 
-// Rewrite rows [minZ, maxZ) of a ShaderResource-resting R32_FLOAT texture to `value`
-// — the E2 band-upload shape (content-preserving from the resting layout). The rest
-// of the texture keeps its contents.
-void PokeHeightBand(IDevice& device, TextureHandle tex, uint32_t n, uint32_t minZ, uint32_t maxZ,
+// Rewrites texels [minX, maxX) x [minZ, maxZ) of a ShaderResource-resting R32_FLOAT texture to `value`; the texels
+// outside keep their values.
+void PokeHeightRect(IDevice& device, TextureHandle tex, uint32_t minX, uint32_t minZ, uint32_t maxX, uint32_t maxZ,
                     float value)
 {
+    const uint32_t columns = maxX - minX;
     const uint32_t rows = maxZ - minZ;
-    const std::vector<float> band(static_cast<size_t>(rows) * n, value);
-    const size_t bytes = band.size() * sizeof(float);
-    const size_t rowPitch = static_cast<size_t>(n) * sizeof(float);
+    const std::vector<float> texels(static_cast<size_t>(rows) * columns, value);
+    const size_t bytes = texels.size() * sizeof(float);
+    const size_t rowPitch = static_cast<size_t>(columns) * sizeof(float);
     BufferHandle staging = device.CreateUploadBuffer(bytes, "CBT.Test.PokeStaging");
-    device.UpdateBuffer(staging, 0, bytes, band.data());
+    device.UpdateBuffer(staging, 0, bytes, texels.data());
 
     auto cl = device.CreateCommandList(IDevice::QueueType::Graphics);
     cl->Begin();
-    cl->CopyBufferToTextureSubresource(staging, tex, 0, 0, n, rows, 0, rowPitch, 1, 0, 0, minZ,
+    cl->CopyBufferToTextureSubresource(staging, tex, 0, 0, columns, rows, 0, rowPitch, 1, 0, minX, minZ,
                                        ResourceState::ShaderResource);
     cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::CopyDest,
                                                       ResourceState::ShaderResource));
@@ -182,32 +190,39 @@ void PokeHeightBand(IDevice& device, TextureHandle tex, uint32_t n, uint32_t min
     device.DestroyBuffer(staging);
 }
 
-// CPU mirror of CBT_TriangleInFrustum (cbt_layout.glsl): a triangle is culled only
-// when all three corners fall strictly outside one Gribb-Hartmann plane extracted from
-// the column-major world->clip matrix. Must match the shader so the oracle below tests
-// the SAME predicate the GPU binned on.
-bool TriangleInFrustum(const float vp[16], const std::array<float, 3>& a,
-                       const std::array<float, 3>& b, const std::array<float, 3>& c)
+// The signed side of `point` against an unnormalized plane: >= 0 is inside.
+float PlaneSide(const GameEngine::Mathematics::Vector4& plane, const GameEngine::Mathematics::Vector3& point)
 {
-    // row_i = (vp[0*4+i], vp[1*4+i], vp[2*4+i], vp[3*4+i]) — column-major float[16].
-    auto row = [&](int i) {
-        return std::array<float, 4>{vp[0 * 4 + i], vp[1 * 4 + i], vp[2 * 4 + i], vp[3 * 4 + i]};
-    };
-    const auto r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
-    std::array<std::array<float, 4>, 6> planes = {{
-        {r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]}, // left
-        {r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]}, // right
-        {r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]}, // bottom
-        {r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]}, // top
-        {r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]}, // near
-        {r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]}, // far
-    }};
-    auto side = [](const std::array<float, 4>& pl, const std::array<float, 3>& p) {
-        return pl[0] * p[0] + pl[1] * p[1] + pl[2] * p[2] + pl[3];
-    };
-    for (const auto& pl : planes)
+    return plane.x * point.x + plane.y * point.y + plane.z * point.z + plane.w;
+}
+
+// Rewrites rows [minZ, maxZ) of an n-texel-wide texture to `value`.
+void PokeHeightBand(IDevice& device, TextureHandle tex, uint32_t n, uint32_t minZ, uint32_t maxZ,
+                    float value)
+{
+    PokeHeightRect(device, tex, 0u, minZ, n, maxZ, value);
+}
+
+// CBT_TriangleInFrustum's rule (cbt_layout.glsl) on the kernel's planes: a triangle is out only when all
+// three corners are outside one plane.
+bool TriangleInFrustum(const float vp[16], const GameEngine::Mathematics::Vector3& a,
+                       const GameEngine::Mathematics::Vector3& b, const GameEngine::Mathematics::Vector3& c)
+{
+    for (const GameEngine::Mathematics::Vector4& plane : FrustumPlanesFromViewProjection(vp))
     {
-        if (side(pl, a) < 0.0f && side(pl, b) < 0.0f && side(pl, c) < 0.0f)
+        if (PlaneSide(plane, a) < 0.0f && PlaneSide(plane, b) < 0.0f && PlaneSide(plane, c) < 0.0f)
+            return false;
+    }
+    return true;
+}
+
+// Whether all three cached corners lie farther than `marginM` outside `plane` (a unit inward plane of
+// Rendering::ExtractFrustumPlanes).
+bool CornersOutsidePlane(const CBTVertexData& vertex, const GameEngine::Mathematics::Vector4& plane, float marginM)
+{
+    for (const float* corner : {vertex.Corner0, vertex.Corner1, vertex.Corner2})
+    {
+        if (plane.x * corner[0] + plane.y * corner[1] + plane.z * corner[2] + plane.w >= -marginM)
             return false;
     }
     return true;
@@ -233,7 +248,7 @@ TextureHandle MakeConstantHeightTexture(IDevice& device, float value)
     cl->Begin();
     cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::Undefined,
                                                       ResourceState::CopyDest));
-    const float clearValue[4] = {value, 0.0f, 0.0f, 0.0f};
+    const GameEngine::ColorLinear clearValue(value, 0.0f, 0.0f, 0.0f);
     cl->ClearColorImageSubresource(tex, 0, 0, clearValue);
     cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::CopyDest,
                                                       ResourceState::ShaderResource));
@@ -1414,10 +1429,7 @@ TEST_F(CBTScreenSpaceTest, RegionEditReclassifiesAndRefreshesHeights)
     // descriptor still resolves — VertexEval samples the new texels this update.
     PokeHeightBand(*m_Device, height, kN, kN / 2u, kN, kPoke);
     CBTClassifyDesc dirty = converge;
-    dirty.DirtyMinU = 0.0f;
-    dirty.DirtyMaxU = 1.0f;
-    dirty.DirtyMinV = 0.5f;
-    dirty.DirtyMaxV = 1.0f;
+    dirty.TexelCells.Mark(GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.5f, 1.0f, 1.0f));
     RunClassify(*m_Device, instance, params, dirty, frame);
     ++frame;
 
@@ -1467,22 +1479,9 @@ TEST_F(CBTScreenSpaceTest, RegionEditReclassifiesAndRefreshesHeights)
     m_Device->DestroyTexture(height);
 }
 
-// E6 streaming re-eval gate — the SHADER-side machinery the fix relies on (this hand-feeds
-// classify.Dirty* directly; it does NOT exercise the CPU-side publish plumbing — the
-// accumulator + ConsumeUnifiedTiledDirtyRegion routing, covered by the CBTRegionConsume
-// tests). The production steady state runs VertexEval GATED (GateVertexEval=1 — only
-// bisectors flagged MODIFIED re-evaluate); this asserts that under that gate the dirty-rect
-// channel is exactly what refreshes streamed / re-baked heights, in BOTH directions on one
-// converged tree:
-//   * CONTROL: gate on + NO dirty rect -> a height-texture change is invisible; the poked
-//     band's corners stay frozen at the baseline and VERTEX_EVAL counts 0. This is the
-//     corruption the fix cures — an empty published rect (what the pre-fix tiled path fed).
-//   * FIX: publishing the matching UV rect flags the overlapping bisectors MODIFIED,
-//     VertexEval re-samples EXACTLY them (counter == MODIFIED bisector count), their corners
-//     heal to the poked height, and corners outside the band keep the baseline.
-// This passes on origin/main (the gated re-sample already existed) — it locks the mechanism
-// the CPU fix drives, not the CPU fix itself; that is what the CBTRegionConsume routing +
-// discipline tests cover.
+// Under the gated VertexEval only a published dirty rect refreshes changed heights: with no rect a height change stays
+// invisible and nothing re-evaluates; with the rect, exactly the MODIFIED bisectors re-sample and their corners heal.
+// The CPU side that publishes the rect is CBTRegionConsume's.
 TEST_F(CBTScreenSpaceTest, GatedRegionEditRefreshesOnlyWithDirtyRect)
 {
     CBTInstance instance;
@@ -1563,10 +1562,7 @@ TEST_F(CBTScreenSpaceTest, GatedRegionEditRefreshesOnlyWithDirtyRect)
     // ---- FIX: publish the matching UV rect. The overlapping bisectors flag MODIFIED,
     // VertexEval re-samples EXACTLY them, and their corners heal to the poked height.
     CBTClassifyDesc dirty = gated;
-    dirty.DirtyMinU = 0.0f;
-    dirty.DirtyMaxU = 1.0f;
-    dirty.DirtyMinV = 0.5f;
-    dirty.DirtyMaxV = 1.0f;
+    dirty.TexelCells.Mark(GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.5f, 1.0f, 1.0f));
     RunClassify(*m_Device, instance, params, dirty, frame++);
     {
         const uint32_t modifiedBisectors = instance.ReadDrawIndexCount(kDrawStreamModified) / 3u;
@@ -1595,6 +1591,248 @@ TEST_F(CBTScreenSpaceTest, GatedRegionEditRefreshesOnlyWithDirtyRect)
         EXPECT_GT(healed, 0u) << "no corners sampled inside the poked band";
         EXPECT_GT(kept, 0u) << "no corners sampled outside the poked band";
     }
+
+    // ---- PAGES: a change of the height pages alone (a page assign, a fade step) changes what VertexEval samples
+    // under its cells, so Classify takes the page cells with the texel cells. Poking the band back to the baseline is
+    // the observable of that change; only the page cells announce it.
+    PokeHeightBand(*m_Device, height, kN, kN / 2u, kN, kBaseline);
+    CBTClassifyDesc pages = gated;
+    pages.PageCells.Mark(GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.5f, 1.0f, 1.0f));
+    RunClassify(*m_Device, instance, params, pages, frame++);
+    {
+        EXPECT_GT(instance.ReadDrawIndexCount(kDrawStreamModified), 0u) << "the page cells flagged no bisector MODIFIED";
+        uint32_t resampled = 0;
+        for (const CornerYUv& c : ReadLiveCorners(instance, instance.ReadDrawIndexCount(kDrawStreamAll) / 3u))
+            if (c.UvY > 0.7f)
+            {
+                ++resampled;
+                EXPECT_NEAR(c.Y, kBaseY, 1e-2f) << "a corner under the page cells was not re-sampled";
+            }
+        EXPECT_GT(resampled, 0u) << "no corners sampled inside the page cells";
+    }
+
+    m_Device->DestroyTexture(height);
+}
+
+// Two changed bands far apart (rows 0 and 7 of 8) whose bounds hold the whole terrain. Under the cells the gated
+// VertexEval re-evaluates fewer bisectors than the bounds hold, at least every one whose UV box touches a band, and
+// the corners it leaves equal, bit for bit, those of a full re-evaluation: the cells lose no changed corner.
+TEST_F(CBTScreenSpaceTest, GatedCellsReevaluateOnlyTheChangedBandsAndMatchAFullReevaluation)
+{
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(instance.InitializeRoots());
+
+    constexpr uint32_t kN = 8u;
+    constexpr float kHeightScale = 100.0f;
+    constexpr float kSize = 256.0f;
+    constexpr float kView = 1024.0f;
+    TextureHandle height = MakeHeightTextureN(*m_Device, kN, 0.2f);
+    ASSERT_TRUE(height.IsValid());
+    for (uint32_t s = 0; s < kCBTFrameParamsRing; ++s)
+        instance.SetHeightSource(s, height);
+
+    const float a = 2.0f / kSize;
+    float ortho[16];
+    MakeOrthoTopDown(a, ortho);
+    const auto p0 = ProjectPixels(a, kSize, 0.0f, kView, kView);
+    const auto p2 = ProjectPixels(a, 0.0f, kSize, kView, kView);
+    const float edgePx = std::hypot(p0[0] - p2[0], p0[1] - p2[1]);
+    CBTFrameParams params = MakeParams(ortho, kSize, kSize, 0.0f, 0.0f, kHeightScale, 0.0f, kView, kView,
+                                       edgePx * 0.2f, edgePx * 0.1f);
+    CBTClassifyDesc converge{};
+    converge.Mode = kClassifyScreenSpace;
+    converge.TargetDepth = 12u;
+    uint32_t frame = 0;
+    uint32_t prev = 0xFFFFFFFFu;
+    uint32_t stable = 0;
+    for (uint32_t i = 0; i < 24u && stable < 2u; ++i, ++frame)
+    {
+        const uint32_t c = RunClassify(*m_Device, instance, params, converge, frame);
+        stable = (c == prev) ? (stable + 1u) : 0u;
+        prev = c;
+    }
+    ASSERT_GE(stable, 2u) << "flat-height refinement never settled";
+
+    // The bands' texels, padded one texel for the bilinear tap (TerrainRenderFeature::MarkHeightChangeTexels).
+    PokeHeightBand(*m_Device, height, kN, 0u, 1u, 0.6f);
+    PokeHeightBand(*m_Device, height, kN, kN - 1u, kN, 0.9f);
+    CBTClassifyDesc gated = converge;
+    gated.GateVertexEval = 1u;
+    gated.TexelCells.Mark(GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 1.0f, 2.0f / static_cast<float>(kN)));
+    gated.TexelCells.Mark(
+        GameEngine::Mathematics::Rect::FromEdges(0.0f, (static_cast<float>(kN) - 2.0f) / static_cast<float>(kN), 1.0f, 1.0f));
+    RunClassify(*m_Device, instance, params, gated, frame++);
+    const uint32_t evaluated = static_cast<uint32_t>(instance.ReadVertexEvalCount());
+    const uint32_t liveCount = instance.ReadDrawIndexCount(kDrawStreamAll) / 3u;
+    ASSERT_GT(liveCount, 0u);
+    const std::vector<uint32_t> indices = instance.DebugReadWords(CBTBinding::IndicesAll, liveCount);
+    uint32_t maxSlot = 0;
+    for (uint32_t slot : indices)
+        maxSlot = std::max(maxSlot, slot);
+    const std::vector<uint32_t> underCells =
+        instance.DebugReadWords(CBTBinding::CurrentVertex, (maxSlot + 1u) * kVertexWordsPerSlot);
+
+    // The bisectors whose UV box touches a band (the rects themselves, no cell rounding).
+    uint32_t touching = 0;
+    for (uint32_t slot : indices)
+    {
+        const uint32_t base = slot * kVertexWordsPerSlot;
+        float minV = 1.0f, maxV = 0.0f;
+        for (uint32_t k = 0; k < 3u; ++k)
+        {
+            minV = std::min(minV, std::bit_cast<float>(underCells[base + 12u + k]));
+            maxV = std::max(maxV, std::bit_cast<float>(underCells[base + 12u + k]));
+        }
+        touching += (minV <= 2.0f / static_cast<float>(kN) || maxV >= (static_cast<float>(kN) - 2.0f) / kN) ? 1u : 0u;
+    }
+    EXPECT_GE(evaluated, touching) << "the cells skipped a bisector over a changed band";
+    EXPECT_LT(evaluated, liveCount) << "the cells re-evaluated everything their bounds hold";
+
+    // The oracle: a full re-evaluation of the same tree leaves every corner as the gated update did.
+    CBTClassifyDesc full = converge;
+    full.GateVertexEval = 0u;
+    RunClassify(*m_Device, instance, params, full, frame++);
+    ASSERT_EQ(instance.ReadDrawIndexCount(kDrawStreamAll) / 3u, liveCount) << "the tree changed between the updates";
+    const std::vector<uint32_t> fullEval =
+        instance.DebugReadWords(CBTBinding::CurrentVertex, (maxSlot + 1u) * kVertexWordsPerSlot);
+    uint32_t differing = 0;
+    for (uint32_t slot : indices)
+        for (uint32_t w = 0; w < 16u; ++w) // three corners and the uv.y meta
+            differing += underCells[slot * kVertexWordsPerSlot + w] != fullEval[slot * kVertexWordsPerSlot + w] ? 1u : 0u;
+    EXPECT_EQ(differing, 0u) << "a corner the cells left stale differs from the full re-evaluation";
+    EXPECT_EQ(instance.ReadValidationCounter(kValidationErrorCounter), 0u);
+
+    m_Device->DestroyTexture(height);
+}
+
+// One texel changes beside the apex of a large bisector, halfway along its box's long side, and only that texel is
+// marked. A cell level finer than the box needs reads the box's end cells only: the gated update must re-evaluate the
+// bisector anyway, and every corner must equal a full re-evaluation.
+TEST_F(CBTScreenSpaceTest, GatedCellsReevaluateABisectorWhoseChangeLiesHalfwayAlongItsBox)
+{
+    // Two instances converge alike. The oracle re-evaluates in full on the update where `instance` takes the cells, so
+    // both trees split and merge on the same old corners: the new heights refine the tree one update later.
+    CBTInstance instance;
+    CBTInstance oracle;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(instance.InitializeRoots());
+    ASSERT_TRUE(oracle.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(oracle.InitializeRoots());
+
+    constexpr uint32_t kN = kHeightChangeCellSide; // a texel a cell
+    constexpr float kHeightScale = 100.0f;
+    constexpr float kSize = 256.0f;
+    constexpr float kView = 1024.0f;
+    TextureHandle height = MakeHeightTextureN(*m_Device, kN, 0.2f);
+    ASSERT_TRUE(height.IsValid());
+    for (uint32_t s = 0; s < kCBTFrameParamsRing; ++s)
+    {
+        instance.SetHeightSource(s, height);
+        oracle.SetHeightSource(s, height);
+    }
+
+    const float a = 2.0f / kSize;
+    float ortho[16];
+    MakeOrthoTopDown(a, ortho);
+    const auto p0 = ProjectPixels(a, kSize, 0.0f, kView, kView);
+    const auto p2 = ProjectPixels(a, 0.0f, kSize, kView, kView);
+    const float edgePx = std::hypot(p0[0] - p2[0], p0[1] - p2[1]);
+    CBTFrameParams params = MakeParams(ortho, kSize, kSize, 0.0f, 0.0f, kHeightScale, 0.0f, kView, kView,
+                                       edgePx * 0.2f, edgePx * 0.1f);
+    CBTClassifyDesc converge{};
+    converge.Mode = kClassifyScreenSpace;
+    converge.TargetDepth = 12u;
+    uint32_t frame = 0;
+    uint32_t prev = 0xFFFFFFFFu;
+    uint32_t stable = 0;
+    for (uint32_t i = 0; i < 24u && stable < 2u; ++i, ++frame)
+    {
+        const uint32_t c = RunClassify(*m_Device, instance, params, converge, frame);
+        ASSERT_EQ(RunClassify(*m_Device, oracle, params, converge, frame), c) << "the oracle's tree differs";
+        stable = (c == prev) ? (stable + 1u) : 0u;
+        prev = c;
+    }
+    ASSERT_GE(stable, 2u) << "flat-height refinement never settled";
+
+    // A bisector away from the grid's edges whose box is twice as long as wide and 4 cells long or more. Its apex, the
+    // corner halfway along the long side, lies on the border between the box's two halves on that axis.
+    const uint32_t liveCount = instance.ReadDrawIndexCount(kDrawStreamAll) / 3u;
+    ASSERT_GT(liveCount, 0u);
+    const std::vector<uint32_t> indices = instance.DebugReadWords(CBTBinding::IndicesAll, liveCount);
+    uint32_t maxSlot = 0;
+    for (uint32_t slot : indices)
+        maxSlot = std::max(maxSlot, slot);
+    const uint32_t vertexWords = (maxSlot + 1u) * kVertexWordsPerSlot;
+    const std::vector<uint32_t> converged = instance.DebugReadWords(CBTBinding::CurrentVertex, vertexWords);
+    uint32_t apexHeightWord = 0;
+    uint32_t texelX = 0;
+    uint32_t texelY = 0;
+    for (uint32_t slot : indices)
+    {
+        const uint32_t base = slot * kVertexWordsPerSlot;
+        std::array<GameEngine::Mathematics::Vector2, 3> uv;
+        for (uint32_t k = 0; k < 3u; ++k)
+            uv[k] = GameEngine::Mathematics::Vector2(std::bit_cast<float>(converged[base + k * 4u + 3u]),
+                                                     std::bit_cast<float>(converged[base + 12u + k]));
+        GameEngine::Mathematics::Vector2 low;
+        GameEngine::Mathematics::Vector2 high;
+        for (uint32_t axis = 0; axis < 2u; ++axis)
+        {
+            low[axis] = std::min({uv[0][axis], uv[1][axis], uv[2][axis]});
+            high[axis] = std::max({uv[0][axis], uv[1][axis], uv[2][axis]});
+        }
+        const uint32_t longAxis = high.x - low.x > high.y - low.y ? 0u : 1u;
+        const uint32_t shortAxis = 1u - longAxis;
+        const float length = high[longAxis] - low[longAxis];
+        if (length != 2.0f * (high[shortAxis] - low[shortAxis]) || length * static_cast<float>(kN) < 4.0f ||
+            low.x <= 0.0f || low.y <= 0.0f || high.x >= 1.0f || high.y >= 1.0f)
+            continue;
+        for (uint32_t k = 0; k < 3u; ++k)
+        {
+            if (uv[k][longAxis] != 0.5f * (low[longAxis] + high[longAxis]))
+                continue;
+            // The texel past the apex on the long axis and inside the box on the short axis.
+            const uint32_t onLongAxis = static_cast<uint32_t>(uv[k][longAxis] * static_cast<float>(kN));
+            const uint32_t onShortAxis = static_cast<uint32_t>(uv[k][shortAxis] * static_cast<float>(kN)) -
+                                         (uv[k][shortAxis] == high[shortAxis] ? 1u : 0u);
+            texelX = longAxis == 0u ? onLongAxis : onShortAxis;
+            texelY = longAxis == 0u ? onShortAxis : onLongAxis;
+            apexHeightWord = base + k * 4u + 1u;
+        }
+        if (apexHeightWord != 0u)
+            break;
+    }
+    ASSERT_NE(apexHeightWord, 0u) << "no live bisector box is 4 cells long or more and twice as long as wide";
+
+    // A small change: a large one splits the bisectors around the apex in the same update (64 to 78 leaves).
+    PokeHeightRect(*m_Device, height, texelX, texelY, texelX + 1u, texelY + 1u, 0.201f);
+    CBTClassifyDesc gated = converge;
+    gated.GateVertexEval = 1u;
+    gated.TexelCells.Mark(GameEngine::Mathematics::Rect::FromEdges(
+        static_cast<float>(texelX) / static_cast<float>(kN), static_cast<float>(texelY) / static_cast<float>(kN),
+        static_cast<float>(texelX + 1u) / static_cast<float>(kN),
+        static_cast<float>(texelY + 1u) / static_cast<float>(kN)));
+    CBTClassifyDesc full = converge;
+    full.GateVertexEval = 0u;
+    RunClassify(*m_Device, instance, params, gated, frame);
+    RunClassify(*m_Device, oracle, params, full, frame);
+    ASSERT_EQ(instance.ReadDrawIndexCount(kDrawStreamAll) / 3u, liveCount) << "the gated update changed the tree";
+    std::vector<uint32_t> oracleSlots = oracle.DebugReadWords(CBTBinding::IndicesAll, liveCount);
+    std::vector<uint32_t> slots = indices;
+    std::sort(oracleSlots.begin(), oracleSlots.end());
+    std::sort(slots.begin(), slots.end());
+    ASSERT_EQ(oracleSlots, slots) << "the oracle's tree differs";
+    const std::vector<uint32_t> underCells = instance.DebugReadWords(CBTBinding::CurrentVertex, vertexWords);
+    const std::vector<uint32_t> fullEval = oracle.DebugReadWords(CBTBinding::CurrentVertex, vertexWords);
+    ASSERT_NE(fullEval[apexHeightWord], converged[apexHeightWord]) << "the changed texel does not reach the apex";
+    EXPECT_EQ(underCells[apexHeightWord], fullEval[apexHeightWord]) << "the bisector over the change kept its old apex";
+    uint32_t differing = 0;
+    for (uint32_t slot : indices)
+        for (uint32_t w = 0; w < 16u; ++w) // three corners and the uv.y meta
+            differing += underCells[slot * kVertexWordsPerSlot + w] != fullEval[slot * kVertexWordsPerSlot + w] ? 1u : 0u;
+    EXPECT_EQ(differing, 0u) << "a corner the cells left stale differs from the full re-evaluation";
+    EXPECT_EQ(instance.ReadValidationCounter(kValidationErrorCounter), 0u);
 
     m_Device->DestroyTexture(height);
 }
@@ -1696,10 +1934,7 @@ TEST_F(CBTScreenSpaceTest, AtlasCoarseFieldEditRefreshesOnlyWithDirtyRect)
     // FIX: publish the edited region's UV rect (upper band). The overlapping bisectors re-sample the
     // edited coarse; corners outside the rect keep the baseline.
     CBTClassifyDesc dirty = gated;
-    dirty.DirtyMinU = 0.0f;
-    dirty.DirtyMaxU = 1.0f;
-    dirty.DirtyMinV = 0.5f;
-    dirty.DirtyMaxV = 1.0f;
+    dirty.TexelCells.Mark(GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.5f, 1.0f, 1.0f));
     RunClassify(*m_Device, instance, params, dirty, frame++);
     {
         const uint32_t modifiedBisectors = instance.ReadDrawIndexCount(kDrawStreamModified) / 3u;
@@ -1779,10 +2014,7 @@ TEST_F(CBTScreenSpaceTest, SustainedDirtyRegionDoesNotOscillate)
     // split/merge/allocate work must be zero (no period-2 churn); the region is still
     // binned MODIFIED. An oscillation shows up as a draw-count toggle + nonzero counters.
     CBTClassifyDesc dirty = converge;
-    dirty.DirtyMinU = 0.0f;
-    dirty.DirtyMaxU = 1.0f;
-    dirty.DirtyMinV = 0.0f;
-    dirty.DirtyMaxV = 1.0f;
+    dirty.TexelCells.Mark(GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 1.0f, 1.0f));
     for (uint32_t i = 0; i < 6u; ++i, ++frame)
     {
         const uint32_t draw = RunClassify(*m_Device, instance, params, dirty, frame);
@@ -1985,8 +2217,8 @@ TEST_F(CBTScreenSpaceTest, FrustumCullingBinsVisibleSubset)
     auto asFloat = [](uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof(f)); return f; };
     auto corner = [&](uint32_t slot, uint32_t k) {
         const uint32_t base = slot * kVertexWordsPerSlot + k * 4u;
-        return std::array<float, 3>{asFloat(verts[base + 0u]), asFloat(verts[base + 1u]),
-                                    asFloat(verts[base + 2u])};
+        return GameEngine::Mathematics::Vector3(asFloat(verts[base + 0u]), asFloat(verts[base + 1u]),
+                                                asFloat(verts[base + 2u]));
     };
 
     std::set<uint32_t> visibleSet(visIndices.begin(), visIndices.end());
@@ -2016,6 +2248,146 @@ TEST_F(CBTScreenSpaceTest, FrustumCullingBinsVisibleSubset)
     }
     EXPECT_GT(culledSeen, 0u) << "no ALL triangle was outside the frustum — test exercised nothing";
     EXPECT_EQ(validationErrors, 0u);
+}
+
+// Each cull view draws the leaves it sees: one Classify culls the tree for the claiming view (VISIBLE) and
+// for each extra view of the table, each into its own stream. The two views see opposite quadrants; every
+// leaf in a view's frustum is in that view's stream, and each stream holds only leaves of its own frustum.
+TEST_F(CBTScreenSpaceTest, EachCullViewDrawsTheLeavesOfItsFrustum)
+{
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(instance.InitializeRoots());
+    ASSERT_TRUE(instance.GetResources().ProvisionCullViewStreams(2u));
+
+    constexpr float kSize = 256.0f;
+    constexpr float kView = 1024.0f;
+    const float a = 2.0f / kSize; // world [0, size] -> NDC [0, 2]: the claiming view sees x, z < size / 2
+    GameEngine::Mathematics::Matrix4x4 claimingViewProj;
+    MakeOrthoTopDown(a, claimingViewProj.Data());
+    // The second view: NDC = a * world - 2, so it sees x, z > size / 2.
+    GameEngine::Mathematics::Matrix4x4 secondViewProj = claimingViewProj;
+    secondViewProj[3][0] = -2.0f;
+    secondViewProj[3][1] = -2.0f;
+
+    const auto p0 = ProjectPixels(a, kSize, 0.0f, kView, kView);
+    const auto p2 = ProjectPixels(a, 0.0f, kSize, kView, kView);
+    const float edgePx = std::hypot(p0[0] - p2[0], p0[1] - p2[1]);
+    CBTFrameParams params = MakeParams(claimingViewProj.Data(), kSize, kSize, 0.0f, 0.0f, 0.0f, 0.0f, kView,
+                                       kView, edgePx * 0.15f, edgePx * 0.075f);
+    params.DemandTuning[1] = kOffFrustumKeepOcc;
+    params.CullViewProjRel[0] = secondViewProj;
+    params.CullViewInfo[0] = 1u;
+
+    CBTClassifyDesc converge{};
+    converge.Mode = kClassifyScreenSpace;
+    converge.TargetDepth = 12u;
+    uint32_t frame = 0;
+    uint32_t prev = 0xFFFFFFFFu;
+    uint32_t stable = 0;
+    for (uint32_t i = 0; i < 32u && stable < 2u; ++i, ++frame)
+    {
+        const uint32_t allIdx = RunClassify(*m_Device, instance, params, converge, frame);
+        stable = (allIdx == prev) ? (stable + 1u) : 0u;
+        prev = allIdx;
+    }
+    ASSERT_GE(stable, 2u) << "screen-space refinement never settled";
+    // Two quiescent frames, so the flags are the frustum tests on converged corners.
+    for (uint32_t i = 0; i < 2u; ++i, ++frame)
+        RunClassify(*m_Device, instance, params, converge, frame);
+    ASSERT_EQ(instance.ReadWorkQueueCounter(kWQSplitCounter), 0) << "not quiescent — split churn";
+    ASSERT_EQ(instance.ReadWorkQueueCounter(kWQSimplifyClassCounter), 0) << "not quiescent — merge churn";
+
+    const CBTTreeSnapshot snapshot = ReadTreeSnapshot(instance, true);
+    ASSERT_GT(snapshot.AllCount, kRootHalfedgeCount) << "refinement never grew past the roots";
+    const uint32_t secondCount = snapshot.CullViewCounts[0];
+    EXPECT_GT(snapshot.VisibleCount, 0u);
+    EXPECT_GT(secondCount, 0u) << "the second view's stream is empty: it would draw no ground";
+    EXPECT_LT(secondCount, snapshot.AllCount) << "the second view's stream is not culled";
+
+    const GameEngine::Mathematics::Vector3Int origin{};
+    EXPECT_EQ(CountFrustumLeavesMissingFromStream(snapshot, snapshot.IndicesVisible, claimingViewProj, origin), 0u)
+        << "a leaf in the claiming view's frustum is missing from the VISIBLE stream";
+    EXPECT_EQ(CountFrustumLeavesMissingFromStream(snapshot, snapshot.IndicesCullViews[0], params.CullViewProjRel[0],
+                                                  origin),
+              0u)
+        << "a leaf in the second view's frustum is missing from the stream that view draws";
+
+    // Each stream holds only leaves of its own frustum.
+    const auto corner = [&snapshot](uint32_t slot, uint32_t k) {
+        const float* c = k == 0u ? snapshot.Vertices[slot].Corner0
+                                 : k == 1u ? snapshot.Vertices[slot].Corner1 : snapshot.Vertices[slot].Corner2;
+        return GameEngine::Mathematics::Vector3(c[0], c[1], c[2]);
+    };
+    for (const uint32_t slot : snapshot.IndicesCullViews[0])
+    {
+        ASSERT_LT(slot, snapshot.PoolSize);
+        EXPECT_TRUE(TriangleInFrustum(secondViewProj.Data(), corner(slot, 0u), corner(slot, 1u), corner(slot, 2u)))
+            << "slot " << slot << " is outside the second view's frustum and in its stream";
+    }
+    EXPECT_EQ(instance.ReadValidationCounter(kValidationErrorCounter), 0u);
+}
+
+// A leaf wholly past the far plane is not in the visible stream. Reverse-Z puts the far plane at clip z = 0
+// (Rendering::ExtractFrustumPlanes). A flat plane is seen along +Z with the far plane at a quarter of its depth.
+TEST_F(CBTScreenSpaceTest, LeafWhollyPastTheFarPlaneIsNotVisible)
+{
+    using GameEngine::Mathematics::Matrix4x4;
+    using GameEngine::Mathematics::Vector3;
+    using GameEngine::Mathematics::Vector4;
+    CBTInstance instance;
+    ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(instance.InitializeRoots());
+
+    constexpr float kSize = 256.0f;
+    constexpr float kView = 1024.0f;
+    constexpr float kFarM = 64.0f;
+    // A corner counts as past the far plane only beyond this distance (m), so rounding at the plane decides nothing.
+    constexpr float kPlaneMarginM = 0.01f;
+    const Vector3 eye(kSize * 0.5f, 10.0f, 0.0f);
+    const Matrix4x4 viewProj = GameEngine::Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.05f, 1.0f, 0.5f, kFarM) *
+                               GameEngine::Mathematics::MakeLookAtLH(eye, eye + Vector3(0, 0, 1), Vector3(0, 1, 0));
+    CBTFrameParams params = MakeParams(viewProj.Data(), kSize, kSize, 0.0f, 0.0f, 0.0f, 0.0f, kView, kView, 16.0f,
+                                       8.0f);
+    params.CameraPos[0] = eye.x;
+    params.CameraPos[1] = eye.y;
+    params.CameraPos[2] = eye.z;
+    params.CameraPos[3] = 1.0f;
+    params.DemandTuning[1] = kOffFrustumKeepOcc;
+
+    CBTClassifyDesc converge{};
+    converge.Mode = kClassifyScreenSpace;
+    converge.TargetDepth = 12u;
+    uint32_t frame = 0;
+    uint32_t prev = 0xFFFFFFFFu;
+    uint32_t stable = 0;
+    for (uint32_t i = 0; i < 32u && stable < 2u; ++i, ++frame)
+    {
+        const uint32_t allIdx = RunClassify(*m_Device, instance, params, converge, frame);
+        stable = (allIdx == prev) ? (stable + 1u) : 0u;
+        prev = allIdx;
+    }
+    ASSERT_GE(stable, 2u) << "screen-space refinement never settled";
+    for (uint32_t i = 0; i < 2u; ++i, ++frame)
+        RunClassify(*m_Device, instance, params, converge, frame);
+
+    Vector4 planes[6];
+    ExtractFrustumPlanes(viewProj, planes);
+    const Vector4& farPlane = planes[5];
+    const CBTTreeSnapshot snapshot = ReadTreeSnapshot(instance, true);
+    uint32_t pastFarLeaves = 0;
+    for (const uint32_t slot : snapshot.IndicesAll)
+        pastFarLeaves += CornersOutsidePlane(snapshot.Vertices[slot], farPlane, kPlaneMarginM) ? 1u : 0u;
+    uint32_t pastFarVisible = 0;
+    for (const uint32_t slot : snapshot.IndicesVisible)
+        pastFarVisible += CornersOutsidePlane(snapshot.Vertices[slot], farPlane, kPlaneMarginM) ? 1u : 0u;
+    std::printf("[far-plane] live=%u visible=%u pastFar=%u pastFarVisible=%u\n", snapshot.AllCount,
+                snapshot.VisibleCount, pastFarLeaves, pastFarVisible);
+
+    ASSERT_GT(pastFarLeaves, 0u) << "no leaf lies past the far plane: the test exercises nothing";
+    EXPECT_EQ(pastFarVisible, 0u) << pastFarVisible << " of " << pastFarLeaves
+                                  << " leaves past the far plane are in the visible stream";
+    EXPECT_EQ(instance.ReadValidationCounter(kValidationErrorCounter), 0u);
 }
 
 // ===========================================================================
@@ -2247,8 +2619,96 @@ TEST_F(CBTScreenSpaceTest, OriginSectorStepIsTransparentNoReseed)
     EXPECT_EQ(stepValidation, 0u) << "the origin step corrupted neighbor links";
 }
 
+namespace
+{
+// The sorted HeapIDs of the live bisectors of `instance`.
+std::vector<uint64_t> LiveHeapIds(CBTInstance& instance)
+{
+    const uint32_t pool = instance.GetResources().GetPoolSize();
+    const std::vector<uint32_t> words = instance.DebugReadWords(CBTBinding::HeapID, pool * 2u);
+    std::vector<uint64_t> live;
+    for (uint32_t slot = 0; slot < pool && slot * 2u + 1u < words.size(); ++slot)
+    {
+        const uint64_t h = static_cast<uint64_t>(words[slot * 2u]) | (static_cast<uint64_t>(words[slot * 2u + 1u]) << 32);
+        if (h != 0u)
+            live.push_back(h);
+    }
+    std::sort(live.begin(), live.end());
+    return live;
+}
+
+// The planar terrain of PlanarClassifyBoxTakesTheExactCornerHoweverItSplits: 1,500 m a side on a 257 x 257 height
+// texture (so the planar criterion decides it) with a 20 m step across the rows from 64 to 192, its exact corner X
+// at 9,000,001.5 m given as the 32-bit corner `cornerX` plus the residual. The eye is 3 m above the terrain's middle
+// on X at its near edge on Z, looking along +Z and down; the render origin is the eye's sector.
+constexpr double kFarExactCornerX = 9000001.5;
+constexpr float kFarEyeWorldX = 9000752.0f;
+constexpr int32_t kFarOriginSectorX = 8790; // 8,790 x 1,024 m = 9,000,960 m
+
+// The live HeapIDs after 48 screen-space updates of that terrain, from the roots.
+std::vector<uint64_t> ConvergeFarPlanar(IDevice& device, CBTKernelSet& kernels, float cornerX)
+{
+    using namespace GameEngine::Mathematics;
+    constexpr float kTerrain = 1500.0f;
+    constexpr uint32_t kTexels = 257u;
+    constexpr float kHeightScale = 20.0f;
+    constexpr float kEyeHeight = 3.0f;
+    constexpr uint32_t kCap = 20u;
+    constexpr uint32_t kFrames = 48u;
+    const Vector3 eyeRel(kFarEyeWorldX - static_cast<float>(kFarOriginSectorX) * kCbtSectorSizeF, kEyeHeight, 0.0f);
+    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.0f, 16.0f / 9.0f, 0.1f, 15000.0f);
+    const Matrix4x4 viewProjRel =
+        proj * MakeLookAtLH(eyeRel, eyeRel + Vector3(0.0f, -1.0f, 3.0f), Vector3(0.0f, 1.0f, 0.0f));
+    float unused[16];
+    MakeOrthoTopDown(1.0f, unused);
+    CBTFrameParams p =
+        MakeParams(unused, kTerrain, kTerrain, 0.0f, 0.0f, kHeightScale, 0.0f, 1600.0f, 900.0f, 12.0f, 6.0f);
+    SetPlanarTerrainCorner(p, kFarExactCornerX, 0.0, cornerX, 0.0f);
+    std::memcpy(p.ViewProjRel, &viewProjRel.GetGLM()[0][0], sizeof(p.ViewProjRel));
+    p.RenderOriginSector[0] = static_cast<float>(kFarOriginSectorX);
+    p.RenderOriginSector[3] = kCbtSectorSizeF;
+    p.CameraPos[0] = kFarEyeWorldX;
+    p.CameraPos[1] = kEyeHeight;
+    p.CameraPos[3] = 1.0f;
+    CBTClassifyDesc classify{};
+    classify.Mode = kClassifyScreenSpace;
+    classify.TargetDepth = kCap;
+    CBTInstance instance;
+    EXPECT_TRUE(instance.Initialize(device, kernels));
+    EXPECT_TRUE(instance.InitializeRoots(kDomainPlanar));
+    TextureHandle height = MakeHeightTextureN(device, kTexels, 0.0f);
+    PokeHeightBand(device, height, kTexels, 64u, 192u, 1.0f);
+    for (uint32_t frame = 0; frame < kFrames; ++frame)
+    {
+        instance.SetHeightSource(frame, height);
+        RunClassify(device, instance, p, classify, frame);
+    }
+    EXPECT_EQ(instance.ReadValidationCounter(kValidationErrorCounter), 0u);
+    std::vector<uint64_t> live = LiveHeapIds(instance);
+    device.DestroyTexture(height);
+    return live;
+}
+} // namespace
+
+// The planar classify box of a terrain outside the near band takes its exact corner, the 32-bit corner plus the
+// residual (cbt_kernels.comp CBT_PlanarTerrainCornerRel), so the split decisions do not depend on how the corner
+// splits into the two. A terrain whose exact corner is X = 9,000,001.5 m is given as 9,000,002 - 0.5 and as
+// 9,000,001 + 0.5; with the eye 3 m above it, a box that took the 32-bit corner alone would sit 1 m apart in the two
+// runs and the near field would split differently. The same split run twice is the control.
+TEST_F(CBTScreenSpaceTest, PlanarClassifyBoxTakesTheExactCornerHoweverItSplits)
+{
+    const std::vector<uint64_t> above = ConvergeFarPlanar(*m_Device, m_KernelSet, 9000002.0f);
+    const std::vector<uint64_t> aboveAgain = ConvergeFarPlanar(*m_Device, m_KernelSet, 9000002.0f);
+    const std::vector<uint64_t> below = ConvergeFarPlanar(*m_Device, m_KernelSet, 9000001.0f);
+    std::printf("[planar-classify-corner] live %zu (control %zu), other split %zu\n", above.size(), aboveAgain.size(),
+                below.size());
+    ASSERT_GT(above.size(), 1000u) << "the near field did not refine";
+    ASSERT_EQ(above, aboveAgain) << "the control: one split converged to two trees, so the test cannot compare";
+    EXPECT_EQ(above, below) << "the classify box moved with the 32-bit corner";
+}
+
 // The view-prioritized split metric on the planar domain: at a 3 px target, 1600x900 px of ground asks for more
-// facets than the pool holds. With the bias on, the far band coarsens, the field fits with no rollback, and the near
+// facets than the pool holds. With the bias on, the far band coarsens, the field fits with no refused split, and the near
 // patch is at most one LEB level coarser than with the bias off. The area metric holds the near patch at the target,
 // so the oracle pins "not coarser", a weaker pin than "finer".
 TEST_F(CBTScreenSpaceTest, ViewPriorityNearPatchPlanar)
@@ -2271,8 +2731,10 @@ TEST_F(CBTScreenSpaceTest, ViewPriorityNearPatchPlanar)
     const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.0f, 16.0f / 9.0f, 0.1f, 15000.0f);
     const uint32_t cap = kDefaultBaseDepth + kMaxDecodeSubdiv;
 
-    struct Result { PlanarScan Scan; int Overflow; uint32_t ValErr; uint32_t Zombie; };
+    // RefusedNeed: the refused split need summed over the updates at the final pose; the descent refuses splits in bursts.
+    struct Result { PlanarScan Scan; int64_t RefusedNeed; uint32_t ValErr; uint32_t Zombie; };
     auto converge = [&](bool biasOn) -> Result {
+        Result r{};
         CBTInstance instance;
         EXPECT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
         EXPECT_TRUE(instance.InitializeRoots(kDomainPlanar));
@@ -2320,11 +2782,12 @@ TEST_F(CBTScreenSpaceTest, ViewPriorityNearPatchPlanar)
         }
         poseAt(150.0f);
         for (uint32_t f = 0; f < 64u; ++f)
+        {
             RunClassify(*m_Device, instance, p, classify, kDescend + f);
+            r.RefusedNeed += instance.ReadWorkQueueCounter(kWQSplitRefusedNeed);
+        }
 
-        Result r{};
         r.Scan = ScanPlanar(instance, kLookX, kLookZ, kNearDiscM);
-        r.Overflow = instance.ReadWorkQueueCounter(kWQOverflowCounter);
         r.ValErr = instance.ReadValidationCounter(kValidationErrorCounter);
         r.Zombie = instance.ReadValidationCounter(kValidationZombieCounter);
         return r;
@@ -2334,13 +2797,15 @@ TEST_F(CBTScreenSpaceTest, ViewPriorityNearPatchPlanar)
     const Result on = converge(true);
 
     std::printf("[view-priority-planar] OFF near(<%.0fm) live=%u medEdge=%.2fm | whole live=%u (%.1f%%) "
-                "medEdge=%.2fm overflow=%d\n",
+                "medEdge=%.2fm refusedNeed=%lld\n",
                 kNearDiscM, off.Scan.NearLive, off.Scan.NearMedEdge, off.Scan.Live,
-                100.0 * off.Scan.Live / kDefaultBisectorPoolSize, off.Scan.MedEdge, off.Overflow);
+                100.0 * off.Scan.Live / kDefaultBisectorPoolSize, off.Scan.MedEdge,
+                static_cast<long long>(off.RefusedNeed));
     std::printf("[view-priority-planar] ON  near(<%.0fm) live=%u medEdge=%.2fm | whole live=%u (%.1f%%) "
-                "medEdge=%.2fm overflow=%d\n",
+                "medEdge=%.2fm refusedNeed=%lld\n",
                 kNearDiscM, on.Scan.NearLive, on.Scan.NearMedEdge, on.Scan.Live,
-                100.0 * on.Scan.Live / kDefaultBisectorPoolSize, on.Scan.MedEdge, on.Overflow);
+                100.0 * on.Scan.Live / kDefaultBisectorPoolSize, on.Scan.MedEdge,
+                static_cast<long long>(on.RefusedNeed));
 
     ASSERT_GT(off.Scan.NearLive, 16u) << "OFF planar near disc captured too few facets for a median";
     ASSERT_GT(on.Scan.NearLive, 16u) << "ON planar near disc captured too few facets for a median";
@@ -2349,10 +2814,10 @@ TEST_F(CBTScreenSpaceTest, ViewPriorityNearPatchPlanar)
     EXPECT_GT(off.Scan.Live, kDefaultBisectorPoolSize * 85u / 100u)
         << "the planar pose did not saturate the pool — enlarge the terrain / lower the TPE";
     // Redistribution. The area metric holds the near patch at the screen target in both arms, so the bias
-    // cannot make it finer; it frees the far band instead. The ON arm fits the pool with no rollback, and its
+    // cannot make it finer; it frees the far band instead. The ON arm fits the pool with no refused split, and its
     // near median is no coarser than the OFF arm's by more than one LEB level (sqrt 2): the saturated arm's
     // allocation order moves its near median by up to one level between runs.
-    EXPECT_EQ(on.Overflow, 0) << "the planar near-bias did not bring the saturated field under the pool";
+    EXPECT_EQ(on.RefusedNeed, 0) << "the planar near-bias did not bring the saturated field under the pool";
     EXPECT_LE(on.Scan.NearMedEdge, off.Scan.NearMedEdge * 1.41421356 * 1.01)
         << "view-priority coarsened the planar near patch under saturation (gate 5, planar)";
     // Still saturated (redistributed, not un-saturated) and conformity/validation green both ways.
@@ -2362,156 +2827,179 @@ TEST_F(CBTScreenSpaceTest, ViewPriorityNearPatchPlanar)
     EXPECT_EQ(on.ValErr, 0u) << "planar near-bias corrupted the neighbor links";
     EXPECT_EQ(off.Zombie, 0u);
     EXPECT_EQ(on.Zombie, 0u) << "planar near-bias produced zombie bisectors";
-    // Bound calibration (2026-07-19 deflake): the healthy converged ON/OFF overflow ratio at this
-    // pose is 1.18-1.20 (10x isolation runs: 1.1824..1.2006) — the redistribution BY DESIGN re-queues
-    // the freed far-band budget as near-patch split demand, ~20% of which overflows the work queue at
-    // 100% occupancy. The former 1.2x bound sat ON that healthy band (one run passed by 0.16%), and
-    // atomic slot-competition order under shared-GPU load pushes the ratio across it — the ledgered
-    // flake. The regression this gate exists for is a runaway feedback (a bias that destabilizes the
-    // split/merge queue equilibrium), which is a >= 2x multiplier, not a +2% shift; 1.5x sits ~25%
-    // above the healthy band and ~25% below the runaway class. A bias mis-tune in the OTHER direction
-    // (over-coarsening) is caught by the near-patch oracle above (measured: medEdge 2.93 m vs the
-    // required < 1.45 m), not by this gate.
-    EXPECT_LE(on.Overflow, static_cast<int>(off.Overflow * 1.5 + 200000))
-        << "planar near-bias raised dropped-split overflow meaningfully";
 }
 
-// The water plane (issue #1413): a planar bisector whose three corners all lie more than the
-// margin below the water surface is hidden from a camera above it, so Classify scales its split
-// and merge thresholds by the coarsen factor instead of refining the seabed to the pixel target.
-// A half-deep / half-land plane under the top-down ortho camera (1 px == 1 m, so a bisector's
-// projected split edge is its world edge): the land half and the bisectors straddling the shore
-// converge on the base target while the deep half converges on the coarse one. The same plane
-// with the camera under the surface, and with the term disabled, refines uniformly — the term is
-// a strict superset of the metric without it.
+namespace
+{
+// The plane of SubmergedSeabedStaysCoarseWhileShorelineRefines: 4 m samples (256 texels over 1024 m), a seabed at
+// -20 m and land at +20 m, the water at 0 m with a 2 m margin, filling a 1024 px viewport (1 px == 1 m).
+constexpr uint32_t kSeabedTexels = 256u;
+constexpr float kSeabedTerrainM = 1024.0f;
+constexpr float kSeabedOriginM = -kSeabedTerrainM * 0.5f;
+constexpr float kSeabedHeightScaleM = 40.0f;
+constexpr float kSeabedOriginYM = -20.0f; // texel 0 -> -20 m (seabed), texel 1 -> +20 m (land)
+constexpr float kSeabedWaterYM = 0.0f;
+constexpr float kSeabedMarginM = 2.0f;
+// A root hypotenuse is 1024*sqrt(2) px and each LEB level divides the edge by sqrt(2): 14 px lands the land on
+// 11.3 px (level 14) and the coarse half on 90.5 px (level 8), neither near a threshold.
+constexpr float kSeabedSplitPx = 14.0f;
+constexpr float kSeabedMergePx = 7.0f;
+constexpr uint32_t kSeabedFrames = 48u; // 14 split levels + settle
+// Conformity grades the deep half from the shore's 8 m legs to the coarse 64 m legs over about 135 m, so the
+// seabed is judged past that: every corner farther than this from the shore (Z = 0).
+constexpr float kSeabedInteriorZM = -160.0f;
+
+// The height source of the seabed plane: a height texture (the planar criterion) or the atlas (the area metric).
+enum class SeabedHeightSource : uint8_t
+{
+    Texture,
+    Atlas
+};
+
+// Edge lengths (px) of the drawn leaves, by class: all corners hidden (and those past the interior line),
+// straddling the hidden depth, or on land.
+struct SeabedEdgeScan
+{
+    uint32_t Submerged = 0, Interior = 0, Straddling = 0, Land = 0;
+    float SubmergedMax = 0.0f, InteriorMin = 1e9f, InteriorMax = 0.0f;
+    float StraddlingMax = 0.0f, LandMax = 0.0f;
+};
+
+SeabedEdgeScan ScanSeabedEdges(CBTInstance& instance)
+{
+    const uint32_t allCount = instance.ReadDrawIndexCount(kDrawStreamAll) / 3u;
+    const std::vector<uint32_t> indices = instance.DebugReadWords(CBTBinding::IndicesAll, allCount);
+    uint32_t maxSlot = 0;
+    for (uint32_t s : indices)
+        maxSlot = std::max(maxSlot, s);
+    const std::vector<uint32_t> verts =
+        instance.DebugReadWords(CBTBinding::CurrentVertex, (maxSlot + 1u) * kVertexWordsPerSlot);
+    SeabedEdgeScan es{};
+    for (uint32_t slot : indices)
+    {
+        const uint32_t base = slot * kVertexWordsPerSlot;
+        float y[3], z[3];
+        for (uint32_t k = 0; k < 3u; ++k)
+        {
+            y[k] = std::bit_cast<float>(verts[base + k * 4u + 1u]);
+            z[k] = std::bit_cast<float>(verts[base + k * 4u + 2u]);
+        }
+        const float dx = std::bit_cast<float>(verts[base + 0u]) - std::bit_cast<float>(verts[base + 8u]);
+        const float dz = std::bit_cast<float>(verts[base + 2u]) - std::bit_cast<float>(verts[base + 10u]);
+        const float edgePx = std::sqrt(dx * dx + dz * dz); // 1 px == 1 m under this camera
+        const float hiddenBelow = kSeabedWaterYM - kSeabedMarginM;
+        const bool allBelow = y[0] < hiddenBelow && y[1] < hiddenBelow && y[2] < hiddenBelow;
+        const bool anyBelow = y[0] < hiddenBelow || y[1] < hiddenBelow || y[2] < hiddenBelow;
+        if (allBelow)
+        {
+            ++es.Submerged;
+            es.SubmergedMax = std::max(es.SubmergedMax, edgePx);
+            if (std::max(z[0], std::max(z[1], z[2])) < kSeabedInteriorZM)
+            {
+                ++es.Interior;
+                es.InteriorMin = std::min(es.InteriorMin, edgePx);
+                es.InteriorMax = std::max(es.InteriorMax, edgePx);
+            }
+        }
+        else if (anyBelow)
+        {
+            ++es.Straddling;
+            es.StraddlingMax = std::max(es.StraddlingMax, edgePx);
+        }
+        else
+        {
+            ++es.Land;
+            es.LandMax = std::max(es.LandMax, edgePx);
+        }
+    }
+    return es;
+}
+
+// One instance converged through one camera height per phase, kSeabedFrames each, scanned at the end: a second
+// phase exercises the merge direction from a tree the first phase refined.
+SeabedEdgeScan ConvergeSeabed(IDevice& device, CBTKernelSet& kernelSet, float coarsen,
+                              std::initializer_list<float> cameraYs, uint32_t texels, uint32_t depthCap,
+                              SeabedHeightSource source)
+{
+    CBTInstance instance;
+    EXPECT_TRUE(instance.Initialize(device, kernelSet));
+    EXPECT_TRUE(instance.InitializeRoots(kDomainPlanar));
+    // Rows [0, texels/2) stay at texel 0 (seabed), the rest become texel 1 (land): the shore runs along the
+    // plane's Z midline, one texel of linear ramp wide. The atlas lattice puts its samples on the cell corners.
+    TextureHandle height;
+    std::optional<ReliefAtlasSource> atlas;
+    if (source == SeabedHeightSource::Atlas)
+    {
+        const uint32_t samples = texels + 1u;
+        std::vector<float> lattice(static_cast<size_t>(samples) * samples, 0.0f);
+        std::fill(lattice.begin() + static_cast<std::ptrdiff_t>((texels / 2u + 1u) * samples), lattice.end(), 1.0f);
+        atlas.emplace(device, instance, samples, lattice);
+        EXPECT_TRUE(atlas->IsArmed()) << "the atlas bound no height source";
+    }
+    else
+    {
+        height = MakeHeightTextureN(device, texels, 0.0f);
+        PokeHeightBand(device, height, texels, texels / 2u, texels, 1.0f);
+    }
+
+    float vp[16];
+    MakeOrthoTopDown(2.0f / kSeabedTerrainM, vp); // the whole plane fills the viewport
+    CBTFrameParams p = MakeParams(vp, kSeabedTerrainM, kSeabedTerrainM, kSeabedOriginM, kSeabedOriginM,
+                                  kSeabedHeightScaleM, kSeabedOriginYM, kSeabedTerrainM, kSeabedTerrainM,
+                                  kSeabedSplitPx, kSeabedMergePx);
+    p.CameraPos[3] = 1.0f;
+    p.WaterPlane[0] = kSeabedWaterYM;
+    p.WaterPlane[1] = kSeabedMarginM;
+    p.WaterPlane[2] = coarsen;
+    if (atlas)
+        atlas->Apply(p);
+
+    CBTClassifyDesc classify{};
+    classify.Mode = kClassifyScreenSpace;
+    classify.TargetDepth = depthCap;
+    uint32_t frame = 0;
+    for (float cameraY : cameraYs)
+    {
+        p.CameraPos[1] = cameraY;
+        for (uint32_t f = 0; f < kSeabedFrames; ++f, ++frame)
+        {
+            if (!atlas)
+                instance.SetHeightSource(frame, height);
+            RunClassify(device, instance, p, classify, frame);
+        }
+    }
+    SeabedEdgeScan es = ScanSeabedEdges(instance);
+    EXPECT_EQ(instance.ReadValidationErrorCount(), 0u);
+    if (height.IsValid())
+        device.DestroyTexture(height);
+    return es;
+}
+} // namespace
+
+// The water plane (#1413): under a top-down ortho camera above the water (1 px == 1 m), the deep half of the plane
+// settles on the coarsen factor and the land and shore on the base target; under the water or with the term off,
+// the plane refines uniformly. The atlas source runs the same plane on the projected-area metric.
 TEST_F(CBTScreenSpaceTest, SubmergedSeabedStaysCoarseWhileShorelineRefines)
 {
-    // 4 m samples, and the depth cap at that spacing (a leaf's hypotenuse 4 m x sqrt(2)), as a
-    // terrain resolves its cap from its data. The planar split bounds a facet by the height range of
-    // the samples it covers, so a facet inside one sample's cell reads that cell's whole range: on the
-    // shore's ramp the cap, not the target, stops the facets.
-    constexpr uint32_t kTexels = 256u;
-    constexpr float kTerrain = 1024.0f;
-    constexpr float kOrigin = -kTerrain * 0.5f;
-    constexpr float kHeightScale = 40.0f;
-    constexpr float kOriginY = -20.0f; // texel 0 -> -20 m (seabed), texel 1 -> +20 m (land)
-    constexpr float kWaterY = 0.0f;
-    constexpr float kMarginM = 2.0f;
+    // The height range of the samples a facet covers bounds its split, so on the shore's ramp the cap at the
+    // sample spacing (a leaf's hypotenuse 4 m x sqrt(2)), not the target, stops the facets.
     constexpr float kCoarsen = 8.0f;
-    // With the plane filling a 1024 px viewport a root hypotenuse is 1024*sqrt(2) px and each LEB
-    // level divides the edge by sqrt(2), so the ladder of edge lengths is 1448, 1024, 724, ...:
-    // 14 px lands the land half on 11.3 px (level 14) and the coarse half on 90.5 px (level 8),
-    // neither within float noise of a threshold (16.0 and 128 sit on the ladder — avoided).
-    constexpr float kSplitPx = 14.0f;
-    constexpr float kMergePx = 7.0f;
-    constexpr uint32_t kFrames = 48u; // 14 split levels + settle
-    // LEB conformity grades the deep half from the shoreline's 8 m legs up to the coarse target's
-    // 64 m legs one sqrt(2) step per ring (~135 m of rings), so the seabed the water is supposed
-    // to keep coarse is judged past that: every corner farther than this from the shore (Z = 0).
-    constexpr float kInteriorZ = -160.0f;
-    constexpr uint32_t cap = 17u; // root hypotenuse 1024 x sqrt(2) m, sqrt(2) shorter per level
+    constexpr uint32_t kDepthCap = 17u; // root hypotenuse 1024 x sqrt(2) m, sqrt(2) shorter per level
 
-    struct EdgeScan
-    {
-        uint32_t Submerged = 0, Interior = 0, Straddling = 0, Land = 0;
-        float SubmergedMax = 0.0f, InteriorMin = 1e9f, InteriorMax = 0.0f;
-        float StraddlingMax = 0.0f, LandMax = 0.0f;
-    };
-    auto scan = [&](CBTInstance& instance) {
-        const uint32_t allCount = instance.ReadDrawIndexCount(kDrawStreamAll) / 3u;
-        const std::vector<uint32_t> indices = instance.DebugReadWords(CBTBinding::IndicesAll, allCount);
-        uint32_t maxSlot = 0;
-        for (uint32_t s : indices)
-            maxSlot = std::max(maxSlot, s);
-        const std::vector<uint32_t> verts =
-            instance.DebugReadWords(CBTBinding::CurrentVertex, (maxSlot + 1u) * kVertexWordsPerSlot);
-        auto asFloat = [](uint32_t bits) { float f; std::memcpy(&f, &bits, sizeof(f)); return f; };
-        EdgeScan es{};
-        for (uint32_t slot : indices)
-        {
-            const uint32_t base = slot * kVertexWordsPerSlot;
-            float y[3], z[3];
-            for (uint32_t k = 0; k < 3u; ++k)
-            {
-                y[k] = asFloat(verts[base + k * 4u + 1u]);
-                z[k] = asFloat(verts[base + k * 4u + 2u]);
-            }
-            const float dx = asFloat(verts[base + 0u]) - asFloat(verts[base + 8u]);
-            const float dz = asFloat(verts[base + 2u]) - asFloat(verts[base + 10u]);
-            const float edgePx = std::sqrt(dx * dx + dz * dz); // 1 px == 1 m under this camera
-            const float hiddenBelow = kWaterY - kMarginM;
-            const bool allBelow = y[0] < hiddenBelow && y[1] < hiddenBelow && y[2] < hiddenBelow;
-            const bool anyBelow = y[0] < hiddenBelow || y[1] < hiddenBelow || y[2] < hiddenBelow;
-            if (allBelow)
-            {
-                ++es.Submerged;
-                es.SubmergedMax = std::max(es.SubmergedMax, edgePx);
-                if (std::max(z[0], std::max(z[1], z[2])) < kInteriorZ)
-                {
-                    ++es.Interior;
-                    es.InteriorMin = std::min(es.InteriorMin, edgePx);
-                    es.InteriorMax = std::max(es.InteriorMax, edgePx);
-                }
-            }
-            else if (anyBelow)
-            {
-                ++es.Straddling;
-                es.StraddlingMax = std::max(es.StraddlingMax, edgePx);
-            }
-            else
-            {
-                ++es.Land;
-                es.LandMax = std::max(es.LandMax, edgePx);
-            }
-        }
-        return es;
-    };
-
-    // One instance converged through one camera height per phase, kFrames each, scanned at the end:
-    // a second phase exercises the merge direction from a tree the first phase refined.
-    auto converge = [&](float coarsen, std::initializer_list<float> cameraYs, uint32_t texels, uint32_t depthCap) {
-        CBTInstance instance;
-        EXPECT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
-        EXPECT_TRUE(instance.InitializeRoots(kDomainPlanar));
-        // Rows [0, 128) stay at texel 0 (seabed), rows [128, 256) become texel 1 (land): the shore
-        // runs along the plane's Z midline, one texel (4 m) of linear ramp wide.
-        TextureHandle height = MakeHeightTextureN(*m_Device, texels, 0.0f);
-        PokeHeightBand(*m_Device, height, texels, texels / 2u, texels, 1.0f);
-
-        float vp[16];
-        MakeOrthoTopDown(2.0f / kTerrain, vp); // the whole plane fills the viewport
-        CBTFrameParams p = MakeParams(vp, kTerrain, kTerrain, kOrigin, kOrigin, kHeightScale, kOriginY,
-                                      kTerrain, kTerrain, kSplitPx, kMergePx);
-        p.CameraPos[3] = 1.0f;
-        p.WaterPlane[0] = kWaterY;
-        p.WaterPlane[1] = kMarginM;
-        p.WaterPlane[2] = coarsen;
-
-        CBTClassifyDesc classify{};
-        classify.Mode = kClassifyScreenSpace;
-        classify.TargetDepth = depthCap;
-        uint32_t frame = 0;
-        for (float cameraY : cameraYs)
-        {
-            p.CameraPos[1] = cameraY;
-            for (uint32_t f = 0; f < kFrames; ++f, ++frame)
-            {
-                instance.SetHeightSource(frame, height);
-                RunClassify(*m_Device, instance, p, classify, frame);
-            }
-        }
-        EdgeScan es = scan(instance);
-        EXPECT_EQ(instance.ReadValidationErrorCount(), 0u);
-        m_Device->DestroyTexture(height);
-        return es;
-    };
-
-    const EdgeScan on = converge(kCoarsen, {50.0f}, kTexels, cap);
-    const EdgeScan under = converge(kCoarsen, {kWaterY - 10.0f}, kTexels, cap);
-    const EdgeScan off = converge(0.0f, {50.0f}, kTexels, cap);
+    const SeabedEdgeScan on = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f},
+                                             kSeabedTexels, kDepthCap, SeabedHeightSource::Texture);
+    const SeabedEdgeScan under = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {kSeabedWaterYM - 10.0f},
+                                                kSeabedTexels, kDepthCap, SeabedHeightSource::Texture);
+    const SeabedEdgeScan off = ConvergeSeabed(*m_Device, m_KernelSet, 0.0f, {50.0f},
+                                              kSeabedTexels, kDepthCap, SeabedHeightSource::Texture);
     // Refined uniformly from under the surface, then the camera climbs out: the merge side has to
     // coarsen the hidden seabed back, which is what the coarsened MERGE threshold is for.
-    const EdgeScan resurfaced = converge(kCoarsen, {kWaterY - 10.0f, 50.0f}, kTexels, cap);
+    const SeabedEdgeScan resurfaced = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {kSeabedWaterYM - 10.0f, 50.0f},
+                                                     kSeabedTexels, kDepthCap, SeabedHeightSource::Texture);
+    // The same on the projected-area metric, whose merge asks the parent's area: a hidden diamond merges
+    // at the coarsened bound, and the land beside it holds the base target.
+    const SeabedEdgeScan resurfacedArea = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {kSeabedWaterYM - 10.0f, 50.0f},
+                                                         kSeabedTexels, kDepthCap, SeabedHeightSource::Atlas);
     std::printf("[water-plane] on: submerged=%u (max %.1f px) interior=%u [%.1f..%.1f px] "
                 "straddling=%u (max %.1f px) land=%u (max %.1f px) | under: submerged max %.1f px | "
                 "off: submerged max %.1f px | resurfaced: interior=%u [%.1f..%.1f px] land max %.1f px\n",
@@ -2524,36 +3012,45 @@ TEST_F(CBTScreenSpaceTest, SubmergedSeabedStaysCoarseWhileShorelineRefines)
     ASSERT_GT(on.Straddling, 4u) << "no bisector straddles the shore — the ramp is not where expected";
     ASSERT_GT(on.Land, 16u);
     // Land and the shoreline converge on the pixel target exactly as without the term.
-    EXPECT_LE(on.LandMax, kSplitPx);
-    EXPECT_LE(on.StraddlingMax, kSplitPx);
+    EXPECT_LE(on.LandMax, kSeabedSplitPx);
+    EXPECT_LE(on.StraddlingMax, kSeabedSplitPx);
     // The hidden seabed past the conformity rings stops above the target — the mutation that drops
-    // the water term refines it to <= kSplitPx like the land — and never past the coarse target.
-    EXPECT_GT(on.InteriorMin, kSplitPx);
-    EXPECT_LE(on.SubmergedMax, kCoarsen * kSplitPx);
+    // the water term refines it to <= kSeabedSplitPx like the land — and never past the coarse target.
+    EXPECT_GT(on.InteriorMin, kSeabedSplitPx);
+    EXPECT_LE(on.SubmergedMax, kCoarsen * kSeabedSplitPx);
     // The deep half as a whole is a small fraction of the land half's population: 1/64 of it at
     // the coarse target plus the shoreline's grading rings (the mutation makes the halves equal).
     EXPECT_LE(on.Submerged, on.Land / 4u);
     // A camera under the surface sees the seabed: everything refines to the base target.
-    EXPECT_LE(under.SubmergedMax, kSplitPx);
+    EXPECT_LE(under.SubmergedMax, kSeabedSplitPx);
     // Term disabled (zero coarsen, the default every other test runs with): uniform refinement.
-    EXPECT_LE(off.SubmergedMax, kSplitPx);
+    EXPECT_LE(off.SubmergedMax, kSeabedSplitPx);
     // Resurfacing coarsens the hidden interior back above the target — the mutation that leaves the
     // merge threshold uncoarsened keeps it at the target — without overshooting the coarse one, and
     // leaves the land alone.
     ASSERT_GT(resurfaced.Interior, 16u);
-    EXPECT_GT(resurfaced.InteriorMin, kSplitPx);
-    EXPECT_LE(resurfaced.SubmergedMax, kCoarsen * kSplitPx);
-    EXPECT_LE(resurfaced.LandMax, kSplitPx);
+    EXPECT_GT(resurfaced.InteriorMin, kSeabedSplitPx);
+    EXPECT_LE(resurfaced.SubmergedMax, kCoarsen * kSeabedSplitPx);
+    EXPECT_LE(resurfaced.LandMax, kSeabedSplitPx);
+    std::printf("[water-plane] area metric, resurfaced: interior=%u [%.1f..%.1f px] land=%u (max %.1f px)\n",
+                resurfacedArea.Interior, resurfacedArea.InteriorMin, resurfacedArea.InteriorMax, resurfacedArea.Land,
+                resurfacedArea.LandMax);
+    ASSERT_GT(resurfacedArea.Interior, 16u);
+    ASSERT_GT(resurfacedArea.Land, 16u);
+    EXPECT_GT(resurfacedArea.InteriorMin, kSeabedSplitPx) << "the hidden seabed holds the depth it refined to under water";
+    EXPECT_LE(resurfacedArea.SubmergedMax, kCoarsen * kSeabedSplitPx);
+    EXPECT_LE(resurfacedArea.LandMax, kSeabedSplitPx);
 
     // A depth cap far finer than the data (16 m samples, the decode cap), as a paged terrain or an
     // override sets it: a facet smaller than a cell reads a range that shrinks with it (the steepest
     // step times its extent), so the shore's facets stop at the target instead of the cap. Reading the
     // whole cell's range instead drives the ramp's legs down to 2 px.
-    const EdgeScan fineCap = converge(kCoarsen, {50.0f}, 64u, kDefaultBaseDepth + kMaxDecodeSubdiv);
+    const SeabedEdgeScan fineCap = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f},
+                                                  64u, kDefaultBaseDepth + kMaxDecodeSubdiv, SeabedHeightSource::Texture);
     std::printf("[water-plane] cap finer than the data: straddling=%u (max %.1f px) land=%u (max %.1f px)\n",
                 fineCap.Straddling, fineCap.StraddlingMax, fineCap.Land, fineCap.LandMax);
     ASSERT_GT(fineCap.Straddling, 4u);
     EXPECT_GT(fineCap.StraddlingMax, 2.5f) << "the shore refines to the cap where the cap is finer than the data";
-    EXPECT_LE(fineCap.StraddlingMax, kSplitPx);
-    EXPECT_LE(fineCap.LandMax, kSplitPx);
+    EXPECT_LE(fineCap.StraddlingMax, kSeabedSplitPx);
+    EXPECT_LE(fineCap.LandMax, kSeabedSplitPx);
 }

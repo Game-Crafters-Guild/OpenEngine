@@ -3,7 +3,7 @@
 #include "Engine/Build/BuildPipeline.h"
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Core/Engine.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
 #include "Image/Encode.h"
 #include "Image/ImageHeader.h"

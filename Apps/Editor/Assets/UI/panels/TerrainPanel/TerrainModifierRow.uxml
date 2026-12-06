@@ -1,0 +1,11 @@
+<UIElement class="terrain-modifier-row">
+  <EnableDot id="TerrainModifierRowSwitch" class="terrain-modifier-row-switch" />
+  <UIElement id="TerrainModifierRowContent" class="terrain-modifier-row-content">
+    <Label id="TerrainModifierRowName" class="terrain-modifier-row-name" />
+    <UIElement class="terrain-modifier-row-shape-column">
+      <UIElement id="TerrainModifierRowShapeIcon" class="terrain-modifier-row-shape-icon" />
+      <Label id="TerrainModifierRowShape" class="terrain-modifier-row-shape" />
+    </UIElement>
+    <Label id="TerrainModifierRowEffects" class="terrain-modifier-row-effects" />
+  </UIElement>
+</UIElement>

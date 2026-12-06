@@ -48,6 +48,7 @@ class ProbeSystem
     std::string LastText;
     Rendering::RenderLayerMask Layers{};
     ColorLinear Tint{};
+    GUID Asset{};
     std::vector<Hit> Hits;
 
     // The one Touched subscription the probe holds; its id, or 0 for none.

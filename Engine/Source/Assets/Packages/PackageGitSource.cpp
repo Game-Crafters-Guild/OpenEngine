@@ -2,9 +2,9 @@
 
 #include "Assets/Packages/PackageResolver.h"
 #include "Logger/Logger.h"
+#include "Types/FormatNumber.h"
 
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 
 namespace GameEngine
@@ -19,6 +19,8 @@ constexpr std::string_view kHttpPrefix = "http://";
 constexpr std::string_view kPathParam = "&path=";
 constexpr size_t kShortShaLength = 12;
 constexpr size_t kDerivedNativePrefixLength = 8;
+// The hex digits of the low 48 bits of a hash.
+constexpr int kShortHashDigits = 12;
 
 std::uint64_t Fnv1a(std::string_view text)
 {
@@ -33,18 +35,14 @@ std::uint64_t Fnv1a(std::string_view text)
 
 std::string ShortHash(std::uint64_t hash)
 {
-    char hex[13];
-    std::snprintf(hex, sizeof(hex), "%012llx",
-                  static_cast<unsigned long long>(hash & 0xFFFFFFFFFFFFULL));
-    return hex;
+    return FormatHex(hash & 0xFFFFFFFFFFFFULL, kShortHashDigits);
 }
 
 } // namespace
 
 bool IsGitPackageSpec(std::string_view spec)
 {
-    return spec.rfind(kGitPlusPrefix, 0) == 0 || spec.rfind(kHttpsPrefix, 0) == 0 ||
-           spec.rfind(kHttpPrefix, 0) == 0;
+    return spec.starts_with(kGitPlusPrefix) || spec.starts_with(kHttpsPrefix) || spec.starts_with(kHttpPrefix);
 }
 
 bool TryParseGitPackageSpec(const std::string& name,
@@ -55,10 +53,10 @@ bool TryParseGitPackageSpec(const std::string& name,
     out = GitPackageSpec{};
 
     std::string_view rest = spec;
-    if (rest.rfind(kGitPlusPrefix, 0) == 0)
+    if (rest.starts_with(kGitPlusPrefix))
         rest.remove_prefix(kGitPlusPrefix.size());
 
-    if (rest.rfind(kHttpsPrefix, 0) != 0 && rest.rfind(kHttpPrefix, 0) != 0)
+    if (!rest.starts_with(kHttpsPrefix) && !rest.starts_with(kHttpPrefix))
     {
         outError = "package '" + name + "': git spec '" + spec +
                    "' must use an http(s) clone URL (\"git+https://...\")";

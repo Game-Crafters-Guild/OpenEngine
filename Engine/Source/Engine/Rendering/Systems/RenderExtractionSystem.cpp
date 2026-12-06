@@ -5,14 +5,16 @@
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
-#include "Types/ColorUtils.h"
 
 #include "ECS/ECSTemplates.h"
 #include "Engine/Rendering/Camera.h"
 #include "Engine/Rendering/DrawCommand.h"
 #include "Engine/Rendering/Material.h"
+#include "Engine/Rendering/MaterialDeformationMargins.h"
 #include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/MaterialVertexAnimation.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/ModelMaterialState/ModelMaterialStateSetup.h"
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "CameraExposureStamp.h"
@@ -20,6 +22,8 @@
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/Systems/WorldInstanceRow.h"
+#include "InstanceRowOverrides.h"
 #include "Core/Engine.h"
 #include "Rendering/Common/MatrixUtils.h"
 
@@ -66,7 +70,6 @@
 #include <span>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -153,10 +156,10 @@ void StoreLightAxis(const GameEngine::Mathematics::Vector3& axis, float (&out)[3
 inline void ReleaseMeshGpuInstance(GameEngine::Rendering::GPUScene& scene,
                                    GameEngine::Components::MeshGPUData& meshGpu)
 {
-    if (meshGpu.instanceIndex != 0xFFFFFFFFu)
+    if (meshGpu.instanceIndex != GameEngine::Rendering::GPUScene::kInvalidInstanceIndex)
     {
         scene.RemoveInstance(meshGpu.instanceIndex);
-        meshGpu.instanceIndex = 0xFFFFFFFFu;
+        meshGpu.instanceIndex = GameEngine::Rendering::GPUScene::kInvalidInstanceIndex;
     }
     meshGpu.meshIndex = 0xFFFFFFFFu;
     meshGpu.materialIndex = 0xFFFFFFFFu;
@@ -165,12 +168,12 @@ inline void ReleaseMeshGpuInstance(GameEngine::Rendering::GPUScene& scene,
 inline void ClearMeshGpuInstance(GameEngine::Rendering::GPUScene& scene,
                                  GameEngine::Components::MeshGPUData& meshGpu)
 {
-    if (meshGpu.instanceIndex == 0xFFFFFFFFu)
+    if (meshGpu.instanceIndex == GameEngine::Rendering::GPUScene::kInvalidInstanceIndex)
         return;
     const auto& instances = scene.GetInstances();
     if (meshGpu.instanceIndex >= instances.size())
     {
-        meshGpu.instanceIndex = 0xFFFFFFFFu;
+        meshGpu.instanceIndex = GameEngine::Rendering::GPUScene::kInvalidInstanceIndex;
         meshGpu.meshIndex = 0xFFFFFFFFu;
         meshGpu.materialIndex = 0xFFFFFFFFu;
         return;
@@ -215,13 +218,12 @@ struct RenderExtractionParallelState
     {
         Op op = Op::Drop;
         Components::MeshGPUData* meshGpu = nullptr;
-        ECS::EntityHandle entity{};
         GPUInstance payload{};                       // valid for Update/Add
         MeshGPUHandle meshHandle{};
         const Material* material = nullptr;
         uint32 flags = 0u;
         RenderLayerMask renderLayerMask = RenderLayerMask::None();
-        uint32 stableInstanceIndex = 0xFFFFFFFFu;    // Update/Skip emission index
+        uint32 stableInstanceIndex = GPUScene::kInvalidInstanceIndex; // Update/Skip emission index
         // Mover qualification needs both palette endpoints, and Skip carries no
         // payload to read the current one from.
         uint32 skinPaletteOffset = 0u;
@@ -229,9 +231,16 @@ struct RenderExtractionParallelState
         // Update only: a payload input other than the transform changed, so the
         // apply moves the slot's continuity stamp along with the row.
         bool continuityBreak = false;
+        // Drop only: the record waits on an asset or pipeline still arriving (E8), so the next pass retries it.
+        bool pending = false;
         // Skip/Update: how many submissions prepare emitted into its chunk's
         // list, which the apply splices back in record order.
         uint32 subCount = 0u;
+        // The record's term of the membership digest. The serial apply reads it and does not hash again.
+        uint64 digestTerm = 0u;
+        // Skip/Update/Add of a record with a row override: the far sphere that the apply sets on its slot.
+        bool hasFarSphere = false;
+        GPUFarSphere farSphere{};
     };
 
     // Per-chunk accumulators merged in the serial apply (conc-F1): a racing ++
@@ -258,6 +267,7 @@ struct RenderExtractionParallelState
     struct ChunkResult
     {
         uint64 digestPartial = 0u;               // Σ recDigest over this chunk (wrapping)
+        uint32 digestHashCount = 0u;             // RecordDigestTerm evaluations in this chunk
         DiagCounters diag{};
         std::vector<WorldSubmissionRecord> subs; // Update/Skip emissions (stable index)
     };
@@ -392,140 +402,29 @@ bool PayloadPrevDiffers(const GPUInstance& payload)
                        sizeof(float) * 16) != 0;
 }
 
-// Last frame's model matrix (the GPUScene row) in this frame's sector: `row` itself when the
-// sector did not change, else `row` moved by the sector change.
-Mathematics::Matrix4x4 PreviousMatrixInSector(const Mathematics::Matrix4x4& row, const Components::MeshGPUData& meshGpu,
-                                              const Mathematics::Vector3Int& sector)
+// Last frame's model matrix (the GPUScene row) in this frame's sector (PreviousMatrixInSector).
+Mathematics::Matrix4x4 LastFrameMatrix(const Mathematics::Matrix4x4& row, const Components::MeshGPUData& meshGpu,
+                                       const Mathematics::Vector3Int& sector)
 {
     const Mathematics::Vector3Int lastSector(meshGpu.LastSectorX, meshGpu.LastSectorY, meshGpu.LastSectorZ);
-    if (lastSector == sector)
-        return row;
-    return GameEngine::Engine::Renderer::PremultiplyTranslationBySectorDelta(row, lastSector, sector);
+    return PreviousMatrixInSector(row, lastSector, sector);
 }
 
-// GPUInstance flag bits from their extraction inputs. Shared by the parallel
-// prepare and the fast path's subset refresh so the two can't disagree on
-// bit layout (bit 0 cast shadows, bit 1 receiveShadows, bits 2/3 depth class,
-// bit 4 mirrored, bit 5 sorted transparent, bit 6 DDGI GI emitter, bit 7 shadows
-// only, bit 8 editor hidden, upper 16 = worldKey). A mesh casts when its Shadow
-// Casting is not Off and its LocalBounds (when it has one) casts; Shadows Only sets
-// bit 7 beside bit 0 and clears bit 6. The Scene View eye sets bit 8 and nothing
-// else: the Scene View's culls drop the instance, and every other view still draws
-// it, its shadow and its emission.
-uint32 ComputeInstanceFlags(Components::ShadowCasting shadowCasting, bool boundsCastShadows,
-                            bool receiveShadows, Rendering::MaterialDepthClass depthClass,
-                            bool sortedTransparent, bool giEmitter, bool editorHidden, uint64 worldId)
+// Whether the caster's depth can change while its instance record does not. The
+// deforming test is the one that raises the vertex deformation advance.
+bool IsShadowDynamic(uint32 skeletonId, const Material& material)
 {
-    uint32 flags = 0u;
-    if (shadowCasting != Components::ShadowCasting::Off && boundsCastShadows)
-        flags |= 1u;
-    if (shadowCasting == Components::ShadowCasting::ShadowsOnly)
-        flags |= Rendering::kInstanceFlagShadowsOnly;
-    if (receiveShadows)
-        flags |= 2u;
-    flags |= Rendering::DepthClassInstanceFlagBits(depthClass);
-    if (sortedTransparent)
-        flags |= Rendering::kInstanceFlagSortedTransparent;
-    // Emission belongs to a drawn surface: a shadows-only proxy publishes no DDGI light.
-    if (giEmitter && shadowCasting != Components::ShadowCasting::ShadowsOnly)
-        flags |= Rendering::kInstanceFlagGIEmitter;
-    if (editorHidden)
-        flags |= Rendering::kInstanceFlagEditorHidden;
-    const uint32 worldKey16 = Rendering::PackWorldKey16(worldId);
-    flags |= (worldKey16 << 16);
-    return flags;
-}
-
-// The GPUInstance payload build, shared by the parallel-lane rebuild and the
-// fast path's cache patch. One body on purpose: the fast path's byte-parity
-// with the full lane (lock T4, D9 shadow validator) requires the exact same
-// float ops in the exact same order. boundsCenter/localBoundsRadius are in
-// LOCAL space (the Last* cache representation; radius < 0 = no bounds).
-// prevMatrix = the transform this instance rendered with LAST frame (the
-// GPUScene CPU mirror's transform, read before this frame's UpdateInstance
-// overwrites it), moved into this frame's sector — the motion-vector source.
-// An instance with no history passes `matrix`: zero object MV.
-void BuildGpuInstancePayload(GPUInstance& instance, const Mathematics::Matrix4x4& matrix,
-                             const Mathematics::Matrix4x4& prevMatrix, bool hasBounds,
-                             const Vector3& boundsCenter, float localBoundsRadius,
-                             uint32 mshIdx, uint32 matIdx, uint32 flags, float lodBias,
-                             uint32 skinPaletteOffset, uint32 runtimeId,
-                             int32 sectorX, int32 sectorY, int32 sectorZ, RenderLayerMask renderLayers)
-{
-    instance = GPUInstance{};
-    instance.transform = matrix;
-    instance.prevTransform = prevMatrix;
-    bool mirrored = false;
-    Vector4 normalColumn0;
-    MatrixUtils::ComputeNormalMatrixColumns(matrix.Data(),
-                                            normalColumn0,
-                                            instance.normalMatrixCol1,
-                                            instance.normalMatrixCol2,
-                                            &mirrored);
-    instance.normalMatrixCol0 = Vector3(normalColumn0.x, normalColumn0.y, normalColumn0.z);
-    instance.renderLayerMask = renderLayers.Bits;
-    // Camera-relative rendering: the transform column and boundingCenter are local
-    // to the instance sector, packed into the reserved words. Each consumer
-    // composes them against its own origin sector.
-    GameEngine::Rendering::PackSector(sectorX, sectorY, sectorZ, instance.sectorPacked[0], instance.sectorPacked[1]);
-    if (hasBounds)
-    {
-        const float* elements = matrix.Data();
-        instance.boundingCenter = matrix.TransformPoint(boundsCenter);
-        // The sphere has to contain the mesh under the WHOLE transform, which
-        // is that transform's largest singular value — the same number as its
-        // largest COLUMN only while the basis is perpendicular, and short of it
-        // on a sheared one (MatrixUtils::LargestAxisScale).
-        instance.boundingRadius = localBoundsRadius * MatrixUtils::LargestAxisScale(elements);
-    }
-    else
-    {
-        instance.boundingCenter = Vector3(matrix[3][0], matrix[3][1], matrix[3][2]);
-        instance.boundingRadius = 1.0f;
-    }
-    instance.meshIndex = mshIdx;
-    instance.materialIndex = matIdx;
-    instance.flags = flags;
-    // Winding parity is a pure function of the world matrix (re-derived on every
-    // build from the det sign above), so it is NOT stored in LastFlags: the
-    // transform-version gate already forces a rebuild on any matrix change,
-    // including a mirror toggle, and the fast path rebuilds from the WorldTransform.
-    if (mirrored && Rendering::MirroredWindingEnabled())
-        instance.flags |= Rendering::kInstanceFlagMirrored;
-    instance.lodBias = lodBias;
-    instance.skinPaletteOffset = skinPaletteOffset;
-    instance.runtimeId = runtimeId;
-}
-
-// The per-view submission emission, shared so every call site emits
-// identically.
-void EmitSubmissions(std::vector<WorldSubmissionRecord>& subs,
-                     const std::vector<const ViewDesc*>& matchingViews,
-                     MeshGPUHandle meshHandle, const Material* material,
-                     uint32 instanceIndex, uint32 flags, RenderLayerMask renderLayers)
-{
-    for (const ViewDesc* view : matchingViews)
-    {
-        if (!renderLayers.Intersects(view->ActiveRenderLayerMask()))
-            continue;
-        WorldSubmissionRecord sub{};
-        sub.viewId = view->id;
-        sub.meshHandle = meshHandle;
-        sub.material = material;
-        sub.instanceIndex = instanceIndex;
-        sub.renderLayerMask = renderLayers;
-        sub.flags = flags;
-        subs.push_back(sub);
-    }
+    return skeletonId != 0 || MaterialDeformsVertices(material);
 }
 
 // One renderable's term of the world's membership digest (an order-independent
 // wrapping sum over the gathered records): what it renders, not where.
-uint64 RecordDigestTerm(const WorldRenderableRecord& rec)
+uint64 RecordDigestTerm(const WorldRenderableRecord& rec, uint32& hashCount)
 {
+    ++hashCount;
     using ::GameEngine::Hashing::Fnv1a64Value;
-    constexpr uint64 kFnvOffsetBasis = 14695981039346656037ull;
-    uint64 recDigest = Fnv1a64Value(kFnvOffsetBasis, rec.meshRenderer.meshGpuHandleId);
+    uint64 recDigest =
+        Fnv1a64Value(::GameEngine::Hashing::kFnv1a64OffsetBasis, rec.meshRenderer.meshGpuHandleId);
     recDigest = Fnv1a64Value(recDigest, rec.meshRenderer.materialAssetGuid);
     recDigest = Fnv1a64Value(recDigest, rec.meshRenderer.shadowCasting);
     recDigest = Fnv1a64Value(recDigest, rec.meshRenderer.RenderLayers.Bits);
@@ -553,8 +452,8 @@ auto RenderableQuery(ECS::World& world)
         ECS::Optional<Components::SceneViewHiddenInHierarchy>>();
 }
 
-// Appends a record for every renderable `query` (a RenderableQuery, possibly
-// change-filtered) visits. HLOD residency suppression: a member whose cluster
+// Appends the record of one renderable that RenderableQuery visits. HLOD
+// residency suppression: a member whose cluster
 // is proxy-active (or an inactive proxy entity) has had its GPUScene slot freed
 // by the HLODSelectSystem; it is counted in `hlodSkipped`, not recorded, so it
 // is not re-added to any view while suppressed. Clearing hlodEvicted
@@ -565,6 +464,49 @@ auto RenderableQuery(ECS::World& world)
 // it ran this tick) is counted in `pendingUnresolved`, not recorded: preparing
 // it now would draw it at the origin and give its next frame a motion vector
 // from there; the pending count (E8) brings it in next frame.
+void AppendRenderableRecord(ECS::EntityHandle e, const Components::WorldTransform& xf,
+                            const Components::MeshRenderer& mr, const Components::LocalBounds* wb,
+                            const Components::SkinnedMeshRenderer* smr, const Components::SkeletonRef* skelRef,
+                            const Components::AnimatorRef* anim, const Components::LODGroup* lodGroup,
+                            Components::MeshGPUData* meshGpu, bool giEmitter, bool hasLocal, bool editorHidden,
+                            std::vector<WorldRenderableRecord>& out, uint32& hlodSkipped, uint32& pendingUnresolved)
+{
+    if (meshGpu && meshGpu->hlodEvicted)
+    {
+        ++hlodSkipped;
+        return;
+    }
+    if (!xf.HoldsPose(hasLocal))
+    {
+        ++pendingUnresolved;
+        return;
+    }
+    WorldRenderableRecord rec{};
+    rec.entity = e;
+    rec.worldTransform = xf;
+    rec.meshRenderer = mr;
+    rec.giEmitter = giEmitter;
+    rec.editorHidden = editorHidden;
+    rec.alwaysRefreshCarrier = smr != nullptr || skelRef != nullptr || anim != nullptr;
+    rec.meshGpu = meshGpu;
+    if (wb)
+    {
+        rec.hasBounds = true;
+        rec.bounds = *wb;
+    }
+    if (smr && smr->skeletonId != 0)
+        rec.skeletonId = smr->skeletonId;
+    if (skelRef && skelRef->runtimeId != 0)
+        rec.runtimeId = skelRef->runtimeId;
+    if (anim && anim->ClipIndex != 0)
+        rec.hasActiveAnimation = true;
+    if (lodGroup)
+        rec.lodBias = lodGroup->Bias;
+    out.push_back(rec);
+}
+
+// Appends a record for every renderable `query` (a RenderableQuery, possibly
+// change-filtered) visits.
 template <typename QueryT>
 void AppendRenderableRecords(QueryT& query, std::vector<WorldRenderableRecord>& out, uint32& hlodSkipped,
                              uint32& pendingUnresolved)
@@ -578,39 +520,34 @@ void AppendRenderableRecords(QueryT& query, std::vector<WorldRenderableRecord>& 
                    const Components::SceneViewHidden* hidden,
                    const Components::SceneViewHiddenInHierarchy* hiddenInHierarchy)
                {
-                   if (meshGpu && meshGpu->hlodEvicted)
-                   {
-                       ++hlodSkipped;
-                       return;
-                   }
-                   if (local && xf.Version == 0u)
-                   {
-                       ++pendingUnresolved;
-                       return;
-                   }
-                   WorldRenderableRecord rec{};
-                   rec.entity = e;
-                   rec.worldTransform = xf;
-                   rec.meshRenderer = mr;
-                   rec.giEmitter = giEmitter != nullptr;
-                   rec.editorHidden = hidden != nullptr || hiddenInHierarchy != nullptr;
-                   rec.alwaysRefreshCarrier = smr != nullptr || skelRef != nullptr || anim != nullptr;
-                   rec.meshGpu = meshGpu;
-                   if (wb)
-                   {
-                       rec.hasBounds = true;
-                       rec.bounds = *wb;
-                   }
-                   if (smr && smr->skeletonId != 0)
-                       rec.skeletonId = smr->skeletonId;
-                   if (skelRef && skelRef->runtimeId != 0)
-                       rec.runtimeId = skelRef->runtimeId;
-                   if (anim && anim->ClipIndex != 0)
-                       rec.hasActiveAnimation = true;
-                   if (lodGroup)
-                       rec.lodBias = lodGroup->Bias;
-                   out.push_back(rec);
+                   AppendRenderableRecord(e, xf, mr, wb, smr, skelRef, anim, lodGroup, meshGpu, giEmitter != nullptr,
+                                          local != nullptr, hidden != nullptr || hiddenInHierarchy != nullptr, out,
+                                          hlodSkipped, pendingUnresolved);
                });
+}
+
+// Appends `e`'s record as RenderableQuery would visit it: alive and active, with WorldTransform and MeshRenderer
+// present and switched on. An entity that left the query appends nothing. MeshGPUData is read without a write grant:
+// the caller stamps it before a row is written.
+void AppendEntityRenderableRecord(const ECS::World& world, ECS::EntityHandle e, std::vector<WorldRenderableRecord>& out,
+                                  uint32& hlodSkipped, uint32& pendingUnresolved)
+{
+    if (!world.IsValid(e) || world.HasComponent<ECS::Disabled>(e) || world.HasComponent<ECS::DisabledInHierarchy>(e))
+        return;
+    const auto* xf = EnabledComponent<Components::WorldTransform>(world, e);
+    const auto* mr = EnabledComponent<Components::MeshRenderer>(world, e);
+    if (!xf || !mr)
+        return;
+    AppendRenderableRecord(
+        e, *xf, *mr, EnabledComponent<Components::LocalBounds>(world, e),
+        EnabledComponent<Components::SkinnedMeshRenderer>(world, e), EnabledComponent<Components::SkeletonRef>(world, e),
+        EnabledComponent<Components::AnimatorRef>(world, e), EnabledComponent<Components::LODGroup>(world, e),
+        const_cast<Components::MeshGPUData*>(EnabledComponent<Components::MeshGPUData>(world, e)),
+        EnabledComponent<Components::GIEmitter>(world, e) != nullptr,
+        EnabledComponent<Components::Transform>(world, e) != nullptr,
+        EnabledComponent<Components::SceneViewHidden>(world, e) != nullptr ||
+            EnabledComponent<Components::SceneViewHiddenInHierarchy>(world, e) != nullptr,
+        out, hlodSkipped, pendingUnresolved);
 }
 
 // Pure per-record prepare (parallel-safe). Reads rec + const registries; writes
@@ -627,15 +564,19 @@ void PrepareRecord(const WorldRenderableRecord& rec,
                    MeshGPURegistry& meshReg, MaterialRegistry& matReg,
                    const std::vector<const ViewDesc*>& matchingViews,
                    RenderServices& rs, uint64 worldId, bool extractDiag,
-                   const GPUScene& scene, bool allowPrevSettle)
+                   const GPUScene& scene, bool allowPrevSettle, const InstanceRowOverrides* rowOverrides)
 {
     using Op = RenderExtractionParallelState::Op;
     out.op = Op::Drop;
     out.subCount = 0u;
+    out.pending = false;
+    out.hasFarSphere = false;
 
     // Membership digest term — accumulated for EVERY record BEFORE the readiness
     // gates below (so streaming/recompiling assets don't thrash probe rebakes).
-    cr.digestPartial += RecordDigestTerm(rec);
+    const uint64 digestTerm = RecordDigestTerm(rec, cr.digestHashCount);
+    out.digestTerm = digestTerm;
+    cr.digestPartial += digestTerm;
 
     MeshGPUHandle meshHandle(rec.meshRenderer.meshGpuHandleId);
     if (!meshHandle.IsValid())
@@ -647,12 +588,13 @@ void PrepareRecord(const WorldRenderableRecord& rec,
     if (!meshEntry)
     {
         ++cr.diag.skipNoMeshEntry;
+        out.pending = true;
         return;
     }
 
     const Material* material = nullptr;
     {
-        const GameEngine::GUID matGuid = rec.meshRenderer.materialAssetGuid.ToGuid();
+        const GameEngine::GUID matGuid = DrawnMaterialGuid(rec.meshRenderer, meshEntry);
         if (!matGuid.IsNull())
         {
             material = matReg.Find(matGuid);
@@ -660,9 +602,10 @@ void PrepareRecord(const WorldRenderableRecord& rec,
             {
                 // Non-null GUID with no registered material: may still stream
                 // in — E8-pending. A GUID whose asset was deleted from disk
-                // never resolves and pins the full lane, silently but
+                // never resolves and is retried by every pass, silently but
                 // attributably (the per-shape stats row, correctness F6).
                 ++cr.diag.pendingMaterialLoad;
+                out.pending = true;
                 if (extractDiag)
                     ++cr.diag.skipNoMatFound;
             }
@@ -670,7 +613,8 @@ void PrepareRecord(const WorldRenderableRecord& rec,
         else if (extractDiag)
         {
             // Null GUID is permanently unrenderable, NOT pending: a later
-            // assignment is a MeshRenderer value write -> E5.
+            // assignment is a MeshRenderer value write -> E5, and a later
+            // follow material is a mesh registry event -> E6.
             ++cr.diag.skipNoMatGuid;
         }
     }
@@ -679,8 +623,26 @@ void PrepareRecord(const WorldRenderableRecord& rec,
     if (!material->GetGraphicsPipelineId().IsValid())
     {
         ++cr.diag.skipNoPipeline;
+        out.pending = true;
         return;
     }
+
+    // An override replaces the row's mesh row and gives the row a far sphere (InstanceRowOverrides). The row keeps the
+    // entity's own sphere and bias, and the material that the entity's own mesh resolves.
+    const InstanceRowOverride* rowOverride = rowOverrides ? rowOverrides->Find(rec.entity) : nullptr;
+    const MeshGPUEntry* overrideEntry = rowOverride ? meshReg.Find(rowOverride->Mesh) : nullptr;
+    if (overrideEntry)
+    {
+        meshHandle = rowOverride->Mesh;
+        meshEntry = overrideEntry;
+    }
+    else
+    {
+        rowOverride = nullptr;
+    }
+    const bool hasBounds = rec.hasBounds;
+    const Vector3 boundsCenter = rec.bounds.Box.center;
+    const float lodBias = rec.lodBias;
 
     // MeshRenderer requires MeshGPUData (MeshRenderer.h), so every record
     // carries one from the entity's creation.
@@ -690,9 +652,9 @@ void PrepareRecord(const WorldRenderableRecord& rec,
         return;
     // A reset may leave a derived component without a backing row. Re-enter
     // the existing Add path before reading either its layer or transform.
-    if (meshGpu->instanceIndex != 0xFFFFFFFFu &&
+    if (meshGpu->instanceIndex != GPUScene::kInvalidInstanceIndex &&
         meshGpu->instanceIndex >= scene.GetInstances().size())
-        meshGpu->instanceIndex = 0xFFFFFFFFu;
+        meshGpu->instanceIndex = GPUScene::kInvalidInstanceIndex;
 
     const uint32 mshIdx = meshEntry->gpuMeshIndex;
     const uint32 matIdx = material->GetGpuSceneMaterialIndex();
@@ -701,15 +663,17 @@ void PrepareRecord(const WorldRenderableRecord& rec,
         // GPU index still the sentinel: asset not GPU-resident yet (E8; this
         // shape covers sentinel->valid mesh re-registers, correctness F2).
         ++cr.diag.pendingSentinelIndex;
+        out.pending = true;
         return;
     }
 
     const uint32 flags = ComputeInstanceFlags(rec.meshRenderer.shadowCasting,
-                                              !rec.hasBounds || rec.bounds.CastShadows,
+                                              !hasBounds || rec.bounds.CastShadows,
                                               rec.meshRenderer.receiveShadows,
                                               rs.Materials().GetMaterialDepthClass(matIdx),
                                               IsOrderDependentBlendMaterial(*material),
-                                              rec.giEmitter, rec.editorHidden, worldId);
+                                              rec.giEmitter, rec.editorHidden,
+                                              IsShadowDynamic(rec.skeletonId, *material), worldId);
 
     // Bone-palette atlas offset (SkinDiag logging is intentionally omitted here —
     // it is env-gated diagnostics that would log unordered from workers).
@@ -717,7 +681,7 @@ void PrepareRecord(const WorldRenderableRecord& rec,
         ResolveSkinPaletteOffsets(rec.skeletonId, rec.hasActiveAnimation, rec.runtimeId);
     const uint32 skinPaletteOffset = paletteOffsets.Current;
 
-    const float boundsRadius = rec.hasBounds ? rec.bounds.Box.Radius() : -1.0f;
+    const float boundsRadius = hasBounds ? rec.bounds.Box.Radius() : -1.0f;
     // Every payload input except the transform. Split out from the no-op
     // check because it also decides continuity: a rebuild caused by any of
     // these breaks the instance's frame-to-frame continuity (the payload the
@@ -727,20 +691,20 @@ void PrepareRecord(const WorldRenderableRecord& rec,
     // in this list. The upload sequence is what sees an in-place mesh
     // reload: the handle and the mesh row survive it, the geometry does not.
     const bool nonTransformInputsUnchanged =
-        meshGpu->instanceIndex != 0xFFFFFFFFu &&
+        meshGpu->instanceIndex != GPUScene::kInvalidInstanceIndex &&
         meshGpu->meshIndex == mshIdx &&
         meshGpu->materialIndex == matIdx &&
         meshGpu->LastMeshUploadSequence == meshEntry->uploadSeq &&
         meshGpu->LastFlags == flags &&
         scene.GetInstances()[meshGpu->instanceIndex].renderLayerMask == rec.meshRenderer.RenderLayers.Bits &&
         meshGpu->LastSkinPaletteOffset == skinPaletteOffset &&
-        meshGpu->LastLodBias == rec.lodBias &&
+        meshGpu->LastLodBias == lodBias &&
         meshGpu->LastRuntimeId == rec.runtimeId &&
         meshGpu->LastBoundsRadius == boundsRadius &&
-        (!rec.hasBounds ||
-         (meshGpu->LastBoundsCenter[0] == rec.bounds.Box.center.x &&
-          meshGpu->LastBoundsCenter[1] == rec.bounds.Box.center.y &&
-          meshGpu->LastBoundsCenter[2] == rec.bounds.Box.center.z));
+        (!hasBounds ||
+         (meshGpu->LastBoundsCenter[0] == boundsCenter.x &&
+          meshGpu->LastBoundsCenter[1] == boundsCenter.y &&
+          meshGpu->LastBoundsCenter[2] == boundsCenter.z));
     const bool instanceUnchanged =
         nonTransformInputsUnchanged &&
         // Stopped mover: force ONE settle rebuild (prev := current), but only
@@ -765,19 +729,26 @@ void PrepareRecord(const WorldRenderableRecord& rec,
                 "RenderExtraction: WorldTransform changed without a Version bump "
                 "(entity={}) — it will render at a stale transform. See the direct-writer "
                 "contract in Transform.h.",
-                rec.entity.id);
+                rec.entity.ToString());
         }
     }
 #endif
 
     out.meshGpu = meshGpu;
-    out.entity = rec.entity;
     out.meshHandle = meshHandle;
     out.material = material;
     out.flags = flags;
     out.renderLayerMask = rec.meshRenderer.RenderLayers;
     out.skinPaletteOffset = paletteOffsets.Current;
     out.prevSkinPaletteOffset = paletteOffsets.Previous;
+    if (rowOverride)
+    {
+        Mathematics::Vector3Int farSector;
+        out.farSphere =
+            MakeFarSphere(GameEngine::Engine::Renderer::SectorLocalMatrix(rec.worldTransform, farSector),
+                          rowOverride->FarCenter, rowOverride->FarRadius, rowOverride->FarLodBias);
+        out.hasFarSphere = true;
+    }
 
     if (instanceUnchanged)
     {
@@ -797,31 +768,30 @@ void PrepareRecord(const WorldRenderableRecord& rec,
     // scene, §2.3 — the same guarantee the tripwire above relies on). A sector
     // change moves that matrix into the new sector, so the motion vector holds.
     ++cr.diag.rebuildCount;
-    const Vector3& boundsCenter = rec.bounds.Box.center;
     Mathematics::Vector3Int sector;
     const Mathematics::Matrix4x4 localMatrix =
         GameEngine::Engine::Renderer::SectorLocalMatrix(rec.worldTransform, sector);
-    const bool hasHistory = meshGpu->instanceIndex != 0xFFFFFFFFu;
+    const bool hasHistory = meshGpu->instanceIndex != GPUScene::kInvalidInstanceIndex;
     const Mathematics::Matrix4x4 prevMatrix =
-        hasHistory ? PreviousMatrixInSector(scene.GetInstances()[meshGpu->instanceIndex].transform, *meshGpu, sector)
+        hasHistory ? LastFrameMatrix(scene.GetInstances()[meshGpu->instanceIndex].transform, *meshGpu, sector)
                    : localMatrix;
     const int32 secX = sector.x;
     const int32 secY = sector.y;
     const int32 secZ = sector.z;
-    BuildGpuInstancePayload(out.payload, localMatrix, prevMatrix, rec.hasBounds,
+    BuildGpuInstancePayload(out.payload, localMatrix, prevMatrix, hasBounds,
                             boundsCenter, boundsRadius, mshIdx, matIdx, flags,
-                            rec.lodBias, skinPaletteOffset, rec.runtimeId, secX, secY, secZ,
+                            lodBias, skinPaletteOffset, rec.runtimeId, secX, secY, secZ,
                             rec.meshRenderer.RenderLayers);
     const bool prevDiffers = PayloadPrevDiffers(out.payload);
 
-    if (meshGpu->instanceIndex == 0xFFFFFFFFu)
+    if (meshGpu->instanceIndex == GPUScene::kInvalidInstanceIndex)
     {
         // Component present but no GPUScene slot yet: defer AddInstance + emission
         // (index unknown until apply). Last* caches are per-entity disjoint, so
         // writing them here is safe.
         out.op = Op::Add;
         WriteLastCaches(*meshGpu, mshIdx, matIdx, meshEntry->uploadSeq,
-                        rec.worldTransform.Version, flags, skinPaletteOffset, rec.lodBias,
+                        rec.worldTransform.Version, flags, skinPaletteOffset, lodBias,
                         rec.runtimeId, boundsCenter, boundsRadius, secX, secY, secZ,
                         prevDiffers);
         return;
@@ -832,7 +802,7 @@ void PrepareRecord(const WorldRenderableRecord& rec,
     // apply moves the continuity stamp (GPUScene is read-only in prepare).
     out.continuityBreak = !nonTransformInputsUnchanged;
     WriteLastCaches(*meshGpu, mshIdx, matIdx, meshEntry->uploadSeq, rec.worldTransform.Version,
-                    flags, skinPaletteOffset, rec.lodBias, rec.runtimeId, boundsCenter,
+                    flags, skinPaletteOffset, lodBias, rec.runtimeId, boundsCenter,
                     boundsRadius, secX, secY, secZ, prevDiffers);
     const std::size_t emittedBefore = cr.subs.size();
     EmitSubmissions(cr.subs, matchingViews, meshHandle, material,
@@ -931,7 +901,7 @@ void BuildPatchedInstances(std::span<const RenderExtractionParallelState::DirtyR
         Mathematics::Vector3Int sector;
         const Mathematics::Matrix4x4 localMatrix = GameEngine::Engine::Renderer::SectorLocalMatrix(*wt, sector);
         const Mathematics::Matrix4x4 prevMatrix =
-            PreviousMatrixInSector(rows[meshGpu->instanceIndex].transform, *meshGpu, sector);
+            LastFrameMatrix(rows[meshGpu->instanceIndex].transform, *meshGpu, sector);
         BuildGpuInstancePayload(write.Instance, localMatrix, prevMatrix, hasBounds,
                                 Vector3(meshGpu->LastBoundsCenter[0], meshGpu->LastBoundsCenter[1],
                                         meshGpu->LastBoundsCenter[2]),
@@ -953,6 +923,20 @@ void BuildPatchedInstances(std::span<const RenderExtractionParallelState::DirtyR
     }
 }
 
+// The patch lane's far spheres: each moved row whose entity has an override takes the far sphere of its new matrix.
+// `entities` is index-aligned with `writes`.
+void SetMovedFarSpheres(GPUScene& scene, std::span<const GPUScene::InstanceWrite> writes,
+                        std::span<const ECS::EntityHandle> entities, const InstanceRowOverrides* rowOverrides)
+{
+    if (rowOverrides == nullptr)
+        return;
+    for (std::size_t i = 0; i < writes.size(); ++i)
+        if (const InstanceRowOverride* rowOverride = rowOverrides->Find(entities[i]))
+            scene.SetInstanceFarSphere(writes[i].InstanceIndex,
+                                       MakeFarSphere(writes[i].Instance.transform, rowOverride->FarCenter,
+                                                     rowOverride->FarRadius, rowOverride->FarLodBias));
+}
+
 void ProcessRecordsParallel(
     ECS::World& world, GPUScene& scene, RenderServices& rs, uint64 worldId,
     const std::vector<const ViewDesc*>& matchingViews,
@@ -960,11 +944,14 @@ void ProcessRecordsParallel(
     const std::vector<WorldRenderableRecord>& records,
     std::vector<WorldSubmissionRecord>& submissions,
     RenderExtractionParallelState& state,
-    uint64& contentDigest, uint32_t& rebuildCount, uint32_t& skippedCount,
+    uint64& contentDigest, uint32_t& digestTermsHashed, uint32_t& rebuildCount, uint32_t& skippedCount,
     uint32_t& skipNoMeshHandle, uint32_t& skipNoMeshEntry, uint32_t& skipNoMatGuid,
     uint32_t& skipNoMatFound, uint32_t& skipNoPipeline,
-    uint32_t& pendingMaterialLoad, uint32_t& pendingSentinelIndex,
-    double& prepareMs, double& applyMs, bool allowPrevSettle)
+    uint32_t& pendingMaterialLoad, uint32_t& pendingSentinelIndex, uint32_t& refusedRows,
+    double& prepareMs, double& applyMs, bool allowPrevSettle, const InstanceRowOverrides* rowOverrides,
+    FunctionRef<void(uint32 slot, bool recentlyChanged, const GPUInstance& previous, const GPUInstance& current,
+                     RecentlyChangedCasters::RowWrite write)>
+        trackRowWrite)
 {
     using Op = RenderExtractionParallelState::Op;
     using PrepClock = std::chrono::steady_clock;
@@ -1020,6 +1007,7 @@ void ProcessRecordsParallel(
     {
         auto& cr = state.chunks[c].Value;
         cr.digestPartial = 0u;
+        cr.digestHashCount = 0u;
         cr.diag = {};
         cr.subs.clear(); // retains capacity across frames
         const std::size_t begin = c * chunkSize;
@@ -1034,7 +1022,7 @@ void ProcessRecordsParallel(
         auto& cr = state.chunks[c].Value;
         for (std::size_t i = begin; i < end; ++i)
             PrepareRecord(records[i], state.prepared[i], cr, meshReg, matReg,
-                          matchingViews, rs, worldId, extractDiag, scene, allowPrevSettle);
+                          matchingViews, rs, worldId, extractDiag, scene, allowPrevSettle, rowOverrides);
     };
 
 #ifdef _DEBUG
@@ -1056,6 +1044,7 @@ void ProcessRecordsParallel(
     for (const auto& [cr] : state.chunks)
     {
         contentDigest += cr.digestPartial;
+        digestTermsHashed += cr.digestHashCount;
         rebuildCount += cr.diag.rebuildCount;
         skippedCount += cr.diag.skippedCount;
         skipNoMeshHandle += cr.diag.skipNoMeshHandle;
@@ -1110,9 +1099,17 @@ void ProcessRecordsParallel(
             if (prep.skinPaletteOffset != 0u)
                 rs.AddFrameMover(prep.stableInstanceIndex, prep.meshHandle,
                                  prep.skinPaletteOffset, prep.prevSkinPaletteOffset);
+            if (prep.hasFarSphere)
+                scene.SetInstanceFarSphere(prep.stableInstanceIndex, prep.farSphere);
             break;
         case Op::Update:
+        {
+            const bool recentlyChanged = RecentlyChangedCasters::MarkChanged(prep.payload);
+            trackRowWrite(prep.stableInstanceIndex, recentlyChanged, scene.GetInstances()[prep.stableInstanceIndex],
+                          prep.payload, RecentlyChangedCasters::RowWrite::Update);
             scene.UpdateInstance(prep.stableInstanceIndex, prep.payload);
+            if (prep.hasFarSphere)
+                scene.SetInstanceFarSphere(prep.stableInstanceIndex, prep.farSphere);
             if (prep.continuityBreak)
                 scene.BumpInstanceContinuityStamp(prep.stableInstanceIndex);
             // Object motion, pose deformation, or both -> the TAA movers pass
@@ -1121,43 +1118,32 @@ void ProcessRecordsParallel(
                 rs.AddFrameMover(prep.stableInstanceIndex, prep.meshHandle,
                                  prep.skinPaletteOffset, prep.prevSkinPaletteOffset);
             break;
+        }
         case Op::Add:
+        {
+            // A new row is its own previous row: a new caster is named at its first bounds.
+            const bool recentlyChanged = RecentlyChangedCasters::MarkChanged(prep.payload);
             prep.meshGpu->instanceIndex = scene.AddInstance(prep.payload);
+            // The scene holds its row limit: the renderer stays slotless and gets no submission.
+            if (prep.meshGpu->instanceIndex == GPUScene::kInvalidInstanceIndex)
+            {
+                ++refusedRows;
+                break;
+            }
+            trackRowWrite(prep.meshGpu->instanceIndex, recentlyChanged, prep.payload, prep.payload,
+                          RecentlyChangedCasters::RowWrite::Add);
+            if (prep.hasFarSphere)
+                scene.SetInstanceFarSphere(prep.meshGpu->instanceIndex, prep.farSphere);
             EmitSubmissions(submissions, matchingViews, prep.meshHandle, prep.material,
                             prep.meshGpu->instanceIndex, prep.flags, prep.renderLayerMask);
             break;
+        }
         }
     }
     assert((recCount == 0 || spliceCursor == state.chunks[spliceChunk].Value.subs.size()) &&
            "the apply's splice left submissions of the last prepare chunk unread");
 
     applyMs = elapsed(applyStart, PrepClock::now());
-}
-
-// Fusion E5 probe: did any chunk holding C take a write grant since the
-// gate? Visiting form on purpose — Query::Count() ignores the Changed<>
-// filter (correctness A5b) — and const-bound so the probe itself never
-// stamps. Morph carriers are probed like every other archetype: their
-// MeshRenderer/LocalBounds edits are submission-visible (material, mesh
-// handle, layer mask, shadow flags feed the cached submissions the fast
-// path replays verbatim) and MUST escalate. That costs nothing at soak:
-// idle morph frames take no grants (the MorphTargetSystem writes are
-// value-gated), and playing morph-channel animation stamps only on frames
-// its runtime-mesh re-register already escalates via E6. The visit covers
-// every gated chunk (only changed chunks are visited and no early-exit
-// iteration form exists — the cost is escalation-frame-only).
-template <typename C>
-bool ProbeColumnChanged(ECS::World& world, ECS::ChangeGate& gate, uint64 entrySampledVersion)
-{
-    bool fired = false;
-    auto q = world.Query<ECS::Read<C>>();
-    q.template Changed<C>(gate);
-    q.BatchEach([&](const C*, std::size_t) { fired = true; });
-    // M14: the entry-sampled version becomes the next gate — never an
-    // end-of-run resample (a concurrent same-wave writer's stamp could exceed
-    // it and be skipped permanently).
-    gate.LastRunVersion = entrySampledVersion;
-    return fired;
 }
 
 } // namespace
@@ -1301,30 +1287,6 @@ bool ComputeSpatialWeight(const PostProcessExtractedVolume& vol, const Rendering
     return true;
 }
 
-void CopyFogVolumeBounds(PostProcessSettings& dst, const PostProcessExtractedVolume& vol)
-{
-    dst.VolumetricFogIsGlobal = vol.IsGlobal ? 1 : 0;
-    dst.VolumetricFogVolumeShape = vol.Shape;
-    dst.VolumetricFogVolumeValid = (!vol.IsGlobal && vol.ValidSpatial) ? 1 : 0;
-    dst.VolumetricFogVolumeBlendDistance = std::max(vol.BlendDistance, 0.0f);
-    const Mathematics::Vector3 center = vol.Center - Mathematics::WorldPosition{};
-    dst.VolumetricFogVolumeCenterX = center.x;
-    dst.VolumetricFogVolumeCenterY = center.y;
-    dst.VolumetricFogVolumeCenterZ = center.z;
-    dst.VolumetricFogVolumeAxisXX = vol.AxisX[0];
-    dst.VolumetricFogVolumeAxisXY = vol.AxisX[1];
-    dst.VolumetricFogVolumeAxisXZ = vol.AxisX[2];
-    dst.VolumetricFogVolumeAxisYX = vol.AxisY[0];
-    dst.VolumetricFogVolumeAxisYY = vol.AxisY[1];
-    dst.VolumetricFogVolumeAxisYZ = vol.AxisY[2];
-    dst.VolumetricFogVolumeAxisZX = vol.AxisZ[0];
-    dst.VolumetricFogVolumeAxisZY = vol.AxisZ[1];
-    dst.VolumetricFogVolumeAxisZZ = vol.AxisZ[2];
-    dst.VolumetricFogVolumeHalfExtentX = vol.HalfExtents[0];
-    dst.VolumetricFogVolumeHalfExtentY = vol.HalfExtents[1];
-    dst.VolumetricFogVolumeHalfExtentZ = vol.HalfExtents[2];
-}
-
 // Blends only the volumetric-fog block (plus the shared glow block the volume
 // authored) of fogSettings over base.
 PostProcessSettings BlendOnlyVolumetricFog(const PostProcessSettings& base,
@@ -1404,7 +1366,6 @@ ResolvedVolumeStack ResolveVolumeStack(std::span<const PostProcessExtractedVolum
                                        std::optional<RenderLayerMask> cameraVolumeLayers)
 {
     ResolvedVolumeStack stack;
-    stack.FogVolumes.reserve(std::min<size_t>(volumes.size(), kMaxVolumetricFogLocalVolumes));
     DominantVolume dominant;
     DominantVolume dominantCubeLut;
     DominantVolume dominantBloomLensDirt;
@@ -1446,6 +1407,10 @@ ResolvedVolumeStack ResolveVolumeStack(std::span<const PostProcessExtractedVolum
         if (v.HasVolumetricFog && !v.IsGlobal && v.ValidSpatial && v.LocalFogVolume.enabled &&
             stack.FogVolumes.size() < kMaxVolumetricFogLocalVolumes)
         {
+            // The list moves to its frame owner. It is sized at its first local fog volume, so a stack with
+            // no local fog volume asks for no memory.
+            if (stack.FogVolumes.empty())
+                stack.FogVolumes.reserve(std::min<size_t>(volumes.size(), kMaxVolumetricFogLocalVolumes));
             stack.FogVolumes.push_back(v.LocalFogVolume);
         }
         if (v.HasVolumetricFog)
@@ -1482,27 +1447,11 @@ ResolvedVolumeStack ResolveVolumeStack(std::span<const PostProcessExtractedVolum
         resolved.BloomLensDirtAssetGuidWords[0] = 0;
         resolved.BloomLensDirtAssetGuidWords[1] = 0;
     }
+    // A local fog volume's bounds go on stack.FogVolumes; only the dominant volume's scope is a setting.
     if (dominantFog.Volume)
-        CopyFogVolumeBounds(resolved, *dominantFog.Volume);
+        resolved.VolumetricFogIsGlobal = dominantFog.Volume->IsGlobal ? 1 : 0;
     stack.ShadowVolume = dominantShadow.Volume;
     return stack;
-}
-
-// The volume's night tint for the tonemap: its strength, and its color's hue at luminance 1 (the color
-// is authored as a picker shows it; only its hue is used). A black color has no hue and tints nothing.
-void ExtractNightTint(const Components::PostProcessVolume& volume, PostProcessSettings& settings)
-{
-    const ColorLinear& color = volume.NightTintColor;
-    const float luminance = ColorUtils::LinearRec709Luminance(color);
-    if (luminance <= 0.0f)
-    {
-        settings.NightTintStrength = 0.0f;
-        return;
-    }
-    settings.NightTintStrength = volume.NightTintStrength;
-    settings.NightTintR = color.r / luminance;
-    settings.NightTintG = color.g / luminance;
-    settings.NightTintB = color.b / luminance;
 }
 } // namespace
 
@@ -1510,15 +1459,10 @@ void RenderExtractionSystem::ExtractPostProcessVolumes(ECS::World& world, uint64
 {
     m_Volumes.clear();
 
-    // Snapshot the effect registrations once per extraction (descriptor storage
-    // is process-lifetime stable; ForEach allocates, the volume loop must not).
-    std::vector<const GameEngine::Rendering::PostProcessEffectDescriptor*> effectHooks;
-    GameEngine::Rendering::PostProcessEffectRegistry::ForEach(
-        [&effectHooks](const GameEngine::Rendering::PostProcessEffectDescriptor& d)
-        {
-            if (d.Extract || d.NeutralizeSettings)
-                effectHooks.push_back(&d);
-        });
+    // The registry's descriptors in registration order, read in place: the span
+    // stays valid for the process lifetime, and reading it allocates nothing.
+    const std::span<const GameEngine::Rendering::PostProcessEffectDescriptor* const> effects =
+        GameEngine::Rendering::PostProcessEffectRegistry::AllDescriptors();
     const PostProcessExtractContext extractCtx = MakePostProcessExtractContext(world, rs);
 
     world.Query<
@@ -1540,7 +1484,6 @@ void RenderExtractionSystem::ExtractPostProcessVolumes(ECS::World& world, uint64
                   // per-view below, or to the world default for camera-less views. Volumes contribute
                   // only grading / tonemap / bloom / fog.
                   ev.Settings.Look           = static_cast<int32>(vol.Look);
-                  ExtractNightTint(vol, ev.Settings);
                   ev.ValidSpatial = true;
 
                   const GameEngine::Mathematics::Vector3 ax(xf.Basis[0]);
@@ -1573,7 +1516,7 @@ void RenderExtractionSystem::ExtractPostProcessVolumes(ECS::World& world, uint64
                   // are not authored-off); Extract folds the component when
                   // present + enabled. Hook order = registration order — the
                   // shared fog-glow merge depends on it.
-                  for (const auto* effectDesc : effectHooks)
+                  for (const auto* effectDesc : effects)
                   {
                       if (effectDesc->NeutralizeSettings)
                           effectDesc->NeutralizeSettings(ev.Settings);
@@ -1719,11 +1662,13 @@ bool RenderExtractionSystem::EvaluateFastPathPreconditions(ECS::World& world, ui
     m_ProbeSince.LastRunVersion = std::min({m_ProbeGateMeshRenderer.LastRunVersion,
                                             m_ProbeGateLocalBounds.LastRunVersion,
                                             m_ProbeGateLodGroup.LastRunVersion});
-    if (ProbeColumnChanged<Components::MeshRenderer>(world, m_ProbeGateMeshRenderer, probeVersion))
+    // Morph carriers are probed too: their MeshRenderer and LocalBounds edits change the submissions that the fast
+    // path replays. Idle morph frames take no grants, because the MorphTargetSystem writes are value-gated.
+    if (ColumnChangedSince<Components::MeshRenderer>(world, m_ProbeGateMeshRenderer, probeVersion))
         reasons |= kEscalationProbeMeshRenderer;
-    if (ProbeColumnChanged<Components::LocalBounds>(world, m_ProbeGateLocalBounds, probeVersion))
+    if (ColumnChangedSince<Components::LocalBounds>(world, m_ProbeGateLocalBounds, probeVersion))
         reasons |= kEscalationProbeLocalBounds;
-    if (ProbeColumnChanged<Components::LODGroup>(world, m_ProbeGateLodGroup, probeVersion))
+    if (ColumnChangedSince<Components::LODGroup>(world, m_ProbeGateLodGroup, probeVersion))
         reasons |= kEscalationProbeLodGroup;
 
     // E6 — mesh registry reload/unregister event since the last consume.
@@ -1737,19 +1682,23 @@ bool RenderExtractionSystem::EvaluateFastPathPreconditions(ECS::World& world, ui
     if (m_RenderServices && m_RenderServices->ConsumeHlodResidencyExtractionPending())
         reasons |= kEscalationHlodResidency;
 
-    // E7 — material dirtiness digest (D-MAT). Entry-computed; the value is
-    // stored as the new compare base only at full-lane end, so a mid-frame
-    // registration escalates the NEXT frame instead of being swallowed.
-    m_FrameMaterialDigest = ComputeMaterialDigest();
-    if (m_FrameMaterialDigest != m_LastMaterialDigest)
-        reasons |= kEscalationMaterialDigest;
+    // E7: a material that records may already draw changed what they read. Read at entry, stored at full-lane end, so
+    // a change in mid-frame escalates the next frame. An Unregister moves it, so no replay reads a freed Material*.
+    // A first registration does not: its waiting records are retried (E8) and its new records are changed (E4, E5).
+    m_FrameMaterialDrawnState = m_RenderServices->Materials().DrawnStateGeneration();
+    if (m_FrameMaterialDrawnState != m_LastMaterialDrawnState)
+        reasons |= kEscalationMaterialDrawnState;
 
-    // E8 — records the last full pass skipped as transiently unrenderable
+    // E8 — records the last full or delta pass skipped as transiently unrenderable
     // must be retried until they render. Load-bearing for correctness, not
     // just streaming latency: the sentinel->valid mesh re-register shape is
     // covered ONLY by this counter (correctness F2).
     if (m_LastPendingTransient != 0)
         reasons |= kEscalationPendingTransient;
+
+    // The row overrides changed: only a full prepare writes an override into a row and its caches.
+    if (m_FrameRowOverridesVersion != m_LastRowOverridesVersion)
+        reasons |= kEscalationRowOverrides;
 
     // E9 — ordered view-set fingerprint.
     m_FrameViewFingerprints = ComputeViewFingerprints(worldId);
@@ -1778,38 +1727,6 @@ bool RenderExtractionSystem::EvaluateFastPathPreconditions(ECS::World& world, ui
     return reasons == 0;
 }
 
-uint64 RenderExtractionSystem::ComputeMaterialDigest() const
-{
-    // E7 primary mechanism (D-MAT): ordered hash of the depth-class authority
-    // array + the SSBO index-mapping generation. Robust to future writers by
-    // construction — every register/re-register refreshes the array, every
-    // index assignment/free bumps the generation. ~10 KB/frame at the
-    // material cap, microsecond-class.
-    //
-    // Cached-submission Material* lifetime rides on this digest (D4 rider):
-    // Unregister always fires the PreUnregister callback -> MaterialSystem
-    // frees the index and bumps the generation -> this digest moves ->
-    // escalation precedes any replay dereference. The chain relies on the
-    // registry's documented single-threaded contract (MaterialRegistry.h);
-    // in-tree, Unregister has no production callers (tests only — verified at
-    // S2b). Accepted divergence: RecompileMaterialPipeline mutates pipeline
-    // validity outside all bump sites — benign for draws (WorldDrawBuilder
-    // drops invalid-pipeline submissions, so replay converges to the same
-    // draw set), but a full-vs-fast submission-membership divergence during
-    // failed-recompile windows; bump-on-recompile is the cheap upgrade if
-    // soak ever shows it mattering.
-    using GameEngine::Hashing::Fnv1a64;
-    using GameEngine::Hashing::Fnv1a64Value;
-    constexpr uint64 kFnvOffsetBasis = 14695981039346656037ull;
-    auto& materials = m_RenderServices->Materials();
-    uint64 digest = Fnv1a64Value(kFnvOffsetBasis, materials.MaterialSSBOGeneration());
-    const auto depthClasses = materials.MaterialDepthClassSpan();
-    digest = Fnv1a64Value(digest, static_cast<uint64>(depthClasses.size()));
-    if (!depthClasses.empty())
-        digest = Fnv1a64(depthClasses.data(), depthClasses.size(), digest);
-    return digest;
-}
-
 RenderExtractionSystem::ViewFingerprints
 RenderExtractionSystem::ComputeViewFingerprints(uint64 worldId) const
 {
@@ -1825,29 +1742,8 @@ RenderExtractionSystem::ComputeViewFingerprints(uint64 worldId) const
     // misreading the churn as an escalation storm. The persistent hash leaves
     // the OnDemand views out, so that churn is distinguishable from a change
     // to what the Always views draw (IsOnDemandViewChurnOnly).
-    using GameEngine::Hashing::Fnv1a64Value;
-    constexpr uint64 kFnvOffsetBasis = 14695981039346656037ull;
-    ViewFingerprints fingerprints{kFnvOffsetBasis, kFnvOffsetBasis};
-    uint32 matchingCount = 0;
-    uint32 persistentCount = 0;
-    for (const auto& view : m_RenderServices->Views().GetViews())
-    {
-        if (view.worldId != 0 && view.worldId != worldId)
-            continue;
-        fingerprints.All = Fnv1a64Value(fingerprints.All, view.id);
-        fingerprints.All = Fnv1a64Value(fingerprints.All, view.worldId);
-        fingerprints.All = Fnv1a64Value(fingerprints.All, view.ActiveRenderLayerMask().Bits);
-        ++matchingCount;
-        if (view.participation == Rendering::ViewParticipation::OnDemand)
-            continue;
-        fingerprints.Persistent = Fnv1a64Value(fingerprints.Persistent, view.id);
-        fingerprints.Persistent = Fnv1a64Value(fingerprints.Persistent, view.worldId);
-        fingerprints.Persistent = Fnv1a64Value(fingerprints.Persistent, view.ActiveRenderLayerMask().Bits);
-        ++persistentCount;
-    }
-    fingerprints.All = Fnv1a64Value(fingerprints.All, matchingCount);
-    fingerprints.Persistent = Fnv1a64Value(fingerprints.Persistent, persistentCount);
-    return fingerprints;
+    const auto& views = m_RenderServices->Views().GetViews();
+    return ViewFingerprints{HashWorldViews(views, worldId, false), HashWorldViews(views, worldId, true)};
 }
 
 bool RenderExtractionSystem::IsOnDemandViewChurnOnly(const ECS::World& world, uint32 reasons) const
@@ -1864,18 +1760,47 @@ bool RenderExtractionSystem::IsOnDemandViewChurnOnly(const ECS::World& world, ui
            world.GetComponentDirtyFeed().SnapshotSize() == 0 && m_AlwaysRefresh.empty();
 }
 
+namespace
+{
+// A row with the flags and bounds of a released instance: what its caster sphere reads.
+Rendering::GPUInstance ReleasedCasterRow(const Rendering::GPUScene::ReleasedInstance& released)
+{
+    Rendering::GPUInstance row{};
+    row.flags = released.Flags;
+    row.boundingCenter = released.BoundingCenter;
+    row.boundingRadius = released.BoundingRadius;
+    row.sectorPacked[0] = released.SectorPacked[0];
+    row.sectorPacked[1] = released.SectorPacked[1];
+    return row;
+}
+} // namespace
+
 void RenderExtractionSystem::TrackChangedCasterSphere(const Rendering::GPUInstance& previous,
                                                       const Rendering::GPUInstance& current)
 {
-    // bit 0 == castsShadows (ComputeInstanceFlags). Shadow-flag edits escalate to
-    // the full lane (E5), so previous/current agree on fast frames — a non-caster
-    // change cannot alter any light's rendered shadow depth and is not tracked
-    // (its bump attribution is simply absent, which reads as "no light affected").
-    if ((current.flags & 1u) == 0u)
+    // A change where neither row casts cannot alter any light's shadow depth and is not tracked.
+    // A caster that stops casting changes the shadow at its previous bounds.
+    if (((previous.flags | current.flags) & Rendering::kInstanceFlagCastsShadows) == 0u)
         return;
     if (m_ChangedCasterOverflow)
         return;
-    if (m_ChangedCasterSpheres.size() >= kMaxChangedCasterSpheres)
+    // Widened as the culling widens a deforming caster, so the sphere holds its swaying tips.
+    const std::span<const float> deformationMargins =
+        m_RenderServices->Materials().MaterialDeformationMarginSpanAsLastCulled();
+    const ShadowCasterClass casterClass = ChangedCasterClass(previous, current);
+    if (casterClass == ShadowCasterClass::Dynamic)
+    {
+        // Past the cap, dynamic changes read as unbounded to every consumer
+        // except a static layer, which still sees each static sphere.
+        if (m_DynamicChangedCasterCount >= kMaxChangedCasterSpheres)
+            m_DynamicCasterOverflow = true;
+        if (m_DynamicCasterOverflow)
+            return;
+        ++m_DynamicChangedCasterCount;
+        m_ChangedCasterSpheres.push_back(EnclosingCasterSphere(previous, current, 1.0f, deformationMargins));
+        return;
+    }
+    if (m_ChangedCasterSpheres.size() - m_DynamicChangedCasterCount >= kMaxChangedCasterSpheres)
     {
         // Once per overflow episode: without this line, the perf cliff at the
         // N+1th mover (every point light re-rendering every frame) is silent
@@ -1888,31 +1813,60 @@ void RenderExtractionSystem::TrackChangedCasterSphere(const Rendering::GPUInstan
                               kMaxChangedCasterSpheres);
         }
         m_ChangedCasterSpheres.clear();
+        m_DynamicChangedCasterCount = 0;
         m_ChangedCasterOverflow = true;
         return;
     }
-    // Sphere enclosing old ∪ new world bounds: midpoint + half-distance + the
-    // larger radius. Slightly conservative vs the exact enclosing sphere — over-
-    // inclusion costs at most an extra re-render, never leaves a stale shadow.
-    // Enclosing BOTH poses is what makes range-boundary crossings sound in both
-    // directions (a caster leaving a light's range still triggers the one final
-    // re-render that removes its shadow).
-    // The spheres are in world space: each center is composed against sector (0,0,0).
-    const Mathematics::Vector3Int worldSector{0, 0, 0};
-    const Vector3 previousCenter = SectorLocalPointRelativeTo(
-        previous.boundingCenter, previous.sectorPacked[0], previous.sectorPacked[1], worldSector);
-    const Vector3 currentCenter = SectorLocalPointRelativeTo(
-        current.boundingCenter, current.sectorPacked[0], current.sectorPacked[1], worldSector);
-    const float dx = currentCenter.x - previousCenter.x;
-    const float dy = currentCenter.y - previousCenter.y;
-    const float dz = currentCenter.z - previousCenter.z;
-    const float halfDist = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
-    ShadowCasterChangeSphere s{};
-    s.X = 0.5f * (previousCenter.x + currentCenter.x);
-    s.Y = 0.5f * (previousCenter.y + currentCenter.y);
-    s.Z = 0.5f * (previousCenter.z + currentCenter.z);
-    s.Radius = halfDist + std::max(previous.boundingRadius, current.boundingRadius);
-    m_ChangedCasterSpheres.push_back(s);
+    m_ChangedCasterSpheres.push_back(EnclosingCasterSphere(previous, current, 1.0f, deformationMargins));
+}
+
+void RenderExtractionSystem::TrackWrittenCaster(uint32 slot, bool recentlyChanged,
+                                                const Rendering::GPUInstance& previous,
+                                                const Rendering::GPUInstance& current,
+                                                RecentlyChangedCasters::RowWrite write)
+{
+    TrackChangedCasterSphere(previous, current);
+    m_RecentlyChangedCasters.TrackWrite(slot, recentlyChanged, previous, write);
+}
+
+void RenderExtractionSystem::TrackReleasedCasterSpheres(const GPUScene& scene, uint64 releaseCursor,
+                                                        uint64 worldId)
+{
+    const uint32 worldKey16 = Rendering::PackWorldKey16(worldId);
+    // The release log is shared by every world: another world's row is not this world's caster.
+    const bool retained = scene.ForEachReleasedInstanceSince(
+        releaseCursor,
+        [this, worldKey16](const GPUScene::ReleasedInstance& released)
+        {
+            if (Rendering::UnpackWorldKey16(released.Flags) != worldKey16)
+                return;
+            const GPUInstance row = ReleasedCasterRow(released);
+            TrackChangedCasterSphere(row, row);
+        });
+    if (!retained)
+    {
+        m_ChangedCasterSpheres.clear();
+        m_DynamicChangedCasterCount = 0;
+        m_ChangedCasterOverflow = true;
+    }
+}
+
+void RenderExtractionSystem::TrackPosedCasterSphere(const Rendering::GPUInstance& previous,
+                                                    const Rendering::GPUInstance& current)
+{
+    if ((current.flags & Rendering::kInstanceFlagCastsShadows) == 0u || m_PosedCasterOverflow)
+        return;
+    if (m_PosedCasterSpheres.size() >= kMaxChangedCasterSpheres)
+    {
+        m_PosedCasterSpheres.clear();
+        m_PosedCasterOverflow = true;
+        return;
+    }
+    // The engine keeps no animated bounds. A pose reaches at most the slack the
+    // frustum test grants a skinned mesh; a pose past it is already culled wrong.
+    m_PosedCasterSpheres.push_back(
+        EnclosingCasterSphere(previous, current, Rendering::kCullMarginConservative,
+                              m_RenderServices->Materials().MaterialDeformationMarginSpanAsLastCulled()));
 }
 
 uint32 RenderExtractionSystem::PatchDirtyInstances(ECS::World& world, GPUScene& scene)
@@ -1925,15 +1879,15 @@ uint32 RenderExtractionSystem::PatchDirtyInstances(ECS::World& world, GPUScene& 
     // scattered the producers' order is.
     world.GetComponentDirtyFeed().Snapshot(m_FeedScratch);
     m_ParallelState->feedOrder.OrderUnique(m_FeedScratch, world.GetEntityIndexBound());
-    if (!m_AlwaysRefreshSet.empty())
+    if (!m_AlwaysRefresh.empty())
         std::erase_if(m_FeedScratch, [&](ECS::EntityHandle e)
-                      { return m_AlwaysRefreshSet.contains(e.id); });
+                      { return IsAlwaysRefreshMember(e); });
     // The delta lane rebuilt these from their current pose earlier in this run.
     // A second pass would read the LastPrevDiffers latch it just set as a
     // stopped mover's settle and zero the motion vector it wrote.
     if (!m_DeltaPreparedIds.empty())
         std::erase_if(m_FeedScratch, [&](ECS::EntityHandle e)
-                      { return std::binary_search(m_DeltaPreparedIds.begin(), m_DeltaPreparedIds.end(), e.id); });
+                      { return std::binary_search(m_DeltaPreparedIds.begin(), m_DeltaPreparedIds.end(), e); });
     if (m_FeedScratch.empty())
         return 0;
 
@@ -1956,7 +1910,7 @@ uint32 RenderExtractionSystem::PatchDirtyInstances(ECS::World& world, GPUScene& 
         // Const read first: re-delivered duplicates and same-version entries
         // must stay grant-free (reads never stamp).
         const auto* mgRead = std::get<1>(reads[i]);
-        if (!mgRead || mgRead->instanceIndex == 0xFFFFFFFFu ||
+        if (!mgRead || mgRead->instanceIndex == GPUScene::kInvalidInstanceIndex ||
             mgRead->meshIndex == 0xFFFFFFFFu)
             continue; // no slot yet / tombstoned / released: creation,
                       // readiness and disable transitions are escalation
@@ -1997,10 +1951,15 @@ uint32 RenderExtractionSystem::PatchDirtyInstances(ECS::World& world, GPUScene& 
     moverRecords.resize(writeCount);
     ForkJoinRanges(js, writeCount, [&](std::size_t begin, std::size_t end)
                    { BuildPatchedInstances(reads, scene, writes, isMover, moverRecords, begin, end); });
-    for (std::size_t i = 0; i < writeCount && !m_ChangedCasterOverflow; ++i)
-        TrackChangedCasterSphere(scene.GetInstances()[writes[i].InstanceIndex], writes[i].Instance);
+    for (std::size_t i = 0; i < writeCount; ++i)
+    {
+        const bool recentlyChanged = RecentlyChangedCasters::MarkChanged(writes[i].Instance);
+        TrackWrittenCaster(writes[i].InstanceIndex, recentlyChanged, scene.GetInstances()[writes[i].InstanceIndex],
+                           writes[i].Instance, RecentlyChangedCasters::RowWrite::Update);
+    }
     scene.UpdateInstances(writes, [js](std::size_t count, FunctionRef<void(std::size_t, std::size_t)> body)
                           { ForkJoinRanges(js, count, body); });
+    SetMovedFarSpheres(scene, writes, m_FeedScratch, m_FrameRowOverrides);
 
     auto& movers = m_ParallelState->patchMovers;
     movers.clear();
@@ -2029,25 +1988,30 @@ void RenderExtractionSystem::RebuildAlwaysRefreshSubset(ECS::World& world)
     // the subset budget or pin an otherwise static scene onto the full lane.
     // Adding their rendering components escalates via E4 and rebuilds this set.
     // Disabled entities are excluded from re-prepare by the query engine.
+    for (const ECS::EntityHandle e : m_AlwaysRefresh)
+        m_AlwaysRefreshSlots[e.Index] = ECS::EntityHandle{};
     m_AlwaysRefresh.clear();
-    m_AlwaysRefreshSet.clear();
-    const auto collect = [&](ECS::EntityHandle e)
-    {
-        if (m_AlwaysRefreshSet.insert(e.id).second)
-            m_AlwaysRefresh.push_back(e);
-    };
-    world.Query<ECS::Read<Components::SkinnedMeshRenderer>>()
-        .With<Components::WorldTransform, Components::MeshRenderer, Components::MeshGPUData>()
-        .Each([&](ECS::EntityHandle e, const Components::SkinnedMeshRenderer&) { collect(e); });
-    world.Query<ECS::Read<Components::SkeletonRef>>()
-        .With<Components::WorldTransform, Components::MeshRenderer, Components::MeshGPUData>()
-        .Each([&](ECS::EntityHandle e, const Components::SkeletonRef&) { collect(e); });
-    world.Query<ECS::Read<Components::AnimatorRef>>()
-        .With<Components::WorldTransform, Components::MeshRenderer, Components::MeshGPUData>()
-        .Each([&](ECS::EntityHandle e, const Components::AnimatorRef&) { collect(e); });
-    world.Query<ECS::Read<Components::MorphTargetWeights>>()
-        .With<Components::WorldTransform, Components::MeshRenderer, Components::MeshGPUData>()
-        .Each([&](ECS::EntityHandle e, const Components::MorphTargetWeights&) { collect(e); });
+    ForEachRefreshedEachFrameComponent([this, &world]<typename C>() { AddAlwaysRefreshMembers<C>(world); });
+}
+
+template <typename C>
+void RenderExtractionSystem::AddAlwaysRefreshMembers(ECS::World& world)
+{
+    world.Query<ECS::Read<C>>()
+        .template With<Components::WorldTransform, Components::MeshRenderer, Components::MeshGPUData>()
+        .Each([this](ECS::EntityHandle e, const C&) { AddAlwaysRefreshMember(e); });
+}
+
+void RenderExtractionSystem::AddAlwaysRefreshMember(ECS::EntityHandle e)
+{
+    // The table grows to the highest member index by the vector's geometric rule,
+    // so a request comes only when a member index passes its capacity.
+    if (e.Index >= m_AlwaysRefreshSlots.size())
+        m_AlwaysRefreshSlots.resize(std::size_t{e.Index} + 1u);
+    if (m_AlwaysRefreshSlots[e.Index] == e)
+        return; // an earlier query of this rebuild added it
+    m_AlwaysRefreshSlots[e.Index] = e;
+    m_AlwaysRefresh.push_back(e);
 }
 
 uint32 RenderExtractionSystem::RefreshAlwaysRefreshSubset(ECS::World& world, GPUScene& scene,
@@ -2078,28 +2042,26 @@ uint32 RenderExtractionSystem::RefreshAlwaysRefreshSubset(ECS::World& world, GPU
         // The delta lane re-prepared this carrier from the same fresh reads
         // earlier in this run; a second pass would read the LastPrevDiffers
         // latch it set as a stopped mover's settle and zero its motion vector.
-        if (std::binary_search(m_DeltaPreparedIds.begin(), m_DeltaPreparedIds.end(), e.id))
+        if (std::binary_search(m_DeltaPreparedIds.begin(), m_DeltaPreparedIds.end(), e))
             continue;
         const auto& [wt, mgRead, mr, giEmitterTag, lb, smr, skelRef, anim, lodGroup, rendererOff, skinnedOff,
                      hidden, hiddenInHierarchy] = reads[i];
-        if (!wt || !mgRead || mgRead->instanceIndex == 0xFFFFFFFFu)
+        if (!wt || !mgRead || mgRead->instanceIndex == GPUScene::kInvalidInstanceIndex)
             continue; // never extracted / released: creation is the full lane's job (E4)
         // Tag component: presence is the signal (Components::GIEmitter).
         const bool giEmitter = giEmitterTag != nullptr;
         if (!mr || rendererOff)
         {
-            // Disable transitions escalate (tag adds and component removals
-            // are structural, E4), so CLEANUP tombstones on the escalated
-            // frame and this branch's steady state is the already-tombstoned
-            // skip below. The
-            // tombstone mirror is kept as the CLEANUP-equivalent guard: it
-            // is what stops the re-prepare from repainting a slot whose
-            // entity is not renderable if a probe regression ever lets a
-            // disable through (the T15 tripwire's failure mode).
+            // A renderer disable or removal is structural (E4): the full lane tombstones the row, so here it is a
+            // tombstone already. A disable that gets past the escalation is tombstoned here as the full lane does it,
+            // and the tombstone counts as a row write, so the frame posts the caster change.
             if (mgRead->meshIndex != 0xFFFFFFFFu)
             {
                 if (auto* meshGpu = world.GetComponentForWrite<Components::MeshGPUData>(e))
-                    ClearMeshGpuInstance(scene, *meshGpu);
+                {
+                    TombstoneInstance(scene, *meshGpu);
+                    ++refreshed;
+                }
             }
             continue;
         }
@@ -2112,16 +2074,16 @@ uint32 RenderExtractionSystem::RefreshAlwaysRefreshSubset(ECS::World& world, GPU
             continue; // registry transitions fire the E6 reload/unregister event
         const Material* material = nullptr;
         {
-            const GameEngine::GUID matGuid = mr->materialAssetGuid.ToGuid();
+            const GameEngine::GUID matGuid = DrawnMaterialGuid(*mr, meshEntry);
             if (!matGuid.IsNull())
                 material = matReg.Find(matGuid);
         }
         if (!material || !material->GetGraphicsPipelineId().IsValid())
-            continue; // register/recompile transitions move the E7 digest
+            continue; // a freed material moves E7; a record that waits for one is on the retry list (E8)
         const uint32 mshIdx = meshEntry->gpuMeshIndex;
         const uint32 matIdx = material->GetGpuSceneMaterialIndex();
         if (mshIdx == 0xFFFFFFFFu || matIdx == 0xFFFFFFFFu)
-            continue; // sentinel: the E6 event / E7 digest cover the transition
+            continue; // sentinel: the E6 event and the retry list (E8) cover the transition
 
         const bool hasBounds = lb != nullptr;
         const uint32 skeletonId =
@@ -2134,7 +2096,8 @@ uint32 RenderExtractionSystem::RefreshAlwaysRefreshSubset(ECS::World& world, GPU
             ComputeInstanceFlags(mr->shadowCasting, !hasBounds || lb->CastShadows, mr->receiveShadows,
                                  m_RenderServices->Materials().GetMaterialDepthClass(matIdx),
                                  IsOrderDependentBlendMaterial(*material), giEmitter,
-                                 hidden != nullptr || hiddenInHierarchy != nullptr, worldId);
+                                 hidden != nullptr || hiddenInHierarchy != nullptr,
+                                 IsShadowDynamic(skeletonId, *material), worldId);
 
         const SkinPaletteOffsets paletteOffsets =
             ResolveSkinPaletteOffsets(skeletonId, hasActiveAnimation, runtimeId);
@@ -2170,8 +2133,12 @@ uint32 RenderExtractionSystem::RefreshAlwaysRefreshSubset(ECS::World& world, GPU
             // here would stamp the chunk and defeat the change-gate this loop
             // exists to satisfy.
             if (paletteOffsets.Active())
+            {
                 m_RenderServices->AddFrameMover(mgRead->instanceIndex, meshHandle,
                                                 paletteOffsets.Current, paletteOffsets.Previous);
+                const GPUInstance& instance = scene.GetInstances()[mgRead->instanceIndex];
+                TrackPosedCasterSphere(instance, instance);
+            }
             continue;
         }
 
@@ -2183,7 +2150,7 @@ uint32 RenderExtractionSystem::RefreshAlwaysRefreshSubset(ECS::World& world, GPU
         const GPUInstance& previousInstance = scene.GetInstances()[meshGpu->instanceIndex];
         Mathematics::Vector3Int sector;
         const Mathematics::Matrix4x4 localMatrix = GameEngine::Engine::Renderer::SectorLocalMatrix(*wt, sector);
-        const Mathematics::Matrix4x4 prevMatrix = PreviousMatrixInSector(previousInstance.transform, *meshGpu, sector);
+        const Mathematics::Matrix4x4 prevMatrix = LastFrameMatrix(previousInstance.transform, *meshGpu, sector);
         BuildGpuInstancePayload(payload, localMatrix, prevMatrix, hasBounds, boundsCenter,
                                 boundsRadius, mshIdx, matIdx, flags, lodBias,
                                 skinPaletteOffset, runtimeId, sector.x, sector.y, sector.z, mr->RenderLayers);
@@ -2191,7 +2158,11 @@ uint32 RenderExtractionSystem::RefreshAlwaysRefreshSubset(ECS::World& world, GPU
         // Before UpdateInstance overwrites the mirror `previousInstance` aliases.
         // A refreshed caster counts as changed whatever field moved — a palette
         // re-offset implies a new skinned pose, i.e. a new shadow silhouette.
-        TrackChangedCasterSphere(previousInstance, payload);
+        const bool recentlyChanged = RecentlyChangedCasters::MarkChanged(payload);
+        TrackWrittenCaster(meshGpu->instanceIndex, recentlyChanged, previousInstance, payload,
+                           RecentlyChangedCasters::RowWrite::Update);
+        if (paletteOffsets.Active() || previousInstance.skinPaletteOffset != 0u)
+            TrackPosedCasterSphere(previousInstance, payload);
         // Patch only — the fast path never allocates or frees GPUScene slots
         // (D4): tombstoned slots keep their instanceIndex, so a re-enable
         // repaints in place; brand-new entities arrive via the full lane.
@@ -2218,7 +2189,7 @@ void RenderExtractionSystem::ReleaseUngatheredInstances(ECS::World& world, GPUSc
 {
     // A row the gather skips keeps its GPU slot; this pass is what releases it
     // (MeshRenderer gone) or tombstones it in place (entity or renderer
-    // disabled). Removing rows from the free-list leaves holes below
+    // disabled). Removing rows into the free set leaves holes below
     // GetInstanceCount(), so the slot-scanning culling / draw-command passes
     // must see an explicit tombstone.
     world.Query<
@@ -2237,37 +2208,72 @@ void RenderExtractionSystem::ReleaseUngatheredInstances(ECS::World& world, GPUSc
                       GameEngine::Components::MeshRenderer>* rendererOff)
               {
                   if (!mr)
+                  {
                       ReleaseMeshGpuInstance(scene, meshGpu);
+                  }
                   else if (disabled || inactive || rendererOff)
-                      ClearMeshGpuInstance(scene, meshGpu); });
+                  {
+                      TombstoneInstance(scene, meshGpu);
+                  } });
+}
+
+void RenderExtractionSystem::TombstoneInstance(GPUScene& scene, Components::MeshGPUData& meshGpu)
+{
+    if (meshGpu.instanceIndex < scene.GetInstances().size())
+    {
+        const GPUInstance& last = scene.GetInstances()[meshGpu.instanceIndex];
+        TrackChangedCasterSphere(last, last);
+    }
+    ClearMeshGpuInstance(scene, meshGpu);
 }
 
 bool RenderExtractionSystem::IsStructuralDeltaEligible(uint32 reasons) const
 {
     constexpr uint32 kCoverable = kEscalationStructuralChange | kEscalationProbeMeshRenderer |
-                                  kEscalationProbeLocalBounds | kEscalationProbeLodGroup;
-    // Slotless or HLOD-skipped renderables are tracked by no slot, so the
-    // count check could not see them leave: such a world keeps the full lane.
+                                  kEscalationProbeLocalBounds | kEscalationProbeLodGroup |
+                                  kEscalationPendingTransient;
+    // E8 is covered only when every pending record is on the retry list: an
+    // unresolved pose is pending but is no record. Unlisted slotless and
+    // HLOD-skipped renderables are tracked by no slot, so the count check
+    // could not see them leave: such a world keeps the full lane.
     return m_FeedFastPath && m_KeyedStatePrimed && reasons != 0 && (reasons & ~kCoverable) == 0 &&
-           m_TrackedSlotless == 0 && m_TrackedHlodSkipped == 0;
+           m_PendingRetry.size() == m_LastPendingTransient && m_UnlistedSlotless == 0 && m_TrackedHlodSkipped == 0;
 }
 
-bool RenderExtractionSystem::GatherStructuralDeltaRecords(ECS::World& world,
-                                                          std::vector<WorldRenderableRecord>& out) const
+bool RenderExtractionSystem::GatherStructuralDeltaRecords(ECS::World& world, std::vector<WorldRenderableRecord>& out)
 {
     out.clear();
+    m_RetriedIds.clear();
     uint32 hlodSkipped = 0;
     uint32 pendingUnresolved = 0;
     auto changed = RenderableQuery(world);
     changed.Changed<Components::MeshRenderer, Components::LocalBounds, Components::LODGroup>(m_ProbeSince);
     AppendRenderableRecords(changed, out, hlodSkipped, pendingUnresolved);
+    // The records the last pass left pending are prepared again, each once. The sorted changed handles go in
+    // m_DeltaPreparedIds, which RunStructuralDelta fills with every delta record before a lane reads it.
+    if (!m_PendingRetry.empty())
+    {
+        m_DeltaPreparedIds.clear();
+        for (const WorldRenderableRecord& rec : out)
+            m_DeltaPreparedIds.push_back(rec.entity);
+        std::sort(m_DeltaPreparedIds.begin(), m_DeltaPreparedIds.end());
+        for (const ECS::EntityHandle e : m_PendingRetry)
+        {
+            if (std::binary_search(m_DeltaPreparedIds.begin(), m_DeltaPreparedIds.end(), e))
+                continue;
+            const std::size_t before = out.size();
+            AppendEntityRenderableRecord(world, e, out, hlodSkipped, pendingUnresolved);
+            if (out.size() != before)
+                m_RetriedIds.push_back(e);
+        }
+    }
     // An unresolved pose waits for the full lane's pending count (E8).
     if (hlodSkipped != 0 || pendingUnresolved != 0)
         return false;
     // A carrier joins a subset only the full lane builds.
     for (const WorldRenderableRecord& rec : out)
     {
-        if (!rec.meshGpu || (rec.alwaysRefreshCarrier && !m_AlwaysRefreshSet.contains(rec.entity.id)))
+        if (!rec.meshGpu || (rec.alwaysRefreshCarrier && !IsAlwaysRefreshMember(rec.entity)))
             return false;
     }
     bool newMorphCarrier = false;
@@ -2275,7 +2281,7 @@ bool RenderExtractionSystem::GatherStructuralDeltaRecords(ECS::World& world,
     morphs.With<Components::WorldTransform, Components::MeshRenderer>();
     morphs.Changed<Components::MorphTargetWeights>(m_ProbeSince);
     morphs.Each([&](ECS::EntityHandle e, const Components::MorphTargetWeights&)
-                { newMorphCarrier = newMorphCarrier || !m_AlwaysRefreshSet.contains(e.id); });
+                { newMorphCarrier = newMorphCarrier || !IsAlwaysRefreshMember(e); });
     return !newMorphCarrier;
 }
 
@@ -2288,21 +2294,34 @@ void RenderExtractionSystem::RebuildKeyedRenderableState(const GPUScene& scene, 
     m_SlotDigest.assign(slots, 0u);
     m_SlotTracked.assign(slots, 0u);
     m_TrackedSlots = 0;
-    m_TrackedSlotless = 0;
-    for (const WorldRenderableRecord& rec : m_Records)
+    m_UnlistedSlotless = 0;
+    m_PendingRetry.clear();
+    m_PendingSlotlessDigest = 0;
+    const auto& prepared = m_ParallelState->prepared;
+    assert(prepared.size() >= m_Records.size() && "the full lane's records were not prepared");
+    for (std::size_t i = 0; i < m_Records.size(); ++i)
     {
-        const uint32 slot = rec.meshGpu ? rec.meshGpu->instanceIndex : 0xFFFFFFFFu;
+        const WorldRenderableRecord& rec = m_Records[i];
+        const bool pending = prepared[i].pending;
+        if (pending)
+            m_PendingRetry.push_back(rec.entity);
+        const uint32 slot = rec.meshGpu ? rec.meshGpu->instanceIndex : GPUScene::kInvalidInstanceIndex;
         if (slot < slots)
         {
             m_SlotTracked[slot] = 1u;
-            m_SlotDigest[slot] = RecordDigestTerm(rec);
+            m_SlotDigest[slot] = prepared[i].digestTerm;
             ++m_TrackedSlots;
+        }
+        else if (pending)
+        {
+            m_PendingSlotlessDigest += prepared[i].digestTerm;
         }
         else
         {
-            ++m_TrackedSlotless;
+            ++m_UnlistedSlotless;
         }
     }
+    std::sort(m_PendingRetry.begin(), m_PendingRetry.end());
     m_TrackedHlodSkipped = hlodSkipped;
     m_ReleaseCursor = scene.GetReleasedSlotCount();
     m_KeyedStatePrimed = true;
@@ -2340,6 +2359,9 @@ RenderExtractionSystem::StructuralDeltaResult RenderExtractionSystem::RunStructu
     // The re-prepared renderables drop what they held; the prepare restates it.
     for (const WorldRenderableRecord& rec : m_DeltaRecords)
         untrack(rec.meshGpu->instanceIndex);
+    // The listed slotless records leave the digest too; the live ones are delta
+    // records and restate their terms below.
+    m_CachedMeshDigest -= m_PendingSlotlessDigest;
 
     // Every enabled renderable stays accounted for: tracked by a slot, or one
     // of this pass's records (each ends tracked or slotless). A renderable that
@@ -2355,21 +2377,28 @@ RenderExtractionSystem::StructuralDeltaResult RenderExtractionSystem::RunStructu
 
     m_DeltaPreparedIds.clear();
     for (const WorldRenderableRecord& rec : m_DeltaRecords)
-        m_DeltaPreparedIds.push_back(rec.entity.id);
+        m_DeltaPreparedIds.push_back(rec.entity);
     std::sort(m_DeltaPreparedIds.begin(), m_DeltaPreparedIds.end());
+    // The gather read the retried records' MeshGPUData without a write grant.
+    world.StampComponentWriteBatch(m_RetriedIds.data(), m_RetriedIds.size(),
+                                   ECS::GetComponentTypeId<Components::MeshGPUData>());
 
     m_LaneSubmissions.clear();
     uint64 laneDigest = 0;
+    uint32 digestTermsHashed = 0;
     uint32 rebuildCount = 0, skippedCount = 0;
     uint32 skipNoMeshHandle = 0, skipNoMeshEntry = 0, skipNoMatGuid = 0, skipNoMatFound = 0, skipNoPipeline = 0;
-    uint32 pendingMaterialLoad = 0, pendingSentinelIndex = 0;
+    uint32 pendingMaterialLoad = 0, pendingSentinelIndex = 0, refusedRows = 0;
     if (!m_DeltaRecords.empty())
     {
         ProcessRecordsParallel(world, scene, rs, worldId, matchingViews, meshReg, matReg, extractDiag,
-                               m_DeltaRecords, m_LaneSubmissions, *m_ParallelState, laneDigest, rebuildCount,
-                               skippedCount, skipNoMeshHandle, skipNoMeshEntry, skipNoMatGuid, skipNoMatFound,
-                               skipNoPipeline, pendingMaterialLoad, pendingSentinelIndex, result.PrepareMs,
-                               result.ApplyMs, m_AllowPrevSettle);
+                               m_DeltaRecords, m_LaneSubmissions, *m_ParallelState, laneDigest, digestTermsHashed,
+                               rebuildCount, skippedCount, skipNoMeshHandle, skipNoMeshEntry, skipNoMatGuid,
+                               skipNoMatFound, skipNoPipeline, pendingMaterialLoad, pendingSentinelIndex, refusedRows,
+                               result.PrepareMs, result.ApplyMs, m_AllowPrevSettle, m_FrameRowOverrides,
+                               [this](uint32 slot, bool recentlyChanged, const GPUInstance& previous,
+                                      const GPUInstance& current, RecentlyChangedCasters::RowWrite write)
+                               { TrackWrittenCaster(slot, recentlyChanged, previous, current, write); });
     }
 
     // A slot handed to a new tenant may still hold a previous tenant's records
@@ -2379,11 +2408,21 @@ RenderExtractionSystem::StructuralDeltaResult RenderExtractionSystem::RunStructu
         m_SlotTracked.resize(scene.GetInstances().size(), 0u);
         m_SlotDigest.resize(scene.GetInstances().size(), 0u);
     }
-    uint32 slotless = 0;
-    for (const WorldRenderableRecord& rec : m_DeltaRecords)
+    // Every record the last pass left pending is a delta record of this one, so
+    // the retry list and the slotless terms are rebuilt from this pass alone.
+    [[maybe_unused]] uint32 slotless = 0;
+    m_UnlistedSlotless = 0;
+    m_PendingRetry.clear();
+    m_PendingSlotlessDigest = 0;
+    for (std::size_t i = 0; i < m_DeltaRecords.size(); ++i)
     {
+        const WorldRenderableRecord& rec = m_DeltaRecords[i];
+        const auto& prepared = m_ParallelState->prepared[i];
+        const bool pending = prepared.pending;
+        if (pending)
+            m_PendingRetry.push_back(rec.entity);
         const uint32 slot = rec.meshGpu->instanceIndex;
-        const uint64 term = RecordDigestTerm(rec);
+        const uint64 term = prepared.digestTerm;
         m_CachedMeshDigest += term;
         if (slot < m_SlotTracked.size())
         {
@@ -2395,8 +2434,13 @@ RenderExtractionSystem::StructuralDeltaResult RenderExtractionSystem::RunStructu
         else
         {
             ++slotless;
+            if (pending)
+                m_PendingSlotlessDigest += term;
+            else
+                ++m_UnlistedSlotless;
         }
     }
+    std::sort(m_PendingRetry.begin(), m_PendingRetry.end());
     // One order-keeping pass over the retained records for every slot this
     // frame freed or re-prepared, then this frame's records after them.
     m_Submissions.Erase(m_EraseSlots);
@@ -2407,17 +2451,19 @@ RenderExtractionSystem::StructuralDeltaResult RenderExtractionSystem::RunStructu
     result.Prepared = static_cast<uint32>(m_DeltaRecords.size());
     result.Rebuilt = rebuildCount;
     result.Skipped = skippedCount;
+    result.DigestTermsHashed = digestTermsHashed;
     assert(renderables == static_cast<std::size_t>(m_TrackedSlots) + slotless &&
            "a delta record ended neither tracked nor slotless");
 
-    m_TrackedSlotless = slotless;
-    // Slotless records this pass left pending pin the next frame to the full
-    // lane (E8), exactly as a full pass would.
+    // The records this pass left pending are the next pass's retries (E8).
     m_LastPendingMeshEntry = skipNoMeshEntry;
     m_LastPendingMaterialLoad = pendingMaterialLoad;
     m_LastPendingPipeline = skipNoPipeline;
     m_LastPendingSentinelIndex = pendingSentinelIndex;
     m_LastPendingTransient = skipNoMeshEntry + pendingMaterialLoad + skipNoPipeline + pendingSentinelIndex;
+    // The delta lane runs only when every slotless renderer was pending, and a refused one is not, so its count is
+    // every refused renderer.
+    m_LastRefusedRows = refusedRows;
     m_FullPassStructuralVersion = m_FrameStructuralVersion;
     result.Applied = true;
     return result;
@@ -2462,6 +2508,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     double submitMs = 0.0;
     uint32_t rebuildCount = 0;
     uint32_t skippedCount = 0;
+    uint32_t digestTermsHashed = 0;
     uint32_t recordCountOut = 0;
     uint32_t submissionCountOut = 0;
     uint32_t oceanCountOut = 0;
@@ -2487,6 +2534,10 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     // every fast-path cache at its end.
     uint32_t escalationReasons = 0;
     bool fastFrame = false;
+    // Set when this frame's fast lane walked the always-refresh subset.
+    bool posedCastersWalked = false;
+    // Releases that this frame's structural lane makes or finds have log numbers from here on.
+    const uint64 releaseCursor = m_ReleaseCursor;
     m_DeltaPreparedIds.clear();
     uint32_t feedPatchedCount = 0;
     uint32_t subsetRefreshedCount = 0;
@@ -2498,6 +2549,15 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         m_OverflowLogLatched = false;
     m_ChangedCasterSpheres.clear();
     m_ChangedCasterOverflow = false;
+    m_DynamicChangedCasterCount = 0;
+    m_DynamicCasterOverflow = false;
+    m_PosedCasterSpheres.clear();
+    m_PosedCasterOverflow = false;
+    m_RecentlyChangedCasters.NextRun();
+    // The overrides of this tick, written before extraction.
+    const InstanceRowOverridesState* overridesState = world.GetSingleton<InstanceRowOverridesState>();
+    m_FrameRowOverrides = overridesState ? overridesState->Overrides : nullptr;
+    m_FrameRowOverridesVersion = m_FrameRowOverrides ? m_FrameRowOverrides->GetVersion() : 0u;
     if (m_FeedFastPath)
         fastFrame = EvaluateFastPathPreconditions(world, worldId, escalationReasons);
     else
@@ -2533,7 +2593,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                       const GameEngine::Components::Light& light)
                   {
                       GameEngine::Engine::Renderer::ExtractedLight out{};
-                      out.SortId = e.id; // stable tie-break for the contribution sort
+                      out.SortId = e.Bits(); // stable tie-break for the contribution sort
                       out.type = light.Type;
                       // Resolve photometric controls (color temperature + physical-intensity unit)
                       // into the plain GPU color/intensity — the same resolve ocean/terrain use, so
@@ -2597,7 +2657,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             matchingViews.reserve(views.size());
             for (const auto& view : views)
             {
-                if (view.worldId != 0 && view.worldId != worldId)
+                if (!ViewDrawsWorld(view, worldId))
                     continue;
                 matchingViews.push_back(&view);
                 // Every participating view is extracted this frame, one on no layer included: its
@@ -2635,8 +2695,8 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             // renderable still registers as a change. Visibility toggles count
             // as membership by design (a hidden object should leave probe
             // captures); transforms and transient particles are excluded.
-            constexpr uint64 kFnvOffsetBasis = 14695981039346656037ull;
-            uint64 contentDigest = kFnvOffsetBasis;
+            using GameEngine::Hashing::kFnv1a64OffsetBasis;
+            uint64 contentDigest = kFnv1a64OffsetBasis;
 
             if (deltaFrame)
             {
@@ -2648,6 +2708,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     applyMs = delta.ApplyMs;
                     rebuildCount = delta.Rebuilt;
                     skippedCount = delta.Skipped;
+                    digestTermsHashed = delta.DigestTermsHashed;
                 }
                 else
                 {
@@ -2674,6 +2735,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 feedPatchedCount = PatchDirtyInstances(world, *scene);
                 subsetRefreshedCount =
                     RefreshAlwaysRefreshSubset(world, *scene, meshReg, matReg, worldId);
+                posedCastersWalked = fastFrame;
                 processMs = elapsedMs(processStart, ExtractionClock::now());
 
                 // Counters describe the last full pass on fast frames (D8).
@@ -2688,7 +2750,8 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 // inputs changed only where a lane re-prepared them: none on a
                 // fast frame (E4/E5/E7/E9 guard them), and on a delta frame
                 // the delta lane re-prepared every renderable in a changed
-                // chunk and dropped the records of the slots GPUScene freed.
+                // chunk and every pending one, and dropped the records of the
+                // slots GPUScene freed.
                 // Order: the last full lane's record order, edited by delta
                 // frames (see KeyedWorldSubmissions). The zero-matching-views transition escalates via E9 and the
                 // full lane rebuilds the cache (empty), so the replay can't
@@ -2727,10 +2790,10 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                   const GameEngine::Components::WorldTransform& wt,
                                   const GameEngine::Components::MeshGPUData& mg)
                               {
-                                  if (mg.instanceIndex == 0xFFFFFFFFu ||
+                                  if (mg.instanceIndex == GPUScene::kInvalidInstanceIndex ||
                                       mg.meshIndex == 0xFFFFFFFFu)
                                       return; // pending / tombstoned: not patched
-                                  if (m_AlwaysRefreshSet.contains(e.id))
+                                  if (IsAlwaysRefreshMember(e))
                                       return; // refreshed through the subset lane
                                   if (mg.LastTransformVersion != wt.Version)
                                       ++staleCount;
@@ -2785,6 +2848,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             uint32_t skipNoPipeline = 0;
             // Fusion E8 pending-transient shapes (unconditional).
             uint32_t pendingMaterialLoad = 0, pendingSentinelIndex = 0;
+            uint32_t refusedRows = 0;
 
             const auto processStart = ExtractionClock::now();
             if (!records.empty())
@@ -2795,11 +2859,14 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 ProcessRecordsParallel(
                     world, *scene, *rs, worldId, matchingViews, meshReg, matReg,
                     extractDiag, records, submissions, *m_ParallelState,
-                    contentDigest, rebuildCount, skippedCount,
+                    contentDigest, digestTermsHashed, rebuildCount, skippedCount,
                     skipNoMeshHandle, skipNoMeshEntry, skipNoMatGuid,
                     skipNoMatFound, skipNoPipeline,
-                    pendingMaterialLoad, pendingSentinelIndex, prepareMs, applyMs,
-                    m_AllowPrevSettle);
+                    pendingMaterialLoad, pendingSentinelIndex, refusedRows, prepareMs, applyMs,
+                    m_AllowPrevSettle, m_FrameRowOverrides,
+                    [this](uint32 slot, bool recentlyChanged, const GPUInstance& previous, const GPUInstance& current,
+                           RecentlyChangedCasters::RowWrite write)
+                    { TrackWrittenCaster(slot, recentlyChanged, previous, current, write); });
                 processMs = elapsedMs(processStart, ExtractionClock::now());
                 submissionCountOut = static_cast<uint32_t>(submissions.size());
                 if (!submissions.empty())
@@ -2844,6 +2911,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 }
             }
 
+            m_LastRefusedRows = refusedRows;
             RebuildKeyedRenderableState(*scene, hlodSkipped);
 
             // Fast-path cache re-prime. The full lane is the sole repair
@@ -2863,7 +2931,8 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 m_LastPendingTransient = skipNoMeshEntry + pendingMaterialLoad +
                                          skipNoPipeline + pendingSentinelIndex +
                                          pendingUnresolvedTransform;
-                m_LastMaterialDigest = m_FrameMaterialDigest;
+                m_LastMaterialDrawnState = m_FrameMaterialDrawnState;
+                m_LastRowOverridesVersion = m_FrameRowOverridesVersion;
                 m_LastViewFingerprint = m_FrameViewFingerprints.All;
                 m_LastPersistentViewFingerprint = m_FrameViewFingerprints.Persistent;
                 // E4 compare value: the version this frame entered with. The
@@ -2886,7 +2955,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 // Arbitrary stable tag for "an ocean renderer".
                 constexpr uint64 kOceanContentTag = 0x0CEA0CEAull;
                 const uint64 oceanTerm =
-                    GameEngine::Hashing::Fnv1a64Value(kFnvOffsetBasis, kOceanContentTag);
+                    GameEngine::Hashing::Fnv1a64Value(kFnv1a64OffsetBasis, kOceanContentTag);
                 world.Query<GameEngine::ECS::Read<GameEngine::Components::OceanRenderer>>()
                     .Each([&](const GameEngine::Components::OceanRenderer&)
                           {
@@ -2909,45 +2978,42 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         }
     }
 
-    // L1a point-shadow caching: bump the world's shadow-caster content version
-    // whenever this frame was NOT a pure idle fast frame, except a full lane run
-    // only for OnDemand view churn. This reuses the lane decision as the
-    // authoritative "did the renderable scene change?" verdict:
-    //   - !fastFrame        : the full lane ran (structural / Changed<MeshRenderer,
-    //                         LocalBounds, LODGroup> / mesh-reload / HLOD residency /
-    //                         material digest / feed disabled-or-overflowed). Any of
-    //                         these can alter a caster's rendered depth. An
-    //                         OnDemand view's activation or expiry alone changes no
-    //                         record a persistent view draws (IsOnDemandViewChurnOnly).
-    //   - feedPatchedCount  : >=1 moved renderable was patched on the fast path.
-    //   - subsetRefreshed   : an always-refresh carrier (skinned / animated) was
-    //                         re-prepared — its shadow silhouette changes each frame.
-    // Vertex-modifier content is NOT a term here: it deforms from the shared
-    // animation clock with no instance record changing, and it reaches the
-    // frame through producers this lane never sees, so RenderServices derives
-    // it from every view's batch keys instead
-    // (RaiseAnimatedVertexModifierContentSignals).
-    // A pure idle fast frame (fastFrame, 0 patched, 0 subset) leaves the version
-    // fixed, so EnsurePointShadowAssignment keeps every point light cached.
-    // Camera motion is an idle fast frame here (E9 view fingerprint carries no
-    // matrices), which is why a static-scene flythrough retains shadows.
+    // After every lane: a caster written this frame is not still. A join posts its own static change, so
+    // the frame it lands on draws the static layers it touches again: no frame draws a caster in neither class.
+    const uint32 joinedCasters = m_RecentlyChangedCasters.JoinStillCasters(
+        scene->GetInstances(), Rendering::PackWorldKey16(worldId),
+        [scene, this](uint32 slot, const GPUInstance& row, const GPUInstance& still)
+        {
+            TrackChangedCasterSphere(row, still);
+            scene->UpdateInstance(slot, still);
+        });
+    // The casters changed when the full lane ran (not only for OnDemand view churn), the fast lane patched a
+    // moved row or refreshed or tombstoned a skinned or animated carrier, or a still caster joined the static class.
+    // Camera motion is none of these; RaiseAnimatedVertexModifierContentSignals posts vertex-modifier content.
     const bool contentChanged = (!fastFrame && !onDemandViewChurnOnly) ||
-                                feedPatchedCount > 0 || subsetRefreshedCount > 0;
-    if (contentChanged)
+                                feedPatchedCount > 0 || subsetRefreshedCount > 0 || joinedCasters > 0;
+    // The fast lane walked every carrier drawn with an animated palette, so its
+    // posed spheres name the casters behind this frame's skin pose change.
+    if (posedCastersWalked && !m_PosedCasterOverflow && IsShadowProximityKeyingEnabled())
+        rs->AttributeSkinPoseChange(worldId, m_PosedCasterSpheres);
+    if (contentChanged && !fastFrame)
+        TrackReleasedCasterSpheres(*scene, releaseCursor, worldId);
+    // Causes whose shadow change no row write names: a mesh reload, a material's content, the view set.
+    constexpr uint32 kCausesNoRowNames = kEscalationMeshReload | kEscalationMaterialDrawnState | kEscalationViewSet;
+    // A changed frame posts a caster change, except a full-lane frame that names no caster. The change names
+    // the caster rows that every lane wrote or released, so far lights keep their maps. An unnamed cause or an
+    // overflow affects every light.
+    const bool unattributed = m_ChangedCasterOverflow || !IsShadowProximityKeyingEnabled() ||
+                              (!fastFrame && (escalationReasons & kCausesNoRowNames) != 0u);
+    if (contentChanged && (fastFrame || unattributed || !m_ChangedCasterSpheres.empty() || m_DynamicCasterOverflow))
     {
-        // L1b attribution: on a pure fast frame the ONLY instance-record changes
-        // are the feed patches + subset refreshes above, whose caster spheres were
-        // tracked — so the bump can name exactly which casters moved and far point
-        // lights keep their cached maps. A full-lane frame (anything structural)
-        // or sphere-list overflow cannot attribute and affects every light. The
-        // bump TIMING is identical in both cases (unchanged from L1a).
-        const bool unattributed = !fastFrame || m_ChangedCasterOverflow ||
-                                  !IsShadowProximityKeyingEnabled();
         rs->NotifyShadowCasterContentChanged(
             worldId,
             unattributed ? std::span<const ShadowCasterChangeSphere>{}
                          : std::span<const ShadowCasterChangeSphere>(m_ChangedCasterSpheres),
             unattributed ? ShadowCasterChangeScope::Unbounded : ShadowCasterChangeScope::Bounded);
+        if (!unattributed && m_DynamicCasterOverflow)
+            rs->NotifyShadowCasterContentChanged(worldId, {}, ShadowCasterChangeScope::DynamicUnbounded);
     }
     // Idle-recompute-elision content version: the same lane verdict. The
     // animated-vertex term that also belongs here is raised by the batch-key
@@ -2982,7 +3048,7 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         }
         const double invCount = m_StatWindowCount ? 1.0 / static_cast<double>(m_StatWindowCount) : 0.0;
 
-        RenderServices::RenderExtractionStats stats{};
+        RenderExtractionStats stats{};
         stats.TotalMs = totalMs;
         stats.LightsMs = lightsMs;
         stats.GatherMs = gatherMs;
@@ -3007,19 +3073,21 @@ void RenderExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         stats.FeedPatchedCount = feedPatchedCount;
         stats.DeltaFrame = deltaFrame ? 1u : 0u;
         stats.DeltaPreparedCount = delta.Prepared;
+        stats.DigestTermsHashed = digestTermsHashed;
         stats.SubsetRefreshedCount = subsetRefreshedCount;
         stats.PendingMeshEntry = m_LastPendingMeshEntry;
         stats.PendingMaterialLoad = m_LastPendingMaterialLoad;
         stats.PendingPipeline = m_LastPendingPipeline;
         stats.PendingSentinelIndex = m_LastPendingSentinelIndex;
         stats.PendingUnresolvedTransform = m_LastPendingUnresolvedTransform;
+        stats.RefusedRowCount = m_LastRefusedRows;
         const Particles::ParticleExtractionStats particles = m_Particles.Stats();
         stats.ParticleEmitterCount = particles.EmitterCount;
         stats.LiveParticles = particles.LiveParticles;
         stats.ParticleSimulationMs = particles.SimulationMs;
         stats.VolumeCount = static_cast<uint32_t>(m_Volumes.size());
         stats.OceanCount = oceanCountOut;
-        rs->SetRenderExtractionStats(stats);
+        m_Stats = stats;
     }
 
     if (trace)

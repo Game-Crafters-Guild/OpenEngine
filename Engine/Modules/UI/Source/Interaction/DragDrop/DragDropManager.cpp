@@ -10,8 +10,15 @@ void DragDropManager::BeginDrag(DragPayload payload, DragSessionContext ctx)
     if (!payload.IsValid())
         return;
     m_Dragging = true;
+    m_CommitRequested = false;
     m_Payload = std::move(payload);
     m_Ctx = ctx;
+    m_AutoScrollTargetEl = nullptr;
+}
+
+void DragDropManager::RequestCommit()
+{
+    m_CommitRequested = m_Dragging;
 }
 
 void DragDropManager::CancelDrag()
@@ -95,16 +102,12 @@ void DragDropManager::UpdateHover(GameEngine::UIElement* hoveredLeaf, float mous
 
     // Even if the target didn't change, allow the active target to auto-scroll
     // while dragging (e.g. list/grid views near top/bottom edges).
-    if (bestEl)
-    {
-        if (auto* autoScroll = dynamic_cast<IDragAutoScrollTarget*>(bestEl))
-        {
-            autoScroll->AutoScrollDuringDrag(mouseX, mouseY);
-        }
-    }
+    StepAutoScroll(bestEl, mouseX, mouseY);
 
     if (!changed)
     {
+        // The same item can move under the pointer (a scroll), so its span stays current.
+        m_CurrentHit = bestHit;
         // Allow targets to "tick" hover behaviors while the hit stays stable
         // (e.g., TreeView auto-expand-on-hover during dragging).
         // Also tick for empty-space targets (e.g. scene view placement follows the pointer).
@@ -149,6 +152,22 @@ void DragDropManager::UpdateHover(GameEngine::UIElement* hoveredLeaf, float mous
         s.CssClass = m_CurrentFeedback.CssClass;
         m_CurrentTarget->SetDropPreview(s);
     }
+}
+
+void DragDropManager::StepAutoScroll(GameEngine::UIElement* target, float mouseX, float mouseY)
+{
+    auto* autoScroll = dynamic_cast<IDragAutoScrollTarget*>(target);
+    if (!autoScroll)
+    {
+        m_AutoScrollTargetEl = nullptr;
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const std::chrono::duration<float> elapsed =
+        target == m_AutoScrollTargetEl ? now - m_LastAutoScrollStep : std::chrono::duration<float>::zero();
+    m_AutoScrollTargetEl = target;
+    m_LastAutoScrollStep = now;
+    autoScroll->AutoScrollDuringDrag({mouseX, mouseY}, elapsed);
 }
 
 void DragDropManager::CommitDrop(int mods)

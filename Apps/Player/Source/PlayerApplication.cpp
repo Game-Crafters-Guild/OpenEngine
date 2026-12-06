@@ -26,6 +26,7 @@
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderDeviceContext.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ResidentTextureReport.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Image/Encode.h"
 #include "Input/InputSystem.h"
@@ -38,6 +39,7 @@
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
+#include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Passes/SRGBEncodePass.h"
 #include "Rendering/Passes/TemporalDither.h"
 #include "Rendering/ShaderCache/ShaderProgramIndex.h"
@@ -46,6 +48,8 @@
 #include "SplineRecipes/SplineRecipesScriptApi.h"
 #include "TerrainECS/Scene/TerrainSceneSchemas.h"
 #include "TerrainGrass/Scene/TerrainGrassSceneSchemas.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 #if GE_PLAYER_MOVIE_RECORDER
 #include "Video/AsyncVideoRecorder.h"
 #endif
@@ -139,7 +143,9 @@ PlayerApplication::PlayerApplication(const ApplicationConfig& config, const Game
 #endif
                                      uint64_t quitAfterFrames,
                                      bool allowRuntimeHdrToggle,
-                                     std::string screenshotPath)
+                                     std::filesystem::path screenshotPath,
+                                     std::filesystem::path textureListPath,
+                                     bool startUnfocused)
     : Application(config)
     , m_GameConfig(gameConfig)
     , m_TickManagedSystems(tickManagedSystems)
@@ -149,11 +155,13 @@ PlayerApplication::PlayerApplication(const ApplicationConfig& config, const Game
     , m_RuntimeHdrBitDepth(gameConfig.hdrSwapchainBitDepth)
     , m_AllowRuntimeHdrToggle(allowRuntimeHdrToggle)
     , m_QuitAfterFrames(quitAfterFrames)
+    , m_StartUnfocused(startUnfocused)
 #if GE_PLAYER_MOVIE_RECORDER
     , m_MovieOptions(std::move(movieOptions))
     , m_MovieFrameLimit(quitAfterFrames)
 #endif
     , m_ScreenshotPath(std::move(screenshotPath))
+    , m_TextureList(std::move(textureListPath))
 {
     RuntimeHostHooks hooks;
     hooks.OnDeviceFailed = [this] { HandleFatalDeviceLoss(); };
@@ -187,6 +195,10 @@ PlayerApplication::~PlayerApplication()
 
 bool PlayerApplication::Initialize()
 {
+    // The device needs the window system started, but no window and no mounts, so it is created
+    // on a startup job while they run; InitRendering joins it.
+    EngineCore::GetInstance().SetStartupJobsHook([this](JobSystem::JobChannel& startupChannel)
+                                                  { m_Host->BeginDeviceCreation(startupChannel); });
     if (!Application::Initialize())
         return false;
 
@@ -262,7 +274,7 @@ bool PlayerApplication::Initialize()
         {
             Logger::Log::Info("Player: packaged layout — editor content is fused into the packaged "
                               "Assets mount at '{}'; no separate 'editor' source",
-                              projectAssetsRoot.string());
+                              PathToUtf8(projectAssetsRoot));
         }
     }
 
@@ -292,7 +304,7 @@ bool PlayerApplication::Initialize()
         // game that is the per-user prefs dir (writable caches), which holds no
         // game content — resolving Packages/ there silently mounted nothing.
         const std::filesystem::path contentRoot =
-            EngineCore::GetInstance().GetResolvedAssetRoot().parent_path();
+            ProjectRootForAssetRoot(EngineCore::GetInstance().GetResolvedAssetRoot());
         auto& am = EngineCore::GetInstance().GetAssetManager();
         std::error_code layoutEc;
         const std::filesystem::path indexFile =
@@ -319,7 +331,7 @@ bool PlayerApplication::Initialize()
                         !RetainPackageNativeCache(module.CacheDir, EngineCore::GetInstance().GetStartupChannel()))
                     {
                         Logger::Log::Error("Player: cannot lease native cache '{}' for package '{}'; module skipped",
-                                           module.CacheDir.string(), module.PackageName);
+                                           PathToUtf8(module.CacheDir), module.PackageName);
                         continue;
                     }
                     packageNativeModules.push_back(
@@ -348,7 +360,7 @@ bool PlayerApplication::Initialize()
                     Logger::Log::Error(
                         "Player: packages.index lists package '{}' but '{}' is missing — "
                         "the game package is incomplete; its content will not load",
-                        entry.Name, packageRoot.generic_string());
+                        entry.Name, PathToUtf8(packageRoot));
                     continue;
                 }
                 if (std::filesystem::exists(assetsRoot / ".assetmanifest", ec))
@@ -357,14 +369,14 @@ bool PlayerApplication::Initialize()
                         ++mounted;
                     else
                         Logger::Log::Error("Player: failed to mount staged package '{}' at '{}'",
-                                           entry.Name, assetsRoot.generic_string());
+                                           entry.Name, PathToUtf8(assetsRoot));
                 }
                 else if (std::filesystem::is_directory(assetsRoot, ec))
                 {
                     Logger::Log::Error(
                         "Player: staged package '{}' has assets at '{}' but no .assetmanifest — "
                         "its GUID identity cannot be mounted (repackage the game)",
-                        entry.Name, assetsRoot.generic_string());
+                        entry.Name, PathToUtf8(assetsRoot));
                 }
                 for (const std::string& moduleName : entry.NativeModules)
                     packageNativeModules.push_back({packageRoot, moduleName, {}});
@@ -443,10 +455,10 @@ bool PlayerApplication::Initialize()
 
     // Load the editor-built native user scripts BEFORE the scene so entities carrying user
     // components deserialize against a populated registry. The project root is the parent of the
-    // resolved Assets root (it holds .Cache/NativeScripts). No build — the runtime just loads.
-    // Package Cpp modules first (topo/mount order): dev modules carry a NativeScripts/build
-    // cache under their writable cache dir, staged roots a flat NativeScripts/ record —
-    // LoadPrebuiltUserModule reads both layouts.
+    // resolved Assets root (it holds .Cache/NativeScripts). No build — the runtime just loads
+    // the build of its own configuration. Package Cpp modules first (topo/mount order): dev
+    // modules carry a cache under their writable cache dir, staged roots a flat NativeScripts/
+    // record — LoadPrebuiltUserModule reads both layouts.
     if (!Platform::SupportsDynamicNativeModules())
     {
         // Single-static-binary platform (wasm): user native modules are linked
@@ -459,7 +471,7 @@ bool PlayerApplication::Initialize()
         for (const auto& module : packageNativeModules)
             nativeScripts->LoadPrebuiltUserModule(module.Root, module.Name, module.PrebuiltDir);
         const std::filesystem::path projectRoot =
-            EngineCore::GetInstance().GetResolvedAssetRoot().parent_path();
+            ProjectRootForAssetRoot(EngineCore::GetInstance().GetResolvedAssetRoot());
         nativeScripts->LoadPrebuiltUserModule(projectRoot);
     }
 
@@ -497,6 +509,7 @@ void PlayerApplication::Shutdown()
         world && GameEngine::NativeScripting::AreUserSystemsStarted(*world))
         GameEngine::NativeScripting::StopUserSystems(*world);
     GameUI::NotifyGameplayStopped();
+    m_TextureList.LogIfNotWritten();
 
     Application::Shutdown();
 }
@@ -509,6 +522,7 @@ RuntimeHostDesc PlayerApplication::MakeRuntimeHostDesc() const
     const ApplicationConfig& appConfig = GetConfig();
     desc.WindowWidth = appConfig.WindowWidth;
     desc.WindowHeight = appConfig.WindowHeight;
+    desc.FocusOnShow = !m_StartUnfocused;
     desc.VSync = m_GameConfig.vsync;
     desc.HdrEnabled = m_GameConfig.hdrEnabled;
     desc.HdrMode = m_GameConfig.hdrMode;
@@ -539,7 +553,7 @@ void PlayerApplication::RegisterManagedSystemBridge()
         return;
     }
 
-    sm->AddSystem<ManagedSystemBridge>();
+    AddManagedSystemBridge(*sm, ManagedRunnerOwner::Bridge);
     Logger::Log::Info("Player: Registered ManagedSystemBridge (C# GameSystems tick each frame)");
 }
 
@@ -685,6 +699,7 @@ void PlayerApplication::LogStartupSceneReady(ECS::World& world)
         Logger::Log::Warning("Player: spline recipe '{}' failed: {}", name ? name->View() : std::string_view(),
                              SplineRecipes::ReasonOf(world, failure.Recipe));
     }
+    LogBufferResidency("startup scene ready");
 }
 
 void PlayerApplication::LogProgramIndexCounts()
@@ -701,12 +716,76 @@ void PlayerApplication::LogProgramIndexCounts()
                       counts.Hits, counts.Misses);
 }
 
+void PlayerApplication::LogBufferResidency(std::string_view moment)
+{
+    auto* renderContext = m_Host->GetRenderDeviceContext();
+    auto* renderServices = renderContext ? renderContext->GetRenderServices() : nullptr;
+    const Rendering::IDevice* device = renderServices ? renderServices->GetDevice() : nullptr;
+    if (!device)
+        return;
+
+    const Rendering::IDevice::MemoryResidencyReport report = device->GetMemoryResidencyReport();
+    Logger::Log::Info("Player: buffer residency at {}: {} buffer spill(s) since start", moment,
+                      report.bufferSpillCount);
+    for (size_t index = 0; index < report.heaps.size(); ++index)
+    {
+        const Rendering::IDevice::MemoryHeapUse& heap = report.heaps[index];
+        Logger::Log::Info("Player: buffer residency: heap {} ({}, device-local {}): {} in use, budget {}", index,
+                          FormatMebibytes(heap.sizeBytes), heap.deviceLocal, FormatMebibytes(heap.usageBytes),
+                          FormatMebibytes(heap.budgetBytes));
+    }
+    for (const Rendering::IDevice::BufferResidencyGroup& group : report.buffers)
+    {
+        Logger::Log::Info("Player: buffer residency: '{}' x{} ({} B) in memory type {} [{}] heap {}, writes {}",
+                          group.name, group.count, group.totalBytes, group.residency.memoryTypeIndex,
+                          Rendering::FormatMemoryProperties(group.residency), group.residency.heapIndex,
+                          group.residency.writesStaged ? "staged" : "mapped");
+    }
+}
+
+void PlayerApplication::LogIndirectSlots()
+{
+    auto* renderContext = m_Host->GetRenderDeviceContext();
+    auto* renderServices = renderContext ? renderContext->GetRenderServices() : nullptr;
+    const Rendering::GPUDrawStreamBuilder* builder = renderServices ? renderServices->GetDrawStreamBuilder() : nullptr;
+    // The tally runs only when a reader asked for it (GE_DRAW_ATTRIBUTION).
+    if (!builder || !builder->IndirectSlots().IsCounting())
+        return;
+
+    const Rendering::IndirectSlotStats::Frame frame = builder->IndirectSlots().Read();
+    Logger::Log::Info("Player: indirect command slots of the last ended frame: {} draw(s) reserve {} slot(s)",
+                      frame.draws, frame.reservedSlots);
+    for (const Rendering::IndirectSlotStats::Pass& pass : frame.passes)
+    {
+        Logger::Log::Info("Player: indirect command slots: '{}' view {} cascade {} phase {}: {} draw(s) reserve {} "
+                          "slot(s)",
+                          pass.pass, pass.viewId, static_cast<uint32_t>(pass.cascadeIndex),
+                          static_cast<uint32_t>(pass.phase), pass.draws, pass.reservedSlots);
+    }
+}
+
+void PlayerApplication::PollTextureList()
+{
+    auto* renderContext = m_Host->GetRenderDeviceContext();
+    auto* renderServices = renderContext ? renderContext->GetRenderServices() : nullptr;
+    const Rendering::IDevice* device = renderServices ? renderServices->GetDevice() : nullptr;
+    if (!device)
+        return;
+    const Engine::Renderer::TextureService& textures = renderServices->Textures();
+    if (!m_TextureList.Observe(textures.PendingMaterialTextureCount(), device->DebugGetLastRetiredTextureCount(),
+                               device->DebugGetTextureBytes()))
+        return;
+    m_TextureList.Take(Engine::Renderer::BuildResidentTextureReport(*device, textures), GetFrameCount());
+}
+
 void PlayerApplication::Update(float64 deltaTime)
 {
     m_LastRenderDeltaTime = static_cast<float>(deltaTime);
 
     if (auto* world = EngineCore::GetInstance().GetPrimaryWorld())
         FinishStartupResolve(*world, deltaTime);
+    if (m_TextureList.IsWaiting() && !m_StartupScene.IsPending())
+        PollTextureList();
 
     // Tick user C++ systems each frame once they have started.
     if (auto* world = EngineCore::GetInstance().GetPrimaryWorld();
@@ -761,6 +840,8 @@ void PlayerApplication::Render()
         PollMovieFrames();
 #endif
 
+    // The Player does not use the frame result: a skipped frame needs no action, the next frame tries again,
+    // and a failed device or window reaches the Player through the host's hook and exit request.
     m_Host->Render(m_LastRenderDeltaTime);
 
     if (!m_FatalDeviceLossHandled)
@@ -822,7 +903,8 @@ void PlayerApplication::PollScreenshot()
         if (!rgba.empty() &&
             Image::WritePngFile(m_ScreenshotPath, rgba, shot.width, shot.height))
         {
-            Logger::Log::Info("Player: wrote screenshot '{}' ({}x{})", m_ScreenshotPath, shot.width, shot.height);
+            Logger::Log::Info("Player: wrote screenshot '{}' ({}x{})", PathToUtf8(m_ScreenshotPath), shot.width,
+                              shot.height);
         }
         else
         {
@@ -1078,8 +1160,8 @@ bool PlayerApplication::AcceptMovieSourceExtent(const Rendering::RenderGraph::RG
         "Player: Refusing to record '{}' at {}x{}: the frame is rendered at {}x{} and movie "
         "resize is not implemented. Resizing a captured frame here would resample an "
         "already-dithered image and band the result, so it must happen in the encoder, which "
-        "has no scaler yet. Drop --movie-width/--movie-height to record at {}x{}, or size the "
-        "window to the resolution you want",
+        "has no scaler yet. To record at {}x{}, leave out --movie-width and --movie-height or set "
+        "them to that size, and do not resize the window while it records.",
         m_MovieOptions->path, m_MovieOptions->width, m_MovieOptions->height, sourceDesc.Width,
         sourceDesc.Height, sourceDesc.Width, sourceDesc.Height);
     m_MovieOptions.reset();
@@ -1315,6 +1397,8 @@ void PlayerApplication::OnShutdown()
     // shutdown frees.
     m_ScreenshotTicket.reset();
     m_ScreenshotSpace.reset();
+    LogBufferResidency("shutdown");
+    LogIndirectSlots();
     m_Host->Shutdown();
 }
 

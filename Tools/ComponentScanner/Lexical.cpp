@@ -3,57 +3,12 @@
 namespace GameEngine::ComponentScanner::Lexical
 {
 
-bool IsIdentifier(std::string_view text)
-{
-    if (text.empty() || !IsIdentifierStart(text[0]))
-        return false;
-    for (char c : text)
-        if (!IsIdentifierChar(c))
-            return false;
-    return true;
-}
-
-std::string_view TrimView(std::string_view text)
-{
-    std::size_t begin = 0;
-    while (begin < text.size() && IsWhiteSpace(text[begin]))
-        ++begin;
-    std::size_t end = text.size();
-    while (end > begin && IsWhiteSpace(text[end - 1]))
-        --end;
-    return text.substr(begin, end - begin);
-}
-
-std::string Trim(std::string_view text)
-{
-    return std::string(TrimView(text));
-}
-
-std::string TrimStart(std::string_view text)
-{
-    std::size_t begin = 0;
-    while (begin < text.size() && IsWhiteSpace(text[begin]))
-        ++begin;
-    return std::string(text.substr(begin));
-}
-
 std::string TrimEnd(std::string_view text)
 {
     std::size_t end = text.size();
     while (end > 0 && IsWhiteSpace(text[end - 1]))
         --end;
     return std::string(text.substr(0, end));
-}
-
-bool StartsWith(std::string_view text, std::string_view prefix)
-{
-    return text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0;
-}
-
-bool EndsWith(std::string_view text, std::string_view suffix)
-{
-    return text.size() >= suffix.size() &&
-           text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 bool ContainsWord(std::string_view text, std::string_view word)
@@ -112,7 +67,7 @@ std::vector<std::string> TokenizeDeclarator(std::string_view text)
 
 std::string FirstToken(std::string_view text)
 {
-    const std::string_view trimmed = TrimView(text);
+    const std::string_view trimmed = TrimAnyOfView(text, kWhiteSpace);
     if (trimmed.empty() || !IsIdentifierStart(trimmed[0]))
         return "";
     std::size_t end = 1;
@@ -127,12 +82,21 @@ std::string_view LastScopeSegment(std::string_view text)
     return scope == std::string_view::npos ? text : text.substr(scope + 2);
 }
 
-std::string ToLowerAscii(std::string_view text)
+std::vector<std::string_view> ScopeSegments(std::string_view name)
 {
-    std::string lowered(text);
-    for (char& c : lowered)
-        c = ToLower(c);
-    return lowered;
+    std::vector<std::string_view> segments;
+    if (name.starts_with("::"))
+        name.remove_prefix(2);
+    std::size_t start = 0;
+    while (true)
+    {
+        const std::size_t separator = name.find("::", start);
+        segments.push_back(name.substr(start, separator == std::string_view::npos ? std::string_view::npos : separator - start));
+        if (separator == std::string_view::npos)
+            break;
+        start = separator + 2;
+    }
+    return segments;
 }
 
 bool LessIgnoreCase(std::string_view a, std::string_view b)

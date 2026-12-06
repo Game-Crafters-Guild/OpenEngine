@@ -8,7 +8,12 @@
 #include <gtest/gtest.h>
 
 #include "Engine/Rendering/MeshLODThresholds.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
+#include "Engine/Rendering/Systems/WorldInstanceRow.h"
+#include "Mathematics/HalfFloat.h"
+#include "Mathematics/MatrixOps.h"
 #include "Mathematics/VectorOps.h"
+#include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Common/MatrixUtils.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/BarrierMapping.h"
@@ -17,16 +22,27 @@
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/LodSelectConstants.h"
 #include "Rendering/Core/NoneCullingStrategy.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Core/ScatterSliceLevel.h"
+#include "Types/FlatMap.h"
+#include "Types/Fnv1a.h"
 
 #include "BatchTableTesting.h"
+#include "ScopedCompatShaderProfile.h"
+#include "TestCameraEye.h"
 #include "TestDeviceHelper.h"
+#include "Tests/ScopedEnvVar.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <format>
+#include <iterator>
 #include <map>
+#include <numeric>
 #include <set>
 #include <string>
 #include <tuple>
@@ -42,7 +58,8 @@ constexpr uint32_t kDrawRecordUints = 5u; // VkDrawIndexedIndirectCommand
 
 // Binding 7 is a per-slice array now (P0 shadow-arc). These tests dispatch a
 // single slice with statsBase = 0, so they use row 0. Layout MUST match
-// draw_command_scatter.comp's ScatterSliceStats (16 B).
+// draw_command_scatter.comp's ScatterSliceStats (16 B); the stats variant's
+// row continues with a GPUDrawStreamBuilder::ScatterSliceLevelStats.
 struct ScatterSliceStats
 {
     uint32_t tableMisses;
@@ -102,7 +119,10 @@ struct ScatterVariant
 struct LodDispatchParams
 {
     float projScaleY = 0.0f;
-    float cameraPos[3] = {0.0f, 0.0f, 0.0f};
+    // The clip w terms of the slice: perspective (1, 0) unless a test sets an orthographic slice.
+    float clipWPerDistance = 1.0f;
+    float clipWConstant = 0.0f;
+    Vector3 cameraPos{0.0f, 0.0f, 0.0f};
     float sseThresholdToCoverage = 0.0f;
     float sseThresholdToCoverageTight = 0.0f;
     // Dithered crossfade. 0 (the default) leaves the shader's early return in
@@ -120,6 +140,14 @@ struct LodDispatchParams
     // frames do.
     float hysteresisBand = 0.0f;
     float smallCullCoverage = 0.0f;
+    float lodBiasGlobal = 0.0f;
+    // Density budget factors. 0 (the default) leaves the scan as it was.
+    float densityToCoverage = 0.0f;
+    float densityToRadius = 0.0f;
+    // The far decision's pixel factor. 0 (the default) keeps every far model near.
+    float pixelsToCoverage = 0.0f;
+    // A directional cascade's texel in meters, the far decision's match unit there. 0 (the default) reads none.
+    float farTexelWorldSize = 0.0f;
     // Rendered level and phase history (bindings 12/13). false (the default)
     // leaves the shader's gate at 0, so it touches neither binding and every
     // pre-existing expectation in this file is unaffected by it.
@@ -129,6 +157,11 @@ struct LodDispatchParams
     // non-empty models a real culling GENERATION — the world scatter's phase A
     // and phase B run over disjoint visibility slices of one frame.
     std::vector<uint32_t> visibility;
+    // Caster class blocks. kNoCasterClassBlock (the default) leaves the split off.
+    uint32_t staticCursorBase  = GPUDrawStreamBuilder::kNoCasterClassBlock;
+    uint32_t staticRecordBase  = 0u;
+    uint32_t dynamicCursorBase = 0u;
+    uint32_t dynamicRecordBase = 0u;
 };
 
 // Parametrized over the scatter package: {fetch} × {stats}. Every body runs on
@@ -255,6 +288,28 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         m_Device->UnmapBuffer(h);
     }
 
+    // Binds `sliceLevel` at binding 14 of `set`, the record a slice's level inputs come from.
+    void BindSliceLevel(DescriptorSetHandle set, const ScatterSliceLevel& sliceLevel)
+    {
+        const BufferHandle buffer = MakeStorageBuffer(sizeof(ScatterSliceLevel), "Test.SliceLevel");
+        WriteBuffer(buffer, &sliceLevel, sizeof(sliceLevel));
+        m_Device->UpdateStorageBufferBinding(set, 14, buffer, 0, sizeof(ScatterSliceLevel));
+    }
+
+    // Binds the scene's far spheres at binding 15 of `set`, or, in a scene with none, the instance buffer, as the
+    // production path does: then no row carries far terms and the binding is never read.
+    void BindFarSpheres(DescriptorSetHandle set, uint32_t instanceCount)
+    {
+        const uint32_t frameIndex = m_Scene->GetFrameIndex();
+        const BufferHandle farSpheres = m_Scene->GetFarSphereBufferForFrame(frameIndex);
+        if (farSpheres.IsValid())
+            m_Device->UpdateStorageBufferBinding(set, 15, farSpheres, 0,
+                                                 std::max<size_t>(instanceCount, 1u) * sizeof(GPUFarSphere));
+        else
+            m_Device->UpdateStorageBufferBinding(set, 15, m_Scene->GetInstanceBufferForFrame(frameIndex), 0,
+                                                 std::max<size_t>(instanceCount, 1u) * sizeof(GPUInstance));
+    }
+
     template <typename T>
     std::vector<T> ReadBuffer(BufferHandle h, size_t count)
     {
@@ -299,6 +354,7 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         std::vector<uint32_t> records;     // raw uints, 5 per draw record
         std::vector<uint32_t> indirection;
         ScatterSliceStats stats{}; // row 0 (this dispatch uses statsBase = 0)
+        GPUDrawStreamBuilder::ScatterSliceLevelStats levels{}; // row 0's rest; stats variant only
         std::vector<LodFadeState> lodFade; // binding 11 AFTER the dispatch
         std::vector<uint32_t> prevLod;     // binding 10 AFTER the dispatch
         // The rendered level and phase pair AFTER the dispatch. renderedPrevious
@@ -412,9 +468,12 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         const std::vector<uint32_t> zeroIndirection(recordSlots, 0xDEADBEEFu);
         WriteBuffer(indirection, zeroIndirection.data(), recordSlots * sizeof(uint32_t));
 
-        BufferHandle stats = MakeStorageBuffer(sizeof(ScatterSliceStats), "Test.Stats");
-        const ScatterSliceStats zeroStats{};
-        WriteBuffer(stats, &zeroStats, sizeof(zeroStats));
+        const size_t statsRowBytes =
+            sizeof(ScatterSliceStats)
+            + (UseStats() ? sizeof(GPUDrawStreamBuilder::ScatterSliceLevelStats) : 0u);
+        BufferHandle stats = MakeStorageBuffer(statsRowBytes, "Test.Stats");
+        const std::vector<uint8_t> zeroStats(statsRowBytes, 0u);
+        WriteBuffer(stats, zeroStats.data(), statsRowBytes);
 
         // materialColorClass (binding 8, P2). Always bound so the layout is
         // valid; contents matter only for classMode == kClassModeColor.
@@ -470,7 +529,7 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
                                              recordSlots * kDrawRecordUints * sizeof(uint32_t));
         m_Device->UpdateStorageBufferBinding(ds, 5, cursors, 0, cursorSlots * sizeof(uint32_t));
         m_Device->UpdateStorageBufferBinding(ds, 6, indirection, 0, recordSlots * sizeof(uint32_t));
-        m_Device->UpdateStorageBufferBinding(ds, 7, stats, 0, sizeof(ScatterSliceStats));
+        m_Device->UpdateStorageBufferBinding(ds, 7, stats, 0, statsRowBytes);
         m_Device->UpdateStorageBufferBinding(ds, 8, colorClass, 0,
                                              classCount * sizeof(uint32_t));
         m_Device->UpdateStorageBufferBinding(ds, 9, poolGroup, 0,
@@ -508,6 +567,23 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
                                              renderedCount * sizeof(uint32_t));
         m_Device->UpdateStorageBufferBinding(ds, 13, m_Rendered[m_RenderedCurrentIndex], 0,
                                              renderedCount * sizeof(uint32_t));
+        // Binding 14 (the slice's level inputs).
+        ScatterSliceLevel sliceLevel{};
+        sliceLevel.projScaleY                  = lod.projScaleY;
+        sliceLevel.clipWPerDistance            = lod.clipWPerDistance;
+        sliceLevel.clipWConstant               = lod.clipWConstant;
+        sliceLevel.lodBiasGlobal               = lod.lodBiasGlobal;
+        sliceLevel.forceLod                    = forceLod;
+        sliceLevel.smallCullCoverage           = lod.smallCullCoverage;
+        sliceLevel.sseThresholdToCoverage      = lod.sseThresholdToCoverage;
+        sliceLevel.sseThresholdToCoverageTight = lod.sseThresholdToCoverageTight;
+        sliceLevel.lodHysteresisBand           = lod.hysteresisBand;
+        sliceLevel.densityToCoverage           = lod.densityToCoverage;
+        sliceLevel.densityToRadius             = lod.densityToRadius;
+        sliceLevel.pixelsToCoverage            = lod.pixelsToCoverage;
+        sliceLevel.farTexelWorldSize           = lod.farTexelWorldSize;
+        BindSliceLevel(ds, sliceLevel);
+        BindFarSpheres(ds, instanceCount);
 
         GPUDrawStreamBuilder::ScatterPushConstants pc{};
         pc.instanceCount   = instanceCount;
@@ -518,24 +594,22 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         // either from the CPU or from the production cull.
         pc.disableVisCheck = (cull || !lod.visibility.empty()) ? 0u : 1u;
         pc.viewWorldKey    = 0u;
-        pc.forceLod        = forceLod;
         pc.classMode       = classMode;
         pc.statsBase       = 0u; // single-slice dispatch → row 0
         pc.meshGroupMode   = meshGroupMode;
-        pc.projScaleY      = lod.projScaleY;
-        pc.cameraPosX      = lod.cameraPos[0];
-        pc.cameraPosY      = lod.cameraPos[1];
-        pc.cameraPosZ      = lod.cameraPos[2];
-        pc.sseThresholdToCoverage      = lod.sseThresholdToCoverage;
-        pc.sseThresholdToCoverageTight = lod.sseThresholdToCoverageTight;
+        pc.cameraPosX      = lod.cameraPos.x;
+        pc.cameraPosY      = lod.cameraPos.y;
+        pc.cameraPosZ      = lod.cameraPos.z;
         pc.nowSeconds       = lod.nowSeconds;
         pc.invFadeDuration  = lod.crossfadeDuration > 0.0f ? 1.0f / lod.crossfadeDuration : 0.0f;
         pc.crossfadeTailActive = lod.crossfadeDuration > 0.0f ? 1u : 0u;
         pc.tailCursorBase      = lod.tailCursorBase;
         pc.tailRecordBase      = lod.tailRecordBase;
-        pc.lodHysteresisBand = lod.hysteresisBand;
-        pc.smallCullCoverage = lod.smallCullCoverage;
         pc.renderedHistoryEnabled = lod.renderedHistory ? 1u : 0u;
+        pc.staticCursorBase  = lod.staticCursorBase;
+        pc.staticRecordBase  = lod.staticRecordBase;
+        pc.dynamicCursorBase = lod.dynamicCursorBase;
+        pc.dynamicRecordBase = lod.dynamicRecordBase;
 
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Compute);
         cl->Begin();
@@ -555,8 +629,10 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         r.cursors     = ReadBuffer<uint32_t>(cursors, cursorSlots);
         r.records     = ReadBuffer<uint32_t>(records, recordSlots * kDrawRecordUints);
         r.indirection = ReadBuffer<uint32_t>(indirection, recordSlots);
-        auto statsVec = ReadBuffer<uint32_t>(stats, 4);
+        auto statsVec = ReadBuffer<uint32_t>(stats, statsRowBytes / sizeof(uint32_t));
         r.stats       = {statsVec[0], statsVec[1], statsVec[2], statsVec[3]};
+        if (UseStats())
+            std::memcpy(&r.levels, statsVec.data() + 4, sizeof(r.levels));
         r.lodFade     = ReadBuffer<LodFadeState>(m_LodFade, lodFadeCount);
         r.prevLod     = ReadBuffer<uint32_t>(m_PrevLod, prevLodCount);
         r.renderedPrevious =
@@ -615,7 +691,11 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         auto set = m_Device->CreateDescriptorSet(sd);
         m_Device->UpdateStorageBufferBinding(set, 0,
                                              m_Scene->GetInstanceBufferForFrame(m_Scene->GetFrameIndex()), 0, 5 * sizeof(GPUInstance));
-        m_Device->UpdateStorageBufferBinding(set, 1, draws.indirectionBuffer, 0, 5 * sizeof(uint32_t));
+        // The records and the indirection buffer hold one slot for each record the dispatch made.
+        // Without drawIndirectCount the engine draws all maxDrawCount records, so a larger count
+        // or range reads past the end of the buffers.
+        const auto recordCount = static_cast<uint32_t>(draws.records.size() / kDrawRecordUints);
+        m_Device->UpdateStorageBufferBinding(set, 1, draws.indirectionBuffer, 0, recordCount * sizeof(uint32_t));
         BufferDesc ib{};
         ib.size = 3 * sizeof(uint32_t);
         ib.usage = static_cast<uint32_t>(BufferUsage::Index);
@@ -654,7 +734,8 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
         cmd->SetViewport(0, 0, width, height);
         cmd->SetScissor(0, 0, width, height);
         cmd->SetIndexBuffer(indices, IndexType::Uint32);
-        cmd->DrawIndexedIndirectCount(draws.recordBuffer, draws.cursorBuffer, 5, 5 * sizeof(uint32_t));
+        cmd->DrawIndexedIndirectCount(draws.recordBuffer, draws.cursorBuffer, recordCount,
+                                      kDrawRecordUints * sizeof(uint32_t));
         cmd->EndRenderPass();
         cmd->Barrier(ResourceBarrier::CreateTextureBarrier(target, state, ResourceState::CopySource));
         cmd->CopyTextureToBuffer(target, readback, width, height);
@@ -766,6 +847,48 @@ class BatchScatterComputeTest : public ::testing::TestWithParam<ScatterVariant>
     void ExpectConservativeBoundsPreserveReferenceSwitchesAndBias();
     void ExpectLodBandHistoryIsIndexedPerInstanceNotPerSlot();
     void ExpectCrossfadeLevelChangeEmitsItsPairIntoTheTailNotTheHead();
+    void ExpectCasterClassSplitLeavesTheHeadDrawListAsItIs();
+
+    // A kept cascade's casters: two rows (6 and 9 indices), each with static and dynamic (bit 9) casters.
+    struct ClassSplitScene
+    {
+        std::vector<GPUDrawStreamBuilder::BatchTableEntry> table;
+        uint32_t total = 0u;
+        std::set<uint32_t> dynamicInstances;
+    };
+    ClassSplitScene AddClassSplitScene()
+    {
+        const uint32_t meshA = AddMeshRow(6u);
+        const uint32_t meshB = AddMeshRow(9u);
+        ClassSplitScene scene;
+        m_Scene->AddInstance(MakeInstance(1u, meshA));
+        scene.dynamicInstances.insert(m_Scene->AddInstance(MakeInstance(1u, meshA, kInstanceFlagShadowDynamic)));
+        m_Scene->AddInstance(MakeInstance(1u, meshA));
+        scene.dynamicInstances.insert(m_Scene->AddInstance(MakeInstance(1u, meshB, kInstanceFlagShadowDynamic)));
+        m_Scene->AddInstance(MakeInstance(1u, meshB));
+        scene.table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &scene.total);
+        return scene;
+    }
+
+    // The draws of one record block, order-free (the claim order in a row is not fixed): instance ->
+    // (row, indexCount, instanceCount, firstIndex, vertexOffset). firstInstance must be the slot.
+    static FlatMap<uint32_t, std::array<uint32_t, 5>> BlockDraws(
+        const DispatchResult& r, const std::vector<GPUDrawStreamBuilder::BatchTableEntry>& table,
+        uint32_t cursorBase, uint32_t recordBase)
+    {
+        FlatMap<uint32_t, std::array<uint32_t, 5>> draws;
+        for (uint32_t row = 0; row < table.size(); ++row)
+        {
+            for (uint32_t i = 0; i < r.cursors[cursorBase + row]; ++i)
+            {
+                const uint32_t slot = recordBase + table[row].recordOffset + i;
+                const uint32_t* record = &r.records[slot * kDrawRecordUints];
+                EXPECT_EQ(record[4], slot);
+                draws.InsertOrAssign(r.indirection[slot], {row, record[0], record[1], record[2], record[3]});
+            }
+        }
+        return draws;
+    }
 
     std::unique_ptr<RenderGraph::RGResourcePool> m_CullPersistent;
     std::unique_ptr<RenderGraph::RGTransientPool> m_CullTransient;
@@ -1521,7 +1644,7 @@ TEST_P(BatchScatterComputeTest, LodAutoSelectMatchesTheCpuRuleAcrossSpaces)
 
         LodDispatchParams lod{};
         lod.projScaleY = kProjScaleY;
-        lod.cameraPos[2] = distance; // instance sits at the origin
+        lod.cameraPos.z = distance; // instance sits at the origin
         lod.sseThresholdToCoverage = toCov;
         lod.sseThresholdToCoverageTight = toCov;
         const auto r = Dispatch(table, total, 0u, 0u, /*cursorSlots=*/1u, /*recordSlots=*/1u,
@@ -1534,6 +1657,311 @@ TEST_P(BatchScatterComputeTest, LodAutoSelectMatchesTheCpuRuleAcrossSpaces)
             << " (coverage " << coverage << ", expected LOD" << expectedLod << ")";
     }
     EXPECT_TRUE(sawLod1) << "the swept range must cross LOD1, or this proves nothing";
+}
+
+namespace
+{
+// A three-level chain with coverage switch points 0.1 and 0.01, and index counts that identify the level.
+constexpr float kViewLodSwitch[2] = {0.1f, 0.01f};
+constexpr uint32_t kViewLodIndexCount[3] = {30u, 12u, 3u};
+
+GPUMesh MakeViewLodMesh()
+{
+    GPUMesh mesh{};
+    mesh.vertexCount    = 8u;
+    mesh.lodCount       = 3u;
+    mesh.boundingRadius = 1.0f;
+    uint32_t offset = 0u;
+    for (uint32_t level = 0u; level < 3u; ++level)
+    {
+        mesh.lodIndexCount[level]  = kViewLodIndexCount[level];
+        mesh.lodIndexOffset[level] = offset;
+        offset += kViewLodIndexCount[level];
+    }
+    mesh.indexCount      = kViewLodIndexCount[0];
+    mesh.lodThreshold[0] = kViewLodSwitch[0];
+    mesh.lodThreshold[1] = kViewLodSwitch[1];
+    return mesh;
+}
+
+// The finest level whose switch point the coverage clears, else the last.
+uint32_t ExpectedViewLodLevel(float coverage)
+{
+    for (uint32_t level = 0u; level < 2u; ++level)
+        if (coverage >= kViewLodSwitch[level])
+            return level;
+    return 2u;
+}
+
+// A camera `distance` meters in front of the origin along -Z, looking along +Z (left-handed, reverse-Z).
+CameraData CameraLookingAtOrigin(const Mathematics::Matrix4x4& proj, float distance)
+{
+    const Mathematics::Vector3 eye(0.0f, 0.0f, -distance);
+    CameraData camera{};
+    camera.view = Mathematics::MakeLookAtLH(eye, Mathematics::Vector3(0.0f, 0.0f, 0.0f),
+                                            Mathematics::Vector3(0.0f, 1.0f, 0.0f));
+    camera.proj = proj;
+    camera.viewProj = proj * camera.view;
+    camera.cameraPos = Mathematics::Vector4(eye.x, eye.y, eye.z, 0.0f);
+    return ::GameEngine::Tests::TestCameraWithEye(camera);
+}
+
+// An orthographic volume `height` meters tall and as wide, from 0.1 m to 1000 m.
+Mathematics::Matrix4x4 OrthographicVolume(float height)
+{
+    const float half = 0.5f * height;
+    return Mathematics::MakeOrthographicLH_ZO_ReverseZ(-half, half, -half, half, 0.1f, 1000.0f);
+}
+
+// The scatter inputs of a camera slice that the production policy builds, as the bucketer writes them
+// into the slice's level record. The size cull is off, so a far instance still draws.
+LodDispatchParams CameraSliceDispatch(const CameraData& camera)
+{
+    Engine::Renderer::ViewLodPolicy policy;
+    policy.SetSizeCullPx(0.0f);
+    const GPUDrawStreamBuilder::ViewLODParams slice =
+        policy.CameraSlice(camera, GE_LOD_AUTO_SELECT, Engine::Renderer::ViewSseScales{}, 1080u, false);
+    LodDispatchParams lod{};
+    lod.projScaleY        = slice.projection.ScaleY;
+    lod.clipWPerDistance  = slice.projection.ClipWPerDistance;
+    lod.clipWConstant     = slice.projection.ClipWConstant;
+    lod.cameraPos         = slice.cameraPos;
+    lod.lodBiasGlobal     = slice.lodBiasGlobal;
+    lod.smallCullCoverage = slice.smallCullCoverage;
+    lod.densityToCoverage = slice.densityToCoverage;
+    lod.densityToRadius   = slice.densityToRadius;
+    lod.pixelsToCoverage  = slice.pixelsToCoverage;
+    return lod;
+}
+} // namespace
+
+// An orthographic view draws a sphere of one size at every distance, so it picks one level at every
+// distance: radius / half height, 1 / 20 here, which is LOD1 of the chain.
+TEST_P(BatchScatterComputeTest, OrthographicViewPicksOneLevelAtEveryDistance)
+{
+    const uint32_t meshIdx = m_Scene->AddMesh(MakeViewLodMesh());
+    m_Scene->AddInstance(MakeInstance(1u, meshIdx));
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(total, 1u);
+
+    for (const float distance : {2.0f, 20.0f, 200.0f})
+    {
+        const LodDispatchParams lod = CameraSliceDispatch(CameraLookingAtOrigin(OrthographicVolume(40.0f), distance));
+        const auto r = Dispatch(table, total, 0u, 0u, 1u, 1u, 0u, {}, GE_LOD_AUTO_SELECT, {}, 0u, lod);
+        ASSERT_EQ(r.stats.tableMisses, 0u);
+        EXPECT_EQ(r.records[0], kViewLodIndexCount[1]) << "orthographic camera at " << distance << " m: expected LOD1";
+    }
+}
+
+// In an orthographic view the height of the volume sets the projected size: 4 m, 40 m and 400 m
+// show the 1 m sphere at coverage 0.5, 0.05 and 0.005, which are LOD0, LOD1 and LOD2.
+TEST_P(BatchScatterComputeTest, OrthographicVolumeHeightPicksTheLevel)
+{
+    const uint32_t meshIdx = m_Scene->AddMesh(MakeViewLodMesh());
+    m_Scene->AddInstance(MakeInstance(1u, meshIdx));
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(total, 1u);
+
+    const float heights[3] = {4.0f, 40.0f, 400.0f};
+    for (uint32_t level = 0u; level < 3u; ++level)
+    {
+        const LodDispatchParams lod = CameraSliceDispatch(CameraLookingAtOrigin(OrthographicVolume(heights[level]), 20.0f));
+        const auto r = Dispatch(table, total, 0u, 0u, 1u, 1u, 0u, {}, GE_LOD_AUTO_SELECT, {}, 0u, lod);
+        ASSERT_EQ(r.stats.tableMisses, 0u);
+        EXPECT_EQ(r.records[0], kViewLodIndexCount[level])
+            << "orthographic volume " << heights[level] << " m tall: expected LOD" << level;
+    }
+}
+
+// A perspective view keeps its distance rule: coverage = radius * |proj[1][1]| / distance, checked
+// 0.5% on each side of both switch distances and far from them.
+TEST_P(BatchScatterComputeTest, PerspectiveViewPicksTheLevelOfItsDistance)
+{
+    const uint32_t meshIdx = m_Scene->AddMesh(MakeViewLodMesh());
+    m_Scene->AddInstance(MakeInstance(1u, meshIdx));
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(total, 1u);
+
+    const Mathematics::Matrix4x4 proj =
+        Mathematics::MakePerspectiveLH_ZO_ReverseZ(Mathematics::ToRadians(60.0f), 1.0f, 0.1f, 1000.0f);
+    const float scaleY = std::abs(proj[1][1]);
+    std::array<uint32_t, 3> seen{};
+    for (const float switchCoverage : kViewLodSwitch)
+    {
+        const float switchDistance = scaleY / switchCoverage;
+        for (const float distance : {0.2f * switchDistance, 0.995f * switchDistance, 1.005f * switchDistance})
+        {
+            const uint32_t expected = ExpectedViewLodLevel(scaleY / distance);
+            ++seen[expected];
+            const LodDispatchParams lod = CameraSliceDispatch(CameraLookingAtOrigin(proj, distance));
+            EXPECT_EQ(lod.projScaleY, scaleY);
+            EXPECT_EQ(lod.clipWPerDistance, 1.0f);
+            EXPECT_EQ(lod.clipWConstant, 0.0f);
+            const auto r = Dispatch(table, total, 0u, 0u, 1u, 1u, 0u, {}, GE_LOD_AUTO_SELECT, {}, 0u, lod);
+            ASSERT_EQ(r.stats.tableMisses, 0u);
+            EXPECT_EQ(r.records[0], kViewLodIndexCount[expected])
+                << "perspective camera at " << distance << " m: expected LOD" << expected;
+        }
+    }
+    for (uint32_t level = 0u; level < 3u; ++level)
+        EXPECT_GT(seen[level], 0u) << "the sweep must reach LOD" << level << ", or this proves nothing";
+}
+
+// A four-level chain of 1200, 300, 75 and 12 triangles whose switch points are all 0, so the error
+// rule alone draws LOD0 at any size and every coarser pick comes from the density budget.
+constexpr uint32_t kDensityTriangles[4] = {1200u, 300u, 75u, 12u};
+
+GPUMesh MakeDensityMesh()
+{
+    GPUMesh mesh{};
+    mesh.vertexCount    = 8u;
+    mesh.lodCount       = 4u;
+    mesh.boundingRadius = 1.0f;
+    uint32_t offset = 0u;
+    for (uint32_t level = 0u; level < 4u; ++level)
+    {
+        mesh.lodIndexCount[level]  = 3u * kDensityTriangles[level];
+        mesh.lodIndexOffset[level] = offset;
+        offset += mesh.lodIndexCount[level];
+    }
+    mesh.indexCount = mesh.lodIndexCount[0];
+    return mesh;
+}
+
+// The finest level whose sqrt(triangles / pi) * factor the coverage clears, else the last: the
+// density rule from first principles. The factors here keep every level strictly descending.
+uint32_t ExpectedDensityLevel(float coverage, float densityFactor)
+{
+    for (uint32_t level = 0u; level < 4u; ++level)
+        if (coverage >= std::sqrt(static_cast<float>(kDensityTriangles[level]) / Mathematics::Pi) * densityFactor)
+            return level;
+    return 3u;
+}
+
+// The camera's budget: a level draws only while its triangles per pixel of the projected bounding
+// disc stay at or under the budget, so a farther instance takes a coarser level. A factor of 0 leaves every pick at LOD0.
+TEST_P(BatchScatterComputeTest, DensityBudgetDrawsTheFinestLevelItsTrianglesAllow)
+{
+    const uint32_t meshIdx = m_Scene->AddMesh(MakeDensityMesh());
+    m_Scene->AddInstance(MakeInstance(1u, meshIdx));
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(total, 1u);
+
+    // 0.25 triangles per pixel in a 1080 px tall view. coverage = 1 / distance; the switch
+    // distances are 13.8, 27.6 and 55.3, and no sample sits within 25% of one.
+    const float densityToCoverage = 2.0f / (1080.0f * std::sqrt(0.25f));
+    std::array<uint32_t, 4> seen{};
+    for (const float distance : {2.0f, 10.0f, 20.0f, 40.0f, 80.0f})
+    {
+        const uint32_t expected = ExpectedDensityLevel(1.0f / distance, densityToCoverage);
+        ++seen[expected];
+        for (const float factor : {densityToCoverage, 0.0f})
+        {
+            LodDispatchParams lod{};
+            lod.projScaleY        = 1.0f;
+            lod.cameraPos.z       = distance;
+            lod.densityToCoverage = factor;
+            const auto r = Dispatch(table, total, 0u, 0u, 1u, 1u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
+            ASSERT_EQ(r.stats.tableMisses, 0u);
+            const uint32_t level = factor > 0.0f ? expected : 0u;
+            EXPECT_EQ(r.records[0], 3u * kDensityTriangles[level])
+                << "distance " << distance << " factor " << factor << ": expected LOD" << level;
+        }
+    }
+    for (uint32_t level = 0u; level < 4u; ++level)
+        EXPECT_GT(seen[level], 0u) << "the sweep must reach LOD" << level << ", or this proves nothing";
+}
+
+// A far cascade's texel budget: the level is the coarser of the camera's pick and the pick of the
+// biased radius in shadow texels, at any distance. The slice's bias (the shadow caster detail)
+// scales the texel radius too. A texel factor of 0 (cascade 0) keeps the camera's pick.
+TEST_P(BatchScatterComputeTest, FarCascadeTexelBudgetTakesTheCoarserOfTheCameraAndTexelLevels)
+{
+    GPUMesh mesh = MakeDensityMesh();
+    mesh.boundingRadius = 2.0f;
+    const uint32_t meshIdx = m_Scene->AddMesh(mesh);
+    GPUInstance instance = MakeInstance(1u, meshIdx);
+    instance.boundingRadius = 2.0f;
+    m_Scene->AddInstance(instance);
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(total, 1u);
+
+    // 0.125 m texels at 0.25 triangles per texel: one sqrt(triangles / pi) needs 0.25 m of radius.
+    // The 2 m sphere is 8 such units, so LOD2 (4.9 units) is the finest level the texels allow; at
+    // a bias of -1 the sphere is 4 units and only LOD3 (1.95 units) fits. The camera's need is
+    // 0.0037 of coverage per unit, which LOD0 (19.5 units) clears up to 27 m.
+    const float densityToCoverage = 2.0f / (1080.0f * std::sqrt(0.25f));
+    const float densityToRadius   = 0.125f / std::sqrt(0.25f);
+    struct Case
+    {
+        float    distance;
+        float    biasLog2;
+        float    densityToRadius;
+        uint32_t expected;
+    };
+    const Case cases[] = {
+        {10.0f, 0.0f, densityToRadius, 2u}, {20.0f, 0.0f, densityToRadius, 2u},
+        {10.0f, -1.0f, densityToRadius, 3u}, {10.0f, 0.0f, 0.0f, 0u},
+        {200.0f, 0.0f, densityToRadius, 3u}, {200.0f, 0.0f, 0.0f, 3u},
+    };
+    for (const Case& c : cases)
+    {
+        LodDispatchParams lod{};
+        lod.projScaleY        = 1.0f;
+        lod.cameraPos.z       = c.distance;
+        lod.lodBiasGlobal     = c.biasLog2;
+        lod.densityToCoverage = densityToCoverage;
+        lod.densityToRadius   = c.densityToRadius;
+        const auto r = Dispatch(table, total, 0u, 0u, 1u, 1u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
+        ASSERT_EQ(r.stats.tableMisses, 0u);
+        EXPECT_EQ(r.records[0], 3u * kDensityTriangles[c.expected])
+            << "distance " << c.distance << " bias " << c.biasLog2 << " texel factor " << c.densityToRadius;
+    }
+}
+
+// The pick is the coarser of the error pick and the density pick, also when two neighbor levels
+// draw the same indices (an authored level that keeps a submesh whole, or a level with no range).
+// At coverage 0.14 both rules pick LOD2; LOD0's and LOD1's density need is 0.26.
+TEST_P(BatchScatterComputeTest, DensityBudgetNeverPicksFinerThanEitherRuleWithEqualNeighborLevels)
+{
+    constexpr uint32_t kIndices[4] = {3600u, 3600u, 225u, 36u};
+    GPUMesh mesh{};
+    mesh.vertexCount    = 8u;
+    mesh.lodCount       = 4u;
+    mesh.boundingRadius = 1.0f;
+    const float switchPoints[4] = {0.2f, 0.15f, 0.05f, 0.0f};
+    uint32_t offset = 0u;
+    for (uint32_t level = 0u; level < 4u; ++level)
+    {
+        mesh.lodIndexCount[level]  = kIndices[level];
+        mesh.lodIndexOffset[level] = offset;
+        mesh.lodThreshold[level]   = switchPoints[level];
+        offset += kIndices[level];
+    }
+    mesh.indexCount = kIndices[0];
+    const uint32_t meshIdx = m_Scene->AddMesh(mesh);
+    m_Scene->AddInstance(MakeInstance(1u, meshIdx));
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(total, 1u);
+
+    const float lod0Need = 0.26f;
+    const float densityToCoverage = lod0Need / std::sqrt(1200.0f / Mathematics::Pi);
+    for (const float factor : {0.0f, densityToCoverage})
+    {
+        LodDispatchParams lod{};
+        lod.projScaleY        = 1.0f;
+        lod.cameraPos.z       = 1.0f / 0.14f;
+        lod.densityToCoverage = factor;
+        const auto r = Dispatch(table, total, 0u, 0u, 1u, 1u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
+        ASSERT_EQ(r.stats.tableMisses, 0u);
+        EXPECT_EQ(r.records[0], kIndices[2]) << "density factor " << factor;
+    }
 }
 
 // LodSelectionMode::Off, end to end on the GPU: the all-zero threshold table
@@ -1578,7 +2006,7 @@ TEST_P(BatchScatterComputeTest, OffModeZeroThresholdsDrawLod0WhereABudgetOfZeroD
     constexpr float kFarDistance = 100.0f;
     LodDispatchParams lod{};
     lod.projScaleY = 1.0f;
-    lod.cameraPos[2] = kFarDistance;
+    lod.cameraPos.z = kFarDistance;
 
     const auto dispatchAuto = [&](const LodDispatchParams& params)
     {
@@ -1750,9 +2178,9 @@ void BatchScatterComputeTest::ExpectConservativeBoundsPreserveReferenceSwitchesA
         }
         LodDispatchParams lod{};
         lod.projScaleY = 1.0f;
-        lod.cameraPos[0] = 11.0f;
-        lod.cameraPos[1] = -3.0f;
-        lod.cameraPos[2] = 7.0f + worldScale / sample.coverage;
+        lod.cameraPos.x = 11.0f;
+        lod.cameraPos.y = -3.0f;
+        lod.cameraPos.z = 7.0f + worldScale / sample.coverage;
         const auto r = Dispatch(table, total, 0u, 0u, 3u, 3u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
         ASSERT_EQ(r.stats.tableMisses, 0u);
         ASSERT_EQ(r.stats.overflows, 0u);
@@ -1773,6 +2201,143 @@ void BatchScatterComputeTest::ExpectConservativeBoundsPreserveReferenceSwitchesA
 TEST_P(BatchScatterComputeTest, ConservativeBoundsPreserveReferenceSwitchesAndBias)
 {
     ExpectConservativeBoundsPreserveReferenceSwitchesAndBias();
+}
+
+namespace
+{
+// A chain whose levels draw distinct index counts, so a record names its mesh and its level.
+GPUMesh MakePolicyMesh(uint32_t firstIndexCount, uint32_t lodCount, float boundingRadius)
+{
+    GPUMesh mesh{};
+    mesh.vertexCount    = 64u;
+    mesh.lodCount       = lodCount;
+    mesh.boundingRadius = boundingRadius;
+    uint32_t offset = 0u;
+    for (uint32_t level = 0u; level < lodCount; ++level)
+    {
+        mesh.lodIndexCount[level]  = firstIndexCount - 3u * level;
+        mesh.lodIndexOffset[level] = offset;
+        offset += mesh.lodIndexCount[level];
+    }
+    mesh.indexCount = mesh.lodIndexCount[0];
+    return mesh;
+}
+
+// The digest of the records, the indirection and the cursors that the scatter at e96e57c7dd wrote
+// for the scene of LevelPolicyRecordsStayByteIdentical. A change of the level policy that moves one
+// level, one size cull or one record byte changes it.
+constexpr uint64_t kLevelPolicyRecordsDigest = 6202792860901157399ull;
+} // namespace
+
+// The level policy at fixed inputs (four kinds of chain, 48 instances, biases, a size cull) writes
+// byte-identical records. Each instance has a row of its own, so the order of the atomics cannot
+// move a record.
+TEST_P(BatchScatterComputeTest, LevelPolicyRecordsStayByteIdentical)
+{
+    const float kDefaultTable[4] = {0.5f, 0.2f, 0.08f, 0.0f};
+    GPUMesh rows[4] = {MakePolicyMesh(300u, 3u, 1.0f), MakePolicyMesh(240u, 4u, 1.0f),
+                       MakePolicyMesh(180u, 1u, 1.0f), MakePolicyMesh(120u, 4u, 2.0f)};
+    {
+        const float levelError[4]    = {0.0f, 0.5f, 0.0087f, 0.0f};
+        const uint8_t slop[4] = {0, 1, 0, 0};
+        rows[0].lodFlags = Rendering::DeriveLODThresholds(levelError, slop, 3u, false, 1.0f, 1.0f,
+                                                          kDefaultTable, 4u, rows[0].lodThreshold);
+        rows[0].lodSseScaleCeil = Rendering::LodSseScaleCeil(1.0f, 1.0f);
+    }
+    for (uint32_t level = 0u; level < 4u; ++level)
+        rows[1].lodThreshold[level] = kDefaultTable[level];
+    rows[1].lodFlags         = kGPUMeshLodTightClassBit;
+    rows[1].lodCoverageScale = 0.75f;
+    {
+        const float levelError[4]    = {0.0f, 0.002f, 0.01f, 0.05f};
+        const uint8_t slop[4] = {0, 0, 0, 0};
+        rows[3].lodFlags = Rendering::DeriveLODThresholds(levelError, slop, 4u, false, 2.0f, 3.0f,
+                                                          kDefaultTable, 4u, rows[3].lodThreshold);
+        rows[3].lodSseScaleCeil = Rendering::LodSseScaleCeil(2.0f, 3.0f);
+    }
+    ASSERT_NE(rows[0].lodFlags & kGPUMeshLodSseSlotMask, 0u);
+    ASSERT_NE(rows[3].lodFlags & kGPUMeshLodSseSlotMask, 0u);
+    uint32_t meshIds[4];
+    for (uint32_t slot = 0u; slot < 4u; ++slot)
+        meshIds[slot] = m_Scene->AddMesh(rows[slot]);
+
+    LodDispatchParams lod{};
+    lod.projScaleY                  = 1.3f;
+    lod.cameraPos.x                 = 0.25f;
+    lod.cameraPos.y                 = 1.0f;
+    lod.cameraPos.z                 = -2.0f;
+    lod.sseThresholdToCoverage      = Rendering::LodSseThresholdToCoverage(902u, 10.0f);
+    lod.sseThresholdToCoverageTight = Rendering::LodSseThresholdToCoverage(902u, 7.5f);
+    lod.lodBiasGlobal               = 0.25f;
+    lod.smallCullCoverage           = 0.004f;
+
+    constexpr uint32_t kInstanceCount = 48u;
+    const float kInstanceBias[3] = {-1.0f, 0.0f, 0.5f};
+    for (uint32_t instanceId = 0u; instanceId < kInstanceCount; ++instanceId)
+    {
+        const GPUMesh& row = rows[instanceId % 4u];
+        GPUInstance instance = MakeInstance(instanceId, meshIds[instanceId % 4u]);
+        instance.boundingCenter = {0.75f * static_cast<float>(static_cast<int>(instanceId % 7u) - 3),
+                                   0.5f * static_cast<float>(instanceId % 3u), 0.4f * std::pow(1.22f, static_cast<float>(instanceId))};
+        instance.boundingRadius = row.boundingRadius * (0.5f + 0.25f * static_cast<float>(instanceId % 5u));
+        instance.lodBias        = kInstanceBias[instanceId % 3u];
+        m_Scene->AddInstance(instance);
+
+        // No input sits within 0.1% of a switch point or the cull, so float rounding on another GPU
+        // cannot move a level.
+        const double dx = lod.cameraPos.x - instance.boundingCenter.x;
+        const double dy = lod.cameraPos.y - instance.boundingCenter.y;
+        const double dz = lod.cameraPos.z - instance.boundingCenter.z;
+        const double biased = instance.boundingRadius * lod.projScaleY / std::sqrt(dx * dx + dy * dy + dz * dz) *
+                              std::exp2(instance.lodBias + lod.lodBiasGlobal);
+        EXPECT_GT(std::abs(biased / lod.smallCullCoverage - 1.0), 1e-3) << "instance " << instanceId;
+        const bool tight = (row.lodFlags & kGPUMeshLodTightClassBit) != 0u;
+        float prevEff = Rendering::kLodEffNone;
+        for (uint32_t level = 0u; level < row.lodCount; ++level)
+        {
+            prevEff = Rendering::LodEffectiveThreshold(
+                row.lodThreshold[level], ((row.lodFlags >> level) & 1u) != 0u,
+                tight ? lod.sseThresholdToCoverageTight : lod.sseThresholdToCoverage, row.lodSseScaleCeil, prevEff);
+            if (prevEff > 0.0f)
+                EXPECT_GT(std::abs(biased * row.lodCoverageScale / prevEff - 1.0), 1e-3)
+                    << "instance " << instanceId << " level " << level;
+        }
+    }
+
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(table.size(), kInstanceCount);
+    const auto r = Dispatch(table, total, 0u, 0u, kInstanceCount, kInstanceCount, 0u, {}, GE_LOD_AUTO_SELECT, {}, 0u, lod);
+    ASSERT_EQ(r.stats.tableMisses, 0u);
+    ASSERT_EQ(r.stats.overflows, 0u);
+
+    std::set<uint32_t> levelsSeen[4];
+    uint32_t culled = 0u;
+    std::string levels;
+    for (uint32_t row = 0u; row < kInstanceCount; ++row)
+    {
+        if (r.cursors[row] == 0u)
+        {
+            ++culled;
+            continue;
+        }
+        const uint32_t instance = r.indirection[table[row].recordOffset];
+        const uint32_t mesh = instance % 4u;
+        const uint32_t indexCount = r.records[table[row].recordOffset * kDrawRecordUints];
+        const uint32_t level = (rows[mesh].lodIndexCount[0] - indexCount) / 3u;
+        levelsSeen[mesh].insert(level);
+        levels += " " + std::to_string(instance) + ":L" + std::to_string(level);
+    }
+    EXPECT_EQ(levelsSeen[0], (std::set<uint32_t>{0u, 1u, 2u}));
+    EXPECT_EQ(levelsSeen[1], (std::set<uint32_t>{1u, 2u, 3u})) << "the coverage scale holds LOD0 back";
+    EXPECT_GE(levelsSeen[3].size(), 3u);
+    EXPECT_GE(culled, 3u);
+    EXPECT_GE(kInstanceCount - culled, 24u);
+
+    uint64_t digest = Hashing::Fnv1a64(r.records.data(), r.records.size() * sizeof(uint32_t));
+    digest = Hashing::Fnv1a64(r.indirection.data(), r.indirection.size() * sizeof(uint32_t), digest);
+    digest = Hashing::Fnv1a64(r.cursors.data(), r.cursors.size() * sizeof(uint32_t), digest);
+    EXPECT_EQ(digest, kLevelPolicyRecordsDigest) << "culled " << culled << ", drawn" << levels;
 }
 
 // The deformation margin at the frustum cull: material 0 deforms, material 1
@@ -1854,7 +2419,7 @@ TEST_P(BatchScatterComputeTest, DeformationMarginWidensTheCullSphereAndLeavesThe
     // Coverage R / distance just under the 0.4 threshold: level 1.
     LodDispatchParams lod{};
     lod.projScaleY = 1.0f;
-    lod.cameraPos[2] = 0.5f + kRadius / 0.396f;
+    lod.cameraPos.z = 0.5f + kRadius / 0.396f;
     auto run = [&](float envelope)
     {
         m_CullDeformationMargins = {envelope, 0.0f};
@@ -1921,7 +2486,7 @@ TEST_P(BatchScatterComputeTest, ConservativeBoundsPreserveReferenceHysteresis)
         SeedPrevLod(2u, sample.previous);
         LodDispatchParams lod{};
         lod.projScaleY = 1.0f;
-        lod.cameraPos[2] = sample.distance;
+        lod.cameraPos.z = sample.distance;
         lod.hysteresisBand = kHystBand;
         const auto r = Dispatch(table, total, 0u, 0u, 2u, 2u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
         ASSERT_EQ(r.stats.tableMisses, 0u);
@@ -1986,7 +2551,7 @@ TEST_P(BatchScatterComputeTest, ConservativeBoundsPreserveSseReferenceAndCeiling
             EXPECT_LE(expected, uncapped) << "the cap must never pick a coarser level";
             LodDispatchParams lod{};
             lod.projScaleY = 1;
-            lod.cameraPos[2] = 1.0f / coverage;
+            lod.cameraPos.z = 1.0f / coverage;
             lod.sseThresholdToCoverage = factor;
             lod.sseThresholdToCoverageTight = factor;
             const auto r = Dispatch(table, total, 0u, 0u, 2u, 2u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
@@ -2025,7 +2590,7 @@ TEST_P(BatchScatterComputeTest, DegenerateReferenceKeepsZeroCoverageAndForcedLod
         SCOPED_TRACE(forced);
         LodDispatchParams lod{};
         lod.projScaleY = 1;
-        lod.cameraPos[2] = .01f; // unscaled conservative coverage would select LOD0
+        lod.cameraPos.z = .01f; // unscaled conservative coverage would select LOD0
         const uint32_t expected = forced == 0xFFFFFFFFu ? 3u : std::min(forced, 3u);
         const auto r = Dispatch(table, total, 0u, 0u, 2u, 2u, 0u, {}, forced, {}, 0u, lod);
         ASSERT_EQ(r.stats.tableMisses, 0u);
@@ -2059,7 +2624,7 @@ TEST_P(BatchScatterComputeTest, SmallObjectCullUsesConservativeCoverageBeforeRef
     ASSERT_EQ(table.size(), 2u);
     LodDispatchParams lod{};
     lod.projScaleY = 1;
-    lod.cameraPos[2] = 12;
+    lod.cameraPos.z = 12;
     lod.smallCullCoverage = .2f;
     const auto r = Dispatch(table, total, 0u, 0u, 2u, 2u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
     ASSERT_EQ(r.stats.tableMisses, 0u);
@@ -2089,7 +2654,7 @@ TEST_P(BatchScatterComputeTest, LodBandOffIgnoresHistoryEntirely)
     SeedPrevLod(1u, 1u);
     LodDispatchParams lod{};
     lod.projScaleY     = 1.0f;
-    lod.cameraPos[0]   = kInBandDist;
+    lod.cameraPos.x    = kInBandDist;
     lod.hysteresisBand = 0.0f;
     const auto r = Dispatch(table, total, 0u, 0u, 1u, 1u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
     EXPECT_EQ(r.stats.tableMisses, 0u);
@@ -2111,7 +2676,7 @@ TEST_P(BatchScatterComputeTest, LodBandWithoutUsableHistoryTakesTheStatelessPick
 
     LodDispatchParams lod{};
     lod.projScaleY     = 1.0f;
-    lod.cameraPos[0]   = kInBandDist; // stateless says LOD0
+    lod.cameraPos.x    = kInBandDist; // stateless says LOD0
     lod.hysteresisBand = kHystBand;
 
     for (const uint32_t seed : {GPUDrawStreamBuilder::kLodNoHistory, 2u, 7u})
@@ -2137,7 +2702,7 @@ TEST_P(BatchScatterComputeTest, LodBandJumpsAllRequiredLevelsInOneStep)
 
     LodDispatchParams lod{};
     lod.projScaleY     = 1.0f;
-    lod.cameraPos[0]   = kMultiNearDist;
+    lod.cameraPos.x    = kMultiNearDist;
     lod.hysteresisBand = kHystBand;
 
     SeedPrevLod(1u, 3u); // was the coarsest level
@@ -2175,7 +2740,7 @@ TEST_P(BatchScatterComputeTest, LodBandConvergesToAFixedPointInOneStep)
         for (const uint32_t seed : {GPUDrawStreamBuilder::kLodNoHistory, 0u, 1u, 3u})
         {
             SeedPrevLod(2u, seed);
-            lod.cameraPos[0] = dist;
+            lod.cameraPos.x = dist;
             const auto first = Dispatch(table, total, 0u, 0u, 2u, 2u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
             const auto second = Dispatch(table, total, 0u, 0u, 2u, 2u, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
             for (uint32_t i = 0; i < 2u; ++i)
@@ -2225,7 +2790,7 @@ void BatchScatterComputeTest::ExpectLodBandHistoryIsIndexedPerInstanceNotPerSlot
 
     LodDispatchParams lod{};
     lod.projScaleY     = 1.0f;
-    lod.cameraPos[0]   = kInBandDist;
+    lod.cameraPos.x    = kInBandDist;
     lod.hysteresisBand = kHystBand;
 
     const auto r = Dispatch(table, total, kCursorBase, kRecordBase,
@@ -2575,6 +3140,10 @@ class GroupCompactComputeTest : public BatchScatterComputeTest
                                              0, historyCount * sizeof(uint32_t));
         m_Device->UpdateStorageBufferBinding(scatterDS, 13, m_Rendered[m_RenderedCurrentIndex], 0,
                                              historyCount * sizeof(uint32_t));
+        ScatterSliceLevel sliceLevel{};
+        sliceLevel.forceLod = GE_LOD_AUTO_SELECT;
+        BindSliceLevel(scatterDS, sliceLevel);
+        BindFarSpheres(scatterDS, instanceCount);
 
         DescriptorSetDesc compactDesc{};
         compactDesc.layout    = GPUDrawStreamBuilder::MakeGroupCompactDescriptorSetLayout();
@@ -2599,7 +3168,6 @@ class GroupCompactComputeTest : public BatchScatterComputeTest
         pc.recordBase      = 0u; // staging block
         pc.disableVisCheck = visible.empty() ? 1u : 0u;
         pc.viewWorldKey    = 0u;
-        pc.forceLod        = 0xFFFFFFFFu;
         pc.classMode       = 0u;
         pc.statsBase       = 0u;
         pc.meshGroupMode   = 1u;
@@ -3148,6 +3716,78 @@ uint32_t FadeInstanceOf(uint32_t indirectionWord)
 }
 } // namespace
 
+namespace
+{
+// Split layout for the two-row class split scene: a head, a static and a dynamic cursor half
+// (one cursor per row each), and a head, a static and a dynamic record block of the table's total.
+constexpr uint32_t kSplitHalf          = 2u;
+constexpr uint32_t kSplitRecords       = 5u;
+constexpr uint32_t kSplitCursorSlots   = 3u * kSplitHalf;
+constexpr uint32_t kSplitRecordSlots   = 3u * kSplitRecords;
+
+LodDispatchParams ClassSplitParams()
+{
+    LodDispatchParams lod{};
+    lod.staticCursorBase  = kSplitHalf;
+    lod.staticRecordBase  = kSplitRecords;
+    lod.dynamicCursorBase = 2u * kSplitHalf;
+    lod.dynamicRecordBase = 2u * kSplitRecords;
+    return lod;
+}
+} // namespace
+
+// Full mode of a kept cascade draws the head block, so the split must leave it as it was: the same
+// draws in the same rows, the same counts, and the class copies are not counted as drawn triangles.
+void BatchScatterComputeTest::ExpectCasterClassSplitLeavesTheHeadDrawListAsItIs()
+{
+    const ClassSplitScene scene = AddClassSplitScene();
+    ASSERT_EQ(scene.total, kSplitRecords);
+    const auto off = Dispatch(scene.table, scene.total, 0u, 0u, kSplitCursorSlots, kSplitRecordSlots);
+    const auto on  = Dispatch(scene.table, scene.total, 0u, 0u, kSplitCursorSlots, kSplitRecordSlots,
+                              /*classMode=*/0u, /*materialColorClass=*/{}, /*forceLod=*/0xFFFFFFFFu,
+                              /*meshPoolGroup=*/{}, /*meshGroupMode=*/0u, ClassSplitParams());
+    EXPECT_EQ(on.stats.overflows, 0u);
+    for (uint32_t row = 0; row < scene.table.size(); ++row)
+        EXPECT_EQ(on.cursors[row], off.cursors[row]) << "row " << row;
+    EXPECT_TRUE(std::ranges::equal(BlockDraws(on, scene.table, 0u, 0u), BlockDraws(off, scene.table, 0u, 0u)));
+    EXPECT_EQ(on.stats.drawnTriangles, off.stats.drawnTriangles) << "a class copy is not a drawn triangle";
+    for (uint32_t c = kSplitHalf; c < kSplitCursorSlots; ++c)
+        EXPECT_EQ(off.cursors[c], 0u) << "with the split off no class cursor moves";
+}
+
+TEST_P(BatchScatterComputeTest, CasterClassSplitLeavesTheHeadDrawListAsItIs)
+{
+    ExpectCasterClassSplitLeavesTheHeadDrawListAsItIs();
+}
+
+// Each head record has exactly one copy, in the block of its class: a bit-9 caster never lands in
+// the static block that a kept cascade restores, and a static caster never in the dynamic block.
+TEST_P(BatchScatterComputeTest, CasterClassSplitPutsEachHeadRecordInTheBlockOfItsClass)
+{
+    const ClassSplitScene scene = AddClassSplitScene();
+    ASSERT_EQ(scene.total, kSplitRecords);
+    const LodDispatchParams split = ClassSplitParams();
+    const auto r = Dispatch(scene.table, scene.total, 0u, 0u, kSplitCursorSlots, kSplitRecordSlots,
+                            /*classMode=*/0u, /*materialColorClass=*/{}, /*forceLod=*/0xFFFFFFFFu,
+                            /*meshPoolGroup=*/{}, /*meshGroupMode=*/0u, split);
+    const auto head     = BlockDraws(r, scene.table, 0u, 0u);
+    const auto statics  = BlockDraws(r, scene.table, split.staticCursorBase, split.staticRecordBase);
+    const auto dynamics = BlockDraws(r, scene.table, split.dynamicCursorBase, split.dynamicRecordBase);
+    ASSERT_EQ(head.Size(), scene.total);
+    EXPECT_EQ(statics.Size() + dynamics.Size(), head.Size());
+    for (const auto& [instance, draw] : head)
+    {
+        const bool dynamic = scene.dynamicInstances.contains(instance);
+        const auto& own    = dynamic ? dynamics : statics;
+        const auto& other  = dynamic ? statics : dynamics;
+        ASSERT_TRUE(own.Contains(instance)) << "instance " << instance << " has no copy in its class block";
+        EXPECT_EQ(*own.Find(instance), draw) << "instance " << instance;
+        EXPECT_FALSE(other.Contains(instance))
+            << "instance " << instance << (dynamic ? " is dynamic and landed in the static block"
+                                                   : " is static and landed in the dynamic block");
+    }
+}
+
 // The A/B guarantee every measurement lane depends on: with the duration at 0,
 // a seeded state that WOULD produce a fade must be ignored ENTIRELY — same
 // record count, same record bytes, same indirection words, same cursor.
@@ -3165,7 +3805,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeOffIsByteIdenticalToNoCrossfade)
 
     LodDispatchParams lod{};
     lod.projScaleY   = 1.0f;
-    lod.cameraPos[2] = kFadeFarDist; // selects LOD1
+    lod.cameraPos.z = kFadeFarDist; // selects LOD1
     lod.nowSeconds   = 0.1f;         // mid-fade if the feature were on
     lod.tailCursorBase = kFadeTailCursor;
     lod.tailRecordBase = kFadeTailRecordBase;
@@ -3211,7 +3851,7 @@ void BatchScatterComputeTest::ExpectCrossfadeLevelChangeEmitsItsPairIntoTheTailN
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist;
+    lod.cameraPos.z       = kFadeFarDist;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 10.0f;
     lod.tailCursorBase     = kFadeTailCursor;
@@ -3295,7 +3935,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeFirstTouchAdoptsItsPickInsteadOfFadingI
 
     // Arm 1 — the first pick is LOD0: no transition, one opaque head record, and
     // the sentinel replaced by the settled state it just adopted.
-    lod.cameraPos[2] = kFadeNearDist;
+    lod.cameraPos.z = kFadeNearDist;
     const auto nearArm = Dispatch(table, total, 0u, 0u, kFadeCursorSlots, kFadeRecordSlots,
                                   /*classMode=*/0u, /*materialColorClass=*/{},
                                   /*forceLod=*/0xFFFFFFFFu, /*meshPoolGroup=*/{},
@@ -3312,7 +3952,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeFirstTouchAdoptsItsPickInsteadOfFadingI
     // the sentinel exists for: it must claim a HEAD record at the level it
     // picked, never a tail pair fading in from a level it never displayed.
     SeedLodFade(std::vector<LodFadeState>{kNoHistory});
-    lod.cameraPos[2] = kFadeFarDist;
+    lod.cameraPos.z = kFadeFarDist;
     const auto farArm = Dispatch(table, total, 0u, 0u, kFadeCursorSlots, kFadeRecordSlots,
                                  /*classMode=*/0u, /*materialColorClass=*/{},
                                  /*forceLod=*/0xFFFFFFFFu, /*meshPoolGroup=*/{},
@@ -3349,7 +3989,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeStateWriteIsIdempotent)
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist;
+    lod.cameraPos.z       = kFadeFarDist;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 7.5f;
     lod.tailCursorBase     = kFadeTailCursor;
@@ -3385,7 +4025,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeReversalReflectsElapsedTimeInsteadOfRes
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeNearDist; // selection reverses to LOD0
+    lod.cameraPos.z       = kFadeNearDist; // selection reverses to LOD0
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = kNow;
     lod.tailCursorBase     = kFadeTailCursor;
@@ -3433,7 +4073,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeTailExhaustionFallsBackToOneOpaqueHeadR
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist;
+    lod.cameraPos.z       = kFadeFarDist;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 3.0f;
     lod.tailCursorBase     = kFadeTailCursor;
@@ -3472,7 +4112,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeCompletionReturnsToASingleOpaqueRecord)
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist; // still selects LOD1 == toLod
+    lod.cameraPos.z       = kFadeFarDist; // still selects LOD1 == toLod
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = kFadeDuration * 4.0f;
     lod.tailCursorBase     = kFadeTailCursor;
@@ -3513,7 +4153,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeStateIsPerInstance)
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist; // both select LOD1
+    lod.cameraPos.z       = kFadeFarDist; // both select LOD1
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 5.0f;
     lod.tailCursorBase     = kFadeTailCursor;
@@ -3575,7 +4215,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeTailOverflowPopsTheSurplusWithoutLosing
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist;
+    lod.cameraPos.z       = kFadeFarDist;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 4.0f;
     lod.tailCursorBase    = kTailCursor;
@@ -3635,7 +4275,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeOddTailCapacityLeavesItsLastSlotUnwritt
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist;
+    lod.cameraPos.z       = kFadeFarDist;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 6.0f;
     lod.tailCursorBase    = kTailCursor;
@@ -3675,7 +4315,7 @@ TEST_P(BatchScatterComputeTest, CrossfadeSkipsForcedLevelSlices)
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[2]      = kFadeFarDist;
+    lod.cameraPos.z       = kFadeFarDist;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 2.0f;
     lod.tailCursorBase     = kFadeTailCursor;
@@ -3716,7 +4356,7 @@ TEST_P(BatchScatterComputeTest, HysteresisHoldStartsNoCrossfade)
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[0]      = kInBandDist; // loose pick = LOD0; banded pick holds LOD1
+    lod.cameraPos.x       = kInBandDist; // loose pick = LOD0; banded pick holds LOD1
     lod.hysteresisBand    = kHystBand;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 10.0f;
@@ -3751,7 +4391,7 @@ TEST_P(BatchScatterComputeTest, HysteresisReleaseFadesFromTheHeldLevel)
 
     LodDispatchParams lod{};
     lod.projScaleY        = 1.0f;
-    lod.cameraPos[0]      = kNearDist; // coverage clears threshold*(1+band): banded pick = LOD0
+    lod.cameraPos.x       = kNearDist; // coverage clears threshold*(1+band): banded pick = LOD0
     lod.hysteresisBand    = kHystBand;
     lod.crossfadeDuration = kFadeDuration;
     lod.nowSeconds        = 10.0f;
@@ -3797,7 +4437,7 @@ LodDispatchParams HistoryLod(float dist)
 {
     LodDispatchParams lod{};
     lod.projScaleY      = 1.0f;
-    lod.cameraPos[0]    = dist;
+    lod.cameraPos.x     = dist;
     lod.renderedHistory = true;
     return lod;
 }
@@ -4068,6 +4708,114 @@ TEST_P(BatchScatterComputeTest, RenderedHistoryAgreesWithTheDwellBandAndLeavesIt
         << "the recorded level is the level the band held, not the stateless pick";
 }
 
+namespace
+{
+// The digest of AnUngroupedInstanceDrawsTodaysRecordsToTheByte's two dispatches as the scatter at
+// bf229fc493 wrote them, before the far decision existed.
+constexpr uint64_t kUngroupedRecordsDigest = 3537940970742697056ull;
+
+// The distances of the byte scene: none within 0.1% of a switch point or a band gate of its chain.
+constexpr float kUngroupedDistance[8] = {1.8f, 3.0f, 4.5f, 7.0f, 9.0f, 11.0f, 15.0f, 30.0f};
+constexpr float kUngroupedBias[3] = {0.0f, 0.5f, -0.5f};
+constexpr uint32_t kUngroupedInstances = 24u;
+} // namespace
+
+// A row with no far terms selects, fades, holds its band, records its history and splits its caster
+// class to the byte as the scatter did before the far decision, in a slice whose far inputs are live.
+// Each instance has a row of its own with room for a pair, so the order of the atomics cannot move a record.
+TEST_P(BatchScatterComputeTest, AnUngroupedInstanceDrawsTodaysRecordsToTheByte)
+{
+    const uint32_t meshIds[3] = {m_Scene->AddMesh(MakeCrossfadeMesh()), m_Scene->AddMesh(MakeMultiLevelHysteresisMesh()),
+                                 AddMeshRow(9u)};
+    const uint32_t lodCounts[3] = {2u, 4u, 1u};
+    const std::vector<float> switches[3] = {{kFadeThreshold0}, {0.4f, 0.2f, 0.1f}, {}};
+
+    LodDispatchParams camera{};
+    camera.projScaleY        = 1.0f;
+    camera.crossfadeDuration = kFadeDuration;
+    camera.nowSeconds        = 10.0f;
+    camera.hysteresisBand    = kHystBand;
+    camera.densityToCoverage = 0.002f;
+    camera.pixelsToCoverage  = 0.002f;
+    camera.renderedHistory   = true;
+    camera.tailCursorBase    = kUngroupedInstances;
+    camera.tailRecordBase    = 2u * kUngroupedInstances;
+
+    std::vector<LodFadeState> fades;
+    std::vector<uint32_t> prevLods;
+    std::vector<uint32_t> rendered;
+    for (uint32_t instanceId = 0u; instanceId < kUngroupedInstances; ++instanceId)
+    {
+        const uint32_t kind = instanceId % 3u;
+        const uint32_t flags = (instanceId % 4u == 1u) ? kInstanceFlagShadowDynamic : 0u;
+        GPUInstance instance = MakeInstance(instanceId + 1u, meshIds[kind], flags);
+        instance.boundingCenter = {0.3f * static_cast<float>(instanceId % 5u),
+                                   0.2f * static_cast<float>(instanceId % 3u), kUngroupedDistance[instanceId % 8u]};
+        instance.lodBias = kUngroupedBias[(instanceId / 3u) % 3u];
+        m_Scene->AddInstance(instance);
+
+        const float coverage = std::exp2(instance.lodBias) / instance.boundingCenter.Length();
+        for (const float threshold : switches[kind])
+            for (const float gate : {threshold, threshold * (1.0f + kHystBand)})
+                EXPECT_GT(std::abs(coverage / gate - 1.0f), 1e-3f) << "instance " << instanceId << " sits on a switch";
+
+        const uint32_t coarsest = lodCounts[kind] - 1u;
+        const LodFadeState fadeSeeds[4] = {NoHistoryFadeState(), {PackFadeLevels(0u, 0u), 0.0f},
+                                           {PackFadeLevels(coarsest, coarsest), 0.0f},
+                                           {PackFadeLevels(0u, 1u), 9.9f}};
+        fades.push_back(fadeSeeds[(instanceId / 3u) % 4u]);
+        prevLods.push_back(instanceId % 5u == 0u ? GPUDrawStreamBuilder::kLodNoHistory : instanceId % 5u - 1u);
+        rendered.push_back(instanceId % 6u == 0u ? GPUDrawStreamBuilder::kLodNoHistory
+                                        : MakeRenderedEntry(instanceId % 4u, instanceId % 2u == 0u, false));
+    }
+    uint32_t total = 0u;
+    auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(table.size(), kUngroupedInstances);
+    for (uint32_t row = 0u; row < table.size(); ++row)
+    {
+        table[row].capacity     = 2u;
+        table[row].recordOffset = 2u * row;
+    }
+    total = 2u * kUngroupedInstances;
+
+    SeedLodFade(fades);
+    SeedPrevLod(prevLods);
+    SeedRenderedHistory(rendered);
+    const auto cameraSlice = Dispatch(table, total, 0u, 0u, 2u * kUngroupedInstances, 2u * total, 0u, {},
+                                      GE_LOD_AUTO_SELECT, {}, 0u, camera);
+    ASSERT_EQ(cameraSlice.stats.tableMisses, 0u);
+    ASSERT_EQ(cameraSlice.stats.overflows, 0u);
+
+    LodDispatchParams split{};
+    split.projScaleY        = 1.0f;
+    split.densityToCoverage = camera.densityToCoverage;
+    split.staticCursorBase  = kUngroupedInstances;
+    split.staticRecordBase  = total;
+    split.dynamicCursorBase = 2u * kUngroupedInstances;
+    split.dynamicRecordBase = 2u * total;
+    const auto casterSlice = Dispatch(table, total, 0u, 0u, 3u * kUngroupedInstances, 3u * total, 0u, {},
+                                      GE_LOD_AUTO_SELECT, {}, 0u, split);
+    ASSERT_EQ(casterSlice.stats.tableMisses, 0u);
+    ASSERT_EQ(casterSlice.stats.overflows, 0u);
+
+    uint32_t tailPairs = 0u;
+    for (uint32_t row = 0u; row < kUngroupedInstances; ++row)
+        tailPairs += cameraSlice.cursors[camera.tailCursorBase + row] / 2u;
+    EXPECT_GE(tailPairs, 3u) << "the scene must fade, or the tail is not pinned";
+
+    uint64_t digest = Hashing::Fnv1a64(cameraSlice.records.data(), cameraSlice.records.size() * sizeof(uint32_t));
+    digest = Hashing::Fnv1a64(cameraSlice.indirection.data(), cameraSlice.indirection.size() * sizeof(uint32_t), digest);
+    digest = Hashing::Fnv1a64(cameraSlice.cursors.data(), cameraSlice.cursors.size() * sizeof(uint32_t), digest);
+    digest = Hashing::Fnv1a64(cameraSlice.prevLod.data(), cameraSlice.prevLod.size() * sizeof(uint32_t), digest);
+    digest = Hashing::Fnv1a64(cameraSlice.lodFade.data(), cameraSlice.lodFade.size() * sizeof(LodFadeState), digest);
+    digest = Hashing::Fnv1a64(cameraSlice.renderedCurrent.data(),
+                              cameraSlice.renderedCurrent.size() * sizeof(uint32_t), digest);
+    digest = Hashing::Fnv1a64(casterSlice.records.data(), casterSlice.records.size() * sizeof(uint32_t), digest);
+    digest = Hashing::Fnv1a64(casterSlice.indirection.data(), casterSlice.indirection.size() * sizeof(uint32_t), digest);
+    digest = Hashing::Fnv1a64(casterSlice.cursors.data(), casterSlice.cursors.size() * sizeof(uint32_t), digest);
+    EXPECT_EQ(digest, kUngroupedRecordsDigest) << "tail pairs " << tailPairs;
+}
+
 INSTANTIATE_TEST_SUITE_P(
     GroupCompactVariants, GroupCompactComputeTest,
     ::testing::Values(ScatterVariant{false, false}, ScatterVariant{true, false}),
@@ -4141,6 +4889,343 @@ TEST_P(BatchScatterStatsTest, CrossfadeLevelChangeEmitsItsPairIntoTheTailNotTheH
     ExpectCrossfadeLevelChangeEmitsItsPairIntoTheTailNotTheHead();
 }
 
+TEST_P(BatchScatterStatsTest, CasterClassSplitLeavesTheHeadDrawListAsItIs)
+{
+    ExpectCasterClassSplitLeavesTheHeadDrawListAsItIs();
+}
+
+// Instance i of the slice-level scene draws (k + 1) * 5^i triangles at level k. So the drawn
+// triangle count of a slice holds one base-5 digit per instance: 0 when the instance draws
+// nothing, else its level + 1. Twelve instances keep the sum below 2^32.
+constexpr uint32_t kSliceLevelInstances = 12u;
+constexpr uint32_t kSliceLevelDigitBase = 5u;
+constexpr uint32_t kSliceLevelViewId = 1u;
+// The view of an orthographic camera, beside the perspective camera of kSliceLevelViewId.
+constexpr uint32_t kSliceLevelOrthographicViewId = 2u;
+// A slice is keyed by any byte. These are the keys of a spot light and of the first point-shadow
+// face in RenderServices (RenderServicesDetail.h).
+constexpr uint8_t kSpotSliceKey = 0xFDu;
+constexpr uint8_t kPointFaceSliceKey = 0x10u;
+
+uint32_t SliceLevelDigitWeight(uint32_t instance)
+{
+    uint32_t weight = 1u;
+    for (uint32_t i = 0u; i < instance; ++i)
+        weight *= kSliceLevelDigitBase;
+    return weight;
+}
+
+// A four-level chain of one of three kinds, by instance: coverage slots, screen-space-error slots,
+// and screen-space-error slots of the tight class.
+GPUMesh MakeSliceLevelMesh(uint32_t instance)
+{
+    GPUMesh mesh{};
+    mesh.vertexCount    = 64u;
+    mesh.lodCount       = GE_LOD_MAX_LEVELS;
+    mesh.boundingRadius = 1.0f;
+    const uint32_t weight = SliceLevelDigitWeight(instance);
+    uint32_t offset = 0u;
+    for (uint32_t level = 0u; level < mesh.lodCount; ++level)
+    {
+        mesh.lodIndexCount[level]  = 3u * (level + 1u) * weight;
+        mesh.lodIndexOffset[level] = offset;
+        offset += mesh.lodIndexCount[level];
+    }
+    mesh.indexCount = mesh.lodIndexCount[0];
+
+    const float kDefaultTable[GE_LOD_MAX_LEVELS] = {0.5f, 0.2f, 0.08f, 0.0f};
+    if (instance % 3u == 0u)
+    {
+        std::copy(std::begin(kDefaultTable), std::end(kDefaultTable), mesh.lodThreshold);
+        return mesh;
+    }
+    const float levelError[GE_LOD_MAX_LEVELS] = {0.0f, 0.002f, 0.01f, 0.05f};
+    const uint8_t slop[GE_LOD_MAX_LEVELS]     = {0, 0, 0, 0};
+    mesh.lodFlags = Rendering::DeriveLODThresholds(levelError, slop, GE_LOD_MAX_LEVELS, false, 2.0f, 3.0f,
+                                                   kDefaultTable, GE_LOD_MAX_LEVELS, mesh.lodThreshold);
+    mesh.lodSseScaleCeil = Rendering::LodSseScaleCeil(2.0f, 3.0f);
+    if (instance % 3u == 2u)
+        mesh.lodFlags |= kGPUMeshLodTightClassBit;
+    return mesh;
+}
+
+// Each instance has a batch of its own. The shadow table keys a material-dependent caster by
+// its material, so the shadow slices find the same batches.
+GPUInstance MakeSliceLevelInstance(uint32_t instance, uint32_t meshIndex)
+{
+    const float kInstanceBias[3] = {-1.0f, 0.0f, 0.5f};
+    GPUInstance result{};
+    result.materialIndex  = instance;
+    result.meshIndex      = meshIndex;
+    result.flags          = kInstanceFlagDepthMaterialDependent;
+    result.boundingRadius = 1.0f;
+    result.lodBias        = kInstanceBias[(instance / 2u) % 3u];
+    result.boundingCenter = {0.3f * (static_cast<float>(instance % 5u) - 2.0f), 0.2f * static_cast<float>(instance % 3u),
+                             0.6f * std::pow(1.42f, static_cast<float>(instance))};
+    return result;
+}
+
+struct SliceLevelCase
+{
+    uint8_t                                cascade;
+    GPUDrawStreamBuilder::SliceTable       table;
+    GPUDrawStreamBuilder::ViewLODParams    lod;
+    uint32_t                               viewId = kSliceLevelViewId;
+};
+
+// A camera slice with every level input set, four cascades that select from frozen eyes with a
+// shadow bias each, a spot slice with its own budget, a point face that forces a level, and the
+// camera slice of an orthographic view. Every slice asks for the dwell band. Only the camera slices
+// bind history, so the others read a band of 0.
+std::vector<SliceLevelCase> MakeSliceLevelCases()
+{
+    using SliceTable = GPUDrawStreamBuilder::SliceTable;
+    GPUDrawStreamBuilder::ViewLODParams camera{};
+    camera.cameraPos                   = Vector3(0.25f, 1.0f, -2.0f);
+    camera.projection.ScaleY           = 1.3f;
+    camera.lodBiasGlobal               = 0.25f;
+    camera.smallCullCoverage           = 0.09f;
+    camera.sseThresholdToCoverage      = Rendering::LodSseThresholdToCoverage(902u, 10.0f);
+    camera.sseThresholdToCoverageTight = Rendering::LodSseThresholdToCoverage(902u, 7.5f);
+    camera.lodHysteresisBand           = 0.25f;
+    std::vector<SliceLevelCase> cases{{GPUDrawStreamBuilder::kCascadeIndexNone, SliceTable::Color, camera}};
+
+    GPUDrawStreamBuilder::ViewLODParams shadow = camera;
+    shadow.smallCullCoverage = 0.0f;
+    for (uint8_t cascade = 0u; cascade < 4u; ++cascade)
+    {
+        GPUDrawStreamBuilder::ViewLODParams frozen = shadow;
+        frozen.cameraPos     = Vector3(0.0f, 2.0f, -2.0f - 3.0f * static_cast<float>(cascade));
+        frozen.projection.ScaleY = 1.3f + 0.2f * static_cast<float>(cascade);
+        frozen.lodBiasGlobal = -0.25f - 0.5f * static_cast<float>(cascade);
+        cases.push_back({cascade, SliceTable::Shadow, frozen});
+    }
+
+    GPUDrawStreamBuilder::ViewLODParams spot = shadow;
+    spot.cameraPos                   = Vector3(1.0f, 0.5f, -1.0f);
+    spot.projection.ScaleY           = 0.9f;
+    spot.lodBiasGlobal               = 0.75f;
+    spot.sseThresholdToCoverage      = Rendering::LodSseThresholdToCoverage(902u, 20.0f);
+    spot.sseThresholdToCoverageTight = Rendering::LodSseThresholdToCoverage(902u, 12.0f);
+    cases.push_back({kSpotSliceKey, SliceTable::Shadow, spot});
+
+    GPUDrawStreamBuilder::ViewLODParams pointFace = shadow;
+    pointFace.cameraPos = Vector3(0.0f, 0.0f, 5.0f);
+    pointFace.forceLod  = 2u;
+    cases.push_back({kPointFaceSliceKey, SliceTable::Shadow, pointFace});
+
+    // Clip w is 1, so every instance covers radius * ScaleY at its distance.
+    GPUDrawStreamBuilder::ViewLODParams orthographic = camera;
+    orthographic.projection = Rendering::LodProjection{0.14f, 0.0f, 1.0f};
+    cases.push_back({GPUDrawStreamBuilder::kCascadeIndexNone, SliceTable::Color, orthographic,
+                     kSliceLevelOrthographicViewId});
+    return cases;
+}
+
+// What each slice draws: one character per instance, its level or '-' when it draws nothing, and
+// the slice's size-cull and level-change counts.
+struct SliceLevelExpectation
+{
+    uint8_t     cascade;
+    const char* levels;
+    uint32_t    sizeCulled;
+    uint32_t    lodChanges;
+    uint32_t    viewId = kSliceLevelViewId;
+};
+constexpr SliceLevelExpectation kSliceLevelExpectations[] = {
+    {GPUDrawStreamBuilder::kCascadeIndexNone, "1101002-122-", 2u, 10u},
+    {0u, "210111332333", 0u, 0u},
+    {1u, "331211332333", 0u, 0u},
+    {2u, "332322333333", 0u, 0u},
+    {3u, "333333333333", 0u, 0u},
+    {kSpotSliceKey, "110000232223", 0u, 0u},
+    {kPointFaceSliceKey, "222222222222", 0u, 0u},
+    {GPUDrawStreamBuilder::kCascadeIndexNone, "--1211--1211", 4u, 8u, kSliceLevelOrthographicViewId},
+};
+
+// No instance of a slice that selects by coverage sits within 0.1% of a switch point or of the
+// size cull, so float rounding on another GPU cannot move a level.
+void ExpectSliceLevelInputsClearOfSwitchPoints(const SliceLevelCase& slice, const GPUInstance& instance,
+                                               const GPUMesh& mesh, uint32_t instanceIndex)
+{
+    if (slice.lod.projection.ScaleY <= 0.0f || slice.lod.forceLod != GE_LOD_AUTO_SELECT)
+        return;
+    const double dx = slice.lod.cameraPos.x - instance.boundingCenter.x;
+    const double dy = slice.lod.cameraPos.y - instance.boundingCenter.y;
+    const double dz = slice.lod.cameraPos.z - instance.boundingCenter.z;
+    const float distance = static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz));
+    const double biased = slice.lod.projection.Coverage(instance.boundingRadius, distance) *
+                          std::exp2(instance.lodBias + slice.lod.lodBiasGlobal);
+    if (slice.lod.smallCullCoverage > 0.0f)
+        EXPECT_GT(std::abs(biased / slice.lod.smallCullCoverage - 1.0), 1e-3)
+            << "slice " << int(slice.cascade) << " instance " << instanceIndex;
+    const bool tight = (mesh.lodFlags & kGPUMeshLodTightClassBit) != 0u;
+    float prevEff = Rendering::kLodEffNone;
+    for (uint32_t level = 0u; level < mesh.lodCount; ++level)
+    {
+        prevEff = Rendering::LodEffectiveThreshold(
+            mesh.lodThreshold[level], ((mesh.lodFlags >> level) & 1u) != 0u,
+            tight ? slice.lod.sseThresholdToCoverageTight : slice.lod.sseThresholdToCoverage, mesh.lodSseScaleCeil,
+            prevEff);
+        if (prevEff > 0.0f)
+            EXPECT_GT(std::abs(biased * mesh.lodCoverageScale / prevEff - 1.0), 1e-3)
+                << "slice " << int(slice.cascade) << " instance " << instanceIndex << " level " << level;
+    }
+}
+
+// The levels of one slice from its drawn triangle count, one character per instance.
+std::string DecodeSliceLevels(uint64_t drawnTriangles)
+{
+    std::string levels;
+    for (uint32_t instance = 0u; instance < kSliceLevelInstances; ++instance)
+    {
+        const uint64_t digit = drawnTriangles % kSliceLevelDigitBase;
+        drawnTriangles /= kSliceLevelDigitBase;
+        levels += digit == 0u ? '-' : static_cast<char>('0' + digit - 1u);
+    }
+    return levels;
+}
+
+// The scatter of one schedule with a camera slice, four cascades, a spot slice and a point face
+// selects the expected level for every instance in every slice, with the expected statistics. Each
+// slice has level inputs of its own, so a slice that reads another slice's inputs or a wrong input
+// moves a level or a count.
+TEST_P(BatchScatterStatsTest, EverySliceKindKeepsTheLevelOfEachInstance)
+{
+    Rendering::Tests::ScopedEnvVar statsEnv("GE_SCATTER_STATS", "1");
+    ASSERT_TRUE(m_Builder->GetOrCreateScatterPipeline().IsValid());
+    ASSERT_TRUE(m_Builder->IsScatterStatsActive());
+
+    const std::vector<SliceLevelCase> cases = MakeSliceLevelCases();
+    for (uint32_t instance = 0u; instance < kSliceLevelInstances; ++instance)
+    {
+        const GPUMesh mesh = MakeSliceLevelMesh(instance);
+        const GPUInstance row = MakeSliceLevelInstance(instance, m_Scene->AddMesh(mesh));
+        m_Scene->AddInstance(row);
+        for (const SliceLevelCase& slice : cases)
+            ExpectSliceLevelInputsClearOfSwitchPoints(slice, row, mesh, instance);
+    }
+
+    namespace RG = GameEngine::Rendering::RenderGraph;
+    RG::RGResourcePool persistent(m_Device.get());
+    RG::RGTransientPool transient(m_Device.get());
+    RG::RGUploadRing ring(m_Device.get(), 2, 64 * 1024);
+    RG::RGFrame frame(m_Device.get(), &persistent, &transient, &ring);
+    const BufferHandle visibility = MakeStorageBuffer(4096, "Test.SliceLevelVisibility");
+
+    m_Builder->BeginArenaFrame();
+    m_Scene->FlushGPUBuffers();
+    frame.BeginFrame(1u);
+    const RG::RGBuffer vis = frame.ImportExternalBuffer("Vis", visibility);
+    const GPUScene::GPUSceneFrameRG sceneRG = m_Scene->ImportFrameResources(frame);
+    for (const SliceLevelCase& slice : cases)
+    {
+        GPUDrawStreamBuilder::SliceRegistration registration{};
+        registration.viewId                 = slice.viewId;
+        registration.cascadeIndex           = slice.cascade;
+        registration.table                  = slice.table;
+        registration.disableVisibilityCheck = true;
+        registration.lod                    = slice.lod;
+        m_Builder->RegisterSlice(registration);
+    }
+    const RG::RGBuffer ordering = m_Builder->ScheduleUnifiedScatter(
+        frame, "SliceLevels", /*rgPassPhase=*/0, vis, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.FarSpheres, sceneRG.Meshes,
+        m_Scene->GetBatchRegistry(), /*materialDepthClass=*/{}, /*materialColorClass=*/{}, /*meshPoolOrdered=*/{},
+        /*orderedToGroup=*/{}, m_Scene->GetInstanceCount(), static_cast<uint32_t>(m_Scene->GetMeshes().size()));
+    ASSERT_TRUE(ordering.IsValid());
+    frame.MarkOutput(ordering);
+    frame.Execute();
+    m_Builder->OnFrameSubmitted(frame, frame.SubmissionToken());
+    m_Device->WaitForIdle();
+    // The next frame's start reduces the counts of the frame that completed.
+    m_Builder->BeginArenaFrame();
+
+    const std::vector<GPUDrawStreamBuilder::ShadowArcSliceStat>& stats = m_Builder->GetShadowArcStats();
+    for (const SliceLevelExpectation& expected : kSliceLevelExpectations)
+    {
+        const auto stat = std::find_if(stats.begin(), stats.end(),
+                                       [&expected](const GPUDrawStreamBuilder::ShadowArcSliceStat& s)
+                                       { return s.viewId == expected.viewId && s.cascadeIndex == expected.cascade; });
+        ASSERT_NE(stat, stats.end()) << "slice " << int(expected.cascade) << " has no counts";
+        const std::string levels = DecodeSliceLevels(stat->drawnTriangles);
+        EXPECT_EQ(levels, expected.levels) << "slice " << int(expected.cascade);
+        EXPECT_EQ(stat->sizeCulled, expected.sizeCulled) << "slice " << int(expected.cascade);
+        EXPECT_EQ(stat->lodChanges, expected.lodChanges) << "slice " << int(expected.cascade);
+
+        std::array<uint32_t, GPUDrawStreamBuilder::kStatsLevelCount> perLevel{};
+        for (const char level : levels)
+            if (level != '-')
+                ++perLevel[static_cast<uint32_t>(level - '0')];
+        EXPECT_EQ(stat->instancesPerLevel, perLevel) << "slice " << int(expected.cascade);
+        EXPECT_EQ(stat->passedCasters, std::accumulate(perLevel.begin(), perLevel.end(), 0u))
+            << "slice " << int(expected.cascade);
+    }
+}
+
+// The stats variant's per-level and size-cull counts of one slice, against a CPU
+// count of the same scene: instances on a line away from the camera cover every
+// level of a four-level chain, and the two farthest fall under the small-object
+// cull. The CPU picks each level with the scan's own rule (LodEffectiveThreshold).
+TEST_P(BatchScatterStatsTest, InstancesPerLevelAndSizeCulledMatchTheCpuCount)
+{
+    const GPUMesh mesh = MakeMultiLevelHysteresisMesh();
+    const uint32_t meshIdx = m_Scene->AddMesh(mesh);
+    constexpr float kDistances[] = {1.5f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f, 20.0f, 40.0f, 80.0f, 200.0f};
+    constexpr float kSmallCullCoverage = 0.02f;
+    for (const float distance : kDistances)
+    {
+        GPUInstance instance = MakeInstance(1u, meshIdx);
+        instance.boundingCenter = Vector3(distance, 0.0f, 0.0f);
+        m_Scene->AddInstance(instance);
+    }
+
+    // coverage = boundingRadius * projScaleY / distance = 1 / distance.
+    std::array<uint32_t, GPUDrawStreamBuilder::kStatsLevelCount> expectedPerLevel{};
+    uint32_t expectedSizeCulled = 0u;
+    for (const float distance : kDistances)
+    {
+        const float coverage = 1.0f / distance;
+        if (coverage < kSmallCullCoverage)
+        {
+            ++expectedSizeCulled;
+            continue;
+        }
+        uint32_t level = mesh.lodCount - 1u;
+        float previous = kLodEffNone;
+        for (uint32_t candidate = 0; candidate < mesh.lodCount; ++candidate)
+        {
+            const float effective = LodEffectiveThreshold(mesh.lodThreshold[candidate], false, 0.0f,
+                                                          mesh.lodSseScaleCeil, previous);
+            previous = effective;
+            if (coverage >= effective)
+            {
+                level = candidate;
+                break;
+            }
+        }
+        ++expectedPerLevel[level];
+    }
+    for (const uint32_t count : expectedPerLevel)
+        ASSERT_GT(count, 0u) << "the line must cover every level, or this proves nothing";
+    ASSERT_GT(expectedSizeCulled, 0u);
+
+    uint32_t total = 0u;
+    const auto table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(table.size(), 1u);
+    LodDispatchParams lod{};
+    lod.projScaleY        = 1.0f;
+    lod.smallCullCoverage = kSmallCullCoverage;
+    const auto r = Dispatch(table, total, 0u, 0u, 1u, total, 0u, {}, 0xFFFFFFFFu, {}, 0u, lod);
+    ASSERT_EQ(r.stats.tableMisses, 0u);
+    ASSERT_EQ(r.stats.overflows, 0u);
+
+    EXPECT_EQ(r.levels.instancesPerLevel, expectedPerLevel);
+    EXPECT_EQ(r.levels.sizeCulled, expectedSizeCulled);
+    const uint32_t drawn = std::accumulate(r.levels.instancesPerLevel.begin(),
+                                           r.levels.instancesPerLevel.end(), 0u);
+    EXPECT_EQ(drawn, r.cursors[0]) << "the levels must sum to the records the slice emitted";
+}
+
 INSTANTIATE_TEST_SUITE_P(ScatterPackageParity, BatchScatterStatsTest,
                          ::testing::Values(ScatterVariant{true, true}), ScatterVariantName);
 
@@ -4155,5 +5240,554 @@ TEST_P(BatchScatterFullFatStatsTest, ScattersInstancesIntoCorrectRegions)
 
 INSTANTIATE_TEST_SUITE_P(ScatterPackageParity, BatchScatterFullFatStatsTest,
                          ::testing::Values(ScatterVariant{false, true}), ScatterVariantName);
+
+// A far model of synthetic rows: a part row (the crossfade chain, LOD0 inside 10 m) and its far quad row (one
+// level of 6 indices), both carrying the far terms of one far form: sqrt(triangles / pi) 25 and a match radius
+// of 20 px, as half floats. With radius 1, projScaleY 1 and 0.002 per pixel and per density unit, coverage is
+// 1 / distance, the budget edge is 0.05 (20 m) and the match edge 0.04 (25 m): the model is far beyond 25 m.
+constexpr uint16_t kFarDensityTermHalf = 0x4E40u; // 25.0
+constexpr uint16_t kFarMatchRadiusHalf = 0x4D00u; // 20.0
+constexpr uint32_t kFarTerms = (static_cast<uint32_t>(kFarMatchRadiusHalf) << 16u) | kFarDensityTermHalf;
+constexpr float kFarFactor = 0.002f;
+constexpr float kFarMatchDistance = 25.0f;
+constexpr uint32_t kFarCardIndices = 6u;
+constexpr uint32_t kPartMaterial = 1u;
+constexpr uint32_t kCardMaterial = 2u;
+constexpr float kModelNearDistance = 15.0f; // the part draws LOD1
+constexpr float kModelFarDistance = 40.0f;
+constexpr uint32_t kHistoryNear = GE_LOD_HISTORY_NEAR;
+constexpr uint32_t kHistoryFar = GE_LOD_HISTORY_FAR;
+// A far radius past the largest finite half float (65504): its far form takes over beyond 25 times the radius.
+constexpr float kFarRadiusPastHalfRange = 100000.0f;
+
+// The far sphere of a far model at the origin, `radius` meters, no bias, as the far rows' writer builds it.
+GPUFarSphere ModelFarSphere(float radius)
+{
+    return GameEngine::Engine::Renderer::MakeFarSphere(Mathematics::Matrix4x4::Identity(),
+                                                       Vector3(0.0f, 0.0f, 0.0f), radius, 0.0f);
+}
+
+class BatchScatterFarFormTest : public BatchScatterComputeTest
+{
+  protected:
+    static constexpr uint32_t kPartRow = 0u;
+    static constexpr uint32_t kCardRow = 1u;
+    static constexpr uint32_t kTailCursorBase = 2u;
+    static constexpr uint32_t kCursorSlots = 4u;
+
+    // `models` far models, each a part and a far quad at the origin (slots 2k and 2k + 1). Each row has room for
+    // a pair per model, `partCapacity` overrides the part row's; the head block comes first, then the tail block.
+    void AddFarModels(uint32_t models, uint32_t partCapacity = 0u)
+    {
+        ASSERT_EQ(Mathematics::HalfToFloat(kFarDensityTermHalf), 25.0f);
+        ASSERT_EQ(Mathematics::HalfToFloat(kFarMatchRadiusHalf), 20.0f);
+        GPUMesh part = MakeCrossfadeMesh();
+        part.farTerms = kFarTerms;
+        const uint32_t partMesh = m_Scene->AddMesh(part);
+        const uint32_t cardMesh = m_Scene->AddMesh(FarCardMesh());
+        for (uint32_t model = 0u; model < models; ++model)
+        {
+            const uint32_t partSlot = m_Scene->AddInstance(MakeInstance(kPartMaterial, partMesh));
+            const uint32_t cardSlot = m_Scene->AddInstance(MakeInstance(kCardMaterial, cardMesh));
+            // Both rows of the model read one far sphere: radius 1 at the origin, no bias.
+            m_Scene->SetInstanceFarSphere(partSlot, ModelFarSphere(1.0f));
+            m_Scene->SetInstanceFarSphere(cardSlot, ModelFarSphere(1.0f));
+        }
+        uint32_t total = 0u;
+        m_Table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+        ASSERT_EQ(m_Table.size(), 2u);
+        ASSERT_EQ(m_Table[kPartRow].materialIndex, kPartMaterial);
+        m_Table[kPartRow].capacity     = partCapacity != 0u ? partCapacity : 2u * models;
+        m_Table[kPartRow].recordOffset = 0u;
+        m_Table[kCardRow].capacity     = 2u * models;
+        m_Table[kCardRow].recordOffset = 2u * models;
+        m_HeadRecords = 4u * models;
+    }
+
+    // The far quad row of the far models: one level of kFarCardIndices after the crossfade mesh's indices.
+    static GPUMesh FarCardMesh()
+    {
+        GPUMesh card{};
+        card.indexCount        = kFarCardIndices;
+        card.indexOffset       = kFadeLod0Indices + kFadeLod1Indices;
+        card.vertexCount       = 4u;
+        card.lodCount          = 1u;
+        card.lodIndexCount[0]  = kFarCardIndices;
+        card.lodIndexOffset[0] = card.indexOffset;
+        card.boundingRadius    = 1.0f;
+        card.lodFlags          = GE_LOD_FAR_QUAD_BIT;
+        card.farTerms          = kFarTerms;
+        return card;
+    }
+
+    uint32_t PartSlot(uint32_t model) const { return 2u * model; }
+    uint32_t CardSlot(uint32_t model) const { return 2u * model + 1u; }
+
+    // A camera slice `distance` meters from the models along +X, with the far inputs live.
+    LodDispatchParams FarSlice(float distance) const
+    {
+        LodDispatchParams lod{};
+        lod.projScaleY        = 1.0f;
+        lod.cameraPos.x       = distance;
+        lod.densityToCoverage = kFarFactor;
+        lod.pixelsToCoverage  = kFarFactor;
+        lod.tailCursorBase    = kTailCursorBase;
+        lod.tailRecordBase    = m_HeadRecords;
+        return lod;
+    }
+
+    LodDispatchParams FadingFarSlice(float distance, float nowSeconds) const
+    {
+        LodDispatchParams lod = FarSlice(distance);
+        lod.crossfadeDuration = kFadeDuration;
+        lod.nowSeconds        = nowSeconds;
+        return lod;
+    }
+
+    DispatchResult DispatchFar(const LodDispatchParams& lod)
+    {
+        return Dispatch(m_Table, 2u * m_HeadRecords, 0u, 0u, kCursorSlots, 2u * m_HeadRecords, 0u, {},
+                        GE_LOD_AUTO_SELECT, {}, 0u, lod);
+    }
+
+    // A dispatch of a table of `rows` rows of two records each, head blocks first, under `forceLod`.
+    DispatchResult DispatchRows(uint32_t rows, uint32_t forceLod, LodDispatchParams lod)
+    {
+        lod.tailCursorBase = rows;
+        lod.tailRecordBase = m_HeadRecords;
+        return Dispatch(m_Table, 2u * m_HeadRecords, 0u, 0u, 2u * rows, 2u * m_HeadRecords, 0u, {}, forceLod, {}, 0u,
+                        lod);
+    }
+
+    // The arena slot of record `index` of a row's tail block.
+    uint32_t TailSlot(uint32_t row, uint32_t index) const
+    {
+        return m_HeadRecords + m_Table[row].recordOffset + index;
+    }
+
+    // Record `index` of a row's tail block: the five words of the draw and its indirection word.
+    std::array<uint32_t, 6> TailRecord(const DispatchResult& r, uint32_t row, uint32_t index) const
+    {
+        const uint32_t slot = TailSlot(row, index);
+        const uint32_t* record = &r.records[slot * kDrawRecordUints];
+        return {record[0], record[1], record[2], record[3], record[4], r.indirection[slot]};
+    }
+
+    // The index count of a row's first head record, or 0 when the row wrote none.
+    uint32_t HeadIndices(const DispatchResult& r, uint32_t row) const
+    {
+        return r.cursors[row] == 0u ? 0u : r.records[m_Table[row].recordOffset * kDrawRecordUints];
+    }
+
+    std::vector<GPUDrawStreamBuilder::BatchTableEntry> m_Table;
+    uint32_t m_HeadRecords = 0u;
+};
+
+// The part and the far quad row of one far model decide the same at every distance: exactly one of the two
+// draws, the card beyond the match edge and the part's mesh level inside it. With the dwell band, a stale far
+// history holds both on the far side until the coverage passes the edge by (1 + band); fresh history does not.
+TEST_P(BatchScatterFarFormTest, PartsAndTheFarRowAgreeOverACoverageSweep)
+{
+    AddFarModels(1u);
+    const float sweep[] = {5.0f, 15.0f, 21.0f, 24.0f, 26.0f, 40.0f, 100.0f, 26.0f, 24.0f, 21.0f, 15.0f, 5.0f};
+    uint32_t heldByHistory = 0u;
+    for (const float band : {0.0f, 0.1f})
+        for (const bool freshHistory : {true, false})
+        {
+            SeedPrevLod(2u, GPUDrawStreamBuilder::kLodNoHistory);
+            bool prevFar = false;
+            for (const float distance : sweep)
+            {
+                if (freshHistory)
+                {
+                    SeedPrevLod(2u, GPUDrawStreamBuilder::kLodNoHistory);
+                    prevFar = false;
+                }
+                LodDispatchParams lod = FarSlice(distance);
+                lod.hysteresisBand = band;
+                const auto r = DispatchFar(lod);
+                ASSERT_EQ(r.stats.tableMisses, 0u);
+                ASSERT_EQ(r.stats.overflows, 0u);
+
+                const float grow = (band > 0.0f && prevFar) ? 1.0f + band : 1.0f;
+                const bool far = 1.0f / distance < (1.0f / kFarMatchDistance) * grow;
+                if (far && 1.0f / distance >= 1.0f / kFarMatchDistance)
+                    ++heldByHistory;
+                prevFar = far;
+
+                const std::string at = "band " + std::to_string(band) + (freshHistory ? " fresh" : " stale") +
+                                       " at " + std::to_string(distance) + " m";
+                EXPECT_EQ(r.cursors[kPartRow] + r.cursors[kCardRow], 1u) << at << ": exactly one side draws";
+                EXPECT_EQ(r.cursors[kCardRow], far ? 1u : 0u) << at;
+                if (!far)
+                    EXPECT_EQ(HeadIndices(r, kPartRow), distance < 10.0f ? kFadeLod0Indices : kFadeLod1Indices) << at;
+                else
+                    EXPECT_EQ(HeadIndices(r, kCardRow), kFarCardIndices) << at;
+                EXPECT_EQ(r.cursors[kTailCursorBase] + r.cursors[kTailCursorBase + 1u], 0u) << at << ": no fade";
+            }
+        }
+    EXPECT_GT(heldByHistory, 0u) << "the sweep must cross the match edge inside the band, or the band is not tested";
+}
+
+// Two parts of one far model with different own spheres (the second 3 m nearer, 2.5 times the radius) and its far quad
+// switch together at the far sphere's match edge; each part's level follows its own sphere (LOD0 inside 10 m and 28 m).
+TEST_P(BatchScatterFarFormTest, ThePartsOfOneModelSwitchToTheFarFormInTheSameFrame)
+{
+    GPUMesh part = MakeCrossfadeMesh();
+    part.farTerms = kFarTerms;
+    const uint32_t partMesh = m_Scene->AddMesh(part);
+    const uint32_t cardMesh = m_Scene->AddMesh(FarCardMesh());
+    GPUInstance nearer = MakeInstance(kPartMaterial, partMesh);
+    nearer.boundingCenter = Vector3(3.0f, 0.0f, 0.0f);
+    nearer.boundingRadius = 2.5f;
+    for (const uint32_t slot : {m_Scene->AddInstance(MakeInstance(kPartMaterial, partMesh)),
+                                m_Scene->AddInstance(nearer),
+                                m_Scene->AddInstance(MakeInstance(kCardMaterial, cardMesh))})
+        m_Scene->SetInstanceFarSphere(slot, ModelFarSphere(1.0f));
+    uint32_t total = 0u;
+    m_Table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(m_Table.size(), 2u);
+    ASSERT_EQ(m_Table[kPartRow].materialIndex, kPartMaterial);
+    m_Table[kPartRow].capacity     = 4u;
+    m_Table[kPartRow].recordOffset = 0u;
+    m_Table[kCardRow].capacity     = 2u;
+    m_Table[kCardRow].recordOffset = 4u;
+    m_HeadRecords = 6u;
+
+    for (const float distance : {5.0f, 15.0f, 21.0f, 24.0f, 26.0f, 27.0f, 29.0f, 40.0f, 100.0f})
+    {
+        SeedPrevLod(3u, GPUDrawStreamBuilder::kLodNoHistory);
+        const auto r = DispatchFar(FarSlice(distance));
+        ASSERT_EQ(r.stats.tableMisses, 0u);
+        ASSERT_EQ(r.stats.overflows, 0u);
+        const bool far = distance > kFarMatchDistance;
+        const std::string at = std::to_string(distance) + " m";
+        EXPECT_EQ(r.cursors[kPartRow], far ? 0u : 2u) << at << ": both parts or neither draw";
+        EXPECT_EQ(r.cursors[kCardRow], far ? 1u : 0u) << at << ": the card draws exactly where the parts do not";
+        if (far || r.cursors[kPartRow] != 2u)
+            continue;
+        std::multiset<uint32_t> levels;
+        for (uint32_t record = 0u; record < 2u; ++record)
+            levels.insert(r.records[(m_Table[kPartRow].recordOffset + record) * kDrawRecordUints]);
+        const uint32_t first = distance < 10.0f ? kFadeLod0Indices : kFadeLod1Indices;
+        const uint32_t second = 2.5f / (distance - 3.0f) >= 0.1f ? kFadeLod0Indices : kFadeLod1Indices;
+        EXPECT_EQ(levels, (std::multiset<uint32_t>{first, second})) << at << ": each part's level follows its own sphere";
+    }
+}
+
+// A far sphere of any radius switches at its distance: a far model whose far radius is past the largest finite half
+// float draws its part inside 25 radii and its far quad beyond.
+TEST_P(BatchScatterFarFormTest, AFarSpherePastTheHalfFloatRangeSwitchesAtItsDistance)
+{
+    AddFarModels(1u);
+    m_Scene->SetInstanceFarSphere(PartSlot(0), ModelFarSphere(kFarRadiusPastHalfRange));
+    m_Scene->SetInstanceFarSphere(CardSlot(0), ModelFarSphere(kFarRadiusPastHalfRange));
+    const float switchDistance = kFarMatchDistance * kFarRadiusPastHalfRange;
+    for (const float distance : {0.96f * switchDistance, 1.04f * switchDistance})
+    {
+        SeedPrevLod(2u, GPUDrawStreamBuilder::kLodNoHistory);
+        const auto r = DispatchFar(FarSlice(distance));
+        ASSERT_EQ(r.stats.tableMisses, 0u);
+        const bool far = distance > switchDistance;
+        EXPECT_EQ(r.cursors[kPartRow], far ? 0u : 1u) << distance << " m";
+        EXPECT_EQ(r.cursors[kCardRow], far ? 1u : 0u) << distance << " m";
+    }
+}
+
+// A slot the reset path filled with no history adopts its first pick on both sides: the card draws one head
+// record and the part none, with no pair. The same slots seeded with a settled near state fade instead.
+TEST_P(BatchScatterFarFormTest, ARecycledSlotStartsFromNoHistory)
+{
+    AddFarModels(1u);
+    SeedPrevLod(2u, GPUDrawStreamBuilder::kLodNoHistory);
+    SeedLodFade({NoHistoryFadeState(), NoHistoryFadeState()});
+    SeedRenderedHistory(std::vector<uint32_t>(2u, GPUDrawStreamBuilder::kLodNoHistory));
+    LodDispatchParams lod = FadingFarSlice(kModelFarDistance, 10.0f);
+    lod.hysteresisBand  = 0.1f;
+    lod.renderedHistory = true;
+    const auto first = DispatchFar(lod);
+    EXPECT_EQ(first.cursors[kTailCursorBase] + first.cursors[kTailCursorBase + 1u], 0u) << "first touch never fades";
+    EXPECT_EQ(first.cursors[kPartRow], 0u);
+    ASSERT_EQ(first.cursors[kCardRow], 1u);
+    EXPECT_EQ(HeadIndices(first, kCardRow), kFarCardIndices);
+    EXPECT_EQ(first.lodFade[PartSlot(0)].Levels, PackFadeLevels(kHistoryFar, kHistoryFar));
+    EXPECT_EQ(first.lodFade[CardSlot(0)].Levels, PackFadeLevels(0u, 0u));
+    EXPECT_EQ(first.prevLod[PartSlot(0)], kHistoryFar);
+    EXPECT_EQ(first.prevLod[CardSlot(0)], 0u);
+    EXPECT_EQ(first.renderedCurrent[PartSlot(0)], MakeRenderedEntry(kHistoryFar, false, false));
+    EXPECT_EQ(first.renderedCurrent[CardSlot(0)], MakeRenderedEntry(0u, false, false));
+
+    SeedLodFade({{PackFadeLevels(1u, 1u), 0.0f}, {PackFadeLevels(kHistoryNear, kHistoryNear), 0.0f}});
+    const auto settled = DispatchFar(lod);
+    EXPECT_EQ(settled.cursors[kTailCursorBase], 2u) << "a settled near part fades out";
+    EXPECT_EQ(settled.cursors[kTailCursorBase + 1u], 2u) << "a settled near card fades in";
+}
+
+// Near to far, each side writes a pair into its own row's tail: the part its outgoing mesh level in phase 1
+// and an empty record in phase 0, the card itself in phase 0 and an empty record in phase 1. Far to near
+// swaps the phases. All four records carry one weight, so the two rows split the pixels of one tree.
+TEST_P(BatchScatterFarFormTest, NearToFarAndFarToNearWriteOneRealAndOneEmptyRecordPerSide)
+{
+    AddFarModels(1u);
+    struct Crossing
+    {
+        const char* Name;
+        LodFadeState Part;
+        LodFadeState Card;
+        float Distance;
+        uint32_t PartRealPhase;
+        uint32_t PartLevel;
+    };
+    const Crossing crossings[] = {
+        {"near to far", {PackFadeLevels(1u, 1u), 0.0f}, {PackFadeLevels(kHistoryNear, kHistoryNear), 0.0f},
+         kModelFarDistance, 1u, kHistoryFar},
+        {"far to near", {PackFadeLevels(kHistoryFar, kHistoryFar), 0.0f}, {PackFadeLevels(0u, 0u), 0.0f},
+         kModelNearDistance, 0u, 1u},
+    };
+    for (const Crossing& crossing : crossings)
+    {
+        SeedLodFade({crossing.Part, crossing.Card});
+        const auto r = DispatchFar(FadingFarSlice(crossing.Distance, 10.0f));
+        ASSERT_EQ(r.stats.overflows, 0u);
+        EXPECT_EQ(r.cursors[kPartRow] + r.cursors[kCardRow], 0u) << crossing.Name << ": a fading row has no head";
+        ASSERT_EQ(r.cursors[kTailCursorBase + kPartRow], 2u) << crossing.Name;
+        ASSERT_EQ(r.cursors[kTailCursorBase + kCardRow], 2u) << crossing.Name;
+
+        const uint32_t cardRealPhase = 1u - crossing.PartRealPhase;
+        const auto partReal  = TailRecord(r, kPartRow, crossing.PartRealPhase);
+        const auto partEmpty = TailRecord(r, kPartRow, 1u - crossing.PartRealPhase);
+        const auto cardReal  = TailRecord(r, kCardRow, cardRealPhase);
+        const auto cardEmpty = TailRecord(r, kCardRow, 1u - cardRealPhase);
+        EXPECT_EQ(partReal[0], kFadeLod1Indices) << crossing.Name << ": the part draws LOD1";
+        EXPECT_EQ(cardReal[0], kFarCardIndices) << crossing.Name;
+        EXPECT_EQ(cardReal[2], kFadeLod0Indices + kFadeLod1Indices) << crossing.Name << ": the card's own range";
+        const std::pair<const std::array<uint32_t, 6>*, uint32_t> empties[] = {
+            {&partEmpty, TailSlot(kPartRow, 1u - crossing.PartRealPhase)},
+            {&cardEmpty, TailSlot(kCardRow, 1u - cardRealPhase)}};
+        for (const auto& [empty, slot] : empties)
+        {
+            const std::array<uint32_t, 5> draw = {(*empty)[0], (*empty)[1], (*empty)[2], (*empty)[3], (*empty)[4]};
+            EXPECT_EQ(draw, (std::array<uint32_t, 5>{0u, 0u, 0u, 0u, slot}))
+                << crossing.Name << ": no index, no instance, its own slot";
+        }
+
+        EXPECT_EQ(FadePhaseOf(partReal[5]), crossing.PartRealPhase == 1u) << crossing.Name;
+        EXPECT_EQ(FadePhaseOf(cardReal[5]), cardRealPhase == 1u) << crossing.Name;
+        const uint32_t weight = FadeWeightOf(partReal[5]);
+        EXPECT_GE(weight, 1u);
+        for (const auto* record : {&partEmpty, &cardReal, &cardEmpty})
+            EXPECT_EQ(FadeWeightOf((*record)[5]), weight) << crossing.Name << ": one weight for the whole tree";
+        EXPECT_EQ(FadeInstanceOf(partReal[5]), PartSlot(0));
+        EXPECT_EQ(FadeInstanceOf(partEmpty[5]), PartSlot(0));
+        EXPECT_EQ(FadeInstanceOf(cardReal[5]), CardSlot(0));
+        EXPECT_EQ(FadeInstanceOf(cardEmpty[5]), CardSlot(0));
+        EXPECT_EQ(r.lodFade[PartSlot(0)].StartSeconds, r.lodFade[CardSlot(0)].StartSeconds) << crossing.Name;
+        EXPECT_EQ((r.lodFade[PartSlot(0)].Levels >> GPUDrawStreamBuilder::kLodFadeToLevelShift) & 0xFu,
+                  crossing.PartLevel)
+            << crossing.Name;
+    }
+}
+
+// Three far models fade near to far at once. Each claim is a pair, so each row's tail cursor is even, and each
+// pair holds one empty and one real record of one instance, so a consumer's even prefix keeps whole pairs.
+TEST_P(BatchScatterFarFormTest, EmptyRecordsKeepTheTailEven)
+{
+    constexpr uint32_t kModels = 3u;
+    AddFarModels(kModels);
+    std::vector<LodFadeState> fades;
+    for (uint32_t model = 0u; model < kModels; ++model)
+    {
+        fades.push_back({PackFadeLevels(1u, 1u), 0.0f});
+        fades.push_back({PackFadeLevels(kHistoryNear, kHistoryNear), 0.0f});
+    }
+    SeedLodFade(fades);
+    const auto r = DispatchFar(FadingFarSlice(kModelFarDistance, 10.0f));
+    ASSERT_EQ(r.stats.overflows, 0u);
+    for (const uint32_t row : {kPartRow, kCardRow})
+    {
+        const uint32_t written = r.cursors[kTailCursorBase + row];
+        ASSERT_EQ(written, 2u * kModels) << "row " << row;
+        std::set<uint32_t> instances;
+        for (uint32_t pair = 0u; pair < written / 2u; ++pair)
+        {
+            const auto incoming = TailRecord(r, row, 2u * pair);
+            const auto outgoing = TailRecord(r, row, 2u * pair + 1u);
+            EXPECT_EQ(FadeInstanceOf(incoming[5]), FadeInstanceOf(outgoing[5])) << "row " << row << " pair " << pair;
+            EXPECT_FALSE(FadePhaseOf(incoming[5]));
+            EXPECT_TRUE(FadePhaseOf(outgoing[5]));
+            EXPECT_EQ((incoming[0] == 0u) + (outgoing[0] == 0u), 1) << "row " << row << " pair " << pair
+                                                                    << ": one empty record per pair";
+            EXPECT_EQ(incoming[4], TailSlot(row, 2u * pair));
+            EXPECT_EQ(outgoing[4], TailSlot(row, 2u * pair + 1u));
+            instances.insert(FadeInstanceOf(incoming[5]));
+        }
+        EXPECT_EQ(instances.size(), kModels) << "row " << row;
+    }
+}
+
+// The part row has room for one record, so its pair cannot be claimed and its far code writes nothing, while
+// the card fades in alone: a hole for at most one fade. Both rows stamped the same start, so once the fade
+// ends the card draws whole and the part nothing. This is a quality loss, not the overflow tripwire.
+TEST_P(BatchScatterFarFormTest, AnOverflowOnOneSideEndsWithinOneFade)
+{
+    AddFarModels(1u, /*partCapacity=*/1u);
+    SeedLodFade({{PackFadeLevels(1u, 1u), 0.0f}, {PackFadeLevels(kHistoryNear, kHistoryNear), 0.0f}});
+    const auto start = DispatchFar(FadingFarSlice(kModelFarDistance, 10.0f));
+    EXPECT_EQ(start.stats.overflows, 0u);
+    EXPECT_EQ(start.cursors[kPartRow], 0u) << "the part's far code has no head record to fall back to";
+    EXPECT_EQ(start.cursors[kTailCursorBase + kCardRow], 2u) << "the card fades in";
+    EXPECT_EQ(start.lodFade[PartSlot(0)].StartSeconds, start.lodFade[CardSlot(0)].StartSeconds);
+
+    const auto during = DispatchFar(FadingFarSlice(kModelFarDistance, 10.0f + 0.5f * kFadeDuration));
+    EXPECT_EQ(during.cursors[kPartRow], 0u);
+    EXPECT_EQ(during.cursors[kTailCursorBase + kCardRow], 2u);
+
+    const auto after = DispatchFar(FadingFarSlice(kModelFarDistance, 10.0f + 1.01f * kFadeDuration));
+    EXPECT_EQ(after.stats.overflows, 0u);
+    EXPECT_EQ(after.cursors[kPartRow], 0u);
+    EXPECT_EQ(after.cursors[kTailCursorBase + kCardRow], 0u) << "the fade has ended";
+    ASSERT_EQ(after.cursors[kCardRow], 1u) << "the card draws whole";
+    EXPECT_EQ(HeadIndices(after, kCardRow), kFarCardIndices);
+}
+
+// A forced level shows the mesh levels: beyond the match edge the part draws the forced level and the card nothing.
+TEST_P(BatchScatterFarFormTest, AForcedLevelKeepsAFarModelAtItsMeshLevels)
+{
+    AddFarModels(1u);
+    const auto r = Dispatch(m_Table, 2u * m_HeadRecords, 0u, 0u, kCursorSlots, 2u * m_HeadRecords, 0u, {},
+                            /*forceLod=*/0u, {}, 0u, FarSlice(kModelFarDistance));
+    ASSERT_EQ(r.stats.tableMisses, 0u);
+    EXPECT_EQ(r.cursors[kCardRow], 0u) << "the card draws nothing under a forced level";
+    EXPECT_EQ(HeadIndices(r, kPartRow), kFadeLod0Indices) << "the part draws the forced level";
+}
+
+// A forced far form draws the far model as its card at every distance, near ones too, while a mesh with no far form
+// selects its own level by coverage. A slice holds one forced value, so a forced level and the far form never meet:
+// the forced level keeps the model at its mesh levels. A slice with no pixel factor (a shadow slice) keeps it near.
+TEST_P(BatchScatterFarFormTest, ForcedFarDrawsEveryGroupedModelAsItsCard)
+{
+    AddFarModels(1u);
+    constexpr uint32_t kPlainMaterial = 3u;
+    constexpr uint32_t kPlainRow = 2u;
+    constexpr uint32_t kRows = 3u;
+    m_Scene->AddInstance(MakeInstance(kPlainMaterial, m_Scene->AddMesh(MakeCrossfadeMesh())));
+    uint32_t total = 0u;
+    m_Table = BatchTableTesting::Build(m_Scene->GetBatchRegistry(), {}, &total);
+    ASSERT_EQ(m_Table.size(), kRows);
+    ASSERT_EQ(m_Table[kPlainRow].materialIndex, kPlainMaterial);
+    for (uint32_t row = 0u; row < kRows; ++row)
+    {
+        m_Table[row].capacity     = 2u;
+        m_Table[row].recordOffset = 2u * row;
+    }
+    m_HeadRecords = 2u * kRows;
+
+    for (const float distance : {5.0f, kModelNearDistance, kModelFarDistance})
+    {
+        const std::string at = std::to_string(distance) + " m";
+        const auto r = DispatchRows(kRows, GE_LOD_FORCE_FAR, FarSlice(distance));
+        ASSERT_EQ(r.stats.tableMisses, 0u) << at;
+        EXPECT_EQ(r.cursors[kPartRow], 0u) << at << ": the part draws nothing under a forced far form";
+        ASSERT_EQ(r.cursors[kCardRow], 1u) << at << ": the card draws";
+        EXPECT_EQ(HeadIndices(r, kCardRow), kFarCardIndices) << at;
+        EXPECT_EQ(HeadIndices(r, kPlainRow), distance < 10.0f ? kFadeLod0Indices : kFadeLod1Indices)
+            << at << ": a mesh with no far form selects";
+        EXPECT_EQ(r.cursors[kRows] + r.cursors[kRows + 1u] + r.cursors[kRows + 2u], 0u) << at << ": no fade";
+    }
+
+    LodDispatchParams shadow = FarSlice(kModelFarDistance);
+    shadow.pixelsToCoverage = 0.0f;
+    const auto inShadow = DispatchRows(kRows, GE_LOD_FORCE_FAR, shadow);
+    EXPECT_EQ(inShadow.cursors[kCardRow], 0u) << "a slice with no pixel factor shows no far form";
+    EXPECT_EQ(HeadIndices(inShadow, kPartRow), kFadeLod1Indices) << "the part selects its mesh level";
+
+    const auto forcedLevel = DispatchRows(kRows, 0u, FarSlice(kModelFarDistance));
+    EXPECT_EQ(forcedLevel.cursors[kCardRow], 0u) << "a forced level keeps the model near";
+    EXPECT_EQ(HeadIndices(forcedLevel, kPartRow), kFadeLod0Indices);
+    EXPECT_EQ(HeadIndices(forcedLevel, kPlainRow), kFadeLod0Indices);
+}
+
+// A part that stays far draws nothing, yet commits its far code to the dwell band and the rendered history, so
+// the next frame reads it as continuous; the card commits level 0 the same way.
+TEST_P(BatchScatterFarFormTest, APartAtTheFarCodeCommitsItsRenderedHistoryAsContinuous)
+{
+    AddFarModels(1u);
+    SeedPrevLod(2u, GPUDrawStreamBuilder::kLodNoHistory);
+    SeedRenderedHistory(std::vector<uint32_t>(2u, GPUDrawStreamBuilder::kLodNoHistory));
+    LodDispatchParams lod = FarSlice(kModelFarDistance);
+    lod.hysteresisBand  = 0.1f;
+    lod.renderedHistory = true;
+
+    const auto first = DispatchFar(lod);
+    EXPECT_EQ(first.cursors[kPartRow], 0u);
+    EXPECT_EQ(first.renderedCurrent[PartSlot(0)], MakeRenderedEntry(kHistoryFar, false, false));
+    EXPECT_EQ(first.renderedCurrent[CardSlot(0)], MakeRenderedEntry(0u, false, false));
+    EXPECT_EQ(first.prevLod[PartSlot(0)], kHistoryFar);
+    EXPECT_EQ(first.prevLod[CardSlot(0)], 0u);
+
+    RotateRenderedHistory();
+    const auto second = DispatchFar(lod);
+    EXPECT_EQ(second.cursors[kPartRow], 0u);
+    EXPECT_EQ(second.renderedCurrent[PartSlot(0)], MakeRenderedEntry(kHistoryFar, false, true))
+        << "a part that stays far is continuous though it draws nothing";
+    EXPECT_EQ(second.renderedCurrent[CardSlot(0)], MakeRenderedEntry(0u, false, true));
+}
+
+// Through the production policy: a camera slice counts the match in pixels, a directional cascade in texels (the
+// model of radius 1 m and match 20 is far where a texel is at least 1 / 20 m, its part casts where it is finer), and a
+// spot or area slice (texel 0) has no far form.
+TEST_P(BatchScatterFarFormTest, ADirectionalCascadeDrawsAFarFormWhereItsTexelsReachTheMatch)
+{
+    AddFarModels(1u);
+    Engine::Renderer::ViewLodPolicy policy;
+    policy.SetSizeCullPx(0.0f);
+    Engine::Renderer::ViewSseScales sse{};
+    sse.DensityBudget = 1.0f;
+    constexpr uint32_t kViewportHeight = 1000u;
+    constexpr float kCoarseTexel = 0.06f;
+    constexpr float kFineTexel = 0.04f;
+    const CameraData camera = CameraLookingAtOrigin(
+        Mathematics::MakePerspectiveLH_ZO_ReverseZ(Mathematics::ToRadians(60.0f), 1.0f, 0.1f, 1000.0f), 100.0f);
+
+    const auto cameraSlice = policy.CameraSlice(camera, GE_LOD_AUTO_SELECT, sse, kViewportHeight, false);
+    const auto coarseCascade = policy.ShadowSlice(camera, GE_LOD_AUTO_SELECT, sse, kViewportHeight, 1u, kCoarseTexel);
+    const auto fineCascade = policy.ShadowSlice(camera, GE_LOD_AUTO_SELECT, sse, kViewportHeight, 1u, kFineTexel);
+    const auto spotSlice = policy.ShadowSlice(camera, GE_LOD_AUTO_SELECT, sse, kViewportHeight, 1u, 0.0f);
+    EXPECT_FLOAT_EQ(cameraSlice.pixelsToCoverage, 2.0f / static_cast<float>(kViewportHeight));
+    EXPECT_EQ(coarseCascade.pixelsToCoverage, 0.0f);
+    EXPECT_EQ(coarseCascade.farTexelWorldSize, kCoarseTexel);
+    EXPECT_EQ(spotSlice.farTexelWorldSize, 0.0f);
+    {
+        // The compatibility profile's far quad writes no depth: its cascades keep the parts.
+        GameEngine::TestSupport::ScopedCompatShaderProfile compat;
+        EXPECT_EQ(policy.ShadowSlice(camera, GE_LOD_AUTO_SELECT, sse, kViewportHeight, 1u, kCoarseTexel)
+                      .farTexelWorldSize,
+                  0.0f);
+    }
+
+    for (const auto& [slice, far] : {std::pair{cameraSlice, true}, std::pair{coarseCascade, true},
+                                     std::pair{fineCascade, false}, std::pair{spotSlice, false}})
+    {
+        LodDispatchParams lod = FarSlice(0.0f);
+        lod.projScaleY        = slice.projection.ScaleY;
+        lod.clipWPerDistance  = slice.projection.ClipWPerDistance;
+        lod.clipWConstant     = slice.projection.ClipWConstant;
+        lod.cameraPos         = slice.cameraPos;
+        lod.lodBiasGlobal     = slice.lodBiasGlobal;
+        lod.densityToCoverage = slice.densityToCoverage;
+        lod.densityToRadius   = slice.densityToRadius;
+        lod.pixelsToCoverage  = slice.pixelsToCoverage;
+        lod.farTexelWorldSize = slice.farTexelWorldSize;
+        const auto r = DispatchFar(lod);
+        ASSERT_EQ(r.stats.tableMisses, 0u);
+        const std::string name = std::format("pixel factor {}, texel {} m", slice.pixelsToCoverage,
+                                             slice.farTexelWorldSize);
+        EXPECT_EQ(r.cursors[kCardRow], far ? 1u : 0u) << name;
+        EXPECT_EQ(HeadIndices(r, kPartRow), far ? 0u : kFadeLod1Indices) << name;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ScatterVariants, BatchScatterFarFormTest, ::testing::Values(ScatterVariant{true, false}),
+                         ScatterVariantName);
 
 } // namespace

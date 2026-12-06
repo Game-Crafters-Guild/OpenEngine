@@ -29,6 +29,8 @@ struct EZTree
     uint32 RuntimeVertexCount = 0;
     uint32 RuntimeTriangleCount = 0;
     uint32 RuntimeBranchCount = 0;
+    // The runtime materials were resolved while an authored material loaded.
+    bool RuntimeMaterialsAwaitLoad = false;
 };
 
 static_assert(std::is_standard_layout_v<EZTree>, "EZTree must be standard layout for ECS");

@@ -28,10 +28,9 @@ TEST(FullscreenPost, MetadataBuiltPipelineWritesRed)
     PipelineBuilder pb{}; std::string err;
     {
         ShaderPackage pkg;
-        // Bare name: TestUtils.h installs the resolver that finds it under the
-        // build's shader output dir. An absolute path built from the working
-        // directory would tie the result to whatever cwd the runner chose.
-        ASSERT_TRUE(LoadShaderPkg("solidcolor.shaderpkg", ShaderSourceKind::SpirV, pkg, &err)) << err;
+        // The engine's name: the resolver that TestUtils.h installs finds it
+        // under the staged build root, whatever the working directory is.
+        ASSERT_TRUE(LoadShaderPkg("Shaders/solidcolor.shaderpkg", ShaderSourceKind::SpirV, pkg, &err)) << err;
         ASSERT_TRUE(pb.ApplyMeta(pkg.meta, fmt, MaterialBuilder::MergeMode::Auto, {}, &err)) << err;
     }
     pb.ProfileFullscreenPost({ (uint32_t)TextureFormat::RGBA8_UNORM })

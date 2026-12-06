@@ -41,6 +41,16 @@ class SkyRenderFeature : public IRenderFeature
         if (m_Initialized)
             m_Renderer.ReprovisionAfterDeviceRebuild();
     }
+    // The sky irradiance table's readback ring takes each frame's submission token.
+    void OnFrameSubmittedRG(Rendering::RenderGraph::RGFrame& frame,
+                            const Rendering::IDevice::GpuSyncToken& token) override
+    {
+        m_Renderer.OnFrameSubmitted(frame, token);
+    }
+    void OnFrameStreamRetiredRG(Rendering::RenderGraph::RGFrame& frame) override
+    {
+        m_Renderer.OnFrameStreamRetired(frame);
+    }
 
   private:
     Rendering::SkyRenderer m_Renderer;

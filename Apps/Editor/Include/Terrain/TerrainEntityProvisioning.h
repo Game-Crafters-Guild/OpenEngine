@@ -38,7 +38,8 @@ std::string ProvisionTerrainEntity(ECS::World& world, ECS::EntityHandle entity,
 
 // Makes the Create menu's terrain at the origin, named "Terrain" ("Planet" when spherical), and switches
 // off each entity that has a TemplateGroundPlaceholder, with a notice that can switch it back on. With
-// `undo` set, it is one undo step. Returns the new entity, invalid if none was made.
+// `undo` set, it is one undo step. The Scene View then frames a new planet (FrameNewTerrainInView).
+// Returns the new entity, invalid if none was made.
 ECS::EntityHandle CreateTerrainEntity(ECS::World& world, UndoRedoService* undo,
                                       EditorChangeNotifications* notifications, CBTTerrainECS::TerrainPreset preset);
 

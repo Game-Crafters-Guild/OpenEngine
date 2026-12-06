@@ -3,7 +3,7 @@
 // three slices the world pass wrote, at the world pass's locations, loaded and stored, and with
 // reflections off it attaches none, and it draws with the program that writes them. The
 // reflections trace from the depth with the water in it, and march a pyramid built from that
-// same depth.
+// same depth. A water body that is not drawn declares no ocean pass, above and below the sea.
 // Part of RenderPipelineDeclareTests.
 #include "Engine/Rendering/IEnvironmentSource.h"
 #include "Engine/Rendering/Material.h"
@@ -28,6 +28,7 @@
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "SharedHeadlessDevice.h"
+#include "Types/StringUtils.h"
 #include "StagedTestPaths.h"
 #include "TestCameraEye.h"
 
@@ -74,6 +75,9 @@ TextureDesc TargetDesc(TextureFormat format, uint32_t usage)
 struct WaterSliceDecl
 {
     bool SurfaceDrawn = false;  // an OceanSurface pass was declared
+    bool SurfaceReadsSceneGrab = false; // the OceanSurface pass samples the view's scene grab
+    std::string SurfaceSampled;         // the names the OceanSurface pass samples, for a failure message
+    std::set<std::string> OceanPasses;  // the passes whose name starts with "Ocean", over every frame declared
     bool SlicesWritten = false; // the world pass published the three written slices
     uint32_t SlicesAttached = 0;
     bool LoadedAndStored = true;
@@ -128,6 +132,16 @@ RenderPipelineBlueprint::Pass Step(const char* id, const char* type, const char*
 class WaterReflectionSlices
 {
   public:
+    using WaterBodyBox = GameEngine::Ocean::OceanRenderFeature::WaterBodyBox;
+    // Before Up: the camera's height above the sea level and the water bodies, confining the surface
+    // or not. Without it the camera is 50 m up and one drawn body confines the surface.
+    void SetWater(float cameraY, std::vector<WaterBodyBox> bodies, bool confineSurface)
+    {
+        m_CameraY = cameraY;
+        m_Bodies = std::move(bodies);
+        m_BodiesConfineSurface = confineSurface;
+    }
+
     bool Up(IDevice* device, bool reflectionsActive, bool withReflectionsNode = false, bool waterInView = true,
             bool withFog = false)
     {
@@ -148,7 +162,7 @@ class WaterReflectionSlices
         m_Rs->Materials().SetMaterialBuildContext(mbc);
         // Looking along +Z from 50 m above the sea at water 150 m ahead.
         const Mathematics::Matrix4x4 view = Mathematics::Matrix4x4::LookAt(
-            Mathematics::Vector3(0.0f, 50.0f, 0.0f), Mathematics::Vector3(0.0f, 50.0f, 1.0f),
+            Mathematics::Vector3(0.0f, m_CameraY, 0.0f), Mathematics::Vector3(0.0f, m_CameraY, 1.0f),
             Mathematics::Vector3(0.0f, 1.0f, 0.0f));
         const Mathematics::Matrix4x4 projection =
             Mathematics::Matrix4x4::PerspectiveReverseZ(1.0471976f, 1.0f, 0.5f, 600.0f);
@@ -157,7 +171,7 @@ class WaterReflectionSlices
         camera.view = view;
         camera.proj = projection;
         camera.viewProj = viewProj;
-        camera.cameraPos.y = 50.0f;
+        camera.cameraPos.y = m_CameraY;
         const CameraId cam = m_Rs->Views().AllocateCamera("WaterSlicesCam");
         m_Rs->Views().SetCameraData(cam, ::GameEngine::Tests::TestCameraWithEye(camera), {0.5f, 600.0f});
         m_View = m_Rs->Views().AllocateView("WaterSlicesView", cam);
@@ -176,12 +190,19 @@ class WaterReflectionSlices
         if (!ocean.Initialize(device))
             return false;
         ocean.SetHasOcean(true);
-        GameEngine::Ocean::OceanRenderFeature::WaterBodyBox water{};
+        // The underwater look is on, so a camera below the sea level is under the water.
+        auto params = ocean.GetParams();
+        params.Underwater = 1u;
+        ocean.SetParams(params);
+        WaterBodyBox water{};
         // In front of the camera, or behind it when the view must not see water.
-        water.CenterZ = waterInView ? 150.0f : -150.0f;
-        water.HalfX = 40.0f;
-        water.HalfZ = 40.0f;
-        ocean.SetWaterBodies({water}, true);
+        water.CenterXZ.y = waterInView ? 150.0f : -150.0f;
+        water.HalfExtentXZ.x = 40.0f;
+        water.HalfExtentXZ.y = 40.0f;
+        if (m_Bodies.empty())
+            ocean.SetWaterBodies({water}, true);
+        else
+            ocean.SetWaterBodies(m_Bodies, m_BodiesConfineSurface);
         m_Rs->EnsureFeature<ImageBasedLightingFeature>().Initialize(device);
 
         return m_Registry.Register(
@@ -201,7 +222,8 @@ class WaterReflectionSlices
 
     // The first frame registers the ocean's surface contributor and its material may compile over a
     // few frames: declare until the surface draws, or a bounded number of frames when it never does.
-    WaterSliceDecl Declare()
+    // The graph frames are numbered from `firstFrame`.
+    WaterSliceDecl Declare(uint64_t firstFrame = 0)
     {
         RenderPipelineBlueprint bp;
         bp.pipelineName = "WaterReflectionSlices";
@@ -237,8 +259,13 @@ class WaterReflectionSlices
         instance.SetBlueprint(bp);
         constexpr uint32_t kMaxFrames = 30;
         WaterSliceDecl last;
+        std::set<std::string> oceanPasses;
         for (uint32_t i = 0; i < kMaxFrames && !(m_WaterInView ? last.SurfaceDrawn : last.ReflectionsDeclared); ++i)
-            last = DeclareOneFrame(instance, i);
+        {
+            last = DeclareOneFrame(instance, firstFrame + i);
+            oceanPasses.insert(last.OceanPasses.begin(), last.OceanPasses.end());
+        }
+        last.OceanPasses = oceanPasses;
         // The surface registers one program per set of its pass keywords on first use: the
         // registrations present are the programs it drew with.
         auto worldKeywords = MaterialKeyword::None;
@@ -264,7 +291,7 @@ class WaterReflectionSlices
     }
 
   private:
-    WaterSliceDecl DeclareOneFrame(RenderPipelineInstance& instance, uint32_t index)
+    WaterSliceDecl DeclareOneFrame(RenderPipelineInstance& instance, uint64_t index)
     {
         WaterSliceDecl out;
         FramePools pools(m_Device);
@@ -295,15 +322,23 @@ class WaterReflectionSlices
             if (!pn || !rn)
                 continue;
             const std::string pass(pn), resource(rn);
+            const bool sampled = a.Access == RenderGraph::RGAccess::Sampled ||
+                                 a.Access == RenderGraph::RGAccess::SampledCompute;
+            if (pass.rfind("Ocean", 0) == 0)
+                out.OceanPasses.insert(pass);
             if (pass.find("OceanSurface") != std::string::npos)
             {
                 out.SurfaceDrawn = true;
                 surface = a.Pass;
+                // The surface declares its textures from the vertex stage on (the cascades displace it).
+                const bool surfaceSampled = sampled || a.Access == RenderGraph::RGAccess::SampledVertex;
+                if (surfaceSampled)
+                    out.SurfaceSampled += resource + ' ';
+                if (surfaceSampled && resource == "OceanSceneGrab.View" + std::to_string(m_View))
+                    out.SurfaceReadsSceneGrab = true;
             }
             if (resource.find("DepthResolvedPostOcean") != std::string::npos && RenderGraph::IsWrite(a.Access))
                 postWorldWriters.insert(a.Pass);
-            const bool sampled = a.Access == RenderGraph::RGAccess::Sampled ||
-                                 a.Access == RenderGraph::RGAccess::SampledCompute;
             // The reflection passes carry the blueprint step's id.
             const bool reflectionPass = pass.find(".Sssr.") != std::string::npos;
             if (reflectionPass)
@@ -379,8 +414,10 @@ class WaterReflectionSlices
         {
             const bool pyramidPass =
                 std::find(pyramidPasses.begin(), pyramidPasses.end(), a.Pass) != pyramidPasses.end();
-            if (pyramidPass && a.Access == RenderGraph::RGAccess::StorageRead &&
-                nameOf(a.Resource).find("SSRHiZ") == std::string::npos)
+            // The pyramid build samples its depth source; it reads its own mips as storage.
+            const bool sampled = a.Access == RenderGraph::RGAccess::Sampled ||
+                                 a.Access == RenderGraph::RGAccess::SampledCompute;
+            if (pyramidPass && sampled && nameOf(a.Resource).find("SSRHiZ") == std::string::npos)
                 source = a.Resource;
         }
         if (source == RenderGraph::kInvalidId)
@@ -407,6 +444,9 @@ class WaterReflectionSlices
     }
 
     IDevice* m_Device = nullptr;
+    float m_CameraY = 50.0f;
+    std::vector<WaterBodyBox> m_Bodies;
+    bool m_BodiesConfineSurface = true;
     bool m_WithReflectionsNode = false;
     bool m_WaterInView = true;
     bool m_WithFog = false;
@@ -530,4 +570,100 @@ TEST(RenderPipelineDeclareTests, ReflectionPyramidIsBuiltFromTheDepthItsHitsAreT
     EXPECT_TRUE(withoutWater.PyramidSourceAfterLastDepthWrite)
         << "the pyramid's depth must be taken after the last write of the view depth";
     EXPECT_TRUE(withoutWater.ReflectionsSamplePyramidSource) << "the hit test must read the pyramid's depth";
+}
+
+// The surface finds the view's scene grab ready in the graph frame that grabbed it. The frames are
+// numbered from 100, above every device frame slot, so a reader that takes the slot finds no grab.
+TEST(RenderPipelineDeclareTests, WaterSurfaceReadsTheSceneGrabOfItsGraphFrame)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    constexpr uint64_t kFirstFrameAboveEverySlot = 100u;
+    WaterReflectionSlices rig;
+    ASSERT_TRUE(rig.Up(device, false));
+    const WaterSliceDecl decl = rig.Declare(kFirstFrameAboveEverySlot);
+    rig.Down();
+    ASSERT_TRUE(decl.SurfaceDrawn) << "positive control: the water surface must draw";
+    EXPECT_TRUE(decl.SurfaceReadsSceneGrab)
+        << "the surface must sample the scene grab made in its own graph frame; it samples: " << decl.SurfaceSampled;
+}
+
+namespace
+{
+std::string JoinPassNames(const std::set<std::string>& names)
+{
+    return GameEngine::Join(names, " ");
+}
+
+// A body 150 m ahead of the camera that confines the surface.
+WaterReflectionSlices::WaterBodyBox BodyAhead(bool drawn)
+{
+    WaterReflectionSlices::WaterBodyBox body{};
+    body.CenterXZ.y = 150.0f;
+    body.HalfExtentXZ.x = 40.0f;
+    body.HalfExtentXZ.y = 40.0f;
+    body.Drawn = drawn;
+    return body;
+}
+} // namespace
+
+// A camera below the sea level, with no underwater volume, is under the water only while some water
+// there is drawn: with every body that confines the surface hidden the frame declares no ocean pass.
+// A drawn body behind the camera, or an ocean that no body confines, keeps the surface.
+TEST(RenderPipelineDeclareTests, ACameraBelowTheSeaDeclaresNoWaterWhenEveryConfiningBodyIsHidden)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    constexpr float kBelowTheSea = -5.0f;
+    WaterReflectionSlices::WaterBodyBox drawnBehind = BodyAhead(true);
+    drawnBehind.CenterXZ.y = -150.0f;
+
+    WaterReflectionSlices allHidden;
+    allHidden.SetWater(kBelowTheSea, {BodyAhead(false)}, true);
+    ASSERT_TRUE(allHidden.Up(device, false, false, false));
+    const WaterSliceDecl hidden = allHidden.Declare();
+    allHidden.Down();
+    EXPECT_TRUE(hidden.OceanPasses.empty()) << "every confining body hidden; declared: " << JoinPassNames(hidden.OceanPasses);
+
+    WaterReflectionSlices oneDrawn;
+    oneDrawn.SetWater(kBelowTheSea, {BodyAhead(false), drawnBehind}, true);
+    ASSERT_TRUE(oneDrawn.Up(device, false));
+    const WaterSliceDecl drawn = oneDrawn.Declare();
+    oneDrawn.Down();
+    EXPECT_TRUE(drawn.SurfaceDrawn) << "a drawn body keeps the water; declared: " << JoinPassNames(drawn.OceanPasses);
+
+    WaterReflectionSlices unbounded;
+    unbounded.SetWater(kBelowTheSea, {BodyAhead(false)}, false);
+    ASSERT_TRUE(unbounded.Up(device, false));
+    const WaterSliceDecl open = unbounded.Declare();
+    unbounded.Down();
+    EXPECT_TRUE(open.SurfaceDrawn) << "an ocean no body confines is drawn; declared: " << JoinPassNames(open.OceanPasses);
+}
+
+// Above the sea, a confined ocean whose only body is hidden declares no ocean pass; drawn, it
+// declares the surface.
+TEST(RenderPipelineDeclareTests, AConfinedOceanWhoseBodyIsHiddenDeclaresNoOceanPass)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    constexpr float kAboveTheSea = 50.0f;
+    WaterReflectionSlices hiddenRig;
+    hiddenRig.SetWater(kAboveTheSea, {BodyAhead(false)}, true);
+    ASSERT_TRUE(hiddenRig.Up(device, false, false, false));
+    const WaterSliceDecl hidden = hiddenRig.Declare();
+    hiddenRig.Down();
+    EXPECT_TRUE(hidden.OceanPasses.empty()) << "the body is hidden; declared: " << JoinPassNames(hidden.OceanPasses);
+
+    WaterReflectionSlices drawnRig;
+    drawnRig.SetWater(kAboveTheSea, {BodyAhead(true)}, true);
+    ASSERT_TRUE(drawnRig.Up(device, false));
+    const WaterSliceDecl drawn = drawnRig.Declare();
+    drawnRig.Down();
+    EXPECT_TRUE(drawn.SurfaceDrawn) << "positive control: the drawn body's surface; declared: " << JoinPassNames(drawn.OceanPasses);
 }

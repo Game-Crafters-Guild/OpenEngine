@@ -2,11 +2,16 @@
 
 #include "Assets/Packages/PackageCodeDiscovery.h"
 #include "Assets/Packages/PackageGitSource.h"
+#include "AssetCore/EditorOnlyAssetPath.h"
 #include "NativeScripting/EngineBuildIdentity.h"
+#include "NativeScripting/NativeBuildConfig.h"
+#include "Logger/Logger.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
-#include <map>
-#include <set>
+#include <iterator>
 
 namespace GameEngine
 {
@@ -32,18 +37,18 @@ void AppendUnique(std::vector<std::string>& out, const std::vector<std::string>&
 struct PackageDerived
 {
     std::vector<std::string> EffectiveDefines;    // deps' first, then own
-    std::set<std::string> DependencyClosure;      // transitive dependency package names
+    FlatSet<std::string> DependencyClosure;       // transitive dependency package names
     std::string RuntimeCSharpAssembly;            // empty when the package has none
     std::string EditorCSharpAssembly;             // empty when the package has none
 };
 
 // The code modules under every enabled package's root, keyed by package name.
 // Walked once per collection: both passes below need the same answer.
-std::map<std::string, std::vector<DiscoveredPackageModule>> DiscoverAll(const PackageResolution& resolution)
+FlatMap<std::string, std::vector<DiscoveredPackageModule>> DiscoverAll(const PackageResolution& resolution)
 {
-    std::map<std::string, std::vector<DiscoveredPackageModule>> discovered;
+    FlatMap<std::string, std::vector<DiscoveredPackageModule>> discovered;
     for (const ResolvedPackage& pkg : resolution.MountOrder)
-        discovered.emplace(pkg.Manifest.Name, ModulesDeliveredBy(pkg));
+        discovered.InsertOrAssign(pkg.Manifest.Name, ModulesDeliveredBy(pkg));
     return discovered;
 }
 
@@ -63,36 +68,33 @@ std::filesystem::path DeclaredPrebuiltDir(const ResolvedPackage& pkg,
             continue;
         // Manifest dirs conventionally end with '/' ("Binaries/"); normalize the
         // trailing separator away so downstream path comparisons are exact.
-        std::filesystem::path dir = (pkg.RootDir / record.Prebuilt).lexically_normal();
-        if (!dir.empty() && dir.filename().empty())
-            dir = dir.parent_path();
-        return dir;
+        return NormalizeDirectory(pkg.RootDir / record.Prebuilt);
     }
     return {};
 }
 
-std::map<std::string, PackageDerived> ComputeDerived(
+FlatMap<std::string, PackageDerived> ComputeDerived(
     const PackageResolution& resolution,
-    const std::map<std::string, std::vector<DiscoveredPackageModule>>& discovered)
+    const FlatMap<std::string, std::vector<DiscoveredPackageModule>>& discovered)
 {
-    std::map<std::string, PackageDerived> derived;
+    FlatMap<std::string, PackageDerived> derived;
     for (const ResolvedPackage& pkg : resolution.MountOrder)
     {
         PackageDerived d;
         for (const auto& [depName, range] : pkg.Manifest.Dependencies)
         {
-            const auto it = derived.find(depName);
-            if (it == derived.end())
+            const PackageDerived* dependency = derived.Find(depName);
+            if (!dependency)
                 continue; // dep not in the enabled set (resolver already reported)
-            AppendUnique(d.EffectiveDefines, it->second.EffectiveDefines);
-            d.DependencyClosure.insert(depName);
-            d.DependencyClosure.insert(it->second.DependencyClosure.begin(),
-                                       it->second.DependencyClosure.end());
+            AppendUnique(d.EffectiveDefines, dependency->EffectiveDefines);
+            d.DependencyClosure.Insert(depName);
+            for (const std::string& name : dependency->DependencyClosure)
+                d.DependencyClosure.Insert(name);
         }
         AppendIfAbsent(d.EffectiveDefines, PackageDefine(pkg.Manifest.Name));
 
         const std::string baseName = PackageAssemblyName(pkg.Manifest.Name);
-        for (const DiscoveredPackageModule& module : discovered.at(pkg.Manifest.Name))
+        for (const DiscoveredPackageModule& module : *discovered.Find(pkg.Manifest.Name))
         {
             if (module.Lang != PackageModuleRecord::ModuleLang::CSharp)
                 continue;
@@ -101,9 +103,93 @@ std::map<std::string, PackageDerived> ComputeDerived(
             else
                 d.EditorCSharpAssembly = baseName + ".Editor";
         }
-        derived.emplace(pkg.Manifest.Name, std::move(d));
+        derived.InsertOrAssign(pkg.Manifest.Name, std::move(d));
     }
     return derived;
+}
+
+// `dir` spelled from `moduleRoot` when it is the root or inside it, compared by the letter case rule of the
+// platform's default volume (FoldPathCaseForCompare); empty when it is outside. The root's spelling is kept for later compares.
+std::filesystem::path UnderModuleRoot(const std::filesystem::path& dir, const std::filesystem::path& moduleRoot)
+{
+    const std::filesystem::path foldedDir = FoldPathCaseForCompare(dir);
+    const std::filesystem::path foldedRoot = FoldPathCaseForCompare(moduleRoot);
+    if (foldedDir == foldedRoot)
+        return moduleRoot;
+    const std::filesystem::path relative = RelativePathUnderRoot(foldedDir, foldedRoot);
+    if (relative.empty())
+        return {};
+    std::vector<std::filesystem::path> segments(dir.begin(), dir.end());
+    std::filesystem::path spelled = moduleRoot;
+    const auto segmentCount = static_cast<std::ptrdiff_t>(std::distance(relative.begin(), relative.end()));
+    for (auto it = segments.end() - segmentCount; it != segments.end(); ++it)
+        spelled /= *it;
+    return spelled;
+}
+
+// The public include folders of one C++ module of `pkg` (PackageCodeModule::PublicIncludeDirs).
+std::vector<std::filesystem::path> PublicIncludeDirsOf(const ResolvedPackage& pkg, const DiscoveredPackageModule& module)
+{
+    std::vector<std::filesystem::path> dirs;
+    if (module.RootDir.empty())
+        return dirs; // binaries only: no headers to give
+    if (!pkg.Manifest.PublicInclude)
+    {
+        const std::filesystem::path dir = module.RootDir / "Include";
+        std::error_code ec;
+        if (std::filesystem::is_directory(dir, ec))
+            dirs.push_back(dir);
+        return dirs;
+    }
+    const bool editorHalf = module.Kind == PackageModuleRecord::ModuleKind::Editor;
+    for (const std::string& folder : *pkg.Manifest.PublicInclude)
+    {
+        if (IsEditorOnlyAssetPath(folder) != editorHalf)
+            continue;
+        // The digest and the watcher of a dependent cover the module root only (NativeSourceTree).
+        std::filesystem::path dir = UnderModuleRoot(NormalizeDirectory(pkg.RootDir / folder), module.RootDir);
+        if (dir.empty())
+        {
+            const std::string moduleRoot = PathToUtf8(module.RootDir.lexically_relative(pkg.RootDir));
+            Logger::Log::Error("[Packages] package '{}': the public include folder '{}' is not inside the folder of "
+                               "its C++ module, '{}', so an edit of its headers would not rebuild the modules that "
+                               "include them. Move the folder into '{}', or remove it from \"publicInclude\" in "
+                               "package.json. The folder is not used.",
+                               pkg.Manifest.Name, folder, moduleRoot, moduleRoot);
+            continue;
+        }
+        dirs.push_back(std::move(dir));
+    }
+    return dirs;
+}
+
+// A dependency on `module` that reaches its public include folders.
+NativeScripting::NativeModuleDependency NativeDependencyOn(const PackageCodeModule& module)
+{
+    return NativeScripting::NativeModuleDependency{module.AssemblyName, module.PackageName, module.RootDir,
+                                                   module.PackageRootDir, module.PublicIncludeDirs};
+}
+
+// PackageCodeModule::NativeDependencyModules of `dependent`, a C++ module of `modules`. `modules`
+// is in mount order, so the dependencies come first and the dependent's own runtime half last.
+std::vector<std::string> NativeDependencyModulesOf(const PackageCodeModule& dependent,
+                                                   const std::vector<PackageCodeModule>& modules,
+                                                   const FlatSet<std::string>& dependencyClosure)
+{
+    const bool editorDependent = dependent.Kind == PackageModuleRecord::ModuleKind::Editor;
+    std::vector<std::string> dependencies;
+    for (const PackageCodeModule& module : modules)
+    {
+        if (module.Lang != PackageModuleRecord::ModuleLang::Cpp || module.RootDir.empty())
+            continue;
+        const bool runtimeModule = module.Kind == PackageModuleRecord::ModuleKind::Runtime;
+        const bool ownRuntimeHalf = module.PackageName == dependent.PackageName && editorDependent && runtimeModule;
+        const bool ofTheClosure =
+            dependencyClosure.Contains(module.PackageName) && (runtimeModule || editorDependent);
+        if (ownRuntimeHalf || ofTheClosure)
+            dependencies.push_back(module.AssemblyName);
+    }
+    return dependencies;
 }
 
 } // namespace
@@ -163,15 +249,15 @@ std::string PackageAssemblyName(std::string_view packageName)
 std::vector<PackageCodeModule> CollectPackageCodeModules(const PackageResolution& resolution,
                                                          bool editorContext)
 {
-    const std::map<std::string, std::vector<DiscoveredPackageModule>> discovered = DiscoverAll(resolution);
-    const std::map<std::string, PackageDerived> derived = ComputeDerived(resolution, discovered);
+    const FlatMap<std::string, std::vector<DiscoveredPackageModule>> discovered = DiscoverAll(resolution);
+    const FlatMap<std::string, PackageDerived> derived = ComputeDerived(resolution, discovered);
 
     std::vector<PackageCodeModule> modules;
     for (const ResolvedPackage& pkg : resolution.MountOrder)
     {
-        const PackageDerived& d = derived.at(pkg.Manifest.Name);
+        const PackageDerived& d = *derived.Find(pkg.Manifest.Name);
 
-        for (const DiscoveredPackageModule& found : discovered.at(pkg.Manifest.Name))
+        for (const DiscoveredPackageModule& found : *discovered.Find(pkg.Manifest.Name))
         {
             const bool isEditorKind = found.Kind == PackageModuleRecord::ModuleKind::Editor;
             if (isEditorKind && !editorContext)
@@ -203,23 +289,32 @@ std::vector<PackageCodeModule> CollectPackageCodeModules(const PackageResolution
                 pkg.SourceKind == PackageSourceKind::Git || pkg.SourceKind == PackageSourceKind::Engine;
 #endif
             module.PrebuiltDir = DeclaredPrebuiltDir(pkg, found.Lang, found.Kind);
+            if (found.Lang == PackageModuleRecord::ModuleLang::Cpp)
+                module.PublicIncludeDirs = PublicIncludeDirsOf(pkg, found);
             module.Defines = d.EffectiveDefines;
             for (const auto& [depName, range] : pkg.Manifest.Dependencies)
                 module.DependencyPackages.push_back(depName);
 
             for (const std::string& depName : d.DependencyClosure)
             {
-                const auto it = derived.find(depName);
-                if (it == derived.end())
+                const PackageDerived* dependency = derived.Find(depName);
+                if (!dependency)
                     continue;
-                if (!it->second.RuntimeCSharpAssembly.empty())
-                    module.DependencyAssemblies.push_back(it->second.RuntimeCSharpAssembly);
-                if (isEditorKind && !it->second.EditorCSharpAssembly.empty())
-                    module.DependencyAssemblies.push_back(it->second.EditorCSharpAssembly);
+                if (!dependency->RuntimeCSharpAssembly.empty())
+                    module.DependencyAssemblies.push_back(dependency->RuntimeCSharpAssembly);
+                if (isEditorKind && !dependency->EditorCSharpAssembly.empty())
+                    module.DependencyAssemblies.push_back(dependency->EditorCSharpAssembly);
             }
 
             modules.push_back(std::move(module));
         }
+    }
+
+    for (PackageCodeModule& module : modules)
+    {
+        if (module.Lang == PackageModuleRecord::ModuleLang::Cpp)
+            module.NativeDependencyModules =
+                NativeDependencyModulesOf(module, modules, derived.Find(module.PackageName)->DependencyClosure);
     }
     return modules;
 }
@@ -230,6 +325,39 @@ std::vector<std::string> CollectAllPackageDefines(const PackageResolution& resol
     for (const ResolvedPackage& pkg : resolution.MountOrder)
         AppendIfAbsent(defines, PackageDefine(pkg.Manifest.Name));
     return defines;
+}
+
+std::vector<NativeScripting::NativeModuleDependency> NativeDependenciesOf(
+    const PackageCodeModule& dependent, const std::vector<PackageCodeModule>& modules)
+{
+    std::vector<NativeScripting::NativeModuleDependency> dependencies;
+    for (const std::string& name : dependent.NativeDependencyModules)
+    {
+        const auto it = std::find_if(modules.begin(), modules.end(), [&name](const PackageCodeModule& module) {
+            return module.Lang == PackageModuleRecord::ModuleLang::Cpp && module.AssemblyName == name;
+        });
+        if (it == modules.end())
+            continue;
+        NativeScripting::NativeModuleDependency dependency = NativeDependencyOn(*it);
+        if (it->PackageName == dependent.PackageName)
+            dependency.IncludeDirs.push_back(it->RootDir);
+        if (!dependency.IncludeDirs.empty())
+            dependencies.push_back(std::move(dependency));
+    }
+    return dependencies;
+}
+
+std::vector<NativeScripting::NativeModuleDependency> CollectProjectNativeDependencies(
+    const std::vector<PackageCodeModule>& modules)
+{
+    std::vector<NativeScripting::NativeModuleDependency> dependencies;
+    for (const PackageCodeModule& module : modules)
+    {
+        if (module.Lang == PackageModuleRecord::ModuleLang::Cpp &&
+            module.Kind == PackageModuleRecord::ModuleKind::Runtime && !module.PublicIncludeDirs.empty())
+            dependencies.push_back(NativeDependencyOn(module));
+    }
+    return dependencies;
 }
 
 } // namespace GameEngine

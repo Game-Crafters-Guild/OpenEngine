@@ -690,3 +690,206 @@ TEST(LayoutYogaTests, NestedContainersOrderAppliedIndependently)
 #endif
 }
 
+#if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
+namespace
+{
+
+struct FixedBaselineLeaf
+{
+    float Width = 0.0f;
+    float Height = 0.0f;
+    float Baseline = 0.0f;
+};
+
+YGSize MeasureFixedLeaf(YGNodeConstRef node, float /*width*/, YGMeasureMode /*widthMode*/,
+                        float /*height*/, YGMeasureMode /*heightMode*/)
+{
+    const auto* leaf = static_cast<const FixedBaselineLeaf*>(YGNodeGetContext(node));
+    return YGSize{leaf->Width, leaf->Height};
+}
+
+float BaselineFixedLeaf(YGNodeConstRef node, float /*width*/, float /*height*/)
+{
+    const auto* leaf = static_cast<const FixedBaselineLeaf*>(YGNodeGetContext(node));
+    return leaf->Baseline;
+}
+
+YGNodeRef MakeFixedBaselineLeafNode(FixedBaselineLeaf& leaf)
+{
+    YGNodeRef node = YogaAdapter::CreateNode();
+    YGNodeSetContext(node, &leaf);
+    YGNodeSetMeasureFunc(node, MeasureFixedLeaf);
+    YGNodeSetBaselineFunc(node, BaselineFixedLeaf);
+    return node;
+}
+
+} // namespace
+#endif
+
+// Measuring a wrapping baseline-aligned row inside a column must account for the baseline child's
+// vertical offset inside nested containers (such as a baseline-aligned word group), matching the
+// height and row starts produced without a speculative measure pass.
+TEST(LayoutYogaTests, BaselineAlignedFlowInsideColumnMatchesUnmeasuredRowHeights)
+{
+#if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
+    if (!YogaAdapter::IsAvailable())
+        GTEST_SKIP() << "Yoga not available";
+
+    constexpr float kFlowWidthPx = 200.0f;
+    constexpr float kViewportHeightPx = 500.0f;
+    constexpr float kExactPx = 0.01f;
+
+    // Row 0: plain word (h 19, baseline 15) + group [chip (h 19, baseline 14), space (h 19, baseline 15)].
+    // Row 1: same shape, forced onto line 2 by the 200 px width.
+    FixedBaselineLeaf row0Word{90.0f, 19.0f, 15.0f};
+    FixedBaselineLeaf row0Chip{40.0f, 19.0f, 14.0f};
+    FixedBaselineLeaf row0Space{10.0f, 19.0f, 15.0f};
+    FixedBaselineLeaf row1Word{90.0f, 19.0f, 15.0f};
+    FixedBaselineLeaf row1Chip{40.0f, 19.0f, 14.0f};
+    FixedBaselineLeaf row1Space{10.0f, 19.0f, 15.0f};
+
+    YGNodeRef root = YogaAdapter::CreateNode();
+    ResolvedStyle rootStyle;
+    rootStyle.Layout.DisplayMode = DisplayMode::Flex;
+    rootStyle.Layout.FlexDirection = FlexDirection::Column;
+    rootStyle.Layout.HasFlexDirection = true;
+    rootStyle.Layout.AlignItems = AlignItems::Stretch;
+    rootStyle.Layout.Width = StyleLength::Px(kFlowWidthPx);
+    rootStyle.Layout.Height = StyleLength::Px(kViewportHeightPx);
+    YogaAdapter::ApplyStyle(root, rootStyle, kNoViewportUnits);
+
+    YGNodeRef flow = YogaAdapter::CreateNode();
+    ResolvedStyle flowStyle;
+    flowStyle.Layout.DisplayMode = DisplayMode::Flex;
+    flowStyle.Layout.FlexDirection = FlexDirection::Row;
+    flowStyle.Layout.HasFlexDirection = true;
+    flowStyle.Layout.FlexWrap = true;
+    flowStyle.Layout.AlignItems = AlignItems::Baseline;
+    YogaAdapter::ApplyStyle(flow, flowStyle, kNoViewportUnits);
+
+    ResolvedStyle groupStyle;
+    groupStyle.Layout.DisplayMode = DisplayMode::Flex;
+    groupStyle.Layout.FlexDirection = FlexDirection::Row;
+    groupStyle.Layout.HasFlexDirection = true;
+    groupStyle.Layout.FlexWrap = false;
+    groupStyle.Layout.AlignItems = AlignItems::Baseline;
+
+    YGNodeRef word0 = MakeFixedBaselineLeafNode(row0Word);
+    YGNodeRef group0 = YogaAdapter::CreateNode();
+    YogaAdapter::ApplyStyle(group0, groupStyle, kNoViewportUnits);
+    YGNodeRef chip0 = MakeFixedBaselineLeafNode(row0Chip);
+    YGNodeRef space0 = MakeFixedBaselineLeafNode(row0Space);
+    YGNodeInsertChild(group0, chip0, 0);
+    YGNodeInsertChild(group0, space0, 1);
+
+    YGNodeRef word1 = MakeFixedBaselineLeafNode(row1Word);
+    YGNodeRef group1 = YogaAdapter::CreateNode();
+    YogaAdapter::ApplyStyle(group1, groupStyle, kNoViewportUnits);
+    YGNodeRef chip1 = MakeFixedBaselineLeafNode(row1Chip);
+    YGNodeRef space1 = MakeFixedBaselineLeafNode(row1Space);
+    YGNodeInsertChild(group1, chip1, 0);
+    YGNodeInsertChild(group1, space1, 1);
+
+    YGNodeInsertChild(flow, word0, 0);
+    YGNodeInsertChild(flow, group0, 1);
+    YGNodeInsertChild(flow, word1, 2);
+    YGNodeInsertChild(flow, group1, 3);
+    YGNodeInsertChild(root, flow, 0);
+
+    YogaAdapter::CalculateLayout(root, kFlowWidthPx, kViewportHeightPx);
+
+    EXPECT_NEAR(YGNodeLayoutGetHeight(group0), 20.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetTop(chip0), 1.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetTop(word1), 20.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetTop(group1), 20.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetHeight(flow), 40.0f, kExactPx);
+
+    YogaAdapter::DestroyNode(space1);
+    YogaAdapter::DestroyNode(chip1);
+    YogaAdapter::DestroyNode(group1);
+    YogaAdapter::DestroyNode(word1);
+    YogaAdapter::DestroyNode(space0);
+    YogaAdapter::DestroyNode(chip0);
+    YogaAdapter::DestroyNode(group0);
+    YogaAdapter::DestroyNode(word0);
+    YogaAdapter::DestroyNode(flow);
+    YogaAdapter::DestroyNode(root);
+#else
+    GTEST_SKIP() << "Yoga not available";
+#endif
+}
+
+// A padded column wrapper inside a baseline-aligned row inside a column reports its true baseline
+// during the column's measure pass, including after its padding changes on a later frame.
+TEST(LayoutYogaTests, PaddedWrapperInsideBaselineRowMeasuresExactCrossHeightAndUpdatesOnRestyle)
+{
+#if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA
+    if (!YogaAdapter::IsAvailable())
+        GTEST_SKIP() << "Yoga not available";
+
+    constexpr float kRowWidthPx = 300.0f;
+    constexpr float kViewportHeightPx = 300.0f;
+    constexpr float kExactPx = 0.01f;
+
+    // Wrapped item: height 21, baseline 17 (descent 4). With padding-top 5 px -> wrapper height 26,
+    // true baseline 22, true descent 4. Sibling: height 26, baseline 21 (descent 5).
+    // Row height = max(22, 21) + max(4, 5) = 27.
+    FixedBaselineLeaf wrappedLeaf{80.0f, 21.0f, 17.0f};
+    FixedBaselineLeaf siblingLeaf{80.0f, 26.0f, 21.0f};
+
+    YGNodeRef root = YogaAdapter::CreateNode();
+    ResolvedStyle rootStyle;
+    rootStyle.Layout.DisplayMode = DisplayMode::Flex;
+    rootStyle.Layout.FlexDirection = FlexDirection::Column;
+    rootStyle.Layout.HasFlexDirection = true;
+    rootStyle.Layout.Width = StyleLength::Px(kRowWidthPx);
+    rootStyle.Layout.Height = StyleLength::Px(kViewportHeightPx);
+    YogaAdapter::ApplyStyle(root, rootStyle, kNoViewportUnits);
+
+    YGNodeRef row = YogaAdapter::CreateNode();
+    ResolvedStyle rowStyle;
+    rowStyle.Layout.DisplayMode = DisplayMode::Flex;
+    rowStyle.Layout.FlexDirection = FlexDirection::Row;
+    rowStyle.Layout.HasFlexDirection = true;
+    rowStyle.Layout.AlignItems = AlignItems::Baseline;
+    YogaAdapter::ApplyStyle(row, rowStyle, kNoViewportUnits);
+
+    YGNodeRef wrapper = YogaAdapter::CreateNode();
+    ResolvedStyle wrapperStyle;
+    wrapperStyle.Layout.DisplayMode = DisplayMode::Flex;
+    wrapperStyle.Layout.FlexDirection = FlexDirection::Column;
+    wrapperStyle.Layout.HasFlexDirection = true;
+    wrapperStyle.Layout.Padding.Top = 5.0f;
+    YogaAdapter::ApplyStyle(wrapper, wrapperStyle, kNoViewportUnits);
+
+    YGNodeRef wrapped = MakeFixedBaselineLeafNode(wrappedLeaf);
+    YGNodeRef sibling = MakeFixedBaselineLeafNode(siblingLeaf);
+    YGNodeInsertChild(wrapper, wrapped, 0);
+    YGNodeInsertChild(row, wrapper, 0);
+    YGNodeInsertChild(row, sibling, 1);
+    YGNodeInsertChild(root, row, 0);
+
+    YogaAdapter::CalculateLayout(root, kRowWidthPx, kViewportHeightPx);
+    EXPECT_NEAR(YGNodeLayoutGetHeight(row), 27.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetTop(wrapper), 0.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetTop(sibling), 1.0f, kExactPx);
+
+    // Clear padding-top and re-solve: no stale Top from the previous frame leaks into measure.
+    // Wrapper height 21, baseline 17 (descent 4). Row height = max(17, 21) + max(4, 5) = 26.
+    wrapperStyle.Layout.Padding.Top = 0.0f;
+    YogaAdapter::ApplyStyle(wrapper, wrapperStyle, kNoViewportUnits);
+    YogaAdapter::CalculateLayout(root, kRowWidthPx, kViewportHeightPx);
+    EXPECT_NEAR(YGNodeLayoutGetHeight(row), 26.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetTop(wrapper), 4.0f, kExactPx);
+    EXPECT_NEAR(YGNodeLayoutGetTop(sibling), 0.0f, kExactPx);
+
+    YogaAdapter::DestroyNode(sibling);
+    YogaAdapter::DestroyNode(wrapped);
+    YogaAdapter::DestroyNode(wrapper);
+    YogaAdapter::DestroyNode(row);
+    YogaAdapter::DestroyNode(root);
+#else
+    GTEST_SKIP() << "Yoga not available";
+#endif
+}
+

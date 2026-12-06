@@ -49,7 +49,7 @@ std::size_t MatchAlias(std::string_view src, std::size_t pos, std::string& outNa
     if (i == afterEquals || i >= src.size() || src[i] != ';')
         return kNoMatch;
     outName.assign(name);
-    outTarget = Trim(src.substr(targetStart, i - targetStart));
+    outTarget = std::string(TrimAnyOfView(src.substr(targetStart, i - targetStart), kWhiteSpace));
     return i + 1;
 }
 

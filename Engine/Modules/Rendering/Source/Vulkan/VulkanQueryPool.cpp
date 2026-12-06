@@ -4,33 +4,103 @@
  */
 
 #include "VulkanQueryPool.h"
-#include "VulkanCommandList.h"
+
 #include "Logger/Logger.h"
-#include <iostream>
+#include "VulkanCommandList.h"
+
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace GameEngine {
 namespace Rendering {
 
-    VulkanQueryPool::VulkanQueryPool(VkDevice device, VkPhysicalDevice physicalDevice, const Config& config)
+    VulkanQueryPool::TimestampSupport VulkanQueryPool::TimestampSupport::FromQueueFamilies(
+        std::span<const VkQueueFamilyProperties> queueFamilies, double periodNs)
+    {
+        TimestampSupport support;
+        support.PeriodNs = periodNs;
+        support.QueueFamilyValidBits.reserve(queueFamilies.size());
+        for (const VkQueueFamilyProperties& family : queueFamilies)
+            support.QueueFamilyValidBits.push_back(family.timestampValidBits);
+        return support;
+    }
+
+    bool VulkanQueryPool::TimestampSupport::AnyFamilySupported() const
+    {
+        if (!(PeriodNs > 0.0))
+            return false;
+        return std::any_of(QueueFamilyValidBits.begin(), QueueFamilyValidBits.end(),
+                           [](uint32_t validBits) { return validBits > 0; });
+    }
+
+    bool VulkanQueryPool::TimestampSupport::SupportsQueueFamily(uint32_t queueFamilyIndex) const
+    {
+        return (PeriodNs > 0.0) && (ValidBitsForQueueFamily(queueFamilyIndex) > 0);
+    }
+
+    uint32_t VulkanQueryPool::TimestampSupport::ValidBitsForQueueFamily(uint32_t queueFamilyIndex) const
+    {
+        if (queueFamilyIndex >= QueueFamilyValidBits.size())
+            return 0;
+        return QueueFamilyValidBits[queueFamilyIndex];
+    }
+
+    namespace
+    {
+        uint64_t DifferenceTicksForValidBits(uint64_t beginTick, uint64_t endTick, uint32_t validBits)
+        {
+            if (validBits == 0)
+                return 0;
+            if (validBits >= 64)
+                return endTick - beginTick;
+            const uint64_t mask = (uint64_t{1} << validBits) - 1;
+            return (endTick - beginTick) & mask;
+        }
+    } // namespace
+
+    bool VulkanQueryPool::TimestampSupport::TrySpanTicks(uint64_t beginTick, uint64_t endTick,
+                                                         uint32_t queueFamilyIndex, uint64_t& outTicks) const
+    {
+        if (!SupportsQueueFamily(queueFamilyIndex))
+            return false;
+        return TrySpanTicksForValidBits(beginTick, endTick, ValidBitsForQueueFamily(queueFamilyIndex), outTicks);
+    }
+
+    bool VulkanQueryPool::TimestampSupport::TrySpanTicksForValidBits(uint64_t beginTick, uint64_t endTick,
+                                                                     uint32_t validBits, uint64_t& outTicks)
+    {
+        if (validBits == 0)
+            return false;
+        const uint64_t delta = DifferenceTicksForValidBits(beginTick, endTick, validBits);
+        const uint64_t halfRange = uint64_t{1} << (std::min(validBits, 64u) - 1u);
+        if (delta > halfRange)
+            return false;
+        outTicks = delta;
+        return true;
+    }
+
+    VulkanQueryPool::VulkanQueryPool(VkDevice device, VkPhysicalDevice physicalDevice,
+                                     TimestampSupport timestampSupport, const Config& config)
         : m_Device(device)
         , m_PhysicalDevice(physicalDevice)
         , m_Config(config)
         , m_FramesInFlight(config.FramesInFlight)
+        , m_TimestampSupport(std::move(timestampSupport))
     {
         // Initialize per-frame query tracking
         m_TimestampQueries.resize(m_FramesInFlight);
         m_OcclusionQueries.resize(m_FramesInFlight);
         m_PipelineStatsQueries.resize(m_FramesInFlight);
         m_CachedTimestampValues.resize(m_FramesInFlight);
+        m_CachedTimestampQueueFamilies.resize(m_FramesInFlight);
         m_CachedTimestampValuesValid.assign(m_FramesInFlight, false);
         m_CachedPipelineStatsValues.resize(m_FramesInFlight);
 
-        for (uint32_t i = 0; i < m_FramesInFlight; ++i) {
-            m_TimestampQueries[i].reserve(m_Config.MaxTimestampQueries);
-            m_OcclusionQueries[i].reserve(m_Config.MaxOcclusionQueries);
-            m_PipelineStatsQueries[i].reserve(m_Config.MaxPipelineStatsQueries);
+        for (uint32_t frameSlot = 0; frameSlot < m_FramesInFlight; ++frameSlot) {
+            m_TimestampQueries[frameSlot].reserve(m_Config.MaxTimestampQueries);
+            m_OcclusionQueries[frameSlot].reserve(m_Config.MaxOcclusionQueries);
+            m_PipelineStatsQueries[frameSlot].reserve(m_Config.MaxPipelineStatsQueries);
         }
     }
 
@@ -43,13 +113,13 @@ namespace Rendering {
 
         // Check device support for different query types
         if (!CheckQuerySupport()) {
-            std::cerr << "QueryPool: Failed to check query support" << std::endl;
+            Logger::Log::Error("QueryPool: failed to check query support");
             return false;
         }
 
         // Create query pools
         if (!CreateQueryPools()) {
-            std::cerr << "QueryPool: Failed to create query pools" << std::endl;
+            Logger::Log::Error("QueryPool: failed to create query pools");
             return false;
         }
 
@@ -67,10 +137,9 @@ namespace Rendering {
     void VulkanQueryPool::BeginFrame(uint32_t frameIndex) {
         if (frameIndex >= m_FramesInFlight)
             frameIndex %= m_FramesInFlight;
-
         // Read completed timestamps for the slot we are about to reuse. The caller
-        // must have already waited this slot's fence so vkGetQueryPoolResults does
-        // not stall or return VK_NOT_READY.
+        // must have already waited this slot's fence, so the read does not stall. A
+        // query that never executed still reads VK_NOT_READY, and the slot loses its samples.
         CollectResults(frameIndex);
 
         m_CurrentFrame = frameIndex;
@@ -118,6 +187,7 @@ namespace Rendering {
 
         m_CachedTimestampValuesValid[frameIndex] = false;
         m_CachedTimestampValues[frameIndex].clear();
+        m_CachedTimestampQueueFamilies[frameIndex].clear();
     }
 
     void VulkanQueryPool::ResetTimestampPoolSlice(uint32_t frameIndex) {
@@ -141,54 +211,54 @@ namespace Rendering {
     }
 
     void VulkanQueryPool::EndFrame() {
-        // Update profiling statistics
-        m_ProfilingStats.DrawCalls = static_cast<uint32_t>(m_TimestampQueries[m_CurrentFrame].size());
-        
-        // Calculate frame time from first to last timestamp
-        if (!m_TimestampQueries[m_CurrentFrame].empty()) {
-            auto& firstQuery = m_TimestampQueries[m_CurrentFrame].front();
-            auto& lastQuery = m_TimestampQueries[m_CurrentFrame].back();
-            
-            auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-                lastQuery.CpuTimestamp - firstQuery.CpuTimestamp);
-            m_ProfilingStats.FrameTimeMs = duration.count() / 1000.0;
-        }
+        // Results are read in BeginFrame() after the slot's fence wait.
+    }
+
+    bool VulkanQueryPool::SupportsTimestamps(const CommandList* commandList) const {
+        if (!m_TimestampSupported || m_TimestampPool == VK_NULL_HANDLE || !commandList)
+            return false;
+
+        const auto* vkCommandList = static_cast<const VulkanCommandList*>(commandList);
+        return m_TimestampSupport.SupportsQueueFamily(vkCommandList->GetQueueFamilyIndex());
     }
 
     uint32_t VulkanQueryPool::WriteTimestamp(CommandList* commandList, TimestampPoint,
                                              const std::string& name) {
-        if (!m_TimestampSupported || m_TimestampPool == VK_NULL_HANDLE || !commandList) {
+        if (!commandList)
             return UINT32_MAX;
-        }
 
-        if (m_CurrentTimestampQuery >= m_Config.MaxTimestampQueries) {
+        auto* vkCommandList = static_cast<VulkanCommandList*>(commandList);
+        if (!vkCommandList->IsRecording())
             return UINT32_MAX;
-        }
-        if (m_CurrentTimestampQuery == 0) {
+
+        return WriteTimestampRaw(vkCommandList->GetVkCommandBuffer(),
+                                 vkCommandList->GetQueueFamilyIndex(), name);
+    }
+
+    uint32_t VulkanQueryPool::WriteTimestampRaw(VkCommandBuffer commandBuffer, uint32_t queueFamilyIndex,
+                                                const std::string& name) {
+        if (!m_TimestampSupported || m_TimestampPool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE)
+            return UINT32_MAX;
+
+        if (!m_TimestampSupport.SupportsQueueFamily(queueFamilyIndex))
+            return UINT32_MAX;
+
+        if (m_CurrentTimestampQuery >= m_Config.MaxTimestampQueries)
+            return UINT32_MAX;
+
+        if (m_CurrentTimestampQuery == 0)
             InvalidateCachedTimestampResults(m_CurrentFrame);
-        }
+
         const uint32_t queryIndex = GetFrameQueryIndex(m_CurrentTimestampQuery, m_Config.MaxTimestampQueries);
 
-        // Record timestamp query (only if command buffer is valid and recording)
-        auto* vkCL = static_cast<VulkanCommandList*>(commandList);
-        if (!vkCL || !vkCL->IsRecording()) {
-            return UINT32_MAX;
-        }
-        VkCommandBuffer commandBuffer = vkCL->GetVkCommandBuffer();
-        if (commandBuffer == VK_NULL_HANDLE) {
-            return UINT32_MAX;
-        }
-
-        // Use a broadly-supported stage for timing markers.
         vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                             m_TimestampPool, queryIndex);
 
-        // Track query info
         QueryInfo info;
         info.NameId = name.empty() ? 0 : HashStringId(name);
         info.Type = QueryType::Timestamp;
         info.FrameIndex = m_CurrentFrame;
-        info.CpuTimestamp = std::chrono::high_resolution_clock::now();
+        info.QueueFamilyIndex = queueFamilyIndex;
         info.Active = true;
 
         m_TimestampQueries[m_CurrentFrame].push_back(info);
@@ -196,31 +266,56 @@ namespace Rendering {
         return queryIndex;
     }
 
-    uint32_t VulkanQueryPool::WriteTimestampRaw(VkCommandBuffer commandBuffer, const std::string& name) {
-        if (!m_TimestampSupported || m_TimestampPool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE) {
-            return UINT32_MAX;
-        }
-        if (m_CurrentTimestampQuery >= m_Config.MaxTimestampQueries) {
-            return UINT32_MAX;
-        }
-        if (m_CurrentTimestampQuery == 0) {
-            InvalidateCachedTimestampResults(m_CurrentFrame);
-        }
-        const uint32_t queryIndex = GetFrameQueryIndex(m_CurrentTimestampQuery, m_Config.MaxTimestampQueries);
+    bool VulkanQueryPool::GetTimestampSpanTicks(uint32_t beginQuery, uint32_t endQuery,
+                                                uint64_t& outTicks) const {
+        if (!m_TimestampSupported || m_TimestampPool == VK_NULL_HANDLE ||
+            beginQuery == UINT32_MAX || endQuery == UINT32_MAX)
+            return false;
 
-        vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                            m_TimestampPool, queryIndex);
+        const uint32_t beginFrame = beginQuery / m_Config.MaxTimestampQueries;
+        const uint32_t endFrame = endQuery / m_Config.MaxTimestampQueries;
+        if (beginFrame != endFrame || beginFrame >= m_FramesInFlight)
+            return false;
 
-        QueryInfo info;
-        info.NameId = name.empty() ? 0 : HashStringId(name);
-        info.Type = QueryType::Timestamp;
-        info.FrameIndex = m_CurrentFrame;
-        info.CpuTimestamp = std::chrono::high_resolution_clock::now();
-        info.Active = true;
+        const uint32_t beginIndex = beginQuery % m_Config.MaxTimestampQueries;
+        const uint32_t endIndex = endQuery % m_Config.MaxTimestampQueries;
 
-        m_TimestampQueries[m_CurrentFrame].push_back(info);
-        ++m_CurrentTimestampQuery;
-        return queryIndex;
+        if (m_CachedTimestampValuesValid[beginFrame]) {
+            const auto& cachedValues = m_CachedTimestampValues[beginFrame];
+            const auto& cachedFamilies = m_CachedTimestampQueueFamilies[beginFrame];
+            if (beginIndex >= cachedValues.size() || endIndex >= cachedValues.size() ||
+                beginIndex >= cachedFamilies.size() || endIndex >= cachedFamilies.size())
+                return false;
+
+            const uint32_t queueFamilyIndex = cachedFamilies[beginIndex];
+            if (queueFamilyIndex != cachedFamilies[endIndex])
+                return false;
+
+            return m_TimestampSupport.TrySpanTicks(cachedValues[beginIndex], cachedValues[endIndex],
+                                                   queueFamilyIndex, outTicks);
+        }
+
+        const auto& frameQueries = m_TimestampQueries[beginFrame];
+        if (beginIndex >= frameQueries.size() || endIndex >= frameQueries.size())
+            return false;
+
+        const uint32_t queueFamilyIndex = frameQueries[beginIndex].QueueFamilyIndex;
+        if (queueFamilyIndex != frameQueries[endIndex].QueueFamilyIndex ||
+            !m_TimestampSupport.SupportsQueueFamily(queueFamilyIndex))
+            return false;
+
+        uint64_t beginTick = 0;
+        uint64_t endTick = 0;
+        const VkResult beginResult = vkGetQueryPoolResults(
+            m_Device, m_TimestampPool, beginQuery, 1, sizeof(beginTick), &beginTick,
+            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        const VkResult endResult = vkGetQueryPoolResults(
+            m_Device, m_TimestampPool, endQuery, 1, sizeof(endTick), &endTick,
+            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (beginResult != VK_SUCCESS || endResult != VK_SUCCESS)
+            return false;
+
+        return m_TimestampSupport.TrySpanTicks(beginTick, endTick, queueFamilyIndex, outTicks);
     }
 
     uint32_t VulkanQueryPool::BeginOcclusionQuery(CommandList* commandList, const std::string& name) {
@@ -250,7 +345,6 @@ namespace Rendering {
         info.NameId = name.empty() ? 0 : HashStringId(name);
         info.Type = QueryType::Occlusion;
         info.FrameIndex = m_CurrentFrame;
-        info.CpuTimestamp = std::chrono::high_resolution_clock::now();
         info.Active = true;
 
         m_OcclusionQueries[m_CurrentFrame].push_back(info);
@@ -305,7 +399,6 @@ namespace Rendering {
         info.NameId = name.empty() ? 0 : HashStringId(name);
         info.Type = QueryType::PipelineStats;
         info.FrameIndex = m_CurrentFrame;
-        info.CpuTimestamp = std::chrono::high_resolution_clock::now();
         info.Active = true;
 
         m_PipelineStatsQueries[m_CurrentFrame].push_back(info);
@@ -334,7 +427,7 @@ namespace Rendering {
 
 
     double VulkanQueryPool::TimestampToMs(uint64_t timestamp) const {
-        return (timestamp * m_TimestampPeriod) / 1000000.0; // Convert ns to ms
+        return (static_cast<double>(timestamp) * m_TimestampSupport.PeriodNs) / 1000000.0; // Convert ns to ms
     }
 
     std::vector<QueryResult> VulkanQueryPool::GetAllTimestampResults() const {
@@ -404,10 +497,8 @@ namespace Rendering {
 
             VkResult result = vkCreateQueryPool(m_Device, &timestampPoolInfo, nullptr, &m_TimestampPool);
             if (result != VK_SUCCESS) {
-                std::cerr << "Failed to create timestamp query pool: " << result << std::endl;
+                Logger::Log::Error("QueryPool: failed to create the timestamp query pool: {}", static_cast<int>(result));
                 success = false;
-            } else {
-
             }
         }
 
@@ -420,10 +511,8 @@ namespace Rendering {
 
             VkResult result = vkCreateQueryPool(m_Device, &occlusionPoolInfo, nullptr, &m_OcclusionPool);
             if (result != VK_SUCCESS) {
-                std::cerr << "Failed to create occlusion query pool: " << result << std::endl;
+                Logger::Log::Error("QueryPool: failed to create the occlusion query pool: {}", static_cast<int>(result));
                 success = false;
-            } else {
-
             }
         }
 
@@ -444,10 +533,9 @@ namespace Rendering {
 
             VkResult result = vkCreateQueryPool(m_Device, &pipelineStatsPoolInfo, nullptr, &m_PipelineStatsPool);
             if (result != VK_SUCCESS) {
-                std::cerr << "Failed to create pipeline statistics query pool: " << result << std::endl;
+                Logger::Log::Error("QueryPool: failed to create the pipeline statistics query pool: {}",
+                                   static_cast<int>(result));
                 success = false;
-            } else {
-
             }
         }
 
@@ -472,80 +560,57 @@ namespace Rendering {
     }
 
     bool VulkanQueryPool::CheckQuerySupport() {
-        // Get physical device properties
-        VkPhysicalDeviceProperties deviceProperties;
-        vkGetPhysicalDeviceProperties(m_PhysicalDevice, &deviceProperties);
-
-        // Timestamp support:
-        // `timestampComputeAndGraphics` is a conservative flag (all graphics+compute queues).
-        // For profiling, we can use timestamps as long as *some* queue family supports them.
-        m_TimestampPeriod = deviceProperties.limits.timestampPeriod;
-        bool anyQueueFamilySupportsTimestamps = false;
-        uint32_t qCount = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(m_PhysicalDevice, &qCount, nullptr);
-        if (qCount > 0)
-        {
-            std::vector<VkQueueFamilyProperties> qProps(qCount);
-            vkGetPhysicalDeviceQueueFamilyProperties(m_PhysicalDevice, &qCount, qProps.data());
-            for (const auto& q : qProps)
-            {
-                if (q.timestampValidBits > 0)
-                {
-                    anyQueueFamilySupportsTimestamps = true;
-                    break;
-                }
-            }
-        }
-        m_TimestampSupported = anyQueueFamilySupportsTimestamps && (m_TimestampPeriod > 0.0);
-
-        // Check occlusion query support (generally supported on all devices)
+        m_TimestampSupported = m_TimestampSupport.AnyFamilySupported();
         m_OcclusionSupported = true;
-
-        // Check pipeline statistics support (generally supported on all devices)
         m_PipelineStatsSupported = true;
 
-        // Get physical device features for additional validation
-        VkPhysicalDeviceFeatures deviceFeatures;
+        VkPhysicalDeviceFeatures deviceFeatures{};
         vkGetPhysicalDeviceFeatures(m_PhysicalDevice, &deviceFeatures);
 
-        // Occlusion queries require occlusionQueryPrecise feature
         if (!deviceFeatures.occlusionQueryPrecise) {
             m_OcclusionSupported = false;
         }
 
-        // Pipeline statistics require pipelineStatisticsQuery feature
         if (!deviceFeatures.pipelineStatisticsQuery) {
             m_PipelineStatsSupported = false;
         }
 
-        return true; // Always return true - we can work with whatever is supported
+        return true;
     }
 
     void VulkanQueryPool::CollectResults(uint32_t frameIndex) {
         if (frameIndex >= m_FramesInFlight)
             return;
 
-        // Collect timestamp results for the completed frame slot.
         if (m_TimestampSupported && !m_TimestampQueries[frameIndex].empty()) {
+            const auto& frameQueries = m_TimestampQueries[frameIndex];
             auto& timestampResults = m_CachedTimestampValues[frameIndex];
-            timestampResults.resize(m_TimestampQueries[frameIndex].size());
+            timestampResults.resize(frameQueries.size());
             const uint32_t frameOffset = frameIndex * m_Config.MaxTimestampQueries;
 
-            VkResult result = vkGetQueryPoolResults(
+            // No wait bit: a query that never executed makes the read VK_NOT_READY instead of
+            // blocking. The slot then has no cache, and its queries read as unavailable this frame.
+            const VkResult result = vkGetQueryPoolResults(
                 m_Device, m_TimestampPool, frameOffset,
                 static_cast<uint32_t>(timestampResults.size()),
                 timestampResults.size() * sizeof(uint64_t), timestampResults.data(),
-                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
 
             if (result == VK_SUCCESS) {
-                // Cache raw timestamp values for this completed frame slice.
+                auto& cachedFamilies = m_CachedTimestampQueueFamilies[frameIndex];
+                cachedFamilies.resize(frameQueries.size());
+                for (size_t querySlot = 0; querySlot < frameQueries.size(); ++querySlot)
+                    cachedFamilies[querySlot] = frameQueries[querySlot].QueueFamilyIndex;
                 m_CachedTimestampValuesValid[frameIndex] = true;
-
-                // Calculate GPU time from first to last timestamp
-                if (timestampResults.size() >= 2) {
-                    const uint64_t startTime = timestampResults[0];
-                    const uint64_t endTime = timestampResults[timestampResults.size() - 1];
-                    m_ProfilingStats.GpuTimeMs = TimestampToMs(endTime - startTime);
+            } else {
+                InvalidateCachedTimestampResults(frameIndex);
+                if (result == VK_NOT_READY && !m_ReportedUnavailableSlot) {
+                    // The fence was waited, so a recorded query never executed: a list that was not
+                    // submitted, or a GPU fault.
+                    m_ReportedUnavailableSlot = true;
+                    Logger::Log::Warning("QueryPool: a recorded timestamp query of frame slot {} never executed; "
+                                         "the slot's GPU timings read as unavailable",
+                                         frameIndex);
                 }
             }
         }
@@ -659,12 +724,8 @@ namespace Rendering {
         return true;
     }
 
-    const VulkanQueryPool::ProfilingStats& VulkanQueryPool::GetProfilingStats() const {
-        return m_ProfilingStats;
-    }
-
     double VulkanQueryPool::GetTimestampPeriod() const {
-        return m_TimestampPeriod;
+        return m_TimestampSupport.PeriodNs;
     }
 
 } // namespace Rendering

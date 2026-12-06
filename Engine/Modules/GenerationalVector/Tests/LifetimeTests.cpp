@@ -2,8 +2,21 @@
 #include <GenerationalVector/GenerationalVector.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <vector>
+
+namespace GenerationalVector {
+
+struct GenerationalManagerTestAccess {
+    static void SetSlotGeneration(GenerationalManager& manager,
+                                  Handle::IndexType index,
+                                  Handle::GenerationType generation) {
+        manager.m_Generations[index].Generation = generation;
+    }
+};
+
+} // namespace GenerationalVector
 
 namespace {
 
@@ -126,4 +139,53 @@ TEST(GenerationalVectorLifetime, ClearDestroysRecycledSlotElements) {
     container.Clear();
     EXPECT_EQ(container.Size(), 0u);
     EXPECT_EQ(BalanceCounted::Constructed, BalanceCounted::Destroyed);
+}
+
+TEST(GenerationalVectorLifetime, RepeatedReuseKeepsCapacityBoundedAndRefusesStaleHandles) {
+    GenerationalVector::GenerationalVector<HeapPayload> container;
+    constexpr uint32_t kCycles = 1024u;
+    std::vector<GenerationalVector::Handle> stale;
+    stale.reserve(kCycles);
+
+    for (uint32_t cycle = 0; cycle < kCycles; ++cycle) {
+        const auto handle = container.Create(HeapPayload(static_cast<int>(cycle)));
+        ASSERT_TRUE(handle.IsValid());
+        EXPECT_EQ(handle.Index(), 0u);
+        EXPECT_EQ(container.Capacity(), 1u);
+        for (const auto old : stale) {
+            ASSERT_FALSE(container.IsValid(old));
+            ASSERT_EQ(container.Get(old), nullptr);
+        }
+        container.Destroy(handle);
+        stale.push_back(handle);
+    }
+    EXPECT_EQ(container.Size(), 0u);
+    EXPECT_EQ(container.Capacity(), 1u);
+}
+
+TEST(GenerationalVectorLifetime, MaxGenerationSlotRetiresInsteadOfWrapping) {
+    GenerationalVector::GenerationalManager manager;
+    const auto first = manager.Create();
+    ASSERT_TRUE(first.IsValid());
+    ASSERT_EQ(first.Index(), 0u);
+    ASSERT_EQ(first.Generation(), 1u);
+
+    constexpr auto kMaxGeneration =
+        std::numeric_limits<GenerationalVector::Handle::GenerationType>::max();
+    GenerationalVector::GenerationalManagerTestAccess::SetSlotGeneration(
+        manager, first.Index(), kMaxGeneration);
+    const GenerationalVector::Handle atMax(first.Index(), kMaxGeneration);
+    ASSERT_TRUE(manager.IsAlive(atMax));
+
+    manager.Destroy(atMax);
+    EXPECT_FALSE(manager.IsAlive(atMax));
+    EXPECT_FALSE(manager.IsAlive(first));
+    EXPECT_EQ(manager.AliveCount(), 0u);
+
+    const auto next = manager.Create();
+    ASSERT_TRUE(next.IsValid());
+    EXPECT_NE(next.Index(), first.Index());
+    EXPECT_FALSE(manager.IsAlive(first));
+    EXPECT_FALSE(manager.IsAlive(atMax));
+    EXPECT_TRUE(manager.IsAlive(next));
 }

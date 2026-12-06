@@ -17,6 +17,11 @@
 
 #include "Types/Types.h"
 
+namespace GameEngine::Noise
+{
+struct NoiseFramePoint2D;
+}
+
 namespace GameEngine::TerrainECS::Erosion
 {
 
@@ -55,10 +60,9 @@ struct ErosionParams
     float32 Fade;
 };
 
-// fBM with the erosion filter applied, as a single point-local pure function of
-// (x, z). Returns the plain fBM value when params.Strength <= 0, but callers
-// should skip the call entirely in that case rather than rely on it.
-float32 ErodedFBMNoise2D(float32 x, float32 z, float32 frequency, float32 amplitude,
+// fBM with the erosion filter applied, a pure function of the frame point. It is
+// the plain fBM when params.Strength <= 0; callers skip the call in that case.
+float32 ErodedFBMNoise2D(const Noise::NoiseFramePoint2D& point, float32 frequency, float32 amplitude,
                          uint32 octaves, uint32 seed, float32 lacunarity, float32 persistence,
                          const ErosionParams& params);
 

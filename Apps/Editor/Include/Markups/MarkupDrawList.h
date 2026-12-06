@@ -5,6 +5,10 @@
 #include "Markups/MarkupPresentation.h"
 
 #include "ECS/Entity.h"
+#include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector4.h"
+#include "Mathematics/WorldPosition.h"
+#include "Types/Color.h"
 
 #include <array>
 #include <cstddef>
@@ -15,9 +19,9 @@ namespace GameEngine::ECS
 class World;
 }
 
-namespace GameEngine::Mathematics
+namespace GameEngine::Rendering
 {
-struct Vector4;
+struct CameraData;
 }
 
 namespace GameEngine::Editor
@@ -29,7 +33,8 @@ class MarkupEditorBridge;
 inline constexpr std::size_t kMarkupBodyCap = 64;
 
 // One mark-up as a frame of the Scene View draws it: a volume, or a region (Region set), whose
-// Volume holds only the bounding sphere of its display (Center, BoundingRadius, TopY).
+// Volume holds only the bounding sphere of its display (Anchor, FrameCenter, BoundingRadius,
+// FrameTopY), in its display's frame.
 struct MarkupDrawItem
 {
     MarkupWorldVolume Volume;
@@ -38,7 +43,7 @@ struct MarkupDrawItem
     // The display is a path's: its draped line, drawn by the gizmo only (it has no glow body).
     bool Path = false;
     ECS::EntityHandle Entity{};
-    std::array<float32, 3> Rgb{};
+    ColorSRGB DisplayColor{}; // MarkupDisplayRgb
     float DistanceSq = 0.0f;
     bool Selected = false;
     bool Hovered = false;      // its Mark-ups panel row or Hierarchy row is under the pointer
@@ -54,35 +59,38 @@ struct MarkupDrawItem
 
 // The hover highlight, one drawing for a box and a sphere alike: the hovered mark-up's body (the
 // glow's or the gizmo's fill) takes its color lifted kMarkupHoverLift of the way to white at a
-// denser alpha, and the gizmo outlines it once in the editor's light accent (kMarkupAccentRgb).
+// denser alpha, and the gizmo outlines it once in the editor's light accent (kMarkupAccentColor).
 // The strength comes from the fill: a second or third outline reads as another wireframe.
 inline constexpr float32 kMarkupHoverLift = 0.7f;
 // The editor's light accent, which reads on any ground: the hovered mark-up's outline and the
 // Mark-up tool's outline preview. The value of the theme's --ui_color_accent_blue_hover
 // (tokens.css, #4C9AFF), copied: the gizmo pass reads no stylesheet, so a change to the token is
 // made here too.
-inline constexpr std::array<float32, 3> kMarkupAccentRgb{76.0f / 255.0f, 154.0f / 255.0f, 1.0f};
+inline constexpr ColorSRGB kMarkupAccentColor{76.0f / 255.0f, 154.0f / 255.0f, 1.0f};
 
-// `rgb` lifted kMarkupHoverLift of the way to white.
-inline std::array<float32, 3> MarkupHoverRgb(const std::array<float32, 3>& rgb)
+// `color` lifted kMarkupHoverLift of the way to white; alpha kept.
+inline ColorSRGB MarkupHoverColor(const ColorSRGB& color)
 {
-    return {rgb[0] + kMarkupHoverLift * (1.0f - rgb[0]), rgb[1] + kMarkupHoverLift * (1.0f - rgb[1]),
-            rgb[2] + kMarkupHoverLift * (1.0f - rgb[2])};
+    return ColorSRGB(Math::Lerp(color.r, 1.0f, kMarkupHoverLift), Math::Lerp(color.g, 1.0f, kMarkupHoverLift),
+                     Math::Lerp(color.b, 1.0f, kMarkupHoverLift), color.a);
 }
 
-// The mark-ups of `world` the Scene View draws, seen from `cameraPos`, into `items` (cleared
-// first): every volume, region and path but those the viewer hid and those without a shape (a
-// switched-off entity is not queried), and none in play mode. `frustumPlanes` is the view's six
-// planes (Rendering::ExtractFrustumPlanes), or null for a caller that has none, which counts every
-// mark-up in view. A region or a path in view resolves its display in the bridge's cache on `frame`
-// (ResolveMarkupRegionDisplay); one out of view is not built. Returns how many lead `items` as the
-// ones that draw a body: at most kMarkupBodyCap, highlighted first, then the nearest, those that
-// draw no body (the camera inside, out of view, or an Exclude member at rest) last, counted. Main
-// thread only. `excludedScratch` is the collection's scratch, kept by the caller beside `items` to
-// reuse its allocation.
+// The frustum a collection culls with: a view's six planes (Rendering::ExtractFrustumPlanes), in
+// the frame of Origin, the view's render origin.
+struct MarkupViewFrustum
+{
+    Mathematics::WorldPosition Origin{};
+    std::array<Mathematics::Vector4, 6> Planes{};
+};
+// The frustum of `camera`'s view: the planes of its viewProjRel and its render origin.
+MarkupViewFrustum MarkupViewFrustumOf(const Rendering::CameraData& camera);
+
+// The mark-ups of `world` the Scene View draws from the world point `eye` into `items`, and how many
+// lead them as bodies: at most kMarkupBodyCap, highlighted first, then the nearest. A null
+// `frustum` counts every mark-up in view. Main thread only.
 std::size_t CollectMarkupDrawItems(ECS::World& world, const MarkupEditorBridge& bridge,
-                                   const MarkupHighlightState& highlight, const Mathematics::Vector3& cameraPos,
-                                   const Mathematics::Vector4* frustumPlanes, uint64 frame,
-                                   std::vector<MarkupDrawItem>& items, std::vector<uint32>& excludedScratch);
+                                   const MarkupHighlightState& highlight, const Mathematics::WorldPosition& eye,
+                                   const MarkupViewFrustum* frustum, uint64 frame,
+                                   std::vector<MarkupDrawItem>& items, std::vector<ECS::EntityHandle>& excludedScratch);
 
 } // namespace GameEngine::Editor

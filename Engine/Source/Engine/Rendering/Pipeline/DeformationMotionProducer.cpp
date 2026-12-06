@@ -1,11 +1,19 @@
 #include "Engine/Rendering/Pipeline/DeformationMotionProducer.h"
 
 #include "DeformationMotionViewClassifier.h"
+#include "PreviousSkinPoses.h"
 #include "Engine/Rendering/DeformationMotionParams.h"
+#include "Engine/Rendering/MaterialSystem.h"
+#include "Engine/Rendering/PassBindingContext.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/SkinPaletteAtlas.h"
 #include "Engine/Rendering/ViewTemporalHistory.h"
 #include "Logger/Logger.h"
+#include "Rendering/Core/GPUScene.h"
 
+#include <algorithm>
+#include <cstring>
+#include <span>
 #include <string>
 
 namespace GameEngine::Engine::Renderer::Pipeline
@@ -60,11 +68,87 @@ void LogStateChange(ViewDeclare& view, DeformationMotionRefusal refusal)
         break;
     }
 }
+
+// Instance names of the two buffers of Shaders/Includes/deformation_motion_skin.glsl.
+// bone_palette.glsl reads the previous palette by the name PrevBonePaletteAtlas.
+constexpr const char* kPreviousPaletteBlockName = "PrevBonePaletteAtlas";
+constexpr const char* kPreviousSkinPosesBlockName = "MotionPreviousSkinPoses";
+// The instance index of the entry that stands for "no pose": above every real index, so no instance matches it.
+constexpr uint32_t kNoInstanceIndex = ~0u;
+
+// A mover whose previous endpoint takes last frame's pose: its palette is live, it had a pose last
+// frame, and its material is in the deformer lane.
+bool HasPreviousSkinPose(const RenderServices::FrameMoverRecord& mover,
+                         std::span<const Rendering::GPUInstance> instances, const MaterialSystem& materials)
+{
+    return mover.SkinPaletteOffset != 0u && mover.PrevSkinPaletteOffset != RenderServices::kNoPreviousSkinPalette &&
+           mover.InstanceIndex < instances.size() &&
+           materials.SupportsDeformationMotionAt(instances[mover.InstanceIndex].materialIndex);
+}
+
+// Uploads the sorted previous skin poses of the frame. With none, one entry that matches no instance,
+// so the binding always holds a "no previous pose" answer.
+DeformationMotionSkinHistory UploadSkinHistory(ViewDeclare& view)
+{
+    RenderServices& services = view.Services;
+    const SkinPaletteAtlas& atlas = services.GetSkinPaletteAtlas();
+    const bool previousAtlas = atlas.HasPreviousFrame();
+    DeformationMotionSkinHistory history{};
+    history.PreviousPalette = previousAtlas ? atlas.GetPreviousBuffer() : atlas.GetBuffer();
+
+    const Rendering::GPUScene* scene = services.GetGPUScene();
+    const std::span<const Rendering::GPUInstance> instances =
+        scene != nullptr ? std::span<const Rendering::GPUInstance>(scene->GetInstances())
+                         : std::span<const Rendering::GPUInstance>{};
+    PreviousSkinPoseList poses;
+    if (previousAtlas)
+        CollectPreviousSkinPoses(services.GetFrameMovers(), instances, services.Materials(), poses);
+    if (poses.Empty())
+        poses.PushBack({kNoInstanceIndex, RenderServices::kNoPreviousSkinPalette});
+
+    const uint64_t bytes = poses.Size() * sizeof(PreviousSkinPose);
+    const auto upload = view.Frame.AllocUpload(bytes);
+    if (upload.Ptr == nullptr)
+        return history;
+    std::memcpy(upload.Ptr, poses.begin(), bytes);
+    history.PreviousPoses = upload.Buffer;
+    history.PreviousPosesBufferOffset = upload.Offset;
+    history.PreviousPosesBytes = bytes;
+    return history;
+}
 } // namespace
+
+void CollectPreviousSkinPoses(std::span<const RenderServices::FrameMoverRecord> movers,
+                              std::span<const Rendering::GPUInstance> instances, const MaterialSystem& materials,
+                              PreviousSkinPoseList& poses)
+{
+    poses.Clear();
+    for (const auto& mover : movers)
+    {
+        if (HasPreviousSkinPose(mover, instances, materials))
+            poses.PushBack({mover.InstanceIndex, mover.PrevSkinPaletteOffset});
+    }
+    // The shader searches the list by instance index, so it is sorted and holds each index once.
+    std::sort(poses.begin(), poses.end(), [](const PreviousSkinPose& a, const PreviousSkinPose& b)
+              { return a.InstanceIndex < b.InstanceIndex; });
+    const PreviousSkinPose* last = std::unique(poses.begin(), poses.end(),
+                                               [](const PreviousSkinPose& a, const PreviousSkinPose& b)
+                                               { return a.InstanceIndex == b.InstanceIndex; });
+    poses.Resize(static_cast<size_t>(last - poses.begin()), {});
+}
+
+void BindDeformationMotionSkinHistory(const DeformationMotionSkinHistory& history, ResolvedPassResources& resources)
+{
+    if (history.PreviousPalette.IsValid())
+        resources.Buffers.PushBack({HashStringId(kPreviousPaletteBlockName), history.PreviousPalette, 0, 0});
+    if (history.PreviousPoses.IsValid())
+        resources.Buffers.PushBack({HashStringId(kPreviousSkinPosesBlockName), history.PreviousPoses,
+                                    history.PreviousPosesBufferOffset, history.PreviousPosesBytes});
+}
 
 bool DeclareDeformationMotion(ViewDeclare& view, Rendering::RenderGraph::RGTexture target,
                               const ViewTemporalSample* previous, bool previousValid,
-                              double currentOrigin)
+                              const ViewTemporalSample& current)
 {
     if (!target.IsValid() || !view.ViewDepth.IsValid())
         return false;
@@ -93,7 +177,8 @@ bool DeclareDeformationMotion(ViewDeclare& view, Rendering::RenderGraph::RGTextu
     DeformationMotionEndpoint endpoint{};
     endpoint.Previous = previous;
     endpoint.PreviousValid = previousValid;
-    endpoint.CurrentOrigin = currentOrigin;
+    endpoint.Current = &current;
+    endpoint.SkinHistory = UploadSkinHistory(view);
 
     // Phase A owns the clear. The pass returns invalid when the endpoint pair
     // is not differenceable, which is the discontinuity policy's "no draw".

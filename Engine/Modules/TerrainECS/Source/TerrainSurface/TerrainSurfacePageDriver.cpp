@@ -15,7 +15,9 @@
 #include "Components/SceneEntityTag.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "ECS/World.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/ScopedFileLock.h"
 #include "JobSystem/TaskHandle.h"
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -26,6 +28,7 @@
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "Types/ByteBuffer.h"
 #include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -85,7 +88,8 @@ SurfaceHeightSource ResolveHeightSource(TerrainService& service, const TiledTerr
     return source;
 }
 
-// The overlay of every page of `read` that `overlay` reaches.
+// The overlay of every page of `read` (each page once) that `overlay` reaches. A sorted read adds each
+// entry at the end of the map.
 std::shared_ptr<const OverlayPages> MakeOverlayPages(const PageStreaming::HeightPageLayer* overlay,
                                                      std::span<const PageAddress> read)
 {
@@ -95,8 +99,6 @@ std::shared_ptr<const OverlayPages> MakeOverlayPages(const PageStreaming::Height
     std::vector<float32> samples;
     for (const PageAddress& address : read)
     {
-        if (pages->Contains(address))
-            continue;
         samples.assign(PageStreaming::kPageSampleCount, -0.0f);
         if (overlay->ApplyToPage(address, samples))
             pages->InsertOrAssign(address, std::move(samples));
@@ -140,17 +142,28 @@ uint32 FirstPinnedSurfaceLevel(const TiledTerrainData& tiled, std::span<const Pa
     return std::max(1u, FirstPinnedPageLevel(levels, 1u, texel, profile.Slots));
 }
 
-// "the grass store" or "the splat, normal and color stores": `noun` for the planes of `planes`
-// (SurfacePlaneBit), in kSurfacePlanes order.
+// "no store", "the grass store" or "the splat, normal and color stores": `noun` for the planes of
+// `planes` (SurfacePlaneBit), in kSurfacePlanes order.
 std::string NamePlanes(uint8 planes, std::string_view noun)
 {
     std::vector<std::string_view> names;
     for (const PageFieldKind plane : kSurfacePlanes)
         if ((planes & SurfacePlaneBit(plane)) != 0u)
             names.push_back(SurfacePlaneName(plane));
-    if (names.size() < 2u)
-        return std::format("the {} {}", names.empty() ? std::string_view() : names.front(), noun);
-    return std::format("the {} and {} {}s", Join(std::span(names).first(names.size() - 1u), ", "), names.back(), noun);
+    if (names.empty())
+        return std::format("no {}", noun);
+    if (names.size() == 1u)
+        return std::format("the {} {}", names.front(), noun);
+    return std::format("the {} {}s", Join(names, ", ", " and "), noun);
+}
+
+// Appends the path length, the system limit and the fix to `reason` when `path` exceeds what the system opens.
+std::string SessionFailureReason(std::string reason, const std::filesystem::path& path)
+{
+    const std::string pastLimit = FileSystem::LengthPastTheSystemLimit(path);
+    if (!pastLimit.empty())
+        reason += "; the path is " + pastLimit + ": shorten the path of the cache folder";
+    return reason;
 }
 
 // "1 page" or "N pages", for the log lines.
@@ -268,6 +281,7 @@ struct TerrainSurfacePageDriver::TerrainFrame
     TiledTerrainHandle Handle;
     GUID Scene;
     std::string_view Tag;
+    float32 HeightScale = kHeightScaleNotSet; // the terrain component's, which the surface pages read
     float32 OriginY = 0.0f;
     TerrainColorGroundWrite Write;
     bool InSession = false;
@@ -321,9 +335,11 @@ bool TerrainSurfacePageDriver::HoldsCurrentStore(const PlaneStore& store)
 {
     PageStreaming::PageStoreReader existing;
     std::error_code missingCache;
+    const std::filesystem::path samples = SurfaceSamplesCachePath(store.File);
+    std::filesystem::path extendedSamples;
     return existing.Open(store.File, store.Plane).empty() && existing.Layout().Header.Key == store.Key &&
            (store.Plane != PageFieldKind::Normal ||
-            std::filesystem::exists(SurfaceSamplesCachePath(store.File), missingCache));
+            std::filesystem::exists(FileSystem::SystemPathOf(samples, extendedSamples), missingCache));
 }
 
 void TerrainSurfacePageDriver::OpenJobStores(BakeJob& job)
@@ -367,6 +383,7 @@ void TerrainSurfacePageDriver::OpenJobStores(BakeJob& job)
 
 void TerrainSurfacePageDriver::RunJob(BakeJob& job)
 {
+    GE_CPU_PROFILE_SCOPE("Terrain.SurfacePages.Bake");
     const auto start = std::chrono::steady_clock::now();
     for (const std::shared_ptr<PlaneStore>& store : job.Retired)
         if (std::string error = store->Baker->Finish(); !error.empty())
@@ -382,11 +399,18 @@ void TerrainSurfacePageDriver::RunJob(BakeJob& job)
             if (std::string error = store->Baker->BakePages(store->File, pages); !error.empty())
                 job.Warnings.push_back(std::string("the ") + SurfacePlaneName(store->Plane) +
                                        " store missed pages: " + error);
-        if (job.Finish)
-            if (std::string error = store->Baker->Finish(); !error.empty())
-                job.Warnings.push_back(std::string("the ") + SurfacePlaneName(store->Plane) +
-                                       " store was not published: " + error);
     }
+    // Every plane commits once all planes of the job have baked, so a stream reloads each changed
+    // resident page once across its planes.
+    for (const std::shared_ptr<PlaneStore>& store : job.Planes)
+        if (!store->Failed)
+            store->Access->Commit();
+    if (job.Finish)
+        for (const std::shared_ptr<PlaneStore>& store : job.Planes)
+            if (!store->Failed)
+                if (std::string error = store->Baker->Finish(); !error.empty())
+                    job.Warnings.push_back(std::string("the ") + SurfacePlaneName(store->Plane) +
+                                           " store was not published: " + error);
     job.Milliseconds = MillisecondsSince(start);
     job.Ran.store(true, std::memory_order_release);
 }
@@ -408,14 +432,24 @@ const TerrainSurfacePageDriver::Session* TerrainSurfacePageDriver::OpenSession(c
     // The lock comes before the folder, so that no sweep finds the folder without its lock. The first
     // store that bakes makes the folder.
     std::error_code error;
-    std::filesystem::create_directories(SessionStoreRoot(cache), error);
-    auto lock = std::make_unique<FileSystem::ScopedFileLock>(SessionStoreLock(cache, m_Session->Id),
+    const std::filesystem::path root = SessionStoreRoot(cache);
+    std::filesystem::create_directories(FileSystem::ExtendedLengthPath(root), error);
+    if (error)
+    {
+        Logger::Log::Warning("Surface pages: no session folder for the terrains of a scene that is not saved ({}); "
+                             "they draw without surface pages until the scene is saved.",
+                             SessionFailureReason(std::format("could not create '{}': {}", PathToUtf8(root), error.message()),
+                                                  root));
+        return nullptr;
+    }
+    const std::filesystem::path lockFile = SessionStoreLock(cache, m_Session->Id);
+    auto lock = std::make_unique<FileSystem::ScopedFileLock>(lockFile,
                                                              FileSystem::ScopedFileLock::Mode::Exclusive, false);
     if (!lock->IsLocked())
     {
         Logger::Log::Warning("Surface pages: no session folder for the terrains of a scene that is not saved ({}); "
                              "they draw without surface pages until the scene is saved.",
-                             lock->FailureReason());
+                             SessionFailureReason(lock->FailureReason(), lockFile));
         return nullptr;
     }
     m_Session->Lock = std::move(lock);
@@ -438,9 +472,11 @@ void TerrainSurfacePageDriver::EndSession()
             for (const std::shared_ptr<PlaneStore>& store : stores->Planes)
                 store->Access->Close();
     std::error_code error;
-    std::filesystem::remove_all(m_Session->Directory, error);
+    std::filesystem::remove_all(FileSystem::ExtendedLengthPath(m_Session->Directory), error);
     m_Session->Lock.reset();
-    std::filesystem::remove(SessionStoreLock(m_Session->Cache, m_Session->Id), error);
+    const std::filesystem::path lockFile = SessionStoreLock(m_Session->Cache, m_Session->Id);
+    std::filesystem::path extendedLock;
+    std::filesystem::remove(FileSystem::SystemPathOf(lockFile, extendedLock), error);
     m_Session.reset();
 }
 
@@ -526,6 +562,7 @@ bool TerrainSurfacePageDriver::Poll(TerrainStores& stores)
         return true;
     if (stores.Task && !stores.Task->IsDone())
         return false;
+    GE_CPU_PROFILE_SCOPE("Terrain.SurfacePages.Complete");
     const std::shared_ptr<BakeJob> job = std::move(stores.Job);
     stores.Task.reset();
     if (!job->Ran.load(std::memory_order_acquire))
@@ -565,7 +602,7 @@ bool TerrainSurfacePageDriver::Poll(TerrainStores& stores)
                 removed |= SurfacePlaneBit(plane);
             Logger::Log::Info("Surface pages: terrain '{}' deleted {}", stores.Tag, NamePlanes(removed, "store"));
         }
-        else
+        else if (opened != 0u)
             Logger::Log::Info("Surface pages: terrain '{}' opened {} in {:.1f} ms", stores.Tag,
                               NamePlanes(opened, "store"), MillisecondsSince(stores.RunStart));
     }
@@ -613,7 +650,7 @@ std::unique_ptr<TerrainSurfacePageDriver::TerrainStores> TerrainSurfacePageDrive
     stores->HeightKey = stores->Source.Key;
     stores->Write = frame.Write;
     stores->Seen = true;
-    stores->Inputs = frame.System.SnapshotSurfaceBake(frame.Tiled, frame.Write);
+    stores->Inputs = frame.System.SnapshotSurfaceBake(frame.Tiled, frame.HeightScale, frame.Write);
 
     auto job = std::make_shared<BakeJob>();
     job->Open = true;
@@ -638,7 +675,8 @@ std::unique_ptr<TerrainSurfacePageDriver::TerrainStores> TerrainSurfacePageDrive
     std::vector<PageAddress> read;
     for (const PageFieldKind plane : kSurfacePlanes)
     {
-        const uint64 key = frame.System.SurfaceStoreKey(frame.Tiled, plane, stores->HeightKey, frame.OriginY, frame.Write);
+        const uint64 key = frame.System.SurfaceStoreKey(frame.Tiled, plane, stores->HeightKey, frame.HeightScale,
+                                                        frame.OriginY, frame.Write);
         if (key == 0)
         {
             job->Removed.push_back(plane);
@@ -715,7 +753,7 @@ void TerrainSurfacePageDriver::QueueEdit(TerrainStores& stores, const PageStream
     }
     if (edited.Empty())
         return;
-    // A job in flight is part of the run: the edit joins it.
+    // The job of a new GrassControl store that the settle started is part of the run: the edit joins it.
     if (stores.Pending.Empty() && !stores.Job)
         StartRun(stores);
     // The queue takes the last page first: the finest pages bake first, so a coarse page filters fresh pages.
@@ -778,6 +816,7 @@ void TerrainSurfacePageDriver::BakePending(TerrainStores& stores, const TerrainF
             StartFinish(stores, frame.Pool);
         return;
     }
+    GE_CPU_PROFILE_SCOPE("Terrain.SurfacePages.Submit");
     if (idle)
         StartRun(stores);
     if (!stores.RunQueueLogged)
@@ -797,11 +836,15 @@ void TerrainSurfacePageDriver::BakePending(TerrainStores& stores, const TerrainF
     job->Source = stores.Source;
     job->Planes = stores.Planes;
     std::vector<PageAddress> read;
-    // The planes of a page can differ, so the read is the union of each plane's read.
+    // The planes of a page can differ, so the read is the union of each plane's read: one sort, each page once.
     for (const std::shared_ptr<PlaneStore>& store : stores.Planes)
-        for (const PageAddress& page : store->Baker->HeightPagesReadByBake(PlanePages(job->Pages, store->Plane)))
-            if (std::find(read.begin(), read.end(), page) == read.end())
-                read.push_back(page);
+    {
+        const std::vector<PageAddress> planeRead =
+            store->Baker->HeightPagesReadByBake(PlanePages(job->Pages, store->Plane));
+        read.insert(read.end(), planeRead.begin(), planeRead.end());
+    }
+    std::ranges::sort(read);
+    read.erase(std::ranges::unique(read).begin(), read.end());
     job->Overlay = MakeOverlayPages(frame.Tiled.PageOverlay.get(), read);
     Start(stores, std::move(job), frame.Pool);
     Poll(stores);
@@ -865,8 +908,8 @@ void TerrainSurfacePageDriver::UpdateTerrain(ECS::World& world, ECS::EntityHandl
         return;
     if (found != m_Terrains.end())
         (*found)->Seen = true;
-    // The surface bakes over the modifiers' heights once the resident splats are baked.
-    if (!tiled->PageOverlayCurrent || !tiled->ResidentSplatsBaked)
+    // The surface bakes over the modifiers' heights once the height page overlay is current.
+    if (!tiled->PageOverlayCurrent)
         return;
     const SurfaceHeightSource source = ResolveHeightSource(service, *tiled, tag, false);
     if (source.Key == 0)
@@ -879,6 +922,7 @@ void TerrainSurfacePageDriver::UpdateTerrain(ECS::World& world, ECS::EntityHandl
                              handle,
                              scene,
                              tag,
+                             terrain.HeightScale,
                              originY,
                              TerrainColorMapBaker::ResolveGroundWrite(world, entity),
                              inSession};
@@ -920,27 +964,27 @@ void TerrainSurfacePageDriver::UpdateTerrain(ECS::World& world, ECS::EntityHandl
                 *found = OpenStores(frame, true, std::move(stores.Planes));
             return;
         }
-        // An edit bakes again the present pages that read it: they are known when the open job ends.
-        if (stores.Job && stores.Job->Open)
+        // An edit bakes again the present pages that read it. A job in flight bakes from the inputs before the
+        // edit, so the settle waits until the job ends and its pages are present.
+        if (!idle)
             return;
-        // A grass edit that makes or deletes the GrassControl store waits for the job in flight.
         const bool grassEdit = (stores.UnsettledPlanes & SurfacePlaneBit(PageFieldKind::GrassControl)) != 0u;
         const uint64 grassKey = grassEdit ? system.SurfaceStoreKey(*tiled, PageFieldKind::GrassControl,
-                                                                              stores.HeightKey, originY, frame.Write)
+                                                                              stores.HeightKey, frame.HeightScale,
+                                                                              originY, frame.Write)
                                                       : 0u;
         const bool hasGrass = std::any_of(stores.Planes.begin(), stores.Planes.end(), [](const auto& store) {
             return store->Plane == PageFieldKind::GrassControl;
         });
         const bool grassStoreChanges = grassEdit && (grassKey != 0u) != hasGrass;
-        if (grassStoreChanges && !idle)
-            return;
-        stores.Inputs = system.SnapshotSurfaceBake(*tiled, frame.Write);
+        stores.Inputs = system.SnapshotSurfaceBake(*tiled, frame.HeightScale, frame.Write);
         if (grassStoreChanges)
             ChangeGrassStore(stores, frame, grassKey);
         for (const std::shared_ptr<PlaneStore>& store : stores.Planes)
             store->InputsKey = grassEdit && store->Plane == PageFieldKind::GrassControl
                                    ? grassKey
-                                   : system.SurfaceStoreKey(*tiled, store->Plane, stores.HeightKey, originY, frame.Write);
+                                   : system.SurfaceStoreKey(*tiled, store->Plane, stores.HeightKey, frame.HeightScale,
+                                                            originY, frame.Write);
         // A new GrassControl store bakes all its pages; the other planes bake the edited rect.
         const uint8 planes = grassStoreChanges
                                  ? static_cast<uint8>(stores.UnsettledPlanes & ~SurfacePlaneBit(PageFieldKind::GrassControl))

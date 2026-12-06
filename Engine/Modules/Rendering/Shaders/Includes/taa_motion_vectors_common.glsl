@@ -30,15 +30,9 @@ layout(std430, set = 0, binding = 0) readonly buffer GPUInstances
 
 layout(std140, set = 0, binding = 1) uniform TaaMVParams
 {
-    mat4 uCurrViewProj; // UNJITTERED current view-proj (full world)
-    mat4 uPrevViewProj; // UNJITTERED previous view-proj (full world)
+    mat4 uCurrViewProj; // UNJITTERED current view-proj, relative to Cam's render origin
+    mat4 uPrevViewProj; // UNJITTERED previous view-proj, moved into Cam's render origin sector
 } MV;
-
-// uPrevPaletteOffset value meaning "this instance had no pose last frame".
-// Steady-state atlas offsets are frame-STABLE, so "previous == current" is the
-// NORMAL case and cannot double as the no-history encoding. Must match
-// RenderServices::kNoPreviousSkinPalette.
-const uint GE_NO_PREV_SKIN_PALETTE = 0xFFFFFFFFu;
 
 layout(push_constant) uniform TaaMVPush
 {
@@ -71,9 +65,9 @@ void ge_TaaMVEmit(vec3 currLocal, vec3 prevLocal)
 
     // Motion payload: unjittered current/previous clip positions. Each
     // endpoint pairs its own pose with its own transform, so object motion and
-    // pose deformation compose in one vector.
-    vec3 sectorOffset = vec3(sector) * GE_SECTOR_SIZE;
-    vCurrClip = MV.uCurrViewProj * vec4(sectorLocalWorldPos.xyz + sectorOffset, 1.0);
+    // pose deformation compose in one vector. Both endpoints are relative to the
+    // render origin: the previous transform is in the instance's current sector.
+    vCurrClip = MV.uCurrViewProj * vec4(relWorld, 1.0);
     vec4 prevSectorLocal = inst.prevTransform * vec4(prevLocal, 1.0);
-    vPrevClip = MV.uPrevViewProj * vec4(prevSectorLocal.xyz + sectorOffset, 1.0);
+    vPrevClip = MV.uPrevViewProj * vec4(GE_RelFromSectorLocal(prevSectorLocal.xyz, sector), 1.0);
 }

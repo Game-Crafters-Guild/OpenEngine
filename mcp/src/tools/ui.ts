@@ -131,6 +131,15 @@ export const tools: ToolDef[] = [
   }),
 
   proxyTool({
+    name: "open_settings",
+    category: "ui",
+    description: "Open the Settings panel at a registered settings page, as a click on that page in the Settings tree does. An unknown page is refused, and the refusal lists the registered page ids.",
+    schema: {
+      category: z.string().describe("The page's registered id, e.g. \"build\", \"recording\""),
+    },
+  }),
+
+  proxyTool({
     name: "send_scroll",
     category: "ui",
     description:
@@ -152,7 +161,7 @@ export const tools: ToolDef[] = [
     category: "ui",
     description: "Inject a keyboard event into the editor along the path a real key takes: global editor shortcuts first, then the focused element, then a running game's HUD and input, then editor actions. Use it for keyboard-driven behavior like Tab focus traversal, Enter commit and Escape cancel, and for typing into a game HUD while play mode runs. Pair with take_screenshot to observe focus highlights.",
     schema: {
-      key: z.union([z.string(), z.number()]).refine(namesAKey, noKeyMessage).describe("Key name (Tab, Enter, Return, NumpadEnter, Escape, Space, Backspace, Delete, Home, End, Up, Down, Left, Right, A-Z, 0-9) or a raw GLFW keycode integer (32 to 348); an integer from 0 to 9 is the digit key, and any other integer is refused"),
+      key: z.union([z.string(), z.number()]).refine(namesAKey, noKeyMessage).describe("Key name (Tab, Enter, Return, NumpadEnter, Escape, Space, Backspace, Delete, Home, End, Up, Down, Left, Right, Shift, Control, Alt, Super (each the left key; Ctrl is Control and Cmd and Meta are Super, as bare names only), LeftShift, RightShift, LeftControl, RightControl, LeftAlt, RightAlt, LeftSuper, RightSuper, F1-F12, A-Z, 0-9; any case) or a raw GLFW keycode integer (32 to 348); an integer from 0 to 9 is the digit key, and any other integer is refused"),
       mods: z.union([z.string(), z.array(z.string())]).optional().describe("Modifier(s): shift | control | alt | super (string or array). Shift+Tab tabs backwards."),
       action: z.enum(["tap", "press", "release", "repeat"]).optional().describe("tap (default: press + release next frame), press, release, or repeat (OS key-repeat edge, e.g. held Tab)"),
       count: z.coerce.number().optional().describe("tap only: number of taps to issue (e.g. Tab x3), 1 to 64. Each tap is a press on one frame and a release on the next, so a game reads each tap as its own press; the reply comes after the last release. Default 1."),

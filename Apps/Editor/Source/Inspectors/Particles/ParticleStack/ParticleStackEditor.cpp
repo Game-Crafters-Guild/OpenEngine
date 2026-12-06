@@ -1,7 +1,7 @@
 #include "Inspectors/Particles/ParticleStack/ParticleStackEditor.h"
 
 #include "Assets/AssetManager.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Particles/Assets/ParticleStackAsset.h"
 
 #include <filesystem>
@@ -71,14 +71,9 @@ StackFile EditedStackFile(Particles::ParticleStackAsset& asset, AssetManager* as
 }
 
 // The whole file, captured before an edit and written back on undo; the stack reloads from it.
-Editor::UndoRedoService::SnapshotTarget MakeFileSnapshotTarget(const StackFile& file, const std::string& label)
+Editor::UndoRedoService::SnapshotTarget MakeFileSnapshotTarget(const StackFile& file)
 {
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.debugLabel = label;
-    target.Capture = [file](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) { return CaptureStackFile(file, out); };
-    target.Apply = [file](const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
-    { return ApplyStackFile(file, snapshot); };
-    return target;
+    return Editor::UndoRedoService::SnapshotTarget(file, &CaptureStackFile, &ApplyStackFile);
 }
 } // namespace
 
@@ -144,7 +139,7 @@ void ParticleStackEditor::Commit(const std::string& label, const Edit& edit, boo
     Editor::UndoRedoService::InteractiveEdit change;
     if (m_Undo)
         change = m_Undo->BeginInteractiveEdit(
-            label, MakeFileSnapshotTarget(EditedStackFile(m_Asset, m_Assets), label));
+            label, MakeFileSnapshotTarget(EditedStackFile(m_Asset, m_Assets)));
     if (Apply(document) && m_Asset.Save() && change)
         change.Commit();
     if (rebuild || !m_Diagnostics.empty())
@@ -160,7 +155,7 @@ void ParticleStackEditor::Preview(const std::string& label, const Edit& edit)
             return;
         if (m_Undo)
             m_Gesture = m_Undo->BeginInteractiveEdit(
-                label, MakeFileSnapshotTarget(EditedStackFile(m_Asset, m_Assets), label));
+                label, MakeFileSnapshotTarget(EditedStackFile(m_Asset, m_Assets)));
     }
     auto document = m_Document;
     edit(document);

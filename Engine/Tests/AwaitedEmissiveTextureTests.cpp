@@ -17,7 +17,7 @@
 #include "Engine/Rendering/TextureService.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Materials/MaterialDocument.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 #include "TestTempDir.h"
 #include "Types/Fnv1a.h"
 
@@ -50,19 +50,18 @@ class AwaitedEmissiveTexture : public testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = SharedHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Services = std::make_unique<RenderServices>();
-        ASSERT_TRUE(m_Services->Initialize(m_Device.get()));
+        ASSERT_TRUE(m_Services->Initialize(m_Device));
     }
 
+    // The device is shared by the executable's tests, so it stays up.
     void TearDown() override
     {
         if (m_Services)
             m_Services->Shutdown();
-        if (m_Device)
-            m_Device->Shutdown();
     }
 
     Material* Register(const GUID& guid, const char* emissiveRef)
@@ -75,7 +74,7 @@ class AwaitedEmissiveTexture : public testing::Test
 
     TextureService& Textures() { return m_Services->Textures(); }
 
-    std::unique_ptr<IDevice> m_Device;
+    IDevice* m_Device = nullptr;
     std::unique_ptr<RenderServices> m_Services;
 };
 
@@ -96,7 +95,7 @@ class AwaitedEmissiveTextureUploadJob : public testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = SharedHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Workspace = TestUtils::MakeUniqueTempDirectory("ge-awaited-emissive");
@@ -113,11 +112,12 @@ class AwaitedEmissiveTextureUploadJob : public testing::Test
         config.WorkspaceDirectory = m_Workspace.string();
         config.EnableEditor = false;
         ASSERT_TRUE(engine.Initialize(config));
-        m_Materials.Initialize(m_Device.get());
-        ASSERT_TRUE(m_Textures.Initialize(m_Device.get(), m_Materials,
+        m_Materials.Initialize(m_Device);
+        ASSERT_TRUE(m_Textures.Initialize(m_Device, m_Materials,
                                           RendererProfile::FromCapabilities(m_Device->GetCapabilities())));
     }
 
+    // The device is shared by the executable's tests, so it stays up.
     void TearDown() override
     {
         if (!m_Device)
@@ -125,7 +125,6 @@ class AwaitedEmissiveTextureUploadJob : public testing::Test
         m_Device->WaitForIdle();
         m_Textures.Shutdown();
         m_Materials.Shutdown();
-        m_Device.reset();
         EngineCore::GetInstance().Shutdown();
         fs::current_path(m_PreviousDirectory);
         std::error_code error;
@@ -163,7 +162,7 @@ class AwaitedEmissiveTextureUploadJob : public testing::Test
 
     fs::path m_Workspace;
     fs::path m_PreviousDirectory;
-    std::unique_ptr<IDevice> m_Device;
+    IDevice* m_Device = nullptr;
     MaterialRegistry m_Materials;
     TextureService m_Textures;
 };
@@ -208,7 +207,7 @@ TEST_F(AwaitedEmissiveTexture, DDGIReadsTheAwaitedEmissiveMapWhereTheSurfaceDecl
     ASSERT_NE(mat, nullptr);
     const StringId detail = HashStringId("detailMap");
     mat->SetTextureSlotMap({{"emissiveMap", 0}, {"detailMap", static_cast<uint8_t>(TextureSlot::kEmissive)}});
-    DDGIMaterialMapAtlas atlas(m_Device.get(), &m_Services->Materials());
+    DDGIMaterialMapAtlas atlas(m_Device, &m_Services->Materials());
 
     mat->MarkTextureAwaited(detail);
     EXPECT_EQ(AtlasEmissiveLayer(atlas, *mat), DDGIMaterialMapAtlas::kNoLayer)

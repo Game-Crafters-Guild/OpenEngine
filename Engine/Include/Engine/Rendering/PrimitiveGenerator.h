@@ -83,11 +83,9 @@ class PrimitiveGenerator
     // Resolve a GUID to its primitive name. Returns empty string if not a primitive.
     static std::string_view NameFromGuid(const GUID& guid);
 
-    // Resolve a GUID to a built-in MATERIAL name, or empty when it is not one.
-    // Deliberately separate from NameFromGuid: that answers "is this a primitive
-    // MESH" and IsPrimitive() is built on it, so folding materials in there would
-    // make a material GUID claim to be a mesh.
-    static std::string_view MaterialNameFromGuid(const GUID& guid);
+    /// The display name of the built-in mesh or material that `guid` names, or empty when it names
+    /// neither. A built-in has no file and no asset registry row. IsPrimitive still means a mesh only.
+    static std::string_view BuiltInAssetName(const GUID& guid);
 
     // Check if a GUID is a known primitive.
     static bool IsPrimitive(const GUID& guid);

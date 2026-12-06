@@ -74,8 +74,9 @@ struct TerrainSizingPlan
     uint32 ResidentSlots = 0;      // tiles held at full detail at once
     // Side of the square resident window, in metres. What "full detail near the camera" buys.
     float32 ResidentWindowMetres = 0.0f;
-    // Everything outside the window resolves through one coarse field spanning the WHOLE
-    // terrain, so this degrades linearly with world size — the island-scale limitation.
+    // Where its finer height pages are not loaded, the ground shows its pinned pages: the texel
+    // of the first pinned level, in metres along both axes (MetresPerTexelNear when the whole
+    // pyramid is pinned).
     float32 MetresPerTexelFar = 0.0f;
 
     uint64 PredictedVramBytes = 0; // height + splat + normal for the chosen source
@@ -83,6 +84,7 @@ struct TerrainSizingPlan
     // ---- Height pages (the platform's height page profile) ----
     uint64 HeightPages = 0;        // pages of the whole height pyramid
     uint64 PinnedHeightPages = 0;  // pages kept resident at all times (FirstPinnedPageLevel)
+    uint64 PinnedHeightBytes = 0;  // their bytes in the height page cache
 
     bool FullyResident() const { return TotalTiles > 0 && ResidentSlots >= TotalTiles; }
 };
@@ -94,5 +96,12 @@ TerrainSizingPlan DeriveTerrainSizingPlan(float32 worldSizeX, float32 worldSizeZ
                                           float32 samplesPerMeter,
                                           uint32 patchGridSize = Terrain::kDefaultGridSize,
                                           float32 lodRangeScale = Terrain::kDefaultLODRangeScale);
+
+// Resolves the live tile streaming radius in meters. A finite positive requestedRadius stays
+// authoritative; 0, negative, or non-finite values derive the radius from a 1 sample/m reference
+// tile so the streaming window stays independent of texel density.
+float32 ResolveTiledStreamingRadius(float32 worldSizeX, float32 worldSizeZ,
+                                    float32 heightScale, uint32 patchGridSize,
+                                    float32 lodRangeScale, float32 requestedRadius);
 
 } // namespace GameEngine::TerrainECS

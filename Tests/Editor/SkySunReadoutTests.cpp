@@ -6,6 +6,16 @@
 #include "Components/Rendering/SkyEnvironment.h"
 #include "Components/Rendering/SkySunPath.h"
 #include "Editor/Settings/InfoCardAppearanceSettings.h"
+#include "Engine/Rendering/SkyRenderFeature.h"
+#include "Mathematics/Angle.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Sky/SkyPlanet.h"
+#include "Rendering/Sky/SkySettings.h"
+#include "Rendering/Sky/SkySunState.h"
+#include "Rendering/Sky/SkySystem.h"
+#include "Rendering/Sky/SkySystemConfig.h"
+#include "Rendering/Sky/SkyViewLutAltitude.h"
 #include "InspectorLayoutFixture.h"
 #include "Inspectors/LuxText.h"
 #include "Sky/SkySun/SkySunPathCaptions.h"
@@ -17,8 +27,11 @@
 #include "UI/InfoCard.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
+#include "Types/StringUtils.h"
 
+#include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -46,6 +59,17 @@ SkySunDay EarthDay(float latitude, int32_t day, float noonLux)
     return figures;
 }
 
+// The sun at `elevationDegrees` on a flat world seen from the ground: the three heights are one, as the
+// sky publishes them there.
+SkySunNowPosition FlatSun(float elevationDegrees)
+{
+    SkySunNowPosition sun;
+    sun.OverHorizon = elevationDegrees;
+    sun.OverGround = elevationDegrees;
+    sun.DrivenLight = elevationDegrees;
+    return sun;
+}
+
 // What the card reads off the sky at `hours`, from a sun light of `lightLux`, with the sun where the
 // sky's path puts it: the figures the moon line is written from.
 SkySunNow NightOnThePath(const Components::SkyEnvironment& sky, float hours, float lightLux)
@@ -54,10 +78,9 @@ SkySunNow NightOnThePath(const Components::SkyEnvironment& sky, float hours, flo
     const Rendering::SolarPathAngles angles = SunPath::PathAngles(sky);
     SkySunNow now;
     now.Hours = hours;
-    now.SunElevationDegrees =
-        Rendering::SolarPositionAtHour(Rendering::MakeSolarFrame(angles), hours).ElevationDegrees;
-    now.SunLux = SunPath::DrivenSunShareLux(sky, now.SunElevationDegrees, lightLux, hours);
-    now.HandoverWeight = SunPath::DrivenMoonBlend(sky, now.SunElevationDegrees);
+    now.Sun = FlatSun(Rendering::SolarPositionAtHour(Rendering::MakeSolarFrame(angles), hours).ElevationDegrees);
+    now.SunLux = SunPath::DrivenSunShareLux(sky, now.Sun.OverGround, lightLux, hours);
+    now.HandoverWeight = SunPath::DrivenMoonBlend(sky, now.Sun.OverGround);
     now.MidnightHandoverWeight = SunPath::DrivenMoonBlend(sky, Rendering::SolarMidnightElevationDegrees(angles));
     now.FullNightLux = SunPath::FullNightMoonLux(sky);
     now.MoonRises = SunPath::MoonHighestElevationDegrees(sky) > 0.0f;
@@ -80,7 +103,7 @@ std::string NoBreak(std::string text)
     for (const char c : text)
     {
         if (c == '~')
-            out += "\xC2\xA0";
+            out += kNoBreakSpace;
         else
             out += c;
     }
@@ -114,24 +137,24 @@ TEST(SkySunReadout, ADayReadsAsSunriseSunsetNoonAndNow)
     // Figures on the card are kept to three significant figures.
     EXPECT_EQ(SkySunDayLine(london), NoBreak("Sunrise 03:48 and sunset 20:12: 16~h 24~min of daylight."));
     EXPECT_EQ(SkySunNoonLine(london),
-              NoBreak("At noon the sun is 62.0\xC2\xB0 above the horizon, to the south, and gives 98~600~lx on a surface "
+              NoBreak("At noon the sun is 62.0\xC2\xB0 above the horizon, to the south, and gives 98,600~lx on a surface "
               "facing it."));
 
     SkySunDay equator = EarthDay(0.0f, Rendering::kMarchEquinoxDay, 100000.0f);
     EXPECT_EQ(SkySunDayLine(equator), NoBreak("Sunrise 06:00 and sunset 18:00: 12~h of daylight."))
         << "a whole number of hours says no minutes";
     EXPECT_EQ(SkySunNoonLine(equator),
-              NoBreak("At noon the sun is straight overhead and gives 100~000~lx on a surface facing it."));
+              NoBreak("At noon the sun is straight overhead and gives 100,000~lx on a surface facing it."));
     equator.NoonLux = 0.0f;
     EXPECT_EQ(SkySunNoonLine(equator), "At noon the sun is straight overhead.") << "no sun light, no figure";
 
     SkySunNow now;
     now.Hours = 17.75f;
-    now.SunElevationDegrees = 30.0f;
+    now.Sun = FlatSun(30.0f);
     now.SunLux = 53200.0f;
     EXPECT_EQ(SkySunNowLine(london, now),
-              NoBreak("Now, at 17:45, the sun is 30.0\xC2\xB0 above the horizon: 53~200~lx on a surface facing it, "
-                      "26~600~lx on level ground."));
+              NoBreak("Now, at 17:45, the sun is 30.0\xC2\xB0 above the horizon: 53,200~lx on a surface facing it, "
+                      "26,600~lx on level ground."));
     EXPECT_EQ(SkyMoonNowLine(london, now), "") << "by day the night share says nothing";
 }
 
@@ -146,18 +169,18 @@ TEST(SkySunReadout, AtNoonTheNowLineSaysWhatTheNoonLineWould)
     london.NoonLux = 98582.0f;
     SkySunNow noon;
     noon.Hours = 12.0f;
-    noon.SunElevationDegrees = 61.96f;
+    noon.Sun = FlatSun(61.96f);
     noon.SunLux = 98582.0f;
     ASSERT_TRUE(SkySunNowIsNoon(noon));
     EXPECT_EQ(SkySunNowLine(london, noon),
-              NoBreak("Now, at noon, the sun is 62.0\xC2\xB0 above the horizon, to the south: 98~600~lx on a surface "
-                      "facing it, 87~000~lx on level ground."));
+              NoBreak("Now, at noon, the sun is 62.0\xC2\xB0 above the horizon, to the south: 98,600~lx on a surface "
+                      "facing it, 87,000~lx on level ground."));
 
     SkySunNow overhead = noon;
-    overhead.SunElevationDegrees = 90.0f;
+    overhead.Sun = FlatSun(90.0f);
     overhead.SunLux = 100000.0f;
     EXPECT_EQ(SkySunNowLine(EarthDay(0.0f, Rendering::kMarchEquinoxDay, 100000.0f), overhead),
-              NoBreak("Now, at noon, the sun is straight overhead: 100~000~lx on a surface facing it, 100~000~lx on "
+              NoBreak("Now, at noon, the sun is straight overhead: 100,000~lx on a surface facing it, 100,000~lx on "
                       "level ground."));
 
     // A day whose own line says where the noon sun is gives the Now line no side to repeat.
@@ -166,8 +189,8 @@ TEST(SkySunReadout, AtNoonTheNowLineSaysWhatTheNoonLineWould)
     circling.Kind = SkySunDayKind::CirclesAtOneHeight;
     circling.NoonElevationDegrees = 61.96f;
     EXPECT_EQ(SkySunNowLine(circling, noon),
-              NoBreak("Now, at noon, the sun is 62.0\xC2\xB0 above the horizon: 98~600~lx on a surface facing it, "
-                      "87~000~lx on level ground."));
+              NoBreak("Now, at noon, the sun is 62.0\xC2\xB0 above the horizon: 98,600~lx on a surface facing it, "
+                      "87,000~lx on level ground."));
 
     // A day the sun never rises: its noon height is the noon line's, which the card leaves out at
     // 12:00, so the height is said once, by the Now line.
@@ -178,7 +201,7 @@ TEST(SkySunReadout, AtNoonTheNowLineSaysWhatTheNoonLineWould)
     neverRises.NoonElevationDegrees = -50.0f;
     neverRises.MidnightElevationDegrees = -80.0f;
     SkySunNow darkNoon = noon;
-    darkNoon.SunElevationDegrees = -50.0f;
+    darkNoon.Sun = FlatSun(-50.0f);
     darkNoon.SunLux = 0.0f;
     EXPECT_EQ(SkySunDayLine(neverRises), "The sun never rises on this path.");
     EXPECT_EQ(SkySunNoonLine(neverRises), "At its highest, at noon, the sun is 50.0\xC2\xB0 below the horizon.");
@@ -189,8 +212,8 @@ TEST(SkySunReadout, AtNoonTheNowLineSaysWhatTheNoonLineWould)
     minuteLater.Hours = 12.0f + 1.0f / 60.0f;
     EXPECT_FALSE(SkySunNowIsNoon(minuteLater));
     EXPECT_EQ(SkySunNowLine(london, minuteLater),
-              NoBreak("Now, at 12:01, the sun is 62.0\xC2\xB0 above the horizon: 98~600~lx on a surface facing it, "
-                      "87~000~lx on level ground."));
+              NoBreak("Now, at 12:01, the sun is 62.0\xC2\xB0 above the horizon: 98,600~lx on a surface facing it, "
+                      "87,000~lx on level ground."));
 }
 
 // With the sun down the moon line says what the moon gives. While the sky is still handing the light
@@ -201,7 +224,7 @@ TEST(SkySunReadout, TheMoonLineGivesMoonlightNotTheHandover)
 {
     SkySunNow dusk;
     dusk.Hours = 18.4167f;
-    dusk.SunElevationDegrees = -6.3f;
+    dusk.Sun = FlatSun(-6.3f);
     dusk.SunLux = 0.03f;
     dusk.NightLux = 45.6f;
     dusk.HandoverWeight = 0.8f;
@@ -216,7 +239,7 @@ TEST(SkySunReadout, TheMoonLineGivesMoonlightNotTheHandover)
     // What the sky still gives of the set sun is its light carried on through twilight, as the card's
     // tooltip says.
     SkySunNow twilight = dusk;
-    twilight.SunElevationDegrees = -3.8f;
+    twilight.Sun = FlatSun(-3.8f);
     twilight.SunLux = 30.0f;
     EXPECT_EQ(SkySunNowLine(SkySunDay{}, twilight),
               NoBreak("Now, at 18:25, the sun is 3.8\xC2\xB0 below the horizon; through twilight its light gives "
@@ -234,12 +257,12 @@ TEST(SkySunReadout, TheMoonLineGivesMoonlightNotTheHandover)
               "Night is still falling. At full night the moon stays too low to light the scene.");
 
     SkySunNow sunUp = dusk;
-    sunUp.SunElevationDegrees = 0.5f;
+    sunUp.Sun = FlatSun(0.5f);
     EXPECT_EQ(SkyMoonNowLine(SkySunDay{}, sunUp), "") << "nothing about the moon while the sun is up";
 
     SkySunNow night;
     night.Hours = 0.0f;
-    night.SunElevationDegrees = -66.9f;
+    night.Sun = FlatSun(-66.9f);
     night.SunLux = 0.0f;
     night.NightLux = 5.158f;
     night.HandoverWeight = 1.0f;
@@ -249,7 +272,7 @@ TEST(SkySunReadout, TheMoonLineGivesMoonlightNotTheHandover)
     EXPECT_EQ(SkyMoonNowLine(SkySunDay{}, night), NoBreak("Moonlight now: 5.2~lx on a surface facing the moon."));
 
     SkySunNow midnight = night;
-    midnight.SunElevationDegrees = -90.0f;
+    midnight.Sun = FlatSun(-90.0f);
     EXPECT_EQ(SkySunNowLine(SkySunDay{}, midnight),
               "Now, at 00:00, the sun is directly below you (90.0\xC2\xB0 below the horizon) and gives no light.");
 
@@ -264,7 +287,7 @@ TEST(SkySunReadout, ASunPlacedByHandHasNoMoonLine)
 {
     SkySunNow placedByHand;
     placedByHand.Hours = 0.0f;
-    placedByHand.SunElevationDegrees = -30.0f;
+    placedByHand.Sun = FlatSun(-30.0f);
     placedByHand.HandoverWeight = 0.0f;
     placedByHand.MidnightHandoverWeight = 0.0f;
     placedByHand.FullNightLux = 4.8f;
@@ -279,12 +302,12 @@ TEST(SkySunReadout, WhereTheMoonNeverRisesTheCardSaysSoInItsOwnWords)
 {
     SkySunNow polarDusk;
     polarDusk.Hours = 18.4167f;
-    polarDusk.SunElevationDegrees = -6.3f;
+    polarDusk.Sun = FlatSun(-6.3f);
     polarDusk.HandoverWeight = 0.8f;
     polarDusk.MoonRises = false;
     SkySunNow polarMidnight = polarDusk;
     polarMidnight.Hours = 0.0f;
-    polarMidnight.SunElevationDegrees = -38.4f;
+    polarMidnight.Sun = FlatSun(-38.4f);
     polarMidnight.HandoverWeight = 1.0f;
 
     const SkySunDay earth = EarthDay(75.0f, 355, 100000.0f);
@@ -311,7 +334,7 @@ TEST(SkySunReadout, TheHandoverSaysWhetherNightIsFallingOrLifting)
     const SkySunDay day = EarthDay(51.5f, Rendering::kMarchEquinoxDay, 100000.0f);
 
     const SkySunNow dawn = NightOnThePath(london, 5.6f, 100000.0f);
-    ASSERT_NEAR(dawn.SunElevationDegrees, -3.7f, 0.1f);
+    ASSERT_NEAR(dawn.Sun.OverGround, -3.7f, 0.1f);
     ASSERT_GT(dawn.HandoverWeight, 0.0f);
     ASSERT_LT(dawn.HandoverWeight, 0.999f);
     ASSERT_GT(dawn.FullNightLux, 0.01f);
@@ -320,7 +343,7 @@ TEST(SkySunReadout, TheHandoverSaysWhetherNightIsFallingOrLifting)
                   " on a surface facing it.");
 
     const SkySunNow dusk = NightOnThePath(london, 18.4f, 100000.0f);
-    ASSERT_NEAR(dusk.SunElevationDegrees, dawn.SunElevationDegrees, 0.01f) << "the matching hour after noon";
+    ASSERT_NEAR(dusk.Sun.OverGround, dawn.Sun.OverGround, 0.01f) << "the matching hour after noon";
     EXPECT_EQ(SkyMoonNowLine(day, dusk),
               "Night is still falling. At full night the moon gives up to " + FormatLux(dusk.FullNightLux) +
                   " on a surface facing it.");
@@ -333,8 +356,8 @@ TEST(SkySunReadout, ANightThatNeverGetsFullyDarkSaysSo)
 {
     const Components::SkyEnvironment north = EarthSky(60.0f, 172);
     const SkySunNow midnight = NightOnThePath(north, 0.0f, 100000.0f);
-    ASSERT_LT(midnight.SunElevationDegrees, 0.0f);
-    ASSERT_GT(midnight.SunElevationDegrees, -9.6f);
+    ASSERT_LT(midnight.Sun.OverGround, 0.0f);
+    ASSERT_GT(midnight.Sun.OverGround, -9.6f);
     ASSERT_LT(midnight.MidnightHandoverWeight, 0.999f);
 
     SkySunDay day = EarthDay(60.0f, 172, 100000.0f);
@@ -354,7 +377,7 @@ TEST(SkySunReadout, TheDaysEndReadsAsItDoesUnderTheGraph)
 
     SkySunNow now;
     now.Hours = 24.0f;
-    now.SunElevationDegrees = -66.9f;
+    now.Sun = FlatSun(-66.9f);
     now.HandoverWeight = 1.0f;
     EXPECT_EQ(SkySunNowLine(SkySunDay{}, now),
               "Now, at 24:00, the sun is 66.9\xC2\xB0 below the horizon: no direct sunlight reaches the ground.");
@@ -364,11 +387,11 @@ TEST(SkySunReadout, TheDaysEndReadsAsItDoesUnderTheGraph)
 // two under it. Grouped and joined to their unit by no-break spaces.
 TEST(SkySunReadout, FiguresAreKeptToThreeSignificantFigures)
 {
-    EXPECT_EQ(FormatLux(98582.0f), NoBreak("98~600~lx"));
-    EXPECT_EQ(FormatLux(36606.0f), NoBreak("36~600~lx"));
-    EXPECT_EQ(FormatLux(100000.0f), NoBreak("100~000~lx"));
-    EXPECT_EQ(FormatLux(99960.0f), NoBreak("100~000~lx")) << "rounding up across a power of ten";
-    EXPECT_EQ(FormatLux(4564.0f), NoBreak("4~560~lx"));
+    EXPECT_EQ(FormatLux(98582.0f), NoBreak("98,600~lx"));
+    EXPECT_EQ(FormatLux(36606.0f), NoBreak("36,600~lx"));
+    EXPECT_EQ(FormatLux(100000.0f), NoBreak("100,000~lx"));
+    EXPECT_EQ(FormatLux(99960.0f), NoBreak("100,000~lx")) << "rounding up across a power of ten";
+    EXPECT_EQ(FormatLux(4564.0f), NoBreak("4,560~lx"));
     EXPECT_EQ(FormatLux(100.0f), NoBreak("100~lx"));
     EXPECT_EQ(FormatLux(45.64f), NoBreak("45.6~lx"));
     EXPECT_EQ(FormatLux(5.158f), NoBreak("5.2~lx"));
@@ -425,10 +448,10 @@ TEST(SkySunReadout, ASunOnTheHorizonAllDaySaysSo)
 
     SkySunNow now;
     now.Hours = 12.0f;
-    now.SunElevationDegrees = 0.0001f;
+    now.Sun = FlatSun(0.0001f);
     now.SunLux = 4564.0f;
     EXPECT_EQ(SkySunNowLine(edge, now),
-              NoBreak("Now, at noon, the sun is on the horizon: 4~560~lx on a surface facing it, none on level ground."));
+              NoBreak("Now, at noon, the sun is on the horizon: 4,560~lx on a surface facing it, none on level ground."));
 }
 
 // A Custom path has no compass, so its noon sun is placed by its heading: the axis heading on the
@@ -505,14 +528,14 @@ TEST(SkySunReadout, ASunOnItsAxisStandsStill)
     // The hour means nothing to a sun that does not move: the Now line gives what it delivers, not where.
     SkySunNow up;
     up.Hours = 9.0f;
-    up.SunElevationDegrees = 60.0f;
+    up.Sun = FlatSun(60.0f);
     up.SunLux = 90000.0f;
-    EXPECT_EQ(SkySunNowLine(day, up), NoBreak("Now: 90~000~lx on a surface facing it, 77~900~lx on level ground."));
+    EXPECT_EQ(SkySunNowLine(day, up), NoBreak("Now: 90,000~lx on a surface facing it, 77,900~lx on level ground."));
     SkySunNow below = up;
-    below.SunElevationDegrees = -20.0f;
+    below.Sun = FlatSun(-20.0f);
     below.SunLux = 0.0f;
     EXPECT_EQ(SkySunNowLine(day, below), "Now: no direct sunlight reaches the ground.");
-    below.SunElevationDegrees = -2.0f;
+    below.Sun = FlatSun(-2.0f);
     below.SunLux = 411.0f;
     EXPECT_EQ(SkySunNowLine(day, below),
               NoBreak("Now: through twilight the sun's light gives 411~lx on a surface facing it."));
@@ -589,12 +612,12 @@ TEST(SkySunReadout, AnAxisGlossIsOneUnit)
 TEST(SkySunReadout, WhyTheSkyLightsNothing)
 {
     EXPECT_EQ(SkySunNotDrivingLine(SkySunNotDriving::DriveOff, "Sun"),
-              "The sky is not lighting the scene: turn on Time -> Light Source below to let it move and colour "
+              "The sky is not lighting the scene: turn on Time -> Light Source below to let it move and color "
               "\"Sun\".");
     EXPECT_EQ(SkySunNotDrivingLine(SkySunNotDriving::LightHasParent, "Sun"),
               "The sky cannot move \"Sun\": it has a parent, and the sky can only move a light that has none.");
     EXPECT_EQ(SkySunNotDrivingLine(SkySunNotDriving::NotLinked, "Sun"),
-              "The sky is not lighting the scene: link \"Sun\" as the Sun Light above to let it move and colour "
+              "The sky is not lighting the scene: link \"Sun\" as the Sun Light above to let it move and color "
               "that light.");
 }
 
@@ -683,4 +706,437 @@ TEST(SkySunReadout, RestingThePointerOnALineOfTheCardShowsTheCardsTooltip)
     ASSERT_NE(bubble, nullptr);
     EXPECT_GE(bubble->GetLayoutX(), 0.0f) << "the bubble is on screen, not parked";
     EXPECT_GT(bubble->GetLayoutWidth(), 0.0f);
+}
+
+
+namespace
+{
+constexpr float kClearSunLux = 100000.0f;
+// The camera 82 m over a 2 km planet, as in scene P-2: the horizon it sees dips 16.1 degrees.
+constexpr float kPlanetRadius = 2000.0f;
+constexpr float kCameraFromCenter = 2082.0f;
+
+Rendering::SkyPlanet PlanetP2()
+{
+    Rendering::SkyPlanet planet;
+    planet.Center = Mathematics::WorldPosition{};
+    planet.Radius = kPlanetRadius;
+    planet.Spherical = true;
+    return planet;
+}
+
+// The flat world with the camera on its ground: no horizon dip.
+Rendering::SkyPlanet FlatWorld()
+{
+    return Rendering::SkyPlanet{};
+}
+
+Mathematics::Vector3 OnFlatGround()
+{
+    return Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+}
+
+Components::SkyEnvironment SkyAt(float latitude, float hours)
+{
+    Components::SkyEnvironment sky{};
+    sky.Latitude = latitude;
+    sky.DayOfYear = Rendering::kMarchEquinoxDay;
+    sky.TimeOfDayHours = hours;
+    return sky;
+}
+
+// `sky` with its light from the illuminance curve. Under the physical source a sun two degrees under the
+// horizon gives under a millilux; the curve carries its light on through twilight.
+Components::SkyEnvironment UnderTheCurve(Components::SkyEnvironment sky)
+{
+    sky.SunIlluminanceSource = Components::SkySunIlluminanceSource::Curve;
+    return sky;
+}
+
+// A Custom path whose sun stands still at `elevationDegrees` (on its axis, or opposite it below the
+// horizon), the hour at `hours`.
+Components::SkyEnvironment StillSkyAt(float elevationDegrees, float hours)
+{
+    Components::SkyEnvironment sky{};
+    sky.SunPath = Components::SkySunPathKind::Custom;
+    sky.CustomAxisAltitude = elevationDegrees >= 0.0f ? elevationDegrees : -elevationDegrees;
+    sky.CustomNoonHeight = elevationDegrees >= 0.0f ? 180.0f - elevationDegrees : elevationDegrees;
+    sky.TimeOfDayHours = hours;
+    return sky;
+}
+
+// The card's day, as the card describes it for `sky`.
+SkySunDay DayOf(const Components::SkyEnvironment& sky)
+{
+    const Rendering::SolarPathAngles angles = Components::SkySunPath::PathAngles(sky);
+    SkySunDay day;
+    day.CustomPath = sky.SunPath == Components::SkySunPathKind::Custom;
+    day.Kind = Editor::ClassifySkySunDay(sky);
+    day.AxisHeadingDegrees = sky.CustomAxisHeading;
+    day.DayLengthHours = Rendering::SolarDayLengthHours(angles);
+    day.NoonElevationDegrees = Rendering::SolarNoonElevationDegrees(angles);
+    day.MidnightElevationDegrees = Rendering::SolarMidnightElevationDegrees(angles);
+    day.NoonAzimuthDegrees = Rendering::SolarPositionAtHour(Rendering::MakeSolarFrame(angles), 12.0f).AzimuthDegrees;
+    day.NoonLux = Components::SkySunPath::DrivenSunShareLux(sky, day.NoonElevationDegrees, kClearSunLux, 12.0f);
+    return day;
+}
+
+// What the card shows for `sky` with the main camera at `camera` over `planet`, every figure made the
+// way the sky makes it: the auto sun and moon placed by the hour, the sun state in the horizon frame of
+// the ground under the camera, published through the sky feature and read back by the card.
+struct CardNow
+{
+    SkySunNow Now;
+    std::string NowLine;
+    std::string MoonLine;
+    std::string DayLine;
+    std::string NoonLine;
+};
+
+CardNow CardAt(const Components::SkyEnvironment& sky, const Rendering::SkyPlanet& planet,
+               const Mathematics::Vector3& camera, float deliveredLux)
+{
+    const Rendering::SolarFrame frame = Rendering::MakeSolarFrame(Components::SkySunPath::PathAngles(sky));
+    Rendering::SkySettings settings{};
+    settings.timeOfDayHours = sky.TimeOfDayHours;
+    settings.moonArcPosition = sky.MoonArcPosition;
+    settings.planet = planet;
+    Rendering::SkySystemState state{};
+    Rendering::ComputeSimpleSunMoon(settings, Rendering::SkySystemConfig{}, frame, state);
+    settings.scatteringSunDir = state.sunDirWS;
+    const Rendering::SkyPlanetEye eye =
+        Rendering::ResolveSkyPlanetEye(Mathematics::WorldPosition::FromVector3(camera), planet);
+    const Rendering::SkySunState sunState = Rendering::ComputeSkySunState(
+        frame, Rendering::SkyHorizonDirection(state.sunDirWS, eye.Up),
+        Rendering::SkyHorizonDirection(state.moonDirWS, eye.Up), settings.moonArcPosition, eye.Altitude, planet.Radius);
+    Engine::Renderer::SkyRenderFeature feature;
+    feature.SetSettings(settings, sunState);
+
+    CardNow card;
+    const std::optional<SkySunNowPosition> sun = ReadSkySunNowPosition(&feature);
+    if (!sun)
+        return card;
+    card.Now = ComputeSkySunNow(sky, *sun, kClearSunLux, deliveredLux);
+    SkySunDay day = DayOf(sky);
+    day.AtThePlanetsTop = SkyIsOverAPlanet(&feature);
+    card.NowLine = SkySunNowLine(day, card.Now);
+    card.MoonLine = SkyMoonNowLine(day, card.Now);
+    card.DayLine = SkySunDayLine(day);
+    card.NoonLine = SkySunNoonLine(day);
+    return card;
+}
+
+// The light on level ground under the camera, as the card writes it.
+std::string LevelGround(const SkySunNow& now)
+{
+    return FormatLux(now.SunLux * std::sin(Mathematics::ToRadians(now.Sun.OverGround)));
+}
+
+Mathematics::Vector3 PlanetsTop()
+{
+    return Mathematics::Vector3(0.0f, kCameraFromCenter, 0.0f);
+}
+
+Mathematics::Vector3 FarSide()
+{
+    return Mathematics::Vector3(0.0f, -kCameraFromCenter, 0.0f);
+}
+
+// On the +X side: at the sky's noon the terminator runs under the camera.
+Mathematics::Vector3 OnTheTerminator()
+{
+    return Mathematics::Vector3(kCameraFromCenter, 0.0f, 0.0f);
+}
+
+// Halfway down the -X side, off the top's meridian (the YZ plane): its sun at the sky's noon is to the east.
+Mathematics::Vector3 OffTheMeridian()
+{
+    const float leg = kCameraFromCenter * std::sqrt(0.5f);
+    return Mathematics::Vector3(-leg, leg, 0.0f);
+}
+
+// The sun one degree under the horizon, as the illuminance curve still lights it.
+constexpr float kTwilightHours = 18.0f + 1.0f / 15.0f;
+} // namespace
+
+// The card reads where the sun stands from the sky's state: the height over the horizon the camera sees,
+// as the Day Cycle window shows it, the height over the ground under the camera, the light the sky
+// drives over world +Y, and the bearing at the camera's site.
+TEST(SkySunReadout, TheNowHeightIsTheSunOverTheHorizonAndTheLightKeepsItsOwn)
+{
+    Engine::Renderer::SkyRenderFeature sky;
+    EXPECT_FALSE(ReadSkySunNowPosition(nullptr).has_value());
+    EXPECT_FALSE(ReadSkySunNowPosition(&sky).has_value()) << "no sky drawn";
+
+    Rendering::SkySettings lightAtNoon{};
+    lightAtNoon.scatteringSunDir = Mathematics::Vector3(0.0f, 1.0f, 0.0f);
+    Rendering::SkySunState underTheGround{};
+    underTheGround.SunElevation = Mathematics::ToRadians(-90.0f);
+    underTheGround.SunApparentElevation = Mathematics::ToRadians(-88.0f);
+    underTheGround.SunAzimuth = Mathematics::ToRadians(270.0f);
+    sky.SetSettings(lightAtNoon, underTheGround);
+    const std::optional<SkySunNowPosition> sun = ReadSkySunNowPosition(&sky);
+    ASSERT_TRUE(sun.has_value());
+    EXPECT_NEAR(sun->OverHorizon, -88.0f, 1e-3f) << "the apparent height, as the Day Cycle window";
+    EXPECT_NEAR(sun->OverGround, -90.0f, 1e-3f) << "the height over the level ground";
+    EXPECT_NEAR(sun->DrivenLight, 90.0f, 1e-3f);
+    EXPECT_NEAR(sun->Bearing, 270.0f, 1e-3f);
+}
+
+// On a planet's far side at the sky's noon the light still delivers the noon sun: the card gives that
+// light to the sun, with no night share and no hand-over to the moon.
+TEST(SkySunReadout, OnAPlanetsFarSideTheLightAtNoonHasNoNightShare)
+{
+    const Components::SkyEnvironment sky = SkyAt(0.0f, 12.0f);
+    const float noonLux = Components::SkySunPath::DrivenSunShareLux(sky, 90.0f, kClearSunLux, 12.0f);
+    const SkySunNow now = CardAt(sky, PlanetP2(), FarSide(), noonLux).Now;
+    EXPECT_NEAR(now.Sun.OverGround, -90.0f, 1e-3f);
+    EXPECT_NEAR(now.SunLux, noonLux, 1e-3f * noonLux);
+    EXPECT_EQ(now.NightLux, 0.0f);
+    EXPECT_EQ(now.HandoverWeight, 0.0f);
+}
+
+// Row R1: a still sun up where the camera stands, and the same height at the planet's top: the day line
+// has said where it stands, so the line gives what it delivers.
+TEST(SkySunReadout, CaseR1AStillSunUpGivesItsFigures)
+{
+    const CardNow card = CardAt(StillSkyAt(60.0f, 9.0f), FlatWorld(), OnFlatGround(), 0.0f);
+    ASSERT_EQ(DayOf(StillSkyAt(60.0f, 9.0f)).Kind, SkySunDayKind::StandsStill);
+    ASSERT_NEAR(card.Now.Sun.OverGround, 60.0f, 0.01f);
+    EXPECT_EQ(card.NowLine, "Now: " + FormatLux(card.Now.SunLux) + " on a surface facing it, " +
+                                LevelGround(card.Now) + " on level ground.");
+}
+
+// Row R2: a still sun just under the horizon, its light carried on through twilight.
+TEST(SkySunReadout, CaseR2AStillSunInTwilightGivesItsTwilight)
+{
+    const CardNow card = CardAt(UnderTheCurve(StillSkyAt(-2.0f, 9.0f)), FlatWorld(), OnFlatGround(), 0.0f);
+    ASSERT_EQ(DayOf(StillSkyAt(-2.0f, 9.0f)).Kind, SkySunDayKind::StandsStill);
+    ASSERT_NEAR(card.Now.Sun.OverGround, -2.0f, 0.01f);
+    ASSERT_GE(card.Now.SunLux, 0.5f);
+    EXPECT_EQ(card.NowLine,
+              "Now: through twilight the sun's light gives " + FormatLux(card.Now.SunLux) + " on a surface facing it.");
+}
+
+// Row R3: a still sun under the twilight floor gives nothing.
+TEST(SkySunReadout, CaseR3AStillSunUnderTwilightGivesNothing)
+{
+    const CardNow card = CardAt(StillSkyAt(-20.0f, 9.0f), FlatWorld(), OnFlatGround(), 0.0f);
+    ASSERT_EQ(DayOf(StillSkyAt(-20.0f, 9.0f)).Kind, SkySunDayKind::StandsStill);
+    EXPECT_EQ(card.NowLine, "Now: no direct sunlight reaches the ground.");
+}
+
+// Row R4: the sun on or above the horizon the camera sees, its figures facing it and on the ground under
+// the camera. "Straight overhead" is the sun over that ground; the noon side is read at the camera's site.
+TEST(SkySunReadout, CaseR4ASunUpForTheCameraGivesItsFigures)
+{
+    const CardNow london = CardAt(SkyAt(51.5f, 12.0f), FlatWorld(), OnFlatGround(), 0.0f);
+    EXPECT_EQ(london.NowLine, "Now, at noon, the sun is 38.5\xC2\xB0 above the horizon, to the south: " +
+                                  FormatLux(london.Now.SunLux) + " on a surface facing it, " +
+                                  LevelGround(london.Now) + " on level ground.")
+        << "a flat world at noon: main's sentence";
+
+    const CardNow top = CardAt(SkyAt(0.0f, 12.0f), PlanetP2(), PlanetsTop(), 0.0f);
+    const std::string topLux = FormatLux(top.Now.SunLux);
+    EXPECT_EQ(top.NowLine,
+              "Now, at noon, the sun is straight overhead: " + topLux + " on a surface facing it, " + topLux +
+                  " on level ground.")
+        << "over the planet's top the level ground gets the facing figure";
+
+    const CardNow nearZenith = CardAt(SkyAt(0.0f, 12.0f + 2.0f / 3.0f), PlanetP2(), PlanetsTop(), 0.0f);
+    ASSERT_GT(nearZenith.Now.Sun.OverHorizon, 90.0f) << "the dipped horizon puts the sun past 90 degrees";
+    EXPECT_EQ(nearZenith.NowLine, "Now, at 12:40, the sun is 10.0\xC2\xB0 from straight overhead: " +
+                                      FormatLux(nearZenith.Now.SunLux) + " on a surface facing it, " +
+                                      LevelGround(nearZenith.Now) + " on level ground.");
+
+    const CardNow offMeridian = CardAt(SkyAt(0.0f, 12.0f), PlanetP2(), OffTheMeridian(), 0.0f);
+    EXPECT_EQ(offMeridian.NowLine, "Now, at noon, the sun is 61.1\xC2\xB0 above the horizon, to the east: " +
+                                       FormatLux(offMeridian.Now.SunLux) + " on a surface facing it, " +
+                                       LevelGround(offMeridian.Now) + " on level ground.");
+
+    const CardNow terminator = CardAt(SkyAt(0.0f, 12.0f), PlanetP2(), OnTheTerminator(), 0.0f);
+    EXPECT_EQ(terminator.NowLine, "Now, at noon, the sun is 16.1\xC2\xB0 above the horizon, to the west: " +
+                                      FormatLux(terminator.Now.SunLux) +
+                                      " on a surface facing it, none on level ground.");
+}
+
+// Row R5: the sun stands over the camera, but the light the sky drives is in the night of the planet's
+// top: the line says that the sun gives no light here, and where the sun stands at the top.
+TEST(SkySunReadout, CaseR5ASunUpWhileTheLightIsInTheTopsNightGivesNoLight)
+{
+    const CardNow card = CardAt(SkyAt(0.0f, 0.0f), PlanetP2(), FarSide(), 0.25f);
+    EXPECT_EQ(card.NowLine, "Now, at 00:00, the sun is straight overhead but gives no light here: at the planet's "
+                            "top (+Y), where the hour is the sky's Time of Day, it is straight below.");
+    EXPECT_EQ(card.MoonLine, NoBreak("At the planet's top (+Y), moonlight now: 0.25~lx on a surface facing the moon."));
+
+    // Over the top, 82 m up, the dipped horizon lifts a sun the light has handed to its night.
+    const CardNow overTheTop = CardAt(SkyAt(0.0f, 18.0f + 10.0f / 15.0f), PlanetP2(), PlanetsTop(), 0.0f);
+    EXPECT_EQ(overTheTop.NowLine, "Now, at 18:40, the sun is 6.1\xC2\xB0 above the horizon but gives no light: over the "
+                                  "ground under you it is 10.0\xC2\xB0 below the horizon.");
+    const CardNow underTheCurve =
+        CardAt(UnderTheCurve(SkyAt(0.0f, 18.0f + 2.0f / 15.0f)), PlanetP2(), PlanetsTop(), 0.0f);
+    ASSERT_LT(underTheCurve.Now.SunLux, 0.5f);
+    EXPECT_EQ(underTheCurve.NowLine, "Now, at 18:08, the sun is 14.1\xC2\xB0 above the horizon but gives no light: "
+                                     "over the ground under you it is 2.0\xC2\xB0 below the horizon.");
+
+    // On a flat world 10 km up the dip lifts the sun as well.
+    const CardNow flatHigh =
+        CardAt(SkyAt(0.0f, 18.0f + 2.5f / 15.0f), FlatWorld(), Mathematics::Vector3(0.0f, 10000.0f, 0.0f), 0.0f);
+    ASSERT_LT(flatHigh.Now.SunLux, 0.5f);
+    EXPECT_EQ(flatHigh.NowLine, "Now, at 18:10, the sun is 0.7\xC2\xB0 above the horizon but gives no light: over the "
+                                "ground under you it is 2.5\xC2\xB0 below the horizon.");
+}
+
+// The still sun's rows. Where the day line has said where it stands and the camera stands at the path's
+// site, the line gives what the sun delivers (R1 to R3). A still sun the dip lifts into view while the
+// light is in its night, and a still sun seen away from the top, take the moving sun's rows with the lead
+// "Now the sun is".
+TEST(SkySunReadout, CaseStillTheStillSunTakesTheRowsOfItsPlace)
+{
+    ASSERT_EQ(DayOf(StillSkyAt(-3.0f, 9.0f)).Kind, SkySunDayKind::StandsStill);
+    const Mathematics::Vector3 flatHigh(0.0f, 10000.0f, 0.0f);
+    const CardNow liftedFlat = CardAt(StillSkyAt(-3.0f, 9.0f), FlatWorld(), flatHigh, 0.0f);
+    ASSERT_LT(liftedFlat.Now.SunLux, 0.5f);
+    EXPECT_EQ(liftedFlat.NowLine, "Now the sun is 0.2\xC2\xB0 above the horizon but gives no light: over the ground "
+                                  "under you it is 3.0\xC2\xB0 below the horizon.")
+        << "R5, the light in its night, the top the same";
+    const CardNow liftedTop = CardAt(StillSkyAt(-10.0f, 9.0f), PlanetP2(), PlanetsTop(), 0.0f);
+    EXPECT_EQ(liftedTop.NowLine, "Now the sun is 6.1\xC2\xB0 above the horizon but gives no light: over the ground "
+                                 "under you it is 10.0\xC2\xB0 below the horizon.");
+
+    const CardNow liftedTwilight = CardAt(StillSkyAt(-1.0f, 9.0f), FlatWorld(), flatHigh, 0.0f);
+    ASSERT_GE(liftedTwilight.Now.SunLux, 0.5f);
+    EXPECT_EQ(liftedTwilight.NowLine, "Now: " + FormatLux(liftedTwilight.Now.SunLux) +
+                                          " on a surface facing it, none on level ground.")
+        << "R1: the dip lifts a still sun in twilight, and its light reaches a surface facing it";
+
+    const CardNow offTheTop = CardAt(StillSkyAt(60.0f, 9.0f), PlanetP2(), OffTheMeridian(), 0.0f);
+    ASSERT_NEAR(offTheTop.Now.Sun.OverGround, 37.76f, 0.05f);
+    EXPECT_EQ(offTheTop.NowLine, "Now the sun is 53.9\xC2\xB0 above the horizon: " + FormatLux(offTheTop.Now.SunLux) +
+                                     " on a surface facing it, " + LevelGround(offTheTop.Now) + " on level ground.")
+        << "R4 away from the top";
+
+    const CardNow nightOverhead = CardAt(StillSkyAt(-90.0f, 9.0f), PlanetP2(), FarSide(), 0.0f);
+    EXPECT_EQ(nightOverhead.NowLine, "Now the sun is straight overhead but gives no light here: at the planet's top "
+                                     "(+Y), where the hour is the sky's Time of Day, it is straight below.")
+        << "R5 away from the top";
+
+    const CardNow underfoot = CardAt(StillSkyAt(-30.0f, 9.0f), PlanetP2(), Mathematics::Vector3(0.0f, 1041.0f, 1803.1f), 0.0f);
+    ASSERT_LT(underfoot.Now.Sun.OverGround, -89.95f);
+    EXPECT_EQ(underfoot.NowLine, "Now the sun is directly below you (73.9\xC2\xB0 below the horizon) and gives no light.")
+        << "R6 away from the top";
+
+    const CardNow down = CardAt(StillSkyAt(-30.0f, 9.0f), PlanetP2(), Mathematics::Vector3(0.0f, 1472.2f, 1472.2f), 0.0f);
+    ASSERT_NEAR(down.Now.Sun.OverGround, -75.0f, 0.05f);
+    EXPECT_EQ(down.NowLine, "Now the sun is 58.9\xC2\xB0 below the horizon: no direct sunlight reaches the ground.")
+        << "R8 away from the top";
+}
+
+// Row R6: the sun straight under the ground under the camera, and no light where the sky keeps its hour.
+TEST(SkySunReadout, CaseR6ASunDirectlyBelowGivesNoLight)
+{
+    EXPECT_EQ(CardAt(SkyAt(0.0f, 0.0f), FlatWorld(), OnFlatGround(), 0.0f).NowLine,
+              "Now, at 00:00, the sun is directly below you (90.0\xC2\xB0 below the horizon) and gives no light.");
+    EXPECT_EQ(CardAt(SkyAt(0.0f, 0.0f), PlanetP2(), PlanetsTop(), 0.0f).NowLine,
+              "Now, at 00:00, the sun is directly below you (73.9\xC2\xB0 below the horizon) and gives no light.");
+}
+
+// Row R7: the sun just under the horizon at the place the sky keeps its hour, its light carried on
+// through twilight.
+TEST(SkySunReadout, CaseR7ASetSunGivesItsTwilight)
+{
+    const CardNow card = CardAt(UnderTheCurve(SkyAt(0.0f, kTwilightHours)), FlatWorld(), OnFlatGround(), 0.0f);
+    ASSERT_GE(card.Now.SunLux, 0.5f);
+    EXPECT_EQ(card.NowLine, "Now, at 18:04, the sun is 1.0\xC2\xB0 below the horizon; through twilight its light gives " +
+                                FormatLux(card.Now.SunLux) + " on a surface facing it.");
+}
+
+// Row R8: the sun under the horizon and the light giving nothing of it, anywhere.
+TEST(SkySunReadout, CaseR8ASunUnderTwilightGivesNothing)
+{
+    EXPECT_EQ(CardAt(SkyAt(0.0f, 21.0f), FlatWorld(), OnFlatGround(), 0.0f).NowLine,
+              "Now, at 21:00, the sun is 45.0\xC2\xB0 below the horizon: no direct sunlight reaches the ground.");
+    EXPECT_EQ(CardAt(SkyAt(0.0f, 22.0f), PlanetP2(), OnTheTerminator(), 0.0f).NowLine,
+              "Now, at 22:00, the sun is 13.9\xC2\xB0 below the horizon: no direct sunlight reaches the ground.");
+}
+
+// Row R9: the sun under the camera's horizon while the light shines at the planet's top. The line says
+// that no sunlight reaches the ground here, then where the sun stands at the top and what it gives
+// there: by day, through twilight, and for a still sun.
+TEST(SkySunReadout, CaseR9OnTheFarSideTheLineNamesWhereTheLightShines)
+{
+    const char* const kTop = "At the planet's top (+Y), where the hour is the sky's Time of Day, the sun is ";
+    const CardNow noon = CardAt(SkyAt(0.0f, 12.0f), PlanetP2(), FarSide(), 0.0f);
+    EXPECT_EQ(noon.NowLine, "Now, at noon, the sun is directly below you (73.9\xC2\xB0 below the horizon): no direct "
+                            "sunlight reaches the ground here. " +
+                                std::string(kTop) + "straight overhead and gives " + FormatLux(noon.Now.SunLux) +
+                                " on a surface facing it.");
+    EXPECT_EQ(noon.MoonLine, "") << "the light's night has not begun";
+
+    const CardNow afternoon = CardAt(SkyAt(0.0f, 15.0f), PlanetP2(), FarSide(), 0.0f);
+    EXPECT_EQ(afternoon.NowLine, "Now, at 15:00, the sun is 28.9\xC2\xB0 below the horizon: no direct sunlight reaches "
+                                 "the ground here. " +
+                                     std::string(kTop) + "45.0\xC2\xB0 above the horizon and gives " +
+                                     FormatLux(afternoon.Now.SunLux) + " on a surface facing it.");
+
+    const CardNow twilight = CardAt(UnderTheCurve(SkyAt(0.0f, kTwilightHours)), PlanetP2(), OnTheTerminator(), 0.0f);
+    ASSERT_GE(twilight.Now.SunLux, 0.5f);
+    EXPECT_EQ(twilight.NowLine, "Now, at 18:04, the sun is 72.9\xC2\xB0 below the horizon: no direct sunlight reaches "
+                                "the ground here. " +
+                                    std::string(kTop) + "1.0\xC2\xB0 below the horizon and through twilight its light "
+                                    "gives " + FormatLux(twilight.Now.SunLux) + " on a surface facing it.");
+
+    const CardNow still = CardAt(StillSkyAt(90.0f, 9.0f), PlanetP2(), FarSide(), 0.0f);
+    ASSERT_EQ(DayOf(StillSkyAt(90.0f, 9.0f)).Kind, SkySunDayKind::StandsStill);
+    EXPECT_EQ(still.NowLine, "Now the sun is directly below you (73.9\xC2\xB0 below the horizon): no direct sunlight "
+                             "reaches the ground here. " +
+                                 std::string(kTop) + "straight overhead and gives " + FormatLux(still.Now.SunLux) +
+                                 " on a surface facing it.");
+}
+
+// On a planet the Day and Noon lines and the "Over the day" graph give the day at the planet's top, and
+// open by naming it; the same at the top and on the far side. On a flat world they keep their words.
+TEST(SkySunReadout, OnAPlanetTheDayLinesNameThePlanetsTop)
+{
+    for (const Mathematics::Vector3& place : {PlanetsTop(), FarSide()})
+    {
+        const CardNow card = CardAt(SkyAt(0.0f, 15.0f), PlanetP2(), place, 0.0f);
+        EXPECT_EQ(card.DayLine, NoBreak("At the planet's top (+Y), sunrise 06:00 and sunset 18:00: 12~h of daylight."));
+        EXPECT_EQ(card.NoonLine, "At the planet's top (+Y), at noon the sun is straight overhead and gives " +
+                                     FormatLux(Components::SkySunPath::DrivenSunShareLux(SkyAt(0.0f, 15.0f), 90.0f,
+                                                                                         kClearSunLux, 12.0f)) +
+                                     " on a surface facing it.");
+    }
+    EXPECT_EQ(CardAt(StillSkyAt(-90.0f, 9.0f), PlanetP2(), FarSide(), 0.0f).DayLine,
+              "At the planet's top (+Y), the sun stands straight below all day.")
+        << "a line that names the top says no \"you\"";
+    EXPECT_EQ(CardAt(StillSkyAt(-90.0f, 9.0f), PlanetP2(), FarSide(), 0.0f).MoonLine,
+              "At the planet's top (+Y), the moon does not rise on this path either: there is no moonlight.")
+        << "the moon line speaks of the top's night, and says so";
+    EXPECT_EQ(CardAt(StillSkyAt(-90.0f, 9.0f), FlatWorld(), OnFlatGround(), 0.0f).DayLine,
+              "The sun stands directly below you all day.");
+    const CardNow flat = CardAt(SkyAt(0.0f, 15.0f), FlatWorld(), OnFlatGround(), 0.0f);
+    EXPECT_EQ(flat.DayLine, NoBreak("Sunrise 06:00 and sunset 18:00: 12~h of daylight."));
+    EXPECT_EQ(flat.NoonLine.rfind("At noon the sun is straight overhead and gives ", 0), 0u) << flat.NoonLine;
+
+    EXPECT_EQ(SkySunOverTheDayLabel(true), "Over the day at the planet's top (+Y)");
+    EXPECT_EQ(SkySunOverTheDayLabel(false), "Over the day");
+    EXPECT_FALSE(SkyIsOverAPlanet(nullptr));
+    Engine::Renderer::SkyRenderFeature sky;
+    Rendering::SkySettings settings{};
+    settings.planet = PlanetP2();
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    EXPECT_TRUE(SkyIsOverAPlanet(&sky));
+    settings.planet = FlatWorld();
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    EXPECT_FALSE(SkyIsOverAPlanet(&sky));
+}
+
+// At the path's site the noon side is the path's own word, as on main, even at a noon minute off the
+// exact hour: near the subsolar latitude the bearing there swings, but the line keeps "to the south".
+TEST(SkySunReadout, AtThePathsSiteTheNoonSideIsThePathsWord)
+{
+    const CardNow card = CardAt(SkyAt(0.1f, 12.0f + 0.4f / 60.0f), FlatWorld(), OnFlatGround(), 0.0f);
+    ASSERT_TRUE(SkySunNowIsNoon(card.Now));
+    EXPECT_NE(card.NowLine.find(", to the south: "), std::string::npos) << card.NowLine;
 }

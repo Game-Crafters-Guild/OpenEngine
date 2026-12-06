@@ -75,6 +75,17 @@ GE_Result RefuseDeadParent(const char* function)
                                             "that is alive");
 }
 
+GE_Result RefuseZeroWorldOrEntity(const char* function)
+{
+    return Report(GE_Result_InvalidArg, std::string(function) + ": the world or the entity is 0");
+}
+
+GE_Result RefuseDeadEntity(const char* function)
+{
+    return Report(GE_Result_InvalidArg,
+                  std::string(function) + ": the entity is not alive. Check it with IsEntityValid first");
+}
+
 GE_Result RefuseThread(const char* function, ThreadRule rule)
 {
     const std::string text =

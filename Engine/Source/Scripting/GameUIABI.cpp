@@ -1,5 +1,5 @@
-// GameUIABI.cpp — the DOCUMENT layer of the game-UI scripting ABI, and the only export in
-// the whole surface that knows what an entity is. Mapping an entity to a mounted UIDocument
+// GameUIABI.cpp — the DOCUMENT layer of the game-UI scripting ABI, and the only file in
+// the whole surface whose exports know what an entity is. Mapping an entity to a mounted UIDocument
 // subtree is precisely what the gameplay GameUIHost does, so that is where the entity id
 // belongs; everything a script then does to the element goes through the entity-blind
 // GE_UIElement_* layer (UIElementABI.cpp).
@@ -26,6 +26,7 @@
 #include "UI/UIElement.h"
 
 #include <atomic>
+#include <cmath>
 #include <string_view>
 
 namespace
@@ -82,7 +83,7 @@ extern "C"
 // document (lowest entity id wins, so the winner is stable); otherwise the search is scoped to
 // that UIDocument's subtree. GE_Result_NotFound while the subtree is still loading — a script
 // polls until it succeeds, then keeps the instance id.
-GE_API GE_Result GE_CDECL GE_GameUI_FindElement(uint64_t entityId, const char* id, uint64_t* outInstanceId)
+GE_API GE_Result GE_CDECL GE_GameUI_FindElement(GE_ECS_Entity entityId, const char* id, uint64_t* outInstanceId)
 {
     try
     {
@@ -100,6 +101,32 @@ GE_API GE_Result GE_CDECL GE_GameUI_FindElement(uint64_t entityId, const char* i
             el = GameEngine::GameUI::FindElementById(key);
         else if (GameEngine::UIElement* root = GameEngine::GameUI::FindDocumentRoot(entityId))
             el = root->FindById(key);
+        if (!el)
+        {
+            ReportUnresolvableHostOnce();
+            return GE_Result_NotFound;
+        }
+        *outInstanceId = el->GetInstanceId();
+        return GE_Result_Ok;
+    }
+    catch (...)
+    {
+        return GE_Result_Fail;
+    }
+}
+
+// The element that takes the pointer at (x, y), in the game UI's UI pixels. A point over
+// nothing that takes the pointer is an ordinary miss.
+GE_API GE_Result GE_CDECL GE_GameUI_FindPointerTargetAt(float x, float y, uint64_t* outInstanceId)
+{
+    try
+    {
+        if (!outInstanceId)
+            return GE_Result_InvalidArg;
+        *outInstanceId = 0;
+        if (!std::isfinite(x) || !std::isfinite(y))
+            return GE_Result_InvalidArg;
+        GameEngine::UIElement* el = GameEngine::GameUI::FindPointerTargetAt(GameEngine::Mathematics::Vector2(x, y));
         if (!el)
         {
             ReportUnresolvableHostOnce();

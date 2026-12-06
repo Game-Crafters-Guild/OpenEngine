@@ -57,7 +57,7 @@ namespace GameEngine.ManagedInteropTests
             Assert.That(Ecs.RegisterBlobComponent("CS.SchemaProbe", 8), Is.EqualTo(id));
 
             // The component still behaves as a normal blob for byte access.
-            uint e = world.CreateEmptyEntity("EcsAbi.SchemaProbeEntity");
+            Entity e = world.CreateEmptyEntity("EcsAbi.SchemaProbeEntity");
             var payload = new byte[] { 0, 0, 0x40, 0x40, 0, 0, 0x20, 0x41 }; // {3.0f, 10.0f}
             world.SetComponentBytes(e, id, payload);
             Assert.That(world.GetComponentBytes(e, id), Is.EqualTo(payload));
@@ -84,7 +84,7 @@ namespace GameEngine.ManagedInteropTests
                 return;
             }
 
-            uint e = world.CreateEmptyEntity("EcsAbi.SchemaMigrateEntity");
+            Entity e = world.CreateEmptyEntity("EcsAbi.SchemaMigrateEntity");
             var v1 = new byte[8];
             BitConverter.GetBytes(1.5f).CopyTo(v1, 0); // A = 1.5
             BitConverter.GetBytes(2.5f).CopyTo(v1, 4); // B = 2.5

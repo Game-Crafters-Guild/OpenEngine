@@ -85,7 +85,9 @@ color properties, including the slider track's `--slider-track-fill`, `--slider-
 children at paint time, without changing layout; see [Transforms](./transform.mdx).
 
 Selectors supported include tag, `.class`, `#id`, `[attr=value]`, and pseudo-classes
-like `:hover`, `:active`, `:focus`, `:focus-visible`, and `:checked`.
+like `:hover`, `:active`, `:focus`, `:focus-visible`, `:checked`, `:disabled`, and `:enabled`.
+An element that is disabled, or inside a disabled element, matches `:disabled` and takes no
+press, key, or focus. Hover and the mouse wheel still reach it.
 
 `:focus-visible` matches keyboard focus only: focus that Tab moved, or that your code moved
 (`UIManager::FocusElement`, `SetFocusById`) while a key event was being dispatched, such as a
@@ -154,6 +156,27 @@ have a width. Every dot and dash uses the width of the widest side.
 ```css title="An ember bar on the left of a focused menu entry"
 .menu-entry { border-width: 0 0 0 3px; border-color: rgba(224, 138, 42, 0); }
 .menu-entry:focus { border-left-color: #e08a2a; }
+```
+
+### Text that is too long for one line
+
+`text-overflow` sets how a line of text that is wider than its element ends. It applies
+to text on one line (`white-space: nowrap`) in an element that does not show its
+overflow (`overflow: hidden`).
+
+| Value | The line |
+|---|---|
+| `clip` | Is cut at the edge of the element. This is the default. |
+| `ellipsis` | Keeps its start and ends in "…". |
+| `ellipsis-middle` | Keeps its start and its end, with "…" between them. The end gets the larger share. Use it for a path or a file name, where the end tells one item from the next. This value is not in CSS. |
+
+The cut is made from the width of the text in its font, so it follows the font size and the
+width of the element. A cut line shows its full text as its tooltip
+([Tooltips](./tooltips.mdx)). In selectable text, a click or a drag on a cut line selects the
+characters where they are drawn, and a selection through the "…" takes the hidden characters too.
+
+```css title="A save path that keeps its file name"
+.save-slot-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis-middle; }
 ```
 
 ## Declaring layout in C++
@@ -326,8 +349,8 @@ Every element raises three events for the mouse buttons. They arrive for every b
 | Event | When it fires |
 |---|---|
 | `PointerPressed` | A button goes down. |
-| `PointerReleased` | The button that began the press comes up over the element. |
-| `PointerCancelled` | The press ends without a release: the pointer left the game's surface, for example the editor's Game View, while the button was held. No release follows. |
+| `PointerReleased` | The button that began the press comes up over the element, or anywhere while the element holds the pointer (`CapturePointer`). |
+| `PointerCancelled` | The press ends without a release, and no release follows. This occurs when Escape cancels a slider drag or the value drag of a number field, when another button goes down during the value drag of a number field, when the control that holds the press is disabled before the release, and when the game's surface stops receiving the pointer while the button is held (for example the editor's Game View is closed or hidden). A pointer that only leaves the surface does not end the press: see `CapturePointer`. |
 
 Each event passes a `Ui.PointerButtonArgs`:
 
@@ -353,6 +376,47 @@ if (Ui.FindElement("InventoryGrid") is Ui.Element grid)
     grid.PointerCancelled += _ => armed = false;
 }
 ```
+
+### A slider drag that ends without a release
+
+A slider sends `ValueChanging` while the user drags it, and `ValueChanged` once when the user releases the button. The slider holds the pointer during the drag: when the pointer leaves the editor's Game View or the Player's window, the drag goes on, the slider follows the pointer and stops at the end of its track, and the release outside commits the value. Three events end a drag before the release:
+
+| Event during the drag | Value of the slider after it | Value event |
+|---|---|---|
+| The user presses Escape. | The value from before the press. | `ValueChanged` with that value. |
+| The slider is disabled, then the button comes up. | The value from before the press. | `ValueChanged` with that value. |
+| The game's surface stops receiving the pointer (the editor's Game View is closed or hidden). | The value that the drag reached. | `ValueChanged` with that value, as for a release. |
+
+When the range or the step of the slider changes during the drag, the value from before the press is kept inside the current range and on the current step. In each case `PointerCancelled` fires and no release follows. A drag that did not change the value sends no `ValueChanged`. The slider takes the Escape key press, so the game does not receive it.
+
+A listener that previews on `ValueChanging` and saves on `ValueChanged` thus ends on the value that the slider shows. In C++, `Slider::SetOnCancel` runs in place of the value-changed callback after Escape and after a disable. The slider holds its value from before the press when the callback runs.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Preview while dragging, save once, and remove the preview after a cancel"
+#include "UI/Controls/Slider.h"
+
+volume->SetOnValueChanging([](const float& value) { PreviewVolume(value); });
+volume->SetOnValueChanged([](const float& value) { SaveVolume(value); });
+volume->SetOnCancel([volume] { PreviewVolume(volume->GetValue()); });
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Preview while dragging and save once"
+using GameEngine.Scripting;
+
+if (Ui.FindElement("Volume") is Ui.Slider volume)
+{
+    volume.ValueChanging += args => PreviewVolume(args.Value);
+    volume.ValueChanged += args => SaveVolume(args.Value);
+}
+```
+
+::::
+:::::
 
 ## Finding an element and setting its text
 
@@ -382,7 +446,7 @@ if (Ui.FindElement("Score") is Ui.Label score)
 ::::
 :::::
 
-`GameUI::FindElementById` searches every mounted UI document. The root element of a document's layout is the document's container: its classes and its id apply to the container, so a lookup of the root's id finds the container. In C++ an element id is a `StringId`: write an id you know in code as a `"Score"_sid` literal, which is hashed at compile time, and hash an id built at runtime with `HashStringId(name)`. When two documents use the same id, the document owned by the lowest entity id wins, so the result is stable. To look in one document only, call `FindById` on its root, `GameUI::FindDocumentRoot(entity)`. The optional second argument of `FindElementById` receives the entity whose document matched.
+`GameUI::FindElementById` searches every mounted UI document. The root element of a document's layout is the document's container: its classes and its id apply to the container, so a lookup of the root's id finds the container. In C++ an element id is a `StringId`: write an id you know in code as a `"Score"_sid` literal, which is hashed at compile time, and hash an id built at runtime with `HashStringId(name)`. When two documents use the same id, the document owned by the entity with the lowest handle wins, so the result is stable. Handles compare by version first and then by index, so the entity `7:1` comes before `3:2`. To look in one document only, call `FindById` on its root, `GameUI::FindDocumentRoot(handle.Bits())`, where `handle` is the `ECS::EntityHandle` of the document's entity. The optional second argument of `FindElementById` receives the `Bits()` value of the entity whose document matched: `ECS::EntityHandle::FromBits` gives the entity back.
 
 `Ui.FindElement` searches every mounted UI document, or only one when you pass its entity, and returns a wrapper typed from the element's tag, such as `Ui.Button`, `Ui.Label`, [`Ui.ProgressBar`](ui-control-defaults.mdx#the-progress-bar) (its `Value`, `Max` and `Indeterminate`), or [`Ui.MarkdownText`](ui-control-defaults.mdx#markdown-text). Tags without a dedicated wrapper return `Ui.Element`. Elements also take classes from a script (`AddClass`), which is how a HUD shows, hides, and expresses state through its stylesheet.
 
@@ -396,7 +460,7 @@ Each call returns `false` when the element no longer exists. The calls that set 
 | `SetZIndex(int zIndex)` | Orders the element among its siblings: a higher value is drawn in front and is the one the pointer finds. It does not lift the element above its parent's siblings. |
 | `SetOffset(Vector2 offset)` | Sets the element's CSS `left` and `top` in UI pixels. An element with `position: absolute` is placed from the inside of its parent's border; any other element moves by the offset from where layout places it. The value stays through a .uxml reload. |
 | `TryGetRect(out Rect rect)` | Reports the element's box from the last layout, in window space and UI pixels. A parent that clips does not shrink it, and for a transformed element it is the bounds of the transformed box. `Rect` has `Position`, `Size` (both `Vector2`), `Right`, `Bottom` and `Contains(Vector2)`, which counts the edges as inside. |
-| `CapturePointer()` | The element holds the pointer: every move, release and cancel goes to it, wherever the pointer is, until `ReleasePointer` or the button's release, whichever comes first. A drag keeps going when a fast pointer leaves a small element. |
+| `CapturePointer()` | The element holds the pointer: every move, release and cancel goes to it, wherever the pointer is, until `ReleasePointer` or the button's release, whichever comes first. A drag keeps going when a fast pointer leaves a small element, and when it leaves the editor's Game View or the Player's window. Outside the surface the position runs past its edges, and can be negative. No other element takes the hover during the capture. |
 | `ReleasePointer()` | Ends the element's own capture. From an element that does not hold the pointer it does nothing and returns `false`, so it never ends another element's drag. |
 
 ```csharp title="Bring a window to the front when it is clicked"
@@ -437,9 +501,51 @@ if (button.TryGetRect(out Rect rect))
     m_TooltipPosition = new Vector2(rect.X, rect.Bottom + 4f);
 ```
 
+## Finding the element at a point
+
+`GameUI::FindPointerTargetAt` in C++ and `Ui.FindPointerTargetAt` in C# return the element of the game UI that takes the pointer at a point, or null. It is the element that a click at that point would reach: the topmost element there whose `pointer-events` is not `none`. Use it for a point that is not the mouse, such as a gamepad cursor or the point where a ray meets a UI surface in the world. For the mouse, the pointer events above already tell an element that the pointer is on it.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Find the button under a gamepad cursor"
+#include "Engine/GameUI/GameplayUI.h"
+#include "UI/Controls/Button.h"
+
+using namespace GameEngine;
+
+// m_CursorPosition is the gamepad cursor, in UI pixels.
+if (auto* button = dynamic_cast<Button*>(GameUI::FindPointerTargetAt(m_CursorPosition)))
+    Highlight(button);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Find the button under a gamepad cursor"
+using GameEngine.Scripting;
+
+// m_CursorPosition is the gamepad cursor, in UI pixels.
+if (Ui.FindPointerTargetAt(m_CursorPosition) is Ui.Button button)
+    Highlight(button);
+```
+
+::::
+:::::
+
+- The point is in UI pixels from the top-left corner of the game UI, the space of `TryGetRect`. `SetOffset` is in the parent's space, so for a cursor that you draw as an element, pass the center of its `TryGetRect`. `Input.GetMousePosition` is in the host's units, which are not UI pixels in general.
+- The answer comes from the last layout. An element that you add or move in this frame is found from the next frame.
+- An element with `pointer-events: none` is never the answer; the element under it is. Give a cursor that you draw as an element `pointer-events: none`, so that it does not find itself.
+- A point outside every UI document, over open screen, finds nothing. A point on a document's own box, where no element inside it takes the pointer, finds the root element of that document. For a document that fills the screen, give its root `pointer-events: none` and the elements that take input `pointer-events: auto`: children inherit `pointer-events`, and the open parts of the screen then find nothing.
+- While a popup, such as an open dropdown, is shown, a point outside it finds nothing.
+- The answer is the deepest element that takes the pointer. When a control's parts take the pointer, the answer can be a part of the control and not the control itself.
+- The call does not move the hover and sends no event.
+
+Call it on the main thread, like the other game UI calls.
+
 ## Creating new controls
 
-1. Subclass `UIElement` (optionally implement `ITextMeasurable`).
+1. Subclass `UIElement`. A text control also implements `ITextMeasurable` and calls `SetTextMeasurable(this)` in its constructor.
 2. Override `OnGeneratePrimitives` to emit custom SDF primitives.
 3. Override `OnPostLayout` if you need layout-dependent setup.
 4. Register the control and its attributes with `UIRegistration`.
@@ -449,6 +555,8 @@ Example:
 ```cpp title="A custom control"
 class Badge : public UIElement {
 public:
+    enum class Mode { Info, Warning };
+
     Badge() : UIElement("Badge") {}
     void SetText(const std::string& text) { m_Text = text; MarkDirty(VisualDirty); }
 
@@ -475,10 +583,12 @@ static auto s_reg_badge = Register<Badge>("Badge")
 For custom attribute types, specialize `Parser<T>`:
 
 ```cpp title="Parse a custom attribute type"
+namespace GameEngine::UIRegistration {
 template<>
 struct Parser<Badge::Mode> {
     static Badge::Mode Parse(std::string_view s) { /* ... */ }
 };
+}
 ```
 
 ## Modifying attributes and properties

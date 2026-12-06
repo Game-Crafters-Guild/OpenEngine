@@ -35,12 +35,12 @@ SweepShape SweepShapeForWall(const Components::SplineWall& recipe)
 }
 
 void StepWallTop(SweepStationStream& stream, const Components::SplineWall& recipe,
-                 const Mathematics::Matrix4x4& invPlacerWorld, bool closedLoop)
+                 const Mathematics::Matrix4x4& invPlacerFrame, bool closedLoop)
 {
     if (recipe.Grade != Components::SplineWallGrade::Stepped)
         return;
-    const Vector3 localUp = SplineLayout::NormalizedOrFallback(invPlacerWorld.TransformPoint(Vector3(0.0f, 1.0f, 0.0f)) -
-                                                     invPlacerWorld.TransformPoint(Vector3(0.0f, 0.0f, 0.0f)),
+    const Vector3 localUp = SplineLayout::NormalizedOrFallback(invPlacerFrame.TransformPoint(Vector3(0.0f, 1.0f, 0.0f)) -
+                                                     invPlacerFrame.TransformPoint(Vector3(0.0f, 0.0f, 0.0f)),
                                                  Vector3(0.0f, 1.0f, 0.0f));
     SG::StepTopsAtPoints(stream.Local, stream.PointDistances, localUp, closedLoop);
     stream.WorldDistance.resize(stream.Local.size());

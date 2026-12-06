@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -25,8 +26,14 @@ public:
     virtual void OnActivated() { }
     virtual void OnDeactivated() { }
 
+    // Once per editor frame while the tool is its view's active tool, before the world updates, with the
+    // frame's time. A tool whose effect grows with the time the pointer is held (a brush) does that work here.
+    virtual void OnFrame(std::chrono::steady_clock::time_point /*now*/) { }
+
     virtual void OnPointerEvent(const ScenePointerEvent& event) = 0;
-    virtual void OnKeyEvent(const SceneKeyEvent& event) = 0;
+    // The view offers a key to its active tool before its own camera keys. True: the tool used the
+    // key, and the view does nothing more with it.
+    virtual bool OnKeyEvent(const SceneKeyEvent& event) = 0;
     // The Delete key while the tool is active, before the view deletes the selected
     // entity: true when the tool took the key (it holds a selection of its own).
     virtual bool DeleteSelection() { return false; }
@@ -144,7 +151,7 @@ public:
 	                        if (!gizmo)
 	                            continue;
 	
-	                        GizmoHitResult hitResult = gizmo->HitTest(event.ray);
+	                        GizmoHitResult hitResult = gizmo->HitTest(event);
 	                        if (!hitResult.hit)
 	                            continue;
 	
@@ -208,12 +215,10 @@ public:
 	        m_ActiveTool->OnPointerEvent(event);
 	    }
 
-    void HandleKeyEvent(const SceneKeyEvent& event)
+    // True when the active tool used the key.
+    bool HandleKeyEvent(const SceneKeyEvent& event)
     {
-        if (m_ActiveTool)
-        {
-            m_ActiveTool->OnKeyEvent(event);
-        }
+        return m_ActiveTool && m_ActiveTool->OnKeyEvent(event);
     }
 
 	    void GatherGizmos(GizmoCollector& collector)

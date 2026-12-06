@@ -1,9 +1,24 @@
 #include "ECS/UnresolvedComponentStore.h"
 
 #include "ECS/Entity.h"
+#include "Types/StringUtils.h"
 
 namespace GameEngine::ECS
 {
+
+PreservedField* UnresolvedComponentStore::FindAwaitedField(EntityHandle entity, ComponentTypeId typeId,
+                                                           std::string_view authoredField)
+{
+    auto it = m_FieldsByEntity.find(entity);
+    if (it == m_FieldsByEntity.end())
+        return nullptr;
+    for (PreservedField& field : it->second)
+    {
+        if (field.AwaitsField && field.TypeId == typeId && EqualsIgnoreCase(field.Field, authoredField))
+            return &field;
+    }
+    return nullptr;
+}
 
 bool CapturePreservedFieldBytes(const World& world, EntityHandle entity, const PreservedField& field,
                                 std::vector<std::uint8_t>& out)

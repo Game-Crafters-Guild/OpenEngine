@@ -82,7 +82,7 @@ protected:
         UILayoutAccess::SetLastLayoutRect(*Viewport, 100, 50, 400, 200);
         GameViewPanelTestAccess::BindViewport(*Panel);
         // The editor's wiring (GameViewController): moves and button edges reach the host's
-        // event entries, and leaving the view cancels without waiting for a release.
+        // event entries, and a view that stops delivering cancels without waiting for a release.
         Panel->SetPointerCallbacks(
             [this](bool over, float x, float y, int mods) {
                 if (!over)
@@ -115,12 +115,12 @@ protected:
         Editor.OnMouseMove(x, y);
         Editor.OnMouseButton(0, false);
     }
-    void Send(EventId id)
+    void Send(EventId id, float x = 225, float y = 120)
     {
         UIEvent event;
         event.Id = id;
-        event.X = 225;
-        event.Y = 120;
+        event.X = x;
+        event.Y = y;
         event.Button = 0;
         event.Target = Viewport;
         event.CurrentTarget = Viewport;
@@ -156,7 +156,7 @@ TEST_F(GameViewPointerDeliveryTests, RepeatedClicksPreserveEveryEdgeWhileRenderi
 TEST_F(GameViewPointerDeliveryTests, ReleaseModifiersReachTheHudBeforeTheNextFrame)
 {
     std::vector<int> activations;
-    Target->SetOnClick([&](UIEvent& event) { activations.push_back(event.Mods); });
+    Target->SetOnClick([&activations](UIEvent& event) { activations.push_back(event.Mods); });
     Editor.ReconcileModifierKeys(Input::kModControl);
     Press();
     Editor.ReconcileModifierKeys(Input::kModShift);
@@ -170,8 +170,8 @@ TEST_F(GameViewPointerDeliveryTests, ReleaseModifiersReachTheHudBeforeTheNextFra
 TEST_F(GameViewPointerDeliveryTests, DeferredBridgeKeepsTheSnapshotWhenAnOuterHandlerChangesModifiers)
 {
     int modifiers = -1;
-    Target->SetOnClick([&](UIEvent& event) { modifiers = event.Mods; });
-    Panel->RegisterEventHandler(kEventMouseUp, [&](UIEvent&) { Editor.ReconcileModifierKeys(0); });
+    Target->SetOnClick([&modifiers](UIEvent& event) { modifiers = event.Mods; });
+    Panel->RegisterEventHandler(kEventMouseUp, [this](UIEvent&) { Editor.ReconcileModifierKeys(0); });
     Press();
     Editor.ReconcileModifierKeys(Input::kModShift | Input::kModControl);
     Release();
@@ -419,14 +419,18 @@ TEST_F(GameViewPointerDeliveryTests, ReconcileReresolvesTheViewportAndLayoutPass
 TEST_F(GameViewPointerDeliveryTests, ReconcileKeepingTheViewportDoesNotWireItTwice)
 {
     int forwards = 0;
-    Panel->SetPointerCallbacks([&](bool, float, float, int) { ++forwards; }, {});
+    Panel->SetPointerCallbacks([&forwards](bool, float, float, int) { ++forwards; }, {});
     Editor.GetDispatcher()->Drain();
 
     AnnounceReconcile();
-    ASSERT_EQ(Panel->GetViewportElement(), Viewport) << "the reconcile kept the viewport, so it must stay resolved";
-    forwards = 0;
-    Send(kEventMouseMove);
-    EXPECT_EQ(forwards, 1) << "the preserved viewport was wired again and forwards each event twice";
+    EXPECT_EQ(Panel->GetViewportElement(), Viewport) << "the reconcile kept the viewport, so it must stay resolved";
+    if (Panel->GetViewportElement() == Viewport)
+    {
+        forwards = 0;
+        Send(kEventMouseMove);
+        EXPECT_EQ(forwards, 1) << "the preserved viewport was wired again and forwards each event twice";
+    }
+    Panel->ClearPointerCallback();
 }
 
 TEST_F(GameViewPointerDeliveryTests, RebindingSinkCancelsOldHostAndDoesNotReplayQueuedPress)
@@ -434,7 +438,7 @@ TEST_F(GameViewPointerDeliveryTests, RebindingSinkCancelsOldHostAndDoesNotReplay
     Press();
     ASSERT_TRUE(Target->HasClass("pressed")) << "nothing reached the old host, so the rebind proves nothing";
     int newHostEdges = 0;
-    Panel->SetPointerCallbacks([](bool, float, float, int) {}, [&](int, bool, int) { ++newHostEdges; });
+    Panel->SetPointerCallbacks([](bool, float, float, int) {}, [&newHostEdges](int, bool, int) { ++newHostEdges; });
     Editor.GetDispatcher()->Drain();
     EXPECT_FALSE(Target->HasClass("pressed"));
     EXPECT_EQ(Clicks, 0);
@@ -481,5 +485,72 @@ TEST_F(GameViewPointerDeliveryTests, RightPressDraggedOutOfTheViewDoesNotEatTheN
     Press();
     Release();
     EXPECT_EQ(Clicks, 1) << "the right press left the game UI's pressed latch down";
+}
+
+// The view holds the editor pointer for its press: a HUD press dragged out of the
+// view and back is still the HUD button's, and its release is a click.
+TEST_F(GameViewPointerDeliveryTests, AHudPressDraggedOutOfTheViewAndBackIsAClick)
+{
+    Press();
+    ASSERT_TRUE(Target->HasClass("pressed")) << "nothing was delivered, so the drag below proves nothing";
+    Send(kEventMouseMove, 50, 20);
+    Send(kEventMouseMove, 225, 120);
+    Release();
+    EXPECT_EQ(Clicks, 1) << "leaving the view ended the HUD press";
+}
+
+// A release outside the view still reaches the HUD, so the press ends there with
+// no click, and the next click works.
+TEST_F(GameViewPointerDeliveryTests, AReleaseOutsideTheViewEndsTheHudPressWithoutAClick)
+{
+    Press();
+    Release(50, 20);
+    EXPECT_EQ(Edges, (std::vector<bool>{true, false})) << "the release outside the view never reached the HUD";
+    EXPECT_EQ(Clicks, 0);
+    EXPECT_FALSE(Target->HasClass("pressed"));
+    Press();
+    Release();
+    EXPECT_EQ(Clicks, 1);
+}
+
+// The view's press takes the keyboard focus from a focused editor field and gives it to the
+// viewport, so the view holds the keyboard and the keys during play reach the game first.
+TEST_F(GameViewPointerDeliveryTests, PressingTheViewGivesItTheKeyboardFromAnEditorField)
+{
+    auto field = std::make_unique<UIElement>();
+    field->SetId("field");
+    field->SetFocusable(true);
+    UILayoutAccess::SetLastLayoutRect(*field, 0, 300, 100, 40);
+    Panel->AddChild(std::move(field));
+    Editor.SetFocusById("field");
+    ASSERT_EQ(Editor.GetFocusedElementId(), "field");
+    ASSERT_FALSE(Panel->HoldsKeyboard());
+    Press();
+    EXPECT_TRUE(Panel->HoldsKeyboard()) << "the view's own press must not keep the keyboard from it";
+    Release();
+    EXPECT_EQ(Editor.GetFocusedElementId(), EditorPanelIds::GameViewViewport)
+        << "the field kept the focus after a click in the view";
+    EXPECT_TRUE(Panel->HoldsKeyboard());
+}
+
+// An editor element that holds the pointer keeps the keyboard from the view while it holds it,
+// though the viewport keeps the focus: a drag in the editor keeps its Escape.
+TEST_F(GameViewPointerDeliveryTests, TheViewDoesNotHoldTheKeyboardWhileAnEditorElementHoldsThePointer)
+{
+    auto handle = std::make_unique<UIElement>();
+    UIElement* handlePtr = handle.get();
+    handle->SetId("slider-handle");
+    handle->RegisterEventHandler(kEventMouseDown, [handlePtr](UIEvent& press) { press.Capture(handlePtr); });
+    UILayoutAccess::SetLastLayoutRect(*handle, 0, 300, 100, 40);
+    Panel->AddChild(std::move(handle));
+    Editor.SetFocusById(EditorPanelIds::GameViewViewport);
+    ASSERT_TRUE(Panel->HoldsKeyboard());
+
+    Press(20, 320);
+    ASSERT_TRUE(Editor.IsMouseCaptured());
+    ASSERT_EQ(Editor.GetFocusedElementId(), EditorPanelIds::GameViewViewport);
+    EXPECT_FALSE(Panel->HoldsKeyboard());
+    Release(20, 320);
+    EXPECT_TRUE(Panel->HoldsKeyboard());
 }
 }

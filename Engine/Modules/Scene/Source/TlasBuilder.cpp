@@ -48,8 +48,8 @@ uint32 BuildRecursive(SectorState& sector,
     for (uint32 i = 0; i < count; ++i)
     {
         const auto& leaf = sector.Leaves[leafIndices[first + i]];
-        bounds.Expand(leaf.WorldBounds);
-        cbounds.Expand(BoundsCenter(leaf.WorldBounds));
+        bounds.Expand(leaf.Bounds);
+        cbounds.Expand(BoundsCenter(leaf.Bounds));
     }
     sector.Nodes[nodeIdx].Bounds = bounds;
 
@@ -80,12 +80,12 @@ uint32 BuildRecursive(SectorState& sector,
         for (uint32 i = 0; i < count; ++i)
         {
             const auto& leaf = sector.Leaves[leafIndices[first + i]];
-            const Vector3 c = BoundsCenter(leaf.WorldBounds);
+            const Vector3 c = BoundsCenter(leaf.Bounds);
             int b = static_cast<int>((AxisOf(c, axis) - axisMin) * invExtent);
             if (b < 0) b = 0;
             if (b >= static_cast<int>(kSahBins)) b = kSahBins - 1;
             bins[b].Count++;
-            bins[b].Bounds.Expand(leaf.WorldBounds);
+            bins[b].Bounds.Expand(leaf.Bounds);
         }
 
         uint32  leftCount[kSahBins]  = {};
@@ -149,7 +149,7 @@ uint32 BuildRecursive(SectorState& sector,
     const int     axis      = bestAxis;
 
     auto leftOfSplit = [&](uint32 leafIdx) {
-        const Vector3 c = BoundsCenter(sector.Leaves[leafIdx].WorldBounds);
+        const Vector3 c = BoundsCenter(sector.Leaves[leafIdx].Bounds);
         int b = static_cast<int>((AxisOf(c, axis) - axisMin) * invExtent);
         if (b < 0) b = 0;
         if (b >= static_cast<int>(kSahBins)) b = kSahBins - 1;
@@ -224,9 +224,66 @@ void BuildFromLeaves(SectorState& sector)
         tl_Reordered.push_back(std::move(sector.Leaves[tl_LeafIndices[i]]));
     }
     sector.Leaves.swap(tl_Reordered);
-    // EntityToLeaf maps EntityId -> old leaf index; remap to new.
+    // EntityToLeaf maps an entity handle -> old leaf index; remap to new.
     for (auto& kv : sector.EntityToLeaf)
         kv.second = tl_OldToNew[kv.second];
+}
+
+namespace
+{
+
+// Writes node `nodeIndex` over top.Sectors[begin, end): a leaf for one sector, else an inner node
+// split at the median of its longest axis. The depth is at most ceil(log2(sector count)).
+void BuildTopLevelNode(TopLevel& top, uint32 nodeIndex, uint32 begin, uint32 end)
+{
+    Vector3Int low = top.Sectors[begin].Key;
+    Vector3Int high = low;
+    for (uint32 index = begin + 1u; index < end; ++index)
+    {
+        const Vector3Int& key = top.Sectors[index].Key;
+        low = Vector3Int{std::min(low.x, key.x), std::min(low.y, key.y), std::min(low.z, key.z)};
+        high = Vector3Int{std::max(high.x, key.x), std::max(high.y, key.y), std::max(high.z, key.z)};
+    }
+    if (end - begin == 1u)
+    {
+        top.Nodes[nodeIndex] = TopLevelNode{low, high, 0u, begin};
+        return;
+    }
+
+    const int64 extentX = static_cast<int64>(high.x) - low.x;
+    const int64 extentY = static_cast<int64>(high.y) - low.y;
+    const int64 extentZ = static_cast<int64>(high.z) - low.z;
+    const std::size_t axis = extentX >= extentY && extentX >= extentZ ? 0u : (extentY >= extentZ ? 1u : 2u);
+    const uint32 middle = begin + (end - begin) / 2u;
+    std::nth_element(top.Sectors.begin() + begin, top.Sectors.begin() + middle, top.Sectors.begin() + end,
+                     [axis](const OccupiedSector& a, const OccupiedSector& b) { return a.Key[axis] < b.Key[axis]; });
+
+    const uint32 firstChild = static_cast<uint32>(top.Nodes.size());
+    top.Nodes.resize(top.Nodes.size() + 2u);
+    top.Nodes[nodeIndex] = TopLevelNode{low, high, firstChild, 0u};
+    BuildTopLevelNode(top, firstChild, begin, middle);
+    BuildTopLevelNode(top, firstChild + 1u, middle, end);
+}
+
+}  // anon namespace
+
+void BuildTopLevel(SceneTlasImpl& impl)
+{
+    TopLevel& top = impl.Top;
+    top.Nodes.clear();
+    top.Sectors.clear();
+    if (!impl.PrimarySector.Leaves.empty())
+        top.Sectors.push_back({Vector3Int{}, &impl.PrimarySector});
+    for (const auto& [key, state] : impl.Sectors)
+    {
+        if (!state->Leaves.empty())
+            top.Sectors.push_back({key, state.get()});
+    }
+    if (top.Sectors.empty())
+        return;
+    top.Nodes.reserve(2u * top.Sectors.size() - 1u);
+    top.Nodes.resize(1u);
+    BuildTopLevelNode(top, 0u, 0u, static_cast<uint32>(top.Sectors.size()));
 }
 
 }  // namespace GameEngine::Scene::Internal

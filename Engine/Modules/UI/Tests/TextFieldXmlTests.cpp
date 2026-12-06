@@ -1,10 +1,15 @@
 #include <gtest/gtest.h>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
+#include "Types/ParseNumber.h"
 #include "UI/Parsers/XMLParser.h"
 #include "UI/UIElement.h"
 #include "UI/Registration/ElementRegistration.h"
+#include "UI/Controls/FloatField.h"
 #include "UI/Controls/TextField.h"
 
 using namespace GameEngine;
@@ -15,6 +20,22 @@ namespace {
 UIElement* FindById(UIElement* root, StringId id)
 {
     return root ? root->FindById(id) : nullptr;
+}
+
+// The number at the end of the id of a float field's text input ("float-input-<N>").
+std::optional<int64_t> InputIdNumber(const UIElement& field)
+{
+    constexpr std::string_view kPrefix = "float-input-";
+    for (const auto& child : field.GetChildren())
+    {
+        if (!dynamic_cast<const TextInput*>(child.get()))
+            continue;
+        const std::string& id = child->GetId();
+        if (!id.starts_with(kPrefix))
+            return std::nullopt;
+        return ParseInt(std::string_view(id).substr(kPrefix.size()));
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -115,3 +136,22 @@ TEST(TextFieldXmlTests, LowercaseTextfieldTagAlsoWorks)
     EXPECT_EQ(tf->GetValue(), "x");
 }
 
+// A field from a layout and a field that the program builds number their text inputs from one counter. The layout's
+// field is made in the engine library and the other in this program, so two counters would repeat a number.
+TEST(TextFieldXmlTests, ALayoutFieldAndAProgramFieldNeverShareAnInputId)
+{
+    UIRegistration::RegisterBuiltInControls();
+
+    FloatField builtBefore;
+    std::unique_ptr<UIElement> layoutField;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(R"(<FloatField id="fromLayout" />)", layoutField));
+    ASSERT_NE(dynamic_cast<FloatField*>(layoutField.get()), nullptr);
+    FloatField builtAfter;
+
+    const std::optional<int64_t> before = InputIdNumber(builtBefore);
+    const std::optional<int64_t> fromLayout = InputIdNumber(*layoutField);
+    const std::optional<int64_t> after = InputIdNumber(builtAfter);
+    ASSERT_TRUE(before && fromLayout && after);
+    EXPECT_LT(*before, *fromLayout);
+    EXPECT_LT(*fromLayout, *after);
+}

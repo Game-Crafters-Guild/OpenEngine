@@ -127,7 +127,7 @@ TEST(ScreenSpaceShadowPasses, PackagedPassesExecuteAndKeepViewsAndResizesSeparat
         auto constants = frame.AllocUpload<ShadowDataGPU>();
         ASSERT_TRUE(constants.Valid());
         *constants.Ptr = {};
-        for (int i = 0; i < 16; i += 5) constants.Ptr->shadowVP[0][i] = 1;
+        for (int i = 0; i < 16; i += 5) constants.Ptr->shadowVP[0].Data()[i] = 1;
         constants.Ptr->shadowSplits[0] = 100;
         constants.Ptr->shadowParams[2] = 1;
         ScreenSpaceShadowFilter filter{constants.Buffer, constants.Offset, sizeof(ShadowDataGPU), 64};
@@ -215,9 +215,9 @@ TEST(ScreenSpaceShadowPasses, PackagedMatchingChangesTheProducedContactFootprint
             ASSERT_TRUE(constants.Valid());
             *constants.Ptr = {};
             const float inverseW = (0.4f - camera.proj[2][2]) / camera.proj[3][2];
-            constants.Ptr->shadowVP[0][0] = w * camera.proj[0][0] * inverseW / (64 * 3);
-            constants.Ptr->shadowVP[0][5] = h * camera.proj[1][1] * inverseW / (64 * 3);
-            constants.Ptr->shadowVP[0][10] = constants.Ptr->shadowVP[0][15] = 1;
+            constants.Ptr->shadowVP[0].Data()[0] = w * camera.proj[0][0] * inverseW / (64 * 3);
+            constants.Ptr->shadowVP[0].Data()[5] = h * camera.proj[1][1] * inverseW / (64 * 3);
+            constants.Ptr->shadowVP[0].Data()[10] = constants.Ptr->shadowVP[0].Data()[15] = 1;
             constants.Ptr->shadowSplits[0] = 100;
             constants.Ptr->shadowParams[2] = 1;
             ScreenSpaceShadowFilter filter{constants.Buffer, constants.Offset, sizeof(ShadowDataGPU), 64};

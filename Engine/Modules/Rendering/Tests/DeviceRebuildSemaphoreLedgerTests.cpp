@@ -123,6 +123,7 @@ void RunTwoRebuildCyclesAndAssertLedgerParity(int windowCount)
     DeviceDesc desc{};
     desc.preferredAPI = GraphicsAPI::Vulkan;
     desc.enableDynamicRendering = true;
+    desc.allowFaultInjectionFromEnvironment = true;
     auto dev = DeviceFactory::CreateDevice(desc);
     if (!dev || !dev->Initialize(desc))
     {

@@ -9,6 +9,7 @@
 #include "Panels/CurvesGraphView.h"
 #include "Panels/TimeComposite/TimeCompositeModel.h"
 #include "Panels/LaneClipModel.h"
+#include "Types/Types.h"
 #include "UI/Controls/DockPanel.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/Interaction/Selection.h"
@@ -21,7 +22,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,7 +38,6 @@ namespace GameEngine
 {
 struct EditorContext;
 struct AssetLoadHandle;
-class TimelineAsset;
 class ClipSetAsset;
 class Button;
 class Dropdown;
@@ -317,13 +316,6 @@ private:
     UIElement* m_PropertiesPane = nullptr;
     UIElement* m_PropertiesHeader = nullptr;
     UIElement* m_PropertiesFilterRow = nullptr;
-    // Weak: the destructor and the search callbacks outlive a reconcile that can
-    // destroy the field. Every other element pointer below is raw and re-resolved by
-    // ResolveElementPointers on each bind pass.
-    WeakRef<TextField> m_PropertiesSearchField;
-    // The search row registered with EditorSearchBars. A registry key only, never
-    // dereferenced or compared: it may name a row a reconcile has destroyed.
-    UIElement* m_RegisteredSearchRow = nullptr;
     Button* m_FilterAnimatedButton = nullptr;
     Button* m_FilterHierarchyButton = nullptr;
     Button* m_FilterChannelsOnlyButton = nullptr;
@@ -434,13 +426,13 @@ private:
     TreeId m_SelectedTreeId = 0;
     std::vector<int> m_VisibleChannels;
     std::unordered_map<TreeId, std::pair<int, uint32>> m_ChannelBindings;
-    std::unordered_map<TreeId, std::vector<int>> m_TreeNodeChannels;
+    FastHashMap<TreeId, std::vector<int>> m_TreeNodeChannels;
     std::unordered_map<TreeId, uint32> m_ComponentLeafIndex; // X=0, Y=1, Z=2, W=3
-    std::unordered_set<TreeId> m_LockedTreeIds;
-    std::unordered_set<TreeId> m_PinnedTreeIds;
-    std::unordered_set<TreeId> m_BoneTreeIds;
-    std::unordered_map<TreeId, uint32> m_TreeColorTags; // 0xAARRGGBB; absent = no tag
-    std::unordered_map<UIElement*, TreeId> m_RowToTreeId;
+    FastHashSet<TreeId> m_LockedTreeIds;
+    FastHashSet<TreeId> m_PinnedTreeIds;
+    FastHashSet<TreeId> m_BoneTreeIds;
+    FastHashMap<TreeId, uint32> m_TreeColorTags; // 1 yellow, 2 red, 3 green, 4 blue; absent = no tag
+    FastHashMap<UIElement*, TreeId> m_RowToTreeId;
 
     // Owned "new" animation created via + button (unsaved, in-memory).
     std::shared_ptr<AnimationClip> m_NewClip;
@@ -451,7 +443,6 @@ private:
     // Timeline (.timeline) + ClipSet (.clipset) edited alongside the clip.
     // Each tracks its own dirty flag so a view-switch can prompt only when
     // the outgoing view's data has actually changed.
-    std::shared_ptr<TimelineAsset> m_CurrentTimelineAsset;
     std::filesystem::path          m_CurrentTimelinePath;
     bool                           m_TimelineDirty = false;
     std::shared_ptr<ClipSetAsset>  m_CurrentClipSetAsset;
@@ -491,6 +482,7 @@ private:
     SelectionSnapshot m_LastSelectionSnapshot;
     bool m_SuppressSelectionUndo = false;
     void PushSelectionUndo(const SelectionSnapshot& before, const SelectionSnapshot& after);
+    static void ApplySelectionStep(AnimationWindowPanel& panel, const SelectionSnapshot& snapshot);
     SelectionSnapshot CaptureSelectionSnapshot() const;
     void ApplySelectionSnapshot(const SelectionSnapshot& snapshot, bool syncTree);
     std::shared_ptr<AnimationClip> m_PendingCurveUndoClip;

@@ -303,6 +303,11 @@ void MetalQueryPool::EndFrame()
 {
 }
 
+bool MetalQueryPool::SupportsTimestamps(const CommandList* commandList) const
+{
+    return m_Valid && commandList != nullptr;
+}
+
 uint32_t MetalQueryPool::WriteTimestamp(CommandList* commandList, TimestampPoint point,
                                        const std::string& name)
 {
@@ -448,11 +453,6 @@ bool MetalQueryPool::GetPipelineStatsResult(uint32_t, PipelineStatistics& outSta
 {
     outStatistics = PipelineStatistics{};
     return false;
-}
-
-const IQueryPool::ProfilingStats& MetalQueryPool::GetProfilingStats() const
-{
-    return m_Stats;
 }
 
 double MetalQueryPool::GetTimestampPeriod() const

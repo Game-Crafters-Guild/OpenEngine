@@ -1,8 +1,11 @@
 #pragma once
 
 #include "Engine/Rendering/IRenderFeature.h"
+#include "CBTTerrain/HeightChangeCells.h"
+#include "CBTTerrain/HeightChangeSets.h"
 #include "Terrain/TerrainTypes.h"
 #include "TerrainECS/GrassWindVolumeRing.h"
+#include "TerrainECS/TerrainCorner.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainGpuBake.h"
 #include "TerrainECS/TerrainMaterialLibraryCache.h"
@@ -13,6 +16,7 @@
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/RenderGraph/RGTypes.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -37,25 +41,16 @@ class RenderServices;
 namespace GameEngine::TerrainECS
 {
 
-// Extract camera world position from an LH view matrix.
-// Camera position = -transpose(R) * t, where R = upper-left 3x3, t = column 3.
-inline Mathematics::Vector3 ExtractCameraPosition(const Rendering::CameraData& cam)
-{
-    const Mathematics::Matrix4x4& v = cam.view;
-    return Mathematics::Vector3(
-        -(v[0][0]*v[3][0] + v[0][1]*v[3][1] + v[0][2]*v[3][2]),
-        -(v[1][0]*v[3][0] + v[1][1]*v[3][1] + v[1][2]*v[3][2]),
-        -(v[2][0]*v[3][0] + v[2][1]*v[3][1] + v[2][2]*v[3][2]));
-}
+class GpuSplatBakePasses;
 
 // Cached terrain instance data extracted by TerrainExtractionSystem and consumed by
 // the CBT renderer (via GetActiveTerrains): world bounds, height scale, and the
 // heightmap/splatmap/normalmap bindless indices CBT + grass sample.
 struct TerrainInstanceInfo
 {
-    float32 WorldOriginX;
+    // The footprint corner (lattice sample (0, 0)): the exact corner and the 32-bit corner.
+    TerrainCorner Corner;
     float32 WorldOriginY;
-    float32 WorldOriginZ;
     // The lattice's extent: a tiled terrain's covers whole tiles, past its authored size.
     float32 SizeX;
     float32 SizeZ;
@@ -164,6 +159,7 @@ enum class TerrainCbtHeightTexture : uint8 { Heightmap, AtlasHeight, AtlasCoarse
 class TerrainRenderFeature : public Engine::Renderer::IRenderFeature
 {
 public:
+    TerrainRenderFeature();
     ~TerrainRenderFeature() override;
 
     bool Initialize(Rendering::IDevice* device);
@@ -364,13 +360,14 @@ public:
     // done only when its content changed (extraction gates on a version).
     void EnsureAtlasCoarseTexture(TerrainHandle handle, uint32 coarseDim);
     void UploadAtlasCoarse(TerrainHandle handle, const float32* data, uint32 coarseDim);
-    // Union a tile's TERRAIN-UV footprint into the shared height dirty rect so CBT bisectors
-    // sampling through that slot re-evaluate when the slot content re-uploads (the #505
-    // dirty-rect channel, mapped through the atlas indirection — the rect stays in terrain-UV
-    // space, which is where Classify tests bisector UVs; the slot indirection is transparent
-    // to it). Drained by the existing TakeUnifiedHeightDirtyRect path.
-    void AccumulateAtlasHeightDirtyUV(TerrainHandle handle, float32 minU, float32 minV,
-                                      float32 maxU, float32 maxV);
+    // Marks a tile's terrain-UV footprint in the TexelCells of the terrain's height changes when the atlas arm changes
+    // its slot, its residency row or the coarse field: the height the bisectors sample changed. The unified texture's
+    // readers do not run on the atlas arm. Safe from any thread: takes m_Mutex.
+    void MarkHeightChangeUV(TerrainHandle handle, float32 minU, float32 minV,
+                            float32 maxU, float32 maxV);
+    // Adds a terrain's changed height pages (TerrainPages::HeightChanges) to the page cells of its height changes.
+    // Safe from any thread: takes m_Mutex.
+    void AccumulateHeightChanges(TerrainHandle handle, const CBTTerrain::HeightChangeCells& cells);
 
     // ---- Phase E atlas splat + normal surface sources (quality-sweep slice 1) ----
     //
@@ -425,8 +422,9 @@ public:
     // A height texture the CBT renderer samples, once its zero-clear or first whole-texture copy
     // has been recorded; invalid until then. The CBT renderer binds these raw handles through its
     // own descriptor ring, which carries no render-graph edge from the upload pass, so a texture
-    // published in the frame its initializer is queued is sampled ahead of it, in its undefined
-    // layout. Every height texture published to the CBT renderer goes through this getter.
+    // published in the frame its initializer is queued is sampled ahead of it: undefined contents,
+    // and an undefined layout for the atlas textures (the heightmap is created in ShaderResource).
+    // Every height texture published to the CBT renderer goes through this getter.
     Rendering::TextureHandle GetInitializedCbtHeightTexture(TerrainHandle handle, TerrainCbtHeightTexture source) const;
     void ReleaseFieldResources(TerrainField field, TerrainHandle handle);
 
@@ -443,16 +441,12 @@ public:
     // normals / splat are sampled fresh per-pixel every frame (no per-bisector cache), so
     // their re-uploads reach the screen without a reclassify.
 
-    // Drain (and clear) the accumulated height dirty rect for `handle`. Returns true and
-    // fills the rect when one was accumulated since the last drain; returns false (leaving
-    // the rect outputs untouched) when quiescent. `version` — the monotonic upload counter
-    // (diagnostics / tests) — is ALWAYS written, even on a false return.
-    bool TakeUnifiedHeightDirtyRect(TerrainHandle handle, float32& minU, float32& minV,
-                                    float32& maxU, float32& maxV, uint64& version);
-    // Non-destructive read of the same accumulated rect (tests / future consumers). Same
-    // contract: rect written only on true; `version` always written.
-    bool PeekUnifiedHeightDirtyRect(TerrainHandle handle, float32& minU, float32& minV,
-                                    float32& maxU, float32& maxV, uint64& version) const;
+    // Moves the height changes marked for `handle` into `changes` and clears them; false, with `changes` untouched,
+    // when none was marked since the last take. Always writes `version`, the change counter. Safe from any thread:
+    // takes m_Mutex.
+    bool TakeHeightChanges(TerrainHandle handle, CBTTerrain::HeightChangeSets& changes, uint64& version);
+    // Non-destructive read of the same height changes (tests). Same contract as TakeHeightChanges.
+    bool PeekHeightChanges(TerrainHandle handle, CBTTerrain::HeightChangeSets& changes, uint64& version) const;
 
     // ---- Deferred texture uploads ----
 
@@ -609,6 +603,12 @@ public:
     // Whether a view whose effective layers are `viewLayers` draws the first active terrain, the one the
     // CBT renderer draws: false when no terrain is active or their layers share none.
     bool ViewDrawsActiveTerrain(Rendering::RenderLayerMask viewLayers) const;
+    // Whether a view of `purpose` draws the terrain: a Game, Scene or preview view. A capture view does not.
+    static bool PurposeDrawsTerrain(Rendering::ViewPurpose purpose)
+    {
+        return purpose == Rendering::ViewPurpose::Game || purpose == Rendering::ViewPurpose::EditorScene ||
+               purpose == Rendering::ViewPurpose::EditorPreview;
+    }
 
     // ---- Frame lifecycle ----
 
@@ -666,6 +666,9 @@ private:
     // storage view behind the frames-in-flight quarantine, then resets the entry, so a recycled
     // handle index starts with nothing of the retired set. Safe on an empty entry.
     void RetireTextureEntry(TextureEntry& entry);
+    // Releases the entry's storage view and image to the device without the feature's quarantine,
+    // for the destructor.
+    static void DestroyTextureEntry(Rendering::IDevice& device, const TextureEntry& entry);
     // Phase E: one square R32F atlas per terrain (bound directly by CBT compute, not bindless).
     std::vector<TextureEntry> m_AtlasHeights;
     // The per-terrain coarse height field (out-of-window fallback), one small square R32F each.
@@ -676,26 +679,24 @@ private:
     std::vector<TextureEntry> m_AtlasNormals;
     std::vector<TextureEntry> m_AtlasSplatCoarse;
     std::vector<TextureEntry> m_AtlasNormalCoarse;
+    // Every per-terrain texture set above that shares the terrain's lifetime. The fields are not
+    // in it: they retire per field (ReleaseFieldResourcesLocked).
+    static constexpr size_t kTerrainTextureSetCount = 9;
+    std::array<std::vector<TextureEntry>*, kTerrainTextureSetCount> TerrainTextureSets();
 
-    // Per-terrain accumulated unified-height dirty rect (see TakeUnifiedHeightDirtyRect),
-    // indexed by handle slot. Max <= Min == empty; Version is monotonic across uploads.
-    struct UnifiedDirtyRect
+    // Per-terrain accumulated height changes (see TakeHeightChanges), indexed by handle slot.
+    // Version is monotonic across marks.
+    struct HeightChangeAccumulator
     {
-        float32 MinU = 1.0f;
-        float32 MinV = 1.0f;
-        float32 MaxU = 0.0f;
-        float32 MaxV = 0.0f;
-        bool HasRect = false;
+        CBTTerrain::HeightChangeSets Changes;
         uint64 Version = 0;
     };
-    std::vector<UnifiedDirtyRect> m_UnifiedHeightDirty;
+    std::vector<HeightChangeAccumulator> m_HeightChanges;
 
-    // Union a patched texel sub-rect into the terrain's height dirty AABB (UV space) and
-    // bump its version. Caller holds m_Mutex. The rect is padded one texel each side to
-    // cover CBT's linear-clamp sample footprint (which reaches half a texel past the raw
-    // texel rect), so every bisector that samples a re-uploaded texel is flagged.
-    void AccumulateUnifiedHeightDirty(TerrainHandle handle, uint32 dstX, uint32 dstY,
-                                      uint32 srcW, uint32 srcH, uint32 texW, uint32 texH);
+    // Marks a patched texel rect in the texel cells of the terrain's height changes, padded one texel each side for
+    // the half texel that CBT's linear-clamp sample reaches past it, and bumps the version. Caller holds m_Mutex.
+    void MarkHeightChangeTexels(TerrainHandle handle, uint32 dstX, uint32 dstY,
+                                uint32 srcW, uint32 srcH, uint32 texW, uint32 texH);
 
     GrassWindVolumeRing m_GrassWindVolumes;
     // Per-frame terrain params SSBO (array of TerrainGPUParams, one per terrain).
@@ -827,7 +828,8 @@ private:
 
     // ---- GPU-initialization gate ----
     //
-    // A freshly created image holds no contents and sits in VK_IMAGE_LAYOUT_UNDEFINED. It
+    // A freshly created image holds no contents and, but for the heightmap (created in
+    // ShaderResource), sits in VK_IMAGE_LAYOUT_UNDEFINED. It
     // becomes samplable only when FlushPendingUploads records its zero-clear or its first
     // whole-texture copy, and that call has exactly one caller: the render graph's
     // "TerrainUpload" pass (TerrainUploadNode). A pipeline that binds terrain params without
@@ -950,6 +952,10 @@ private:
                            size_t bytesPerTexel, uint32 dstX, uint32 dstY,
                            const char* stagingName);
 
+    // Creates an upload buffer of `bytes` and copies `srcBytes` into it, counted in m_StagingTotals.
+    // An invalid handle when the device refuses the buffer. Call with m_Mutex held.
+    Rendering::BufferHandle StageUpload(const uint8* srcBytes, size_t bytes, const char* stagingName);
+
     // Shared body of EnsureUnifiedTiledTextures for one texture entry. When needsStorage,
     // the texture also carries UnorderedAccess usage + a storage view (for the compute
     // height bake's imageStore); sampled-only entries pass false. Returns true when it
@@ -989,10 +995,32 @@ public:
                             std::vector<SurfaceRuleGpu> surfaceRules,
                             std::vector<SurfaceRuleConditionGpu> surfaceRuleConditions);
     bool HasPendingBakes() const;
-    // Record the bake dispatches (+ any settle readback copies) into the command list. Recorded
-    // right after FlushPendingUploads in the same pass so the atlas clear/normal/splat upload
-    // precede the height imageStore on the queue.
-    void FlushPendingBakes(Rendering::CommandList* cl);
+
+    /// The GPU splat bake's work, for the debug server: the tiles whose splat passes were recorded
+    /// since the feature started, and the tiles of the queued bakes that will run them. Thread-safe.
+    struct GpuSplatBakeCounts
+    {
+        uint64 TilesRecorded = 0;
+        uint32 TilesPending = 0;
+    };
+    GpuSplatBakeCounts GetGpuSplatBakeCounts() const;
+
+    // The splat bake's scratch between its passes: the row weights over each dispatch's window and
+    // the border box's row sums, sized for the largest dispatch of the pending bakes.
+    struct SplatBakeScratch
+    {
+        Rendering::BufferHandle Weights;
+        size_t WeightBytes = 0;
+        Rendering::BufferHandle RowSums;
+        size_t RowSumBytes = 0;
+    };
+    // The bytes of SplatBakeScratch the pending bakes need, 0 when none runs a splat. The pass
+    // that flushes the bakes declares two buffers of these sizes. Thread-safe.
+    SplatBakeScratch PendingSplatBakeScratchBytes() const;
+
+    // Records the bake dispatches and any settle readback copies right after FlushPendingUploads in the same pass, so
+    // the uploads come before the height imageStore. A bake whose splat needs more than `scratch` keeps the CPU splat.
+    void FlushPendingBakes(Rendering::CommandList* cl, const SplatBakeScratch& scratch);
 
     // Drain settle readbacks for `handle` whose GPU copy has completed (>= kMaxFrames monotonic
     // ticks old). For each, invokes cb(tileX, tileZ, samples, rectW, rectH, rectMinX, rectMinZ)
@@ -1015,6 +1043,15 @@ public:
     size_t GetUnifiedTextureLiveBytes() const;
     size_t GetUnifiedTexturePeakBytes() const;
 
+    /// The upload buffers the queued texture copies created since the feature started, and the bytes
+    /// copied into them. Both only grow; a caller reads them before and after its uploads.
+    struct StagingTotals
+    {
+        uint64 BuffersCreated = 0;
+        uint64 BytesStaged = 0;
+    };
+    StagingTotals GetStagingTotals() const;
+
     // Frame past which the most recently retired unified set has drained (re-provision VRAM
     // staging barrier). Zero before any re-provision. Test seam for the gate-arming oracle
     // (arming is device-free; maturation needs per-frame render ticks).
@@ -1032,12 +1069,16 @@ private:
 
     Rendering::PipelineHandle m_GpuBakePipeline{};
     bool m_GpuBakePipelineAttempted = false;
+    StagingTotals m_StagingTotals; // written by StageUpload under m_Mutex
     // Slice-2 normal-derive pipeline (KERNEL_NORMAL variant): reads the height atlas storage
     // image, writes the RG16F normal atlas. Attempted lazily alongside the height pipeline.
     Rendering::PipelineHandle m_GpuNormalPipeline{};
-    // Slice-3 splat-derive pipeline (KERNEL_SPLAT variant): reads the height atlas storage image,
-    // writes the RGBA8 splat atlas. Attempted lazily alongside the height/normal pipelines.
-    Rendering::PipelineHandle m_GpuSplatPipeline{};
+    // The three splat passes. Attempted lazily alongside the height/normal pipelines; the splat bake
+    // runs only when all three pipelines exist.
+    std::unique_ptr<GpuSplatBakePasses> m_GpuSplatBake;
+    // Splat tiles recorded since the feature started, and whether a short scratch was logged.
+    uint64 m_GpuSplatTilesRecorded = 0;
+    bool m_SplatScratchShortLogged = false;
 
     struct PendingBake
     {
@@ -1050,6 +1091,13 @@ private:
         std::vector<SurfaceRuleConditionGpu> SurfaceRuleConditions;
     };
     std::vector<PendingBake> m_PendingBakes;
+
+    // Records the three splat passes of `bake` after its height pass: the weights, which read the bake's modifiers in
+    // `modifierBuffer` past each tile's edge, the border box's row sums, and the composite into `splatView`. A bake
+    // that needs more than `scratch` holds records nothing and logs once: the CPU splat stays until settle.
+    void RecordGpuSplatBake(Rendering::CommandList* cl, const PendingBake& bake, Rendering::TextureViewHandle heightView,
+                            Rendering::TextureViewHandle splatView, Rendering::BufferHandle modifierBuffer,
+                            size_t modifierBytes, const SplatBakeScratch& scratch);
 
     struct PendingReadback
     {

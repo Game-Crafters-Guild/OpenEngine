@@ -5,7 +5,7 @@
 #include <fstream>
 #include <vector>
 
-// Debug counters exposed only in debug builds. Declared with the ABI's own
+// The debug counters exist only where GE_DEBUG_INSTRUMENTATION is 1. Declared with the ABI's own
 // GE_API/GE_CDECL so the decoration matches the definition in ScriptingABI.cpp
 // on every platform.
 extern "C" {
@@ -35,7 +35,7 @@ TEST(ScriptingAbi_TokenPath, InvokeLoop_UsesOnlyTokenFastPath)
     ASSERT_EQ(GE_QueryExport(dom, fq, (uint32_t)strlen(fq), &token), GE_Result_Ok);
     ASSERT_NE(token, 0ull);
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     ASSERT_EQ(GE_Debug_ResetScriptingCounters(), 0);
 #endif
 
@@ -47,7 +47,7 @@ TEST(ScriptingAbi_TokenPath, InvokeLoop_UsesOnlyTokenFastPath)
         ASSERT_EQ(res, 0);
     }
 
-#if defined(_DEBUG)
+#if GE_DEBUG_INSTRUMENTATION
     int32_t byTok = GE_Debug_GetScriptingCounter(1);
     int32_t nameSlow = GE_Debug_GetScriptingCounter(2);
     EXPECT_EQ(byTok, kN);

@@ -29,10 +29,9 @@ void ScatterBNode::DeclareForView(ViewDeclare& d)
     // depth prepass and binds read-only depth.
     d.Services.AddWorldDepthRecoverPassForView(d.Frame, d.View.id, d.ViewDepth);
 
-    // Phase-B colour recover into the SAME targets + keywords the phase-A world
-    // pass used (targets reconstructed from the view-declare exactly like
-    // WorldRenderNode; keywords read back from what phase A recorded). Additive:
-    // loads colour+depth, no clears, publishes nothing.
+    // Phase-B color recover into the targets and keywords of the phase-A world pass: the view
+    // targets come from the view declare as in WorldRenderNode, the keywords and the extra color
+    // targets from what phase A recorded. Additive: it loads, never clears, and publishes nothing.
     const auto keywords = d.Services.GetWorldPassKeywords(d.View.id);
     if (!keywords)
         return; // the phase-A world pass never ran for this view
@@ -63,12 +62,12 @@ void ScatterBNode::DeclareForView(ViewDeclare& d)
     d.Services.AddWorldColorRecoverPassForView(d.Frame, d.View.id, t, *keywords, scope);
 }
 
-void ScatterBNode::RequestPausedViewPipelines(const PausedViewPrewarm& prewarm)
+void ScatterBNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
     // The gates of ScheduleWorldOcclusionRecoverScatterForView. The request also covers the view's
     // phase-A scatter of its first live frame. Draw consolidation adds the group compaction.
-    GPUDrawStreamBuilder* drawStream = prewarm.Services.GetDrawStreamBuilder();
-    if (!drawStream || prewarm.Services.GetProfile().IsCompat() || !prewarm.ReservesOcclusionSliceOnceUnpaused())
+    GPUDrawStreamBuilder* drawStream = ahead.Services.GetDrawStreamBuilder();
+    if (!drawStream || ahead.Services.GetProfile().IsCompat() || !ahead.ReservesOcclusionSliceOnceUnpaused())
         return;
     drawStream->RequestScatterPipelines(MeshPoolGroupPlan::ConsolidationEnabled());
 }

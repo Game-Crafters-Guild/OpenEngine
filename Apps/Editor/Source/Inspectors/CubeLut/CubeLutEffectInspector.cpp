@@ -45,7 +45,7 @@ std::shared_ptr<CubeLutPreview> AddLutPreview(UIElement* parent, ECS::EntityHand
         return nullptr;
     CubeLutStripRequest request{};
     request.Lut = effect.LutAssetGuid.ToGuid();
-    request.Owner = entity.id + 1u;
+    request.Owner = entity.Bits() + 1u;
     request.Intensity = Math::Clamp01(effect.Intensity);
     request.Look = static_cast<int32_t>(look);
     request.Stage = static_cast<uint32_t>(effect.Stage);

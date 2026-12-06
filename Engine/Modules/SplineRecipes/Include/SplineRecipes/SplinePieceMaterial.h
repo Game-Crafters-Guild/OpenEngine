@@ -30,7 +30,7 @@ using OverrideMaterialCache = FlatSet<GUID>;
 // unregistered one is a strictly worse failure than the registered fallback
 // it displaces.
 // Callers bind the override only on true and fall back on false — to the
-// embedded model material, or to the extrude recipe's minted default (a
+// model's slot material, or to the extrude recipe's minted default (a
 // failure also logs a warning, once per GUID).
 //
 // A null override returns false. Call once per rebuild, before binding pieces.
@@ -40,9 +40,8 @@ bool EnsureOverrideMaterialRegistered(Engine::Renderer::RenderServices& renderSe
 
 // Bind one spawned piece's mesh handle, model GUID and material.
 //
-// `overrideMaterial` wins when set; null falls back to the submesh's own
-// embedded model material, which reproduces MeshMaterialFill::FromModel exactly
-// — a recipe carrying no override places what it always did.
+// `overrideMaterial` is the piece's own material when set; null leaves the
+// material clear, so the piece draws its model's slot material for the submesh.
 void BindPieceMaterial(Components::MeshRenderer& renderer,
                        const Engine::Renderer::ModelRenderResources& resources,
                        uint32 submeshIndex,

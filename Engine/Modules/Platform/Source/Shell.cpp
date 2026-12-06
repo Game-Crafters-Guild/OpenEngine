@@ -4,9 +4,12 @@
 #endif
 
 #include "Logger/Logger.h"
+#include "Platform/Process.h"
+#include "ProgramLaunch_Win32.h"
 
 #include <atomic>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -114,14 +117,14 @@ HWND ResolveDialogOwnerHwnd()
             // Only trust GetForegroundWindow if it belongs to us.
             DWORD pid = 0;
             GetWindowThreadProcessId(hwnd, &pid);
-            if (pid != GetCurrentProcessId())
+            if (pid != ::GetCurrentProcessId())
                 hwnd = nullptr;
         }
     }
     if (!hwnd)
     {
         OwnerHwndScan scan;
-        scan.pid = GetCurrentProcessId();
+        scan.pid = ::GetCurrentProcessId();
         EnumWindows(&PickLargestWindowProc, reinterpret_cast<LPARAM>(&scan));
         hwnd = scan.best;
         source = "EnumWindows";
@@ -449,8 +452,8 @@ ScriptEditorKind ClassifyScriptEditorExecutable(const std::wstring& exePath)
         return ScriptEditorKind::VisualStudio;
     }
 
-    if (lower.find(L"code.exe") != std::wstring::npos ||
-        lower.find(L"code.cmd") != std::wstring::npos)
+    // A command script (such as code.cmd) is no kind: the file then opens through its own association.
+    if (lower.find(L"code.exe") != std::wstring::npos)
     {
         return ScriptEditorKind::VSCode;
     }
@@ -464,30 +467,30 @@ ScriptEditorKind ClassifyScriptEditorExecutable(const std::wstring& exePath)
     return ScriptEditorKind::Unknown;
 }
 
-bool LaunchEditorProcess(const std::wstring& exe,
-                         const std::wstring& parameters,
+// ShellExecuteW returns a value above this one when it starts the program; this value and the ones below are errors.
+constexpr INT_PTR kShellExecuteLastError = 32;
+
+// Starts the program that ProgramToLaunch gives for `executable` with `arguments`, and returns at once. Each argument
+// is quoted so that the program reads it back as written; an empty working directory keeps this process's.
+bool ShellExecuteProgram(const std::filesystem::path& executable, std::span<const std::wstring> arguments,
                          const std::filesystem::path& workingDirectory)
 {
-    if (exe.empty())
-    {
+    const std::filesystem::path program = ProgramToLaunch(executable);
+    if (program.empty())
         return false;
-    }
-
-    std::wstring workingDirW;
-    const wchar_t* workingDirPtr = nullptr;
-    if (!workingDirectory.empty())
+    std::wstring parameters;
+    for (const std::wstring& argument : arguments)
     {
-        workingDirW = workingDirectory.wstring();
-        workingDirPtr = workingDirW.c_str();
+        if (!parameters.empty())
+            parameters.push_back(L' ');
+        parameters += QuoteWindowsArgument(argument);
     }
-
-    HINSTANCE res = ::ShellExecuteW(nullptr,
-                                    L"open",
-                                    exe.c_str(),
-                                    parameters.empty() ? nullptr : parameters.c_str(),
-                                    workingDirPtr,
-                                    SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(res) > 32;
+    const std::wstring file = program.wstring();
+    const std::wstring folder = workingDirectory.wstring();
+    HINSTANCE result = ::ShellExecuteW(nullptr, L"open", file.c_str(),
+                                       parameters.empty() ? nullptr : parameters.c_str(),
+                                       folder.empty() ? nullptr : folder.c_str(), SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(result) > kShellExecuteLastError;
 }
 
 #endif // !defined(_WIN32)
@@ -575,27 +578,31 @@ bool ShowInFileManager(const std::filesystem::path& path)
     const bool isDirectory = std::filesystem::is_directory(path, ec);
     if (!isDirectory)
     {
-        // Select the file in Explorer.
+        // Select the file in Explorer, started by its full path: the search for a bare name reads the current folder.
+        const std::filesystem::path explorer = WindowsFolderProgram(L"explorer.exe");
+        if (explorer.empty())
+            return false;
+        const std::wstring explorerW = explorer.wstring();
         const std::wstring param = L"/select,\"" + path.wstring() + L"\"";
-        HINSTANCE res = ::ShellExecuteW(nullptr,
-                                        nullptr,
-                                        L"explorer.exe",
-                                        param.c_str(),
-                                        nullptr,
-                                        SW_SHOWNORMAL);
-        return reinterpret_cast<INT_PTR>(res) > 32;
+        HINSTANCE result = ::ShellExecuteW(nullptr,
+                                           nullptr,
+                                           explorerW.c_str(),
+                                           param.c_str(),
+                                           nullptr,
+                                           SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(result) > kShellExecuteLastError;
     }
 
     // Directory case: open the directory itself.
     {
         const std::wstring folder = path.wstring();
-        HINSTANCE res = ::ShellExecuteW(nullptr,
-                                        L"open",
-                                        folder.c_str(),
-                                        nullptr,
-                                        nullptr,
-                                        SW_SHOWNORMAL);
-        return reinterpret_cast<INT_PTR>(res) > 32;
+        HINSTANCE result = ::ShellExecuteW(nullptr,
+                                           L"open",
+                                           folder.c_str(),
+                                           nullptr,
+                                           nullptr,
+                                           SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(result) > kShellExecuteLastError;
     }
 
 #elif defined(__APPLE__)
@@ -660,35 +667,11 @@ bool LaunchDetached(const std::filesystem::path& executable,
         return false;
 
 #if defined(_WIN32)
-    std::wstring parameters;
-    auto quote = [](const std::wstring& value) {
-        std::wstring out = L"\"";
-        for (wchar_t c : value)
-        {
-            if (c == L'"')
-                out += L"\\\"";
-            else
-                out += c;
-        }
-        out += L"\"";
-        return out;
-    };
-    for (const std::string& arg : arguments)
-    {
-        if (!parameters.empty())
-            parameters += L" ";
-        parameters += quote(std::filesystem::path(arg).wstring());
-    }
-
-    const std::wstring exeW = executable.wstring();
-    const std::wstring cwdW = workingDirectory.empty() ? std::wstring() : workingDirectory.wstring();
-    HINSTANCE res = ::ShellExecuteW(nullptr,
-                                    L"open",
-                                    exeW.c_str(),
-                                    parameters.empty() ? nullptr : parameters.c_str(),
-                                    cwdW.empty() ? nullptr : cwdW.c_str(),
-                                    SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(res) > 32;
+    std::vector<std::wstring> wideArguments;
+    wideArguments.reserve(arguments.size());
+    for (const std::string& argument : arguments)
+        wideArguments.push_back(std::filesystem::path(argument).wstring());
+    return ShellExecuteProgram(executable, wideArguments, workingDirectory);
 #else
     std::error_code ec;
     const std::filesystem::path absExe = executable.is_absolute() ? executable : std::filesystem::absolute(executable, ec);
@@ -989,7 +972,7 @@ bool OpenScriptWithProject(const std::filesystem::path& scriptPath,
     const std::wstring scriptW = scriptPath.wstring();
     const std::filesystem::path workingDir = !projectDir.empty() ? projectDir : scriptDir;
 
-    std::wstring params;
+    std::vector<std::wstring> arguments;
     switch (kind)
     {
     case ScriptEditorKind::VisualStudio:
@@ -1000,27 +983,24 @@ bool OpenScriptWithProject(const std::filesystem::path& scriptPath,
         // with the auto-generated GameEngine.Scripts.csproj. Passing the
         // project first and the file second opens the project/solution and
         // then opens the file within that context.
-        params = L"\"" + projectW + L"\" \"" + scriptW + L"\"";
+        arguments = {projectW, scriptW};
         break;
 
     case ScriptEditorKind::VSCode:
-    {
         // code "<projectDir>" --goto "<file>:1:1"
-        const std::wstring projectDirW = (!projectDir.empty() ? projectDir : scriptDir).wstring();
-        params = L"\"" + projectDirW + L"\" --goto \"" + scriptW + L":1:1\"";
+        arguments = {(!projectDir.empty() ? projectDir : scriptDir).wstring(), L"--goto", scriptW + L":1:1"};
         break;
-    }
 
     case ScriptEditorKind::Rider:
         // rider64.exe "<project>" --line 1 "<file>"
-        params = L"\"" + projectW + L"\" --line 1 \"" + scriptW + L"\"";
+        arguments = {projectW, L"--line", L"1", scriptW};
         break;
 
     default:
         return OpenPath(scriptPath);
     }
 
-    if (!LaunchEditorProcess(editorExe, params, workingDir))
+    if (!ShellExecuteProgram(editorExe, arguments, workingDir))
     {
         // Best-effort: if the specialised launch fails, fall back to the
         // default shell open for the script file.
@@ -1074,7 +1054,7 @@ bool OpenSourceWithProject(const std::filesystem::path& sourcePath,
     const std::filesystem::path folder = !projectDir.empty() ? projectDir : sourcePath.parent_path();
     const std::wstring folderW = folder.wstring();
 
-    std::wstring params;
+    std::vector<std::wstring> arguments;
     switch (kind)
     {
     case ScriptEditorKind::VisualStudio:
@@ -1084,26 +1064,26 @@ bool OpenSourceWithProject(const std::filesystem::path& sourcePath,
         //  - VS already running: /Edit reuses that window and focuses the file (the cold open above
         //    loaded the folder, so the file lands in that workspace). Avoids a new window per open.
         if (IsProcessRunning(L"devenv.exe"))
-            params = L"/Edit \"" + fileW + L"\"";
+            arguments = {L"/Edit", fileW};
         else
-            params = L"\"" + folderW + L"\" \"" + fileW + L"\"";
+            arguments = {folderW, fileW};
         break;
 
     case ScriptEditorKind::VSCode:
         // code -r "<folder>" --goto "<file>:1:1"  (reuse the window, open the folder, jump to file)
-        params = L"-r \"" + folderW + L"\" --goto \"" + fileW + L":1:1\"";
+        arguments = {L"-r", folderW, L"--goto", fileW + L":1:1"};
         break;
 
     case ScriptEditorKind::Rider:
         // Rider reuses its running instance by default; open the file at line 1.
-        params = L"--line 1 \"" + fileW + L"\"";
+        arguments = {L"--line", L"1", fileW};
         break;
 
     default:
         return OpenPath(sourcePath);
     }
 
-    if (!LaunchEditorProcess(editorExe, params, folder))
+    if (!ShellExecuteProgram(editorExe, arguments, folder))
     {
         return OpenPath(sourcePath);
     }
@@ -1198,7 +1178,7 @@ std::filesystem::path SelectFolder(const std::filesystem::path& initialPath)
             HWND ownerHwnd = ResolveDialogOwnerHwnd();
             PrepareDialogForeground(ownerHwnd);
             DialogPromoteContext promoteCtx;
-            promoteCtx.pid = GetCurrentProcessId();
+            promoteCtx.pid = ::GetCurrentProcessId();
             promoteCtx.ownerHwnd = ownerHwnd;
             HANDLE promoteThread = CreateThread(nullptr, 0,
                                                 PromoteDialogToForegroundThread,
@@ -1391,7 +1371,7 @@ std::vector<std::filesystem::path> OpenFileDialogWin32(const std::filesystem::pa
             HWND ownerHwnd = ResolveDialogOwnerHwnd();
             PrepareDialogForeground(ownerHwnd);
             DialogPromoteContext promoteCtx;
-            promoteCtx.pid = GetCurrentProcessId();
+            promoteCtx.pid = ::GetCurrentProcessId();
             promoteCtx.ownerHwnd = ownerHwnd;
             HANDLE promoteThread = CreateThread(nullptr, 0,
                                                 PromoteDialogToForegroundThread,
@@ -1633,7 +1613,7 @@ std::filesystem::path SaveFile(const std::filesystem::path& initialPath,
             HWND ownerHwnd = ResolveDialogOwnerHwnd();
             PrepareDialogForeground(ownerHwnd);
             DialogPromoteContext promoteCtx;
-            promoteCtx.pid = GetCurrentProcessId();
+            promoteCtx.pid = ::GetCurrentProcessId();
             promoteCtx.ownerHwnd = ownerHwnd;
             HANDLE promoteThread = CreateThread(nullptr, 0,
                                                 PromoteDialogToForegroundThread,

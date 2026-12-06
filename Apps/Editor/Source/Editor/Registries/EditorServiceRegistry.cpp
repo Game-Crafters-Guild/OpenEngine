@@ -1,6 +1,7 @@
 #include "Editor/Registries/EditorServiceRegistry.h"
 
 #include "Editor/Registries/EditorService.h"
+#include "FarRepresentation/FarRepresentationEditorService.h"
 #include "Placement/RecipeEditorHooks.h"
 
 #include <cassert>
@@ -11,6 +12,7 @@ namespace GameEngine::Editor
 EditorServiceRegistry::EditorServiceRegistry()
 {
     Register(&RecipeEditorHooks::Create);
+    Register(&FarRepresentationEditorService::Create);
 }
 
 EditorServiceRegistry::~EditorServiceRegistry()

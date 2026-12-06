@@ -35,7 +35,8 @@ float GodRayShadowCompareTap(vec2 uv, float layer, float refDepth)
 
 float SampleGodRayCascade(vec3 posWS, int cascadeIdx)
 {
-    vec4 shadowClip = ge_shadowVP[cascadeIdx] * vec4(posWS - GE_ViewOrigin(), 1.0);
+    // posWS is in the view's ocean frame: X and Z are relative to the view's sector, the render origin's X and Z.
+    vec4 shadowClip = ge_shadowVP[cascadeIdx] * vec4(posWS - vec3(0.0, GE_ViewOrigin().y, 0.0), 1.0);
     vec3 shadowNDC = shadowClip.xyz / max(abs(shadowClip.w), 1.0e-5);
     vec2 shadowUV = shadowNDC.xy * 0.5 + 0.5;
     shadowUV.y = 1.0 - shadowUV.y;

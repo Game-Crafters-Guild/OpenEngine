@@ -24,6 +24,8 @@ public:
             UpdateDrag(e);
         } else if (e.Id == kEventMouseUp) {
             EndDrag(e);
+        } else if (e.Id == kEventMouseCancel) {
+            CancelDrag(e);
         }
     }
 
@@ -179,7 +181,11 @@ private:
         float ratio = m_InitialRatio + delta / m_AvailPx;
         ratio = std::clamp(ratio, minRatio, maxRatio);
         m_LastRatio = ratio;
+        ApplyRatio(ratio);
+        e.Stop();
+    }
 
+    void ApplyRatio(float ratio) {
         m_PaneA->SetFlexWeight(ratio);
         m_PaneB->SetFlexWeight(1.0f - ratio);
         if (auto* p = GetParent())
@@ -189,6 +195,15 @@ private:
             // reflow during the drag (not just on mouse up).
             p->RequestRelayout();
         }
+    }
+
+    // A cancelled drag writes nothing to the dock model, so the panes go back to the split
+    // that the drag started from.
+    void CancelDrag(UIEvent& e) {
+        if (!m_Dragging) return;
+        m_Dragging = false;
+        if (m_LastRatio != m_InitialRatio)
+            ApplyRatio(m_InitialRatio);
         e.Stop();
     }
 

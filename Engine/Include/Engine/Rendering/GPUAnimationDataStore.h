@@ -2,11 +2,10 @@
 
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/FrameBufferAllocator.h"
+#include "Types/StampedIdSet.h"
 #include "Types/Types.h"
 
 #include <cstdint>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine { namespace Rendering { class IDevice; } }
@@ -164,7 +163,7 @@ private:
     GameEngine::Rendering::BufferHandle m_SkelDataBuf;
     std::vector<GPUSkeletonHeader> m_SkelHeaders;
     std::vector<uint32> m_SkelData;                    // flat packed: ints and floats as uint32
-    std::unordered_map<uint32, uint32> m_SkelIdToGPU;  // skeletonId → GPU header index
+    FastHashMap<uint32, uint32> m_SkelIdToGPU;         // skeletonId → GPU header index
     size_t m_SkelHeaderCapacity = 0;
     size_t m_SkelDataCapacity = 0;
     bool m_SkelDirty = false;
@@ -174,7 +173,7 @@ private:
     GameEngine::Rendering::BufferHandle m_ClipDataBuf;
     std::vector<GPUClipHeader> m_ClipHeaders;
     std::vector<uint32> m_ClipData;                    // flat packed channels + keyframes
-    std::unordered_map<uint32, uint32> m_ClipIdToGPU;  // clipIndex → GPU header index
+    FastHashMap<uint32, uint32> m_ClipIdToGPU;         // clipIndex → GPU header index
     size_t m_ClipHeaderCapacity = 0;
     size_t m_ClipDataCapacity = 0;
     bool m_ClipDirty = false;
@@ -189,8 +188,9 @@ private:
     std::vector<GPUAnimInstance> m_FrameInstances;
     size_t m_InstanceBufferOffset = 0;
 
-    // Per-frame GPU-handled runtime IDs.
-    std::unordered_set<uint32> m_GPUHandledRuntimeIds;
+    // Runtime ids that are GPU-handled this frame. BeginFrame clears the set in constant time,
+    // so no frame refills a container.
+    StampedIdSet m_GPUHandledRuntimeIds;
 
     // Tracks whether the compute pass has been scheduled this frame.
     // With multiple views (SceneView, GameView, thumbnails), each BuildFrameGraph

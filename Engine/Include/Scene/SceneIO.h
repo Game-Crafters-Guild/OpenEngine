@@ -4,6 +4,7 @@
 #include "AssetCore/GUID.h"
 #include "Components/SceneEntityTag.h"
 #include "ECS/Entity.h"
+#include "Mathematics/WorldPosition.h"
 #include "Scene/SceneAssetResolver.h"
 #include "Scene/SceneEmbedMaterializer.h"
 #include "Scene/SceneIOContext.h"
@@ -26,10 +27,9 @@ struct SceneIOError
     int line = 0; // 0 when unknown/not applicable
     std::string message;
 
-    // A Replace load reached World::Clear before failing: the world now holds a
-    // partially instantiated incoming scene, and whatever the caller had open is
-    // gone. False for failures raised before the clear (read, parse, include
-    // expansion, validation) and for additive loads, which never empty the world.
+    // True when a Replace load cleared the world before failing: whatever the caller had open is
+    // gone, and the world holds either nothing (refused before the first create) or a partial
+    // incoming scene. False for failures before the clear and for additive loads.
     bool worldCleared = false;
 };
 
@@ -38,6 +38,9 @@ struct SceneIOError
 struct SceneIOResult
 {
     std::optional<SceneIOError> Error;
+    // Each line that the save left out because another component sets its field each frame
+    // (Scene/DrivenFields.h), once, entity by entity in the order of the file.
+    std::vector<DrivenLineLeftOut> LinesLeftOut;
 
     explicit operator bool() const { return !Error.has_value(); }
 };
@@ -130,12 +133,11 @@ struct SceneHierarchyUi
     std::vector<std::string> selectionSceneEntityTagsOrdered;
 };
 
-// Editor scene-view camera pose persisted under [editor_camera] in .scene files.
+// Editor scene-view camera pose persisted under [editor_camera] in .scene files. The position is written
+// as pos_x, pos_y and pos_z, each the shortest decimal that reads back to the same double.
 struct SceneEditorCamera
 {
-    float PosX = 0.0f;
-    float PosY = 0.0f;
-    float PosZ = 0.0f;
+    Mathematics::WorldPosition Position;
     float YawDeg = 0.0f;
     float PitchDeg = 0.0f;
     float Distance = 0.0f;
@@ -161,6 +163,7 @@ struct SceneReadOptions
 {
     // Optional resolver for GUID/path/asset-root integration.
     // If null, SceneIO falls back to best-effort lexical GUID derivation and extension-based typing.
+    // Its source roots (GetSourceRoots) bound where an [include] may lead; with no resolver, every include is followed.
     ISceneAssetResolver* AssetResolver = nullptr;
 
     // Optional override for the project's asset root. If empty and AssetResolver is provided,
@@ -170,7 +173,8 @@ struct SceneReadOptions
 
     // The project directory. A file the loader names in an error message is spelled relative to it
     // ("Assets/props/crate.prefab"), the way the user finds it; empty, or a file outside it, the
-    // message spells the path absolute.
+    // message spells the path absolute. An [include] error names such a file relative to its asset source root, else
+    // by its file name.
     std::filesystem::path ProjectRoot;
 };
 
@@ -198,6 +202,15 @@ struct SceneWriteOptions
     // that clears the world restores it. A game save sets it, so the systems that count simulation
     // ticks continue after a load. An authored scene leaves it false. A prefab file ignores it.
     bool writeSimulationTick = false;
+
+    // When not empty, the [scene] header holds backup_of="<value>": the file name of the scene that this
+    // file is the autosave backup of. ReadSceneBackupOf reads it. A load ignores it. A prefab file ignores it.
+    std::string backupOf;
+
+    // When not empty, the comments, includes, resources and embeds that the save carries over come from
+    // this file, not from the file at the target path. Save As and the autosave backup name the scene
+    // they save from, so the target is only written once, through the atomic write.
+    std::filesystem::path preserveFrom;
 
     // If true, each prefab instance is saved as a [prefab] section (with its [resource] line) that holds
     // what the instance changes in its prefab, rather than flattened into [entity] blocks. The save
@@ -283,6 +296,15 @@ SceneIOResult WriteSceneFile(ECS::World& world,
                              const std::filesystem::path& sceneFilePath,
                              const SceneWriteOptions& options = {});
 
+// The lines that the component schemas write for `entity` in a save of `world`: the hand-written schemas, then the
+// reflection schema of each other component. The lines of the fields that another component drives
+// (Scene/DrivenFields.h) are left out. Main thread.
+std::vector<std::string> SerializeEntityLines(ECS::World& world, ECS::EntityHandle entity);
+
+// The backup_of value of a .scene file's [scene] header (SceneWriteOptions::backupOf). Empty when the file
+// cannot be read, does not start with a [scene] header, or has no backup_of. Reads only up to the header.
+std::string ReadSceneBackupOf(const std::filesystem::path& sceneFilePath);
+
 // Helpers for AssetReference encoding in .scene files.
 // The path is optional and non-authoritative (debugging only).
 struct SceneAssetRef
@@ -351,7 +373,8 @@ std::string FormatEntityReferenceForSave(const SceneWriteContext& ctx, ECS::Enti
 // Resolve an EntityHandle field on load: parse the quoted scene-id string and look
 // it up (prefixed by ctx.EntityIdPrefix) in ctx.EntityIdMap. Sets out to the live
 // handle, or an invalid handle when the reference is empty/unknown (a dangling link
-// just unlinks — it never fails the load). Returns false only on malformed text.
+// never fails the load; an unknown id goes to ctx.UnknownEntityIds when it is set).
+// Returns false only on malformed text.
 bool TryResolveEntityReference(const SceneReadContext& ctx, std::string_view value, ECS::EntityHandle& out);
 
 } // namespace GameEngine::Scene

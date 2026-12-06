@@ -5,17 +5,19 @@
 // decade subdivision (1-2-5 sequence) instead of distance-based fading.
 //
 // Pairs with infinite_grid.vert (fullscreen triangle). Push constants only.
+// Positions are relative to the render origin (the eye's sector).
 
 layout(location = 0) in vec2 vNDC;
 
 layout(push_constant) uniform PC {
-    mat4 uInvVP;
-    vec4 uCameraPos;     // unused in 2D; present for layout parity with 3D grid PC
+    mat4 uInvVP;         // inverse of the view-projection relative to the render origin
+    vec4 uCameraPos;     // xyz unused in 2D; w = height of the plane z = 0 relative to the render origin
     vec4 uGridColor;     // rgb = non-axis line color, a unused
     float uGridOpacity;
     float uCamDistance;   // ortho visible height in world units
     float uViewportH;    // viewport height in pixels
     float _pad0;
+    vec4 uOrigin;        // xy = render origin x, y modulo 10^(k+3) for the CPU's decade k; zw = render origin x, y
 } pc;
 
 layout(location = 0) out vec4 oColor;
@@ -54,7 +56,7 @@ void main()
     // Intersect with Z=0 plane (XY view plane for 2D mode).
     if (abs(rayDir.z) < 1e-7)
         discard;
-    float t = -nearPt.z / rayDir.z;
+    float t = (pc.uCameraPos.w - nearPt.z) / rayDir.z;
     if (t < 0.0)
         discard;
 
@@ -62,8 +64,9 @@ void main()
     // Reverse-Z: depth=1 at near, 0 at far.
     gl_FragDepth = (1.0 - t) * farW.w / ((1.0 - t) * farW.w + t * nearW.w);
 
-    vec3 worldPos = nearPt + t * rayDir;
-    vec2 coord = worldPos.xy;
+    vec3 relativePos = nearPt + t * rayDir;
+    // The world coordinate modulo a power of ten that every cell DecadeSnap can choose divides.
+    vec2 coord = relativePos.xy + pc.uOrigin.xy;
 
     // Zoom-based LOD: compute fine cell size from visible height using
     // the same 1-2-5 decade sequence as the editor's snap logic.
@@ -84,8 +87,9 @@ void main()
 
     // Axis coloring: X-axis red, Y-axis green (2D convention).
     vec2 axisDdx = fwidth(coord);
-    float xAxis = 1.0 - smoothstep(0.0, axisDdx.y * 1.5, abs(coord.y));
-    float yAxis = 1.0 - smoothstep(0.0, axisDdx.x * 1.5, abs(coord.x));
+    vec2 axisCoord = relativePos.xy + pc.uOrigin.zw;
+    float xAxis = 1.0 - smoothstep(0.0, axisDdx.y * 1.5, abs(axisCoord.y));
+    float yAxis = 1.0 - smoothstep(0.0, axisDdx.x * 1.5, abs(axisCoord.x));
 
     vec3 color = pc.uGridColor.rgb;
     color = mix(color, vec3(0.2, 0.95, 0.2), yAxis);

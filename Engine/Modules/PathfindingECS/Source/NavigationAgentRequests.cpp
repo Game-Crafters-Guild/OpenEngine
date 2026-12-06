@@ -3,6 +3,7 @@
 #include "Components/Navigation/NavigationAgent.h"
 #include "PathfindingECS/Components/NavigationAgentState.h"
 #include "Components/Navigation/NavigationSurface.h"
+#include "PathfindingECS/Navigation.h"
 #include "PathfindingECS/NavigationService.h"
 #include "PathfindingECS/NavigationSurfaceRuntime.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
@@ -14,12 +15,12 @@
 #include "Pathfinding/INavigationMap.h"
 #include "Pathfinding/NavigationWorld.h"
 #include "Pathfinding/PathBuffer.h"
+#include "Types/FormatNumber.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cmath>
-#include <cstdio>
 #include <string>
 
 namespace GameEngine::PathfindingECS
@@ -59,16 +60,9 @@ uint32 PendingTilesOf(const NavigationSurface& surface)
     return surface.BakeTotal > surface.BakeDone ? surface.BakeTotal - surface.BakeDone : 0;
 }
 
-std::string FormatMeters(float32 value)
+std::string FormatPoint(const Mathematics::WorldPosition& point)
 {
-    char text[32];
-    std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(value));
-    return text;
-}
-
-std::string FormatPoint(float32 x, float32 y, float32 z)
-{
-    return "(" + FormatMeters(x) + ", " + FormatMeters(y) + ", " + FormatMeters(z) + ")";
+    return "(" + FormatFixed(point.X, 1) + ", " + FormatFixed(point.Y, 1) + ", " + FormatFixed(point.Z, 1) + ")";
 }
 
 void ReleasePath(NavigationAgentState& state)
@@ -85,7 +79,7 @@ void LogOnce(ECS::EntityHandle agent, NavigationAgentState& state, StatusReason 
     if (state.LoggedReason == reason)
         return;
     state.LoggedReason = reason;
-    Logger::Log::Warning("[PathfindingECS] Navigation agent on entity {}: {}", agent.id, text);
+    Logger::Log::Warning("[PathfindingECS] Navigation agent on entity {}: {}", agent.ToString(), text);
 }
 
 std::string ReasonText(StatusReason reason, const NavigationAgentState& state)
@@ -98,12 +92,12 @@ std::string ReasonText(StatusReason reason, const NavigationAgentState& state)
     case StatusReason::SurfaceNotBaked:
         return "its request waits for its navigation surface to finish baking";
     case StatusReason::DestinationOffSurface:
-        return "its destination " + FormatPoint(state.DestinationX, state.DestinationY, state.DestinationZ) +
+        return "its destination " + FormatPoint(state.Destination) +
                " is too far from the walkable ground of its navigation surface";
     case StatusReason::StartOffSurface:
         return "it stands too far from the walkable ground of its navigation surface: move it onto the surface";
     case StatusReason::NoRoute:
-        return "no walkable route reaches " + FormatPoint(state.DestinationX, state.DestinationY, state.DestinationZ);
+        return "no walkable route reaches " + FormatPoint(state.Destination);
     case StatusReason::DynamicBody:
         return "an agent steers its Transform; a dynamic body would fight it: make the body kinematic or remove it";
     case StatusReason::None:
@@ -126,17 +120,18 @@ void HoldBack(ECS::EntityHandle agent, NavigationAgentState& state, StatusReason
     LogOnce(agent, state, reason, ReasonText(reason, state));
 }
 
-float32 HorizontalDistance(float32 ax, float32 az, float32 bx, float32 bz)
+float32 HorizontalDistance(const Mathematics::WorldPosition& a, const Mathematics::WorldPosition& b)
 {
-    return std::sqrt((ax - bx) * (ax - bx) + (az - bz) * (az - bz));
+    const Mathematics::Vector3 offset = a - b;
+    return std::sqrt(offset.x * offset.x + offset.z * offset.z);
 }
 
 // True when walkable ground lies within `reach` across of the point. A grid answers a closest-point
 // query with its nearest cell to any point, however far, so the distance is checked too.
-bool NearGround(const Pathfinding::INavigationMap& map, float32 px, float32 py, float32 pz, float32 reach)
+bool NearGround(const Pathfinding::INavigationMap& map, const Mathematics::WorldPosition& point, float32 reach)
 {
-    float32 x = 0.0f, y = 0.0f, z = 0.0f;
-    return map.GetClosestNavigablePoint(px, py, pz, reach, x, y, z) && HorizontalDistance(x, z, px, pz) <= reach;
+    Mathematics::WorldPosition ground;
+    return map.GetClosestNavigablePoint(point, reach, ground) && HorizontalDistance(ground, point) <= reach;
 }
 
 // Moves the destination SetDestination asked for onto the walkable ground under or beside it, or
@@ -146,36 +141,31 @@ void CheckDestination(ECS::EntityHandle agent, NavigationAgentState& state, floa
 {
     state.DestinationUnchecked = false;
     const float32 across = kDestinationRadiiAcross * agentRadius;
-    float32 x = 0.0f, y = 0.0f, z = 0.0f;
-    const bool near = map.GetClosestNavigablePoint(state.DestinationX, state.DestinationY, state.DestinationZ,
-                                                   std::max(kDestinationHeightTolerance, across), x, y, z) &&
-                      HorizontalDistance(x, z, state.DestinationX, state.DestinationZ) <= across &&
-                      std::abs(y - state.DestinationY) <= kDestinationHeightTolerance;
+    Mathematics::WorldPosition ground;
+    const bool near = map.GetClosestNavigablePoint(state.Destination, std::max(kDestinationHeightTolerance, across),
+                                                   ground) &&
+                      HorizontalDistance(ground, state.Destination) <= across &&
+                      std::abs(ground.Y - state.Destination.Y) <= kDestinationHeightTolerance;
     if (near)
     {
-        if (!map.IsPointNavigable(state.DestinationX, state.DestinationY, state.DestinationZ, 0.0f))
-        {
-            state.DestinationX = x;
-            state.DestinationY = y;
-            state.DestinationZ = z;
-        }
+        if (!map.IsPointNavigable(state.Destination, 0.0f))
+            state.Destination = ground;
         return;
     }
 
-    std::string text = "its destination " + FormatPoint(state.DestinationX, state.DestinationY, state.DestinationZ) +
-                       " is ";
-    if (map.GetClosestNavigablePoint(state.DestinationX, state.DestinationY, state.DestinationZ, kNearestGroundSearch,
-                                     x, y, z))
+    std::string text = "its destination " + FormatPoint(state.Destination) + " is ";
+    if (map.GetClosestNavigablePoint(state.Destination, kNearestGroundSearch, ground))
     {
-        const float32 dx = x - state.DestinationX, dy = y - state.DestinationY, dz = z - state.DestinationZ;
-        text += FormatMeters(std::sqrt(dx * dx + dy * dy + dz * dz)) + " m from the nearest walkable ground";
+        const Mathematics::Vector3 offset = ground - state.Destination;
+        text += FormatMeters(offset.Length(), 1) + " from the nearest walkable ground";
     }
     else
     {
-        text += "more than " + FormatMeters(kNearestGroundSearch) + " m from walkable ground";
+        text += "more than " + FormatMeters(kNearestGroundSearch, 1) + " from walkable ground";
     }
-    text += "; a destination is moved onto the ground only within " + FormatMeters(kDestinationHeightTolerance) +
-            " m above or below it and " + FormatMeters(across) + " m across";
+    text += "; a destination is moved onto the ground only within " +
+            FormatMeters(kDestinationHeightTolerance, 1) + " above or below it and " +
+            FormatMeters(across, 1) + " across";
 
     ReleasePath(state);
     state.HasDestination = false;
@@ -277,14 +267,24 @@ void ResetRequest(NavigationAgentState& state)
     state.PathDirty = false;
     state.ReplanRequested = false;
     state.PathRequestSequence = 0;
+    state.BlockedBy = 0;
+    state.LastBlockedBy = 0;
+    state.MakeWayFor = 0;
+    state.MakeWayVia = 0;
+    state.MakeWayCell = 0;
+    state.MakeWayLeg = 0;
+    state.MakeWayUntil = 0.0f;
+    state.MakeWayStage = Components::NavigationMakeWayStage::ToViaCell;
+    state.BlockedRetryTime = 0.0f;
+    state.DestinationHolder = 0;
+    state.DestinationWaitUntil = 0.0f;
+    state.WaitFor = 0;
     state.DestinationUnchecked = false;
     state.Status = Pathfinding::PathStatus::Invalid;
     state.Reason = StatusReason::None;
     state.LoggedReason = StatusReason::None;
     state.PendingTiles = 0;
-    state.VelocityX = 0.0f;
-    state.VelocityY = 0.0f;
-    state.VelocityZ = 0.0f;
+    state.Velocity = {};
 }
 } // namespace
 
@@ -319,9 +319,9 @@ StatusReason ClassifyFailedSolve(const Pathfinding::INavigationMap& map, const P
 {
     // The reach across within which a solve itself finds the walkable ground under its two ends.
     const float32 reach = 4.0f * request.AgentRadius;
-    if (!NearGround(map, request.StartX, request.StartY, request.StartZ, reach))
+    if (!NearGround(map, request.Start, reach))
         return StatusReason::StartOffSurface;
-    if (!NearGround(map, request.EndX, request.EndY, request.EndZ, reach))
+    if (!NearGround(map, request.End, reach))
         return StatusReason::DestinationOffSurface;
     return StatusReason::NoRoute;
 }
@@ -342,7 +342,7 @@ void ReportRequestReason(ECS::EntityHandle agent, NavigationAgentState& state, S
 namespace GameEngine::Navigation
 {
 
-bool SetDestination(ECS::World& world, ECS::EntityHandle agent, Mathematics::Vector3 worldPoint)
+bool SetDestination(ECS::World& world, ECS::EntityHandle agent, Mathematics::WorldPosition worldPoint)
 {
     auto* state = world.HasComponent<Components::NavigationAgent>(agent)
                       ? world.GetComponentForWrite<Components::NavigationAgentState>(agent)
@@ -350,9 +350,7 @@ bool SetDestination(ECS::World& world, ECS::EntityHandle agent, Mathematics::Vec
     if (!state)
         return false;
     PathfindingECS::ResetRequest(*state);
-    state->DestinationX = worldPoint.x;
-    state->DestinationY = worldPoint.y;
-    state->DestinationZ = worldPoint.z;
+    state->Destination = worldPoint;
     state->HasDestination = true;
     state->PathDirty = true;
     state->DestinationUnchecked = true;
@@ -370,6 +368,11 @@ void ClearDestination(ECS::World& world, ECS::EntityHandle agent)
 }
 
 AgentStatus GetStatus(ECS::World& world, ECS::EntityHandle agent)
+{
+    return ReadAgentStatus(world, agent);
+}
+
+AgentStatus ReadAgentStatus(const ECS::World& world, ECS::EntityHandle agent)
 {
     const auto* state = world.HasComponent<Components::NavigationAgent>(agent)
                             ? world.GetComponent<Components::NavigationAgentState>(agent)

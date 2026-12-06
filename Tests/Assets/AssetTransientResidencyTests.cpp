@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "AssetCore/AssetEvents.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 #include <atomic>
@@ -26,8 +27,9 @@ class AssetTransientResidencyTest : public ::testing::Test
         std::ofstream(m_ModelPath) << "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
 
         m_JobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(4);
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_JobSystem);
         m_Assets = std::make_unique<AssetManager>();
-        ASSERT_TRUE(m_Assets->Initialize(m_Dir, m_JobSystem.get()));
+        ASSERT_TRUE(m_Assets->Initialize(m_Dir, m_ReadQueue.get()));
         m_Assets->WaitForStartupScan();
         m_Guid = m_Assets->GetRegistry().GetOrCreateAssetGUID(m_ModelPath);
         ASSERT_FALSE(m_Guid.IsNull());
@@ -48,6 +50,7 @@ class AssetTransientResidencyTest : public ::testing::Test
             m_Assets->Shutdown();
             m_Assets.reset();
         }
+        m_ReadQueue.reset();
         if (m_JobSystem)
         {
             m_JobSystem->Shutdown();
@@ -79,6 +82,7 @@ class AssetTransientResidencyTest : public ::testing::Test
     std::filesystem::path m_Dir;
     std::filesystem::path m_ModelPath;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_JobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Assets;
     GUID m_Guid;
     uint32 m_UnloadedHandle = 0;

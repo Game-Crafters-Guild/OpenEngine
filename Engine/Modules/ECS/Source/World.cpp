@@ -5,7 +5,9 @@
 #include "ECS/Component/ComponentMigration.h"
 #include "ECS/Components.h"
 #include "ECS/Entity.h"
+#include "ECS/StructuralChangeRefusal.h"
 #include "ECS/ClonePlan.h"
+#include "CloneCopies.h"
 #include "ECS/EntityRemap.h"
 #include "ECS/Query.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
@@ -13,16 +15,19 @@
 #include "Logger/Logger.h"
 #include "Types/FlatMap.h"
 #include "Types/GeometricReserve.h"
+#include "Types/StringUtils.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <cstring>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <typeindex>
-#include <unordered_map>
 
 namespace GameEngine
 {
@@ -33,6 +38,11 @@ namespace
 {
 std::atomic<uint64> g_nextWorldId{1u};
 
+// The cause and the fix of a create that memory refused: the log line and DescribeCreateRefusal state it.
+constexpr std::string_view kOutOfMemorySentence =
+    "the process has no memory for more entities. Remove objects, or build each repeated object from fewer "
+    "entities.";
+
 void ReportRemovalFailure(EntityHandle entity, ComponentTypeId typeId, const char* reason) noexcept
 {
     // Diagnostics must not become a second teardown failure (including OOM).
@@ -41,11 +51,25 @@ void ReportRemovalFailure(EntityHandle entity, ComponentTypeId typeId, const cha
         Logger::Log::Error("[ECS] OnRemove notification threw for entity {}, component {}: {}. "
                            "The entity is still destroyed; cleanup owned by the callback may be "
                            "incomplete, so it must release or transfer its resources without throwing",
-                           entity.id, typeId, reason);
+                           entity.ToString(), typeId, reason);
     }
     catch (...)
     {
     }
+}
+
+// ProcessCommands reads this many buffer pointers under one shared lock, into a stack array.
+constexpr size_t kBuffersPerRead = 32;
+using CommandBufferBatch = std::array<CommandBuffer*, kBuffersPerRead>;
+
+// Copies the pointers of buffers [first, min(first + kBuffersPerRead, end)) to the batch, from
+// slot 0. The caller holds the world's lock.
+void ReadCommandBufferBatch(const std::vector<std::unique_ptr<CommandBuffer>>& buffers, size_t first, size_t end,
+                            CommandBufferBatch& batch)
+{
+    const size_t batchEnd = std::min(first + kBuffersPerRead, end);
+    for (size_t bufferIndex = first; bufferIndex < batchEnd; ++bufferIndex)
+        batch[bufferIndex - first] = buffers[bufferIndex].get();
 }
 
 // Which World is delivering entity-removal notifications on this thread, for
@@ -57,15 +81,20 @@ struct RemovalRecord
     const World* Owner = nullptr;
     EntityHandle Entity{};
     bool All = false;
+    // The text of the refusal; null in a removal notification.
+    const char* Reason = nullptr;
 };
 thread_local RemovalRecord t_Removal;
+
+constexpr const char* kRemovalReentryReason =
+    "Same-world structural mutation is forbidden during entity removal notifications";
 
 struct RemovalScope
 {
     RemovalRecord Saved;
     RemovalScope(const World& owner, EntityHandle entity, bool all) : Saved(t_Removal)
     {
-        t_Removal = RemovalRecord{&owner, entity, all};
+        t_Removal = RemovalRecord{&owner, entity, all, nullptr};
     }
     ~RemovalScope() { t_Removal = Saved; }
     RemovalScope(const RemovalScope&) = delete;
@@ -73,8 +102,8 @@ struct RemovalScope
 };
 } // namespace
 
-// ComponentTypeId is a consteval Hash64 of the normalized type name (ECS/Component/ComponentTypeName.h).
-// A runtime-keyed blob component gets its ID from Hash64(name) in ComponentRegistry.
+// ComponentTypeId is a consteval FNV-1a hash of the normalized type name (ECS/Component/ComponentTypeName.h).
+// A runtime-keyed blob component gets its ID from Hashing::Fnv1a64(name) in ComponentRegistry.
 
 thread_local World::ThreadLocalBuffers World::tlBuffers;
 
@@ -145,7 +174,7 @@ EntityHandle Archetype::RemoveEntityUnsafe(EntityLocation loc)
 {
     // No lock — caller must hold worldMutex.
     if (!m_Table) [[unlikely]]
-        return EntityHandle::Invalid();
+        return EntityHandle{};
 
     EntityHandle moved = m_Table->RemoveEntity(loc);
     // Change signaling: the removal wrote the table's last row into the vacated
@@ -164,7 +193,7 @@ EntityHandle Archetype::RemoveEntityUnsafe(EntityLocation loc)
     return moved;
 }
 
-void Archetype::InitializeTable(const std::unordered_map<ComponentTypeId, std::size_t>& /*componentSizes*/)
+void Archetype::InitializeTable()
 {
     // Build the colocated ArchetypeTable from the registered component sizes. Uses the shared
     // BuildSortedComponentMetas so the column sizing/alignment rule has a single definition (the
@@ -224,7 +253,7 @@ World::World(const WorldConfig& cfg, JobSystem::WorkStealingThreadPool* js)
     , jobSystem(js)
     , config(cfg)
 {
-    entityMetadata.reserve(config.ExpectedEntityCount);
+    entityMetadata.Reserve(config.ExpectedEntityCount);
 
     // Command buffers are created lazily by GetCommandBuffer() on each
     // thread's first deferred op. Eagerly allocating one per worker thread
@@ -251,12 +280,8 @@ World::~World()
     }
     // The weak subscription marker may remain lockable during member teardown.
     // Unsubscribe must resolve the World through the registry, where it is gone.
-    // Do NOT call World::Clear() here — Clear() touches the thread_local
-    // `tlBuffers.PerWorldBuffer` map which may already be destroyed during
-    // process shutdown (TLS destructors can run before static singletons).
-    // Stale entries in other threads' tlBuffers are safe: the key is this
-    // World's monotonic WorldId, which is never reused, so no future lookup
-    // can ever match them.
+    // Do not touch the thread_local `tlBuffers` map here: at process exit it can be destroyed first.
+    // The entries of other threads for this World stay; their key, the WorldId, is never reused.
     //
     // We still want to fire OnRemove hooks so user code can release external
     // resources (asset refs, GPU handles) deterministically. InvokeAllRemoveHooks
@@ -265,7 +290,7 @@ World::~World()
     std::unique_lock lock(worldMutex);
     InvokeAllRemoveHooks();
     archetypes.clear();
-    entityMetadata.clear();
+    entityMetadata.Clear();
     freeIndices.clear();
     componentSizes.clear();
     commandBuffers.clear();
@@ -284,6 +309,13 @@ std::optional<uint64> World::FindLiveEntityHandleEpoch(uint64 worldId)
             return world->m_EntityHandleEpoch;
     }
     return std::nullopt;
+}
+
+bool World::IsEntityHandleRunLive(EntityHandleRun run)
+{
+    if (!run.IsValid())
+        return false;
+    return FindLiveEntityHandleEpoch(run.WorldId) == run.Epoch;
 }
 
 UnresolvedComponentStore& World::GetUnresolvedComponents()
@@ -326,7 +358,7 @@ ComponentHookToken World::InstallComponentHook(ComponentHookKind kind, Component
     storage.Signature.Add(typeId);
     try
     {
-        storage.Hooks.insert_or_assign(typeId, hook);
+        storage.Hooks.InsertOrAssign(typeId, hook);
     }
     catch (...)
     {
@@ -346,10 +378,10 @@ bool World::UnregisterComponentHook(ComponentHookToken token)
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
     auto storage = GetComponentHookStorage(token.m_Kind);
-    auto it = storage.Hooks.find(token.m_Component);
-    if (it == storage.Hooks.end() || it->second.RegistrationId != token.m_RegistrationId)
+    const ComponentHook* hook = storage.Hooks.Find(token.m_Component);
+    if (!hook || hook->RegistrationId != token.m_RegistrationId)
         return false;
-    storage.Hooks.erase(it);
+    storage.Hooks.Erase(token.m_Component);
     storage.Signature.Remove(token.m_Component);
     if (token.m_Kind == ComponentHookKind::Remove)
         RefreshArchetypeRemoveHooks();
@@ -395,7 +427,20 @@ void World::UnregisterLiveComponentHook(ComponentHookToken token)
 void World::CheckRemovalReentry() const
 {
     if (IsRemovingOnThisThread())
-        throw std::logic_error("Same-world structural mutation is forbidden during entity removal notifications");
+        throw std::logic_error(t_Removal.Reason != nullptr ? t_Removal.Reason : kRemovalReentryReason);
+}
+
+StructuralChangeRefusal::StructuralChangeRefusal(const World& world, const char* reason)
+    : m_SavedOwner(t_Removal.Owner), m_SavedEntity(t_Removal.Entity), m_SavedAll(t_Removal.All),
+      m_SavedReason(t_Removal.Reason)
+{
+    // No entity is under removal, so no destroy counts as a duplicate and every structural request throws.
+    t_Removal = RemovalRecord{&world, EntityHandle{}, false, reason};
+}
+
+StructuralChangeRefusal::~StructuralChangeRefusal()
+{
+    t_Removal = RemovalRecord{m_SavedOwner, m_SavedEntity, m_SavedAll, m_SavedReason};
 }
 
 bool World::IsRemovingOnThisThread() const
@@ -419,19 +464,16 @@ void World::InvokeRemoveHooksForEntity(Archetype* archetype, EntityLocation loc,
 
     for (auto typeId : archetype->GetSignature().GetComponents())
     {
-        auto hookIt = m_OnRemoveHooks.find(typeId);
-        if (hookIt == m_OnRemoveHooks.end())
+        const ComponentHook* hook = m_OnRemoveHooks.Find(typeId);
+        if (!hook)
             continue;
 
-        void* ptr = archetype->GetComponentRawAt(
-            static_cast<uint16_t>(loc.ChunkIndex),
-            static_cast<uint16_t>(loc.IndexInChunk),
-            typeId);
+        void* ptr = archetype->GetComponentRawAt(loc, typeId);
         if (ptr)
         {
             try
             {
-                hookIt->second.Invoke(*this, entity, ptr, hookIt->second.UserData);
+                hook->Invoke(*this, entity, ptr, hook->UserData);
             }
             catch (const std::exception& e)
             {
@@ -449,10 +491,10 @@ void World::InvokeAllRemoveHooks()
 {
     // Caller must hold worldMutex. Invokes OnRemove hooks for every entity
     // in every archetype. Used by Clear().
-    if (m_OnRemoveHooks.empty())
+    if (m_OnRemoveHooks.Empty())
         return;
 
-    RemovalScope scope(*this, EntityHandle::Invalid(), true);
+    RemovalScope scope(*this, EntityHandle{}, true);
 
     for (auto& [sig, archetype] : archetypes)
     {
@@ -462,8 +504,8 @@ void World::InvokeAllRemoveHooks()
         auto& table = archetype->GetTable();
         for (auto typeId : archetype->GetSignature().GetComponents())
         {
-            auto hookIt = m_OnRemoveHooks.find(typeId);
-            if (hookIt == m_OnRemoveHooks.end())
+            const ComponentHook* hook = m_OnRemoveHooks.Find(typeId);
+            if (!hook)
                 continue;
 
             int colIdx = table.FindColumnIndex(typeId);
@@ -482,8 +524,7 @@ void World::InvokeAllRemoveHooks()
                 {
                     try
                     {
-                        hookIt->second.Invoke(*this, handles[i], bytePtr + i * hookIt->second.ComponentSize,
-                                              hookIt->second.UserData);
+                        hook->Invoke(*this, handles[i], bytePtr + i * hook->ComponentSize, hook->UserData);
                     }
                     catch (const std::exception& e)
                     {
@@ -502,11 +543,11 @@ void World::InvokeAllRemoveHooks()
 void World::UpdateEntityLocationUnsafe(EntityHandle entity, Archetype* archetype, EntityLocation loc)
 {
     // Caller must already hold worldMutex.
-    if (entity.index >= entityMetadata.size())
+    if (entity.Index >= entityMetadata.Size())
         return;
-    auto& md = entityMetadata[entity.index];
-    md.archetype = archetype;
-    md.SetLocation(loc);
+    auto& metadata = *entityMetadata.At(entity.Index);
+    metadata.archetype = archetype;
+    metadata.SetLocation(loc);
 }
 
 // ============================================================================
@@ -545,31 +586,21 @@ void World::RecordRemovedForSignature(const ComponentSignature& sig, EntityHandl
 
 EntityHandle World::CreateEntity()
 {
-    EntityIndex index;
-    EntityVersion version;
+    EntityIndex index = 0;
+    EntityVersion version = 0;
 
     {
         CheckRemovalReentry();
         std::unique_lock lock(worldMutex);
 
-        if (!freeIndices.empty())
-        {
-            index = freeIndices.back();
-            freeIndices.pop_back();
-            entityMetadata[index].onFreeList = false;
-        }
-        else
-        {
-            index = static_cast<EntityIndex>(entityMetadata.size());
-            entityMetadata.emplace_back();
-        }
+        EntityMetadata* metadata = TryTakeEntitySlot(index);
+        if (!metadata)
+            return EntityHandle{};
 
-        auto& metadata = entityMetadata[index];
-        metadata.version = NextIssuedVersion(index);
-        metadata.alive = true;
-        metadata.archetype = nullptr;
-        metadata.SetLocation(0, 0);
-        version = metadata.version;
+        version = NextIssuedVersion(index, *metadata);
+        metadata->SetVersion(version, true);
+        metadata->archetype = nullptr;
+        metadata->SetLocation({});
     }
 
     entityCount.fetch_add(1, std::memory_order_relaxed);
@@ -577,40 +608,251 @@ EntityHandle World::CreateEntity()
     return EntityHandle(index, version);
 }
 
-EntityVersion World::NextIssuedVersion(EntityIndex index) const
+EntityVersion World::NextIssuedVersion(EntityIndex index, const EntityMetadata& metadata) const
 {
-    EntityVersion issued = entityMetadata[index].version;
+    return static_cast<EntityVersion>(LastIssuedVersion(index, metadata) + 1u);
+}
+
+EntityVersion World::LastIssuedVersion(EntityIndex index, const EntityMetadata& metadata) const
+{
+    EntityVersion issued = metadata.GetVersion();
     if (index < m_IssuedVersionFloor.size())
         issued = std::max(issued, m_IssuedVersionFloor[index]);
-    return static_cast<EntityVersion>(issued + 1u);
+    return issued;
+}
+
+EntityVersion World::LastIssuedVersion(EntityIndex index) const
+{
+    return LastIssuedVersion(index, *entityMetadata.At(index));
+}
+
+bool World::RetireSlotIfSpent(EntityIndex index)
+{
+    if (LastIssuedVersion(index) != kMaxEntityVersion)
+        return false;
+    ++m_RetiredSlotCount;
+    return true;
 }
 
 EntityHandle World::CreateEntityUnsafe()
 {
     // This method assumes worldMutex is already held by the caller
-    EntityIndex index;
+    EntityIndex index = 0;
+    EntityMetadata* metadata = TryTakeEntitySlot(index);
+    if (!metadata)
+        return EntityHandle{};
 
+    const EntityVersion version = NextIssuedVersion(index, *metadata);
+    metadata->SetVersion(version, true);
+    metadata->archetype = nullptr;
+    metadata->SetLocation({});
+
+    entityCount.fetch_add(1, std::memory_order_relaxed);
+
+    return EntityHandle(index, version);
+}
+
+EntityMetadata* World::TryTakeEntitySlot(EntityIndex& index)
+{
     if (!freeIndices.empty())
     {
         index = freeIndices.back();
         freeIndices.pop_back();
-        entityMetadata[index].onFreeList = false;
+        EntityMetadata* metadata = entityMetadata.At(index);
+        metadata->onFreeList = false;
+        return metadata;
     }
-    else
+    // A free index always fits, so the room check runs only where the world issues a new index.
+    if (!HasRoomForEntities(1u))
+        return nullptr;
+    index = static_cast<EntityIndex>(entityMetadata.Size());
+    // EmplaceBack allocates a block before it counts the slot, so a failure leaves the table as it was.
+    try
     {
-        index = static_cast<EntityIndex>(entityMetadata.size());
-        entityMetadata.emplace_back();
+        return &entityMetadata.EmplaceBack();
     }
+    catch (const std::bad_alloc&)
+    {
+    }
+    ReportOutOfMemory();
+    return nullptr;
+}
 
-    auto& metadata = entityMetadata[index];
-    metadata.version = NextIssuedVersion(index);
-    metadata.alive = true;
-    metadata.archetype = nullptr;
-    metadata.SetLocation(0, 0);
+bool World::ReserveSlotsForCreates(std::size_t count)
+{
+    // The creates take the free indexes first, so only the rest need new slots.
+    const std::size_t newSlots = count - std::min(count, freeIndices.size());
+    try
+    {
+        entityMetadata.Reserve(entityMetadata.Size() + newSlots);
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    ReportOutOfMemory();
+    return false;
+}
 
-    entityCount.fetch_add(1, std::memory_order_relaxed);
+bool World::ReserveRowsForCreates(Archetype& archetype, std::size_t count)
+{
+    try
+    {
+        archetype.Reserve(archetype.GetEntityCount() + count);
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    ReportOutOfMemory();
+    return false;
+}
 
-    return EntityHandle(index, entityMetadata[index].version);
+bool World::ReserveRowForCreate(Archetype& archetype)
+{
+    try
+    {
+        archetype.ReserveNextRowUnsafe();
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    ReportOutOfMemory();
+    return false;
+}
+
+bool World::ReserveAddedForCreates(const ComponentSignature& signature, std::size_t count)
+{
+    try
+    {
+        for (ComponentTypeId typeId : m_LifecycleEventSignature.GetComponents())
+        {
+            if (signature.Contains(typeId))
+                m_LifecycleEvents.PrepareAdded(typeId, count);
+        }
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    ReportOutOfMemory();
+    return false;
+}
+
+bool World::ReserveAddedForClone(const ClonePlan& plan)
+{
+    try
+    {
+        for (ComponentTypeId typeId : m_LifecycleEventSignature.GetComponents())
+        {
+            std::size_t added = 0;
+            for (const ClonePlan::Group& group : plan.m_Groups)
+            {
+                if (group.Source && group.Source->GetSignature().Contains(typeId))
+                    added += group.Count;
+            }
+            m_LifecycleEvents.PrepareAdded(typeId, added);
+        }
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+    }
+    ReportOutOfMemory();
+    return false;
+}
+
+void World::ReportOutOfMemory()
+{
+    if (m_OutOfMemoryReported)
+        return;
+    // Writing the line allocates, so it can fail when memory has run out. A failure keeps the refusal
+    // and leaves the flag clear, so the next refusal tries the line again.
+    try
+    {
+        Logger::Log::Error("[ECS] World {} refused an entity at {} entities: {}", m_WorldId,
+                           FormatGroupedInteger(entityCount.load(std::memory_order_relaxed)), kOutOfMemorySentence);
+        m_OutOfMemoryReported = true;
+    }
+    catch (...)
+    {
+    }
+}
+
+std::size_t World::EntityRoomLocked() const
+{
+    return freeIndices.size() + (m_EntityLimit - entityMetadata.Size());
+}
+
+std::size_t World::GetEntityRoom() const
+{
+    std::shared_lock lock(worldMutex);
+    return EntityRoomLocked();
+}
+
+bool World::CheckEntityRoom(std::uint64_t count)
+{
+    std::unique_lock lock(worldMutex);
+    return HasRoomForEntities(count, EntityRoomRefusal::RoomCheck);
+}
+
+std::size_t World::GetRetiredSlotCount() const
+{
+    std::shared_lock lock(worldMutex);
+    return m_RetiredSlotCount;
+}
+
+std::string World::DescribeEntityLimit() const
+{
+    return "the scene needs more than the " + FormatGroupedInteger(m_EntityLimit) +
+           " entities a world holds. Remove objects, or build each repeated object from fewer entities.";
+}
+
+std::string World::DescribeCreateRefusal() const
+{
+    if (GetEntityRoom() == 0)
+        return DescribeEntityLimit();
+    return std::string(kOutOfMemorySentence);
+}
+
+bool World::HasRoomForEntities(std::uint64_t count, EntityRoomRefusal refusal)
+{
+    if (count <= static_cast<std::uint64_t>(EntityRoomLocked()))
+        return true;
+    ReportEntityLimit(count, refusal);
+    return false;
+}
+
+void World::ReportEntityLimit(std::uint64_t requestedCount, EntityRoomRefusal refusal)
+{
+    if (m_EntityLimitReported)
+        return;
+    m_EntityLimitReported = true;
+    const std::string entities = FormatGroupedInteger(entityCount.load(std::memory_order_relaxed));
+    const std::size_t room = EntityRoomLocked();
+    const std::string what =
+        refusal == EntityRoomRefusal::RoomCheck
+            ? FormatGroupedInteger(static_cast<unsigned long long>(requestedCount)) +
+                  (requestedCount == 1u ? " entity before creation (room for "
+                                        : " entities before creation (room for ") +
+                  FormatGroupedInteger(room) + ")"
+            : std::string("an entity");
+    if (m_RetiredSlotCount == 0)
+    {
+        const std::string cause =
+            refusal == EntityRoomRefusal::RoomCheck && requestedCount <= static_cast<std::uint64_t>(m_EntityLimit)
+                ? "the world has room for " + FormatGroupedInteger(room) +
+                      " more. Unload a scene, or remove objects."
+                : DescribeEntityLimit();
+        Logger::Log::Error("[ECS] World {} refused {} at {} entities: {}", m_WorldId, what, entities, cause);
+        return;
+    }
+    Logger::Log::Error("[ECS] World {} refused {} at {} entities: {} of its slots are spent, each by {} "
+                       "entities created in it. Load the scene again or call World::Clear to free them, and reuse "
+                       "short-lived entities instead of destroying and creating them.",
+                       m_WorldId, what, entities, FormatGroupedInteger(m_RetiredSlotCount),
+                       FormatGroupedInteger(kMaxEntityVersion));
 }
 
 // Deferred: queues the destroy to the thread-local command buffer; falls back
@@ -628,7 +870,7 @@ void World::DestroyEntity(EntityHandle entity)
     {
         if (m_DeferStructuralChanges)
         {
-            Logger::Log::Error("[ECS] Command buffer full while deferral is active; destroy of entity {} dropped", entity.id);
+            Logger::Log::Error("[ECS] Command buffer full while deferral is active; destroy of entity {} dropped", entity.ToString());
             return;
         }
 
@@ -645,7 +887,7 @@ void World::DestroyEntityInternal(EntityHandle entity, bool preserveHandle)
         return;
     }
 
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     // Prepare every fallible ECS append before calling user code. A failure
     // here leaves the live row and its external ownership untouched.
     if (!preserveHandle)
@@ -663,7 +905,7 @@ void World::DestroyPreparedEntityInternal(EntityHandle entity, bool preserveHand
 {
     // Caller holds worldMutex and has validated/prepared this retirement. Read
     // the current location: an earlier batch removal may have moved this row.
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     if (metadata.archetype)
     {
         // OnRemove hooks fire before the row is destroyed (live T&).
@@ -678,21 +920,25 @@ void World::DestroyPreparedEntityInternal(EntityHandle entity, bool preserveHand
 
         metadata.archetype->RemoveEntityUnsafe(metadata.GetLocation());
     }
-    metadata.alive = false;
+    metadata.SetAlive(false);
     metadata.archetype = nullptr;
+    const bool retired = RetireSlotIfSpent(entity.Index);
     if (preserveHandle)
     {
         // Keep the index out of freeIndices so undo/redo can revive the same
         // EntityHandle (index+version) via ReviveEntityImmediatePreserveHandle.
-        metadata.SetLocation(0, 0);
+        metadata.SetLocation({});
     }
     else
     {
-        freeIndices.push_back(entity.index);
-        metadata.onFreeList = true;
+        if (!retired)
+        {
+            freeIndices.push_back(entity.Index);
+            metadata.onFreeList = true;
+        }
 
         // The scene loader's preserved overrides describe components this entity no longer has, and
-        // the handle is going back into circulation. Only on this path: the preserve-handle destroy
+        // the slot goes back to the free list or retires. Only on this path: the preserve-handle destroy
         // above is undo/redo parking the same handle for revival, and the overrides must be there
         // when it comes back.
         if (m_UnresolvedComponents)
@@ -744,7 +990,7 @@ void World::DestroyEntitiesImmediate(std::span<const EntityHandle> entities)
         std::size_t removed = 0;
         for (const auto entity : requested)
         {
-            const auto* archetype = entityMetadata[entity.index].archetype;
+            const auto* archetype = entityMetadata.At(entity.Index)->archetype;
             if (archetype && archetype->GetSignature().Contains(typeId))
                 ++removed;
         }
@@ -771,16 +1017,16 @@ bool World::ReviveEntityImmediatePreserveHandle(EntityHandle entity)
 {
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
-    if (entity.index >= entityMetadata.size())
+    if (entity.Index >= entityMetadata.Size())
     {
         return false;
     }
-    auto& metadata = entityMetadata[entity.index];
-    if (metadata.version != entity.version)
+    auto& metadata = *entityMetadata.At(entity.Index);
+    if (metadata.GetVersion() != entity.Version)
     {
         return false;
     }
-    if (metadata.alive)
+    if (metadata.IsAlive())
     {
         return true; // idempotent
     }
@@ -790,19 +1036,24 @@ bool World::ReviveEntityImmediatePreserveHandle(EntityHandle entity)
     // the other free indices, which a snapshot records and a restore brings back.
     if (metadata.onFreeList)
     {
-        const auto freed = std::find(freeIndices.begin(), freeIndices.end(), entity.index);
+        const auto freed = std::find(freeIndices.begin(), freeIndices.end(), entity.Index);
         assert(freed != freeIndices.end() && "a slot marked as on the free list is not on it");
         if (freed != freeIndices.end())
             freeIndices.erase(freed);
         else
             Logger::Log::Error("[ECS] Revive of entity {}: its slot is marked as on the free list but is not on it",
-                               entity.id);
+                               entity.ToString());
         metadata.onFreeList = false;
     }
+    else if (LastIssuedVersion(entity.Index) == kMaxEntityVersion)
+    {
+        // The slot issued its last version, so it retired when this entity died.
+        --m_RetiredSlotCount;
+    }
 
-    metadata.alive = true;
+    metadata.SetAlive(true);
     metadata.archetype = nullptr;
-    metadata.SetLocation(0, 0);
+    metadata.SetLocation({});
     entityCount.fetch_add(1, std::memory_order_relaxed);
     structuralChangeVersion.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -810,13 +1061,7 @@ bool World::ReviveEntityImmediatePreserveHandle(EntityHandle entity)
 
 bool World::IsValid(EntityHandle entity) const
 {
-    if (entity.index >= entityMetadata.size())
-    {
-        return false;
-    }
-
-    const auto& metadata = entityMetadata[entity.index];
-    return metadata.alive && metadata.version == entity.version;
+    return FindLiveMetadata(entity) != nullptr;
 }
 
 Archetype* World::GetOrCreateArchetype(const ComponentSignature& signature)
@@ -828,7 +1073,7 @@ Archetype* World::GetOrCreateArchetype(const ComponentSignature& signature)
     }
 
     auto archetype = std::make_unique<Archetype>(signature, this);
-    archetype->InitializeTable(componentSizes);
+    archetype->InitializeTable();
 
     Archetype* created = archetype.get();
     archetypes[signature] = std::move(archetype);
@@ -935,7 +1180,7 @@ void World::WriteRequiredColumns(Archetype& archetype, EntityLocation loc,
 void World::WriteRequiredDefaultsAfterAdd(EntityHandle entity, const ComponentSignature& from,
                                           Archetype& target, ComponentTypeId added)
 {
-    const EntityMetadata& metadata = entityMetadata[entity.index];
+    const EntityMetadata& metadata = *entityMetadata.At(entity.Index);
     for (const ComponentTypeId id : target.GetSignature().GetComponents())
     {
         if (id == added || from.Contains(id))
@@ -943,7 +1188,7 @@ void World::WriteRequiredDefaultsAfterAdd(EntityHandle entity, const ComponentSi
         const ComponentRegistry::ComponentInfo* info = ComponentRegistry::GetComponentInfo(id);
         if (!info || info->RequirementDefault.empty())
             continue;
-        target.SetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, id,
+        target.SetComponentRawAt(metadata.GetLocation(), id,
                                  info->RequirementDefault.data(), info->RequirementDefault.size());
     }
 }
@@ -959,8 +1204,8 @@ void World::SignalRequiredAdds(EntityHandle entity, const ComponentSignature& fr
         {
             // Looked up per hook: a hook may create entities and move this
             // entity's metadata.
-            const EntityMetadata& metadata = entityMetadata[entity.index];
-            if (void* ptr = metadata.archetype->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, id))
+            const EntityMetadata& metadata = *entityMetadata.At(entity.Index);
+            if (void* ptr = metadata.archetype->GetComponentRawAt(metadata.GetLocation(), id))
             {
                 if (m_AddHookSignature.Contains(id))
                     InvokeAddHook(id, entity, ptr);
@@ -1071,7 +1316,7 @@ bool World::SetEntityEnabledImmediate(EntityHandle entity, bool enabled)
     if (!IsValid(entity))
         return false;
 
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     Archetype* current = metadata.archetype;
     if (!current)
         return false;
@@ -1150,14 +1395,14 @@ bool World::IsParentInactive(const Archetype* archetype, const EntityMetadata& m
 {
     if (m_ParentRelationType == 0 || !archetype->GetSignature().Contains(m_ParentRelationType))
         return false;
-    const void* link = archetype->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, m_ParentRelationType);
+    const void* link = archetype->GetComponentRawAt(metadata.GetLocation(), m_ParentRelationType);
     if (!link)
         return false;
     EntityHandle parent;
     std::memcpy(&parent, static_cast<const uint8_t*>(link) + m_ParentRelationOffset, sizeof(parent));
     if (!IsValid(parent))
         return false;
-    const Archetype* parentArchetype = entityMetadata[parent.index].archetype;
+    const Archetype* parentArchetype = entityMetadata.At(parent.Index)->archetype;
     if (!parentArchetype)
         return false;
     const ComponentSignature& signature = parentArchetype->GetSignature();
@@ -1204,9 +1449,9 @@ void World::BuildDisabledEvents()
         {
             for (EntityHandle entity : m_LifecycleEvents.CurrentAdded(tag))
             {
-                if (!IsValid(entity) || !entityMetadata[entity.index].archetype)
+                if (!IsValid(entity) || !entityMetadata.At(entity.Index)->archetype)
                     continue;
-                const ComponentSignature& signature = entityMetadata[entity.index].archetype->GetSignature();
+                const ComponentSignature& signature = entityMetadata.At(entity.Index)->archetype->GetSignature();
                 const bool off = signature.Contains(events.DisabledTag) || signature.Contains(disabledId) ||
                                  signature.Contains(inHierarchyId);
                 if (off && signature.Contains(events.Component))
@@ -1223,7 +1468,7 @@ void World::InvokeActivityAddHooks(EntityHandle entity, Archetype* archetype,
 {
     if (!m_AddHookSignature.Contains(typeId) && !m_SetHookSignature.Contains(typeId))
         return;
-    void* ptr = archetype->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId);
+    void* ptr = archetype->GetComponentRawAt(metadata.GetLocation(), typeId);
     if (!ptr)
         return;
     if (m_AddHookSignature.Contains(typeId))
@@ -1235,19 +1480,18 @@ void World::InvokeActivityAddHooks(EntityHandle entity, Archetype* archetype,
 void World::InvokeActivityRemoveHooks(EntityHandle entity, Archetype* archetype,
                                       const EntityMetadata& metadata, ComponentTypeId typeId)
 {
-    auto hookIt = m_OnRemoveHooks.find(typeId);
-    if (hookIt == m_OnRemoveHooks.end())
+    const ComponentHook* hook = m_OnRemoveHooks.Find(typeId);
+    if (!hook)
         return;
-    void* ptr = archetype->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId);
+    void* ptr = archetype->GetComponentRawAt(metadata.GetLocation(), typeId);
     if (ptr)
-        hookIt->second.Invoke(*this, entity, ptr, hookIt->second.UserData);
+        hook->Invoke(*this, entity, ptr, hook->UserData);
 }
 
 const std::vector<Archetype::CopyStep>& Archetype::GetOrBakeMovePlan(Archetype* target)
 {
-    auto it = m_MovePlans.find(target);
-    if (it != m_MovePlans.end())
-        return it->second;
+    if (const std::vector<CopyStep>* baked = m_MovePlans.Find(target))
+        return *baked;
 
     std::vector<CopyStep> plan;
     if (HasTable() && target->HasTable())
@@ -1269,7 +1513,7 @@ const std::vector<Archetype::CopyStep>& Archetype::GetOrBakeMovePlan(Archetype* 
             }
         }
     }
-    return m_MovePlans.emplace(target, std::move(plan)).first->second;
+    return m_MovePlans.InsertOrAssign(target, std::move(plan));
 }
 
 void World::MoveEntity(EntityHandle entity, Archetype* from, Archetype* to)
@@ -1277,14 +1521,11 @@ void World::MoveEntity(EntityHandle entity, Archetype* from, Archetype* to)
     if (!from || !to || from == to)
         return;
 
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     EntityLocation fromLoc = metadata.GetLocation();
 
     // Caller always holds worldMutex exclusively, so skip the per-archetype
-    // lock on both add and remove. Previously MoveEntity acquired
-    // from->mutex + to->mutex each transition (~50ns wasted under redundant
-    // locking) — measured 15-20% of the archetype-transition cost on
-    // Remove+Add micro-benchmarks.
+    // lock on both add and remove.
     EntityLocation newLoc = to->AddEntityUnsafe(entity);
 
     // Copy matching component data using the pre-baked plan on the edge.
@@ -1324,23 +1565,17 @@ void World::MoveEntity(EntityHandle entity, Archetype* from, Archetype* to)
 CommandBuffer& World::GetCommandBuffer()
 {
     CheckRemovalReentry();
-    // The thread-local hit needs no lock and no validation: an entry is only
-    // written after its buffer is registered in commandBuffers (below), the
-    // uint64 WorldId key is monotonic and never reused, and buffers live for
-    // the World's entire lifetime — Clear() drains them but never destroys
-    // them; only ~World frees, after which this World is unreachable. The
-    // previous pointer-validation scan (shared_lock + linear compare over all
-    // buffers) ran on every deferred op and could never fail for a live World.
-    auto it = tlBuffers.PerWorldBuffer.find(m_WorldId);
-    if (it != tlBuffers.PerWorldBuffer.end())
+    // The thread-local hit needs no lock: an entry is written only after its buffer is in
+    // commandBuffers, a WorldId is never reused, and the buffers live until ~World.
+    if (CommandBuffer* const* cached = tlBuffers.PerWorldBuffer.Find(m_WorldId))
     {
-        return *it->second;
+        return **cached;
     }
 
     std::unique_lock lock(worldMutex);
     commandBuffers.push_back(std::make_unique<CommandBuffer>(config.CommandBufferSize));
     auto* buf = commandBuffers.back().get();
-    tlBuffers.PerWorldBuffer[m_WorldId] = buf;
+    tlBuffers.PerWorldBuffer.InsertOrAssign(m_WorldId, buf);
     return *buf;
 }
 
@@ -1349,20 +1584,26 @@ void World::ProcessCommands()
     CheckRemovalReentry();
     size_t commandsProcessed = 0;
 
-    // Snapshot buffer pointers under a shared lock so a concurrent
-    // GetCommandBuffer() allocation branch can't reallocate the vector and
-    // invalidate our iterator. CommandBuffer lifetimes are safe because
-    // destruction of the owning unique_ptrs only happens in Clear()/~World(),
-    // which are specified to run only when no other thread is active.
-    std::vector<CommandBuffer*> bufferSnapshot;
+    // Drain the buffers that exist at entry, in index order. Read the pointers in batches under
+    // a shared lock: another thread's GetCommandBuffer() can append to the list and move it.
+    // The list only grows, and only ~World() destroys its buffers, so each index keeps its buffer.
+    CommandBufferBatch bufferBatch{};
+    size_t bufferCount = 0;
     {
         std::shared_lock readLock(worldMutex);
-        bufferSnapshot.reserve(commandBuffers.size());
-        for (const auto& up : commandBuffers) bufferSnapshot.push_back(up.get());
+        bufferCount = commandBuffers.size();
+        ReadCommandBufferBatch(commandBuffers, 0, bufferCount, bufferBatch);
     }
 
-    for (auto* buffer : bufferSnapshot)
+    for (size_t bufferIndex = 0; bufferIndex < bufferCount; ++bufferIndex)
     {
+        const size_t batchSlot = bufferIndex % kBuffersPerRead;
+        if (batchSlot == 0 && bufferIndex > 0)
+        {
+            std::shared_lock readLock(worldMutex);
+            ReadCommandBufferBatch(commandBuffers, bufferIndex, bufferCount, bufferBatch);
+        }
+        CommandBuffer* buffer = bufferBatch[batchSlot];
         Command cmd;
         // The cap check must precede TryPop: popping first dequeues a command
         // that the failed cap check would then silently discard (one lost per
@@ -1453,7 +1694,7 @@ bool World::HasComponent(EntityHandle entity, ComponentTypeId typeId) const
     if (!IsValid(entity))
         return false;
 
-    const Archetype* archetype = entityMetadata[entity.index].archetype;
+    const Archetype* archetype = entityMetadata.At(entity.Index)->archetype;
     return archetype && archetype->GetSignature().Contains(typeId);
 }
 
@@ -1468,7 +1709,7 @@ bool World::CaptureComponentBytes(EntityHandle entity,
     if (!IsValid(entity))
         return false;
 
-    const auto& metadata = entityMetadata[entity.index];
+    const auto& metadata = *entityMetadata.At(entity.Index);
     Archetype* archetype = metadata.archetype;
     if (!archetype)
         return false;
@@ -1480,7 +1721,7 @@ bool World::CaptureComponentBytes(EntityHandle entity,
     if (!handler)
         return false;
 
-    outBytes = handler->SerializeComponent(archetype, metadata.chunkIndex, metadata.indexInChunk);
+    outBytes = handler->SerializeComponent(archetype, metadata.GetLocation());
 
     if (outBytes.size() != handler->GetComponentSize())
     {
@@ -1504,7 +1745,7 @@ bool World::ReadComponentBytes(EntityHandle entity,
     if (!IsValid(entity))
         return false;
 
-    const auto& metadata = entityMetadata[entity.index];
+    const auto& metadata = *entityMetadata.At(entity.Index);
     const Archetype* archetype = metadata.archetype;
     if (!archetype)
         return false;
@@ -1520,7 +1761,7 @@ bool World::ReadComponentBytes(EntityHandle entity,
     if (!dest || destCap == 0)
         return true; // size query only
 
-    const void* src = archetype->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId);
+    const void* src = archetype->GetComponentRawAt(metadata.GetLocation(), typeId);
     if (!src)
     {
         outSize = 0;
@@ -1536,13 +1777,9 @@ bool World::ApplyComponentBytesImmediate(EntityHandle entity,
                                          const std::vector<uint8_t>& bytes)
 {
     CheckRemovalReentry();
-    // IsValid reads entityMetadata.size() and indexes into the vector — racey
-    // against a concurrent CreateEntity that emplace_back's. Guard the read
-    // with a shared_lock, then release it before dispatching to the handler
-    // (the handler takes its own unique_lock internally, so holding shared
-    // here would deadlock). The entity could still go invalid between the
-    // two locks; the handler validates again under its own unique_lock and
-    // no-ops on a destroyed entity.
+    // A create or a destroy writes a slot's alive flag and version, so IsValid runs under the shared lock.
+    // The handler takes the unique lock, so the shared lock ends first; the handler checks the entity again
+    // and does nothing for a destroyed one.
     {
         std::shared_lock readLock(worldMutex);
         if (!IsValid(entity))
@@ -1593,13 +1830,13 @@ bool World::AddOrSetComponentBytesInternal(EntityHandle entity,
     if (!IsValid(entity))
         return false;
 
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     Archetype* current = metadata.archetype;
 
     // Data-only update fast path (no structural change) — SET semantics.
     if (current && current->GetSignature().Contains(typeId))
     {
-        current->SetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId, data, sizeBytes);
+        current->SetComponentRawAt(metadata.GetLocation(), typeId, data, sizeBytes);
 
         // Change signaling: the P-1-unified body makes this the singular
         // data-only-set stamp site (typed immediate, ABI byte-sets, deferred
@@ -1618,7 +1855,7 @@ bool World::AddOrSetComponentBytesInternal(EntityHandle entity,
         // OnSet fires on value update
         if (m_SetHookSignature.Contains(typeId))
         {
-            void* ptr = current->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId);
+            void* ptr = current->GetComponentRawAt(metadata.GetLocation(), typeId);
             if (ptr)
                 InvokeSetHook(typeId, entity, ptr);
         }
@@ -1659,7 +1896,7 @@ bool World::AddOrSetComponentBytesInternal(EntityHandle entity,
     static const ComponentSignature kNoComponents;
     const ComponentSignature& from = current ? current->GetSignature() : kNoComponents;
     WriteRequiredDefaultsAfterAdd(entity, from, *target, typeId);
-    target->SetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId, data, sizeBytes);
+    target->SetComponentRawAt(metadata.GetLocation(), typeId, data, sizeBytes);
 
     // Requirements signal before the type that required them, every column
     // already holding its value.
@@ -1668,8 +1905,8 @@ bool World::AddOrSetComponentBytesInternal(EntityHandle entity,
     // Invoke OnAdd and OnSet hooks
     if (m_AddHookSignature.Contains(typeId) || m_SetHookSignature.Contains(typeId))
     {
-        const EntityMetadata& location = entityMetadata[entity.index];
-        void* ptr = location.archetype->GetComponentRawAt(location.chunkIndex, location.indexInChunk, typeId);
+        const EntityMetadata& location = *entityMetadata.At(entity.Index);
+        void* ptr = location.archetype->GetComponentRawAt(location.GetLocation(), typeId);
         if (ptr)
         {
             if (m_AddHookSignature.Contains(typeId))
@@ -1750,10 +1987,10 @@ bool World::SetComponentBytesFromScriptImmediate(EntityHandle entity,
         heapTarget.resize(sizeBytes);
         merged = heapTarget.data();
     }
-    const EntityMetadata& metadata = entityMetadata[entity.index];
+    const EntityMetadata& metadata = *entityMetadata.At(entity.Index);
     const Archetype* archetype = metadata.archetype;
     const void* current = archetype && archetype->GetSignature().Contains(typeId)
-                              ? archetype->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId)
+                              ? archetype->GetComponentRawAt(metadata.GetLocation(), typeId)
                               : nullptr;
     if (current)
     {
@@ -1784,7 +2021,7 @@ World::RemoveComponentResult World::RemoveComponentInternal(EntityHandle entity,
     if (!IsValid(entity))
         return RemoveComponentResult::InvalidEntity;
 
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     Archetype* current = metadata.archetype;
     if (!current)
         return RemoveComponentResult::InvalidEntity;
@@ -1799,7 +2036,7 @@ World::RemoveComponentResult World::RemoveComponentInternal(EntityHandle entity,
         const ComponentRegistry::ComponentInfo* removedInfo = ComponentRegistry::GetComponentInfo(typeId);
         const ComponentRegistry::ComponentInfo* requirerInfo = ComponentRegistry::GetComponentInfo(requirer);
         Logger::Log::Error("[ECS] Cannot remove {} from entity {}: its {} requires it. Remove {} first.",
-                           removedInfo ? removedInfo->Name : std::to_string(typeId), entity.id,
+                           removedInfo ? removedInfo->Name : std::to_string(typeId), entity.ToString(),
                            requirerInfo ? requirerInfo->Name : std::to_string(requirer),
                            requirerInfo ? requirerInfo->Name : std::to_string(requirer));
         return RemoveComponentResult::RequiredByAnother;
@@ -1807,13 +2044,12 @@ World::RemoveComponentResult World::RemoveComponentInternal(EntityHandle entity,
 
     // Invoke OnRemove hook for the specific component being removed —
     // before the data is destroyed (live T&).
-    auto hookIt = m_OnRemoveHooks.find(typeId);
-    if (hookIt != m_OnRemoveHooks.end())
+    if (const ComponentHook* hook = m_OnRemoveHooks.Find(typeId))
     {
-        void* ptr = current->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, typeId);
+        void* ptr = current->GetComponentRawAt(metadata.GetLocation(), typeId);
         if (ptr)
         {
-            hookIt->second.Invoke(*this, entity, ptr, hookIt->second.UserData);
+            hook->Invoke(*this, entity, ptr, hook->UserData);
         }
     }
 
@@ -1871,8 +2107,8 @@ void World::MigrateArchetypeInstances(Archetype& arch, ComponentTypeId id,
         const uint32_t count = chunk.GetCount();
         for (uint32_t i = 0; i < count; ++i)
         {
-            const EntityHandle e = chunk.GetEntityHandles()[i];
-            const EntityLocation newLoc = newTable.AddEntity(e);
+            const EntityHandle entity = chunk.GetEntityHandles()[i];
+            const EntityLocation newLoc = newTable.AddEntity(entity);
             // Re-fetch the chunk span after AddEntity (it may have grown m_Chunks).
             ArchetypeChunk& newChunk = newTable.GetChunks()[newLoc.ChunkIndex];
 
@@ -1891,11 +2127,11 @@ void World::MigrateArchetypeInstances(Archetype& arch, ComponentTypeId id,
                     std::memcpy(dst + move.DstOffset, src + move.SrcOffset, move.Size);
             }
 
-            EntityMetadata& md = entityMetadata[e.index];
-            md.archetype = &arch;
-            // Checked overload — asserts in debug if a grown layout's smaller per-chunk capacity
-            // pushes a chunk/slot index past the uint16 metadata field, rather than silently truncating.
-            md.SetLocation(newLoc);
+            EntityMetadata& metadata = *entityMetadata.At(entity.Index);
+            metadata.archetype = &arch;
+            // The new table throws at its chunk limit, so the location fits the location word of the slot
+            // record also when a grown layout holds fewer rows per chunk.
+            metadata.SetLocation(newLoc);
         }
     }
 
@@ -1986,7 +2222,7 @@ bool World::MigrateComponentLayout(const ComponentLayoutChange& change)
     // every iteration, and the archetype set it matches is unchanged.
     for (auto& [sig, archPtr] : archetypes)
         if (archPtr)
-            archPtr->m_MovePlans.clear();
+            archPtr->m_MovePlans.Clear();
     structuralChangeVersion.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -2124,12 +2360,12 @@ void World::GetAliveEntitiesSnapshot(std::vector<EntityHandle>& out) const
     out.clear();
     out.reserve(entityCount.load(std::memory_order_relaxed));
 
-    for (EntityIndex idx = 0; idx < static_cast<EntityIndex>(entityMetadata.size()); ++idx)
+    for (EntityIndex index = 0; index < static_cast<EntityIndex>(entityMetadata.Size()); ++index)
     {
-        const auto& md = entityMetadata[idx];
-        if (!md.alive)
+        const auto& metadata = *entityMetadata.At(index);
+        if (!metadata.IsAlive())
             continue;
-        out.emplace_back(idx, md.version);
+        out.emplace_back(index, metadata.GetVersion());
     }
 }
 
@@ -2154,15 +2390,18 @@ void World::Clear()
 
     archetypes.clear();
     m_ArchetypeMatches->Clear();
-    entityMetadata.clear();
+    entityMetadata.Clear();
     freeIndices.clear();
     entityCount.store(0);
     structuralChangeVersion.fetch_add(1);
     ++m_WorldGeneration; // Invalidate thread_local archetype caches in CreateHandle
     m_EntityHandleEpoch = ++m_LastEntityHandleEpoch;
     m_IssuedVersionFloor.clear();
+    m_RetiredSlotCount = 0;
+    m_EntityLimitReported = false;
+    m_OutOfMemoryReported = false;
     bulkOperationMode = false;
-    m_Singletons.clear();
+    m_Singletons.Clear();
 
     // Preserved scene components and field overrides are keyed by EntityHandle; entity indices are
     // recycled after Clear (versions restart with the metadata array), so a
@@ -2184,12 +2423,6 @@ void World::Clear()
     // bumps the generation consumers key their full-reset on. OnRemove
     // hooks still fired per-entity above (HookParity carves out Clear).
     m_LifecycleEvents.SignalReset();
-
-    // Reset thread-local buffer mapping for this World on the caller's thread.
-    // Other threads' entries stay valid: their buffers were drained above but
-    // never destroyed (only ~World frees them), and uint64 WorldId keys are
-    // immune to address reuse.
-    tlBuffers.PerWorldBuffer.erase(m_WorldId);
 }
 
 // BATCH CREATION IMPLEMENTATIONS
@@ -2201,37 +2434,21 @@ std::vector<EntityHandle> World::CreateBatchHandle(size_t count)
 
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
+    if (!HasRoomForEntities(count) || !ReserveSlotsForCreates(count))
+        return entities;
 
-    size_t currentSize = entityMetadata.size();
-    size_t requiredSize = currentSize + count;
-    if (requiredSize > entityMetadata.capacity())
+    for (size_t countIndex = 0; countIndex < count; ++countIndex)
     {
-        entityMetadata.reserve(static_cast<size_t>(requiredSize * config.ArchetypeGrowthFactor));
-    }
+        EntityIndex index = 0;
+        EntityMetadata* metadata = TryTakeEntitySlot(index);
+        assert(metadata != nullptr && "the room check and the slot reserve admitted a batch that TryTakeEntitySlot refused");
 
-    for (size_t i = 0; i < count; ++i)
-    {
-        EntityIndex index;
+        const EntityVersion version = NextIssuedVersion(index, *metadata);
+        metadata->SetVersion(version, true);
+        metadata->archetype = nullptr;
+        metadata->SetLocation({});
 
-        if (!freeIndices.empty())
-        {
-            index = freeIndices.back();
-            freeIndices.pop_back();
-            entityMetadata[index].onFreeList = false;
-        }
-        else
-        {
-            index = static_cast<EntityIndex>(entityMetadata.size());
-            entityMetadata.emplace_back();
-        }
-
-        auto& metadata = entityMetadata[index];
-        metadata.version = NextIssuedVersion(index);
-        metadata.alive = true;
-        metadata.archetype = nullptr;
-        metadata.SetLocation(0, 0);
-
-        entities.emplace_back(index, metadata.version);
+        entities.emplace_back(index, version);
     }
 
     entityCount.fetch_add(count, std::memory_order_relaxed);
@@ -2262,7 +2479,7 @@ void World::ReserveEntities(size_t count)
 {
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
-    entityMetadata.reserve(count);
+    entityMetadata.Reserve(count);
 
     if (config.EnableDebugLogging)
     {
@@ -2305,28 +2522,19 @@ EntityHandle World::CreateDirect()
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
 
-    EntityIndex index;
-    if (!freeIndices.empty())
-    {
-        index = freeIndices.back();
-        freeIndices.pop_back();
-        entityMetadata[index].onFreeList = false;
-    }
-    else
-    {
-        index = static_cast<EntityIndex>(entityMetadata.size());
-        entityMetadata.emplace_back();
-    }
+    EntityIndex index = 0;
+    EntityMetadata* metadata = TryTakeEntitySlot(index);
+    if (!metadata)
+        return EntityHandle{};
 
-    auto& metadata = entityMetadata[index];
-    metadata.version = NextIssuedVersion(index);
-    metadata.alive = true;
-    metadata.archetype = nullptr;
-    metadata.SetLocation(0, 0);
+    const EntityVersion version = NextIssuedVersion(index, *metadata);
+    metadata->SetVersion(version, true);
+    metadata->archetype = nullptr;
+    metadata->SetLocation({});
 
     entityCount.fetch_add(1, std::memory_order_relaxed);
 
-    return EntityHandle(index, metadata.version);
+    return EntityHandle(index, version);
 }
 
 Archetype* World::GetEntityArchetype(EntityHandle entity) const
@@ -2338,7 +2546,7 @@ Archetype* World::GetEntityArchetype(EntityHandle entity) const
         return nullptr;
     }
 
-    return entityMetadata[entity.index].archetype;
+    return entityMetadata.At(entity.Index)->archetype;
 }
 
 uint64 World::GetEntityColumnVersion(EntityHandle entity, ComponentTypeId typeId) const
@@ -2350,7 +2558,7 @@ uint64 World::GetEntityColumnVersion(EntityHandle entity, ComponentTypeId typeId
         return 0;
     }
 
-    const auto& metadata = entityMetadata[entity.index];
+    const auto& metadata = *entityMetadata.At(entity.Index);
     if (!metadata.archetype)
     {
         return 0;
@@ -2379,25 +2587,20 @@ void World::StampComponentWriteBatch(const EntityHandle* entities, std::size_t c
     const uint64_t version = NextGlobalSystemVersion();
     const Archetype* runArchetype = nullptr;
     uint32_t runChunk = 0;
-    for (std::size_t i = 0; i < count; ++i)
+    for (std::size_t index = 0; index < count; ++index)
     {
-        const EntityHandle entity = entities[i];
-        if (!IsValid(entity))
+        const EntityMetadata* metadata = FindLiveMetadata(entities[index]);
+        if (!metadata || !metadata->archetype)
         {
             continue;
         }
-        const auto& metadata = entityMetadata[entity.index];
-        if (!metadata.archetype)
+        if (metadata->archetype == runArchetype && metadata->chunkIndex == runChunk)
         {
             continue;
         }
-        if (metadata.archetype == runArchetype && metadata.chunkIndex == runChunk)
-        {
-            continue;
-        }
-        runArchetype = metadata.archetype;
-        runChunk = metadata.chunkIndex;
-        metadata.archetype->StampColumnVersion(metadata.chunkIndex, typeId, version);
+        runArchetype = metadata->archetype;
+        runChunk = metadata->chunkIndex;
+        metadata->archetype->StampColumnVersion(metadata->chunkIndex, typeId, version);
     }
 }
 
@@ -2408,20 +2611,24 @@ EntityHandle World::CloneEntity(EntityHandle source)
 
     if (!IsValid(source))
     {
-        Logger::Log::Warning("[ECS] Cannot clone invalid entity {}", source.id);
+        Logger::Log::Warning("[ECS] Cannot clone invalid entity {}", source.ToString());
         return EntityHandle{};
     }
 
-    Archetype* sourceArchetype = entityMetadata[source.index].archetype;
-    EntityLocation sourceLoc = entityMetadata[source.index].GetLocation();
+    Archetype* sourceArchetype = entityMetadata.At(source.Index)->archetype;
+    EntityLocation sourceLocation = entityMetadata.At(source.Index)->GetLocation();
 
     if (!sourceArchetype)
     {
         return CreateEntityUnsafe();
     }
 
+    if (!ReserveRowForCreate(*sourceArchetype) || !ReserveAddedForCreates(sourceArchetype->GetSignature(), 1))
+        return EntityHandle{};
     EntityHandle newHandle = CreateEntityUnsafe();
-    auto& metadata = entityMetadata[newHandle.index];
+    if (!newHandle.IsValid())
+        return newHandle;
+    auto& metadata = *entityMetadata.At(newHandle.Index);
     metadata.archetype = sourceArchetype;
     EntityLocation newLoc = sourceArchetype->AddEntityUnsafe(newHandle);
     metadata.SetLocation(newLoc);
@@ -2430,10 +2637,10 @@ EntityHandle World::CloneEntity(EntityHandle source)
     if (sourceArchetype->HasTable())
     {
         auto chunks = sourceArchetype->GetTable().GetChunks();
-        if (sourceLoc.ChunkIndex < chunks.size() && newLoc.ChunkIndex < chunks.size())
+        if (sourceLocation.ChunkIndex < chunks.size() && newLoc.ChunkIndex < chunks.size())
         {
             ArchetypeChunk::CopyRow(
-                chunks[sourceLoc.ChunkIndex], sourceLoc.IndexInChunk,
+                chunks[sourceLocation.ChunkIndex], sourceLocation.IndexInChunk,
                 chunks[newLoc.ChunkIndex], newLoc.IndexInChunk);
         }
     }
@@ -2458,17 +2665,17 @@ void World::CopyComponent(EntityHandle source, EntityHandle target, ComponentTyp
         return;
     }
 
-    auto* sourceArchetype = entityMetadata[source.index].archetype;
+    auto* sourceArchetype = entityMetadata.At(source.Index)->archetype;
     if (!sourceArchetype)
     {
         Logger::Log::Warning("[ECS] Cannot copy component - source entity has no archetype");
         return;
     }
 
-    auto& sourceMd = entityMetadata[source.index];
-    auto& targetMd = entityMetadata[target.index];
+    auto& sourceMetadata = *entityMetadata.At(source.Index);
+    auto& targetMetadata = *entityMetadata.At(target.Index);
 
-    if (!sourceMd.archetype || !targetMd.archetype)
+    if (!sourceMetadata.archetype || !targetMetadata.archetype)
     {
         Logger::Log::Warning("[ECS] Cannot copy component - invalid archetype for source or target entity");
         return;
@@ -2478,11 +2685,11 @@ void World::CopyComponent(EntityHandle source, EntityHandle target, ComponentTyp
     auto* handler = ComponentRegistry::GetHandler(typeId);
     if (handler)
     {
-        handler->CopyComponent(sourceMd.archetype, sourceMd.chunkIndex, sourceMd.indexInChunk,
-                               targetMd.archetype, targetMd.chunkIndex, targetMd.indexInChunk);
+        handler->CopyComponent(sourceMetadata.archetype, sourceMetadata.GetLocation(),
+                               targetMetadata.archetype, targetMetadata.GetLocation());
         // Change signaling: the handler wrote the target's column directly.
-        targetMd.archetype->StampColumnVersion(targetMd.chunkIndex, typeId,
-                                               NextGlobalSystemVersion());
+        targetMetadata.archetype->StampColumnVersion(targetMetadata.chunkIndex, typeId,
+                                                     NextGlobalSystemVersion());
     }
     else
     {
@@ -2495,10 +2702,9 @@ void World::CopyComponent(EntityHandle source, EntityHandle target, ComponentTyp
 // Format per entity: <version: EntityVersion> <componentCount: uint32_t>
 //                    [<typeId: ComponentTypeId 8 bytes LE><dataSize: uint32_t><data...>]*
 //
-// ComponentTypeId is the consteval Hash64 of the normalized type name
-// (Phase 1b). The same component name produces the same 8-byte hash on every
-// compiler and platform — scenes saved on one OS load identically on another
-// without a translation layer.
+// ComponentTypeId is the consteval FNV-1a hash of the normalized type name.
+// The same component name produces the same 8-byte hash on every compiler and
+// platform, so a scene saved on one OS loads identically on another.
 
 std::vector<uint8_t> World::SerializeEntityUnsafe(EntityHandle entity) const
 {
@@ -2507,10 +2713,10 @@ std::vector<uint8_t> World::SerializeEntityUnsafe(EntityHandle entity) const
         return {};
     }
 
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     std::vector<uint8_t> result;
 
-    EntityVersion version = entity.version;
+    EntityVersion version = entity.Version;
     result.insert(result.end(), reinterpret_cast<const uint8_t*>(&version),
                   reinterpret_cast<const uint8_t*>(&version) + sizeof(version));
 
@@ -2529,7 +2735,7 @@ std::vector<uint8_t> World::SerializeEntityUnsafe(EntityHandle entity) const
         auto* handler = ComponentRegistry::GetHandler(typeId);
         if (handler)
         {
-            auto componentData = handler->SerializeComponent(metadata.archetype, metadata.chunkIndex, metadata.indexInChunk);
+            auto componentData = handler->SerializeComponent(metadata.archetype, metadata.GetLocation());
             auto dataSize = static_cast<uint32_t>(componentData.size());
 
             result.insert(result.end(), reinterpret_cast<const uint8_t*>(&dataSize),
@@ -2552,7 +2758,7 @@ EntityHandle World::DeserializeEntity(std::span<const uint8_t> data, EntityHandl
 {
     if (data.size() < sizeof(EntityVersion) + sizeof(uint32_t))
     {
-        return EntityHandle::Invalid();
+        return EntityHandle{};
     }
 
     size_t offset = 0;
@@ -2612,17 +2818,17 @@ std::string World::GetEntityAsJsonUnsafe(EntityHandle entity) const
         return "{}";
     }
 
-    auto& metadata = entityMetadata[entity.index];
+    auto& metadata = *entityMetadata.At(entity.Index);
     if (!metadata.archetype)
     {
-        return "{\"entity\":{\"index\":" + std::to_string(entity.index) +
-               ",\"version\":" + std::to_string(entity.version) + ",\"components\":[]}}";
+        return "{\"entity\":{\"index\":" + std::to_string(entity.Index) +
+               ",\"version\":" + std::to_string(entity.Version) + ",\"components\":[]}}";
     }
 
     std::ostringstream json;
     json << "{\"entity\":{";
-    json << "\"index\":" << entity.index << ",";
-    json << "\"version\":" << entity.version << ",";
+    json << "\"index\":" << entity.Index << ",";
+    json << "\"version\":" << entity.Version << ",";
     json << "\"components\":[";
 
     auto& signature = metadata.archetype->GetSignature();
@@ -2635,7 +2841,7 @@ std::string World::GetEntityAsJsonUnsafe(EntityHandle entity) const
         auto* handler = ComponentRegistry::GetHandler(typeId);
         if (handler)
         {
-            json << handler->GetComponentAsJson(metadata.archetype, metadata.chunkIndex, metadata.indexInChunk);
+            json << handler->GetComponentAsJson(metadata.archetype, metadata.GetLocation());
         }
         first = false;
     }
@@ -2653,7 +2859,7 @@ std::string World::GetEntityAsJson(EntityHandle entity)
 namespace
 {
 constexpr uint32_t kWorldSnapshotMagic = 0x57435345; // ECSW
-constexpr uint32_t kWorldSnapshotVersion = 2;
+constexpr uint32_t kWorldSnapshotVersion = 3;
 
 // True when `archetype` holds a type that declares NotInWorldSnapshot (ComponentFlags.h).
 bool HoldsNotInWorldSnapshotType(const Archetype* archetype)
@@ -2680,25 +2886,25 @@ std::vector<uint8_t> World::SerializeWorld()
         const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
         result.insert(result.end(), bytes, bytes + sizeof(value));
     };
-    // ECSW v2: magic, format version, slot count, free count, entity handle epoch, then
-    // each slot's generation + entity-data length + data (length 0 = dead), then free
-    // indices in allocation order. Dead slots absent from the free list are undo-reserved.
+    // ECSW v3: magic, format version, slot count, free count, entity handle epoch, then
+    // each slot's 4-byte version + entity-data length + data (length 0 = dead), then free
+    // indices in allocation order. Dead slots absent from the free list are undo-reserved or retired.
     // Explicit fields only: archetype pointers/locations are rebuilt, not serialized.
     append(kWorldSnapshotMagic);
     append(kWorldSnapshotVersion);
-    append(static_cast<uint32_t>(entityMetadata.size()));
+    append(static_cast<uint32_t>(entityMetadata.Size()));
     const std::size_t freeCountOffset = result.size();
     append(static_cast<uint32_t>(freeIndices.size()));
     append(m_EntityHandleEpoch);
 
     FlatMap<const Archetype*, bool> skippedArchetypes;
     std::vector<EntityIndex> skippedIndices;
-    for (EntityIndex i = 0; i < entityMetadata.size(); ++i)
+    for (EntityIndex i = 0; i < entityMetadata.Size(); ++i)
     {
-        const auto& metadata = entityMetadata[i];
-        append(metadata.version);
+        const auto& metadata = *entityMetadata.At(i);
+        append(metadata.GetVersion());
         bool skipped = false;
-        if (metadata.alive)
+        if (metadata.IsAlive())
         {
             const bool* known = skippedArchetypes.Find(metadata.archetype);
             skipped = known ? *known
@@ -2712,9 +2918,9 @@ std::vector<uint8_t> World::SerializeWorld()
             skippedIndices.push_back(i);
             append(uint32_t{0});
         }
-        else if (metadata.alive)
+        else if (metadata.IsAlive())
         {
-            EntityHandle entity(i, metadata.version);
+            EntityHandle entity(i, metadata.GetVersion());
             auto entityData = SerializeEntityUnsafe(entity);
             append(static_cast<uint32_t>(entityData.size()));
             result.insert(result.end(), entityData.begin(), entityData.end());
@@ -2760,7 +2966,7 @@ void World::DeserializeWorld(const std::vector<uint8_t>& data)
     uint32_t formatVersion, slotCount, freeCount;
     uint64 handleEpoch;
     if (!read(formatVersion) || formatVersion != kWorldSnapshotVersion || !read(slotCount) || !read(freeCount)
-        || !read(handleEpoch) || slotCount > kEntityIndexMask + 1u || freeCount > slotCount
+        || !read(handleEpoch) || freeCount > slotCount
         || uint64_t{slotCount} * (sizeof(EntityVersion) + sizeof(uint32_t))
            + uint64_t{freeCount} * sizeof(EntityIndex) > data.size() - offset)
         return;
@@ -2777,7 +2983,7 @@ void World::DeserializeWorld(const std::vector<uint8_t>& data)
     {
         EntityVersion version;
         uint32_t dataSize;
-        if (!read(version) || version > kEntityVersionMask || !read(dataSize)
+        if (!read(version) || version > kMaxEntityVersion || !read(dataSize)
             || dataSize > data.size() - offset)
             return;
         const std::span<const uint8_t> entityData(data.data() + offset, dataSize);
@@ -2839,9 +3045,9 @@ void World::DeserializeWorld(const std::vector<uint8_t>& data)
     if (sameRun)
     {
         std::shared_lock lock(worldMutex);
-        issued.resize(entityMetadata.size());
+        issued.resize(entityMetadata.Size());
         for (std::size_t i = 0; i < issued.size(); ++i)
-            issued[i] = static_cast<EntityVersion>(NextIssuedVersion(static_cast<EntityIndex>(i)) - 1u);
+            issued[i] = LastIssuedVersion(static_cast<EntityIndex>(i));
     }
 
     std::unique_ptr<UnresolvedComponentStore> unresolved = std::move(m_UnresolvedComponents);
@@ -2851,7 +3057,7 @@ void World::DeserializeWorld(const std::vector<uint8_t>& data)
         CheckRemovalReentry();
         std::unique_lock lock(worldMutex);
         const std::size_t slotTotal = std::max<std::size_t>(slotCount, issued.size());
-        entityMetadata.resize(slotTotal);
+        entityMetadata.GrowTo(slotTotal);
         std::vector<EntityVersion> floors;
         // Slots past the snapshot's go back on the free list below its own free indices, lowest
         // index popped first, so the next creates take the indices they would have taken.
@@ -2862,22 +3068,29 @@ void World::DeserializeWorld(const std::vector<uint8_t>& data)
         for (std::size_t i = 0; i < slotTotal; ++i)
         {
             const EntityVersion issuedVersion = i < issued.size() ? issued[i] : EntityVersion{0};
-            auto& metadata = entityMetadata[i];
+            auto& metadata = *entityMetadata.At(i);
             metadata.onFreeList = i >= slotCount || isFree[i];
             if (metadata.onFreeList)
             {
-                metadata.version = std::max(i < slotCount ? slots[i].Version : EntityVersion{0}, issuedVersion);
-                metadata.alive = false;
+                metadata.SetVersion(std::max(i < slotCount ? slots[i].Version : EntityVersion{0}, issuedVersion), false);
+                // A free slot that issued its last version retires instead.
+                if (metadata.GetVersion() == kMaxEntityVersion)
+                {
+                    metadata.onFreeList = false;
+                    ++m_RetiredSlotCount;
+                }
                 continue;
             }
-            metadata.version = slots[i].Version;
-            metadata.alive = !slots[i].Data.empty();
-            if (issuedVersion > metadata.version)
+            metadata.SetVersion(slots[i].Version, !slots[i].Data.empty());
+            if (issuedVersion > metadata.GetVersion())
             {
                 floors.resize(slotTotal, EntityVersion{0});
                 floors[i] = issuedVersion;
             }
+            if (!metadata.IsAlive() && std::max(metadata.GetVersion(), issuedVersion) == kMaxEntityVersion)
+                ++m_RetiredSlotCount;
         }
+        std::erase_if(freeIndices, [this](EntityIndex index) { return !entityMetadata.At(index)->onFreeList; });
         entityCount.store(aliveCount, std::memory_order_relaxed);
         m_IssuedVersionFloor = std::move(floors);
         if (sameRun)
@@ -2895,8 +3108,8 @@ void World::DeserializeWorld(const std::vector<uint8_t>& data)
         // not free) keeps its entries, as the preserve-handle destroy does.
         const auto isStale = [&](EntityHandle entity)
         {
-            return entity.index >= slotCount || slots[entity.index].Version != entity.version ||
-                   isFree[entity.index];
+            return entity.Index >= slotCount || slots[entity.Index].Version != entity.Version ||
+                   isFree[entity.Index];
         };
         std::erase_if(m_UnresolvedComponents->Map(), [&](const auto& entry) { return isStale(entry.first); });
         std::erase_if(m_UnresolvedComponents->FieldMap(),
@@ -2915,14 +3128,14 @@ std::string World::GetWorldAsJson()
     json << "\"entities\":[";
 
     bool first = true;
-    for (EntityIndex i = 0; i < entityMetadata.size(); ++i)
+    for (EntityIndex i = 0; i < entityMetadata.Size(); ++i)
     {
-        const auto& metadata = entityMetadata[i];
-        if (metadata.alive)
+        const auto& metadata = *entityMetadata.At(i);
+        if (metadata.IsAlive())
         {
             if (!first)
                 json << ",";
-            EntityHandle entity(i, metadata.version);
+            EntityHandle entity(i, metadata.GetVersion());
             json << GetEntityAsJsonUnsafe(entity);
             first = false;
         }
@@ -2958,14 +3171,18 @@ EntityHandle World::CreateFromBundleHandle(const ComponentBundle& bundle)
     ComponentSignature withRequired = signature;
     AddRequiredClosure(withRequired);
     Archetype* archetype = GetOrCreateArchetype(withRequired);
+    std::vector<RequiredColumn> required;
+    ResolveRequiredColumns(*archetype, signature, required);
 
+    if (!ReserveRowForCreate(*archetype) || !ReserveAddedForCreates(archetype->GetSignature(), 1))
+        return EntityHandle{};
     EntityHandle entity = CreateEntityUnsafe();
-    auto& metadata = entityMetadata[entity.index];
+    if (!entity.IsValid())
+        return entity;
+    auto& metadata = *entityMetadata.At(entity.Index);
     metadata.archetype = archetype;
     EntityLocation loc = archetype->AddEntityUnsafe(entity);
     metadata.SetLocation(loc);
-    std::vector<RequiredColumn> required;
-    ResolveRequiredColumns(*archetype, signature, required);
     WriteRequiredColumns(*archetype, loc, required);
 
     // Set all components from bundle via type-erased raw write.
@@ -2977,7 +3194,7 @@ EntityHandle World::CreateFromBundleHandle(const ComponentBundle& bundle)
         if (componentData && componentSize > 0)
         {
             archetype->SetComponentRawAt(
-                metadata.chunkIndex, metadata.indexInChunk,
+                metadata.GetLocation(),
                 typeId, componentData, componentSize);
         }
     }
@@ -3002,15 +3219,19 @@ EntityHandle World::CreateFromSignatureHandle(const ComponentSignature& signatur
     ComponentSignature withRequired = signature;
     AddRequiredClosure(withRequired);
     Archetype* archetype = GetOrCreateArchetype(withRequired);
+    std::vector<RequiredColumn> required;
+    ResolveRequiredColumns(*archetype, signature, required);
 
+    if (!ReserveRowForCreate(*archetype) || !ReserveAddedForCreates(archetype->GetSignature(), 1))
+        return EntityHandle{};
     EntityHandle entity = CreateEntityUnsafe();
-    auto& metadata = entityMetadata[entity.index];
+    if (!entity.IsValid())
+        return entity;
+    auto& metadata = *entityMetadata.At(entity.Index);
     metadata.archetype = archetype;
     EntityLocation loc = archetype->AddEntityUnsafe(entity);
     metadata.SetLocation(loc);
 
-    std::vector<RequiredColumn> required;
-    ResolveRequiredColumns(*archetype, signature, required);
     WriteRequiredColumns(*archetype, loc, required);
 
     // Lifecycle events (§6.1 C3): signature-create makes query-visible
@@ -3051,7 +3272,127 @@ void CollectEntityFields(const ComponentSignature& signature, ComponentTypeId pa
         out.push_back({parentType, parentOffset, 1});
 }
 
+// Points each entity of `namedEntities`, which the copy at `position` holds, at its copy in `targets`.
+void RemapNamedEntities(std::vector<std::pair<std::string, EntityHandle>>& namedEntities, const CloneCopies& copies,
+                        std::size_t position, std::span<const EntityHandle> targets)
+{
+    for (auto& [id, named] : namedEntities)
+    {
+        const std::optional<uint32> target = copies.TargetOf(named, position);
+        named = target ? targets[*target] : EntityHandle{};
+    }
+}
+
+// The kept components and kept field lines that a clone of `sources` copied to `targets` in `store`
+// name the copies as an entity field of the rows does: the same copy's entry of a listed entity, else
+// no entity.
+void RemapKeptNamedEntities(std::span<const EntityHandle> sources, std::span<const EntityHandle> targets,
+                            UnresolvedComponentStore& store)
+{
+    const CloneCopies copies(sources);
+    for (std::size_t position = 0; position < targets.size(); ++position)
+    {
+        if (const auto it = store.Map().find(targets[position]); it != store.Map().end())
+        {
+            for (PreservedComponent& kept : it->second)
+                RemapNamedEntities(kept.NamedEntities, copies, position, targets);
+        }
+        if (const auto it = store.FieldMap().find(targets[position]); it != store.FieldMap().end())
+        {
+            for (PreservedField& kept : it->second)
+                RemapNamedEntities(kept.NamedEntities, copies, position, targets);
+        }
+    }
+}
+
+bool NamesAnyOf(EntityHandle value, std::span<const EntityHandle> targets)
+{
+    return value.IsValid() && std::find(targets.begin(), targets.end(), value) != targets.end();
+}
+
+// Sets each entity of `namedEntities` that is one of `targets` to the invalid handle.
+void ClearNamedEntities(std::vector<std::pair<std::string, EntityHandle>>& namedEntities,
+                        std::span<const EntityHandle> targets)
+{
+    for (auto& [id, named] : namedEntities)
+    {
+        if (NamesAnyOf(named, targets))
+            named = EntityHandle{};
+    }
+}
+
 } // namespace
+
+void World::ClearEntityReferences(std::span<const EntityHandle> holders, std::span<const EntityHandle> targets)
+{
+    if (holders.empty() || targets.empty())
+        return;
+    CheckRemovalReentry();
+    std::unique_lock lock(worldMutex);
+    std::vector<EntityFieldSlot> slots;
+    std::vector<std::byte> row;
+    for (const EntityHandle holder : holders)
+    {
+        if (!IsValid(holder))
+            continue;
+        const Archetype* archetype = entityMetadata.At(holder.Index)->archetype;
+        if (!archetype || !archetype->HasTable())
+            continue;
+        slots.clear();
+        CollectEntityFields(archetype->GetSignature(), 0, 0, slots);
+        // The slots of one component are adjacent; each component that names a target is copied once.
+        for (std::size_t first = 0; first < slots.size();)
+        {
+            const ComponentTypeId typeId = slots[first].TypeId;
+            std::size_t end = first;
+            while (end < slots.size() && slots[end].TypeId == typeId)
+                ++end;
+            const IComponentHandler* handler = ComponentRegistry::GetHandler(typeId);
+            const EntityMetadata& metadata = *entityMetadata.At(holder.Index);
+            const auto* bytes =
+                static_cast<const std::byte*>(archetype->GetComponentRawAt(metadata.GetLocation(), typeId));
+            if (typeId != m_ParentRelationType && handler && bytes)
+            {
+                row.assign(bytes, bytes + handler->GetComponentSize());
+                bool cleared = false;
+                for (std::size_t slot = first; slot < end; ++slot)
+                {
+                    for (uint32 i = 0; i < slots[slot].Count; ++i)
+                    {
+                        const uint32 offset = slots[slot].Offset + i * static_cast<uint32>(sizeof(EntityHandle));
+                        EntityHandle value;
+                        std::memcpy(&value, row.data() + offset, sizeof(value));
+                        if (!NamesAnyOf(value, targets))
+                            continue;
+                        const EntityHandle none{};
+                        std::memcpy(row.data() + offset, &none, sizeof(none));
+                        cleared = true;
+                    }
+                }
+                if (cleared)
+                    AddOrSetComponentBytesInternal(holder, typeId, row.data(), row.size());
+            }
+            first = end;
+        }
+    }
+
+    if (!m_UnresolvedComponents)
+        return;
+    UnresolvedComponentStore& store = *m_UnresolvedComponents;
+    for (const EntityHandle holder : holders)
+    {
+        if (const auto it = store.Map().find(holder); it != store.Map().end())
+        {
+            for (PreservedComponent& kept : it->second)
+                ClearNamedEntities(kept.NamedEntities, targets);
+        }
+        if (const auto it = store.FieldMap().find(holder); it != store.FieldMap().end())
+        {
+            for (PreservedField& kept : it->second)
+                ClearNamedEntities(kept.NamedEntities, targets);
+        }
+    }
+}
 
 bool World::PlanClone(std::span<const EntityHandle> entities, ClonePlan& plan) const
 {
@@ -3062,7 +3403,7 @@ bool World::PlanClone(std::span<const EntityHandle> entities, ClonePlan& plan) c
         {
             Logger::Log::Error("[ECS] PlanClone refused entity {}: it is not alive in this world. Plan only live "
                                "entities of the source world",
-                               entity.id);
+                               entity.ToString());
             return false;
         }
     }
@@ -3075,7 +3416,7 @@ bool World::PlanClone(std::span<const EntityHandle> entities, ClonePlan& plan) c
     // One group per source archetype, in first-seen order.
     for (std::size_t position = 0; position < count; ++position)
     {
-        const Archetype* archetype = entityMetadata[entities[position].index].archetype;
+        const Archetype* archetype = entityMetadata.At(entities[position].Index)->archetype;
         auto groupIt = std::find_if(plan.m_Groups.begin(), plan.m_Groups.end(),
                                     [archetype](const ClonePlan::Group& group) { return group.Source == archetype; });
         if (groupIt == plan.m_Groups.end())
@@ -3102,17 +3443,8 @@ bool World::PlanClone(std::span<const EntityHandle> entities, ClonePlan& plan) c
         plan.m_GroupedSources[groupedIndex] = entities[position];
     }
 
-    // The k-th occurrence of an entity is copy k; the positions of each entity in list order.
-    FastHashMap<uint32, std::vector<uint32>> positionsOfEntity;
-    std::vector<uint32> copyOfPosition(count);
-    for (std::size_t position = 0; position < count; ++position)
-    {
-        std::vector<uint32>& positions = positionsOfEntity[entities[position].id];
-        copyOfPosition[position] = static_cast<uint32>(positions.size());
-        positions.push_back(static_cast<uint32>(position));
-    }
-
     // Entity fields name source entities; each names the same copy's entry of that entity.
+    const CloneCopies copies(entities);
     std::vector<std::vector<EntityFieldSlot>> slotsOfGroup(plan.m_Groups.size());
     for (std::size_t group = 0; group < plan.m_Groups.size(); ++group)
     {
@@ -3123,11 +3455,11 @@ bool World::PlanClone(std::span<const EntityHandle> entities, ClonePlan& plan) c
     for (std::size_t position = 0; position < count; ++position)
     {
         const uint32 group = plan.m_GroupOfPosition[position];
-        const EntityMetadata& metadata = entityMetadata[entities[position].index];
+        const EntityMetadata& metadata = *entityMetadata.At(entities[position].Index);
         for (const EntityFieldSlot& slot : slotsOfGroup[group])
         {
             const auto* bytes = static_cast<const std::byte*>(plan.m_Groups[group].Source->GetComponentRawAt(
-                metadata.chunkIndex, metadata.indexInChunk, slot.TypeId));
+                metadata.GetLocation(), slot.TypeId));
             if (!bytes)
                 continue;
             for (uint32 i = 0; i < slot.Count; ++i)
@@ -3135,10 +3467,7 @@ bool World::PlanClone(std::span<const EntityHandle> entities, ClonePlan& plan) c
                 const uint32 offset = slot.Offset + i * static_cast<uint32>(sizeof(EntityHandle));
                 EntityHandle value;
                 std::memcpy(&value, bytes + offset, sizeof(value));
-                uint32 target = ClonePlan::kNoPosition;
-                if (const auto it = positionsOfEntity.find(value.id);
-                    it != positionsOfEntity.end() && copyOfPosition[position] < it->second.size())
-                    target = it->second[copyOfPosition[position]];
+                const uint32 target = copies.TargetOf(value, position).value_or(ClonePlan::kNoPosition);
                 plan.m_FieldTargets.push_back({slot.TypeId, static_cast<uint32>(position), offset, target});
             }
         }
@@ -3156,7 +3485,7 @@ void World::CopyGroupRows(const World& source, const ClonePlan& plan, uint32 gro
     {
         // A signature of tags only has no rows to place.
         for (const EntityHandle entity : targets)
-            entityMetadata[entity.index].archetype = &target;
+            entityMetadata.At(entity.Index)->archetype = &target;
         return;
     }
     // A source world that sized none of the columns has no rows to copy from; the rows stay as placed.
@@ -3169,18 +3498,18 @@ void World::CopyGroupRows(const World& source, const ClonePlan& plan, uint32 gro
         ArchetypeChunk& targetChunk = target.GetTable().GetChunks()[run.ChunkIndex];
         for (uint32 row = 0; row < run.Count; ++row)
         {
-            EntityMetadata& metadata = entityMetadata[targets[placed + row].index];
+            EntityMetadata& metadata = *entityMetadata.At(targets[placed + row].Index);
             metadata.archetype = &target;
             metadata.SetLocation(EntityLocation{run.ChunkIndex, run.FirstIndex + row});
         }
         uint32 copied = sourceChunks.empty() ? run.Count : 0;
         while (copied < run.Count)
         {
-            const EntityLocation from = source.entityMetadata[sources[placed + copied].index].GetLocation();
+            const EntityLocation from = source.entityMetadata.At(sources[placed + copied].Index)->GetLocation();
             uint32 length = 1;
             while (copied + length < run.Count)
             {
-                const EntityLocation next = source.entityMetadata[sources[placed + copied + length].index].GetLocation();
+                const EntityLocation next = source.entityMetadata.At(sources[placed + copied + length].Index)->GetLocation();
                 if (next.ChunkIndex != from.ChunkIndex || next.IndexInChunk != from.IndexInChunk + length)
                     break;
                 ++length;
@@ -3193,7 +3522,36 @@ void World::CopyGroupRows(const World& source, const ClonePlan& plan, uint32 gro
     }
 }
 
-bool World::CreateBatchFromWorld(const World& source, const ClonePlan& plan, EntityRemap& remap)
+void World::UndoCloneTargets(EntityRemap& remap, UnresolvedComponentStore& store)
+{
+    // Each group's rows were appended in plan order to an archetype of its own, so each removal takes
+    // the archetype's last row and moves no other row.
+    for (auto it = remap.m_GroupedTargets.rbegin(); it != remap.m_GroupedTargets.rend(); ++it)
+    {
+        store.EraseEntity(*it);
+        EntityMetadata& metadata = *entityMetadata.At(it->Index);
+        if (metadata.archetype)
+            metadata.archetype->RemoveEntityUnsafe(metadata.GetLocation());
+    }
+    // Reverse take order gives the free list back its order; the caller reserved room for the new slots.
+    for (auto it = remap.m_Targets.rbegin(); it != remap.m_Targets.rend(); ++it)
+    {
+        EntityMetadata& metadata = *entityMetadata.At(it->Index);
+        metadata.SetAlive(false);
+        metadata.archetype = nullptr;
+        if (!RetireSlotIfSpent(it->Index))
+        {
+            freeIndices.push_back(it->Index);
+            metadata.onFreeList = true;
+        }
+    }
+    entityCount.fetch_sub(remap.m_Targets.size(), std::memory_order_relaxed);
+    remap.m_Targets.clear();
+    remap.m_GroupedTargets.clear();
+    remap.m_TargetArchetypes.clear();
+}
+
+CloneResult World::CreateBatchFromWorld(const World& source, const ClonePlan& plan, EntityRemap& remap)
 {
     assert(&source != this && "CreateBatchFromWorld copies between two worlds; use CloneEntity inside one world");
     remap.m_Targets.clear();
@@ -3201,32 +3559,36 @@ bool World::CreateBatchFromWorld(const World& source, const ClonePlan& plan, Ent
     {
         Logger::Log::Error("[ECS] CreateBatchFromWorld refused: the source is this world. Use CloneEntity to copy "
                            "inside one world");
-        return false;
+        return CloneResult::StalePlan;
     }
     const std::size_t count = plan.m_Sources.size();
     if (count == 0)
-        return true;
+        return CloneResult::Created;
     if (source.m_WorldId != plan.m_SourceWorldId)
     {
         Logger::Log::Error("[ECS] CreateBatchFromWorld refused: the plan was built from another world. Build it with "
                            "PlanClone on the source world");
-        return false;
+        return CloneResult::StalePlan;
     }
     for (std::size_t position = 0; position < count; ++position)
     {
         const EntityHandle entity = plan.m_Sources[position];
         if (!source.IsValid(entity) ||
-            source.entityMetadata[entity.index].archetype != plan.m_Groups[plan.m_GroupOfPosition[position]].Source)
+            source.entityMetadata.At(entity.Index)->archetype != plan.m_Groups[plan.m_GroupOfPosition[position]].Source)
         {
             Logger::Log::Error("[ECS] CreateBatchFromWorld refused entity {}: it died or changed archetype after its "
                                "plan was built. Build a new plan with PlanClone; nothing was created",
-                               entity.id);
-            return false;
+                               entity.ToString());
+            return CloneResult::StalePlan;
         }
     }
 
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
+    if (!HasRoomForEntities(count))
+        return CloneResult::NoRoom;
+    if (!ReserveSlotsForCreates(count))
+        return CloneResult::NoMemory;
 
     // The target archetype keeps the source signature: every column is copied, so the
     // source row already holds what its requirements need.
@@ -3254,8 +3616,37 @@ bool World::CreateBatchFromWorld(const World& source, const ClonePlan& plan, Ent
             }
             target = GetOrCreateArchetype(signature);
         }
-        target->Reserve(target->GetEntityCount() + planned.Count);
+        if (!ReserveRowsForCreates(*target, planned.Count))
+        {
+            remap.m_Targets.clear();
+            return CloneResult::NoMemory;
+        }
         remap.m_TargetArchetypes[group] = target;
+    }
+    if (!ReserveAddedForClone(plan))
+    {
+        remap.m_Targets.clear();
+        return CloneResult::NoMemory;
+    }
+
+    // The source's preserved unknown components and fields belong to the rows. Their copy can fail after the
+    // take, so what its rollback needs is allocated here: the store, and room for every slot on the free list.
+    const UnresolvedComponentStore* sourceStore = source.TryGetUnresolvedComponents();
+    UnresolvedComponentStore* store = nullptr;
+    if (sourceStore && (!sourceStore->Empty() || !sourceStore->FieldsEmpty()))
+    {
+        try
+        {
+            freeIndices.reserve(freeIndices.size() + count);
+            store = &GetUnresolvedComponents();
+            store->CopyReferences(*sourceStore);
+        }
+        catch (const std::bad_alloc&)
+        {
+            remap.m_Targets.clear();
+            ReportOutOfMemory();
+            return CloneResult::NoMemory;
+        }
     }
 
     // Handles in plan order, so the k-th entity of a template is created k-th (handle determinism).
@@ -3274,9 +3665,9 @@ bool World::CreateBatchFromWorld(const World& source, const ClonePlan& plan, Ent
     for (const ClonePlan::FieldTarget& field : plan.m_FieldTargets)
     {
         Archetype* target = remap.m_TargetArchetypes[plan.m_GroupOfPosition[field.Position]];
-        const EntityMetadata& metadata = entityMetadata[remap.m_Targets[field.Position].index];
+        const EntityMetadata& metadata = *entityMetadata.At(remap.m_Targets[field.Position].Index);
         auto* bytes =
-            static_cast<std::byte*>(target->GetComponentRawAt(metadata.chunkIndex, metadata.indexInChunk, field.TypeId));
+            static_cast<std::byte*>(target->GetComponentRawAt(metadata.GetLocation(), field.TypeId));
         if (!bytes)
             continue;
         const EntityHandle value =
@@ -3284,14 +3675,20 @@ bool World::CreateBatchFromWorld(const World& source, const ClonePlan& plan, Ent
         std::memcpy(bytes + field.Offset, &value, sizeof(value));
     }
 
-    // The source's preserved unknown components and fields belong to the rows.
-    if (const UnresolvedComponentStore* sourceStore = source.TryGetUnresolvedComponents();
-        sourceStore && (!sourceStore->Empty() || !sourceStore->FieldsEmpty()))
+    if (store)
     {
-        UnresolvedComponentStore& store = GetUnresolvedComponents();
-        for (std::size_t position = 0; position < count; ++position)
-            store.CopyEntity(*sourceStore, plan.m_Sources[position], remap.m_Targets[position]);
-        store.CopyReferences(*sourceStore);
+        try
+        {
+            for (std::size_t position = 0; position < count; ++position)
+                store->CopyEntity(*sourceStore, plan.m_Sources[position], remap.m_Targets[position]);
+            RemapKeptNamedEntities(plan.m_Sources, remap.m_Targets, *store);
+        }
+        catch (const std::bad_alloc&)
+        {
+            UndoCloneTargets(remap, *store);
+            ReportOutOfMemory();
+            return CloneResult::NoMemory;
+        }
     }
 
     for (std::size_t group = 0; group < plan.m_Groups.size(); ++group)
@@ -3303,7 +3700,7 @@ bool World::CreateBatchFromWorld(const World& source, const ClonePlan& plan, Ent
     }
 
     structuralChangeVersion.fetch_add(1, std::memory_order_relaxed);
-    return true;
+    return CloneResult::Created;
 }
 
 std::vector<EntityHandle> World::CreateBatchFromBundle(size_t count, const ComponentBundle& bundle)
@@ -3312,6 +3709,8 @@ std::vector<EntityHandle> World::CreateBatchFromBundle(size_t count, const Compo
 
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);
+    if (!HasRoomForEntities(count) || !ReserveSlotsForCreates(count))
+        return {};
 
     for (ComponentTypeId typeId : signature.GetComponents())
     {
@@ -3322,7 +3721,8 @@ std::vector<EntityHandle> World::CreateBatchFromBundle(size_t count, const Compo
     AddRequiredClosure(withRequired);
     Archetype* archetype = GetOrCreateArchetype(withRequired);
 
-    archetype->Reserve(archetype->GetEntityCount() + count);
+    if (!ReserveRowsForCreates(*archetype, count) || !ReserveAddedForCreates(archetype->GetSignature(), count))
+        return {};
     std::vector<RequiredColumn> required;
     ResolveRequiredColumns(*archetype, signature, required);
 
@@ -3332,7 +3732,7 @@ std::vector<EntityHandle> World::CreateBatchFromBundle(size_t count, const Compo
     for (size_t i = 0; i < count; ++i)
     {
         EntityHandle entity = CreateEntityUnsafe();
-        auto& metadata = entityMetadata[entity.index];
+        auto& metadata = *entityMetadata.At(entity.Index);
         metadata.archetype = archetype;
         EntityLocation loc = archetype->AddEntityUnsafe(entity);
         metadata.SetLocation(loc);
@@ -3342,7 +3742,7 @@ std::vector<EntityHandle> World::CreateBatchFromBundle(size_t count, const Compo
 
     for (EntityHandle entity : entities)
     {
-        auto& metadata = entityMetadata[entity.index];
+        auto& metadata = *entityMetadata.At(entity.Index);
         for (ComponentTypeId typeId : signature.GetComponents())
         {
             const void* componentData = bundle.GetComponentData(typeId);
@@ -3351,7 +3751,7 @@ std::vector<EntityHandle> World::CreateBatchFromBundle(size_t count, const Compo
             if (componentData && componentSize > 0)
             {
                 archetype->SetComponentRawAt(
-                    metadata.chunkIndex, metadata.indexInChunk,
+                    metadata.GetLocation(),
                     typeId, componentData, componentSize);
             }
         }
@@ -3446,7 +3846,7 @@ std::pair<const void*, std::size_t> Archetype::GetChunkDataRaw(ComponentTypeId t
 // ARCHETYPE MANAGEMENT IMPLEMENTATIONS
 // ============================================================================
 
-size_t World::CompactAllChunks()
+size_t World::FreeSpareChunks()
 {
     CheckRemovalReentry();
     std::unique_lock lock(worldMutex);

@@ -125,6 +125,16 @@ public:
         return lineBoxTop + HalfLeadingPx(fontHeightPx, lineBoxPx) + fontMetrics.ascender;
     }
 
+    // How far, in device px, a run can pass its box and still fit it. The UI renderer, the
+    // pointer geometry of a text input and the display fit of a number field all use this value.
+    static constexpr float kFitSlopDevicePx = 0.5f;
+
+    // The text that marks a cut run: U+2026, or three periods for a font with no glyph for it.
+    static std::string_view EllipsisText(const FontAtlas& font)
+    {
+        return font.HasGlyph(0x2026u) ? std::string_view("\xE2\x80\xA6") : std::string_view("...");
+    }
+
     // Text-derived direction and script identity. Cached lines must be invalidated
     // when this changes, even if the edit is after those lines.
     static uint64_t ShapingContextKey(std::string_view text);

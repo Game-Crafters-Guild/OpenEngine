@@ -13,13 +13,17 @@
 #include "Providers/IAgentProvider.h"
 #include "Providers/SetupStatus.h"
 #include "Setup/AiAssistantApiKeyRow.h"
+#include "Setup/AiAssistantProgramList.h"
+#include "SetupJobs.h"
 
 #include "Core/Engine.h"
 #include "Editor/Registries/DebugRequestGateRegistry.h"
+#include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
 #include "Platform/SecretStore.h"
 #include "Platform/Shell.h"
 #include "Platform/SpeechInput.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/Foldout.h"
@@ -50,6 +54,10 @@ namespace
 constexpr const char* kLayoutAssetPath = "ai-assistant:Editor/UI/controls/AiAssistantSetup/AiAssistantSetupPage.uxml";
 constexpr const char* kStyleAssetPath = "Editor/UI/controls/AiAssistantSetup/AiAssistantSetupPage.css";
 constexpr const char* kPackageAlias = "ai-assistant";
+// The fix of a Find it that stopped with an error.
+constexpr const char* kFindAgainFix = "Click Find it again; the editor log has the details.";
+// The program step's fix while Find it's list shows a program to use.
+constexpr const char* kUseAboveFix = "Click Use beside a program above, or Browse... to pick one.";
 // The pill when a key is saved and the network stopped Key accepted; "Ready, limited" keeps the
 // meaning "conversation only".
 constexpr const char* kSavedNotCheckedStatus = "Saved, not checked";
@@ -173,14 +181,14 @@ std::string WaitsFor(const SetupStep& failed)
 bool BrowseInto(TextField& field)
 {
     std::filesystem::path initial = EngineCore::GetInstance().GetWorkspaceRoot();
-    const std::filesystem::path current(field.GetValue());
+    const std::filesystem::path current = PathFromUtf8(field.GetValue());
     std::error_code error;
     if (!current.empty() && std::filesystem::exists(current, error))
         initial = current;
     const std::filesystem::path picked = Platform::SelectFile(initial);
     if (picked.empty())
         return false;
-    field.SetValue(picked.string());
+    field.SetValue(PathToUtf8(picked));
     return true;
 }
 
@@ -210,7 +218,29 @@ struct AiAssistantSetupPage::PendingCheck
     std::optional<Platform::SecretStoreStatus> KeyWriteStatus;
 };
 
-AiAssistantSetupPage::AiAssistantSetupPage()
+// Written by Find it's job, read by PollFind(). The job holds it and the provider, never the page.
+struct AiAssistantSetupPage::PendingFind
+{
+    CancelToken Cancel;
+    std::mutex Mutex;
+    bool Done = false;
+    std::vector<ProgramCandidate> Candidates;
+    /// What the list says when Candidates is empty: that none was found, or that the search failed.
+    std::string NoneFound;
+    /// What the list says when Candidates is empty and the configured program passes.
+    std::string NoOther;
+    /// The search stopped with an error (NoneFound says so).
+    bool Failed = false;
+    /// The program step's fix while the list shows that nothing was found.
+    std::string NothingFoundFix;
+    /// Where the program comes from, for a list in which no candidate fits.
+    std::string Install;
+};
+
+AiAssistantSetupPage::AiAssistantSetupPage(JobSystem::WorkStealingThreadPool& jobs,
+                                           CliSessionProvider::SearchRoots searchRoots)
+    : m_JobSystem(jobs)
+    , m_SearchRoots(std::move(searchRoots))
 {
     AddClass("ai-setup-page-host");
     RequestSubtreeStyleAssetPath(kStyleAssetPath, kPackageAlias);
@@ -218,6 +248,7 @@ AiAssistantSetupPage::AiAssistantSetupPage()
 
 AiAssistantSetupPage::~AiAssistantSetupPage()
 {
+    CancelFind();
     CancelCheck();
     StopRefresh();
 }
@@ -251,6 +282,8 @@ bool AiAssistantSetupPage::Build(UIManager& ui)
     m_ExecutableLabel = dynamic_cast<Label*>(FindById("AiSetupExecutableLabel"_sid));
     m_ExecutableField = dynamic_cast<TextField*>(FindById("AiSetupExecutableField"_sid));
     auto* executableBrowse = dynamic_cast<Button*>(FindById("AiSetupExecutableBrowse"_sid));
+    auto* findIt = dynamic_cast<Button*>(FindById("AiSetupExecutableFindIt"_sid));
+    m_ProgramsHost = FindById("AiSetupProgramsHost"_sid);
     UIElement* stepsHost = FindById("AiSetupStepsHost"_sid);
     UIElement* apiKeyHost = FindById("AiSetupApiKeyHost"_sid);
     m_Options = dynamic_cast<Foldout*>(FindById("AiSetupOptions"_sid));
@@ -268,6 +301,7 @@ bool AiAssistantSetupPage::Build(UIManager& ui)
     m_HoldToSpeak = dynamic_cast<Toggle*>(FindById("AiSetupHoldToSpeak"_sid));
     m_SendWhenMicStops = dynamic_cast<Toggle*>(FindById("AiSetupSendWhenMicStops"_sid));
     if (!m_AssistantHost || !m_MethodHost || !m_MethodNeeds || !m_SetupHeader || !m_ExecutableRow || !m_ExecutableLabel || !m_ExecutableField || !executableBrowse ||
+        !findIt || !m_ProgramsHost ||
         !stepsHost || !apiKeyHost || !m_Options || !m_ModelRow || !m_ModelDropdown || !m_EffortRow || !m_EffortDropdown ||
         !m_CodexModelRow || !m_CodexModelField || !m_ModeDropdown || !m_NodeRow || !m_NodeField || !nodeBrowse ||
         !m_DictationRows || !m_HoldToSpeak || !m_SendWhenMicStops)
@@ -287,6 +321,15 @@ bool AiAssistantSetupPage::Build(UIManager& ui)
     m_ApiKeyRow = apiKeyRow.get();
     apiKeyHost->AddChild(std::move(apiKeyRow));
 
+    auto programs = std::make_unique<AiAssistantProgramList>([this](const std::string& path) { UseProgram(path); });
+    if (!programs->Build(ui))
+    {
+        RemoveAllChildren();
+        return false;
+    }
+    m_Programs = programs.get();
+    m_ProgramsHost->AddChild(std::move(programs));
+
     auto steps = std::make_unique<EditorUI::SetupStepList>();
     m_Steps = steps.get();
     stepsHost->AddChild(std::move(steps));
@@ -296,8 +339,17 @@ bool AiAssistantSetupPage::Build(UIManager& ui)
     m_Steps->SetOnCheckAgain([this] {
         AiAssistantSettings::CheckSetupAgain();
         FollowSetup();
+        // A program installed since the last Find it joins the list.
+        if (!m_ProgramsHost->HasClass("hidden"))
+            StartFind();
     });
-    OnCommit(*m_ExecutableField, [this](const std::string& value) { StoreExecutable(value); });
+    OnCommit(*m_ExecutableField, [this](const std::string& value) {
+        StoreExecutable(value);
+        ShowExecutableTooltip();
+    });
+    findIt->SetTooltip("Looks for the program on PATH and in the folders its installers use, and lists what "
+                       "it finds with each version.");
+    findIt->SetOnClick([this](UIEvent&) { StartFind(); });
     executableBrowse->SetTooltip("Choose the program.");
     executableBrowse->SetOnClick([this](UIEvent&) {
         if (BrowseInto(*m_ExecutableField))
@@ -324,11 +376,11 @@ bool AiAssistantSetupPage::Build(UIManager& ui)
     });
 
     m_NodeField->SetTooltip(kNodeExecutableTooltip);
-    OnCommit(*m_NodeField, [](const std::string& node) { AiAssistantSettings::SetNodeExecutable(node); });
+    OnCommit(*m_NodeField, [this](const std::string& node) { StoreNodeExecutable(node); });
     nodeBrowse->SetTooltip("Choose the program.");
     nodeBrowse->SetOnClick([this](UIEvent&) {
         if (BrowseInto(*m_NodeField))
-            AiAssistantSettings::SetNodeExecutable(m_NodeField->GetValue());
+            StoreNodeExecutable(m_NodeField->GetValue());
     });
 
     m_HoldToSpeak->SetTooltip(kHoldToSpeakTooltip);
@@ -357,9 +409,11 @@ void AiAssistantSetupPage::ShowConnection()
     m_MethodNeeds->SetText(std::string(choice.MethodNeeds));
     m_SetupHeader->SetText("Setup for " + std::string(choice.Label));
     ShowExecutableRow(provider);
+    CancelFind();
     SetHidden(*m_ApiKeyRow, provider != ClaudeApiProvider::kId);
     ShowOptions(provider);
     m_Plan.clear();
+    m_HasStatus = false;
     m_Steps->SetSteps({});
     m_Steps->SetSummary(EditorUI::SetupStepList::Summary::NotChecked, kNotCheckedStatus, {});
 }
@@ -426,20 +480,163 @@ void AiAssistantSetupPage::ShowExecutableRow(const std::string& providerId)
     m_ExecutableRow->RemoveClass("hidden");
     const bool claude = providerId == ClaudeSessionProvider::kId;
     m_ExecutableLabel->SetText(claude ? "Claude Code executable" : "Codex executable");
-    const char* tooltip = claude ? kClaudeExecutableTooltip : kCodexExecutableTooltip;
-    m_ExecutableLabel->SetTooltip(tooltip);
-    m_ExecutableField->SetTooltip(tooltip);
+    m_ExecutableLabel->SetTooltip(claude ? kClaudeExecutableTooltip : kCodexExecutableTooltip);
     m_ExecutableField->SetValue(claude ? AiAssistantSettings::ClaudeExecutable()
                                        : AiAssistantSettings::CodexExecutable());
+    ShowExecutableTooltip();
+}
+
+void AiAssistantSetupPage::ShowExecutableTooltip()
+{
+    const std::string& value = m_ExecutableField->GetValue();
+    m_ExecutableField->SetTooltip(value.empty() ? m_ExecutableLabel->GetTooltip() : value);
 }
 
 void AiAssistantSetupPage::StoreExecutable(const std::string& executable)
 {
     const std::string provider = AiAssistantSettings::Provider();
+    // The field shows the stored path, without the quotes the setting removes.
     if (provider == ClaudeSessionProvider::kId)
+    {
         AiAssistantSettings::SetClaudeExecutable(executable);
+        m_ExecutableField->SetValueWithoutNotify(AiAssistantSettings::ClaudeExecutable());
+    }
     else if (provider == CodexSessionProvider::kId)
+    {
         AiAssistantSettings::SetCodexExecutable(executable);
+        m_ExecutableField->SetValueWithoutNotify(AiAssistantSettings::CodexExecutable());
+    }
+    m_Programs->ShowInUse(m_ExecutableField->GetValue());
+}
+
+void AiAssistantSetupPage::StoreNodeExecutable(const std::string& node)
+{
+    AiAssistantSettings::SetNodeExecutable(node);
+    m_NodeField->SetValueWithoutNotify(AiAssistantSettings::NodeExecutable());
+}
+
+void AiAssistantSetupPage::UseProgram(const std::string& path)
+{
+    m_ExecutableField->SetValue(path);
+    ShowExecutableTooltip();
+    StoreExecutable(path);
+}
+
+void AiAssistantSetupPage::StartFind()
+{
+    std::shared_ptr<CliSessionProvider> session =
+        AgentSessionState::Get().SessionProvider(AiAssistantSettings::Provider());
+    if (!m_Built || !session)
+        return;
+    if (m_Find)
+        m_Find->Cancel.Cancel();
+    m_ProgramsHost->RemoveClass("hidden");
+    m_Programs->ShowSearching();
+    m_FindIsEmpty = false;
+    if (!m_Jobs)
+        m_Jobs = SetupJobs::Channel(m_JobSystem);
+    auto pending = std::make_shared<PendingFind>();
+    m_Find = pending;
+    m_Jobs->Submit(
+        [pending, session = std::move(session), roots = m_SearchRoots] { RunFind(pending, session, roots); });
+}
+
+// Each candidate is started to read its version, so the search waits on child processes. An
+// exception that escapes a job fails its handle and nobody reads it, so it ends the search instead.
+void AiAssistantSetupPage::RunFind(const std::shared_ptr<PendingFind>& pending,
+                                   const std::shared_ptr<CliSessionProvider>& session,
+                                   const CliSessionProvider::SearchRoots& roots)
+{
+    std::vector<ProgramCandidate> candidates;
+    std::string noneFound;
+    bool failed = false;
+    try
+    {
+        candidates = session->FindCandidates(roots, pending->Cancel);
+        noneFound = session->NoCandidateText();
+    }
+    catch (const std::exception& e)
+    {
+        Logger::Log::Error("AI Assistant: Find it for '{}' threw: {}", session->Id(), e.what());
+        candidates.clear();
+        noneFound = "Find it stopped with an error: " + std::string(e.what()) + ". " + kFindAgainFix;
+        failed = true;
+    }
+    catch (...)
+    {
+        Logger::Log::Error("AI Assistant: Find it for '{}' threw a non-standard exception", session->Id());
+        candidates.clear();
+        noneFound = std::string("Find it stopped with an unknown error. ") + kFindAgainFix;
+        failed = true;
+    }
+    std::lock_guard lock(pending->Mutex);
+    pending->Candidates = std::move(candidates);
+    pending->NoneFound = std::move(noneFound);
+    pending->NoOther = session->NoOtherCandidateText();
+    pending->NothingFoundFix = session->NothingFoundFix();
+    pending->Failed = failed;
+    pending->Install = session->InstallText();
+    pending->Done = true;
+}
+
+void AiAssistantSetupPage::PollFind()
+{
+    if (!m_Find)
+        return;
+    std::vector<ProgramCandidate> candidates;
+    std::string noneFound;
+    std::string noOther;
+    std::string install;
+    bool failed = false;
+    {
+        std::lock_guard lock(m_Find->Mutex);
+        if (!m_Find->Done)
+            return;
+        candidates = std::move(m_Find->Candidates);
+        noneFound = std::move(m_Find->NoneFound);
+        noOther = std::move(m_Find->NoOther);
+        m_NothingFoundFix = std::move(m_Find->NothingFoundFix);
+        install = std::move(m_Find->Install);
+        failed = m_Find->Failed;
+    }
+    m_Find.reset();
+    m_FindIsEmpty = candidates.empty();
+    if (m_FindIsEmpty)
+    {
+        m_EmptyFindError = std::move(noneFound);
+        // A search that failed has no note: its error stands whatever the check says.
+        m_EmptyFindNote = failed ? std::string() : std::move(noOther);
+        ShowEmptyFind();
+    }
+    else
+    {
+        m_Programs->ShowCandidates(candidates, install, m_ExecutableField->GetValue());
+    }
+    if (m_HasStatus && !m_Pending)
+        ShowStatus(m_LastStatus, m_LastKeySaved);
+}
+
+// The configured program passed the check that ended last, and no check runs: an empty search
+// needs no fix. Otherwise it is an error with the install source.
+void AiAssistantSetupPage::ShowEmptyFind()
+{
+    const bool configuredPasses = !m_Pending && m_HasStatus && !m_LastStatus.Steps.empty() &&
+                                  m_LastStatus.Steps.front().State == SetupStepState::Passed;
+    m_EmptyFindShowsError = !configuredPasses || m_EmptyFindNote.empty();
+    if (m_EmptyFindShowsError)
+        m_Programs->ShowNoneFound(m_EmptyFindError);
+    else
+        m_Programs->ShowNote(m_EmptyFindNote);
+}
+
+void AiAssistantSetupPage::CancelFind()
+{
+    if (m_Find)
+        m_Find->Cancel.Cancel();
+    m_Find.reset();
+    m_FindIsEmpty = false;
+    if (m_ProgramsHost)
+        m_ProgramsHost->AddClass("hidden");
 }
 
 void AiAssistantSetupPage::ShowOptions(const std::string& providerId)
@@ -508,6 +705,12 @@ void AiAssistantSetupPage::ShowStatus(const SetupStatus& status, bool keySaved)
 {
     if (!m_Built)
         return;
+    m_LastStatus = status;
+    m_LastKeySaved = keySaved;
+    m_HasStatus = true;
+    // An empty search shown while this check ran: its note or its error follows the result.
+    if (m_FindIsEmpty)
+        ShowEmptyFind();
     ShowSteps(status, /*running=*/false);
     const std::string_view label = AiAssistantSettings::ProviderChoiceOf(AiAssistantSettings::Provider()).Label;
     if (!status.Ready())
@@ -531,11 +734,21 @@ void AiAssistantSetupPage::ShowSteps(const SetupStatus& status, bool running)
     const auto failed = std::find_if(status.Steps.begin(), status.Steps.end(),
                                      [](const SetupStep& step) { return step.State == SetupStepState::Failed; });
     const bool anyFailed = failed != status.Steps.end();
+    const bool listShows = !m_ProgramsHost->HasClass("hidden");
+    const bool listOffersUse = listShows && m_Programs->HasUsable();
+    const bool listFoundNothing = listShows && m_FindIsEmpty && m_EmptyFindShowsError;
     std::vector<EditorUI::SetupStepList::Step> rows;
     for (const SetupStep& step : status.Steps)
     {
         EditorUI::SetupStepList::Step row{
             .Name = step.Name, .StepState = ListState(step.State), .Found = step.Found, .Fix = step.Fix};
+        if (step.PicksProgram && step.State == SetupStepState::Failed)
+        {
+            if (listOffersUse)
+                row.Fix = kUseAboveFix;
+            else if (listFoundNothing)
+                row.Fix = m_NothingFoundFix;
+        }
         if (step.State == SetupStepState::Waiting && row.Found.empty() && anyFailed)
             row.Found = WaitsFor(*failed);
         rows.push_back(std::move(row));
@@ -583,6 +796,9 @@ void AiAssistantSetupPage::StartCheck(std::function<Platform::SecretStoreStatus(
     m_ShownStepCount = 0;
     m_Pending = std::make_shared<PendingCheck>();
     m_Pending->KeyWrite = std::move(keyWrite);
+    // A note that an empty search showed for the check before is not true while this one runs.
+    if (m_FindIsEmpty)
+        ShowEmptyFind();
     // A thread of its own, never a JobSystem job: the check waits on child processes for up to
     // their time limits. CheckSetup returns once the destructor cancels it.
     m_CheckThread = std::thread(RunCheck, m_Pending, std::move(provider), AiAssistantSettings::NodeExecutable(),
@@ -679,6 +895,7 @@ void AiAssistantSetupPage::Refresh()
     }
     FollowSetup();
     PollCheck();
+    PollFind();
 }
 
 void AiAssistantSetupPage::FollowSetup()

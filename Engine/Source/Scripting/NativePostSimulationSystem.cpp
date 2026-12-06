@@ -11,7 +11,7 @@ void NativePostSimulationSystem::Update(ECS::World& world, float32)
 {
     if (!NativeScripting::PostSimulateUserSystems(world))
         return;
-    if (m_RenderServices)
+    if (m_RenderServices && m_RenderServices->GetDevice())
     {
         auto& textures = m_RenderServices->Textures();
         // A late hook may create its lease for the first time in this tick.

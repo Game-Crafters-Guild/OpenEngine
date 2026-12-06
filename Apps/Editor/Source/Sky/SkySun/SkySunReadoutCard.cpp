@@ -65,6 +65,13 @@ std::string LightName(const ECS::World& world, ECS::EntityHandle light)
     return name && name->value[0] != '\0' ? std::string(name->value) : std::string("Directional Light");
 }
 
+// The sky the renderer is drawing this frame, or null.
+const Engine::Renderer::SkyRenderFeature* CurrentSky()
+{
+    auto* renderServices = EngineCore::GetInstance().GetRenderServices();
+    return renderServices ? renderServices->GetFeature<Engine::Renderer::SkyRenderFeature>() : nullptr;
+}
+
 SkySunDay DescribeDay(ECS::World& world, const Components::SkyEnvironment& sky)
 {
     const Rendering::SolarPathAngles angles = SunPath::PathAngles(sky);
@@ -79,20 +86,14 @@ SkySunDay DescribeDay(ECS::World& world, const Components::SkyEnvironment& sky)
     // What the driven light gives from the sun at noon, the Now line's quantity, so the two agree at 12:00.
     day.NoonLux = SunPath::DrivenSunShareLux(sky, day.NoonElevationDegrees, SunIlluminance::ClearSunLux(world, sky),
                                              kNoonHours);
+    day.AtThePlanetsTop = CurrentSkyIsOverAPlanet();
     return day;
 }
 
-// The sun's elevation in the sky the renderer is drawing this frame, in degrees. False when no sky
-// is being drawn.
-bool TryCurrentSunElevationDegrees(float& outDegrees)
+// Where the sun stands in the sky the renderer is drawing this frame. Empty when no sky is drawn.
+std::optional<SkySunNowPosition> ReadCurrentSunPosition()
 {
-    auto* renderServices = EngineCore::GetInstance().GetRenderServices();
-    const auto* sky = renderServices ? renderServices->GetFeature<Engine::Renderer::SkyRenderFeature>() : nullptr;
-    if (!sky || !sky->HasActiveSettings())
-        return false;
-    const float up = std::clamp(sky->GetSettings().scatteringSunDir[1], -1.0f, 1.0f);
-    outDegrees = Mathematics::ToDegrees(std::asin(up));
-    return true;
+    return ReadSkySunNowPosition(CurrentSky());
 }
 
 // What the Now lines say, read once per refresh; the text is rebuilt only when this changes.
@@ -128,8 +129,8 @@ NowState ReadNow(ECS::World& world, ECS::EntityHandle skyEntity, const Component
         return state;
     }
     // A driven light with no sky drawn this frame has no hour to describe.
-    float elevation = 0.0f;
-    if (!TryCurrentSunElevationDegrees(elevation))
+    const std::optional<SkySunNowPosition> sun = ReadCurrentSunPosition();
+    if (!sun)
     {
         state.Shown = false;
         return state;
@@ -137,18 +138,8 @@ NowState ReadNow(ECS::World& world, ECS::EntityHandle skyEntity, const Component
 
     state.Driving = true;
     state.Light = driven;
-    state.Now.Hours = sky.TimeOfDayHours;
-    state.Now.SunElevationDegrees = elevation;
-    state.Now.SunLux =
-        SunPath::DrivenSunShareLux(sky, elevation, SunIlluminance::ClearSunLux(world, sky), sky.TimeOfDayHours);
-    state.Now.NightLux = std::max(0.0f, SunIlluminance::DeliveredLux(*light) - state.Now.SunLux);
-    state.Now.HandoverWeight = SunPath::DrivenMoonBlend(sky, elevation);
-    state.Now.MidnightHandoverWeight =
-        SunPath::DrivenMoonBlend(sky, Rendering::SolarMidnightElevationDegrees(SunPath::PathAngles(sky)));
-    state.Now.FullNightLux = SunPath::FullNightMoonLux(sky);
-    state.Now.MoonRises = SunPath::MoonHighestElevationDegrees(sky) > 0.0f;
-    state.Now.MoonHidden = !sky.ShowMoon;
-    state.Now.HandsOverToMoon = sky.AutoSunMoon;
+    state.Now = ComputeSkySunNow(sky, *sun, SunIlluminance::ClearSunLux(world, sky),
+                                 SunIlluminance::DeliveredLux(*light));
     return state;
 }
 
@@ -216,6 +207,48 @@ void SkySunReadoutCard::Show(const SkySunReadoutLines& lines)
     ShowLine(m_Noon, lines.Noon);
     ShowLine(m_Now, lines.Now);
     ShowLine(m_Moon, lines.Moon);
+}
+
+std::optional<SkySunNowPosition> ReadSkySunNowPosition(const Engine::Renderer::SkyRenderFeature* sky)
+{
+    if (!sky || !sky->HasActiveSettings())
+        return std::nullopt;
+    const Rendering::SkySunState& state = sky->GetSunState();
+    SkySunNowPosition sun;
+    sun.OverHorizon = Mathematics::ToDegrees(state.SunApparentElevation);
+    sun.OverGround = Mathematics::ToDegrees(state.SunElevation);
+    const float lightUp = std::clamp(sky->GetSettings().scatteringSunDir[1], -1.0f, 1.0f);
+    sun.DrivenLight = Mathematics::ToDegrees(std::asin(lightUp));
+    sun.Bearing = Mathematics::ToDegrees(state.SunAzimuth);
+    return sun;
+}
+
+bool SkyIsOverAPlanet(const Engine::Renderer::SkyRenderFeature* sky)
+{
+    return sky && sky->HasActiveSettings() && sky->GetSettings().planet.Spherical;
+}
+
+bool CurrentSkyIsOverAPlanet()
+{
+    return SkyIsOverAPlanet(CurrentSky());
+}
+
+SkySunNow ComputeSkySunNow(const Components::SkyEnvironment& sky, const SkySunNowPosition& sun, float clearSunLux,
+                           float deliveredLux)
+{
+    SkySunNow now;
+    now.Hours = sky.TimeOfDayHours;
+    now.Sun = sun;
+    now.SunLux = SunPath::DrivenSunShareLux(sky, sun.DrivenLight, clearSunLux, sky.TimeOfDayHours);
+    now.NightLux = std::max(0.0f, deliveredLux - now.SunLux);
+    now.HandoverWeight = SunPath::DrivenMoonBlend(sky, sun.DrivenLight);
+    now.MidnightHandoverWeight =
+        SunPath::DrivenMoonBlend(sky, Rendering::SolarMidnightElevationDegrees(SunPath::PathAngles(sky)));
+    now.FullNightLux = SunPath::FullNightMoonLux(sky);
+    now.MoonRises = SunPath::MoonHighestElevationDegrees(sky) > 0.0f;
+    now.MoonHidden = !sky.ShowMoon;
+    now.HandsOverToMoon = sky.AutoSunMoon;
+    return now;
 }
 
 void AddSkySunReadoutCard(UIElement* parent, const InspectorContext& ctx)

@@ -7,6 +7,8 @@
 #include "Mathematics/Ray.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Device.h"
+#include "SceneView/SceneViewCameraPose.h"
+#include "SceneView/SceneViewProjection.h"
 #include "SceneView/SceneViewTools.h"
 #include "SceneView/ViewPresentationSnapshot.h"
 #include "SceneView/SelectionTool.h"
@@ -43,6 +45,11 @@ namespace Scene
 struct PickHit;
 }
 
+namespace Editor
+{
+struct SubtreeWorldBounds;
+}
+
 namespace Rendering
 {
 namespace RenderGraph
@@ -61,15 +68,6 @@ namespace Pipeline
 struct ViewTargetsRG;
 }
 }
-
-struct SceneViewCameraPose
-{
-    float Pos[3];
-    float YawDeg;
-    float PitchDeg;
-    float Distance;
-    bool Is2D = false;
-};
 
 class CameraBookmarksWidget;
 class GameUIHost;
@@ -199,9 +197,7 @@ class SceneViewController
     SceneViewCameraPose GetCameraPose() const
     {
         SceneViewCameraPose p{};
-        p.Pos[0] = static_cast<float>(m_CamPos[0]);
-        p.Pos[1] = static_cast<float>(m_CamPos[1]);
-        p.Pos[2] = static_cast<float>(m_CamPos[2]);
+        p.Position = m_CamPos;
         p.YawDeg = m_CamYawDeg;
         p.PitchDeg = m_CamPitchDeg;
         p.Distance = m_CamDistance;
@@ -209,12 +205,12 @@ class SceneViewController
         return p;
     }
 
+    // A set pose ends a running camera move: the move's next step would write the camera back onto its path.
     void SetCameraPose(const SceneViewCameraPose& p)
     {
+        m_CameraTween.Active = false;
         ResetFlyVelocity(); // teleports (bookmarks, 2D/3D toggle) drop fly momentum
-        m_CamPos[0] = p.Pos[0];
-        m_CamPos[1] = p.Pos[1];
-        m_CamPos[2] = p.Pos[2];
+        m_CamPos = p.Position;
         m_CamYawDeg = p.YawDeg;
         m_CamPitchDeg = p.PitchDeg;
         m_CamDistance = p.Distance;
@@ -240,11 +236,21 @@ class SceneViewController
 
     void SetBookmarksWidget(CameraBookmarksWidget* widget) { m_BookmarksWidget = widget; }
 
+    /// How long the camera takes to move to a framed pose, a pose from the camera history or a lifted pose.
+    static constexpr float kCameraMoveSeconds = 0.25f;
+
     // returns if we are blocking SceneView camera from Input
     bool IsTweenActive() const { return m_CameraTween.Active; }
 
-    // Stating a tween to target pose
-    void StartCameraTween(const SceneViewCameraPose& target, float duration = 0.7f);
+    /// Moves the camera to `target` in `duration` seconds. A set pose stops the move; a fly key ends it at `target`.
+    void StartCameraTween(const SceneViewCameraPose& target, float duration = 0.7f)
+    {
+        m_CameraTween.From = GetCameraPose();
+        m_CameraTween.To = target;
+        m_CameraTween.Duration = duration > 0.0f ? duration : 0.7f;
+        m_CameraTween.Elapsed = 0.0f;
+        m_CameraTween.Active = true;
+    }
 
     // Called when the tween ends / player pressed input
     void OnCameraTweenFinish();
@@ -362,17 +368,6 @@ class SceneViewController
     void ToggleOrthographic() { m_Orthographic = !m_Orthographic; }
     bool IsOrthographic() const { return m_Orthographic; }
 
-    // Scene camera world position, for picking helpers that size camera-facing
-    // icons consistently with rendering. The authoritative position is double
-    // (planet-scale precision); this rounds to fp32, matching what rendering
-    // receives.
-    Mathematics::Vector3 GetCameraWorldPos() const
-    {
-        return Mathematics::Vector3(static_cast<float>(m_CamPos[0]),
-                                    static_cast<float>(m_CamPos[1]),
-                                    static_cast<float>(m_CamPos[2]));
-    }
-
     // Vertical extent of the scene camera's orthographic frustum in world
     // units when the view is in 2D or orthographic mode; zero in perspective
     // mode. Used by camera-facing icons to keep a constant on-screen size.
@@ -391,12 +386,19 @@ class SceneViewController
     bool IsTransformSpaceLocal() const;
     void FrameOrigin();
     void FrameAll();
-    // Build a world-space gizmo ray from a Scene View pixel position.
-    Editor::SceneTools::GizmoRay MakeGizmoRay(float viewX, float viewY, float viewWidth, float viewHeight) const;
+    // The exact pointer ray through a Scene View pixel position.
+    Mathematics::WorldRay MakePointerRay(float viewX, float viewY, float viewWidth, float viewHeight) const;
 
-    // Fills the camera state fields (basis, fov/ortho) on a ScenePointerEvent.
+    // Fills the ray and camera fields of a ScenePointerEvent in the frame of GetPointerAnchor.
     // Call after setting viewX/viewY/viewW/viewH.
     void PopulatePointerCameraState(Editor::SceneTools::ScenePointerEvent& ev) const;
+
+    // Fills a pointer event of the view's own input, after its view fields, button and phase: a press holds the
+    // anchor of its event until the release of that button, so a drag keeps one frame.
+    void PopulatePointerEvent(Editor::SceneTools::ScenePointerEvent& ev);
+
+    // The anchor of the view's pointer events: the one a press holds, or the eye's sector origin.
+    Mathematics::WorldPosition GetPointerAnchor() const;
 
     Editor::SceneTools::SceneToolContext& GetToolContext() { return m_ToolContext; }
     const Editor::SceneTools::SceneToolContext& GetToolContext() const { return m_ToolContext; }
@@ -560,7 +562,7 @@ class SceneViewController
     bool StepCameraHistoryForward();
 
   private:
-    void FramePerspectiveBounds(const Mathematics::AABB& bounds);
+    void FramePerspectiveBounds(const Editor::SubtreeWorldBounds& bounds);
 
     // Clicks and hovers that arrived while the scene TLAS was refitting on the
     // job system. They apply on the frame the refit finishes, so the main
@@ -605,7 +607,9 @@ class SceneViewController
     // world (structural + write versions) are unchanged — same-spot
     // click-through and Ctrl+scroll bursts — the previous lists are reused,
     // skipping the raycast and its TLAS sync entirely.
-    void UpdatePickCandidates(ECS::World& world, const Mathematics::Ray3D& ray);
+    void UpdatePickCandidates(ECS::World& world, const Mathematics::WorldRay& ray);
+    // The Scene View camera that the view's pointer rays start from.
+    Editor::SceneTools::ScenePointerCamera PointerCamera() const;
 
     struct CameraTween
     {
@@ -701,31 +705,22 @@ class SceneViewController
     std::uint32_t m_FrameCameraViewportH = 0;
     bool m_HasFrameCameraData = false;
 
-    void ResetFlyVelocity()
-    {
-        m_CamVelocity[0] = 0.0f;
-        m_CamVelocity[1] = 0.0f;
-        m_CamVelocity[2] = 0.0f;
-    }
+    void ResetFlyVelocity() { m_CamVelocity = Mathematics::Vector3(); }
 
-    // Editor camera state (simple FPS-style: free position with yaw/pitch orientation).
-    // Defaults align with seeded Main Camera: (0,3,-10), identity rot → world +Z forward.
-    // Position and orbit pivot are DOUBLE: at planetary coordinates
-    // (|pos| ~5e4 today, 6.4e6 on the roadmap) fp32 quantizes to ~4 mm / ~0.5 m
-    // and pan/fly deltas below the ULP round to zero. All rig integration runs
-    // in double (SceneViewCameraRig.h); fp32 is produced once at each hand-off
-    // (CameraData, pose, rays). See camera-planet-scale-controller-investigation.
+    // Editor camera: the defaults match the seeded Main Camera at (0, 3, -10), looking along +Z.
+    // The position and the orbit pivot are world positions; the rig (SceneViewCameraRig.h) moves them in
+    // double, and each hand-off to a 32-bit consumer (CameraData, rays) rounds once.
     float m_CamYawDeg = 90.0f;
     float m_CamPitchDeg = 0.0f;
-    double m_CamPos[3] = {0.0, 3.0, -10.0};
+    Mathematics::WorldPosition m_CamPos{0.0, 3.0, -10.0};
     float m_MoveSpeed = 5.0f;
     // Smoothed fly-camera velocity (world units/s), eased toward the input
     // direction by the Scene View move-acceleration setting (0 = instant).
-    float m_CamVelocity[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::Vector3 m_CamVelocity;
     float m_CamDistance = 6.0f; // kept for now for potential zoom control
 
     bool m_IsOrbiting = false;
-    double m_OrbitPivot[3] = {0.0, 0.0, 0.0};
+    Mathematics::WorldPosition m_OrbitPivot;
     bool m_ShowGizmos = true;
     bool m_ShowTransformGizmos = true;
     bool m_ShowLightGizmos = true;
@@ -788,7 +783,7 @@ class SceneViewController
 
     // Pick cache (see UpdatePickCandidates). The vectors double as reusable
     // scratch, so steady-state picking does not heap-allocate.
-    Mathematics::Ray3D m_PickCacheRay{};
+    Mathematics::WorldRay m_PickCacheRay{};
     std::uint64_t m_PickCacheWriteVersion = 0;
     std::size_t m_PickCacheStructuralVersion = 0;
     bool m_PickCacheExactMode = false;
@@ -803,8 +798,10 @@ class SceneViewController
     std::vector<ECS::EntityHandle> m_DescendantScratch;
     float m_LastHoverX = -1.0f;
     float m_LastHoverY = -1.0f;
-    Mathematics::Ray3D m_LastHoverRay{};
+    Mathematics::WorldRay m_LastHoverRay{};
     bool  m_LastHoverRayValid = false;
+    // The anchor that a press holds until its release (see PopulatePointerEvent).
+    Editor::SceneTools::ScenePointerAnchorHold m_PointerAnchorHold{};
 
     ToolKind m_ActiveToolKind = ToolKind::Selection;
 
@@ -863,7 +860,7 @@ class SceneViewController
         bool Active = false;
         ECS::EntityHandle Entity{};
         std::uint8_t Endpoint = 0;
-        Mathematics::Vector3 StartPosition{0.0f, 0.0f, 0.0f};
+        Mathematics::WorldPosition StartPosition{};
         Mathematics::Vector3 AccumulatedDelta{0.0f, 0.0f, 0.0f};
     };
 
@@ -883,7 +880,7 @@ class SceneViewController
 
     void ClearMeasureEndpointTransformTarget();
     void SyncMeasureEndpointTransformTarget();
-    bool GetSelectedMeasureEndpointWorldPosition(Mathematics::Vector3& outWorldPosition) const;
+    bool GetSelectedMeasureEndpointWorldPosition(Mathematics::WorldPosition& outWorldPosition) const;
     void BeginMeasureEndpointTransformEdit(const char* editName);
     void ApplyMeasureEndpointTransformDelta(const Mathematics::Vector3& deltaWorld);
     void CommitMeasureEndpointTransformEdit();

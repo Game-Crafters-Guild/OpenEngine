@@ -8,9 +8,9 @@ namespace GameEngine::ECS
 
 namespace
 {
-bool IndexThenId(EntityHandle a, EntityHandle b)
+bool IndexThenVersion(EntityHandle a, EntityHandle b)
 {
-    return a.index != b.index ? a.index < b.index : a.id < b.id;
+    return a.Index != b.Index ? a.Index < b.Index : a.Version < b.Version;
 }
 } // namespace
 
@@ -19,20 +19,20 @@ void OrderedHandleSet::OrderUnique(std::vector<EntityHandle>& handles, std::size
     m_ComparisonSorted = 0;
     if (handles.empty())
         return;
-    if (m_SeenId.size() < indexBound)
+    if (m_Seen.size() < indexBound)
     {
-        m_SeenId.resize(indexBound, 0u);
+        m_Seen.resize(indexBound);
         m_Present.resize((indexBound + 63u) / 64u, 0ull);
     }
 
-    // Pass 1: the first id per index sets its bit and is recorded; anything
+    // Pass 1: the first handle per index sets its bit and is recorded; anything
     // else that is not a repeat goes to the comparison-sorted remainder. The
     // bitset is all zero on entry (pass 2 clears every word it reads), so a set
     // bit means "seen in this call".
     m_Extra.clear();
     for (const EntityHandle handle : handles)
     {
-        const uint32_t index = handle.index;
+        const uint32_t index = handle.Index;
         if (index >= indexBound)
         {
             m_Extra.push_back(handle);
@@ -43,13 +43,13 @@ void OrderedHandleSet::OrderUnique(std::vector<EntityHandle>& handles, std::size
         if ((word & bit) == 0ull)
         {
             word |= bit;
-            m_SeenId[index] = handle.id;
+            m_Seen[index] = handle;
             continue;
         }
-        if (m_SeenId[index] != handle.id)
+        if (m_Seen[index] != handle)
             m_Extra.push_back(handle);
     }
-    std::sort(m_Extra.begin(), m_Extra.end(), IndexThenId);
+    std::sort(m_Extra.begin(), m_Extra.end(), IndexThenVersion);
     m_Extra.erase(std::unique(m_Extra.begin(), m_Extra.end()), m_Extra.end());
     m_ComparisonSorted = m_Extra.size();
 
@@ -68,8 +68,8 @@ void OrderedHandleSet::OrderUnique(std::vector<EntityHandle>& handles, std::size
         {
             const std::size_t index = word * 64u + static_cast<std::size_t>(std::countr_zero(bits));
             bits &= bits - 1ull;
-            const EntityHandle handle{m_SeenId[index]};
-            while (extra < m_Extra.size() && IndexThenId(m_Extra[extra], handle))
+            const EntityHandle handle = m_Seen[index];
+            while (extra < m_Extra.size() && IndexThenVersion(m_Extra[extra], handle))
                 handles.push_back(m_Extra[extra++]);
             handles.push_back(handle);
         }

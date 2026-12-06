@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ECS/ECS.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -30,8 +32,8 @@ struct AgentCallPiece
     Kind Type = Kind::Text;
     /// Text and Muted: the words.
     std::string Text;
-    /// Entity: the entity's id, as the editor's tools name it.
-    uint32_t EntityId = 0;
+    /// Entity: the entity, as the editor's tools name it by its text ("5123:1").
+    ECS::EntityHandle Handle;
     /// Vector: x, y, z and, for a quaternion, w.
     std::vector<double> Components;
 
@@ -39,7 +41,7 @@ struct AgentCallPiece
 
     static AgentCallPiece Words(std::string text);
     static AgentCallPiece MutedWords(std::string text);
-    static AgentCallPiece Entity(uint32_t id);
+    static AgentCallPiece Entity(ECS::EntityHandle entity);
     static AgentCallPiece VectorOf(std::vector<double> components);
 };
 
@@ -48,7 +50,7 @@ using AgentCallPieces = std::vector<AgentCallPiece>;
 /// The decimals a call row shows of a number (FormatFixed, trailing zeros trimmed).
 inline constexpr int kAgentCallDecimals = 3;
 
-/// The pieces as plain text: an entity as "#<id>", a vector as "x 12 y 0 z 4" (numbers at
+/// The pieces as plain text: an entity as its text ("5123:1"), a vector as "x 12 y 0 z 4" (numbers at
 /// most three decimals, FormatFixed), for tests and accessibility text.
 std::string AgentCallPiecesText(const AgentCallPieces& pieces);
 

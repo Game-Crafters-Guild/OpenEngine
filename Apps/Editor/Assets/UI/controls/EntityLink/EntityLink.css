@@ -13,14 +13,14 @@
 	padding-left: 6px;
 	padding-right: 3px;
 	border-radius: 8px;
-	background-color: var(--ui_color_bg_selected);
+	background-color: var(--ui_color_chip_plate);
 	color: var(--ui_color_text_bright);
 	cursor: pointer;
 }
 
 /* Hovered: a lighter plate, one step above the chip's own, beside the Scene View's highlight. */
 .entity-link:hover {
-	background-color: var(--ui_color_dropdown_outline_hover);
+	background-color: var(--ui_color_chip_plate_hover);
 }
 
 .entity-link-name {
@@ -44,13 +44,14 @@
 	opacity: 1;
 }
 
-/* A link to an entity that is not in the scene: the chip's shape, muted and italic, with the
-   text its surface gives ("deleted entity", the id). */
+/* A link to an entity that is not in the scene: the chip's shape on the live chip's plate, so its
+   padding reads as the chip's edge on every surface, with the text its surface gives ("deleted
+   entity", the id) muted and italic, and no hover. */
 .entity-link-missing {
 	padding-left: 6px;
 	padding-right: 6px;
 	border-radius: 8px;
-	background-color: var(--ui_color_bg_hover_alt);
+	background-color: var(--ui_color_chip_plate);
 	color: var(--ui_color_text_dim);
 	font-style: italic;
 	cursor: default;

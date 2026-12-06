@@ -5,19 +5,21 @@
 #include "AssetDatabase/AssetDbCache_Sqlite.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/AssetSourceAlias.h"
 #include "AssetDatabase/AssetSourceSnapshot.h"
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Core/EngineLoggerBridge.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/LogSink.h"
 #include "Logger/Logger.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Scripting/ScriptManager.h"
 #include "TestTempDir.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -54,10 +56,7 @@ static std::string NormalizePathForCompare(const std::filesystem::path& p)
     std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
     if (ec)
         canon = std::filesystem::absolute(p, ec).lexically_normal();
-    std::string lower = canon.generic_string();
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c)
-                   { return static_cast<char>(std::tolower(c)); });
-    return lower;
+    return ToLowerAscii(canon.generic_string());
 }
 
 class ScopedCurrentPath
@@ -563,6 +562,140 @@ TEST(AssetRootSeparation, AssetManager_SourceAwareResolution_ImplicitExplicitAnd
     fs::remove_all(root, ec);
 }
 
+// A file that the registry does not hold yet is registered by its first resolve. A path with no file gets no GUID
+// and stays unregistered.
+TEST(AssetRootSeparation, AssetManager_ResolveAssetGuid_RegistersANewFileAndFindsNoMissingOne)
+{
+    namespace fs = std::filesystem;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_asset_manager_resolve_guid_new_file");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "ProjectAssets" / "Materials", ec);
+
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(root / "ProjectAssets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
+    WriteTextFile(root / "ProjectAssets" / "Materials" / "Added_After_Scan.material", "material");
+    const fs::path added = am.ResolveAssetPath("Materials/Added_After_Scan.material");
+    ASSERT_FALSE(added.empty());
+    ASSERT_FALSE(am.GetRegistry().IsAssetRegistered(added));
+
+    const GUID addedGuid = am.ResolveAssetGuid("Materials/Added_After_Scan.material");
+    EXPECT_FALSE(addedGuid.IsNull());
+    EXPECT_TRUE(am.GetRegistry().IsAssetRegistered(added));
+    EXPECT_EQ(am.GetRegistry().GetAssetGUID(added), addedGuid);
+    EXPECT_EQ(am.ResolveAssetGuid("Materials/Added_After_Scan.material"), addedGuid);
+
+    EXPECT_TRUE(am.ResolveAssetGuid("Materials/Not_On_Disk.material").IsNull());
+    EXPECT_FALSE(am.GetRegistry().IsAssetRegistered(root / "ProjectAssets" / "Materials" / "Not_On_Disk.material"));
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+}
+
+// A game resolves a registered asset by a constant relative path each frame. The registry lookup asks for no memory;
+// the requests left are the caller's path, the source prefix check's UTF-8 text, the resolve memo's UTF-8 key and the
+// memo's returned path: 4 on macOS and on Windows.
+TEST(AssetRootSeparation, AssetManager_ResolveAssetGuid_OfARegisteredRelativePathCountsItsRequests)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    namespace fs = std::filesystem;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_asset_manager_resolve_guid_requests");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "ProjectAssets" / "Materials", ec);
+    WriteTextFile(root / "ProjectAssets" / "Materials" / "Red_Brick_Outline.material", "material");
+
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(root / "ProjectAssets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
+    const GUID expected = am.ResolveAssetGuid("Materials/Red_Brick_Outline.material");
+    ASSERT_FALSE(expected.IsNull());
+
+    GUID found;
+    size_t requests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        found = am.ResolveAssetGuid("Materials/Red_Brick_Outline.material");
+        requests = scope.Count();
+    }
+    EXPECT_EQ(found, expected);
+#if defined(__APPLE__) || defined(_WIN32)
+    EXPECT_EQ(requests, 4u) << "one resolve of a registered relative path";
+#endif
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+}
+
+// A post-process effect asks in each frame whether the source of its package is mounted. The read of a mounted
+// source's root asks for no memory, also for a long alias, and gives the root of the source for each spelling of
+// the alias.
+TEST(AssetRootSeparation, AssetManager_GetSourceRoot_OfAMountedSourceAsksForNoMemory)
+{
+    namespace fs = std::filesystem;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_asset_manager_source_root_requests");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "ProjectAssets", ec);
+    fs::create_directories(root / "PackageAssets", ec);
+
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(root / "ProjectAssets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
+
+    // The alias has more characters than a string keeps without the heap: 22 on libc++, 15 on MSVC.
+    constexpr std::string_view kLongAlias = "post-process-chromatic-aberration";
+    AssetSourceDesc package{};
+    package.Alias = std::string(kLongAlias);
+    package.Root = root / "PackageAssets";
+    ASSERT_TRUE(am.RegisterSource(package));
+
+    bool mounted = false;
+    size_t requests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        const fs::path& sourceRoot = am.GetSourceRoot(kLongAlias);
+        mounted = !sourceRoot.empty();
+        requests = scope.Count();
+    }
+    EXPECT_TRUE(mounted);
+    EXPECT_EQ(NormalizePathForCompare(am.GetSourceRoot(" Post-Process-CHROMATIC-Aberration ")),
+              NormalizePathForCompare(root / "PackageAssets"));
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u) << "one read of a mounted source's root";
+}
+
+// The common Windows code pages do not hold "洞" (U+6D1E). A resolve of a path with this name, plain, under a
+// source prefix or under a source that is not registered, finds it or gives null, and does not throw.
+TEST(AssetRootSeparation, AssetManager_ResolveAssetGuid_OfASourcePrefixedPathWithACharacterNoWindowsCodePageHolds)
+{
+    namespace fs = std::filesystem;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_asset_manager_resolve_guid_code_page");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const fs::path folder = root / "ProjectAssets" / fs::path(u8"洞");
+    fs::create_directories(folder, ec);
+    WriteTextFile(folder / "Glow.material", "material");
+
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(root / "ProjectAssets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
+    const GUID expected = am.ResolveAssetGuid(fs::path(u8"洞/Glow.material"));
+    ASSERT_FALSE(expected.IsNull());
+    EXPECT_EQ(am.ResolveAssetGuid(fs::path(u8"project:洞/Glow.material")), expected);
+    EXPECT_EQ(am.ResolveAssetGuid(fs::path(u8"project:Assets/洞/Glow.material")), expected);
+    EXPECT_TRUE(am.ResolveAssetGuid(fs::path(u8"nosuchsource:洞/Glow.material")).IsNull());
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+}
+
 TEST(AssetRootSeparation, AssetManager_NormalizesAliasAndRejectsInvalidAliasCharacters)
 {
     namespace fs = std::filesystem;
@@ -596,6 +729,35 @@ TEST(AssetRootSeparation, AssetManager_NormalizesAliasAndRejectsInvalidAliasChar
 
     am.Shutdown();
     fs::remove_all(root, ec);
+}
+
+// Every byte value on both sides of an alias: C white space (tab, LF, VT, FF, CR, space) is trimmed, A to Z are
+// lowered, and every other byte stays as it is, a byte over 127 too.
+TEST(AssetRootSeparation, AliasNormalizationTrimsWhiteSpaceAndLowersOnlyAsciiLetters)
+{
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        const bool white = byte == ' ' || (byte >= '\t' && byte <= '\r');
+        const char lowered = (byte >= 'A' && byte <= 'Z') ? static_cast<char>(byte - 'A' + 'a') : c;
+        const std::string expected = white ? std::string("ab") : std::string(1, lowered) + "ab" + std::string(1, lowered);
+        EXPECT_EQ(AssetPathSyntax::NormalizeAssetSourceAlias(std::string(1, c) + "Ab" + std::string(1, c)), expected)
+            << byte;
+    }
+    EXPECT_EQ(AssetPathSyntax::NormalizeAssetSourceAlias(" \t\n\v\f\r "), "");
+}
+
+// Every byte value after a letter: an alias is spelled with ASCII letters, ASCII digits, '_' and '-' only.
+TEST(AssetRootSeparation, AnAliasIsSpelledWithAsciiLettersDigitsUnderscoreAndHyphen)
+{
+    for (int byte = 0; byte <= 0xFF; ++byte)
+    {
+        const char c = static_cast<char>(byte);
+        const bool letterOrDigit =
+            (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9');
+        EXPECT_EQ(AssetPathSyntax::IsValidAssetSourceAlias(std::string("a") + c), letterOrDigit || c == '_' || c == '-')
+            << byte;
+    }
 }
 
 TEST(AssetRootSeparation, AssetManager_RelativeRootsWorkWhenCwdIsEditorFolder_AndTeardownIsClean)
@@ -1287,7 +1449,7 @@ TEST(AssetRootSeparation, AssetManager_TwoStepInit_Works)
 
     AssetManager am;
     // Step 1: infrastructure only.
-    ASSERT_TRUE(am.Initialize(static_cast<JobSystem::WorkStealingThreadPool*>(nullptr)));
+    ASSERT_TRUE(am.Initialize());
 
     // Step 2: register project source.
     AssetSourceDesc projectDesc{};
@@ -1361,7 +1523,7 @@ TEST(AssetRootSeparation, AssetRegistry_PriorityBasedResolution)
     WriteTextFile(root / "LowPriority" / "UI" / "theme.css", "low");
 
     AssetManager am;
-    ASSERT_TRUE(am.Initialize(static_cast<JobSystem::WorkStealingThreadPool*>(nullptr)));
+    ASSERT_TRUE(am.Initialize());
 
     // Register low-priority source first.
     AssetSourceDesc lowSource{};
@@ -1501,17 +1663,14 @@ TEST(AssetRootSeparation, AssetManager_ProjectRebind_PreservesEditorHotReloadCon
     ASSERT_FALSE(editorGuid.IsNull());
 
     auto testAsset = std::make_shared<TestReloadableAsset>(editorGuid, editorAbs);
-    ASSERT_TRUE(testAsset->Load()); // establish baseline timestamp for NeedsReload()
+    ASSERT_TRUE(testAsset->Load());
     am.RegisterLoadedAsset(editorGuid, testAsset);
     ASSERT_TRUE(am.IsAssetLoaded(editorGuid));
     ASSERT_EQ(testAsset->LoadCount(), 1);
 
-    // Pre-rebind edit should still hot-reload editor-mounted assets. The sleep
-    // is filesystem-timestamp granularity, not a readiness wait: the next
-    // write's mtime must be strictly newer than the baseline Load() recorded,
-    // or NeedsReload() sees no change. Sleeping longer is always safe.
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    // Pre-rebind edit should still hot-reload editor-mounted assets.
     WriteTextFile(editorAbs, "v2");
+    am.ExpectWrite(editorAbs).Report(editorAbs);
     ASSERT_TRUE(WaitUntil([&]() {
         am.Update();
         return testAsset->LoadCount() >= 2;
@@ -1530,6 +1689,7 @@ TEST(AssetRootSeparation, AssetManager_ProjectRebind_PreservesEditorHotReloadCon
     // (same mtime-granularity sleep as above).
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     WriteTextFile(editorAbs, "v3");
+    am.ExpectWrite(editorAbs).Report(editorAbs);
     ASSERT_TRUE(WaitUntil([&]() {
         am.Update();
         return testAsset->LoadCount() >= 3;
@@ -2203,9 +2363,7 @@ TEST(AssetRootSeparation, GeneratedBuildFilesNeverJournal)
         reg.Shutdown();
     }
 
-    std::string fileText = ReadFileBytes(projectDb);
-    std::transform(fileText.begin(), fileText.end(), fileText.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string fileText = ToLowerAscii(ReadFileBytes(projectDb));
     EXPECT_NE(fileText.find("icon.png"), std::string::npos);
     EXPECT_EQ(fileText.find("csproj"), std::string::npos)
         << "generated csproj journaled into the project DB";

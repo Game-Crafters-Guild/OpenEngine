@@ -44,7 +44,7 @@ struct HLODVolume
     uint32 VBBudgetMB = 64u;
 
     // Runtime switch threshold (design §5.2). A cluster becomes proxy-active when
-    // its screen coverage (clusterRadius * projScaleY / distance, the ge_SelectLOD
+    // its screen coverage (Rendering::LodProjection::Coverage, the ge_SelectLOD
     // metric) falls below this — i.e. when it is far enough that the members are
     // already at their coarsest LOD. Lower = proxies engage farther away. The
     // proxy is effectively "LOD4+".

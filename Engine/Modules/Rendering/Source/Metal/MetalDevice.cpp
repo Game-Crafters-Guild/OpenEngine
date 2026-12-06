@@ -8,14 +8,12 @@
 #include "MetalQueryPool.h"
 #include "MetalSwapchain.h"
 
-#include <chrono>
-
 #include "Logger/Logger.h"
 #include "Platform/Environment.h"
 #include "Rendering/Core/RendererProfile.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 
-#include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -97,19 +95,30 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     m_ComputeQueue->setLabel(NS::String::string("GE Compute Queue", NS::UTF8StringEncoding));
     m_TransferQueue->setLabel(NS::String::string("GE Transfer Queue", NS::UTF8StringEncoding));
 
-    m_GraphicsSubmitQueue.Start(m_GraphicsQueue);
+    // Starts at the last value of an earlier Initialize: Shutdown drained that work, so its tokens read complete.
+    m_GraphicsTimeline = CreateTimelineSemaphore(m_GraphicsSubmitQueue.LastTimelineValue());
+    MTL::SharedEvent* graphicsTimeline = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+        if (const MetalSemaphore* sem = m_Semaphores.Get(ToGeneric(m_GraphicsTimeline)))
+        {
+            graphicsTimeline = sem->event;
+        }
+    }
+    if (graphicsTimeline == nullptr)
+    {
+        Logger::Log::Error("MetalDevice: failed to create the graphics timeline event");
+        Shutdown();
+        return false;
+    }
+    m_GraphicsSubmitQueue.Start(m_GraphicsQueue, graphicsTimeline);
     m_ComputeSubmitQueue.Start(m_ComputeQueue);
     m_TransferSubmitQueue.Start(m_TransferQueue);
 
-    // Residency-set + fence path for the BDA registry (macOS 15+): declare the
-    // device-address buffers resident once on the queues instead of a blanket
-    // useResources on every render/compute encoder, and order compute->draw
-    // with an explicit fence (residency sets don't carry hazard tracking).
-    // newResidencySet returns null on older OSes, so a successful set is the
-    // capability gate; on failure we keep the proven per-encoder useResources
-    // path. Enabled by default where supported; GE_METAL_RESIDENCY_SET=0 forces
-    // the legacy useResources path.
-    if (const char* env = std::getenv("GE_METAL_RESIDENCY_SET"); env == nullptr || env[0] != '0')
+    // Residency set and fence for the BDA registry (macOS 15+): the device-address buffers are resident once on the
+    // queues, and a fence orders compute before draw (a residency set has no hazard tracking). GE_METAL_RESIDENCY_SET is
+    // on by default; when it is off, or the set or the fence is null, each render and compute encoder calls useResources.
+    if (Platform::EnvironmentSwitchEnabled("GE_METAL_RESIDENCY_SET", true))
     {
         MTL::ResidencySetDescriptor* rsDesc = MTL::ResidencySetDescriptor::alloc()->init();
         NS::Error* rsError = nullptr;
@@ -176,6 +185,7 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     // (an indirect command buffer run over a GPU-written execution range; see
     // MetalIndirectCountEncoder), so producers need not zero-fill the rest.
     m_Capabilities.supportsDrawIndirectCountNative = m_IndirectCountResources != nullptr;
+    m_Capabilities.supportsTextureLayerCopy = true;
     // Ray query: MTLAccelerationStructure plus MSL's intersection_query.
     // supportsRaytracing is Metal's own answer for exactly that pair, so it is
     // the gate rather than a GPU-family proxy. It is an API gate, not a
@@ -194,6 +204,12 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     // SPIRV-Cross writes gl_ClipDistance as an MSL [[clip_distance]] output, which every Metal device
     // the engine runs on (MSL 3.0) accepts. The desktop cook keys its programs with clip distances on.
     m_Capabilities.supportsShaderClipDistance = true;
+    // SPIRV-Cross writes subgroup quad swaps as quad_shuffle_xor and a ballot as simd_ballot: SIMD-group
+    // functions, which the Apple6 and later and the Mac2 GPU families have.
+    m_Capabilities.supportsFragmentQuadOperations =
+        m_Device->supportsFamily(MTL::GPUFamilyApple6) || m_Device->supportsFamily(MTL::GPUFamilyMac2);
+    // Measured on an M4 Max with the TAA upscaling resolve. An Intel Mac's discrete GPU is in no Apple family.
+    m_Capabilities.prefersSharedMemoryNeighborhoods = m_Device->supportsFamily(MTL::GPUFamilyApple1);
 
     // The Metal backend consumes SPIR-V via SPIRV-Cross, which accepts up to
     // SPIR-V 1.6, so material shaders can use the full 1.6 target here too.
@@ -235,6 +251,13 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     // Threadgroup memory of one compute threadgroup, in bytes (32 KiB on Apple GPUs). The depth
     // pyramid builds in two dispatches only when its finalize pass fits in this size.
     m_Capabilities.maxComputeSharedMemorySize = static_cast<uint32_t>(m_Device->maxThreadgroupMemoryLength());
+    // Metal has no query for texture sizes. Apple's feature set tables give them by GPU family: 16384 a side on
+    // Apple3 and later and on Mac2, 8192 on Apple1 and Apple2; 2048 array layers and 2048 a 3D side on every family.
+    const bool wide2DTextures =
+        m_Device->supportsFamily(MTL::GPUFamilyApple3) || m_Device->supportsFamily(MTL::GPUFamilyMac2);
+    m_Capabilities.maxTextureDimension2D = wide2DTextures ? 16384u : 8192u;
+    m_Capabilities.maxTextureArrayLayers = 2048u;
+    m_Capabilities.maxTextureDimension3D = 2048u;
     m_Capabilities.maxMSAASamples = 1;
     for (uint32_t samples : {2u, 4u, 8u})
     {
@@ -354,6 +377,11 @@ void MetalDevice::Shutdown()
         m_Buffers.Clear();
 
         m_Textures.ForEach([](Handle, MetalTexture& texture) {
+            for (const MetalAttachmentView& kept : texture.attachmentViews)
+            {
+                kept.view->release();
+            }
+            texture.attachmentViews.clear();
             if (!texture.isSwapchainSlot && texture.texture != nullptr)
             {
                 texture.texture->release();
@@ -389,8 +417,9 @@ void MetalDevice::Shutdown()
         });
         m_Semaphores.Clear();
         m_UploadSemaphore = SemaphoreHandle{};
+        m_GraphicsTimeline = SemaphoreHandle{};
 
-        m_DescriptorSets.ForEach([](Handle, MetalDescriptorSet& set) {
+        m_DescriptorSets.ForEach([](::GenerationalVector::Handle, MetalDescriptorSet& set) {
             if (set.ownsArgumentBuffer)
             {
                 set.argumentBuffer->release();
@@ -419,7 +448,7 @@ void MetalDevice::Shutdown()
                 pipeline->release();
             }
         }
-        m_MipBlitPipelines.clear();
+        m_MipBlitPipelines.Clear();
         if (m_MipBlitSampler != nullptr)
         {
             m_MipBlitSampler->release();
@@ -548,10 +577,7 @@ bool MetalDevice::SetHdrOutputMode(HdrOutputMode mode, const HdrStaticMetadata* 
     }
     // GE_METAL_FORCE_EDR=1 lets the EDR path run on SDR displays for
     // verification (output simply clips at headroom 1.0).
-    static const bool kForceEdr = []() {
-        const char* env = std::getenv("GE_METAL_FORCE_EDR");
-        return env != nullptr && env[0] != '0';
-    }();
+    static const bool kForceEdr = Platform::EnvironmentSwitchEnabled("GE_METAL_FORCE_EDR", false);
     headroom.forced = kForceEdr;
 
     m_HdrState = ResolveMetalHdrOutputState(m_HdrState, mode, metadata, bitDepth, headroom);
@@ -627,6 +653,13 @@ void MetalDevice::TrackFrameCommandBuffer(MTL::CommandBuffer* buffer)
     });
 }
 
+IDevice::GpuSyncToken MetalDevice::LastGraphicsSubmissionToken() const
+{
+    // The GPU signals each graphics submit's value at the end of its last buffer, in commit order.
+    // Zero (no graphics submit yet) yields an invalid token, which reads as GpuSyncStatus::Unknown.
+    return GpuSyncToken{m_GraphicsTimeline, m_GraphicsSubmitQueue.LastTimelineValue()};
+}
+
 void MetalDevice::RetireTrackedCommandBuffer(uint32_t slot, bool onGraphicsQueue)
 {
     if (onGraphicsQueue)
@@ -642,13 +675,9 @@ void MetalDevice::RetireTrackedCommandBuffer(uint32_t slot, bool onGraphicsQueue
 
 bool MetalDevice::IsPreviousFrameGraphicsComplete() const
 {
-    // Non-blocking. Metal runs a command buffer's completion handler only after
-    // the GPU has finished it, when its writes to shared storage are visible to
-    // the CPU; the acquire pairs with the handler's decrement. Zero in flight
-    // therefore means the newest graphics submission, and any readback copy it
-    // carried, has completed. A buffer the submit worker still holds behind a
-    // semaphore wait was counted at enqueue and reads as in flight. Nothing
-    // submitted yet reads as complete: there is no stale mirror to guard.
+    // Non-blocking. A completion handler runs after the GPU finishes its buffer and the CPU can see its writes; the
+    // acquire pairs with its decrement. A buffer that the submit queue holds behind a semaphore wait counts from its
+    // enqueue, so zero means the newest graphics submit and its readback copy are complete, or nothing was submitted.
     return m_GraphicsCbsInFlight.load(std::memory_order_acquire) == 0;
 }
 
@@ -686,37 +715,59 @@ MetalSubmitQueue* MetalDevice::GetSubmitQueue(QueueType queue)
 MetalBuffer* MetalDevice::GetMetalBuffer(BufferHandle handle)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    ++m_ResourceLookupCount;
     return m_Buffers.Get(ToGeneric(handle));
 }
 
 MetalTextureView* MetalDevice::GetMetalTextureView(TextureViewHandle handle)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    ++m_ResourceLookupCount;
     return m_TextureViews.Get(ToGeneric(handle));
 }
 
 MetalDescriptorSet* MetalDevice::GetMetalDescriptorSet(DescriptorSetHandle handle)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    return m_DescriptorSets.Get(ToGeneric(handle));
+    ++m_ResourceLookupCount;
+    return m_DescriptorSets.Get(ToGenerationalHandle<::GenerationalVector::Handle>(handle));
+}
+
+MetalDescriptorSet* MetalDevice::GetMetalDescriptorSetAndResidentsVersion(DescriptorSetHandle handle,
+                                                                          uint64_t& residentsVersion)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    ++m_ResourceLookupCount;
+    MetalDescriptorSet* set = m_DescriptorSets.Get(ToGenerationalHandle<::GenerationalVector::Handle>(handle));
+    residentsVersion = set != nullptr ? set->residentsVersion : 0;
+    return set;
 }
 
 MetalTexture* MetalDevice::GetMetalTexture(TextureHandle handle)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    ++m_ResourceLookupCount;
     return m_Textures.Get(ToGeneric(handle));
 }
 
 MetalPipeline* MetalDevice::GetMetalPipeline(PipelineHandle handle)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    ++m_ResourceLookupCount;
     return m_Pipelines.Get(ToGeneric(handle));
 }
 
 const MetalPipeline* MetalDevice::GetMetalPipeline(PipelineHandle handle) const
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    ++m_ResourceLookupCount;
     return m_Pipelines.Get(ToGeneric(handle));
+}
+
+uint64_t MetalDevice::DebugGetResourceLookupCount() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    return m_ResourceLookupCount;
 }
 
 void MetalDevice::DeferRelease(NS::Object* object)
@@ -736,18 +787,23 @@ void MetalDevice::ScrubResidency(MTL::Resource* resource)
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    m_DescriptorSets.ForEach([resource](Handle, MetalDescriptorSet& set) {
+    m_DescriptorSets.ForEach([this, resource](::GenerationalVector::Handle, MetalDescriptorSet& set) {
         for (size_t slot = 0; slot < set.residentResources.Size(); ++slot)
         {
             if (set.residentResources[slot] == resource)
             {
                 set.residentResources[slot] = nullptr;
-                set.residentWritable[slot] = 0;
-                set.residentIndirectArguments[slot] = 0;
-                set.residentsDirty = true;
+                set.residentFlags[slot] = MetalResidentFlags::None;
+                MarkResidentsChangedLocked(set);
             }
         }
     });
+}
+
+void MetalDevice::MarkResidentsChangedLocked(MetalDescriptorSet& set)
+{
+    set.residentsDirty = true;
+    set.residentsVersion = ++m_ResidentsVersionClock;
 }
 
 void MetalDevice::DrainDeferredReleases(uint32_t slot)
@@ -826,10 +882,13 @@ bool MetalDevice::WaitTimelineSemaphoreValue(SemaphoreHandle handle, uint64_t va
         {
             return false;
         }
-        event = sem->event;
+        // Retained: a Shutdown during the wait releases the semaphore's own reference.
+        event = sem->event->retain();
     }
     const uint64_t timeoutMs = timeoutNs == ~0ull ? ~0ull : timeoutNs / 1'000'000ull;
-    return event->waitUntilSignaledValue(value, timeoutMs);
+    const bool reached = event->waitUntilSignaledValue(value, timeoutMs);
+    event->release();
+    return reached;
 }
 
 bool MetalDevice::QueueSubmit(QueueType queue,
@@ -837,15 +896,15 @@ bool MetalDevice::QueueSubmit(QueueType queue,
                               const std::vector<std::pair<SemaphoreHandle, uint64_t>>& waitSemaphores,
                               const std::vector<std::pair<SemaphoreHandle, uint64_t>>& signalSemaphores)
 {
-    MetalSubmitQueue* worker = GetSubmitQueue(queue);
-    if (worker == nullptr)
+    MetalSubmitQueue* submitQueue = GetSubmitQueue(queue);
+    if (submitQueue == nullptr)
     {
         return false;
     }
 
     // Queue-level event waits stall every later command buffer on the queue
-    // and deadlock on wait-before-signal submission order, so semaphore waits
-    // are satisfied CPU-side on the submit worker before the buffers commit.
+    // and deadlock on wait-before-signal submission order, so the submit queue
+    // holds the buffers on the CPU until their semaphore waits are met.
     MetalSubmitQueue::Submit submit;
     {
         std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
@@ -855,7 +914,7 @@ bool MetalDevice::QueueSubmit(QueueType queue,
             if (sem != nullptr && sem->event != nullptr)
             {
                 sem->event->retain();
-                submit.Waits.emplace_back(sem->event, value);
+                submit.Waits.PushBack({sem->event, value});
             }
         }
         for (const auto& [handle, value] : signalSemaphores)
@@ -864,7 +923,7 @@ bool MetalDevice::QueueSubmit(QueueType queue,
             if (sem != nullptr && sem->event != nullptr)
             {
                 sem->event->retain();
-                submit.Signals.emplace_back(sem->event, value);
+                submit.Signals.PushBack({sem->event, value});
             }
         }
     }
@@ -878,10 +937,10 @@ bool MetalDevice::QueueSubmit(QueueType queue,
         if (cb != nullptr)
         {
             TrackFrameCommandBuffer(cb);
-            submit.Buffers.push_back(cb);
+            submit.Buffers.PushBack(cb);
         }
     }
-    worker->Enqueue(std::move(submit));
+    submitQueue->Enqueue(std::move(submit));
     return true;
 }
 
@@ -913,6 +972,9 @@ IDevice::GpuSyncToken MetalDevice::SubmitTextureUploads(const TextureUploadReque
 
     uint8_t* dst = static_cast<uint8_t*>(staging->contents());
     size_t offset = 0;
+    // The command buffer and its encoder are autoreleased. This pool releases those references when the
+    // upload is submitted, also outside a frame.
+    const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     MTL::CommandBuffer* cb = m_TransferQueue->commandBuffer();
     MTL::BlitCommandEncoder* blit = cb != nullptr ? cb->blitCommandEncoder() : nullptr;
     if (blit == nullptr)
@@ -950,7 +1012,7 @@ IDevice::GpuSyncToken MetalDevice::SubmitTextureUploads(const TextureUploadReque
     cb->retain();
     {
         MetalSubmitQueue::Submit submit;
-        submit.Buffers.push_back(cb);
+        submit.Buffers.PushBack(cb);
         m_TransferSubmitQueue.Enqueue(std::move(submit));
     }
     staging->release(); // command buffer retains it until completion
@@ -1011,10 +1073,9 @@ kernel void fill_main(device uint* dst [[buffer(0)]],
 MTL::RenderPipelineState* MetalDevice::GetMipBlitPipeline(MTL::PixelFormat format)
 {
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    auto it = m_MipBlitPipelines.find(static_cast<uint32_t>(format));
-    if (it != m_MipBlitPipelines.end())
+    if (MTL::RenderPipelineState** cached = m_MipBlitPipelines.Find(static_cast<uint32_t>(format)))
     {
-        return it->second;
+        return *cached;
     }
 
     if (m_MipBlitLibrary == nullptr)
@@ -1080,7 +1141,7 @@ fragment float4 ge_mip_blit_fs(BlitVOut in [[stage_in]],
     // Cache only on success — a transient creation failure must not poison the
     // slot and make every later call for this format silently return null.
     if (pipeline != nullptr)
-        m_MipBlitPipelines.emplace(static_cast<uint32_t>(format), pipeline);
+        m_MipBlitPipelines.InsertOrAssign(static_cast<uint32_t>(format), pipeline);
     return pipeline;
 }
 
@@ -1195,10 +1256,7 @@ MTL::Buffer* MetalDevice::FindBufferByGpuAddress(uint64_t address, uint64_t& out
 
 void MetalDevice::ArmGpuCaptureIfRequested()
 {
-    static bool s_Requested = []() {
-        const char* env = std::getenv("GE_METAL_GPU_CAPTURE");
-        return env != nullptr && env[0] != '0';
-    }();
+    static bool s_Requested = Platform::EnvironmentSwitchEnabled("GE_METAL_GPU_CAPTURE", false);
     static bool s_Done = false;
     // Capture the 120th frame: the scene view is fully up by then.
     static int s_FrameCountdown = 120;
@@ -1356,16 +1414,9 @@ void MetalDevice::ExecuteCommandLists(const std::vector<CommandList*>& commandLi
             continue;
         }
         TrackFrameCommandBuffer(cb);
-        MetalSubmitQueue* worker = GetSubmitQueue(metalList->GetQueueType());
-        if (worker == nullptr)
-        {
-            cb->commit();
-            cb->release();
-            continue;
-        }
         MetalSubmitQueue::Submit submit;
-        submit.Buffers.push_back(cb);
-        worker->Enqueue(std::move(submit));
+        submit.Buffers.PushBack(cb);
+        GetSubmitQueue(metalList->GetQueueType())->Enqueue(std::move(submit));
     }
 }
 
@@ -1376,11 +1427,14 @@ IQueryPool* MetalDevice::GetQueryPool()
 
 void MetalDevice::WaitForIdle()
 {
-    // Drain the submit workers first so every pending command buffer reaches
+    ++m_IdleDrainCount;
+    // Drain the submit queues first so every held command buffer reaches
     // its queue before the marker buffers measure "idle".
     m_GraphicsSubmitQueue.Flush();
     m_ComputeSubmitQueue.Flush();
     m_TransferSubmitQueue.Flush();
+    // The marker buffers are autoreleased. This pool releases them when the wait ends, also outside a frame.
+    const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     for (MTL::CommandQueue* queue : {m_GraphicsQueue, m_ComputeQueue, m_TransferQueue})
     {
         if (queue == nullptr)
@@ -1460,12 +1514,35 @@ void MetalDevice::SignalFrameCompletion()
     m_FrameActive.store(false, std::memory_order_relaxed);
 
     EndGpuCaptureIfActive();
+    ReportSkippedIndirectDraws();
 
     // The next slot is recycled before the index moves to it. Work enqueued between this frame
     // and the next then holds that slot until it completes, and the next BeginFrame does not wait.
     const uint32_t next = (m_FrameIndex.load(std::memory_order_relaxed) + 1) % kFramesInFlight;
     RecycleFrameSlot(next);
     m_FrameIndex.store(next, std::memory_order_relaxed);
+}
+
+void MetalDevice::AddSkippedIndirectDraws(uint64_t draws, uint64_t recordSlots)
+{
+    m_SkippedIndirectDraws.fetch_add(draws, std::memory_order_relaxed);
+    m_SkippedIndirectRecordSlots.fetch_add(recordSlots, std::memory_order_relaxed);
+}
+
+void MetalDevice::ReportSkippedIndirectDraws()
+{
+    const uint64_t draws = m_SkippedIndirectDraws.load(std::memory_order_relaxed);
+    if (draws == m_ReportedSkippedIndirectDraws)
+    {
+        return;
+    }
+    const uint64_t recordSlots = m_SkippedIndirectRecordSlots.load(std::memory_order_relaxed);
+    Logger::Log::Warning("MetalDevice: {} indirect-count draws were skipped in whole or in part last frame, {} record "
+                         "slots: Metal refused the memory for their indirect commands, or the indirect-count "
+                         "resources are unavailable",
+                         draws - m_ReportedSkippedIndirectDraws, recordSlots - m_ReportedSkippedIndirectRecordSlots);
+    m_ReportedSkippedIndirectDraws = draws;
+    m_ReportedSkippedIndirectRecordSlots = recordSlots;
 }
 
 void MetalDevice::RecycleFrameSlot(uint32_t slot)
@@ -1553,11 +1630,12 @@ void MetalDevice::Present()
         dispatch_semaphore_signal(semaphore);
     });
     TrackFrameCommandBuffer(cb);
-    // Through the submit worker so the present cannot overtake frame work
+    // Through the submit queue so the present cannot overtake frame work
     // still waiting on semaphores in the FIFO.
     cb->retain();
     MetalSubmitQueue::Submit submit;
-    submit.Buffers.push_back(cb);
+    submit.Buffers.PushBack(cb);
+    submit.AdvancesTimeline = false;
     m_GraphicsSubmitQueue.Enqueue(std::move(submit));
 
     SignalFrameCompletion();
@@ -1589,7 +1667,8 @@ void MetalDevice::FinalizeFrame()
         TrackFrameCommandBuffer(cb);
         cb->retain();
         MetalSubmitQueue::Submit submit;
-        submit.Buffers.push_back(cb);
+        submit.Buffers.PushBack(cb);
+        submit.AdvancesTimeline = false;
         m_GraphicsSubmitQueue.Enqueue(std::move(submit));
     }
     else

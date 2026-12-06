@@ -2,19 +2,17 @@
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
-#ifdef _WIN32
-#include <process.h>
-#include <windows.h>
-#endif
+#include <string>
+#include "Engine/Build/CancellableShellProcess.h"
+#include "StagedTestPaths.h"
 #include "TestUtils.h"
+#include "Types/PathUtils.h"
 
 using nlohmann::json;
 using namespace GameEngine::Rendering;
 
 TEST(ShaderReflectCLI, EmitsSpecConstantsInShaderDesc) {
-#if !defined(_WIN32)
-    GTEST_SKIP() << "CLI tool tests are Windows-only";
-#elif !RENDERING_ENABLE_SPIRV_REFLECTION
+#if !RENDERING_ENABLE_SPIRV_REFLECTION
     GTEST_SKIP() << "Reflection disabled";
 #else
     namespace fs = std::filesystem;
@@ -22,14 +20,9 @@ TEST(ShaderReflectCLI, EmitsSpecConstantsInShaderDesc) {
     // Locate the ShaderReflect CLI relative to THIS test binary, never the cwd:
     // tests stage to bin/<config>/Tests/, tools to the canonical
     // bin/<config>/Tools/ (see cmake/OutputLayout.cmake).
-    auto locateShaderReflect = []() -> fs::path {
-        char self[MAX_PATH]{};
-        ::GetModuleFileNameA(nullptr, self, MAX_PATH);
-        return fs::path(self).parent_path().parent_path() / "Tools" / "ShaderReflect.exe";
-    };
-    const fs::path exePath = locateShaderReflect();
-    ASSERT_TRUE(fs::exists(exePath)) << "ShaderReflect.exe not staged relative to test binary: " << exePath.string();
-    std::string exe = exePath.string();
+    const fs::path exePath =
+        GameEngine::TestPaths::ExecutableDirectory().parent_path() / "Tools" / GE_SHADER_REFLECT_FILENAME;
+    ASSERT_TRUE(fs::exists(exePath)) << "ShaderReflect not staged relative to test binary: " << GameEngine::PathToUtf8(exePath);
 
     // Input SPIR-V (compute). The blob is produced by the CompileShaders
     // dependency into the build output shader dir; a miss here is a build
@@ -37,20 +30,16 @@ TEST(ShaderReflectCLI, EmitsSpecConstantsInShaderDesc) {
     fs::path csPath;
     ASSERT_TRUE(GameEngine::Rendering::Tests::ResolveShaderPath("spec_constants.comp.spv", csPath))
         << "spec_constants.comp.spv not found in CompileShaders output";
-    std::string csAbs = fs::absolute(csPath).string();
+    const std::string csAbs = GameEngine::PathToUtf8(fs::absolute(csPath));
 
-    // Run CLI to emit .shaderdesc JSON
+    // Run CLI to emit .shaderdesc JSON. A file of an earlier run must not pass as the output of this run.
     const char* outPath = "spec_constants_cli.shaderdesc";
-    auto runCli = [](const std::string& exePath, const std::vector<std::string>& args) -> int {
-        std::vector<const char*> argv; argv.reserve(args.size() + 2);
-        argv.push_back(exePath.c_str()); for (auto& a : args) argv.push_back(a.c_str()); argv.push_back(nullptr);
-        return static_cast<int>(_spawnv(_P_WAIT, exePath.c_str(), argv.data()));
-    };
-    int rc = runCli(exe, {"--cs", csAbs, "--out", outPath});
-    ASSERT_EQ(rc, 0);
+    fs::remove(outPath);
+    const GameEngine::ShellProcessResult run =
+        GameEngine::RunProcessCaptured(GameEngine::PathToUtf8(exePath), {"--cs", csAbs, "--out", outPath});
+    ASSERT_EQ(run.exitCode, 0) << run.output;
 
-    // Parse and validate. The reflection JSON carries specConstants at top level
-    // (the old "meta" envelope is gone along with .shaderdesc sidecars).
+    // Parse and validate. The reflection JSON carries specConstants at top level.
     std::ifstream f(outPath); ASSERT_TRUE(f.good()); json j; f >> j;
     ASSERT_TRUE(j.contains("specConstants"));
     auto a = j["specConstants"];

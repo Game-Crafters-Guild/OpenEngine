@@ -367,10 +367,9 @@ TEST(SkySunColor, TheSourceAboveTheAtmosphereIsWhiteWhileTheGroundColourIsNot)
     EXPECT_GT(ground.g, ground.b);
 }
 
-// At full night the primary source is the moon: its colour is the lunar tint at unit luminance,
-// warmer than the sun's white (the moon reflects red better than blue), and its illuminance is in the
-// intensity, the moon's own source, never in the colour.
-TEST(SkySunColor, TheNightSourceIsTheMoonsWarmTintAtUnitLuminance)
+// At full night the primary source is the moon: its colour is the colour of the moon's light at unit
+// luminance, and its illuminance is in the intensity, the moon's own source, never in the colour.
+TEST(SkySunColor, TheNightSourceIsTheMoonsLightColorAtUnitLuminance)
 {
     Rendering::SkySettings settings{};
     settings.timeOfDayHours = 0.0f;
@@ -383,9 +382,24 @@ TEST(SkySunColor, TheNightSourceIsTheMoonsWarmTintAtUnitLuminance)
     Rendering::ApplySimpleLightingToSkySettings(state, config, kWhite, kMoonSource, settings);
 
     EXPECT_NEAR(ColorUtils::LinearRec709Luminance(settings.primarySunColor), 1.0f, 1e-4f);
-    EXPECT_GT(settings.primarySunColor.r, settings.primarySunColor.b) << "moonlight is warmer than sunlight";
+    EXPECT_FLOAT_EQ(settings.primarySunColor.r, config.moonColor.r);
+    EXPECT_FLOAT_EQ(settings.primarySunColor.g, config.moonColor.g);
+    EXPECT_FLOAT_EQ(settings.primarySunColor.b, config.moonColor.b);
     EXPECT_EQ(settings.primarySunIntensity, kMoonSource);
     EXPECT_EQ(settings.moonIntensity, kMoonSource);
+}
+
+// The color of the moon's light changes its color and not its brightness: above the atmosphere it has
+// the luminance of the moon's disc. The bound is the rounding of the written values: the disc's
+// color has 4 decimals (up to 5e-5 of luminance), the light's has 6.
+TEST(SkySunColor, TheMoonsLightHasTheLuminanceOfTheMoonsDisc)
+{
+    constexpr float kWrittenValuesRounding = 5.1e-5f;
+    // The disc's color at unit luminance (GE_MOON_TINT, Includes/moon_disc.glsl; SkyNightProbeTests draws it).
+    constexpr ColorLinear kDiscColor{1.2142f, 0.9614f, 0.7521f};
+    const Rendering::SkySystemConfig config{};
+    EXPECT_NEAR(ColorUtils::LinearRec709Luminance(config.moonColor), ColorUtils::LinearRec709Luminance(kDiscColor),
+                kWrittenValuesRounding);
 }
 
 // THE CHAIN, not the function. `DimsAndReddensMonotonicallyAsTheSunDescends` above pins the
@@ -557,7 +571,11 @@ TEST(SkySunColor, SkyViewLutStillAppliesItsOwnTransmittanceToTheSunColour)
 {
     const std::string lut = LoadShader("sky_view_lut.comp");
     ASSERT_FALSE(lut.empty()) << "sky_view_lut.comp not found via GE_RENDERER_REPO_ROOT";
-    EXPECT_NE(lut.find("* transToSrc;"), std::string::npos)
+    const std::string march = LoadShader("Includes/sky_view_march.glsl");
+    ASSERT_FALSE(march.empty()) << "Includes/sky_view_march.glsl not found via GE_RENDERER_REPO_ROOT";
+    EXPECT_NE(lut.find("#include \"Includes/sky_view_march.glsl\""), std::string::npos)
+        << "the sky-view LUT must march through the shared include";
+    EXPECT_NE(march.find("* transToSrc;"), std::string::npos)
         << "the in-scatter source term must keep applying the transmittance itself";
     EXPECT_NE(lut.find("vec3 sunRadiance = uSky.sunColor * uSky.sunIntensity;"), std::string::npos)
         << "the sun's source enters above the atmosphere";
@@ -756,10 +774,9 @@ TEST(SkySunColor, TheIblCaptureTakesTheSourceColourAndRebakesWhenItChanges)
         << "InputDigest must hash primarySunColor, or authoring the tint never rebakes the IBL";
 }
 
-// The tint is the SUN's, and at full night there is no sun. The moon owns the sky, its colour is
-// SkySystemConfig::moonColor with nothing applied to it, and the visible moon DISC is drawn from
-// that same untinted colour — so a tint that reached moonlight would light the ground in a colour
-// the moon on screen does not have. An authored night key must therefore change nothing at all.
+// The tint is the SUN's, and at full night there is no sun. The moon owns the sky and its light's
+// colour is SkySystemConfig::moonColor with nothing applied to it. An authored night key must
+// therefore change nothing at all.
 //
 // This is the assertion that fails if the tint is ever folded back into the blended source: at
 // midnight the blend is fully moon, so a (1, 0.5, 0.5) tint would halve green and blue everywhere.

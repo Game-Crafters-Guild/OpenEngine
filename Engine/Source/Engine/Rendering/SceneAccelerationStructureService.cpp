@@ -124,13 +124,62 @@ SceneAccelerationStructureService::BlasSourceKey SceneAccelerationStructureServi
     return k;
 }
 
+namespace
+{
+SceneAccelerationStructureService::MeshGeometryDescGPU MakeGeometryDescGPU(
+    const Rendering::BlasTriangleGeometry& g, uint32_t uv0OffsetBytes)
+{
+    SceneAccelerationStructureService::MeshGeometryDescGPU desc{};
+    desc.VertexAddress     = g.VertexAddress;
+    desc.IndexAddress      = g.IndexAddress;
+    desc.VertexStrideBytes = g.VertexStrideBytes;
+    desc.FirstVertex       = g.FirstVertex;
+    desc.FirstIndex        = g.FirstIndex;
+    desc.IndexKind         = static_cast<uint32_t>(g.IndexKind);
+    desc.UV0OffsetBytes    = uv0OffsetBytes;
+    return desc;
+}
+}  // namespace
+
+uint32_t SceneAccelerationStructureService::BlasIndexOf(uint32_t gpuMeshIndex) const
+{
+    const uint32_t* source = m_SourceOfDerivedRow.Find(gpuMeshIndex);
+    return source != nullptr ? *source : gpuMeshIndex;
+}
+
 void SceneAccelerationStructureService::SweepRegistryForNewBlas()
 {
+    std::swap(m_LastSweepSourceOfDerivedRow, m_SourceOfDerivedRow);
+    m_SourceOfDerivedRow.Clear();
+    m_MeshRegistry->ForEachDerivedRowSource([this](uint32_t derived, uint32_t source)
+                                            { m_SourceOfDerivedRow.InsertOrAssign(derived, source); });
+    // A released derived row frees its mesh row, which another mesh can take: that mesh gets its own geometry row.
+    for (const auto& [derived, source] : m_LastSweepSourceOfDerivedRow)
+    {
+        if (m_SourceOfDerivedRow.Find(derived) != nullptr)
+            continue;
+        m_AttributeRows.erase(derived);
+        m_MeshGeometryPublished.erase(derived);
+    }
+    // A derived row's geometry row is its source's, once the source's BLAS is ready.
+    for (const auto& [derived, source] : m_SourceOfDerivedRow)
+    {
+        const auto blas = m_BlasByMeshIndex.find(source);
+        if (blas == m_BlasByMeshIndex.end() || !blas->second.Ready)
+            continue;
+        const MeshGeometryDescGPU row = MakeGeometryDescGPU(blas->second.Geometry, blas->second.UV0OffsetBytes);
+        auto [it, inserted] = m_AttributeRows.try_emplace(derived, row);
+        if (!inserted && std::memcmp(&it->second, &row, sizeof(row)) != 0)
+        {
+            it->second = row;
+            m_MeshGeometryPublished.erase(derived);
+        }
+    }
     size_t created = 0;
     m_MeshRegistry->ForEachEntry(
         [&](const Rendering::MeshGPUEntry& entry)
         {
-            if (entry.gpuMeshIndex == ~0u)
+            if (entry.gpuMeshIndex == ~0u || m_SourceOfDerivedRow.Find(entry.gpuMeshIndex) != nullptr)
                 return;
             const BlasSourceKey source = MakeSourceKey(entry);
             const auto existing        = m_BlasByMeshIndex.find(entry.gpuMeshIndex);
@@ -154,7 +203,7 @@ void SceneAccelerationStructureService::SweepRegistryForNewBlas()
             // Prototype exclusion (carried from the original shadow-mask
             // lane): skinned buckets carry bind-pose geometry only. A
             // bind-pose BLAS is worse than the enumerated no-BLAS diff.
-            // The mesh still gets an ATTRIBUTE row (m_SkinnedAttributeRows):
+            // The mesh still gets an ATTRIBUTE row (m_AttributeRows):
             // DDGI's per-instance skinned BLASes hit-shade through the
             // geometry table by meshIndex, and a zero row is a raw
             // device-address dereference of 0.
@@ -176,7 +225,7 @@ void SceneAccelerationStructureService::SweepRegistryForNewBlas()
                 row.UV0OffsetBytes    = CoreVertexUV0Offset(entry.vertexFlags);
                 if (row.VertexAddress == 0 || row.IndexAddress == 0)
                     return;
-                auto [it, inserted] = m_SkinnedAttributeRows.try_emplace(entry.gpuMeshIndex, row);
+                auto [it, inserted] = m_AttributeRows.try_emplace(entry.gpuMeshIndex, row);
                 if (!inserted && std::memcmp(&it->second, &row, sizeof(row)) != 0)
                 {
                     it->second = row;
@@ -277,7 +326,7 @@ bool SceneAccelerationStructureService::ConfirmExecutedBuilds()
         m_BlasByMeshIndex.clear();
         m_PendingConfirmTokens.clear();  // confirmations for dropped BLASes are moot
         m_MeshGeometryPublished.clear(); // republish once the rebuilt BLASes go Ready
-        m_SkinnedAttributeRows.clear();  // stale pool addresses — the next sweep re-derives
+        m_AttributeRows.clear();  // stale pool addresses — the next sweep re-derives
     }
     return anyBecameReady;
 }
@@ -308,13 +357,13 @@ void SceneAccelerationStructureService::BeginFrame()
 
 bool SceneAccelerationStructureService::IsBlasReady(uint32_t gpuMeshIndex) const
 {
-    const auto it = m_BlasByMeshIndex.find(gpuMeshIndex);
+    const auto it = m_BlasByMeshIndex.find(BlasIndexOf(gpuMeshIndex));
     return it != m_BlasByMeshIndex.end() && it->second.Ready;
 }
 
 uint64_t SceneAccelerationStructureService::GetBlasAddress(uint32_t gpuMeshIndex) const
 {
-    const auto it = m_BlasByMeshIndex.find(gpuMeshIndex);
+    const auto it = m_BlasByMeshIndex.find(BlasIndexOf(gpuMeshIndex));
     return (it != m_BlasByMeshIndex.end() && it->second.Ready) ? it->second.Address : 0;
 }
 
@@ -378,7 +427,8 @@ void SceneAccelerationStructureService::OnDeviceRebuilt()
     m_MeshGeometryMapped       = nullptr;
     m_MeshGeometryCapacity     = 0;
     m_MeshGeometryPublished.clear();
-    m_SkinnedAttributeRows.clear();
+    m_AttributeRows.clear();
+    m_SourceOfDerivedRow.Clear();
     m_RetiredMeshGeometryBuffers.clear();
 }
 
@@ -401,22 +451,6 @@ void SceneAccelerationStructureService::PurgePool()
                           static_cast<double>(releasedBytes) / (1024.0 * 1024.0));
 }
 
-namespace
-{
-SceneAccelerationStructureService::MeshGeometryDescGPU MakeGeometryDescGPU(
-    const Rendering::BlasTriangleGeometry& g, uint32_t uv0OffsetBytes)
-{
-    SceneAccelerationStructureService::MeshGeometryDescGPU desc{};
-    desc.VertexAddress     = g.VertexAddress;
-    desc.IndexAddress      = g.IndexAddress;
-    desc.VertexStrideBytes = g.VertexStrideBytes;
-    desc.FirstVertex       = g.FirstVertex;
-    desc.FirstIndex        = g.FirstIndex;
-    desc.IndexKind         = static_cast<uint32_t>(g.IndexKind);
-    desc.UV0OffsetBytes    = uv0OffsetBytes;
-    return desc;
-}
-}  // namespace
 
 Rendering::BufferHandle SceneAccelerationStructureService::PublishMeshGeometry()
 {
@@ -440,7 +474,7 @@ Rendering::BufferHandle SceneAccelerationStructureService::PublishMeshGeometry()
         if (!m_MeshGeometryPublished.contains(meshIndex))
             anyUnpublished = true;
     }
-    for (const auto& [meshIndex, row] : m_SkinnedAttributeRows)
+    for (const auto& [meshIndex, row] : m_AttributeRows)
     {
         anyReady = true;
         highestReadyIndex = std::max(highestReadyIndex, meshIndex);
@@ -504,7 +538,7 @@ Rendering::BufferHandle SceneAccelerationStructureService::PublishMeshGeometry()
                         sizeof(MeshGeometryDescGPU));
             m_MeshGeometryPublished[meshIndex] = true;
         }
-        for (const auto& [meshIndex, row] : m_SkinnedAttributeRows)
+        for (const auto& [meshIndex, row] : m_AttributeRows)
         {
             if (meshIndex >= m_MeshGeometryCapacity)
                 continue;
@@ -526,7 +560,7 @@ Rendering::BufferHandle SceneAccelerationStructureService::PublishMeshGeometry()
                     sizeof(MeshGeometryDescGPU));
         m_MeshGeometryPublished[meshIndex] = true;
     }
-    for (const auto& [meshIndex, row] : m_SkinnedAttributeRows)
+    for (const auto& [meshIndex, row] : m_AttributeRows)
     {
         if (m_MeshGeometryPublished.contains(meshIndex) || meshIndex >= m_MeshGeometryCapacity)
             continue;

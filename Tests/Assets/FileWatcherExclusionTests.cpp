@@ -12,6 +12,10 @@
 #include "FileWatcher/FileWatcher.h"
 #include "Memory/AllocationCountScope.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
+#ifdef PLATFORM_MACOS
+#include <CoreServices/CoreServices.h>
+#endif
 
 namespace GameEngine
 {
@@ -59,6 +63,12 @@ class FileWatcherExclusionTest : public ::testing::Test
     bool IsExcludedVerbatim(const std::string& absolutePath)
     {
         return watcher.ShouldExcludeDirectory(absolutePath);
+    }
+
+    // The file-name filter that every backend applies before an event is reported.
+    bool IsWatchedName(const std::string& fileName)
+    {
+        return watcher.IsWatchedFileName(fileName);
     }
 };
 
@@ -135,6 +145,16 @@ TEST_F(FileWatcherExclusionTest, DoesNotExcludeAssetsDir)
     EXPECT_FALSE(IsExcluded("Assets/texture.png"));
 }
 
+TEST_F(FileWatcherExclusionTest, ReportsTheAssetIgnoreFileButNoOtherHiddenFile)
+{
+    // The registry loads an asset root's ignore rules again when .assetignore changes.
+    EXPECT_TRUE(IsWatchedName(".assetignore"));
+    // A volume that ignores case opens this file as the root's ignore file.
+    EXPECT_TRUE(IsWatchedName(".AssetIgnore"));
+    EXPECT_FALSE(IsWatchedName(".DS_Store"));
+    EXPECT_FALSE(IsWatchedName(".assetignore.swp"));
+}
+
 // --- Windows backslash paths ---
 
 TEST_F(FileWatcherExclusionTest, ExcludesWithBackslashSeparators)
@@ -170,18 +190,18 @@ TEST_F(FileWatcherExclusionTest, ExcludesNestedGitDir)
 
 // --- Stop latency ---
 
-// StopWatching wakes the watch loop and joins it. It returns within one wait
-// slice (50 ms on the Windows backend, immediately on the polling backends),
-// never after a fixed sleep and never by abandoning a thread that still uses
-// the watcher. Hot-reload rebinds stop and restart watchers on the main thread.
+// StopWatching ends the watch loop's wait at once and joins the loop well inside
+// the poll interval on every backend, and never abandons a thread
+// that still uses the watcher. Hot-reload rebinds stop and restart watchers on the main thread.
 TEST(FileWatcherStop, StopReturnsWellInsideThePollInterval)
 {
     namespace fs = std::filesystem;
     const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_stop");
-    ASSERT_TRUE(fs::create_directories(dir));
 
-    constexpr uint32 kPollIntervalMs = 5000;
-    constexpr auto kAllowed = std::chrono::milliseconds(100);
+    constexpr uint32 kPollIntervalMs = 20000;
+    // Half the poll interval: a stop that waits for the poll fails it, and
+    // scheduling delay on a loaded machine stays far below it.
+    constexpr auto kAllowed = std::chrono::milliseconds(kPollIntervalMs / 2);
 
     FileWatcher watcher;
     watcher.SetPollingInterval(kPollIntervalMs);
@@ -203,59 +223,14 @@ TEST(FileWatcherStop, StopReturnsWellInsideThePollInterval)
         << " ms with a " << kPollIntervalMs << " ms poll interval";
 }
 
-// A walk of a large tree takes hundreds of milliseconds, and the first
-// snapshot walks the whole tree. A stop that lands during the walk ends it
-// instead of waiting for it.
-TEST(FileWatcherStop, StopDuringTheFirstSnapshotReturnsWellInsideThePollInterval)
-{
-    namespace fs = std::filesystem;
-    const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_stop_walk");
-    constexpr int kDirectories = 16;
-    constexpr int kFilesPerDirectory = 500;
-    for (int d = 0; d < kDirectories; ++d)
-    {
-        const fs::path sub = dir / ("dir_" + std::to_string(d));
-        ASSERT_TRUE(fs::create_directories(sub));
-        for (int f = 0; f < kFilesPerDirectory; ++f)
-            std::ofstream(sub / ("file_" + std::to_string(f) + ".glsl")) << "walked";
-    }
-
-    constexpr uint32 kPollIntervalMs = 5000;
-    constexpr auto kAllowed = std::chrono::milliseconds(100);
-    constexpr auto kIntoTheWalk = std::chrono::milliseconds(20);
-
-    FileWatcher watcher;
-    watcher.SetPollingInterval(kPollIntervalMs);
-    ASSERT_TRUE(watcher.StartWatching(dir, /*recursive=*/true));
-    std::this_thread::sleep_for(kIntoTheWalk);
-
-    const auto start = std::chrono::steady_clock::now();
-    watcher.StopWatching();
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-
-    EXPECT_FALSE(watcher.IsWatching());
-    EXPECT_LT(elapsed, kAllowed)
-        << "StopWatching during the first snapshot of " << kDirectories * kFilesPerDirectory << " files took "
-        << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms";
-}
-
-// --- Detection latency ---
-
-#ifdef PLATFORM_MACOS
-// The polling loop's sleep is interruptible: on macOS an FSEvents stream wakes
-// it, so a write is noticed in FSEvents time rather than in poll time. Worth
-// pinning because the poll interval is what a shader hot-reload's
-// edit-to-pixels latency was mostly made of.
-// Records what a watch thread reports, so a test can wait for one event.
+// Records what a watch thread reports, so a test can wait for one event. Names are UTF-8.
 class HeardEvents
 {
   public:
     void OnChange(const FileChangeEvent& event)
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        m_Heard.emplace_back(event.Type, event.Path.filename().string());
+        m_Heard.emplace_back(event.Type, PathToUtf8(event.Path.filename()));
         m_Changed.notify_all();
     }
 
@@ -267,18 +242,192 @@ class HeardEvents
         });
     }
 
+    bool WaitForAnyChangeOf(const std::string& name, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(m_Mutex);
+        return m_Changed.wait_for(lock, timeout, [&] {
+            return std::any_of(m_Heard.begin(), m_Heard.end(), [&](const auto& heard) { return heard.second == name; });
+        });
+    }
+
   private:
     std::mutex m_Mutex;
     std::condition_variable m_Changed;
     std::vector<std::pair<FileChangeType, std::string>> m_Heard;
 };
 
+// --- Idle wakes ---
+
+#if GE_DEBUG_INSTRUMENTATION
+// A watch thread sleeps until something is due: a change signal, a debounce or
+// held-delete deadline, the next poll or stop. It does not wake to find nothing to do.
+class FileWatcherIdleTest : public ::testing::Test
+{
+  protected:
+    static uint32 WaitsStarted(const FileWatcher& watcher) { return watcher.m_WaitsStarted.load(); }
+    static uint32 WakesWithNothingDue(const FileWatcher& watcher) { return watcher.m_WakesWithNothingDue.load(); }
+    static std::chrono::milliseconds DeletedEventHold() { return FileWatcher::kDeletedEventHold; }
+    static void DebounceEvent(FileWatcher& watcher, const std::filesystem::path& path,
+                              std::chrono::steady_clock::time_point deadline)
+    {
+        watcher.m_PendingEvents[path] = deadline;
+    }
+    static void WaitForNextPoll(FileWatcher& watcher) { watcher.WaitForNextPoll(); }
+
+    // The counts hold only once the watch thread is in its wait.
+    static void WaitUntilTheThreadWaits(const FileWatcher& watcher)
+    {
+        const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (WaitsStarted(watcher) == 0 && std::chrono::steady_clock::now() < giveUp)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+};
+
+TEST_F(FileWatcherIdleTest, AnIdleWatcherDoesNotWakeWithNothingDue)
+{
+    namespace fs = std::filesystem;
+    using Milliseconds = std::chrono::milliseconds;
+    const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_idle");
+
+    // An hour: no poll falls due during the test.
+    constexpr uint32 kPollIntervalMs = 60 * 60 * 1000;
+    // Long enough that a loop with a fixed wait slice shorter than this wakes with nothing due.
+    constexpr Milliseconds kIdle{200};
+
+    FileWatcher watcher;
+    watcher.SetPollingInterval(kPollIntervalMs);
+    ASSERT_TRUE(watcher.StartWatching(dir, /*recursive=*/true));
+    WaitUntilTheThreadWaits(watcher);
+    std::this_thread::sleep_for(kIdle);
+
+    watcher.StopWatching();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    ASSERT_GT(WaitsStarted(watcher), 0u) << "the watch thread never reached its wait";
+    EXPECT_EQ(WakesWithNothingDue(watcher), 0u)
+        << "of " << WaitsStarted(watcher) << " waits in " << kIdle.count() << " ms of idle";
+}
+
+// The timed walk's wait (Linux, a macOS tree with no stream, a Windows root that is gone) fires a
+// debounced event at its deadline and ends at the next poll. No wake between finds nothing due.
+TEST_F(FileWatcherIdleTest, TheTimedWaitFiresADebouncedEventAtItsDeadlineAndEndsAtThePoll)
+{
+    using Milliseconds = std::chrono::milliseconds;
+    // The poll is due 900 ms after the deadline: a fire that waits for the poll is late, and
+    // scheduling delay on a loaded machine stays far inside the bound.
+    constexpr uint32 kPollIntervalMs = 1000;
+    constexpr Milliseconds kDebouncedFor{100};
+
+    FileWatcher watcher;
+    watcher.SetPollingInterval(kPollIntervalMs);
+    std::chrono::steady_clock::time_point fired{};
+    watcher.SetCallback([&fired](const FileChangeEvent&) { fired = std::chrono::steady_clock::now(); });
+    const auto start = std::chrono::steady_clock::now();
+    DebounceEvent(watcher, "debounced.txt", start + kDebouncedFor);
+    WaitForNextPoll(watcher);
+    const auto elapsed = std::chrono::duration_cast<Milliseconds>(std::chrono::steady_clock::now() - start);
+
+    ASSERT_NE(fired, std::chrono::steady_clock::time_point{}) << "the debounced event did not fire";
+    const auto firedAfter = std::chrono::duration_cast<Milliseconds>(fired - start);
+    EXPECT_GE(firedAfter.count(), kDebouncedFor.count()) << "the event fired before its deadline";
+    EXPECT_LT(firedAfter.count(), static_cast<long long>(kPollIntervalMs))
+        << "the event fired at the poll, not at its deadline";
+    EXPECT_GE(elapsed.count(), static_cast<long long>(kPollIntervalMs)) << "the wait ended before the poll";
+    EXPECT_EQ(WakesWithNothingDue(watcher), 0u)
+        << "of " << WaitsStarted(watcher) << " waits in " << elapsed.count() << " ms";
+}
+
+#if defined(PLATFORM_MACOS) || defined(PLATFORM_WINDOWS)
+// A held delete wakes the watch thread at its deadline: the event fires on time, and no wake
+// before it finds nothing due. Linux reads no notices, so there a poll finds the delete.
+TEST_F(FileWatcherIdleTest, AHeldDeleteWakesTheWatcherOnlyWhenItIsDue)
+{
+    namespace fs = std::filesystem;
+    using Milliseconds = std::chrono::milliseconds;
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_fw_held")};
+    std::ofstream(root.Path() / "held.txt") << "held";
+
+    // An hour: no poll or owed walk falls due during the test.
+    constexpr uint32 kPollIntervalMs = 60 * 60 * 1000;
+    // Wide for a loaded machine; a wait that misses the deadline never fires the delete.
+    constexpr Milliseconds kLateBound{2000};
+
+    HeardEvents heard;
+    FileWatcher watcher;
+    watcher.SetPollingInterval(kPollIntervalMs);
+    watcher.SetCallback([&heard](const FileChangeEvent& event) { heard.OnChange(event); });
+    ASSERT_TRUE(watcher.StartWatching(root.Path(), /*recursive=*/true));
+    WaitUntilTheThreadWaits(watcher);
+
+    const auto deleted = std::chrono::steady_clock::now();
+    fs::remove(root.Path() / "held.txt");
+    const bool fired = heard.WaitFor(FileChangeType::Deleted, "held.txt", DeletedEventHold() + kLateBound);
+    const auto elapsed = std::chrono::duration_cast<Milliseconds>(std::chrono::steady_clock::now() - deleted);
+    watcher.StopWatching();
+
+    ASSERT_TRUE(fired) << "the held delete did not fire within " << (DeletedEventHold() + kLateBound).count()
+                       << " ms";
+    EXPECT_GE(elapsed.count(), DeletedEventHold().count()) << "the delete fired before its hold ended";
+    EXPECT_EQ(WakesWithNothingDue(watcher), 0u)
+        << "of " << WaitsStarted(watcher) << " waits; the delete fired after " << elapsed.count() << " ms";
+}
+#endif
+#endif // GE_DEBUG_INSTRUMENTATION
+
+// --- Names the code page cannot hold ---
+
+// A directory name with a letter that no Windows single-byte code page holds, spelled by its code point.
+constexpr std::u8string_view kNameTheCodePageCannotHold = u8"folder_\u0D05";
+
+// On Windows, path::string() converts through the active code page and throws for such a name. The
+// watch thread reads every name under its root, so the watcher must read names without that conversion.
+TEST(FileWatcherNames, ANameTheCodePageCannotHoldKeepsTheWatcherRunning)
+{
+    namespace fs = std::filesystem;
+    using Milliseconds = std::chrono::milliseconds;
+    constexpr auto kTimeout = Milliseconds(10000);
+
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_fw_codepage")};
+    const fs::path named = root.Path() / fs::path(kNameTheCodePageCannotHold);
+    const std::string namedFile = PathToUtf8(fs::path(kNameTheCodePageCannotHold)) + ".txt";
+    ASSERT_TRUE(fs::create_directory(named));
+    std::ofstream(named / PathFromUtf8(namedFile)) << "before";
+
+    HeardEvents heard;
+    FileWatcher watcher;
+    watcher.SetCallback([&heard](const FileChangeEvent& event) { heard.OnChange(event); });
+    ASSERT_TRUE(watcher.StartWatching(root.Path(), /*recursive=*/true));
+    // Let the initial scan finish so the writes below are changes.
+    std::this_thread::sleep_for(Milliseconds(300));
+
+    std::ofstream(root.Path() / "sibling.txt") << "sibling";
+    const bool heardSibling = heard.WaitFor(FileChangeType::Created, "sibling.txt", kTimeout);
+    // The timestamp moves a second on, so a scan sees the change whatever the timestamp resolution.
+    const fs::path inside = named / PathFromUtf8(namedFile);
+    const auto before = fs::last_write_time(inside);
+    std::ofstream(inside, std::ios::trunc) << "after";
+    fs::last_write_time(inside, before + std::chrono::seconds(1));
+    const bool heardInside = heard.WaitForAnyChangeOf(namedFile, kTimeout);
+    const bool running = watcher.IsThreadRunning();
+    watcher.StopWatching();
+
+    EXPECT_TRUE(running) << "the watch thread ended";
+    EXPECT_TRUE(heardSibling) << "the watcher did not report a file beside the directory";
+    EXPECT_TRUE(heardInside) << "the watcher did not report a change in the directory";
+}
+
+// --- Detection latency ---
+
+#ifdef PLATFORM_MACOS
+// On macOS an FSEvents notice drives the read, so a write is noticed in FSEvents
+// time rather than in poll time. Worth pinning because the poll interval is what
+// a shader hot-reload's edit-to-pixels latency was mostly made of.
 TEST(FileWatcherLatency, AnAddAChangeAndADeleteAreEachDetectedWellInsideThePollInterval)
 {
     namespace fs = std::filesystem;
     using Milliseconds = std::chrono::milliseconds;
     const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_latency");
-    ASSERT_TRUE(fs::create_directories(dir));
     const fs::path probe = dir / "probe.txt";
 
     // Long enough that a poll-only watcher cannot pass by accident: the
@@ -328,6 +477,163 @@ TEST(FileWatcherLatency, AnAddAChangeAndADeleteAreEachDetectedWellInsideThePollI
     EXPECT_LT(addLatency, kAllowed) << "add detected in " << addLatency.count() << " ms";
     EXPECT_LT(changeLatency, kAllowed) << "change detected in " << changeLatency.count() << " ms";
     EXPECT_LT(deleteLatency, kAllowed) << "delete detected in " << deleteLatency.count() << " ms";
+}
+#endif // PLATFORM_MACOS
+
+// An asset mount can be deleted and staged again as a unit. The watcher keeps watching its root: a
+// file written under the root made again is reported. The bound is many poll intervals, so a watcher
+// that checks for the root once per interval passes, and a watcher that stopped never does.
+TEST(FileWatcherRoot, AWriteUnderARootDeletedAndMadeAgainIsReported)
+{
+    namespace fs = std::filesystem;
+    using Milliseconds = std::chrono::milliseconds;
+    const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_root_back");
+    std::ofstream(dir / "before.txt") << "before";
+
+    constexpr uint32 kPollIntervalMs = 100;
+    constexpr auto kTimeout = Milliseconds(5000);
+
+    HeardEvents heard;
+    FileWatcher watcher;
+    watcher.SetPollingInterval(kPollIntervalMs);
+    watcher.SetCallback([&heard](const FileChangeEvent& event) { heard.OnChange(event); });
+    ASSERT_TRUE(watcher.StartWatching(dir, /*recursive=*/true));
+    // Let the first snapshot finish.
+    std::this_thread::sleep_for(Milliseconds(300));
+
+    std::error_code removeError;
+    fs::remove_all(dir, removeError);
+    ASSERT_FALSE(removeError) << "the root could not be deleted: " << removeError.message();
+    // Windows refuses the new folder while a handle to the old one is open: try again until the bound.
+    bool remade = false;
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!remade && std::chrono::steady_clock::now() < deadline)
+    {
+        std::error_code createError;
+        fs::create_directory(dir, createError);
+        remade = !createError;
+        if (!remade)
+            std::this_thread::sleep_for(Milliseconds(20));
+    }
+    ASSERT_TRUE(remade) << "the root could not be made again within " << kTimeout.count() << " ms";
+    {
+        std::ofstream after(dir / "after.txt");
+        after << "after";
+        ASSERT_TRUE(after.good()) << "the file under the root made again could not be written";
+    }
+
+    const bool reported = heard.WaitForAnyChangeOf("after.txt", kTimeout);
+    const bool threadRunning = watcher.IsThreadRunning();
+    watcher.StopWatching();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    EXPECT_TRUE(reported) << "a write under the root made again was not reported within " << kTimeout.count()
+                          << " ms; the watch thread is " << (threadRunning ? "running" : "gone");
+}
+
+#ifdef PLATFORM_WINDOWS
+// A file can stand at the root's path before the folder comes back. The watcher waits for the folder.
+TEST(FileWatcherRoot, ARootThatComesBackAsAFileIsWatchedWhenItIsAFolderAgain)
+{
+    namespace fs = std::filesystem;
+    using Milliseconds = std::chrono::milliseconds;
+    const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_root_file");
+    std::ofstream(dir / "before.txt") << "before";
+    constexpr auto kTimeout = Milliseconds(5000);
+    HeardEvents heard;
+    FileWatcher watcher;
+    watcher.SetPollingInterval(100);
+    watcher.SetCallback([&heard](const FileChangeEvent& event) { heard.OnChange(event); });
+    ASSERT_TRUE(watcher.StartWatching(dir, /*recursive=*/true));
+    std::this_thread::sleep_for(Milliseconds(300));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    bool madeFile = false;
+    auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!madeFile && std::chrono::steady_clock::now() < deadline)
+    {
+        std::ofstream file(dir);
+        file << "x";
+        madeFile = file.good();
+        if (!madeFile)
+            std::this_thread::sleep_for(Milliseconds(20));
+    }
+    ASSERT_TRUE(madeFile);
+    std::this_thread::sleep_for(Milliseconds(600));
+    const bool runningWhileFile = watcher.IsThreadRunning();
+    fs::remove(dir, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    bool remade = false;
+    deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!remade && std::chrono::steady_clock::now() < deadline)
+    {
+        std::error_code createError;
+        fs::create_directory(dir, createError);
+        remade = !createError;
+        if (!remade)
+            std::this_thread::sleep_for(Milliseconds(20));
+    }
+    ASSERT_TRUE(remade);
+    {
+        std::ofstream after(dir / "after.txt");
+        after << "after";
+    }
+    const bool reported = heard.WaitForAnyChangeOf("after.txt", kTimeout);
+    const bool threadRunning = watcher.IsThreadRunning();
+    watcher.StopWatching();
+    fs::remove_all(dir, ec);
+    EXPECT_TRUE(runningWhileFile) << "the watch thread ended while a file stood at the root's path";
+    EXPECT_TRUE(reported) << "not reported; the watch thread is " << (threadRunning ? "running" : "gone");
+}
+#endif // PLATFORM_WINDOWS
+
+#ifdef PLATFORM_MACOS
+// An Editor opens and closes watchers as projects and folders come and go. The platform signal of
+// each new watcher must report a write, however soon the watcher starts after the last one stopped.
+// The poll interval is far above the bound, so only the signal can report the write in time.
+TEST(FileWatcherTurnover, EachOfManyWatchersStartedRightAfterTheLastStoppedHearsAWrite)
+{
+    namespace fs = std::filesystem;
+    using Milliseconds = std::chrono::milliseconds;
+    constexpr int kTurns = 300;
+    constexpr uint32 kPollIntervalMs = 60000;
+    // A live signal reports the probe in tens of milliseconds; a deaf one never does.
+    constexpr auto kTurnBound = std::chrono::seconds(5);
+    // A write that lands before the watcher's first walk is part of its baseline, not a change,
+    // so the probe is rewritten until it is heard.
+    constexpr auto kRewriteEvery = Milliseconds(50);
+
+    int deafTurns = 0;
+    std::string firstDeafTurn;
+    for (int turn = 0; turn < kTurns; ++turn)
+    {
+        const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_turnover");
+        const fs::path probe = dir / "probe.bin";
+        HeardEvents heard;
+        FileWatcher watcher;
+        watcher.SetPollingInterval(kPollIntervalMs);
+        watcher.SetCallback([&heard](const FileChangeEvent& event) { heard.OnChange(event); });
+        ASSERT_TRUE(watcher.StartWatching(dir, /*recursive=*/true));
+
+        const auto turnDeadline = std::chrono::steady_clock::now() + kTurnBound;
+        bool heardTheProbe = false;
+        for (int write = 0; !heardTheProbe && std::chrono::steady_clock::now() < turnDeadline; ++write)
+        {
+            std::ofstream(probe, std::ios::binary | std::ios::trunc) << "write " << write;
+            heardTheProbe = heard.WaitForAnyChangeOf("probe.bin", kRewriteEvery);
+        }
+
+        watcher.StopWatching();
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        if (!heardTheProbe && deafTurns++ == 0)
+            firstDeafTurn = std::to_string(turn) + " (" + dir.string() + ")";
+    }
+
+    EXPECT_EQ(deafTurns, 0) << deafTurns << " of " << kTurns << " watchers heard nothing for "
+                            << std::chrono::duration_cast<Milliseconds>(kTurnBound).count()
+                            << " ms; the first was turn " << firstDeafTurn;
 }
 #endif // PLATFORM_MACOS
 
@@ -415,12 +721,12 @@ class FileWatcherLostEventsTest : public ::testing::Test
 
     void LoseEvents() { m_Watcher.RescanAfterLostEvents(); }
 
-    // What the Windows watch loop does on a slice in which the platform
-    // reported nothing.
-    void QuietSlice() { m_Watcher.RetryOwedLostEventsRescan(); }
+    // What the Windows watch loop does when its wait times out with no change
+    // record: a quiet span ended.
+    void QuietSpanEnds() { m_Watcher.RetryOwedLostEventsRescan(); }
 
-    // A quiet slice one poll interval after the last walk for an owed rescan.
-    void QuietSliceAPollIntervalLater()
+    // A quiet span that ends one poll interval after the last walk for an owed rescan.
+    void QuietSpanEndsAPollIntervalLater()
     {
         m_Watcher.m_LastOwedRescanWalk -= std::chrono::milliseconds(m_Watcher.m_PollingInterval);
         m_Watcher.RetryOwedLostEventsRescan();
@@ -431,6 +737,30 @@ class FileWatcherLostEventsTest : public ::testing::Test
     {
         m_Watcher.m_LostEventsRescanOwed = true;
         m_Watcher.m_LastOwedRescanWalk = std::chrono::steady_clock::now();
+    }
+
+    bool RescanOwed() const { return m_Watcher.m_LostEventsRescanOwed; }
+
+#ifdef PLATFORM_MACOS
+    // The wait of the notice loop, on the calling thread. Returns false on a stop.
+    bool WaitForNotice() { return m_Watcher.WaitForNotice(); }
+
+    // A notice for one file, queued as the FSEvents callback queues it. Any thread.
+    void Notice(const char* name)
+    {
+        m_Watcher.QueueChangeNotice(FileWatcher::ChangeNotice{m_Root / name, FileWatcher::NoticeScope::FileFolder});
+    }
+#endif
+
+    // Walks the tree with a visitor that requests a stop at its first visit, as a
+    // stop from another thread in the middle of a walk. Returns what the walk returns.
+    bool WalkThatStopsAtItsFirstVisit(int& visits)
+    {
+        return m_Watcher.ForEachWatchedFile(
+            [this, &visits](const std::filesystem::path&, std::filesystem::file_time_type) {
+                ++visits;
+                m_Watcher.RequestStop();
+            });
     }
 
     // A Deleted is held before it fires, in case the path comes back. Waits out the hold, and a
@@ -571,10 +901,10 @@ TEST_F(FileWatcherLostEventsTest, AReportedDirectoryRenameOrDeletionIsNotReporte
 
 // A rescan's walk fails when a directory vanishes or cannot be read under it,
 // which is likely while the burst that overflowed the platform's buffer is
-// still landing. The rescan is then owed, and the watch loop walks again on a
-// slice in which the platform reported nothing, once per poll interval, until a
-// walk succeeds.
-TEST_F(FileWatcherLostEventsTest, ARescanWhoseWalkFailsIsRetriedOnQuietSlicesUntilAWalkSucceeds)
+// still landing. The rescan is then owed, and the watch loop walks again when a
+// quiet span with no change record ends, once per poll interval, until a walk
+// succeeds.
+TEST_F(FileWatcherLostEventsTest, ARescanWhoseWalkFailsIsRetriedAfterQuietSpansUntilAWalkSucceeds)
 {
     Write("kept.glsl", "before");
     Write("sub/nested.glsl", "before");
@@ -592,28 +922,28 @@ TEST_F(FileWatcherLostEventsTest, ARescanWhoseWalkFailsIsRetriedOnQuietSlicesUnt
                         "read-only attribute, and a root user reads any directory";
     }
     LoseEvents();
-    QuietSlice();
+    QuietSpanEnds();
     FireHeldEvents();
     EXPECT_EQ(Heard(), (std::vector<std::string>{})) << "a walk that fails must report nothing";
     m_Events.clear();
 
     SetReadable("sub", true);
-    QuietSliceAPollIntervalLater();
+    QuietSpanEndsAPollIntervalLater();
     FireHeldEvents();
     EXPECT_EQ(Heard(), (std::vector<std::string>{"Created added.glsl", "Modified kept.glsl"}));
     m_Events.clear();
 
-    // Once a walk succeeds nothing is owed, so a quiet slice walks no more: a
+    // Once a walk succeeds nothing is owed, so a quiet span walks no more: a
     // change the platform has not reported stays unreported by the watcher.
     Rewrite("sub/nested.glsl", "after");
-    QuietSlice();
+    QuietSpanEnds();
     FireHeldEvents();
     EXPECT_EQ(Heard(), (std::vector<std::string>{}));
 }
 
 // A walk of a large tree takes hundreds of milliseconds. While a directory
 // stays unreadable, an owed rescan walks again once per poll interval, not on
-// every quiet slice.
+// every quiet span.
 TEST_F(FileWatcherLostEventsTest, AnOwedRescanWalksAtMostOncePerPollInterval)
 {
     Write("kept.glsl", "kept");
@@ -621,14 +951,58 @@ TEST_F(FileWatcherLostEventsTest, AnOwedRescanWalksAtMostOncePerPollInterval)
     Write("added.glsl", "added");
 
     OweARescanThatJustWalked();
-    QuietSlice();
+    QuietSpanEnds();
     FireHeldEvents();
     EXPECT_EQ(Heard(), (std::vector<std::string>{})) << "an owed rescan walked again inside the poll interval";
 
-    QuietSliceAPollIntervalLater();
+    QuietSpanEndsAPollIntervalLater();
     FireHeldEvents();
     EXPECT_EQ(Heard(), (std::vector<std::string>{"Created added.glsl"}));
 }
+
+#ifdef PLATFORM_MACOS
+// While a rescan is owed, the wait for the next notice ends when the rescan is due again, one
+// poll interval after its failed walk. The lost change is then reported with no notice.
+TEST_F(FileWatcherLostEventsTest, AnOwedRescanReportsTheLostChangeWhenDueBeforeAnyNotice)
+{
+    using Milliseconds = std::chrono::milliseconds;
+    constexpr uint32 kPollIntervalMs = 300;
+    // A notice comes this long after the wait starts if nothing is reported first. The rescan is
+    // due 300 ms in, far inside the bound on a loaded machine.
+    constexpr Milliseconds kNoticeAfter{5000};
+
+    m_Watcher.SetPollingInterval(kPollIntervalMs);
+    Write("sub/nested.glsl", "nested");
+    Snapshot();
+    // A change whose event the platform lost.
+    Write("added.glsl", "added");
+
+    SetReadable("sub", false);
+    if (CanList("sub"))
+    {
+        SetReadable("sub", true);
+        GTEST_SKIP() << "permissions cannot make a directory unreadable here: a root user reads any directory";
+    }
+    LoseEvents();
+    SetReadable("sub", true);
+    ASSERT_TRUE(RescanOwed()) << "the rescan's walk did not fail";
+
+    HeardEvents heard;
+    m_Watcher.SetCallback([&heard](const FileChangeEvent& event) { heard.OnChange(event); });
+    bool reportedBeforeTheNotice = false;
+    std::thread notifier([&] {
+        reportedBeforeTheNotice = heard.WaitFor(FileChangeType::Created, "added.glsl", kNoticeAfter);
+        Notice("added.glsl");
+    });
+    const bool woken = WaitForNotice();
+    notifier.join();
+
+    EXPECT_TRUE(woken) << "the wait ended on a stop, not on the notice";
+    EXPECT_TRUE(reportedBeforeTheNotice) << "the lost change was not reported before the notice, "
+                                         << kNoticeAfter.count() << " ms after the wait started";
+    EXPECT_FALSE(RescanOwed());
+}
+#endif
 
 // The polling backend walks every watched root once per poll interval while
 // the editor is idle. A poll of a tree that did not change must not allocate
@@ -670,6 +1044,20 @@ TEST_F(FileWatcherLostEventsTest, AWarmPollOfAnUnchangedTreeAllocatesNothing)
                                << allocations << " times";
     EXPECT_EQ(Heard(), (std::vector<std::string>{}));
 #endif
+}
+
+// A walk of a large tree takes hundreds of milliseconds, and StopWatching
+// joins the thread that walks. The walk checks for a stop at every entry, so
+// a stop ends the walk at its next entry instead of after the whole tree.
+TEST_F(FileWatcherLostEventsTest, AStopEndsTheSnapshotWalkAtItsNextEntry)
+{
+    Write("first.glsl", "walked");
+    Write("second.glsl", "walked");
+    Write("sub/nested.glsl", "walked");
+
+    int visits = 0;
+    EXPECT_FALSE(WalkThatStopsAtItsFirstVisit(visits)) << "the walk reported a whole tree after the stop";
+    EXPECT_EQ(visits, 1) << "the walk went on after the stop";
 }
 
 #ifdef _WIN32
@@ -720,7 +1108,6 @@ TEST(FileWatcherWindowsLostEvents, ABurstThatOverflowsTheBufferIsReportedByTheRe
 {
     namespace fs = std::filesystem;
     const fs::path dir = TestUtils::MakeUniqueTempDirectory("ge_fw_overflow");
-    ASSERT_TRUE(fs::create_directories(dir));
 
     // Each record carries the file's name: this many long names fill the
     // buffer several times over.
@@ -749,5 +1136,309 @@ TEST(FileWatcherWindowsLostEvents, ABurstThatOverflowsTheBufferIsReportedByTheRe
     EXPECT_TRUE(heardAll) << "heard " << heard << " of " << kBurstFileCount + 1 << " files";
 }
 #endif // _WIN32
+
+// --- Reads that notices cause ---
+
+// A watcher reads the disk only where the platform says something changed: an idle
+// tree is never walked, a notice for one file reads that file's folder, and only a
+// notice of lost changes walks the whole tree.
+class FileWatcherNoticeTest : public ::testing::Test
+{
+  protected:
+#ifndef PLATFORM_WINDOWS
+    // Friendship is not inherited, so a TEST_F body names the scope through this alias.
+    using NoticeScope = FileWatcher::NoticeScope;
+#endif
+
+    void SetUp() override
+    {
+        m_Root = TestUtils::MakeUniqueTempDirectory("ge_fw_notice");
+        for (const char* folder : {"sub/deep", "other", ".Cache"})
+            ASSERT_TRUE(std::filesystem::create_directories(m_Root / folder));
+        for (const char* file : {"a.txt", "sub/b.txt", "sub/deep/c.txt", "other/d.txt", ".Cache/x.txt"})
+            Write(file, "v1");
+    }
+
+    void TearDown() override
+    {
+        m_Watcher.StopWatching();
+        std::error_code ec;
+        std::filesystem::remove_all(m_Root, ec);
+    }
+
+    void Write(const char* name, const char* text)
+    {
+        std::ofstream(m_Root / name, std::ios::binary | std::ios::trunc) << text;
+    }
+
+    // The timestamp moves a second on, so a scan sees the change whatever the timestamp resolution.
+    void Rewrite(const char* name)
+    {
+        const std::filesystem::path path = m_Root / name;
+        const auto before = std::filesystem::last_write_time(path);
+        Write(name, "v2");
+        std::filesystem::last_write_time(path, before + std::chrono::seconds(1));
+    }
+
+    uint64 DirectoriesOpened() const { return m_Watcher.m_DirectoriesOpened.load(); }
+
+    // Set what StartWatching sets, without a watch thread, and take the first snapshot.
+    void SnapshotWithoutThread()
+    {
+        m_Watcher.m_WatchDirectory = m_Root;
+        m_Watcher.m_NormalizedWatchBase = m_Root.lexically_normal();
+        m_Watcher.m_Recursive = true;
+        m_Watcher.SetCallback([this](const FileChangeEvent& event) { m_Events.push_back(event); });
+        m_Watcher.SnapshotWatchedFiles();
+    }
+
+#ifndef PLATFORM_WINDOWS
+    void Notice(FileWatcher::NoticeScope scope, const char* name)
+    {
+        m_Watcher.QueueChangeNotice(FileWatcher::ChangeNotice{m_Root / name, scope});
+    }
+
+    void LoseChanges() { m_Watcher.QueueLostChanges(); }
+
+#ifdef PLATFORM_MACOS
+    // Queue one FSEvents report as the stream callback does.
+    void QueueSignal(const char* name, FSEventStreamEventFlags flags)
+    {
+        const std::string path = (m_Root / name).string();
+        const char* const paths[] = {path.c_str()};
+        m_Watcher.QueueChangeSignal(1, paths, &flags);
+    }
+
+    // Queue one FSEvents report. Return and clear what it queued.
+    std::pair<bool, std::vector<FileWatcher::ChangeNotice>> Signal(const char* name, FSEventStreamEventFlags flags)
+    {
+        QueueSignal(name, flags);
+        std::pair<bool, std::vector<FileWatcher::ChangeNotice>> queued{m_Watcher.m_QueuedLostChanges,
+                                                                        std::move(m_Watcher.m_QueuedNotices)};
+        m_Watcher.m_QueuedNotices.clear();
+        m_Watcher.m_QueuedLostChanges = false;
+        return queued;
+    }
+#endif
+
+    // Read one folder. The first file that the read visits removes the other files of the folder.
+    std::vector<std::string> ReadFolderRemovingTheOthers(const char* folder)
+    {
+        std::vector<std::string> visited;
+        m_Watcher.ForEachWatchedFileUnder(folder, /*wholeSubtree=*/false,
+                                          [&visited](const std::filesystem::path& path, std::filesystem::file_time_type)
+                                          {
+                                              if (visited.empty())
+                                                  RemoveOtherFiles(path);
+                                              visited.push_back(path.filename().string());
+                                          });
+        return visited;
+    }
+
+    static void RemoveOtherFiles(const std::filesystem::path& kept)
+    {
+        for (const auto& entry : std::filesystem::directory_iterator(kept.parent_path()))
+        {
+            if (entry.path() != kept)
+                std::filesystem::remove(entry.path());
+        }
+    }
+    // One wake of the watch loop, on the calling thread. Deletions fire after their hold.
+    void Scan()
+    {
+        m_Watcher.ScanNoticedChanges();
+        std::this_thread::sleep_for(FileWatcher::kDeletedEventHold + std::chrono::milliseconds(50));
+        m_Watcher.ProcessReadyDebouncedEvents();
+    }
+#endif
+
+    std::vector<std::pair<FileChangeType, std::string>> TakeEvents()
+    {
+        std::vector<std::pair<FileChangeType, std::string>> taken;
+        for (const FileChangeEvent& event : m_Events)
+            taken.emplace_back(event.Type, event.Path.lexically_relative(m_Root).generic_string());
+        m_Events.clear();
+        std::sort(taken.begin(), taken.end());
+        return taken;
+    }
+
+    std::filesystem::path m_Root;
+    FileWatcher m_Watcher;
+    std::vector<FileChangeEvent> m_Events;
+};
+
+TEST_F(FileWatcherNoticeTest, AnIdleWatcherReadsNoFolderAndAWriteReadsOnlyItsFolder)
+{
+#if !defined(PLATFORM_WINDOWS) && !defined(PLATFORM_MACOS)
+    GTEST_SKIP() << "this platform has no change notices in the watcher: it walks the tree on a timer";
+#endif
+    constexpr uint32 kPollIntervalMs = 100;
+    HeardEvents heard;
+    m_Watcher.SetPollingInterval(kPollIntervalMs);
+    m_Watcher.SetCallback([&heard](const FileChangeEvent& event) { heard.OnChange(event); });
+    ASSERT_TRUE(m_Watcher.StartWatching(m_Root, /*recursive=*/true));
+    // Let the first snapshot finish.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    const uint64 afterSnapshot = DirectoriesOpened();
+    std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs * 10));
+    EXPECT_EQ(DirectoriesOpened() - afterSnapshot, 0u) << "an idle watcher walked its tree";
+
+    Write("sub/new.txt", "new");
+    ASSERT_TRUE(heard.WaitFor(FileChangeType::Created, "new.txt", std::chrono::seconds(5)));
+    // The whole tree is four folders. One write can arrive as two notices, each of which reads sub.
+    EXPECT_LE(DirectoriesOpened() - afterSnapshot, 2u) << "a write to one file read more than its folder";
+}
+
+#ifdef PLATFORM_MACOS
+// FSEvents names the resolved path of a root reached through a symbolic link. The watcher places that
+// path under the root's own spelling, reads only the written folder and reports the root's spelling.
+TEST_F(FileWatcherNoticeTest, ARootReachedThroughASymbolicLinkReadsOnlyTheWrittenFolder)
+{
+    const std::filesystem::path link = m_Root.parent_path() / (m_Root.filename().string() + "_link");
+    std::filesystem::create_directory_symlink(m_Root, link);
+    HeardEvents heard;
+    std::mutex pathsMutex;
+    std::vector<std::filesystem::path> paths;
+    m_Watcher.SetCallback(
+        [&](const FileChangeEvent& event)
+        {
+            {
+                std::lock_guard<std::mutex> lock(pathsMutex);
+                paths.push_back(event.Path);
+            }
+            heard.OnChange(event);
+        });
+    ASSERT_TRUE(m_Watcher.StartWatching(link, /*recursive=*/true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    const uint64 afterSnapshot = DirectoriesOpened();
+    Write("sub/new.txt", "new");
+    const bool heardWrite = heard.WaitFor(FileChangeType::Created, "new.txt", std::chrono::seconds(5));
+    const uint64 opened = DirectoriesOpened() - afterSnapshot;
+    m_Watcher.StopWatching();
+    std::error_code ec;
+    std::filesystem::remove(link, ec);
+
+    ASSERT_TRUE(heardWrite);
+    // The whole tree is four folders: a notice path not placed under the root reads all of them.
+    EXPECT_LE(opened, 2u) << "a write under a linked root walked the whole tree";
+    for (const std::filesystem::path& path : paths)
+        EXPECT_EQ(path.parent_path(), link / "sub") << path;
+}
+#endif
+
+#ifndef PLATFORM_WINDOWS
+TEST_F(FileWatcherNoticeTest, ANoticeForOneFileReadsItsFolderOnly)
+{
+    SnapshotWithoutThread();
+    Rewrite("sub/b.txt");
+    Rewrite("other/d.txt");
+
+    const uint64 before = DirectoriesOpened();
+    Notice(NoticeScope::FileFolder, "sub/b.txt");
+    Scan();
+    EXPECT_EQ(DirectoriesOpened() - before, 1u);
+    // other/d.txt changed with no notice: that folder was not read.
+    const std::vector<std::pair<FileChangeType, std::string>> expected{{FileChangeType::Modified, "sub/b.txt"}};
+    EXPECT_EQ(TakeEvents(), expected);
+
+    // A notice in an excluded folder reads nothing.
+    Rewrite(".Cache/x.txt");
+    Notice(NoticeScope::FileFolder, ".Cache/x.txt");
+    Scan();
+    EXPECT_EQ(DirectoriesOpened() - before, 1u);
+    EXPECT_TRUE(TakeEvents().empty());
+}
+
+TEST_F(FileWatcherNoticeTest, ANoticeOfLostChangesWalksTheWholeTreeOnce)
+{
+    SnapshotWithoutThread();
+    Rewrite("other/d.txt");
+
+    const uint64 before = DirectoriesOpened();
+    LoseChanges();
+    Notice(NoticeScope::FileFolder, "sub/b.txt");
+    Scan();
+    // The root, sub, sub/deep and other; .Cache is excluded.
+    EXPECT_EQ(DirectoriesOpened() - before, 4u);
+    const std::vector<std::pair<FileChangeType, std::string>> expected{{FileChangeType::Modified, "other/d.txt"}};
+    EXPECT_EQ(TakeEvents(), expected);
+}
+
+// A save through a temporary file removes a listed file before its time is read. That file is
+// gone, not an error that makes the watcher walk the whole tree.
+TEST_F(FileWatcherNoticeTest, AFileRemovedAfterItsFolderIsListedIsSkipped)
+{
+    SnapshotWithoutThread();
+    ASSERT_TRUE(std::filesystem::create_directories(m_Root / "many"));
+    for (const char* file : {"many/1.txt", "many/2.txt", "many/3.txt"})
+        Write(file, "v1");
+
+    std::vector<std::string> visited;
+    EXPECT_NO_THROW(visited = ReadFolderRemovingTheOthers("many"));
+    EXPECT_EQ(visited.size(), 1u);
+}
+
+TEST_F(FileWatcherNoticeTest, AFolderRenameReportsItsFilesRenamedAndNothingOutsideIt)
+{
+    SnapshotWithoutThread();
+    std::filesystem::rename(m_Root / "sub", m_Root / "moved");
+
+    Notice(NoticeScope::Subtree, "sub");
+    Notice(NoticeScope::Subtree, "moved");
+    Scan();
+    const std::vector<std::pair<FileChangeType, std::string>> expected{
+        {FileChangeType::Renamed, "moved/b.txt"}, {FileChangeType::Renamed, "moved/deep/c.txt"}};
+    EXPECT_EQ(TakeEvents(), expected);
+}
+
+#ifdef PLATFORM_MACOS
+// Each flag that says FSEvents lost changes walks the whole tree. The other reports name the folder to read.
+TEST_F(FileWatcherNoticeTest, AnFSEventsReportOfLostChangesWalksTheWholeTreeAndOtherReportsNameAFolder)
+{
+    for (const FSEventStreamEventFlags lost :
+         {kFSEventStreamEventFlagUserDropped, kFSEventStreamEventFlagKernelDropped, kFSEventStreamEventFlagRootChanged,
+          kFSEventStreamEventFlagMount, kFSEventStreamEventFlagUnmount})
+    {
+        const auto [lostChanges, notices] = Signal("sub", lost | kFSEventStreamEventFlagMustScanSubDirs);
+        EXPECT_TRUE(lostChanges) << "flags " << lost;
+        EXPECT_TRUE(notices.empty()) << "flags " << lost;
+    }
+    const auto expectScope = [this](FSEventStreamEventFlags flags, NoticeScope scope)
+    {
+        const auto [lostChanges, notices] = Signal("sub", flags);
+        EXPECT_FALSE(lostChanges) << "flags " << flags;
+        ASSERT_EQ(notices.size(), 1u) << "flags " << flags;
+        EXPECT_TRUE(notices[0].Scope == scope) << "flags " << flags;
+    };
+    expectScope(kFSEventStreamEventFlagMustScanSubDirs, NoticeScope::Subtree);
+    expectScope(kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemRenamed, NoticeScope::Subtree);
+    expectScope(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified, NoticeScope::FileFolder);
+    const auto [lostChanges, notices] =
+        Signal("sub", kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemXattrMod);
+    EXPECT_FALSE(lostChanges);
+    EXPECT_TRUE(notices.empty()) << "a change of a folder's own attributes changes no file in it";
+}
+
+// A report with no item type can name a file or a folder. The scan finds the change in each case.
+TEST_F(FileWatcherNoticeTest, AnFSEventsReportWithNoItemTypeFindsTheChangeOfAFileOrAFolder)
+{
+    SnapshotWithoutThread();
+    Rewrite("sub/b.txt");
+    QueueSignal("sub/b.txt", kFSEventStreamEventFlagItemModified);
+    Scan();
+    const std::vector<std::pair<FileChangeType, std::string>> fileChange{{FileChangeType::Modified, "sub/b.txt"}};
+    EXPECT_EQ(TakeEvents(), fileChange) << "a report at a file path with no item type was missed";
+
+    Rewrite("sub/deep/c.txt");
+    QueueSignal("sub/deep", kFSEventStreamEventFlagNone);
+    Scan();
+    const std::vector<std::pair<FileChangeType, std::string>> folderChange{
+        {FileChangeType::Modified, "sub/deep/c.txt"}};
+    EXPECT_EQ(TakeEvents(), folderChange) << "a report at a folder path with no item type was missed";
+}
+#endif
+#endif // PLATFORM_WINDOWS
 
 } // namespace GameEngine

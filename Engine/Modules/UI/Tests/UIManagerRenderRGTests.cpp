@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <string>
 
+#include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "RGPassQuery.h"
@@ -154,7 +155,7 @@ TEST(UIManagerRenderRGTests, DeclaresPassReadsAndClearAttachment)
         EXPECT_EQ(att->Tex, target.Id);
         EXPECT_EQ(att->Ops.Load, RenderGraph::RGLoadOp::Clear);
         EXPECT_EQ(att->Ops.Store, RenderGraph::RGStoreOp::Store);
-        EXPECT_FLOAT_EQ(att->Ops.Clear.Color[3], 1.0f);
+        EXPECT_FLOAT_EQ(att->Ops.Clear.Color.a, 1.0f);
 
         frame.Execute();
         dev->WaitForIdle();
@@ -521,6 +522,204 @@ TEST(UIManagerRenderRGTests, LargeUiGrowsThePrimitiveRing)
         const size_t slots = UIManagerSdfRingAccess::PrimitiveSlots(*ui);
         EXPECT_GE(slots, static_cast<size_t>(kCellCount));
         EXPECT_GE(UIManagerSdfRingAccess::PrimitiveCapacity(*ui), slots);
+    }
+    dev->Shutdown();
+}
+
+// Steady-frame external texture publishing (SetExternalTextureRG, PublishExternalTextureRG,
+// and idempotent SetExternalTexture) must not allocate on the heap for already-registered
+// long texture names.
+TEST(UIManagerRenderRGTests, WarmExternalTexturePublishAsksNoMemory)
+{
+    // Names > 32 bytes defeat small-string optimization so any std::string
+    // construction on the per-frame call path shows up in AllocationCountScope.
+    constexpr const char* kLongRgName  = "editor_scene_viewport_primary_color_target_rg";
+    constexpr const char* kLongDevName = "editor_scene_viewport_primary_color_target_dev";
+
+    UIManager ui(/*device=*/nullptr);
+    TextureHandle devTex{};
+    devTex.id = 0x12345678u;
+
+    RenderGraph::RGFrame frame(/*device=*/nullptr, nullptr, nullptr, nullptr);
+    const RenderGraph::RGTexture src{1u};
+
+    // Cold frame: register and publish once so the map entries exist.
+    ui.SetExternalTextureRG(kLongRgName, 128, 64, UI::UITextureSpace::SrgbAuthored(),
+                            Rendering::TextureFormat::RGBA8_SRGB);
+    ui.SetExternalTexture(kLongDevName, devTex, 256, 128, UI::UITextureSpace::SrgbAuthored());
+    ui.PublishExternalTextureRG(kLongRgName, frame, src);
+
+    // Warm calls: re-registering unchanged metadata and re-publishing per frame
+    // must not construct temporary strings or grow maps.
+    std::uint64_t warmAllocs = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int iteration = 0; iteration < 4; ++iteration)
+        {
+            ui.SetExternalTextureRG(kLongRgName, 128, 64, UI::UITextureSpace::SrgbAuthored(),
+                                    Rendering::TextureFormat::RGBA8_SRGB);
+            ui.PublishExternalTextureRG(kLongRgName, frame, src);
+            ui.SetExternalTexture(kLongDevName, devTex, 256, 128, UI::UITextureSpace::SrgbAuthored());
+        }
+        warmAllocs = scope.Count();
+    }
+    EXPECT_EQ(warmAllocs, 0u) << "warm external texture publishing allocated on the heap";
+}
+
+// Warm RenderRG frames with a resolved deferred binding must not allocate more
+// than warm frames without one, and two RenderRG calls in one frame must each
+// read only their own disjoint range in the retained resolved-bindings buffer.
+TEST(UIManagerRenderRGTests, WarmRenderRGResolvedBindingsAvoidExtraAllocationsAndStayDisjoint)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    {
+        UiFixture fx(dev.get(), /*withExternalBinding=*/true);
+        ASSERT_TRUE(fx.Ok);
+
+        fx.Ui->SetExternalTextureRG("test_src", 128, 64, UI::UITextureSpace::SrgbAuthored(),
+                                    Rendering::TextureFormat::RGBA8_SRGB);
+        fx.Ui->Update(0.0f, /*interactive=*/false);
+
+        FramePools pools(dev.get());
+        RenderGraph::RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        // Warm up the frame graph, rings, pipelines, and retained binding capacity.
+        for (uint64_t warmFrame = 1; warmFrame <= 3; ++warmFrame)
+        {
+            frame.BeginFrame(warmFrame);
+            const RenderGraph::RGTexture src = frame.CreateTexture("Test.Src", MakeTargetDesc("Test.Src"));
+            const RenderGraph::RGTexture target =
+                frame.CreateTexture("Test.Target", MakeTargetDesc("Test.Target"));
+            frame.MarkOutput(target);
+            fx.Ui->PublishExternalTextureRG("test_src", frame, src);
+            ASSERT_TRUE(fx.Ui->RenderRG(frame, target, UI::UITargetSpace::LinearSdr()));
+            frame.Execute();
+            dev->WaitForIdle();
+        }
+
+        // Frame 4: no publish for this frame -> zero resolved deferred bindings.
+        std::uint64_t allocsWithoutBinding = 0;
+        {
+            frame.BeginFrame(4);
+            const RenderGraph::RGTexture target =
+                frame.CreateTexture("Test.Target", MakeTargetDesc("Test.Target"));
+            frame.MarkOutput(target);
+            {
+                Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+                ASSERT_TRUE(fx.Ui->RenderRG(frame, target, UI::UITargetSpace::LinearSdr()));
+                allocsWithoutBinding = scope.Count();
+            }
+            EXPECT_EQ(UIManagerSdfRingAccess::ResolvedRGBindingCount(*fx.Ui), 0u);
+            frame.Execute();
+            dev->WaitForIdle();
+        }
+
+        // Frame 5: one resolved deferred binding -> must match allocation count without one.
+        std::uint64_t allocsWithBinding = 0;
+        {
+            frame.BeginFrame(5);
+            const RenderGraph::RGTexture src = frame.CreateTexture("Test.Src", MakeTargetDesc("Test.Src"));
+            const RenderGraph::RGTexture target =
+                frame.CreateTexture("Test.Target", MakeTargetDesc("Test.Target"));
+            frame.MarkOutput(target);
+            fx.Ui->PublishExternalTextureRG("test_src", frame, src);
+            {
+                Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+                ASSERT_TRUE(fx.Ui->RenderRG(frame, target, UI::UITargetSpace::LinearSdr()));
+                allocsWithBinding = scope.Count();
+            }
+            EXPECT_EQ(UIManagerSdfRingAccess::ResolvedRGBindingCount(*fx.Ui), 1u);
+            frame.Execute();
+            dev->WaitForIdle();
+        }
+        EXPECT_EQ(allocsWithBinding, allocsWithoutBinding)
+            << "RenderRG with a resolved deferred binding allocated more than without one";
+
+        // Frame 6: two RenderRG passes in the same frame, publishing two distinct
+        // textures; each pass must read and apply only its own disjoint range.
+        frame.BeginFrame(6);
+        TextureDesc firstDesc = MakeTargetDesc("Test.SrcFirst");
+        firstDesc.width = 128;
+        firstDesc.height = 64;
+        TextureDesc secondDesc = MakeTargetDesc("Test.SrcSecond");
+        secondDesc.width = 128;
+        secondDesc.height = 96;
+        const RenderGraph::RGTexture srcFirst = frame.CreateTexture("Test.SrcFirst", firstDesc);
+        const RenderGraph::RGTexture srcSecond = frame.CreateTexture("Test.SrcSecond", secondDesc);
+        const RenderGraph::RGTexture target =
+            frame.CreateTexture("Test.Target", MakeTargetDesc("Test.Target"));
+        frame.MarkOutput(target);
+
+        fx.Ui->PublishExternalTextureRG("test_src", frame, srcFirst);
+        ASSERT_TRUE(fx.Ui->RenderRG(frame, target, UI::UITargetSpace::LinearSdr(),
+                                    RenderGraph::RGLoadOp::Clear));
+        const RenderGraph::RGPassId passFirst =
+            static_cast<RenderGraph::RGPassId>(frame.Graph().PassCount() - 1);
+
+        TextureHandle physicalFirst{};
+        TextureHandle physicalSecond{};
+        TextureHandle slotAfterFirst{};
+        TextureHandle slotAfterSecond{};
+        UIManager* uiManager = fx.Ui.get();
+
+        frame.AddPass(
+            "Observe First", static_cast<int32_t>(PassPhase::kUI),
+            [target, srcFirst, srcSecond](RenderGraph::RGPassBuilder& builder)
+            {
+                RenderGraph::RGAttachmentOps ops{};
+                ops.Load = RenderGraph::RGLoadOp::Load;
+                ops.Store = RenderGraph::RGStoreOp::Store;
+                builder.AttachColor(0, target, ops);
+                builder.Read(srcFirst, RenderGraph::RGTextureRead::Sampled);
+                builder.Read(srcSecond, RenderGraph::RGTextureRead::Sampled);
+            },
+            [uiManager, srcFirst, srcSecond, &physicalFirst, &physicalSecond,
+             &slotAfterFirst](RenderGraph::RGContext& context)
+            {
+                physicalFirst = context.GetTexture(srcFirst);
+                physicalSecond = context.GetTexture(srcSecond);
+                slotAfterFirst = UIManagerSdfRingAccess::BoundExternalTexture(*uiManager, "test_src");
+            });
+
+        fx.Ui->PublishExternalTextureRG("test_src", frame, srcSecond);
+        ASSERT_TRUE(fx.Ui->RenderRG(frame, target, UI::UITargetSpace::LinearSdr(),
+                                    RenderGraph::RGLoadOp::Load));
+        const RenderGraph::RGPassId passSecond =
+            static_cast<RenderGraph::RGPassId>(frame.Graph().PassCount() - 1);
+
+        frame.AddPass(
+            "Observe Second", static_cast<int32_t>(PassPhase::kUI),
+            [target](RenderGraph::RGPassBuilder& builder)
+            {
+                RenderGraph::RGAttachmentOps ops{};
+                ops.Load = RenderGraph::RGLoadOp::Load;
+                ops.Store = RenderGraph::RGStoreOp::Store;
+                builder.AttachColor(0, target, ops);
+                builder.PreventCulling();
+            },
+            [uiManager, &slotAfterSecond](RenderGraph::RGContext&)
+            {
+                slotAfterSecond = UIManagerSdfRingAccess::BoundExternalTexture(*uiManager, "test_src");
+            });
+
+        EXPECT_EQ(UIManagerSdfRingAccess::ResolvedRGBindingCount(*fx.Ui), 2u);
+        EXPECT_TRUE(frame.Graph().HasReadAccess(passFirst, srcFirst.Id));
+        EXPECT_FALSE(frame.Graph().HasReadAccess(passFirst, srcSecond.Id));
+        EXPECT_TRUE(frame.Graph().HasReadAccess(passSecond, srcSecond.Id));
+        EXPECT_FALSE(frame.Graph().HasReadAccess(passSecond, srcFirst.Id));
+
+        frame.Execute();
+        dev->WaitForIdle();
+
+        ASSERT_TRUE(physicalFirst.IsValid());
+        ASSERT_TRUE(physicalSecond.IsValid());
+        ASSERT_NE(physicalFirst.id, physicalSecond.id);
+        EXPECT_EQ(slotAfterFirst.id, physicalFirst.id)
+            << "first RenderRG pass must bind only its own resolved range";
+        EXPECT_EQ(slotAfterSecond.id, physicalSecond.id)
+            << "second RenderRG pass must bind only its own resolved range";
     }
     dev->Shutdown();
 }

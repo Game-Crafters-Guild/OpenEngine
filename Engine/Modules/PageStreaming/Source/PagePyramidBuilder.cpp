@@ -32,22 +32,6 @@ const float32* Heights(const uint8* row)
     return reinterpret_cast<const float32*>(row);
 }
 
-// The tent across a row at coarser sample `i`: [1 2 1] / 4 over the finer samples 2i - 1, 2i, 2i + 1.
-float32 TentAcross(const float32* row, uint32 i, uint32 width)
-{
-    const int64 center = 2 * static_cast<int64>(i);
-    return 0.25f * row[ClampIndex(center - 1, width)] + 0.5f * row[ClampIndex(center, width)] +
-           0.25f * row[ClampIndex(center + 1, width)];
-}
-
-void HeightTentRow(const FinerRows& rows, uint32 finerWidth, float32* out, uint32 width)
-{
-    for (uint32 i = 0; i < width; ++i)
-        out[i] = 0.25f * TentAcross(Heights(rows[0]), i, finerWidth) +
-                 0.5f * TentAcross(Heights(rows[1]), i, finerWidth) +
-                 0.25f * TentAcross(Heights(rows[2]), i, finerWidth);
-}
-
 FilterTaps GatherTaps(const FinerRows& rows, uint32 i, uint32 finerWidth, uint32 texelBytes)
 {
     const int64 center = 2 * static_cast<int64>(i);
@@ -332,7 +316,7 @@ void PagePyramidBuilder::MakeCoarserRow(uint32 levelIndex, uint32 row, std::vect
         if (m_FaceBuild)
             MakeFaceRow(levelIndex, row, heights, width);
         else
-            HeightTentRow(rows, finerWidth, heights, width);
+            HeightTentRow({Heights(rows[0]), Heights(rows[1]), Heights(rows[2])}, finerWidth, heights, width);
         Quantize(levelIndex + 1u, heights, width);
         return;
     }

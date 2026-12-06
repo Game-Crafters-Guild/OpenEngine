@@ -4,6 +4,7 @@
 #include "Logger/Logger.h"
 #include "Mathematics/HalfFloat.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
 #include "Panels/LogView.h"
 #include "UI/UIManager.h"
@@ -34,17 +35,9 @@ namespace GameEngine
 {
 using nlohmann::json;
 
-static std::uint64_t HashFnv1a64(const std::uint8_t* data, size_t size)
-{
-    // 64-bit FNV-1a
-    std::uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < size; ++i)
-    {
-        h ^= (std::uint64_t)data[i];
-        h *= 1099511628211ull;
-    }
-    return h;
-}
+// The start value of the probed region's FNV-1a hash. The replay output keeps the hash as "hash64",
+// so this value stays as it is: it is not the FNV offset basis.
+constexpr std::uint64_t kRegionHashStartValue = 1469598103934665603ull;
 
 static std::string ToHex64(std::uint64_t v)
 {
@@ -2828,7 +2821,7 @@ void UiReplayRunner::ConsumePixelRgb(const std::uint8_t* data, std::uint32_t wid
     }
     const double meanByte = rgbScratch.empty() ? 0.0 : (double)sumBytes / (double)rgbScratch.size();
 
-    const std::uint64_t h = HashFnv1a64(rgbScratch.data(), rgbScratch.size());
+    const std::uint64_t h = Hashing::Fnv1a64(rgbScratch.data(), rgbScratch.size(), kRegionHashStartValue);
 
     bool failingPixelHash = false;
     std::string failReason;

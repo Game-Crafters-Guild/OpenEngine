@@ -47,6 +47,10 @@ class WebGpuQueryPool final : public IQueryPool
     void InvalidateCachedTimestampResults(uint32_t frameIndex) override;
     void EndFrame() override;
 
+    bool SupportsTimestamps(const CommandList* commandList) const override
+    {
+        return m_QuerySet != nullptr && commandList != nullptr;
+    }
     // wgpuCommandEncoderWriteTimestamp is a per-command pipeline point (like vkCmdWriteTimestamp),
     // so a span's two ends need no different treatment and TimestampPoint is unused here.
     uint32_t WriteTimestamp(CommandList* commandList, TimestampPoint point,
@@ -56,7 +60,7 @@ class WebGpuQueryPool final : public IQueryPool
         return TimestampSemantics::PipelinePoint;
     }
     uint32_t GetTimestampUnitId(uint32_t) const override { return kInvalidTimestampUnit; }
-    bool GetTimestampSpanTicks(uint32_t, uint32_t, uint64_t&) const override { return false; }
+    bool GetTimestampSpanTicks(uint32_t beginQuery, uint32_t endQuery, uint64_t& outTicks) const override;
 
     // WebGPU has occlusion queries only as a render-pass attachment and no
     // pipeline-statistics query; nothing in the engine asks this backend for
@@ -83,7 +87,6 @@ class WebGpuQueryPool final : public IQueryPool
     // `from` was never written; it reads as `to`. Scopes that share a pass
     // boundary alias onto the one query that boundary wrote.
     void AliasQuery(uint32_t from, uint32_t to);
-    const ProfilingStats& GetProfilingStats() const override { return m_Stats; }
     // WebGPU resolves timestamps to NANOSECONDS, so the period is 1 and the
     // browser's own quantisation (coarser than the hardware's) is what limits
     // resolution — not this number.
@@ -135,7 +138,6 @@ class WebGpuQueryPool final : public IQueryPool
     uint32_t m_SlotCursor = 0;   // next free query within the current slot
     uint32_t m_QueriesPerSlot = 0;
 
-    ProfilingStats m_Stats{};
     bool m_LoggedFirstReadback = false;
     bool m_LoggedFirstRead = false;
 };

@@ -1,0 +1,34 @@
+#version 450
+// Test-only: the box parallax of the local reflection probe (GE_LocalReflectionDirection, ibl.glsl) for one
+// sector-local sample per invocation, with the view parameters and the Env block the production code wrote.
+// The sample's position relative to the view's render origin is made as GE_ClipFromSectorLocal makes vPosRel.
+layout(local_size_x = 1) in;
+
+#include "Includes/view_params.glsl"
+#include "Includes/ibl.glsl"
+
+struct ProbeSample
+{
+    vec4 sectorLocal; // xyz = the position in its instance sector, meters
+    ivec4 sector;     // xyz = the instance sector
+    vec4 reflection;  // xyz = the reflection direction before the parallax
+};
+
+layout(set = 0, binding = 10, std430) readonly buffer ProbeSamples
+{
+    ProbeSample samples[];
+};
+
+layout(set = 0, binding = 11, std430) writeonly buffer ProbeResults
+{
+    vec4 results[];
+};
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    ProbeSample s = samples[i];
+    ivec3 originSector = ivec3(ge_renderOrigin.xyz);
+    vec3 posRel = vec3(s.sector.xyz - originSector) * ge_renderOrigin.w + s.sectorLocal.xyz;
+    results[i] = vec4(GE_LocalReflectionDirection(posRel, s.reflection.xyz), 0.0);
+}

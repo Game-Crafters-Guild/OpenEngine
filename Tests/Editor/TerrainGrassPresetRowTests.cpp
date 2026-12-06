@@ -5,17 +5,18 @@
 
 #include "Terrain/TerrainGrass/TerrainGrassPresetRow.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Components/Terrain/TerrainGrass.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "EditorChangeNotifications.h"
+#include "FileSystem/SharedFileRead.h"
 #include "TerrainGrass/TerrainGrassPresets.h"
 #include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
+#include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <gtest/gtest.h>
@@ -31,17 +32,7 @@ using namespace GameEngine;
 namespace
 {
 
-Dropdown* FindDropdown(UIElement& element)
-{
-    if (auto* dropdown = dynamic_cast<Dropdown*>(&element))
-        return dropdown;
-    for (const auto& child : element.GetChildren())
-    {
-        if (Dropdown* found = FindDropdown(*child))
-            return found;
-    }
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 UIElement* ChildWithClass(const UIElement& parent, const char* className)
 {
@@ -152,7 +143,7 @@ struct GrassRow
         Terrain = World.CreateEntity();
         World.AddComponentImmediate(Terrain, Components::TerrainGrass{});
         AddTerrainGrassPresetRow(&Parent, &World, Terrain, &Notifications, &Undo, [this]() { ++Refreshes; });
-        Presets = FindDropdown(Parent);
+        Presets = FindFirst<Dropdown>(Parent);
     }
 
     const Components::TerrainGrass& Grass() { return *World.GetComponent<Components::TerrainGrass>(Terrain); }

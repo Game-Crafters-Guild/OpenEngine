@@ -7,17 +7,13 @@
 
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 
 namespace GameEngine::SplineLayout
 {
 
-Mathematics::Matrix4x4 InvertPlacerWorld(const float32* placerWorldMatrix)
+Mathematics::Matrix4x4 InvertPlacerWorld(const Mathematics::Matrix4x4& placerWorld)
 {
-    Mathematics::Matrix4x4 placer;
-    std::memcpy(placer.Data(), placerWorldMatrix, sizeof(float32) * 16u);
-
-    const Mathematics::Matrix4x4 inverse = Mathematics::Inverse(placer);
+    const Mathematics::Matrix4x4 inverse = Mathematics::Inverse(placerWorld);
     const float32* values = inverse.Data();
     for (int i = 0; i < 16; ++i)
     {

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "AssetDatabase/AssetDatabasePaths.h"
+#include "AssetDatabase/AssetSourceSnapshot.h"
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "AssetDatabase/IAssetStore.h"
 #include "Assets/AssetRegistry.h"
@@ -26,6 +28,34 @@ static void WriteTextFile(const std::filesystem::path& p, const std::string& tex
     std::ofstream out(p, std::ios::binary);
     ASSERT_TRUE(out.is_open()) << p.string();
     out << text;
+}
+
+constexpr std::chrono::seconds kHoldTimeout{10};
+
+// Holds the pool's worker until Shutdown takes the startup scan's future. Shutdown cancels the scans
+// first, so the scan starts after the stop. A deadline keeps a broken test from holding forever.
+void HoldWorkerUntilShutdownTakesTheScan(const std::shared_future<void>& armed, std::promise<void>& holding,
+                                         const AssetRegistry& registry)
+{
+    holding.set_value();
+    if (armed.wait_for(kHoldTimeout) != std::future_status::ready)
+        return;
+    const auto deadline = std::chrono::steady_clock::now() + kHoldTimeout;
+    while (registry.IsStartupScanRunning(kAssetSourceAliasProject) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+}
+
+bool LoadSnapshot(const std::filesystem::path& snapshotFile,
+                  std::vector<AssetDatabase::AssetSourceSnapshotRecord>& records,
+                  std::vector<AssetDatabase::AssetSourceSnapshotDirectory>& directories)
+{
+    std::filesystem::path mountRoot;
+    uint64_t ignoreRulesSignature = 0;
+    std::string error;
+    const bool loaded = AssetDatabase::AssetSourceSnapshot::Load(snapshotFile, nullptr, mountRoot,
+                                                                 ignoreRulesSignature, records, directories, &error);
+    EXPECT_TRUE(loaded) << error;
+    return loaded;
 }
 
 } // namespace
@@ -715,4 +745,146 @@ TEST(AssetRegistryConcurrency, ShutdownCancelsInFlightStartupScan)
         << "Shutdown waited for the startup scan to register every file";
 
     fs::remove_all(tmpRoot, ec);
+}
+
+// A startup scan that Shutdown cancels registered only part of the tree, so the snapshot records no
+// directories. The store keeps the first session's files, so the snapshot has records whose folders it could name.
+TEST(AssetRegistryConcurrency, ShutdownOfACancelledStartupScanRecordsNoDirectories)
+{
+    namespace fs = std::filesystem;
+
+    const fs::path tmpRoot = TestUtils::MakeUniqueTempDirectory("ge_shutdown_cancelled_snapshot");
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+    for (int folder = 0; folder < 2; ++folder)
+    {
+        for (int i = 0; i < 3; ++i)
+            WriteTextFile(tmpRoot / ("folder_" + std::to_string(folder)) / ("tex_" + std::to_string(i) + ".png"),
+                          "DUMMY");
+    }
+    const fs::path snapshotFile =
+        AssetDatabase::GetDefaultPathsForAssetRoot(tmpRoot).sqliteCacheFile.parent_path() / "watcher.snapshot.bin";
+
+    {
+        JobSystem::WorkStealingThreadPool pool(2);
+        AssetRegistry reg;
+        ASSERT_TRUE(reg.Initialize(tmpRoot, &pool));
+        reg.WaitForStartupScan();
+        reg.Shutdown();
+    }
+    std::vector<AssetDatabase::AssetSourceSnapshotRecord> completeRecords;
+    std::vector<AssetDatabase::AssetSourceSnapshotDirectory> completeDirectories;
+    ASSERT_TRUE(LoadSnapshot(snapshotFile, completeRecords, completeDirectories));
+    ASSERT_FALSE(completeDirectories.empty()) << "the snapshot of a complete scan records no directories";
+
+    // Without a snapshot to keep, the next Shutdown writes one.
+    ASSERT_TRUE(fs::remove(snapshotFile, ec)) << ec.message();
+    {
+        // Declared before the pool: the pool's stop runs the hold, so these must outlive it.
+        AssetRegistry reg;
+        std::promise<void> armed;
+        const std::shared_future<void> armedGate = armed.get_future().share();
+        std::promise<void> holding;
+        std::future<void> held = holding.get_future();
+        JobSystem::WorkStealingThreadPool pool(1);
+        pool.EnqueueWork([armedGate, &holding, &reg] {
+            HoldWorkerUntilShutdownTakesTheScan(armedGate, holding, reg);
+        });
+
+        // No early return until armed: the hold waits for it until its deadline.
+        EXPECT_EQ(held.wait_for(kHoldTimeout), std::future_status::ready) << "the worker did not take the hold";
+        EXPECT_TRUE(reg.Initialize(tmpRoot, &pool));
+        EXPECT_TRUE(reg.IsStartupScanRunning(kAssetSourceAliasProject)) << "the startup scan is not queued";
+        armed.set_value();
+        reg.Shutdown();
+    }
+
+    std::vector<AssetDatabase::AssetSourceSnapshotRecord> records;
+    std::vector<AssetDatabase::AssetSourceSnapshotDirectory> directories;
+    ASSERT_TRUE(LoadSnapshot(snapshotFile, records, directories));
+    ASSERT_FALSE(records.empty()) << "the snapshot has no records, so it cannot name a directory";
+    EXPECT_TRUE(directories.empty()) << "the snapshot of a cancelled startup scan records " << directories.size()
+                                     << " directories";
+
+    fs::remove_all(tmpRoot, ec);
+}
+
+// A periodic flush that the job system never runs frees the claim and keeps the dirty flag, so the close writes
+// the rows. A pool that is shutting down refuses a submitted job, and its stop cancels a queued one.
+static void ExpectAFlushThatNeverRunsLeavesTheRowsForTheClose(bool queuedThenCancelled)
+{
+    namespace fs = std::filesystem;
+    const fs::path tmpRoot = TestUtils::MakeUniqueTempDirectory("ge_flush_never_runs");
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+    const fs::path file = tmpRoot / "file.txt";
+    WriteTextFile(file, "file");
+
+    // Stored identity, and no scan: only the database can name the file.
+    const AssetDatabase::AssetDatabasePaths dbPaths = AssetDatabase::GetDefaultPathsForAssetRoot(tmpRoot, {}, {});
+    AssetSourceDesc desc{};
+    desc.Alias = "project";
+    desc.Root = tmpRoot;
+    desc.DerivedIdentity = false;
+    desc.AuthoritativeDbFile = dbPaths.authoritativeFile;
+    desc.CacheRoot = dbPaths.cacheRoot;
+    desc.Priority = 100;
+    desc.RequiresScan = false;
+    desc.RegisterFileWatcher = false;
+
+    GUID guid;
+    {
+        JobSystem::WorkStealingThreadPool pool(1);
+        AssetRegistry reg;
+        ASSERT_TRUE(reg.Initialize(&pool));
+        ASSERT_TRUE(reg.RegisterSource(desc));
+        ASSERT_TRUE(reg.RegisterAsset(file));
+        guid = reg.FindRegisteredGuid(file);
+        ASSERT_FALSE(guid.IsNull());
+        auto project = reg.ProjectSourcePinned();
+        ASSERT_TRUE(project && project->StoreDirty.load());
+
+        if (queuedThenCancelled)
+        {
+            // The one worker holds a task, so the flush waits in the queue until the stop cancels it.
+            std::promise<void> release;
+            const std::shared_future<void> released = release.get_future().share();
+            std::promise<void> holding;
+            pool.EnqueueWork([released, &holding] { holding.set_value(); released.wait(); });
+            holding.get_future().wait();
+            reg.TickPersistence();
+            EXPECT_TRUE(project->FlushInProgress.load()) << "the tick did not queue a flush";
+            std::thread stop([&pool] { pool.Shutdown(); });
+            while (!pool.IsShuttingDown())
+                std::this_thread::yield();
+            release.set_value();
+            stop.join();
+        }
+        else
+        {
+            pool.Shutdown();
+            reg.TickPersistence();
+        }
+        EXPECT_FALSE(project->FlushInProgress.load()) << "the flush that never ran still holds the claim";
+        EXPECT_TRUE(project->StoreDirty.load()) << "the flush that never ran cleared the dirty flag";
+        reg.Shutdown();
+    }
+
+    AssetRegistry reg;
+    ASSERT_TRUE(reg.Initialize());
+    ASSERT_TRUE(reg.RegisterSource(desc));
+    EXPECT_EQ(reg.FindRegisteredGuid(file), guid) << "the close did not write the row";
+    reg.Shutdown();
+
+    fs::remove_all(tmpRoot, ec);
+}
+
+TEST(AssetRegistryConcurrency, AFlushThatNeverRunsFreesTheClaimAndLeavesTheRowsForTheClose)
+{
+    ExpectAFlushThatNeverRunsLeavesTheRowsForTheClose(/*queuedThenCancelled=*/false);
+}
+
+TEST(AssetRegistryConcurrency, AQueuedFlushThatThePoolStopCancelsFreesTheClaimAndLeavesTheRowsForTheClose)
+{
+    ExpectAFlushThatNeverRunsLeavesTheRowsForTheClose(/*queuedThenCancelled=*/true);
 }

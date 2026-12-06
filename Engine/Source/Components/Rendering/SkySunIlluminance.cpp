@@ -22,6 +22,15 @@ const Light* DirectionalLight(const ECS::World& world, ECS::EntityHandle entity)
     const Light* light = world.GetComponent<Light>(entity);
     return light && light->Type == LightType::Directional ? light : nullptr;
 }
+
+// The unitless intensity a light gives the scene's sun when it is one: a directional light that casts
+// light. 0 for every other light.
+float SunCandidateUnitless(const Light& light)
+{
+    if (!light.CastsLight || light.Type != LightType::Directional)
+        return 0.0f;
+    return LightIntensityToUnitless(light.Intensity, light.IntensityUnit);
+}
 } // namespace
 
 bool IsDrivableSunLight(const ECS::World& world, ECS::EntityHandle light)
@@ -113,9 +122,7 @@ ECS::EntityHandle ResolvedSunLight(ECS::World& world, const SkyEnvironment& sky)
     float brightestUnitless = 0.0f;
     world.Query<ECS::Read<Light>>().Each(
         [&](ECS::EntityHandle entity, const Light& light) {
-            if (!light.CastsLight || light.Type != LightType::Directional)
-                return;
-            const float unitless = LightIntensityToUnitless(light.Intensity, light.IntensityUnit);
+            const float unitless = SunCandidateUnitless(light);
             if (unitless > brightestUnitless)
             {
                 brightestUnitless = unitless;
@@ -123,6 +130,23 @@ ECS::EntityHandle ResolvedSunLight(ECS::World& world, const SkyEnvironment& sky)
             }
         });
     return brightest;
+}
+
+uint32_t SunCandidateCount(ECS::World& world)
+{
+    uint32_t count = 0;
+    world.Query<ECS::Read<Light>>().Each([&count](const Light& light) {
+        if (SunCandidateUnitless(light) > 0.0f)
+            ++count;
+    });
+    return count;
+}
+
+ECS::EntityHandle FollowedSunLight(ECS::World& world, const SkyEnvironment& sky)
+{
+    if (DirectionalLight(world, sky.SunLight))
+        return sky.TimeOfDayDrivesSunLight ? ECS::EntityHandle{} : sky.SunLight;
+    return ResolvedSunLight(world, sky);
 }
 
 float ClearSunLux(ECS::World& world, const SkyEnvironment& sky)

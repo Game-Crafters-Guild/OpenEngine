@@ -2,13 +2,13 @@
 
 #include "DebugServer/DebugServerReply.h"
 #include "DebugServer/EditorDebugServer.h"
+#include "DebugServer/Terrain/TerrainStatsReport.h"
 #include "Components/Name.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/World.h"
 #include "SplineRecipes/PlacementGroundGap.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
-#include "TerrainECS/TerrainGpuBake.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,42 +33,6 @@ constexpr std::size_t kMaxGroundSamples = 8192u;
 // A request fetches at most this many finest height pages on the main thread. Each fetch reads one
 // page from the cooked height store on disk and decodes it, or evaluates it for a generated terrain.
 constexpr uint32 kMaxFinestPageFetches = 64u;
-
-// The composed-ground description shared by every handler in this file. Reported
-// alongside the samples so a reading carries the terrain it was taken against:
-// two runs that disagree are usually two different terrains, not two heights.
-// What the query reads: a whole-map heightfield, a paged terrain's CPU pages, or a paged terrain
-// whose pages have no source yet (a height store still cooking), which samples nothing.
-const char* SurfaceKind(const TerrainECS::SurfaceHeightQuery& query)
-{
-    if (query.WholeMap())
-        return "single";
-    return query.Edits().Source != 0 ? "paged" : "pagedNoSourceYet";
-}
-
-json DescribeSurface(const TerrainECS::SurfaceHeightQuery& query)
-{
-    // Every footprint number comes from the query's own accessors, which report
-    // the extent it SAMPLES over. The lattice origin is the footprint origin, so
-    // it is reported once.
-    return json{
-        {"kind", SurfaceKind(query)},
-        {"originX", query.FootprintOriginX()},
-        {"originZ", query.FootprintOriginZ()},
-        {"originY", query.OriginY()},
-        {"sizeX", query.FootprintSizeX()},
-        {"sizeZ", query.FootprintSizeZ()},
-        {"heightScale", query.HeightScale()},
-        {"latticeSpacingX", query.LatticeSpacingX()},
-        {"latticeSpacingZ", query.LatticeSpacingZ()},
-        // A tiled terrain whose modifiers are all GPU-bakeable leaves the CPU
-        // heightfield stale between bake and settle readback, so the same XZ can
-        // read differently from what is drawn. Corridors, splines, stamps and
-        // paint layers are never GPU-bakeable and force the whole bake back to
-        // the CPU, which is why a corridored route reads authoritatively here —
-        // but the caller is told the gate is armed rather than left to assume.
-        {"gpuHeightBake", TerrainECS::IsGpuHeightBakeEnabled()}};
-}
 
 // A piece with no gap numbers says which cause left it that way, because the
 // fixes differ: wait out a streaming tile, move a piece off the terrain edge,
@@ -106,36 +70,18 @@ bool IsGroundPoint(const json& point)
            std::ranges::all_of(point, [](const json& value) { return value.is_number(); });
 }
 
-Mathematics::Vector3 GroundPointOf(const json& point)
+Mathematics::WorldPosition GroundPointOf(const json& point)
 {
     if (point.size() == 2u)
-        return Mathematics::Vector3(point[0].get<float32>(), 0.0f, point[1].get<float32>());
-    return Mathematics::Vector3(point[0].get<float32>(), point[1].get<float32>(), point[2].get<float32>());
-}
-
-// The planar height under `point` at the finest level, the height a caller places on. A Coarse
-// answer fetches the level-0 page under the point and samples again from `query`, resolved again
-// at `first`. After kMaxFinestPageFetches fetches, a Coarse answer stays Coarse.
-bool SampleFinestGround(ECS::World& world, const Mathematics::Vector3& first, TerrainECS::SurfaceHeightQuery& query,
-                        const Mathematics::Vector3& point, uint32& fetches, TerrainECS::SurfaceHeightSample& out)
-{
-    constexpr TerrainECS::SurfaceHeightPolicy kAcceptCoarse = TerrainECS::SurfaceHeightPolicy::AcceptCoarse;
-    if (!query.SampleHeight(point, kAcceptCoarse, out))
-        return false;
-    if (out.Detail == TerrainECS::SurfaceHeightDetail::Finest || fetches == kMaxFinestPageFetches)
-        return true;
-    ++fetches;
-    if (!TerrainECS::FetchFinestSurfaceHeightPage(world, point))
-        return true;
-    query = TerrainECS::ResolveSurfaceHeightQuery(world, first);
-    return query.SampleHeight(point, kAcceptCoarse, out);
+        return Mathematics::WorldPosition{point[0].get<float64>(), 0.0, point[1].get<float64>()};
+    return Mathematics::WorldPosition{point[0].get<float64>(), point[1].get<float64>(), point[2].get<float64>()};
 }
 
 json DescribePlanetSurface(const TerrainECS::SurfaceHeightQuery& query)
 {
     const TerrainECS::SurfaceHeightSphere& sphere = query.Sphere();
     return json{{"kind", "planet"},
-                {"center", {sphere.Center.x, sphere.Center.y, sphere.Center.z}},
+                {"center", {sphere.Center.X, sphere.Center.Y, sphere.Center.Z}},
                 {"referenceRadius", sphere.ReferenceRadius},
                 {"faceSamples", sphere.FaceSamples}};
 }
@@ -148,18 +94,18 @@ json SamplePlanetGround(const TerrainECS::SurfaceHeightQuery& query, const json&
     json samples = json::array();
     for (const json& point : points)
     {
-        const Mathematics::Vector3 position = GroundPointOf(point);
+        const Mathematics::WorldPosition position = GroundPointOf(point);
         TerrainECS::SurfaceHeightSample height;
         const bool sampled =
             query.SampleHeight(position, TerrainECS::SurfaceHeightPolicy::AcceptCoarse, height);
-        json sample{{"x", position.x}, {"y", position.y}, {"z", position.z}, {"sampled", sampled}};
+        json sample{{"x", position.X}, {"y", position.Y}, {"z", position.Z}, {"sampled", sampled}};
         if (sampled)
         {
-            const Mathematics::Vector3 surface =
-                sphere.Center + (position - sphere.Center).Normalize() *
-                                    static_cast<float32>(sphere.ReferenceRadius + height.Height);
+            const Mathematics::WorldPosition surface =
+                sphere.Center + position.ExactOffsetFrom(sphere.Center).Normalize() *
+                                    (sphere.ReferenceRadius + static_cast<float64>(height.Height));
             sample["height"] = height.Height;
-            sample["surface"] = {surface.x, surface.y, surface.z};
+            sample["surface"] = {surface.X, surface.Y, surface.Z};
             sample["level"] = height.Level;
             sample["finest"] = height.Detail == TerrainECS::SurfaceHeightDetail::Finest;
         }
@@ -211,8 +157,8 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
             return Editor::RefuseRequest("No world available");
 
         // The terrain under the first point answers every point.
-        const Mathematics::Vector3 first = points.empty() ? Mathematics::Vector3{} : GroundPointOf(points[0]);
-        TerrainECS::SurfaceHeightQuery query = TerrainECS::ResolveSurfaceHeightQuery(*world, first);
+        const Mathematics::WorldPosition first = points.empty() ? Mathematics::WorldPosition{} : GroundPointOf(points[0]);
+        const TerrainECS::SurfaceHeightQuery query = TerrainECS::ResolveSurfaceHeightQuery(*world, first);
         if (query.IsSpherical())
         {
             if (!points.empty() && points[0].size() != 3u)
@@ -231,9 +177,7 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
         uint32 coarseNoFinestPage = 0;
         for (const auto& point : points)
         {
-            const Mathematics::Vector3 position = GroundPointOf(point);
-            const float32 x = position.x;
-            const float32 z = position.z;
+            const Mathematics::WorldPosition position = GroundPointOf(point);
             const bool pastCap = fetches == kMaxFinestPageFetches;
 
             // Outside the footprint there is no ground and never will be;
@@ -241,12 +185,21 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
             // Collapsing those into one "false" is how a caller ends up bedding
             // geometry into a streaming hole, so they stay separate. A coarse
             // answer is reported with its level and `finest` false.
-            const bool inside = query.ContainsXZ(x, z);
+            const bool inside = query.ContainsXZ(position);
+            const Mathematics::WorldPosition ground{position.X, 0.0, position.Z};
             TerrainECS::SurfaceHeightSample height;
-            const bool sampled =
-                SampleFinestGround(*world, first, query, Mathematics::Vector3(x, 0.0f, z), fetches, height);
+            bool sampled = false;
+            if (pastCap)
+                sampled = query.SampleHeight(ground, TerrainECS::SurfaceHeightPolicy::AcceptCoarse, height);
+            else
+            {
+                const TerrainECS::FinestSurfaceHeightRead read =
+                    TerrainECS::SampleFinestSurfaceHeight(*world, ground, query, height);
+                sampled = read.Sampled;
+                fetches += read.Fetched ? 1u : 0u;
+            }
 
-            json sample{{"x", x}, {"z", z}, {"inside", inside}, {"sampled", sampled}};
+            json sample{{"x", position.X}, {"z", position.Z}, {"inside", inside}, {"sampled", sampled}};
             if (sampled)
             {
                 const bool finest = height.Detail == TerrainECS::SurfaceHeightDetail::Finest;
@@ -259,7 +212,9 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
             samples.push_back(std::move(sample));
         }
 
-        json reply{{"resolved", true}, {"surface", DescribeSurface(query)}, {"samples", std::move(samples)}};
+        json reply{{"resolved", true},
+                   {"surface", Editor::DescribeGroundSurface(*world, first, query)},
+                   {"samples", std::move(samples)}};
         if (coarsePastCap + coarseNoFinestPage > 0u)
             reply["note"] = std::to_string(coarsePastCap) + " samples answered from a coarser level after the request "
                             "used its " + std::to_string(kMaxFinestPageFetches) + " page fetches: ask again for "
@@ -283,20 +238,22 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
         // condition.
         if (!ctx.params.contains("entityId"))
             return Editor::RefuseRequest("Missing entityId parameter — the spline route entity");
-        if (!ctx.params["entityId"].is_number_unsigned())
-            return Editor::RefuseRequest("entityId must be an unsigned number — the spline route entity");
+        ECS::EntityHandle route;
+        std::string error;
+        if (!Editor::ReadEntityJson(ctx.params["entityId"], "entityId", route, error))
+            return Editor::RefuseRequest(error + " — the spline route entity");
 
         auto* world = EngineCore::GetInstance().GetPrimaryWorld();
         if (!world)
             return Editor::RefuseRequest("No world available");
 
-        const ECS::EntityHandle route(ctx.params["entityId"].get<uint32_t>());
         if (!world->IsValid(route))
             return Editor::RefuseRequest("Invalid entity");
 
         const auto* routeTransform = world->GetComponent<Components::WorldTransform>(route);
-        const TerrainECS::SurfaceHeightQuery query = TerrainECS::ResolveSurfaceHeightQuery(
-            *world, routeTransform ? routeTransform->GetPosition() - Mathematics::WorldPosition{} : Mathematics::Vector3{});
+        const Mathematics::WorldPosition routePoint =
+            routeTransform ? routeTransform->GetPosition() : Mathematics::WorldPosition{};
+        const TerrainECS::SurfaceHeightQuery query = TerrainECS::ResolveSurfaceHeightQuery(*world, routePoint);
         if (!query.IsValid())
             return UnresolvedSurface();
 
@@ -306,13 +263,13 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
         json pieces = json::array();
         float32 worstFloating = std::numeric_limits<float32>::lowest();
         float32 worstBuried = std::numeric_limits<float32>::max();
-        uint32_t worstFloatingPiece = 0u;
-        uint32_t worstBuriedPiece = 0u;
+        ECS::EntityHandle worstFloatingPiece;
+        ECS::EntityHandle worstBuriedPiece;
         uint32 measured = 0u;
         for (const SplineRecipes::PieceGroundGap& gap : gaps)
         {
             json piece{
-                {"entityId", gap.Piece.id},
+                {"entityId", Editor::EntityJson(gap.Piece)},
                 {"status", DescribeGapStatus(gap.Status)},
                 {"undersideCenterY", gap.UndersideCenterY},
                 {"probesSampled", gap.ProbesSampled},
@@ -354,12 +311,12 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
                 if (gap.MaxGap > worstFloating)
                 {
                     worstFloating = gap.MaxGap;
-                    worstFloatingPiece = gap.Piece.id;
+                    worstFloatingPiece = gap.Piece;
                 }
                 if (gap.MinGap < worstBuried)
                 {
                     worstBuried = gap.MinGap;
-                    worstBuriedPiece = gap.Piece.id;
+                    worstBuriedPiece = gap.Piece;
                 }
                 ++measured;
             }
@@ -371,13 +328,13 @@ void RegisterGroundQueryDebugHandlers(EditorDebugServer& server)
         if (measured > 0u)
         {
             summary["worstFloating"] = worstFloating;
-            summary["worstFloatingEntityId"] = worstFloatingPiece;
+            summary["worstFloatingEntityId"] = Editor::EntityJson(worstFloatingPiece);
             summary["worstBuried"] = worstBuried;
-            summary["worstBuriedEntityId"] = worstBuriedPiece;
+            summary["worstBuriedEntityId"] = Editor::EntityJson(worstBuriedPiece);
         }
 
         return json{{"resolved", true},
-                    {"surface", DescribeSurface(query)},
+                    {"surface", Editor::DescribeGroundSurface(*world, routePoint, query)},
                     {"summary", std::move(summary)},
                     {"pieces", std::move(pieces)}};
     });

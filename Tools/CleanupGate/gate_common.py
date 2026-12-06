@@ -63,6 +63,8 @@ def read_lines(root, path):
 
 # The opening of a raw string literal, R"delimiter( with an optional encoding prefix, not inside an identifier.
 kRawStringOpening = re.compile(r'(?<![A-Za-z0-9_])(?:u8|u|U|L)?R"([^()\\\s"]{0,16})\(')
+# The next place where code_lines stops copying a line: a line comment, a block comment or a raw string opening (group 1 its delimiter).
+kCodeLineStop = re.compile(r'//|/\*|' + kRawStringOpening.pattern)
 
 
 def code_lines(lines):
@@ -88,20 +90,20 @@ def code_lines(lines):
                 in_block_comment = False
                 index = end + 2
                 continue
-            if raw.startswith("//", index):
+            # The code up to the next comment or raw string opening is kept as it is, found with one search.
+            stop = kCodeLineStop.search(raw, index)
+            if stop is None:
+                out.append(raw[index:])
                 break
-            if raw.startswith("/*", index):
+            out.append(raw[index:stop.start()])
+            if stop.group() == "//":
+                break
+            index = stop.end()
+            if stop.group() == "/*":
                 in_block_comment = True
-                index += 2
                 continue
-            opening = kRawStringOpening.match(raw, index) if raw[index] in "uULR" else None
-            if opening:
-                out.append('""')
-                raw_string_end = ")" + opening.group(1) + '"'
-                index = opening.end()
-                continue
-            out.append(raw[index])
-            index += 1
+            out.append('""')
+            raw_string_end = ")" + stop.group(1) + '"'
         yield line_number, "".join(out), raw
 
 
@@ -139,6 +141,11 @@ def is_digit_separator(raw, index):
     return before.isalnum() and after.isalnum() and closing != "'"
 
 
+# The next place where comment_lines stops copying a line's code: a line comment, a block comment, a raw string opening (group 1
+# its delimiter) or a quote that may open a string or character literal.
+kCommentLineStop = re.compile(r'//|/\*|' + kRawStringOpening.pattern + r'|["\']')
+
+
 def comment_lines(lines):
     """Yields (line_number, comment_text, code_text): the text of the line's // and /* */ comments joined, and the rest of the line.
     comment_text is None on a line with no comment, and "" on an empty line inside a block comment. A comment marker inside a
@@ -164,26 +171,32 @@ def comment_lines(lines):
                 in_block_comment = end < 0
                 index = len(raw) if end < 0 else end + 2
                 continue
-            if raw.startswith("//", index):
-                comment.append(raw[index + 2:])
+            # The code up to the next comment, raw string opening or quote is copied as it is, found with one search.
+            stop = kCommentLineStop.search(raw, index)
+            if stop is None:
+                code.append(raw[index:])
+                break
+            start = stop.start()
+            code.append(raw[index:start])
+            if stop.group() == "//":
+                comment.append(raw[start + 2:])
                 has_comment = True
                 break
-            if raw.startswith("/*", index):
+            if stop.group() == "/*":
                 in_block_comment = True
                 has_comment = True
-                index += 2
+                index = start + 2
                 continue
-            opening = kRawStringOpening.match(raw, index) if raw[index] in "uULR" else None
-            if opening:
-                code.append(raw[index:opening.end()])
-                raw_string_end = ")" + opening.group(1) + '"'
-                index = opening.end()
+            if stop.group(1) is not None:
+                code.append(stop.group())
+                raw_string_end = ")" + stop.group(1) + '"'
+                index = stop.end()
                 continue
-            if raw[index] == '"' or (raw[index] == "'" and not is_digit_separator(raw, index)):
-                end = literal_end(raw, index)
-                code.append(raw[index:end])
-                index = end
+            if stop.group() == "'" and is_digit_separator(raw, start):
+                code.append("'")
+                index = start + 1
                 continue
-            code.append(raw[index])
-            index += 1
+            end = literal_end(raw, start)
+            code.append(raw[start:end])
+            index = end
         yield line_number, " ".join(comment) if has_comment else None, "".join(code)

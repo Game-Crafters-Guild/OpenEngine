@@ -1,0 +1,18 @@
+/* UnusedValuesNotice (Inspectors/MaterialKeyNotices/UnusedValuesNotice.h). "N more" in the link color
+   says that the line's tooltip holds the names the line leaves out. */
+.unused-values-more {
+	color: var(--ui_color_markdown_link);
+}
+
+/* A name wider than the line stays on one row and ends in an ellipsis inside the plate; the line's
+   tooltip holds every name whole. */
+.markdown-word.markdown-code {
+	white-space: pre;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* When the two buttons do not fit one row, each takes a row of its own at the plate's width. */
+.unused-values-stacked-button {
+	flex-basis: 100%;
+}

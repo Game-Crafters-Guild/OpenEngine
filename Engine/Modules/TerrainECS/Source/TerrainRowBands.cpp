@@ -1,9 +1,14 @@
 #include "TerrainRowBands.h"
 
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "ModifierStack/TerrainModifierFootprint.h"
+#include "TerrainECS/TerrainGpuBake.h"
+#include "TerrainECS/TerrainService.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/WorldPosition.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <vector>
 
@@ -16,29 +21,139 @@ int32 AxisSample(float32 value, float32 origin, float32 size, uint32 samples, bo
     return static_cast<int32>(roundUp ? std::ceil(sample) : std::floor(sample));
 }
 
-uint32 RunRowBands(JobSystem::WorkStealingThreadPool* pool, std::span<const BakeBandRegion> regions,
-                   const std::function<void(std::size_t, int32, int32, int32, int32)>& rowFn)
+std::vector<float32> OwnerTilePositions(uint32 first, uint32 last, uint32 level, uint32 tileSamples, uint32 tiles,
+                                        float32 terrainOrigin, float32 tileWorldSize)
 {
+    const uint64 interior = tileSamples - 1u;
+    const float32 spacing = tileWorldSize / static_cast<float32>(interior);
+    std::vector<float32> positions;
+    positions.reserve(last - first + 1u);
+    for (uint32 sample = first; sample <= last; ++sample)
+    {
+        const uint64 level0 = static_cast<uint64>(sample) << level;
+        const uint64 tile = std::min<uint64>(level0 / interior, tiles - 1u);
+        const float32 tileOrigin = TileWorldOrigin(terrainOrigin, static_cast<int32>(tile), tileWorldSize);
+        positions.push_back(tileOrigin + static_cast<float32>(level0 - tile * interior) * spacing);
+    }
+    return positions;
+}
+
+Mathematics::WorldPosition ExactTileCorner(const Mathematics::WorldPosition& exactCorner, float32 tileSize,
+                                           TileCoord coord)
+{
+    return Mathematics::WorldPosition{ExactGridPosition(exactCorner.X, tileSize, coord.X), 0.0,
+                                      ExactGridPosition(exactCorner.Z, tileSize, coord.Z)};
+}
+
+GpuSectorSplit SplitForGpuBake(const Mathematics::WorldPosition& exact)
+{
+    Mathematics::Vector3Int sector;
+    Mathematics::Vector3 local;
+    exact.ToSector(sector, local);
+    return GpuSectorSplit{sector.x, sector.z, local.x, local.z};
+}
+
+void SetGpuBakeTileSplits(TerrainHeightBakePush& push, const GpuSectorSplit& first, const GpuSectorSplit& end)
+{
+    constexpr int32 kStepLimit = 1 << kExactEndSectorStepBits;
+    const int32 stepsX = end.SectorX - first.SectorX;
+    const int32 stepsZ = end.SectorZ - first.SectorZ;
+    assert(stepsX >= 0 && stepsX < kStepLimit && stepsZ >= 0 && stepsZ < kStepLimit &&
+           "the next tile's first sample must lie less than 2^16 sectors past this tile's on each axis");
+    push.ExactOrigin = first;
+    push.ExactEndSectorSteps = static_cast<uint32>(stepsX) | (static_cast<uint32>(stepsZ) << kExactEndSectorStepBits);
+    push.ExactEndLocalX = end.LocalX;
+    push.ExactEndLocalZ = end.LocalZ;
+}
+
+std::vector<float64> OwnerTileExactPositions(uint32 first, uint32 last, uint32 level, uint32 tileSamples, uint32 tiles,
+                                             float64 exactCorner, float32 tileWorldSize)
+{
+    const uint64 interior = tileSamples - 1u;
+    const float32 spacing = tileWorldSize / static_cast<float32>(interior);
+    std::vector<float64> positions;
+    positions.reserve(last - first + 1u);
+    for (uint32 sample = first; sample <= last; ++sample)
+    {
+        const uint64 level0 = static_cast<uint64>(sample) << level;
+        const uint64 tile = std::min<uint64>(level0 / interior, tiles - 1u);
+        positions.push_back(ExactGridPosition(ExactGridPosition(exactCorner, tileWorldSize, static_cast<int64>(tile)),
+                                              spacing, static_cast<int64>(level0 - tile * interior)));
+    }
+    return positions;
+}
+
+std::vector<float64> ExactGridPositions(float64 exactOrigin, float32 spacing, uint32 count)
+{
+    std::vector<float64> positions(count);
+    for (uint32 i = 0; i < count; ++i)
+        positions[i] = ExactGridPosition(exactOrigin, spacing, i);
+    return positions;
+}
+
+void FillExactGridAxes(float32 originX, float32 originZ, float32 sizeX, float32 sizeZ,
+                       const Mathematics::WorldPosition& exactOrigin, uint32 width, uint32 height,
+                       std::vector<float64>& outX, std::vector<float64>& outZ)
+{
+    outX.clear();
+    outZ.clear();
+    if (width < 2u || height < 2u || LatticeInNearBand(originX, originZ, sizeX, sizeZ))
+        return;
+    outX = ExactGridPositions(exactOrigin.X, sizeX / static_cast<float32>(width - 1u), width);
+    outZ = ExactGridPositions(exactOrigin.Z, sizeZ / static_cast<float32>(height - 1u), height);
+}
+
+int32 SplatBandRows(uint32 boxRadius)
+{
+    // SurfaceRuleBorderRadius bounds the radius at 2^24, so 8r stays an int32.
+    return std::max(kBakeBandRows, kSplatBandRowsPerBoxRadius * static_cast<int32>(boxRadius));
+}
+
+uint32 RunRowBands(JobSystem::WorkStealingThreadPool* pool, std::span<const BakeBandRegion> regions, int32 bandRows,
+                   ShortLastBand shortLastBand,
+                   const std::function<void(std::size_t, int32, int32, int32, int32)>& rowFn,
+                   const std::atomic<bool>* cancel)
+{
+    assert(bandRows > 0);
     uint64 totalTexels = 0;
     for (const BakeBandRegion& r : regions)
         totalTexels += static_cast<uint64>(r.MaxX - r.MinX + 1) * static_cast<uint64>(r.MaxZ - r.MinZ + 1);
-    if (pool == nullptr || totalTexels < kParallelBakeMinTexels)
+    const bool onThisThread = pool == nullptr || totalTexels < kParallelBakeMinTexels;
+    if (onThisThread && cancel == nullptr)
     {
         for (std::size_t i = 0; i < regions.size(); ++i)
             rowFn(i, regions[i].MinX, regions[i].MaxX, regions[i].MinZ, regions[i].MaxZ);
         return 0;
     }
-    // Flatten every region into fixed-height row bands so the pool stays busy even when there are
-    // few regions. One ParallelFor unit per band: the wave scheduler runs a multi-system wave's
-    // members on pool workers, and a bake is one of them, so the fork must be legal on a worker,
-    // which ParallelFor is.
     struct Band { std::size_t Region; int32 MinX, MaxX, Z0, Z1; };
     std::vector<Band> bands;
     for (std::size_t i = 0; i < regions.size(); ++i)
-        for (int32 z = regions[i].MinZ; z <= regions[i].MaxZ; z += kBakeBandRows)
-            bands.push_back(Band{i, regions[i].MinX, regions[i].MaxX, z,
-                                 std::min(z + kBakeBandRows - 1, regions[i].MaxZ)});
-    JobSystem::ParallelFor(pool, bands.size(), [&rowFn, &bands](std::size_t i) {
+    {
+        const BakeBandRegion& region = regions[i];
+        for (int32 z0 = region.MinZ; z0 <= region.MaxZ;)
+        {
+            int32 z1 = std::min(z0 + bandRows - 1, region.MaxZ);
+            if (shortLastBand == ShortLastBand::JoinsPrevious && region.MaxZ - z1 < bandRows)
+                z1 = region.MaxZ;
+            bands.push_back(Band{i, region.MinX, region.MaxX, z0, z1});
+            z0 = z1 + 1;
+        }
+    }
+    if (onThisThread)
+    {
+        for (const Band& band : bands)
+        {
+            if (cancel->load(std::memory_order_relaxed))
+                break;
+            rowFn(band.Region, band.MinX, band.MaxX, band.Z0, band.Z1);
+        }
+        return 0;
+    }
+    // One ParallelFor unit per row band keeps the pool busy when there are few regions. The wave scheduler
+    // runs a bake on a pool worker, so the fork must be legal on a worker, which ParallelFor is.
+    JobSystem::ParallelFor(pool, bands.size(), [&rowFn, &bands, cancel](std::size_t i) {
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed))
+            return;
         const Band& band = bands[i];
         rowFn(band.Region, band.MinX, band.MaxX, band.Z0, band.Z1);
     });

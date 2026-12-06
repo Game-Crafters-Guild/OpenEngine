@@ -12,6 +12,7 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Editor/Hierarchy/HierarchyDataProvider.h"
+#include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
 #include "Editor/Hierarchy/HierarchyReparentRules.h"
 #include "InspectorLayoutFixture.h"
 #include "Inspectors/GeneratedEntityNotice.h"
@@ -23,6 +24,7 @@
 
 using GameEngine::Button;
 using GameEngine::HierarchyDataProvider;
+using GameEngine::Editor::EncodeHierarchyTreeId;
 using GameEngine::TreeId;
 using GameEngine::kEventButtonClick;
 using GameEngine::Label;
@@ -132,11 +134,11 @@ struct HierarchyScene
 // nothing under the road and no expander on it.
 void ExpectOnlyAuthoredRows(const HierarchyDataProvider& rows, const HierarchyScene& scene)
 {
-    const TreeId square = HierarchyDataProvider::Encode(scene.Square);
-    const TreeId road = HierarchyDataProvider::Encode(scene.Road);
+    const TreeId square = EncodeHierarchyTreeId(scene.Square);
+    const TreeId road = EncodeHierarchyTreeId(scene.Road);
     ASSERT_EQ(rows.GetChildCount(HierarchyDataProvider::kRootId), 2);
     EXPECT_EQ(rows.GetChildCount(square), 1);
-    EXPECT_EQ(rows.GetChildId(square, 0), HierarchyDataProvider::Encode(scene.Bed));
+    EXPECT_EQ(rows.GetChildId(square, 0), EncodeHierarchyTreeId(scene.Bed));
     EXPECT_TRUE(rows.IsExpandable(square));
     EXPECT_EQ(rows.GetChildCount(road), 0) << "a generated section has a row under its road";
     EXPECT_FALSE(rows.IsExpandable(road)) << "a road with only generated children has an expander";
@@ -232,7 +234,7 @@ TEST(GeneratedEntityGuard, NoticeSelectsTheOwner)
     EXPECT_NE(action->GetTooltip().find("Garden Path"), std::string::npos) << action->GetTooltip();
 
     Click(*action);
-    EXPECT_EQ(selected.id, placer.GetHandle().id) << "the action selected something other than the owner";
+    EXPECT_EQ(selected, placer.GetHandle()) << "the action selected something other than the owner";
 }
 
 // An authored entity must get no notice at all — a banner on ordinary content
@@ -306,8 +308,8 @@ TEST(GeneratedEntityGuard, HierarchyMultiPickSelectsTheOwnerOnce)
     std::vector<TreeId> ids;
     const TreeId anchor = HierarchyDataProvider::ListedRowIds(scene.World, picks, ids);
 
-    const TreeId road = HierarchyDataProvider::Encode(scene.Road);
-    const TreeId bed = HierarchyDataProvider::Encode(scene.Bed);
+    const TreeId road = EncodeHierarchyTreeId(scene.Road);
+    const TreeId bed = EncodeHierarchyTreeId(scene.Bed);
     EXPECT_EQ(anchor, road);
     ASSERT_EQ(ids.size(), 2u);
     EXPECT_EQ(std::count(ids.begin(), ids.end(), road), 1);

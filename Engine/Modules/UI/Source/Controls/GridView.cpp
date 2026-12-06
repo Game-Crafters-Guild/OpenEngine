@@ -1,5 +1,4 @@
 #include "UI/Controls/GridView.h"
-#include "Mathematics/Interpolation.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/VirtualWindowCore.h"
@@ -200,43 +199,10 @@ void GridView::EnqueuePumpWork(UIManager& ui)
                                  VirtualizationCoordinator::Reason::DataChanged);
 }
 
-void GridView::AutoScrollDuringDrag(float mouseX, float mouseY)
+void GridView::AutoScrollDuringDrag(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed)
 {
-    if (!m_Scroll)
-        return;
-    UIElement* clip = m_Scroll->GetClipViewport();
-    if (!clip)
-        return;
-
-    const float vx = clip->GetLayoutX();
-    const float vy = clip->GetLayoutY();
-    const float vw = clip->GetLayoutWidth();
-    const float vh = clip->GetLayoutHeight();
-    if (!(vh > 0.0f) || !(vw > 0.0f))
-        return;
-    if (mouseX < vx || mouseX >= vx + vw || mouseY < vy || mouseY >= vy + vh)
-        return;
-
-    constexpr float kEdgePx = 28.0f;
-    constexpr float kMaxSpeedPxPerFrame = 18.0f;
-
-    const float distTop = mouseY - vy;
-    const float distBot = (vy + vh) - mouseY;
-
-    float dy = 0.0f;
-    if (distTop < kEdgePx)
-    {
-        const float t = Math::Clamp01((kEdgePx - distTop) / kEdgePx);
-        dy = -kMaxSpeedPxPerFrame * t;
-    }
-    else if (distBot < kEdgePx)
-    {
-        const float t = Math::Clamp01((kEdgePx - distBot) / kEdgePx);
-        dy = kMaxSpeedPxPerFrame * t;
-    }
-
-    if (dy != 0.0f)
-        m_Scroll->ScrollBy(0.0f, dy);
+    if (m_Scroll)
+        m_Scroll->ScrollTowardPointerNearEdge(pointer, elapsed);
 }
 
 bool GridView::AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const
@@ -316,6 +282,15 @@ void GridView::UpdateDropPreviewClasses()
             else s.cell->AddClass("drop-denied");
         }
     }
+}
+
+void GridView::EndCellGesture()
+{
+    m_DragStartedThisGesture = false;
+    m_DragCandidate = false;
+    m_PendingCollapseToSingle = false;
+    m_PendingCollapseId = 0;
+    m_PendingRenameRequest = false;
 }
 
 void GridView::ClearHover()
@@ -760,16 +735,15 @@ void GridView::EnsureCellPoolSize(int desired)
             e.Stop();
         });
 
+        // A cancelled press ends with no rename, no collapse of the selection and no drag.
+        cellRaw->RegisterEventHandler(kEventMouseCancel, [this](UIEvent&) { EndCellGesture(); });
+
         cellRaw->RegisterEventHandler(kEventMouseUp, [this, slotIndex](UIEvent& e)
                                       {
             // If this gesture became a drag, suppress click behavior.
             if (m_DragStartedThisGesture)
             {
-                m_DragStartedThisGesture = false;
-                m_DragCandidate = false;
-                m_PendingCollapseToSingle = false;
-                m_PendingCollapseId = 0;
-                m_PendingRenameRequest = false;
+                EndCellGesture();
                 e.Stop();
                 return;
             }
@@ -908,10 +882,11 @@ void GridView::DestroyTailSlot()
 {
     if (m_CellPool.empty())
         return;
-    CellSlot& slot = m_CellPool.back();
-    if (m_Content && slot.cell)
-        (void)m_Content->TakeChild(slot.cell);
+    UIElement* const cell = m_CellPool.back().cell;
     m_CellPool.pop_back();
+    // RemoveChild announces the detach before the cell dies.
+    if (m_Content && cell)
+        m_Content->RemoveChild(cell);
 }
 
 bool GridView::BindCell(int slotIndex, int itemIndex, int row, int col)

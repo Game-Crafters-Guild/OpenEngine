@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "Physics",
-  "hash": "0xc7bda1ad6879c3a3",
+  "hash": "0x1dad1e799464748c",
   "constants": [
     {
       "id": "Physics.kAllLayers",
@@ -19,7 +19,7 @@
       "id": "Physics.ContactBegin",
       "name": "ContactBegin",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 140,
+      "line": 144,
       "doc": "Calls the handler when a solid body of the entity starts to touch another.",
       "scope": {
         "kind": "Entity"
@@ -33,7 +33,7 @@
       "id": "Physics.ContactEnd",
       "name": "ContactEnd",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 148,
+      "line": 152,
       "doc": "Calls the handler when a solid body of the entity stops touching another.",
       "scope": {
         "kind": "Entity"
@@ -47,7 +47,7 @@
       "id": "Physics.TriggerEnter",
       "name": "TriggerEnter",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 156,
+      "line": 160,
       "doc": "Calls the handler when a body enters a trigger, for the trigger's entity and for the body's.",
       "scope": {
         "kind": "Entity"
@@ -61,7 +61,7 @@
       "id": "Physics.TriggerExit",
       "name": "TriggerExit",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 164,
+      "line": 168,
       "doc": "Calls the handler when a body leaves a trigger, for the trigger's entity and for the body's.",
       "scope": {
         "kind": "Entity"
@@ -78,7 +78,7 @@
       "name": "AddImpulse",
       "cpp": "GameEngine::PhysicsECS::Script::AddImpulse",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 118,
+      "line": 122,
       "doc": "Applies an impulse at the body's center of mass: its velocity changes at once by impulse / mass.",
       "thread": "main",
       "context": "ECS::World",
@@ -101,7 +101,7 @@
       "name": "AddImpulseAtPosition",
       "cpp": "GameEngine::PhysicsECS::Script::AddImpulseAtPosition",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 122,
+      "line": 126,
       "doc": "Applies an impulse at a point in world space, which also spins the body.",
       "thread": "main",
       "context": "ECS::World",
@@ -128,7 +128,7 @@
       "name": "BoxOverlap",
       "cpp": "GameEngine::PhysicsECS::Script::BoxOverlap",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 92,
+      "line": 96,
       "doc": "Writes the entity of every body that overlaps a box into bodies, in no fixed order. The box is centered at center, extends halfExtents from it along each of its axes (in meters, each above 0), and is turned by rotation. Returns the number of bodies in the box. When that is more than bodies holds, the ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks the number only. 0 outside play mode. Only bodies on a layer of layerMask are found; triggers are found unless ignoreTriggers is true.",
       "thread": "main",
       "context": "Physics::PhysicsWorld",
@@ -174,7 +174,7 @@
       "name": "GetAngularVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::GetAngularVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 108,
+      "line": 112,
       "doc": "The angular velocity of the entity's body, in radians per second about each axis.",
       "thread": "main",
       "context": "ECS::World",
@@ -193,7 +193,7 @@
       "name": "GetDesiredVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::GetDesiredVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 128,
+      "line": 132,
       "doc": "The velocity the entity's CharacterController moves at: X and Z replace the motion every physics step, and a Y above 0 is a jump at that speed. Zero for an entity with no CharacterController.",
       "thread": "main",
       "context": "ECS::World",
@@ -212,7 +212,7 @@
       "name": "GetLinearVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::GetLinearVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 98,
+      "line": 102,
       "doc": "The velocity of the entity's body. Zero for an entity with no PhysicsBody, and outside play mode.",
       "thread": "main",
       "context": "ECS::World",
@@ -231,7 +231,7 @@
       "name": "IsGrounded",
       "cpp": "GameEngine::PhysicsECS::Script::IsGrounded",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 136,
+      "line": 140,
       "doc": "True while the entity's CharacterController stands on ground.",
       "thread": "main",
       "context": "ECS::World",
@@ -250,8 +250,8 @@
       "name": "RayCast",
       "cpp": "GameEngine::PhysicsECS::Script::RayCast",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 71,
-      "doc": "Casts a ray and finds the nearest body it hits within maxDistance. False when it hits nothing, and outside play mode. The direction need not be of length 1. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.",
+      "line": 74,
+      "doc": "Casts a ray and finds the nearest body it hits within maxDistance. False when it hits nothing, and outside play mode. The direction need not be of length 1. After a miss, hit holds its defaults. The call also returns false, with hit at its defaults, for a NaN or infinite origin or direction, a direction shorter than about 1e-19 or longer than about 1.8e19, and a maxDistance that is zero, negative, NaN or infinite. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.",
       "thread": "main",
       "try": true,
       "context": "Physics::PhysicsWorld",
@@ -296,8 +296,8 @@
       "name": "RayCastAll",
       "cpp": "GameEngine::PhysicsECS::Script::RayCastAll",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 81,
-      "doc": "Casts a ray and writes every body it hits within maxDistance into hits, nearest first, each body once at its nearest hit. Returns the number of bodies the ray hits. When that is more than hits holds, the nearest ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks the number only. 0 outside play mode. The direction need not be of length 1. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.",
+      "line": 85,
+      "doc": "Casts a ray and writes every body it hits within maxDistance into hits, nearest first, each body once at its nearest hit. Returns the number of bodies the ray hits. When that is more than hits holds, the nearest ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks the number only. 0 outside play mode, and 0 with nothing written for the inputs RayCast refuses. The direction need not be of length 1. Only bodies on a layer of layerMask are hit; triggers are hit unless ignoreTriggers is true.",
       "thread": "main",
       "context": "Physics::PhysicsWorld",
       "returns": {
@@ -344,7 +344,7 @@
       "name": "SetAngularVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::SetAngularVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 114,
+      "line": 118,
       "doc": "Sets the angular velocity of the entity's body, in radians per second about each axis. A kinematic body follows its Transform: the call is ignored and logs a warning once per entity. Rotate its Transform instead.",
       "thread": "main",
       "context": "ECS::World",
@@ -367,7 +367,7 @@
       "name": "SetDesiredVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::SetDesiredVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 132,
+      "line": 136,
       "doc": "Sets the velocity the entity's CharacterController moves at.",
       "thread": "main",
       "context": "ECS::World",
@@ -390,7 +390,7 @@
       "name": "SetLinearVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::SetLinearVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 104,
+      "line": 108,
       "doc": "Sets the velocity of the entity's body. Does nothing for an entity with no PhysicsBody, for a static body, and outside play mode. A kinematic body follows its Transform: the call is ignored and logs a warning once per entity. Move its Transform instead.",
       "thread": "main",
       "context": "ECS::World",
@@ -418,7 +418,7 @@
       "header": "PhysicsECS/PhysicsScriptApi.h",
       "line": 49,
       "doc": "Two solid bodies started or stopped touching: the entity you subscribed to (self), the entity it touches (other), and the contact point and normal in world space. The normal points from other into self: a body resting on the ground gets +Y.",
-      "size": 48,
+      "size": 56,
       "align": 8,
       "fields": [
         {
@@ -429,12 +429,12 @@
         {
           "name": "other",
           "kind": "Entity",
-          "offset": 4
+          "offset": 8
         },
         {
           "name": "point",
           "kind": "WorldPosition",
-          "offset": 8,
+          "offset": 16,
           "default": [
             "0",
             "0",
@@ -444,7 +444,7 @@
         {
           "name": "normal",
           "kind": "Vec3",
-          "offset": 32,
+          "offset": 40,
           "default": [
             "0",
             "1",
@@ -503,7 +503,7 @@
       "header": "PhysicsECS/PhysicsScriptApi.h",
       "line": 60,
       "doc": "A body entered or left a trigger: the entity you subscribed to (self), the other entity of the pair, and whether self is the trigger.",
-      "size": 12,
+      "size": 20,
       "align": 4,
       "fields": [
         {
@@ -514,12 +514,12 @@
         {
           "name": "other",
           "kind": "Entity",
-          "offset": 4
+          "offset": 8
         },
         {
           "name": "selfIsTrigger",
           "kind": "Bool",
-          "offset": 8,
+          "offset": 16,
           "default": "false"
         }
       ]

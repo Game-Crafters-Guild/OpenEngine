@@ -14,9 +14,12 @@ inside WasmFS's OPFS proxying on the pinned emscripten (SuspendError at
 OPFSBackend::createDirectory). Until the pin moves, this post-link patch
 makes checkMailbox re-schedule itself when Asyncify is not idle.
 
-Idempotent; fails loudly if the expected minified text is missing so an
-emsdk bump cannot silently ship an unpatched runtime.
+Idempotent. The two entries are found by their tokens, so the minified glue of
+an optimized link and the spaced, commented glue of a Debug link both match.
+Fails loudly if either entry is missing, so an emsdk bump cannot silently ship
+an unpatched runtime.
 """
+import re
 import shutil
 import subprocess
 import sys
@@ -59,9 +62,18 @@ kNoteDefer = ('function __geNoteDefer(){var n=Date.now();'
               '+"). This thread cannot make progress.")}}'
               'var __geDeferSince=0;')
 
+# What may stand between two tokens of emitted JavaScript: whitespace and comments.
+kGap = r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*"
+
+
+def TokenPattern(*tokens: str) -> re.Pattern[str]:
+    """The tokens (regular expressions) in order, with only kGap between them."""
+    return re.compile(kGap.join(tokens))
+
+
 # Anchored on the whole declaration, not the bare assignment: the injected
 # helper is a statement, and splicing a statement in after `var` does not parse.
-kAnchor = "var checkMailbox=()=>{"
+kAnchor = TokenPattern(r"\bvar\s+checkMailbox", "=", r"\(", r"\)", "=>", r"\{")
 kGuard = (kNoteDefer +
           'var checkMailbox=()=>setTimeout(__geRealCheckMailbox,0);'
           'var __geRealCheckMailbox=()=>{'
@@ -74,8 +86,9 @@ kGuard = (kNoteDefer +
 # Revalidate it after deferral: the pthread may have exited and its browser
 # worker may already host another pthread. Registering a wait on the old
 # pointer would touch released thread storage and can strand the new worker.
-kAwaitAnchor = ("callUserCallback(()=>{__emscripten_thread_mailbox_await(pthread_ptr);"
-                "__emscripten_check_mailbox()})")
+kAwaitAnchor = TokenPattern(r"\bcallUserCallback", r"\(", r"\(", r"\)", "=>", r"\{",
+                            "__emscripten_thread_mailbox_await", r"\(", "pthread_ptr", r"\)", ";",
+                            "__emscripten_check_mailbox", r"\(", r"\)", ";?", r"\}", r"\)")
 kAwaitGuard = ("callUserCallback(()=>{var __gePump=()=>{"
                f'if{kBusy}'
                "{__geNoteDefer();setTimeout(__gePump,0);return}"
@@ -90,20 +103,25 @@ def main() -> int:
         print("usage: patch_check_mailbox.py <WebEditor.js>", file=sys.stderr)
         return 2
     path = Path(sys.argv[1])
-    text = path.read_text()
+    # Write the glue back with its own line ends: CRLF when emscripten ran on Windows.
+    text = path.read_text(encoding="utf-8", newline="")
     if "__gePump" in text:
         print("patch_check_mailbox: already patched")
         return 0
-    for anchor, name in ((kAnchor, "checkMailbox"), (kAwaitAnchor, "mailbox-await handler")):
-        if text.count(anchor) != 1:
-            print(f"patch_check_mailbox: expected exactly one '{name}' anchor in {path}; "
-                  f"found {text.count(anchor)} — emscripten output changed, update the patch",
+    for anchor, entry, constant in ((kAnchor, "checkMailbox declaration", "kAnchor"),
+                                    (kAwaitAnchor, "callUserCallback around __emscripten_thread_mailbox_await",
+                                     "kAwaitAnchor")):
+        found = len(anchor.findall(text))
+        if found != 1:
+            print(f"patch_check_mailbox: expected exactly one {entry} in {path}; found {found}. "
+                  f"The emscripten glue changed: find the {entry} in that file and update "
+                  f"{constant} in {Path(__file__).name} to match it.",
                   file=sys.stderr)
             return 1
     original = text
-    text = text.replace(kAnchor, kGuard, 1)
-    text = text.replace(kAwaitAnchor, kAwaitGuard, 1)
-    path.write_text(text)
+    text = kAnchor.sub(lambda match: kGuard, text, count=1)
+    text = kAwaitAnchor.sub(lambda match: kAwaitGuard, text, count=1)
+    path.write_text(text, encoding="utf-8", newline="")
 
     # Splicing statements into minified output can produce a file that does not
     # parse, and the runtime's only symptom is a blank page with a SyntaxError —
@@ -113,7 +131,7 @@ def main() -> int:
         check = subprocess.run(["node", "--check", str(path)],
                                capture_output=True, text=True)
         if check.returncode != 0:
-            path.write_text(original)
+            path.write_text(original, encoding="utf-8", newline="")
             print(f"patch_check_mailbox: patched {path.name} does not parse — reverted.\n"
                   f"{check.stderr.strip()[:600]}", file=sys.stderr)
             return 1

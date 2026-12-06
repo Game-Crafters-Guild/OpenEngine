@@ -112,6 +112,51 @@ std::vector<std::unique_ptr<const SettingsFieldTable>>& RetiredFieldTables()
     static std::vector<std::unique_ptr<const SettingsFieldTable>> s;
     return s;
 }
+
+// Every descriptor in first-registration order (same lazy-build/retire
+// discipline as the name index): ForEach walks it with no allocation, and the
+// lock is not held while a callback runs.
+struct RegistrationTable
+{
+    std::vector<const PostProcessEffectDescriptor*> Descriptors;
+};
+
+std::atomic<const RegistrationTable*>& RegistrationTableSlot()
+{
+    static std::atomic<const RegistrationTable*> s{nullptr};
+    return s;
+}
+
+std::vector<std::unique_ptr<const RegistrationTable>>& RetiredRegistrationTables()
+{
+    static std::vector<std::unique_ptr<const RegistrationTable>> s;
+    return s;
+}
+
+const RegistrationTable& Registrations()
+{
+    EnsureBuiltInsRegistered();
+    const RegistrationTable* table = RegistrationTableSlot().load(std::memory_order_acquire);
+    if (table)
+        return *table;
+    std::lock_guard<std::mutex> lk(RegistryMutex());
+    table = RegistrationTableSlot().load(std::memory_order_relaxed);
+    if (!table)
+    {
+        auto built = std::make_unique<RegistrationTable>();
+        auto& m = Descriptors();
+        built->Descriptors.reserve(RegistrationOrder().size());
+        for (ECS::ComponentTypeId type : RegistrationOrder())
+        {
+            const auto it = m.find(type);
+            if (it != m.end())
+                built->Descriptors.push_back(&it->second);
+        }
+        RegistrationTableSlot().store(built.get(), std::memory_order_release);
+        table = built.release();
+    }
+    return *table;
+}
 } // namespace
 
 void PostProcessEffectRegistry::Register(const PostProcessEffectDescriptor& descriptor)
@@ -127,6 +172,8 @@ void PostProcessEffectRegistry::Register(const PostProcessEffectDescriptor& desc
         RetiredNameIndices().emplace_back(stale);
     if (const SettingsFieldTable* stale = FieldTable().exchange(nullptr, std::memory_order_acq_rel))
         RetiredFieldTables().emplace_back(stale);
+    if (const RegistrationTable* stale = RegistrationTableSlot().exchange(nullptr, std::memory_order_acq_rel))
+        RetiredRegistrationTables().emplace_back(stale);
 }
 
 const PostProcessEffectDescriptor* PostProcessEffectRegistry::Find(ECS::ComponentTypeId type)
@@ -142,23 +189,13 @@ void PostProcessEffectRegistry::ForEach(const std::function<void(const PostProce
 {
     if (!fn)
         return;
-    EnsureBuiltInsRegistered();
-    // Snapshot stable descriptor pointers under the lock, invoke outside it so
-    // the callback may call Find without self-deadlocking.
-    std::vector<const PostProcessEffectDescriptor*> snapshot;
-    {
-        std::lock_guard<std::mutex> lk(RegistryMutex());
-        auto& m = Descriptors();
-        snapshot.reserve(RegistrationOrder().size());
-        for (ECS::ComponentTypeId type : RegistrationOrder())
-        {
-            const auto it = m.find(type);
-            if (it != m.end())
-                snapshot.push_back(&it->second);
-        }
-    }
-    for (const PostProcessEffectDescriptor* d : snapshot)
+    for (const PostProcessEffectDescriptor* d : AllDescriptors())
         fn(*d);
+}
+
+std::span<const PostProcessEffectDescriptor* const> PostProcessEffectRegistry::AllDescriptors()
+{
+    return Registrations().Descriptors;
 }
 
 const EffectSettingsField* PostProcessEffectRegistry::FindSettingsField(std::string_view shaderName)

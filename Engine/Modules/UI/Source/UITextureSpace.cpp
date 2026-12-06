@@ -50,6 +50,7 @@ FormatColorClass ClassifyFormat(Rendering::TextureFormat format)
     case TextureFormat::R11G11B10_FLOAT:
     case TextureFormat::RGB10A2_UNORM:
     case TextureFormat::R16_FLOAT:
+    case TextureFormat::R16_UNORM:
     case TextureFormat::R16G16_FLOAT:
     case TextureFormat::R32_FLOAT:
     case TextureFormat::BC6H_UF16:

@@ -10,6 +10,7 @@
 #include "EditorContextMenu/UIContextMenu.h"
 #include "SceneView/SceneViewPanel.h"
 #include "Platform/ContextMenu.h"
+#include "SceneView/SceneViewCameraPoseForms.h"
 #include "SceneView/SceneViewController.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/Controls/Button.h"
@@ -22,7 +23,7 @@
 #include "Core/Application.h"
 #include "Editor/EditorPaths.h"
 #include "Editor/Settings/SettingsStore.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
 #include "Image/Encode.h"
 #include "Logger/Logger.h"
@@ -83,9 +84,7 @@ CameraBookmarksWidget::CameraBookmarksWidget()
     UIElement::AddChild(std::move(row));
 
     // Default pose matches SceneViewController / seeded Main Camera (0,3,-10, +Z forward).
-    m_DefaultBookmark.pose.Pos[0] = 0.0f;
-    m_DefaultBookmark.pose.Pos[1] = 3.0f;
-    m_DefaultBookmark.pose.Pos[2] = -10.0f;
+    m_DefaultBookmark.pose.Position = Mathematics::WorldPosition{0.0, 3.0, -10.0};
     m_DefaultBookmark.pose.YawDeg = 90.0f;
     m_DefaultBookmark.pose.PitchDeg = 0.0f;
     m_DefaultBookmark.pose.Distance = 6.0f;
@@ -904,11 +903,7 @@ void CameraBookmarksWidget::SaveBookmarks()
     defaultBmJson["isSet"] = m_DefaultBookmarkSet;
     if (m_DefaultBookmarkSet)
     {
-        defaultBmJson["pose"]["pos"] = {m_DefaultBookmark.pose.Pos[0], m_DefaultBookmark.pose.Pos[1], m_DefaultBookmark.pose.Pos[2]};
-        defaultBmJson["pose"]["yawDeg"] = m_DefaultBookmark.pose.YawDeg;
-        defaultBmJson["pose"]["pitchDeg"] = m_DefaultBookmark.pose.PitchDeg;
-        defaultBmJson["pose"]["distance"] = m_DefaultBookmark.pose.Distance;
-        defaultBmJson["pose"]["is2D"] = m_DefaultBookmark.pose.Is2D;
+        defaultBmJson["pose"] = Editor::CameraPoseToBookmarkJson(m_DefaultBookmark.pose);
     }
     userSettings.SetJson("defaultCameraBookmark", defaultBmJson);
     
@@ -918,11 +913,7 @@ void CameraBookmarksWidget::SaveBookmarks()
     {
         const auto& bm = m_Bookmarks[i];
         nlohmann::json bookmarkJson;
-        bookmarkJson["pose"]["pos"] = {bm.pose.Pos[0], bm.pose.Pos[1], bm.pose.Pos[2]};
-        bookmarkJson["pose"]["yawDeg"] = bm.pose.YawDeg;
-        bookmarkJson["pose"]["pitchDeg"] = bm.pose.PitchDeg;
-        bookmarkJson["pose"]["distance"] = bm.pose.Distance;
-        bookmarkJson["pose"]["is2D"] = bm.pose.Is2D;
+        bookmarkJson["pose"] = Editor::CameraPoseToBookmarkJson(bm.pose);
         bookmarkJson["previewPath"] = GetBookmarkPreviewPath(i).string();
         bookmarksJson.push_back(bookmarkJson);
     }
@@ -952,26 +943,7 @@ void CameraBookmarksWidget::LoadBookmarks()
                 {
                     m_DefaultBookmarkSet = defaultBmJson.value("isSet", false);
                     if (m_DefaultBookmarkSet && defaultBmJson.contains("pose") && defaultBmJson["pose"].is_object())
-                    {
-                        const auto& poseJson = defaultBmJson["pose"];
-                        if (poseJson.contains("pos") && poseJson["pos"].is_array() && poseJson["pos"].size() == 3)
-                        {
-                            if (poseJson["pos"][0].is_number() && poseJson["pos"][1].is_number() && poseJson["pos"][2].is_number())
-                            {
-                                m_DefaultBookmark.pose.Pos[0] = poseJson["pos"][0].get<float>();
-                                m_DefaultBookmark.pose.Pos[1] = poseJson["pos"][1].get<float>();
-                                m_DefaultBookmark.pose.Pos[2] = poseJson["pos"][2].get<float>();
-                            }
-                        }
-                        if (poseJson.contains("yawDeg") && poseJson["yawDeg"].is_number())
-                            m_DefaultBookmark.pose.YawDeg = poseJson["yawDeg"].get<float>();
-                        if (poseJson.contains("pitchDeg") && poseJson["pitchDeg"].is_number())
-                            m_DefaultBookmark.pose.PitchDeg = poseJson["pitchDeg"].get<float>();
-                        if (poseJson.contains("distance") && poseJson["distance"].is_number())
-                            m_DefaultBookmark.pose.Distance = poseJson["distance"].get<float>();
-                        if (poseJson.contains("is2D") && poseJson["is2D"].is_boolean())
-                            m_DefaultBookmark.pose.Is2D = poseJson["is2D"].get<bool>();
-                    }
+                        Editor::ReadBookmarkCameraPose(defaultBmJson["pose"], m_DefaultBookmark.pose);
                 }
             }
             catch (...)
@@ -1003,26 +975,7 @@ void CameraBookmarksWidget::LoadBookmarks()
                 
                 // Load pose with validation
                 if (bookmarkJson.contains("pose") && bookmarkJson["pose"].is_object())
-                {
-                    const auto& poseJson = bookmarkJson["pose"];
-                    if (poseJson.contains("pos") && poseJson["pos"].is_array() && poseJson["pos"].size() == 3)
-                    {
-                        if (poseJson["pos"][0].is_number() && poseJson["pos"][1].is_number() && poseJson["pos"][2].is_number())
-                        {
-                            bm.pose.Pos[0] = poseJson["pos"][0].get<float>();
-                            bm.pose.Pos[1] = poseJson["pos"][1].get<float>();
-                            bm.pose.Pos[2] = poseJson["pos"][2].get<float>();
-                        }
-                    }
-                    if (poseJson.contains("yawDeg") && poseJson["yawDeg"].is_number())
-                        bm.pose.YawDeg = poseJson["yawDeg"].get<float>();
-                    if (poseJson.contains("pitchDeg") && poseJson["pitchDeg"].is_number())
-                        bm.pose.PitchDeg = poseJson["pitchDeg"].get<float>();
-                    if (poseJson.contains("distance") && poseJson["distance"].is_number())
-                        bm.pose.Distance = poseJson["distance"].get<float>();
-                    if (poseJson.contains("is2D") && poseJson["is2D"].is_boolean())
-                        bm.pose.Is2D = poseJson["is2D"].get<bool>();
-                }
+                    Editor::ReadBookmarkCameraPose(bookmarkJson["pose"], bm.pose);
 
                 // Load preview image if path exists
                 if (bookmarkJson.contains("previewPath") && bookmarkJson["previewPath"].is_string())

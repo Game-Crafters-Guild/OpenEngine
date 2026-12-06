@@ -3,7 +3,8 @@
 #include "Rendering/Materials/LegacyMaterialLanes.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 
-#include <cctype>
+#include "Types/StringUtils.h"
+
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -19,24 +20,26 @@ namespace
 
 constexpr std::string_view kTag = "@deformationEnvelope";
 constexpr std::string_view kScaledByKey = "scaledBy=";
+// The bytes a declaration's text drops at its ends: space, tab and CR. A \v or \f stays.
+constexpr std::string_view kDeclarationBlanks = " \t\r";
 constexpr std::string_view kNotWidened =
     "Culling bounds are not widened for materials using this modifier, so deformed geometry may be culled "
     "while still on screen.";
 
 // The text after the tag when `line` is a declaration: the tag is the first
 // token after `//`, and `@deformationEnvelopeX` is not the tag.
-bool FindDeclaration(const std::string& line, std::string& rest)
+bool FindDeclaration(std::string_view line, std::string& rest)
 {
     const size_t s = line.find_first_not_of(" \t\r");
-    if (s == std::string::npos || line.compare(s, 2, "//") != 0)
+    if (s == std::string_view::npos || line.compare(s, 2, "//") != 0)
         return false;
     size_t at = line.find_first_not_of(" \t", s + 2);
-    if (at == std::string::npos || line.compare(at, kTag.size(), kTag) != 0)
+    if (at == std::string_view::npos || line.compare(at, kTag.size(), kTag) != 0)
         return false;
     at += kTag.size();
     if (at < line.size() && line[at] != ' ' && line[at] != '\t' && line[at] != '\r')
         return false;
-    rest = line.substr(at);
+    rest = std::string(line.substr(at));
     return true;
 }
 
@@ -49,24 +52,6 @@ bool ParseMeters(const std::string& token, float& out)
         return false;
     out = value;
     return true;
-}
-
-bool IsIdentifier(std::string_view s)
-{
-    if (s.empty() || !(std::isalpha(static_cast<unsigned char>(s.front())) || s.front() == '_'))
-        return false;
-    for (char c : s)
-        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_'))
-            return false;
-    return true;
-}
-
-std::string Trim(const std::string& v)
-{
-    const size_t b = v.find_first_not_of(" \t\r");
-    if (b == std::string::npos)
-        return {};
-    return v.substr(b, v.find_last_not_of(" \t\r") - b + 1);
 }
 
 std::string GrammarRefusal(const std::string& file, const std::string& text)
@@ -88,7 +73,7 @@ bool ParseDeclarationText(const std::string& text, DeformationEnvelopeDeclaratio
     if (words.size() == 1)
         return true;
     const std::string_view clause = words[1];
-    if (clause.substr(0, kScaledByKey.size()) != kScaledByKey || !IsIdentifier(clause.substr(kScaledByKey.size())))
+    if (!clause.starts_with(kScaledByKey) || !IsAsciiIdentifier(clause.substr(kScaledByKey.size())))
         return false;
     out.ScaledBy = std::string(clause.substr(kScaledByKey.size()));
     return true;
@@ -100,10 +85,8 @@ DeformationEnvelopeDeclaration ParseDeformationEnvelope(const ShaderPropertySour
 {
     DeformationEnvelopeDeclaration declaration{};
     declaration.ModifierFile = modifier.File;
-    std::istringstream lines(modifier.Text);
-    std::string line;
     uint32_t lineNo = 0;
-    while (std::getline(lines, line))
+    for (const std::string_view line : Split(modifier.Text, '\n'))
     {
         ++lineNo;
         std::string rest;
@@ -120,7 +103,7 @@ DeformationEnvelopeDeclaration ParseDeformationEnvelope(const ShaderPropertySour
         }
         declaration.Declared = true;
         declaration.SourceLine = lineNo;
-        const std::string text = Trim(rest);
+        const std::string text(TrimAnyOfView(rest, kDeclarationBlanks));
         if (!ParseDeclarationText(text, declaration))
         {
             declaration.Refusal = GrammarRefusal(modifier.File, text);

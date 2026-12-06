@@ -6,6 +6,8 @@
 #include "Rendering/Materials/Shader/ShaderCapabilityDetector.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
+#include "Rendering/ShaderGraph/SgGraphCompiler.h"
+#include "Rendering/ShaderGraph/SgTagParser.h"
 
 #include <algorithm>
 #include <variant>
@@ -36,21 +38,42 @@ bool DeclaresHeightMap(const std::vector<std::pair<std::string, uint8_t>>& slots
     return std::any_of(slots.begin(), slots.end(),
                        [](const auto& slot) { return slot.first == kParallaxHeightMapSlot; });
 }
+
+// True when the authored surface is a shader graph that emits ModifyVertex. The read goes through the
+// shader source cache, as the compose does, so the key follows the same bytes as the program.
+bool SurfaceIsGraphVertexModifier(const std::string& surfaceShader, const std::filesystem::path& materialDir,
+                                  const MaterialBuildContext& context)
+{
+    if (surfaceShader.empty())
+        return false;
+    std::string source;
+    if (!ShaderComposer::ReadSourceFileText(ShaderComposer::ResolveSurfaceShaderPath(surfaceShader, materialDir, context),
+                                            source))
+        return false;
+    if (!ShaderGraph::IsShaderGraphSource(source))
+        return false;
+    return ShaderGraph::SgGraphCompiler::EmitsVertexModifier(
+        ShaderGraph::ParseGraphDocumentFromTags(ShaderGraph::ParseShaderGraphSource(source).TagBlock));
+}
 } // namespace
 
 void ApplyVertexModifierKeyword(ShaderVariantKey& key,
-                                const std::string& vertexModifierRef,
+                                const MaterialDocument& doc,
                                 const std::filesystem::path& materialDir,
                                 const MaterialBuildContext& context)
 {
     key.materialKeywords =
         key.materialKeywords & ~(MaterialKeyword::HasVertexMod | MaterialKeyword::HasVertexOutputMod);
 
-    if (vertexModifierRef.empty())
+    if (doc.vertexModifier.empty())
+    {
+        if (SurfaceIsGraphVertexModifier(doc.surfaceShader, materialDir, context))
+            key.materialKeywords |= MaterialKeyword::HasVertexMod;
         return;
+    }
 
     const std::filesystem::path modifierPath =
-        ShaderComposer::ResolveShaderReference(vertexModifierRef, materialDir, context);
+        ShaderComposer::ResolveShaderReference(doc.vertexModifier, materialDir, context);
     const ShaderCapability caps = ShaderCapabilityDetector::DetectFromFile(modifierPath.string());
 
     key.materialKeywords |= HasCapability(caps, ShaderCapability::VertexOutputModifier)
@@ -125,8 +148,16 @@ MaterialKeyword NarrowColorPassKeywords(MaterialKeyword materialKeywords, Materi
                                               MaterialKeyword::ParallaxDepthFromPrepass |
                                               MaterialKeyword::ParallaxPrepassDepthMultisample |
                                               MaterialKeyword::ParallaxDepthTolerance;
+    // A surface shaded along the view ray writes its depth or tests at it, and never reads the prepass's.
+    constexpr MaterialKeyword depthAlongRay =
+        MaterialKeyword::ParallaxDepthOffset | MaterialKeyword::ParallaxDepthTolerance;
     if (!HasKeyword(materialKeywords, MaterialKeyword::Parallax))
-        passKeywords = passKeywords & ~(MaterialKeyword::ParallaxStepsView | parallaxDepth);
+    {
+        const MaterialKeyword kept = HasKeyword(materialKeywords, MaterialKeyword::SurfaceShadesAlongRay)
+                                         ? depthAlongRay
+                                         : MaterialKeyword::None;
+        passKeywords = passKeywords & ~(MaterialKeyword::ParallaxStepsView | (parallaxDepth & ~kept));
+    }
     if (IsCompatShaderProfile())
         passKeywords = passKeywords & ~parallaxDepth;
     if (!HasKeyword(materialKeywords, MaterialKeyword::AlphaBlend) &&

@@ -14,15 +14,16 @@ layout(set = 0, binding = 1) uniform sampler2D uDepth;
 
 layout(set = 0, binding = 2, std140) uniform ViewParamsBlock
 {
-    // 176 B core prefix of the shared ViewParams list.
+    // The whole shared ViewParams list: the height fog reads the relative frame past the core prefix.
 #define GE_VP_MAT4(name) mat4 name;
 #define GE_VP_VEC4(name) vec4 name;
-#define GE_VIEWPARAMS_CORE_ONLY 1
 #include "Includes/view_params_fields.glsl"
-#undef GE_VIEWPARAMS_CORE_ONLY
 #undef GE_VP_VEC4
 #undef GE_VP_MAT4
 } ViewParams;
+// Positions in this pass are relative to the view's render origin, the frame of ge_cameraPosRel.
+#include "Includes/view_origin.glsl"
+#include "Includes/cloud_layer_lattice.glsl"
 
 // The height fog in front of what each pixel shows (height_fog_pixel.glsl). The scene already
 // carries it: every surface took it in its own shader and the sky pass drew the sky fill. The layer
@@ -137,19 +138,22 @@ bool IntersectHeightSlab(vec3 origin, vec3 dir, float bottom, float top, float l
     return endT > startT;
 }
 
-float CloudDensity(vec3 worldPos, vec3 drift)
+// relPos is relative to the render origin; the noise lattice is fixed to the world (GE_CloudLayerLattice).
+float CloudDensity(vec3 relPos, float bottom, vec3 drift)
 {
-    float bottom = pc.atmosFloorHeight;
     float depth = max(pc.atmosLayerDepth, 1.0);
-    float h = Saturate((worldPos.y - bottom) / depth);
+    float h = Saturate((relPos.y - bottom) / depth);
     float lower = smoothstep(0.0, 0.20, h);
     float upper = 1.0 - smoothstep(0.62, 1.0, h);
     float verticalShape = lower * upper;
 
+    vec3 origin = GE_ViewOriginOf(ViewParams.ge_renderOrigin);
     float bodyScale = max(1800.0 / max(pc.atmosBodyFrequency, 0.01), 40.0);
     float edgeScale = max(520.0 / max(pc.atmosEdgeFrequency, 0.01), 18.0);
-    vec3 bodyP = vec3(worldPos.x / bodyScale, h * 1.7, worldPos.z / bodyScale) + drift;
-    vec3 edgeP = vec3(worldPos.x / edgeScale, h * 5.0, worldPos.z / edgeScale) + drift * 1.73 + vec3(13.1, 19.7, 5.3);
+    vec2 bodyLattice = GE_CloudLayerLattice(relPos, origin, bodyScale);
+    vec2 edgeLattice = GE_CloudLayerLattice(relPos, origin, edgeScale);
+    vec3 bodyP = vec3(bodyLattice.x, h * 1.7, bodyLattice.y) + drift;
+    vec3 edgeP = vec3(edgeLattice.x, h * 5.0, edgeLattice.y) + drift * 1.73 + vec3(13.1, 19.7, 5.3);
 
     float body = Fbm(bodyP);
     float edge = Fbm(edgeP);
@@ -189,14 +193,14 @@ void main()
         ? max(max(ViewParams.ge_viewRanges.y, pc.atmosFloorHeight + pc.atmosLayerDepth) * 12.0, 1000.0)
         : length(pV.xyz);
     vec3 viewDirV = normalize(pV.xyz);
-    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_view)) * viewDirV);
-    vec3 originWS = ViewParams.ge_cameraPosWS.xyz;
+    vec3 viewDirWS = normalize(transpose(mat3(ViewParams.ge_viewRel)) * viewDirV);
+    vec3 eyeRel = ViewParams.ge_cameraPosRel.xyz;
 
-    float bottom = pc.atmosFloorHeight;
+    float bottom = pc.atmosFloorHeight - GE_ViewOriginOf(ViewParams.ge_renderOrigin).y;
     float top = bottom + max(pc.atmosLayerDepth, 1.0);
     float startT;
     float endT;
-    if (!IntersectHeightSlab(originWS, viewDirWS, bottom, top, worldLimit, startT, endT))
+    if (!IntersectHeightSlab(eyeRel, viewDirWS, bottom, top, worldLimit, startT, endT))
     {
         oColor = scene;
         return;
@@ -232,8 +236,8 @@ void main()
             break;
 
         float t = startT + (float(i) + jitter) * stepLength;
-        vec3 samplePos = originWS + viewDirWS * t;
-        float density = CloudDensity(samplePos, drift);
+        vec3 samplePos = eyeRel + viewDirWS * t;
+        float density = CloudDensity(samplePos, bottom, drift);
         if (density <= 1e-4)
             continue;
 

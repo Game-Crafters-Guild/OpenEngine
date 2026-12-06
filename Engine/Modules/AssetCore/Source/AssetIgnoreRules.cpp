@@ -1,27 +1,20 @@
 #include "AssetCore/AssetIgnoreRules.h"
 #include "AssetCore/PathNormalization.h"
+#include "FileSystem/SharedFileRead.h"
+#include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
-#include <cctype>
-#include <fstream>
-#include <iterator>
 
 namespace GameEngine
 {
 namespace
 {
 
-// Unicode case-fold + NFC normalize, used for both ignore-rule storage and
-// path-side matching so a non-ASCII rule (e.g. "Café/") matches a non-ASCII
-// folder (e.g. "café/") regardless of the case the user typed. Folds onto
-// the same canonical form as the asset registry's path keys (Phase 0a),
-// which is what made this consistency fix necessary in the first place.
-//
-// Strict-improvement vs. ToLowerAscii: identical output for ASCII (the
-// common case) but correct for non-ASCII filenames where ASCII tolower
-// would leave bytes untouched and produce mismatches between rule and path.
+// Unicode case fold and NFC, the same form as the registry's path keys, so a rule and a path
+// compare equal in any case.
 static std::string CaseFoldForMatch(std::string_view s)
 {
     return AssetPaths::CaseFoldUtf8(s);
@@ -118,24 +111,19 @@ static std::string TryGetCanonicalRelativeNoThrow(const std::filesystem::path& a
     const std::filesystem::path lexical = RelativePathUnderRoot(abs, assetRoot);
     if (!lexical.empty())
     {
-        return NormalizeCanonicalPath(lexical.generic_string());
+        return NormalizeCanonicalPath(PathToUtf8(lexical));
     }
 
     std::error_code ec;
-    std::filesystem::path rel = std::filesystem::relative(abs, assetRoot, ec);
+    std::filesystem::path relativePath = std::filesystem::relative(abs, assetRoot, ec);
     if (ec)
     {
         // Fallback to best-effort normalized string; this is primarily for logging/debugging
         // and should not crash.
-        return NormalizeCanonicalPath(abs.generic_string());
+        return NormalizeCanonicalPath(PathToUtf8(abs));
     }
 
-    return NormalizeCanonicalPath(rel.generic_string());
-}
-
-static bool StartsWith(std::string_view s, std::string_view prefix)
-{
-    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+    return NormalizeCanonicalPath(PathToUtf8(relativePath));
 }
 
 // One directory-segment test for every reader, so a name rule and a name-prefix rule mean the
@@ -150,7 +138,7 @@ static const std::string* FindIgnoredDirectorySegmentRule(const AssetIgnoreRules
 
     for (const std::string& namePrefix : rules.ignoredDirNamePrefixesLower)
     {
-        if (StartsWith(foldedSegment, namePrefix))
+        if (foldedSegment.starts_with(namePrefix))
             return &namePrefix;
     }
 
@@ -171,6 +159,52 @@ static const std::string* FindToolOutputMarker(const AssetIgnoreRules& rules, co
             return &marker;
     }
     return nullptr;
+}
+
+constexpr std::string_view kUtf8ByteOrderMark = "\xEF\xBB\xBF";
+constexpr std::string_view kUtf16LittleEndianMark = "\xFF\xFE";
+constexpr std::string_view kUtf16BigEndianMark = "\xFE\xFF";
+
+void WarnLineIsNoRule(const std::filesystem::path& ignoreFile, size_t lineNumber, std::string_view lineText)
+{
+    Logger::Log::Warning("AssetIgnoreRules: '{}' line {}: '{}' names no folder, file or extension; the line is skipped.",
+                         PathToUtf8(ignoreFile), lineNumber, lineText);
+}
+
+void WarnLineIsNotUtf8(const std::filesystem::path& ignoreFile, size_t lineNumber)
+{
+    Logger::Log::Warning("AssetIgnoreRules: '{}' line {}: the text is not UTF-8; the line is skipped. Save the file as UTF-8.",
+                         PathToUtf8(ignoreFile), lineNumber);
+}
+
+// The zero byte that Signature folds after each rule, so "ab" + "c" hashes apart from "a" + "bc".
+constexpr std::string_view kSignatureRuleEnd{"\0", 1};
+
+// Folds each rule of `rules` into `hash` in sorted order: the kind byte, the rule, the end byte.
+template <typename RuleSet>
+uint64_t FoldSortedRules(uint64_t hash, char kind, const RuleSet& rules)
+{
+    std::vector<std::string_view> sorted(rules.begin(), rules.end());
+    std::sort(sorted.begin(), sorted.end());
+    for (const std::string_view rule : sorted)
+    {
+        hash = Hashing::Fnv1a64(std::string_view(&kind, 1), hash);
+        hash = Hashing::Fnv1a64(rule, hash);
+        hash = Hashing::Fnv1a64(kSignatureRuleEnd, hash);
+    }
+    return hash;
+}
+
+// Folds the kind byte once, then each rule of `rules` in its own order with the end byte.
+uint64_t FoldOrderedRules(uint64_t hash, char kind, const std::vector<std::string>& rules)
+{
+    hash = Hashing::Fnv1a64(std::string_view(&kind, 1), hash);
+    for (const std::string& rule : rules)
+    {
+        hash = Hashing::Fnv1a64(rule, hash);
+        hash = Hashing::Fnv1a64(kSignatureRuleEnd, hash);
+    }
+    return hash;
 }
 
 } // namespace
@@ -274,50 +308,71 @@ AssetIgnoreRules AssetIgnoreRules::CreateDefault()
 
 AssetIgnoreRules AssetIgnoreRules::LoadForAssetRoot(const std::filesystem::path& assetRoot)
 {
-    AssetIgnoreRules r = CreateDefault();
+    // A broken ignore file must not stop a project from opening: it is reported and skipped.
+    AssetIgnoreRules rules;
+    const AssetIgnoreFileState state = LoadIgnoreFile(assetRoot, rules);
+    if (state == AssetIgnoreFileState::Unreadable || state == AssetIgnoreFileState::Utf16)
+        WarnIgnoreFileNotRead(assetRoot, state, "only the built-in ignore rules apply");
+    return rules;
+}
+
+void AssetIgnoreRules::WarnIgnoreFileNotRead(const std::filesystem::path& assetRoot, AssetIgnoreFileState state,
+                                             std::string_view whatApplies)
+{
+    const std::string ignoreFile = PathToUtf8(assetRoot / ".assetignore");
+    if (state == AssetIgnoreFileState::Utf16)
+    {
+        Logger::Log::Warning("AssetIgnoreRules: '{}' is UTF-16 text; {}. Save the file as UTF-8.", ignoreFile,
+                             whatApplies);
+        return;
+    }
+    Logger::Log::Warning("AssetIgnoreRules: cannot read '{}'; {}. Check that the file is a readable UTF-8 text file "
+                         "and that no other program holds it open.",
+                         ignoreFile, whatApplies);
+}
+
+AssetIgnoreFileState AssetIgnoreRules::LoadIgnoreFile(const std::filesystem::path& assetRoot, AssetIgnoreRules& r)
+{
+    r = CreateDefault();
 
     const std::filesystem::path ignoreFile = assetRoot / ".assetignore";
     std::error_code ec;
-    if (!std::filesystem::exists(ignoreFile, ec))
+    const bool present = std::filesystem::exists(ignoreFile, ec);
+    if (!present && !ec)
+        return AssetIgnoreFileState::Missing;
+
+    String text;
+    if (ec || !ReadFileTextShared(ignoreFile, text))
+        return AssetIgnoreFileState::Unreadable;
+
+    std::string_view body = text;
+    if (body.starts_with(kUtf16LittleEndianMark) || body.starts_with(kUtf16BigEndianMark))
+        return AssetIgnoreFileState::Utf16;
+    if (body.starts_with(kUtf8ByteOrderMark))
+        body.remove_prefix(kUtf8ByteOrderMark.size());
+
+    size_t lineNumber = 0;
+    for (const std::string_view field : Split(body, '\n'))
     {
-        return r;
-    }
-
-    std::ifstream in(ignoreFile);
-    if (!in.is_open())
-    {
-        return r;
-    }
-
-    std::string line;
-    while (std::getline(in, line))
-    {
-        // Strip CR
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-
-        // Trim leading whitespace
-        size_t start = 0;
-        while (start < line.size() && (line[start] == ' ' || line[start] == '\t'))
-            ++start;
-        if (start >= line.size())
+        ++lineNumber;
+        // The trim also removes the CR of a CRLF line end.
+        const std::string_view lineText = TrimWhitespaceView(field);
+        if (lineText.empty() || lineText.front() == '#')
             continue;
-        if (line[start] == '#')
+        // A path never holds a NUL byte. It marks UTF-16 text with no byte order mark.
+        if (!IsValidUtf8(lineText) || lineText.find('\0') != std::string_view::npos)
+        {
+            WarnLineIsNotUtf8(ignoreFile, lineNumber);
             continue;
-
-        // Trim trailing whitespace
-        size_t end = line.size();
-        while (end > start && (line[end - 1] == ' ' || line[end - 1] == '\t'))
-            --end;
-        if (end <= start)
-            continue;
-
-        std::string rule = line.substr(start, end - start);
+        }
 
         // Normalize slashes and leading '/' but preserve trailing '/' markers.
-        rule = NormalizeIgnoreRule(rule);
+        std::string rule = NormalizeIgnoreRule(lineText);
         if (rule.empty())
+        {
+            WarnLineIsNoRule(ignoreFile, lineNumber, lineText);
             continue;
+        }
 
         // Prefix ignore: "prefix/**"
         if (rule.size() >= 3 && rule.ends_with("/**"))
@@ -331,6 +386,10 @@ AssetIgnoreRules AssetIgnoreRules::LoadForAssetRoot(const std::filesystem::path&
                     prefix.push_back('/');
                 r.ignoredPrefixesLower.push_back(std::move(prefix));
             }
+            else
+            {
+                WarnLineIsNoRule(ignoreFile, lineNumber, lineText);
+            }
             continue;
         }
 
@@ -340,7 +399,10 @@ AssetIgnoreRules AssetIgnoreRules::LoadForAssetRoot(const std::filesystem::path&
             rule.pop_back();
             rule = NormalizeCanonicalPath(rule);
             if (rule.empty())
+            {
+                WarnLineIsNoRule(ignoreFile, lineNumber, lineText);
                 continue;
+            }
 
             if (rule.find('/') == std::string::npos)
             {
@@ -382,7 +444,7 @@ AssetIgnoreRules AssetIgnoreRules::LoadForAssetRoot(const std::filesystem::path&
         std::unique(r.ignoredPrefixesLower.begin(), r.ignoredPrefixesLower.end()),
         r.ignoredPrefixesLower.end());
 
-    return r;
+    return AssetIgnoreFileState::Loaded;
 }
 
 void AssetIgnoreRules::IgnorePackageTestsFolder(const std::filesystem::path& sourceRoot,
@@ -395,7 +457,7 @@ void AssetIgnoreRules::IgnorePackageTestsFolder(const std::filesystem::path& sou
     if (relative.empty() || *relative.begin() == "..")
         return;
 
-    std::string prefix = CaseFoldForMatch(NormalizeCanonicalPath(relative.generic_string()));
+    std::string prefix = CaseFoldForMatch(NormalizeCanonicalPath(PathToUtf8(relative)));
     prefix.push_back('/');
     ignoredPrefixesLower.push_back(std::move(prefix));
     std::sort(ignoredPrefixesLower.begin(), ignoredPrefixesLower.end());
@@ -412,8 +474,8 @@ bool AssetIgnoreRules::ShouldIgnoreCanonicalRelativePath(std::string_view canoni
     if (norm.empty())
         return true;
 
-    const std::filesystem::path p(norm);
-    const std::string filename = CaseFoldForMatch(p.filename().string());
+    const std::filesystem::path p = PathFromUtf8(norm);
+    const std::string filename = CaseFoldForMatch(PathToUtf8(p.filename()));
 
     if (!filename.empty() && filename[0] == '.')
         return true;
@@ -421,7 +483,7 @@ bool AssetIgnoreRules::ShouldIgnoreCanonicalRelativePath(std::string_view canoni
     if (ignoredFileNamesLower.find(filename) != ignoredFileNamesLower.end())
         return true;
 
-    const std::string ext = CaseFoldForMatch(p.extension().string());
+    const std::string ext = CaseFoldForMatch(PathToUtf8(p.extension()));
     if (!ext.empty())
     {
         if (ignoredExtensionsLower.find(ext) != ignoredExtensionsLower.end())
@@ -431,7 +493,7 @@ bool AssetIgnoreRules::ShouldIgnoreCanonicalRelativePath(std::string_view canoni
     // Directory segment ignore
     for (const auto& seg : p.parent_path())
     {
-        const std::string s = CaseFoldForMatch(seg.string());
+        const std::string s = CaseFoldForMatch(PathToUtf8(seg));
         if (!s.empty() && FindIgnoredDirectorySegmentRule(*this, s))
             return true;
     }
@@ -439,7 +501,7 @@ bool AssetIgnoreRules::ShouldIgnoreCanonicalRelativePath(std::string_view canoni
     // Prefix ignore
     for (const auto& pref : ignoredPrefixesLower)
     {
-        if (!pref.empty() && StartsWith(norm, pref))
+        if (!pref.empty() && norm.starts_with(pref))
             return true;
     }
 
@@ -450,7 +512,7 @@ bool AssetIgnoreRules::ShouldIgnoreDirectory(const std::filesystem::path& direct
                                             const std::filesystem::path& assetRoot) const
 {
     // Quick check by directory name.
-    const std::string nameLower = CaseFoldForMatch(directoryPath.filename().string());
+    const std::string nameLower = CaseFoldForMatch(PathToUtf8(directoryPath.filename()));
     if (!nameLower.empty() && nameLower[0] == '.')
         return true;
     if (!nameLower.empty() && FindIgnoredDirectorySegmentRule(*this, nameLower))
@@ -470,7 +532,7 @@ bool AssetIgnoreRules::ShouldIgnoreDirectory(const std::filesystem::path& direct
 
         for (const auto& pref : ignoredPrefixesLower)
         {
-            if (!pref.empty() && StartsWith(relWithSlash, pref))
+            if (!pref.empty() && relWithSlash.starts_with(pref))
                 return true;
         }
     }
@@ -509,7 +571,7 @@ std::optional<AssetIgnoreRules::IgnoredFolder> AssetIgnoreRules::FindIgnoredFold
         const std::string foldedFolder = CaseFoldForMatch(folder) + '/';
         for (const std::string& prefix : ignoredPrefixesLower)
         {
-            if (StartsWith(foldedFolder, prefix))
+            if (foldedFolder.starts_with(prefix))
                 return IgnoredFolder{folderOnDisk, "the asset ignore rules skip '" + folder + "' under the asset root"};
         }
         if (const std::string* marker = FindToolOutputMarker(*this, foldedName, folderOnDisk))
@@ -524,66 +586,23 @@ uint64_t AssetIgnoreRules::Signature() const
     // of every rule. Type prefix prevents a rule that happens to match
     // across categories (e.g. an extension "*.txt" colliding with a prefix
     // "*.txt/") from producing identical signatures.
-    constexpr uint64_t kFnvOffset = 0xcbf29ce484222325ull;
-    constexpr uint64_t kFnvPrime  = 0x00000100000001b3ull;
-
-    auto fold = [](uint64_t h, std::string_view s) noexcept
-    {
-        for (unsigned char c : s)
-        {
-            h ^= static_cast<uint64_t>(c);
-            h *= kFnvPrime;
-        }
-        return h;
-    };
-
-    auto sortedFold = [&](uint64_t h, char prefix, const auto& set) noexcept
-    {
-        std::vector<std::string_view> sorted;
-        sorted.reserve(static_cast<size_t>(std::distance(set.begin(), set.end())));
-        for (const auto& s : set)
-            sorted.emplace_back(s);
-        std::sort(sorted.begin(), sorted.end());
-        for (auto sv : sorted)
-        {
-            h ^= static_cast<uint64_t>(static_cast<unsigned char>(prefix));
-            h *= kFnvPrime;
-            h = fold(h, sv);
-            // 0-byte sentinel between entries so "ab"+"c" doesn't hash like "a"+"bc".
-            h *= kFnvPrime;
-        }
-        return h;
-    };
-
-    uint64_t h = kFnvOffset;
-    h = sortedFold(h, 'D', ignoredDirNamesLower);
-    h = sortedFold(h, 'F', ignoredFileNamesLower);
-    h = sortedFold(h, 'E', ignoredExtensionsLower);
-    h = sortedFold(h, 'T', toolOutputDirNamesLower);
-    h = sortedFold(h, 'M', toolOutputMarkerFileNames);
+    uint64_t hash = Hashing::kFnv1a64OffsetBasis;
+    hash = FoldSortedRules(hash, 'D', ignoredDirNamesLower);
+    hash = FoldSortedRules(hash, 'F', ignoredFileNamesLower);
+    hash = FoldSortedRules(hash, 'E', ignoredExtensionsLower);
+    hash = FoldSortedRules(hash, 'T', toolOutputDirNamesLower);
+    hash = FoldSortedRules(hash, 'M', toolOutputMarkerFileNames);
 
     // ignoredPrefixesLower is already a vector; preserve its existing order
     // so the signature is stable across sessions that read the same .assetignore
     // (rule order matters for prefix shadowing).
-    h ^= static_cast<uint64_t>('P');
-    h *= kFnvPrime;
-    for (const auto& p : ignoredPrefixesLower)
-    {
-        h = fold(h, p);
-        h *= kFnvPrime;
-    }
+    hash = FoldOrderedRules(hash, 'P', ignoredPrefixesLower);
 
     // Directory-name prefixes, same treatment: a vector whose order is its own.
-    h ^= static_cast<uint64_t>('N');
-    h *= kFnvPrime;
-    for (const auto& p : ignoredDirNamePrefixesLower)
-    {
-        h = fold(h, p);
-        h *= kFnvPrime;
-    }
+    hash = FoldOrderedRules(hash, 'N', ignoredDirNamePrefixesLower);
 
     // Reserve 0 as "no signature recorded".
-    return h == 0 ? 1 : h;
+    return hash == 0 ? 1 : hash;
 }
 
 } // namespace GameEngine

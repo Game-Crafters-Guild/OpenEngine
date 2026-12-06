@@ -3,9 +3,10 @@
 #include "EnumScanner.h"
 #include "MarkerScanner.h"
 
-#include <map>
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,8 @@ struct ReflectedStruct
     std::vector<ReflectedField> Fields;
     std::string Header;
     bool NoAdd = false;
+    // A field of another component struct holds this struct: it lives only inside that owner.
+    bool Element = false;
     bool DoNotSerialize = false;
     bool EditorOnly = false;
     bool EngineInternal = false;
@@ -51,6 +54,9 @@ struct ReflectedStruct
     std::string Writer;
     std::size_t Source = 0;
     int Line = -1;
+
+    // True when an entity can add the struct on its own: it has no @ge-no-add and is no element.
+    bool IsAddable() const { return !NoAdd && !Element; }
 };
 
 // One scanned header: its path as the scanner's errors print it, its include path
@@ -79,8 +85,9 @@ struct ReflectedSystem
 // back to integer serialization rather than risk a wrong name table.
 struct EnumTable
 {
-    std::map<std::string, EnumDecl> ByName;
-    std::set<std::string> Ambiguous;
+    // Match returns pointers into this map. An insert moves the entries and makes those pointers invalid.
+    FlatMap<std::string, EnumDecl> ByName;
+    FlatSet<std::string> Ambiguous;
 
     // Resolve a field's C++ type string to a scanned enum declaration, or nullptr if it is not
     // a known (non-ambiguous) enum. Strips qualifiers and namespace: the last

@@ -3,6 +3,7 @@
 #include "SolidTga.h"
 #include "UIRgTestHarness.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Assets/TextureAsset.h"
 #include "Assets/TextureCook.h"
 #include "Engine/Rendering/TextureMipUpload.h"
@@ -47,8 +48,9 @@ UiUpload UploadThroughUi(Rendering::IDevice* device, const std::filesystem::path
                          const std::filesystem::path& file)
 {
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    EXPECT_TRUE(assets.Initialize(assetRoot, &pool));
+    EXPECT_TRUE(assets.Initialize(assetRoot, &readQueue));
     EXPECT_TRUE(assets.GetRegistry().RegisterAsset(file));
     const GUID guid = assets.GetRegistry().GetAssetGUID(file);
     EXPECT_FALSE(guid.IsNull());

@@ -1,10 +1,11 @@
 #include "CSharpBindingEmitter.h"
 
 #include "ApiJsonEmitter.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
+#include "Types/StringUtils.h"
 
 #include <cstdio>
-#include <map>
-#include <set>
 #include <vector>
 
 namespace GameEngine::ComponentScanner::CSharpBindingEmitter
@@ -21,23 +22,6 @@ std::string HexHash(std::uint64_t hash)
     return text;
 }
 
-std::string XmlEscaped(std::string_view text)
-{
-    std::string escaped;
-    for (const char c : text)
-    {
-        if (c == '&')
-            escaped += "&amp;";
-        else if (c == '<')
-            escaped += "&lt;";
-        else if (c == '>')
-            escaped += "&gt;";
-        else
-            escaped += c;
-    }
-    return escaped;
-}
-
 } // namespace
 
 void EmitSummary(std::string& out, std::string_view doc, std::string_view indent)
@@ -50,7 +34,7 @@ void EmitSummary(std::string& out, std::string_view doc, std::string_view indent
         if (end == std::string_view::npos)
             end = doc.size();
         const std::string_view line = doc.substr(start, end - start);
-        out += std::string(indent) + "///" + (line.empty() ? "" : " " + XmlEscaped(line)) + "\n";
+        out += std::string(indent) + "///" + (line.empty() ? "" : " " + EscapeXml(line, XmlEscapeMode::Text)) + "\n";
         start = end + 1;
     }
     out += std::string(indent) + "/// </summary>\n";
@@ -117,7 +101,7 @@ std::string PointerType(const ApiFunction& function, const Index& index)
     return text + "int>";
 }
 
-constexpr std::string_view kSubscribePointer = "delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int>";
+constexpr std::string_view kSubscribePointer = "delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>";
 constexpr std::string_view kUnsubscribePointer = "delegate* unmanaged[Cdecl]<ulong, int>";
 
 // The parameters a C# method declares: every parameter of the function, less the first one of an
@@ -154,12 +138,12 @@ std::string Signature(const ApiFunction& function, const Index& index, bool memb
 
 // The C# expression that names a parameter's value in a body: its name, or what replaces it (the
 // view's entity).
-using Names = std::map<std::string, std::string>;
+using Names = FlatMap<std::string, std::string>;
 
 std::string NameOf(const ApiParam& param, const Names& names)
 {
-    const auto it = names.find(param.Name);
-    return it != names.end() ? it->second : CSharpParameter(param.Name);
+    const std::string* replacement = names.Find(param.Name);
+    return replacement != nullptr ? *replacement : CSharpParameter(param.Name);
 }
 
 // The pointer a span of results passes for the call ("hitsPointer").
@@ -186,7 +170,7 @@ std::string ArgumentFor(const ApiParam& param, const Names& names)
     {
     case ApiKind::Bool: return name + " ? (byte)1 : (byte)0";
     case ApiKind::StringId: return name + ".Value";
-    case ApiKind::Entity: return name + ".Id";
+    case ApiKind::Entity: return name + ".Bits";
     case ApiKind::RenderLayerMask: return name + ".Bits";
     default: break;
     }
@@ -195,14 +179,14 @@ std::string ArgumentFor(const ApiParam& param, const Names& names)
     return name;
 }
 
-// The C# value of a slot of `type` named `slot` ("result != 0", "new Entity(result)").
+// The C# value of a slot of `type` named `slot` ("result != 0", "Entity.FromBits(result)").
 std::string FromSlot(const ApiType& type, const std::string& slot)
 {
     switch (type.Kind)
     {
     case ApiKind::Bool: return slot + " != 0";
     case ApiKind::StringId: return "new StringId(" + slot + ")";
-    case ApiKind::Entity: return "new Entity(" + slot + ")";
+    case ApiKind::Entity: return "Entity.FromBits(" + slot + ")";
     case ApiKind::RenderLayerMask: return "new RenderLayerMask(" + slot + ")";
     default: return slot;
     }
@@ -259,7 +243,7 @@ void EmitTextBody(std::string& out, const ApiModule& module, const ApiFunction& 
     for (const ApiParam& param : function.Params)
     {
         if (param.Out && !IsSpanOut(param))
-            out += inner + CSharpSlotType(param.Type, index) + " " + Local(param) + " = " + CSharpSlotDefault(param.Type) + ";\n";
+            out += inner + CSharpSlotType(param.Type, index) + " " + Local(param) + " = default;\n";
         const std::string argument = param.Type.Kind == ApiKind::String
                                          ? TextPointer(param.Name) + ", " + TextLocal(param.Name) + ".Bytes.Length"
                                          : ArgumentFor(param, names);
@@ -273,7 +257,7 @@ void EmitTextBody(std::string& out, const ApiModule& module, const ApiFunction& 
     }
     else if (function.Returns.Kind != ApiKind::Void)
     {
-        out += inner + CSharpSlotType(function.Returns, index) + " result = " + CSharpSlotDefault(function.Returns) + ";\n";
+        out += inner + CSharpSlotType(function.Returns, index) + " result = default;\n";
         arguments += std::string(arguments.empty() ? "" : ", ") + "&result";
     }
     out += inner + "int code;\n";
@@ -318,13 +302,13 @@ void EmitBody(std::string& out, const ApiModule& module, const ApiFunction& func
             out += pad + CSharpPublicType(param.Type, index) + " " + Local(param) + " = " + NameOf(param, names) + " ?? new " +
                    CSharpPublicType(param.Type, index) + "();\n";
         else if (param.Out && !IsSpanOut(param))
-            out += pad + CSharpSlotType(param.Type, index) + " " + Local(param) + " = " + CSharpSlotDefault(param.Type) + ";\n";
+            out += pad + CSharpSlotType(param.Type, index) + " " + Local(param) + " = default;\n";
         arguments += (arguments.empty() ? "" : ", ") + ArgumentFor(param, names);
     }
     const bool hasResult = function.Returns.Kind != ApiKind::Void;
     if (hasResult)
     {
-        out += pad + CSharpSlotType(function.Returns, index) + " result = " + CSharpSlotDefault(function.Returns) + ";\n";
+        out += pad + CSharpSlotType(function.Returns, index) + " result = default;\n";
         arguments += std::string(arguments.empty() ? "" : ", ") + "&result";
     }
     std::string pins;
@@ -353,7 +337,7 @@ void EmitMethod(std::string& out, const ApiModule& module, const ApiFunction& fu
            CSharpMethod(function) + "(" + Signature(function, index, member) + ")\n" + std::string(indent) + "{\n";
     Names names;
     if (member)
-        names[function.Params.front().Name] = "m_Entity";
+        names.InsertOrAssign(function.Params.front().Name, "m_Entity");
     EmitBody(out, module, function, index, std::string(indent) + "    ", names);
     out += std::string(indent) + "}\n";
 }
@@ -375,15 +359,15 @@ void EmitEventPlumbing(std::string& out, const ApiModule& module, const ApiEvent
     const std::string label = FunctionLabel(module, event.Name);
     const std::string subscribe = SubscribeName(event);
     const std::string unsubscribe = UnsubscribeName(event);
-    const std::string payload = index.Records.at(event.PayloadId)->Name;
+    const std::string payload = Indexed(index.Records, event.PayloadId).Name;
 
     out += "\n        private static void " + subscribe + "(Entity scope, " + handler + "? handler)\n        {\n";
     out += "            if (handler == null)\n                return;\n";
-    out += "            nint token = ScriptSubscriptionRegistry.Add(\"" + label + "\", scope.Id, handler);\n";
+    out += "            nint token = ScriptSubscriptionRegistry.Add(\"" + label + "\", scope, handler);\n";
     out += "            ScriptCallbackData callback = new ScriptCallbackData((void*)(delegate* unmanaged[Cdecl]<" + payload +
            "*, void*, void>)&" + CSharpTrampoline(event) + ", token);\n";
     out += "            ulong subscription = 0;\n";
-    out += "            int code = " + CSharpPointerField(subscribe) + "(scope.Id, &callback, &subscription);\n";
+    out += "            int code = " + CSharpPointerField(subscribe) + "(scope.Bits, &callback, &subscription);\n";
     out += "            if (code != 0)\n            {\n                ScriptSubscriptionRegistry.Discard(token);\n";
     out += "                if (code != BindingErrors.NotInitialized)\n                    BindingErrors.Throw(code, \"" +
            FunctionLabel(module, subscribe) + "\");\n                return;\n            }\n";
@@ -391,7 +375,7 @@ void EmitEventPlumbing(std::string& out, const ApiModule& module, const ApiEvent
 
     out += "\n        private static void " + unsubscribe + "(Entity scope, " + handler + "? handler)\n        {\n";
     out += "            if (handler == null || !ScriptSubscriptionRegistry.TryFind(\"" + label +
-           "\", scope.Id, handler, out nint token, out ulong subscription))\n                return;\n";
+           "\", scope, handler, out nint token, out ulong subscription))\n                return;\n";
     out += "            int code = " + CSharpPointerField(unsubscribe) + "(subscription);\n";
     out += "            if (code == BindingErrors.NotInitialized)\n                ScriptSubscriptionRegistry.Discard(token);\n";
     out += "            else if (code != 0)\n                BindingErrors.Throw(code, \"" + FunctionLabel(module, unsubscribe) + "\");\n        }\n";
@@ -453,12 +437,12 @@ std::string Emit(const ApiModule& module, const Index& index)
         EmitEnum(out, e, index);
     for (const ApiRecord& record : module.Records)
         EmitRecord(out, record, index);
-    std::set<std::string> handlers;
+    FlatSet<std::string> handlers;
     for (const ApiEvent& event : module.Events)
     {
-        if (!handlers.insert(event.PayloadId).second)
+        if (!handlers.Insert(event.PayloadId))
             continue;
-        const std::string payload = index.Records.at(event.PayloadId)->Name;
+        const std::string payload = Indexed(index.Records, event.PayloadId).Name;
         out += "    /// <summary>\n    /// Handles an event that carries a " + payload + ".\n    /// </summary>\n";
         out += "    public delegate void " + CSharpHandlerType(event.PayloadId, index) + "(in " + payload + " e);\n\n";
     }
@@ -495,17 +479,23 @@ std::string Emit(const ApiModule& module, const Index& index)
         EmitEventPlumbing(out, module, event, index);
     if (hasView)
         EmitView(out, module, members, index);
-    out += "    }\n}\n";
+    out += "    }\n";
 
     if (hasView)
     {
         const std::string view = "global::" + std::string(CSharpNamespace()) + "." + CSharpModuleClass(module) + "." +
                                  std::string(CSharpViewType());
-        out += "\nnamespace GameEngine\n{\n    public readonly partial struct Entity\n    {\n";
-        out += "        /// <summary>\n        /// The " + module.Name + " script API of this entity.\n        /// </summary>\n";
-        out += "        public " + view + " " + CSharpViewProperty(module) + " => new " + view + "(this);\n";
-        out += "    }\n}\n";
+        // Entity is declared in GameEngine.ECS.ABI, so the view is an extension property, not a member. It is in the
+        // module's namespace: a script that imports GameEngine.Scripting reads it and needs no other using line.
+        out += "\n    /// <summary>\n    /// The " + module.Name + " script API of an entity: `entity." + CSharpViewProperty(module) +
+               "`.\n    /// </summary>\n";
+        out += "    public static class " + CSharpViewExtensionClass(module) + "\n    {\n";
+        out += "        extension(Entity entity)\n        {\n";
+        out += "            /// <summary>\n            /// The " + module.Name + " script API of this entity.\n            /// </summary>\n";
+        out += "            public " + view + " " + CSharpViewProperty(module) + " => new " + view + "(entity);\n";
+        out += "        }\n    }\n";
     }
+    out += "}\n";
     return out;
 }
 

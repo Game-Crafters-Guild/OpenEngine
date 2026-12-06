@@ -7,7 +7,7 @@
 # Redirect delete: {"redirect_from":"...","redirect_to":""}
 #
 {"format":"assetdb","version":2}
-{"guid":"02ef7af6-d66b-4c02-9ccc-147177d76129","path":"textures/eztree/leaves/oak_color.png","type":"Texture","kv":{"assets.texture.usage":"color"}}
+{"guid":"02ef7af6-d66b-4c02-9ccc-147177d76129","path":"textures/eztree/leaves/oak_color.png","type":"Texture","kv":{"assets.texture.alphaCoverage":"1","assets.texture.alphaCutoff":"0.5","assets.texture.usage":"color"}}
 {"guid":"0481cc3a-3da5-4099-8bcf-1a54366bc797","path":"editor/ui/eztreeeditorchrome.css","type":"UIStyle"}
 {"guid":"04ad1aaa-9d88-4a91-b961-5c02e866569a","path":"textures/eztree/leaves/aspen_normal.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"normal"}}
 {"guid":"0a934af9-c7a1-42aa-af14-9d8277937a42","path":"textures/eztree/leaves/ash_roughness.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"packed"}}
@@ -25,7 +25,7 @@
 {"guid":"4388a169-6c14-48f6-b556-4c566289af2d","path":"textures/eztree/bark/oak_color_1k.jpg","type":"Texture","kv":{"assets.texture.usage":"color"}}
 {"guid":"4d4f216f-6bb7-4140-89f5-b5a6ea590393","path":"textures/eztree/bark/willow_roughness_1k.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"packed"}}
 {"guid":"4ed5d46e-bee5-4588-b0fa-328f7c68c338","path":"editor/ui/panels/eztreestatspanel.css","type":"UIStyle"}
-{"guid":"500c15b7-99f5-4bde-b814-aaa928fbee54","path":"textures/eztree/leaves/aspen_color.png","type":"Texture","kv":{"assets.texture.usage":"color"}}
+{"guid":"500c15b7-99f5-4bde-b814-aaa928fbee54","path":"textures/eztree/leaves/aspen_color.png","type":"Texture","kv":{"assets.texture.alphaCoverage":"1","assets.texture.alphaCutoff":"0.5","assets.texture.usage":"color"}}
 {"guid":"5517d4cb-739f-4822-bfe9-8b21372833f1","path":"textures/eztree/bark/pine_ao_1k.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"mask"}}
 {"guid":"6650df9f-d156-487f-8625-6e5cc63ea674","path":"textures/eztree/leaves/oak_normal.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"normal"}}
 {"guid":"6e56091e-d7be-4732-96ca-f5bcb5f50a23","path":"textures/eztree/leaves/ash_ao.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"mask"}}
@@ -43,8 +43,8 @@
 {"guid":"d273c55b-47ea-41bc-a22d-eb2d952f381d","path":"materials/eztree/eztree_bark.material","type":"Material"}
 {"guid":"d4e0544a-4f50-41aa-b0d2-3c76b2fda95b","path":"textures/eztree/bark/pine_normal_1k.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"normal"}}
 {"guid":"d963d4a5-02cd-41c9-a27c-6da00654489e","path":"textures/eztree/bark/pine_roughness_1k.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"packed"}}
-{"guid":"e11a2b9a-25f0-4ee5-bf0a-83206ac41a8d","path":"textures/eztree/leaves/pine_color.png","type":"Texture","kv":{"assets.texture.usage":"color"}}
+{"guid":"e11a2b9a-25f0-4ee5-bf0a-83206ac41a8d","path":"textures/eztree/leaves/pine_color.png","type":"Texture","kv":{"assets.texture.alphaCoverage":"1","assets.texture.alphaCutoff":"0.5","assets.texture.usage":"color"}}
 {"guid":"e85f917a-191d-4a15-a8af-fd255ad9268b","path":"textures/eztree/leaves/pine_ao.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"mask"}}
-{"guid":"ef8cc38b-2140-44dc-a922-5a881ca44277","path":"textures/eztree/leaves/ash_color.png","type":"Texture","kv":{"assets.texture.usage":"color"}}
+{"guid":"ef8cc38b-2140-44dc-a922-5a881ca44277","path":"textures/eztree/leaves/ash_color.png","type":"Texture","kv":{"assets.texture.alphaCoverage":"1","assets.texture.alphaCutoff":"0.5","assets.texture.usage":"color"}}
 {"guid":"f6ec2746-2efd-49e6-bcff-6f6f6d1ef0c5","path":"textures/eztree/bark/willow_color_1k.jpg","type":"Texture","kv":{"assets.texture.usage":"color"}}
 {"guid":"f852a302-3ded-429b-90e2-0a6159518850","path":"textures/eztree/bark/willow_normal_1k.jpg","type":"Texture","kv":{"assets.texture.colorSpace":"linear","assets.texture.usage":"normal"}}

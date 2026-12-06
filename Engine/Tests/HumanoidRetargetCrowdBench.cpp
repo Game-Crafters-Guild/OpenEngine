@@ -26,6 +26,7 @@
 #include "Animation/Nodes/RetargetNode.h"
 #include "Animation/PoseStack.h"
 #include "Animation/RetargetMap.h"
+#include "Animation/Skeleton/ClipChannelBones.h"
 #include "Animation/Skeleton/SkeletonData.h"
 
 #include "Components/Animation/HumanoidRetargeterComponent.h"
@@ -176,7 +177,7 @@ uint32 CreateBenchSkeleton()
             skel->BindPose[b * 16 + i * 4 + i] = 1.0f;
             skel->InverseBind[b * 16 + i * 4 + i] = 1.0f;
         }
-        skel->BoneNameLookup[HashStringId(layout.Names[b])] = b;
+        skel->BoneNameLookup.insert_or_assign(HashStringId(layout.Names[b]), b);
     }
     skel->SkinJointCount = layout.kBoneCount;
     skel->JointNodes.resize(layout.kBoneCount);
@@ -316,8 +317,8 @@ void BuildCrowd(uint32 charCount, CrowdSetup& s)
 {
     PopulateBenchRig(s.SrcRig);
     PopulateBenchRig(s.TgtRig);
-    s.Map.SetSourceRigRef(s.SrcRig.GetGUID());
-    s.Map.SetTargetRigRef(s.TgtRig.GetGUID());
+    s.Map.SetSourceModelRef(::GameEngine::GUID::Generate());
+    s.Map.SetTargetModelRef(::GameEngine::GUID::Generate());
     AutoCreateRetargetMap(s.SrcRig, s.TgtRig, s.Map);
 
     s.SrcSkelId = CreateBenchSkeleton();
@@ -419,6 +420,9 @@ CrowdMeasurement RunCrowdWorkload(uint32 charCount,
 
     CrowdSetup s;
     BuildCrowd(charCount, s);
+    // Bound once outside the timed loop, as the system's table binds a pair once.
+    const ClipChannelBones sourceChannelBones = BindClipChannels(*GERender::SkeletonStore::Instance().Get(s.SrcSkelId),
+                                                                 *GERender::ClipStore::Instance().Get(s.ClipIndex));
 
     // Warmup. Burns the first-frame setup costs (CPU node Build, AutoCreateRetargetMap
     // dispatch, runtime pose resize).
@@ -433,7 +437,8 @@ CrowdMeasurement RunCrowdWorkload(uint32 charCount,
             GERender::TestHooks::RunCPUEvaluateAtLODForTest(
                 s.Map, s.SrcRig, s.TgtRig, s.ClipIndex,
                 s.SrcSkelId, s.TgtSkelIds[i], s.TgtRuntimeIds[i], t,
-                useLODOverride ? lodOverride : ::GameEngine::Components::HumanoidRetargetLOD::Full);
+                useLODOverride ? lodOverride : ::GameEngine::Components::HumanoidRetargetLOD::Full,
+                sourceChannelBones.Bones);
         }
     }
 
@@ -451,7 +456,8 @@ CrowdMeasurement RunCrowdWorkload(uint32 charCount,
             GERender::TestHooks::RunCPUEvaluateAtLODForTest(
                 s.Map, s.SrcRig, s.TgtRig, s.ClipIndex,
                 s.SrcSkelId, s.TgtSkelIds[i], s.TgtRuntimeIds[i], t,
-                useLODOverride ? lodOverride : ::GameEngine::Components::HumanoidRetargetLOD::Full);
+                useLODOverride ? lodOverride : ::GameEngine::Components::HumanoidRetargetLOD::Full,
+                sourceChannelBones.Bones);
         }
         const auto frameEnd = std::chrono::steady_clock::now();
         frameMs.push_back(std::chrono::duration<double, std::milli>(frameEnd - frameStart).count());

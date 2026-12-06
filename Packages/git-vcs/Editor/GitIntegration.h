@@ -14,7 +14,7 @@
 #include <memory>
 #include <functional>
 #include <algorithm>
-#include <unordered_map>
+#include <string_view>
 #include <thread>
 #include <chrono>
 #include <atomic>
@@ -77,6 +77,14 @@ public:
     // without the steady-state CPU cost.
     void SetIgnoredRefreshRatio(int ticks) { m_IgnoredRefreshRatio = ticks > 0 ? ticks : 10; }
 
+    // True when the last status poll found that the current branch has no
+    // commit yet, so HEAD names no revision. False before the first poll.
+    bool IsHeadUnborn() const { return m_HeadIsUnborn.load(std::memory_order_acquire); }
+
+    // The file's content at HEAD, read with `git show`. Empty when the file is
+    // not at HEAD; on a branch with no commit it starts no process.
+    std::string ReadHeadContent(const std::filesystem::path& filePath) const;
+
     // Check if file is locked by Git LFS
     bool IsLocked(const std::filesystem::path& filePath);
     bool LockFile(const std::filesystem::path& filePath);
@@ -113,6 +121,8 @@ private:
     // and by any thread that calls the public API (GetFileStatus,
     // RefreshStatus, etc.). Atomic to keep reads/writes defined under the memory model.
     std::atomic<bool> m_IsRepository{false};
+    // Written by the poll thread, read by the provider on the UI thread.
+    std::atomic<bool> m_HeadIsUnborn{false};
     bool m_AutoFetchEnabled = false;
     int m_FetchIntervalSeconds = 300;
     int m_IgnoredRefreshRatio = 10; // Default: ignored polled every 10 fast ticks (~5min at 30s poll)
@@ -129,10 +139,10 @@ private:
     using StatusCache = std::vector<StatusEntry>;
 
     // Binary search helper for sorted StatusCache.
-    static const StatusEntry* FindInSnapshot(const StatusCache& cache, const std::string& key)
+    static const StatusEntry* FindInSnapshot(const StatusCache& cache, std::string_view key)
     {
         auto it = std::lower_bound(cache.begin(), cache.end(), key,
-            [](const StatusEntry& e, const std::string& k) { return e.first < k; });
+            [](const StatusEntry& entry, std::string_view wanted) { return entry.first < wanted; });
         if (it != cache.end() && it->first == key)
             return &*it;
         return nullptr;

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "Assets/AlphaUVFootprint.h"
+#include "Mathematics/Vector2.h"
 
 #include <cmath>
 #include <limits>
@@ -41,7 +42,7 @@ void CarveHole(PlaneData& plane, uint32 x0, uint32 y0, uint32 x1, uint32 y1, uin
 
 // Triangle over the texel-space rectangle [x0,x1]x[y0,y1] expressed in UVs.
 struct Tri {
-    float A[2], B[2], C[2];
+    Mathematics::Vector2 A, B, C;
 };
 
 Tri TexelRectTri(float x0, float y0, float x1, float y1)
@@ -217,10 +218,8 @@ TEST(AlphaUVFootprintTest, NonFiniteUVFallsBackToWholePlane)
 
 TEST(AlphaUVFootprintTest, HugePixelSpaceUVFallsBackToWholePlane)
 {
-    // A pixel-space bbox beyond the int64-safe walking range previously hit
-    // UB float->int64 casts (and for spans past ~2^40 texels the uint64 span
-    // product wrapped, defeating the raster cap). Such UVs must take the
-    // whole-plane fallback and complete immediately.
+    // A pixel-space box past the range that the walk can cast to int64 takes
+    // the whole-plane fallback and does not walk texels.
     PlaneData holed = MakePlane();
     CarveHole(holed, 0, 0, 1, 1);
     Tri t{{-1.0e30f, -1.0e30f}, {1.0e30f, 0.5f}, {0.5f, 1.0e30f}};

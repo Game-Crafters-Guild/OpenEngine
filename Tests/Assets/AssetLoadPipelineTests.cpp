@@ -5,6 +5,7 @@
 #include "Assets/BinaryAsset.h"
 #include "Assets/ParserRegistry.h"
 #include "Core/EngineLoggerBridge.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
@@ -25,9 +26,12 @@
 
 using namespace GameEngine;
 
+// A decode on the thread that holds a gate cannot be released by that thread: it fails after this deadline.
+constexpr auto kHeldDecodeTimeout = std::chrono::seconds(20);
+
 // End-to-end coverage of the asset load pipeline: blocking read on the
 // AssetIOService, one merged processing+registration job on the JobSystem at
-// JobPriority::Background, completion through the per-GUID shared promise.
+// JobPriority::Background (Awaited for a load something waits on), completion through the per-GUID shared promise.
 class AssetLoadPipelineTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -41,10 +45,11 @@ protected:
 
         // Initialize job system with multiple threads for performance testing
         jobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(8);
+        readQueue = std::make_unique<FileSystem::FileReadQueue>(*jobSystem);
 
         // Initialize asset manager
         assetManager = std::make_unique<AssetManager>();
-        assetManager->Initialize(testDir, jobSystem.get());
+        assetManager->Initialize(testDir, readQueue.get());
 
         // The startup scan is the other registrar for every file written above.
         // Drain it before any test registers or loads, so registration order is
@@ -66,6 +71,7 @@ protected:
             assetManager->Shutdown();
             assetManager.reset();
         }
+        readQueue.reset();
 
         if (jobSystem) {
             jobSystem->Shutdown();
@@ -181,8 +187,8 @@ protected:
     }
 
     // Registers <count> PNG-typed metadata entries whose files never exist:
-    // each read burns the full open-retry window (~50ms) on a reader thread,
-    // making them deterministic slow reads for saturating the IO queue.
+    // each read burns the full open-retry window (~50ms) on the read queue,
+    // making them deterministic slow reads for saturating the read queue.
     std::vector<AssetMetadata> RegisterMissingAssets(size_t count, const std::string& prefix) {
         std::vector<AssetMetadata> gates;
         gates.reserve(count);
@@ -250,14 +256,13 @@ protected:
     std::vector<std::tuple<std::string, std::string, AssetType>> testAssets;
     std::vector<AssetMetadata> testMetadata;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> jobSystem;
+    std::unique_ptr<FileSystem::FileReadQueue> readQueue;
     std::unique_ptr<AssetManager> assetManager;
 };
 
 TEST_F(AssetLoadPipelineTest, SingleAssetCompletePipeline) {
     // Test the complete read -> decode pipeline for a single asset
     const auto& metadata = testMetadata[0]; // Use first test asset
-
-    auto startTime = std::chrono::high_resolution_clock::now();
 
     // Register the asset metadata with the registry first
     assetManager->GetRegistry().RegisterAssetMetadata(metadata);
@@ -266,18 +271,10 @@ TEST_F(AssetLoadPipelineTest, SingleAssetCompletePipeline) {
     ASSERT_EQ(future.wait_for(std::chrono::milliseconds(10000)), std::future_status::ready)
         << "load did not complete within timeout";
 
-    auto endTime = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-
     SharedPtr<Asset> asset = future.get();
     ASSERT_NE(asset, nullptr);
     EXPECT_EQ(asset->GetGUID(), metadata.Guid);
     EXPECT_TRUE(assetManager->IsAssetLoaded(metadata.Guid));
-
-    // Verify performance targets
-    EXPECT_LT(duration.count(), 1000); // Should complete within 1 second
-
-    std::cout << "[ MEASURE  ] single-asset pipeline: " << duration.count() << "ms\n";
 }
 
 // UnloadAssetWithDependencies unloads the asset in a job on the pool: the handle completes
@@ -349,6 +346,28 @@ TEST_F(AssetLoadPipelineTest, AGltfWithoutItsBufferFileFailsItsLoadAndTheNextLoa
         << "the load after the failed .gltf did not load";
 }
 
+// A .gltf whose buffer file is shorter than its byteLength fails its load as too short, not as absent.
+TEST_F(AssetLoadPipelineTest, AGltfWhoseBufferFileIsShortFailsItsLoadAsTooShort) {
+    std::ofstream(testDir / "short.gltf", std::ios::binary) << R"({
+      "asset": { "version": "2.0" },
+      "scenes": [ { "nodes": [ 0 ] } ],
+      "nodes": [ { "mesh": 0 } ],
+      "meshes": [ { "primitives": [ { "attributes": { "POSITION": 0 } } ] } ],
+      "buffers": [ { "byteLength": 36, "uri": "short.bin" } ],
+      "bufferViews": [ { "buffer": 0, "byteLength": 36 } ],
+      "accessors": [ { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                       "min": [ 0, 0, 0 ], "max": [ 1, 1, 0 ] } ]
+    })";
+    std::ofstream(testDir / "short.bin", std::ios::binary) << std::string(12, '\0');
+
+    const auto errors = CaptureErrorLines();
+    EXPECT_EQ(LoadByPath(testDir / "short.gltf"), std::optional<bool>(false))
+        << "a .gltf with a short buffer file did not fail its load";
+    EXPECT_TRUE(errors->AnyContains("short.gltf' is not loaded: its buffers do not load (cgltf_load_buffers: "
+                                    "data_too_short)"))
+        << "the load did not say that the buffer file is too short";
+}
+
 // An audio file that does not decode fails its own load, and the next load runs.
 TEST_F(AssetLoadPipelineTest, AnAudioFileThatDoesNotDecodeFailsItsLoadAndTheNextLoadRuns) {
     // A RIFF/WAVE header with no fmt chunk.
@@ -366,7 +385,6 @@ TEST_F(AssetLoadPipelineTest, AnAudioFileThatDoesNotDecodeFailsItsLoadAndTheNext
 
 TEST_F(AssetLoadPipelineTest, MultipleAssetsParallelPipeline) {
     // Test parallel processing of multiple assets
-    auto startTime = std::chrono::high_resolution_clock::now();
 
     // Register all asset metadata with the registry first
     for (const auto& metadata : testMetadata) {
@@ -387,9 +405,6 @@ TEST_F(AssetLoadPipelineTest, MultipleAssetsParallelPipeline) {
             allCompleted = false;
         }
     }
-
-    auto endTime = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
 
     // Verify all pipelines completed
     EXPECT_TRUE(allCompleted);
@@ -415,35 +430,13 @@ TEST_F(AssetLoadPipelineTest, MultipleAssetsParallelPipeline) {
     EXPECT_GE(successfulAssets, 3) << "At least 3 assets should load successfully";
     Logger::Log::Info("AssetLoadPipelineTest: {}/{} assets loaded successfully",
                 successfulAssets, futures.size());
-
-    // Calculate throughput
-    double throughputAssetsPerSecond = (testMetadata.size() * 1000.0) / duration.count();
-
-    std::cout << "[ MEASURE  ] parallel pipeline: " << testMetadata.size() << " assets in "
-              << duration.count() << "ms (" << throughputAssetsPerSecond << " assets/s)\n";
-
-    // Verify performance targets
-    EXPECT_LT(duration.count(), 5000); // Should complete within 5 seconds
-    EXPECT_GT(throughputAssetsPerSecond, 1.0); // Should achieve reasonable throughput
 }
 
-TEST_F(AssetLoadPipelineTest, PerformanceTargetValidation) {
-    // Test that the complete pipeline meets performance targets
+// One load records one run of each stage in the stage monitor, and no failure. The test
+// asserts counts, not stage times: a speed number comes from a Release measurement.
+TEST_F(AssetLoadPipelineTest, OneLoadRunsEachStageOnceAndNoStageFails) {
     auto performanceMonitor = &AssetTaskPerformanceMonitor::GetInstance();
     performanceMonitor->ResetMetrics();
-
-    // The stage budgets below are hang-scale bounds, not microbenchmarks: three
-    // Debug runs at processor-queue-length 121 (2026-08-10) measured fileIO
-    // 0.12-0.14ms, processing 0.23-1.66ms, registration 0.03-0.05ms, total
-    // 0.4-1.8ms — 20-70x inside every budget. Keep that headroom when touching
-    // them; a budget a contended box can reach stops being an instrument.
-    //
-    // ASan builds have meaningful overhead; relax perf thresholds in those builds so this
-    // test remains a functional guardrail rather than a flaky microbenchmark.
-    double targetScale = 1.0;
-#if defined(GE_ENABLE_ASAN) && GE_ENABLE_ASAN
-    targetScale = 2.0;
-#endif
 
     // Register the asset metadata with the registry first
     const auto& metadata = testMetadata[0];
@@ -467,28 +460,20 @@ TEST_F(AssetLoadPipelineTest, PerformanceTargetValidation) {
         << " inFlight=" << assetManager->GetInFlightLoadCount()
         << " residentRow=" << residentRow;
 
-    // Check performance targets
     auto pipelineMetrics = performanceMonitor->GetPipelineMetrics();
 
-    // Validate individual stage performance targets. The pipeline is a
-    // blocking read on the AssetIOService followed by one merged
-    // processing+registration job; the metric buckets keep their names.
+    // The pipeline is a blocking read on the AssetIOService followed by one
+    // merged processing+registration job; the metric buckets keep their names.
     auto fileIOMetrics = performanceMonitor->GetTaskMetrics("AssetFileIOTask");
     auto processingMetrics = performanceMonitor->GetTaskMetrics("AssetProcessingTask");
     auto registrationMetrics = performanceMonitor->GetTaskMetrics("AssetRegistrationTask");
 
-    // Performance target validation
-    EXPECT_LE(fileIOMetrics.averageExecutionTimeMs, 10.0 * targetScale) << "File I/O stage should be ≤10ms";
-    EXPECT_LE(processingMetrics.averageExecutionTimeMs, 50.0 * targetScale) << "Processing stage should be ≤50ms";
-    EXPECT_LE(registrationMetrics.averageExecutionTimeMs, 1.0 * targetScale) << "Registration stage should be ≤1ms";
-
-    // Overall pipeline performance
-    EXPECT_LE(pipelineMetrics.totalPipelineTimeMs, 61.0 * targetScale) << "Total pipeline should be ≤61ms";
-
-    // Success rate validation
-    EXPECT_GE(fileIOMetrics.successRate, 0.99) << "File I/O success rate should be ≥99%";
-    EXPECT_GE(processingMetrics.successRate, 0.99) << "Processing success rate should be ≥99%";
-    EXPECT_GE(registrationMetrics.successRate, 0.99) << "Registration success rate should be ≥99%";
+    EXPECT_EQ(fileIOMetrics.totalExecutions, 1u) << "file I/O stage runs";
+    EXPECT_EQ(processingMetrics.totalExecutions, 1u) << "processing stage runs";
+    EXPECT_EQ(registrationMetrics.totalExecutions, 1u) << "registration stage runs";
+    EXPECT_EQ(fileIOMetrics.failureCount, 0u) << "file I/O stage failures";
+    EXPECT_EQ(processingMetrics.failureCount, 0u) << "processing stage failures";
+    EXPECT_EQ(registrationMetrics.failureCount, 0u) << "registration stage failures";
 
     EXPECT_FALSE(performanceMonitor->GeneratePerformanceReport().empty())
         << "the monitor must render a report for the stages it just recorded";
@@ -497,78 +482,6 @@ TEST_F(AssetLoadPipelineTest, PerformanceTargetValidation) {
               << "ms, processing " << processingMetrics.averageExecutionTimeMs << "ms, registration "
               << registrationMetrics.averageExecutionTimeMs << "ms, total "
               << pipelineMetrics.totalPipelineTimeMs << "ms\n";
-}
-
-TEST_F(AssetLoadPipelineTest, MainThreadBlockingValidation) {
-    // Test that main thread blocking is minimized
-    auto startTime = std::chrono::high_resolution_clock::now();
-
-    // Register the asset metadata with the registry first
-    const auto& metadata = testMetadata[1]; // Use larger asset
-    assetManager->GetRegistry().RegisterAssetMetadata(metadata);
-
-    // Measure main thread blocking during asset loading
-    auto mainThreadStartTime = std::chrono::high_resolution_clock::now();
-    auto future = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::Normal);
-    auto mainThreadEndTime = std::chrono::high_resolution_clock::now();
-
-    auto mainThreadBlockingTime = std::chrono::duration_cast<std::chrono::microseconds>(
-        mainThreadEndTime - mainThreadStartTime);
-
-    // Wait for completion
-    ASSERT_EQ(future.wait_for(std::chrono::milliseconds(10000)), std::future_status::ready);
-
-    auto endTime = std::chrono::high_resolution_clock::now();
-    auto totalTime = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-
-    // The model asset may or may not parse in this standalone harness; the
-    // contract here is submission latency, not decode success.
-    (void)future.get();
-
-    // Validate main thread blocking is minimal
-    double blockingTimeMs = mainThreadBlockingTime.count() / 1000.0;
-    EXPECT_LT(blockingTimeMs, 5.0) << "Main thread blocking should be <5ms, was " << blockingTimeMs << "ms";
-
-    std::cout << "[ MEASURE  ] submission latency: " << blockingTimeMs << "ms (load total "
-              << totalTime.count() << "ms)\n";
-}
-
-TEST_F(AssetLoadPipelineTest, HighThroughputStressTest) {
-    // Test high throughput capability under a burst of load submissions
-    const size_t numAssets = 50; // Reasonable number for test environment
-    const auto stressTestMetadata = CreatePngFleet(numAssets, "stress_test_");
-
-    auto startTime = std::chrono::high_resolution_clock::now();
-
-    // Load all assets in parallel
-    std::vector<AssetFuture> futures;
-    futures.reserve(stressTestMetadata.size());
-    for (const auto& metadata : stressTestMetadata) {
-        futures.push_back(assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::Normal));
-    }
-
-    // Wait for all to complete
-    bool allCompleted = true;
-    for (auto& future : futures) {
-        if (future.wait_for(std::chrono::milliseconds(30000)) != std::future_status::ready) {
-            allCompleted = false;
-        }
-    }
-
-    auto endTime = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-
-    // Verify all completed successfully
-    EXPECT_TRUE(allCompleted);
-
-    // Calculate throughput
-    double throughputAssetsPerSecond = (numAssets * 1000.0) / duration.count();
-
-    Logger::Log::Info("AssetLoadPipelineTest: Stress test - {} assets in {}ms, throughput: {:.1f} assets/second",
-                numAssets, duration.count(), throughputAssetsPerSecond);
-
-    // Verify reasonable throughput (scaled for test environment)
-    EXPECT_GT(throughputAssetsPerSecond, 10.0) << "Should achieve >10 assets/second in test environment";
 }
 
 TEST_F(AssetLoadPipelineTest, BurstScanCompletesAllAndDrainsInFlight) {
@@ -608,10 +521,8 @@ TEST_F(AssetLoadPipelineTest, BurstScanCompletesAllAndDrainsInFlight) {
 }
 
 TEST_F(AssetLoadPipelineTest, CancelledLoadDoesNotSuppressRetry) {
-    // Cancelled ≠ Suppressed (design §3.2): a cancelled load is a withdrawn
-    // request, not a failure — a later legitimate load of the same GUID must
-    // actually load. Saturate the reader threads with slow (missing-file)
-    // reads so the target load is still pending when the cancel lands.
+    // A cancelled load is not a failure: a later load of the same GUID loads. Slow reads of missing files fill
+    // the read queue, so the target load is still pending when the cancel lands.
     const auto gates = RegisterMissingAssets(8, "suppress_gate_");
     for (const auto& gate : gates) {
         (void)assetManager->LoadAssetAsync(gate.Guid, AssetLoadPriority::Normal);
@@ -633,9 +544,9 @@ TEST_F(AssetLoadPipelineTest, CancelledLoadDoesNotSuppressRetry) {
     EXPECT_FALSE(assetManager->IsLoadSuppressed(target))
         << "a cancelled load must not mark the GUID suppressed";
 
-    // Re-request (Critical jumps the still-saturated IO queue): the load must
+    // Re-request (Awaited jumps the still-saturated IO queue): the load must
     // actually run and succeed.
-    auto retryFuture = assetManager->LoadAssetAsync(target, AssetLoadPriority::Critical);
+    auto retryFuture = assetManager->LoadAssetAsync(target, AssetLoadPriority::Awaited);
     ASSERT_EQ(retryFuture.wait_for(std::chrono::milliseconds(10000)), std::future_status::ready)
         << "retry after cancel did not complete";
     SharedPtr<Asset> retried = retryFuture.get();
@@ -846,12 +757,8 @@ TEST_F(AssetLoadPipelineTest, ShutdownMidScanDrainsDecodesAndLeavesPoolHealthy) 
 }
 
 TEST_F(AssetLoadPipelineTest, CancelledDecodesReleaseTheDecodeGate) {
-    // Regression: the AssetIOService decode-occupancy gate must release a slot
-    // when a decode task is cancelled BEFORE it runs — TaskHandle::Cancel that
-    // wins means the task body never executes, so a release tied to execution
-    // leaks the slot. One leak per won cancel ratchets the gate shut; after
-    // Max leaks every reader thread parks at the gate forever and no asset in
-    // the session ever decodes again (the editor-startup wedge this pins).
+    // A decode that a won TaskHandle::Cancel stops before it runs releases its slot in the decode gate. If each
+    // won cancel leaks a slot, the gate shuts and no load decodes again.
     //
     // Deterministic shape: a private 4-worker pool fully occupied by blocker
     // tasks so submitted decodes stay queued; gate capped at 2 via env; two
@@ -868,8 +775,9 @@ TEST_F(AssetLoadPipelineTest, CancelledDecodesReleaseTheDecodeGate) {
     // Declared before the pool: a blocker can still read it after the release.
     std::atomic<bool> release{false};
     auto localPool = std::make_unique<JobSystem::WorkStealingThreadPool>(4);
+    auto localReadQueue = std::make_unique<FileSystem::FileReadQueue>(*localPool);
     auto localAm = std::make_unique<AssetManager>();
-    localAm->Initialize(localDir, localPool.get());
+    localAm->Initialize(localDir, localReadQueue.get());
 #ifdef _WIN32
     _putenv_s("GE_ASSET_DECODE_MAX", "");
 #else
@@ -899,7 +807,7 @@ TEST_F(AssetLoadPipelineTest, CancelledDecodesReleaseTheDecodeGate) {
         }));
     }
 
-    // Two loads: reads complete on the reader threads, decode submissions take
+    // Two loads: reads complete on the read queue, decode submissions take
     // both gate slots and queue behind the blockers.
     auto fut0 = localAm->LoadAssetAsync(fleet[0].Guid, AssetLoadPriority::Normal);
     auto fut1 = localAm->LoadAssetAsync(fleet[1].Guid, AssetLoadPriority::Normal);
@@ -934,6 +842,7 @@ TEST_F(AssetLoadPipelineTest, CancelledDecodesReleaseTheDecodeGate) {
 
     localAm->Shutdown();
     localAm.reset();
+    localReadQueue.reset();
     localPool->Shutdown();
     localPool.reset();
     std::filesystem::remove_all(localDir);
@@ -943,7 +852,7 @@ namespace {
 
 // Holds every decode of a file named hold_* inside the decode job until the
 // test releases it, so a load can be observed while it is genuinely in flight.
-// Everything else parses normally.
+// Everything else parses normally. Every decode records its thread.
 class HeldBinaryParser : public AssetParser {
 public:
     AssetType GetAssetType() const override { return AssetType::Unknown; }
@@ -952,9 +861,12 @@ public:
     std::string GetName() const override { return "HeldBinaryParser"; }
 
     AssetParseResult Parse(const AssetMetadata& metadata, AssetManager& assetManager) override {
+        DecodeThread.store(std::this_thread::get_id(), std::memory_order_release);
         if (metadata.Path.filename().string().rfind("hold", 0) == 0) {
             Entered.fetch_add(1, std::memory_order_release);
-            Gate.wait();
+            if (Gate.wait_for(kHeldDecodeTimeout) != std::future_status::ready)
+                ADD_FAILURE() << "A held decode was not released in " << kHeldDecodeTimeout.count()
+                              << " s: it ran on the thread that holds it, not on a worker of the manager's job system";
         }
         return m_Inner.Parse(metadata, assetManager);
     }
@@ -963,6 +875,8 @@ public:
     std::atomic<int> Entered{0};
     /// Released by the test to let the held decodes through.
     std::shared_future<void> Gate;
+    /// The thread of the latest decode, held or not.
+    std::atomic<std::thread::id> DecodeThread{};
 
 private:
     BinaryAssetParser m_Inner;
@@ -1078,6 +992,31 @@ TEST_F(AssetLoadPipelineTest, CancellingTheHandleWithholdsTheCompletionCallback)
         << "a cancelled request must not deliver its callback";
 }
 
+// LoadAssetAsync hands the load to the pool and returns: the decode runs on a pool
+// thread, never on the thread that asks for the load.
+TEST_F(AssetLoadPipelineTest, TheDecodeRunsOffTheThreadThatAsksForTheLoad) {
+    auto parser = std::make_shared<HeldBinaryParser>();
+    ASSERT_TRUE(assetManager->GetParserRegistry().RegisterParser(parser, parser->GetPriority()));
+
+    const std::string payload = "decode thread payload";
+    const auto path = testDir / "decode_thread.bin";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << payload;
+    }
+    AssetMetadata metadata =
+        MakeMetadata(assetManager->GetRegistry(), path, payload, AssetType::Unknown);
+    assetManager->GetRegistry().RegisterAssetMetadata(metadata);
+
+    auto future = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::Normal);
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    ASSERT_NE(future.get(), nullptr);
+
+    const std::thread::id decodeThread = parser->DecodeThread.load(std::memory_order_acquire);
+    ASSERT_NE(decodeThread, std::thread::id()) << "the load did not decode through the test parser";
+    EXPECT_NE(decodeThread, std::this_thread::get_id()) << "the load decoded on the thread that asked for it";
+}
+
 namespace {
 
 constexpr const char* kProbeMetaKey = "shutdownProbe";
@@ -1134,8 +1073,9 @@ TEST(AssetManagerShutdown, KeepsTheRegistryUntilRunningDecodesFinish) {
     }
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root / "Assets", &pool, root / "AssetDatabase.assetdb",
+    ASSERT_TRUE(assets.Initialize(root / "Assets", &readQueue, root / "AssetDatabase.assetdb",
                                   root / ".Cache" / "AssetDatabase"));
     assets.WaitForStartupScan();
     auto probe = std::make_shared<ShutdownProbeParser>();
@@ -1162,4 +1102,218 @@ TEST(AssetManagerShutdown, KeepsTheRegistryUntilRunningDecodesFinish) {
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+}
+
+namespace {
+
+// Records whether a decode ran on a compute worker of the queue's pool or of the other pool.
+class PoolProbeParser : public AssetParser {
+public:
+    PoolProbeParser(const JobSystem::WorkStealingThreadPool* queuePool,
+                    const JobSystem::WorkStealingThreadPool* otherPool)
+        : m_QueuePool(queuePool), m_OtherPool(otherPool) {}
+
+    AssetType GetAssetType() const override { return AssetType::Unknown; }
+    std::vector<std::string> GetSupportedExtensions() const override { return {".bin"}; }
+    int GetPriority() const override { return 1000; }
+    std::string GetName() const override { return "PoolProbeParser"; }
+
+    AssetParseResult Parse(const AssetMetadata& metadata, AssetManager& assetManager) override {
+        RanOnQueuePool.store(JobSystem::WorkStealingThreadPool::IsComputeWorkerOf(m_QueuePool),
+                             std::memory_order_release);
+        RanOnOtherPool.store(JobSystem::WorkStealingThreadPool::IsComputeWorkerOf(m_OtherPool),
+                             std::memory_order_release);
+        Entered.store(true, std::memory_order_release);
+        return m_Inner.Parse(metadata, assetManager);
+    }
+
+    std::atomic<bool> Entered{false};
+    std::atomic<bool> RanOnQueuePool{false};
+    std::atomic<bool> RanOnOtherPool{false};
+
+private:
+    const JobSystem::WorkStealingThreadPool* m_QueuePool;
+    const JobSystem::WorkStealingThreadPool* m_OtherPool;
+    BinaryAssetParser m_Inner;
+};
+
+} // namespace
+
+TEST(AssetManagerReadQueue, LoadsRunOnThePoolOfTheQueueItIsGiven) {
+    // The manager takes its job system from the file read queue. With two pools in the
+    // process, a load decodes on a worker of the queue's pool and on no worker of the other pool.
+    const auto root = TestUtils::MakeUniqueTempDirectory("asset_manager_read_queue_pool");
+    std::filesystem::create_directories(root / "Assets");
+    {
+        std::ofstream file(root / "Assets" / "probe.bin", std::ios::binary);
+        file << "probe payload";
+    }
+
+    JobSystem::WorkStealingThreadPool otherPool(2);
+    JobSystem::WorkStealingThreadPool queuePool(2);
+    FileSystem::FileReadQueue readQueue{queuePool};
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(root / "Assets", &readQueue, root / "AssetDatabase.assetdb",
+                                  root / ".Cache" / "AssetDatabase"));
+    assets.WaitForStartupScan();
+    auto probe = std::make_shared<PoolProbeParser>(&queuePool, &otherPool);
+    ASSERT_TRUE(assets.GetParserRegistry().RegisterParser(probe, probe->GetPriority()));
+    const GUID guid = assets.ResolveAssetGuid("probe.bin");
+    ASSERT_FALSE(guid.IsNull());
+
+    AssetFuture future = assets.LoadAssetAsync(guid, AssetLoadPriority::High);
+    ASSERT_EQ(future.wait_for(kProbeTimeout), std::future_status::ready) << "the load did not finish";
+    ASSERT_TRUE(probe->Entered.load(std::memory_order_acquire)) << "the load never reached the decode";
+    EXPECT_TRUE(probe->RanOnQueuePool.load(std::memory_order_acquire))
+        << "the decode did not run on a worker of the queue's pool";
+    EXPECT_FALSE(probe->RanOnOtherPool.load(std::memory_order_acquire))
+        << "the decode ran on a worker of the other pool";
+
+    assets.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+namespace {
+
+// The file names that the queue's reads open, one entry per try.
+struct ReadQueueRecord {
+    std::mutex Mutex;
+    std::vector<std::string> Names;
+
+    void Watch(FileSystem::FileReadQueue& queue) {
+        queue.SetBeforeReadHookForTests([this](const FileSystem::FileRead& read) {
+            std::lock_guard<std::mutex> lock(Mutex);
+            Names.push_back(read.Path->filename().string());
+        });
+    }
+    size_t Count(const std::string& name) {
+        std::lock_guard<std::mutex> lock(Mutex);
+        return static_cast<size_t>(std::count(Names.begin(), Names.end(), name));
+    }
+};
+
+} // namespace
+
+TEST(AssetManagerReadQueue, ALoadOfAParserWithoutDecodeInputsReadsOnTheReadQueue) {
+    // The probe's parser names no decode inputs, so its load reads the file on the manager's read queue.
+    const auto root = TestUtils::MakeUniqueTempDirectory("asset_manager_read_queue_chain");
+    std::filesystem::create_directories(root / "Assets");
+    {
+        std::ofstream file(root / "Assets" / "probe.bin", std::ios::binary);
+        file << "probe payload";
+    }
+
+    JobSystem::WorkStealingThreadPool queuePool(2);
+    FileSystem::FileReadQueue readQueue{queuePool};
+    ReadQueueRecord record;
+    {
+        AssetManager assets;
+        ASSERT_TRUE(assets.Initialize(root / "Assets", &readQueue, root / "AssetDatabase.assetdb",
+                                      root / ".Cache" / "AssetDatabase"));
+        assets.WaitForStartupScan();
+        auto probe = std::make_shared<PoolProbeParser>(&queuePool, &queuePool);
+        ASSERT_TRUE(assets.GetParserRegistry().RegisterParser(probe, probe->GetPriority()));
+        const GUID guid = assets.ResolveAssetGuid("probe.bin");
+        ASSERT_FALSE(guid.IsNull());
+        record.Watch(readQueue);
+
+        AssetFuture future = assets.LoadAssetAsync(guid, AssetLoadPriority::High);
+        ASSERT_EQ(future.wait_for(kProbeTimeout), std::future_status::ready) << "the load did not finish";
+        EXPECT_TRUE(probe->Entered.load(std::memory_order_acquire)) << "the load never reached the decode";
+        EXPECT_EQ(record.Count("probe.bin"), 1u) << "the load did not read its file once on the read queue";
+        assets.Shutdown();
+    }
+    readQueue.SetBeforeReadHookForTests({});
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST(AssetManagerReadQueue, ShutdownTakesBackLoadsNotStartedAndTheirFuturesHoldNull) {
+    // Every worker is held, so no chain step of the loads can run. Shutdown takes the loads back:
+    // it returns, every future holds null, and no decode starts after the workers are let go.
+    constexpr int kLoads = 3;
+    constexpr size_t kWorkers = 2;
+    const auto root = TestUtils::MakeUniqueTempDirectory("asset_manager_shutdown_take_back");
+    std::filesystem::create_directories(root / "Assets");
+    for (int i = 0; i < kLoads; ++i)
+        std::ofstream(root / "Assets" / ("held_" + std::to_string(i) + ".bin"), std::ios::binary) << "held payload";
+
+    JobSystem::WorkStealingThreadPool queuePool(kWorkers);
+    FileSystem::FileReadQueue readQueue{queuePool};
+    std::promise<void> releaseWorkers;
+    const std::shared_future<void> workersReleased = releaseWorkers.get_future().share();
+    bool shutdownReturned = false;
+    std::vector<std::future_status> statesAtReturn;
+    std::vector<bool> nullAtReturn;
+    std::shared_ptr<PoolProbeParser> probe;
+    {
+        AssetManager assets;
+        ASSERT_TRUE(assets.Initialize(root / "Assets", &readQueue, root / "AssetDatabase.assetdb",
+                                      root / ".Cache" / "AssetDatabase"));
+        assets.WaitForStartupScan();
+        probe = std::make_shared<PoolProbeParser>(&queuePool, &queuePool);
+        ASSERT_TRUE(assets.GetParserRegistry().RegisterParser(probe, probe->GetPriority()));
+
+        auto heldWorkers = std::make_shared<std::atomic<size_t>>(0);
+        for (size_t i = 0; i < kWorkers; ++i)
+            queuePool.EnqueueWork([heldWorkers, workersReleased] {
+                heldWorkers->fetch_add(1);
+                workersReleased.wait_for(kProbeTimeout);
+            });
+        const auto deadline = std::chrono::steady_clock::now() + kProbeTimeout;
+        while (heldWorkers->load() < kWorkers && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_EQ(heldWorkers->load(), kWorkers) << "the pool's workers were not all held";
+
+        std::vector<AssetFuture> futures;
+        for (int i = 0; i < kLoads; ++i) {
+            const GUID guid = assets.ResolveAssetGuid("held_" + std::to_string(i) + ".bin");
+            ASSERT_FALSE(guid.IsNull());
+            futures.push_back(assets.LoadAssetAsync(guid, AssetLoadPriority::Normal));
+        }
+
+        std::promise<void> returnedPromise;
+        std::future<void> returned = returnedPromise.get_future();
+        std::thread shutdown([&assets, &returnedPromise] {
+            assets.Shutdown();
+            returnedPromise.set_value();
+        });
+        shutdownReturned = returned.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        if (shutdownReturned) {
+            for (AssetFuture& future : futures) {
+                statesAtReturn.push_back(future.wait_for(std::chrono::milliseconds(0)));
+                nullAtReturn.push_back(statesAtReturn.back() == std::future_status::ready && future.get() == nullptr);
+            }
+        }
+        releaseWorkers.set_value();
+        shutdown.join();
+    }
+
+    EXPECT_TRUE(shutdownReturned) << "Shutdown waited for loads whose steps could not run";
+    for (size_t i = 0; i < statesAtReturn.size(); ++i) {
+        EXPECT_EQ(statesAtReturn[i], std::future_status::ready) << "load " << i << " not resolved by Shutdown";
+        EXPECT_TRUE(nullAtReturn[i]) << "load " << i << " holds an asset";
+    }
+    EXPECT_FALSE(probe->Entered.load(std::memory_order_acquire)) << "a decode ran after Shutdown took its load back";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST_F(AssetLoadPipelineTest, TexturesAndGltfModelsReadOnTheReadQueue) {
+    // A texture's load and a glTF's load name their reads as steps on the read queue: the glTF, its buffer
+    // file too. The glTF has no buffer file: its load fails after its reads.
+    std::ofstream(testDir / "reader_model.gltf", std::ios::binary) << R"({
+      "asset": { "version": "2.0" },
+      "buffers": [ { "byteLength": 36, "uri": "reader_model.bin" } ]
+    })";
+    ReadQueueRecord record;
+    record.Watch(*readQueue);
+
+    EXPECT_TRUE(LoadByPath(testDir / "small_texture.png").has_value()) << "the texture load did not end";
+    EXPECT_TRUE(LoadByPath(testDir / "reader_model.gltf").has_value()) << "the glTF load did not end";
+    EXPECT_GE(record.Count("small_texture.png"), 1u) << "the texture did not read on the read queue";
+    EXPECT_GE(record.Count("reader_model.gltf"), 1u) << "the glTF did not read on the read queue";
+    EXPECT_GE(record.Count("reader_model.bin"), 1u) << "the glTF's buffer file did not read on the read queue";
+    readQueue->SetBeforeReadHookForTests({});
 }

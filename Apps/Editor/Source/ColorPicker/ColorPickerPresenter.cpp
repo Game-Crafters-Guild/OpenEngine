@@ -73,6 +73,7 @@ uint64_t ColorPickerPresenter::OpenNativeWindow(EditorWindowContext& mainWindow,
     params.styleGuid = params.assetManager->ResolveAssetGuid(std::filesystem::path("UI") / "theme.css",
                                                              kAssetSourceAliasEditor);
     params.isUiReplayActive = m_Deps.IsUiReplayActive;
+    params.focusOnShow = m_Deps.MayAskForForeground();
 
     ColorPickerWindow::Callbacks cb;
     cb.onApply = std::move(callbacks.onApply);
@@ -95,9 +96,9 @@ ColorPickerPopup* ColorPickerPresenter::EnsureModal(EditorWindowContext& mainWin
         return nullptr;
 
     auto popup = std::make_unique<ColorPickerPopup>();
-    // Hosted on the window root rather than inside a panel, so it needs the
-    // overlay layer to outrank dropdowns instead of relying on a z-index that
-    // hit-testing compares flat across stacking contexts.
+    // Hosted on the window root rather than inside a panel. Dropdowns are
+    // overlays and paint after all ordinary content, so the popup needs an
+    // overlay layer to paint and take the pointer above them.
     popup->SetOverlayLayer(OverlayLayer::Modal);
     ColorPickerPopup* modal = popup.get();
     m_Modal = UIElement::MakeWeakRef(modal);

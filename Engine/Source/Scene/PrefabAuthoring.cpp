@@ -26,19 +26,20 @@
 #include "Scene/SceneSchemaRegistry.h"
 #include "Scripting/AbiMainThread.h"
 #include "Types/FlatSet.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine::Scene
@@ -59,7 +60,7 @@ struct SubtreeEntity
 };
 
 // The children of each entity of a world, disabled branches included.
-using ChildrenByParent = std::unordered_map<ECS::EntityId, std::vector<ECS::EntityHandle>>;
+using ChildrenByParent = FastHashMap<ECS::EntityHandle, std::vector<ECS::EntityHandle>, ECS::EntityHandleHash>;
 
 // What ReidentifySubtrees does with the entities of a subtree.
 enum class Reidentify
@@ -109,13 +110,13 @@ static ChildrenByParent CollectChildrenByParent(ECS::World& world)
         [&childrenOf](ECS::EntityHandle child, const Components::Parent& parent)
         {
             if (parent.Entity.IsValid())
-                childrenOf[parent.Entity.id].push_back(child);
+                childrenOf[parent.Entity].push_back(child);
         });
     return childrenOf;
 }
 
 // A new id in the prefab file from `preferred`, at most kMaxPrefabIdLength characters.
-static std::string AllocatePrefabId(std::string preferred, std::unordered_set<std::string>& used)
+static std::string AllocatePrefabId(std::string preferred, FastHashSet<std::string, StringHash, std::equal_to<>>& used)
 {
     if (preferred.size() > kMaxPrefabIdLength)
         preferred.resize(kMaxPrefabIdLength);
@@ -139,10 +140,11 @@ static std::vector<SubtreeEntity> CollectSubtree(ECS::World& world, ECS::EntityH
     std::vector<bool> underInstance; // true below an instance root inside the subtree
     subtree.push_back({root, std::string(kPrefabRootId), {}});
     underInstance.push_back(false);
-    std::unordered_set<std::string> usedIds{std::string(kPrefabRootId)};
+    FastHashSet<std::string, StringHash, std::equal_to<>> usedIds;
+    usedIds.emplace(kPrefabRootId);
     for (std::size_t index = 0; index < subtree.size(); ++index)
     {
-        const auto children = childrenOf.find(subtree[index].Handle.id);
+        const auto children = childrenOf.find(subtree[index].Handle);
         if (children == childrenOf.end())
             continue;
         const bool childrenUnderInstance =
@@ -191,7 +193,15 @@ static bool WritePrefabFile(ECS::World& world, std::span<const SubtreeEntity> su
     ECS::ClonePlan plan;
     ECS::World scratch;
     ECS::EntityRemap remap;
-    if (!world.PlanClone(handles, plan) || !scratch.CreateBatchFromWorld(world, plan, remap))
+    const ECS::CloneResult cloned =
+        world.PlanClone(handles, plan) ? scratch.CreateBatchFromWorld(world, plan, remap) : ECS::CloneResult::StalePlan;
+    if (cloned == ECS::CloneResult::NoMemory)
+    {
+        // The scratch world is new and has room, so the sentence names memory.
+        outError = "Cannot create the prefab: " + scratch.DescribeCreateRefusal();
+        return false;
+    }
+    if (cloned != ECS::CloneResult::Created)
     {
         outError = "Cannot create the prefab: an entity of the selection is no longer alive. Select it again.";
         return false;
@@ -277,7 +287,7 @@ ECS::EntityHandle PlacePrefab(ECS::World& world, const GUID& prefab, const Compo
 
     const auto* name = world.GetComponent<Components::Name>(root);
     std::string preferred = SlugifyDisplayNameForSceneEntityId(name ? name->View() : std::string_view(stem));
-    std::unordered_set<std::string> used = CollectSceneIdentities(world);
+    FastHashSet<std::string, StringHash, std::equal_to<>> used = CollectSceneIdentities(world);
     const std::string instanceId = AllocateUniqueSceneEntityId(preferred, used);
     const std::span<const ECS::EntityHandle> targets = remap.GetTargets();
     for (std::size_t i = 0; i < targets.size(); ++i)
@@ -332,9 +342,9 @@ std::vector<OutgoingReference> CollectOutgoingReferences(ECS::World& world, ECS:
     if (!world.IsValid(root))
         return {};
     const std::vector<SubtreeEntity> subtree = CollectSubtree(world, root);
-    FlatSet<ECS::EntityId> members;
+    FlatSet<ECS::EntityHandle> members;
     for (const SubtreeEntity& entity : subtree)
-        members.Insert(entity.Handle.id);
+        members.Insert(entity.Handle);
     // The root's parent leaves the subtree by design: a prefab root has no parent.
     const ECS::ComponentTypeId parentType = ECS::GetComponentTypeId<Components::Parent>();
     std::vector<OutgoingReference> references;
@@ -358,7 +368,7 @@ std::vector<OutgoingReference> CollectOutgoingReferences(ECS::World& world, ECS:
                 {
                     ECS::EntityHandle target;
                     std::memcpy(&target, bytes.data() + offset, sizeof(target));
-                    if (world.IsValid(target) && !members.Contains(target.id))
+                    if (world.IsValid(target) && !members.Contains(target))
                         references.push_back({entity.Handle, typeId, std::string(field.Name), target});
                 }
             }
@@ -380,7 +390,7 @@ static PrefabIdentityBefore CaptureIdentity(const ECS::World& world, ECS::Entity
 
 // A new plain scene identity for `entity`, from its name, or from the last id of its tag.
 static std::string AllocatePlainIdentity(const ECS::World& world, ECS::EntityHandle entity,
-                                         std::unordered_set<std::string>& used)
+                                         FastHashSet<std::string, StringHash, std::equal_to<>>& used)
 {
     std::string preferred;
     if (const auto* name = world.GetComponent<Components::Name>(entity))
@@ -472,7 +482,7 @@ static std::vector<PrefabIdentityBefore> ReidentifySubtrees(ECS::World& world, s
         if (tagChanged || removesMarker)
             changed.push_back(before);
 
-        const auto children = childrenOf.find(entity.id);
+        const auto children = childrenOf.find(entity);
         if (children == childrenOf.end())
             continue;
         for (const ECS::EntityHandle child : children->second)
@@ -631,7 +641,7 @@ CreatedPrefab CreatePrefab(ECS::World& world, ECS::EntityHandle root, const std:
         instanceId = std::string(rootTag->View());
     else
     {
-        std::unordered_set<std::string> used = CollectSceneIdentities(world);
+        FastHashSet<std::string, StringHash, std::equal_to<>> used = CollectSceneIdentities(world);
         instanceId = AllocateUniqueSceneEntityId(SlugifyDisplayNameForSceneEntityId(rootName), used);
     }
     CreatedPrefab created{guid, {}};

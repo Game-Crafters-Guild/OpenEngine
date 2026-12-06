@@ -7,7 +7,7 @@
 #include "SceneView/SceneViewToolStrip.h"
 #include "SceneView/SceneViewToolStripRegistry.h"
 #include "SceneView/SplineTool/SplineToolStripEntry.h"
-#include "Terrain/TerrainBrushToolStripEntry.h"
+#include "Terrain/TerrainBrush/TerrainBrushToolStripEntry.h"
 
 #include "Components/Terrain/Terrain.h"
 #include "ECS/Entity.h"

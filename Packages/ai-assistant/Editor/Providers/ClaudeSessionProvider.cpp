@@ -1,14 +1,19 @@
 #include "ClaudeSessionProvider.h"
 
+#include "ClaudeUserContent.h"
 #include "CliSessionFiles.h"
 #include "JsonFields.h"
+#include "PromptFiles/PromptFiles.h"
 
 #include "Types/StringUtils.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstddef>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -60,24 +65,107 @@ bool IsUnderDesktopAppFolder(std::string_view executable)
             return true;
     return false;
 }
+
+constexpr const char* kDesktopAppSentence =
+    "The Claude desktop app is a different program: it cannot run the editor's AI Assistant.";
+
+constexpr std::string_view kUpdateCommand = "claude update";
+
+// The version as Claude Code is named everywhere on the page: "Claude Code 2.1.290".
+std::string ProgramVersionText(const Version& version)
+{
+    return "Claude Code " + VersionText(version);
+}
+
+// The system prompt's line for a turn whose images of the project go by their tags alone.
+constexpr std::string_view kOpenProjectImagesLine =
+    "An <image> tag that no image follows names an image file in the project by its path: open it with the Read "
+    "tool to see it before you answer.";
+
+// The permission mode that denies every call that would prompt; it also keeps a mode from the
+// program's own settings from applying.
+constexpr std::string_view kDenyPromptsMode = "dontAsk";
+// The settings key under `permissions` that makes the file tools refuse reads outside the working
+// folders, in every mode; a `true` from any source wins over the others.
+constexpr std::string_view kBlockReadsOutsideKey = "blockReadsOutsideWorkingDirectories";
+// The oldest Claude Code that has kBlockReadsOutsideKey.
+constexpr Version kBlockReadsMinimumVersion = {2, 1, 257};
+static_assert(Version{ClaudeSessionProvider::kMinimumVersion[0], ClaudeSessionProvider::kMinimumVersion[1],
+                      ClaudeSessionProvider::kMinimumVersion[2]} >= kBlockReadsMinimumVersion,
+              "every Claude Code the editor runs has the read bound's setting");
+
+// The `--settings` value of a turn that opens project images: kBlockReadsOutsideKey on.
+std::string ReadBoundSettings()
+{
+    const nlohmann::json settings = {{"permissions", {{std::string(kBlockReadsOutsideKey), true}}}};
+    return settings.dump();
+}
 } // namespace
+
+ProviderCapabilities ClaudeSessionProvider::Capabilities() const
+{
+    ProviderCapabilities capabilities = CliSessionProvider::Capabilities();
+    capabilities.SendsImages = true;
+    capabilities.OpensProjectImages = true;
+    return capabilities;
+}
+
+std::string ClaudeSessionProvider::TurnInput(const AgentTurnRequest& request) const
+{
+    if (request.Images.empty())
+        return request.UserText;
+    const nlohmann::json message = {
+        {"type", "user"}, {"message", {{"role", "user"}, {"content", ClaudeUserContent(request, Capabilities())}}}};
+    // One line: the CLI reads stream-json input a line at a time.
+    return message.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+}
+
+std::string ClaudeSessionProvider::TurnRefusal(const AgentTurnRequest& request, std::string_view input) const
+{
+    const ProviderCapabilities capabilities = Capabilities();
+    for (const PromptFile& image : request.Images)
+        if (!PromptFiles::SentAsBytes(image, capabilities))
+            if (std::string refusal = PromptFiles::ProjectImageRefusal(image, WorkingDirectory()); !refusal.empty())
+                return refusal;
+    // Claude Code sends the stdin message to the Claude API, so the API's request limit bounds it.
+    return ClaudeRequestRefusal(input.size(), capabilities);
+}
+
+bool ClaudeSessionProvider::OpensImages(const AgentTurnRequest& request) const
+{
+    const ProviderCapabilities capabilities = Capabilities();
+    return std::any_of(request.Images.begin(), request.Images.end(),
+                       [&capabilities](const PromptFile& image) { return !PromptFiles::SentAsBytes(image, capabilities); });
+}
 
 std::vector<std::string> ClaudeSessionProvider::TurnArguments(const AgentTurnRequest& request) const
 {
     std::vector<std::string> arguments = {"-p", "--output-format", "stream-json", "--verbose",
                                           "--include-partial-messages"};
+    if (!request.Images.empty())
+    {
+        arguments.push_back("--input-format");
+        arguments.push_back("stream-json");
+    }
     if (!request.SessionId.empty())
     {
         arguments.push_back("--resume");
         arguments.push_back(request.SessionId);
     }
-    arguments.insert(arguments.end(), {"--permission-prompts", "none", "--tools", "", "--strict-mcp-config",
-                                       "--system-prompt-snapshot", "off"});
+    // Read is the only built-in tool, and only on a turn that names a project image by its path. Then the
+    // mode denies each call that would prompt, and the setting refuses reads outside the project and the
+    // folders that the user's, the organization's or a project settings file of the program add.
+    const bool opensImages = OpensImages(request);
+    arguments.insert(arguments.end(), {"--permission-prompts", "none", "--tools", opensImages ? "Read" : "",
+                                       "--strict-mcp-config", "--system-prompt-snapshot", "off"});
+    if (opensImages)
+        arguments.insert(arguments.end(), {"--permission-mode", std::string(kDenyPromptsMode), "--settings",
+                                           ReadBoundSettings()});
     if (request.Tools)
     {
-        // The server comes from the editor's file alone (--strict-mcp-config), no built-in
-        // tool is available (--tools ""), and a tool outside this list is denied without a
-        // prompt (--permission-prompts none).
+        // The server comes from the editor's file alone (--strict-mcp-config). A listed tool runs
+        // without a prompt; a call that needs no approval runs too, and any other call is denied
+        // (--permission-prompts none).
         std::string allowed;
         for (const std::string& tool : request.Tools->ToolNames)
             allowed += (allowed.empty() ? "" : ",") + ("mcp__" + request.Tools->ServerName + "__" + tool);
@@ -94,10 +182,13 @@ std::vector<std::string> ClaudeSessionProvider::TurnArguments(const AgentTurnReq
         arguments.push_back("--effort");
         arguments.push_back(request.Effort);
     }
-    if (!request.SystemPrompt.empty())
+    std::string systemPrompt = request.SystemPrompt;
+    if (opensImages)
+        systemPrompt += (systemPrompt.empty() ? "" : " ") + std::string(kOpenProjectImagesLine);
+    if (!systemPrompt.empty())
     {
         arguments.push_back("--append-system-prompt");
-        arguments.push_back(request.SystemPrompt);
+        arguments.push_back(std::move(systemPrompt));
     }
     return arguments;
 }
@@ -249,12 +340,13 @@ void ClaudeSessionProvider::ReadResult(const nlohmann::json& record, TurnState& 
 SetupStep ClaudeSessionProvider::CheckLogin(const CancelToken& cancel, SetupSurface surface) const
 {
     const CommandOutput output = RunCommand({"auth", "status"}, cancel);
-    SetupStep step{.Name = "Logged in", .State = SetupStepState::Failed, .Program = Executable(),
+    SetupStep step{.Name = std::string(kLoggedInStep), .State = SetupStepState::Failed, .Program = Executable(),
                    .ExitCode = output.ExitCode};
     if (!output.Failure.empty())
     {
         step.Found = output.Failure + ".";
         step.Fix = ProgramFix(surface);
+        step.PicksProgram = true;
         return step;
     }
 
@@ -272,7 +364,7 @@ SetupStep ClaudeSessionProvider::CheckLogin(const CancelToken& cancel, SetupSurf
     if (loggedIn == status.end() || !loggedIn->is_boolean() || !loggedIn->get<bool>())
     {
         step.Found = "Not logged in.";
-        step.Fix = LoginFix("claude auth login", surface);
+        step.Fix = TerminalFix("claude auth login", surface);
         return step;
     }
 
@@ -300,14 +392,54 @@ SetupStep ClaudeSessionProvider::CheckProgram(const CancelToken& cancel, SetupSu
     SetupStep step{.Name = "Claude Code", .State = SetupStepState::Passed, .Program = Executable(),
                    .ExitCode = output.ExitCode,
                    .FirstOutput = output.FirstOutput};
-    step.Found = "Claude Code " + VersionText(*version) + " at " + Executable() + ".";
+    step.Found = ProgramVersionText(*version) + " at " + Executable() + ".";
     const Version minimum = {kMinimumVersion[0], kMinimumVersion[1], kMinimumVersion[2]};
     if (*version < minimum)
     {
         step.State = SetupStepState::Failed;
-        step.Fix = "Claude Code " + VersionText(minimum) + " or later is required: run \"claude update\".";
+        // The setup page states the minimum once, above the steps.
+        step.Fix = TerminalFix(kUpdateCommand, surface);
+        if (surface != SetupSurface::SettingsPage)
+            step.Fix = "Needs " + ProgramVersionText(minimum) + " or later. " + step.Fix;
     }
     return step;
+}
+
+std::vector<std::filesystem::path> ClaudeSessionProvider::InstallFolders(const SearchRoots& roots) const
+{
+    std::vector<std::filesystem::path> folders;
+    if (!roots.Home.empty())
+    {
+        folders.push_back(roots.Home / ".local" / "bin");
+        folders.push_back(roots.Home / ".claude" / "local");
+    }
+    folders.insert(folders.end(), roots.SystemFolders.begin(), roots.SystemFolders.end());
+    if (!roots.AppData.empty())
+        folders.push_back(roots.AppData / "npm");
+    return folders;
+}
+
+std::string ClaudeSessionProvider::VersionRefusal(const CommandOutput& output) const
+{
+    const std::optional<Version> version = ParseVersion(output.FirstOutput);
+    if (!version)
+        return "Answered something else for \"claude --version\": this is not Claude Code. Use " + ProgramToPick() +
+               " instead.";
+    const Version minimum = {kMinimumVersion[0], kMinimumVersion[1], kMinimumVersion[2]};
+    return *version < minimum ? "Older than " + VersionText(minimum) + ". Run \"" + std::string(kUpdateCommand) +
+                                    "\" in a terminal, then click Find it again."
+                              : std::string();
+}
+
+std::string ClaudeSessionProvider::CandidateVersion(const CommandOutput& output) const
+{
+    const std::optional<Version> version = ParseVersion(output.FirstOutput);
+    return version ? ProgramVersionText(*version) : CliSessionProvider::CandidateVersion(output);
+}
+
+std::string ClaudeSessionProvider::OtherAppAt(std::string_view path) const
+{
+    return IsUnderDesktopAppFolder(path) ? std::string(kDesktopAppSentence) : std::string();
 }
 
 std::string ClaudeSessionProvider::ProgramToPick() const
@@ -324,11 +456,16 @@ std::string ClaudeSessionProvider::InstallSource() const
     return "install it from claude.com/claude-code";
 }
 
+std::string ClaudeSessionProvider::InstallProgramText() const
+{
+    return "Install Claude Code from claude.com/claude-code";
+}
+
 std::string ClaudeSessionProvider::DesktopAppHint(bool printedNothing) const
 {
     if (!printedNothing && !IsUnderDesktopAppFolder(Executable()))
         return {};
-    return "The Claude desktop app is a different program: it cannot run the editor's AI Assistant.";
+    return kDesktopAppSentence;
 }
 
 CliSessionList ClaudeSessionProvider::ListSessions(const CancelToken& cancel) const

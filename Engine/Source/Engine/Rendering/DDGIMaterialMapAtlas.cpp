@@ -213,7 +213,7 @@ void DDGIMaterialMapAtlas::Refresh()
     if (exceededLayerCeiling)
     {
         Logger::Log::Warning(
-            "DDGIMaterialMapAtlas: more than {} distinct base-colour/emissive/metallic-roughness "
+            "DDGIMaterialMapAtlas: more than {} distinct base-color/emissive/metallic-roughness "
             "textures in the scene; the excess materials bounce their flat factors",
             kMaxLayers);
     }
@@ -248,7 +248,7 @@ void DDGIMaterialMapAtlas::Refresh()
     }
     Logger::Log::Info("DDGIMaterialMapAtlas: {} map layers ({}x{} RGBA8) across {} material slots{}{}",
                       m_LayerSources.size(), kLayerSize, kLayerSize, m_RecordsByMaterialSlot.size(),
-                      AlbedoMapsEnabled() ? "" : " — base-colour maps disabled by GE_DDGI_ALBEDO_MAPS=0",
+                      AlbedoMapsEnabled() ? "" : " — base-color maps disabled by GE_DDGI_ALBEDO_MAPS=0",
                       EmissiveMapsEnabled() ? "" : " — emissive maps disabled by GE_DDGI_EMISSIVE_MAPS=0");
 }
 

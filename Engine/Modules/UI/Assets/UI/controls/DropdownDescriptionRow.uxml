@@ -1,0 +1,9 @@
+<!-- One text row of a dropdown whose option has a description (Dropdown::Option::description).
+     Dropdown instantiates it into the row: the option's label and description go into the two
+     labels, one above the other. controls/Dropdown.css styles the column and the description. -->
+<UIElement>
+  <UIElement class="dropdown-item-text dropdown-text-row-text">
+    <Label class="dropdown-item-label" />
+    <Label class="dropdown-item-description dropdown-text-row-description" />
+  </UIElement>
+</UIElement>

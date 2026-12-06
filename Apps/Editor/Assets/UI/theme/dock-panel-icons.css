@@ -67,6 +67,14 @@
 	background-image: url("editor:Icons/DockClipEditor.svg");
 }
 
+.dock-terrain-icon {
+	background-image: url("editor:Icons/terrain.svg");
+}
+
+.dock-scribe-icon {
+	background-image: url("editor:Icons/person.svg");
+}
+
 /* Primary workspace tabs read clearly from their labels alone. Keep these
    icon mappings available to the Panels launcher, but hide the icon element
    when the same class is mounted inside a dock tab. */

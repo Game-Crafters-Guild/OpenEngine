@@ -11,6 +11,7 @@
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 #include "UI/UIPrimitive.h"
+#include "UIManager/UIRenderCacheAccess.h"
 
 #include <gtest/gtest.h>
 
@@ -20,6 +21,8 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+
+using RenderCache = GameEngine::UIRenderCacheAccess::RenderCache;
 
 using GameEngine::UITesting::IsolatedUIFixture;
 
@@ -59,10 +62,11 @@ void CheckClipRadiusMatchesPaintedCorner(float scale)
 
     GameEngine::UIElement* panel = fx.Element("panel");
     ASSERT_NE(panel, nullptr);
-    ASSERT_NE(panel->m_ClipSlotIdx, 0xFFFFu) << "panel owns no clip slot; the repro never armed";
+    const RenderCache& panelCache = GameEngine::UIRenderCacheAccess::Cache(*panel);
+    ASSERT_NE(panelCache.ClipSlotIndex, 0xFFFFu) << "panel owns no clip slot; the repro never armed";
 
     const GameEngine::UI::UIClipRect* clip =
-        fx.Manager().PeekClipRectForTesting(panel->m_ClipSlotIdx);
+        fx.Manager().PeekClipRectForTesting(panelCache.ClipSlotIndex);
     ASSERT_NE(clip, nullptr);
 
     // The painted corner: the panel's own background rect.
@@ -122,10 +126,11 @@ void CheckPercentClipRadiusMatchesPaintedCorner(float scale)
 
     GameEngine::UIElement* panel = fx.Element("panel");
     ASSERT_NE(panel, nullptr);
-    ASSERT_NE(panel->m_ClipSlotIdx, 0xFFFFu) << "panel owns no clip slot; the repro never armed";
+    const RenderCache& panelCache = GameEngine::UIRenderCacheAccess::Cache(*panel);
+    ASSERT_NE(panelCache.ClipSlotIndex, 0xFFFFu) << "panel owns no clip slot; the repro never armed";
 
     const GameEngine::UI::UIClipRect* clip =
-        fx.Manager().PeekClipRectForTesting(panel->m_ClipSlotIdx);
+        fx.Manager().PeekClipRectForTesting(panelCache.ClipSlotIndex);
     ASSERT_NE(clip, nullptr);
 
     const auto rects = fx.Primitives("panel", GameEngine::UI::PrimitiveMode::Rect);

@@ -3,14 +3,18 @@
 
 #include "AssetCore/AssetEvents.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Memory/AllocationCountScope.h"
+#include "UI/BackgroundImageCache.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/Parsers/XMLParser.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
+#include "UI/UiDispatcher.h"
 
 #include <gtest/gtest.h>
 
@@ -76,6 +80,7 @@ struct BrokenImageFixture
     std::filesystem::path Root;
     std::filesystem::path ImagePath;
     JobSystem::WorkStealingThreadPool Pool{2};
+    FileSystem::FileReadQueue ReadQueue{Pool};
     AssetManager Assets;
     GUID Guid;
     std::unique_ptr<UIManager> Ui;
@@ -93,7 +98,7 @@ struct BrokenImageFixture
             std::ofstream file(ImagePath, std::ios::binary);
             file << "this is not a tga";
         }
-        if (!Assets.Initialize(Root, &Pool) || !Assets.GetRegistry().RegisterAsset(ImagePath))
+        if (!Assets.Initialize(Root, &ReadQueue) || !Assets.GetRegistry().RegisterAsset(ImagePath))
             return false;
         Guid = Assets.GetRegistry().GetAssetGUID(ImagePath);
         if (Guid.IsNull())
@@ -274,4 +279,98 @@ TEST(UIBackgroundImageFailedLoad, AnEmptyCompletionKeepsATextureThatIsAlreadyThe
                                       { answered = handle; });
     EXPECT_EQ(answered.id, kSeededTextureId);
     EXPECT_EQ(fx.Warnings.Read(), 0);
+}
+
+namespace GameEngine::UI
+{
+struct BackgroundImageCacheTestAccess
+{
+    static Rendering::TextureHandle ResolveForPaintHandle(BackgroundImageCache& cache,
+                                                          const BackgroundImageStyle& style)
+    {
+        return cache.ResolveForPaint(style, 64.0f, 64.0f, 1.0f).Handle;
+    }
+};
+} // namespace GameEngine::UI
+
+// Once a path-addressed background image is cached, re-resolving it during warm
+// paints must not heap-allocate a path key string (with or without a source alias).
+TEST(UIBackgroundImageFailedLoad, WarmPathBackgroundResolveAsksNoMemoryForPathKey)
+{
+    static std::atomic<uint64_t> s_FolderCounter{0};
+    const uint64_t stamp =
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t threadHash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("ui_bg_path_key_zero_alloc_" + std::to_string(stamp) + "_" + std::to_string(threadHash) +
+         "_" + std::to_string(s_FolderCounter.fetch_add(1)));
+
+    struct TempDirGuard
+    {
+        std::filesystem::path Path;
+        ~TempDirGuard()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(Path, ec);
+        }
+    };
+    const TempDirGuard rootGuard{root};
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::filesystem::path relPath = "icons/unit_portrait_paladin_tier3_active_icon.tga";
+    const std::filesystem::path imagePath = root / relPath;
+    std::filesystem::create_directories(imagePath.parent_path());
+    UITesting::WriteSolidTga(imagePath, 4, 4, 255, 255, 255);
+
+    JobSystem::WorkStealingThreadPool pool{2};
+    FileSystem::FileReadQueue readQueue{pool};
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
+    ASSERT_TRUE(assets.GetRegistry().RegisterAsset(imagePath));
+    const GUID guid = assets.GetRegistry().GetAssetGUID(imagePath);
+    ASSERT_FALSE(guid.IsNull());
+
+    auto dispatcher = std::make_shared<UI::UiDispatcher>();
+    UI::BackgroundImageCache cache(/*device=*/nullptr, &assets, dispatcher, {});
+
+    // Resolve and seed both an unaliased path and a source-aliased path (>32 chars to defeat SSO).
+    const std::string pathStr = relPath.generic_string();
+    ASSERT_EQ(cache.ResolvePath(pathStr), guid);
+    ASSERT_EQ(cache.ResolvePath(pathStr, "project"), guid);
+
+    Rendering::TextureHandle seeded{};
+    seeded.id = kSeededTextureId;
+    cache.SeedRasterForTesting(guid, seeded, 4, 4);
+
+    BackgroundImageStyle unaliased{};
+    unaliased.HasImage = true;
+    unaliased.Source.Kind = BackgroundImageSource::SourceKind::Path;
+    unaliased.Source.Value = pathStr;
+
+    BackgroundImageStyle aliased = unaliased;
+    aliased.Source.SourceAlias = "project";
+
+    // Warm up one paint resolve so AssetKind is cached on the entry.
+    ASSERT_EQ(UI::BackgroundImageCacheTestAccess::ResolveForPaintHandle(cache, unaliased).id,
+              kSeededTextureId);
+    ASSERT_EQ(UI::BackgroundImageCacheTestAccess::ResolveForPaintHandle(cache, aliased).id,
+              kSeededTextureId);
+
+    std::uint64_t warmAllocs = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int iteration = 0; iteration < 4; ++iteration)
+        {
+            const auto unaliasedHandle =
+                UI::BackgroundImageCacheTestAccess::ResolveForPaintHandle(cache, unaliased);
+            const auto aliasedHandle =
+                UI::BackgroundImageCacheTestAccess::ResolveForPaintHandle(cache, aliased);
+            EXPECT_EQ(unaliasedHandle.id, kSeededTextureId);
+            EXPECT_EQ(aliasedHandle.id, kSeededTextureId);
+        }
+        warmAllocs = scope.Count();
+    }
+    EXPECT_EQ(warmAllocs, 0u) << "warm path-key lookup in BackgroundImageCache allocated on the heap";
 }

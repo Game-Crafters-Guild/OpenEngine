@@ -6,12 +6,12 @@
 #include "AssetCore/Asset.h"
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
-#include "Assets/TimelineAsset.h"
 #include "Components/Animation/Animator.h"
 #include "Engine/Rendering/AnimatorScenePlayback.h"
 #include "Engine/Rendering/TimelinePlayback.h"
 
 #include <algorithm>
+#include <memory>
 #include <string>
 
 using namespace GameEngine::Components;
@@ -59,19 +59,19 @@ bool ResolveTimelinePlayback(AssetManager& am,
                              bool loop,
                              ResolvedAnimatorPlayback& out)
 {
-    SharedPtr<Asset> asset = TryAcquireTimelineAsset(am, timelineGuid);
-    auto* timelineAsset = asset ? dynamic_cast<TimelineAsset*>(asset.get()) : nullptr;
-    if (!timelineAsset)
+    std::shared_ptr<const Animation::CompiledTimeline> compiled;
+    const TimelineRequest request = RequestCompiledTimeline(am, timelineGuid, compiled);
+    if (request == TimelineRequest::Pending)
+        out.SourcePending = true;
+    if (request != TimelineRequest::Ready)
         return false;
-
-    Animation::Timeline timeline;
-    std::string error;
-    if (!LoadTimelineFromAsset(*timelineAsset, timeline, &error))
-        return false;
+    const Animation::Timeline& timeline = compiled->Content;
 
     Animation::TimelineEvaluateOptions options;
     options.Loop = loop;
-    const auto evaluated = Animation::EvaluateTimeline(timeline, sampleTimeSeconds, sampleTimeSeconds, options);
+    options.DurationOverride = compiled->Duration;
+    Animation::TimelineEvaluationResult evaluated;
+    Animation::EvaluateTimeline(timeline, sampleTimeSeconds, sampleTimeSeconds, evaluated, options);
     ResolvedTimelineAnimationClip clip;
     if (PickDominantAnimationClip(evaluated, am, clip))
     {

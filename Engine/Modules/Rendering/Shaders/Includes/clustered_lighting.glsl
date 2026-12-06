@@ -11,7 +11,7 @@
 //   binding 4: LightBuffer (SSBO, header + LightPacked[])
 //   binding 7: ViewParams (UBO, view_params.glsl)
 //
-// Binding 5 is reserved for the vertex shader CameraUBO (uV, uP, uVP, uCameraPos).
+// Binding 5 is reserved for the vertex shader CameraUBO (camera_ubo_fields.glsl).
 // ViewParams is at binding 7 to avoid the conflict.
 //
 // Optional shadow bindings (when HAS_SHADOWS is defined):
@@ -584,8 +584,7 @@ uvec3 GE_GetClusterIndex(vec2 screenPos, float linearDepth)
 vec3 GE_AccumulateClusteredLighting(
     SurfaceOutput so, // surface props (baseColor / metallic / roughness / normalWS)
     vec3 V,           // world-space view direction (surface -> camera)
-    vec3 posWS,       // world-space position (glass caustic phase only)
-    vec3 posRel,      // render-origin-relative position: local lights, their shadows, the cascades
+    vec3 posRel,      // render-origin-relative position: local lights, their shadows, the cascades, the caustic
     vec2 screenPos,   // gl_FragCoord.xy
     float linearDepth)
 {
@@ -635,7 +634,7 @@ vec3 GE_AccumulateClusteredLighting(
             // (see GE_GlassCaustic — gated by presence + NdotL, tinted by the glass, x the shadow
             // factor so there is no caustic inside an opaque shadow, and returned through the
             // receiver's own diffuse albedo). Faked C2, additive.
-            totalLight += GE_GlassCaustic(posWS, so.normalWS, dirL, ge_lastGlassPresence,
+            totalLight += GE_GlassCaustic(posRel, so.normalWS, dirL, ge_lastGlassPresence,
                                           dirTint, so.baseColor * (1.0 - so.metallic),
                                           dirCol, dirI, dirAtten);
 #endif

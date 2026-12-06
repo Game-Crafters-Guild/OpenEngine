@@ -14,14 +14,15 @@
 namespace GameEngine::Testing
 {
 
-// The engine started on an empty temporary workspace, with the CLR off. A
-// derived fixture calls SetUp first and TearDown last.
+// The engine started on an empty temporary workspace, with the CLR off. A derived fixture calls SetUp first
+// and TearDown last. TearDown restores the working directory that SetUp found before it deletes the workspace.
 class TemporaryWorkspaceEngineFixture : public testing::Test
 {
   protected:
     void SetUp() override
     {
         namespace fs = std::filesystem;
+        m_WorkingDirectory = fs::current_path();
         m_Root = fs::temp_directory_path() / ("engine-test-workspace-" + GUID::Generate().ToString());
         fs::create_directories(m_Root / "Assets");
         ScriptsConfig scripts{};
@@ -43,10 +44,12 @@ class TemporaryWorkspaceEngineFixture : public testing::Test
     {
         if (m_Initialized)
             EngineCore::GetInstance().Shutdown();
-        std::error_code ec;
-        std::filesystem::remove_all(m_Root, ec);
+        std::error_code error;
+        std::filesystem::current_path(m_WorkingDirectory, error);
+        std::filesystem::remove_all(m_Root, error);
     }
 
+    std::filesystem::path m_WorkingDirectory;
     std::filesystem::path m_Root;
     bool m_Initialized = false;
 };

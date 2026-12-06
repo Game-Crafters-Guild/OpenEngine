@@ -32,6 +32,13 @@ namespace GameEngine.Scripting
             /// <see cref="Toggle.IsChecked"/>, which announce. If the native contract ever
             /// changes to announce, this note goes with it.
             /// </para>
+            /// <para>
+            /// While the player edits the field, a write here becomes the text that Escape
+            /// restores. A write from a <see cref="TextChanging"/> handler follows the edit
+            /// instead: Escape still restores the text from before the edit. A write that
+            /// changes the text puts the caret at its end and clears the selection; a write
+            /// of the same text leaves both as they are.
+            /// </para>
             /// </summary>
             public string Text
             {
@@ -42,8 +49,11 @@ namespace GameEngine.Scripting
             /// <summary>
             /// Set the text with the explicit no-announcement contract — the write that must
             /// never be mistaken for the user typing, whatever the native notify contract of
-            /// plain SetValue is or becomes. Same name and contract as Unity's. False if the
-            /// element no longer resolves.
+            /// plain SetValue is or becomes. False if the element no longer resolves. While
+            /// the player edits the field, a write here becomes the text that Escape restores;
+            /// a write from a <see cref="TextChanging"/> handler follows the edit and does not.
+            /// A write that changes the text puts the caret at its end and clears the
+            /// selection; a write of the same text leaves both as they are.
             /// </summary>
             public bool SetValueWithoutNotify(string text)
                 => GE_UIElement_SetValueText(InstanceId, text ?? string.Empty, 0) == 0;

@@ -7,12 +7,12 @@
 #include "AbiErrors.h"
 #include "AbiQuery.h"
 #include "WebLibraryApplication.h"
-#include "WebPackReader.h"
 
 #include "Assets/AssetManager.h"
 #include "Audio/AudioTypes.h"
 #include "Core/Engine.h"
 #include "Core/EngineLoggerBridge.h"
+#include "FileSystem/Content/ContentArchive.h"
 #include "Logger/Logger.h"
 #include "Scripting/ScriptsConfig.h"
 
@@ -20,9 +20,12 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace GameEngine::WebLibrary
 {
@@ -151,12 +154,13 @@ bool FetchEnginePack()
                          kEnginePackName, status);
         return false;
     }
-    const WebPlayer::PackUnpackResult unpacked =
-        WebPlayer::UnpackWebPack(std::span<const uint8_t>(data, size), kContentRoot);
-    std::free(data);
-    if (!unpacked.Success)
+    std::string error;
+    const std::optional<std::size_t> fileCount = FileSystem::ContentArchive::UnpackImage(
+        std::span<const uint8_t>(data, size), [&data] { std::free(std::exchange(data, nullptr)); },
+        std::filesystem::temp_directory_path() / kEnginePackName, kContentRoot, error);
+    if (!fileCount)
     {
-        SetLastError("ge_create: {} is damaged: {}", kEnginePackName, unpacked.Error);
+        SetLastError("ge_create: {} is damaged: {}", kEnginePackName, error);
         return false;
     }
     return true;

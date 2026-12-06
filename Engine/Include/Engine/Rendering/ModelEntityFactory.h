@@ -44,7 +44,8 @@ struct ModelEntityResult
     // The root entity; its Transform starts at identity, places the model and
     // is never written by the model's animation. For a single rigid submesh
     // drawn once, on an unanimated node at identity, this IS the renderable
-    // entity; otherwise it is the parent with Transform only.
+    // entity; otherwise it is the parent with Transform only. Either way it
+    // carries the far mark of the model (Components::FarRepresentation).
     ECS::EntityHandle rootEntity;
 
     // All renderable entities (one per node that draws a submesh). When the

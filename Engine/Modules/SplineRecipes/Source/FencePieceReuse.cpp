@@ -60,11 +60,11 @@ void WriteSpanAddressIfChanged(ECS::World& world, ECS::EntityHandle entity, cons
 }
 
 ECS::EntityHandle SpawnPiece(ECS::World& world, ECS::EntityHandle parent,
-                             const Mathematics::Matrix4x4& invPlacerWorld, const FenceEmission& emission)
+                             const Mathematics::Matrix4x4& invPlacerFrame, const FenceEmission& emission)
 {
     ECS::Entity piece = world.Create();
     Components::Transform transform{};
-    SplineLayout::WriteParentLocalPose(transform, invPlacerWorld, *emission.Pose, emission.Axis, emission.LengthScale);
+    SplineLayout::WriteParentLocalPose(transform, invPlacerFrame, *emission.Pose, emission.Axis, emission.LengthScale);
     piece.Set(transform);
     piece.Set(emission.Source->Renderer);
     piece.Set(emission.Source->Bounds);
@@ -81,7 +81,7 @@ ECS::EntityHandle SpawnPiece(ECS::World& world, ECS::EntityHandle parent,
 } // namespace
 
 bool ReconcileFencePieces(ECS::World& world, ECS::EntityHandle parent,
-                          const Mathematics::Matrix4x4& invPlacerWorld,
+                          const Mathematics::Matrix4x4& invPlacerFrame,
                           std::span<const FenceEmission> emissions,
                           std::vector<FencePieceEntity>& pieces)
 {
@@ -104,7 +104,7 @@ bool ReconcileFencePieces(ECS::World& world, ECS::EntityHandle parent,
         auto match = byIdentity.find(emission.Identity);
         if (match == byIdentity.end() || match->second.empty())
         {
-            next.push_back({SpawnPiece(world, parent, invPlacerWorld, emission), emission.Identity,
+            next.push_back({SpawnPiece(world, parent, invPlacerFrame, emission), emission.Identity,
                             emission.Signature});
             spawnedOrDestroyed = true;
             continue;
@@ -114,7 +114,7 @@ bool ReconcileFencePieces(ECS::World& world, ECS::EntityHandle parent,
         claimed[index] = 1u;
         const FencePieceEntity& kept = pieces[index];
         if (auto* t = world.GetComponentForWrite<Components::Transform>(kept.Entity))
-            SplineLayout::WriteParentLocalPose(*t, invPlacerWorld, *emission.Pose, emission.Axis, emission.LengthScale);
+            SplineLayout::WriteParentLocalPose(*t, invPlacerFrame, *emission.Pose, emission.Axis, emission.LengthScale);
         if (kept.Signature != emission.Signature)
         {
             world.AddComponentImmediate(kept.Entity, emission.Source->Renderer);

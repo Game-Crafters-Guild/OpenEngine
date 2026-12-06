@@ -226,6 +226,12 @@ void EnginePluginRegistry::RegisterSceneSchemas()
         plugin->RegisterSceneSchemas();
 }
 
+void EnginePluginRegistry::RegisterWorldHooks(ECS::World& world)
+{
+    for (IEnginePlugin* plugin : GetEnabledPlugins())
+        plugin->RegisterWorldHooks(world);
+}
+
 void EnginePluginRegistry::RegisterRenderPipelineNodes(EnginePluginContext& context)
 {
     for (IEnginePlugin* plugin : GetEnabledPlugins())

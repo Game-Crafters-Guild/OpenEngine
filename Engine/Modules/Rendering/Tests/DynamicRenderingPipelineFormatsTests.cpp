@@ -39,7 +39,7 @@ TEST(DynamicRenderingPipelineFormats, OffscreenRGBA8WritesRed)
     {
         auto cl = dev->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
-        const float red[4] = {1.f, 0.f, 0.f, 1.f};
+        const GameEngine::ColorLinear red(1.0f, 0.0f, 0.0f, 1.0f);
         cl->ClearColorImageSubresource(th, /*mip*/0, /*layer*/0, red);
         // Transition to sample from
         cl->Barrier(ResourceBarrier::CreateTextureBarrier(

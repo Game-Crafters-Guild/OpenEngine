@@ -10,6 +10,7 @@
 #include "Editor/Entities/EditorECSHelpers.h"
 #include "Editor/Entities/EntityDuplicate.h"
 #include "Editor/Hierarchy/EntityNameEdit.h"
+#include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityIcon.h"
 #include "Editor/Registries/EditorPluginRegistry.h"
 #include "EditorChangeNotifications.h"
@@ -40,7 +41,7 @@
 #include "SceneViewNoticeRecorder.h"
 #include "Thumbnails/IThumbnailProvider.h"
 #include "UndoRedo/DuplicateEntitiesCommand.h"
-#include "UndoRedo/MultiEntityComponentSnapshot.h"
+#include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/SceneViewDropUndoCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -49,6 +50,7 @@
 #include "AssetCore/AssetTypes.h"
 #include "Components/Hierarchy.h"
 #include "Components/HierarchyQueries.h"
+#include "Components/MathReflectionTraits.h"
 #include "Components/Name.h"
 #include "Components/PrefabInstance.h"
 #include "Components/Rendering/Light.h"
@@ -59,6 +61,7 @@
 #include "Components/Spline/SplinePaving.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
+#include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
@@ -67,7 +70,9 @@
 #include "Input/KeyCodes.h"
 #include "Scene/AssetManagerSceneResolver.h"
 #include "Scene/PrefabAuthoring.h"
+#include "Scene/ReflectionSceneSchema.h"
 #include "Scene/SceneIO.h"
+#include "Scene/SceneSchemaRegistry.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextField.h"
@@ -93,8 +98,32 @@
 
 using namespace GameEngine;
 
+// A component with a reflected world position field: no engine component saves one through reflection.
+struct PrefabWorldPositionProbe
+{
+    Mathematics::WorldPosition Point;
+};
+GE_REFLECT(PrefabWorldPositionProbe, Point);
+
 namespace
 {
+
+// The registries are process-wide, so the probe joins them once.
+void EnsureWorldPositionProbeRegistered()
+{
+    static const bool registered = []
+    {
+        const auto type = ECS::GetComponentTypeId<PrefabWorldPositionProbe>();
+        ECS::ComponentFieldRegistry::Register(type, ECS::Reflection<PrefabWorldPositionProbe>::Fields,
+                                              ECS::ComponentTypeName<PrefabWorldPositionProbe>());
+        const PrefabWorldPositionProbe defaults{};
+        ECS::ComponentFactory::RegisterDefaultBytes(type, &defaults, sizeof(defaults), true);
+        Scene::SceneSchemaRegistry::Register(
+            std::make_unique<Scene::ReflectionSceneSchema>(type, "PrefabWorldPositionProbe"));
+        return true;
+    }();
+    ASSERT_TRUE(registered);
+}
 
 constexpr std::string_view kCratePrefab = "[prefab version=1]\n"
                                           "[entity id=\"root\"]\n"
@@ -221,7 +250,7 @@ TEST_F(PrefabPlaceTests, TheDropIsOneUndoStepNamedForThePrefab)
         Editor::SceneViewDropUndoCommand::NameFor(world, roots), &world, nullptr, roots,
         std::vector<UI::Interaction::ItemId>{}, 0, std::vector<UI::Interaction::ItemId>{}, 0, nullptr));
     ASSERT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.PeekUndoName(), "Place Crate");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Place Crate");
 
     undo.Undo();
     EXPECT_EQ(CountInstances(world), 0u);
@@ -298,7 +327,7 @@ TEST_F(PrefabPlaceTests, CreatePrefabIsOneUndoStepThatDeletesAndRewritesTheFile)
     const GUID prefab = command->GetPrefab();
     Editor::UndoRedoService undo;
     undo.CommitAlreadyApplied(std::move(command));
-    EXPECT_STREQ(undo.PeekUndoName(), "Create Prefab Crate");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Create Prefab Crate");
     ASSERT_TRUE(std::filesystem::exists(file));
     EXPECT_EQ(world.GetComponent<Components::SceneEntityTag>(lid)->View(), "crate.lid");
 
@@ -623,13 +652,6 @@ TEST_F(PrefabPlaceTests, EnterInTheCreatePrefabNameCreatesAndEscapeCancels)
 namespace
 {
 
-// The tree id of a Hierarchy row: the entity index in the low bits, its version above them.
-std::uint64_t HierarchyTreeId(ECS::EntityHandle entity)
-{
-    return (static_cast<std::uint32_t>(entity.index) & ECS::kEntityIndexMask) |
-           ((static_cast<std::uint32_t>(entity.version) & ECS::kEntityVersionMask) << ECS::kEntityIndexBits);
-}
-
 UI::Interaction::DropRequest HierarchyDrag(std::vector<std::uint64_t> treeIds)
 {
     UI::Interaction::DropRequest request;
@@ -657,7 +679,7 @@ TEST_F(PrefabPlaceTests, AHierarchyEntityDroppedOnAnAssetsFolderCreatesThePrefab
     editor.UndoRedo = &undo;
     const auto& registry = Editor::AssetsFolderDropRegistry::Get();
 
-    const UI::Interaction::DropRequest request = HierarchyDrag({HierarchyTreeId(sphere)});
+    const UI::Interaction::DropRequest request = HierarchyDrag({Editor::EncodeHierarchyTreeId(sphere)});
     const Editor::AssetsFolderDrop drop{request, m_Folder, &editor};
     ASSERT_TRUE(registry.Accepts(request.payload.TypeId));
     const UI::Interaction::DropFeedback feedback = registry.CanDrop(drop);
@@ -667,10 +689,10 @@ TEST_F(PrefabPlaceTests, AHierarchyEntityDroppedOnAnAssetsFolderCreatesThePrefab
     const std::filesystem::path file = m_Folder / "Sphere.prefab";
     ASSERT_TRUE(std::filesystem::exists(file)) << "the drop writes the prefab in its folder, with no dialog";
     ASSERT_NE(world.GetComponent<Components::PrefabInstance>(sphere), nullptr);
-    EXPECT_STREQ(undo.PeekUndoName(), "Create Prefab Sphere");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Create Prefab Sphere");
     EXPECT_FALSE(registry.CanDrop(drop).Allowed) << "an instance is part of a prefab already";
 
-    const UI::Interaction::DropRequest secondRequest = HierarchyDrag({HierarchyTreeId(second)});
+    const UI::Interaction::DropRequest secondRequest = HierarchyDrag({Editor::EncodeHierarchyTreeId(second)});
     registry.PerformDrop({secondRequest, m_Folder, &editor});
     EXPECT_TRUE(std::filesystem::exists(m_Folder / "Sphere (1).prefab")) << "a name in use gets a number";
     ASSERT_NE(world.GetComponent<Components::PrefabInstance>(second), nullptr);
@@ -703,7 +725,7 @@ TEST_F(PrefabPlaceTests, ADropCreateWithAnOutsideReferenceSaysWhatItKeepsAndRetu
     editor.UndoRedo = &undo;
     Editor::TestStubs::LastSceneViewNotice().clear();
 
-    const UI::Interaction::DropRequest request = HierarchyDrag({HierarchyTreeId(rig)});
+    const UI::Interaction::DropRequest request = HierarchyDrag({Editor::EncodeHierarchyTreeId(rig)});
     const std::vector<std::filesystem::path> written =
         Editor::AssetsFolderDropRegistry::Get().PerformDrop({request, m_Folder, &editor});
 
@@ -717,11 +739,11 @@ TEST_F(PrefabPlaceTests, ADropCreateWithAnOutsideReferenceSaysWhatItKeepsAndRetu
     Editor::TestStubs::LastSceneViewNotice().clear();
     const ECS::EntityHandle crate = CreateTagged(world, "Crate", "crate", {});
     EXPECT_EQ(Editor::AssetsFolderDropRegistry::Get().PerformDrop(
-                  {HierarchyDrag({HierarchyTreeId(crate)}), m_Folder, &editor}),
+                  {HierarchyDrag({Editor::EncodeHierarchyTreeId(crate)}), m_Folder, &editor}),
               std::vector<std::filesystem::path>{m_Folder / "Crate.prefab"});
     EXPECT_TRUE(Editor::TestStubs::LastSceneViewNotice().empty()) << "no outside reference, no notice";
     EXPECT_TRUE(Editor::AssetsFolderDropRegistry::Get()
-                    .PerformDrop({HierarchyDrag({HierarchyTreeId(crate)}), m_Folder, &editor})
+                    .PerformDrop({HierarchyDrag({Editor::EncodeHierarchyTreeId(crate)}), m_Folder, &editor})
                     .empty())
         << "a refused drop writes no file";
 }
@@ -1115,7 +1137,7 @@ TEST_F(PrefabPlaceTests, UnpackFromTheMenuIsOneUndoStepAndTheRedoUnpacksAgain)
     ASSERT_NE(unpack, 0u);
     EXPECT_TRUE(Editor::EditorPluginRegistry::Get().HandleHierarchyCommand(unpack, CommandContext(world, crate, undo)));
     EXPECT_EQ(CountInstances(world), 0u);
-    EXPECT_STREQ(undo.PeekUndoName(), "Unpack Crate");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Unpack Crate");
     EXPECT_EQ(undo.GetUndoCount(), 1u);
     EXPECT_NE(TagOf(world, FirstChildOf(world, crate)), lidTag);
 
@@ -1129,7 +1151,7 @@ TEST_F(PrefabPlaceTests, UnpackFromTheMenuIsOneUndoStepAndTheRedoUnpacksAgain)
     ASSERT_NE(completely, 0u);
     undo.Undo();
     EXPECT_TRUE(Editor::EditorPluginRegistry::Get().HandleHierarchyCommand(completely, CommandContext(world, crate, undo)));
-    EXPECT_STREQ(undo.PeekUndoName(), "Unpack Completely Crate");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Unpack Completely Crate");
     EXPECT_EQ(CountInstances(world), 0u);
 }
 
@@ -1176,16 +1198,17 @@ TEST_F(PrefabPlaceTests, ADuplicateOfAnInstanceIsAnInstanceWithItsOverridesInOne
     EXPECT_EQ(CountInstances(world), 2u);
     EXPECT_NE(TagOf(world, copy), TagOf(world, crate));
     EXPECT_EQ(TagOf(world, copyLid), TagOf(world, copy) + ".lid");
+    Components::ParentRelationIndex parentIndex;
     std::vector<Scene::PrefabInstanceEntity> described;
-    ASSERT_TRUE(Scene::DescribePrefabInstance(world, copy, described));
+    ASSERT_TRUE(Scene::DescribePrefabInstance(world, copy, parentIndex, described));
     ASSERT_EQ(described.size(), 2u);
     EXPECT_TRUE(described[1].HasOverrides()) << "the copy keeps the renamed lid";
     EXPECT_FALSE(described[1].AddedOnInstance);
 
     Editor::UndoRedoService undo;
     std::vector<ECS::EntityHandle> clones{copy, copyLid};
-    undo.CommitAlreadyApplied(std::make_unique<Editor::DuplicateEntitiesCommand>("Duplicate", &world, nullptr,
-                                                                                 clones, nullptr, nullptr));
+    undo.CommitAlreadyApplied(std::make_unique<Editor::DuplicateEntitiesCommand>(
+        "Duplicate", Editor::NewEntitiesKind::Duplicated, &world, nullptr, clones, nullptr, nullptr));
     undo.Undo();
     EXPECT_EQ(CountInstances(world), 1u);
     undo.Redo();
@@ -1212,7 +1235,8 @@ TEST_F(PrefabPlaceTests, SeveralRootsDroppedOnAFolderBecomeOnePrefabEachInOneUnd
     const auto& registry = Editor::AssetsFolderDropRegistry::Get();
 
     const UI::Interaction::DropRequest request = HierarchyDrag(
-        {HierarchyTreeId(crate), HierarchyTreeId(lid), HierarchyTreeId(barrel), HierarchyTreeId(second)});
+        {Editor::EncodeHierarchyTreeId(crate), Editor::EncodeHierarchyTreeId(lid),
+         Editor::EncodeHierarchyTreeId(barrel), Editor::EncodeHierarchyTreeId(second)});
     const Editor::AssetsFolderDrop drop{request, m_Folder, &editor};
     const UI::Interaction::DropFeedback feedback = registry.CanDrop(drop);
     ASSERT_TRUE(feedback.Allowed) << feedback.Reason;
@@ -1223,7 +1247,7 @@ TEST_F(PrefabPlaceTests, SeveralRootsDroppedOnAFolderBecomeOnePrefabEachInOneUnd
     EXPECT_TRUE(std::filesystem::exists(m_Folder / "Crate (1).prefab")) << "a name in use gets a number";
     EXPECT_EQ(CountInstances(world), 3u) << "the lid is part of the crate's prefab";
     EXPECT_EQ(world.GetComponent<Components::PrefabInstance>(lid), nullptr);
-    EXPECT_STREQ(undo.PeekUndoName(), "Create 3 Prefabs");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Create 3 Prefabs");
     EXPECT_EQ(undo.GetUndoCount(), 1u);
     EXPECT_FALSE(registry.CanDrop(drop).Allowed) << "an instance is part of a prefab already";
 
@@ -1604,7 +1628,7 @@ TEST_F(PrefabPlaceTests, TheTransformRowOfAMovedChildIsMarkedAndItsMenuOffersApp
 
     menu->Invoke(EditorTesting::CapturedCommand(*menu, "Revert to prefab value"));
     EXPECT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.PeekUndoName(), "Revert Local Position") << "the undo step names the row";
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Revert Local Position") << "the undo step names the row";
     EXPECT_DOUBLE_EQ(world.GetComponent<Components::Transform>(lid)->GetPosition().Y, 0.0);
     undo.Undo();
     EXPECT_DOUBLE_EQ(world.GetComponent<Components::Transform>(lid)->GetPosition().Y, 5.0);
@@ -1647,7 +1671,7 @@ TEST_F(PrefabPlaceTests, TheMeshRendererRowOfAnOverriddenFieldIsMarkedAndItsMenu
 
     menu->Invoke(EditorTesting::CapturedCommand(*menu, "Revert to prefab value"));
     EXPECT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.PeekUndoName(), "Revert Receive Shadows");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Revert Receive Shadows");
     EXPECT_TRUE(world.GetComponent<Components::MeshRenderer>(lid)->receiveShadows);
 }
 
@@ -2402,7 +2426,7 @@ void CommitIntensity(ECS::World& world, ECS::EntityHandle entity, Editor::UndoRe
     const ECS::ComponentTypeId probeType = ECS::GetComponentTypeId<Components::ReflectionProbe>();
     auto edit = undo.BeginInteractiveEdit(
         "Set Intensity",
-        Editor::MultiEntityUndo::MakeComponentSnapshotTarget(&world, {entity}, probeType, &Notifications(), "Intensity"));
+        Editor::MultiEntityUndo::MakeComponentSnapshotTarget(&world, {entity}, probeType, &Notifications()));
     world.GetComponentForWrite<Components::ReflectionProbe>(entity)->Intensity = intensity;
     edit.Commit();
 }
@@ -2526,14 +2550,29 @@ TEST_F(PrefabPlaceTests, TheRowMenuRevertsAFieldAndAStaleOverrideIsRefusedWithAN
     const ECS::ComponentTypeId probeType = ECS::GetComponentTypeId<Components::ReflectionProbe>();
 
     Editor::UndoRedoService undo;
+    Editor::SceneDocumentManager document;
+    document.SetWorld(&world);
+    document.SetUndoRedoService(&undo);
+    document.SetChangeNotifications(&Notifications());
+    document.MarkClean();
     std::vector<OverrideMenuEntry> menu = OverrideMenuOf(world, lid, probeType, "Intensity", undo);
     ASSERT_EQ(menu.size(), 2u);
     menu[1].Run();
     EXPECT_EQ(undo.GetUndoCount(), 1u);
     EXPECT_FLOAT_EQ(IntensityOf(world, lid), 1.0f);
+    EXPECT_TRUE(document.IsDirty());
     EXPECT_FALSE(InspectorRegistry::Get().QueryComponentOverrides(world, lid, probeType).Overridden);
     undo.Undo();
     EXPECT_FLOAT_EQ(IntensityOf(world, lid), 2.0f);
+    EXPECT_FALSE(document.IsDirty());
+    undo.Redo();
+    document.MarkClean();
+    undo.Undo();
+    EXPECT_TRUE(document.IsDirty());
+    undo.Redo();
+    EXPECT_FALSE(document.IsDirty());
+    undo.Undo();
+    document.MarkClean();
 
     menu = OverrideMenuOf(world, lid, probeType, "Intensity", undo);
     ASSERT_EQ(menu.size(), 2u);
@@ -2548,6 +2587,7 @@ TEST_F(PrefabPlaceTests, TheRowMenuRevertsAFieldAndAStaleOverrideIsRefusedWithAN
     menu[1].Run();
     EXPECT_EQ(Editor::TestStubs::LastSceneViewNotice(), "Reflection Probe Intensity is not in the prefab.");
     EXPECT_EQ(undo.GetUndoCount(), steps);
+    EXPECT_FALSE(document.IsDirty());
 }
 
 // Design 2.6: a field set back to the prefab's value at a commit keeps a record, so its row keeps the mark, the
@@ -2595,6 +2635,84 @@ TEST_F(PrefabPlaceTests, AFieldSetBackToThePrefabValueStaysAnOverrideUntilTheRow
     EXPECT_TRUE(InspectorRegistry::Get().QueryComponentOverrides(world, lid, probeType).IsFieldOverridden("Intensity"));
     undo.Redo();
     EXPECT_FALSE(InspectorRegistry::Get().QueryComponentOverrides(world, lid, probeType).Overridden);
+}
+
+namespace
+{
+
+// A frame whose beam holds a shear.
+constexpr std::string_view kShearedFramePrefab =
+    "[prefab version=1]\n"
+    "[entity id=\"root\"]\n"
+    "Name.value = \"Frame\"\n"
+    "[entity id=\"beam\" parent=\"root\"]\n"
+    "Name.value = \"Beam\"\n"
+    "Transform.position = (0, 1, 0)\n"
+    "Transform.basis = (1.4142135, 0.70710677, 0, -1.4142135, 0.70710677, 0, 0, 0, 1)\n";
+
+// Gives the beam at the frame's position a turn of 30 degrees about +Z with the scale (1, 1, 1): a rotation and a
+// scale in the place of the prefab's shear.
+void TurnBeam(ECS::World& world, ECS::EntityHandle beam)
+{
+    *world.GetComponentForWrite<Components::Transform>(beam) = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{0.0, 1.0, 0.0},
+        Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3{0.0f, 0.0f, 1.0f}, Mathematics::ToRadians(30.0f)),
+        Mathematics::Vector3{1.0f, 1.0f, 1.0f});
+}
+
+// The rotation and the scale overrides of `beam`.
+std::vector<Scene::PrefabOverrideTarget> RotationAndScaleOf(ECS::EntityHandle beam)
+{
+    return {{beam, {Scene::PrefabOverrideKind::Field, "Transform", "rotation"}},
+            {beam, {Scene::PrefabOverrideKind::Field, "Transform", "scale"}}};
+}
+
+// The count of `targets` that have a record; the records stay as they are.
+std::size_t CountRecords(ECS::World& world, std::span<const Scene::PrefabOverrideTarget> targets)
+{
+    const std::vector<Scene::PrefabOverrideTarget> held = Scene::ForgetPrefabOverrides(world, targets);
+    Scene::RecordPrefabOverrides(world, held);
+    return held.size();
+}
+
+} // namespace
+
+// The undo of an Apply or a Revert of a Transform field across the two forms gives back the record of each field of
+// the form, and the redo drops them again: the step drops the records of the rotation and the scale, not only of the
+// rotation that it names.
+TEST_F(PrefabPlaceTests, TheUndoOfAnApplyOrARevertAcrossTheTwoFormsGivesBackTheRecordOfEachFieldOfTheForm)
+{
+    const std::filesystem::path file = WriteAsset("ShearedFrame.prefab", kShearedFramePrefab);
+    ECS::World world;
+    const ECS::EntityHandle applier = PlaceAt(world, file, 0.0f, 0.0f, 0.0f);
+    const ECS::EntityHandle reverter = PlaceAt(world, file, 4.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(applier.IsValid() && reverter.IsValid());
+    Editor::UndoRedoService undo;
+
+    const ECS::EntityHandle revertedBeam = FindChild(world, reverter);
+    TurnBeam(world, revertedBeam);
+    const std::vector<Scene::PrefabOverrideTarget> revertedForm = RotationAndScaleOf(revertedBeam);
+    ASSERT_EQ(Scene::RecordPrefabOverrides(world, revertedForm).size(), 2u);
+    Editor::RevertPrefabOverridesAsOneStep(world, std::span(revertedForm).first(1), &undo, &Notifications(), "Revert");
+    EXPECT_EQ(CountRecords(world, revertedForm), 0u);
+    undo.Undo();
+    EXPECT_EQ(CountRecords(world, revertedForm), 2u) << "the undo of the revert";
+    undo.Redo();
+    EXPECT_EQ(CountRecords(world, revertedForm), 0u) << "the redo of the revert";
+    undo.Undo();
+
+    const ECS::EntityHandle applierBeam = FindChild(world, applier);
+    TurnBeam(world, applierBeam);
+    const std::vector<Scene::PrefabOverrideTarget> appliedForm = RotationAndScaleOf(applierBeam);
+    ASSERT_EQ(Scene::RecordPrefabOverrides(world, appliedForm).size(), 2u);
+    Editor::ApplyPrefabOverridesAsOneStep(world, std::span(appliedForm).first(1), &undo, &Notifications(), "Apply");
+    ASSERT_NE(ReadFileText(file).find("Transform.rotation = "), std::string::npos) << ReadFileText(file);
+    EXPECT_EQ(CountRecords(world, appliedForm), 0u);
+    undo.Undo();
+    EXPECT_EQ(ReadFileText(file), std::string(kShearedFramePrefab));
+    EXPECT_EQ(CountRecords(world, appliedForm), 2u) << "the undo of the apply";
+    undo.Redo();
+    EXPECT_EQ(CountRecords(world, appliedForm), 0u) << "the redo of the apply";
 }
 
 // Design 2.6: the record a commit writes joins the commit's undo step, so two undos give back the state before two
@@ -2694,7 +2812,7 @@ TEST_F(PrefabPlaceTests, AMultiEntityCommitGivesARecordToEachEntity)
         const std::vector<ECS::EntityHandle> lids = {firstLid, secondLid};
         auto edit = undo.BeginInteractiveEdit(
             "Set Intensity",
-            Editor::MultiEntityUndo::MakeComponentSnapshotTarget(&world, lids, probeType, &Notifications(), "Intensity"));
+            Editor::MultiEntityUndo::MakeComponentSnapshotTarget(&world, lids, probeType, &Notifications()));
         world.GetComponentForWrite<Components::ReflectionProbe>(firstLid)->Intensity = intensity;
         world.GetComponentForWrite<Components::ReflectionProbe>(secondLid)->Intensity = intensity;
         edit.Commit();
@@ -2764,7 +2882,7 @@ TEST_F(PrefabPlaceTests, ACancelledEditGivesNoRecord)
         auto edit = undo.BeginInteractiveEdit(
             "Set Intensity", Editor::MultiEntityUndo::MakeComponentSnapshotTarget(
                                  &world, {lid}, ECS::GetComponentTypeId<Components::ReflectionProbe>(),
-                                 &Notifications(), "Intensity"));
+                                 &Notifications()));
         world.GetComponentForWrite<Components::ReflectionProbe>(lid)->Intensity = 3.0f;
         edit.Cancel();
     }
@@ -3192,6 +3310,55 @@ TEST_F(PrefabPlaceTests, TheOverridesListShowsEveryValueOfAFloatArrayField)
     EXPECT_EQ(model.Groups[0].Rows[0].PrefabValue, "(1, 0.5, 0.25)");
 }
 
+// A world position field loads from the prefab and shows the prefab's value in doubles, 300 km out.
+TEST_F(PrefabPlaceTests, TheOverridesListShowsTheExactValueOfAWorldPositionField)
+{
+    EnsureWorldPositionProbeRegistered();
+    UIRegistration::RegisterBuiltInControls();
+    Editor::RegisterPrefabEditor(Notifications(), nullptr, nullptr, {}, {});
+    const std::filesystem::path file = WriteAsset("Beacon.prefab", "[prefab version=1]\n"
+                                                                   "[entity id=\"root\"]\n"
+                                                                   "PrefabWorldPositionProbe.Point = (300000.1234, -2.5, 0)\n");
+    ECS::World world;
+    const ECS::EntityHandle root = PlaceAt(world, file, 0.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(root.IsValid());
+    auto* probe = world.GetComponentForWrite<PrefabWorldPositionProbe>(root);
+    ASSERT_NE(probe, nullptr);
+    EXPECT_EQ(probe->Point, (Mathematics::WorldPosition{300000.1234, -2.5, 0.0}));
+    probe->Point.Y = 4.0;
+    Editor::NotifyWorldStructure(&Notifications(), &world);
+
+    const Editor::PrefabOverridesListModel model = Editor::PrefabOverridesListModel::Describe(world, root, {});
+    ASSERT_EQ(model.Groups.size(), 1u);
+    ASSERT_EQ(model.Groups[0].Rows.size(), 1u);
+    EXPECT_EQ(model.Groups[0].Rows[0].PrefabValue, "(300000.1234, -2.5, 0)");
+}
+
+// A Transform row shows the prefab's position in doubles, 300 km out, where a float steps by 31.25 mm.
+TEST_F(PrefabPlaceTests, TheOverridesListShowsTheExactPositionOfATransformRow)
+{
+    UIRegistration::RegisterBuiltInControls();
+    Editor::RegisterPrefabEditor(Notifications(), nullptr, nullptr, {}, {});
+    const std::filesystem::path file = WriteAsset("Post.prefab", "[prefab version=1]\n"
+                                                                 "[entity id=\"root\"]\n"
+                                                                 "[entity id=\"post\" parent=\"root\"]\n"
+                                                                 "Name.value = \"Post\"\n"
+                                                                 "Transform.position = (300000.012, 2, 300000.007)\n");
+    ECS::World world;
+    const ECS::EntityHandle root = PlaceAt(world, file, 0.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(root.IsValid());
+    const ECS::EntityHandle post = FindChild(world, root);
+    ASSERT_TRUE(post.IsValid());
+    world.GetComponentForWrite<Components::Transform>(post)->Position.Y = 4.0;
+    Editor::NotifyWorldStructure(&Notifications(), &world);
+
+    const Editor::PrefabOverridesListModel model = Editor::PrefabOverridesListModel::Describe(world, post, {});
+    ASSERT_EQ(model.Groups.size(), 1u);
+    ASSERT_EQ(model.Groups[0].Rows.size(), 1u);
+    EXPECT_EQ(model.Groups[0].Rows[0].Label, "Transform: Local Position");
+    EXPECT_EQ(model.Groups[0].Rows[0].PrefabValue, "(300000.012, 2, 300000.007)");
+}
+
 // B1: only the loader's orphaned overrides are stale rows, one amber group for each address the prefab does not
 // have. A fault in the prefab file and a removal of a component that no loaded module registers are no rows.
 TEST_F(PrefabPlaceTests, OnlyTheLoadersOrphanedOverridesAreStaleRows)
@@ -3424,6 +3591,11 @@ TEST_F(PrefabPlaceTests, RevertAllAndApplyAllAreOneUndoStepEach)
     Editor::NotifyWorldStructure(&Notifications(), &world);
     const ECS::EntityHandle other = PlaceAt(world, file, 4.0f, 0.0f, 0.0f);
     Editor::UndoRedoService undo;
+    Editor::SceneDocumentManager document;
+    document.SetWorld(&world);
+    document.SetUndoRedoService(&undo);
+    document.SetChangeNotifications(&Notifications());
+    document.MarkClean();
     Editor::PrefabOverridesListReopen reopen;
     const Editor::PrefabOverridesListContext context{{}, {}, &reopen};
     Editor::PrefabBar bar(world, instance.Root, &Notifications(), &undo, context, {}, {}, {});
@@ -3436,6 +3608,7 @@ TEST_F(PrefabPlaceTests, RevertAllAndApplyAllAreOneUndoStepEach)
     ASSERT_TRUE(revertAll && applyAll);
 
     revertAll->TriggerClick();
+    EXPECT_TRUE(document.IsDirty());
     EXPECT_EQ(undo.GetUndoCount(), 1u);
     EXPECT_FALSE(world.HasComponent<Components::ReflectionProbe>(instance.Root));
     EXPECT_FLOAT_EQ(IntensityOf(world, instance.Lid), 1.0f);
@@ -3450,6 +3623,7 @@ TEST_F(PrefabPlaceTests, RevertAllAndApplyAllAreOneUndoStepEach)
     ASSERT_NE(OverridesListOf(rebuilt), nullptr);
     EXPECT_TRUE(OverridesListOf(rebuilt)->IsPopupOpen()) << "a rebuilt bar opens the list again";
     undo.Undo();
+    EXPECT_FALSE(document.IsDirty());
     EXPECT_TRUE(world.HasComponent<Components::ReflectionProbe>(instance.Root));
     EXPECT_FLOAT_EQ(IntensityOf(world, instance.Lid), 2.0f);
     EXPECT_FALSE(world.HasComponent<Components::ReflectionProbe>(instance.Base));
@@ -3574,4 +3748,66 @@ TEST_F(PrefabPlaceTests, TheOverridesListOffersNoActionInPlayMode)
     EXPECT_EQ(BarText(*list, "prefab-overrides-note"), "Stop Play mode to apply or revert.");
     EXPECT_TRUE(list->FindById("prefab-overrides-revert-all"_sid)->HasClass("hidden"));
     EXPECT_TRUE(list->FindById("prefab-overrides-apply-all"_sid)->HasClass("hidden"));
+}
+
+TEST_F(PrefabPlaceTests, ApplyingOverridesOwnsTheSceneRevisionAcrossSave)
+{
+    Editor::RegisterPrefabEditor(Notifications(), nullptr, nullptr, {}, {});
+    const auto file = WriteAsset("Probe.prefab", kProbePrefab);
+    ECS::World world;
+    const auto first = PlaceAt(world, file, 0.0f, 0.0f, 0.0f);
+    const auto second = PlaceAt(world, file, 4.0f, 0.0f, 0.0f);
+    const auto lid = FindChild(world, first);
+    world.GetComponentForWrite<Components::ReflectionProbe>(lid)->Intensity = 2.0f;
+    Notifications().NotifyComponentCommit<Components::ReflectionProbe>(&world, lid);
+    Editor::UndoRedoService undo;
+    Editor::SceneDocumentManager document;
+    document.SetWorld(&world);
+    document.SetUndoRedoService(&undo);
+    document.SetChangeNotifications(&Notifications());
+    document.MarkClean();
+    const auto menu = OverrideMenuOf(world, lid, ECS::GetComponentTypeId<Components::ReflectionProbe>(), "Intensity", undo);
+    ASSERT_EQ(menu.size(), 2u);
+    menu.front().Run();
+    EXPECT_TRUE(document.IsDirty());
+    undo.Undo();
+    EXPECT_FALSE(document.IsDirty());
+    undo.Redo();
+    document.MarkClean();
+    undo.Undo();
+    EXPECT_TRUE(document.IsDirty());
+    undo.Redo();
+    EXPECT_FALSE(document.IsDirty());
+    EXPECT_FLOAT_EQ(IntensityOf(world, FindChild(world, second)), 2.0f);
+}
+
+TEST_F(PrefabPlaceTests, ApplyingOverridesSettlesTheOpenPreviewBeforeUpdatingAnotherInstance)
+{
+    Editor::RegisterPrefabEditor(Notifications(), nullptr, nullptr, {}, {});
+    const auto file = WriteAsset("Probe.prefab", kProbePrefab);
+    ECS::World world;
+    const auto first = PlaceAt(world, file, 0.0f, 0.0f, 0.0f);
+    const auto second = PlaceAt(world, file, 4.0f, 0.0f, 0.0f);
+    const auto firstLid = FindChild(world, first);
+    const auto secondLid = FindChild(world, second);
+    const float original = IntensityOf(world, secondLid);
+    Editor::UndoRedoService undo;
+    auto target = Editor::MultiEntityUndo::MakeComponentSnapshotTarget(
+        &world, {firstLid, secondLid}, ECS::GetComponentTypeId<Components::ReflectionProbe>(), &Notifications());
+    auto preview = undo.BeginInteractiveEdit("Preview Probe Intensity", std::move(target));
+    preview.Preview([&world, firstLid]() {
+        world.GetComponentForWrite<Components::ReflectionProbe>(firstLid)->Intensity = 2.0f;
+    });
+    Notifications().NotifyComponentCommit<Components::ReflectionProbe>(&world, firstLid);
+    const auto menu = OverrideMenuOf(world, firstLid, ECS::GetComponentTypeId<Components::ReflectionProbe>(), "Intensity", undo);
+    ASSERT_EQ(menu.size(), 2u);
+    menu.front().Run();
+    ASSERT_FLOAT_EQ(IntensityOf(world, secondLid), 2.0f);
+    undo.Undo();
+    undo.Undo();
+    undo.Redo();
+    EXPECT_FLOAT_EQ(IntensityOf(world, firstLid), 2.0f);
+    EXPECT_FLOAT_EQ(IntensityOf(world, secondLid), original);
+    undo.Redo();
+    EXPECT_FLOAT_EQ(IntensityOf(world, secondLid), 2.0f);
 }

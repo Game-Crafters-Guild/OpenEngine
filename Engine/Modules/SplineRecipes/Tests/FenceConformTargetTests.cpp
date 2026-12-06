@@ -211,7 +211,7 @@ class FenceConformTargetTests : public ::testing::Test
             sample.Normal = worldUp;
             Vector3 hit;
             Vector3 hitNormal;
-            if (GameEngine::SplineRecipes::ConformRayDown(world, sample.Pos, {}, hit, &hitNormal, nullptr,
+            if (GameEngine::SplineRecipes::ConformRayDown(world, GameEngine::Mathematics::WorldPosition{}, sample.Pos, {}, hit, &hitNormal, nullptr,
                                recipe.ConformTarget))
                 sample.Pos.y = hit.y;
             else
@@ -246,7 +246,7 @@ class FenceConformTargetTests : public ::testing::Test
         {
             Vector3 hit;
             Vector3 hitNormal;
-            if (!GameEngine::SplineRecipes::ConformRayDown(world, at, {}, hit, &hitNormal, nullptr, target))
+            if (!GameEngine::SplineRecipes::ConformRayDown(world, GameEngine::Mathematics::WorldPosition{}, at, {}, hit, &hitNormal, nullptr, target))
                 return false;
             outAltitude = hit.y;
             outNormal = hitNormal;

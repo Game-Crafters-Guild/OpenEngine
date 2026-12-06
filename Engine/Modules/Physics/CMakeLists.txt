@@ -21,8 +21,7 @@ target_link_libraries(Physics
         GenerationalVector
         Logger
     PRIVATE
-        Platform
-        # JoltPhysicsBackend.cpp sizes Jolt's worker pool from JobSystem::AvailableProcessors.
+        # JoltPhysicsBackend.cpp runs Jolt's jobs on the engine's JobSystem pool.
         JobSystem
 )
 
@@ -47,7 +46,13 @@ endif()
 if(GE_PHYSICS_BACKEND_JOLT)
     # JoltPhysicsBackend.cpp includes <Jolt/Jolt.h> unconditionally, so only
     # compile it when Jolt is present.
-    target_sources(Physics PRIVATE Source/Backend/JoltPhysicsBackend.cpp)
+    target_sources(Physics PRIVATE Source/Backend/JoltPhysicsBackend.cpp Source/Backend/JoltPoolJobSystem/JoltPoolJobSystem.cpp
+        Source/Backend/JoltPoolJobSystem/JoltPoolJobSystemNoRtti.cpp)
+    # Jolt builds without RTTI, so the adapter's vtable file does too (Clang and GCC; MSVC needs no flag: it has no
+    # key function rule). That file throws and catches nothing: a TU without RTTI defines its own type info for each
+    # exception type it uses, and the linker binds Engine to it.
+    set_source_files_properties(Source/Backend/JoltPoolJobSystem/JoltPoolJobSystemNoRtti.cpp PROPERTIES
+        COMPILE_OPTIONS "$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fno-rtti>")
     if(TARGET Jolt::Jolt)
         target_link_libraries(Physics PRIVATE Jolt::Jolt)
     elseif(TARGET Jolt)

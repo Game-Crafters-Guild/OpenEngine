@@ -52,23 +52,22 @@ public:
     ::GameEngine::Rendering::TextureHandle GetTexture() const { return m_Combine.GetTexture(); }
     ::GameEngine::Rendering::SamplerHandle GetSampler() const { return m_Sampler; }
     const OceanCascadeLayoutGPU& GetLayout() const { return m_Combine.GetLayout(); }
+    // The layout moved into the frame of `anchor` (OceanCascadeArray::LayoutInAnchor).
+    OceanCascadeLayoutGPU LayoutInAnchor(const OceanAnchor& anchor) const { return m_Combine.LayoutInAnchor(anchor); }
+    // The anchor frame of GetLayout().
+    const OceanAnchor& GetAnchor() const { return m_Combine.GetAnchor(); }
     // RG import of the combine cascade at its resting state (see OceanCascadeArray::ImportRG).
     ::GameEngine::Rendering::RenderGraph::RGTexture ImportRG(
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
 
     // Snap the cascade to the camera (call once per frame at schedule time, before
     // the forward contributor binds the texture + layout, so they agree).
-    void BeginFrame(float cameraX, float cameraZ);
-    void RebaseOrigin(float32 shiftX, float32 shiftZ)
-    {
-        m_Combine.RebaseOrigin(shiftX, shiftZ);
-    }
+    void BeginFrame(const OceanSnapEye& eye);
 
     // Per-frame inputs: the FFT displacement cascade + its sampler, and the active
     // FFT cascade count (so the bake skips inactive layers).
     void SetFrameInputs(::GameEngine::Rendering::TextureHandle fftDisplacement,
-                        ::GameEngine::Rendering::SamplerHandle fftSampler, uint32 fftCascadeCount,
-                        float waveOriginOffsetX = 0.0f, float waveOriginOffsetZ = 0.0f);
+                        ::GameEngine::Rendering::SamplerHandle fftSampler, uint32 fftCascadeCount);
 
     // Finalize this frame's GPU params (the cascade layout BeginFrame snapped).
     // Called at DECLARE time; the caller writes the result into a render-graph

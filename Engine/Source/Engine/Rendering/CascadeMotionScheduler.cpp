@@ -21,9 +21,9 @@ CascadeUpdateClass ClassifyCascadeDirtyCause(CascadeCacheDirtyCause cause)
     case CascadeCacheDirtyCause::CasterDeformed:
         return CascadeUpdateClass::Motion;
     default:
-        // FirstRender, ContributorPresent, ExecUnderDraw, ContributorChanged,
-        // PhysicalChanged, CasterContentChanged, ConfigChanged, CullNotSettled:
-        // the retained layer is (or may be) WRONG, not merely stale — render now.
+        // FirstRender, ContributorPresent, ExecUnderDraw, ContributorChanged, PhysicalChanged,
+        // CasterContentChanged, ConfigChanged, CullNotSettled: the retained layer is (or may be)
+        // WRONG, not merely stale — render now.
         return CascadeUpdateClass::Correctness;
     }
 }
@@ -132,6 +132,11 @@ CascadeMotionScheduler::FramePlan CascadeMotionScheduler::PlanFrame(
     if (renders > motionCap)
         stats.ForcedBeyondCap += renders - motionCap;
     return plan;
+}
+
+void CascadeMotionScheduler::ReleaseView(uint32_t viewId)
+{
+    m_Views.erase(viewId);
 }
 
 void CascadeMotionScheduler::Reset()

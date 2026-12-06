@@ -1,7 +1,7 @@
 // Local shadow inputs match SpotShadowDataGPU / PointShadowSlotGPU. Fog has
 // no surface normal: only the explicit fog bias moves the sample toward light.
-// The matrices take positions relative to the view's render origin; the light
-// position is relative too (view_origin.glsl).
+// The matrices, the light position and the fog position are all relative to the
+// view's render origin.
 layout(set = 0, binding = 17, std140) uniform FogSpotShadowData
 {
     mat4 fog_spotShadowVP;
@@ -43,17 +43,16 @@ bool FogProjectLocalShadow(mat4 vp, vec3 positionRel, float depthBias, out vec3 
            all(lessThanEqual(uvDepth, vec3(1.0)));
 }
 
-float FogLocalShadow(FogLocalLightPacked light, uint lightIndex, vec3 worldPos)
+float FogLocalShadow(FogLocalLightPacked light, uint lightIndex, vec3 positionRel)
 {
     if (light.meta.y == 0u)
         return 1.0;
-    vec3 lightPos = GE_ViewAbsolutePoint(light.posRange.xyz);
-    vec3 toLight = lightPos - worldPos;
+    vec3 lightPos = light.posRange.xyz;
+    vec3 toLight = lightPos - positionRel;
     float distanceToLight = length(toLight);
     if (distanceToLight <= 1.0e-6)
         return 1.0;
-    vec3 biasedPos = worldPos + toLight / distanceToLight * fog.uFogExtraParams.y;
-    vec3 biasedPosRel = biasedPos - GE_ViewOrigin();
+    vec3 biasedPos = positionRel + toLight / distanceToLight * fog.uFogExtraParams.y;
     const vec2 offsets[5] = vec2[](vec2(0.0), vec2(-1.0, -1.0),
         vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0));
 
@@ -64,7 +63,7 @@ float FogLocalShadow(FogLocalLightPacked light, uint lightIndex, vec3 worldPos)
             distanceToLight > fog_spotShadowParams2.z)
             return 1.0;
         vec3 uvDepth;
-        if (!FogProjectLocalShadow(fog_spotShadowVP, biasedPosRel, fog_spotShadowParams.z, uvDepth))
+        if (!FogProjectLocalShadow(fog_spotShadowVP, biasedPos, fog_spotShadowParams.z, uvDepth))
             return 1.0;
         vec2 texel = 1.0 / vec2(textureSize(uFogSpotShadow, 0));
         float visibility = 0.0;
@@ -83,7 +82,7 @@ float FogLocalShadow(FogLocalLightPacked light, uint lightIndex, vec3 worldPos)
             return 1.0;
         int face = FogPointShadowFace(biasedPos - lightPos);
         vec3 uvDepth;
-        if (!FogProjectLocalShadow(shadow.faceVP[face], biasedPosRel, shadow.params.z, uvDepth))
+        if (!FogProjectLocalShadow(shadow.faceVP[face], biasedPos, shadow.params.z, uvDepth))
             return 1.0;
         // Each atlas layer may hold a smaller tile at its origin. Clamp every
         // comparison footprint inside that tile, including reduced quality tiers.

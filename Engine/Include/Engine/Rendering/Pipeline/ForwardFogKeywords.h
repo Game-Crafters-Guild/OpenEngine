@@ -15,7 +15,7 @@ struct ViewDeclare;
 
 /// The height fog rule: HeightFog when `settings` make the height fog active
 /// (PostProcessSettings::IsHeightFogActive) and the view's render graph publishes the HeightFogParams
-/// buffer. HeightFogPassKeyword and WorldPassViewKeywords both apply it.
+/// buffer. HeightFogPassKeyword and ReadWorldPassViewState both apply it.
 Rendering::MaterialKeyword HeightFogKeyword(const PostProcessSettings& settings, bool heightFogParamsPublished);
 
 /// The HeightFog pass keyword a view's colour passes draw with: set when the view's effective

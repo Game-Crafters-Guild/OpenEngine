@@ -12,7 +12,7 @@ struct GridTestAccess
 {
     // Writes a new position into the column of mover `id` with no build. Only a query that tests
     // this column entry can find the mover at its new position.
-    static void MoveEntry(Grid& grid, uint32 id, const Mathematics::WorldPosition& position)
+    static void MoveEntry(Grid& grid, uint64 id, const Mathematics::WorldPosition& position)
     {
         const auto at = static_cast<size_t>(std::find(grid.m_Id.begin(), grid.m_Id.end(), id) - grid.m_Id.begin());
         grid.m_X[at] = position.X;

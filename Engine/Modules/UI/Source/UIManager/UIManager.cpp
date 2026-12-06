@@ -2,6 +2,7 @@
 #include "UI/Internal/AttachedRootAccess.h"
 #include "UI/UIManager.h"
 #include "UIManager_Internal.h"
+#include "UIRenderCacheAccess.h"
 #include "../DefaultStylesheet.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
@@ -21,9 +22,10 @@
 
 #include "UI/Controls/IVirtualizedControl.h"
 #include "UI/UIElement.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 #include "Types/ColorUtils.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Mount.h"
 
 #include "Input/KeyCodes.h"
@@ -58,6 +60,7 @@
 #include <cstddef>
 
 #include "Assets/AssetManager.h"
+#include "Memory/ScratchScope.h"
 
 #include "UI/Assets/UILayoutAsset.h"
 #include "UI/Assets/UIStyleAsset.h"
@@ -69,6 +72,8 @@
 // Explicitly register built-in UI controls at runtime (no linker tricks)
 namespace GameEngine
 {
+
+using RenderCache = UIRenderCacheAccess::RenderCache;
 namespace UIRegistration
 {
 void RegisterBuiltInControls();
@@ -99,10 +104,9 @@ void UIManager::ShiftDrawOrderIndicesAfter(uint32_t threshold, int32_t delta)
     if (delta == 0 || !m_Root)
         return;
     constexpr uint32_t kInvalid = 0xFFFFFFFFu;
-    // Iterative DFS — std::function would heap-allocate per call.
-    // Reused thread-local scratch keeps the walk allocation-free.
-    thread_local std::vector<UIElement*> stack;
-    stack.clear();
+    // Iterative DFS. The walk stack comes from a scratch scope, so a steady walk allocates nothing.
+    Memory::ScratchScope scratch;
+    std::pmr::vector<UIElement*> stack{&scratch.Resource()};
     stack.push_back(m_Root.get());
     while (!stack.empty())
     {
@@ -110,8 +114,9 @@ void UIManager::ShiftDrawOrderIndicesAfter(uint32_t threshold, int32_t delta)
         stack.pop_back();
         if (!el)
             continue;
-        if (el->m_DrawOrderIdx != kInvalid && el->m_DrawOrderIdx >= threshold)
-            el->m_DrawOrderIdx = static_cast<uint32_t>(static_cast<int32_t>(el->m_DrawOrderIdx) + delta);
+        RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+        if (cache.DrawOrderIndex != kInvalid && cache.DrawOrderIndex >= threshold)
+            cache.DrawOrderIndex = static_cast<uint32_t>(static_cast<int32_t>(cache.DrawOrderIndex) + delta);
         for (auto& ch : el->GetChildren())
             stack.push_back(ch.get());
         if (UIElement* tgt = el->GetMountTarget())
@@ -136,15 +141,19 @@ void UIManager::NotifyDirty_UpdateRegenFlag(UIElement* el, unsigned flags)
     // unstamped by the last full DFS, which escalates the drain.
     if (!el || !EmitWalkEntersSubtree(*el))
         return;
-    // Block E1: only layout-affecting mutations require a full regen.
-    // Pure VisualDirty is handled by DrainPrimitiveDataDirty (the element
-    // is already on m_PrimitiveDataDirty via the queue push in
-    // NotifyElementDirty) — drain rewrites just that element's primitive
-    // bytes, no DFS, no DrawOrder shift.
-    constexpr unsigned kLayoutAffecting =
-        UIElement::StyleDirty | UIElement::LayoutDirty | UIElement::ChildrenDirty;
+    // A style mark asks when its cascade runs (RequestRegenForRestyle): a render
+    // before that cascade would use the request up on the old style.
+    constexpr unsigned kLayoutAffecting = UIElement::LayoutDirty | UIElement::ChildrenDirty;
     if (flags & kLayoutAffecting)
         MarkPrimitivesNeedRegen(PrimitiveRegenCause::MarkDirty);
+}
+
+void UIManager::RequestRegenForRestyle(const UIElement& el)
+{
+    // The last full DFS entered the element (its old style is on screen), or the
+    // walk enters it with the new style: either way the screen can change.
+    if (UIRenderCacheAccess::Cache(el).LastFullDfsFrame == m_LastFullDfsGenFrame || EmitWalkEntersSubtree(el))
+        MarkPrimitivesNeedRegen(PrimitiveRegenCause::Restyled);
 }
 
 void UIManager::MarkPrimitivesNeedRegen(PrimitiveRegenCause cause)
@@ -228,6 +237,7 @@ void UIManagerNotifyElementContentDirty(UIManager* owner, UIElement* el)
 
     owner->AssertUiThread();
 
+    const RenderCache& cache = UIRenderCacheAccess::Cache(*el);
     // The drain can only rewrite slots the element already owns. An element
     // with no primitive range emitted nothing at its last DFS (empty text,
     // no background), and since this pipeline raises no dirty hints, no DFS
@@ -236,7 +246,7 @@ void UIManagerNotifyElementContentDirty(UIManager* owner, UIElement* el)
     // rectChanged with cap == 0 (NewlyVisibleRect). Elements that own a range —
     // every steady-state field the content pipeline exists for — still take
     // the surgical drain.
-    if (el->m_PrimitiveRangeCap == 0 || el->m_PrimitiveRangeCount == 0)
+    if (cache.PrimitiveRangeCap == 0 || cache.PrimitiveRangeCount == 0)
     {
         // A subtree the emit walk will not enter cannot be helped by the
         // regen (the DFS still emits nothing for it), and unlike a rect
@@ -371,37 +381,38 @@ void UIManager::FreeRenderSlots(UIElement* el)
     if (!el)
         return;
 
-    if (el->m_PrimitiveRangeCap > 0)
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+    if (cache.PrimitiveRangeCap > 0)
     {
-        m_PrimitiveAllocator.Free(el->m_PrimitiveRangeStart, el->m_PrimitiveRangeCap);
-        el->m_PrimitiveRangeStart = 0xFFFFFFFFu;
-        el->m_PrimitiveRangeCount = 0;
-        el->m_PrimitiveRangeCap   = 0;
+        m_PrimitiveAllocator.Free(cache.PrimitiveRangeStart, cache.PrimitiveRangeCap);
+        cache.PrimitiveRangeStart = 0xFFFFFFFFu;
+        cache.PrimitiveRangeCount = 0;
+        cache.PrimitiveRangeCap   = 0;
     }
-    if (el->m_ClipSlotIdx != 0xFFFFu)
+    if (cache.ClipSlotIndex != 0xFFFFu)
     {
-        m_ClipAllocator.Free(el->m_ClipSlotIdx);
-        el->m_ClipSlotIdx = 0xFFFFu;
+        m_ClipAllocator.Free(cache.ClipSlotIndex);
+        cache.ClipSlotIndex = 0xFFFFu;
     }
-    if (el->m_TransformSlotIdx != UI::kNoTransform)
+    if (cache.TransformSlotIndex != UI::kNoTransform)
     {
-        m_TransformAllocator.Free(el->m_TransformSlotIdx);
-        el->m_TransformSlotIdx = UI::kNoTransform;
+        m_TransformAllocator.Free(cache.TransformSlotIndex);
+        cache.TransformSlotIndex = UI::kNoTransform;
     }
     // Draw-order is a compact array (no allocator); nothing to free.
-    el->m_DrawOrderIdx = 0xFFFFFFFFu;
+    cache.DrawOrderIndex = 0xFFFFFFFFu;
 }
 
 void UIManager::PushPrimitiveDataDirty(UIElement* el)
 {
     AssertUiThread();
-    // Dedup'd via UIElement::m_InQueueFlags — the element keeps the bit set
+    // Dedup'd via RenderCache::InQueueFlags — the element keeps the bit set
     // for the duration of queue membership; DrainPrimitiveDataDirty clears
     // it on dequeue. Pushing a null element or an element already enqueued
     // is a cheap no-op.
-    if (!el || (el->m_InQueueFlags & UIElement::InPrimitiveDataDirty))
+    if (!el || (UIRenderCacheAccess::Cache(*el).InQueueFlags & RenderCache::InPrimitiveDataDirty))
         return;
-    el->m_InQueueFlags |= UIElement::InPrimitiveDataDirty;
+    UIRenderCacheAccess::Cache(*el).InQueueFlags |= RenderCache::InPrimitiveDataDirty;
     m_PrimitiveDataDirty.push_back(el);
 }
 
@@ -410,27 +421,28 @@ void UIManager::RemoveFromDirtyQueues(UIElement* el)
     if (!el)
         return;
 
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
     // Erase from the :focus-within chain so a subsequent
     // RebuildFocusWithinChain doesn't dereference a dangling pointer in its
-    // old-vs-new diff. Tracked via the InFocusChain bit in m_InQueueFlags so
+    // old-vs-new diff. Tracked via the InFocusChain bit in RenderCache::InQueueFlags so
     // we can skip the map probe when not in chain.
-    if (el->m_InQueueFlags & UIElement::InFocusChain)
+    if (cache.InQueueFlags & RenderCache::InFocusChain)
     {
         m_FocusWithinChain.erase(el);
-        el->m_InQueueFlags &= ~(UIElement::InFocusChain |
-            UIElement::InFocusLeaf | UIElement::InFocusVisibleLeaf);
+        cache.InQueueFlags &= ~(RenderCache::InFocusChain |
+            RenderCache::InFocusLeaf | RenderCache::InFocusVisibleLeaf);
     }
 
     // Tombstone the element's entry in the primitive-data queue (the drain
     // skips nullptr).
-    if (el->m_InQueueFlags & UIElement::InPrimitiveDataDirty)
+    if (cache.InQueueFlags & RenderCache::InPrimitiveDataDirty)
     {
         for (auto& e : m_PrimitiveDataDirty)
             if (e == el)
                 e = nullptr;
     }
 
-    el->m_InQueueFlags = 0;
+    cache.InQueueFlags = 0;
 }
 
 UIElement* UIManager::FindFocusedElement()
@@ -471,12 +483,11 @@ void UIManager::RebuildFocusWithinChain()
     }
 
     // Build the new chain (focused element + every ancestor up to root).
-    // Stored in a small thread_local scratch first so we can diff against
-    // the previous chain without allocating.
-    static thread_local std::vector<UIElement*> tl_newChain;
-    tl_newChain.clear();
+    // It comes from a scratch scope, so the diff against the previous chain allocates nothing.
+    Memory::ScratchScope scratch;
+    std::pmr::vector<UIElement*> newChain{&scratch.Resource()};
     for (UIElement* e = focused; e; e = e->GetParent())
-        tl_newChain.push_back(e);
+        newChain.push_back(e);
 
     // Symmetric difference vs the previous chain — those elements transition
     // either INTO or OUT OF the :focus-within state, so they need to
@@ -499,7 +510,7 @@ void UIManager::RebuildFocusWithinChain()
     constexpr std::uint16_t kFocusBits =
         UIElement::FocusRules | UIElement::FocusVisibleRules | UIElement::FocusWithinRules;
 
-    for (UIElement* e : tl_newChain)
+    for (UIElement* e : newChain)
     {
         if (m_FocusWithinChain.count(e) == 0)
             MarkPseudoStateScope(e, chainInfo, kFocusBits); // newly entered: gain :focus-within
@@ -507,7 +518,7 @@ void UIManager::RebuildFocusWithinChain()
     for (UIElement* e : m_FocusWithinChain)
     {
         bool stillIn = false;
-        for (UIElement* n : tl_newChain)
+        for (UIElement* n : newChain)
             if (n == e) { stillIn = true; break; }
         if (!stillIn && e)
             MarkPseudoStateScope(e, chainInfo, kFocusBits); // left the chain: lose :focus-within
@@ -515,36 +526,37 @@ void UIManager::RebuildFocusWithinChain()
 
     // Stage 5 Block A part 3e: clear the InFocusChain bit on departing
     // elements + set it on the new chain entries so ~UIElement can gate
-    // RemoveFromDirtyQueues on m_InQueueFlags != 0 (which now includes
+    // RemoveFromDirtyQueues on RenderCache::InQueueFlags != 0 (which now includes
     // chain membership). The focus-leaf bits (:focus / :focus-visible) are a
     // strict subset of the chain, so they are cleared together here and re-set
     // on the new leaf below.
-    constexpr std::uint8_t kFocusChainClearBits = UIElement::InFocusChain |
-        UIElement::InFocusLeaf | UIElement::InFocusVisibleLeaf;
+    constexpr std::uint8_t kFocusChainClearBits = RenderCache::InFocusChain |
+        RenderCache::InFocusLeaf | RenderCache::InFocusVisibleLeaf;
     for (UIElement* e : m_FocusWithinChain)
     {
         if (e)
-            e->m_InQueueFlags &= ~kFocusChainClearBits;
+            UIRenderCacheAccess::Cache(*e).InQueueFlags &= ~kFocusChainClearBits;
     }
     m_FocusWithinChain.clear();
-    for (UIElement* e : tl_newChain)
+    for (UIElement* e : newChain)
     {
         m_FocusWithinChain.insert(e);
         if (e)
-            e->m_InQueueFlags |= UIElement::InFocusChain;
+            UIRenderCacheAccess::Cache(*e).InQueueFlags |= RenderCache::InFocusChain;
     }
-    // The focused element itself (:focus) is the chain leaf — tl_newChain.front(),
+    // The focused element itself (:focus) is the chain leaf — newChain.front(),
     // pushed first during the parent ascent above. :focus-visible additionally
     // requires that focus arrived via the keyboard. These per-element bits are
     // read (never written) by the cascade matcher for non-target compounds, and
     // are refreshed here at Update entry before the build pass, so they stay
     // read-only during a (possibly parallel) cascade.
-    if (!tl_newChain.empty() && tl_newChain.front())
+    if (!newChain.empty() && newChain.front())
     {
-        UIElement* leaf = tl_newChain.front();
-        leaf->m_InQueueFlags |= UIElement::InFocusLeaf;
+        UIElement* leaf = newChain.front();
+        RenderCache& leafCache = UIRenderCacheAccess::Cache(*leaf);
+        leafCache.InQueueFlags |= RenderCache::InFocusLeaf;
         if (m_FocusViaKeyboard)
-            leaf->m_InQueueFlags |= UIElement::InFocusVisibleLeaf;
+            leafCache.InQueueFlags |= RenderCache::InFocusVisibleLeaf;
     }
 }
 
@@ -649,22 +661,6 @@ namespace
 	    if (indent > 0)
 	    {
 	        s.append(static_cast<size_t>(indent) * 2u, ' ');
-	    }
-	}
-
-	inline void AppendEscapedXml(std::string& s, const std::string& value)
-	{
-	    for (char c : value)
-	    {
-	        switch (c)
-	        {
-	        case '&': s += "&amp;"; break;
-	        case '<': s += "&lt;";  break;
-	        case '>': s += "&gt;";  break;
-	        case '"': s += "&quot;"; break;
-	        case '\'': s += "&apos;"; break;
-	        default:  s.push_back(c); break;
-	        }
 	    }
 	}
 
@@ -908,7 +904,7 @@ namespace
 		    if (!id.empty())
 		    {
 		        out += " id=\"";
-		        AppendEscapedXml(out, id);
+		        out += EscapeXml(id, XmlEscapeMode::Attribute);
 		        out += "\"";
 		    }
 		
@@ -921,7 +917,7 @@ namespace
 		        {
 		            if (!first)
 		                out.push_back(' ');
-		            AppendEscapedXml(out, cls);
+		            out += EscapeXml(cls, XmlEscapeMode::Attribute);
 		            first = false;
 		        }
 		        out += "\"";
@@ -945,7 +941,7 @@ namespace
 		        out.push_back(' ');
 		        out += name;
 		        out += "=\"";
-		        AppendEscapedXml(out, kv.second);
+		        out += EscapeXml(kv.second, XmlEscapeMode::Attribute);
 		        out += "\"";
 		    }
 		
@@ -981,7 +977,7 @@ namespace
 		    if (!styleCss.empty())
 		    {
 		        out += " style=\"";
-		        AppendEscapedXml(out, styleCss);
+		        out += EscapeXml(styleCss, XmlEscapeMode::Attribute);
 		        out += "\"";
 		    }
 		
@@ -1017,7 +1013,7 @@ namespace
 		    out += ">";
 		    if (hasText)
 		    {
-		        AppendEscapedXml(out, textContent);
+		        out += EscapeXml(textContent, XmlEscapeMode::Attribute);
 		    }
 		    if (hasChildren)
 		    {
@@ -1409,8 +1405,8 @@ UIManager::~UIManager()
     for (UIElement* e : m_FocusWithinChain)
     {
         if (e)
-            e->m_InQueueFlags &= ~(UIElement::InFocusChain |
-                UIElement::InFocusLeaf | UIElement::InFocusVisibleLeaf);
+            UIRenderCacheAccess::Cache(*e).InQueueFlags &= ~(RenderCache::InFocusChain |
+                RenderCache::InFocusLeaf | RenderCache::InFocusVisibleLeaf);
     }
     m_FocusWithinChain.clear();
 

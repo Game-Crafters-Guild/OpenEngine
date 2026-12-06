@@ -40,6 +40,7 @@ const char* GpuHeightBakeRefusalName(GpuHeightBakeRefusalReason reason)
     case GpuHeightBakeRefusalReason::Disabled:              return "disabled (GE_TERRAIN_GPU_BAKE=0)";
     case GpuHeightBakeRefusalReason::TextureLayout:         return "the height texture is not a whole-terrain atlas";
     case GpuHeightBakeRefusalReason::BaseSource:            return "the base is not procedural noise";
+    case GpuHeightBakeRefusalReason::HeightScale:           return "the Height Scale is 0 or not a finite number (set a Height Scale above 0)";
     case GpuHeightBakeRefusalReason::SplineShape:           return "spline shape";
     case GpuHeightBakeRefusalReason::GlobalVolume:          return "global volume";
     case GpuHeightBakeRefusalReason::InwardFeatherOrWeight: return "Falloff Inward or Weight";

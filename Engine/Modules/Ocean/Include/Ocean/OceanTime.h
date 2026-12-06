@@ -3,7 +3,6 @@
 #include "Types/Types.h"
 
 #include <memory>
-#include <vector>
 
 namespace GameEngine::Ocean
 {
@@ -70,36 +69,6 @@ private:
     float32 m_Time = 0.0f;
     float32 m_Rate = 1.0f;
     bool m_Playing = false;
-};
-
-struct OceanOriginShiftEvent
-{
-    float32 ShiftX = 0.0f;
-    float32 ShiftY = 0.0f;
-    float32 ShiftZ = 0.0f;
-    bool Teleport = false;
-    uint64 Sequence = 0u;
-};
-
-class IOceanOriginShiftListener
-{
-public:
-    virtual ~IOceanOriginShiftListener() = default;
-    virtual void OnOceanOriginShift(const OceanOriginShiftEvent& event) = 0;
-};
-
-class OceanOriginShiftNotifier
-{
-public:
-    void AddListener(IOceanOriginShiftListener* listener);
-    void RemoveListener(IOceanOriginShiftListener* listener);
-    OceanOriginShiftEvent Notify(float32 shiftX, float32 shiftY, float32 shiftZ,
-                                 bool teleport);
-    uint64 GetSequence() const { return m_Sequence; }
-
-private:
-    std::vector<IOceanOriginShiftListener*> m_Listeners;
-    uint64 m_Sequence = 0u;
 };
 
 } // namespace GameEngine::Ocean

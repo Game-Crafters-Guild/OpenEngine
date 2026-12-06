@@ -1,15 +1,11 @@
 #include "SVNCommandExecutor.h"
 #include "VCSIntegration/VCSCommandExecutor.h"
-#include "Logger/Logger.h"
+#include "Platform/Process.h"
 
+#include <cstdio>
 #include <filesystem>
-#include <sstream>
-#include <cstdlib>
 
-#ifdef _WIN32
-#include <windows.h>
-#include <shlwapi.h>
-#else
+#ifndef _WIN32
 #include <unistd.h>
 #endif
 
@@ -25,7 +21,8 @@ SVNCommandExecutor::Result SVNCommandExecutor::Execute(
     {
         Result result;
         result.success = false;
-        result.error = "SVN executable not found";
+        result.error = "SVN was not found in a PATH folder or in its install folder. Install SVN, put the folder of "
+                       "svn.exe on PATH, or set the full path of svn.exe in the version control settings.";
         return result;
     }
 
@@ -35,20 +32,15 @@ SVNCommandExecutor::Result SVNCommandExecutor::Execute(
 std::filesystem::path SVNCommandExecutor::FindSVNExecutable()
 {
 #ifdef _WIN32
-    // Try common locations
+    // A PATH folder first, never the current folder (the project root); then the install folders.
+    if (std::filesystem::path found = Platform::FindNativeProgramOnPath("svn"); !found.empty())
+        return found;
+
     std::vector<std::filesystem::path> paths = {
         "C:\\Program Files\\TortoiseSVN\\bin\\svn.exe",
         "C:\\Program Files (x86)\\TortoiseSVN\\bin\\svn.exe",
         "C:\\Program Files\\CollabNet\\Subversion Client\\svn.exe",
     };
-
-    // Also check PATH
-    wchar_t svnPath[MAX_PATH];
-    DWORD found = SearchPathW(nullptr, L"svn.exe", nullptr, MAX_PATH, svnPath, nullptr);
-    if (found > 0 && found < MAX_PATH)
-    {
-        return std::filesystem::path(svnPath);
-    }
 
     for (const auto& path : paths)
     {

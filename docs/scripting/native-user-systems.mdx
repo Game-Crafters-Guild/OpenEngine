@@ -23,6 +23,8 @@ struct VisibilitySystem : ECS::SystemBase
 
 Every hook is optional. The adapter detects each one with a `requires` expression and forwards only what the struct declares. `EntitySystem<Self>` supplies `OnUpdate` from a `ForEach`. The other hooks may be added to it as usual.
 
+Both `OnUpdate` and `OnPostSimulation` receive the world's gameplay frame delta: the frame delta, clamped to 0.25 s (`SimulationClock::kMaxFrameDeltaSeconds`), times the world clock's time scale, and 0 while the clock is paused. This matches an engine `Frame` system with `SystemTime::Gameplay` (see [Time and the simulation clock](time-and-the-simulation-clock.mdx#the-simulation-clock)). A system that needs the unscaled real frame delta, such as a pause menu, reads `Time::GetDeltaTime()`, declared in `Core/Time.h`.
+
 ## The order systems run in
 
 Each hook visits the user systems in ascending `Order`, a `static constexpr int` the struct may declare; a system without one has order 0. Systems of equal order run by qualified name in character order (capital letters before lowercase, so `Zeta` runs before `alpha`), then by module name, so the order does not depend on which module loads or reloads first. Any other member named `Order` is a compile error that names the declaration to write.
@@ -93,7 +95,7 @@ Game logic belongs before the simulation: `OnUpdate` sets destinations, desired 
 
 | Event | Behavior |
 |---|---|
-| One tick, one delivery | `TickUserSystems` records the world id, its lifecycle reset generation and the native delta. The next `NativePostSimulationSystem` update for that exact world and reset generation delivers the hook once, with that delta, and clears the record before any user code runs. A redraw without a native tick, another view of the world, an unrelated world, or a reentrant call delivers nothing. |
+| One tick, one delivery | `TickUserSystems` records the world id, its lifecycle reset generation, and the gameplay delta. The next `NativePostSimulationSystem` update for that exact world and reset generation delivers the hook once, with that delta, and clears the record before any user code runs. A redraw without a native tick, another view of the world, an unrelated world, or a reentrant call delivers nothing. |
 | Stop | `StopUserSystems` revokes the pending delivery before `OnDestroy`. |
 | Module replacement | Clearing a module's registrations revokes the pending delivery; the replacement module receives the next tick's delivery. Registrations of other modules are untouched. |
 | World reset | A reset before the tick completes, or inside `OnUpdate`, changes the lifecycle reset generation and revokes the delivery. A fresh tick publishes the current state. |
@@ -102,6 +104,44 @@ Game logic belongs before the simulation: `OnUpdate` sets destinations, desired 
 ## Schedule effect
 
 Mesh extraction declares the movement writers as optional dependencies and the bridge as a required one, so extraction runs after navigation movement, physics write-back, character-controller write-back, and ocean buoyancy whenever those systems exist. Objects those writers move are extracted from this frame's positions. The wave solver orders by declared edges only. `SystemPhase` and `Order` sort within a wave.
+
+## A camera that follows a character
+
+Make the camera entity a child of the character: in the Hierarchy panel, drag the camera onto the character (see [Transform hierarchy](transform-hierarchy.mdx)). Do not write the world position of a root camera in `OnUpdate`.
+
+`OnUpdate` runs before the physics steps of the frame (see [where each hook runs](#where-each-hook-runs)), and the character-controller write-back moves the character at those steps without a blend. A root camera that `OnUpdate` places from the character's `Transform` thus shows the character's pose from before the steps, and the character appears to jitter. The transform hierarchy places a child camera after the write-back, from the same pose that the renderer draws the character at.
+
+To change the camera's offset, write the camera's local `Transform` in `OnUpdate`. The local `Transform` is in the character's space: the camera turns with the character, and the character's scale also scales the offset.
+
+Put the component and the system in a header of the project module. The scanner registers them from a header only.
+
+```cpp title="Assets/Scripts/FollowCamera.h"
+#pragma once
+#include <Components/Transform.h>
+#include <GameSDK/Component.h>
+#include <GameSDK/System.h>
+
+// On the camera entity, which is a child of the character.
+struct FollowCamera : ECS::ComponentBase
+{
+    float Distance = 4.0f; // meters behind the character, at a character scale of 1
+    float Height = 1.8f;   // meters above the character's origin, at a character scale of 1
+};
+
+struct FollowCameraSystem : ECS::SystemBase
+{
+    void OnUpdate(ECS::World& world, float)
+    {
+        world.Query<ECS::Read<FollowCamera>, ECS::Write<GameEngine::Components::Transform>>().Each(
+            [](ECS::EntityHandle, const FollowCamera& follow, GameEngine::Components::Transform& local)
+            {
+                local.Position = GameEngine::Mathematics::WorldPosition{0.0, follow.Height, -follow.Distance};
+            });
+    }
+};
+```
+
+The same applies to a camera that follows a navigation agent. The engine blends the agent's drawn pose inside the schedule, after `OnUpdate`. A child camera gets that pose in the same frame.
 
 ## ABI
 

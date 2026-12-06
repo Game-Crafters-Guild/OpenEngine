@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Camera, DDGIVolume, Light, LocalBounds, MeshRenderer, SkyEnvironment, Transform } from '../dist/src/components.js';
-import { composeMatrix, matrixMultiply, quatFromAxisDegrees } from '../dist/src/math.js';
+import { composeMatrix, matrixFromPositionBasis, matrixMultiply, quatFromAxisDegrees } from '../dist/src/math.js';
 import { loadModel, startEngine } from '../dist/test/harness.js';
 
 const kTolerance = 1e-5;
@@ -19,9 +19,22 @@ test('a transform read after an engine-side write sees the new value', async () 
     const box = engine.scene.create('box');
     const position = box.transform.position;
     near(position.x, 0, 'before');
-    abi.setFloats(box.id, 'Transform', 'matrix', [4, 5, 6], 12);
+    abi.setDoubles(box.engineId, 'Transform', 'Position', [4, 5, 6]);
     near(position.x, 4, 'x after the engine moved it');
     near(box.transform.position.z, 6, 'z after the engine moved it');
+});
+
+test('a position keeps its doubles through transform.position and a parent chain', async () => {
+    const { abi, engine } = await startEngine();
+    const box = engine.scene.create('box');
+    // 1e9 + 0.25 has no float32 form (the nearest are 1e9 and 1e9 + 64).
+    box.transform.position.set(1e9 + 0.25, -2e9 - 0.5, 0.125);
+    assert.deepEqual(abi.doubles(box.engineId, 'Transform', 'Position'), [1e9 + 0.25, -2e9 - 0.5, 0.125]);
+    assert.equal(box.transform.position.x, 1e9 + 0.25);
+    assert.deepEqual(box.get(Transform).position, [1e9 + 0.25, -2e9 - 0.5, 0.125]);
+    const world = matrixMultiply(matrixFromPositionBasis([1e9 + 0.25, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1]),
+        matrixFromPositionBasis([0.5, 0, 0], [1, 0, 0, 0, 1, 0, 0, 0, 1]));
+    assert.equal(world[12], 1e9 + 0.75, 'the parent chain composes positions in double');
 });
 
 test('a component view read after an engine-side write sees the new value', async () => {
@@ -29,7 +42,7 @@ test('a component view read after an engine-side write sees the new value', asyn
     const lamp = engine.scene.create('lamp');
     const light = lamp.set(Light, { type: 'Point', intensity: 800 });
     assert.equal(light.intensity, 800);
-    abi.setFloats(lamp.id, 'Light', 'Intensity', [12]);
+    abi.setFloats(lamp.engineId, 'Light', 'Intensity', [12]);
     assert.equal(light.intensity, 12);
     assert.equal(lamp.get(Light).type, 'Point');
 });
@@ -48,7 +61,7 @@ test('set adds a missing component, then updates only the fields it names', asyn
     lamp.remove(Light);
     assert.equal(lamp.has(Light), false);
     assert.equal(lamp.get(Light), undefined);
-    assert.equal(abi.hasComponent(lamp.id, 'Light'), false);
+    assert.equal(abi.hasComponent(lamp.engineId, 'Light'), false);
 });
 
 test('a misspelled field or an unknown enumerator throws naming the fix and writes nothing', async () => {
@@ -73,6 +86,12 @@ test('an entity field reads and writes an Entity', async () => {
     assert.equal(sky.sunLight, null);
 });
 
+test('an entity field that holds zero, the engine\'s invalid entity, reads as null', async () => {
+    const { engine } = await startEngine();
+    const box = engine.scene.create('box');
+    assert.equal(box.add(SkyEnvironment).sunLight, null);
+});
+
 test('transform.parent reads back the entity it was set to', async () => {
     const { engine } = await startEngine();
     const parent = engine.scene.create('parent');
@@ -82,6 +101,16 @@ test('transform.parent reads back the entity it was set to', async () => {
     assert.equal(child.transform.parent, parent);
     child.transform.parent = null;
     assert.equal(child.transform.parent, null);
+});
+
+test('transform.parent and an entity field refuse a value that is not an Entity or null, the entity\'s id too', async () => {
+    const { engine } = await startEngine();
+    const parent = engine.scene.create('parent');
+    const child = engine.scene.create('child');
+    child.transform.parent = parent;
+    assert.throws(() => { child.transform.parent = 5; }, { code: 'InvalidArgument', message: 'transform.parent takes an Entity or null; got 5.' });
+    assert.equal(child.transform.parent, parent);
+    assert.throws(() => child.set(SkyEnvironment, { sunLight: parent.id }), { code: 'InvalidArgument', message: /^sunLight takes an Entity or null; got \d+:1\.$/ });
 });
 
 test('transform.children lists the entities parented to it, past the first buffer\'s size', async () => {
@@ -99,14 +128,15 @@ test('rotation is in degrees: rotateY(90) turns the entity\'s +Z onto +X, and a 
     const { abi, engine } = await startEngine();
     const box = engine.scene.create('box');
     box.transform.rotateY(90);
-    const m = abi.floats(box.id, 'Transform', 'matrix');
+    const m = abi.transformMatrix(box.engineId);
     near(m[8], 1, 'forward x');
     near(m[10], 0, 'forward z');
     near(box.transform.rotation.y, 90, 'rotation.y');
-    const rotationBytes = m.slice(0, 12);
+    const rotationBytes = abi.floats(box.engineId, 'Transform', 'Basis');
     box.transform.position.set(1, 2, 3);
-    assert.deepEqual(abi.floats(box.id, 'Transform', 'matrix').slice(0, 12), rotationBytes);
+    assert.deepEqual(abi.floats(box.engineId, 'Transform', 'Basis'), rotationBytes);
     box.transform.scale.set(2, 2, 2);
+    assert.deepEqual(abi.doubles(box.engineId, 'Transform', 'Position'), [1, 2, 3], 'a scale write keeps the position');
     near(box.transform.scale.x, 2, 'scale');
     near(box.transform.rotation.y, 90, 'rotation after a scale write');
 });
@@ -114,7 +144,7 @@ test('rotation is in degrees: rotateY(90) turns the entity\'s +Z onto +X, and a 
 test('rotateWorldY turns the entity about the world\'s up axis under turned and mirrored parents, and not at all under a degenerate one', async () => {
     const { abi, engine } = await startEngine();
     const turnY = (degrees) => composeMatrix([0, 0, 0], quatFromAxisDegrees([0, 1, 0], degrees), [1, 1, 1]);
-    const worldOf = (chain) => chain.reduce((world, entity) => matrixMultiply(world, abi.floats(entity.id, 'Transform', 'matrix')), turnY(0));
+    const worldOf = (chain) => chain.reduce((world, entity) => matrixMultiply(world, abi.transformMatrix(entity.engineId)), turnY(0));
     // Each case: the parents' local matrices, root first; the child starts tilted 30 degrees about X.
     const cases = {
         'three turned parents': [
@@ -127,7 +157,7 @@ test('rotateWorldY turns the entity about the world\'s up axis under turned and 
     for (const [name, matrices] of Object.entries(cases)) {
         const chain = matrices.map((matrix, index) => {
             const parent = engine.scene.create(`${name} ${index}`);
-            abi.setFloats(parent.id, 'Transform', 'matrix', matrix);
+            abi.setTransformMatrix(parent.engineId, matrix);
             return parent;
         });
         chain.forEach((entity, index) => { if (index > 0) entity.transform.parent = chain[index - 1]; });
@@ -149,9 +179,9 @@ test('rotateWorldY turns the entity about the world\'s up axis under turned and 
         const child = engine.scene.create('child of a degenerate parent');
         child.transform.parent = parent;
         child.transform.rotateX(30);
-        const local = abi.floats(child.id, 'Transform', 'matrix');
+        const local = abi.transformMatrix(child.engineId);
         child.transform.rotateWorldY(50);
-        assert.deepEqual(abi.floats(child.id, 'Transform', 'matrix'), local, `under a parent scaled ${scale}`);
+        assert.deepEqual(abi.transformMatrix(child.engineId), local, `under a parent scaled ${scale}`);
     }
 });
 
@@ -161,7 +191,7 @@ test('a positive turn takes +Y toward +Z about X, +Z toward +X about Y and +X to
     const turned = (turn, column) => {
         const box = engine.scene.create('box');
         turn(box.transform);
-        return abi.floats(box.id, 'Transform', 'matrix').slice(column * 4, column * 4 + 3);
+        return abi.transformMatrix(box.engineId).slice(column * 4, column * 4 + 3);
     };
     const expectAxis = (actual, expected, message) => expected.forEach((value, i) => near(actual[i], value, `${message} ${i}`));
     expectAxis(turned((t) => t.rotateX(90), 1), [0, 0, 1], 'rotateX: +Y onto +Z');
@@ -185,17 +215,17 @@ test('a loaded model\'s bounds are its LocalBounds box in its parent\'s space', 
 test('entity.animation lists the model\'s clips, plays one at a speed, pauses, and throws the engine\'s message', async () => {
     const { abi, engine, host } = await startEngine();
     const fox = await loadModel(engine, host, 'fox.glb');
-    abi.animate(fox.id, ['Survey', 'Walk', 'Run']);
+    abi.animate(fox.engineId, ['Survey', 'Walk', 'Run']);
     assert.deepEqual(fox.animation.clips, ['Survey', 'Walk', 'Run']);
     fox.animation.play('Run', { speed: 1.5 });
-    assert.deepEqual(abi.animation(fox.id), { clips: ['Survey', 'Walk', 'Run'], clip: 'Run', speed: 1.5, paused: false });
+    assert.deepEqual(abi.animation(fox.engineId), { clips: ['Survey', 'Walk', 'Run'], clip: 'Run', speed: 1.5, paused: false });
     fox.animation.pause();
-    assert.equal(abi.animation(fox.id).paused, true);
+    assert.equal(abi.animation(fox.engineId).paused, true);
     fox.animation.play('Walk');
-    assert.equal(abi.animation(fox.id).speed, 1, 'the default speed');
+    assert.equal(abi.animation(fox.engineId).speed, 1, 'the default speed');
     assert.throws(() => fox.animation.play('Jump'), { code: 'Engine', message: /entity.animation.play\('Jump'\) failed: the model has no clip 'Jump'; its clips are Survey, Walk, Run/ });
     const lamp = engine.scene.create('lamp');
-    assert.throws(() => lamp.animation.clips, { code: 'Engine', message: /entity.animation.clips failed: entity \d+ is not an animated model/ });
+    assert.throws(() => lamp.animation.clips, { code: 'Engine', message: /entity.animation.clips failed: entity \d+:1 is not an animated model/ });
     lamp.destroy();
     assert.throws(() => lamp.animation.pause(), { code: 'Disposed' });
 });
@@ -225,12 +255,40 @@ test('a destroyed entity\'s handle throws Disposed', async () => {
     assert.throws(() => lamp.get(Light), { code: 'Disposed' });
 });
 
+test('an entity\'s id is its text "index:version", and an id past 2^53 crosses the parent field, children and queries whole', async () => {
+    const { engine, abi } = await startEngine();
+    const parent = engine.scene.create('parent');
+    // A slot reused 2^30 times: the id is past 2^62, which a double cannot hold.
+    abi.nextEntityVersion = 0x40000001n;
+    const child = engine.scene.create('child');
+    const grandchild = engine.scene.create('grandchild');
+    assert.equal(parent.id, '4:1');
+    assert.equal(child.id, '5:1073741825');
+    assert.equal(String(child), '5:1073741825');
+    assert.equal(`${grandchild}`, '6:1073741825');
+    child.transform.parent = parent;
+    grandchild.transform.parent = child;
+    assert.equal(String(grandchild.transform.parent), '5:1073741825');
+    assert.equal(String(child.transform.parent), '4:1');
+    assert.ok(grandchild.transform.parent === child, 'the scene keeps one Entity per id');
+    assert.deepEqual(child.transform.children.map(String), ['6:1073741825']);
+    assert.deepEqual(parent.transform.children.map(String), ['5:1073741825']);
+    grandchild.set(Light, { intensity: 3 });
+    const lit = [];
+    engine.scene.query([Light]).forEachChunk((chunk) => {
+        for (let i = 0; i < chunk.count; ++i) lit.push(String(chunk.entity(i)));
+    });
+    assert.ok(lit.includes('6:1073741825'), `the query returned ${lit.join(', ')}`);
+    child.destroy();
+    assert.throws(() => child.name, { code: 'Disposed', message: 'Entity 5:1073741825 was destroyed; create a new one with scene.create.' });
+});
+
 test('Transform cannot be added or removed, from plain JavaScript too', async () => {
     const { abi, engine } = await startEngine();
     const box = engine.scene.create('box');
     assert.throws(() => box.remove(Transform), { code: 'InvalidArgument', message: /Every entity has a Transform, so entity.remove\(Transform\) is refused/ });
     assert.throws(() => box.add(Transform), { code: 'InvalidArgument', message: /entity.add\(Transform\) is refused/ });
-    assert.equal(abi.hasComponent(box.id, 'Transform'), true);
+    assert.equal(abi.hasComponent(box.engineId, 'Transform'), true);
 });
 
 test('an asset field round-trips { guid }, taking the dashed form too', async () => {

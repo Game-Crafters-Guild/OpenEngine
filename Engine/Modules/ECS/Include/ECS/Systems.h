@@ -57,6 +57,23 @@ constexpr SystemTime TimeOf() {
         return SystemTime::Gameplay;
 }
 
+// Where a system runs. EditAndPlay: always. PlayOnly: only while its SystemManager runs Play-only
+// systems. The editor turns them off outside Play; every other host leaves them on.
+enum class SystemRunsIn : uint8 {
+    EditAndPlay,
+    PlayOnly,
+};
+
+// Where a system type declares it runs with `static constexpr SystemRunsIn RunsIn`;
+// EditAndPlay when it declares none.
+template <typename T>
+constexpr SystemRunsIn RunsInOf() {
+    if constexpr (requires { { T::RunsIn } -> std::convertible_to<SystemRunsIn>; })
+        return T::RunsIn;
+    else
+        return SystemRunsIn::EditAndPlay;
+}
+
 // Base system interface
 class ISystem {
 public:
@@ -115,7 +132,14 @@ private:
     std::vector<uint32> parFrameCounters;
     std::vector<SystemCadence> seqCadence; // per sequential slot
     std::vector<SystemTime> seqTime;       // per sequential slot
+    std::vector<SystemRunsIn> seqRunsIn;   // per sequential slot
     std::vector<SystemTime> parTime;       // per parallel system
+
+    // False while the host is outside Play: the update then skips each PlayOnly system,
+    // except the slots in m_EditModeSlots.
+    bool m_RunPlayOnlySystems = true;
+    // The PlayOnly slots that SetAllowedInEditMode lets run while m_RunPlayOnlySystems is false.
+    std::vector<size_t> m_EditModeSlots;
 
     // Wave-based execution plan (set by SystemScheduleBuilder::BuildAndRegisterWithWaves)
     SystemExecutionPlan m_ExecutionPlan;
@@ -155,6 +179,28 @@ public:
     /// anywhere else, and the owner of the device is what knows that.
     void SetParallelWavesEnabled(bool enable) { m_ParallelWaves = enable; }
 
+    /// Whether the update runs the systems that declare SystemRunsIn::PlayOnly. On by default, so a
+    /// host that never sets it runs every system. The editor turns it off outside Play. It is not
+    /// ISystem::SetEnabled: a system's own enabled flag keeps its meaning.
+    void SetRunPlayOnlySystems(bool run) { m_RunPlayOnlySystems = run; }
+
+    /// Sets whether the PlayOnly sequential system of type T runs while Play-only systems do not run
+    /// (an edit-mode preview). Returns false when no sequential system has type T.
+    template <typename T>
+    bool SetAllowedInEditMode(bool allowed) {
+        for (size_t index = 0; index < systems.size(); ++index) {
+            if (!dynamic_cast<T*>(systems[index].get()))
+                continue;
+            const auto entry = std::find(m_EditModeSlots.begin(), m_EditModeSlots.end(), index);
+            if (allowed && entry == m_EditModeSlots.end())
+                m_EditModeSlots.push_back(index);
+            else if (!allowed && entry != m_EditModeSlots.end())
+                m_EditModeSlots.erase(entry);
+            return true;
+        }
+        return false;
+    }
+
     // Set/get execution plan for wave-based parallel updates.
     // An incoming plan replaces Waves wholesale, so systems that were added
     // after a previous plan was built (trailing waves) are re-appended unless
@@ -191,6 +237,11 @@ public:
     /// wave-based path is traced; without an execution plan nothing is recorded.
     SystemWaveTrace& GetWaveTrace() { return m_WaveTrace; }
     size_t GetSequentialSystemCount() const { return systems.size(); }
+    /// True when the update runs the sequential system at `slot` now: the slot holds a system, it is
+    /// enabled, and no Play-only state skips it. False when `slot` is out of range.
+    bool RunsNow(size_t slot) const {
+        return slot < systems.size() && systems[slot] && systems[slot]->IsEnabled() && !SkipsPlayOnly(slot);
+    }
     // Name of the sequential system a plan wave index refers to (null when out
     // of range) — lets tests assert wave placement without running the plan.
     const char* GetSequentialSystemName(size_t index) const
@@ -213,7 +264,7 @@ public:
     // frequency counters are slot-keyed and persist naturally. Returns the
     // slot index.
     size_t InstallSystem(std::unique_ptr<ISystem> system, size_t replaceIndex, SystemCadence cadence,
-                         SystemTime time) {
+                         SystemTime time, SystemRunsIn runsIn) {
         if (!system)
             return kAppendSystem;
 
@@ -229,6 +280,7 @@ public:
             systems[replaceIndex]->SetEnabled(wasEnabled);
             seqCadence[replaceIndex] = cadence;
             seqTime[replaceIndex] = time;
+            seqRunsIn[replaceIndex] = runsIn;
             m_WaveTrace.Clear();
             if (replaceIndex < performanceData.size())
                 performanceData[replaceIndex].Name = name;
@@ -245,6 +297,7 @@ public:
         seqFrameCounters.push_back(0u);
         seqCadence.push_back(cadence);
         seqTime.push_back(time);
+        seqRunsIn.push_back(runsIn);
 
         if (trackPerformance) {
             SystemPerformance perf;
@@ -287,15 +340,17 @@ public:
     T* AddSystem(Args&&... args) {
         auto system = std::make_unique<T>(std::forward<Args>(args)...);
         T* ptr = system.get();
-        InstallSystem(std::move(system), kAppendSystem, CadenceOf<T>(), TimeOf<T>());
+        InstallSystem(std::move(system), kAppendSystem, CadenceOf<T>(), TimeOf<T>(), RunsInOf<T>());
         return ptr;
     }
 
-    // Add a system to run in parallel, once per frame.
+    // Add a system to run in parallel, once per frame, in edit mode and in Play.
     template<typename T, typename... Args>
     T* AddParallelSystem(Args&&... args) {
         static_assert(CadenceOf<T>() == SystemCadence::Frame,
                       "AddParallelSystem runs once per frame; add a Simulation system with AddSystem");
+        static_assert(RunsInOf<T>() == SystemRunsIn::EditAndPlay,
+                      "AddParallelSystem runs in edit mode and in Play; add a PlayOnly system with AddSystem");
         auto system = std::make_unique<T>(std::forward<Args>(args)...);
         T* ptr = system.get();
         parallelSystems.push_back(std::move(system));
@@ -308,8 +363,9 @@ public:
     }
 
     // Advances the world's SimulationClock, runs the Simulation systems once per clock step with the
-    // fixed delta and the Frame systems once with the delta of their SystemTime. With no plan, every
-    // step's Simulation systems run first, then the Frame systems, in slot order.
+    // fixed delta and the Frame systems once with the delta of their SystemTime. The world's deferred
+    // commands are applied after each step. With no plan, every step's Simulation systems run first,
+    // then the Frame systems, in slot order.
     void Update(World& world, float32 deltaTime) {
         SimulationClock& clock = world.GetSimulationClock();
         clock.Advance(deltaTime);
@@ -321,7 +377,11 @@ public:
 
         const float32 fixedDelta = static_cast<float32>(clock.GetFixedDeltaSeconds());
         while (clock.BeginStep())
+        {
             UpdateFlatSequential(world, fixedDelta, SystemCadence::Simulation);
+            // Every pending deferred command of the world applies here, so the next step sees it.
+            world.ProcessCommands();
+        }
         UpdateFlatSequential(world, deltaTime, SystemCadence::Frame);
 
         // Legacy parallel systems (separate from wave-based scheduling).
@@ -365,6 +425,13 @@ private:
         return static_cast<float32>(world.GetSimulationClock().m_FrameSeconds);
     }
 
+    // True for a PlayOnly sequential system while Play-only systems do not run, unless
+    // SetAllowedInEditMode lets it run. The state is read first, so a host in Play pays one compare.
+    bool SkipsPlayOnly(size_t slot) const {
+        return !m_RunPlayOnlySystems && seqRunsIn[slot] == SystemRunsIn::PlayOnly &&
+               std::find(m_EditModeSlots.begin(), m_EditModeSlots.end(), slot) == m_EditModeSlots.end();
+    }
+
     // The delta a sequential system gets: the fixed delta for a Simulation system, as passed.
     float32 SystemDelta(size_t idx, World& world, float32 deltaTime) const {
         if (seqCadence[idx] == SystemCadence::Simulation)
@@ -376,7 +443,7 @@ private:
     void UpdateFlatSequential(World& world, float32 deltaTime, SystemCadence cadence) {
         for (size_t i = 0; i < systems.size(); ++i) {
             auto& system = systems[i];
-            if (!system || !system->IsEnabled()) continue; // null = retired slot
+            if (!system || !system->IsEnabled() || SkipsPlayOnly(i)) continue; // null = retired slot
             if (seqCadence[i] != cadence) continue;
 
             const uint32 everyN = (i < seqEveryNFrames.size()) ? seqEveryNFrames[i] : 1u;
@@ -512,7 +579,12 @@ private:
             } else {
                 clock.RestartSteps();
                 while (clock.BeginStep())
+                {
                     UpdateWaves(world, fixedDelta, runBegin, runEnd, frame);
+                    // Every pending deferred command of the world applies here, after the waves
+                    // of the step have joined, so the next step sees it.
+                    world.ProcessCommands();
+                }
             }
             runBegin = runEnd;
         }
@@ -535,7 +607,7 @@ private:
             for (size_t idx : wave.SystemIndices) {
                 if (idx >= systems.size()) continue;
                 auto& sys = systems[idx];
-                if (!sys || !sys->IsEnabled()) continue;
+                if (!sys || !sys->IsEnabled() || SkipsPlayOnly(idx)) continue;
 
                 // Frequency control
                 uint32 n = (idx < seqEveryNFrames.size()) ? seqEveryNFrames[idx] : 1u;
@@ -705,6 +777,8 @@ public:
         parFrameCounters.clear();
         seqCadence.clear();
         seqTime.clear();
+        seqRunsIn.clear();
+        m_EditModeSlots.clear();
         parTime.clear();
         Logger::Log::Debug("[ECS] All systems cleared");
     }

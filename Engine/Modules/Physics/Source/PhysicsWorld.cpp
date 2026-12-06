@@ -5,6 +5,9 @@
 
 #include "Logger/Logger.h"
 
+#include <algorithm>
+#include <cassert>
+
 namespace GameEngine::Physics
 {
 namespace
@@ -18,7 +21,7 @@ std::shared_ptr<const PreparedHeightFieldShape> BuildNoHeightFieldShape(const He
 class NullPhysicsBackend final : public IPhysicsBackend
 {
 public:
-    bool Initialize(const PhysicsWorldSettings&) override { return true; }
+    bool Initialize(const PhysicsWorldSettings&, JobSystem::WorkStealingThreadPool*) override { return true; }
     void Shutdown() override {}
 
     void Step(float32, int32) override {}
@@ -32,8 +35,8 @@ public:
     // No-op success: a physics-free build must not force callers onto the
     // (equally no-op but more expensive to orchestrate) rebuild path.
     bool UpdateHeightFieldRegion(BodyHandle, ShapeHandle, const float32*, uint32, uint32, uint32, uint32, uint32) override { return true; }
-    void ActivateBodiesInAABB(const AABB&) override {}
-    void GetDynamicBodiesInAABB(const AABB&, std::vector<BodyBounds>& outBodies) const override { outBodies.clear(); }
+    void ActivateBodiesInAABB(const WorldBox&) override {}
+    void GetDynamicBodiesInAABB(const WorldBox&, std::vector<BodyBounds>& outBodies) const override { outBodies.clear(); }
     float32 GetContactDistance() const override { return 0.0f; }
 
     BodyHandle CreateBody(const BodySettings&) override { return {}; }
@@ -46,6 +49,10 @@ public:
 
     Vector3 GetLinearVelocity(BodyHandle) const override { return {}; }
     void SetLinearVelocity(BodyHandle, const Vector3&) override {}
+    void GetLinearVelocities(std::span<const BodyHandle>, std::span<Vector3> outVelocities) const override
+    {
+        std::fill(outVelocities.begin(), outVelocities.end(), Vector3{});
+    }
 
     Vector3 GetAngularVelocity(BodyHandle) const override { return {}; }
     void SetAngularVelocity(BodyHandle, const Vector3&) override {}
@@ -95,14 +102,14 @@ static std::unique_ptr<IPhysicsBackend> CreateDefaultBackend()
 }
 } // namespace
 
-PhysicsWorld::PhysicsWorld(const PhysicsWorldSettings& settings)
+PhysicsWorld::PhysicsWorld(const PhysicsWorldSettings& settings, JobSystem::WorkStealingThreadPool* pool)
 {
     m_Backend = CreateDefaultBackend();
-    if (!m_Backend->Initialize(settings))
+    if (!m_Backend->Initialize(settings, pool))
     {
         Logger::Log::Error("[Physics] Backend init failed; physics disabled");
         m_Backend = std::make_unique<NullPhysicsBackend>();
-        (void)m_Backend->Initialize(settings);
+        (void)m_Backend->Initialize(settings, pool);
     }
 
     UpdateBackendEventCallbacks();
@@ -165,13 +172,13 @@ bool PhysicsWorld::UpdateHeightFieldRegion(BodyHandle body, ShapeHandle shape,
     return m_Backend ? m_Backend->UpdateHeightFieldRegion(body, shape, allSamples, gridN, x, z, sizeX, sizeZ) : false;
 }
 
-void PhysicsWorld::ActivateBodiesInAABB(const AABB& worldBox)
+void PhysicsWorld::ActivateBodiesInAABB(const WorldBox& worldBox)
 {
     if (m_Backend)
         m_Backend->ActivateBodiesInAABB(worldBox);
 }
 
-void PhysicsWorld::GetDynamicBodiesInAABB(const AABB& worldBox, std::vector<BodyBounds>& outBodies) const
+void PhysicsWorld::GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const
 {
     if (m_Backend)
         m_Backend->GetDynamicBodiesInAABB(worldBox, outBodies);
@@ -234,6 +241,15 @@ void PhysicsWorld::SetLinearVelocity(BodyHandle body, const Vector3& velocity)
 {
     if (m_Backend)
         m_Backend->SetLinearVelocity(body, velocity);
+}
+
+void PhysicsWorld::GetLinearVelocities(std::span<const BodyHandle> bodies, std::span<Vector3> outVelocities) const
+{
+    assert(outVelocities.size() == bodies.size() && "GetLinearVelocities takes one output per body");
+    if (m_Backend)
+        m_Backend->GetLinearVelocities(bodies, outVelocities);
+    else
+        std::fill(outVelocities.begin(), outVelocities.end(), Vector3{});
 }
 
 Vector3 PhysicsWorld::GetAngularVelocity(BodyHandle body) const

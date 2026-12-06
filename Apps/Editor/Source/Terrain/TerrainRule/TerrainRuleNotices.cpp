@@ -25,8 +25,8 @@ void AddSurfaceRulesEmptyNotice(UIElement* parent, uint32 ruleCount)
         return;
 
     InspectorUI::AddNotice(parent,
-        "No rules yet, so this effect writes nothing. Add Rule below, then give the rule a condition "
-        "to say where it applies, or pick a rule set from the Replace rules list under Add Rule.", kWarning);
+        "No rules yet, so this effect paints nothing. Click Add Rule below to add one rule or to "
+        "start from a rule set.", kWarning);
 }
 
 void AddSurfaceRulesPlanetNotice(UIElement* parent, Components::TerrainDomain domain)
@@ -35,7 +35,7 @@ void AddSurfaceRulesPlanetNotice(UIElement* parent, Components::TerrainDomain do
         return;
 
     InspectorUI::AddNotice(parent,
-        "Surface rules do not paint a planet. The rows are saved with the scene and do nothing here. "
+        "Surface rules do not paint a planet. The rules are saved with the scene and do nothing here. "
         "Shape a planet's ground with Noise, Flatten, Stamp or Sculpt zones.", kWarning);
 }
 

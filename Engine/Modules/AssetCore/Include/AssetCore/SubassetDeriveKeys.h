@@ -2,6 +2,7 @@
 
 #include "Types/Types.h"
 
+#include <format>
 #include <string>
 
 namespace GameEngine {
@@ -32,6 +33,26 @@ inline String EmbeddedClipDeriveKey(uint32 animationIndex)
 inline String ModelMaterialDeriveKey(uint32 materialIndex)
 {
     return "material/" + std::to_string(materialIndex);
+}
+
+// The far material of a far form, derived from the model's GUID: one key for the material that draws the
+// far form and one for the material that the bake's match check draws, so the check of a new bake and the
+// draw of the file before it never share a GUID. `identity` is the far form's identity hash
+// (ComputeFarIdentityHash). These are runtime materials: no scene and no journal stores their GUIDs.
+inline String FarFormDrawMaterialDeriveKey(uint64 identity)
+{
+    return std::format("far/{:016x}/material", identity);
+}
+
+inline String FarFormCheckMaterialDeriveKey(uint64 identity)
+{
+    return std::format("far/{:016x}/check", identity);
+}
+
+// No file saves the rig's GUID: a model load does not journal this key, and a lookup resolves the model's GUID first.
+inline String HumanoidRigDeriveKey()
+{
+    return "humanoid-rig";
 }
 
 // kv-row codec: newline-joined, order-preserving. Keys must be non-empty and

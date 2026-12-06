@@ -20,8 +20,7 @@ namespace Rendering
 {
 
 /**
- * @brief Everything a device asks of vkCreateInstance and of the debug messenger
- *        created alongside it.
+ * @brief Everything a device asks of vkCreateInstance.
  *
  * Instance-level configuration is settled by whichever device creates the
  * instance, and a device that shares one inherits that configuration without
@@ -30,8 +29,8 @@ namespace Rendering
  * runs without what it asked for, and a debug-requesting device landed on a
  * non-debug instance reports a clean run it never validated.
  *
- * Every member is an input to the instance or to its debug messenger — both are
- * created once and inherited as they stand. Device-level configuration
+ * Every member is an input to vkCreateInstance, and a device that adopts an
+ * instance inherits it as it stands. Device-level configuration
  * (physical-device selection, enabled device features, swapchain and HDR policy)
  * is not part of instance identity and stays on the device.
  *
@@ -48,28 +47,13 @@ struct SharedInstanceKey
     std::string ApplicationName;
     /// appInfo.applicationVersion.
     uint32_t ApplicationVersion = 0;
-    /// VK_LAYER_KHRONOS_validation and the debug messenger. Not VK_EXT_debug_utils,
-    /// which is enabled on its own terms in every config — but DebugLayer does
-    /// decide whether the GE_VK_NO_DEBUG_UTILS escape hatch can drop that
-    /// extension (the messenger is built on it), so a debug and a non-debug
-    /// instance can still differ in debug-utils state, and keying DebugLayer is
-    /// what keeps that difference per-key rather than per-device.
+    /// VK_LAYER_KHRONOS_validation and the debug messenger. A device that asks for it
+    /// never adopts: the messenger counts per instance, so a shared instance would mix
+    /// two devices' messages. Keyed so that a device without the layer never adopts one with it.
     bool DebugLayer = false;
-    /// GE_VK_VALIDATION_VERBOSE: whether the messenger also reports the INFO and
-    /// VERBOSE severities. The messenger is created once, with the creating device's
-    /// severity mask, so a device that asked for verbose output and inherited a
-    /// terse messenger would silently get none. Only the environment request is
-    /// keyed — the build-configuration part of the mask is identical for every
-    /// device in the process and so cannot tell two of them apart.
-    bool VerboseMessenger = false;
     /// WSI instance extensions (VK_KHR_surface plus the platform surface
     /// extension). No surface can be created from an instance that lacks them.
     bool SurfaceExtensions = false;
-    /// VK_EXT_layer_settings values chained into vkCreateInstance. Each is read
-    /// from the environment per device, so two devices in one process can differ.
-    bool SyncValidation = false;
-    bool GpuAssistedValidation = false;
-    bool GpuAvShaderInstrumentation = false;
 
     bool operator==(const SharedInstanceKey& other) const = default;
 };
@@ -99,8 +83,8 @@ struct SharedInstanceState
 };
 
 /**
- * @brief The process's VkInstances, one per distinct SharedInstanceKey, each
- *        reference-counted by the devices using it.
+ * @brief The process's VkInstances, each reference-counted by the devices using it:
+ *        one per distinct key without the validation layer, one per device with it.
  *
  * Vulkan instances are independent objects sharing no global state, so a device
  * whose configuration matches no live instance gets its own rather than being

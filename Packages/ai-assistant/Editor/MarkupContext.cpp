@@ -5,10 +5,12 @@
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Spline/SplineUtility.h"
+#include "Types/StringUtils.h"
 #include "UI/Utf8Helpers.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -50,33 +52,18 @@ std::string CutUtf8(std::string_view text, std::size_t bytes)
     return cut;
 }
 
-// `c` written as XML text, `quotes` adding the attribute value's quote.
-void AppendEscaped(std::string& out, char c, bool quotes)
+// Each CR and LF in `text` replaced by a space.
+void LineBreaksToSpaces(std::string& text)
 {
-    switch (c)
-    {
-    case '&': out += "&amp;"; break;
-    case '<': out += "&lt;"; break;
-    case '>': out += "&gt;"; break;
-    case '"':
-        out += quotes ? "&quot;" : "\"";
-        break;
-    default: out += c; break;
-    }
+    std::replace(text.begin(), text.end(), '\n', ' ');
+    std::replace(text.begin(), text.end(), '\r', ' ');
 }
 
 // `text` as an attribute value: the XML specials escaped, line breaks as spaces.
 std::string Attribute(std::string_view text)
 {
-    std::string escaped;
-    escaped.reserve(text.size());
-    for (const char c : text)
-    {
-        if (c == '\n' || c == '\r')
-            escaped += ' ';
-        else
-            AppendEscaped(escaped, c, true);
-    }
+    std::string escaped = EscapeXml(text, XmlEscapeMode::Attribute);
+    LineBreaksToSpaces(escaped);
     return escaped;
 }
 
@@ -84,15 +71,9 @@ std::string Attribute(std::string_view text)
 // can close the block or open another; line breaks kept unless `oneLine`.
 std::string BodyText(std::string_view text, bool oneLine)
 {
-    std::string escaped;
-    escaped.reserve(text.size());
-    for (const char c : text)
-    {
-        if (oneLine && (c == '\n' || c == '\r'))
-            escaped += ' ';
-        else
-            AppendEscaped(escaped, c, false);
-    }
+    std::string escaped = EscapeXml(text, XmlEscapeMode::Text);
+    if (oneLine)
+        LineBreaksToSpaces(escaped);
     return escaped;
 }
 
@@ -373,7 +354,7 @@ MarkupPick MarkupContext::NameOf(const MarkupNameFacts& facts)
         why += (why.empty() ? "" : ", and ") + std::to_string(facts.SameTitle) + " mark-ups are titled " +
                std::string(facts.Title);
     const std::string fix = facts.Tag.empty() ? "a tag or another title" : "a tag or a title of its own";
-    return {{}, why + ": give this one (entity " + std::to_string(facts.EntityId) + ") " + fix + " to name it"};
+    return {{}, why + ": give this one (entity " + facts.Entity.ToString() + ") " + fix + " to name it"};
 }
 
 const json* MarkupContext::Resolve(const MarkupToken& token, const json& rows)
@@ -389,7 +370,7 @@ const json* MarkupContext::Resolve(const MarkupToken& token, const json& rows)
 
 ECS::EntityHandle MarkupContext::EntityOf(const json& row)
 {
-    return ECS::EntityHandle(row.value("entityId", 0u));
+    return ECS::EntityHandle::Parse(row.value("entityId", std::string())).value_or(ECS::EntityHandle{});
 }
 
 std::string MarkupContext::Block(const json& markup)

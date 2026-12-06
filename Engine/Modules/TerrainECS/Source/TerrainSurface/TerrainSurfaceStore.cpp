@@ -2,8 +2,10 @@
 #include "TerrainSurface/TerrainSurfaceSessionStore.h"
 
 #include "TerrainECS/TerrainService.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/ScopedFileLock.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cassert>
@@ -81,10 +83,15 @@ std::filesystem::path SurfaceSamplesCachePath(const std::filesystem::path& store
 
 bool RemoveSurfaceStore(const std::filesystem::path& store)
 {
+    const std::filesystem::path samples = SurfaceSamplesCachePath(store);
+    std::filesystem::path extendedStore;
+    std::filesystem::path extendedSamples;
+    const std::filesystem::path& systemStore = FileSystem::SystemPathOf(store, extendedStore);
+    const std::filesystem::path& systemSamples = FileSystem::SystemPathOf(samples, extendedSamples);
     std::error_code ec;
-    std::filesystem::remove(store, ec);
-    std::filesystem::remove(SurfaceSamplesCachePath(store), ec);
-    return !std::filesystem::exists(store, ec) && !std::filesystem::exists(SurfaceSamplesCachePath(store), ec);
+    std::filesystem::remove(systemStore, ec);
+    std::filesystem::remove(systemSamples, ec);
+    return !std::filesystem::exists(systemStore, ec) && !std::filesystem::exists(systemSamples, ec);
 }
 
 std::filesystem::path SurfaceStoreFile(const std::filesystem::path& directory, const GUID& scene,
@@ -101,9 +108,10 @@ void RemoveSurfaceStores(const std::filesystem::path& directory, const GUID& sce
 {
     std::error_code error;
     const std::string prefix = SurfaceStoreStem(scene, entityTag) + SurfacePlaneName(plane) + "-";
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory, error))
+    for (const std::filesystem::directory_entry& entry :
+         std::filesystem::directory_iterator(FileSystem::ExtendedLengthPath(directory), error))
     {
-        const std::string name = entry.path().filename().string();
+        const std::string name = PathToUtf8(entry.path().filename());
         if (name.starts_with(prefix) && name.ends_with(".gepage") && !name.ends_with(".samples.gepage"))
             RemoveSurfaceStore(entry.path());
     }
@@ -113,20 +121,24 @@ std::vector<SceneSurfaceStore> SceneSurfaceStores(const std::filesystem::path& d
 {
     std::vector<SceneSurfaceStore> stores;
     std::error_code error;
-    if (directory.empty() || scene.IsNull() || !std::filesystem::is_directory(directory, error))
+    const std::filesystem::path systemDirectory = FileSystem::ExtendedLengthPath(directory);
+    if (directory.empty() || scene.IsNull() || !std::filesystem::is_directory(systemDirectory, error))
         return stores;
     const std::string prefix = scene.ToString() + "-";
     constexpr std::size_t kTerrainDigits = 16;
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory, error))
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(systemDirectory, error))
     {
-        const std::string name = entry.path().filename().string();
+        const std::string fileName = PathToUtf8(entry.path().filename());
+        // A store that a writer holds has only its writer's temporary name until the writer publishes it.
+        const std::string_view writing = FileSystem::TemporarySiblingTarget(fileName);
+        const std::string name = writing.empty() ? fileName : std::string(writing);
         if (!name.starts_with(prefix) || !name.ends_with(".gepage") || name.ends_with(".samples.gepage") ||
             name.size() <= prefix.size() + kTerrainDigits + 1u)
             continue;
         const std::string_view planeAndKey = std::string_view(name).substr(prefix.size() + kTerrainDigits + 1u);
         for (const PageFieldKind plane : kSurfacePlanes)
             if (planeAndKey.starts_with(std::string(SurfacePlaneName(plane)) + "-"))
-                stores.push_back({name.substr(prefix.size(), kTerrainDigits), plane, entry.path()});
+                stores.push_back({name.substr(prefix.size(), kTerrainDigits), plane, directory / name, !writing.empty()});
     }
     std::sort(stores.begin(), stores.end(), [](const SceneSurfaceStore& a, const SceneSurfaceStore& b) {
         return a.Terrain != b.Terrain ? a.Terrain < b.Terrain : a.Plane < b.Plane;
@@ -154,7 +166,8 @@ void RemoveOrphanSessionStores(const std::filesystem::path& cacheDirectory)
     std::error_code error;
     const std::filesystem::path root = SessionStoreRoot(cacheDirectory);
     std::vector<std::filesystem::path> sessions;
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(root, error))
+    for (const std::filesystem::directory_entry& entry :
+         std::filesystem::directory_iterator(FileSystem::ExtendedLengthPath(root), error))
         if (entry.is_directory(error))
             sessions.push_back(entry.path());
     for (const std::filesystem::path& session : sessions)
@@ -164,7 +177,7 @@ void RemoveOrphanSessionStores(const std::filesystem::path& cacheDirectory)
         const FileSystem::ScopedFileLock lock(lockFile, FileSystem::ScopedFileLock::Mode::Exclusive, false);
         if (!lock.IsLocked())
             continue;
-        std::filesystem::remove_all(session, error);
+        std::filesystem::remove_all(FileSystem::ExtendedLengthPath(session), error);
         std::filesystem::remove(lockFile, error);
     }
 }

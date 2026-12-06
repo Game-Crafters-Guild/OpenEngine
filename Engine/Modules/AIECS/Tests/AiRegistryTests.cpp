@@ -61,7 +61,7 @@ const BadProgram kBadPrograms[] = {
      "option 0 has CooldownTicks 4"},
 };
 
-void TestNothing(const ECS::World&, std::span<const ECS::EntityHandle>, std::span<uint8> out)
+void TestNothing(const ECS::World&, const AIECS::AiArguments&, std::span<const ECS::EntityHandle>, std::span<uint8> out)
 {
     for (uint8& value : out)
         value = 0;
@@ -92,7 +92,7 @@ struct BadEventType
 TEST(AiRegistryTests, AddProgramRefusesEachBadIndex)
 {
     AIECS::AiRegistry registry;
-    const uint16 input = registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread);
+    const uint16 input = registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread);
     const uint16 task = registry.RegisterTask({nullptr, &TickIdle, nullptr});
     for (const BadProgram& bad : kBadPrograms)
     {
@@ -122,7 +122,7 @@ TEST(AiRegistryTests, RegisterInputRefusesANullFunction)
     uint16 input = 0;
     {
         TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
-        input = registry.RegisterInput(nullptr, AIECS::AiInputThreading::JobThreads);
+        input = registry.RegisterInput(nullptr, AIECS::AiCallThreading::JobThreads);
         Logger::Log::Flush();
     }
     EXPECT_EQ(input, AIECS::AiRegistry::kNoId);
@@ -135,7 +135,7 @@ TEST(AiRegistryTests, RegisterInputRefusesANullFunction)
 TEST(AiRegistryTests, RegisterTaskRefusesANullTick)
 {
     AIECS::AiRegistry registry;
-    const uint16 input = registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread);
+    const uint16 input = registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread);
     std::vector<std::string> lines;
     uint16 task = 0;
     {
@@ -173,7 +173,7 @@ TEST(AiRegistryTests, RegisterCommandRefusesANullFunction)
     uint16 command = 0;
     {
         TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
-        command = registry.RegisterCommand(nullptr);
+        command = registry.RegisterCommand(nullptr, {});
         Logger::Log::Flush();
     }
     EXPECT_EQ(command, AIECS::AiRegistry::kNoId);
@@ -257,7 +257,9 @@ TEST(AiRegistryTests, CheckStateTreeNamesRefusesEachUnknownNameWithItsState)
         << refusals[0].Message;
     EXPECT_EQ(refusals[1].Item, AI::StateTreeCompileItem::Transition);
     EXPECT_EQ(refusals[1].ItemIndex, 1);
-    EXPECT_NE(refusals[1].Message.find("registered conditions: Rested."), std::string::npos) << refusals[1].Message;
+    EXPECT_EQ(refusals[1].Message, "Chase (state 3) names the condition 'SeesEnemy', which the game does not register. "
+                                   "Register it in the game's code with GE_REGISTER_AI_CONDITION, or use one of the "
+                                   "registered conditions: Rested.");
     EXPECT_EQ(registry.FindStateTree(Components::AiAgent::kStateTreeProgramBit), nullptr);
 
     registry.RegisterCondition(&TestNothing, "SeesEnemy");
@@ -265,18 +267,49 @@ TEST(AiRegistryTests, CheckStateTreeNamesRefusesEachUnknownNameWithItsState)
     EXPECT_TRUE(registry.CheckStateTreeNames(source).empty());
 }
 
-// With no name of a kind registered, the refusal asks to register the name in the game's AI module.
-TEST(AiRegistryTests, ARefusalWithNoRegisteredTasksAsksToRegisterTheName)
+// With no name of a kind registered, the refusal asks to register the name with the GameSDK macro of its kind and
+// offers no registered name.
+TEST(AiRegistryTests, ARefusalWithNoRegisteredNamesNamesTheMacroOfEachKind)
 {
     AIECS::AiRegistry registry;
     AIECS::AiStateTreeSource source;
     std::string error;
-    ASSERT_TRUE(AIECS::ParseAiStateTreeSource(R"({ "root": { "id": 1, "tasks": ["Walk"] } })", source, error)) << error;
+    ASSERT_TRUE(AIECS::ParseAiStateTreeSource(R"({ "root": { "id": 1, "policy": "utility", "children": [
+      { "id": 2, "name": "Patrol", "enterIf": "SeesEnemy", "tasks": ["Walk"],
+        "transitions": [ { "to": 1, "on": "event", "event": "Alarm" } ],
+        "option": { "considerations": [ { "input": "Threat", "curve": { "preset": "linear" } } ] } } ] } })",
+                                              source, error))
+        << error;
+
+    const std::vector<AI::StateTreeCompileError> refusals = registry.CheckStateTreeNames(source);
+    // The utility parent holds the options of its children, so the input's refusal is on state 1, first.
+    ASSERT_EQ(refusals.size(), 4u);
+    EXPECT_EQ(refusals[0].Message, "State 1 names the input 'Threat', which the game does not register. Register it "
+                                   "in the game's code with GE_REGISTER_AI_INPUT.");
+    EXPECT_EQ(refusals[1].Message, "Patrol (state 2) names the condition 'SeesEnemy', which the game does not "
+                                   "register. Register it in the game's code with GE_REGISTER_AI_CONDITION.");
+    EXPECT_EQ(refusals[2].Message, "Patrol (state 2) names the task 'Walk', which the game does not register. "
+                                   "Register it in the game's code with GE_REGISTER_AI_TASK.");
+    EXPECT_EQ(refusals[3].Message, "Patrol (state 2) names the event 'Alarm', which the game does not register. "
+                                   "Register it in the game's code with GE_REGISTER_AI_EVENT.");
+}
+
+// A name in a source's list that no state uses is refused on the program, as a sentence of its own.
+TEST(AiRegistryTests, ANameThatNoStateUsesIsRefusedOnTheProgram)
+{
+    AIECS::AiRegistry registry;
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread, "Threat");
+    AIECS::AiStateTreeSource source;
+    std::string error;
+    ASSERT_TRUE(AIECS::ParseAiStateTreeSource(R"({ "root": { "id": 1 } })", source, error)) << error;
+    source.InputNames.push_back("Morale");
 
     const std::vector<AI::StateTreeCompileError> refusals = registry.CheckStateTreeNames(source);
     ASSERT_EQ(refusals.size(), 1u);
-    EXPECT_NE(refusals[0].Message.find("Register 'Walk' in your game's AI module."), std::string::npos)
-        << refusals[0].Message;
+    EXPECT_EQ(refusals[0].Item, AI::StateTreeCompileItem::Program);
+    EXPECT_EQ(refusals[0].Message, "The program names the input 'Morale', which the game does not register. Register "
+                                   "it in the game's code with GE_REGISTER_AI_INPUT, or use one of the registered "
+                                   "inputs: Threat.");
 }
 
 // A state name that more than one state uses is refused once, on the second state with the name, and the
@@ -339,6 +372,20 @@ TEST(AiRegistryTests, GetConditionNamesLeavesOutAConditionThatItsModuleRemoved)
     EXPECT_EQ(registry.GetConditionNames(), std::vector<std::string>{"Rested"});
 }
 
+// A task that its module removed is left out of the names that a file can use.
+TEST(AiRegistryTests, GetTaskNamesLeavesOutATaskThatItsModuleRemoved)
+{
+    AIECS::AiRegistry registry;
+    registry.RegisterTask({nullptr, &TickIdle, nullptr, "Idle"});
+    ECS::SetActiveRegistrationModule("TaskModule", 1);
+    registry.RegisterTask({nullptr, &TickIdle, nullptr, "Walk"});
+    ECS::ClearActiveRegistrationModule();
+    ASSERT_EQ(registry.GetTaskNames(), (std::vector<std::string>{"Idle", "Walk"}));
+
+    registry.PurgeModuleRegistrations("TaskModule", 1);
+    EXPECT_EQ(registry.GetTaskNames(), std::vector<std::string>{"Idle"});
+}
+
 // A reload retires an event type that the newer code dropped, and a program that names it stops running; the
 // newer code keeps the id of a name it keeps.
 TEST(AiRegistryTests, AReloadRetiresAnEventTypeThatTheNewerCodeDropped)
@@ -373,7 +420,7 @@ TEST(AiRegistryTests, AReloadLogsTheNamesThatItRemoved)
 {
     AIECS::AiRegistry registry;
     ECS::SetActiveRegistrationModule("GuardModule", 1);
-    registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread, "Threat");
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread, "Threat");
     registry.RegisterCondition(&TestNothing, "SeesEnemy");
     registry.RegisterEventType("Alarm");
     registry.RegisterEventType("AllClear");
@@ -471,10 +518,10 @@ TEST(AiRegistryTests, APurgeUndoesTheEventTypesOfTheAbortedLoad)
 TEST(AiRegistryTests, GetNamedInputsLeavesOutAnUnnamedInputAndAnInputThatItsModuleRemoved)
 {
     AIECS::AiRegistry registry;
-    registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread, "Soldiers");
-    registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread);
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread, "Soldiers");
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread);
     ECS::SetActiveRegistrationModule("InputModule", 1);
-    registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread, "Distance");
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread, "Distance");
     ECS::ClearActiveRegistrationModule();
     ASSERT_EQ(registry.GetInputNames(), (std::vector<std::string>{"Soldiers", "Distance"}));
 
@@ -486,8 +533,8 @@ TEST(AiRegistryTests, GetNamedInputsLeavesOutAnUnnamedInputAndAnInputThatItsModu
 TEST(AiRegistryTests, GetNamedInputsReturnsTheCaptionAndTheUnitOfEachInput)
 {
     AIECS::AiRegistry registry;
-    registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread, "Distance", "Distance to target", "m");
-    registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::JobThreads, "Morale", "Morale", "%");
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread, "Distance", "Distance to target", "m");
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::JobThreads, "Morale", "Morale", "%");
 
     const std::vector<AIECS::AiRegistry::NamedInput> inputs = registry.GetNamedInputs();
 
@@ -503,7 +550,7 @@ TEST(AiRegistryTests, AnInputWithNoCaptionAndNoUnitIsListedUnderItsName)
 {
     AIECS::AiRegistry registry;
 
-    const uint16 id = registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread, "Threat", "", "");
+    const uint16 id = registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread, "Threat", "", "");
 
     EXPECT_NE(id, AIECS::AiRegistry::kNoId);
     const std::vector<AIECS::AiRegistry::NamedInput> inputs = registry.GetNamedInputs();
@@ -513,20 +560,21 @@ TEST(AiRegistryTests, AnInputWithNoCaptionAndNoUnitIsListedUnderItsName)
     EXPECT_TRUE(inputs[0].Unit.empty());
 }
 
-// A program that names an input or a condition that its module removed is refused, as the name getters leave
-// the name out.
-TEST(AiRegistryTests, CheckStateTreeNamesRefusesAnInputAndAConditionThatTheirModuleRemoved)
+// A program that names a task, an input or a condition that its module removed is refused, as the name getters
+// leave the name out.
+TEST(AiRegistryTests, CheckStateTreeNamesRefusesATaskAnInputAndAConditionThatTheirModuleRemoved)
 {
     AIECS::AiRegistry registry;
     registry.RegisterTask({nullptr, &TickIdle, nullptr, "Idle"});
     ECS::SetActiveRegistrationModule("NameModule", 1);
-    registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread, "Distance");
+    registry.RegisterTask({nullptr, &TickIdle, nullptr, "Walk"});
+    registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread, "Distance");
     registry.RegisterCondition(&TestNothing, "Rested");
     ECS::ClearActiveRegistrationModule();
     AIECS::AiStateTreeSource source;
     std::string error;
     ASSERT_TRUE(AIECS::ParseAiStateTreeSource(R"({ "root": { "id": 1, "policy": "utility", "children": [
-      { "id": 2, "tasks": ["Idle"],
+      { "id": 2, "tasks": ["Idle", "Walk"],
         "option": { "considerations": [ { "input": "Distance", "curve": { "preset": "linear" } } ] },
         "transitions": [ { "to": 2, "on": "condition", "condition": "Rested" } ] } ] } })",
                                               source, error))
@@ -537,6 +585,7 @@ TEST(AiRegistryTests, CheckStateTreeNamesRefusesAnInputAndAConditionThatTheirMod
     std::string messages;
     for (const AI::StateTreeCompileError& refusal : registry.CheckStateTreeNames(source))
         messages += refusal.Message + "\n";
+    EXPECT_NE(messages.find("the task 'Walk'"), std::string::npos) << messages;
     EXPECT_NE(messages.find("the input 'Distance'"), std::string::npos) << messages;
     EXPECT_NE(messages.find("the condition 'Rested'"), std::string::npos) << messages;
 }
@@ -545,7 +594,7 @@ TEST(AiRegistryTests, CheckStateTreeNamesRefusesAnInputAndAConditionThatTheirMod
 TEST(AiRegistryTests, TheKindBitSeparatesUtilityAndStateTreePrograms)
 {
     AIECS::AiRegistry registry;
-    const uint16 input = registry.RegisterInput(&ReadZero, AIECS::AiInputThreading::CallingThread);
+    const uint16 input = registry.RegisterInput(&ReadZero, AIECS::AiCallThreading::CallingThread);
     const uint16 task = registry.RegisterTask({nullptr, &TickIdle, nullptr, "Idle"});
     AIECS::AiStateTreeData data;
     std::string error;
@@ -567,4 +616,29 @@ TEST(AiRegistryTests, TheKindBitSeparatesUtilityAndStateTreePrograms)
     EXPECT_EQ(registry.FindProgram(stateTree), nullptr);
     EXPECT_NE(registry.FindStateTree(stateTree), nullptr);
     EXPECT_EQ(registry.FindStateTree(0), nullptr);
+}
+
+// The program keeps the title of each state in program order (breadth first; the file is depth first), and a
+// state with no name is "State <id>".
+TEST(AiRegistryTests, ACompiledStateTreeNamesEachStateInProgramOrder)
+{
+    AIECS::AiRegistry registry;
+    registry.RegisterTask({nullptr, &TickIdle, nullptr, "Idle"});
+    AIECS::AiStateTreeData data;
+    std::string error;
+    ASSERT_TRUE(AIECS::ParseAiStateTree(R"({ "root": { "id": 1, "name": "Camp", "children": [
+      { "id": 2, "name": "Patrol", "children": [ { "id": 4, "name": "Walk", "tasks": ["Idle"] } ] },
+      { "id": 3, "tasks": ["Idle"] } ] } })",
+                                        data, error))
+        << error;
+    const AIECS::AiStateTreeProgram* program = registry.FindStateTree(registry.CompileStateTree(data));
+    ASSERT_NE(program, nullptr);
+
+    std::vector<std::string> expected(program->Program.GetStates().size());
+    expected[program->Program.FindState(1)] = "Camp";
+    expected[program->Program.FindState(2)] = "Patrol";
+    expected[program->Program.FindState(3)] = "State 3";
+    expected[program->Program.FindState(4)] = "Walk";
+    EXPECT_EQ(program->StateNames, expected);
+    EXPECT_NE(program->Program.FindState(3), 3u) << "the file order and the program order differ";
 }

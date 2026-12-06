@@ -1,5 +1,6 @@
 #include "ECSModules/Rendering/Systems/SkyEnvironmentSystem.h"
 
+#include "AssetCore/GUID.h"
 #include "Components/Hierarchy.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/LightPhotometry.h"
@@ -11,19 +12,22 @@
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/Transform.h"
-#include "AssetCore/GUID.h"
 #include "ECS/Components.h"
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <optional>
 #include "ECS/ECSTemplates.h"
+#include "Engine/Rendering/IEnvironmentSource.h" // complete type for the feature's unique_ptr
+#include "Engine/Rendering/ImageBasedLightingFeature.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
+#include "Engine/Rendering/Systems/SkySunDrivenFields.h"
+#include "Engine/Rendering/ViewRegistry.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Angle.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Sky/AtmosphereTransmittance.h"
 #include "Rendering/Sky/SkyPlanet.h"
 #include "Rendering/Sky/SkySettings.h"
@@ -34,12 +38,16 @@
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "Types/ColorUtils.h"
 
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <optional>
+
 namespace GameEngine { namespace Engine::Renderer {
 using namespace ::GameEngine::Rendering;
 
 namespace
 {
-constexpr float kPi = 3.14159265f;
 constexpr float kMinSkyTimeOfDayCycleSeconds = 0.25f;
 constexpr float kDefaultMoonAngularRadiusRad = 0.026f;
 // A sky direction of zero length gives the zenith.
@@ -88,10 +96,13 @@ constexpr float kMinimumHueLuminance = 1e-12f;
 //      to an unparented one.
 //   2. the scene's brightest emitting directional light.
 //   3. the sentinel: nothing in the scene is a sun.
-// Steps 1 and 2 are SkySunIlluminance::ResolvedSunLight, which the sky inspector reads too.
-float ResolveSkySunUnitlessIntensity(ECS::World& world, const Components::SkyEnvironment& comp)
+// Steps 1 and 2 are SkySunIlluminance::ResolvedSunLight, which the sky inspector reads too. With no
+// linked directional light it equals `followedSun` (FollowedSunLight), so the frame scans the lights once.
+float ResolveSkySunUnitlessIntensity(ECS::World& world, const Components::SkyEnvironment& comp,
+                                     ECS::EntityHandle followedSun)
 {
-    const ECS::EntityHandle sun = Components::SkySunIlluminance::ResolvedSunLight(world, comp);
+    const ECS::EntityHandle sun =
+        Components::SkySunIlluminance::EditableSunLight(world, comp).IsValid() ? comp.SunLight : followedSun;
     const Components::Light* light =
         sun.IsValid() ? world.GetComponent<Components::Light>(sun) : nullptr;
     if (!light)
@@ -117,28 +128,20 @@ void TickAnimatedTimeOfDay(Components::SkyEnvironment& env, float32 deltaSeconds
     }
 }
 
-// Smallest-arc rotation taking unit `from` to unit `to`.
-Mathematics::Quaternion RotationFromTo(const Mathematics::Vector3& from,
-                                       const Mathematics::Vector3& to)
+// The sky's planet of the spherical `terrain` centered at `center`. `relief` is its component, or null.
+Rendering::SkyPlanet SkyPlanetOfTerrain(const Components::Terrain& terrain, const Mathematics::WorldPosition& center,
+                                        const Components::TerrainPlanetRelief* relief)
 {
-    const float d = std::clamp(Mathematics::Vector3::Dot(from, to), -1.0f, 1.0f);
-    if (d >= 0.999999f)
-        return Mathematics::Quaternion(1.0f, 0.0f, 0.0f, 0.0f);
-    if (d <= -0.999999f)
-    {
-        Mathematics::Vector3 axis =
-            Mathematics::Vector3::Cross(Mathematics::Vector3(1.0f, 0.0f, 0.0f), from);
-        if (axis.Length() < 1e-4f)
-            axis = Mathematics::Vector3::Cross(Mathematics::Vector3(0.0f, 1.0f, 0.0f), from);
-        return Mathematics::Quaternion::FromAxisAngle(axis.Normalize(), kPi);
-    }
-    Mathematics::Vector3 axis = Mathematics::Vector3::Cross(from, to).Normalize();
-    return Mathematics::Quaternion::FromAxisAngle(axis, std::acos(d));
+    Rendering::SkyPlanet planet{};
+    planet.Center = center;
+    planet.Radius = terrain.PlanetRadius;
+    planet.AtmosphereHeight = TerrainECS::AtmosphereHeightMeters(terrain, relief);
+    planet.Spherical = true;
+    return planet;
 }
 
-// The planet the sky wraps: the first spherical terrain's sphere (centered at the world origin,
-// Terrain.h), else the flat scene's planet. A second spherical terrain is ignored.
-Rendering::SkyPlanet FindSkyPlanet(ECS::World& world)
+// The planet the sky wraps with no camera: the first spherical terrain's, else the flat planet.
+Rendering::SkyPlanet FirstSpherePlanet(ECS::World& world)
 {
     Rendering::SkyPlanet planet{};
     world.Query<ECS::Read<Components::Terrain>>().Each(
@@ -146,13 +149,149 @@ Rendering::SkyPlanet FindSkyPlanet(ECS::World& world)
         {
             if (planet.Spherical || terrain.Domain != Components::TerrainDomain::Spherical)
                 return;
-            planet.Center = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
-            planet.Radius = terrain.PlanetRadius;
-            planet.AtmosphereHeight = TerrainECS::AtmosphereHeightMeters(
-                terrain, world.GetComponent<Components::TerrainPlanetRelief>(entity));
-            planet.Spherical = true;
+            const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
+            planet = SkyPlanetOfTerrain(terrain, transform ? transform->GetPosition() : Mathematics::WorldPosition{},
+                                        world.GetComponent<Components::TerrainPlanetRelief>(entity));
         });
     return planet;
+}
+
+// The planet the sky wraps for `eye`, whose nearest surface (TerrainECS::SurfaceTerrainsAt::Nearest) is `surface`:
+// that terrain when it is a planet and the eye is outside its relief shell's inner sphere (PlanetReliefShellOf, with
+// the default relief when the planet has none). Any other eye gets the flat planet.
+Rendering::SkyPlanet PlanetUnderEye(const TerrainECS::SurfaceHeightTerrain& surface, const Mathematics::WorldPosition& eye)
+{
+    if (!surface.Terrain || surface.Terrain->Domain != Components::TerrainDomain::Spherical)
+        return Rendering::SkyPlanet{};
+    const Mathematics::WorldPosition center = surface.Transform->GetPosition();
+    const Components::TerrainPlanetRelief relief = surface.Relief ? *surface.Relief : Components::TerrainPlanetRelief{};
+    const double deepestGround = TerrainECS::PlanetReliefShellOf(surface.Terrain->PlanetRadius, relief).Inner;
+    if (eye.ExactOffsetFrom(center).Length() < deepestGround)
+        return Rendering::SkyPlanet{};
+    return SkyPlanetOfTerrain(*surface.Terrain, center, surface.Relief);
+}
+
+// The main camera's eye (CameraEye) and the terrains of that eye from one walk; with no main camera, both empty.
+struct MainEyeTerrains
+{
+    Mathematics::WorldPosition Eye;
+    TerrainECS::SurfaceTerrainsAt Terrains;
+};
+
+MainEyeTerrains FindMainEyeTerrains(ECS::World& world, const Rendering::CameraData* mainCamera)
+{
+    if (!mainCamera)
+        return {};
+    const Mathematics::WorldPosition eye = CameraEye(*mainCamera);
+    return {eye, TerrainECS::FindSurfaceTerrainsAt(world, eye)};
+}
+
+// The planet the sky and the views' light meters wrap: the planet whose surface is nearest the main camera's eye
+// `eye` (`terrains`, PlanetUnderEye), or with no main camera the first spherical terrain's. One planet serves every view.
+Rendering::SkyPlanet FindSkyPlanet(ECS::World& world, const Rendering::CameraData* mainCamera,
+                                   const TerrainECS::SurfaceTerrainsAt& terrains, const Mathematics::WorldPosition& eye)
+{
+    if (!mainCamera)
+        return FirstSpherePlanet(world);
+    return PlanetUnderEye(terrains.Nearest, eye);
+}
+
+// The point the sky reads its up at: the main camera's exact eye (CameraEye), else the top of the planet,
+// where the sky-view LUT's eye stands without a camera (SkyRenderNode).
+Mathematics::WorldPosition SkyEyePosition(const Rendering::CameraData* camera, const Rendering::SkyPlanet& planet)
+{
+    if (camera)
+        return CameraEye(*camera);
+    return Mathematics::WorldPosition{planet.Center.X, planet.Center.Y + planet.Radius, planet.Center.Z};
+}
+
+// The hours the sky's keys read. On the flat planet both are the component's hour.
+struct SkyKeyHours
+{
+    // The dome's keys: on a sphere, the sun's hour over the ground under the eye.
+    float Dome = 12.0f;
+    // The Sun Tint keys: on a sphere, the sun's hour over the horizon the eye sees (RaiseByHorizonDip),
+    // so a camera in orbit over ground at dusk keeps the day's sun color; near Dome on the ground.
+    float SunTint = 12.0f;
+};
+
+// The hours on the sky's planet (FindSkyPlanet); on the flat planet both are the component's hour.
+SkyKeyHours ReadSkyKeyHours(const Components::SkyEnvironment& comp, const Rendering::SkyPlanet& planet,
+                            const Rendering::SolarFrame& solarFrame, const Mathematics::Vector3& up,
+                            Mathematics::Radians horizonDip)
+{
+    if (!planet.Spherical)
+        return SkyKeyHours{comp.TimeOfDayHours, comp.TimeOfDayHours};
+    const Mathematics::Vector3 sunDir =
+        comp.AutoSunMoon
+            ? Rendering::SolarDirectionAtHour(solarFrame, comp.TimeOfDayHours)
+            : Mathematics::Vector3(comp.SunDirOverride[0], comp.SunDirOverride[1], comp.SunDirOverride[2]).NormalizeOr(kZenith);
+    const Mathematics::Vector3 overGround = Rendering::SkyHorizonDirection(sunDir, up);
+    return SkyKeyHours{Rendering::SolarHourFromDirection(solarFrame, overGround),
+                       Rendering::SolarHourFromDirection(solarFrame, Rendering::RaiseByHorizonDip(overGround, horizonDip))};
+}
+
+// Meters: the height over the planet's surface of `surface`, the surface terrain under `point`
+// (TerrainECS::FindSurfaceHeightTerrain); 0 where no terrain answers there.
+float GroundAltitudeOnSurface(const TerrainECS::SurfaceHeightTerrain& surface, const Mathematics::WorldPosition& point,
+                              const Rendering::SkyPlanet& planet)
+{
+    const TerrainECS::SurfaceHeightQuery query = TerrainECS::SurfaceHeightQueryOf(surface);
+    if (!query.IsValid() && !query.IsSpherical())
+        return 0.0f;
+    TerrainECS::SurfaceHeightSample sample;
+    if (!query.SampleHeight(point, TerrainECS::SurfaceHeightPolicy::AcceptCoarse, sample))
+        return 0.0f;
+    if (query.IsSpherical())
+        return static_cast<float>(query.Sphere().ReferenceRadius + sample.Height - planet.Radius);
+    return static_cast<float>(static_cast<double>(sample.Height) - planet.Center.Y - planet.Radius);
+}
+
+// Meters: the height over the sky's `planet` of the ground under the main camera's eye `eye`: the covering terrain's
+// height, or 0 when no terrain covers the eye or the covering terrain is a planet that the sky does not wrap (the
+// eye beside a planar terrain, or under the planet's relief shell).
+float MainCameraGroundAltitude(const TerrainECS::SurfaceTerrainsAt& terrains, const Mathematics::WorldPosition& eye,
+                               const Rendering::SkyPlanet& planet)
+{
+    const TerrainECS::SurfaceHeightTerrain& covering = terrains.Covering;
+    if (covering.Terrain && covering.Terrain->Domain == Components::TerrainDomain::Spherical && !planet.Spherical)
+        return 0.0f;
+    return GroundAltitudeOnSurface(covering, eye, planet);
+}
+
+// Meters: the height over the planet's surface of the terrain under the eye of `camera` (CameraEye).
+float GroundAltitudeUnderCamera(ECS::World& world, const Rendering::CameraData& camera, const Rendering::SkyPlanet& planet)
+{
+    const Mathematics::WorldPosition eye = CameraEye(camera);
+    return GroundAltitudeOnSurface(TerrainECS::FindSurfaceHeightTerrain(world, eye), eye, planet);
+}
+
+// Hands each view of `world` the ground under its camera, for the sky light rule of a spherical planet
+// (ImageBasedLightingFeature::DecideSkyLightViewShare). The main camera's ground is the one the bake already queried.
+// The caller runs it after it sets the sky's settings: the sky light world reads them.
+void PublishSkyLightViewGrounds(ECS::World& world, RenderServices& rs, const Rendering::SkyPlanet& planet,
+                                const Rendering::CameraData* mainCamera, float mainCameraGround)
+{
+    // While the block holds no sphere's sky light (before its table lands, or with no sun) no view gets a ground.
+    auto* ibl = rs.GetFeature<ImageBasedLightingFeature>();
+    if (!ibl || ibl->GetSkyLightWorld() != Rendering::SkyLightWorld::Sphere)
+        return;
+    ViewRegistry& views = rs.Views();
+    const uint64 worldId = world.GetWorldId();
+    for (const Rendering::ViewDesc& view : views.GetViews())
+    {
+        if (worldId != 0 && view.worldId != 0 && view.worldId != worldId)
+            continue;
+        const Rendering::CameraData* camera = views.FindCameraData(view.cameraId);
+        if (!camera)
+            continue;
+        if (camera == mainCamera)
+        {
+            ibl->SetSkyLightViewGround(view.id, mainCameraGround);
+            continue;
+        }
+        ibl->SetSkyLightViewGround(view.id, GroundAltitudeUnderCamera(world, *camera, planet));
+    }
 }
 
 // A directional light's `directionWS` (the way it SHINES) = +Z column = +col2.
@@ -161,55 +300,6 @@ Rendering::SkyPlanet FindSkyPlanet(ECS::World& world)
 void ReadLightSunDir(const Components::WorldTransform& xf, Mathematics::Vector3& out)
 {
     out = (Mathematics::Vector3(xf.Basis[2]) * -1.0f).NormalizeOr(kZenith);
-}
-
-// Orient the light so it shines from the sun toward the scene: directionWS =
-// -sunDir. Extraction reads directionWS = +col2 = q.Rotate(+Z). Writes LOCAL
-// Transform; SyncSunLight only drives unparented lights, so local == world
-// after the hierarchy propagates.
-void WriteLightSunDir(Components::Transform& xf, const Mathematics::Vector3& sunDir)
-{
-    Mathematics::Vector3 shine(-sunDir[0], -sunDir[1], -sunDir[2]);
-    const Mathematics::Quaternion q =
-        RotationFromTo(Mathematics::Vector3(0.0f, 0.0f, 1.0f), shine.Normalize());
-    xf = Components::Transform::FromTRS(xf.GetPosition(), q, xf.GetScale());
-}
-
-// Writes the drive's color to the light and reports the color the light now holds.
-void WriteLinkedSunColor(ECS::World& world, ECS::EntityHandle lightEntity, const ColorLinear& targetColor,
-                         ColorLinear& writtenColor)
-{
-    const auto* light = world.GetComponent<Components::Light>(lightEntity);
-
-    const ColorLinear tint =
-        light->UseColorTemperature ? Components::KelvinToLinearRGB(light->ColorTemperature) : ColorLinear(1.0f, 1.0f, 1.0f);
-
-    writtenColor = ColorLinear(targetColor.r / std::max(tint.r, 1e-4f), targetColor.g / std::max(tint.g, 1e-4f),
-                               targetColor.b / std::max(tint.b, 1e-4f));
-
-    // Value-gated write: this runs every frame while the sky drives the sun,
-    // so only take the write grant when the color actually changes (idle
-    // frames must not stamp — change-signaling IdleEditorStampCount gate).
-    if (writtenColor.r == light->Color[0] && writtenColor.g == light->Color[1] && writtenColor.b == light->Color[2])
-        return;
-
-    if (auto* lightW = world.GetComponentForWrite<Components::Light>(lightEntity))
-    {
-        lightW->Color[0] = writtenColor.r;
-        lightW->Color[1] = writtenColor.g;
-        lightW->Color[2] = writtenColor.b;
-    }
-}
-
-// Writes the drive's Intensity to the light and reports the value the light now holds.
-void WriteLinkedSunIntensity(ECS::World& world, ECS::EntityHandle lightEntity, float intensity, float& writtenIntensity)
-{
-    writtenIntensity = intensity;
-    // Value-gated, as the colour: idle frames must not stamp (IdleEditorStampCount gate).
-    if (world.GetComponent<Components::Light>(lightEntity)->Intensity == intensity)
-        return;
-    if (auto* lightW = world.GetComponentForWrite<Components::Light>(lightEntity))
-        lightW->Intensity = intensity;
 }
 
 // `color` at unit luminance. Empty when it is too dark to carry a hue.
@@ -240,57 +330,6 @@ ColorLinear CurveDrivenHue(const std::optional<ColorLinear>& sunHue, const std::
     return HueOf(blend).value_or(favoured);
 }
 
-// Turns `lightEntity`, which the drive has already checked is drivable, to shine from `targetDir`.
-void WriteLinkedSunDirection(ECS::World& world, ECS::EntityHandle lightEntity, const Mathematics::Vector3& targetDir)
-{
-    const auto* localXf = world.GetComponent<Components::Transform>(lightEntity);
-
-    // Value-gated writes below: this runs every frame while Time of Day
-    // drives the light, so write grants are only taken when a value actually
-    // changes (idle frames must not stamp — IdleEditorStampCount gate).
-    //
-    // The gate compares the SHINE DIRECTION, not the raw matrix bytes:
-    // WriteLightSunDir recomposes via FromTRS(GetScale()), and GetScale's
-    // column-length decompose never round-trips a scaled matrix bitwise — the
-    // old full-matrix memcmp therefore never converged, rewriting the sun
-    // EVERY frame at a static time of day (a 1-ulp quaternion wobble plus a
-    // slow ratchet of the authored scale) and stamping Transform churn into
-    // every idle-detection consumer downstream (light-list versions, feed
-    // fast-path movers, the idle recompute elision gates).
-    //
-    // The hold band QUANTIZES sun motion into ~0.028-degree steps (1e-7
-    // requested on the cosine; float32 rounds the effective band to
-    // ~1.19e-7). Crossing it every frame at 60fps needs a day shorter than
-    // ~4 minutes: a 20-minute day steps every ~5-6 frames, a realtime day
-    // every ~6-7 s. Each step displaces cascade-0 shadows by roughly one
-    // shadow texel (~10 mm at 20 m), so the stepping is not visible.
-    //
-    // The scale ratchet is only RATE-LIMITED by this, not fixed: at rest the
-    // writes stop, but every write that does fire still round-trips
-    // GetScale()'s column-length decompose, so under a fast-animating time
-    // of day the decay proceeds at the old rate. The root fix — recomposing
-    // from the authored scale instead of re-deriving it from matrix
-    // columns — is tracked.
-    {
-        // Toward-sun is -col2 (shine is +col2). Compare that to primarySunDir
-        // so a settled write does not restamp every idle frame.
-        const Mathematics::Vector3 currentSun =
-            (Mathematics::Vector3(localXf->Basis[2]) * -1.0f).NormalizeOr(kZenith);
-        const Mathematics::Vector3 targetSun = targetDir.NormalizeOr(kZenith);
-        const float align = Mathematics::Vector3::Dot(currentSun, targetSun);
-        constexpr float kSunDirHoldBand = 1e-7f;
-        // Written as !(>=) so a NaN align (degenerate/zero-scale authored
-        // matrix) fails OPEN into the write path — `align < band` would hold
-        // forever and leave the sun permanently un-drivable.
-        if (!(align >= 1.0f - kSunDirHoldBand))
-        {
-            Components::Transform updatedXf = *localXf;
-            WriteLightSunDir(updatedXf, targetDir);
-            if (auto* xfW = world.GetComponentForWrite<Components::Transform>(lightEntity))
-                *xfW = updatedXf;
-        }
-    }
-}
 }
 
 void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
@@ -309,17 +348,16 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         (renderedComp && Components::SkySunIlluminance::IsDrivableSunLight(world, renderedComp->SunLight))
             ? renderedComp->SunLight
             : ECS::EntityHandle{};
-    TrackDrive(world, candidate, drivenLight, drivenFields);
+    const uint8 startedFields = TrackDrive(world, candidate, drivenLight, drivenFields);
 
+    // Both null in a run with no render services (a headless Player). The sky then has no camera and
+    // no feature to draw with, and it still advances its hour and drives its sun light.
     RenderServices* rs = m_RenderServices;
-    if (!rs)
-        return;
-
-    auto& sky = rs->EnsureFeature<SkyRenderFeature>();
+    SkyRenderFeature* sky = rs ? &rs->EnsureFeature<SkyRenderFeature>() : nullptr;
     // Snapshot last frame's settings so a failed HDRI upload does not leave the sky pass
     // inactive for a frame (that toggles world color load/clear and reads as flicker).
     const Rendering::SkySettings* fallbackSkySettings =
-        sky.HasActiveSettings() ? &sky.GetSettings() : nullptr;
+        (sky && sky->HasActiveSettings()) ? &sky->GetSettings() : nullptr;
 
     Components::Skybox skyboxComp{};
     bool foundSkybox = false;
@@ -327,7 +365,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
 
     {
         world.Query<ECS::Read<Components::Skybox>>()
-            .Each([&](ECS::EntityHandle /*e*/, const Components::Skybox& box) {
+            .Each([&skyboxCount, &foundSkybox, &skyboxComp](ECS::EntityHandle /*e*/, const Components::Skybox& box) {
                 if (box.HDRIAssetGuid[0] == '\0')
                     return;
                 ++skyboxCount;
@@ -353,14 +391,19 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
 
     if (foundSkybox)
     {
+        // An HDRI skybox drives no light, so with no render services it has nothing to do.
+        if (!rs)
+            return;
         Rendering::SkySettings settings{};
-        settings.planet = FindSkyPlanet(world);
+        const Rendering::CameraData* mainCamera = rs->Views().FindMainCameraData(world.GetWorldId());
+        const MainEyeTerrains mainEyeTerrains = FindMainEyeTerrains(world, mainCamera);
+        settings.planet = FindSkyPlanet(world, mainCamera, mainEyeTerrains.Terrains, mainEyeTerrains.Eye);
         settings.scatteringSunDir[0] = settings.primarySunDir[0];
         settings.scatteringSunDir[1] = settings.primarySunDir[1];
         settings.scatteringSunDir[2] = settings.primarySunDir[2];
         settings.exposureEV = 0.0f;
         settings.hdriIntensity = std::max(0.0f, skyboxComp.HDRIIntensity);
-        settings.skyboxRotationRadians = skyboxComp.RotationDegrees * 0.01745329251994329577f;
+        settings.skyboxRotationRadians = Mathematics::ToRadians(skyboxComp.RotationDegrees);
         settings.iblIntensity = std::max(0.0f, skyboxComp.IblIntensity);
         settings.iblLowerHemisphereDarkness =
             Math::Clamp01(skyboxComp.IblLowerHemisphereDarkness);
@@ -372,7 +415,8 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         // previous HDRI is evicted only once the new one is bound. A file replaced on disk
         // (a Polyhaven resolution swap) reloads through the asset reload, which evicts it.
         Rendering::TextureHandle envTex{};
-        if (!guid.IsNull())
+        // Render services with no device have no texture service: the HDRI stays not loaded.
+        if (!guid.IsNull() && rs->GetDevice())
             envTex = rs->Textures().GetOrUpload(guid);
         const bool switchedHdri = envTex.IsValid() && guid != m_BoundSkyboxHdriGuid;
         const GUID replacedHdri = switchedHdri ? m_BoundSkyboxHdriGuid : GUID{};
@@ -387,20 +431,21 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         {
             if (fallbackSkySettings)
             {
-                sky.SetSettings(*fallbackSkySettings, sky.GetSunState());
+                sky->SetSettings(*fallbackSkySettings, sky->GetSunState());
             }
             return;
         }
 
         settings.environmentTexture = envTex;
 
-        sky.SetSettings(settings, Rendering::SkySunState{});
+        sky->SetSettings(settings, Rendering::SkySunState{});
         if (!replacedHdri.IsNull())
             rs->Textures().Evict(replacedHdri);
         return;
     }
 
-    sky.ClearActiveSettings();
+    if (sky)
+        sky->ClearActiveSettings();
 
     Components::SkyEnvironment comp{};
     bool foundEnvironment = false;
@@ -411,7 +456,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
 
     {
         world.Query<ECS::Write<Components::SkyEnvironment>>()
-            .Each([&](Components::SkyEnvironment& env) {
+            .Each([&environmentCount, &foundEnvironment, &previewHour, deltaTime, &comp](Components::SkyEnvironment& env) {
                 ++environmentCount;
                 if (foundEnvironment)
                     return;
@@ -436,50 +481,54 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
 
     if (!foundEnvironment)
     {
-        if (sky.HasActiveSettings())
-            sky.ClearActiveSettings();
+        if (sky && sky->HasActiveSettings())
+            sky->ClearActiveSettings();
         return;
     }
 
     const Rendering::SolarFrame solarFrame =
         Rendering::MakeSolarFrame(Components::SkySunPath::PathAngles(comp));
 
-    // When the sky follows (not drives) a linked directional light, adopt the
-    // light's world direction as the sun before building the settings (flips the
-    // local comp.AutoSunMoon / SunDirOverride / TimeOfDayHours).
-    SyncSunLight(world, comp, solarFrame);
+    // When the sky follows (not drives) a directional light, adopt the light's world direction as the sun
+    // before building the settings (sets the local comp.AutoSunMoon / SunDirOverride / TimeOfDayHours).
+    const ECS::EntityHandle followedSun = Components::SkySunIlluminance::FollowedSunLight(world, comp);
+    SyncSunLight(world, comp, followedSun, solarFrame);
 
     Rendering::SkySettings settings{};
-    settings.planet = FindSkyPlanet(world);
+    settings.sunFollowsLight = followedSun.IsValid();
+    // The sky reads its planet, up, horizon and time of day at the world's main camera, or with no main camera (as with
+    // no render services) at the top of its planet (FindSkyPlanet, SkyEyePosition). The Scene view writes the camera
+    // before this system runs; the Game view and the Player write it after, so this reads their previous frame's position.
+    const Rendering::CameraData* mainCamera = rs ? rs->Views().FindMainCameraData(world.GetWorldId()) : nullptr;
+    // The terrains of the main camera's eye, in one walk: the planet reads the nearest, the ground the covering one.
+    const MainEyeTerrains mainEyeTerrains = FindMainEyeTerrains(world, mainCamera);
+    settings.planet = FindSkyPlanet(world, mainCamera, mainEyeTerrains.Terrains, mainEyeTerrains.Eye);
     settings.scatteringSunDir[0] = settings.primarySunDir[0];
     settings.scatteringSunDir[1] = settings.primarySunDir[1];
     settings.scatteringSunDir[2] = settings.primarySunDir[2];
-    settings.timeOfDayHours = comp.TimeOfDayHours;
-    const float dayKeyTimesHours[4] = {
-        comp.DayKeyTimesHours.Midnight,
-        comp.DayKeyTimesHours.Dawn,
-        comp.DayKeyTimesHours.Midday,
-        comp.DayKeyTimesHours.Sunset,
-    };
-    // Flat sky-vs-object/ambient trim (the day/night arc is owned by the atmosphere model + camera
-    // auto-exposure now that the sky is physically anchored to the directional sun).
+
+    const Rendering::SkyPlanetEye skyEye =
+        Rendering::ResolveSkyPlanetEye(SkyEyePosition(mainCamera, settings.planet), settings.planet);
+    const Mathematics::Vector3 skyUp = skyEye.Up;
+    const float planetRadius = settings.planet.Radius;
+    const float cameraAltitude = mainCamera ? skyEye.Altitude : 0.0f;
+    const SkyKeyHours keyHours = ReadSkyKeyHours(comp, settings.planet, solarFrame, skyUp,
+                                                 Rendering::HorizonDipRadians(cameraAltitude, planetRadius));
+    const float tod = keyHours.Dome;
+    // The auto sun is placed by the component's hour; a sun the hour does not place shows the hour its
+    // keys read. dayKeyHours always carries the hour the dome's day keys read.
+    settings.timeOfDayHours = comp.AutoSunMoon ? comp.TimeOfDayHours : tod;
+    settings.dayKeyHours = tod;
+    // A flat trim of the sky against the objects and the ambient light. The atmosphere model and the camera's auto
+    // exposure own the day and night arc, because the sky is anchored to the directional sun.
     settings.exposureEV = std::clamp(comp.SkyExposureTrim,
                                      -Components::kSkyExposureTrimLimitEv,
                                      Components::kSkyExposureTrimLimitEv);
 
-    const float tod = comp.TimeOfDayHours;
-    settings.groundAlbedo = SampleSkyColorKeyframeCurve(tod,
-                                                        dayKeyTimesHours,
-                                                        comp.GroundAlbedoKeys.Midnight,
-                                                        comp.GroundAlbedoKeys.Dawn,
-                                                        comp.GroundAlbedoKeys.Midday,
-                                                        comp.GroundAlbedoKeys.Sunset);
-    settings.groundNightColor = SampleSkyColorKeyframeCurve(tod,
-                                                            dayKeyTimesHours,
-                                                            comp.GroundNightColorKeys.Midnight,
-                                                            comp.GroundNightColorKeys.Dawn,
-                                                            comp.GroundNightColorKeys.Midday,
-                                                            comp.GroundNightColorKeys.Sunset);
+    settings.groundAlbedo =
+        Components::SampleSkyColorKeyframeCurve(tod, comp.DayKeyTimesHours, comp.GroundAlbedoKeys);
+    settings.groundNightColor =
+        Components::SampleSkyColorKeyframeCurve(tod, comp.DayKeyTimesHours, comp.GroundNightColorKeys);
     settings.groundBrightness = std::max(
         0.0f,
         Components::EvaluateSkyScalarDayCurve(
@@ -498,30 +547,14 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
             tod));
     settings.belowHorizonMode = static_cast<uint32_t>(comp.BelowHorizonMode);
     settings.groundHazeStrength = comp.GroundHazeStrength;
-    settings.belowHorizonDarkColor = SampleSkyColorKeyframeCurve(tod,
-                                                                 dayKeyTimesHours,
-                                                                 comp.BelowHorizonDarkColorKeys.Midnight,
-                                                                 comp.BelowHorizonDarkColorKeys.Dawn,
-                                                                 comp.BelowHorizonDarkColorKeys.Midday,
-                                                                 comp.BelowHorizonDarkColorKeys.Sunset);
-    settings.groundHorizonColor = SampleSkyColorKeyframeCurve(tod,
-                                                              dayKeyTimesHours,
-                                                              comp.GroundHorizonColorKeys.Midnight,
-                                                              comp.GroundHorizonColorKeys.Dawn,
-                                                              comp.GroundHorizonColorKeys.Midday,
-                                                              comp.GroundHorizonColorKeys.Sunset);
-    settings.groundHorizonNightColor = SampleSkyColorKeyframeCurve(tod,
-                                                                   dayKeyTimesHours,
-                                                                   comp.GroundHorizonNightColorKeys.Midnight,
-                                                                   comp.GroundHorizonNightColorKeys.Dawn,
-                                                                   comp.GroundHorizonNightColorKeys.Midday,
-                                                                   comp.GroundHorizonNightColorKeys.Sunset);
-    settings.nightSkyHorizonColor = SampleSkyColorKeyframeCurve(tod,
-                                                                dayKeyTimesHours,
-                                                                comp.NightSkyHorizonColorKeys.Midnight,
-                                                                comp.NightSkyHorizonColorKeys.Dawn,
-                                                                comp.NightSkyHorizonColorKeys.Midday,
-                                                                comp.NightSkyHorizonColorKeys.Sunset);
+    settings.belowHorizonDarkColor =
+        Components::SampleSkyColorKeyframeCurve(tod, comp.DayKeyTimesHours, comp.BelowHorizonDarkColorKeys);
+    settings.groundHorizonColor =
+        Components::SampleSkyColorKeyframeCurve(tod, comp.DayKeyTimesHours, comp.GroundHorizonColorKeys);
+    settings.groundHorizonNightColor =
+        Components::SampleSkyColorKeyframeCurve(tod, comp.DayKeyTimesHours, comp.GroundHorizonNightColorKeys);
+    settings.nightSkyHorizonColor =
+        Components::SampleSkyColorKeyframeCurve(tod, comp.DayKeyTimesHours, comp.NightSkyHorizonColorKeys);
     settings.groundHorizonCosWidth = std::clamp(
         Components::EvaluateSkyScalarDayCurve(
             comp.GroundHorizonCosWidthKeys,
@@ -568,17 +601,11 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     Rendering::SkySystemConfig config{};
     Rendering::SkySystemState state{};
     Rendering::SkySunState sunState{};
-    // The sun state's horizon is the one the world's main camera sees: the camera the volume blend
-    // and the sky-view LUT's band take. The position is the one the view's owner last wrote: the
-    // Scene view writes it before this system runs, the editor Game view and the Player write it when
-    // they declare, after the update, so theirs is last frame's.
-    const Rendering::CameraData* mainCamera = rs->Views().FindMainCameraData(world.GetWorldId());
-    const float planetRadius = settings.planet.Radius;
-    const float cameraAltitude =
-        mainCamera ? Rendering::AltitudeAbovePlanetMeters(
-                         Mathematics::Vector3(mainCamera->cameraPos.x, mainCamera->cameraPos.y, mainCamera->cameraPos.z),
-                         settings.planet)
-                   : 0.0f;
+    // The ground under the world's main camera, which the lighting bakes near. It is read at the main
+    // camera's eye in double (CameraEye), the point the sky reads its up at (SkyEyePosition).
+    settings.groundWorldId = world.GetWorldId();
+    settings.groundAltitudeUnderCamera =
+        mainCamera ? MainCameraGroundAltitude(mainEyeTerrains.Terrains, mainEyeTerrains.Eye, settings.planet) : 0.0f;
 
     // Physically anchor the sky's solar irradiance to the scene's directional sun. Set BEFORE the
     // sun/moon blend, which reads primarySunIntensity as its daytime input
@@ -600,7 +627,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     const float sunUnitless =
         curveDrives ? Components::LightIntensityToUnitless(
                           Components::SkySunDrive::SkySourceLux(comp, comp.TimeOfDayHours), Components::LightUnit::Lux)
-                    : ResolveSkySunUnitlessIntensity(world, comp);
+                    : ResolveSkySunUnitlessIntensity(world, comp, followedSun);
     if (curveDrives)
         m_DrivenNoonReferenceLux = Components::SkySunDrive::NoonReferenceLux(comp);
     if (sunUnitless > 0.0f)
@@ -623,16 +650,10 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     // White at every key by default, so the shipped look is the physical one and this is the
     // identity until someone authors it.
     //
-    // It scales the SUN only. The moon keeps config.moonColor, because the moon DISC is drawn from
-    // that colour with no tint applied (sky_render.frag) — tinting the moon's light but not its
-    // disc would hang an orange dome over a grey moon. So an evening key colours the evening and
-    // lets go of the night, which is what "sun tint" should mean.
-    const ColorLinear sunTint = SampleSkyColorKeyframeCurve(tod,
-                                                            dayKeyTimesHours,
-                                                            comp.SunTintKeys.Midnight,
-                                                            comp.SunTintKeys.Dawn,
-                                                            comp.SunTintKeys.Midday,
-                                                            comp.SunTintKeys.Sunset);
+    // It scales the SUN only. The moon's light keeps config.moonColor. So an evening key colours the
+    // evening and lets go of the night, which is what "sun tint" should mean.
+    const ColorLinear sunTint =
+        Components::SampleSkyColorKeyframeCurve(keyHours.SunTint, comp.DayKeyTimesHours, comp.SunTintKeys);
 
     if (comp.AutoSunMoon)
     {
@@ -640,8 +661,9 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         settings.moonAngularRadius =
             kDefaultMoonAngularRadiusRad * std::clamp(comp.MoonSize, 0.1f, 6.0f);
         Rendering::ComputeSimpleSunMoon(settings, config, solarFrame, state);
-        sunState = Rendering::ComputeSkySunState(solarFrame, state.sunDirWS, state.moonDirWS, settings.moonArcPosition,
-                                                 cameraAltitude, planetRadius);
+        sunState = Rendering::ComputeSkySunState(solarFrame, Rendering::SkyHorizonDirection(state.sunDirWS, skyUp),
+                                                 Rendering::SkyHorizonDirection(state.moonDirWS, skyUp),
+                                                 settings.moonArcPosition, cameraAltitude, planetRadius);
         // The moon's own source on the day's scale: its full-moon illuminance (Moonlight) times the
         // phase, lifted to the top of the atmosphere as the sun's is. It lights the sky-view LUT
         // beside the sun and sets the disc, and it follows Moonlight rather than the sun, so the
@@ -684,9 +706,9 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         settings.moonDirWS[1] = -dir[1];
         settings.moonDirWS[2] = -dir[2];
         settings.moonIntensity = 0.0f;
-        sunState = Rendering::ComputeSkySunState(solarFrame, state.sunDirWS, settings.moonDirWS,
-                                                 Math::Clamp01(comp.MoonArcPosition), cameraAltitude,
-                                                 planetRadius);
+        sunState = Rendering::ComputeSkySunState(solarFrame, Rendering::SkyHorizonDirection(state.sunDirWS, skyUp),
+                                                 Rendering::SkyHorizonDirection(settings.moonDirWS, skyUp),
+                                                 Math::Clamp01(comp.MoonArcPosition), cameraAltitude, planetRadius);
 
         // This branch never runs the sun/moon blend, so the source is the sun's alone and the tint
         // is the whole of it.
@@ -714,8 +736,11 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     if (drivenLight.IsValid())
     {
         // Output mode: the sky writes the resolved time-of-day source to the linked light, the
-        // fields FieldsSkyDrives names. Nothing reads those fields back.
-        WriteLinkedSunDirection(world, drivenLight, settings.primarySunDir);
+        // fields FieldsSkyDrives names, through the rows that the sky's driven field lister reads
+        // (SkySunDrivenFieldRows). Nothing reads those fields back.
+        SkySunDriveWrite write;
+        write.TowardSun = settings.primarySunDir;
+        write.HoldDirection = (startedFields & Components::SkySunIlluminance::kDrivesDirection) == 0;
         const auto* light = world.GetComponent<Components::Light>(drivenLight);
         if (curveDrives)
         {
@@ -727,9 +752,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
                 Components::SkySunDrive::CurveIlluminanceLux(comp.SunIlluminanceCurve, comp.TimeOfDayHours);
             const float moonLux = Components::SkySunDrive::MoonlightLuxFromGround(comp, sunState.MoonPhaseFraction, bodies.Moon);
             const float deliveredLux = (1.0f - moonBlend) * curveLux + moonBlend * moonLux;
-            WriteLinkedSunIntensity(world, drivenLight,
-                                    Components::SkySunIlluminance::LightIntensityFromLux(deliveredLux, light->IntensityUnit),
-                                    m_DrivenLightIntensity);
+            write.Intensity = Components::SkySunIlluminance::LightIntensityFromLux(deliveredLux, light->IntensityUnit);
             if (drivenFields & Components::SkySunIlluminance::kDrivesColor)
             {
                 // The sun's hue with its elevation held at the horizon once it sets, so a set sun keeps
@@ -737,8 +760,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
                 const ColorLinear sunHueSource = (sunState.SunElevation < 0.0f)
                                                      ? Rendering::EvaluateGroundLevelSunColor(ScatteringAtmosphere(), sunTint, 0.0f)
                                                      : bodies.Sun;
-                const ColorLinear hue = CurveDrivenHue(HueOf(sunHueSource), HueOf(bodies.Moon), moonBlend, curveLux, moonLux);
-                WriteLinkedSunColor(world, drivenLight, hue, m_DrivenLightColor);
+                write.Color = CurveDrivenHue(HueOf(sunHueSource), HueOf(bodies.Moon), moonBlend, curveLux, moonLux);
             }
         }
         else
@@ -762,15 +784,26 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
                                     Components::SkySunDrive::MoonlightRatio(comp) *
                                     sunState.MoonPhaseFraction * clearSunOverLight;
             if (drivenFields & Components::SkySunIlluminance::kDrivesColor)
-            {
-                WriteLinkedSunColor(world, drivenLight, Rendering::MixLinkedLightGroundColor(bodies, moonScale),
-                                    m_DrivenLightColor);
-            }
+                write.Color = Rendering::MixLinkedLightGroundColor(bodies, moonScale);
         }
+        for (const SkySunDrivenFieldRow& row : SkySunDrivenFieldRows())
+        {
+            if (drivenFields & row.Field)
+                row.Write(world, drivenLight, write);
+        }
+        if (drivenFields & Components::SkySunIlluminance::kDrivesColor)
+            m_DrivenLightColor = write.WrittenColor;
+        if (curveDrives)
+            m_DrivenLightIntensity = write.WrittenIntensity;
     }
+
+    // The rest only feeds the sky feature and the views.
+    if (!sky)
+        return;
 
     settings.iblIntensity = std::max(0.0f, comp.IblIntensity);
     settings.iblLowerHemisphereDarkness = Math::Clamp01(comp.IblLowerHemisphereDarkness);
+    settings.iblHeightCorrection = comp.IblHeightCorrection;
     settings.ambientTintSky = ColorLinear(comp.AmbientTintSky.r, comp.AmbientTintSky.g, comp.AmbientTintSky.b);
     settings.ambientTintEquator = ColorLinear(comp.AmbientTintEquator.r, comp.AmbientTintEquator.g, comp.AmbientTintEquator.b);
     settings.ambientTintGround = ColorLinear(comp.AmbientTintGround.r, comp.AmbientTintGround.g, comp.AmbientTintGround.b);
@@ -789,20 +822,23 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
                                                   comp.GradientSkyBottomColor.g * gradientScale,
                                                   comp.GradientSkyBottomColor.b * gradientScale);
 
-    // nightSkyBlend must always be driven by the real sun elevation, not
+    // nightSkyBlend is driven by the real sun's height above the ground under the camera, not by
     // primarySunDir (which can blend toward the moon near sunset).
-    float sunDotUp = state.sunDirWS[1];
+    const float sunDotUp = Mathematics::Vector3::Dot(state.sunDirWS, skyUp);
     settings.nightSkyBlend = 1.0f - Math::Clamp01((sunDotUp + 0.15f) / 0.15f);
 
     // Accumulate sky time for star animation
     m_AccumulatedSkyTime += deltaTime;
     settings.skyTimeSeconds = m_AccumulatedSkyTime;
 
-    sky.SetSettings(settings, sunState);
+    sky->SetSettings(settings, sunState);
+    // The update cleared the sky's settings at its start: the sky light world reads them only from here on.
+    if (settings.planet.Spherical)
+        PublishSkyLightViewGrounds(world, *rs, settings.planet, mainCamera, settings.groundAltitudeUnderCamera);
 }
 
-void SkyEnvironmentSystem::TrackDrive(ECS::World& world, ECS::EntityHandle candidate,
-                                      ECS::EntityHandle drivenThisFrame, uint8 fieldsThisFrame)
+uint8 SkyEnvironmentSystem::TrackDrive(ECS::World& world, ECS::EntityHandle candidate,
+                                       ECS::EntityHandle drivenThisFrame, uint8 fieldsThisFrame)
 {
     using Components::SkySunIlluminance::kDrivesIntensity;
     if (m_TrackedWorld != world.GetWorldId() || m_TrackedReset != world.GetLifecycleResetGeneration())
@@ -833,10 +869,12 @@ void SkyEnvironmentSystem::TrackDrive(ECS::World& world, ECS::EntityHandle candi
         }
     }
 
+    const uint8 startedFields = sameLight ? uint8(fieldsThisFrame & ~m_DrivenFields) : fieldsThisFrame;
     m_DrivenLight = drivenThisFrame;
     m_DrivenFields = fieldsThisFrame;
     m_PreviousCandidate = candidate;
     m_HasPreviousUpdate = true;
+    return startedFields;
 }
 
 void SkyEnvironmentSystem::ReleaseEndedFields(ECS::World& world, ECS::EntityHandle light, uint8 endedFields)
@@ -892,51 +930,53 @@ std::optional<float32> SkyEnvironmentSystem::GetPreviewHour(uint64 worldId) cons
     return std::nullopt;
 }
 
-void SkyEnvironmentSystem::SyncSunLight(ECS::World& world, Components::SkyEnvironment& comp,
-                                        const Rendering::SolarFrame& solarFrame)
+float32 SkyEnvironmentSystem::KeyHoursNow(ECS::World& world, const Components::SkyEnvironment& sky,
+                                          const RenderServices* renderServices)
 {
-    const ECS::EntityHandle lightEntity = comp.SunLight;
-    if (!world.IsValid(lightEntity))
-        return;
+    const auto* rendered = renderServices ? renderServices->GetFeature<SkyRenderFeature>() : nullptr;
+    if (!rendered || !rendered->HasActiveSettings())
+        return sky.TimeOfDayHours;
+    // The feature holds the settings of the last world it drew: only this world's published hour counts.
+    const Rendering::SkySettings& published = rendered->GetSettings();
+    if (published.groundWorldId != world.GetWorldId() || !published.sunFollowsLight)
+        return sky.TimeOfDayHours;
+    return published.dayKeyHours;
+}
 
-    // TimeOfDayDrivesSunLight is the DRIVING path: the sky owns the sun and
-    // WriteLinkedSunDirection writes the light's LOCAL transform every frame, so it
-    // keeps requiring an unparented directional light (enforced there). Nothing
-    // for this read-only follow path to do in that mode.
-    if (comp.TimeOfDayDrivesSunLight)
-        return;
-
-    // FOLLOW path: the linked directional light is authoritative for the sun. We
-    // read its WORLD direction (parent-composition-aware via WorldTransform) and
-    // render the sky sun there, never writing the light — so a parented light is
-    // fully supported; only the driving path needs an unparented light.
-    const Components::Light* light = world.GetComponent<Components::Light>(lightEntity);
-    if (!light || light->Type != Components::LightType::Directional)
+void SkyEnvironmentSystem::SyncSunLight(ECS::World& world, Components::SkyEnvironment& comp,
+                                        ECS::EntityHandle followedLight, const Rendering::SolarFrame& solarFrame)
+{
+    const Components::Light* linked =
+        world.IsValid(comp.SunLight) ? world.GetComponent<Components::Light>(comp.SunLight) : nullptr;
+    if (world.IsValid(comp.SunLight) && (!linked || linked->Type != Components::LightType::Directional))
     {
         static bool warnedUnsupportedSunLink = false;
         if (!warnedUnsupportedSunLink)
         {
-            LOG_WARNING("SkyEnvironment.SunLight must reference a Directional light; ignoring the link.");
+            LOG_WARNING("SkyEnvironment.SunLight must reference a Directional light; the sky follows the scene's "
+                        "brightest directional light instead. Link a directional light, or clear Sun Light.");
             warnedUnsupportedSunLink = true;
         }
-        return;
     }
 
+    // The sky reads the followed light's WORLD direction, so a parented light is supported, and never
+    // writes it. No light: the sky's own sun.
+    if (!followedLight.IsValid())
+        return;
+
     const Components::WorldTransform* worldXf =
-        world.GetComponent<Components::WorldTransform>(lightEntity);
-    // Resolved by TransformHierarchySystem (runs earlier); a light created after
-    // it this tick (Version 0 beside its Transform) is picked up next frame.
-    if (!worldXf || (worldXf->Version == 0u && world.HasComponent<Components::Transform>(lightEntity)))
+        world.GetComponent<Components::WorldTransform>(followedLight);
+    // TransformHierarchySystem runs after the sky: a light whose WorldTransform
+    // holds no pose yet is skipped here and read on the next frame.
+    if (!worldXf || !worldXf->HoldsPose(world.HasComponent<Components::Transform>(followedLight)))
         return;
 
     Mathematics::Vector3 lightSunDir;
     ReadLightSunDir(*worldXf, lightSunDir);
 
-    // Adopt the light's world direction as a manual sun override for this frame.
-    // Mutating only the local `comp` (which builds this frame's settings) keeps
-    // the light the single source of truth and never stamps the component. The
-    // implied time of day drives the sky's color-key sampling so the dome tint
-    // matches the sun's elevation.
+    // The light's world direction is this frame's sun override, on the local `comp` only, so the light
+    // stays the one source and the component is never stamped. The flat planet's day keys read the
+    // implied hour; a spherical planet's read the ground under the camera (ReadSkyKeyHours).
     comp.AutoSunMoon = false;
     comp.SunDirOverride[0] = lightSunDir[0];
     comp.SunDirOverride[1] = lightSunDir[1];

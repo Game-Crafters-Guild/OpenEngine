@@ -39,7 +39,7 @@ Input.LockPointer();
 |---|---|---|
 | `Engine/Scripting/engine-api/<Name>.json` | yes | The description of the module's script API, and its hash. |
 | `<build>/generated/scripting/<Name>.script.gen.cpp` and `.h` | no | One native function per marked function (the thunk), two per event, and the module's function table. |
-| `Managed/Scripting.Bindings/Generated/<Name>.g.cs` | yes | The C# enums, records, event handler delegates, the static class `<Name>` in `GameEngine.Scripting`, and its view of an entity, `entity.<Name>`. |
+| `Managed/Scripting.Bindings/Generated/<Name>.g.cs` | yes | The C# enums, records, event handler delegates, the static class `<Name>` in `GameEngine.Scripting`, and its view of an entity, `entity.<Name>`: an extension property of `Entity` in the static class `<Name>EntityExtensions` of `GameEngine.Scripting`. |
 
 The thunk is what a script calls. Before it calls your function it checks the arguments, starts the engine in a process that has none (a `dotnet test` host), applies the thread rule, and gets the system from `ScriptContext` in `Engine/Source/Scripting/ScriptThunks.h`. A new `@ge-context` type needs one specialization there that returns the running system. The thunk catches every exception of your function. It never lets one cross into the script.
 
@@ -55,17 +55,18 @@ The function table carries the module's hash. A C# binding built from another de
 | a marked `enum class` | the enum, with the same underlying type | the value |
 | `Mathematics::Vector2`, `Vector3`, `Vector4`, `Quaternion`, `Matrix4x4` | `System.Numerics` `Vector2`, `Vector3`, `Vector4`, `Quaternion`, `Matrix4x4` | a pointer to the bytes, unchanged |
 | `Mathematics::WorldPosition` | `GameEngine.Scripting.WorldPosition` (three doubles; a record field of it has no initializer) | a pointer to the bytes, unchanged |
-| `ECS::EntityHandle` | `GameEngine.Entity` | the packed 32-bit entity id |
+| `ECS::EntityHandle` | `GameEngine.Entity` | the handle's 64-bit value: the index, then the version |
 | `Rendering::RenderLayerMask` | `GameEngine.Scripting.RenderLayerMask` | the 32-bit word of layers; a call that does not run answers `RenderLayerMask.None` |
+| `GUID` | `GameEngine.Scripting.AssetGuid` | a pointer to the 16 bytes, in the GUID's text order; a call that does not run answers `AssetGuid.None` |
 | `std::string_view` in, `std::string` returned | `string` | UTF-8 bytes and their length; see [Text](#text) |
 | a marked `struct` (a record) | a struct with the same field offsets and the same field defaults | a pointer to the bytes |
 | `std::span<T>`, `T` a record or `ECS::EntityHandle` | `Span<T>`, `T` the record or `Entity` | the caller's buffer and its capacity; the function returns the count; see [Many results](#many-results) |
 
 A function's return value and its out parameter (`T&`) cross as a pointer the thunk writes. A parameter with a default becomes an optional C# parameter; a record parameter with the default `{}` becomes `T? name = null`, which takes the record's own defaults. A `bool` function marked `@ge-script-try` with one out parameter is `bool TryX(..., out T)` in C#.
 
-A function whose first parameter, after the context, is an entity is a method of the module's view of an entity in C#, not a static method: `SetLinearVelocity(ECS::World&, ECS::EntityHandle, Vector3)` is `ball.Physics.SetLinearVelocity(v)`. A `Get` and `Set` pair stays two methods, because C# refuses to assign a property of a view that an expression returns.
+A function whose first parameter, after the context, is an entity is a method of the module's view of an entity in C#, not a static method: `SetLinearVelocity(ECS::World&, ECS::EntityHandle, Vector3)` is `ball.Physics.SetLinearVelocity(v)`. The view is an extension property of `Entity` in `GameEngine.Scripting`, so a file that reads it has `using GameEngine.Scripting;`, as every new-script template has. A `Get` and `Set` pair stays two methods, because C# refuses to assign a property of a view that an expression returns.
 
-The generators do not emit a `std::span<const T>` parameter, a span of results of any other element kind, a `ColorLinear` or handle kind, an event scoped to a handle, or an event with `@ge-context`. A marked declaration that uses one fails the build.
+The generators do not emit a `std::span<const T>` parameter, a span of results of any other element kind, a handle kind, an event scoped to a handle, or an event with `@ge-context`. A marked declaration that uses one fails the build.
 
 ## Text
 

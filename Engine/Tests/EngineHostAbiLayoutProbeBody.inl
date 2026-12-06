@@ -14,6 +14,8 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "JobSystem/TaskDependencyGraph.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "UI/UIManager.h"
+#include "UI/UiDispatcher.h"
 
 namespace GameEngine::Testing
 {
@@ -26,6 +28,11 @@ EnginePublicTypeLayout GE_ABI_LAYOUT_PROBE_FUNCTION()
 #else
     layout.NDebugDefined = false;
 #endif
+#if defined(_DEBUG)
+    layout.DebugMacroDefined = true;
+#else
+    layout.DebugMacroDefined = false;
+#endif
     layout.RenderServices          = sizeof(::GameEngine::Engine::Renderer::RenderServices);
     layout.MeshGPURegistry         = sizeof(::GameEngine::Rendering::MeshGPURegistry);
     layout.MaterialBinder          = sizeof(::GameEngine::Engine::Renderer::MaterialBinder);
@@ -34,6 +41,8 @@ EnginePublicTypeLayout GE_ABI_LAYOUT_PROBE_FUNCTION()
     layout.WorkStealingThreadPool  = sizeof(::JobSystem::WorkStealingThreadPool);
     layout.TaskDependencyGraph     = sizeof(::JobSystem::TaskDependencyGraph);
     layout.ApplicationConfig       = sizeof(::GameEngine::ApplicationConfig);
+    layout.UIManager               = sizeof(::GameEngine::UIManager);
+    layout.UiDispatcher            = sizeof(::GameEngine::UI::UiDispatcher);
     return layout;
 }
 

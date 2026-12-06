@@ -2,7 +2,11 @@
 
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeBuildConfig.h"
+#include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <system_error>
@@ -23,10 +27,61 @@ std::optional<std::uint64_t> HashBinaryLinkStamp(const std::filesystem::path& bi
     const std::string stamp = ReadBinaryLinkStamp(binary);
     if (stamp.empty())
         return std::nullopt;
-    return Fnv1aHash(stamp, seed);
+    return Hashing::Fnv1a64(stamp, seed);
 }
 
+// The cache roots of `root`, in probe order: a project root keeps its caches in its .Cache
+// folder; a package module's CacheDir keeps them directly.
+std::array<std::filesystem::path, 2> CacheRootsOf(const std::filesystem::path& root)
+{
+    return {root / ".Cache", root};
+}
+
+// The folder under a cache root that holds one cache for each configuration.
+constexpr const char* kNativeModuleCacheFolderName = "NativeScripts";
+
 } // namespace
+
+std::filesystem::path NativeModuleCacheDir(const std::filesystem::path& cacheRoot, std::string_view configuration)
+{
+    return cacheRoot / kNativeModuleCacheFolderName / PathFromUtf8(configuration);
+}
+
+std::optional<BuildCacheRecord> FindNativeModuleBuildRecord(const std::filesystem::path& root,
+                                                            std::string_view configuration,
+                                                            std::filesystem::path& outBuildDir)
+{
+    for (const std::filesystem::path& cacheRoot : CacheRootsOf(root))
+    {
+        std::filesystem::path buildDir = NativeModuleCacheDir(cacheRoot, configuration) / "build";
+        if (std::optional<BuildCacheRecord> record = ReadBuildCacheRecord(buildDir))
+        {
+            outBuildDir = std::move(buildDir);
+            return record;
+        }
+    }
+    outBuildDir.clear();
+    return std::nullopt;
+}
+
+std::vector<std::string> FindNativeModuleBuildConfigurations(const std::filesystem::path& root)
+{
+    std::vector<std::string> configurations;
+    for (const std::filesystem::path& cacheRoot : CacheRootsOf(root))
+    {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(cacheRoot / kNativeModuleCacheFolderName, ec), end;
+             !ec && it != end; it.increment(ec))
+        {
+            std::string configuration = PathToUtf8(it->path().filename());
+            if (ReadBuildCacheRecord(it->path() / "build") &&
+                std::find(configurations.begin(), configurations.end(), configuration) == configurations.end())
+                configurations.push_back(std::move(configuration));
+        }
+    }
+    std::sort(configurations.begin(), configurations.end());
+    return configurations;
+}
 
 std::optional<BuildCacheRecord> ReadBuildCacheRecord(const std::filesystem::path& dir)
 {
@@ -58,6 +113,17 @@ bool WriteBuildCacheRecord(const std::filesystem::path& dir, const BuildCacheRec
     return static_cast<bool>(out);
 }
 
+std::filesystem::path ReadModuleStamp(const std::filesystem::path& activeDir, std::string_view moduleName)
+{
+    std::ifstream in(activeDir / PathFromUtf8(std::string(moduleName) + kModuleStampExtension));
+    std::string copy;
+    if (!in || !std::getline(in, copy))
+        return {};
+    if (!copy.empty() && copy.back() == '\r')
+        copy.pop_back();
+    return PathFromUtf8(copy);
+}
+
 std::string ReadEngineAbiMarker(const std::filesystem::path& dir)
 {
     std::ifstream in(dir / kEngineAbiMarkerFileName);
@@ -80,16 +146,6 @@ bool WriteEngineAbiMarker(const std::filesystem::path& dir, const std::string& a
     return static_cast<bool>(out);
 }
 
-std::uint64_t Fnv1aHash(std::string_view data, std::uint64_t seed)
-{
-    for (unsigned char c : data)
-    {
-        seed ^= c;
-        seed *= 0x00000100000001b3ULL;
-    }
-    return seed;
-}
-
 std::string ToHexDigest(std::uint64_t hash)
 {
     char hex[17];
@@ -99,11 +155,11 @@ std::string ToHexDigest(std::uint64_t hash)
 
 std::optional<std::uint64_t> HashEngineAbiInputs(const NativeBuildConfig& config)
 {
-    std::optional<std::uint64_t> hash = HashBinaryLinkStamp(config.EngineBinary, Fnv1aHash(config.Config));
+    std::optional<std::uint64_t> hash = HashBinaryLinkStamp(config.EngineBinary, Hashing::Fnv1a64(config.Config));
     if (!hash)
         return std::nullopt;
     for (const std::string& def : config.CompileDefinitions)
-        hash = Fnv1aHash(def, *hash);
+        hash = Hashing::Fnv1a64(def, *hash);
     // Editor-kind modules (EditorImportLib set) additionally fold the EditorSDK binary;
     // a Runtime module hashes no editor input at all.
     if (!config.EditorImportLib.empty())

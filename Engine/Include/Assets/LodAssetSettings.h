@@ -33,8 +33,12 @@ struct LodAssetSettings {
     float  TargetError[4]  = {0.0f, 0.06f, 0.16f, 0.35f};
     MeshLODBorderRule BorderRule = MeshLODBorderRule::SeamPlanes; // see MeshLODConfig
     bool   GenerateSkinned = false;                 // skinned skip-by-default
+    // The model's Impostor switch: its marked placements ask for their impostors. Per model, also
+    // when UseGlobal is on; the project has no value of its own.
+    bool   Impostor = false;
 
     static constexpr const char* kUseGlobalKey = kLodUseGlobalMetaKey;
+    static constexpr const char* kImpostorKey = kLodImpostorMetaKey;
     static constexpr const char* kGenerateKey = kLodGenerateMetaKey;
     static constexpr const char* kCountKey = kLodCountMetaKey;
     static constexpr const char* kRatiosKey = kLodRatiosMetaKey;
@@ -51,6 +55,9 @@ struct LodAssetSettings {
     // or malformed keys). Never throws.
     static LodAssetSettings Load(const AssetRegistry& registry,
                                  const std::filesystem::path& assetPath);
+
+    // Read only the Impostor switch, with one kv read; off for an absent key. Load reads it the same way.
+    static bool LoadImpostor(const AssetRegistry& registry, const std::filesystem::path& assetPath);
 
     // Persist the per-asset kv block. Returns false if the path is empty or a
     // write fails.

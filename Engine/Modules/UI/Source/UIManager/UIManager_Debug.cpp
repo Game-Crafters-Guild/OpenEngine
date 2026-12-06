@@ -5,7 +5,7 @@
 #include "UI/Controls/GridView.h"
 #include "UI/Controls/Mount.h"
 #include "UI/Controls/TreeView.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 
 #include "Logger/Logger.h"
 

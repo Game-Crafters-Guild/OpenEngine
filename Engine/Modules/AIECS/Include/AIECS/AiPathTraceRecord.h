@@ -25,8 +25,10 @@ struct AiPathTraceRecord
     /// The active states from the root down, as indices in the program's states; kNoState below Depth.
     std::array<uint16, kMaxDepth> States{kNoState, kNoState, kNoState, kNoState,
                                          kNoState, kNoState, kNoState, kNoState};
+    /// The transition or the other cause that changed the path in the decision; Cause None when it did not change.
+    AI::StateTreeMove Move;
 };
 
-static_assert(sizeof(AiPathTraceRecord) == 24, "AiPathTraceRecord must have no padding");
+static_assert(sizeof(AiPathTraceRecord) == 32, "AiPathTraceRecord must have no padding");
 
 } // namespace GameEngine::AIECS

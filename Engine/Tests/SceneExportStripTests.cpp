@@ -43,7 +43,7 @@ std::string ReadText(const std::filesystem::path& path)
 
 ECS::EntityHandle FindByTag(ECS::World& world, std::string_view tag)
 {
-    ECS::EntityHandle found = ECS::EntityHandle::Invalid();
+    ECS::EntityHandle found{};
     world.Query<ECS::Read<Components::SceneEntityTag>>().Each(
         [&](ECS::EntityHandle entity, const Components::SceneEntityTag& entityTag)
         {
@@ -94,7 +94,7 @@ TEST(SceneExportStrip, ExportKeepsAPropAndItsChildWithoutTheMeasureOnIt)
         authoredWorld.AddComponentImmediate(crate, Components::SceneEntityTag{"crate"});
         authoredWorld.AddComponentImmediate(crate, Components::Name{"Crate"});
         Components::MeasureComponent measure{};
-        measure.End[0] = 2.0f;
+        measure.End = Mathematics::WorldPosition{2.0, 0.0, 0.0};
         authoredWorld.AddComponentImmediate(crate, measure);
         const ECS::EntityHandle lid = authoredWorld.CreateEntity();
         authoredWorld.AddComponentImmediate(lid, Components::SceneEntityTag{"lid"});
@@ -117,6 +117,8 @@ TEST(SceneExportStrip, ExportKeepsAPropAndItsChildWithoutTheMeasureOnIt)
     entry.type = AssetType::Scene;
     entry.sourcePath = std::filesystem::path("C:/Project") / relative;
     entry.outputPath = relative;
+    // The collection's record of the scene's edges: the strip reads none of them.
+    entry.dependencyEdges.emplace();
     manifest.entries.push_back(entry);
 
     ParserRegistry parsers;
@@ -142,11 +144,42 @@ TEST(SceneExportStrip, ExportKeepsAPropAndItsChildWithoutTheMeasureOnIt)
     EXPECT_EQ(world.GetComponent<Components::Name>(crate)->View(), "Crate");
     const auto* parent = world.GetComponent<Components::Parent>(lid);
     ASSERT_NE(parent, nullptr);
-    EXPECT_EQ(parent->Entity.id, crate.id);
+    EXPECT_EQ(parent->Entity, crate);
     const ECS::EntityHandle lake = FindByTag(world, "lake");
     ASSERT_TRUE(lake.IsValid());
     EXPECT_FALSE(world.HasComponent<Components::Markup>(lake));
     EXPECT_FALSE(world.HasComponent<Components::MarkupVolume>(lake));
+
+    std::filesystem::remove_all(root);
+}
+
+// The cook decides which terrain heightmap sources ship from the edges the collection read from each scene and
+// prefab. A scene entry that carries none fails the build, and the error names the file.
+TEST(SceneExportStrip, ASceneEntryWithoutItsDependencyRecordFailsTheBuildAndNamesTheFile)
+{
+    const std::filesystem::path root = std::filesystem::temp_directory_path() / "ge_scene_export_no_record";
+    std::filesystem::remove_all(root);
+    const std::filesystem::path relative = "Assets/Scenes/Bare.scene";
+    std::filesystem::create_directories((root / relative).parent_path());
+    std::ofstream(root / relative) << "[scene name=\"Bare\" version=1]\n";
+
+    AssetManifest manifest;
+    AssetManifestEntry entry;
+    entry.guid = GUID::Generate();
+    entry.type = AssetType::Scene;
+    entry.sourcePath = std::filesystem::path("C:/Project") / relative;
+    entry.outputPath = relative;
+    manifest.entries.push_back(entry);
+
+    ParserRegistry parsers;
+    ASSERT_TRUE(parsers.Initialize());
+    AssetRegistry registry;
+    TexturePackageCookStats textureStats;
+    std::string error;
+    EXPECT_FALSE(CookStagedContent(root, manifest, registry, parsers,
+                                   /*textureWorkers=*/nullptr, /*manifestParsePool=*/nullptr,
+                                   NeverCancelled, textureStats, error));
+    EXPECT_NE(error.find("Scenes/Bare.scene"), std::string::npos) << error;
 
     std::filesystem::remove_all(root);
 }
@@ -209,6 +242,35 @@ TEST(SceneExportStrip, AMarkupEntityLosesItsTitleAndSplineAndSceneContentKeepsTh
               "Transform.position = (5, 0, 5)\n");
 }
 
+// The strip reads an entity header as the scene load reads it: a bare id and a type word in another
+// letter case make an entity, so its editor-only component goes and its other components ship.
+TEST(SceneExportStrip, AnEntityWithABareIdOrATypeWordInAnotherCaseLosesItsEditorOnlyComponent)
+{
+    const std::string exported = SceneAssetParser::StripEditorOnlyComponents(
+        "[entity id=\"control\"]\n"
+        "Measure.start = (0, 0, 0)\n"
+        "Transform.position = (1, 0, 1)\n"
+        "\n"
+        "[entity id=bare]\n"
+        "Measure.start = (0, 0, 0)\n"
+        "Transform.position = (2, 0, 2)\n"
+        "\n"
+        "[Entity id=\"upper\"]\n"
+        "Measure.start = (0, 0, 0)\n"
+        "Transform.position = (3, 0, 3)\n",
+        [](std::string_view component) { return component == "Measure"; });
+
+    EXPECT_EQ(exported,
+              "[entity id=\"control\"]\n"
+              "Transform.position = (1, 0, 1)\n"
+              "\n"
+              "[entity id=bare]\n"
+              "Transform.position = (2, 0, 2)\n"
+              "\n"
+              "[Entity id=\"upper\"]\n"
+              "Transform.position = (3, 0, 3)\n");
+}
+
 // A region mark-up, saved by the editor's own writer, leaves nothing in an export but its
 // entity and transform: its MarkupRegion (height and members), its outline spline and its
 // title go with its Markup, and so does the lake it excludes.
@@ -260,6 +322,8 @@ TEST(SceneExportStrip, ARegionLeavesOnlyItsEntityAndTransform)
     entry.type = AssetType::Scene;
     entry.sourcePath = std::filesystem::path("C:/Project") / relative;
     entry.outputPath = relative;
+    // The collection's record of the scene's edges: the strip reads none of them.
+    entry.dependencyEdges.emplace();
     manifest.entries.push_back(entry);
     ParserRegistry parsers;
     ASSERT_TRUE(parsers.Initialize());

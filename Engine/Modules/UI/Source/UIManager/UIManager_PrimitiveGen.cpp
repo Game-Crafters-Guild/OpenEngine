@@ -1,6 +1,7 @@
 #include "Mathematics/Interpolation.h"
 #include "UI/UIManager.h"
 #include "UIManager_Internal.h"
+#include "UIRenderCacheAccess.h"
 #include "../BackgroundImage/BackgroundImageGeometry.h"
 #include "Core/CpuProfiler.h"
 #include "Logger/Logger.h"
@@ -15,26 +16,30 @@
 #include "../BorderPaint.h"
 #include "UI/NineSliceLayout.h"
 #include "UI/GlyphRunEmitter.h"
-#include "UI/TextSelectionFill.h"
+#include "UI/Internal/TextSelectionAccess.h"
+#include "UI/TextSelection.h"
 #include "UI/UITextureRegistry.h"
 #include "UI/UITransform.h"
 #include "JobSystem/ParallelAlgorithms.h"
+#include "Memory/ScratchScope.h"
 #include "Rendering/Text/FontAtlas.h"
 #include "Rendering/Text/TextLayout.h"
+#include "Types/Fnv1a.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Rendering::Text;
+using RenderCache = UIRenderCacheAccess::RenderCache;
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <string_view>
 
 static constexpr size_t kInitialClipStackCapacity = 8;
@@ -102,40 +107,7 @@ void ApplyCornerRadii(UI::UIPrimitive& p, const CornerRadiiTLTRBRBL& radii, floa
     p.RadiiY[3] = radii.BottomLeft.Y * scale;
 }
 
-// Padding-box mask rect for every overflow clip slot: the element rect
-// inset by its border (scale = physical px per CSS-logical px). Shared by
-// first emission and the drain's slot rewrite so the mask never changes
-// shape between the two.
-void InsetToPaddingBox(const Box4& borderWidth, float scale,
-                       float& x, float& y, float& w, float& h)
-{
-    const float bL = borderWidth.Left * scale;
-    const float bT = borderWidth.Top * scale;
-    x += bL;
-    y += bT;
-    w = std::max(0.0f, w - bL - borderWidth.Right * scale);
-    h = std::max(0.0f, h - bT - borderWidth.Bottom * scale);
-}
 
-// Chrome pixel-snaps every painted box: each border-box edge lands on the
-// device-pixel gridline nearest its layout position (round, half away from
-// zero), and the painted extent is the difference of snapped edges — so a
-// box's paint can gain or lose a device pixel, but its edges never carry
-// partial coverage. Layout stays on the 1/64 grid; only this element's own
-// paint snaps. This is also what keeps opposite borders identical: unsnapped
-// fractional edges give each border its own sub-pixel phase and therefore its
-// own intensity profile. Measured against real Chrome at device scale 1 and
-// 1.5; BorderEdgeSnapTests pins the rules against the fixtures in
-// Engine/Modules/UI/Tests/ChromeReference/border-edge.
-void SnapPaintRect(float& x, float& y, float& w, float& h)
-{
-    const float x1 = std::round(x + w);
-    const float y1 = std::round(y + h);
-    x = std::round(x);
-    y = std::round(y);
-    w = std::max(0.0f, x1 - x);
-    h = std::max(0.0f, y1 - y);
-}
 
 // A border's painted thickness is a whole number of device pixels:
 // max(1, floor(width)) for any positive width — Chrome floors (1.5 -> 1,
@@ -356,7 +328,7 @@ void EmitDashedBorder(std::vector<UI::UIPrimitive>& outPrims, const ResolvedStyl
         for (int step = 1; step <= steps; ++step)
         {
             const float t = static_cast<float>(step) / static_cast<float>(steps);
-            const float angle = startAngle + (endAngle - startAngle) * t;
+            const float angle = Math::Lerp(startAngle, endAngle, t);
             appendPoint(centerX + std::cos(angle) * radius.X,
                         centerY + std::sin(angle) * radius.Y, step * 2 <= steps ? sideBefore : sideAfter);
         }
@@ -619,7 +591,8 @@ struct UIManager::PrimitiveGenContext
         uint16_t slot;
         if (el)
         {
-            if (el->m_ClipSlotIdx == UI::kNoClip)
+            RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+            if (cache.ClipSlotIndex == UI::kNoClip)
             {
                 const uint32_t newSlot = Manager->m_ClipAllocator.Allocate();
                 // Slot index must fit in 16 bits because UIPrimitive's
@@ -632,9 +605,9 @@ struct UIManager::PrimitiveGenContext
                     Manager->m_ClipAllocator.Free(newSlot);
                     return UI::kNoClip;
                 }
-                el->m_ClipSlotIdx = static_cast<uint16_t>(newSlot);
+                cache.ClipSlotIndex = static_cast<uint16_t>(newSlot);
             }
-            slot = el->m_ClipSlotIdx;
+            slot = cache.ClipSlotIndex;
         }
         else
         {
@@ -730,7 +703,7 @@ struct UIManager::DrainItem
     // emission has no clip stack, so it is patched back post-emit.
     uint16_t PreservedClipIdx = 0;
     // Emission must run on the UI thread: custom control emission observed
-    // (m_CustomEmitObserved) or TextInput caret/selection overlays (measure
+    // (RenderCache::CustomEmitObserved) or TextInput caret/selection overlays (measure
     // on the shared primary face). Decided during collect.
     bool UiThreadOnly = false;
     // A worker hit a shared-state tripwire; re-emit during apply.
@@ -899,13 +872,13 @@ void UIManager::GenerateAllPrimitives()
     m_FrameFontResolveCache.clear();
 
     // Bump the PrimitiveGen frame counter, skipping 0 on wrap so default-
-    // initialized UIElement::m_LastPrimitiveGenFrame can never collide with
+    // initialized RenderCache::LastPrimitiveGenFrame can never collide with
     // the current value.
     ++m_PrimitiveGenFrame;
     if (m_PrimitiveGenFrame == 0)
         ++m_PrimitiveGenFrame;
     // This is a full DFS: elements it processes get stamped with this value
-    // (m_LastFullDfsFrame). The drain uses the stamp to reject elements whose
+    // (RenderCache::LastFullDfsFrame). The drain uses the stamp to reject elements whose
     // slot/DrawOrder bookkeeping predates the current DrawOrder build.
     m_LastFullDfsGenFrame = m_PrimitiveGenFrame;
 
@@ -920,11 +893,8 @@ void UIManager::GenerateAllPrimitives()
     if (!m_Root)
         return;
 
-    // Stage 3: ctx.clipRects now references m_PersistentClipRects (slot-
-    // indexed, persistent across frames) instead of m_SdfClipBuffer (the
-    // legacy per-frame transient list). PushClip writes directly into the
-    // element's allocated slot; the slot is preserved across frames via
-    // UIElement::m_ClipSlotIdx and freed in ~UIElement / SetOwnerManager.
+    // ctx.ClipRects is m_PersistentClipRects, indexed by slot and kept across frames. PushClip writes the element's
+    // own slot (RenderCache::ClipSlotIndex), which ~UIElement and SetOwnerManager free.
     PrimitiveGenContext ctx{m_SdfPrimitiveBuffer, m_PersistentClipRects,
                             m_SdfTextureRegistry.get(), this,
                             static_cast<float>(m_LastLayoutWidth), static_cast<float>(m_LastLayoutHeight),
@@ -937,19 +907,11 @@ void UIManager::GenerateAllPrimitives()
     GeneratePrimitivesForElement(m_Root.get(), ctx, 0.0f, 0.0f);
 
     // Phase 2: overlay layers, lowest first (dropdowns, panel tooltips,
-    // modals, drag previews, hover tooltip). Indexed loops with a per-step
-    // size re-check: generating an overlay can defer overlays nested in its
-    // subtree, growing the vector mid-iteration.
-    std::stable_sort(ctx.DeferredOverlays.begin(), ctx.DeferredOverlays.end(),
-        [](const PrimitiveGenContext::DeferredOverlay& a,
-           const PrimitiveGenContext::DeferredOverlay& b) {
-            return static_cast<uint8_t>(a.Layer) < static_cast<uint8_t>(b.Layer);
-        });
-    for (size_t overlayIdx = 0; overlayIdx < ctx.DeferredOverlays.size(); ++overlayIdx)
-    {
-        const auto def = ctx.DeferredOverlays[overlayIdx]; // copy: vector may grow
-        GenerateOverlayPrimitives(def.Element, ctx, def.ParentAbsX, def.ParentAbsY, def.OwnerTransformIdx);
-    }
+    // modals, drag previews, hover tooltip).
+    VisitOverlaysInPaintOrder(ctx.DeferredOverlays, [this, &ctx](const PrimitiveGenContext::DeferredOverlay& overlay) {
+        GenerateOverlayPrimitives(overlay.Element, ctx, overlay.ParentAbsX, overlay.ParentAbsY,
+                                  overlay.OwnerTransformIdx);
+    });
 
     // Last: the arrow draws over the tooltip body, so its fill covers the
     // bubble's border where the two join (UI::MakePointerArrow).
@@ -979,7 +941,7 @@ void UIManager::GenerateAllPrimitives()
     m_PrimitivesNeedRegen.store(false, std::memory_order_relaxed);
     for (auto* el : m_PrimitiveDataDirty)
         if (el)
-            el->m_InQueueFlags &= ~UIElement::InPrimitiveDataDirty;
+            UIRenderCacheAccess::Cache(*el).InQueueFlags &= ~RenderCache::InPrimitiveDataDirty;
     m_PrimitiveDataDirty.clear();
     e0Flush(std::chrono::duration<double, std::milli>(ProfClk::now() - e0Start).count(), 0u);
 #endif
@@ -1050,7 +1012,7 @@ bool UIManager::ElementRectIntersectsNearestClip(const UIElement* el) const
     if (!el->GetResolvedStyle().Visual.Transform.IsNone())
         return true;
     // Nearest ancestor that owns a persistent clip slot. Ancestors precede
-    // descendants in the drain queue (the mark walks are pre-order), so a
+    // descendants in the drain queue (the mark walk is pre-order), so a
     // scrolled clip owner's slot has already been rewritten to its current
     // rect by the time descendants are tested.
     for (const UIElement* p = el->GetParent(); p; p = p->GetParent())
@@ -1059,10 +1021,11 @@ bool UIManager::ElementRectIntersectsNearestClip(const UIElement* el) const
         // element paints: answer "visible" and let the full DFS decide.
         if (!p->GetResolvedStyle().Visual.Transform.IsNone())
             return true;
-        if (p->m_ClipSlotIdx != UI::kNoClip &&
-            static_cast<size_t>(p->m_ClipSlotIdx) < m_PersistentClipRects.size())
+        const RenderCache& ancestorCache = UIRenderCacheAccess::Cache(*p);
+        if (ancestorCache.ClipSlotIndex != UI::kNoClip &&
+            static_cast<size_t>(ancestorCache.ClipSlotIndex) < m_PersistentClipRects.size())
         {
-            const UI::UIClipRect& cr = m_PersistentClipRects[p->m_ClipSlotIdx];
+            const UI::UIClipRect& cr = m_PersistentClipRects[ancestorCache.ClipSlotIndex];
             return x < cr.Rect[0] + cr.Rect[2] && x + w > cr.Rect[0] &&
                    y < cr.Rect[1] + cr.Rect[3] && y + h > cr.Rect[1];
         }
@@ -1106,29 +1069,30 @@ uint32_t UIManager::WriteElementTransformSlot(UIElement* el, uint32_t parentIdx)
                              DescribeElementForLog(*el), UI::kMaxTransformChainDepth);
     }
     Mathematics::Matrix3x3 m;
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
     if (pastDepth ||
         !UI::ComputeElementTransform(el->GetResolvedStyle().Visual,
                                      Mathematics::Rect{el->GetLayoutX(), el->GetLayoutY(), el->GetLayoutWidth(),
                                                        el->GetLayoutHeight()},
                                      std::max(0.01f, m_ContentScale), m))
     {
-        if (el->m_TransformSlotIdx != UI::kNoTransform)
+        if (cache.TransformSlotIndex != UI::kNoTransform)
         {
-            m_TransformAllocator.Free(el->m_TransformSlotIdx);
-            el->m_TransformSlotIdx = UI::kNoTransform;
+            m_TransformAllocator.Free(cache.TransformSlotIndex);
+            cache.TransformSlotIndex = UI::kNoTransform;
         }
         return UI::kNoTransform;
     }
-    if (el->m_TransformSlotIdx == UI::kNoTransform)
+    if (cache.TransformSlotIndex == UI::kNoTransform)
     {
         uint32_t slot = m_TransformAllocator.Allocate();
         // Slot 0 is the shared identity. The allocator's very first slot is
         // 0 and nothing ever frees it, so skipping it once reserves it.
         if (slot == UI::kNoTransform)
             slot = m_TransformAllocator.Allocate();
-        el->m_TransformSlotIdx = slot;
+        cache.TransformSlotIndex = slot;
     }
-    const uint32_t slot = el->m_TransformSlotIdx;
+    const uint32_t slot = cache.TransformSlotIndex;
     if (m_PersistentTransforms.size() <= slot)
         m_PersistentTransforms.resize(static_cast<size_t>(slot) + 1);
     UI::UITransformSlot& t = m_PersistentTransforms[slot];
@@ -1144,9 +1108,10 @@ uint32_t UIManager::WriteElementTransformSlot(UIElement* el, uint32_t parentIdx)
 
 bool UIManager::RewriteClipSlotFromLayout(UIElement* el)
 {
-    if (el->m_ClipSlotIdx == UI::kNoClip || static_cast<size_t>(el->m_ClipSlotIdx) >= m_PersistentClipRects.size())
+    const RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+    if (cache.ClipSlotIndex == UI::kNoClip || static_cast<size_t>(cache.ClipSlotIndex) >= m_PersistentClipRects.size())
         return false;
-    UI::UIClipRect& cr = m_PersistentClipRects[el->m_ClipSlotIdx];
+    UI::UIClipRect& cr = m_PersistentClipRects[cache.ClipSlotIndex];
     const float clipScale = std::max(0.01f, m_ContentScale);
     float cx = el->GetLayoutX() * clipScale;
     float cy = el->GetLayoutY() * clipScale;
@@ -1213,7 +1178,8 @@ bool UIManager::RewriteClipSlotFromLayout(UIElement* el)
 
 bool UIManager::SubtreeEmittedForRepoint(UIElement* el, bool isRoot) const
 {
-    if (el->m_LastFullDfsFrame != m_LastFullDfsGenFrame)
+    const RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+    if (cache.LastFullDfsFrame != m_LastFullDfsGenFrame)
     {
         // Not visited by the last full DFS. Hidden, it emitted nothing and
         // has nothing to re-point (showing it later escalates on the same
@@ -1222,7 +1188,7 @@ bool UIManager::SubtreeEmittedForRepoint(UIElement* el, bool isRoot) const
         const ResolvedStyle& rs = el->GetResolvedStyle();
         return rs.Layout.DisplayMode == DisplayMode::None || rs.Visual.Opacity <= 0.0f;
     }
-    if (!isRoot && el->m_TransformSlotIdx != UI::kNoTransform)
+    if (!isRoot && cache.TransformSlotIndex != UI::kNoTransform)
         return true;
     for (const auto& child : el->GetChildren())
     {
@@ -1236,24 +1202,25 @@ bool UIManager::SubtreeEmittedForRepoint(UIElement* el, bool isRoot) const
 
 void UIManager::RepointSubtreeTransform(UIElement* el, uint32_t space, bool isRoot)
 {
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
     if (!isRoot)
     {
-        if (el->m_LastFullDfsFrame != m_LastFullDfsGenFrame)
+        if (cache.LastFullDfsFrame != m_LastFullDfsGenFrame)
             return;
-        el->m_AmbientTransformIdx = space;
-        if (el->m_TransformSlotIdx != UI::kNoTransform)
+        cache.AmbientTransformIndex = space;
+        if (cache.TransformSlotIndex != UI::kNoTransform)
         {
             // Its own space, and everything under it, is unchanged: only its
             // link to the space it sits in moves.
-            m_PersistentTransforms[el->m_TransformSlotIdx].ParentIndex = space;
+            m_PersistentTransforms[cache.TransformSlotIndex].ParentIndex = space;
             return;
         }
     }
 
-    if (el->m_PrimitiveRangeStart != UI::SlotAllocator::kInvalidSlot && el->m_PrimitiveRangeCount > 0)
+    if (cache.PrimitiveRangeStart != UI::SlotAllocator::kInvalidSlot && cache.PrimitiveRangeCount > 0)
     {
-        const size_t start = static_cast<size_t>(el->m_PrimitiveRangeStart);
-        const size_t end = std::min(start + el->m_PrimitiveRangeCount, m_PersistentPrimitives.size());
+        const size_t start = static_cast<size_t>(cache.PrimitiveRangeStart);
+        const size_t end = std::min(start + cache.PrimitiveRangeCount, m_PersistentPrimitives.size());
         for (size_t i = start; i < end; ++i)
             m_PersistentPrimitives[i].TransformIndex = space;
         if (m_SdfPrimRing && end > start)
@@ -1263,9 +1230,9 @@ void UIManager::RepointSubtreeTransform(UIElement* el, uint32_t space, bool isRo
     // layout re-decides whether it folds in its parent clip, which only
     // happens within one space. Pre-order, so a parent clip in the subtree
     // is final before its children's are rewritten.
-    if (el->m_ClipSlotIdx != UI::kNoClip && static_cast<size_t>(el->m_ClipSlotIdx) < m_PersistentClipRects.size())
+    if (cache.ClipSlotIndex != UI::kNoClip && static_cast<size_t>(cache.ClipSlotIndex) < m_PersistentClipRects.size())
     {
-        m_PersistentClipRects[el->m_ClipSlotIdx].TransformIndex = space;
+        m_PersistentClipRects[cache.ClipSlotIndex].TransformIndex = space;
         RewriteClipSlotFromLayout(el);
     }
 
@@ -1282,9 +1249,10 @@ bool UIManager::RepointTransformSpace(UIElement* el)
 {
     if (!SubtreeEmittedForRepoint(el, /*isRoot=*/true))
         return false;
+    const RenderCache& cache = UIRenderCacheAccess::Cache(*el);
     // Allocates the slot for a transform, frees it for `none`.
-    const uint32_t ownSlot = WriteElementTransformSlot(el, el->m_AmbientTransformIdx);
-    const uint32_t space = ownSlot != UI::kNoTransform ? ownSlot : el->m_AmbientTransformIdx;
+    const uint32_t ownSlot = WriteElementTransformSlot(el, cache.AmbientTransformIndex);
+    const uint32_t space = ownSlot != UI::kNoTransform ? ownSlot : cache.AmbientTransformIndex;
     RepointSubtreeTransform(el, space, /*isRoot=*/true);
     return true;
 }
@@ -1300,15 +1268,16 @@ bool UIManager::OwnTextEmissionPaints(UIElement* el, PrimitiveGenContext& ctx)
     const size_t start = ctx.Primitives.size();
     ctx.EscalateToUiThread = false;
     ctx.PreResolvedBg = nullptr;
-    ctx.EffectiveOpacity = el->m_PrimitiveAncestorOpacity;
-    ctx.DrainAmbientClipIdx = el->m_AmbientClipIdx;
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+    ctx.EffectiveOpacity = cache.PrimitiveAncestorOpacity;
+    ctx.DrainAmbientClipIdx = cache.AmbientClipIndex;
     GeneratePrimitivesForElement(el, ctx, 0.0f, 0.0f);
     ctx.DrainAmbientClipIdx = UI::kNoClip;
     const bool paints = ctx.Primitives.size() > start;
     ctx.Primitives.resize(start);
     // The probe is not this frame's emission; a full regen that follows must
     // not see it as a same-frame revisit.
-    el->m_LastPrimitiveGenFrame = 0;
+    cache.LastPrimitiveGenFrame = 0;
     return paints;
 }
 
@@ -1319,7 +1288,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         return true;
 
     // Bump the per-PrimitiveGen frame counter so the re-entry detector in
-    // GeneratePrimitivesForElement (compares el->m_LastPrimitiveGenFrame)
+    // GeneratePrimitivesForElement (compares RenderCache::LastPrimitiveGenFrame)
     // doesn't trip when an element re-emitted in a previous full DFS gets
     // visited again here. Skip 0 on wrap (matches GenerateAllPrimitives).
     ++m_PrimitiveGenFrame;
@@ -1363,19 +1332,17 @@ bool UIManager::DrainPrimitiveDataDirty()
     // descendants in the queue). Emission-facing caches are pre-warmed so
     // the emit phase can run on JobSystem workers without touching them.
     //
-    // Storage is thread_local only to retain capacity across drains; all
-    // cross-thread access below goes through explicit references — a lambda
-    // body naming a thread_local reads the EXECUTING thread's (empty)
-    // instance, never the UI thread's.
-    static thread_local std::vector<DrainItem> sItemsStorage;
-    std::vector<DrainItem>& items = sItemsStorage;
-    items.clear();
+    // The items come from this thread's scratch scope. Worker tasks read them
+    // through the pointer below, and ParallelFor joins before the scope closes.
+    Memory::ScratchScope drainScratch;
+    std::pmr::vector<DrainItem> items{&drainScratch.Resource()};
     items.reserve(m_PrimitiveDataDirty.size());
 
     for (UIElement* el : m_PrimitiveDataDirty)
     {
         if (!el) continue;
-        el->m_InQueueFlags &= ~UIElement::InPrimitiveDataDirty;
+        RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+        cache.InQueueFlags &= ~RenderCache::InPrimitiveDataDirty;
         if (!ok)
             continue;
 
@@ -1409,12 +1376,12 @@ bool UIManager::DrainPrimitiveDataDirty()
         // Elements the last full DFS never processed (clip-culled subtree,
         // created since, or under a display/opacity/size gate that has since
         // changed) carry stale slot-range / DrawOrder bookkeeping — a stale
-        // m_DrawOrderIdx bounds-checks fine but indexes entries now owned by
+        // RenderCache::DrawOrderIndex bounds-checks fine but indexes entries now owned by
         // OTHER elements, so slice surgery on it corrupts the draw order. If
         // such an element is now visible inside its nearest recorded clip
         // (it scrolled back into view), only a full DFS can re-establish its
         // slots — escalate. Still-clipped ones stay invisible: skip.
-        if (el->m_LastFullDfsFrame != m_LastFullDfsGenFrame)
+        if (cache.LastFullDfsFrame != m_LastFullDfsGenFrame)
         {
             // Own-flags gate: a hidden overlay (display:none / opacity:0)
             // marked VisualDirty while dormant must not escalate — its stale
@@ -1438,7 +1405,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         // own no primitives itself.
         {
             const bool hasTransform = !el->GetResolvedStyle().Visual.Transform.IsNone();
-            if (hasTransform != (el->m_TransformSlotIdx != UI::kNoTransform))
+            if (hasTransform != (cache.TransformSlotIndex != UI::kNoTransform))
             {
                 if (!RepointTransformSpace(el))
                 {
@@ -1451,7 +1418,7 @@ bool UIManager::DrainPrimitiveDataDirty()
             }
             else if (hasTransform)
             {
-                WriteElementTransformSlot(el, m_PersistentTransforms[el->m_TransformSlotIdx].ParentIndex);
+                WriteElementTransformSlot(el, m_PersistentTransforms[cache.TransformSlotIndex].ParentIndex);
                 touchedTransforms = true;
             }
         }
@@ -1479,7 +1446,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         // the DrawOrder-slice shrink and range free — skipping instead would
         // leave the old primitives rendering at the stale rect until an
         // unrelated full regen.
-        if (el->m_PrimitiveRangeCap == 0 || el->m_PrimitiveRangeCount == 0)
+        if (cache.PrimitiveRangeCap == 0 || cache.PrimitiveRangeCount == 0)
         {
             // One exception to the never-escalate contract above: a rangeless
             // element whose CURRENT style would paint has first-time content
@@ -1509,10 +1476,10 @@ bool UIManager::DrainPrimitiveDataDirty()
                 bailToFullRegen();
             continue;
         }
-        const size_t existingSlotStart = static_cast<size_t>(el->m_PrimitiveRangeStart);
-        if (el->m_PrimitiveRangeStart == UI::SlotAllocator::kInvalidSlot ||
+        const size_t existingSlotStart = static_cast<size_t>(cache.PrimitiveRangeStart);
+        if (cache.PrimitiveRangeStart == UI::SlotAllocator::kInvalidSlot ||
             existingSlotStart >= m_PersistentPrimitives.size() ||
-            !hasDrawOrderSlice(el->m_DrawOrderIdx, el->m_PrimitiveRangeCount))
+            !hasDrawOrderSlice(cache.DrawOrderIndex, cache.PrimitiveRangeCount))
         {
             bailToFullRegen();
             continue;
@@ -1524,7 +1491,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         // baked primitives matters because glyphs of overflowing text wear
         // the element's own slot, not the ambient — and overlay/Mount
         // subtrees' ambient doesn't follow tree ancestry.
-        const uint16_t preservedClipIdx = el->m_AmbientClipIdx;
+        const uint16_t preservedClipIdx = cache.AmbientClipIndex;
 
         // Build the work item; emission happens in the emit phase below,
         // possibly on a JobSystem worker, so pre-warm every shared cache the
@@ -1539,7 +1506,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         // family — their emission shapes on the shared primary face and is
         // not covered by the manager's shape-cache pre-warm).
         auto* textMeasurable = el->GetTextMeasurable();
-        item.UiThreadOnly = el->m_CustomEmitObserved ||
+        item.UiThreadOnly = cache.CustomEmitObserved ||
                             el->GetAsTextInput() != nullptr ||
                             (textMeasurable && textMeasurable->HandlesOwnTextRendering());
         if (!item.UiThreadOnly)
@@ -1555,7 +1522,7 @@ bool UIManager::DrainPrimitiveDataDirty()
             const float eh = el->GetLayoutHeight() * pcs;
             const bool selfEmits =
                 EmitWalkPaintsElement(*el) &&
-                el->m_PrimitiveAncestorOpacity * rs.Visual.Opacity > 0.0f;
+                cache.PrimitiveAncestorOpacity * rs.Visual.Opacity > 0.0f;
             if (selfEmits)
             {
                 // Fill m_FrameFontResolveCache so worker lookups are hits.
@@ -1567,7 +1534,7 @@ bool UIManager::DrainPrimitiveDataDirty()
                     if (!textEl || !textEl->HandlesOwnTextRendering())
                         EmitTextPrimitives(el, ctx, rs,
                                            el->GetLayoutX() * pcs, el->GetLayoutY() * pcs,
-                                           ew, eh, elText, /*warmOnly=*/true);
+                                           ew, eh, elText, /*isFocused=*/false, /*warmOnly=*/true);
                 }
                 if (rs.Visual.BackgroundImage.HasImage)
                 {
@@ -1635,7 +1602,7 @@ bool UIManager::DrainPrimitiveDataDirty()
     // Runs on JobSystem workers: everything it touches arrives via explicit
     // references/parameters (see the thread_local note above) or via `this`
     // members that are read-only during the emit phase.
-    const auto emitSlice = [this](std::vector<DrainItem>& sliceItems,
+    const auto emitSlice = [this](std::pmr::vector<DrainItem>& sliceItems,
                                   std::vector<UI::UIPrimitive>& scratch,
                                   uint32_t taskIdx, size_t sliceBegin, size_t sliceEnd,
                                   bool offThread)
@@ -1655,11 +1622,12 @@ bool UIManager::DrainPrimitiveDataDirty()
                 continue; // emitted inline during apply
             ectx.EscalateToUiThread = false;
             ectx.PreResolvedBg = it.HasPreResolvedBg ? &it.Bg : nullptr;
+            RenderCache& itemCache = UIRenderCacheAccess::Cache(*it.El);
             // Seed emission from the stored ancestor-chain product, NOT the
             // baked primitive opacity: the baked value already includes this
             // element's own opacity, so reusing it would multiply self in a
             // second time on every drain.
-            ectx.EffectiveOpacity = it.El->m_PrimitiveAncestorOpacity;
+            ectx.EffectiveOpacity = itemCache.PrimitiveAncestorOpacity;
             // Ambient clip for a text-overflow PushClip. Only the inline
             // (offThread=false) slice can reach that push — workers escalate
             // first — but seeding is per-item state either way.
@@ -1671,7 +1639,7 @@ bool UIManager::DrainPrimitiveDataDirty()
                 scratch.resize(start);
                 // Reset the re-entry stamp so the apply-phase re-emit isn't
                 // rejected as a same-frame duplicate visit.
-                it.El->m_LastPrimitiveGenFrame = 0;
+                itemCache.LastPrimitiveGenFrame = 0;
                 it.Escalated = true;
                 continue;
             }
@@ -1689,7 +1657,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         forkedTasks = static_cast<uint32_t>((items.size() + perTask - 1) / perTask);
         // Explicit pointers: the worker must operate on the UI thread's
         // items/scratch objects, never its own thread_local instances.
-        std::vector<DrainItem>* itemsPtr = &items;
+        std::pmr::vector<DrainItem>* itemsPtr = &items;
         std::vector<std::vector<UI::UIPrimitive>>* scratchPtr = &taskScratch;
         JobSystem::ParallelFor(m_JobSystem, forkedTasks,
                                [&emitSlice, itemsPtr, scratchPtr, perTask](size_t t)
@@ -1722,13 +1690,14 @@ bool UIManager::DrainPrimitiveDataDirty()
         size_t emittedCount = 0;
         size_t inlineStart = 0;
         const bool inlineEmit = item.UiThreadOnly || item.Escalated;
+        RenderCache& cache = UIRenderCacheAccess::Cache(*el);
         if (inlineEmit)
         {
             if (item.Escalated)
                 ++escalatedCount;
             ctx.EscalateToUiThread = false;
             ctx.PreResolvedBg = item.HasPreResolvedBg ? &item.Bg : nullptr;
-            ctx.EffectiveOpacity = el->m_PrimitiveAncestorOpacity;
+            ctx.EffectiveOpacity = cache.PrimitiveAncestorOpacity;
             ctx.DrainAmbientClipIdx = item.PreservedClipIdx;
             inlineStart = ctx.Primitives.size();
             GeneratePrimitivesForElement(el, ctx, 0.0f, 0.0f);
@@ -1758,22 +1727,22 @@ bool UIManager::DrainPrimitiveDataDirty()
             bailToFullRegen();
             continue;
         }
-        const uint16_t oldCount = el->m_PrimitiveRangeCount;
+        const uint16_t oldCount = cache.PrimitiveRangeCount;
         const uint16_t emittedCount16 = static_cast<uint16_t>(emittedCount);
         constexpr uint32_t kInvalid = 0xFFFFFFFFu;
         bool didRelocate = false;
-        uint32_t writeStart = el->m_PrimitiveRangeStart;
+        uint32_t writeStart = cache.PrimitiveRangeStart;
 
-        if (emittedCount > el->m_PrimitiveRangeCap)
+        if (emittedCount > cache.PrimitiveRangeCap)
         {
             // Try in-place grow first (cheap: extends the existing range
             // when the next slots in m_PersistentPrimitives are free).
             const uint16_t grown = m_PrimitiveAllocator.TryGrowInPlace(
-                el->m_PrimitiveRangeStart, el->m_PrimitiveRangeCap,
+                cache.PrimitiveRangeStart, cache.PrimitiveRangeCap,
                 emittedCount16);
             if (grown != 0)
             {
-                el->m_PrimitiveRangeCap = grown;
+                cache.PrimitiveRangeCap = grown;
                 // Same start address, larger cap. The fits-in-cap path
                 // below handles the DrawOrder shift.
             }
@@ -1781,15 +1750,15 @@ bool UIManager::DrainPrimitiveDataDirty()
             {
                 // Relocate: free old, allocate new range. Slot start
                 // address changes — m_DrawOrder slice and downstream
-                // m_DrawOrderIdx need full-replace + shift.
-                const uint32_t oldStart = el->m_PrimitiveRangeStart;
-                const uint16_t oldCap = el->m_PrimitiveRangeCap;
+                // RenderCache::DrawOrderIndex need full-replace + shift.
+                const uint32_t oldStart = cache.PrimitiveRangeStart;
+                const uint16_t oldCap = cache.PrimitiveRangeCap;
                 m_PrimitiveAllocator.Free(oldStart, oldCap);
                 uint16_t newCap = 0;
                 const uint32_t newStart = m_PrimitiveAllocator.Allocate(
                     emittedCount16, newCap);
-                el->m_PrimitiveRangeStart = newStart;
-                el->m_PrimitiveRangeCap   = newCap;
+                cache.PrimitiveRangeStart = newStart;
+                cache.PrimitiveRangeCap   = newCap;
                 writeStart = newStart;
                 didRelocate = true;
             }
@@ -1800,7 +1769,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         // Allocate may too when no free range fits. Resize the mirror to
         // cover the full granted cap before the memcpy below.
         const size_t neededSize =
-            static_cast<size_t>(writeStart) + el->m_PrimitiveRangeCap;
+            static_cast<size_t>(writeStart) + cache.PrimitiveRangeCap;
         if (m_PersistentPrimitives.size() < neededSize)
             m_PersistentPrimitives.resize(neededSize);
 
@@ -1822,7 +1791,7 @@ bool UIManager::DrainPrimitiveDataDirty()
         // element; skip the count-change path below.
         if (didRelocate)
         {
-            const uint32_t doIdx = el->m_DrawOrderIdx;
+            const uint32_t doIdx = cache.DrawOrderIndex;
             if (doIdx != kInvalid)
             {
                 if (!hasDrawOrderSlice(doIdx, oldCount))
@@ -1843,18 +1812,16 @@ bool UIManager::DrainPrimitiveDataDirty()
                     ShiftDrawOrderIndicesAfter(doIdx + oldCount, delta);
                 touchedDrawOrder = true;
             }
-            el->m_PrimitiveRangeCount = static_cast<uint16_t>(emittedCount);
+            cache.PrimitiveRangeCount = static_cast<uint16_t>(emittedCount);
             continue;
         }
 
-        // m_DrawOrder slice maintenance for count changes. The element's
-        // slice currently lives at [doIdx, doIdx + oldCount). After this
-        // drain it should be [doIdx, doIdx + emittedCount) with slot
-        // indices [start, start + emittedCount).
+        // A count change resizes the element's m_DrawOrder slice from [doIdx, doIdx + oldCount) to
+        // [doIdx, doIdx + emittedCount), with slot indices [start, start + emittedCount).
         if (emittedCount != oldCount)
         {
-            const uint32_t doIdx = el->m_DrawOrderIdx;
-            const uint32_t slotStart = el->m_PrimitiveRangeStart;
+            const uint32_t doIdx = cache.DrawOrderIndex;
+            const uint32_t slotStart = cache.PrimitiveRangeStart;
             if (doIdx != kInvalid)
             {
                 if (!hasDrawOrderSlice(doIdx, oldCount))
@@ -1885,19 +1852,19 @@ bool UIManager::DrainPrimitiveDataDirty()
                 }
                 touchedDrawOrder = true;
             }
-            el->m_PrimitiveRangeCount = static_cast<uint16_t>(emittedCount);
+            cache.PrimitiveRangeCount = static_cast<uint16_t>(emittedCount);
         }
 
         // Block E1 step 5: free slot range when an element shrinks to 0
         // primitives (e.g. background-color removed, displayMode flipped
         // to None). Otherwise the slot range sits dormant — allocator
         // still considers cap slots owned, wasting CPU mirror space.
-        if (emittedCount == 0 && el->m_PrimitiveRangeCap > 0)
+        if (emittedCount == 0 && cache.PrimitiveRangeCap > 0)
         {
-            m_PrimitiveAllocator.Free(el->m_PrimitiveRangeStart, el->m_PrimitiveRangeCap);
-            el->m_PrimitiveRangeStart = kInvalid;
-            el->m_PrimitiveRangeCap   = 0;
-            el->m_DrawOrderIdx        = kInvalid;
+            m_PrimitiveAllocator.Free(cache.PrimitiveRangeStart, cache.PrimitiveRangeCap);
+            cache.PrimitiveRangeStart = kInvalid;
+            cache.PrimitiveRangeCap   = 0;
+            cache.DrawOrderIndex        = kInvalid;
         }
 
         // Note: we do NOT call el->ClearDirty(VisualDirty) here. ClearDirty
@@ -1937,10 +1904,11 @@ bool UIManager::DrainPrimitiveDataDirty()
 
 const UI::UIPrimitive* UIManager::PeekPrimitiveForTesting(const UIElement& el, uint16_t index) const
 {
-    if (el.m_PrimitiveRangeStart == UI::SlotAllocator::kInvalidSlot ||
-        index >= el.m_PrimitiveRangeCount)
+    const RenderCache& cache = UIRenderCacheAccess::Cache(el);
+    if (cache.PrimitiveRangeStart == UI::SlotAllocator::kInvalidSlot ||
+        index >= cache.PrimitiveRangeCount)
         return nullptr;
-    const size_t slot = static_cast<size_t>(el.m_PrimitiveRangeStart) + index;
+    const size_t slot = static_cast<size_t>(cache.PrimitiveRangeStart) + index;
     return slot < m_PersistentPrimitives.size() ? &m_PersistentPrimitives[slot] : nullptr;
 }
 
@@ -1964,11 +1932,12 @@ const UI::UITransformSlot* UIManager::PeekTransformSlotForTesting(uint32_t slot)
 
 int UIManager::FindDrawOrderPosForTesting(const UIElement& el) const
 {
-    if (el.m_PrimitiveRangeStart == UI::SlotAllocator::kInvalidSlot ||
-        el.m_PrimitiveRangeCount == 0)
+    const RenderCache& cache = UIRenderCacheAccess::Cache(el);
+    if (cache.PrimitiveRangeStart == UI::SlotAllocator::kInvalidSlot ||
+        cache.PrimitiveRangeCount == 0)
         return -1;
     for (size_t i = 0; i < m_DrawOrder.size(); ++i)
-        if (m_DrawOrder[i] == el.m_PrimitiveRangeStart)
+        if (m_DrawOrder[i] == cache.PrimitiveRangeStart)
             return static_cast<int>(i);
     return -1;
 }
@@ -1991,63 +1960,64 @@ void UIManager::FinalizeElementSlots(UIElement* el, PrimitiveGenContext& ctx, si
         count = std::numeric_limits<uint16_t>::max();
     }
 
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
     if (count == 0)
     {
         // Element emits no primitives this frame. If it had a slot range
         // from a previous frame (e.g. background-color was just removed),
         // free it — there is no benefit to keeping a dormant range that
         // produces no rendering.
-        if (el->m_PrimitiveRangeCap > 0)
+        if (cache.PrimitiveRangeCap > 0)
         {
-            m_PrimitiveAllocator.Free(el->m_PrimitiveRangeStart, el->m_PrimitiveRangeCap);
-            el->m_PrimitiveRangeStart = UI::SlotAllocator::kInvalidSlot;
-            el->m_PrimitiveRangeCount = 0;
-            el->m_PrimitiveRangeCap = 0;
+            m_PrimitiveAllocator.Free(cache.PrimitiveRangeStart, cache.PrimitiveRangeCap);
+            cache.PrimitiveRangeStart = UI::SlotAllocator::kInvalidSlot;
+            cache.PrimitiveRangeCount = 0;
+            cache.PrimitiveRangeCap = 0;
         }
         // Block E1: no slice in m_DrawOrder this frame.
-        el->m_DrawOrderIdx = 0xFFFFFFFFu;
+        cache.DrawOrderIndex = 0xFFFFFFFFu;
         return;
     }
 
     // Element wants `count` slots. Reuse the existing range if it fits;
     // otherwise grow in place at the tail or relocate.
-    if (count > el->m_PrimitiveRangeCap)
+    if (count > cache.PrimitiveRangeCap)
     {
-        if (el->m_PrimitiveRangeCap > 0)
+        if (cache.PrimitiveRangeCap > 0)
         {
             const uint16_t grown = m_PrimitiveAllocator.TryGrowInPlace(
-                el->m_PrimitiveRangeStart, el->m_PrimitiveRangeCap, static_cast<uint16_t>(count));
+                cache.PrimitiveRangeStart, cache.PrimitiveRangeCap, static_cast<uint16_t>(count));
             if (grown != 0)
             {
-                el->m_PrimitiveRangeCap = grown;
+                cache.PrimitiveRangeCap = grown;
             }
             else
             {
-                m_PrimitiveAllocator.Free(el->m_PrimitiveRangeStart, el->m_PrimitiveRangeCap);
+                m_PrimitiveAllocator.Free(cache.PrimitiveRangeStart, cache.PrimitiveRangeCap);
                 uint16_t newCap = 0;
-                el->m_PrimitiveRangeStart = m_PrimitiveAllocator.Allocate(
+                cache.PrimitiveRangeStart = m_PrimitiveAllocator.Allocate(
                     static_cast<uint16_t>(count), newCap);
-                el->m_PrimitiveRangeCap = newCap;
+                cache.PrimitiveRangeCap = newCap;
             }
         }
         else
         {
             uint16_t newCap = 0;
-            el->m_PrimitiveRangeStart = m_PrimitiveAllocator.Allocate(
+            cache.PrimitiveRangeStart = m_PrimitiveAllocator.Allocate(
                 static_cast<uint16_t>(count), newCap);
-            el->m_PrimitiveRangeCap = newCap;
+            cache.PrimitiveRangeCap = newCap;
         }
     }
-    el->m_PrimitiveRangeCount = static_cast<uint16_t>(count);
+    cache.PrimitiveRangeCount = static_cast<uint16_t>(count);
 
     // Ensure the persistent CPU mirror is sized to cover the full granted cap.
-    const size_t neededSize = static_cast<size_t>(el->m_PrimitiveRangeStart) +
-                              el->m_PrimitiveRangeCap;
+    const size_t neededSize = static_cast<size_t>(cache.PrimitiveRangeStart) +
+                              cache.PrimitiveRangeCap;
     if (m_PersistentPrimitives.size() < neededSize)
         m_PersistentPrimitives.resize(neededSize);
 
     // Copy this element's primitives from the scratch tail into its slot range.
-    std::memcpy(&m_PersistentPrimitives[el->m_PrimitiveRangeStart],
+    std::memcpy(&m_PersistentPrimitives[cache.PrimitiveRangeStart],
                 ctx.Primitives.data() + scratchStart,
                 count * sizeof(UI::UIPrimitive));
 
@@ -2059,9 +2029,9 @@ void UIManager::FinalizeElementSlots(UIElement* el, PrimitiveGenContext& ctx, si
     // Block E1 (sparse drain prep): record the slice start index on the
     // element so the future drain code can locate this element's entries
     // in m_DrawOrder in O(1) without re-walking the tree.
-    el->m_DrawOrderIdx = static_cast<uint32_t>(m_DrawOrder.size());
+    cache.DrawOrderIndex = static_cast<uint32_t>(m_DrawOrder.size());
     for (size_t i = 0; i < count; ++i)
-        m_DrawOrder.push_back(el->m_PrimitiveRangeStart + static_cast<uint32_t>(i));
+        m_DrawOrder.push_back(cache.PrimitiveRangeStart + static_cast<uint32_t>(i));
 
     // Pop the scratch — primitives now live in m_PersistentPrimitives.
     ctx.Primitives.resize(scratchStart);
@@ -2084,11 +2054,9 @@ bool UIManager::EmitClipsChildrenToOwnRect(const UIElement& el, const ResolvedSt
 bool UIManager::EmitContributionBoundedByOwnRect(const UIElement& el, const ResolvedStyle& style)
 {
     const VisualStyle& vs = style.Visual;
-    // A shadow, glow or outline paints outside the rect, so the rect no longer
-    // bounds what the element contributes and a rect that misses the ambient
-    // clip is no longer evidence that nothing is visible. The outline belongs
-    // here and not in the box model: its ring sits entirely beyond the border
-    // edge, so it survives a cull the rect alone would authorise.
+    // A shadow, glow or outline paints outside the rect: then the rect does not bound what the element paints, and a
+    // rect outside the ambient clip does not prove that nothing shows. The outline ring is all outside the border
+    // edge, so it is here and not in the box model.
     const bool hasShadow = vs.ShadowSoftness > 0 || vs.ShadowOffsetX != 0 || vs.ShadowOffsetY != 0;
     const bool hasOuterShadow = hasShadow && !vs.ShadowInset;
     const bool hasGlow = vs.GlowRadius > 0 && (vs.GlowColor & 0xFF000000u) != 0;
@@ -2145,7 +2113,8 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
     }
 
     const float savedOpacity = ctx.EffectiveOpacity;
-    el->m_PrimitiveAncestorOpacity = savedOpacity;
+    RenderCache& cache = UIRenderCacheAccess::Cache(*el);
+    cache.PrimitiveAncestorOpacity = savedOpacity;
     ctx.EffectiveOpacity *= style.Visual.Opacity;
 
     if (ctx.EffectiveOpacity <= 0.0f)
@@ -2160,15 +2129,15 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
     // (or escalated, when the transform switched to or from `none`). The full
     // DFS (re)writes the slot here. Every exit restores the ambient slot.
     if (ctx.DrainModeOnly)
-        ctx.CurrentTransformIdx = el->m_AmbientTransformIdx;
+        ctx.CurrentTransformIdx = cache.AmbientTransformIndex;
     const uint32_t ambientTransformIdx = ctx.CurrentTransformIdx;
     uint32_t ownTransformIdx = ambientTransformIdx;
     if (ctx.DrainModeOnly)
     {
-        if (el->m_TransformSlotIdx != UI::kNoTransform)
-            ownTransformIdx = el->m_TransformSlotIdx;
+        if (cache.TransformSlotIndex != UI::kNoTransform)
+            ownTransformIdx = cache.TransformSlotIndex;
     }
-    else if (!style.Visual.Transform.IsNone() || el->m_TransformSlotIdx != UI::kNoTransform)
+    else if (!style.Visual.Transform.IsNone() || cache.TransformSlotIndex != UI::kNoTransform)
     {
         const uint32_t slot = WriteElementTransformSlot(el, ambientTransformIdx);
         if (slot != UI::kNoTransform)
@@ -2216,13 +2185,13 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
     // would silently overwrite it with possibly different primitive data
     // and DOUBLE-push the slot indices into m_DrawOrder. Assert in Debug;
     // in Release, skip the duplicate to keep the slot data consistent.
-    if (el->m_LastPrimitiveGenFrame == m_PrimitiveGenFrame)
+    if (cache.LastPrimitiveGenFrame == m_PrimitiveGenFrame)
     {
         assert(false && "PrimitiveGen re-entry on same frame for the same element");
         ctx.EffectiveOpacity = savedOpacity;
         return;
     }
-    el->m_LastPrimitiveGenFrame = m_PrimitiveGenFrame;
+    cache.LastPrimitiveGenFrame = m_PrimitiveGenFrame;
 
     // Stage 2: snapshot the scratch buffer position. Self-emission below
     // pushes into ctx.primitives; FinalizeElementSlots after self-emission
@@ -2294,9 +2263,9 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
     // empty clip stack, so its CurrentClipIndex is not the ambient).
     if (!ctx.DrainModeOnly)
     {
-        el->m_LastFullDfsFrame = m_PrimitiveGenFrame;
-        el->m_AmbientClipIdx = clipIdx;
-        el->m_AmbientTransformIdx = ambientTransformIdx;
+        cache.LastFullDfsFrame = m_PrimitiveGenFrame;
+        cache.AmbientClipIndex = clipIdx;
+        cache.AmbientTransformIndex = ambientTransformIdx;
     }
 
     // CSS visibility:hidden — skip self-emission but still recurse into
@@ -2380,9 +2349,9 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
         // nothing below writes it.
         auto* input = el->GetAsTextInput();
         TextInputOverlays overlays{};
+        const bool isFocused = input && el->IsFocusTargetForId(ctx.Manager->GetFocusedElementId());
         if (input)
         {
-            const bool isFocused = el->IsFocusTargetForId(ctx.Manager->GetFocusedElementId());
             RefreshTextInputScroll(input, ctx, style, x, y, w, h, isFocused);
             overlays = BuildTextInputOverlays(input, ctx, style, x, y, w, h, isFocused);
         }
@@ -2396,7 +2365,7 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
         {
             auto* textEl = el->GetTextMeasurable();
             if (!textEl || !textEl->HandlesOwnTextRendering())
-                EmitTextPrimitives(el, ctx, style, x, y, w, h, text);
+                EmitTextPrimitives(el, ctx, style, x, y, w, h, text, isFocused);
         }
 
         if (overlays.HasCaret)
@@ -2418,7 +2387,7 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
             // no off-thread tripwire).
             if (ctx.Primitives.size() != beforeCustom)
             {
-                if (!el->m_CustomEmitObserved && ctx.OffThread)
+                if (!cache.CustomEmitObserved && ctx.OffThread)
                 {
                     // First-ever custom emission landed on a worker: the
                     // override lacks an OffThread tripwire (every shipped
@@ -2430,7 +2399,7 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
                            "observed — add the OffThread escalation preamble to this override");
                     ctx.EscalateToUiThread = true;
                 }
-                el->m_CustomEmitObserved = true;
+                cache.CustomEmitObserved = true;
             }
         }
 
@@ -2458,9 +2427,8 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
         return;
     }
 
-    // Stage 2: finalize this element's primitives into a persistent slot
-    // range, push DrawOrder entries in DFS pre-order, and pop the scratch.
-    // After this call ctx.primitives.size() == scratchStart again.
+    // Moves this element's primitives into its persistent slot range, pushes their DrawOrder entries in DFS
+    // pre-order and pops the scratch, so ctx.Primitives.size() is scratchStart again.
     FinalizeElementSlots(el, ctx, scratchStart);
 
     // Push clip for overflow:hidden. Childless elements skip the push —
@@ -2480,28 +2448,12 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
         pushedClip = true;
     }
 
-    // Recurse children in z-sorted order
+    // Recurse children in paint order
     const auto& children = el->GetChildren();
     if (!children.empty())
     {
         const size_t base = ctx.SortedChildren.size();
-        bool needsSort = false;
-        for (auto& child : children)
-        {
-            ctx.SortedChildren.push_back(child.get());
-            if (child->GetResolvedStyle().Layout.ZIndex != 0)
-                needsSort = true;
-        }
-        if (needsSort)
-        {
-            std::stable_sort(
-                ctx.SortedChildren.begin() + base,
-                ctx.SortedChildren.end(),
-                [](const UIElement* a, const UIElement* b) {
-                    return a->GetResolvedStyle().Layout.ZIndex
-                         < b->GetResolvedStyle().Layout.ZIndex;
-                });
-        }
+        AppendChildrenInPaintOrder(*el, ctx.SortedChildren);
 
         for (size_t i = base; i < ctx.SortedChildren.size(); ++i)
         {
@@ -2805,31 +2757,21 @@ static uint64_t ComputeTextShapeCacheKey(std::string_view text, const FontAtlas*
                                           uint32_t packedTextColor, float letterSpacingPx,
                                           bool wantEllipsis)
 {
-    constexpr uint64_t kFnv1aPrime = 0x100000001B3ull;
-    auto mix = [](uint64_t h, uint64_t v) -> uint64_t {
-        h ^= v;
-        h *= kFnv1aPrime;
-        return h;
-    };
-    uint64_t h = std::hash<std::string_view>{}(text);
-    h = mix(h, reinterpret_cast<uintptr_t>(font));
-    uint32_t bits;
-    std::memcpy(&bits, &pixelSize, sizeof(float));
-    h = mix(h, static_cast<uint64_t>(bits));
-    std::memcpy(&bits, &wrapWidth, sizeof(float));
-    h = mix(h, static_cast<uint64_t>(bits));
-    std::memcpy(&bits, &lineBoxPx, sizeof(float));
-    h = mix(h, static_cast<uint64_t>(bits));
-    std::memcpy(&bits, &letterSpacingPx, sizeof(float));
-    h = mix(h, static_cast<uint64_t>(bits));
-    h = mix(h, static_cast<uint64_t>(wb));
+    // A key that lives in this process only (it holds the font pointer): FNV-1a over the text, then the field bytes.
+    uint64_t h = Hashing::Fnv1a64(text);
+    h = Hashing::Fnv1a64Value(h, font);
+    h = Hashing::Fnv1a64Value(h, pixelSize);
+    h = Hashing::Fnv1a64Value(h, wrapWidth);
+    h = Hashing::Fnv1a64Value(h, lineBoxPx);
+    h = Hashing::Fnv1a64Value(h, letterSpacingPx);
+    h = Hashing::Fnv1a64Value(h, wb);
     // GlyphPlacement stores per-glyph colors from shaping; without this, cache hits
     // replay stale colors after CSS-only changes (e.g. list row selection).
-    h = mix(h, static_cast<uint64_t>(packedTextColor));
+    h = Hashing::Fnv1a64Value(h, packedTextColor);
     // The ellipsis run is shaped into the cache only when the style asks for
     // it, so a text-overflow flip must rebuild rather than hit a cache that
     // lacks (or wastes) the "…" glyphs.
-    h = mix(h, wantEllipsis ? 0x9E3779B97F4A7C15ull : 0ull);
+    h = Hashing::Fnv1a64Value(h, wantEllipsis);
     return h;
 }
 
@@ -2840,17 +2782,91 @@ static uint64_t ComputeTextShapeCacheKey(std::string_view text, const FontAtlas*
 // (BuildTextInputOverlays). The glyph run measures from the shape cache and the
 // other two from the measure cache; ShapedWidthMatchesMeasuredWidth pins those
 // widths to 0.01px, well inside this slop, so one constant is one answer.
-//
-// TextField::BuildPointerGeometry asks the same question with its own 0.5f
-// literal. Sharing one definition across the two files needs a header the
-// value does not have yet — until it does, changing this one means changing
-// that one.
-static constexpr float kTextOverflowSlopPx = 0.5f;
+// TextInput::BuildPointerGeometry and the number fields' display fit read the
+// same device-px value from TextLayout.
+static constexpr float kTextOverflowSlopPx = Rendering::Text::TextLayout::kFitSlopDevicePx;
+
+// Where the generic text path puts a run in device px: its element's content box, what anchors it
+// (DrawnRunAnchor, an input's scroll), and its line box and shaping size.
+struct DrawnTextBox
+{
+    float ContentX = 0.0f;
+    float ContentY = 0.0f;
+    float ContentW = 0.0f;
+    float ContentH = 0.0f;
+    float ScrollPx = 0.0f;
+    float LineBox = 0.0f;
+    float PixelSize = 0.0f;
+    float LetterSpacingPx = 0.0f;
+    TextAlign Align = TextAlign::Left;
+    DrawnRunAnchor Anchor;
+    // The run is cut by its text-overflow (CutLineForEllipsis).
+    bool Ellipsized = false;
+};
+
+// Where line `index` of a drawn run starts (TextShapeCache.h's rule), less an input's scroll.
+static float DrawnLineOriginX(const ITextMeasurable::TextShapeCache& cache, size_t index, const DrawnTextBox& box)
+{
+    return box.ContentX + DrawnLineLeftPx(cache, index, box.Align, box.ContentW, box.Anchor) - box.ScrollPx;
+}
+
+// Where, in device px, a selection's fill ends when the selection goes on before the element (Left,
+// on the first line) or after it (Right, on the last line): its border box or the next text. Top
+// and Bottom are the first line's row top and the last line's row bottom.
+struct SelectionEdgesPx
+{
+    std::optional<float> Left;
+    std::optional<float> Right;
+    float Top = 0.0f;
+    float Bottom = 0.0f;
+};
+
+// Paints a selection's share of the element's own text under its glyphs: one rect per line it
+// reaches, from the line's caret map, to `edges`, where the band joins the text before or after it.
+// UI thread only (the caret maps shape on the font).
+static void EmitSelectionUnderGlyphs(std::vector<UI::UIPrimitive>& out, const ITextMeasurable::TextShapeCache& cache,
+                                     std::string_view text, FontAtlas& font,
+                                     TextSegmentation::ByteRange selected, bool focused,
+                                     const SelectionEdgesPx& edges, const VisualStyle& vs,
+                                     const DrawnTextBox& box, uint16_t clipIdx, float opacity)
+{
+    const float emptyLineWidth = box.PixelSize * 0.5f;
+    const uint32_t fill = UI::PackedTextSelectionFill(vs, focused);
+    // Reused across emissions on this thread, so a selected run allocates once.
+    static thread_local std::vector<float> s_CaretX;
+    for (size_t index = 0; index < cache.Lines.size(); ++index)
+    {
+        const auto& line = cache.Lines[index];
+        if (selected.End < line.ByteStart || selected.Begin > line.ByteEnd)
+            continue;
+        font.BuildCaretMapUtf8(text.substr(line.ByteStart, line.ByteEnd - line.ByteStart), box.PixelSize, s_CaretX,
+                               box.LetterSpacingPx);
+        if (box.Ellipsized)
+            MapCaretsThroughEllipsisCut(CutLineForEllipsis(cache, index, vs.TextOverflow, box.ContentW), s_CaretX);
+        const auto span = UI::SelectedSpanOnLine(s_CaretX, line.ByteStart, line.ByteEnd, selected.Begin, selected.End,
+                                                 emptyLineWidth);
+        if (!span)
+            continue;
+        // Edges on whole device pixels, so the fills of two neighboring texts meet without a seam.
+        const float originX = DrawnLineOriginX(cache, index, box);
+        const float lineTop = box.ContentY + DrawnLineTopPx(cache, index, box.ContentH, box.LineBox);
+        const bool joinsBefore = edges.Left && index == 0 && selected.Begin == 0;
+        const bool joinsAfter = edges.Right && index + 1 == cache.Lines.size() && selected.End == text.size();
+        const float left = std::round(joinsBefore ? *edges.Left : originX + span->Left);
+        const float right = std::max(left, std::round(joinsAfter ? *edges.Right : originX + span->Left + span->Width));
+        const float top = std::round(index == 0 ? edges.Top : lineTop);
+        const float bottom = std::round(index + 1 == cache.Lines.size() ? edges.Bottom : lineTop + box.LineBox);
+        UI::UIPrimitive rect = UI::MakeRect(left, top, right - left, bottom - top, fill);
+        UI::SetClip(rect, clipIdx);
+        UI::SetOpacity(rect, opacity);
+        out.push_back(rect);
+    }
+}
 
 void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
                                    const ResolvedStyle& style,
                                    float x, float y, float w, float h,
-                                   std::string_view text, bool warmOnly)
+                                   std::string_view text, bool isFocused, bool warmOnly)
 {
     if (text.empty())
         return;
@@ -2899,12 +2915,10 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
     const float lineBoxPx =
         TextLayout::ResolveLineBoxPx(vs.LineHeight, vs.FontSize, m_ContentScale);
 
-    // text-overflow: ellipsis applies to a single-line run on an element that
-    // contains its overflow. Single-line controls (TextInput) scroll instead,
-    // and a wrapped/multi-line block always clips. The classic CSS recipe —
-    // white-space: nowrap; overflow: hidden; text-overflow: ellipsis — lands
-    // here as the !needsMultiline single-line shape.
-    const bool wantEllipsis = vs.TextOverflow == TextOverflowMode::Ellipsis &&
+    // text-overflow cuts only a single-line run in an element that hides its overflow
+    // (white-space: nowrap; overflow: hidden). A text input scrolls instead, and wrapped or
+    // multi-line text always clips.
+    const bool wantEllipsis = vs.TextOverflow != TextOverflowMode::Clip &&
                               !singleLineOnly && !needsMultiline &&
                               style.Layout.Overflow != Overflow::Visible;
 
@@ -2961,11 +2975,8 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
         if (!placements || placements->empty())
             return;
 
-        // Line metrics are captured alongside the glyphs so cache-hit quad
-        // building reads them without consulting the font at all. (Reading them
-        // is now cheap and const — the metrics come from the design-unit tables
-        // and no longer size the FT face — but the cache still carries them so a
-        // cache hit stays a pure lookup.)
+        // The line metrics go into the cache with the glyphs, so a cache hit builds its quads without the font and
+        // stays a pure lookup.
         auto lm = font->GetFontLineMetrics(pixelSize);
 
         if (!cache)
@@ -2978,14 +2989,14 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
         {
             cache->Lines.reserve(multilineResult.LineBreaks.size());
             for (const auto& lb : multilineResult.LineBreaks)
-                cache->Lines.push_back({lb.Width, lb.GlyphStart, lb.GlyphEnd, lb.BaselineY});
+                cache->Lines.push_back({lb.Width, lb.GlyphStart, lb.GlyphEnd, lb.BaselineY, lb.ByteStart, lb.ByteEnd});
         }
         else
         {
             // ShapeText puts its baseline at the shaped ascender, so for a
             // single line that ascender IS the block-frame baseline.
             cache->Lines.push_back({singleLineResult.metrics.width, 0, cache->Glyphs.size(),
-                                    singleLineResult.metrics.ascender});
+                                    singleLineResult.metrics.ascender, 0, text.size()});
         }
         cache->TotalWidth = needsMultiline ? multilineResult.Metrics.width : singleLineResult.metrics.width;
         cache->LineH = std::max(1.0f, lm.height);
@@ -3007,10 +3018,8 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
         {
             // Shaped here, on the UI thread, because shaping can pack new
             // glyphs into the shared atlas; emission then treats the run as
-            // pure cached data. U+2026 with a three-period fallback for fonts
-            // that lack it.
-            const std::string_view ellipsisText =
-                font->HasGlyph(0x2026u) ? std::string_view("\xE2\x80\xA6") : std::string_view("...");
+            // pure cached data.
+            const std::string_view ellipsisText = Rendering::Text::TextLayout::EllipsisText(*font);
             static thread_local FontAtlas::ShapeResult ellipsisResult;
             font->ShapeText(ellipsisText, pixelSize, ellipsisResult, textColor, letterSpacingPx);
             cache->EllipsisGlyphs.assign(ellipsisResult.glyphs.begin(), ellipsisResult.glyphs.end());
@@ -3045,6 +3054,16 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
         return;
     }
 
+    // A selected run builds caret maps on the shared font, which is UI-thread-only work.
+    const TextSegmentation::ByteRange selected =
+        textEl ? UITextSelectionAccess::SelectedBytes(*textEl) : TextSegmentation::ByteRange{};
+    const bool hasSelection = selected.Begin < selected.End;
+    if (ctx.OffThread && hasSelection)
+    {
+        ctx.EscalateToUiThread = true;
+        return;
+    }
+
     // --- Build glyph quads from the cache (single path for hit and fresh
     // shape). Center single-line text vertically within the content box.
     // Multiline text is top-aligned so caret/selection overlays stay in sync.
@@ -3055,27 +3074,10 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
     // holds a `white-space: nowrap` label on the same device pixel as its
     // wrapping twin — they only cancel while the leading is unrounded. ---
     const float lineH = cache->LineH;
-    const float lineBoxOrNormal = (lineBoxPx > 0.0f) ? lineBoxPx : lineH;
-    float vOffset;
-    if (cache->ActualLineCount <= 1)
-    {
-        vOffset = (contentH - lineBoxOrNormal) * 0.5f;
-        if (!cache->NeedsMultiline)
-            vOffset += TextLayout::HalfLeadingPx(lineH, lineBoxPx);
-    }
-    else
-    {
-        vOffset = 0.0f;
-    }
-
-    float alignOffsetX = 0.0f;
-    if (vs.TextAlign != TextAlign::Left)
-    {
-        if (vs.TextAlign == TextAlign::Center)
-            alignOffsetX = (contentW - cache->TotalWidth) * 0.5f;
-        else if (vs.TextAlign == TextAlign::Right)
-            alignOffsetX = contentW - cache->TotalWidth;
-    }
+    const float lineBoxOrNormal = DrawnLineBoxPx(*cache, vs, m_ContentScale);
+    float vOffset = DrawnBlockTopPx(*cache, contentH, lineBoxOrNormal);
+    if (cache->ActualLineCount <= 1 && !cache->NeedsMultiline)
+        vOffset += TextLayout::HalfLeadingPx(lineH, lineBoxPx);
 
     // TextInput internal horizontal scroll: overflowing content is
     // left-anchored (the convention pointer hit-testing already uses) and
@@ -3086,29 +3088,34 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
     // and an already-built shape cache needs no UI-thread tripwire of its own;
     // the writer carries one.
     TextInput* input = el ? el->GetAsTextInput() : nullptr;
+    DrawnRunAnchor anchor;
+    anchor.IsInput = input != nullptr;
     float scrollPx = 0.0f;
-    if (input)
+    if (input && cache->TotalWidth > contentW + kTextOverflowSlopPx)
     {
-        if (cache->TotalWidth > contentW + kTextOverflowSlopPx)
-        {
-            alignOffsetX = 0.0f;
-            scrollPx = input->GetTextScrollX() * ctx.ContentScale;
-        }
+        anchor.LeftAnchored = true;
+        scrollPx = input->GetTextScrollX() * ctx.ContentScale;
+    }
+    // At rest a text input can start its text in its left padding (TextInput::GetRestLeadPx); the self-clip masks at
+    // the padding box, so the text paints whole. An edit starts at the content box.
+    const float restLeadPx = input && !isFocused ? input->GetRestLeadPx() * ctx.ContentScale : 0.0f;
+    if (restLeadPx > 0.0f)
+    {
+        anchor.LeftAnchored = true;
+        scrollPx += restLeadPx;
     }
 
-    // text-overflow: ellipsis — the run is truncated at emission and "…"
-    // emitted after the last fully visible glyph. Left-anchored whatever
-    // text-align says: the visible prefix is the start of the string, which
-    // is the only stable anchor once the run is wider than the box.
+    // A run wider than the box is cut at emission and "…" drawn at the cut. A cut run starts at the
+    // content box's left edge whatever text-align says: the start of the text is its only stable anchor.
     const bool applyEllipsis = wantEllipsis && !cache->EllipsisGlyphs.empty() &&
                                cache->TotalWidth > contentW + kTextOverflowSlopPx;
     if (applyEllipsis)
-        alignOffsetX = 0.0f;
+        anchor.LeftAnchored = true;
     // Tooltip overlay reads this to offer a truncated label's full text on
     // hover; relaxed — a one-frame-stale answer only delays the tooltip.
     cache->LastRunEllipsized.store(applyEllipsis, std::memory_order_relaxed);
 
-    const float ox = contentX + alignOffsetX - scrollPx;
+    const float ox = contentX + DrawnBlockLeftPx(cache->TotalWidth, vs.TextAlign, contentW, anchor) - scrollPx;
     const float oy = contentY + vOffset;
 
     // Own-text overflow clip. The children-overflow clip is pushed after
@@ -3126,7 +3133,7 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
     // so the effects are cut by the ancestors' clips and not by the box
     // (OwnTextClipOutsetPx). The children-overflow push and the drain's
     // collect-phase slot rewrite produce the same shape for the shared
-    // el->m_ClipSlotIdx.
+    // RenderCache::ClipSlotIndex.
     uint16_t selfClipIdx = UI::kNoClip;
     const bool wantsContainment =
         el && (input != nullptr || style.Layout.Overflow != Overflow::Visible);
@@ -3171,13 +3178,14 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
                             clipX, clipY, clipW, clipH, clipRadii);
             if (ctx.OffThread)
             {
+                const RenderCache& renderCache = UIRenderCacheAccess::Cache(*el);
                 // Slot allocation and rect writes are UI-thread-only. Reuse
                 // an existing slot (its rect was refreshed during the
                 // drain's collect phase); first-time overflow escalates to
                 // an inline re-emit that can allocate.
-                if (el->m_ClipSlotIdx != UI::kNoClip)
+                if (renderCache.ClipSlotIndex != UI::kNoClip)
                 {
-                    selfClipIdx = el->m_ClipSlotIdx;
+                    selfClipIdx = renderCache.ClipSlotIndex;
                 }
                 else
                 {
@@ -3218,13 +3226,6 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
         ? ctx.Textures->RegisterSlugTextures(*font)
         : kEmptySlugPages;
 
-    // text-align resolves per line box, not per block: a centred paragraph
-    // centres its short final line on its own width instead of inheriting the
-    // widest line's offset. alignOffsetX above stays block-level because the
-    // overflow/clip decision is about the block.
-    const bool perLineAlign =
-        vs.TextAlign != TextAlign::Left && input == nullptr && cache->Lines.size() > 1;
-
     UI::GlyphRunTarget runTarget{};
     runTarget.Primitives = &ctx.Primitives;
     runTarget.Textures = ctx.Textures;
@@ -3234,47 +3235,60 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
     runTarget.Opacity = ctx.EffectiveOpacity;
     runTarget.Effects = UI::ResolveTextEffects(vs.TextEffects, ctx.ContentScale);
 
-    for (const auto& line : cache->Lines)
+    DrawnTextBox box;
+    box.ContentX = contentX;
+    box.ContentY = contentY;
+    box.ContentW = contentW;
+    box.ContentH = contentH;
+    box.ScrollPx = scrollPx;
+    box.LineBox = lineBoxOrNormal;
+    box.PixelSize = pixelSize;
+    box.LetterSpacingPx = letterSpacingPx;
+    box.Align = vs.TextAlign;
+    box.Anchor = anchor;
+    box.Ellipsized = applyEllipsis;
+
+    if (hasSelection)
     {
-        float lineOx = ox;
-        if (perLineAlign)
-        {
-            const float slack = contentW - line.Width;
-            lineOx = contentX + (vs.TextAlign == TextAlign::Center ? slack * 0.5f : slack);
-        }
+        SelectionEdgesPx edges;
+        if (UITextSelectionAccess::SelectionFromLeftEdge(*textEl))
+            edges.Left = x;
+        // In logical px first, so two neighbors that share an edge compute the same value.
+        if (const std::optional<float> reachPx = UITextSelectionAccess::SelectionReachPx(*textEl))
+            edges.Right = (el->GetLayoutX() + el->GetLayoutWidth() + *reachPx) * ctx.ContentScale;
+        const UITextSelectionAccess::RowReach rows = UITextSelectionAccess::SelectionRowReach(*textEl);
+        edges.Top = (el->GetLayoutY() - rows.AbovePx) * ctx.ContentScale;
+        edges.Bottom = (el->GetLayoutY() + el->GetLayoutHeight() + rows.BelowPx) * ctx.ContentScale;
+        EmitSelectionUnderGlyphs(ctx.Primitives, *cache, text, *font, selected,
+                                 UITextSelectionAccess::SelectionFocused(*textEl), edges, vs, box, glyphClipIdx,
+                                 ctx.EffectiveOpacity);
+    }
+
+    for (size_t lineIndex = 0; lineIndex < cache->Lines.size(); ++lineIndex)
+    {
+        const auto& line = cache->Lines[lineIndex];
+        // text-align resolves per line box (DrawnLinesAlignEach): a centered paragraph centers its
+        // short final line on its own width; ox above stays block-level for the clip decision.
+        const float lineOx = DrawnLineOriginX(*cache, lineIndex, box);
         const size_t begin = std::min(line.GlyphStart, cache->Glyphs.size());
-        size_t end = std::min(line.GlyphEnd, cache->Glyphs.size());
-        float ellipsisPenX = -1.0f;
-        if (applyEllipsis)
-        {
-            // Keep glyphs whose quads end left of where the "…" must start
-            // for it to finish inside the box. Glyph x/width are pen-space
-            // quad extents in visual order, so x is monotonic. Emission does
-            // not honour `direction`: the block is always LTR, and the line's
-            // end edge — where CSS puts the "…" — is its right edge.
-            const float limit = contentW - cache->EllipsisWidth;
-            size_t cut = begin;
-            while (cut < end)
-            {
-                const auto& gp = cache->Glyphs[cut];
-                if (gp.x + gp.width > limit)
-                    break;
-                ++cut;
-            }
-            // The "…" pen: where the first dropped glyph began, clamped back
-            // inside the box when a wide gap (or a box narrower than the
-            // ellipsis itself) would push it out.
-            ellipsisPenX = std::max(0.0f, std::min(cut < end ? cache->Glyphs[cut].x : limit, limit));
-            end = cut;
-        }
+        const size_t end = std::min(line.GlyphEnd, cache->Glyphs.size());
+        const std::span<const FontAtlas::GlyphPlacement> glyphs{cache->Glyphs.data() + begin, end - begin};
         // The vertical twin of lineOx: EmitGlyphRun turns `oy` into a per-line
         // rigid shift that puts this line's baseline on a whole device pixel.
-        if (begin < end)
-            UI::EmitGlyphRun({cache->Glyphs.data() + begin, end - begin},
-                             lineOx, oy, line.BaselineY, runTarget);
-        if (ellipsisPenX >= 0.0f)
-            UI::EmitGlyphRun({cache->EllipsisGlyphs.data(), cache->EllipsisGlyphs.size()},
-                             lineOx + ellipsisPenX, oy, line.BaselineY, runTarget);
+        if (!applyEllipsis)
+        {
+            if (!glyphs.empty())
+                UI::EmitGlyphRun(glyphs, lineOx, oy, line.BaselineY, runTarget);
+            continue;
+        }
+        const EllipsisCut cut = CutLineForEllipsis(*cache, lineIndex, vs.TextOverflow, contentW);
+        if (cut.HeadEnd > 0)
+            UI::EmitGlyphRun(glyphs.first(cut.HeadEnd), lineOx, oy, line.BaselineY, runTarget);
+        UI::EmitGlyphRun({cache->EllipsisGlyphs.data(), cache->EllipsisGlyphs.size()},
+                         lineOx + cut.EllipsisPenX, oy, line.BaselineY, runTarget);
+        if (cut.TailBegin < glyphs.size())
+            UI::EmitGlyphRun(glyphs.subspan(cut.TailBegin), lineOx + cut.TailShiftX, oy, line.BaselineY,
+                             runTarget);
     }
 }
 
@@ -3348,24 +3362,14 @@ UIManager::TextInputOverlays UIManager::BuildTextInputOverlays(
     const float iw = cb.W;
     const float ih = cb.H;
 
-    float xBase = cb.X;
-    if (vs.TextAlign == TextAlign::Center)
-        xBase = cb.X + (iw - total.width) * 0.5f;
-    else if (vs.TextAlign == TextAlign::Right)
-        xBase = cb.X + (iw - total.width);
-
-    // Internal scroll offset (stored CSS-logical; this math is physical px).
-    // Read-only here: RefreshTextInputScroll settled it before this element
-    // emitted anything, so the glyph run and both overlays agree.
-    float scrollX = input->GetTextScrollX() * ctx.ContentScale;
-    if (total.width > iw + kTextOverflowSlopPx)
-    {
-        xBase = cb.X;
-    }
-    else
-    {
-        scrollX = 0.0f;
-    }
+    // Placed by the rule the glyph run uses (TextShapeCache.h), on the measured width. The scroll
+    // offset is stored CSS-logical; this math is physical px. Read-only here: RefreshTextInputScroll
+    // set it first in the element's emission, so the glyph run and both overlays agree.
+    DrawnRunAnchor anchor;
+    anchor.IsInput = true;
+    anchor.LeftAnchored = total.width > iw + kTextOverflowSlopPx;
+    const float xBase = cb.X + DrawnBlockLeftPx(total.width, vs.TextAlign, iw, anchor);
+    const float scrollX = anchor.LeftAnchored ? input->GetTextScrollX() * ctx.ContentScale : 0.0f;
 
     // Vertical band over the font's own ascent/descent box, placed exactly
     // where the glyph run puts it: the CSS line box is centred in the content
@@ -3408,11 +3412,11 @@ UIManager::TextInputOverlays UIManager::BuildTextInputOverlays(
     {
         int a = std::clamp(std::min(selStart, selEnd), 0, textLen);
         int b = std::clamp(std::max(selStart, selEnd), 0, textLen);
-        float startLocal = (a < (int)caretMap.size()) ? caretMap[(size_t)a] : 0.0f;
-        float endLocal = (b < (int)caretMap.size()) ? caretMap[(size_t)b] : (caretMap.empty() ? 0.0f : caretMap.back());
-
-        float selX = (xBase - scrollX) + startLocal;
-        float selW = std::max(0.0f, endLocal - startLocal);
+        // The single line's part of the shared fill rule; an input shows no line-break marker.
+        const auto span = UI::SelectedSpanOnLine(caretMap, 0, static_cast<size_t>(textLen), static_cast<size_t>(a),
+                                                 static_cast<size_t>(b), 0.0f);
+        float selX = (xBase - scrollX) + (span ? span->Left : 0.0f);
+        float selW = span ? span->Width : 0.0f;
 
         float sL = std::max(selX, clipLeft);
         float sR = std::min(selX + selW, clipRight);

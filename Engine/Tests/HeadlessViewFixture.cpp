@@ -4,6 +4,8 @@
 
 #include "Engine/Rendering/ViewFinalize.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
+#include "Mathematics/Vector2.h"
+#include "Noise/InterleavedGradientNoise.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/DeviceFormatting.h"
@@ -234,12 +236,7 @@ float LinearToSrgbRef(float c)
 float TriangularDitherRef(std::uint32_t x, std::uint32_t y)
 {
     // gl_FragCoord.xy at a fully covered pixel is its CENTRE.
-    const float px = static_cast<float>(x) + 0.5f;
-    const float py = static_cast<float>(y) + 0.5f;
-    const float inner = 0.06711056f * px + 0.00583715f * py;
-    const float frac1 = inner - std::floor(inner);
-    const float outer = 52.9829189f * frac1;
-    const float u = outer - std::floor(outer);
+    const float u = Noise::InterleavedGradientNoise({static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f});
     const float o = 2.0f * u - 1.0f;
     const float sign = o < 0.0f ? -1.0f : (o > 0.0f ? 1.0f : 0.0f);
     return sign * (1.0f - std::sqrt(std::max(0.0f, 1.0f - std::abs(o))));
@@ -381,10 +378,9 @@ TransportGeometry BuildTransportIndexMap(std::uint32_t sourceWidth, std::uint32_
     g.OutputOriginX = static_cast<std::uint32_t>(std::max(0.0f, originX));
     g.OutputOriginY = static_cast<std::uint32_t>(std::max(0.0f, originY));
 
-    // Sample-window origin: the one-texel border moved by the sub-texel
-    // remainder in the camera's direction (+X right, +Y up against the rows).
-    const float sampleOriginX = 1.0f + fracX;
-    const float sampleOriginY = 1.0f - fracY;
+    // The pass's own origin function: PixelPerfectCameraTests pins its direction against the camera.
+    const Mathematics::Vector2 sampleOrigin =
+        Rendering::Passes::PixelPerfectSampleWindowOrigin(fracX, fracY);
 
     float minBoundary = 1.0f;
     float minCentre = 1.0f;
@@ -404,8 +400,8 @@ TransportGeometry BuildTransportIndexMap(std::uint32_t sourceWidth, std::uint32_
                 continue;
             }
             e.Letterbox = false;
-            e.SampleX = sampleOriginX + localX / zoomF;
-            e.SampleY = sampleOriginY + localY / zoomF;
+            e.SampleX = sampleOrigin.x + localX / zoomF;
+            e.SampleY = sampleOrigin.y + localY / zoomF;
 
             const float axis[2] = {e.SampleX, e.SampleY};
             for (const float s : axis)
@@ -841,7 +837,7 @@ HeadlessViewStatus HeadlessViewFixture::Render(const HeadlessViewDesc& desc)
         // through its 8-bit row — the same value a production caller with no
         // window would resolve.
         const Engine::Renderer::ViewFinalizeResult r = Engine::Renderer::DeclareViewFinalize(
-            frame, source, pipelineSpace, "HeadlessView", desc.VolumeDebandThresholdLsb,
+            frame, source, source, pipelineSpace, "HeadlessView", desc.VolumeDebandThresholdLsb,
             desc.PresentedFormat.value_or(TextureFormat::Unknown), desc.HostRefusal);
         destination = r.Image;
         handoffSpace = r.Space;

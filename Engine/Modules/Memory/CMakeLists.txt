@@ -2,8 +2,6 @@ cmake_minimum_required(VERSION 3.20)
 
 project(Memory LANGUAGES CXX)
 
-# Source/MimallocOverrides.cpp is not part of the module: Apps/Editor and GameEngine.Native
-# compile it themselves when ENABLE_MIMALLOC is ON.
 set(MEMORY_SOURCES
     Source/AllocationCounter.cpp
     Source/Arena.cpp

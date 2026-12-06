@@ -21,6 +21,7 @@
 #include "Assets/TextureCook.h"
 #include "Core/ApplicationPaths.h"
 #include "TestTempDir.h"
+#include "Types/StringUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -28,8 +29,10 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -303,6 +306,52 @@ TEST(PackageStoredIdentity, ExplorerAddToMutablePackageRoutesToPackageDb)
     const auto persisted = store.LookupGuidByPath("textures/new.png");
     ASSERT_TRUE(persisted.has_value());
     EXPECT_EQ(*persisted, derived);
+}
+
+// A rename inside a mounted package moves the package store's record to the new path. The record
+// keeps the asset's GUID and takes the type that the registry gives for the asset.
+TEST(PackageStoredIdentity, RenameInMutablePackageMovesItsPackageDbRecord)
+{
+    StoredIdentityProject project("ge_pkg_rename");
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    auto& reg = am.GetRegistry();
+
+    ResolvedPackage pkg = project.MakePackage("pkg-ren");
+    WriteTextFile(pkg.AssetsDir / "seed.txt", "seed");
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-ren");
+
+    const fs::path oldAbs = pkg.AssetsDir / "textures" / "old.png";
+    WriteTextFile(oldAbs, "PNGDATA");
+    const auto registered = reg.RegisterAssetByPath(oldAbs);
+    ASSERT_TRUE(registered.IsOk());
+    const GUID guid = registered.Value();
+
+    // The file stays on disk: the test calls the registry only, so no watcher event races the call.
+    const fs::path newAbs = pkg.AssetsDir / "textures" / "new.png";
+    ASSERT_TRUE(reg.TryRenameAssetPath(oldAbs, newAbs));
+    EXPECT_EQ(reg.GetAssetGUID(newAbs), guid);
+
+    AssetMetadata metadata;
+    ASSERT_TRUE(reg.TryGetAssetMetadata(guid, metadata));
+    int recordsOfGuid = 0;
+    AssetDatabase::AssetRecord record{};
+    EXPECT_TRUE(reg.VisitSourceStoreRecords(
+        "pkg-ren",
+        [&](const AssetDatabase::AssetRecord& rec)
+        {
+            if (rec.guid == guid)
+            {
+                ++recordsOfGuid;
+                record = rec;
+            }
+        }));
+    ASSERT_EQ(recordsOfGuid, 1);
+    EXPECT_EQ(record.path, "textures/new.png");
+    EXPECT_EQ(record.type, metadata.Type);
+    EXPECT_EQ(record.typeId, metadata.TypeId);
+    EXPECT_FALSE(record.missing);
 }
 
 // ---------------------------------------------------------------------------
@@ -892,7 +941,7 @@ TEST(PackageImportMetadata, StagedEnginePackageWithNoAuthoringTreeIsReadOnly)
 // is fixed by the manifest, and a stored-identity row is unrecreatable
 // (AssetRegistry.cpp calls it authoritative for exactly that reason), so every
 // structural mutation the Project browser can reach — delete
-// (AssetsBrowserController -> DeleteAssetPathsCommand -> TryUnregisterAssetByPath,
+// (DeleteAssetPathsCommand -> UnregisterAssetPath -> TryUnregisterAssetByPath,
 // which on a mount that tracks no tombstones would REMOVE the row rather than
 // mark it missing), rename, and add — must still be refused.
 TEST(PackageImportMetadata, EnginePackageMountRefusesStructuralMutationsAndKeepsItsRows)
@@ -976,22 +1025,77 @@ TEST(PackageImportMetadata, EnginePackageMountInfersNothingSoAMaterialBindLeaves
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance (Arc 3a): the REAL extracted eztree engine package. Its committed
-// .assetmanifest must carry the pre-extraction editor-mount GUIDs so existing
-// scene references keep resolving, and must stay in sync with the package tree
-// (a republish over an unchanged tree is byte-identical).
-// The package is staged next to the test executable (ge_stage_packages)
-// — tests consume staged content, never the source tree.
+// Acceptance: the REAL engine packages. The extracted eztree package's
+// committed .assetmanifest must carry the pre-extraction editor-mount GUIDs so
+// existing scene references keep resolving, and must stay in sync with the
+// package tree (a republish over an unchanged tree is byte-identical). Every
+// package that publishes a manifest must name each file it ships.
+// The packages are staged under TestData/Packages as a pruned mirror: tests
+// consume staged content, never the source tree.
 // ---------------------------------------------------------------------------
 
 namespace
 {
 
-fs::path StagedEZTreePackageDir()
+fs::path StagedPackagesDir()
 {
     // TestData/, not the exe-dir Packages/ the resolver implicitly
     // scans — the shared Tests output dir must stay out of the default scan.
-    return ApplicationPaths::GetExecutableDirectory() / "TestData" / "Packages" / "eztree";
+    return ApplicationPaths::GetExecutableDirectory() / "TestData" / "Packages";
+}
+
+fs::path StagedEZTreePackageDir()
+{
+    return StagedPackagesDir() / "eztree";
+}
+
+// Mounts a writable scratch copy of a staged package with stored identity and
+// republishes its manifest. A file the committed manifest does not name gets a
+// derived fallback GUID at the mount, so the republish adds its row.
+void RepublishScratchCopy(const fs::path& staged, StoredIdentityProject& project,
+                          PackagePublishResult& outResult)
+{
+    const std::string alias = SanitizePackageAlias(staged.filename().string());
+    ASSERT_TRUE(project.Initialize());
+    const fs::path pkgRoot = project.Root / "Packages" / alias;
+    std::error_code ec;
+    fs::create_directories(pkgRoot.parent_path(), ec);
+    fs::copy(staged, pkgRoot, fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    ResolvedPackage pkg;
+    pkg.RootDir = pkgRoot;
+    pkg.AssetsDir = pkgRoot / "Assets";
+    pkg.Alias = alias;
+    pkg.Priority = 25;
+    pkg.SourceKind = PackageSourceKind::Embedded;
+
+    ASSERT_TRUE(project.MountEmbedded(pkg)); // manifest present -> mutable stored identity
+    project.Manager.WaitForStartupScan(alias);
+
+    outResult = PublishPackageAssetManifest(project.Manager.GetRegistry(), alias);
+    ASSERT_TRUE(outResult.Success) << (outResult.Errors.empty() ? "" : outResult.Errors[0]);
+}
+
+// The "<path> <guid>" row of each asset a manifest names, sorted.
+std::vector<std::string> ManifestRows(const fs::path& manifestFile)
+{
+    AssetDatabase::AssetStore_TextJsonl manifest(nullptr);
+    std::string error;
+    EXPECT_TRUE(manifest.LoadFromFile(manifestFile, &error)) << manifestFile << ": " << error;
+    std::vector<std::string> rows;
+    for (const AssetDatabase::AssetRecord& record : manifest.EnumerateAssets())
+        rows.push_back(record.path + " " + std::string(record.guid.ToString()));
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+// The rows of `from` that `other` does not hold, one per line.
+std::string RowsMissingFrom(const std::vector<std::string>& from, const std::vector<std::string>& other)
+{
+    std::vector<std::string> missing;
+    std::set_difference(from.begin(), from.end(), other.begin(), other.end(), std::back_inserter(missing));
+    return missing.empty() ? std::string() : "\n  " + Join(missing, "\n  ");
 }
 
 } // namespace
@@ -1048,32 +1152,11 @@ TEST(PackageStoredIdentity, EZTreeEnginePackage_RepublishIsByteIdentical)
     // Republish from a scratch copy: the manifest must reflect the CURRENT
     // package tree exactly. A file added/removed/moved without republishing
     // (or identity drift of any kind) breaks byte equality here.
-    StoredIdentityProject project("ge_eztree_repub");
-    ASSERT_TRUE(project.Initialize());
-    const fs::path pkgRoot = project.Root / "Packages" / "eztree";
-    std::error_code ec;
-    fs::create_directories(pkgRoot.parent_path(), ec);
-    fs::copy(staged, pkgRoot, fs::copy_options::recursive, ec);
-    ASSERT_FALSE(ec) << ec.message();
-
-    ResolvedPackage pkg;
-    pkg.RootDir = pkgRoot;
-    pkg.AssetsDir = pkgRoot / "Assets";
-    pkg.Alias = "eztree";
-    pkg.Priority = 25;
-    pkg.SourceKind = PackageSourceKind::Embedded;
-
-    auto& am = project.Manager;
-    ASSERT_TRUE(project.MountEmbedded(pkg)); // manifest present -> mutable stored identity
-    am.WaitForStartupScan("eztree");
-
-    const std::string committedBytes = ReadTextFile(pkg.AssetsDir / ".assetmanifest");
+    const std::string committedBytes = ReadTextFile(staged / "Assets" / ".assetmanifest");
     ASSERT_FALSE(committedBytes.empty());
-
-    const PackagePublishResult republished =
-        PublishPackageAssetManifest(am.GetRegistry(), "eztree");
-    ASSERT_TRUE(republished.Success)
-        << (republished.Errors.empty() ? "" : republished.Errors[0]);
+    StoredIdentityProject project("ge_eztree_repub");
+    PackagePublishResult republished;
+    ASSERT_NO_FATAL_FAILURE(RepublishScratchCopy(staged, project, republished));
     const std::string republishedBytes = ReadTextFile(republished.ManifestPath);
     if (republishedBytes != committedBytes)
     {
@@ -1086,4 +1169,35 @@ TEST(PackageStoredIdentity, EZTreeEnginePackage_RepublishIsByteIdentical)
                          "regenerated copy written to "
                       << regenerated << " and commit it";
     }
+}
+
+// An engine package with a manifest mounts with a frozen asset set, so a file
+// the manifest does not name is not registered and a page that uses it shows
+// empty. The republish of a writable copy names every file the package ships.
+TEST(PackageStoredIdentity, EveryPublishedEnginePackageManifestNamesEachFileItShips)
+{
+    const fs::path stagedPackages = StagedPackagesDir();
+    ASSERT_TRUE(fs::is_directory(stagedPackages)) << stagedPackages << " missing — Packages not staged";
+
+    int publishedPackages = 0;
+    for (const fs::directory_entry& entry : fs::directory_iterator(stagedPackages))
+    {
+        const fs::path committedManifest = entry.path() / "Assets" / ".assetmanifest";
+        if (!fs::exists(committedManifest))
+            continue;
+        ++publishedPackages;
+        SCOPED_TRACE(entry.path().filename().string());
+
+        StoredIdentityProject project("ge_package_rows");
+        PackagePublishResult republished;
+        ASSERT_NO_FATAL_FAILURE(RepublishScratchCopy(entry.path(), project, republished));
+        const std::vector<std::string> committed = ManifestRows(committedManifest);
+        const std::vector<std::string> shipped = ManifestRows(republished.ManifestPath);
+        EXPECT_EQ(committed, shipped)
+            << "Packages/" << entry.path().filename().string()
+            << "/Assets/.assetmanifest does not match the files the package ships; republish it."
+            << "\nFiles the manifest does not name:" << RowsMissingFrom(shipped, committed)
+            << "\nRows for files the package does not ship:" << RowsMissingFrom(committed, shipped);
+    }
+    EXPECT_GT(publishedPackages, 1) << "fewer than two staged packages publish a manifest; the staging is incomplete";
 }

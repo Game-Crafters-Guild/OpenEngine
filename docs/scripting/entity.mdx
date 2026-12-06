@@ -1,0 +1,71 @@
+---
+title: The Entity type
+description: What a C# script can do with GameEngine.Entity, the value that names one entity of a world, and how to keep data of your own for each entity.
+---
+
+`GameEngine.Entity` names one entity of a world. A world call that creates an entity returns an `Entity`, and a call that acts on an entity takes one. The type is declared in the assembly `GameEngine.ECS.ABI`.
+
+## What a script can do with an entity
+
+A script can do these things with an `Entity`:
+
+- Give it back to the engine: to a world call, to `EntityCommands`, or to a module's view of the entity, such as `entity.Physics`.
+- Compare two entities with `==`, `!=` or `Equals`.
+- Use it as the key of a `Dictionary<Entity, T>` or a `HashSet<Entity>`.
+- Print it. `ToString()` returns the text `index:version`, for example `5123:1`. The engine's logs and tools show an entity with the same text.
+
+`Entity` has no public field, no property that returns a number, and no public constructor that takes a number. A script cannot read the numbers inside an entity and cannot make an entity from numbers. So every `Entity` that a script holds is a value that the engine gave out, or `Entity.None`.
+
+```csharp title="GameEngine.ECS.ABI: Entity"
+public readonly struct Entity : IEquatable<Entity>
+{
+    public static Entity None { get; }
+    public bool IsValid { get; }
+    public bool Equals(Entity other);
+    public override bool Equals(object? obj);
+    public override int GetHashCode();
+    public override string ToString();
+    public static bool operator ==(Entity left, Entity right);
+    public static bool operator !=(Entity left, Entity right);
+}
+```
+
+## No entity
+
+`Entity.None` names no entity. It equals `default(Entity)`, so a field of type `Entity` that a script never sets names no entity. `Entity.None.ToString()` returns `0:0`. `EntityCommands.Spawn` returns `Entity.None` when it creates nothing, and a call that takes a parent reads `Entity.None` as no parent.
+
+`IsValid` is false for `Entity.None` only. It does not tell whether the entity is alive: an entity that a world destroyed keeps `IsValid` true. Ask the world whether the entity is alive: `WorldHandle.IsEntityValid(entity)`.
+
+## A destroyed entity
+
+An entity is the slot that the world keeps it in, and the version of that slot. When a world destroys an entity, it can give the slot to a new entity later, with a higher version. The old `Entity` then names no entity: it is not equal to the new one, and a world call with it finds no entity. So a script can keep an `Entity` after the entity is destroyed with no risk to read the data of another entity.
+
+## Data of your own for each entity
+
+Keep data of your own for each entity in a dictionary with the entity as its key:
+
+```csharp title="A score for each entity that a script tracks"
+using System.Collections.Generic;
+using GameEngine;
+
+public sealed class Scores
+{
+    private readonly Dictionary<Entity, int> m_Scores = new Dictionary<Entity, int>();
+
+    public void Add(Entity player, int points)
+    {
+        m_Scores.TryGetValue(player, out int score);
+        m_Scores[player] = score + points;
+    }
+
+    public void Forget(Entity player) => m_Scores.Remove(player);
+}
+```
+
+Remove the key when the entity is destroyed. A key of a destroyed entity never matches a new entity, so a key that stays only uses memory.
+
+## In a component
+
+An `Entity` field in a component holds 8 bytes, with alignment 4: the bytes of the engine's entity handle. A C# component that holds an entity has the same layout as the engine's component.
+
+A saved scene does not store an `Entity`. The scene file names an entity by its scene id, so an `Entity` is valid only in the session that got it. Do not save an `Entity` in a file of your own: save the entity's scene id, or data that finds the entity again.

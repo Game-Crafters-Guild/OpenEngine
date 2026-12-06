@@ -84,7 +84,7 @@ namespace GameEngine.Scripting
     /// <summary>
     /// Two entities touched.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
     public struct Touch
     {
         /// <summary>
@@ -95,12 +95,12 @@ namespace GameEngine.Scripting
         }
 
         [FieldOffset(0)]
-        public Entity Self = Entity.None;
-        [FieldOffset(4)]
-        public Entity Other = Entity.None;
+        public Entity Self;
         [FieldOffset(8)]
+        public Entity Other;
+        [FieldOffset(16)]
         public bool Entering = true;
-        [FieldOffset(12)]
+        [FieldOffset(20)]
         public float Force;
     }
 
@@ -116,24 +116,25 @@ namespace GameEngine.Scripting
     {
         public const uint AllLayers = 4294967295u;
 
-        private static readonly BindingTable s_Table = BindingTable.Acquire("Probe", 0xB58E708290E36253UL, 17);
+        private static readonly BindingTable s_Table = BindingTable.Acquire("Probe", 0x7045FCF872E65EF0UL, 18);
         private static readonly delegate* unmanaged[Cdecl]<uint*, int> s_CallCount = (delegate* unmanaged[Cdecl]<uint*, int>)s_Table[0];
         private static readonly delegate* unmanaged[Cdecl]<byte*, int, byte*, int, int*, int> s_Echo = (delegate* unmanaged[Cdecl]<byte*, int, byte*, int, int*, int>)s_Table[1];
         private static readonly delegate* unmanaged[Cdecl]<SoundOptions*, int> s_GetLastOptions = (delegate* unmanaged[Cdecl]<SoundOptions*, int>)s_Table[2];
         private static readonly delegate* unmanaged[Cdecl]<Matrix4x4*, int> s_GetPose = (delegate* unmanaged[Cdecl]<Matrix4x4*, int>)s_Table[3];
-        private static readonly delegate* unmanaged[Cdecl]<uint, float*, int> s_GetSpeed = (delegate* unmanaged[Cdecl]<uint, float*, int>)s_Table[4];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, float*, int> s_GetSpeed = (delegate* unmanaged[Cdecl]<ulong, float*, int>)s_Table[4];
         private static readonly delegate* unmanaged[Cdecl]<Vector3*, Hit*, int, int*, int> s_ListHits = (delegate* unmanaged[Cdecl]<Vector3*, Hit*, int, int*, int>)s_Table[5];
         private static readonly delegate* unmanaged[Cdecl]<ulong, SoundOptions*, float, Loudness, uint, byte*, int> s_Play = (delegate* unmanaged[Cdecl]<ulong, SoundOptions*, float, Loudness, uint, byte*, int>)s_Table[6];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, int> s_Push = (delegate* unmanaged[Cdecl]<uint, Vector3*, int>)s_Table[7];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_Push = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[7];
         private static readonly delegate* unmanaged[Cdecl]<byte, sbyte, double, int> s_SetFlag = (delegate* unmanaged[Cdecl]<byte, sbyte, double, int>)s_Table[8];
-        private static readonly delegate* unmanaged[Cdecl]<uint, float, int> s_SetSpeed = (delegate* unmanaged[Cdecl]<uint, float, int>)s_Table[9];
-        private static readonly delegate* unmanaged[Cdecl]<uint, uint*, int> s_SwapLayers = (delegate* unmanaged[Cdecl]<uint, uint*, int>)s_Table[10];
-        private static readonly delegate* unmanaged[Cdecl]<ColorLinear*, ColorLinear*, int> s_SwapTint = (delegate* unmanaged[Cdecl]<ColorLinear*, ColorLinear*, int>)s_Table[11];
-        private static readonly delegate* unmanaged[Cdecl]<int> s_Throw = (delegate* unmanaged[Cdecl]<int>)s_Table[12];
-        private static readonly delegate* unmanaged[Cdecl]<Vector3*, Vector3*, Hit*, float, byte*, int> s_TryCast = (delegate* unmanaged[Cdecl]<Vector3*, Vector3*, Hit*, float, byte*, int>)s_Table[13];
-        private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, uint*, byte*, int> s_TryNearest = (delegate* unmanaged[Cdecl]<WorldPosition*, uint*, byte*, int>)s_Table[14];
-        private static readonly delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int> s_SubscribeTouched = (delegate* unmanaged[Cdecl]<uint, ScriptCallbackData*, ulong*, int>)s_Table[15];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTouched = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[16];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, float, int> s_SetSpeed = (delegate* unmanaged[Cdecl]<ulong, float, int>)s_Table[9];
+        private static readonly delegate* unmanaged[Cdecl]<AssetGuid*, AssetGuid*, int> s_SwapAsset = (delegate* unmanaged[Cdecl]<AssetGuid*, AssetGuid*, int>)s_Table[10];
+        private static readonly delegate* unmanaged[Cdecl]<uint, uint*, int> s_SwapLayers = (delegate* unmanaged[Cdecl]<uint, uint*, int>)s_Table[11];
+        private static readonly delegate* unmanaged[Cdecl]<ColorLinear*, ColorLinear*, int> s_SwapTint = (delegate* unmanaged[Cdecl]<ColorLinear*, ColorLinear*, int>)s_Table[12];
+        private static readonly delegate* unmanaged[Cdecl]<int> s_Throw = (delegate* unmanaged[Cdecl]<int>)s_Table[13];
+        private static readonly delegate* unmanaged[Cdecl]<Vector3*, Vector3*, Hit*, float, byte*, int> s_TryCast = (delegate* unmanaged[Cdecl]<Vector3*, Vector3*, Hit*, float, byte*, int>)s_Table[14];
+        private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, ulong*, byte*, int> s_TryNearest = (delegate* unmanaged[Cdecl]<WorldPosition*, ulong*, byte*, int>)s_Table[15];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeTouched = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[16];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTouched = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[17];
 
         /// <summary>
         /// Counts the calls that reached the probe; on any thread.
@@ -247,6 +248,19 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
+        /// Makes `asset` the probe's asset, and answers the asset it had.
+        /// </summary>
+        /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
+        public static AssetGuid SwapAsset(AssetGuid asset)
+        {
+            AssetGuid result = default;
+            int code = s_SwapAsset(&asset, &result);
+            if (code != 0 && code != BindingErrors.NotInitialized)
+                BindingErrors.Throw(code, "Probe.SwapAsset");
+            return result;
+        }
+
+        /// <summary>
         /// Makes `layers` the probe's layers, and answers the layers it had.
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
@@ -304,12 +318,12 @@ namespace GameEngine.Scripting
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static bool TryNearest(WorldPosition point, out Entity outEntity)
         {
-            uint outEntityValue = 0xFFFFFFFFu;
+            ulong outEntityValue = default;
             byte result = default;
             int code = s_TryNearest(&point, &outEntityValue, &result);
             if (code != 0 && code != BindingErrors.NotInitialized)
                 BindingErrors.Throw(code, "Probe.TryNearest");
-            outEntity = new Entity(outEntityValue);
+            outEntity = Entity.FromBits(outEntityValue);
             return result != 0;
         }
 
@@ -317,10 +331,10 @@ namespace GameEngine.Scripting
         {
             if (handler == null)
                 return;
-            nint token = ScriptSubscriptionRegistry.Add("Probe.Touched", scope.Id, handler);
+            nint token = ScriptSubscriptionRegistry.Add("Probe.Touched", scope, handler);
             ScriptCallbackData callback = new ScriptCallbackData((void*)(delegate* unmanaged[Cdecl]<Touch*, void*, void>)&OnTouched, token);
             ulong subscription = 0;
-            int code = s_SubscribeTouched(scope.Id, &callback, &subscription);
+            int code = s_SubscribeTouched(scope.Bits, &callback, &subscription);
             if (code != 0)
             {
                 ScriptSubscriptionRegistry.Discard(token);
@@ -333,7 +347,7 @@ namespace GameEngine.Scripting
 
         private static void UnsubscribeTouched(Entity scope, TouchHandler? handler)
         {
-            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Probe.Touched", scope.Id, handler, out nint token, out ulong subscription))
+            if (handler == null || !ScriptSubscriptionRegistry.TryFind("Probe.Touched", scope, handler, out nint token, out ulong subscription))
                 return;
             int code = s_UnsubscribeTouched(subscription);
             if (code == BindingErrors.NotInitialized)
@@ -381,7 +395,7 @@ namespace GameEngine.Scripting
             public float GetSpeed()
             {
                 float result = default;
-                int code = s_GetSpeed(m_Entity.Id, &result);
+                int code = s_GetSpeed(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Probe.GetSpeed");
                 return result;
@@ -393,7 +407,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void Push(Vector3 force)
             {
-                int code = s_Push(m_Entity.Id, &force);
+                int code = s_Push(m_Entity.Bits, &force);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Probe.Push");
             }
@@ -404,7 +418,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void SetSpeed(float speed)
             {
-                int code = s_SetSpeed(m_Entity.Id, speed);
+                int code = s_SetSpeed(m_Entity.Bits, speed);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Probe.SetSpeed");
             }
@@ -420,15 +434,18 @@ namespace GameEngine.Scripting
             }
         }
     }
-}
 
-namespace GameEngine
-{
-    public readonly partial struct Entity
+    /// <summary>
+    /// The Probe script API of an entity: `entity.Probe`.
+    /// </summary>
+    public static class ProbeEntityExtensions
     {
-        /// <summary>
-        /// The Probe script API of this entity.
-        /// </summary>
-        public global::GameEngine.Scripting.Probe.View Probe => new global::GameEngine.Scripting.Probe.View(this);
+        extension(Entity entity)
+        {
+            /// <summary>
+            /// The Probe script API of this entity.
+            /// </summary>
+            public global::GameEngine.Scripting.Probe.View Probe => new global::GameEngine.Scripting.Probe.View(entity);
+        }
     }
 }

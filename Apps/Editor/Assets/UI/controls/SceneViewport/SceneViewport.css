@@ -97,4 +97,46 @@
     min-height: 0;
     pointer-events: none;
     z-index: 50;
+    --scene-view-ruler-thickness: 18px;
+    --scene-view-ruler-corner-color: rgba(15, 15, 15, 0.95);
+}
+
+/* The boxes of the top and the left ruler band: SceneViewRulerOverlay draws each band where its box lies, and the
+   view overlays keep clear of them. The top band sits 1 px above the pane, so its baseline lines up with the panel
+   edge. */
+.scene-view-ruler-band {
+    position: absolute;
+    left: 0;
+    pointer-events: none;
+}
+
+.scene-view-ruler-band-top {
+    top: -1px;
+    right: 0;
+    height: var(--scene-view-ruler-thickness);
+}
+
+.scene-view-ruler-band-left {
+    top: 0;
+    bottom: 0;
+    width: var(--scene-view-ruler-thickness);
+}
+
+/* The magnification readout in the corner where the bands meet. It is as high as the top band and at least as wide
+   as the left band, and its width grows with its text, so the text fits at every content scale. The top ruler starts
+   at its right edge. */
+.scene-view-ruler-readout {
+    position: absolute;
+    top: -1px;
+    left: 0;
+    min-width: var(--scene-view-ruler-thickness);
+    padding: 0 4px;
+    line-height: var(--scene-view-ruler-thickness);
+    color: var(--ui_color_text_secondary);
+    background-color: var(--scene-view-ruler-corner-color);
+    font-family: var(--ui_font_family);
+    font-size: var(--ui_font_size_small);
+    text-align: center;
+    white-space: nowrap;
+    pointer-events: none;
 }

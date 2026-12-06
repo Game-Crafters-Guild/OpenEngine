@@ -38,4 +38,18 @@ void RegisterEditorAssetTypes(AssetTypeRegistry& typeRegistry)
     }
 }
 
+AssetSourceDesc MakeEditorAssetSource(const std::filesystem::path& root)
+{
+    // Derived identity with no store: the build recreates the mount, so the registry keeps no state
+    // for it between sessions. Leaving AuthoritativeDbFile and CacheRoot empty selects this mode.
+    AssetSourceDesc source{};
+    source.Alias = std::string(kAssetSourceAliasEditor);
+    source.Root = root;
+    // The mount has no metadata store, so a bind cannot save inferred settings.
+    source.InfersTextureImportSettings = false;
+    // Icons/ holds the editor's icons and option pictures, UI/ its panel layouts and style sheets.
+    source.InterfaceFolders = {"Icons", "UI"};
+    return source;
+}
+
 } // namespace GameEngine

@@ -1,7 +1,9 @@
 #include "TerrainECS/Planet/PlanetPageRequester.h"
 
 #include "PageStreaming/GeneratedHeightPageProvider.h"
+#include "Mathematics/Transcendental.h"
 #include "Mathematics/Vector2.h"
+#include "Mathematics/Vector3F64.h"
 #include "PageWedge.h"
 #include "Types/Types.h"
 
@@ -17,56 +19,30 @@ namespace GameEngine::TerrainECS
 namespace
 {
 
-// A direction or a position relative to the planet's center, in float64 (Mathematics has no
-// float64 vector).
-struct Planet64
-{
-    float64 X = 0.0;
-    float64 Y = 0.0;
-    float64 Z = 0.0;
-};
-
-float64 Dot(const Planet64& a, const Planet64& b)
-{
-    return a.X * b.X + a.Y * b.Y + a.Z * b.Z;
-}
-
-Planet64 Cross(const Planet64& a, const Planet64& b)
-{
-    return Planet64{a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X};
-}
-
-float64 Length(const Planet64& a)
-{
-    return std::sqrt(Dot(a, a));
-}
-
-Planet64 Scaled(const Planet64& a, float64 scale)
-{
-    return Planet64{a.X * scale, a.Y * scale, a.Z * scale};
-}
+// Directions, and offsets from the planet's center.
+using Mathematics::Vector3F64;
 
 // The angle between two directions, accurate at every size.
-float64 AngleBetween(const Planet64& a, const Planet64& b)
+float64 AngleBetween(const Vector3F64& a, const Vector3F64& b)
 {
-    return std::atan2(Length(Cross(a, b)), Dot(a, b));
+    return Math::Atan2(Vector3F64::Cross(a, b).Length(), Vector3F64::Dot(a, b));
 }
 
 // The unit direction of level-0 sample (x, z) of `face`: the direction the page's samples use.
-Planet64 SampleDirection(uint8 face, uint32 x, uint32 z, uint32 samples)
+Vector3F64 SampleDirection(uint8 face, uint32 x, uint32 z, uint32 samples)
 {
-    const Mathematics::Vector3 direction = PageStreaming::EqualAngleSampleDirection(face, x, z, samples);
-    const Planet64 wide{direction.x, direction.y, direction.z};
-    return Scaled(wide, 1.0 / Length(wide));
+    const Vector3F64 wide(PageStreaming::EqualAngleSampleDirection(face, x, z, samples));
+    return wide * (1.0 / wide.Length());
 }
 
 // The angle from unit direction `u` to the shorter great-circle arc from `a` to `b`, whose plane
 // has the unit normal `normal` along a x b.
-float64 AngleToArc(const Planet64& u, const Planet64& a, const Planet64& b, const Planet64& normal)
+float64 AngleToArc(const Vector3F64& u, const Vector3F64& a, const Vector3F64& b, const Vector3F64& normal)
 {
-    const float64 offPlane = Dot(u, normal);
-    const Planet64 inPlane{u.X - offPlane * normal.X, u.Y - offPlane * normal.Y, u.Z - offPlane * normal.Z};
-    if (Length(inPlane) > 0.0 && Dot(Cross(a, inPlane), normal) >= 0.0 && Dot(Cross(inPlane, b), normal) >= 0.0)
+    const float64 offPlane = Vector3F64::Dot(u, normal);
+    const Vector3F64 inPlane = u - normal * offPlane;
+    if (inPlane.Length() > 0.0 && Vector3F64::Dot(Vector3F64::Cross(a, inPlane), normal) >= 0.0 &&
+        Vector3F64::Dot(Vector3F64::Cross(inPlane, b), normal) >= 0.0)
         return std::asin(std::min(std::abs(offPlane), 1.0));
     return std::min(AngleBetween(u, a), AngleBetween(u, b));
 }
@@ -75,8 +51,8 @@ float64 AngleToArc(const Planet64& u, const Planet64& a, const Planet64& b, cons
 // less than a hemisphere), each side's unit normal, its height shell and its texel.
 struct PageShape
 {
-    std::array<Planet64, 4> Corners;
-    std::array<Planet64, 4> SideNormals; ///< along Corners[side] x Corners[side + 1]
+    std::array<Vector3F64, 4> Corners;
+    std::array<Vector3F64, 4> SideNormals; ///< along Corners[side] x Corners[side + 1]
     float64 Winding = 1.0;               ///< +1 when the region lies along the side normals, else -1
     float64 Low = 0.0;                   ///< R + the page's lowest height
     float64 High = 0.0;                  ///< R + the page's highest height
@@ -87,11 +63,11 @@ struct PageShape
 };
 
 // The angle from unit direction `u` to the page's region: 0 inside.
-float64 AngleToRegion(const Planet64& u, const PageShape& shape)
+float64 AngleToRegion(const Vector3F64& u, const PageShape& shape)
 {
     bool inside = true;
     for (uint32 side = 0; side < 4u && inside; ++side)
-        inside = shape.Winding * Dot(shape.SideNormals[side], u) >= 0.0;
+        inside = shape.Winding * Vector3F64::Dot(shape.SideNormals[side], u) >= 0.0;
     if (inside)
         return 0.0;
     float64 nearest = std::numeric_limits<float64>::max();
@@ -113,17 +89,17 @@ PageShape BuildPageShape(const PageStreaming::PageAddress& address, const Planet
     const uint32 x0 = std::min(address.X * span, x1 - 1u);
     const uint32 z0 = std::min(address.Z * span, z1 - 1u);
     PageShape shape;
-    std::array<Planet64, 4>& corners = shape.Corners;
+    std::array<Vector3F64, 4>& corners = shape.Corners;
     corners = {SampleDirection(address.Face, x0, z0, samples), SampleDirection(address.Face, x1, z0, samples),
                SampleDirection(address.Face, x1, z1, samples), SampleDirection(address.Face, x0, z1, samples)};
     for (uint32 side = 0; side < 4u; ++side)
     {
-        const Planet64 across = Cross(corners[side], corners[(side + 1u) % 4u]);
-        shape.SideNormals[side] = Scaled(across, 1.0 / Length(across));
+        const Vector3F64 across = Vector3F64::Cross(corners[side], corners[(side + 1u) % 4u]);
+        shape.SideNormals[side] = across * (1.0 / across.Length());
     }
     // The winding is read against the region's own center, so the antipode is never inside.
-    const Planet64 center{corners[0].X + corners[2].X, corners[0].Y + corners[2].Y, corners[0].Z + corners[2].Z};
-    shape.Winding = Dot(shape.SideNormals[0], center) >= 0.0 ? 1.0 : -1.0;
+    const Vector3F64 center = corners[0] + corners[2];
+    shape.Winding = Vector3F64::Dot(shape.SideNormals[0], center) >= 0.0 ? 1.0 : -1.0;
     const PageStreaming::PageHeightRange heights = planet.Heights->PlanetPageHeightRange(address);
     shape.Low = planet.ReferenceRadius + heights.Min;
     shape.High = planet.ReferenceRadius + heights.Max;
@@ -142,20 +118,20 @@ PageShape BuildPageShape(const PageStreaming::PageAddress& address, const Planet
 // True when the page's region meets the wedge of a camera over unit direction `up`, `angleToRegion`
 // from the region, with `right` and `ahead` its ground frame (planets design 3.5). The gnomonic map
 // from the foot keeps the great-circle sides straight, so the planar corner test holds on the map.
-bool RegionMeetsWedge(const PageShape& shape, const Planet64& up, float64 angleToRegion, const Planet64& right,
-                      const Planet64& ahead, float32 cosReach)
+bool RegionMeetsWedge(const PageShape& shape, const Vector3F64& up, float64 angleToRegion, const Vector3F64& right,
+                      const Vector3F64& ahead, float32 cosReach)
 {
     if (angleToRegion <= static_cast<float64>(kPageWedgeFootPages) * shape.WidthAngle)
         return true;
     std::array<Mathematics::Vector2, 4> corners;
     for (uint32 corner = 0; corner < 4u; ++corner)
     {
-        const float64 height = Dot(shape.Corners[corner], up);
+        const float64 height = Vector3F64::Dot(shape.Corners[corner], up);
         if (height <= 0.0)
             return true; // a corner past the foot's hemisphere: the map does not hold the region
-        const Planet64 mapped = Scaled(shape.Corners[corner], 1.0 / height);
-        corners[corner] = Mathematics::Vector2(static_cast<float32>(Dot(mapped, right)),
-                                               static_cast<float32>(Dot(mapped, ahead)));
+        const Vector3F64 mapped = shape.Corners[corner] * (1.0 / height);
+        corners[corner] = Mathematics::Vector2(static_cast<float32>(Vector3F64::Dot(mapped, right)),
+                                               static_cast<float32>(Vector3F64::Dot(mapped, ahead)));
     }
     return FootprintMeetsWedge(corners, Mathematics::Vector2(0.0f, 1.0f), cosReach);
 }
@@ -210,13 +186,13 @@ uint64 LargestPlanetRadius(uint32 samples, float32 level0Texel)
 
 struct PlanetPageRequester::Camera
 {
-    Planet64 Position;
+    Vector3F64 Position;
     float64 Length = 0.0;
     float64 FloorAngle = 0.0; ///< acos(f / |c|)
     bool UnderFloor = false;  ///< |c| <= f: the camera reaches every page
     // The wedge in the plane tangent at the foot: Ahead is the forward in it, Right is across it.
-    Planet64 Right;
-    Planet64 Ahead;
+    Vector3F64 Right;
+    Vector3F64 Ahead;
     float32 CosReach = -1.0f;
     bool EveryBearing = true;
 };
@@ -259,8 +235,8 @@ void PlanetPageRequester::Configure(const PlanetPageRequestTerrain& planet, Page
 PlanetPageRequester::Camera PlanetPageRequester::PrepareCamera(const PageRequestCamera& view) const
 {
     Camera camera;
-    camera.Position = Planet64{view.Position.x, view.Position.y, view.Position.z};
-    camera.Length = Length(camera.Position);
+    camera.Position = Vector3F64(view.Position.X, view.Position.Y, view.Position.Z);
+    camera.Length = camera.Position.Length();
     camera.UnderFloor = camera.Length <= m_FloorRadius;
     if (!camera.UnderFloor)
         camera.FloorAngle = std::acos(m_FloorRadius / camera.Length);
@@ -268,16 +244,16 @@ PlanetPageRequester::Camera PlanetPageRequester::PrepareCamera(const PageRequest
     const float32 reach = view.HorizontalHalfFov + kPageWedgeMarginRadians;
     if (!view.HasDirection || !(camera.Length > 0.0) || reach >= std::numbers::pi_v<float32>)
         return camera;
-    const Planet64 up = Scaled(camera.Position, 1.0 / camera.Length);
-    const Planet64 forward{view.Forward.x, view.Forward.y, view.Forward.z};
-    const float64 along = Dot(forward, up);
-    const Planet64 ground{forward.X - along * up.X, forward.Y - along * up.Y, forward.Z - along * up.Z};
-    const float64 groundLength = Length(ground);
+    const Vector3F64 up = camera.Position * (1.0 / camera.Length);
+    const Vector3F64 forward(view.Forward);
+    const float64 along = Vector3F64::Dot(forward, up);
+    const Vector3F64 ground = forward - up * along;
+    const float64 groundLength = ground.Length();
     if (groundLength < static_cast<float64>(kPageWedgeMinForward))
         return camera;
-    camera.Ahead = Scaled(ground, 1.0 / groundLength);
-    camera.Right = Cross(up, camera.Ahead);
-    camera.CosReach = std::cos(reach);
+    camera.Ahead = ground * (1.0 / groundLength);
+    camera.Right = Vector3F64::Cross(up, camera.Ahead);
+    camera.CosReach = Math::Cos(reach);
     camera.EveryBearing = false;
     return camera;
 }
@@ -297,7 +273,7 @@ bool PlanetPageRequester::NearestReach(const PageStreaming::PageAddress& address
     float64 nearest = std::numeric_limits<float64>::max();
     for (const Camera& camera : m_Cameras)
     {
-        const Planet64 up = camera.Length > 0.0 ? Scaled(camera.Position, 1.0 / camera.Length) : shape.Corners[0];
+        const Vector3F64 up = camera.Length > 0.0 ? camera.Position * (1.0 / camera.Length) : shape.Corners[0];
         const float64 angle = AngleToRegion(up, shape);
         if (!camera.UnderFloor && angle > camera.FloorAngle + shape.PointReach)
             continue;

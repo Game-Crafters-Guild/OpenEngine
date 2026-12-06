@@ -22,6 +22,7 @@
 #include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
 #include "Assets/ParserRegistry.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
@@ -32,9 +33,15 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
+#include <span>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -53,6 +60,12 @@ void WriteTextFile(const fs::path& p, const std::string& contents)
 
 // A parser failure keeps this test about completion bookkeeping: no loaded-map
 // registration can obscure which in-flight generation the completion releases.
+// A decode on the thread that holds a gate cannot be released by that thread: it fails after this deadline.
+constexpr auto kHeldDecodeTimeout = std::chrono::seconds(20);
+constexpr const char* kHeldDecodeNotReleased =
+    "A held decode was not released in 20 s: it ran on the thread that holds it, not on a worker of the manager's "
+    "job system";
+
 class HeldRemapParser : public AssetParser
 {
 public:
@@ -66,13 +79,251 @@ public:
         if (index >= Entered.size())
             return {false, "Unexpected extra decode"};
         Entered[index].set_value();
-        Gates[index].wait();
+        if (Gates[index].wait_for(kHeldDecodeTimeout) != std::future_status::ready)
+            ADD_FAILURE() << kHeldDecodeNotReleased;
         return {false, "Intentional held decode failure"};
     }
     std::array<std::promise<void>, 2> Entered;
     std::array<std::shared_future<void>, 2> Gates;
     std::atomic<unsigned> Next{0};
 };
+
+class HeldAsset final : public Asset
+{
+public:
+    HeldAsset(const GUID& guid, const fs::path& path) : Asset(guid, AssetType::Unknown, path) {}
+    bool Load() override
+    {
+        SetState(AssetState::Loaded);
+        return true;
+    }
+    bool LoadFromData(std::span<const uint8>) override { return Load(); }
+    void Unload() override { SetState(AssetState::Unloaded); }
+};
+
+// Holds one decode until the gate opens, then returns an asset, so remaps can
+// finish while the load waits before its store.
+class HeldAssetParser : public AssetParser
+{
+public:
+    AssetType GetAssetType() const override { return AssetType::Unknown; }
+    std::vector<std::string> GetSupportedExtensions() const override { return {".held"}; }
+    int GetPriority() const override { return 1000; }
+    std::string GetName() const override { return "HeldAssetParser"; }
+    AssetParseResult Parse(const AssetMetadata& metadata, AssetManager&) override
+    {
+        Entered.set_value();
+        if (Gate.wait_for(kHeldDecodeTimeout) != std::future_status::ready)
+            ADD_FAILURE() << kHeldDecodeNotReleased;
+        return AssetParseResult(std::make_shared<HeldAsset>(metadata.Guid, metadata.Path));
+    }
+    std::promise<void> Entered;
+    std::shared_future<void> Gate;
+};
+
+// One file in a folder that three derived-identity sources share. The project
+// source has the highest priority, so a register under another source remaps the path.
+struct ThreeSourcesOverOneFolder
+{
+    ThreeSourcesOverOneFolder(const char* folderName, const char* fileName)
+        : Temporary(TestUtils::MakeUniqueTempDirectory(folderName)), File(Temporary.Path() / "shared" / fileName)
+    {
+    }
+
+    // Writes the file, starts the manager and registers the three sources.
+    void Start()
+    {
+        WriteTextFile(File, "remapped");
+        ASSERT_TRUE(Manager.Initialize(&ReadQueue));
+        for (const char* alias : {"project", "editorish", "thirdish"})
+        {
+            AssetSourceDesc source{};
+            source.Alias = alias;
+            source.Root = File.parent_path();
+            source.DerivedIdentity = true;
+            source.RequiresScan = false; // The test owns every registration.
+            source.Priority = std::string_view(alias) == "project" ? 100 : 50;
+            ASSERT_TRUE(Manager.RegisterSource(source));
+        }
+    }
+
+    TestUtils::ScopedTempDir Temporary;
+    fs::path File;
+    JobSystem::WorkStealingThreadPool Pool{2};
+    FileSystem::FileReadQueue ReadQueue{Pool};
+    AssetManager Manager;
+};
+
+// Loads a file under its project GUID and holds the decode while the path is
+// registered under each of `remapAliases` in turn. The store runs after every
+// remap has finished and must leave one entry, under the newest GUID.
+void ExpectHeldLoadStoredOnceUnderNewestGuid(const std::vector<std::string>& remapAliases)
+{
+    ThreeSourcesOverOneFolder sources("ge_remap_held_store", "remapped.held");
+    ASSERT_NO_FATAL_FAILURE(sources.Start());
+    AssetManager& manager = sources.Manager;
+    const fs::path& file = sources.File;
+
+    // A broken promise opens the gate too, so an early assertion exit cannot
+    // strand the held worker at teardown.
+    std::promise<void> release;
+    auto parser = std::make_shared<HeldAssetParser>();
+    parser->Gate = release.get_future().share();
+    auto entered = parser->Entered.get_future();
+    ASSERT_TRUE(manager.GetParserRegistry().RegisterParser(parser, parser->GetPriority()));
+
+    AssetRegistry& registry = manager.GetRegistry();
+    ASSERT_TRUE(registry.RegisterAsset(file, "project"));
+    GUID newestGuid = registry.GetAssetGUID(file);
+    ASSERT_FALSE(newestGuid.IsNull());
+    auto load = manager.LoadAssetAsync(newestGuid, AssetLoadPriority::High);
+    ASSERT_EQ(entered.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+    for (const std::string& alias : remapAliases)
+    {
+        ASSERT_TRUE(registry.RegisterAsset(file, alias));
+        const GUID remapped = registry.GetAssetGUID(file);
+        ASSERT_NE(remapped, newestGuid) << "registering under '" << alias << "' must remap the path";
+        newestGuid = remapped;
+    }
+
+    release.set_value();
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const SharedPtr<Asset> loaded = load.get();
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(manager.GetAsset(newestGuid).get(), loaded.get());
+    EXPECT_EQ(manager.RecalculateMemoryStats().LoadedAssetCount, 1u);
+    manager.Shutdown();
+}
+
+// Runs the armed step once, inside the first parser lookup after it is armed.
+// A register that classifies the file is then past its "not registered" check
+// and has not committed yet.
+class ClassifyStepParser : public AssetParser
+{
+public:
+    AssetType GetAssetType() const override { return AssetType::Unknown; }
+    std::vector<std::string> GetSupportedExtensions() const override { return {".parked"}; }
+    int GetPriority() const override { return 1000; }
+    std::string GetName() const override { return "ClassifyStepParser"; }
+    bool CanParse(const fs::path&) const override
+    {
+        if (const std::function<void()> step = std::exchange(Step, {}))
+            step();
+        return true;
+    }
+    AssetParseResult Parse(const AssetMetadata& metadata, AssetManager&) override
+    {
+        return AssetParseResult(std::make_shared<HeldAsset>(metadata.Guid, metadata.Path));
+    }
+    mutable std::function<void()> Step;
+};
+
+struct RemapsDuringRegister
+{
+    GUID ProjectGuid;
+    GUID NewestGuid;
+    SharedPtr<Asset> Loaded;
+};
+
+// Registers the file under the project source, loads it, then registers it
+// under each of `remapAliases`, which remaps the path each time.
+void RegisterLoadAndRemap(AssetManager& manager, const fs::path& file,
+                          const std::vector<std::string>& remapAliases, RemapsDuringRegister& remaps)
+{
+    AssetRegistry& registry = manager.GetRegistry();
+    ASSERT_TRUE(registry.RegisterAsset(file, "project"));
+    remaps.ProjectGuid = registry.GetAssetGUID(file);
+    auto load = manager.LoadAssetAsync(remaps.ProjectGuid, AssetLoadPriority::High);
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    remaps.Loaded = load.get();
+    ASSERT_TRUE(remaps.Loaded);
+    remaps.NewestGuid = remaps.ProjectGuid;
+    for (const std::string& alias : remapAliases)
+    {
+        ASSERT_TRUE(registry.RegisterAsset(file, alias));
+        remaps.NewestGuid = registry.GetAssetGUID(file);
+    }
+}
+
+// A single-file register resolves the project GUID, and while it classifies,
+// the path is registered, loaded and registered under each of `remapAliases`.
+// Its commit must keep the newest GUID and the loaded asset under it.
+void ExpectRegisterAcrossRemapsKeepsNewestGuid(const std::vector<std::string>& remapAliases)
+{
+    ThreeSourcesOverOneFolder sources("ge_remap_parked_register", "remapped.parked");
+    ASSERT_NO_FATAL_FAILURE(sources.Start());
+    AssetManager& manager = sources.Manager;
+    const fs::path& file = sources.File;
+    auto parser = std::make_shared<ClassifyStepParser>();
+    ASSERT_TRUE(manager.GetParserRegistry().RegisterParser(parser, parser->GetPriority()));
+
+    AssetRegistry& registry = manager.GetRegistry();
+    RemapsDuringRegister remaps;
+    parser->Step = [&manager, &file, &remapAliases, &remaps] {
+        RegisterLoadAndRemap(manager, file, remapAliases, remaps);
+    };
+    ASSERT_TRUE(registry.RegisterAsset(file));
+    ASSERT_FALSE(parser->Step) << "the register must classify the file";
+    ASSERT_TRUE(remaps.Loaded);
+    ASSERT_NE(remaps.NewestGuid, remaps.ProjectGuid);
+
+    EXPECT_EQ(registry.GetAssetGUID(file), remaps.NewestGuid);
+    AssetMetadata newest;
+    EXPECT_TRUE(registry.TryGetAssetMetadata(remaps.NewestGuid, newest));
+    EXPECT_EQ(manager.GetAsset(registry.GetAssetGUID(file)).get(), remaps.Loaded.get());
+    manager.Shutdown();
+}
+
+// A source's startup scan resolves GUIDs before it commits them. The file is loaded
+// under its project GUID with the decode held, the path is registered under each of
+// `remapAliases`, then the scan commits the record with the project GUID twice. The
+// path must keep the newest GUID, every older GUID must resolve to it, and the held
+// load must store under it.
+void ExpectStaleScanCommitKeepsNewestGuid(const std::vector<std::string>& remapAliases)
+{
+    ThreeSourcesOverOneFolder sources("ge_remap_stale_scan", "remapped.held");
+    ASSERT_NO_FATAL_FAILURE(sources.Start());
+    AssetManager& manager = sources.Manager;
+    const fs::path& file = sources.File;
+
+    std::promise<void> release;
+    auto parser = std::make_shared<HeldAssetParser>();
+    parser->Gate = release.get_future().share();
+    auto entered = parser->Entered.get_future();
+    ASSERT_TRUE(manager.GetParserRegistry().RegisterParser(parser, parser->GetPriority()));
+
+    AssetRegistry& registry = manager.GetRegistry();
+    ASSERT_TRUE(registry.RegisterAsset(file, "project"));
+    AssetMetadata scanned;
+    ASSERT_TRUE(registry.TryGetAssetMetadata(file, scanned));
+    auto load = manager.LoadAssetAsync(scanned.Guid, AssetLoadPriority::High);
+    ASSERT_EQ(entered.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+    std::vector<GUID> guids{scanned.Guid};
+    for (const std::string& alias : remapAliases)
+    {
+        ASSERT_TRUE(registry.RegisterAsset(file, alias));
+        guids.push_back(registry.GetAssetGUID(file));
+        ASSERT_NE(guids.back(), guids[guids.size() - 2]) << "registering under '" << alias << "' must remap the path";
+    }
+    const GUID newestGuid = guids.back();
+    for (int scan = 0; scan < 2; ++scan)
+    {
+        ASSERT_TRUE(registry.RegisterAssetMetadata(scanned));
+        EXPECT_EQ(registry.GetAssetGUID(file), newestGuid) << "scan commit " << scan;
+    }
+    for (size_t step = 0; step + 1 < guids.size(); ++step)
+        EXPECT_EQ(registry.ResolveSessionAlias(guids[step]), newestGuid) << "GUID " << step << " keeps its remap";
+
+    release.set_value();
+    ASSERT_EQ(load.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const SharedPtr<Asset> loaded = load.get();
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ(manager.GetAsset(newestGuid).get(), loaded.get());
+    EXPECT_EQ(manager.RecalculateMemoryStats().LoadedAssetCount, 1u);
+    manager.Shutdown();
+}
 
 } // namespace
 
@@ -145,14 +396,52 @@ TEST(OverlappingSourceRemap, LegacyOverlapStillRegisters)
     fs::remove_all(tmp, ec);
 }
 
+// The remap erases the project GUID's record and inserts the derived one, so the asset count does not change. The
+// meta-value change count must still move: the path's settings now read through another GUID.
+TEST(OverlappingSourceRemap, ARemapMovesTheMetaValueChangeCount)
+{
+    TestUtils::ScopedTempDir temporary(TestUtils::MakeUniqueTempDirectory("ge_remap_change_count"));
+    const fs::path root = temporary.Path() / "shared";
+    const fs::path file = root / "model.xml";
+    WriteTextFile(file, "<UI><Panel/></UI>");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    AssetRegistry reg;
+    ASSERT_TRUE(reg.Initialize(&pool));
+    AssetSourceDesc project{};
+    project.Alias = "project";
+    project.Root = root;
+    project.DerivedIdentity = true;
+    project.RequiresScan = false;
+    project.Priority = 100;
+    ASSERT_TRUE(reg.RegisterSource(project));
+    AssetSourceDesc editor = project;
+    editor.Alias = "editorish";
+    editor.Priority = 50;
+    ASSERT_TRUE(reg.RegisterSource(editor));
+
+    ASSERT_TRUE(reg.RegisterAsset(file));
+    const GUID projectGuid = reg.GetAssetGUID(file);
+    const size_t assets = reg.GetAssetCount();
+    const uint64 before = reg.GetMetaValueChangeCount();
+
+    ASSERT_TRUE(reg.RegisterAsset(file, "editorish"));
+    ASSERT_NE(reg.GetAssetGUID(file), projectGuid) << "the registration must remap for this test to hold";
+    ASSERT_EQ(reg.GetAssetCount(), assets);
+    EXPECT_NE(reg.GetMetaValueChangeCount(), before);
+
+    reg.Shutdown();
+}
+
 TEST(OverlappingSourceRemap, RegisterWhileLoadingRekeysLoadedAndInFlight)
 {
     const fs::path tmp = TestUtils::MakeUniqueTempDirectory("ge_s9_remap_hammer");
     const fs::path root = tmp / "shared";
 
     JobSystem::WorkStealingThreadPool pool(4);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager manager;
-    ASSERT_TRUE(manager.Initialize(&pool));
+    ASSERT_TRUE(manager.Initialize(&readQueue));
 
     AssetSourceDesc project{};
     project.Alias = "project";
@@ -228,8 +517,9 @@ TEST(OverlappingSourceRemap, ReclaimedGuidDoesNotStrandTheRemappedLoadGeneration
     WriteTextFile(originalPath, "first generation");
 
     JobSystem::WorkStealingThreadPool pool(4);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager manager;
-    ASSERT_TRUE(manager.Initialize(&pool));
+    ASSERT_TRUE(manager.Initialize(&readQueue));
     AssetSourceDesc project{};
     project.Alias = "project";
     project.Root = root;
@@ -294,6 +584,26 @@ TEST(OverlappingSourceRemap, ReclaimedGuidDoesNotStrandTheRemappedLoadGeneration
     manager.Shutdown();
 }
 
+TEST(OverlappingSourceRemap, LoadStoredAfterARemapChainLandsUnderTheNewestGuid)
+{
+    ExpectHeldLoadStoredOnceUnderNewestGuid({"editorish", "thirdish"});
+}
+
+TEST(OverlappingSourceRemap, LoadStoredAfterARemapAndItsReclaimLandsUnderTheReclaimedGuid)
+{
+    ExpectHeldLoadStoredOnceUnderNewestGuid({"editorish", "project"});
+}
+
+TEST(OverlappingSourceRemap, ScanCommitWithThePreRemapGuidKeepsTheRemap)
+{
+    ExpectStaleScanCommitKeepsNewestGuid({"editorish"});
+}
+
+TEST(OverlappingSourceRemap, ScanCommitWithAGuidRemappedTwiceKeepsTheNewestGuid)
+{
+    ExpectStaleScanCommitKeepsNewestGuid({"editorish", "thirdish"});
+}
+
 // Create -> Surface Shader, rename the pair to Rock, Create -> Surface Shader
 // again. The rename keeps Rock.material's GUID at its new path; the watcher's
 // aliased re-registration migrates it onto Rock.material's own path-derived
@@ -315,8 +625,9 @@ TEST(OverlappingSourceRemap, RecreatingARenamedAwayPathLoadsItsOwnInstance)
     WriteTextFile(oldPath, materialText("NewSurface"));
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     AssetManager manager;
-    ASSERT_TRUE(manager.Initialize(&pool));
+    ASSERT_TRUE(manager.Initialize(&readQueue));
 
     // A store-backed derived mount: the live rename journals its redirect
     // there, and the recreate retires it — the editor's project shape.
@@ -390,4 +701,16 @@ TEST(OverlappingSourceRemap, RecreatingARenamedAwayPathLoadsItsOwnInstance)
 
     manager.Shutdown();
     fs::remove_all(tmp, ec);
+}
+
+// A register that resolved the project GUID before another source remapped the
+// path commits after the remap. The path keeps the remapped GUID.
+TEST(OverlappingSourceRemap, RegisterThatResolvedBeforeARemapKeepsTheRemap)
+{
+    ExpectRegisterAcrossRemapsKeepsNewestGuid({"editorish"});
+}
+
+TEST(OverlappingSourceRemap, RegisterThatResolvedBeforeARemapChainKeepsTheNewestGuid)
+{
+    ExpectRegisterAcrossRemapsKeepsNewestGuid({"editorish", "thirdish"});
 }

@@ -14,14 +14,115 @@
 #include <dispatch/dispatch.h>
 #include <filesystem>
 #include <system_error>
-#include <thread>
 #include <vector>
+
+#include "VideoWriterReadyWaitCounts.h"
+
+static int s_ReadyObserverContext = 0;
+static NSString* const kGEVideoWriterReadyKeyPath = @"readyForMoreMediaData";
+
+// Signals its semaphore once for each change of an observed input's
+// readyForMoreMediaData. The SDK sends a change on an unspecified thread, so the
+// observer only signals; the waiter reads the flag itself.
+@interface GEVideoWriterReadyObserver : NSObject
+- (dispatch_semaphore_t)changeSignal;
+@end
+
+@implementation GEVideoWriterReadyObserver
+{
+    dispatch_semaphore_t _changeSignal;
+}
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self)
+        _changeSignal = dispatch_semaphore_create(0);
+    return self;
+}
+
+- (void)dealloc
+{
+#if !__has_feature(objc_arc)
+    dispatch_release(_changeSignal);
+    [super dealloc];
+#endif
+}
+
+- (dispatch_semaphore_t)changeSignal
+{
+    return _changeSignal;
+}
+
+- (void)observeValueForKeyPath:(NSString*)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id>*)change
+                       context:(void*)context
+{
+    if (context != &s_ReadyObserverContext)
+    {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    dispatch_semaphore_signal(_changeSignal);
+}
+@end
 
 namespace GameEngine::Video
 {
 
 namespace
 {
+constexpr auto kMaxReadyWait = std::chrono::milliseconds(5000);
+// A change the observation misses costs at most one slice, never the whole
+// bound; a slice that ends unsignaled with the input ready is counted, so a
+// test shows whether the observation can be trusted.
+constexpr auto kReadyRecheck = std::chrono::milliseconds(100);
+
+#if GE_DEBUG_INSTRUMENTATION
+// SetVideoWriterReadyWaitCountsForTest's counts for this thread; null outside a counting test.
+thread_local VideoWriterReadyWaitCounts* t_ReadyWaitCounts = nullptr;
+#endif
+
+// Blocks the calling thread until the input accepts more media data, or for
+// kMaxReadyWait. Returns false at the bound.
+bool WaitUntilReadyForMoreMediaData(AVAssetWriterInput* input, dispatch_semaphore_t changeSignal)
+{
+    if (input.readyForMoreMediaData)
+        return true;
+#if GE_DEBUG_INSTRUMENTATION
+    VideoWriterReadyWaitCounts* const counts = t_ReadyWaitCounts;
+    if (counts)
+        ++counts->Waits;
+#endif
+    const auto deadline = std::chrono::steady_clock::now() + kMaxReadyWait;
+    for (;;)
+    {
+        // Signals of earlier changes are dropped before the flag is read. A change
+        // after the read leaves a signal, so the wait below cannot miss it.
+        while (dispatch_semaphore_wait(changeSignal, DISPATCH_TIME_NOW) == 0)
+        {
+        }
+        if (input.readyForMoreMediaData)
+            return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return false;
+        const auto slice = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::min<std::chrono::steady_clock::duration>(deadline - now, kReadyRecheck));
+        [[maybe_unused]] const bool signaled =
+            dispatch_semaphore_wait(changeSignal, dispatch_time(DISPATCH_TIME_NOW, slice.count())) == 0;
+#if GE_DEBUG_INSTRUMENTATION
+        if (counts)
+        {
+            ++counts->Wakeups;
+            if (!signaled && input.readyForMoreMediaData)
+                ++counts->RecheckHits;
+        }
+#endif
+    }
+}
+
 NSString* CodecToAVCodec(VideoCodec codec)
 {
     switch (codec)
@@ -278,6 +379,13 @@ bool HasExplicitTimestamp(double seconds)
 }
 }
 
+#if GE_DEBUG_INSTRUMENTATION
+void SetVideoWriterReadyWaitCountsForTest(VideoWriterReadyWaitCounts* counts)
+{
+    t_ReadyWaitCounts = counts;
+}
+#endif
+
 struct VideoWriter::Impl
 {
     AVAssetWriter* writer = nil;
@@ -294,9 +402,24 @@ struct VideoWriter::Impl
     CMTime requestedEndTime = kCMTimeInvalid;
     bool usingExplicitVideoTimestamps = false;
     bool open = false;
+    GEVideoWriterReadyObserver* readyObserver = nil;
+
+    void StopObservingReady()
+    {
+        if (!readyObserver)
+            return;
+        [input removeObserver:readyObserver forKeyPath:kGEVideoWriterReadyKeyPath context:&s_ReadyObserverContext];
+        if (audioInput)
+            [audioInput removeObserver:readyObserver forKeyPath:kGEVideoWriterReadyKeyPath context:&s_ReadyObserverContext];
+#if !__has_feature(objc_arc)
+        [readyObserver release];
+#endif
+        readyObserver = nil;
+    }
 
     void Reset()
     {
+        StopObservingReady();
         if (audioFormatDescription)
         {
             CFRelease(audioFormatDescription);
@@ -527,6 +650,10 @@ bool VideoWriter::Open(const VideoWriterOptions& options)
     m_Impl->audioInput = audioInput;
     m_Impl->audioFormatDescription = audioFormatDescription;
     m_Impl->adaptor = adaptor;
+    m_Impl->readyObserver = [[GEVideoWriterReadyObserver alloc] init];
+    [input addObserver:m_Impl->readyObserver forKeyPath:kGEVideoWriterReadyKeyPath options:0 context:&s_ReadyObserverContext];
+    if (audioInput)
+        [audioInput addObserver:m_Impl->readyObserver forKeyPath:kGEVideoWriterReadyKeyPath options:0 context:&s_ReadyObserverContext];
     m_Impl->frameIndex = 0;
     m_Impl->audioFrameIndex = 0;
     m_Impl->lastVideoPresentationTime = kCMTimeInvalid;
@@ -548,11 +675,7 @@ bool VideoWriter::WriteFrame(const VideoFrameView& frame)
         return false;
     }
 
-    constexpr uint32_t kMaxWaitMs = 5000;
-    for (uint32_t waitMs = 0; waitMs < kMaxWaitMs && !m_Impl->input.readyForMoreMediaData; ++waitMs)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-
-    if (!m_Impl->input.readyForMoreMediaData)
+    if (!WaitUntilReadyForMoreMediaData(m_Impl->input, [m_Impl->readyObserver changeSignal]))
     {
         m_Impl->lastError = "Video encoder did not become ready for input within 5 seconds";
         return false;
@@ -702,10 +825,7 @@ bool VideoWriter::WriteAudio(const AudioFrameView& audio)
         return false;
     }
 
-    constexpr uint32_t kMaxAudioWaitMs = 5000;
-    for (uint32_t waitMs = 0; waitMs < kMaxAudioWaitMs && !m_Impl->audioInput.readyForMoreMediaData; ++waitMs)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (!m_Impl->audioInput.readyForMoreMediaData)
+    if (!WaitUntilReadyForMoreMediaData(m_Impl->audioInput, [m_Impl->readyObserver changeSignal]))
     {
         m_Impl->lastError = "Audio encoder did not become ready for input within 5 seconds";
         return false;

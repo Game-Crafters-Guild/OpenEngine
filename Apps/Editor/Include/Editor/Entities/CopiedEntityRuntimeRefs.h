@@ -22,6 +22,7 @@
 #include "SplineECS/SplineService.h"
 #include "TerrainECS/Components/TerrainPageCollider.h"
 #include "TerrainECS/Components/TerrainPlanetPageCollider.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -86,7 +87,7 @@ class CopiedEntityRuntimeRefs
     // cloned earlier in the same payload resolves.
     void RecordClone(ECS::EntityHandle source, ECS::EntityHandle copy)
     {
-        m_CloneBySource.emplace(source.id, copy);
+        m_CloneBySource.emplace(source, copy);
     }
 
     // Repair one freshly materialized copy. Use ONE instance across a whole
@@ -119,7 +120,7 @@ class CopiedEntityRuntimeRefs
     // cannot resolve there.
     void RepairPayloadReferences(ECS::World& world)
     {
-        for (const auto& [sourceId, copy] : m_CloneBySource)
+        for (const auto& [source, copy] : m_CloneBySource)
         {
             RepairMarkupRegionMembers(world, copy);
             RepairSplineNetworkOverrides(world, copy);
@@ -301,7 +302,7 @@ class CopiedEntityRuntimeRefs
 
     ECS::EntityHandle CloneOf(ECS::EntityHandle source, ECS::EntityHandle fallback) const
     {
-        const auto it = m_CloneBySource.find(source.id);
+        const auto it = m_CloneBySource.find(source);
         return it != m_CloneBySource.end() ? it->second : fallback;
     }
 
@@ -519,6 +520,6 @@ class CopiedEntityRuntimeRefs
 
     // Source runtime id -> the one runtime the copies of that instance share.
     std::unordered_map<std::uint32_t, std::uint32_t> m_SkeletonRuntimeBySource;
-    std::unordered_map<std::uint32_t, ECS::EntityHandle> m_CloneBySource;
+    FastHashMap<ECS::EntityHandle, ECS::EntityHandle, ECS::EntityHandleHash> m_CloneBySource;
 };
 } // namespace GameEngine::Editor

@@ -5,6 +5,7 @@
 #include "Mathematics/CubeFaces.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3F64.h"
 
 #include <algorithm>
 #include <cassert>
@@ -467,11 +468,12 @@ float64 EqualAngleSampleCoordinate(uint32 index, uint32 samples)
 
 Mathematics::Vector3 EqualAngleSampleDirection(uint8 face, uint32 x, uint32 z, uint32 samples)
 {
-    return GnomonicFaceDirection(face, GnomonicFaceCoordinate(EqualAngleSampleCoordinate(x, samples)),
-                                 GnomonicFaceCoordinate(EqualAngleSampleCoordinate(z, samples)));
+    return static_cast<Mathematics::Vector3>(
+        GnomonicFaceDirection(face, GnomonicFaceCoordinate(EqualAngleSampleCoordinate(x, samples)),
+                              GnomonicFaceCoordinate(EqualAngleSampleCoordinate(z, samples))));
 }
 
-Mathematics::Vector3 GnomonicFaceDirection(uint8 face, float64 alongX, float64 alongZ)
+Mathematics::Vector3F64 GnomonicFaceDirection(uint8 face, float64 alongX, float64 alongZ)
 {
     const Mathematics::CubeFaceAxes& axes = Mathematics::kCubeFaceAxes[face];
     const auto onCube = [&](uint8 axis) -> float64 {
@@ -483,8 +485,7 @@ Mathematics::Vector3 GnomonicFaceDirection(uint8 face, float64 alongX, float64 a
     const float64 cubeY = onCube(1);
     const float64 cubeZ = onCube(2);
     const float64 inverseLength = 1.0 / std::sqrt(cubeX * cubeX + cubeY * cubeY + cubeZ * cubeZ);
-    return Mathematics::Vector3(static_cast<float32>(cubeX * inverseLength), static_cast<float32>(cubeY * inverseLength),
-                                static_cast<float32>(cubeZ * inverseLength));
+    return Mathematics::Vector3F64(cubeX * inverseLength, cubeY * inverseLength, cubeZ * inverseLength);
 }
 
 namespace
@@ -492,23 +493,23 @@ namespace
 
 // The sample coordinate along face axis `axis` (sign `sign`) of `direction`, whose component along the
 // face normal is `nearest`; `halfSpan` is half the samples a side less one.
-float64 FaceSampleCoordinate(const Mathematics::Vector3& direction, uint8 axis, int8 sign, float64 nearest,
+float64 FaceSampleCoordinate(const Mathematics::Vector3F64& direction, uint8 axis, int8 sign, float64 nearest,
                              float64 halfSpan)
 {
-    const float64 gnomonic = std::clamp(sign * static_cast<float64>(direction[axis]) / nearest, -1.0, 1.0);
+    const float64 gnomonic = std::clamp(sign * direction[axis] / nearest, -1.0, 1.0);
     return (EqualAngleFaceCoordinate(gnomonic) + 1.0) * halfSpan;
 }
 
 } // namespace
 
-PageFacePoint EqualAngleFacePointOf(const Mathematics::Vector3& direction, uint32 samples)
+PageFacePoint EqualAngleFacePointOf(const Mathematics::Vector3F64& direction, uint32 samples)
 {
     PageFacePoint point;
     float64 nearest = 0.0;
     for (uint8 face = 0; face < Mathematics::kCubeFaceCount; ++face)
     {
         const Mathematics::CubeFaceAxes& axes = Mathematics::kCubeFaceAxes[face];
-        const float64 normal = axes.NormalSign * static_cast<float64>(direction[axes.NormalAxis]);
+        const float64 normal = axes.NormalSign * direction[axes.NormalAxis];
         if (normal > nearest)
         {
             nearest = normal;

@@ -9,32 +9,122 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/ImportedMaterialCache.h"
+#include "Assets/MaterialAsset.h"
 #include "Assets/ModelAsset.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialPrewarmVariants.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
 #include "Engine/Rendering/ProjectMaterialPrewarmService.h"
+#include "FileSystem/FileReadQueue.h"
+#include "ImportGate.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Jobs/JoinOnScopeExit.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+
+#include <nlohmann/json.hpp>
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 
+namespace GameEngine::Engine::Renderer
+{
+// Test-only seam onto the listing hook of ProjectMaterialPrewarmService.
+struct ProjectMaterialPrewarmServiceTestAccess
+{
+    static void SetListingHook(ProjectMaterialPrewarmService& service, std::function<void()> hook)
+    {
+        service.SetListingHookForTests(std::move(hook));
+    }
+};
+} // namespace GameEngine::Engine::Renderer
+
 namespace
 {
 using Clock = std::chrono::steady_clock;
+
+// Opens the gate and drains the pool on scope exit so an early assertion cannot
+// leave the service waiting on a closed gate or a listing reading a shut-down registry.
+struct ListingGateCleanup
+{
+    std::shared_ptr<Testing::ImportGate> Gate;
+    std::function<void()> DrainPool;
+
+    ~ListingGateCleanup()
+    {
+        Gate->Release();
+        if (DrainPool)
+            DrainPool();
+    }
+};
+
+// Records when a concurrent destructor call begins, finishes and whether the gate had opened.
+class DestructorSignal
+{
+  public:
+    void MarkStarted()
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_Started = true;
+        m_Changed.notify_all();
+    }
+
+    void MarkFinished(bool listingReleased)
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_ListingReleased = listingReleased;
+        m_Finished = true;
+        m_Changed.notify_all();
+    }
+
+    bool WaitUntilStarted(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(m_Mutex);
+        return m_Changed.wait_for(lock, timeout, [this] { return m_Started; });
+    }
+
+    bool WaitUntilFinished(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(m_Mutex);
+        return m_Changed.wait_for(lock, timeout, [this] { return m_Finished; });
+    }
+
+    bool SawListingReleased() const
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        return m_ListingReleased;
+    }
+
+  private:
+    mutable std::mutex m_Mutex;
+    std::condition_variable m_Changed;
+    bool m_Started = false;
+    bool m_Finished = false;
+    bool m_ListingReleased = false;
+};
+
+void DestroyServiceAndRecord(std::unique_ptr<ProjectMaterialPrewarmService>& service,
+                             const Testing::ImportGate& gate, DestructorSignal& signal)
+{
+    signal.MarkStarted();
+    service.reset();
+    signal.MarkFinished(gate.IsReleased());
+}
 
 struct TestProject
 {
@@ -58,22 +148,17 @@ protected:
         }
     }
 
-    // A project whose one model carries a derived-cache record of
-    // `recordedMaterials` materials, plus `unrecordedModels` models without one.
-    void MakeProject(TestProject& project, const char* name, int recordedMaterials, int unrecordedModels = 0)
+    // A project whose one model carries a derived-cache record of `recordedMaterials` materials.
+    void MakeProject(TestProject& project, const char* name, int recordedMaterials)
     {
         project.Root = TestUtils::MakeUniqueTempDirectory(name);
-        std::error_code ec;
-        fs::create_directories(project.Root / "Assets" / "Models", ec);
+        std::error_code error;
+        fs::create_directories(project.Root / "Assets" / "Models", error);
         const fs::path modelPath = project.Root / "Assets" / "Models" / "recorded.glb";
         std::ofstream(modelPath, std::ios::binary) << "model bytes";
-        for (int i = 0; i < unrecordedModels; ++i)
-            std::ofstream(project.Root / "Assets" / "Models" / ("unrecorded" + std::to_string(i) + ".glb"),
-                          std::ios::binary)
-                << "model bytes";
 
         project.Assets = std::make_unique<AssetManager>();
-        ASSERT_TRUE(project.Assets->Initialize(project.Root / "Assets", &m_Pool,
+        ASSERT_TRUE(project.Assets->Initialize(project.Root / "Assets", &m_ReadQueue,
                                                project.Root / "AssetDatabase.assetdb",
                                                project.Root / ".Cache" / "AssetDatabase"));
         project.Assets->WaitForStartupScan();
@@ -83,14 +168,26 @@ protected:
         ASSERT_EQ(model.Type, AssetType::Model);
 
         Vector<ImportedMaterialData> materials(static_cast<size_t>(recordedMaterials));
-        for (int i = 0; i < recordedMaterials; ++i)
+        for (int index = 0; index < recordedMaterials; ++index)
         {
-            materials[i].Name = std::string(name) + "_material" + std::to_string(i);
-            materials[i].DiffuseColor[3] = 1.0f;
+            materials[index].Name = std::string(name) + "_material" + std::to_string(index);
+            materials[index].DiffuseColor[3] = 1.0f;
         }
         const auto record = ImportedMaterialCacheFile(registry, modelPath, model.Guid);
         ASSERT_TRUE(record.has_value());
         ASSERT_EQ(WriteImportedMaterialCache(*record, materials), ImportedMaterialCacheWrite::Written);
+    }
+
+    // A registered default .material named `stem` in the project's asset root.
+    GUID WriteMaterial(const TestProject& project, const std::string& stem)
+    {
+        MaterialDocument doc;
+        doc.materialName = stem;
+        const fs::path path = project.Root / "Assets" / (stem + ".material");
+        std::ofstream(path, std::ios::binary) << SerializeMaterialDocument(doc).dump(2);
+        AssetRegistry& registry = project.Assets->GetRegistry();
+        EXPECT_TRUE(registry.RegisterAsset(path));
+        return registry.GetAssetGUID(path);
     }
 
     void Update(ProjectMaterialPrewarmService& service, const TestProject& project)
@@ -98,19 +195,23 @@ protected:
         service.Update(*project.Assets, m_Materials, m_Pool, project.Root, m_Now, m_Resolver);
     }
 
-    // Pumps frames until `done` holds. The injected clock moves a second per
-    // frame, so every idle delay has elapsed by the next one; the real sleep
-    // lets the listing task run.
+    // Pumps frames until `done` holds. Each frame starts with no pool task or project load in
+    // flight, so it reads the listing or load that the frame before it started, and the injected
+    // clock moves a second per frame: the frames that `done` takes do not depend on machine speed.
     bool PumpUntil(ProjectMaterialPrewarmService& service, const TestProject& project,
                    const std::function<bool()>& done)
     {
-        for (int frame = 0; frame < 2000; ++frame)
+        for (int frame = 0; frame < kPumpFrameLimit; ++frame)
         {
+            if (!WaitForIdle())
+            {
+                ADD_FAILURE() << "work in flight never finished, so frame " << frame << " cannot start";
+                return false;
+            }
             Update(service, project);
             if (done())
                 return true;
             m_Now += 1s;
-            std::this_thread::sleep_for(1ms);
         }
         return false;
     }
@@ -119,13 +220,70 @@ protected:
     {
         for (int frame = 0; frame < frames; ++frame)
         {
+            if (!WaitForIdle())
+            {
+                ADD_FAILURE() << "work in flight never finished, so frame " << frame << " cannot start";
+                return;
+            }
             Update(service, project);
             m_Now += 1s;
-            std::this_thread::sleep_for(1ms);
         }
     }
 
+    // True when either test project has an async asset load in flight.
+    bool HasInFlightLoads() const
+    {
+        for (const TestProject* project : {&m_ProjectA, &m_ProjectB})
+        {
+            if (project->Assets && project->Assets->GetInFlightLoadCount() != 0)
+                return true;
+        }
+        return false;
+    }
+
+    // True when no project load is in flight and the pool holds no queued or running task,
+    // Background tasks included, within the deadline. Checks loads and BackgroundQueued before
+    // PendingTasks because both drop before the worker finishes the task.
+    bool WaitForIdle()
+    {
+        const Clock::time_point deadline = Clock::now() + kIdleDeadline;
+        while (HasInFlightLoads() || m_Pool.GetBackgroundQueuedForTests() != 0 ||
+               m_Pool.GetPendingTasksApprox() != 0 || m_Pool.GetApproximateQueueSize() != 0)
+        {
+            if (Clock::now() >= deadline)
+                return false;
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    }
+
+    // Lets the project listing start, run and be read, then steps the injected clock past the
+    // quiet period after it. A frame lasts a second: the listing starts 2 s after the first
+    // frame, and the frame after it reads it, because each frame waits for work in flight to finish.
+    bool SettleTheListing(ProjectMaterialPrewarmService& service, const TestProject& project)
+    {
+        for (int frame = 0; frame < kFramesToReadTheListing; ++frame)
+        {
+            if (!WaitForIdle())
+                return false;
+            Update(service, project);
+            m_Now += 1s;
+        }
+        m_Now += kPastAnyQuietPeriod;
+        return WaitForIdle();
+    }
+
+    static constexpr int kPumpFrameLimit = 2000;
+    static constexpr std::chrono::seconds kIdleDeadline{10};
+    static constexpr int kFramesToReadTheListing = 5;
+    static constexpr std::chrono::minutes kPastAnyQuietPeriod{10};
+    static constexpr std::chrono::seconds kListingGateTimeout{10};
+    // Long enough for an unjoined destructor to return; a joined destructor stays
+    // blocked until the gate opens, so machine load cannot trigger a false failure.
+    static constexpr std::chrono::milliseconds kDestructorBlockedProbe{50};
+
     JobSystem::WorkStealingThreadPool m_Pool{2};
+    FileSystem::FileReadQueue m_ReadQueue{m_Pool};
     MaterialSystem m_Materials;
     int m_WarmedBatches = 0;
     std::function<Rendering::MaterialKeyword()> m_Resolver = [this] {
@@ -163,7 +321,6 @@ TEST_F(ProjectMaterialPrewarmServiceTest, ListingOfAClosedProjectIsDiscarded)
         Update(service, m_ProjectA);  // the project opens: an idle delay starts
         m_Now += 3s;
         Update(service, m_ProjectA);  // the delay has passed: the listing is submitted
-        std::this_thread::sleep_for(200ms);
     };
 
     // Control: with no switch, the same steps list and warm the project.
@@ -184,30 +341,37 @@ TEST_F(ProjectMaterialPrewarmServiceTest, ListingOfAClosedProjectIsDiscarded)
 // asset registry, which the engine destroys right after the renderer.
 TEST_F(ProjectMaterialPrewarmServiceTest, DestructionWaitsForTheListingInFlight)
 {
-    MakeProject(m_ProjectA, "ge_prewarm_join", 0, 3000);
+    MakeProject(m_ProjectA, "ge_prewarm_join", 0);
 
-    // The listing's own work, timed on this thread: the instrument below only
-    // discriminates when a listing takes much longer than a destructor that
-    // does not wait.
-    const AssetRegistry& registry = m_ProjectA.Assets->GetRegistry();
-    const auto calibrationStart = Clock::now();
-    for (const AssetIndexRecord& row : registry.GetAssetIndexSnapshot())
-    {
-        if (const auto record = ImportedMaterialCacheFile(registry, row.Path, row.Guid))
-            (void)ReadImportedMaterialCache(*record);
-    }
-    const auto listingCost = Clock::now() - calibrationStart;
-    ASSERT_GE(listingCost, 20ms) << "a listing is too fast for this instrument; add models";
-
+    auto gate = std::make_shared<Testing::ImportGate>();
     auto service = std::make_unique<ProjectMaterialPrewarmService>();
+    ListingGateCleanup cleanup{gate, [this] { (void)WaitForIdle(); }};
+    ProjectMaterialPrewarmServiceTestAccess::SetListingHook(*service, [gate] { gate->Hold(); });
+
     Update(*service, m_ProjectA);
     m_Now += 3s;
-    Update(*service, m_ProjectA);  // submits the listing
-    const auto destroyStart = Clock::now();
-    service.reset();
-    const auto destroyCost = Clock::now() - destroyStart;
-    EXPECT_GE(destroyCost, listingCost / 10)
-        << "the destructor returned while the listing was still reading the registry";
+    Update(*service, m_ProjectA); // submits the listing
+    ASSERT_TRUE(gate->WaitForEntered(1))
+        << "the background listing never reached its hook";
+
+    DestructorSignal destructorSignal;
+    std::thread destructorThread(DestroyServiceAndRecord, std::ref(service), std::cref(*gate),
+                                 std::ref(destructorSignal));
+    Tests::JoinOnScopeExit joinDestructor({&destructorThread, 1}, [gate] { gate->Release(); });
+
+    ASSERT_TRUE(destructorSignal.WaitUntilStarted(kListingGateTimeout))
+        << "the destructor thread never started";
+    EXPECT_FALSE(destructorSignal.WaitUntilFinished(kDestructorBlockedProbe))
+        << "the destructor returned while the listing was still blocked at the gate";
+
+    gate->Release();
+    ASSERT_TRUE(destructorSignal.WaitUntilFinished(kListingGateTimeout))
+        << "the destructor did not return after the listing gate opened";
+    destructorThread.join();
+
+    EXPECT_TRUE(destructorSignal.SawListingReleased())
+        << "the destructor returned before the listing gate opened";
+    EXPECT_TRUE(WaitForIdle()) << "the listing task never drained from the pool";
 }
 
 // A deleted model's record is deleted with it, so records do not outlive the
@@ -227,6 +391,110 @@ TEST_F(ProjectMaterialPrewarmServiceTest, DeletedModelTakesItsRecordWithIt)
     m_ProjectA.Assets->GetEventDispatcher().DispatchEvent(
         AssetEvent(AssetEventType::AssetDestroyed, modelGuid, AssetType::Model, modelPath.string()));
     EXPECT_FALSE(fs::exists(*record));
+}
+
+// A material removed while it waits in the queue is never warmed: an Undo of a
+// create removes the material, and the shader graph it names, before its turn.
+TEST_F(ProjectMaterialPrewarmServiceTest, RemovedMaterialLeavesTheQueue)
+{
+    MakeProject(m_ProjectA, "ge_prewarm_removed", 0);
+    ProjectMaterialPrewarmService service;
+    PumpFrames(service, m_ProjectA, 20);
+    ASSERT_EQ(m_WarmedBatches, 0) << "the empty project's listing warmed a material";
+
+    const GUID removed = WriteMaterial(m_ProjectA, "Removed");
+    const GUID kept = WriteMaterial(m_ProjectA, "Kept");
+    // The editor keeps a created material loaded, so a load after its removal still succeeds.
+    const SharedPtr<Asset> resident = m_ProjectA.Assets->LoadAssetAsync(removed).get();
+    ASSERT_NE(dynamic_cast<MaterialAsset*>(resident.get()), nullptr);
+
+    AssetEventDispatcher& events = m_ProjectA.Assets->GetEventDispatcher();
+    events.DispatchEvent(AssetEvent(AssetEventType::AssetCreated, removed, AssetType::Material, "Removed.material"));
+    events.DispatchEvent(AssetEvent(AssetEventType::AssetCreated, kept, AssetType::Material, "Kept.material"));
+    Update(service, m_ProjectA);
+    events.DispatchEvent(AssetEvent(AssetEventType::AssetDestroyed, removed, AssetType::Material, "Removed.material"));
+
+    ASSERT_TRUE(PumpUntil(service, m_ProjectA, [this] { return m_WarmedBatches == 1; }))
+        << "the material that stays was not warmed";
+    PumpFrames(service, m_ProjectA, 200);
+    EXPECT_EQ(m_WarmedBatches, 1) << "the removed material was warmed";
+}
+
+// A material removed while its load is in flight is not warmed: the load's result
+// is dropped.
+TEST_F(ProjectMaterialPrewarmServiceTest, MaterialRemovedWhileLoadingIsNotWarmed)
+{
+    MakeProject(m_ProjectA, "ge_prewarm_removed_loading", 0);
+    ProjectMaterialPrewarmService service;
+    ASSERT_TRUE(SettleTheListing(service, m_ProjectA)) << "work in flight never finished";
+    ASSERT_EQ(m_WarmedBatches, 0) << "the empty project's listing warmed a material";
+
+    const GUID kept = WriteMaterial(m_ProjectA, "Kept");
+    const GUID removed = WriteMaterial(m_ProjectA, "Removed");
+    for (const GUID& guid : {kept, removed})
+        ASSERT_NE(dynamic_cast<MaterialAsset*>(m_ProjectA.Assets->LoadAssetAsync(guid).get().get()), nullptr);
+    AssetEventDispatcher& events = m_ProjectA.Assets->GetEventDispatcher();
+
+    // Control: a frame takes a resident material and starts its load; the next frame warms it.
+    events.DispatchEvent(AssetEvent(AssetEventType::AssetCreated, kept, AssetType::Material, "Kept.material"));
+    ASSERT_TRUE(WaitForIdle()) << "work in flight never finished, so no frame can start the load";
+    Update(service, m_ProjectA);
+    ASSERT_TRUE(WaitForIdle()) << "the load of the kept material never finished";
+    m_Now += 1s;
+    Update(service, m_ProjectA);
+    ASSERT_EQ(m_WarmedBatches, 1) << "the load did not start and finish in two frames";
+    PumpFrames(service, m_ProjectA, 60);
+
+    events.DispatchEvent(AssetEvent(AssetEventType::AssetCreated, removed, AssetType::Material, "Removed.material"));
+    ASSERT_TRUE(WaitForIdle()) << "work in flight never finished, so no frame can start the load";
+    Update(service, m_ProjectA);
+    events.DispatchEvent(AssetEvent(AssetEventType::AssetDestroyed, removed, AssetType::Material, "Removed.material"));
+    PumpFrames(service, m_ProjectA, 200);
+    EXPECT_EQ(m_WarmedBatches, 1) << "the material removed while it loaded was warmed";
+}
+
+// Create, Undo and Redo of a material warm it once. A create raises Created and then
+// Modified, and the Redo raises both again.
+TEST_F(ProjectMaterialPrewarmServiceTest, CreateUndoRedoWarmsTheMaterialOnce)
+{
+    MakeProject(m_ProjectA, "ge_prewarm_redo", 0);
+    ProjectMaterialPrewarmService service;
+    PumpFrames(service, m_ProjectA, 20);
+    ASSERT_EQ(m_WarmedBatches, 0) << "the empty project's listing warmed a material";
+
+    const GUID material = WriteMaterial(m_ProjectA, "Redone");
+    AssetEventDispatcher& events = m_ProjectA.Assets->GetEventDispatcher();
+    for (const AssetEventType type : {AssetEventType::AssetCreated, AssetEventType::AssetModified,
+                                      AssetEventType::AssetDestroyed, AssetEventType::AssetCreated,
+                                      AssetEventType::AssetModified})
+        events.DispatchEvent(AssetEvent(type, material, AssetType::Material, "Redone.material"));
+
+    ASSERT_TRUE(PumpUntil(service, m_ProjectA, [this] { return m_WarmedBatches == 1; }))
+        << "the restored material was not warmed";
+    PumpFrames(service, m_ProjectA, 200);
+    EXPECT_EQ(m_WarmedBatches, 1) << "the restored material was warmed more than once";
+}
+
+// The pump runs in every frame. Once the listing is read and nothing is left to warm, a frame with no
+// material event asks for no memory: it reads no path.
+TEST_F(ProjectMaterialPrewarmServiceTest, ASteadyFrameWithNothingToWarmAsksForNoMemory)
+{
+    MakeProject(m_ProjectA, "ge_prewarm_steady", 0);
+    ProjectMaterialPrewarmService service;
+    ASSERT_TRUE(SettleTheListing(service, m_ProjectA));
+    PumpFrames(service, m_ProjectA, 2);
+    ASSERT_TRUE(WaitForIdle());
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        Update(service, m_ProjectA);
+        requests = scope.Count();
+    }
+    RecordProperty("SteadyFrameRequests", static_cast<int>(requests));
+    EXPECT_EQ(m_WarmedBatches, 0) << "the empty project's listing warmed a material";
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u);
 }
 
 // Recorded FBX materials pass through the same bridge and variant enumerator as

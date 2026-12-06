@@ -14,6 +14,7 @@
 #include "Types/Types.h"
 
 namespace GameEngine::ECS { class World; }
+namespace GameEngine::Mathematics { struct WorldPosition; struct WorldRay; }
 namespace JobSystem { class WorkStealingThreadPool; }
 
 namespace GameEngine::Scene::Internal { struct SceneTlasImpl; }
@@ -33,32 +34,9 @@ enum class RefitExecution : uint8
     Parallel,
 };
 
-// Scene-level CPU spatial index over per-entity world AABBs: O(log N)
-// traversals over a binary BVH instead of O(N) entity scans. Editor picking
-// is its consumer today; AI line-of-sight, audio occlusion and streaming
-// radius queries are candidates. It is not a ray-tracing acceleration
-// structure.
-//
-// Nothing keeps it current per frame. A consumer brings it current on demand
-// (RequestCurrent / WaitCurrent): the main thread detects what changed and
-// snapshots it, and the refit or reconcile runs on the world's job system
-// from that snapshot, never reading the ECS, so the next frame's systems run
-// beside it. That work is a pool task with a handle: later requests poll it
-// across frames, WaitCurrent joins it, and destruction cancels it or waits for
-// it. A world that is never queried never pays for it.
-//
-// Threading: RequestCurrent and WaitCurrent are main-thread only and run
-// between frames. Destruction (ReleaseSceneTlas) is main-thread only too: it
-// may wait for work in flight, which a worker of the world's job system must
-// never do. Traversals (TraverseRay/Sphere/Frustum) are valid when the
-// tree is ready (no work in flight) and answer for the poses of the last
-// request's snapshot; debug builds assert readiness. Contains and the counts
-// may be read from any thread and may briefly block on in-flight work.
-//
-// Lifetime: per-World. Storage owned by the Scene module's internal
-// registry (see GetSceneTlas / ReleaseSceneTlas free functions). Editor
-// World-swap paths (play-mode start, scene close) must call
-// ReleaseSceneTlas to free the TLAS for the destroyed World.
+/// CPU spatial index over the boxes of a world's renderables: one BVH per world sector, each in its
+/// sector's frame, so a query keeps its precision at any distance from the world origin. It is current
+/// only after a request (RequestCurrent). Destroy it (ReleaseSceneTlas) only on the main thread.
 
 // Lifetime: option structs are read by-value at the call site; storage
 // referenced by `IgnoreEntities` (a span) must outlive the Traverse* call.
@@ -77,12 +55,6 @@ struct TraverseRayOptions
     std::span<const GameEngine::ECS::EntityHandle>         IgnoreEntities{};  // ≤8 typical; filtered at leaf-visit
 };
 
-struct TraverseSphereOptions
-{
-    Rendering::RenderLayerMask LayerMask = Rendering::RenderLayerMask::All();
-    bool   IncludeDisabled = false;  // see header note above TraverseRayOptions
-};
-
 struct TraverseFrustumOptions
 {
     Rendering::RenderLayerMask LayerMask = Rendering::RenderLayerMask::All();
@@ -97,32 +69,23 @@ public:
     SceneTlas(const SceneTlas&)            = delete;
     SceneTlas& operator=(const SceneTlas&) = delete;
 
-    // ---- Read-side (thread-safe; may briefly block on rebuild) -----------
+    // ---- Read-side (any thread, may briefly block; a traversal only when the tree is ready) ---
 
-    // Visit every leaf whose AABB intersects the ray, in entry-t order.
-    // Visit returns true to continue, false to stop early. The shared lock
-    // is released around each callback invocation so heavy work (BLAS
-    // dispatch) inside the callback doesn't block writers.
-    //
-    // Returns leaf-visit count (diagnostic).
-    uint32 TraverseRay(const Mathematics::Ray3D& ray,
+    /// Visits each entity whose box the ray crosses at any distance, once, in order of `tEnter`, under the
+    /// shared lock, until `visit` returns false; returns the visit count. `tEnter` and `tExit` are in units
+    /// of the direction's length and, for a unit direction, off by up to about 2.5 mm 16 km along the ray.
+    /// The ray's origin is inside `WorldPosition::IsInSectorRange`; the scene casts refuse an origin outside it.
+    uint32 TraverseRay(const Mathematics::WorldRay& ray,
                        const TraverseRayOptions& options,
                        FunctionRef<bool(const TlasInstance&,
                                         float32 tEnter,
                                         float32 tExit)> visit) const;
 
-    // Visit every leaf whose AABB overlaps the sphere. NO ordering. Visit
-    // returns void — early-exit on unordered traversal would yield a non-
-    // deterministic subset.
-    uint32 TraverseSphere(const Mathematics::Vector3& center,
-                          float32 radius,
-                          const TraverseSphereOptions& options,
-                          FunctionRef<void(const TlasInstance&)> visit) const;
-
-    // Visit every leaf whose AABB is touched by the frustum (per-plane test
-    // with inward-pointing normals: AABB rejected if any plane reports it
-    // strictly outside). NO ordering; visit returns void.
-    uint32 TraverseFrustum(std::span<const Mathematics::Plane> planes,
+    /// Visits each entity whose box no plane rejects, once, in no order. `planes` point inward relative
+    /// to `planeOrigin`: a plane keeps p with dot(normal, p - planeOrigin) + d >= 0 and rejects a box
+    /// wholly outside. Returns the visit count.
+    uint32 TraverseFrustum(const Mathematics::WorldPosition& planeOrigin,
+                           std::span<const Mathematics::Plane> planes,
                            const TraverseFrustumOptions& options,
                            FunctionRef<void(const TlasInstance&)> visit) const;
 
@@ -143,18 +106,9 @@ public:
         Updating, // work is in flight on the job system
     };
 
-    /// Brings the tree current with `world` on demand and reports whether it
-    /// can be traversed now. Detects what changed since the last request: a
-    /// structural change or a LocalBounds write reconciles from a gather of
-    /// every renderable; otherwise the entities in chunks whose
-    /// WorldTransform was written are refit. The changed data is copied into
-    /// a snapshot here, and the work runs on the world's job system (inline
-    /// on a world without one, or whose job system has shut down), so the
-    /// main thread pays the detection and the copy only. Nothing changed:
-    /// Ready, no work. Work in flight: starts no more, never waits, and
-    /// reports Updating until it finishes; a refit that moves an entity into
-    /// a sector it has no replica in is followed by a reconcile before the
-    /// tree reports Ready.
+    /// Starts the work that brings the tree current with `world`, never waits, and reports Ready when
+    /// the tree answers for `world` now, else Updating. A refit that moves an entity into a sector it has
+    /// no replica in, or across the oversize limit, is followed by a reconcile before Ready.
     Readiness RequestCurrent(GameEngine::ECS::World& world);
 
     /// Finishes the last request without looking for new changes: Updating
@@ -174,10 +128,9 @@ public:
 
     // ---- Building blocks (also the test seams) --------------------------
 
-    // Outcome of a refit. NeedsReconcile is set when a refitted leaf's new
-    // world AABB overlaps a sector its entity has no replica in: a refit
-    // cannot migrate replicas (that needs the record set), so a reconcile
-    // must follow to restore sector coverage.
+    // NeedsReconcile: a refitted box overlaps a sector where its entity has no replica, or crosses the
+    // limit of 64 sectors. Only a reconcile adds replicas or moves an entity into or out of the
+    // oversize list.
     struct SyncResult
     {
         bool NeedsReconcile = false;
@@ -244,11 +197,6 @@ public:
 
     void Clear();
 
-    // Sets the sector size (default Mathematics::kWorldSectorSize). Tests set a small size to reach
-    // several sectors with near entities. Call it only on an empty TLAS: after construction or Clear().
-    void SetSectorSizeForTesting(float32 sectorSize);
-    float32 GetSectorSize() const;
-
     // Test seam (S2 parity/determinism tests): force the parallel leaf
     // phase to exactly `chunks` chunks, bypassing the auto-serial threshold
     // so small in-process workloads exercise a genuine fork. 1 pins the
@@ -268,6 +216,8 @@ public:
     // Test seam: RequestCurrent calls since construction, its own retries and WaitCurrent's
     // included. Main thread only.
     uint64 GetRequestCountForTesting() const;
+    // Test seam: how many sectors the calling thread's last ray traversal tested.
+    uint32 GetSectorsVisitedByLastRayForTesting() const;
 
     // Test/diagnostic: number of SyncEntities calls that actually forked.
     // Lets tests assert the poll lane, overflow frames, and below-threshold

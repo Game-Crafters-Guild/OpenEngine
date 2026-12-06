@@ -1,4 +1,3 @@
-#include "Mathematics/Interpolation.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "Scene/SceneValue.h"
 #include "Scene/RenderLayerMaskText.h"
@@ -11,6 +10,7 @@
 #include "Components/Terrain/TerrainPlanetRelief.h"
 
 #include "TerrainECS/Scene/TerrainSceneSchemas.h"
+#include "TerrainECS/TerrainDefaultSurfaceRules.h"
 #include "TerrainECS/TerrainHandleHygiene.h"
 #include "ECS/ECSTemplates.h"
 #include "TerrainECS/TerrainModifierComponents.h"
@@ -20,179 +20,23 @@
 #include "Assets/AssetManager.h"
 #include "AssetCore/GUID.h"
 #include "Logger/Logger.h"
+#include "Types/FlatSet.h"
 
 #include <algorithm>
-#include <cmath>
 #include <format>
 #include <limits>
 #include <cstddef>
-#include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
-#include <unordered_set>
 #include <utility>
-
-namespace GameEngine::Scene
-{
-
-// ---------------------------------------------------------------------------
-// Pre-volume modifier blocks — the retired FILE FORMAT, not components
-//
-// The five pre-volume modifier components are gone from the engine. Their
-// property blocks are not: scene files on disk still carry them, and a scene
-// that silently dropped them would lose authored terrain rather than migrate
-// it. So the names stay parseable, and these are what a block parses INTO on
-// the way to a volume plus an effect. No scene in this repo carries them; the
-// on-disk format is pinned by a fixture that does
-// (Engine/Tests/Fixtures/TerrainLegacyModifierScene/LegacyTerrainModifiers.scene,
-// loaded by EngineSceneIOTests).
-//
-// They are ECS components only because the schema interface accumulates a block
-// one property at a time, and the entity is the natural place to keep a
-// half-parsed block between calls — which is exactly what SceneIO's degraded
-// load does when one bad value sends it down the per-property path. Nothing
-// reads them: no reflection, no ComponentFactory entry, no gather, no gizmo, no
-// inspector section, no save. A leftover from a degraded load is inert.
-// ---------------------------------------------------------------------------
-// Every block keeps its own Enabled field (ECS::ComponentFlags::KeepsOwnEnabledField): the migration reads it
-// onto the effect it becomes, so the loader's generic switch line leaves it to the schema.
-namespace LegacyModifierBlocks
-{
-
-#define GE_LEGACY_MODIFIER_COMMON_FIELDS                                            Components::TerrainModifierShape Shape = Components::TerrainModifierShape::Circle;     float32 Radius = 50.0f;                                                         float32 RectHalfX = 50.0f;                                                      float32 RectHalfZ = 50.0f;                                                      float32 Falloff = 10.0f;                                                        float32 Priority = 0.0f;                                                        bool Enabled = true; static constexpr bool KeepsOwnEnabledField = true;                                                            uint8 _ModPad[3] = {};
-
-struct TerrainFlattenModifier
-{
-    GE_LEGACY_MODIFIER_COMMON_FIELDS
-
-    // Ignored when UseEntityHeight is set — the migration maps that to a zero
-    // offset from the volume's reference height, never the stale value.
-    float32 TargetHeight = 0.0f;
-    bool UseEntityHeight = true;
-    uint8 _Pad0[3] = {};
-};
-
-struct TerrainNoiseModifier
-{
-    GE_LEGACY_MODIFIER_COMMON_FIELDS
-
-    Components::TerrainModifierBlend Blend = Components::TerrainModifierBlend::Add;
-    uint8 _BlendPad[3] = {};
-    float32 Frequency = 8.0f;
-    float32 Amplitude = 5.0f;
-    uint32 Octaves = 4;
-    uint32 Seed = 0;
-    float32 Lacunarity = 2.0f;
-    float32 Persistence = 0.5f;
-    float32 BlendSmoothing = Components::kDefaultBlendSmoothingM;
-};
-
-struct TerrainStampModifier
-{
-    GE_LEGACY_MODIFIER_COMMON_FIELDS
-
-    Components::TerrainModifierBlend Blend = Components::TerrainModifierBlend::Add;
-    uint8 _BlendPad[3] = {};
-    float32 HeightScale = 10.0f;
-    float32 Rotation = 0.0f;
-    Components::TextureRef StampAssetGuid;
-    float32 BlendSmoothing = Components::kDefaultBlendSmoothingM;
-};
-
-struct TerrainPaintLayerModifier
-{
-    GE_LEGACY_MODIFIER_COMMON_FIELDS
-
-    uint32 LayerIndex = 0;
-    float32 Strength = 1.0f;
-    bool Replace = false;
-    uint8 _Pad0[3] = {};
-};
-
-// Carries no shape fields: its region has always been the entity's spline.
-struct TerrainSplineModifier
-{
-    Components::TerrainModifierBlend Blend = Components::TerrainModifierBlend::Add;
-    uint8 _BlendPad[3] = {};
-    float32 Falloff = 5.0f;
-    float32 Priority = 0.0f;
-    float32 HeightOffset = 0.0f;
-    bool Flatten = true;
-    bool Enabled = true;
-    static constexpr bool KeepsOwnEnabledField = true;
-    uint8 _Pad0[2] = {};
-    bool PaintLayer = false;
-    uint8 _PaintPad[3] = {};
-    uint32 PaintLayerIndex = 2;
-    float32 PaintStrength = 0.8f;
-};
-
-#undef GE_LEGACY_MODIFIER_COMMON_FIELDS
-
-// These are ECS components (the degraded-load path parks one on an entity), so
-// they carry the same POD contract they were declared with as public components.
-static_assert(std::is_trivially_copyable_v<TerrainFlattenModifier>);
-static_assert(std::is_standard_layout_v<TerrainFlattenModifier>);
-static_assert(std::is_trivially_copyable_v<TerrainNoiseModifier>);
-static_assert(std::is_standard_layout_v<TerrainNoiseModifier>);
-static_assert(std::is_trivially_copyable_v<TerrainStampModifier>);
-static_assert(std::is_standard_layout_v<TerrainStampModifier>);
-static_assert(std::is_trivially_copyable_v<TerrainPaintLayerModifier>);
-static_assert(std::is_standard_layout_v<TerrainPaintLayerModifier>);
-static_assert(std::is_trivially_copyable_v<TerrainSplineModifier>);
-static_assert(std::is_standard_layout_v<TerrainSplineModifier>);
-
-} // namespace LegacyModifierBlocks
-
-} // namespace GameEngine::Scene
-
-namespace GameEngine::ECS
-{
-// World's component templates are defined out-of-line, so even a type used by a
-// single TU needs its instantiation. See ECS/ECSTemplates.h.
-GE_INSTANTIATE_ENGINE_COMPONENT(Scene::LegacyModifierBlocks::TerrainFlattenModifier);
-GE_INSTANTIATE_ENGINE_COMPONENT(Scene::LegacyModifierBlocks::TerrainNoiseModifier);
-GE_INSTANTIATE_ENGINE_COMPONENT(Scene::LegacyModifierBlocks::TerrainStampModifier);
-GE_INSTANTIATE_ENGINE_COMPONENT(Scene::LegacyModifierBlocks::TerrainPaintLayerModifier);
-GE_INSTANTIATE_ENGINE_COMPONENT(Scene::LegacyModifierBlocks::TerrainSplineModifier);
-} // namespace GameEngine::ECS
 
 namespace GameEngine::Scene
 {
 
 namespace
 {
-
-static std::string FormatFloat(float v)
-{
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%g", static_cast<double>(v));
-    return buf;
-}
-
-static bool ParseF32(std::string_view value, float32& out, std::string* outError)
-{
-    SceneValue v{};
-    if (!ParseValue(value, v, outError))
-        return false;
-    if (v.Kind == SceneValueKind::Float)
-    {
-        out = static_cast<float32>(v.FloatValue);
-        return true;
-    }
-    if (v.Kind == SceneValueKind::Int)
-    {
-        out = static_cast<float32>(v.IntValue);
-        return true;
-    }
-    if (outError)
-        *outError = "Expected a numeric value";
-    return false;
-}
 
 // The channel-role -> library-slot binding key, under the current name and the one it
 // shipped under. Returns the role index, or 4 when `property` is neither.
@@ -215,32 +59,6 @@ static uint32 MatchRoleSlotKey(std::string_view property)
     return kNoRoleSlotKey;
 }
 
-static bool ParseU32(std::string_view value, uint32& out, std::string* outError)
-{
-    SceneValue v{};
-    if (!ParseValue(value, v, outError))
-        return false;
-    if (v.Kind == SceneValueKind::Int)
-    {
-        if (v.IntValue < 0 || v.IntValue > 0xFFFFFFFFll)
-        {
-            if (outError)
-                *outError = "Value out of range for uint32";
-            return false;
-        }
-        out = static_cast<uint32>(v.IntValue);
-        return true;
-    }
-    if (v.Kind == SceneValueKind::Float)
-    {
-        out = static_cast<uint32>(v.FloatValue);
-        return true;
-    }
-    if (outError)
-        *outError = "Expected an integer value";
-    return false;
-}
-
 // Scenes authored before the retired Smooth blend was removed carry blend = 3. Smooth never
 // had its own dispatch — every CPU and GPU blend switch let it fall through to Add — so the
 // faithful migration is Add, and the baked output is unchanged.
@@ -254,9 +72,9 @@ static void WarnRetiredSmoothBlend(const SceneReadContext& ctx)
     if (ctx.SceneFile != nullptr)
     {
         static std::mutex mutex;
-        static std::unordered_set<std::string> warned;
+        static FlatSet<std::string> warned;
         std::lock_guard<std::mutex> lock(mutex);
-        if (!warned.emplace(ctx.SceneFile->string()).second)
+        if (!warned.Insert(ctx.SceneFile->string()))
             return;
     }
     if (ctx.SceneFile != nullptr)
@@ -292,7 +110,7 @@ static bool ParseBlend(const SceneReadContext& ctx, std::string_view value, Blen
                        Components::TerrainModifierBlend& out, std::string* outError)
 {
     uint32 v = 0;
-    if (!ParseU32(value, v, outError))
+    if (!ParseInteger(value, v, outError))
         return false;
     if (v == kRetiredSmoothBlend)
     {
@@ -344,20 +162,19 @@ static bool ApplyPlanetReliefField(ECS::World& world, ECS::EntityHandle entity,
                                    std::string* outError)
 {
     Components::TerrainPlanetRelief relief{};
-    if (const auto* existing = world.GetComponent<Components::TerrainPlanetRelief>(entity))
-        relief = *existing;
+    CopyStoredComponent(relief, world.GetComponent<Components::TerrainPlanetRelief>(entity));
 
     if (field == "amplitude")
     {
-        if (!ParseF32(value, relief.Amplitude, outError)) return false;
+        if (!ParseFloat(value, relief.Amplitude, outError)) return false;
     }
     else if (field == "frequency")
     {
-        if (!ParseF32(value, relief.Frequency, outError)) return false;
+        if (!ParseFloat(value, relief.Frequency, outError)) return false;
     }
     else if (field == "octaves")
     {
-        if (!ParseU32(value, relief.Octaves, outError)) return false;
+        if (!ParseInteger(value, relief.Octaves, outError)) return false;
     }
     else
     {
@@ -479,8 +296,7 @@ public:
                        std::string* outError) const override
     {
         Components::Terrain c{};
-        if (const auto* existing = world.GetComponent<Components::Terrain>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::Terrain>(entity));
 
         // Runtime handles: keep the ones that still resolve in the live
         // TerrainService, zero the rest. A resolving handle means this apply is
@@ -500,7 +316,7 @@ public:
         {
             SceneValue sv{};
             if (!ParseValue(value, sv, outError)) return false;
-            if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+            if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
             {
                 c.TerrainAssetGuid.Clear();
                 c.TerrainAssetType = 0;
@@ -531,12 +347,12 @@ public:
         }
         else if (property == "terrainassettype")
         {
-            if (!ParseU32(value, c.TerrainAssetType, outError)) return false;
+            if (!ParseInteger(value, c.TerrainAssetType, outError)) return false;
         }
         else if (property == "basesource")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v < static_cast<uint32>(Components::TerrainBaseSource::HeightmapAsset) ||
                 v > static_cast<uint32>(Components::TerrainBaseSource::Function))
             {
@@ -568,24 +384,24 @@ public:
         }
         else if (property == "sizex")
         {
-            if (!ParseF32(value, c.SizeX, outError)) return false;
+            if (!ParseFloat(value, c.SizeX, outError)) return false;
         }
         else if (property == "sizez")
         {
-            if (!ParseF32(value, c.SizeZ, outError)) return false;
+            if (!ParseFloat(value, c.SizeZ, outError)) return false;
         }
         else if (property == "heightscale")
         {
-            if (!ParseF32(value, c.HeightScale, outError)) return false;
+            if (!ParseFloat(value, c.HeightScale, outError)) return false;
         }
         else if (property == "samplespermeter")
         {
-            if (!ParseF32(value, c.SamplesPerMeter, outError)) return false;
+            if (!ParseFloat(value, c.SamplesPerMeter, outError)) return false;
         }
         else if (property == "domain")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v > static_cast<uint32>(Components::TerrainDomain::Spherical))
             {
                 if (outError) *outError = "domain must be 0 (planar) or 1 (spherical)";
@@ -595,7 +411,7 @@ public:
         }
         else if (property == "planetradius")
         {
-            if (!ParseF32(value, c.PlanetRadius, outError)) return false;
+            if (!ParseFiniteFloat(value, c.PlanetRadius, outError)) return false;
             if (!(c.PlanetRadius > 0.0f))
             {
                 if (outError)
@@ -606,7 +422,7 @@ public:
         else if (property == "atmospheremode")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v > static_cast<uint32>(Components::TerrainAtmosphereMode::HeightMeters))
             {
                 if (outError)
@@ -617,9 +433,9 @@ public:
         }
         else if (property == "atmosphereheight")
         {
-            if (!ParseF32(value, c.AtmosphereHeight, outError)) return false;
+            if (!ParseFiniteFloat(value, c.AtmosphereHeight, outError)) return false;
             // The radius bound is in TerrainECS::AtmosphereHeightMeters: the lines apply in file order.
-            if (!(c.AtmosphereHeight > 0.0f && std::isfinite(c.AtmosphereHeight)))
+            if (!(c.AtmosphereHeight > 0.0f))
             {
                 if (outError)
                     *outError = "atmosphereHeight must be above 0 and finite: it is the atmosphere's height above the "
@@ -629,7 +445,7 @@ public:
         }
         else if (property == "atmosphereshare")
         {
-            if (!ParseF32(value, c.AtmosphereShare, outError)) return false;
+            if (!ParseFiniteFloat(value, c.AtmosphereShare, outError)) return false;
             if (!(c.AtmosphereShare > 0.0f && c.AtmosphereShare <= 1.0f))
             {
                 if (outError)
@@ -642,7 +458,7 @@ public:
         {
             SceneValue sv{};
             if (!ParseValue(value, sv, outError)) return false;
-            if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+            if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
             {
                 c.HeightLayerGuid.Clear();
             }
@@ -681,12 +497,12 @@ public:
         }
         else if (property == "targetpixelerror")
         {
-            if (!ParseF32(value, c.TargetPixelError, outError)) return false;
+            if (!ParseFloat(value, c.TargetPixelError, outError)) return false;
         }
         else if (property == "behindcameradetail")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v > static_cast<uint32>(Components::TerrainBehindCameraDetail::AlwaysRelease))
             {
                 if (outError)
@@ -698,7 +514,7 @@ public:
         }
         else if (property == "sealevel")
         {
-            if (!ParseF32(value, c.SeaLevel, outError)) return false;
+            if (!ParseFloat(value, c.SeaLevel, outError)) return false;
         }
         // The CBT surface debug visualization. Applied but never serialized: it is a
         // viewing mode, not authored terrain, and a scene that saved it would reopen
@@ -706,7 +522,7 @@ public:
         else if (property == "debugview")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v > static_cast<uint32>(Components::TerrainDebugView::AtlasSlots))
             {
                 if (outError) *outError = "debugView must be 0 (off), 1 (facets) or 2 (atlas slots)";
@@ -716,17 +532,17 @@ public:
         }
         else if (property == "streamingradius")
         {
-            if (!ParseF32(value, c.StreamingRadius, outError)) return false;
+            if (!ParseFloat(value, c.StreamingRadius, outError)) return false;
         }
         else if (property == "materialtiling")
         {
-            if (!ParseF32(value, c.MaterialTiling, outError)) return false;
+            if (!ParseFloat(value, c.MaterialTiling, outError)) return false;
         }
         else if (property == "materiallibrary")
         {
             SceneValue sv{};
             if (!ParseValue(value, sv, outError)) return false;
-            if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+            if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
             {
                 c.MaterialLibraryGuid.Clear();
             }
@@ -763,7 +579,7 @@ public:
         else if (const uint32 role = MatchRoleSlotKey(property); role < 4u)
         {
             uint32 slot = 0;
-            if (!ParseU32(value, slot, outError)) return false;
+            if (!ParseInteger(value, slot, outError)) return false;
             // Slot IDs are 8-bit by construction (TerrainMaterialRecord.h). A wider value is
             // malformed, not clampable: clamping would silently bind the role to slot 255 and
             // shade the terrain with a material the author never chose.
@@ -780,7 +596,7 @@ public:
             const uint32 layer = static_cast<uint32>(property[11] - '0');
             SceneValue sv{};
             if (!ParseValue(value, sv, outError)) return false;
-            if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+            if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
             {
                 c.LayerAlbedoTexture[layer].Clear();
             }
@@ -810,8 +626,8 @@ public:
                  property[11] >= '0' && property[11] <= '3')
         {
             const uint32 layer = static_cast<uint32>(property[11] - '0');
-            if (!ParseF32(value, c.LayerTiling[layer], outError)) return false;
-            c.LayerTiling[layer] = std::max(c.LayerTiling[layer], 0.0f);
+            if (!ParseClampedFloat(value, c.LayerTiling[layer], 0.0f, std::numeric_limits<float>::max(), outError))
+                return false;
         }
         else if (property.size() == 9 && property.starts_with("layerhex") &&
                  property[8] >= '0' && property[8] <= '3')
@@ -838,8 +654,8 @@ public:
                  property == "grasstexturecardspersquaremeter" || property == "grasstexturesize")
         {
             Components::TerrainGrass grass{};
-            if (const auto* existingGrass = world.GetComponent<Components::TerrainGrass>(entity))
-                grass = *existingGrass;
+            CopyStoredComponent(grass, world.GetComponent<Components::TerrainGrass>(entity));
+            constexpr float kMaxFloat = std::numeric_limits<float>::max();
 
             if (property == "grassenabled")
             {
@@ -847,23 +663,23 @@ public:
                 if (!ParseBool(value, enabled, outError)) return false;
                 ECS::Entity(&world, entity).SetEnabled<Components::TerrainGrass>(enabled);
             }
-            else if (property == "grassbladespersquaremeter") { if (!ParseF32(value, grass.BladesPerSquareMeter, outError)) return false; grass.BladesPerSquareMeter = std::max(0.0f, grass.BladesPerSquareMeter); }
-            else if (property == "grassbladeheight") { if (!ParseF32(value, grass.BladeHeight, outError)) return false; grass.BladeHeight = std::max(0.0f, grass.BladeHeight); }
-            else if (property == "grassbladewidth") { if (!ParseF32(value, grass.BladeWidth, outError)) return false; grass.BladeWidth = std::max(0.0f, grass.BladeWidth); }
-            else if (property == "grassbladesegments") { if (!ParseU32(value, grass.BladeSegments, outError)) return false; grass.BladeSegments = std::clamp(grass.BladeSegments, Components::kMinTerrainGrassBladeSegments, Components::kMaxTerrainGrassBladeSegments); }
-            else if (property == "grassrandomscale") { if (!ParseF32(value, grass.RandomScale, outError)) return false; grass.RandomScale = std::max(0.0f, grass.RandomScale); }
-            else if (property == "grasslayerindex") { if (!ParseU32(value, grass.LayerIndex, outError)) return false; grass.LayerIndex = std::min(grass.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
-            else if (property == "grassmaskthreshold") { if (!ParseF32(value, grass.MaskThreshold, outError)) return false; grass.MaskThreshold = Math::Clamp01(grass.MaskThreshold); }
-            else if (property == "grassdensityfalloff") { if (!ParseF32(value, grass.DensityFalloff, outError)) return false; grass.DensityFalloff = std::max(0.0f, grass.DensityFalloff); }
-            else if (property == "grassrange") { if (!ParseF32(value, grass.Range, outError)) return false; grass.Range = std::max(0.0f, grass.Range); }
-            else if (property == "grassplacementseed") { if (!ParseF32(value, grass.PlacementSeed, outError)) return false; }
-            else if (property == "grasswindstrength") { if (!ParseF32(value, grass.WindStrength, outError)) return false; grass.WindStrength = std::max(0.0f, grass.WindStrength); }
-            else if (property == "grassbrightness") { if (!ParseF32(value, grass.Brightness, outError)) return false; grass.Brightness = std::max(0.0f, grass.Brightness); }
-            else if (property == "grassrandombrightness") { if (!ParseF32(value, grass.RandomBrightness, outError)) return false; grass.RandomBrightness = std::max(0.0f, grass.RandomBrightness); }
-            else if (property == "grasstranslucency") { if (!ParseF32(value, grass.Translucency, outError)) return false; grass.Translucency = std::clamp(grass.Translucency, 0.0f, Components::kMaxTerrainGrassTranslucency); }
+            else if (property == "grassbladespersquaremeter") { if (!ParseClampedFloat(value, grass.BladesPerSquareMeter, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grassbladeheight") { if (!ParseClampedFloat(value, grass.BladeHeight, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grassbladewidth") { if (!ParseClampedFloat(value, grass.BladeWidth, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grassbladesegments") { if (!ParseInteger(value, grass.BladeSegments, outError)) return false; grass.BladeSegments = std::clamp(grass.BladeSegments, Components::kMinTerrainGrassBladeSegments, Components::kMaxTerrainGrassBladeSegments); }
+            else if (property == "grassrandomscale") { if (!ParseClampedFloat(value, grass.RandomScale, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grasslayerindex") { if (!ParseInteger(value, grass.LayerIndex, outError)) return false; grass.LayerIndex = std::min(grass.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
+            else if (property == "grassmaskthreshold") { if (!ParseClampedFloat(value, grass.MaskThreshold, 0.0f, 1.0f, outError)) return false; }
+            else if (property == "grassdensityfalloff") { if (!ParseClampedFloat(value, grass.DensityFalloff, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grassrange") { if (!ParseClampedFloat(value, grass.Range, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grassplacementseed") { if (!ParseFloat(value, grass.PlacementSeed, outError)) return false; }
+            else if (property == "grasswindstrength") { if (!ParseClampedFloat(value, grass.WindStrength, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grassbrightness") { if (!ParseClampedFloat(value, grass.Brightness, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grassrandombrightness") { if (!ParseClampedFloat(value, grass.RandomBrightness, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grasstranslucency") { if (!ParseClampedFloat(value, grass.Translucency, 0.0f, Components::kMaxTerrainGrassTranslucency, outError)) return false; }
             else if (property == "grasstexturegrass") { if (!ParseBool(value, grass.TextureGrass, outError)) return false; }
-            else if (property == "grasstexturecardspersquaremeter") { if (!ParseF32(value, grass.TextureCardsPerSquareMeter, outError)) return false; grass.TextureCardsPerSquareMeter = std::max(0.0f, grass.TextureCardsPerSquareMeter); }
-            else if (property == "grasstexturesize") { if (!ParseF32(value, grass.TextureSize, outError)) return false; grass.TextureSize = std::max(0.0f, grass.TextureSize); }
+            else if (property == "grasstexturecardspersquaremeter") { if (!ParseClampedFloat(value, grass.TextureCardsPerSquareMeter, 0.0f, kMaxFloat, outError)) return false; }
+            else if (property == "grasstexturesize") { if (!ParseClampedFloat(value, grass.TextureSize, 0.0f, kMaxFloat, outError)) return false; }
 
             world.AddComponentImmediate(entity, grass);
         }
@@ -1021,775 +837,10 @@ public:
 
 GE_REGISTER_SCENE_SCHEMA(TerrainPlanetReliefSchema)
 
-// ---------------------------------------------------------------------------
-// Terrain modifier schemas — Flatten / Noise / Stamp / PaintLayer / Spline
-// ---------------------------------------------------------------------------
-
-// Writes the shared TerrainModifier base fields (Shape, Radius, RectHalfX/Z,
-// Falloff, Priority, Enabled) into outLines under `<prefix>.*`.
-template <class TMod>
-static void SerializeModifierBase(const TMod& c, const char* prefix, std::vector<std::string>& outLines)
-{
-    const std::string p = std::string(prefix) + ".";
-    outLines.push_back(p + "shape = " + std::to_string(static_cast<uint32>(c.Shape)));
-    outLines.push_back(p + "radius = " + FormatFloat(c.Radius));
-    outLines.push_back(p + "rectHalfX = " + FormatFloat(c.RectHalfX));
-    outLines.push_back(p + "rectHalfZ = " + FormatFloat(c.RectHalfZ));
-    outLines.push_back(p + "falloff = " + FormatFloat(c.Falloff));
-    outLines.push_back(p + "priority = " + FormatFloat(c.Priority));
-    outLines.push_back(p + "enabled = " + (c.Enabled ? "true" : "false"));
-}
-
-// Parses a single shared base-field property; returns true if handled (even on error).
-// Pass `handled = false, outError` empty to indicate the property was unrecognized
-// (so callers can try type-specific fields next).
-template <class TMod>
-static bool ApplyModifierBaseProperty(TMod& c, std::string_view property, std::string_view value,
-                                      std::string* outError, bool& handled)
-{
-    handled = true;
-    if (property == "shape")
-    {
-        uint32 v = 0;
-        if (!ParseU32(value, v, outError)) return false;
-        if (v > 2) { if (outError) *outError = "shape must be 0-2"; return false; }
-        c.Shape = static_cast<Components::TerrainModifierShape>(v);
-        return true;
-    }
-    if (property == "radius")    return ParseF32(value, c.Radius, outError);
-    if (property == "recthalfx") return ParseF32(value, c.RectHalfX, outError);
-    if (property == "recthalfz") return ParseF32(value, c.RectHalfZ, outError);
-    if (property == "falloff")   return ParseF32(value, c.Falloff, outError);
-    if (property == "priority")  return ParseF32(value, c.Priority, outError);
-    if (property == "enabled")   return ParseBool(value, c.Enabled, outError);
-    handled = false;
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Pre-volume modifier -> modifier volume + effect (load-time migration)
-//
-// Each of the five pre-volume modifier components is semantically ONE region
-// plus ONE effect, so a scene that names them loads as the volume model and
-// re-saves in it: their schemas below parse the authored block exactly as
-// before, convert, and drop the pre-volume component. The conversion is exact —
-// the fields map one-to-one and the bake is byte-identical
-// (TerrainModifierVolumeTests' migration oracles).
-//
-// The conversion runs from ApplyProperties, the grouped hook the scene loader
-// uses, so it sees a whole component block at once and never has to guess at a
-// property it has not read yet. A lone ApplyProperty call — SceneIO's
-// per-property fallback after a malformed value, or a tool — accumulates into
-// the parse block and leaves it on the entity, where nothing reads it.
-// ---------------------------------------------------------------------------
-
-// Once per scene file, not once per modifier: a road network can hold dozens of
-// pre-volume modifiers and one report is the whole story. Keyed on the scene file
-// exactly as WarnRetiredSmoothBlend is; a load with no scene file (a tool or test
-// applying a single block) has none to key on, so it always reports.
-//
-// This is the per-scene migration warning terrain-editing-ux-design 1.2(e) assigns
-// to the retirement: the load is silent about a conversion that changes what a
-// re-save writes, and a scene nobody re-saves keeps converting on every load.
-static void WarnMigratedPreVolumeModifier(const SceneReadContext& ctx, std::string_view blockName)
-{
-    if (ctx.SceneFile != nullptr)
-    {
-        static std::mutex mutex;
-        static std::unordered_set<std::string> warned;
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!warned.emplace(ctx.SceneFile->string()).second)
-            return;
-        Logger::Log::Warning(
-            "Scene '{}': {} is a retired pre-volume terrain modifier — migrating it to a "
-            "TerrainModifierVolume plus its effect. Re-save the scene to drop the legacy block.",
-            ctx.SceneFile->string(), blockName);
-        return;
-    }
-    Logger::Log::Warning(
-        "Scene: {} is a retired pre-volume terrain modifier — migrating it to a "
-        "TerrainModifierVolume plus its effect. Re-save the scene to drop the legacy block.",
-        blockName);
-}
-
-// Shape::Spline resolved through SignedDistanceToSplineXZ, which FILLS a closed
-// spline's interior — so the exact migration of a spline-shaped modifier is
-// SplineArea. SplinePath (band only, hole kept) is the capability the pre-volume
-// model could not express and is never produced by migration.
-Components::TerrainVolumeShape MigrateShape(Components::TerrainModifierShape shape)
-{
-    switch (shape)
-    {
-    case Components::TerrainModifierShape::Rectangle:
-        return Components::TerrainVolumeShape::Rectangle;
-    case Components::TerrainModifierShape::Spline:
-        return Components::TerrainVolumeShape::SplineArea;
-    case Components::TerrainModifierShape::Circle:
-        break;
-    }
-    return Components::TerrainVolumeShape::Circle;
-}
-
-// The stack position for the next effect migrated onto this entity: one past the
-// highest already there, so several pre-volume modifiers on one entity keep the
-// order they were converted in. Shared with the editor's Add Effect so a
-// migrated stack and an authored one number their entries the same way.
+// The stack position for the next effect added to an entity: one past the highest
+// already there. Shared with the editor's Add Effect, so a loaded stack and an
+// authored one number their entries the same way.
 using TerrainECS::NextEffectStackOrder;
-
-// Write the region half of a pre-volume modifier onto the entity's volume.
-// A second pre-volume modifier on the SAME entity would overwrite the first
-// one's region: the pre-volume model let each component carry its own shape, the
-// volume model deliberately does not. That is a real (if unusual) authoring
-// shape, so it is reported rather than silently resolved.
-template <class TMod>
-void MigrateRegion(ECS::World& world, ECS::EntityHandle entity, const TMod& c)
-{
-    Components::TerrainModifierVolume vol{};
-    const auto* existing = world.GetComponent<Components::TerrainModifierVolume>(entity);
-    if (existing)
-    {
-        vol = *existing;
-        const bool sameRegion = vol.Shape == MigrateShape(c.Shape) && vol.Radius == c.Radius
-            && vol.RectHalfX == c.RectHalfX && vol.RectHalfZ == c.RectHalfZ
-            && vol.Falloff == c.Falloff && vol.Priority == c.Priority;
-        if (!sameRegion)
-        {
-            Logger::Log::Warning(
-                "Scene: entity {} carries several terrain modifiers with DIFFERENT shapes or "
-                "priorities. A modifier volume owns one region for the whole entity, so the "
-                "last one loaded wins — split them onto separate entities to keep both regions.",
-                entity.id);
-        }
-    }
-    vol.Shape = MigrateShape(c.Shape);
-    vol.Radius = c.Radius;
-    vol.RectHalfX = c.RectHalfX;
-    vol.RectHalfZ = c.RectHalfZ;
-    vol.Falloff = c.Falloff;
-    vol.Priority = c.Priority;
-    world.AddComponentImmediate(entity, vol);
-}
-
-// TerrainSplineModifier carries no shape fields — its region has always been the
-// entity's spline, and its falloff/priority are its own. Its Shape::Spline
-// resolved through SignedDistanceToSplineXZ, which FILLS a closed spline's
-// interior, so the region is SplineArea; on an open spline the two spline shapes
-// are identical, because the fill only applies to a closed one.
-//
-// The SOLE constructor of a spline modifier's region: the schema's AddDefault
-// converts a default-valued component through it rather than building a second
-// volume, so a bare block and an authored one can never mean different shapes.
-void MigrateSplineRegion(ECS::World& world, ECS::EntityHandle entity,
-                         const LegacyModifierBlocks::TerrainSplineModifier& c)
-{
-    Components::TerrainModifierVolume vol{};
-    if (const auto* existing = world.GetComponent<Components::TerrainModifierVolume>(entity))
-    {
-        vol = *existing;
-        const bool sameRegion = vol.Shape == Components::TerrainVolumeShape::SplineArea
-            && vol.Falloff == c.Falloff && vol.Priority == c.Priority;
-        if (!sameRegion)
-        {
-            Logger::Log::Warning(
-                "Scene: entity {} carries several terrain modifiers with DIFFERENT shapes or "
-                "priorities. A modifier volume owns one region for the whole entity, so the "
-                "last one loaded wins — split them onto separate entities to keep both regions.",
-                entity.id);
-        }
-    }
-    vol.Shape = Components::TerrainVolumeShape::SplineArea;
-    vol.Falloff = c.Falloff;
-    vol.Priority = c.Priority;
-    world.AddComponentImmediate(entity, vol);
-}
-
-class TerrainFlattenModifierSchema final : public ISceneComponentSchema
-{
-public:
-    std::string_view GetComponentName() const override { return "TerrainFlattenModifier"; }
-
-    bool ApplyProperties(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                         std::span<const std::pair<std::string_view, std::string_view>> props,
-                         std::string* outError, std::size_t* outFailedIndex) const override
-    {
-        for (std::size_t i = 0; i < props.size(); ++i)
-            if (!ApplyProperty(world, entity, ctx, props[i].first, props[i].second, outError))
-            {
-                if (outFailedIndex) *outFailedIndex = i;
-                return false;
-            }
-
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainFlattenModifier>(entity);
-        if (!c) return true;
-        const LegacyModifierBlocks::TerrainFlattenModifier legacy = *c;
-
-        WarnMigratedPreVolumeModifier(ctx, "TerrainFlattenModifier");
-        MigrateRegion(world, entity, legacy);
-        Components::TerrainFlattenEffect fx{};
-        fx.StackOrder = NextEffectStackOrder(world, entity);
-        fx.Enabled = legacy.Enabled;
-        // The pre-volume component IGNORED TargetHeight when UseEntityHeight was
-        // set; the effect says the same thing as a zero offset from the volume's
-        // reference height.
-        fx.UseVolumeHeight = legacy.UseEntityHeight;
-        fx.TargetHeight = legacy.UseEntityHeight ? 0.0f : legacy.TargetHeight;
-        world.AddComponentImmediate(entity, fx);
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainFlattenModifier>(entity);
-        return true;
-    }
-
-    void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
-                   std::vector<std::string>& outLines) const override
-    {
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainFlattenModifier>(entity);
-        if (!c) return;
-        SerializeModifierBase(*c, "TerrainFlattenModifier", outLines);
-        outLines.push_back(std::string("TerrainFlattenModifier.targetHeight = ") + FormatFloat(c->TargetHeight));
-        outLines.push_back(std::string("TerrainFlattenModifier.useEntityHeight = ") + (c->UseEntityHeight ? "true" : "false"));
-    }
-
-    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                       std::string_view property, std::string_view value,
-                       std::string* outError) const override
-    {
-        LegacyModifierBlocks::TerrainFlattenModifier c{};
-        if (const auto* existing = world.GetComponent<LegacyModifierBlocks::TerrainFlattenModifier>(entity))
-            c = *existing;
-
-        bool handled = false;
-        if (!ApplyModifierBaseProperty(c, property, value, outError, handled)) return false;
-        if (!handled)
-        {
-            if (property == "targetheight")
-            {
-                if (!ParseF32(value, c.TargetHeight, outError)) return false;
-            }
-            else if (property == "useentityheight")
-            {
-                if (!ParseBool(value, c.UseEntityHeight, outError)) return false;
-            }
-            else
-            {
-                return ReportUnknownField(ctx, GetComponentName(), property, outError);
-            }
-        }
-
-        world.AddComponentImmediate(entity, c);
-        return true;
-    }
-
-    // A component block with no properties means "add defaults" (SceneIO), so a
-    // bare block must land the same volume model an authored one does. It
-    // converts a default-valued component through the same region constructor
-    // the authored path uses, so the two cannot disagree about the region.
-    bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* /*outError*/) const override
-    {
-        if (!world.GetComponent<Components::TerrainModifierVolume>(entity))
-            MigrateRegion(world, entity, LegacyModifierBlocks::TerrainFlattenModifier{});
-        if (!world.GetComponent<Components::TerrainFlattenEffect>(entity))
-        {
-            Components::TerrainFlattenEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            world.AddComponentImmediate(entity, fx);
-        }
-        return true;
-    }
-
-    // Removes what this schema's load produces (the effect), and the pre-volume
-    // component if some other path put one there. The volume stays: sibling
-    // effects may still be using the region.
-    bool Remove(ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainFlattenModifier>(entity);
-        world.RemoveComponentImmediate<Components::TerrainFlattenEffect>(entity);
-        return true;
-    }
-};
-
-class TerrainNoiseModifierSchema final : public ISceneComponentSchema
-{
-public:
-    std::string_view GetComponentName() const override { return "TerrainNoiseModifier"; }
-
-    bool ApplyProperties(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                         std::span<const std::pair<std::string_view, std::string_view>> props,
-                         std::string* outError, std::size_t* outFailedIndex) const override
-    {
-        for (std::size_t i = 0; i < props.size(); ++i)
-            if (!ApplyProperty(world, entity, ctx, props[i].first, props[i].second, outError))
-            {
-                if (outFailedIndex) *outFailedIndex = i;
-                return false;
-            }
-
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainNoiseModifier>(entity);
-        if (!c) return true;
-        const LegacyModifierBlocks::TerrainNoiseModifier legacy = *c;
-
-        WarnMigratedPreVolumeModifier(ctx, "TerrainNoiseModifier");
-        MigrateRegion(world, entity, legacy);
-        Components::TerrainNoiseEffect fx{};
-        fx.StackOrder = NextEffectStackOrder(world, entity);
-        fx.Enabled = legacy.Enabled;
-        fx.Blend = legacy.Blend;
-        fx.Frequency = legacy.Frequency;
-        fx.Amplitude = legacy.Amplitude;
-        fx.Octaves = legacy.Octaves;
-        fx.Seed = legacy.Seed;
-        fx.Lacunarity = legacy.Lacunarity;
-        fx.Persistence = legacy.Persistence;
-        fx.BlendSmoothing = legacy.BlendSmoothing;
-        world.AddComponentImmediate(entity, fx);
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainNoiseModifier>(entity);
-        return true;
-    }
-
-    void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
-                   std::vector<std::string>& outLines) const override
-    {
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainNoiseModifier>(entity);
-        if (!c) return;
-        SerializeModifierBase(*c, "TerrainNoiseModifier", outLines);
-        outLines.push_back(std::string("TerrainNoiseModifier.blend = ") + std::to_string(static_cast<uint32>(c->Blend)));
-        outLines.push_back(std::string("TerrainNoiseModifier.frequency = ") + FormatFloat(c->Frequency));
-        outLines.push_back(std::string("TerrainNoiseModifier.amplitude = ") + FormatFloat(c->Amplitude));
-        outLines.push_back(std::string("TerrainNoiseModifier.octaves = ") + std::to_string(c->Octaves));
-        outLines.push_back(std::string("TerrainNoiseModifier.seed = ") + std::to_string(c->Seed));
-        outLines.push_back(std::string("TerrainNoiseModifier.lacunarity = ") + FormatFloat(c->Lacunarity));
-        outLines.push_back(std::string("TerrainNoiseModifier.persistence = ") + FormatFloat(c->Persistence));
-        outLines.push_back(std::string("TerrainNoiseModifier.blendSmoothing = ") + FormatFloat(c->BlendSmoothing));
-    }
-
-    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                       std::string_view property, std::string_view value,
-                       std::string* outError) const override
-    {
-        LegacyModifierBlocks::TerrainNoiseModifier c{};
-        if (const auto* existing = world.GetComponent<LegacyModifierBlocks::TerrainNoiseModifier>(entity))
-            c = *existing;
-
-        bool handled = false;
-        if (!ApplyModifierBaseProperty(c, property, value, outError, handled)) return false;
-        if (!handled)
-        {
-            if (property == "blend")
-            {
-                if (!ParseBlend(ctx, value, BlendSet::HeightOperators, c.Blend, outError)) return false;
-            }
-            else if (property == "frequency")   { if (!ParseF32(value, c.Frequency, outError)) return false; }
-            else if (property == "amplitude")   { if (!ParseF32(value, c.Amplitude, outError)) return false; }
-            else if (property == "octaves")     { if (!ParseU32(value, c.Octaves, outError)) return false; }
-            else if (property == "seed")        { if (!ParseU32(value, c.Seed, outError)) return false; }
-            else if (property == "lacunarity")  { if (!ParseF32(value, c.Lacunarity, outError)) return false; }
-            else if (property == "persistence") { if (!ParseF32(value, c.Persistence, outError)) return false; }
-            else if (property == "blendsmoothing") { if (!ParseF32(value, c.BlendSmoothing, outError)) return false; }
-            else
-            {
-                return ReportUnknownField(ctx, GetComponentName(), property, outError);
-            }
-        }
-
-        world.AddComponentImmediate(entity, c);
-        return true;
-    }
-
-    bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* /*outError*/) const override
-    {
-        if (!world.GetComponent<Components::TerrainModifierVolume>(entity))
-            MigrateRegion(world, entity, LegacyModifierBlocks::TerrainNoiseModifier{});
-        if (!world.GetComponent<Components::TerrainNoiseEffect>(entity))
-        {
-            Components::TerrainNoiseEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            world.AddComponentImmediate(entity, fx);
-        }
-        return true;
-    }
-
-    bool Remove(ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainNoiseModifier>(entity);
-        world.RemoveComponentImmediate<Components::TerrainNoiseEffect>(entity);
-        return true;
-    }
-};
-
-class TerrainStampModifierSchema final : public ISceneComponentSchema
-{
-public:
-    std::string_view GetComponentName() const override { return "TerrainStampModifier"; }
-
-    bool ApplyProperties(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                         std::span<const std::pair<std::string_view, std::string_view>> props,
-                         std::string* outError, std::size_t* outFailedIndex) const override
-    {
-        for (std::size_t i = 0; i < props.size(); ++i)
-            if (!ApplyProperty(world, entity, ctx, props[i].first, props[i].second, outError))
-            {
-                if (outFailedIndex) *outFailedIndex = i;
-                return false;
-            }
-
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainStampModifier>(entity);
-        if (!c) return true;
-        const LegacyModifierBlocks::TerrainStampModifier legacy = *c;
-
-        WarnMigratedPreVolumeModifier(ctx, "TerrainStampModifier");
-        MigrateRegion(world, entity, legacy);
-        Components::TerrainStampEffect fx{};
-        fx.StackOrder = NextEffectStackOrder(world, entity);
-        fx.Enabled = legacy.Enabled;
-        fx.Blend = legacy.Blend;
-        fx.HeightScale = legacy.HeightScale;
-        fx.Rotation = legacy.Rotation;
-        fx.StampAssetGuid = legacy.StampAssetGuid;
-        fx.BlendSmoothing = legacy.BlendSmoothing;
-        world.AddComponentImmediate(entity, fx);
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainStampModifier>(entity);
-        return true;
-    }
-
-    void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
-                   std::vector<std::string>& outLines) const override
-    {
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainStampModifier>(entity);
-        if (!c) return;
-        SerializeModifierBase(*c, "TerrainStampModifier", outLines);
-        outLines.push_back(std::string("TerrainStampModifier.blend = ") + std::to_string(static_cast<uint32>(c->Blend)));
-        outLines.push_back(std::string("TerrainStampModifier.heightScale = ") + FormatFloat(c->HeightScale));
-        outLines.push_back(std::string("TerrainStampModifier.rotation = ") + FormatFloat(c->Rotation));
-        outLines.push_back(std::string("TerrainStampModifier.blendSmoothing = ") + FormatFloat(c->BlendSmoothing));
-
-        if (!c->StampAssetGuid.IsNull())
-        {
-            const GUID g = c->StampAssetGuid.ToGuid();
-            outLines.push_back(std::string("TerrainStampModifier.stampAsset = \"") + g.ToString() + "\"");
-        }
-        else if (ctx.WriteEveryField)
-        {
-            outLines.push_back("TerrainStampModifier.stampAsset = 0");
-        }
-    }
-
-    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                       std::string_view property, std::string_view value,
-                       std::string* outError) const override
-    {
-        LegacyModifierBlocks::TerrainStampModifier c{};
-        if (const auto* existing = world.GetComponent<LegacyModifierBlocks::TerrainStampModifier>(entity))
-            c = *existing;
-
-        bool handled = false;
-        if (!ApplyModifierBaseProperty(c, property, value, outError, handled)) return false;
-        if (!handled)
-        {
-            if (property == "blend")
-            {
-                if (!ParseBlend(ctx, value, BlendSet::HeightOperators, c.Blend, outError)) return false;
-            }
-            else if (property == "heightscale") { if (!ParseF32(value, c.HeightScale, outError)) return false; }
-            else if (property == "rotation")    { if (!ParseF32(value, c.Rotation, outError)) return false; }
-            else if (property == "blendsmoothing") { if (!ParseF32(value, c.BlendSmoothing, outError)) return false; }
-            else if (property == "stampasset")
-            {
-                SceneValue sv{};
-                if (!ParseValue(value, sv, outError)) return false;
-                if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
-                {
-                    c.StampAssetGuid.Clear();
-                }
-                else if (sv.Kind == SceneValueKind::String)
-                {
-                    try
-                    {
-                        GUID g(sv.StringValue);
-                        c.StampAssetGuid.Set(g);
-                    }
-                    catch (...)
-                    {
-                        if (outError) *outError = "stampAsset must be a GUID string";
-                        return false;
-                    }
-                }
-                else
-                {
-                    if (outError) *outError = "stampAsset must be a GUID string";
-                    return false;
-                }
-            }
-            else
-            {
-                return ReportUnknownField(ctx, GetComponentName(), property, outError);
-            }
-        }
-
-        world.AddComponentImmediate(entity, c);
-        return true;
-    }
-
-    void EnumerateAssetReferences(const ECS::World& world,
-                                  ECS::EntityHandle entity,
-                                  const AssetRefVisitor& visitor) const override
-    {
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainStampModifier>(entity);
-        if (!c || !visitor)
-            return;
-
-        const GUID g = c->StampAssetGuid.ToGuid();
-        if (g.IsNull())
-            return;
-        // Masks are Texture assets by contract.
-        visitor(g, AssetType::Texture, std::string_view{}, "stampasset");
-    }
-
-    bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* /*outError*/) const override
-    {
-        if (!world.GetComponent<Components::TerrainModifierVolume>(entity))
-            MigrateRegion(world, entity, LegacyModifierBlocks::TerrainStampModifier{});
-        if (!world.GetComponent<Components::TerrainStampEffect>(entity))
-        {
-            Components::TerrainStampEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            world.AddComponentImmediate(entity, fx);
-        }
-        return true;
-    }
-
-    bool Remove(ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainStampModifier>(entity);
-        world.RemoveComponentImmediate<Components::TerrainStampEffect>(entity);
-        return true;
-    }
-};
-
-class TerrainPaintLayerModifierSchema final : public ISceneComponentSchema
-{
-public:
-    std::string_view GetComponentName() const override { return "TerrainPaintLayerModifier"; }
-
-    bool ApplyProperties(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                         std::span<const std::pair<std::string_view, std::string_view>> props,
-                         std::string* outError, std::size_t* outFailedIndex) const override
-    {
-        for (std::size_t i = 0; i < props.size(); ++i)
-            if (!ApplyProperty(world, entity, ctx, props[i].first, props[i].second, outError))
-            {
-                if (outFailedIndex) *outFailedIndex = i;
-                return false;
-            }
-
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainPaintLayerModifier>(entity);
-        if (!c) return true;
-        const LegacyModifierBlocks::TerrainPaintLayerModifier legacy = *c;
-
-        WarnMigratedPreVolumeModifier(ctx, "TerrainPaintLayerModifier");
-        MigrateRegion(world, entity, legacy);
-        Components::TerrainPaintLayerEffect fx{};
-        fx.StackOrder = NextEffectStackOrder(world, entity);
-        fx.Enabled = legacy.Enabled;
-        fx.LayerIndex = legacy.LayerIndex;
-        fx.Strength = legacy.Strength;
-        fx.Replace = legacy.Replace;
-        world.AddComponentImmediate(entity, fx);
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainPaintLayerModifier>(entity);
-        return true;
-    }
-
-    void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
-                   std::vector<std::string>& outLines) const override
-    {
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainPaintLayerModifier>(entity);
-        if (!c) return;
-        SerializeModifierBase(*c, "TerrainPaintLayerModifier", outLines);
-        outLines.push_back(std::string("TerrainPaintLayerModifier.layerIndex = ") + std::to_string(c->LayerIndex));
-        outLines.push_back(std::string("TerrainPaintLayerModifier.strength = ") + FormatFloat(c->Strength));
-        outLines.push_back(std::string("TerrainPaintLayerModifier.replace = ") + (c->Replace ? "true" : "false"));
-    }
-
-    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                       std::string_view property, std::string_view value,
-                       std::string* outError) const override
-    {
-        LegacyModifierBlocks::TerrainPaintLayerModifier c{};
-        if (const auto* existing = world.GetComponent<LegacyModifierBlocks::TerrainPaintLayerModifier>(entity))
-            c = *existing;
-
-        bool handled = false;
-        if (!ApplyModifierBaseProperty(c, property, value, outError, handled)) return false;
-        if (!handled)
-        {
-            if (property == "layerindex") { if (!ParseU32(value, c.LayerIndex, outError)) return false; c.LayerIndex = std::min(c.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
-            else if (property == "strength") { if (!ParseF32(value, c.Strength, outError)) return false; }
-            else if (property == "replace")  { if (!ParseBool(value, c.Replace, outError)) return false; }
-            else
-            {
-                return ReportUnknownField(ctx, GetComponentName(), property, outError);
-            }
-        }
-
-        world.AddComponentImmediate(entity, c);
-        return true;
-    }
-
-    bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* /*outError*/) const override
-    {
-        if (!world.GetComponent<Components::TerrainModifierVolume>(entity))
-            MigrateRegion(world, entity, LegacyModifierBlocks::TerrainPaintLayerModifier{});
-        if (!world.GetComponent<Components::TerrainPaintLayerEffect>(entity))
-        {
-            Components::TerrainPaintLayerEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            world.AddComponentImmediate(entity, fx);
-        }
-        return true;
-    }
-
-    bool Remove(ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainPaintLayerModifier>(entity);
-        world.RemoveComponentImmediate<Components::TerrainPaintLayerEffect>(entity);
-        return true;
-    }
-};
-
-// TerrainSplineModifier does NOT share GE_TERRAIN_MODIFIER_COMMON_FIELDS — its
-// shape is implicit (the SplineComponent's path) so it has its own reduced
-// field set: Blend, Falloff, Priority, HeightOffset, Flatten, Enabled, plus
-// PaintLayer/LayerIndex/Strength for optional layer painting.
-class TerrainSplineModifierSchema final : public ISceneComponentSchema
-{
-public:
-    std::string_view GetComponentName() const override { return "TerrainSplineModifier"; }
-
-    bool ApplyProperties(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                         std::span<const std::pair<std::string_view, std::string_view>> props,
-                         std::string* outError, std::size_t* outFailedIndex) const override
-    {
-        for (std::size_t i = 0; i < props.size(); ++i)
-            if (!ApplyProperty(world, entity, ctx, props[i].first, props[i].second, outError))
-            {
-                if (outFailedIndex) *outFailedIndex = i;
-                return false;
-            }
-
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainSplineModifier>(entity);
-        if (!c) return true;
-        const LegacyModifierBlocks::TerrainSplineModifier legacy = *c;
-
-        WarnMigratedPreVolumeModifier(ctx, "TerrainSplineModifier");
-        MigrateSplineRegion(world, entity, legacy);
-        if (legacy.Flatten)
-        {
-            // Flatten to the spline's own Y at the closest point, offset by
-            // HeightOffset — exactly what the volume's reference height means.
-            Components::TerrainFlattenEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            fx.Enabled = legacy.Enabled;
-            fx.UseVolumeHeight = true;
-            fx.TargetHeight = legacy.HeightOffset;
-            world.AddComponentImmediate(entity, fx);
-        }
-        else
-        {
-            // Offset mode always accumulated, whatever Blend said.
-            Components::TerrainHeightOffsetEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            fx.Enabled = legacy.Enabled;
-            fx.Offset = legacy.HeightOffset;
-            fx.Blend = Components::TerrainModifierBlend::Add;
-            world.AddComponentImmediate(entity, fx);
-        }
-        if (legacy.PaintLayer)
-        {
-            Components::TerrainPaintLayerEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            fx.Enabled = legacy.Enabled;
-            fx.LayerIndex = legacy.PaintLayerIndex;
-            fx.Strength = legacy.PaintStrength;
-            // Spline painting replaced the layer so grass masks could exclude the path.
-            fx.Replace = true;
-            world.AddComponentImmediate(entity, fx);
-        }
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainSplineModifier>(entity);
-        return true;
-    }
-
-    void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
-                   std::vector<std::string>& outLines) const override
-    {
-        const auto* c = world.GetComponent<LegacyModifierBlocks::TerrainSplineModifier>(entity);
-        if (!c) return;
-        outLines.push_back(std::string("TerrainSplineModifier.blend = ") + std::to_string(static_cast<uint32>(c->Blend)));
-        outLines.push_back(std::string("TerrainSplineModifier.falloff = ") + FormatFloat(c->Falloff));
-        outLines.push_back(std::string("TerrainSplineModifier.priority = ") + FormatFloat(c->Priority));
-        outLines.push_back(std::string("TerrainSplineModifier.heightOffset = ") + FormatFloat(c->HeightOffset));
-        outLines.push_back(std::string("TerrainSplineModifier.flatten = ") + (c->Flatten ? "true" : "false"));
-        outLines.push_back(std::string("TerrainSplineModifier.enabled = ") + (c->Enabled ? "true" : "false"));
-        outLines.push_back(std::string("TerrainSplineModifier.paintLayer = ") + (c->PaintLayer ? "true" : "false"));
-        outLines.push_back(std::string("TerrainSplineModifier.paintLayerIndex = ") + std::to_string(c->PaintLayerIndex));
-        outLines.push_back(std::string("TerrainSplineModifier.paintStrength = ") + FormatFloat(c->PaintStrength));
-    }
-
-    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                       std::string_view property, std::string_view value,
-                       std::string* outError) const override
-    {
-        LegacyModifierBlocks::TerrainSplineModifier c{};
-        if (const auto* existing = world.GetComponent<LegacyModifierBlocks::TerrainSplineModifier>(entity))
-            c = *existing;
-
-        if (property == "blend")
-        {
-            if (!ParseBlend(ctx, value, BlendSet::HeightOperators, c.Blend, outError)) return false;
-        }
-        else if (property == "falloff")         { if (!ParseF32(value, c.Falloff, outError)) return false; }
-        else if (property == "priority")        { if (!ParseF32(value, c.Priority, outError)) return false; }
-        else if (property == "heightoffset")    { if (!ParseF32(value, c.HeightOffset, outError)) return false; }
-        else if (property == "flatten")         { if (!ParseBool(value, c.Flatten, outError)) return false; }
-        else if (property == "enabled")         { if (!ParseBool(value, c.Enabled, outError)) return false; }
-        else if (property == "paintlayer")      { if (!ParseBool(value, c.PaintLayer, outError)) return false; }
-        else if (property == "paintlayerindex") { if (!ParseU32(value, c.PaintLayerIndex, outError)) return false; c.PaintLayerIndex = std::min(c.PaintLayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
-        else if (property == "paintstrength")   { if (!ParseF32(value, c.PaintStrength, outError)) return false; }
-        else
-        {
-            return ReportUnknownField(ctx, GetComponentName(), property, outError);
-        }
-
-        world.AddComponentImmediate(entity, c);
-        return true;
-    }
-
-    // A bare "TerrainSplineModifier" block adds the volume model, so the editor
-    // and prefab overrides create what a scene load produces. It converts a
-    // default-valued component through the same region constructor the authored
-    // path uses, so the two cannot disagree about the region's shape.
-    bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* /*outError*/) const override
-    {
-        if (!world.GetComponent<Components::TerrainModifierVolume>(entity))
-            MigrateSplineRegion(world, entity, LegacyModifierBlocks::TerrainSplineModifier{});
-        if (!world.GetComponent<Components::TerrainFlattenEffect>(entity))
-        {
-            Components::TerrainFlattenEffect fx{};
-            fx.StackOrder = NextEffectStackOrder(world, entity);
-            world.AddComponentImmediate(entity, fx);
-        }
-        return true;
-    }
-
-    bool Remove(ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        world.RemoveComponentImmediate<LegacyModifierBlocks::TerrainSplineModifier>(entity);
-        world.RemoveComponentImmediate<Components::TerrainFlattenEffect>(entity);
-        world.RemoveComponentImmediate<Components::TerrainHeightOffsetEffect>(entity);
-        return true;
-    }
-};
 
 // TerrainSculptZone / TerrainPaintZone / TerrainColorZone are payload-backed
 // transformable zones (edit-pipeline §3.2). They share no fields with the
@@ -1804,7 +855,7 @@ bool ParseZonePayloadRef(std::string_view value, Components::AssetRef<AssetType:
 {
     SceneValue sv{};
     if (!ParseValue(value, sv, outError)) return false;
-    if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+    if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
     {
         ref.Clear();
         return true;
@@ -1843,13 +894,12 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainSculptZone c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainSculptZone>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainSculptZone>(entity));
 
-        if (property == "extentx")       { if (!ParseF32(value, c.ExtentX, outError)) return false; }
-        else if (property == "extentz")  { if (!ParseF32(value, c.ExtentZ, outError)) return false; }
-        else if (property == "falloff")  { if (!ParseF32(value, c.Falloff, outError)) return false; }
-        else if (property == "priority") { if (!ParseF32(value, c.Priority, outError)) return false; }
+        if (property == "extentx")       { if (!ParseFloat(value, c.ExtentX, outError)) return false; }
+        else if (property == "extentz")  { if (!ParseFloat(value, c.ExtentZ, outError)) return false; }
+        else if (property == "falloff")  { if (!ParseFloat(value, c.Falloff, outError)) return false; }
+        else if (property == "priority") { if (!ParseFloat(value, c.Priority, outError)) return false; }
         else if (property == "blend")
         {
             if (!ParseBlend(ctx, value, BlendSet::HeightOperators, c.Blend, outError)) return false;
@@ -1914,15 +964,14 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainPaintZone c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainPaintZone>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainPaintZone>(entity));
 
-        if (property == "extentx")         { if (!ParseF32(value, c.ExtentX, outError)) return false; }
-        else if (property == "extentz")    { if (!ParseF32(value, c.ExtentZ, outError)) return false; }
-        else if (property == "falloff")    { if (!ParseF32(value, c.Falloff, outError)) return false; }
-        else if (property == "priority")   { if (!ParseF32(value, c.Priority, outError)) return false; }
-        else if (property == "layerindex") { if (!ParseU32(value, c.LayerIndex, outError)) return false; c.LayerIndex = std::min(c.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
-        else if (property == "strength")   { if (!ParseF32(value, c.Strength, outError)) return false; }
+        if (property == "extentx")         { if (!ParseFloat(value, c.ExtentX, outError)) return false; }
+        else if (property == "extentz")    { if (!ParseFloat(value, c.ExtentZ, outError)) return false; }
+        else if (property == "falloff")    { if (!ParseFloat(value, c.Falloff, outError)) return false; }
+        else if (property == "priority")   { if (!ParseFloat(value, c.Priority, outError)) return false; }
+        else if (property == "layerindex") { if (!ParseInteger(value, c.LayerIndex, outError)) return false; c.LayerIndex = std::min(c.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
+        else if (property == "strength")   { if (!ParseFloat(value, c.Strength, outError)) return false; }
         else if (property == "payload")
         {
             if (!ParseZonePayloadRef(value, c.PayloadRef, outError)) return false;
@@ -1981,13 +1030,12 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainColorZone c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainColorZone>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainColorZone>(entity));
 
-        if (property == "extentx")       { if (!ParseF32(value, c.ExtentX, outError)) return false; }
-        else if (property == "extentz")  { if (!ParseF32(value, c.ExtentZ, outError)) return false; }
-        else if (property == "falloff")  { if (!ParseF32(value, c.Falloff, outError)) return false; }
-        else if (property == "priority") { if (!ParseF32(value, c.Priority, outError)) return false; }
+        if (property == "extentx")       { if (!ParseFloat(value, c.ExtentX, outError)) return false; }
+        else if (property == "extentz")  { if (!ParseFloat(value, c.ExtentZ, outError)) return false; }
+        else if (property == "falloff")  { if (!ParseFloat(value, c.Falloff, outError)) return false; }
+        else if (property == "priority") { if (!ParseFloat(value, c.Priority, outError)) return false; }
         else if (property == "payload")
         {
             if (!ParseZonePayloadRef(value, c.PayloadRef, outError)) return false;
@@ -2053,13 +1101,12 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainModifierVolume c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainModifierVolume>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainModifierVolume>(entity));
 
         if (property == "shape")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v > static_cast<uint32>(Components::TerrainVolumeShape::Global))
             {
                 if (outError) *outError = "shape must be 0-4";
@@ -2067,14 +1114,14 @@ public:
             }
             c.Shape = static_cast<Components::TerrainVolumeShape>(v);
         }
-        else if (property == "radius")        { if (!ParseF32(value, c.Radius, outError)) return false; }
-        else if (property == "recthalfx")     { if (!ParseF32(value, c.RectHalfX, outError)) return false; }
-        else if (property == "recthalfz")     { if (!ParseF32(value, c.RectHalfZ, outError)) return false; }
-        else if (property == "falloff")       { if (!ParseF32(value, c.Falloff, outError)) return false; }
-        else if (property == "falloffinward") { if (!ParseF32(value, c.FalloffInward, outError)) return false; }
-        else if (property == "stationspacing"){ if (!ParseF32(value, c.StationSpacing, outError)) return false; }
-        else if (property == "weight")        { if (!ParseF32(value, c.Weight, outError)) return false; }
-        else if (property == "priority")      { if (!ParseF32(value, c.Priority, outError)) return false; }
+        else if (property == "radius")        { if (!ParseFloat(value, c.Radius, outError)) return false; }
+        else if (property == "recthalfx")     { if (!ParseFloat(value, c.RectHalfX, outError)) return false; }
+        else if (property == "recthalfz")     { if (!ParseFloat(value, c.RectHalfZ, outError)) return false; }
+        else if (property == "falloff")       { if (!ParseFloat(value, c.Falloff, outError)) return false; }
+        else if (property == "falloffinward") { if (!ParseFloat(value, c.FalloffInward, outError)) return false; }
+        else if (property == "stationspacing"){ if (!ParseFloat(value, c.StationSpacing, outError)) return false; }
+        else if (property == "weight")        { if (!ParseFloat(value, c.Weight, outError)) return false; }
+        else if (property == "priority")      { if (!ParseFloat(value, c.Priority, outError)) return false; }
         else { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
 
         world.AddComponentImmediate(entity, c);
@@ -2113,10 +1160,18 @@ static bool ApplyEffectBaseProperty(TEffect& c, std::string_view property, std::
     handled = true;
     if (property == "stackorder")
     {
-        uint32 v = 0;
-        if (!ParseU32(value, v, outError)) return false;
-        c.StackOrder = static_cast<int32>(v);
-        return true;
+        switch (ParseIntegerToken(value, c.StackOrder))
+        {
+        case IntegerTokenResult::Ok:
+            return true;
+        case IntegerTokenResult::OutOfRange:
+            if (outError) *outError = "stackOrder must be from -2147483648 to 2147483647";
+            return false;
+        case IntegerTokenResult::Malformed:
+            break;
+        }
+        if (outError) *outError = "stackOrder must be a whole number, for example stackOrder = 3";
+        return false;
     }
     if (property == "enabled") return ParseBool(value, c.Enabled, outError);
     handled = false;
@@ -2124,8 +1179,7 @@ static bool ApplyEffectBaseProperty(TEffect& c, std::string_view property, std::
 }
 
 // Writes a quoted pool-group name into the fixed field. Shared by every poolable
-// effect's schema and by the retired corridor schema that folds into the
-// flatten, so no authoring route can disagree about the bound.
+// effect's schema, so no authoring route can disagree about the bound.
 template <typename TEffect>
 static bool ApplyEffectPoolGroup(TEffect& c, std::string_view value,
                                  std::string* outError)
@@ -2149,25 +1203,6 @@ static bool ApplyEffectPoolGroup(TEffect& c, std::string_view value,
     std::memset(c.PoolGroup, 0, sizeof(c.PoolGroup));
     std::memcpy(c.PoolGroup, s.data(), s.size());
     return true;
-}
-
-// The flatten slot a retired corridor's fold owns for the current load. Shared by
-// the flatten's own schema and the retired corridor schema so the route-wins rule
-// cannot depend on which block the file lists first: the fold claims the slot,
-// and the flatten schema drops later blocks for a claimed slot.
-static SceneReadContext::RetiredFoldClaim* FindFlattenFoldClaim(const SceneReadContext& ctx,
-                                                                ECS::EntityHandle entity)
-{
-    const auto byName = ctx.RetiredFoldClaims.find("TerrainFlattenEffect");
-    if (byName == ctx.RetiredFoldClaims.end())
-        return nullptr;
-    const auto byEntity = byName->second.find(entity.id);
-    return byEntity == byName->second.end() ? nullptr : &byEntity->second;
-}
-
-static void ClaimFlattenFoldSlot(const SceneReadContext& ctx, ECS::EntityHandle entity)
-{
-    ctx.RetiredFoldClaims["TerrainFlattenEffect"][entity.id];
 }
 
 class TerrainFlattenEffectSchema final : public ISceneComponentSchema
@@ -2198,36 +1233,17 @@ public:
                        std::string_view property, std::string_view value,
                        std::string* outError) const override
     {
-        // A retired corridor's fold owns this slot for the rest of the load: the
-        // entity carried both components, the route won, and applying this block
-        // would hand the slot back. Dropped with one warning, not an error — the
-        // scene still loads, exactly as the route-wins warning says it does.
-        if (auto* claim = FindFlattenFoldClaim(ctx, entity))
-        {
-            if (!claim->Warned)
-            {
-                Logger::Log::Warning(
-                    "Scene: entity {} carries both a retired TerrainCorridorEffect and a "
-                    "TerrainFlattenEffect. One volume holds one flatten, so the route wins — the "
-                    "TerrainFlattenEffect block is dropped. Move one of them to its own volume.",
-                    entity.id);
-                claim->Warned = true;
-            }
-            return true;
-        }
-
         Components::TerrainFlattenEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainFlattenEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainFlattenEffect>(entity));
 
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
         if (!handled)
         {
-            if (property == "targetheight")         { if (!ParseF32(value, c.TargetHeight, outError)) return false; }
+            if (property == "targetheight")         { if (!ParseFloat(value, c.TargetHeight, outError)) return false; }
             else if (property == "usevolumeheight") { if (!ParseBool(value, c.UseVolumeHeight, outError)) return false; }
             else if (property == "blend")           { if (!ParseBlend(ctx, value, BlendSet::HeightOperatorsAndPool, c.Blend, outError)) return false; }
-            else if (property == "blendsmoothing")  { if (!ParseF32(value, c.BlendSmoothing, outError)) return false; }
+            else if (property == "blendsmoothing")  { if (!ParseFloat(value, c.BlendSmoothing, outError)) return false; }
             else if (property == "poolgroup")       { if (!ApplyEffectPoolGroup(c, value, outError)) return false; }
             else if (property == "respectclaims")   { if (!ParseBool(value, c.RespectClaims, outError)) return false; }
             else { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
@@ -2253,155 +1269,6 @@ public:
     }
 };
 
-// Once per scene file rather than once per corridor or once per property: a road
-// network can hold dozens of routes and one report is the whole story, so the
-// entity named is the first one the load reached. Same shape, and same reason, as
-// WarnRetiredSmoothBlend above. A load with no scene file (a tool or test
-// applying a single component block) has no file to key on, so it always reports.
-static void WarnRetiredCorridorEffect(const SceneReadContext& ctx, ECS::EntityHandle entity)
-{
-    if (ctx.SceneFile != nullptr)
-    {
-        static std::mutex mutex;
-        static std::unordered_set<std::string> warned;
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!warned.emplace(ctx.SceneFile->string()).second)
-            return;
-        Logger::Log::Warning(
-            "Scene '{}': TerrainCorridorEffect is retired (entity {}, and any other route in this "
-            "scene). It loads as a Flatten effect whose blend is Average — the same pooled grade, "
-            "on the volume's own geometry — with its station spacing on the Terrain Modifier "
-            "Volume. Saving rewrites the scene in that form.",
-            ctx.SceneFile->string(), entity.id);
-        return;
-    }
-    Logger::Log::Warning(
-        "Scene: TerrainCorridorEffect is retired (entity {}). It loads as a Flatten effect whose "
-        "blend is Average — the same pooled grade, on the volume's own geometry — with its station "
-        "spacing on the Terrain Modifier Volume. Saving rewrites the scene in that form.",
-        entity.id);
-}
-
-// The flatten a retired corridor folds into, at whatever stage of the fold the
-// entity has reached.
-//
-// Seeded with the CORRIDOR's defaults, not the flatten's: text that omits a
-// property meant the corridor's default, and the two components disagree about
-// two of them — a corridor followed its route's own heights and stopped at
-// claimed ground unless told otherwise, while a flatten defaults to neither.
-//
-// The load's claim on the flatten slot is what says a flatten already on the
-// entity is this same fold in progress. An UNCLAIMED existing flatten — any
-// blend, Average included — was authored, and the entity carried a corridor AND
-// a flatten, which one component of a type per entity cannot express: the route
-// wins, loudly. The claim also covers the reverse block order: the flatten's own
-// schema drops its block on a claimed slot, so the outcome does not depend on
-// which block the file lists first.
-static Components::TerrainFlattenEffect FoldedCorridorFlatten(const ECS::World& world,
-                                                              ECS::EntityHandle entity,
-                                                              bool foldInProgress)
-{
-    const auto* existing = world.GetComponent<Components::TerrainFlattenEffect>(entity);
-    if (existing && foldInProgress)
-        return *existing;
-
-    if (existing)
-        Logger::Log::Warning(
-            "Scene: entity {} carries both a retired TerrainCorridorEffect and a "
-            "TerrainFlattenEffect. One volume holds one flatten, so the route replaces it — the "
-            "flatten's target height {} is dropped. Move one of them to its own volume.",
-            entity.id, existing->TargetHeight);
-
-    Components::TerrainFlattenEffect c{};
-    c.Blend = Components::TerrainModifierBlend::Average;
-    c.UseVolumeHeight = true;  // the corridor's UseRouteHeight default
-    c.RespectClaims = true;    // the corridor's RespectClaims default
-    return c;
-}
-
-// TerrainCorridorEffect is RETIRED: the corridor dissolved into a Flatten effect
-// whose blend is Average, plus the volume's own StationSpacing. The schema keeps
-// the retired component NAME so scene text written before the dissolution still
-// parses, and translates it on the way in.
-//
-// It serializes NOTHING. The entity holds a flatten after the fold, and the
-// flatten's own schema writes it — which is exactly what makes a load-then-save
-// round trip carry the route forward in the new form instead of dropping it.
-//
-// The same shape as the retired Smooth blend (WarnRetiredSmoothBlend): a loader
-// translation of old text, not a compatibility path in the engine. No TerrainCorridorEffect
-// component type exists, nothing in the bake branches on one, and a re-saved
-// scene contains no trace of it.
-class TerrainCorridorEffectSchema final : public ISceneComponentSchema
-{
-public:
-    std::string_view GetComponentName() const override { return "TerrainCorridorEffect"; }
-
-    void Serialize(const ECS::World& /*world*/, ECS::EntityHandle /*entity*/,
-                   const SceneWriteContext& /*ctx*/,
-                   std::vector<std::string>& /*outLines*/) const override
-    {
-    }
-
-    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
-                       std::string_view property, std::string_view value,
-                       std::string* outError) const override
-    {
-        // stationSpacing is GEOMETRY and belongs to the volume, so it lands there
-        // rather than on the effect. Fetch-or-default because a saved scene writes
-        // component blocks in name order and TerrainCorridorEffect sorts BEFORE
-        // TerrainModifierVolume: the volume block applies on top of this one and
-        // leaves the spacing alone, so the value survives either arrival order.
-        if (property == "stationspacing")
-        {
-            Components::TerrainModifierVolume vol{};
-            if (const auto* existing = world.GetComponent<Components::TerrainModifierVolume>(entity))
-                vol = *existing;
-            if (!ParseF32(value, vol.StationSpacing, outError)) return false;
-            WarnRetiredCorridorEffect(ctx, entity);
-            world.AddComponentImmediate(entity, vol);
-            return true;
-        }
-
-        Components::TerrainFlattenEffect c =
-            FoldedCorridorFlatten(world, entity, FindFlattenFoldClaim(ctx, entity) != nullptr);
-
-        bool handled = false;
-        if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
-        if (!handled)
-        {
-            // The corridor's field names, mapped onto the flatten's. Its blend was
-            // never authored — every corridor pooled — so the fold pins Average.
-            if (property == "group")               { if (!ApplyEffectPoolGroup(c, value, outError)) return false; }
-            else if (property == "targetheight")   { if (!ParseF32(value, c.TargetHeight, outError)) return false; }
-            else if (property == "userouteheight") { if (!ParseBool(value, c.UseVolumeHeight, outError)) return false; }
-            else if (property == "respectclaims")  { if (!ParseBool(value, c.RespectClaims, outError)) return false; }
-            else { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
-        }
-
-        WarnRetiredCorridorEffect(ctx, entity);
-        ClaimFlattenFoldSlot(ctx, entity);
-        world.AddComponentImmediate(entity, c);
-        return true;
-    }
-
-    // A retired component is never ADDED — the picker offers the flatten instead —
-    // and there is nothing on the entity for a Remove to take off.
-    bool AddDefault(ECS::World& /*world*/, ECS::EntityHandle /*entity*/,
-                    std::string* outError) const override
-    {
-        if (outError)
-            *outError = "TerrainCorridorEffect is retired. Add a Flatten effect and set its blend "
-                        "to Average to pool it with the other routes.";
-        return false;
-    }
-
-    bool Remove(ECS::World& /*world*/, ECS::EntityHandle /*entity*/) const override
-    {
-        return true;
-    }
-};
-
 class TerrainGroundClaimEffectSchema final : public ISceneComponentSchema
 {
 public:
@@ -2423,14 +1290,13 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainGroundClaimEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainGroundClaimEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainGroundClaimEffect>(entity));
 
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
         if (!handled)
         {
-            if (property == "strength") { if (!ParseF32(value, c.Strength, outError)) return false; }
+            if (property == "strength") { if (!ParseFloat(value, c.Strength, outError)) return false; }
             else { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
         }
 
@@ -2476,7 +1342,7 @@ public:
                        std::string_view value, std::string* outError) const override
     {
         Components::TerrainGrassEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainGrassEffect>(entity)) c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainGrassEffect>(entity));
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
         if (!handled)
@@ -2485,9 +1351,9 @@ public:
                              property == "densityscale" ? &c.DensityScale :
                              property == "grounddarkeningscale" ? &c.GroundDarkeningScale : nullptr;
             if (!field) { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
-            if (!ParseF32(value, *field, outError)) return false;
-            if (!std::isfinite(*field)) { if (outError) *outError = "Grass scale must be finite"; return false; }
-            *field = Components::ClampTerrainGrassEffectScale(*field);
+            float32 parsed = 0.0f;
+            if (!ParseFiniteFloat(value, parsed, outError)) return false;
+            *field = Components::ClampTerrainGrassEffectScale(parsed);
         }
         world.AddComponentImmediate(entity, c);
         return true;
@@ -2532,7 +1398,7 @@ public:
                        std::string_view value, std::string* outError) const override
     {
         Components::TerrainColorEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainColorEffect>(entity)) c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainColorEffect>(entity));
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
         if (!handled)
@@ -2542,9 +1408,9 @@ public:
                              property == "colorb" ? &c.Color.b :
                              property == "strength" ? &c.Strength : nullptr;
             if (!field) { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
-            if (!ParseF32(value, *field, outError)) return false;
-            if (!std::isfinite(*field)) { if (outError) *outError = "Color effect values must be finite"; return false; }
-            *field = Components::ClampTerrainColorEffectValue(*field);
+            float32 parsed = 0.0f;
+            if (!ParseFiniteFloat(value, parsed, outError)) return false;
+            *field = Components::ClampTerrainColorEffectValue(parsed);
         }
         world.AddComponentImmediate(entity, c);
         return true;
@@ -2591,19 +1457,18 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainHeightOffsetEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainHeightOffsetEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainHeightOffsetEffect>(entity));
 
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
         if (!handled)
         {
-            if (property == "offset") { if (!ParseF32(value, c.Offset, outError)) return false; }
+            if (property == "offset") { if (!ParseFloat(value, c.Offset, outError)) return false; }
             else if (property == "blend")
             {
                 if (!ParseBlend(ctx, value, BlendSet::HeightOperatorsAndPool, c.Blend, outError)) return false;
             }
-            else if (property == "blendsmoothing") { if (!ParseF32(value, c.BlendSmoothing, outError)) return false; }
+            else if (property == "blendsmoothing") { if (!ParseFloat(value, c.BlendSmoothing, outError)) return false; }
             else if (property == "poolgroup") { if (!ApplyEffectPoolGroup(c, value, outError)) return false; }
             else if (property == "respectclaims") { if (!ParseBool(value, c.RespectClaims, outError)) return false; }
             else { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
@@ -2644,7 +1509,7 @@ public:
         outLines.push_back(std::string("TerrainNoiseEffect.blend = ") + std::to_string(static_cast<uint32>(c->Blend)));
         outLines.push_back(std::string("TerrainNoiseEffect.mode = ") + std::to_string(static_cast<uint32>(c->Mode)));
         outLines.push_back(std::string("TerrainNoiseEffect.preset = ") + std::to_string(static_cast<uint32>(c->Preset)));
-        outLines.push_back(std::string("TerrainNoiseEffect.frequency = ") + FormatFloat(c->Frequency));
+        outLines.push_back(std::string("TerrainNoiseEffect.featureSize = ") + FormatFloat(c->FeatureSize));
         outLines.push_back(std::string("TerrainNoiseEffect.amplitude = ") + FormatFloat(c->Amplitude));
         outLines.push_back(std::string("TerrainNoiseEffect.octaves = ") + std::to_string(c->Octaves));
         outLines.push_back(std::string("TerrainNoiseEffect.seed = ") + std::to_string(c->Seed));
@@ -2668,8 +1533,7 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainNoiseEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainNoiseEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainNoiseEffect>(entity));
 
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
@@ -2682,7 +1546,7 @@ public:
             else if (property == "mode")
             {
                 uint32 v = 0;
-                if (!ParseU32(value, v, outError)) return false;
+                if (!ParseInteger(value, v, outError)) return false;
                 if (v > static_cast<uint32>(Components::TerrainNoiseMode::Generated))
                 {
                     if (outError) *outError = "mode must be 0 (Displace) or 1 (Generated)";
@@ -2693,7 +1557,7 @@ public:
             else if (property == "preset")
             {
                 uint32 v = 0;
-                if (!ParseU32(value, v, outError)) return false;
+                if (!ParseInteger(value, v, outError)) return false;
                 if (v > static_cast<uint32>(Components::TerrainNoisePreset::Rugged))
                 {
                     if (outError) *outError = "preset must be 0 (Rolling), 1 (Smooth) or 2 (Rugged)";
@@ -2701,20 +1565,20 @@ public:
                 }
                 c.Preset = static_cast<Components::TerrainNoisePreset>(v);
             }
-            else if (property == "frequency")   { if (!ParseF32(value, c.Frequency, outError)) return false; }
-            else if (property == "amplitude")   { if (!ParseF32(value, c.Amplitude, outError)) return false; }
-            else if (property == "octaves")     { if (!ParseU32(value, c.Octaves, outError)) return false; }
-            else if (property == "seed")        { if (!ParseU32(value, c.Seed, outError)) return false; }
-            else if (property == "lacunarity")  { if (!ParseF32(value, c.Lacunarity, outError)) return false; }
-            else if (property == "persistence") { if (!ParseF32(value, c.Persistence, outError)) return false; }
-            else if (property == "blendsmoothing") { if (!ParseF32(value, c.BlendSmoothing, outError)) return false; }
-            else if (property == "erosionstrength")     { if (!ParseF32(value, c.ErosionStrength, outError)) return false; }
-            else if (property == "erosionoctaves")      { if (!ParseU32(value, c.ErosionOctaves, outError)) return false; }
-            else if (property == "erosionfrequency")    { if (!ParseF32(value, c.ErosionFrequency, outError)) return false; }
-            else if (property == "erosiondetail")       { if (!ParseF32(value, c.ErosionDetail, outError)) return false; }
-            else if (property == "erosiongullyweight")  { if (!ParseF32(value, c.ErosionGullyWeight, outError)) return false; }
-            else if (property == "erosionedgerounding") { if (!ParseF32(value, c.ErosionEdgeRounding, outError)) return false; }
-            else if (property == "erosionfade")         { if (!ParseF32(value, c.ErosionFade, outError)) return false; }
+            else if (property == "featuresize") { if (!ParseFloat(value, c.FeatureSize, outError)) return false; }
+            else if (property == "amplitude")   { if (!ParseFloat(value, c.Amplitude, outError)) return false; }
+            else if (property == "octaves")     { if (!ParseInteger(value, c.Octaves, outError)) return false; }
+            else if (property == "seed")        { if (!ParseInteger(value, c.Seed, outError)) return false; }
+            else if (property == "lacunarity")  { if (!ParseFloat(value, c.Lacunarity, outError)) return false; }
+            else if (property == "persistence") { if (!ParseFloat(value, c.Persistence, outError)) return false; }
+            else if (property == "blendsmoothing") { if (!ParseFloat(value, c.BlendSmoothing, outError)) return false; }
+            else if (property == "erosionstrength")     { if (!ParseFloat(value, c.ErosionStrength, outError)) return false; }
+            else if (property == "erosionoctaves")      { if (!ParseInteger(value, c.ErosionOctaves, outError)) return false; }
+            else if (property == "erosionfrequency")    { if (!ParseFloat(value, c.ErosionFrequency, outError)) return false; }
+            else if (property == "erosiondetail")       { if (!ParseFloat(value, c.ErosionDetail, outError)) return false; }
+            else if (property == "erosiongullyweight")  { if (!ParseFloat(value, c.ErosionGullyWeight, outError)) return false; }
+            else if (property == "erosionedgerounding") { if (!ParseFloat(value, c.ErosionEdgeRounding, outError)) return false; }
+            else if (property == "erosionfade")         { if (!ParseFloat(value, c.ErosionFade, outError)) return false; }
             else if (property == "poolgroup")     { if (!ApplyEffectPoolGroup(c, value, outError)) return false; }
             else if (property == "respectclaims") { if (!ParseBool(value, c.RespectClaims, outError)) return false; }
             else { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
@@ -2770,8 +1634,7 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainStampEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainStampEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainStampEffect>(entity));
 
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
@@ -2781,14 +1644,14 @@ public:
             {
                 if (!ParseBlend(ctx, value, BlendSet::HeightOperatorsAndPool, c.Blend, outError)) return false;
             }
-            else if (property == "heightscale") { if (!ParseF32(value, c.HeightScale, outError)) return false; }
-            else if (property == "rotation")    { if (!ParseF32(value, c.Rotation, outError)) return false; }
-            else if (property == "blendsmoothing") { if (!ParseF32(value, c.BlendSmoothing, outError)) return false; }
+            else if (property == "heightscale") { if (!ParseFloat(value, c.HeightScale, outError)) return false; }
+            else if (property == "rotation")    { if (!ParseFloat(value, c.Rotation, outError)) return false; }
+            else if (property == "blendsmoothing") { if (!ParseFloat(value, c.BlendSmoothing, outError)) return false; }
             else if (property == "stampasset")
             {
                 SceneValue sv{};
                 if (!ParseValue(value, sv, outError)) return false;
-                if (sv.Kind == SceneValueKind::Int && sv.IntValue == 0)
+                if (long long clearSentinel = 0; TryReadIntValue(sv, clearSentinel) && clearSentinel == 0)
                     c.StampAssetGuid.Clear();
                 else if (sv.Kind == SceneValueKind::String)
                 {
@@ -2856,15 +1719,14 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainPaintLayerEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainPaintLayerEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainPaintLayerEffect>(entity));
 
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
         if (!handled)
         {
-            if (property == "layerindex")    { if (!ParseU32(value, c.LayerIndex, outError)) return false; c.LayerIndex = std::min(c.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
-            else if (property == "strength") { if (!ParseF32(value, c.Strength, outError)) return false; }
+            if (property == "layerindex")    { if (!ParseInteger(value, c.LayerIndex, outError)) return false; c.LayerIndex = std::min(c.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u); }
+            else if (property == "strength") { if (!ParseFloat(value, c.Strength, outError)) return false; }
             else if (property == "replace")  { if (!ParseBool(value, c.Replace, outError)) return false; }
             else if (property == "respectclaims") { if (!ParseBool(value, c.RespectClaims, outError)) return false; }
             else { return ReportUnknownField(ctx, GetComponentName(), property, outError); }
@@ -2895,7 +1757,7 @@ public:
 // `outIndex` is the digits and `property` advances past the dot.
 static bool PeelIndexedSegment(std::string_view& property, std::string_view name, uint32& outIndex)
 {
-    if (property.size() <= name.size() || property.compare(0, name.size(), name) != 0)
+    if (property.size() <= name.size() || !property.starts_with(name))
         return false;
     std::size_t i = name.size();
     if (!std::isdigit(static_cast<unsigned char>(property[i])))
@@ -2937,11 +1799,13 @@ public:
         if (!c) return;
         SerializeEffectBase(*c, "TerrainSurfaceRulesEffect", outLines);
 
-        // Only LIVE rows and conditions are written: the fixed-capacity tail is
-        // storage, not authored content, and writing it would put eight rules in
-        // every scene diff that touched one.
-        const uint32 ruleCount = std::min(c->RuleCount, Components::kMaxTerrainSurfaceRules);
-        outLines.push_back("TerrainSurfaceRulesEffect.ruleCount = " + std::to_string(ruleCount));
+        // Only live rows are written: the fixed-capacity tail is storage. While the mark is set, the rows are
+        // derived, not authored: the placement writes them from the terrains' height range
+        // (PlaceProvisionedSurfaceRules), so the file holds the mark and no row.
+        const bool rowsAuthored = !c->ProvisionedDefaults;
+        const uint32 ruleCount = rowsAuthored ? std::min(c->RuleCount, Components::kMaxTerrainSurfaceRules) : 0u;
+        if (rowsAuthored)
+            outLines.push_back("TerrainSurfaceRulesEffect.ruleCount = " + std::to_string(ruleCount));
         outLines.push_back(std::string("TerrainSurfaceRulesEffect.respectClaims = ")
                            + (c->RespectClaims ? "true" : "false"));
         outLines.push_back(std::string("TerrainSurfaceRulesEffect.provisionedDefaults = ")
@@ -2984,8 +1848,7 @@ public:
                        std::string* outError) const override
     {
         Components::TerrainSurfaceRulesEffect c{};
-        if (const auto* existing = world.GetComponent<Components::TerrainSurfaceRulesEffect>(entity))
-            c = *existing;
+        CopyStoredComponent(c, world.GetComponent<Components::TerrainSurfaceRulesEffect>(entity));
 
         bool handled = false;
         if (!ApplyEffectBaseProperty(c, property, value, outError, handled)) return false;
@@ -3018,6 +1881,17 @@ public:
     }
 
 private:
+    // The rows of a new terrain of the default configuration before its first placement: the snow row
+    // is placed in the nominal band, from the base to Height Scale (TerrainEntityProvisioning.cpp).
+    static void SetNewTerrainRows(Components::TerrainSurfaceRulesEffect& c)
+    {
+        const Components::Terrain newTerrain{};
+        const Components::TerrainSurfaceRulesEffect rows =
+            TerrainECS::MakeDefaultTerrainSurfaceRules(0.0f, newTerrain.HeightScale);
+        c.RuleCount = rows.RuleCount;
+        std::memcpy(c.Rules, rows.Rules, sizeof(c.Rules));
+    }
+
     // Overflow is a hard load error, not a clamp. A rule set that silently lost
     // its last rows would bake a terrain that looks nearly right, which is the
     // expensive way to find out; the message names the cap and the offender.
@@ -3030,7 +1904,7 @@ private:
         if (property == "rulecount")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v > Components::kMaxTerrainSurfaceRules)
             {
                 if (outError)
@@ -3046,7 +1920,14 @@ private:
         if (property == "respectclaims")
             return ParseBool(value, c.RespectClaims, outError);
         if (property == "provisioneddefaults")
-            return ParseBool(value, c.ProvisionedDefaults, outError);
+        {
+            if (!ParseBool(value, c.ProvisionedDefaults, outError)) return false;
+            // A saved file holds the mark and no row: a marked effect with no row takes a new terrain's rows.
+            // A file saved with rows has its ruleCount line before the mark, so its rows load as they are.
+            if (c.ProvisionedDefaults && c.RuleCount == 0)
+                SetNewTerrainRows(c);
+            return true;
+        }
 
         uint32 ruleIndex = 0;
         if (!PeelIndexedSegment(property, "rule", ruleIndex))
@@ -3069,17 +1950,17 @@ private:
             // it the same way.
             if (property == "material")
             {
-                if (!ParseU32(value, rule.MaterialSlot, outError)) return false;
+                if (!ParseInteger(value, rule.MaterialSlot, outError)) return false;
                 rule.MaterialSlot =
                     std::min(rule.MaterialSlot, Terrain::kMaxTerrainMaterialLayers - 1u);
                 return true;
             }
-            if (property == "strength")  return ParseF32(value, rule.Strength, outError);
+            if (property == "strength")  return ParseFloat(value, rule.Strength, outError);
             if (property == "replace")   return ParseBool(value, rule.Replace, outError);
             if (property == "conditioncount")
             {
                 uint32 v = 0;
-                if (!ParseU32(value, v, outError)) return false;
+                if (!ParseInteger(value, v, outError)) return false;
                 if (v > Components::kMaxTerrainRuleConditions)
                 {
                     if (outError)
@@ -3107,7 +1988,7 @@ private:
         if (property == "kind")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             using Kind = Components::TerrainRuleConditionKind;
             const bool known = v == static_cast<uint32>(Kind::SlopeDegrees) ||
                                v == static_cast<uint32>(Kind::SlopeNormalized) ||
@@ -3128,7 +2009,7 @@ private:
         if (property == "curve")
         {
             uint32 v = 0;
-            if (!ParseU32(value, v, outError)) return false;
+            if (!ParseInteger(value, v, outError)) return false;
             if (v > static_cast<uint32>(Components::TerrainRuleFalloffCurve::Smoothstep))
             {
                 if (outError) *outError = "Unknown TerrainRuleFalloffCurve " + std::to_string(v);
@@ -3137,11 +2018,11 @@ private:
             cond.FalloffCurve = static_cast<Components::TerrainRuleFalloffCurve>(v);
             return true;
         }
-        if (property == "min")            return ParseF32(value, cond.Min, outError);
-        if (property == "max")            return ParseF32(value, cond.Max, outError);
-        if (property == "feather")        return ParseF32(value, cond.Feather, outError);
-        if (property == "noisefrequency") return ParseF32(value, cond.NoiseFrequency, outError);
-        if (property == "noiseseed")      return ParseU32(value, cond.NoiseSeed, outError);
+        if (property == "min")            return ParseFloat(value, cond.Min, outError);
+        if (property == "max")            return ParseFloat(value, cond.Max, outError);
+        if (property == "feather")        return ParseFloat(value, cond.Feather, outError);
+        if (property == "noisefrequency") return ParseFloat(value, cond.NoiseFrequency, outError);
+        if (property == "noiseseed")      return ParseInteger(value, cond.NoiseSeed, outError);
 
         return ReportUnknownField(ctx, "TerrainSurfaceRulesEffect", key, outError);
     }
@@ -3154,15 +2035,9 @@ GE_REGISTER_SCENE_SCHEMA(TerrainNoiseEffectSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainStampEffectSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainPaintLayerEffectSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainSurfaceRulesEffectSchema)
-GE_REGISTER_SCENE_SCHEMA(TerrainCorridorEffectSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainGroundClaimEffectSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainGrassEffectSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainColorEffectSchema)
-GE_REGISTER_SCENE_SCHEMA(TerrainFlattenModifierSchema)
-GE_REGISTER_SCENE_SCHEMA(TerrainNoiseModifierSchema)
-GE_REGISTER_SCENE_SCHEMA(TerrainStampModifierSchema)
-GE_REGISTER_SCENE_SCHEMA(TerrainPaintLayerModifierSchema)
-GE_REGISTER_SCENE_SCHEMA(TerrainSplineModifierSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainSculptZoneSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainPaintZoneSchema)
 GE_REGISTER_SCENE_SCHEMA(TerrainColorZoneSchema)
@@ -3192,15 +2067,9 @@ void EnsureTerrainSceneSchemasRegistered()
         RegisterIfMissing(std::make_unique<TerrainStampEffectSchema>());
         RegisterIfMissing(std::make_unique<TerrainPaintLayerEffectSchema>());
         RegisterIfMissing(std::make_unique<TerrainSurfaceRulesEffectSchema>());
-        RegisterIfMissing(std::make_unique<TerrainCorridorEffectSchema>());
         RegisterIfMissing(std::make_unique<TerrainGroundClaimEffectSchema>());
         RegisterIfMissing(std::make_unique<TerrainGrassEffectSchema>());
         RegisterIfMissing(std::make_unique<TerrainColorEffectSchema>());
-        RegisterIfMissing(std::make_unique<TerrainFlattenModifierSchema>());
-        RegisterIfMissing(std::make_unique<TerrainNoiseModifierSchema>());
-        RegisterIfMissing(std::make_unique<TerrainStampModifierSchema>());
-        RegisterIfMissing(std::make_unique<TerrainPaintLayerModifierSchema>());
-        RegisterIfMissing(std::make_unique<TerrainSplineModifierSchema>());
         RegisterIfMissing(std::make_unique<TerrainSculptZoneSchema>());
         RegisterIfMissing(std::make_unique<TerrainPaintZoneSchema>());
         RegisterIfMissing(std::make_unique<TerrainColorZoneSchema>());

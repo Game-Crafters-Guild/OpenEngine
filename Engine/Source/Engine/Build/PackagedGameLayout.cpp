@@ -1,11 +1,20 @@
 #include "Engine/Build/PackagedGameLayout.h"
 
+#include "Scripting/PathResolver.h"
+#include "Types/PathUtils.h"
+
 #include <system_error>
 
 namespace GameEngine {
 
+std::filesystem::path ProjectRootForAssetRoot(const std::filesystem::path& assetRoot)
+{
+    return NormalizeDirectory(assetRoot).parent_path();
+}
+
 PackagedGameLayout DetectPackagedGameLayout(const std::filesystem::path& contentRoot,
-                                            const std::string& scriptAssemblyPath)
+                                            const std::string& scriptAssemblyPath,
+                                            const std::filesystem::path& developmentAssetRoot)
 {
     PackagedGameLayout layout;
     layout.ContentRoot = contentRoot;
@@ -24,6 +33,21 @@ PackagedGameLayout DetectPackagedGameLayout(const std::filesystem::path& content
         layout.PrebuiltScriptAssembly = configured.lexically_normal();
         layout.PrebuiltScriptAssemblyExists =
             std::filesystem::exists(layout.PrebuiltScriptAssembly, ec);
+    }
+    else if (const std::filesystem::path projectRoot = ProjectRootForAssetRoot(developmentAssetRoot);
+             !layout.IsPackaged && !projectRoot.empty())
+    {
+        // An asset root with no parent (empty, or one relative segment) names no project, so the
+        // probe never reads under the working directory. A project with no C# scripts has no
+        // built assembly, so its run stays quiet.
+        const std::filesystem::path builtAssembly =
+            (ScriptingPaths::ProjectScriptAssembliesDirectory(projectRoot) / ScriptingPaths::kScriptsAssemblyFileName)
+                .lexically_normal();
+        if (std::filesystem::exists(builtAssembly, ec))
+        {
+            layout.PrebuiltScriptAssembly = builtAssembly;
+            layout.PrebuiltScriptAssemblyExists = true;
+        }
     }
 
     return layout;

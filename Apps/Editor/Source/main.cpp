@@ -3,6 +3,7 @@
 #include "Logger/Logger.h"
 #include "Logger/FileSink.h"
 #include "Logger/Backtrace.h"
+#include "Logger/CrashDump.h"
 #include "Core/Application.h"
 #include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
@@ -19,6 +20,7 @@
 #include "Startup/EditorCommandLine.h"
 #include "Startup/EditorStartup.h"
 #include "Platform/DiscreteGpuPreference.h"
+#include "Platform/Process.h"
 #include "Platform/Thread.h"
 #include <chrono>
 #include <atomic>
@@ -29,7 +31,6 @@
 #include <string>
 #include <string_view>
 #include <filesystem>
-#include <optional>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -39,14 +40,6 @@
 #endif
 #ifdef _WIN32
 #  include <windows.h>
-#  include <DbgHelp.h>
-#  pragma comment(lib, "dbghelp.lib")
-#else
-#  include <unistd.h> // getpid (per-process log path)
-#endif
-
-#if defined(GE_ENABLE_MIMALLOC) && GE_ENABLE_MIMALLOC
-	#include <mimalloc.h>
 #endif
 
 namespace {
@@ -105,86 +98,31 @@ namespace {
             return;
         }
 
-        HANDLE file = CreateFileW(
-            dumpPath.wstring().c_str(),
-            GENERIC_WRITE,
-            0,
-            nullptr,
-            CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-
-        if (file == INVALID_HANDLE_VALUE)
+        const Logger::CrashDumpResult result =
+            Logger::WriteCrashDump(dumpPath, exceptionPointers, Logger::CrashDumpMemory::AllInDebugBuilds);
+        switch (result.Outcome)
         {
-            Logger::Log::Error("Crash dump: failed to create '{}': GetLastError={}", dumpPath.string(), GetLastError());
+        case Logger::CrashDumpOutcome::FileNotCreated:
+            Logger::Log::Error("Crash dump: failed to create '{}': GetLastError={}", dumpPath.string(), result.SystemError);
             std::fprintf(stderr, "[CRASH] dump file creation failed: %s\n", dumpPath.string().c_str());
             return;
+        case Logger::CrashDumpOutcome::DumpNotWritten:
+            Logger::Log::Error("Crash dump: MiniDumpWriteDump failed for '{}': GetLastError={}", dumpPath.string(), result.SystemError);
+            std::fprintf(stderr, "[CRASH] MiniDumpWriteDump failed for %s: GetLastError=%lu\n", dumpPath.string().c_str(),
+                         static_cast<unsigned long>(result.SystemError));
+            return;
+        case Logger::CrashDumpOutcome::Written:
+            break;
         }
 
-        MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
-        exceptionInfo.ThreadId = GetCurrentThreadId();
-        exceptionInfo.ExceptionPointers = exceptionPointers;
-        exceptionInfo.ClientPointers = FALSE;
-
-#ifdef _DEBUG
-        // Local Debug sessions: full memory, heap contents inspectable.
-        MINIDUMP_TYPE dumpType = static_cast<MINIDUMP_TYPE>(
-            MiniDumpWithFullMemory |
-            MiniDumpWithFullMemoryInfo |
-            MiniDumpWithHandleData |
-            MiniDumpWithThreadInfo |
-            MiniDumpWithUnloadedModules);
-#else
-        // Always-on configs (DebugFast/Release) run unattended for hours with
-        // multi-GB working sets; keep the dump walkable (all thread stacks,
-        // referenced heap, globals) without full-RAM file sizes.
-        MINIDUMP_TYPE dumpType = static_cast<MINIDUMP_TYPE>(
-            MiniDumpWithIndirectlyReferencedMemory |
-            MiniDumpWithDataSegs |
-            MiniDumpWithHandleData |
-            MiniDumpWithThreadInfo |
-            MiniDumpWithUnloadedModules);
-#endif
-
-        const BOOL ok = MiniDumpWriteDump(
-            GetCurrentProcess(),
-            GetCurrentProcessId(),
-            file,
-            dumpType,
-            exceptionPointers ? &exceptionInfo : nullptr,
-            nullptr,
-            nullptr);
-
-        const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-        CloseHandle(file);
-
-        if (ok)
-        {
-            Logger::Log::Error("Crash dump written: {}", dumpPath.string());
-            std::fprintf(stderr, "[CRASH] dump written: %s\n", dumpPath.string().c_str());
-            std::wstring debugMessage = L"GameEngine crash dump written: ";
-            debugMessage += dumpPath.wstring();
-            debugMessage += L"\n";
-            OutputDebugStringW(debugMessage.c_str());
-        }
-        else
-        {
-            Logger::Log::Error("Crash dump: MiniDumpWriteDump failed for '{}': GetLastError={}", dumpPath.string(), error);
-            std::fprintf(stderr, "[CRASH] MiniDumpWriteDump failed for %s: GetLastError=%lu\n", dumpPath.string().c_str(), error);
-        }
+        Logger::Log::Error("Crash dump written: {}", dumpPath.string());
+        std::fprintf(stderr, "[CRASH] dump written: %s\n", dumpPath.string().c_str());
+        std::wstring debugMessage = L"GameEngine crash dump written: ";
+        debugMessage += dumpPath.wstring();
+        debugMessage += L"\n";
+        OutputDebugStringW(debugMessage.c_str());
     }
 #endif
-
-    // Process id of this editor, for paths that must not collide between the
-    // several editors this machine routinely runs at once.
-    unsigned long CurrentProcessId()
-    {
-#ifdef _WIN32
-        return static_cast<unsigned long>(::GetCurrentProcessId());
-#else
-        return static_cast<unsigned long>(::getpid());
-#endif
-    }
 
 #if LOGGER_ENABLE_FILE_LOGGING
     // Exactly one file sink per run — -logfile picks the path, otherwise a
@@ -425,22 +363,6 @@ namespace {
 #endif
 }
 
-// GE_AUDIO_OUTPUT=silent mixes the editor's audio with no output device, for isolated
-// and automated runs. Unset or empty plays on the device; an unrecognized value is
-// logged and ignored.
-static GameEngine::Audio::AudioOutput ReadAudioOutputOverride()
-{
-    const char* value = std::getenv("GE_AUDIO_OUTPUT");
-    if (!value || value[0] == '\0')
-        return GameEngine::Audio::AudioOutput::Device;
-    if (const std::optional<GameEngine::Audio::AudioOutput> output = GameEngine::Audio::TryParseAudioOutput(value))
-        return *output;
-    Logger::Log::Warning("Editor: GE_AUDIO_OUTPUT='{}' is not an audio output; ignoring it and playing on the "
-                         "device. Recognized values: silent, device.",
-                         value);
-    return GameEngine::Audio::AudioOutput::Device;
-}
-
 static int EditorMainImpl(int argc, char** argv) {
     GameEngine::Platform::SetCurrentThreadName("Main Thread");
 
@@ -470,10 +392,6 @@ static int EditorMainImpl(int argc, char** argv) {
     // A failed libc++ check in DebugFast traps (SIGTRAP on arm64).
     std::signal(SIGTRAP, SignalHandler);
 #endif
-
-    #if defined(GE_ENABLE_MIMALLOC) && GE_ENABLE_MIMALLOC
-    const int mimallocVersion = mi_version();
-    #endif
 
     // Parse Editor-specific command-line arguments (project selection, logging).
     const GameEngine::Editor::Startup::EditorCommandLineArgs editorArgs =
@@ -555,8 +473,8 @@ static int EditorMainImpl(int argc, char** argv) {
                 fs::create_directories(logDir, ec);
                 ec.clear();
 
-                const fs::path logPath =
-                    (logDir / ("Editor-" + std::to_string(CurrentProcessId()) + ".log")).lexically_normal();
+                const std::string processId = std::to_string(GameEngine::Platform::GetCurrentProcessId());
+                const fs::path logPath = (logDir / ("Editor-" + processId + ".log")).lexically_normal();
                 const std::string finalPath = logPath.string();
 
                 // This process owns this file, so start it clean: a reused process id
@@ -638,7 +556,8 @@ static int EditorMainImpl(int argc, char** argv) {
 
     GameEngine::ApplicationConfig config =
         GameEngine::Editor::Startup::BuildEditorApplicationConfig(editorArgs, engineArgs);
-    config.AudioOutput = ReadAudioOutputOverride();
+    // Request the playback device; AudioSystem::Initialize applies GE_AUDIO_OUTPUT.
+    config.AudioOutput = GameEngine::Audio::AudioOutput::Device;
 
     if (editorArgs.projectRoot.has_value())
     {
@@ -684,10 +603,6 @@ static int EditorMainImpl(int argc, char** argv) {
         GameEngine::ECS::ComponentRegistry::GetNameToTypeIdPtr(),
         GameEngine::ECS::ComponentRegistry::GetHandlersPtr());
 #endif
-
-    #if defined(GE_ENABLE_MIMALLOC) && GE_ENABLE_MIMALLOC
-    Logger::Log::Info("mimalloc version {}", mimallocVersion);
-    #endif
 
     auto tMainStart = std::chrono::high_resolution_clock::now();
     GameEngine::EditorApplication app(config);

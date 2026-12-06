@@ -15,11 +15,17 @@
 
 namespace GameEngine::Engine::Renderer
 {
+struct DeformationMotionSkinHistory;
+struct ResolvedPassResources;
 struct ViewTemporalSample;
 }
 
 namespace GameEngine::Engine::Renderer::Pipeline
 {
+
+/// Adds the two buffers of `history` to the resource table of the deforming-motion pass, under the
+/// names the composed motion variant reads them by.
+void BindDeformationMotionSkinHistory(const DeformationMotionSkinHistory& history, ResolvedPassResources& resources);
 
 /// Declare the deforming-motion production for `view` into `target`.
 ///
@@ -33,11 +39,11 @@ namespace GameEngine::Engine::Renderer::Pipeline
 /// discontinuity policy, and it leaves the sentinel rather than a zero vector.
 ///
 /// `previous` and `previousValid` are the rotated history the caller already
-/// resolved; `currentOrigin` is the deformation origin this frame's current
-/// endpoint was formed against.
+/// resolved; `current` is the sample this frame renders, the one the caller
+/// handed to that rotation.
 bool DeclareDeformationMotion(ViewDeclare& view,
                               Rendering::RenderGraph::RGTexture target,
                               const ViewTemporalSample* previous, bool previousValid,
-                              double currentOrigin);
+                              const ViewTemporalSample& current);
 
 } // namespace GameEngine::Engine::Renderer::Pipeline

@@ -1,11 +1,13 @@
 #pragma once
 
+#include "AssetCore/DataAsset.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
 #include "Rendering/RenderLayerMask.h"
 #include "Types/Types.h"
 
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -44,7 +46,8 @@ public:
     bool SampleDepth(float32 worldX, float32 worldZ, float32& outDepth) const;
 
     bool SaveBinary(const std::filesystem::path& path, std::string* error = nullptr) const;
-    bool LoadBinary(const std::filesystem::path& path, std::string* error = nullptr);
+    // Parses the bytes of a saved depth cache file (the format SaveBinary writes).
+    bool ParseBinary(std::span<const uint8> bytes, std::string* error = nullptr);
 
 private:
     OceanDepthCacheAssetDesc m_Desc{};
@@ -136,5 +139,24 @@ bool ComposeOceanDepthCaches(const OceanDepthCacheAsset* caches,
                              uint32 cacheCount,
                              OceanDepthCacheAsset& outCache,
                              std::string* error = nullptr);
+
+} // namespace GameEngine::Ocean
+
+template <>
+struct GameEngine::DataAssetFormat<GameEngine::Ocean::OceanDepthCacheAsset>
+{
+    static constexpr AssetType kType = AssetType::OceanDepthCache;
+    static constexpr const char* kNoun = "Ocean depth cache";
+    static bool Parse(std::span<const uint8> bytes, Ocean::OceanDepthCacheAsset& cache, std::string& error)
+    {
+        return cache.ParseBinary(bytes, &error);
+    }
+};
+
+namespace GameEngine::Ocean
+{
+
+/// A saved ocean depth cache asset (<name>.oceandepth). The asset manager parses it in its load and reload.
+using OceanDepthCache = DataAsset<OceanDepthCacheAsset>;
 
 } // namespace GameEngine::Ocean

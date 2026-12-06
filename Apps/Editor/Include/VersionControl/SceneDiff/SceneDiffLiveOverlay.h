@@ -6,16 +6,11 @@
 namespace GameEngine::Editor
 {
 
-// Re-bases a saved-file-vs-baseline object diff onto the entity as it exists in
-// the world right now.
-//
-// BuildSceneDiff compares the scene file on disk against the VCS base revision,
-// so it is blind to edits made since the last save. Any decoration or revert
-// that claims to describe "this entity versus its baseline" must overlay the
-// live component values first, otherwise unsaved edits are silently omitted:
-// they neither light up as changed nor get restored by a revert.
+// Puts the live component values of `entity` over a diff of the saved file against its base revision, because
+// BuildSceneDiff reads the file on disk and does not see an edit made after the last save. A field that another
+// component drives keeps the state that the two files give it.
 SceneObjectDiff OverlaySceneDiffWithLiveValues(SceneObjectDiff object,
-                                               const ECS::World& world,
+                                               ECS::World& world,
                                                ECS::EntityHandle entity);
 
 } // namespace GameEngine::Editor

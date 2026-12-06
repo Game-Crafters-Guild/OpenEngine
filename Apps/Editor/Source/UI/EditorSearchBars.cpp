@@ -1,12 +1,38 @@
 #include "UI/EditorSearchBars.h"
 
-#include <algorithm>
-
+#include "Editor/Settings/SettingsStore.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
-#include "Editor/Settings/SettingsStore.h"
+
+#include <algorithm>
+#include <vector>
 
 namespace GameEngine {
+
+namespace {
+
+using ElementRef = UIElement::WeakRef<>;
+
+// Weak: a reconcile or a rebuild can destroy a registered element before its owner unregisters it.
+std::vector<ElementRef> s_Bars;
+std::vector<ElementRef> s_FocusTargets;
+
+bool IsRegistered(const std::vector<ElementRef>& refs, const UIElement* element)
+{
+    return std::any_of(refs.begin(), refs.end(), [element](const ElementRef& ref) { return ref.Get() == element; });
+}
+
+// Removes `element` and every destroyed element. A null `element` removes only the destroyed ones.
+void Remove(std::vector<ElementRef>& refs, const UIElement* element)
+{
+    std::erase_if(refs, [element](const ElementRef& ref)
+    {
+        const UIElement* alive = ref.Get();
+        return !alive || alive == element;
+    });
+}
+
+} // namespace
 
 bool EditorSearchBars::GetAtTop()
 {
@@ -27,12 +53,13 @@ void EditorSearchBars::SetAccentFocusOutline(bool enabled)
     s_AccentFocusOutline = enabled;
     s_Loaded = true;
     SaveToPreferences();
+    Remove(s_FocusTargets, nullptr);
 
-    for (UIElement* target : s_FocusTargets)
+    for (const ElementRef& ref : s_FocusTargets)
     {
+        UIElement* target = ref.Get();
         ApplyFocusOutline(target);
-        if (target)
-            target->MarkDirtySubtree(UIElement::StyleDirty | UIElement::VisualDirty);
+        target->MarkDirtySubtree(UIElement::StyleDirty | UIElement::VisualDirty);
     }
 }
 
@@ -41,11 +68,12 @@ void EditorSearchBars::SetAtTop(bool atTop)
     s_AtTop = atTop;
     s_Loaded = true;
     SaveToPreferences();
-    PruneNulls();
+    Remove(s_Bars, nullptr);
 
     std::vector<UIManager*> managersToRefresh;
-    for (UIElement* bar : s_Bars)
+    for (const ElementRef& ref : s_Bars)
     {
+        UIElement* bar = ref.Get();
         ApplyPlacement(bar);
 
         UIElement* dirtyRoot = bar->GetParent() ? bar->GetParent() : bar;
@@ -73,8 +101,9 @@ void EditorSearchBars::Register(UIElement* searchBar)
     ApplyPlacement(searchBar);
     RegisterFocusTarget(searchBar);
 
-    if (std::find(s_Bars.begin(), s_Bars.end(), searchBar) == s_Bars.end())
-        s_Bars.push_back(searchBar);
+    Remove(s_Bars, nullptr);
+    if (!IsRegistered(s_Bars, searchBar))
+        s_Bars.push_back(UIElement::MakeWeakRef(searchBar));
 }
 
 void EditorSearchBars::RegisterFocusTarget(UIElement* searchBar)
@@ -84,15 +113,14 @@ void EditorSearchBars::RegisterFocusTarget(UIElement* searchBar)
     if (!s_Loaded)
         LoadFromPreferences();
     ApplyFocusOutline(searchBar);
-    if (std::find(s_FocusTargets.begin(), s_FocusTargets.end(), searchBar) == s_FocusTargets.end())
-        s_FocusTargets.push_back(searchBar);
+    Remove(s_FocusTargets, nullptr);
+    if (!IsRegistered(s_FocusTargets, searchBar))
+        s_FocusTargets.push_back(UIElement::MakeWeakRef(searchBar));
 }
 
 void EditorSearchBars::UnregisterFocusTarget(UIElement* searchBar)
 {
-    auto it = std::remove(s_FocusTargets.begin(), s_FocusTargets.end(), searchBar);
-    if (it != s_FocusTargets.end())
-        s_FocusTargets.erase(it, s_FocusTargets.end());
+    Remove(s_FocusTargets, searchBar);
 }
 
 void EditorSearchBars::ApplyFocusOutline(UIElement* searchBar)
@@ -130,17 +158,8 @@ void EditorSearchBars::Unregister(UIElement* searchBar)
     if (!searchBar)
         return;
 
-    auto it = std::remove(s_Bars.begin(), s_Bars.end(), searchBar);
-    if (it != s_Bars.end())
-        s_Bars.erase(it, s_Bars.end());
+    Remove(s_Bars, searchBar);
     UnregisterFocusTarget(searchBar);
-}
-
-void EditorSearchBars::PruneNulls()
-{
-    auto it = std::remove(s_Bars.begin(), s_Bars.end(), nullptr);
-    if (it != s_Bars.end())
-        s_Bars.erase(it, s_Bars.end());
 }
 
 void EditorSearchBars::LoadFromPreferences()

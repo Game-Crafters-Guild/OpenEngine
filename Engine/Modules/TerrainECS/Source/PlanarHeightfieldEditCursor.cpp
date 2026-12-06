@@ -14,10 +14,11 @@ Mathematics::Rect RectOfSamples(const SurfaceHeightQuery& query, int64 minX, int
 {
     const float32 spacingX = query.LatticeSpacingX();
     const float32 spacingZ = query.LatticeSpacingZ();
-    return Mathematics::Rect::FromEdges(query.FootprintOriginX() + static_cast<float32>(minX - 1) * spacingX,
-                                        query.FootprintOriginZ() + static_cast<float32>(minZ - 1) * spacingZ,
-                                        query.FootprintOriginX() + static_cast<float32>(maxX) * spacingX,
-                                        query.FootprintOriginZ() + static_cast<float32>(maxZ) * spacingZ);
+    const Mathematics::Rect footprint = query.Footprint();
+    return Mathematics::Rect::FromEdges(footprint.X + static_cast<float32>(minX - 1) * spacingX,
+                                        footprint.Y + static_cast<float32>(minZ - 1) * spacingZ,
+                                        footprint.X + static_cast<float32>(maxX) * spacingX,
+                                        footprint.Y + static_cast<float32>(maxZ) * spacingZ);
 }
 
 } // namespace

@@ -6,6 +6,7 @@
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/Pipeline/ViewExposureHistory.h"
 #include "Engine/Rendering/PostProcessSettings.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 
 #include "Core/Time.h"
@@ -183,6 +184,12 @@ uint32_t ScreenSpaceReflectionsNode::TraceFrameIndex(Rendering::ViewId view) con
     return history != nullptr ? history->TraceFrame : 0u;
 }
 
+Mathematics::Matrix4x4 ScreenSpaceReflectionsNode::PreviousInverseViewProjection(const Rendering::CameraData& current,
+                                                                                 const Rendering::CameraData& previous)
+{
+    return Mathematics::Inverse(ResolveTemporalReprojection(current, previous).PreviousViewProj);
+}
+
 Mathematics::Rect ScreenSpaceReflectionsNode::ComputeViewportRect(const ViewLetterbox& letterbox,
                                                                   uint32_t targetWidth,
                                                                   uint32_t targetHeight)
@@ -332,8 +339,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
     const auto* previousSample = d.Services.TemporalHistory().Advance(
         d.View.id, d.Frame.FrameIndex(), currentSample, d.Frame.SubmittedFrameCount(),
         &previousValid);
-    Matrix4x4 previousVP = previousSample->Camera.viewProj;
-    const auto previousInvVP = GameEngine::Mathematics::Inverse(previousVP);
+    const Matrix4x4 previousInvVP = PreviousInverseViewProjection(currentSample.Camera, previousSample->Camera);
     std::memcpy(reprojectionParams.Ptr->PrevInvViewProj, previousInvVP.Data(), sizeof(float) * 16);
 
     const uint64_t frameIndex64 = d.Frame.FrameIndex();

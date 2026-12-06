@@ -32,7 +32,7 @@ public:
                                           bool& outChanged,
                                           std::string& outError);
 
-    // The CMakeLists.txt content for a config (pure; exposed for tests).
+    // The CMakeLists.txt content for a config. It reads the ignore file of the source root and writes no file.
     static std::string BuildCMakeListsContent(const NativeBuildConfig& config);
 };
 

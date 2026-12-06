@@ -1,6 +1,6 @@
 #include "Editor/Settings/ScriptPackages/ScriptPackagesList.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Logger/Logger.h"
 #include "Scripting/ScriptPackageRestore.h"

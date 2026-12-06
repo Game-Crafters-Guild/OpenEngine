@@ -17,6 +17,8 @@ set(ANIMATION_SOURCES
     Source/AnimationPlayer.cpp
     Source/AnimationPose.cpp
     Source/AnimationTimeline.cpp
+    Source/TimelineAsset.cpp
+    Source/TimelineSerializer.cpp
     Source/BoneMask.cpp
     Source/HumanBone.cpp
     Source/Humanoid/HumanoidImport.cpp
@@ -34,6 +36,7 @@ set(ANIMATION_SOURCES
     Source/RetargetMap.cpp
     Source/RootMotion.cpp
     Source/RootMotionExtractor.cpp
+    Source/Skeleton/ClipChannelBones.cpp
     Source/Skeleton/SkeletonData.cpp
     Source/Skeleton/SkeletonModifierStack.cpp
     Source/Skeleton/SkeletonProfile.cpp

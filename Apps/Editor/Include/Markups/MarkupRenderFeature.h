@@ -2,7 +2,10 @@
 
 #include "Engine/Rendering/IRenderFeature.h"
 #include "Markups/MarkupDrawList.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Types/Color.h"
 #include "Types/FlatMap.h"
 
 #include <cstddef>
@@ -47,7 +50,7 @@ class MarkupRenderFeature final : public Engine::Renderer::IRenderFeature
     // status color or loses its hue. Where a body meets scene geometry its contact line blends the
     // color over it at up to kRimBudget (markup_glow.frag, MarkupGlowContactBand). The selected
     // mark-up's gain is kSelectedRimGain, which widens its rim; the rest take gain 1. The hovered
-    // one draws its body in its color lifted toward white (MarkupHoverRgb) at kHoveredBodyAlpha,
+    // one draws its body in its color lifted toward white (MarkupHoverColor) at kHoveredBodyAlpha,
     // the same drawing on a box and a sphere. The part behind scene geometry draws at
     // SceneTools::kGizmoOccludedAlphaScale of all of it, as the gizmo pass dims its occluded draw.
     static constexpr float kBodyAlpha = 0.3f;
@@ -63,13 +66,12 @@ class MarkupRenderFeature final : public Engine::Renderer::IRenderFeature
     static constexpr std::uint32_t kSphereVertexCount = 24 * 48 * 6;
 
     // One body as the glow draws it: markup_glow's push constants and its vertex count. A region
-    // (Rim[3] 2) draws VertexCount vertices of its display's mesh from MeshBuffer at FirstVertex,
-    // which DeclareView fills; its Model is the identity (the mesh is in world space).
+    // (Rim.w 2) draws VertexCount vertices of its display's mesh from MeshBuffer at FirstVertex.
     struct Draw
     {
-        float Model[16]{};  // the unit shape to the world, column-major
-        float Color[4]{};   // rgb = the mark-up's color, a = kBodyAlpha
-        float Rim[4]{};     // kRimPower, the rim gain, kRimBudget, the shape (0 box, 1 sphere, 2 mesh)
+        Mathematics::Matrix4x4 Model{}; // the unit shape or the mesh to the render origin's frame
+        ColorSRGB Color{};              // rgb = the mark-up's display color, a = kBodyAlpha
+        Mathematics::Vector4 Rim{};     // kRimPower, the rim gain, kRimBudget, the shape (0 box, 1 sphere, 2 mesh)
         std::uint32_t VertexCount = 0;
         const MarkupECS::MarkupRegionDisplayCache::Entry* Region = nullptr;
         ECS::EntityHandle RegionEntity{};
@@ -82,8 +84,9 @@ class MarkupRenderFeature final : public Engine::Renderer::IRenderFeature
     static MarkupRenderFeature* Ensure(Engine::Renderer::RenderServices& services);
 
     // The draws for the first `bodies` of `items` (CollectMarkupDrawItems' order) that draw a
-    // body, farthest first, into `draws` (cleared first).
-    void BuildDraws(std::span<const MarkupDrawItem> items, std::size_t bodies, std::vector<Draw>& draws);
+    // body, farthest first, into `draws` (cleared first), placed in `camera`'s render origin frame.
+    void BuildDraws(std::span<const MarkupDrawItem> items, std::size_t bodies, const Rendering::CameraData& camera,
+                    std::vector<Draw>& draws);
 
     // Declares the glow of `world`'s mark-ups for one Scene View pane on `frameNumber`, seen by
     // `camera`, drawn against `depth` and composited into `output` through `compositeSampler`.
@@ -139,7 +142,7 @@ class MarkupRenderFeature final : public Engine::Renderer::IRenderFeature
             std::uint64_t Frame = 0;
         };
 
-        FlatMap<std::uint32_t, Owned> m_Owned; // by the region's handle id
+        FlatMap<ECS::EntityHandle, Owned> m_Owned; // by the region entity
         std::vector<Retired> m_Retired;
         std::uint64_t m_WorldKey = 0;
     };
@@ -159,7 +162,7 @@ class MarkupRenderFeature final : public Engine::Renderer::IRenderFeature
     bool EnsurePipelines(Rendering::IDevice& device);
 
     std::vector<MarkupDrawItem> m_Items; // this frame's mark-ups, kept to reuse the allocation
-    std::vector<uint32> m_ExcludedScratch; // CollectMarkupDrawItems' scratch, kept to reuse the allocation
+    std::vector<ECS::EntityHandle> m_ExcludedScratch; // CollectMarkupDrawItems' scratch, kept to reuse the allocation
     std::size_t m_Bodies = 0;            // how many of m_Items draw a body
     std::vector<Draw> m_Draws;
     std::vector<std::pair<float, std::size_t>> m_Order; // BuildDraws' scratch: distance squared, item

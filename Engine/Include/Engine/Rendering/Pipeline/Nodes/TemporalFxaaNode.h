@@ -18,7 +18,13 @@ using ::GameEngine::Rendering::ComputePipelineId;
 using ::GameEngine::Rendering::DescriptorSetLayoutDesc;
 using ::GameEngine::Rendering::SamplerHandle;
 using ::GameEngine::Rendering::ShaderMeta;
+struct TemporalReprojection;
 } // namespace GameEngine::Engine::Renderer
+
+namespace GameEngine::Rendering
+{
+struct CameraData;
+}
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
@@ -65,6 +71,11 @@ class TemporalFxaaNode final : public IRenderPipelineNode
     static bool ComputeHistoryValid(uint64_t historyFrame, uint32_t prevWidth, uint32_t prevHeight,
                                     uint32_t width, uint32_t height, bool prevCameraValid,
                                     bool historyFresh);
+
+    /// The unjittered pair the resolve reprojects with (RenderOrigin.h): the previous camera when
+    /// `previousValid`, else the current one. The resolve uploads the inverse of the current matrix.
+    static TemporalReprojection ResolveReprojection(const Rendering::CameraData& current,
+                                                    const Rendering::CameraData& previous, bool previousValid);
 
   private:
     void LoadShaders(IDevice* device);

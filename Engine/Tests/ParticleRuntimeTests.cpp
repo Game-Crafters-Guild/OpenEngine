@@ -445,12 +445,12 @@ std::vector<float> BirthPositionsAlongAMove(const std::shared_ptr<const Compiled
     runtime.Bind(stack, 1024);
     auto input = Input();
     input.FixedFps = 30;
-    float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    input.Transform = transform;
+    Mathematics::Matrix4x4 transform;
+    input.Transform = &transform;
     runtime.Advance(input, 0.0);
     for (int frame = 1; frame <= displayRate; ++frame)
     {
-        transform[12] = speed * static_cast<float>(frame) / static_cast<float>(displayRate);
+        transform[3].x = speed * static_cast<float>(frame) / static_cast<float>(displayRate);
         runtime.Advance(input, 1.0 / displayRate);
     }
     std::vector<float> positions;
@@ -589,14 +589,13 @@ TEST(ParticleRuntime, APerParticleScrollWrapsTheFieldClockAsASharedOneDoes)
 
 namespace
 {
-// A column-major rotation about +Y by `degrees`, at `translationX` along X.
-void RotationAboutY(float degrees, float translationX, float* matrix)
+// A rotation about +Y by `degrees`, at `translationX` along X.
+Mathematics::Matrix4x4 RotationAboutY(float degrees, float translationX)
 {
     const float radians = degrees * 3.14159265358979f / 180.0f;
     const float c = std::cos(radians);
     const float s = std::sin(radians);
-    const float values[16] = {c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, translationX, 0, 0, 1};
-    std::copy_n(values, 16, matrix);
+    return Mathematics::Matrix4x4(glm::mat4(c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, translationX, 0, 0, 1));
 }
 } // namespace
 
@@ -612,14 +611,13 @@ TEST(ParticleRuntime, ASpinningEmitterKeepsItsShapeOffsetAtEveryTick)
     ParticleRuntime runtime;
     runtime.Bind(Compile(document), 1024);
     auto input = Input();
-    float matrix[16];
-    RotationAboutY(0.0f, 0.0f, matrix);
-    input.Transform = matrix;
+    Mathematics::Matrix4x4 matrix = RotationAboutY(0.0f, 0.0f);
+    input.Transform = &matrix;
     runtime.Advance(input, 0.0);
     // 30 display frames a second at a 60 Hz tick, 90 degrees a frame: two ticks per frame.
     for (int frame = 1; frame <= 8; ++frame)
     {
-        RotationAboutY(90.0f * static_cast<float>(frame), 0.0f, matrix);
+        matrix = RotationAboutY(90.0f * static_cast<float>(frame), 0.0f);
         runtime.Advance(input, 1.0 / 30.0);
     }
     ASSERT_GT(runtime.Count(), 8u) << "positive control: particles were born on the in-between ticks";
@@ -628,6 +626,22 @@ TEST(ParticleRuntime, ASpinningEmitterKeepsItsShapeOffsetAtEveryTick)
         nearest = std::min(nearest, std::hypot(particle.Position.x, particle.Position.z));
     EXPECT_GT(nearest, 0.99f) << "a particle was born " << nearest << " units from the spin axis";
 }
+
+namespace
+{
+// How many particles from index `first` on lie strictly between X = 0 and X = `distance`, with a margin
+// of one percent at each end.
+uint32 CountBornAlongX(const ParticleRuntime& runtime, uint32 first, float distance)
+{
+    uint32 along = 0;
+    for (uint32 index = first; index < runtime.Count(); ++index)
+    {
+        const float x = runtime.Channels().Positions()[index].x;
+        along += (x > 0.01f * distance && x < 0.99f * distance) ? 1u : 0u;
+    }
+    return along;
+}
+} // namespace
 
 // A jump no emitter makes in one frame (a pooled effect placed again, an owner that respawned) is a
 // teleport: the frame's particles are born where the emitter arrived, not along the line between the
@@ -641,21 +655,15 @@ TEST(ParticleRuntime, ATeleportedEmitterDoesNotSpawnAlongTheJump)
     {
         ParticleRuntime runtime;
         runtime.Bind(stack, 4096);
-        float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        Mathematics::Matrix4x4 matrix;
         auto input = Input();
-        input.Transform = matrix;
+        input.Transform = &matrix;
         for (int frame = 0; frame < 10; ++frame)
             runtime.Advance(input, 1.0 / 30.0);
         const uint32 before = runtime.Count();
-        matrix[12] = destination;
+        matrix[3].x = destination;
         runtime.Advance(input, 1.0 / 30.0);
-        uint32 between = 0;
-        for (uint32 index = before; index < runtime.Count(); ++index)
-        {
-            const float x = runtime.Channels().Positions()[index].x;
-            between += (x > 0.01f * destination && x < 0.99f * destination) ? 1u : 0u;
-        }
-        return std::pair{runtime.Count() - before, between};
+        return std::pair{runtime.Count() - before, CountBornAlongX(runtime, before, destination)};
     };
     const auto [bornInJump, betweenJump] = bornBetween(100.0f);
     ASSERT_GT(bornInJump, 10u);
@@ -663,6 +671,131 @@ TEST(ParticleRuntime, ATeleportedEmitterDoesNotSpawnAlongTheJump)
     const auto [bornInMove, betweenMove] = bornBetween(10.0f);
     ASSERT_GT(bornInMove, 10u);
     EXPECT_GT(betweenMove, bornInMove / 2) << "a 10-unit move in one frame is motion, and lays its particles along the path";
+}
+
+namespace
+{
+constexpr float kOffMove = 3.0f;
+
+// The particles born after an emitter moves kOffMove along X in one display frame of `frameSeconds`, and
+// how many of them lie along that move. At 60 ticks a second, `frameSeconds` and `framesBefore` decide
+// whether the frame of the move runs a tick and where that tick ends; `ticksInTheMove` checks the count.
+std::pair<uint32, uint32> BornAlongAMove(const std::shared_ptr<const CompiledParticleStack>& stack, double frameSeconds,
+                                         int framesBefore, bool emittingDuringTheMove, uint32 ticksInTheMove)
+{
+    ParticleRuntime runtime;
+    runtime.Bind(stack, 4096);
+    Mathematics::Matrix4x4 matrix;
+    auto input = Input();
+    input.Transform = &matrix;
+    for (int frame = 0; frame < framesBefore; ++frame)
+        runtime.Advance(input, frameSeconds);
+    const uint32 before = runtime.Count();
+    matrix[3].x = kOffMove;
+    input.Emitting = emittingDuringTheMove;
+    runtime.Advance(input, frameSeconds);
+    EXPECT_EQ(runtime.StepsLastFrame(), ticksInTheMove) << "the frame of the move";
+    input.Emitting = true;
+    for (int frame = 0; frame < 4; ++frame)
+        runtime.Advance(input, frameSeconds);
+    return {runtime.Count() - before, CountBornAlongX(runtime, before, kOffMove)};
+}
+} // namespace
+
+// A move made while the emitter does not emit lays no particles when it emits again, whether the frame
+// of the move ran no tick, a tick that ends with the frame, or a tick that ends inside it: no particle
+// is born where the emitter was while it was off.
+TEST(ParticleRuntime, AnEmitterMovedWhileItDoesNotEmitLaysNoTrailWhenItEmitsAgain)
+{
+    constexpr double kHalfTick = kFrame / 2.0;
+    constexpr double kThreeQuartersTick = kFrame * 0.75;
+    auto document = EmptyStack(5.0f);
+    Append(document, Processor(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 600.0f}));
+    const auto stack = Compile(document);
+    const auto [bornAfterNoTick, alongAfterNoTick] = BornAlongAMove(stack, kHalfTick, 10, false, 0u);
+    ASSERT_GT(bornAfterNoTick, 10u);
+    EXPECT_EQ(alongAfterNoTick, 0u) << "a move while off, in a frame that ran no tick, laid particles along it";
+    const auto [bornAfterTick, alongAfterTick] = BornAlongAMove(stack, kHalfTick, 9, false, 1u);
+    ASSERT_GT(bornAfterTick, 10u);
+    EXPECT_EQ(alongAfterTick, 0u) << "a move while off, in a frame whose tick ended with it, laid particles along it";
+    // Ten frames of three quarters of a tick leave half a tick carried: the move frame's tick ends at
+    // two thirds of the move.
+    const auto [bornAfterInnerTick, alongAfterInnerTick] = BornAlongAMove(stack, kThreeQuartersTick, 10, false, 1u);
+    ASSERT_GT(bornAfterInnerTick, 10u);
+    EXPECT_EQ(alongAfterInnerTick, 0u) << "a move while off, in a frame whose tick ended inside it, laid particles along it";
+    const auto [bornWhileOn, alongWhileOn] = BornAlongAMove(stack, kHalfTick, 10, true, 0u);
+    EXPECT_GT(alongWhileOn, 0u) << "positive control: an emitting emitter lays the next tick's particles along the move";
+}
+
+namespace
+{
+// The particles born after an emitter is paused, moves kOffMove along X over three paused frames and runs
+// again, and the fastest X velocity one of them started with. At 60 ticks a second, `frameSeconds` and
+// `framesBefore` put a tick in the first frame after the pause. `bySpeed` pauses with a Simulation Speed
+// of 0 instead of a frame of no time.
+struct BirthsAfterAMove
+{
+    uint32 Born = 0;
+    uint32 Along = 0;
+    float FastestX = 0.0f;
+};
+
+BirthsAfterAMove BornAfterAPausedMove(const std::shared_ptr<const CompiledParticleStack>& stack, double frameSeconds,
+                                      int framesBefore, bool bySpeed)
+{
+    ParticleRuntime runtime;
+    runtime.Bind(stack, 4096);
+    Mathematics::Matrix4x4 matrix;
+    auto input = Input();
+    input.Transform = &matrix;
+    for (int frame = 0; frame < framesBefore; ++frame)
+        runtime.Advance(input, frameSeconds);
+    const uint32 before = runtime.Count();
+    auto paused = input;
+    paused.SpeedScale = bySpeed ? 0.0 : 1.0;
+    for (int frame = 1; frame <= 3; ++frame)
+    {
+        matrix[3].x = kOffMove * static_cast<float>(frame) / 3.0f;
+        runtime.Advance(paused, bySpeed ? frameSeconds : 0.0);
+    }
+    runtime.Advance(input, frameSeconds);
+    EXPECT_EQ(runtime.StepsLastFrame(), 1u) << "the first frame after the pause";
+    for (int frame = 0; frame < 3; ++frame)
+        runtime.Advance(input, frameSeconds);
+    BirthsAfterAMove births{runtime.Count() - before, CountBornAlongX(runtime, before, kOffMove)};
+    for (uint32 index = before; index < runtime.Count(); ++index)
+        births.FastestX = std::max(births.FastestX, std::fabs(runtime.Channels().Velocities()[index].x));
+    return births;
+}
+} // namespace
+
+// Paused time does not pass: a move made while the effect is paused, or at a Simulation Speed of 0, is
+// not motion. When the effect runs again, no particle is born along that move and no newborn inherits
+// its speed, at every frame length.
+TEST(ParticleRuntime, AnEmitterMovedWhilePausedLaysNoTrailAndGivesNoSpeedWhenItRunsAgain)
+{
+    auto trail = EmptyStack(5.0f);
+    Append(trail, Processor(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 600.0f}));
+    const auto trailStack = Compile(trail);
+    auto inherit = trail;
+    Append(inherit, Processor(ParticleVelocityConeProcessor(),
+                              ParticleVelocityConeParameters{.Spread = 0.0f, .Speed = 0.0f, .InheritEmitterVelocity = 1.0f}));
+    const auto inheritStack = Compile(inherit);
+    // A whole tick a frame, and half a tick a frame with half a tick carried into the pause.
+    for (const auto& [frameSeconds, framesBefore] : {std::pair{kFrame, 10}, std::pair{kFrame / 2.0, 9}})
+    {
+        for (const bool bySpeed : {false, true})
+        {
+            const auto births = BornAfterAPausedMove(trailStack, frameSeconds, framesBefore, bySpeed);
+            ASSERT_GT(births.Born, 10u);
+            EXPECT_EQ(births.Along, 0u) << "a move while paused laid particles along it, frame " << frameSeconds
+                                        << " s, speed 0: " << bySpeed;
+            const auto inherited = BornAfterAPausedMove(inheritStack, frameSeconds, framesBefore, bySpeed);
+            ASSERT_GT(inherited.Born, 10u);
+            EXPECT_LT(inherited.FastestX, 1e-3f) << "a newborn inherited the speed of a move while paused, frame "
+                                                 << frameSeconds << " s, speed 0: " << bySpeed;
+        }
+    }
 }
 
 // A velocity-facing mesh divides the previous-to-current move by the last tick's length, so that
@@ -992,6 +1125,40 @@ TEST(ParticleRuntime, SwitchedOffEmissionSpawnsNothingAndRestartsFromTheBeginnin
     EXPECT_EQ(runtime.Count(), 4u);
 }
 
+namespace
+{
+// How many particles an emitter with one burst at time 0 holds after `framesBefore` frames on, one frame
+// off and ten frames on, in frames of `frameSeconds` at 60 ticks a second. `ticksWhileOff` checks
+// whether the off frame ran a tick.
+uint32 CountAfterOneFrameOff(const std::shared_ptr<const CompiledParticleStack>& stack, double frameSeconds,
+                             int framesBefore, uint32 ticksWhileOff)
+{
+    ParticleRuntime runtime;
+    runtime.Bind(stack, 64);
+    auto input = Input();
+    for (int frame = 0; frame < framesBefore; ++frame)
+        runtime.Advance(input, frameSeconds);
+    input.Emitting = false;
+    runtime.Advance(input, frameSeconds);
+    EXPECT_EQ(runtime.StepsLastFrame(), ticksWhileOff) << "the off frame";
+    input.Emitting = true;
+    for (int frame = 0; frame < 10; ++frame)
+        runtime.Advance(input, frameSeconds);
+    return runtime.Count();
+}
+} // namespace
+
+// Emission starts from its beginning when the emitter is switched back on, also when the frame it was
+// off in ran no tick: the burst fires again at every frame length.
+TEST(ParticleRuntime, OneFrameWithEmittingOffFiresTheBurstsAgainAtEveryFrameLength)
+{
+    auto document = EmptyStack(10.0f);
+    Append(document, Processor(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = 4}));
+    const auto stack = Compile(document);
+    EXPECT_EQ(CountAfterOneFrameOff(stack, kFrame, 10, 1u), 8u) << "an off frame that ran a tick";
+    EXPECT_EQ(CountAfterOneFrameOff(stack, kFrame / 2.0, 10, 0u), 8u) << "an off frame that ran no tick";
+}
+
 TEST(ParticleRuntime, ViewDepthDoesNotConfuseSidewaysDistanceWithDepth)
 {
     const Matrix4x4 view = Matrix4x4::Identity();
@@ -1054,9 +1221,9 @@ TEST(ParticleRuntime, PhysicsCollisionSweepsInWorldSpaceAndReportsTheContact)
     const FloorWorld floor;
     const ParticleCollisionWorld world{SweepFloor, &floor};
     // Simulated in the emitter's space, which sits at (10, 2, 0).
-    const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 2, 0, 1};
+    const Mathematics::Matrix4x4 transform(glm::mat4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 2, 0, 1));
     auto input = Input();
-    input.Transform = transform;
+    input.Transform = &transform;
     input.LocalSpace = true;
     input.Collision = &world;
     ParticleRuntime runtime;
@@ -1659,9 +1826,9 @@ TEST(ParticleStack, ShapeOffsetsFollowTheEmitterRotation)
     Append(document, Processor(ParticleShapeProcessor(),
                                ParticleShapeParameters{.Radius = 0.0f, .Offset = {1.0f, 0.0f, 0.0f}}));
     // Columns: the emitter's X axis points along world -Z; the emitter sits at (5, 0, 0).
-    const float transform[16] = {0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 5, 0, 0, 1};
+    const Mathematics::Matrix4x4 transform(glm::mat4(0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 5, 0, 0, 1));
     auto input = Input();
-    input.Transform = transform;
+    input.Transform = &transform;
     ParticleRuntime runtime;
     runtime.Bind(Compile(document), 8);
     runtime.Advance(input, kFrame);
@@ -1925,9 +2092,9 @@ TEST(ParticleStack, AVelocityConeTurnsWithTheEmitterOnlyInLocalSpace)
         Append(document, Processor(ParticleVelocityConeProcessor(),
                                    ParticleVelocityConeParameters{.Space = space, .Spread = 0.0f, .Speed = 2.0f}));
         // Columns: the emitter's +Y axis points along world -X.
-        const float transform[16] = {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        const Mathematics::Matrix4x4 transform(glm::mat4(0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1));
         auto input = Input();
-        input.Transform = transform;
+        input.Transform = &transform;
         ParticleRuntime runtime;
         runtime.Bind(Compile(document), 4);
         runtime.Advance(input, kFrame);
@@ -1950,13 +2117,13 @@ TEST(ParticleStack, AVelocityConeAddsItsShareOfTheEmitterVelocity)
                                ParticleVelocityConeParameters{.Spread = 0.0f, .Speed = 0.0f, .InheritEmitterVelocity = 0.5f}));
     ParticleRuntime runtime;
     runtime.Bind(Compile(document), 256);
-    float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    Mathematics::Matrix4x4 transform;
     auto input = Input();
-    input.Transform = transform;
+    input.Transform = &transform;
     // The emitter moves along X at 6 units per second.
     for (int frame = 0; frame < 30; ++frame)
     {
-        transform[12] = 0.1f * static_cast<float>(frame);
+        transform[3].x = 0.1f * static_cast<float>(frame);
         runtime.Advance(input, kFrame);
     }
     ASSERT_GT(runtime.Count(), 10u);

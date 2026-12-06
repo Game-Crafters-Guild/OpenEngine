@@ -8,7 +8,7 @@
 //     re-inherit ULP(|origin|) storage rounding at planetary magnitude — the
 //     #660 shadow follow-up);
 //   * a sector step during the deferral window re-anchors the retained fit
-//     via the exact integer-sector delta (RebaseTranslationColumnBySectorDelta);
+//     via the exact integer-sector delta (PostmultiplyTranslationBySectorDelta);
 //   * a current-content snapshot reproduces frame.LightVPRel bit-for-bit —
 //     the cap-0 / always-render dark-ship guarantee;
 //   * an absent or !Valid snapshot falls back to the current frame's
@@ -48,7 +48,7 @@ namespace
 // origin-relative twin through the production ComputeRebasedLightVP
 // primitive (sector 0 => byte-copy).
 void MakeCascadeLightVPPair(const Vector3& lightPos, const Vector3& lightDir, float halfExtent,
-                            float depthRange, const int32_t sector[3], Matrix4x4& outVP,
+                            float depthRange, const Vector3Int& sector, Matrix4x4& outVP,
                             Matrix4x4& outVPRel)
 {
     Vector3 ld = lightDir;
@@ -71,7 +71,7 @@ void MakeCascadeLightVPPair(const Vector3& lightPos, const Vector3& lightDir, fl
                                  static_cast<double>(v[10]) * lightPos.z));
     outVP = proj * view;
     outVPRel = Renderer::ComputeRebasedLightVP(rotView, proj, outVP, WorldPosition::FromVector3(lightPos),
-                                               Vector3Int{sector[0], sector[1], sector[2]});
+                                               sector);
 }
 
 Vector3 OriginWorld(int32_t sx, int32_t sy, int32_t sz)
@@ -85,9 +85,7 @@ CascadeFrameData MakeFrame(int32_t sx, int32_t sy, int32_t sz)
 {
     CascadeFrameData f{};
     f.NumCascades = Renderer::kMaxShadowCascades;
-    f.RenderOriginSector[0] = sx;
-    f.RenderOriginSector[1] = sy;
-    f.RenderOriginSector[2] = sz;
+    f.RenderOriginSector = Vector3Int{sx, sy, sz};
     const Vector3 o = OriginWorld(sx, sy, sz);
     for (uint32_t i = 0; i < f.NumCascades; ++i)
     {
@@ -108,15 +106,13 @@ CascadeFrameData MakeFrame(int32_t sx, int32_t sy, int32_t sz)
 // different camera — different translation AND different extents — committed
 // under `sector`.
 ShadowMapRenderFeature::CascadeContentFit MakeDivergentFit(const Vector3& originWorld,
-                                                           const int32_t sector[3])
+                                                           const Vector3Int& sector)
 {
     ShadowMapRenderFeature::CascadeContentFit fit{};
     MakeCascadeLightVPPair(
         Vector3{originWorld.x + 27.0f, originWorld.y + 90.0f, originWorld.z + 11.0f},
         Vector3{-0.5f, -1.0f, -0.2f}, 55.0f, 240.0f, sector, fit.LightVP, fit.LightVPRel);
-    fit.Sector[0] = sector[0];
-    fit.Sector[1] = sector[1];
-    fit.Sector[2] = sector[2];
+    fit.Sector = sector;
     fit.OrthoHalfExtent = 55.0f;
     fit.DepthSpan = 240.0f;
     fit.Valid = true;
@@ -139,15 +135,15 @@ TEST(ShadowSamplingFit, DeferredCascadeSamplesRetainedRelFitNotCurrentFit)
         MakeDivergentFit(o, frame.RenderOriginSector);
 
     const float resolution = 2048.0f;
-    float outVP[16];
+    Matrix4x4 outVP;
     float worldPerTexel = -1.0f, depthSpan = -1.0f;
     ShadowMapRenderFeature::SelectCascadeSamplingFit(&fit, frame, c, resolution, outVP,
                                                      worldPerTexel, depthSpan);
 
-    EXPECT_EQ(0, std::memcmp(outVP, fit.LightVPRel.Data(), 16 * sizeof(float)));
+    EXPECT_EQ(0, std::memcmp(outVP.Data(), fit.LightVPRel.Data(), 16 * sizeof(float)));
     // ...and NOT the current frame's fit: receivers must key into the retained
     // layer's texels instead of swimming with the fresh fit.
-    EXPECT_NE(0, std::memcmp(outVP, frame.LightVPRel[c].Data(), 16 * sizeof(float)));
+    EXPECT_NE(0, std::memcmp(outVP.Data(), frame.LightVPRel[c].Data(), 16 * sizeof(float)));
 
     // PCSS metrics ride the snapshot for the same reason the matrix does.
     EXPECT_EQ(worldPerTexel, (2.0f * fit.OrthoHalfExtent) / resolution);
@@ -159,31 +155,30 @@ TEST(ShadowSamplingFit, DeferredCascadeReanchorsAcrossSectorStep)
     // A render-origin sector step DURING the deferral window: the retained
     // layer's rel fit was committed under the OLD sector; receivers now carry
     // positions relative to the NEW one. The selection re-anchors the snapshot
-    // via RebaseTranslationColumnBySectorDelta — same primitive, same inputs
+    // via PostmultiplyTranslationBySectorDelta — same primitive, same inputs
     // => same bits — never re-deriving from the world-space LightVP.
     const int32_t sx = 6222, sy = 0, sz = 6222; // Earth-radius shell sector
     const CascadeFrameData frame = MakeFrame(sx, sy, sz);
 
     // Content committed one sector step ago.
-    const int32_t oldSector[3] = {sx - 1, sy, sz + 2};
-    const Vector3 oldOrigin = OriginWorld(oldSector[0], oldSector[1], oldSector[2]);
+    const Vector3Int oldSector{sx - 1, sy, sz + 2};
+    const Vector3 oldOrigin = OriginWorld(oldSector.x, oldSector.y, oldSector.z);
     const ShadowMapRenderFeature::CascadeContentFit fit = MakeDivergentFit(oldOrigin, oldSector);
 
     const uint32_t c = 1;
     const float resolution = 2048.0f;
-    float outVP[16];
+    Matrix4x4 outVP;
     float worldPerTexel = -1.0f, depthSpan = -1.0f;
     ShadowMapRenderFeature::SelectCascadeSamplingFit(&fit, frame, c, resolution, outVP,
                                                      worldPerTexel, depthSpan);
 
-    Matrix4x4 expected = fit.LightVPRel;
-    Renderer::RebaseTranslationColumnBySectorDelta(fit.LightVPRel.Data(), fit.Sector,
-                                                   frame.RenderOriginSector, expected.Data());
-    EXPECT_EQ(0, std::memcmp(outVP, expected.Data(), 16 * sizeof(float)));
+    const Matrix4x4 expected =
+        Renderer::PostmultiplyTranslationBySectorDelta(fit.LightVPRel, fit.Sector, frame.RenderOriginSector);
+    EXPECT_EQ(0, std::memcmp(outVP.Data(), expected.Data(), 16 * sizeof(float)));
     // The re-anchor is not a no-op (the sectors differ) and still isn't the
     // current frame's fit.
-    EXPECT_NE(0, std::memcmp(outVP, fit.LightVPRel.Data(), 16 * sizeof(float)));
-    EXPECT_NE(0, std::memcmp(outVP, frame.LightVPRel[c].Data(), 16 * sizeof(float)));
+    EXPECT_NE(0, std::memcmp(outVP.Data(), fit.LightVPRel.Data(), 16 * sizeof(float)));
+    EXPECT_NE(0, std::memcmp(outVP.Data(), frame.LightVPRel[c].Data(), 16 * sizeof(float)));
 }
 
 TEST(ShadowSamplingFit, CurrentContentReproducesFrameLightVPRelBitForBit)
@@ -192,29 +187,27 @@ TEST(ShadowSamplingFit, CurrentContentReproducesFrameLightVPRelBitForBit)
     // (same LightVPRel, same sector), so the selection uploads it bit-for-bit
     // — the cap-0 always-render path is unchanged (dark-ship). Checked with
     // the origin inactive (sector 0) and active.
-    const int32_t sectors[2][3] = {{0, 0, 0}, {5, 0, -2}};
+    const Vector3Int sectors[2] = {{0, 0, 0}, {5, 0, -2}};
     for (const auto& s : sectors)
     {
-        const CascadeFrameData frame = MakeFrame(s[0], s[1], s[2]);
+        const CascadeFrameData frame = MakeFrame(s.x, s.y, s.z);
         const float resolution = 2048.0f;
         for (uint32_t c = 0; c < frame.NumCascades; ++c)
         {
             ShadowMapRenderFeature::CascadeContentFit fit{};
             fit.LightVP = frame.LightVP[c];
             fit.LightVPRel = frame.LightVPRel[c];
-            fit.Sector[0] = frame.RenderOriginSector[0];
-            fit.Sector[1] = frame.RenderOriginSector[1];
-            fit.Sector[2] = frame.RenderOriginSector[2];
+            fit.Sector = frame.RenderOriginSector;
             fit.OrthoHalfExtent = frame.OrthoHalfExtent[c];
             fit.DepthSpan = frame.DepthSpan[c];
             fit.Valid = true;
 
-            float outVP[16];
+            Matrix4x4 outVP;
             float worldPerTexel = -1.0f, depthSpan = -1.0f;
             ShadowMapRenderFeature::SelectCascadeSamplingFit(&fit, frame, c, resolution, outVP,
                                                              worldPerTexel, depthSpan);
-            EXPECT_EQ(0, std::memcmp(outVP, frame.LightVPRel[c].Data(), 16 * sizeof(float)))
-                << "sector (" << s[0] << "," << s[1] << "," << s[2] << ") cascade " << c;
+            EXPECT_EQ(0, std::memcmp(outVP.Data(), frame.LightVPRel[c].Data(), 16 * sizeof(float)))
+                << "sector (" << s.x << "," << s.y << "," << s.z << ") cascade " << c;
             EXPECT_EQ(worldPerTexel, (2.0f * frame.OrthoHalfExtent[c]) / resolution);
             EXPECT_EQ(depthSpan, frame.DepthSpan[c]);
         }
@@ -232,13 +225,11 @@ TEST(ShadowSamplingFit, NoSnapshotFallsBackToCurrentFrame)
     const Vector3 o = OriginWorld(sx, sy, sz);
 
     ShadowMapRenderFeature::CascadeContentFit invalid{};
-    const int32_t junkSector[3] = {sx + 40, sy - 7, sz + 13};
+    const Vector3Int junkSector{sx + 40, sy - 7, sz + 13};
     MakeCascadeLightVPPair(Vector3{o.x + 500.0f, o.y + 40.0f, o.z},
                            Vector3{-0.1f, -1.0f, -0.7f}, 999.0f, 5.0f, junkSector,
                            invalid.LightVP, invalid.LightVPRel);
-    invalid.Sector[0] = junkSector[0];
-    invalid.Sector[1] = junkSector[1];
-    invalid.Sector[2] = junkSector[2];
+    invalid.Sector = junkSector;
     invalid.OrthoHalfExtent = 999.0f;
     invalid.DepthSpan = 5.0f;
     invalid.Valid = false;
@@ -249,11 +240,11 @@ TEST(ShadowSamplingFit, NoSnapshotFallsBackToCurrentFrame)
     {
         for (uint32_t c = 0; c < frame.NumCascades; ++c)
         {
-            float outVP[16];
+            Matrix4x4 outVP;
             float worldPerTexel = -1.0f, depthSpan = -1.0f;
             ShadowMapRenderFeature::SelectCascadeSamplingFit(fit, frame, c, resolution, outVP,
                                                              worldPerTexel, depthSpan);
-            EXPECT_EQ(0, std::memcmp(outVP, frame.LightVPRel[c].Data(), 16 * sizeof(float)))
+            EXPECT_EQ(0, std::memcmp(outVP.Data(), frame.LightVPRel[c].Data(), 16 * sizeof(float)))
                 << (fit ? "!Valid snapshot" : "null snapshot") << " cascade " << c;
             EXPECT_EQ(worldPerTexel, (2.0f * frame.OrthoHalfExtent[c]) / resolution);
             EXPECT_EQ(depthSpan, frame.DepthSpan[c]);

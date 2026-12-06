@@ -1,16 +1,19 @@
 #include "Assets/NavGridAsset.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 
+#include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <string>
 
 namespace GameEngine {
 
 namespace {
 
 static constexpr char kMagic[4] = {'N', 'G', 'R', 'D'};
-static constexpr uint32 kVersion = 1;
+static constexpr uint32 kVersion = 2;
 
 // Header layout (field-by-field, no struct memcpy):
 // Offset  Size  Content
@@ -18,15 +21,15 @@ static constexpr uint32 kVersion = 1;
 // 4       4     Version (uint32)
 // 8       1     GridType (uint8)
 // 9       4     CellSize (float32)
-// 13      4     OriginX
-// 17      4     OriginY
-// 21      4     OriginZ
-// 25      4     Width (uint32)
-// 29      4     Depth (uint32)
-// 33      4     MaxSlope
-// 37      4     MaxStepHeight
-// 41      ...   costs array, then blocked array
-static constexpr size_t kHeaderSize = 41;
+// 13      8     Origin.X (float64)
+// 21      8     Origin.Y (float64)
+// 29      8     Origin.Z (float64)
+// 37      4     Width (uint32)
+// 41      4     Depth (uint32)
+// 45      4     MaxSlope
+// 49      4     MaxStepHeight
+// 53      ...   costs array, then blocked array
+static constexpr size_t kHeaderSize = 53;
 
 template<typename T>
 static T ReadField(const uint8* data, size_t& offset)
@@ -123,15 +126,17 @@ bool NavGridAsset::ParseBinary(const uint8* data, size_t size)
     const uint32 version = ReadField<uint32>(data, offset);
     if (version != kVersion)
     {
-        Logger::Log::Error("NavGrid unsupported version: {} (expected {})", version, kVersion);
+        Logger::Log::Error("NavGrid unsupported version: {} (expected {}). Paint the cells again with the navigation "
+                           "grid brush and save them to write version {}.",
+                           version, kVersion, kVersion);
         return false;
     }
 
     m_Settings.Type = static_cast<Pathfinding::GridType>(ReadField<uint8>(data, offset));
     m_Settings.CellSize = ReadField<float32>(data, offset);
-    m_Settings.OriginX = ReadField<float32>(data, offset);
-    m_Settings.OriginY = ReadField<float32>(data, offset);
-    m_Settings.OriginZ = ReadField<float32>(data, offset);
+    m_Settings.Origin.X = ReadField<float64>(data, offset);
+    m_Settings.Origin.Y = ReadField<float64>(data, offset);
+    m_Settings.Origin.Z = ReadField<float64>(data, offset);
     m_Settings.Width = ReadField<uint32>(data, offset);
     m_Settings.Depth = ReadField<uint32>(data, offset);
     m_Settings.MaxSlope = ReadField<float32>(data, offset);
@@ -205,18 +210,18 @@ const std::vector<uint8>& NavGridAsset::GetBlocked() const
 bool NavGridAsset::SaveToFile(const std::filesystem::path& path,
                               const Pathfinding::GridSettings& settings,
                               const float32* costs, const uint8* blocked,
-                              uint32 cellCount)
+                              uint32 cellCount, std::string& reason)
 {
     if (!costs || !blocked)
     {
-        Logger::Log::Error("NavGrid SaveToFile: null data pointers");
+        reason = "the grid has no cost or blocked data";
         return false;
     }
 
     if (cellCount != settings.Width * settings.Depth)
     {
-        Logger::Log::Error("NavGrid SaveToFile: cellCount {} does not match Width*Depth ({}x{})",
-                           cellCount, settings.Width, settings.Depth);
+        reason = "the cell count " + std::to_string(cellCount) + " is not " + std::to_string(settings.Width) +
+                 " x " + std::to_string(settings.Depth);
         return false;
     }
 
@@ -228,10 +233,12 @@ bool NavGridAsset::SaveToFile(const std::filesystem::path& path,
         std::filesystem::create_directories(parentDir, ec);
     }
 
+    // The stream gives no error code; the C runtime sets errno when the open or the write fails.
+    errno = 0;
     std::ofstream file(path, std::ios::binary);
     if (!file.is_open())
     {
-        Logger::Log::Error("NavGrid SaveToFile: failed to open '{}'", path.string());
+        reason = FileSystem::StreamFailureReason("the file could not be opened for writing");
         return false;
     }
 
@@ -240,9 +247,9 @@ bool NavGridAsset::SaveToFile(const std::filesystem::path& path,
     WriteField(file, kVersion);
     WriteField(file, static_cast<uint8>(settings.Type));
     WriteField(file, settings.CellSize);
-    WriteField(file, settings.OriginX);
-    WriteField(file, settings.OriginY);
-    WriteField(file, settings.OriginZ);
+    WriteField(file, settings.Origin.X);
+    WriteField(file, settings.Origin.Y);
+    WriteField(file, settings.Origin.Z);
     WriteField(file, settings.Width);
     WriteField(file, settings.Depth);
     WriteField(file, settings.MaxSlope);
@@ -258,7 +265,7 @@ bool NavGridAsset::SaveToFile(const std::filesystem::path& path,
 
     if (!file.good())
     {
-        Logger::Log::Error("NavGrid SaveToFile: write error for '{}'", path.string());
+        reason = FileSystem::StreamFailureReason("the file could not be written whole");
         return false;
     }
 

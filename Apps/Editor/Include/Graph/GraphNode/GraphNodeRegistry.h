@@ -3,6 +3,8 @@
 #include "AssetCore/AssetTypes.h"
 #include "Graph/GraphModel.h"
 #include "Graph/NodeParamOption.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 #include <functional>
 #include <optional>
 #include <string>
@@ -122,11 +124,11 @@ private:
     void RegisterMaterialTypes();
     void RegisterAnimationTypes();
 
-    std::unordered_map<std::string, MetaDecorator> m_MetaDecorators;
-    std::unordered_map<std::string, TypeAliasResolver> m_TypeAliasResolvers;
+    FastHashMap<std::string, MetaDecorator, StringHash, std::equal_to<>> m_MetaDecorators;
+    FastHashMap<std::string, TypeAliasResolver, StringHash, std::equal_to<>> m_TypeAliasResolvers;
 
     std::unordered_map<std::string, std::unordered_map<std::string, NodeTypeMeta>> m_ByKindId;
-    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> m_CategoryIconStems;
+    FastHashMap<std::string, FastHashMap<std::string, std::string, StringHash, std::equal_to<>>, StringHash, std::equal_to<>> m_CategoryIconStems;
 };
 
 } // namespace GameEngine

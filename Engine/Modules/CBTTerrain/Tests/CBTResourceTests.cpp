@@ -31,7 +31,7 @@ TEST(CBTResources, AllocatesAllBuffersAndWritesDescriptorSet)
         EXPECT_TRUE(resources.GetBuffer(static_cast<CBTBinding>(i)).IsValid())
             << "binding " << i << " buffer invalid";
 
-    EXPECT_TRUE(resources.GetDescriptorSet().IsValid());
+    EXPECT_TRUE(resources.GetDescriptorSet(0u).IsValid());
     EXPECT_TRUE(resources.GetReadbackBuffer().IsValid());
     EXPECT_TRUE(resources.GetIdentityIndexBuffer().IsValid());
     EXPECT_TRUE(resources.GetDrawCountBuffer().IsValid());
@@ -41,10 +41,10 @@ TEST(CBTResources, AllocatesAllBuffersAndWritesDescriptorSet)
     EXPECT_TRUE(resources.GetHeightSampler().IsValid());
     EXPECT_GT(resources.GetPersistentByteSize(), 0u);
 
-    // The work-queue buffer is the counters, THREE aliased payload lanes and the census. Pin the sizing so
-    // a regression that un-aliases a lane is caught.
+    // The work-queue buffer is the counters, THREE aliased payload lanes, the census and the split admission
+    // bins. Pin the sizing so a regression that un-aliases a lane is caught.
     EXPECT_EQ(WQElementCount(kDefaultBisectorPoolSize),
-              kWQCounterSlots + 3u * kDefaultBisectorPoolSize + kCensusWords);
+              kWQCounterSlots + 3u * kDefaultBisectorPoolSize + kCensusWords + kSplitAdmitBinCount);
     EXPECT_EQ(resources.GetBufferByteSize(CBTBinding::WorkQueue),
               static_cast<uint64_t>(WQElementCount(kDefaultBisectorPoolSize)) * 4u);
     // Surface the measured persistent footprint (the production "CBTResources: N buffers, X KiB
@@ -55,6 +55,31 @@ TEST(CBTResources, AllocatesAllBuffersAndWritesDescriptorSet)
 
     resources.Shutdown();
     EXPECT_FALSE(resources.IsReady());
+    device->Shutdown();
+}
+
+// Where a descriptor write needs a retired set, each frame slot has its own copy of the set, so
+// the write of a frame reaches no set that a frame in flight uses. Elsewhere there is one set.
+TEST(CBTResources, DescriptorSetsRingByFrameSlotWhereAWriteNeedsARetiredSet)
+{
+    auto device = MakeHeadlessDevice();
+    ASSERT_TRUE(device) << "failed to create headless Vulkan device";
+
+    CBTKernelSet kernels;
+    CBTResources resources;
+    ASSERT_TRUE(resources.Initialize(*device, kernels));
+
+    const DescriptorSetHandle first = resources.GetDescriptorSet(0u);
+    ASSERT_TRUE(first.IsValid());
+    for (uint32_t frame = 1u; frame < kCBTFrameParamsRing; ++frame)
+    {
+        const DescriptorSetHandle set = resources.GetDescriptorSet(frame);
+        EXPECT_TRUE(set.IsValid()) << "frame " << frame;
+        EXPECT_EQ(set.id != first.id, device->DescriptorWriteNeedsRetiredSet()) << "frame " << frame;
+    }
+    EXPECT_EQ(resources.GetDescriptorSet(kCBTFrameParamsRing).id, first.id) << "the copies ring";
+
+    resources.Shutdown();
     device->Shutdown();
 }
 
@@ -85,7 +110,7 @@ TEST(CBTResources, ReprovisionAfterDeviceRebuildIsDeviceFreeAndLeavesNotReady)
     EXPECT_EQ(resources.GetPersistentByteSize(), 0u);
     for (uint32_t i = 0; i < kCBTBindingCount; ++i)
         EXPECT_FALSE(resources.GetBuffer(static_cast<CBTBinding>(i)).IsValid()) << "binding " << i;
-    EXPECT_FALSE(resources.GetDescriptorSet().IsValid());
+    EXPECT_FALSE(resources.GetDescriptorSet(0u).IsValid());
     EXPECT_FALSE(resources.GetIdentityIndexBuffer().IsValid());
     EXPECT_FALSE(resources.GetDrawCountBuffer().IsValid());
     EXPECT_FALSE(resources.GetFrameParamsBuffer().IsValid());

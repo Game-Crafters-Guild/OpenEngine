@@ -14,7 +14,7 @@
 namespace GameEngine::SplineLayout
 {
 
-// One sample of the draped (conformed) centerline, in world space.
+// One sample of the draped (conformed) centerline, in the build frame: world axes about the frame's anchor.
 struct CenterSample
 {
     Mathematics::Vector3 Pos;
@@ -39,7 +39,7 @@ struct CenterSample
 // SurfaceValid flags are not modified.
 void HoldSurfaceAcrossGaps(std::vector<CenterSample>& center);
 
-// World-space pose for one placed tile. Right/Up/Forward are orthonormal as
+// The pose of one placed tile in the build frame. Right/Up/Forward are orthonormal as
 // built; the seam-shear pass may skew Right within the ground plane afterwards.
 struct TilePose
 {

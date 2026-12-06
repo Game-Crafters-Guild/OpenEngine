@@ -19,6 +19,7 @@
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "ECSModules/Rendering/Systems/MorphTargetSystem.h"
+#include "ECSModules/Rendering/Systems/RecentlyChangedCasters.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
 #include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
@@ -43,19 +44,40 @@
 #include "Components/Rendering/Ocean.h"
 #include "Components/Rendering/ParticleRenderer.h"
 #include "Components/Rendering/Particles.h"
+#include "Components/Rendering/PostProcessVolume.h"
 #include "Components/Rendering/SkinnedMeshRenderer.h"
 
+#include "Engine/Rendering/Systems/InstanceRowOverrides.h"
 #include "Engine/Rendering/RenderOrigin.h"
+#include "Engine/Rendering/CascadeShadowCache.h"
 #include "Engine/Rendering/ShadowCasterChanges.h"
+#include "Assets/AssetManager.h"
+#include "Particles/Assets/ParticleStackAsset.h"
+#include "Particles/Systems/ParticleSimulationSystem.h"
+#include "Mathematics/MatrixOps.h"
 #include "Mathematics/WorldPosition.h"
 
 #include "Assets/ModelAsset.h" // Mesh/Vertex for registry fixtures
 #include "AssetCore/GUID.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/FrustumCullingStrategy.h"
+#include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "FramePools.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Engine/Rendering/CascadeShadowCache.h"
+#include "Engine/Rendering/MaterialVertexAnimation.h"
+#include "Rendering/Core/HotReloadIntegration.h"
+#include "Rendering/Materials/MaterialBuildContext.h"
+#include "StagedTestPaths.h"
 #include "TestCameraEye.h"
+#include "EngineLogCapture.h"
+#include "Logger/Logger.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Types/FlatMap.h"
 
 #include <algorithm>
 #include <cstring>
@@ -65,9 +87,10 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <map>
+#include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -206,6 +229,96 @@ TEST_F(ExtractionFastPathTest, LaneParityInstancesSubmissionsDigest)
         EXPECT_EQ(off.digestPerFrame[f], on.digestPerFrame[f])
             << "content digest diverged at frame " << f;
     }
+}
+
+namespace
+{
+// The GPU scene's refusal lines that name a row limit of 4, after the asynchronous dispatch drains.
+std::size_t CountRowLimitLines(const std::vector<std::string>& lines)
+{
+    Logger::Log::Flush();
+    return static_cast<std::size_t>(std::count_if(lines.begin(), lines.end(), [](const std::string& line)
+                                                  { return line.find("limit of 4 instance rows") != std::string::npos; }));
+}
+} // namespace
+
+// A world with more renderers than the GPU scene's row limit: the renderers past the limit get no
+// row and no submission, so none of them is drawn in part. The stats count them, and the GPU scene logs
+// one error per episode. A renderer that stops drawing frees a row, and the same pass draws a refused renderer in
+// it: no slot is free at the next buffer update, so the episode goes on and logs nothing more.
+TEST_F(ExtractionFastPathTest, RenderersPastTheRowLimitAreRefusedReportedAndLetInWhenARowFrees)
+{
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+
+    constexpr uint32 kLimit = 4u;
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true, nullptr, kLimit));
+    std::vector<ECS::EntityHandle> spawned;
+    for (uint32 i = 0; i < kLimit + 2u; ++i)
+        spawned.push_back(h.SpawnRenderable(static_cast<float>(i), 0.0f, 0.0f).GetHandle());
+    h.StepFrame();
+
+    const GPUScene& scene = *h.rs.GetGPUScene();
+    EXPECT_EQ(scene.GetInstanceCount(), kLimit) << "a renderer past the limit got a GPU scene row";
+    EXPECT_EQ(h.Stats().SubmissionCount, kLimit) << "a renderer past the limit was submitted for drawing";
+    EXPECT_EQ(h.Stats().RefusedRowCount, 2u);
+    uint32 slotless = 0u;
+    h.world->Query<ECS::Read<MeshGPUData>>().Each(
+        [&slotless](const MeshGPUData& data) { slotless += data.instanceIndex == GPUScene::kInvalidInstanceIndex ? 1u : 0u; });
+    EXPECT_EQ(slotless, 2u);
+
+    ASSERT_TRUE(h.PrimeToFastPath());
+    h.SpawnRenderable(9.0f, 0.0f, 0.0f);
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().FastFrame, 0u);
+    EXPECT_EQ(h.Stats().RefusedRowCount, 3u) << "the full pass did not count every refused renderer";
+    EXPECT_EQ(h.Stats().SubmissionCount, kLimit);
+    EXPECT_EQ(CountRowLimitLines(lines), 1u) << "a refusal that goes on must not log again";
+
+    // The extraction releases the row of a renderer that loses its MeshRenderer (ReleaseUngatheredInstances). A
+    // destroyed entity's row is released by the engine world's remove hook, which this harness world lacks.
+    const ECS::EntityHandle drawn = spawned.front();
+    ASSERT_NE(h.world->GetComponent<MeshGPUData>(drawn)->instanceIndex, GPUScene::kInvalidInstanceIndex);
+    h.world->RemoveComponent<MeshRenderer>(drawn);
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().SubmissionCount, kLimit) << "the freed row was not given to a refused renderer";
+    EXPECT_EQ(h.Stats().RefusedRowCount, 2u);
+    EXPECT_EQ(scene.GetLiveInstanceCount(), kLimit);
+    EXPECT_EQ(CountRowLimitLines(lines), 1u) << "a row freed and filled in one pass must not start a new episode";
+}
+
+// A second world on the same render services (a thumbnail or an asset preview) extracts after the scene. The
+// scene's extraction statistics still describe the scene.
+TEST_F(ExtractionFastPathTest, AnotherWorldsExtractionLeavesTheScenesStatisticsAlone)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    for (uint32 i = 0; i < 3u; ++i)
+        h.SpawnRenderable(static_cast<float>(i), 0.0f, 0.0f);
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().RecordCount, 3u);
+
+    World preview;
+    const ViewId previewView = h.rs.Views().AllocateView("PreviewView", h.cameraId);
+    h.rs.Views().SetViewWorldId(previewView, preview.GetWorldId());
+    h.rs.Views().SetViewRenderLayerMask(previewView, GameEngine::Rendering::RenderLayerMask::Default());
+    ECS::Entity previewEntity = preview.Create();
+    previewEntity.Set(MakeTransformAt(0.0f, 0.0f, 0.0f));
+    MeshRenderer renderer{};
+    renderer.meshGpuHandleId = static_cast<uint64>(h.meshHandle);
+    renderer.RenderLayers = GameEngine::Rendering::RenderLayerMask::Default();
+    renderer.materialAssetGuid.Set(h.materialGuid);
+    previewEntity.Set(renderer);
+    preview.ProcessCommands();
+    TransformHierarchySystem previewHierarchy;
+    RenderExtractionSystem previewExtraction(&h.rs, true);
+    previewHierarchy.Update(preview, kDt);
+    previewExtraction.Update(preview, kDt);
+
+    EXPECT_EQ(previewExtraction.GetStats().RecordCount, 1u);
+    EXPECT_EQ(h.Stats().RecordCount, 3u) << "the scene's record count reports the preview world";
+    h.rs.Views().ReleaseView(previewView);
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +481,64 @@ TEST_F(ExtractionFastPathTest, DeltaLaneDropsReleasedSlotsAndDefersDisablesToThe
     g_ReleaseScene = nullptr;
 }
 
+namespace
+{
+// A carrier is destroyed and a renderable is created on its entity index in one
+// frame. Then the new renderable moves on a fast frame, and its row must follow.
+void CheckRenderableOnADestroyedCarriersIndex(Rendering::IDevice* device, bool newRenderableCarries)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(device, true));
+    g_ReleaseScene = h.rs.GetGPUScene();
+    h.world->RegisterOnRemove<MeshGPUData>(&ReleaseHarnessSlot);
+    for (int i = 0; i < 4; ++i)
+        h.SpawnRenderable(static_cast<float>(i), 2.0f, 0.0f);
+    ECS::Entity carrier = h.SpawnRenderable(0.0f, 3.0f, 0.0f);
+    carrier.Set(AnimatorRef{});
+    h.world->ProcessCommands();
+    ASSERT_TRUE(h.PrimeToFastPath());
+
+    const EntityHandle old = carrier.GetHandle();
+    h.world->DestroyEntityImmediate(old);
+    ECS::Entity reused = h.SpawnRenderable(1.0f, 0.0f, 0.0f);
+    if (newRenderableCarries)
+        reused.Set(AnimatorRef{});
+    ASSERT_EQ(reused.GetHandle().Index, old.Index) << "the new renderable did not take the destroyed carrier's index";
+    ASSERT_NE(reused.GetHandle(), old);
+    h.StepFrame();
+    // A new carrier joins the subset only on the full lane. Without a new carrier
+    // the delta lane takes the frame, so no full pass rebuilds the subset.
+    if (newRenderableCarries)
+        EXPECT_EQ(h.Stats().DeltaFrame, 0u) << "the delta lane took the destroyed carrier's id for the new carrier";
+    else
+        ASSERT_EQ(h.Stats().DeltaFrame, 1u) << "the frame did not take the delta lane";
+
+    *h.world->GetComponentForWrite<Transform>(reused.GetHandle()) = MakeTransformAt(7.0f, 0.0f, 0.0f);
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 1u) << "the move did not take the fast lane";
+    const MeshGPUData* meshGpu = h.world->GetComponent<MeshGPUData>(reused.GetHandle());
+    ASSERT_NE(meshGpu, nullptr);
+    ASSERT_LT(meshGpu->instanceIndex, h.rs.GetGPUScene()->GetInstances().size());
+    EXPECT_FLOAT_EQ(h.rs.GetGPUScene()->GetInstances()[meshGpu->instanceIndex].transform.Data()[12], 7.0f)
+        << "the row of the renderable on the destroyed carrier's index did not follow its move";
+    g_ReleaseScene = nullptr;
+}
+} // namespace
+
+// Between two full passes, the always-refresh subset tells an entity on a reused
+// index from the destroyed carrier by the version in its id.
+TEST_F(ExtractionFastPathTest, AnEntityOnADestroyedCarriersIndexIsNotTakenForTheCarrier)
+{
+    {
+        SCOPED_TRACE("the new renderable is not a carrier");
+        CheckRenderableOnADestroyedCarriersIndex(m_Device.get(), false);
+    }
+    {
+        SCOPED_TRACE("the new renderable is a carrier");
+        CheckRenderableOnADestroyedCarriersIndex(m_Device.get(), true);
+    }
+}
+
 // A carrier of the always-refresh subset that moves in a frame the delta lane
 // re-prepares its chunk keeps its motion vector: the subset refresh that runs
 // after the delta lane must not read the latch the delta rebuild just set as a
@@ -432,38 +603,68 @@ TEST_F(ExtractionFastPathTest, RenderableSpawnedAfterTheHierarchyWaitsForItsPose
 
 namespace
 {
+// A registered material whose pipeline is still compiling: a record that draws it is pending (E8). The pipeline
+// publish (MaterialSystem::ApplyPendingPipelinePublishes) writes only the pipeline id, as SetGraphicsPipelineId does.
+Material* RegisterMaterialWithoutPipeline(ExtractionHarness& h, const GUID& guid)
+{
+    MaterialDocument doc{};
+    doc.materialName = "CompilingMaterial";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "surfaces/standard_surface.glsl";
+    Material* material = h.rs.Materials().Registry().Register(guid, doc);
+    if (material)
+        Material::TestFactory::SetGpuSceneMaterialIndex(*material, 1u);
+    return material;
+}
+
+MeshRenderer RendererWithMaterial(const ExtractionHarness& h, const GUID& guid)
+{
+    MeshRenderer mr = HarnessRenderer(h);
+    mr.materialAssetGuid.Set(guid);
+    return mr;
+}
+
+// The records a pass prepared: every gathered record on a full pass, the changed and retried ones on a delta pass.
+uint32 RecordsWalked(const ExtractionHarness& h)
+{
+    return h.Stats().DeltaFrame != 0u ? h.Stats().DeltaPreparedCount : h.Stats().RecordCount;
+}
+
 // What one lane left for every live entity, independent of slot numbering:
 // each renderable's instance row (flags masked as the lane-parity locks do)
 // and its submissions, keyed by entity.
 struct LaneState
 {
-    std::map<uint32, std::vector<uint8>> rows;
-    std::vector<std::tuple<uint32, uint32, uint32, uint32, uint64, GUID>> submissions;
+    FlatMap<EntityHandle, std::vector<uint8>> rows;
+    std::vector<std::tuple<EntityHandle, uint32, uint32, uint32, uint64, GUID>> submissions;
     uint64 digest = 0;
-    bool operator==(const LaneState&) const = default;
+    bool operator==(const LaneState& other) const
+    {
+        return std::ranges::equal(rows, other.rows) && submissions == other.submissions && digest == other.digest;
+    }
 };
 
 LaneState CaptureLane(ExtractionHarness& h)
 {
     LaneState state;
-    std::map<uint32, uint32> entityOfSlot;
+    FlatMap<uint32, EntityHandle> entityOfSlot;
     const auto& instances = h.rs.GetGPUScene()->GetInstances();
     h.world->Query<ECS::Read<MeshGPUData>>().IncludeDisabled().Each(
         [&](ECS::EntityHandle e, const MeshGPUData& mg)
         {
             if (mg.instanceIndex == 0xFFFFFFFFu || mg.instanceIndex >= instances.size())
                 return;
-            entityOfSlot[mg.instanceIndex] = e.id;
+            entityOfSlot.InsertOrAssign(mg.instanceIndex, e);
             GPUInstance row = instances[mg.instanceIndex];
             row.flags &= 0x0000FFFFu;
             std::vector<uint8> bytes(sizeof(GPUInstance));
             std::memcpy(bytes.data(), &row, sizeof(GPUInstance));
-            state.rows[e.id] = std::move(bytes);
+            state.rows.InsertOrAssign(e, std::move(bytes));
         });
     for (const auto& sub : h.extraction->GetSubmissionsForTest())
     {
-        const auto owner = entityOfSlot.find(sub.instanceIndex);
-        state.submissions.emplace_back(owner == entityOfSlot.end() ? ~0u : owner->second,
+        const EntityHandle* const owner = entityOfSlot.Find(sub.instanceIndex);
+        state.submissions.emplace_back(owner ? *owner : EntityHandle{},
                                        static_cast<uint32>(sub.viewId), sub.renderLayerMask.Bits,
                                        sub.flags & 0x0000FFFFu, static_cast<uint64>(sub.meshHandle),
                                        sub.material ? sub.material->GetGuid() : GUID{});
@@ -485,24 +686,30 @@ EntityHandle PickLive(const std::vector<EntityHandle>& live, std::mt19937& rng)
 }
 
 // One seeded sequence of spawns, destroys, layer edits, moves and disable
-// toggles, applied identically on either lane.
-ParityRun RunStructuralParity(Rendering::IDevice* device, bool fastPath, uint32 seed)
+// toggles, applied identically on either lane. With `lateMaterial`, every
+// second batch before frame 25 draws a material whose pipeline arrives at frame 25.
+ParityRun RunStructuralParity(Rendering::IDevice* device, bool fastPath, uint32 seed, bool lateMaterial = false)
 {
+    constexpr int kArrivalFrame = 25;
     ParityRun run;
     ExtractionHarness h;
     if (!h.Initialize(device, fastPath))
         return run;
     g_ReleaseScene = h.rs.GetGPUScene();
     h.world->RegisterOnRemove<MeshGPUData>(&ReleaseHarnessSlot);
+    Material* compiling = lateMaterial ? RegisterMaterialWithoutPipeline(h, FixedGuid(0x7B)) : nullptr;
     std::mt19937 rng(seed);
     std::vector<EntityHandle> live =
         h.world->CreateBatchHandle(200, MakeTransformAt(0.0f, 0.0f, 0.0f), HarnessRenderer(h));
     for (int frame = 0; frame < 40; ++frame)
     {
+        if (compiling && frame == kArrivalFrame)
+            Material::TestFactory::SetGraphicsPipelineId(*compiling, Rendering::GraphicsPipelineId{1u});
+        const bool compilingBatch = compiling && frame < kArrivalFrame && frame % 2 == 0;
         const int spawns = std::uniform_int_distribution<int>(0, 24)(rng);
         for (const EntityHandle e : h.world->CreateBatchHandle(
                  static_cast<size_t>(spawns), MakeTransformAt(static_cast<float>(frame), 0.0f, 0.0f),
-                 HarnessRenderer(h)))
+                 compilingBatch ? RendererWithMaterial(h, FixedGuid(0x7B)) : HarnessRenderer(h)))
             live.push_back(e);
         for (int i = std::uniform_int_distribution<int>(0, 8)(rng); i > 0 && live.size() > 1; --i)
         {
@@ -544,10 +751,31 @@ TEST_F(ExtractionFastPathTest, StructuralDeltaMatchesTheFullLaneOnRandomSequence
         {
             const LaneState& d = delta.frames[frame];
             const LaneState& f = full.frames[frame];
-            ASSERT_TRUE(d == f) << "seed " << seed << " frame " << frame << ": rows " << d.rows.size() << " vs "
-                                << f.rows.size() << " (equal " << (d.rows == f.rows) << "), submissions "
+            ASSERT_TRUE(d == f) << "seed " << seed << " frame " << frame << ": rows " << d.rows.Size() << " vs "
+                                << f.rows.Size() << " (equal " << std::ranges::equal(d.rows, f.rows) << "), submissions "
                                 << d.submissions.size() << " vs " << f.submissions.size() << " (equal "
                                 << (d.submissions == f.submissions) << "), digest equal " << (d.digest == f.digest);
+        }
+    }
+}
+
+// The same guard while a material loads: records left pending are retried on the delta lane, also when they are
+// destroyed, disabled or edited before the material arrives, and the lanes still agree on rows, submissions and digest.
+TEST_F(ExtractionFastPathTest, StructuralDeltaMatchesTheFullLaneWhileAMaterialLoads)
+{
+    for (const uint32 seed : {11u, 29u, 47u})
+    {
+        const ParityRun delta = RunStructuralParity(m_Device.get(), true, seed, true);
+        const ParityRun full = RunStructuralParity(m_Device.get(), false, seed, true);
+        ASSERT_EQ(delta.frames.size(), full.frames.size());
+        EXPECT_GT(delta.deltaFrames, 20u) << "pending records kept the frames on the full lane";
+        for (size_t frame = 0; frame < delta.frames.size(); ++frame)
+        {
+            const LaneState& d = delta.frames[frame];
+            const LaneState& f = full.frames[frame];
+            ASSERT_TRUE(d == f) << "seed " << seed << " frame " << frame << ": rows " << d.rows.Size() << " vs "
+                                << f.rows.Size() << ", submissions " << d.submissions.size() << " vs "
+                                << f.submissions.size() << ", digest equal " << (d.digest == f.digest);
         }
     }
 }
@@ -756,12 +984,12 @@ TEST_F(ExtractionFastPathTest, LayerOnlyChangesPublishPayloadAndInvalidateShadow
     const auto slot = h.world->GetComponent<MeshGPUData>(actor.GetHandle())->instanceIndex;
     const auto siblingSlot = h.world->GetComponent<MeshGPUData>(sibling.GetHandle())->instanceIndex;
     const auto original = h.rs.GetGPUScene()->GetInstances()[slot];
-    const auto epoch = h.rs.ShadowCasterContentVersion(h.worldId);
+    const auto epoch = h.rs.ReadShadowCasterContentVersion(h.worldId);
     h.world->GetComponentForWrite<MeshRenderer>(actor.GetHandle())->RenderLayers = GameEngine::Rendering::RenderLayerMask::None();
     h.StepFrame();
     EXPECT_EQ(h.rs.GetGPUScene()->GetInstances()[slot].renderLayerMask, 0u);
     EXPECT_EQ(h.rs.GetGPUScene()->GetInstances()[siblingSlot].renderLayerMask, 1u);
-    EXPECT_GT(h.rs.ShadowCasterContentVersion(h.worldId), epoch);
+    EXPECT_GT(h.rs.ReadShadowCasterContentVersion(h.worldId), epoch);
     EXPECT_EQ(h.rs.GetGPUScene()->GetInstances()[slot].normalMatrixCol0.x, original.normalMatrixCol0.x);
     EXPECT_EQ(h.rs.GetGPUScene()->GetInstances()[slot].normalMatrixCol0.y, original.normalMatrixCol0.y);
     EXPECT_EQ(h.rs.GetGPUScene()->GetInstances()[slot].normalMatrixCol0.z, original.normalMatrixCol0.z);
@@ -1031,28 +1259,508 @@ TEST_F(ExtractionFastPathTest, UnregisterSubmeshEventEscalates)
               0u);
 }
 
-TEST_F(ExtractionFastPathTest, MaterialRegistrationEscalatesViaDigest)
+namespace
+{
+MaterialDocument PlainMaterialDocument(const char* name)
+{
+    MaterialDocument doc{};
+    doc.materialName = name;
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "surfaces/standard_surface.glsl";
+    return doc;
+}
+
+// A material registered through the material system whose pipeline is valid, as after a synchronous compile.
+Material* RegisterDrawableMaterial(ExtractionHarness& h, const GUID& guid, const MaterialDocument& doc)
+{
+    Material* material = h.rs.Materials().RegisterMaterialFromDocument(guid, doc);
+    if (material && !material->GetGraphicsPipelineId().IsValid())
+        Material::TestFactory::SetGraphicsPipelineId(*material, Rendering::GraphicsPipelineId{1u});
+    return material;
+}
+
+constexpr uint32 kDepthClassFlagBits =
+    GameEngine::Rendering::kInstanceFlagDepthMaterialDependent | GameEngine::Rendering::kInstanceFlagDepthDoubleSided;
+} // namespace
+
+// No drawn record can have read a material that was not registered, so its registration leaves the next frame on
+// the fast path, whatever the number of renderables, and no light refreshes its cached shadow.
+TEST_F(ExtractionFastPathTest, AMaterialNoRecordDrawsRegistersWithoutAPass)
+{
+    for (const uint32 count : {64u, 2000u})
+    {
+        ExtractionHarness h;
+        ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+        h.world->CreateBatchHandle(count, MakeTransformAt(0.0f, 0.0f, 0.0f), HarnessRenderer(h));
+        ASSERT_TRUE(h.PrimeToFastPath());
+        const uint64_t casterVersion = h.rs.ReadShadowCasterContentVersion(h.worldId);
+
+        ASSERT_NE(h.rs.Materials().RegisterMaterialFromDocument(FixedGuid(0x44), PlainMaterialDocument("Unused")),
+                  nullptr);
+        h.StepFrame();
+        EXPECT_EQ(h.Stats().FastFrame, 1u) << count << " renderables: escalation bits "
+                                           << h.Stats().EscalationReasonBits << ", records walked "
+                                           << h.Stats().RecordCount;
+        EXPECT_EQ(h.Stats().EscalationReasonBits, 0u) << count << " renderables";
+        EXPECT_EQ(h.rs.ReadShadowCasterContentVersion(h.worldId), casterVersion)
+            << count << " renderables: the registration posted a shadow caster change";
+    }
+}
+
+// The registration of a material that records wait for prepares only those records, and they draw it.
+TEST_F(ExtractionFastPathTest, AMaterialThatRecordsWaitForPreparesOnlyThoseRecords)
+{
+    for (const uint32 count : {64u, 2000u})
+    {
+        ExtractionHarness h;
+        ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+        h.world->CreateBatchHandle(count, MakeTransformAt(0.0f, 0.0f, 0.0f), HarnessRenderer(h));
+        const EntityHandle waiting =
+            h.world->CreateBatchHandle(1, MakeTransformAt(1.0f, 0.0f, 0.0f), RendererWithMaterial(h, FixedGuid(0x45)))[0];
+        h.StepFrame();
+        h.StepFrame();
+        h.StepFrame();
+        ASSERT_EQ(h.Stats().PendingMaterialLoad, 1u);
+        ASSERT_EQ(h.Stats().DeltaFrame, 1u);
+
+        ASSERT_NE(RegisterDrawableMaterial(h, FixedGuid(0x45), PlainMaterialDocument("Awaited")), nullptr);
+        h.StepFrame();
+        EXPECT_EQ(h.Stats().DeltaFrame, 1u) << count << " renderables: escalation bits "
+                                            << h.Stats().EscalationReasonBits << ", records walked "
+                                            << RecordsWalked(h);
+        EXPECT_EQ(RecordsWalked(h), 1u) << count << " renderables";
+        EXPECT_EQ(h.Stats().PendingMaterialLoad, 0u);
+        EXPECT_NE(h.world->GetComponent<MeshGPUData>(waiting)->instanceIndex, 0xFFFFFFFFu);
+        const auto& submissions = h.extraction->GetSubmissionsForTest();
+        EXPECT_EQ(submissions.size(), static_cast<size_t>(count) + 1u);
+        EXPECT_EQ(std::count_if(submissions.begin(), submissions.end(),
+                                [](const auto& sub) { return sub.material && sub.material->GetGuid() == FixedGuid(0x45); }),
+                  1);
+    }
+}
+
+// A material that records draw, registered again with a new depth class, re-flags those records through a full pass.
+TEST_F(ExtractionFastPathTest, AnInUseMaterialRegisteredWithANewDepthClassReflagsItsRecords)
 {
     ExtractionHarness h;
     ASSERT_TRUE(h.Initialize(m_Device.get(), true));
-    h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    MaterialDocument doc = PlainMaterialDocument("InUse");
+    Material* inUse = RegisterDrawableMaterial(h, FixedGuid(0x47), doc);
+    ASSERT_NE(inUse, nullptr);
+    const ECS::Entity drawn(
+        h.world.get(),
+        h.world->CreateBatchHandle(1, MakeTransformAt(0.0f, 0.0f, 0.0f), RendererWithMaterial(h, FixedGuid(0x47)))[0]);
+    h.world->CreateBatchHandle(64, MakeTransformAt(1.0f, 0.0f, 0.0f), HarnessRenderer(h));
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_EQ(InstanceFlagsOf(h, drawn) & kDepthClassFlagBits,
+              GameEngine::Rendering::DepthClassInstanceFlagBits(MaterialDepthClass::EligibleSingleSided));
+
+    doc.doubleSided = true;
+    ASSERT_EQ(RegisterDrawableMaterial(h, FixedGuid(0x47), doc), inUse) << "a registration again keeps the material";
+    ASSERT_EQ(h.rs.Materials().GetMaterialDepthClass(inUse->GetGpuSceneMaterialIndex()),
+              MaterialDepthClass::EligibleDoubleSided);
+    h.StepFrame();
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationMaterialDrawnState, 0u);
+    EXPECT_EQ(InstanceFlagsOf(h, drawn) & kDepthClassFlagBits,
+              GameEngine::Rendering::DepthClassInstanceFlagBits(MaterialDepthClass::EligibleDoubleSided))
+        << "the record draws the depth class its material had before";
+}
+
+// Mask and Blend share a depth class, so only the sorted-transparent bit carries the change of an in-use material.
+TEST_F(ExtractionFastPathTest, AnInUseMaskMaterialRegisteredAsBlendSortsItsRecords)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    MaterialDocument doc = PlainMaterialDocument("MaskThenBlend");
+    doc.alphaMode = MaterialAlphaMode::Mask;
+    Material* inUse = RegisterDrawableMaterial(h, FixedGuid(0x49), doc);
+    ASSERT_NE(inUse, nullptr);
+    ASSERT_EQ(inUse->GetAlphaMode(), MaterialAlphaMode::Mask);
+    const ECS::Entity drawn(
+        h.world.get(),
+        h.world->CreateBatchHandle(1, MakeTransformAt(0.0f, 0.0f, 0.0f), RendererWithMaterial(h, FixedGuid(0x49)))[0]);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_EQ(InstanceFlagsOf(h, drawn) & Rendering::kInstanceFlagSortedTransparent, 0u);
+
+    doc.alphaMode = MaterialAlphaMode::Blend;
+    ASSERT_EQ(RegisterDrawableMaterial(h, FixedGuid(0x49), doc), inUse);
+    ASSERT_TRUE(IsOrderDependentBlendMaterial(*inUse));
+    ASSERT_EQ(h.rs.Materials().GetMaterialDepthClass(inUse->GetGpuSceneMaterialIndex()),
+              MaterialDepthClass::MaterialDependent)
+        << "the depth class cannot carry the change";
+    h.StepFrame();
+    EXPECT_NE(InstanceFlagsOf(h, drawn) & Rendering::kInstanceFlagSortedTransparent, 0u)
+        << "the record keeps drawing on the opaque path";
+}
+
+namespace
+{
+// A position-only modifier that moves a vertex by at most |windStrength.xyz| meters.
+constexpr std::string_view kScaledWindModifier = R"(// @deformationEnvelope 1.0 scaledBy=windStrength
+vec3 ModifyVertex(vec3 position, InstanceData inst)
+{
+    return position + Mat.uParams1.xyz * sin(inst.deformationTimeSeconds);
+}
+)";
+
+// A temporary project root that holds the scaled wind modifier. It is removed when it goes out of scope.
+struct ScaledWindProject
+{
+    explicit ScaledWindProject(std::string_view name)
+        : Root(std::filesystem::temp_directory_path() / (std::string(name) + GUID::Generate().ToString()))
+    {
+        std::filesystem::create_directories(Root);
+        std::ofstream out(Root / "scaled_wind.glsl", std::ios::binary | std::ios::trunc);
+        out << kScaledWindModifier;
+        out.close();
+        NotifyShaderSourcesChanged();
+    }
+    ~ScaledWindProject()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(Root, ec);
+    }
+    ScaledWindProject(const ScaledWindProject&) = delete;
+    ScaledWindProject& operator=(const ScaledWindProject&) = delete;
+
+    // The build context that compiles a material against the staged shaders and this root.
+    MaterialBuildContext BuildContext() const
+    {
+        MaterialBuildContext context{};
+        context.AdapterShaderDir = ShaderDir;
+        context.CacheRoot = Root / "Shaders";
+        context.IncludeDirs = {ShaderDir};
+        context.ProjectRoots = {Root};
+        return context;
+    }
+
+    std::filesystem::path ShaderDir = TestPaths::StagedRenderingShadersDir();
+    std::filesystem::path Root;
+};
+
+// A Mask canopy that the scaled wind modifier sways. A windStrength of 0 resolves its envelope to zero.
+MaterialDocument WindCanopyDocument(const char* name, float windStrength)
+{
+    MaterialDocument doc{};
+    doc.materialName = name;
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    doc.alphaMode = MaterialAlphaMode::Mask;
+    doc.vertexModifier = "scaled_wind.glsl";
+    doc.properties["windStrength"] = std::vector<float>{windStrength, 0.0f, 0.0f, 1.0f};
+    return doc;
+}
+
+// One frame of a cascade: why it draws, its static layer mode, and what the world's caster change said.
+struct CascadeFrame
+{
+    CascadeCacheDirtyCause Cause = CascadeCacheDirtyCause::Cached;
+    std::optional<StaticCasterLayerMode> Mode; // nullopt: a cached skip, or no static layer
+    bool VertexDeformation = false;
+};
+
+// One app frame in schedule order (the snapshot, extraction, the census), then one cascade as its
+// declare site evaluates it, rendered unless cached. A cascade with a static layer id also evaluates
+// that layer. With otherCasterMoves, a dynamic caster that is not in the world moves on every frame.
+CascadeFrame RunFrameAndEvaluateCascade(ExtractionHarness& h, CascadeShadowCache& cascades, CascadeRenderInputs& in,
+                                        uint64_t frame, bool otherCasterMoves = false)
+{
+    h.rs.BeginWorldDrawFrame();
+    h.StepFrame();
+    h.rs.BuildWorldBatchKeys();
+    const ShadowCasterChangeSet changes = h.rs.ReadShadowCasterChanges(h.worldId);
+    const CascadeShadowCache::CasterEpochs epochs =
+        cascades.TrackCasterChanges(h.viewId, 0u, h.worldId, changes,
+                                    in.LightVP, in.Resolution);
+    in.CasterEpoch = otherCasterMoves ? epochs.Content + frame : epochs.Content;
+    in.DeformationEpoch = epochs.Deformation;
+    in.StaticCasterEpoch = epochs.Static;
+    const CascadeShadowCache::Decision decision =
+        cascades.Evaluate(h.viewId, 0u, frame, in, /*enabled=*/true, /*includeCameraInSettle=*/false);
+    CascadeFrame result{};
+    result.Cause = decision.Cause;
+    result.VertexDeformation = changes.VertexDeformation;
+    if (decision.Skip)
+        return result;
+    if (in.StaticLayerId != 0)
+    {
+        result.Mode = cascades.EvaluateStaticLayer(h.viewId, 0u, frame, in, /*captureAllowed=*/true);
+        if (result.Mode == StaticCasterLayerMode::Capture)
+            cascades.OnStaticLayerCaptured(h.viewId, 0u, in);
+    }
+    cascades.OnRendered(h.viewId, 0u, in);
+    return result;
+}
+} // namespace
+
+// A Mask canopy keeps its depth class when its wind goes to 0, so the class bytes
+// do not move. A write between frames (the inspector) must still make the shadows
+// re-render at rest, or the cascades and point lights keep the last swayed pose.
+TEST_F(ExtractionFastPathTest, AZeroEnvelopeFlipThatKeepsTheDepthClassInvalidatesTheShadows)
+{
+    const ScaledWindProject project("ge_zero_envelope_flip_");
+    ASSERT_TRUE(std::filesystem::exists(project.ShaderDir))
+        << "staged shader tree not found: " << project.ShaderDir.string();
+
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    h.rs.Materials().SetMaterialBuildContext(project.BuildContext());
+
+    const GUID canopyGuid = FixedGuid(0x46);
+    Material* canopy = h.rs.Materials().RegisterMaterialFromDocument(canopyGuid, WindCanopyDocument("WindCanopy", 0.5f));
+    ASSERT_NE(canopy, nullptr);
+    ASSERT_TRUE(canopy->GetDeformationEnvelope().Declared) << "the modifier's declaration did not reach the material";
+    ASSERT_TRUE(MaterialDeformsVertices(*canopy)) << "the wind is on at registration";
+    const uint32_t canopyIndex = canopy->GetGpuSceneMaterialIndex();
+
+    ECS::Entity tree = h.world->Create();
+    tree.Set(MakeTransformAt(0.0f, 0.0f, 0.0f));
+    MeshRenderer mr{};
+    mr.meshGpuHandleId = static_cast<uint64>(h.meshHandle);
+    mr.RenderLayers = GameEngine::Rendering::RenderLayerMask::Default();
+    mr.materialAssetGuid.Set(canopyGuid);
+    tree.Set(mr);
+    h.world->ProcessCommands();
+
+    CascadeShadowCache cascades;
+    CascadeRenderInputs in{};
+    in.LightVP.Data()[0] = in.LightVP.Data()[5] = 0.1f;
+    in.LightVP.Data()[10] = 0.01f;
+    in.LightVP.Data()[15] = 1.0f;
+    in.WorldId = h.worldId;
+    in.Resolution = 2048;
+    uint64_t frame = 0;
+
+    // Sway until extraction takes the fast lane and the sway is the cascade's only cause.
+    CascadeCacheDirtyCause cause = CascadeCacheDirtyCause::FirstRender;
+    for (int i = 0; i < 8 && !(h.Stats().FastFrame != 0 && cause == CascadeCacheDirtyCause::CasterDeformed); ++i)
+        cause = RunFrameAndEvaluateCascade(h, cascades, in, ++frame).Cause;
+    ASSERT_NE(h.Stats().FastFrame, 0u);
+    ASSERT_EQ(cause, CascadeCacheDirtyCause::CasterDeformed) << "the swaying canopy re-renders the cascade as motion";
+    EXPECT_NE(InstanceFlagsOf(h, tree) & GameEngine::Rendering::kInstanceFlagShadowDynamic, 0u)
+        << "a swaying caster in a static shadow layer goes stale";
+
+    const Mathematics::Vector4 still(0.0f, 0.0f, 0.0f, 1.0f);
+    canopy->SetVector(HashStringId("windStrength"), still.v, 4u);
+    const uint64_t casterVersion = h.rs.ReadShadowCasterContentVersion(h.worldId);
+    cause = RunFrameAndEvaluateCascade(h, cascades, in, ++frame).Cause;
+
+    ASSERT_FALSE(MaterialDeformsVertices(*canopy)) << "the frame's snapshot holds the zero envelope";
+    ASSERT_EQ(h.rs.Materials().GetMaterialDepthClass(canopyIndex), MaterialDepthClass::MaterialDependent)
+        << "a Mask material keeps its depth class, so the class bytes cannot carry the flip";
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationMaterialDrawnState, 0u)
+        << "the flip must move the drawn-state generation";
+    EXPECT_GT(h.rs.ReadShadowCasterContentVersion(h.worldId), casterVersion)
+        << "the shadow caches keep the last swayed pose";
+    const ShadowCasterChangeSet flipChanges = h.rs.ReadShadowCasterChanges(h.worldId);
+    EXPECT_TRUE(flipChanges.Unbounded || flipChanges.VertexDeformation)
+        << "every point light must refresh, since no caster sphere names the canopy";
+    EXPECT_EQ(cause, CascadeCacheDirtyCause::CasterContentChanged)
+        << "the cascade must re-render at rest on this frame, not wait in the motion budget";
+
+    EXPECT_NE(InstanceFlagsOf(h, tree) & GameEngine::Rendering::kInstanceFlagShadowDynamic, 0u)
+        << "a canopy that just came to rest changed: it is dynamic until it is still for its recent frames";
+
+    RunFrameAndEvaluateCascade(h, cascades, in, ++frame);
+    EXPECT_NE(h.Stats().FastFrame, 0u) << "the flip costs one full-lane frame";
+}
+
+// A registration that stops the wind of an in-use Mask canopy keeps its depth class, but its records read that it
+// deforms its vertices. The next frame must prepare them again.
+TEST_F(ExtractionFastPathTest, AnInUseCanopyRegisteredWithItsWindOffRefreshesItsRecords)
+{
+    const ScaledWindProject project("ge_in_use_wind_off_");
+    ASSERT_TRUE(std::filesystem::exists(project.ShaderDir))
+        << "staged shader tree not found: " << project.ShaderDir.string();
+
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    h.rs.Materials().SetMaterialBuildContext(project.BuildContext());
+
+    const GUID canopyGuid = FixedGuid(0x4A);
+    Material* canopy =
+        h.rs.Materials().RegisterMaterialFromDocument(canopyGuid, WindCanopyDocument("InUseCanopy", 0.5f));
+    ASSERT_NE(canopy, nullptr);
+    ASSERT_TRUE(MaterialDeformsVertices(*canopy)) << "the wind is on at registration";
+    h.world->CreateBatchHandle(1, MakeTransformAt(0.0f, 0.0f, 0.0f), RendererWithMaterial(h, canopyGuid));
     ASSERT_TRUE(h.PrimeToFastPath());
 
-    // Register through MaterialSystem so the SSBO index assignment bumps
-    // m_MaterialSSBOGeneration and the depth-class authority array refreshes
-    // — the two E7 digest inputs.
-    MaterialDocument doc{};
-    doc.materialName = "FastPathE7Poke";
-    doc.lightingModel = "StandardPBR";
-    doc.surfaceShader = "surfaces/standard_surface.glsl";
-    h.rs.Materials().RegisterMaterialFromDocument(FixedGuid(0x44), doc);
+    ASSERT_EQ(h.rs.Materials().RegisterMaterialFromDocument(canopyGuid, WindCanopyDocument("InUseCanopy", 0.0f)),
+              canopy);
+    ASSERT_FALSE(MaterialDeformsVertices(*canopy)) << "the registration takes the zero envelope";
+    ASSERT_EQ(h.rs.Materials().GetMaterialDepthClass(canopy->GetGpuSceneMaterialIndex()),
+              MaterialDepthClass::MaterialDependent)
+        << "the depth class cannot carry the change";
+    h.StepFrame();
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationMaterialDrawnState, 0u)
+        << "the records keep the shadow-dynamic state of the swaying canopy";
+}
+
+// A material whose zero-envelope verdict is set by its first registration has no drawn record either, so the
+// registration leaves the next frame on the fast path.
+TEST_F(ExtractionFastPathTest, AZeroEnvelopeMaterialNoRecordDrawsRegistersWithoutAPass)
+{
+    const ScaledWindProject project("ge_zero_envelope_register_");
+    ASSERT_TRUE(std::filesystem::exists(project.ShaderDir))
+        << "staged shader tree not found: " << project.ShaderDir.string();
+
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    h.rs.Materials().SetMaterialBuildContext(project.BuildContext());
+    h.world->CreateBatchHandle(64, MakeTransformAt(0.0f, 0.0f, 0.0f), HarnessRenderer(h));
+    ASSERT_TRUE(h.PrimeToFastPath());
+
+    Material* canopy =
+        h.rs.Materials().RegisterMaterialFromDocument(FixedGuid(0x48), WindCanopyDocument("StillCanopy", 0.0f));
+    ASSERT_NE(canopy, nullptr);
+    ASSERT_TRUE(canopy->GetDeformationEnvelope().Declared) << "the modifier's declaration did not reach the material";
+    ASSERT_FALSE(MaterialDeformsVertices(*canopy)) << "the registration sets the zero-envelope verdict";
 
     h.StepFrame();
-    EXPECT_EQ(h.Stats().FastFrame, 0u);
-    EXPECT_NE(h.Stats().EscalationReasonBits &
-                  RenderExtractionSystem::kEscalationMaterialDigest,
-              0u);
-    ASSERT_TRUE(h.PrimeToFastPath());
+    EXPECT_EQ(h.Stats().FastFrame, 1u) << "escalation bits " << h.Stats().EscalationReasonBits;
+}
+
+namespace
+{
+// One canopy under one kept cascade, stepped one app frame at a time. A dynamic caster that is not
+// in the world moves on every frame, so the cascade draws and evaluates its static layer each frame.
+// Every step checks the rules that hold on all frames, so a failure names the frame where the rule broke.
+struct CanopyUnderKeptCascade
+{
+    ExtractionHarness& Harness;
+    CascadeShadowCache& Cascades;
+    CascadeRenderInputs& Inputs;
+    const ECS::Entity& Tree;
+    const Material& Canopy;
+    uint32_t CanopyIndex = 0;
+    uint64_t Frame = 0;
+    // Whether the newest capture drew the canopy into the static layer.
+    std::optional<bool> LayerHoldsCanopy;
+
+    bool CanopyIsStaticCaster() const
+    {
+        const uint32_t index = Harness.world->GetComponent<MeshGPUData>(Tree.GetHandle())->instanceIndex;
+        const auto rows = Harness.rs.GetGPUScene()->GetInstances();
+        return index < rows.size() && IsStaticShadowCaster(rows[index].flags);
+    }
+
+    // -1 when the canopy has no margin row, so a missing row fails a check for 0 or for a reach.
+    float Margin() const
+    {
+        const std::span<const float> margins = Harness.rs.Materials().MaterialDeformationMarginSpan();
+        return CanopyIndex < margins.size() ? margins[CanopyIndex] : -1.0f;
+    }
+
+    // One frame, with the rules that hold on every frame.
+    CascadeFrame Step()
+    {
+        const CascadeFrame kept = RunFrameAndEvaluateCascade(Harness, Cascades, Inputs, ++Frame, /*otherCasterMoves=*/true);
+        if (kept.Mode == StaticCasterLayerMode::Capture)
+            LayerHoldsCanopy = CanopyIsStaticCaster();
+        const bool deforms = MaterialDeformsVertices(Canopy);
+        EXPECT_FALSE(deforms && CanopyIsStaticCaster()) << "frame " << Frame << ": a swaying caster is static";
+        EXPECT_FALSE(deforms && kept.Mode == StaticCasterLayerMode::Restore && LayerHoldsCanopy.value_or(false))
+            << "frame " << Frame << ": the kept layer restores the canopy's still pose while it sways";
+        return kept;
+    }
+};
+} // namespace
+
+// A game turns a canopy's wind on and then off at runtime through the property that scales its
+// declared reach. On the next frame its casters move out of the kept static shadow layer. When
+// the wind is off, they join that layer again after they are still for their recent frames.
+TEST_F(ExtractionFastPathTest, ARuntimeWindSwitchMovesTheCanopyOutOfTheKeptShadowLayerAndBack)
+{
+    const ScaledWindProject project("ge_runtime_wind_switch_");
+    ASSERT_TRUE(std::filesystem::exists(project.ShaderDir))
+        << "staged shader tree not found: " << project.ShaderDir.string();
+
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    h.rs.Materials().SetMaterialBuildContext(project.BuildContext());
+
+    // A Mask canopy keeps its depth class across the switch, so only the verdict carries it.
+    const GUID canopyGuid = FixedGuid(0x47);
+    Material* canopy =
+        h.rs.Materials().RegisterMaterialFromDocument(canopyGuid, WindCanopyDocument("WindSwitchCanopy", 0.0f));
+    ASSERT_NE(canopy, nullptr);
+    ASSERT_TRUE(canopy->GetDeformationEnvelope().Declared) << "the modifier's declaration did not reach the material";
+    ASSERT_FALSE(MaterialDeformsVertices(*canopy)) << "the wind is off at registration";
+    const uint32_t canopyIndex = canopy->GetGpuSceneMaterialIndex();
+
+    ECS::Entity tree = h.world->Create();
+    tree.Set(MakeTransformAt(0.0f, 0.0f, 0.0f));
+    MeshRenderer mr{};
+    mr.meshGpuHandleId = static_cast<uint64>(h.meshHandle);
+    mr.RenderLayers = GameEngine::Rendering::RenderLayerMask::Default();
+    mr.materialAssetGuid.Set(canopyGuid);
+    tree.Set(mr);
+    h.world->ProcessCommands();
+
+    CascadeShadowCache cascades;
+    CascadeRenderInputs in{};
+    in.LightVP.Data()[0] = in.LightVP.Data()[5] = 0.1f;
+    in.LightVP.Data()[10] = 0.01f;
+    in.LightVP.Data()[15] = 1.0f;
+    in.WorldId = h.worldId;
+    in.Resolution = 2048;
+    in.StaticLayerId = 0x5157u;
+    CanopyUnderKeptCascade run{h, cascades, in, tree, *canopy, canopyIndex};
+    constexpr uint32_t kJoinFrames =
+        RecentlyChangedCasters::kRecentlyChangedFrames + RecentlyChangedCasters::kJoinIntervalFrames;
+    constexpr uint32_t kCaptureFrames = 2u * CascadeShadowCache::kMaxCaptureDelay;
+
+    // Still: the new canopy joins the static class, and a capture holds it.
+    for (uint32_t i = 0; i <= kJoinFrames && !(run.CanopyIsStaticCaster() && h.Stats().FastFrame != 0); ++i)
+        run.Step();
+    ASSERT_TRUE(run.CanopyIsStaticCaster()) << "a still canopy joins the static class";
+    for (uint32_t i = 0; i < kCaptureFrames && !run.LayerHoldsCanopy.value_or(false); ++i)
+        run.Step();
+    ASSERT_TRUE(run.LayerHoldsCanopy.value_or(false)) << "the kept layer holds the still canopy";
+    EXPECT_EQ(run.Margin(), 0.0f) << "a zero reach widens no culling bounds";
+
+    // On: the frame after the write moves every reader of the verdict.
+    const Mathematics::Vector4 wind(0.5f, 0.0f, 0.0f, 1.0f);
+    canopy->SetVector(HashStringId("windStrength"), wind.v, 4u);
+    const CascadeFrame kept = run.Step();
+    ASSERT_TRUE(MaterialDeformsVertices(*canopy)) << "the frame's snapshot holds the wind";
+    EXPECT_FALSE(run.CanopyIsStaticCaster()) << "the swaying canopy leaves the static class on the frame after the write";
+    EXPECT_TRUE(kept.Mode.has_value() && kept.Mode != StaticCasterLayerMode::Restore)
+        << "the cascade draws again and does not restore the kept layer that holds the still canopy";
+    EXPECT_GT(run.Margin(), 0.0f) << "the culling bounds widen by the new reach";
+    EXPECT_TRUE(h.rs.Materials().SupportsDeformationMotionAt(canopyIndex)) << "the canopy draws motion vectors";
+    // Longer than a join takes, so a caster that joins while it sways is found.
+    for (uint32_t i = 0; i < kJoinFrames && !HasFailure(); ++i)
+        EXPECT_TRUE(run.Step().VertexDeformation) << "a swaying canopy posts its sway on every frame";
+    EXPECT_EQ(run.LayerHoldsCanopy, std::optional<bool>(false)) << "the kept layer is captured again without the canopy";
+
+    // Off: the frame after the write moves the verdict; the casters stay moving for their recent frames.
+    const Mathematics::Vector4 still(0.0f, 0.0f, 0.0f, 1.0f);
+    canopy->SetVector(HashStringId("windStrength"), still.v, 4u);
+    run.Step();
+    ASSERT_FALSE(MaterialDeformsVertices(*canopy)) << "the frame's snapshot holds the zero reach";
+    EXPECT_EQ(run.Margin(), 0.0f);
+    EXPECT_FALSE(h.rs.Materials().SupportsDeformationMotionAt(canopyIndex));
+    EXPECT_FALSE(run.CanopyIsStaticCaster()) << "a canopy that just came to rest is dynamic for its recent frames";
+    uint32_t framesToJoin = 0;
+    CascadeFrame joinFrame{};
+    while (framesToJoin < kJoinFrames && !run.CanopyIsStaticCaster())
+    {
+        joinFrame = run.Step();
+        ++framesToJoin;
+        EXPECT_FALSE(joinFrame.VertexDeformation) << "a still canopy posts no sway";
+    }
+    ASSERT_TRUE(run.CanopyIsStaticCaster())
+        << "the still canopy joins the static class within " << kJoinFrames << " frames";
+    EXPECT_GE(framesToJoin, RecentlyChangedCasters::kRecentlyChangedFrames);
+    EXPECT_NE(joinFrame.Mode, StaticCasterLayerMode::Restore) << "the join frame restores a layer without the canopy";
+    uint32_t framesToCapture = 0;
+    for (; framesToCapture < kCaptureFrames && !run.LayerHoldsCanopy.value_or(false); ++framesToCapture)
+        run.Step();
+    EXPECT_TRUE(run.LayerHoldsCanopy.value_or(false)) << "the kept layer takes the still canopy back";
+    EXPECT_EQ(run.Step().Mode, StaticCasterLayerMode::Restore) << "and restores it";
+    RecordProperty("framesToJoin", static_cast<int>(framesToJoin));
+    RecordProperty("framesToCapture", static_cast<int>(framesToCapture));
 }
 
 TEST_F(ExtractionFastPathTest, ViewOpenCloseAndMaskEditEscalate)
@@ -1109,7 +1817,7 @@ TEST_F(ExtractionFastPathTest, OnDemandViewChurnLeavesContentVersions)
     h.rs.Views().SetViewRenderLayerMask(capture, GameEngine::Rendering::RenderLayerMask::Default());
     ASSERT_TRUE(h.PrimeToFastPath());
     const uint64_t renderVersion = h.rs.RenderContentVersion(h.worldId);
-    const uint64_t casterVersion = h.rs.ShadowCasterContentVersion(h.worldId);
+    const uint64_t casterVersion = h.rs.ReadShadowCasterContentVersion(h.worldId);
 
     h.rs.Views().RequestViewFrame(capture);
     h.rs.Views().BeginFrame();
@@ -1124,13 +1832,35 @@ TEST_F(ExtractionFastPathTest, OnDemandViewChurnLeavesContentVersions)
         << "the expiry frame must escalate on E9 alone";
     EXPECT_EQ(h.extraction->GetSubmissionsForTest().size(), 1u);
     EXPECT_EQ(h.rs.RenderContentVersion(h.worldId), renderVersion);
-    EXPECT_EQ(h.rs.ShadowCasterContentVersion(h.worldId), casterVersion);
+    EXPECT_EQ(h.rs.ReadShadowCasterContentVersion(h.worldId), casterVersion);
 
     ASSERT_TRUE(h.PrimeToFastPath());
     h.rs.Views().SetViewRenderLayerMask(h.viewId, GameEngine::Rendering::RenderLayerMask{0x2u});
     h.StepFrame();
     EXPECT_GT(h.rs.RenderContentVersion(h.worldId), renderVersion);
-    EXPECT_GT(h.rs.ShadowCasterContentVersion(h.worldId), casterVersion);
+    EXPECT_GT(h.rs.ReadShadowCasterContentVersion(h.worldId), casterVersion);
+}
+
+// A frame that escalates only for OnDemand view churn walks no posed caster,
+// so a pose change in it stays unbounded.
+TEST_F(ExtractionFastPathTest, PoseChangeInAViewChurnFrameStaysUnbounded)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    ViewId capture = h.rs.Views().AllocateView("PoseChurnCapture", h.cameraId,
+                                               Rendering::ViewPurpose::UtilityCapture,
+                                               Rendering::ViewParticipation::OnDemand);
+    h.rs.Views().SetViewWorldId(capture, h.worldId);
+    h.rs.Views().SetViewRenderLayerMask(capture, GameEngine::Rendering::RenderLayerMask::Default());
+    ASSERT_TRUE(h.PrimeToFastPath());
+
+    h.rs.Views().RequestViewFrame(capture);
+    h.rs.BeginWorldDrawFrame();
+    h.StepFrame([&] { h.rs.NotifySkinPaletteContentChanged(h.worldId); });
+    ASSERT_EQ(h.Stats().EscalationReasonBits, RenderExtractionSystem::kEscalationViewSet);
+    EXPECT_TRUE(h.rs.ReadShadowCasterChanges(h.worldId).Unbounded)
+        << "a pose change that no walk named must reach every cache";
 }
 
 // The churn exception never hides a real change: a renderable that moves in
@@ -1147,7 +1877,7 @@ TEST_F(ExtractionFastPathTest, OnDemandActivationWithAMoverStillBumps)
     h.rs.Views().SetViewRenderLayerMask(capture, GameEngine::Rendering::RenderLayerMask::Default());
     ASSERT_TRUE(h.PrimeToFastPath());
     const uint64_t renderVersion = h.rs.RenderContentVersion(h.worldId);
-    const uint64_t casterVersion = h.rs.ShadowCasterContentVersion(h.worldId);
+    const uint64_t casterVersion = h.rs.ReadShadowCasterContentVersion(h.worldId);
 
     mover.Set(MakeTransformAt(0.0f, 9.0f, 0.0f));
     h.rs.Views().RequestViewFrame(capture);
@@ -1156,7 +1886,7 @@ TEST_F(ExtractionFastPathTest, OnDemandActivationWithAMoverStillBumps)
     EXPECT_EQ(h.Stats().FastFrame, 0u);
     EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationViewSet, 0u);
     EXPECT_GT(h.rs.RenderContentVersion(h.worldId), renderVersion);
-    EXPECT_GT(h.rs.ShadowCasterContentVersion(h.worldId), casterVersion);
+    EXPECT_GT(h.rs.ReadShadowCasterContentVersion(h.worldId), casterVersion);
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,9 +2022,9 @@ TEST_F(ExtractionFastPathTest, UnsubscribedWorldStaysOnFullLane)
         thumbWorld->ProcessCommands();
         thumbHierarchy.Update(*thumbWorld, kDt);
         thumbExtraction.Update(*thumbWorld, kDt);
-        EXPECT_EQ(h.rs.GetRenderExtractionStats().FastFrame, 0u)
+        EXPECT_EQ(thumbExtraction.GetStats().FastFrame, 0u)
             << "an unsubscribed world must stay full-lane (E1), frame " << i;
-        EXPECT_NE(h.rs.GetRenderExtractionStats().EscalationReasonBits &
+        EXPECT_NE(thumbExtraction.GetStats().EscalationReasonBits &
                       RenderExtractionSystem::kEscalationFeedDisabled,
                   0u);
     }
@@ -1725,7 +2455,7 @@ namespace
 struct CasterChangeCopy
 {
     uint64_t Version = 0;
-    ShadowCasterChangeScope Scope = ShadowCasterChangeScope::Unbounded;
+    bool Unbounded = true;
     std::vector<ShadowCasterChangeSphere> Spheres;
 };
 
@@ -1791,9 +2521,9 @@ PoolParityCapture RunPoolParityScenario(Rendering::IDevice* device, bool fastPat
         for (size_t i = moversBefore; i < h.rs.GetFrameMovers().size(); ++i)
             movers.push_back(h.rs.GetFrameMovers()[i].InstanceIndex);
         cap.moverIndicesPerFrame.push_back(std::move(movers));
-        const ShadowCasterChangeSet changes = h.rs.GetShadowCasterChanges(h.worldId);
+        const ShadowCasterChangeSet changes = h.rs.ReadShadowCasterChanges(h.worldId);
         cap.casterChangesPerFrame.push_back(
-            {changes.Version, changes.Scope, {changes.Spheres.begin(), changes.Spheres.end()}});
+            {changes.Version, changes.Unbounded, {changes.Spheres.begin(), changes.Spheres.end()}});
         if (h.Stats().FastFrame != 0)
             ++cap.fastFrames;
     }
@@ -1837,7 +2567,7 @@ TEST_F(ExtractionFastPathTest, PatchLaneOnAPoolMatchesTheFullLane)
         const CasterChangeCopy& a = poolPatch.casterChangesPerFrame[f];
         const CasterChangeCopy& b = inlinePatch.casterChangesPerFrame[f];
         EXPECT_EQ(a.Version, b.Version) << "caster version diverged at frame " << f;
-        EXPECT_EQ(a.Scope, b.Scope) << "caster attribution diverged at frame " << f;
+        EXPECT_EQ(a.Unbounded, b.Unbounded) << "caster attribution diverged at frame " << f;
         ASSERT_EQ(a.Spheres.size(), b.Spheres.size()) << "frame " << f;
         EXPECT_EQ(0, std::memcmp(a.Spheres.data(), b.Spheres.data(),
                                  a.Spheres.size() * sizeof(ShadowCasterChangeSphere)))
@@ -1869,7 +2599,7 @@ TEST_F(ExtractionFastPathTest, PatchLaneOutputsDoNotDependOnTheFeedOrder)
             << "the frame-mover list (in order) depends on the feed order at frame " << f;
         const CasterChangeCopy& a = reverse.casterChangesPerFrame[f];
         const CasterChangeCopy& b = forward.casterChangesPerFrame[f];
-        EXPECT_EQ(a.Scope, b.Scope) << "caster attribution depends on the feed order at frame " << f;
+        EXPECT_EQ(a.Unbounded, b.Unbounded) << "caster attribution depends on the feed order at frame " << f;
         ASSERT_EQ(a.Spheres.size(), b.Spheres.size()) << "frame " << f;
         EXPECT_EQ(0, std::memcmp(a.Spheres.data(), b.Spheres.data(),
                                  a.Spheres.size() * sizeof(ShadowCasterChangeSphere)))
@@ -1891,9 +2621,9 @@ ShadowCasterChangeSphere EnclosingSphere(const GPUInstance& previous, const GPUI
     const float dy = current.boundingCenter.y - previous.boundingCenter.y;
     const float dz = current.boundingCenter.z - previous.boundingCenter.z;
     ShadowCasterChangeSphere sphere{};
-    sphere.X = 0.5f * (previous.boundingCenter.x + current.boundingCenter.x);
-    sphere.Y = 0.5f * (previous.boundingCenter.y + current.boundingCenter.y);
-    sphere.Z = 0.5f * (previous.boundingCenter.z + current.boundingCenter.z);
+    sphere.Center.X = 0.5f * (previous.boundingCenter.x + current.boundingCenter.x);
+    sphere.Center.Y = 0.5f * (previous.boundingCenter.y + current.boundingCenter.y);
+    sphere.Center.Z = 0.5f * (previous.boundingCenter.z + current.boundingCenter.z);
     sphere.Radius = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz) +
                     std::max(previous.boundingRadius, current.boundingRadius);
     return sphere;
@@ -1903,10 +2633,175 @@ std::vector<ShadowCasterChangeSphere> SortedSpheres(std::vector<ShadowCasterChan
 {
     std::sort(spheres.begin(), spheres.end(),
               [](const ShadowCasterChangeSphere& a, const ShadowCasterChangeSphere& b)
-              { return std::tie(a.X, a.Y, a.Z, a.Radius) < std::tie(b.X, b.Y, b.Z, b.Radius); });
+              {
+                  return std::tie(a.Center.X, a.Center.Y, a.Center.Z, a.Radius) <
+                         std::tie(b.Center.X, b.Center.Y, b.Center.Z, b.Radius);
+              });
     return spheres;
 }
+
+// A cascade light view-projection centered on the origin that covers +/- halfExtent in x and y.
+Mathematics::Matrix4x4 CascadeFootprint(float halfExtent)
+{
+    return Mathematics::MakeScale(Mathematics::Vector3{1.0f / halfExtent, 1.0f / halfExtent, 0.01f});
+}
 } // namespace
+
+// A character that animates in place changes no instance record. The pose
+// change still names it, with the reach the frustum test grants a skinned mesh,
+// so a cascade its pose cannot reach keeps its layer.
+TEST_F(ExtractionFastPathTest, PoseOnlyChangeNamesTheCarrierWithItsAnimatedReach)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+
+    auto& skStore = SkeletonStore::Instance();
+    const uint32 skeletonId = skStore.CreateSkeleton(1);
+    ASSERT_NE(skeletonId, 0u);
+    const uint32 runtimeId = skStore.CreateRuntime(skeletonId);
+    auto* runtime = skStore.GetRuntime(runtimeId);
+    ASSERT_NE(runtime, nullptr);
+    runtime->CompactSkinMatrices.resize(12, 0.0f); // non-empty => palette offset consumed
+    runtime->AtlasPaletteOffsetBones = 64u;        // frame-stable, as in steady play
+
+    // The carrier's material also sways its vertices. The culling widens the
+    // bounds radius by the sway before its skinned slack.
+    constexpr float kSwayMeters = 0.25f;
+    const GUID swayGuid = FixedGuid(0x88);
+    Material* sway = nullptr;
+    {
+        MaterialDocument doc{};
+        doc.materialName = "PosedSwayMaterial";
+        doc.lightingModel = "StandardPBR";
+        doc.surfaceShader = "surfaces/standard_surface.glsl";
+        sway = h.rs.Materials().RegisterMaterialFromDocument(swayGuid, doc);
+        ASSERT_NE(sway, nullptr);
+        Material::TestFactory::SetGraphicsPipelineId(*sway, Rendering::GraphicsPipelineId{1u});
+        ShaderVariantKey key{};
+        key.materialKeywords = MaterialKeyword::HasVertexMod;
+        Material::TestFactory::SetVariantKey(*sway, key);
+        DeformationEnvelopeDeclaration envelope{};
+        envelope.ModifierFile = "sway.glsl";
+        envelope.Declared = true;
+        envelope.Meters = kSwayMeters;
+        sway->SetDeformationEnvelope(envelope);
+    }
+
+    ECS::Entity skinned = h.SpawnRenderable(20.0f, 0.0f, 0.0f);
+    MeshRenderer swayRenderer = *h.world->GetComponent<MeshRenderer>(skinned.GetHandle());
+    swayRenderer.materialAssetGuid.Set(swayGuid);
+    skinned.Set(swayRenderer);
+    SkinnedMeshRenderer smr{};
+    smr.skeletonId = skeletonId;
+    skinned.Set(smr);
+    SkeletonRef skelRef{};
+    skelRef.skeletonId = skeletonId;
+    skelRef.runtimeId = runtimeId;
+    skinned.Set(skelRef);
+    AnimatorRef anim{};
+    anim.ClipIndex = 1; // hasActiveAnimation
+    skinned.Set(anim);
+    LocalBounds lb{};
+    lb.Box.halfExtents = {1.0f, 1.0f, 1.0f};
+    skinned.Set(lb);
+    h.world->ProcessCommands();
+    ASSERT_TRUE(h.PrimeToFastPath());
+
+    const auto slot = h.world->GetComponent<MeshGPUData>(skinned.GetHandle())->instanceIndex;
+    const GPUInstance carrier = h.rs.GetGPUScene()->GetInstances()[slot];
+    ASSERT_EQ(carrier.skinPaletteOffset, 64u);
+    const float x = carrier.boundingCenter.x;
+    const float r = carrier.boundingRadius;
+    ASSERT_GT(x, 3.0f * r);
+    // The test refreshes the margins as the culling does; the extraction only reads
+    // them. A sway edited after this refresh waits for the next one.
+    const std::span<const float> margins = h.rs.Materials().MaterialDeformationMarginSpan();
+    ASSERT_LT(carrier.materialIndex, margins.size());
+    ASSERT_EQ(margins[carrier.materialIndex], kSwayMeters);
+    DeformationEnvelopeDeclaration wider = sway->GetDeformationEnvelope();
+    wider.Meters = 2.0f * kSwayMeters;
+    sway->SetDeformationEnvelope(wider);
+
+    // Two cascade footprints centred on the origin: the rest bounds miss both;
+    // a pose that reaches 1.25 x the rest radius touches the first.
+    CascadeShadowCache cache;
+    const Mathematics::Matrix4x4 reached = CascadeFootprint(x - 1.25f * r);
+    const Mathematics::Matrix4x4 missed = CascadeFootprint(x - 2.0f * r);
+    constexpr uint32_t kView = 1;
+    constexpr uint32_t kReached = CascadeShadowCache::kDepthSlotBase;
+    constexpr uint32_t kMissed = CascadeShadowCache::kDepthSlotBase + 1;
+    const auto track = [&](uint32_t slotIndex, const Mathematics::Matrix4x4& vp)
+    {
+        return cache.TrackCasterChanges(kView, slotIndex, h.worldId,
+                                        h.rs.ReadShadowCasterChanges(h.worldId), vp, 2048)
+            .Content;
+    };
+    const uint64_t before = track(kReached, reached);
+    ASSERT_EQ(track(kMissed, missed), before);
+
+    h.StepFrame([&] { h.rs.NotifySkinPaletteContentChanged(h.worldId); });
+    ASSERT_EQ(h.Stats().FastFrame, 1u);
+    const ShadowCasterChangeSet changes = h.rs.ReadShadowCasterChanges(h.worldId);
+    EXPECT_FALSE(changes.Unbounded) << "the extraction names the posed carrier";
+    ASSERT_EQ(changes.Spheres.size(), 1u);
+    EXPECT_DOUBLE_EQ(changes.Spheres[0].Center.X, x);
+    EXPECT_GE(changes.Spheres[0].Radius, kCullMarginConservative * (r + kSwayMeters))
+        << "the posed sphere must enclose the widest sphere the shadow culling draws the carrier with";
+    EXPECT_EQ(h.rs.Materials().MaterialDeformationMarginSpanAsLastCulled()[carrier.materialIndex], kSwayMeters)
+        << "the extraction must not refresh the margins: only the culling does";
+    EXPECT_GT(track(kReached, reached), before) << "the animated reach touches this cascade";
+    EXPECT_EQ(track(kMissed, missed), before) << "the pose cannot reach this cascade";
+}
+
+// A swaying caster that moves posts a sphere that holds its swaying tips: the
+// point shadow tests a light's reach with the same widened radius.
+TEST_F(ExtractionFastPathTest, AMovedSwayingCasterPostsItsDeformationMargin)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+
+    constexpr float kSwayMeters = 0.5f;
+    const GUID swayGuid = FixedGuid(0x89);
+    MaterialDocument doc{};
+    doc.materialName = "MovedSwayMaterial";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "surfaces/standard_surface.glsl";
+    Material* sway = h.rs.Materials().RegisterMaterialFromDocument(swayGuid, doc);
+    ASSERT_NE(sway, nullptr);
+    Material::TestFactory::SetGraphicsPipelineId(*sway, Rendering::GraphicsPipelineId{1u});
+    ShaderVariantKey key{};
+    key.materialKeywords = MaterialKeyword::HasVertexMod;
+    Material::TestFactory::SetVariantKey(*sway, key);
+    DeformationEnvelopeDeclaration envelope{};
+    envelope.ModifierFile = "sway.glsl";
+    envelope.Declared = true;
+    envelope.Meters = kSwayMeters;
+    sway->SetDeformationEnvelope(envelope);
+
+    ECS::Entity tree = h.SpawnRenderable(20.0f, 0.0f, 0.0f);
+    MeshRenderer swayRenderer = *h.world->GetComponent<MeshRenderer>(tree.GetHandle());
+    swayRenderer.materialAssetGuid.Set(swayGuid);
+    tree.Set(swayRenderer);
+    h.world->ProcessCommands();
+    ASSERT_TRUE(h.PrimeToFastPath());
+
+    const uint32 slot = h.world->GetComponent<MeshGPUData>(tree.GetHandle())->instanceIndex;
+    const GPUInstance rest = h.rs.GetGPUScene()->GetInstances()[slot];
+    // The test refreshes the margins as the culling does; the extraction only reads them.
+    const std::span<const float> margins = h.rs.Materials().MaterialDeformationMarginSpan();
+    ASSERT_LT(rest.materialIndex, margins.size());
+    ASSERT_EQ(margins[rest.materialIndex], kSwayMeters);
+    h.rs.ReadShadowCasterChanges(h.worldId);
+
+    tree.Set(MakeTransformAt(20.0f, 0.0f, 1.0f));
+    h.StepFrame();
+    ASSERT_NE(h.Stats().FastFrame, 0u);
+    const ShadowCasterChangeSet changes = h.rs.ReadShadowCasterChanges(h.worldId);
+    ASSERT_FALSE(changes.Unbounded);
+    ASSERT_EQ(changes.Spheres.size(), 1u);
+    EXPECT_GE(changes.Spheres[0].Radius, 0.5f + rest.boundingRadius + kSwayMeters)
+        << "the moved sphere must hold the swaying tips, half the move plus the widened radius";
+}
 
 TEST_F(ExtractionFastPathTest, PatchLaneAttributesCastersAgainstTheirPreviousPose)
 {
@@ -1924,6 +2819,7 @@ TEST_F(ExtractionFastPathTest, PatchLaneAttributesCastersAgainstTheirPreviousPos
         for (size_t m = 0; m < kMovers; ++m)
             entities[m].Set(MakeTransformAt(static_cast<float>(m), 2.0f + 3.0f * static_cast<float>(frame),
                                             4.0f * static_cast<float>(frame)));
+        h.rs.BeginWorldDrawFrame();
         const size_t moversBefore = h.rs.GetFrameMovers().size();
         h.StepFrame();
         ASSERT_NE(h.Stats().FastFrame, 0u) << "frame " << frame << " left the patch lane";
@@ -1937,8 +2833,8 @@ TEST_F(ExtractionFastPathTest, PatchLaneAttributesCastersAgainstTheirPreviousPos
         }
         ASSERT_EQ(expected.size(), kMovers) << "frame " << frame;
 
-        const ShadowCasterChangeSet changes = h.rs.GetShadowCasterChanges(h.worldId);
-        ASSERT_EQ(changes.Scope, ShadowCasterChangeScope::Bounded)
+        const ShadowCasterChangeSet changes = h.rs.ReadShadowCasterChanges(h.worldId);
+        ASSERT_FALSE(changes.Unbounded)
             << "frame " << frame << " lost attribution under the cap";
         const std::vector<ShadowCasterChangeSphere> actual =
             SortedSpheres({changes.Spheres.begin(), changes.Spheres.end()});
@@ -1946,12 +2842,488 @@ TEST_F(ExtractionFastPathTest, PatchLaneAttributesCastersAgainstTheirPreviousPos
         ASSERT_EQ(actual.size(), expected.size()) << "frame " << frame;
         for (size_t i = 0; i < actual.size(); ++i)
         {
-            EXPECT_FLOAT_EQ(actual[i].X, expected[i].X) << "frame " << frame << " sphere " << i;
-            EXPECT_FLOAT_EQ(actual[i].Y, expected[i].Y) << "frame " << frame << " sphere " << i;
-            EXPECT_FLOAT_EQ(actual[i].Z, expected[i].Z) << "frame " << frame << " sphere " << i;
+            EXPECT_DOUBLE_EQ(actual[i].Center.X, expected[i].Center.X) << "frame " << frame << " sphere " << i;
+            EXPECT_DOUBLE_EQ(actual[i].Center.Y, expected[i].Center.Y) << "frame " << frame << " sphere " << i;
+            EXPECT_DOUBLE_EQ(actual[i].Center.Z, expected[i].Center.Z) << "frame " << frame << " sphere " << i;
             EXPECT_FLOAT_EQ(actual[i].Radius, expected[i].Radius) << "frame " << frame << " sphere " << i;
         }
     }
+}
+
+// Dynamic movers past the sphere cap reach every consumer as an unbounded change. No static caster
+// moved, so the static changes stay bounded and a kept static layer stays valid.
+TEST_F(ExtractionFastPathTest, DynamicMoversPastTheCapReadUnboundedAndLeaveStaticChangesBounded)
+{
+    constexpr int kMovers = 70; // over kMaxChangedCasterSpheres (64)
+    JobSystem::WorkStealingThreadPool pool(4);
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true, &pool));
+
+    auto& skStore = SkeletonStore::Instance();
+    const uint32 skeletonId = skStore.CreateSkeleton(1);
+    ASSERT_NE(skeletonId, 0u);
+    if (auto* skel = skStore.Get(skeletonId))
+    {
+        skel->Parent = {-1};
+        skel->InverseBind.resize(16);
+        SetIdentityMatrix(skel->InverseBind.data());
+        skel->BindPose.resize(16);
+        SetIdentityMatrix(skel->BindPose.data());
+        skel->RestTranslation = {0.0f, 0.0f, 0.0f};
+        skel->RestRotation = {0.0f, 0.0f, 0.0f, 1.0f};
+        skel->RestScale = {1.0f, 1.0f, 1.0f};
+        skel->SkinJointCount = 1;
+        skel->JointNodes = {0};
+    }
+    const uint32 runtimeId = skStore.CreateRuntime(skeletonId);
+    ASSERT_NE(runtimeId, 0u);
+
+    std::vector<ECS::Entity> movers = SpawnRenderableGrid(h, kMovers);
+    for (ECS::Entity& mover : movers)
+    {
+        SkinnedMeshRenderer smr{};
+        smr.skeletonId = skeletonId;
+        mover.Set(smr);
+        SkeletonRef skelRef{};
+        skelRef.skeletonId = skeletonId;
+        skelRef.runtimeId = runtimeId;
+        mover.Set(skelRef);
+    }
+    h.world->ProcessCommands();
+    ASSERT_TRUE(h.PrimeToFastPath());
+    const auto* mg = h.world->GetComponent<MeshGPUData>(movers[0].GetHandle());
+    ASSERT_NE(mg, nullptr);
+    ASSERT_NE(h.rs.GetGPUScene()->GetInstances()[mg->instanceIndex].flags &
+                  GameEngine::Rendering::kInstanceFlagShadowDynamic,
+              0u)
+        << "a skinned caster is dynamic";
+
+    MoveAll(movers, 3.0f);
+    h.rs.BeginWorldDrawFrame();
+    h.StepFrame();
+    ASSERT_NE(h.Stats().FastFrame, 0u) << "the movers left the patch lane";
+    const ShadowCasterChangeSet changes = h.rs.ReadShadowCasterChanges(h.worldId);
+    EXPECT_TRUE(changes.Unbounded) << "past the cap, every consumer except a static layer refreshes";
+    EXPECT_FALSE(changes.StaticUnbounded()) << "no static caster moved";
+    for (const ShadowCasterChangeSphere& sphere : changes.Spheres)
+        EXPECT_EQ(sphere.Class, ShadowCasterClass::Static) << "only static spheres stay past the dynamic cap";
+}
+
+namespace
+{
+uint32 SlotOfEntity(const ExtractionHarness& h, const ECS::Entity& e)
+{
+    return h.world->GetComponent<MeshGPUData>(e.GetHandle())->instanceIndex;
+}
+
+// A renderer that casts no shadow. Disabling it sends a frame to the full lane and changes no caster.
+ECS::Entity SpawnReceiverOnly(ExtractionHarness& h, float x)
+{
+    MeshRenderer mr = HarnessRenderer(h);
+    mr.shadowCasting = ShadowCasting::Off;
+    ECS::Entity receiver = h.world->Create();
+    receiver.Set(MakeTransformAt(x, 0.0f, 0.0f));
+    receiver.Set(mr);
+    h.world->ProcessCommands();
+    return receiver;
+}
+
+// Steps frames until every caster in `casters` is drawn with the static class again. Returns the
+// frames stepped, or -1 when one is still dynamic after 4096 frames.
+int StepUntilStatic(ExtractionHarness& h, const std::vector<ECS::Entity>& casters)
+{
+    for (int frame = 0; frame <= 4096; ++frame)
+    {
+        const std::vector<GPUInstance>& rows = h.rs.GetGPUScene()->GetInstances();
+        const bool allStatic = std::all_of(casters.begin(), casters.end(), [&](const ECS::Entity& caster)
+                                           { return (rows[SlotOfEntity(h, caster)].flags &
+                                                     GameEngine::Rendering::kInstanceFlagShadowDynamic) == 0u; });
+        if (allStatic)
+            return frame;
+        h.StepFrame();
+    }
+    return -1;
+}
+
+// A new caster is named at its first bounds, with the dynamic class of its recent frames.
+ShadowCasterChangeSphere AddedSphere(const GPUInstance& row)
+{
+    ShadowCasterChangeSphere sphere = EnclosingSphere(row, row);
+    sphere.Class = ShadowCasterClass::Dynamic;
+    return sphere;
+}
+} // namespace
+
+// A full-lane frame names each caster it changed: a moved caster by its previous and
+// current bounds, a destroyed or disabled one by its last bounds, a new one by its first.
+TEST_F(ExtractionFastPathTest, AFullLaneFrameNamesTheCastersItChanged)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    g_ReleaseScene = h.rs.GetGPUScene();
+    h.world->RegisterOnRemove<MeshGPUData>(&ReleaseHarnessSlot);
+    std::vector<ECS::Entity> entities = SpawnRenderableGrid(h, 8);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, entities), 0);
+    const std::vector<GPUInstance> before = h.rs.GetGPUScene()->GetInstances();
+    const uint32 moved = SlotOfEntity(h, entities[1]);
+    const uint32 destroyed = SlotOfEntity(h, entities[2]);
+    const uint32 disabled = SlotOfEntity(h, entities[3]);
+    // The read ends the priming frames' advance: the next frame starts its own.
+    h.rs.ReadShadowCasterContentVersion(h.worldId);
+
+    entities[1].Set(MakeTransformAt(30.0f, 0.0f, 0.0f));
+    h.world->DestroyEntityImmediate(entities[2].GetHandle());
+    entities[3].SetEnabled(false);
+    const ECS::Entity spawned = h.SpawnRenderable(-30.0f, 0.0f, 0.0f);
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    ASSERT_EQ(h.Stats().DeltaFrame, 0u) << "a disable sends the frame to the full lane";
+    const std::vector<GPUInstance>& after = h.rs.GetGPUScene()->GetInstances();
+    const uint32 added = SlotOfEntity(h, spawned);
+    ASSERT_LT(added, after.size());
+    const std::vector<ShadowCasterChangeSphere> expected = SortedSpheres(
+        {EnclosingSphere(before[moved], after[moved]), EnclosingSphere(before[destroyed], before[destroyed]),
+         EnclosingSphere(before[disabled], before[disabled]), AddedSphere(after[added])});
+
+    const ShadowCasterChangeSet changes = h.rs.ReadShadowCasterChanges(h.worldId);
+    ASSERT_FALSE(changes.Unbounded) << "the full lane names the casters it changed";
+    const std::vector<ShadowCasterChangeSphere> actual =
+        SortedSpheres({changes.Spheres.begin(), changes.Spheres.end()});
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i)
+    {
+        EXPECT_DOUBLE_EQ(actual[i].Center.X, expected[i].Center.X) << "sphere " << i;
+        EXPECT_DOUBLE_EQ(actual[i].Center.Y, expected[i].Center.Y) << "sphere " << i;
+        EXPECT_DOUBLE_EQ(actual[i].Center.Z, expected[i].Center.Z) << "sphere " << i;
+        EXPECT_FLOAT_EQ(actual[i].Radius, expected[i].Radius) << "sphere " << i;
+        EXPECT_EQ(actual[i].Class, expected[i].Class) << "sphere " << i;
+    }
+    g_ReleaseScene = nullptr;
+}
+
+// A full-lane frame that changes no caster posts no caster change.
+TEST_F(ExtractionFastPathTest, AFullLaneFrameThatChangesNoCasterPostsNoChange)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    SpawnRenderableGrid(h, 4);
+    ECS::Entity receiver = SpawnReceiverOnly(h, 0.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    const uint64_t version = h.rs.ReadShadowCasterContentVersion(h.worldId);
+
+    receiver.SetEnabled(false);
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    ASSERT_EQ(h.Stats().DeltaFrame, 0u);
+    EXPECT_EQ(h.rs.ReadShadowCasterContentVersion(h.worldId), version)
+        << "a frame that changes no caster changes no shadow";
+}
+
+// Past the sphere cap a full-lane frame cannot name its casters: every consumer refreshes.
+TEST_F(ExtractionFastPathTest, AFullLaneFramePastTheCapReadsUnbounded)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    std::vector<ECS::Entity> entities = SpawnRenderableGrid(h, 70); // over kMaxChangedCasterSpheres (64)
+    ECS::Entity receiver = SpawnReceiverOnly(h, 300.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, entities), 0);
+    // The read ends the priming frames' advance: the next frame starts its own.
+    h.rs.ReadShadowCasterContentVersion(h.worldId);
+
+    MoveAll(entities, 3.0f);
+    receiver.SetEnabled(false);
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    ASSERT_EQ(h.Stats().DeltaFrame, 0u);
+    EXPECT_TRUE(h.rs.ReadShadowCasterChanges(h.worldId).StaticUnbounded())
+        << "70 changed static casters are past the cap";
+}
+
+// A full-lane frame drops only the static layers its casters touch: a static change outside
+// a kept cascade's footprint leaves its layer, and one inside drops it.
+TEST_F(ExtractionFastPathTest, AFullLaneFrameDropsOnlyTheStaticLayersItsCastersTouch)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    ECS::Entity inside = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    ECS::Entity outside = h.SpawnRenderable(100.0f, 0.0f, 0.0f);
+    ECS::Entity firstReceiver = SpawnReceiverOnly(h, 200.0f);
+    ECS::Entity secondReceiver = SpawnReceiverOnly(h, 220.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, {inside, outside}), 0);
+
+    CascadeShadowCache cache;
+    const Mathematics::Matrix4x4 footprint = CascadeFootprint(10.0f);
+    constexpr uint32_t kView = 1;
+    constexpr uint32_t kKept = CascadeShadowCache::kDepthSlotBase;
+    const auto staticEpoch = [&]
+    {
+        return cache.TrackCasterChanges(kView, kKept, h.worldId, h.rs.ReadShadowCasterChanges(h.worldId),
+                                        footprint, 2048)
+            .Static;
+    };
+    const uint64_t kept = staticEpoch();
+
+    firstReceiver.SetEnabled(false);
+    outside.Set(MakeTransformAt(100.0f, 5.0f, 0.0f));
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    ASSERT_FALSE(h.rs.ReadShadowCasterChanges(h.worldId).StaticUnbounded());
+    EXPECT_EQ(staticEpoch(), kept) << "a static change outside the footprint keeps the layer";
+
+    secondReceiver.SetEnabled(false);
+    inside.Set(MakeTransformAt(0.0f, 1.0f, 0.0f));
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    EXPECT_GT(staticEpoch(), kept) << "a static change inside the footprint drops the layer";
+}
+
+namespace
+{
+// Gives `caster` a one-joint skeleton: its row is dynamic from the next extraction on.
+void MakeSkinned(ExtractionHarness& h, ECS::Entity& caster)
+{
+    auto& skStore = SkeletonStore::Instance();
+    const uint32 skeletonId = skStore.CreateSkeleton(1);
+    ASSERT_NE(skeletonId, 0u);
+    SkinnedMeshRenderer smr{};
+    smr.skeletonId = skeletonId;
+    caster.Set(smr);
+    SkeletonRef skelRef{};
+    skelRef.skeletonId = skeletonId;
+    skelRef.runtimeId = skStore.CreateRuntime(skeletonId);
+    caster.Set(skelRef);
+    h.world->ProcessCommands();
+}
+
+// The static epoch of a kept cascade over +/- 10 units around the origin, after this frame's caster changes.
+uint64_t KeptStaticEpoch(ExtractionHarness& h, CascadeShadowCache& cache)
+{
+    return cache
+        .TrackCasterChanges(1, CascadeShadowCache::kDepthSlotBase, h.worldId, h.rs.ReadShadowCasterChanges(h.worldId),
+                            CascadeFootprint(10.0f), 2048)
+        .Static;
+}
+} // namespace
+
+// A skinned unit that hides and shows again was never in a static layer: both changes are dynamic.
+TEST_F(ExtractionFastPathTest, ACasterThatHidesOrShowsWhileDynamicKeepsTheStaticLayer)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    ECS::Entity unit = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    MakeSkinned(h, unit);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    CascadeShadowCache cache;
+    const uint64_t kept = KeptStaticEpoch(h, cache);
+
+    unit.SetEnabled(false);
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    EXPECT_EQ(KeptStaticEpoch(h, cache), kept) << "a dynamic caster that hides drops no static layer";
+
+    unit.SetEnabled(true);
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    const ShadowCasterChangeSet shown = h.rs.ReadShadowCasterChanges(h.worldId);
+    ASSERT_FALSE(shown.Spheres.empty()) << "the unit that shows again is named";
+    for (const ShadowCasterChangeSphere& sphere : shown.Spheres)
+        EXPECT_EQ(sphere.Class, ShadowCasterClass::Dynamic) << "a caster shown already dynamic is a dynamic change";
+    EXPECT_EQ(KeptStaticEpoch(h, cache), kept) << "a dynamic caster that shows again drops no static layer";
+}
+
+// A caster that turns dynamic leaves the static layer. One that turns static changed: it enters
+// the static layer only when it is still for its recent frames.
+TEST_F(ExtractionFastPathTest, ACasterThatChangesItsClassLeavesTheStaticLayerAndJoinsItWhenStill)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    ECS::Entity caster = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, {caster}), 0);
+    CascadeShadowCache cache;
+    const uint64_t kept = KeptStaticEpoch(h, cache);
+
+    MakeSkinned(h, caster);
+    h.StepFrame();
+    const uint64_t left = KeptStaticEpoch(h, cache);
+    EXPECT_GT(left, kept) << "a caster that turns dynamic leaves the static layer";
+
+    h.world->RemoveComponentImmediate<SkeletonRef>(caster.GetHandle());
+    h.world->RemoveComponentImmediate<SkinnedMeshRenderer>(caster.GetHandle());
+    h.StepFrame();
+    EXPECT_EQ(KeptStaticEpoch(h, cache), left) << "a caster that turns static is dynamic while it changed recently";
+    ASSERT_GE(StepUntilStatic(h, {caster}), 0);
+    EXPECT_GT(KeptStaticEpoch(h, cache), left) << "a still caster enters the static layer";
+}
+
+// A static caster that starts to move leaves the static layer once; its further moves are dynamic.
+// It joins the static class again when it is still for its recent frames. No flip restarts its TAA history.
+TEST_F(ExtractionFastPathTest, AMovedCasterIsDynamicUntilItIsStillForItsRecentFrames)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    ECS::Entity caster = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    ECS::Entity receiver = SpawnReceiverOnly(h, 200.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, {caster}), 0);
+    const uint32 slot = SlotOfEntity(h, caster);
+    const GPUScene& scene = *h.rs.GetGPUScene();
+    const uint32 stamp = scene.GetInstanceContinuityStamp(slot);
+    CascadeShadowCache cache;
+    const uint64_t kept = KeptStaticEpoch(h, cache);
+
+    // A full-lane frame: the prepare's continuity test sees the move.
+    receiver.SetEnabled(false);
+    caster.Set(MakeTransformAt(0.0f, 1.0f, 0.0f));
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().FastFrame, 0u);
+    const uint64_t left = KeptStaticEpoch(h, cache);
+    EXPECT_GT(left, kept) << "a static caster that starts to move leaves the static layer";
+    EXPECT_NE(scene.GetInstances()[slot].flags & GameEngine::Rendering::kInstanceFlagShadowDynamic, 0u)
+        << "a caster that just moved is dynamic";
+    for (int step = 2; step < 6; ++step)
+    {
+        caster.Set(MakeTransformAt(0.0f, static_cast<float>(step), 0.0f));
+        h.StepFrame();
+        EXPECT_EQ(KeptStaticEpoch(h, cache), left) << "move " << step << " of a dynamic caster drops nothing";
+    }
+
+    EXPECT_GE(StepUntilStatic(h, {caster}), static_cast<int>(RecentlyChangedCasters::kRecentlyChangedFrames))
+        << "a caster stays dynamic for its recent frames";
+    EXPECT_GT(KeptStaticEpoch(h, cache), left) << "the join is a static change";
+    EXPECT_EQ(scene.GetInstanceContinuityStamp(slot), stamp) << "a class flip keeps the instance's TAA history";
+}
+
+// A new caster appears dynamic, so it drops no static layer, and joins when still for its recent frames.
+TEST_F(ExtractionFastPathTest, ANewCasterIsDynamicForItsRecentFrames)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    ECS::Entity wall = h.SpawnRenderable(5.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, {wall}), 0);
+    CascadeShadowCache cache;
+    const uint64_t kept = KeptStaticEpoch(h, cache);
+
+    const ECS::Entity spawned = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    h.StepFrame();
+    EXPECT_NE(h.rs.GetGPUScene()->GetInstances()[SlotOfEntity(h, spawned)].flags &
+                  GameEngine::Rendering::kInstanceFlagShadowDynamic,
+              0u)
+        << "a new caster is dynamic";
+    EXPECT_EQ(KeptStaticEpoch(h, cache), kept) << "a caster that appears dynamic drops no static layer";
+    EXPECT_GE(StepUntilStatic(h, {spawned}), static_cast<int>(RecentlyChangedCasters::kRecentlyChangedFrames))
+        << "a new caster stays dynamic for its recent frames";
+}
+
+// Casters that come to rest at different times join the static class on one frame, with one drop.
+TEST_F(ExtractionFastPathTest, CastersThatComeToRestAtDifferentTimesJoinTogetherWithOneDrop)
+{
+    constexpr int kMoveGap = 40;
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    const std::vector<ECS::Entity> casters{h.SpawnRenderable(-2.0f, 0.0f, 0.0f), h.SpawnRenderable(0.0f, 0.0f, 0.0f),
+                                           h.SpawnRenderable(2.0f, 0.0f, 0.0f)};
+    ASSERT_TRUE(h.PrimeToFastPath());
+    // The casters joined on this frame, so the next join is a whole interval away.
+    ASSERT_GE(StepUntilStatic(h, casters), 0);
+    CascadeShadowCache cache;
+    KeptStaticEpoch(h, cache);
+    for (size_t c = 0; c < casters.size(); ++c)
+    {
+        ECS::Entity caster = casters[c];
+        caster.Set(MakeTransformAt(-2.0f + 2.0f * static_cast<float>(c), 1.0f, 0.0f));
+        for (int frame = 0; frame < kMoveGap; ++frame)
+        {
+            h.StepFrame();
+            KeptStaticEpoch(h, cache);
+        }
+    }
+
+    uint64_t epoch = KeptStaticEpoch(h, cache);
+    uint32_t drops = 0;
+    std::vector<int> joinedOn(casters.size(), -1);
+    const int frames = static_cast<int>(RecentlyChangedCasters::kJoinIntervalFrames);
+    for (int frame = 1; frame <= frames && std::count(joinedOn.begin(), joinedOn.end(), -1) > 0; ++frame)
+    {
+        h.StepFrame();
+        const uint64_t now = KeptStaticEpoch(h, cache);
+        drops += now != epoch ? 1u : 0u;
+        epoch = now;
+        for (size_t c = 0; c < casters.size(); ++c)
+            if (joinedOn[c] < 0 && (h.rs.GetGPUScene()->GetInstances()[SlotOfEntity(h, casters[c])].flags &
+                                    GameEngine::Rendering::kInstanceFlagShadowDynamic) == 0u)
+                joinedOn[c] = frame;
+    }
+    ASSERT_NE(joinedOn.back(), -1) << "the last caster to come to rest joins within one interval";
+    EXPECT_EQ(joinedOn[0], joinedOn.back()) << "the first caster to come to rest waits for the others";
+    EXPECT_EQ(joinedOn[1], joinedOn.back());
+    EXPECT_EQ(drops, 1u) << "one static layer drop for all the casters that join";
+}
+
+// A caster that moves again soon after each join doubles its recent frames until it stays dynamic,
+// so it stops dropping the static layer twice a cycle.
+TEST_F(ExtractionFastPathTest, ACasterThatMovesSoonAfterEachJoinEndsUpDynamic)
+{
+    // Still for longer than its first recent frames, and back in motion within one interval of each join.
+    constexpr int kPeriod = static_cast<int>(RecentlyChangedCasters::kJoinIntervalFrames +
+                                             RecentlyChangedCasters::kRecentlyChangedFrames / 2u);
+    constexpr int kCycles = 20;
+    constexpr int kLateCycles = 4;
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    ECS::Entity caster = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, {caster}), 0);
+    CascadeShadowCache cache;
+    uint64_t epoch = KeptStaticEpoch(h, cache);
+    uint32_t lateDrops = 0;
+    for (int cycle = 0; cycle < kCycles; ++cycle)
+    {
+        caster.Set(MakeTransformAt(0.0f, 1.0f + static_cast<float>(cycle % 2), 0.0f));
+        for (int frame = 0; frame < kPeriod; ++frame)
+        {
+            h.StepFrame();
+            const uint64_t now = KeptStaticEpoch(h, cache);
+            lateDrops += cycle >= kCycles - kLateCycles && now != epoch ? 1u : 0u;
+            epoch = now;
+        }
+    }
+    EXPECT_NE(h.rs.GetGPUScene()->GetInstances()[SlotOfEntity(h, caster)].flags &
+                  GameEngine::Rendering::kInstanceFlagShadowDynamic,
+              0u)
+        << "the caster ends up dynamic";
+    EXPECT_EQ(lateDrops, 0u) << "and the static layer holds";
+}
+
+// A caster hidden or destroyed while it waits to join is forgotten: the join changes nothing for its row.
+TEST_F(ExtractionFastPathTest, ACasterHiddenOrDestroyedWhileWaitingToJoinIsNotJoined)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    g_ReleaseScene = h.rs.GetGPUScene();
+    h.world->RegisterOnRemove<MeshGPUData>(&ReleaseHarnessSlot);
+    ECS::Entity hidden = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    ECS::Entity destroyed = h.SpawnRenderable(2.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_GE(StepUntilStatic(h, {hidden, destroyed}), 0);
+
+    hidden.Set(MakeTransformAt(0.0f, 1.0f, 0.0f));
+    destroyed.Set(MakeTransformAt(2.0f, 1.0f, 0.0f));
+    h.StepFrame();
+    hidden.SetEnabled(false);
+    h.world->DestroyEntityImmediate(destroyed.GetHandle());
+    h.StepFrame();
+    ASSERT_TRUE(h.PrimeToFastPath());
+    const uint64_t version = h.rs.ReadShadowCasterContentVersion(h.worldId);
+    for (uint32_t frame = 0; frame < RecentlyChangedCasters::kJoinIntervalFrames; ++frame)
+        h.StepFrame();
+    EXPECT_EQ(h.rs.ReadShadowCasterContentVersion(h.worldId), version)
+        << "a join changes no shadow for a hidden or destroyed caster";
+    g_ReleaseScene = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -2016,12 +3388,12 @@ TEST_F(ExtractionFastPathTest, DirtyBatchDeduplicatesHandlesAndGrantsOnlyActualW
     const auto transformType = GetComponentTypeId<WorldTransform>();
     for (int repeat = 0; repeat < 4; ++repeat)
     {
-        h.world->EmitComponentDirty(transformType, EntityHandle::Invalid());
+        h.world->EmitComponentDirty(transformType, EntityHandle{});
         for (int i = static_cast<int>(entities.size()) - 1; i >= 0; --i)
         {
             const auto handle = entities[i].GetHandle();
             h.world->EmitComponentDirty(transformType,
-                                        EntityHandle(handle.id ^ (1u << kEntityIndexBits)));
+                                        EntityHandle(handle.Index, static_cast<EntityVersion>(handle.Version ^ 1u)));
             h.world->EmitComponentDirty(transformType, handle);
         }
     }
@@ -2254,6 +3626,116 @@ TEST_F(ExtractionFastPathTest, TheFartherEmittersParticlesDrawFirst)
         << "the nearer (lit) emitter's particles must draw last";
 }
 
+namespace
+{
+// One particle that stays where it is born: 1 mm across, so its cull sphere has the 1 cm floor, and a
+// point light of range 1 m.
+constexpr std::string_view kStillLitParticleStack =
+    R"({"version":1,"entryPhase":1,"lifetime":100,"phases":[{"id":1,"label":"Spawn","processors":[)"
+    R"({"type":"emitBurst","id":2,"stage":"emission","parameters":{"count":1}},)"
+    R"({"type":"property","id":3,"stage":"birth","parameters":{"target":"size","operation":"set","value":[)"
+    R"({"mode":"constant","value":0.001}]}},)"
+    R"({"type":"light","id":4,"stage":"update"}]}]})";
+
+struct StillParticleView
+{
+    bool Drawn = false;
+    std::vector<Mathematics::WorldPosition> Lights;
+};
+
+// One frame in the order the schedule runs it: the hierarchy, then the simulation, then the extraction.
+void StepWithSimulation(ExtractionHarness& h, Particles::ParticleSimulationSystem& simulation)
+{
+    h.rs.BeginWorldDrawFrame();
+    h.world->ProcessCommands();
+    h.hierarchy.Update(*h.world, kDt);
+    simulation.Update(*h.world, kDt);
+    h.extraction->Update(*h.world, kDt);
+    h.world->SwapComponentDirtyFeed();
+}
+
+// The view of one still particle at `emitter` from a camera at `eye` that looks along +Z. The renderer
+// thins every particle farther than 9.995 m from the camera and keeps every one nearer than 9.99 m.
+StillParticleView ViewOneStillParticle(Rendering::IDevice* device, const Mathematics::WorldPosition& emitter, const Vector3& eye)
+{
+    AssetManager assets;
+    const GUID stack = GUID::Generate();
+    auto asset = std::make_shared<Particles::ParticleStackAsset>(stack, "still.particlestack");
+    const std::vector<uint8> bytes(kStillLitParticleStack.begin(), kStillLitParticleStack.end());
+    EXPECT_TRUE(asset->LoadFromData(bytes));
+    assets.RegisterLoadedAsset(stack, asset);
+    auto particles = std::make_shared<Particles::ParticleWorldState>();
+    particles->Assets = &assets;
+    Particles::ParticleSimulationSystem simulation(particles);
+
+    ExtractionHarness h;
+    StillParticleView result;
+    if (!h.Initialize(device, true))
+    {
+        ADD_FAILURE() << "the extraction harness did not start";
+        return result;
+    }
+    h.extraction = std::make_unique<RenderExtractionSystem>(&h.rs, particles);
+    CameraData camera{};
+    camera.view = Mathematics::MakeTranslation(Vector3{-eye.x, -eye.y, -eye.z});
+    camera.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0f, 1.0f, 0.1f, 1000.0f);
+    camera.viewProj = camera.proj * camera.view;
+    camera.cameraPos = {eye.x, eye.y, eye.z, 0.0f};
+    h.rs.Views().SetCameraData(h.cameraId, ::GameEngine::Tests::TestCameraWithEye(camera), kIdentityCameraRanges);
+
+    ECS::Entity entity = h.world->Create();
+    entity.Set(Transform::FromTRS(emitter, Mathematics::Quaternion{}, Vector3{1.0f, 1.0f, 1.0f}));
+    ParticleEmitter3D settings{};
+    settings.Stack.Set(stack);
+    entity.Set(settings);
+    ParticleRenderer renderer{};
+    renderer.ThinningStart = 9.99f;
+    renderer.ThinningEnd = 9.995f;
+    entity.Set(renderer);
+    for (int frame = 0; frame < 4; ++frame)
+        StepWithSimulation(h, simulation);
+    // This harness compiles no shaders: give the particle material the stand-in pipeline and GPUScene
+    // slot the harness's own material has, so the particle is drawn and its light submitted.
+    h.rs.Materials().Registry().ForEachMutable(
+        [](const GUID&, Material& material)
+        {
+            if (material.GetGraphicsPipelineId().IsValid())
+                return;
+            Material::TestFactory::SetGraphicsPipelineId(material, Rendering::GraphicsPipelineId{1u});
+            Material::TestFactory::SetGpuSceneMaterialIndex(material, 1u);
+        });
+    StepWithSimulation(h, simulation);
+    EXPECT_EQ(h.Stats().LiveParticles, 1u) << "positive control: the particle must be alive";
+    result.Drawn = h.rs.HasUnversionedMotion(h.viewId);
+    for (const auto& light : h.rs.GetWorldLights(h.worldId))
+        result.Lights.push_back(light.positionWS);
+    return result;
+}
+} // namespace
+
+// One still particle 9.9845 m in front of the camera, near the origin and 300 km out. 300 km out its
+// z = 299,525.9845 m rounds to 299,526 m in 32 bits, 10 m from the camera, past the thinning end, and
+// the camera is in the sector before the particle's (the edge is at z = 299,520 m). The view culls and
+// thins the particle by its exact position, and its light is at that position.
+TEST_F(ExtractionFastPathTest, AParticle300KilometersOutIsDrawnThinnedAndLitAtItsExactPosition)
+{
+    const StillParticleView nearView =
+        ViewOneStillParticle(m_Device.get(), Mathematics::WorldPosition{0.0, 2.0, -0.0155}, Vector3{0.0f, 2.0f, -10.0f});
+    const StillParticleView farView = ViewOneStillParticle(m_Device.get(), Mathematics::WorldPosition{300000.0, 2.0, 299525.9845},
+                                                           Vector3{300000.0f, 2.0f, 299516.0f});
+
+    EXPECT_TRUE(nearView.Drawn) << "near the origin the particle is inside the thinning start";
+    EXPECT_TRUE(farView.Drawn) << "300 km out the particle is as far from the camera as near the origin";
+    ASSERT_EQ(nearView.Lights.size(), 1u);
+    ASSERT_EQ(farView.Lights.size(), 1u);
+    EXPECT_NEAR(nearView.Lights[0].X, 0.0, 1.0e-3);
+    EXPECT_NEAR(nearView.Lights[0].Y, 2.0, 1.0e-3);
+    EXPECT_NEAR(nearView.Lights[0].Z, -0.0155, 1.0e-3);
+    EXPECT_NEAR(farView.Lights[0].X, 300000.0, 1.0e-3);
+    EXPECT_NEAR(farView.Lights[0].Y, 2.0, 1.0e-3);
+    EXPECT_NEAR(farView.Lights[0].Z, 299525.9845, 1.0e-3);
+}
+
 // Emitters whose renderers match draw with one shared material, so their particles, sorted together
 // by depth, merge into one run: one draw for both emitters.
 TEST_F(ExtractionFastPathTest, EmittersSharingAMaterialDrawInOneRun)
@@ -2332,25 +3814,23 @@ TEST_F(ExtractionFastPathTest, ParticleMaterialEditsReuseTheirRegistration)
 namespace
 {
 
-// The instance's two matrix columns, captured for cross-frame comparison.
+// The instance's two matrices, captured for cross-frame comparison.
 struct MatrixPair
 {
-    float transform[16];
-    float prev[16];
+    Mathematics::Matrix4x4 transform;
+    Mathematics::Matrix4x4 prev;
 };
 
 MatrixPair CaptureMatrices(const ExtractionHarness& h, uint32 slot)
 {
-    MatrixPair pair{};
     const auto& inst = h.rs.GetGPUScene()->GetInstances()[slot];
-    std::memcpy(pair.transform, inst.transform.Data(), sizeof(pair.transform));
-    std::memcpy(pair.prev, inst.prevTransform.Data(), sizeof(pair.prev));
-    return pair;
+    return MatrixPair{inst.transform, inst.prevTransform};
 }
 
-bool SameMatrix(const float a[16], const float b[16])
+// A byte compare: a change of the sign of a zero is a difference.
+bool SameMatrix(const Mathematics::Matrix4x4& a, const Mathematics::Matrix4x4& b)
 {
-    return std::memcmp(a, b, sizeof(float) * 16) == 0;
+    return std::memcmp(a.Data(), b.Data(), sizeof(float) * 16) == 0;
 }
 
 } // namespace
@@ -2964,4 +4444,585 @@ TEST_F(ExtractionFastPathTest, ContinuityStampMovesOnMaterialRebind)
         mr->materialAssetGuid.Set(materialB);
     h.StepFrame();
     EXPECT_NE(StampOf(h, slot), stampBefore) << "a material rebind changes what the slot renders";
+}
+
+namespace
+{
+
+// The harness mesh as one submesh of a model whose slot material is `follow`.
+void KeepHarnessFollowMaterial(ExtractionHarness& h, const GUID& follow)
+{
+    auto state = std::make_shared<ModelMaterialState>();
+    state->FollowMaterials = {follow};
+    h.rs.GetMeshGPURegistry().KeepModelMaterials(FixedGuid(0x11), state);
+}
+
+ECS::Entity SpawnFollowingRenderable(ExtractionHarness& h)
+{
+    ECS::Entity e = h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    if (auto* mr = h.world->GetComponentForWrite<MeshRenderer>(e.GetHandle()))
+        mr->materialAssetGuid.Clear();
+    h.world->ProcessCommands();
+    return e;
+}
+
+} // namespace
+
+// A part with no material of its own draws its mesh entry's follow material: its model's slot.
+TEST_F(ExtractionFastPathTest, APartWithNoMaterialDrawsItsModelsSlotMaterial)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    KeepHarnessFollowMaterial(h, h.materialGuid);
+    (void)SpawnFollowingRenderable(h);
+
+    h.StepFrame();
+    ASSERT_EQ(h.extraction->GetSubmissionsForTest().size(), 1u) << "a following part draws";
+    EXPECT_EQ(h.extraction->GetSubmissionsForTest()[0].material, h.material);
+}
+
+// A change of the model's slot material reaches a following part on the next frame: the registry's
+// reload event sends that frame through the full lane, with no write to the part.
+TEST_F(ExtractionFastPathTest, AChangedSlotMaterialRedrawsAFollowingPart)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    const GUID materialB = FixedGuid(0x77);
+    {
+        MaterialDocument doc{};
+        doc.materialName = "SlotMaterialB";
+        doc.lightingModel = "StandardPBR";
+        doc.surfaceShader = "surfaces/standard_surface.glsl";
+        Material* matB = h.rs.Materials().Registry().Register(materialB, doc);
+        ASSERT_NE(matB, nullptr);
+        Material::TestFactory::SetGraphicsPipelineId(*matB, Rendering::GraphicsPipelineId{1u});
+        Material::TestFactory::SetGpuSceneMaterialIndex(*matB, 1u);
+    }
+    KeepHarnessFollowMaterial(h, h.materialGuid);
+    (void)SpawnFollowingRenderable(h);
+    ASSERT_TRUE(h.PrimeToFastPath());
+
+    KeepHarnessFollowMaterial(h, materialB);
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().FastFrame, 0u);
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationMeshReload, 0u);
+    ASSERT_EQ(h.extraction->GetSubmissionsForTest().size(), 1u);
+    EXPECT_EQ(h.extraction->GetSubmissionsForTest()[0].material->GetGuid(), materialB);
+}
+
+// A follow material that is not registered yet is pending, not unrenderable: the full lane retries it.
+TEST_F(ExtractionFastPathTest, AFollowMaterialStillLoadingCountsAsPending)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    KeepHarnessFollowMaterial(h, FixedGuid(0x78));
+    (void)SpawnFollowingRenderable(h);
+
+    h.StepFrame();
+    EXPECT_TRUE(h.extraction->GetSubmissionsForTest().empty());
+    EXPECT_EQ(h.Stats().PendingMaterialLoad, 1u);
+}
+
+// While a material is still loading, the passes after the first stay on the changed-records path and prepare only
+// the pending record: the work of a pass does not grow with the number of renderables.
+TEST_F(ExtractionFastPathTest, AMaterialStillLoadingKeepsTheNextPassesOnTheChangedRecords)
+{
+    for (const uint32 count : {64u, 2000u})
+    {
+        ExtractionHarness h;
+        ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+        h.world->CreateBatchHandle(count, MakeTransformAt(0.0f, 0.0f, 0.0f), HarnessRenderer(h));
+        h.world->CreateBatchHandle(1, MakeTransformAt(1.0f, 0.0f, 0.0f), RendererWithMaterial(h, FixedGuid(0x79)));
+        h.StepFrame();
+        h.StepFrame();
+        for (int frame = 0; frame < 4; ++frame)
+        {
+            h.StepFrame();
+            EXPECT_EQ(h.Stats().PendingMaterialLoad, 1u);
+            EXPECT_EQ(h.Stats().DeltaFrame, 1u) << count << " renderables, frame " << frame;
+            EXPECT_EQ(RecordsWalked(h), 1u) << count << " renderables, frame " << frame;
+        }
+        EXPECT_EQ(h.extraction->GetSubmissionsForTest().size(), static_cast<size_t>(count));
+    }
+}
+
+// A pending record draws on the frame its pipeline arrives, in both views, with no full pass; an edit of it in that
+// same frame prepares it once; once nothing is pending, the next frame is a fast frame.
+TEST_F(ExtractionFastPathTest, APendingRecordDrawsOnTheFrameItsPipelineArrivesWithoutAFullPass)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    const auto secondView = h.rs.Views().AllocateView("SecondView", h.cameraId);
+    h.rs.Views().SetViewWorldId(secondView, h.worldId);
+    h.rs.Views().SetViewRenderLayerMask(secondView, GameEngine::Rendering::RenderLayerMask::Default());
+    Material* compiling = RegisterMaterialWithoutPipeline(h, FixedGuid(0x7A));
+    ASSERT_NE(compiling, nullptr);
+    h.world->CreateBatchHandle(64, MakeTransformAt(0.0f, 0.0f, 0.0f), HarnessRenderer(h));
+    const std::vector<EntityHandle> pending =
+        h.world->CreateBatchHandle(3, MakeTransformAt(1.0f, 0.0f, 0.0f), RendererWithMaterial(h, FixedGuid(0x7A)));
+    h.StepFrame();
+    h.StepFrame();
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().PendingPipeline, 3u);
+    ASSERT_EQ(h.extraction->GetSubmissionsForTest().size(), 128u) << "64 renderables in two views";
+
+    Material::TestFactory::SetGraphicsPipelineId(*compiling, Rendering::GraphicsPipelineId{1u});
+    (void)h.world->GetComponentForWrite<MeshRenderer>(pending[0]);
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().DeltaFrame, 1u) << "the arrival frame is not a full pass";
+    EXPECT_EQ(h.Stats().PendingPipeline, 0u);
+    EXPECT_EQ(h.extraction->GetSubmissionsForTest().size(), 134u) << "each pending record once in each view";
+    for (const EntityHandle e : pending)
+        EXPECT_NE(h.world->GetComponent<MeshGPUData>(e)->instanceIndex, 0xFFFFFFFFu);
+
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().FastFrame, 1u);
+}
+
+// A drawn renderable swapped to a compiling material keeps its slot and is retried on the changed-records path; a
+// pending record destroyed before the pipeline arrives leaves nothing behind; the arrival draws the rest.
+TEST_F(ExtractionFastPathTest, APendingRecordWithASlotOrDestroyedStaysOnTheChangedRecords)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    Material* compiling = RegisterMaterialWithoutPipeline(h, FixedGuid(0x7C));
+    ASSERT_NE(compiling, nullptr);
+    const std::vector<EntityHandle> drawn =
+        h.world->CreateBatchHandle(64, MakeTransformAt(0.0f, 0.0f, 0.0f), HarnessRenderer(h));
+    const std::vector<EntityHandle> pending =
+        h.world->CreateBatchHandle(2, MakeTransformAt(1.0f, 0.0f, 0.0f), RendererWithMaterial(h, FixedGuid(0x7C)));
+    h.StepFrame();
+    h.StepFrame();
+    h.world->GetComponentForWrite<MeshRenderer>(drawn[0])->materialAssetGuid.Set(FixedGuid(0x7C));
+    h.StepFrame();
+    ASSERT_EQ(h.Stats().PendingPipeline, 3u);
+    const uint32 keptSlot = h.world->GetComponent<MeshGPUData>(drawn[0])->instanceIndex;
+    ASSERT_NE(keptSlot, 0xFFFFFFFFu) << "a pending record keeps its slot";
+    EXPECT_EQ(h.extraction->GetSubmissionsForTest().size(), 63u);
+
+    h.world->DestroyEntityImmediate(pending[1]);
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().DeltaFrame, 1u) << "the destroy frame is not a full pass";
+    EXPECT_EQ(h.Stats().PendingPipeline, 2u);
+    EXPECT_LT(RecordsWalked(h), 65u) << "the destroy re-prepares the changed chunk and the retries, not every record";
+
+    Material::TestFactory::SetGraphicsPipelineId(*compiling, Rendering::GraphicsPipelineId{1u});
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().DeltaFrame, 1u) << "the arrival frame is not a full pass";
+    EXPECT_EQ(h.Stats().PendingPipeline, 0u);
+    EXPECT_EQ(h.extraction->GetSubmissionsForTest().size(), 65u);
+    EXPECT_EQ(h.world->GetComponent<MeshGPUData>(drawn[0])->instanceIndex, keptSlot);
+    EXPECT_NE(h.world->GetComponent<MeshGPUData>(pending[0])->instanceIndex, 0xFFFFFFFFu);
+
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().FastFrame, 1u);
+}
+
+// A model that gains a slot material for a submesh (a reload of a file that adds the material) reaches a
+// part that drew nothing before: the first follow material after the entry's registration raises the event.
+TEST_F(ExtractionFastPathTest, APartThatDrewNothingDrawsWhenItsModelGainsASlotMaterial)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    KeepHarnessFollowMaterial(h, GUID::Null());
+    (void)SpawnFollowingRenderable(h);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    ASSERT_TRUE(h.extraction->GetSubmissionsForTest().empty()) << "precondition: no slot material, no draw";
+
+    KeepHarnessFollowMaterial(h, h.materialGuid);
+    h.StepFrame();
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationMeshReload, 0u);
+    ASSERT_EQ(h.extraction->GetSubmissionsForTest().size(), 1u);
+    EXPECT_EQ(h.extraction->GetSubmissionsForTest()[0].material, h.material);
+}
+
+namespace
+{
+// The heap requests of the extraction on one requested full frame. The full lane
+// rebuilds the always-refresh subset on every such frame.
+uint64_t CountRequestedFullFrame(ExtractionHarness& h)
+{
+    h.extraction->RequestFullExtractionNextFrame();
+    h.world->ProcessCommands();
+    h.hierarchy.Update(*h.world, kDt);
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        h.extraction->Update(*h.world, kDt);
+        requests = scope.Count();
+    }
+    h.world->SwapComponentDirtyFeed();
+    EXPECT_EQ(h.Stats().FastFrame, 0u) << "the counted frame took the fast lane";
+    EXPECT_EQ(h.Stats().DeltaFrame, 0u) << "the counted frame took the delta lane";
+    return requests;
+}
+
+struct FullLaneRequests
+{
+    uint64_t steady = 0;
+    uint64_t afterNewHighestIndex = 0;
+};
+
+// 64 renderables; the first `carriers` of them have an AnimatorRef. Then a carrier
+// with a new highest entity index joins, and two more full frames are counted.
+FullLaneRequests CountFullLaneRequests(Rendering::IDevice* device, uint32 carriers)
+{
+    constexpr uint32 kRenderables = 64;
+    ExtractionHarness h;
+    if (!h.Initialize(device, true))
+    {
+        ADD_FAILURE() << "the harness did not initialize";
+        return {};
+    }
+    for (uint32 i = 0; i < kRenderables; ++i)
+    {
+        ECS::Entity e = h.SpawnRenderable(static_cast<float>(i), 0.0f, 0.0f);
+        if (i < carriers)
+            e.Set(AnimatorRef{});
+    }
+    h.world->ProcessCommands();
+    EXPECT_TRUE(h.PrimeToFastPath(8));
+
+    // Consecutive full frames alternate between two request counts, so each count
+    // covers two frames. The uncounted full frames absorb one-time growth.
+    FullLaneRequests counts;
+    for (int frame = 0; frame < 3; ++frame)
+        CountRequestedFullFrame(h);
+    counts.steady = CountRequestedFullFrame(h) + CountRequestedFullFrame(h);
+    ECS::Entity joiner = h.SpawnRenderable(-1.0f, 0.0f, 0.0f);
+    joiner.Set(AnimatorRef{});
+    h.StepFrame();
+    CountRequestedFullFrame(h);
+    counts.afterNewHighestIndex = CountRequestedFullFrame(h) + CountRequestedFullFrame(h);
+    return counts;
+}
+} // namespace
+
+// The full lane rebuilds the always-refresh subset in storage the system keeps: a
+// full frame asks the heap as often with 64 carriers as with 4. A new highest entity
+// index can grow that storage once, not on each later full frame.
+TEST_F(ExtractionFastPathTest, FullLaneRebuildsTheAlwaysRefreshSubsetWithNoRequestPerCarrier)
+{
+    const FullLaneRequests few = CountFullLaneRequests(m_Device.get(), 4u);
+    const FullLaneRequests many = CountFullLaneRequests(m_Device.get(), 64u);
+    RecordProperty("FullLaneRequestsFourCarriers", static_cast<int>(few.steady));
+    RecordProperty("FullLaneRequestsSixtyFourCarriers", static_cast<int>(many.steady));
+    RecordProperty("FullLaneRequestsFourCarriersAfterJoin", static_cast<int>(few.afterNewHighestIndex));
+    RecordProperty("FullLaneRequestsSixtyFourCarriersAfterJoin", static_cast<int>(many.afterNewHighestIndex));
+    EXPECT_EQ(many.steady, few.steady) << "a full frame with 64 carriers asks " << many.steady
+                                       << " times, with 4 carriers " << few.steady << " times";
+    EXPECT_EQ(few.afterNewHighestIndex, few.steady);
+    EXPECT_EQ(many.afterNewHighestIndex, many.steady);
+}
+
+// An override gives a row another mesh row and a far sphere. The row keeps its own sphere and bias; the far sphere is
+// the override's in the row's frame, follows a moved row, and changes on a skipped row. Without the override the row
+// draws its own mesh row.
+TEST_F(ExtractionFastPathTest, ARowOverrideKeepsTheRowsOwnSphereAndBiasAndSetsItsFarSphere)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    ECS::Entity part = h.SpawnRenderable(4.0f, 0.0f, 2.0f);
+    ASSERT_TRUE(h.PrimeToFastPath());
+    MeshGPURegistry& meshes = h.rs.GetMeshGPURegistry();
+    const uint32 ownRow = meshes.Find(h.meshHandle)->gpuMeshIndex;
+    const auto* meshGpu = h.world->GetComponent<MeshGPUData>(part.GetHandle());
+    ASSERT_NE(meshGpu, nullptr);
+    const GPUInstance own = h.rs.GetGPUScene()->GetInstances()[meshGpu->instanceIndex];
+
+    MeshGPURowOverride grouped;
+    grouped.FarTerms = 0x4E003C00u;
+    const MeshGPUHandle groupedRow = meshes.AcquireDerivedRow(h.meshHandle, grouped);
+    ASSERT_TRUE(groupedRow.IsValid());
+    const Mathematics::Vector3 farCenter(0.0f, 3.0f, 0.0f);
+    constexpr float kFarRadius = 6.0f;
+    InstanceRowOverrides overrides;
+    overrides.Assign({{part.GetHandle(), groupedRow, farCenter, kFarRadius, -1.5f}});
+    h.world->SetSingleton(InstanceRowOverridesState{&overrides});
+
+    h.StepFrame();
+    EXPECT_EQ(h.Stats().FastFrame, 0u);
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationRowOverrides, 0u);
+    const GPUInstance& row = h.rs.GetGPUScene()->GetInstances()[meshGpu->instanceIndex];
+    EXPECT_EQ(row.meshIndex, meshes.Find(groupedRow)->gpuMeshIndex);
+    EXPECT_EQ(row.boundingRadius, own.boundingRadius) << "the row takes the far sphere's radius";
+    EXPECT_EQ(row.boundingCenter.x, own.boundingCenter.x);
+    EXPECT_EQ(row.boundingCenter.y, own.boundingCenter.y) << "the row takes the far sphere's center";
+    EXPECT_EQ(row.boundingCenter.z, own.boundingCenter.z);
+    EXPECT_EQ(row.lodBias, own.lodBias) << "the row takes the far decision's bias";
+    ASSERT_GT(h.rs.GetGPUScene()->GetFarSpheres().size(), meshGpu->instanceIndex);
+    const GPUFarSphere far = h.rs.GetGPUScene()->GetFarSpheres()[meshGpu->instanceIndex];
+    EXPECT_FLOAT_EQ(far.center.x, 4.0f);
+    EXPECT_FLOAT_EQ(far.center.y, 3.0f);
+    EXPECT_FLOAT_EQ(far.center.z, 2.0f);
+    EXPECT_EQ(far.radius, kFarRadius);
+    EXPECT_EQ(far.lodBias, -1.5f);
+    const auto submissions = h.extraction->GetSubmissionsForTest();
+    ASSERT_FALSE(submissions.empty());
+    EXPECT_TRUE(std::all_of(submissions.begin(), submissions.end(),
+                            [groupedRow](const WorldSubmissionRecord& record) { return record.meshHandle == groupedRow; }));
+    ASSERT_TRUE(h.PrimeToFastPath()) << "the bound part stays on the fast lane once its row is written";
+
+    // A moving placement: the fast lane writes the moved row from its caches and moves the far sphere with it.
+    part.Set(MakeTransformAt(9.0f, 0.0f, 2.0f));
+    h.StepFrame();
+    EXPECT_NE(h.Stats().FastFrame, 0u) << "a moved part is patched on the fast lane";
+    const GPUInstance moved = h.rs.GetGPUScene()->GetInstances()[meshGpu->instanceIndex];
+    EXPECT_EQ(moved.meshIndex, meshes.Find(groupedRow)->gpuMeshIndex);
+    EXPECT_FLOAT_EQ(moved.boundingCenter.x, own.boundingCenter.x + 5.0f);
+    EXPECT_EQ(moved.boundingCenter.y, own.boundingCenter.y);
+    EXPECT_EQ(moved.boundingRadius, own.boundingRadius);
+    EXPECT_EQ(moved.lodBias, own.lodBias);
+    const GPUFarSphere movedFar = h.rs.GetGPUScene()->GetFarSpheres()[meshGpu->instanceIndex];
+    EXPECT_FLOAT_EQ(movedFar.center.x, 9.0f) << "the far sphere stayed where the part was";
+    EXPECT_FLOAT_EQ(movedFar.center.y, 3.0f);
+    EXPECT_EQ(movedFar.radius, kFarRadius);
+    EXPECT_EQ(movedFar.lodBias, -1.5f) << "the moved row lost the far bias";
+    ASSERT_TRUE(h.PrimeToFastPath());
+    const GPUInstance settled = h.rs.GetGPUScene()->GetInstances()[meshGpu->instanceIndex];
+
+    // Another far bias on the same mesh row: the full pass skips the unchanged row and writes its far sphere.
+    overrides.Assign({{part.GetHandle(), groupedRow, farCenter, kFarRadius, -0.5f}});
+    h.StepFrame();
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationRowOverrides, 0u);
+    EXPECT_EQ(std::memcmp(&h.rs.GetGPUScene()->GetInstances()[meshGpu->instanceIndex], &settled, sizeof(GPUInstance)),
+              0)
+        << "a new far bias rewrote the row";
+    const GPUFarSphere rebiased = h.rs.GetGPUScene()->GetFarSpheres()[meshGpu->instanceIndex];
+    EXPECT_EQ(rebiased.lodBias, -0.5f) << "the skipped row kept the far sphere of the former bias";
+    EXPECT_EQ(rebiased.radius, kFarRadius);
+    ASSERT_TRUE(h.PrimeToFastPath());
+
+    overrides.Assign({});
+    h.StepFrame();
+    EXPECT_NE(h.Stats().EscalationReasonBits & RenderExtractionSystem::kEscalationRowOverrides, 0u);
+    const GPUInstance& restored = h.rs.GetGPUScene()->GetInstances()[meshGpu->instanceIndex];
+    EXPECT_EQ(restored.meshIndex, ownRow);
+    EXPECT_EQ(restored.lodBias, own.lodBias);
+    EXPECT_EQ(restored.boundingCenter.y, own.boundingCenter.y);
+    meshes.ReleaseDerivedRow(groupedRow);
+}
+
+// Each full pass and each structural delta pass hashes every prepared record's
+// digest term once and produces the same content digest as the full-only lane.
+TEST_F(ExtractionFastPathTest, FullAndDeltaPassesHashEachPreparedRecordDigestOnce)
+{
+    constexpr uint32 kSlottedCount = 16u;
+    constexpr uint32 kPendingCount = 2u;
+    constexpr uint32 kTotalCount = kSlottedCount + kPendingCount;
+    const GUID compilingGuid = FixedGuid(0x7Du);
+
+    ExtractionHarness harness;
+    ExtractionHarness reference;
+    ASSERT_TRUE(harness.Initialize(m_Device.get(), true));
+    ASSERT_TRUE(reference.Initialize(m_Device.get(), false));
+
+    Material* harnessCompiling = RegisterMaterialWithoutPipeline(harness, compilingGuid);
+    Material* referenceCompiling = RegisterMaterialWithoutPipeline(reference, compilingGuid);
+    ASSERT_NE(harnessCompiling, nullptr);
+    ASSERT_NE(referenceCompiling, nullptr);
+
+    std::vector<ECS::Entity> harnessSlotted;
+    std::vector<ECS::Entity> referenceSlotted;
+    harnessSlotted.reserve(kSlottedCount);
+    referenceSlotted.reserve(kSlottedCount);
+    for (uint32 index = 0u; index < kSlottedCount; ++index)
+    {
+        ECS::Entity harnessEntity = harness.SpawnRenderable(static_cast<float>(index), 0.0f, 0.0f);
+        ECS::Entity referenceEntity = reference.SpawnRenderable(static_cast<float>(index), 0.0f, 0.0f);
+        if ((index & 1u) != 0u)
+        {
+            harnessEntity.Set(GIEmitter{});
+            referenceEntity.Set(GIEmitter{});
+        }
+        harnessSlotted.push_back(harnessEntity);
+        referenceSlotted.push_back(referenceEntity);
+    }
+    harness.world->CreateBatchHandle(kPendingCount, MakeTransformAt(1.0f, 0.0f, 0.0f),
+                                     RendererWithMaterial(harness, compilingGuid));
+    reference.world->CreateBatchHandle(kPendingCount, MakeTransformAt(1.0f, 0.0f, 0.0f),
+                                       RendererWithMaterial(reference, compilingGuid));
+
+    // Initial full pass: both slotted and pending slotless records hash once each.
+    harness.StepFrame();
+    reference.StepFrame();
+    ASSERT_EQ(harness.Stats().FastFrame, 0u);
+    ASSERT_EQ(harness.Stats().DeltaFrame, 0u);
+    ASSERT_EQ(harness.Stats().RecordCount, kTotalCount);
+    EXPECT_EQ(harness.Stats().DigestTermsHashed, kTotalCount);
+    EXPECT_EQ(harness.rs.GetWorldRenderContentDigest(harness.worldId),
+              reference.rs.GetWorldRenderContentDigest(reference.worldId));
+
+    // Advance one frame so the probe gates settle before triggering the delta lane.
+    harness.StepFrame();
+    reference.StepFrame();
+
+    // Mutate one slotted renderable while pending records remain: delta pass hashes each delta record once.
+    harness.world->GetComponentForWrite<MeshRenderer>(harnessSlotted[0].GetHandle())->shadowCasting = ShadowCasting::Off;
+    reference.world->GetComponentForWrite<MeshRenderer>(referenceSlotted[0].GetHandle())->shadowCasting =
+        ShadowCasting::Off;
+    harness.StepFrame();
+    reference.StepFrame();
+    ASSERT_EQ(harness.Stats().DeltaFrame, 1u);
+    const uint32 deltaPrepared = harness.Stats().DeltaPreparedCount;
+    ASSERT_GT(deltaPrepared, 0u);
+    EXPECT_EQ(harness.Stats().DigestTermsHashed, deltaPrepared);
+    EXPECT_EQ(harness.rs.GetWorldRenderContentDigest(harness.worldId),
+              reference.rs.GetWorldRenderContentDigest(reference.worldId));
+
+    // Resolve the compiling material: pending records acquire slots on a delta pass and match the full lane.
+    Material::TestFactory::SetGraphicsPipelineId(*harnessCompiling, Rendering::GraphicsPipelineId{1u});
+    Material::TestFactory::SetGraphicsPipelineId(*referenceCompiling, Rendering::GraphicsPipelineId{1u});
+    harness.StepFrame();
+    reference.StepFrame();
+    ASSERT_EQ(harness.Stats().DeltaFrame, 1u);
+    EXPECT_EQ(harness.Stats().DigestTermsHashed, harness.Stats().DeltaPreparedCount);
+    EXPECT_EQ(harness.rs.GetWorldRenderContentDigest(harness.worldId),
+              reference.rs.GetWorldRenderContentDigest(reference.worldId));
+
+    // Settled fast frame hashes zero digest terms and replays the same digest.
+    harness.StepFrame();
+    reference.StepFrame();
+    ASSERT_EQ(harness.Stats().FastFrame, 1u);
+    EXPECT_EQ(harness.Stats().DigestTermsHashed, 0u);
+    EXPECT_EQ(harness.rs.GetWorldRenderContentDigest(harness.worldId),
+              reference.rs.GetWorldRenderContentDigest(reference.worldId));
+
+    // Forced full pass with all records slotted hashes each record once.
+    harness.extraction->RequestFullExtractionNextFrame();
+    harness.StepFrame();
+    reference.StepFrame();
+    ASSERT_EQ(harness.Stats().FastFrame, 0u);
+    ASSERT_EQ(harness.Stats().DeltaFrame, 0u);
+    EXPECT_EQ(harness.Stats().DigestTermsHashed, kTotalCount);
+    EXPECT_EQ(harness.rs.GetWorldRenderContentDigest(harness.worldId),
+              reference.rs.GetWorldRenderContentDigest(reference.worldId));
+}
+
+namespace
+{
+// The heap requests of the extraction on one warm fast frame of a world with `volumes` global post-process
+// volumes. The view's camera reads every volume layer, so the world and the view each resolve a volume stack.
+uint64_t CountWarmFrameWithPostProcessVolumes(Rendering::IDevice* device, uint32 volumes)
+{
+    ExtractionHarness h;
+    if (!h.Initialize(device, true))
+    {
+        ADD_FAILURE() << "the harness did not initialize";
+        return 0;
+    }
+    h.rs.Views().SetCameraVolumeLayers(h.cameraId, GameEngine::Rendering::RenderLayerMask::All());
+    (void)h.SpawnRenderable(0.0f, 0.0f, 0.0f);
+    for (uint32 i = 0; i < volumes; ++i)
+    {
+        ECS::Entity volume = h.world->Create();
+        volume.Set(MakeTransformAt(0.0f, 0.0f, 0.0f));
+        volume.Set(Components::PostProcessVolume{});
+    }
+    h.world->ProcessCommands();
+    EXPECT_TRUE(h.PrimeToFastPath());
+    h.StepFrame();
+
+    h.world->ProcessCommands();
+    h.hierarchy.Update(*h.world, kDt);
+    uint64_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        h.extraction->Update(*h.world, kDt);
+        requests = scope.Count();
+    }
+    h.world->SwapComponentDirtyFeed();
+    EXPECT_EQ(h.Stats().FastFrame, 1u) << "the counted frame is not a fast frame";
+    return requests;
+}
+} // namespace
+
+// A volume stack with no local fog volume asks for no fog list, so a warm frame with a global post-process
+// volume asks the heap as often as a warm frame with no volume.
+TEST_F(ExtractionFastPathTest, AGlobalPostProcessVolumeAddsNoRequestToAWarmFrame)
+{
+    const uint64_t withoutVolume = CountWarmFrameWithPostProcessVolumes(m_Device.get(), 0u);
+    const uint64_t withVolume = CountWarmFrameWithPostProcessVolumes(m_Device.get(), 1u);
+    RecordProperty("WarmFrameRequestsWithoutVolume", static_cast<int>(withoutVolume));
+    RecordProperty("WarmFrameRequestsWithVolume", static_cast<int>(withVolume));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(withVolume, withoutVolume);
+}
+
+namespace
+{
+// The draw records that the scatter wrote for the main view in the newest completed frame: the sum of its cursor
+// counts, which the indirect draws read. nullopt when the reading holds no slice of the view.
+std::optional<uint64> MainViewDrawRecords(const GPUDrawStreamBuilder& builder, ViewId view)
+{
+    std::optional<uint64> records;
+    for (const GPUDrawStreamBuilder::ShadowArcSliceStat& slice : builder.GetShadowArcStats())
+        if (slice.viewId == static_cast<uint32_t>(view) && slice.cascadeIndex == GPUDrawStreamBuilder::kCascadeIndexNone)
+            records = records.value_or(0u) + slice.passedCasters;
+    return records;
+}
+} // namespace
+
+// Each tree of a forest is a root and two renderer children, all in the view. Every renderer gets a GPU scene
+// row, a submission and, after the GPU culling and the scatter, one draw record: no stage drops a row.
+TEST_F(ExtractionFastPathTest, EveryRendererOfAForestReachesADrawRecord)
+{
+    constexpr uint32 kTrees = 1000u;
+    constexpr uint32 kRenderers = 2u * kTrees;
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), true));
+    h.rs.Views().SetViewCullingStrategy(h.viewId, std::make_shared<FrustumCullingStrategy>());
+    GPUDrawStreamBuilder* builder = h.rs.GetDrawStreamBuilder();
+    ASSERT_NE(builder, nullptr);
+    if (!builder->GetOrCreateScatterPipeline().IsValid())
+        GTEST_SKIP() << "draw_command_scatter.shaderpkg unavailable";
+
+    MeshRenderer renderer{};
+    renderer.meshGpuHandleId = static_cast<uint64>(h.meshHandle);
+    renderer.RenderLayers = GameEngine::Rendering::RenderLayerMask::Default();
+    renderer.materialAssetGuid.Set(h.materialGuid);
+    for (uint32 t = 0; t < kTrees; ++t)
+    {
+        ECS::Entity root = h.world->Create(MakeTransformAt(0.0f, 0.0f, 0.5f));
+        for (int child = 0; child < 2; ++child)
+        {
+            ECS::Entity part = h.world->Create(MakeTransformAt(0.0f, 0.0f, 0.0f));
+            part.Set(Parent{root.GetHandle()});
+            part.Set(renderer);
+        }
+    }
+    h.world->ProcessCommands();
+
+    RenderGraph::Test::FramePools pools(m_Device.get(), 2, 1u << 20);
+    for (uint64 frameIndex = 0; frameIndex < 2u; ++frameIndex)
+    {
+        RenderGraph::RGFrame frame(m_Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(frameIndex);
+        h.rs.BeginWorldDrawFrame();
+        h.StepFrame();
+        h.rs.BuildWorldBatchKeys();
+        if (h.rs.GetGPUScene()->IsDirty())
+            h.rs.GetGPUScene()->FlushGPUBuffers();
+        h.rs.ScheduleGpuSkinningAndRetarget(frame);
+        h.rs.ScheduleViewCullingDispatches(frame, kDt);
+        h.rs.ScheduleWorldBucketerDispatches(frame);
+        frame.Execute();
+        h.rs.Spine().OnFrameSubmittedRG(frame, frame.SubmissionToken());
+        m_Device->WaitForIdle();
+        builder->BeginArenaFrame(); // Reduces the frame that just completed.
+    }
+
+    EXPECT_EQ(h.Stats().SubmissionCount, kRenderers);
+    EXPECT_EQ(h.Stats().RefusedRowCount, 0u);
+    EXPECT_EQ(h.rs.GetGPUScene()->GetLiveInstanceCount(), kRenderers);
+    const std::optional<uint64> records = MainViewDrawRecords(*builder, h.viewId);
+    ASSERT_TRUE(records.has_value()) << "no reading of the main view: the count proves nothing";
+    EXPECT_EQ(*records, kRenderers) << "a visible renderer got no draw record";
+    EXPECT_EQ(builder->ReadScatterStats().tableMisses, 0u);
+    Logger::Log::Flush();
+    EXPECT_TRUE(lines.empty()) << lines.front();
 }

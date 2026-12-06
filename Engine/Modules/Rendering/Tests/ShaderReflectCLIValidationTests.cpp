@@ -1,20 +1,16 @@
 #include <gtest/gtest.h>
 #include <filesystem>
-#ifdef _WIN32
-#include <process.h>
-#include <windows.h>
-#endif
-#include <cstdio>
 #include <string>
+#include "Engine/Build/CancellableShellProcess.h"
 #include "Rendering/Common/Utils.h"
+#include "StagedTestPaths.h"
 #include "TestUtils.h"
+#include "Types/PathUtils.h"
 
 using namespace GameEngine::Rendering;
 
 TEST(ShaderReflectCLIValidation, FailsOnDescriptorConflict) {
-#if !defined(_WIN32)
-    GTEST_SKIP() << "CLI tool tests are Windows-only";
-#elif !RENDERING_ENABLE_SPIRV_REFLECTION
+#if !RENDERING_ENABLE_SPIRV_REFLECTION
     GTEST_SKIP() << "Reflection disabled";
 #else
     namespace fs = std::filesystem;
@@ -22,40 +18,23 @@ TEST(ShaderReflectCLIValidation, FailsOnDescriptorConflict) {
     // Locate the ShaderReflect CLI relative to THIS test binary, never the cwd:
     // tests stage to bin/<config>/Tests/, tools to the canonical
     // bin/<config>/Tools/ (see cmake/OutputLayout.cmake).
-    auto locateShaderReflect = []() -> fs::path {
-        char self[MAX_PATH]{};
-        ::GetModuleFileNameA(nullptr, self, MAX_PATH);
-        return fs::path(self).parent_path().parent_path() / "Tools" / "ShaderReflect.exe";
-    };
-    const fs::path exePath = locateShaderReflect();
-    ASSERT_TRUE(fs::exists(exePath)) << "ShaderReflect.exe not staged relative to test binary: " << exePath.string();
+    const fs::path exePath =
+        GameEngine::TestPaths::ExecutableDirectory().parent_path() / "Tools" / GE_SHADER_REFLECT_FILENAME;
+    ASSERT_TRUE(fs::exists(exePath)) << "ShaderReflect not staged relative to test binary: " << GameEngine::PathToUtf8(exePath);
 
     // Use conflict shaders (set0,binding0 UBO vs sampler)
-    std::string vs = fs::absolute(Utils::ResolveShaderPath("conflict_vs.vert.spv")).string();
-    std::string fs_ = fs::absolute(Utils::ResolveShaderPath("conflict_fs.frag.spv")).string();
-    ASSERT_TRUE(fs::exists(vs)) << vs;
-    ASSERT_TRUE(fs::exists(fs_)) << fs_;
+    const fs::path vs = fs::absolute(Utils::ResolveShaderPath("conflict_vs.vert.spv"));
+    const fs::path fs_ = fs::absolute(Utils::ResolveShaderPath("conflict_fs.frag.spv"));
+    ASSERT_TRUE(fs::exists(vs)) << GameEngine::PathToUtf8(vs);
+    ASSERT_TRUE(fs::exists(fs_)) << GameEngine::PathToUtf8(fs_);
 
-    // Run via _popen so the tool's diagnostic output is captured: a bare nonzero
-    // exit code is not proof the tool ran (a failed spawn is also nonzero, which
-    // this test once green-lit for months).
-    auto runCliCapture = [](const fs::path& exe, const std::string& args, std::string& output) -> int {
-        const std::string cmd = "\"\"" + exe.string() + "\" " + args + " 2>&1\"";
-        FILE* pipe = _popen(cmd.c_str(), "r");
-        if (!pipe)
-            return -1;
-        char buf[512];
-        while (fgets(buf, sizeof(buf), pipe))
-            output += buf;
-        return _pclose(pipe);
-    };
-
-    std::string output;
-    const int rc = runCliCapture(exePath,
-                                 "--vs \"" + vs + "\" --fs \"" + fs_ + "\" --out conflict.shaderdesc",
-                                 output);
-    EXPECT_NE(rc, 0) << "CLI should fail validation on conflicts; output:\n" << output;
-    EXPECT_NE(output.find("DescriptorConflict"), std::string::npos)
-        << "expected the tool's conflict diagnostic (proves it actually ran); got:\n" << output;
+    // A nonzero exit code alone does not prove that the tool ran: a failed start
+    // is also nonzero. The tool's diagnostic in the captured output is the proof.
+    const GameEngine::ShellProcessResult run = GameEngine::RunProcessCaptured(
+        GameEngine::PathToUtf8(exePath),
+        {"--vs", GameEngine::PathToUtf8(vs), "--fs", GameEngine::PathToUtf8(fs_), "--out", "conflict.shaderdesc"});
+    EXPECT_NE(run.exitCode, 0) << "CLI should fail validation on conflicts; output:\n" << run.output;
+    EXPECT_NE(run.output.find("DescriptorConflict"), std::string::npos)
+        << "expected the tool's conflict diagnostic (proves it actually ran); got:\n" << run.output;
 #endif
 }

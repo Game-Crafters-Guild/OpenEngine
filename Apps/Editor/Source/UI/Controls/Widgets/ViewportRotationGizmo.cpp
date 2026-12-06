@@ -548,9 +548,8 @@ void ViewportRotationGizmo::ToggleGameProjection()
     // ortho. Only the viewing angle is restored when returning to perspective.
     const Vec3 oldForward = Normalize(Forward(current.YawDeg, current.PitchDeg));
     const Vec3 newForward = Normalize(Forward(target.YawDeg, target.PitchDeg));
-    target.Pos[0] += (oldForward.X - newForward.X) * current.Distance;
-    target.Pos[1] += (oldForward.Y - newForward.Y) * current.Distance;
-    target.Pos[2] += (oldForward.Z - newForward.Z) * current.Distance;
+    target.Position = target.Position + Mathematics::Vector3(oldForward.X - newForward.X, oldForward.Y - newForward.Y,
+                                                             oldForward.Z - newForward.Z) * current.Distance;
     m_Controller->StartCameraTween(target, 0.35f);
 }
 
@@ -566,9 +565,8 @@ void ViewportRotationGizmo::SnapToAxis(int axis)
     // Compute the orbit pivot: point the camera is currently looking at.
     const Vec3 curFwd = Normalize(Forward(current.YawDeg, current.PitchDeg));
     const float dist = (current.Distance > 0.01f) ? current.Distance : 6.0f;
-    const float pivotX = current.Pos[0] + curFwd.X * dist;
-    const float pivotY = current.Pos[1] + curFwd.Y * dist;
-    const float pivotZ = current.Pos[2] + curFwd.Z * dist;
+    const Mathematics::WorldPosition pivot =
+        current.Position + Mathematics::Vector3(curFwd.X, curFwd.Y, curFwd.Z) * dist;
 
     // New orientation.
     SceneViewCameraPose target = current;
@@ -578,9 +576,7 @@ void ViewportRotationGizmo::SnapToAxis(int axis)
 
     // Place the camera so that it still looks at the same pivot at the same distance.
     const Vec3 newFwd = Normalize(Forward(target.YawDeg, target.PitchDeg));
-    target.Pos[0] = pivotX - newFwd.X * dist;
-    target.Pos[1] = pivotY - newFwd.Y * dist;
-    target.Pos[2] = pivotZ - newFwd.Z * dist;
+    target.Position = pivot + Mathematics::Vector3(newFwd.X, newFwd.Y, newFwd.Z) * -dist;
 
     m_Controller->StartCameraTween(target, 0.35f);
 }

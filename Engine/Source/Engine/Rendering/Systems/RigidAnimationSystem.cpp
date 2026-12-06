@@ -56,7 +56,9 @@ void RigidAnimationSystem::Update(ECS::World& world, [[maybe_unused]] float32 de
             }
         }
 
-        SampleAnimationPose(*skeleton, clip.get(), animator.Time, &m_NodeWorldMatrices, nullptr, m_Workspace);
+        SampleAnimationPose(*skeleton, clip.get(),
+                            m_ChannelBones.GetOrBind(skeletonRef.skeletonId, animator.ClipIndex, *skeleton, *clip).Bones,
+                            animator.Time, &m_NodeWorldMatrices, nullptr, m_Workspace);
         const size_t matrixOffset = static_cast<size_t>(nodeRef.nodeIndex) * 16u;
         if (matrixOffset + 16u > m_NodeWorldMatrices.size())
             return;

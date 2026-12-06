@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <optional>
 #include <utility>
 
 namespace GameEngine
@@ -217,16 +218,16 @@ std::string CutUtf8(std::string text, size_t maxBytes)
     return text;
 }
 
-// An argument as an undo step's name shows it: an entity id as the entity's name in the
+// An argument as an undo step's name shows it: an entity's text as the entity's name in the
 // edit world when it has one (EntityDisplayName), a string bare, anything else as JSON.
 std::string ArgumentInName(std::string_view key, const nlohmann::json& value)
 {
     const ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld();
-    if (key == "entityId" && value.is_number_unsigned() && world)
+    if (key == "entityId" && value.is_string() && world)
     {
-        const ECS::EntityHandle entity(value.get<uint32_t>());
-        if (world->IsValid(entity))
-            return Editor::EntityDisplayName(*world, entity);
+        const std::optional<ECS::EntityHandle> entity = ECS::EntityHandle::Parse(value.get_ref<const std::string&>());
+        if (entity && world->IsValid(*entity))
+            return Editor::EntityDisplayName(*world, *entity);
     }
     return value.is_string() ? value.get<std::string>() : value.dump();
 }
@@ -497,8 +498,7 @@ void AssistantGate::ReadUndoHistory(const Editor::UndoRedoService* undo)
             history.Undo.push_back(undo->GetUndoEntryIdAt(index));
         for (size_t index = 0; index < redoCount; ++index)
             history.Redo.push_back(undo->GetRedoEntryIdAt(index));
-        if (const char* top = undo->PeekUndoName())
-            history.TopName = top;
+        history.TopName = undo->GetNextUndoStep().Title;
     }
     if (history == m_UndoHistory)
         return;

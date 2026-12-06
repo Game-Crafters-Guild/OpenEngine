@@ -34,6 +34,23 @@ bool AabbOutsideFrustum(vec3 boxMin, vec3 boxMax, vec4 planes[6])
     }
     return false;
 }
+
+// The six planes of Rendering::ExtractFrustumPlanes, in its order, from a column-major view-projection.
+// They are not normalized, unlike the unit planes that the tests above take: a sign test reads them
+// as they are, and SphereOutsideFrustum needs unit planes.
+void FrustumPlanesFromViewProjection(mat4 viewProjection, out vec4 planes[6])
+{
+    vec4 column0 = viewProjection[0];
+    vec4 column1 = viewProjection[1];
+    vec4 column2 = viewProjection[2];
+    vec4 column3 = viewProjection[3];
+    planes[0] = vec4(column0.w + column0.x, column1.w + column1.x, column2.w + column2.x, column3.w + column3.x);
+    planes[1] = vec4(column0.w - column0.x, column1.w - column1.x, column2.w - column2.x, column3.w - column3.x);
+    planes[2] = vec4(column0.w + column0.y, column1.w + column1.y, column2.w + column2.y, column3.w + column3.y);
+    planes[3] = vec4(column0.w - column0.y, column1.w - column1.y, column2.w - column2.y, column3.w - column3.y);
+    planes[4] = vec4(column0.w - column0.z, column1.w - column1.z, column2.w - column2.z, column3.w - column3.z);
+    planes[5] = vec4(column0.z, column1.z, column2.z, column3.z);
+}
 // GE_SHARED_FRUSTUM_TESTS_END
 
 #endif

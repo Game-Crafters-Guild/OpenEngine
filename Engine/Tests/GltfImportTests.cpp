@@ -23,14 +23,18 @@
 #include "GltfAccessorUnpack.h"
 #include "GltfAllocationBudget.h"
 #include "GltfTestFiles.h"
+#include "Mathematics/Vector3.h"
+#include "MeshWindingSummary.h"
 #include "ModelAssetFbxTestAccess.h"
 #include "ModelAssetLoadGltf.h"
 #include "StagedTestPaths.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
 #include <cgltf.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1258,7 +1262,7 @@ TEST(GltfImport, ExternalBuffersShareOneFileWithIndependentDeclaredLengths)
   "bufferViews": [{"buffer": 0, "byteLength": 12}, {"buffer": 1, "byteOffset": 12, "byteLength": 12}],
   "accessors": [{"bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3"},
                 {"bufferView": 1, "componentType": 5126, "count": 1, "type": "VEC3"}]})");
-    const auto document = OpenGltfDocument(json, root / "shared.gltf");
+    const auto document = OpenGltfDocument(json, root / "shared.gltf", nullptr);
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
 
@@ -1289,7 +1293,7 @@ TEST(GltfImport, SmallExternalBuffersKeepOnlyOneDeclaredPrefixOfALargeFile)
   {"byteLength": 4, "uri": "shared.bin"}, {"byteLength": 16, "uri": "./shared.bin"},
   {"byteLength": 64, "uri": "sub/../shared.bin"}, {"byteLength": 32, "uri": "%73hared.bin"},
   {"byteLength": 8, "uri": "shared.bin"}, {"byteLength": 12, "uri": "./shared.bin"}]})");
-    auto loaded = OpenGltfDocument(json, root / "prefix.gltf");
+    auto loaded = OpenGltfDocument(json, root / "prefix.gltf", nullptr);
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);
 
@@ -1314,7 +1318,7 @@ TEST(GltfImport, SmallExternalBuffersKeepOnlyOneDeclaredPrefixOfALargeFile)
     
 }
 
-// Inside a decode, the bytes the IO reader read for a glTF's external buffer and image are the only
+// Inside a decode, the bytes the load's steps read for a glTF's external buffer and image are the only
 // copy: every document opened on the file (the model's, then a clip's) views the buffer's bytes,
 // and the model takes the image's. A second image that names the same file copies the first's.
 TEST(GltfImport, DecodeViewsTheExternalBufferAndTakesTheImageItWasHanded)
@@ -1338,30 +1342,27 @@ TEST(GltfImport, DecodeViewsTheExternalBufferAndTakesTheImageItWasHanded)
   "nodes": [{"mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0})");
     const auto model = root / "triangle.gltf";
 
-    // The files as the AssetIOService's reader reads them for the decode.
+    // The files as a load's steps name and read them for the decode (ModelAsset::NextLoadStep): the buffer by
+    // its lexically normal path, the image by its path beside the model.
     AssetDecodeInputFiles files;
-    String bufferFile;
-    String imageFile;
-    for (const AssetDecodeInput& input : ModelAsset::ResolveDecodeInputs(json, model)) {
+    const String bufferFile = (root / "triangle.bin").lexically_normal().generic_string();
+    const String imageFile = ExternalGltfImageFile(model, "albedo.png").generic_string();
+    for (const AssetDecodeInput& input : {AssetDecodeInput{PathFromUtf8(bufferFile), 36},
+                                          AssetDecodeInput{PathFromUtf8(imageFile), std::nullopt}}) {
         ByteBuffer bytes;
-        ASSERT_TRUE(ReadAssetDecodeInputFromDisk(input, bytes)) << input.Path;
-        if (input.PrefixBytes)
-            bufferFile = input.Path.generic_string();
-        else
-            imageFile = input.Path.generic_string();
+        ASSERT_TRUE(TakeAssetDecodeInputFile(input, bytes)) << input.Path;
         files.Files.emplace(input.Path.generic_string(), std::move(bytes));
     }
-    ASSERT_EQ(files.Files.size(), 2u);
     const uint8* bufferBytes = files.Files.at(bufferFile)->Data();
     const uint8* imageBytes = files.Files.at(imageFile)->Data();
 
     {
         const ScopedAssetDecodeInputFiles published(&files);
-        const GltfDocument document = OpenGltfDocument(json, model);
+        const GltfDocument document = OpenGltfDocument(json, model, nullptr);
         ASSERT_TRUE(document);
         EXPECT_EQ(document->buffers[0].data, bufferBytes) << "the document copied the buffer it was handed";
         EXPECT_TRUE(document.get_deleter().ExternalBuffers->empty());
-        const GltfDocument reopened = OpenGltfDocument(json, model);
+        const GltfDocument reopened = OpenGltfDocument(json, model, nullptr);
         ASSERT_TRUE(reopened);
         EXPECT_EQ(reopened->buffers[0].data, bufferBytes) << "a document opened again did not view the same bytes";
 
@@ -1502,6 +1503,16 @@ TEST(GltfImport, RequiredMeshQuantizationLoads)
     EXPECT_FLOAT_EQ(mesh.Vertices[2].Position[2], 1.0f);
 }
 
+// A load that succeeds leaves no reason from the asset's load before it.
+TEST(GltfImport, ALoadThatSucceedsClearsTheReasonOfTheLoadBefore)
+{
+    ModelAsset asset(GUID::Generate(), "reloaded.gltf");
+    ASSERT_FALSE(asset.LoadFromData(Bytes(kRequiresUnimplementedExtensions)));
+    ASSERT_FALSE(asset.GetLoadFailure().empty());
+    ASSERT_TRUE(asset.LoadFromData(Bytes(kRequiresMeshQuantization)));
+    EXPECT_EQ(asset.GetLoadFailure(), "");
+}
+
 TEST(GltfImport, OptionalExtensionsTheEngineIgnoresAreListedOnce)
 {
     ModelAsset asset(GUID::Generate(), "optional_extensions.gltf");
@@ -1531,6 +1542,44 @@ TEST(GltfImport, SkeletonCountsTheJointClosureNotEveryNode)
     // Armature, Hip, Spine, Head: the joints and their one ancestor that is not a joint, a level each.
     EXPECT_EQ(skeleton->JointClosure, (std::vector<uint32>{1, 2, 3, 4}));
     EXPECT_EQ(skeleton->JointClosureLevelOffsets, (std::vector<uint32>{0, 1, 2, 3, 4}));
+}
+
+// The loaders write a model's skeleton in place on a reload, and an adopted reload copies the staged skeleton into the
+// live id: each sets a new write stamp of the live skeleton.
+TEST(GltfImport, AReloadAndAnAdoptedReloadSetANewSkeletonWriteStamp)
+{
+    auto& store = Engine::Renderer::SkeletonStore::Instance();
+    ModelAsset live(GUID::Generate(), "stamp_skin.gltf");
+    ASSERT_TRUE(live.LoadFromData(Bytes(kSkinWithDecorationNodes)));
+    const uint32 skeletonId = live.GetSkeletonId();
+    ASSERT_NE(skeletonId, 0u);
+    const uint64 loaded = store.GetSkeletonWriteStamp(skeletonId);
+
+    live.Unload();
+    ASSERT_TRUE(live.LoadFromData(Bytes(kSkinWithDecorationNodes)));
+    ASSERT_EQ(live.GetSkeletonId(), skeletonId) << "a reload in place keeps the skeleton id";
+    const uint64 reloaded = store.GetSkeletonWriteStamp(skeletonId);
+    EXPECT_NE(reloaded, loaded);
+
+    auto staged = std::make_shared<ModelAsset>(GUID::Generate(), std::filesystem::path("stamp_skin.gltf"));
+    ASSERT_TRUE(staged->LoadFromData(Bytes(kSkinWithDecorationNodes)));
+    ASSERT_TRUE(live.AdoptReload(*staged));
+    ASSERT_EQ(live.GetSkeletonId(), skeletonId) << "the adoption copies into the live id";
+    EXPECT_NE(store.GetSkeletonWriteStamp(skeletonId), reloaded);
+}
+
+TEST(GltfImport, AReloadThroughTheTestAccessSetsANewSkeletonWriteStamp)
+{
+    auto& store = Engine::Renderer::SkeletonStore::Instance();
+    ModelAsset asset(GUID::Generate(), "stamp_skin_access.gltf");
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(kSkinWithDecorationNodes), FbxLoaderOptions{}));
+    const uint32 skeletonId = asset.GetSkeletonId();
+    ASSERT_NE(skeletonId, 0u);
+    const uint64 loaded = store.GetSkeletonWriteStamp(skeletonId);
+
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(kSkinWithDecorationNodes), FbxLoaderOptions{}));
+    ASSERT_EQ(asset.GetSkeletonId(), skeletonId) << "a reload in place keeps the skeleton id";
+    EXPECT_NE(store.GetSkeletonWriteStamp(skeletonId), loaded);
 }
 
 TEST(GltfImport, MorphTargetsImportInFileOrderWithEmptyTargetsKept)
@@ -3275,6 +3324,258 @@ TEST(GltfImport, AnimationWithNoKeyIsRefusedWithItsCause)
     EXPECT_EQ(Engine::Renderer::ClipStore::Instance().GetIndexIfPresent(
                   ModelAsset::DeriveEmbeddedClipGuid(asset.GetGUID(), 0)),
               0u);
+}
+
+namespace
+{
+
+struct CubeBufferData
+{
+    std::string PositionsBin;
+    std::string NormalsBin;
+    std::string IndicesBin;
+    size_t VertexCount = 0;
+};
+
+CubeBufferData PackUnitCubeBuffers(bool indexed)
+{
+    const std::array<TestUtils::UnitCubeFace, 6> faces = TestUtils::RightHandedUnitCubeFaces();
+    CubeBufferData data{};
+    if (indexed)
+    {
+        for (size_t faceIndex = 0; faceIndex < faces.size(); ++faceIndex)
+        {
+            const TestUtils::UnitCubeFace& face = faces[faceIndex];
+            const uint16_t baseVertex = static_cast<uint16_t>(faceIndex * 4u);
+            for (const Mathematics::Vector3& corner : face.Corners)
+            {
+                TestFiles::AppendVector3Bytes(data.PositionsBin, corner);
+                TestFiles::AppendVector3Bytes(data.NormalsBin, face.Normal);
+            }
+            constexpr std::array<uint16_t, 6> kQuadTriangles = {0u, 1u, 2u, 0u, 2u, 3u};
+            for (const uint16_t cornerOffset : kQuadTriangles)
+                TestFiles::AppendUint16Bytes(data.IndicesBin, static_cast<uint16_t>(baseVertex + cornerOffset));
+        }
+        data.VertexCount = faces.size() * 4u;
+    }
+    else
+    {
+        constexpr std::array<size_t, 6> kQuadTriangles = {0u, 1u, 2u, 0u, 2u, 3u};
+        for (const TestUtils::UnitCubeFace& face : faces)
+        {
+            for (const size_t cornerIndex : kQuadTriangles)
+            {
+                TestFiles::AppendVector3Bytes(data.PositionsBin, face.Corners[cornerIndex]);
+                TestFiles::AppendVector3Bytes(data.NormalsBin, face.Normal);
+            }
+        }
+        data.VertexCount = faces.size() * 6u;
+    }
+    return data;
+}
+
+// A closed unit cube GLB with explicit outward normals, either indexed (24 vertices, 36 indices)
+// or non-indexed (36 vertices, no index accessor).
+std::string ClosedCubeGlb(bool indexed)
+{
+    const CubeBufferData data = PackUnitCubeBuffers(indexed);
+    const size_t positionsBytes = data.PositionsBin.size();
+    const size_t normalsBytes = data.NormalsBin.size();
+    const size_t indicesBytes = data.IndicesBin.size();
+    std::string bin = data.PositionsBin + data.NormalsBin + data.IndicesBin;
+
+    std::string json =
+        std::string(R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],)"
+                    R"("nodes":[{"name":"Cube","mesh":0}],"materials":[{"name":"Mat"}],)"
+                    R"("meshes":[{"name":"Cube","primitives":[{"attributes":{"POSITION":0,"NORMAL":1})");
+    if (indexed)
+        json += R"(,"indices":2)";
+    json += R"(,"material":0}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":)" +
+            std::to_string(data.VertexCount) +
+            R"(,"type":"VEC3","min":[-1,-1,-1],"max":[1,1,1]},{"bufferView":1,"componentType":5126,"count":)" +
+            std::to_string(data.VertexCount) + R"(,"type":"VEC3"})";
+    if (indexed)
+        json += R"(,{"bufferView":2,"componentType":5123,"count":36,"type":"SCALAR"})";
+    json += R"(],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":)" + std::to_string(positionsBytes) +
+            R"(},{"buffer":0,"byteOffset":)" + std::to_string(positionsBytes) + R"(,"byteLength":)" +
+            std::to_string(normalsBytes) + "}";
+    if (indexed)
+    {
+        json += R"(,{"buffer":0,"byteOffset":)" + std::to_string(positionsBytes + normalsBytes) +
+                R"(,"byteLength":)" + std::to_string(indicesBytes) + "}";
+    }
+    json += R"(],"buffers":[{"byteLength":)" + std::to_string(bin.size()) + "}]}";
+    return TestFiles::BinaryGltf(std::move(json), std::move(bin));
+}
+
+// Thirty-two closed cube meshes sharing material 0 (meeting MergeStaticPrimitivesByMaterial's
+// threshold) where odd-indexed nodes carry negative scale [-1, 1, 1].
+std::string StaticMergeMirroredNodesGlb()
+{
+    constexpr size_t kMeshCount = 32u;
+    const CubeBufferData data = PackUnitCubeBuffers(true);
+    const size_t positionsBytes = data.PositionsBin.size();
+    const size_t normalsBytes = data.NormalsBin.size();
+    const size_t indicesBytes = data.IndicesBin.size();
+    std::string bin = data.PositionsBin + data.NormalsBin + data.IndicesBin;
+
+    std::string sceneNodes;
+    std::string nodesJson;
+    std::string meshesJson;
+    for (size_t index = 0; index < kMeshCount; ++index)
+    {
+        if (index > 0u)
+        {
+            sceneNodes += ',';
+            nodesJson += ',';
+            meshesJson += ',';
+        }
+        sceneNodes += std::to_string(index);
+        const std::string translationX = std::to_string(index * 4u);
+        if ((index % 2u) == 1u)
+        {
+            nodesJson += R"({"name":"Mirrored_)" + std::to_string(index) + R"(","mesh":)" + std::to_string(index) +
+                         R"(,"translation":[)" + translationX + R"(,0,0],"scale":[-1,1,1]})";
+        }
+        else
+        {
+            nodesJson += R"({"name":"Unit_)" + std::to_string(index) + R"(","mesh":)" + std::to_string(index) +
+                         R"(,"translation":[)" + translationX + R"(,0,0]})";
+        }
+        meshesJson += R"({"name":"Cube_)" + std::to_string(index) +
+                      R"(","primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"indices":2,"material":0}]})";
+    }
+
+    const std::string json =
+        std::string(R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[)") + sceneNodes + R"(]}],"nodes":[)" +
+        nodesJson + R"(],"materials":[{"name":"Shared"}],"meshes":[)" + meshesJson +
+        R"(],"accessors":[{"bufferView":0,"componentType":5126,"count":24,"type":"VEC3","min":[-1,-1,-1],"max":[1,1,1]},)"
+        R"({"bufferView":1,"componentType":5126,"count":24,"type":"VEC3"},)"
+        R"({"bufferView":2,"componentType":5123,"count":36,"type":"SCALAR"}],)"
+        R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":)" +
+        std::to_string(positionsBytes) + R"(},{"buffer":0,"byteOffset":)" + std::to_string(positionsBytes) +
+        R"(,"byteLength":)" + std::to_string(normalsBytes) + R"(},{"buffer":0,"byteOffset":)" +
+        std::to_string(positionsBytes + normalsBytes) + R"(,"byteLength":)" + std::to_string(indicesBytes) +
+        R"(}],"buffers":[{"byteLength":)" + std::to_string(bin.size()) + "}]}";
+    return TestFiles::BinaryGltf(json, std::move(bin));
+}
+
+} // namespace
+
+// Every imported triangle's index-order normal cross(p1 - p0, p2 - p0) agrees with its three
+// corner vertex normals for both indexed and non-indexed primitives across mirroring options.
+TEST(GltfImport, ImportedTriangleWindingMatchesVertexNormalsAcrossAxisOptions)
+{
+    constexpr float kFlatCubeMinCosine = 0.999f;
+    struct AxisCase
+    {
+        const char* Label;
+        bool MirrorX;
+        bool MirrorY;
+        bool MirrorZ;
+        bool BakeRotation;
+    };
+    constexpr std::array<AxisCase, 5> kAxisCases = {{
+        {"default MirrorX (reverseWinding true)", true, false, false, false},
+        {"no mirror (reverseWinding false)", false, false, false, false},
+        {"double mirror XY (reverseWinding false)", true, true, false, false},
+        {"triple mirror XYZ (reverseWinding true)", true, true, true, false},
+        {"default MirrorX with bake rotation", true, false, false, true},
+    }};
+
+    for (const bool indexed : {true, false})
+    {
+        const std::string glb = ClosedCubeGlb(indexed);
+        const Vector<uint8> glbBytes = Bytes(glb);
+        float mirroredVertex0X = 0.0f;
+        float unmirroredVertex0X = 0.0f;
+
+        for (const AxisCase& axisCase : kAxisCases)
+        {
+            FbxLoaderOptions options{};
+            options.Axis.MirrorAxis[0] = axisCase.MirrorX;
+            options.Axis.MirrorAxis[1] = axisCase.MirrorY;
+            options.Axis.MirrorAxis[2] = axisCase.MirrorZ;
+            if (axisCase.BakeRotation)
+            {
+                options.Axis.BakeRotationDeg[0] = 90.0f;
+                options.Axis.BakeRotationAxisEnabled[0] = true;
+                options.Axis.BakeRotationDeg[1] = 45.0f;
+                options.Axis.BakeRotationAxisEnabled[1] = true;
+            }
+
+            ModelAsset asset(GUID::Generate(), indexed ? "cube_indexed.glb" : "cube_non_indexed.glb");
+            ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, glbBytes, options)) << axisCase.Label;
+            ASSERT_EQ(asset.GetMeshCount(), 1u) << axisCase.Label;
+            const Mesh& mesh = asset.GetMesh(0);
+            ASSERT_EQ(mesh.Indices.size(), 36u) << axisCase.Label;
+
+            const std::string traceLabel =
+                std::string(indexed ? "indexed: " : "non-indexed: ") + axisCase.Label;
+            const TestUtils::MeshWindingSummary summary =
+                TestUtils::ExpectTrianglesFaceVertexNormals(mesh, traceLabel);
+            TestUtils::ExpectTrianglesFaceOutwardFromOrigin(mesh, traceLabel);
+            EXPECT_EQ(summary.TriangleCount, 12u) << traceLabel;
+            EXPECT_EQ(summary.DegenerateTriangles, 0u) << traceLabel;
+            EXPECT_GT(summary.MinimumCornerCosine, kFlatCubeMinCosine) << traceLabel;
+
+            if (axisCase.MirrorX && !axisCase.MirrorY && !axisCase.MirrorZ && !axisCase.BakeRotation)
+                mirroredVertex0X = mesh.Vertices[0].Position[0];
+            if (!axisCase.MirrorX && !axisCase.MirrorY && !axisCase.MirrorZ && !axisCase.BakeRotation)
+                unmirroredVertex0X = mesh.Vertices[0].Position[0];
+        }
+
+        EXPECT_NEAR(mirroredVertex0X, -unmirroredVertex0X, 1.0e-5f);
+        EXPECT_GT(std::fabs(unmirroredVertex0X), 0.5f);
+    }
+}
+
+// Merging static primitives that include a negatively scaled node keeps triangle winding aligned
+// with transformed vertex normals.
+TEST(GltfImport, StaticMergeWithMirroredNodeKeepsTriangleWindingAlignedWithNormals)
+{
+    constexpr float kFlatCubeMinCosine = 0.999f;
+    constexpr size_t kExpectedMergedTriangles = 32u * 12u;
+    const Vector<uint8> glbBytes = Bytes(StaticMergeMirroredNodesGlb());
+
+    for (const bool mirrorX : {true, false})
+    {
+        FbxLoaderOptions options{};
+        options.Axis.MirrorAxis[0] = mirrorX;
+        ModelAsset asset(GUID::Generate(), "merged_mirrored.glb");
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, glbBytes, options));
+        ASSERT_EQ(asset.GetMeshCount(), 1u);
+        const Mesh& mesh = asset.GetMesh(0);
+        ASSERT_EQ(mesh.Indices.size(), kExpectedMergedTriangles * 3u);
+        const TestUtils::MeshWindingSummary summary = TestUtils::ExpectTrianglesFaceVertexNormals(
+            mesh, mirrorX ? "merged mirrored nodes (MirrorX on)" : "merged mirrored nodes (MirrorX off)");
+        EXPECT_EQ(summary.TriangleCount, kExpectedMergedTriangles);
+        EXPECT_EQ(summary.DegenerateTriangles, 0u);
+        EXPECT_GT(summary.MinimumCornerCosine, kFlatCubeMinCosine);
+    }
+}
+
+// The committed Khronos Lantern primitive carries authored normals; every imported triangle must
+// face its vertex normals with both mirroring on and mirroring off.
+TEST(GltfImport, LanternFixtureTriangleWindingMatchesAuthoredNormals)
+{
+    const std::filesystem::path fixture =
+        GameEngine::TestPaths::StagedRoot() / "Engine/Tests/Fixtures/lantern_body_tangents.gltf";
+    std::ifstream input(fixture, std::ios::binary);
+    ASSERT_TRUE(input.is_open()) << fixture;
+    const std::string json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    const Vector<uint8> gltfBytes = Bytes(json);
+
+    for (const bool mirrorX : {true, false})
+    {
+        FbxLoaderOptions options{};
+        options.Axis.MirrorAxis[0] = mirrorX;
+        ModelAsset asset(GUID::Generate(), fixture);
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, gltfBytes, options));
+        ASSERT_EQ(asset.GetMeshCount(), 1u);
+        TestUtils::ExpectTrianglesFaceVertexNormals(
+            asset.GetMesh(0), mirrorX ? "lantern fixture (MirrorX on)" : "lantern fixture (MirrorX off)");
+    }
 }
 
 } // namespace GameEngine

@@ -1,0 +1,50 @@
+[prefab version=1]
+
+[entity id="root"]
+Name.value = "Timeline Player"
+Transform.position = (0, 0, 0)
+Animator.active = true
+Animator.autoPlayOnEnterPlayMode = true
+Animator.source = "Timeline"
+Animator.timelineGuid = [path="Timelines/TenTracks.timeline"]
+Animator.loop = true
+
+[entity id="part0" parent="root"]
+Name.value = "Part0"
+Transform.position = (0, 0, 0)
+
+[entity id="part1" parent="root"]
+Name.value = "Part1"
+Transform.position = (0, 0, 0)
+
+[entity id="part2" parent="root"]
+Name.value = "Part2"
+Transform.position = (0, 0, 0)
+
+[entity id="part3" parent="root"]
+Name.value = "Part3"
+Transform.position = (0, 0, 0)
+
+[entity id="part4" parent="root"]
+Name.value = "Part4"
+Transform.position = (0, 0, 0)
+
+[entity id="part5" parent="root"]
+Name.value = "Part5"
+Transform.position = (0, 0, 0)
+
+[entity id="part6" parent="root"]
+Name.value = "Part6"
+Transform.position = (0, 0, 0)
+
+[entity id="part7" parent="root"]
+Name.value = "Part7"
+Transform.position = (0, 0, 0)
+
+[entity id="part8" parent="root"]
+Name.value = "Part8"
+Transform.position = (0, 0, 0)
+
+[entity id="part9" parent="root"]
+Name.value = "Part9"
+Transform.position = (0, 0, 0)

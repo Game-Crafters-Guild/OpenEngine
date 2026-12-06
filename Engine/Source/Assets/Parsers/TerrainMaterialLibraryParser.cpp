@@ -13,22 +13,19 @@ namespace GameEngine {
 
 namespace {
 
-// Emit a single GUID-or-path reference edge; drops empty refs.
+// Emit one GUID reference edge. The load reads a texture field as a GUID only, so a value that is not a GUID
+// loads nothing and is no edge.
 void EmitTerrainMaterialRefEdge(DepEdgeSink& sink, const GUID& referrer,
                                 std::string fieldLocator, const std::string& rawValue)
 {
-    if (rawValue.empty())
+    if (!ParserExtraction::LooksLikeGuid(rawValue))
         return;
 
     DepEdge edge;
     edge.Referrer = referrer;
     edge.Kind = DepEdgeKind::Other;
     edge.FieldLocator = std::move(fieldLocator);
-
-    if (ParserExtraction::LooksLikeGuid(rawValue))
-        edge.Target = GUID(rawValue.c_str());
-    else
-        edge.TargetPath = ParserExtraction::NormalizeAuthoredPath(rawValue);
+    edge.Target = GUID(rawValue.c_str());
 
     if (!IsValidDepEdge(edge))
         return;

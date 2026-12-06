@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace MTL
 {
@@ -44,6 +45,7 @@ private:
 
         void* Mapping = nullptr;
         size_t Size = 0;
+        std::vector<uint8_t> Held; // The bytes of a file read from the content archive, which has no mapping.
         FlatMap<uint64_t, MetalLibraryArchiveEntry> Entries;
     };
 

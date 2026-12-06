@@ -6,14 +6,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-namespace JobSystem
+namespace GameEngine::FileSystem
 {
-class WorkStealingThreadPool;
+class FileReadQueue;
 }
 
 namespace GameEngine
@@ -104,15 +105,21 @@ class FontFamilyIndex
 
 // Returns font bytes for a requested family name: first a registered Font asset, matched by the
 // aliases and traits derived from its asset name, then an installed system font.
-// With a JobSystem it reads the file bytes off-thread; otherwise it reads on the caller's thread.
+// With a file read queue it reads the whole font file there, so the read never holds a compute
+// worker; without one it reads on the caller's thread.
 class FontResolver
 {
   public:
-    explicit FontResolver(AssetRegistry& registry, JobSystem::WorkStealingThreadPool* jobSystem = nullptr);
+    explicit FontResolver(AssetRegistry& registry, GameEngine::FileSystem::FileReadQueue* fileReads = nullptr);
+    ~FontResolver();
+    FontResolver(const FontResolver&) = delete;
+    FontResolver& operator=(const FontResolver&) = delete;
 
     void RebuildIndex();
 
-    // Resolve `family` to font bytes. The callback may be invoked from a worker thread.
+    // Resolve `family` to font bytes. The callback runs on a compute worker after a queued read (after the job
+    // system's shutdown, on the thread that ends the read), or on the calling thread without a queue or when cached.
+    // The destructor gives each waiting callback no bytes; one that a read already took can run after it returns.
     void ResolveAsync(const std::string& family,
                       int weight,
                       FontStyle style,
@@ -129,8 +136,9 @@ class FontResolver
     void SetAllowSystemFonts(bool allow) { m_AllowSystemFonts = allow; }
 
   private:
+    struct ReadLink;
+
     FontFamilyIndex m_Index;
-    JobSystem::WorkStealingThreadPool* m_JobSystem = nullptr;
     bool m_AllowSystemFonts = true;
 
     // Shared state for dedupe and negative caching across multiple UIManagers/windows.
@@ -139,6 +147,11 @@ class FontResolver
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_NegativeUntil;
     std::chrono::milliseconds m_NegativeTtl{std::chrono::milliseconds(2000)};
     std::once_flag m_BuildOnce;
+
+    // The engine's file read queue; null reads on the caller's thread.
+    GameEngine::FileSystem::FileReadQueue* m_FileReads = nullptr;
+    // Shared with each queued read. The destructor cuts it, so a read that ends later leaves this resolver alone.
+    std::shared_ptr<ReadLink> m_ReadLink;
 };
 
 } // namespace GameEngine::Engine::UI

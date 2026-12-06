@@ -53,10 +53,10 @@ constexpr double kInteriorNearDepth = 0.99;
 // The transition trace prints at most this many parent-to-children splits per frame pair.
 constexpr uint32_t kMaxTracedTransitions = 16u;
 // Relief edits displace by this fraction of the radius, so the relief scales with the planet;
-// Params() gives it this fBM frequency and octave count (PlanetParams.z/.w).
+// the planet has this fBM frequency and octave count (PlanetParams.z/.w).
 constexpr float kReliefAmplitudeFraction = 0.002f;
 constexpr float kReliefFrequency = 5.0f;
-constexpr float kReliefOctaves = 8.0f;
+constexpr uint32_t kReliefOctaves = 8u;
 using CornerKey = std::array<int64_t, 3>;
 using Point = std::array<double, 3>;
 struct ScaleCase { float Radius; const char* Name; };
@@ -157,7 +157,8 @@ Audit Inspect(const Snapshot& s, float radius, float amplitude)
             auto [it, inserted] = stored.emplace(keys[corner], payload);
             if (!inserted) { ++a.Shared; if (it->second != payload) ++a.SharedFailures; }
             if (sec[corner][1] >> 16u) ++a.Representation;
-            CornerWorld(v, corner, world[corner].data());
+            const GameEngine::Mathematics::WorldPosition position = CornerWorldPosition(v, corner);
+            world[corner] = {position.X, position.Y, position.Z};
             for (uint32_t axis = 0; axis < 3; ++axis)
             {
                 cube[corner][axis] = double(keys[corner][axis]);
@@ -236,8 +237,8 @@ std::vector<uint32_t> RequiredVisible(const Snapshot& s, const CBTFrameParams& p
             double facing = 0;
             for (uint32_t axis = 0; axis < 3; ++axis) facing += key[axis]/norm*p.CameraPos[axis];
             if (facing <= double(p.PlanetParams[0])+kFacingMarginM) { inside = false; break; }
-            std::array<double,4> relative{0,0,0,1}, clip{};
-            CornerWorld(v, corner, relative.data());
+            const GameEngine::Mathematics::WorldPosition position = CornerWorldPosition(v, corner);
+            std::array<double,4> relative{position.X, position.Y, position.Z, 1}, clip{};
             for (uint32_t axis = 0; axis < 3; ++axis) relative[axis] -= kSectorSizeM*p.RenderOriginSector[axis];
             for (uint32_t row = 0; row < 4; ++row)
                 for (uint32_t col = 0; col < 4; ++col) clip[row] += p.ViewProjRel[col*4+row]*relative[col];
@@ -268,8 +269,8 @@ void TraceTransitions(const Snapshot& before, const Snapshot& after, const CBTFr
         std::array<std::array<double,2>,3> pixels{};
         for (uint32_t corner=0; corner<3; ++corner)
         {
-            std::array<double,4> relative{0,0,0,1},clip{};
-            CornerWorld(v, corner, relative.data());
+            const GameEngine::Mathematics::WorldPosition position = CornerWorldPosition(v, corner);
+            std::array<double,4> relative{position.X, position.Y, position.Z, 1}, clip{};
             for (uint32_t axis=0; axis<3; ++axis) relative[axis] -= kSectorSizeM*p.RenderOriginSector[axis];
             for (uint32_t row=0; row<4; ++row)
                 for (uint32_t col=0; col<4; ++col) clip[row] += p.ViewProjRel[col*4+row]*relative[col];
@@ -398,13 +399,6 @@ class CBTSphereScaleAudit : public ::testing::TestWithParam<ScaleCase>
             phase, radius, a.Live, a.MinEdge, a.MaxShellError, a.Shared, a.SharedFailures);
         return a;
     }
-    CBTFrameParams Params(float radius, float amplitude = 0) const
-    {
-        CBTFrameParams p{};
-        p.PlanetParams[0] = radius; p.PlanetParams[1] = amplitude;
-        p.PlanetParams[2] = kReliefFrequency; p.PlanetParams[3] = kReliefOctaves;
-        return p;
-    }
     std::unique_ptr<IDevice> m_Device;
     CBTKernelSet m_Kernels;
     uint32_t m_Frame = 0;
@@ -432,7 +426,8 @@ TEST_P(CBTSphereScaleAudit, StoredGeometryCoversSphereThroughRefinementAndScaleE
     inst.SetValidateEachUpdate(true);
     const auto bytes = inst.GetResources().GetPersistentByteSize();
     const auto vertexBuffer = inst.GetResources().GetBuffer(CBTBinding::CurrentVertex);
-    auto p = Params(GetParam().Radius);
+    CBTFrameParams p{};
+    WritePlanet(p, {GetParam().Radius, 0.0f, kReliefFrequency, kReliefOctaves});
     CBTClassifyDesc c{};
     c.Mode = kClassifyDepthTarget; c.FocusRoot = kFocusRootAll;
     c.TargetDepth = kSphereBaseDepth+kUniformRefineSubdiv;
@@ -530,7 +525,8 @@ TEST_P(CBTSphereScaleAudit, ScreenSpaceTeleportRebaseAndDistanceLodKeepActualCov
     c.GateVertexEval = 1;
     auto pose = [&](uint32_t axis, float altitude, int32_t sectorShift = 0)
     {
-        auto p = Params(radius);
+        CBTFrameParams p{};
+        WritePlanet(p, {radius, 0.0f, kReliefFrequency, kReliefOctaves});
         const double distance = double(radius)+altitude;
         Point eye{};
         eye[axis] = -distance;

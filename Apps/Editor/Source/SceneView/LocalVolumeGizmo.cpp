@@ -21,7 +21,7 @@ namespace
 constexpr int kEllipseSegments = 48;
 
 void DrawWireCapsuleOrCylinder(GizmoRenderContext& ctx,
-                               const Vector3& center,
+                               const GizmoPoint& center,
                                const Vector3& ux,
                                const Vector3& uy,
                                const Vector3& uz,
@@ -32,8 +32,8 @@ void DrawWireCapsuleOrCylinder(GizmoRenderContext& ctx,
                                float thickness)
 {
     const float axisCore = std::max(0.0f, halfHeight - (roundedCaps ? radius : 0.0f));
-    const Vector3 top = center + uy * axisCore;
-    const Vector3 bottom = center - uy * axisCore;
+    const GizmoPoint top = center + uy * axisCore;
+    const GizmoPoint bottom = center - uy * axisCore;
 
     GizmoLineBatch batch(ctx, color, thickness);
     DrawCircleInto(batch, top, ux, radius, uz, radius, kEllipseSegments);
@@ -85,7 +85,7 @@ void DrawLocalVolume(GizmoRenderContext& context,
     const float hx = sx * 0.5f;
     const float hy = sy * 0.5f;
     const float hz = sz * 0.5f;
-    const Vector3 center = xf.GetPosition() - Mathematics::WorldPosition{};
+    const GizmoPoint center = context.ToDrawFrame(xf.GetPosition());
 
     if (shape == VolumeShape::Sphere)
     {
@@ -110,14 +110,15 @@ void DrawLocalVolume(GizmoRenderContext& context,
     rotOnly[0] = {ux.x, ux.y, ux.z, 0.0f};
     rotOnly[1] = {uy.x, uy.y, uy.z, 0.0f};
     rotOnly[2] = {uz.x, uz.y, uz.z, 0.0f};
-    rotOnly[3] = {center.x, center.y, center.z, 1.0f};
-    context.DrawTransformedWireBox(Vector3(-hx, -hy, -hz), Vector3(hx, hy, hz), rotOnly, innerColor, kThickness);
+    rotOnly[3] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const GizmoFrame frame = context.ToDrawFrame(xf.GetPosition(), rotOnly);
+    context.DrawTransformedWireBox(frame, Vector3(-hx, -hy, -hz), Vector3(hx, hy, hz), innerColor, kThickness);
 
     if (blend > 0.0f)
     {
         const Vector3 outerMin(-(hx + blend), -(hy + blend), -(hz + blend));
         const Vector3 outerMax(hx + blend, hy + blend, hz + blend);
-        context.DrawTransformedWireBox(outerMin, outerMax, rotOnly, blendColor, kThickness);
+        context.DrawTransformedWireBox(frame, outerMin, outerMax, blendColor, kThickness);
     }
 }
 

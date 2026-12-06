@@ -1,6 +1,6 @@
 #pragma once
 
-#include "FileWatcher/FileIdentity.h"
+#include "FileSystem/FileIdentity.h"
 #include "Types/FunctionRef.h"
 #include "Types/Types.h"
 #include <atomic>
@@ -207,7 +207,7 @@ class FileWatcher
     /**
      * @brief Walk again for a lost-events rescan whose walk failed, if one is owed
      * and the last walk for it is at least one poll interval old. The Windows loop
-     * calls it on each slice in which the platform reported nothing, until a walk
+     * and the notice loop wait until that walk is due and call it, until a walk
      * succeeds. The polling backend owes nothing: every poll walks the tree.
      */
     void RetryOwedLostEventsRescan();
@@ -240,25 +240,134 @@ class FileWatcher
 
     /**
      * @brief Report the changes of a complete scan and apply them to the snapshot.
+     * With inScanFoldersOnly, a snapshot file outside m_ScanFolders is not gone: the scan did not read it.
      */
-    void ReportScanChanges();
+    void ReportScanChanges(bool inScanFoldersOnly);
 
     /**
      * @brief Sleep until the next poll is due, the watcher is stopping, or the
      * platform signals that something under the watch root changed.
-     * Fires ProcessReadyDebouncedEvents at debounce granularity throughout.
+     * Also wakes at each pending debounce deadline to fire ProcessReadyDebouncedEvents.
      */
     void WaitForNextPoll();
 
+    /**
+     * @brief The earliest deadline of a pending debounced or held event, or
+     * time_point::max() when none is pending.
+     */
+    std::chrono::steady_clock::time_point NextDebounceDeadline() const;
+
+    /**
+     * @brief Count the watch loop's waits for tests (GE_DEBUG_INSTRUMENTATION only).
+     * A wake with no signal, before periodicDue and before every pending
+     * deadline is a wake with nothing due. Call it before the pending events fire.
+     */
+    void NoteWaitStarted();
+    void NoteWaitEnded(bool signalled, std::chrono::steady_clock::time_point periodicDue);
+
+#ifndef PLATFORM_WINDOWS
+    /**
+     * @brief What a platform notice asks the watcher to read.
+     */
+    enum class NoticeScope : uint8
+    {
+        FileFolder, ///< The folder that holds the named file.
+        Folder,     ///< The named folder, without its subfolders.
+        Subtree,    ///< The named folder and everything under it.
+    };
+
+    struct ChangeNotice
+    {
+        std::filesystem::path Path;
+        NoticeScope Scope = NoticeScope::FileFolder;
+    };
+
+    /**
+     * @brief The folders that one scan reads. A Subtree folder holds no other folder of the list.
+     */
+    struct ScanFolder
+    {
+        // Under the watch root, with '/' between names; empty for the root.
+        std::filesystem::path Relative;
+        // m_WatchDirectory / Relative, spelled as the snapshot spells its paths.
+        std::filesystem::path Absolute;
+        bool WholeSubtree = false;
+    };
+
+    /**
+     * @brief Queue a change that the platform named, and wake the watch loop. Any thread.
+     */
+    void QueueChangeNotice(ChangeNotice notice);
+
+    /**
+     * @brief Queue a notice that the platform lost changes: the next scan walks the whole tree. Any thread.
+     */
+    void QueueLostChanges();
+
+    /**
+     * @brief Watch loop for a platform whose notices name each change: no timed walk.
+     */
+    void WatchNotices();
+
+    /**
+     * @brief Sleep until a notice arrives or the watcher stops. Wakes on time only while
+     * debounced events or an owed rescan wait. False when the watcher stops.
+     */
+    bool WaitForNotice();
+
+    /**
+     * @brief Read the folders that the queued notices name, and report what changed in them.
+     */
+    void ScanNoticedChanges();
+
+    /**
+     * @brief Put the folder that one notice names into m_ScanFolders. False when the
+     * notice names a path that is not under the watch root.
+     */
+    bool AddNoticedFolder(const ChangeNotice& notice);
+
+    /**
+     * @brief Remove the folders of m_ScanFolders that a Subtree folder of the list already covers.
+     */
+    void MergeScanFolders();
+
+    /**
+     * @brief Diff the folders of m_ScanFolders against the snapshot and report the changes.
+     */
+    void ScanFolders();
+
+    /**
+     * @brief Whether a snapshot path is in a folder that the current scan reads.
+     */
+    bool IsInScanFolders(const std::filesystem::path& path) const;
+
+    /**
+     * @brief Visit each watched file in one folder under the root (the root when empty),
+     * and in its subfolders when wholeSubtree. A folder that does not exist has no files.
+     */
+    bool ForEachWatchedFileUnder(
+        const std::filesystem::path& folder, bool wholeSubtree,
+        FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit);
+#endif
+
+    /**
+     * @brief Log a missing or returned watch root once per change. True when the root exists.
+     */
+    bool CheckWatchRootPresent();
+
 #ifdef PLATFORM_MACOS
     /**
-     * @brief Start/stop the FSEvents stream that wakes WaitForNextPoll.
-     * It carries no event payload: the rescan is what classifies changes, so
-     * the stream only has to say "look now". The poll interval stays as the
-     * backstop for what FSEvents does not report (some network mounts).
+     * @brief Start/stop the FSEvents stream that queues a ChangeNotice for each change.
+     * False when the stream does not start or the volume is not local: FSEvents
+     * does not report a change that another computer makes on a network volume.
      */
     bool StartChangeSignal();
     void StopChangeSignal();
+
+    /**
+     * @brief Queue the notices of one FSEvents callback (paths and FSEventStreamEventFlags).
+     */
+    void QueueChangeSignal(size_t count, const char* const* paths, const uint32* flags);
 #endif
 
     /**
@@ -292,12 +401,34 @@ class FileWatcher
     std::mutex m_WakeMutex;
     std::condition_variable m_WakeCv;
     bool m_WakeRequested = false;
+#ifdef PLATFORM_WINDOWS
+    // Manual-reset event HANDLE that RequestStop sets, so the Windows loop's
+    // wait ends at once. Held opaquely so this header stays free of windows.h.
+    void* m_StopEvent = nullptr;
+#endif
+#if GE_DEBUG_INSTRUMENTATION
+    // Watch-loop waits started, and wakes that found nothing due. Tests only.
+    std::atomic<uint32> m_WaitsStarted{0};
+    std::atomic<uint32> m_WakesWithNothingDue{0};
+#endif
 #ifdef PLATFORM_MACOS
     // FSEventStreamRef / dispatch_queue_t, held opaquely so this header stays
     // free of CoreServices and libdispatch.
     void* m_ChangeSignalStream = nullptr;
     void* m_ChangeSignalQueue = nullptr;
 #endif
+#ifndef PLATFORM_WINDOWS
+    // Notices that the platform queued for the next scan. Guarded by m_WakeMutex.
+    std::vector<ChangeNotice> m_QueuedNotices;
+    bool m_QueuedLostChanges = false;
+    // The watch root as the platform spells the paths of its notices (symbolic links resolved).
+    std::filesystem::path m_NoticeRoot;
+    // Watcher thread only: the notices taken from the queue, and the folders that the scan reads.
+    std::vector<ChangeNotice> m_TakenNotices;
+    std::vector<ScanFolder> m_ScanFolders;
+#endif
+    // Directories that the walks opened. Read by tests.
+    std::atomic<uint64> m_DirectoriesOpened{0};
 
     // Snapshot of the watched tree: what the last scan, or the last event the
     // platform reported, saw for each watched file. The polling backend diffs
@@ -387,6 +518,8 @@ class FileWatcher
 
     friend class FileWatcherExclusionTest;
     friend class FileWatcherLostEventsTest;
+    friend class FileWatcherIdleTest;
+    friend class FileWatcherNoticeTest;
 };
 
 } // namespace GameEngine

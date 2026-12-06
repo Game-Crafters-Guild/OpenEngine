@@ -2,9 +2,12 @@
 
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/ViewExposureHistory.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 #include "Engine/Rendering/SunGlareRenderFeature.h"
+#include "Engine/Rendering/SunGlareReport.h"
+#include "Engine/Rendering/SunGlareReportPass.h"
 #include "Engine/Rendering/SunScreenProjection.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
@@ -14,9 +17,11 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Sky/SkyRenderer.h"
 #include "Rendering/Sky/SkySettings.h"
+#include "Rendering/Sky/SkyViewLutAltitude.h"
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -124,6 +129,40 @@ RenderGraph::RGBuffer DeclareCastersPass(ViewDeclare& d, const SunGlareRenderFea
     return casters;
 }
 
+// The gates of the glare that read settings, not the frame's resources: the gate where the view stops, or
+// empty when it passes them. The declare and the request ahead both use it.
+std::optional<SunGlareGate> SettingsGate(RenderServices& rs, const Rendering::ViewDesc& view)
+{
+    if (!rs.GetDevice())
+        return SunGlareGate::NoDevice;
+
+    // No sky, no sun, no glare. The same gate the disc is behind: showSunDisk is what the
+    // user turns off to hide the sun, and the halo of a hidden sun is a contradiction.
+    auto* skyFeat = rs.GetFeature<SkyRenderFeature>();
+    if (!skyFeat || !skyFeat->IsInitialized() || !skyFeat->HasActiveSettings())
+        return SunGlareGate::NoSky;
+    const Rendering::SkySettings& sky = skyFeat->GetSettings();
+    if (!sky.showSunDisk || !(sky.primarySunIntensity > 0.0f))
+        return SunGlareGate::NoSunDisc;
+    if (Math::Clamp01(sky.nightSkyBlend) >= kNightFadeCutoff)
+        return SunGlareGate::NightFade;
+    if (!skyFeat->GetRenderer().IsTransmittanceComputed())
+        return SunGlareGate::NoTransmittance;
+
+    const CameraData* camera = rs.Views().FindCameraData(view.cameraId);
+    if (!camera)
+        return SunGlareGate::NoCamera;
+
+    // Orthographic views have no glare. Every ray is parallel, so the angle to the sun is
+    // the same at every pixel and the kernel would evaluate to one constant — a flat wash
+    // over the whole viewport rather than a halo. The sky already treats these views
+    // separately, drawing a 2D backdrop instead of the atmosphere. A projection matrix's
+    // (3,3) element is 0 when it divides by w and 1 when it does not.
+    if (std::fabs(camera->proj[3][3]) > 0.5f)
+        return SunGlareGate::Orthographic;
+    return std::nullopt;
+}
+
 } // namespace
 
 bool SunGlareRenderNode::Initialize(std::string nodeId, std::string nodeJson,
@@ -148,44 +187,45 @@ bool SunGlareRenderNode::Initialize(std::string nodeId, std::string nodeJson,
     return true;
 }
 
+void SunGlareRenderNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
+{
+    // The glare draw's variant and key as the declare picks them, behind the settings gates. The
+    // feature exists once a declare passed them. The casters pass also needs the frame's shadow
+    // cascades, which a request cannot read, so its pipeline is not asked for.
+    auto* feature = ahead.Services.GetFeature<SunGlareRenderFeature>();
+    if (!feature || !feature->IsInitialized() || SettingsGate(ahead.Services, ahead.View))
+        return;
+    const GraphicsPipelineId pipe = feature->GetPipelineId(ahead.DepthSampleCount());
+    if (!pipe.IsValid())
+        return;
+    if (const std::optional<Rendering::PipelineFormatKey> key = ahead.SingleColorTargetKey(m_OutputRef))
+        ahead.Services.GetDevice()->RequestGraphicsPipeline(pipe, *key);
+}
+
 void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
 {
+    // The feature exists once the glare declared, or once a report was requested: a report
+    // request creates it, so a view that never reaches the draw still reports its gate.
+    SunGlareRenderFeature* feature = d.Services.GetFeature<SunGlareRenderFeature>();
+    SunGlareViewReport* report = feature ? feature->BeginViewReport(d.View.id) : nullptr;
+    const SunGlareGate gate = DeclareGlare(d, feature, report);
+    if (report)
+        report->Gate = gate;
+}
+
+SunGlareGate SunGlareRenderNode::DeclareGlare(ViewDeclare& d, SunGlareRenderFeature* existingFeature,
+                                              SunGlareViewReport* report)
+{
     auto& rs = d.Services;
+    if (const std::optional<SunGlareGate> stop = SettingsGate(rs, d.View))
+        return *stop;
     auto* device = rs.GetDevice();
-    if (!device)
-        return;
-
-    // No sky, no sun, no glare. The same gate the disc is behind: showSunDisk is what the
-    // user turns off to hide the sun, and the halo of a hidden sun is a contradiction.
-    auto* skyFeat = rs.GetFeature<SkyRenderFeature>();
-    if (!skyFeat || !skyFeat->IsInitialized() || !skyFeat->HasActiveSettings())
-        return;
-    const Rendering::SkySettings& sky = skyFeat->GetSettings();
-    if (!sky.showSunDisk || !(sky.primarySunIntensity > 0.0f))
-        return;
-
+    auto& renderer = rs.GetFeature<SkyRenderFeature>()->GetRenderer();
+    const Rendering::SkySettings& sky = rs.GetFeature<SkyRenderFeature>()->GetSettings();
     const float nightAmount = Math::Clamp01(sky.nightSkyBlend);
-    if (nightAmount >= kNightFadeCutoff)
-        return;
-
     const Mathematics::Vector3 sunDir(sky.scatteringSunDir[0], sky.scatteringSunDir[1],
                                       sky.scatteringSunDir[2]);
-
-    auto& renderer = skyFeat->GetRenderer();
-    if (!renderer.IsTransmittanceComputed())
-        return;
-
     const CameraData* camera = rs.Views().FindCameraData(d.View.cameraId);
-    if (!camera)
-        return;
-
-    // Orthographic views have no glare. Every ray is parallel, so the angle to the sun is
-    // the same at every pixel and the kernel would evaluate to one constant — a flat wash
-    // over the whole viewport rather than a halo. The sky already treats these views
-    // separately, drawing a 2D backdrop instead of the atmosphere. A projection matrix's
-    // (3,3) element is 0 when it divides by w and 1 when it does not.
-    if (std::fabs(camera->proj[3][3]) > 0.5f)
-        return;
 
     RenderGraph::RGTexture target{};
     if (m_OutputRef == Names::View::Resolve)
@@ -197,15 +237,15 @@ void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
     if (!target.IsValid() && d.ViewColor.IsValid())
         target = d.ViewColor;
     if (!target.IsValid())
-        return;
+        return SunGlareGate::NoTarget;
 
     const PipelineBufferBindingRG viewParams = d.ResolveBuffer(Names::Res::ViewParams);
     if (!viewParams.IsValid())
-        return;
+        return SunGlareGate::NoViewParams;
 
-    auto& feature = rs.EnsureFeature<SunGlareRenderFeature>();
+    auto& feature = existingFeature ? *existingFeature : rs.EnsureFeature<SunGlareRenderFeature>();
     if (!feature.IsInitialized() && !feature.Initialize(device))
-        return;
+        return SunGlareGate::NoFeature;
 
     // The scene depth ATTACHMENT, not a resolve of it. The probe reads sixteen texels, which
     // does not justify a resolve pass of its own — and a resolve is a pass that has to be
@@ -227,7 +267,7 @@ void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
         "Sky_Transmittance_LUT", renderer.GetTransmittanceLutTexture(),
         Rendering::ResourceState::ShaderResource);
     if (!trans.IsValid())
-        return;
+        return SunGlareGate::NoTransmittance;
 
     // Shadow cascades: the array the shadow pass rendered plus the block carrying its
     // per-cascade matrices. Both absent (no directional shadows this frame) simply disables
@@ -265,13 +305,9 @@ void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
     // frame, so the shader takes them as scalars and does the single tap in its vertex stage.
     Rendering::AtmosphereParametersGPU atmo{};
     Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, sky.planet);
-    const Mathematics::Vector3 fromCenter(camera->cameraPos.x - atmo.planetCenter.x,
-                                          camera->cameraPos.y - atmo.planetCenter.y,
-                                          camera->cameraPos.z - atmo.planetCenter.z);
-    const float r = std::max(std::sqrt(fromCenter.LengthSquared()), 1e-5f);
-    const Mathematics::Vector3 up = fromCenter / r;
-    pc.Params[1] = std::clamp(Mathematics::Vector3::Dot(sunDir, up), -1.0f, 1.0f);
-    pc.Params[2] = Math::Clamp01((r - atmo.planetRadius) / std::max(atmo.atmosphereRadius - atmo.planetRadius, 1e-3f));
+    const Rendering::SkyPlanetEye eye = Rendering::ResolveSkyPlanetEye(CameraEye(*camera), sky.planet);
+    pc.Params[1] = std::clamp(Mathematics::Vector3::Dot(sunDir, eye.Up), -1.0f, 1.0f);
+    pc.Params[2] = Math::Clamp01(eye.Altitude / std::max(sky.planet.AtmosphereHeight, 1e-3f));
 
     // Where the sun lands on screen, for the occlusion probe. Off-screen the probe has
     // nothing to ask about, so it is skipped and the halo continues from beyond the frame
@@ -320,6 +356,8 @@ void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
         casters = DeclareCastersPass(d, feature, shadowArray, shadowData, castersPc);
     }
     pc.Horizon[3] = casters.IsValid() ? 1.0f : 0.0f;
+    if (report)
+        report->PushConstants = pc;
 
     // Draw into the view's letterboxed region, the way the sky pass does. A fullscreen draw
     // over the whole target would tint the bars the sky deliberately left cleared, and the
@@ -339,7 +377,7 @@ void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
     // to a sampler2D, which is undefined — the feature logs that case at initialization.
     const GraphicsPipelineId pipe = feature.GetPipelineId(depthSamples);
     if (!pipe.IsValid())
-        return;
+        return SunGlareGate::NoPipeline;
     const DescriptorSetLayoutDesc* layout = &feature.GetLayout(depthSamples);
     const SamplerHandle sampler = feature.GetSampler();
     const uint32_t transBinding = feature.GetTransmittanceBinding();
@@ -350,7 +388,7 @@ void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
     // The glare lands in scene colour at the frame's pre-exposure P.
     const PipelineBufferBindingRG exposure = ResolveViewExposureHistory(d);
     if (!exposure.IsValid())
-        return;
+        return SunGlareGate::NoExposure;
 
     d.Frame.AddPass(
         d.PassName().c_str(), Rendering::PassPhase::kPostProcess,
@@ -427,6 +465,11 @@ void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
             cl->SetPushConstants(pc);
             cl->Draw(3, 1);
         });
+
+    if (report)
+        report->VertexTermsReadback = SunGlareReportPass::Declare(d, feature, depthSamples, pc, trans, depth, casters,
+                                                                exposure, kCastersBufferBytes);
+    return SunGlareGate::Drawn;
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

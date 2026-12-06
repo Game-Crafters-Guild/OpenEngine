@@ -1,5 +1,8 @@
 #include "Particles/Processors/ParticleNoiseProcessor.h"
 
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/Vector3Int.h"
+#include "Mathematics/WorldPosition.h"
 #include "Noise/Gradient/GradientCurl3D.h"
 #include "Processors/ParticleBuiltInProcessors.h"
 #include "Processors/ParticleProcessorOptions.h"
@@ -25,6 +28,8 @@ constexpr uint32 kRotationStream = 3;
 constexpr uint32 kFieldOffsetStream = 4;
 // The analytic field repeats every 2 pi field units along each axis and in time.
 constexpr double kAnalyticPeriod = 6.283185307179586;
+// The gradient field repeats every this many lattice cells along each axis (GradientCurl3D's wrap).
+constexpr double kGradientPeriod = 256.0;
 // Shortest wavelength a sample uses, so the field's frequency stays finite.
 constexpr float kMinimumWavelength = 0.001f;
 // Where Execute's sampled values sit: Strength, Wavelength and Scroll, in that order.
@@ -125,16 +130,37 @@ float ParticleFieldTime(bool gradient, const FieldClock& clock, float scroll)
     return static_cast<float>(kAnalyticPeriod) * (turns - std::floor(turns)) + clock.Remainder * scroll;
 }
 
-// One octave of the field at a simulation-space position; both fields are sampled in field units, so
-// neither grows stronger as the wavelength shrinks.
-Vector3 SampleCurl(bool gradient, const Vector3& position, float time, float wavelength, uint32 seed,
-                   const Vector3& analyticOffset)
+// One axis of the anchor in field units, reduced by the field's period in double: the field sees the
+// same point, and the result stays small and exact at any distance. The zero anchor gives +0.
+double AnchorFieldCoordinate(double anchor, float frequency, double period)
+{
+    const double coordinate = anchor * static_cast<double>(frequency);
+    return coordinate - std::floor(coordinate / period) * period;
+}
+
+// One octave of the field at a simulation-space position relative to `anchor` (zero for an emitter that
+// simulates locally). The anchor enters in double, so the field is one function of the world point. Both
+// fields are sampled in field units, so neither grows stronger as the wavelength shrinks.
+Vector3 SampleCurl(bool gradient, const Vector3& position, const Mathematics::WorldPosition& anchor, float time,
+                   float wavelength, uint32 seed, const Vector3& analyticOffset)
 {
     const float frequency = 1.0f / std::max(std::fabs(wavelength), kMinimumWavelength);
     const Vector3 point = position * frequency;
     if (!gradient)
-        return AnalyticCurl(point + analyticOffset, time);
-    return Noise::GradientCurl3D(point + Vector3{time, time, time}, seed);
+    {
+        const Vector3 anchorPhase{static_cast<float>(AnchorFieldCoordinate(anchor.X, frequency, kAnalyticPeriod)),
+                                  static_cast<float>(AnchorFieldCoordinate(anchor.Y, frequency, kAnalyticPeriod)),
+                                  static_cast<float>(AnchorFieldCoordinate(anchor.Z, frequency, kAnalyticPeriod))};
+        return AnalyticCurl(point + (analyticOffset + anchorPhase), time);
+    }
+    const Mathematics::Vector3F64 cells(AnchorFieldCoordinate(anchor.X, frequency, kGradientPeriod),
+                                        AnchorFieldCoordinate(anchor.Y, frequency, kGradientPeriod),
+                                        AnchorFieldCoordinate(anchor.Z, frequency, kGradientPeriod));
+    const Mathematics::Vector3Int wholeCells(static_cast<int32>(std::floor(cells.X)), static_cast<int32>(std::floor(cells.Y)),
+                                             static_cast<int32>(std::floor(cells.Z)));
+    const Vector3 cellFraction{static_cast<float>(cells.X - wholeCells.x), static_cast<float>(cells.Y - wholeCells.y),
+                               static_cast<float>(cells.Z - wholeCells.z)};
+    return Noise::GradientCurl3D(point + Vector3{time, time, time} + cellFraction, wholeCells, seed);
 }
 
 ParticleChannelMask Channels(const void* parameters)
@@ -173,6 +199,8 @@ void Execute(ParticleProcessorContext& context)
     const bool sharedScroll = samples.IsUniform[kScrollValue];
     const float sharedTime = sharedScroll ? FieldTime(gradient, context.Emitter.Elapsed, samples.Uniform[kScrollValue]) : 0.0f;
     const FieldClock clock = sharedScroll ? FieldClock{} : SplitFieldClock(context.Emitter.Elapsed);
+    const Mathematics::WorldPosition anchor =
+        context.Emitter.LocalSpace ? Mathematics::WorldPosition{} : context.Emitter.SimulationOrigin;
     for (size_t k = 0; k < context.Particles.size(); ++k)
     {
         const uint32 i = context.Particles[k];
@@ -186,7 +214,7 @@ void Execute(ParticleProcessorContext& context)
         for (uint32 octave = 0; octave < octaves; ++octave)
         {
             const Vector3 sample =
-                SampleCurl(gradient, positions[i], time, octaveWavelength, fieldSeed, analyticOffset);
+                SampleCurl(gradient, positions[i], anchor, time, octaveWavelength, fieldSeed, analyticOffset);
             curl = curl + sample * weight;
             total += weight;
             weight *= parameters.OctaveMultiplier;

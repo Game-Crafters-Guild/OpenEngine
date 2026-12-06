@@ -8,6 +8,7 @@
 #include "AssetCore/AssetEvents.h"
 #include "AssetCore/AssetReloadInvalidator.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
@@ -90,6 +91,14 @@ void WriteTextFile(const std::filesystem::path& path, const std::string& text)
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
 }
 
+// Write a file and report the edit, as the file watcher does: the manager reloads only a change that is reported.
+void EditTextFile(AssetManager& manager, const std::filesystem::path& path, const std::string& text)
+{
+    WriteTextFile(path, text);
+    ExpectedAssetWrite write = manager.ExpectWrite(path);
+    write.Report(path);
+}
+
 template <typename Predicate>
 bool WaitUntil(Predicate&& predicate, int timeoutMs = 10000, int pollMs = 20)
 {
@@ -122,8 +131,9 @@ class InlineReloadFixture
         std::filesystem::create_directories(Root / "Assets", ec);
 
         Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
+        ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*Pool);
         Manager = std::make_unique<AssetManager>();
-        Initialized = Manager->Initialize(Root / "Assets", Pool.get(), Root / "AssetDatabase.assetdb",
+        Initialized = Manager->Initialize(Root / "Assets", ReadQueue.get(), Root / "AssetDatabase.assetdb",
                                           Root / ".Cache" / "AssetDatabase");
         if (!Initialized)
             return;
@@ -145,6 +155,7 @@ class InlineReloadFixture
         if (Manager)
             Manager->Shutdown();
         Manager.reset();
+        ReadQueue.reset();
         Pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(Root, ec);
@@ -164,6 +175,7 @@ class InlineReloadFixture
 
     std::filesystem::path Root;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> ReadQueue;
     std::unique_ptr<AssetManager> Manager;
     bool Initialized = false;
     bool Registered = false;
@@ -196,17 +208,20 @@ TEST(InlineReloadDeferral, EmptyReadKeepsThePayloadAndRaisesNoLoadFailure)
                 loadFailedEvents.fetch_add(1);
         });
 
+    std::atomic<bool> emptyWriteTaken{false};
+    const EventSubscription filesChanged = fx.Manager->FilesChanged.Subscribe(
+        [&emptyWriteTaken, guid](std::span<const GUID> changed)
+        { emptyWriteTaken = emptyWriteTaken || std::ranges::find(changed, guid) != changed.end(); });
     SleepPastMtimeGranularity();
-    WriteTextFile(fx.Root / "Assets" / relPath, "");
+    EditTextFile(*fx.Manager, fx.Root / "Assets" / relPath, "");
 
-    // Reload() stamps the timestamp it read even when it defers, so the change
-    // being consumed is what NeedsReload() going quiet proves. Without this the
-    // "no event" assertion below could pass on a reload that never ran.
+    // The update that announces the change runs the inline reload after it. Without this
+    // the "no event" assertion below could pass on a reload that never ran.
     ASSERT_TRUE(WaitUntil(
         [&]
         {
             fx.Manager->Update();
-            return !asset->NeedsReload();
+            return emptyWriteTaken.load();
         }))
         << "the empty write was never offered to the asset, so this test proves nothing";
 
@@ -216,7 +231,7 @@ TEST(InlineReloadDeferral, EmptyReadKeepsThePayloadAndRaisesNoLoadFailure)
 
     // The writing half of the save is a change of its own and still lands.
     SleepPastMtimeGranularity();
-    WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    EditTextFile(*fx.Manager, fx.Root / "Assets" / relPath, "v2");
     ASSERT_TRUE(WaitUntil(
         [&]
         {
@@ -231,6 +246,39 @@ TEST(InlineReloadDeferral, EmptyReadKeepsThePayloadAndRaisesNoLoadFailure)
 
 // The control for the test above: bytes the type refuses really are a failure,
 // and that one still reaches consumers.
+// An update reads no file time: an edit reloads its asset only when it is reported, as the
+// file watcher reports it. Half a second of updates spans several rounds of any timed check.
+TEST(InlineReloadDeferral, AnEditReloadsOnlyWhenItIsReported)
+{
+    InlineReloadFixture fx("ge_inline_reload_reported");
+    ASSERT_TRUE(fx.Initialized);
+    ASSERT_TRUE(fx.Registered);
+
+    const std::filesystem::path relPath = std::string("reported") + kTestExtension;
+    WriteTextFile(fx.Root / "Assets" / relPath, "v1");
+    auto asset = fx.AddLoadedAsset(relPath);
+    ASSERT_NE(asset, nullptr);
+
+    SleepPastMtimeGranularity();
+    WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < until)
+    {
+        fx.Manager->Update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_EQ(asset->Content(), "v1") << "an update found an edit that nobody reported";
+
+    EditTextFile(*fx.Manager, fx.Root / "Assets" / relPath, "v2");
+    EXPECT_TRUE(WaitUntil(
+        [&]
+        {
+            fx.Manager->Update();
+            return asset->Content() == "v2";
+        }))
+        << "a reported edit never reloaded";
+}
+
 TEST(InlineReloadDeferral, RejectedBytesStillRaiseLoadFailed)
 {
     InlineReloadFixture fx("ge_inline_reload_reject");
@@ -253,7 +301,7 @@ TEST(InlineReloadDeferral, RejectedBytesStillRaiseLoadFailed)
         });
 
     SleepPastMtimeGranularity();
-    WriteTextFile(fx.Root / "Assets" / relPath, kRejectedContent);
+    EditTextFile(*fx.Manager, fx.Root / "Assets" / relPath, kRejectedContent);
 
     ASSERT_TRUE(WaitUntil(
         [&]
@@ -294,7 +342,7 @@ TEST(InlineReloadDeferral, AReloadInvalidatesTheGuidsThatRedirectToTheAsset)
         AssetReloadInvalidator::EventSet::ReloadedOnly);
 
     SleepPastMtimeGranularity();
-    WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    EditTextFile(*fx.Manager, fx.Root / "Assets" / relPath, "v2");
     ASSERT_TRUE(WaitUntil(
         [&]
         {

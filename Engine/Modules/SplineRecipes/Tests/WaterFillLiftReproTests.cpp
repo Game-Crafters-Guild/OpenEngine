@@ -87,7 +87,7 @@ bool SampleGround(const GameEngine::TerrainECS::SurfaceHeightQuery& query, GameE
                   GameEngine::float32 worldZ, GameEngine::float32& outY)
 {
     GameEngine::TerrainECS::SurfaceHeightSample sample;
-    if (!query.SampleHeight(GameEngine::Mathematics::Vector3{worldX, 0.0f, worldZ},
+    if (!query.SampleHeight(GameEngine::Mathematics::WorldPosition{worldX, 0.0, worldZ},
                             GameEngine::TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
         return false;
     outY = sample.Height;
@@ -180,7 +180,7 @@ struct ReproField
 bool BuildReproField(World& world, const std::vector<SG::SplineStripStation>& stations,
                      const Components::SplineExtrude& recipe, ReproField& out)
 {
-    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(world, Vector3{});
+    const TerrainECS::SurfaceHeightQuery terrain = TerrainECS::ResolveSurfaceHeightQuery(world, GameEngine::Mathematics::WorldPosition{});
     const float32 spacingX = terrain.LatticeSpacingX();
     const float32 spacingZ = terrain.LatticeSpacingZ();
     if (!terrain.IsValid() || !(spacingX > 0.0f) || !(spacingZ > 0.0f))
@@ -199,8 +199,8 @@ bool BuildReproField(World& world, const std::vector<SG::SplineStripStation>& st
         maxZ = std::max(maxZ, s.Position.z);
     }
     const float32 margin = reach + std::max(spacingX, spacingZ) * 2.0f;
-    const float32 originX = terrain.FootprintOriginX();
-    const float32 originZ = terrain.FootprintOriginZ();
+    const float32 originX = terrain.Footprint().X;
+    const float32 originZ = terrain.Footprint().Y;
     const int32 firstX = static_cast<int32>(std::floor((minX - margin - originX) / spacingX));
     const int32 lastX = static_cast<int32>(std::ceil((maxX + margin - originX) / spacingX));
     const int32 firstZ = static_cast<int32>(std::floor((minZ - margin - originZ) / spacingZ));
@@ -223,7 +223,7 @@ bool BuildReproField(World& world, const std::vector<SG::SplineStripStation>& st
         {
             const float32 worldX = out.Grid.WorldX(cx);
             const uint32 index = out.Grid.Index(cx, cz);
-            if (!terrain.ContainsXZ(worldX, worldZ) ||
+            if (!terrain.ContainsXZ({worldX, 0.0, worldZ}) ||
                 !SampleGround(terrain, worldX, worldZ, out.Heights[index]))
                 out.Heights[index] = 1.0e9f;
         }
@@ -489,7 +489,7 @@ class WaterFillLiftRepro : public ::testing::Test
         // silently; the production run is the tripwire. If these disagree, the
         // census below describes a field the editor does not build.
         const GameEngine::SplineRecipes::WaterFillRun run = GameEngine::SplineRecipes::BuildWaterFillRun(
-            m_World, m_Stations, *recipe, worldMatrix, /*single terrain*/ nullptr);
+            m_World, GameEngine::Mathematics::WorldPosition{}, m_Stations, *recipe, worldMatrix, /*single terrain*/ nullptr);
         EXPECT_EQ(run.Outcome, GameEngine::SplineRecipes::WaterFillOutcome::Built);
         EXPECT_EQ(out.Field.Diagnostics.WetCorners, run.Diagnostics.WetCorners)
             << "mirrored field diverged from BuildWaterFillRun";

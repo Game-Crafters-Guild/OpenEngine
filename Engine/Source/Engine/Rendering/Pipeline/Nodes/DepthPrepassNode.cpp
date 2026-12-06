@@ -64,13 +64,10 @@ void DepthPrepassNode::DeclareForView(ViewDeclare& d)
             {
                 m_DepthMismatchWarned.erase(d.View.id);
                 depth = o;
-                // Every LATER node in blueprint order (world, depth resolve)
-                // sees the override through the blackboard. The pre-pass seeded
-                // View.DepthResolved with the ORIGINAL view depth; track the
-                // override here too, or a skipped/absent DepthResolve leaves
-                // world's ge_sceneDepth bound to the never-written original.
+                // Later nodes read the override through the blackboard; at one sample it is View.DepthResolved too.
                 d.PublishTexture(Names::View::Depth, o);
-                d.PublishTexture(Names::View::DepthResolved, o);
+                if (od.SampleCount <= 1)
+                    d.PublishTexture(Names::View::DepthResolved, o);
             }
         }
     }

@@ -237,6 +237,9 @@ class ListView : public UIElement
     void UpdateVirtualization(VirtualizationCoordinator::Reason reason);
     void SchedulePrewarmVirtualization();
     void ClearHover();
+    // Ends a row press after its drag began, or after a cancel: no drag candidate, no pending
+    // collapse of the selection and no pending rename.
+    void EndRowGesture();
     void RebuildLayoutCache();
     // Push the cached total content height to the scroll view so its scroll range covers every
     // item. SetScrollY clamps against the published height, so a scroll that follows a data
@@ -251,7 +254,7 @@ class ListView : public UIElement
     struct HostAdapter;
 
     // IDragAutoScrollTarget
-    void AutoScrollDuringDrag(float mouseX, float mouseY) override;
+    void AutoScrollDuringDrag(Mathematics::Vector2 pointer, std::chrono::duration<float> elapsed) override;
 
     // IDropTarget
     bool AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const override;

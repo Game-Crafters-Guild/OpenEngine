@@ -20,6 +20,22 @@ std::filesystem::path AssetManagerSceneResolver::ResolveAssetPath(const std::fil
     return m_AssetManager.ResolveAssetPath(authoredPath);
 }
 
+std::vector<std::filesystem::path> AssetManagerSceneResolver::GetSourceRoots() const
+{
+    if (m_HeldSourceRoots)
+        return *m_HeldSourceRoots;
+    std::vector<std::filesystem::path> roots;
+    for (const AssetSourceDesc& source : m_AssetManager.GetRegisteredSources())
+        roots.push_back(source.Root);
+    return roots;
+}
+
+void AssetManagerSceneResolver::HoldSourceRoots()
+{
+    m_HeldSourceRoots.reset();
+    m_HeldSourceRoots = GetSourceRoots();
+}
+
 GUID AssetManagerSceneResolver::ResolveGuid(const GUID& guid) const
 {
     return m_Registry.ResolveGuid(guid);

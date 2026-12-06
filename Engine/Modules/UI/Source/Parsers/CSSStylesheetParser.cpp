@@ -1,7 +1,6 @@
-// CSS stylesheet + inline-style parsing (lexbor-backed). Split out of
-// CSSParser.cpp (P4f). Lexbor selector conversion is folded in here because it
-// is only ever called from stylesheet parsing and keeps lexbor types out of
-// the shared detail header and the hot cascade TU.
+// CSS stylesheet + inline-style parsing (lexbor-backed). Lexbor selector
+// conversion lives here because only stylesheet parsing calls it, which keeps
+// lexbor types out of the shared detail header and the hot cascade TU.
 
 #include "UI/Parsers/CSSParser.h"
 #include "CSSParserDetail.h"
@@ -587,22 +586,13 @@ static bool StripImportantSuffix(std::string& value)
     size_t end = value.size();
     while (end > 0 && std::isspace(static_cast<unsigned char>(value[end - 1])))
         --end;
-    if (end < 9) // "important" is 9 chars; need at least "!important"
-        return false;
-
     // Match the identifier "important" case-insensitively at the end.
-    static const char kTok[] = "important";
-    constexpr size_t kTokLen = sizeof(kTok) - 1;
-    if (end < kTokLen)
+    constexpr std::string_view kImportant = "important";
+    if (!EndsWithIgnoreCase(std::string_view(value).substr(0, end), kImportant))
         return false;
-    for (size_t i = 0; i < kTokLen; ++i)
-    {
-        if (std::tolower(static_cast<unsigned char>(value[end - kTokLen + i])) != kTok[i])
-            return false;
-    }
 
     // Walk back past optional whitespace to find the '!'.
-    size_t bang = end - kTokLen;
+    size_t bang = end - kImportant.size();
     while (bang > 0 && std::isspace(static_cast<unsigned char>(value[bang - 1])))
         --bang;
     if (bang == 0 || value[bang - 1] != '!')
@@ -645,12 +635,12 @@ static void CollectProperties(const lxb_css_rule_declaration_list_t* list,
         size_t colon = serialized.find(':');
         if (colon == std::string::npos)
             continue;
-        std::string name = Trim(serialized.substr(0, colon));
-        std::string value = Trim(serialized.substr(colon + 1));
+        std::string name = TrimWhitespace(serialized.substr(0, colon));
+        std::string value = TrimWhitespace(serialized.substr(colon + 1));
         if (!value.empty() && value.back() == ';')
         {
             value.pop_back();
-            value = Trim(value);
+            value = TrimWhitespace(std::move(value));
         }
         if (name.empty() || value.empty())
             continue;
@@ -1017,14 +1007,14 @@ void CSSParser::ParseInlineStyleToOverrides(std::string_view inlineStyle, StyleD
         if (semi == std::string_view::npos)
             semi = inlineStyle.size();
 
-        std::string_view decl = TrimView(inlineStyle.substr(pos, semi - pos));
+        std::string_view decl = TrimWhitespaceView(inlineStyle.substr(pos, semi - pos));
         if (!decl.empty())
         {
             size_t colon = decl.find(':');
             if (colon != std::string_view::npos)
             {
-                std::string_view nameView = TrimView(decl.substr(0, colon));
-                std::string_view valueView = TrimView(decl.substr(colon + 1));
+                std::string_view nameView = TrimWhitespaceView(decl.substr(0, colon));
+                std::string_view valueView = TrimWhitespaceView(decl.substr(colon + 1));
                 if (!nameView.empty())
                 {
                     if (nameView.size() >= 2 && nameView[0] == '-' && nameView[1] == '-')

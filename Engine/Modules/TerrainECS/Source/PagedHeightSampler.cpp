@@ -9,6 +9,8 @@
 #include "PageStreaming/PageTableEntry.h"
 
 #include <algorithm>
+#include <bit>
+#include <cassert>
 #include <cmath>
 
 namespace GameEngine::TerrainECS
@@ -105,28 +107,77 @@ void AppendPageChangeRects(uint32 terrain, uint32 stream, std::span<const PageSt
 namespace
 {
 
-// The continuous level-`level` lattice coordinate of terrain coordinate t in [0, 1] along an axis of
-// `level0Samples`: level-0 sample i sits at i / (samples - 1), level-L sample j at level-0 j * 2^L.
-float32 LatticeCoordinate(float32 t, uint32 level0Samples, uint32 level)
+// log2 of a page's owned samples: level-L page p owns level-0 texels from p << (L + kPageOwnedShift).
+static_assert(std::has_single_bit(kPageOwnedSamples));
+constexpr uint32 kPageOwnedShift = static_cast<uint32>(std::countr_zero(kPageOwnedSamples));
+
+// The page of `level` along an axis of `pages` pages that holds level-0 texel `texel`, and the position of
+// texel plus `fraction` inside its stride: cbt_page.glsl CBT_PageIndex and CBT_PageStride.
+void PageAndStride(uint32 texel, float32 fraction, uint32 level, uint32 pages, uint32& page, float32& stride)
 {
-    return Math::Clamp01(t) * static_cast<float32>(level0Samples - 1u) / static_cast<float32>(1u << level);
+    const uint32 shift = level + kPageOwnedShift;
+    page = std::min(texel >> shift, pages - 1u);
+    const uint32 past = texel - (page << shift);
+    stride = (static_cast<float32>(past) + fraction) / static_cast<float32>(1u << level) +
+             static_cast<float32>(kPageApronSamples);
 }
 
-// The page along an axis holding lattice coordinate c, and c's position inside the page's stride.
-void PageAndStride(float32 c, uint32 pages, uint32& page, float32& stride)
+// One axis of PagePointAtCoordinate.
+void ClampedAxisSplit(float64 coordinate, uint32 samples, uint32& texel, float32& fraction)
 {
-    page = std::min(static_cast<uint32>(c) / kPageOwnedSamples, pages - 1u);
-    stride = c - static_cast<float32>(page * kPageOwnedSamples) + static_cast<float32>(kPageApronSamples);
+    const LatticeSplit split = SplitLatticeCoordinate(coordinate);
+    assert(split.Texel >= 0 && samples >= 2u && "a planar lattice coordinate below the lattice");
+    const int64 last = static_cast<int64>(samples) - 1;
+    texel = static_cast<uint32>(std::min(split.Texel, last));
+    fraction = split.Texel >= last ? 0.0f : split.Fraction;
+}
+
+// One axis of PagePointAtUV: the 32-bit coordinate t x (samples - 1), split.
+void UVAxisSplit(float32 t, uint32 samples, uint32& texel, float32& fraction)
+{
+    const float32 coordinate = Math::Clamp01(t) * static_cast<float32>(samples - 1u);
+    texel = static_cast<uint32>(coordinate);
+    fraction = coordinate - static_cast<float32>(texel);
+}
+
+// The point of terrain UV (u, v), clamped to [0, 1]^2, on the field of the pyramid `levels`: cbt_page.glsl
+// CBT_PagePointAtUV, where level-0 sample i sits at i / (samples - 1).
+PagePoint PagePointAtUV(std::span<const PageStreaming::PageStoreLevel> levels, float32 u, float32 v)
+{
+    PagePoint point;
+    UVAxisSplit(u, levels.front().SamplesX, point.TexelX, point.FractionX);
+    UVAxisSplit(v, levels.front().SamplesZ, point.TexelZ, point.FractionZ);
+    return point;
 }
 
 } // namespace
 
-PageTexel LocatePageTexel(std::span<const PageStreaming::PageStoreLevel> levels, uint32 level, float32 u, float32 v)
+LatticeSplit SplitLatticeCoordinate(float64 coordinate)
+{
+    const float64 texel = std::floor(coordinate);
+    LatticeSplit split{static_cast<int64>(texel), static_cast<float32>(coordinate - texel)};
+    if (split.Fraction >= 1.0f)
+    {
+        ++split.Texel;
+        split.Fraction = 0.0f;
+    }
+    return split;
+}
+
+PagePoint PagePointAtCoordinate(float64 coordinateX, float64 coordinateZ, uint32 samplesX, uint32 samplesZ)
+{
+    PagePoint point;
+    ClampedAxisSplit(coordinateX, samplesX, point.TexelX, point.FractionX);
+    ClampedAxisSplit(coordinateZ, samplesZ, point.TexelZ, point.FractionZ);
+    return point;
+}
+
+PageTexel LocatePageTexel(std::span<const PageStreaming::PageStoreLevel> levels, uint32 level, const PagePoint& point)
 {
     const PageStreaming::PageStoreLevel& shape = levels[level];
     PageTexel texel;
-    PageAndStride(LatticeCoordinate(u, levels.front().SamplesX, level), shape.PagesX, texel.PageX, texel.StrideX);
-    PageAndStride(LatticeCoordinate(v, levels.front().SamplesZ, level), shape.PagesZ, texel.PageZ, texel.StrideZ);
+    PageAndStride(point.TexelX, point.FractionX, level, shape.PagesX, texel.PageX, texel.StrideX);
+    PageAndStride(point.TexelZ, point.FractionZ, level, shape.PagesZ, texel.PageZ, texel.StrideZ);
     return texel;
 }
 
@@ -140,6 +191,11 @@ float32 PagedHeightSampler::SampleResidentPage(const PageTexel& texel, uint32 sl
 
 float32 PagedHeightSampler::SampleLevel(float32 u, float32 v, uint32 level, uint32& outLevel) const
 {
+    return SampleLevelAt(PagePointAtUV(Table->Levels(), u, v), level, outLevel);
+}
+
+float32 PagedHeightSampler::SampleLevelAt(const PagePoint& point, uint32 level, uint32& outLevel) const
+{
     // A fading page's parent may be fading too: each resident page down the walk takes `fade` of the
     // weight still owed to the levels above, a settled page (or the top level) takes all of it. The
     // order of operations is cbt_page.glsl's CBT_PageSampleLevel, so the two agree bit for bit.
@@ -149,7 +205,7 @@ float32 PagedHeightSampler::SampleLevel(float32 u, float32 v, uint32 level, uint
     outLevel = levels;
     for (uint32 walk = level; walk < levels; ++walk)
     {
-        const PageTexel texel = LocatePageTexel(Table->Levels(), walk, u, v);
+        const PageTexel texel = LocatePageTexel(Table->Levels(), walk, point);
         const PageStreaming::PageAddress page{0, static_cast<uint8>(walk), texel.PageX, texel.PageZ};
         const uint32 entry = Table->Entry(page);
         if (entry == kNoPage)
@@ -174,13 +230,14 @@ float32 PagedHeightSampler::Sample(float32 u, float32 v, float32 level) const
     const uint32 top = static_cast<uint32>(Table->Levels().size()) - 1u;
     const float32 clamped = std::clamp(level, 0.0f, static_cast<float32>(top));
     const uint32 base = std::min(static_cast<uint32>(clamped), top);
+    const PagePoint point = PagePointAtUV(Table->Levels(), u, v);
     uint32 resolved = 0;
-    const float32 own = SampleLevel(u, v, base, resolved);
+    const float32 own = SampleLevelAt(point, base, resolved);
     const float32 w = base < top ? PageParentBlend(clamped) : 0.0f;
     if (w <= 0.0f || resolved > base)
         return own; // the fallback ancestor answers alone: its own parent is coarser still
     uint32 parentLevel = 0;
-    const float32 parent = SampleLevel(u, v, base + 1u, parentLevel);
+    const float32 parent = SampleLevelAt(point, base + 1u, parentLevel);
     return own + (parent - own) * w;
 }
 

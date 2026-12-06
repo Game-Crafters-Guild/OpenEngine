@@ -20,16 +20,40 @@ namespace GameEngine
 namespace NativeScripting
 {
 
+/// A native module whose headers another module includes.
+struct NativeModuleDependency
+{
+    /// Its NativeBuildConfig::ModuleName.
+    std::string ModuleName;
+    /// The package that delivers it, for the build messages.
+    std::string PackageName;
+    /// Its source root. Every header under it is a source of the dependent: a public header
+    /// can include a private one, so the digest and the watcher cover them all.
+    std::filesystem::path SourceDir;
+    /// Its package root: the top-level Tests folder of that package holds no source.
+    std::filesystem::path PackageRootDir;
+    /// The folders on the dependent's include path: the public include folders of the module.
+    std::vector<std::filesystem::path> IncludeDirs;
+};
+
 struct NativeBuildConfig
 {
-    // Directory holding the user's .cpp/.h sources (the generated CMakeLists.txt
-    // globs all *.cpp under it into the user DLL).
+    // Directory holding the user's sources (the generated CMakeLists.txt globs every
+    // translation unit under it into the user DLL; NativeSourceTree.h has the extensions).
     std::filesystem::path SourceDir;
 
     // The package a module belongs to; empty for a project's own scripts. Its
     // top-level Tests folder never compiles into the module, even when SourceDir
     // is the package root (AssetIgnoreRules::IgnorePackageTestsFolder).
     std::filesystem::path PackageRootDir;
+
+    // The module's own public include folders, on its own include path, so that its code
+    // includes its public headers by the path its dependents use.
+    std::vector<std::filesystem::path> PublicIncludeDirs;
+
+    // The modules whose headers this module includes, dependencies first. A module does not
+    // load while a module it includes failed its build (NativeScriptManager).
+    std::vector<NativeModuleDependency> Dependencies;
 
     // Directory that receives the generated CMakeLists.txt and is passed to
     // `cmake -S`. Empty keeps the legacy SourceDir behavior for user projects.
@@ -41,18 +65,23 @@ struct NativeBuildConfig
     // build dir so user-DLL builds never contend with the engine build.
     std::filesystem::path BuildDir;
 
-    // Where freshly-built user DLLs are shadow-copied to (versioned) before load,
-    // so a rebuild never fights a loaded/locked DLL. Defaults to BuildDir/active.
+    // The copies that load: after each link the build copies the module and its debug data into
+    // ActiveDir/<hash>/ and names the copy in ActiveDir/<ModuleName>.stamp (StampScript). No later
+    // link writes a copy, so a loaded or debugged module never blocks a build. Empty: BuildDir/active.
     std::filesystem::path ActiveDir;
 
     std::filesystem::path CMakeExe;   // path to the cmake executable
     std::string           Config = "Debug"; // build config; MUST match the host engine's
 
     // The engine's build interface — exactly what a consumer of the Engine import
-    // lib needs. Mirrors Engine's INTERFACE_INCLUDE_DIRECTORIES / link lib / defs.
+    // lib needs. Mirrors Engine's INTERFACE_INCLUDE_DIRECTORIES / link lib / defs / options.
+    // SDK folders only: user code that a module includes goes in Dependencies.
     std::vector<std::filesystem::path> IncludeDirs;
     std::filesystem::path              EngineImportLib;
     std::vector<std::string>           CompileDefinitions;
+    // Engine's INTERFACE_COMPILE_OPTIONS: the options the engine headers need. Generator
+    // expressions stay unevaluated; the generated project evaluates them.
+    std::vector<std::string>           CompileOptions;
     // The Engine shared library the import lib above stands for: its link stamp is the
     // engine identity the ABI digest folds (HashEngineAbiInputs).
     std::filesystem::path              EngineBinary;
@@ -83,6 +112,11 @@ struct NativeBuildConfig
     // user never writes them. Added to the generated target's sources.
     std::filesystem::path SdkEntrySource;
 
+    // SDK script that the generated project runs after each link (StampNativeModule.cmake): it
+    // copies the module and its debug data into a folder of their own under ActiveDir and writes
+    // the stamp that names the copy.
+    std::filesystem::path StampScript;
+
     // The build machine's dotnet as the SDK manifest recorded it (empty in a build without
     // C# scripting); game packaging resolves its C# steps through it.
     std::filesystem::path DotnetExe;
@@ -96,11 +130,15 @@ struct NativeBuildConfig
     // Fast-build toolchain (filled by the manager from the detected MsvcToolchain). When
     // NinjaExe is set, the build uses the Ninja generator — far less per-build overhead
     // than MSBuild, so warm rebuilds are quick and "cold == warm" with no resident server.
-    // MsvcEnvBatch (Windows) is a .bat that sets the cached MSVC environment, prepended to
-    // the configure/build commands so cl.exe finds its headers/libs without re-running
-    // vcvars. Both empty → fall back to the platform default generator (Visual Studio).
+    // MsvcEnvBatch (Windows) is a .bat that sets the cached MSVC environment; its variables are
+    // the environment of the configure and the build, so cl.exe finds its headers/libs without
+    // running vcvars again. Both empty → fall back to the platform default generator (Visual Studio).
     std::filesystem::path NinjaExe;
     std::filesystem::path MsvcEnvBatch;
+
+    // SDK make program of the Ninja build (NativeBuildLock): it runs NinjaExe under the module's
+    // build lock, so the editor and an IDE that build one tree take turns.
+    std::filesystem::path BuildLockTool;
 
     // Logical name for the generated user-DLL target / output (e.g. "UserScripts").
     std::string ModuleName = "UserScripts";
@@ -117,6 +155,26 @@ inline std::filesystem::path EffectiveProjectDir(const NativeBuildConfig& config
 {
     return config.ProjectDir.empty() ? config.SourceDir : config.ProjectDir;
 }
+
+inline std::filesystem::path EffectiveActiveDir(const NativeBuildConfig& config)
+{
+    return config.ActiveDir.empty() ? (config.BuildDir / "active") : config.ActiveDir;
+}
+
+/// The cache variable of the generated project that names EffectiveActiveDir: every configure
+/// passes it, and the step after each link copies the module into that folder.
+inline constexpr const char* kActiveDirCacheVariable = "GE_NATIVE_ACTIVE_DIR";
+
+/// The cache variable of a Ninja tree that names the Ninja that the build lock tool runs.
+inline constexpr const char* kNinjaCacheVariable = "GE_NATIVE_NINJA";
+
+/// The build lock of a module: <EffectiveActiveDir>/NativeBuild.lock. Each build (through the build lock
+/// tool) and each configure holds it, so the editor, an IDE and a shell that build one tree take turns.
+inline constexpr const char* kNativeBuildLockFileName = "NativeBuild.lock";
+
+/// Set, to the lock file, in the environment of the children of a process that holds the build lock:
+/// a configure or a build under it does not take the lock again.
+inline constexpr const char* kLockHeldEnvironmentVariable = "GE_NATIVE_BUILD_LOCK";
 
 // Appends package-provided compile defines to a user-module build config.
 // Compile definitions are engine-ABI digest inputs (HashEngineAbiInputs), so the
@@ -136,7 +194,7 @@ struct NativeBuildResult
     bool        Registered  = false; // Register_v1 returned success
     std::string Output;             // merged build output (for the console)
     std::string Error;              // a one-line failure summary, empty on success
-    std::filesystem::path LoadedModulePath; // the shadow-copied DLL actually loaded
+    std::filesystem::path LoadedModulePath; // the stamped copy actually loaded
     std::string ModuleId;           // logical module whose result is being reported
     // True only when this result mapped a new module image and ran its registrars.
     // Cached callbacks for an image already mapped in this process leave it false.

@@ -49,6 +49,7 @@ WGPUTextureFormat ToWgpuTextureFormat(TextureFormat format)
     case TextureFormat::R11G11B10_FLOAT:      return WGPUTextureFormat_RG11B10Ufloat;
     case TextureFormat::RGB10A2_UNORM:        return WGPUTextureFormat_RGB10A2Unorm;
     case TextureFormat::R16_FLOAT:            return WGPUTextureFormat_R16Float;
+    case TextureFormat::R16_UNORM:            return WGPUTextureFormat_R16Unorm;
     case TextureFormat::R16G16_FLOAT:         return WGPUTextureFormat_RG16Float;
     case TextureFormat::R32_FLOAT:            return WGPUTextureFormat_R32Float;
     case TextureFormat::R32G32_FLOAT:         return WGPUTextureFormat_RG32Float;
@@ -109,6 +110,7 @@ TextureFormat FromWgpuTextureFormat(WGPUTextureFormat format)
     case WGPUTextureFormat_RG11B10Ufloat:         return TextureFormat::R11G11B10_FLOAT;
     case WGPUTextureFormat_RGB10A2Unorm:          return TextureFormat::RGB10A2_UNORM;
     case WGPUTextureFormat_R16Float:              return TextureFormat::R16_FLOAT;
+    case WGPUTextureFormat_R16Unorm:              return TextureFormat::R16_UNORM;
     case WGPUTextureFormat_RG16Float:             return TextureFormat::R16G16_FLOAT;
     case WGPUTextureFormat_R32Float:              return TextureFormat::R32_FLOAT;
     case WGPUTextureFormat_RG32Float:             return TextureFormat::R32G32_FLOAT;

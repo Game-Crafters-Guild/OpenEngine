@@ -7,10 +7,13 @@
 
 #include <gtest/gtest.h>
 
+#include <clocale>
 #include <cstdint>
 #include <iterator>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using GameEngine::Graph::FromJson;
@@ -25,6 +28,32 @@ using GameEngine::Graph::ValueKind;
 using GameEngine::Graph::kKindIdGameLogic;
 using GameEngine::Graph::kKindIdMaterial;
 using GameEngine::Graph::kModelFormatVersion;
+
+namespace
+{
+
+// Each word a bool value takes, with one byte replaced by every byte value: only the word's own letter, in either
+// ASCII case, keeps the word.
+void ExpectBoolWordsMatchInEitherAsciiCaseOnly(const char* locale)
+{
+    for (const std::string_view word : {"true", "yes", "on", "false", "no", "off"})
+    {
+        for (std::size_t at = 0; at < word.size(); ++at)
+        {
+            for (int byte = 0; byte <= 0xFF; ++byte)
+            {
+                std::string text(word);
+                text[at] = static_cast<char>(byte);
+                const bool sameLetter = byte == word[at] || byte == word[at] - 'a' + 'A';
+                GraphValue flag = false;
+                EXPECT_EQ(flag.AssignFromText(text), sameLetter) << locale << ": " << word << ", byte " << byte
+                                                                  << " at " << at;
+            }
+        }
+    }
+}
+
+} // namespace
 
 TEST(GraphValueTest, ScalarsRoundTripThroughAssignment)
 {
@@ -91,7 +120,42 @@ TEST(GraphValueTest, FloatParseTrimsAsciiSpaceAndRejectsJunk)
     EXPECT_EQ(GraphValue("++42").AsInt(-1), -1);
     EXPECT_EQ(GraphValue("42x").AsInt(-1), -1);
     EXPECT_TRUE(GraphValue(" true ").AsBool(false));
+    EXPECT_TRUE(GraphValue("\t\v true\f\r\n").AsBool(false));
     EXPECT_TRUE(GraphValue(" 1 ").AsBool(false));
+}
+
+// A byte over 127 is never a letter of a bool word, in any locale.
+TEST(GraphValueTest, BoolWordsMatchInEitherAsciiCaseOnly)
+{
+    ASSERT_STREQ(std::setlocale(LC_CTYPE, nullptr), "C");
+    ExpectBoolWordsMatchInEitherAsciiCaseOnly("C");
+}
+
+TEST(GraphValueTest, BoolWordsMatchInEitherAsciiCaseOnlyInALatin1Locale)
+{
+    const std::string previous = std::setlocale(LC_CTYPE, nullptr);
+    bool latin1 = false;
+    for (const char* name : {"en_US.ISO8859-1", "en_US.ISO-8859-1", ".1252"})
+        if (!latin1 && std::setlocale(LC_CTYPE, name) != nullptr)
+            latin1 = true;
+    if (latin1)
+        ExpectBoolWordsMatchInEitherAsciiCaseOnly("Latin-1");
+    std::setlocale(LC_CTYPE, previous.c_str());
+    if (!latin1)
+        GTEST_SKIP() << "this machine has no Latin-1 locale";
+}
+
+// 2^53 + 1 has no double, so only the whole-integer read keeps its last digit; the float fallback rounds it.
+TEST(GraphValueTest, IntTextReadsEveryDigitOfAnInt64)
+{
+    EXPECT_EQ(GraphValue("9007199254740993").AsInt(-1), 9007199254740993);
+    EXPECT_EQ(GraphValue("\t\v 9007199254740993\f\r\n").AsInt(-1), 9007199254740993);
+    EXPECT_EQ(GraphValue("+9007199254740993").AsInt(-1), 9007199254740993);
+    EXPECT_EQ(GraphValue("-9223372036854775807").AsInt(0), -9223372036854775807);
+
+    GraphValue integer = 0;
+    ASSERT_TRUE(integer.AssignFromText(" -9007199254740993 "));
+    EXPECT_EQ(integer.AsInt(), -9007199254740993);
 }
 
 TEST(GraphValueTest, AssignFromTextPreservesKind)
@@ -549,6 +613,22 @@ TEST(GraphSerializationTest, GlslJsonFenceRoundTripsAndKeepsTagsFirst)
 
     const std::string again = AppendAuthoringJsonFence(tags, ToJson(reloaded));
     EXPECT_EQ(ExtractAuthoringJson(again), extracted);
+}
+
+TEST(GraphSerializationTest, GlslJsonFenceWithCrLfLineEndsReadsItsJson)
+{
+    using GameEngine::Graph::ExtractAuthoringJson;
+
+    const std::string comments = "// GE-GRAPH-JSON-BEGIN\r\n// {\"a\": 1}\r\n// GE-GRAPH-JSON-END\r\n";
+    EXPECT_EQ(ExtractAuthoringJson(comments), std::optional<std::string>("{\"a\": 1}\n"));
+}
+
+TEST(GraphSerializationTest, GlslJsonFenceLinesReadWithOrWithoutTheCommentPrefix)
+{
+    using GameEngine::Graph::ExtractAuthoringJson;
+
+    const std::string comments = "GE-GRAPH-JSON-BEGIN\n//{\"a\": 1}\n  // GE-GRAPH-JSON-END\n";
+    EXPECT_EQ(ExtractAuthoringJson(comments), std::optional<std::string>("{\"a\": 1}\n"));
 }
 
 TEST(GraphSerializationTest, NamedExtensionsBucketSurvives)

@@ -300,6 +300,26 @@ bool WebGpuQueryPool::GetTimestampResult(uint32_t queryIndex, QueryResult& outRe
     return true;
 }
 
+bool WebGpuQueryPool::GetTimestampSpanTicks(uint32_t beginQuery, uint32_t endQuery,
+                                            uint64_t& outTicks) const
+{
+    if (m_Slots.empty() || beginQuery == kInvalidQuery || endQuery == kInvalidQuery)
+        return false;
+    const FrameSlot& slot = m_Slots[m_FrameIndex];
+    if (const auto alias = slot.Alias.find(beginQuery); alias != slot.Alias.end())
+        beginQuery = alias->second;
+    if (const auto alias = slot.Alias.find(endQuery); alias != slot.Alias.end())
+        endQuery = alias->second;
+    if (!slot.HaveResults || beginQuery >= slot.Values.size() || endQuery >= slot.Values.size())
+        return false;
+    const uint64_t beginTick = slot.Values[beginQuery];
+    const uint64_t endTick = slot.Values[endQuery];
+    if (endTick < beginTick)
+        return false;
+    outTicks = endTick - beginTick;
+    return true;
+}
+
 std::vector<QueryResult> WebGpuQueryPool::GetAllTimestampResults() const
 {
     std::vector<QueryResult> out;

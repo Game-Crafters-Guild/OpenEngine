@@ -27,6 +27,10 @@
 namespace GameEngine::WebLibrary
 {
 
+static_assert(kNoEntity == ECS::EntityHandle{}.Bits(), "the web interface's no-entity id is the core's invalid handle");
+// A web entity id holds the whole Bits() of the handle.
+static_assert(sizeof(ECS::EntityHandle) == sizeof(uint64_t), "a web entity id is EntityHandle::Bits(), whole");
+
 ECS::World* WorldForCall(std::string_view call)
 {
     if (RefuseAfterShutdown(call))
@@ -37,12 +41,13 @@ ECS::World* WorldForCall(std::string_view call)
     return world;
 }
 
-bool ResolveEntity(const ECS::World& world, uint32_t id, std::string_view call, ECS::EntityHandle& outEntity)
+bool ResolveEntity(const ECS::World& world, uint64_t id, std::string_view call, ECS::EntityHandle& outEntity)
 {
-    const ECS::EntityHandle entity(id);
+    const ECS::EntityHandle entity = ECS::EntityHandle::FromBits(id);
     if (!entity.IsValid() || !world.IsValid(entity))
     {
-        SetLastError("{}: entity {} does not exist (it was never created, or it was destroyed).", call, id);
+        SetLastError("{}: entity {} does not exist (it was never created, or it was destroyed).", call,
+                     entity.ToString());
         return false;
     }
     outEntity = entity;
@@ -67,7 +72,7 @@ bool SetEntityParent(ECS::World& world, ECS::EntityHandle child, ECS::EntityHand
         if (descendant == parent)
         {
             SetLastError("{}: entity {} is a descendant of entity {}; parenting it there would make a cycle.", call,
-                         parent.id, child.id);
+                         parent.ToString(), child.ToString());
             return false;
         }
     }
@@ -97,30 +102,30 @@ using namespace GameEngine::WebLibrary;
 extern "C"
 {
 
-/// Creates an entity with an identity Transform; kInvalidEntity on failure.
-EMSCRIPTEN_KEEPALIVE uint32_t ge_entity_create()
+/// Creates an entity with an identity Transform; kNoEntity on failure.
+EMSCRIPTEN_KEEPALIVE uint64_t ge_entity_create()
 {
     const AbiCallScope scope("ge_entity_create");
     if (scope.Refused())
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     if (RefuseWhileQueryRuns("ge_entity_create"))
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     ECS::World* world = WorldForCall("ge_entity_create");
     if (!world)
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     const ECS::EntityHandle entity = world->CreateEntity();
     if (!entity.IsValid())
     {
         SetLastError("ge_entity_create: the world could not create an entity.");
-        return ECS::kInvalidEntity;
+        return kNoEntity;
     }
     world->AddComponentImmediate(entity, Components::Transform{});
-    return entity.id;
+    return entity.Bits();
 }
 
 /// Writes the LocalBounds box (center, then half extents; six float32) to `out`. 1 when
 /// written, 0 when the entity has no LocalBounds, kFailed otherwise.
-EMSCRIPTEN_KEEPALIVE int32_t ge_entity_bounds(uint32_t entityId, float* out)
+EMSCRIPTEN_KEEPALIVE int32_t ge_entity_bounds(uint64_t entityId, float* out)
 {
     const AbiCallScope scope("ge_entity_bounds");
     if (scope.Refused())
@@ -146,7 +151,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_entity_bounds(uint32_t entityId, float* out)
 }
 
 /// Destroys the entity and its descendants.
-EMSCRIPTEN_KEEPALIVE int32_t ge_entity_destroy(uint32_t entityId)
+EMSCRIPTEN_KEEPALIVE int32_t ge_entity_destroy(uint64_t entityId)
 {
     const AbiCallScope scope("ge_entity_destroy");
     if (scope.Refused())
@@ -163,7 +168,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_entity_destroy(uint32_t entityId)
 
 /// Writes the ids of the entity's direct children to `out`, at most `capacity` of them, and returns
 /// how many it has (more than `capacity` means a larger buffer is needed); kFailed on failure.
-EMSCRIPTEN_KEEPALIVE int32_t ge_entity_children(uint32_t entityId, uint32_t* out, uint32_t capacity)
+EMSCRIPTEN_KEEPALIVE int32_t ge_entity_children(uint64_t entityId, uint64_t* out, uint32_t capacity)
 {
     const AbiCallScope scope("ge_entity_children");
     if (scope.Refused())
@@ -179,14 +184,14 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_entity_children(uint32_t entityId, uint32_t* out
     }
     const std::vector<ECS::EntityHandle> children = Components::ChildrenOf(*world, entity);
     for (std::size_t i = 0; i < children.size() && i < capacity; ++i)
-        out[i] = children[i].id;
+        out[i] = children[i].Bits();
     return static_cast<int32_t>(children.size());
 }
 
 /// Gives the entity a built-in mesh ("plane", "cube", "sphere" or "capsule", the unit-sized
 /// primitives the renderer registers at start-up) drawn with the engine's default material: a
 /// MeshRenderer bound to the registered GPU mesh and the mesh's LocalBounds, replacing any it had.
-EMSCRIPTEN_KEEPALIVE int32_t ge_entity_set_mesh(uint32_t entityId, const char* meshName)
+EMSCRIPTEN_KEEPALIVE int32_t ge_entity_set_mesh(uint64_t entityId, const char* meshName)
 {
     const AbiCallScope scope("ge_entity_set_mesh");
     if (scope.Refused())
@@ -217,8 +222,8 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_entity_set_mesh(uint32_t entityId, const char* m
     return kOk;
 }
 
-/// Reparents the entity; kInvalidEntity makes it a root.
-EMSCRIPTEN_KEEPALIVE int32_t ge_entity_parent(uint32_t entityId, uint32_t parentId)
+/// Reparents the entity; kNoEntity makes it a root.
+EMSCRIPTEN_KEEPALIVE int32_t ge_entity_parent(uint64_t entityId, uint64_t parentId)
 {
     const AbiCallScope scope("ge_entity_parent");
     if (scope.Refused())
@@ -230,7 +235,7 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_entity_parent(uint32_t entityId, uint32_t parent
     if (!world || !ResolveEntity(*world, entityId, "ge_entity_parent", entity))
         return kFailed;
     ECS::EntityHandle parent;
-    if (parentId != ECS::kInvalidEntity && !ResolveEntity(*world, parentId, "ge_entity_parent", parent))
+    if (parentId != kNoEntity && !ResolveEntity(*world, parentId, "ge_entity_parent", parent))
         return kFailed;
     return SetEntityParent(*world, entity, parent, "ge_entity_parent") ? kOk : kFailed;
 }

@@ -14,22 +14,28 @@ Three JSON asset types describe a retarget. All are GUID-keyed and hot-reload-wa
 | Type | Filename pattern | Where it lives | Purpose |
 |---|---|---|---|
 | `SkeletonProfile` | `*.profile.json` | Default: `Engine/Assets/SkeletonProfiles/HumanoidStandard.profile.json`, staged beside Editor/Player, or included in a packaged project manifest with its original GUID | The canonical humanoid bone set and reference T-pose that rigs map onto |
-| `HumanoidRig` | `*.humanoidrig.json` | Next to the model, named after it: `<model>.humanoidrig.json` | Per-model bone map, retarget pose, chains, attachments, and translation bones |
-| `RetargetMap` | `*.retargetmap.json` | Next to the target model: `<source>_to_<target>.retargetmap.json` | Source-to-target pairing: the two rigs, per-chain settings, and an op stack |
+| `HumanoidRig` | `*.humanoidrig.json` | Only for an edited rig: the file that **Edit rig** saves beside the model, named by the model's key `assets.model.humanoidRig`. A model's automatic rig has no file. | Per-model bone map, retarget pose, chains, attachments, and translation bones |
+| `RetargetMap` | `*.retargetmap.json` | Next to the target model: `<source>_to_<target>.retargetmap.json` | Source-to-target pairing: the two models (`sourceModelRef`, `targetModelRef`), per-chain settings, and an op stack |
 
 ## Import
 
-Importing a skinned model writes its `HumanoidRig` sidecar beside it. Bones are mapped to the profile by name, and the importer bakes a retarget pose: for each mapped bone whose bind rotation differs from the profile's T-pose, the rotation that takes the bind pose to the T-pose. A T-pose bind gets identity rotations. An A-pose bind gets the shoulder and arm corrections that let it drive a T-pose target.
+A skinned model works out its `HumanoidRig` each time it loads and keeps it; no file is written. Bones are mapped to the profile by name, and the importer bakes a retarget pose: for each mapped bone whose bind rotation differs from the profile's T-pose, the rotation that takes the bind pose to the T-pose. A T-pose bind gets identity rotations. An A-pose bind gets the shoulder and arm corrections that let it drive a T-pose target. A hand with a mapped finger base under it gets the turn that puts that finger along the arm. When a thumb base is also mapped, the turn also puts the thumb toward the body's front. Thus a hand bent at the wrist in the bind pose follows the clip's hand. The hand's rig row records how the importer turned it, in `handTurn`: `forearm` (no finger base), `fingers`, or `fingersAndThumb` (with the thumb's part of the turn in `handThumbRoll`). A clip plays a hand with the finger turn only when the clip's rig and the character's rig both record it. When only one of the two rigs records `fingers` or `fingersAndThumb`, that hand keeps its forearm's correction on both rigs. The hand turns toward its thumb only when both rigs record `fingersAndThumb`. A hand row without `handTurn` (a row baked from a clip frame, or reset in the inspector) is used as written.
 
-A sidecar the user has edited (`auto: false`) is never overwritten. A model whose `rigKind` import setting is `none` gets no sidecar, and a generated one is removed.
+When two bones match a limb, toe, or head slot, the importer takes the bone nearest under the bone of the slot above it: the hand slot takes `hand_l` under the lower arm, not a `socket_hand_l` under that hand. When no match hangs under that bone, the first match in skeleton order wins.
+
+A finger or thumb takes the side of the mapped hand it hangs under. A finger or thumb under no mapped hand takes the side its name gives. When a skeleton has two bones with one name (for example `Thumb_01` under each hand), the rig row stores `sourceBoneOccurrence`: which bone of that name it maps, counted from 0 in skeleton order. A row without it maps the first bone of that name. The value is a whole number from 0: any other value stops the rig file from loading, and a value past the count of bones of that name maps no bone and logs a warning. In the inspector, a row whose name another row also maps shows this number, labeled Bone #, beside the name, and you can change it. An automatic rig is derived again at each load. If you edit a rig by hand and then export the model again with its bones in a new order, set those numbers again in the inspector, or click **Use automatic rig** on the model's Rig tab so that the model derives its rig again.
+
+To correct a rig, click **Edit rig** on the model's Rig tab. It saves the model's rig to `<model>.humanoidrig.json` beside the model, sets the model's key `assets.model.humanoidRig` to that file, and opens the file in the Inspector. The model then uses the file's rig, and an edit of the file reaches every loaded model that names it on the next frame, also a model that no character uses yet. **Use automatic rig** clears the key; the file stays in the project. Undo (Ctrl+Z) reverses each button: the undo of **Edit rig** clears the key and keeps the file. An export ships the file with its model. When the key names a file that is not in the project, the model has no rig and its load gives one error that names the model and the file, and an export stops with one error that names the scene, the model and the file. A model whose `rigKind` import setting is `none` gets no rig.
+
+A retarget map file is refused when it does not load or does not name its two models (`sourceModelRef`, `targetModelRef`). A refused file is not used: the character is retargeted with the map that the engine builds in memory, as if the file were not there, and one error names the file and both fixes. To use the file, set `sourceModelRef` and `targetModelRef` in the file to the GUIDs that the error names, or delete the file, and the engine builds the map itself. For a file that does not load, correct the file first: its load error gives the reason. After the file reloads, a character that starts later uses it.
 
 ## Auto-bootstrap
 
 Assigning a clip to an entity whose skeleton the clip was not authored on sets up retargeting without a dialog. When the clip's source model differs from the entity's model and the clip's bone indices do not match the entity's skeleton, the animation system:
 
-1. loads the target model's `HumanoidRig`, importing it if needed;
-2. loads the source model's `HumanoidRig`, which must already exist (it is written when the source model is imported);
-3. loads `<source>_to_<target>.retargetmap.json` next to the target model, or creates and saves it;
+1. takes the target model's `HumanoidRig`, and loads the model if it is not loaded;
+2. takes the source model's `HumanoidRig` in the same way;
+3. uses `<source>_to_<target>.retargetmap.json` next to the target model when that file exists and is not refused; otherwise it builds the map in memory and writes no file;
 4. adds a `HumanoidRetargeterComponent` to the entity.
 
 Each skeleton-and-clip pair is tried once until its assets or the world change. A clip authored on the entity's own skeleton plays through the normal animation path, with no component.

@@ -3,7 +3,7 @@
 # and links against the GameEngine SDK.
 
 cmake_minimum_required(VERSION 3.25)
-project("@GE_GAME_NAME@" LANGUAGES CXX)
+project("@GE_FILE_SAFE_GAME_NAME@" LANGUAGES CXX)
 
 # Find the GameEngine SDK
 find_package(GameEngine REQUIRED PATHS "@GE_SDK_CMAKE_DIR@" NO_DEFAULT_PATH)
@@ -33,13 +33,6 @@ endif()
 
 target_link_libraries(Player PRIVATE GameEngine::Engine)
 target_compile_features(Player PUBLIC cxx_std_20)
-
-# Windows: the engine headers use std::numeric_limits<>::max()/min() and
-# std::max/min; <windows.h> (pulled in transitively) defines max()/min() macros
-# unless NOMINMAX is set, which breaks those calls (C2589/C2059).
-if(WIN32)
-    target_compile_definitions(Player PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
 
 # Include paths for user headers found in asset mounts
 set(PLAYER_INCLUDE_DIRS

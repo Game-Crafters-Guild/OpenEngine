@@ -5,7 +5,9 @@
 // holds the picture at its fixed size with the name and one line of text beside it,
 // the closed header keeps the height of every other field, and a list without
 // pictures keeps its text rows. An entry of a list that fits its content stays on
-// one line, and an entry wider than the window ends in an ellipsis.
+// one line, and an entry wider than the window ends in an ellipsis. A text row's
+// name and description touch, with more space around the pair than inside it, and
+// the description of the hovered row reads on its plate.
 
 #include "IsolatedUIFixture.h"
 #include "UIRgTestHarness.h"
@@ -13,9 +15,13 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Core/ApplicationPaths.h"
+#include "FileSystem/FileReadQueue.h"
+#include "Input/KeyCodes.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/ScrollView.h"
+#include "UI/Internal/DropdownAccess.h"
 #include "UI/ITextMeasurable.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/Registration/ElementRegistration.h"
@@ -24,6 +30,9 @@
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -46,6 +55,8 @@ constexpr float kPictureGap = 10.0f;
 // The header's picture, sized to its text line.
 constexpr float kHeaderPictureWidth = 24.0f;
 constexpr float kHeaderPictureHeight = 16.0f;
+// The padding above and below a text row's name and description pair, inside its column.
+constexpr float kTextPairPadding = 2.0f;
 constexpr float kTolerance = 0.5f;
 
 std::string ReadStagedFile(const char* relative)
@@ -56,6 +67,40 @@ std::string ReadStagedFile(const char* relative)
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
+}
+
+// The low byte of `value` as a linear-light channel (the sRGB transfer of WCAG 2).
+float LinearChannel(uint32_t value)
+{
+    const float encoded = static_cast<float>(value & 0xFFu) / 255.0f;
+    return encoded <= 0.03928f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+}
+
+// WCAG relative luminance of an opaque ARGB color.
+float RelativeLuminance(uint32_t argb)
+{
+    return 0.2126f * LinearChannel(argb >> 16) + 0.7152f * LinearChannel(argb >> 8) + 0.0722f * LinearChannel(argb);
+}
+
+// `top` (ARGB, its alpha times `opacity`) drawn over the opaque `bottom`.
+uint32_t Over(uint32_t top, uint32_t bottom, float opacity = 1.0f)
+{
+    const float alpha = static_cast<float>(top >> 24) / 255.0f * opacity;
+    uint32_t out = 0xFF000000u;
+    for (int shift = 0; shift <= 16; shift += 8)
+    {
+        const float a = static_cast<float>((top >> shift) & 0xFFu);
+        const float b = static_cast<float>((bottom >> shift) & 0xFFu);
+        out |= static_cast<uint32_t>(std::lround(a * alpha + b * (1.0f - alpha))) << shift;
+    }
+    return out;
+}
+
+float ContrastRatio(uint32_t first, uint32_t second)
+{
+    const float a = RelativeLuminance(first);
+    const float b = RelativeLuminance(second);
+    return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f);
 }
 
 UIElement* ChildWithClass(const UIElement& parent, const char* className)
@@ -99,7 +144,8 @@ class PictureDropdownFixture
         }
 
         m_Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(2);
-        if (!m_Assets.Initialize(assetRoot, m_Pool.get(), scratch / "AssetDatabase.assetdb",
+        m_ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*m_Pool);
+        if (!m_Assets.Initialize(assetRoot, m_ReadQueue.get(), scratch / "AssetDatabase.assetdb",
                                  scratch / ".Cache" / "AssetDatabase"))
         {
             *failure = "AssetManager init failed";
@@ -165,6 +211,16 @@ class PictureDropdownFixture
         }
     }
 
+    // Puts the pointer over the middle of `element` and lets the hover settle.
+    void PointAt(const UIElement& element)
+    {
+        m_Ui->OnMouseMove(element.GetLayoutX() + 0.5f * element.GetLayoutWidth(),
+                          element.GetLayoutY() + 0.5f * element.GetLayoutHeight());
+        Settle();
+    }
+
+    UIManager& Manager() { return *m_Ui; }
+
     Dropdown* Pictures = nullptr;
     Dropdown* Plain = nullptr;
 
@@ -173,6 +229,7 @@ class PictureDropdownFixture
     SharedDeviceReleaseRetirement m_ReleaseRetirement;
     Rendering::IDevice* m_Device = nullptr;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     AssetManager m_Assets;
     std::unique_ptr<UiRgHarness> m_Rg;
     std::unique_ptr<UIManager> m_Ui;
@@ -197,7 +254,7 @@ TEST(ShippedDropdownPictureRowTests, APictureRowShowsThePictureWithTheTextBeside
 {
     PICTURE_DROPDOWN_FIXTURE(fixture);
 
-    const auto& rows = fixture.Pictures->GetItemsContainer()->GetChildren();
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Pictures);
     ASSERT_EQ(rows.size(), 2u);
     const char* pictures[] = {"probe-picture-vivid", "probe-picture-physical"};
     const char* names[] = {"Vivid", "Physical"};
@@ -252,7 +309,7 @@ TEST(ShippedDropdownPictureRowTests, TheOptionColorLandsOnTheName)
     fixture.Pictures->OpenMenuUi();
     fixture.Settle();
 
-    const auto& rows = fixture.Pictures->GetItemsContainer()->GetChildren();
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Pictures);
     ASSERT_EQ(rows.size(), 2u);
     const UIElement* column = ChildWithClass(*rows[1], "dropdown-item-text");
     ASSERT_NE(column, nullptr);
@@ -282,9 +339,9 @@ TEST(ShippedDropdownPictureRowTests, AListWithoutPicturesKeepsItsTextRows)
 {
     PICTURE_DROPDOWN_FIXTURE(fixture);
 
-    const auto& rows = fixture.Plain->GetItemsContainer()->GetChildren();
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Plain);
     ASSERT_EQ(rows.size(), 2u);
-    for (const auto& row : rows)
+    for (const Label* row : rows)
     {
         EXPECT_FALSE(row->HasClass("dropdown-item-picture"));
         EXPECT_TRUE(row->GetChildren().empty()) << "a text row is its own text";
@@ -306,7 +363,7 @@ TEST(ShippedDropdownPictureRowTests, AnAutoWidthListShowsEachEntryOnOneLine)
     fixture.Plain->OpenMenuUi();
     fixture.Settle();
 
-    const auto& rows = fixture.Plain->GetItemsContainer()->GetChildren();
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Plain);
     ASSERT_EQ(rows.size(), 2u);
     EXPECT_NEAR(rows[1]->GetLayoutHeight(), rows[0]->GetLayoutHeight(), kTolerance) << "the long entry wrapped";
 }
@@ -326,16 +383,16 @@ TEST(ShippedDropdownPictureRowTests, AnEntryWiderThanTheWindowEndsInAnEllipsis)
     fixture.Settle();
 
     // The fixture's window is 800 px wide.
-    const auto& plainRows = fixture.Plain->GetItemsContainer()->GetChildren();
+    const auto& plainRows = DropdownAccess::ItemRows(*fixture.Plain);
     ASSERT_EQ(plainRows.size(), 2u);
     EXPECT_LE(fixture.Plain->GetItemsContainer()->GetWindowRect().Right(), 800.0f + kTolerance);
     EXPECT_NEAR(plainRows[1]->GetLayoutHeight(), plainRows[0]->GetLayoutHeight(), kTolerance) << "the entry wrapped";
-    const auto* plainRow = dynamic_cast<const Label*>(plainRows[1].get());
+    const Label* plainRow = plainRows[1];
     ASSERT_NE(plainRow, nullptr);
     ASSERT_NE(plainRow->GetTextMeasurable(), nullptr);
     EXPECT_TRUE(plainRow->GetTextMeasurable()->WasLastRunEllipsized()) << "a text row ends in an ellipsis";
 
-    const auto& pictureRows = fixture.Pictures->GetItemsContainer()->GetChildren();
+    const auto& pictureRows = DropdownAccess::ItemRows(*fixture.Pictures);
     ASSERT_EQ(pictureRows.size(), 1u);
     EXPECT_LE(fixture.Pictures->GetItemsContainer()->GetWindowRect().Right(), 800.0f + kTolerance);
     const UIElement* column = ChildWithClass(*pictureRows[0], "dropdown-item-text");
@@ -344,4 +401,198 @@ TEST(ShippedDropdownPictureRowTests, AnEntryWiderThanTheWindowEndsInAnEllipsis)
     ASSERT_NE(name, nullptr);
     ASSERT_NE(name->GetTextMeasurable(), nullptr);
     EXPECT_TRUE(name->GetTextMeasurable()->WasLastRunEllipsized()) << "the name of a picture row ends in an ellipsis";
+}
+
+TEST(ShippedDropdownPictureRowTests, ATextRowWithADescriptionShowsItUnderTheName)
+{
+    PICTURE_DROPDOWN_FIXTURE(fixture);
+    fixture.Plain->SetAutoWidthPopup(true);
+    fixture.Plain->SetOptions({{"auto", "Auto", {}, {}, {}, "Picks by the brush position."}, {"a", "Target A"}});
+    fixture.Plain->CloseMenuUi();
+    fixture.Plain->OpenMenuUi();
+    fixture.Settle();
+
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Plain);
+    ASSERT_EQ(rows.size(), 2u);
+    const UIElement* column = ChildWithClass(*rows[0], "dropdown-item-text");
+    ASSERT_NE(column, nullptr) << "the row with a description has no text column";
+    auto* name = dynamic_cast<const Label*>(ChildWithClass(*column, "dropdown-item-label"));
+    auto* description = dynamic_cast<const Label*>(ChildWithClass(*column, "dropdown-item-description"));
+    ASSERT_NE(name, nullptr);
+    ASSERT_NE(description, nullptr);
+    EXPECT_EQ(name->GetText(), "Auto");
+    EXPECT_EQ(description->GetText(), "Picks by the brush position.");
+    EXPECT_GE(description->GetLayoutY(), name->GetLayoutY() + name->GetLayoutHeight() - kTolerance);
+    EXPECT_LT(description->GetLayoutHeight(), 1.5f * name->GetLayoutHeight()) << "the description wrapped";
+    EXPECT_GE(description->GetResolvedStyle().Visual.FontSize, 12.0f);
+    EXPECT_GT(rows[0]->GetLayoutHeight(), rows[1]->GetLayoutHeight()) << "the description has no line of its own";
+    EXPECT_TRUE(rows[1]->GetChildren().empty()) << "a row without a description is its own text";
+}
+
+TEST(ShippedDropdownPictureRowTests, ATextRowsNameAndDescriptionReadAsOnePair)
+{
+    PICTURE_DROPDOWN_FIXTURE(fixture);
+    fixture.Plain->SetAutoWidthPopup(true);
+    fixture.Plain->SetOptions({{"auto", "Auto", {}, {}, {}, "Picks by the brush position."}, {"a", "Target A"}});
+    fixture.Plain->CloseMenuUi();
+    fixture.Plain->OpenMenuUi();
+    fixture.Settle();
+
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Plain);
+    ASSERT_EQ(rows.size(), 2u);
+    const UIElement* column = ChildWithClass(*rows[0], "dropdown-item-text");
+    ASSERT_NE(column, nullptr);
+    const UIElement* name = ChildWithClass(*column, "dropdown-item-label");
+    const UIElement* description = ChildWithClass(*column, "dropdown-item-description");
+    ASSERT_NE(name, nullptr);
+    ASSERT_NE(description, nullptr);
+
+    // No gap inside the pair, and padding above and below it inside its column.
+    const float nameBottom = name->GetLayoutY() + name->GetLayoutHeight();
+    EXPECT_NEAR(description->GetLayoutY(), nameBottom, kTolerance) << "a gap between the name and its description";
+    EXPECT_NEAR(name->GetLayoutY() - column->GetLayoutY(), kTextPairPadding, kTolerance);
+    const float descriptionBottom = description->GetLayoutY() + description->GetLayoutHeight();
+    const float columnBottom = column->GetLayoutY() + column->GetLayoutHeight();
+    EXPECT_NEAR(columnBottom - descriptionBottom, kTextPairPadding, kTolerance);
+    // So the space between two rows is larger than the space inside the pair.
+    EXPECT_GT(rows[1]->GetLayoutY() - descriptionBottom, description->GetLayoutY() - nameBottom + kTolerance);
+}
+
+// The line under a choice's name explains the choice, so it reads on the one row the user is about
+// to choose: on the hovered row's accent plate it keeps at least the 4.5:1 contrast of body text.
+TEST(ShippedDropdownPictureRowTests, TheLineUnderTheHoveredChoiceReadsOnItsPlate)
+{
+    PICTURE_DROPDOWN_FIXTURE(fixture);
+    fixture.Plain->SetOptions({{"time", "After a time", {}, {}, {}, "Fires after the state runs for Time."},
+                               {"event", "On an event", {}, {}, {}, "Fires when the agent gets the Event."}});
+    fixture.Plain->CloseMenuUi();
+    fixture.Plain->OpenMenuUi();
+    fixture.Settle();
+
+    const UIElement* items = fixture.Plain->GetItemsContainer();
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Plain);
+    ASSERT_EQ(rows.size(), 2u);
+    const UIElement* column = ChildWithClass(*rows[0], "dropdown-item-text");
+    ASSERT_NE(column, nullptr);
+    const UIElement* description = ChildWithClass(*column, "dropdown-item-description");
+    ASSERT_NE(description, nullptr);
+    fixture.PointAt(*rows[0]);
+
+    const uint32_t popup = Over(items->GetResolvedStyle().Visual.BackgroundColor, 0xFF000000u);
+    const uint32_t plate = Over(rows[0]->GetResolvedStyle().Visual.BackgroundColor, popup);
+    ASSERT_NE(plate, popup) << "the pointed-at row shows no plate; the test is vacuous";
+    const VisualStyle& line = description->GetResolvedStyle().Visual;
+    const uint32_t text = Over(line.Color, plate, line.Opacity);
+    EXPECT_GE(ContrastRatio(text, plate), 4.5f) << "the line under the hovered choice does not read on its plate";
+}
+
+// Stepping with the arrow keys paints the same accent plate and legible description contrast on the active row.
+TEST(ShippedDropdownPictureRowTests, AKeyboardHighlightedRowReadsOnItsAccentPlate)
+{
+    PICTURE_DROPDOWN_FIXTURE(fixture);
+    fixture.Plain->SetOptions({{"time", "After a time", {}, {}, {}, "Fires after the state runs for Time."},
+                               {"event", "On an event", {}, {}, {}, "Fires when the agent gets the Event."}});
+    fixture.Plain->CloseMenuUi();
+    fixture.Manager().FocusElement(fixture.Plain);
+    fixture.Plain->OpenMenuUi();
+    fixture.Settle();
+
+    constexpr int kKeyActionPress = 1;
+    fixture.Manager().OnKey(Input::kKeyCode_Down, kKeyActionPress, 0);
+    fixture.Settle();
+
+    const UIElement* items = fixture.Plain->GetItemsContainer();
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Plain);
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_TRUE(rows[1]->HasClass("dropdown-item-highlighted"));
+    const UIElement* column = ChildWithClass(*rows[1], "dropdown-item-text");
+    ASSERT_NE(column, nullptr);
+    const UIElement* description = ChildWithClass(*column, "dropdown-item-description");
+    ASSERT_NE(description, nullptr);
+
+    const uint32_t popup = Over(items->GetResolvedStyle().Visual.BackgroundColor, 0xFF000000u);
+    const uint32_t plate = Over(rows[1]->GetResolvedStyle().Visual.BackgroundColor, popup);
+    ASSERT_NE(plate, popup) << "the keyboard-highlighted row shows no plate";
+    const VisualStyle& line = description->GetResolvedStyle().Visual;
+    const uint32_t text = Over(line.Color, plate, line.Opacity);
+    EXPECT_GE(ContrastRatio(text, plate), 4.5f) << "the highlighted row description does not read on its plate";
+}
+
+// One row of an open list is lit. The list opens with its selected row lit, a pointer that moves onto a row lights that
+// row, and when the keys move the light away, the row under the still pointer shows no plate and keeps the look of its
+// kind: an action row keeps its accent text.
+TEST(ShippedDropdownPictureRowTests, OneRowOfAnOpenListIsLit)
+{
+    PICTURE_DROPDOWN_FIXTURE(fixture);
+    Dropdown::Option make{"new", "New Target"};
+    make.action = true;
+    fixture.Plain->CloseMenuUi();
+    // The field keeps its own height, as in an inspector row, so its list opens into the window below it.
+    fixture.Plain->Style()
+        .Set(Style::Position, PositionType::Absolute)
+        .Set(Style::PositionLeft, StyleLength::Px(40.0f))
+        .Set(Style::PositionTop, StyleLength::Px(20.0f))
+        .Set(Style::Width, StyleLength::Px(220.0f));
+    fixture.Plain->SetOptions({{"a", "Target A"}, {"b", "Target B"}, make}, 0);
+    fixture.Settle();
+    fixture.Manager().FocusElement(fixture.Plain);
+    fixture.Plain->OpenMenuUi();
+    fixture.Settle();
+
+    const auto& rows = DropdownAccess::ItemRows(*fixture.Plain);
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_TRUE(rows[0]->HasClass("dropdown-item-highlighted")) << "the selected row is not lit when the list opens";
+    const Label& action = *rows[2];
+    const uint32_t accent = action.GetResolvedStyle().Visual.Color;
+
+    fixture.PointAt(action);
+    EXPECT_TRUE(action.HasClass("dropdown-item-highlighted")) << "the row under the moved pointer is not lit";
+    EXPECT_FALSE(rows[0]->HasClass("dropdown-item-highlighted")) << "two rows hold the highlight";
+    const uint32_t lit = action.GetResolvedStyle().Visual.BackgroundColor;
+    ASSERT_NE(lit >> 24, 0u) << "the lit row has no plate; the test is vacuous";
+
+    constexpr int kKeyActionPress = 1;
+    fixture.Manager().OnKey(Input::kKeyCode_Up, kKeyActionPress, 0);
+    fixture.Settle();
+    ASSERT_TRUE(rows[1]->HasClass("dropdown-item-highlighted"));
+    EXPECT_EQ(rows[1]->GetResolvedStyle().Visual.BackgroundColor, lit) << "the row the keys moved to is not lit";
+    EXPECT_EQ(action.GetResolvedStyle().Visual.BackgroundColor >> 24, 0u) << "the row under the pointer is lit too";
+    EXPECT_EQ(action.GetResolvedStyle().Visual.Color, accent) << "the action row lost its accent under the pointer";
+}
+
+// With shipped editor CSS, a long dropdown in the lower half opens upward inside the window and scrolls vertically only.
+TEST(ShippedDropdownPictureRowTests, ALongShippedListStaysInsideTheWindowAndScrollsVerticallyOnly)
+{
+    PICTURE_DROPDOWN_FIXTURE(fixture);
+    constexpr int kOptionCount = 24;
+    std::vector<std::string> labels;
+    labels.reserve(kOptionCount);
+    for (int index = 0; index < kOptionCount; ++index)
+        labels.push_back("Debug Mode Entry " + std::to_string(index));
+
+    fixture.Plain->CloseMenuUi();
+    fixture.Plain->Style()
+        .Set(Style::Position, PositionType::Absolute)
+        .Set(Style::PositionLeft, StyleLength::Px(40.0f))
+        .Set(Style::PositionTop, StyleLength::Px(360.0f))
+        .Set(Style::Width, StyleLength::Px(220.0f));
+    fixture.Plain->SetOptionsFromLabels(labels, 0);
+    fixture.Settle();
+
+    fixture.Plain->OpenMenuUi();
+    fixture.Settle();
+
+    ASSERT_TRUE(fixture.Plain->HasClass("open-upward"));
+    const Mathematics::Rect headerBox = fixture.Plain->GetWindowRect();
+    const Mathematics::Rect popupBox = fixture.Plain->GetItemsContainer()->GetWindowRect();
+    EXPECT_GE(popupBox.Y, 0.0f);
+    EXPECT_LE(popupBox.Bottom(), headerBox.Y + kTolerance);
+
+    ScrollView* scroll = DropdownAccess::ItemsScrollView(*fixture.Plain);
+    ASSERT_NE(scroll, nullptr);
+    EXPECT_GT(scroll->GetContentHeight(), scroll->GetViewportHeight());
+    ASSERT_NE(scroll->GetVerticalScrollbar(), nullptr);
+    EXPECT_NE(scroll->GetVerticalScrollbar()->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+    ASSERT_NE(scroll->GetHorizontalScrollbar(), nullptr);
+    EXPECT_EQ(scroll->GetHorizontalScrollbar()->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
 }

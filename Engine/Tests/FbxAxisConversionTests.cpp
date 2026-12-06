@@ -12,7 +12,10 @@
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "BlendAxisConversion.h"
 #include "FbxAxisConversion.h"
+#include "FbxTestFiles.h"
 #include "GltfAxisConversion.h"
+#include "Mathematics/Vector3.h"
+#include "MeshWindingSummary.h"
 #include "ModelAxisConversion.h"
 #include "ModelAssetFbxTestAccess.h"
 #include "StagedTestPaths.h"
@@ -20,6 +23,7 @@
 #include <ufbx.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -567,6 +571,18 @@ TEST(FbxAxisConversion, LegacyNegZFrontFlipsZ)
     EXPECT_NEAR(front.z, -1.0, 1e-6);
 }
 
+// The clips of an FBX name that FBX as their model: its GUID and its path.
+TEST(FbxAxisConversion, EmbeddedClipNamesItsModel)
+{
+    ModelAsset model(GUID::Generate(), "Characters/plus_z_translate.fbx");
+    ASSERT_TRUE(LoadFixture(IsolatedPlusZTranslateAscii(), FbxLoaderOptions{}, model));
+    auto& clips = GameEngine::Engine::Renderer::ClipStore::Instance();
+    const auto clip = clips.Get(clips.GetIndexIfPresent(ModelAsset::DeriveEmbeddedClipGuid(model.GetGUID(), 0)));
+    ASSERT_TRUE(clip);
+    EXPECT_EQ(clip->GetSourceModel().guid, model.GetGUID());
+    EXPECT_EQ(clip->GetSourceModel().path, "Characters/plus_z_translate.fbx");
+}
+
 TEST(FbxAxisConversion, IsolatedAsciiClipKeysKeepPlusZFront)
 {
     const Vector<uint8> bytes = IsolatedPlusZTranslateAscii();
@@ -602,14 +618,11 @@ TEST(FbxAxisConversion, ClipKeysMatchEngineConversionNotLegacyNegZ_Sheep)
     ASSERT_NO_FATAL_FAILURE(ExpectClipKeysUseEngineConversion(bytes, path));
 }
 
-TEST(FbxAxisConversion, ClipKeysMatchEngineConversionNotLegacyNegZ_SyntyWalk)
+// The written walk: a humanoid in meters whose hip strides along +Z.
+TEST(FbxAxisConversion, ClipKeysMatchEngineConversionNotLegacyNegZ_WrittenWalk)
 {
-    const auto path = LicensedFbx("A_Walk_F_Masc.fbx");
-    if (path.empty())
-        GTEST_SKIP() << "A_Walk_F_Masc.fbx not in Assets/Models/FBXTest";
-    Vector<uint8> bytes;
-    ASSERT_TRUE(ReadAllBytes(path, bytes)) << path.string();
-    ASSERT_NO_FATAL_FAILURE(ExpectClipKeysUseEngineConversion(bytes, path));
+    const Vector<uint8> bytes = GameEngine::TestFiles::WalkingHumanoidFbx(GameEngine::TestFiles::kFbxSourceHumanoid);
+    ASSERT_NO_FATAL_FAILURE(ExpectClipKeysUseEngineConversion(bytes, "walk.fbx"));
 }
 
 TEST(FbxAxisConversion, FormatFromPathClassifiesExtensions)
@@ -621,6 +634,9 @@ TEST(FbxAxisConversion, FormatFromPathClassifiesExtensions)
     EXPECT_EQ(ModelAsset::FormatFromPath("mesh.blend"), ModelFormat::BLEND);
     EXPECT_EQ(ModelAsset::FormatFromPath("mesh.obj"), ModelFormat::OBJ);
     EXPECT_EQ(ModelAsset::FormatFromPath("mesh.png"), ModelFormat::Unknown);
+    // A name outside ASCII is read without the code page: only the extension decides.
+    EXPECT_EQ(ModelAsset::FormatFromPath(std::filesystem::path(u8"mesh.ЖЖ")), ModelFormat::Unknown);
+    EXPECT_EQ(ModelAsset::FormatFromPath(std::filesystem::path(u8"ЖЖ.FBX")), ModelFormat::FBX);
 }
 
 TEST(FbxAxisConversion, UsesAxisImportOptionsForFbxGltfBlendNotObj)
@@ -1063,4 +1079,115 @@ TEST(FbxAxisConversion, StagingDecodeDoesNotReplaceLiveClipsUntilAdopt)
     ASSERT_NE(adopted, nullptr);
     EXPECT_NE(adopted.get(), livePtr)
         << "AdoptReloadedPayload publishes the staged clip replacements";
+}
+
+// Every imported FBX triangle's index-order normal cross(p1 - p0, p2 - p0) agrees with its three
+// corner vertex normals across source coordinate frames and mirroring options.
+TEST(FbxAxisConversion, LoadFbxTriangleWindingMatchesVertexNormalsAcrossAxisConversions)
+{
+    constexpr float kFlatCubeMinCosine = 0.999f;
+    struct SourceFrameCase
+    {
+        const char* Label;
+        int UpAxis;
+        int UpSign;
+        int FrontAxis;
+        int FrontSign;
+        int CoordAxis;
+        int CoordSign;
+    };
+    constexpr std::array<SourceFrameCase, 2> kSourceFrames = {{
+        {"Y-up +Z-front RH", 1, 1, 2, 1, 0, 1},
+        {"Z-up -Y-front RH", 2, 1, 1, -1, 0, 1},
+    }};
+    struct MirrorCase
+    {
+        const char* Label;
+        bool MirrorX;
+        bool MirrorY;
+        bool MirrorZ;
+        bool BakeRotation;
+        bool ExpectedReverseWinding;
+    };
+    constexpr std::array<MirrorCase, 5> kMirrorCases = {{
+        {"default MirrorX", true, false, false, false, true},
+        {"no mirror", false, false, false, false, false},
+        {"double mirror XY", true, true, false, false, false},
+        {"triple mirror XYZ", true, true, true, false, true},
+        {"default MirrorX with bake rotation", true, false, false, true, true},
+    }};
+
+    for (const SourceFrameCase& frame : kSourceFrames)
+    {
+        const Vector<uint8> bytes = GameEngine::TestFiles::ClosedUnitCubeFbxAscii(
+            frame.UpAxis, frame.UpSign, frame.FrontAxis, frame.FrontSign, frame.CoordAxis, frame.CoordSign);
+
+        ufbx_load_opts inspectOptions{};
+        inspectOptions.load_external_files = false;
+        inspectOptions.ignore_missing_external_files = true;
+        ufbx_error inspectError{};
+        ufbx_scene* inspectScene = ufbx_load_memory(bytes.data(), bytes.size(), &inspectOptions, &inspectError);
+        ASSERT_NE(inspectScene, nullptr) << frame.Label;
+        const ufbx_coordinate_axes parsedAxes = inspectScene->settings.axes;
+        ufbx_free_scene(inspectScene);
+
+        for (const MirrorCase& mirrorCase : kMirrorCases)
+        {
+            FbxLoaderOptions options = DefaultFbxOptions();
+            options.Axis.MirrorAxis[0] = mirrorCase.MirrorX;
+            options.Axis.MirrorAxis[1] = mirrorCase.MirrorY;
+            options.Axis.MirrorAxis[2] = mirrorCase.MirrorZ;
+            if (mirrorCase.BakeRotation)
+            {
+                options.Axis.BakeRotationDeg[0] = 90.0f;
+                options.Axis.BakeRotationAxisEnabled[0] = true;
+                options.Axis.BakeRotationDeg[1] = 45.0f;
+                options.Axis.BakeRotationAxisEnabled[1] = true;
+            }
+
+            const std::string traceLabel = std::string(frame.Label) + " / " + mirrorCase.Label;
+            const AxisConversion conversion = GameEngine::FbxImport::MakeEngineConversion(parsedAxes, options);
+            EXPECT_EQ(conversion.reverseWinding, mirrorCase.ExpectedReverseWinding) << traceLabel;
+
+            ModelAsset asset(GUID::Generate(), "unit_cube.fbx");
+            ASSERT_TRUE(LoadFixture(bytes, options, asset)) << traceLabel;
+            ASSERT_EQ(asset.GetMeshCount(), 1u) << traceLabel;
+            const GameEngine::Mesh& mesh = asset.GetMesh(0);
+            ASSERT_EQ(mesh.Indices.size(), 36u) << traceLabel;
+
+            const GameEngine::TestUtils::MeshWindingSummary summary =
+                GameEngine::TestUtils::ExpectTrianglesFaceVertexNormals(mesh, traceLabel);
+            GameEngine::TestUtils::ExpectTrianglesFaceOutwardFromOrigin(mesh, traceLabel);
+            EXPECT_EQ(summary.TriangleCount, 12u) << traceLabel;
+            EXPECT_EQ(summary.DegenerateTriangles, 0u) << traceLabel;
+            EXPECT_GT(summary.MinimumCornerCosine, kFlatCubeMinCosine) << traceLabel;
+        }
+    }
+}
+
+// The committed Maya ASCII fixture carries authored per-corner normals; every imported triangle
+// must face those normals with both mirroring on and mirroring off.
+TEST(FbxAxisConversion, MayaFixtureTriangleWindingMatchesAuthoredNormals)
+{
+    const std::filesystem::path fixture = MayaLodAsciiFixture();
+    ASSERT_TRUE(std::filesystem::exists(fixture)) << fixture.string();
+
+    Vector<uint8> bytes;
+    ASSERT_TRUE(ReadAllBytes(fixture, bytes));
+
+    for (const bool mirrorX : {true, false})
+    {
+        FbxLoaderOptions options = DefaultFbxOptions();
+        options.Axis.MirrorAxis[0] = mirrorX;
+        ModelAsset asset(GUID::Generate(), fixture);
+        ASSERT_TRUE(LoadFixture(bytes, options, asset));
+        ASSERT_GT(asset.GetMeshCount(), 0u);
+        for (GameEngine::uint32 meshIndex = 0; meshIndex < asset.GetMeshCount(); ++meshIndex)
+        {
+            const std::string label =
+                std::string(mirrorX ? "Maya fixture (MirrorX on) mesh " : "Maya fixture (MirrorX off) mesh ") +
+                std::to_string(meshIndex);
+            GameEngine::TestUtils::ExpectTrianglesFaceVertexNormals(asset.GetMesh(meshIndex), label);
+        }
+    }
 }

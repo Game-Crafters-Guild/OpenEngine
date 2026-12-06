@@ -2,6 +2,7 @@
 #include "IsolatedUIFixture.h"
 #include "UIPixelReadback.h"
 #include "UI/UITargetSpace.h"
+#include "UIManager/UIRenderCacheAccess.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -261,9 +262,9 @@ namespace
 const UI::UIClipRect* OwnClipRect(const UITesting::IsolatedUIFixture& fixture, const std::string& id)
 {
     const UIElement* el = fixture.Element(id);
-    if (!el || el->m_ClipSlotIdx == UI::kNoClip)
+    if (!el || UIRenderCacheAccess::Cache(*el).ClipSlotIndex == UI::kNoClip)
         return nullptr;
-    return fixture.Manager().PeekClipRectForTesting(el->m_ClipSlotIdx);
+    return fixture.Manager().PeekClipRectForTesting(UIRenderCacheAccess::Cache(*el).ClipSlotIndex);
 }
 
 // The element's layout box grown by `outset` on every side, physical px at
@@ -331,7 +332,7 @@ TEST(TextEffects, OwnClipGrowsByTheEffectReachWhileTheTextFits)
     const auto glyphs = fixture.Primitives("fits", UI::PrimitiveMode::Slug);
     ASSERT_FALSE(glyphs.empty());
     for (const auto& glyph : glyphs)
-        EXPECT_EQ(UI::GetClipIndex(glyph.ModeAndFlags), fits->m_ClipSlotIdx);
+        EXPECT_EQ(UI::GetClipIndex(glyph.ModeAndFlags), UIRenderCacheAccess::Cache(*fits).ClipSlotIndex);
 }
 
 // Text the box cuts keeps the CSS overflow edge, and its effects are cut with
@@ -368,7 +369,7 @@ TEST(TextEffects, ParentClipBoundsTheGrownClip)
     EXPECT_FLOAT_EQ(clip->Rect[2], title->GetLayoutWidth() + 2.0f * kGlowReachPx);
     EXPECT_FLOAT_EQ(clip->Rect[1], row->GetLayoutY()) << "the row cuts the glow, at its own edge";
     EXPECT_FLOAT_EQ(clip->Rect[3], row->GetLayoutHeight());
-    EXPECT_EQ(clip->ParentIndex, row->m_ClipSlotIdx);
+    EXPECT_EQ(clip->ParentIndex, UIRenderCacheAccess::Cache(*row).ClipSlotIndex);
     for (int corner = 0; corner < 4; ++corner)
     {
         EXPECT_FLOAT_EQ(clip->Radii[corner], 4.0f + kGlowReachPx) << "corner " << corner;

@@ -7,29 +7,66 @@ Ordinary mip filtering moves a masked texture's alpha-tested coverage away from
 the source's, in either direction: thinner where the material's cutoff sits above
 the local alpha density, and fatter where it sits below and the gaps inside a leaf
 cluster fill in as the filter coarsens. Either way the silhouette stops matching
-what was authored. A source texture can opt into alpha coverage
-correction with **Preserve Alpha Coverage** in the Texture Inspector. Set
-**Coverage Cutoff** to the material's reference alpha cutoff. Materials do not
-implicitly enable this setting or supply its cutoff.
+what was authored. With sparse foliage the leaves can disappear at a distance and
+leave bare branches.
 
-The texture's asset metadata stores these values:
+## The default
+
+A texture that a material with alpha mode **Mask** reads as its opacity (the
+**albedoMap** slot, or a triplanar albedo layer) gets coverage correction without
+a setting. When such a material binds the texture in the editor, the editor stores
+the default (`auto`) and sets **Coverage Cutoff** to the material's **Alpha
+Cutoff**. The texture then cooks again once. When another Mask material with a
+lower Alpha Cutoff binds it, the cutoff moves down to that value; a higher one
+changes nothing. So the result is the lowest cutoff of the Mask materials that
+bound the texture, whatever the order. A build applies the same rule to the Mask
+materials it exports.
+
+In the editor the default stays until you turn it off, also when no Mask material
+reads the texture any more; a build drops it from a texture that no exported Mask
+material reads.
+
+The default applies only while the texture has no choice of its own and the
+correction can apply to it (see the next section). Textures that only Opaque or
+Blend materials, sprites or the UI use keep the ordinary mip chain, so soft alpha
+for blending does not change. If you then choose a compression that drops alpha,
+such as BC1, the default turns itself off and the texture keeps loading.
+
+Turning **Preserve Alpha Coverage** on or off, or setting **Coverage Cutoff**, in
+the Texture Inspector makes the choice yours: the editor and builds keep it. A
+later change to a material's Alpha Cutoff never raises the stored cutoff of the
+default; set **Coverage Cutoff** yourself if the materials now cut higher.
+
+Package authors: a package source never infers import settings, in the editor or
+in a build. To give a package texture coverage-preserving mips, store
+`assets.texture.alphaCoverage` and `assets.texture.alphaCutoff` in the package's
+`.assetmanifest`.
+
+## The setting
+
+The Texture Inspector shows the setting as **Preserve Alpha Coverage** and
+**Coverage Cutoff**, with a caption under them that says what holds: on by
+default, held off by the settings (with the setting to change), or on or off as
+set here. A value set here carries the Inspector's override marks; undo returns
+to the default. While the settings hold the default off, the toggle is switched
+off, because turning it on would only stop the texture from loading. The
+texture's asset metadata stores these values:
 
 | Key | Value |
 | --- | --- |
-| `assets.texture.alphaCoverage` | Absent or `0` disables correction. `1` enables it. |
+| `assets.texture.alphaCoverage` | Absent: no choice yet. `auto`: the Mask default, on. `1`: on, your choice. `0`: off, your choice. |
 | `assets.texture.alphaCutoff` | Finite decimal in `[0, 1]`; absent uses `0.5`. |
 
-An invalid enable token or an invalid cutoff while enabled refuses the upload
-and logs an error. A disabled policy ignores a stored cutoff. Settings changes
-use the normal recook and upload replacement path.
+An invalid enable token, an invalid cutoff while enabled, or `1` with settings
+that cannot carry it refuses the upload and logs an error; the Texture Inspector
+names the fix. A disabled policy ignores a stored cutoff. Settings changes use the
+normal recook and upload replacement path.
 
 Use decoded LDR source images with alpha-preserving compression: **None**, **BC7**,
 or **Auto** with Color, Packed, or unknown usage. Normal and HDR inputs are
 unsupported. Explicit BC1, BC4, BC5, and BC6H requests are refused even when the
 current device would resolve those formats to uncompressed storage. Authored
 KTX/DDS mip chains and SVG rasterization do not use this source-image policy.
-No source-image decoder means enabled coverage is unavailable. A dummy texture
-cannot stand in for successful correction.
 
 ## What correction guarantees
 
@@ -38,27 +75,46 @@ including its usual sRGB filtering. It then changes only alpha below level zero.
 Base pixels and RGB bytes at every mip remain identical to the ordinary builder.
 This ordering matters because the sRGB resampler weights RGB by alpha.
 
-Coverage is measured after channel swizzling, with `alpha >= cutoff` passing,
-matching the material discard boundary. Each mip selects the nearest attainable
-passing texel count relative to the base under a uniform nonnegative alpha scale
-and final UNORM8 rounding. Ties prefer the scale closest to one, then the smaller
-scale. Transparent zero remains zero. Each mip uses one histogram scan, a
-fixed-size search, and at most one alpha rewrite pass: O(texels + 256).
+Coverage is measured as the sampler sees it: four bilinear samples per texel, a
+quarter texel from its center, with wrap addressing, and `alpha >= cutoff`
+passing, the material discard boundary. Each level down to 4×4 takes one uniform
+alpha scale: the one whose coverage is nearest level 0's, and among equal results
+the scale nearest one. When two coverages are equally near, the level takes the
+lower one. Transparent zero remains zero.
 
-Tied alpha values and tiny levels, especially 1×1, cannot always represent the
-base ratio. At cutoff zero every texel already passes, including transparent
-zero, so correction does nothing. Cutoff one uses quantized byte 255 admission.
-Mip disabling and mip limits use their own settings.
+The mip chain of a texture with coverage on ends at its last level of 16 texels
+or more, 4×4 for a square texture. A 2×2 or 1×1 level holds so few values (all
+four samples of a 1×1 level read the same texel, so it holds 0% or 100%) that the
+nearest one can sit far from level 0's share. The sampler reads the last level at
+every greater distance, so a sparse leaf card that is 14% covered keeps about 14%
+at any distance, and a dense one that is 60% covered keeps about 60% instead of
+filling in. At cutoff zero every texel already passes, so correction does
+nothing; the chain still ends at the same level.
 
-This is a precompression texel-space guarantee. BC7 encoding and
-bilinear/trilinear sampling can change measured coverage. Reference tests report
-those effects separately. The policy does not guarantee a particular silhouette
-at every camera distance, sample phase, material tint, vertex alpha, or cutoff.
+This has a cost. Far from the camera, every sample reads that one small level,
+so each pixel of a far cut-out passes or fails as a whole, for detail smaller
+than the pixel. When the camera or the object moves, the holes inside a far
+canopy can move from frame to frame and shimmer. With coverage off the far cards
+thin out instead (or fill in, for a dense texture). Turn **Preserve Alpha
+Coverage** off for a texture where a steady far image matters more than its
+fullness.
+
+BC7 encoding moves alpha by a few codes, and a 4×4 level is one block, with no
+other blocks to average that move out. So a build with the BC7 encoder judges
+the 4×4 level after encoding and decoding it, whatever the cook's output, and
+takes, among the scales that give the level's value, one that keeps it after the
+encode; a BC7 cook encodes that level with alpha weighted above color. When no
+scale tried keeps the value, the level takes the try whose decoded coverage is
+nearest it and the cook logs both values; a 4×4 level of many distinct alphas can
+end one sample (1 of 64) away. Larger levels move by at most about one texel. The
+policy does not guarantee a particular silhouette at every camera distance,
+material tint, vertex alpha, or cutoff.
 
 Disabled settings leave the cook configuration key and bytes unchanged. An
-enabled policy adds its algorithm revision and exact cutoff bits to the key.
-Source changes remain part of the source fingerprint. Both raw uploads
-and subsequent cooked artifacts use the same correction implementation.
+enabled policy adds its recipe version and exact cutoff bits to the key. `auto`
+and `1` with the same cutoff cook the same bytes. Both raw uploads and cooked
+artifacts use the same correction implementation, the check of the 4×4 level
+included.
 
 ## Verification targets
 
@@ -66,7 +122,7 @@ and subsequent cooked artifacts use the same correction implementation.
 coverage oracle, cache invalidation, and corrupt-source tests.
 `TextureAlphaCoverageGpuTests` separately initializes a disposable EngineCore
 workspace and exercises raw/cooked uploads, queued failure recovery, and masked
-cards through the 1×1 tail. Cook-dependent cases require KTX. GPU cases can skip
+cards past the last level of the chain. Cook-dependent cases require KTX. GPU cases can skip
 on an unavailable Vulkan device or BC7 encoder. An acceptance run must check its
 actual skip count before claiming that coverage.
 
@@ -74,4 +130,5 @@ The raw/cooked GPU comparison requires identical RGBA values between both paths.
 Its additional analytical sRGB check bounds hardware conversion by adjacent
 encoded source codes. It does not require exact agreement with a CPU `pow`.
 Alpha is compared directly. BC7 decoder comparisons have separate tolerances.
-These tests do not enable the policy on any shipped foliage asset.
+The same suite binds a sparse leaf texture to a Mask material and to a Blend
+material and checks that only the Mask texture keeps its coverage at coarse mips.

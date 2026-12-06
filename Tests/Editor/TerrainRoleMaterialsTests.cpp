@@ -24,6 +24,7 @@
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/Label.h"
+#include "UI/Internal/DropdownAccess.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
@@ -97,11 +98,8 @@ std::string CardId(int slot, const char* suffix)
 std::vector<std::string> RolePickerOptionLabels(const Dropdown& picker)
 {
     std::vector<std::string> labels;
-    const UIElement* items = picker.GetItemsContainer();
-    if (!items)
-        return labels;
-    for (const auto& child : items->GetChildren())
-        if (const Label* label = dynamic_cast<const Label*>(child.get()))
+    for (const Label* label : DropdownAccess::ItemRows(picker))
+        if (label)
             labels.push_back(label->GetText());
     return labels;
 }
@@ -195,6 +193,37 @@ TEST(TerrainRoleMaterials, ABoundLibraryShadowsTheTerrainsLegacyAlbedoField)
     terrain.LayerAlbedoTexture[0].Set(GUID(kAlbedoGuid));
 
     EXPECT_TRUE(Roles::RoleAlbedoTexture(terrain, &library, 0).IsNull());
+}
+
+// A new paint area paints the brush's channel when it shows another material than channel 0,
+// the channel an unpainted texel shows; otherwise the first channel that does.
+TEST(TerrainRoleMaterials, APaintAreaTakesAChannelThatShowsAnotherMaterialThanTheGround)
+{
+    Components::Terrain unmigrated{};
+    EXPECT_EQ(Roles::PaintRoleOverBase(unmigrated, 2), 2u);
+    EXPECT_EQ(Roles::PaintRoleOverBase(unmigrated, 0), 1u);
+
+    Components::Terrain bound{};
+    bound.MaterialLibraryGuid.Set(GUID(kLibraryGuid));
+    bound.LayerRoleSlot[0] = 5;
+    bound.LayerRoleSlot[1] = 5;
+    bound.LayerRoleSlot[2] = 5;
+    bound.LayerRoleSlot[3] = 7;
+    EXPECT_EQ(Roles::PaintRoleOverBase(bound, 2), 3u) << "channel 2 binds the ground's material";
+    EXPECT_FALSE(Roles::AllRolesShowBaseMaterial(bound));
+}
+
+// Four channels bound to one material: no paint changes the ground, and the inspector says so.
+TEST(TerrainRoleMaterials, ATerrainWithOneMaterialHasNoChannelToPaint)
+{
+    Components::Terrain terrain{};
+    terrain.MaterialLibraryGuid.Set(GUID(kLibraryGuid));
+    for (std::uint8_t& slot : terrain.LayerRoleSlot)
+        slot = 4;
+
+    EXPECT_TRUE(Roles::AllRolesShowBaseMaterial(terrain));
+    EXPECT_EQ(Roles::PaintRoleOverBase(terrain, 2), 2u);
+    EXPECT_FALSE(Roles::AllRolesShowBaseMaterial(Components::Terrain{}));
 }
 
 TEST(TerrainRoleMaterials, ChannelOptionsAreTheFourChannelsInChannelOrder)

@@ -9,6 +9,7 @@ add_library(Ocean OBJECT
     Source/OceanSimulationDemand.cpp
     Source/OceanShader/OceanShaderProgram.cpp
     Source/OceanFFT.cpp
+    Source/OceanAnchor.cpp
     Source/OceanCascadeArray.cpp
     Source/OceanSprayGPU.cpp
     Source/OceanWaterMaterial.cpp
@@ -19,13 +20,15 @@ add_library(Ocean OBJECT
     Source/OceanHeightField.cpp
     Source/OceanGPUQuery.cpp
     Source/OceanCollisionProvider.cpp
+    Source/OceanQuery.cpp
     Source/OceanFFTCollisionAsset.cpp
     Source/OceanRayTrace.cpp
     Source/OceanInputDrawSource.cpp
     Source/OceanTime.cpp
+    Source/OceanSeaLevel.cpp
     Source/OceanSettingsAsset.cpp
     Source/OceanPreset/OceanPresetAsset.cpp
-    Source/OceanPreset/OceanPresetCache.cpp
+    Source/OceanAssetCache.cpp
     Source/OceanPreset/OceanPresetOverrideValidator.cpp
     Source/OceanValidation.cpp
     Source/OceanDepthCacheAsset.cpp
@@ -40,7 +43,6 @@ add_library(Ocean OBJECT
     Source/OceanCaustics.cpp
     Source/OceanForwardContributor.cpp
     Source/OceanSurfaceMaterial.cpp
-    Source/OceanSceneGrab.cpp
     Source/OceanPlanarReflection.cpp
     Source/OceanRasterDepthCapture.cpp
     Source/OceanUnderwater.cpp
@@ -69,6 +71,8 @@ target_link_libraries(Ocean
         Mathematics
         Logger
         GameEngineRendering
+        # The data asset headers derive from AssetCore's Asset.
+        AssetCore
     PRIVATE
         # Engine intentionally NOT listed: Engine is SHARED and PRIVATE-links
         # Ocean itself. A direct Ocean -> Engine link would create a
@@ -76,7 +80,6 @@ target_link_libraries(Ocean
         # IRenderFeature, etc.) resolve when Engine links Ocean.lib. Headers
         # come in via the generator expression below.
         JobSystem
-        AssetCore
         Physics
         PhysicsECS
         Spline

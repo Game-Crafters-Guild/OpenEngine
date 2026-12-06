@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,8 @@ struct AssetSourceSnapshotRecord
     std::string Guid;        // GUID::ToString() form; empty means unknown.
     std::string TypeId;      // Programmable type id string (matches
                               // AssetRecord::typeId); empty means unknown.
+    // FNV-1a-64 of every byte of the file at this Mtime, Size and FileId; empty when not hashed.
+    std::optional<uint64_t> WholeFileHash;
 };
 
 // v5: per-directory mtime, captured at the previous Shutdown. Used by the
@@ -65,8 +68,9 @@ struct AssetSourceSnapshotRecord
 struct AssetSourceSnapshotDirectory
 {
     std::string CanonicalPath;  // canonical relative dir path, forward slashes.
-                                 // Empty means the mount root itself.
-    int64_t Mtime = 0;           // dir last_write_time as a file_time_type tick count.
+                                 // Never empty: the snapshot does not record the mount root.
+    int64_t Mtime = 0;           // dir last_write_time as a file_time_type tick count;
+                                 // INT64_MIN when that time cannot prove the dir unchanged.
 };
 
 // Persistable snapshot of an asset source's on-disk state. Used by the
@@ -84,7 +88,7 @@ struct AssetSourceSnapshotDirectory
 // Binary on-disk format (little-endian):
 //
 //   u32 magic                  = 0x47455353  ("GESS" — GameEngine Source Snapshot)
-//   u32 version                = 1
+//   u32 version                = 2
 //   u64 mountPathHash          = 64-bit hash of the mount root path (sanity check
 //                                so a snapshot file isn't accidentally loaded for
 //                                a different mount). Hash function is std::hash
@@ -116,13 +120,17 @@ struct AssetSourceSnapshotDirectory
 //     u16 canonicalPathLen ; u8[canonicalPathLen] canonicalPath
 //     i64 mtime
 //
-// Zero-length strings are valid (just len=0). Reader stops when recordCount
-// records have been consumed; trailing bytes are ignored.
+//   whole-file hashes (after the directories; the count can be 0):
+//     u64 wholeFileHashCount
+//     { u64 recordIndex ; u64 wholeFileHash }*wholeFileHashCount
+//
+// Zero-length strings are valid (just len=0). The reader refuses a file that ends
+// before the last whole-file hash, and ignores bytes after it.
 class AssetSourceSnapshot
 {
 public:
     static constexpr uint32_t kMagic = 0x47455353u;  // "GESS"
-    static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kVersion = 2;
 
     // Save the snapshot to `snapshotFile`. The file is written atomically via
     // a temp+rename so a crash mid-write doesn't corrupt the existing file.

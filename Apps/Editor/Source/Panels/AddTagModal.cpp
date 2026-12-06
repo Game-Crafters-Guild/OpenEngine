@@ -147,10 +147,10 @@ void AddTagModal::BuildTagList()
 
     // Remove any existing tag rows from a previous BuildTagList() so we don't duplicate.
     // This whole function must run outside event dispatch, which is why both
-    // callers post it: TakeChild returns null during dispatch, so the two rows
-    // held above would be dropped and this loop would never end.
+    // callers post it: during dispatch TakeChild returns null and RemoveChild defers, so the
+    // two rows held above would be dropped and this loop would never end.
     while (!m_TagListContainer->GetChildren().empty())
-        (void)m_TagListContainer->TakeChild(m_TagListContainer->GetChildren()[0].get());
+        m_TagListContainer->RemoveChild(m_TagListContainer->GetChildren()[0].get());
 
     const std::vector<EditorTagDefinition> tags = EditorTags::Load();
     for (const auto& tag : tags)
@@ -214,13 +214,17 @@ void AddTagModal::OnAddNewTagClicked()
             ++i;
     if (name.empty())
         return;
-    m_NewTagNameField->SetValue("");
     // Defer Load/Save/BuildTagList so the click handler returns and the UI stays responsive.
+    // A saved add empties the field; a refused add keeps the typed name.
     PostAction([this, name]() {
         std::vector<EditorTagDefinition> tags = EditorTags::Load();
         tags.push_back({name, "#95a5a6"});
-        if (EditorTags::Save(tags))
+        if (EditorTags::SaveOrLog(tags, "add the tag '" + name + "'"))
+        {
+            if (m_NewTagNameField)
+                m_NewTagNameField->SetValue("");
             BuildTagList();
+        }
     });
 }
 

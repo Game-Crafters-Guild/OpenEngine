@@ -3,7 +3,7 @@
 #include "JobSystem/JobChannel.h"
 #include "Scripting/ScriptTargetFramework.h"
 #include "Assets/Packages/PackageNativeCache.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Assets/FileWatchingService.h"
 #include "Core/ApplicationPaths.h"
 #include "Engine/Build/CancellableShellProcess.h"
@@ -179,21 +179,23 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     m_AutoProjectGenerationEnabled = config.enableAutoProjectGeneration;
     m_DeferInitialLoad = config.deferInitialLoad;
     m_PrebuiltAssemblyPath = config.prebuiltAssemblyPath;
-    m_PackagedMode = config.packagedMode || !m_PrebuiltAssemblyPath.empty();
-    if (!m_PrebuiltAssemblyPath.empty())
+    m_PackagedGame = config.packagedMode;
+    m_PrebuiltScriptsOnly = m_PackagedGame || !m_PrebuiltAssemblyPath.empty();
+    // A development run's host names its prebuilt assembly itself (the Player's line).
+    if (!m_PrebuiltAssemblyPath.empty() && m_PackagedGame)
         Logger::Log::Info("Packaged mode: prebuilt script assembly '{}' (runtime compilation disabled)",
                           m_PrebuiltAssemblyPath.string());
 
-    // Packaged mode is a hard override, not a preference: whatever the rest of
-    // the config says, a shipped game never generates projects, never watches
-    // sources, never compiles.
-    if (m_PackagedMode)
+    // Prebuilt scripts only is a hard override, not a preference: whatever the rest of
+    // the config says, a run on a prebuilt assembly never generates projects,
+    // never watches sources, never compiles.
+    if (m_PrebuiltScriptsOnly)
     {
         if (m_AutoProjectGenerationEnabled)
         {
             Logger::Log::Error(
-                "ScriptManager: auto project generation requested in packaged mode — forcing OFF "
-                "(a shipped game never writes csproj files)");
+                "ScriptManager: auto project generation requested with prebuilt scripts — forcing OFF "
+                "(a run on a prebuilt script assembly never writes csproj files)");
             m_AutoProjectGenerationEnabled = false;
         }
         m_DeferInitialLoad = false;
@@ -269,7 +271,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     // Startup info: auto-generated project toggle
     Logger::Log::Info("Auto project generation is: {}", m_AutoProjectGenerationEnabled ? "ENABLED" : "DISABLED");
 
-    if (!m_PackagedMode)
+    if (!m_PrebuiltScriptsOnly)
         RemoveStaleGeneratedProject();
 
     // Log resolved critical paths (exe-relative)
@@ -357,10 +359,10 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
 
     Logger::Log::Info("Async hot-reload infrastructure initialized");
 
-    // Apply initial hot-reload configuration (never in packaged mode: nothing
+    // Apply initial hot-reload configuration (never with prebuilt scripts only: nothing
     // to watch, nothing to recompile).
-    SetHotReloadEnabled(!m_PackagedMode && config.enableHotReload);
-    SetAsyncHotReloadEnabled(!m_PackagedMode && config.enableAsyncHotReload);
+    SetHotReloadEnabled(!m_PrebuiltScriptsOnly && config.enableHotReload);
+    SetAsyncHotReloadEnabled(!m_PrebuiltScriptsOnly && config.enableAsyncHotReload);
 
     // The managed hot-reload domain loads every DLL under
     // <assemblies>/Packages[/Editor] wholesale as part of the initial script
@@ -368,7 +370,7 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     // (the app mounts packages after engine init). Prune against a fresh
     // resolution NOW — otherwise a removed package's stale assembly loads for
     // one more session before the SetPackageCodeModules prune takes effect.
-    if (!m_PackagedMode && !m_WorkspaceRoot.empty())
+    if (!m_PrebuiltScriptsOnly && !m_WorkspaceRoot.empty())
     {
         std::error_code packagesEc;
         if (std::filesystem::is_directory(PackageAssembliesDirectory(/*editorKind=*/false), packagesEc))
@@ -404,11 +406,22 @@ bool ScriptManager::Initialize(const ScriptsConfig& config, JobSystem::WorkSteal
     return true;
 }
 
+namespace
+{
+// A development Player run never compiles scripts, so the fix is a build in the editor.
+void LogDevelopmentScriptsNotLoaded(const std::filesystem::path& assembly, std::string_view reason)
+{
+    Logger::Log::Error("C# scripts in '{}' did not load: {}. Open the project in the editor so that it builds "
+                       "the scripts again, then start the Player again",
+                       assembly.string(), reason);
+}
+} // namespace
+
 void ScriptManager::LoadInitialScriptAssembly()
 {
     const std::filesystem::path engineManagedDir = ScriptingPaths::ResolveEngineManagedDirectory();
     std::error_code ec;
-    if (!m_ClrDisabled && m_PackagedMode && m_PrebuiltAssemblyPath.empty())
+    if (!m_ClrDisabled && m_PrebuiltScriptsOnly && m_PrebuiltAssemblyPath.empty())
     {
         // Positive packaged signal but nothing staged to load: an incomplete
         // package. Never fall through to the dev compile pipeline.
@@ -419,24 +432,38 @@ void ScriptManager::LoadInitialScriptAssembly()
     }
     else if (!m_ClrDisabled && !m_PrebuiltAssemblyPath.empty())
     {
-        // Packaged game: the staged assembly is the ONLY script source. No
-        // editor-project generation (which used to write GameEngine.Editor.csproj
-        // into the game dir and dotnet-build it at game startup), no staleness
-        // rebuilds, no initial build — load it or fail loudly.
+        // The prebuilt assembly is the only script source: a packaged game's staged assembly, or
+        // the editor-built assembly of a development Player run. No project generation and no
+        // build: load it or fail with a line that states the fix.
         std::error_code prebuiltEc;
         if (!std::filesystem::exists(m_PrebuiltAssemblyPath, prebuiltEc))
         {
-            Logger::Log::Error(
-                "Packaged script assembly missing: '{}' — the game's C# scripts will not run "
-                "(the package is incomplete; repackage the game)",
-                m_PrebuiltAssemblyPath.string());
+            if (m_PackagedGame)
+                Logger::Log::Error(
+                    "Packaged script assembly missing: '{}' — the game's C# scripts will not run "
+                    "(the package is incomplete; repackage the game)",
+                    m_PrebuiltAssemblyPath.string());
+            else
+                LogDevelopmentScriptsNotLoaded(m_PrebuiltAssemblyPath, "the file is missing");
             m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
         }
-        else if (!LoadScriptAssembly(m_PrebuiltAssemblyPath))
+        else
         {
-            Logger::Log::Error("Failed to load packaged script assembly '{}'",
-                               m_PrebuiltAssemblyPath.string());
-            m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
+            // The editor rebuilds a stale assembly; a development Player run can only say so.
+            if (!m_PackagedGame && ScriptingPaths::IsOlderThanScriptingAbi(m_PrebuiltAssemblyPath, engineManagedDir))
+                Logger::Log::Warning(
+                    "C# scripts in '{}' were built against an older engine and can fail to load. Open the "
+                    "project in the editor so that it builds the scripts again, then start the Player again",
+                    m_PrebuiltAssemblyPath.string());
+            if (!LoadScriptAssembly(m_PrebuiltAssemblyPath))
+            {
+                if (m_PackagedGame)
+                    Logger::Log::Error("Failed to load packaged script assembly '{}' (repackage the game)",
+                                       m_PrebuiltAssemblyPath.string());
+                else
+                    LogDevelopmentScriptsNotLoaded(m_PrebuiltAssemblyPath, "the load failed");
+                m_ScriptAssemblyState.store(ScriptAssemblyState::Failed);
+            }
         }
     }
     else if (!m_ClrDisabled)
@@ -449,30 +476,10 @@ void ScriptManager::LoadInitialScriptAssembly()
             {
                 const std::filesystem::path editorDll = m_EditorAssembliesDirectory / "GameEngine.Editor.dll";
                 bool editorDllMissing = !std::filesystem::exists(editorDll, ec);
-                bool editorDllStale = false;
-                if (!editorDllMissing)
-                {
-                    // Rebuild if the editor scripts assembly is older than the ABI it was compiled against.
-                    const std::filesystem::path abiPath = engineManagedDir / "GameEngine.Scripting.ABI.dll";
-                    try
-                    {
-                        if (std::filesystem::exists(abiPath))
-                        {
-                            ec.clear();
-                            auto editorTime = std::filesystem::last_write_time(editorDll, ec);
-                            if (!ec)
-                            {
-                                auto abiTime = std::filesystem::last_write_time(abiPath, ec);
-                                if (!ec && editorTime < abiTime)
-                                {
-                                    editorDllStale = true;
-                                    Logger::Log::Warning("Editor scripts assembly is older than Scripting.ABI — will rebuild.");
-                                }
-                            }
-                        }
-                    }
-                    catch (...) { /* best-effort */ }
-                }
+                const bool editorDllStale =
+                    !editorDllMissing && ScriptingPaths::IsOlderThanScriptingAbi(editorDll, engineManagedDir);
+                if (editorDllStale)
+                    Logger::Log::Warning("Editor scripts assembly is older than Scripting.ABI — will rebuild.");
                 if (editorDllMissing || editorDllStale)
                 {
                     if (!m_DeferInitialLoad)
@@ -509,29 +516,10 @@ void ScriptManager::LoadInitialScriptAssembly()
             // Check if the Scripts assembly is older than the Scripting ABI it was compiled against.
             // A stale Scripts.dll can reference types that no longer exist in the ABI, causing
             // CLR type-load exceptions during reflection (GetTypes/GetExportedTypes).
-            bool isStale = false;
-            if (!isReferenceStub)
-            {
-                const std::filesystem::path abiPath = engineManagedDir / "GameEngine.Scripting.ABI.dll";
-                try
-                {
-                    if (std::filesystem::exists(abiPath))
-                    {
-                        ec.clear();
-                        auto scriptsTime = std::filesystem::last_write_time(assemblyPath, ec);
-                        if (!ec)
-                        {
-                            auto abiTime = std::filesystem::last_write_time(abiPath, ec);
-                            if (!ec && scriptsTime < abiTime)
-                            {
-                                isStale = true;
-                                Logger::Log::Warning("Scripts assembly is older than Scripting.ABI — will rebuild to avoid type mismatches.");
-                            }
-                        }
-                    }
-                }
-                catch (...) { /* best-effort */ }
-            }
+            const bool isStale =
+                !isReferenceStub && ScriptingPaths::IsOlderThanScriptingAbi(assemblyPath, engineManagedDir);
+            if (isStale)
+                Logger::Log::Warning("Scripts assembly is older than Scripting.ABI — will rebuild to avoid type mismatches.");
 
             if (isReferenceStub || isStale)
             {
@@ -682,7 +670,7 @@ bool ScriptManager::RebindProjectScripts(const ScriptsConfig& newConfig)
     }
 
     // 6. Re-generate .csproj for new location if auto-generation is enabled.
-    if (!m_PackagedMode)
+    if (!m_PrebuiltScriptsOnly)
         RemoveStaleGeneratedProject();
     if (m_AutoProjectGenerationEnabled)
     {
@@ -822,17 +810,18 @@ void ScriptManager::Shutdown()
     Logger::Log::Info("Script Manager shutdown complete");
 }
 
-bool ScriptManager::RefusePackagedModeCompile(const char* operation) const
+bool ScriptManager::RefuseCompileWithPrebuiltScripts(const char* operation) const
 {
-    if (!m_PackagedMode)
+    if (!m_PrebuiltScriptsOnly)
         return false;
-    // A shipped game has no sources and no toolchain; reaching a compile or
-    // project-generation path here is an engine bug, not a recoverable state.
+    // A run on a prebuilt assembly never compiles: a packaged game has no sources and no toolchain,
+    // and a development Player run uses what the editor built. A compile or project-generation
+    // path that gets here is an engine bug, not a recoverable state.
     Logger::Log::Critical(
-        "ScriptManager: {} attempted in packaged mode — a shipped game never compiles or "
-        "generates projects (engine bug; the staged prebuilt assembly is authoritative)",
+        "ScriptManager: {} attempted with prebuilt scripts — a run on a prebuilt script assembly "
+        "never compiles or generates projects (engine bug; the prebuilt assembly is authoritative)",
         operation);
-    assert(false && "ScriptManager compile/generation path reached in packaged mode");
+    assert(false && "ScriptManager compile/generation path reached with prebuilt scripts");
     return true;
 }
 
@@ -843,13 +832,12 @@ ScriptCompilationResult ScriptManager::CompileScripts(const std::atomic<bool>* c
         return {false, "", "Script manager not initialized", {}};
     }
 
-    // Packaged mode never compiles: there are no sources and no toolchain in a
-    // shipped game — the staged assembly loaded at Initialize is authoritative.
-    // (Benign skip, not the assert-level refusal: this is the pipeline-facing
-    // orchestrator and a stray reload request must not crash a shipped game.)
-    if (m_PackagedMode)
+    // A run on a prebuilt assembly never compiles: the assembly loaded at Initialize is the only
+    // script source. This is a benign skip, not the assert-level refusal: a stray reload request
+    // from the pipeline must not stop the run.
+    if (m_PrebuiltScriptsOnly)
     {
-        return {true, "", "Packaged mode: prebuilt scripts only, compilation disabled", {}};
+        return {true, "", "Prebuilt scripts only, compilation disabled", {}};
     }
 
     Logger::Log::Info("Compiling all scripts");
@@ -958,9 +946,9 @@ static bool DisableCompileServer()
 
 ScriptCompilationResult ScriptManager::CompileProject(const std::filesystem::path& projectPath, const std::atomic<bool>* cancelRequested)
 {
-    if (RefusePackagedModeCompile("CompileProject"))
+    if (RefuseCompileWithPrebuiltScripts("CompileProject"))
     {
-        return {false, "", "Packaged mode: compilation disabled", {}};
+        return {false, "", "Prebuilt scripts only: compilation disabled", {}};
     }
 
     if (!IsDotnetSdkAvailable())
@@ -1195,8 +1183,8 @@ bool ScriptManager::ResolvePrebuiltPackageAssembly(const PackageCodeModule& modu
         return false;
     }
 
-    // Shipped games never stage: their assemblies were staged by the build.
-    if (m_PackagedMode || GetAssembliesDirectory().empty())
+    // A run on prebuilt scripts never stages: its assemblies were built before the run.
+    if (m_PrebuiltScriptsOnly || GetAssembliesDirectory().empty())
         return true;
 
     const std::filesystem::path outDir = PackageAssembliesDirectory(editorKind);
@@ -1298,7 +1286,7 @@ bool ScriptManager::RunCompile(const std::function<void()>& compile)
 
 bool ScriptManager::RefreshGeneratedProject()
 {
-    if (m_PackagedMode || !m_AutoProjectGenerationEnabled || !m_Initialized)
+    if (m_PrebuiltScriptsOnly || !m_AutoProjectGenerationEnabled || !m_Initialized)
         return false;
     std::filesystem::path projectPath;
     return EnsureAutoProject(projectPath);
@@ -1323,8 +1311,8 @@ void ScriptManager::PrunePackageAssemblies(const std::unordered_set<std::string>
     // re-registering components for a package that no longer resolves. Delete
     // anything the current resolution does not account for. Files only — the
     // next successful compile recreates a legitimately-missing output.
-    if (m_PackagedMode)
-        return; // shipped games never prune: staged assemblies are authoritative
+    if (m_PrebuiltScriptsOnly)
+        return; // a run on prebuilt scripts never prunes: its assemblies are authoritative
     const std::filesystem::path assembliesDir = GetAssembliesDirectory();
     if (assembliesDir.empty())
         return;
@@ -1442,7 +1430,7 @@ bool ScriptManager::EnsurePackageModuleProject(const PackageCodeModule& module,
 
 void ScriptManager::CompilePackageModules(const std::atomic<bool>* cancelRequested)
 {
-    if (RefusePackagedModeCompile("CompilePackageModules"))
+    if (RefuseCompileWithPrebuiltScripts("CompilePackageModules"))
         return;
 
     std::vector<PackageCodeModule> modules;
@@ -1791,7 +1779,7 @@ bool ScriptManager::LoadScriptAssemblyFromPath(const std::filesystem::path& asse
 
 bool ScriptManager::TriggerInitialBuild()
 {
-    if (RefusePackagedModeCompile("TriggerInitialBuild"))
+    if (RefuseCompileWithPrebuiltScripts("TriggerInitialBuild"))
         return false;
 
     Logger::Log::Info("Triggering initial build of Scripts assembly...");
@@ -2241,7 +2229,7 @@ UniquePtr<FileWatchSubscription> ScriptManager::WatchScriptDirectory(const std::
 Vector<FileWatchSubscription> ScriptManager::WatchScriptsProjectFiles()
 {
     Vector<FileWatchSubscription> subscriptions;
-    if (m_PackagedMode || !m_AutoProjectGenerationEnabled)
+    if (m_PrebuiltScriptsOnly || !m_AutoProjectGenerationEnabled)
         return subscriptions;
     const std::filesystem::path projectPath = GeneratedProjectPath();
     if (projectPath.parent_path().empty())
@@ -2529,7 +2517,7 @@ void ReportStaleEngineBinDir(const std::string& existingContent,
 // builds, where no engine process is alive to notice a relocated Editor. An absent
 // EngineBinDir is always fatal (nothing can resolve); a present-but-unstaged one
 // warns with the exact path instead of silently dropping Exists()-guarded references.
-void EmitEngineBinDirValidationTarget(std::ostringstream& xml, const char* requiredDllName)
+void EmitEngineBinDirValidationTarget(std::ostringstream& xml, std::string_view requiredDllName)
 {
     xml << "  <Target Name=\"ValidateEngineBinDir\" BeforeTargets=\"ResolveAssemblyReferences\">\n";
     xml << "    <Error Condition=\"!Exists('$(EngineBinDir)')\" Text=\"GameEngine: EngineBinDir "
@@ -2650,7 +2638,7 @@ void ScriptManager::RemoveStaleGeneratedProject() const
 
 bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) const
 {
-    if (RefusePackagedModeCompile("EnsureAutoProject"))
+    if (RefuseCompileWithPrebuiltScripts("EnsureAutoProject"))
         return false;
 
     try
@@ -2743,7 +2731,7 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
         xml << "    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>\n";
         xml << "    <ProvideCommandLineArgs>true</ProvideCommandLineArgs>\n";
         // Package `defines` propagation for MSBuild-driven builds (the packaged
-        // BuildPipeline passes -p:GamePackageDefines="A;B"). Appended — never a
+        // BuildPipeline passes -p:GamePackageDefines=A%3BB). Appended — never a
         // global DefineConstants override, which would drop DEBUG/TRACE. The
         // editor's compile-server path passes the same set per request instead.
         xml << "    <DefineConstants Condition=\"'$(GamePackageDefines)' != ''\">$(DefineConstants);$(GamePackageDefines)</DefineConstants>\n";
@@ -2890,7 +2878,7 @@ bool ScriptManager::EnsureAutoProject(std::filesystem::path& outProjectPath) con
 
 bool ScriptManager::EnsureEditorAutoProject(std::filesystem::path& outProjectPath) const
 {
-    if (RefusePackagedModeCompile("EnsureEditorAutoProject"))
+    if (RefuseCompileWithPrebuiltScripts("EnsureEditorAutoProject"))
         return false;
 
     try
@@ -2983,7 +2971,7 @@ bool ScriptManager::EnsureEditorAutoProject(std::filesystem::path& outProjectPat
         xml << "      <Private>false</Private>\n";
         xml << "    </Reference>\n";
         xml << "  </ItemGroup>\n";
-        EmitEngineBinDirValidationTarget(xml, "GameEngine.Scripting.ABI.dll");
+        EmitEngineBinDirValidationTarget(xml, ScriptingPaths::kScriptingAbiAssemblyFileName);
         xml << "  <Target Name=\"DumpCompileItems\" BeforeTargets=\"CoreCompile\">\n";
         xml << "    <Message Importance=\"High\" Text=\"[Editor.csproj] Compile items: @(Compile)\" />\n";
         xml << "    <Message Importance=\"High\" Text=\"[Editor.csproj] Csc args: @(CscCommandLineArgs)\" />\n";
@@ -3159,9 +3147,9 @@ ScriptCompilationResult ScriptManager::ExecuteDotNetBuild(const std::filesystem:
     ScriptCompilationResult result;
     result.success = false;
     result.outputPath = outputDir.string();
-    if (RefusePackagedModeCompile("ExecuteDotNetBuild"))
+    if (RefuseCompileWithPrebuiltScripts("ExecuteDotNetBuild"))
     {
-        result.errorMessage = "Packaged mode: dotnet is never invoked";
+        result.errorMessage = "Prebuilt scripts only: dotnet is never invoked";
         return result;
     }
     // The csproj's baked EngineBinDir is only a last-known-good for IDE loads; this

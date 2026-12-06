@@ -1,9 +1,12 @@
 #include "MarkerScanner.h"
 
+#include "CommentStripper.h"
 #include "Lexical.h"
 #include "NumberFormat.h"
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace GameEngine::ComponentScanner::MarkerScanner
 {
@@ -46,7 +49,7 @@ std::string_view StripSeparator(std::string_view text)
 // Max below Min is malformed.
 std::optional<FieldRange> ParseRange(std::string_view payload)
 {
-    const std::string_view text = StripSeparator(TrimView(payload));
+    const std::string_view text = StripSeparator(TrimAnyOfView(payload, kWhiteSpace));
     const std::vector<std::string> tokens = SplitWhitespace(text);
     if (tokens.empty())
         return std::nullopt;
@@ -66,12 +69,12 @@ std::optional<FieldRange> ParseRange(std::string_view payload)
 // The text of a "@ge-tooltip" or "@ge-label" marker: the rest of the line, or a quoted string.
 std::string ParseMarkerText(std::string_view payload)
 {
-    const std::string_view text = StripSeparator(TrimView(payload));
+    const std::string_view text = StripSeparator(TrimAnyOfView(payload, kWhiteSpace));
     if (text.empty())
         return "";
 
     if (text[0] != '"')
-        return Trim(text);
+        return std::string(TrimAnyOfView(text, kWhiteSpace));
 
     std::string result;
     bool escaped = false;
@@ -102,60 +105,84 @@ std::string ParseMarkerText(std::string_view payload)
     return result;
 }
 
+// True when a comment's text starts with a marker: an @ge- word, matched with case as each marker kind is, or a
+// DoNotSerialize alias, matched in `textLower` (the text in lower case).
+bool StartsWithMarker(std::string_view text, std::string_view textLower)
+{
+    return text.starts_with("@ge-") || std::any_of(std::begin(kDoNotSerialize), std::end(kDoNotSerialize),
+                                                   [textLower](std::string_view alias) { return textLower.starts_with(alias); });
+}
+
 } // namespace
 
-MarkerLines Scan(const std::vector<std::string>& lines, std::ostream& warnings)
+MarkerLines Scan(const std::vector<std::string>& lines, std::vector<SourceWarning>& outWarnings)
 {
     MarkerLines result;
 
     for (std::size_t i = 0; i < lines.size(); ++i)
     {
         const std::string_view line = lines[i];
-        const std::size_t slash = line.find("//");
+        const int lineNumber = static_cast<int>(i) + 1;
+        const std::size_t slash = CommentStripper::LineCommentStart(line);
         if (slash == std::string_view::npos)
             continue;
-
-        const int lineNumber = static_cast<int>(i) + 1;
         const std::string_view comment = line.substr(slash);
+        // A documentation comment ("///", "///<", "//!", "//!<") carries no marker, so the scan states the fix.
+        if (comment.starts_with("///") || comment.starts_with("//!"))
+        {
+            std::string_view doc = comment.substr(3);
+            if (doc.starts_with("<"))
+                doc.remove_prefix(1);
+            doc = TrimAnyOfView(doc, kWhiteSpace);
+            if (StartsWithMarker(doc, ToLowerAscii(doc)))
+                outWarnings.push_back(SourceWarning{lineNumber, "a marker in a documentation comment (///, ///<, //!, //!<) has "
+                                                                "no effect; write the marker on its own // line"});
+            continue;
+        }
+        // A marker comment starts with a marker; prose that names a marker after other words carries none.
+        const std::string_view text = TrimAnyOfView(comment.substr(2), kWhiteSpace);
+        const std::string textLower = ToLowerAscii(text);
+        if (!StartsWithMarker(text, textLower))
+            continue;
+
         if (comment.find(kNoAdd) != std::string_view::npos)
-            result.NoAdd.insert(lineNumber);
+            result.NoAdd.Insert(lineNumber);
         if (comment.find(kEditorOnly) != std::string_view::npos)
-            result.EditorOnly.insert(lineNumber);
+            result.EditorOnly.Insert(lineNumber);
         if (const std::size_t at = comment.find(kEngineInternal); at != std::string_view::npos)
         {
-            result.EngineInternal.insert(lineNumber);
-            result.Writers[lineNumber] = Trim(StripSeparator(TrimView(comment.substr(at + kEngineInternal.size()))));
+            result.EngineInternal.Insert(lineNumber);
+            result.Writers.InsertOrAssign(lineNumber, std::string(TrimAnyOfView(StripSeparator(TrimAnyOfView(comment.substr(at + kEngineInternal.size()), kWhiteSpace)), kWhiteSpace)));
         }
         if (const std::size_t at = comment.find(kReadOnly); at != std::string_view::npos)
         {
-            result.ReadOnly.insert(lineNumber);
-            result.Writers[lineNumber] = Trim(StripSeparator(TrimView(comment.substr(at + kReadOnly.size()))));
+            result.ReadOnly.Insert(lineNumber);
+            result.Writers.InsertOrAssign(lineNumber, std::string(TrimAnyOfView(StripSeparator(TrimAnyOfView(comment.substr(at + kReadOnly.size()), kWhiteSpace)), kWhiteSpace)));
         }
         if (comment.find(kTag) != std::string_view::npos)
-            result.Tag.insert(lineNumber);
+            result.Tag.Insert(lineNumber);
         if (comment.find(kHidden) != std::string_view::npos)
-            result.Hidden.insert(lineNumber);
+            result.Hidden.Insert(lineNumber);
 
         if (const std::size_t tooltip = comment.find(kTooltip); tooltip != std::string_view::npos)
-            result.Tooltips[lineNumber] = ParseMarkerText(comment.substr(tooltip + kTooltip.size()));
+            result.Tooltips.InsertOrAssign(lineNumber, ParseMarkerText(comment.substr(tooltip + kTooltip.size())));
 
         if (const std::size_t label = comment.find(kLabel); label != std::string_view::npos)
-            result.Labels[lineNumber] = ParseMarkerText(comment.substr(label + kLabel.size()));
+            result.Labels.InsertOrAssign(lineNumber, ParseMarkerText(comment.substr(label + kLabel.size())));
 
         if (const std::size_t range = comment.find(kRange); range != std::string_view::npos)
         {
             if (std::optional<FieldRange> parsed = ParseRange(comment.substr(range + kRange.size())))
-                result.Ranges[lineNumber] = *parsed;
+                result.Ranges.InsertOrAssign(lineNumber, *parsed);
             else
-                warnings << "warning: malformed @ge-range marker (expected 'Min [Max]'): " << TrimView(line) << "\n";
+                outWarnings.push_back(SourceWarning{lineNumber, "malformed @ge-range marker (expected 'Min [Max]')"});
         }
 
-        const std::string commentLower = ToLowerAscii(comment);
         for (std::string_view alias : kDoNotSerialize)
         {
-            if (commentLower.find(alias) != std::string::npos)
+            if (textLower.find(alias) != std::string::npos)
             {
-                result.DoNotSerialize.insert(lineNumber);
+                result.DoNotSerialize.Insert(lineNumber);
                 break;
             }
         }

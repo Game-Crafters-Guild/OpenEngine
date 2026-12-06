@@ -82,7 +82,7 @@ void BuildContextMenuFromPaths(
                 // Special leaf: separators can be injected by using a segment of "-" or "---*".
                 // This keeps path-based menus simple while allowing callers to add dividers
                 // within a submenu.
-                if (segment == "-" || segment.rfind("---", 0) == 0)
+                if (segment == "-" || segment.starts_with("---"))
                 {
                     menu->AddSeparator(parentId);
                     continue;

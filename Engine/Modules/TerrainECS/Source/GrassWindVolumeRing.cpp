@@ -39,6 +39,11 @@ void GrassWindVolumeRing::EnsureZeroRecord(Rendering::IDevice& device)
     }
 }
 
+void GrassWindVolumeRing::Initialize(Rendering::IDevice& device)
+{
+    EnsureZeroRecord(device);
+}
+
 void GrassWindVolumeRing::Upload(Rendering::IDevice& device, uint32 slot,
                                  const Rendering::WindVolumeGPU* volumes, uint32 count)
 {

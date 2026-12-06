@@ -12,7 +12,10 @@ namespace GameEngine::PhysicsECS
 class PhysicsWorldService
 {
 public:
-    static void Initialize(const Physics::PhysicsWorldSettings& settings = {});
+    // `pool` runs the world's step jobs and must outlive the world. With a null pool, a step runs on
+    // the stepping thread only; see Physics::PhysicsWorld.
+    static void Initialize(const Physics::PhysicsWorldSettings& settings,
+                           JobSystem::WorkStealingThreadPool* pool);
     // Ends every entity event subscription (PhysicsEntityEventCallbacks::ClearAll), then destroys
     // the world.
     static void Shutdown();

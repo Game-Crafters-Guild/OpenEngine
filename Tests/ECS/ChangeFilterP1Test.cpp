@@ -17,6 +17,7 @@
 #include "ECS/Component/ComponentRegistry.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
+#include <algorithm>
 #include <atomic>
 #include <vector>
 
@@ -61,6 +62,13 @@ size_t VisitedHealthSince(World& world, uint64_t gate) {
     q.Changed<Health>(g);
     q.BatchEach([&](const Health*, std::size_t count) { visited += count; });
     return visited;
+}
+
+// The ColumnChangedSince answer for the Position column at `gate`.
+bool PositionChangedSince(World& world, uint64_t gate) {
+    ChangeGate g;
+    g.LastRunVersion = gate;
+    return world.Query<Read<Position>>().ColumnChangedSince<Position>(g);
 }
 
 // Populate `count` Position entities via the immediate creation path.
@@ -463,7 +471,7 @@ TEST(ChangeFilterP1, RemovalMoveKeepsStamps) {
     auto* p0 = world.GetComponentForWrite<Position>(handles[5]); // chunk 0 resident
     ASSERT_NE(p0, nullptr);
     p0->z = 55.0f;
-    EXPECT_GT(world.CompactAllChunks(), 0u);
+    EXPECT_GT(world.FreeSpareChunks(), 0u);
     EXPECT_GT(VisitedSince(world, gate2), 0u) << "stamp lost when spare chunks were freed";
 
     // Table-level: move ctor/assign and Reserve growth preserve stamps.
@@ -664,6 +672,79 @@ TEST(ChangeFilterP1, EntityColumnVersionPointProbe) {
 }
 
 // ---------------------------------------------------------------------------
+// ColumnChangedSince answers what a gated BatchEach visit answers: a column
+// version greater than the gate is a change, an equal one is not, and a gate
+// above every version sees nothing (the uint64 compare has no wrap-around).
+// Several types are an OR, scoped to the query's archetypes.
+// ---------------------------------------------------------------------------
+TEST(ChangeFilterP1, ColumnChangedSinceAnswersTheGateRule) {
+    World world(nullptr);
+    auto handles = Populate(world, 8); // one chunk
+    const EntityHandle withHealth = world.CreateHandle(Position{}, Health{10});
+    world.ProcessCommands();
+    const ComponentTypeId posId = GetComponentTypeId<Position>();
+
+    EXPECT_TRUE(PositionChangedSince(world, 0));
+    const uint64_t stamped = world.GetEntityColumnVersion(handles[0], posId);
+    EXPECT_TRUE(PositionChangedSince(world, stamped - 1));
+    EXPECT_FALSE(PositionChangedSince(world, world.GetGlobalSystemVersion()));
+    EXPECT_FALSE(PositionChangedSince(world, UINT64_MAX));
+
+    // Equal to the newest column version: unchanged, as the gated visit says.
+    const uint64_t newest = std::max(stamped, world.GetEntityColumnVersion(withHealth, posId));
+    EXPECT_FALSE(PositionChangedSince(world, newest));
+    EXPECT_EQ(VisitedSince(world, newest), 0u);
+
+    const uint64_t gate = world.GetGlobalSystemVersion();
+    world.GetComponentForWrite<Health>(withHealth)->current = 5;
+    ChangeGate g;
+    g.LastRunVersion = gate;
+    auto both = world.Query<Read<Position>, Read<Health>>();
+    EXPECT_TRUE((both.ColumnChangedSince<Position, Health>(g)));
+    EXPECT_FALSE(both.ColumnChangedSince<Position>(g));
+    EXPECT_FALSE(PositionChangedSince(world, gate));
+}
+
+// ColumnChangedSince reads the chunks of the query's own scope: disabled rows only with
+// IncludeDisabled, only the archetypes With<> keeps, no emptied chunk, and never the
+// query's own Changed<> gate.
+TEST(ChangeFilterP1, ColumnChangedSinceReadsTheQueryScope) {
+    World world(nullptr);
+    const EntityHandle turnedOff = world.CreateHandle(Position{});
+    (void)world.CreateHandle(Position{}, Health{10});
+    const EntityHandle plain = world.CreateHandle(Position{});
+    world.ProcessCommands();
+    Entity(&world, turnedOff).SetEnabled(false);
+
+    ChangeGate g;
+    g.LastRunVersion = world.GetGlobalSystemVersion();
+    world.GetComponentForWrite<Position>(turnedOff)->x = 1.0f;
+    EXPECT_FALSE(PositionChangedSince(world, g.LastRunVersion));
+    auto withDisabled = world.Query<Read<Position>>();
+    withDisabled.IncludeDisabled();
+    EXPECT_TRUE(withDisabled.ColumnChangedSince<Position>(g));
+
+    g.LastRunVersion = world.GetGlobalSystemVersion();
+    world.GetComponentForWrite<Position>(plain)->x = 1.0f;
+    auto healthOnly = world.Query<Read<Position>>();
+    healthOnly.With<Health>();
+    EXPECT_FALSE(healthOnly.ColumnChangedSince<Position>(g));
+    EXPECT_TRUE(PositionChangedSince(world, g.LastRunVersion));
+
+    // The query's own gate sees nothing; the call reads only the gate it is given.
+    ChangeGate past;
+    auto filtered = world.Query<Read<Position>>();
+    filtered.Changed<Position>(ChangeGate{UINT64_MAX});
+    EXPECT_TRUE(filtered.ColumnChangedSince<Position>(past));
+    filtered.Changed<Position>(past);
+    EXPECT_FALSE(filtered.ColumnChangedSince<Position>(ChangeGate{UINT64_MAX}));
+
+    // The written row leaves its archetype's only chunk empty: nothing changed is left.
+    world.DestroyEntityImmediate(plain);
+    EXPECT_FALSE(PositionChangedSince(world, g.LastRunVersion));
+}
+
+// ---------------------------------------------------------------------------
 // StampComponentWriteBatch stamps each run of entities that share a chunk
 // once, with the batch's one version: a bulk writer's entities, sorted by
 // index, sit in long same-chunk runs. Runs are keyed by table and chunk, so
@@ -699,7 +780,7 @@ TEST(ChangeFilterP1, StampBatchStampsEachChunkRunOnce) {
     world.StampComponentWriteBatch(interleaved.data(), interleaved.size(), posId);
     EXPECT_EQ(world.GetColumnStampCount() - stampsBefore, interleaved.size());
     for (EntityHandle handle : interleaved)
-        EXPECT_GT(world.GetEntityColumnVersion(handle, posId), gate) << "entity " << handle.index;
+        EXPECT_GT(world.GetEntityColumnVersion(handle, posId), gate) << "entity " << handle.Index;
     EXPECT_EQ(VisitedSince(world, gate), interleaved.size());
 
     // One table spanning two chunks: a run ends at the chunk boundary, so the

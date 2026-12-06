@@ -152,7 +152,8 @@ void FrameOrchestrator::BeginAppFrame()
     // collapse to one dispatch via this guard.
     m_Services->m_CullingScheduledThisFrame = false;
     m_Services->m_FrameRG = {}; // RenderGraph frame-local values die with their frame
-    m_Services->m_ViewFrameRG.clear();
+    // m_ViewFrameRG keeps its entries across frames: ViewFrameRGFor resets an entry of another frame or of an earlier
+    // app frame (the epoch below) and FindViewFrameRGFor reads one as absent; the view-released handler erases it.
     // New app-frame epoch: stage G (skinning/culling/bucketer/union) re-arms,
     // and every stream slot's DeclaredEpoch stamp goes stale (per-stream
     // repeat guards re-open without touching the slots).
@@ -180,7 +181,7 @@ void FrameOrchestrator::SetActiveRenderPipelinePath(const std::filesystem::path&
     m_RequestWaitedForScripts = false;
     m_ActiveBlueprintIsPartial = false;
     m_ActiveBlueprintPinned = false; // a path request supersedes a pinned blueprint
-    // Event-F6 hygiene (§0a-A10): the path→GUID resolution cache and the cached
+    // The path→GUID resolution cache and the cached
     // asset ptr both refer to the OLD path — drop them so the next resolve
     // re-derives, and force the refresh on the next spine call.
     m_ActiveRenderPipelineLastResolvedPath.clear();
@@ -362,6 +363,13 @@ bool NativeModuleBuildFailed()
     return engine.IsInitialized() && engine.HasFailedNativeModuleBuild();
 }
 
+// True when the project has native scripts and its module is not built, so no type it registers exists.
+bool ProjectScriptModuleNotLoaded()
+{
+    const EngineCore& engine = EngineCore::GetInstance();
+    return engine.IsInitialized() && engine.ProjectHasUnbuiltScripts();
+}
+
 // An issue as a sentence for the user: without the compiler's class-name prefix, capitalized,
 // ending in a period, and naming its node once (when the message does not already).
 std::string IssueSentence(const Pipeline::PipelineIssue& issue)
@@ -445,9 +453,12 @@ std::string WithoutScriptsFix(const std::string& sentence)
 
 // Every compile error as a sentence (IssueSentence), one per line; empty for an accepted compile.
 // An unknown pass type's sentence drops the compiler's fix, which is the editor's (a startup host
-// builds no scripts); the caller gives its own.
+// builds no scripts); the caller gives its own. It says when the project's script module is not loaded.
 std::string ErrorSentences(const Pipeline::RenderPipelineBlueprint& blueprint)
 {
+    const std::string unknownTypeEnd = ProjectScriptModuleNotLoaded()
+                                           ? ": the project has native scripts, and its script module is not loaded."
+                                           : ".";
     std::string text;
     for (const auto& issue : blueprint.issues)
     {
@@ -456,7 +467,7 @@ std::string ErrorSentences(const Pipeline::RenderPipelineBlueprint& blueprint)
         if (!text.empty())
             text += '\n';
         const bool unknownType = issue.code == Pipeline::PipelineIssueCode::UnknownPassType;
-        text += unknownType ? WithoutScriptsFix(IssueSentence(issue)) + "." : IssueSentence(issue);
+        text += unknownType ? WithoutScriptsFix(IssueSentence(issue)) + unknownTypeEnd : IssueSentence(issue);
     }
     return text;
 }
@@ -598,6 +609,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
     uint64_t desiredBlueprintHash = m_ActiveRenderPipelineHash;
     bool loadSuppressed = false;
     bool applyingRequested = false;
+    bool requestLoading = false;
 
     std::filesystem::path path = m_ActiveRenderPipelinePath;
     if (path.empty())
@@ -667,8 +679,11 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
             {
                 // If AssetManager has already suppressed this GUID (unsupported or repeatedly failing),
                 // don't hammer it every frame. Log once when the failure state changes.
+                // A load that an earlier Frame refresh started: a failure of it takes the failed-load branch below, once.
+                const bool loadStartedByFrame = guid == m_ActiveRenderPipelineLoadingGuid;
+                m_ActiveRenderPipelineLoadingGuid = GUID{};
                 String suppressedReason;
-                if (am.IsLoadSuppressed(guid, &suppressedReason))
+                if (!loadStartedByFrame && am.IsLoadSuppressed(guid, &suppressedReason))
                 {
                     if (m_ActiveRenderPipelineLastFailurePath != path ||
                         m_ActiveRenderPipelineLastFailureReason != suppressedReason)
@@ -695,9 +710,15 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                 else
                 {
                     SharedPtr<Asset> a = am.GetAsset(guid);
-                    if (!a)
-                    {
+                    // A Startup refresh resolves before the first frame, so it waits for the load.
+                    // A Frame refresh does not wait: the pipeline that draws keeps drawing.
+                    if (!a && mode == PipelineRefreshMode::Startup)
                         a = am.LoadAssetAsync(guid).get();
+                    else if (!a)
+                    {
+                        AssetRequestResult request = am.GetAssetOrRequestLoad(guid);
+                        a = std::move(request.Instance);
+                        requestLoading = request.State == AssetRequestState::Loading;
                     }
 
                     auto rp = std::dynamic_pointer_cast<GameEngine::RenderPipelineAsset>(a);
@@ -705,7 +726,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                     {
                         // Cache the resolved asset so the spine's steady-state
                         // refresh check is a single GetSourceHash() member read on
-                        // it — no per-frame GetAsset/cast/path-resolution (§0a-A10).
+                        // it — no per-frame GetAsset/cast/path-resolution.
                         // Reload is in-place, so this same object reflects
                         // hot-reloads; captured in BOTH the unchanged and the
                         // recompile sub-branches (a compile error still leaves the
@@ -773,6 +794,12 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                                 }
                             }
                         }
+                    }
+                    else if (requestLoading)
+                    {
+                        // A later frame asks again; until then nothing changes.
+                        m_ActiveRenderPipelineLoadingGuid = guid;
+                        m_BlueprintRefreshNeeded = true;
                     }
                     else if (!a)
                     {
@@ -878,14 +905,11 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
         }
     }
 
-    // Until the requested pipeline has applied (or while a stand-in covers it), the engine's own
-    // pipeline stands in so the views draw; the requested path is preserved on
-    // m_ActiveRenderPipelinePath and re-attempted on later frames through the
-    // m_ActiveRenderPipelineIsFallback retry above. A Startup refresh applies nothing but the request.
-    // A request drawing without its waiting script passes is not a last good version: when it is
-    // refused, the stand-in replaces it too.
+    // Before the request applies, the engine's pipeline stands in, but not while the request's asset loads:
+    // the pipeline that draws keeps drawing. A Startup refresh applies only the request. A request that draws
+    // without its waiting script passes is no last good version: when it is refused, the stand-in replaces it.
     bool applyingFallback = false;
-    if (mode == PipelineRefreshMode::Frame && !wantSetBlueprint &&
+    if (mode == PipelineRefreshMode::Frame && !wantSetBlueprint && !requestLoading &&
         (m_ActiveRenderPipelineHash == 0 || m_ActiveRenderPipelineIsFallback ||
          (m_ActiveBlueprintIsPartial && m_ActiveRenderPipelineLastCompileHadErrors)))
     {
@@ -923,6 +947,10 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                                          path.generic_string(), kEngineStandInPath);
                 }
             }
+        }
+        else if (standIn == StandInCompile::Loading)
+        {
+            m_BlueprintRefreshNeeded = true;
         }
         else if (standIn == StandInCompile::NoStandIn)
         {
@@ -1025,10 +1053,11 @@ FrameOrchestrator::StandInCompile FrameOrchestrator::CompileEngineStandIn(Pipeli
             failure = "The engine's pipeline is the requested pipeline itself.";
             return StandInCompile::Failed;
         }
-        SharedPtr<Asset> asset = am.GetAsset(guid);
-        if (!asset)
-            asset = am.LoadAssetAsync(guid).get();
-        auto pipeline = std::dynamic_pointer_cast<GameEngine::RenderPipelineAsset>(asset);
+        // A frame does not wait for the load: a later frame asks again.
+        AssetRequestResult request = am.GetAssetOrRequestLoad(guid);
+        if (request.State == AssetRequestState::Loading)
+            return StandInCompile::Loading;
+        auto pipeline = std::dynamic_pointer_cast<GameEngine::RenderPipelineAsset>(request.Instance);
         if (!pipeline || !pipeline->IsLoaded())
         {
             failure = "The engine's pipeline file could not be loaded or parsed (" + absolute.generic_string() + ").";
@@ -1334,8 +1363,9 @@ void FrameOrchestrator::BuildFrameGraph(Rendering::RenderGraph::RGFrame& frame,
         }
         if (m_BlueprintRefreshNeeded || m_ActiveRenderPipelineIsFallback)
         {
-            EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode::Frame);
+            // Cleared first: a refresh whose pipeline asset still loads sets it again.
             m_BlueprintRefreshNeeded = false;
+            EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode::Frame);
         }
         if (m_ActiveBlueprint)
         {
@@ -1410,6 +1440,13 @@ void FrameOrchestrator::BuildFrameGraph(Rendering::RenderGraph::RGFrame& frame,
 void FrameOrchestrator::OnFrameSubmittedRG(Rendering::RenderGraph::RGFrame& frame,
                                         const Rendering::IDevice::GpuSyncToken& token)
 {
+    // The statistics slots key on the frame and its index themselves, so they
+    // take every submission, also from a frame that skipped the declare below.
+    if (m_Services->m_GpuCullingPipeline)
+        m_Services->m_GpuCullingPipeline->OnFrameSubmitted(frame, token);
+    if (m_Services->m_DrawStreamBuilder)
+        m_Services->m_DrawStreamBuilder->OnFrameSubmitted(frame, token);
+
     // Stamp with the SUBMITTED frame's declare sequence, never the latest
     // minted one — a second stream's declare between this frame's declare
     // and its submit must not redirect the stamp. The epoch/frameIndex gate
@@ -1441,20 +1478,6 @@ Pipeline::RenderPipelineInstance* FrameOrchestrator::PipelineInstanceForFrame(
         if (framePtr == &frame)
             return slot.Instance.get();
     return nullptr;
-}
-
-void FrameOrchestrator::OnDeviceRebuilt()
-{
-    // A device rebuild leaves each node's lazily-cached device handles (samplers,
-    // interned pipeline state, node-owned GPU buffers) dangling. Flag every live
-    // stream's instance so its next Declare tears down the stale nodes (dtors
-    // no-op on the already-freed handles) and rebuilds fresh ones.
-    for (auto& [framePtr, slot] : m_RGStreams)
-    {
-        (void)framePtr;
-        if (slot.Instance)
-            slot.Instance->OnDeviceRebuilt();
-    }
 }
 
 Pipeline::RenderPipelineNodeRegistry* FrameOrchestrator::GetPipelineNodeRegistry()

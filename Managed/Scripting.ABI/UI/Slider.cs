@@ -22,7 +22,7 @@ namespace GameEngine.Scripting
 
             /// <summary>
             /// The slider's value. Setting it goes through the control's own SetValue —
-            /// clamped to the domain and quantised to the step natively, then ANNOUNCED, so a
+            /// clamped to the domain and quantized to the step natively, then ANNOUNCED, so a
             /// script assigning here gets exactly what a drag produces and reads back the
             /// committed value, not the requested one. Reads 0 when the element no longer
             /// resolves; a write on a dead element is a no-op.
@@ -34,10 +34,10 @@ namespace GameEngine.Scripting
             }
 
             /// <summary>
-            /// Set the value and tell NOBODY, with the same native clamping and quantisation
+            /// Set the value and tell NOBODY, with the same native clamping and quantization
             /// as <see cref="Value"/>. The API for driving a slider from the state it reflects
             /// (a per-frame HUD refresh), so the write is never mistaken for the user dragging
-            /// it. Same name and contract as Unity's. False if the element no longer resolves.
+            /// it. False if the element no longer resolves.
             /// </summary>
             public bool SetValueWithoutNotify(float value)
                 => GE_UIElement_SetValueFloat(InstanceId, value, 0) == 0;
@@ -56,7 +56,10 @@ namespace GameEngine.Scripting
             /// <summary>
             /// The value was committed — a drag released, a keyboard nudge, or a script write
             /// through <see cref="Value"/>; never <see cref="SetValueWithoutNotify"/>. The
-            /// payload carries the committed (clamped, quantised) value.
+            /// payload carries the committed (clamped, quantized) value. A drag that leaves the
+            /// surface goes on until its release. A drag that ends without a release also commits:
+            /// after Escape or a disable, with the value from before the press; after the surface
+            /// stops receiving the pointer, with the value it reached.
             /// <para>
             /// Subscription accounting, exception isolation and load-context rules are shared
             /// with every event here — see <see cref="Element.PointerEntered"/>.

@@ -5,12 +5,17 @@
 #include "Components/Arrays.h"
 #include "Components/Classes.h"
 #include "Components/Kinds.h"
+#include "ECS/ECS.h"
 #include "FixtureShapes/Shape.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
+static_assert(sizeof(GameEngine::ECS::EntityHandle) == 8, "Entity: the size differs from the scanner's");
+static_assert(alignof(GameEngine::ECS::EntityHandle) == 4, "Entity: the alignment differs from the scanner's");
+static_assert(offsetof(GameEngine::ECS::EntityHandle, Index) == 0, "Entity: the index is not the first word");
+static_assert(offsetof(GameEngine::ECS::EntityHandle, Version) == 4, "Entity: the version is not the second word");
 static_assert(std::is_same_v<std::underlying_type_t<GameEngine::Components::FixtureGlow>, std::uint8_t>, "FixtureGlow: the underlying type differs from the mirror");
 static_assert(static_cast<long long>(GameEngine::Components::FixtureGlow::Off) == 0ll, "FixtureGlow::Off: the value differs from the mirror");
 static_assert(static_cast<long long>(GameEngine::Components::FixtureGlow::Soft) == 1ll, "FixtureGlow::Soft: the value differs from the mirror");
@@ -65,7 +70,7 @@ static_assert(offsetof(GameEngine::Components::FixtureClock, Cookie) == 28, "Fix
 static_assert(sizeof(GameEngine::Components::FixtureClock::Cookie) == 4, "FixtureClock.Cookie: the size differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixturePickedUp) == 1, "FixturePickedUp: the size differs from the mirror");
 static_assert(alignof(GameEngine::Components::FixturePickedUp) == 1, "FixturePickedUp: the alignment differs from the mirror");
-static_assert(sizeof(GameEngine::Components::FixtureKinds) == 992, "FixtureKinds: the size differs from the mirror");
+static_assert(sizeof(GameEngine::Components::FixtureKinds) == 1000, "FixtureKinds: the size differs from the mirror");
 static_assert(alignof(GameEngine::Components::FixtureKinds) == 8, "FixtureKinds: the alignment differs from the mirror");
 static_assert(offsetof(GameEngine::Components::FixtureKinds, Enabled) == 0, "FixtureKinds.Enabled: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Enabled) == 1, "FixtureKinds.Enabled: the size differs from the mirror");
@@ -94,36 +99,36 @@ static_assert(sizeof(GameEngine::Components::FixtureKinds::Pose) == 64, "Fixture
 static_assert(offsetof(GameEngine::Components::FixtureKinds, Tint) == 148, "FixtureKinds.Tint: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Tint) == 16, "FixtureKinds.Tint: the size differs from the mirror");
 static_assert(offsetof(GameEngine::Components::FixtureKinds, Target) == 164, "FixtureKinds.Target: the offset differs from the mirror");
-static_assert(sizeof(GameEngine::Components::FixtureKinds::Target) == 4, "FixtureKinds.Target: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Tag) == 168, "FixtureKinds.Tag: the offset differs from the mirror");
+static_assert(sizeof(GameEngine::Components::FixtureKinds::Target) == 8, "FixtureKinds.Target: the size differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Tag) == 176, "FixtureKinds.Tag: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Tag) == 8, "FixtureKinds.Tag: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Layers) == 176, "FixtureKinds.Layers: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Layers) == 184, "FixtureKinds.Layers: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Layers) == 4, "FixtureKinds.Layers: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Model) == 180, "FixtureKinds.Model: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Model) == 188, "FixtureKinds.Model: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Model) == 16, "FixtureKinds.Model: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Source) == 196, "FixtureKinds.Source: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Source) == 204, "FixtureKinds.Source: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Source) == 16, "FixtureKinds.Source: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Falloff) == 212, "FixtureKinds.Falloff: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Falloff) == 220, "FixtureKinds.Falloff: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Falloff) == 644, "FixtureKinds.Falloff: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Bounds) == 856, "FixtureKinds.Bounds: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Bounds) == 864, "FixtureKinds.Bounds: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Bounds) == 24, "FixtureKinds.Bounds: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Anchor) == 880, "FixtureKinds.Anchor: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Anchor) == 888, "FixtureKinds.Anchor: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Anchor) == 24, "FixtureKinds.Anchor: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Frame) == 904, "FixtureKinds.Frame: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Frame) == 912, "FixtureKinds.Frame: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Frame) == 36, "FixtureKinds.Frame: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Glow) == 940, "FixtureKinds.Glow: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Glow) == 948, "FixtureKinds.Glow: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Glow) == 1, "FixtureKinds.Glow: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Pulse) == 942, "FixtureKinds.Pulse: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Pulse) == 950, "FixtureKinds.Pulse: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Pulse) == 2, "FixtureKinds.Pulse: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Outline) == 944, "FixtureKinds.Outline: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Outline) == 952, "FixtureKinds.Outline: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Outline) == 1, "FixtureKinds.Outline: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Label) == 945, "FixtureKinds.Label: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Label) == 953, "FixtureKinds.Label: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Label) == 16, "FixtureKinds.Label: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, GpuHandle) == 968, "FixtureKinds.GpuHandle: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, GpuHandle) == 976, "FixtureKinds.GpuHandle: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::GpuHandle) == 8, "FixtureKinds.GpuHandle: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Weight) == 976, "FixtureKinds.Weight: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Weight) == 984, "FixtureKinds.Weight: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Weight) == 4, "FixtureKinds.Weight: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, LastGlow) == 980, "FixtureKinds.LastGlow: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, LastGlow) == 988, "FixtureKinds.LastGlow: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::LastGlow) == 1, "FixtureKinds.LastGlow: the size differs from the mirror");
-static_assert(offsetof(GameEngine::Components::FixtureKinds, Owner) == 981, "FixtureKinds.Owner: the offset differs from the mirror");
+static_assert(offsetof(GameEngine::Components::FixtureKinds, Owner) == 989, "FixtureKinds.Owner: the offset differs from the mirror");
 static_assert(sizeof(GameEngine::Components::FixtureKinds::Owner) == 8, "FixtureKinds.Owner: the size differs from the mirror");

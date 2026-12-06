@@ -3,7 +3,10 @@
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h" // pending keys use RGFrame identity
+#include "Types/InlineVector.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -12,23 +15,32 @@ namespace GameEngine::Rendering::RenderGraph
 {
 
 // GPU->CPU readback ring: N host-readable buffers written on rotating slots by
-// a copy pass or a storage-writing dispatch, read back once the writing frame's
-// submission has provably completed. Centralizes the machinery every
+// a copy pass or a storage-writing dispatch, read back once the writing frames'
+// submissions have provably completed. Centralizes the machinery every
 // hand-rolled readback re-derived (slot rotation, completion tracking, and the
 // payload metadata stamped at schedule time — tile origin/size — that must
 // travel WITH the data).
 //
 // Completion contract: each BeginWrite registers a pending keyed by the
 // declaring frame's identity; the frame's post-submit stamp
-// (OnFrameSubmitted) attaches the submission's timeline-semaphore token, and a
-// slot becomes readable when that token has signaled. Any write cadence is
+// (OnFrameSubmitted) attaches the submission's timeline-semaphore token;
+// JoinWrite adds a later frame as a writer, and a slot becomes readable when
+// every writer's token has signaled. Any write cadence is
 // valid — sparse, bursty, or quiescent-with-gaps — there is no warmup window
 // and nothing to reset. Size the ring to frames-in-flight + 2 so a reused
 // slot's previous write has always retired.
+//
+// An owner that writes one slot per app frame also calls
+// SettlePreviousAppFrame at the start of the next app frame. Only a frame that
+// called BeginWrite or JoinWrite for a slot may record into that slot.
 template <class Payload>
 class RGReadbackRing
 {
   public:
+    // Slots past the frames in flight, so a reused slot's previous write has
+    // always retired: Init with GetFramesInFlight() + this.
+    static constexpr uint32_t kSlotsPastFramesInFlight = 2u;
+
     // `desc.size` is the per-slot byte size; the desc is the caller's contract
     // with how slots are WRITTEN — TransferDst for a copy-pass readback, plus
     // Storage when a compute dispatch writes slots directly. The memory class
@@ -129,6 +141,11 @@ class RGReadbackRing
     // Invalid before Init.
     BufferHandle BeginWrite(const RGFrame& frame, const Payload& payload);
 
+    /// Adds `frame` to the writers of the slot `writeHandle` names; call it before `frame` records into
+    /// that slot. The slot is readable only after every writer's submission has completed. Same thread
+    /// and app frame as BeginWrite: SettlePreviousAppFrame drops the slot if a writer did not submit.
+    void JoinWrite(const RGFrame& frame, BufferHandle writeHandle);
+
     // Record the slot's GPU-side resolve into the mappable buffer, after the
     // write and in the same pass, with the handle BeginWrite returned. A no-op
     // where that handle already IS the mappable slot — every backend but
@@ -154,11 +171,16 @@ class RGReadbackRing
         }
     }
 
-    // Stamp this frame's pendings with its submission token. A pending from
-    // this stream whose declare died before submit (the frame was re-begun)
-    // is dropped — its copy never recorded. Other streams' pendings are left
-    // for their own submit.
+    // Stamp this frame's writes with its submission token. A pending that this
+    // stream wrote in a declare that died before submit (the frame was
+    // re-begun) is dropped — that copy never recorded. Other streams' writes
+    // are left for their own submit.
     void OnFrameSubmitted(const RGFrame& frame, const IDevice::GpuSyncToken& token);
+
+    // For an owner that writes one slot per app frame, at the start of the next
+    // app frame: drops a pending that one of its writers did not submit, and makes a
+    // write stamped without a token complete once IsPreviousFrameGraphicsComplete.
+    void SettlePreviousAppFrame();
 
     // Drop every pending (stamped or not) without touching the buffers: the
     // owner invalidated the data contract (retarget, settings toggle), so
@@ -176,7 +198,10 @@ class RGReadbackRing
     {
         for (auto it = m_Pending.begin(); it != m_Pending.end();)
         {
-            if (it->FrameKey == &frame && !it->Stamped)
+            const bool unstampedWriter =
+                std::any_of(it->Writers.begin(), it->Writers.end(),
+                            [&frame](const Writer& w) { return w.FrameKey == &frame && !w.Stamped; });
+            if (unstampedWriter)
                 it = m_Pending.erase(it);
             else
                 ++it;
@@ -208,10 +233,7 @@ class RGReadbackRing
             // Past the newest ready slot only an in-flight map can still win.
             if (newestFound && !mapInFlight)
                 continue;
-            // Complete only: a stamped slot whose token carries no completion
-            // information (Unknown) is not ready — mapping it would hand back a
-            // buffer the GPU may still be writing.
-            if (!p.Stamped || device->QueryGpuSyncToken(p.Token) != IDevice::GpuSyncStatus::Complete)
+            if (!IsReadable(*device, p))
                 continue;
             readyIdx = i;
             if (mapInFlight)
@@ -231,6 +253,26 @@ class RGReadbackRing
         return mapped;
     }
 
+    // Map the OLDEST pending when it is readable, and consume it. Null when no
+    // pending exists or the oldest one is not readable yet. For an owner that
+    // must apply every completed write in order, where MapNewestReady would
+    // drop the older ones. The caller copies out and calls Unmap before
+    // touching the ring again.
+    const void* MapOldestReady(IDevice* device, Payload* outPayload)
+    {
+        if (!device || m_Count == 0 || m_Pending.empty() || !IsReadable(*device, m_Pending.front()))
+            return nullptr;
+        const PendingSlot oldest = m_Pending.front();
+        void* mapped = device->MapBuffer(m_Buffers[oldest.Slot]);
+        if (!mapped)
+            return nullptr;
+        if (outPayload)
+            *outPayload = oldest.Data;
+        m_MappedSlot = oldest.Slot;
+        m_Pending.erase(m_Pending.begin());
+        return mapped;
+    }
+
     void Unmap(IDevice* device)
     {
         if (!device || m_Count == 0 || m_MappedSlot >= m_Count)
@@ -240,15 +282,50 @@ class RGReadbackRing
     }
 
   private:
-    struct PendingSlot
+    // One frame that records into a slot, and the submission that runs its write.
+    struct Writer
     {
-        uint32_t Slot = 0;
         const RGFrame* FrameKey = nullptr;
         uint64_t FrameIndex = 0;
         IDevice::GpuSyncToken Token{};
         bool Stamped = false;
+        // Stamped without a token, and the newest graphics submission has completed since.
+        bool CompleteWithoutToken = false;
+    };
+
+    // The Player writes a slot from one frame stream; the editor's main window and one floating view make two.
+    // A third writer moves the list to the heap.
+    static constexpr std::size_t kInlineWriters = 2u;
+
+    struct PendingSlot
+    {
+        uint32_t Slot = 0;
+        // The frame that called BeginWrite, then each frame that called JoinWrite.
+        InlineVector<Writer, kInlineWriters> Writers;
         Payload Data{};
     };
+
+    // Complete only: a write stamped with a token that carries no completion
+    // information (Unknown) is not complete — mapping its slot would hand back
+    // a buffer the GPU may still be writing.
+    static bool IsWriteComplete(const IDevice& device, const Writer& w)
+    {
+        return w.Stamped
+               && (w.CompleteWithoutToken
+                   || device.QueryGpuSyncToken(w.Token) == IDevice::GpuSyncStatus::Complete);
+    }
+
+    static bool IsReadable(const IDevice& device, const PendingSlot& p)
+    {
+        return !p.Writers.Empty()
+               && std::all_of(p.Writers.begin(), p.Writers.end(),
+                              [&device](const Writer& w) { return IsWriteComplete(device, w); });
+    }
+
+    BufferHandle WriteHandle(uint32_t slot) const
+    {
+        return m_WriteBuffers.empty() ? m_Buffers[slot] : m_WriteBuffers[slot];
+    }
 
     std::vector<BufferHandle> m_Buffers;      // mapped by the CPU
     std::vector<BufferHandle> m_WriteBuffers; // empty unless slots are split
@@ -284,11 +361,27 @@ BufferHandle RGReadbackRing<Payload>::BeginWrite(const RGFrame& frame, const Pay
     }
     PendingSlot p{};
     p.Slot = slot;
-    p.FrameKey = &frame;
-    p.FrameIndex = frame.FrameIndex();
+    p.Writers.PushBack(Writer{&frame, frame.FrameIndex()});
     p.Data = payload;
     m_Pending.push_back(p);
-    return m_WriteBuffers.empty() ? m_Buffers[slot] : m_WriteBuffers[slot];
+    return WriteHandle(slot);
+}
+
+template <class Payload>
+void RGReadbackRing<Payload>::JoinWrite(const RGFrame& frame, BufferHandle writeHandle)
+{
+    for (PendingSlot& p : m_Pending)
+    {
+        if (!(WriteHandle(p.Slot) == writeHandle))
+            continue;
+        for (const Writer& w : p.Writers)
+        {
+            if (w.FrameKey == &frame && w.FrameIndex == frame.FrameIndex())
+                return;
+        }
+        p.Writers.PushBack(Writer{&frame, frame.FrameIndex()});
+        return;
+    }
 }
 
 template <class Payload>
@@ -298,24 +391,56 @@ void RGReadbackRing<Payload>::OnFrameSubmitted(const RGFrame& frame,
     const uint64_t frameIndex = frame.FrameIndex();
     for (auto it = m_Pending.begin(); it != m_Pending.end();)
     {
-        if (it->FrameKey != &frame || it->Stamped)
+        bool writeDied = false;
+        for (Writer& w : it->Writers)
         {
-            ++it; // another stream's pending (or already stamped) — leave it
-            continue;
-        }
-        if (it->FrameIndex != frameIndex)
-        {
+            // Another stream's write, or one already stamped: leave it.
+            if (w.FrameKey != &frame || w.Stamped)
+                continue;
             // The frame was re-begun before this incarnation's stamp: the
-            // declaration died with the old graph — the write never recorded.
-            // (Dead-STREAM pendings don't rely on this mismatch to be purged —
+            // declaration died with the old graph, so that write never recorded.
+            // (Dead-STREAM writes don't rely on this mismatch to be purged —
             // OnFrameStreamRetired removes them at window close, before the
             // address can recycle with a colliding index.)
-            it = m_Pending.erase(it);
-            continue;
+            if (w.FrameIndex != frameIndex)
+            {
+                writeDied = true;
+                break;
+            }
+            w.Token = token;
+            w.Stamped = true;
         }
-        it->Token = token;
-        it->Stamped = true;
-        ++it;
+        if (writeDied)
+            it = m_Pending.erase(it);
+        else
+            ++it;
+    }
+}
+
+template <class Payload>
+void RGReadbackRing<Payload>::SettlePreviousAppFrame()
+{
+    if (m_Device == nullptr)
+        return;
+    for (auto it = m_Pending.begin(); it != m_Pending.end();)
+    {
+        bool writerUnsubmitted = false;
+        for (Writer& w : it->Writers)
+        {
+            // Unstamped here: its frame did not submit in its app frame, so that write never ran.
+            if (!w.Stamped)
+            {
+                writerUnsubmitted = true;
+                break;
+            }
+            // Its frame has submitted, so the newest graphics submission covers it.
+            if (!w.Token.IsValid() && !w.CompleteWithoutToken)
+                w.CompleteWithoutToken = m_Device->IsPreviousFrameGraphicsComplete();
+        }
+        if (writerUnsubmitted)
+            it = m_Pending.erase(it);
+        else
+            ++it;
     }
 }
 

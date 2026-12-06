@@ -129,8 +129,8 @@ TEST(FenceRecipeLayout, AGateOnTheOnlyWallReachesTheEmptyRegisteredRowMessage)
     ASSERT_TRUE(AnyValidationContains(result, message));
 
     std::vector<std::string> logged;
-    EXPECT_TRUE(SplineRecipes::ReportRecipeValidation(result.Validation, "Gatehouse", 9u, logged));
-    EXPECT_FALSE(SplineRecipes::ReportRecipeValidation(result.Validation, "Gatehouse", 9u, logged))
+    EXPECT_TRUE(SplineRecipes::ReportRecipeValidation(result.Validation, "Gatehouse", GameEngine::ECS::EntityHandle{9u, 1u}, logged));
+    EXPECT_FALSE(SplineRecipes::ReportRecipeValidation(result.Validation, "Gatehouse", GameEngine::ECS::EntityHandle{9u, 1u}, logged))
         << "the same report twice is logged once";
 }
 

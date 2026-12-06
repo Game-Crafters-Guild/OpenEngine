@@ -4,6 +4,7 @@
 #include "SceneView/SceneViewGizmos.h"
 #include "SceneView/SelectionTool.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "EditorChangeNotifications.h"
 #include "ECS/Entity.h"
 #include "Mathematics/Vector3.h"
 #include "SplineECS/SplineNetwork.h"
@@ -66,7 +67,7 @@ struct SplineHover
 struct SplineSnapPreview
 {
     ECS::EntityHandle Target{};
-    Mathematics::Vector3 Point{};
+    Mathematics::WorldPosition Point{};
 };
 
 class SplineInteractionState
@@ -97,7 +98,7 @@ std::shared_ptr<SplineInteractionState> AcquireSplineInteractionState(ECS::World
 // a sqrt falloff vs. pure linear distance so handles stay readable at very
 // close zoom without growing unbounded when far away.
 float ComputeSplineScreenScale(const GizmoRenderContext& context,
-                               const Mathematics::Vector3& worldPos,
+                               const GizmoPoint& pos,
                                bool constantScreenSizeEnabled,
                                bool smartDistanceScalingEnabled);
 
@@ -120,27 +121,28 @@ float32 SplineKnotPickBase();
 float32 SplineSnapReach(const GizmoRay& ray, const Mathematics::Vector3& worldPosition);
 
 // Plane normal for knot/handle wire circles: world +Y in 3D; camera-facing in editor 2D view.
-Mathematics::Vector3 SplineCirclePlaneNormal(const GizmoRenderContext& context,
-                                             const Mathematics::Vector3& worldPos);
+Mathematics::Vector3 SplineCirclePlaneNormal(const GizmoRenderContext& context, const GizmoPoint& pos);
 
 // Knot or handle marker in the shape SplineEditorSettings selects: a solid sphere
 // or cube half `radius` in size, or a DrawThickWireCircle ring of `radius` around
 // SplineCirclePlaneNormal(context, pos). With a ringBatch, a ring is appended to it
 // as triangles (AppendThickWireCircleTriangles) for the caller to submit in `color`.
 void DrawSplineControlMarker(GizmoRenderContext& context,
-                             const Mathematics::Vector3& pos,
+                             const GizmoPoint& pos,
                              float32 radius,
                              const Color& color,
                              float32 thickness,
                              bool constantScreen,
                              bool smartDistance,
-                             std::vector<Mathematics::Vector3>* ringBatch);
+                             std::vector<GizmoPoint>* ringBatch);
 
 // Gizmo that renders the active spline-tool stroke preview (stroke-in-progress
 // and/or freshly clicked points that have not yet been committed to an entity).
 class SplineGizmo : public IGizmo
 {
 public:
+    // The points and the marquee are 32-bit offsets from `frame`; a change of frame moves the held points into it.
+    void SetFrame(const Mathematics::WorldPosition& frame);
     void SetPoints(const std::vector<Mathematics::Vector3>& points, float32 radius = 2.0f);
     void SetSelectedIndex(int32 index) { m_SelectedIndex = index; }
     void SetActive(bool active) { m_Active = active; }
@@ -154,8 +156,8 @@ public:
     void SetCloseLoopHint(bool active) { m_CloseLoopHint = active; }
 
     // Marquee preview drawn while the user is mid drag-select, through a
-    // MarqueeGizmo in its default colour and thickness. shape: 0 = rect,
-    // 1 = lasso. The lasso polyline / rect corners are in world space and lie
+    // MarqueeGizmo in its default color and thickness. shape: 0 = rect,
+    // 1 = lasso. The lasso polyline / rect corners are offsets from the frame and lie
     // on the click plane chosen at marquee start.
     void SetMarquee(bool active,
                     int32 shape,
@@ -167,9 +169,10 @@ public:
 
     // IGizmo
     void Render(GizmoRenderContext& context) override;
-    GizmoHitResult HitTest(const GizmoRay& ray) override;
+    GizmoHitResult HitTest(const ScenePointerEvent& event) override;
 
 private:
+    Mathematics::WorldPosition m_Frame{};
     std::vector<Mathematics::Vector3> m_Points;
     float32 m_Radius = 2.0f;
     int32 m_SelectedIndex = -1;
@@ -200,7 +203,7 @@ public:
     void OnActivated() override;
     void OnDeactivated() override;
     void OnPointerEvent(const ScenePointerEvent& event) override;
-    void OnKeyEvent(const SceneKeyEvent& event) override;
+    bool OnKeyEvent(const SceneKeyEvent& event) override;
     void GatherGizmos(GizmoCollector& collector) override;
     bool DeleteSelection() override { return DeleteSelectedControlPoints(); }
 
@@ -208,9 +211,9 @@ public:
     void SetChangeNotifications(Editor::EditorChangeNotifications* n) { m_ChangeNotifications = n; }
     void SetTransformTool(TransformTool* tool) { m_TransformTool = tool; }
     const std::string& GetHoverText() const override { return m_HoverText; }
-    // The world position of the selected knot or handle (the last one picked); false
+    // The exact world position of the selected knot or handle (the last one picked); false
     // when no control is selected. Reads the shared spline selection, so it needs no tool.
-    static bool GetActiveControlWorldPosition(ECS::World& world, Mathematics::Vector3& outWorldPosition);
+    static bool GetActiveControlWorldPosition(ECS::World& world, Mathematics::WorldPosition& outWorldPosition);
 
     // Erase every selected knot as one undo step and move the selection to a
     // surviving neighbour.
@@ -256,23 +259,28 @@ public:
 
 private:
     std::shared_ptr<SplineInteractionState> m_State;
+    // Makes `anchor` the tool's frame. The held stroke points and the preview move into it: the
+    // difference of two anchors is a whole number of sectors, exact in 32 bits.
+    void AdoptFrame(const Mathematics::WorldPosition& anchor);
+    // A network point, an exact world position, as an offset from the tool's frame.
+    Mathematics::Vector3 FromNetworkPoint(const Mathematics::WorldPosition& networkPoint) const;
     // Intersect the ray with the selected entity's local XY plane, or the world XY plane
     // when nothing is selected. Hits behind the ray origin are rejected.
     bool RaycastEditingPlane(const GizmoRay& ray, Mathematics::Vector3& outHit);
 
     // Casts the ray onto the terrain and the scene meshes. The ray passes through generator output
-    // and takes no box hit. When hitEntityId is not null, it receives the entity id of the mesh hit
-    // (0 for the terrain or the fallback plane).
+    // and takes no box hit. When hitEntity is not null, it receives the entity of the mesh hit
+    // (no entity for the terrain or the fallback plane).
     bool RaycastScene(const GizmoRay& ray,
                       Mathematics::Vector3& outHit,
-                      uint32* hitEntityId = nullptr);
+                      ECS::EntityHandle* hitEntity = nullptr);
 
     // Raycast restricted to a single pre-known entity. Used by sticky-mesh
     // stroke tracking so the cursor stays glued to the current mesh even when
     // it drifts off-silhouette. Returns false if the entity is gone or the
     // ray doesn't actually intersect its geometry.
     bool RaycastEntityMesh(const GizmoRay& ray,
-                           uint32 entityId,
+                           ECS::EntityHandle entity,
                            Mathematics::Vector3& outHit);
 
     // Douglas-Peucker polyline simplification.
@@ -313,8 +321,9 @@ private:
     // consumed by an existing spline.
     bool TryExtendExistingSpline(std::vector<Mathematics::Vector3> stroke, const GizmoRay& ray);
 
-    // The point on a network member (an area's outline, a road's band) where an end at `point`
-    // snaps, when Snap Ends to Nearby Splines is on and one lies within SplineSnapReach; never on `exclude`.
+    // The point on a network member (an area's outline, a road's band) where an end at `point` (an
+    // offset from the frame) snaps, when Snap Ends to Nearby Splines is on and one lies within
+    // SplineSnapReach; never on `exclude`. The target's Point is an exact world position.
     std::optional<SplineECS::SplineSnapTarget> FindNetworkSnap(const Mathematics::Vector3& point,
                                                                const GizmoRay& ray,
                                                                ECS::EntityHandle exclude) const;
@@ -353,6 +362,9 @@ private:
     std::function<void(ECS::EntityHandle)> m_OnSplineCreated;
     TransformTool* m_TransformTool = nullptr;
 
+    // The frame of every 32-bit point and ray the tool holds: the anchor of the latest pointer event.
+    Mathematics::WorldPosition m_Frame{};
+
     // Active stroke data.
     std::vector<Mathematics::Vector3> m_RawStrokePoints;     // Raw brush samples
     std::vector<Mathematics::Vector3> m_SimplifiedPoints;    // After Douglas-Peucker
@@ -368,9 +380,9 @@ private:
     // Set when a move sample of the stroke is farther than twice the close-loop reach from its start.
     bool m_StrokeCloseLoopArmed = false;
 
-    // The entity the first sample of the stroke hit: 0 for terrain, the plane or generator output.
+    // The entity the first sample of the stroke hit: no entity for terrain, the plane or generator output.
     // While StickToMesh is on, the stroke raycasts only this entity. Cleared at stroke start, release and cancel.
-    uint32 m_StickyEntityId = 0;
+    ECS::EntityHandle m_StickyEntity{};
 
     // Edit drag state. When non-zero kind, the tool is dragging a knot or
     // bezier handle of the selected spline entity instead of authoring new

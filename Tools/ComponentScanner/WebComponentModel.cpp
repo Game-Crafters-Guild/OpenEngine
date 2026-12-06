@@ -3,7 +3,12 @@
 #include "FieldKindResolver.h"
 #include "Lexical.h"
 
+#include "Types/ParseNumber.h"
+
 #include <algorithm>
+#include <cstdint>
+#include <string>
+#include <utility>
 
 namespace GameEngine::ComponentScanner
 {
@@ -26,12 +31,25 @@ std::string CamelCase(const std::string& name)
     return result;
 }
 
+// The extent text of a field whose type reflects as `elementCount` elements: the declared
+// extent times that count, or the count alone for a field that is not an array.
+std::optional<std::string> WebExtent(const std::optional<std::string>& declared, std::optional<int> elementCount)
+{
+    if (!elementCount)
+        return declared;
+    if (!declared)
+        return std::to_string(*elementCount);
+    if (const std::optional<std::int64_t> count = GameEngine::ParseInt(*declared); count && std::in_range<int>(*count))
+        return std::to_string(*count * *elementCount);
+    return "(" + *declared + ") * " + std::to_string(*elementCount);
+}
+
 } // namespace
 
 std::optional<WebComponentModel> WebComponentModel::Build(const std::vector<ReflectedStruct>& reflected,
-                                                          const std::map<std::string, std::string>& aliases,
+                                                          const FlatMap<std::string, std::string>& aliases,
                                                           const EnumTable& enums,
-                                                          const std::set<std::string>& knownStructs,
+                                                          const FlatSet<std::string>& knownStructs,
                                                           std::vector<std::string>& errors)
 {
     std::vector<const ReflectedStruct*> ordered;
@@ -42,13 +60,13 @@ std::optional<WebComponentModel> WebComponentModel::Build(const std::vector<Refl
                      [](const ReflectedStruct* a, const ReflectedStruct* b) { return a->Name < b->Name; });
 
     WebComponentModel model;
-    std::map<std::string, const EnumDecl*> usedEnums;
+    FlatMap<std::string, const EnumDecl*> usedEnums;
 
     for (const ReflectedStruct* r : ordered)
     {
         WebComponent component;
         component.Name = r->Name;
-        component.NoAdd = r->NoAdd;
+        component.NoAdd = !r->IsAddable();
         component.EngineInternal = r->EngineInternal;
         for (const ReflectedField& f : r->Fields)
         {
@@ -63,27 +81,28 @@ std::optional<WebComponentModel> WebComponentModel::Build(const std::vector<Refl
             const ResolvedKind resolved = FieldKindResolver::Resolve(f, aliases, enums);
             if (resolved.Kind == FieldKind::Unknown)
             {
-                const WebOmissionReason reason = knownStructs.count(resolved.TypeName) != 0
+                const WebOmissionReason reason = knownStructs.Contains(resolved.TypeName)
                                                      ? WebOmissionReason::NoReflectedKind
-                                                 : enums.Ambiguous.count(resolved.TypeName) != 0
+                                                 : enums.Ambiguous.Contains(resolved.TypeName)
                                                      ? WebOmissionReason::AmbiguousEnum
                                                      : WebOmissionReason::UnresolvedType;
                 model.Omitted.push_back(WebOmission{r->Name, f.Name, f.Type, reason});
                 continue;
             }
             if (resolved.Enum)
-                usedEnums[resolved.Enum->Name] = resolved.Enum;
-            component.Fields.push_back(WebField{f.Name, CamelCase(f.Name), resolved.Kind, resolved.Enum, f.ArrayExtent,
+                usedEnums.InsertOrAssign(resolved.Enum->Name, resolved.Enum);
+            component.Fields.push_back(WebField{f.Name, CamelCase(f.Name), resolved.Kind, resolved.Enum,
+                                                WebExtent(f.ArrayExtent, resolved.ElementCount),
                                                 f.ReadOnly, f.Tooltip, f.Label, f.Range});
         }
         model.Components.push_back(std::move(component));
     }
 
-    std::set<std::string> componentNames;
+    FlatSet<std::string> componentNames;
     for (const WebComponent& c : model.Components)
-        componentNames.insert(c.Name);
+        componentNames.Insert(c.Name);
     for (const auto& [enumName, decl] : usedEnums)
-        if (componentNames.count(enumName) != 0)
+        if (componentNames.Contains(enumName))
             errors.push_back("the enum " + enumName + " and the component " + enumName +
                              " would share one name in components.d.ts; rename one of them.");
 

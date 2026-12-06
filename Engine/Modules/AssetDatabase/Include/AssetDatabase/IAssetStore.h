@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AssetDatabase/AssetRecord.h"
+#include "Types/FunctionRef.h"
 
 #include <filesystem>
 #include <functional>
@@ -89,10 +90,33 @@ class IAssetStore
     virtual bool RemoveRedirect(const GUID& from, std::string* outError = nullptr) = 0;
     virtual std::optional<GUID> ResolveRedirect(const GUID& from) const = 0;
     virtual std::vector<RedirectRecord> EnumerateRedirects() const = 0;
-    // Every GUID whose redirect chain leads to `target`, directly or through other redirects;
-    // `target` itself is never included, even when it sits in a redirect cycle. Proportional to
-    // the result, not to the redirect table, so it is cheap enough for every asset event.
-    virtual std::vector<GUID> FindRedirectSourcesTo(const GUID& target) const = 0;
+    /// Calls `visit` for each GUID whose redirect chain leads to `target` until `visit` returns true.
+    /// `visit` runs under the store's lock and must not call the store.
+    /// @return true when `visit` stopped the walk.
+    virtual bool VisitRedirectSourcesTo(const GUID& target, FunctionRef<bool(const GUID&)> visit) const = 0;
+    // The GUIDs that VisitRedirectSourcesTo visits, as a list.
+    std::vector<GUID> FindRedirectSourcesTo(const GUID& target) const
+    {
+        std::vector<GUID> sources;
+        VisitRedirectSourcesTo(target,
+                               [&sources](const GUID& source)
+                               {
+                                   sources.push_back(source);
+                                   return false;
+                               });
+        return sources;
+    }
+
+    // Folder ship rules: one per folder, keyed by its root-relative path with case folded.
+    // Scans and repairs of asset records never read or remove them. A set fails for an empty rule
+    // text and for a folder that is not under the root (rooted, or with a ".." segment).
+    virtual bool SetFolderShipRule(const std::string& folder, const std::string& ship,
+                                   std::string* outError = nullptr) = 0;
+    // Removes the rule of `folder`. A folder with no rule is no change, so a clear cannot fail.
+    virtual void ClearFolderShipRule(const std::string& folder) = 0;
+    virtual std::vector<FolderShipRuleRecord> ListFolderShipRules() const = 0;
+    // The stored lines that name a folder ship rule but hold no valid one, as written. A save keeps them.
+    virtual std::vector<std::string> ListUnreadableFolderShipRules() const = 0;
 
     // Conflicts encountered when this store last loaded from disk (e.g.
     // duplicate GUIDs across rows, malformed records). Default-empty for

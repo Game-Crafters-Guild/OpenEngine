@@ -81,7 +81,9 @@ private:
         Components::SplineWall Recipe{};
         uint32 SplineDataIndex = 0;
         uint32 SplineDataGeneration = 0;
-        Mathematics::Matrix4x4 WorldMatrix;
+        // The placer's frame: its anchor (WorldPosition::FrameAnchor) and its matrix relative to the anchor.
+        Mathematics::WorldPosition Anchor{};
+        Mathematics::Matrix4x4 FrameMatrix;
     };
 
     // The candidate of one recipe entity, copied out of the query.
@@ -98,7 +100,7 @@ private:
     // (SplineChunkCommit::DropAfterWorldReset).
     void DropStateAfterWorldReset(Engine::Renderer::RenderServices* renderServices);
 
-    FlatMap<uint32, WallState> m_States; // key: spline entity id
+    FlatMap<ECS::EntityHandle, WallState> m_States; // key: spline entity
     // This frame's walls, kept between frames so collecting them allocates only
     // when the count grows.
     std::vector<Candidate> m_Candidates;

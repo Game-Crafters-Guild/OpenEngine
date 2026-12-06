@@ -93,23 +93,14 @@ std::vector<std::string_view> SplitDateText(std::string_view text, std::string_v
     return parts;
 }
 
-std::string_view TrimmedDateText(std::string_view text)
-{
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
-        text.remove_prefix(1);
-    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
-        text.remove_suffix(1);
-    return text;
-}
-
 // "21/6": day first, so "6/7" is 6 July; "6/21" reads month first only because it is no date day first.
 std::optional<int> DayOfYearFromSlashDate(std::string_view text)
 {
     const std::vector<std::string_view> parts = SplitDateText(text, "/");
     if (parts.size() != 2)
         return std::nullopt;
-    const std::optional<int> first = WholeNumber(TrimmedDateText(parts[0]));
-    const std::optional<int> second = WholeNumber(TrimmedDateText(parts[1]));
+    const std::optional<int> first = WholeNumber(TrimWhitespaceView(parts[0]));
+    const std::optional<int> second = WholeNumber(TrimWhitespaceView(parts[1]));
     if (!first || !second)
         return std::nullopt;
     if (const std::optional<int> dayFirst = DayOfYearFromDate(*second, *first))
@@ -161,7 +152,7 @@ std::optional<int> DayOfYearFromNamedMonth(std::string_view text)
 // "21/6" and "2026-06-21" read as arithmetic too; in this field they are dates or nothing.
 bool IsNumericDateShape(std::string_view text)
 {
-    text = TrimmedDateText(text);
+    text = TrimWhitespaceView(text);
     return text.find('/') != std::string_view::npos ||
            (text.size() > kYearDigits && IsDigits(text.substr(0, kYearDigits)) && text[kYearDigits] == '-');
 }
@@ -181,7 +172,7 @@ std::string DateOfDay(int dayOfYear)
 
 bool TryParseDayOfYear(std::string_view text, int& outDay)
 {
-    text = TrimmedDateText(text);
+    text = TrimWhitespaceView(text);
     std::optional<int> day;
     if (text.find('/') != std::string_view::npos)
         day = DayOfYearFromSlashDate(text);

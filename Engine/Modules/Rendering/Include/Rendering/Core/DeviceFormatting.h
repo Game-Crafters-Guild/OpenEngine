@@ -1,8 +1,11 @@
 #pragma once
 
 #include "Rendering/Core/Device.h"
+#include "Types/StringUtils.h"
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace GameEngine::Rendering
 {
@@ -63,6 +66,7 @@ inline const char* ToString(TextureFormat f)
     case TextureFormat::R11G11B10_FLOAT:    return "R11G11B10_FLOAT";
     case TextureFormat::RGB10A2_UNORM:      return "RGB10A2_UNORM";
     case TextureFormat::R16_FLOAT:          return "R16_FLOAT";
+    case TextureFormat::R16_UNORM:          return "R16_UNORM";
     case TextureFormat::R16G16_FLOAT:       return "R16G16_FLOAT";
     case TextureFormat::R32_FLOAT:          return "R32_FLOAT";
     case TextureFormat::R8_UNORM:           return "R8_UNORM";
@@ -97,6 +101,25 @@ inline const char* ToString(BufferMemoryUsage m)
     case BufferMemoryUsage::UploadDeviceLocalPreferred: return "UploadDeviceLocalPreferred";
     default:                             return "Unknown";
     }
+}
+
+/// "DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT" for the memory a buffer landed in; "none" when it has none of them.
+inline std::string FormatMemoryProperties(const IDevice::BufferMemoryResidency& residency)
+{
+    struct Property { bool Present; const char* Name; };
+    const Property properties[] = {
+        {residency.deviceLocal, "DEVICE_LOCAL"},
+        {residency.hostVisible, "HOST_VISIBLE"},
+        {residency.hostCoherent, "HOST_COHERENT"},
+        {residency.hostCached, "HOST_CACHED"},
+    };
+    std::vector<std::string_view> names;
+    for (const Property& property : properties)
+    {
+        if (property.Present)
+            names.push_back(property.Name);
+    }
+    return names.empty() ? std::string("none") : Join(names, "|");
 }
 
 inline const char* ToString(ResourceState s)

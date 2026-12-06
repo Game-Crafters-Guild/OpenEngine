@@ -85,7 +85,7 @@ HeightRow AddHeightRow(const InspectorContext& ctx, MarkupEditorBridge& bridge, 
         if (!*edit && ctx.Undo)
             *edit = ctx.Undo->BeginInteractiveEdit(
                 "Set Region Height", InspectorDrag::MakeComponentSnapshotTarget<MarkupRegion>(
-                                         ctx.World, ctx.Entity, ctx.ChangeNotifications, "Region Height"));
+                                         ctx.World, ctx.Entity, ctx.ChangeNotifications));
         if (*edit)
             edit->Preview([&] { write(height); });
     };
@@ -156,9 +156,12 @@ void CommitMembers(const InspectorContext& ctx, const std::vector<MarkupRegionMe
         ctx.RequestInspectorRefresh();
 }
 
+// Whether the bounds of `a` and `b` overlap, `b` moved into the frame of `a`.
 bool BoundsOverlap(const MarkupECS::MarkupFootprint& a, const MarkupECS::MarkupFootprint& b)
 {
-    return a.Min.x <= b.Max.x && b.Min.x <= a.Max.x && a.Min.y <= b.Max.y && b.Min.y <= a.Max.y;
+    const Mathematics::Vector3 shift = b.Anchor - a.Anchor;
+    return a.Min.x <= b.Max.x + shift.x && b.Min.x + shift.x <= a.Max.x && a.Min.y <= b.Max.y + shift.z &&
+           b.Min.y + shift.z <= a.Max.y;
 }
 
 // A predicate that is true for the member entry of `entity`.
@@ -347,7 +350,7 @@ bool ConvertBoxMarkupToRegion(ECS::World& world, ECS::EntityHandle entity, UndoR
         return false;
     auto command = std::make_unique<ConvertMarkupShapeCommand>(
         kConvertToRegionLabel, world, entity, notifications,
-        ConvertedRegion{std::move(box->Knots), Spline::SplineType::Linear, box->ExtrudeHeight});
+        ConvertedRegion{std::move(box->Outline), Spline::SplineType::Linear, box->ExtrudeHeight});
     if (undo)
         undo->Execute(std::move(command));
     else

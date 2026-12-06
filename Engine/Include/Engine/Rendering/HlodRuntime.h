@@ -17,6 +17,7 @@
 #include "Engine/Rendering/MeshGPURegistry.h"  // MeshGPUKey
 #include "AssetCore/GUID.h"
 #include "ECS/ECS.h"                            // EntityHandle
+#include "Mathematics/WorldPosition.h"
 #include "Types/Types.h"
 
 #include <cstdint>
@@ -36,7 +37,7 @@ namespace Hlod {
 // Members resident when !ProxyActive, proxies resident when ProxyActive — never
 // both, never neither, driven by the single ProxyActive boolean (§5.4).
 struct RuntimeCluster {
-    float SphereCenter[3] = {0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition SphereCenter; // exact; the proxy's position
     float SphereRadius = 0.0f;
     std::vector<GameEngine::ECS::EntityHandle> Members;
     std::vector<GameEngine::ECS::EntityHandle> Proxies;

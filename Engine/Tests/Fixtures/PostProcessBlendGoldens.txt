@@ -5,933 +5,907 @@
 # exposure <i> <bits>: Exposure blends through libm and is pinned to a ULP
 #   bound, not to these bits — see kExposureUlpBound.
 # field <i> <name> <bytes>: full member dump of two representative cases.
-case 0 80223553f786e9e
-case 1 80223553f786e9e
-case 2 80223553f786e9e
-case 3 80223553f786e9e
-case 4 80223553f786e9e
-case 5 e1fdc35bb1ebf1a3
-case 6 e1fdc35bb1ebf1a3
-case 7 5ce37dfee77c5809
-case 8 2ae01130f6608172
-case 9 ec5e35ade332881c
-case 10 6045212e72844f2a
-case 11 21f388c806867909
-case 12 1aa384bf6b6d688d
-case 13 61b636456c4c73b6
-case 14 23ff3b11e6dea5a0
-case 15 a9148a9534fb418
-case 16 a51ef47f6222cd48
-case 17 7165a377fb1dd013
-case 18 64529da10140f29f
-case 19 b8ab3bf43ff0c869
-case 20 de57dc91ad94a40e
-case 21 dc50f3848ce75da3
-case 22 84efa90c558f69c5
-case 23 fc43770f493a670d
-case 24 226281ca0891743c
-case 25 9148dad1413cab25
-case 26 7a1ff27ae040b194
-case 27 7cc8c8523e9ebfac
-case 28 bdced6ff5af0160b
-case 29 7875e2469240c851
-case 30 e82c77d6e4c7314
-case 31 5e6c6bab9a2fdabc
-case 32 644a391f31fdb6d
-case 33 37912375fe59baba
-case 34 5089e88f8843a66e
-case 35 77c21f507553cba3
-case 36 77c21f507553cba3
-case 37 77c21f507553cba3
-case 38 77c21f507553cba3
-case 39 77c21f507553cba3
-case 40 a868b5ca3e85fcce
-case 41 a868b5ca3e85fcce
-case 42 9a8465d6f02b2546
-case 43 246dbca2225cf5a2
-case 44 4e5e72fd74902e39
-case 45 89348fd4e4f7ff9e
-case 46 afefe6d214230920
-case 47 1375c5195d099f31
-case 48 fc065c898ec2f397
-case 49 6d4f9609e919f0df
-case 50 b7f5a0d344206e36
-case 51 e053c3fcfb87fa6e
-case 52 754e07cc45fcaae3
-case 53 3993a7320e142cb
-case 54 b7ee4d4777eda70b
-case 55 a561e848a68ea9ea
-case 56 9e7cf563c65e87f5
-case 57 9c5e0055946c73c1
-case 58 ca167c9aaffb8568
-case 59 e40561044c2ed070
-case 60 8ce8b0a455d52ce5
-case 61 38efaac9864dd1f6
-case 62 27f70758827d00e
-case 63 1ed19b75bae12464
-case 64 33fde2d8eac17abf
-case 65 d4482809d24f749e
-case 66 316bb09d8c9b96a4
-case 67 3416a9aea8e1ed45
-case 68 99caa7d4e5222407
-case 69 400ce9cfbb20ca59
-case 70 cc17896be108345c
-case 71 cc17896be108345c
-case 72 cc17896be108345c
-case 73 cc17896be108345c
-case 74 cc17896be108345c
-case 75 fa564d5741dd6b91
-case 76 fa564d5741dd6b91
-case 77 bddfa2d3fc29cfd3
-case 78 8c73e03c8e3964f5
-case 79 1bf864decbc39fc8
-case 80 85a18705802a67c0
-case 81 db7fb3749566a14d
-case 82 3d2a32325c9d18e5
-case 83 4086b0016a52f7a1
-case 84 f1546cf14be33bba
-case 85 fa5ef4be205cae14
-case 86 91748ee791cd0ce7
-case 87 3b72efaecfad42ea
-case 88 f05ff3dde7be4555
-case 89 23607e86c8895ac8
-case 90 6a3ef960edd06239
-case 91 176c358696305939
-case 92 a3794bb8c8fca929
-case 93 4f40db1a14c7e052
-case 94 6790685ff13545de
-case 95 d50fa37910da9c09
-case 96 bd8246fe0ecbb920
-case 97 9be71b3d043c6e30
-case 98 2a9f3698ffda7517
-case 99 8e970620db9873ca
-case 100 6d1fbe7cc4dcfc1f
-case 101 50d312fd1099690d
-case 102 8b4ae0d22620a415
-case 103 b46ca786c295b9d4
-case 104 e035ca581d1ec63
-case 105 e4aa28a7721c3df
-case 106 e4aa28a7721c3df
-case 107 e4aa28a7721c3df
-case 108 e4aa28a7721c3df
-case 109 e4aa28a7721c3df
-case 110 c858ef66c973be82
-case 111 c858ef66c973be82
-case 112 efcf5323570001a7
-case 113 5b7a25aa42468fdc
-case 114 c0a8b9bce3179de3
-case 115 27b25eda3d855537
-case 116 444705f0e5b9f432
-case 117 922e99421dd30f78
-case 118 5a08e35451d05c16
-case 119 3fb455bb23ad7ee8
-case 120 6c11f367b0f130e0
-case 121 3cb9fd8e1068c7fb
-case 122 86c6978c9c0ea51c
-case 123 f5c7836535d9def6
-case 124 f08c516dbd87e546
-case 125 8bd40bb8489712f4
-case 126 b1de4ccfd8db77b4
-case 127 6dc6f1d4c260edf0
-case 128 7cdc2a0699f05696
-case 129 464b67a3d248add
-case 130 581d87ba6194dfe4
-case 131 170cbd93e117b83d
-case 132 9c36f2722c774369
-case 133 4dd8d604007ec2b7
-case 134 20d19aca2cd5daa0
-case 135 e9a632d31e55d529
-case 136 212d9a2dcbcf62a6
-case 137 62979a4436fe2c72
-case 138 9b24520effb18986
-case 139 63666b9fd53534
-case 140 9a1d13cd01521aff
-case 141 9a1d13cd01521aff
-case 142 9a1d13cd01521aff
-case 143 9a1d13cd01521aff
-case 144 9a1d13cd01521aff
-case 145 4be3c06ba7d81e5c
-case 146 4be3c06ba7d81e5c
-case 147 365b36923f0227d4
-case 148 ab1d593e14517c7
-case 149 e27345141ed0b409
-case 150 36de9d8a54b62a07
-case 151 89c9fd46defca327
-case 152 75b4007888e2dcc2
-case 153 4e5db96172498d8a
-case 154 31f3333b6039f3fd
-case 155 b2efdd1cf865b327
-case 156 b15d8f488c848903
-case 157 3fc2a65450ed7e48
-case 158 d97e89ad73d7360d
-case 159 c6e81c65d3861a6a
-case 160 9ac1e516ccc93284
-case 161 d23c884badcbee3e
-case 162 fb4a706400eee64d
-case 163 f5b59177a78cb981
-case 164 3184aa43dd1f2422
-case 165 7419c7e115f19d20
-case 166 bfd8af3a20fba671
-case 167 2aab0a1320dafe3c
-case 168 8b8ed6243eadde2a
-case 169 74c33588ec61a3d5
-case 170 b2135396d6e3064e
-case 171 12a43ce2dc6f391f
-case 172 ea5dfe8a3d0901a7
-case 173 e779bcb71bf5cc4
-case 174 a1c6b8a5308948ae
-case 175 a419564afa18724c
-case 176 a419564afa18724c
-case 177 a419564afa18724c
-case 178 a419564afa18724c
-case 179 a419564afa18724c
-case 180 2be1d7fd7efbf2cf
-case 181 2be1d7fd7efbf2cf
-case 182 30cb4066daf418b
-case 183 9cc0ed8b036d834f
-case 184 c9cf52d0eb9fd464
-case 185 1d19ec1f8a7753f7
-case 186 7b57656e1b9ab829
-case 187 c688ed97f5a11ec8
-case 188 58dab0d483a8755e
-case 189 b4147e7959a3bd32
-case 190 a92e07ec4bd87082
-case 191 be8d1e8a3864ad7e
-case 192 266b3c989df7defa
-case 193 6a0c4e170a47827b
-case 194 4645e55aef40cb65
-case 195 4ab1b02fb4d2e798
-case 196 3a38db21011dbe42
-case 197 d524cef1ccad6890
-case 198 968deaeea7f5988b
-case 199 d1f4ea4afcc70871
-case 200 f82c693c0d3f3f3e
-case 201 2ce7a16844fc818d
-case 202 3c15fe49d318de2f
-case 203 b74ba9e2fe5d665c
-case 204 4e4eb93d4cd827a1
-case 205 a72109f58bdf2e5f
-case 206 cbfedbe40575a4c5
-case 207 2227ac36b137128a
-case 208 62997296ea9d03fa
-case 209 d7181ef2790365f9
-case 210 f0e2aa6800b1f9e3
-case 211 f0e2aa6800b1f9e3
-case 212 f0e2aa6800b1f9e3
-case 213 f0e2aa6800b1f9e3
-fieldhash BloomThreshold e4f139217fb60b16
-fieldhash BloomKnee 5ec94624b44dc3b1
-fieldhash BloomAntiFlicker ffad2bfdf1763809
-fieldhash BloomIntensity d385c941735b6c4d
-fieldhash BloomScatteringAmount fbf51803005a41b5
-fieldhash BloomTintR a81be3f7a196e151
-fieldhash BloomTintG c4e062f4347d2891
-fieldhash BloomTintB c4c0c15582b021c7
-fieldhash BloomRadius 8137077e02b12c75
-fieldhash BloomOctaves 34d3ec602eacc44a
-fieldhash BloomSampleScale bfeca752d9fc4d33
-fieldhash BloomScatter 854416061f0421f0
-fieldhash BloomDepthVeilEnabled 2284c36a5e64cae4
-fieldhash BloomDepthVeilIntensity 3fe1c310a2cd0dca
-fieldhash BloomDepthVeilStart 7ec5e02c5ae54383
-fieldhash BloomDepthVeilEnd 5a8e59f8c5e1bca5
-fieldhash BloomDepthVeilTintR 44e24f4f5d194dbe
-fieldhash BloomDepthVeilTintG a492075074529e71
-fieldhash BloomDepthVeilTintB a42896c751e714da
-fieldhash BloomLensDirtEnabled 468a801b86ff0aa4
-fieldhash BloomLensDirtVignette 8e840dbe863f2fa6
-fieldhash BloomLensDirtVignetteIntensity 1a0a6639b626c21
-fieldhash BloomLensDirtVignetteRadius d7fbc0a74d41cb43
-fieldhash BloomLensDirtVignetteSmoothness 1f1619761383d7d3
-fieldhash BloomLensDirtVignetteRounded 599c35a38359365b
-fieldhash BloomLensDirtVignetteColorR 1e15ed26b4464756
-fieldhash BloomLensDirtVignetteColorG 38ee7732e06f62cf
-fieldhash BloomLensDirtVignetteColorB 510ece08fb622841
-fieldhash BloomLensDirtIntensity da52141945ae54fd
-fieldhash BloomLensDirtScatter 923b535cadf57ca4
-fieldhash BloomLensDirtAssetGuidWords f03c775d651c6403
-fieldhash HalationIntensity 91f164c8402fb9b0
-fieldhash HalationRadius 8a949e4745cabad5
-fieldhash HalationTintR e0687db08479c962
-fieldhash HalationTintG b4e443912aedac19
-fieldhash HalationTintB 46146350d2787fb2
-fieldhash Look 43508d2bdcf1c5ad
-fieldhash NightTintStrength 16d24bb59b349d15
-fieldhash NightTintR 91b86fe6de4464d6
-fieldhash NightTintG 63caa4988521af63
-fieldhash NightTintB 80fb7fe7f797f6f2
-fieldhash ChromaticAberrationIntensity bf7fe4a0ef947973
-fieldhash ChromaticAberrationStartOffset fb9db4778a1dc239
-fieldhash ChromaticAberrationSaturation 53b345f4498b730
-fieldhash FilmSimulationFrameRate 1aa461ad0b61f905
-fieldhash FilmSimulationGrainMode fcc80057d2d546aa
-fieldhash FilmSimulationGrainIntensity 368d0c94ff43025c
-fieldhash FilmSimulationGrainSize 7080127269324c
-fieldhash FilmSimulationGrainSmooth 1de289bddb6716c5
-fieldhash FilmSimulationGrainDensity 16d983dd2899e5e1
-fieldhash FilmSimulationGrainShadowResponse 869270a250749e91
-fieldhash FilmSimulationGrainMidtoneResponse 43a7979418181754
-fieldhash FilmSimulationGrainHighlightResponse 979b40b0330bfcf
-fieldhash FilmSimulationGrainColored 6740164e3c6f5369
-fieldhash FilmSimulationHairEnabled b25762b2cf34b4d6
-fieldhash FilmSimulationHairAmount 75ea743d78e94af6
-fieldhash FilmSimulationHairIntensity c78ef610fc2ab477
-fieldhash FilmSimulationHairWidth fa03acb708a0669e
-fieldhash FilmSimulationHairLength e4f6e4f20c687270
-fieldhash FilmSimulationHairRandomSize eda895987a5b6629
-fieldhash FilmSimulationHairCurl 88fb83aea0966754
-fieldhash FilmSimulationHairCurlRandomness 65af3c33d827d232
-fieldhash FilmSimulationScratchesEnabled ff7e14791976fdad
-fieldhash FilmSimulationScratchAmount 2d6de40f8c016575
-fieldhash FilmSimulationScratchIntensity 301dc2e41379d5c3
-fieldhash FilmSimulationScratchWidth 681e95afeb9a44c8
-fieldhash FilmSimulationScratchLength 36a957ba6642d215
-fieldhash ChromaticAberrationLongitudinal f9670b062435637d
-fieldhash ChromaticAberrationComa 491cb07b2a5f0d9d
-fieldhash DofIntensity 4a00435bb1202ef2
-fieldhash DofMaxRadius e05026fb491aa1c7
-fieldhash DofSamplingQuality 179464c40bf2faee
-fieldhash DofDebugMode 910645a3f08de005
-fieldhash DofDebugAlpha f0d2e1783253dc5b
-fieldhash DofFocusDistance 510a38f7a34f0013
-fieldhash DofFocalLengthMm 804420ea13c9f0bb
-fieldhash DofAperture 2f99e94194d7c313
-fieldhash DofSensorHeightMm dde4b2345883393
-fieldhash DofApertureBladeCount 910fe5de34b182d3
-fieldhash DofApertureRoundness bfeca752d9fc4d33
-fieldhash DofApertureRotation 9a7dc7b3a3f499a3
-fieldhash DofAnamorphicSqueeze bfeca752d9fc4d33
-fieldhash FilmSimulationDustEnabled 160ae0dc28834278
-fieldhash FilmSimulationDustAmount fde4527358bfc719
-fieldhash FilmSimulationDustIntensity 9e9c935b6601f1b0
-fieldhash FilmSimulationDustSize 1bb315368dce1787
-fieldhash FilmSimulationDustRandomSize 32478534ded67127
-fieldhash FilmSimulationGateWeaveEnabled c258147bac7c80fd
-fieldhash FilmSimulationGateWeaveHorizontal d636a9e85e772a46
-fieldhash FilmSimulationGateWeaveVertical 867b498f98f0cb8c
-fieldhash FilmSimulationGateWeaveRotation 7e7ab1f4afaecd23
-fieldhash FilmSimulationGateMask 4c43a7a482622d8d
-fieldhash FilmSimulationGateMaskFeather cb113a9cc33d93a5
-fieldhash FilmSimulationGateMaskRoundness 700bf5311d088f42
-fieldhash DebandThresholdLsb d5b4669467984bd9
-fieldhash ColorFilterR 97902dd93c80eff1
-fieldhash ColorFilterG 77dc3f49f3f8d64b
-fieldhash ColorFilterB f1e374dee9377187
-fieldhash ColorFilterIntensity 121539558777a852
-fieldhash ColorFilterBlendMode 97575cd700592feb
-fieldhash CasStrength bdca12c8649ac818
-fieldhash CasStackOrder acafd5d613a20939
-fieldhash LutIntensity 10988e8d369f5662
-fieldhash LutStage f8de4500d9317f47
-fieldhash LutAssetGuidWords f03c775d651c6403
-fieldhash VignetteIntensity 48411053fb7a85d
-fieldhash VignetteSmoothness 3313d45dada0391a
-fieldhash VignetteRounded b9a3ed919767072d
-fieldhash VignetteColorR ff333431de67613f
-fieldhash VignetteColorG 8079319bdf0abb39
-fieldhash VignetteColorB b12a83dff53c69eb
-fieldhash VignetteStackOrder 3cf0dfd64f6932f5
-fieldhash VhsIntensity 4a8eb0970a43ad45
-fieldhash VhsWobble 86a2b2489b35f26c
-fieldhash VhsTracking cd81fa691e1f7221
-fieldhash VhsSignalGlitches 6d341822b46ba146
-fieldhash VhsGlitchOffsets ec87b43e3684a8cb
-fieldhash VhsInterference 15a26e9437c1ba15
-fieldhash VhsFrameFeedback 25f7e38dc3382a94
-fieldhash VhsFeedbackDecay 8d3e48c30180fea6
-fieldhash VhsFeedbackMotionThreshold d65ff8e3aff993f3
-fieldhash VhsFeedbackTrailLength 35abdb6f120d4ff7
-fieldhash VhsCompositeSignalMode b074d194174378b2
-fieldhash VhsDotCrawl b9cdcb1695abb520
-fieldhash VhsColorBleed d6806612f87a1e50
-fieldhash VhsColorBleedOffset 64a8be23761d0238
-fieldhash VhsTapeNoise ac7088fd902f8eb0
-fieldhash VhsChromaStreaks f75204b903bd730e
-fieldhash VhsPreFilterChromaStreaks 492ae84f53ee0678
-fieldhash VhsDropouts 70724ebfd7a3f1bb
-fieldhash VhsRfDropouts 9f93b3c7ac846d5b
-fieldhash VhsScanlines bc665b799d7c5654
-fieldhash VhsSpeed f6e0944112db90e9
-fieldhash VhsOverlayEnabled b505c085f31c67f1
-fieldhash VhsOverlayColorR 8df038d7c8f4d0c2
-fieldhash VhsOverlayColorG d4e592527dc765a7
-fieldhash VhsOverlayColorB 59fe94925dbe8bd9
-fieldhash VhsOverlayOpacity a1fd01d9b65bc116
-fieldhash VhsOverlaySize 9964edabc97f2864
-fieldhash VhsOverlayFont 40c33d2fd6ae5b8b
-fieldhash VhsOverlayPositionX 7acd5e4ea18a0d3
-fieldhash VhsOverlayPositionY 2d1da60e9cd84c76
-fieldhash VhsOverlayTextLength 3e77a9caef58470e
-fieldhash VhsOverlayText0 2d0eafb33ed2a140
-fieldhash VhsOverlayText1 365bcc032426706b
-fieldhash VhsOverlayText2 ce239d2990dfb53b
-fieldhash VhsOverlayText3 eb96a5e9c775f9c
-fieldhash VhsOverlayText4 bf3abb8a970e5fcb
-fieldhash VhsOverlayText5 e85208e77fda438c
-fieldhash VhsOverlayText6 9a53fd5ee5bede48
-fieldhash VhsOverlayText7 acaaa3253fa8cd8a
-fieldhash VhsDateBurnEnabled 809cdf4810ba95dd
-fieldhash VhsDateBurnColorR 27d71a3b2845d2c9
-fieldhash VhsDateBurnColorG f557c8104f19692c
-fieldhash VhsDateBurnColorB 3d3678d69cf342b3
-fieldhash VhsDateBurnSize 3def5b83339e577a
-fieldhash VhsDateBurnPositionX e5c89a7720f461b9
-fieldhash VhsDateBurnPositionY b19b02833df9475e
-fieldhash VhsDateBurnYear ef8af2e6afd8c51f
-fieldhash VhsDateBurnMonth d751d7bd3dfb3f14
-fieldhash VhsDateBurnDay 23b1aae021ca001f
-fieldhash VhsDateBurnHour 1c2de630f465156d
-fieldhash VhsDateBurnMinute 5862c9b8089cd1a3
-fieldhash VhsTransportMode c5224034a408c3ce
-fieldhash VhsTransportStrength dda29a4d23350f68
-fieldhash CrtIntensity 75be58ce087250de
-fieldhash CrtCurvature 40850c04d43eaf5c
-fieldhash CrtScanlines be2a2123e0ebdaaa
-fieldhash CrtVignette e6376b9717bb18d4
-fieldhash CrtAberration d3b5ea0b090923c2
-fieldhash CrtSoftness 2ded3685994b7573
-fieldhash CrtExposureCompensation 11f3bd7f587104d6
-fieldhash CrtEmulatedResolutionDiv 988e0c419da0fbc
-fieldhash FastBlurIntensity 1c655b6b33a7f1eb
-fieldhash FastBlurFocusDistance d4e44455f58217a3
-fieldhash FastBlurFocusRange b7b55fa3920bebdb
-fieldhash FastBlurMaxRadius 379c221ed4c2d161
-fieldhash FastBlurNearBlur 98742b7aae4427b8
-fieldhash HeatDistortionStrength c4ffaf8a2699b2f8
-fieldhash HeatDistortionSpeed 9b4f8edc4dd9aac1
-fieldhash HeatDistortionScale e30ad99acbfea6e5
-fieldhash HeatDistortionMaskStrength 23de02aa50d80ea4
-fieldhash HeatDistortionDistanceStart 1e1700d0d161aeeb
-fieldhash HeatDistortionDistanceEnd f2f313bf0acac340
-fieldhash HeatDistortionDirectionalFalloff 8b57de990f3ae704
-fieldhash HeatDistortionUseAbsoluteY 4082b91c40c008e0
-fieldhash HeatDistortionSoftness 103d1b16f47d14cf
-fieldhash HeightFogIntensity ee4740c11f4a1e42
-fieldhash HeightFogDensity 66716e9c6be6ed20
-fieldhash HeightFogMaxOpacity 8b4681ef76f730d
-fieldhash HeightFogMinDistance e49ba3de9c46d74a
-fieldhash HeightFogSmoothLength 2ecb911c0155fdea
-fieldhash HeightFogBaseHeight 801092d4c987a875
-fieldhash HeightFogTransitionLength 5598ccb8d43f51ff
-fieldhash HeightFogEmissiveR e73ff21eead52702
-fieldhash HeightFogEmissiveG 274879bb8efbc214
-fieldhash HeightFogEmissiveB 8d5c49abac10dcff
-fieldhash HeightFogSunDirX 7719c398060bfdd5
-fieldhash HeightFogSunDirY d1401339e1413432
-fieldhash HeightFogSunDirZ a027dabf4a6b4bc4
-fieldhash HeightFogSunColorR b22575459b357b57
-fieldhash HeightFogSunColorG 1d5b61ec5672e0
-fieldhash HeightFogSunColorB eee0e124c9103180
-fieldhash HeightFogSunIntensity df5dc03da7c21862
-fieldhash HeightFogPhase 969ec7e698518091
-fieldhash HeightFogPhaseWeight0 458235f832215364
-fieldhash HeightFogPhaseWeight1 863a9dc2d0b11151
-fieldhash HeightFogSkyEnabled 4be2828a8987a564
-fieldhash HeightFogSkyPower 17f0a8a1891d3159
-fieldhash HeightFogSkyFillStart 17e253732b3ff29f
-fieldhash HeightFogSkyFillEnd d17dcb2a235f6bb5
-fieldhash HeightFogDistanceFogEnabled 766b41a3de0f886d
-fieldhash HeightFogHeightFogEnabled c8bf8de39781ae33
-fieldhash HeightFogMaxDistance 4b063cbf689918d5
-fieldhash HeightFogLayerMode 319fe368f1a60431
-fieldhash HeightFogHorizonHeightOffset 1ad1e42008d33f8f
-fieldhash HeightFogHorizonHeightBlendStart 88aa35a747fe3ce1
-fieldhash HeightFogHorizonHeightBlendEnd 4f68ad9260041003
-fieldhash HeightFogAxisMode d62f400c0db0bac6
-fieldhash HeightFogAxisX c7f7cb3b4b7833a4
-fieldhash HeightFogAxisY 7b244ba866b43f50
-fieldhash HeightFogAxisZ f4644cc1d7cb344c
-fieldhash HeightFogGradientMode ebe746a1f4e140ab
-fieldhash HeightFogGradientStrength 6b0fc951974fd64a
-fieldhash HeightFogGradientLowR 6b2912567f11b2a5
-fieldhash HeightFogGradientLowG d6a0bac368d8f601
-fieldhash HeightFogGradientLowB eb3e3b8c073c4939
-fieldhash HeightFogGradientHighR b3adbd1588868866
-fieldhash HeightFogGradientHighG d7173de06c095ef9
-fieldhash HeightFogGradientHighB d34b6cb435b66bb2
-fieldhash HeightFogTrackDirectionalLight 7fdc7b278dd53b07
-fieldhash HeightFogSunIntensityScale 30d443f09a5cc194
-fieldhash HeightFogNoiseEnabled 196613f9ddd6f323
-fieldhash HeightFogNoiseScale 6295a38e4c2a2364
-fieldhash HeightFogNoiseStrength a62a26c79571e5e3
-fieldhash HeightFogNoiseContrast 69ea45d2550a4d7b
-fieldhash HeightFogNoiseVelX e36653340350edb6
-fieldhash HeightFogNoiseVelY 9a6c063a6188417
-fieldhash HeightFogNoiseVelZ 82bd949999e18fc2
-fieldhash HeightFogNoiseMin e6f1e6fffd9c45db
-fieldhash HeightFogNoiseMax c30b912809dee17d
-fieldhash HeightFogNoiseFadeStart 532493d59fe025f2
-fieldhash HeightFogNoiseFadeEnd ab9483b904c3f106
-fieldhash HeightFogUseTimeOfDay a62d253f3576606f
-fieldhash HeightFogSkyHorizonOffset 4d536056a855fc39
-fieldhash HeightFogSkyBottomStrength a8e3f0caaa651d06
-fieldhash HeightFogColorMode ab70ea45ccaf8a65
-fieldhash ColorGradeShadowsR bd7ef5bc17574d78
-fieldhash ColorGradeShadowsG a5d5d2d7d1040a05
-fieldhash ColorGradeShadowsB ae6c8b8e5b1bbfaf
-fieldhash ColorGradeShadowsMaster 228f7c0ac7345cf3
-fieldhash ColorGradeMidtonesR bd51af85530fc1c0
-fieldhash ColorGradeMidtonesG f586b4c28995fb1d
-fieldhash ColorGradeMidtonesB 7d89c1d3a42780b1
-fieldhash ColorGradeMidtonesMaster b254deff3670959
-fieldhash ColorGradeHighlightsR 52f688a5ebacb85e
-fieldhash ColorGradeHighlightsG 7ed7bc7d9accc3eb
-fieldhash ColorGradeHighlightsB 8906ab12d78f7799
-fieldhash ColorGradeHighlightsMaster 38cf2b18dc73b3ef
-fieldhash ColorGradeContrast 1706fadcd6499548
-fieldhash ColorGradeSaturation 9f8349826d7996ac
-fieldhash ColorGradeHueShift 5cd645db26d40eed
-fieldhash ColorGradeTemperature 24cccb5960480ef2
-fieldhash ColorGradeTint e5ddf7ea9ddbfe48
-fieldhash ColorGradeInLog 7e2eb92a406e380f
-fieldhash ColorGradeShadowsStart 6b5e6bda102c3480
-fieldhash ColorGradeShadowsEnd cd693ff5d955e532
-fieldhash ColorGradeHighlightsStart bfbcafe5d4223a5e
-fieldhash ColorGradeHighlightsEnd 920fb87eae1b0529
-fieldhash VolumetricFogIntensity a674a24abf5c1cc6
-fieldhash VolumetricFogIsGlobal 670a97adf2ad0990
-fieldhash VolumetricFogVolumeShape 20a18338716daf3a
-fieldhash VolumetricFogVolumeValid 974824a0e298406d
-fieldhash VolumetricFogVolumeBlendDistance f21223d2f912d138
-fieldhash VolumetricFogVolumeCenterX 9e0d768b6f53551d
-fieldhash VolumetricFogVolumeCenterY c336b3736b7513e1
-fieldhash VolumetricFogVolumeCenterZ e301cb315a360461
-fieldhash VolumetricFogVolumeAxisXX 3c2140a24a9afd6c
-fieldhash VolumetricFogVolumeAxisXY 8bdcca07c2a93858
-fieldhash VolumetricFogVolumeAxisXZ d6f956ebd1971baa
-fieldhash VolumetricFogVolumeAxisYX ce16c1608b9f236c
-fieldhash VolumetricFogVolumeAxisYY 83875d5fdaf4639
-fieldhash VolumetricFogVolumeAxisYZ 48a2fd0c22bada1e
-fieldhash VolumetricFogVolumeAxisZX 9458d175473d7323
-fieldhash VolumetricFogVolumeAxisZY 9138e01eb37977bb
-fieldhash VolumetricFogVolumeAxisZZ 34d287577d9c9bf0
-fieldhash VolumetricFogVolumeHalfExtentX 4421608387825b9f
-fieldhash VolumetricFogVolumeHalfExtentY 23b504134fcf5d4
-fieldhash VolumetricFogVolumeHalfExtentZ e6b6f987359f5032
-fieldhash VolumetricFogMaxDistance 89db2feae5bbafe5
-fieldhash VolumetricFogXYCellSizePixels b29784751c729293
-fieldhash VolumetricFogZSliceCount d168753d6ce36491
-fieldhash VolumetricFogDepthDistribution 635e561890dca816
-fieldhash VolumetricFogDensity bcee382aa4a6982c
-fieldhash VolumetricFogBaseHeight d6fd080fb5801054
-fieldhash VolumetricFogHeightFalloff d0561319cc46a622
-fieldhash VolumetricFogSkyFade b41adbe3b3d3ba93
-fieldhash VolumetricFogAlbedoR e68e2ec35618686f
-fieldhash VolumetricFogAlbedoG e08578967a541763
-fieldhash VolumetricFogAlbedoB ad5a9bef9fcc6ce9
-fieldhash VolumetricFogEmissionR 38b8b0aabcbfd130
-fieldhash VolumetricFogEmissionG 82a9888a4ffd61ff
-fieldhash VolumetricFogEmissionB ca867d7566d535c3
-fieldhash VolumetricFogAnisotropy ead563ce202808c
-fieldhash VolumetricFogTrackDirectionalLight e76893b63ad466e8
-fieldhash VolumetricFogSunIntensityScale 5d6d66c2c0db8a42
-fieldhash VolumetricFogSunTintR ad6fbe18cc274f00
-fieldhash VolumetricFogSunTintG 1c2837ea683ef748
-fieldhash VolumetricFogSunTintB a6c13d2dc7682984
-fieldhash VolumetricFogAmbientTintR 1d50d78a4f6c04bd
-fieldhash VolumetricFogAmbientTintG efae297fb2b1ee6b
-fieldhash VolumetricFogAmbientTintB 30a3a1eca2e75b92
-fieldhash VolumetricFogNoiseEnabled b6323b939efe1ca5
-fieldhash VolumetricFogNoiseScale d2f417f89f566b4f
-fieldhash VolumetricFogNoiseStrength e3c826ece33affe
-fieldhash VolumetricFogNoiseVelocityX 3999f780fccbed15
-fieldhash VolumetricFogNoiseVelocityY a32b04737fd47c37
-fieldhash VolumetricFogNoiseVelocityZ be406f7430530583
-fieldhash VolumetricFogNoiseContrast b94f341af12aa4d4
-fieldhash VolumetricFogNoiseChannelWeightR e2c800a6a29bc85c
-fieldhash VolumetricFogNoiseChannelWeightG 9e79bea89eca26b9
-fieldhash VolumetricFogNoiseChannelWeightB 1f2d2e287062bb4d
-fieldhash VolumetricFogNoiseChannelWeightA 455b38218c28b811
-fieldhash VolumetricFogDensityThreshold d219f0561c69dbd0
-fieldhash VolumetricFogDensityThresholdSoftness 78ae50546c5a6f17
-fieldhash VolumetricFogTemporalEnabled 4c96912fc27caff0
-fieldhash VolumetricFogTemporalBlend d1fc82901e2b2b1c
-fieldhash VolumetricFogJitterStrength 35920567e53c9c79
-fieldhash VolumetricFogJitterMotion b90ab9e3de5bc472
-fieldhash VolumetricFogCompositeDepthBias 28ea41bc118c65aa
-fieldhash VolumetricFogShadowBias 746def0801290322
-fieldhash FogGlowEnabled 4a1024e2c640147c
-fieldhash FogGlowQuality e4f239c9f79084c8
-fieldhash FogGlowIntensity 42cd082133b9942b
-fieldhash FogGlowRadius d2d58f3d3a5386c7
-fieldhash FogGlowOctaves 3fc0eaecc4620ce1
-fieldhash FogGlowSampleScale b8ca29f2bc477f93
-fieldhash FogGlowScatter b5e52fdc6a5c97fc
-fieldhash FogGlowThreshold d2c39621b759ed03
-fieldhash FogGlowKnee ae56d1fdb1aaea4b
-fieldhash FogGlowFadeStart 733450d93497565f
-fieldhash FogGlowFadeEnd d3659bebf8cd88b9
-fieldhash FogGlowTintR 7c1bd8b39be5d70f
-fieldhash FogGlowTintG 90387d59fb4c615
-fieldhash FogGlowTintB 433865b1def730
-fieldhash FogGlowAntiFlicker 77bf8725b8babdf3
-fieldhash AtmosphericCloudSkyFill d328daa10f1893ea
-fieldhash AtmosphericCloudVaporMass 804042637adf50dc
-fieldhash AtmosphericCloudColorR 6fdddeaee477f868
-fieldhash AtmosphericCloudColorG a9dc732732805870
-fieldhash AtmosphericCloudColorB 9a3cc307bb1ac58a
-fieldhash AtmosphericCloudOpacity 5413bf0529f61ba1
-fieldhash AtmosphericCloudFloorHeight 94444ea3c71f3e8e
-fieldhash AtmosphericCloudLayerDepth 47c8b80137cf0945
-fieldhash AtmosphericCloudBodyFrequency e1797460665a8159
-fieldhash AtmosphericCloudEdgeFrequency 6d1dccd9c876caec
-fieldhash AtmosphericCloudEdgeBreakup 70c0c45a824b6fc6
-fieldhash AtmosphericCloudDriftAngle 315b50380a7e189b
-fieldhash AtmosphericCloudDriftRate 10bba3d3cf26eeef
-fieldhash AtmosphericCloudSunFade 700440132558f14a
-fieldhash AtmosphericCloudSkyBounce a356b7faa72cbea8
-fieldhash AtmosphericCloudRimBoost b0d2f310f1477ff9
-fieldhash AtmosphericCloudOcclusion 44f9657897e79e6c
-fieldhash AtmosphericCloudHistoryWeight a00a5fdcb71cd6ef
-fieldhash AtmosphericCloudPixelScale 6f94317f57999066
-fieldhash CloudsRadius 8d2f4c23aef25593
-fieldhash CloudsAltitude ef22339e31408509
-fieldhash CloudsThickness c2b4ab900d90d47a
-fieldhash CloudsNumStepsLight 3b5e61e9c0ebb8d
-fieldhash CloudsStepSize e39c91f1609986ed
-fieldhash CloudsRayOffsetStrength ede90805e6541439
-fieldhash CloudsScale 5517037aaa9d82f0
-fieldhash CloudsDensityMultiplier 617b34fecb502d86
-fieldhash CloudsDensityOffset 7e20bc288b9128ee
-fieldhash CloudsShapeOffsetX 84cbe23762305c99
-fieldhash CloudsShapeOffsetY 6632266686d4737
-fieldhash CloudsShapeOffsetZ 6e12141685ef6055
-fieldhash CloudsShapeWeightR 4ebb641cd7513e00
-fieldhash CloudsShapeWeightG 284f9dc8d260816b
-fieldhash CloudsShapeWeightB f6ea7aaeeb510d91
-fieldhash CloudsShapeWeightA 1a7e2fc8bfeb468d
-fieldhash CloudsDetailScale be15286a3975850e
-fieldhash CloudsDetailWeight ad289259673fff0e
-fieldhash CloudsDetailWeightR abddbe3b922fa9b
-fieldhash CloudsDetailWeightG edf66d217b5bdb25
-fieldhash CloudsDetailWeightB 76a91bc40692ce0d
-fieldhash CloudsDetailOffsetX c7908c71d4493ce5
-fieldhash CloudsDetailOffsetY 222453250ec15de4
-fieldhash CloudsDetailOffsetZ d3a07164fe382f35
-fieldhash CloudsAbsorptionThroughCloud fc2499b3ac6020e7
-fieldhash CloudsAbsorptionTowardSun cb8d289c7e9c47f6
-fieldhash CloudsDarknessThreshold b9f5dbfc998afbd0
-fieldhash CloudsPhaseForward 20dcb2a3074a9014
-fieldhash CloudsPhaseBack 23520297269b8496
-fieldhash CloudsPhaseBase a89b521f555667d7
-fieldhash CloudsPhaseFactor cfbd1ee543463880
-fieldhash CloudsTimeScale 17c95c1e8c202260
-fieldhash CloudsBaseSpeed ee4ad08d3c06179a
-fieldhash CloudsDetailSpeed 6ab898cea7060de9
-fieldhash CloudsHistoryWeight cdb176e366f8cc0d
-fieldhash AOIntensity 13d3451d4644b5cc
-fieldhash AORadius 605f8a584afe0866
-fieldhash AOThickness 9cf9b956c2a6e235
-fieldhash SSSRIntensity 37b9908a0ec13137
-fieldhash SSSRMaxDistance 416a95cd004dfb60
-fieldhash SSSRThickness 7c5bbf49ca80d019
-fieldhash SSSREdgeFade 405f46f8fbfe7555
-fieldhash SSSRMaxSteps 9a55449a8e14e31b
-fieldhash SSSRSampleQuality 8fc756cc97f7e472
-fieldhash SSSRMultiBounce a3a437a7c33d65b1
-fieldhash AutoExposureActive 5e3221e0dd0b0977
-fieldhash AutoExposureMinEv 83960e0501fe9e6
-fieldhash AutoExposureMaxEv 7c097bd345afe1a5
-fieldhash AutoExposureSpeedUp 53d9922f10fa4bf9
-fieldhash AutoExposureSpeedDown b2fc63a607ef3682
-fieldhash AutoExposureBiasEv 929cfbf32a891a87
-fieldhash ExposureCompensationEv d7d019223a933acb
-fieldhash ExposureClampMinEv 8bd42fabe6d7cd5f
-fieldhash ExposureClampMaxEv 157c765af35cf437
-fieldhash BloomOctaveBlend bfeca752d9fc4d33
-fieldhash ViewOutput 9a7dc7b3a3f499a3
-fieldhash AutoExposureMeter edce972053e22df1
-fieldhash AutoExposureCompensation 9208db9dfd4ddc3
-fieldhash ExposureClampMinWeight 314910ff8c7f17e0
-fieldhash ExposureClampMaxWeight 55a9093776573990
-exposure 0 00400442
-exposure 1 00400442
-exposure 2 00400442
-exposure 3 00400442
-exposure 4 00400442
-exposure 5 00400442
-exposure 6 00400442
-exposure 7 7d2d8541
-exposure 8 7d2d8541
-exposure 9 7d2d8541
-exposure 10 7d2d8541
-exposure 11 7d2d8541
-exposure 12 7d2d8541
-exposure 13 7d2d8541
-exposure 14 a51c0641
-exposure 15 a51c0641
-exposure 16 a51c0641
-exposure 17 a51c0641
-exposure 18 a51c0641
-exposure 19 a51c0641
-exposure 20 a51c0641
-exposure 21 7b0d8740
-exposure 22 7b0d8740
-exposure 23 7b0d8740
-exposure 24 7b0d8740
-exposure 25 7b0d8740
-exposure 26 7b0d8740
-exposure 27 7b0d8740
-exposure 28 00000840
-exposure 29 00000840
-exposure 30 00000840
-exposure 31 00000840
-exposure 32 00000840
-exposure 33 00000840
-exposure 34 00000840
-exposure 35 00600042
-exposure 36 00600042
-exposure 37 00600042
-exposure 38 00600042
-exposure 39 00600042
-exposure 40 00600042
-exposure 41 00600042
-exposure 42 a9c78f41
-exposure 43 a9c78f41
-exposure 44 a9c78f41
-exposure 45 a9c78f41
-exposure 46 a9c78f41
-exposure 47 a9c78f41
-exposure 48 a9c78f41
-exposure 49 8b082141
-exposure 50 8b082141
-exposure 51 8b082141
-exposure 52 8b082141
-exposure 53 8b082141
-exposure 54 8b082141
-exposure 55 8b082141
-exposure 56 765bb440
-exposure 57 765bb440
-exposure 58 765bb440
-exposure 59 765bb440
-exposure 60 765bb440
-exposure 61 765bb440
-exposure 62 765bb440
-exposure 63 00004a40
-exposure 64 00004a40
-exposure 65 00004a40
-exposure 66 00004a40
-exposure 67 00004a40
-exposure 68 00004a40
-exposure 69 00004a40
-exposure 70 00000c42
-exposure 71 00000c42
-exposure 72 00000c42
-exposure 73 00000c42
-exposure 74 00000c42
-exposure 75 00000c42
-exposure 76 00000c42
-exposure 77 c7801741
-exposure 78 c7801741
-exposure 79 c7801741
-exposure 80 c7801741
-exposure 81 c7801741
-exposure 82 c7801741
-exposure 83 c7801741
-exposure 84 84f32340
-exposure 85 84f32340
-exposure 86 84f32340
-exposure 87 84f32340
-exposure 88 84f32340
-exposure 89 84f32340
-exposure 90 84f32340
-exposure 91 156c313f
-exposure 92 156c313f
-exposure 93 156c313f
-exposure 94 156c313f
-exposure 95 156c313f
-exposure 96 156c313f
-exposure 97 156c313f
-exposure 98 0300403e
-exposure 99 0300403e
-exposure 100 0300403e
-exposure 101 0300403e
-exposure 102 0300403e
-exposure 103 0300403e
-exposure 104 0300403e
-exposure 105 ff1f0842
-exposure 106 ff1f0842
-exposure 107 ff1f0842
-exposure 108 ff1f0842
-exposure 109 ff1f0842
-exposure 110 ff1f0842
-exposure 111 ff1f0842
-exposure 112 4cde6c41
-exposure 113 4cde6c41
-exposure 114 4cde6c41
-exposure 115 4cde6c41
-exposure 116 4cde6c41
-exposure 117 4cde6c41
-exposure 118 4cde6c41
-exposure 119 be15ce40
-exposure 120 be15ce40
-exposure 121 be15ce40
-exposure 122 be15ce40
-exposure 123 be15ce40
-exposure 124 be15ce40
-exposure 125 be15ce40
-exposure 126 584d3340
-exposure 127 584d3340
-exposure 128 584d3340
-exposure 129 584d3340
-exposure 130 584d3340
-exposure 131 584d3340
-exposure 132 584d3340
-exposure 133 01009c3f
-exposure 134 01009c3f
-exposure 135 01009c3f
-exposure 136 01009c3f
-exposure 137 01009c3f
-exposure 138 01009c3f
-exposure 139 01009c3f
-exposure 140 01c03542
-exposure 141 01c03542
-exposure 142 01c03542
-exposure 143 01c03542
-exposure 144 01c03542
-exposure 145 01c03542
-exposure 146 01c03542
-exposure 147 941fdb41
-exposure 148 941fdb41
-exposure 149 941fdb41
-exposure 150 941fdb41
-exposure 151 941fdb41
-exposure 152 941fdb41
-exposure 153 941fdb41
-exposure 154 45178441
-exposure 155 45178441
-exposure 156 45178441
-exposure 157 45178441
-exposure 158 45178441
-exposure 159 45178441
-exposure 160 45178441
-exposure 161 b7401f41
-exposure 162 b7401f41
-exposure 163 b7401f41
-exposure 164 b7401f41
-exposure 165 b7401f41
-exposure 166 b7401f41
-exposure 167 b7401f41
-exposure 168 0100c040
-exposure 169 0100c040
-exposure 170 0100c040
-exposure 171 0100c040
-exposure 172 0100c040
-exposure 173 0100c040
-exposure 174 0100c040
-exposure 175 00e03142
-exposure 176 00e03142
-exposure 177 00e03142
-exposure 178 00e03142
-exposure 179 00e03142
-exposure 180 00e03142
-exposure 181 00e03142
-exposure 182 bf54e041
-exposure 183 bf54e041
-exposure 184 bf54e041
-exposure 185 bf54e041
-exposure 186 bf54e041
-exposure 187 bf54e041
-exposure 188 bf54e041
-exposure 189 c6758d41
-exposure 190 c6758d41
-exposure 191 c6758d41
-exposure 192 c6758d41
-exposure 193 c6758d41
-exposure 194 c6758d41
-exposure 195 c6758d41
-exposure 196 cb673241
-exposure 197 cb673241
-exposure 198 cb673241
-exposure 199 cb673241
-exposure 200 cb673241
-exposure 201 cb673241
-exposure 202 cb673241
-exposure 203 0100e140
-exposure 204 0100e140
-exposure 205 0100e140
-exposure 206 0100e140
-exposure 207 0100e140
-exposure 208 0100e140
-exposure 209 0100e140
+case 0 5cd5e00aa75a091d
+case 1 5cd5e00aa75a091d
+case 2 5cd5e00aa75a091d
+case 3 5cd5e00aa75a091d
+case 4 5cd5e00aa75a091d
+case 5 2b91bfe5158567bf
+case 6 2b91bfe5158567bf
+case 7 d3d7b8be67e06a42
+case 8 5e6a057259db745b
+case 9 70439f35340e6673
+case 10 9d301f4912d5fff1
+case 11 f5e380c466dad8f6
+case 12 666117327508f5d1
+case 13 22a4ada934241b60
+case 14 ea0e2d6cd1b9c8ac
+case 15 ff5d2699f17966b3
+case 16 2bb8d5deb928507e
+case 17 e926b35489327725
+case 18 17490815c295530e
+case 19 47a10e8191edabdf
+case 20 a70defad5263cd96
+case 21 6d59fc26c175546c
+case 22 e27bc371e216edd3
+case 23 5f5b38703eed6169
+case 24 f1eda5319b839c33
+case 25 6ad6517dd8888638
+case 26 eaddf431c9055f36
+case 27 3bff28b6552d8aa5
+case 28 a38e43801c2369be
+case 29 e22ed81518fb011d
+case 30 d87d206eb0880a6b
+case 31 e5a357142056eac8
+case 32 78abf6818fdeafc0
+case 33 861dc4a2f1380fbd
+case 34 abdd70befb3f13cc
+case 35 661a79bbf6d964cc
+case 36 661a79bbf6d964cc
+case 37 661a79bbf6d964cc
+case 38 661a79bbf6d964cc
+case 39 661a79bbf6d964cc
+case 40 60428dc732b4791b
+case 41 60428dc732b4791b
+case 42 8c18c85d05bc5c8d
+case 43 22c5941d0cfc112d
+case 44 dfae39dd83171729
+case 45 87ee292ac7584718
+case 46 a89d1c1bc44d5879
+case 47 69e795361bc5ee51
+case 48 5edc988d14dca2fd
+case 49 4748b922e29615e3
+case 50 ba7475425f418abb
+case 51 41bf3dbcc440ff23
+case 52 d6d960cc28d142fe
+case 53 26c29eac0e032721
+case 54 67c9082e2f3fe2c7
+case 55 bf9dd201278a844d
+case 56 b5ea8ee81bfbea01
+case 57 63bd0ea7e2edac1
+case 58 f9e195b15a0c8548
+case 59 b0f863ea4fee5663
+case 60 e357b1abfc876939
+case 61 8c2b0923d4f92ad3
+case 62 ce846e77d619555b
+case 63 bf126a98cefcc879
+case 64 5a79b64583fcdddf
+case 65 5bbda627a6d4a217
+case 66 45860368ca4196a7
+case 67 e622c6ceb3b96454
+case 68 10700854d877993b
+case 69 6c8d92d205f1f49c
+case 70 9a2452f61eb0d1b2
+case 71 9a2452f61eb0d1b2
+case 72 9a2452f61eb0d1b2
+case 73 9a2452f61eb0d1b2
+case 74 9a2452f61eb0d1b2
+case 75 1d1fe9447baaa7b
+case 76 1d1fe9447baaa7b
+case 77 805e8183a0936d81
+case 78 43ea52141de10b35
+case 79 53b93f90a5189214
+case 80 ceee0f8e0612ee38
+case 81 509e2567c30f5399
+case 82 b145d486a0e4f8eb
+case 83 a3b8ce5e689645df
+case 84 8c95e278aa1e288b
+case 85 5f8a18505b3c8add
+case 86 d82ee9236d4adb76
+case 87 2a41f04d8dba1a9d
+case 88 756479b9c71eab81
+case 89 776aaa6497da1dcf
+case 90 a177c3fb7a0d1bb
+case 91 2df565ccc53d6a10
+case 92 9276884ac69f8a04
+case 93 4bdd3a8737081d2e
+case 94 34ebab0735162ab1
+case 95 82cb29505a96f7e6
+case 96 f32b18bd53c473ee
+case 97 3f2fb8cb5cd330d0
+case 98 5dc2f52e797fa7f2
+case 99 ef62f045e4af9345
+case 100 811dbc82893c9404
+case 101 a4f464bca72a96ed
+case 102 e49cb862a6dccf80
+case 103 c8dd111362937823
+case 104 e5603491a701d346
+case 105 8f9644d70af072e2
+case 106 8f9644d70af072e2
+case 107 8f9644d70af072e2
+case 108 8f9644d70af072e2
+case 109 8f9644d70af072e2
+case 110 5bf99aecddfe915c
+case 111 5bf99aecddfe915c
+case 112 6fa9d2f618df320f
+case 113 c10f7db13ab17ea
+case 114 6de02137e02914d1
+case 115 9d78dcff2e584e3e
+case 116 b4a72756fe29704c
+case 117 7ec4a827d39896b1
+case 118 aca2d8c49ea7313f
+case 119 b7f48e8cca8f1d2a
+case 120 a9c56fa0c58dee3d
+case 121 cadc833933979e84
+case 122 a3f47f5f5a6659db
+case 123 f480d989ec5d5606
+case 124 e1fadf03f07cc693
+case 125 47f52e5b94fef120
+case 126 727ba25462c391f1
+case 127 7d75384ed6cb91bb
+case 128 ce424908266095e6
+case 129 94f56445d1dc85fe
+case 130 cda65b8cbddff79
+case 131 9935a24d777158ba
+case 132 65a565da0c841a70
+case 133 61e5c96f3e9b3f2b
+case 134 7a52131b2d14c39e
+case 135 75f07f3793fbeb20
+case 136 32a7d2f93a43a743
+case 137 f9169579f6ababc1
+case 138 bcd63d6cd6fa0cac
+case 139 f2ed6eec085a81c7
+case 140 fa4c0fafea393ec9
+case 141 fa4c0fafea393ec9
+case 142 fa4c0fafea393ec9
+case 143 fa4c0fafea393ec9
+case 144 fa4c0fafea393ec9
+case 145 fe41e2389cc571cc
+case 146 fe41e2389cc571cc
+case 147 ede1ff87cef54cd8
+case 148 279b61ca4396a898
+case 149 4206e6d19cb39cf9
+case 150 47013d6972985aa2
+case 151 c33d987a973bcf6
+case 152 3f3fffad94ca5f48
+case 153 f92985bb8ad717ba
+case 154 f03a84fbe0d6d88b
+case 155 1b650b245c72269e
+case 156 57e10cc55ccd8ec0
+case 157 eb72ecb9bf9faffe
+case 158 1936c94abcc4308d
+case 159 1c14dc04b7e51f0a
+case 160 1a4136325e90d8ed
+case 161 c9aac728ef3dbfc0
+case 162 46bddc02bbcb7f7f
+case 163 69e408bc53a346e3
+case 164 ee3e1eb66582fcc0
+case 165 110bd5b94f65540a
+case 166 4e9435ba6d5db463
+case 167 c13e1136abd547fa
+case 168 34eadea69be5820a
+case 169 9055630510f01ab
+case 170 3fb6966178d6e45b
+case 171 1edfe82957bdf97b
+case 172 ca760b8bbb6af43d
+case 173 d3b1d81af64fcc2
+case 174 42e39447298ad738
+case 175 dc16fcbdb053186f
+case 176 dc16fcbdb053186f
+case 177 dc16fcbdb053186f
+case 178 dc16fcbdb053186f
+case 179 dc16fcbdb053186f
+case 180 ef58fa38e90b4c48
+case 181 ef58fa38e90b4c48
+case 182 1956c1db8a63a49d
+case 183 7083fe9b3eb34c2
+case 184 b6a4ac652aec115
+case 185 f36bdf4069b4b8fd
+case 186 522552a62ecace9c
+case 187 cb5854f74f331615
+case 188 6dcf46af3d5f3fa7
+case 189 564665707dde1d52
+case 190 fdc085988c6aa56f
+case 191 47d8f98f485f374f
+case 192 6ee1dbae966f5f42
+case 193 b95acfa77af33832
+case 194 b96d04e8327c37f1
+case 195 c28749319ed1c9ec
+case 196 7f9df874250985d6
+case 197 11950664dd22a5b1
+case 198 22510a1fcc76b4bc
+case 199 7bdbfb6e302f2ad4
+case 200 6ff9f56533d62fbb
+case 201 fa8e6815356fc595
+case 202 4881e45a368f3bfb
+case 203 1689d53e12b5ed77
+case 204 5f40e6f8ac543735
+case 205 20b6b91cd7588305
+case 206 88662bee17bd45f8
+case 207 e6773a46f6e89071
+case 208 d90d82066ff71bc4
+case 209 c140226f02a5d25c
+case 210 70e6f15b6a546b7a
+case 211 70e6f15b6a546b7a
+case 212 70e6f15b6a546b7a
+case 213 70e6f15b6a546b7a
+fieldhash BloomThreshold 8b063e10e4c34689
+fieldhash BloomKnee 57810d375f857e6b
+fieldhash BloomAntiFlicker 3a2e76e9e0c219b8
+fieldhash BloomIntensity 8e07edce3258c210
+fieldhash BloomScatteringAmount a978362d8587a83
+fieldhash BloomTintR 82e7ef404495e859
+fieldhash BloomTintG f26e9eb94f933d91
+fieldhash BloomTintB 7966e889ce5cd73b
+fieldhash BloomRadius 100d46ca4b9dab5d
+fieldhash BloomOctaves b377d2d6184a7703
+fieldhash BloomSampleScale 3f6467a2bbb96495
+fieldhash BloomScatter 6532ae58d3cbc83e
+fieldhash BloomDepthVeilEnabled 331b371e1e47e45d
+fieldhash BloomDepthVeilIntensity a73a148e1795d85c
+fieldhash BloomDepthVeilStart c329fb674da3091a
+fieldhash BloomDepthVeilEnd b05d33896259193c
+fieldhash BloomDepthVeilTintR 6342ab721744b983
+fieldhash BloomDepthVeilTintG c73647fbcc385eb9
+fieldhash BloomDepthVeilTintB 9ed80a190f68df6c
+fieldhash BloomLensDirtEnabled 33ef699234f5670a
+fieldhash BloomLensDirtVignette dad2334978d7fc49
+fieldhash BloomLensDirtVignetteIntensity 55a4e3b0e86575d2
+fieldhash BloomLensDirtVignetteRadius 66f7b900aeff0731
+fieldhash BloomLensDirtVignetteSmoothness b455bc55f61b6a57
+fieldhash BloomLensDirtVignetteRounded 6502dc134a503297
+fieldhash BloomLensDirtVignetteColorR a54fb88f1c4e7cdf
+fieldhash BloomLensDirtVignetteColorG a3daa9d21382e254
+fieldhash BloomLensDirtVignetteColorB d336459abb3067fe
+fieldhash BloomLensDirtIntensity e2d3337d1a7324fb
+fieldhash BloomLensDirtScatter 9efa8388cd5bd127
+fieldhash BloomLensDirtAssetGuidWords d2b0d43268fadea5
+fieldhash HalationIntensity 37296d9990f1e9be
+fieldhash HalationRadius 2a59658cfbc8a7e2
+fieldhash HalationTintR c2132871f6a17ead
+fieldhash HalationTintG fc1305adea13b28f
+fieldhash HalationTintB 82dcd06a1d3dea26
+fieldhash Look 5da92b84001786f8
+fieldhash ChromaticAberrationIntensity 7a4a75391c5ad073
+fieldhash ChromaticAberrationStartOffset 1b92c9cfc233eb88
+fieldhash ChromaticAberrationSaturation 9ad9eb17f0f5b1f
+fieldhash FilmSimulationFrameRate 6955539aa2d2880c
+fieldhash FilmSimulationGrainMode ae1fa1d7284ef00
+fieldhash FilmSimulationGrainIntensity 7a8c24ceff6f5532
+fieldhash FilmSimulationGrainSize 2bf6891efe692c1c
+fieldhash FilmSimulationGrainSmooth ba3d6d4f9011ac70
+fieldhash FilmSimulationGrainDensity 4fd258abaea058e5
+fieldhash FilmSimulationGrainShadowResponse 1b14b392db756c15
+fieldhash FilmSimulationGrainMidtoneResponse 6f3378007b658f9d
+fieldhash FilmSimulationGrainHighlightResponse f683a7f085d3410b
+fieldhash FilmSimulationGrainColored eee04d609164a566
+fieldhash FilmSimulationHairEnabled f7d8f6279d3b8a5b
+fieldhash FilmSimulationHairAmount 23cbafa6d6f5f649
+fieldhash FilmSimulationHairIntensity a5b340a66ed32d2e
+fieldhash FilmSimulationHairWidth 5d16bbb23f4b3996
+fieldhash FilmSimulationHairLength 21a7a61dd47e7563
+fieldhash FilmSimulationHairRandomSize 3c7796a699a8e970
+fieldhash FilmSimulationHairCurl a3b37c5274830443
+fieldhash FilmSimulationHairCurlRandomness c2d617895709b27b
+fieldhash FilmSimulationScratchesEnabled 6bce3773b5851dcb
+fieldhash FilmSimulationScratchAmount f667a83cec3e6301
+fieldhash FilmSimulationScratchIntensity fe5edfebfb9fd218
+fieldhash FilmSimulationScratchWidth f8fcc10b736e4176
+fieldhash FilmSimulationScratchLength f348b82c6310f1e3
+fieldhash ChromaticAberrationLongitudinal 9818bde04a31e384
+fieldhash ChromaticAberrationComa c9ac65f028534a63
+fieldhash DofIntensity 97b4d00292ca674a
+fieldhash DofMaxRadius 902ceb26a7e9821c
+fieldhash DofSamplingQuality 74066c5075b7bd72
+fieldhash DofDebugMode d486b565e6992286
+fieldhash DofDebugAlpha fcb32b7da024de3
+fieldhash DofFocusDistance f5944141337e14f5
+fieldhash DofFocalLengthMm 2e5d809e723f7355
+fieldhash DofAperture d5a511878d999575
+fieldhash DofSensorHeightMm d50d43e48009f575
+fieldhash DofApertureBladeCount af87361ab6ef6875
+fieldhash DofApertureRoundness 3f6467a2bbb96495
+fieldhash DofApertureRotation 933d909a69262405
+fieldhash DofAnamorphicSqueeze 3f6467a2bbb96495
+fieldhash FilmSimulationDustEnabled df192ab5809b120d
+fieldhash FilmSimulationDustAmount c56e6dd2199b76c
+fieldhash FilmSimulationDustIntensity 37b20a6ffa80b28a
+fieldhash FilmSimulationDustSize 99eb7127179642c6
+fieldhash FilmSimulationDustRandomSize b000a7d4b16fe567
+fieldhash FilmSimulationGateWeaveEnabled 873bcc38a2fe127d
+fieldhash FilmSimulationGateWeaveHorizontal fea5b5c4f0b6b826
+fieldhash FilmSimulationGateWeaveVertical f1f8ac441825d5d6
+fieldhash FilmSimulationGateWeaveRotation 8c97dea4a01d72a0
+fieldhash FilmSimulationGateMask 50fd6dc407c3fa22
+fieldhash FilmSimulationGateMaskFeather a0d332fe18168f79
+fieldhash FilmSimulationGateMaskRoundness 103ea7db082edc76
+fieldhash DebandThresholdLsb 29feb5bdbb1dce42
+fieldhash ColorFilterR feeabe12cb6e7a98
+fieldhash ColorFilterG 86cf116b406dc81f
+fieldhash ColorFilterB 36448590f0071250
+fieldhash ColorFilterIntensity 8881f8e1ecd035f1
+fieldhash ColorFilterBlendMode a65c1508790e8092
+fieldhash CasStrength d23667718b859536
+fieldhash CasStackOrder 29bfaa42f5092398
+fieldhash LutIntensity 3cb0ab2c28d0e0ab
+fieldhash LutStage 6e3e57f9ddedb3d5
+fieldhash LutAssetGuidWords d2b0d43268fadea5
+fieldhash VignetteIntensity 6a2639df79c2cd8a
+fieldhash VignetteSmoothness e14d90f9ab62bdf6
+fieldhash VignetteRounded f067ea6558e8a590
+fieldhash VignetteColorR e0ec326528066d47
+fieldhash VignetteColorG d9357675cbb79d49
+fieldhash VignetteColorB 8b4ba2ada64fcd1a
+fieldhash VignetteStackOrder 3adcec93def7bb7
+fieldhash VhsIntensity 672f4b1771d8eaa3
+fieldhash VhsWobble b1aa4cd19aabac36
+fieldhash VhsTracking aa9b94620f199b1a
+fieldhash VhsSignalGlitches ea1b9718ea17a2bb
+fieldhash VhsGlitchOffsets 98b77cdc27db94f1
+fieldhash VhsInterference c1a30230d769ce71
+fieldhash VhsFrameFeedback c1a9a5e43f92e48f
+fieldhash VhsFeedbackDecay ff493895c3c377da
+fieldhash VhsFeedbackMotionThreshold 677ccb920a72597c
+fieldhash VhsFeedbackTrailLength e6f9625f279618d0
+fieldhash VhsCompositeSignalMode f4ed94e9c0389a71
+fieldhash VhsDotCrawl ae922c6ab70c2ec9
+fieldhash VhsColorBleed 14da1da6a023fd5d
+fieldhash VhsColorBleedOffset 1c8a8ba09af6b969
+fieldhash VhsTapeNoise c846dc1b239ee85b
+fieldhash VhsChromaStreaks 80a0d67cb688f03b
+fieldhash VhsPreFilterChromaStreaks 805cdb94121ec4e1
+fieldhash VhsDropouts 9d1aee0b458ebcc3
+fieldhash VhsRfDropouts 361396a0eeba6063
+fieldhash VhsScanlines d71a2aefcfd94a69
+fieldhash VhsSpeed fa2d5e05394b0773
+fieldhash VhsOverlayEnabled b5983ddbc66092a3
+fieldhash VhsOverlayColorR adbbe441b55c6b5
+fieldhash VhsOverlayColorG 92adf7239d7e3ca4
+fieldhash VhsOverlayColorB abaef570eb0ce638
+fieldhash VhsOverlayOpacity 8de0a146e90c9e56
+fieldhash VhsOverlaySize 565f72a9e1337b26
+fieldhash VhsOverlayFont 6ac2e7d1ff8e3ba7
+fieldhash VhsOverlayPositionX 5b631d8c9e7a4341
+fieldhash VhsOverlayPositionY c4d757463e8bb823
+fieldhash VhsOverlayTextLength 70ad3985bf357543
+fieldhash VhsOverlayText0 9d34862e6c5f5b22
+fieldhash VhsOverlayText1 cdd1064c07081d5c
+fieldhash VhsOverlayText2 dca1350613ca7343
+fieldhash VhsOverlayText3 e17e16aa2d3cbc08
+fieldhash VhsOverlayText4 e58a51e5a10baa62
+fieldhash VhsOverlayText5 5d0b9bf903765233
+fieldhash VhsOverlayText6 c3d21741f3df9d66
+fieldhash VhsOverlayText7 10ef300dabadd8b0
+fieldhash VhsDateBurnEnabled f1ca6444599d53ba
+fieldhash VhsDateBurnColorR 9c8b9a222a4f5156
+fieldhash VhsDateBurnColorG 9dded4d9b0e1f613
+fieldhash VhsDateBurnColorB eb74043d8a8900dc
+fieldhash VhsDateBurnSize 5e66d533c22f6b5d
+fieldhash VhsDateBurnPositionX f06939e060cf7eec
+fieldhash VhsDateBurnPositionY 5e5ffb65fc298690
+fieldhash VhsDateBurnYear bbc9750d02da96cf
+fieldhash VhsDateBurnMonth b713e79b6f5e1aef
+fieldhash VhsDateBurnDay df73b9f3dec60080
+fieldhash VhsDateBurnHour ae464e14be1e0dad
+fieldhash VhsDateBurnMinute d8c17324f4553aa1
+fieldhash VhsTransportMode 6559400ae7f7110f
+fieldhash VhsTransportStrength fda98f0112d3e5f
+fieldhash CrtIntensity 48f1156fd0538237
+fieldhash CrtCurvature d159418af2b7c4e
+fieldhash CrtScanlines 9bf8c647917d16db
+fieldhash CrtVignette d14b6c1ee0b2b8bc
+fieldhash CrtAberration 9d6ec6b2c450ee02
+fieldhash CrtSoftness 9c3e765ff9ca7b5
+fieldhash CrtExposureCompensation c8e6b593fabba434
+fieldhash CrtEmulatedResolutionDiv fa674bcf385ec6d0
+fieldhash FastBlurIntensity 8da45e6baa1847a7
+fieldhash FastBlurFocusDistance 803be971deb0dc98
+fieldhash FastBlurFocusRange 8e83d49380c1a580
+fieldhash FastBlurMaxRadius df55115dd53ccf09
+fieldhash FastBlurNearBlur 27f3c5e5f6d80131
+fieldhash HeatDistortionStrength 3149f55640fe6af3
+fieldhash HeatDistortionSpeed 5a8a77c9a01ce334
+fieldhash HeatDistortionScale 7abbe415d4bf012f
+fieldhash HeatDistortionMaskStrength 44aa507e9f1e6217
+fieldhash HeatDistortionDistanceStart 57aa885b6f59a129
+fieldhash HeatDistortionDistanceEnd a38760304b439213
+fieldhash HeatDistortionDirectionalFalloff ba675ad05ff9be95
+fieldhash HeatDistortionUseAbsoluteY 8eda601e162120b3
+fieldhash HeatDistortionSoftness e97a1e0ad5cb024d
+fieldhash HeightFogIntensity fbd044162d085ae3
+fieldhash HeightFogDensity 1584db117a9f5574
+fieldhash HeightFogMaxOpacity 924fc3eb85b1886
+fieldhash HeightFogMinDistance 3af73f8be2fbe8fc
+fieldhash HeightFogSmoothLength 98886838dfd61956
+fieldhash HeightFogBaseHeight 800d1c2c8252c36e
+fieldhash HeightFogTransitionLength 617d54d158eba6cc
+fieldhash HeightFogEmissiveR 1f6b77767d48d5c6
+fieldhash HeightFogEmissiveG d02cb98ec2f1a876
+fieldhash HeightFogEmissiveB d02e46458db6c54c
+fieldhash HeightFogSunDirX 10c1c347dd752a46
+fieldhash HeightFogSunDirY 68b3ad1a83152791
+fieldhash HeightFogSunDirZ 1cc69326b9bfd1fd
+fieldhash HeightFogSunColorR 53c202af57fc2b80
+fieldhash HeightFogSunColorG ebe57c065e32349d
+fieldhash HeightFogSunColorB b9b2a830253aed22
+fieldhash HeightFogSunIntensity 5348152287039db9
+fieldhash HeightFogPhase 937826ef982c50ca
+fieldhash HeightFogPhaseWeight0 2d936d14fd0ebdb1
+fieldhash HeightFogPhaseWeight1 f0561c65ecd8f6f5
+fieldhash HeightFogSkyEnabled 637e75af16c11572
+fieldhash HeightFogSkyPower bf58b1bdbca86214
+fieldhash HeightFogSkyFillStart 3eb86d143256db11
+fieldhash HeightFogSkyFillEnd 1f14ec766af9ecda
+fieldhash HeightFogDistanceFogEnabled 9ca88fe7809cbb38
+fieldhash HeightFogHeightFogEnabled 8a12d53901d6e195
+fieldhash HeightFogMaxDistance 6e2c1876442a3795
+fieldhash HeightFogLayerMode c669b29b02c4b1d6
+fieldhash HeightFogHorizonHeightOffset 320ffaa6cd2dd7b3
+fieldhash HeightFogHorizonHeightBlendStart abc9214fff370507
+fieldhash HeightFogHorizonHeightBlendEnd 56bfdd5f542abeeb
+fieldhash HeightFogAxisMode dfe23bcc52da5c4e
+fieldhash HeightFogAxisX 68ba6e99be34a416
+fieldhash HeightFogAxisY d99e3cdb4e0e154
+fieldhash HeightFogAxisZ c59e1cf5d9bf6ad3
+fieldhash HeightFogGradientMode e7320091f207dd31
+fieldhash HeightFogGradientStrength ba942c5ff5042a9b
+fieldhash HeightFogGradientLowR cdacdbb8d5fd639e
+fieldhash HeightFogGradientLowG a694925a454bf0cb
+fieldhash HeightFogGradientLowB 761a4e2e7c5ce510
+fieldhash HeightFogGradientHighR e188f192a87b4654
+fieldhash HeightFogGradientHighG 8c513f7725e54041
+fieldhash HeightFogGradientHighB db3a60d66de80cc7
+fieldhash HeightFogTrackDirectionalLight a87305de7961c801
+fieldhash HeightFogSunIntensityScale 92b09d66f6c7ff43
+fieldhash HeightFogNoiseEnabled 88e213dd835209c8
+fieldhash HeightFogNoiseScale ad2ec84af8f5f105
+fieldhash HeightFogNoiseStrength 7684bfcaa134a93
+fieldhash HeightFogNoiseContrast 1405b91970d95663
+fieldhash HeightFogNoiseVelX c3b0f2ba6f180d06
+fieldhash HeightFogNoiseVelY 38bb723868373def
+fieldhash HeightFogNoiseVelZ 6b7690d313b54d04
+fieldhash HeightFogNoiseMin e975844c1db950fc
+fieldhash HeightFogNoiseMax b0c78be578781eb6
+fieldhash HeightFogNoiseFadeStart 784334be6d2bca50
+fieldhash HeightFogNoiseFadeEnd 86b87a1c448f28bb
+fieldhash HeightFogUseTimeOfDay 669ab37a8baee9ae
+fieldhash HeightFogSkyHorizonOffset 890dc2f41e09196a
+fieldhash HeightFogSkyBottomStrength 2650632c57dc132d
+fieldhash HeightFogColorMode 6649f1b3a8a8094b
+fieldhash ColorGradeShadowsR e7c50a046f11c675
+fieldhash ColorGradeShadowsG 2fe8cacb3f684b14
+fieldhash ColorGradeShadowsB 6980ab2fdf2918d2
+fieldhash ColorGradeShadowsMaster 834139395f180a28
+fieldhash ColorGradeMidtonesR ad9488a0ef211505
+fieldhash ColorGradeMidtonesG 6ea79cd1b9dbd31f
+fieldhash ColorGradeMidtonesB 5514553aed83d00b
+fieldhash ColorGradeMidtonesMaster ba357255f477fbf2
+fieldhash ColorGradeHighlightsR c76aa48b5b00049c
+fieldhash ColorGradeHighlightsG 92487559b957da6d
+fieldhash ColorGradeHighlightsB da17d53f42e01c6b
+fieldhash ColorGradeHighlightsMaster ed93e0eddf7d5fea
+fieldhash ColorGradeContrast 22204182ced4d9fa
+fieldhash ColorGradeSaturation f9dcf0cf1e15b095
+fieldhash ColorGradeHueShift 596c0cc477b1af63
+fieldhash ColorGradeTemperature d6b028b9e3821a1c
+fieldhash ColorGradeTint 20ed3206fb00a7ad
+fieldhash ColorGradeInLog 8b94a2f7d547b8a1
+fieldhash ColorGradeShadowsStart 8269e6975c86f359
+fieldhash ColorGradeShadowsEnd 88a04c40f14f4094
+fieldhash ColorGradeHighlightsStart f1866f174031818
+fieldhash ColorGradeHighlightsEnd aaa62a22f4c3589
+fieldhash VolumetricFogIntensity d3d1de347b36e924
+fieldhash VolumetricFogIsGlobal 7ea7df39bb8efe5a
+fieldhash VolumetricFogMaxDistance 5c34467cb57cb8e9
+fieldhash VolumetricFogXYCellSizePixels f2057db9ede87a5d
+fieldhash VolumetricFogZSliceCount 7cb1964053cc1b0
+fieldhash VolumetricFogDepthDistribution 53db8361ed5b91db
+fieldhash VolumetricFogDensity 33cac74a626f08b0
+fieldhash VolumetricFogBaseHeight b94c9360d3ad727c
+fieldhash VolumetricFogHeightFalloff 4fdc8b39cea3fe68
+fieldhash VolumetricFogSkyFade f3de27ed7cf61991
+fieldhash VolumetricFogAlbedoR 7c817f533a394070
+fieldhash VolumetricFogAlbedoG 1cf6340788332383
+fieldhash VolumetricFogAlbedoB 49e49a5cc4dc46b8
+fieldhash VolumetricFogEmissionR fe15ed5c5460994f
+fieldhash VolumetricFogEmissionG 5e12d3914be19357
+fieldhash VolumetricFogEmissionB 816a5b0210905324
+fieldhash VolumetricFogAnisotropy 8655ecc848c00ac
+fieldhash VolumetricFogTrackDirectionalLight 421471eb736285e7
+fieldhash VolumetricFogSunIntensityScale d0ec778ec7d1554b
+fieldhash VolumetricFogSunTintR 6060ad8495d15242
+fieldhash VolumetricFogSunTintG a01187c39df833e0
+fieldhash VolumetricFogSunTintB 407f2085c3c7f17d
+fieldhash VolumetricFogAmbientTintR 85b1a9a10ddac6c7
+fieldhash VolumetricFogAmbientTintG 9c8fa9a77507a1fd
+fieldhash VolumetricFogAmbientTintB b3134880bc3ad590
+fieldhash VolumetricFogNoiseEnabled 3e394f76cf98d596
+fieldhash VolumetricFogNoiseScale 8a84040419df5377
+fieldhash VolumetricFogNoiseStrength 63f188afed44e278
+fieldhash VolumetricFogNoiseVelocityX 67c16b6192d56696
+fieldhash VolumetricFogNoiseVelocityY bb22427266b45d47
+fieldhash VolumetricFogNoiseVelocityZ 4650ea5f1d898df3
+fieldhash VolumetricFogNoiseContrast 63830f6554cd89d6
+fieldhash VolumetricFogNoiseChannelWeightR b0cd472a5a095a93
+fieldhash VolumetricFogNoiseChannelWeightG 6d53ae086f048a1b
+fieldhash VolumetricFogNoiseChannelWeightB d593f2132b45b9e2
+fieldhash VolumetricFogNoiseChannelWeightA 30617e08adf34304
+fieldhash VolumetricFogDensityThreshold e1ac948027db6e17
+fieldhash VolumetricFogDensityThresholdSoftness a93959f6c0b55e61
+fieldhash VolumetricFogTemporalEnabled 2210580349930e03
+fieldhash VolumetricFogTemporalBlend eea723d22998f774
+fieldhash VolumetricFogJitterStrength a3f58b7f63c9be57
+fieldhash VolumetricFogJitterMotion 8b91980165632e95
+fieldhash VolumetricFogCompositeDepthBias e7e8184d76ddb9fa
+fieldhash VolumetricFogShadowBias 49483f052f243baf
+fieldhash FogGlowEnabled d0ebfeb64194c06d
+fieldhash FogGlowQuality e7a1076928fc074c
+fieldhash FogGlowIntensity f4a325a5ea9eef2d
+fieldhash FogGlowRadius e5d07a474064901f
+fieldhash FogGlowOctaves fa7426dd2104da4c
+fieldhash FogGlowSampleScale c1ac056742a20691
+fieldhash FogGlowScatter b613761272345816
+fieldhash FogGlowThreshold 2a67500ec8517c42
+fieldhash FogGlowKnee 1ffb6ec287f6c2c2
+fieldhash FogGlowFadeStart ab18080e32854c0f
+fieldhash FogGlowFadeEnd cb227f7011a259b6
+fieldhash FogGlowTintR d25b85bfdab41024
+fieldhash FogGlowTintG 5f6d1e14c857a28a
+fieldhash FogGlowTintB 5fa918504ad59388
+fieldhash FogGlowAntiFlicker b4a16bbf032b020a
+fieldhash AtmosphericCloudSkyFill 4673b8d0a866353a
+fieldhash AtmosphericCloudVaporMass af823bbb762c7e2f
+fieldhash AtmosphericCloudColorR 8b364b49daf1a864
+fieldhash AtmosphericCloudColorG 615d94ee78e137e7
+fieldhash AtmosphericCloudColorB 9ba14f363eb78e69
+fieldhash AtmosphericCloudOpacity b21b7daf0f6c3cc
+fieldhash AtmosphericCloudFloorHeight be93c80580236522
+fieldhash AtmosphericCloudLayerDepth 3d76ac3ba42d81fc
+fieldhash AtmosphericCloudBodyFrequency 4a2b15642a394cb8
+fieldhash AtmosphericCloudEdgeFrequency cb3f7ae92e4ef3bb
+fieldhash AtmosphericCloudEdgeBreakup 9756f174b5d12fb9
+fieldhash AtmosphericCloudDriftAngle 9031437e2f71cf2d
+fieldhash AtmosphericCloudDriftRate 760fd37e26d3a291
+fieldhash AtmosphericCloudSunFade 226033a2602486f2
+fieldhash AtmosphericCloudSkyBounce 9b43a2121a2d573c
+fieldhash AtmosphericCloudRimBoost 63d992fe99e1580a
+fieldhash AtmosphericCloudOcclusion 3592b39538b6ee47
+fieldhash AtmosphericCloudHistoryWeight b9d60ad9e99f7b51
+fieldhash AtmosphericCloudPixelScale ed45542dfce71113
+fieldhash CloudsRadius 21088a6df7acbd42
+fieldhash CloudsAltitude 6f25f6c241043f02
+fieldhash CloudsThickness 5c22d29aa6277604
+fieldhash CloudsNumStepsLight c553016200e7c193
+fieldhash CloudsStepSize 87614973de5245f
+fieldhash CloudsRayOffsetStrength 8a2f6322fa0f34c9
+fieldhash CloudsScale 6f39e4b115337e3d
+fieldhash CloudsDensityMultiplier 7389eb0e1a2e60ad
+fieldhash CloudsDensityOffset 52244019d878f769
+fieldhash CloudsShapeOffsetX d3d34b7e7795422d
+fieldhash CloudsShapeOffsetY dabd8e397c141e91
+fieldhash CloudsShapeOffsetZ bce735118a9e6a9f
+fieldhash CloudsShapeWeightR a909596617c8bbc4
+fieldhash CloudsShapeWeightG 3b4860c14e44f45d
+fieldhash CloudsShapeWeightB 2a93ce66625db32b
+fieldhash CloudsShapeWeightA 755762e562a7ed0d
+fieldhash CloudsDetailScale 56686bd3385d0d04
+fieldhash CloudsDetailWeight 388d47ebac8f1f77
+fieldhash CloudsDetailWeightR 761d7bcd5dc1687e
+fieldhash CloudsDetailWeightG e13c03422a0437e
+fieldhash CloudsDetailWeightB 394b4a6e4a49b1ad
+fieldhash CloudsDetailOffsetX d2ff0d74355bf8e5
+fieldhash CloudsDetailOffsetY dcb30955abe0cd98
+fieldhash CloudsDetailOffsetZ 36523fd7c6e97670
+fieldhash CloudsAbsorptionThroughCloud f42fd7b19e09cb84
+fieldhash CloudsAbsorptionTowardSun 8e7467a20e12cdba
+fieldhash CloudsDarknessThreshold 8221184a49233085
+fieldhash CloudsPhaseForward 3aa431abd1a1cea
+fieldhash CloudsPhaseBack 9576e6b3632deaee
+fieldhash CloudsPhaseBase 540bbac3278798eb
+fieldhash CloudsPhaseFactor d5038e5efaf937b9
+fieldhash CloudsTimeScale e7be6601122e535d
+fieldhash CloudsBaseSpeed dbb9e05e04c8cb8f
+fieldhash CloudsDetailSpeed f8ad420ea9bc7c5c
+fieldhash CloudsHistoryWeight d489c5db96426768
+fieldhash AOIntensity 39959f0b52aa0091
+fieldhash AORadius cc184f454a273c8e
+fieldhash AOThickness 31ffe2ef4c6fdcc4
+fieldhash SSSRIntensity c388e4760b323495
+fieldhash SSSRMaxDistance 42b08dba06374855
+fieldhash SSSRThickness a626adbc9e8dffd8
+fieldhash SSSREdgeFade 23af22228afeceb5
+fieldhash SSSRMaxSteps 705247630b0dd611
+fieldhash SSSRSampleQuality 88adbba9992d799d
+fieldhash SSSRMultiBounce 64c16524e8945348
+fieldhash AutoExposureActive 9327ab4ed1911eea
+fieldhash AutoExposureMinEv 781bbfba346702a8
+fieldhash AutoExposureMaxEv debd9c450e944428
+fieldhash AutoExposureSpeedUp 461c94600fae38e1
+fieldhash AutoExposureSpeedDown 4b71a3b614e946a0
+fieldhash AutoExposureBiasEv 50146001ebdbe36e
+fieldhash ExposureCompensationEv b85dea379002c5d0
+fieldhash ExposureClampMinEv ef741fb7b69a9c15
+fieldhash ExposureClampMaxEv bdfe92d99ddb548b
+fieldhash BloomOctaveBlend 3f6467a2bbb96495
+fieldhash ViewOutput 933d909a69262405
+fieldhash AutoExposureMeter 2e2ec629c3366a06
+fieldhash AutoExposureCompensation 3e41922018bb86e5
+fieldhash ExposureClampMinWeight 410a960f0ff5512a
+fieldhash ExposureClampMaxWeight c55b5720b0e2dfcb
+exposure 0 ffbfbd41
+exposure 1 ffbfbd41
+exposure 2 ffbfbd41
+exposure 3 ffbfbd41
+exposure 4 ffbfbd41
+exposure 5 ffbfbd41
+exposure 6 ffbfbd41
+exposure 7 d14fdf41
+exposure 8 d14fdf41
+exposure 9 d14fdf41
+exposure 10 d14fdf41
+exposure 11 d14fdf41
+exposure 12 d14fdf41
+exposure 13 d14fdf41
+exposure 14 a7670342
+exposure 15 a7670342
+exposure 16 a7670342
+exposure 17 a7670342
+exposure 18 a7670342
+exposure 19 a7670342
+exposure 20 a7670342
+exposure 21 a3a51a42
+exposure 22 a3a51a42
+exposure 23 a3a51a42
+exposure 24 a3a51a42
+exposure 25 a3a51a42
+exposure 26 a3a51a42
+exposure 27 a3a51a42
+exposure 28 02003642
+exposure 29 02003642
+exposure 30 02003642
+exposure 31 02003642
+exposure 32 02003642
+exposure 33 02003642
+exposure 34 02003642
+exposure 35 c0378635
+exposure 36 c0378635
+exposure 37 c0378635
+exposure 38 c0378635
+exposure 39 c0378635
+exposure 40 c0378635
+exposure 41 c0378635
+exposure 42 41f7b638
+exposure 43 41f7b638
+exposure 44 41f7b638
+exposure 45 41f7b638
+exposure 46 41f7b638
+exposure 47 41f7b638
+exposure 48 41f7b638
+exposure 49 546bf93b
+exposure 50 546bf93b
+exposure 51 546bf93b
+exposure 52 546bf93b
+exposure 53 546bf93b
+exposure 54 546bf93b
+exposure 55 546bf93b
+exposure 56 1b012a3f
+exposure 57 1b012a3f
+exposure 58 1b012a3f
+exposure 59 1b012a3f
+exposure 60 1b012a3f
+exposure 61 1b012a3f
+exposure 62 1b012a3f
+exposure 63 07c06742
+exposure 64 07c06742
+exposure 65 07c06742
+exposure 66 07c06742
+exposure 67 07c06742
+exposure 68 07c06742
+exposure 69 07c06742
+exposure 70 00002440
+exposure 71 00002440
+exposure 72 00002440
+exposure 73 00002440
+exposure 74 00002440
+exposure 75 00002440
+exposure 76 00002440
+exposure 77 029db440
+exposure 78 029db440
+exposure 79 029db440
+exposure 80 029db440
+exposure 81 029db440
+exposure 82 029db440
+exposure 83 029db440
+exposure 84 d8e84641
+exposure 85 d8e84641
+exposure 86 d8e84641
+exposure 87 d8e84641
+exposure 88 d8e84641
+exposure 89 d8e84641
+exposure 90 d8e84641
+exposure 91 280fdb41
+exposure 92 280fdb41
+exposure 93 280fdb41
+exposure 94 280fdb41
+exposure 95 280fdb41
+exposure 96 280fdb41
+exposure 97 280fdb41
+exposure 98 02407142
+exposure 99 02407142
+exposure 100 02407142
+exposure 101 02407142
+exposure 102 02407142
+exposure 103 02407142
+exposure 104 02407142
+exposure 105 c0378635
+exposure 106 c0378635
+exposure 107 c0378635
+exposure 108 c0378635
+exposure 109 c0378635
+exposure 110 c0378635
+exposure 111 c0378635
+exposure 112 c0378635
+exposure 113 c0378635
+exposure 114 c0378635
+exposure 115 c0378635
+exposure 116 c0378635
+exposure 117 c0378635
+exposure 118 c0378635
+exposure 119 c0378635
+exposure 120 c0378635
+exposure 121 c0378635
+exposure 122 c0378635
+exposure 123 c0378635
+exposure 124 c0378635
+exposure 125 c0378635
+exposure 126 c0378635
+exposure 127 c0378635
+exposure 128 c0378635
+exposure 129 c0378635
+exposure 130 c0378635
+exposure 131 c0378635
+exposure 132 c0378635
+exposure 133 c0378635
+exposure 134 c0378635
+exposure 135 c0378635
+exposure 136 c0378635
+exposure 137 c0378635
+exposure 138 c0378635
+exposure 139 c0378635
+exposure 140 ff9f0542
+exposure 141 ff9f0542
+exposure 142 ff9f0542
+exposure 143 ff9f0542
+exposure 144 ff9f0542
+exposure 145 ff9f0542
+exposure 146 ff9f0542
+exposure 147 9d380742
+exposure 148 9d380742
+exposure 149 9d380742
+exposure 150 9d380742
+exposure 151 9d380742
+exposure 152 9d380742
+exposure 153 9d380742
+exposure 154 1ed60842
+exposure 155 1ed60842
+exposure 156 1ed60842
+exposure 157 1ed60842
+exposure 158 1ed60842
+exposure 159 1ed60842
+exposure 160 1ed60842
+exposure 161 90780a42
+exposure 162 90780a42
+exposure 163 90780a42
+exposure 164 90780a42
+exposure 165 90780a42
+exposure 166 90780a42
+exposure 167 90780a42
+exposure 168 ff1f0c42
+exposure 169 ff1f0c42
+exposure 170 ff1f0c42
+exposure 171 ff1f0c42
+exposure 172 ff1f0c42
+exposure 173 ff1f0c42
+exposure 174 ff1f0c42
+exposure 175 c0378635
+exposure 176 c0378635
+exposure 177 c0378635
+exposure 178 c0378635
+exposure 179 c0378635
+exposure 180 c0378635
+exposure 181 c0378635
+exposure 182 c0378635
+exposure 183 c0378635
+exposure 184 c0378635
+exposure 185 c0378635
+exposure 186 c0378635
+exposure 187 c0378635
+exposure 188 c0378635
+exposure 189 c0378635
+exposure 190 c0378635
+exposure 191 c0378635
+exposure 192 c0378635
+exposure 193 c0378635
+exposure 194 c0378635
+exposure 195 c0378635
+exposure 196 c0378635
+exposure 197 c0378635
+exposure 198 c0378635
+exposure 199 c0378635
+exposure 200 c0378635
+exposure 201 c0378635
+exposure 202 c0378635
+exposure 203 c0378635
+exposure 204 c0378635
+exposure 205 c0378635
+exposure 206 c0378635
+exposure 207 c0378635
+exposure 208 c0378635
+exposure 209 c0378635
 exposure 210 7012833a
 exposure 211 0000803f
 exposure 212 410a833e
 exposure 213 245db93a
-field 0 BloomThreshold 004042c2
-field 0 BloomKnee 000006c1
-field 0 BloomAntiFlicker fcffffff
-field 0 BloomIntensity 000010c2
-field 0 BloomScatteringAmount 00c018c2
-field 0 BloomTintR 00c0ddc1
-field 0 BloomTintG 00c0dec1
-field 0 BloomTintB 0080a841
-field 0 BloomRadius 00803fc2
-field 0 BloomOctaves 03000000
+field 0 BloomThreshold 006011c2
+field 0 BloomKnee 00202f42
+field 0 BloomAntiFlicker 01000000
+field 0 BloomIntensity 000048c0
+field 0 BloomScatteringAmount 00802341
+field 0 BloomTintR 00603ac2
+field 0 BloomTintG 00e073c2
+field 0 BloomTintB 00c041c2
+field 0 BloomRadius 00008ac1
+field 0 BloomOctaves 00000000
 field 0 BloomSampleScale 0000803f
-field 0 BloomScatter 00807641
-field 0 BloomDepthVeilEnabled 01000000
-field 0 BloomDepthVeilIntensity 0000acc0
-field 0 BloomDepthVeilStart 000074c1
-field 0 BloomDepthVeilEnd 0080c7c1
-field 0 BloomDepthVeilTintR 008020c1
-field 0 BloomDepthVeilTintG 00c04fc2
-field 0 BloomDepthVeilTintB 00c0a5c1
-field 0 BloomLensDirtEnabled feffffff
-field 0 BloomLensDirtVignette fcffffff
-field 0 BloomLensDirtVignetteIntensity 00a02d42
-field 0 BloomLensDirtVignetteRadius 00a061c2
-field 0 BloomLensDirtVignetteSmoothness 002018c2
-field 0 BloomLensDirtVignetteRounded 03000000
-field 0 BloomLensDirtVignetteColorR 00805dc1
-field 0 BloomLensDirtVignetteColorG 00001a42
-field 0 BloomLensDirtVignetteColorB 004020c2
-field 0 BloomLensDirtIntensity 00002041
-field 0 BloomLensDirtScatter 00a02642
+field 0 BloomScatter 00c0ecc1
+field 0 BloomDepthVeilEnabled feffffff
+field 0 BloomDepthVeilIntensity 00c07c42
+field 0 BloomDepthVeilStart 0000e0be
+field 0 BloomDepthVeilEnd 00205bc2
+field 0 BloomDepthVeilTintR 00207242
+field 0 BloomDepthVeilTintG 0000ccc1
+field 0 BloomDepthVeilTintB 00c067c2
+field 0 BloomLensDirtEnabled ffffffff
+field 0 BloomLensDirtVignette ffffffff
+field 0 BloomLensDirtVignetteIntensity 00800e41
+field 0 BloomLensDirtVignetteRadius 000006c1
+field 0 BloomLensDirtVignetteSmoothness 00203bc2
+field 0 BloomLensDirtVignetteRounded 04000000
+field 0 BloomLensDirtVignetteColorR 00804bc1
+field 0 BloomLensDirtVignetteColorG 00c03042
+field 0 BloomLensDirtVignetteColorB 00e00642
+field 0 BloomLensDirtIntensity 00000000
+field 0 BloomLensDirtScatter 00804c41
 field 0 BloomLensDirtAssetGuidWords 00000000000000000000000000000000
-field 0 HalationIntensity 00008e40
-field 0 HalationRadius 002079c2
-field 0 HalationTintR 00a01ac2
-field 0 HalationTintG 00c0a8c1
-field 0 HalationTintB 0000a540
-field 0 Look ffffffff
-field 0 NightTintStrength 00802441
-field 0 NightTintR 00607142
-field 0 NightTintG 00803dc2
-field 0 NightTintB 00407cc2
-field 0 ChromaticAberrationIntensity 0000eb40
-field 0 ChromaticAberrationStartOffset 00a03c42
-field 0 ChromaticAberrationSaturation 0080dec1
-field 0 FilmSimulationFrameRate 0040af41
-field 0 FilmSimulationGrainMode 04000000
-field 0 FilmSimulationGrainIntensity 0000a140
-field 0 FilmSimulationGrainSize 0000de41
-field 0 FilmSimulationGrainSmooth ffffffff
-field 0 FilmSimulationGrainDensity 00c066c2
-field 0 FilmSimulationGrainShadowResponse 00009ec0
-field 0 FilmSimulationGrainMidtoneResponse 004038c2
-field 0 FilmSimulationGrainHighlightResponse 00c017c2
-field 0 FilmSimulationGrainColored fcffffff
-field 0 FilmSimulationHairEnabled 00000000
-field 0 FilmSimulationHairAmount 00a03342
-field 0 FilmSimulationHairIntensity 00c0fbc1
-field 0 FilmSimulationHairWidth 000020bf
-field 0 FilmSimulationHairLength 00805f41
-field 0 FilmSimulationHairRandomSize 00607142
-field 0 FilmSimulationHairCurl 00a02042
-field 0 FilmSimulationHairCurlRandomness 00807542
-field 0 FilmSimulationScratchesEnabled 01000000
-field 0 FilmSimulationScratchAmount 0000f840
-field 0 FilmSimulationScratchIntensity 00a02e42
-field 0 FilmSimulationScratchWidth 00c05f42
-field 0 FilmSimulationScratchLength 00802ac2
-field 0 ChromaticAberrationLongitudinal 00003ac1
-field 0 ChromaticAberrationComa 0000cc40
-field 0 DofIntensity 00603f42
-field 0 DofMaxRadius 00c09d41
-field 0 DofSamplingQuality 02000000
-field 0 DofDebugMode fcffffff
-field 0 DofDebugAlpha 00c0dbc1
+field 0 HalationIntensity 000008bf
+field 0 HalationRadius 00c0dc41
+field 0 HalationTintR 004048c2
+field 0 HalationTintG 0000b540
+field 0 HalationTintB 00009cc0
+field 0 Look 04000000
+field 0 ChromaticAberrationIntensity 00207fc2
+field 0 ChromaticAberrationStartOffset 006008c2
+field 0 ChromaticAberrationSaturation 00007440
+field 0 FilmSimulationFrameRate 00c04e42
+field 0 FilmSimulationGrainMode fcffffff
+field 0 FilmSimulationGrainIntensity 0040f641
+field 0 FilmSimulationGrainSize 0000d8c0
+field 0 FilmSimulationGrainSmooth 04000000
+field 0 FilmSimulationGrainDensity 00e039c2
+field 0 FilmSimulationGrainShadowResponse 00805641
+field 0 FilmSimulationGrainMidtoneResponse 00007cc1
+field 0 FilmSimulationGrainHighlightResponse 006043c2
+field 0 FilmSimulationGrainColored ffffffff
+field 0 FilmSimulationHairEnabled 01000000
+field 0 FilmSimulationHairAmount 00802ec2
+field 0 FilmSimulationHairIntensity 00e03142
+field 0 FilmSimulationHairWidth 00a05ac2
+field 0 FilmSimulationHairLength 00406cc2
+field 0 FilmSimulationHairRandomSize 00207842
+field 0 FilmSimulationHairCurl 00a050c2
+field 0 FilmSimulationHairCurlRandomness 0000eac0
+field 0 FilmSimulationScratchesEnabled 02000000
+field 0 FilmSimulationScratchAmount 000042c0
+field 0 FilmSimulationScratchIntensity 00e04fc2
+field 0 FilmSimulationScratchWidth 00c013c2
+field 0 FilmSimulationScratchLength 00000a41
+field 0 ChromaticAberrationLongitudinal 000019c2
+field 0 ChromaticAberrationComa 0000c6c1
+field 0 DofIntensity 00c06442
+field 0 DofMaxRadius 00005142
+field 0 DofSamplingQuality 03000000
+field 0 DofDebugMode fdffffff
+field 0 DofDebugAlpha 00a05042
 field 0 DofFocusDistance 00002041
 field 0 DofFocalLengthMm 713da641
 field 0 DofAperture 00008041
@@ -940,423 +914,401 @@ field 0 DofApertureBladeCount 07000000
 field 0 DofApertureRoundness 0000803f
 field 0 DofApertureRotation 00000000
 field 0 DofAnamorphicSqueeze 0000803f
-field 0 FilmSimulationDustEnabled 03000000
-field 0 FilmSimulationDustAmount 00e07f42
-field 0 FilmSimulationDustIntensity 000055c1
-field 0 FilmSimulationDustSize 00200cc2
-field 0 FilmSimulationDustRandomSize 00006ec0
+field 0 FilmSimulationDustEnabled fdffffff
+field 0 FilmSimulationDustAmount 00c0fd41
+field 0 FilmSimulationDustIntensity 00c07cc2
+field 0 FilmSimulationDustSize 0040c8c1
+field 0 FilmSimulationDustRandomSize 00808241
 field 0 FilmSimulationGateWeaveEnabled 04000000
-field 0 FilmSimulationGateWeaveHorizontal 004030c2
-field 0 FilmSimulationGateWeaveVertical 00c09ac1
-field 0 FilmSimulationGateWeaveRotation 00c0aec1
-field 0 FilmSimulationGateMask 02000000
-field 0 FilmSimulationGateMaskFeather 00801b41
-field 0 FilmSimulationGateMaskRoundness 00803ec1
-field 0 DebandThresholdLsb 0000a840
-field 0 ColorFilterR 000053c2
-field 0 ColorFilterG 00407e42
-field 0 ColorFilterB 00a06642
-field 0 ColorFilterIntensity 00c01dc2
-field 0 ColorFilterBlendMode 02000000
-field 0 CasStrength 0000a9c0
-field 0 CasStackOrder 01000000
-field 0 LutIntensity 00c07d42
-field 0 LutStage 03000000
+field 0 FilmSimulationGateWeaveHorizontal 0000b040
+field 0 FilmSimulationGateWeaveVertical 0000e140
+field 0 FilmSimulationGateWeaveRotation 000034c2
+field 0 FilmSimulationGateMask 00000000
+field 0 FilmSimulationGateMaskFeather 00c07342
+field 0 FilmSimulationGateMaskRoundness 00e053c2
+field 0 DebandThresholdLsb 00c0d7c1
+field 0 ColorFilterR 00a063c2
+field 0 ColorFilterG 00606742
+field 0 ColorFilterB 00e05ec2
+field 0 ColorFilterIntensity 00804c41
+field 0 ColorFilterBlendMode fdffffff
+field 0 CasStrength 00206bc2
+field 0 CasStackOrder fcffffff
+field 0 LutIntensity 000080bf
+field 0 LutStage 01000000
 field 0 LutAssetGuidWords 00000000000000000000000000000000
-field 0 VignetteIntensity 00800642
-field 0 VignetteSmoothness 00409641
-field 0 VignetteRounded 04000000
-field 0 VignetteColorR 00004841
-field 0 VignetteColorG 0080f441
-field 0 VignetteColorB 00801542
-field 0 VignetteStackOrder 01000000
-field 0 VhsIntensity 00603bc2
-field 0 VhsWobble 00402bc2
-field 0 VhsTracking 0000a840
-field 0 VhsSignalGlitches 00205cc2
-field 0 VhsGlitchOffsets 00201042
-field 0 VhsInterference 00c07d42
-field 0 VhsFrameFeedback 00406242
-field 0 VhsFeedbackDecay 006050c2
-field 0 VhsFeedbackMotionThreshold 00c0eb41
-field 0 VhsFeedbackTrailLength 000087c1
-field 0 VhsCompositeSignalMode 00005bc1
-field 0 VhsDotCrawl 004047c2
-field 0 VhsColorBleed 00003fc2
-field 0 VhsColorBleedOffset 0000d740
-field 0 VhsTapeNoise 0040e841
-field 0 VhsChromaStreaks 0040e0c1
-field 0 VhsPreFilterChromaStreaks 00603442
-field 0 VhsDropouts 0040bd41
-field 0 VhsRfDropouts 00e01242
-field 0 VhsScanlines 00800ac1
-field 0 VhsSpeed 00000000
-field 0 VhsOverlayEnabled 0080d241
-field 0 VhsOverlayColorR 0000903f
-field 0 VhsOverlayColorG 00805c41
-field 0 VhsOverlayColorB 00e05b42
-field 0 VhsOverlayOpacity 006005c2
-field 0 VhsOverlaySize 002002c2
-field 0 VhsOverlayFont 0080a541
-field 0 VhsOverlayPositionX 00800241
-field 0 VhsOverlayPositionY 00403ec2
-field 0 VhsOverlayTextLength 00c024c2
-field 0 VhsOverlayText0 00003a41
-field 0 VhsOverlayText1 0080ccc1
-field 0 VhsOverlayText2 00e02b42
-field 0 VhsOverlayText3 00a04ac2
-field 0 VhsOverlayText4 00201342
-field 0 VhsOverlayText5 00a07742
-field 0 VhsOverlayText6 0080f9c1
-field 0 VhsOverlayText7 000058bf
-field 0 VhsDateBurnEnabled 00408441
-field 0 VhsDateBurnColorR 0040b041
-field 0 VhsDateBurnColorG 0080b041
-field 0 VhsDateBurnColorB 00c08e41
-field 0 VhsDateBurnSize 00009ec0
-field 0 VhsDateBurnPositionX 00a01342
-field 0 VhsDateBurnPositionY 008070c1
-field 0 VhsDateBurnYear 00801842
-field 0 VhsDateBurnMonth 00008841
-field 0 VhsDateBurnDay 000065c1
-field 0 VhsDateBurnHour 00200d42
-field 0 VhsDateBurnMinute 0040e141
-field 0 VhsTransportMode 00a00b42
-field 0 VhsTransportStrength 00c02742
-field 0 CrtIntensity 000010bf
-field 0 CrtCurvature 00c0d1c1
-field 0 CrtScanlines 00202842
-field 0 CrtVignette 002049c2
-field 0 CrtAberration 006067c2
-field 0 CrtSoftness 002068c2
-field 0 CrtExposureCompensation 006024c2
-field 0 CrtEmulatedResolutionDiv 0040d241
-field 0 FastBlurIntensity 004093c1
-field 0 FastBlurFocusDistance 00c09441
-field 0 FastBlurFocusRange 00a03942
-field 0 FastBlurMaxRadius 00804d42
-field 0 FastBlurNearBlur 04000000
-field 0 HeatDistortionStrength 00001141
-field 0 HeatDistortionSpeed 00a07642
-field 0 HeatDistortionScale 0040c941
-field 0 HeatDistortionMaskStrength 00000bc1
-field 0 HeatDistortionDistanceStart 00c089c1
-field 0 HeatDistortionDistanceEnd 004059c2
-field 0 HeatDistortionDirectionalFalloff 00207942
+field 0 VignetteIntensity 00e02b42
+field 0 VignetteSmoothness 0080b841
+field 0 VignetteRounded 01000000
+field 0 VignetteColorR 0000eb40
+field 0 VignetteColorG 00802242
+field 0 VignetteColorB 0040fc41
+field 0 VignetteStackOrder fdffffff
+field 0 VhsIntensity 008003c1
+field 0 VhsWobble 0000b4bf
+field 0 VhsTracking 00a07442
+field 0 VhsSignalGlitches 000072c0
+field 0 VhsGlitchOffsets 00007842
+field 0 VhsInterference 00005840
+field 0 VhsFrameFeedback 00207542
+field 0 VhsFeedbackDecay 000034c2
+field 0 VhsFeedbackMotionThreshold 00c05fc2
+field 0 VhsFeedbackTrailLength 0080fec1
+field 0 VhsCompositeSignalMode 0000b3c0
+field 0 VhsDotCrawl 0000bcc0
+field 0 VhsColorBleed 00a02742
+field 0 VhsColorBleedOffset 00807ac1
+field 0 VhsTapeNoise 00003ac2
+field 0 VhsChromaStreaks 00a06fc2
+field 0 VhsPreFilterChromaStreaks 00607642
+field 0 VhsDropouts 00a01642
+field 0 VhsRfDropouts 004030c2
+field 0 VhsScanlines 00407fc2
+field 0 VhsSpeed 00c03642
+field 0 VhsOverlayEnabled 00802842
+field 0 VhsOverlayColorR 00a07042
+field 0 VhsOverlayColorG 00603742
+field 0 VhsOverlayColorB 00009d41
+field 0 VhsOverlayOpacity 00e070c2
+field 0 VhsOverlaySize 00c07742
+field 0 VhsOverlayFont 000048c0
+field 0 VhsOverlayPositionX 000036c1
+field 0 VhsOverlayPositionY 00409ac1
+field 0 VhsOverlayTextLength 000080c0
+field 0 VhsOverlayText0 0040b041
+field 0 VhsOverlayText1 00604642
+field 0 VhsOverlayText2 00c05842
+field 0 VhsOverlayText3 00002bc1
+field 0 VhsOverlayText4 00001fc2
+field 0 VhsOverlayText5 000023c2
+field 0 VhsOverlayText6 00404bc2
+field 0 VhsOverlayText7 00806141
+field 0 VhsDateBurnEnabled 00202dc2
+field 0 VhsDateBurnColorR 00804642
+field 0 VhsDateBurnColorG 00607342
+field 0 VhsDateBurnColorB 00806542
+field 0 VhsDateBurnSize 00007d42
+field 0 VhsDateBurnPositionX 00405cc2
+field 0 VhsDateBurnPositionY 0040cf41
+field 0 VhsDateBurnYear 00005440
+field 0 VhsDateBurnMonth 00602ec2
+field 0 VhsDateBurnDay 00405b42
+field 0 VhsDateBurnHour 00801dc2
+field 0 VhsDateBurnMinute 00008440
+field 0 VhsTransportMode 00000fc2
+field 0 VhsTransportStrength 0000b03e
+field 0 CrtIntensity 00400ec2
+field 0 CrtCurvature 000089c0
+field 0 CrtScanlines 00c05042
+field 0 CrtVignette 00006c41
+field 0 CrtAberration 008078c1
+field 0 CrtSoftness 0080bcc1
+field 0 CrtExposureCompensation 000082c0
+field 0 CrtEmulatedResolutionDiv 00206b42
+field 0 FastBlurIntensity 00c0e2c1
+field 0 FastBlurFocusDistance 00c06642
+field 0 FastBlurFocusRange 00a01cc2
+field 0 FastBlurMaxRadius 0000a7c0
+field 0 FastBlurNearBlur 01000000
+field 0 HeatDistortionStrength 00e017c2
+field 0 HeatDistortionSpeed 00801cc1
+field 0 HeatDistortionScale 00a00442
+field 0 HeatDistortionMaskStrength 0000903f
+field 0 HeatDistortionDistanceStart 00804642
+field 0 HeatDistortionDistanceEnd 00001ac0
+field 0 HeatDistortionDirectionalFalloff 002047c2
 field 0 HeatDistortionUseAbsoluteY fcffffff
-field 0 HeatDistortionSoftness 00c0a641
-field 0 HeightFogIntensity 002057c2
-field 0 HeightFogDensity 00807cc1
-field 0 HeightFogMaxOpacity 00a06d42
-field 0 HeightFogMinDistance 00a07442
-field 0 HeightFogSmoothLength 00009540
-field 0 HeightFogBaseHeight 000051c1
-field 0 HeightFogTransitionLength 00e01642
-field 0 HeightFogEmissiveR 0000c440
-field 0 HeightFogEmissiveG 000067c2
-field 0 HeightFogEmissiveB 00a039c2
-field 0 HeightFogSunDirX 00c0c541
-field 0 HeightFogSunDirY 00c0e241
-field 0 HeightFogSunDirZ 00800dc1
-field 0 HeightFogSunColorR 00c0f2c1
-field 0 HeightFogSunColorG 0000e8bf
-field 0 HeightFogSunColorB 000063c2
-field 0 HeightFogSunIntensity 002022c2
-field 0 HeightFogPhase 00203d42
-field 0 HeightFogPhaseWeight0 00403042
-field 0 HeightFogPhaseWeight1 00c014c2
-field 0 HeightFogSkyEnabled 01000000
-field 0 HeightFogSkyPower 000078c2
-field 0 HeightFogSkyFillStart 0000e9c0
-field 0 HeightFogSkyFillEnd 00806341
+field 0 HeatDistortionSoftness 0040e441
+field 0 HeightFogIntensity 00400842
+field 0 HeightFogDensity 00e01542
+field 0 HeightFogMaxOpacity 0000cc41
+field 0 HeightFogMinDistance 00606dc2
+field 0 HeightFogSmoothLength 00005c42
+field 0 HeightFogBaseHeight 006038c2
+field 0 HeightFogTransitionLength 006034c2
+field 0 HeightFogEmissiveR 000017c2
+field 0 HeightFogEmissiveG 0000e340
+field 0 HeightFogEmissiveB 00e04bc2
+field 0 HeightFogSunDirX 00801f41
+field 0 HeightFogSunDirY 004019c2
+field 0 HeightFogSunDirZ 00a025c2
+field 0 HeightFogSunColorR 008057c2
+field 0 HeightFogSunColorG 00c06042
+field 0 HeightFogSunColorB 0000a03f
+field 0 HeightFogSunIntensity 00c070c2
+field 0 HeightFogPhase 0080f341
+field 0 HeightFogPhaseWeight0 00003a40
+field 0 HeightFogPhaseWeight1 00c0a5c1
+field 0 HeightFogSkyEnabled ffffffff
+field 0 HeightFogSkyPower 000069c1
+field 0 HeightFogSkyFillStart 00c05bc2
+field 0 HeightFogSkyFillEnd 00406042
 field 0 HeightFogDistanceFogEnabled 03000000
-field 0 HeightFogHeightFogEnabled 00000000
-field 0 HeightFogMaxDistance 0080dec1
-field 0 HeightFogLayerMode 01000000
-field 0 HeightFogHorizonHeightOffset 0000dfc1
-field 0 HeightFogHorizonHeightBlendStart 0040f8c1
-field 0 HeightFogHorizonHeightBlendEnd 006022c2
-field 0 HeightFogAxisMode 00000000
-field 0 HeightFogAxisX 00806d42
-field 0 HeightFogAxisY 0000ab41
-field 0 HeightFogAxisZ 00c03dc2
-field 0 HeightFogGradientMode 01000000
-field 0 HeightFogGradientStrength 00001c40
-field 0 HeightFogGradientLowR 00003c40
-field 0 HeightFogGradientLowG 00004241
-field 0 HeightFogGradientLowB 00800fc2
-field 0 HeightFogGradientHighR 00807fc1
-field 0 HeightFogGradientHighG 00007a41
-field 0 HeightFogGradientHighB 0000cb40
-field 0 HeightFogTrackDirectionalLight 04000000
-field 0 HeightFogSunIntensityScale 006018c2
-field 0 HeightFogNoiseEnabled feffffff
-field 0 HeightFogNoiseScale 0000bd41
-field 0 HeightFogNoiseStrength 0000be40
-field 0 HeightFogNoiseContrast 0080e841
-field 0 HeightFogNoiseVelX 00401ec2
-field 0 HeightFogNoiseVelY 000056c1
-field 0 HeightFogNoiseVelZ 00807bc2
-field 0 HeightFogNoiseMin 00005ac1
-field 0 HeightFogNoiseMax 00e06742
-field 0 HeightFogNoiseFadeStart 00406c42
-field 0 HeightFogNoiseFadeEnd 008086c1
-field 0 HeightFogUseTimeOfDay 02000000
-field 0 HeightFogSkyHorizonOffset 004001c2
-field 0 HeightFogSkyBottomStrength 0080fbc1
-field 0 HeightFogColorMode 02000000
-field 0 ColorGradeShadowsR 00a07fc2
-field 0 ColorGradeShadowsG 00602042
-field 0 ColorGradeShadowsB 00603dc2
-field 0 ColorGradeShadowsMaster 00008640
-field 0 ColorGradeMidtonesR 00a054c2
-field 0 ColorGradeMidtonesG 00402cc2
-field 0 ColorGradeMidtonesB 00e03c42
-field 0 ColorGradeMidtonesMaster 00e048c2
-field 0 ColorGradeHighlightsR 00805242
-field 0 ColorGradeHighlightsG 0000da41
-field 0 ColorGradeHighlightsB 0000cb41
-field 0 ColorGradeHighlightsMaster 00a00ac2
-field 0 ColorGradeContrast 00003042
-field 0 ColorGradeSaturation 0040e941
-field 0 ColorGradeHueShift 0080a3c1
-field 0 ColorGradeTemperature 00800dc1
-field 0 ColorGradeTint 0000a03e
-field 0 ColorGradeInLog 02000000
-field 0 ColorGradeShadowsStart 00a017c2
-field 0 ColorGradeShadowsEnd 00806c41
-field 0 ColorGradeHighlightsStart 008033c1
-field 0 ColorGradeHighlightsEnd 00805441
-field 0 VolumetricFogIntensity 0040c241
-field 0 VolumetricFogIsGlobal fcffffff
-field 0 VolumetricFogVolumeShape 01000000
-field 0 VolumetricFogVolumeValid ffffffff
-field 0 VolumetricFogVolumeBlendDistance 0080ffc1
-field 0 VolumetricFogVolumeCenterX 0080efc1
-field 0 VolumetricFogVolumeCenterY 00e07e42
-field 0 VolumetricFogVolumeCenterZ 000080bf
-field 0 VolumetricFogVolumeAxisXX 00c05bc2
-field 0 VolumetricFogVolumeAxisXY 006016c2
-field 0 VolumetricFogVolumeAxisXZ 0000cdc0
-field 0 VolumetricFogVolumeAxisYX 000098bf
-field 0 VolumetricFogVolumeAxisYY 00e05dc2
-field 0 VolumetricFogVolumeAxisYZ 0000fdc1
-field 0 VolumetricFogVolumeAxisZX 0000be40
-field 0 VolumetricFogVolumeAxisZY 0080a9c1
-field 0 VolumetricFogVolumeAxisZZ 0000a440
-field 0 VolumetricFogVolumeHalfExtentX 00803fc2
-field 0 VolumetricFogVolumeHalfExtentY 0000a540
-field 0 VolumetricFogVolumeHalfExtentZ 00202442
-field 0 VolumetricFogMaxDistance 00006041
-field 0 VolumetricFogXYCellSizePixels feffffff
-field 0 VolumetricFogZSliceCount 01000000
-field 0 VolumetricFogDepthDistribution 002055c2
-field 0 VolumetricFogDensity 00405dc2
-field 0 VolumetricFogBaseHeight 00603ec2
-field 0 VolumetricFogHeightFalloff 00409fc1
-field 0 VolumetricFogSkyFade 0000fc41
-field 0 VolumetricFogAlbedoR 00e032c2
-field 0 VolumetricFogAlbedoG 0000cec1
-field 0 VolumetricFogAlbedoB 00008641
-field 0 VolumetricFogEmissionR 008030c1
-field 0 VolumetricFogEmissionG 0080f7c1
-field 0 VolumetricFogEmissionB 00606842
-field 0 VolumetricFogAnisotropy 00c02b42
-field 0 VolumetricFogTrackDirectionalLight 00000000
-field 0 VolumetricFogSunIntensityScale 00802ec2
-field 0 VolumetricFogSunTintR 00009141
-field 0 VolumetricFogSunTintG 00c04e42
-field 0 VolumetricFogSunTintB 000068c1
-field 0 VolumetricFogAmbientTintR 008034c2
-field 0 VolumetricFogAmbientTintG 00200742
-field 0 VolumetricFogAmbientTintB 00a070c2
-field 0 VolumetricFogNoiseEnabled ffffffff
-field 0 VolumetricFogNoiseScale 0000c9c1
-field 0 VolumetricFogNoiseStrength 00000040
-field 0 VolumetricFogNoiseVelocityX 00205c42
-field 0 VolumetricFogNoiseVelocityY 008016c1
-field 0 VolumetricFogNoiseVelocityZ 000041c1
-field 0 VolumetricFogNoiseContrast 0000bcc0
-field 0 VolumetricFogNoiseChannelWeightR 006053c2
-field 0 VolumetricFogNoiseChannelWeightG 00403142
-field 0 VolumetricFogNoiseChannelWeightB 00a050c2
-field 0 VolumetricFogNoiseChannelWeightA 00003842
-field 0 VolumetricFogDensityThreshold 000007c2
-field 0 VolumetricFogDensityThresholdSoftness 0040b641
+field 0 HeightFogHeightFogEnabled 02000000
+field 0 HeightFogMaxDistance 00008040
+field 0 HeightFogLayerMode fcffffff
+field 0 HeightFogHorizonHeightOffset 00c04d42
+field 0 HeightFogHorizonHeightBlendStart 00002f41
+field 0 HeightFogHorizonHeightBlendEnd 0080efc1
+field 0 HeightFogAxisMode 03000000
+field 0 HeightFogAxisX 00806342
+field 0 HeightFogAxisY 008096c1
+field 0 HeightFogAxisZ 00804b42
+field 0 HeightFogGradientMode feffffff
+field 0 HeightFogGradientStrength 00e07942
+field 0 HeightFogGradientLowR 00c0c5c1
+field 0 HeightFogGradientLowG 00607ec2
+field 0 HeightFogGradientLowB 006046c2
+field 0 HeightFogGradientHighR 0080b5c1
+field 0 HeightFogGradientHighG 00a029c2
+field 0 HeightFogGradientHighB 00405942
+field 0 HeightFogTrackDirectionalLight 01000000
+field 0 HeightFogSunIntensityScale 0000f740
+field 0 HeightFogNoiseEnabled fcffffff
+field 0 HeightFogNoiseScale 0000e3c1
+field 0 HeightFogNoiseStrength 00403fc2
+field 0 HeightFogNoiseContrast 00009940
+field 0 HeightFogNoiseVelX 00009341
+field 0 HeightFogNoiseVelY 0080a241
+field 0 HeightFogNoiseVelZ 00c0bbc1
+field 0 HeightFogNoiseMin 000020be
+field 0 HeightFogNoiseMax 00c0c041
+field 0 HeightFogNoiseFadeStart 0000cac0
+field 0 HeightFogNoiseFadeEnd 00407242
+field 0 HeightFogUseTimeOfDay ffffffff
+field 0 HeightFogSkyHorizonOffset 00802bc2
+field 0 HeightFogSkyBottomStrength 00808541
+field 0 HeightFogColorMode 00000000
+field 0 ColorGradeShadowsR 00007341
+field 0 ColorGradeShadowsG 00a066c2
+field 0 ColorGradeShadowsB 00005742
+field 0 ColorGradeShadowsMaster 00c02442
+field 0 ColorGradeMidtonesR 008026c1
+field 0 ColorGradeMidtonesG 00000c41
+field 0 ColorGradeMidtonesB 0080f941
+field 0 ColorGradeMidtonesMaster 0040d2c1
+field 0 ColorGradeHighlightsR 00003c42
+field 0 ColorGradeHighlightsG 00009440
+field 0 ColorGradeHighlightsB 000018c2
+field 0 ColorGradeHighlightsMaster 0040bfc1
+field 0 ColorGradeContrast 00409dc1
+field 0 ColorGradeSaturation 00807c41
+field 0 ColorGradeHueShift 006011c2
+field 0 ColorGradeTemperature 0000b4c0
+field 0 ColorGradeTint 00a02b42
+field 0 ColorGradeInLog 04000000
+field 0 ColorGradeShadowsStart 000021c1
+field 0 ColorGradeShadowsEnd 00204d42
+field 0 ColorGradeHighlightsStart 00604bc2
+field 0 ColorGradeHighlightsEnd 0000abc0
+field 0 VolumetricFogIntensity 00808f41
+field 0 VolumetricFogIsGlobal 02000000
+field 0 VolumetricFogMaxDistance 0040b541
+field 0 VolumetricFogXYCellSizePixels 03000000
+field 0 VolumetricFogZSliceCount fcffffff
+field 0 VolumetricFogDepthDistribution 00804f42
+field 0 VolumetricFogDensity 00c0e941
+field 0 VolumetricFogBaseHeight 000024c1
+field 0 VolumetricFogHeightFalloff 00604e42
+field 0 VolumetricFogSkyFade 0000bcc1
+field 0 VolumetricFogAlbedoR 00c06cc2
+field 0 VolumetricFogAlbedoG 00002541
+field 0 VolumetricFogAlbedoB 0000bcc0
+field 0 VolumetricFogEmissionR 00807342
+field 0 VolumetricFogEmissionG 000072c0
+field 0 VolumetricFogEmissionB 00e04742
+field 0 VolumetricFogAnisotropy 00e04cc2
+field 0 VolumetricFogTrackDirectionalLight 01000000
+field 0 VolumetricFogSunIntensityScale 004066c2
+field 0 VolumetricFogSunTintR 00a04442
+field 0 VolumetricFogSunTintG 00001e41
+field 0 VolumetricFogSunTintB 008062c1
+field 0 VolumetricFogAmbientTintR 00604cc2
+field 0 VolumetricFogAmbientTintG 00a02cc2
+field 0 VolumetricFogAmbientTintB 0080a6c1
+field 0 VolumetricFogNoiseEnabled fcffffff
+field 0 VolumetricFogNoiseScale 00e010c2
+field 0 VolumetricFogNoiseStrength 0000f8bf
+field 0 VolumetricFogNoiseVelocityX 00201cc2
+field 0 VolumetricFogNoiseVelocityY 00e02bc2
+field 0 VolumetricFogNoiseVelocityZ 00404442
+field 0 VolumetricFogNoiseContrast 00807fc1
+field 0 VolumetricFogNoiseChannelWeightR 00c0fdc1
+field 0 VolumetricFogNoiseChannelWeightG 00607142
+field 0 VolumetricFogNoiseChannelWeightB 0080e4c1
+field 0 VolumetricFogNoiseChannelWeightA 00403ec2
+field 0 VolumetricFogDensityThreshold 00e05942
+field 0 VolumetricFogDensityThresholdSoftness 00200ec2
 field 0 VolumetricFogTemporalEnabled 04000000
-field 0 VolumetricFogTemporalBlend 00808c41
-field 0 VolumetricFogJitterStrength 008064c1
-field 0 VolumetricFogJitterMotion 02000000
-field 0 VolumetricFogCompositeDepthBias 008045c2
-field 0 VolumetricFogShadowBias 0080d441
-field 0 FogGlowEnabled ffffffff
-field 0 FogGlowQuality 03000000
-field 0 FogGlowIntensity 00802741
-field 0 FogGlowRadius 00408e41
-field 0 FogGlowOctaves ffffffff
+field 0 VolumetricFogTemporalBlend 00007e41
+field 0 VolumetricFogJitterStrength 00e014c2
+field 0 VolumetricFogJitterMotion 03000000
+field 0 VolumetricFogCompositeDepthBias 00008541
+field 0 VolumetricFogShadowBias 0000a03f
+field 0 FogGlowEnabled 02000000
+field 0 FogGlowQuality 00000000
+field 0 FogGlowIntensity 0000cfc1
+field 0 FogGlowRadius 00806ec1
+field 0 FogGlowOctaves fdffffff
 field 0 FogGlowSampleScale 0000803f
-field 0 FogGlowScatter 00c040c2
-field 0 FogGlowThreshold 00604dc2
-field 0 FogGlowKnee 0000e0be
-field 0 FogGlowFadeStart 00c08e41
-field 0 FogGlowFadeEnd 00c01842
-field 0 FogGlowTintR 00c0b2c1
-field 0 FogGlowTintG 00009fc0
-field 0 FogGlowTintB 00e045c2
-field 0 FogGlowAntiFlicker 01000000
-field 0 AtmosphericCloudSkyFill 002039c2
-field 0 AtmosphericCloudVaporMass 00e055c2
-field 0 AtmosphericCloudColorR 0000f641
-field 0 AtmosphericCloudColorG 00405ec2
-field 0 AtmosphericCloudColorB 00009a40
-field 0 AtmosphericCloudOpacity 0040d0c1
-field 0 AtmosphericCloudFloorHeight 00205742
-field 0 AtmosphericCloudLayerDepth 00a064c2
-field 0 AtmosphericCloudBodyFrequency 0000fbc1
-field 0 AtmosphericCloudEdgeFrequency 00a00fc2
-field 0 AtmosphericCloudEdgeBreakup 00e02dc2
-field 0 AtmosphericCloudDriftAngle 0000adc1
-field 0 AtmosphericCloudDriftRate 00802d42
-field 0 AtmosphericCloudSunFade 008046c1
-field 0 AtmosphericCloudSkyBounce 00c0fe41
-field 0 AtmosphericCloudRimBoost 0040eac1
-field 0 AtmosphericCloudOcclusion 008017c2
-field 0 AtmosphericCloudHistoryWeight 00c0fc41
-field 0 AtmosphericCloudPixelScale 00007a41
-field 0 CloudsRadius 0000aec0
-field 0 CloudsAltitude 002060c2
-field 0 CloudsThickness 00600d42
-field 0 CloudsNumStepsLight 03000000
-field 0 CloudsStepSize 00800ec2
-field 0 CloudsRayOffsetStrength 004079c2
-field 0 CloudsScale 00a01542
-field 0 CloudsDensityMultiplier 00406d42
-field 0 CloudsDensityOffset 000003c2
-field 0 CloudsShapeOffsetX 00e01c42
-field 0 CloudsShapeOffsetY 00204342
-field 0 CloudsShapeOffsetZ 00e066c2
-field 0 CloudsShapeWeightR 0000bc40
-field 0 CloudsShapeWeightG 00003041
-field 0 CloudsShapeWeightB 00006ac1
-field 0 CloudsShapeWeightA 00c09a41
-field 0 CloudsDetailScale 004024c2
-field 0 CloudsDetailWeight 008049c2
-field 0 CloudsDetailWeightR 00c03942
-field 0 CloudsDetailWeightG 00008340
-field 0 CloudsDetailWeightB 0040a4c1
-field 0 CloudsDetailOffsetX 0040aac1
-field 0 CloudsDetailOffsetY 00201ac2
-field 0 CloudsDetailOffsetZ 002010c2
-field 0 CloudsAbsorptionThroughCloud 00804d42
-field 0 CloudsAbsorptionTowardSun 00202a42
-field 0 CloudsDarknessThreshold 00c012c2
-field 0 CloudsPhaseForward 0040b3c1
-field 0 CloudsPhaseBack 00206dc2
-field 0 CloudsPhaseBase 00c0a5c1
-field 0 CloudsPhaseFactor 0040a141
-field 0 CloudsTimeScale 000069c1
-field 0 CloudsBaseSpeed 00c07342
-field 0 CloudsDetailSpeed 00606c42
-field 0 CloudsHistoryWeight 0040cdc1
-field 0 AOIntensity 008066c1
-field 0 AORadius 00007cc0
-field 0 AOThickness 0000ce41
-field 0 SSSRIntensity 00003240
-field 0 SSSRMaxDistance 0000a1c0
-field 0 SSSRThickness 0080b541
-field 0 SSSREdgeFade 00606e42
-field 0 SSSRMaxSteps fcffffff
+field 0 FogGlowScatter 0000a540
+field 0 FogGlowThreshold 00604442
+field 0 FogGlowKnee 00e051c2
+field 0 FogGlowFadeStart 000027c2
+field 0 FogGlowFadeEnd 00800342
+field 0 FogGlowTintR 00e05042
+field 0 FogGlowTintG 00c0ffc1
+field 0 FogGlowTintB 000015c1
+field 0 FogGlowAntiFlicker 03000000
+field 0 AtmosphericCloudSkyFill 00e037c2
+field 0 AtmosphericCloudVaporMass 004067c2
+field 0 AtmosphericCloudColorR 006055c2
+field 0 AtmosphericCloudColorG 0080fc41
+field 0 AtmosphericCloudColorB 0040ca41
+field 0 AtmosphericCloudOpacity 00801142
+field 0 AtmosphericCloudFloorHeight 0080dbc1
+field 0 AtmosphericCloudLayerDepth 00e03cc2
+field 0 AtmosphericCloudBodyFrequency 00005440
+field 0 AtmosphericCloudEdgeFrequency 00800841
+field 0 AtmosphericCloudEdgeBreakup 00c0a9c1
+field 0 AtmosphericCloudDriftAngle 008008c1
+field 0 AtmosphericCloudDriftRate 00407942
+field 0 AtmosphericCloudSunFade 0000483f
+field 0 AtmosphericCloudSkyBounce 0080abc1
+field 0 AtmosphericCloudRimBoost 0080a641
+field 0 AtmosphericCloudOcclusion 00a01dc2
+field 0 AtmosphericCloudHistoryWeight 00001ac1
+field 0 AtmosphericCloudPixelScale 00607742
+field 0 CloudsRadius 0000fc41
+field 0 CloudsAltitude 00004d41
+field 0 CloudsThickness 00602bc2
+field 0 CloudsNumStepsLight fcffffff
+field 0 CloudsStepSize 0000f8c0
+field 0 CloudsRayOffsetStrength 0000fac0
+field 0 CloudsScale 00804342
+field 0 CloudsDensityMultiplier 00c081c1
+field 0 CloudsDensityOffset 008066c1
+field 0 CloudsShapeOffsetX 0000fc40
+field 0 CloudsShapeOffsetY 0080d9c1
+field 0 CloudsShapeOffsetZ 000098c1
+field 0 CloudsShapeWeightR 0080f841
+field 0 CloudsShapeWeightG 00002042
+field 0 CloudsShapeWeightB 00007cc2
+field 0 CloudsShapeWeightA 000062c1
+field 0 CloudsDetailScale 0000cc40
+field 0 CloudsDetailWeight 0040bbc1
+field 0 CloudsDetailWeightR 00c0fd41
+field 0 CloudsDetailWeightG 0000d3c0
+field 0 CloudsDetailWeightB 00c097c1
+field 0 CloudsDetailOffsetX 006068c2
+field 0 CloudsDetailOffsetY 00405842
+field 0 CloudsDetailOffsetZ 0000fec0
+field 0 CloudsAbsorptionThroughCloud 0080a6c1
+field 0 CloudsAbsorptionTowardSun 00205842
+field 0 CloudsDarknessThreshold 00c064c2
+field 0 CloudsPhaseForward 00c08ac1
+field 0 CloudsPhaseBack 00607f42
+field 0 CloudsPhaseBase 00007ac2
+field 0 CloudsPhaseFactor 0000fcbf
+field 0 CloudsTimeScale 00a07a42
+field 0 CloudsBaseSpeed 0000c0c0
+field 0 CloudsDetailSpeed 0080d5c1
+field 0 CloudsHistoryWeight 00007ac2
+field 0 AOIntensity 00406242
+field 0 AORadius 0000bb41
+field 0 AOThickness 0000ec3f
+field 0 SSSRIntensity 006048c2
+field 0 SSSRMaxDistance 00e00f42
+field 0 SSSRThickness 0000fbc1
+field 0 SSSREdgeFade 00e005c2
+field 0 SSSRMaxSteps ffffffff
 field 0 SSSRSampleQuality fdffffff
-field 0 SSSRMultiBounce fcffffff
-field 0 AutoExposureActive 01
-field 0 AutoExposureMinEv 00e042c2
-field 0 AutoExposureMaxEv 00c0ce41
-field 0 AutoExposureSpeedUp 00c05ac2
-field 0 AutoExposureSpeedDown 00404142
-field 0 AutoExposureBiasEv 00a003c2
-field 0 ExposureCompensationEv 000072c0
-field 0 ExposureClampMinEv 00207ec2
-field 0 ExposureClampMaxEv 0000bb41
+field 0 SSSRMultiBounce fdffffff
+field 0 AutoExposureActive 00
+field 0 AutoExposureMinEv 00804441
+field 0 AutoExposureMaxEv 00601bc2
+field 0 AutoExposureSpeedUp 00c03fc2
+field 0 AutoExposureSpeedDown 002050c2
+field 0 AutoExposureBiasEv 00c04742
+field 0 ExposureCompensationEv 0000e0c1
+field 0 ExposureClampMinEv 00801ac2
+field 0 ExposureClampMaxEv 00a00f42
 field 0 BloomOctaveBlend 0000803f
 field 0 ViewOutput 00000000
-field 0 AutoExposureMeter 01000000
+field 0 AutoExposureMeter ffffffff
 field 0 AutoExposureCompensation 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-field 0 ExposureClampMinWeight 00002e41
-field 0 ExposureClampMaxWeight 00002dc2
-field 210 BloomThreshold 00105fc2
-field 210 BloomKnee 004049c2
+field 0 ExposureClampMinWeight 00203742
+field 0 ExposureClampMaxWeight 00007f41
+field 210 BloomThreshold 000008c1
+field 210 BloomKnee 00008e40
 field 210 BloomAntiFlicker 00000000
-field 210 BloomIntensity 00b02842
-field 210 BloomScatteringAmount 00009441
-field 210 BloomTintR 00c0f641
-field 210 BloomTintG 00e01242
-field 210 BloomTintB 0020d441
-field 210 BloomRadius 001051c2
-field 210 BloomOctaves 03000000
+field 210 BloomIntensity 0000d5c0
+field 210 BloomScatteringAmount 00006cc1
+field 210 BloomTintR 0000a141
+field 210 BloomTintG 00e00842
+field 210 BloomTintB 003070c2
+field 210 BloomRadius 00501042
+field 210 BloomOctaves 01000000
 field 210 BloomSampleScale 0000803f
-field 210 BloomScatter 000025c1
+field 210 BloomScatter 00609441
 field 210 BloomDepthVeilEnabled fcffffff
-field 210 BloomDepthVeilIntensity 0000203e
-field 210 BloomDepthVeilStart 008081c1
-field 210 BloomDepthVeilEnd 0000f8be
-field 210 BloomDepthVeilTintR 00c07f41
-field 210 BloomDepthVeilTintG 0080ddc0
-field 210 BloomDepthVeilTintB 008002c1
-field 210 BloomLensDirtEnabled 00000000
-field 210 BloomLensDirtVignette feffffff
-field 210 BloomLensDirtVignetteIntensity 000088c0
-field 210 BloomLensDirtVignetteRadius 0000a0bd
-field 210 BloomLensDirtVignetteSmoothness 00803041
-field 210 BloomLensDirtVignetteRounded fcffffff
-field 210 BloomLensDirtVignetteColorR 00c0efc1
-field 210 BloomLensDirtVignetteColorG 0000c240
-field 210 BloomLensDirtVignetteColorB 002081c1
-field 210 BloomLensDirtIntensity 00000000
-field 210 BloomLensDirtScatter 00008c41
+field 210 BloomDepthVeilIntensity 00e0b141
+field 210 BloomDepthVeilStart 0080ca40
+field 210 BloomDepthVeilEnd 0060f341
+field 210 BloomDepthVeilTintR 00402941
+field 210 BloomDepthVeilTintG 00a0ffc1
+field 210 BloomDepthVeilTintB 00a0f541
+field 210 BloomLensDirtEnabled feffffff
+field 210 BloomLensDirtVignette 03000000
+field 210 BloomLensDirtVignetteIntensity 009030c2
+field 210 BloomLensDirtVignetteRadius 00c03d41
+field 210 BloomLensDirtVignetteSmoothness 00608141
+field 210 BloomLensDirtVignetteRounded ffffffff
+field 210 BloomLensDirtVignetteColorR 00c01141
+field 210 BloomLensDirtVignetteColorG 00101942
+field 210 BloomLensDirtVignetteColorB 00007440
+field 210 BloomLensDirtIntensity 0000f740
+field 210 BloomLensDirtScatter 00703f42
 field 210 BloomLensDirtAssetGuidWords 00000000000000000000000000000000
-field 210 HalationIntensity 0020ba41
-field 210 HalationRadius 00a080c1
-field 210 HalationTintR 00103642
-field 210 HalationTintG 00a0ec41
-field 210 HalationTintB 0020cd41
-field 210 Look ffffffff
-field 210 NightTintStrength 00006040
-field 210 NightTintR 00c01441
-field 210 NightTintG 00003941
-field 210 NightTintB 0000c840
-field 210 ChromaticAberrationIntensity 00a01dc2
-field 210 ChromaticAberrationStartOffset 0080d4c0
-field 210 ChromaticAberrationSaturation 0080b441
-field 210 FilmSimulationFrameRate 00402641
-field 210 FilmSimulationGrainMode feffffff
-field 210 FilmSimulationGrainIntensity 0000b840
-field 210 FilmSimulationGrainSize 00201442
+field 210 HalationIntensity 005042c2
+field 210 HalationRadius 0080ea40
+field 210 HalationTintR 00405ec1
+field 210 HalationTintG 00c04c41
+field 210 HalationTintB 00c071c1
+field 210 Look fcffffff
+field 210 ChromaticAberrationIntensity 0060dac1
+field 210 ChromaticAberrationStartOffset 003000c2
+field 210 ChromaticAberrationSaturation 00c05ac1
+field 210 FilmSimulationFrameRate 0020cdc1
+field 210 FilmSimulationGrainMode 02000000
+field 210 FilmSimulationGrainIntensity 0000a0bd
+field 210 FilmSimulationGrainSize 00303dc2
 field 210 FilmSimulationGrainSmooth ffffffff
-field 210 FilmSimulationGrainDensity 0080c341
-field 210 FilmSimulationGrainShadowResponse 00a0cec1
-field 210 FilmSimulationGrainMidtoneResponse 00c092c1
-field 210 FilmSimulationGrainHighlightResponse 00a0bdc1
-field 210 FilmSimulationGrainColored 02000000
-field 210 FilmSimulationHairEnabled fdffffff
-field 210 FilmSimulationHairAmount 0000d7c1
-field 210 FilmSimulationHairIntensity 0080cb40
-field 210 FilmSimulationHairWidth 003032c2
-field 210 FilmSimulationHairLength 0000b8c0
-field 210 FilmSimulationHairRandomSize 000040c0
-field 210 FilmSimulationHairCurl 00c04ac1
-field 210 FilmSimulationHairCurlRandomness 000036c0
-field 210 FilmSimulationScratchesEnabled 02000000
-field 210 FilmSimulationScratchAmount 00c085c1
-field 210 FilmSimulationScratchIntensity 0000b6c1
-field 210 FilmSimulationScratchWidth 00002841
-field 210 FilmSimulationScratchLength 0000c340
-field 210 ChromaticAberrationLongitudinal 0000e2bf
-field 210 ChromaticAberrationComa 0080dec0
-field 210 DofIntensity 00e08ac1
-field 210 DofMaxRadius 0080c640
-field 210 DofSamplingQuality 00000000
-field 210 DofDebugMode 00000000
-field 210 DofDebugAlpha 002095c1
+field 210 FilmSimulationGrainDensity 00808040
+field 210 FilmSimulationGrainShadowResponse 00e00cc2
+field 210 FilmSimulationGrainMidtoneResponse 0080e7c0
+field 210 FilmSimulationGrainHighlightResponse 00005c41
+field 210 FilmSimulationGrainColored fcffffff
+field 210 FilmSimulationHairEnabled 04000000
+field 210 FilmSimulationHairAmount 008093c0
+field 210 FilmSimulationHairIntensity 00a0abc1
+field 210 FilmSimulationHairWidth 00301442
+field 210 FilmSimulationHairLength 00403541
+field 210 FilmSimulationHairRandomSize 00d04642
+field 210 FilmSimulationHairCurl 00407741
+field 210 FilmSimulationHairCurlRandomness 0040dec1
+field 210 FilmSimulationScratchesEnabled fdffffff
+field 210 FilmSimulationScratchAmount 00400442
+field 210 FilmSimulationScratchIntensity 00808dc0
+field 210 FilmSimulationScratchWidth 0080e7c0
+field 210 FilmSimulationScratchLength 00203ac2
+field 210 ChromaticAberrationLongitudinal 00105242
+field 210 ChromaticAberrationComa 0000d4c0
+field 210 DofIntensity 00900cc2
+field 210 DofMaxRadius 00a0efc1
+field 210 DofSamplingQuality 02000000
+field 210 DofDebugMode 04000000
+field 210 DofDebugAlpha 0020ebc1
 field 210 DofFocusDistance 00002041
 field 210 DofFocalLengthMm 713da641
 field 210 DofAperture 00008041
@@ -1365,346 +1317,328 @@ field 210 DofApertureBladeCount 07000000
 field 210 DofApertureRoundness 0000803f
 field 210 DofApertureRotation 00000000
 field 210 DofAnamorphicSqueeze 0000803f
-field 210 FilmSimulationDustEnabled 02000000
-field 210 FilmSimulationDustAmount 0060f6c1
-field 210 FilmSimulationDustIntensity 00e0cbc1
-field 210 FilmSimulationDustSize 00202342
-field 210 FilmSimulationDustRandomSize 00c06bc1
+field 210 FilmSimulationDustEnabled feffffff
+field 210 FilmSimulationDustAmount 008038c1
+field 210 FilmSimulationDustIntensity 00e00442
+field 210 FilmSimulationDustSize 00a00c42
+field 210 FilmSimulationDustRandomSize 00500242
 field 210 FilmSimulationGateWeaveEnabled fdffffff
-field 210 FilmSimulationGateWeaveHorizontal 00002e41
-field 210 FilmSimulationGateWeaveVertical 00e09441
-field 210 FilmSimulationGateWeaveRotation 0020b6c1
-field 210 FilmSimulationGateMask fdffffff
-field 210 FilmSimulationGateMaskFeather 00b02042
-field 210 FilmSimulationGateMaskRoundness 00b04942
-field 210 DebandThresholdLsb 00307bc2
-field 210 ColorFilterR 0000c940
-field 210 ColorFilterG 00800e42
-field 210 ColorFilterB 00003341
-field 210 ColorFilterIntensity 000000bd
-field 210 ColorFilterBlendMode feffffff
-field 210 CasStrength 00008a41
-field 210 CasStackOrder 02000000
-field 210 LutIntensity 00400e41
-field 210 LutStage fcffffff
+field 210 FilmSimulationGateWeaveHorizontal 006024c2
+field 210 FilmSimulationGateWeaveVertical 00405441
+field 210 FilmSimulationGateWeaveRotation 00009241
+field 210 FilmSimulationGateMask ffffffff
+field 210 FilmSimulationGateMaskFeather 0000fcbf
+field 210 FilmSimulationGateMaskRoundness 00c04542
+field 210 DebandThresholdLsb 00002dc1
+field 210 ColorFilterR 0060f041
+field 210 ColorFilterG 0080ff41
+field 210 ColorFilterB 0080dd40
+field 210 ColorFilterIntensity 00d056c2
+field 210 ColorFilterBlendMode fcffffff
+field 210 CasStrength 0000b4c0
+field 210 CasStackOrder 03000000
+field 210 LutIntensity 00800642
+field 210 LutStage feffffff
 field 210 LutAssetGuidWords 00000000000000000000000000000000
-field 210 VignetteIntensity 0080a1c0
-field 210 VignetteSmoothness 0000d9c1
-field 210 VignetteRounded ffffffff
-field 210 VignetteColorR 00a09ac1
-field 210 VignetteColorG 00407e41
-field 210 VignetteColorB 00c0f3c1
-field 210 VignetteStackOrder fdffffff
-field 210 VhsIntensity 00007941
-field 210 VhsWobble 006022c2
-field 210 VhsTracking 0080adc0
-field 210 VhsSignalGlitches 00c0edc1
-field 210 VhsGlitchOffsets 0080ef40
-field 210 VhsInterference 00a0cb41
-field 210 VhsFrameFeedback 00805fc1
-field 210 VhsFeedbackDecay 00a055c2
-field 210 VhsFeedbackMotionThreshold 00005ec0
-field 210 VhsFeedbackTrailLength 00c01541
-field 210 VhsCompositeSignalMode 00004b41
-field 210 VhsDotCrawl 00a0c541
-field 210 VhsColorBleed 0040a4c1
-field 210 VhsColorBleedOffset 000017c2
-field 210 VhsTapeNoise 00702ec2
-field 210 VhsChromaStreaks 00801142
-field 210 VhsPreFilterChromaStreaks 0060dec1
-field 210 VhsDropouts 00808440
-field 210 VhsRfDropouts 00a09741
-field 210 VhsScanlines 000080be
-field 210 VhsSpeed 0000dac0
-field 210 VhsOverlayEnabled 00202dc2
-field 210 VhsOverlayColorR 00302042
-field 210 VhsOverlayColorG 0040d3c1
-field 210 VhsOverlayColorB 008085c1
-field 210 VhsOverlayOpacity 00002f41
-field 210 VhsOverlaySize 00e0c941
-field 210 VhsOverlayFont 008076c1
-field 210 VhsOverlayPositionX 0000a040
-field 210 VhsOverlayPositionY 00c0c841
-field 210 VhsOverlayTextLength 00e078c2
-field 210 VhsOverlayText0 00803242
-field 210 VhsOverlayText1 00804b42
-field 210 VhsOverlayText2 00c068c2
-field 210 VhsOverlayText3 00001942
-field 210 VhsOverlayText4 0000a941
-field 210 VhsOverlayText5 0000ae40
-field 210 VhsOverlayText6 00c0d541
-field 210 VhsOverlayText7 006031c2
-field 210 VhsDateBurnEnabled 00e04d42
-field 210 VhsDateBurnColorR 00706ec2
-field 210 VhsDateBurnColorG 0040b641
-field 210 VhsDateBurnColorB 00e09341
-field 210 VhsDateBurnSize 004092c1
-field 210 VhsDateBurnPositionX 0000f541
-field 210 VhsDateBurnPositionY 000000bf
-field 210 VhsDateBurnYear 006009c2
-field 210 VhsDateBurnMonth 0080eec1
-field 210 VhsDateBurnDay 00602742
-field 210 VhsDateBurnHour 0040b1c1
-field 210 VhsDateBurnMinute 002020c2
-field 210 VhsTransportMode 00c01ac2
-field 210 VhsTransportStrength 00c0ebc1
-field 210 CrtIntensity 0000b740
-field 210 CrtCurvature 00009b40
-field 210 CrtScanlines 00004c3f
-field 210 CrtVignette 00807041
-field 210 CrtAberration 00101442
-field 210 CrtSoftness 0080abc0
-field 210 CrtExposureCompensation 00808a40
-field 210 CrtEmulatedResolutionDiv 00606142
-field 210 FastBlurIntensity 0020ebc1
-field 210 FastBlurFocusDistance 00e0ba41
-field 210 FastBlurFocusRange 008031c2
-field 210 FastBlurMaxRadius 0020b441
-field 210 FastBlurNearBlur 04000000
-field 210 HeatDistortionStrength 00100fc2
-field 210 HeatDistortionSpeed 0080d3c1
-field 210 HeatDistortionScale 00b03342
-field 210 HeatDistortionMaskStrength 00001bc1
-field 210 HeatDistortionDistanceStart 000066c0
-field 210 HeatDistortionDistanceEnd 00409cc1
-field 210 HeatDistortionDirectionalFalloff 00c04fc1
-field 210 HeatDistortionUseAbsoluteY fdffffff
-field 210 HeatDistortionSoftness 0080bcc0
-field 210 HeightFogIntensity 0000e1c0
-field 210 HeightFogDensity 00300f42
-field 210 HeightFogMaxOpacity 00f027c2
-field 210 HeightFogMinDistance 00e0ce41
-field 210 HeightFogSmoothLength 00e0d141
-field 210 HeightFogBaseHeight 00609bc1
-field 210 HeightFogTransitionLength 00000e41
-field 210 HeightFogEmissiveR 0060acc1
-field 210 HeightFogEmissiveG 000034bf
-field 210 HeightFogEmissiveB 00c072c1
-field 210 HeightFogSunDirX 00e000c2
-field 210 HeightFogSunDirY 000081c1
-field 210 HeightFogSunDirZ 0020dd41
-field 210 HeightFogSunColorR 000090bf
-field 210 HeightFogSunColorG 005048c2
-field 210 HeightFogSunColorB 000054c1
-field 210 HeightFogSunIntensity 004021c2
-field 210 HeightFogPhase 0000d4c1
-field 210 HeightFogPhaseWeight0 00008b40
-field 210 HeightFogPhaseWeight1 00005241
-field 210 HeightFogSkyEnabled feffffff
-field 210 HeightFogSkyPower 00000f40
-field 210 HeightFogSkyFillStart 00500b42
-field 210 HeightFogSkyFillEnd 00c096c1
-field 210 HeightFogDistanceFogEnabled fdffffff
+field 210 VignetteIntensity 00005f40
+field 210 VignetteSmoothness 0080c9c1
+field 210 VignetteRounded feffffff
+field 210 VignetteColorR 0000c741
+field 210 VignetteColorG 00b00dc2
+field 210 VignetteColorB 00009241
+field 210 VignetteStackOrder ffffffff
+field 210 VhsIntensity 00e0bdc1
+field 210 VhsWobble 0080a340
+field 210 VhsTracking 00008c40
+field 210 VhsSignalGlitches 00805441
+field 210 VhsGlitchOffsets 00804bc1
+field 210 VhsInterference 0020a241
+field 210 VhsFrameFeedback 004009c1
+field 210 VhsFeedbackDecay 00004c3f
+field 210 VhsFeedbackMotionThreshold 00a0e141
+field 210 VhsFeedbackTrailLength 000044c0
+field 210 VhsCompositeSignalMode 00e06c42
+field 210 VhsDotCrawl 0080dfc0
+field 210 VhsColorBleed 0000f140
+field 210 VhsColorBleedOffset 00c027c1
+field 210 VhsTapeNoise 000074c1
+field 210 VhsChromaStreaks 000023c0
+field 210 VhsPreFilterChromaStreaks 00209641
+field 210 VhsDropouts 00001fc0
+field 210 VhsRfDropouts 00008abf
+field 210 VhsScanlines 00808b41
+field 210 VhsSpeed 0080b6c1
+field 210 VhsOverlayEnabled 0000c6c0
+field 210 VhsOverlayColorR 0000f9c1
+field 210 VhsOverlayColorG 00e04b42
+field 210 VhsOverlayColorB 00806ac1
+field 210 VhsOverlayOpacity 00901ac2
+field 210 VhsOverlaySize 000098c0
+field 210 VhsOverlayFont 004028c2
+field 210 VhsOverlayPositionX 0000d63f
+field 210 VhsOverlayPositionY 003029c2
+field 210 VhsOverlayTextLength 00802b41
+field 210 VhsOverlayText0 00202fc2
+field 210 VhsOverlayText1 00c0f1c1
+field 210 VhsOverlayText2 002048c2
+field 210 VhsOverlayText3 00409e41
+field 210 VhsOverlayText4 0000c441
+field 210 VhsOverlayText5 00a010c2
+field 210 VhsOverlayText6 0000ce41
+field 210 VhsOverlayText7 00007a40
+field 210 VhsDateBurnEnabled 006021c2
+field 210 VhsDateBurnColorR 00806d41
+field 210 VhsDateBurnColorG 00009dc1
+field 210 VhsDateBurnColorB 00202ec2
+field 210 VhsDateBurnSize 00104dc2
+field 210 VhsDateBurnPositionX 0060b7c1
+field 210 VhsDateBurnPositionY 0020d9c1
+field 210 VhsDateBurnYear 00a021c2
+field 210 VhsDateBurnMonth 00c0ae41
+field 210 VhsDateBurnDay 00201342
+field 210 VhsDateBurnHour 0000d43f
+field 210 VhsDateBurnMinute 00e06bc2
+field 210 VhsTransportMode 00008341
+field 210 VhsTransportStrength 0060b841
+field 210 CrtIntensity 00d00ac2
+field 210 CrtCurvature 00006c41
+field 210 CrtScanlines 0000c43f
+field 210 CrtVignette 00602142
+field 210 CrtAberration 00807641
+field 210 CrtSoftness 00c07d41
+field 210 CrtExposureCompensation 000048bf
+field 210 CrtEmulatedResolutionDiv 0040d8c1
+field 210 FastBlurIntensity 00a093c1
+field 210 FastBlurFocusDistance 0080e1c1
+field 210 FastBlurFocusRange 009041c2
+field 210 FastBlurMaxRadius 00004fc0
+field 210 FastBlurNearBlur fdffffff
+field 210 HeatDistortionStrength 00e081c1
+field 210 HeatDistortionSpeed 00000541
+field 210 HeatDistortionScale 00303c42
+field 210 HeatDistortionMaskStrength 00302e42
+field 210 HeatDistortionDistanceStart 008018c1
+field 210 HeatDistortionDistanceEnd 00005bc1
+field 210 HeatDistortionDirectionalFalloff 0080df41
+field 210 HeatDistortionUseAbsoluteY 02000000
+field 210 HeatDistortionSoftness 0020adc1
+field 210 HeightFogIntensity 00301542
+field 210 HeightFogDensity 0000a83f
+field 210 HeightFogMaxOpacity 00e03d42
+field 210 HeightFogMinDistance 001020c2
+field 210 HeightFogSmoothLength 00e0c5c1
+field 210 HeightFogBaseHeight 00a0ec41
+field 210 HeightFogTransitionLength 0000963f
+field 210 HeightFogEmissiveR 0040e641
+field 210 HeightFogEmissiveG 00a03c42
+field 210 HeightFogEmissiveB 00608e41
+field 210 HeightFogSunDirX 00809540
+field 210 HeightFogSunDirY 00a02b42
+field 210 HeightFogSunDirZ 00404b42
+field 210 HeightFogSunColorR 00a09741
+field 210 HeightFogSunColorG 00c094c1
+field 210 HeightFogSunColorB 0080fcc0
+field 210 HeightFogSunIntensity 000085c0
+field 210 HeightFogPhase 0080ec41
+field 210 HeightFogPhaseWeight0 00a0a5c1
+field 210 HeightFogPhaseWeight1 00002c3f
+field 210 HeightFogSkyEnabled 03000000
+field 210 HeightFogSkyPower 002080c1
+field 210 HeightFogSkyFillStart 007016c2
+field 210 HeightFogSkyFillEnd 00407141
+field 210 HeightFogDistanceFogEnabled 04000000
 field 210 HeightFogHeightFogEnabled fdffffff
-field 210 HeightFogMaxDistance 00608b41
-field 210 HeightFogLayerMode 01000000
-field 210 HeightFogHorizonHeightOffset 00002dc0
-field 210 HeightFogHorizonHeightBlendStart 00402c42
-field 210 HeightFogHorizonHeightBlendEnd 0000c041
-field 210 HeightFogAxisMode 02000000
-field 210 HeightFogAxisX 000011c1
-field 210 HeightFogAxisY 008091c0
-field 210 HeightFogAxisZ 000035c0
-field 210 HeightFogGradientMode feffffff
-field 210 HeightFogGradientStrength 000054bf
-field 210 HeightFogGradientLowR 00101d42
-field 210 HeightFogGradientLowG 00f022c2
-field 210 HeightFogGradientLowB 008057c2
-field 210 HeightFogGradientHighR 0060c841
-field 210 HeightFogGradientHighG 00c07141
-field 210 HeightFogGradientHighB 006083c1
-field 210 HeightFogTrackDirectionalLight fcffffff
-field 210 HeightFogSunIntensityScale 002013c2
+field 210 HeightFogMaxDistance 00d01dc2
+field 210 HeightFogLayerMode fdffffff
+field 210 HeightFogHorizonHeightOffset 008001c2
+field 210 HeightFogHorizonHeightBlendStart 00c01ec1
+field 210 HeightFogHorizonHeightBlendEnd 00e0a941
+field 210 HeightFogAxisMode 00000000
+field 210 HeightFogAxisX 0060bd41
+field 210 HeightFogAxisY 0080f1c0
+field 210 HeightFogAxisZ 00504cc2
+field 210 HeightFogGradientMode 00000000
+field 210 HeightFogGradientStrength 001041c2
+field 210 HeightFogGradientLowR 0000bfc1
+field 210 HeightFogGradientLowG 005040c2
+field 210 HeightFogGradientLowB 00a02b42
+field 210 HeightFogGradientHighR 00c0c3c1
+field 210 HeightFogGradientHighG 000062c0
+field 210 HeightFogGradientHighB 000035c0
+field 210 HeightFogTrackDirectionalLight 02000000
+field 210 HeightFogSunIntensityScale 00e0ba41
 field 210 HeightFogNoiseEnabled fdffffff
-field 210 HeightFogNoiseScale 00e0dc41
-field 210 HeightFogNoiseStrength 00c0d941
-field 210 HeightFogNoiseContrast 00002942
-field 210 HeightFogNoiseVelX 00404f41
-field 210 HeightFogNoiseVelY 0000f6bf
-field 210 HeightFogNoiseVelZ 00e018c2
-field 210 HeightFogNoiseMin 00804741
-field 210 HeightFogNoiseMax 00a026c2
-field 210 HeightFogNoiseFadeStart 00106642
-field 210 HeightFogNoiseFadeEnd 0000bf41
+field 210 HeightFogNoiseScale 00c00b41
+field 210 HeightFogNoiseStrength 00400d41
+field 210 HeightFogNoiseContrast 0000c5c0
+field 210 HeightFogNoiseVelX 00608541
+field 210 HeightFogNoiseVelY 00401442
+field 210 HeightFogNoiseVelZ 004016c1
+field 210 HeightFogNoiseMin 00c069c1
+field 210 HeightFogNoiseMax 00803fc1
+field 210 HeightFogNoiseFadeStart 0080c2c0
+field 210 HeightFogNoiseFadeEnd 00009ac1
 field 210 HeightFogUseTimeOfDay 03000000
-field 210 HeightFogSkyHorizonOffset 00c07c41
-field 210 HeightFogSkyBottomStrength 0080f4c1
-field 210 HeightFogColorMode 00000000
-field 210 ColorGradeShadowsR 00300b42
-field 210 ColorGradeShadowsG 00000f41
-field 210 ColorGradeShadowsB 0060aac1
-field 210 ColorGradeShadowsMaster 0000f2c0
-field 210 ColorGradeMidtonesR 00c00541
-field 210 ColorGradeMidtonesG 0000b241
-field 210 ColorGradeMidtonesB 00c03041
-field 210 ColorGradeMidtonesMaster 0000ae3f
-field 210 ColorGradeHighlightsR 00402d41
-field 210 ColorGradeHighlightsG 00701ac2
-field 210 ColorGradeHighlightsB 00c0dbc1
-field 210 ColorGradeHighlightsMaster 00e09bc1
-field 210 ColorGradeContrast 00604042
-field 210 ColorGradeSaturation 0080c3c1
-field 210 ColorGradeHueShift 008047c2
-field 210 ColorGradeTemperature 00003fc1
-field 210 ColorGradeTint 00c045c1
-field 210 ColorGradeInLog 00000000
-field 210 ColorGradeShadowsStart 00c03c41
-field 210 ColorGradeShadowsEnd 00304742
-field 210 ColorGradeHighlightsStart 0080c340
-field 210 ColorGradeHighlightsEnd 0000b0bf
-field 210 VolumetricFogIntensity 0000f841
-field 210 VolumetricFogIsGlobal ffffffff
-field 210 VolumetricFogVolumeShape fcffffff
-field 210 VolumetricFogVolumeValid 03000000
-field 210 VolumetricFogVolumeBlendDistance 00a08f41
-field 210 VolumetricFogVolumeCenterX 0000503e
-field 210 VolumetricFogVolumeCenterY 00e02ac2
-field 210 VolumetricFogVolumeCenterZ 000046c0
-field 210 VolumetricFogVolumeAxisXX 00409f41
-field 210 VolumetricFogVolumeAxisXY 0000d740
-field 210 VolumetricFogVolumeAxisXZ 00809840
-field 210 VolumetricFogVolumeAxisYX 0000ae3f
-field 210 VolumetricFogVolumeAxisYY 00103442
-field 210 VolumetricFogVolumeAxisYZ 00003241
-field 210 VolumetricFogVolumeAxisZX 00505b42
-field 210 VolumetricFogVolumeAxisZY 0000ecc1
-field 210 VolumetricFogVolumeAxisZZ 0080d041
-field 210 VolumetricFogVolumeHalfExtentX 0000fa41
-field 210 VolumetricFogVolumeHalfExtentY 006024c2
-field 210 VolumetricFogVolumeHalfExtentZ 00202ac2
-field 210 VolumetricFogMaxDistance 00d03ec2
-field 210 VolumetricFogXYCellSizePixels 04000000
-field 210 VolumetricFogZSliceCount 01000000
-field 210 VolumetricFogDepthDistribution 00006140
-field 210 VolumetricFogDensity 00c01542
-field 210 VolumetricFogBaseHeight 00008141
-field 210 VolumetricFogHeightFalloff 00806041
-field 210 VolumetricFogSkyFade 00504142
-field 210 VolumetricFogAlbedoR 00404f41
-field 210 VolumetricFogAlbedoG 0000f9c0
-field 210 VolumetricFogAlbedoB 00402141
-field 210 VolumetricFogEmissionR 0060c141
-field 210 VolumetricFogEmissionG 0080b8c0
-field 210 VolumetricFogEmissionB 00001840
-field 210 VolumetricFogAnisotropy 004064c1
-field 210 VolumetricFogTrackDirectionalLight fdffffff
-field 210 VolumetricFogSunIntensityScale 00a0eac1
-field 210 VolumetricFogSunTintR 00009540
-field 210 VolumetricFogSunTintG 007008c2
-field 210 VolumetricFogSunTintB 0000e3c1
-field 210 VolumetricFogAmbientTintR 00407fc1
-field 210 VolumetricFogAmbientTintG 0000c6c1
-field 210 VolumetricFogAmbientTintB 00501342
-field 210 VolumetricFogNoiseEnabled fcffffff
-field 210 VolumetricFogNoiseScale 004042c2
-field 210 VolumetricFogNoiseStrength 00401e41
-field 210 VolumetricFogNoiseVelocityX 0000d5c1
-field 210 VolumetricFogNoiseVelocityY 00005ac1
-field 210 VolumetricFogNoiseVelocityZ 0000f43f
-field 210 VolumetricFogNoiseContrast 0020fc41
-field 210 VolumetricFogNoiseChannelWeightR 0000a23f
-field 210 VolumetricFogNoiseChannelWeightG 0060cfc1
-field 210 VolumetricFogNoiseChannelWeightB 00a0e541
-field 210 VolumetricFogNoiseChannelWeightA 0000f1c0
-field 210 VolumetricFogDensityThreshold 00004042
-field 210 VolumetricFogDensityThresholdSoftness 0000dabf
-field 210 VolumetricFogTemporalEnabled fcffffff
-field 210 VolumetricFogTemporalBlend 00c04cc1
-field 210 VolumetricFogJitterStrength 0080de41
-field 210 VolumetricFogJitterMotion feffffff
-field 210 VolumetricFogCompositeDepthBias 00e0a9c1
-field 210 VolumetricFogShadowBias 0000c3c0
-field 210 FogGlowEnabled feffffff
-field 210 FogGlowQuality 04000000
-field 210 FogGlowIntensity 00400f42
-field 210 FogGlowRadius 00204742
-field 210 FogGlowOctaves feffffff
+field 210 HeightFogSkyHorizonOffset 00501d42
+field 210 HeightFogSkyBottomStrength 00407cc1
+field 210 HeightFogColorMode 03000000
+field 210 ColorGradeShadowsR 0000503f
+field 210 ColorGradeShadowsG 00800fc2
+field 210 ColorGradeShadowsB 00002dc1
+field 210 ColorGradeShadowsMaster 007028c2
+field 210 ColorGradeMidtonesR 00e0d041
+field 210 ColorGradeMidtonesG 00c007c1
+field 210 ColorGradeMidtonesB 006091c1
+field 210 ColorGradeMidtonesMaster 00409341
+field 210 ColorGradeHighlightsR 00a09ac1
+field 210 ColorGradeHighlightsG 0040d541
+field 210 ColorGradeHighlightsB 008092c0
+field 210 ColorGradeHighlightsMaster 00e0cd41
+field 210 ColorGradeContrast 0000bec0
+field 210 ColorGradeSaturation 00706fc2
+field 210 ColorGradeHueShift 00e0b9c1
+field 210 ColorGradeTemperature 00e0e541
+field 210 ColorGradeTint 0060bcc1
+field 210 ColorGradeInLog 04000000
+field 210 ColorGradeShadowsStart 000041c1
+field 210 ColorGradeShadowsEnd 0080da41
+field 210 ColorGradeHighlightsStart 00a08741
+field 210 ColorGradeHighlightsEnd 004046c1
+field 210 VolumetricFogIntensity 0080ef40
+field 210 VolumetricFogIsGlobal fdffffff
+field 210 VolumetricFogMaxDistance 00c0f2c1
+field 210 VolumetricFogXYCellSizePixels 00000000
+field 210 VolumetricFogZSliceCount 04000000
+field 210 VolumetricFogDepthDistribution 000019c1
+field 210 VolumetricFogDensity 0000ec3f
+field 210 VolumetricFogBaseHeight 00b045c2
+field 210 VolumetricFogHeightFalloff 00008ec0
+field 210 VolumetricFogSkyFade 006038c2
+field 210 VolumetricFogAlbedoR 0000f63f
+field 210 VolumetricFogAlbedoG 00002740
+field 210 VolumetricFogAlbedoB 00c01e42
+field 210 VolumetricFogEmissionR 00a035c2
+field 210 VolumetricFogEmissionG 00000e41
+field 210 VolumetricFogEmissionB 00a0ce41
+field 210 VolumetricFogAnisotropy 00400dc1
+field 210 VolumetricFogTrackDirectionalLight 00000000
+field 210 VolumetricFogSunIntensityScale 00009c41
+field 210 VolumetricFogSunTintR 000006c1
+field 210 VolumetricFogSunTintG 00800ac1
+field 210 VolumetricFogSunTintB 003026c2
+field 210 VolumetricFogAmbientTintR 00000bc2
+field 210 VolumetricFogAmbientTintG 00c00441
+field 210 VolumetricFogAmbientTintB 00d007c2
+field 210 VolumetricFogNoiseEnabled 01000000
+field 210 VolumetricFogNoiseScale 0080da41
+field 210 VolumetricFogNoiseStrength 000017c1
+field 210 VolumetricFogNoiseVelocityX 0020d5c1
+field 210 VolumetricFogNoiseVelocityY 0000c5c0
+field 210 VolumetricFogNoiseVelocityZ 00605f42
+field 210 VolumetricFogNoiseContrast 00000240
+field 210 VolumetricFogNoiseChannelWeightR 00f01642
+field 210 VolumetricFogNoiseChannelWeightG 00a02cc2
+field 210 VolumetricFogNoiseChannelWeightB 00005bc0
+field 210 VolumetricFogNoiseChannelWeightA 00901f42
+field 210 VolumetricFogDensityThreshold 0040f7c1
+field 210 VolumetricFogDensityThresholdSoftness 00208941
+field 210 VolumetricFogTemporalEnabled fdffffff
+field 210 VolumetricFogTemporalBlend 00003e40
+field 210 VolumetricFogJitterStrength 0020f841
+field 210 VolumetricFogJitterMotion 03000000
+field 210 VolumetricFogCompositeDepthBias 0000da3f
+field 210 VolumetricFogShadowBias 00f05dc2
+field 210 FogGlowEnabled fdffffff
+field 210 FogGlowQuality fcffffff
+field 210 FogGlowIntensity 00407741
+field 210 FogGlowRadius 00300342
+field 210 FogGlowOctaves 02000000
 field 210 FogGlowSampleScale 0000803f
-field 210 FogGlowScatter 00407bc1
-field 210 FogGlowThreshold 00001a41
-field 210 FogGlowKnee 00000cc1
-field 210 FogGlowFadeStart 00c067c1
-field 210 FogGlowFadeEnd 00c02141
-field 210 FogGlowTintR 00608141
-field 210 FogGlowTintG 00b03f42
-field 210 FogGlowTintB 009016c2
-field 210 FogGlowAntiFlicker 03000000
-field 210 AtmosphericCloudSkyFill 0000a240
-field 210 AtmosphericCloudVaporMass 00100442
-field 210 AtmosphericCloudColorR 000002c2
-field 210 AtmosphericCloudColorG 00005ec1
-field 210 AtmosphericCloudColorB 0060f641
-field 210 AtmosphericCloudOpacity 008062c2
-field 210 AtmosphericCloudFloorHeight 000099c0
-field 210 AtmosphericCloudLayerDepth 00d016c2
-field 210 AtmosphericCloudBodyFrequency 00005a41
-field 210 AtmosphericCloudEdgeFrequency 0000683f
-field 210 AtmosphericCloudEdgeBreakup 00402ac1
-field 210 AtmosphericCloudDriftAngle 0040c3c1
-field 210 AtmosphericCloudDriftRate 0060fd41
-field 210 AtmosphericCloudSunFade 00e0d141
-field 210 AtmosphericCloudSkyBounce 00009741
-field 210 AtmosphericCloudRimBoost 005000c2
-field 210 AtmosphericCloudOcclusion 000048c1
-field 210 AtmosphericCloudHistoryWeight 00a0b5c1
-field 210 AtmosphericCloudPixelScale 00a0df41
-field 210 CloudsRadius 0040b341
-field 210 CloudsAltitude 00402141
-field 210 CloudsThickness 0080bb40
+field 210 FogGlowScatter 00c06641
+field 210 FogGlowThreshold 00c08241
+field 210 FogGlowKnee 0000603f
+field 210 FogGlowFadeStart 00808dc0
+field 210 FogGlowFadeEnd 00005f41
+field 210 FogGlowTintR 0000e2bf
+field 210 FogGlowTintG 00200842
+field 210 FogGlowTintB 00001740
+field 210 FogGlowAntiFlicker 02000000
+field 210 AtmosphericCloudSkyFill 00e09541
+field 210 AtmosphericCloudVaporMass 0040d6c1
+field 210 AtmosphericCloudColorR 00005440
+field 210 AtmosphericCloudColorG 00b07442
+field 210 AtmosphericCloudColorB 00e08ec1
+field 210 AtmosphericCloudOpacity 00407541
+field 210 AtmosphericCloudFloorHeight 008009c2
+field 210 AtmosphericCloudLayerDepth 00a01c42
+field 210 AtmosphericCloudBodyFrequency 000006c1
+field 210 AtmosphericCloudEdgeFrequency 00c000c1
+field 210 AtmosphericCloudEdgeBreakup 00103742
+field 210 AtmosphericCloudDriftAngle 00c03ac2
+field 210 AtmosphericCloudDriftRate 00c0af41
+field 210 AtmosphericCloudSunFade 0000a6c1
+field 210 AtmosphericCloudSkyBounce 00e023c2
+field 210 AtmosphericCloudRimBoost 00808141
+field 210 AtmosphericCloudOcclusion 0000f7c0
+field 210 AtmosphericCloudHistoryWeight 00a0f041
+field 210 AtmosphericCloudPixelScale 00501f42
+field 210 CloudsRadius 00a0c641
+field 210 CloudsAltitude 00e0a3c1
+field 210 CloudsThickness 00009040
 field 210 CloudsNumStepsLight 04000000
-field 210 CloudsStepSize 00800e42
-field 210 CloudsRayOffsetStrength 00a02bc2
-field 210 CloudsScale 00005e40
-field 210 CloudsDensityMultiplier 0000f9c0
-field 210 CloudsDensityOffset 00304042
-field 210 CloudsShapeOffsetX 003031c2
-field 210 CloudsShapeOffsetY 0000f8be
-field 210 CloudsShapeOffsetZ 00c08dc1
-field 210 CloudsShapeWeightR 0000a341
-field 210 CloudsShapeWeightG 00503242
-field 210 CloudsShapeWeightB 00c0e0c1
-field 210 CloudsShapeWeightA 008007c1
-field 210 CloudsDetailScale 0000d4c0
-field 210 CloudsDetailWeight 000084c0
-field 210 CloudsDetailWeightR 0040a6c1
-field 210 CloudsDetailWeightG 0080a8c0
-field 210 CloudsDetailWeightB 0040b341
-field 210 CloudsDetailOffsetX 0080a340
-field 210 CloudsDetailOffsetY 00c007c1
-field 210 CloudsDetailOffsetZ 00002040
-field 210 CloudsAbsorptionThroughCloud 00c00d41
-field 210 CloudsAbsorptionTowardSun 00004ac1
-field 210 CloudsDarknessThreshold 00e0b641
-field 210 CloudsPhaseForward 0000a0bf
-field 210 CloudsPhaseBack 00c09841
-field 210 CloudsPhaseBase 00d015c2
-field 210 CloudsPhaseFactor 0000c83e
-field 210 CloudsTimeScale 0000883f
-field 210 CloudsBaseSpeed 004008c1
-field 210 CloudsDetailSpeed 000054bf
-field 210 CloudsHistoryWeight 00a0d141
-field 210 AOIntensity 00400841
-field 210 AORadius 0080d4c1
-field 210 AOThickness 00808841
-field 210 SSSRIntensity 00e0d541
-field 210 SSSRMaxDistance 00a0cec1
-field 210 SSSRThickness 00004fc1
-field 210 SSSREdgeFade 00e0c441
-field 210 SSSRMaxSteps ffffffff
-field 210 SSSRSampleQuality 01000000
-field 210 SSSRMultiBounce ffffffff
+field 210 CloudsStepSize 004065c1
+field 210 CloudsRayOffsetStrength 0040b5c1
+field 210 CloudsScale 00209741
+field 210 CloudsDensityMultiplier 00e0e3c1
+field 210 CloudsDensityOffset 00505d42
+field 210 CloudsShapeOffsetX 00d07642
+field 210 CloudsShapeOffsetY 0060bd41
+field 210 CloudsShapeOffsetZ 0060b6c1
+field 210 CloudsShapeWeightR 0060a241
+field 210 CloudsShapeWeightG 00008dc1
+field 210 CloudsShapeWeightB 00a04742
+field 210 CloudsShapeWeightA 0000f63f
+field 210 CloudsDetailScale 008077c1
+field 210 CloudsDetailWeight 00b07242
+field 210 CloudsDetailWeightR 0000f740
+field 210 CloudsDetailWeightG 00e031c2
+field 210 CloudsDetailWeightB 000014c0
+field 210 CloudsDetailOffsetX 00807fc1
+field 210 CloudsDetailOffsetY 004056c1
+field 210 CloudsDetailOffsetZ 003053c2
+field 210 CloudsAbsorptionThroughCloud 00e0a841
+field 210 CloudsAbsorptionTowardSun 00209941
+field 210 CloudsDarknessThreshold 0000c441
+field 210 CloudsPhaseForward 00804042
+field 210 CloudsPhaseBack 000004c0
+field 210 CloudsPhaseBase 0020a6c1
+field 210 CloudsPhaseFactor 0060c941
+field 210 CloudsTimeScale 00807241
+field 210 CloudsBaseSpeed 00a0ef41
+field 210 CloudsDetailSpeed 0020fc41
+field 210 CloudsHistoryWeight 00b009c2
+field 210 AOIntensity 00208dc1
+field 210 AORadius 0080dc40
+field 210 AOThickness 00003940
+field 210 SSSRIntensity 0020bd41
+field 210 SSSRMaxDistance 0080bc41
+field 210 SSSRThickness 0020b9c1
+field 210 SSSREdgeFade 00802e41
+field 210 SSSRMaxSteps 03000000
+field 210 SSSRSampleQuality 02000000
+field 210 SSSRMultiBounce 04000000
 field 210 AutoExposureActive 00
-field 210 AutoExposureMinEv 001051c2
-field 210 AutoExposureMaxEv 00001142
-field 210 AutoExposureSpeedUp 00c051c1
-field 210 AutoExposureSpeedDown 00808040
-field 210 AutoExposureBiasEv 00808741
-field 210 ExposureCompensationEv 00901942
-field 210 ExposureClampMinEv 009006c2
-field 210 ExposureClampMaxEv 0080ddc0
+field 210 AutoExposureMinEv 006008c2
+field 210 AutoExposureMaxEv 00402641
+field 210 AutoExposureSpeedUp 00004e40
+field 210 AutoExposureSpeedDown 00a0a941
+field 210 AutoExposureBiasEv 00002940
+field 210 ExposureCompensationEv 0020d2c1
+field 210 ExposureClampMinEv 000073c0
+field 210 ExposureClampMaxEv 00e00dc2
 field 210 BloomOctaveBlend 0000803f
 field 210 ViewOutput 00000000
 field 210 AutoExposureMeter fcffffff
 field 210 AutoExposureCompensation 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-field 210 ExposureClampMinWeight 0060e4c1
-field 210 ExposureClampMaxWeight 00008a40
+field 210 ExposureClampMinWeight 0000a840
+field 210 ExposureClampMaxWeight 00102d42

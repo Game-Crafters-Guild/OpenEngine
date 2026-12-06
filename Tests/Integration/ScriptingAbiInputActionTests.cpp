@@ -13,6 +13,8 @@ namespace
 {
 using GameEngine::Input::ActionKind;
 using GameEngine::Input::ActionState;
+using GameEngine::Input::GamepadAxis;
+using GameEngine::Input::GamepadButton;
 using GameEngine::Input::Key;
 using GameEngine::Input::ModifierFlags;
 using GameEngine::Input::PointerLockState;
@@ -172,6 +174,61 @@ TEST(ScriptingAbi_Input, PointerLockFollowsTheScriptsRequestAndTheHostsGrant)
     ASSERT_EQ(input.UnlockPointer(), GE_Result_Ok);
     ASSERT_EQ(input.GetPointerLockState(&state), GE_Result_Ok);
     EXPECT_EQ(state, PointerLockState::Unlocked);
+}
+
+// A script reads connection, axes, and buttons per pad slot through the generated Input table:
+// slot 1 reports its stick and button while slot 0 stays at rest, and out-of-range slots return
+// disconnected and zero.
+TEST(ScriptingAbi_Input, GamepadPollQueriesReadEachSlotThroughTheGeneratedTable)
+{
+    GameEngine::Input::InputSystem sink{GameEngine::Input::SinkRole::Gameplay};
+    ScopedRuntimeInput scoped(sink);
+    const GE_Input_Table_v1& input = InputTable();
+
+    for (const int32_t slot : {-1, 0, 1, GameEngine::Input::kMaxGamepads})
+    {
+        uint8_t connected = 42;
+        float axis = -7.0f;
+        uint8_t buttonDown = 42;
+        ASSERT_EQ(input.IsGamepadConnected(slot, &connected), GE_Result_Ok);
+        ASSERT_EQ(input.GetGamepadAxis(slot, GamepadAxis::LeftX, &axis), GE_Result_Ok);
+        ASSERT_EQ(input.IsGamepadButtonDown(slot, GamepadButton::A, &buttonDown), GE_Result_Ok);
+        EXPECT_EQ(connected, 0);
+        EXPECT_FLOAT_EQ(axis, 0.0f);
+        EXPECT_EQ(buttonDown, 0);
+    }
+
+    const float restAxes[GameEngine::Input::kGamepadAxisCount] = {};
+    float activeAxes[GameEngine::Input::kGamepadAxisCount] = {};
+    activeAxes[static_cast<int>(GamepadAxis::LeftX)] = 0.75f;
+    activeAxes[static_cast<int>(GamepadAxis::RightTrigger)] = 0.5f;
+
+    sink.OnGamepadState(0, restAxes, GameEngine::Input::kGamepadAxisCount, /*connected=*/true);
+    sink.OnGamepadState(1, activeAxes, GameEngine::Input::kGamepadAxisCount, /*connected=*/true);
+    // Polling slot 1 button A above claimed it for gameplay, so the press is accepted.
+    ASSERT_TRUE(sink.OnGamepadButton(1, static_cast<int>(GamepadButton::A), /*down=*/true));
+
+    uint8_t connected = 0;
+    float axis = 0.0f;
+    uint8_t buttonDown = 0;
+    ASSERT_EQ(input.IsGamepadConnected(0, &connected), GE_Result_Ok);
+    EXPECT_EQ(connected, 1);
+    ASSERT_EQ(input.IsGamepadConnected(1, &connected), GE_Result_Ok);
+    EXPECT_EQ(connected, 1);
+    ASSERT_EQ(input.GetGamepadAxis(0, GamepadAxis::LeftX, &axis), GE_Result_Ok);
+    EXPECT_FLOAT_EQ(axis, 0.0f);
+    ASSERT_EQ(input.GetGamepadAxis(1, GamepadAxis::LeftX, &axis), GE_Result_Ok);
+    EXPECT_FLOAT_EQ(axis, 0.75f);
+    ASSERT_EQ(input.GetGamepadAxis(1, GamepadAxis::RightTrigger, &axis), GE_Result_Ok);
+    EXPECT_FLOAT_EQ(axis, 0.5f);
+    ASSERT_EQ(input.IsGamepadButtonDown(0, GamepadButton::A, &buttonDown), GE_Result_Ok);
+    EXPECT_EQ(buttonDown, 0);
+    ASSERT_EQ(input.IsGamepadButtonDown(1, GamepadButton::A, &buttonDown), GE_Result_Ok);
+    EXPECT_EQ(buttonDown, 1);
+
+    EXPECT_EQ(input.IsGamepadConnected(0, nullptr), GE_Result_InvalidArg);
+    EXPECT_EQ(input.GetGamepadAxis(0, GamepadAxis::LeftX, nullptr), GE_Result_InvalidArg);
+    EXPECT_EQ(input.IsGamepadButtonDown(0, GamepadButton::A, nullptr), GE_Result_InvalidArg);
 }
 
 // A binding built from another Input description is refused, never served.

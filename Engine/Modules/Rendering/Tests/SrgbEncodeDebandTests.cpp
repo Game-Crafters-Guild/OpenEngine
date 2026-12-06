@@ -20,6 +20,8 @@
 // switch), so this binary pins the environment before first use and the
 // GE_DEBAND=0 path is runtime-verified in the editor instead.
 
+#include "Source/Passes/KeptPassObjects.h"
+
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/PassPhase.h"
@@ -28,12 +30,14 @@
 #include "Rendering/Core/RenderGraph/RGTransientPool.h"
 #include "Rendering/Core/RenderGraph/RGUploadRing.h"
 #include "Rendering/Passes/SRGBEncodePass.h"
+#include "Memory/AllocationCountScope.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -41,6 +45,7 @@
 
 using namespace GameEngine::Rendering;
 namespace RG = GameEngine::Rendering::RenderGraph;
+namespace Memory = GameEngine::Memory;
 
 namespace
 {
@@ -73,6 +78,49 @@ struct FramePools
 };
 
 } // namespace
+
+// The encode pipeline is made once per device: a later declaration asks for no
+// memory and gets the same pipeline. After the device cleanup it is made again.
+TEST(SrgbEncodeDeband, PipelineIsMadeOncePerDevice)
+{
+    SetEnv("GE_HEADLESS_TEST", "1");
+#ifdef RENDERING_SHADER_OUTPUT_DIR
+    Utils::SetShaderPathResolver(
+        +[](const std::filesystem::path& rel) -> std::filesystem::path
+        { return std::filesystem::path(RENDERING_SHADER_OUTPUT_DIR).parent_path() / rel; });
+#endif
+
+    DeviceDesc dd{};
+    dd.preferredAPI = GraphicsAPI::Vulkan;
+    dd.enableDynamicRendering = true;
+    auto device = DeviceFactory::CreateDevice(dd);
+    if (!device || !device->Initialize(dd))
+        GTEST_SKIP() << "Vulkan device unavailable on this machine";
+
+    const GraphicsPipelineId first = Passes::GetOrCreateSRGBEncodePipeline(*device);
+    ASSERT_TRUE(first.IsValid()) << "encode_srgb.shaderpkg not staged next to the test";
+
+    GraphicsPipelineId second{};
+    uint64_t secondRequests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        second = Passes::GetOrCreateSRGBEncodePipeline(*device);
+        secondRequests = scope.Count();
+    }
+    std::printf("[srgb-pipeline] second call: %llu requests\n", static_cast<unsigned long long>(secondRequests));
+    EXPECT_EQ(secondRequests, 0u) << "the second declaration made the pipeline again";
+    EXPECT_EQ(second, first);
+
+    Passes::CleanupSRGBEncodePassForDevice(device.get());
+    uint64_t afterCleanupRequests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        const GraphicsPipelineId remade = Passes::GetOrCreateSRGBEncodePipeline(*device);
+        afterCleanupRequests = scope.Count();
+        EXPECT_TRUE(remade.IsValid());
+    }
+    EXPECT_GT(afterCleanupRequests, 0u) << "the cleanup kept the pipeline of the dropped device objects";
+}
 
 TEST(SrgbEncodeDeband, StaircaseCollapsesEdgesAndFlatsSurvive)
 {

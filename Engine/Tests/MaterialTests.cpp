@@ -903,6 +903,21 @@ TEST(MaterialTest, UserTextureSlot_SlotMapArrivalKeepsAnAssignedTexture)
     EXPECT_EQ(mat.GetBindlessTextureIndex("accentMask"_sid), 555u);
 }
 
+// Re-registration installs the slot map every time: the same names on the same
+// ordinals are no edit in any declaration order, and a moved ordinal is content.
+TEST(MaterialTest, UserTextureSlotMap_ReplayIsNoEditAndAMovedOrdinalIsContent)
+{
+    Material mat = MakeTestPBRMaterial();
+    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 1}, {"flowMask", 2}});
+    const uint32_t revisionBefore = mat.GetContentRevision();
+
+    mat.SetTextureSlotMap({{"flowMask", 2}, {"albedoMap", 0}, {"accentMask", 1}});
+    EXPECT_EQ(mat.GetContentRevision(), revisionBefore) << "the same map in another order must not be an edit";
+
+    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 3}, {"flowMask", 2}});
+    EXPECT_GT(mat.GetContentRevision(), revisionBefore) << "a moved ordinal must be an edit";
+}
+
 // InitBindlessDefaults is a FULL re-bake: a device rebuild kills every
 // previously-baked index and TextureService replays the real bindings right
 // after, so it re-seeds bound slots too. What matters is WHERE a user ordinal

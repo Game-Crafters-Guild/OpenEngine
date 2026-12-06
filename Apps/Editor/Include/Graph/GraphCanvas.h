@@ -5,6 +5,9 @@
 #include "Graph/GraphModel.h"
 #include "Graph/GraphNode/GraphNodeMetrics.h"
 #include "Mathematics/Vector2.h"
+#include "Types/FlatMap.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include <chrono>
@@ -175,8 +178,6 @@ public:
 
     std::string GetSelectedNodeId() const;
     void SetSelectedNodeId(const std::string& id);
-    const std::unordered_set<std::string>& GetSelectedNodeIds() const { return m_SelectedNodeIds; }
-    void SetSelectedNodeIds(const std::unordered_set<std::string>& ids);
     bool IsNodeSelected(const std::string& nodeId) const { return m_SelectedNodeIds.count(nodeId) != 0; }
 
     using OnSelectionChangedFn = std::function<void(const std::string& nodeId)>;
@@ -303,13 +304,10 @@ private:
     /** Bind (or acquire and bind) the pooled widget for one live model node;
         returns true when its rect changed. */
     bool BindLiveNode(const Graph::Node& node);
-    /** Rebind the pooled widgets for the given live node ids (connected-port
-        visuals change when a neighbour's links die). */
     /** Queue a model mutation to run outside input dispatch (FIFO). Private:
         the canvas defers its own mutations; the host only drives the flush. */
     void DeferModelMutation(std::function<void()> action);
     void HideAndDeferDeleteLink(const std::string& linkId, const char* undoName);
-    void RebindNodes(const std::unordered_set<std::string>& nodeIds);
     /** Recycle the pooled widgets of the selected nodes without touching the
         model — the visual half of a hide-first delete. */
     void HideSelectedNodeWidgets();
@@ -333,11 +331,10 @@ private:
                              std::string& outLinkId, bool& outNearSource) const;
     static const Graph::Port* FindPort(const Graph::Node& node, const std::string& portId);
     std::string BuildLinkTooltip(const Graph::Edge& link) const;
-    /** True when dragging a link and (node, port) is a valid input target for the current source port. */
-    /** Light every port the pending connection could legally land on, and mark
-        the canvas 'connecting' so the stylesheet can dim the rest. */
     /** Double-click on a free input port: connect the nearest legal output to it. */
     void AutoConnectInputPort(const std::string& nodeId, const std::string& portId, float gx, float gy);
+    /** Light every port the pending connection could legally land on, and mark
+        the canvas 'connecting' so the stylesheet can dim the rest. */
     void UpdateCompatiblePortHighlights();
     /** Run UpdateCompatiblePortHighlights when the drag state actually moved. */
     void RefreshCompatiblePortHighlights();
@@ -363,8 +360,6 @@ private:
     };
     /** The drag in progress. Empty when nothing is being dragged. */
     std::optional<ConnectionDrag> PendingConnection() const;
-    bool WouldNodeOverlapAny(const Graph::Node& node, float x, float y,
-                             const std::unordered_set<std::string>& ignoreNodeIds) const;
     /** Group connection links that visually overlap (parallel runs or a shared target
         port column) and assign each a track index so straight-line elbow risers fan
         apart instead of collapsing onto a single line. Inputs are per-link screen-space
@@ -373,17 +368,17 @@ private:
                                  std::vector<float> segSx1, std::vector<float> segSy1,
                                  float canvasX, float canvasY,
                                  std::vector<int>& outTrack, std::vector<int>& outNTracks) const;
-    /** Build the orthogonal polyline for a straight-mode connection. The riser is
-        routed through the open gap between the two nodes for forward links, or
-        around (above/below) both node bodies for backward/overlapping links, so the
-        wire never crosses the nodes it connects. Points are emitted in screen space
-        (pre-content-scale), source port first. */
     /** Every link's route, nudged apart where they share a run, in screen
      *  coordinates and indexed by link. Skipped links get an empty route.
      *  Drawing and hit-testing both ask for this in the same frame, so the
      *  result is cached against the graph and the view that shaped it. */
     void BuildStraightRoutes(float canvasX, float canvasY,
                              std::vector<GraphRouting::Route>& outRoutes) const;
+    /** Build the orthogonal polyline for a straight-mode connection. The riser is
+        routed through the open gap between the two nodes for forward links, or
+        around (above/below) both node bodies for backward/overlapping links, so the
+        wire never crosses the nodes it connects. Points are in graph units, source
+        port first; BuildStraightRoutes moves them to screen space. */
     void ComputeStraightRoute(const Graph::Node& srcNode, const Graph::Node& tgtNode,
                               float sx0, float sy0, float sx1, float sy1,
                               float canvasX, float canvasY,
@@ -464,7 +459,7 @@ private:
         float Phase = 0.f;
         float Strength = 0.f;
     };
-    std::unordered_map<std::string, RuntimeTransitionPulse> m_RuntimeTransitionPulses;
+    FlatMap<std::string, RuntimeTransitionPulse> m_RuntimeTransitionPulses;
 
     OnSelectionChangedFn m_OnSelectionChanged;
     OnLinkSelectedFn m_OnLinkSelected;
@@ -514,8 +509,8 @@ private:
        Paint, hit tests and link validity all skip them, so the node is gone the
        moment it is deleted even though the model still lists it until the flush
        runs outside dispatch. Cleared when that mutation lands. */
-    std::unordered_set<std::string> m_PendingHiddenNodeIds;
-    std::unordered_set<std::string> m_PendingHiddenLinkIds;
+    FastHashSet<std::string, StringHash, std::equal_to<>> m_PendingHiddenNodeIds;
+    FastHashSet<std::string, StringHash, std::equal_to<>> m_PendingHiddenLinkIds;
     /* FIFO: a second mutation deferred inside the flush window must not
        overwrite the first, or its pending-hidden ids leak forever. */
     std::vector<std::function<void()>> m_DeferredModelMutations;

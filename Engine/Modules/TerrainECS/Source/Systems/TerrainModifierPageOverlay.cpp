@@ -60,8 +60,8 @@ std::optional<TileLattice> MakeTileLattice(const TiledTerrainData& tiled)
     lattice.SamplesZ = tiled.Config.TilesPerAxisZ * (tileH - 1u) + 1u;
     lattice.SpacingX = tiled.Config.TileWorldSize / static_cast<float32>(tileW - 1u);
     lattice.SpacingZ = tiled.Config.TileWorldSize / static_cast<float32>(tileH - 1u);
-    lattice.OriginX = tiled.WorldOriginX;
-    lattice.OriginZ = tiled.WorldOriginZ;
+    lattice.OriginX = tiled.BakeFrame().CornerX();
+    lattice.OriginZ = tiled.BakeFrame().CornerZ();
     return lattice;
 }
 
@@ -223,12 +223,14 @@ void TerrainModifierSystem::BakeHeightPageOverlay(TiledTerrainData& tiled, float
                                          static_cast<int32>(write.MaxX), static_cast<int32>(write.MaxZ)});
         deltas[region].assign(static_cast<std::size_t>(write.Width()) * write.Height(), 0.0f);
     }
-    const LatticeBlockSource source = readBakedTiles ? LatticeBlockSource::BakedTiles : LatticeBlockSource::Compose;
+    const TiledTerrainPlacement placement = tiled.GetPlacement();
+    const TiledTerrainData* bakedTiles = readBakedTiles ? &tiled : nullptr;
     std::atomic<uint64> composedSamples{0};
-    RunBakeRowBands(regions, [&composedSamples, &tiled, &modifiers, &writes, &deltas, heightScale, terrainOriginY,
-                              source](std::size_t region, int32 x0, int32 x1, int32 z0, int32 z1) {
-        composedSamples.fetch_add(ComposeLatticeDeltaBand(tiled, heightScale, terrainOriginY, modifiers,
-                                                          writes[region], x0, x1, z0, z1, source, deltas[region]),
+    RunBakeRowBands(regions, kBakeBandRows, ShortLastBand::Kept,
+                    [&composedSamples, &placement, bakedTiles, &modifiers, &writes, &deltas, heightScale,
+                     terrainOriginY](std::size_t region, int32 x0, int32 x1, int32 z0, int32 z1) {
+        composedSamples.fetch_add(ComposeLatticeDeltaBand(placement, bakedTiles, heightScale, terrainOriginY, modifiers,
+                                                          writes[region], x0, x1, z0, z1, deltas[region]),
                                   std::memory_order_relaxed);
     });
     tiled.HeightBakeReport.PageOverlayComposedSamples = composedSamples.load(std::memory_order_relaxed);
@@ -260,23 +262,24 @@ void TerrainModifierSystem::BakeHeightPageOverlay(TiledTerrainData& tiled, float
     tiled.PageOverlayCurrent = true;
 }
 
-uint64 TerrainModifierSystem::ComposeLatticeDeltaBand(const TiledTerrainData& tiled, float32 heightScale,
+uint64 TerrainModifierSystem::ComposeLatticeDeltaBand(const TiledTerrainPlacement& placement,
+                                                      const TiledTerrainData* bakedTiles, float32 heightScale,
                                                       float32 terrainOriginY,
                                                       const std::vector<ResolvedModifier>& modifiers,
                                                       const PageSampleRect& write, int32 x0, int32 x1, int32 z0,
-                                                      int32 z1, LatticeBlockSource source, std::span<float32> deltas)
+                                                      int32 z1, std::span<float32> deltas)
 {
     static const std::vector<ResolvedModifier> kNoModifiers;
     const uint32 countX = static_cast<uint32>(x1 - x0 + 1);
     const uint32 countZ = static_cast<uint32>(z1 - z0 + 1);
-    std::vector<float32> baked;
-    std::vector<float32> base;
+    std::vector<float32> baked(static_cast<std::size_t>(countX) * countZ);
+    std::vector<float32> base(baked.size());
     uint64 bakedComposed = 0;
     uint64 baseComposed = 0;
-    if (!BuildLatticeBlock(tiled, heightScale, terrainOriginY, modifiers, x0, z0, countX, countZ, source, baked,
-                           bakedComposed) ||
-        !BuildLatticeBlock(tiled, heightScale, terrainOriginY, kNoModifiers, x0, z0, countX, countZ,
-                           LatticeBlockSource::Compose, base, baseComposed))
+    if (!BuildLatticeBlock(placement, bakedTiles, heightScale, terrainOriginY, modifiers, x0, z0, countX, countZ,
+                           TileCoord{}, nullptr, baked, bakedComposed) ||
+        !BuildLatticeBlock(placement, /*bakedTiles*/ nullptr, heightScale, terrainOriginY, kNoModifiers, x0, z0,
+                           countX, countZ, TileCoord{}, nullptr, base, baseComposed))
         return 0;
     for (uint32 z = 0; z < countZ; ++z)
     {
@@ -308,7 +311,6 @@ void TerrainModifierSystem::PublishSurfaceChanged(TiledTerrainData& tiled, bool 
     }
     if (!changed)
         return;
-    tiled.SurfaceRefresh = SurfaceRefreshReason::Edit;
     AddSurfaceChange(tiled, *changed, kEverySurfacePlane);
 }
 

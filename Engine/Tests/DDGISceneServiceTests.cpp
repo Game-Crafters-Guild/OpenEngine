@@ -447,6 +447,28 @@ TEST(DDGIParticipation, AShadowsOnlyInstanceIsNotTraced)
     EXPECT_FALSE(DDGITracesInstance(proxy));
 }
 
+// A derived mesh row draws its source's geometry, so its instances share the source's plan slot; any other row keeps
+// its own.
+TEST(DDGIParticipation, ADerivedMeshRowTracesItsSourcesPlanSlot)
+{
+    FlatMap<uint32_t, uint32_t> sourceByDerivedIndex;
+    sourceByDerivedIndex.InsertOrAssign(7u, 3u);
+    EXPECT_EQ(DDGIPlanMeshIndex(sourceByDerivedIndex, 7u), 3u);
+    EXPECT_EQ(DDGIPlanMeshIndex(sourceByDerivedIndex, 5u), 5u);
+}
+
+// The far quad of a far form turns to face each view's eye in its vertex stage; traced with its row's transform it is
+// a flat quad at the root, so the GI scene leaves it out. The tree's parts stay traced.
+TEST(DDGIParticipation, AFarQuadIsNotTraced)
+{
+    Rendering::GPUInstance part{};
+    part.flags = 1u;
+    Rendering::GPUInstance farQuad{};
+    farQuad.flags = 2u | Rendering::kInstanceFlagFarQuad;
+    EXPECT_TRUE(DDGITracesInstance(part));
+    EXPECT_FALSE(DDGITracesInstance(farQuad));
+}
+
 TEST(ThreadedBvhPoolTest, MismatchedMaterialSlotCountPoolsNothing)
 {
     const std::vector<TestMesh> meshes{MakeGridMesh(4u, 1u, Vector3(0.0f, 0.0f, 0.0f))};

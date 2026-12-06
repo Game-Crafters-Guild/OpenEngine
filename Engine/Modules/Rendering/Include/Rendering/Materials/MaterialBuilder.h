@@ -16,7 +16,9 @@ public:
     // hand-rolled converter drifts silently (image dimension, arrayedness,
     // depth-ness and read-only storage were all missing from the binder's copy,
     // which Vulkan tolerated and Dawn did not).
-    static DescriptorSetLayoutDesc BuildSetLayout(const DescriptorSetMeta& setMeta);
+    // It replaces all of out's contents and keeps the capacity of out.bindings, so a caller that keeps
+    // one layout builds it again without memory requests.
+    static void FillSetLayout(const DescriptorSetMeta& setMeta, DescriptorSetLayoutDesc& out);
 
     // Build DescriptorSetLayoutDesc array from ShaderMeta
     static std::vector<DescriptorSetLayoutDesc> BuildSetLayouts(const ShaderMeta& meta);

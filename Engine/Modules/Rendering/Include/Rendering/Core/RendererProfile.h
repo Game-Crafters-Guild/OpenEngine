@@ -38,6 +38,9 @@ struct RendererProfile
     // gl_ClipDistance in vertex shaders (a tiled terrain clipped at its authored edge); off where the
     // device has no clip distances, and the terrain then ends at the last triangle across the edge
     bool UseClipDistance = true;
+    // quad and ballot operations in fragment shaders (the soft shadow filter's blocker search shared by a pixel
+    // quad); off where the device has none, and each pixel then runs its own search
+    bool UseFragmentQuadOperations = true;
 
     // Anisotropy ratio of the material trilinear sampler
     // (SamplerPreset::LinearRepeat): the engine's request, the same on every
@@ -57,7 +60,7 @@ struct RendererProfile
 };
 
 // GE_FORCE_COMPAT=1 clamps a device's reported capabilities to the WebGPU-class
-// subset (bindless/BDA/indirect-count/int64/mesh/RT/sample-rate shading off) so the
+// subset (bindless/BDA/indirect-count/int64/float64/mesh/RT/sample-rate shading off) so the
 // whole compatibility renderer is testable on desktop Vulkan with native
 // tooling. Applied by backends at the end of capability population; returns
 // true when the override was active (callers may want to log it).

@@ -1,9 +1,9 @@
 #include "DayCycle/DayCycleShippedProfiles.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/DayCycleProfile.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <algorithm>
 #include <string>

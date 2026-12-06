@@ -14,6 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+#include <vector>
+
 using namespace GameEngine::Rendering;
 
 namespace
@@ -28,20 +31,61 @@ struct ScopedResolver
     }
     ~ScopedResolver() { Utils::SetShaderPathResolver(&Tests::TestShaderPathResolver); }
 };
+
+// The names that RecordingShaderLoader was asked for, in order.
+std::vector<std::string> s_RequestedShaderNames;
+
+// A loader that records each name and serves a one-byte blob, so the first name asked for is the one served.
+std::vector<uint8_t> RecordingShaderLoader(const char* name)
+{
+    s_RequestedShaderNames.emplace_back(name);
+    return std::vector<uint8_t>(1, 0);
+}
+
+// Prefers WGSL and installs RecordingShaderLoader; restores SPIR-V and the earlier loader.
+struct ScopedWgslRecordingLoader
+{
+    ScopedWgslRecordingLoader()
+        : m_PreviousLoader(Utils::GetShaderFileLoader())
+    {
+        s_RequestedShaderNames.clear();
+        Utils::SetShaderFileLoader(&RecordingShaderLoader);
+        Utils::SetPreferredShaderSource(ShaderSourceKind::Wgsl);
+    }
+    ~ScopedWgslRecordingLoader()
+    {
+        Utils::SetPreferredShaderSource(ShaderSourceKind::SpirV);
+        Utils::SetShaderFileLoader(m_PreviousLoader);
+    }
+
+  private:
+    Utils::ShaderFileLoaderFunc m_PreviousLoader;
+};
 } // namespace
 
-// The cfd335f42 medicine: with NO injected loader, the module-local Utils
-// path (resolver-backed) must deliver the compute stage on its own. The bare
-// name matches the test resolver's keyspace (production resolvers accept the
-// "Shaders/..." form; the pin is the fallback chain, not the path shape).
+// A device that ingests WGSL asks for the ".wgsl" sibling of a ".spv" name first. The name ".spv" alone has
+// no stem, so it asks for itself.
+TEST(ShaderLoaderFallback, WgslPreferenceAsksForTheWgslSiblingOfASpvNameFirst)
+{
+    const ScopedWgslRecordingLoader loader;
+    EXPECT_FALSE(Utils::LoadShaderFile("a.spv").empty());
+    ASSERT_FALSE(s_RequestedShaderNames.empty());
+    EXPECT_EQ(s_RequestedShaderNames.front(), "a.wgsl");
+
+    s_RequestedShaderNames.clear();
+    EXPECT_FALSE(Utils::LoadShaderFile(".spv").empty());
+    ASSERT_FALSE(s_RequestedShaderNames.empty());
+    EXPECT_EQ(s_RequestedShaderNames.front(), ".spv");
+}
+
+// With no injected loader, the module-local Utils path (resolver-backed) must
+// deliver the compute stage on its own. The suite's build writes the package.
 TEST(ShaderLoaderFallback, FallsBackToModuleLocalUtilsWhenNoLoaderInjected)
 {
     std::string err;
     const std::vector<uint8_t> spirv =
-        LoadComputeStageBytes("frustum_culling.shaderpkg", ShaderSourceKind::SpirV, nullptr, &err);
-    if (spirv.empty())
-        GTEST_SKIP() << "staged shaders unavailable in this environment: " << err;
-    EXPECT_FALSE(spirv.empty());
+        LoadComputeStageBytes("Shaders/frustum_culling.shaderpkg", ShaderSourceKind::SpirV, nullptr, &err);
+    EXPECT_FALSE(spirv.empty()) << err;
 }
 
 // Failure is REPORTED, never thrown and never silent — the caller's contract

@@ -5,6 +5,7 @@
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Events/Event.h"
 #include "PlayerStartupReadiness.h"
+#include "PlayerTextureList.h"
 #include "UI/UITextureSpace.h"
 #if GE_PLAYER_MOVIE_RECORDER
 #include "Video/AsyncVideoRecorder.h"
@@ -13,9 +14,11 @@
 #include <chrono>
 #include <deque>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine {
@@ -37,7 +40,8 @@ public:
 #endif
                       uint64_t quitAfterFrames = 0,
                       bool allowRuntimeHdrToggle = false,
-                      std::string screenshotPath = {});
+                      std::filesystem::path screenshotPath = {}, std::filesystem::path textureListPath = {},
+                      bool startUnfocused = false);
     ~PlayerApplication() override;
 
     bool Initialize() override;
@@ -74,6 +78,14 @@ private:
     // How many material variants the shipped shader cache's program index served and how many it
     // did not hold (composed and hashed instead), when the cache carries one.
     void LogProgramIndexCounts();
+    // One line per memory heap and one per group of live buffers, so that a log shows where the GPU
+    // buffers live. Called when the startup scene is ready and at shutdown, before the device goes.
+    void LogBufferResidency(std::string_view moment);
+    // One line for the last ended app frame and one per pass: the command slots its indirect-count
+    // draws reserved, while the tally runs. Called at shutdown, before the device goes.
+    void LogIndirectSlots();
+    // --texture-list: once the textures are settled, writes the resident texture report to the path.
+    void PollTextureList();
     // The host's composite hook: the movie frame and the screenshot read the
     // composited frame back through it.
     void OnFrameComposited(RuntimeFrameReadback& readback);
@@ -117,6 +129,8 @@ private:
     // --quit-after: the run exits once this many frames have run; 0 runs until asked to
     // quit. A movie capture counts written movie frames instead (m_MovieFrameLimit).
     uint64_t m_QuitAfterFrames = 0;
+    // --start-unfocused: the window shows without activation.
+    bool m_StartUnfocused = false;
 #if GE_PLAYER_MOVIE_RECORDER
     std::optional<Video::VideoWriterOptions> m_MovieOptions;
     std::shared_ptr<Video::AsyncVideoRecorder> m_MovieRecorder;
@@ -142,9 +156,8 @@ private:
 
     // --screenshot: read back the pipeline FinalColor once (after a short warmup so
     // shaders are compiled and the C++ OnStart spawn has run), write a PNG, and exit.
-    // An unattended way to see what the shipped Player actually renders (the swapchain
-    // has no movie/screen-capture path on this branch).
-    std::string m_ScreenshotPath;
+    // An unattended way to see what the shipped Player renders.
+    std::filesystem::path m_ScreenshotPath;
     // The startup load's Revealed and Failed handlers.
     std::vector<EventSubscription> m_StartupLoadSubscriptions;
     bool m_StartupSceneRevealed = false;
@@ -159,6 +172,8 @@ private:
     // must not retroactively change what the captured bytes are claimed to be.
     // Engaged exactly while m_ScreenshotTicket is.
     std::optional<UI::UITextureSpace> m_ScreenshotSpace;
+    // --texture-list: the resident texture report. The wait starts when the startup scene is ready.
+    PlayerTextureList m_TextureList;
 #if GE_PLAYER_MOVIE_RECORDER
     std::mutex m_MovieRecorderMutex;
     uint32_t m_MovieAudioChannels = 0;

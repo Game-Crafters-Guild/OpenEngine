@@ -9,5 +9,5 @@ add_executable(ParticleRuntimeBenchmark EXCLUDE_FROM_ALL ParticleRuntimeBenchmar
                ${CMAKE_SOURCE_DIR}/Engine/Modules/ECS/Source/ModuleRegistration.cpp)
 target_compile_features(ParticleRuntimeBenchmark PRIVATE cxx_std_20)
 target_include_directories(ParticleRuntimeBenchmark PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Include)
-target_link_libraries(ParticleRuntimeBenchmark PRIVATE Particles AssetCore Logger)
+target_link_libraries(ParticleRuntimeBenchmark PRIVATE Particles AssetCore FileSystemObjects Logger)
 ge_set_output_tools(ParticleRuntimeBenchmark)

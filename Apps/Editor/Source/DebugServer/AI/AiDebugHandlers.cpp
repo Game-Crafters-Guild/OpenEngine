@@ -1,5 +1,6 @@
 #include "DebugServer/AI/AiDebugHandlers.h"
 
+#include "AIECS/AiRegistry.h"
 #include "AIECS/Components/AiPathTrace.h"
 #include "AIECS/Components/AiTrace.h"
 #include "Core/Engine.h"
@@ -23,8 +24,11 @@ static_assert(Components::AiPathTrace::kCapacity == Components::AiTrace::kCapaci
 
 json HandleAiTrace(const EditorDebugServer::RequestContext& ctx)
 {
-    if (!ctx.params.contains("entityId") || !ctx.params["entityId"].is_number_unsigned())
-        return Editor::RefuseRequest("Pass entityId: the id of an entity with an AiTrace or AiPathTrace component");
+    ECS::EntityHandle entity;
+    std::string error;
+    if (!Editor::ReadEntityJson(ctx.params.contains("entityId") ? ctx.params["entityId"] : json(), "entityId", entity,
+                                error))
+        return Editor::RefuseRequest("Pass entityId of an entity with an AiTrace or AiPathTrace component: " + error);
     const std::optional<uint32> ticks = Editor::ReadAiTraceTicks(ctx.params);
     if (!ticks)
         return Editor::RefuseRequest("ticks must be a whole number from 1 to " +
@@ -32,20 +36,19 @@ json HandleAiTrace(const EditorDebugServer::RequestContext& ctx)
     ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld();
     if (world == nullptr)
         return Editor::RefuseRequest("No world is loaded: open a scene first");
-    const ECS::EntityHandle entity(ctx.params["entityId"].get<uint32>());
     const Components::AiTrace* trace = world->IsValid(entity) ? world->GetComponent<Components::AiTrace>(entity) : nullptr;
     const Components::AiPathTrace* pathTrace =
         world->IsValid(entity) ? world->GetComponent<Components::AiPathTrace>(entity) : nullptr;
     if (trace == nullptr && pathTrace == nullptr)
-        return Editor::RefuseRequest("Entity " + std::to_string(entity.id) +
+        return Editor::RefuseRequest("Entity " + entity.ToString() +
                                      " has no AiTrace or AiPathTrace: add AiTrace to a utility agent or AiPathTrace to "
                                      "a state-tree agent to record its decisions");
     json reply = json::object();
     if (trace != nullptr)
         reply.update(Editor::BuildAiTraceReport(*trace, *ticks));
     if (pathTrace != nullptr)
-        reply.update(Editor::BuildAiPathTraceReport(*pathTrace, *ticks));
-    reply["entityId"] = entity.id;
+        reply.update(Editor::BuildAiPathTraceReport(*pathTrace, AIECS::AiRegistry::Get(), *ticks));
+    reply["entityId"] = Editor::EntityJson(entity);
     return reply;
 }
 

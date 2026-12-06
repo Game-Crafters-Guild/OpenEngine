@@ -11,6 +11,8 @@
 #include "ECS/Query.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
@@ -23,9 +25,7 @@
 #include <iterator>
 #include <cmath>
 #include <mutex>
-#include <unordered_map>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 
 namespace GameEngine
@@ -59,17 +59,6 @@ int KindPriority(UniversalSearchKind kind)
     case UniversalSearchKind::Comment: return 12;
     }
     return 0;
-}
-
-std::string Trim(std::string_view value)
-{
-    std::size_t begin = 0;
-    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin])) != 0)
-        ++begin;
-    std::size_t end = value.size();
-    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0)
-        --end;
-    return std::string(value.substr(begin, end - begin));
 }
 
 int DamerauDistance(std::string_view a, std::string_view b, int cutoff)
@@ -156,8 +145,8 @@ std::string LastIdentifierBefore(std::string_view line, std::size_t end)
     std::size_t begin = end;
     while (begin > 0)
     {
-        const unsigned char c = static_cast<unsigned char>(line[begin - 1]);
-        if (std::isalnum(c) == 0 && c != '_' && c != '~')
+        const char c = line[begin - 1];
+        if (!IsAsciiAlphanumeric(c) && c != '_' && c != '~')
             break;
         --begin;
     }
@@ -235,7 +224,7 @@ struct UniversalSearchProvider::LexicalState
         std::lock_guard lock(Mutex);
         // The pool refuses work once it is shutting down (invalid or cancelled
         // handle); clear Draining so a later request can submit again.
-        if (!drain.IsValid() || drain.HasFailed())
+        if (!drain.IsValid() || drain.IsCancelled())
         {
             Logger::Log::Error("UniversalSearchProvider: the job system refused the search job; the query is dropped");
             Pending.reset();
@@ -291,24 +280,25 @@ struct UniversalSearchProvider::LexicalState
     {
         if (snapshot.Generation != CacheGeneration)
         {
-            Cache.clear();
+            Cache.Clear();
             CacheOrder.clear();
             CacheGeneration = snapshot.Generation;
             return nullptr;
         }
-        const auto found = Cache.find(query);
-        return found != Cache.end() ? &found->second : nullptr;
+        return Cache.Find(query);
     }
 
     void StoreCached(std::string query, std::vector<SearchResultItem> results)
     {
         constexpr std::size_t kMaxCachedQueries = 64;
-        if (Cache.size() >= kMaxCachedQueries && !Cache.contains(query))
+        const bool added = !Cache.Contains(query);
+        if (Cache.Size() >= kMaxCachedQueries && added)
         {
-            Cache.erase(CacheOrder.front());
+            Cache.Erase(CacheOrder.front());
             CacheOrder.pop_front();
         }
-        if (Cache.insert_or_assign(query, std::move(results)).second)
+        Cache.InsertOrAssign(query, std::move(results));
+        if (added)
             CacheOrder.push_back(std::move(query));
     }
 
@@ -322,7 +312,8 @@ struct UniversalSearchProvider::LexicalState
     bool Draining = false;
     JobSystem::TaskHandle Drain;
     std::uint64_t CacheGeneration = 0;
-    std::unordered_map<std::string, std::vector<SearchResultItem>> Cache;
+    // A pointer that Find returns lives until the next insert or erase.
+    FlatMap<std::string, std::vector<SearchResultItem>> Cache;
     std::deque<std::string> CacheOrder;
 };
 
@@ -494,7 +485,7 @@ const char* UniversalSearchProvider::KindName(UniversalSearchKind kind)
 UniversalSearchProvider::ParsedQuery UniversalSearchProvider::ParseQuery(std::string_view query)
 {
     ParsedQuery parsed;
-    const std::string trimmed = Trim(query);
+    const std::string_view trimmed = TrimWhitespaceView(query);
     if (trimmed.empty())
         return parsed;
 
@@ -504,20 +495,19 @@ UniversalSearchProvider::ParsedQuery UniversalSearchProvider::ParseQuery(std::st
         {"class:", UniversalSearchKind::Class}, {"function:", UniversalSearchKind::Function},
         {"symbol:", UniversalSearchKind::Symbol}, {"comment:", UniversalSearchKind::Comment},
     };
-    const std::string lower = ToLowerAscii(trimmed);
     for (const auto& prefix : prefixes)
     {
-        if (lower.starts_with(prefix.Text))
+        if (StartsWithIgnoreCase(trimmed, prefix.Text))
         {
             parsed.Kind = prefix.Kind;
-            parsed.Text = Trim(trimmed.substr(prefix.Text.size()));
+            parsed.Text = TrimWhitespaceView(trimmed.substr(prefix.Text.size()));
             return parsed;
         }
     }
-    if (lower.starts_with("code:"))
+    if (StartsWithIgnoreCase(trimmed, "code:"))
     {
         parsed.CodeKindsOnly = true;
-        parsed.Text = Trim(trimmed.substr(5));
+        parsed.Text = TrimWhitespaceView(trimmed.substr(5));
         return parsed;
     }
     const char first = trimmed[0];
@@ -526,7 +516,7 @@ UniversalSearchProvider::ParsedQuery UniversalSearchProvider::ParseQuery(std::st
     else if (first == '/') parsed.Kind = UniversalSearchKind::Panel;
     else if (first == ':') parsed.Kind = UniversalSearchKind::Setting;
     if (parsed.Kind)
-        parsed.Text = Trim(trimmed.substr(1));
+        parsed.Text = TrimWhitespaceView(trimmed.substr(1));
     else
         parsed.Text = trimmed;
     return parsed;
@@ -762,18 +752,17 @@ std::vector<UniversalSearchProvider::IndexedEntry> UniversalSearchProvider::Buil
         while (std::getline(stream, line))
         {
             ++lineNumber;
-            const std::string trimmed = Trim(line);
+            const std::string_view trimmed = TrimWhitespaceView(line);
             if (trimmed.empty())
                 continue;
             UniversalSearchKind kind = UniversalSearchKind::Symbol;
             std::string label;
             std::string keywords;
-            const auto makeDetail = [&]() { return relative + ":" + std::to_string(lineNumber); };
 
             if ((trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("* ")) &&
                 commentCount < kMaxCommentEntries)
             {
-                std::string text = trimmed;
+                std::string text(trimmed);
                 while (!text.empty() && (text.front() == '/' || text.front() == '*' || std::isspace(static_cast<unsigned char>(text.front())) != 0))
                     text.erase(text.begin());
                 if (text.size() >= 8)
@@ -789,12 +778,12 @@ std::vector<UniversalSearchProvider::IndexedEntry> UniversalSearchProvider::Buil
                 for (std::string_view declaration : declarations)
                 {
                     const std::size_t at = trimmed.find(declaration);
-                    if (at == std::string::npos)
+                    if (at == std::string_view::npos)
                         continue;
                     std::size_t begin = at + declaration.size();
                     std::size_t finish = begin;
                     while (finish < trimmed.size() &&
-                           (std::isalnum(static_cast<unsigned char>(trimmed[finish])) != 0 || trimmed[finish] == '_'))
+                           (IsAsciiAlphanumeric(trimmed[finish]) || trimmed[finish] == '_'))
                         ++finish;
                     label = trimmed.substr(begin, finish - begin);
                     kind = UniversalSearchKind::Class;
@@ -805,9 +794,9 @@ std::vector<UniversalSearchProvider::IndexedEntry> UniversalSearchProvider::Buil
             if (label.empty())
             {
                 const std::size_t paren = trimmed.find('(');
-                const std::size_t close = paren == std::string::npos ? std::string::npos : trimmed.find(')', paren);
-                if (paren != std::string::npos && close != std::string::npos &&
-                    (trimmed.find('{', close) != std::string::npos || trimmed.ends_with("const") || trimmed.ends_with("override")))
+                const std::size_t close = paren == std::string_view::npos ? std::string_view::npos : trimmed.find(')', paren);
+                if (paren != std::string_view::npos && close != std::string_view::npos &&
+                    (trimmed.find('{', close) != std::string_view::npos || trimmed.ends_with("const") || trimmed.ends_with("override")))
                 {
                     label = LastIdentifierBefore(trimmed, paren);
                     static constexpr std::string_view control[] = {"if", "for", "while", "switch", "catch"};
@@ -819,7 +808,7 @@ std::vector<UniversalSearchProvider::IndexedEntry> UniversalSearchProvider::Buil
                 }
             }
             if (label.empty() && (trimmed.starts_with("#define ") || trimmed.starts_with("using ") ||
-                                  trimmed.starts_with("typedef ") || trimmed.find("constexpr ") != std::string::npos))
+                                  trimmed.starts_with("typedef ") || trimmed.find("constexpr ") != std::string_view::npos))
             {
                 label = trimmed.substr(0, std::min<std::size_t>(trimmed.size(), 120));
                 kind = UniversalSearchKind::Symbol;
@@ -829,7 +818,7 @@ std::vector<UniversalSearchProvider::IndexedEntry> UniversalSearchProvider::Buil
                 UniversalSearchEntry entry;
                 entry.Kind = kind;
                 entry.Label = std::move(label);
-                entry.Detail = makeDetail();
+                entry.Detail = relative + ":" + std::to_string(lineNumber);
                 entry.Keywords = std::move(keywords);
                 entry.Provider = "Project Code";
                 entry.Icon = SearchIcon::FromClass("icon-script");
@@ -916,7 +905,7 @@ void UniversalSearchProvider::RunLexicalSearch(
 
     std::vector<SearchResultItem> results;
     results.reserve(std::min(matches.size(), kMaxResults));
-    std::unordered_set<std::string> dedupe;
+    FlatSet<std::string> dedupe;
     for (const Match& match : matches)
     {
         if (!isCurrent())
@@ -924,7 +913,7 @@ void UniversalSearchProvider::RunLexicalSearch(
         const auto& entry = match.Indexed->Entry;
         const std::string key = std::to_string(static_cast<int>(entry.Kind)) + ":" +
                                 match.Indexed->NormalizedLabel + ":" + entry.Detail;
-        if (!dedupe.insert(key).second)
+        if (!dedupe.Insert(key))
             continue;
         SearchResultItem item;
         item.Id = static_cast<SearchItemId>(results.size() + 1);

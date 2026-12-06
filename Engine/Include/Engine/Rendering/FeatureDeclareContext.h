@@ -4,7 +4,7 @@
 // each frame by RenderServices::MakeFeatureDeclareContext; nothing here is stored
 // across frames. Everything is a DATA SNAPSHOT resolved once (frame-validated) so
 // a feature never reads RenderServices' private per-frame state during a builder
-// lambda — plus a PassName callable and a ShadowDeclareSeam capability token.
+// lambda — plus the view's kept pass names and a ShadowDeclareSeam capability token.
 //
 // The feature reaches the shared RenderServices plumbing through the
 // RenderServices& that Declare receives (see IRenderFeature::Declare): it calls
@@ -19,7 +19,6 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h" // RGBuffer
 
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -30,6 +29,10 @@ namespace Engine::Renderer
 {
 class RenderServices;
 struct FeatureDeclareContext;
+namespace Pipeline
+{
+struct ViewDeclare;
+}
 
 // Capability token gating the RenderServices shadow-declaration plumbing
 // (ImportShadowMapArrayRG / ImportTransmittanceShadowArrayRG /
@@ -118,11 +121,13 @@ struct FeatureDeclareContext
     std::vector<PointShadowFrameInfo> PointShadows;
     uint32_t PointShadowBudget = 0;
 
-    // Stable framework pass name (MCP + perf-CSV name contracts). Bound by the
-    // node to [&d](const char* s){ return d.PassName(s); }; the feature's Declare
-    // builds per-cascade suffixes ("Cascade%u" / "GlassTint%u") through it. Empty
-    // in granular tests that pass a literal pass name to the per-family methods.
-    std::function<std::string(const char*)> PassName;
+    // Returns the view's kept pass name for a suffix ("Cascade0", "GlassTint0"): ViewDeclare::PassName's reference
+    // into the pipeline's pass name cache, valid until the pipeline rebuilds its nodes. Call it only when
+    // HasPassNames is true.
+    const std::string& PassName(const char* suffix) const;
+    // False in tests that build the context without the node's view declaration and give the per-family methods a
+    // literal name.
+    bool HasPassNames() const { return m_ViewDeclare != nullptr; }
 
     // Capability token for the passkey-gated RenderServices plumbing (above).
     // Minted by RenderServices when it builds the ctx; copied out by the feature
@@ -132,6 +137,8 @@ struct FeatureDeclareContext
   private:
     FeatureDeclareContext() = default;    // only RenderServices mints a ctx
     friend class RenderServices;
+    // The node's view declaration that PassName forwards to; it outlives the synchronous Declare call.
+    const Pipeline::ViewDeclare* m_ViewDeclare = nullptr;
 };
 
 } // namespace Engine::Renderer

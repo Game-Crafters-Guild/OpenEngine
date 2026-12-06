@@ -27,13 +27,9 @@ enum class ZonePayloadFlushMode
     // file), and a later crash must not offer it as "newer" work.
     SaveMintAndSwap,
 
-    // Autosave backup: stage bytes to a `<live>.tzone.backup` sibling for zones
-    // whose PayloadRef already resolves to a .tzone file. Never touches the live
-    // file (so close-without-saving genuinely discards strokes — the Option B
-    // recovery flow promotes the staged sibling only when the user accepts),
-    // never mints a file, and never mutates a live component from the timer. A
-    // zone created since the last Save is left for the next explicit Save.
-    // NeedsSave stays set — the live bytes are still unwritten.
+    // Autosave backup: stage the bytes of each zone that has a live .tzone file in the scene's backup folder
+    // (StagedZonePayloadPathFor). It writes no live file, mints no file and changes no component, so a zone
+    // created since the last Save waits for that Save. NeedsSave stays set.
     BackupExistingOnly,
 };
 
@@ -46,11 +42,6 @@ struct ZonePayloadStagingLedger
     std::unordered_map<GUID, uint64_t> StagedDataVersions;
     uint64_t StagedHeightLayerVersion = 0; // the planet sculpt version last staged (FlushPlanetHeightLayer)
 };
-
-// Write bytes to a sibling temp file then atomically rename over the target, removing the
-// temp on any failure — a crash mid-write can never truncate the last good file. Shared by
-// the zone (.tzone) flush and the navigation save.
-bool WriteBlobAtomic(const std::filesystem::path& target, const std::vector<uint8_t>& bytes);
 
 // Persist dirty terrain zone payloads (brush-authored sculpt/paint data) to
 // .tzone files next to the scene. Each write is atomic (temp + rename) so a

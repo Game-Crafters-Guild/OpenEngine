@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace GameEngine
 {
@@ -68,6 +69,60 @@ static void ApplyAuthoring(Components::CharacterController& c, const CharacterCo
     c.gravityScale = s.gravityScale;
 }
 
+// What a CharacterController undo step keeps: the world and the edited entities, never the section.
+struct CharacterControllerEditTarget
+{
+    ECS::World* World = nullptr;
+    std::vector<ECS::EntityHandle> Entities;
+    Editor::EditorChangeNotifications* Changes = nullptr;
+};
+
+bool CaptureCharacterControllers(const CharacterControllerEditTarget& target, UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    constexpr std::size_t kSize = sizeof(CharacterControllerAuthoringSnapshot);
+    if (!target.World)
+        return false;
+    out.resize(target.Entities.size() * kSize);
+    for (std::size_t i = 0; i < target.Entities.size(); ++i)
+    {
+        const auto* component = target.World->GetComponent<Components::CharacterController>(target.Entities[i]);
+        if (!component)
+            return false;
+        const CharacterControllerAuthoringSnapshot s = CaptureAuthoring(*component);
+        std::memcpy(out.data() + i * kSize, &s, kSize);
+    }
+    return true;
+}
+
+bool ApplyCharacterControllers(const CharacterControllerEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    constexpr std::size_t kSize = sizeof(CharacterControllerAuthoringSnapshot);
+    if (!target.World || in.size() != target.Entities.size() * kSize)
+        return false;
+    for (std::size_t i = 0; i < target.Entities.size(); ++i)
+    {
+        const ECS::EntityHandle entity = target.Entities[i];
+        if (!entity.IsValid() || !target.World->IsValid(entity))
+            continue;
+        auto* component = target.World->GetComponentForWrite<Components::CharacterController>(entity);
+        if (!component)
+            continue;
+        CharacterControllerAuthoringSnapshot s{};
+        std::memcpy(&s, in.data() + i * kSize, kSize);
+        ApplyAuthoring(*component, s);
+        MarkCharacterNeedsRebuild(target.World, entity);
+    }
+    return true;
+}
+
+void NotifyCharacterControllers(const CharacterControllerEditTarget& target, Editor::EditorChangeNotifications::ChangeKind kind)
+{
+    if (!target.Changes)
+        return;
+    for (const ECS::EntityHandle entity : target.Entities)
+        target.Changes->NotifyComponentChange<Components::CharacterController>(target.World, entity, kind);
+}
+
 class CharacterControllerInspectorSection final : public UIElement
 {
   public:
@@ -98,6 +153,7 @@ class CharacterControllerInspectorSection final : public UIElement
             m_Motor = InspectorPhysicsUI::AddInt(field, static_cast<int>(c->motor));
             m_Motor->SetOnValueChanging([this](int v) { OnMotorChanging(v); });
             m_Motor->SetOnValueChanged([this](int v) { OnMotorChanged(v); });
+            InspectorPhysicsUI::CancelEditOnEscape(*m_Motor, m_Undo, m_ActiveEdit);
         }
 
         AddFloatRow("Radius", c->radius, m_Radius, [this](float v) { OnRadiusChanging(v); },
@@ -142,7 +198,7 @@ class CharacterControllerInspectorSection final : public UIElement
         {
             if (!field || InspectorUI::ContainsFocusedElement(field, focusId))
                 return;
-            if (std::fabs(field->GetValue() - value) > 1.0e-4f)
+            if (std::fabs(field->GetValue() - value) > InspectorPhysicsUI::kFloatRefreshTolerance)
                 field->SetValue(value);
         };
         auto setInt = [&focusId](IntField* field, int value)
@@ -172,59 +228,15 @@ class CharacterControllerInspectorSection final : public UIElement
         outField = InspectorPhysicsUI::AddFloat(field, initial);
         outField->SetOnValueChanging(std::forward<ChangingFn>(onChanging));
         outField->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
+        InspectorPhysicsUI::CancelEditOnEscape(*outField, m_Undo, m_ActiveEdit);
     }
 
-    UndoRedoService::SnapshotTarget MakeSnapshotTarget()
+    UndoRedoService::SnapshotTarget MakeSnapshotTarget() const
     {
-        std::vector<ECS::EntityHandle> allEntities;
-        allEntities.push_back(m_Entity);
-        for (auto& ex : m_AdditionalEntities)
-            allEntities.push_back(ex);
-
-        UndoRedoService::SnapshotTarget t{};
-        t.debugLabel = "CharacterController";
-        t.Capture = [this, allEntities](UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-        {
-            constexpr std::size_t kSize = sizeof(CharacterControllerAuthoringSnapshot);
-            out.resize(allEntities.size() * kSize);
-            for (std::size_t i = 0; i < allEntities.size(); ++i)
-            {
-                auto* c = m_World->GetComponent<Components::CharacterController>(allEntities[i]);
-                if (!c)
-                    return false;
-                const CharacterControllerAuthoringSnapshot s = CaptureAuthoring(*c);
-                std::memcpy(out.data() + i * kSize, &s, kSize);
-            }
-            return true;
-        };
-        t.Apply = [this, allEntities](const UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-        {
-            constexpr std::size_t kSize = sizeof(CharacterControllerAuthoringSnapshot);
-            if (in.size() != allEntities.size() * kSize)
-                return false;
-            for (std::size_t i = 0; i < allEntities.size(); ++i)
-            {
-                auto ent = allEntities[i];
-                if (!m_World || !ent.IsValid() || !m_World->IsValid(ent))
-                    continue;
-                auto* c = m_World->GetComponentForWrite<Components::CharacterController>(ent);
-                if (!c)
-                    continue;
-                CharacterControllerAuthoringSnapshot s{};
-                std::memcpy(&s, in.data() + i * kSize, kSize);
-                ApplyAuthoring(*c, s);
-                MarkCharacterNeedsRebuild(m_World, ent);
-            }
-            return true;
-        };
-        t.Notify = [this, allEntities](Editor::EditorChangeNotifications::ChangeKind kind)
-        {
-            if (!m_Changes)
-                return;
-            for (auto& ent : allEntities)
-                m_Changes->NotifyComponentChange<Components::CharacterController>(m_World, ent, kind);
-        };
-        return t;
+        CharacterControllerEditTarget target{m_World, {m_Entity}, m_Changes};
+        target.Entities.insert(target.Entities.end(), m_AdditionalEntities.begin(), m_AdditionalEntities.end());
+        return UndoRedoService::SnapshotTarget(std::move(target), &CaptureCharacterControllers,
+                                               &ApplyCharacterControllers, &NotifyCharacterControllers);
     }
 
     template <typename ApplyFn>

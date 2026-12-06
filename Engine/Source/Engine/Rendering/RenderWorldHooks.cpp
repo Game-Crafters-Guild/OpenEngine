@@ -6,13 +6,16 @@
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Rendering/MeshGPUData.h"
 #include "Core/Engine.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
+#include "ECS/World.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Logger/Logger.h"
 
 #include <cmath>
+#include <vector>
 
 namespace GameEngine::Engine::Renderer
 {
@@ -31,7 +34,7 @@ void ClampAnimatorPlaybackInputs(ECS::EntityHandle entity, Components::Animator&
 
     Logger::Log::Error("Animator playback values must be finite for entity={}: speedScale={}, seekTimeSeconds={}, "
                        "sectionStartSeconds={}, sectionEndSeconds={}. Non-finite speed is reset to 1 "
-                       "and non-finite times to 0.", entity.id,
+                       "and non-finite times to 0.", entity.ToString(),
                        animator.speedScale, animator.seekTimeSeconds,
                        animator.sectionStartSeconds, animator.sectionEndSeconds);
     if (!std::isfinite(animator.speedScale))
@@ -59,18 +62,31 @@ void ReleaseMeshGpuInstance(Components::MeshGPUData& meshGpu)
     meshGpu.instanceIndex = kUnassignedInstanceIndex;
 }
 
+void ReleaseMeshGpuInstancesFrom(ECS::World& world, Rendering::GPUScene& scene, uint32_t firstSlot)
+{
+    std::vector<uint32_t> released;
+    world.Query<ECS::Write<Components::MeshGPUData>>().IncludeDisabled().Each(
+        [&released, firstSlot](Components::MeshGPUData& meshGpu)
+        {
+            if (meshGpu.instanceIndex == kUnassignedInstanceIndex || meshGpu.instanceIndex < firstSlot)
+                return;
+            released.push_back(meshGpu.instanceIndex);
+            meshGpu.instanceIndex = kUnassignedInstanceIndex;
+        });
+    scene.RemoveInstances(released);
+}
+
 void ReleaseSkeletonRuntime(Components::SkeletonRef& skeleton)
 {
     if (skeleton.runtimeId == 0)
         return;
 
     auto& store = SkeletonStore::Instance();
-    // A model-backed cache copied by a raw world snapshot may outlive its
-    // allocation. Never release the new occupant of that numeric slot.
-    // Generation zero remains the explicit, in-memory procedural contract.
-    if ((skeleton.runtimeGeneration != 0
-         && skeleton.runtimeGeneration == store.GetRuntimeGeneration(skeleton.runtimeId))
-        || (skeleton.runtimeGeneration == 0 && skeleton.sourceModelGuid.IsNull()))
+    // Model-backed refs carry a generation stamp so stale snapshots cannot
+    // release a reused slot. Generation zero is the procedural contract.
+    if (skeleton.runtimeGeneration != 0)
+        store.ReleaseRuntime(skeleton.runtimeId, skeleton.runtimeGeneration);
+    else if (skeleton.sourceModelGuid.IsNull())
         store.ReleaseRuntime(skeleton.runtimeId);
     skeleton.runtimeId = 0;
     skeleton.runtimeGeneration = 0;

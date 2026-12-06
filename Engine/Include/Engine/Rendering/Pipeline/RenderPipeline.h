@@ -1,10 +1,12 @@
 #pragma once
 
 #include "Assets/RenderPipelineAsset.h"
+#include "Engine/Rendering/KeptViewNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Types/FlatMap.h"
+#include "Types/ScopedSubscription.h"
 #include "Types/StringHash.h"
 #include "Types/Types.h"
 
@@ -16,8 +18,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include "Rendering/Core/PassPhase.h"
 #include "Rendering/Core/Device.h"
@@ -140,7 +140,7 @@ struct RenderPipelineBlueprint
     // constant (compile Warning). Scoped to buffer-size expressions this slice —
     // dispatch and uniformWrites stay blueprint-ignorant until Compile bakes
     // resolved values into passJson (a later slice).
-    std::unordered_map<std::string, double> constants;
+    FastHashMap<std::string, double> constants;
 
     // Resource a pass declared as its "colorResolveTarget" (the post-MSAA scene
     // color the FX chain samples, e.g. "SceneColor"). When MSAA is off there is
@@ -202,13 +202,6 @@ class RenderPipelineInstance
     void SetBlueprint(RenderPipelineBlueprint blueprint);
     const RenderPipelineBlueprint& GetBlueprint() const { return m_Blueprint; }
 
-    // Force a full node re-instantiation on the next Declare. Node instances
-    // lazily cache device-derived handles (e.g. AONode's GTAO sampler, compute
-    // nodes' interned pipeline state, node-owned buffers/textures) outside the
-    // per-frame render graph; a device rebuild leaves those dangling. Rebuilding
-    // the nodes drops the stale handles so they rebind against the new device.
-    void OnDeviceRebuilt() { m_BlueprintDirty = true; }
-
     // ── RenderGraph declaration path. Declare walks the blueprint passes in array
     // order (declaration order IS the ordering — no tags, no RunAfterTag) and
     // rebuilds the per-frame blackboard from scratch; per-view nodes run for
@@ -246,25 +239,57 @@ class RenderPipelineInstance
 
   private:
     friend struct ViewDeclare;
-    friend struct PausedViewPrewarm;
+    friend struct ViewPipelinesAhead;
+    // Tests read the kept pass names (Tests/RenderPipelineTestAccess.h).
+    friend struct RenderPipelineTestAccess;
 
     // Imports and publishes Names::View::BloomSampleDelta, a pool texture of the single-sample resolve's
     // size and format. Nothing is created when `resolve` is invalid or multisampled.
     void DeclareBloomSampleDelta(Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
                                  Rendering::RenderGraph::RGTexture resolve);
+    // True when a view with `samples`-sample colour declares the bloom sample delta: MSAA with bloom on.
+    bool DeclaresBloomSampleDelta(const Rendering::ViewDesc& view, uint32_t samples) const;
 
     // A paused view (ViewDesc::worldPaused) runs only the nodes that declare for it (uploads): one
     // pass clears its single-sample target to the view's clear colour, and every pipeline output of
     // the view names that target.
     void DeclarePausedView(Rendering::RenderGraph::RGFrame& frame, const Rendering::ViewDesc& view,
                            const ViewTargetsRG& vt);
+    // A hidden view (ViewDesc::worldHidden) declares as a live view. After the late declares, its live
+    // FinalColor stays a graph output, one pass clears a pool target of the FinalColor's format to the
+    // view's clear colour, and every pipeline output of the view names that target.
+    void DeclareHiddenView(Rendering::RenderGraph::RGFrame& frame, const Rendering::ViewDesc& view);
+    // The view clear passes that keep a name in m_PassNames.
+    enum class ViewClearPass : uint32_t
+    {
+        Hidden,
+        Paused
+    };
+    // The state word of a view clear pass's name: "WorldHidden" or "WorldPaused".
+    static const char* ViewClearPassState(ViewClearPass pass);
+    // The first word of a view clear pass name's key: above every 32-bit node index, so it never equals a node's.
+    static uint64_t ViewClearPassKey(ViewClearPass pass);
+    // The kept name "Pipeline.<pipeline>.<state>.View<id>" of a view's clear pass; its key never equals a node's.
+    const std::string& ViewClearPassName(ViewClearPass pass, Rendering::ViewId viewId);
+    // The kept name "<prefix><viewId><suffix>" of a view's resource (ViewDeclare::ViewName). The reference stays
+    // valid across later calls, until ReleaseView erases the view's names or SetBlueprint empties the table.
+    const std::string& KeptViewName(Rendering::ViewId viewId, std::string_view prefix, std::string_view suffix);
+    // One pass that clears `target` to `clear`.
+    static void AddViewClearPass(Rendering::RenderGraph::RGFrame& frame, const std::string& name,
+                                 Rendering::RenderGraph::RGTexture target, const ColorLinear& clear);
     // A paused view records the keywords its world pass would draw with now, and the formats if it
     // never drew, so the scene warm builds its pipelines during the pause.
     void RecordPausedViewWarmKeys(Rendering::RenderGraph::RGFrame& frame, const Rendering::ViewDesc& view,
                                   const ViewTargetsRG& vt);
-    // Every enabled per-view node of a paused view asks for the pipelines of the view's first live frame.
-    void RequestPausedViewPipelines(const Rendering::RenderGraph::RGFrame& frame, const Rendering::ViewDesc& view,
-                                    const ViewTargetsRG& vt);
+    // Every enabled per-view node of the view asks for the pipelines of the view's next record.
+    void RequestPipelinesAhead(const Rendering::RenderGraph::RGFrame& frame, const Rendering::ViewDesc& view,
+                               const ViewTargetsRG& vt);
+    // A view that draws its world asks for its nodes' pipelines (RequestPipelinesAhead) when its
+    // nodes declare a set of passes that they did not ask for before, so that the records find them
+    // pending or built. Only when the device hands requests to its pipeline build dispatcher.
+    void RequestPipelinesOfNewPassSets(const Rendering::RenderGraph::RGFrame& frame,
+                                       std::span<const ViewTargetsRG> targets,
+                                       std::span<const Rendering::ViewDesc> views);
     // The enabled nodes that the internal-resolution split reads. Without a RenderScaleUpscale node, a view
     // without TAA does not split. Without a DepthResolve node, which publishes the single-sample
     // View.DepthResolved, a multisampled view does not split.
@@ -307,6 +332,10 @@ class RenderPipelineInstance
     void EnsureNodeInstances();
     // Blackboard lookups (per-view first, then frame scope).
     Rendering::RenderGraph::RGTexture TableTexture(Rendering::ViewId viewId, std::string_view name) const;
+    // Says once, naming the view, the blueprint and the reader, that a pass read View.DepthResolved on a
+    // multisampled view and got nothing.
+    void WarnOnceOfAnUnresolvedDepthRead(Rendering::RenderGraph::RGFrame& frame, const Rendering::ViewDesc& view,
+                                         Rendering::RenderGraph::RGTexture viewDepth, const char* reader);
     PipelineBufferBindingRG TableBuffer(Rendering::ViewId viewId, std::string_view name) const;
     // Lazy base-name materialization for the Declare path (the EnsureBuilt
     // path prebuilds names on blueprint apply; Declare grows them on demand).
@@ -320,8 +349,9 @@ class RenderPipelineInstance
     // Upload-memory blueprint buffers are NOT materialized (they dissolve
     // into AllocUpload by their owning node, which publishes the binding).
     // outputW/outputH: the display extent for "extent.basis": "output"
-    // resources (the post-crossing chain); 0 = no separate display extent
-    // (basis falls back to the render extent).
+    // resources (the crossing's output); 0 = no separate display extent
+    // (basis falls back to the render extent). "resolve" resources take the
+    // extent View.Resolve has in the view's table at first import.
     Rendering::RenderGraph::RGTexture MaterializeTexture(Rendering::RenderGraph::RGFrame& frame,
                                                  Rendering::ViewId viewId,
                                                  std::string_view name, uint32_t renderW,
@@ -329,16 +359,22 @@ class RenderPipelineInstance
                                                  uint32_t outputH = 0);
     PipelineBufferBindingRG MaterializeBuffer(Rendering::RenderGraph::RGFrame& frame,
                                               Rendering::ViewId viewId, std::string_view name,
-                                              uint32_t renderW, uint32_t renderH);
+                                              uint32_t renderWidth, uint32_t renderHeight);
+    struct KeptBufferDescription;
+    struct ResourceDescription;
+    KeptBufferDescription DescribeBuffer(const ResourceDescription& resource, Rendering::ViewId viewId,
+                                         std::string_view name, uint32_t renderWidth, uint32_t renderHeight) const;
+    // Erases the released view's kept buffer descriptions, names and buffer copy records
+    // (ViewRegistry::RegisterViewReleased).
+    void ReleaseView(Rendering::ViewId viewId);
     // A "perFrameCopies" buffer: this frame's copy, which starts as the previous frame's contents.
-    PipelineBufferBindingRG MaterializeBufferCopies(Rendering::RenderGraph::RGFrame& frame,
+    PipelineBufferBindingRG MaterializeBufferCopies(Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId scopeView,
                                                     std::string_view name, const std::string& poolName,
                                                     Rendering::BufferDesc desc);
     static void DeclareBufferCarry(Rendering::RenderGraph::RGFrame& frame,
                                    Rendering::RenderGraph::RGBuffer previous,
                                    Rendering::RenderGraph::RGBuffer current, size_t sizeBytes,
                                    const char* passName);
-    struct ResourceDescription;
     const ResourceDescription* FindResourceDescription(std::string_view name) const;
     // The colour attachment of a blueprint texture. No format for a null or non-texture description.
     static Rendering::RenderGraph::RGAttachmentKeyInput DescribedColorInput(const ResourceDescription* description);
@@ -354,19 +390,26 @@ class RenderPipelineInstance
     // Descriptions belong to this blueprint generation, keyed by its resource names.
     // SetBlueprint rebuilds them, including cached refusals of invalid descriptions.
     FastHashMap<std::string, std::unique_ptr<ResourceDescription>, StringHash, std::equal_to<>> m_ResourceDescriptions;
+    // The device rebuild generation of the last Declare. Nodes cache device handles (samplers,
+    // pipeline state, node-owned buffers) that a rebuild destroys, so a new generation makes them again.
+    uint64_t m_DeviceRebuildGeneration = 0;
     bool m_BlueprintDirty = false;
     bool m_WarnedDrsArmedProfiler = false;
     bool m_WarnedRenderScaleUnderMsaa = false;
+    bool m_WarnedMsaaWithoutDepthResolve = false;
     // Applied render/output extent ratio from the last Declare, and whether any
     // view is TAA-eligible at all (i.e. the render-scale lever is connected).
     float m_DrsLastAppliedScale = 1.0f;
     bool m_DrsAnyViewEligible = false;
+    // The frame (RGProfilingResolveStats::Frame) whose GPU cost dynamic resolution took last.
+    // The instance belongs to one frame stream, so the frame numbers it sees are that stream's.
+    std::optional<uint64_t> m_DrsSampledFrame;
 
     // Node instances keyed by node id
-    std::unordered_map<std::string, std::unique_ptr<IRenderPipelineNode>> m_Nodes;
+    FlatMap<std::string, std::unique_ptr<IRenderPipelineNode>> m_Nodes;
 
     // Outputs cached as name -> resourceRef string
-    std::unordered_map<std::string, std::string> m_Outputs;
+    FlatMap<std::string, std::string> m_Outputs;
 
     // The first enabled WorldRender pass with a node: its own keywords (nullopt = none), whether an
     // enabled pass ahead of it publishes HeightFogParams, and whether an enabled DepthPrepass runs
@@ -377,12 +420,24 @@ class RenderPipelineInstance
 
     // RenderGraph path: the per-frame blackboard (reset at the top of every Declare).
     PipelineFrameResources m_FrameResources;
+    // The buffer descriptions of this blueprint generation. SetBlueprint empties the table.
+    FastHashMap<PipelineFrameResources::Key, KeptBufferDescription, PipelineFrameResources::KeyHash>
+        m_BufferDescriptions;
+    // The pool names of this blueprint generation's textures, built at the first declare of each texture and keyed by
+    // the texture's scope view (0 for a frame texture) and the StringId of its name. SetBlueprint clears the table;
+    // ReleaseView erases a view's names, so the table holds only live views.
+    KeptViewNames m_TexturePoolNames;
+    // The kept view names (KeptViewName), keyed by the view and the StringIds of the prefix and the suffix. SetBlueprint
+    // clears the table, because a blueprint can change a node's prefix; ReleaseView erases a view's names.
+    KeptViewNames m_ViewNames;
 
     // The copy a view's buffer used in the last frame that declared it, and the names built once
     // when the buffer is first declared: each copy's pool name and the two passes' names.
     // A "perFrameCopies" buffer has IDevice::GetFrameRingDepth() copies, CopyCount.
+    // ReleaseView erases a view's records.
     struct BufferCopiesState
     {
+        Rendering::ViewId ViewId = 0; // 0 for a frame-scope buffer
         std::array<std::string, Rendering::IDevice::kMaxFrameRingDepth> CopyNames;
         uint32_t CopyCount = 0;
         std::string CarryPassName;
@@ -393,25 +448,29 @@ class RenderPipelineInstance
         bool HasFrame = false;
         bool HasPrevious = false;
     };
-    FlatMap<std::string, BufferCopiesState> m_BufferCopies; // keyed by the buffer's pool name
+    // Keyed by the buffer's pool name. Not a KeptViewNames: the names are fields of the record beside the copy
+    // rotation state, and a separate name table would need a second erase.
+    FlatMap<std::string, BufferCopiesState> m_BufferCopies;
 
     // Late declares queued during the current Declare's node loop (cleared
     // with the blackboard at the top of every Declare).
     std::vector<DeferredDeclareFn> m_DeferredDeclares;
+    // The views the current Declare declares the per-view nodes for (ViewDeclare::DeclaredViews).
+    std::vector<Rendering::ViewId> m_DeclaredViews;
+    // Per entry of the current Declare's targets: the signature of the target formats and of the passes
+    // that each node declares for the view. Written in Declare, read by RequestPipelinesOfNewPassSets.
+    std::vector<uint64_t> m_DeclaredPassSets;
+    // Per view that draws its world: the pass-set signatures whose pipelines the nodes asked for.
+    // Cleared with the node instances.
+    FlatMap<Rendering::ViewId, std::vector<uint64_t>> m_RequestedPassSets;
 
-    // Framework-level pass name cache for BuildForView().
-    // Keyed by (nodeIndex << 48 | suffixHash << 32 | viewId) to remain stable
-    // regardless of the order or subset of views passed to EnsureNodes.
-    // suffixHash is 0 for unsuffixed (single-pass) nodes.
-    // Rebuilt when the blueprint changes; grown lazily for new views/suffixes.
-    std::unordered_map<uint64_t, std::string> m_PassNameCache;
+    // The pass names of DeclarePassName and ViewClearPassName, keyed by the view, the node index or the clear pass's key,
+    // and the StringId of the suffix, so a name does not change with the order or the subset of views that EnsureNodes
+    // gets. The node instances of a new blueprint clear the table; ReleaseView erases a view's names.
+    KeptViewNames m_PassNames;
 
-    // Helper: build a cache key for (nodeIdx, viewId, suffix).
-    static uint64_t MakePassNameKey(uint32_t nodeIdx, uint32_t viewId, uint16_t suffixHash = 0);
-
-    // Resolve or create a suffixed pass name in the cache.
-    const std::string& ResolveSuffixedPassName(uint32_t nodeIdx, uint32_t viewId,
-                                                const std::string& baseName, const char* suffix);
+    // Last, so that it unregisters before the tables it erases are destroyed.
+    ScopedSubscription m_ViewReleased;
 };
 
 } // namespace GameEngine::Engine::Renderer::Pipeline

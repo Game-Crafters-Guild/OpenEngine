@@ -1,87 +1,103 @@
-#include <gtest/gtest.h>
-#include <fstream>
-#include <iterator>
-#include <vector>
-#include <string>
-#include "Rendering/Core/Device.h"
+#include "LogCapture.h"
 #include "Rendering/Core/CommandList.h"
-#include "Rendering/Common/Utils.h"
+#include "Rendering/Core/Device.h"
 #include "TestUtils.h"
+
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine::Rendering;
 
-static bool LoadBlob(const char* p, std::vector<uint8_t>& out) {
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return false;
-    out.assign(std::istreambuf_iterator<char>(in), {});
-    return true;
-}
-static bool LoadShaderWithFallbacks(const char* name, std::vector<uint8_t>& out) {
-    std::string p = GameEngine::Rendering::Utils::ResolveShaderPath(name);
-    return LoadBlob(p.c_str(), out);
-}
+struct PushConstants32 { unsigned char Bytes[32]; };
+struct PushConstants96 { unsigned char Bytes[96]; };
 
-struct PC32 { unsigned char bytes[32]; };
-struct PC96 { unsigned char bytes[96]; };
-
+// A push constant write that ends past the limit at an offset is refused. Where asserts are compiled in, the assert
+// stops the process. Where they are not, the call writes one error line and returns.
 TEST(TypedPushConstantsDeath, Offset_ExceedsRange) {
-#ifndef _DEBUG
-    GTEST_SKIP() << "Death test relies on debug assertions; skipping in non-debug builds";
-#endif
-    DeviceDesc dd{}; dd.preferredAPI = GraphicsAPI::Vulkan; dd.enableDynamicRendering = true;
-    auto dev = DeviceFactory::CreateDevice(dd);
-    ASSERT_TRUE(dev && dev->Initialize(dd));
+    DeviceDesc deviceDesc{};
+    deviceDesc.preferredAPI = GraphicsAPI::Vulkan;
+    deviceDesc.enableDynamicRendering = true;
+    auto device = DeviceFactory::CreateDevice(deviceDesc);
+    ASSERT_TRUE(device && device->Initialize(deviceDesc));
 
-    std::vector<uint8_t> vs, fs;
-    ASSERT_TRUE(LoadShaderWithFallbacks("triangle.vert.spv", vs));
-    ASSERT_TRUE(LoadShaderWithFallbacks("triangle.frag.spv", fs));
+    std::vector<uint8_t> vertexShader, fragmentShader;
+    ASSERT_TRUE(Tests::ReadSpirvBytes("triangle.vert.spv", vertexShader));
+    ASSERT_TRUE(Tests::ReadSpirvBytes("triangle.frag.spv", fragmentShader));
 
-    PipelineDesc p{}; p.type = PipelineType::Graphics; p.debugName = "PCOffsetDeath";
-    p.vertexShader = vs; p.pixelShader = fs;
-    p.colorAttachmentFormats = { (uint32_t)TextureFormat::RGBA8_UNORM };
+    PipelineDesc pipelineDesc{};
+    pipelineDesc.type = PipelineType::Graphics;
+    pipelineDesc.debugName = "PCOffsetDeath";
+    pipelineDesc.vertexShader = vertexShader;
+    pipelineDesc.pixelShader = fragmentShader;
+    pipelineDesc.colorAttachmentFormats = { (uint32_t)TextureFormat::RGBA8_UNORM };
 
-    PipelineHandle ph = dev->CreatePipeline(p);
-    ASSERT_TRUE(ph.IsValid());
+    PipelineHandle pipeline = device->CreatePipeline(pipelineDesc);
+    ASSERT_TRUE(pipeline.IsValid());
 
-    auto cl = dev->CreateCommandList(IDevice::QueueType::Graphics);
-    cl->Begin();
-    cl->SetPipeline(ph);
+    auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_TRUE(commandList != nullptr);
+    commandList->Begin();
+    commandList->SetPipeline(pipeline);
 
-#if GTEST_HAS_DEATH_TEST
-    PC96 big{};
+#if defined(NDEBUG)
+    PushConstants96 big{};
+    std::vector<std::string> errors;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+        // The 96 bytes fit the 128-byte policy budget, but at offset 64 they end at byte 160.
+        commandList->SetConstants(0, /*offset*/64, sizeof(big), &big);
+    }
+    ASSERT_EQ(errors.size(), 1u) << "the refused write must write one error line";
+    EXPECT_NE(errors[0].find("VulkanCommandList: push constant write refused: 96 bytes at offset 64 end past the 128 "
+                             "bytes that pipeline 'PCOffsetDeath' allows for push constants."),
+              std::string::npos)
+        << errors[0];
+#elif GTEST_HAS_DEATH_TEST
+    PushConstants96 big{};
     // Offset + size = 160 > 128 (should assert)
-    ASSERT_DEATH({ cl->SetConstants(0, /*offset*/64, sizeof(big), &big); }, "exceed");
+    ASSERT_DEATH({ commandList->SetConstants(0, /*offset*/64, sizeof(big), &big); }, "exceed");
 #else
     GTEST_SKIP() << "Death tests not supported";
 #endif
-    cl->End();
+    commandList->End();
 }
 
 TEST(TypedPushConstants, Offset_WithinRange) {
-    DeviceDesc dd{}; dd.preferredAPI = GraphicsAPI::Vulkan; dd.enableDynamicRendering = true;
-    auto dev = DeviceFactory::CreateDevice(dd);
-    if (!dev || !dev->Initialize(dd)) { GTEST_SKIP() << "Device init failed"; }
+    DeviceDesc deviceDesc{};
+    deviceDesc.preferredAPI = GraphicsAPI::Vulkan;
+    deviceDesc.enableDynamicRendering = true;
+    auto device = DeviceFactory::CreateDevice(deviceDesc);
+    if (!device || !device->Initialize(deviceDesc)) {
+        GTEST_SKIP() << "Device init failed";
+    }
 
-    std::vector<uint8_t> vs, fs;
-    if (!LoadShaderWithFallbacks("triangle.vert.spv", vs) || !LoadShaderWithFallbacks("triangle.frag.spv", fs)) {
+    std::vector<uint8_t> vertexShader, fragmentShader;
+    if (!Tests::ReadSpirvBytes("triangle.vert.spv", vertexShader) || !Tests::ReadSpirvBytes("triangle.frag.spv", fragmentShader)) {
         GTEST_SKIP() << "Missing triangle shaders";
     }
 
-    PipelineDesc p{}; p.type = PipelineType::Graphics; p.debugName = "PCOffsetWithin";
-    p.vertexShader = vs; p.pixelShader = fs;
-    p.colorAttachmentFormats = { (uint32_t)TextureFormat::RGBA8_UNORM };
+    PipelineDesc pipelineDesc{};
+    pipelineDesc.type = PipelineType::Graphics;
+    pipelineDesc.debugName = "PCOffsetWithin";
+    pipelineDesc.vertexShader = vertexShader;
+    pipelineDesc.pixelShader = fragmentShader;
+    pipelineDesc.colorAttachmentFormats = { (uint32_t)TextureFormat::RGBA8_UNORM };
 
-    PipelineHandle ph = dev->CreatePipeline(p);
-    ASSERT_TRUE(ph.IsValid());
+    PipelineHandle pipeline = device->CreatePipeline(pipelineDesc);
+    ASSERT_TRUE(pipeline.IsValid());
 
-    auto cl = dev->CreateCommandList(IDevice::QueueType::Graphics);
-    cl->Begin();
-    cl->SetPipeline(ph);
+    auto commandList = device->CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_TRUE(commandList != nullptr);
+    commandList->Begin();
+    commandList->SetPipeline(pipeline);
 
-    PC32 a{}; PC96 b{};
-    cl->SetConstants(0, /*offset*/0, sizeof(a), &a);
-    cl->SetConstants(0, /*offset*/32, sizeof(b), &b); // 32 + 96 = 128 OK
-    cl->End();
+    PushConstants32 lowBlock{};
+    PushConstants96 highBlock{};
+    commandList->SetConstants(0, /*offset*/0, sizeof(lowBlock), &lowBlock);
+    commandList->SetConstants(0, /*offset*/32, sizeof(highBlock), &highBlock); // 32 + 96 = 128 OK
+    commandList->End();
 
     SUCCEED();
 }

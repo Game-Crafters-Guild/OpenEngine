@@ -9,7 +9,7 @@
  * Key Features:
  * - Bindless texture arrays with automatic descriptor allocation
  * - Bindless buffer management with GPU addresses
- * - Descriptor heap management for Vulkan and DirectX 12
+ * - Descriptor management for every backend
  * - Automatic resource binding and dependency tracking
  * - Integration with render graph system
  */

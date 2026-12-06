@@ -67,7 +67,36 @@ file(WRITE "${GE_ENGINE_PACKAGE_AUTHORING_ROOT_FILE}" "${CMAKE_SOURCE_DIR}/Packa
 # the prune never names them — and staged fingerprint dirs the intermediate no
 # longer produces are pruned by the overlay script (they can never load and only
 # accumulate).
+# KINDS: the package module kinds the host loads. The host builds those kinds'
+# prebuilt modules first and the overlay stages only them, so no staged module
+# is of an earlier build (the engine's earlier class layout) or of another kind.
+# One target per kind builds its prebuilt modules and records their prebuilt
+# roots (<package>/<prebuilt subdir>) for the overlay.
+add_custom_target(EnginePackageRuntimePrebuilts)
+add_custom_target(EnginePackageEditorPrebuilts)
+function(ge_engine_package_prebuilts_target kind out_var)
+    if(kind STREQUAL "runtime")
+        set(${out_var} EnginePackageRuntimePrebuilts PARENT_SCOPE)
+    elseif(kind STREQUAL "editor")
+        set(${out_var} EnginePackageEditorPrebuilts PARENT_SCOPE)
+    else()
+        message(FATAL_ERROR "a package module kind is runtime or editor, got '${kind}'")
+    endif()
+endfunction()
 function(ge_stage_packages target_name)
+    cmake_parse_arguments(GESTAGE "" "" "KINDS" ${ARGN})
+    if(NOT GESTAGE_KINDS OR GESTAGE_UNPARSED_ARGUMENTS)
+        message(FATAL_ERROR "ge_stage_packages: takes KINDS <runtime|editor>... and nothing else")
+    endif()
+    set(_prebuilt_roots "")
+    foreach(_kind IN LISTS GESTAGE_KINDS)
+        ge_engine_package_prebuilts_target(${_kind} _prebuilts_target)
+        add_dependencies(${target_name} ${_prebuilts_target})
+        list(APPEND _prebuilt_roots
+            "$<JOIN:$<TARGET_PROPERTY:${_prebuilts_target},GE_PREBUILT_ROOTS>,$<COMMA>>")
+    endforeach()
+    # Comma-joined: a ;-list in a COMMAND argument does not survive MSBuild quoting.
+    list(JOIN _prebuilt_roots "$<COMMA>" _prebuilt_roots)
     add_custom_command(TARGET ${target_name} POST_BUILD
         COMMAND ${CMAKE_COMMAND}
                 -DSRC=${CMAKE_SOURCE_DIR}/Packages
@@ -75,6 +104,7 @@ function(ge_stage_packages target_name)
                 -DMANIFEST_DIR=${CMAKE_BINARY_DIR}/stage-stamps/$<CONFIG>/mirror-manifests
                 -DAUTHORING_ROOT_FILE=${GE_ENGINE_PACKAGE_AUTHORING_ROOT_FILE}
                 -DPREBUILT_DIR=${CMAKE_BINARY_DIR}/PackagesPrebuilt/$<CONFIG>
+                -DPREBUILT_ROOTS=${_prebuilt_roots}
                 -P ${CMAKE_SOURCE_DIR}/cmake/StagePackages.cmake
         COMMENT "Staging Packages next to ${target_name}")
 endfunction()
@@ -167,9 +197,9 @@ function(ge_add_engine_package_module target_name)
         # config that is safe and no scoping that would help.
         target_compile_options(${target_name} PRIVATE /bigobj)
     endif()
-    # The SDK manifest's globaldefs — the source build compiles with them too.
-    target_compile_definitions(${target_name} PRIVATE
-        GLM_FORCE_DEPTH_ZERO_TO_ONE NOMINMAX WIN32_LEAN_AND_MEAN ${_gepkg_defines})
+    # The root's GE_SHARED_COMPILE_DEFINITIONS reach this target as directory definitions.
+    # The SDK manifest writes the same list as globaldefs for the staged-SDK source build.
+    target_compile_definitions(${target_name} PRIVATE ${_gepkg_defines})
     # vcpkg headers (nlohmann via SettingsStore.h, glm, …): the staged-SDK
     # source build gets them from the SDK's vcpkg-include stage; the in-build
     # compile needs the vcpkg installed tree directly (the editor headers pull
@@ -212,10 +242,17 @@ function(ge_add_engine_package_module target_name)
         COMMENT "Staging prebuilt ${GEPKG_MODULE_NAME} into PackagesPrebuilt ($<CONFIG>)")
     add_dependencies(${target_name} GePrebuiltStamp)
 
-    if(NOT TARGET EnginePackagePrebuilts)
-        add_custom_target(EnginePackagePrebuilts)
+    # The overlay tells the kinds apart by prebuilt root, so a root holds one kind.
+    set(_gepkg_root "${GEPKG_PACKAGE}/${GEPKG_PREBUILT_SUBDIR}")
+    get_property(_gepkg_root_kind GLOBAL PROPERTY "GE_ENGINE_PACKAGE_PREBUILT_ROOT_KIND_${_gepkg_root}")
+    if(_gepkg_root_kind AND NOT _gepkg_root_kind STREQUAL GEPKG_KIND)
+        message(FATAL_ERROR "ge_add_engine_package_module: ${_gepkg_root} already holds a ${_gepkg_root_kind}-kind "
+                            "module; give the ${GEPKG_KIND}-kind ${GEPKG_MODULE_NAME} its own PREBUILT_SUBDIR")
     endif()
-    add_dependencies(EnginePackagePrebuilts ${target_name})
+    set_property(GLOBAL PROPERTY "GE_ENGINE_PACKAGE_PREBUILT_ROOT_KIND_${_gepkg_root}" "${GEPKG_KIND}")
+    ge_engine_package_prebuilts_target(${GEPKG_KIND} _gepkg_prebuilts_target)
+    add_dependencies(${_gepkg_prebuilts_target} ${target_name})
+    set_property(TARGET ${_gepkg_prebuilts_target} APPEND PROPERTY GE_PREBUILT_ROOTS "${_gepkg_root}")
 
     # Record for the marker pass (pkg-relative prebuilt subdir, module kind,
     # comma-joined defines — commas survive the list file round-trip).

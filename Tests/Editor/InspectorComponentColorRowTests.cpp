@@ -1,17 +1,16 @@
 // Pins the component color row (InspectorComponentColorRow.h): the member's color, alpha and undo step,
 // the intensity range, the chip's encoding and the label reset.
 //
-// BOUNDARY: the row is built in process over a live World on the Post Process Volume's night tint
-// color and the Sky environment's colors, the picker is a stub that keeps the callbacks and the
-// opening color it is handed, and the click goes through
-// UIElement::DispatchEvent, as in TerrainGrassRootColorRowTests. Hit-testing, UIManager routing and
-// the native picker window are not covered.
+// BOUNDARY: the row is built in process over a live World on the Vignette effect's color and the Sky
+// environment's colors, the picker is a stub that keeps the callbacks and the opening color it is handed,
+// and the click goes through UIElement::DispatchEvent, as in TerrainGrassRootColorRowTests. Hit-testing,
+// UIManager routing and the native picker window are not covered.
 
 #include <gtest/gtest.h>
 
 #include "Inspectors/InspectorComponent/InspectorComponentColorRow.h"
 
-#include "Components/Rendering/PostProcessVolume.h"
+#include "Components/Rendering/PostProcessEffects/VignetteEffect.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -29,7 +28,7 @@
 #include <string>
 
 using namespace GameEngine;
-using Components::PostProcessVolume;
+using Components::VignetteEffect;
 using Components::SkyEnvironment;
 
 namespace
@@ -37,6 +36,12 @@ namespace
 
 constexpr ColorLinear kAuthored{0.25f, 0.5f, 1.0f, 0.5f};
 constexpr std::uint32_t kPickedArgb = 0xFF336699u;
+constexpr std::uint32_t kRedArgb = 0xFFFF0000u;
+constexpr std::uint32_t kGreenArgb = 0xFF00FF00u;
+constexpr std::uint32_t kBlueArgb = 0xFF0000FFu;
+constexpr ColorLinear kRed{1.0f, 0.0f, 0.0f, kAuthored.a};
+constexpr ColorLinear kGreen{0.0f, 1.0f, 0.0f, kAuthored.a};
+constexpr ColorLinear kBlue{0.0f, 0.0f, 1.0f, kAuthored.a};
 
 // One sRGB byte step around linear 0.5, about 0.006, scaled by an intensity of 2: what an sRGB byte
 // encode and decode may move a channel of a color twice as bright as white.
@@ -123,21 +128,21 @@ using SkyRowFixture = ColorRowFixture<SkyEnvironment>;
 TEST(InspectorComponentColorRow, AnAppliedColorLandsInTheMemberAndUndoRestoresIt)
 {
     ECS::World world{nullptr};
-    PostProcessVolume volume{};
-    volume.NightTintColor = kAuthored;
-    const ECS::EntityHandle entity = world.Create(volume).GetHandle();
+    VignetteEffect vignette{};
+    vignette.Color = kAuthored;
+    const ECS::EntityHandle entity = world.Create(vignette).GetHandle();
     Editor::UndoRedoService undo;
     UIElement parent{"div"};
     std::optional<ColorPickerCallbacks> picker;
 
-    InspectorUI::ComponentColorBinding<PostProcessVolume> binding;
+    InspectorUI::ComponentColorBinding<VignetteEffect> binding;
     binding.World = &world;
     binding.Entity = entity;
     binding.Undo = &undo;
     binding.OpenPicker = [&picker](std::uint32_t, float, ColorPickerCallbacks callbacks) { picker = std::move(callbacks); };
-    binding.Color = &PostProcessVolume::NightTintColor;
-    binding.ChangeLabel = "Change Night Tint Color";
-    InspectorUI::AddComponentColorRow<PostProcessVolume>(&parent, "Color", "", std::move(binding));
+    binding.Color = &VignetteEffect::Color;
+    binding.ChangeLabel = "Change Vignette Color";
+    InspectorUI::AddComponentColorRow<VignetteEffect>(&parent, "Color", "", std::move(binding));
 
     Label* value = FindValue(parent, InspectorUI::FormatColorRgb(kAuthored.r, kAuthored.g, kAuthored.b));
     ASSERT_NE(value, nullptr) << "the row does not show the member's color";
@@ -146,7 +151,7 @@ TEST(InspectorComponentColorRow, AnAppliedColorLandsInTheMemberAndUndoRestoresIt
 
     picker->onApply(kPickedArgb, 1.0f);
     const ColorLinear picked = ColorUtils::ArgbToLinear(kPickedArgb);
-    const ColorLinear& applied = world.GetComponent<PostProcessVolume>(entity)->NightTintColor;
+    const ColorLinear& applied = world.GetComponent<VignetteEffect>(entity)->Color;
     EXPECT_FLOAT_EQ(applied.r, picked.r);
     EXPECT_FLOAT_EQ(applied.g, picked.g);
     EXPECT_FLOAT_EQ(applied.b, picked.b);
@@ -155,7 +160,7 @@ TEST(InspectorComponentColorRow, AnAppliedColorLandsInTheMemberAndUndoRestoresIt
 
     ASSERT_EQ(undo.GetUndoCount(), 1u);
     undo.Undo();
-    EXPECT_EQ(world.GetComponent<PostProcessVolume>(entity)->NightTintColor, kAuthored)
+    EXPECT_EQ(world.GetComponent<VignetteEffect>(entity)->Color, kAuthored)
         << "undo did not restore the color from before the picker";
 }
 
@@ -199,10 +204,10 @@ TEST(InspectorComponentColorRow, ThePickerOpensOnTheChipsEncoding)
         << "the picker opens on a different color than the chip";
 }
 
-// A row with the default range of 1 ignores the picker's intensity: the night tint stays within 0 to 1.
+// A row with the default range of 1 ignores the picker's intensity: the vignette color stays within 0 to 1.
 TEST(InspectorComponentColorRow, TheDefaultRangeKeepsThePickedColorWithinOne)
 {
-    ColorRowFixture<PostProcessVolume> row(&PostProcessVolume::NightTintColor, kAuthored, 1.0f);
+    ColorRowFixture<VignetteEffect> row(&VignetteEffect::Color, kAuthored, 1.0f);
     Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kAuthored.r, kAuthored.g, kAuthored.b));
     ASSERT_NE(value, nullptr) << "the row does not show the member's color";
     Press(*value);
@@ -210,7 +215,7 @@ TEST(InspectorComponentColorRow, TheDefaultRangeKeepsThePickedColorWithinOne)
 
     row.Picker.Callbacks->onApply(kPickedArgb, 4.0f);
     const ColorLinear picked = ColorUtils::ArgbToLinear(kPickedArgb);
-    const ColorLinear& applied = row.Component().NightTintColor;
+    const ColorLinear& applied = row.Component().Color;
     EXPECT_FLOAT_EQ(applied.r, picked.r);
     EXPECT_FLOAT_EQ(applied.g, picked.g);
     EXPECT_FLOAT_EQ(applied.b, picked.b);
@@ -235,6 +240,114 @@ TEST(InspectorComponentColorRow, ADoubleClickOnTheLabelResetsTheDefaultAsOneUndo
     ASSERT_EQ(row.Undo.GetUndoCount(), 1u);
     row.Undo.Undo();
     EXPECT_EQ(row.Component().GradientSkyTopColor, kAuthoredTop) << "undo did not restore the color from before the reset";
+}
+
+TEST(InspectorComponentColorRow, PreviewAndApplyResumeAfterRepeatedHistorySettlement)
+{
+    ColorRowFixture<VignetteEffect> row(&VignetteEffect::Color, kAuthored, 1.0f);
+    Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kAuthored.r, kAuthored.g, kAuthored.b));
+    ASSERT_NE(value, nullptr);
+    Press(*value);
+    ASSERT_TRUE(row.Picker.Callbacks.has_value());
+    row.Picker.Callbacks->onValueChanging(kRedArgb, 1.0f);
+    ASSERT_EQ(row.Component().Color, kRed);
+    row.Undo.CommitPendingEdit();
+    row.Undo.MarkSaved(&row);
+
+    row.Picker.Callbacks->onValueChanging(kGreenArgb, 1.0f);
+    EXPECT_EQ(row.Component().Color, kGreen);
+    EXPECT_FALSE(row.Undo.IsAtSavedRevision(&row));
+    row.Undo.CommitPendingEdit();
+    row.Picker.Callbacks->onApply(kBlueArgb, 1.0f);
+    EXPECT_EQ(row.Component().Color, kBlue);
+    row.Undo.CommitPendingEdit();
+    ASSERT_EQ(row.Undo.GetUndoCount(), 3u);
+
+    row.Undo.Undo();
+    EXPECT_EQ(row.Component().Color, kGreen);
+    row.Undo.Undo();
+    EXPECT_EQ(row.Component().Color, kRed);
+    EXPECT_TRUE(row.Undo.IsAtSavedRevision(&row));
+    row.Undo.Undo();
+    EXPECT_EQ(row.Component().Color, kAuthored);
+    row.Undo.Redo();
+    EXPECT_EQ(row.Component().Color, kRed);
+    row.Undo.Redo();
+    EXPECT_EQ(row.Component().Color, kGreen);
+    row.Undo.Redo();
+    EXPECT_EQ(row.Component().Color, kBlue);
+}
+
+TEST(InspectorComponentColorRow, ApplyResumesAfterSettlingAnUnchangedPicker)
+{
+    ColorRowFixture<VignetteEffect> row(&VignetteEffect::Color, kAuthored, 1.0f);
+    Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kAuthored.r, kAuthored.g, kAuthored.b));
+    ASSERT_NE(value, nullptr);
+    Press(*value);
+    ASSERT_TRUE(row.Picker.Callbacks.has_value());
+    row.Undo.CommitPendingEdit();
+    EXPECT_EQ(row.Undo.GetUndoCount(), 0u);
+
+    row.Picker.Callbacks->onApply(kGreenArgb, 1.0f);
+    EXPECT_EQ(row.Component().Color, kGreen);
+    ASSERT_EQ(row.Undo.GetUndoCount(), 1u);
+    row.Undo.Undo();
+    EXPECT_EQ(row.Component().Color, kAuthored);
+    row.Undo.Redo();
+    EXPECT_EQ(row.Component().Color, kGreen);
+}
+
+TEST(InspectorComponentColorRow, CancelRestoresTheColorAtTheLastSettlement)
+{
+    ColorRowFixture<VignetteEffect> row(&VignetteEffect::Color, kAuthored, 1.0f);
+    Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kAuthored.r, kAuthored.g, kAuthored.b));
+    ASSERT_NE(value, nullptr);
+    Press(*value);
+    ASSERT_TRUE(row.Picker.Callbacks.has_value());
+    row.Picker.Callbacks->onValueChanging(kRedArgb, 1.0f);
+    row.Undo.CommitPendingEdit();
+
+    row.Picker.Callbacks->onValueChanging(kGreenArgb, 1.0f);
+    EXPECT_EQ(row.Component().Color, kGreen);
+    row.Picker.Callbacks->onCancel();
+    EXPECT_EQ(row.Component().Color, kRed);
+    EXPECT_FALSE(row.Undo.HasPendingEdit());
+    ASSERT_EQ(row.Undo.GetUndoCount(), 1u);
+    row.Undo.Undo();
+    EXPECT_EQ(row.Component().Color, kAuthored);
+}
+
+TEST(InspectorComponentColorRow, ResumingThePickerSettlesAnotherEditWithoutCancelingIt)
+{
+    ColorRowFixture<VignetteEffect> row(&VignetteEffect::Color, kAuthored, 1.0f);
+    Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kAuthored.r, kAuthored.g, kAuthored.b));
+    ASSERT_NE(value, nullptr);
+    Press(*value);
+    ASSERT_TRUE(row.Picker.Callbacks.has_value());
+    row.Picker.Callbacks->onValueChanging(kRedArgb, 1.0f);
+
+    VignetteEffect otherVignette{};
+    otherVignette.Color = kAuthored;
+    const ECS::EntityHandle other = row.World.Create(otherVignette).GetHandle();
+    auto otherEdit = row.Undo.BeginInteractiveEdit("Other color",
+        InspectorDrag::MakeMultiComponentSnapshotTarget<VignetteEffect>(&row.World, other, {}, nullptr));
+    ASSERT_TRUE(otherEdit);
+    otherEdit.Preview([&row, other] {
+        row.World.GetComponentForWrite<VignetteEffect>(other)->Color = kGreen;
+    });
+
+    row.Picker.Callbacks->onValueChanging(kBlueArgb, 1.0f);
+    EXPECT_EQ(row.Component().Color, kBlue);
+    EXPECT_FALSE(otherEdit);
+    row.Picker.Callbacks->onCancel();
+    EXPECT_EQ(row.Component().Color, kRed);
+    EXPECT_EQ(row.World.GetComponent<VignetteEffect>(other)->Color, kGreen);
+    ASSERT_EQ(row.Undo.GetUndoCount(), 2u);
+    row.Undo.Undo();
+    EXPECT_EQ(row.World.GetComponent<VignetteEffect>(other)->Color, kAuthored);
+    EXPECT_EQ(row.Component().Color, kRed);
+    row.Undo.Undo();
+    EXPECT_EQ(row.Component().Color, kAuthored);
 }
 
 } // namespace

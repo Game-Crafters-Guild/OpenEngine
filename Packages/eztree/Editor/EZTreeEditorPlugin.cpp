@@ -336,49 +336,56 @@ void PreserveCurrentRuntimeState(Components::EZTree& restored, const Components:
     restored.RuntimeMeshGuid = current.RuntimeMeshGuid;
 }
 
-Editor::UndoRedoService::SnapshotTarget MakeTreeSnapshotTarget(const InspectorContext& ctx, const std::string& label)
+// What a tree undo step keeps: the world and the entity, never the Inspector context.
+struct TreeEditTarget
 {
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.debugLabel = label;
+    ECS::World* World = nullptr;
+    ECS::EntityHandle Entity;
+    Editor::EditorChangeNotifications* Notifications = nullptr;
+};
 
-    target.Capture = [ctx](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
+bool CaptureTree(const TreeEditTarget& target, Editor::UndoRedoService::SnapshotTarget::Snapshot& out)
+{
+    auto* tree = target.World ? target.World->GetComponent<Components::EZTree>(target.Entity) : nullptr;
+    if (!tree)
+        return false;
+
+    out.resize(sizeof(Components::EZTree));
+    std::memcpy(out.data(), tree, sizeof(Components::EZTree));
+    return true;
+}
+
+bool ApplyTree(const TreeEditTarget& target, const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
+{
+    if (snapshot.size() != sizeof(Components::EZTree) || !target.World || !target.Entity.IsValid() ||
+        !target.World->IsValid(target.Entity))
+        return false;
+
+    Components::EZTree restored{};
+    std::memcpy(&restored, snapshot.data(), sizeof(Components::EZTree));
+    if (const auto* current = target.World->GetComponent<Components::EZTree>(target.Entity))
+        PreserveCurrentRuntimeState(restored, *current);
+    else
     {
-        auto* tree = ctx.World ? ctx.World->GetComponent<Components::EZTree>(ctx.Entity) : nullptr;
-        if (!tree)
-            return false;
+        restored.RuntimeOptionsHash = 0;
+        restored.RuntimeMaterialHash = 0;
+        restored.RuntimeMeshHandleId = 0;
+    }
 
-        out.resize(sizeof(Components::EZTree));
-        std::memcpy(out.data(), tree, sizeof(Components::EZTree));
-        return true;
-    };
+    target.World->AddComponentImmediate(target.Entity, restored);
+    return true;
+}
 
-    target.Apply = [ctx](const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot) -> bool
-    {
-        if (snapshot.size() != sizeof(Components::EZTree) || !ctx.World || !ctx.Entity.IsValid() || !ctx.World->IsValid(ctx.Entity))
-            return false;
+void NotifyTree(const TreeEditTarget& target, Editor::EditorChangeNotifications::ChangeKind kind)
+{
+    if (target.Notifications)
+        target.Notifications->NotifyComponentChange<Components::EZTree>(target.World, target.Entity, kind);
+}
 
-        Components::EZTree restored{};
-        std::memcpy(&restored, snapshot.data(), sizeof(Components::EZTree));
-        if (const auto* current = ctx.World->GetComponent<Components::EZTree>(ctx.Entity))
-            PreserveCurrentRuntimeState(restored, *current);
-        else
-        {
-            restored.RuntimeOptionsHash = 0;
-            restored.RuntimeMaterialHash = 0;
-            restored.RuntimeMeshHandleId = 0;
-        }
-
-        ctx.World->AddComponentImmediate(ctx.Entity, restored);
-        return true;
-    };
-
-    target.Notify = [ctx](Editor::EditorChangeNotifications::ChangeKind kind)
-    {
-        if (ctx.ChangeNotifications)
-            ctx.ChangeNotifications->NotifyComponentChange<Components::EZTree>(ctx.World, ctx.Entity, kind);
-    };
-
-    return target;
+Editor::UndoRedoService::SnapshotTarget MakeTreeSnapshotTarget(const InspectorContext& ctx)
+{
+    return Editor::UndoRedoService::SnapshotTarget(TreeEditTarget{ctx.World, ctx.Entity, ctx.ChangeNotifications},
+                                                   &CaptureTree, &ApplyTree, &NotifyTree);
 }
 
 using TreeInteractiveEdit = std::optional<Editor::UndoRedoService::InteractiveEdit>;
@@ -388,7 +395,7 @@ void EnsureTreeInteractiveEdit(const InspectorContext& ctx, const std::string& u
     if (edit.has_value() || !ctx.Undo)
         return;
 
-    auto activeEdit = ctx.Undo->BeginInteractiveEdit(undoName, MakeTreeSnapshotTarget(ctx, undoName));
+    auto activeEdit = ctx.Undo->BeginInteractiveEdit(undoName, MakeTreeSnapshotTarget(ctx));
     if (activeEdit)
         edit.emplace(std::move(activeEdit));
 }
@@ -625,12 +632,7 @@ TreeMaskWind BuildTreeMaskWind(ECS::World& world,
     Engine::Renderer::ResolvedWind worldWind = BuildTreeMaskBaseWindWorld(tree.Options, worldTransform);
     if (tree.Options.wind.enabled)
     {
-        const Mathematics::Vector3 treePosition = worldTransform.GetPosition() - Mathematics::WorldPosition{};
-        worldWind = Engine::Renderer::WindVolumeResolver::ResolveAt(world,
-                                                                    treePosition.x,
-                                                                    treePosition.y,
-                                                                    treePosition.z,
-                                                                    worldWind);
+        worldWind = Engine::Renderer::WindVolumeResolver::ResolveAt(world, worldTransform.GetPosition(), worldWind);
     }
     const Engine::Renderer::ResolvedWind localWind = TreeMaskWorldWindToLocal(worldWind, worldTransform);
 

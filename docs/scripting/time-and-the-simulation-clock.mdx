@@ -1,6 +1,6 @@
 ---
 title: Time and the simulation clock
-description: The frame clock and the fixed-step simulation clock of a world, which one a system runs on, and how pause, time scale and the render blend work.
+description: The frame clock and the fixed-step simulation clock of a world, which one a system runs on, how pause, time scale and the render blend work, and which systems run in the editor's edit mode.
 sidebar:
   order: 10
 ---
@@ -40,7 +40,7 @@ public:
 ::::tab[C#]
 
 :::caution[C# binding pending]
-No managed call yet for the clock or the cadence; use `World::GetSimulationClock()` and `ECS::SystemCadence` from C++. Tracked as https://github.com/Game-Crafters-Guild/OpenEngine/issues/86.
+No managed cadence yet: a C# system runs once per frame, after the engine's systems of the frame. Its `OnUpdate` or `Execute` delta is the gameplay frame time: the frame delta, at most 0.25 s, times the time scale. It is 0 while the game is paused. This is the same in the editor's Play and in a built game. A C# system cannot ask for the real frame delta yet (a native system can, with `SystemTime::Real`), so a pause menu that a C# system animates with its delta stops while the game is paused. Use `ECS::SystemCadence` from C++. Tracked as [OpenEngine issue #86](https://github.com/Game-Crafters-Guild/OpenEngine/issues/86).
 :::
 
 ::::
@@ -53,7 +53,17 @@ No managed call yet for the clock or the cadence; use `World::GetSimulationClock
 
 The simulation systems run as one block, once per step. The block runs after every frame system that a simulation system depends on, and before every frame system that depends on a simulation system. Inside the block, the dependencies between the simulation systems give the order. When a simulation system depends on a frame system that depends on another simulation system, the systems after that frame system run in a second block. Each block runs once per step and sees the same ticks. `AddParallelSystem` takes frame systems only.
 
+A deferred change that a simulation system asks for, such as `DestroyEntity`, `AddComponent` or `RemoveComponent`, takes effect at the end of its step, so the next step and the frame systems after the block see it. A deferred change of a frame system takes effect at the end of the next step or at the start of the next frame, whichever comes first.
+
 The physics step is a simulation system: physics advances once per step. The physics writeback is a frame system after it.
+
+Navigation agents also move on the simulation clock. The path solves and the agent movement run once per step, after the physics writeback of the frame, so the same ticks give the same agent places at any frame rate. A frame system after them draws each agent between its places at the last two steps by the alpha, so the agent moves smoothly on every frame. The drawn agent trails its place in the simulation by less than one step. A simulation system that needs an agent's place reads `NavigationAgentState::StepPosition` while `HasStepPosition` is set, not the agent's `Transform`:
+
+```cpp title="Read an agent's place in a simulation system"
+const auto* state = world.GetComponent<Components::NavigationAgentState>(guard);
+if (state && state->HasStepPosition)
+    Patrol(state->StepPosition); // the place after the last step, the same at any frame rate
+```
 
 A frame system gets gameplay time unless its class declares real time:
 
@@ -67,7 +77,7 @@ public:
 
 | Time | `deltaTime` of a frame system | Pick it when |
 |---|---|---|
-| `Gameplay` (the default) | The frame delta, at most 0.25 s, times the time scale. It is 0 while the game is paused. | The system moves gameplay things or gameplay time: animation, particles, agents, the time of day. |
+| `Gameplay` (the default) | The frame delta, at most 0.25 s, times the time scale. It is 0 while the game is paused. | The system moves gameplay things or gameplay time: animation, particles, the time of day. |
 | `Real` | The frame delta. | The system must keep working while the game is paused: an editor tool, a fly camera, an authoring delay. |
 
 A simulation system always gets the fixed step.
@@ -81,17 +91,77 @@ A simulation system always gets the fixed step.
 
 The scene's physics settings set the clock when physics starts: Fixed Time Step is the step length and Max Sub Steps is the most steps in a frame. The clock refuses a Fixed Time Step of 0 or less with an error in the log and keeps its step; Max Sub Steps of 0 or less keeps the clock's step cap. When physics starts, the clock also starts again at tick 0, so every play session steps the same ticks for the same frame deltas.
 
+### The tick at which the game starts
+
+The first simulation step that sees the startup scene of a built game, or the open scene in the editor's Play, is tick 1:
+
+- In a built game, the startup scene starts the clock again at tick 0 in the frame it is built. The frames that load it do not count. A native system's `OnStart` sees tick 0. A run with `--headless --fixed-fps` therefore steps the same ticks from the startup scene in every run, however long the load takes.
+- In the editor's Play, physics starts the clock at tick 0 in the first frame of Play. `OnStart` runs before that frame, so the tick that it reads is not defined.
+- A scene that a game loads later, or first in a game with no startup scene, keeps the tick of the world, unless the scene was saved with a tick (see [Saves](#saves)).
+
 ### Pause and time scale
+
+A game reads and sets the simulation clock of its world. A setter, `Pause`, or `Resume` takes effect when the clock next advances, at the start of the frame's system pass. A C# system runs in that pass, in the editor's Play and in a built game, so its change takes effect in the next frame. For code that runs before the pass, the change takes effect in the same frame. This code includes a native user system, in a built game and in the editor's Play, and a `[PlayModeTick]` method in the editor's Play. A scene load and the start of physics keep the time scale and the pause.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Slow motion, and a pause menu that keeps it"
+ECS::SimulationClock& clock = world.GetSimulationClock();
+clock.SetTimeScale(0.5);
+clock.Pause(ECS::SimulationClock::PauseSource::Game);
+bool paused = clock.IsPaused();
+clock.Resume(ECS::SimulationClock::PauseSource::Game); // the time scale is still 0.5
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Slow motion, and a pause menu that keeps it"
+using GameEngine.Scripting;
+
+SimulationClock.SetTimeScale(0.5);
+SimulationClock.Pause();
+bool paused = SimulationClock.IsPaused();
+SimulationClock.Resume(); // the time scale is still 0.5
+```
+
+The static class `SimulationClock` acts on the clock of the primary world: the world that the editor plays in and that the Player runs. The reads are `GetTick`, `GetStepsThisFrame`, `GetStepInFrame`, `GetAlpha`, `GetFixedDeltaSeconds`, `GetMaxStepsPerFrame`, `GetTimeScale`, and `IsPaused`. The setters are `SetTimeScale`, `SetFixedDeltaSeconds`, and `SetMaxStepsPerFrame`. `Pause` and `Resume` act on the game's pause. Call the setters, `Pause`, and `Resume` from the main thread, outside a job. A call from another thread or from a job throws `EngineCallException`.
+
+::::
+:::::
 
 | Call | Effect |
 |---|---|
-| `SetTimeScale(scale)` | Multiplies the frame delta: 1 is real time, 0.5 is slow motion, 2 is twice as fast. A negative value is refused. |
-| `SetTimeScale(0.0)` | The pause: the clock runs no step, and every frame system with gameplay time gets a delta of 0, so animation, timelines, value curves, particles, navigation agents, the time of day and the ocean waves hold. The alpha stays, so bodies hold their blended poses. The frame systems still run, so the camera and the UI keep working. To resume, set the scale the game used before. The editor's Pause button sets 0; Resume and Stop set the scale back. |
-| `SetFixedDeltaSeconds(seconds)` | Sets the step length. A value of 0 or less is refused. |
-| `SetMaxStepsPerFrame(steps)` | Sets the most steps in a frame. 0 is refused. |
+| `SetTimeScale(scale)` | Multiplies the frame delta: 1 is real time, 0.5 is slow motion, 2 is twice as fast. A negative or infinite value is refused. |
+| `SetTimeScale(0.0)` | Stops simulated time: the clock runs no step, and every frame system with gameplay time gets a delta of 0, so animation, timelines, value curves, particles, the time of day and the ocean waves hold. The alpha stays, so bodies and navigation agents hold their blended poses. The frame systems still run, so the camera and the UI keep working. |
+| `Pause(SimulationClock::PauseSource::Game)` | The pause: simulated time stops as with a time scale of 0, and the time scale stays. `Resume(SimulationClock::PauseSource::Game)` ends it, and `IsPaused()` reads it. The pause is not counted: one `Resume` ends it, however many times `Pause` was called. The game and the editor's Pause button each have their own pause, and the clock runs only when neither pauses it. The editor's Resume ends only the editor's pause. Stop ends both pauses. |
+| `SetFixedDeltaSeconds(seconds)` | Sets the step length. A value of 0 or less, or infinite, is refused. |
+| `SetMaxStepsPerFrame(steps)` | Sets the most steps in a frame. 0 is refused. `GetMaxStepsPerFrame()` reads it. A very large cap with a very small step makes one frame run that many steps (the default of 4 is safe). |
+
+A setter returns false when the clock refuses the value, and the clock keeps the value that it had. Play in the editor ends with the clock as it was when play started. Stop puts back the step length, the step cap, and the time scale, and it ends the game's pause and the editor's pause. The next Play starts from that clock.
 
 The same frame deltas give the same steps and the same ticks, so a run fed the recorded frame deltas of another run steps the same way.
 
 ### Saves
 
-A C++ game save keeps the tick. Set `SceneWriteOptions::writeSimulationTick` when you call `Scene::WriteSceneFile`. The `[scene]` header then holds `simulation_tick=<tick>`. A load through the scene loader clears the world and restores that tick through `SimulationClock::Restore`, and so does any other load that clears the world. Counts in ticks (AI schedules, cooldowns, timers) then continue from the saved values. An additive load keeps the tick of the world it loads into. A scene saved without the option keeps the world's tick on load, and an authored scene leaves the option off. When physics starts, it sets the tick to 0, so load a save after the first frame of the session, as a save menu does. C# has no call yet to save a scene with the tick or to read the clock; use the C++ calls above.
+A C++ game save keeps the tick. Set `SceneWriteOptions::writeSimulationTick` when you call `Scene::WriteSceneFile`. The `[scene]` header then holds `simulation_tick=<tick>`. A load through the scene loader clears the world and restores that tick through `SimulationClock::Restore`, and so does any other load that clears the world. Counts in ticks (AI schedules, cooldowns, timers) then continue from the saved values. An additive load keeps the tick of the world it loads into. A scene saved without the option keeps the world's tick on load, and an authored scene leaves the option off. When physics starts, it sets the tick to 0, and so does the startup scene of a built game: load a save after the startup scene, as a save menu does. C# has no call yet to save a scene with the tick. Use the C++ calls above.
+
+## Edit mode and Play
+
+A system runs in the editor's edit mode and in Play, unless its class declares that it runs only in Play:
+
+```cpp title="A system that runs only in Play"
+class GuardPatrolSystem : public ECS::ISystem
+{
+public:
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+};
+```
+
+| Runs in | Runs | Pick it when |
+|---|---|---|
+| `EditAndPlay` (the default) | In the editor's edit mode, in Play, and in a built game. | The system shows the scene as it is authored: rendering, terrain, an editor preview. |
+| `PlayOnly` | In the editor from Play to Stop, also while Play is paused, and always in a built game. | The system changes the scene as the game plays. In edit mode, a save would write what it changed. |
+
+The engine's physics, animation, timeline, animation graph, value curve and audio systems run only in Play, and so do the C# systems. The editor's Pause also stops physics, audio and the C# systems. The declaration applies to a system that a module adds to the schedule or that `AddSystem` adds. `AddParallelSystem` takes only systems that run in edit mode and in Play. A [native user system](./native-user-systems.mdx) has its own path and also runs only in Play.

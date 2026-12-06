@@ -1,0 +1,30 @@
+#version 450
+
+// Test-only probe for the MSAA depth resolve (DepthResolveCenterShaderTests): evaluates
+// Includes/depth_resolve_center.glsl on the device, so the tests measure the shipped GLSL.
+//
+// Each query is three vec4 slots: slot0 = (sample count, depth 0, depth 1, depth 2),
+// slot1 = depths 3 to 6, slot2.x = depth 7; the probe writes the resolved depth to slot2.y.
+
+#include "Includes/depth_resolve_center.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer ProbeData { vec4 slots[]; } uData;
+
+layout(push_constant) uniform ProbePC
+{
+    vec4 counts; // x = query count
+} pc;
+
+void main()
+{
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= uint(pc.counts.x))
+        return;
+    vec4 a = uData.slots[q * 3u];
+    vec4 b = uData.slots[q * 3u + 1u];
+    vec4 c = uData.slots[q * 3u + 2u];
+    float depths[kDepthResolveMaxSamples] = float[kDepthResolveMaxSamples](a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x);
+    uData.slots[q * 3u + 2u].y = GE_DepthAtPixelCenter(depths, int(a.x));
+}

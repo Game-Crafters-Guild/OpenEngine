@@ -1,7 +1,9 @@
 #include "Engine/Rendering/Pipeline/Nodes/TemporalFxaaNode.h"
 
 #include "Engine/Rendering/AntiAliasing.h"
+#include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 
 #include "Logger/Logger.h"
@@ -181,7 +183,8 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
 
     // Match depth to the same raster domain as the LDR input. The upscale
     // crossing reconstructs ViewOutputDepth for display-resolution consumers.
-    RenderGraph::RGTexture depthResolved = d.ViewDepthResolved;
+    RenderGraph::RGTexture depthResolved =
+        spatial ? RenderGraph::RGTexture{} : d.ResolveTexture(Names::View::DepthResolved);
     if (d.ViewOutputDepth.IsValid() && w == d.OutputWidth && h == d.OutputHeight &&
         (d.RenderWidth != d.OutputWidth || d.RenderHeight != d.OutputHeight))
     {
@@ -233,9 +236,11 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
     rgbaDesc.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess) |
                      static_cast<uint32_t>(TextureUsage::ShaderResource);
 
-    // POOL-backed output: FinalCopy (a FullscreenShader) binds its input by
-    // physical handle at declare time, which only pool/imported textures have.
+    // Pool-backed: FinalCopy binds its input by physical handle at declaration.
+    // RenderTarget: FinalCopy can publish this image as FinalColor, and hosts
+    // attach FinalColor as a color target.
     TextureDesc outDesc = rgbaDesc;
+    outDesc.usage |= static_cast<uint32_t>(TextureUsage::RenderTarget);
     outDesc.persistent = true;
     outDesc.debugName = "FXAA.Output";
     const RenderGraph::RGTexture outColor =
@@ -336,12 +341,13 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
     {
         FxaaResolveParamsCPU params{};
         // UNJITTERED matrices: reprojection must be phase-stable so a static
-        // camera maps a pixel to itself exactly (else the image crawls).
-        const GameEngine::Rendering::Matrix4x4 invVp = GameEngine::Mathematics::Inverse(state->CurrCamera.viewProj);
+        // camera maps a pixel to itself exactly (else the image crawls). The relative
+        // frame keeps that true far from the world origin.
+        const TemporalReprojection reprojection =
+            ResolveReprojection(state->CurrCamera, state->PrevCamera, state->PrevValid);
+        const GameEngine::Rendering::Matrix4x4 invVp = GameEngine::Mathematics::Inverse(reprojection.CurrentViewProj);
         std::memcpy(params.InvViewProj, invVp.Data(), sizeof(float) * 16);
-        std::memcpy(params.PrevViewProj,
-                    (state->PrevValid ? state->PrevCamera.viewProj : state->CurrCamera.viewProj).Data(),
-                    sizeof(float) * 16);
+        std::memcpy(params.PrevViewProj, reprojection.PreviousViewProj.Data(), sizeof(float) * 16);
         params.Extent[0] = static_cast<float>(w);
         params.Extent[1] = static_cast<float>(h);
         params.Extent[2] = 1.0f / static_cast<float>(w);
@@ -453,6 +459,12 @@ bool TemporalFxaaNode::ComputeHistoryValid(uint64_t historyFrame, uint32_t prevW
     const bool historyWritten = historyFrame > 0ull;
     const bool extentStable = prevWidth == width && prevHeight == height;
     return historyWritten && extentStable && prevCameraValid && !historyFresh;
+}
+
+TemporalReprojection TemporalFxaaNode::ResolveReprojection(const Rendering::CameraData& current,
+                                                           const Rendering::CameraData& previous, bool previousValid)
+{
+    return ResolveTemporalReprojection(current, previousValid ? previous : current);
 }
 
 TemporalFxaaNode::~TemporalFxaaNode()

@@ -2,8 +2,8 @@
 
 #include "PageStreaming/PageStore/PageStoreReader.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "NonInheritedFile.h"
 #include "PageStore/PageStoreSerialization.h"
 
@@ -74,7 +74,7 @@ std::string WriteTerrainContainer(const std::filesystem::path& target, std::span
     std::filesystem::create_directories(target.parent_path(), ec);
     const std::filesystem::path temp = FileSystem::MakeTemporarySiblingPath(target);
     bool written = false;
-    if (std::FILE* out = OpenNonInheritedFile(temp, NonInheritedFileMode::CreateWrite))
+    if (std::FILE* out = OpenNonInheritedFile(temp, NonInheritedFileMode::CreateWrite, ec))
     {
         written = Write(out, kContainerMagic) && Write(out, kPageStoreFormatVersion) &&
                   Write(out, static_cast<uint32>(fields.size()));

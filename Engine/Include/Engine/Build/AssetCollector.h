@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AssetCore/Asset.h"
+#include "AssetCore/DepEdge.h"
 #include "AssetCore/GUID.h"
 #include "Engine/Build/ShipRules.h"
 #include "Types/FlatMap.h"
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -15,6 +17,7 @@
 namespace GameEngine {
 
 class AssetManager;
+class AssetRegistry;
 struct ResolvedPackage;
 
 /// A single entry in the build asset manifest.
@@ -30,6 +33,9 @@ struct AssetManifestEntry
     // into that package's own .assetmanifest — each mount stays an independent
     // GUID namespace in the shipped game. Empty is treated as "project".
     std::string sourceAlias;
+    // The edges that the collection read from the file. Set for every Scene and Prefab entry: the texture
+    // cook reads which textures the file names as a terrain heightmap from them.
+    std::optional<std::vector<DepEdge>> dependencyEdges;
 
     // Future baking fields (reserved, not populated yet):
     // std::string processorId;        // e.g. "TextureCompressor", "MeshOptimizer"
@@ -73,15 +79,15 @@ public:
     /// Everything a game export ships from the mounted sources, on every target (the
     /// desktop BuildPipeline and the Web export): the walk from `scenePaths` and from each
     /// project asset whose ship rule (ShipRules: its own kv rule, else the folder files under
-    /// `projectAssetRoot`) is Always (the project's shippable content when the walks find nothing,
-    /// and the shippable files under `projectAssetRoot` when the registry holds none), the render
-    /// pipeline `renderPipelinePath` names, the runtime humanoid profile, the default game UI font
-    /// and the UI module's control assets.
+    /// `projectAssetRoot`) is Always, the render pipeline `renderPipelinePath` names, the runtime
+    /// humanoid profile, the default game UI font and the UI module's control assets.
     /// Every entry passed IsShippableContent, and no project entry is Never. False with
     /// `outError` set (one sentence per line) when a folder file or a stored rule is not valid, a
     /// scene in the list or an engine default is Never, a walk reaches a Never asset (the sentence
-    /// names the chain), or the humanoid profile or the font cannot ship; `outWarnings` receives
-    /// what ships incomplete, and each asset whose own Never rule keeps it out of an Always folder.
+    /// names the chain), the scenes and the Always assets give nothing to ship (the text names the
+    /// scene list, each listed scene the registry does not hold, and each listed scene that never
+    /// ships, with the reason), or the humanoid profile or the font cannot ship. `outWarnings`
+    /// receives what ships incomplete, and each asset whose own Never rule keeps it out of an Always folder.
     bool CollectGameContent(const std::vector<std::string>& scenePaths, const std::string& renderPipelinePath,
                             const std::filesystem::path& projectAssetRoot, AssetManifest& outManifest,
                             std::vector<std::string>& outWarnings, std::string& outError);
@@ -89,15 +95,25 @@ public:
     /// The ship rules the last CollectGameContent read, so later export steps check against the same rules.
     const ShipRules& GetShipRules() const { return m_ShipRules; }
 
+    /// The ship rules of an export: the folder rules and the own asset rules that the store of `sourceAlias`, mounted
+    /// at `sourceRoot`, holds (ShipRules::LoadForExport). Adds a sentence to `outErrors` for each rule that is not
+    /// valid, and one when rules exist and the export's root `ruleRoot` is not `sourceRoot`; the export fails on any.
+    static ShipRules LoadShipRules(const AssetRegistry& registry, std::string_view sourceAlias,
+                                   const std::filesystem::path& ruleRoot, const std::filesystem::path& sourceRoot,
+                                   std::vector<std::string>& outErrors);
+
+    /// The assets of `sourceAlias`, mounted at `sourceRoot`, that ship by an Always rule of `rules`: shippable content
+    /// (IsShippableContent), sorted by path. Adds a line to `outWarnings` for each asset whose own Never rule keeps it
+    /// out of an Always folder. Reads only the registry, so it can run on a job.
+    static std::vector<GUID> FindAlwaysShipped(const AssetRegistry& registry, std::string_view sourceAlias,
+                                               const ShipRules& rules, const std::filesystem::path& sourceRoot,
+                                               std::vector<std::string>& outWarnings);
+
     /// Build a manifest by walking transitive dependencies from scene roots.
     AssetManifest CollectFromScenes(const std::vector<std::string>& scenePaths);
 
-    /// Fallback: include all assets from the PROJECT source only (never the editor
-    /// mount). Use when dependency tracking is incomplete (script-loaded assets, etc.).
-    AssetManifest CollectAllAssets();
-
     // Runtime auto-import can need the default without an authored dependency
-    // edge. Append it after project fallback collection, with its real identity.
+    // edge. Append it after the project's collection, with its real identity.
     bool CollectRuntimeHumanoidProfile(AssetManifest& manifest);
 
     /// Append the default game UI font (GameUIHost::kDefaultFontPath). The Player reads it by
@@ -164,7 +180,8 @@ private:
         std::filesystem::path Root;
     };
 
-    // Which nodes of a walk read their edges from the file again instead of from the registry.
+    // Which nodes of a walk read their edges from the file again instead of from the registry. A scene or
+    // prefab is always read from its file.
     enum class EdgeRefresh : uint8_t
     {
         Root,
@@ -177,12 +194,13 @@ private:
     // Walks from every shippable project asset whose ship rule is Always. Adds a line to `outWarnings`
     // for each asset whose own Never rule keeps it out of an Always folder.
     void CollectAlwaysShipped(AssetManifest& manifest, std::vector<std::string>& outWarnings);
-    // The canonical path of a project asset relative to the project root; empty for other mounts.
-    std::string ProjectRelativePath(const GUID& guid);
-    // The path a ship error shows for `guid`: project-relative, else the mount path.
-    std::string DisplayPath(const GUID& guid);
+    // The display paths from the walk's root to `node`. `reachedFrom` holds the asset whose edge first reached
+    // each node.
+    std::vector<std::string> ChainTo(const FlatMap<GUID, GUID>& reachedFrom, const GUID& node);
     bool IsNeverShipped(const GUID& guid);
     bool TryAddAsset(const GUID& guid, AssetManifest& manifest);
+    // The edges read from the file of `guid` in this collection: the file is read once.
+    const std::vector<DepEdge>& FreshEdges(const GUID& guid);
     static uint64_t ComputeContentHash(const AssetMetadata& meta);
 
     AssetManager& m_AssetManager;
@@ -195,8 +213,9 @@ private:
     // The project's ship rules while CollectGameContent runs, and the errors they raise.
     ShipRules m_ShipRules;
     std::vector<std::string> m_ShipErrors;
-    // Edges read from the file in this collection (EdgeRefresh::EveryNode), so each file is read once.
-    FlatMap<GUID, Vector<GUID>> m_FreshEdges;
+    // Edges read from the file in this collection (every scene and prefab, every node of an EdgeRefresh::EveryNode
+    // walk), so each file is read once. CollectFromScenes starts a collection and clears it.
+    FlatMap<GUID, std::vector<DepEdge>> m_FreshEdges;
 };
 
 } // namespace GameEngine

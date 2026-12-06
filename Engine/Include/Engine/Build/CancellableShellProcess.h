@@ -19,19 +19,19 @@ struct EnvironmentEdit;
 // Result of running a shell command through CancellableShellProcess.
 struct ShellProcessResult
 {
-    int         exitCode = -1;  // process exit code; -1 if the process never started
-    std::string output;         // shell Run and RunProcessCaptured only: merged child
-                                // output (stderr is included when the caller
-                                // redirects with "2>&1"); the argv Run leaves it empty
+    static constexpr int kNotStarted = -1;  // the exitCode of a process that never started
+    int         exitCode = kNotStarted;  // process exit code; kNotStarted if the process never started (POSIX RunProcessCaptured: 127)
+    std::string output;         // merged output of the shell Run (with "2>&1"), RunProcessCaptured and
+                                // BuildPipeline::RunProcess; the argv Run leaves it empty
     bool        cancelled = false;  // true if the child was terminated by cancellation
-    std::string stderrTail;     // argv Run only: the last kProcessStderrTailBytes of stderr
-    std::size_t overlongStdoutLines = 0;  // argv Run only: stdout lines dropped for
+    std::string stderrTail;     // argv Run only: the last kProcessStderrTailBytes of stderr; empty when
+                                // ProcessLaunch::StderrJoinsStdout
+    std::size_t overlongStdoutLines = 0;  // argv Run only: lines of the line stream dropped for
                                           // exceeding kMaxProcessStdoutLineBytes
+    std::string startError;     // argv Run only: why the program did not start and the fix, when PATH holds its
+                                // name only as a command script or a given path is refused; else empty
 };
 
-/// The largest stdin payload the argv Run() accepts: 10 MiB. A larger payload is
-/// refused before anything is spawned.
-inline constexpr std::size_t kMaxProcessStdinBytes = 10u * 1024u * 1024u;
 /// The longest stdout line the argv Run() hands to its line callback: 1 MiB. A longer
 /// line is dropped whole and counted in ShellProcessResult::overlongStdoutLines, never
 /// cut, so a line-framed parser never sees a truncated record.
@@ -42,9 +42,9 @@ inline constexpr std::size_t kProcessStderrTailBytes = 16u * 1024u;
 /// What the argv overload of CancellableShellProcess::Run() starts.
 struct ProcessLaunch
 {
-    /// The program to run. Without a path separator, Windows searches the editor's
-    /// directory, the current directory, the system directories and then PATH, and
-    /// appends only ".exe" (so an npm ".cmd" shim is not found); POSIX searches PATH.
+    /// The program to run. A bare name starts the first native program in the absolute folders of the child's PATH, with
+    /// Environment applied (Platform::FindPrograms), never one in the current folder. A path with a folder starts the
+    /// file that it names; on Windows only a full path of a native program or an app alias, never a script.
     std::string Executable;
     /// Passed to the child verbatim, one argv entry each; no shell parses them.
     std::vector<std::string> Arguments;
@@ -53,14 +53,19 @@ struct ProcessLaunch
     /// Applied in order to this process's environment to form the child's; a name
     /// that is empty or holds '=' refuses the launch.
     std::vector<Platform::EnvironmentEdit> Environment;
-    /// Written to the child's stdin, which is then closed; empty gives the child an
-    /// immediate end of input. At most kMaxProcessStdinBytes.
+    /// Written to the child's stdin while its output is read, then the stdin is closed; empty gives an immediate end of
+    /// input. Off Windows, Run() writes it from its own poll loop and starts no thread; on Windows a thread writes it.
+    /// What the child has not read when it exits is dropped.
     std::string StdinPayload;
+    /// When true, the child's stderr is its stdout pipe: `onLine` gets the lines of both streams in the order the
+    /// child wrote them, and ShellProcessResult::stderrTail stays empty. When false, `onLine` gets stdout only.
+    bool StderrJoinsStdout = false;
 };
 
-// Runs an executable directly (no shell), captures merged stdout/stderr, and
-// waits for it to exit. The executable is resolved by the platform when it does
-// not contain a path separator.
+// Runs an executable directly (no shell), captures merged stdout/stderr, and waits for it to exit. A name without
+// a folder is searched as ProcessLaunch::Executable states, in this process's PATH. On POSIX a file that the
+// system cannot run (text without a "#!" line, an empty file) does not start: the child exits 127 with no output, and
+// no shell runs it.
 //
 // Arguments are passed to the child verbatim (no shell parsing), so paths and
 // other values containing spaces or shell metacharacters need no quoting and
@@ -73,13 +78,28 @@ ShellProcessResult RunProcessCaptured(const std::string& executable,
                                       const std::vector<std::string>& arguments,
                                       std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
 
-// Runs a child process with live output streaming and cooperative cancellation:
-// a shell command (editor build steps, cmake/dotnet; one instance backs one
-// BuildPipeline) or an executable with literal arguments, environment edits and
-// a stdin payload (the AI Assistant's CLI sessions). Run() executes on the
-// caller's worker thread and blocks until the child exits; Kill() may be called
-// concurrently from any thread (e.g. a UI "Cancel" button) to terminate the
-// in-flight child.
+/// The interpreter that FindPythonExecutable found, or why it found none.
+struct PythonExecutableSearch
+{
+    std::filesystem::path Executable;  ///< Empty when there is no usable interpreter.
+    std::string Error;                 ///< The cause and the fix, for the user; empty when Executable is set.
+};
+
+/// The Python 3 interpreter that engine tools start: GE_PYTHON when it is not empty (an error when it
+/// is relative or not a file), else the first Python program that Platform::FindPrograms finds in PATH (on macOS,
+/// the package-manager prefixes first), never a Windows app execution alias. Starts no process.
+PythonExecutableSearch FindPythonExecutable();
+
+#if !defined(_WIN32)
+/// The PATH for a tool's child (ProcessLaunch::Environment): the package-manager folders that a Finder-launched
+/// Editor's PATH lacks (/opt/homebrew/bin, /usr/local/bin, /usr/bin, /bin), then this process's PATH.
+/// Declared only off Windows, as its folder list is.
+std::string PathWithPackageManagerFolders();
+#endif
+
+// Runs a child process with live output and cancellation: an executable with literal arguments (the export's
+// tools, the AI Assistant's CLI sessions) or a shell command for a step that needs the shell. Run() blocks on the
+// caller's thread; Kill() may be called from any thread.
 class CancellableShellProcess
 {
 public:
@@ -89,23 +109,17 @@ public:
     CancellableShellProcess(const CancellableShellProcess&) = delete;
     CancellableShellProcess& operator=(const CancellableShellProcess&) = delete;
 
-    // Execute `command` via the platform shell (cmd /C on Windows, /bin/sh -c on
-    // POSIX), capturing merged output. `onLine`, when set, is invoked once per
-    // completed output line (without the trailing newline). `shouldCancel` is
-    // polled periodically; when it returns true — or Kill() is called — the child
-    // is terminated and the result holds whatever output was captured so far.
+    // Runs `command` through the platform shell (cmd /C on Windows, /bin/sh -c on POSIX) in `workingDirectory`, which
+    // cmd.exe searches first for a bare name (empty inherits this process's), and merges its output. `onLine` gets each
+    // line without its ending; `shouldCancel` is polled, and true or Kill() ends the child with the output so far.
     ShellProcessResult Run(const std::string& command,
+                           const std::filesystem::path& workingDirectory,
                            std::function<bool()> shouldCancel,
                            std::function<void(const std::string& line)> onLine);
 
-    /// Runs `launch.Executable` directly (no shell) and blocks until it exits. Each
-    /// completed stdout line, without its line ending ("\n" or "\r\n"), goes to
-    /// `onLine` and is not kept; stderr never reaches `onLine` and is kept as the
-    /// result's `stderrTail`. Lines longer than kMaxProcessStdoutLineBytes
-    /// are dropped and counted. `shouldCancel` and Kill() stop the child as for the
-    /// shell Run(). A payload above kMaxProcessStdinBytes, an invalid environment
-    /// edit, or a failed spawn (a missing executable or working directory) returns
-    /// `exitCode == -1` without running anything.
+    /// Runs `launch.Executable` with no shell until it exits; each stdout line (and stderr line when StderrJoinsStdout) goes to `onLine` without its line ending,
+    /// a line over kMaxProcessStdoutLineBytes is dropped and counted, and stderrTail keeps the end of stderr when it is not joined. exitCode is kNotStarted when it cannot start (off Windows
+    /// also for a file it cannot run). A throw from `onLine` kills and reaps the child off Windows; on Windows it ends this process, or with no payload leaves the child running.
     ShellProcessResult Run(const ProcessLaunch& launch,
                            std::function<bool()> shouldCancel,
                            std::function<void(const std::string& line)> onLine);
@@ -115,10 +129,14 @@ public:
     void Kill();
 
 private:
+    // The runner tests read m_ThreadStarts through CancellableShellProcessTestAccess.
+    friend struct CancellableShellProcessTestAccess;
+
     void TerminateChildLocked();  // call with m_HandleMutex held
 
     std::mutex        m_HandleMutex;        // guards the live child handle/pid
     std::atomic<bool> m_KillRequested{false};
+    std::size_t       m_ThreadStarts = 0;   // threads that Run() started on this object; only Run() changes it
 
 #if defined(_WIN32)
     void* m_ProcessHandle = nullptr;        // HANDLE; nullptr when idle

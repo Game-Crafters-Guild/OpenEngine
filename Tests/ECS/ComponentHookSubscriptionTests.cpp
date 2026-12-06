@@ -16,8 +16,16 @@ using namespace GameEngine::ECS;
 struct Resource { int Value = 0; };
 int released = 0;
 EntityHandle observed{};
+const World* observedWorld = nullptr;
+uint64 observedWorldId = 0;
 void Release(Resource& resource) { released += resource.Value; }
 void ReleaseWithEntity(EntityHandle entity, Resource& resource) { observed = entity; Release(resource); }
+void ReleaseWithWorld(const World& world, EntityHandle entity, Resource& resource)
+{
+    observedWorld = &world;
+    observedWorldId = world.GetWorldId();
+    ReleaseWithEntity(entity, resource);
+}
 
 ComponentHookToken Register(World& world, ComponentHookKind kind, bool entityAware)
 {
@@ -62,7 +70,7 @@ EntityHandle CreateAndDestroy(World& world, int value)
 
 class ComponentHookSubscription : public testing::Test
 {
-    void SetUp() override { released = 0; observed = {}; }
+    void SetUp() override { released = 0; observed = {}; observedWorld = nullptr; observedWorldId = 0; }
 };
 
 TEST_F(ComponentHookSubscription, SameCallbackReplacementInvalidatesOldTokenForAllSixOverloads)
@@ -80,7 +88,7 @@ TEST_F(ComponentHookSubscription, SameCallbackReplacementInvalidatesOldTokenForA
             EXPECT_EQ(released, 3);
             if (entityAware)
             {
-                EXPECT_EQ(observed.id, entity.id);
+                EXPECT_EQ(observed, entity);
             }
             EXPECT_TRUE(world.UnregisterComponentHook(current));
             CreateAndDestroy(world, 7);
@@ -102,7 +110,7 @@ TEST_F(ComponentHookSubscription, ScopesDetachAllSixOverloads)
                 EXPECT_EQ(released, 3);
                 if (entityAware)
                 {
-                    EXPECT_EQ(observed.id, entity.id);
+                    EXPECT_EQ(observed, entity);
                 }
             }
             CreateAndDestroy(world, 7);
@@ -219,6 +227,7 @@ TEST_F(ComponentHookSubscription, NullCallbacksDoNotReplaceExistingRegistration)
     World world(nullptr);
     void (*plain)(Resource&) = nullptr;
     void (*aware)(EntityHandle, Resource&) = nullptr;
+    void (*worldAware)(const World&, EntityHandle, Resource&) = nullptr;
     world.RegisterOnAdd<Resource>(Release);
     world.RegisterOnSet<Resource>(Release);
     world.RegisterOnRemove<Resource>(Release);
@@ -228,14 +237,83 @@ TEST_F(ComponentHookSubscription, NullCallbacksDoNotReplaceExistingRegistration)
     EXPECT_FALSE(world.RegisterOnSet<Resource>(aware));
     EXPECT_FALSE(world.RegisterOnRemove<Resource>(plain));
     EXPECT_FALSE(world.RegisterOnRemove<Resource>(aware));
+    EXPECT_FALSE(world.RegisterOnRemove<Resource>(worldAware));
     EXPECT_FALSE(world.SubscribeOnAdd<Resource>(plain));
     EXPECT_FALSE(world.SubscribeOnAdd<Resource>(aware));
     EXPECT_FALSE(world.SubscribeOnSet<Resource>(plain));
     EXPECT_FALSE(world.SubscribeOnSet<Resource>(aware));
     EXPECT_FALSE(world.SubscribeOnRemove<Resource>(plain));
     EXPECT_FALSE(world.SubscribeOnRemove<Resource>(aware));
+    EXPECT_FALSE(world.SubscribeOnRemove<Resource>(worldAware));
     CreateAndDestroy(world, 3);
     EXPECT_EQ(released, 9);
+}
+
+TEST_F(ComponentHookSubscription, WorldAwareRemoveSubscriptionReceivesWorldDetachesAndOutlivesWorld)
+{
+    World first(nullptr), second(nullptr);
+    auto firstScope = first.SubscribeOnRemove<Resource>(ReleaseWithWorld);
+    auto secondScope = second.SubscribeOnRemove<Resource>(ReleaseWithWorld);
+    EXPECT_TRUE(firstScope);
+    EXPECT_TRUE(secondScope);
+
+    // Component removal delivers the owning world, entity handle, and payload.
+    auto removedEntity = first.Create();
+    removedEntity.Set(Resource{3});
+    first.ProcessCommands();
+    const EntityHandle removedHandle = removedEntity.GetHandle();
+    removedEntity.Remove<Resource>();
+    first.ProcessCommands();
+    EXPECT_EQ(observedWorld, &first);
+    EXPECT_EQ(observedWorldId, first.GetWorldId());
+    EXPECT_EQ(observed, removedHandle);
+    EXPECT_EQ(released, 3);
+
+    // Entity destruction in another world delivers that world's identity and payload.
+    observedWorld = nullptr;
+    observedWorldId = 0;
+    observed = {};
+    const EntityHandle destroyedHandle = CreateAndDestroy(second, 4);
+    EXPECT_EQ(observedWorld, &second);
+    EXPECT_EQ(observedWorldId, second.GetWorldId());
+    EXPECT_EQ(observed, destroyedHandle);
+    EXPECT_EQ(released, 7);
+
+    // Resetting the subscription detaches the hook so later removals do not fire it.
+    firstScope.Reset();
+    EXPECT_FALSE(firstScope);
+    observedWorld = nullptr;
+    observedWorldId = 0;
+    observed = {};
+    CreateAndDestroy(first, 9);
+    EXPECT_EQ(observedWorld, nullptr);
+    EXPECT_EQ(observedWorldId, 0u);
+    EXPECT_EQ(observed, EntityHandle{});
+    EXPECT_EQ(released, 7);
+    secondScope.Reset();
+    EXPECT_FALSE(secondScope);
+
+    // A world-aware subscription safely outlives its world while world destruction still runs cleanup.
+    ScopedSubscription outlivingScope;
+    std::uintptr_t transientAddress = 0;
+    uint64 transientWorldId = 0;
+    EntityHandle transientHandle{};
+    {
+        World transient(nullptr);
+        transientAddress = reinterpret_cast<std::uintptr_t>(&transient);
+        transientWorldId = transient.GetWorldId();
+        outlivingScope = transient.SubscribeOnRemove<Resource>(ReleaseWithWorld);
+        EXPECT_TRUE(outlivingScope);
+        auto entity = transient.Create(Resource{5});
+        transient.ProcessCommands();
+        transientHandle = entity.GetHandle();
+    }
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(observedWorld), transientAddress);
+    EXPECT_EQ(observedWorldId, transientWorldId);
+    EXPECT_EQ(observed, transientHandle);
+    EXPECT_EQ(released, 12);
+    outlivingScope.Reset();
+    EXPECT_FALSE(outlivingScope);
 }
 
 TEST_F(ComponentHookSubscription, ImagePinEndsWhenScopeResets)

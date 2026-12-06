@@ -1,10 +1,9 @@
 #include "Thumbnails/SimpleThumbnailProvider.h"
 
+#include "AssetCore/AssetTypes.h"
 #include "Logger/Logger.h"
 #include "Thumbnails/AssetThumbnailHandler.h"
 #include "Types/PathUtils.h"
-
-#include <cctype>
 
 namespace GameEngine {
 
@@ -20,12 +19,6 @@ static bool IsModelExtension(const std::filesystem::path& p)
 {
     auto ext = LowerCaseExtension(p);
     return ext == ".fbx" || ext == ".obj" || ext == ".gltf" || ext == ".glb" || ext == ".dae" || ext == ".3ds";
-}
-
-static bool IsAudioExtension(const std::filesystem::path& p)
-{
-    auto ext = LowerCaseExtension(p);
-    return ext == ".wav" || ext == ".mp3" || ext == ".ogg" || ext == ".flac" || ext == ".aac";
 }
 
 static bool IsVideoExtension(const std::filesystem::path& p)
@@ -66,7 +59,7 @@ std::string SimpleThumbnailProvider::GetOrRequest(const std::filesystem::path& a
 
     const bool isImage = IsImageExtension(assetPath);
     const bool isModel = IsModelExtension(assetPath);
-    const bool isAudio = IsAudioExtension(assetPath);
+    const bool isAudio = GetAssetTypeFromExtension(LowerCaseExtension(assetPath)) == AssetType::Audio;
     const bool isVideo = IsVideoExtension(assetPath);
     if (isImage && !m_AssetsRoot.empty()) {
         auto rel = std::filesystem::relative(assetPath, m_AssetsRoot, ec);

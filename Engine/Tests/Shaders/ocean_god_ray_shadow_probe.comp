@@ -1,5 +1,5 @@
 #version 450
-// Test-only: SampleGodRayShadow (Ocean/ocean_god_ray_shadow.glsl) for one world position per invocation, the way
+// Test-only: SampleGodRayShadow (Ocean/ocean_god_ray_shadow.glsl) for one position per invocation, the way
 // ocean_underwater.frag calls it. results[i].x is the sun's visibility at the position.
 layout(local_size_x = 1) in;
 
@@ -9,7 +9,7 @@ layout(local_size_x = 1) in;
 
 struct ProbeSample
 {
-    vec4 positionWS; // xyz = the world position in fp32, as the overlay rebuilds it
+    vec4 positionWS; // xyz = the position in the view's ocean frame, as the overlay rebuilds it
     vec4 viewDepth;  // x = the linear view depth of the position
 };
 

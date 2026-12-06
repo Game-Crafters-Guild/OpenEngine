@@ -5,8 +5,14 @@
 #include "TerrainECS/TerrainHandleHygiene.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainHeightFunction/TerrainHeightFunctionInstances.h"
+#include "AtlasTileNormal.h"
+#include "CameraTeleportWindow.h"
+#include "CoarseTileStandInSplat.h"
 #include "TerrainFieldUploader.h"
 #include "TerrainSkyline.h"
+#include "TerrainRowBands.h"
+#include "Ground/GroundPoints.h"
+#include "TileStreamDebug.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassAlpha.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassAuthoredBits.h"
 #include "TerrainECS/TerrainRenderFeature.h"
@@ -14,10 +20,10 @@
 #include "TerrainECS/TerrainRenderedViews.h"
 #include "TerrainECS/TileStreamingManager.h"
 #include "TerrainECS/AtlasResidencyController.h"
-#include "TerrainECS/AtlasTileNormal.h"
 #include "TerrainECS/TerrainSizingPlan.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainHeightPageDriver.h"
+#include "TerrainECS/TerrainHeightSource.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainPageFeature.h"
 #include "TerrainECS/PageLevelRule.h"
@@ -31,6 +37,7 @@
 #include "Components/Transform.h"
 #include "Components/Name.h"
 #include "ECS/Components.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 #include "Engine/Rendering/SunGlareRenderFeature.h"
@@ -46,6 +53,7 @@
 #include "Core/CpuProfiler.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -98,19 +106,9 @@ TerrainTextureDeclarer MakeTerrainTextureDeclarer(Engine::Renderer::RenderServic
 // so the CPU's UV phase is computed against the same divisor the fragment tiles with.
 constexpr double kFallbackMaterialTiling = 10.0;
 
-// Author a terrain's four channel-role materials into this frame's table and point its params
-// at them. Each terrain APPENDS kTerrainLayerRoleCount consecutive records and stores their
-// ABSOLUTE table indices, so a terrain that is later dropped from the params array strands its own
-// records instead of shifting everyone else's — the index is never re-derived from a terrain's
-// position in either array.
-//
-// `library` is the terrain's parsed material library, or nullptr for a terrain that has none (or
-// whose library has not arrived yet). Role r takes the entry holding the slot ID the terrain binds
-// to that role. A role whose slot no entry holds falls back to the built-in material for that role.
-//
-// This is the single resolve of a terrain's authored materials. Both terrain domains and the grass
-// read the record it produces, so a texture cannot be bound for one consumer and missing for
-// another, which is exactly what two independent resolves used to allow.
+// Append the terrain's four role materials to this frame's table and store their absolute indices in
+// `params`, so a dropped terrain strands only its own records. A role with no library entry for its slot
+// takes the built-in material. Both terrain domains and the grass read this one record.
 void AppendTerrainMaterials(Terrain::TerrainGPUParams& params,
                             std::vector<Terrain::TerrainMaterialRecord>& table,
                             const Components::Terrain& terrain,
@@ -349,12 +347,9 @@ void WriteGrassParams(Terrain::TerrainGPUParams& params,
         Terrain::TerrainGrassCanopyOcclusionDepth(params, grass ? grass->CanopyShade : 0.0f);
 }
 
-// The quarantine depth must be >= the frames the GPU can have in flight (triple-buffered worst
-// case), so a slot freed this frame is never handed to a new tile while an in-flight frame still
-// samples it (Risk 2). The slot budget itself is no longer a fixed 36 — DeriveAtlasSlotCount scales
-// the resident window to the terrain's tile grid (VRAM-capped), so a large world (her 400-tile
-// 10240 m terrain) gets a proportionally larger detail window instead of a small island in a coarse
-// sea (design §6, revised for large terrains). GE_TERRAIN_ATLAS_SLOTS still overrides outright.
+// The quarantine depth is at least the frames in flight, so a freed slot never goes to a new tile while a
+// frame still samples it. DeriveAtlasSlotCount sizes the resident window to the tile grid (VRAM-capped);
+// GE_TERRAIN_ATLAS_SLOTS overrides it.
 
 // Out-of-window fallback height (normalized [0,1], before HeightScale) for a tile with no
 // resident slot (design §8 Risk 3). A flat representative plane — never a hole, continuous,
@@ -369,7 +364,7 @@ constexpr float32 kAtlasCoarseFallbackNormalized = 0.5f;
 // thread). framesInFlight sets the Risk-2 quarantine depth.
 void DriveAtlasResidency(AtlasResidencyController& ctrl, const TiledTerrainData& tiled,
                          const TiledRenderExtent& extent,
-                         const std::vector<Mathematics::Vector3>& cameras,
+                         std::span<const Mathematics::WorldPosition> eyes,
                          uint32 slotOverride, uint32 framesInFlight, uint64 frame,
                          float32 deltaSeconds, float32 fadeSeconds)
 {
@@ -386,6 +381,9 @@ void DriveAtlasResidency(AtlasResidencyController& ctrl, const TiledTerrainData&
     ctrl.Configure(tileRes, slots, framesInFlight, tilesX, tilesZ, /*logSignals*/ true, fadeSeconds);
 
     const float32 tileSize = tiled.Config.TileWorldSize;
+    // The tile centers are measured from the 32-bit corner, where the tiles draw; the eyes are exact.
+    const float32 cornerX = tiled.Corner().Float32X();
+    const float32 cornerZ = tiled.Corner().Float32Z();
     std::vector<AtlasResidentTile> resident;
     resident.reserve(tiled.Tiles.size());
     for (const auto& [coord, tilePtr] : tiled.Tiles)
@@ -395,14 +393,14 @@ void DriveAtlasResidency(AtlasResidencyController& ctrl, const TiledTerrainData&
         if (coord.X < 0 || coord.Z < 0 ||
             coord.X >= static_cast<int32>(tilesX) || coord.Z >= static_cast<int32>(tilesZ))
             continue;
-        const float32 cx = tiled.WorldOriginX + (static_cast<float32>(coord.X) + 0.5f) * tileSize;
-        const float32 cz = tiled.WorldOriginZ + (static_cast<float32>(coord.Z) + 0.5f) * tileSize;
+        const float32 cx = cornerX + (static_cast<float32>(coord.X) + 0.5f) * tileSize;
+        const float32 cz = cornerZ + (static_cast<float32>(coord.Z) + 0.5f) * tileSize;
         float32 bestSq = 0.0f;
         bool haveCam = false;
-        for (const auto& cam : cameras)
+        for (const Mathematics::WorldPosition& eye : eyes)
         {
-            const float32 dx = cx - cam.x;
-            const float32 dz = cz - cam.z;
+            const float32 dx = static_cast<float32>(cx - eye.X);
+            const float32 dz = static_cast<float32>(cz - eye.Z);
             const float32 d = dx * dx + dz * dz;
             bestSq = haveCam ? std::min(bestSq, d) : d;
             haveCam = true;
@@ -429,9 +427,15 @@ uint32 PlanetRenderTerrain(TerrainService& service, const Components::Terrain& t
 
 } // namespace
 
-TerrainExtractionSystem::TerrainExtractionSystem(Engine::Renderer::RenderServices* renderServices)
-    : m_RenderServices(renderServices), m_GrassFieldUploader(std::make_unique<TerrainFieldUploader>(GrassFieldUploadDesc())),
-      m_ColorMapUploader(std::make_unique<TerrainFieldUploader>(ColorMapUploadDesc()))
+TerrainExtractionSystem::TerrainExtractionSystem(Engine::Renderer::RenderServices* renderServices,
+                                                 const StreamingConfig& streamingConfig)
+    : m_RenderServices(renderServices),
+      m_StreamingConfig(streamingConfig),
+      m_GrassFieldUploader(std::make_unique<TerrainFieldUploader>(GrassFieldUploadDesc())),
+      m_ColorMapUploader(std::make_unique<TerrainFieldUploader>(ColorMapUploadDesc())),
+      m_GroundPoints(std::make_unique<GroundPoints>()),
+      m_CameraTeleport(std::make_unique<CameraTeleportWindow>(m_StreamingConfig.TeleportThreshold,
+                                                              m_StreamingConfig.TeleportFullDetailWait))
 {
     // GE_TERRAIN_ATLAS_SLOTS overrides the derived resident-slot budget — the soak lever that
     // forces eviction churn by shrinking the window below the tile count.
@@ -490,8 +494,29 @@ const CoarseTileStandIn& TerrainExtractionSystem::ResolveCoarseStandIn(const Ter
     if (tile.CoarseStandIn &&
         tile.CoarseStandIn->Matches(tileRes, tileWorldSize, heightScale, tile.HeightfieldVersion))
         return *tile.CoarseStandIn;
-    BuildCoarseTileStandIn(tile.Heightfield, tileRes, tileWorldSize, heightScale, m_CoarseStandInScratch);
+    BuildCoarseTileStandIn(tile.Heightfield(), tileRes, tileWorldSize, heightScale, m_CoarseStandInScratch);
     return m_CoarseStandInScratch;
+}
+
+void TerrainExtractionSystem::UploadAtlasNormalEdgeStrips(TerrainRenderFeature& feature, TerrainHandle handle,
+                                                          const AtlasGeometry& geometry,
+                                                          std::span<const AtlasNormalEdgeStrip> strips,
+                                                          TileCoord arrival, bool logStrips)
+{
+    for (const AtlasNormalEdgeStrip& strip : strips)
+    {
+        const AtlasSlotUploadRect rect =
+            PackTileEditRegionIntoSlot(m_AtlasEditScratch, strip.Tile->Normalmap.data(), 4u, geometry, strip.Slot,
+                                       strip.MinX, strip.MinZ, strip.MaxX, strip.MaxZ);
+        if (rect.Width > 0)
+            feature.UploadAtlasNormalSlotRegion(handle, m_AtlasEditScratch.data(), rect.Width, rect.Height,
+                                                rect.DstTexelX, rect.DstTexelY);
+        if (logStrips)
+            Logger::Log::Info("Terrain.AtlasSurface tile=({},{}) slot={} src=edge-normal rect=({},{},{},{}) "
+                              "after=({},{})",
+                              strip.Coord.X, strip.Coord.Z, strip.Slot, strip.MinX, strip.MinZ, strip.MaxX,
+                              strip.MaxZ, arrival.X, arrival.Z);
+    }
 }
 
 void TerrainExtractionSystem::ForgetDestroyedSizeRefusals(const ECS::World& world)
@@ -577,13 +602,12 @@ void TerrainExtractionSystem::PublishSunGlareSkyline(ECS::World& world)
     {
         float32 tangent = Engine::Renderer::SunGlareRenderFeature::kNoSkyline;
         const Rendering::CameraData* camera = m_RenderServices->Views().FindCameraData(view.cameraId);
-        const Mathematics::Vector3 eye =
-            camera ? Mathematics::Vector3(camera->cameraPos.x, camera->cameraPos.y, camera->cameraPos.z)
-                   : Mathematics::Vector3{};
+        const Mathematics::WorldPosition eyePosition =
+            camera ? Engine::Renderer::CameraEye(*camera) : Mathematics::WorldPosition{};
         // The terrain under the eye, resolved every frame rather than cached: the query is a view of
         // the height pages, valid until their next Update. The skyline takes coarse answers
         // (AcceptCoarse), so a far ridge reads the pinned level the GPU draws there.
-        const SurfaceHeightQuery ground = camera ? ResolveSurfaceHeightQuery(world, eye) : SurfaceHeightQuery{};
+        const SurfaceHeightQuery ground = camera ? ResolveSurfaceHeightQuery(world, eyePosition) : SurfaceHeightQuery{};
         if (ground.IsValid())
         {
             ViewSkylineState& state = m_ViewSkylines.GetOrInsert(view.id);
@@ -591,7 +615,7 @@ void TerrainExtractionSystem::PublishSunGlareSkyline(ECS::World& world)
             if (!state.Skyline)
                 state.Skyline = std::make_unique<TerrainSkyline>();
             const float32 answered = state.Skyline->Tangent(
-                ground, eye,
+                ground, eyePosition,
                 settings.scatteringSunDir[0], settings.scatteringSunDir[2], kSkylineMarchDistance, kSkylineMarchStep,
                 kSkylineAngularTolerance);
             if (answered != TerrainSkyline::kNoSkyline)
@@ -640,36 +664,37 @@ void TerrainExtractionSystem::PublishInDrawnTerrainOrder(const ECS::World& world
                                                          std::vector<TerrainInstanceInfo>& infos,
                                                          std::vector<Terrain::TerrainGPUParams>& params)
 {
-    // One params entry per published terrain: both vectors take the same order.
-    std::vector<uint32> order(entities.size());
-    std::iota(order.begin(), order.end(), 0u);
-    std::stable_sort(order.begin(), order.end(),
+    // One row of each list per published terrain: the three lists take the same order. The ordered rows go back
+    // into the caller's lists, so each list keeps its storage.
+    assert(drawOrder.size() == entities.size() && infos.size() == entities.size() &&
+           params.size() == entities.size() && "drawOrder, entities, infos and params have one row per terrain");
+    DrawOrderScratch& scratch = m_DrawOrderScratch;
+    scratch.Positions.resize(entities.size());
+    std::iota(scratch.Positions.begin(), scratch.Positions.end(), 0u);
+    std::stable_sort(scratch.Positions.begin(), scratch.Positions.end(),
                      [drawOrder](uint32 a, uint32 b) { return drawOrder[a] < drawOrder[b]; });
-    std::vector<ECS::EntityHandle> orderedEntities;
-    std::vector<TerrainInstanceInfo> orderedInfos;
-    std::vector<Terrain::TerrainGPUParams> orderedParams;
-    orderedEntities.reserve(order.size());
-    orderedInfos.reserve(order.size());
-    orderedParams.reserve(order.size());
-    for (const uint32 position : order)
+    scratch.Entities.clear();
+    scratch.Infos.clear();
+    scratch.Params.clear();
+    for (const uint32 position : scratch.Positions)
     {
-        orderedEntities.push_back(entities[position]);
-        orderedInfos.push_back(std::move(infos[position]));
-        orderedParams.push_back(params[position]);
+        scratch.Entities.push_back(entities[position]);
+        scratch.Infos.push_back(std::move(infos[position]));
+        scratch.Params.push_back(params[position]);
     }
-    entities = std::move(orderedEntities);
-    infos = std::move(orderedInfos);
-    params = std::move(orderedParams);
+    std::ranges::copy(scratch.Entities, entities.begin());
+    std::ranges::move(scratch.Infos, infos.begin());
+    std::ranges::copy(scratch.Params, params.begin());
 
     const ECS::EntityHandle drawn = entities.empty() ? ECS::EntityHandle{} : entities.front();
-    const bool changed = drawn.id != m_LoggedDrawnTerrain.id || entities.size() != m_LoggedActiveTerrainCount;
+    const bool changed = drawn != m_LoggedDrawnTerrain || entities.size() != m_LoggedActiveTerrainCount;
     m_LoggedDrawnTerrain = drawn;
     m_LoggedActiveTerrainCount = entities.size();
     if (!changed || entities.size() < 2)
         return;
     const auto* name = world.GetComponent<Components::Name>(drawn);
     Logger::Log::Info("Terrain: {} active terrains; only one draws: '{}' (entity {}). The others are not drawn",
-                      entities.size(), name ? name->View() : std::string_view{}, drawn.index);
+                      entities.size(), name ? name->View() : std::string_view{}, drawn.ToString());
 }
 
 void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
@@ -681,6 +706,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     auto* terrainService = TerrainService::TryGet();
     if (!terrainService)
         return;
+    const TerrainService::CallerScope caller(terrainService, "TerrainExtraction");
 
     // Before anything reads or integrates into a tiled slot: a teardown outside this
     // system (scene close, entity delete, component remove) recycles the slot index
@@ -690,7 +716,8 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     // The height functions no terrain asked for since the last frame and no base holds.
     terrainService->GetHeightFunctionInstances().ReleaseUnused();
 
-    // Last tick's bakes and tile arrivals set the height range the untouched default rows follow.
+    // The untouched default rows follow the planar terrains' composed height range: a new base, a Height Scale
+    // change or a height modifier edit moves it when the modifier system's evaluation of it lands.
     PlaceProvisionedSurfaceRules(world);
 
     PublishSunGlareSkyline(world);
@@ -731,20 +758,19 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     // atlas mid-session (a resize past the unified ceiling).
     const uint64 atlasFrame = ++m_AtlasFrameCounter;
 
-    // Tiles stream and pages are requested for the views the pipeline renders. The material table is
-    // shared by every view, so it takes the render-origin sector of the first such view.
-    const TerrainRenderedViews renderedViews = TerrainRenderedViews::Collect(m_RenderServices->Views());
-    const std::vector<Mathematics::Vector3>& viewCameraPositions = renderedViews.CameraPositions;
+    // Tiles stream and pages are requested for the views the pipeline renders that draw this world's terrain.
+    // The material table is shared by every view, so it takes the render-origin sector of the first such view.
+    m_RenderedViews.Collect(m_RenderServices->Views(), world.GetWorldId());
+    const TerrainRenderedViews& renderedViews = m_RenderedViews;
     const std::vector<PageRequestCamera>& pageViews = renderedViews.PageCameras;
     const Mathematics::Vector3 viewDirection = renderedViews.Direction;
-    const float32 maxViewFarClip = renderedViews.MaxFarClip;
     const float32 pageFocalScale = renderedViews.PageFocalScale;
+    const bool cameraTeleport = m_CameraTeleport->Update(
+        renderedViews.ViewIds, renderedViews.CameraEyes, &m_RenderServices->Views(), deltaTime);
 
-    // Assert that the modifier system is not concurrently accessing terrain data.
-    terrainService->AssertNoModifierAccess();
-
-    // The dynamic bodies' CPU height windows, before the terrains' page requests read them.
-    terrainService->GetTerrainPages().GatherBodyWindows(world);
+    // The ground points' CPU height windows, before the terrains' page requests read them.
+    m_GroundPoints->Gather(world);
+    terrainService->GetTerrainPages().SetGroundPoints(m_GroundPoints->List());
 
     std::vector<TerrainInstanceInfo> activeInfos;
     std::vector<ECS::EntityHandle> activeEntities; // the entity of each activeInfos row
@@ -752,7 +778,8 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     std::vector<Terrain::TerrainGPUParams> paramsArray;
     // Every terrain's four channel-role materials, concatenated. Params entries name records in
     // here by absolute index, so the two are built and published as one unit.
-    std::vector<Terrain::TerrainMaterialRecord> materialTable;
+    std::vector<Terrain::TerrainMaterialRecord>& materialTable = m_MaterialTable;
+    materialTable.clear();
     // The relief of every Flat planar terrain this tick (one walk over the Global volumes).
     const std::optional<GeneratedNoiseRelief> generatedNoise = ResolveGeneratedNoiseRelief(world);
 
@@ -767,12 +794,11 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 GE_CPU_PROFILE_SCOPE("Terrain.PlanetHeightPages");
                 const auto* name = world.GetComponent<Components::Name>(entity);
                 const auto* relief = world.GetComponent<Components::TerrainPlanetRelief>(entity);
-                RequestPlanetHeightPages(*terrainService, *device, entity.id,
-                                         worldXf.GetPosition() - Mathematics::WorldPosition{},
-                                         PlanetRenderTerrain(*terrainService, terrain),
+                RequestPlanetHeightPages(*terrainService, *device, entity,
+                                         worldXf.GetPosition(), PlanetRenderTerrain(*terrainService, terrain),
                                          name ? name->View() : std::string_view{}, terrain,
-                                         relief ? *relief : Components::TerrainPlanetRelief{}, viewCameraPositions,
-                                         pageViews, pageFocalScale);
+                                         relief ? *relief : Components::TerrainPlanetRelief{},
+                                         renderedViews.CameraEyes, pageViews, pageFocalScale);
             }
 
             // Grass placement is planar-only (TerrainGrassSupportsDomain): the compute roots blades
@@ -785,13 +811,12 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             const auto* grass =
                 grassOn && Components::TerrainGrassSupportsDomain(terrain.Domain) ? grassComp : nullptr;
 
-            // Entity position is the center of the terrain.
-            // Compute the corner origin for GPU params and patch selection.
+            // Entity position is the center of the terrain. The GPU params and the patch selection take
+            // the 32-bit corner, the one the tiled data stores (TiledTerrainData::SetCorner).
             const Mathematics::Vector3 center = worldXf.GetPosition() - Mathematics::WorldPosition{};
-            const float32 centerX = center.x;
-            const float32 centerZ = center.z;
-            const float32 worldX = centerX - terrain.SizeX * 0.5f;
-            const float32 worldZ = centerZ - terrain.SizeZ * 0.5f;
+            const TerrainCorner corner(worldXf.GetPosition(), terrain.SizeX, terrain.SizeZ);
+            const float32 worldX = corner.Float32X();
+            const float32 worldZ = corner.Float32Z();
 
             // Derive config from user-facing parameters.
             const auto desired = Terrain::TerrainConfig::FromSamplesPerMeter(
@@ -819,6 +844,10 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 TiledTerrainHandle tiledHandle{terrain.TiledTerrainHandle, terrain.TiledTerrainGeneration};
                 auto* tiled = terrainService->GetTiledTerrainData(tiledHandle);
 
+                // A set whose config differs from its component (a size or density edit that waits to settle) streams
+                // with its old config, and its streaming jobs compose nothing.
+                bool tiledConfigMatches = true;
+
                 // Detect config changes and handle them with minimal disruption.
                 // Patch grid size is a service-internal constant now, so only a
                 // resolution, size or base change forces a rebuild.
@@ -842,8 +871,10 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     const TiledTerrainEdit edit = terrainService->CompareTiledTerrainConfig(tiled->Config, terrain,
                                                                                            generatedNoise);
                     const bool baseChanged = edit.BaseChanged;
+                    tiledConfigMatches = !edit.BaseChanged && !edit.Structural();
                     if (StepTiledReprovision(m_ReprovisionDebounce, tiledHandle.Index, edit,
-                                             terrain.SamplesPerMeter, terrain.SizeX, terrain.SizeZ,
+                                             Terrain::ClampSamplesPerMeter(terrain.SamplesPerMeter),
+                                             terrain.SizeX, terrain.SizeZ,
                                              kReprovisionSettleFrames))
                     {
                         // Full recreation needed — resolution changes require new
@@ -877,6 +908,13 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                         terrain.TiledTerrainGeneration = 0;
                         tiled = nullptr;
                         tiledHandle = {};
+                    }
+                    else
+                    {
+                        // Live StreamingRadius edits apply in place without rebuilding the tile set.
+                        tiled->Config.StreamingRadius = ResolveTiledStreamingRadius(
+                            tiled->Config.WorldSizeX, tiled->Config.WorldSizeZ, tiled->Config.HeightScale,
+                            tiled->Config.PatchGridSize, tiled->Config.LODRangeScale, terrain.StreamingRadius);
                     }
                 }
 
@@ -922,8 +960,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     if (!tiled)
                         return;
 
-                    tiled->WorldOriginX = worldX;
-                    tiled->WorldOriginZ = worldZ;
+                    tiled->SetCorner(terrain, worldXf);
                     tiledHandle = newHandle;
 
                     LOG_INFO("TiledTerrain: origin=({},{}) tileSize={} tiles={}x{} res={} lod={} streamR={}",
@@ -937,10 +974,6 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 // Record the live generation of this slot index so a teardown that does
                 // not run through this system is still detected on a later tick.
                 m_TiledSlotGeneration[tiledHandle.Index] = tiledHandle.Generation;
-
-                // Update world origin if entity moved.
-                tiled->WorldOriginX = worldX;
-                tiled->WorldOriginZ = worldZ;
 
                 if (reuploadAll)
                     for (auto& [coord, tile] : tiled->Tiles)
@@ -973,15 +1006,18 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 // dial in that renders nothing.
                 const bool useAtlas = TiledRenderExtentUsesAtlas(extent);
 
-                // Streaming radius must cover at least the far clip plus one tile
-                // of margin so tiles are pre-loaded before they enter the visible
-                // range. If the user-configured streaming radius is larger, use that.
-                const float32 streamR = std::max(tiled->Config.StreamingRadius,
-                                                  maxViewFarClip + tileSize);
+                // A terrain whose pages publish GPU tables streams its CPU tiles within its streaming radius;
+                // one drawn from its textures streams them out to the views' far clip (TileStreamingRadius).
+                const bool publishesGpuPages = TerrainPublishesGpuPages(
+                    terrainService->GetTerrainPages(), {tiled->GlobalGpuHandleIndex, tiled->GlobalGpuHandleGeneration});
+                const float32 streamR =
+                    renderedViews.TileStreamingRadius(tiled->Config.StreamingRadius, tileSize, publishesGpuPages);
 
-                auto streamCenters = viewCameraPositions;
-                if (streamCenters.empty())
-                    streamCenters.push_back(Mathematics::Vector3(centerX, 0, centerZ));
+                // With no rendered view the terrain streams its tiles and pages around its own center.
+                const Mathematics::WorldPosition terrainCenter{worldXf.GetPosition().X, 0.0, worldXf.GetPosition().Z};
+                const bool noView = renderedViews.CameraEyes.empty();
+                const std::span<const Mathematics::WorldPosition> streamCenters =
+                    noView ? std::span(&terrainCenter, 1) : std::span(renderedViews.CameraEyes);
 
                 // Create streaming manager lazily on first tiled terrain use. It loads
                 // CPU tile data only (heightfield/splat/normal); the unified GPU textures
@@ -990,15 +1026,19 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 if (!m_StreamingManager)
                 {
                     auto* jobSystem = &EngineCore::GetInstance().GetJobSystem();
-                    m_StreamingManager = std::make_unique<TileStreamingManager>(jobSystem);
+                    m_StreamingManager = std::make_unique<TileStreamingManager>(jobSystem, m_StreamingConfig);
                 }
+
+                // The Full and Coarse jobs read the component's values; they compose only while the set matches it.
+                const TileComposeTerrainValues composeValues{.HeightScale = terrain.HeightScale,
+                                                             .WorldOriginY = center.y};
 
                 const std::vector<TileCoord>* integratedTilesThisFrame = nullptr;
                 {
                     GE_CPU_PROFILE_SCOPE("Terrain.Streaming");
                     integratedTilesThisFrame = &m_StreamingManager->Update(
                         tiledHandle, *tiled, *terrainService, streamCenters, viewDirection,
-                        streamR, deltaTime);
+                        streamR, deltaTime, composeValues, tiledConfigMatches, cameraTeleport);
                 }
 
                 // ---- Resident-window atlas residency model ----
@@ -1094,6 +1134,9 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 uint64 atlasTableVersion = 0;
                 std::vector<TileAtlasSlot> atlasRows;
 
+                TerrainAtlasPatchCounts& patchCounts = tiled->AtlasPatchCounts;
+                patchCounts = {};
+
                 if (!useAtlas)
                 {
                     // ---- Unified GPU heightmap/splatmap/normalmap for the tiled terrain (C8) ----
@@ -1126,14 +1169,13 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             auto& tilePtr = tileEntry.second;
                             if (!tilePtr || tilePtr->LodState == TileLodState::Empty)
                                 continue;
-                            tilePtr->MarkFullDirty();
-                            tilePtr->MarkSplatChanged();
+                            tilePtr->MarkForWholeUpload();
                         }
                     }
 
                     // GE_TERRAIN_TILE_DEBUG: one Terrain.TileUpload line per tile patched
                     // into the unified source this frame; silent on idle (no dirty tiles).
-                    static const bool kTileUploadDebug = std::getenv("GE_TERRAIN_TILE_DEBUG") != nullptr;
+                    static const bool kTileUploadDebug = IsTileStreamDebugEnabled();
 
                     // Iterate tiles in deterministic (coord-sorted) order for stable logs.
                     std::vector<TileCoord> sortedCoords;
@@ -1194,8 +1236,8 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                         if (m_UnifiedRegionPatch && !coarse && tile->HeightfieldDirty &&
                             tile->HeightfieldVersion > tile->NormalmapVersion && tile->ArrivalSplatStandIn.empty())
                         {
-                            const uint32 res = tile->Heightfield.GetWidth();
-                            const bool nativeSquare = res >= 2 && tile->Heightfield.GetHeight() == res;
+                            const uint32 res = tile->Heightfield().GetWidth();
+                            const bool nativeSquare = res >= 2 && tile->Heightfield().GetHeight() == res;
                             const bool normalSeeded = tile->Normalmap.size() ==
                                                           static_cast<size_t>(res) * res * 4u &&
                                                       tile->NormalmapWidth == res &&
@@ -1219,14 +1261,14 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                 if (!wholeTile)
                                 {
                                     GenerateNormalmapRegionFromHeightfield(
-                                        tile->Heightfield, tileSize, tileSize, terrain.HeightScale,
+                                        tile->Heightfield(), tileSize, tileSize, terrain.HeightScale,
                                         tile->Normalmap, x0, z0, x1, z1);
                                     tile->NormalmapVersion = tile->HeightfieldVersion;
                                     const uint32 ux0 = static_cast<uint32>(x0);
                                     const uint32 uz0 = static_cast<uint32>(z0);
                                     const uint32 rw = static_cast<uint32>(x1 - x0 + 1);
                                     const uint32 rh = static_cast<uint32>(z1 - z0 + 1);
-                                    ExtractSubBlock(tile->Heightfield.GetRawSamples(), res,
+                                    ExtractSubBlock(tile->Heightfield().GetRawSamples(), res,
                                                     ux0, uz0, rw, rh, m_UnifiedHeightRegionScratch);
                                     feature->UploadHeightmapRegion(globalGpuHandle,
                                                                    m_UnifiedHeightRegionScratch.data(),
@@ -1245,9 +1287,9 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                     tile->SplatmapDirty = false;
                                     if (kTileUploadDebug)
                                         Logger::Log::Info(
-                                            "Terrain.TileUpload tile=({},{}) rect=({},{},{},{}) lod=full "
+                                            "Terrain.TileUpload frame={} tile=({},{}) rect=({},{},{},{}) lod=full "
                                             "src=region",
-                                            coord.X, coord.Z, dstX + ux0, dstY + uz0,
+                                            TileDebugFrameIndex(), coord.X, coord.Z, dstX + ux0, dstY + uz0,
                                             dstX + static_cast<uint32>(x1) + 1,
                                             dstY + static_cast<uint32>(z1) + 1);
                                     continue;
@@ -1276,19 +1318,24 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                     ResolveCoarseStandIn(*tile, tileRegionDim, tileSize, terrain.HeightScale);
                                 if (pr.Width > 0 && pr.Height > 0 && standIn.Heights.GetWidth() == tileRegionDim)
                                 {
-                                    ExtractSubBlock(standIn.Heights.GetRawSamples(), tileRegionDim,
-                                                    pr.X0, pr.Z0, pr.Width, pr.Height, m_CoarseHeightPatch);
-                                    feature->UploadHeightmapRegion(globalGpuHandle,
-                                                                   m_CoarseHeightPatch.data(),
-                                                                   pr.Width, pr.Height,
-                                                                   dstX + pr.X0, dstY + pr.Z0);
+                                    // The texture holds an applied normal's heights already; their upload
+                                    // would publish a height change.
+                                    if (!tile->UploadKeepsHeights)
+                                    {
+                                        ExtractSubBlock(standIn.Heights.GetRawSamples(), tileRegionDim, pr.X0,
+                                                        pr.Z0, pr.Width, pr.Height, m_CoarseHeightPatch);
+                                        feature->UploadHeightmapRegion(globalGpuHandle, m_CoarseHeightPatch.data(),
+                                                                       pr.Width, pr.Height, dstX + pr.X0,
+                                                                       dstY + pr.Z0);
+                                    }
                                     // Splat rides the same coarse patch (upsampled + clamped) so
                                     // the tile is textured, not black.
                                     if (!tile->Splatmap.empty())
                                     {
-                                        UpsampleSplatmapBilinear(tile->Splatmap.data(), tile->SplatmapWidth,
-                                                                 m_CoarseSplatScratch, tileRegionDim);
-                                        ExtractSubBlock(reinterpret_cast<const uint32*>(m_CoarseSplatScratch.data()),
+                                        const uint8* splatAtTileRes =
+                                            CoarseSplatAtTileRes(tile->CoarseStandIn.get(), tile->Splatmap,
+                                                                 tile->SplatmapWidth, tileRegionDim, m_CoarseSplatScratch);
+                                        ExtractSubBlock(reinterpret_cast<const uint32*>(splatAtTileRes),
                                                         tileRegionDim, pr.X0, pr.Z0, pr.Width, pr.Height,
                                                         m_CoarseSplatPatch);
                                         feature->UploadSplatmapRegion(globalGpuHandle,
@@ -1314,11 +1361,12 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             }
                             else
                             {
-                                feature->UploadHeightmapRegion(globalGpuHandle,
-                                                               tile->Heightfield.GetRawSamples(),
-                                                               tile->Heightfield.GetWidth(),
-                                                               tile->Heightfield.GetHeight(),
-                                                               dstX, dstY);
+                                if (!tile->UploadKeepsHeights)
+                                    feature->UploadHeightmapRegion(globalGpuHandle,
+                                                                   tile->Heightfield().GetRawSamples(),
+                                                                   tile->Heightfield().GetWidth(),
+                                                                   tile->Heightfield().GetHeight(),
+                                                                   dstX, dstY);
                                 tile->ClearDirty();
                                 patched = true;
                             }
@@ -1332,17 +1380,13 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                                           tile->Splatmap.data(),
                                                           tile->SplatmapWidth, tile->SplatmapHeight,
                                                           dstX, dstY);
-                            // Regenerate the tile normal ONLY when a modifier bake changed the heights since
-                            // the normal was generated (HeightfieldVersion moved past NormalmapVersion). The
-                            // cook bakes a valid normal on the JOB thread and integration sets the versions
-                            // equal, so a freshly-streamed Full tile SKIPS this O(tileRes^2) regen (R3: it
-                            // must not stall the extraction thread per integration) and just re-uploads the
-                            // cook normal. A modifier edit (heights changed) regenerates from the post-modifier
-                            // heightfield — the base-noise-normal dark-shard fix, now off the streaming path.
+                            // Make the tile normal again only when it is not current for the heights and the
+                            // height scale (TerrainTileData::NormalmapVersion). A streamed Full tile whose job
+                            // made its normal at the component's scale skips this O(tileRes^2) pass.
                             if (tile->HeightfieldVersion != tile->NormalmapVersion)
                             {
                                 GE_CPU_PROFILE_SCOPE("Terrain.NormalRegen");
-                                GenerateNormalmapFromHeightfield(tile->Heightfield, tileSize, tileSize,
+                                GenerateNormalmapFromHeightfield(tile->Heightfield(), tileSize, tileSize,
                                                                  terrain.HeightScale, tile->Normalmap,
                                                                  tile->NormalmapWidth, tile->NormalmapHeight);
                                 tile->NormalmapVersion = tile->HeightfieldVersion;
@@ -1358,16 +1402,17 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
 
                         if (patched && kTileUploadDebug)
                         {
-                            const uint32 uploadedDim = coarse ? tileRegionDim : tile->Heightfield.GetWidth();
-                            Logger::Log::Info("Terrain.TileUpload tile=({},{}) rect=({},{},{},{}) lod={}",
-                                              coord.X, coord.Z, dstX, dstY,
+                            const uint32 uploadedDim = coarse ? tileRegionDim : tile->Heightfield().GetWidth();
+                            const uint64 frame = TileDebugFrameIndex();
+                            Logger::Log::Info("Terrain.TileUpload frame={} tile=({},{}) rect=({},{},{},{}) lod={}",
+                                              frame, coord.X, coord.Z, dstX, dstY,
                                               dstX + uploadedDim, dstY + uploadedDim,
                                               coarse ? "coarse" : "full");
                             // The coarse patch is the tile's first on-screen appearance while
                             // streaming; the modifier bake emits the matching bake=region line.
                             if (coarse)
-                                Logger::Log::Info("Terrain.TileStream in tile=({},{}) bake=coarse",
-                                                  coord.X, coord.Z);
+                                Logger::Log::Info("Terrain.TileStream in frame={} tile=({},{}) bake=coarse",
+                                                  frame, coord.X, coord.Z);
                         }
                     }
 
@@ -1395,6 +1440,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     AtlasResidencyController* ctrl = m_AtlasByTiled[tiledHandle.Index].get();
                     if (ctrl && ctrl->IsConfigured())
                     {
+                        const TerrainRenderFeature::StagingTotals stagingBefore = feature->GetStagingTotals();
                         const AtlasGeometry& geo = ctrl->Geometry();
                         feature->EnsureAtlasHeightTexture(globalGpuHandle, geo.AtlasDim);
                         // Splat (RGBA8) + normal (R16G16F) surface atlases share the height slot geometry.
@@ -1425,39 +1471,18 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                         // only patched a slot must not leave the fallback rendering pre-edit relief).
                         bool anySlotPatched = false;
 
-                        // THE single re-evaluation publish for the atlas path: "the height a bisector
-                        // would sample changed over this tile's terrain-UV rect." EVERY height-source
-                        // mutation must route through it so CBT re-evaluates the affected bisectors —
-                        // (1) slot texel upload (patchSlot), (2) residency row transition (R2),
-                        // (3) coarse-field content change (R3: an edit/integration into a non-resident
-                        // tile). A path that mutates the source without calling this reopens the
-                        // stale-corner seam/sliver class. Feeds the one accumulator
-                        // (AccumulateAtlasHeightDirtyUV, +1-texel apron); change-gated per caller so a
-                        // parked frame publishes nothing.
+                        // The atlas path's one height-change publish (MarkHeightChangeUV, a one-texel apron). Every
+                        // change to the height a bisector samples routes through it: a slot upload, a residency row
+                        // change, a coarse-field change. A path that skips it leaves stale corners.
                         auto publishHeightSourceChanged = [&](const TileCoord& coord) {
                             const float32 minU = static_cast<float32>(coord.X) * invTilesX - padU;
                             const float32 maxU = static_cast<float32>(coord.X + 1) * invTilesX + padU;
                             const float32 minV = static_cast<float32>(coord.Z) * invTilesZ - padV;
                             const float32 maxV = static_cast<float32>(coord.Z + 1) * invTilesZ + padV;
-                            feature->AccumulateAtlasHeightDirtyUV(globalGpuHandle, minU, minV, maxU, maxV);
+                            feature->MarkHeightChangeUV(globalGpuHandle, minU, minV, maxU, maxV);
                         };
 
                         static const bool kAtlasSurfDebug = std::getenv("GE_TERRAIN_ATLAS_DEBUG") != nullptr;
-
-                        // An axis neighbour's heightfield, but ONLY when it is Full at tileRes so its
-                        // boundary samples align exactly with this tile's. Adjacent slots then compute the
-                        // shared boundary normal from the SAME samples and agree bit-for-bit — no lighting
-                        // seam grid (R2). A coarse / mismatched / absent neighbour passes null (the border
-                        // central-difference clamps; the coarse tile is transient and upgrades to Full).
-                        auto neighborHf = [&](int32 nx, int32 nz) -> const Terrain::HeightfieldData* {
-                            auto it = tiled->Tiles.find(TileCoord{nx, nz});
-                            if (it == tiled->Tiles.end() || !it->second)
-                                return nullptr;
-                            auto* n = it->second.get();
-                            if (n->LodState != TileLodState::Full || n->Heightfield.GetWidth() != geo.TileRes)
-                                return nullptr;
-                            return &n->Heightfield;
-                        };
 
                         // Pack + upload this tile's RGBA8 splat into its slot (upsampled if coarse). A tile
                         // with NO splatmap (shouldn't happen for a cooked tile, but defensive) gets an
@@ -1468,6 +1493,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             if (!tp->ArrivalSplatStandIn.empty())
                             {
                                 // Its arrival splat bake runs: the coarse splat it showed before.
+                                GE_CPU_PROFILE_SCOPE("Terrain.Atlas.SplatUpsample");
                                 UpsampleSplatmapBilinear(tp->ArrivalSplatStandIn.data(), tp->ArrivalSplatStandInDim,
                                                          m_AtlasSplatTileScratch, geo.TileRes);
                                 splatSrc = m_AtlasSplatTileScratch.data();
@@ -1478,18 +1504,22 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                     splatSrc = tp->Splatmap.data();
                                 else
                                 {
-                                    UpsampleSplatmapBilinear(tp->Splatmap.data(), tp->SplatmapWidth,
-                                                             m_AtlasSplatTileScratch, geo.TileRes);
-                                    splatSrc = m_AtlasSplatTileScratch.data();
+                                    splatSrc = CoarseSplatAtTileRes(tp->CoarseStandIn.get(), tp->Splatmap,
+                                                                    tp->SplatmapWidth, geo.TileRes,
+                                                                    m_AtlasSplatTileScratch);
+                                    if (tp->CoarseStandIn && splatSrc == tp->CoarseStandIn->Splatmap.data())
+                                        ++patchCounts.CoarseSplatsFromStandIn;
                                 }
                             }
                             if (splatSrc)
                             {
+                                GE_CPU_PROFILE_SCOPE("Terrain.Atlas.PackSplat");
                                 PackTileBytesIntoSlot(m_AtlasSplatSlotScratch.data(), slotGeo, 0u, splatSrc, 4u);
                             }
                             else
                             {
                                 // Neutral all-grass fill (layer 0 = 255), uniform so the apron is grass too.
+                                GE_CPU_PROFILE_SCOPE("Terrain.Atlas.PackSplat");
                                 for (size_t i = 0; i + 3 < m_AtlasSplatSlotScratch.size(); i += 4)
                                 {
                                     m_AtlasSplatSlotScratch[i] = 255u;
@@ -1505,31 +1535,26 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
 
                         // Region (sub-rect) patch of a resident Full slot: a sculpt dab changed only
                         // [x0,x1]x[z0,z1] (tile-local, inclusive, already padded by the filter footprint).
-                        // Region-regenerate the PERSISTENT tile normal (neighbour-aware at edges, so a
-                        // boundary dab keeps the shared-edge normal bit-equal with the neighbour slot's) and
-                        // upload only that sub-rect of height/normal/splat. The pre-change path paid a
-                        // whole-tile normal regen + whole-slot (slotStride^2) re-upload PER DAB — the ~6 fps
-                        // editing hitch. Settles byte-identical to the whole-slot pack (the same tile bytes
-                        // packed into the same slot), locked by RegionPatchSettlesToWholeSlotBitEqual.
+                        // Regenerates the tile's persistent normal over the dirty rect and uploads only that
+                        // rect of height, normal and splat (RegionPatchSettlesToWholeSlotBitEqual). It does
+                        // not regenerate a neighbor's edge normal that reads the changed heights.
                         auto patchSlotRegion = [&](const TileCoord& coord, TerrainTileData& tp, uint32 slot,
                                                    int32 x0, int32 z0, int32 x1, int32 z1) {
                             const float32 tileWorld = tiled->Config.TileWorldSize;
-                            const Terrain::HeightfieldData* nL = neighborHf(coord.X - 1, coord.Z);
-                            const Terrain::HeightfieldData* nR = neighborHf(coord.X + 1, coord.Z);
-                            const Terrain::HeightfieldData* nU = neighborHf(coord.X, coord.Z - 1);
-                            const Terrain::HeightfieldData* nD = neighborHf(coord.X, coord.Z + 1);
+                            const AtlasNormalNeighbors neighbors =
+                                FindAtlasNormalNeighbors(*tiled, coord, geo.TileRes);
                             {
                                 GE_CPU_PROFILE_SCOPE("Terrain.NormalRegen.Region");
-                                GenerateNormalmapRegionFromHeightfield(tp.Heightfield, tileWorld, tileWorld,
-                                                                       terrain.HeightScale, tp.Normalmap,
-                                                                       x0, z0, x1, z1, nL, nR, nU, nD);
+                                GenerateNormalmapRegionFromHeightfield(
+                                    tp.Heightfield(), tileWorld, tileWorld, terrain.HeightScale, tp.Normalmap, x0, z0,
+                                    x1, z1, neighbors.Left, neighbors.Right, neighbors.Up, neighbors.Down);
                             }
 
                             // Height (R32F), normal (R16G16F), splat (RGBA8) are all 4 B/texel; pack each
                             // map's sub-rect (apron-extended at tile edges) and region-upload it. The scratch
                             // is reused between the three — each upload copies into its own staging buffer.
                             const auto* heightBytes =
-                                reinterpret_cast<const uint8*>(tp.Heightfield.GetRawSamples());
+                                reinterpret_cast<const uint8*>(tp.Heightfield().GetRawSamples());
                             const AtlasSlotUploadRect hRect = PackTileEditRegionIntoSlot(
                                 m_AtlasEditScratch, heightBytes, sizeof(float32), geo, slot, x0, z0, x1, z1);
                             if (hRect.Width > 0)
@@ -1574,7 +1599,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             if (tp->LodState == TileLodState::Empty)
                                 return;
                             const uint32 res = geo.TileRes;
-                            const bool fullNative = isFull && tp->Heightfield.GetWidth() == res;
+                            const bool fullNative = isFull && tp->Heightfield().GetWidth() == res;
 
                             // Region fast-path: a sculpt dab into an already-resident Full slot only touched
                             // a small rect. Its persistent normal is already seeded (a prior whole patch /
@@ -1617,38 +1642,52 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             const float32 tileWorld = tiled->Config.TileWorldSize;
                             // Coarse (or mismatched-res) tile: its stand-in, the heights upsampled to
                             // tileRes^2 and their normal.
-                            const CoarseTileStandIn* standIn =
-                                fullNative ? nullptr
-                                           : &ResolveCoarseStandIn(*tp, geo.TileRes, tileWorld, terrain.HeightScale);
+                            const CoarseTileStandIn* standIn = nullptr;
+                            if (!fullNative)
+                            {
+                                GE_CPU_PROFILE_SCOPE("Terrain.Atlas.CoarseStandIn");
+                                standIn = &ResolveCoarseStandIn(*tp, geo.TileRes, tileWorld, terrain.HeightScale);
+                            }
                             if (standIn && standIn->Heights.GetWidth() != geo.TileRes)
                                 return;
+                            if (fullNative)
+                                ++patchCounts.FullPacks;
+                            else
+                                ++patchCounts.CoarsePacks;
                             const float32* heights =
-                                fullNative ? tp->Heightfield.GetRawSamples() : standIn->Heights.GetRawSamples();
-                            PackTileHeightIntoSlot(m_AtlasSlotScratch.data(), slotGeo, 0u, heights,
-                                                   isFull, AtlasTileNeighbors{}, AtlasNeighborEdges{});
+                                fullNative ? tp->Heightfield().GetRawSamples() : standIn->Heights.GetRawSamples();
+                            {
+                                GE_CPU_PROFILE_SCOPE("Terrain.Atlas.PackHeight");
+                                PackTileHeightIntoSlot(m_AtlasSlotScratch.data(), slotGeo, 0u, heights,
+                                                       isFull, AtlasTileNeighbors{}, AtlasNeighborEdges{});
+                            }
                             feature->UploadAtlasHeightSlot(globalGpuHandle, m_AtlasSlotScratch.data(),
                                                            geo.SlotStride, geo.SlotOriginTexelX(slot),
                                                            geo.SlotOriginTexelY(slot));
 
-                            // Neighbour-aware normal (R2): a Full tile passes its 4 axis Full neighbours so
-                            // adjacent slots' shared boundary texel is bit-equal (no seam), regenerated into
-                            // its PERSISTENT store (tp->Normalmap) so the region fast-path above can update it
-                            // in place next dab. A coarse tile uses its stand-in's normal (single-tile,
-                            // neighbours skipped — transient), never persisted.
+                            // A Full tile's persistent normal reads its Full axis neighbors at its edges. Each
+                            // Full resident neighbor then gets its shared edge strip again, so both copies agree
+                            // in either arrival order. A coarse tile uses its stand-in's normal, never persisted.
                             if (fullNative)
                             {
-                                const AtlasNormalNeighbors neighbors{
-                                    neighborHf(coord.X - 1, coord.Z), neighborHf(coord.X + 1, coord.Z),
-                                    neighborHf(coord.X, coord.Z - 1), neighborHf(coord.X, coord.Z + 1)};
+                                GE_CPU_PROFILE_SCOPE("Terrain.Atlas.NormalRebuild");
                                 RegenerateAtlasTileNormal(*tp, tileWorld, terrain.HeightScale,
-                                                          tiled->Config.HeightScale, neighbors);
+                                                          FindAtlasNormalNeighbors(*tiled, coord, geo.TileRes));
+                                const InlineVector<AtlasNormalEdgeStrip, 4> strips =
+                                    RegenerateAtlasNeighborEdgeNormals(*tiled, ctrl->Pool(), coord, geo.TileRes,
+                                                                       tileWorld, terrain.HeightScale);
+                                UploadAtlasNormalEdgeStrips(*feature, globalGpuHandle, geo, strips, coord,
+                                                            kAtlasSurfDebug);
                             }
                             const std::vector<uint8>& normalOut = fullNative ? tp->Normalmap : standIn->Normalmap;
                             if (normalOut.size() ==
                                 static_cast<size_t>(geo.TileRes) * geo.TileRes * 4u)
                             {
-                                PackTileBytesIntoSlot(m_AtlasNormalSlotScratch.data(), slotGeo, 0u,
-                                                      normalOut.data(), 4u);
+                                {
+                                    GE_CPU_PROFILE_SCOPE("Terrain.Atlas.PackNormal");
+                                    PackTileBytesIntoSlot(m_AtlasNormalSlotScratch.data(), slotGeo, 0u,
+                                                          normalOut.data(), 4u);
+                                }
                                 feature->UploadAtlasNormalSlot(globalGpuHandle, m_AtlasNormalSlotScratch.data(),
                                                                geo.SlotStride, geo.SlotOriginTexelX(slot),
                                                                geo.SlotOriginTexelY(slot));
@@ -1661,7 +1700,9 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                                   "src=height+splat+normal lod={}",
                                                   coord.X, coord.Z, slot, isFull ? "full" : "coarse");
 
-                            publishHeightSourceChanged(coord);
+                            // An applied normal packs the heights the slot holds: its corners move with the neighbors'.
+                            if (wholeSlot || !tp->UploadKeepsHeights)
+                                publishHeightSourceChanged(coord);
                             anySlotPatched = true;
                             // A stand-in serves one pack: a later re-pack of a still-coarse tile rebuilds it.
                             if (!fullNative)
@@ -1694,6 +1735,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             auto* tp = tileIt->second.get();
                             if (tp->LodState == TileLodState::Empty)
                                 return;
+                            ++patchCounts.SplatOnlyPacks;
                             uploadSplatSlot(tp, slot);
                             if (kAtlasSurfDebug)
                                 Logger::Log::Info("Terrain.AtlasSurface tile=({},{}) slot={} src=splat",
@@ -1702,7 +1744,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                         };
 
                         // Newly assigned + in-place LOD changes (slot content stale).
-                        std::unordered_set<uint64> patched;
+                        std::vector<uint64> patched;
                         auto key = [](const TileCoord& c) {
                             return (static_cast<uint64>(static_cast<uint32>(c.X)) << 32) |
                                    static_cast<uint32>(c.Z);
@@ -1712,8 +1754,11 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             // Assign / LOD flip: the whole slot content is stale (fresh atlas location or
                             // a resolution change), so upload the whole slot and re-seed the persistent normal.
                             patchSlot(req.Coord, req.Slot, req.IsFull, /*wholeSlot*/ true);
-                            patched.insert(key(req.Coord));
+                            patched.push_back(key(req.Coord));
                         }
+                        // Sorted and unique from here, for the binary searches below.
+                        std::sort(patched.begin(), patched.end());
+                        patched.erase(std::unique(patched.begin(), patched.end()), patched.end());
                         // Content-dirty tiles the residency diff did not already cover: streamed
                         // detail / an edit into a resident slot, OR (R3) an edit or integration into a
                         // CPU-loaded tile that has NO atlas slot and renders through the coarse field.
@@ -1738,7 +1783,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                             const bool splatDirty = tilePtr->SplatmapDirty;
                             if (!heightDirty && !splatDirty)
                                 continue;
-                            if (patched.count(key(coord)))
+                            if (std::binary_search(patched.begin(), patched.end(), key(coord)))
                                 continue; // the request loop already did a full re-patch (both flags cleared)
                             const AtlasSlotRef ref = ctrl->Pool().Find(coord);
                             switch (ResolveAtlasTileDirtyRoute(heightDirty, splatDirty, ref.IsResident()))
@@ -1755,7 +1800,8 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                 // rebuilds (a height edit re-bakes the procedural splat too), and clear both
                                 // flags — this atlas frame consumed the edit. A later assign re-uploads the
                                 // current heightfield, so nothing is lost.
-                                publishHeightSourceChanged(coord);
+                                if (!tilePtr->UploadKeepsHeights)
+                                    publishHeightSourceChanged(coord);
                                 coarseContentEdited = true;
                                 splatCoarseEdited = true;
                                 tilePtr->ClearDirty();
@@ -1823,8 +1869,6 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                     p.RectMinZ = rq.RectMinZ;
                                     p.RectW = static_cast<uint32>(rq.RectMaxX - rq.RectMinX + 1);
                                     p.RectH = static_cast<uint32>(rq.RectMaxZ - rq.RectMinZ + 1);
-                                    p.OriginX = rq.OriginX;
-                                    p.OriginZ = rq.OriginZ;
                                     p.TileSize = rq.TileSize;
                                     p.HeightScale = batch.HeightScale;
                                     p.TerrainOriginY = batch.TerrainOriginY;
@@ -1836,8 +1880,16 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                     p.Slot = ref.Slot;
                                     p.ModifierCount = modSizes.KernelModifierCount;
                                     p.TileRes = geo.TileRes;
-                                    p.SlotStride = geo.SlotStride;
                                     p.SlotsPerRow = geo.SlotsPerRow;
+                                    p.TileX = rq.TileX;
+                                    p.TileZ = rq.TileZ;
+                                    p.TilesX = geo.TilesPerAxisX;
+                                    p.TilesZ = geo.TilesPerAxisZ;
+                                    p.TerrainOriginX = tiled->BakeFrame().CornerX();
+                                    p.TerrainOriginZ = tiled->BakeFrame().CornerZ();
+                                    p.NoiseAnchorX = tiled->BakeFrame().AnchorX();
+                                    p.NoiseAnchorZ = tiled->BakeFrame().AnchorZ();
+                                    SetGpuBakeTileSplits(p, rq.ExactOrigin, rq.ExactEnd);
                                     d.TileX = rq.TileX;
                                     d.TileZ = rq.TileZ;
                                     dispatches.push_back(d);
@@ -1872,10 +1924,11 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                     if (it == tiled->Tiles.end() || !it->second)
                                         return;
                                     TerrainTileData& tp = *it->second;
-                                    const uint32 w = tp.Heightfield.GetWidth();
-                                    const uint32 h = tp.Heightfield.GetHeight();
+                                    const uint32 w = tp.Heightfield().GetWidth();
+                                    const uint32 h = tp.Heightfield().GetHeight();
                                     if (w < 2 || h < 2)
                                         return;
+                                    Terrain::HeightfieldData& heights = tp.WritableHeightfield();
                                     for (uint32 j = 0; j < rectH; ++j)
                                     {
                                         const uint32 z = static_cast<uint32>(rectMinZ) + j;
@@ -1884,14 +1937,14 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                         {
                                             const uint32 x = static_cast<uint32>(rectMinX) + i;
                                             if (x >= w) break;
-                                            tp.Heightfield.SetSample(x, z, samples[j * rectW + i]);
+                                            heights.SetSample(x, z, samples[j * rectW + i]);
                                         }
                                     }
                                     // Refresh the tile's cached height range (matches the modifier
                                     // system's RefreshTileHeightRange: a plain min/max scan).
                                     float32 lo = 1e30f, hi = -1e30f;
-                                    const float32* s = tp.Heightfield.GetRawSamples();
-                                    const size_t count = tp.Heightfield.GetSampleCount();
+                                    const float32* s = tp.Heightfield().GetRawSamples();
+                                    const size_t count = tp.Heightfield().GetSampleCount();
                                     for (size_t i = 0; i < count; ++i)
                                     {
                                         lo = std::min(lo, s[i]);
@@ -1943,6 +1996,8 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                         if (coarseFirst || !integratedTiles.empty() || anySlotPatched ||
                             coarseContentEdited || splatCoarseEdited)
                         {
+                            GE_CPU_PROFILE_SCOPE("Terrain.Atlas.CoarseField");
+                            ++patchCounts.CoarseFieldRebuilds;
                             // The out-of-window relief: the terrain's base over the tile grid's extent, a noise
                             // or function base drops relief finer than two texels (FillAtlasCoarseBaseField).
                             // Streamed tiles overlay their exact heights in BuildCoarseHeightField.
@@ -1956,7 +2011,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                     if (it == tiled->Tiles.end() || !it->second ||
                                         it->second->LodState == TileLodState::Empty)
                                         return {};
-                                    const auto& hf = it->second->Heightfield;
+                                    const auto& hf = it->second->Heightfield();
                                     return {hf.GetRawSamples(), hf.GetWidth(), hf.GetHeight()};
                                 },
                                 m_AtlasCoarseScratch, m_AtlasCoarseBaseHf.GetRawSamples());
@@ -2000,6 +2055,11 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                                                      m_AtlasCoarseNormalScratch.data(), cd);
                             }
                         }
+
+                        const TerrainRenderFeature::StagingTotals stagingAfter = feature->GetStagingTotals();
+                        patchCounts.UploadBuffersCreated =
+                            static_cast<uint32>(stagingAfter.BuffersCreated - stagingBefore.BuffersCreated);
+                        patchCounts.BytesStaged = stagingAfter.BytesStaged - stagingBefore.BytesStaged;
 
                         // Register the four surface atlas textures with the global bindless set (once
                         // per (re)creation) and capture their GE_BTEX indices for the surface params.
@@ -2152,9 +2212,8 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 }
 
                 TerrainInstanceInfo info{};
-                info.WorldOriginX = worldX;
+                info.Corner = corner;
                 info.WorldOriginY = (worldXf.GetPosition() - Mathematics::WorldPosition{}).y;
-                info.WorldOriginZ = worldZ;
                 info.SizeX = extent.WorldSizeX;
                 info.SizeZ = extent.WorldSizeZ;
                 info.AuthoredSizeX = terrain.SizeX;
@@ -2528,9 +2587,8 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             // A snapshot, so the render thread never reads TerrainData directly
             // (the modifier system rewrites it on the main thread).
             TerrainInstanceInfo info{};
-            info.WorldOriginX = worldX;
+            info.Corner = corner;
             info.WorldOriginY = (worldXf.GetPosition() - Mathematics::WorldPosition{}).y;
-            info.WorldOriginZ = worldZ;
             info.SizeX = terrain.SizeX;
             info.SizeZ = terrain.SizeZ;
             info.AuthoredSizeX = terrain.SizeX;
@@ -2574,8 +2632,9 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     // so per-frame counts do not retain stale terrain/grass state.
     feature->UploadTerrainParamsArray(paramsArray, activeInfos, materialTable, deviceFrameIndex);
     // Same published slot as the params, so a grass draw binds the volumes extracted with
-    // the params it reads.
-    const auto& windVolumes = m_GrassWindVolumes.Extract(world);
+    // the params it reads. The blades are in the 32-bit world frame of the terrain corner
+    // (TerrainCorner), so the volume centers are offsets from the world origin.
+    const auto& windVolumes = m_GrassWindVolumes.Extract(world, Mathematics::WorldPosition{});
     feature->GrassWindVolumes().Upload(*device, feature->GetLastTerrainParamsSlot(),
                                        windVolumes.data(), static_cast<uint32>(windVolumes.size()));
 
@@ -2584,7 +2643,7 @@ void TerrainExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     {
         GE_CPU_PROFILE_SCOPE("Terrain.HeightPages");
         UpdateHeightPages(*terrainService, *feature, m_RenderServices->EnsureFeature<TerrainPageFeature>(),
-                          atlasFrame, deltaTime, std::max(2u, device->GetFramesInFlight()));
+                          atlasFrame, deltaTime, cameraTeleport, std::max(2u, device->GetFramesInFlight()));
     }
     feature->SetActiveTerrains(std::move(activeInfos));
 }

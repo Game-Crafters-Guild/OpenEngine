@@ -9,6 +9,8 @@
 #include "Graph/GraphModel.h"
 #include "Graph/GraphNode/GraphNodeSummary.h"
 #include "Input/KeyCodes.h"
+#include "Types/Fnv1a.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/SearchDialog.h"
 #include "UI/Interaction/Payload.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
@@ -16,7 +18,6 @@
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 
-#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -31,10 +32,10 @@ std::string TextureSamplerNameFromPath(const std::filesystem::path& path)
     std::string source = path.stem().string();
     std::string name;
     name.reserve(source.size() + 4);
-    for (unsigned char c : source)
+    for (const char c : source)
     {
-        if (std::isalnum(c) || c == '_')
-            name.push_back(static_cast<char>(c));
+        if (IsAsciiAlphanumeric(c) || c == '_')
+            name.push_back(c);
         else if (name.empty() || name.back() != '_')
             name.push_back('_');
     }
@@ -43,7 +44,7 @@ std::string TextureSamplerNameFromPath(const std::filesystem::path& path)
         name.pop_back();
     if (name.empty())
         name = "texture";
-    if (std::isdigit(static_cast<unsigned char>(name.front())))
+    if (IsAsciiDigit(name.front()))
         name.insert(0, "tex_");
     return name;
 }
@@ -61,10 +62,8 @@ std::string ProjectRelativeTexturePath(const std::string& texturePath)
         EngineCore::GetInstance().GetAssetManager().GetAssetRoot();
     if (assetRoot.empty())
         return texturePath;
-    /* Key-domain containment: a path picked from the registry is folded while
-       the root carries the caller's spelling, so a lexical subtraction compares
-       case and yields nothing — which would store the absolute path the comment
-       above says never to store. */
+    /* Compare in the registry's folded key form: a lexical subtraction compares
+       case, finds no relative path and stores the absolute path. */
     std::string relative;
     if (!AssetRegistry::TryComputeCanonicalRelativePath(assetRoot, texturePath, relative))
         return texturePath;
@@ -77,10 +76,8 @@ GraphPortDropSlot::GraphPortDropSlot()
 {
     AddClass("graph-port-drop-slot");
     SetFocusable(false);
-    /* The slot claims its primary press (the same consumption every editor
-       surface uses), so the canvas never turns it into a node drag; the picker
-       itself opens on mouse-up so the release cannot clear focus from the
-       dialog's search field the moment it appears. */
+    /* The slot takes its primary press, so the canvas starts no node drag. The picker
+       opens on mouse-up, so the release keeps the focus in the dialog's search field. */
     RegisterEventHandler(kEventMouseDown, [this](UIEvent& e)
     {
         if (e.Button != Input::kMouseButton_Left || !m_AssetRegistry || m_NodeId.empty())
@@ -144,9 +141,9 @@ void GraphPortDropSlot::CloseTexturePicker()
         m_SearchProvider.reset();
         return;
     }
-    if (UIManager* mgr = GetOwnerManager())
+    if (UIManager* manager = GetOwnerManager())
     {
-        if (UIElement* root = mgr->GetRootElement())
+        if (UIElement* root = manager->GetRootElement())
             root->RemoveChild(dialog);
     }
     m_SearchProvider.reset();
@@ -156,8 +153,8 @@ void GraphPortDropSlot::OpenTexturePicker()
 {
     if (m_ActiveDialog || !m_AssetRegistry)
         return;
-    UIManager* mgr = GetOwnerManager();
-    UIElement* root = mgr ? mgr->GetRootElement() : nullptr;
+    UIManager* manager = GetOwnerManager();
+    UIElement* root = manager ? manager->GetRootElement() : nullptr;
     if (!root)
         return;
     if (m_Model)
@@ -205,12 +202,7 @@ void GraphPortDropSlot::OpenTexturePicker()
 
 UI::Interaction::ItemId GraphPortDropSlot::HashNodeId(const std::string& nodeId)
 {
-    uint64_t hash = 14695981039346656037ull;
-    for (const unsigned char c : nodeId)
-    {
-        hash ^= static_cast<uint64_t>(c);
-        hash *= 1099511628211ull;
-    }
+    const uint64_t hash = Hashing::Fnv1a64(nodeId);
     return hash != 0 ? hash : 1ull;
 }
 

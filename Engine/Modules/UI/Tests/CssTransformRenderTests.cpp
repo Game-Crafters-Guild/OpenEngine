@@ -27,12 +27,14 @@
 #include "UI/StyleProperties.h"
 #include "UI/UIManager.h"
 #include "UI/UITargetSpace.h"
+#include "UIManager/UIRenderCacheAccess.h"
 
 using GameEngine::UITesting::IsolatedUIFixture;
 using GameEngine::UITesting::RenderUiToBytes;
 using GameEngine::UITesting::Rgb;
 using GameEngine::UITesting::UniformPatch;
 using namespace GameEngine;
+using RenderCache = UIRenderCacheAccess::RenderCache;
 
 namespace
 {
@@ -182,13 +184,14 @@ TEST(CssTransformRender, AnOverrideRewritesTheSlotAndChildrenFollow)
     BUILD_OR_SKIP(fx);
     UIElement* rotclip = fx.Element("rotclip");
     UIElement* bar = fx.Element("bar");
-    const uint32_t slot = rotclip->m_TransformSlotIdx;
+    const RenderCache& rotclipCache = UIRenderCacheAccess::Cache(*rotclip);
+    const uint32_t slot = rotclipCache.TransformSlotIndex;
     ASSERT_NE(slot, UI::kNoTransform);
 
     rotclip->Style().Set(Style::Transform, TransformValue{}.Rotate(0.0f));
     bar->Style().Set(Style::Transform, TransformValue{}.Rotate(0.0f));
     fx.Settle();
-    EXPECT_EQ(rotclip->m_TransformSlotIdx, slot) << "same slot, rewritten in place";
+    EXPECT_EQ(rotclipCache.TransformSlotIndex, slot) << "same slot, rewritten in place";
 
     const std::vector<uint8_t> px = Render(fx);
     ASSERT_FALSE(px.empty());
@@ -231,7 +234,8 @@ TEST(CssTransformRender, SwitchingToAndFromNoneIsAPerElementUpdate)
     slide->Style().Set(Style::Transform, TransformValue{});
     settleProfiled();
     expectNoFullRegen("translate to none");
-    EXPECT_EQ(slide->m_TransformSlotIdx, UI::kNoTransform) << "slot released";
+    const RenderCache& slideCache = UIRenderCacheAccess::Cache(*slide);
+    EXPECT_EQ(slideCache.TransformSlotIndex, UI::kNoTransform) << "slot released";
     std::vector<uint8_t> px = Render(fx);
     ASSERT_FALSE(px.empty());
     ExpectAt(px, 75, 500, kGreen, "back at its layout position");
@@ -243,11 +247,12 @@ TEST(CssTransformRender, SwitchingToAndFromNoneIsAPerElementUpdate)
     disc->Style().Set(Style::Transform, TransformValue{}.Translate(StyleLength::Px(-100.0f), StyleLength::Px(0.0f)));
     settleProfiled();
     expectNoFullRegen("none to translate");
-    EXPECT_NE(slide->m_TransformSlotIdx, UI::kNoTransform);
-    ASSERT_NE(disc->m_TransformSlotIdx, UI::kNoTransform);
-    const UI::UITransformSlot* map = ui.PeekTransformSlotForTesting(fx.Element("map")->m_TransformSlotIdx);
+    EXPECT_NE(slideCache.TransformSlotIndex, UI::kNoTransform);
+    const RenderCache& discCache = UIRenderCacheAccess::Cache(*disc);
+    ASSERT_NE(discCache.TransformSlotIndex, UI::kNoTransform);
+    const UI::UITransformSlot* map = ui.PeekTransformSlotForTesting(UIRenderCacheAccess::Cache(*fx.Element("map")).TransformSlotIndex);
     ASSERT_NE(map, nullptr);
-    EXPECT_EQ(map->ParentIndex, disc->m_TransformSlotIdx) << "the child chains to its new transformed parent";
+    EXPECT_EQ(map->ParentIndex, discCache.TransformSlotIndex) << "the child chains to its new transformed parent";
     px = Render(fx);
     ASSERT_FALSE(px.empty());
     ExpectAt(px, 65, 500, kGreen, "translated left by 40%");
@@ -264,9 +269,9 @@ TEST(CssTransformRender, UntransformedPrimitivesNameTheIdentitySlot)
     for (const UI::UIPrimitive& p : fx.Primitives("root"))
         EXPECT_EQ(p.TransformIndex, UI::kNoTransform);
     for (const UI::UIPrimitive& p : fx.Primitives("fill"))
-        EXPECT_EQ(p.TransformIndex, fx.Element("rotclip")->m_TransformSlotIdx)
+        EXPECT_EQ(p.TransformIndex, UIRenderCacheAccess::Cache(*fx.Element("rotclip")).TransformSlotIndex)
             << "a child paints in its transformed ancestor's space";
-    const UI::UITransformSlot* t = fx.Manager().PeekTransformSlotForTesting(fx.Element("map")->m_TransformSlotIdx);
+    const UI::UITransformSlot* t = fx.Manager().PeekTransformSlotForTesting(UIRenderCacheAccess::Cache(*fx.Element("map")).TransformSlotIndex);
     ASSERT_NE(t, nullptr);
     EXPECT_EQ(t->ParentIndex, UI::kNoTransform) << "the disc has no transform to chain to";
 }

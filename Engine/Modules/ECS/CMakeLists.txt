@@ -6,8 +6,10 @@ project(ECS LANGUAGES CXX)
 # Core ECS source files
 set(ECS_SOURCES
     Source/World.cpp
+    Source/CloneCopies.h
     Source/Archetype/ArchetypeMatchCache.cpp
     Source/Archetype/ArchetypeMatchList.cpp
+    Source/Archetype/ArchetypeTable.cpp
     Source/Entity.cpp
     Source/Component/ComponentRegistry.cpp
     Source/Component/ComponentHandler.cpp
@@ -21,6 +23,7 @@ set(ECS_SOURCES
     Source/OrderedHandleSet.cpp
     Source/SystemWaveTrace.cpp
     Source/SimulationClock.cpp
+    Source/SimulationClockScriptApi.cpp
 )
 
 # Core ECS header files
@@ -55,6 +58,7 @@ set(ECS_HEADERS
     Include/ECS/Systems.h
     Include/ECS/SystemWaveTrace.h
     Include/ECS/SimulationClock.h
+    Include/ECS/SimulationClockScriptApi.h
     Include/ECS/WorldTemplateImplementations.inl
     Include/ECS/OrderedHandleSet.h
 )

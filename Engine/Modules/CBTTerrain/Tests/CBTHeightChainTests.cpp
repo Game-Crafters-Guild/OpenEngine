@@ -2,7 +2,7 @@
 // vertex to the chain level its distance asks for, so far facets show the surface at the detail the
 // screen can show instead of aliasing the level-0 relief.
 //
-// The shared block of cbt_height_chain.glsl is extracted at build time (Tests/ExtractShaderBlock.cmake)
+// The shared block of cbt_height_chain.glsl is extracted at build time (cmake/ExtractShaderBlock.cmake)
 // and compiled here through GlslShim.h, so these tests run the shader's own level rule, addressing and
 // blend. The real-device arms build the chain with the shipped kernels and read it back.
 //
@@ -19,6 +19,9 @@
 //   NormalChainMatchesTheChainSurfaceAtThreeMips — mips 0 to 2 of the far-field normal chain hold the
 //     normal of chain levels 1 to 3 at each texel's center (the central difference across one level
 //     sample each way, at world scale), restated on the CPU from the GPU's own height chain.
+//   EveryKernelFindsTheSetsImagesInTheLayoutsTheirDescriptorsName — with classic descriptor sets under the
+//     validation layer, the updates that build the normal chain and the updates that leave it at rest raise
+//     no validation error: every image of the compute set is in the layout its descriptor names.
 //   FragmentsTakeTheNormalAtTheirOwnLevel — the surface's normal weight: the level-0 map alone up to
 //     lambda 1.75 (the near field unchanged, and level 1's ring), the chain alone from lambda 2 at mip
 //     lambda - 1.
@@ -179,38 +182,18 @@ std::vector<float> StripeField(uint32_t samples)
     return d;
 }
 
-// The six clip planes of a column-major view-projection (cbt_layout.glsl CBT_TriangleInFrustum).
-std::array<std::array<float, 4>, 6> FrustumPlanes(const float* vp)
-{
-    std::array<std::array<float, 4>, 4> row{};
-    for (uint32_t r = 0; r < 4u; ++r)
-        for (uint32_t c = 0; c < 4u; ++c)
-            row[r][c] = vp[c * 4u + r];
-    std::array<std::array<float, 4>, 6> planes{};
-    for (uint32_t i = 0; i < 4u; ++i)
-    {
-        planes[0][i] = row[3][i] + row[0][i];
-        planes[1][i] = row[3][i] - row[0][i];
-        planes[2][i] = row[3][i] + row[1][i];
-        planes[3][i] = row[3][i] - row[1][i];
-        planes[4][i] = row[3][i] + row[2][i];
-        planes[5][i] = row[3][i] - row[2][i];
-    }
-    return planes;
-}
-
 // The triangle against the frustum, by CBT_TriangleInFrustum's rule (out when all three corners lie
 // outside one plane). `margin` (meters along each plane's normal) makes "in" strict and "out" lax, so
 // a rounding at a plane cannot decide either way.
-bool TriangleIn(const std::array<std::array<float, 4>, 6>& planes, const std::array<std::array<float, 3>, 3>& p,
-                float margin)
+bool TriangleIn(const std::array<GameEngine::Mathematics::Vector4, 6>& planes,
+                const std::array<std::array<float, 3>, 3>& p, float margin)
 {
-    for (const auto& pl : planes)
+    for (const GameEngine::Mathematics::Vector4& pl : planes)
     {
-        const float len = std::sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
+        const float len = std::sqrt(pl.x * pl.x + pl.y * pl.y + pl.z * pl.z);
         bool allOut = true;
         for (const auto& v : p)
-            allOut = allOut && (pl[0] * v[0] + pl[1] * v[1] + pl[2] * v[2] + pl[3]) < margin * len;
+            allOut = allOut && (pl.x * v[0] + pl.y * v[1] + pl.z * v[2] + pl.w) < margin * len;
         if (allOut)
             return false;
     }
@@ -286,6 +269,8 @@ class CBTHeightChain : public ::testing::Test
     {
         if (!inst.Initialize(*m_Device, m_KernelSet) || !inst.InitializeRoots(kDomainPlanar))
             return false;
+        // The roots' submit still uses the compute set, and the source writes below rewrite it.
+        m_Device->WaitForIdle();
         for (uint32_t slot = 0; slot < kCBTFrameParamsRing; ++slot)
             inst.SetHeightSource(slot, tex);
         return inst.ProvisionHeightChainWords(CBTHeightChainWords(samplesX, samplesZ)) &&
@@ -328,10 +313,11 @@ class CBTHeightChain : public ::testing::Test
         return p;
     }
 
-    // `frames` updates at `p`: the first forced (a newly bound texture), the rest gated. When
-    // `edit` is set the first is instead gated and announces that UV rect as edited.
+    // `frames` updates at `p`: the first forced (a newly bound texture), the rest gated. When `edit` is set the
+    // first is instead gated and announces that UV rect as edited (a zero-area rect announces no texel change), and
+    // `pages`, read only then, announces its UV rect as a change of the height pages alone.
     void Run(CBTInstance& inst, const CBTFrameParams& p, uint32_t frames, uint32_t firstFrame,
-             const GameEngine::Mathematics::Rect* edit = nullptr)
+             const GameEngine::Mathematics::Rect* edit = nullptr, const GameEngine::Mathematics::Rect* pages = nullptr)
     {
         CBTClassifyDesc c{};
         c.Mode = kClassifyScreenSpace;
@@ -341,10 +327,12 @@ class CBTHeightChain : public ::testing::Test
         {
             c.GateVertexEval = (f == 0u && edit == nullptr) ? 0u : 1u;
             const bool announce = edit != nullptr && f == 0u;
-            c.DirtyMinU = announce ? edit->X : 0.0f;
-            c.DirtyMinV = announce ? edit->Y : 0.0f;
-            c.DirtyMaxU = announce ? edit->Right() : 0.0f;
-            c.DirtyMaxV = announce ? edit->Bottom() : 0.0f;
+            c.TexelCells.Clear();
+            c.PageCells.Clear();
+            if (announce)
+                c.TexelCells.Mark(*edit);
+            if (announce && pages != nullptr)
+                c.PageCells.Mark(*pages);
             auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
             cl->Begin();
             inst.RecordUpdate(*cl, c, p, firstFrame + f);
@@ -429,9 +417,9 @@ class CBTHeightChain : public ::testing::Test
         BufferHandle readback = m_Device->CreateReadbackBuffer(bytes, "CBT.Test.NormalReadback");
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
-        cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::ShaderResource, ResourceState::CopySource, mip, 1u));
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::UnorderedAccess, ResourceState::CopySource, mip, 1u));
         cl->CopyTextureSubresourceToBuffer(tex, mip, 0, readback, width, height, 0, 0, 0, static_cast<size_t>(width) * 4u);
-        cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::CopySource, ResourceState::ShaderResource, mip, 1u));
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(tex, ResourceState::CopySource, ResourceState::UnorderedAccess, mip, 1u));
         cl->End();
         std::vector<CommandList*> lists{cl.get()};
         m_Device->ExecuteCommandLists(lists);
@@ -458,6 +446,41 @@ class CBTHeightChain : public ::testing::Test
 
     std::unique_ptr<IDevice> m_Device;
     CBTKernelSet m_KernelSet;
+};
+
+// The same fixture on a device that writes classic descriptor sets (no descriptor buffers) under the
+// validation layer. A classic image descriptor names a layout, and the layer checks it at each dispatch.
+class CBTHeightChainClassicDescriptors : public CBTHeightChain
+{
+  protected:
+    void SetUp() override
+    {
+        SetHeadlessEnv();
+        SetEnvVar("GE_VK_USE_DESCRIPTOR_BUFFER", "0");
+        // Count the errors instead of aborting the process at the first one.
+        SetEnvVar("GE_VK_VALIDATION_ASSERT", "0");
+        DeviceDesc desc{};
+        desc.preferredAPI = GraphicsAPI::Vulkan;
+        desc.enableDynamicRendering = true;
+        desc.enableDebugLayer = true;
+        m_Device = DeviceFactory::CreateDevice(desc);
+        if (!m_Device || !m_Device->Initialize(desc))
+            GTEST_SKIP() << "no headless Vulkan device";
+        if (!m_Device->GetValidationStats().Enabled)
+            GTEST_SKIP() << "VK_LAYER_KHRONOS_validation is not installed";
+        ASSERT_FALSE(m_Device->IsDescriptorBufferEnabled())
+            << "GE_VK_USE_DESCRIPTOR_BUFFER=0 did not take effect; the test would check no descriptor layout";
+        if (!m_Device->GetCapabilities().supportsShaderInt64)
+            GTEST_SKIP() << "device lacks shaderInt64 (the narrow arm builds no chain)";
+        if (!m_KernelSet.Initialize(*m_Device, ShaderOutputDir()))
+            GTEST_SKIP() << "cbt_kernels.comp.spv missing (glslc unavailable at build)";
+    }
+    void TearDown() override
+    {
+        CBTHeightChain::TearDown();
+        UnsetEnvVar("GE_VK_USE_DESCRIPTOR_BUFFER");
+        UnsetEnvVar("GE_VK_VALIDATION_ASSERT");
+    }
 };
 
 } // namespace
@@ -688,6 +711,25 @@ TEST_F(CBTHeightChain, NormalChainMatchesTheChainSurfaceAtThreeMips)
     m_Device->DestroyTexture(tex);
 }
 
+TEST_F(CBTHeightChainClassicDescriptors, EveryKernelFindsTheSetsImagesInTheLayoutsTheirDescriptorsName)
+{
+    constexpr uint32_t kX = 385u;
+    constexpr uint32_t kZ = 257u;
+    const TextureHandle tex = MakeTexture(RandomField(kX, kZ, 31u), kX, kZ);
+    ASSERT_TRUE(tex.IsValid());
+    CBTInstance inst;
+    ASSERT_TRUE(Bring(inst, tex, kX, kZ));
+    // The first update builds the normal chain; the next two leave it at rest while every other kernel runs.
+    Run(inst, CameraParams({192.0f, 3.0f, 10.0f}, 0.2f, kX, 40.0f), 3u, 0u);
+    const ValidationStats validation = m_Device->GetValidationStats();
+    for (const ValidationVuidStat& entry : validation.Vuids)
+        std::printf("[classic-descriptors] %s x%llu: %s\n", entry.Vuid.c_str(),
+                    static_cast<unsigned long long>(entry.Count), entry.FirstMessage.c_str());
+    EXPECT_EQ(validation.ErrorCount, 0u);
+    inst.Shutdown();
+    m_Device->DestroyTexture(tex);
+}
+
 TEST_F(CBTHeightChain, EditRectRebuildsOnlyTheSamplesItsTentsReach)
 {
     constexpr uint32_t kN = 513u;
@@ -713,7 +755,7 @@ TEST_F(CBTHeightChain, EditRectRebuildsOnlyTheSamplesItsTentsReach)
         for (uint32_t x = 400u; x < 430u; ++x)
             uploaded[static_cast<size_t>(z) * kN + x] -= 0.5f;
     UploadR32Texture(*m_Device, tex, kN, kN, uploaded, ResourceState::ShaderResource);
-    // The rect the terrain announces for that texel rect (TerrainRenderFeature::AccumulateUnifiedHeightDirty).
+    // The rect the terrain announces for that texel rect (TerrainRenderFeature::MarkHeightChangeTexels).
     const GameEngine::Mathematics::Rect rect = GameEngine::Mathematics::Rect::FromEdges(
         (200.0f - 1.0f) / kN, (300.0f - 1.0f) / kN, (232.0f + 1.0f) / kN, (312.0f + 1.0f) / kN);
     Run(inst, p, 1u, 1u, &rect);
@@ -781,11 +823,9 @@ class CBTHeightPyramid : public CBTHeightChain
   protected:
     static constexpr uint32_t kN = 513u;
 
-    // A random field with the texels of `edit` (inclusive) raised far above the [0, 1] field and announced,
-    // so every chain sample its tents reach is the highest of its blocks, and a block over it left unbuilt
-    // shows. A second change far from it is not announced, so a build that reaches past the blocks over the
-    // edit shows it. With `chainOn` false the draw's chain is off, the paged arm's configuration, and the
-    // level-0 cover is the pyramid's only cover.
+    // Raises the texels of `edit` (inclusive) far above a random [0, 1] field, so a block over them left unbuilt
+    // shows, and announces a far change as page cells only, so a build past the edit's blocks or one that takes
+    // the page cells shows too. With `chainOn` false the chain is off (the paged arm) and level 0 is the only cover.
     void ExpectEditRectRebuildEqualsAWholeBuild(const CBTHeightBuildRegion& edit, bool chainOn)
     {
         const uint32_t chainLevels = chainOn ? CBTHeightChainRangeLevels(kN, kN) : 0u;
@@ -818,7 +858,9 @@ class CBTHeightPyramid : public CBTHeightChain
         const GameEngine::Mathematics::Rect rect = GameEngine::Mathematics::Rect::FromEdges(
             (static_cast<float>(edit.MinX) - 1.0f) / kN, (static_cast<float>(edit.MinZ) - 1.0f) / kN,
             (static_cast<float>(edit.MaxX) + 2.0f) / kN, (static_cast<float>(edit.MaxZ) + 2.0f) / kN);
-        Run(inst, p, 1u, 1u, &rect);
+        const GameEngine::Mathematics::Rect pages = GameEngine::Mathematics::Rect::FromEdges(
+            399.0f / kN, 39.0f / kN, 431.0f / kN, 61.0f / kN);
+        Run(inst, p, 1u, 1u, &rect, &pages);
         const std::vector<uint32_t> rebuilt = ReadWords(range, kCBTHeightRangeBufferWords);
         inst.Shutdown();
         m_Device->DestroyTexture(tex);
@@ -856,6 +898,43 @@ TEST_F(CBTHeightPyramid, EditRectRebuildsOnlyThePyramidBlocksOverIt)
 TEST_F(CBTHeightPyramid, EditRectWithTheChainOffRebuildsOnlyThePyramidBlocksOverIt)
 {
     ExpectEditRectRebuildEqualsAWholeBuild({255u, 255u, 257u, 257u}, false);
+}
+
+// A change of the height pages alone (a page assign, a fade step) changes no texel of the height texture, so
+// the update builds no pyramid block. The texels under the page rect changed unannounced: a build there shows.
+TEST_F(CBTHeightPyramid, PageChangeAloneRebuildsNoPyramidBlock)
+{
+    const std::vector<uint32_t> written = PyramidWords(kN, 0u);
+    const std::vector<float> before = RandomField(kN, kN, 23u);
+    std::vector<float> uploaded = before;
+    for (uint32_t z = 100u; z < 300u; ++z)
+        for (uint32_t x = 100u; x < 300u; ++x)
+            uploaded[static_cast<size_t>(z) * kN + x] += 64.0f;
+    CBTFrameParams p = CameraParams({256.0f, 3.0f, 10.0f}, 0.2f, kN, 40.0f);
+    p.HeightChain[0] = 0.0f;
+    const TextureHandle tex = MakeTexture(before, kN, kN);
+    ASSERT_TRUE(tex.IsValid());
+    CBTInstance inst;
+    ASSERT_TRUE(Bring(inst, tex, kN, kN));
+    Run(inst, p, 1u, 0u);
+    const BufferHandle range = inst.GetResources().GetHeightRangeBuffer();
+    const std::vector<uint32_t> old = ReadWords(range, kCBTHeightRangeBufferWords);
+    UploadR32Texture(*m_Device, tex, kN, kN, uploaded, ResourceState::ShaderResource);
+    const GameEngine::Mathematics::Rect none = GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 0.0f, 0.0f);
+    const GameEngine::Mathematics::Rect pages = GameEngine::Mathematics::Rect::FromEdges(
+        99.0f / kN, 99.0f / kN, 301.0f / kN, 301.0f / kN);
+    Run(inst, p, 1u, 1u, &none, &pages);
+    const std::vector<uint32_t> after = ReadWords(range, kCBTHeightRangeBufferWords);
+    inst.Shutdown();
+    m_Device->DestroyTexture(tex);
+
+    const std::vector<uint32_t> moved = WholePyramid(uploaded, kN, p);
+    ASSERT_EQ(moved.size(), after.size());
+    uint32_t visible = 0;
+    for (uint32_t w : written)
+        visible += moved[w] != old[w] ? 1u : 0u;
+    EXPECT_GT(visible, 0u) << "the unannounced change must show in a build that reaches it";
+    EXPECT_EQ(after, old) << "a page change alone must leave the range buffer bit for bit";
 }
 
 // A newly bound height source rebuilds every block, even on a frame that announces no edit.
@@ -899,6 +978,178 @@ TEST_F(CBTHeightPyramid, ReboundSourceRebuildsEveryBlock)
                 changed, mismatched);
     EXPECT_GT(changed, 0u) << "the two sources must build different pyramids";
     EXPECT_EQ(mismatched, 0u) << "a new source must rebuild the whole pyramid";
+}
+
+// On its height pages a terrain builds no chain, so a texel edit announced there is still missing from the
+// chain when the terrain returns to its texture, a frame that announces only the page cells (TerrainPages:
+// "back to its texture"). The chain, the normal chain and the range buffer must equal a whole build.
+TEST_F(CBTHeightPyramid, ReturnFromThePagesAfterAnEditThereEqualsAWholeBuild)
+{
+    const std::vector<float> before = RandomField(kN, kN, 23u);
+    std::vector<float> edited = before;
+    for (uint32_t z = 300u; z < 312u; ++z)
+        for (uint32_t x = 200u; x < 232u; ++x)
+            edited[static_cast<size_t>(z) * kN + x] += 64.0f;
+    const CBTFrameParams p = CameraParams({256.0f, 3.0f, 10.0f}, 0.2f, kN, 40.0f);
+    CBTFrameParams paged = p;
+    paged.AtlasParams1[2] = 2.0f; // the paged resolve (CBTRenderFeature::BuildFrameParams)
+    paged.HeightChain[0] = 0.0f;  // the draw's chain is off there (CBTRenderFeature::ApplyHeightChain)
+    paged.HeightChain[1] = 0.0f;
+    const uint32_t texels = CBTNormalChainTexels(kN, 0u);
+
+    const TextureHandle tex = MakeTexture(before, kN, kN);
+    ASSERT_TRUE(tex.IsValid());
+    CBTInstance inst;
+    ASSERT_TRUE(Bring(inst, tex, kN, kN));
+    Run(inst, p, 1u, 0u);
+    const std::vector<uint32_t> old = ReadChain(inst);
+    UploadR32Texture(*m_Device, tex, kN, kN, edited, ResourceState::ShaderResource);
+    const GameEngine::Mathematics::Rect rect =
+        GameEngine::Mathematics::Rect::FromEdges(199.0f / kN, 299.0f / kN, 233.0f / kN, 313.0f / kN);
+    Run(inst, paged, 1u, 1u, &rect);
+    const GameEngine::Mathematics::Rect none = GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 0.0f, 0.0f);
+    const GameEngine::Mathematics::Rect all = GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 1.0f, 1.0f);
+    Run(inst, p, 1u, 2u, &none, &all);
+    const std::vector<uint32_t> chain = ReadChain(inst);
+    const std::vector<uint32_t> range = ReadWords(inst.GetResources().GetHeightRangeBuffer(), kCBTHeightRangeBufferWords);
+    const std::vector<std::array<float, 2>> normals = ReadNormalMip(inst, 0u, texels, texels);
+    inst.Shutdown();
+    m_Device->DestroyTexture(tex);
+
+    const TextureHandle wholeTex = MakeTexture(edited, kN, kN);
+    ASSERT_TRUE(wholeTex.IsValid());
+    CBTInstance whole;
+    ASSERT_TRUE(Bring(whole, wholeTex, kN, kN));
+    Run(whole, p, 1u, 0u);
+    const std::vector<uint32_t> wholeChain = ReadChain(whole);
+    const std::vector<uint32_t> wholeRange =
+        ReadWords(whole.GetResources().GetHeightRangeBuffer(), kCBTHeightRangeBufferWords);
+    const std::vector<std::array<float, 2>> wholeNormals = ReadNormalMip(whole, 0u, texels, texels);
+    whole.Shutdown();
+    m_Device->DestroyTexture(wholeTex);
+
+    const std::vector<std::vector<float>> oracle = OracleChain(edited, kN, kN);
+    uint32_t chainMoved = 0;
+    uint32_t chainMismatched = 0;
+    for (uint32_t level = 1; level <= CBTHeightChainTopLevel(kN, kN); ++level)
+    {
+        const uint32_t base = CBTHeightChainLevelWord(kN, kN, level);
+        for (size_t i = 0; i < oracle[level].size(); ++i)
+        {
+            chainMoved += old[base + i] != wholeChain[base + i] ? 1u : 0u;
+            chainMismatched += chain[base + i] != wholeChain[base + i] ? 1u : 0u;
+        }
+    }
+    uint32_t rangeMismatched = 0;
+    for (uint32_t w : PyramidWords(kN, CBTHeightChainRangeLevels(kN, kN)))
+        rangeMismatched += range[w] != wholeRange[w] ? 1u : 0u;
+    uint32_t normalsMismatched = 0;
+    for (size_t i = 0; i < normals.size(); ++i)
+        normalsMismatched += normals[i] != wholeNormals[i] ? 1u : 0u;
+    EXPECT_GT(chainMoved, 0u) << "the edit must move the chain";
+    EXPECT_EQ(chainMismatched, 0u) << "chain words that differ from a whole build";
+    EXPECT_EQ(rangeMismatched, 0u) << "range words that differ from a whole build";
+    EXPECT_EQ(normalsMismatched, 0u) << "normal chain texels (mip 0) that differ from a whole build";
+}
+
+// The same return with a texel edit of its own elsewhere: the chain still builds whole, not only over that edit.
+TEST_F(CBTHeightPyramid, ReturnFromThePagesWithAnEditInTheReturnFrameEqualsAWholeBuild)
+{
+    std::vector<float> edited = RandomField(kN, kN, 23u);
+    const TextureHandle tex = MakeTexture(edited, kN, kN);
+    ASSERT_TRUE(tex.IsValid());
+    const CBTFrameParams p = CameraParams({256.0f, 3.0f, 10.0f}, 0.2f, kN, 40.0f);
+    CBTFrameParams paged = p;
+    paged.AtlasParams1[2] = 2.0f;
+    paged.HeightChain[0] = 0.0f;
+    paged.HeightChain[1] = 0.0f;
+    CBTInstance inst;
+    ASSERT_TRUE(Bring(inst, tex, kN, kN));
+    Run(inst, p, 1u, 0u);
+    for (uint32_t z = 300u; z < 312u; ++z)
+        for (uint32_t x = 200u; x < 232u; ++x)
+            edited[static_cast<size_t>(z) * kN + x] += 64.0f;
+    UploadR32Texture(*m_Device, tex, kN, kN, edited, ResourceState::ShaderResource);
+    const GameEngine::Mathematics::Rect onPages =
+        GameEngine::Mathematics::Rect::FromEdges(199.0f / kN, 299.0f / kN, 233.0f / kN, 313.0f / kN);
+    Run(inst, paged, 1u, 1u, &onPages);
+    for (uint32_t z = 60u; z < 72u; ++z)
+        for (uint32_t x = 40u; x < 72u; ++x)
+            edited[static_cast<size_t>(z) * kN + x] += 64.0f;
+    UploadR32Texture(*m_Device, tex, kN, kN, edited, ResourceState::ShaderResource);
+    const GameEngine::Mathematics::Rect onReturn =
+        GameEngine::Mathematics::Rect::FromEdges(39.0f / kN, 59.0f / kN, 73.0f / kN, 73.0f / kN);
+    const GameEngine::Mathematics::Rect all = GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 1.0f, 1.0f);
+    Run(inst, p, 1u, 2u, &onReturn, &all);
+    const std::vector<uint32_t> chain = ReadChain(inst);
+    inst.Shutdown();
+    m_Device->DestroyTexture(tex);
+
+    const TextureHandle wholeTex = MakeTexture(edited, kN, kN);
+    ASSERT_TRUE(wholeTex.IsValid());
+    CBTInstance whole;
+    ASSERT_TRUE(Bring(whole, wholeTex, kN, kN));
+    Run(whole, p, 1u, 0u);
+    const std::vector<uint32_t> wholeChain = ReadChain(whole);
+    whole.Shutdown();
+    m_Device->DestroyTexture(wholeTex);
+
+    const std::vector<std::vector<float>> oracle = OracleChain(edited, kN, kN);
+    uint32_t chainMismatched = 0;
+    for (uint32_t level = 1; level <= CBTHeightChainTopLevel(kN, kN); ++level)
+        for (size_t i = 0; i < oracle[level].size(); ++i)
+            chainMismatched += chain[CBTHeightChainLevelWord(kN, kN, level) + i] !=
+                                       wholeChain[CBTHeightChainLevelWord(kN, kN, level) + i]
+                                   ? 1u
+                                   : 0u;
+    EXPECT_EQ(chainMismatched, 0u) << "chain words that differ from a whole build";
+}
+
+// A visit to the height pages with no texel edit there leaves the chain equal to the texture, so the return
+// builds no chain. The texels changed unannounced while paged: a chain build on the return shows it.
+TEST_F(CBTHeightPyramid, ReturnFromThePagesWithNoEditThereBuildsNoChain)
+{
+    const std::vector<float> before = RandomField(kN, kN, 23u);
+    std::vector<float> uploaded = before;
+    for (uint32_t z = 300u; z < 312u; ++z)
+        for (uint32_t x = 200u; x < 232u; ++x)
+            uploaded[static_cast<size_t>(z) * kN + x] += 64.0f;
+    const CBTFrameParams p = CameraParams({256.0f, 3.0f, 10.0f}, 0.2f, kN, 40.0f);
+    CBTFrameParams paged = p;
+    paged.AtlasParams1[2] = 2.0f;
+    paged.HeightChain[0] = 0.0f;
+    paged.HeightChain[1] = 0.0f;
+    const GameEngine::Mathematics::Rect none = GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 0.0f, 0.0f);
+    const GameEngine::Mathematics::Rect all = GameEngine::Mathematics::Rect::FromEdges(0.0f, 0.0f, 1.0f, 1.0f);
+
+    const TextureHandle tex = MakeTexture(before, kN, kN);
+    ASSERT_TRUE(tex.IsValid());
+    CBTInstance inst;
+    ASSERT_TRUE(Bring(inst, tex, kN, kN));
+    Run(inst, p, 1u, 0u);
+    const std::vector<uint32_t> old = ReadChain(inst);
+    Run(inst, paged, 1u, 1u, &none, &all);
+    UploadR32Texture(*m_Device, tex, kN, kN, uploaded, ResourceState::ShaderResource);
+    Run(inst, p, 1u, 2u, &none, &all);
+    const std::vector<uint32_t> after = ReadChain(inst);
+    inst.Shutdown();
+    m_Device->DestroyTexture(tex);
+
+    const TextureHandle movedTex = MakeTexture(uploaded, kN, kN);
+    ASSERT_TRUE(movedTex.IsValid());
+    CBTInstance whole;
+    ASSERT_TRUE(Bring(whole, movedTex, kN, kN));
+    Run(whole, p, 1u, 0u);
+    const std::vector<uint32_t> moved = ReadChain(whole);
+    whole.Shutdown();
+    m_Device->DestroyTexture(movedTex);
+
+    ASSERT_EQ(moved.size(), old.size());
+    uint32_t visible = 0;
+    for (uint32_t w = CBTHeightChainLevelWord(kN, kN, 1u); w < CBTHeightChainWords(kN, kN); ++w)
+        visible += moved[w] != old[w] ? 1u : 0u;
+    EXPECT_GT(visible, 0u) << "the unannounced change must show in a chain build";
+    EXPECT_EQ(after, old) << "a return with no edit made while paged must build no chain";
 }
 
 namespace
@@ -953,7 +1204,7 @@ TEST_F(CBTHeightChain, FacetDrawnIntoTheFrustumIsKept)
     ASSERT_FALSE(scene.Snapshot.Vertices.empty());
     ASSERT_FALSE(scene.Chain.empty());
     Shader::g_ChainWords = &scene.Chain;
-    const auto planes = FrustumPlanes(scene.Params.ViewProjRel);
+    const auto planes = FrustumPlanesFromViewProjection(scene.Params.ViewProjRel);
     const std::vector<uint8_t> visible = VisibleSlots(scene.Snapshot);
     uint32_t widened = 0;
     uint32_t dropped = 0;

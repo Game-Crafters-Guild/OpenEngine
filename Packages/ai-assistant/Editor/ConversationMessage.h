@@ -1,5 +1,7 @@
 #pragma once
 
+#include "PromptFiles/PromptFile.h"
+
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -88,8 +90,21 @@ struct ConversationMessage
     /// On a user message: the mark-ups its tokens named when it was sent. The row shows Text, with
     /// a chip per token named by its mention's title.
     SentMarkups Markups;
-    /// What a provider receives for a user message: its text, then its mark-up blocks.
-    std::string SentText() const { return Markups.Blocks.empty() ? Text : Text + "\n\n" + Markups.Blocks; }
+    /// On a user message: the files sent with it, as they were read when they were added. Its text
+    /// files and folders reach the provider in SentText; its images reach it with this message's turn only.
+    std::vector<PromptFile> Files;
+    /// The `<file>` blocks and `<folder>` tags of Files (PromptFiles::Blocks), built once by AddTurn.
+    std::string FileBlocks;
+    /// What a provider receives for a user message: its text, its mark-up blocks, its file blocks.
+    std::string SentText() const
+    {
+        std::string sent = Text;
+        if (!Markups.Blocks.empty())
+            sent += "\n\n" + Markups.Blocks;
+        if (!FileBlocks.empty())
+            sent += "\n\n" + FileBlocks;
+        return sent;
+    }
     /// The reply ran past Conversation::kMaxMessageBytes and Text holds its first part.
     bool Truncated = false;
     /// The reply failed and its prompt was sent again as a later turn (Retry).

@@ -1,6 +1,7 @@
 #include "AgentCallFileMenu.h"
 #include "AgentCallImageView.h"
 #include "AgentCallMedia.h"
+#include "AgentCallPieceView.h"
 #include "AgentCallResourceResolver.h"
 #include "AgentCallResourceTile.h"
 #include "AgentCallRow.h"
@@ -13,6 +14,8 @@
 #include "ModeControlFit.h"
 #include "AgentSessionSearchProvider.h"
 #include "AgentSessionState.h"
+#include "AgentSetupNotice.h"
+#include "AgentSetupWatch.h"
 #include "AiAssistantSettings.h"
 #include "AssistantAttachment.h"
 #include "AssistantMode.h"
@@ -22,6 +25,8 @@
 #include "ScopedEnvironmentVariable.h"
 #include "ScopedPreferencesRoot.h"
 #include "TurnMailbox.h"
+#include "PromptFiles/PromptFiles.h"
+#include "RecordingTurnEvents.h"
 #include "Providers/CancelToken.h"
 #include "Providers/ApiKeyStore.h"
 #include "Providers/ClaudeApiProvider.h"
@@ -33,17 +38,24 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/Packages/PackageMounts.h"
+#include "Components/Name.h"
 #include "Core/Engine.h"
+#include "ECS/ECSTemplates.h"
+#include "ECS/Entity.h"
 #include "Editor/Assets/EditorAssetActions.h"
 #include "Editor/CaptureOutputDirectory.h"
 #include "Editor/EditorPaths.h"
 #include "Editor/Registries/DebugRequestGateRegistry.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
+#include "Editor/Settings/SettingsCategoryOpener.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "LoopbackServer.h"
+#include "Mathematics/Rect.h"
 #include "Platform/Shell.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/Foldout.h"
@@ -52,12 +64,16 @@
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/TextArea.h"
 #include "UI/Controls/TextField.h"
+#include "UI/Internal/DropdownAccess.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/StyleProperties.h"
+#include "UI/TextSelection.h"
+#include "UI/UIPrimitive.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
+#include "FixedScalePlatform.h"
 #include "UIRgTestHarness.h"
 
 #include <gtest/gtest.h>
@@ -69,6 +85,8 @@
 #include <any>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -107,6 +125,8 @@ struct ObservedTurn
     std::string Model;
     std::string Effort;
     size_t HistorySize = 0;
+    /// The names of the images the turn sent.
+    std::vector<std::string> ImageNames;
     std::thread::id Thread;
     size_t JobSystemWorkerId = 0;
 };
@@ -117,10 +137,20 @@ struct ObservedTurn
 class ScriptedProvider final : public IAgentProvider
 {
 public:
+    std::optional<SetupStep> FindSetupProblemWithoutRunning(std::span<const std::filesystem::path>) const override
+    {
+        return std::nullopt;
+    }
     explicit ScriptedProvider(std::string id) : m_Id(std::move(id)) {}
 
     std::string_view Id() const override { return m_Id; }
-    ProviderCapabilities Capabilities() const override { return {.Streams = true}; }
+    ProviderCapabilities Capabilities() const override
+    {
+        return {.Streams = true,
+                .SendsImages = SendsImages,
+                .OpensProjectImages = OpensProjectImages,
+                .ReadsProjectFiles = ReadsProjectFiles};
+    }
     SetupStatus CheckSetup(const CancelToken&, SetupSurface, const SetupStepSink&) const override { return {}; }
     std::vector<SetupStep> SetupPlan() const override { return {}; }
 
@@ -130,8 +160,12 @@ public:
         static JobSystem::WorkStealingThreadPool s_WorkerProbe(0);
         {
             std::lock_guard lock(m_Mutex);
+            std::vector<std::string> imageNames;
+            for (const PromptFile& image : request.Images)
+                imageNames.push_back(image.Name);
             m_Observed.push_back({request.UserText, request.Model, request.Effort, request.History.size(),
-                                  std::this_thread::get_id(), s_WorkerProbe.GetCurrentWorkerId()});
+                                  std::move(imageNames), std::this_thread::get_id(),
+                                  s_WorkerProbe.GetCurrentWorkerId()});
         }
         Started = true;
 
@@ -168,6 +202,12 @@ public:
     }
 
     int Deltas = 3;
+    /// The provider sends images (ProviderCapabilities::SendsImages); set before the first turn.
+    bool SendsImages = false;
+    /// The provider opens a project image itself (ProviderCapabilities::OpensProjectImages); set before the first turn.
+    bool OpensProjectImages = false;
+    /// The program reads the project's files (ProviderCapabilities::ReadsProjectFiles); set before the first turn.
+    bool ReadsProjectFiles = false;
     /// The model a turn reports as the one that answered; empty for none.
     std::string AnsweredModel;
     /// How a turn that runs to its end ends.
@@ -243,10 +283,9 @@ class LocalClaudeSession
 {
 public:
     LocalClaudeSession()
-        : m_Project(std::filesystem::temp_directory_path() / "AiAssistantPanelTests-project")
+        : m_Project(m_Preferences.Folder("project"))
         , m_PreviousRoot(EngineCore::GetInstance().GetWorkspaceRoot())
     {
-        std::filesystem::create_directories(m_Project);
         EngineCore::GetInstance().SetWorkspaceRoot(m_Project);
 #if defined(_WIN32)
         const char* fakeCli = "FakeAgentCli.exe";
@@ -333,7 +372,11 @@ private:
     SetupStep CheckLogin(const CancelToken&, SetupSurface) const override { return {.State = SetupStepState::Passed}; }
     std::string ProgramToPick() const override { return {}; }
     std::string InstallSource() const override { return {}; }
+    std::string InstallProgramText() const override { return {}; }
     std::string DesktopAppHint(bool) const override { return {}; }
+    std::string_view ProgramName() const override { return {}; }
+    std::vector<std::filesystem::path> InstallFolders(const SearchRoots&) const override { return {}; }
+    std::string VersionRefusal(const CommandOutput&) const override { return {}; }
 
     std::string m_Id;
 };
@@ -363,7 +406,11 @@ private:
     SetupStep CheckLogin(const CancelToken&, SetupSurface) const override { return {.State = SetupStepState::Passed}; }
     std::string ProgramToPick() const override { return {}; }
     std::string InstallSource() const override { return {}; }
+    std::string InstallProgramText() const override { return {}; }
     std::string DesktopAppHint(bool) const override { return {}; }
+    std::string_view ProgramName() const override { return {}; }
+    std::vector<std::filesystem::path> InstallFolders(const SearchRoots&) const override { return {}; }
+    std::string VersionRefusal(const CommandOutput&) const override { return {}; }
     std::string ToolsBlocker(const std::string&, uint16_t, const CancelToken&) const override
     {
         Checking = true;
@@ -395,8 +442,129 @@ std::string FirstListedId(const AgentConversationController& controller)
 }
 } // namespace
 
+namespace
+{
+PromptFile SentFile(const std::string& name, PromptFileKind kind, const std::string& bytes)
+{
+    PromptFile file;
+    file.BlockPath = "project/" + name;
+    file.Name = name;
+    file.Kind = kind;
+    file.MediaType = kind == PromptFileKind::Image ? "image/png" : "";
+    file.Bytes = bytes;
+    return file;
+}
+} // namespace
+
+TEST(AiAssistantPanelTests, AMessageSendsItsTextFilesAfterItAndItsImagesWithItsOwnTurnOnly)
+{
+    ScopedPreferencesRoot preferences;
+    auto provider = std::make_shared<ScriptedProvider>("fake");
+    provider->SendsImages = true;
+    AgentConversationController controller = MakeController({provider});
+    controller.SetProvider("fake");
+
+    const std::vector<PromptFile> files = {SentFile("notes.md", PromptFileKind::Text, "north road"),
+                                           SentFile("map.png", PromptFileKind::Image, "PNG!")};
+    ASSERT_TRUE(controller.Send("Widen it", {}, files, "", ""));
+    ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
+    ASSERT_TRUE(controller.Send("Again", {}, {}, "", ""));
+    ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
+
+    const std::vector<ObservedTurn> turns = provider->Observed();
+    ASSERT_EQ(turns.size(), 2u);
+    EXPECT_EQ(turns[0].UserText, "Widen it\n\n<file name=\"notes.md\" path=\"project/notes.md\">\nnorth road\n</file>");
+    EXPECT_EQ(turns[0].ImageNames, std::vector<std::string>{"map.png"});
+    EXPECT_TRUE(turns[1].ImageNames.empty()) << "a later turn does not send an earlier turn's images";
+
+    const ConversationMessage& sent = controller.GetConversation().Messages()[0];
+    ASSERT_EQ(sent.Files.size(), files.size());
+    for (size_t index = 0; index < files.size(); ++index)
+    {
+        EXPECT_EQ(sent.Files[index].Name, files[index].Name);
+        EXPECT_EQ(sent.Files[index].Kind, files[index].Kind);
+        EXPECT_EQ(sent.Files[index].Bytes, files[index].Bytes);
+    }
+    const AgentConversationRowModel row = AgentConversationRowModel::From(sent, {}, 0, {});
+    EXPECT_EQ(row.FilesLine, "Files: notes.md, map.png");
+    EXPECT_EQ(row.Text, "Widen it") << "the row shows what the user typed; the files have their own line";
+}
+
+TEST(AiAssistantPanelTests, AMessageWithAnImageOnAConnectionThatCannotSendImagesFailsWithTheFix)
+{
+    ScopedPreferencesRoot preferences;
+    auto provider = std::make_shared<ScriptedProvider>("fake");
+    AgentConversationController controller = MakeController({provider});
+    controller.SetProvider("fake");
+
+    ASSERT_TRUE(controller.Send("Look", {}, {SentFile("map.png", PromptFileKind::Image, "PNG!")}, "", ""));
+    ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
+    EXPECT_TRUE(provider->Observed().empty()) << "the provider is not asked";
+    const ConversationMessage& reply = controller.GetConversation().Messages()[1];
+    EXPECT_EQ(reply.Status, MessageStatus::Failed);
+    EXPECT_NE(reply.Notice.find("cannot send images"), std::string::npos) << reply.Notice;
+}
+
+// A folder is named after the prompt by its tag; a connection that cannot read the project is not
+// asked, and the turn says why.
+TEST(AiAssistantPanelTests, AMessageWithAFolderIsSentByItsTagOnlyOverAConnectionThatReadsTheProject)
+{
+    ScopedPreferencesRoot preferences;
+    auto blind = std::make_shared<ScriptedProvider>("blind");
+    auto reader = std::make_shared<ScriptedProvider>("reader");
+    reader->ReadsProjectFiles = true;
+    AgentConversationController controller = MakeController({blind, reader});
+    PromptFile maps = SentFile("Maps", PromptFileKind::Folder, "");
+
+    controller.SetProvider("blind");
+    ASSERT_TRUE(controller.Send("Look in it", {}, {maps}, "", ""));
+    ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
+    EXPECT_TRUE(blind->Observed().empty()) << "the provider is not asked";
+    const ConversationMessage& refused = controller.GetConversation().Messages()[1];
+    EXPECT_EQ(refused.Status, MessageStatus::Failed);
+    EXPECT_NE(refused.Notice.find("cannot open a folder"), std::string::npos) << refused.Notice;
+
+    controller.SetProvider("reader");
+    ASSERT_TRUE(controller.Send("Look in it", {}, {maps}, "", ""));
+    ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
+    ASSERT_EQ(reader->Observed().size(), 1u);
+    EXPECT_EQ(reader->Observed()[0].UserText, "Look in it\n\n<folder name=\"Maps\" path=\"project/Maps\" />");
+}
+
+// An image over the Claude API's size limit is refused by name over a connection that sends it as
+// bytes, and goes over one that opens an image of the project itself.
+TEST(AiAssistantPanelTests, AMessageWithAnImageOverTheApisLimitFailsByNameUnlessTheConnectionOpensIt)
+{
+    ScopedPreferencesRoot preferences;
+    auto bytes = std::make_shared<ScriptedProvider>("bytes");
+    bytes->SendsImages = true;
+    auto opener = std::make_shared<ScriptedProvider>("opener");
+    opener->SendsImages = true;
+    opener->OpensProjectImages = true;
+    AgentConversationController controller = MakeController({bytes, opener});
+    PromptFile large = SentFile("map.png", PromptFileKind::Image, std::string(PromptFiles::kMaxImageBytes + 1, 'p'));
+    large.InProject = true;
+
+    controller.SetProvider("bytes");
+    ASSERT_TRUE(controller.Send("Look", {}, {large}, "", ""));
+    ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
+    EXPECT_TRUE(bytes->Observed().empty()) << "the provider is not asked";
+    const ConversationMessage& reply = controller.GetConversation().Messages()[1];
+    EXPECT_EQ(reply.Status, MessageStatus::Failed);
+    EXPECT_NE(reply.Notice.find("map.png is 7,500,001 bytes; the Claude API takes an image of at most 7,500,000 bytes"),
+              std::string::npos)
+        << reply.Notice;
+
+    controller.SetProvider("opener");
+    ASSERT_TRUE(controller.Send("Look", {}, {large}, "", ""));
+    ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
+    ASSERT_EQ(opener->Observed().size(), 1u);
+    EXPECT_EQ(opener->Observed()[0].ImageNames, std::vector<std::string>{"map.png"});
+}
+
 TEST(AiAssistantPanelTests, ACompletionBehind200DeltasIsDeliveredWithEveryDelta)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     provider->Deltas = 200;
     provider->HoldAfterDelta = 199;
@@ -405,7 +573,7 @@ TEST(AiAssistantPanelTests, ACompletionBehind200DeltasIsDeliveredWithEveryDelta)
     controller.SetProvider("fake");
 
     // 200 deltas arrive while the UI does not drain; one drain shows all of them.
-    controller.Send("hello", {}, "", "");
+    controller.Send("hello", {}, {}, "", "");
     controller.Update();
     ASSERT_TRUE(WaitFor([&] { return provider->Holding.load(); }));
     EXPECT_TRUE(controller.Update());
@@ -441,13 +609,14 @@ TEST(AiAssistantPanelTests, TheMailboxCoalescesAFramesDeltasIntoOneUpdate)
 
 TEST(AiAssistantPanelTests, AQueuedSecondTurnRunsAfterTheFirstAndReceivesItAsHistory)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     provider->Hold = true;
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
-    controller.Send("first", {}, "", "");
-    controller.Send("second", {}, "", "");
+    controller.Send("first", {}, {}, "", "");
+    controller.Send("second", {}, {}, "", "");
     ASSERT_TRUE(PumpUntil(controller, [&] { return provider->Started.load(); }));
     EXPECT_EQ(ReplyStatus(controller, 0), MessageStatus::InProgress);
     EXPECT_EQ(ReplyStatus(controller, 1), MessageStatus::Queued);
@@ -469,13 +638,14 @@ TEST(AiAssistantPanelTests, AQueuedSecondTurnRunsAfterTheFirstAndReceivesItAsHis
 // question alone would put two user messages in a row; the turn is left out whole.
 TEST(AiAssistantPanelTests, AnEmptyCompletedReplyIsLeftOutOfTheHistoryWithItsQuestion)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     provider->Deltas = 0;
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
-    controller.Send("first", {}, "", "");
-    controller.Send("second", {}, "", "");
+    controller.Send("first", {}, {}, "", "");
+    controller.Send("second", {}, {}, "", "");
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     ASSERT_EQ(ReplyStatus(controller, 0), MessageStatus::Complete);
 
@@ -488,13 +658,14 @@ TEST(AiAssistantPanelTests, AnEmptyCompletedReplyIsLeftOutOfTheHistoryWithItsQue
 // thread reports it as a failure and the queue moves on.
 TEST(AiAssistantPanelTests, AProviderThatThrowsFailsItsTurnAndTheNextTurnRuns)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     provider->ThrowOnce = true;
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
-    controller.Send("first", {}, "", "");
-    controller.Send("second", {}, "", "");
+    controller.Send("first", {}, {}, "", "");
+    controller.Send("second", {}, {}, "", "");
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
 
     const auto messages = controller.GetConversation().Messages();
@@ -510,13 +681,14 @@ TEST(AiAssistantPanelTests, AProviderThatThrowsFailsItsTurnAndTheNextTurnRuns)
 // threads) to end. It cancels the turn and returns; the turn ends on its own afterwards.
 TEST(AiAssistantPanelTests, DestroyingTheControllerWithATurnRunningDoesNotWaitForIt)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("slow");
     provider->Hold = true;
     provider->IgnoreCancel = true;
     auto controller = std::make_unique<AgentConversationController>(
         [provider](std::string_view) -> std::shared_ptr<IAgentProvider> { return provider; });
     controller->SetProvider("slow");
-    ASSERT_TRUE(controller->Send("hi", {}, "", ""));
+    ASSERT_TRUE(controller->Send("hi", {}, {}, "", ""));
     ASSERT_TRUE(PumpUntil(*controller, [&] { return provider->Holding.load(); }));
     std::thread release([&provider] {
         std::this_thread::sleep_for(500ms);
@@ -534,13 +706,14 @@ TEST(AiAssistantPanelTests, DestroyingTheControllerWithATurnRunningDoesNotWaitFo
 
 TEST(AiAssistantPanelTests, StopEndsTheRunningTurnAndClearsTheQueue)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     provider->Hold = true;
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
-    controller.Send("first", {}, "", "");
-    controller.Send("second", {}, "", "");
+    controller.Send("first", {}, {}, "", "");
+    controller.Send("second", {}, {}, "", "");
     ASSERT_TRUE(PumpUntil(controller, [&] { return provider->Started.load(); }));
 
     controller.Stop();
@@ -553,12 +726,13 @@ TEST(AiAssistantPanelTests, StopEndsTheRunningTurnAndClearsTheQueue)
 
 TEST(AiAssistantPanelTests, TurnsRunOnTheControllersOwnThreadNeverOnAJobSystemWorker)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
-    controller.Send("first", {}, "", "");
-    controller.Send("second", {}, "", "");
+    controller.Send("first", {}, {}, "", "");
+    controller.Send("second", {}, {}, "", "");
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
 
     const std::vector<ObservedTurn> turns = provider->Observed();
@@ -573,14 +747,15 @@ TEST(AiAssistantPanelTests, TurnsRunOnTheControllersOwnThreadNeverOnAJobSystemWo
 
 TEST(AiAssistantPanelTests, AProviderSwitchMidConversationStartsANewConversation)
 {
+    ScopedPreferencesRoot preferences;
     auto first = std::make_shared<ScriptedProvider>("fake");
     auto second = std::make_shared<ScriptedProvider>("other");
     first->Hold = true;
     AgentConversationController controller = MakeController({first, second});
     controller.SetProvider("fake");
 
-    controller.Send("question", {}, "", "");
-    controller.Send("queued", {}, "", "");
+    controller.Send("question", {}, {}, "", "");
+    controller.Send("queued", {}, {}, "", "");
     ASSERT_TRUE(PumpUntil(controller, [&] { return first->Started.load(); }));
 
     controller.SetProvider("other");
@@ -589,7 +764,7 @@ TEST(AiAssistantPanelTests, AProviderSwitchMidConversationStartsANewConversation
     EXPECT_TRUE(controller.GetConversation().Messages().empty()) << "the stopped reply lands nowhere";
     EXPECT_EQ(first->Observed().size(), 1u);
 
-    controller.Send("hello", {}, "", "");
+    controller.Send("hello", {}, {}, "", "");
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     ASSERT_EQ(controller.GetConversation().Messages().size(), 2u);
     EXPECT_EQ(controller.GetConversation().Messages()[1].ProviderId, "other");
@@ -600,7 +775,7 @@ TEST(AiAssistantPanelTests, TheRowModelShowsEachStageOfAReply)
 {
     Conversation conversation;
     const Conversation::TurnId turn =
-        conversation.AddTurn("hi", {}, std::string(ClaudeApiProvider::kId), "claude-opus-5-5", "", {});
+        conversation.AddTurn("hi", {}, {}, std::string(ClaudeApiProvider::kId), "claude-opus-5-5", "", {});
 
     const AgentConversationRowModel user = AgentConversationRowModel::From(*conversation.UserMessage(turn), {}, turn, {});
     EXPECT_EQ(user.Header, "You");
@@ -614,8 +789,9 @@ TEST(AiAssistantPanelTests, TheRowModelShowsEachStageOfAReply)
     EXPECT_FALSE(reply().ShowsText) << "a queued reply has no text, so no blank body line";
 
     conversation.Start(turn);
+    const std::string light = ECS::EntityHandle(12, 1).ToString();
     const ToolActivity tools[] = {{.Name = "mcp__editor_assistant__set_component",
-                                   .InputJson = R"({"entityId":12,"component":"DirectionalLight"})",
+                                   .InputJson = R"({"entityId":")" + light + R"(","component":"DirectionalLight"})",
                                    .Id = "call-1"},
                                   {.Name = "get_log", .Id = "call-2"}};
     conversation.AppendReply(turn, "Hel", tools, {});
@@ -624,12 +800,12 @@ TEST(AiAssistantPanelTests, TheRowModelShowsEachStageOfAReply)
     // Calls the editor has no record of are rows of their own, as the provider reported them.
     ASSERT_EQ(reply().Calls.size(), 2u);
     EXPECT_EQ(reply().Calls[0].Action, "Set component");
-    EXPECT_EQ(AgentCallPiecesText(reply().Calls[0].Summary), "#12 · DirectionalLight");
+    EXPECT_EQ(AgentCallPiecesText(reply().Calls[0].Summary), light + " · DirectionalLight");
     EXPECT_EQ(reply().Calls[1].Action, "Read the log");
     // A call that ended in an error says so, whichever drain its result arrived in.
     const ToolFailure failed[] = {{"call-1", false, "Invalid entity"}};
     conversation.AppendReply(turn, "", {}, failed);
-    EXPECT_EQ(AgentCallPiecesText(reply().Calls[0].Summary), "#12 · DirectionalLight · (failed) Invalid entity");
+    EXPECT_EQ(AgentCallPiecesText(reply().Calls[0].Summary), light + " · DirectionalLight · (failed) Invalid entity");
     EXPECT_TRUE(reply().ShowsText);
     EXPECT_TRUE(reply().CanStop);
     EXPECT_FALSE(reply().ShowsReplyActions);
@@ -670,7 +846,7 @@ TEST(AiAssistantPanelTests, TheRowModelShowsEachStageOfAReply)
 
     // A queued turn that Stop cleared never ran: it says so in its own words, with
     // no body line, nothing to mark as cut and nothing to copy.
-    const Conversation::TurnId queued = conversation.AddTurn("next", {}, std::string(ClaudeApiProvider::kId), "", "", {});
+    const Conversation::TurnId queued = conversation.AddTurn("next", {}, {}, std::string(ClaudeApiProvider::kId), "", "", {});
     conversation.CancelQueued(queued);
     EXPECT_EQ(conversation.Reply(queued)->Status, MessageStatus::Cancelled);
     const AgentConversationRowModel cleared = AgentConversationRowModel::From(*conversation.Reply(queued), {}, queued, {});
@@ -715,17 +891,20 @@ TEST(AiAssistantPanelTests, TheSummaryLinksEntitiesAndDrawsVectorsAndTheDetailsA
     AssistantAction created = Recorded(1, 1, "create_entity", AssistantToolClass::UndoableEdit,
                                        R"({"name":"Lantern_01","position":{"x":12,"y":0,"z":4.25}})",
                                        "Lantern_01", AssistantActionState::Done);
-    created.Result = R"({"id":"3","ok":true,"result":{"entityId":1048584}})";
+    const ECS::EntityHandle lantern(static_cast<ECS::EntityIndex>(ECS::kMaxEntities - 1), ECS::kMaxEntityVersion);
+    created.Result = R"({"id":"3","ok":true,"result":{"entityId":")" + lantern.ToString() + R"("}})";
     const AgentCallPieces summary = AgentCallSummary(created);
     ASSERT_EQ(summary.size(), 3u);
-    EXPECT_EQ(summary[0], AgentCallPiece::Entity(1048584));
+    EXPECT_EQ(summary[0], AgentCallPiece::Entity(lantern));
     EXPECT_EQ(summary[1], AgentCallPiece::MutedWords("·"));
     EXPECT_EQ(summary[2], AgentCallPiece::VectorOf({12, 0, 4.25}));
-    EXPECT_EQ(AgentCallPiecesText(summary), "#1048584 · x 12 y 0 z 4.25");
+    EXPECT_EQ(AgentCallPiecesText(summary), lantern.ToString() + " · x 12 y 0 z 4.25");
 
-    const AgentCallPieces set =
-        AgentCallSummary("set_component", R"({"entityId":7,"component":"Transform","values":{"position":{"x":1,"y":2,"z":3}}})");
-    EXPECT_EQ(AgentCallPiecesText(set), "#7 · Transform · position x 1 y 2 z 3");
+    const std::string crate = ECS::EntityHandle(7, 1).ToString();
+    const AgentCallPieces set = AgentCallSummary(
+        "set_component",
+        R"({"entityId":")" + crate + R"(","component":"Transform","values":{"position":{"x":1,"y":2,"z":3}}})");
+    EXPECT_EQ(AgentCallPiecesText(set), crate + " · Transform · position x 1 y 2 z 3");
     EXPECT_EQ(set[0].Type, Kind::Entity);
     EXPECT_EQ(set.back().Type, Kind::Vector);
 
@@ -747,8 +926,9 @@ TEST(AiAssistantPanelTests, TheCallRowsComeFromTheLedgerFoldedWithTheirUndoState
 {
     using Mark = AgentCallRowModel::Mark;
     constexpr uint64_t kTurn = 4;
+    const std::string gone = ECS::EntityHandle(99, 1).ToString();
     AssistantAction failed = Recorded(6, kTurn, "set_component", AssistantToolClass::UndoableEdit,
-                                      R"({"entityId":99})", "99", AssistantActionState::Failed);
+                                      R"({"entityId":")" + gone + R"("})", gone, AssistantActionState::Failed);
     failed.Message = "Invalid entity";
     AssistantAction waiting = Recorded(7, kTurn, "create_component", AssistantToolClass::Gated, R"({"name":"Health"})",
                                        "Health", AssistantActionState::Waiting);
@@ -763,7 +943,8 @@ TEST(AiAssistantPanelTests, TheCallRowsComeFromTheLedgerFoldedWithTheirUndoState
         Stepped(Recorded(3, kTurn, "create_entity", AssistantToolClass::UndoableEdit, R"({"name":"Lantern_03"})",
                          "Lantern_03", AssistantActionState::Done),
                 13, "Assistant: Create Entity (Lantern_03)"),
-        Recorded(4, kTurn, "look_at", AssistantToolClass::View, R"({"entityId":5})", "5", AssistantActionState::Done),
+        Recorded(4, kTurn, "look_at", AssistantToolClass::View, R"({"entityId":")" + ECS::EntityHandle(5, 1).ToString() + R"("})", ECS::EntityHandle(5, 1).ToString(),
+                 AssistantActionState::Done),
         Recorded(5, kTurn + 1, "get_log", AssistantToolClass::Read, "{}", "", AssistantActionState::Done),
         failed,
         waiting,
@@ -791,7 +972,7 @@ TEST(AiAssistantPanelTests, TheCallRowsComeFromTheLedgerFoldedWithTheirUndoState
     EXPECT_EQ(rows[2].Glyph, Mark::ViewOnly);
     EXPECT_EQ(rows[2].UndoState, "not an undo step");
     EXPECT_EQ(rows[3].Glyph, Mark::Refused);
-    EXPECT_EQ(AgentCallPiecesText(rows[3].Summary), "#99 · (failed) Invalid entity");
+    EXPECT_EQ(AgentCallPiecesText(rows[3].Summary), gone + " · (failed) Invalid entity");
     EXPECT_EQ(rows[3].UndoState, "nothing changed");
     EXPECT_EQ(rows[4].Glyph, Mark::Waiting);
     EXPECT_TRUE(rows[4].Asks);
@@ -881,6 +1062,29 @@ TEST(AiAssistantPanelTests, ACallTheCliRefusedMatchesNoRecord)
     EXPECT_EQ(AgentCallPiecesText(rows[0].Summary), "Lanterns.scene · (refused) Not allowed for the assistant");
     EXPECT_EQ(rows[1].RequestId, 1u);
     EXPECT_EQ(AgentCallRowModel::Counts(reported, actions, kTurn), "1 refused");
+}
+
+// Claude Code's own Read of a project image is no editor tool: its row names the tool by the
+// program's word, with no subject, and its details hold the path the program read.
+TEST(AiAssistantPanelTests, TheProgramsOwnReadOfAProjectImageShowsAsARowOfItsOwn)
+{
+    constexpr uint64_t kTurn = 4;
+    const ToolCall reported[] = {
+        {"Read", R"({"file_path":"Project/Shots/shot.png"})", "r1", ToolCallEnd::Unknown, ""},
+        {"Read", R"({"file_path":"Elsewhere/notes.txt"})", "r2", ToolCallEnd::Failed, "Read is refused outside"}};
+
+    const std::vector<AgentCallRowModel> rows = AgentCallRowModel::For(reported, {}, kTurn, {});
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].Action, "Read");
+    EXPECT_EQ(AgentCallPiecesText(rows[0].Summary), "");
+    std::string details;
+    for (const AgentCallPieces& line : rows[0].Details)
+        details += AgentCallPiecesText(line) + "\n";
+    EXPECT_NE(details.find("Project/Shots/shot.png"), std::string::npos) << details;
+    EXPECT_EQ(AgentCallPiecesText(rows[1].Summary), "(failed) Read is refused outside")
+        << "a read the program refused shows as failed, with the program's words";
+    EXPECT_EQ(rows[1].Glyph, AgentCallRowModel::Mark::Refused);
+    EXPECT_EQ(rows[1].UndoState, "nothing changed");
 }
 
 // A call that ran because the user allowed it says so; calls folded into one row name a
@@ -1087,8 +1291,11 @@ public:
 
 struct ConversationLayout
 {
+    // First, so it outlives the asset manager that works in its folder.
+    ScopedPreferencesRoot Preferences;
     std::unique_ptr<Rendering::IDevice> Device = MakeHeadlessDevice();
     JobSystem::WorkStealingThreadPool Pool{2};
+    FileSystem::FileReadQueue ReadQueue{Pool};
     AssetManager Assets;
     std::unique_ptr<UIManager> Ui;
     FittingHistoryList* List = nullptr;
@@ -1123,11 +1330,10 @@ std::string BuildConversation(ConversationLayout& layout, float listWidth, const
                               { return true; })
 {
     const std::filesystem::path staged = LocalClaudeSession::TestDirectory() / "AiAssistantPanelFixtures";
-    const std::filesystem::path scratch = std::filesystem::temp_directory_path() / "AiAssistantPanelTests-layout";
+    const std::filesystem::path scratch = layout.Preferences.Folder("layout");
     std::error_code error;
-    std::filesystem::remove_all(scratch, error);
     std::filesystem::create_directories(scratch / "Assets", error);
-    if (!layout.Assets.Initialize(scratch / "Assets", &layout.Pool, scratch / "AssetDatabase.assetdb",
+    if (!layout.Assets.Initialize(scratch / "Assets", &layout.ReadQueue, scratch / "AssetDatabase.assetdb",
                                   scratch / ".Cache" / "AssetDatabase"))
         return "AssetManager init failed";
     AssetSourceDesc package{};
@@ -1179,6 +1385,31 @@ const UIElement* FindByClass(const UIElement& root, std::string_view cls)
     return nullptr;
 }
 } // namespace
+
+// A call row draws an entity as the editor's entity link: a live one by its name, and one the
+// scene does not hold as its text, muted, with a tooltip that says so.
+TEST(AiAssistantPanelTests, ACallRowLinksALiveEntityByNameAndShowsAMissingOneAsItsText)
+{
+    ECS::World& world = *EngineCore::GetInstance().EnsurePrimaryWorld();
+    const ECS::EntityHandle lamp = world.CreateEntity();
+    Components::Name name{};
+    std::strncpy(name.value, "Lamp", sizeof(name.value) - 1);
+    world.AddComponentImmediate(lamp, name);
+    const ECS::EntityHandle gone = world.CreateEntity();
+    world.DestroyEntityImmediate(gone);
+
+    UIElement row;
+    ShowAgentCallPieces(row, {AgentCallPiece::Entity(lamp), AgentCallPiece::MutedWords("·"), AgentCallPiece::Entity(gone)},
+                        AgentCallPieceSurface::Summary);
+    const auto* live = dynamic_cast<const Label*>(FindByClass(row, "entity-link-name"));
+    ASSERT_NE(live, nullptr);
+    EXPECT_EQ(live->GetText(), "Lamp");
+    const auto* missing = dynamic_cast<const Label*>(FindByClass(row, "entity-link-missing"));
+    ASSERT_NE(missing, nullptr);
+    EXPECT_EQ(missing->GetText(), gone.ToString());
+    EXPECT_EQ(missing->GetTooltip(), "No entity " + gone.ToString() + " is in the scene");
+    world.DestroyEntityImmediate(lamp);
+}
 
 // A reply action that runs once per reply turns its button off only after a click that acted: a
 // refused click (a mark-up comment in play mode) leaves it on for another try.
@@ -1306,6 +1537,173 @@ TEST(AiAssistantPanelTests, TheConversationTextFollowsTheTextScale)
     EXPECT_NEAR(fontSizes[1], 21.0f, 0.01f) << "scale 1.5 of the 14 px default";
     EXPECT_FLOAT_EQ(replySizes[0], 14.0f) << "the reply's default size";
     EXPECT_NEAR(replySizes[1], 21.0f, 0.01f) << "the reply follows the scale too";
+}
+
+// The text size slider grows the prompt the user types and its hint with the conversation: at
+// 14 px (the default and the slider's minimum) they keep their 16 px and 14 px, and at every
+// other size they scale as the conversation does. The sizes are logical px, the same at every
+// content scale.
+TEST(AiAssistantPanelTests, ThePromptAndItsHintFollowTheTextSize)
+{
+    struct Case
+    {
+        float SliderPx;
+        float InputPx;
+        float HintPx;
+    };
+    const Case cases[] = {{14.0f, 16.0f, 14.0f}, {19.0f, 16.0f * 19.0f / 14.0f, 19.0f}, {24.0f, 16.0f * 24.0f / 14.0f, 24.0f}};
+    for (const float contentScale : {1.0f, 1.25f, 2.0f})
+    {
+        // Declared before the layout, so the UI manager never outlives the platform it reads.
+        UITesting::FixedScalePlatform platform(contentScale);
+        ConversationLayout layout;
+        if (!layout.Device)
+            GTEST_SKIP() << "No device";
+        ASSERT_TRUE(BuildConversation(layout, 1200.0f, TurnWithALongReason("(failed) short")).empty());
+        layout.Ui->SetPlatform(&platform);
+        auto input = std::make_unique<TextArea>();
+        input->AddClass("script-editor-textarea");
+        input->AddClass("prompt-panel-input");
+        input->SetValue("A prompt");
+        const TextArea* inputRaw = input.get();
+        auto hint = std::make_unique<Label>();
+        hint->AddClass("prompt-panel-input-placeholder");
+        hint->SetText("Type a prompt, Up for history");
+        const Label* hintRaw = hint.get();
+        layout.List->AddChild(std::move(input));
+        layout.List->AddChild(std::move(hint));
+        for (const Case& sized : cases)
+        {
+            layout.List->Style().SetCustomNumber("--prompt_text_scale"_sid,
+                                                 sized.SliderPx / AiAssistantSettings::kDefaultTextSizePx);
+            layout.List->MarkDirtySubtree(UIElement::StyleDirty | UIElement::LayoutDirty | UIElement::VisualDirty);
+            layout.Ui->Update(0.016f, /*interactive=*/false);
+            EXPECT_NEAR(inputRaw->GetResolvedStyle().Visual.FontSize, sized.InputPx, 0.01f)
+                << "the prompt at " << sized.SliderPx << " px, content scale " << contentScale;
+            EXPECT_NEAR(hintRaw->GetResolvedStyle().Visual.FontSize, sized.HintPx, 0.01f)
+                << "the hint at " << sized.SliderPx << " px, content scale " << contentScale;
+        }
+    }
+}
+
+namespace
+{
+
+// The selection fill a label paints in its own colors; a zero-size rect when it paints none.
+UI::UIPrimitive SelectionFillOf(const UIManager& ui, const Label& label)
+{
+    const VisualStyle& style = label.GetResolvedStyle().Visual;
+    for (uint16_t index = 0;; ++index)
+    {
+        const UI::UIPrimitive* primitive = ui.PeekPrimitiveForTesting(label, index);
+        if (!primitive)
+            return UI::UIPrimitive{};
+        if (UI::GetMode(primitive->ModeAndFlags) == UI::PrimitiveMode::Rect &&
+            (primitive->FillColor == UI::PackedTextSelectionFill(style, true) ||
+             primitive->FillColor == UI::PackedTextSelectionFill(style, false)))
+            return *primitive;
+    }
+}
+
+} // namespace
+
+// A reply's status line, a failure's error text included, selects and copies as it reads: every
+// part, with the dots between them. The footer still wraps between the parts.
+TEST(AiAssistantPanelTests, TheStatusAndTheErrorTextSelectAndCopy)
+{
+    // Declared before the layout, so the UI manager never outlives the platform it reads.
+    UITesting::FixedScalePlatform platform(1.0f);
+    ConversationLayout layout;
+    if (!layout.Device)
+        GTEST_SKIP() << "No device";
+    AgentConversationRowModel model = TurnWithALongReason("(failed) short");
+    model.Failed = true;
+    model.Status = "Claude Code needs an update: run claude update \xC2\xB7 2 undo steps \xC2\xB7 2 failed";
+    ASSERT_TRUE(BuildConversation(layout, 1200.0f, model).empty());
+    layout.Ui->SetPlatform(&platform);
+    UiRgHarness render(layout.Device.get());
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        layout.Ui->Update(0.016f, /*interactive=*/true);
+        DriveUiRender(*layout.Ui, render);
+    }
+    const UIElement* status = FindByClass(*layout.Row, "agent-row-status");
+    ASSERT_NE(status, nullptr);
+    std::vector<const Label*> parts;
+    for (const auto& child : status->GetChildren())
+        if (const auto* part = dynamic_cast<const Label*>(child.get()))
+            parts.push_back(part);
+    ASSERT_EQ(parts.size(), 3u) << "one label per part, so the footer wraps between them";
+    EXPECT_EQ(parts.front()->GetResolvedStyle().Visual.Cursor, CursorStyle::Text) << "the status shows the I-beam";
+
+    const Label& first = *parts.front();
+    const Label& last = *parts.back();
+    layout.Ui->OnMouseMove(first.GetLayoutX() + 0.5f, first.GetLayoutY() + first.GetLayoutHeight() * 0.5f);
+    layout.Ui->Update(0.016f, true);
+    layout.Ui->OnMouseButton(0, true);
+    layout.Ui->Update(0.016f, true);
+    layout.Ui->OnMouseMove(last.GetLayoutX() + last.GetLayoutWidth() + 2.0f, last.GetLayoutY() + last.GetLayoutHeight() * 0.5f);
+    layout.Ui->Update(0.016f, true);
+    layout.Ui->OnMouseButton(0, false);
+    layout.Ui->Update(0.016f, true);
+    layout.Ui->OnKey(Input::kKeyCode_C, 1, Input::kModControl);
+    layout.Ui->Update(0.016f, true);
+    EXPECT_EQ(platform.GetClipboardText(), model.Status) << "a drag over the whole line copies it as written";
+
+    // The parts copy as one text, so their fills are one band, the gap between two parts included.
+    DriveUiRender(*layout.Ui, render);
+    for (size_t index = 1; index < parts.size(); ++index)
+    {
+        const UI::UIPrimitive before = SelectionFillOf(*layout.Ui, *parts[index - 1]);
+        const UI::UIPrimitive after = SelectionFillOf(*layout.Ui, *parts[index]);
+        ASSERT_GT(before.W, 0.0f) << "part " << index - 1 << " shows no selection";
+        ASSERT_GT(after.W, 0.0f) << "part " << index << " shows no selection";
+        EXPECT_EQ(before.X + before.W, after.X) << "an unfilled gap before part " << index;
+    }
+}
+
+// After a press on a reply's text that selects nothing, Up, Down, Enter and Escape reach the
+// history list around the card, as they do when the list holds the focus: the text passes them on.
+TEST(AiAssistantPanelTests, APressOnAReplyLeavesTheHistoryKeysToTheList)
+{
+    UITesting::FixedScalePlatform platform(1.0f);
+    ConversationLayout layout;
+    if (!layout.Device)
+        GTEST_SKIP() << "No device";
+    ASSERT_TRUE(BuildConversation(layout, 1200.0f, TurnWithALongReason("(failed) short")).empty());
+    layout.Ui->SetPlatform(&platform);
+    // The list takes each key, as the panel's history list takes Up and Down.
+    std::vector<int> keysAtTheList;
+    layout.List->SetFocusable(true);
+    layout.List->RegisterEventHandler(kEventKeyDown, [&keysAtTheList](UIEvent& event)
+    {
+        keysAtTheList.push_back(event.Key);
+        event.Stop();
+    });
+    UiRgHarness render(layout.Device.get());
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        layout.Ui->Update(0.016f, /*interactive=*/true);
+        DriveUiRender(*layout.Ui, render);
+    }
+    const UIElement* word = FindByClass(*layout.Row, "markdown-word");
+    ASSERT_NE(word, nullptr);
+
+    layout.Ui->OnMouseMove(word->GetLayoutX() + 1.0f, word->GetLayoutY() + word->GetLayoutHeight() * 0.5f);
+    layout.Ui->Update(0.016f, true);
+    layout.Ui->OnMouseButton(0, true);
+    layout.Ui->Update(0.016f, true);
+    layout.Ui->OnMouseButton(0, false);
+    layout.Ui->Update(0.016f, true);
+    const std::vector<int> keys = {Input::kKeyCode_Up, Input::kKeyCode_Down, Input::kKeyCode_Enter,
+                                   Input::kKeyCode_Escape};
+    for (const int key : keys)
+    {
+        layout.Ui->OnKey(key, 1, 0);
+        layout.Ui->OnKey(key, 0, 0);
+        layout.Ui->Update(0.016f, true);
+    }
+    EXPECT_EQ(keysAtTheList, keys);
 }
 
 // The conversation is a reading column in the middle of the panel: in a wide panel each card is
@@ -1481,8 +1879,8 @@ TEST(AiAssistantPanelTests, AReplyShowsItsMarkdownAsLooksAndThePromptAsTyped)
 // is a tile with its name and "not found", never an empty tile.
 TEST(AiAssistantPanelTests, ANamedAssetResolvesToItsThumbnailAndAMissingOneShowsItsName)
 {
-    const std::filesystem::path root = std::filesystem::temp_directory_path() / "AiAssistantPanelTests-assets";
-    std::filesystem::remove_all(root);
+    ScopedPreferencesRoot preferences;
+    const std::filesystem::path root = preferences.Folder("assets");
     std::filesystem::create_directories(root / "Materials");
     std::ofstream(root / "Materials" / "Brick.mat") << "{}";
     AssetRegistry registry;
@@ -1493,7 +1891,8 @@ TEST(AiAssistantPanelTests, ANamedAssetResolvesToItsThumbnailAndAMissingOneShows
     constexpr uint64_t kTurn = 2;
     const AssistantAction set = Recorded(
         1, kTurn, "set_component", AssistantToolClass::UndoableEdit,
-        R"({"entityId":7,"component":"MeshRenderer","values":{"material":")" + brick +
+        R"({"entityId":")" + ECS::EntityHandle(7, 1).ToString() +
+            R"(","component":"MeshRenderer","values":{"material":")" + brick +
             R"(","fallback":"Materials/Gone.mat"}})",
         "7", AssistantActionState::Done);
     const AssistantAction actions[] = {set};
@@ -1559,7 +1958,6 @@ TEST(AiAssistantPanelTests, ANamedAssetResolvesToItsThumbnailAndAMissingOneShows
     EXPECT_EQ(missingTile.GetTooltip(), "Not in the project when the call ran: Materials/Gone.mat")
         << "the tile says it was resolved when the call ran";
     registry.Shutdown();
-    std::filesystem::remove_all(root);
 }
 
 // A result that is neither an image nor an asset leaves the row as it was: no image, no tiles,
@@ -1585,7 +1983,7 @@ TEST(AiAssistantPanelTests, TheReplyHeaderNamesTheModelThatAnsweredAndTheEffort)
 {
     Conversation conversation;
     const std::string session(ClaudeSessionProvider::kId);
-    const Conversation::TurnId turn = conversation.AddTurn("hi", {}, session, "opus", "xhigh", {});
+    const Conversation::TurnId turn = conversation.AddTurn("hi", {}, {}, session, "opus", "xhigh", {});
     auto header = [&](Conversation::TurnId id)
     { return AgentConversationRowModel::From(*conversation.Reply(id), {}, id, {}).Header; };
     EXPECT_EQ(header(turn), "Claude (Subscription) · Opus (latest) · Extra high");
@@ -1597,14 +1995,14 @@ TEST(AiAssistantPanelTests, TheReplyHeaderNamesTheModelThatAnsweredAndTheEffort)
     conversation.Finish(turn, result);
     EXPECT_EQ(header(turn), "Claude (Subscription) · Opus 5.5 · Extra high");
 
-    const Conversation::TurnId dated = conversation.AddTurn("hi", {}, session, "haiku", "low", {});
+    const Conversation::TurnId dated = conversation.AddTurn("hi", {}, {}, session, "haiku", "low", {});
     result.Model = "claude-haiku-4-5-20251001";
     conversation.Finish(dated, result);
     EXPECT_EQ(header(dated), "Claude (Subscription) · Haiku 4.5 · Low");
 
-    const Conversation::TurnId codexDefault = conversation.AddTurn("hi", {}, "codex-session", "", "", {});
+    const Conversation::TurnId codexDefault = conversation.AddTurn("hi", {}, {}, "codex-session", "", "", {});
     EXPECT_EQ(header(codexDefault), "Codex (Subscription) · default model");
-    const Conversation::TurnId codex = conversation.AddTurn("hi", {}, "codex-session", "gpt-5-codex", "high", {});
+    const Conversation::TurnId codex = conversation.AddTurn("hi", {}, {}, "codex-session", "gpt-5-codex", "high", {});
     EXPECT_EQ(header(codex), "Codex (Subscription) · gpt-5-codex") << "another vendor's id as it is, no effort";
 }
 
@@ -1613,19 +2011,20 @@ TEST(AiAssistantPanelTests, TheReplyHeaderNamesTheModelThatAnsweredAndTheEffort)
 // its family keeps "(latest)".
 TEST(AiAssistantPanelTests, ASuccessfulTurnRecordsTheModelThatAnswered)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake-answering");
     provider->AnsweredModel = "claude-fake-2-1";
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake-answering");
 
-    ASSERT_TRUE(controller.Send("hi", {}, "fake-family", "high"));
+    ASSERT_TRUE(controller.Send("hi", {}, {}, "fake-family", "high"));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     EXPECT_EQ(AiAssistantSettings::AnsweredModel("fake-answering", "fake-family"), "claude-fake-2-1");
     EXPECT_EQ(AiAssistantSettings::ModelLabel("fake-answering", "fake-family"), "Fake 2.1");
 
     provider->AnsweredModel = "claude-fake-3-0";
     provider->FinalOutcome = TurnOutcome::Failed;
-    ASSERT_TRUE(controller.Send("hi", {}, "failing-family", "high"));
+    ASSERT_TRUE(controller.Send("hi", {}, {}, "failing-family", "high"));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     EXPECT_EQ(AiAssistantSettings::AnsweredModel("fake-answering", "failing-family"), "")
         << "a failed turn names no version";
@@ -1644,10 +2043,10 @@ TEST(AiAssistantPanelTests, TheModelPopoverStoresEachChoiceAndItsButtonReadsIt)
     ScopedPreferencesRoot preferences;
     UIRegistration::RegisterBuiltInControls();
     JobSystem::WorkStealingThreadPool pool(2);
-    const std::filesystem::path root = std::filesystem::temp_directory_path() / "AiAssistantPanelTests-popover";
-    std::filesystem::create_directories(root);
+    FileSystem::FileReadQueue readQueue{pool};
+    const std::filesystem::path root = preferences.Folder("popover");
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     AssetSourceDesc package;
     package.Alias = "ai-assistant";
     package.Root = Platform::GetExecutablePath().parent_path() / "AiAssistantPanelFixtures" / "ai-assistant";
@@ -1796,12 +2195,11 @@ TEST(AiAssistantPanelTests, TheNarrowedConnectionDropdownShowsEachNameWhole)
 
     dropdown.OpenMenuUi();
     settle();
-    const UIElement* list = dropdown.GetItemsContainer();
-    ASSERT_NE(list, nullptr);
-    ASSERT_EQ(list->GetChildren().size(), AiAssistantSettings::ProviderChoices().size());
-    for (const auto& child : list->GetChildren())
+    // Every connection, then Set up....
+    const std::vector<Label*>& rows = DropdownAccess::ItemRows(dropdown);
+    ASSERT_EQ(rows.size(), AiAssistantSettings::ProviderChoices().size() + 1);
+    for (const Label* item : rows)
     {
-        const auto* item = dynamic_cast<const Label*>(child.get());
         ASSERT_NE(item, nullptr);
         const float text = ui.MeasureTextWidth(*item, item->GetText());
         ASSERT_GT(text, 0.0f) << "the item is laid out as text";
@@ -1846,18 +2244,19 @@ TEST(AiAssistantPanelTests, TheModeControlKeepsItsLabelWholeOnlyWhileTheConnecti
 // once: a second click sends nothing.
 TEST(AiAssistantPanelTests, RetryQueuesTheFailedPromptOnceAsANewTurn)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     provider->ThrowOnce = true;
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
-    ASSERT_TRUE(controller.Send("first", {}, "model-a", "high"));
+    ASSERT_TRUE(controller.Send("first", {}, {}, "model-a", "high"));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     ASSERT_EQ(ReplyStatus(controller, 0), MessageStatus::Failed);
     EXPECT_FALSE(AgentConversationRowModel::From(controller.GetConversation().Messages()[1], {}, 0, {}).Retried);
 
     provider->Hold = true;
-    ASSERT_TRUE(controller.Send("second", {}, "", ""));
+    ASSERT_TRUE(controller.Send("second", {}, {}, "", ""));
     ASSERT_TRUE(PumpUntil(controller, [&] { return provider->Holding.load(); }));
     controller.Retry(0); // a user message: nothing to retry
     controller.Retry(1);
@@ -1894,13 +2293,14 @@ TEST(AiAssistantPanelTests, RetryQueuesTheFailedPromptOnceAsANewTurn)
 // same blocks again; the conversation keeps the prompt alone as the user's text.
 TEST(AiAssistantPanelTests, ATurnSendsItsMarkupBlocksAndARetrySendsThemAgain)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     provider->ThrowOnce = true;
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
     ASSERT_TRUE(controller.Send("Widen @markup:road", SentMarkups{"<markup tags=\"&quot;road&quot;\"></markup>", {}},
-                                "", ""));
+                                {}, "", ""));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     ASSERT_EQ(ReplyStatus(controller, 0), MessageStatus::Failed);
     controller.Retry(1);
@@ -1916,11 +2316,12 @@ TEST(AiAssistantPanelTests, ATurnSendsItsMarkupBlocksAndARetrySendsThemAgain)
 
 TEST(AiAssistantPanelTests, APromptOverTheMessageCapIsRefusedWholeAndNotQueued)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ScriptedProvider>("fake");
     AgentConversationController controller = MakeController({provider});
     controller.SetProvider("fake");
 
-    EXPECT_FALSE(controller.Send(std::string(Conversation::kMaxMessageBytes + 1, 'a'), {}, "", ""));
+    EXPECT_FALSE(controller.Send(std::string(Conversation::kMaxMessageBytes + 1, 'a'), {}, {}, "", ""));
     EXPECT_TRUE(controller.GetConversation().Messages().empty());
     EXPECT_FALSE(controller.IsBusy());
 
@@ -1928,7 +2329,7 @@ TEST(AiAssistantPanelTests, APromptOverTheMessageCapIsRefusedWholeAndNotQueued)
               "The prompt is 65 KB, over the 64 KB a message can hold: shorten it and send again.")
         << "the size rounds up";
 
-    EXPECT_TRUE(controller.Send(std::string(Conversation::kMaxMessageBytes, 'a'), {}, "", ""));
+    EXPECT_TRUE(controller.Send(std::string(Conversation::kMaxMessageBytes, 'a'), {}, {}, "", ""));
     EXPECT_EQ(controller.GetConversation().Messages()[0].Text.size(), Conversation::kMaxMessageBytes);
 }
 
@@ -1938,7 +2339,7 @@ TEST(AiAssistantPanelTests, AReplyOverTheMessageCapIsStoredTruncatedAndResentAsS
 {
     constexpr size_t kCap = Conversation::kMaxMessageBytes;
     Conversation conversation;
-    const Conversation::TurnId turn = conversation.AddTurn("hi", {}, "fake", "", "", {});
+    const Conversation::TurnId turn = conversation.AddTurn("hi", {}, {}, "fake", "", "", {});
     conversation.Start(turn);
 
     // A two-byte character straddles the cap, so the cut falls before it.
@@ -1964,7 +2365,7 @@ TEST(AiAssistantPanelTests, AReplyOverTheMessageCapIsStoredTruncatedAndResentAsS
     EXPECT_TRUE(row.ShowsReplyActions);
     EXPECT_EQ(CopyReplyFeedback(reply), "Reply copied: its first 64 KB, where it was truncated");
 
-    const Conversation::TurnId next = conversation.AddTurn("more", {}, "fake", "", "", {});
+    const Conversation::TurnId next = conversation.AddTurn("more", {}, {}, "fake", "", "", {});
     const std::vector<ConversationMessage> history = conversation.HistoryBefore(next);
     ASSERT_EQ(history.size(), 2u);
     EXPECT_EQ(history[1].Text, std::string(kCap, 'z')) << "the stored text, with no row marker";
@@ -1990,7 +2391,7 @@ TEST(AiAssistantPanelTests, AContinuedSessionResumesItsIdOnTheFirstTurnAndANewSe
     CliSessionSummary stored;
     stored.Id = local.StoredSession();
     controller.ContinueSession(stored);
-    ASSERT_TRUE(controller.Send("hello", {}, "", ""));
+    ASSERT_TRUE(controller.Send("hello", {}, {}, "", ""));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     const std::string resumed = controller.GetConversation().Messages()[1].Text;
     EXPECT_NE(resumed.find("--resume stored-session "), std::string::npos) << resumed;
@@ -1998,7 +2399,7 @@ TEST(AiAssistantPanelTests, AContinuedSessionResumesItsIdOnTheFirstTurnAndANewSe
 
     controller.NewConversation();
     AgentSessionState::Get().ForgetSessions();
-    ASSERT_TRUE(controller.Send("hello", {}, "", ""));
+    ASSERT_TRUE(controller.Send("hello", {}, {}, "", ""));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     const std::string fresh = controller.GetConversation().Messages()[1].Text;
     EXPECT_NE(fresh.find("args="), std::string::npos) << fresh;
@@ -2017,7 +2418,7 @@ TEST(AiAssistantPanelTests, ANewConversationStartsInTheLastModeChosenAndAResumed
     EXPECT_EQ(controller.Mode(), AssistantMode::Auto);
 
     controller.SetMode(AssistantMode::ReadOnly);
-    ASSERT_TRUE(controller.Send("hello", {}, "", ""));
+    ASSERT_TRUE(controller.Send("hello", {}, {}, "", ""));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     ASSERT_EQ(local.StoredSession(), kFakeCliSession);
 
@@ -2048,7 +2449,7 @@ TEST(AiAssistantPanelTests, AModeChosenBeforeTheSessionIdArrivesIsTheSessionsMod
     AgentConversationController controller = local.MakeController();
     controller.SetProvider(std::string(ClaudeSessionProvider::kId));
     controller.SetMode(AssistantMode::Auto);
-    ASSERT_TRUE(controller.Send("hello", {}, "", ""));
+    ASSERT_TRUE(controller.Send("hello", {}, {}, "", ""));
     ASSERT_TRUE(PumpUntil(controller, [&] { return controller.GetConversation().Messages()[1].Status ==
                                                    MessageStatus::InProgress; }));
     controller.SetMode(AssistantMode::EditFreely);
@@ -2144,7 +2545,7 @@ TEST(AiAssistantPanelTests, ASessionTheCliNoLongerKnowsIsForgottenAndRetryStarts
     EXPECT_EQ(local.StoredSession(), dead.Id) << "a chosen session is stored";
     {
         ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "replay");
-        ASSERT_TRUE(controller.Send("hello", {}, "", ""));
+        ASSERT_TRUE(controller.Send("hello", {}, {}, "", ""));
         ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
     }
 
@@ -2176,7 +2577,7 @@ TEST(AiAssistantPanelTests, ALoginRefusalKeepsTheChosenSession)
     CliSessionSummary chosen;
     chosen.Id = "00000000-0000-4000-8000-0000000000aa";
     controller.ContinueSession(chosen);
-    ASSERT_TRUE(controller.Send("hello", {}, "", ""));
+    ASSERT_TRUE(controller.Send("hello", {}, {}, "", ""));
     ASSERT_TRUE(PumpUntil(controller, [&] { return !controller.IsBusy(); }));
 
     const ConversationMessage& failed = controller.GetConversation().Messages()[1];
@@ -2192,6 +2593,7 @@ TEST(AiAssistantPanelTests, ALoginRefusalKeepsTheChosenSession)
 // while a read runs reads once more when it ends.
 TEST(AiAssistantPanelTests, TheSessionListArrivesThroughUpdateAndARequestDuringAReadReadsOnceMore)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ListingProvider>("local");
     provider->Hold = true;
     AgentConversationController controller(ListingLookup({provider}));
@@ -2218,6 +2620,7 @@ TEST(AiAssistantPanelTests, TheSessionListArrivesThroughUpdateAndARequestDuringA
 // A list read for a connection the user has since left never shows for the new one.
 TEST(AiAssistantPanelTests, ASessionListReadForAConnectionLeftMeanwhileIsDropped)
 {
+    ScopedPreferencesRoot preferences;
     auto left = std::make_shared<ListingProvider>("left");
     auto chosen = std::make_shared<ListingProvider>("chosen");
     left->Hold = true;
@@ -2238,6 +2641,7 @@ TEST(AiAssistantPanelTests, ASessionListReadForAConnectionLeftMeanwhileIsDropped
 // (see DestroyingTheControllerWithATurnRunningDoesNotWaitForIt); the read ends on its own.
 TEST(AiAssistantPanelTests, DestroyingTheControllerMidReadCancelsTheReadWithoutWaitingForIt)
 {
+    ScopedPreferencesRoot preferences;
     auto provider = std::make_shared<ListingProvider>("local");
     provider->Hold = true;
     auto controller = std::make_unique<AgentConversationController>(ListingLookup({provider}));
@@ -2338,14 +2742,24 @@ namespace
 class SetupPageHarness
 {
 public:
-    /// Attaches a page for the stored connection; false without a device. A page that does not
-    /// build from the staged assets also returns false and fails the test.
-    bool Attach(const char* folder)
+    /// Sets the workspace root back before the test removes the page's project folder, so a later
+    /// program never starts in a removed folder.
+    ~SetupPageHarness()
     {
+        if (!m_PreviousRoot.empty())
+            EngineCore::GetInstance().SetWorkspaceRoot(m_PreviousRoot);
+    }
+
+    /// Attaches a page for the stored connection, with `root` as its project folder, whose Find it
+    /// searches `roots`; false without a device. A page that does not build from the staged assets
+    /// also returns false and fails the test.
+    bool Attach(const std::filesystem::path& root, CliSessionProvider::SearchRoots roots = {})
+    {
+        m_Roots = std::move(roots);
         m_Device = MakeHeadlessDevice();
         if (!m_Device)
             return false;
-        const bool built = AttachPage(folder);
+        const bool built = AttachPage(root);
         if (!built)
             ADD_FAILURE() << "The setup page did not build from the staged ai-assistant package; the log names the asset";
         return built;
@@ -2374,11 +2788,41 @@ public:
 
     void Focus(UIElement& element) { m_Ui->FocusElement(&element); }
 
-    /// Presses and releases `key` once, as one keystroke reaches the focused control.
-    void PressKey(int key)
+    /// Attaches `css` to the page's parent, as the Settings panel attaches its sheet: the page's own
+    /// sheet comes after it. False when it does not parse.
+    bool AddAncestorSheet(const std::string& css)
     {
-        m_Ui->OnKey(key, Input::kKeyActionPress, 0);
-        m_Ui->OnKey(key, Input::kKeyActionRelease, 0);
+        auto sheet = std::make_shared<Stylesheet>();
+        if (!UIParsing::CSSParser::ParseStylesFromString(css, *sheet))
+            return false;
+        m_Ui->GetRootElement()->AddStylesheet(sheet);
+        return true;
+    }
+
+    /// Lays the page out `width` px wide, as a Settings page of that width.
+    void SetWidth(float width)
+    {
+        m_Ui->SetLayoutSizeOverride(static_cast<int>(width), 1000);
+        m_Ui->GetRootElement()->Style().Set(Style::Width, StyleLength::Px(width));
+        for (int frame = 0; frame < 4; ++frame)
+            m_Ui->Update(0.016f, /*interactive=*/false);
+    }
+
+    /// Presses and releases `key` once with the modifiers `mods`, as one keystroke reaches the focused control.
+    void PressKey(int key, int mods = 0)
+    {
+        m_Ui->OnKey(key, Input::kKeyActionPress, mods);
+        m_Ui->OnKey(key, Input::kKeyActionRelease, mods);
+    }
+
+    /// One UI update, which also builds the Tab order from the tree.
+    void Update() { m_Ui->Update(0.6f, /*interactive=*/false); }
+
+    /// The element that holds the keyboard focus, or null.
+    UIElement* Focused() const
+    {
+        const std::string& id = m_Ui->GetFocusedElementId();
+        return id.empty() ? nullptr : m_Ui->GetRootElement()->FindById(HashStringId(id));
     }
 
     const Label& Text(std::string_view id) const { return *dynamic_cast<const Label*>(Page->FindById(HashStringId(id))); }
@@ -2388,17 +2832,17 @@ public:
 
 private:
     // Mounts the package, then builds the page under a fresh root; true when the page built.
-    bool AttachPage(const char* folder)
+    bool AttachPage(const std::filesystem::path& root)
     {
         const std::string missing = (LocalClaudeSession::TestDirectory() / "missing-program.exe").string();
         AiAssistantSettings::SetClaudeExecutable(missing);
         AiAssistantSettings::SetCodexExecutable(missing);
         UIRegistration::RegisterBuiltInControls();
-        const std::filesystem::path root = std::filesystem::temp_directory_path() / folder;
         std::filesystem::create_directories(root);
         // The page's providers run in the workspace root: it must exist.
+        m_PreviousRoot = EngineCore::GetInstance().GetWorkspaceRoot();
         EngineCore::GetInstance().SetWorkspaceRoot(root);
-        if (!m_Assets.Initialize(root, &m_Pool))
+        if (!m_Assets.Initialize(root, &m_ReadQueue))
             return false;
         ResolvedPackage package;
         package.Alias = "ai-assistant";
@@ -2410,16 +2854,25 @@ private:
             return false;
         m_Ui = std::make_unique<UIManager>(m_Device.get(), &m_Assets);
         m_Ui->SetRoot(std::make_unique<UIElement>());
-        auto page = std::make_unique<AiAssistantSetupPage>();
+        // The editor's core sheet hides `.hidden` over a control's own display, so a hidden row leaves
+        // the Tab order; the page relies on it.
+        auto hidden = std::make_shared<Stylesheet>();
+        if (!UIParsing::CSSParser::ParseStylesFromString(".hidden.hidden { display: none; }", *hidden))
+            return false;
+        m_Ui->AddStylesheet(hidden);
+        auto page = std::make_unique<AiAssistantSetupPage>(m_Pool, m_Roots);
         Page = page.get();
         m_Ui->GetRootElement()->AddChild(std::move(page));
         return Page->FindById("SetupStepPill"_sid) != nullptr;
     }
 
     std::unique_ptr<Rendering::IDevice> m_Device;
+    CliSessionProvider::SearchRoots m_Roots;
     JobSystem::WorkStealingThreadPool m_Pool{2};
+    FileSystem::FileReadQueue m_ReadQueue{m_Pool};
     AssetManager m_Assets;
     std::unique_ptr<UIManager> m_Ui;
+    std::filesystem::path m_PreviousRoot;
 };
 
 // The texts of every element under `root` that has the class `cls`, in tree order.
@@ -2470,7 +2923,7 @@ TEST(AiAssistantPanelTests, TheSetupPageShowsTwoSignInTilesForClaudeAndOneLineFo
     ScopedPreferencesRoot preferences;
     AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-methods"))
+    if (!page.Attach(preferences.Folder("setup-methods")))
         GTEST_SKIP() << "No device";
 
     const UIElement& methods = page.Element("AiSetupMethodHost");
@@ -2504,7 +2957,7 @@ TEST(AiAssistantPanelTests, TheSetupPageShowsTheApiKeyStepWithoutTheProgramRows)
     AgentSessionState::Get().UseApiConnectionForTesting(FakeApiKeyStore{}.Store(), "http://127.0.0.1:1/v1/models");
     AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-api"))
+    if (!page.Attach(preferences.Folder("setup-api")))
         GTEST_SKIP() << "No device";
     ASSERT_TRUE(page.PumpUntil([&] { return page.Text("SetupStepPill").GetText() == std::string(kNotReadyStatus); }));
 
@@ -2537,7 +2990,7 @@ TEST(AiAssistantPanelTests, TheApiKeyRowLoadsItsLayoutAndStyleFromThePackageMani
     AgentSessionState::Get().UseApiConnectionForTesting(FakeApiKeyStore{}.Store(), "http://127.0.0.1:1/v1/models");
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-manifest"))
+    if (!page.Attach(preferences.Folder("setup-key-manifest")))
         GTEST_SKIP() << "No device";
 
     const UIElement* row = FindByClass(page.Element("AiSetupApiKeyHost"), "ai-setup-key");
@@ -2594,7 +3047,7 @@ TEST(AiAssistantPanelTests, TheApiKeyRowSavesAKeyClearsTheFieldAndRemovesIt)
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), models.Url("/v1/models"));
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-save"))
+    if (!page.Attach(preferences.Folder("setup-key-save")))
         GTEST_SKIP() << "No device";
     const UIElement& steps = page.Element("AiSetupStepsHost");
     ASSERT_TRUE(page.PumpUntil([&] { return StepMarks(steps) == std::vector<std::string>{"failed", "waiting"}; }));
@@ -2647,7 +3100,7 @@ TEST(AiAssistantPanelTests, TheApiKeyFieldSavesOnEnterAndClearsOnEscape)
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), models.Url("/v1/models"));
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-keys"))
+    if (!page.Attach(preferences.Folder("setup-key-keys")))
         GTEST_SKIP() << "No device";
     const UIElement& steps = page.Element("AiSetupStepsHost");
     ASSERT_TRUE(page.PumpUntil([&] { return StepMarks(steps) == std::vector<std::string>{"failed", "waiting"}; }));
@@ -2695,10 +3148,16 @@ TEST(AiAssistantPanelTests, TheApiKeyRowWarnsWhenTheCheckCannotReachTheApi)
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), "http://127.0.0.1:1/v1/models");
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-warning"))
+    if (!page.Attach(preferences.Folder("setup-key-warning")))
         GTEST_SKIP() << "No device";
     const UIElement& steps = page.Element("AiSetupStepsHost");
-    ASSERT_TRUE(page.PumpUntil([&] { return StepMarks(steps) == std::vector<std::string>{"passed", "warning"}; }));
+    // The marks show while the check still runs; the pill leaves its checking text when the check ends.
+    ASSERT_TRUE(page.PumpUntil(
+        [&]
+        {
+            return StepMarks(steps) == std::vector<std::string>{"passed", "warning"} &&
+                   page.Text("SetupStepPill").GetText() != std::string(kCheckingSetupStatus);
+        }));
     const std::vector<std::string> found = TextsWithClass(steps, "setup-step-found");
     ASSERT_EQ(found.size(), 2u);
     EXPECT_TRUE(found[1].starts_with("The Claude API could not be reached")) << found[1];
@@ -2718,7 +3177,7 @@ TEST(AiAssistantPanelTests, TheApiKeyRowTrimsTheKeyAndRefusesAHiddenCharacterIns
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), "http://127.0.0.1:1/v1/models");
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-trim"))
+    if (!page.Attach(preferences.Folder("setup-key-trim")))
         GTEST_SKIP() << "No device";
     auto* field = Control<TextField>(page, "AiSetupApiKeyField");
     auto* save = Control<Button>(page, "AiSetupApiKeySave");
@@ -2753,7 +3212,7 @@ TEST(AiAssistantPanelTests, TheApiKeyRowSaysWhenTheStoreRefusesASaveOrARemove)
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), "http://127.0.0.1:1/v1/models");
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-refused"))
+    if (!page.Attach(preferences.Folder("setup-key-refused")))
         GTEST_SKIP() << "No device";
     const UIElement& steps = page.Element("AiSetupStepsHost");
     ASSERT_TRUE(page.PumpUntil([&] { return StepMarks(steps) == std::vector<std::string>{"passed", "warning"}; }));
@@ -2794,7 +3253,7 @@ TEST(AiAssistantPanelTests, ClosingTheSetupPageRightAfterSaveKeepsTheKey)
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), "http://127.0.0.1:1/v1/models");
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-close"))
+    if (!page.Attach(preferences.Folder("setup-key-close")))
         GTEST_SKIP() << "No device";
     auto* field = Control<TextField>(page, "AiSetupApiKeyField");
     auto* save = Control<Button>(page, "AiSetupApiKeySave");
@@ -2818,7 +3277,7 @@ TEST(AiAssistantPanelTests, TheApiKeyRowTurnsOffWithoutACredentialStore)
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(""), "http://127.0.0.1:1/v1/models");
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-nostore"))
+    if (!page.Attach(preferences.Folder("setup-key-nostore")))
         GTEST_SKIP() << "No device";
     const UIElement& steps = page.Element("AiSetupStepsHost");
     ASSERT_TRUE(page.PumpUntil([&] { return StepMarks(steps) == std::vector<std::string>{"failed", "waiting"}; }));
@@ -2838,7 +3297,7 @@ TEST(AiAssistantPanelTests, TheSetupPageShowsAFailedStepsFixAndWhatEachLaterStep
     ScopedPreferencesRoot preferences;
     AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-failed"))
+    if (!page.Attach(preferences.Folder("setup-failed")))
         GTEST_SKIP() << "No device";
     ASSERT_TRUE(page.PumpUntil([&] { return page.Text("SetupStepPill").GetText() == std::string(kNotReadyStatus); }));
 
@@ -2865,7 +3324,7 @@ TEST(AiAssistantPanelTests, TheSetupPageListsEveryStepWhileTheFirstOneRuns)
     const ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "slow-version");
     AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-running"))
+    if (!page.Attach(preferences.Folder("setup-running")))
         GTEST_SKIP() << "No device";
     ASSERT_TRUE(page.PumpUntil([&] { return page.Text("SetupStepPill").GetText() == std::string(kNotReadyStatus); }));
 
@@ -2892,7 +3351,7 @@ TEST(AiAssistantPanelTests, ClosingTheSetupPageWhileItsCheckRunsStopsTheCheck)
     const ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "slow-version");
     AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-close"))
+    if (!page.Attach(preferences.Folder("setup-close")))
         GTEST_SKIP() << "No device";
     ASSERT_TRUE(page.PumpUntil([&] { return page.Text("SetupStepPill").GetText() == std::string(kNotReadyStatus); }));
     AiAssistantSettings::SetClaudeExecutable(FakeAgentCliPath());
@@ -2918,7 +3377,7 @@ TEST(AiAssistantPanelTests, ClosingTheSetupPageWhileTheKeyCheckStallsStopsTheReq
     AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), silent.Url("/v1/models"));
     AiAssistantSettings::SetProvider(std::string(ClaudeApiProvider::kId));
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-key-stall"))
+    if (!page.Attach(preferences.Folder("setup-key-stall")))
         GTEST_SKIP() << "No device";
     ASSERT_TRUE(page.PumpUntil([&] { return silent.RequestCount() == 1; })) << "the check sent its request";
 
@@ -2938,7 +3397,7 @@ TEST(AiAssistantPanelTests, TheSetupPageReadsReadyWithTheLoginAndTheConnection)
     AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
     AiAssistantSettings::SetNodeExecutable(FakeAgentCliPath());
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-ready"))
+    if (!page.Attach(preferences.Folder("setup-ready")))
         GTEST_SKIP() << "No device";
     ASSERT_TRUE(page.PumpUntil([&] { return page.Text("SetupStepPill").GetText() == std::string(kNotReadyStatus); }));
 
@@ -2963,7 +3422,7 @@ TEST(AiAssistantPanelTests, TheSetupPageReadsReadyLimitedWhenNodeDoesNotRun)
     const std::string node = (LocalClaudeSession::TestDirectory() / "missing-node.exe").string();
     AiAssistantSettings::SetNodeExecutable(node);
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-limited"))
+    if (!page.Attach(preferences.Folder("setup-limited")))
         GTEST_SKIP() << "No device";
     ASSERT_TRUE(page.PumpUntil([&] { return page.Text("SetupStepPill").GetText() == std::string(kNotReadyStatus); }));
 
@@ -3019,7 +3478,7 @@ TEST(AiAssistantPanelTests, TheSetupPageAndThePanelGiveOneActingAnswer)
     EXPECT_EQ(controller.ActingRefusal(), unavailable);
 
     SetupPageHarness page;
-    if (!page.Attach("AiAssistantPanelTests-setup-acting"))
+    if (!page.Attach(LocalClaudeSession::ProjectRoot() / "setup-acting"))
         GTEST_SKIP() << "No device";
     AiAssistantSettings::SetClaudeExecutable(FakeAgentCliPath());
     ASSERT_TRUE(
@@ -3029,6 +3488,318 @@ TEST(AiAssistantPanelTests, TheSetupPageAndThePanelGiveOneActingAnswer)
               (std::vector<std::string>{unavailable}));
 }
 
+namespace
+{
+// True when `element` is `ancestor` or lies inside it.
+bool IsWithin(const UIElement* element, const UIElement* ancestor)
+{
+    for (; element && ancestor; element = element->GetParent())
+        if (element == ancestor)
+            return true;
+    return false;
+}
+} // namespace
+
+// Issue #6455: the assistant tiles are one Tab stop, as a group of radio buttons. Enter, Space and
+// Escape on the focused group switch nothing, since the focused choice is the selected one; each
+// arrow press switches the assistant once. Tab and Shift+Tab walk the page's controls in order.
+TEST(AiAssistantPanelTests, TheSetupPageWorksByKeyboardAndAnArrowSwitchesTheAssistantOnce)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("setup-keyboard")))
+        GTEST_SKIP() << "No device";
+    page.Update();
+    UIElement* assistants = page.Page->FindById("AiSetupAssistantHost"_sid)->GetChildren().front().get();
+    UIElement* methods = page.Page->FindById("AiSetupMethodHost"_sid)->GetChildren().front().get();
+    const UIElement* executable = page.Page->FindById("AiSetupExecutableField"_sid);
+    const UIElement* findIt = page.Page->FindById("AiSetupExecutableFindIt"_sid);
+    const UIElement* browse = page.Page->FindById("AiSetupExecutableBrowse"_sid);
+    const UIElement* checkAgain = page.Page->FindById("SetupStepCheckAgain"_sid);
+    ASSERT_TRUE(assistants && methods && executable && findIt && browse && checkAgain);
+    ASSERT_EQ(page.Element("AiSetupApiKeyHost").GetChildren().front()->GetResolvedStyle().Layout.DisplayMode,
+              DisplayMode::None)
+        << "a subscription hides the key row, so its field is no Tab stop";
+
+    page.Focus(*assistants);
+    const std::vector<const UIElement*> forward = {methods, executable, findIt, browse, checkAgain};
+    for (const UIElement* next : forward)
+    {
+        page.PressKey(Input::kKeyCode_Tab);
+        EXPECT_TRUE(IsWithin(page.Focused(), next))
+            << "Tab stop " << next->GetId() << "; the focus is on " << (page.Focused() ? page.Focused()->GetId() : "nothing");
+    }
+    for (auto previous = forward.rbegin() + 1; previous != forward.rend(); ++previous)
+    {
+        page.PressKey(Input::kKeyCode_Tab, Input::kModShift);
+        EXPECT_TRUE(IsWithin(page.Focused(), *previous)) << "Shift+Tab stop " << (*previous)->GetId();
+    }
+    page.PressKey(Input::kKeyCode_Tab, Input::kModShift);
+    EXPECT_EQ(page.Focused(), assistants) << "the assistant tiles are one Tab stop before the method tiles";
+
+    const uint64_t before = AiAssistantSettings::ProviderGeneration();
+    for (const int key : {Input::kKeyCode_Enter, Input::kKeyCode_Space, Input::kKeyCode_Escape})
+        page.PressKey(key);
+    EXPECT_EQ(AiAssistantSettings::ProviderGeneration(), before) << "Enter, Space and Escape switch nothing";
+    EXPECT_EQ(AiAssistantSettings::Provider(), ClaudeSessionProvider::kId);
+
+    page.PressKey(Input::kKeyCode_Right);
+    EXPECT_EQ(AiAssistantSettings::ProviderGeneration(), before + 1) << "one press, one switch";
+    EXPECT_EQ(AiAssistantSettings::ProviderChoiceOf(AiAssistantSettings::Provider()).Assistant, "Codex");
+    page.Update();
+    EXPECT_EQ(page.Focused(), assistants) << "the switch keeps the focus on the tiles";
+    page.PressKey(Input::kKeyCode_Left);
+    EXPECT_EQ(AiAssistantSettings::ProviderGeneration(), before + 2);
+    EXPECT_EQ(AiAssistantSettings::Provider(), ClaudeSessionProvider::kId);
+}
+
+// Issue #6426: a program path pasted with the quotes of "Copy as path" is stored and shown without
+// them, so the check starts the program. A quoted path with a space that names no file fails with the
+// path it tried, without the quotes, and with the fix.
+TEST(AiAssistantPanelTests, AQuotedProgramPathIsStoredAndShownWithoutItsQuotes)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("setup-quoted")))
+        GTEST_SKIP() << "No device";
+    ASSERT_TRUE(page.PumpUntil([&] { return page.Text("SetupStepPill").GetText() == std::string(kNotReadyStatus); }));
+    auto* field = Control<TextField>(page, "AiSetupExecutableField");
+    ASSERT_NE(field, nullptr);
+    const UIElement& steps = page.Element("AiSetupStepsHost");
+
+    const std::string missing =
+        (preferences.Folder("setup-quoted") / "Fake Tools" / "claude.exe")
+            .string();
+    field->SetValueWithoutNotify("");
+    page.Focus(*field);
+    TypeInto(*field, " \"" + missing + "\" ");
+    page.PressKey(Input::kKeyCode_Enter);
+    EXPECT_EQ(AiAssistantSettings::ClaudeExecutable(), missing);
+    EXPECT_EQ(field->GetValue(), missing) << "the field shows the path the check uses";
+    ASSERT_TRUE(page.PumpUntil([&] {
+        const std::vector<std::string> found = TextsWithClass(steps, "setup-step-found");
+        return !found.empty() && found[0] == "Claude Code is not at " + missing + ".";
+    })) << testing::PrintToString(TextsWithClass(steps, "setup-step-found"));
+    const std::vector<std::string> fixes = TextsWithClass(steps, "inspector-notice-text");
+    ASSERT_EQ(fixes.size(), 1u);
+    EXPECT_TRUE(fixes[0].starts_with("Click Find it or Browse to pick")) << fixes[0];
+
+    field->SetValueWithoutNotify("");
+    page.Focus(*field);
+    TypeInto(*field, "\"" + FakeAgentCliPath() + "\"");
+    page.PressKey(Input::kKeyCode_Enter);
+    EXPECT_EQ(AiAssistantSettings::ClaudeExecutable(), FakeAgentCliPath());
+    ASSERT_TRUE(page.PumpUntil([&] {
+        const std::vector<std::string> marks = StepMarks(steps);
+        return !marks.empty() && marks[0] == "passed";
+    })) << testing::PrintToString(TextsWithClass(steps, "setup-step-found"));
+}
+
+// Issue #6426, the Node.js row: a quoted Node path committed with Enter is stored and shown without
+// its quotes, so the row shows the path the editor's tools check uses.
+TEST(AiAssistantPanelTests, AQuotedNodePathIsStoredAndShownWithoutItsQuotes)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("setup-quoted-node")))
+        GTEST_SKIP() << "No device";
+    auto* options = Control<Foldout>(page, "AiSetupOptions");
+    auto* field = Control<TextField>(page, "AiSetupNode");
+    ASSERT_TRUE(options && field);
+    options->SetExpanded(true);
+    page.Update();
+
+    const std::string node =
+        (preferences.Folder("setup-quoted-node") / "Node JS" / "node.exe")
+            .string();
+    field->SetValueWithoutNotify("");
+    page.Focus(*field);
+    TypeInto(*field, " \"" + node + "\" ");
+    page.PressKey(Input::kKeyCode_Enter);
+    EXPECT_EQ(AiAssistantSettings::NodeExecutable(), node);
+    EXPECT_EQ(field->GetValue(), node) << "the field shows the path the tools check uses";
+}
+
+namespace
+{
+// The panel's widest connection dropdown (.prompt-panel-task's width in PromptPanel.css).
+constexpr float kPanelDropdownWidth = 176.0f;
+// The share of the name's drawn width that the narrowed connection dropdown gets, so the name is cut.
+constexpr float kNarrowedNameShare = 0.75f;
+// Wide enough for every connection name on one line.
+constexpr float kWideDropdownWidth = 400.0f;
+// The fewest glyphs that show a start or an end was kept.
+constexpr size_t kKeptGlyphs = 3;
+
+// The glyph quads `label` drew in its last frame, in text order.
+std::vector<UI::UIPrimitive> DrawnGlyphs(const UIManager& ui, const Label& label)
+{
+    std::vector<UI::UIPrimitive> glyphs;
+    for (uint16_t index = 0;; ++index)
+    {
+        const UI::UIPrimitive* primitive = ui.PeekPrimitiveForTesting(label, index);
+        if (!primitive)
+            return glyphs;
+        if (UI::GetMode(primitive->ModeAndFlags) == UI::PrimitiveMode::Slug)
+            glyphs.push_back(*primitive);
+    }
+}
+
+// Two quads of one glyph: `cut` is `full` moved by `dx` along the line.
+bool IsSameGlyphMoved(const UI::UIPrimitive& full, const UI::UIPrimitive& cut, float dx)
+{
+    constexpr float kTolerancePx = 0.05f;
+    return std::abs(full.X + dx - cut.X) < kTolerancePx && std::abs(full.Y - cut.Y) < kTolerancePx &&
+           std::abs(full.W - cut.W) < kTolerancePx && std::abs(full.H - cut.H) < kTolerancePx;
+}
+
+// Two connection dropdowns styled by the theme's tokens and the panel's sheet (PromptPanel.css), side
+// by side: one of a given width, as the panel narrows it, and one wide enough for the whole name.
+class ConnectionDropdownLayout
+{
+public:
+    /// The UI manager and the render harness go before the device they draw with.
+    ~ConnectionDropdownLayout()
+    {
+        m_Render.reset();
+        Ui.reset();
+    }
+
+    /// False with the reason in `Diagnostic` when the layout did not build.
+    bool Build(float connectionWidth)
+    {
+        m_Device = MakeHeadlessDevice();
+        if (!m_Device)
+            return Fail("no device");
+        const std::filesystem::path staged = LocalClaudeSession::TestDirectory();
+        const std::string css = ReadFile(staged / "Assets" / "UI" / "theme" / "tokens.css") + "\n" +
+                                ReadFile(staged / "AiAssistantPanelFixtures" / "ai-assistant" / "Editor" / "UI" /
+                                         "panels" / "PromptPanel.css");
+        auto sheet = std::make_shared<Stylesheet>();
+        if (!UIParsing::CSSParser::ParseStylesFromString(css, *sheet))
+            return Fail("the panel's sheets did not parse");
+
+        Ui = std::make_unique<UIManager>(m_Device.get());
+        Ui->SetLayoutSizeOverride(static_cast<uint32_t>(connectionWidth + kWideDropdownWidth), kRowHeight);
+        auto row = std::make_unique<UIElement>();
+        row->Style().Set(Style::Display, DisplayMode::Flex).Set(Style::FlexDir, FlexDirection::Row);
+        UIElement* rowRoot = row.get();
+        Ui->SetRoot(std::move(row));
+        rowRoot->AddStylesheet(sheet);
+        Narrow = AddConnection(*rowRoot, connectionWidth, m_Narrow);
+        Wide = AddConnection(*rowRoot, kWideDropdownWidth, m_Wide);
+
+        m_Render = std::make_unique<UiRgHarness>(m_Device.get());
+        for (int frame = 0; frame < kSettleFrames; ++frame)
+        {
+            Ui->Update(kFrameSeconds, /*interactive=*/true);
+            DriveUiRender(*Ui, *m_Render);
+        }
+        if (!Ui->GetDefaultFontAtlas())
+            return Fail("no font atlas");
+        return true;
+    }
+
+    std::unique_ptr<UIManager> Ui;
+    Dropdown* Narrow = nullptr;
+    Dropdown* Wide = nullptr;
+    std::string Diagnostic;
+
+private:
+    static constexpr uint32_t kRowHeight = 40;
+    static constexpr int kSettleFrames = 3;
+    static constexpr float kFrameSeconds = 1.0f / 60.0f;
+
+    bool Fail(std::string reason)
+    {
+        Diagnostic = std::move(reason);
+        return false;
+    }
+
+    static std::string ReadFile(const std::filesystem::path& path)
+    {
+        std::ifstream file(path, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    }
+
+    // A connection dropdown `width` wide in `row`, showing Claude (Subscription).
+    static Dropdown* AddConnection(UIElement& row, float width, std::unique_ptr<AgentConnectionDropdown>& connection)
+    {
+        auto dropdown = std::make_unique<Dropdown>();
+        dropdown->AddClass("prompt-panel-task");
+        dropdown->Style()
+            .Set(Style::Width, StyleLength::Px(width))
+            .Set(Style::MinWidth, StyleLength::Px(width))
+            .Set(Style::FlexShrink, 0.0f);
+        connection = std::make_unique<AgentConnectionDropdown>(*dropdown);
+        connection->Show(std::string(ClaudeSessionProvider::kId));
+        Dropdown* shown = dropdown.get();
+        row.AddChild(std::move(dropdown));
+        return shown;
+    }
+
+    std::unique_ptr<Rendering::IDevice> m_Device;
+    std::unique_ptr<AgentConnectionDropdown> m_Narrow;
+    std::unique_ptr<AgentConnectionDropdown> m_Wide;
+    std::unique_ptr<UiRgHarness> m_Render;
+};
+} // namespace
+
+// Issue #6457: a connection dropdown that the panel narrows below its name draws the start of the
+// name and its end, "…ription)" after the mark, so it reads apart from "Claude (API key)"; the label
+// keeps the whole name and the tooltip starts with it. A dropdown of the panel's widest size draws
+// the whole name.
+TEST(AiAssistantPanelTests, TheConnectionNameIsCutInItsMiddleAndTheTooltipHasTheWholeName)
+{
+    ScopedPreferencesRoot preferences;
+    float nameWidth = 0.0f;
+    {
+        ConnectionDropdownLayout widest;
+        if (!widest.Build(kPanelDropdownWidth))
+        {
+            if (widest.Diagnostic == "no device" || widest.Diagnostic == "no font atlas")
+                GTEST_SKIP() << widest.Diagnostic;
+            FAIL() << widest.Diagnostic;
+        }
+        const std::vector<UI::UIPrimitive> whole = DrawnGlyphs(*widest.Ui, *widest.Wide->GetHeaderLabel());
+        ASSERT_FALSE(whole.empty()) << "the reference dropdown draws its name";
+        EXPECT_EQ(DrawnGlyphs(*widest.Ui, *widest.Narrow->GetHeaderLabel()).size(), whole.size())
+            << "the panel's widest dropdown shows the whole name";
+        nameWidth = whole.back().X + whole.back().W - whole.front().X;
+    }
+    ConnectionDropdownLayout layout;
+    ASSERT_TRUE(layout.Build(kNarrowedNameShare * nameWidth)) << layout.Diagnostic;
+    RecordProperty("connection_dropdown_width", std::to_string(kNarrowedNameShare * nameWidth));
+
+    const Label* cutLabel = layout.Narrow->GetHeaderLabel();
+    const Label* wholeLabel = layout.Wide->GetHeaderLabel();
+    ASSERT_TRUE(cutLabel && wholeLabel);
+    const std::vector<UI::UIPrimitive> full = DrawnGlyphs(*layout.Ui, *wholeLabel);
+    const std::vector<UI::UIPrimitive> cut = DrawnGlyphs(*layout.Ui, *cutLabel);
+    ASSERT_GT(full.size(), 2 * kKeptGlyphs);
+    ASSERT_FALSE(cut.empty()) << "the narrowed dropdown draws its name";
+    ASSERT_LT(cut.size(), full.size()) << "the cut name draws fewer glyphs";
+    EXPECT_TRUE(cutLabel->WasLastRunEllipsized()) << "the tooltip shows the whole name";
+    EXPECT_FALSE(wholeLabel->WasLastRunEllipsized());
+
+    const float startDx = cut.front().X - full.front().X;
+    size_t head = 0;
+    while (head < cut.size() && IsSameGlyphMoved(full[head], cut[head], startDx))
+        ++head;
+    const float endDx = cut.back().X - full.back().X;
+    size_t tail = 0;
+    while (tail < cut.size() - head && IsSameGlyphMoved(full[full.size() - 1 - tail], cut[cut.size() - 1 - tail], endDx))
+        ++tail;
+    EXPECT_GE(head, kKeptGlyphs) << "the start of the name stays";
+    EXPECT_GE(tail, kKeptGlyphs) << "the end of the name, which tells two connections apart, stays";
+
+    EXPECT_EQ(cutLabel->GetText(), "Claude (Subscription)") << "the cut is drawn; the label keeps the whole name";
+    EXPECT_TRUE(layout.Narrow->GetTooltip().starts_with("Claude (Subscription)\n")) << layout.Narrow->GetTooltip();
+}
+
 // A turn the setup check refused is not a failed reply: the row shows the finding and fix in
 // the error notice instead of the status, the panel's status line says "Not ready", and
 // Retry stays.
@@ -3036,7 +3807,7 @@ TEST(AiAssistantPanelTests, ASetupRefusalShowsInTheRowsErrorNoticeAndTheStatusLi
 {
     Conversation conversation;
     const std::string session(ClaudeSessionProvider::kId);
-    const Conversation::TurnId refused = conversation.AddTurn("hi", {}, session, "", "", {});
+    const Conversation::TurnId refused = conversation.AddTurn("hi", {}, {}, session, "", "", {});
     conversation.Start(refused);
     TurnResult refusal;
     refusal.Outcome = TurnOutcome::Failed;
@@ -3051,7 +3822,7 @@ TEST(AiAssistantPanelTests, ASetupRefusalShowsInTheRowsErrorNoticeAndTheStatusLi
     EXPECT_TRUE(model.Failed) << "Retry stays";
     EXPECT_EQ(FailedReplyStatus(reply, false), kNotReadyStatus);
 
-    const Conversation::TurnId failed = conversation.AddTurn("again", {}, session, "", "", {});
+    const Conversation::TurnId failed = conversation.AddTurn("again", {}, {}, session, "", "", {});
     conversation.Start(failed);
     conversation.Finish(failed, {.Outcome = TurnOutcome::Failed, .Error = "Claude Code exited with code 3."});
     EXPECT_TRUE(AgentConversationRowModel::From(*conversation.Reply(failed), {}, failed, {}).SetupRefusal.empty());
@@ -3070,5 +3841,775 @@ TEST(AiAssistantPanelTests, ASetupRefusalShowsInTheRowsErrorNoticeAndTheStatusLi
     const auto* text = dynamic_cast<const Label*>(FindByClass(*error, "inspector-notice-text"));
     ASSERT_NE(text, nullptr) << "InspectorNotice.uxml is staged beside the test executable";
     EXPECT_EQ(text->GetText(), refusal.Error);
+}
+namespace
+{
+#if defined(_WIN32)
+constexpr const char* kProgramSuffix = ".exe";
+#else
+constexpr const char* kProgramSuffix = "";
+#endif
+
+// A home folder for Find it in a folder of the test's own, removed at the end: the search never
+// reaches the real PATH or the user's folders.
+class FakeHome
+{
+public:
+    explicit FakeHome(std::filesystem::path root) : m_Root(std::move(root))
+    {
+        std::filesystem::remove_all(m_Root);
+        std::filesystem::create_directories(m_Root / "home");
+    }
+    ~FakeHome()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(m_Root, error);
+    }
+
+    // Copies FakeAgentCli to `folder` under the root as the claude program, which runs in `mode`
+    // (FAKE_AGENT_CLI_MODE); its path as Find it shows it. The home folder's .local/bin is searched.
+    std::string InstallClaude(const char* folder = "home/.local/bin", const char* mode = "") const
+    {
+        const std::filesystem::path bin = m_Root / folder;
+        std::filesystem::create_directories(bin);
+        const std::filesystem::path program = bin / (std::string("claude") + kProgramSuffix);
+        std::filesystem::copy_file(FakeAgentCliPath(), program, std::filesystem::copy_options::overwrite_existing);
+        if (*mode != '\0')
+            std::ofstream(bin / "fake-agent-cli.mode", std::ios::binary) << mode;
+        std::string shown = PathToUtf8(program);
+#if defined(_WIN32)
+        std::replace(shown.begin(), shown.end(), '/', '\\');
+#endif
+        return shown;
+    }
+
+    CliSessionProvider::SearchRoots Roots() const { return {.Home = m_Root / "home"}; }
+
+private:
+    std::filesystem::path m_Root;
+};
+} // namespace
+
+// Find it from the keyboard: Enter on Find it lists the program the search finds with its version,
+// Tab reaches its Use, and Enter on Use writes the path into the field and stores it.
+TEST(AiAssistantPanelTests, FindItListsTheProgramWithItsVersionAndTheKeyboardUsesIt)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    AiAssistantSettings::SetNodeExecutable((LocalClaudeSession::TestDirectory() / "missing-node.exe").string());
+    const FakeHome home(preferences.Folder("find-it-home"));
+    const std::string program = home.InstallClaude();
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("find-it"), home.Roots()))
+        GTEST_SKIP() << "No device";
+    auto* findIt = Control<Button>(page, "AiSetupExecutableFindIt");
+    ASSERT_NE(findIt, nullptr);
+    const UIElement& programs = page.Element("AiSetupProgramsHost");
+    EXPECT_TRUE(programs.HasClass("hidden")) << "the list shows only after Find it";
+
+    page.Focus(*findIt);
+    page.PressKey(Input::kKeyCode_Enter);
+    ASSERT_TRUE(page.PumpUntil([&] { return !TextsWithClass(programs, "ai-setup-program-name").empty(); }));
+    EXPECT_FALSE(programs.HasClass("hidden"));
+    // The file name alone on the row's first line, its folder under it.
+    const std::filesystem::path shown = PathFromUtf8(program);
+    EXPECT_EQ(TextsWithClass(programs, "ai-setup-program-name"),
+              std::vector<std::string>{PathToUtf8(shown.filename())});
+    EXPECT_EQ(TextsWithClass(programs, "ai-setup-program-folder"),
+              std::vector<std::string>{program.substr(0, program.size() - PathToUtf8(shown.filename()).size() - 1)});
+    EXPECT_EQ(TextsWithClass(programs, "ai-setup-program-version"), std::vector<std::string>{"Claude Code 2.1.290"});
+
+    // Find it, then Browse..., then the first Use.
+    page.PressKey(Input::kKeyCode_Tab);
+    page.PressKey(Input::kKeyCode_Tab);
+    page.PressKey(Input::kKeyCode_Enter);
+    EXPECT_EQ(AiAssistantSettings::ClaudeExecutable(), program);
+    EXPECT_EQ(Control<TextField>(page, "AiSetupExecutableField")->GetValue(), program);
+    // The stored program is checked: the fake answers as Claude Code, logged in.
+    const UIElement& steps = page.Element("AiSetupStepsHost");
+    EXPECT_TRUE(page.PumpUntil([&] {
+        const std::vector<std::string> marks = StepMarks(steps);
+        return marks.size() >= 2 && marks[0] == "passed" && marks[1] == "passed";
+    }));
+}
+
+// With nothing installed, Find it says where it looked and where the program comes from.
+TEST(AiAssistantPanelTests, FindItWithNothingInstalledNamesTheFix)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    const FakeHome home(preferences.Folder("find-it-none-home"));
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("find-it-none"), home.Roots()))
+        GTEST_SKIP() << "No device";
+    Control<Button>(page, "AiSetupExecutableFindIt")->TriggerClick();
+    const UIElement& programs = page.Element("AiSetupProgramsHost");
+    const auto noticeText = [&]() -> std::string {
+        const UIElement* notice = FindByClass(programs, "inspector-notice-error");
+        const auto* text = notice ? dynamic_cast<const Label*>(FindByClass(*notice, "inspector-notice-text")) : nullptr;
+        return text && !notice->HasClass("hidden") ? text->GetText() : std::string();
+    };
+    ASSERT_TRUE(page.PumpUntil([&] { return !noticeText().empty(); }));
+    EXPECT_EQ(noticeText(), "Claude Code was not found on PATH or in its install folders. Install it from "
+                            "claude.com/claude-code, then click Find it again.");
+    EXPECT_TRUE(TextsWithClass(programs, "ai-setup-program-name").empty());
+    // Find it has just found nothing: the program step's fix does not send the user back to it.
+    const UIElement& steps = page.Element("AiSetupStepsHost");
+    const std::string fix = std::string("Install Claude Code from claude.com/claude-code, or click Browse... to pick "
+                                        "claude") + kProgramSuffix + ".";
+    EXPECT_TRUE(page.PumpUntil([&] {
+        const std::vector<std::string> fixes = TextsWithClass(steps, "inspector-notice-text");
+        return !fixes.empty() && fixes.front() == fix;
+    }));
+}
+
+// The configured program passes and Find it finds no other copy: a note, with no error and no install line.
+TEST(AiAssistantPanelTests, FindItWithNoOtherCopyWhileTheConfiguredProgramPassesSaysSoAsANote)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    AiAssistantSettings::SetNodeExecutable((LocalClaudeSession::TestDirectory() / "missing-node.exe").string());
+    const FakeHome home(preferences.Folder("find-it-no-other-home"));
+    // Outside the folders Find it searches.
+    const std::string configured = home.InstallClaude("elsewhere");
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("find-it-no-other"), home.Roots()))
+        GTEST_SKIP() << "No device";
+    Control<TextField>(page, "AiSetupExecutableField")->SetValue(configured);
+    AiAssistantSettings::SetClaudeExecutable(configured);
+    const UIElement& steps = page.Element("AiSetupStepsHost");
+    ASSERT_TRUE(page.PumpUntil([&] {
+        const std::vector<std::string> marks = StepMarks(steps);
+        return !marks.empty() && marks[0] == "passed";
+    }));
+
+    Control<Button>(page, "AiSetupExecutableFindIt")->TriggerClick();
+    const UIElement& programs = page.Element("AiSetupProgramsHost");
+    const auto line = [&] { return TextsWithClass(programs, "ai-setup-programs-line"); };
+    ASSERT_TRUE(page.PumpUntil([&] {
+        return line() == std::vector<std::string>{
+                             "No other copy of Claude Code was found on PATH or in its install folders."};
+    })) << (line().empty() ? std::string() : line().front());
+    const UIElement* error = FindByClass(programs, "inspector-notice-error");
+    EXPECT_TRUE(!error || error->HasClass("hidden"))
+        << "no error notice while the configured program passes";
+    const auto errorShown = [&] {
+        const UIElement* notice = FindByClass(programs, "inspector-notice-error");
+        return notice && !notice->HasClass("hidden");
+    };
+    // A check that starts says nothing yet about the program: the note does not stay while it runs.
+    // A change of the setup starts a check and no search.
+    AiAssistantSettings::CheckSetupAgain();
+    EXPECT_TRUE(page.PumpUntil([&] { return errorShown(); })) << "the note stayed while the new check runs";
+    ASSERT_TRUE(page.PumpUntil([&] { return !errorShown() && !line().empty(); }));
+
+    // The configured program goes; Check again searches while its check runs. The empty search
+    // follows the check that ends, not the one before it.
+    // The check's last program can still hold the file for a moment.
+    ASSERT_TRUE(page.PumpUntil([&] {
+        std::error_code error;
+        std::filesystem::remove(PathFromUtf8(configured), error);
+        return !error;
+    }));
+    Control<Button>(page, "SetupStepCheckAgain")->TriggerClick();
+    const auto errorText = [&]() -> std::string {
+        const UIElement* notice = FindByClass(programs, "inspector-notice-error");
+        const auto* text = notice ? dynamic_cast<const Label*>(FindByClass(*notice, "inspector-notice-text")) : nullptr;
+        return text && !notice->HasClass("hidden") ? text->GetText() : std::string();
+    };
+    EXPECT_TRUE(page.PumpUntil([&] {
+        const std::vector<std::string> marks = StepMarks(steps);
+        return !marks.empty() && marks[0] == "failed" && !errorText().empty();
+    })) << "the list kept the note after the configured program failed";
+    EXPECT_EQ(errorText(), "Claude Code was not found on PATH or in its install folders. Install it from "
+                           "claude.com/claude-code, then click Find it again.");
+}
+
+// While Find it lists a program to use, the program step's fix points to the list, not to Find it.
+TEST(AiAssistantPanelTests, WhileFindItListsAProgramToUseTheProgramStepsFixPointsToIt)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    const FakeHome home(preferences.Folder("find-it-fix-home"));
+    home.InstallClaude();
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("find-it-fix"), home.Roots()))
+        GTEST_SKIP() << "No device";
+    const UIElement& steps = page.Element("AiSetupStepsHost");
+    ASSERT_TRUE(page.PumpUntil([&] {
+        const std::vector<std::string> marks = StepMarks(steps);
+        return !marks.empty() && marks[0] == "failed";
+    }));
+    const auto fixes = [&] { return TextsWithClass(steps, "inspector-notice-text"); };
+    ASSERT_FALSE(fixes().empty());
+    EXPECT_TRUE(fixes().front().starts_with("Click Find it or Browse")) << fixes().front();
+
+    Control<Button>(page, "AiSetupExecutableFindIt")->TriggerClick();
+    const UIElement& programs = page.Element("AiSetupProgramsHost");
+    ASSERT_TRUE(page.PumpUntil([&] { return !TextsWithClass(programs, "ai-setup-program-name").empty(); }));
+    ASSERT_TRUE(page.PumpUntil([&] {
+        return !fixes().empty() && fixes().front() == "Click Use beside a program above, or Browse... to pick one.";
+    })) << (fixes().empty() ? std::string() : fixes().front());
+}
+
+// A refused row: its name is gray with its Use, and its fix line reads in the body color.
+TEST(AiAssistantPanelTests, ARefusedProgramsRowGreysItsNameAndShowsItsFixOnALineOfItsOwn)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    const FakeHome home(preferences.Folder("find-it-refused-home"));
+    home.InstallClaude("home/.local/bin", "version 2.1.100");
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("find-it-refused"), home.Roots()))
+        GTEST_SKIP() << "No device";
+    Control<Button>(page, "AiSetupExecutableFindIt")->TriggerClick();
+    const UIElement& programs = page.Element("AiSetupProgramsHost");
+    ASSERT_TRUE(page.PumpUntil([&] { return !TextsWithClass(programs, "ai-setup-program-fix").empty(); }));
+    EXPECT_EQ(TextsWithClass(programs, "ai-setup-program-version"), std::vector<std::string>{"Claude Code 2.1.100"});
+    EXPECT_EQ(TextsWithClass(programs, "ai-setup-program-fix"),
+              std::vector<std::string>{"Older than 2.1.259. Run \"claude update\" in a terminal, then click Find it "
+                                       "again."});
+    // The same minimum as the line above the Setup block.
+    const std::string minimum = std::to_string(ClaudeSessionProvider::kMinimumVersion[0]) + "." +
+                                std::to_string(ClaudeSessionProvider::kMinimumVersion[1]) + "." +
+                                std::to_string(ClaudeSessionProvider::kMinimumVersion[2]);
+    EXPECT_NE(TextsWithClass(programs, "ai-setup-program-fix").front().find("Older than " + minimum + "."),
+              std::string::npos);
+    EXPECT_NE(std::string(AiAssistantSettings::ProviderChoiceOf(std::string(ClaudeSessionProvider::kId)).MethodNeeds)
+                  .find("Needs Claude Code " + minimum + " or later"),
+              std::string::npos);
+    const UIElement* name = FindByClass(programs, "ai-setup-program-name");
+    ASSERT_NE(name, nullptr);
+    EXPECT_TRUE(name->HasClass("ai-setup-program-name-refused"));
+    const auto* use = dynamic_cast<const Button*>(FindByClass(programs, "ai-setup-program-use"));
+    ASSERT_NE(use, nullptr);
+    EXPECT_FALSE(use->IsEnabled());
+}
+
+namespace
+{
+// Updates `watch` for `providerId` until it leaves Checking or kPumpTimeout passes.
+AgentSetupWatch::State SettledState(AgentSetupWatch& watch, const std::string& providerId)
+{
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    watch.Update(providerId);
+    while (watch.GetState() == AgentSetupWatch::State::Checking && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(5ms);
+        watch.Update(providerId);
+    }
+    return watch.GetState();
+}
+} // namespace
+
+// The configured program's row reads "In use" in the place of Use, and the line asks nothing when
+// that row is the only one to use. A click on Use changes the row at once.
+TEST(AiAssistantPanelTests, TheConfiguredProgramsRowReadsInUseAndAUseClickChangesItAtOnce)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    AiAssistantSettings::SetNodeExecutable((LocalClaudeSession::TestDirectory() / "missing-node.exe").string());
+    const FakeHome home(preferences.Folder("find-it-in-use-home"));
+    const std::string program = home.InstallClaude();
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("find-it-in-use"), home.Roots()))
+        GTEST_SKIP() << "No device";
+    Control<Button>(page, "AiSetupExecutableFindIt")->TriggerClick();
+    const UIElement& programs = page.Element("AiSetupProgramsHost");
+    ASSERT_TRUE(page.PumpUntil([&] { return !TextsWithClass(programs, "ai-setup-program-name").empty(); }));
+    auto* use = dynamic_cast<Button*>(const_cast<UIElement*>(FindByClass(programs, "ai-setup-program-use")));
+    const UIElement* inUse = FindByClass(programs, "ai-setup-program-in-use");
+    const UIElement* line = FindByClass(programs, "ai-setup-programs-line");
+    ASSERT_TRUE(use && inUse && line);
+    EXPECT_FALSE(use->HasClass("hidden"));
+    EXPECT_TRUE(inUse->HasClass("hidden"));
+    EXPECT_FALSE(line->HasClass("hidden"));
+
+    use->TriggerClick();
+    EXPECT_EQ(AiAssistantSettings::ClaudeExecutable(), program);
+    EXPECT_TRUE(use->HasClass("hidden")) << "the row still offers Use after the click";
+    EXPECT_FALSE(inUse->HasClass("hidden"));
+    EXPECT_EQ(dynamic_cast<const Label*>(inUse)->GetText(), "In use");
+    EXPECT_TRUE(line->HasClass("hidden")) << "the line asks for a Use that the list no longer offers";
+
+    // A new search keeps the mark on the configured program.
+    Control<Button>(page, "AiSetupExecutableFindIt")->TriggerClick();
+    ASSERT_TRUE(page.PumpUntil([&] {
+        const UIElement* mark = FindByClass(programs, "ai-setup-program-in-use");
+        return mark && !mark->HasClass("hidden");
+    }));
+}
+
+// A program path typed with the quotes of "Copy as path" marks the row of that program "In use",
+// as a click on its Use does.
+TEST(AiAssistantPanelTests, AQuotedProgramPathMarksItsRowInUse)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    AiAssistantSettings::SetNodeExecutable((LocalClaudeSession::TestDirectory() / "missing-node.exe").string());
+    const FakeHome home(preferences.Folder("find-it-quoted-home"));
+    const std::string program = home.InstallClaude();
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("find-it-quoted"), home.Roots()))
+        GTEST_SKIP() << "No device";
+    Control<Button>(page, "AiSetupExecutableFindIt")->TriggerClick();
+    const UIElement& programs = page.Element("AiSetupProgramsHost");
+    ASSERT_TRUE(page.PumpUntil([&] { return !TextsWithClass(programs, "ai-setup-program-name").empty(); }));
+    const UIElement* use = FindByClass(programs, "ai-setup-program-use");
+    const UIElement* inUse = FindByClass(programs, "ai-setup-program-in-use");
+    auto* field = Control<TextField>(page, "AiSetupExecutableField");
+    ASSERT_TRUE(use && inUse && field);
+    ASSERT_TRUE(inUse->HasClass("hidden"));
+
+    field->SetValueWithoutNotify("");
+    page.Focus(*field);
+    TypeInto(*field, "\"" + program + "\"");
+    page.PressKey(Input::kKeyCode_Enter);
+    EXPECT_EQ(AiAssistantSettings::ClaudeExecutable(), program);
+    EXPECT_FALSE(inUse->HasClass("hidden")) << "the path without its quotes is the row's program";
+    EXPECT_TRUE(use->HasClass("hidden"));
+}
+
+namespace
+{
+// A file of the test's own that FakeAgentCli adds a line to each time it starts.
+class StartMarker
+{
+public:
+    explicit StartMarker(std::filesystem::path file)
+        : m_File(std::move(file))
+        , m_Variable("FAKE_AGENT_CLI_MARKER", PathToUtf8(m_File).c_str())
+    {
+        std::filesystem::remove(m_File);
+    }
+    ~StartMarker()
+    {
+        std::error_code error;
+        std::filesystem::remove(m_File, error);
+    }
+
+    bool Started() const { return std::filesystem::exists(m_File); }
+
+private:
+    std::filesystem::path m_File;
+    ScopedEnvironmentVariable m_Variable;
+};
+
+// Answers the Claude API's model list and counts the requests.
+class CountingModelsServer
+{
+public:
+    CountingModelsServer()
+        : m_Server([this](LoopbackServer& server, SocketHandle client)
+                   {
+                       ++Requests;
+                       SendModelList(server, client);
+                   })
+    {
+    }
+
+    std::string Url() { return m_Server.Url("/v1/models"); }
+
+    std::atomic<int> Requests{0};
+
+private:
+    LoopbackServer m_Server;
+};
+} // namespace
+
+// Opening the panel starts no program and sends no request. A program that is not there and a
+// missing key show as Not ready at once; a program that is there and a saved key wait for a check.
+TEST(AiAssistantPanelTests, OpeningThePanelStartsNoProgramAndSendsNoRequest)
+{
+    ScopedPreferencesRoot preferences;
+    const ScopedEnvironmentVariable noKey(std::string(ApiKeyStore::kVariable).c_str(), nullptr);
+    const StartMarker marker(preferences.Folder("marker") / "open-marker.txt");
+    JobSystem::WorkStealingThreadPool pool{2};
+    const std::string claude(ClaudeSessionProvider::kId);
+
+    const std::string missing = (LocalClaudeSession::TestDirectory() / "missing-program.exe").string();
+    AiAssistantSettings::SetClaudeExecutable(missing);
+    {
+        AgentSetupWatch watch(pool, {});
+        ASSERT_EQ(SettledState(watch, claude), AgentSetupWatch::State::NotReady);
+        EXPECT_EQ(watch.Problem(), "Claude Code is not at " + missing +
+                                       ". Click Set up to find it, or install it from claude.com/claude-code, "
+                                       "then click Check.");
+        EXPECT_FALSE(watch.LoginProblem());
+    }
+
+    AiAssistantSettings::SetClaudeExecutable(FakeAgentCliPath());
+    {
+        AgentSetupWatch watch(pool, {});
+        EXPECT_EQ(SettledState(watch, claude), AgentSetupWatch::State::NotChecked);
+    }
+    // A bare name is looked up in the watch's PATH folders, never the process's PATH.
+    AiAssistantSettings::SetClaudeExecutable("FakeAgentCli");
+    {
+        AgentSetupWatch watch(pool, {.PathFolders = {LocalClaudeSession::TestDirectory()}});
+        EXPECT_EQ(SettledState(watch, claude), AgentSetupWatch::State::NotChecked);
+    }
+    {
+        AgentSetupWatch watch(pool, {});
+        EXPECT_EQ(SettledState(watch, claude), AgentSetupWatch::State::NotReady);
+    }
+    EXPECT_FALSE(marker.Started()) << "opening the panel started the program";
+
+    CountingModelsServer models;
+    FakeApiKeyStore store;
+    AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), models.Url());
+    const std::string api(ClaudeApiProvider::kId);
+    {
+        AgentSetupWatch watch(pool, {});
+        ASSERT_EQ(SettledState(watch, api), AgentSetupWatch::State::NotReady);
+        EXPECT_NE(watch.Problem().find("paste a key"), std::string::npos) << watch.Problem();
+    }
+    store.Data->Saved = "sk-test-not-a-real-key";
+    {
+        AgentSetupWatch watch(pool, {});
+        EXPECT_EQ(SettledState(watch, api), AgentSetupWatch::State::NotChecked);
+    }
+    EXPECT_EQ(models.Requests.load(), 0) << "opening the panel sent the key";
+}
+
+// The notice's Check runs the whole check: the program starts, and a key is sent once.
+TEST(AiAssistantPanelTests, TheNoticesCheckRunsTheWholeCheck)
+{
+    ScopedPreferencesRoot preferences;
+    const ScopedEnvironmentVariable noKey(std::string(ApiKeyStore::kVariable).c_str(), nullptr);
+    const StartMarker marker(preferences.Folder("marker") / "check-marker.txt");
+    JobSystem::WorkStealingThreadPool pool{2};
+    const std::string claude(ClaudeSessionProvider::kId);
+    AiAssistantSettings::SetClaudeExecutable(FakeAgentCliPath());
+    {
+        AgentSetupWatch watch(pool, {});
+        ASSERT_EQ(SettledState(watch, claude), AgentSetupWatch::State::NotChecked);
+        watch.CheckNow();
+        EXPECT_EQ(SettledState(watch, claude), AgentSetupWatch::State::Ready) << watch.Problem();
+    }
+    EXPECT_TRUE(marker.Started());
+
+    CountingModelsServer models;
+    FakeApiKeyStore store;
+    store.Data->Saved = "sk-test-not-a-real-key";
+    AgentSessionState::Get().UseApiConnectionForTesting(store.Store(), models.Url());
+    const std::string api(ClaudeApiProvider::kId);
+    AgentSetupWatch watch(pool, {});
+    ASSERT_EQ(SettledState(watch, api), AgentSetupWatch::State::NotChecked);
+    watch.CheckNow();
+    EXPECT_EQ(SettledState(watch, api), AgentSetupWatch::State::Ready) << watch.Problem();
+    EXPECT_EQ(models.Requests.load(), 1);
+}
+
+// The first prompt runs the check the panel did not run at open; once it passed, the panel reads Ready.
+TEST(AiAssistantPanelTests, TheFirstPromptRunsTheCheckAndThePanelThenReadsReady)
+{
+    ScopedPreferencesRoot preferences;
+    const StartMarker marker(preferences.Folder("marker") / "prompt-marker.txt");
+    const ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "args");
+    JobSystem::WorkStealingThreadPool pool{2};
+    const std::string claude(ClaudeSessionProvider::kId);
+    // Another spelling of the program's path is another connection, whose check has not passed yet.
+    const std::filesystem::path program = FakeAgentCliPath();
+    AiAssistantSettings::SetClaudeExecutable((program.parent_path() / "." / program.filename()).string());
+    AgentSetupWatch watch(pool, {});
+    ASSERT_EQ(SettledState(watch, claude), AgentSetupWatch::State::NotChecked);
+    ASSERT_FALSE(marker.Started());
+
+    const std::shared_ptr<CliSessionProvider> session = AgentSessionState::Get().SessionProvider(claude);
+    ASSERT_NE(session, nullptr);
+    RecordingTurnEvents events;
+    AgentTurnRequest request;
+    request.UserText = "hello";
+    session->RunTurn(request, events, CancelToken{});
+
+    EXPECT_EQ(events.Result.Outcome, TurnOutcome::Succeeded) << events.Result.Error;
+    EXPECT_TRUE(marker.Started());
+    watch.Update(claude);
+    EXPECT_EQ(watch.GetState(), AgentSetupWatch::State::Ready);
+}
+
+// The connection dropdown ends in Set up..., an action that opens Settings > AI Assistant and
+// keeps the chosen connection.
+TEST(AiAssistantPanelTests, SetUpInTheConnectionDropdownOpensTheSettingsPage)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    std::vector<std::string> opened;
+    Editor::SetSettingsCategoryOpener(
+        [&opened](std::string_view categoryId) { opened.emplace_back(categoryId); });
+    Dropdown dropdown;
+    AgentConnectionDropdown connections(dropdown);
+    connections.Show(std::string(ClaudeSessionProvider::kId));
+
+    dropdown.OpenMenuUi();
+    const auto& rows = DropdownAccess::ItemRows(dropdown);
+    ASSERT_EQ(rows.size(), AiAssistantSettings::ProviderChoices().size() + 1);
+    UIElement& setUp = *rows.back();
+    EXPECT_EQ(rows.back()->GetText(), "Set up...");
+    UIEvent press{};
+    press.Id = kEventMouseDown;
+    press.X = 5.0f;
+    press.Y = 5.0f;
+    press.Target = &setUp;
+    press.CurrentTarget = &setUp;
+    setUp.DispatchEvent(press);
+
+    Editor::SetSettingsCategoryOpener({});
+    EXPECT_EQ(opened, std::vector<std::string>{std::string(AiAssistantSettings::kCategoryId)});
+    EXPECT_EQ(dropdown.GetSelectedValue(), ClaudeSessionProvider::kId);
+    EXPECT_EQ(AiAssistantSettings::Provider(), ClaudeSessionProvider::kId);
+}
+namespace
+{
+// The setup notice of a panel whose layout is a host with an InspectorNotice, as PromptPanel.uxml declares.
+class SetupNoticeHarness
+{
+public:
+    bool Attach()
+    {
+        m_Device = MakeHeadlessDevice();
+        if (!m_Device)
+            return false;
+        UIRegistration::RegisterBuiltInControls();
+        m_Ui = std::make_unique<UIManager>(m_Device.get());
+        m_Ui->SetRoot(std::make_unique<UIElement>());
+        auto host = std::make_unique<UIElement>();
+        host->AddClass("hidden");
+        auto notice = std::make_unique<EditorUI::InspectorNotice>("", EditorUI::InspectorNotice::Kind::Warning);
+        Notice = notice.get();
+        host->AddChild(std::move(notice));
+        Host = host.get();
+        m_Ui->GetRootElement()->AddChild(std::move(host));
+        return true;
+    }
+
+    std::string Text(std::string_view cls) const
+    {
+        const auto* label = dynamic_cast<const Label*>(FindByClass(*Host, cls));
+        return label ? label->GetText() : std::string();
+    }
+
+    UIElement* Host = nullptr;
+    EditorUI::InspectorNotice* Notice = nullptr;
+
+private:
+    std::unique_ptr<Rendering::IDevice> m_Device;
+    std::unique_ptr<UIManager> m_Ui;
+};
+
+// The text of the button with class `cls` under `root`.
+std::string ButtonText(const UIElement& root, std::string_view cls)
+{
+    const UIElement* button = FindByClass(root, cls);
+    const auto* label = button ? dynamic_cast<const Label*>(FindByClass(*button, "button-text")) : nullptr;
+    return label ? label->GetText() : std::string();
+}
+} // namespace
+
+// A Not ready that arrives before the panel's layout binds shows once it binds, with Set up... and
+// Check: the notice follows the state, not the moment the state changed.
+TEST(AiAssistantPanelTests, ASetupProblemFoundBeforeTheLayoutBindsShowsWhenItBinds)
+{
+    SetupNoticeHarness harness;
+    if (!harness.Attach())
+        GTEST_SKIP() << "No device";
+    int setUps = 0;
+    int checks = 0;
+    AgentSetupNotice notice([&setUps] { ++setUps; }, [&checks] { ++checks; });
+
+    notice.Show(AgentSetupWatch::State::NotReady, "No program is at C:/missing/claude.exe.", false);
+    notice.Bind(*harness.Host, *harness.Notice);
+
+    EXPECT_FALSE(harness.Host->HasClass("hidden"));
+    EXPECT_EQ(harness.Text("inspector-notice-text"), "No program is at C:/missing/claude.exe.");
+    EXPECT_EQ(ButtonText(*harness.Host, "inspector-notice-action"), "Set up...");
+    EXPECT_EQ(ButtonText(*harness.Host, "inspector-notice-second-action"), "Check");
+}
+
+// After the layout binds, each state shows as it comes, and showing it again changes nothing.
+TEST(AiAssistantPanelTests, TheSetupNoticeFollowsEachStateAfterTheLayoutBinds)
+{
+    SetupNoticeHarness harness;
+    if (!harness.Attach())
+        GTEST_SKIP() << "No device";
+    AgentSetupNotice notice([] {}, [] {});
+    notice.Bind(*harness.Host, *harness.Notice);
+    EXPECT_TRUE(harness.Host->HasClass("hidden")) << "Checking shows no notice";
+
+    notice.Show(AgentSetupWatch::State::NotReady, "Not logged in.", true);
+    notice.Show(AgentSetupWatch::State::NotReady, "Not logged in.", true);
+    EXPECT_FALSE(harness.Host->HasClass("hidden"));
+    EXPECT_EQ(harness.Text("inspector-notice-text"), "Not logged in.");
+
+    notice.Show(AgentSetupWatch::State::NotChecked, "", false);
+    EXPECT_TRUE(harness.Host->HasClass("hidden"));
+}
+
+// A login the user fixes in a terminal leads with Check; a missing program leads with Set up....
+TEST(AiAssistantPanelTests, TheSetupNoticeLeadsWithCheckForALoginAndWithSetUpOtherwise)
+{
+    SetupNoticeHarness harness;
+    if (!harness.Attach())
+        GTEST_SKIP() << "No device";
+    AgentSetupNotice notice([] {}, [] {});
+    notice.Bind(*harness.Host, *harness.Notice);
+
+    notice.Show(AgentSetupWatch::State::NotReady, "Not logged in.", true);
+    EXPECT_EQ(ButtonText(*harness.Host, "inspector-notice-action"), "Check");
+    EXPECT_EQ(ButtonText(*harness.Host, "inspector-notice-second-action"), "Set up...");
+
+    notice.Show(AgentSetupWatch::State::NotReady, "Claude Code is not at C:/missing/claude.exe.", false);
+    EXPECT_EQ(ButtonText(*harness.Host, "inspector-notice-action"), "Set up...");
+    EXPECT_EQ(ButtonText(*harness.Host, "inspector-notice-second-action"), "Check");
+}
+
+// A layout that no longer binds leaves the notice unbound: a state change touches no element, and
+// the next bind shows the state kept.
+TEST(AiAssistantPanelTests, AnUnboundSetupNoticeTouchesNoElementAndTheNextBindShowsItsState)
+{
+    SetupNoticeHarness harness;
+    if (!harness.Attach())
+        GTEST_SKIP() << "No device";
+    AgentSetupNotice notice([] {}, [] {});
+    notice.Bind(*harness.Host, *harness.Notice);
+    notice.Unbind();
+
+    notice.Show(AgentSetupWatch::State::NotReady, "Not logged in.", true);
+    EXPECT_TRUE(harness.Host->HasClass("hidden")) << "an unbound notice changed the old layout";
+    EXPECT_EQ(harness.Text("inspector-notice-text"), "");
+
+    notice.Bind(*harness.Host, *harness.Notice);
+    EXPECT_FALSE(harness.Host->HasClass("hidden"));
+    EXPECT_EQ(harness.Text("inspector-notice-text"), "Not logged in.");
+    EXPECT_EQ(ButtonText(*harness.Host, "inspector-notice-action"), "Check");
+}
+
+namespace
+{
+// The text input inside `field`: the element a TextField types into.
+const UIElement* InputOf(UIElement& field)
+{
+    if (field.GetAsTextInput())
+        return &field;
+    for (const auto& child : field.GetChildren())
+        if (const UIElement* input = InputOf(*child))
+            return input;
+    return nullptr;
+}
+
+// The rules the editor's theme gives the program row (theme/settings.css, panels/SettingsPanel.css),
+// which the suite does not stage, as one sheet on the page's parent. The buttons take the widths of the
+// editor's UI tree.
+constexpr const char* kSettingsRowStandIn = R"(
+.settings-row { display: flex; flex-direction: row; align-items: center; column-gap: 8px; }
+.settings-row-label { flex-grow: 0; flex-shrink: 0; flex-basis: 37%; width: 37%; padding-top: 4px; padding-bottom: 4px; }
+.settings-row-field { flex-grow: 0; flex-shrink: 0; min-width: 150px; height: 26px; border: 1px solid transparent; }
+)";
+constexpr float kFindItWidth = 50.0f;
+constexpr float kBrowseWidth = 67.0f;
+constexpr float kRounding = 0.5f;
+
+// The program row of a Claude (Subscription) page with the theme's stand-in rules.
+struct ProgramRow
+{
+    TextField* Field = nullptr;
+    Label* RowLabel = nullptr;
+    Button* FindIt = nullptr;
+    Button* Browse = nullptr;
+
+    bool Bind(SetupPageHarness& page)
+    {
+        Field = Control<TextField>(page, "AiSetupExecutableField");
+        RowLabel = Control<Label>(page, "AiSetupExecutableLabel");
+        FindIt = Control<Button>(page, "AiSetupExecutableFindIt");
+        Browse = Control<Button>(page, "AiSetupExecutableBrowse");
+        if (!Field || !RowLabel || !FindIt || !Browse || !page.AddAncestorSheet(kSettingsRowStandIn))
+            return false;
+        FindIt->Style().Set(Style::Width, StyleLength::Px(kFindItWidth)).Set(Style::FlexShrink, 0.0f);
+        Browse->Style().Set(Style::Width, StyleLength::Px(kBrowseWidth)).Set(Style::FlexShrink, 0.0f);
+        return true;
+    }
+};
+} // namespace
+
+// The program row keeps a readable field at every page width: at about 280 px Find it and Browse...
+// go to a line under the field, at a wide page they sit beside it; no button covers the field, and the
+// field's text box lies inside the field. On one line the field fills the room the buttons leave.
+TEST(AiAssistantPanelTests, TheProgramRowKeepsItsFieldReadableAtANarrowAndAWidePage)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("program-row")))
+        GTEST_SKIP() << "No device";
+    ProgramRow row;
+    ASSERT_TRUE(row.Bind(page));
+    row.Field->SetValue("C:/A folder with a long name/Another folder/claude.exe");
+    constexpr float kMinimumFieldWidth = 120.0f;
+    float lastWidth = 0.0f;
+    for (const float width : {280.0f, 900.0f, 1200.0f})
+    {
+        page.SetWidth(width);
+        const Mathematics::Rect fieldRect = row.Field->GetWindowRect();
+        const Mathematics::Rect findRect = row.FindIt->GetWindowRect();
+        const Mathematics::Rect browseRect = row.Browse->GetWindowRect();
+        EXPECT_GE(fieldRect.Width, kMinimumFieldWidth) << "at " << width << " px";
+        EXPECT_FALSE(fieldRect.Overlaps(findRect)) << "at " << width << " px";
+        EXPECT_FALSE(fieldRect.Overlaps(browseRect)) << "at " << width << " px";
+        const UIElement* input = InputOf(*row.Field);
+        ASSERT_NE(input, nullptr);
+        const Mathematics::Rect inputRect = input->GetWindowRect();
+        EXPECT_GE(inputRect.X + kRounding, fieldRect.X) << "at " << width << " px";
+        EXPECT_LE(inputRect.Right(), fieldRect.Right() + kRounding) << "at " << width << " px";
+        const bool buttonsBelow = findRect.Y >= fieldRect.Bottom();
+        constexpr float kOneLineWidth = 400.0f;
+        EXPECT_EQ(buttonsBelow, width < kOneLineWidth)
+            << "at " << width << " px: the field is " << fieldRect.Width << " px wide at " << fieldRect.X << ","
+            << fieldRect.Y << ", Find it at " << findRect.X << "," << findRect.Y;
+        if (buttonsBelow)
+            continue;
+        // The column's own gap: the theme's spacing token, which the suite does not stage, sets it.
+        const UIElement& column = *row.Field->GetParent();
+        const Mathematics::Rect columnRect = column.GetWindowRect();
+        const float columnGap = column.GetResolvedStyle().Layout.ColumnGap;
+        EXPECT_NEAR(fieldRect.Right() + columnGap, findRect.X, kRounding) << "at " << width << " px";
+        EXPECT_NEAR(browseRect.Right(), columnRect.Right(), kRounding) << "at " << width << " px";
+        EXPECT_GT(fieldRect.Width, lastWidth) << "the field grows with the page at " << width << " px";
+        lastWidth = fieldRect.Width;
+    }
+}
+
+// At a narrow page the row's label wraps; its first line starts at the top of the field, not halfway down.
+TEST(AiAssistantPanelTests, TheProgramRowsLabelStartsAtTheTopOfTheField)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("program-row-label")))
+        GTEST_SKIP() << "No device";
+    ProgramRow row;
+    ASSERT_TRUE(row.Bind(page));
+    page.SetWidth(280.0f);
+    EXPECT_NEAR(row.RowLabel->GetWindowRect().Y, row.Field->GetWindowRect().Y, kRounding);
+}
+
+// The program field keeps room after its last letter, and its tooltip gives the whole path.
+TEST(AiAssistantPanelTests, TheProgramFieldKeepsARightPaddingAndShowsItsPathAsATooltip)
+{
+    ScopedPreferencesRoot preferences;
+    AiAssistantSettings::SetProvider(std::string(ClaudeSessionProvider::kId));
+    SetupPageHarness page;
+    if (!page.Attach(preferences.Folder("program-field-padding")))
+        GTEST_SKIP() << "No device";
+    ProgramRow row;
+    ASSERT_TRUE(row.Bind(page));
+    page.SetWidth(900.0f);
+    const UIElement* input = InputOf(*row.Field);
+    ASSERT_NE(input, nullptr);
+    constexpr float kRightPadding = 4.0f;
+    EXPECT_LE(input->GetWindowRect().Right(), row.Field->GetWindowRect().Right() - kRightPadding + kRounding);
+    EXPECT_EQ(row.Field->GetTooltip(), row.Field->GetValue());
+    EXPECT_FALSE(row.Field->GetValue().empty());
 }
 } // namespace GameEngine

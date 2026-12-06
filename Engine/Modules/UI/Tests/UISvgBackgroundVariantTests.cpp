@@ -6,6 +6,7 @@
 #include "AssetCore/AssetEvents.h"
 #include "Assets/AssetManager.h"
 #include "Assets/TextureAsset.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Core/CommandList.h"
 #include "UI/Parsers/CSSParser.h"
@@ -82,6 +83,7 @@ struct SvgIconFixture
     std::filesystem::path Root;
     std::filesystem::path SvgPath;
     JobSystem::WorkStealingThreadPool Pool{2};
+    FileSystem::FileReadQueue ReadQueue{Pool};
     AssetManager Assets;
     GUID Guid;
     std::shared_ptr<TextureAsset> Texture;
@@ -106,7 +108,7 @@ struct SvgIconFixture
         SvgPath = Root / "icon.svg";
         WriteSvg(svg);
 
-        if (!Assets.Initialize(Root, &Pool) || !Assets.GetRegistry().RegisterAsset(SvgPath))
+        if (!Assets.Initialize(Root, &ReadQueue) || !Assets.GetRegistry().RegisterAsset(SvgPath))
             return false;
         Guid = Assets.GetRegistry().GetAssetGUID(SvgPath);
         if (Guid.IsNull())

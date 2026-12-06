@@ -320,3 +320,49 @@ TEST(RecomputeElisionGate, LoggingTogglePolicyIsOffByDefault)
     EXPECT_TRUE(ParseIdleElisionLoggingEnabled("true"));
     EXPECT_TRUE(ParseIdleElisionLoggingEnabled("on"));
 }
+
+// Revoking a skip after a deferred input changes rolls back the skip count,
+// reclassifies the cause, restarts the settle window, and keeps window reporting intact.
+TEST(RecomputeElisionGate, RevokeLastSkipRollsBackSkipAndRestartsSettleWindow)
+{
+    constexpr uint64_t kPeriod = 4;
+    RecomputeElisionGate gate;
+    const ElisionInputBlob steady = MakeBlob(1, 2.0f, 3);
+    const ElisionInputBlob updated = MakeBlob(1, 2.0f, 4);
+
+    // Evaluations 1..4: settle with settleFrames = 3, so evaluation 4 skips right on the window edge.
+    uint64_t stamp = 0;
+    for (int step = 0; step < 3; ++step)
+    {
+        ASSERT_FALSE(gate.Evaluate(++stamp, steady, /*enabled=*/true, /*settleFrames=*/3).Skip);
+        ASSERT_FALSE(gate.ShouldReportWindow(kPeriod));
+    }
+    const RecomputeElisionGate::Decision skipped = gate.Evaluate(++stamp, steady, true, 3);
+    ASSERT_TRUE(skipped.Skip);
+    ASSERT_EQ(gate.GetStats().Skipped, 1u);
+    EXPECT_TRUE(gate.ShouldReportWindow(kPeriod));
+
+    // Deferred input changes after evaluation 4 skipped: revoke rolls back skip count and restarts settle.
+    gate.RevokeLastSkip(ElisionCause::InputsChanged);
+    EXPECT_EQ(gate.GetStats().Skipped, 0u);
+    EXPECT_EQ(gate.GetStats().CauseCounts[static_cast<size_t>(ElisionCause::Skipped)], 0u);
+    EXPECT_EQ(gate.GetStats().CauseCounts[static_cast<size_t>(ElisionCause::InputsChanged)], 1u);
+    EXPECT_EQ(gate.LastCause(), ElisionCause::InputsChanged);
+    EXPECT_EQ(gate.ConsecutiveMatches(), 0u);
+
+    // Second revoke in the same frame is a no-op.
+    gate.RevokeLastSkip(ElisionCause::InputsChanged);
+    EXPECT_EQ(gate.GetStats().Skipped, 0u);
+    EXPECT_EQ(gate.GetStats().CauseCounts[static_cast<size_t>(ElisionCause::InputsChanged)], 1u);
+
+    // Next frame carries the updated blob and must recompute, then settle cleanly over a full window.
+    EXPECT_FALSE(gate.Evaluate(++stamp, updated, true, 3).Skip);
+    EXPECT_EQ(gate.LastCause(), ElisionCause::InputsChanged);
+    EXPECT_FALSE(gate.Evaluate(++stamp, updated, true, 3).Skip);
+    EXPECT_EQ(gate.LastCause(), ElisionCause::NotSettled);
+    EXPECT_FALSE(gate.Evaluate(++stamp, updated, true, 3).Skip);
+    EXPECT_EQ(gate.LastCause(), ElisionCause::NotSettled);
+    EXPECT_TRUE(gate.Evaluate(++stamp, updated, true, 3).Skip);
+    EXPECT_TRUE(gate.ShouldReportWindow(kPeriod))
+        << "the second window lost elision on its first three frames and must report without underflow";
+}

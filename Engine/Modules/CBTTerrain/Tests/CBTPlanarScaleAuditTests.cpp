@@ -35,10 +35,9 @@ class CBTPlanarScaleAudit : public ::testing::TestWithParam<uint32_t>
 {
   protected:
     using CornerKey = std::array<uint32_t, 2>;
-    using PositionBits = std::array<uint32_t, 3>;
     struct Snapshot
     {
-        std::map<CornerKey, PositionBits> Corners;
+        std::map<CornerKey, GameEngine::Mathematics::WorldPosition> Corners; // rebuilt from either store
         uint32_t Live = 0;
         double MaxSplitEdgePixels = 0;
     };
@@ -166,24 +165,24 @@ class CBTPlanarScaleAudit : public ::testing::TestWithParam<uint32_t>
             std::array<uint32_t, sizeof(CBTVertexData) / sizeof(uint32_t)> recordWords;
             std::copy_n(words.data() + slot * stride, recordWords.size(), recordWords.data());
             const CBTVertexData vertex = std::bit_cast<CBTVertexData>(recordWords);
-            ASSERT_EQ(vertex.DeepTag[0], 0u);
-            const float* corners[] = {vertex.Corner0, vertex.Corner1, vertex.Corner2};
+            const float* uvX[] = {vertex.Corner0 + 3, vertex.Corner1 + 3, vertex.Corner2 + 3};
+            std::array<GameEngine::Mathematics::WorldPosition, 3> corners;
             CornerKey keys[3];
             for (uint32_t i = 0; i < 3; ++i)
             {
-                const float* corner = corners[i];
-                for (uint32_t axis = 0; axis < 3; ++axis) ASSERT_TRUE(std::isfinite(corner[axis]));
-                const float u = corner[3], v = vertex.Meta[i];
+                // Either store: the world store inside the near band, (sector, local) after the relocation.
+                corners[i] = CornerWorldPosition(vertex, i);
+                const GameEngine::Mathematics::WorldPosition& corner = corners[i];
+                ASSERT_TRUE(std::isfinite(corner.X) && std::isfinite(corner.Y) && std::isfinite(corner.Z));
+                const float u = *uvX[i], v = vertex.Meta[i];
                 ASSERT_GE(u, 0.0f); ASSERT_LE(u, 1.0f);
                 ASSERT_GE(v, 0.0f); ASSERT_LE(v, 1.0f);
                 keys[i] = {static_cast<uint32_t>(std::lround(u*kCornerKeyScale)),
                            static_cast<uint32_t>(std::lround(v*kCornerKeyScale))};
-                PositionBits bits{};
-                std::memcpy(bits.data(), corner, sizeof(bits));
-                const auto [it, inserted] = result.Corners.emplace(keys[i], bits);
-                ASSERT_TRUE(inserted || it->second == bits) << "shared displaced corner differs in the actual GPU buffer";
-                EXPECT_FLOAT_EQ(corner[0], params.TerrainOrigin[0]+u*params.TerrainSize[0]);
-                EXPECT_FLOAT_EQ(corner[2], params.TerrainOrigin[1]+v*params.TerrainSize[1]);
+                const auto [it, inserted] = result.Corners.emplace(keys[i], corner);
+                ASSERT_TRUE(inserted || it->second == corner) << "shared displaced corner differs in the actual GPU buffer";
+                EXPECT_FLOAT_EQ(static_cast<float>(corner.X), params.TerrainOrigin[0]+u*params.TerrainSize[0]);
+                EXPECT_FLOAT_EQ(static_cast<float>(corner.Z), params.TerrainOrigin[1]+v*params.TerrainSize[1]);
             }
             for (uint32_t i = 0; i < 3; ++i)
             {
@@ -191,12 +190,12 @@ class CBTPlanarScaleAudit : public ::testing::TestWithParam<uint32_t>
                 if (edge.second < edge.first) std::swap(edge.first, edge.second);
                 ++edges[edge];
             }
-            const double cross = (double(corners[1][0])-corners[0][0])*(double(corners[2][2])-corners[0][2])
-                               -(double(corners[1][2])-corners[0][2])*(double(corners[2][0])-corners[0][0]);
+            const double cross = (corners[1].X-corners[0].X)*(corners[2].Z-corners[0].Z)
+                               -(corners[1].Z-corners[0].Z)*(corners[2].X-corners[0].X);
             ASSERT_LT(cross, 0.0) << "collapsed or reversed planar triangle";
             area -= cross*0.5;
-            const double dx = (double(corners[0][0])-corners[2][0])/params.TerrainSize[0]*params.Screen[0];
-            const double dz = (double(corners[0][2])-corners[2][2])/params.TerrainSize[1]*params.Screen[1];
+            const double dx = (corners[0].X-corners[2].X)/params.TerrainSize[0]*params.Screen[0];
+            const double dz = (corners[0].Z-corners[2].Z)/params.TerrainSize[1]*params.Screen[1];
             result.MaxSplitEdgePixels = std::max(result.MaxSplitEdgePixels, std::hypot(dx, dz));
         }
         for (const auto& [edge, count] : edges)
@@ -287,9 +286,9 @@ TEST_P(CBTPlanarScaleAudit, CoverageLodAndMemorySurviveRelocationEditsAndReseed)
     ASSERT_GT(initial.Live, kMinLiveFacets);
     float lowestHeight = std::numeric_limits<float>::max();
     float highestHeight = std::numeric_limits<float>::lowest();
-    for (const auto& [key, bits] : initial.Corners)
+    for (const auto& [key, position] : initial.Corners)
     {
-        const float height = std::bit_cast<float>(bits[1]);
+        const float height = static_cast<float>(position.Y);
         lowestHeight = std::min(lowestHeight, height);
         highestHeight = std::max(highestHeight, height);
     }
@@ -308,7 +307,7 @@ TEST_P(CBTPlanarScaleAudit, CoverageLodAndMemorySurviveRelocationEditsAndReseed)
     EXPECT_EQ(m_Device->DebugGetBufferBytes(), bytesBefore);
 
     // Teleport the terrain and its camera together; a forced first-frame refresh
-    // must replace every cached world corner before culling/classification.
+    // must replace every cached corner before culling/classification; 2^20 m out they are (sector, local).
     params.TerrainOrigin[0] += kRelocationShift; params.CameraPos[0] += kRelocationShift;
     params.ViewProjRel[12] = -2.0f*kRelocationShift/extent;
     classify.GateVertexEval = 0;
@@ -323,11 +322,11 @@ TEST_P(CBTPlanarScaleAudit, CoverageLodAndMemorySurviveRelocationEditsAndReseed)
     Inspect(instance, params, edited);
     ASSERT_FALSE(HasFatalFailure());
     ASSERT_EQ(edited.Corners.size(), moved.Corners.size());
-    for (const auto& [key, bits] : edited.Corners)
+    for (const auto& [key, position] : edited.Corners)
     {
         const auto old = moved.Corners.find(key);
         ASSERT_NE(old, moved.Corners.end());
-        EXPECT_NEAR(std::bit_cast<float>(bits[1])-std::bit_cast<float>(old->second[1]),
+        EXPECT_NEAR(static_cast<float>(position.Y)-static_cast<float>(old->second.Y),
                     params.TerrainSize[3], extent*kHeightEditTolerance);
     }
     ASSERT_TRUE(instance.InitializeRoots(kDomainPlanar));

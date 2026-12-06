@@ -1,4 +1,5 @@
-// An IntField stores a typed whole number exactly, and clamps a typed number past the range of int.
+// An IntField stores a typed whole number exactly and clamps every finite typed number past the range of int.
+// Text that is not a finite number keeps the value.
 
 #include "Input/KeyCodes.h"
 #include "UI/Controls/IntField.h"
@@ -7,6 +8,7 @@
 
 #include <limits>
 #include <string>
+#include <utility>
 
 using namespace GameEngine;
 
@@ -53,4 +55,19 @@ TEST(IntFieldParse, ATypedNumberPastTheRangeOfIntIsClamped)
     EXPECT_EQ(TypeAndCommit(field, "99999999999"), std::numeric_limits<int>::max());
     EXPECT_EQ(TypeAndCommit(field, "-99999999999"), std::numeric_limits<int>::min());
     EXPECT_EQ(TypeAndCommit(field, "1e12"), std::numeric_limits<int>::max());
+    for (const auto& [text, clamped] : {std::pair{"1e39", std::numeric_limits<int>::max()},
+                                        std::pair{"-1e39", std::numeric_limits<int>::min()}})
+    {
+        field.SetValue(7);
+        EXPECT_EQ(TypeAndCommit(field, text), clamped) << text;
+    }
+}
+
+// Text that is not a finite number keeps the value the edit started from, although its partial texts ("1",
+// "1e4", "1e40") parsed while the person typed.
+TEST(IntFieldParse, ARefusedTypedTextKeepsTheStartValue)
+{
+    IntField field;
+    field.SetValue(7);
+    EXPECT_EQ(TypeAndCommit(field, "1e400"), 7);
 }

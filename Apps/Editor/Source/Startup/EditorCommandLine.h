@@ -49,6 +49,14 @@ struct EditorCommandLineArgs
     std::optional<Mathematics::RectInt> windowRect;
     bool windowHasPosition = false;
 
+    // --start-unfocused: a window of the editor asks for the focus only while a window of the
+    // editor holds the keyboard focus (WindowForegroundRule). For tools and scripts.
+    bool startUnfocused = false;
+
+    // --refuse-pointer-lock: the editor refuses every pointer lock that a game asks for, for
+    // the whole run, so a test that plays a game never locks the cursor of the person at the machine.
+    bool refusePointerLock = false;
+
     // Arguments the editor refuses to start with, each a message that states the
     // accepted form. The caller logs each as an Error and exits.
     std::vector<std::string> refusedArgs;

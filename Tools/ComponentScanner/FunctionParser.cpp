@@ -1,6 +1,7 @@
 #include "FunctionParser.h"
 
 #include "Lexical.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 
@@ -50,7 +51,7 @@ std::size_t FindWord(std::string_view text, std::string_view word)
 // string blanked by the stripper), or anything else.
 OpenBlock ClassifyBlockHead(std::string_view head)
 {
-    const std::string_view t = TrimView(head);
+    const std::string_view t = TrimAnyOfView(head, kWhiteSpace);
     const std::vector<std::string> words = SplitWhitespace(t);
     std::size_t first = 0;
     if (!words.empty() && words[0] == "inline")
@@ -186,14 +187,14 @@ std::string WithoutAttributes(std::string_view text)
 // declarator holds no name after its type.
 bool SplitTypeAndName(std::string_view declarator, std::string& outType, std::string& outName)
 {
-    const std::string_view t = TrimView(declarator);
+    const std::string_view t = TrimAnyOfView(declarator, kWhiteSpace);
     std::size_t end = t.size();
     std::size_t start = end;
     while (start > 0 && IsIdentifierChar(t[start - 1]))
         --start;
     if (start == end || !IsIdentifierStart(t[start]))
         return false;
-    const std::string type = Trim(t.substr(0, start));
+    const std::string type(TrimAnyOfView(t.substr(0, start), kWhiteSpace));
     if (type.empty())
         return false;
     // A name that is only a type word ("const Vector2&" has none) is the type's end.
@@ -355,7 +356,7 @@ std::optional<ParsedFunction> ParseFunction(std::string_view stripped, std::size
                                  "declare a free function whose first parameter is the object, marked @ge-context");
             return std::nullopt;
         }
-        else if (word == "friend" || word == "operator" || word.rfind("operator", 0) == 0)
+        else if (word == "friend" || word.starts_with("operator"))
         {
             outProblem = Problem("an operator or a friend declaration cannot be bound", "declare a named free function");
             return std::nullopt;
@@ -363,9 +364,7 @@ std::optional<ParsedFunction> ParseFunction(std::string_view stripped, std::size
         else if (word != "inline" && word != "constexpr" && word != "extern" && word != "explicit")
             typeWords.push_back(word);
     }
-    std::string head;
-    for (const std::string& word : typeWords)
-        head += (head.empty() ? "" : " ") + word;
+    const std::string head = Join(typeWords, " ");
 
     std::string returnType;
     std::string name;
@@ -388,10 +387,10 @@ std::optional<ParsedFunction> ParseFunction(std::string_view stripped, std::size
     result.Name = name;
     result.ReturnType = returnType;
 
-    const std::string tail = Trim(std::string_view(text).substr(close + 1));
+    const std::string tail(TrimAnyOfView(std::string_view(text).substr(close + 1), kWhiteSpace));
     if (!tail.empty() && tail != "noexcept")
     {
-        if (tail.rfind("->", 0) == 0)
+        if (tail.starts_with("->"))
             outProblem = Problem("a trailing return type cannot be bound", "write the return type in front of the name");
         else
             outProblem = Problem("`" + tail + "` after the parameter list makes this a member function the binding cannot call",
@@ -405,7 +404,7 @@ std::optional<ParsedFunction> ParseFunction(std::string_view stripped, std::size
         return std::nullopt;
     }
 
-    const std::string_view list = TrimView(std::string_view(text).substr(open + 1, close - open - 1));
+    const std::string_view list = TrimAnyOfView(std::string_view(text).substr(open + 1, close - open - 1), kWhiteSpace);
     if (!list.empty() && list != "void")
     {
         for (const std::string& raw : SplitTopLevel(list, ','))
@@ -414,12 +413,12 @@ std::optional<ParsedFunction> ParseFunction(std::string_view stripped, std::size
             std::string_view declarator = raw;
             if (const std::size_t eq = TopLevelAssign(raw); eq != kNoMatch)
             {
-                param.Default = Trim(std::string_view(raw).substr(eq + 1));
+                param.Default = std::string(TrimAnyOfView(std::string_view(raw).substr(eq + 1), kWhiteSpace));
                 declarator = std::string_view(raw).substr(0, eq);
             }
             if (!SplitTypeAndName(declarator, param.Type, param.Name))
             {
-                outProblem = Problem("parameter `" + Trim(raw) + "` has no name",
+                outProblem = Problem("parameter `" + std::string(TrimAnyOfView(raw, kWhiteSpace)) + "` has no name",
                                      "name every parameter: the name is the parameter's name in every language");
                 return std::nullopt;
             }
@@ -432,7 +431,7 @@ std::optional<ParsedFunction> ParseFunction(std::string_view stripped, std::size
 std::optional<ParsedAlias> ParseAlias(std::string_view stripped, std::size_t offset, DeclarationProblem& outProblem)
 {
     const std::size_t end = StatementEnd(stripped, offset);
-    const std::string_view text = TrimView(stripped.substr(offset, end - offset));
+    const std::string_view text = TrimAnyOfView(stripped.substr(offset, end - offset), kWhiteSpace);
     const std::vector<std::string> words = SplitWhitespace(text);
     if (!words.empty() && words[0] == "typedef")
     {
@@ -446,10 +445,10 @@ std::optional<ParsedAlias> ParseAlias(std::string_view stripped, std::size_t off
         return std::nullopt;
     }
     ParsedAlias alias;
-    alias.Name = Trim(text.substr(5, eq - 5));
-    alias.Target = Trim(text.substr(eq + 1));
+    alias.Name = std::string(TrimAnyOfView(text.substr(5, eq - 5), kWhiteSpace));
+    alias.Target = std::string(TrimAnyOfView(text.substr(eq + 1), kWhiteSpace));
     alias.Scope = ScopeAt(stripped, offset);
-    if (!IsIdentifier(alias.Name))
+    if (!IsAsciiIdentifier(alias.Name))
     {
         outProblem = Problem("the alias has no plain name", "write `using Name = StrongHandle<NameTag>;`");
         return std::nullopt;
@@ -476,7 +475,7 @@ std::vector<ParsedConstant> ScanConstants(std::string_view stripped)
         if (const std::size_t eq = TopLevelAssign(statement); eq != kNoMatch)
         {
             declarator = std::string(statement.substr(0, eq));
-            literal = Trim(statement.substr(eq + 1));
+            literal = std::string(TrimAnyOfView(statement.substr(eq + 1), kWhiteSpace));
         }
         else
             continue;

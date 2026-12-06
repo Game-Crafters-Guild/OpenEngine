@@ -23,8 +23,8 @@ GameViewPointerLockState NextGameViewPointerLockState(GameViewPointerLockState s
     if (!inputs.Playing || !inputs.Requested)
         state.HandedBack = false;
 
-    state.Locked = inputs.Playing && inputs.Requested && inputs.GameViewActive && inputs.WindowFocused &&
-                   !state.HandedBack;
+    state.Locked = !inputs.Refused && inputs.Playing && inputs.Requested && inputs.GameViewActive &&
+                   inputs.WindowFocused && !state.HandedBack;
     return state;
 }
 
@@ -37,15 +37,24 @@ std::optional<Platform::Window::LockedCursorMotion> ResolveWindowCursorLock(Wind
     return std::nullopt;
 }
 
-void GameViewPointerLock::Update(Input::InputSystem& runtimeInput, WindowCursorLock* gameViewCursorLock, bool playing)
+GameViewPointerLock::GameViewPointerLock(bool refused)
+    : m_Refused(refused)
+{
+}
+
+bool GameViewPointerLock::StepGrantRule(const Input::InputSystem& runtimeInput,
+                                        bool gameViewActive,
+                                        bool windowFocused,
+                                        bool playing)
 {
     GameViewPointerLockInputs inputs;
     inputs.Playing = playing;
     inputs.Requested = runtimeInput.GetPointerLockState() != Input::PointerLockState::Unlocked;
-    inputs.GameViewActive = gameViewCursorLock != nullptr;
-    inputs.WindowFocused = gameViewCursorLock && gameViewCursorLock->IsWindowFocused();
+    inputs.GameViewActive = gameViewActive;
+    inputs.WindowFocused = windowFocused;
     inputs.EscapePressed = m_EscapePressed;
     inputs.GameViewPressed = m_GameViewPressed;
+    inputs.Refused = m_Refused;
     m_EscapePressed = false;
     m_GameViewPressed = false;
     // The rule starts from the lock the platform holds: where it refused one
@@ -56,8 +65,15 @@ void GameViewPointerLock::Update(Input::InputSystem& runtimeInput, WindowCursorL
     state.HandedBack = m_HandedBack;
     state = NextGameViewPointerLockState(state, inputs);
     m_HandedBack = state.HandedBack;
+    return state.Locked;
+}
 
-    WindowCursorLock* target = state.Locked ? gameViewCursorLock : nullptr;
+void GameViewPointerLock::Update(Input::InputSystem& runtimeInput, WindowCursorLock* gameViewCursorLock, bool playing)
+{
+    const bool windowFocused = gameViewCursorLock && gameViewCursorLock->IsWindowFocused();
+    const bool granted = StepGrantRule(runtimeInput, gameViewCursorLock != nullptr, windowFocused, playing);
+
+    WindowCursorLock* target = granted ? gameViewCursorLock : nullptr;
     if (target != m_LockedCursor)
     {
         if (m_LockedCursor)
@@ -96,6 +112,11 @@ void GameViewPointerLock::ForgetCursorLock(const WindowCursorLock* cursorLock)
 bool GameViewPointerLock::IsLockedTo(const WindowCursorLock* cursorLock) const
 {
     return cursorLock && cursorLock == m_LockedCursor;
+}
+
+bool GameViewPointerLock::IsRefused() const
+{
+    return m_Refused;
 }
 
 } // namespace GameEngine::Editor

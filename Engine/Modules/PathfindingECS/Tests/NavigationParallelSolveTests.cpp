@@ -39,33 +39,22 @@ constexpr uint32 kPoolWorkers = 16;
 // it holds. NavigationAgentState has padding, so it is compared field by field.
 struct AgentRecord
 {
-    std::tuple<float32, float32, float32, bool, bool, bool, uint32, uint32, uint32, uint32, float32, float32, float32,
-               float32, float32, float32, float32, float32, float32, Pathfinding::PathStatus, Navigation::StatusReason,
+    std::tuple<Mathematics::WorldPosition, bool, bool, bool, uint32, uint32, uint32, uint32, Mathematics::WorldPosition,
+               Mathematics::WorldPosition, float32, float32, float32, Pathfinding::PathStatus, Navigation::StatusReason,
                uint32, Navigation::StatusReason, bool, int32, float32, uint32>
         State;
-    std::vector<Pathfinding::PathPoint> Points;
+    std::vector<Mathematics::WorldPosition> Points;
 
-    bool operator==(const AgentRecord& other) const
-    {
-        if (State != other.State || Points.size() != other.Points.size())
-            return false;
-        for (std::size_t i = 0; i < Points.size(); ++i)
-        {
-            if (Points[i].X != other.Points[i].X || Points[i].Y != other.Points[i].Y ||
-                Points[i].Z != other.Points[i].Z)
-                return false;
-        }
-        return true;
-    }
+    bool operator==(const AgentRecord& other) const { return State == other.State && Points == other.Points; }
 };
 
 AgentRecord Record(const Components::NavigationAgentState& s, const Pathfinding::PathBuffer& buffer)
 {
     AgentRecord record;
-    record.State = {s.DestinationX, s.DestinationY, s.DestinationZ, s.HasDestination, s.PathDirty,
+    record.State = {s.Destination, s.HasDestination, s.PathDirty,
                     s.ReplanRequested, s.CellReservationOwner, s.PathIndex, s.PathGeneration,
-                    s.CurrentPathPointIndex, s.CurrentWaypointX, s.CurrentWaypointY, s.CurrentWaypointZ,
-                    s.NextWaypointX, s.NextWaypointY, s.NextWaypointZ, s.VelocityX, s.VelocityY, s.VelocityZ,
+                    s.CurrentPathPointIndex, s.CurrentWaypoint,
+                    s.NextWaypoint, s.Velocity.x, s.Velocity.y, s.Velocity.z,
                     s.Status, s.Reason, s.PendingTiles, s.LoggedReason, s.DestinationUnchecked, s.CrowdAgentHandle,
                     s.ReplanTimer, s.PathRequestSequence};
     const Pathfinding::PathHandle path{s.PathIndex, s.PathGeneration};
@@ -122,13 +111,13 @@ protected:
         agent.StoppingDistance = 0.3f;
         agent.Radius = 0.25f;
         agent.Surface = Testing::SurfaceOwning(*m_World, map);
-        agent.AgentId = entity.GetHandle().id;
+        agent.AgentId = static_cast<uint32>(entity.GetHandle().Bits());
         agent.ReplanInterval = 0.0f;
         entity.Set(agent);
 
         Components::NavigationAgentState state{};
-        state.DestinationX = destX;
-        state.DestinationZ = destZ;
+        state.Destination.X = destX;
+        state.Destination.Z = destZ;
         state.HasDestination = true;
         state.PathDirty = true;
         entity.Set(state);
@@ -202,8 +191,9 @@ protected:
         return records;
     }
 
-    // Agents in a column on a wide grid, each heading to the far side: solves
-    // long enough that pool helpers join while units are left.
+    // Agents in a column on a wide grid, each heading to the far side: long
+    // solves, which give a pool helper time to join a batch while units are
+    // left. No batch promises that one joins (UpdateUntilAHelperJoins).
     std::vector<ECS::Entity> CreateLongColumn(uint32 count)
     {
         constexpr uint32 kWidth = 160;
@@ -357,6 +347,38 @@ void RemoveMapFromHelper(JobSystem::WorkStealingThreadPool::ClaimHelperPoint poi
     if (!s_WriteFired.exchange(true))
         NavigationService::Get().RemoveMap(s_MapToRemove);
 }
+
+bool HelperWasCounted()
+{
+    return s_HelpersSeenWhileSolving.load() + s_HelpersSeenOutsideSolving.load() > 0;
+}
+
+bool HelperWrote()
+{
+    return s_WriteFired.load();
+}
+
+// The largest number of updates that wait for a pool helper. It is not a time
+// limit: with it, a pool that never runs a helper is a failure and not a hang.
+constexpr uint32 kMaxUpdatesForAHelper = 4096;
+
+// Updates `pathSystem` with every path of `agents` marked dirty, again until
+// `helperJoined` returns true. A helper joins a batch of solves only if a
+// worker starts it before the calling thread has taken every solve.
+void UpdateUntilAHelperJoins(ECS::World& world, NavigationPathfindingSystem& pathSystem,
+                             std::vector<ECS::Entity>& agents, bool (*helperJoined)())
+{
+    for (uint32 update = 0; update < kMaxUpdatesForAHelper; ++update)
+    {
+        for (ECS::Entity& agent : agents)
+            agent.GetForWrite<Components::NavigationAgentState>()->PathDirty = true;
+        pathSystem.Update(world, kDt);
+        world.ProcessCommands();
+        if (helperJoined())
+            return;
+    }
+    ADD_FAILURE() << "no pool helper joined a batch of solves in " << kMaxUpdatesForAHelper << " updates";
+}
 } // namespace
 
 TEST_F(NavigationParallelSolveTest, ActivePathJobsWhileSolvesRun)
@@ -367,7 +389,7 @@ TEST_F(NavigationParallelSolveTest, ActivePathJobsWhileSolvesRun)
     s_HelpersSeenWhileSolving = 0;
     s_HelpersSeenOutsideSolving = 0;
     JobSystem::WorkStealingThreadPool::SetClaimHelperHookForTests(&RecordActivePathJobs);
-    pathSystem.Update(*m_World, kDt);
+    UpdateUntilAHelperJoins(*m_World, pathSystem, agents, &HelperWasCounted);
     JobSystem::WorkStealingThreadPool::SetClaimHelperHookForTests(nullptr);
 
     EXPECT_GT(s_HelpersSeenWhileSolving.load(), 0u) << "no pool helper ran a solve";
@@ -387,7 +409,7 @@ TEST_F(NavigationParallelSolveTest, GridWriteWhileSolvesRunAsserts)
             s_WriteFired = false;
             JobSystem::WorkStealingThreadPool::SetClaimHelperHookForTests(&WriteGridFromHelper);
             NavigationPathfindingSystem pathSystem;
-            pathSystem.Update(*m_World, kDt);
+            UpdateUntilAHelperJoins(*m_World, pathSystem, agents, &HelperWrote);
         },
         "while path solves read it");
 }
@@ -403,7 +425,7 @@ TEST_F(NavigationParallelSolveTest, MapTableWriteWhileSolvesRunAsserts)
             s_WriteFired = false;
             JobSystem::WorkStealingThreadPool::SetClaimHelperHookForTests(&RemoveMapFromHelper);
             NavigationPathfindingSystem pathSystem;
-            pathSystem.Update(*m_World, kDt);
+            UpdateUntilAHelperJoins(*m_World, pathSystem, agents, &HelperWrote);
         },
         "map table was written while path solves read it");
 }

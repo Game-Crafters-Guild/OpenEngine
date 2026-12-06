@@ -1,9 +1,12 @@
 #include "Ocean/OceanGPUQuery.h"
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanShader/OceanShaderProgram.h"
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
+#include "OceanQuerySector.h"
 #include "OceanShader/OceanShaderDirectory.h"
 
 #include "Logger/Logger.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
@@ -17,10 +20,6 @@ namespace GameEngine::Ocean
 {
 namespace fs = std::filesystem;
 using namespace ::GameEngine::Rendering;
-
-namespace
-{
-}
 
 bool OceanGPUQuery::Initialize(IDevice* device)
 {
@@ -91,7 +90,7 @@ bool OceanGPUQuery::Initialize(IDevice* device)
     return true;
 }
 
-OceanGPUQueryToken OceanGPUQuery::Enqueue(const OceanSurfaceQueryPoint* points, uint32 count,
+OceanGPUQueryToken OceanGPUQuery::Enqueue(const Mathematics::WorldPosition* points, uint32 count,
                                           float32 minimumSpatialLength)
 {
     if (!points || count == 0u || count > kMaxOceanGPUQueryPointsPerDispatch)
@@ -105,6 +104,7 @@ OceanGPUQueryToken OceanGPUQuery::Enqueue(const OceanSurfaceQueryPoint* points, 
     request.Points.assign(points, points + count);
     std::lock_guard<std::mutex> lock(m_Mutex);
     m_Pending.push_back(std::move(request));
+    m_Awaited.try_emplace(token);
     return token;
 }
 
@@ -116,6 +116,7 @@ bool OceanGPUQuery::HasPending() const
 
 bool OceanGPUQuery::PrepareNext(const OceanParamsGPU& ocean,
                                 const OceanCascadeLayoutGPU& combinedLayout,
+                                const OceanAnchor& combinedAnchor,
                                 bool combinedAvailable)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
@@ -123,6 +124,7 @@ bool OceanGPUQuery::PrepareNext(const OceanParamsGPU& ocean,
         return false;
     m_Active = std::move(m_Pending.front());
     m_Pending.pop_front();
+    m_Active.PolledFrames = m_PolledFrames;
     m_Params = {};
     m_Params.PointCount = static_cast<uint32>(m_Active.Points.size());
     m_Params.FFTCascadeCount = ocean.FFTCascadeCount;
@@ -131,15 +133,41 @@ bool OceanGPUQuery::PrepareNext(const OceanParamsGPU& ocean,
     m_Params.Weight = ocean.Weight;
     m_Params.MaxHorizontal = ocean.MaxHorizontalDisplacement;
     m_Params.MaxVertical = ocean.MaxVerticalDisplacement;
-    m_Params.WaveOriginOffsetX = ocean.WaveOriginOffsetX;
-    m_Params.WaveOriginOffsetZ = ocean.WaveOriginOffsetZ;
+    m_Params.MinimumSpatialLength = m_Active.MinimumSpatialLength;
+    // A point's result does not depend on the other points of its request: its pattern offset comes from its
+    // own sector, and the combined layout is read in the sector of the layout's own origin, near every point
+    // that the layout covers. With no combined layout the reference is the first point's sector. A sector
+    // step is exact in 32 bits up to 2^24 sectors from the reference.
+    const bool readsCombined = combinedAvailable && combinedLayout.LodCount > 0u;
+    const Mathematics::Vector4& layoutOrigin = combinedLayout.CascadeOriginScale[0];
+    const OceanQuerySectorPoint reference =
+        readsCombined ? SplitOceanQueryPoint(OceanAnchorPointToWorld(
+                            combinedAnchor, Mathematics::Vector3(layoutOrigin[0], 0.0f, layoutOrigin[1])))
+                      : SplitOceanQueryPoint(m_Active.Points[0]);
+    m_Params.PatternOffsetX = OceanFFTPatternOffset(reference.SectorOriginX);
+    m_Params.PatternOffsetZ = OceanFFTPatternOffset(reference.SectorOriginZ);
+    // The combined layout moves from its anchor into the reference sector's frame by the exact sector step.
+    const OceanAnchor referenceFrame{
+        static_cast<int32>(reference.SectorOriginX / Mathematics::kWorldSectorSize),
+        static_cast<int32>(reference.SectorOriginZ / Mathematics::kWorldSectorSize)};
     m_Params.CombinedCascade = combinedLayout;
+    for (uint32 lod = 0u; lod < std::min(combinedLayout.LodCount, kMaxOceanLodCascades); ++lod)
+    {
+        Mathematics::Vector4& layer = m_Params.CombinedCascade.CascadeOriginScale[lod];
+        const Mathematics::Vector3 origin =
+            OceanPointInAnchor(Mathematics::Vector3(layer[0], 0.0f, layer[1]), combinedAnchor, referenceFrame);
+        layer[0] = origin.x;
+        layer[1] = origin.z;
+    }
     for (uint32 i = 0u; i < m_Params.PointCount; ++i)
     {
-        m_Params.Points[i][0] = m_Active.Points[i].X;
-        m_Params.Points[i][1] = m_Active.Points[i].Z;
-        m_Params.Points[i][2] = m_Active.MinimumSpatialLength;
-        m_Params.Points[i][3] = ocean.Time;
+        const OceanQuerySectorPoint point = SplitOceanQueryPoint(m_Active.Points[i]);
+        m_Params.Points[i][0] = point.LocalX;
+        m_Params.Points[i][1] = point.LocalZ;
+        m_Params.Points[i][2] =
+            static_cast<float32>((point.SectorOriginX - reference.SectorOriginX) / Mathematics::kWorldSectorSize);
+        m_Params.Points[i][3] =
+            static_cast<float32>((point.SectorOriginZ - reference.SectorOriginZ) / Mathematics::kWorldSectorSize);
     }
     return true;
 }
@@ -163,8 +191,12 @@ void OceanGPUQuery::RecordDispatch(IDevice* device, CommandList* commandList,
     const PipelineHandle pipeline = device->GetOrCreateComputePipeline(m_Pipeline);
     if (!pipeline)
         return;
-    ReadbackMeta metadata{m_Active.Token, static_cast<uint32>(m_Active.Points.size()),
-                          m_Params.Points[0][3]};
+    const uint32 pointCount = static_cast<uint32>(m_Active.Points.size());
+    ReadbackMeta metadata{};
+    metadata.Token = m_Active.Token;
+    for (const Mathematics::WorldPosition& point : m_Active.Points)
+        metadata.Points.PushBack(point);
+    metadata.PolledFrames = m_Active.PolledFrames;
     const BufferHandle output = m_Readback.BeginWrite(frame, metadata);
     if (!output.IsValid())
         return;
@@ -184,7 +216,7 @@ void OceanGPUQuery::RecordDispatch(IDevice* device, CommandList* commandList,
     device->UpdateStorageBufferBinding(set, 3u, output, 0u,
                                        sizeof(ResultGPU) * kMaxOceanGPUQueryPointsPerDispatch);
     commandList->BindDescriptorSet(0u, set, pipeline);
-    commandList->Dispatch((metadata.Count + 63u) / 64u, 1u, 1u);
+    commandList->Dispatch((pointCount + 63u) / 64u, 1u, 1u);
 
     // No-op unless the backend keeps the mappable slot in a second allocation
     // (RGReadbackRing::RecordResolve).
@@ -197,46 +229,87 @@ void OceanGPUQuery::PollCompleted(IDevice* device)
 {
     if (!m_Ready || !device)
         return;
+    CountPoll();
     ReadbackMeta metadata{};
     const auto* mapped = static_cast<const ResultGPU*>(
         m_Readback.MapNewestReady(device, &metadata));
-    if (!mapped || metadata.Token == 0u || metadata.Count == 0u)
+    if (!mapped || metadata.Token == 0u || metadata.Points.Empty())
         return;
-    std::vector<OceanSurfaceSample> samples(metadata.Count);
-    for (uint32 i = 0u; i < metadata.Count; ++i)
+    std::vector<OceanSurfaceSample> samples(metadata.Points.Size());
+    for (size_t i = 0u; i < samples.size(); ++i)
     {
         OceanSurfaceSample& sample = samples[i];
         sample.Valid = true;
         sample.Source = OceanQuerySource::GPUQuery;
-        sample.PositionWS = Mathematics::Vector3(mapped[i].Position.x, mapped[i].Position.y, mapped[i].Position.z);
+        // The shader returns X and Z relative to the point's own sector.
+        sample.PositionWS = ComposeOceanQueryPosition(SplitOceanQueryPoint(metadata.Points[i]), mapped[i].Position.x,
+                                                      mapped[i].Position.y, mapped[i].Position.z);
         sample.NormalWS = Mathematics::Vector3(mapped[i].Normal.x, mapped[i].Normal.y, mapped[i].Normal.z);
         sample.DisplacementWS =
             Mathematics::Vector3(mapped[i].Displacement.x, mapped[i].Displacement.y, mapped[i].Displacement.z);
-        sample.Height = sample.PositionWS[1];
+        sample.Height = mapped[i].Position.y;
     }
     m_Readback.Unmap(device);
+    StoreResult(metadata.Token, metadata.PolledFrames, std::move(samples));
+}
+
+void OceanGPUQuery::MarkProviderUpdate()
+{
     std::lock_guard<std::mutex> lock(m_Mutex);
-    m_Completed[metadata.Token] = std::move(samples);
+    m_UpdatedSincePoll = true;
+}
+
+void OceanGPUQuery::CountPoll()
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    if (!m_UpdatedSincePoll)
+        return;
+    m_UpdatedSincePoll = false;
+    ++m_PolledFrames;
+}
+
+void OceanGPUQuery::StoreResult(OceanGPUQueryToken token, uint64 polledFramesAtDispatch,
+                                std::vector<OceanSurfaceSample> samples)
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    // A poll of another window can return a dispatch before the next update. That return counts one frame, the fewest
+    // that a prediction uses, so 0 stays the mark of no return.
+    const uint64 returnFrames = std::max(m_PolledFrames - polledFramesAtDispatch, uint64{1u});
+    if (m_FewestReturnFrames == 0u || returnFrames < m_FewestReturnFrames)
+        m_FewestReturnFrames = returnFrames;
+    const auto awaited = m_Awaited.find(token);
+    if (awaited == m_Awaited.end())
+        return;
+    awaited->second.Samples = std::move(samples);
+    awaited->second.Returned = true;
 }
 
 bool OceanGPUQuery::TryTake(OceanGPUQueryToken token, std::vector<OceanSurfaceSample>& out)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    const auto found = m_Completed.find(token);
-    if (found == m_Completed.end())
+    const auto awaited = m_Awaited.find(token);
+    if (awaited == m_Awaited.end() || !awaited->second.Returned)
         return false;
-    out = std::move(found->second);
-    m_Completed.erase(found);
+    out = std::move(awaited->second.Samples);
+    m_Awaited.erase(awaited);
     return true;
 }
 
-void OceanGPUQuery::Clear()
+void OceanGPUQuery::Cancel(OceanGPUQueryToken token)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    m_Pending.clear();
-    m_Completed.clear();
-    m_Active = {};
-    m_Readback.DropPendings();
+    if (m_Awaited.erase(token) == 0u)
+        return;
+    const auto waiting = std::find_if(m_Pending.begin(), m_Pending.end(),
+                                      [token](const Request& request) { return request.Token == token; });
+    if (waiting != m_Pending.end())
+        m_Pending.erase(waiting);
+}
+
+uint64 OceanGPUQuery::PredictRoundTripFrames() const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    return m_Pending.size() + std::max(m_FewestReturnFrames, uint64{1u}) + 1u;
 }
 
 } // namespace GameEngine::Ocean

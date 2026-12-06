@@ -3,6 +3,7 @@
 // their rebake.
 #include "NavigationTestSurfaces.h"
 
+#include "EngineLogCapture.h"
 #include "Components/Navigation/NavigationSurface.h"
 #include "PathfindingECS/Navigation.h"
 #include "PathfindingECS/NavigationService.h"
@@ -196,12 +197,25 @@ TEST_F(NavigationSurfaceBakedDataTest, AReopenedSceneLoadsItsTilesWithoutABake)
     const GUID file = SaveBakedData(*baked, bakedSurface, saved);
 
     auto [reopened, surface] = OpenScene(0.0f, 0.0f, file);
-    Settle(*reopened, surface);
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        Settle(*reopened, surface);
+        Logger::Log::Flush();
+    }
 
     const NavigationSurface& state = *surface.Get<NavigationSurface>();
     ASSERT_EQ(state.BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(state);
     EXPECT_EQ(state.TilesBuilt, 0u);
     EXPECT_EQ(state.StaleTiles, 0u);
+    const std::string prefix =
+        "[PathfindingECS] Navigation surface on entity " + surface.GetHandle().ToString() + ": ";
+    const size_t startLine = TestLog::FindLogLineIndex(lines, prefix + "Baking: 0 of 9 tiles, from saved data");
+    const size_t finishLine = TestLog::FindLogLineIndex(lines, prefix + "Baked: 9 tiles,");
+    EXPECT_LT(startLine, lines.size()) << "expected start log to say the tiles load from saved data";
+    EXPECT_LT(finishLine, lines.size()) << "expected completion log";
+    if (startLine < lines.size() && finishLine < lines.size())
+        EXPECT_LT(startLine, finishLine);
     EXPECT_EQ(TileCount(*reopened, surface), TileCount(*baked, bakedSurface));
     std::vector<uint8> resaved;
     ASSERT_TRUE(Navigation::WriteBakedSurface(*reopened, surface.GetHandle(), resaved));

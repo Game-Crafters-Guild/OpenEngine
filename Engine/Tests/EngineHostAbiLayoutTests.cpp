@@ -45,15 +45,19 @@ TEST(EngineHostAbiLayout, PublicTypesLayOutTheSameWithAndWithoutNDebug)
         GameEngine::Testing::MeasureEnginePublicTypeLayoutWithoutNDebug();
 
     // Instrument check before any comparison: the two probes are only evidence
-    // if they really were compiled under different NDEBUG states. If a build
-    // change ever made them agree, every comparison below would compare a
-    // value with itself.
+    // if they really were compiled under different NDEBUG states (and different
+    // _DEBUG states on non-MSVC toolchains). If a build change ever made them
+    // agree, every comparison below would compare a value with itself.
     ASSERT_TRUE(withNDebug.NDebugDefined);
     ASSERT_FALSE(withoutNDebug.NDebugDefined);
+#if !defined(_MSC_VER)
+    ASSERT_FALSE(withNDebug.DebugMacroDefined);
+    ASSERT_TRUE(withoutNDebug.DebugMacroDefined);
+#endif
 
     // A failure here names the type whose public header grew or lost a member
-    // under NDEBUG. Gate that member on GE_DEBUG_INSTRUMENTATION instead: the
-    // engine's build sets it, the SDK republishes the staged engine's value, so
+    // under NDEBUG or _DEBUG. Gate that member on GE_DEBUG_INSTRUMENTATION instead:
+    // the engine's build sets it, the SDK republishes the staged engine's value, so
     // both sides of the DLL boundary agree whatever the host's configuration is.
     EXPECT_EQ(withNDebug.RenderServices, withoutNDebug.RenderServices);
     EXPECT_EQ(withNDebug.MeshGPURegistry, withoutNDebug.MeshGPURegistry);
@@ -63,6 +67,8 @@ TEST(EngineHostAbiLayout, PublicTypesLayOutTheSameWithAndWithoutNDebug)
     EXPECT_EQ(withNDebug.WorkStealingThreadPool, withoutNDebug.WorkStealingThreadPool);
     EXPECT_EQ(withNDebug.TaskDependencyGraph, withoutNDebug.TaskDependencyGraph);
     EXPECT_EQ(withNDebug.ApplicationConfig, withoutNDebug.ApplicationConfig);
+    EXPECT_EQ(withNDebug.UIManager, withoutNDebug.UIManager);
+    EXPECT_EQ(withNDebug.UiDispatcher, withoutNDebug.UiDispatcher);
 }
 
 TEST(EngineHostAbiLayout, InitializeRefusesAHostBuiltAgainstTheOtherInstrumentationState)
@@ -95,7 +101,7 @@ struct AllowedConsumerSideGuard
     std::string_view Reason;
 };
 
-constexpr std::array<AllowedConsumerSideGuard, 5> kAllowedConsumerSideGuards{{
+constexpr std::array<AllowedConsumerSideGuard, 4> kAllowedConsumerSideGuards{{
     {"Engine/Include/Engine/Rendering/VkValidationRequest.h",
      "inline default inside a function body; the calling app's config, not layout"},
     {"Engine/Modules/ECS/Include/ECS/Archetype/ArchetypeTable.h",
@@ -104,8 +110,6 @@ constexpr std::array<AllowedConsumerSideGuard, 5> kAllowedConsumerSideGuards{{
      "assert bodies; assert() follows NDEBUG whatever surrounds it"},
     {"Engine/Modules/Particles/Include/Particles/ParticleChannels.h",
      "inline debug check inside a function body; code, not layout"},
-    {"Engine/Modules/Rendering/Include/Rendering/Core/TextureFormatSupportGate.h",
-     "inline return value; behaviour, not layout"},
 }};
 
 struct ConsumerSideGuardHit

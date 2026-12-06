@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -174,6 +175,13 @@ class ShaderComposer
 
     // True when ResolveTextureSlotsOfFile(surfacePath) touches no file.
     static bool HoldsTextureSlotsOfFile(const std::filesystem::path& surfacePath);
+
+    // The texture slots of the surface that a document's `surfaceShader` reference resolves to
+    // (ResolveSurfaceShaderPath). Nullopt when that surface cannot be read or is rejected: the
+    // compose reports those by name.
+    static std::optional<TextureSlotResolution> ResolveTextureSlotsOfSurface(const std::string& surfaceShader,
+                                                                             const std::filesystem::path& materialDir,
+                                                                             const MaterialBuildContext& context);
 
     // Copies the bytes the shader source cache holds for `path` into `out`, reading the file on the
     // first request. A held file touches no disk. Thread-safe. False when the file cannot be read.

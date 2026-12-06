@@ -20,7 +20,7 @@ struct PickerQueryFilter
         PickerQueryFilter filter;
         std::string_view rest = query;
         constexpr std::string_view categoryPrefix = "category:";
-        if (rest.rfind(categoryPrefix, 0) == 0)
+        if (rest.starts_with(categoryPrefix))
         {
             const size_t separator = rest.find('\n', categoryPrefix.size());
             if (separator != std::string_view::npos)
@@ -40,8 +40,7 @@ struct PickerQueryFilter
             return false;
         if (LowerQuery.empty())
             return true;
-        return ToLowerAscii(label).find(LowerQuery) != std::string::npos ||
-               ToLowerAscii(category).find(LowerQuery) != std::string::npos;
+        return ContainsIgnoreCase(label, LowerQuery) || ContainsIgnoreCase(category, LowerQuery);
     }
 };
 

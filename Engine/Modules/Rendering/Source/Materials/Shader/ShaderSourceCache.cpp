@@ -2,9 +2,8 @@
 
 #include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "ShaderIncludeClosure.h"
-#include "Types/StringUtils.h"
 
-#include <ranges>
+#include <type_traits>
 #include <utility>
 
 namespace GameEngine { namespace Rendering {
@@ -28,6 +27,18 @@ ShaderSourceCache::ResolutionPtr TryResolveIn(const std::filesystem::path& dir, 
     return resolution;
 }
 
+// Appends the bytes that root.string() returns. It is a template, so only the branch for the
+// path width of this platform compiles. Where the native text is narrow (macOS, Linux), it
+// appends native(), which holds the same bytes, with no copy.
+template <typename Path>
+void AppendRootText(std::string& signature, const Path& root)
+{
+    if constexpr (std::is_same_v<typename Path::value_type, char>)
+        signature += root.native();
+    else
+        signature += root.string();
+}
+
 } // namespace
 
 ShaderSourceCache& ShaderSourceCache::Get()
@@ -47,7 +58,19 @@ std::string ShaderSourceCache::NormalizedKey(const std::filesystem::path& path)
 
 std::string ShaderSourceCache::MakeRootsSignature(const std::vector<std::filesystem::path>& roots)
 {
-    return Join(roots | std::views::transform([](const std::filesystem::path& root) { return root.string(); }), "\n");
+    // Each root's string() with a newline between each pair, in one block.
+    size_t length = roots.empty() ? 0 : roots.size() - 1;
+    for (const std::filesystem::path& root : roots)
+        length += root.native().size();
+    std::string signature;
+    signature.reserve(length);
+    for (size_t index = 0; index < roots.size(); ++index)
+    {
+        if (index > 0)
+            signature += '\n';
+        AppendRootText(signature, roots[index]);
+    }
+    return signature;
 }
 
 ShaderSourceCache::EntryPtr ShaderSourceCache::Read(const std::filesystem::path& path,

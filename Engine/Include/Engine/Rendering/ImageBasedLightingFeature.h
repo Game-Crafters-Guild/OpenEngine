@@ -2,23 +2,67 @@
 
 #include "Engine/Rendering/AmbientFloorData.h" // AmbientFloorData (authored ambient floor, uploaded via EnvData)
 #include "Engine/Rendering/IRenderFeature.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Camera/CameraTypes.h"         // ViewId
 #include "Rendering/Core/DeviceFrameCounter.h" // unwraps the device frame index for the EnvData ring
+#include "Rendering/Sky/SkyViewLutAltitude.h"
 #include "Rendering/Utils/IBLSet.h" // IBLSet + Device.h (TextureHandle, SamplerHandle, BufferHandle)
+#include "Types/FlatMap.h"
+#include "Types/ScopedSubscription.h"
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace GameEngine
 {
 namespace Rendering
 {
 class IDevice;
+enum class MaterialKeyword : uint64_t;
 } // namespace Rendering
 
 namespace Engine::Renderer
 {
 
 class IEnvironmentSource;
+class ViewRegistry;
+struct EnvironmentSkyLightScale;
+struct EnvironmentSourceIdentity;
+
+/// Which sky light the views of a spherical planet draw with: each view's own share by its height
+/// (Rendering::SkyLightViewPlanetShare), or one light for every view. A debug control for captures; never saved.
+enum class SkyLightVariantOverride : uint8_t
+{
+    Automatic,
+    Planet,
+    Plain,
+};
+
+/// One view's sky light on a spherical planet, as the feature holds it between frames.
+struct SkyLightViewState
+{
+    /// The height over the planet's radius of the ground under the view's camera, in meters
+    /// (SkyEnvironmentSystem writes it each frame); nullopt until it is written.
+    std::optional<float> GroundAltitudeMeters;
+    /// The view camera's height over that ground at the last decision, in meters.
+    float HeightOverGroundMeters = 0.0f;
+    /// The height rule's share of the planet light at the last decision, 0 to 1 (SkyLightViewPlanetShare); nullopt
+    /// before the view's first decision.
+    std::optional<float> RuleShare;
+    /// The share the view drew at the last decision: the rule's, reached at a limited rate (StepSkyLightViewShare).
+    float DrawnShare = 0.0f;
+    /// The camera's eye and the animation clock's time at the last decision, for the rate and the cut test.
+    Mathematics::WorldPosition Eye{};
+    double TimeSeconds = 0.0;
+    /// The view's world and the planet's center and radius (meters) at the last decision: another is a cut.
+    uint64_t WorldId = 0;
+    Mathematics::Vector3 PlanetCenter{};
+    float PlanetRadius = 0.0f;
+    /// The frame of the last decision.
+    uint64_t Frame = 0;
+};
 
 // Owns the GPU resources for image-based lighting: a diffuse irradiance cube, a
 // prefiltered specular cube, a shared split-sum BRDF LUT, their samplers, and the
@@ -81,7 +125,7 @@ class ImageBasedLightingFeature final : public IRenderFeature
     // static_asserted against this). The zero-filled pre-init fallback buffer in
     // RenderServices must be exactly this size — a shorter buffer leaves shader
     // reads of the tail fields (the ambient-floor block) out of bounds.
-    static constexpr uint32_t kEnvDataBytes = 224;
+    static constexpr uint32_t kEnvDataBytes = 4544;
 
     // Full mip chain for the env capture cube. The
     // capture pass renders mip 0; a box-downsample compute fills mips 1..N-1 BEFORE
@@ -135,6 +179,9 @@ class ImageBasedLightingFeature final : public IRenderFeature
     void SetEnvironmentSource(std::unique_ptr<IEnvironmentSource> src) { m_Source = std::move(src); }
     void ClearEnvironmentSource() { m_Source.reset(); }
     IEnvironmentSource* GetEnvironmentSource() const { return m_Source.get(); }
+    /// The identity of the environment source that the IBL uses. Kind None when no source is set
+    /// or the source has no content: the IBL then adds no light.
+    EnvironmentSourceIdentity GetEnvironmentSourceIdentity() const;
 
     GameEngine::Rendering::IBLSet& GetSet() { return m_Set; }
 
@@ -190,6 +237,48 @@ class ImageBasedLightingFeature final : public IRenderFeature
     }
     // Bakes since the feature was created (any source): a capture is settled once it stops rising.
     uint64_t GetBakeCount() const { return m_BakeCount; }
+    // The eye whose sky the cubes hold: its height in meters over the planet's surface and its unit up,
+    // +Y on a flat planet. The cubes are on world axes; their readers take this up for the zenith. The
+    // sky source sets both where it declares a bake, so the frame that bakes the cubes writes their eye.
+    float GetSkyBakeEyeAltitude() const { return m_SkyBakeEyeAltitude; }
+    const GameEngine::Mathematics::Vector3& GetSkyBakeEyeUp() const { return m_SkyBakeEyeUp; }
+    void SetSkyBakeEye(const GameEngine::Mathematics::Vector3& up, float altitudeMeters)
+    {
+        m_SkyBakeEyeUp = up;
+        m_SkyBakeEyeAltitude = altitudeMeters;
+    }
+    /// The sky light keyword of an IBL color pass in view `viewId`: SkyLightFlatHeight on a flat planet; on a sphere,
+    /// SkyLightSphere while the view's share of the planet light (DecideSkyLightViewShare) draws the planet variant,
+    /// else None (the plain light). None without a planet. Main thread.
+    GameEngine::Rendering::MaterialKeyword DecideSkyLightPassKeyword(
+        GameEngine::Rendering::MaterialKeyword passKeywords, ViewRegistry& views, GameEngine::Rendering::ViewId viewId,
+        uint64_t frame, double timeSeconds);
+    /// The planet light's share in view `viewId`, 0 to 1: SkyLightViewPlanetShare reached by StepSkyLightViewShare (at
+    /// once after a cut), or the forced light's; once per `frame` (0: each call), `timeSeconds` on the animation clock.
+    /// 0 without a sphere's sky light or a written ground. Main thread.
+    float DecideSkyLightViewShare(ViewRegistry& views, GameEngine::Rendering::ViewId viewId, uint64_t frame,
+                                  double timeSeconds);
+    /// The kind of planet whose sky light the environment block holds. On a sphere a view draws the planet light
+    /// or the plain light, and both variants are warmed.
+    GameEngine::Rendering::SkyLightWorld GetSkyLightWorld() const;
+    /// The height over the planet's radius of the ground under the camera of `viewId`, in meters. The sky system
+    /// writes it each frame for each view of a spherical planet's world, on its own thread, before the declare.
+    void SetSkyLightViewGround(GameEngine::Rendering::ViewId viewId, float groundAltitudeMeters);
+    /// Every view of world `worldId` draws by its own rule (Automatic, the default) or with one variant. A scene load
+    /// makes a new world, so the forced variant does not outlive its scene. Not saved.
+    void SetSkyLightVariantOverride(SkyLightVariantOverride variantOverride, uint64_t worldId)
+    {
+        m_SkyLightOverride = variantOverride;
+        m_SkyLightOverrideWorld = worldId;
+    }
+    /// The variant forced on the views of world `worldId`; Automatic when none is.
+    SkyLightVariantOverride GetSkyLightVariantOverride(uint64_t worldId) const
+    {
+        return worldId == m_SkyLightOverrideWorld ? m_SkyLightOverride : SkyLightVariantOverride::Automatic;
+    }
+    /// The sky light state of `viewId` on a spherical planet, or null when the view has none (no planet, a flat
+    /// planet, or no ground and no decision yet). The drawn variant is the override's when it is not Automatic.
+    const SkyLightViewState* FindSkyLightView(GameEngine::Rendering::ViewId viewId) const;
 
     // The split-sum BRDF LUT is environment-independent, so it bakes exactly once.
     bool IsBrdfLutBaked() const { return m_BrdfLutBaked; }
@@ -198,6 +287,17 @@ class ImageBasedLightingFeature final : public IRenderFeature
   private:
     bool CreateCaptureResources(uint32_t resolution);
     void DestroyCaptureResources();
+
+    // The state of `viewId`, inserted on first use. The reference is valid until the next insert or erase.
+    SkyLightViewState& FindOrAddSkyLightView(GameEngine::Rendering::ViewId viewId);
+    // The share of the planet light for `viewId` this frame on the sphere of `scale`: the drawn share, or the
+    // forced one.
+    float DecideViewShare(const EnvironmentSkyLightScale& scale, ViewRegistry& views,
+                          GameEngine::Rendering::ViewId viewId, uint64_t frame, double timeSeconds);
+    // The share `viewId` draws this frame: the height rule's, reached at a limited rate, made once per frame and kept
+    // in the view's state; 0 for a view whose ground is not written.
+    float DecideDrawnShare(const EnvironmentSkyLightScale& scale, ViewRegistry& views,
+                           GameEngine::Rendering::ViewId viewId, uint64_t frame, double timeSeconds);
 
     bool m_Initialized = false;
     GameEngine::Rendering::IDevice* m_Device = nullptr;
@@ -232,7 +332,16 @@ class ImageBasedLightingFeature final : public IRenderFeature
     uint64_t m_LastBakedDigest = 0; // 0 == never baked (sentinel; sources avoid 0)
     uint32_t m_FramesSinceBake = 0xFFFFFFFFu; // saturated so the first bake is never throttled
     uint64_t m_BakeCount = 0;
+    float m_SkyBakeEyeAltitude = 0.0f;
+    GameEngine::Mathematics::Vector3 m_SkyBakeEyeUp{0.0f, 1.0f, 0.0f};
     bool m_BrdfLutBaked = false;
+
+    // Each view's sky light state on a spherical planet, erased when the registry releases the view and
+    // cleared when the environment block holds no spherical planet.
+    FlatMap<GameEngine::Rendering::ViewId, SkyLightViewState> m_SkyLightViews;
+    ScopedSubscription m_SkyLightViewReleased;
+    SkyLightVariantOverride m_SkyLightOverride = SkyLightVariantOverride::Automatic;
+    uint64_t m_SkyLightOverrideWorld = 0;
 
     std::unique_ptr<IEnvironmentSource> m_Source;
 };

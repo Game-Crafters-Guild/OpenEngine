@@ -6,8 +6,10 @@
 
 #include "Animation/HumanBone.h"
 #include "Animation/Humanoid/HumanoidRig.h"
+#include "Animation/Skeleton/SkeletonData.h"
 
 #include "AssetCore/GUID.h"
+#include "Types/PathUtils.h"
 
 #include <filesystem>
 #include <string>
@@ -186,6 +188,202 @@ TEST(HumanoidRigTest, CachedSourceIndexResetsOnLoad)
     ASSERT_TRUE(loaded.LoadFromData(bytes));
 
     EXPECT_EQ(loaded.BoneMap()[0].CachedSourceIndex, ~0u);
+}
+
+// A name that two bones share resolves to its first bone, and the lookup holds each name once.
+TEST(SkeletonBoneNameLookup, ANameThatTwoBonesShareKeepsItsFirstBone)
+{
+    SkeletonData skel;
+    skel.BoneNames = {"Hips", "Spine", "Hips"};
+    skel.Parent = {-1, 0, 1};
+    skel.BoneCount = 3;
+    skel.BuildBoneNameLookup();
+    EXPECT_EQ(skel.ResolveBoneIndex(HashStringId("Hips"), UINT32_MAX), 0u);
+    EXPECT_EQ(skel.BoneNameLookup.size(), 2u);
+}
+
+// Two rows name one repeated bone name, a digit on each hand. The rig file
+// stores the second row's occurrence, and after a load each row reaches its own bone.
+TEST(HumanoidRigTest, RepeatedBoneNameRowsKeepTheirBoneAcrossSaveAndLoad)
+{
+    SkeletonData skel;
+    skel.BoneNames = {"Hand_L", "Thumb_01", "Hand_R", "Thumb_01"};
+    skel.Parent = {-1, 0, -1, 2};
+    skel.BoneCount = 4;
+    skel.BuildBoneNameLookup();
+
+    HumanoidRig original(GUID(), std::filesystem::path("test://repeated.humanoidrig.json"));
+    original.BoneMapMutable() = {
+        {HumanBone::LeftThumbProximal, "Thumb_01", 1, Mathematics::Quaternion::Identity(), 0},
+        {HumanBone::RightThumbProximal, "Thumb_01", 3, Mathematics::Quaternion::Identity(), 1}};
+    std::vector<uint8> bytes;
+    ASSERT_TRUE(original.SaveToData(bytes));
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_NE(text.find("\"sourceBoneOccurrence\""), std::string::npos);
+    EXPECT_EQ(text.find("\"sourceBoneOccurrence\""), text.rfind("\"sourceBoneOccurrence\"")) << "a row at occurrence 0 stores none";
+
+    HumanoidRig loaded(GUID(), std::filesystem::path("test://repeated.humanoidrig.json"));
+    ASSERT_TRUE(loaded.LoadFromData(bytes));
+    ASSERT_EQ(loaded.BoneMap().size(), 2u);
+    EXPECT_EQ(loaded.ResolveSourceBone(loaded.BoneMap()[0], skel), 1u);
+    EXPECT_EQ(loaded.ResolveSourceBone(loaded.BoneMap()[1], skel), 3u);
+}
+
+// A row whose occurrence is past the count of bones of its name maps no bone, and one
+// resolve logs it once, naming the rig file, the row and the count.
+TEST(HumanoidRigTest, AnOccurrencePastTheBonesOfItsNameMapsNoBoneAndIsLogged)
+{
+    SkeletonData skel;
+    skel.BoneNames = {"Hand_L", "Thumb_01", "Hand_R", "Thumb_01"};
+    skel.Parent = {-1, 0, -1, 2};
+    skel.BoneCount = 4;
+    skel.BuildBoneNameLookup();
+    const HumanoidRig rig(GUID(), std::filesystem::path("Animations/Thumbs.humanoidrig.json"));
+    std::vector<std::string> lines;
+    uint32 bone = 0;
+    {
+        TestLog::ScopedLogCapture capture(&lines);
+        bone = rig.ResolveSourceBone(
+            {HumanBone::RightThumbProximal, "Thumb_01", ~0u, Mathematics::Quaternion::Identity(), 2}, skel);
+    }
+    EXPECT_EQ(bone, ~0u);
+    ASSERT_EQ(lines.size(), 1u);
+    EXPECT_NE(lines[0].find("RightThumbProximal"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("has 2 bones"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("Animations/Thumbs.humanoidrig.json"), std::string::npos) << lines[0];
+}
+
+// A rig file whose name has characters that no Windows code page holds is named in UTF-8 in its
+// warning and in its refusal, and neither throws.
+TEST(HumanoidRigTest, ARigPathOutsideAsciiIsLoggedInUtf8)
+{
+    SkeletonData skel;
+    skel.BoneNames = {"Hand_L", "Thumb_01"};
+    skel.Parent = {-1, 0};
+    skel.BoneCount = 2;
+    skel.BuildBoneNameLookup();
+    // Runic letters U+16A0 and U+16A2 in UTF-8.
+    const std::string utf8Name = "Animations/\xE1\x9A\xA0\xE1\x9A\xA2" "-Thumbs.humanoidrig.json";
+    HumanoidRig rig(GUID(), PathFromUtf8(utf8Name));
+    const std::string truncatedText = R"({"name": [)";
+    std::vector<std::string> lines;
+    uint32 bone = 0;
+    bool loaded = true;
+    {
+        TestLog::ScopedLogCapture capture(&lines);
+        bone = rig.ResolveSourceBone(
+            {HumanBone::LeftThumbProximal, "Thumb_01", ~0u, Mathematics::Quaternion::Identity(), 1}, skel);
+        loaded = rig.LoadFromData(Vector<uint8>(truncatedText.begin(), truncatedText.end()));
+    }
+    EXPECT_EQ(bone, ~0u);
+    EXPECT_FALSE(loaded);
+    EXPECT_NE(TestLog::FirstLineContaining(lines, "in '" + utf8Name + "', the LeftThumbProximal row"), "");
+    EXPECT_NE(TestLog::FirstLineContaining(lines, "'" + utf8Name + "' is not loaded: it is not JSON"), "");
+}
+
+// The bake's hand record is stored only when set, the thumb's roll only with it, and both load back.
+TEST(HumanoidRigTest, HandTurnRecordKeepsAcrossSaveAndLoad)
+{
+    HumanoidRig original(GUID(), std::filesystem::path("test://hands.humanoidrig.json"));
+    const Mathematics::Quaternion roll(glm::angleAxis(0.5f, glm::vec3(1.0f, 0.0f, 0.0f)));
+    original.BoneMapMutable() = {
+        {HumanBone::LeftHand, "Hand_L", ~0u, Mathematics::Quaternion::Identity(), 0, HandTurn::FingersAndThumb, roll},
+        {HumanBone::RightHand, "Hand_R", ~0u, Mathematics::Quaternion::Identity(), 0, HandTurn::Fingers},
+        {HumanBone::Hips, "Hips", ~0u, Mathematics::Quaternion::Identity()}};
+    std::vector<uint8> bytes;
+    ASSERT_TRUE(original.SaveToData(bytes));
+    const std::string text(bytes.begin(), bytes.end());
+    EXPECT_EQ(text.find("\"asWritten\""), std::string::npos) << "a row used as written stores no record";
+    EXPECT_EQ(text.find("\"handThumbRoll\""), text.rfind("\"handThumbRoll\"")) << "only a row rolled by its thumb stores the roll";
+
+    HumanoidRig loaded(GUID(), std::filesystem::path("test://hands.humanoidrig.json"));
+    ASSERT_TRUE(loaded.LoadFromData(bytes));
+    ASSERT_EQ(loaded.BoneMap().size(), 3u);
+    EXPECT_EQ(loaded.BoneMap()[0].HandTurnSource, HandTurn::FingersAndThumb);
+    EXPECT_NEAR(std::abs(glm::dot(loaded.BoneMap()[0].HandThumbRoll.GetGLM(), roll.GetGLM())), 1.0f, 1e-5f);
+    EXPECT_EQ(loaded.BoneMap()[1].HandTurnSource, HandTurn::Fingers);
+    EXPECT_EQ(loaded.BoneMap()[2].HandTurnSource, HandTurn::AsWritten);
+
+    original.BoneMapMutable()[1].HandTurnSource = HandTurn::Forearm;
+    ASSERT_TRUE(original.SaveToData(bytes));
+    ASSERT_TRUE(loaded.LoadFromData(bytes));
+    EXPECT_EQ(loaded.BoneMap()[1].HandTurnSource, HandTurn::Forearm);
+}
+
+namespace
+{
+
+// Loads a one-row rig whose sourceBoneOccurrence holds `value`; the log lines go to `lines`.
+bool LoadsWithOccurrence(const std::string& value, std::vector<std::string>& lines)
+{
+    const std::string text = R"({"boneMap": [{"canonical": "LeftThumbProximal", "sourceBoneName": "Thumb_01", "sourceBoneOccurrence": )" + value + "}]}";
+    TestLog::ScopedLogCapture capture(&lines);
+    HumanoidRig rig(GUID(), std::filesystem::path("Animations/Occurrence.humanoidrig.json"));
+    return rig.LoadFromData(Vector<uint8>(text.begin(), text.end()));
+}
+
+// The refusal names the file and the row's field.
+void ExpectOccurrenceRefused(const std::string& value)
+{
+    std::vector<std::string> lines;
+    EXPECT_FALSE(LoadsWithOccurrence(value, lines)) << value;
+    ASSERT_FALSE(lines.empty()) << value;
+    EXPECT_NE(lines.back().find("Occurrence.humanoidrig.json"), std::string::npos) << lines.back();
+    EXPECT_NE(lines.back().find("boneMap[0].sourceBoneOccurrence"), std::string::npos) << lines.back();
+}
+
+} // namespace
+
+TEST(HumanoidRigTest, ANegativeOccurrenceIsRefused) { ExpectOccurrenceRefused("-1"); }
+TEST(HumanoidRigTest, AFractionalOccurrenceIsRefused) { ExpectOccurrenceRefused("1.5"); }
+TEST(HumanoidRigTest, ABooleanOccurrenceIsRefused) { ExpectOccurrenceRefused("true"); }
+TEST(HumanoidRigTest, AnOccurrencePastTheUnsigned32BitRangeIsRefused) { ExpectOccurrenceRefused("4294967296"); }
+
+namespace
+{
+
+// True when a one-row rig of `canonical` with the extra `fields` is refused by a line
+// that names the file and the row's `field` and does not hold `unwanted`.
+bool HandRowRefused(const std::string& canonical, const std::string& fields, const std::string& field,
+                    const std::string& unwanted = {})
+{
+    const std::string text = R"({"boneMap": [{"canonical": ")" + canonical + R"(", "sourceBoneName": "B", )" + fields + "}]}";
+    std::vector<std::string> lines;
+    bool loaded = true;
+    {
+        TestLog::ScopedLogCapture capture(&lines);
+        HumanoidRig rig(GUID(), std::filesystem::path("Animations/HandRow.humanoidrig.json"));
+        loaded = rig.LoadFromData(Vector<uint8>(text.begin(), text.end()));
+    }
+    return !loaded && !lines.empty() && lines.back().find("HandRow.humanoidrig.json") != std::string::npos &&
+           lines.back().find("boneMap[0]." + field) != std::string::npos &&
+           (unwanted.empty() || lines.back().find(unwanted) == std::string::npos);
+}
+
+const std::string kThumbRoll = R"("handThumbRoll": [1, 0, 0, 0])";
+
+} // namespace
+
+TEST(HumanoidRigTest, AHandRecordOnARowThatIsNotAHandIsRefused)
+{
+    EXPECT_TRUE(HandRowRefused("Head", R"("handTurn": "forearm")", "handTurn"));
+}
+
+TEST(HumanoidRigTest, AThumbRecordWithoutItsRollIsRefused)
+{
+    EXPECT_TRUE(HandRowRefused("LeftHand", R"("handTurn": "fingersAndThumb")", "handThumbRoll"));
+}
+
+TEST(HumanoidRigTest, AThumbRollWithoutItsRecordIsRefused)
+{
+    EXPECT_TRUE(HandRowRefused("LeftHand", R"("handTurn": "fingers", )" + kThumbRoll, "handThumbRoll"));
+    // A row without handTurn: the line names no handTurn value, because the reader refuses "asWritten".
+    EXPECT_TRUE(HandRowRefused("LeftHand", kThumbRoll, "handThumbRoll", "asWritten"));
+}
+
+TEST(HumanoidRigTest, AnAsWrittenRecordIsRefused)
+{
+    EXPECT_TRUE(HandRowRefused("LeftHand", R"("handTurn": "asWritten")", "handTurn"));
 }
 
 TEST(HumanoidRigTest, MissingFieldsHaveSensibleDefaults)

@@ -1,5 +1,6 @@
 #include "Engine/Rendering/DeformationMotionParams.h"
 
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ViewTemporalHistory.h"
 
 #include <cstring>
@@ -11,18 +12,24 @@ bool BuildDeformationMotionParams(const DeformationMotionEndpoint& endpoint,
                                   const DeformationMotionRaster& raster,
                                   DeformationMotionParamsGPU& out)
 {
-    if (endpoint.Previous == nullptr || !endpoint.PreviousValid)
+    if (endpoint.Previous == nullptr || endpoint.Current == nullptr || !endpoint.PreviousValid)
         return false;
     // A re-anchored origin (the history's first frame, the precision ceiling)
     // leaves the two endpoints measured from different zeros. Their difference
     // is then not this frame's delta, so the pair is treated as absent history
     // for exactly the one frame the re-anchor costs.
-    if (endpoint.Previous->DeformationOrigin != endpoint.CurrentOrigin)
+    if (endpoint.Previous->DeformationOrigin != endpoint.Current->DeformationOrigin)
         return false;
     if (raster.Viewport.Width <= 0.0f || raster.Viewport.Height <= 0.0f)
         return false;
 
-    std::memcpy(out.PrevViewProj, endpoint.Previous->Camera.viewProj.Data(), sizeof(out.PrevViewProj));
+    // The current endpoint is rasterized in the relative frame, and the
+    // full-world view-projection holds the fp32 rounding of a far eye: both
+    // endpoints share the relative frame, or a static surface far out moves.
+    const Rendering::CameraData& previousCamera = endpoint.Previous->Camera;
+    const Mathematics::Matrix4x4 previousViewProj = PostmultiplyTranslationBySectorDelta(
+        previousCamera.viewProjRel, CameraRenderOriginSector(previousCamera), raster.RenderOriginSector);
+    std::memcpy(out.PrevViewProj, previousViewProj.Data(), sizeof(out.PrevViewProj));
     out.PrevTimeParams[0] = endpoint.Previous->DeformationTimeSeconds;
     out.PrevTimeParams[1] = endpoint.Previous->DeformationScrollSeconds;
     out.PrevTimeParams[2] = 0.0f;

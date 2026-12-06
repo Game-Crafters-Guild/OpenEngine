@@ -4,17 +4,25 @@
 
 #include "ECS/Component/ComponentTypeName.h"
 
+#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/Components.h"
+#include "Types/Fnv1a.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <string>
+#include <string_view>
 
+using GameEngine::ECS::ComponentDisabledTypeId;
+using GameEngine::ECS::ComponentRegistry;
 using GameEngine::ECS::ComponentTypeName;
 using GameEngine::ECS::ComponentTypeNameCStr;
 using GameEngine::ECS::ComponentTypeHash;
-using GameEngine::ECS::Hash64;
+using GameEngine::Hashing::Fnv1a64;
 using GameEngine::ECS::NormalizeComponentTypeName;
 using GameEngine::ECS::RawComponentTypeName;
 
@@ -76,7 +84,7 @@ static_assert(ComponentTypeName<ProtoFooComponent>() != ComponentTypeName<ge_tes
               "ProtoFooComponent and ProtoBarComponent collide post-normalization");
 
 // ComponentTypeHash is consteval and stable.
-static_assert(ComponentTypeHash<int>() != 0,                "Hash64(\"int\") must be non-zero");
+static_assert(ComponentTypeHash<int>() != 0,                "Fnv1a64(\"int\") must be non-zero");
 static_assert(ComponentTypeHash<int>() != ComponentTypeHash<float>(),
               "Hashes of int and float must differ");
 static_assert(ComponentTypeHash<ProtoFooComponent>() != ComponentTypeHash<ge_test_ns::ProtoBarComponent>(),
@@ -143,7 +151,7 @@ static_assert(ComponentTypeName<GameEngine::ECS::Disabled>() == "GameEngine::ECS
 static_assert(ComponentTypeName<GameEngine::ECS::ComponentDisabled<GameEngine::ECS::Disabled>>() ==
     "GameEngine::ECS::ComponentDisabled<GameEngine::ECS::Disabled>");
 static_assert(ComponentTypeHash<GameEngine::ECS::ComponentDisabled<GameEngine::ECS::Disabled>>() ==
-    Hash64("GameEngine::ECS::ComponentDisabled<GameEngine::ECS::Disabled>"));
+    Fnv1a64("GameEngine::ECS::ComponentDisabled<GameEngine::ECS::Disabled>"));
 
 // Template components must have the same name and id on every compiler.
 static_assert(ComponentTypeName<GameEngine::ECS::ComponentDisabled<ProtoFooComponent>>() ==
@@ -156,7 +164,7 @@ static_assert(ComponentTypeName<ProtoPair<ProtoPair<ProtoFooComponent, int>, Pro
                   "ProtoPair<ProtoPair<ProtoFooComponent, int>, ProtoColor>",
               "nested template component name is not the normalized spelling");
 static_assert(ComponentTypeHash<GameEngine::ECS::ComponentDisabled<ProtoFooComponent>>() ==
-                  Hash64("GameEngine::ECS::ComponentDisabled<ProtoFooComponent>"),
+                  Fnv1a64("GameEngine::ECS::ComponentDisabled<ProtoFooComponent>"),
               "a template component's id is not the hash of its normalized name");
 
 // ---- Runtime tests (for visibility in test logs) ----
@@ -213,4 +221,73 @@ TEST(ComponentTypeNameTest, NamesUseNamespaceQualification)
     EXPECT_NE(barName.find("ge_test_ns"), std::string_view::npos)
         << "Expected 'ge_test_ns' in '" << barName << "'";
     EXPECT_NE(barName.find("ProtoBarComponent"), std::string_view::npos);
+}
+
+// ---- Stored values ----
+//
+// A type id is saved data (the registry key, the scripting ABI, the binary world
+// format). These values are FNV-1a 64 of each name, computed outside the engine.
+
+namespace
+{
+
+constexpr std::size_t kLongPinNameSize = 300;
+
+// A name of kLongPinNameSize bytes: a prefix and 16 blocks of 17 bytes.
+std::string LongPinName()
+{
+    constexpr int kBlockCount = 16;
+    std::string name = "GameEngine::ECS::PinLongName";
+    for (int block = 0; block < kBlockCount; ++block)
+        name += "_0123456789abcdef";
+    return name;
+}
+
+} // namespace
+
+TEST(ComponentTypeNameTest, CompileTimeIdsKeepTheirValues)
+{
+    constexpr std::uint64_t kInt = ComponentTypeHash<int>();
+    constexpr std::uint64_t kFoo = ComponentTypeHash<ProtoFooComponent>();
+    constexpr std::uint64_t kBar = ComponentTypeHash<ge_test_ns::ProtoBarComponent>();
+    constexpr std::uint64_t kDisabled = ComponentTypeHash<GameEngine::ECS::Disabled>();
+    constexpr std::uint64_t kInHierarchy = ComponentTypeHash<GameEngine::ECS::DisabledInHierarchy>();
+    constexpr std::uint64_t kDisabledTag =
+        ComponentTypeHash<GameEngine::ECS::ComponentDisabled<GameEngine::ECS::Disabled>>();
+
+    EXPECT_EQ(kInt, 3143511548502526014ull);
+    EXPECT_EQ(kFoo, 908859693929852110ull);
+    EXPECT_EQ(kBar, 16458388973457576070ull);
+    EXPECT_EQ(kDisabled, 3550971915728785470ull);
+    EXPECT_EQ(kInHierarchy, 5679706114344462756ull);
+    EXPECT_EQ(kDisabledTag, 602915241315185106ull);
+}
+
+TEST(ComponentTypeNameTest, DisabledTagIdsByNameKeepTheirValues)
+{
+    // The name is hashed after the tag's prefix, so each input continues a hash.
+    const std::string longName = LongPinName();
+    ASSERT_EQ(longName.size(), kLongPinNameSize);
+
+    EXPECT_EQ(ComponentDisabledTypeId(std::string_view{}), 3321693509947238863ull) << "empty name";
+    EXPECT_EQ(ComponentDisabledTypeId("GameEngine::Components::Transform"), 15057232824150308593ull);
+    EXPECT_EQ(ComponentDisabledTypeId("Caf\xC3\xA9"), 11945685779268636531ull) << "bytes over 127";
+    EXPECT_EQ(ComponentDisabledTypeId("\xFF"), 8468520989269752838ull) << "byte 255";
+    EXPECT_EQ(ComponentDisabledTypeId(std::string_view("a\0b", 3)), 16034040979721354690ull) << "zero byte inside";
+    EXPECT_EQ(ComponentDisabledTypeId(longName), 15085662455736644036ull) << "long name";
+}
+
+TEST(ComponentTypeNameTest, BlobComponentIdsKeepTheirValues)
+{
+    constexpr char kEdgeName[] = "ComponentTypeNameTest::Pin\0Caf\xC3\xA9\xFF";
+    const std::string plainName = "ComponentTypeNameTest::PinBlob";
+    const std::string edgeName(kEdgeName, sizeof(kEdgeName) - 1);
+
+    const std::uint64_t plainId = ComponentRegistry::RegisterBlobComponent(plainName, sizeof(std::uint32_t));
+    const std::uint64_t edgeId = ComponentRegistry::RegisterBlobComponent(edgeName, sizeof(std::uint32_t));
+    ComponentRegistry::UnregisterComponentForTests(plainId);
+    ComponentRegistry::UnregisterComponentForTests(edgeId);
+
+    EXPECT_EQ(plainId, 3697675690352141629ull);
+    EXPECT_EQ(edgeId, 11795141201750800973ull) << "zero byte and bytes over 127";
 }

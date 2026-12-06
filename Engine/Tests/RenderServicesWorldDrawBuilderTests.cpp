@@ -12,6 +12,8 @@
 #include "Engine/Rendering/CpuDrawStreamBuilder.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/Material.h"
+#include "Engine/Rendering/MaterialDeformationClassify.h"
+#include "Engine/Rendering/MaterialDepthClassify.h"
 #include "Engine/Rendering/WorldDrawTypes.h"
 #include "Assets/ModelAsset.h"
 #include "AssetCore/GUID.h"
@@ -944,6 +946,55 @@ TEST(RenderServicesWorldDrawBuilderTests, TransmissiveCasterPredicateFollowsTheC
     device->Shutdown();
 }
 
+// A modifier whose declared envelope resolved to 0 m at the frame's snapshot
+// draws like rigid geometry: shared depth, no census entry, no deformer lane.
+TEST(RenderServicesWorldDrawBuilderTests, AZeroEnvelopeCasterIsNotADeformingCaster)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    Rendering::MeshGPUHandle mesh = RegisterTestMesh(rs);
+
+    Material still = Material::TestFactory::Create(GUID::Generate(), "StillWind", 32u);
+    Material::TestFactory::SetGraphicsPipelineId(still, Rendering::GraphicsPipelineId{1u});
+    Material::TestFactory::SetGpuSceneMaterialIndex(still, 4u);
+    Rendering::ShaderVariantKey key{};
+    key.materialKeywords = Rendering::MaterialKeyword::HasVertexMod;
+    Material::TestFactory::SetVariantKey(still, key);
+    Material::TestFactory::SetHasZeroDeformationEnvelope(still, true);
+    EXPECT_EQ(ClassifyMaterialDepthClass(still), Rendering::MaterialDepthClass::EligibleSingleSided);
+    EXPECT_FALSE(SupportsDeformationMotion(still));
+
+    const uint32 viewId = 11u;
+    WorldSubmissionRecord rec{};
+    rec.viewId = viewId;
+    rec.meshHandle = mesh;
+    rec.material = &still;
+    rec.flags = kSubmissionFlagCastShadows;
+    WorldDrawBuilder wdb(nullptr);
+    wdb.BeginFrame();
+    wdb.Submit(std::span<const WorldSubmissionRecord>(&rec, 1u));
+    wdb.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, kTestMaterialGeneration);
+    EXPECT_EQ(wdb.GetBatchKeys(viewId).size(), 1u);
+    EXPECT_FALSE(wdb.HasAnimatedVertexModifierCasterSubmissions(viewId));
+    EXPECT_FALSE(wdb.HasAnimatedVertexModifierSubmissions(viewId));
+    EXPECT_TRUE(wdb.GetDeformingBatchKeys(viewId).empty());
+
+    // The same material without the snapshot is today's deforming caster.
+    Material::TestFactory::SetHasZeroDeformationEnvelope(still, false);
+    EXPECT_EQ(ClassifyMaterialDepthClass(still), Rendering::MaterialDepthClass::MaterialDependent);
+    wdb.BeginFrame();
+    wdb.Submit(std::span<const WorldSubmissionRecord>(&rec, 1u));
+    wdb.BuildBatchKeys(rs.GetMeshGPURegistry(), /*materialColorClass=*/{}, kTestMaterialGeneration);
+    EXPECT_TRUE(wdb.HasAnimatedVertexModifierCasterSubmissions(viewId));
+    EXPECT_EQ(wdb.GetDeformingBatchKeys(viewId).size(), 1u);
+    rs.Shutdown();
+    device->Shutdown();
+}
+
 // The deforming subset is derived from the same submissions, in the same pass,
 // as the batch keys — so the producer records exactly the keys the view has and
 // a view with no deforming material costs one predicate per key and no work.
@@ -1382,6 +1433,37 @@ TEST(RenderServicesWorldDrawBuilderTests, ClearViewEndsTheKeptBuild)
     wdb.ClearView(kKeptBuildViewId);
     EXPECT_EQ(BuildFrame(wdb, meshes, scene, 7u), 1u) << "the frame after ClearView derives";
     EXPECT_EQ(wdb.GetBatchKeys(kKeptBuildViewId).size(), 1u);
+
+    rs.Shutdown();
+    device->Shutdown();
+}
+
+// A released view drops its submissions and batch keys in the world draw builder of RenderServices.
+TEST(RenderServicesWorldDrawBuilderTests, AReleasedViewDropsItsWorldDraws)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+
+    Material material = Material::TestFactory::Create(GUID::Generate(), "Released", 32u);
+    Material::TestFactory::SetGraphicsPipelineId(material, Rendering::GraphicsPipelineId{1u});
+    Material::TestFactory::SetGpuSceneMaterialIndex(material, 1u);
+    const Rendering::MeshGPUHandle mesh = RegisterTestMesh(rs);
+    const CameraId camera = rs.Views().AllocateCamera("camera");
+    const ViewId view = rs.Views().AllocateView("view", camera);
+    WorldSubmissionRecord record = KeptBuildRecord(material, mesh, 0u);
+    record.viewId = view;
+
+    WorldDrawBuilder& builder = rs.GetWorldDrawBuilder();
+    BuildFrame(builder, rs.GetMeshGPURegistry(), std::span<const WorldSubmissionRecord>(&record, 1u), 7u);
+    ASSERT_EQ(builder.GetSubmissions(view).size(), 1u);
+    ASSERT_EQ(builder.GetBatchKeys(view).size(), 1u);
+
+    ASSERT_TRUE(rs.Views().ReleaseView(view));
+    EXPECT_TRUE(builder.GetSubmissions(view).empty()) << "the release clears the view's submissions";
+    EXPECT_TRUE(builder.GetBatchKeys(view).empty()) << "the release clears the view's batch keys";
 
     rs.Shutdown();
     device->Shutdown();

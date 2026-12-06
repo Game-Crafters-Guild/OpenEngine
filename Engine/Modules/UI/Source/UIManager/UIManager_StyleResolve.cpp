@@ -4,58 +4,78 @@
 #include "UI/ResolvedStyle.h"
 #include "UI/UIElement.h"
 
+#include "Types/FunctionRef.h"
+
 namespace GameEngine
 {
 
 namespace
 {
 
-// Propagate inheritable CSS properties from parent to child where the child
-// did not explicitly set them (has* == false). fontFamily uses shared_ptr,
-// so the != comparison is a pointer check; the assignment avoids an atomic
-// ref-count increment when the pointers already match.
-//
-// font-size is not here: it is the one inherited property whose DECLARED form
-// can also need the parent's value (a percentage scales it), and an override
-// applied further down this function can introduce one, so ResolveFontSize runs
-// after the overrides instead and covers the plain-inherit case too.
-void InheritProperties(VisualStyle& child, const VisualStyle& parent)
+template <typename T>
+void InheritField(bool declared, T& field, const T& parentValue, bool& changed)
 {
-    if (!child.HasColor)      child.Color = parent.Color;
-    if (!child.HasFontWeight) child.FontWeight = parent.FontWeight;
-    if (!child.HasFontStyle)  child.FontStyle = parent.FontStyle;
-    if (!child.HasFontVariant) child.FontVariant = parent.FontVariant;
-    if (!child.HasFontFamily && child.FontFamily != parent.FontFamily)
-        child.FontFamily = parent.FontFamily;
-    if (!child.HasTextAlign)  child.TextAlign = parent.TextAlign;
-    if (!child.HasWordBreak)  child.WordBreak = parent.WordBreak;
-    if (!child.HasOverflowWrap) child.OverflowWrap = parent.OverflowWrap;
-    if (!child.HasWhiteSpace) child.WhiteSpace = parent.WhiteSpace;
-    if (!child.HasLineHeight) child.LineHeight = parent.LineHeight;
-    if (!child.HasLetterSpacing) child.LetterSpacing = parent.LetterSpacing;
-    if (!child.HasCursor)     child.Cursor = parent.Cursor;
-    if (!child.HasVisibility) child.Visible = parent.Visible;
-    if (!child.HasPointerEvents) child.PointerEvents = parent.PointerEvents;
+    if (declared || field == parentValue)
+        return;
+    field = parentValue;
+    changed = true;
 }
 
-void ResolveRecursive(UIElement* el, const VisualStyle* parentVisual)
+// Copies each inherited property that the child does not declare. Font size is resolved later by
+// ResolveFontSize, because a declared percentage needs the parent's value. Returns true when a field changed.
+bool InheritProperties(VisualStyle& child, const VisualStyle& parent)
+{
+    bool changed = false;
+    InheritField(child.HasColor, child.Color, parent.Color, changed);
+    InheritField(child.HasFontWeight, child.FontWeight, parent.FontWeight, changed);
+    InheritField(child.HasFontStyle, child.FontStyle, parent.FontStyle, changed);
+    InheritField(child.HasFontVariant, child.FontVariant, parent.FontVariant, changed);
+    InheritField(child.HasFontFamily, child.FontFamily, parent.FontFamily, changed);
+    InheritField(child.HasTextAlign, child.TextAlign, parent.TextAlign, changed);
+    InheritField(child.HasWordBreak, child.WordBreak, parent.WordBreak, changed);
+    InheritField(child.HasOverflowWrap, child.OverflowWrap, parent.OverflowWrap, changed);
+    InheritField(child.HasWhiteSpace, child.WhiteSpace, parent.WhiteSpace, changed);
+    InheritField(child.HasLineHeight, child.LineHeight, parent.LineHeight, changed);
+    InheritField(child.HasLetterSpacing, child.LetterSpacing, parent.LetterSpacing, changed);
+    InheritField(child.HasCursor, child.Cursor, parent.Cursor, changed);
+    InheritField(child.HasVisibility, child.Visible, parent.Visible, changed);
+    InheritField(child.HasPointerEvents, child.PointerEvents, parent.PointerEvents, changed);
+    return changed;
+}
+
+bool NeedsStyleResolve(const UIElement* el)
+{
+    return el && el->IsDirty(UIElement::StyleResolveDirty | UIElement::SubtreeStyleResolveDirty);
+}
+
+// Visits a child only when it is marked or when this element's inherited output changed.
+// onPendingStyleApplied receives each element whose late override applies before its cascade.
+void ResolveRecursive(UIElement* el, const VisualStyle* parentVisual, uint32_t& visits,
+                      FunctionRef<void(const UIElement&)> onPendingStyleApplied)
 {
     if (!el)
         return;
 
+    ++visits;
+    // A written style can differ from the last one in any field, so every child must see it.
+    bool visitAllChildren = el->IsDirty(UIElement::StyleResolveDirty);
+    el->ClearDirty(UIElement::StyleResolveDirty | UIElement::SubtreeStyleResolveDirty);
+
     ResolvedStyle& rs = el->GetMutableResolvedStyle();
 
-    if (parentVisual)
-        InheritProperties(rs.Visual, *parentVisual);
+    if (parentVisual && InheritProperties(rs.Visual, *parentVisual))
+        visitAllChildren = true;
 
-    // Late-frame override safety net. BuildYogaRecursive now applies all dirty
-    // overrides unconditionally (not gated by needCascade). This block catches
-    // overrides set between the last BuildYogaRecursive and ResolveStyles
-    // (e.g., during event dispatch or late callbacks that don't trigger a tree
-    // rebuild). Kept until proven no longer needed by runtime observation.
+    // Applies the overrides that code set after the frame's cascade: a handler, a
+    // posted action, or a write between Update and the render.
     if (el->Style().IsVisualDirty() || el->Style().IsLayoutDirty())
     {
         ApplyOverridesToResolvedStyle(rs, el->Style());
+        visitAllChildren = true;
+        // The element waits for its cascade (a subtree property raises that mark):
+        // its children read the new value only in a full regen.
+        if (el->IsDirty(UIElement::StyleDirty))
+            onPendingStyleApplied(*el);
     }
 
     // Both the inherit case and the percentage case, against the parent's
@@ -63,7 +83,10 @@ void ResolveRecursive(UIElement* el, const VisualStyle* parentVisual)
     // after the overrides because one of them may have just declared a
     // percentage, and it is idempotent, so re-running it on an already-resolved
     // style is a no-op rather than a compounding scale.
+    const float fontSizeBefore = rs.Visual.FontSize;
     ResolveFontSize(rs.Visual, parentVisual ? parentVisual->FontSize : kInitialFontSizePx);
+    if (rs.Visual.FontSize != fontSizeBefore)
+        visitAllChildren = true;
 
     rs.Visual.Opacity = rs.Visual.LocalOpacity;
     el->Style().ClearDirty();
@@ -71,10 +94,14 @@ void ResolveRecursive(UIElement* el, const VisualStyle* parentVisual)
     const VisualStyle* thisVisual = &rs.Visual;
 
     for (auto& child : el->GetChildren())
-        ResolveRecursive(child.get(), thisVisual);
+    {
+        if (visitAllChildren || NeedsStyleResolve(child.get()))
+            ResolveRecursive(child.get(), thisVisual, visits, onPendingStyleApplied);
+    }
 
-    if (UIElement* tgt = el->GetMountTarget())
-        ResolveRecursive(tgt, thisVisual);
+    UIElement* tgt = el->GetMountTarget();
+    if (visitAllChildren || NeedsStyleResolve(tgt))
+        ResolveRecursive(tgt, thisVisual, visits, onPendingStyleApplied);
 }
 
 } // namespace
@@ -83,15 +110,15 @@ void UIManager::ResolveStyles()
 {
     if (!m_Root)
         return;
-    // Full-tree walk — only worth doing when something could have changed a
-    // resolved style since the last one: any dirty mark, structural change,
-    // or heavy Update pass (which force-sets the flag before its tail call).
-    // exchange(false) up front so marks raised DURING the walk (e.g. from
-    // another thread) re-arm it for the next frame instead of being lost;
-    // acquire pairs with the marking side's release store.
+    // Runs only when a resolved style can have changed. exchange(false) first, so a mark raised during
+    // the walk re-arms the flag; acquire pairs with the marking side's release store.
     if (!m_ResolvedStylesDirty.exchange(false, std::memory_order_acquire))
         return;
-    ResolveRecursive(m_Root.get(), nullptr);
+    // The walk enters only the subtrees that carry a style resolve mark.
+    m_LastStyleResolveVisits = 0;
+    if (NeedsStyleResolve(m_Root.get()))
+        ResolveRecursive(m_Root.get(), nullptr, m_LastStyleResolveVisits,
+                         [this](const UIElement& element) { RequestRegenForRestyle(element); });
 }
 
 const ResolvedStyle* UIManager::TryGetResolvedStyleFor(const UIElement* el) const

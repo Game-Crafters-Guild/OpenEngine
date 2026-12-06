@@ -7,6 +7,10 @@
 // The depth a depth attachment clears to (ReverseZ::kClearFar).
 const float kReverseZClearFar = 0.0;
 
+// The shadow casters' slope bias (ReverseZ::kShadowDepthBiasSlope): a caster that writes its own depth moves it away
+// from the light by this times its largest depth change per texel. A host test holds the two equal.
+const float kReverseZShadowDepthBiasSlope = -1.75;
+
 // True where nothing was drawn: the depth is the cleared far plane. Sky never writes depth, the
 // clear is exactly 0.0, and depth copies and resolves keep the value exactly, so no epsilon applies.
 bool IsBackgroundDepth(float rawDepth)

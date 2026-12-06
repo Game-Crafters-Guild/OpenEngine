@@ -1,16 +1,17 @@
 // cbt_deep_decode.glsl — GLSL twin of Include/CBTTerrain/CBTDeepDecode.h (Earth-scale
 // decode precision, arc S2a). The two files are edited in LOCKSTEP, the CBTLayout.h <->
-// cbt_layout.glsl discipline: every function here mirrors its CPU namesake op-for-op, and
-// the contract is BIT-EQUALITY, held by the GPU readback probe
-// (CBTDeepDecodeGpu.GpuDecodeMatchesCpuLibraryBitExact) — not just tolerance.
+// cbt_layout.glsl discipline: every function here mirrors its CPU namesake op-for-op (except
+// CBT_DfTwoProd, which gets the same bits by Dekker's product), and the contract is BIT-EQUALITY,
+// held by the GPU readback probe (CBTDeepDecodeGpu.GpuDecodeMatchesCpuLibraryBitExact).
 //
 // What makes bit-parity possible (and what NOT to touch):
 //   * Every fp32 op used is IEEE-correctly-rounded on both sides: add/sub/mul (Vulkan
-//     requires correct rounding for FAdd/FSub/FMul) and fma (a single correctly rounded
-//     fused op under NoContraction). The two op classes Vulkan does NOT bound to correct
-//     rounding are avoided: no division (the one reciprocal, invScale, is an exact power
-//     of two constructed from exponent bits) and no inversesqrt() (the 1/sqrt seed is the
-//     shared deterministic bit-pattern seed CBT_RSqrtSeed, three fp32 Newton polishes).
+//     requires correct rounding for FAdd/FSub/FMul). The op classes Vulkan does NOT bound
+//     to correct rounding are avoided: no fma() (a driver may compute it as a * b + c; the
+//     exact product is CBT_DfTwoProd), no division (the one reciprocal, invScale, is an
+//     exact power of two constructed from exponent bits) and no inversesqrt() (the 1/sqrt
+//     seed is the shared deterministic bit-pattern seed CBT_RSqrtSeed, three fp32 Newton
+//     polishes).
 //   * `precise` (SPIR-V NoContraction) on every intermediate: the Dekker/Knuth error-free
 //     transforms are DESTROYED by fp contraction (an auto-fused a*b+c makes TwoProd's
 //     error term 0) and by reassociation. The CPU header pins the same via fp_contract.
@@ -29,7 +30,7 @@
 // on the wide arm; the provisioning cap (TerrainProvisioning SubdivCapFor) is the same 50.
 const uint CBT_DEEP_NUM_SUBDIV = 50u;
 
-// Exact 1/1024 (mirror DeepDecode kInvSector; CBT_SECTOR_SIZE lives in cbt_layout.glsl).
+// Exact 1/1024 (mirror DeepDecode kInvSector; CBT_SECTOR_SIZE lives in cbt_world_frame.glsl).
 const float CBT_DEEP_INV_SECTOR = 1.0 / 1024.0;
 
 // GE_SHARED_EQUAL_ANGLE_BEGIN
@@ -62,11 +63,24 @@ CBTDf CBT_DfFastTwoSum(float a, float b)
     return CBTDf(s, err);
 }
 
-// TwoProd via FMA: p + err == a * b exactly. Mirror of DeepDecode::TwoProd.
+// The split factor of the exact product: 2^12 + 1 for a 24-bit significand.
+const float CBT_DF_SPLIT = 4097.0f;
+
+// Dekker TwoProd: p + err == a * b exactly, the bits DeepDecode::TwoProd gets from one fused op.
+// No fma(): GLSL lets a driver compute it as a * b + c, and then err is not the exact error.
+// Exact while |a| and |b| are below about 8e34 and no partial product is subnormal.
 CBTDf CBT_DfTwoProd(float a, float b)
 {
     precise float p = a * b;
-    precise float err = fma(a, b, -p);
+    // Veltkamp split: the high half holds 12 bits and the low half 11 bits and a sign, so the
+    // four partial products are exact.
+    precise float ca = CBT_DF_SPLIT * a;
+    precise float ah = ca - (ca - a);
+    precise float al = a - ah;
+    precise float cb = CBT_DF_SPLIT * b;
+    precise float bh = cb - (cb - b);
+    precise float bl = b - bh;
+    precise float err = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
     return CBTDf(p, err);
 }
 
@@ -183,6 +197,45 @@ CBTPagePoint CBT_PlanetPagePoint(uint rootFace, int64_t nx, int64_t ny, int64_t 
     point.FractionZ = z.Fraction;
     return point;
 }
+
+// The level-0 lattice texel of numerator / 2^numSubdiv, numerator in [0, 2^numSubdiv], on an axis of `samples`
+// samples (mirror TerrainECS SplitLatticeCoordinate): q = numerator x (samples - 1) is exact while numSubdiv <= 40
+// and samples <= 2^23. Its high bits are the texel, its low bits the fraction, rounded once (1 is the next texel).
+CBTFaceTexel CBT_PlanarLatticeTexel(int64_t numerator, uint numSubdiv, uint samples)
+{
+    int64_t q = numerator * int64_t(samples - 1u);
+    int64_t below = (int64_t(1) << numSubdiv) - int64_t(1);
+    CBTFaceTexel result;
+    result.Texel = uint(q >> numSubdiv);
+    result.Fraction = float(q & below) * ldexp(1.0f, -int(numSubdiv));
+    if (result.Fraction >= 1.0f)
+    {
+        result.Texel = result.Texel + 1u;
+        result.Fraction = 0.0f;
+    }
+    if (result.Texel >= samples - 1u)
+    {
+        result.Texel = samples - 1u;
+        result.Fraction = 0.0f;
+    }
+    return result;
+}
+
+// The page store point of planar terrain uv (numU, numV) / 2^numSubdiv on a field of samplesX x samplesZ
+// level-0 samples, from the exact numerators. CBT_PagePointAtUV rounds the 32-bit coordinate u x (samples - 1)
+// instead: half a step of it is 31 mm at 600 km on a field of one sample a meter.
+CBTPagePoint CBT_PlanarPagePoint(int64_t numU, int64_t numV, uint numSubdiv, uint samplesX, uint samplesZ)
+{
+    CBTFaceTexel x = CBT_PlanarLatticeTexel(numU, numSubdiv, samplesX);
+    CBTFaceTexel z = CBT_PlanarLatticeTexel(numV, numSubdiv, samplesZ);
+    CBTPagePoint point;
+    point.Face = 0u;
+    point.TexelX = x.Texel;
+    point.TexelZ = z.Texel;
+    point.FractionX = x.Fraction;
+    point.FractionZ = z.Fraction;
+    return point;
+}
 // GE_SHARED_EQUAL_ANGLE_END
 
 // Deterministic shared 1/sqrt seed (mirror DeepDecode::RSqrtSeed): exponent-halving bit
@@ -230,13 +283,24 @@ void CBT_DeepSplitComponent(CBTDf w, out int outSector, out float outLocal)
     outLocal = l;
 }
 
-// The deep decode: exact int64 cube numerator N (|N| <= 2^numSubdiv) -> (sector, local).
-// dir = N/|N| in df64, world = dir * (radius + relief) in df64, then the per-component
-// sector split. Pure function of (N, numSubdiv, radius, relief) — bit-identical across
-// every bisector sharing the corner (the crack-freedom contract; DeepDecode::DecodeCorner
-// is the CPU authority this must match bit-for-bit).
+// One axis of a planar corner as (sector, local): the terrain corner cornerHigh + cornerLow (m) plus the exact
+// offset numerator x 2^-numSubdiv x size, in df64. Exact to about 2^-47 of the offset, and a pure function of
+// the numerator and the frame, so two bisectors that share the corner store the same bits.
+void CBT_DeepDecodePlanarAxis(int64_t numerator, uint numSubdiv, float size, float cornerHigh, float cornerLow,
+                              out int outSector, out float outLocal)
+{
+    // Exact 2^-numSubdiv from exponent bits (see CBT_DeepDecodeCorner).
+    float invScale = uintBitsToFloat((127u - numSubdiv) << 23u);
+    CBTDf offset = CBT_DfMulF(CBT_DfMulF(CBT_DfFromI64(numerator), invScale), size);
+    CBTDf world = CBT_DfAdd(CBT_DfTwoSum(cornerHigh, cornerLow), offset);
+    CBT_DeepSplitComponent(world, outSector, outLocal);
+}
+
+// The deep decode, the bit-for-bit twin of DeepDecode::DecodeCorner: world = center + N/|N| * (radius + relief) in
+// df64 (the center is centerHigh + centerLow, the frame slot's planetCenter pair), then the per-component sector
+// split. A pure function of its inputs, so bisectors that share a corner store the same bits.
 CBTDeepVertex CBT_DeepDecodeCorner(i64vec3 n, uint numSubdiv, float radiusMeters,
-                                   float reliefMeters)
+                                   float reliefMeters, vec3 centerHigh, vec3 centerLow)
 {
     CBTDf nx = CBT_DfFromI64(n.x);
     CBTDf ny = CBT_DfFromI64(n.y);
@@ -253,9 +317,9 @@ CBTDeepVertex CBT_DeepDecodeCorner(i64vec3 n, uint numSubdiv, float radiusMeters
     CBTDf len2 = CBT_DfAdd(CBT_DfAdd(CBT_DfMul(cx, cx), CBT_DfMul(cy, cy)), CBT_DfMul(cz, cz));
     CBTDf rlen = CBT_DfRSqrt(len2);
     CBTDf scaleR = CBT_DfMul(rlen, CBT_DfTwoSum(radiusMeters, reliefMeters));
-    CBTDf wx = CBT_DfMul(cx, scaleR);
-    CBTDf wy = CBT_DfMul(cy, scaleR);
-    CBTDf wz = CBT_DfMul(cz, scaleR);
+    CBTDf wx = CBT_DfAdd(CBT_DfMul(cx, scaleR), CBT_DfTwoSum(centerHigh.x, centerLow.x));
+    CBTDf wy = CBT_DfAdd(CBT_DfMul(cy, scaleR), CBT_DfTwoSum(centerHigh.y, centerLow.y));
+    CBTDf wz = CBT_DfAdd(CBT_DfMul(cz, scaleR), CBT_DfTwoSum(centerHigh.z, centerLow.z));
 
     CBTDeepVertex outV;
     CBT_DeepSplitComponent(wx, outV.Sector.x, outV.Local.x);

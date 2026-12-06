@@ -5,6 +5,7 @@
 #include "Components/PrefabInstance.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
+#include "ECS/ClonePlan.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/EntityRemap.h"
 #include "ECS/World.h"
@@ -22,7 +23,7 @@ ECS::EntityHandle SpawnTemplate(ECS::World& world, const PrefabLibrary& library,
                                 const GUID& source, const Components::Transform& at, ECS::EntityHandle parent,
                                 ECS::EntityRemap& remap)
 {
-    if (!world.CreateBatchFromWorld(library.GetWorld(), prefab.Plan, remap))
+    if (world.CreateBatchFromWorld(library.GetWorld(), prefab.Plan, remap) != ECS::CloneResult::Created)
         return {};
     const ECS::EntityHandle root = remap.GetTargets().front();
     world.AddComponentImmediate(root, at);

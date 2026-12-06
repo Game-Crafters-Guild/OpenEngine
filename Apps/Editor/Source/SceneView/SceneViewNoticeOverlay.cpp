@@ -5,6 +5,7 @@
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleUtil.h"
+#include "UI/UIManager.h"
 
 #include <algorithm>
 #include <memory>
@@ -15,17 +16,17 @@ namespace GameEngine::Editor
 namespace
 {
 constexpr std::chrono::seconds kNoticeDuration{4};
-// A notice with a button stays longer, so the user can read it and reach the button.
-constexpr std::chrono::seconds kActionNoticeDuration{10};
 
 // The notice raised last. Serial counts the notices raised, so the overlay restarts the banner
 // for a notice with the same text as the one before it. OnAction is empty for a notice with no button.
+// DialogTitle is set only for a notice that goes to the dialog when no Scene View is on screen.
 struct RaisedNotice
 {
     std::string Text;
     std::string ActionLabel;
     std::string ActionTooltip;
     std::function<void()> OnAction;
+    std::string DialogTitle;
     std::chrono::steady_clock::time_point Until{};
     uint64_t Serial = 0;
 };
@@ -34,6 +35,12 @@ RaisedNotice& Raised()
 {
     static RaisedNotice s_Raised;
     return s_Raised;
+}
+
+std::function<void(const std::string& title, const std::string& text)>& NoticeDialog()
+{
+    static std::function<void(const std::string& title, const std::string& text)> s_Dialog;
+    return s_Dialog;
 }
 
 // The button's click: the notice goes away, then the action runs.
@@ -63,8 +70,20 @@ void ShowSceneViewNotice(std::string text)
     raised.ActionLabel.clear();
     raised.ActionTooltip.clear();
     raised.OnAction = {};
+    raised.DialogTitle.clear();
     raised.Until = std::chrono::steady_clock::now() + kNoticeDuration;
     ++raised.Serial;
+}
+
+void ShowSceneViewNoticeOrDialog(std::string title, std::string text)
+{
+    ShowSceneViewNotice(std::move(text));
+    Raised().DialogTitle = std::move(title);
+}
+
+void SetSceneViewNoticeDialog(std::function<void(const std::string& title, const std::string& text)> show)
+{
+    NoticeDialog() = std::move(show);
 }
 
 void ShowSceneViewNoticeWithAction(std::string text, std::string actionLabel, std::string actionTooltip,
@@ -75,7 +94,8 @@ void ShowSceneViewNoticeWithAction(std::string text, std::string actionLabel, st
     raised.ActionLabel = std::move(actionLabel);
     raised.ActionTooltip = std::move(actionTooltip);
     raised.OnAction = std::move(onAction);
-    raised.Until = std::chrono::steady_clock::now() + kActionNoticeDuration;
+    raised.DialogTitle.clear();
+    raised.Until = std::chrono::steady_clock::now() + kSceneViewActionNoticeDuration;
     ++raised.Serial;
 }
 
@@ -116,6 +136,12 @@ void SceneViewNoticeOverlay::Update()
             DropRaisedNotice();
         m_WorldHandleEpoch = epoch;
     }
+    // A new notice that no Scene View can show goes to the dialog, when one is set.
+    if (Raised().Serial != m_ShownSerial && !Raised().DialogTitle.empty() && NoticeDialog() && !IsAnyViewOnScreen())
+    {
+        DropRaisedNotice();
+        NoticeDialog()(Raised().DialogTitle, Raised().Text);
+    }
     const RaisedNotice& raised = Raised();
     const bool visible = raised.Serial != 0 && std::chrono::steady_clock::now() < raised.Until;
     if (visible == m_Visible && raised.Serial == m_ShownSerial)
@@ -137,6 +163,16 @@ void SceneViewNoticeOverlay::Update()
         UIUtil::SetShown(*unused, false);
         UIUtil::SetShown(*drawn, visible);
     }
+}
+
+bool SceneViewNoticeOverlay::IsAnyViewOnScreen() const
+{
+    // An inactive dock tab keeps its owner but does not reach the root, so the lookup does not find it.
+    return std::any_of(m_Views.begin(), m_Views.end(), [](const View& shown) {
+        const Label* banner = shown.Banner.Get();
+        const UIManager* owner = banner ? banner->GetOwnerManager() : nullptr;
+        return owner && owner->FindElementByInstanceId(banner->GetInstanceId()) == banner;
+    });
 }
 
 } // namespace GameEngine::Editor

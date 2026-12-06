@@ -23,6 +23,7 @@
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "SceneView/ComponentGizmoRegistry.h"
 #include "SceneView/SceneViewGizmos.h"
+#include "GizmoTestCamera.h"
 #include "Components/Transform.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/InspectorNotice.h"
@@ -30,6 +31,7 @@
 #include "UI/InspectorSection.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UIElementSearch.h"
 
 #include <algorithm>
 #include <chrono>
@@ -61,15 +63,7 @@ void CollectCaptions(const UIElement& element, std::vector<std::string>& out)
         CollectCaptions(*child, out);
 }
 
-EditorUI::InspectorNotice* FindNotice(UIElement& element)
-{
-    if (auto* notice = dynamic_cast<EditorUI::InspectorNotice*>(&element))
-        return notice;
-    for (const auto& child : element.GetChildren())
-        if (auto* found = FindNotice(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 // The inspector row holding the label `text`, or null.
 const UIElement* RowOfLabel(const UIElement& element, const std::string& text)
@@ -167,7 +161,7 @@ TEST_F(NavigationSurfaceInspectorTest, MeshSurfaceShowsItsRowsAndTheBakeStatus)
     ASSERT_NE(radiusRow, nullptr);
     EXPECT_TRUE(radiusRow->IsEnabled());
 
-    auto* notice = FindNotice(parent);
+    auto* notice = FindFirst<EditorUI::InspectorNotice>(parent);
     ASSERT_NE(notice, nullptr);
     const auto* text = dynamic_cast<const Label*>(FindByClass(notice, "inspector-notice-text"));
     ASSERT_NE(text, nullptr);
@@ -187,7 +181,7 @@ TEST_F(NavigationSurfaceInspectorTest, GridSurfaceShowsItsGridRows)
 TEST_F(NavigationSurfaceInspectorTest, BakeActionRequestsABake)
 {
     Build(NavigationSurface{});
-    auto* notice = FindNotice(parent);
+    auto* notice = FindFirst<EditorUI::InspectorNotice>(parent);
     ASSERT_NE(notice, nullptr);
     auto* bake = dynamic_cast<Button*>(FindByClass(notice, "inspector-notice-action"));
     ASSERT_NE(bake, nullptr);
@@ -295,7 +289,8 @@ TEST_F(NavigationSurfaceInspectorTest, OverlayOutlinesTheWalkableSurfaceEdge)
     ResetGizmoTriangleGroups(kView);
     // Looking down on the surface, so no outline segment is seen end-on.
     const Mathematics::Vector3 camera(0.0f, 40.0f, -1.0f);
-    GizmoRenderContext context(kView, 31, &camera);
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
+    GizmoRenderContext context(kView, 31, Editor::TestStubs::MakeGizmoTestCamera(eye), &eye);
     ComponentGizmoRegistry::Get().Draw(context, world, entity);
 
     // The outline is one screen-facing quad (six vertices) per boundary edge, opaque; the fill is the

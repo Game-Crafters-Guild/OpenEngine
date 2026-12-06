@@ -9,7 +9,7 @@
 #include "EditorDockNodeJson.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
-#include "TestEnvVar.h"
+#include "ScopedEditorUserDataRoot.h"
 #include "TestTempDir.h"
 #include "UI/Layout/Docking.h"
 #include "UI/UIElement.h"
@@ -80,14 +80,9 @@ class WorkingLayoutPersistenceTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        // The user's project settings go under a scratch user-data root, never the
-        // developer's own profile.
-        Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", (m_Root.Path() / "UserData").string().c_str());
         m_Project = m_Root.Path() / "Project";
         std::filesystem::create_directories(m_Project);
     }
-
-    void TearDown() override { Testing::SetEnvVar("GE_EDITOR_USER_DATA_ROOT", ""); }
 
     // A dock with every panel the preset names, showing the preset.
     std::unique_ptr<DockingManager> MakeDocking(const std::vector<std::string>& extraPanels = {})
@@ -102,6 +97,8 @@ class WorkingLayoutPersistenceTest : public ::testing::Test
     }
 
     TestUtils::ScopedTempDir m_Root{TestUtils::MakeUniqueTempDirectory("WorkingLayout")};
+    // The user's project settings go under a scratch user-data root, never the developer's own profile.
+    ScopedEditorUserDataRoot m_UserData{m_Root.Path() / "UserData"};
     std::filesystem::path m_Project;
     UIElement m_PanelContent;
 };

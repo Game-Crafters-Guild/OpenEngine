@@ -51,13 +51,46 @@ class PlayModeMarkupNotesTests : public ::testing::Test
         }
     }
 
-    void SetUp() override { MarkupService::Initialize(); }
-    void TearDown() override { MarkupService::Shutdown(); }
+    // The engine's rendering loop starts the markup service and keeps it until the engine shuts down.
+    // Use that service when it runs, and stop only a service that this fixture started.
+    void SetUp() override
+    {
+        m_OwnsMarkups = !MarkupService::IsInitialized();
+        if (m_OwnsMarkups)
+            MarkupService::Initialize();
+    }
+
+    void TearDown() override
+    {
+        if (m_OwnsMarkups)
+            MarkupService::Shutdown();
+    }
+
+  private:
+    bool m_OwnsMarkups = false;
 };
 
-} // namespace
+// The rendering loop runs and stops before the fixture starts, as an earlier test of the suite can do.
+// The engine's world services, the markup service among them, then still run.
+class PlayModeMarkupNotesAfterTheRenderingLoopTests : public PlayModeMarkupNotesTests
+{
+  protected:
+    void SetUp() override
+    {
+        EngineCore& engine = EngineCore::GetInstance();
+        ASSERT_TRUE(engine.EnableRenderingLoop(nullptr));
+        engine.DisableRenderingLoop();
+        PlayModeMarkupNotesTests::SetUp();
+    }
 
-TEST_F(PlayModeMarkupNotesTests, APlaySessionKeepsEveryMarkupsDescriptionAndThread)
+    void TearDown() override
+    {
+        PlayModeMarkupNotesTests::TearDown();
+        EXPECT_TRUE(MarkupService::IsInitialized()) << "the fixture stopped the markup service that the engine started";
+    }
+};
+
+void ExpectAPlaySessionKeepsTheNotes()
 {
     GameEngine::Editor::UndoRedoService undo;
     EditorChangeNotifications notifications;
@@ -109,4 +142,16 @@ TEST_F(PlayModeMarkupNotesTests, APlaySessionKeepsEveryMarkupsDescriptionAndThre
     EXPECT_EQ(markup->CreatedUnix, stamps.CreatedUnix);
     EXPECT_EQ(markup->UpdatedBy, stamps.UpdatedBy);
     EXPECT_EQ(markup->Revision, stamps.Revision);
+}
+
+} // namespace
+
+TEST_F(PlayModeMarkupNotesTests, APlaySessionKeepsEveryMarkupsDescriptionAndThread)
+{
+    ExpectAPlaySessionKeepsTheNotes();
+}
+
+TEST_F(PlayModeMarkupNotesAfterTheRenderingLoopTests, APlaySessionKeepsEveryMarkupsDescriptionAndThread)
+{
+    ExpectAPlaySessionKeepsTheNotes();
 }

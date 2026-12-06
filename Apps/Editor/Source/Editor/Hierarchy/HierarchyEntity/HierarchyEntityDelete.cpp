@@ -5,11 +5,10 @@
 #include "UndoRedo/UndoRedoService.h"
 
 #include "ECS/World.h"
+#include "Types/Types.h"
 
 #include <algorithm>
-#include <cstdint>
 #include <memory>
-#include <unordered_set>
 #include <utility>
 
 namespace GameEngine::Editor
@@ -18,7 +17,7 @@ namespace GameEngine::Editor
 std::vector<ECS::EntityHandle> CollectHierarchyDeletion(ECS::World& world,
                                                         std::span<const ECS::EntityHandle> selected)
 {
-    std::unordered_set<std::uint64_t> seen;
+    FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> seen;
     std::vector<ECS::EntityHandle> entities;
     for (const ECS::EntityHandle root : selected)
     {
@@ -26,12 +25,11 @@ std::vector<ECS::EntityHandle> CollectHierarchyDeletion(ECS::World& world,
             continue;
         for (const ECS::EntityHandle entity : DeleteEntitiesCommand::CollectSubtree(world, root))
         {
-            if (entity.IsValid() && world.IsValid(entity) && seen.insert(static_cast<std::uint64_t>(entity.id)).second)
+            if (entity.IsValid() && world.IsValid(entity) && seen.insert(entity).second)
                 entities.push_back(entity);
         }
     }
-    std::sort(entities.begin(), entities.end(),
-              [](const ECS::EntityHandle& a, const ECS::EntityHandle& b) { return a.id < b.id; });
+    std::sort(entities.begin(), entities.end());
     return entities;
 }
 

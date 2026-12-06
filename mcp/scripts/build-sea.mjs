@@ -18,6 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { copyNodeExecutable, sharedLibnodeRefusal } from "./sea-node-binary.mjs";
 
 const mcpDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -34,6 +35,12 @@ const exePath = path.join(outDir, exeName);
 const cliEntry = path.join(mcpDir, "dist", "cli.js");
 if (!fs.existsSync(cliEntry)) {
   console.error(`${cliEntry} is missing — run 'npm run build' first (the CMake target does).`);
+  process.exit(1);
+}
+
+const refusal = sharedLibnodeRefusal(process.execPath, process.config);
+if (refusal) {
+  console.error(refusal);
   process.exit(1);
 }
 
@@ -75,7 +82,7 @@ try {
   // clobbered a previous good exe with a half-injected impostor (a plain
   // renamed node.exe passes every "file exists" check and opens a REPL).
   const workExe = path.join(workDir, exeName);
-  fs.copyFileSync(process.execPath, workExe);
+  copyNodeExecutable(process.execPath, workExe);
   fs.chmodSync(workExe, 0o755);
   if (process.platform === "darwin") {
     execFileSync("codesign", ["--remove-signature", workExe], { stdio: "inherit" });

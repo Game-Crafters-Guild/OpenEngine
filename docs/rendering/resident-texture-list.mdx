@@ -1,0 +1,40 @@
+---
+title: Resident texture list
+description: How the Player writes the list of the textures the device holds, and what each field of the file means.
+---
+
+The Player can write a list of the textures that the graphics device holds. Use it to see which textures use the texture memory of a scene, and how large each one is.
+
+## Writing the list
+
+Start the Player with `--texture-list` and the path of the file to write:
+
+```bash title="Write the list of resident textures"
+Player --texture-list textures.json
+```
+
+- The Player waits until the startup scene is ready. Then it waits for 60 frames in a row with no texture to load, no texture to release and the same device texture total. It writes the list at the end of that wait.
+- When the textures do not settle in 1800 frames, the Player writes the list at that frame and marks it unsettled.
+- A relative path is taken from the folder the command runs in, as a relative `--config` path is. An absolute path is used as given.
+- The Player writes the file one time. It does not create the folder of the path. When the folder does not exist, the log has an error that names the path.
+- When the run ends before the list is written, the log has an error that names the frame count of the wait.
+- A `--texture-list` with no path after it is refused, and the Player exits with code 1. A headless run refuses the flag, because it has no graphics device.
+
+## The file
+
+The file is JSON. The checks come first and the rows after them.
+
+| Field | Meaning |
+| --- | --- |
+| `backend` | The graphics API of the device. |
+| `frame` | The frame at which the list was taken. |
+| `settled` | True when the wait ended with a full run of quiet frames and the total did not move while the list was read. |
+| `steady` | True when the device texture total did not move while the list was read. |
+| `totalBytes` | The device texture total, in bytes. |
+| `listedBytes` | The sum of the bytes of the `listed` rows and their companions. |
+| `remainderBytes` | The sum of the bytes of the `remainder` rows. |
+| `balanced` | True when `listedBytes` plus `remainderBytes` equals `totalBytes`. |
+| `listed` | One row for each texture asset that is loaded: `name`, `bytes`, `width`, `height`, `format`, `mipLevels`, `arrayLayers`, `sampleCount`, `usage`, the asset `guid`, and `companionBytes` for the normal-variance texture of a normal map. |
+| `remainder` | The other device textures, one row for each debug label: `name`, `count` and `bytes`, largest first. Render targets and engine textures are here. |
+
+A texture that several materials use is one row. Only the Metal device describes its textures one at a time. On other devices `listed` is empty, and every texture is in `remainder`.

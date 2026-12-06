@@ -1,0 +1,5 @@
+/* ModelRigButtons: the Rig tab's two buttons sit on one line. */
+.model-rig-buttons {
+    flex-direction: row;
+    gap: 6px;
+}

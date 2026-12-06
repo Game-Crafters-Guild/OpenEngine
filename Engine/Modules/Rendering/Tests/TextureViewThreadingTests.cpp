@@ -1,13 +1,12 @@
 // Texture-view creation is concurrent by contract.
 //
 // TextureService::RegisterTextureBindless calls IDevice::CreateTextureView from
-// ECS extraction workers (the extraction wave levelizes TerrainExtraction and
-// RenderExtraction together and SystemManager dispatches a multi-system wave onto
-// the JobSystem), while the render thread resolves already-created views on the
-// descriptor-write path. These tests pin that contract on the device's own
-// view-tracking state through the public diagnostics: the per-view metadata maps
-// must stay exactly in step with the live-view list, and handles handed out
-// concurrently must be distinct.
+// ECS extraction systems (SystemManager can fork a run of two or more systems of
+// one wave that are not exclusive onto JobSystem workers), while the render
+// thread resolves already-created views on the descriptor-write path. These
+// tests pin that contract on the device's own view-tracking state through the
+// public diagnostics: the per-view metadata maps must stay exactly in step with
+// the live-view list, and handles handed out concurrently must be distinct.
 //
 // Oracles are checked after every worker has joined, i.e. while the device is
 // quiescent, so a failure is a lost/duplicated container entry rather than a

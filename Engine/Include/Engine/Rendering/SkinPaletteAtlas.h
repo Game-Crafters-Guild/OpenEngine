@@ -30,6 +30,7 @@
 
 #include "Engine/Rendering/BonePaletteLayout.h"
 #include "Engine/Rendering/PerFrameWritePool.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/Handle.h"
 #include "Types/Types.h"
 
@@ -69,7 +70,16 @@ class SkinPaletteAtlas
     // the first upload, where growth copies nothing; later palettes grow it in the frame.
     void BeginFrame(PerFrameWritePool& pool, size_t frameBoneCount)
     {
+        // Finalize an unclosed frame so its overflow episode state is still reported.
+        if (m_FrameActive)
+            EndFrame();
+
         m_Pool = &pool;
+        m_FrameActive = true;
+        m_CurrentFrameDroppedCount = 0;
+        m_CurrentFrameDroppedBones = 0;
+        m_CurrentFrameOverflowLimitBytes = 0;
+        m_CurrentFrameOverflowSlotBytes = 0;
 
         const size_t frameBytes = (frameBoneCount + kIdentityBoneCount) * kBytesPerBone;
         pool.Reserve(FrameWriteUsage::BonePalette,
@@ -84,6 +94,51 @@ class SkinPaletteAtlas
         // identity block.
         m_CurrentFrameAllocCount = 0;
         m_CurrentFrameTotalBones = 0;
+    }
+
+    /// Finalize this frame's overflow telemetry and log once per overflow episode.
+    /// Call once per frame on the render thread after all palette producers finish.
+    void EndFrame()
+    {
+        if (!m_FrameActive)
+            return;
+        m_FrameActive = false;
+
+        if (m_CurrentFrameDroppedCount == 0)
+        {
+            m_OverflowWarnedInEpisode = false;
+            return;
+        }
+
+        if (m_OverflowWarnedInEpisode)
+            return;
+        m_OverflowWarnedInEpisode = true;
+
+        const size_t limitBones = BoneCapacityFromBytes(m_CurrentFrameOverflowLimitBytes);
+        const size_t requestedBones =
+            static_cast<size_t>(m_CurrentFrameTotalBones) + static_cast<size_t>(m_CurrentFrameDroppedBones);
+        const size_t requiredBytes = (requestedBones + kIdentityBoneCount) * kBytesPerBone;
+
+        if (m_CurrentFrameOverflowSlotBytes < m_CurrentFrameOverflowLimitBytes &&
+            requiredBytes <= m_CurrentFrameOverflowLimitBytes)
+        {
+            Logger::Log::Warning(
+                "SkinPaletteAtlas: dropped {} palette allocation(s) ({} bone(s); {} requested, {} allocated) "
+                "because the GPU ran out of memory while growing the skin palette buffer past {} bytes "
+                "(limit {} bone(s), {} bytes). Overflowed meshes render in bind pose. "
+                "Draw fewer skinned characters at once, or use skeletons with fewer bones.",
+                m_CurrentFrameDroppedCount, m_CurrentFrameDroppedBones, requestedBones, m_CurrentFrameTotalBones,
+                m_CurrentFrameOverflowSlotBytes, limitBones, m_CurrentFrameOverflowLimitBytes);
+            return;
+        }
+
+        Logger::Log::Warning(
+            "SkinPaletteAtlas: dropped {} palette allocation(s) ({} bone(s); {} requested, {} allocated) "
+            "past the skin palette buffer limit of {} bone(s) ({} bytes). "
+            "Overflowed meshes render in bind pose. "
+            "Draw fewer skinned characters at once, or use skeletons with fewer bones.",
+            m_CurrentFrameDroppedCount, m_CurrentFrameDroppedBones, requestedBones, m_CurrentFrameTotalBones,
+            limitBones, m_CurrentFrameOverflowLimitBytes);
     }
 
     static constexpr uint32_t kIdentityBoneCount = 256;
@@ -113,7 +168,10 @@ class SkinPaletteAtlas
 
         auto alloc = AllocatePalette(boneCount);
         if (!alloc.IsValid())
+        {
+            RecordOverflow(boneCount);
             return result;
+        }
 
         // Pack each input mat4 (16 floats) into 3 vec4 rows (12 floats).
         // The bottom row is implicitly (0,0,0,1) and is not stored.
@@ -146,7 +204,10 @@ class SkinPaletteAtlas
 
         auto alloc = AllocatePalette(boneCount);
         if (!alloc.IsValid())
+        {
+            RecordOverflow(boneCount);
             return UINT32_MAX;
+        }
 
         m_CurrentFrameAllocCount++;
         m_CurrentFrameTotalBones += boneCount;
@@ -197,12 +258,37 @@ class SkinPaletteAtlas
         return m_Pool ? m_Pool->GetCapacity(FrameWriteUsage::BonePalette) : 0;
     }
 
-    // Diagnostics.
+    /// Current-frame allocation and overflow counters and caller bone capacity.
     uint32_t GetCurrentFrameAllocCount() const { return m_CurrentFrameAllocCount; }
     uint32_t GetCurrentFrameTotalBones() const { return m_CurrentFrameTotalBones; }
+    uint32_t GetCurrentFrameDroppedCount() const { return m_CurrentFrameDroppedCount; }
+    uint32_t GetCurrentFrameDroppedBones() const { return m_CurrentFrameDroppedBones; }
+    size_t GetMaxBoneCapacity() const { return BoneCapacityFromBytes(MaxCapacityBytes()); }
 
   private:
     static constexpr size_t kPaletteAlignment = 16;
+
+    static constexpr size_t BoneCapacityFromBytes(size_t capacityBytes)
+    {
+        const size_t totalSlots = capacityBytes / kBytesPerBone;
+        return totalSlots > kIdentityBoneCount ? totalSlots - kIdentityBoneCount : 0;
+    }
+
+    size_t MaxCapacityBytes() const
+    {
+        if (!m_Pool || !m_Pool->IsInitialized())
+            return 0;
+        return (std::max)(m_Pool->GetCapacity(FrameWriteUsage::BonePalette),
+                          m_Pool->GetMaxCapacity(FrameWriteUsage::BonePalette));
+    }
+
+    void RecordOverflow(uint32_t boneCount)
+    {
+        ++m_CurrentFrameDroppedCount;
+        m_CurrentFrameDroppedBones += boneCount;
+        m_CurrentFrameOverflowLimitBytes = MaxCapacityBytes();
+        m_CurrentFrameOverflowSlotBytes = GetCapacityBytes();
+    }
 
     // Runtimes created after BeginFrame (a scene that finishes loading) are past its
     // reserve, so the ring grows in the frame. Safe because every reader binds the
@@ -238,6 +324,12 @@ class SkinPaletteAtlas
     PerFrameWritePool* m_Pool = nullptr;
     uint32_t m_CurrentFrameAllocCount = 0;
     uint32_t m_CurrentFrameTotalBones = 0;
+    uint32_t m_CurrentFrameDroppedCount = 0;
+    uint32_t m_CurrentFrameDroppedBones = 0;
+    size_t m_CurrentFrameOverflowLimitBytes = 0;
+    size_t m_CurrentFrameOverflowSlotBytes = 0;
+    bool m_FrameActive = false;
+    bool m_OverflowWarnedInEpisode = false;
     std::vector<float> m_IdentityBuf; // reused across frames to avoid allocation
 };
 

@@ -1,27 +1,17 @@
 #include "DayCycle/DayCycleScrub.h"
 
-#include "Components/Name.h"
-#include "Components/Rendering/Light.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "Components/Rendering/SkySunIlluminance.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "ECSModules/Rendering/Systems/SkyEnvironmentSystem.h"
-#include "DayCycle/DayCycleSunNow.h"
+#include "Editor/Entities/EntityDisplayName.h"
 #include "Sky/SkyEnvironment/SkyEnvironmentEdit.h"
 
 #include <utility>
 
 namespace GameEngine::Editor
 {
-namespace
-{
-std::string LightName(const ECS::World& world, ECS::EntityHandle light)
-{
-    const auto* name = world.GetComponent<Components::Name>(light);
-    return name && !name->View().empty() ? std::string(name->View()) : std::string("linked to the sky");
-}
-} // namespace
 
 DayCycleScrub::DayCycleScrub(ECS::World& world, std::function<Engine::Renderer::SkyEnvironmentSystem*()> skyGetter,
                              UndoRedoService* undo, EditorChangeNotifications* notifications,
@@ -60,9 +50,13 @@ std::string DayCycleScrub::BlockedNotice() const
     const auto* sky = skyEntity.IsValid() ? m_World.GetComponent<Components::SkyEnvironment>(skyEntity) : nullptr;
     if (!sky)
         return "The scene has no Sky Environment, so it has no time of day to scrub.";
-    if (const ECS::EntityHandle light = DayCycleFollowedLight(m_World, *sky); light.IsValid())
-        return "The sun follows the light " + LightName(m_World, light) +
+    const ECS::EntityHandle light = Components::SkySunIlluminance::FollowedSunLight(m_World, *sky);
+    if (light.IsValid() && light == sky->SunLight)
+        return "The sun follows the light " + EntityDisplayName(m_World, light) +
                "; rotate the light, or turn on Sky drives sun light to scrub the time of day.";
+    if (light.IsValid())
+        return "The sun follows the scene's directional light " + EntityDisplayName(m_World, light) +
+               "; rotate the light, or link it as the sky's Sun Light to scrub the time of day.";
     if (!sky->AutoSunMoon)
         return "The sun is set by hand; turn on Auto Sun/Moon to scrub the time of day.";
     return {};

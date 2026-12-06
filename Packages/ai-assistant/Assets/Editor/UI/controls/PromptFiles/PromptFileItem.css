@@ -1,0 +1,144 @@
+/* One file in the prompt's file strip (PromptFileItem.uxml): a box with the file's icon, its name over
+   what it is, and its remove button at the right. The box is as wide as its name, up to the whole row,
+   so that a name is cut only when the row has no more width. */
+
+.prompt-file-item {
+	/* The box of the leading mark, and the width of a folder glyph in it: the folder glyph's frame fills
+	   its whole width, the other glyphs leave a margin. */
+	--prompt_file_mark_box: 32px;
+	--prompt_file_folder_glyph: 28px;
+	/* The type glyphs are drawn in the page glyph's gray, --ui_icon_tint_standard (#A2A2A2) on white. A tint
+	   multiplies the glyph's own color, so the folder glyph (stroke #DADADA) and the scene glyph (fill
+	   #C9C8C8) take the tint that gives that gray on their color. */
+	--prompt_file_folder_glyph_tint: #BEBEBE;
+	--prompt_file_scene_glyph_tint: #CECFCF;
+	display: flex;
+	flex-direction: row;
+	align-items: center;
+	gap: var(--ui_spacing_xs);
+	max-width: 100%;
+	padding: var(--ui_spacing_xs) 2px var(--ui_spacing_xs) var(--ui_spacing_md);
+	background-color: var(--ui_color_bg_panel);
+	border: 1px solid var(--ui_color_border_panel);
+	border-radius: 4px;
+}
+
+.prompt-file-item-text {
+	display: flex;
+	flex-direction: column;
+	flex-shrink: 1;
+	min-width: 0;
+}
+
+/* The name in the editor's main text color, brighter than the detail line under it. A long name is cut in
+   its middle, so that its extension stays. */
+.prompt-file-item-name {
+	font-size: calc(12px * var(--prompt_text_scale, 1));
+	color: var(--ui_color_text);
+	white-space: nowrap;
+	text-overflow: ellipsis-middle;
+	overflow: hidden;
+}
+
+/* The detail line ends in an ellipsis before the remove button at every text size. */
+.prompt-file-item-detail {
+	font-size: calc(12px * var(--prompt_text_scale, 1));
+	color: var(--ui_color_text_secondary);
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	overflow: hidden;
+}
+
+/* A folder's path in the project (PromptFileItem::Build): a long one is cut in its middle to the width it
+   has, so that both of its ends stay. Its two classes outrank `.prompt-file-item-detail`. */
+.prompt-file-item-detail.prompt-file-item-path {
+	text-overflow: ellipsis-middle;
+}
+
+/* The remove button: a target of 24 x 24 px with the editor's close glyph, whose box shows under the
+   pointer. The glyph is this class's own, so that the theme's close-icon hover rule does not clear the box. */
+.prompt-file-item-remove {
+	flex-shrink: 0;
+	width: 24px;
+	height: 24px;
+	min-width: 24px;
+	min-height: 24px;
+	padding: 0;
+	border-width: 0;
+	border-radius: 4px;
+	background-color: transparent;
+	background-image: url("editor:Icons/xclose.svg");
+	background-size: 16px 16px;
+	background-repeat: no-repeat;
+	background-position: center;
+	background-image-tint: var(--ui_icon_tint_standard);
+}
+
+/* The item hover plate, between the item's color and the selected fill, so that a hover does not read as
+   a selection. */
+.prompt-file-item-remove:hover {
+	background-color: var(--ui_color_bg_item_hover);
+	background-image-tint: var(--ui_icon_tint_hover);
+}
+
+/* Every item's icon box, about the height of the name and the detail line. A type glyph
+   (theme/asset-type-icons.css, `background-size: contain`) fills it, and an image's picture shows in it,
+   so that all items lead with a mark of one size and the names line up when the items stack. The margin
+   and the item's gap put 8 px between the box and the text. */
+.prompt-file-item-icon {
+	flex-shrink: 0;
+	width: var(--prompt_file_mark_box);
+	height: var(--prompt_file_mark_box);
+	margin-right: var(--ui_spacing_xs);
+}
+
+.prompt-file-item-icon.icon-folder {
+	background-size: var(--prompt_file_folder_glyph) var(--prompt_file_folder_glyph);
+	background-image-tint: var(--prompt_file_folder_glyph_tint);
+}
+
+.prompt-file-item-icon.icon-scene {
+	background-image-tint: var(--prompt_file_scene_glyph_tint);
+}
+
+/* An image's own picture (EditorAssetActions::ShowThumbnail): the service draws it whole and centered in
+   the box. The outline gives a dark picture an edge on the item's ground; the item's padding keeps it
+   clear of the item's border. */
+.prompt-file-item-icon.prompt-file-item-thumbnail {
+	border: 1px solid var(--ui_color_border_subtle);
+	border-radius: 2px;
+}
+
+/* While the picture is made: the panel's `.thumbnail-pending` mark (the call row's asset tile uses it at
+   16 px), drawn to fit the box as the type glyphs are. Its two classes outrank the panel's rule. */
+.prompt-file-item-thumbnail.thumbnail-pending {
+	background-size: contain;
+}
+
+/* The service says that no picture comes: the image's type glyph, bare like a GIF's, with no picture's
+   outline around it. Its three classes outrank the panel's `.thumbnail-unavailable` object glyph and the
+   outline rule above. */
+.prompt-file-item-icon.prompt-file-item-thumbnail.thumbnail-unavailable {
+	border-width: 0;
+	background-image: url("editor:Icons/image.svg");
+	background-size: contain;
+	background-image-tint: var(--ui_icon_tint_standard);
+}
+
+/* The selected connection cannot use this entry (a folder it cannot look in): the warning border.
+   After `.prompt-file-item`, so that it wins. */
+.prompt-file-item-warned {
+	border-color: var(--ui_color_warning_line);
+}
+
+/* One line of a folder item's tooltip (PromptFileTooltip.uxml). The shared `.tooltip-text` gives its color
+   and size; this rule makes each line take the bubble's width and start at its left edge. */
+.prompt-file-tooltip-line {
+	align-self: stretch;
+	text-align: left;
+}
+
+/* The file is still being read: the whole item is dimmed until the read lands. */
+.prompt-file-item-loading {
+	opacity: 0.6;
+}

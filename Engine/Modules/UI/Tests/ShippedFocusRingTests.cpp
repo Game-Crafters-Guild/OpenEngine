@@ -209,6 +209,41 @@ TEST(ShippedFocusRingTests, MouseFocusDoesNotRingWithTheShippedTheme)
         << "clicking a button must not draw a focus ring";
 }
 
+// A dropdown rings for keyboard focus as a button does, from the shipped control sheet of the Dropdown. The ring is on
+// the header, which paints the plate (ShippedFocusRingCompositeTests.cpp, section 3).
+TEST(ShippedFocusRingTests, ADropdownRingsForKeyboardFocus)
+{
+    std::string css;
+    for (const char* relative : {"theme/tokens.css", "controls/Dropdown.css", "theme/widgets.css"})
+    {
+        const std::string text = ReadShippedCss(relative);
+        ASSERT_FALSE(text.empty()) << "shipped stylesheet not staged next to the test exe: " << relative;
+        css += text;
+        css += '\n';
+    }
+    css += "#root { display: flex; flex-direction: column; width: 400px; height: 300px; padding: 40px; }\n"
+           "#target { width: 160px; height: 27px; }\n";
+    IsolatedUIFixture fx;
+    if (!fx.Build(1.0f, R"(<uielement id="root"><Dropdown id="target"/></uielement>)", css))
+    {
+        if (!fx.DeviceAvailable())
+            GTEST_SKIP() << fx.Diagnostic();
+        FAIL() << fx.Diagnostic();
+    }
+    fx.FocusViaTab();
+    ASSERT_EQ(fx.Manager().GetFocusedElementId(), "target") << "Tab must reach the dropdown";
+    ASSERT_TRUE(fx.Manager().IsFocusViaKeyboard()) << "Tab focus is keyboard focus";
+    const GameEngine::UIElement* header = nullptr;
+    for (const auto& child : fx.Element("target")->GetChildren())
+    {
+        if (child && child->HasClass("dropdown-header"))
+            header = child.get();
+    }
+    ASSERT_NE(header, nullptr) << "the dropdown has no header";
+    EXPECT_EQ(header->GetResolvedStyle().Visual.OutlineStyle, BorderStyle::Solid)
+        << "the shipped Dropdown sheet gives no ring for keyboard focus";
+}
+
 // ---------------------------------------------------------------------------
 // Cost: what a focus change makes the engine re-solve
 // ---------------------------------------------------------------------------

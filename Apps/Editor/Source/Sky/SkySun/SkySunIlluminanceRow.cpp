@@ -10,6 +10,7 @@
 #include "InspectorRegistry.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
+#include "Inspectors/InspectorUIHelpers.h"
 #include "Inspectors/LuxText.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/FloatField.h"
@@ -34,7 +35,7 @@ constexpr const char* kSunIlluminanceTooltip =
     "A clear overhead sun is about 100 000 lx; overcast is about 10 000 lx. The sky dims and reddens "
     "it toward the horizon and hands over to moonlight at night; this value does not change. Stored "
     "on the linked sun light.";
-constexpr const char* kNoSunText = "No sun: add or enable a directional light";
+constexpr const char* kNoSunText = "None: no directional light lights the scene";
 constexpr const char* kLinkTooltip = "Link this light as the sky's sun, so this row edits it.";
 // A driven sun under this fraction of the clear noon sun is almost certainly not what its author
 // meant: most often a scene saved at night by a build that wrote the night's dimming into the light.
@@ -157,6 +158,7 @@ ReadOnlySunRow AddReadOnlySunRow(UIElement* parent, ECS::World& world, ECS::Enti
     RefreshReadOnlySunRow(widgets, world, readout);
     return widgets;
 }
+
 } // namespace
 
 void AddSkySunIlluminanceRow(UIElement* parent, const InspectorContext& ctx,

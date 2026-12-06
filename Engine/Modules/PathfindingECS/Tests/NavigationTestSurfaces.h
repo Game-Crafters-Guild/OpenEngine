@@ -4,6 +4,7 @@
 // NavigationSurfaceSystem, as a scene would have them.
 
 #include "Components/Navigation/NavigationSurface.h"
+#include "PathfindingECS/Components/NavigationAgentState.h"
 #include "PathfindingECS/NavigationSurfaceRuntime.h"
 #include "PathfindingECS/Systems/NavigationSurfaceSystem.h"
 #include "Pathfinding/GridMap.h"
@@ -100,6 +101,21 @@ inline ECS::Entity CreateFlatGridSurface(ECS::World& world, uint32 width, uint32
     return entity;
 }
 
+// A mesh surface over level ground, `extent` meters on each side of the origin, baked.
+inline ECS::Entity CreateFlatMeshSurface(ECS::World& world, float32 extent)
+{
+    CreateGroundPlane(world);
+    auto entity = world.Create();
+    Components::NavigationSurface surface{};
+    surface.Mode = Components::NavigationSurfaceMode::Mesh;
+    surface.FitBounds = false;
+    surface.Extent = {extent, 10.0f, extent};
+    entity.Set(surface);
+    world.ProcessCommands();
+    BakeSurfaces(world);
+    return entity;
+}
+
 // A static box collider of half size (halfX, halfY, halfZ) about (x, y, z), turned about +Y so its
 // local X axis lies along (cosine, 0, -sine).
 inline ECS::Entity CreateTurnedBox(ECS::World& world, float32 x, float32 y, float32 z, float32 halfX, float32 halfY,
@@ -182,18 +198,31 @@ inline ECS::Entity CreateBoxFieldGridSurface(ECS::World& world, Pathfinding::Gri
     return entity;
 }
 
-// A digest of a baked grid: every cell's blocked flag and its height to the millimetre, so a
+// A digest of a baked grid: every cell's blocked flag and its world height to the millimetre, so a
 // last-bit difference in a platform's floating point does not change it.
 inline uint64 GridDigest(const Pathfinding::GridMap& grid)
 {
     uint64 hash = Hashing::kFnv1a64OffsetBasis;
+    const float64 originY = grid.GetSettings().Origin.Y;
     for (uint32 z = 0; z < grid.GetSettings().Depth; ++z)
         for (uint32 x = 0; x < grid.GetSettings().Width; ++x)
         {
+            const float64 height = originY + grid.GetCellLocalHeight(x, z);
             hash = Hashing::Fnv1a64Value(hash, static_cast<uint8>(grid.IsCellBlocked(x, z)));
-            hash = Hashing::Fnv1a64Value(hash, static_cast<int64>(std::llround(grid.GetCellHeight(x, z) * 1000.0f)));
+            hash = Hashing::Fnv1a64Value(hash, static_cast<int64>(std::llround(height * 1000.0)));
         }
     return hash;
+}
+
+// The agent's place in the simulation: its StepPosition once a step has taken it, else its
+// WorldTransform. Suites that update the movement system without NavigationPoseBlendSystem read it,
+// since nothing draws the agent there.
+inline Mathematics::WorldPosition SimulatedPosition(ECS::Entity agent)
+{
+    const auto* state = agent.Get<Components::NavigationAgentState>();
+    if (state && state->HasStepPosition)
+        return state->StepPosition;
+    return agent.Get<Components::WorldTransform>()->Position;
 }
 
 // The map handle the surface on `entity` owns.

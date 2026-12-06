@@ -6,8 +6,14 @@
 #include "Physics/PhysicsShapes.h"
 #include "Physics/PhysicsTypes.h"
 
+#include <span>
 #include <utility>
 #include <vector>
+
+namespace JobSystem
+{
+class WorkStealingThreadPool;
+}
 
 namespace GameEngine::Physics
 {
@@ -16,7 +22,8 @@ class IPhysicsBackend
 public:
     virtual ~IPhysicsBackend() = default;
 
-    virtual bool Initialize(const PhysicsWorldSettings& settings) = 0;
+    // `pool` may be null; see PhysicsWorld's constructor.
+    virtual bool Initialize(const PhysicsWorldSettings& settings, JobSystem::WorkStealingThreadPool* pool) = 0;
     virtual void Shutdown() = 0;
 
     virtual void Step(float32 deltaTime, int32 collisionSteps) = 0;
@@ -44,15 +51,15 @@ public:
                                          uint32 x, uint32 z,
                                          uint32 sizeX, uint32 sizeZ) = 0;
 
-    // Wake all dynamic bodies whose broadphase AABB intersects the box.
-    // Required after ANY heightfield geometry change: statics are not island
-    // members, so sleeping bodies never notice the ground moving.
-    virtual void ActivateBodiesInAABB(const AABB& worldBox) = 0;
+    // Wakes every dynamic and kinematic body whose bounding box meets the box, faces included; the test
+    // is exact at any distance from the world origin. Required after ANY heightfield geometry change:
+    // statics are not island members, so sleeping bodies never notice the ground moving.
+    virtual void ActivateBodiesInAABB(const WorldBox& worldBox) = 0;
 
-    // The dynamic bodies, asleep or awake, whose broadphase box meets the box (the bodies
-    // ActivateBodiesInAABB wakes, without the kinematic ones), each with its world-space bounds.
+    // The dynamic bodies, asleep or awake, whose bounding box meets the box (the bodies
+    // ActivateBodiesInAABB wakes, without the kinematic ones), each with its exact world-space bounds.
     // Clears outBodies first.
-    virtual void GetDynamicBodiesInAABB(const AABB& worldBox, std::vector<BodyBounds>& outBodies) const = 0;
+    virtual void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const = 0;
 
     // The distance in meters at which two bodies start a contact. A body placed this far
     // above a surface comes to rest on it.
@@ -69,6 +76,9 @@ public:
 
     virtual Vector3 GetLinearVelocity(BodyHandle body) const = 0;
     virtual void SetLinearVelocity(BodyHandle body, const Vector3& velocity) = 0;
+    // The linear velocities of many bodies in one read, one entry per body: zero for a handle that names
+    // no body. outVelocities.size() equals bodies.size().
+    virtual void GetLinearVelocities(std::span<const BodyHandle> bodies, std::span<Vector3> outVelocities) const = 0;
 
     virtual Vector3 GetAngularVelocity(BodyHandle body) const = 0;
     virtual void SetAngularVelocity(BodyHandle body, const Vector3& velocity) = 0;

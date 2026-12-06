@@ -10,6 +10,8 @@
 
 #include "Engine/Rendering/MeshGPUResidency.h"
 
+#include <atomic>
+#include <thread>
 #include <vector>
 
 using namespace GameEngine::Rendering;
@@ -192,3 +194,30 @@ TEST(MeshGPUResidencyTest, WindowIsRoundedToAPowerOfTwoAndClamped)
     EXPECT_EQ(MeshGPUResidency(4u).PendingWindow(), 4u);
     EXPECT_EQ(MeshGPUResidency(1000u).PendingWindow(), 1024u);
 }
+
+#if GTEST_HAS_DEATH_TEST && GE_DEBUG_INSTRUMENTATION && !defined(NDEBUG)
+// No writer can be parked, so thread 1 resets a large window again and again and is inside a writer almost all
+// the time. Thread 2 calls BeginUpload meanwhile; the writer that starts second reports the overlap.
+TEST(MeshGPUResidencyDeathTest, ABeginUploadDuringAResetAsserts)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            MeshGPUResidency residency(1u << 20);
+            std::atomic<bool> resetting{false};
+            std::atomic<bool> finished{false};
+            std::thread first([&residency, &resetting, &finished] {
+                resetting.store(true, std::memory_order_relaxed);
+                for (int pass = 0; pass < 64; ++pass)
+                    residency.ResetAfterDeviceRebuild();
+                finished.store(true, std::memory_order_relaxed);
+            });
+            while (!resetting.load(std::memory_order_relaxed))
+                std::this_thread::yield();
+            while (!finished.load(std::memory_order_relaxed))
+                (void)residency.BeginUpload();
+            first.join();
+        },
+        "two uses of this MeshGPUResidency writer overlapped");
+}
+#endif

@@ -148,7 +148,12 @@ std::unique_ptr<EditorApplication::EditorWindowContext> ColorPickerWindow::Creat
 #else
         false;
 #endif
-    if (!ctx->window->Create({.Title = ctx->title, .Width = kWidth, .Height = kHeight, .ToolWindow = true, .StartHidden = kStartHidden}))
+    if (!ctx->window->Create({.Title = ctx->title,
+                              .Width = kWidth,
+                              .Height = kHeight,
+                              .ToolWindow = true,
+                              .StartHidden = kStartHidden,
+                              .FocusOnShow = params.focusOnShow}))
     {
         Logger::Log::Error("Editor: Failed to create color picker window");
         return nullptr;

@@ -13,6 +13,7 @@
 #include "Assets/AudioAsset.h"
 #include "Assets/ModelAsset.h"
 #include "Assets/TextureAsset.h"
+#include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
@@ -48,6 +49,13 @@ void WriteTextFile(const std::filesystem::path& p, const std::string& text)
     WriteBinaryFile(p, text.data(), text.size());
 }
 
+// Report a file edit, as the file watcher does: the manager reloads only a change that is reported.
+void ReportEdit(AssetManager& manager, const std::filesystem::path& file)
+{
+    ExpectedAssetWrite write = manager.ExpectWrite(file);
+    write.Report(file);
+}
+
 template <typename Predicate>
 bool WaitUntil(Predicate&& predicate, int timeoutMs = 10000, int pollMs = 20)
 {
@@ -62,7 +70,7 @@ bool WaitUntil(Predicate&& predicate, int timeoutMs = 10000, int pollMs = 20)
 }
 
 // The mtime baseline recorded at Load() must be strictly older than the next
-// write's mtime for NeedsReload()/the supersede gate to notice the change.
+// write's mtime for the supersede gate to notice the change.
 void SleepPastMtimeGranularity()
 {
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
@@ -76,6 +84,8 @@ class AsyncReloadTestAsset final : public Asset
   public:
     static inline std::atomic<int> s_DecodeStarted{0};
     static inline std::atomic<bool> s_BlockDecodes{false};
+    // Longer than the longest hold of a test (two mtime steps and one wait of WaitUntil).
+    static constexpr int kParkedDecodeTimeoutMs = 20000;
 
     static void ResetStatics()
     {
@@ -100,9 +110,12 @@ class AsyncReloadTestAsset final : public Asset
     bool LoadFromData(std::span<const uint8> data) override
     {
         s_DecodeStarted.fetch_add(1);
-        while (s_BlockDecodes.load())
+        // A decode on the thread that pumps Update() cannot be released by that thread: fail and open the gate.
+        if (!WaitUntil([] { return !s_BlockDecodes.load(); }, kParkedDecodeTimeoutMs, 5))
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ADD_FAILURE() << "A held decode was not released in " << kParkedDecodeTimeoutMs
+                          << " ms: it ran on the thread that holds it, not on a worker of the manager's job system";
+            s_BlockDecodes.store(false);
         }
         return ApplyContent(std::string(data.begin(), data.end()));
     }
@@ -161,12 +174,20 @@ class AsyncReloadFixture
         std::filesystem::create_directories(Root / "Assets", ec);
 
         Pool = std::make_unique<JobSystem::WorkStealingThreadPool>(4);
+        ReadQueue = std::make_unique<FileSystem::FileReadQueue>(*Pool);
         Manager = std::make_unique<AssetManager>();
-        Initialized = Manager->Initialize(Root / "Assets", Pool.get(),
+        Initialized = Manager->Initialize(Root / "Assets", ReadQueue.get(),
                                           Root / "AssetDatabase.assetdb",
                                           Root / ".Cache" / "AssetDatabase");
         if (!Initialized)
             return;
+        // Async reloads run on the manager's job system; a manager without one has no reload pipeline to test.
+        if (!Manager->HasJobSystem())
+        {
+            ADD_FAILURE() << "The asset manager has no job system after Initialize with a read queue";
+            Initialized = false;
+            return;
+        }
         Manager->SetHotReloadEnabled(true);
 
         AssetTypeRegistration registration(
@@ -186,6 +207,7 @@ class AsyncReloadFixture
         if (Manager)
             Manager->Shutdown();
         Manager.reset();
+        ReadQueue.reset();
         Pool.reset();
         std::error_code ec;
         std::filesystem::remove_all(Root, ec);
@@ -207,6 +229,7 @@ class AsyncReloadFixture
 
     std::filesystem::path Root;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> Pool;
+    std::unique_ptr<FileSystem::FileReadQueue> ReadQueue;
     std::unique_ptr<AssetManager> Manager;
     bool Initialized = false;
     bool Registered = false;
@@ -284,6 +307,7 @@ TEST(AsyncAssetReload, SwapsPayloadInPlace_PointerStable_FiresReloadedEvent)
 
     SleepPastMtimeGranularity();
     WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    ReportEdit(*fx.Manager, fx.Root / "Assets" / relPath);
 
     ASSERT_TRUE(WaitUntil(
         [&]
@@ -321,6 +345,7 @@ TEST(AsyncAssetReload, SecondChangeSupersedes_DropRestart_NoDuplicateAdopt)
 
     SleepPastMtimeGranularity();
     WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    ReportEdit(*fx.Manager, fx.Root / "Assets" / relPath);
     ASSERT_TRUE(WaitUntil(
         [&]
         {
@@ -341,6 +366,7 @@ TEST(AsyncAssetReload, SecondChangeSupersedes_DropRestart_NoDuplicateAdopt)
 
     SleepPastMtimeGranularity();
     WriteTextFile(fx.Root / "Assets" / relPath, "v3");
+    ReportEdit(*fx.Manager, fx.Root / "Assets" / relPath);
     ASSERT_TRUE(WaitUntil(
         [&]
         {
@@ -518,6 +544,7 @@ TEST(AsyncAssetReload, FailedDecodeKeepsPreviousPayload_ThenRecovers)
 
     SleepPastMtimeGranularity();
     WriteTextFile(fx.Root / "Assets" / relPath, "FAIL");
+    ReportEdit(*fx.Manager, fx.Root / "Assets" / relPath);
 
     ASSERT_TRUE(WaitUntil(
         [&]
@@ -534,6 +561,7 @@ TEST(AsyncAssetReload, FailedDecodeKeepsPreviousPayload_ThenRecovers)
     // The pipeline must not wedge: a subsequent good save still lands.
     SleepPastMtimeGranularity();
     WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    ReportEdit(*fx.Manager, fx.Root / "Assets" / relPath);
     ASSERT_TRUE(WaitUntil(
         [&]
         {
@@ -621,6 +649,7 @@ TEST(AsyncAssetReload, ModelObj_AdoptsNewGeometryInPlace)
 
     SleepPastMtimeGranularity();
     WriteTextFile(absPath, MakeObj(2));
+    ReportEdit(*fx.Manager, absPath);
 
     ASSERT_TRUE(WaitUntil(
         [&]
@@ -658,6 +687,7 @@ TEST(AsyncAssetReload, AudioWav_AdoptsNewPcmInPlace)
     SleepPastMtimeGranularity();
     const auto longWav = MakeWav(16000u, 3200u);
     WriteBinaryFile(absPath, longWav.data(), longWav.size());
+    ReportEdit(*fx.Manager, absPath);
 
     ASSERT_TRUE(WaitUntil(
         [&]
@@ -695,6 +725,7 @@ TEST(AsyncAssetReload, TextureBmp_AdoptsNewDimensionsInPlace)
     SleepPastMtimeGranularity();
     const auto bigBmp = MakeBmp(4, 4, 0, 0, 255);
     WriteBinaryFile(absPath, bigBmp.data(), bigBmp.size());
+    ReportEdit(*fx.Manager, absPath);
 
     ASSERT_TRUE(WaitUntil(
         [&]
@@ -736,6 +767,7 @@ TEST(AsyncAssetReload, ReloadedEventCarriesTheGuidsThatRedirectToTheAsset)
 
     SleepPastMtimeGranularity();
     WriteTextFile(fx.Root / "Assets" / relPath, "v2");
+    ReportEdit(*fx.Manager, fx.Root / "Assets" / relPath);
     ASSERT_TRUE(WaitUntil(
         [&]
         {

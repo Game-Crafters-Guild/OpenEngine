@@ -17,6 +17,7 @@ namespace GameEngine::Engine::Renderer
 {
 using ::GameEngine::Rendering::ComputePipelineId;
 using ::GameEngine::Rendering::DescriptorSetLayoutDesc;
+using ::GameEngine::Rendering::SamplerHandle;
 } // namespace GameEngine::Engine::Renderer
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
@@ -29,7 +30,8 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 //   * Default, the occlusion pyramid "View.HZB" (R2.1 two-phase HZB occlusion,
 //     design §5-A5): MIN keeps the FARTHEST depth, so culling stays
 //     conservative. Built from View.DepthResolved for a view with a phase-B
-//     slice.
+//     slice. A frame whose phase-B cull is elided skips the build and keeps the
+//     last pyramid; a change of depth extent wakes phase B and rebuilds it.
 //   * "reduce": "nearest", the reflection traversal pyramid "View.SSRHiZ": MAX
 //     keeps the NEAREST depth, so a ray march registers a crossing as soon as
 //     it could hit a surface. ScreenSpaceReflectionsNode owns that instance and
@@ -54,7 +56,8 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 //     passes is the only synchronization. Capped at mip-7 extents <= 32
 //     (depth extents <= 4223 per axis); larger falls back to the chain.
 //   * Per-mip chain (fallback: GE_HZB_SPD=0, over-large extents, or the SPD
-//     shaderpkgs missing): one dispatch per mip via hzb_build.comp. Per-mip
+//     shaderpkgs missing): one dispatch per mip via hzb_build.comp, mip 0 from
+//     its hzb_build_from_depth build, which samples the depth. Per-mip
 //     subresource edges — each reduce pass Reads mip m-1 and Writes mip m of
 //     the SAME texture (RGRange BaseMip) — give the graph the RAW barrier
 //     between dispatches without self-hazarding (RGTypes' Hi-Z case).
@@ -72,23 +75,34 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 class HZBBuildNode final : public IRenderPipelineNode
 {
   public:
+    ~HZBBuildNode() override;
+
     const char* GetTypeName() const override { return "HZBBuild"; }
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void Declare(RenderPipelineInstance& instance, const PipelineDeclareContext& ctx) override;
     void DeclareForView(ViewDeclare& d) override;
-    void RequestPausedViewPipelines(const PausedViewPrewarm& prewarm) override;
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
     void LoadShaders(IDevice* device);
+    // The set-0 indices of one build of hzb_build.comp, as its layout was built from them.
+    struct ChainBindings
+    {
+        uint32_t Src = 0u;
+        uint32_t Dst = 1u;
+    };
+    // Loads one build of hzb_build.comp and fills its set-0 layout and indices. fromDepth selects the
+    // mip-0 build, which samples the depth. Returns an invalid id on a load failure.
+    ComputePipelineId LoadChainShader(IDevice* device, bool fromDepth, DescriptorSetLayoutDesc& outLayout,
+                                      ChainBindings& outBindings);
     // True when the pyramid of a w x h depth source builds with the two-dispatch SPD path.
     bool BuildsWithSpd(uint32_t w, uint32_t h) const;
     void LoadSpdShader(IDevice* device);
-    // Slang-lane spike (GE_SHADER_SLANG_LANE=1): compile the staged
-    // Shaders/Slang/hzb_build.slang through ShaderCompileService instead of
-    // loading the prebuilt GLSL package — the Gate-2 A/B wiring. Fail-visible:
-    // any miss warns and the caller falls back to the .shaderpkg.
-    bool TryCompileSlangChainShader(::GameEngine::Rendering::ShaderSourceKind kind,
+    // With GE_SHADER_SLANG_LANE=1, compiles Shaders/Slang/hzb_build.slang in place of the .shaderpkg;
+    // fromDepth compiles the mip-0 build (HZB_BUILD_FROM_DEPTH). A miss warns and returns false, and the
+    // caller loads the .shaderpkg.
+    bool TryCompileSlangChainShader(::GameEngine::Rendering::ShaderSourceKind kind, bool fromDepth,
                                     ::GameEngine::Rendering::ShaderPackage& outPkg);
     // Two-dispatch SPD build (tile pass + finalize pass) under this instance's reduction.
     void DeclareSpdBuild(ViewDeclare& d, ::GameEngine::Rendering::RenderGraph::RGTexture depth,
@@ -114,9 +128,16 @@ class HZBBuildNode final : public IRenderPipelineNode
     // "reduce": "nearest": MAX keeps the nearest depth (the reflection traversal pyramid).
     bool m_Nearest = false;
 
+    // The device that made m_DepthSampler; the destructor gives the sampler back to it.
+    IDevice* m_Device = nullptr;
     bool m_LoadAttempted = false;
+    // Valid only when both chain builds loaded: the chain needs its mip-0 build.
     ComputePipelineId m_PipelineId{};
     DescriptorSetLayoutDesc m_Set0Layout{};
+    ComputePipelineId m_FromDepthPipelineId{};
+    DescriptorSetLayoutDesc m_FromDepthSet0Layout{};
+    // Point-clamp sampler for the depth reads of the chain's mip 0 and the SPD tile pass.
+    SamplerHandle m_DepthSampler{};
     ComputePipelineId m_SpdPipelineId{};
     DescriptorSetLayoutDesc m_SpdSet0Layout{};
     ComputePipelineId m_SpdFinalizePipelineId{};
@@ -124,9 +145,9 @@ class HZBBuildNode final : public IRenderPipelineNode
     // Set0 binding indices resolved from the shaders' reflected meta by name
     // at load time (fallback to the GLSL literals on a reflection miss).
     // Cached so the execute paths add zero lookup.
-    uint32_t m_SrcBinding = 0u;      // hzb_build.comp uSrc
-    uint32_t m_DstBinding = 1u;      // hzb_build.comp uDst
-    uint32_t m_SpdDepthBinding = 0u; // hzb_spd.comp uDepth
+    ChainBindings m_FromDepthBindings{}; // hzb_build.comp uSrc/uDst, mip-0 build
+    ChainBindings m_ReduceBindings{};    // hzb_build.comp uSrc/uDst, reduce build
+    uint32_t m_SpdDepthBinding = 0u; // hzb_spd.comp uDepth (sampled)
     uint32_t m_SpdMip0Binding = 1u;  // hzb_spd.comp uMip0
     uint32_t m_SpdMipsBinding = 2u;  // hzb_spd.comp uMips[6]
     uint32_t m_SpdFinalizeMipsBinding = 0u; // hzb_spd_finalize.comp uMips[12]

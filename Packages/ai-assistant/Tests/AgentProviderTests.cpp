@@ -15,6 +15,10 @@ namespace
 class FakeSessionProvider final : public IAgentProvider
 {
 public:
+    std::optional<SetupStep> FindSetupProblemWithoutRunning(std::span<const std::filesystem::path>) const override
+    {
+        return std::nullopt;
+    }
     std::string_view Id() const override { return "fake-session"; }
 
     ProviderCapabilities Capabilities() const override

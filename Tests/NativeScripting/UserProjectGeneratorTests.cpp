@@ -8,13 +8,22 @@
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/SdkManifest.h"
 #include "NativeScripting/UserProjectGenerator.h"
+#include "EngineLogCapture.h"
+#include "../TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
+
+#if defined(_WIN32)
+#include <share.h> // _SH_DENYRW
+#endif
 
 namespace ns = GameEngine::NativeScripting;
 namespace fs = std::filesystem;
@@ -49,6 +58,25 @@ std::string ReadFile(const fs::path& path)
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// The generated text for a config.
+std::string GeneratedText(const ns::NativeBuildConfig& config)
+{
+    return ns::UserProjectGenerator::BuildCMakeListsContent(config);
+}
+
+// The items of the generated loop `foreach(<loopVariable> IN ITEMS ...)`, as written: each one
+// a quoted argument after a space. Empty when the loop is missing.
+std::string LoopItems(const std::string& content, std::string_view loopVariable)
+{
+    const std::string key = "foreach(" + std::string(loopVariable) + " IN ITEMS";
+    const std::size_t keyAt = content.find(key);
+    if (keyAt == std::string::npos)
+        return {};
+    const std::size_t itemsAt = keyAt + key.size();
+    const std::size_t lineEnd = content.find(")\n", itemsAt);
+    return content.substr(itemsAt, lineEnd - itemsAt);
+}
+
 // The project the editor generates from a staged SDK: a minimal manifest plus `extraLines`,
 // loaded the way the editor loads it.
 std::string GenerateFromSdkManifest(const fs::path& sdkRoot, const std::string& extraLines)
@@ -66,14 +94,14 @@ std::string GenerateFromSdkManifest(const fs::path& sdkRoot, const std::string& 
     config.SourceDir = sdkRoot.parent_path() / "Project" / "Assets";
     config.BuildDir = sdkRoot.parent_path() / "Project" / ".Cache" / "NativeScripts" / "build";
     fs::remove_all(sdkRoot, ec);
-    return ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    return GeneratedText(config);
 }
 } // namespace
 
 TEST(UserProjectGenerator, SdkPathsGoThroughVariableWithLastKnownGoodDefault)
 {
     const auto config = MakeSdkConfig("/geproj", "/editor/SDK");
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GeneratedText(config);
 
     // The variable block: engine-driven configures override it; the baked default is
     // the IDE last-known-good, guarded by a loud failure when the directory is gone.
@@ -91,12 +119,8 @@ TEST(UserProjectGenerator, SdkPathsGoThroughVariableWithLastKnownGoodDefault)
     EXPECT_EQ(CountOccurrences(content, "/editor/SDK"), 1u);
 
     // Project-side paths are relocation-proof too: the user include dir is the source
-    // dir itself, and scanner outputs are globbed project-relative (content therefore
-    // does not depend on whether the scanner ran).
+    // dir itself, and no build folder is named (the scan step writes into the build tree).
     EXPECT_NE(content.find("\"${CMAKE_CURRENT_SOURCE_DIR}\""), std::string::npos);
-    EXPECT_NE(content.find("file(GLOB _generated_sources CONFIGURE_DEPENDS "
-                           "\"${CMAKE_CURRENT_SOURCE_DIR}/../.Cache/NativeScripts/build/*.gen.cpp\")"),
-              std::string::npos);
     EXPECT_EQ(content.find("/geproj"), std::string::npos) << "project paths must not be baked absolute";
 }
 
@@ -107,15 +131,37 @@ TEST(UserProjectGenerator, NonDebugConfigsCarryDebugInfoFlags)
     // The generated project must add RelWithDebInfo-style symbols to every
     // non-Debug config, MSVC and otherwise.
     const auto config = MakeSdkConfig("/geproj", "/editor/SDK");
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GeneratedText(config);
 
     EXPECT_NE(content.find("target_compile_options(UserScripts PRIVATE "
                            "$<$<NOT:$<CONFIG:Debug>>:/Zi> $<$<NOT:$<CONFIG:Debug>>:/Zo>)"),
               std::string::npos);
-    EXPECT_NE(content.find("target_link_options(UserScripts PRIVATE $<$<NOT:$<CONFIG:Debug>>:/DEBUG>)"),
+    // The image names its PDB by file name only, so a debugger finds it beside the loaded copy.
+    EXPECT_NE(content.find("target_link_options(UserScripts PRIVATE $<$<NOT:$<CONFIG:Debug>>:/DEBUG> "
+                           "\"/PDBALTPATH:UserScripts.pdb\")"),
               std::string::npos);
     EXPECT_NE(content.find("target_compile_options(UserScripts PRIVATE $<$<NOT:$<CONFIG:Debug>>:-g>)"),
               std::string::npos);
+}
+
+// A configure that does not come through the editor or the generated presets stops before project()
+// with the fix, and any other configure takes the build lock unless its parent holds it.
+TEST(UserProjectGenerator, AConfigureOutsideThePresetsStopsWithTheFixAndOthersTakeTheLock)
+{
+    const std::string content = GeneratedText(MakeSdkConfig("/geproj", "/editor/SDK"));
+    const std::size_t project = content.find("project(UserScripts");
+    const std::size_t refusal = content.find(
+        "message(FATAL_ERROR \"Build this project through the generated presets (CMakeUserPresets.json). This build "
+        "did not start through them, so it cannot take turns with the editor.\")");
+    // The wait for the lock: a statement of its own line, after the attempt that prints the wait line.
+    const std::size_t lock = content.find("\n        file(LOCK \"${_ge_build_lock}\" GUARD PROCESS)\n");
+    ASSERT_NE(refusal, std::string::npos) << content;
+    ASSERT_NE(lock, std::string::npos) << content;
+    EXPECT_LT(refusal, project);
+    EXPECT_LT(lock, project);
+    EXPECT_NE(content.find("if(NOT DEFINED ENV{GE_NATIVE_BUILD_LOCK})"), std::string::npos) << content;
+    EXPECT_NE(content.find("set(_ge_build_lock \"${GE_NATIVE_ACTIVE_DIR}/NativeBuild.lock\")"), std::string::npos)
+        << content;
 }
 
 TEST(UserProjectGenerator, DebugFastIsDeclaredForMultiConfigGenerators)
@@ -126,7 +172,7 @@ TEST(UserProjectGenerator, DebugFastIsDeclaredForMultiConfigGenerators)
     // generated project must declare it — and must do so AFTER project(), which is what
     // seeds CMAKE_CONFIGURATION_TYPES in the first place.
     const auto config = MakeSdkConfig("/geproj", "/editor/SDK");
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GeneratedText(config);
 
     const std::size_t projectCall = content.find("project(UserScripts LANGUAGES CXX C)");
     const std::size_t declare =
@@ -161,7 +207,7 @@ TEST(UserProjectGenerator, MsvcUserModulesCompileWithBigObj)
     // non-MSVC user build broke on an unknown flag, and the else() arm cannot carry an
     // equivalent -- MinGW's -Wa,-mbig-obj is not valid for Linux or macOS clang.
     const auto config = MakeSdkConfig("/geproj", "/editor/SDK");
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GeneratedText(config);
 
     const std::size_t msvcArm = content.find("if(MSVC)");
     const std::size_t bigObj =
@@ -172,38 +218,37 @@ TEST(UserProjectGenerator, MsvcUserModulesCompileWithBigObj)
     EXPECT_LT(bigObj, content.find("else()", msvcArm));
 }
 
-// GCC rejects the SDK's UI headers without -Wno-changes-meaning, so the
-// generated project carries the flag the engine builds with, in the non-MSVC arm.
-TEST(UserProjectGenerator, GccArmDisablesChangesMeaning)
+// The engine headers need compile options (Engine's interface: /utf-8, /Zc:preprocessor,
+// -ffp-contract=off, ...). The SDK manifest carries them, and the generated project compiles every
+// user source with each one, generator expressions left for the project's own configure.
+TEST(UserProjectGenerator, ManifestCompileOptionsReachTheModule)
 {
-    const auto config = MakeSdkConfig("/geproj", "/editor/SDK");
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GenerateFromSdkManifest(
+        fs::temp_directory_path() / "ge_upg_options_sdk",
+        "options=/utf-8;/Zc:preprocessor;$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffp-contract=off>\n");
 
-    const std::size_t otherArm = content.find("else()", content.find("if(MSVC)"));
-    const std::size_t flag = content.find(
-        "target_compile_options(UserScripts PRIVATE "
-        "$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Wno-changes-meaning>)");
-    ASSERT_NE(otherArm, std::string::npos);
-    ASSERT_NE(flag, std::string::npos);
-    EXPECT_GT(flag, otherArm);
-    EXPECT_LT(flag, content.find("endif()", otherArm));
+    EXPECT_NE(content.find("target_compile_options(UserScripts PRIVATE\n"
+                           "    \"/utf-8\"\n"
+                           "    \"/Zc:preprocessor\"\n"
+                           "    \"$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffp-contract=off>\"\n"
+                           ")"),
+              std::string::npos)
+        << content;
 }
 
-// A user module compiles the engine's inline maths too, so the non-MSVC arm turns off
-// contraction for the same languages as the engine and its SDK.
-TEST(UserProjectGenerator, NonMsvcArmTurnsOffContraction)
+// A compile option or definition is one quoted CMake argument: a quote, a backslash or a variable
+// reference in it stays text, and a generator expression stays for the project's own configure.
+TEST(UserProjectGenerator, CompileOptionsAreQuotedCMakeArguments)
 {
-    const auto config = MakeSdkConfig("/geproj", "/editor/SDK");
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.CompileOptions = {R"(-DGREETING="a\b ${NAME}")", "$<$<CONFIG:Debug>:/Od>", "$ENV{HOME}/$CACHE{NAME}"};
+    config.CompileDefinitions = {R"(GREETING="a b ${NAME}")"};
+    const std::string content = GeneratedText(config);
 
-    const std::size_t otherArm = content.find("else()", content.find("if(MSVC)"));
-    const std::size_t flag = content.find(
-        "target_compile_options(UserScripts PRIVATE "
-        "$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffp-contract=off>)");
-    ASSERT_NE(otherArm, std::string::npos);
-    ASSERT_NE(flag, std::string::npos);
-    EXPECT_GT(flag, otherArm);
-    EXPECT_LT(flag, content.find("endif()", otherArm));
+    EXPECT_NE(content.find(R"(    "GREETING=\"a b \${NAME}\"")"), std::string::npos) << content;
+    EXPECT_NE(content.find(R"(    "-DGREETING=\"a\\b \${NAME}\"")"), std::string::npos) << content;
+    EXPECT_NE(content.find(R"(    "\$ENV{HOME}/\$CACHE{NAME}")"), std::string::npos) << content;
+    EXPECT_NE(content.find(R"(    "$<$<CONFIG:Debug>:/Od>")"), std::string::npos) << content;
 }
 
 // EditorSDK phase 1: an Editor-kind module config links the EditorSDK import
@@ -215,44 +260,94 @@ TEST(UserProjectGenerator, EditorModuleConfigLinksEditorSdk)
     config.EditorImportLib = fs::path("/editor/SDK") / "lib" / "Debug" / "EditorSDK.lib";
     config.EditorIncludeDirs = {fs::path("/editor/SDK") / "include-editor"};
 
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GeneratedText(config);
     EXPECT_NE(content.find("\"${GAMEENGINE_SDK_DIR}/lib/Debug/EditorSDK.lib\""), std::string::npos);
     EXPECT_NE(content.find("\"${GAMEENGINE_SDK_DIR}/include-editor\""), std::string::npos);
 
     // Runtime shape: no editor interface anywhere in the generated project.
-    const std::string runtimeContent =
-        ns::UserProjectGenerator::BuildCMakeListsContent(MakeSdkConfig("/geproj", "/editor/SDK"));
+    const std::string runtimeContent = GeneratedText(MakeSdkConfig("/geproj", "/editor/SDK"));
     EXPECT_EQ(runtimeContent.find("EditorSDK.lib"), std::string::npos);
     EXPECT_EQ(runtimeContent.find("include-editor"), std::string::npos);
+}
+
+// The module's own public folders and the public folders of each module it includes are on the
+// compile line, in that order; the source root of an included module is not.
+TEST(UserProjectGenerator, PublicFoldersOfTheModuleAndOfTheModulesItIncludesAreOnTheIncludePath)
+{
+    auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.PublicIncludeDirs = {fs::path("/geproj/Assets/Include")};
+    config.Dependencies = {ns::NativeModuleDependency{"SimCore", "sim-core", fs::path("/packs/sim-core/Native"),
+                                                      fs::path("/packs/sim-core"),
+                                                      {fs::path("/packs/sim-core/Native/Include")}}};
+    const std::string content = GeneratedText(config);
+
+    const std::size_t includes = content.find("target_include_directories(UserScripts PRIVATE\n");
+    ASSERT_NE(includes, std::string::npos);
+    const std::size_t end = content.find(")\n", includes);
+    const std::size_t own = content.find("    \"/geproj/Assets/Include\"\n", includes);
+    const std::size_t dependency = content.find("    \"/packs/sim-core/Native/Include\"\n", includes);
+    ASSERT_NE(own, std::string::npos) << content;
+    ASSERT_NE(dependency, std::string::npos) << content;
+    EXPECT_LT(own, dependency);
+    EXPECT_LT(dependency, end);
+    EXPECT_EQ(content.find("    \"/packs/sim-core/Native\"\n"), std::string::npos)
+        << "the source root of an included module is not public";
+}
+
+// A project and a package whose paths hold characters that the Windows code page cannot hold
+// generate a project: the file holds the paths in UTF-8, the encoding that CMake reads.
+TEST(UserProjectGenerator, APathOutsideTheCodePageIsWrittenInUtf8)
+{
+    const fs::path scratch = fs::temp_directory_path() / fs::path(u8"ge_upg_プロジェクト");
+    std::error_code ec;
+    fs::remove_all(scratch, ec);
+    auto config = MakeSdkConfig(scratch / "Project", "/editor/SDK");
+    config.ProjectDir = scratch / "Project" / ".Cache" / "NativeScripts" / "project";
+    const fs::path packageInclude = scratch / fs::path(u8"ツール") / "Native" / "Include";
+    config.Dependencies = {ns::NativeModuleDependency{"Tool", "tool", packageInclude.parent_path(),
+                                                      packageInclude.parent_path().parent_path(), {packageInclude}}};
+
+    bool changed = false;
+    std::string error;
+    const fs::path written = ns::UserProjectGenerator::Generate(config, changed, error);
+    ASSERT_FALSE(written.empty()) << error;
+    const std::string content = ReadFile(written);
+    EXPECT_NE(content.find(GameEngine::PathToUtf8(config.SourceDir)), std::string::npos) << content;
+    EXPECT_NE(content.find(GameEngine::PathToUtf8(packageInclude)), std::string::npos) << content;
+    fs::remove_all(scratch, ec);
+}
+
+// The source glob names the translation-unit and header extensions of the lists that the digest and
+// the watcher read (NativeSourceTree.h). Headers are sources: an IDE shows them, and the scan reads them.
+TEST(UserProjectGenerator, TheSourceGlobTakesEveryTranslationUnitExtension)
+{
+    const std::string content = GeneratedText(MakeSdkConfig("/geproj", "/editor/SDK"));
+
+    EXPECT_NE(content.find("file(GLOB_RECURSE _user_sources CONFIGURE_DEPENDS"
+                           " \"${GAMEENGINE_USER_SOURCE_DIR}/*.cpp\" \"${GAMEENGINE_USER_SOURCE_DIR}/*.cc\""
+                           " \"${GAMEENGINE_USER_SOURCE_DIR}/*.cxx\" \"${GAMEENGINE_USER_SOURCE_DIR}/*.c\""
+                           " \"${GAMEENGINE_USER_SOURCE_DIR}/*.h\" \"${GAMEENGINE_USER_SOURCE_DIR}/*.hpp\""
+                           " \"${GAMEENGINE_USER_SOURCE_DIR}/*.hxx\" \"${GAMEENGINE_USER_SOURCE_DIR}/*.hh\")\n"),
+              std::string::npos)
+        << content;
 }
 
 TEST(UserProjectGenerator, SourceGlobExcludesBuildTreesByTheAssetIgnoreRules)
 {
     const auto config = MakeSdkConfig("/geproj", "/editor/SDK");
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GeneratedText(config);
 
     // The excluded names are the engine's asset ignore rules for the source root, not a
     // second list: a package whose sources sit at its root builds into a .Cache inside
     // that root, and the staleness digest walks the same rules.
-    constexpr std::string_view kIgnoredDirsKey = "set(_ge_ignored_dirs \"";
-    const std::size_t keyAt = content.find(kIgnoredDirsKey);
-    ASSERT_NE(keyAt, std::string::npos);
-    const std::size_t valueAt = keyAt + kIgnoredDirsKey.size();
-    const std::size_t valueEnd = content.find('"', valueAt);
-    ASSERT_NE(valueEnd, std::string::npos);
-    const std::string names = ";" + content.substr(valueAt, valueEnd - valueAt) + ";";
+    const std::string names = LoopItems(content, "_ge_ignored_dir");
     for (const char* name : {".cache", ".git", "cmakefiles"})
-        EXPECT_NE(names.find(";" + std::string(name) + ";"), std::string::npos) << name;
+        EXPECT_NE(names.find(" \"" + std::string(name) + "\""), std::string::npos) << name;
 
     // Tool output names apply directly under the source root only, as path prefixes.
-    constexpr std::string_view kIgnoredPrefixesKey = "set(_ge_ignored_path_prefixes \"";
-    const std::size_t prefixesAt = content.find(kIgnoredPrefixesKey);
-    ASSERT_NE(prefixesAt, std::string::npos);
-    const std::size_t prefixesValueAt = prefixesAt + kIgnoredPrefixesKey.size();
-    const std::string prefixes =
-        ";" + content.substr(prefixesValueAt, content.find('"', prefixesValueAt) - prefixesValueAt) + ";";
+    const std::string prefixes = LoopItems(content, "_ge_ignored_path_prefix");
     for (const char* prefix : {"bin/", "build/", "obj/", "out/"})
-        EXPECT_NE(prefixes.find(";" + std::string(prefix) + ";"), std::string::npos) << prefix;
+        EXPECT_NE(prefixes.find(" \"" + std::string(prefix) + "\""), std::string::npos) << prefix;
 
     // Build trees that name themselves after a configuration need a name prefix.
     EXPECT_NE(content.find("set(_ge_ignored_dir_prefixes \"cmake-build-\")"), std::string::npos);
@@ -271,8 +366,7 @@ TEST(UserProjectGenerator, SourceGlobDropsAToolOutputFolderWithAMarkerAtAnyDepth
 {
     // The staleness digest skips a deep "build" that holds CMakeCache.txt, so the compile must
     // skip it too, or a FetchContent _deps/*-src tree inside it compiles into the module.
-    const std::string content =
-        ns::UserProjectGenerator::BuildCMakeListsContent(MakeSdkConfig("/geproj", "/editor/SDK"));
+    const std::string content = GeneratedText(MakeSdkConfig("/geproj", "/editor/SDK"));
     EXPECT_NE(content.find("set(_ge_tool_output_dirs \"bin;build;generated;library;obj;out\")"), std::string::npos);
     EXPECT_NE(content.find("set(_ge_tool_output_markers \"CMakeCache.txt;pyvenv.cfg\")"), std::string::npos);
     EXPECT_NE(content.find("if(_ge_folder_name_lower IN_LIST _ge_tool_output_dirs)"), std::string::npos);
@@ -298,16 +392,115 @@ TEST(UserProjectGenerator, SourceGlobHonoursTheSourceRootsOwnAssetIgnoreFile)
                       "Scratch/\n";
     }
 
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
-    EXPECT_NE(content.find("set(_ge_ignored_path_prefixes \"bin/;build/;generated/;library/;obj/;out/;"
-                           "thirdparty/tests/\")"),
-              std::string::npos);
+    const std::string content = GeneratedText(config);
+    EXPECT_EQ(LoopItems(content, "_ge_ignored_path_prefix"),
+              R"( "bin/" "build/" "generated/" "library/" "obj/" "out/" "thirdparty/tests/")");
     EXPECT_NE(content.find("string(FIND \"${_ge_relative_lower}\" \"/${_ge_ignored_path_prefix}\" "
                            "_ge_match)"),
               std::string::npos);
     EXPECT_NE(content.find("if(_ge_match EQUAL 0)"), std::string::npos);
     // A directory-name rule from the same file joins the default names.
-    EXPECT_NE(content.find(";scratch;"), std::string::npos);
+    EXPECT_NE(LoopItems(content, "_ge_ignored_dir").find(" \"scratch\""), std::string::npos);
+
+    fs::remove_all(root, ec);
+}
+
+// Only an ignored extension that the glob can compile reaches the generated text: an extension rule
+// with characters that the CMake text reads as syntax, or a default rule such as .meta, does not.
+TEST(UserProjectGenerator, OnlyAnIgnoredTranslationUnitExtensionReachesTheGeneratedText)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_userprojgen_ignored_extensions";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto config = MakeSdkConfig(root, "/editor/SDK");
+    fs::create_directories(config.SourceDir, ec);
+    std::ofstream(config.SourceDir / ".assetignore") << "*.cc\n*.x\";${ge_probe}\n";
+
+    const std::string content = GeneratedText(config);
+    EXPECT_NE(content.find("set(_ge_ignored_extensions \".cc\")\n"), std::string::npos) << content;
+    EXPECT_EQ(content.find("ge_probe"), std::string::npos) << "the rule text reached the generated file";
+    EXPECT_EQ(content.find(".meta"), std::string::npos) << "a rule that drops no source reached the generated file";
+
+    fs::remove_all(root, ec);
+}
+
+// A folder name or a path prefix of the ignore file is one quoted item of its loop: a character that
+// the generated text treats specially stays part of the name, and every later name stays a name.
+TEST(UserProjectGenerator, AnIgnoredFolderNameIsOneQuotedItemOfItsLoop)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_userprojgen_ignored_names";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto config = MakeSdkConfig(root, "/editor/SDK");
+    fs::create_directories(config.SourceDir, ec);
+    std::ofstream(config.SourceDir / ".assetignore") << "Probe\"${ge_probe}[a;b/\nVendor[x;y/Z/**\n";
+
+    const std::string content = GeneratedText(config);
+    const std::string names = LoopItems(content, "_ge_ignored_dir");
+    const std::size_t probe = names.find(R"( "probe\"\${ge_probe}[a;b")");
+    ASSERT_NE(probe, std::string::npos) << content;
+    EXPECT_GT(names.find(R"( "site-packages")"), probe);
+    EXPECT_GT(names.find(R"( "venv")"), probe);
+    EXPECT_NE(LoopItems(content, "_ge_ignored_path_prefix").find(R"( "vendor[x;y/z/")"), std::string::npos)
+        << content;
+
+    fs::remove_all(root, ec);
+}
+
+// A package source folder or an include folder of a peer package whose path holds a character that
+// the generated text treats specially is one quoted argument.
+TEST(UserProjectGenerator, AProjectPathIsOneQuotedArgument)
+{
+    auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.ProjectDir = "/geproj/.Cache/NativeScripts/project";
+    config.SourceDir = "/packs/a${ge_probe}\"b/Native";
+    config.Dependencies = {ns::NativeModuleDependency{"Peer", "peer", "/packs/d${ge_probe}\"e", "/packs/d${ge_probe}\"e",
+                                                      {"/packs/d${ge_probe}\"e/Native"}}};
+    config.BuildDir = "/elsewhere/c${ge_probe}/build";
+
+    const std::string content = GeneratedText(config);
+    EXPECT_NE(content.find(R"(set(GAMEENGINE_USER_SOURCE_DIR "/packs/a\${ge_probe}\"b/Native"))"), std::string::npos)
+        << content;
+    EXPECT_NE(content.find("    " R"("/packs/d\${ge_probe}\"e/Native")" "\n"), std::string::npos) << content;
+}
+
+// The ignore file's reader reports a line with a null character as not UTF-8 text and skips it. The
+// generation succeeds, nothing of that line reaches the generated file, and the other rules apply.
+TEST(UserProjectGenerator, AnIgnoreLineWithANullCharacterIsSkippedAndTheOtherRulesApply)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_userprojgen_null_character_rule";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto config = MakeSdkConfig(root, "/editor/SDK");
+    fs::create_directories(config.SourceDir, ec);
+    const std::string ignoreFile = GameEngine::PathToUtf8(config.SourceDir / ".assetignore");
+
+    // A folder name rule and a path prefix rule, each before a valid folder name rule.
+    const std::string unreadableRules[] = {std::string("Scratch") + '\0' + "x/",
+                                           std::string("Vendor/Sub") + '\0' + "x/"};
+    for (const std::string& unreadableRule : unreadableRules)
+    {
+        std::ofstream(config.SourceDir / ".assetignore", std::ios::binary) << unreadableRule << "\nDrafts/\n";
+        bool changed = false;
+        std::string error;
+        fs::path generated;
+        std::vector<std::string> lines;
+        {
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+            generated = ns::UserProjectGenerator::Generate(config, changed, error);
+            Logger::Log::Flush();
+        }
+
+        ASSERT_FALSE(generated.empty()) << error;
+        const std::string content = ReadFile(generated);
+        EXPECT_EQ(content.find('\0'), std::string::npos);
+        EXPECT_EQ(LoopItems(content, "_ge_ignored_dir").find("scratch"), std::string::npos) << content;
+        EXPECT_EQ(LoopItems(content, "_ge_ignored_path_prefix").find("vendor/sub"), std::string::npos) << content;
+        EXPECT_NE(LoopItems(content, "_ge_ignored_dir").find(R"( "drafts")"), std::string::npos) << content;
+        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "'" + ignoreFile +
+                                                                       "' line 1: the text is not UTF-8"),
+                  1u);
+    }
 
     fs::remove_all(root, ec);
 }
@@ -320,19 +513,19 @@ TEST(UserProjectGenerator, PackageModuleAtThePackageRootSkipsThePackagesTestsFol
     auto config = MakeSdkConfig("/geproj", "/editor/SDK");
     config.PackageRootDir = "/packages/helper-pack";
     config.SourceDir = config.PackageRootDir;
-    const std::string atRoot = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string atRoot = GeneratedText(config);
     // The default prefixes are the tool output folders directly under the source root.
-    constexpr std::string_view kDefaultPrefixes = "set(_ge_ignored_path_prefixes \"bin/;build/;generated/;library/;obj/;out/";
-    EXPECT_NE(atRoot.find(std::string(kDefaultPrefixes) + ";tests/\")"), std::string::npos);
+    const std::string defaultPrefixes = R"( "bin/" "build/" "generated/" "library/" "obj/" "out/")";
+    EXPECT_EQ(LoopItems(atRoot, "_ge_ignored_path_prefix"), defaultPrefixes + R"( "tests/")");
 
     config.SourceDir = config.PackageRootDir / "Editor";
-    const std::string belowRoot = ns::UserProjectGenerator::BuildCMakeListsContent(config);
-    EXPECT_NE(belowRoot.find(std::string(kDefaultPrefixes) + "\")"), std::string::npos);
+    const std::string belowRoot = GeneratedText(config);
+    EXPECT_EQ(LoopItems(belowRoot, "_ge_ignored_path_prefix"), defaultPrefixes);
 
     config.PackageRootDir.clear();
     config.SourceDir = "/geproj/Assets";
-    const std::string projectScripts = ns::UserProjectGenerator::BuildCMakeListsContent(config);
-    EXPECT_NE(projectScripts.find(std::string(kDefaultPrefixes) + "\")"), std::string::npos)
+    const std::string projectScripts = GeneratedText(config);
+    EXPECT_EQ(LoopItems(projectScripts, "_ge_ignored_path_prefix"), defaultPrefixes)
         << "a project's own Tests folder is its business";
 }
 
@@ -347,13 +540,11 @@ TEST(UserProjectGenerator, OutOfSdkLayoutKeepsAbsolutePathsAndNoSdkBlock)
     config.EngineImportLib = "/enginebuild/lib/Engine.lib";
     config.SdkEntrySource = "/enginebuild/GameSDK/Source/UserModuleEntry.cpp";
 
-    const std::string content = ns::UserProjectGenerator::BuildCMakeListsContent(config);
+    const std::string content = GeneratedText(config);
 
     EXPECT_EQ(content.find("GAMEENGINE_SDK_DIR"), std::string::npos);
     EXPECT_NE(content.find("\"/enginebuild/lib/Engine.lib\""), std::string::npos);
     EXPECT_NE(content.find("\"/enginebuild/GameSDK/Source/UserModuleEntry.cpp\""), std::string::npos);
-    // BuildDir is a sibling of SourceDir, so the gen-TU glob still relativizes.
-    EXPECT_NE(content.find("\"${CMAKE_CURRENT_SOURCE_DIR}/../build/*.gen.cpp\""), std::string::npos);
 }
 
 TEST(UserProjectGenerator, SeparateProjectDirKeepsGeneratedFilesOutOfPackageSources)
@@ -383,48 +574,84 @@ TEST(UserProjectGenerator, SeparateProjectDirKeepsGeneratedFilesOutOfPackageSour
               std::string::npos);
     EXPECT_NE(content.find("\"${GAMEENGINE_USER_SOURCE_DIR}/*.cpp\""), std::string::npos);
     EXPECT_NE(content.find("\"${GAMEENGINE_USER_SOURCE_DIR}\""), std::string::npos);
-    EXPECT_NE(content.find("\"${CMAKE_CURRENT_SOURCE_DIR}/../build/*.gen.cpp\""),
-              std::string::npos);
 
     fs::remove_all(root, ec);
 }
 
-TEST(UserProjectGenerator, SeparateProjectDirRemovesStaleGeneratedListsFromSources)
+// A CMakeLists.txt at the project root that the editor did not generate (a project inside a larger CMake
+// tree) stays byte-equal, also when it holds the marker on a later line: only a first line that starts
+// with the marker is the editor's. The generation fails with a message that names the file and the fix.
+TEST(UserProjectGenerator, AUsersCMakeListsAtTheProjectRootIsNeverWrittenOver)
 {
-    const fs::path root = fs::temp_directory_path() / "ge_userprojgen_stray_cleanup";
-    std::error_code ec;
-    fs::remove_all(root, ec);
-
-    auto config = MakeSdkConfig(root / "Package", root / "Editor" / "SDK");
-    config.SourceDir = root / "Bundle" / "Packages" / "sample" / "Native";
-    config.ProjectDir = root / "Derived" / "NativeScripts" / "project";
-    config.BuildDir = root / "Derived" / "NativeScripts" / "build";
-    fs::create_directories(config.SourceDir, ec);
-    ASSERT_FALSE(ec);
-
-    // A stray written into the source root by an engine that predates ProjectDir:
-    // the marker prefix matches even though the tail differs from today's header.
-    const fs::path stray = config.SourceDir / "CMakeLists.txt";
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_userprojgen_user_root"));
+    auto config = MakeSdkConfig(scratch.Path(), scratch.Path() / "Editor" / "SDK");
+    config.ProjectDir = scratch.Path();
+    fs::create_directories(config.SourceDir);
+    const fs::path userFile = scratch.Path() / "CMakeLists.txt";
+    for (const std::string& userText :
+         {std::string("cmake_minimum_required(VERSION 3.20)\nproject(ToolsOfMyStudio)\n"),
+          std::string("project(ToolsOfMyStudio)\n# AUTO-GENERATED by NativeScripting UserProjectGenerator, copied here\n")})
     {
-        std::ofstream out(stray);
-        out << "# AUTO-GENERATED by NativeScripting UserProjectGenerator (older engine)\n"
-               "cmake_minimum_required(VERSION 3.20)\n";
+        std::ofstream(userFile, std::ios::binary | std::ios::trunc) << userText;
+
+        bool changed = false;
+        std::string error;
+        EXPECT_TRUE(ns::UserProjectGenerator::Generate(config, changed, error).empty());
+        EXPECT_FALSE(changed);
+        EXPECT_EQ(ReadFile(userFile), userText) << "the editor wrote over a file that it did not generate";
+        EXPECT_NE(error.find(GameEngine::PathToUtf8(userFile)), std::string::npos) << error;
+        EXPECT_NE(error.find("Move that file to another folder"), std::string::npos) << error;
     }
+}
+
+// The write of the root file removes the stale temporary sibling of its own name, and keeps the stale
+// sibling of a longer name that only ends in its name: that one belongs to another file.
+TEST(UserProjectGenerator, TheWriteRemovesOnlyTheStaleTemporarySiblingOfItsOwnFile)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_userprojgen_siblings"));
+    auto config = MakeSdkConfig(scratch.Path(), scratch.Path() / "Editor" / "SDK");
+    config.ProjectDir = scratch.Path();
+    fs::create_directories(config.SourceDir);
+    // A writer number that no running process has.
+    const fs::path ownSibling = scratch.Path() / "CMakeLists.txt.2147483600-77-0.tmp";
+    const fs::path longerSibling = scratch.Path() / "ToolsCMakeLists.txt.2147483600-77-0.tmp";
+    std::ofstream(ownSibling, std::ios::binary) << "x";
+    std::ofstream(longerSibling, std::ios::binary) << "x";
 
     bool changed = false;
     std::string error;
     ASSERT_FALSE(ns::UserProjectGenerator::Generate(config, changed, error).empty()) << error;
-    EXPECT_FALSE(fs::exists(stray)) << "marker-bearing stray must be removed";
+    EXPECT_FALSE(fs::exists(ownSibling)) << "the stale sibling of the root file stayed";
+    EXPECT_TRUE(fs::exists(longerSibling)) << "the write removed the sibling of another file";
+}
 
-    // A user-authored CMakeLists.txt (no marker) is never touched.
+// A root CMakeLists.txt that the editor cannot read is not taken for a user's file: the message says that
+// the file cannot be read and how to fix that, and the file stays.
+TEST(UserProjectGenerator, ARootCMakeListsThatCannotBeReadIsNamedAsUnreadable)
+{
+#if !defined(_WIN32)
+    GTEST_SKIP() << "the test makes the file unreadable by a sharing mode, which only Windows has";
+#else
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_userprojgen_unreadable"));
+    auto config = MakeSdkConfig(scratch.Path(), scratch.Path() / "Editor" / "SDK");
+    config.ProjectDir = scratch.Path();
+    fs::create_directories(config.SourceDir);
+    const fs::path rootFile = scratch.Path() / "CMakeLists.txt";
+    std::ofstream(rootFile, std::ios::binary) << "# AUTO-GENERATED by NativeScripting UserProjectGenerator\n";
+
+    std::string error;
     {
-        std::ofstream out(stray);
-        out << "# hand-authored package build\n";
+        // Another program holds the file with no sharing: no other handle can open it.
+        FILE* held = _wfsopen(rootFile.c_str(), L"rb", _SH_DENYRW);
+        ASSERT_NE(held, nullptr);
+        bool changed = false;
+        EXPECT_TRUE(ns::UserProjectGenerator::Generate(config, changed, error).empty());
+        std::fclose(held);
     }
-    ASSERT_FALSE(ns::UserProjectGenerator::Generate(config, changed, error).empty()) << error;
-    EXPECT_TRUE(fs::exists(stray)) << "user-authored CMakeLists.txt must be preserved";
-
-    fs::remove_all(root, ec);
+    EXPECT_NE(error.find("cannot read " + GameEngine::PathToUtf8(rootFile)), std::string::npos) << error;
+    EXPECT_EQ(error.find("did not generate"), std::string::npos) << "an unreadable file was named a user's file";
+    EXPECT_EQ(ReadFile(rootFile), "# AUTO-GENERATED by NativeScripting UserProjectGenerator\n");
+#endif
 }
 
 TEST(UserProjectGenerator, DeadBakedSdkDirIsRefreshedOnNextGenerate)

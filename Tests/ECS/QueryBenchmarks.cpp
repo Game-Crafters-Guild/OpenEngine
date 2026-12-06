@@ -6,6 +6,7 @@
 #include <chrono>
 #include <algorithm>
 #include <functional>
+#include <thread>
 
 #include "ECS/World.h"
 #include "ECS/Entity.h"
@@ -15,6 +16,7 @@
 
 #include "Logger/Logger.h"
 #include "ArchetypeSpread.h"
+#include "Jobs/LatencyBudget.h"
 #include "TestComponents.h"
 
 using namespace GameEngine::ECS;
@@ -69,6 +71,24 @@ BenchResult RunParallelChunks(World& w) {
     }); // synchronous fork-join (slice 5)
     auto end = std::chrono::high_resolution_clock::now();
     return {cnt.load(), (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(end-start).count()};
+}
+
+// The ParallelChunks(Optional) bodies with and without a count: the same fixed work, under the minimum chunk fill.
+constexpr std::size_t kOptionalChunkWork = 256;
+
+void RunOptionalChunksWithCount(World& w) {
+    w.Query<Write<Position>, Optional<Velocity>>().ParallelChunks([](Position* pos, const Velocity* vel, std::size_t count) {
+        (void)count;
+        if (!vel) return;
+        for (std::size_t i = 0; i < kOptionalChunkWork; ++i) pos[i].x += vel[i].x * 0.0001f;
+    });
+}
+
+void RunOptionalChunksNoCount(World& w) {
+    w.Query<Write<Position>, Optional<Velocity>>().ParallelChunks([](Position* pos, const Velocity* vel) {
+        if (!vel) return;
+        for (std::size_t i = 0; i < kOptionalChunkWork; ++i) pos[i].x += vel[i].x * 0.0001f;
+    });
 }
 }
 
@@ -263,6 +283,8 @@ TEST(QueryBenchmarks, ForEachChunk_AdapterOverhead_WithOptional) {
 
 
 TEST(QueryBenchmarks, ParallelChunks_AdapterOverhead_WithOptional) {
+    // Read before the pool gets work: on a loaded machine the gate is not judged.
+    const GameEngine::Tests::LatencyBudget budget = GameEngine::Tests::ReadLatencyBudget();
     JobSystem::WorkStealingThreadPool js; // hw threads
     World w(&js);
 
@@ -274,34 +296,177 @@ TEST(QueryBenchmarks, ParallelChunks_AdapterOverhead_WithOptional) {
     }
     w.ProcessCommands();
 
-    uint64_t tCount = 0, tNoCount = 0;
+    // Identical bodies, a warm-up and interleaved medians of 5, as in
+    // ParallelChunks_AdapterOverhead below: one sample of a fork of 103 tiny
+    // jobs swings with which threads run them.
+    const auto runWithCount = [&w] { RunOptionalChunksWithCount(w); };
+    const auto runNoCount = [&w] { RunOptionalChunksNoCount(w); };
 
-    {
-        auto t0 = std::chrono::high_resolution_clock::now();
-        w.Query<Write<Position>, Optional<Velocity>>().ParallelChunks([](Position* pos, const Velocity* vel, std::size_t count){
-            if (!vel) return;
-            for (std::size_t i = 0; i < count; ++i) pos[i].x += vel[i].x * 0.0001f;
-        }); // synchronous fork-join (slice 5)
-        auto t1 = std::chrono::high_resolution_clock::now();
-        tCount = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    runWithCount();
+    runNoCount();
+    std::vector<uint64_t> samplesWith, samplesNo;
+    for (int k = 0; k < 5; ++k) {
+        {
+            auto t0 = std::chrono::high_resolution_clock::now();
+            runWithCount();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            samplesWith.push_back((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        }
+        {
+            auto t0 = std::chrono::high_resolution_clock::now();
+            runNoCount();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            samplesNo.push_back((uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        }
+    }
+    std::sort(samplesWith.begin(), samplesWith.end());
+    std::sort(samplesNo.begin(), samplesNo.end());
+    const uint64_t tCount = samplesWith[samplesWith.size() / 2];
+    const uint64_t tNoCount = samplesNo[samplesNo.size() / 2];
+
+    const GameEngine::Tests::LatencyBudget judged = GameEngine::Tests::JudgeLatencyBudgetNow(budget);
+    Logger::Log::Info("[Bench] ParallelChunks(Optional) explicit-count={}us, no-count={}us (medians of 5), {}", tCount,
+                      tNoCount, judged.Describe());
+    std::printf("[Bench] ParallelChunks(Optional) explicit-count=%lluus, no-count=%lluus (medians of 5), %s\n",
+                (unsigned long long)tCount, (unsigned long long)tNoCount, judged.Describe().c_str());
+
+    // Above the skip load each fork of 103 tiny jobs times how the scheduler
+    // shares the cores, not the adapter. The 3x line is not widened below it:
+    // both medians come from the same interleaved samples.
+    if (judged.Verdict == GameEngine::Tests::LatencyBudgetVerdict::Skip) {
+        GTEST_SKIP() << judged.Describe();
     }
 
-    {
-        auto t0 = std::chrono::high_resolution_clock::now();
-        w.Query<Write<Position>, Optional<Velocity>>().ParallelChunks([](Position* pos, const Velocity* vel){
-            if (!vel) return;
-            constexpr std::size_t kWork = 256;
-            for (std::size_t i = 0; i < kWork; ++i) pos[i].x += vel[i].x * 0.0001f;
-        }); // synchronous fork-join (slice 5)
-        auto t1 = std::chrono::high_resolution_clock::now();
-        tNoCount = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
-    }
+    // Threshold 3x, the calibration of the two siblings' identical-body shape.
+    // Trips on an adapter dispatch path >= 3x slower.
+    EXPECT_LE(std::max(tCount, tNoCount), std::max<uint64_t>(1, std::min(tCount, tNoCount)) * 3)
+        << "explicit-count=" << tCount << "us no-count=" << tNoCount << "us";
+}
 
-    Logger::Log::Info("[Bench] ParallelChunks(Optional) explicit-count={}us, no-count={}us", tCount, tNoCount);
-    EXPECT_LE(std::max(tCount, tNoCount), std::max<uint64_t>(1, std::min(tCount, tNoCount)) * 5);
+#if GE_DEBUG_INSTRUMENTATION
+namespace {
+std::atomic<uint64_t> s_EnqueuedJobs{0};
+
+void CountEnqueuedJob(JobSystem::WorkStealingThreadPool::TaggedJobPoint point) {
+    if (point == JobSystem::WorkStealingThreadPool::TaggedJobPoint::EnqueuedJob)
+        s_EnqueuedJobs.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t JobsForkedBy(const std::function<void()>& run) {
+    s_EnqueuedJobs.store(0);
+    JobSystem::WorkStealingThreadPool::SetTaggedJobHookForTests(&CountEnqueuedJob);
+    run();
+    JobSystem::WorkStealingThreadPool::SetTaggedJobHookForTests(nullptr);
+    return s_EnqueuedJobs.load();
+}
+
+// A tagged-job hook that counts the passes of the visits over their queues (a pass ends at ProvedEmpty) and the
+// passes that claimed no job.
+struct VisitPasses {
+    static inline thread_local uint64_t ClaimsThisPass = 0;
+    static inline std::atomic<uint64_t> Passes{0};
+    static inline std::atomic<uint64_t> EmptyPasses{0};
+
+    static void Hook(JobSystem::WorkStealingThreadPool::TaggedJobPoint point) {
+        if (point == JobSystem::WorkStealingThreadPool::TaggedJobPoint::ClaimedJob) {
+            ++ClaimsThisPass;
+        } else if (point == JobSystem::WorkStealingThreadPool::TaggedJobPoint::ProvedEmpty) {
+            Passes.fetch_add(1, std::memory_order_relaxed);
+            if (ClaimsThisPass == 0)
+                EmptyPasses.fetch_add(1, std::memory_order_relaxed);
+            ClaimsThisPass = 0;
+        }
+    }
+};
+} // namespace
+#endif
+
+// A chunk function without a count forks as many jobs as one with a count.
+// A count of forks does not depend on the machine's load.
+TEST(QueryBenchmarks, ParallelChunks_AdapterForksAsManyJobs_WithOptional) {
+#if !GE_DEBUG_INSTRUMENTATION
+    GTEST_SKIP() << "needs the Debug-only tagged-job hook (GE_DEBUG_INSTRUMENTATION)";
+#else
+    JobSystem::WorkStealingThreadPool js; // hw threads
+    World w(&js);
+    for (int i = 0; i < 64000; ++i) {
+        auto e = w.Create();
+        e.Set(Position{float(i), float(i), float(i)});
+        if ((i & 1) == 0) e.Set(Velocity{1,2,3});
+    }
+    w.ProcessCommands();
+
+    const uint64_t withCount = JobsForkedBy([&] {
+        w.Query<Write<Position>, Optional<Velocity>>().ParallelChunks(
+            [](Position* pos, const Velocity* vel, std::size_t count) { if (vel && count) pos[0].x += vel[0].x; });
+    });
+    const uint64_t noCount = JobsForkedBy([&] {
+        w.Query<Write<Position>, Optional<Velocity>>().ParallelChunks(
+            [](Position* pos, const Velocity* vel) { if (vel) pos[0].x += vel[0].x; });
+    });
+    EXPECT_GT(withCount, 0u);
+    EXPECT_EQ(noCount, withCount) << "the adapter of a chunk function without a count forks other jobs";
+#endif
+}
+
+// The visits that a join of the chunk query publishes, and the visit passes that find no job, over warm joins of
+// both call shapes back to back. The counts follow how the workers keep up, so the test prints them and bounds nothing.
+TEST(QueryBenchmarks, ParallelChunks_VisitsAJoin_WithOptional) {
+#if !GE_DEBUG_INSTRUMENTATION
+    GTEST_SKIP() << "needs the Debug-only tagged-job hook (GE_DEBUG_INSTRUMENTATION)";
+#else
+    const GameEngine::Tests::LatencyBudget budget = GameEngine::Tests::ReadLatencyBudget();
+    JobSystem::WorkStealingThreadPool js; // hw threads
+    World w(&js);
+    for (int i = 0; i < 64000; ++i) {
+        auto e = w.Create();
+        e.Set(Position{float(i), float(i), float(i)});
+        if ((i & 1) == 0) e.Set(Velocity{1,2,3});
+    }
+    w.ProcessCommands();
+
+    const auto runWithCount = [&w] { RunOptionalChunksWithCount(w); };
+    const auto runNoCount = [&w] { RunOptionalChunksNoCount(w); };
+    const auto waitForTheVisits = [&js] {
+        while (js.GetPendingTasksApprox() != 0) std::this_thread::yield();
+    };
+
+    constexpr uint64_t kJoins = 4000;
+    const uint64_t jobsAJoin = JobsForkedBy(runWithCount);
+    runNoCount();
+    waitForTheVisits();
+    VisitPasses::Passes.store(0);
+    VisitPasses::EmptyPasses.store(0);
+    JobSystem::WorkStealingThreadPool::SetTaggedJobHookForTests(&VisitPasses::Hook);
+    const uint64_t publishedBefore = js.GetPublishedJobCount();
+    uint64_t mostVisitsInAJoin = 0;
+    for (uint64_t join = 0; join < kJoins; join += 2) {
+        const uint64_t before = js.GetPublishedJobCount();
+        runWithCount();
+        const uint64_t between = js.GetPublishedJobCount();
+        runNoCount();
+        mostVisitsInAJoin = std::max({mostVisitsInAJoin, between - before, js.GetPublishedJobCount() - between});
+    }
+    waitForTheVisits();
+    const uint64_t visits = js.GetPublishedJobCount() - publishedBefore;
+    JobSystem::WorkStealingThreadPool::SetTaggedJobHookForTests(nullptr);
+    const uint64_t passes = VisitPasses::Passes.load();
+    const uint64_t emptyPasses = VisitPasses::EmptyPasses.load();
+
+    std::printf("[ForkVisits] ParallelChunks(Optional) %llu joins of %llu jobs: %.1f visits a join (most %llu), "
+                "%.1f passes a join, %.1f found no job, %s\n",
+                (unsigned long long)kJoins, (unsigned long long)jobsAJoin, double(visits) / double(kJoins),
+                (unsigned long long)mostVisitsInAJoin, double(passes) / double(kJoins),
+                double(emptyPasses) / double(kJoins),
+                GameEngine::Tests::JudgeLatencyBudgetNow(budget).Describe().c_str());
+    EXPECT_GT(jobsAJoin, 0u);
+    EXPECT_LE(emptyPasses, passes);
+#endif
 }
 
 TEST(QueryBenchmarks, ParallelChunks_AdapterOverhead) {
+    // Read before the pool gets work: on a loaded machine the gate is not judged.
+    const GameEngine::Tests::LatencyBudget budget = GameEngine::Tests::ReadLatencyBudget();
     JobSystem::WorkStealingThreadPool js; // hw threads
     World w(&js);
 
@@ -320,7 +485,7 @@ TEST(QueryBenchmarks, ParallelChunks_AdapterOverhead) {
     // difference with load noise (its own history notes the old line sat on
     // the measured ratio), and it flaked in loaded full-suite runs. Identical
     // bodies center the ratio at ~1 and make it a pure adapter-dispatch gate;
-    // fork-join dispatch jitter is absorbed by the per-leg medians.
+    // below the skip load the per-leg medians absorb fork-join dispatch jitter.
     constexpr std::size_t kWork = 256;
     const auto runWithCount = [&]{
         w.Query<Write<Position>, Read<Velocity>>().ParallelChunks([](Position* pos, const Velocity* vel, std::size_t count){
@@ -356,14 +521,21 @@ TEST(QueryBenchmarks, ParallelChunks_AdapterOverhead) {
     const uint64_t tCount = samplesWith[samplesWith.size() / 2];
     const uint64_t tNoCount = samplesNo[samplesNo.size() / 2];
 
-    Logger::Log::Info("[Bench] ParallelChunks explicit-count={}us, no-count={}us (medians of 5)", tCount, tNoCount);
-    std::printf("[Bench] ParallelChunks explicit-count=%lluus, no-count=%lluus (medians of 5)\n",
-                (unsigned long long)tCount, (unsigned long long)tNoCount);
+    const GameEngine::Tests::LatencyBudget judged = GameEngine::Tests::JudgeLatencyBudgetNow(budget);
+    Logger::Log::Info("[Bench] ParallelChunks explicit-count={}us, no-count={}us (medians of 5), {}", tCount, tNoCount,
+                      judged.Describe());
+    std::printf("[Bench] ParallelChunks explicit-count=%lluus, no-count=%lluus (medians of 5), %s\n",
+                (unsigned long long)tCount, (unsigned long long)tNoCount, judged.Describe().c_str());
 
-    // Threshold 3x, calibrated 2026-07-19 (#634 method) on the identical-body
-    // shape: quiet/loaded distributions in the calibration notes (loaded
-    // full-core-spin max well under 2x; parallel fork-join adds jitter but the
-    // medians absorb it). Trips on an adapter dispatch path >=3x slower.
+    // Above the skip load each fork of tiny chunk jobs times how the scheduler
+    // shares the cores, not the adapter. The 3x line is not widened below it:
+    // both medians come from the same interleaved samples.
+    if (judged.Verdict == GameEngine::Tests::LatencyBudgetVerdict::Skip) {
+        GTEST_SKIP() << judged.Describe();
+    }
+
+    // Threshold 3x on the identical-body shape. Trips on an adapter dispatch
+    // path >= 3x slower.
     EXPECT_LE(std::max(tCount, tNoCount), std::max<uint64_t>(1, std::min(tCount, tNoCount)) * 3)
         << "explicit-count=" << tCount << "us no-count=" << tNoCount << "us";
 }

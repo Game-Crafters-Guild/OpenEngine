@@ -5,6 +5,7 @@
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
+#include "Components/Terrain/TerrainModifiers.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -22,10 +23,18 @@
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainECS/TerrainZonePayload.h"
+#include "TerrainGrass/TerrainGrassCompose.h" // TerrainECS/Source: ComposeTerrainGrassRequest
+#include "SceneLoadTracker/SceneLoadTracker.h"
+#include "SceneLoadTrackerTestAccess.h"
+#include "TerrainModifierSystemTestAccess.h"
 #include "TerrainRowBands.h" // TerrainECS/Source: kParallelBakeMinTexels
+#include "TerrainTestHelpers.h"
+#include "ZoneChunkTableBuilder.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -50,11 +59,19 @@ protected:
     // Declared first so it outlives the system and the world that use it; null runs every compose
     // in place.
     std::unique_ptr<JobSystem::WorkStealingThreadPool> Pool;
+    SceneLoadTracker Tracker;
     ECS::World World;
     TerrainModifierSystem System;
     TerrainHandle Handle{};
     ECS::EntityHandle TerrainEntity{};
     TerrainData* Data = nullptr;
+
+    // Ticks the tracker as the engine does at the start of the next frame, after the system's update.
+    bool LoadIsReadyToShow()
+    {
+        SceneLoadTrackerTestAccess::Tick(Tracker, std::chrono::steady_clock::now());
+        return Tracker.IsReadyToShow();
+    }
 
     void SetUp() override
     {
@@ -231,6 +248,44 @@ TEST_F(TerrainGrassAsyncCompose, TheUpdateReturnsBeforeTheComposeRuns)
     EXPECT_EQ(At(-30, 0), 51);
 }
 
+// The request, the compose job and the apply each have a profile scope, in the frame that runs each.
+TEST_F(TerrainGrassAsyncCompose, TheRequestTheComposeAndTheApplyHaveProfileScopesInTheirFrames)
+{
+    Settle();
+    HoldPool();
+    Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    TerrainTests::BeginProfiledFrame();
+    Tick();
+    const TerrainTests::ProfiledFrame requested = TerrainTests::EndProfiledFrame();
+    const Profiling::CpuProfiler::Sample* request = TerrainTests::FindScope(requested, "Terrain.GrassCompose.Request");
+    ASSERT_NE(request, nullptr) << "the edit's update builds a request";
+    EXPECT_EQ(request->offMainCount, 0u) << "the update runs on the test's main thread";
+    EXPECT_EQ(TerrainTests::FindScope(requested, "Terrain.GrassCompose.Compose"), nullptr) << "the held pool ran the job";
+    EXPECT_EQ(TerrainTests::FindScope(requested, "Terrain.GrassCompose.Apply"), nullptr) << "no result swapped in";
+
+    TerrainTests::BeginProfiledFrame();
+    ReleasePool();
+    System.WaitForGrassComposeForTests();
+    Tick();
+    const TerrainTests::ProfiledFrame applied = TerrainTests::EndProfiledFrame();
+    const Profiling::CpuProfiler::Sample* compose = TerrainTests::FindScope(applied, "Terrain.GrassCompose.Compose");
+    ASSERT_NE(compose, nullptr) << "the job composed the request";
+    EXPECT_EQ(compose->offMainCount, compose->count) << "the compose ran on the pool";
+    EXPECT_NE(TerrainTests::FindScope(applied, "Terrain.GrassCompose.Apply"), nullptr) << "the result swapped in";
+    EXPECT_EQ(At(-30, 0), 51);
+}
+
+// An update that gathers no grass region builds no grass compose request, so the request's scope does not open.
+TEST_F(TerrainGrassRegions, AnUpdateThatGathersNoGrassRegionOpensNoGrassComposeScope)
+{
+    GroundRegion(4.0f, 0.0f);
+    TerrainTests::BeginProfiledFrame();
+    Tick();
+    const TerrainTests::ProfiledFrame frame = TerrainTests::EndProfiledFrame();
+    ASSERT_NE(TerrainTests::FindScope(frame, "Terrain.Modifier"), nullptr) << "the profiler recorded no update";
+    EXPECT_EQ(TerrainTests::FindScope(frame, "Terrain.GrassCompose.Request"), nullptr);
+}
+
 TEST_F(TerrainGrassAsyncCompose, AnEditDuringTheComposeDropsItsResultAndOnlyTheNewestLands)
 {
     Settle();
@@ -243,11 +298,13 @@ TEST_F(TerrainGrassAsyncCompose, AnEditDuringTheComposeDropsItsResultAndOnlyTheN
     World.GetComponentForWrite<Components::TerrainGrassEffect>(region)->DensityScale = 0.6f;
     Tick();
     ReleasePool();
-    System.WaitForGrassComposeForTests();
-    Tick(); // the 0.4 result lands stale: dropped, and the newest stack is requested
-    EXPECT_EQ(Data->GrassField.Version, version) << "a stale result was applied";
-    System.WaitForGrassComposeForTests();
-    Tick();
+    for (int round = 0; round < 3; ++round)
+    {
+        // Each round shows the field untouched or the newest stack, never a stale one.
+        System.WaitForGrassComposeForTests();
+        Tick();
+        EXPECT_TRUE(Data->GrassField.Version == version || At(-30, 0, 1) == 153) << "a stale result was applied";
+    }
     EXPECT_EQ(Data->GrassField.Version, version + 1) << "more than one compose landed";
     EXPECT_EQ(At(-30, 0, 1), 153);
     EXPECT_EQ(At(-30, 0), 51);
@@ -283,6 +340,65 @@ TEST_F(TerrainGrassAsyncCompose, ATerrainRemovedDuringTheComposeIsSkipped)
     EXPECT_EQ(TerrainService::Get().GetTerrainData(Handle), nullptr);
 }
 
+TEST_F(TerrainGrassAsyncCompose, ALoadIsNotReadyToShowUntilItsFirstGrassFieldLands)
+{
+    TerrainModifierSystemTestAccess::ReportLoadingWork(System, Tracker);
+    ASSERT_FALSE(Data->GrassField.Initialized);
+    EXPECT_FALSE(LoadIsReadyToShow()) << "the load was ready before its first grass field";
+    EXPECT_NE(Tracker.Describe().find("grass fields compose"), std::string::npos) << Tracker.Describe();
+    Settle();
+    ASSERT_TRUE(Data->GrassField.Initialized);
+    EXPECT_TRUE(LoadIsReadyToShow()) << Tracker.Describe();
+}
+
+TEST_F(TerrainGrassAsyncCompose, AnEditAfterTheFirstFieldDoesNotHoldReady)
+{
+    TerrainModifierSystemTestAccess::ReportLoadingWork(System, Tracker);
+    ASSERT_FALSE(LoadIsReadyToShow());
+    Settle();
+    HoldPool();
+    Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    Tick();
+    ASSERT_EQ(At(-30, 0), 255) << "no compose in flight";
+    EXPECT_TRUE(LoadIsReadyToShow()) << Tracker.Describe();
+}
+
+TEST_F(TerrainGrassAsyncCompose, AFirstComposeCancelledWhileQueuedReleasesTheLoad)
+{
+    TerrainModifierSystemTestAccess::ReportLoadingWork(System, Tracker);
+    ASSERT_FALSE(LoadIsReadyToShow());
+    World.DestroyEntity(TerrainEntity);
+    TerrainService::Get().DestroyTerrain(Handle);
+    Data = nullptr;
+    // The pool stays held: the cancelled job never runs. Its key frees at the next update's take.
+    Tick();
+    Tick();
+    EXPECT_TRUE(LoadIsReadyToShow()) << Tracker.Describe();
+}
+
+TEST_F(TerrainGrassAsyncCompose, ATerrainAddedAfterTheFirstFieldLandsHoldsTheLoadForItsOwnField)
+{
+    TerrainModifierSystemTestAccess::ReportLoadingWork(System, Tracker);
+    Settle();
+    ASSERT_TRUE(LoadIsReadyToShow()) << Tracker.Describe();
+    HoldPool();
+    Terrain::TerrainConfig config{};
+    config.HeightmapWidth = config.HeightmapHeight = 65;
+    config.WorldSizeX = config.WorldSizeZ = 128;
+    const TerrainHandle second = TerrainService::Get().CreateTerrain(config);
+    const auto entity = World.CreateEntity();
+    Components::Terrain terrain{};
+    terrain.SizeX = terrain.SizeZ = 128;
+    terrain.BaseSource = Components::TerrainBaseSource::Flat;
+    terrain.TerrainDataHandle = second.Index;
+    terrain.TerrainDataGeneration = second.Generation;
+    World.AddComponentImmediate<Components::Terrain>(entity, terrain);
+    World.AddComponentImmediate<Components::WorldTransform>(entity, {});
+    Tick();
+    ASSERT_FALSE(TerrainService::Get().GetTerrainData(second)->GrassField.Initialized);
+    EXPECT_FALSE(LoadIsReadyToShow()) << "the second terrain's first field did not hold the load";
+}
+
 TEST_F(TerrainGrassAsyncCompose, AnAtlasTerrainsFlagAndATileStreamedInMeanwhileFollowTheSwap)
 {
     auto& service = TerrainService::Get();
@@ -316,6 +432,52 @@ TEST_F(TerrainGrassAsyncCompose, AnAtlasTerrainsFlagAndATileStreamedInMeanwhileF
     World.DestroyEntityImmediate(entity);
 }
 
+TEST_F(TerrainGrassAsyncCompose, AResultComposedForATileThatStreamedOutAndBackInIsNotApplied)
+{
+    auto& service = TerrainService::Get();
+    TiledTerrainConfig config{};
+    config.WorldSizeX = 9216; config.WorldSizeZ = 1024;
+    config.HeightScale = 32; config.SamplesPerMeter = 1;
+    const auto handle = service.CreateTiledTerrain(config);
+    auto* tiled = service.GetTiledTerrainData(handle);
+    ASSERT_NE(tiled, nullptr);
+    const auto entity = World.CreateEntity();
+    Components::Terrain terrain{};
+    terrain.SizeX = 9216; terrain.SizeZ = 1024; terrain.HeightScale = 32;
+    terrain.TiledTerrainHandle = handle.Index; terrain.TiledTerrainGeneration = handle.Generation;
+    World.AddComponentImmediate<Components::Terrain>(entity, terrain);
+    World.AddComponentImmediate<Components::WorldTransform>(entity, {});
+    auto* tile = service.LoadTile(handle, {3,0});
+    ASSERT_NE(tile, nullptr);
+    tile->LodState = TileLodState::Full;
+    const auto region = Region(Components::TerrainVolumeShape::Global, .2f, .4f);
+    Settle();
+    ASSERT_TRUE(tile->GrassField.Initialized);
+    HoldPool();
+    World.GetComponentForWrite<Components::TerrainGrassEffect>(region)->DensityScale = 0.6f;
+    Tick(); // requests the 0.6 density for the tile, held
+    // The tile streams out and back in while the compose runs: neither changes the stack or the
+    // terrain's state, so nothing aborts the compose, and the tile that returns is a new one.
+    service.UnloadTile(handle, {3,0});
+    Tick();
+    tile = service.LoadTile(handle, {3,0});
+    ASSERT_NE(tile, nullptr);
+    tile->LodState = TileLodState::Full;
+    ASSERT_FALSE(tile->GrassField.Initialized);
+    const auto version = tile->GrassField.Version;
+    ReleasePool();
+    System.WaitForGrassComposeForTests();
+    Tick(); // takes the finished compose of the tile that streamed out
+    EXPECT_FALSE(tile->GrassField.Initialized) << "a result composed for the tile it replaced was applied";
+    EXPECT_EQ(tile->GrassField.Version, version);
+    EXPECT_FALSE(tile->GrassField.IsActive()) << "the replaced tile's composed pixels were copied in";
+    Settle();
+    ASSERT_TRUE(tile->GrassField.IsActive()) << "the tile that streamed back in was never composed";
+    EXPECT_EQ(tile->GrassField.Pixels[0], 51);
+    EXPECT_EQ(tile->GrassField.Pixels[1], 153);
+    World.DestroyEntityImmediate(entity);
+}
+
 TEST_F(TerrainGrassAsyncCompose, ARegionlessTerrainHasItsFieldAfterItsFirstUpdate)
 {
     World.DestroyEntityImmediate(StackRegion);
@@ -333,6 +495,124 @@ TEST_F(TerrainGrassAsyncCompose, ASystemDestroyedDuringTheComposeDoesNotWaitForI
     system.reset();                      // cancels the queued compose instead of waiting on the held worker
     ReleasePool();
     EXPECT_FALSE(Data->GrassField.Initialized) << "the destroyed system's result was applied";
+}
+
+// A compose that finished before the world was cleared (a scene switch) never swaps in, though its field lives on.
+TEST_F(TerrainGrassAsyncCompose, SceneSwitchDropsInFlightResults)
+{
+    Settle();
+    const auto version = Data->GrassField.Version;
+    HoldPool();
+    Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    Tick(); // requests the compose, held
+    ReleasePool();
+    System.WaitForGrassComposeForTests();
+    World.Clear();
+    Tick();
+    System.WaitForGrassComposeForTests();
+    Tick();
+    EXPECT_EQ(Data->GrassField.Version, version) << "a compose of the cleared world swapped in";
+}
+
+// A snapshot restore moves the world's reset generation: a compose asked for before it never swaps in, and the
+// restored stack is composed.
+TEST_F(TerrainGrassAsyncCompose, ASnapshotRestoreDropsTheComposeInFlightAndComposesTheRestoredStack)
+{
+    Settle();
+    const auto region = Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    Settle();
+    World.GetComponentForWrite<Components::TerrainGrassEffect>(region)->DensityScale = 0.6f;
+    const std::vector<uint8> snapshot = World.SerializeWorld();
+    World.GetComponentForWrite<Components::TerrainGrassEffect>(region)->DensityScale = 0.8f;
+    HoldPool();
+    Tick(); // requests the 0.8 density, held
+    World.DeserializeWorld(snapshot);
+    EnableTerrainModifierLifecycleEvents(World); // the restore resets the world
+    ReleasePool();
+    System.WaitForGrassComposeForTests();
+    const auto version = Data->GrassField.Version;
+    Tick();
+    EXPECT_EQ(Data->GrassField.Version, version) << "a compose asked for before the restore swapped in";
+    Settle();
+    EXPECT_EQ(At(-30, 0, 1), 153) << "the restored stack was not composed";
+    EXPECT_EQ(At(-30, 0), 51);
+}
+
+// A compose whose abort flag is set composes no further target, so an aborted job frees its worker early.
+TEST(TerrainGrassCompose, AnAbortedRequestComposesNoFurtherTarget)
+{
+    TerrainGrassComposeRequest request;
+    for (float32 originX : {0.0f, 16.0f})
+    {
+        TerrainGrassComposeTarget target;
+        target.Stack = std::make_shared<const ModifierStack>();
+        target.Compose = target.Entire = true;
+        target.Width = target.Height = 9;
+        target.SizeX = target.SizeZ = 16;
+        target.OriginX = originX;
+        request.Targets.push_back(std::move(target));
+    }
+    const std::atomic<bool> aborted{true};
+    ComposeTerrainGrassRequest(request, nullptr, aborted);
+    for (const TerrainGrassComposeTarget& target : request.Targets)
+        EXPECT_FALSE(target.Field.Initialized) << "an aborted compose composed a target";
+}
+
+// An edit shows one compose round after the update that gathers it, also while a request waits for an aborted
+// compose: no compose of an older stack starts in that update.
+TEST_F(TerrainGrassAsyncCompose, AnEditGatheredWhileARequestWaitsShowsAfterOneComposeRound)
+{
+    Settle();
+    HoldPool();
+    const auto region = Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    Tick(); // requests the 0.4 density, held
+    World.GetComponentForWrite<Components::TerrainGrassEffect>(region)->DensityScale = 0.8f;
+    Tick(); // aborts the 0.4 compose; the 0.8 request waits for it to end
+    ReleasePool();
+    System.WaitForGrassComposeForTests();
+    World.GetComponentForWrite<Components::TerrainGrassEffect>(region)->DensityScale = 0.6f;
+    Tick(); // gathers the 0.6 density
+    int rounds = 0;
+    while (rounds < 4 && At(-30, 0, 1) != 153)
+    {
+        System.WaitForGrassComposeForTests();
+        Tick();
+        ++rounds;
+    }
+    EXPECT_EQ(rounds, 1) << "compose rounds from the edit's update to the edited grass";
+    EXPECT_EQ(At(-30, 0), 51);
+}
+
+// A compose that finishes while nothing changes swaps in on the next update, which gathers nothing.
+TEST_F(TerrainGrassAsyncCompose, AComposeFinishedWhileNothingChangesSwapsInOnAnUpdateThatGathersNothing)
+{
+    Settle();
+    HoldPool();
+    Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    Tick(); // requests the 0.4 density, held
+    ReleasePool();
+    System.WaitForGrassComposeForTests();
+    const uint64 gathers = TerrainModifierSystem::GetGatherCount();
+    Tick();
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), gathers) << "the update gathered";
+    EXPECT_EQ(At(-30, 0, 1), 102) << "the finished compose did not swap in";
+}
+
+// With an edit on every update, each compose that finished before the next update swaps in there: the grass
+// follows the edits one update behind and does not wait for them to stop.
+TEST_F(TerrainGrassAsyncCompose, WithAnEditOnEveryUpdateEachFinishedComposeSwapsInOnTheNext)
+{
+    Settle();
+    const auto region = Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    Tick(); // requests the 0.4 density
+    const std::pair<float32, uint8> steps[] = {{0.8f, 102}, {0.6f, 204}, {0.2f, 153}};
+    for (const auto& [density, shown] : steps)
+    {
+        System.WaitForGrassComposeForTests();
+        World.GetComponentForWrite<Components::TerrainGrassEffect>(region)->DensityScale = density;
+        Tick();
+        EXPECT_EQ(At(-30, 0, 1), shown) << "the compose of the update before did not swap in at density " << density;
+    }
 }
 
 // The swap moves the job's bytes into the field unchanged: with a spline area, a spline path and a
@@ -365,9 +645,9 @@ TEST_F(TerrainGrassAsyncCompose, TheSettledFieldIsTheSerialComposeByteForByte)
     EXPECT_EQ(Data->GrassField.Pixels, settled);
 }
 
-// The running job reads only its own copy of the stack. A system and a terrain with eight winding
-// spline routes are destroyed while their compose runs; the gather's spline arena goes with the
-// system. The red needs a use-after-free detector (the -asan preset, or MallocScribble on macOS):
+// The running job reads only the stack it holds. A system and a terrain with eight winding
+// spline routes are destroyed while their compose runs; the system's hold on that stack goes with
+// the system. The red needs a use-after-free detector (the -asan preset, or MallocScribble on macOS):
 // freed spline memory the job still reads is otherwise left intact and reads as valid splines.
 TEST_F(TerrainGrassAsyncCompose, ASystemAndTerrainDestroyedWhileTheComposeRunsLeaveTheJobItsOwnStack)
 {
@@ -433,6 +713,96 @@ TEST_F(TerrainGrassAsyncCompose, ASystemAndTerrainDestroyedWhileTheComposeRunsLe
     Settle();
     EXPECT_EQ(TerrainService::Get().GetTerrainData(handle), nullptr);
     EXPECT_TRUE(Data->GrassField.Initialized);
+}
+
+// The bytes of the points of `data`.
+std::vector<uint8> SplinePointBytes(const Spline::SplineData& data)
+{
+    const auto* first = reinterpret_cast<const uint8*>(data.Points.data());
+    return std::vector<uint8>(first, first + data.Points.size() * sizeof(data.Points[0]));
+}
+
+// A spline region moves while a job holds the gathered stack. The job reads the spline it took: the gather writes
+// the moved spline into a new stack.
+TEST_F(TerrainGrassAsyncCompose, ASplineMovedWhileAJobHoldsTheStackKeepsTheJobsCopy)
+{
+    const auto region = Region(Components::TerrainVolumeShape::SplineArea, 0.5f, 0.3f);
+    AddClosedSpline(region);
+    Settle();
+    ModifierBakeInputs held;
+    TerrainModifierSystemTestAccess::FillBakeInputsWithTheStack(System, held);
+    const auto spline = std::find_if(held.Stack->GrassModifiers.begin(), held.Stack->GrassModifiers.end(),
+                                     [](const ResolvedModifier& mod) { return mod.ResolvedSpline != nullptr; });
+    ASSERT_NE(spline, held.Stack->GrassModifiers.end()) << "the stack holds no spline: the check below is void";
+    const Spline::SplineData* taken = spline->ResolvedSpline;
+    const std::vector<uint8> before = SplinePointBytes(*taken);
+    ASSERT_FALSE(before.empty());
+
+    World.GetComponentForWrite<Components::WorldTransform>(region)->Position.X = 20;
+    Settle();
+    ModifierBakeInputs next;
+    TerrainModifierSystemTestAccess::FillBakeInputsWithTheStack(System, next);
+    ASSERT_NE(next.Stack, held.Stack) << "the move made no gather: the check below is void";
+    EXPECT_EQ(SplinePointBytes(*taken), before) << "a gather rewrote the spline that a held stack points at";
+}
+
+// A grass compose job is in flight across brush dabs on a paint zone that the stack holds. The first dab's gather drops
+// the system's hold on the request's stack while the job still waits; later dabs land while it runs. So the job must
+// keep that stack alive itself. A read of a freed stack fails only under ASan; the field check shows the compose landed.
+TEST_F(TerrainGrassAsyncCompose, GrassComposeInFlightWhileBrushDabs)
+{
+    constexpr uint32 kZoneSide = 32;
+    constexpr uint32 kDabsWhileQueued = 2;
+    constexpr uint32 kDabs = 6;
+    const GUID zoneGuid = GUID::Generate();
+    TerrainZonePayload payload;
+    payload.Install(ZoneChunkTableBuilder(ZonePayloadFormat::PaintMaskR8, kZoneSide, kZoneSide).Finish());
+    TerrainService::Get().SeedZonePayloadForTests(zoneGuid, std::move(payload));
+    const auto zone = World.CreateEntity();
+    Components::TerrainPaintZone paint{};
+    paint.ExtentX = paint.ExtentZ = 48;
+    paint.LayerIndex = 1;
+    paint.PayloadRef.Set(zoneGuid);
+    World.AddComponentImmediate<Components::TerrainPaintZone>(zone, paint);
+    World.AddComponentImmediate<Components::WorldTransform>(zone, {});
+    Settle();
+    const auto version = Data->GrassField.Version;
+
+    HoldPool();
+    Region(Components::TerrainVolumeShape::Circle, 0.2f, 0.4f, -30);
+    Tick(); // requests the compose of the new region, held
+    {
+        ModifierBakeInputs requested;
+        TerrainModifierSystemTestAccess::FillBakeInputsWithTheStack(System, requested);
+        ASSERT_TRUE(std::any_of(requested.Stack->AppliedModifiers.begin(), requested.Stack->AppliedModifiers.end(),
+                                [](const ResolvedModifier& mod) { return mod.ZoneTexels.IsLoaded(); }))
+            << "the stack holds no zone view: the dabs below write nothing it holds";
+    }
+    const uint64 gathers = TerrainModifierSystem::GetGatherCount();
+    for (uint32 dab = 0; dab < kDabs; ++dab)
+    {
+        if (dab == kDabsWhileQueued)
+            ReleasePool();
+        std::optional<ZoneTexelWriter> writer = TerrainService::Get().EditZoneTexels(zoneGuid);
+        ASSERT_TRUE(writer.has_value());
+        writer->Mask(dab, dab) = 255;
+        TerrainService::Get().NotifyZonePayloadEdited(zoneGuid, static_cast<int32>(dab), static_cast<int32>(dab),
+                                                      static_cast<int32>(dab) + 1, static_cast<int32>(dab) + 1);
+        Tick();
+    }
+    System.WaitForGrassComposeForTests();
+    Tick();
+    ASSERT_GE(TerrainModifierSystem::GetGatherCount() - gathers, kDabs) << "a dab made no gather: the check is void";
+    EXPECT_EQ(Data->GrassField.Version, version + 1) << "the compose requested before the dabs did not land";
+    const auto landed = Data->GrassField.Pixels;
+    ASSERT_FALSE(landed.empty());
+
+    World.SetJobSystem(nullptr);
+    TerrainModifierSystem serial;
+    Data->GrassField = {};
+    World.SwapLifecycleEvents();
+    serial.Update(World, 1.0f / 60.0f);
+    EXPECT_EQ(Data->GrassField.Pixels, landed) << "the job composed from a stack other than the one it was made from";
 }
 
 TEST_F(TerrainGrassRegions, DefaultAndRepeatedNeutralEffectsAllocateNothing)
@@ -704,7 +1074,7 @@ TEST_F(TerrainGrassRegions, TiledMoveUsesCurrentAuthoredOriginBeforeExtraction)
     Tick();
     ASSERT_TRUE(tiled->GrassUnifiedField.IsActive());
     World.GetComponentForWrite<Components::WorldTransform>(entity)->Position.X = 256;
-    // Do not pre-update service.WorldOrigin: actual extraction runs after modifiers.
+    // The test writes no corner: the modifier system writes the set's corner from the moved transform.
     Tick();
     EXPECT_FALSE(tiled->GrassUnifiedField.IsActive());
 }
@@ -1041,13 +1411,14 @@ TEST(TerrainGrassField, ComposeEqualsTheExhaustiveWalkOfEveryRegion)
     constexpr float32 kSize = 240.0f, kOrigin = -120.0f;
     static_assert(static_cast<uint64>(kDim) * kDim >= kParallelBakeMinTexels);
     TerrainGrassField field;
-    ComposeTerrainGrassField(field, kDim, kDim, kSize, kSize, kOrigin, kOrigin, modifiers);
+    ComposeTerrainGrassField(field, kDim, kDim, kSize, kSize, kOrigin, kOrigin, {}, {}, modifiers);
     ASSERT_TRUE(field.IsActive());
     EXPECT_EQ(field.Pixels, ReferenceGrassField(kDim, kSize, kOrigin, modifiers));
 
     JobSystem::WorkStealingThreadPool pool(4);
     TerrainGrassField banded;
-    ComposeTerrainGrassField(banded, kDim, kDim, kSize, kSize, kOrigin, kOrigin, modifiers, 0, 0, -1, -1, &pool);
+    ComposeTerrainGrassField(banded, kDim, kDim, kSize, kSize, kOrigin, kOrigin, {}, {}, modifiers, 0, 0, -1, -1,
+                             &pool);
     EXPECT_EQ(banded.Pixels, field.Pixels) << "row bands across the pool changed a byte";
     EXPECT_EQ(banded.NonNeutralTexels, field.NonNeutralTexels);
 }

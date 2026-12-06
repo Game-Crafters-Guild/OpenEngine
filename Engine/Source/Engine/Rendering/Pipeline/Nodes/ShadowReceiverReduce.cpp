@@ -37,8 +37,6 @@ constexpr uint32_t kSamplingStride = 2u;
 constexpr uint32_t kSamplesPerThread = 2u;
 constexpr uint32_t kWorkgroupSize = 16u;
 constexpr uint32_t kSideBytes = ShadowReceiverMeasurement::kWordsPerSide * sizeof(uint32_t);
-// The reduce waits this many identical frames before idle elision skips it.
-constexpr uint32_t kElisionSettleFrames = 3;
 // Frames between the elision gate's opt-in statistics lines.
 constexpr uint32_t kElisionReportWindowFrames = 600;
 } // namespace
@@ -101,6 +99,11 @@ void ShadowReceiverReduce::EnsureResources(IDevice* device)
     m_Sampler = device->CreateSampler(SamplerDesc::PointClamp("SDSM_DepthSampler"));
 }
 
+void ShadowReceiverReduce::ReleaseView(ViewId view)
+{
+    m_Elision.erase(static_cast<uint32_t>(view));
+}
+
 bool ShadowReceiverReduce::IsElided(ViewDeclare& d, const ShadowMapRenderFeature& feature,
                                     const CameraData& camera, uint32_t width, uint32_t height)
 {
@@ -112,7 +115,9 @@ bool ShadowReceiverReduce::IsElided(ViewDeclare& d, const ShadowMapRenderFeature
     // would have produced the result already retained.
     const ViewId viewId = d.View.id;
     const auto& idle = d.Services.GetIdleElisionFrameState();
-    ElisionInputBlob blob;
+    ElisionGate& gate = m_Elision[static_cast<uint32_t>(viewId)];
+    ElisionInputBlob& blob = m_ElisionInputs;
+    blob.Clear();
     blob.AppendBytes(&camera, sizeof(CameraData));
     blob.Append(width);
     blob.Append(height);
@@ -127,9 +132,8 @@ bool ShadowReceiverReduce::IsElided(ViewDeclare& d, const ShadowMapRenderFeature
     blob.Append(receivers.NearDepth);
     blob.AppendBytes(receivers.Bins.data(), sizeof(receivers.Bins));
     blob.AppendBytes(receivers.Rays.data(), sizeof(receivers.Rays));
-    ElisionGate& gate = m_Elision[static_cast<uint32_t>(viewId)];
     const RecomputeElisionGate::Decision decision = gate.Gate.Evaluate(
-        d.Frame.FrameIndex(), std::move(blob), idle.AllowSdsm, kElisionSettleFrames);
+        d.Frame.FrameIndex(), blob, idle.AllowSdsm, kElisionSettleFrames);
     if (IdleElisionLoggingEnabled() && decision.Skip != gate.LogState)
     {
         if (decision.Skip)
@@ -175,7 +179,6 @@ ShadowReceiverReduce::Setup ShadowReceiverReduce::MakeSetup(const CameraData& ca
     // the rebased view the camera drew its depth with.
     const Matrix4x4& viewProjRel = camera.viewProjRel;
     const Mathematics::Vector3Int originSector = CameraRenderOriginSector(camera);
-    const Mathematics::Vector3 origin = SectorToWorld(originSector);
     measured.RenderOriginSector[0] = originSector.x;
     measured.RenderOriginSector[1] = originSector.y;
     measured.RenderOriginSector[2] = originSector.z;
@@ -195,9 +198,10 @@ ShadowReceiverReduce::Setup ShadowReceiverReduce::MakeSetup(const CameraData& ca
         rows[i][2] = m[8 + i];
         rows[i][3] = 0.0f;
     }
-    params.CameraPosRel[0] = camera.cameraPos.x - origin.x;
-    params.CameraPosRel[1] = camera.cameraPos.y - origin.y;
-    params.CameraPosRel[2] = camera.cameraPos.z - origin.z;
+    const Vector3 eyeRel = CameraEyeRelativeToOrigin(camera);
+    params.CameraPosRel[0] = eyeRel.x;
+    params.CameraPosRel[1] = eyeRel.y;
+    params.CameraPosRel[2] = eyeRel.z;
     params.CameraForward[0] = measured.CameraForward.x;
     params.CameraForward[1] = measured.CameraForward.y;
     params.CameraForward[2] = measured.CameraForward.z;
@@ -221,6 +225,8 @@ void ShadowReceiverReduce::DeclareForView(ViewDeclare& d, ShadowMapRenderFeature
                                           const Vector3& lightDirection, float maxShadowDistance)
 {
     EnsureResources(d.Services.GetDevice());
+    if (!m_ViewReleased)
+        m_ViewReleased = d.Services.Views().RegisterViewReleased([this](ViewId view) { ReleaseView(view); });
 
     // The view's depth attachment: the world pass, the ocean and the occlusion
     // recover pass write it after this node, and the late declaration reads it

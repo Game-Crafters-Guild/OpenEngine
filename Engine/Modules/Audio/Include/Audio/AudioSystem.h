@@ -4,11 +4,13 @@
 #include "Audio/AudioTypes.h"
 #include "AssetCore/GUID.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace GameEngine
 {
@@ -48,26 +50,42 @@ public:
     AudioEmitterHandle Play2D(const GameEngine::AudioAsset& asset, const PlayOptions& opts = {});
     AudioEmitterHandle Play2D(AudioClipHandle clip, const PlayOptions& opts = {});
 
+    /// Starts a spatialized voice at `position` in world meters, moving at `velocity` in meters per
+    /// second. The mixer gets the voice as its offset from listener 0 (SetListener), rounded once to
+    /// 32 bits: the error stays within 1 cm on each axis while the voice is within about 131 km of
+    /// listener 0.
     AudioEmitterHandle Play3D(const GUID& guid,
                               AudioWorldId world,
-                              const Mathematics::Vector3& pos,
-                              const Mathematics::Vector3& vel,
+                              const Mathematics::WorldPosition& position,
+                              const Mathematics::Vector3& velocity,
                               const PlayOptions& opts = {});
     AudioEmitterHandle Play3D(const GameEngine::AudioAsset& asset,
                               AudioWorldId world,
-                              const Mathematics::Vector3& pos,
-                              const Mathematics::Vector3& vel,
+                              const Mathematics::WorldPosition& position,
+                              const Mathematics::Vector3& velocity,
                               const PlayOptions& opts = {});
     AudioEmitterHandle Play3D(AudioClipHandle clip,
                               AudioWorldId world,
-                              const Mathematics::Vector3& pos,
-                              const Mathematics::Vector3& vel,
+                              const Mathematics::WorldPosition& position,
+                              const Mathematics::Vector3& velocity,
                               const PlayOptions& opts = {});
 
+    /// Sets where listener `listenerIndex` is and how it faces. The position of listener 0 is the
+    /// audio origin: the mixer gets every listener and every spatialized voice as its offset from
+    /// that point, subtracted in 64-bit, so a sound near listener 0 keeps its place at any distance
+    /// from the world origin. One set of listeners serves every `world`. An index at or past the
+    /// listener count (AudioSystemConfig::maxListeners, clamped to 1 to 4) is ignored. Every sound
+    /// is heard from listener 0.
     void SetListener(AudioWorldId world, std::uint32_t listenerIndex, const ListenerState& state);
 
-    // Emitter control (used by ECS + editor)
-    void SetEmitter3D(AudioEmitterHandle emitter, AudioWorldId world, const Mathematics::Vector3& pos, const Mathematics::Vector3& vel);
+    /// Moves the voice `emitter` to `position` in world meters, at `velocity` in meters per second; a
+    /// pending voice starts there, and a stale handle is ignored. The mixer gets the voice as its offset
+    /// from listener 0, rounded once to 32 bits: within 1 cm on each axis while it is within about
+    /// 131 km of listener 0.
+    void SetEmitter3D(AudioEmitterHandle emitter,
+                      AudioWorldId world,
+                      const Mathematics::WorldPosition& position,
+                      const Mathematics::Vector3& velocity);
     void Stop(AudioEmitterHandle emitter);
     // Stop all currently alive voices (best-effort). Intended for Editor PlayMode teardown.
     void StopAllVoices();
@@ -149,6 +167,14 @@ public:
 private:
     class MiniaudioBackend;
     struct Impl;
+
+    // A free voice slot: a slot from the free list, a new slot under maxVoices, or the slot of the oldest voice,
+    // which stops. A looping voice stops only when every voice loops. None when maxVoices is 0.
+    std::optional<std::uint32_t> TakeVoiceSlot();
+    void StopVoicesForClip(AudioClipHandle clip);
+    // Moves the audio origin to `origin` and hands every listener and every playing spatialized
+    // voice to the mixer again, as its offset from the new origin.
+    void MoveAudioOrigin(const Mathematics::WorldPosition& origin);
 
     AssetManager* m_Assets = nullptr; // not owned
     std::unique_ptr<MiniaudioBackend> m_Backend;

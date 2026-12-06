@@ -91,6 +91,7 @@ Avoid one-off generic names such as `container`, `box`, `row2`, or `new-style` i
 - Interactive edits should preview during drag/scrub and commit once at the end of the gesture.
 - A value drag begins at one drag threshold. Below it the press is a click: the value does not move and nothing commits. Past the threshold the value starts to move and the drag calls `UIManager::LockCapturedPointer()`. The cursor then hides and the drag keeps reading the mouse past the screen edge. The lock ends with the capture, so the drag never unlocks it.
 - A value drag handles `kEventMouseCancel` by putting back the value it started from and committing it. Escape, or a press of another mouse button, during a locked drag sends that event.
+- A drag that does not lock the pointer calls `UIManager::CancelCaptureOnEscape()` while it holds the capture. The slider calls it on each pointer update of its capture, and the first update comes on the frame after the press, also when the pointer did not move. Escape then sends `kEventMouseCancel` to it. `UIEvent::CancelCause` tells Escape from the other causes of a cancel. The request ends with the capture. During a capture that does not make the request, Escape goes to the focused or hovered element, as at any other time.
 - Inspector refresh code must not overwrite focused field subtrees.
 - Prefer posting deferred actions when a control needs to mutate tree structure after layout or during a safe dispatcher drain.
 - Use existing drag/drop payload and ghost renderer helpers for editor drag behavior.

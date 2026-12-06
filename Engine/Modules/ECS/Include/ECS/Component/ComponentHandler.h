@@ -18,14 +18,11 @@ class ComponentHandler final : public IComponentHandler
                      std::string opaqueTypeName, std::optional<std::span<const FieldInfo>> fields);
     ~ComponentHandler() override;
 
-    void CopyComponent(Archetype* from, uint16_t fromChunk, uint16_t fromIndex,
-                       Archetype* to, uint16_t toChunk, uint16_t toIndex) override;
+    void CopyComponent(Archetype* from, EntityLocation fromLocation, Archetype* to, EntityLocation toLocation) override;
     void AddComponentFromData(World* world, EntityHandle entity, std::span<const uint8_t> data) override;
     void RemoveComponent(World* world, EntityHandle entity) override;
-    std::vector<uint8_t> SerializeComponent(Archetype* archetype, uint16_t chunkIndex,
-                                          uint16_t indexInChunk) override;
-    std::string GetComponentAsJson(Archetype* archetype, uint16_t chunkIndex,
-                                   uint16_t indexInChunk) override;
+    std::vector<uint8_t> SerializeComponent(Archetype* archetype, EntityLocation location) override;
+    std::string GetComponentAsJson(Archetype* archetype, EntityLocation location) override;
     ComponentTypeId GetTypeId() const override;
     const char* GetTypeName() const override;
     size_t GetComponentSize() const override;

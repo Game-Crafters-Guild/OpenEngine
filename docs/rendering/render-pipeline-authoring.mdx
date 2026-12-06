@@ -709,7 +709,7 @@ Additions to `Engine/Modules/Rendering/`:
    - `BindRayTracingPipeline(handle)`
    - `BindAccelerationStructure(set, binding, handle)`
    - `TraceRays(uint32_t width, uint32_t height, uint32_t depth)`
-3. **Vulkan backend**: actually implement the above using `VK_KHR_acceleration_structure` and `VK_KHR_ray_tracing_pipeline`. The DX12 backend can be a follow-up.
+3. **Vulkan backend**: actually implement the above using `VK_KHR_acceleration_structure` and `VK_KHR_ray_tracing_pipeline`.
 4. **Shader compilation routing**: extend `ShaderCompileService` to handle `.rgen`/`.rmiss`/`.rchit`/`.rahit`/`.rint` files. `shaderc` already compiles these to SPIR-V given the right `shaderc_glsl_*_shader` kind.
 5. **`.shaderpkg` layout**: extend the package format to bundle the RT shader group table alongside the SPIR-V (for SBT construction).
 
@@ -917,6 +917,7 @@ Common issues:
 
 - Unknown `type` (node not registered)
 - Resource referenced by a pass but not declared in `resources`
+- A declared resource that a pass reads but no pass writes: the reader would see memory that nothing wrote, so the compiler rejects the read and names the pass and the resource. Add the pass that writes it, correct the name a pass writes, or remove the read. A buffer that starts empty, such as a history, takes `"zeroOnCreate": true` instead; a texture always needs a writer. The check does not catch every unwritten read: a writer with `"enabled": false` still counts as a writer, so its readers read memory that nothing wrote. A `FullscreenShader` that `skipWhen` skips with several inputs and no `passthroughInput` also writes nothing, and its readers are not rejected. A pass of a node type that a project registers counts as writing every resource name in its entry, also a name it only reads. `WorldRender` counts as writing the reflection and DDGI targets (`View.SSRSpecularWeight`, `View.DDGIResolveGlossy` and their kin), but it fills them only while those features run.
 - A `DepthPrepass` or `WorldRender` declared before `ViewParamsUpload`: passes are declared in blueprint order and bind their buffers when declared, so a pass above the upload would read the fallback view parameters (no projection, no texture-sharpness bias). The compiler rejects the order. Move `ViewParamsUpload` above them.
 - A `TerrainUpload`, `CBTRender`, or `TerrainGrass` listed after `DepthPrepass` (a warning): these passes feed the depth prepass, which draws the terrain's and the grass's depth from the buffers they fill this frame, so the compiler declares them just above the first `DepthPrepass`, in their listed order, and reports each one it moved. List them there to clear the warning.
 

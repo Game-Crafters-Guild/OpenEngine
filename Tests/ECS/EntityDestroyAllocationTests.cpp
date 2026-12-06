@@ -246,7 +246,7 @@ TEST_F(EntityDestroyAllocation, EmptyInvalidAndStaleBatchesNeedNoAllocation)
     const auto stale = world.CreateEntity();
     world.DestroyEntityImmediate(stale);
     const auto live = world.CreateEntity();
-    const std::array invalid{EntityHandle::Invalid(), stale, stale};
+    const std::array invalid{EntityHandle{}, stale, stale};
     bool threw = false;
     FailEveryAllocation();
     try

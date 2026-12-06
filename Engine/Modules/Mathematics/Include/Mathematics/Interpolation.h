@@ -5,13 +5,71 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace GameEngine::Math
 {
 
+namespace FloatToIntegerDetail
+{
+
+// 2^digits of `Integer` as a `Float`: exact, and one past the largest value that `Integer` holds.
+template <typename Integer, typename Float>
+constexpr Float IntegerRangeEnd()
+{
+    Float end = 1;
+    for (int bit = 0; bit < std::numeric_limits<Integer>::digits; ++bit)
+        end *= 2;
+    return end;
+}
+
+// `whole` (a float with no fraction, or NaN, or an infinity) as an `Integer`. NaN fails both compares.
+template <typename Integer, typename Float>
+bool TryWholeToInteger(Float whole, Integer& outValue)
+{
+    constexpr Float kEnd = IntegerRangeEnd<Integer, Float>();
+    constexpr Float kStart = std::numeric_limits<Integer>::is_signed ? -kEnd : Float(0);
+    if (!(whole >= kStart && whole < kEnd))
+        return false;
+    outValue = static_cast<Integer>(whole);
+    return true;
+}
+
+} // namespace FloatToIntegerDetail
+
+/// The floor of `value` as an `Integer`. False, with `outValue` unchanged, for NaN, an infinity or a floor
+/// that `Integer` does not hold: the cast of such a value is undefined, and CPUs give different results.
+template <typename Integer, typename Float>
+bool TryFloorToInteger(Float value, Integer& outValue)
+{
+    return FloatToIntegerDetail::TryWholeToInteger(std::floor(value), outValue);
+}
+
+/// The ceiling of `value` as an `Integer`. False, with `outValue` unchanged, as TryFloorToInteger.
+template <typename Integer, typename Float>
+bool TryCeilToInteger(Float value, Integer& outValue)
+{
+    return FloatToIntegerDetail::TryWholeToInteger(std::ceil(value), outValue);
+}
+
 constexpr float Lerp(float a, float b, float t) { return MulAdd(b - a, t, a); }
 constexpr float InverseLerp(float a, float b, float v) { return (b != a) ? (v - a) / (b - a) : 0.0f; }
 constexpr float Clamp01(float t) { return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t); }
+
+/// current moved toward target by at most maxStep. maxStep is a distance for one call, in the
+/// unit of current and target: multiply a rate by the time step. The result never passes
+/// target. A zero, negative or NaN maxStep returns current.
+constexpr float MoveTowards(float current, float target, float maxStep)
+{
+    if (!(maxStep > 0.0f))
+        return current;
+    const float delta = target - current;
+    if (delta > maxStep)
+        return current + maxStep;
+    if (delta < -maxStep)
+        return current - maxStep;
+    return target;
+}
 
 constexpr float SmoothStep(float edge0, float edge1, float x)
 {
@@ -30,6 +88,7 @@ constexpr float SmootherStep(float edge0, float edge1, float x)
 // The fractional part, in [0, 1): x - floor(x). Negative inputs wrap upward
 // (Fract(-0.25) is 0.75), as in shading languages.
 inline float Fract(float x) { return x - std::floor(x); }
+inline double Fract(double x) { return x - std::floor(x); }
 
 // value wrapped into [0, period): fmod, then a negative remainder moves up by
 // one period (a remainder within rounding of zero can land on period itself).
@@ -40,6 +99,15 @@ inline float Wrap(float value, float period)
         return value;
     float wrapped = std::fmod(value, period);
     if (wrapped < 0.0f)
+        wrapped += period;
+    return wrapped;
+}
+inline double Wrap(double value, double period)
+{
+    if (period <= 0.0)
+        return value;
+    double wrapped = std::fmod(value, period);
+    if (wrapped < 0.0)
         wrapped += period;
     return wrapped;
 }

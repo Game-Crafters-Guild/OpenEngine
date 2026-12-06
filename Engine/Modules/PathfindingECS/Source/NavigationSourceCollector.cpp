@@ -16,6 +16,10 @@
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "JobSystem/ParallelAlgorithms.h"
+#include "Mathematics/Interpolation.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/VectorOps.h"
+#include "Memory/ScratchScope.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "Components/Navigation/NavigationSource.h"
 #include "Components/Navigation/NavigationSurface.h"
@@ -31,9 +35,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
-#include <unordered_map>
+#include <span>
 #include <vector>
 
 namespace GameEngine::PathfindingECS
@@ -46,60 +52,28 @@ using Components::NavigationSourcePolicy;
 using Navigation::BakeSource;
 using Navigation::BakeSourceKind;
 
-constexpr float32 kPi = 3.14159265358979323846f;
 // Facets of the low-poly sphere and capsule a round collider is baked as: the voxelization is no
 // finer than a cell, so more facets change nothing.
 constexpr uint32 kRoundSegments = 12;
 constexpr uint32 kRoundRings = 6;
 
-void TransformPoint(const float32 m[16], const float32 in[3], float32 out[3])
-{
-    out[0] = m[0] * in[0] + m[4] * in[1] + m[8] * in[2] + m[12];
-    out[1] = m[1] * in[0] + m[5] * in[1] + m[9] * in[2] + m[13];
-    out[2] = m[2] * in[0] + m[6] * in[1] + m[10] * in[2] + m[14];
-}
-
-// Collects one shape or mesh into the geometry as an item, transforming local vertices to world.
-class ItemWriter
+// Collects the vertices and triangles of one collider shape, in the collider's own space.
+class ShapeWriter
 {
   public:
-    ItemWriter(NavigationStaticGeometry& geometry, const float32 world[16], const BakeSource& source)
-        : m_Geometry(geometry), m_World(world), m_Source(source), m_BaseVertex(geometry.Triangles.VertexCount()),
-          m_FirstIndex(static_cast<uint32>(geometry.Triangles.Indices.size()))
+    explicit ShapeWriter(NavigationTriangles& shape)
+        : m_Shape(shape)
     {
     }
 
-    ~ItemWriter()
+    // Returns the vertex's index.
+    uint32 AddVertex(const Mathematics::Vector3& local)
     {
-        NavigationStaticGeometry::Item item;
-        item.FirstIndex = m_FirstIndex;
-        item.IndexCount = static_cast<uint32>(m_Geometry.Triangles.Indices.size()) - m_FirstIndex;
-        item.Bounds = m_Bounds;
-        item.Source = m_Source;
-        if (item.IndexCount == 0)
-            return;
-        m_Geometry.Items.push_back(item);
-        m_Geometry.Bounds.Include(m_Bounds);
+        m_Shape.Vertices.insert(m_Shape.Vertices.end(), {local.x, local.y, local.z});
+        return m_Shape.VertexCount() - 1;
     }
 
-    // Returns the vertex's index relative to this item.
-    uint32 AddVertex(float32 x, float32 y, float32 z)
-    {
-        const float32 local[3] = {x, y, z};
-        float32 world[3];
-        TransformPoint(m_World, local, world);
-        m_Geometry.Triangles.Vertices.insert(m_Geometry.Triangles.Vertices.end(), world, world + 3);
-        m_Bounds.Include(world);
-        return m_VertexCount++;
-    }
-
-    void AddTriangle(uint32 a, uint32 b, uint32 c)
-    {
-        auto& indices = m_Geometry.Triangles.Indices;
-        indices.push_back(m_BaseVertex + a);
-        indices.push_back(m_BaseVertex + b);
-        indices.push_back(m_BaseVertex + c);
-    }
+    void AddTriangle(uint32 a, uint32 b, uint32 c) { m_Shape.Indices.insert(m_Shape.Indices.end(), {a, b, c}); }
 
     void AddQuad(uint32 a, uint32 b, uint32 c, uint32 d)
     {
@@ -108,28 +82,17 @@ class ItemWriter
     }
 
   private:
-    NavigationStaticGeometry& m_Geometry;
-    const float32* m_World;
-    BakeSource m_Source;
-    uint32 m_BaseVertex;
-    uint32 m_FirstIndex;
-    uint32 m_VertexCount = 0;
-    NavigationBounds m_Bounds;
+    NavigationTriangles& m_Shape;
 };
 
-// The navigation bake reads collider poses as float matrices relative to the world origin.
-Mathematics::Matrix4x4 NarrowedWorldMatrix(const Components::WorldTransform& wt)
+NavigationTriangles BoxShape(const Components::BoxColliderShape& box)
 {
-    return wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-}
-
-void AppendBox(NavigationStaticGeometry& geometry, const float32 world[16], const BakeSource& source,
-               const Components::BoxColliderShape& box)
-{
-    ItemWriter writer(geometry, world, source);
+    NavigationTriangles shape;
+    ShapeWriter writer(shape);
     const float32 hx = box.halfExtentsX, hy = box.halfExtentsY, hz = box.halfExtentsZ;
     for (uint32 corner = 0; corner < 8; ++corner)
-        writer.AddVertex((corner & 1) ? hx : -hx, (corner & 2) ? hy : -hy, (corner & 4) ? hz : -hz);
+        writer.AddVertex(
+            Mathematics::Vector3((corner & 1) ? hx : -hx, (corner & 2) ? hy : -hy, (corner & 4) ? hz : -hz));
     // Faces wound outward by Recast's convention (rcMarkWalkableTriangles), so the top is walkable:
     // -X, +X, -Y, +Y, -Z, +Z.
     writer.AddQuad(0, 4, 6, 2);
@@ -138,30 +101,31 @@ void AppendBox(NavigationStaticGeometry& geometry, const float32 world[16], cons
     writer.AddQuad(2, 6, 7, 3);
     writer.AddQuad(0, 2, 3, 1);
     writer.AddQuad(4, 5, 7, 6);
+    return shape;
 }
 
 // A capsule of `halfHeight` cylinder half length along local `axis` (0 = X, 1 = Y, 2 = Z); a sphere
 // is a capsule with no cylinder. Rings run from the bottom pole to the top pole.
-void AppendRound(NavigationStaticGeometry& geometry, const float32 world[16], const BakeSource& source, float32 radius,
-                 float32 halfHeight, uint8 axis)
+NavigationTriangles RoundShape(float32 radius, float32 halfHeight, uint8 axis)
 {
-    ItemWriter writer(geometry, world, source);
+    NavigationTriangles shape;
+    ShapeWriter writer(shape);
     const uint32 rings = kRoundRings * 2;
     for (uint32 ring = 0; ring <= rings; ++ring)
     {
-        const float32 polar = kPi * static_cast<float32>(ring) / static_cast<float32>(rings);
+        const float32 polar = Mathematics::Pi * static_cast<float32>(ring) / static_cast<float32>(rings);
         const float32 along = -std::cos(polar) * radius + (ring * 2 < rings ? -halfHeight : ring * 2 > rings ? halfHeight : 0.0f);
         const float32 ringRadius = std::sin(polar) * radius;
         for (uint32 segment = 0; segment < kRoundSegments; ++segment)
         {
-            const float32 azimuth = 2.0f * kPi * static_cast<float32>(segment) / static_cast<float32>(kRoundSegments);
+            const float32 azimuth = 2.0f * Mathematics::Pi * static_cast<float32>(segment) / static_cast<float32>(kRoundSegments);
             const float32 u = std::cos(azimuth) * ringRadius;
             const float32 v = std::sin(azimuth) * ringRadius;
             switch (axis)
             {
-            case 0: writer.AddVertex(along, u, v); break;
-            case 2: writer.AddVertex(u, v, along); break;
-            default: writer.AddVertex(u, along, v); break;
+            case 0: writer.AddVertex(Mathematics::Vector3(along, u, v)); break;
+            case 2: writer.AddVertex(Mathematics::Vector3(u, v, along)); break;
+            default: writer.AddVertex(Mathematics::Vector3(u, along, v)); break;
             }
         }
     }
@@ -174,53 +138,71 @@ void AppendRound(NavigationStaticGeometry& geometry, const float32 world[16], co
                            (ring + 1) * kRoundSegments + next, (ring + 1) * kRoundSegments + segment);
         }
     }
+    return shape;
 }
 
 // The plane's solid side lies below normal . x + d = 0; its walkable face is a square of
-// halfExtent about the point on the plane nearest the body origin.
-void AppendPlane(NavigationStaticGeometry& geometry, const float32 world[16], const BakeSource& source,
-                 const Components::PlaneColliderShape& plane)
+// halfExtent about the point on the plane nearest the body origin. Empty when the normal has no length.
+NavigationTriangles PlaneShape(const Components::PlaneColliderShape& plane)
 {
+    NavigationTriangles shape;
     const float32 length = std::sqrt(plane.normalX * plane.normalX + plane.normalY * plane.normalY +
                                      plane.normalZ * plane.normalZ);
     if (!(length > 0.0f))
-        return;
-    const float32 n[3] = {plane.normalX / length, plane.normalY / length, plane.normalZ / length};
-    const float32 centre[3] = {-plane.d / length * n[0], -plane.d / length * n[1], -plane.d / length * n[2]};
+        return shape;
+    const Mathematics::Vector3 normal = Mathematics::Vector3(plane.normalX, plane.normalY, plane.normalZ) / length;
+    const Mathematics::Vector3 centre = normal * (-plane.d / length);
     // Two tangents: the axis least aligned with the normal, made orthogonal, then their cross.
-    float32 seed[3] = {1.0f, 0.0f, 0.0f};
-    if (std::abs(n[0]) > 0.9f)
-        seed[0] = 0.0f, seed[1] = 1.0f;
-    const float32 dot = seed[0] * n[0] + seed[1] * n[1] + seed[2] * n[2];
-    float32 t[3] = {seed[0] - dot * n[0], seed[1] - dot * n[1], seed[2] - dot * n[2]};
-    const float32 tLength = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
-    t[0] /= tLength, t[1] /= tLength, t[2] /= tLength;
-    const float32 b[3] = {n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0]};
+    const Mathematics::Vector3 seed =
+        std::abs(normal.x) > 0.9f ? Mathematics::Vector3(0.0f, 1.0f, 0.0f) : Mathematics::Vector3(1.0f, 0.0f, 0.0f);
+    const Mathematics::Vector3 tangent = (seed - normal * Mathematics::Vector3::Dot(seed, normal)).Normalize();
+    const Mathematics::Vector3 bitangent = Mathematics::Vector3::Cross(normal, tangent);
 
-    ItemWriter writer(geometry, world, source);
-    const float32 h = plane.halfExtent;
+    ShapeWriter writer(shape);
+    const float32 halfExtent = plane.halfExtent;
     for (const auto& [su, sv] : {std::pair{-1.0f, -1.0f}, std::pair{1.0f, -1.0f}, std::pair{1.0f, 1.0f},
                                  std::pair{-1.0f, 1.0f}})
     {
-        writer.AddVertex(centre[0] + (su * t[0] + sv * b[0]) * h, centre[1] + (su * t[1] + sv * b[1]) * h,
-                         centre[2] + (su * t[2] + sv * b[2]) * h);
+        const Mathematics::Vector3 corner = centre + (tangent * su + bitangent * sv) * halfExtent;
+        writer.AddVertex(corner);
     }
     // Wound to face along the normal by Recast's convention (rcMarkWalkableTriangles), so a level
     // plane is walkable.
     writer.AddQuad(0, 1, 2, 3);
+    return shape;
 }
 
-// The mesh's positions and whole triangles in its own space; empty when it has no triangle.
+bool HasTriangle(const Mesh& mesh)
+{
+    return !mesh.Vertices.empty() && mesh.Indices.size() >= 3;
+}
+
+// The mesh's whole triangles: its indices up to the last full triple.
+std::span<const uint32> WholeTriangles(const Mesh& mesh)
+{
+    return {mesh.Indices.data(), mesh.Indices.size() / 3 * 3};
+}
+
+// The mesh's positions and whole triangles in its own space; called only for a mesh with a triangle.
 NavigationTriangles CopyMesh(const Mesh& mesh)
 {
     NavigationTriangles copy;
-    if (mesh.Vertices.empty() || mesh.Indices.size() < 3)
-        return copy;
     copy.Vertices.reserve(mesh.Vertices.size() * 3);
     for (const auto& vertex : mesh.Vertices)
         copy.Vertices.insert(copy.Vertices.end(), vertex.Position, vertex.Position + 3);
-    copy.Indices.assign(mesh.Indices.begin(), mesh.Indices.begin() + static_cast<std::ptrdiff_t>(mesh.Indices.size() / 3 * 3));
+    const std::span<const uint32> indices = WholeTriangles(mesh);
+    copy.Indices.assign(indices.begin(), indices.end());
     return copy;
+}
+
+uint32 VertexCountOf(const NavigationGeometrySources::SourceMesh& mesh)
+{
+    return mesh.InPlace ? static_cast<uint32>(mesh.InPlace->Vertices.size()) : mesh.Triangles.VertexCount();
+}
+
+std::span<const uint32> IndicesOf(const NavigationGeometrySources::SourceMesh& mesh)
+{
+    return mesh.InPlace ? WholeTriangles(*mesh.InPlace) : std::span<const uint32>(mesh.Triangles.Indices);
 }
 
 // Instances one chunk of the build transforms at least.
@@ -250,7 +232,21 @@ BakeSource ColliderSource(ECS::EntityHandle entity)
     return {entity, BakeSourceKind::Collider, NavigationSourcePolicy::Auto};
 }
 
-void SnapshotColliders(ECS::World& world, NavigationStaticGeometry& geometry)
+// Records `shape`, in the collider's own space, as an instance at `pose`; nothing when it has no triangle.
+void AddShape(NavigationGeometrySources& sources, NavigationTriangles shape, const Components::WorldTransform& pose,
+              ECS::EntityHandle entity)
+{
+    if (shape.Indices.empty())
+        return;
+    NavigationGeometrySources::Instance instance;
+    instance.Mesh = static_cast<uint32>(sources.Meshes.size());
+    instance.Pose = pose;
+    instance.Source = ColliderSource(entity);
+    sources.Meshes.emplace_back().Triangles = std::move(shape);
+    sources.Instances.push_back(instance);
+}
+
+void SnapshotColliders(ECS::World& world, NavigationGeometrySources& sources)
 {
     using Components::PhysicsCollider;
     using Components::PhysicsColliderOwner;
@@ -261,29 +257,28 @@ void SnapshotColliders(ECS::World& world, NavigationStaticGeometry& geometry)
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::BoxColliderShape& box, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AppendBox(geometry, NarrowedWorldMatrix(wt).Data(), ColliderSource(e), box);
+                AddShape(sources, BoxShape(box), wt, e);
         });
     world.Query<ECS::Read<WorldTransform>, ECS::Read<PhysicsCollider>, ECS::Read<Components::SphereColliderShape>,
                 ECS::Optional<PhysicsColliderOwner>>()
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::SphereColliderShape& sphere, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AppendRound(geometry, NarrowedWorldMatrix(wt).Data(), ColliderSource(e), sphere.radius, 0.0f, 1);
+                AddShape(sources, RoundShape(sphere.radius, 0.0f, 1), wt, e);
         });
     world.Query<ECS::Read<WorldTransform>, ECS::Read<PhysicsCollider>, ECS::Read<Components::CapsuleColliderShape>,
                 ECS::Optional<PhysicsColliderOwner>>()
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::CapsuleColliderShape& capsule, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AppendRound(geometry, NarrowedWorldMatrix(wt).Data(), ColliderSource(e), capsule.radius,
-                            capsule.halfHeight, capsule.axis);
+                AddShape(sources, RoundShape(capsule.radius, capsule.halfHeight, capsule.axis), wt, e);
         });
     world.Query<ECS::Read<WorldTransform>, ECS::Read<PhysicsCollider>, ECS::Read<Components::PlaneColliderShape>,
                 ECS::Optional<PhysicsColliderOwner>>()
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::PlaneColliderShape& plane, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AppendPlane(geometry, NarrowedWorldMatrix(wt).Data(), ColliderSource(e), plane);
+                AddShape(sources, PlaneShape(plane), wt, e);
         });
 }
 
@@ -361,8 +356,8 @@ GeneratedMeshes SnapshotGeneratedMeshes(ECS::World& world, const Rendering::Mesh
     return meshes;
 }
 
-// Records each admitted mesh renderer as an instance of the mesh it shows, copying each mesh the first
-// time it is seen.
+// Records each admitted mesh renderer as an instance of the mesh it shows. The first time a mesh is seen, a
+// model's mesh is copied, and a generated mesh or a primitive is referenced for the build to read in place.
 class MeshInstanceWriter
 {
   public:
@@ -380,18 +375,17 @@ class MeshInstanceWriter
         if (!admission)
             return;
         const BakeSource source{e, BakeSourceKind::Mesh, *admission};
-        const Mathematics::Matrix4x4 worldMatrix = NarrowedWorldMatrix(wt);
 
         if (renderer.modelAssetGuid.IsNull())
         {
             if (const auto* mesh = m_Generated.Find(renderer.meshGpuHandleId))
-                Add(MeshIndexOf(**mesh), worldMatrix, source);
+                Add(MeshIndexOf(**mesh, *mesh, MeshRead::InPlace), wt, source);
             return;
         }
         const GUID guid = renderer.modelAssetGuid.ToGuid();
         if (Engine::Renderer::PrimitiveGenerator::IsPrimitive(guid))
         {
-            Add(PrimitiveIndexOf(guid), worldMatrix, source);
+            Add(PrimitiveIndexOf(guid), wt, source);
             return;
         }
         if (!m_Assets)
@@ -404,44 +398,61 @@ class MeshInstanceWriter
             return;
         const uint32 submesh = Engine::Renderer::ResolveSubmeshIndex(guid, model, renderer);
         if (submesh < model.GetMeshCount())
-            Add(MeshIndexOf(model.GetMesh(submesh)), worldMatrix, source);
+            Add(MeshIndexOf(model.GetMesh(submesh), nullptr, MeshRead::Copied), wt, source);
     }
 
   private:
-    // The index of `mesh` in the snapshot's mesh list, copied the first time its address is seen. A
-    // model's submesh and a generated mesh stay at one address while the snapshot runs.
-    uint32 MeshIndexOf(const Mesh& mesh)
+    // How the build reads a mesh. A reload replaces a model's meshes on the main thread, so the snapshot
+    // copies them. A generated mesh or a primitive does not change while it is referenced.
+    enum class MeshRead : uint8
+    {
+        Copied,
+        InPlace,
+    };
+
+    // The index of a mesh with no triangle: no instance of it is recorded.
+    static constexpr uint32 kNoMesh = std::numeric_limits<uint32>::max();
+
+    // The index of `mesh` in the snapshot's mesh list, added the first time its address is seen. A model's
+    // submesh, a generated mesh and a primitive stay at one address while the snapshot runs. `owner` keeps a
+    // generated mesh alive for the build.
+    uint32 MeshIndexOf(const Mesh& mesh, std::shared_ptr<const Mesh> owner, MeshRead read)
     {
         if (const uint32* known = m_MeshIndices.Find(&mesh))
             return *known;
-        const uint32 meshIndex = AppendCopy(mesh);
+        uint32 meshIndex = kNoMesh;
+        if (HasTriangle(mesh))
+        {
+            meshIndex = static_cast<uint32>(m_Sources.Meshes.size());
+            NavigationGeometrySources::SourceMesh& added = m_Sources.Meshes.emplace_back();
+            if (read == MeshRead::Copied)
+                added.Triangles = CopyMesh(mesh);
+            else
+                added.InPlace = &mesh;
+            added.Owner = std::move(owner);
+        }
         m_MeshIndices.InsertOrAssign(&mesh, meshIndex);
         return meshIndex;
     }
 
-    // Primitives have no asset behind them: each is generated and copied once per snapshot.
+    // A primitive's mesh is kept for the process (CachedMeshByGuid): the lookup runs once per snapshot.
     uint32 PrimitiveIndexOf(const GUID& guid)
     {
         if (const uint32* known = m_PrimitiveIndices.Find(guid))
             return *known;
-        const uint32 meshIndex = AppendCopy(Engine::Renderer::PrimitiveGenerator::GenerateByGuid(guid));
+        const Mesh* mesh = Engine::Renderer::PrimitiveGenerator::CachedMeshByGuid(guid);
+        const uint32 meshIndex = mesh ? MeshIndexOf(*mesh, nullptr, MeshRead::InPlace) : kNoMesh;
         m_PrimitiveIndices.InsertOrAssign(guid, meshIndex);
         return meshIndex;
     }
 
-    uint32 AppendCopy(const Mesh& mesh)
+    void Add(uint32 meshIndex, const Components::WorldTransform& pose, const BakeSource& source)
     {
-        m_Sources.Meshes.push_back(CopyMesh(mesh));
-        return static_cast<uint32>(m_Sources.Meshes.size() - 1);
-    }
-
-    void Add(uint32 meshIndex, const Mathematics::Matrix4x4& world, const BakeSource& source)
-    {
-        if (m_Sources.Meshes[meshIndex].Indices.empty())
+        if (meshIndex == kNoMesh)
             return;
-        NavigationGeometrySources::MeshInstance instance;
+        NavigationGeometrySources::Instance instance;
         instance.Mesh = meshIndex;
-        instance.World = world;
+        instance.Pose = pose;
         instance.Source = source;
         m_Sources.Instances.push_back(instance);
     }
@@ -449,7 +460,7 @@ class MeshInstanceWriter
     NavigationGeometrySources& m_Sources;
     AssetManager* m_Assets;
     const GeneratedMeshes& m_Generated;
-    // Each distinct model submesh or generated mesh, by address, to its index in the snapshot's mesh list.
+    // Each distinct mesh, by address, to its index in the snapshot's mesh list.
     FlatMap<const void*, uint32> m_MeshIndices;
     // Each primitive, by GUID, to its index in the snapshot's mesh list.
     FlatMap<GUID, uint32> m_PrimitiveIndices;
@@ -466,7 +477,7 @@ void SnapshotMeshRenderers(ECS::World& world, const Rendering::MeshGPURegistry* 
                           const Components::WorldTransform& wt) { writer.AddRenderer(world, e, renderer, wt); });
 }
 
-// Where BuildNavigationStaticGeometry writes each mesh instance: its first vertex float and first index
+// Where BuildNavigationStaticGeometry writes each instance: its first vertex float and first index
 // in the geometry's arrays, as appending the instances one by one would place them.
 struct InstancePlacement
 {
@@ -474,55 +485,298 @@ struct InstancePlacement
     std::vector<size_t> FirstIndex;
 };
 
-// Writes the instances [begin, end) of `sources` into `geometry` at `placement`, transformed to world
-// space, and each one's world bounds into `bounds`.
-void TransformInstances(const NavigationGeometrySources& sources, const InstancePlacement& placement, size_t begin,
-                        size_t end, NavigationStaticGeometry& geometry, std::vector<NavigationBounds>& bounds)
+// Writes the local position `local` moved into the frame to `out`, advances `out` past it, and grows `bounds`.
+// Positions are three floats here because both sources store them so: Vertex::Position and NavigationTriangles.
+void WritePoint(const Mathematics::Matrix4x4& toFrame, const float32* local, float32*& out, Mathematics::AABB& bounds)
 {
-    for (size_t i = begin; i < end; ++i)
+    const Mathematics::Vector3 point = toFrame.TransformPoint({local[0], local[1], local[2]});
+    out[0] = point.x;
+    out[1] = point.y;
+    out[2] = point.z;
+    out += 3;
+    bounds.Expand(point);
+}
+
+// Writes the instances [begin, end) of `sources` into `geometry` at `placement`, each vertex its offset
+// from the geometry's origin, and each one's box into `bounds`.
+void TransformInstances(const NavigationGeometrySources& sources, const InstancePlacement& placement, size_t begin,
+                        size_t end, NavigationStaticGeometry& geometry, std::vector<Mathematics::AABB>& bounds)
+{
+    for (size_t instanceIndex = begin; instanceIndex < end; ++instanceIndex)
     {
-        const auto& instance = sources.Instances[i];
-        const NavigationTriangles& mesh = sources.Meshes[instance.Mesh];
-        float32* out = &geometry.Triangles.Vertices[placement.FirstVertex[i]];
-        for (size_t v = 0; v < mesh.Vertices.size(); v += 3, out += 3)
-        {
-            const Mathematics::Vector3 point =
-                instance.World.TransformPoint({mesh.Vertices[v], mesh.Vertices[v + 1], mesh.Vertices[v + 2]});
-            out[0] = point.x;
-            out[1] = point.y;
-            out[2] = point.z;
-            bounds[i].Include(out);
-        }
-        const uint32 baseVertex = static_cast<uint32>(placement.FirstVertex[i] / 3);
-        uint32* index = &geometry.Triangles.Indices[placement.FirstIndex[i]];
-        for (const uint32 local : mesh.Indices)
+        const NavigationGeometrySources::Instance& instance = sources.Instances[instanceIndex];
+        const NavigationGeometrySources::SourceMesh& mesh = sources.Meshes[instance.Mesh];
+        // The one narrowing of the source's position: its offset from the frame, subtracted in double.
+        const Mathematics::Matrix4x4 toFrame = instance.Pose.ToMatrix4x4(instance.Pose.GetPosition() - geometry.Origin);
+        float32* out = &geometry.Triangles.Vertices[placement.FirstVertex[instanceIndex]];
+        if (mesh.InPlace)
+            for (const auto& vertex : mesh.InPlace->Vertices)
+                WritePoint(toFrame, vertex.Position, out, bounds[instanceIndex]);
+        else
+            for (size_t first = 0; first < mesh.Triangles.Vertices.size(); first += 3)
+                WritePoint(toFrame, &mesh.Triangles.Vertices[first], out, bounds[instanceIndex]);
+        const uint32 baseVertex = static_cast<uint32>(placement.FirstVertex[instanceIndex] / 3);
+        uint32* index = &geometry.Triangles.Indices[placement.FirstIndex[instanceIndex]];
+        for (const uint32 local : IndicesOf(mesh))
             *index++ = baseVertex + local;
     }
 }
 
+// Adds one axis of a box from `low` to `high`, offsets from a planet's center, to the squared distances from
+// the center to the box's nearest point and to its farthest point.
+void AddAxisDistances(float64 low, float64 high, float64& nearestSquared, float64& farthestSquared)
+{
+    const float64 nearest = std::clamp(0.0, low, high);
+    const float64 farthest = std::max(std::abs(low), std::abs(high));
+    nearestSquared += nearest * nearest;
+    farthestSquared += farthest * farthest;
+}
+
+// The remap entry of a vertex that the item's indices have not read yet.
+constexpr uint32 kUnmappedVertex = std::numeric_limits<uint32>::max();
+
+// The vertices from the lowest to the highest that a run of indices reads.
+struct VertexRun
+{
+    uint32 First = 0;
+    uint32 Count = 0;
+};
+
+VertexRun ReadVertexRun(std::span<const uint32> indices)
+{
+    if (indices.empty())
+        return {};
+    const auto [lowest, highest] = std::ranges::minmax(indices);
+    return {lowest, highest - lowest + 1};
+}
+
+std::span<const uint32> ItemIndices(const NavigationTriangles& triangles, const NavigationStaticGeometry::Item& item)
+{
+    return {triangles.Indices.data() + item.FirstIndex, item.IndexCount};
+}
+
+// Spatial grid bounds: target cell density (cells per item), total grid cap (cells), per-axis
+// grid cap (cells), and maximum cell footprint per item before routing to LargeItems (cells).
+constexpr uint32 kSpatialIndexCellsPerItem = 4;
+constexpr uint32 kMaxSpatialIndexCells = 16384;
+constexpr uint32 kMaxSpatialIndexSide = 256;
+constexpr uint32 kLargeItemCellLimit = 64;
+
+uint32 SpatialCellIndex(float32 coordinate, float32 origin, float32 inverseCellSize, uint32 cellCount)
+{
+    if (cellCount <= 1 || !(inverseCellSize > 0.0f))
+        return 0;
+    const float32 scaled = std::floor((coordinate - origin) * inverseCellSize);
+    if (!(scaled > 0.0f))
+        return 0;
+    const float32 lastCell = static_cast<float32>(cellCount - 1);
+    return static_cast<uint32>(std::min(scaled, lastCell));
+}
+
+thread_local uint64* s_BoundsTestCounter = nullptr;
+
+// True when `box` touches the XZ rectangle. An empty box has its minimum above every value, so it touches nothing.
+bool BoxOverlapsXZ(const Mathematics::AABB& box, float32 minX, float32 minZ, float32 maxX, float32 maxZ)
+{
+    return box.min.x <= maxX && box.max.x >= minX && box.min.z <= maxZ && box.max.z >= minZ;
+}
+
+// The world box of `geometry`'s triangles; empty with no triangle.
+NavigationBounds BoundsOfGeometry(const NavigationStaticGeometry& geometry)
+{
+    NavigationBounds bounds;
+    if (geometry.Bounds.IsEmpty())
+        return bounds;
+    bounds.Include(geometry.Origin + geometry.Bounds.min);
+    bounds.Include(geometry.Origin + geometry.Bounds.max);
+    return bounds;
+}
+
+std::atomic<void (*)()> s_BakeGeometryHookForTests{nullptr};
+
 } // namespace
 
-void NavigationBounds::Include(const float32 point[3])
+NavigationStaticGeometry::SpatialIndex::CellRange NavigationStaticGeometry::SpatialIndex::CellRangeFor(
+    float32 minX, float32 minZ, float32 maxX, float32 maxZ) const
 {
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        Min[axis] = Empty ? point[axis] : std::min(Min[axis], point[axis]);
-        Max[axis] = Empty ? point[axis] : std::max(Max[axis], point[axis]);
-    }
-    Empty = false;
+    return {
+        SpatialCellIndex(minX, OriginX, InverseCellSizeX, CellsX),
+        SpatialCellIndex(maxX, OriginX, InverseCellSizeX, CellsX),
+        SpatialCellIndex(minZ, OriginZ, InverseCellSizeZ, CellsZ),
+        SpatialCellIndex(maxZ, OriginZ, InverseCellSizeZ, CellsZ),
+    };
 }
 
-void NavigationBounds::Include(const NavigationBounds& other)
+void NavigationStaticGeometry::SetBoundsTestCounter(uint64* counter)
 {
-    if (other.Empty)
+    s_BoundsTestCounter = counter;
+}
+
+void NavigationStaticGeometry::BuildSpatialIndex()
+{
+    m_SpatialIndex = {};
+    m_SpatialIndex.IndexedItemCount = Items.size();
+    if (Items.empty() || Bounds.IsEmpty())
         return;
-    Include(other.Min);
-    Include(other.Max);
+
+    const float32 spanX = Bounds.max.x - Bounds.min.x;
+    const float32 spanZ = Bounds.max.z - Bounds.min.z;
+    const float64 targetCells =
+        std::clamp(static_cast<float64>(Items.size()) * static_cast<float64>(kSpatialIndexCellsPerItem), 1.0,
+                   static_cast<float64>(kMaxSpatialIndexCells));
+    uint32 cellsX = 1;
+    uint32 cellsZ = 1;
+    if (spanX > 0.0f && spanZ > 0.0f)
+    {
+        const float64 aspect = static_cast<float64>(spanX) / static_cast<float64>(spanZ);
+        cellsX = std::clamp(static_cast<uint32>(std::lround(std::sqrt(targetCells * aspect))), 1u,
+                            kMaxSpatialIndexSide);
+        cellsZ = std::clamp(static_cast<uint32>(std::lround(std::sqrt(targetCells / aspect))), 1u,
+                            kMaxSpatialIndexSide);
+        if (static_cast<uint64>(cellsX) * cellsZ > kMaxSpatialIndexCells)
+            cellsZ = std::max(1u, kMaxSpatialIndexCells / cellsX);
+    }
+    else if (spanX > 0.0f)
+    {
+        cellsX = std::clamp(static_cast<uint32>(Items.size()), 1u, kMaxSpatialIndexSide);
+    }
+    else if (spanZ > 0.0f)
+    {
+        cellsZ = std::clamp(static_cast<uint32>(Items.size()), 1u, kMaxSpatialIndexSide);
+    }
+
+    m_SpatialIndex.OriginX = Bounds.min.x;
+    m_SpatialIndex.OriginZ = Bounds.min.z;
+    m_SpatialIndex.CellsX = cellsX;
+    m_SpatialIndex.CellsZ = cellsZ;
+    m_SpatialIndex.InverseCellSizeX = spanX > 0.0f ? static_cast<float32>(cellsX) / spanX : 0.0f;
+    m_SpatialIndex.InverseCellSizeZ = spanZ > 0.0f ? static_cast<float32>(cellsZ) / spanZ : 0.0f;
+
+    const uint32 cellCount = cellsX * cellsZ;
+    std::vector<uint32> cellCounts(cellCount, 0u);
+    for (uint32 itemIndex = 0; itemIndex < static_cast<uint32>(Items.size()); ++itemIndex)
+    {
+        const Item& item = Items[itemIndex];
+        if (item.Bounds.IsEmpty())
+            continue;
+        const SpatialIndex::CellRange range =
+            m_SpatialIndex.CellRangeFor(item.Bounds.min.x, item.Bounds.min.z, item.Bounds.max.x, item.Bounds.max.z);
+        if (range.CellCount() > kLargeItemCellLimit)
+        {
+            m_SpatialIndex.LargeItems.push_back(itemIndex);
+            continue;
+        }
+        for (uint32 cellZ = range.FirstZ; cellZ <= range.LastZ; ++cellZ)
+            for (uint32 cellX = range.FirstX; cellX <= range.LastX; ++cellX)
+                ++cellCounts[cellZ * cellsX + cellX];
+    }
+
+    m_SpatialIndex.CellOffsets.resize(static_cast<size_t>(cellCount) + 1u);
+    uint32 totalEntries = 0;
+    for (uint32 cell = 0; cell < cellCount; ++cell)
+    {
+        m_SpatialIndex.CellOffsets[cell] = totalEntries;
+        totalEntries += cellCounts[cell];
+        cellCounts[cell] = m_SpatialIndex.CellOffsets[cell];
+    }
+    m_SpatialIndex.CellOffsets[cellCount] = totalEntries;
+    m_SpatialIndex.CellItems.resize(totalEntries);
+
+    for (uint32 itemIndex = 0; itemIndex < static_cast<uint32>(Items.size()); ++itemIndex)
+    {
+        const Item& item = Items[itemIndex];
+        if (item.Bounds.IsEmpty())
+            continue;
+        const SpatialIndex::CellRange range =
+            m_SpatialIndex.CellRangeFor(item.Bounds.min.x, item.Bounds.min.z, item.Bounds.max.x, item.Bounds.max.z);
+        if (range.CellCount() > kLargeItemCellLimit)
+            continue;
+        for (uint32 cellZ = range.FirstZ; cellZ <= range.LastZ; ++cellZ)
+            for (uint32 cellX = range.FirstX; cellX <= range.LastX; ++cellX)
+                m_SpatialIndex.CellItems[cellCounts[cellZ * cellsX + cellX]++] = itemIndex;
+    }
 }
 
-bool NavigationBounds::OverlapsXZ(float32 minX, float32 minZ, float32 maxX, float32 maxZ) const
+std::span<uint32> NavigationStaticGeometry::CollectOverlappingItems(float32 minX, float32 minZ, float32 maxX,
+                                                                    float32 maxZ, Memory::ScratchScope& scratch) const
 {
-    return !Empty && Min[0] <= maxX && Max[0] >= minX && Min[2] <= maxZ && Max[2] >= minZ;
+    if (Items.empty() || !BoxOverlapsXZ(Bounds, minX, minZ, maxX, maxZ))
+        return {};
+
+    const bool useIndex = m_SpatialIndex.CellsX > 0 && m_SpatialIndex.IndexedItemCount == Items.size() &&
+                          minX <= maxX && minZ <= maxZ;
+    if (!useIndex)
+    {
+        const std::span<uint32> overlapping = scratch.AllocateArrayForOverwrite<uint32>(Items.size());
+        size_t matchCount = 0;
+        for (uint32 itemIndex = 0; itemIndex < static_cast<uint32>(Items.size()); ++itemIndex)
+        {
+            if (Items[itemIndex].OverlapsXZ(minX, minZ, maxX, maxZ))
+                overlapping[matchCount++] = itemIndex;
+        }
+        if (s_BoundsTestCounter)
+            *s_BoundsTestCounter += Items.size();
+        return overlapping.first(matchCount);
+    }
+
+    const SpatialIndex::CellRange range = m_SpatialIndex.CellRangeFor(minX, minZ, maxX, maxZ);
+
+    size_t rawCandidateCount = m_SpatialIndex.LargeItems.size();
+    for (uint32 cellZ = range.FirstZ; cellZ <= range.LastZ; ++cellZ)
+    {
+        const uint32 rowBase = cellZ * m_SpatialIndex.CellsX;
+        rawCandidateCount +=
+            m_SpatialIndex.CellOffsets[rowBase + range.LastX + 1] - m_SpatialIndex.CellOffsets[rowBase + range.FirstX];
+    }
+    if (rawCandidateCount == 0)
+        return {};
+
+    std::span<uint32> candidates = scratch.AllocateArrayForOverwrite<uint32>(rawCandidateCount);
+    size_t writeOffset = 0;
+    if (!m_SpatialIndex.LargeItems.empty())
+    {
+        std::copy(m_SpatialIndex.LargeItems.begin(), m_SpatialIndex.LargeItems.end(), candidates.data());
+        writeOffset += m_SpatialIndex.LargeItems.size();
+    }
+    for (uint32 cellZ = range.FirstZ; cellZ <= range.LastZ; ++cellZ)
+    {
+        const uint32 rowBase = cellZ * m_SpatialIndex.CellsX;
+        const uint32 runBegin = m_SpatialIndex.CellOffsets[rowBase + range.FirstX];
+        const uint32 runEnd = m_SpatialIndex.CellOffsets[rowBase + range.LastX + 1];
+        if (runEnd > runBegin)
+        {
+            std::copy(m_SpatialIndex.CellItems.begin() + static_cast<std::ptrdiff_t>(runBegin),
+                      m_SpatialIndex.CellItems.begin() + static_cast<std::ptrdiff_t>(runEnd),
+                      candidates.data() + writeOffset);
+            writeOffset += runEnd - runBegin;
+        }
+    }
+
+    if (candidates.size() > 1)
+    {
+        std::sort(candidates.begin(), candidates.end());
+        const auto uniqueEnd = std::unique(candidates.begin(), candidates.end());
+        candidates = candidates.first(static_cast<size_t>(uniqueEnd - candidates.begin()));
+    }
+
+    size_t matchCount = 0;
+    for (const uint32 itemIndex : candidates)
+    {
+        if (Items[itemIndex].OverlapsXZ(minX, minZ, maxX, maxZ))
+            candidates[matchCount++] = itemIndex;
+    }
+    if (s_BoundsTestCounter)
+        *s_BoundsTestCounter += candidates.size();
+    return candidates.first(matchCount);
+}
+
+void NavigationBounds::Include(const Mathematics::WorldPosition& point)
+{
+    if (Empty)
+        Box = {point, point};
+    else
+        Box.Expand(point);
+    Empty = false;
 }
 
 void NavigationTriangles::Clear()
@@ -531,43 +785,91 @@ void NavigationTriangles::Clear()
     Indices.clear();
 }
 
+bool NavigationStaticGeometry::Item::OverlapsXZ(float32 minX, float32 minZ, float32 maxX, float32 maxZ) const
+{
+    return BoxOverlapsXZ(Bounds, minX, minZ, maxX, maxZ);
+}
+
+bool NavigationStaticGeometry::Overlaps(const Item& item, const NavigationBounds& bounds) const
+{
+    const Mathematics::Vector3 low = bounds.Box.Min - Origin;
+    const Mathematics::Vector3 high = bounds.Box.Max - Origin;
+    return item.OverlapsXZ(low.x, low.z, high.x, high.z);
+}
+
+bool NavigationStaticGeometry::HasItemInside(const NavigationBounds& bounds) const
+{
+    return std::any_of(Items.begin(), Items.end(), [this, &bounds](const Item& item) { return Overlaps(item, bounds); });
+}
+
 void NavigationStaticGeometry::AppendOverlapping(float32 minX, float32 minZ, float32 maxX, float32 maxZ,
                                                  NavigationTriangles& out) const
 {
-    // Items index into the shared vertex array; their vertices are copied once each, renumbered.
-    std::unordered_map<uint32, uint32> remap;
-    for (const Item& item : Items)
+    Memory::ScratchScope scratch;
+    const std::span<uint32> overlapping = CollectOverlappingItems(minX, minZ, maxX, maxZ, scratch);
+    if (overlapping.empty())
+        return;
+
+    // An item reads only its own run of the shared vertex array, so each item is renumbered on its own:
+    // each vertex it reads is copied once, in the order its indices first read it.
+    size_t indexCount = 0;
+    size_t vertexBound = 0;
+    uint32 widestRun = 0;
+    for (const uint32 itemIndex : overlapping)
     {
-        if (!item.Bounds.OverlapsXZ(minX, minZ, maxX, maxZ))
+        const Item& item = Items[itemIndex];
+        if (item.IndexCount == 0)
             continue;
-        for (uint32 i = 0; i < item.IndexCount; ++i)
+        const VertexRun run = ReadVertexRun(ItemIndices(Triangles, item));
+        indexCount += item.IndexCount;
+        vertexBound += run.Count;
+        widestRun = std::max(widestRun, run.Count);
+    }
+    if (indexCount == 0)
+        return;
+    out.Indices.reserve(out.Indices.size() + indexCount);
+    out.Vertices.reserve(out.Vertices.size() + vertexBound * 3);
+
+    const std::span<uint32> remap = scratch.AllocateArrayForOverwrite<uint32>(widestRun);
+    for (const uint32 itemIndex : overlapping)
+    {
+        const Item& item = Items[itemIndex];
+        const std::span<const uint32> indices = ItemIndices(Triangles, item);
+        const VertexRun run = ReadVertexRun(indices);
+        std::fill_n(remap.begin(), run.Count, kUnmappedVertex);
+        for (const uint32 source : indices)
         {
-            const uint32 source = Triangles.Indices[item.FirstIndex + i];
-            auto [it, inserted] = remap.try_emplace(source, out.VertexCount());
-            if (inserted)
+            uint32& target = remap[source - run.First];
+            if (target == kUnmappedVertex)
             {
-                const float32* v = &Triangles.Vertices[static_cast<size_t>(source) * 3];
-                out.Vertices.insert(out.Vertices.end(), v, v + 3);
+                target = out.VertexCount();
+                const std::span<const float32> sourceVertex =
+                    std::span<const float32>(Triangles.Vertices).subspan(static_cast<size_t>(source) * 3, 3);
+                out.Vertices.insert(out.Vertices.end(), sourceVertex.begin(), sourceVertex.end());
             }
-            out.Indices.push_back(it->second);
+            out.Indices.push_back(target);
         }
     }
 }
 
 uint64 NavigationStaticGeometry::HashOverlapping(float32 minX, float32 minZ, float32 maxX, float32 maxZ) const
 {
-    std::vector<uint64> itemHashes;
-    for (const Item& item : Items)
+    Memory::ScratchScope scratch;
+    const std::span<uint32> overlapping = CollectOverlappingItems(minX, minZ, maxX, maxZ, scratch);
+    if (overlapping.empty())
+        return Hashing::kFnv1a64OffsetBasis;
+
+    const std::span<uint64> itemHashes = scratch.AllocateArrayForOverwrite<uint64>(overlapping.size());
+    for (size_t hashIndex = 0; hashIndex < overlapping.size(); ++hashIndex)
     {
-        if (!item.Bounds.OverlapsXZ(minX, minZ, maxX, maxZ))
-            continue;
+        const Item& item = Items[overlapping[hashIndex]];
         uint64 hash = Hashing::kFnv1a64OffsetBasis;
-        for (uint32 i = 0; i < item.IndexCount; ++i)
+        for (uint32 indexOffset = 0; indexOffset < item.IndexCount; ++indexOffset)
         {
-            const uint32 source = Triangles.Indices[item.FirstIndex + i];
+            const uint32 source = Triangles.Indices[item.FirstIndex + indexOffset];
             hash = Hashing::Fnv1a64(&Triangles.Vertices[static_cast<size_t>(source) * 3], 3 * sizeof(float32), hash);
         }
-        itemHashes.push_back(hash);
+        itemHashes[hashIndex] = hash;
     }
     std::sort(itemHashes.begin(), itemHashes.end());
     return Hashing::Fnv1a64(itemHashes.data(), itemHashes.size() * sizeof(uint64));
@@ -576,32 +878,44 @@ uint64 NavigationStaticGeometry::HashOverlapping(float32 minX, float32 minZ, flo
 NavigationGeometrySources SnapshotNavigationGeometrySources(ECS::World& world, const Rendering::MeshGPURegistry* meshes)
 {
     NavigationGeometrySources sources;
-    SnapshotColliders(world, sources.Shapes);
+    SnapshotColliders(world, sources);
     SnapshotMeshRenderers(world, meshes, sources);
     return sources;
 }
 
-NavigationStaticGeometry BuildNavigationStaticGeometry(NavigationGeometrySources sources,
+Mathematics::WorldPosition NavigationFittingOrigin(const NavigationGeometrySources& sources)
+{
+    if (sources.Instances.empty())
+        return {};
+    Mathematics::WorldPosition corner = sources.Instances.front().Pose.GetPosition();
+    for (const NavigationGeometrySources::Instance& instance : sources.Instances)
+        corner = Mathematics::WorldPosition::Min(corner, instance.Pose.GetPosition());
+    return corner;
+}
+
+NavigationStaticGeometry BuildNavigationStaticGeometry(const NavigationGeometrySources& sources,
+                                                       const Mathematics::WorldPosition& origin,
                                                        JobSystem::WorkStealingThreadPool* pool,
                                                        const std::atomic<bool>* cancelled)
 {
-    NavigationStaticGeometry geometry = std::move(sources.Shapes);
+    NavigationStaticGeometry geometry;
+    geometry.Origin = origin;
     const size_t instanceCount = sources.Instances.size();
     InstancePlacement placement{std::vector<size_t>(instanceCount), std::vector<size_t>(instanceCount)};
-    size_t vertexFloats = geometry.Triangles.Vertices.size(), indices = geometry.Triangles.Indices.size();
-    for (size_t i = 0; i < instanceCount; ++i)
+    size_t vertexFloats = 0, indices = 0;
+    for (size_t instanceIndex = 0; instanceIndex < instanceCount; ++instanceIndex)
     {
-        const NavigationTriangles& mesh = sources.Meshes[sources.Instances[i].Mesh];
-        placement.FirstVertex[i] = vertexFloats;
-        placement.FirstIndex[i] = indices;
-        vertexFloats += mesh.Vertices.size();
-        indices += mesh.Indices.size();
+        const NavigationGeometrySources::SourceMesh& mesh = sources.Meshes[sources.Instances[instanceIndex].Mesh];
+        placement.FirstVertex[instanceIndex] = vertexFloats;
+        placement.FirstIndex[instanceIndex] = indices;
+        vertexFloats += static_cast<size_t>(VertexCountOf(mesh)) * 3;
+        indices += IndicesOf(mesh).size();
     }
     geometry.Triangles.Vertices.resize(vertexFloats);
     geometry.Triangles.Indices.resize(indices);
 
-    std::vector<NavigationBounds> bounds(instanceCount);
-    JobSystem::ParallelFor(
+    std::vector<Mathematics::AABB> bounds(instanceCount, Mathematics::AABB::Empty());
+    const bool transformed = JobSystem::ParallelFor(
         pool, instanceCount,
         [&sources, &placement, &geometry, &bounds, cancelled](size_t begin, size_t end) {
             if (cancelled && cancelled->load(std::memory_order_relaxed))
@@ -610,23 +924,50 @@ NavigationStaticGeometry BuildNavigationStaticGeometry(NavigationGeometrySources
             return true;
         },
         kMinInstancesPerChunk);
-
-    for (size_t i = 0; i < instanceCount; ++i)
+    // A skipped chunk left its instances unwritten, and the caller drops the geometry: build no items over them.
+    if (!transformed)
     {
-        NavigationStaticGeometry::Item item;
-        item.FirstIndex = static_cast<uint32>(placement.FirstIndex[i]);
-        item.IndexCount = static_cast<uint32>(sources.Meshes[sources.Instances[i].Mesh].Indices.size());
-        item.Bounds = bounds[i];
-        item.Source = sources.Instances[i].Source;
-        geometry.Items.push_back(item);
-        geometry.Bounds.Include(bounds[i]);
+        geometry.Triangles = {};
+        return geometry;
     }
+
+    for (size_t instanceIndex = 0; instanceIndex < instanceCount; ++instanceIndex)
+    {
+        const NavigationGeometrySources::Instance& instance = sources.Instances[instanceIndex];
+        NavigationStaticGeometry::Item item;
+        item.FirstIndex = static_cast<uint32>(placement.FirstIndex[instanceIndex]);
+        item.IndexCount = static_cast<uint32>(IndicesOf(sources.Meshes[instance.Mesh]).size());
+        item.Bounds = bounds[instanceIndex];
+        item.Source = instance.Source;
+        geometry.Items.push_back(item);
+        geometry.Bounds.Expand(bounds[instanceIndex]);
+    }
+    geometry.BuildSpatialIndex();
     return geometry;
 }
 
-NavigationStaticGeometry GatherNavigationStaticGeometry(ECS::World& world, const Rendering::MeshGPURegistry* meshes)
+NavigationStaticGeometry GatherNavigationStaticGeometry(ECS::World& world, const Rendering::MeshGPURegistry* meshes,
+                                                        const Mathematics::WorldPosition& origin)
 {
-    return BuildNavigationStaticGeometry(SnapshotNavigationGeometrySources(world, meshes), nullptr, nullptr);
+    return BuildNavigationStaticGeometry(SnapshotNavigationGeometrySources(world, meshes), origin, nullptr, nullptr);
+}
+
+NavigationBounds FitNavigationBoundsToSources(const NavigationGeometrySources& sources,
+                                              JobSystem::WorkStealingThreadPool* pool,
+                                              const std::atomic<bool>* cancelled)
+{
+    return BoundsOfGeometry(BuildNavigationStaticGeometry(sources, NavigationFittingOrigin(sources), pool, cancelled));
+}
+
+void SetBakeGeometryHookForTests(void (*hook)())
+{
+    s_BakeGeometryHookForTests.store(hook, std::memory_order_relaxed);
+}
+
+void CallBakeGeometryHookForTests()
+{
+    if (void (*hook)() = s_BakeGeometryHookForTests.load(std::memory_order_relaxed))
+        hook();
 }
 
 const Rendering::MeshGPURegistry* FindEngineMeshRegistry()
@@ -655,14 +996,15 @@ std::vector<GUID> FindUnloadedNavigationModels(ECS::World& world)
     return models;
 }
 
-bool NavigationTerrainSource::OverlapsXZ(float32 minX, float32 minZ, float32 maxX, float32 maxZ) const
+bool NavigationTerrainSource::OverlapsXZ(const Mathematics::WorldPosition& min,
+                                         const Mathematics::WorldPosition& max) const
 {
     if (!Query.IsValid())
         return false;
-    const float32 originX = Query.FootprintOriginX();
-    const float32 originZ = Query.FootprintOriginZ();
-    return originX <= maxX && originX + Query.FootprintSizeX() >= minX && originZ <= maxZ &&
-           originZ + Query.FootprintSizeZ() >= minZ;
+    const float64 originX = Query.FootprintOriginX();
+    const float64 originZ = Query.FootprintOriginZ();
+    return originX <= max.X && originX + Query.FootprintSizeX() >= min.X && originZ <= max.Z &&
+           originZ + Query.FootprintSizeZ() >= min.Z;
 }
 
 bool NavigationTerrainSource::ReachesPlanetRelief(const NavigationBounds& bounds) const
@@ -671,17 +1013,13 @@ bool NavigationTerrainSource::ReachesPlanetRelief(const NavigationBounds& bounds
         return false;
     // The box holds a point of the relief when its nearest point to the center is inside the outer
     // radius and its farthest point is outside the inner radius.
+    const Mathematics::Vector3F64 low = bounds.Box.Min.ExactOffsetFrom(PlanetCenter);
+    const Mathematics::Vector3F64 high = bounds.Box.Max.ExactOffsetFrom(PlanetCenter);
     float64 nearestSquared = 0.0;
     float64 farthestSquared = 0.0;
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        const float64 low = bounds.Min[axis];
-        const float64 high = bounds.Max[axis];
-        const float64 nearest = std::clamp(0.0, low, high);
-        const float64 farthest = std::max(std::abs(low), std::abs(high));
-        nearestSquared += nearest * nearest;
-        farthestSquared += farthest * farthest;
-    }
+    AddAxisDistances(low.X, high.X, nearestSquared, farthestSquared);
+    AddAxisDistances(low.Y, high.Y, nearestSquared, farthestSquared);
+    AddAxisDistances(low.Z, high.Z, nearestSquared, farthestSquared);
     const float64 inner = PlanetRelief.Inner;
     const float64 outer = PlanetRelief.Outer;
     return nearestSquared <= outer * outer && farthestSquared >= inner * inner;
@@ -691,8 +1029,8 @@ NavigationTerrainSource ResolveNavigationTerrainSource(ECS::World& world,
                                                        const Components::WorldTransform* surfaceTransform)
 {
     NavigationTerrainSource source;
-    const Mathematics::Vector3 origin =
-        surfaceTransform ? surfaceTransform->GetPosition() - Mathematics::WorldPosition{} : Mathematics::Vector3{};
+    const Mathematics::WorldPosition origin =
+        surfaceTransform ? surfaceTransform->GetPosition() : Mathematics::WorldPosition{};
     source.Query = TerrainECS::ResolveSurfaceHeightQuery(world, origin);
     const TerrainECS::SurfaceHeightTerrain terrain = TerrainECS::FindSurfaceHeightTerrain(world, origin);
     source.Spherical = terrain.Terrain && terrain.Terrain->Domain == Components::TerrainDomain::Spherical;
@@ -700,6 +1038,7 @@ NavigationTerrainSource ResolveNavigationTerrainSource(ECS::World& world,
     {
         source.PlanetRelief = TerrainECS::PlanetReliefShellOf(
             terrain.Terrain->PlanetRadius, terrain.Relief ? *terrain.Relief : Components::TerrainPlanetRelief{});
+        source.PlanetCenter = terrain.Transform->GetPosition();
     }
     if (!source.Query.IsValid() && !source.Spherical)
     {
@@ -721,16 +1060,11 @@ NavigationBounds NavigationSurfaceBounds(const Components::NavigationSurface& su
     NavigationBounds bounds;
     if (!surface.FitBounds)
     {
-        const Mathematics::Vector3 origin =
-            transform ? transform->GetPosition() - Mathematics::WorldPosition{} : Mathematics::Vector3{};
-        const Mathematics::Vector3 center = origin + surface.Center;
+        const Mathematics::WorldPosition center =
+            (transform ? transform->GetPosition() : Mathematics::WorldPosition{}) + surface.Center;
         const Mathematics::Vector3 extent(std::abs(surface.Extent.x), std::abs(surface.Extent.y), std::abs(surface.Extent.z));
-        for (std::size_t axis = 0; axis < 3; ++axis)
-        {
-            bounds.Min[axis] = center[axis] - extent[axis];
-            bounds.Max[axis] = center[axis] + extent[axis];
-        }
-        bounds.Empty = !(extent[0] > 0.0f && extent[2] > 0.0f);
+        bounds.Box = {center + Mathematics::Vector3(-extent.x, -extent.y, -extent.z), center + extent};
+        bounds.Empty = !(extent.x > 0.0f && extent.z > 0.0f);
         return bounds;
     }
     if (terrain.Query.IsValid())
@@ -740,18 +1074,24 @@ NavigationBounds NavigationSurfaceBounds(const Components::NavigationSurface& su
         float32 lowY = 0.0f;
         float32 highY = 0.0f;
         query.HeightRange(lowY, highY);
-        const float32 low[3] = {query.FootprintOriginX(), lowY, query.FootprintOriginZ()};
-        const float32 high[3] = {low[0] + query.FootprintSizeX(), highY, low[2] + query.FootprintSizeZ()};
+        const Mathematics::WorldPosition low{query.FootprintOriginX(), lowY, query.FootprintOriginZ()};
         bounds.Include(low);
-        bounds.Include(high);
+        bounds.Include(Mathematics::WorldPosition{low.X + query.FootprintSizeX(), highY, low.Z + query.FootprintSizeZ()});
         return bounds;
     }
-    return geometry.Bounds;
+    return BoundsOfGeometry(geometry);
 }
 
 uint32 NavigationCellsAlong(float32 length, float32 cellSize)
 {
-    return std::max(1u, static_cast<uint32>(std::ceil(length / cellSize)));
+    const float32 cells = length / cellSize;
+    if (cells <= 0.0f)
+        return 1;
+    // A length that no count holds (NaN, an infinity) takes the largest count: the bake refuses it as too large.
+    uint32 count = 0;
+    if (!Math::TryCeilToInteger(cells, count))
+        return std::numeric_limits<uint32>::max();
+    return count;
 }
 
 NavigationBakeExtent NavigationBakeExtentOf(const Components::NavigationSurface& surface,
@@ -762,8 +1102,8 @@ NavigationBakeExtent NavigationBakeExtentOf(const Components::NavigationSurface&
     const float32 unit = surface.Mode == Components::NavigationSurfaceMode::Grid
                              ? surface.CellSize
                              : static_cast<float32>(Pathfinding::kNavMeshTileCells) * surface.CellSize;
-    return {NavigationCellsAlong(bounds.Max[0] - bounds.Min[0], unit),
-            NavigationCellsAlong(bounds.Max[2] - bounds.Min[2], unit)};
+    const Mathematics::Vector3 size = bounds.Box.Max - bounds.Box.Min;
+    return {NavigationCellsAlong(size.x, unit), NavigationCellsAlong(size.z, unit)};
 }
 
 uint32 TerrainLatticeStride(const NavigationTerrainSource& terrain, float32 cellSize)
@@ -771,26 +1111,40 @@ uint32 TerrainLatticeStride(const NavigationTerrainSource& terrain, float32 cell
     const float32 spacing = std::min(terrain.Query.LatticeSpacingX(), terrain.Query.LatticeSpacingZ());
     if (!(spacing > 0.0f) || !(cellSize > spacing))
         return 1;
-    return static_cast<uint32>(std::floor(cellSize / spacing));
+    // A cell that no stride count holds takes the largest stride: one sample per cell span.
+    uint32 stride = 0;
+    if (!Math::TryFloorToInteger(cellSize / spacing, stride))
+        return std::numeric_limits<uint32>::max();
+    return stride;
 }
 
-bool AppendTerrainLattice(const NavigationTerrainSource& terrain, float32 minX, float32 minZ, float32 maxX,
-                          float32 maxZ, uint32 stride, NavigationTriangles& out, Mathematics::Vector3& outWaitPoint)
+bool AppendTerrainLattice(const NavigationTerrainSource& terrain, const Mathematics::WorldPosition& origin,
+                          float32 minX, float32 minZ, float32 maxX, float32 maxZ, uint32 stride,
+                          NavigationTriangles& out, Mathematics::WorldPosition& outWaitPoint)
 {
     const auto& query = terrain.Query;
     const float32 spacingX = query.LatticeSpacingX() * static_cast<float32>(stride);
     const float32 spacingZ = query.LatticeSpacingZ() * static_cast<float32>(stride);
-    if (!terrain.OverlapsXZ(minX, minZ, maxX, maxZ) || !(spacingX > 0.0f) || !(spacingZ > 0.0f))
+    if (!terrain.OverlapsXZ(origin + Mathematics::Vector3(minX, 0.0f, minZ),
+                            origin + Mathematics::Vector3(maxX, 0.0f, maxZ)) ||
+        !(spacingX > 0.0f) || !(spacingZ > 0.0f))
         return true;
 
-    const float32 originX = query.FootprintOriginX();
-    const float32 originZ = query.FootprintOriginZ();
+    // The footprint's exact corner, and the corner as an offset from `origin`, in double.
+    const float64 originX = query.FootprintOriginX();
+    const float64 originZ = query.FootprintOriginZ();
+    const float64 cornerX = originX - origin.X;
+    const float64 cornerZ = originZ - origin.Z;
     const int32 lastX = static_cast<int32>(std::floor(query.FootprintSizeX() / spacingX + 1.0e-3f));
     const int32 lastZ = static_cast<int32>(std::floor(query.FootprintSizeZ() / spacingZ + 1.0e-3f));
-    const int32 x0 = std::clamp(static_cast<int32>(std::floor((minX - originX) / spacingX)), 0, lastX);
-    const int32 z0 = std::clamp(static_cast<int32>(std::floor((minZ - originZ) / spacingZ)), 0, lastZ);
-    const int32 x1 = std::clamp(static_cast<int32>(std::ceil((maxX - originX) / spacingX)), 0, lastX);
-    const int32 z1 = std::clamp(static_cast<int32>(std::ceil((maxZ - originZ) / spacingZ)), 0, lastZ);
+    // The sample range is clamped to the lattice before it becomes an index, so a rectangle past an end reads to
+    // that end. OverlapsXZ above refuses a NaN corner.
+    int32 x0 = 0, z0 = 0, x1 = 0, z1 = 0;
+    if (!Math::TryFloorToInteger(std::clamp((minX - cornerX) / spacingX, 0.0, static_cast<float64>(lastX)), x0) ||
+        !Math::TryFloorToInteger(std::clamp((minZ - cornerZ) / spacingZ, 0.0, static_cast<float64>(lastZ)), z0) ||
+        !Math::TryCeilToInteger(std::clamp((maxX - cornerX) / spacingX, 0.0, static_cast<float64>(lastX)), x1) ||
+        !Math::TryCeilToInteger(std::clamp((maxZ - cornerZ) / spacingZ, 0.0, static_cast<float64>(lastZ)), z1))
+        return true;
     const int32 width = x1 - x0 + 1;
     const int32 depth = z1 - z0 + 1;
     if (width < 2 || depth < 2)
@@ -803,17 +1157,18 @@ bool AppendTerrainLattice(const NavigationTerrainSource& terrain, float32 minX, 
     {
         for (int32 x = x0; x <= x1; ++x)
         {
-            const float32 worldX = originX + static_cast<float32>(x) * spacingX;
-            const float32 worldZ = originZ + static_cast<float32>(z) * spacingZ;
+            // The sample's exact position: the corner plus the lattice offset, in double.
+            const Mathematics::WorldPosition point{originX + static_cast<float64>(static_cast<float32>(x) * spacingX), 0.0,
+                                                   originZ + static_cast<float64>(static_cast<float32>(z) * spacingZ)};
             TerrainECS::SurfaceHeightSample sample;
-            if (!query.SampleHeight(Mathematics::Vector3(worldX, 0.0f, worldZ),
-                                    TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
+            if (!query.SampleHeight(point, TerrainECS::SurfaceHeightPolicy::RequireFinest, sample))
             {
                 out.Vertices.resize(firstVertex);
-                outWaitPoint = Mathematics::Vector3(worldX, 0.0f, worldZ);
+                outWaitPoint = point;
                 return false;
             }
-            out.Vertices.insert(out.Vertices.end(), {worldX, sample.Height, worldZ});
+            const Mathematics::Vector3 vertex = Mathematics::WorldPosition{point.X, sample.Height, point.Z} - origin;
+            out.Vertices.insert(out.Vertices.end(), {vertex.x, vertex.y, vertex.z});
         }
     }
     out.Indices.reserve(out.Indices.size() + static_cast<size_t>(width - 1) * (depth - 1) * 6);

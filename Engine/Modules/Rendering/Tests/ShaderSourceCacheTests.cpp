@@ -12,18 +12,23 @@
 // timestamp check cannot see and the ones that move where a directive resolves.
 #include <gtest/gtest.h>
 
+#include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/HotReloadIntegration.h"
 #include "Source/Materials/Shader/ShaderIncludeClosure.h"
 #include "Source/Materials/Shader/ShaderSourceCache.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <ranges>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace GameEngine::Rendering;
@@ -393,6 +398,24 @@ TEST_F(ShaderSourceCacheTest, ClosureContentIsIdenticalWarmAndCold)
     ASSERT_EQ(cold.hashes, warm.hashes);
 }
 
+// The first visit wins: a file that two directives reach is folded once, and a cycle of includes ends.
+TEST_F(ShaderSourceCacheTest, AFileReachedTwiceIsFoldedOnce)
+{
+    WriteFile(m_Root / "leaf.glsl", "// leaf\n");
+    WriteFile(m_Root / "left.glsl", "#include \"leaf.glsl\"\n");
+    WriteFile(m_Root / "right.glsl", "#include \"leaf.glsl\"\n");
+    const IncludeClosure diamond = CollectFor("#include \"left.glsl\"\n#include \"right.glsl\"\n", m_Root / "a.glsl");
+    ASSERT_EQ(diamond.paths.size(), 3u) << "a file that two directives reach was folded twice";
+    EXPECT_EQ(fs::path(diamond.paths[1]).filename().string(), "leaf.glsl");
+    EXPECT_EQ(fs::path(diamond.paths[2]).filename().string(), "right.glsl");
+
+    WriteFile(m_Root / "ping.glsl", "#include \"pong.glsl\"\n");
+    WriteFile(m_Root / "pong.glsl", "#include \"ping.glsl\"\n");
+    const IncludeClosure cycle = CollectFor("#include \"ping.glsl\"\n", m_Root / "a.glsl");
+    EXPECT_EQ(cycle.paths.size(), 2u);
+    EXPECT_EQ(cycle.hashes.size(), 2u);
+}
+
 TEST_F(ShaderSourceCacheTest, ConcurrentWalksAndAnnouncementsStayConsistent)
 {
     // The prewarm walks closures on every job worker while the watcher thread
@@ -511,5 +534,71 @@ TEST_F(ShaderSourceCacheTest, AFailedResolutionInFlightAcrossACreateIsNotHeld)
     const ShaderSourceCache::ResolutionPtr resolved = ShaderSourceCache::Get().Resolve({}, roots, signature, operand);
     ASSERT_NE(resolved, nullptr) << "a failed resolution that started before the announcement was stored after it";
     EXPECT_EQ(resolved->Key, ShaderSourceCache::NormalizedKey(appearing / operand));
+}
+
+// Eight roots as long as the shader folders of a project's packages: the signature is far
+// longer than the small-string capacity.
+std::vector<fs::path> MakePackageShaderRoots()
+{
+    constexpr int kPackageCount = 8;
+    std::vector<fs::path> roots;
+    for (int package = 0; package < kPackageCount; ++package)
+        roots.push_back(fs::path("/Users/someone/Documents/Projects/AGameWithALongName/Packages") /
+                        ("package_number_" + std::to_string(package)) / "Assets" / "Shaders");
+    return roots;
+}
+
+TEST(ShaderRootsSignature, ASignatureIsEachRootsTextJoinedByNewlines)
+{
+    const std::vector<std::vector<fs::path>> lists{{}, {"Shaders"}, {"", "a/b", ""}, MakePackageShaderRoots()};
+    for (const std::vector<fs::path>& roots : lists)
+    {
+        const std::string expected =
+            GameEngine::Join(roots | std::views::transform([](const fs::path& root) { return root.string(); }), "\n");
+        EXPECT_EQ(ShaderSourceCache::MakeRootsSignature(roots), expected);
+    }
+}
+
+TEST(ShaderRootsSignature, BuildingASignatureReservesItsTextOnce)
+{
+    const std::vector<fs::path> roots = MakePackageShaderRoots();
+    // A native path that is not narrow text (Windows) converts each root through the code page: one block each.
+    constexpr std::uint64_t kConversionsPerRoot = std::is_same_v<fs::path::value_type, char> ? 0 : 1;
+    const std::uint64_t bound = 1 + kConversionsPerRoot * roots.size();
+    std::uint64_t requests = 0;
+    {
+        const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
+        const std::string signature = ShaderSourceCache::MakeRootsSignature(roots);
+        requests = count.Count();
+        EXPECT_FALSE(signature.empty());
+    }
+    EXPECT_LE(requests, bound) << requests << " requests to build the signature of " << roots.size() << " roots";
+}
+
+// Cached program keys and cache folder names are made of these values, so each one is pinned.
+// The values are FNV-1a 64 from the shortened start value, computed apart from the engine.
+TEST(ShaderContentHash, BytesFromTheShortenedStartValue)
+{
+    const std::string ascii = "shader";
+    const std::string high = "\x80\xFF\xC3\xA9";
+    const std::string zeroInside("a\0b", 3);
+    EXPECT_EQ(kShaderHashOffsetBasis, 1469598103934665603ull);
+    EXPECT_EQ(HashShaderBytes(nullptr, 0), kShaderHashOffsetBasis);
+    EXPECT_EQ(HashShaderBytes(ascii.data(), ascii.size()), 0x1ff091245d128baeull);
+    EXPECT_EQ(HashShaderBytes(high.data(), high.size()), 0x21254279575c91beull);
+    EXPECT_EQ(HashShaderBytes(zeroInside.data(), zeroInside.size()), 0xe02908510caa06f0ull);
+    EXPECT_EQ(HashShaderBytes(ascii.data(), ascii.size(), 42), 0x761240c926ab7fc3ull);
+    EXPECT_EQ(HashShaderBytes(ascii.data() + 3, 3, HashShaderBytes(ascii.data(), 3)), 0x1ff091245d128baeull);
+}
+
+TEST(ShaderContentHash, TextEndsWithOneDelimiterByte)
+{
+    EXPECT_EQ(HashShaderString(kShaderHashOffsetBasis, ""), 0x44bd24d473ccebb4ull);
+    EXPECT_EQ(HashShaderString(kShaderHashOffsetBasis, "shader"), 0x5851f1ca2682baa3ull);
+    EXPECT_EQ(HashShaderString(42, "shader"), 0x4c8351ccb56932f4ull);
+    EXPECT_EQ(HashShaderString(kShaderHashOffsetBasis, "caf\xC3\xA9"), 0xd013c04a5583fa98ull);
+    EXPECT_EQ(HashShaderString(kShaderHashOffsetBasis, std::string("a\0b", 3)), 0x8fbf30b884e84b7dull);
+    EXPECT_EQ(HashShaderString(HashShaderString(kShaderHashOffsetBasis, "ab"), "c"), 0x8f445394c4cd6293ull);
+    EXPECT_EQ(HashShaderString(HashShaderString(kShaderHashOffsetBasis, "a"), "bc"), 0x33b43574e9506a95ull);
 }
 } // namespace

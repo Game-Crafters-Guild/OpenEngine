@@ -124,14 +124,15 @@ void main()
     }
 
     // Reconstruct this pixel's world-space ray and reproject the march's mean
-    // cloud point through the previous frame's view-proj.
+    // cloud point through the previous frame's view-proj. The point is relative
+    // to the render origin, so the reprojection is precise at any distance.
     vec2 ndc = ViewportUvToNdc(vUV);
     vec4 pV = ViewParams.ge_invProj * vec4(ndc, 0.5, 1.0);
     pV.xyz /= max(pV.w, 1e-6);
-    vec3 rayDir = normalize(mat3(ViewParams.ge_invView) * normalize(pV.xyz));
-    vec3 repPoint = ViewParams.ge_cameraPosWS.xyz + rayDir * max(current.b, 1.0);
+    vec3 rayDir = normalize(mat3(ViewParams.ge_invViewRel) * normalize(pV.xyz));
+    vec3 repPoint = ViewParams.ge_cameraPosRel.xyz + rayDir * max(current.b, 1.0);
 
-    vec4 prevClip = ViewParams.ge_prevViewProj * vec4(repPoint, 1.0);
+    vec4 prevClip = ViewParams.ge_prevViewProjRel * vec4(repPoint, 1.0);
     if (prevClip.w <= 1e-4)
     {
         oResolved = current;

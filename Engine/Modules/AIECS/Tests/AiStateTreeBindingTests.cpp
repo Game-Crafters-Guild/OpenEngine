@@ -1,5 +1,5 @@
 // A state-tree program on agents in a world: AiDecideSystem steps each agent's tree with the registered
-// tasks and conditions, AiApplySystem carries out the orders, and AiPathTrace records each path.
+// tasks and conditions, AiApplySystem carries out the orders, and AiPathTrace records each path and its move.
 #include "AIECS/AiCommand.h"
 #include "AIECS/AiProgram.h"
 #include "AIECS/AiRegistry.h"
@@ -87,8 +87,8 @@ struct TestAlarm
     bool Raised = false;
 };
 
-// The entity ids that the Report command saw, in the order AiApplySystem ran it.
-std::vector<uint32> g_Reports;
+// The entities that the Report command saw, in the order AiApplySystem ran it.
+std::vector<ECS::EntityHandle> g_Reports;
 // The exit reasons of the Hold tasks, in call order. One thread runs the programs that use Hold.
 std::vector<AIECS::AiTaskExitReason> g_HoldExits;
 // The exit reasons of the Guard tasks, in call order. One agent runs the programs that use Guard.
@@ -140,10 +140,11 @@ AIECS::AiTaskStatus TickReport(AIECS::AiTaskContext& context)
 
 void ApplyReport(ECS::World&, ECS::EntityHandle agent, const AIECS::AiCommand&)
 {
-    g_Reports.push_back(agent.id);
+    g_Reports.push_back(agent);
 }
 
-void ReadAlarm(const ECS::World& world, std::span<const ECS::EntityHandle> agents, std::span<uint8> out)
+void ReadAlarm(const ECS::World& world, const AIECS::AiArguments&, std::span<const ECS::EntityHandle> agents,
+               std::span<uint8> out)
 {
     for (size_t index = 0; index < agents.size(); ++index)
         out[index] = world.GetComponent<TestAlarm>(agents[index])->Raised ? 1 : 0;
@@ -152,7 +153,7 @@ void ReadAlarm(const ECS::World& world, std::span<const ECS::EntityHandle> agent
 // A registry with the CountTwo, Report, Hold and Measure tasks, the Report command (id 0) and the Alarm condition.
 void RegisterTestEntries(AIECS::AiRegistry& registry)
 {
-    ASSERT_EQ(registry.RegisterCommand(&ApplyReport), 0);
+    ASSERT_EQ(registry.RegisterCommand(&ApplyReport, {}), 0);
     registry.RegisterTask({&EnterCountTwo, &TickCountTwo, nullptr, "CountTwo"});
     registry.RegisterTask({nullptr, &TickReport, nullptr, "Report"});
     registry.RegisterTask({nullptr, &TickHold, &ExitHold, "Hold"});
@@ -186,7 +187,6 @@ ECS::EntityHandle AddAgent(ECS::World& world, uint16 program)
     Components::AiAgent agent;
     agent.Program = program;
     world.AddComponentImmediate(entity, agent);
-    world.AddComponentImmediate(entity, Components::AiStateTree{});
     world.AddComponentImmediate(entity, Components::AiCellsSmall{});
     world.AddComponentImmediate(entity, Components::AiPathTrace{});
     world.AddComponentImmediate(entity, TestAlarm{});
@@ -310,6 +310,51 @@ TEST(AiStateTreeBinding, ASwitchToAUtilityProgramExitsTheTreePath)
     EXPECT_EQ(world.GetComponent<Components::AiAgent>(agent)->PathProgram, utility);
 }
 
+// A cleared program exits the tree's tasks at the next AI tick, and the AI tick after that removes AiStateTree.
+TEST(AiStateTreeBinding, AClearedProgramExitsTheTreePathAndDropsTheRunState)
+{
+    AIECS::AiRegistry registry;
+    RegisterTestEntries(registry);
+    const uint16 patrol = Compile(registry, kPatrol);
+    AIECS::AiTestWorld test(registry, 7);
+    ECS::World& world = test.GetWorld();
+    const ECS::EntityHandle agent = AddAgent(world, patrol);
+    test.Step(3);
+    ASSERT_EQ(PathOf(world, agent), (std::vector<uint16>{kRoot, kSecondChild}));
+    g_HoldExits.clear();
+
+    world.GetComponentForWrite<Components::AiAgent>(agent)->Program = Components::AiAgent::kNoProgram;
+    test.Step();
+    EXPECT_EQ(g_HoldExits, (std::vector<AIECS::AiTaskExitReason>{AIECS::AiTaskExitReason::Preempted}));
+    EXPECT_TRUE(PathOf(world, agent).empty());
+    EXPECT_EQ(world.GetComponent<Components::AiAgent>(agent)->PathProgram, Components::AiAgent::kNoProgram);
+
+    test.Step();
+    EXPECT_EQ(world.GetComponent<Components::AiStateTree>(agent), nullptr);
+    EXPECT_EQ(g_HoldExits.size(), 1u);
+}
+
+// A cleared utility program exits the active option's task at the next AI tick.
+TEST(AiStateTreeBinding, AClearedUtilityProgramExitsTheActiveOption)
+{
+    AIECS::AiRegistry registry;
+    RegisterTestEntries(registry);
+    const uint16 utility = AddUtility(registry, {registry.RegisterTask({nullptr, &TickHold, &ExitGuard})});
+    AIECS::AiTestWorld test(registry, 7);
+    ECS::World& world = test.GetWorld();
+    const ECS::EntityHandle agent = AddAgent(world, utility);
+    test.Step();
+    ASSERT_EQ(PathOf(world, agent), (std::vector<uint16>{0}));
+    g_GuardExits.clear();
+
+    world.GetComponentForWrite<Components::AiAgent>(agent)->Program = Components::AiAgent::kNoProgram;
+    test.Step();
+
+    EXPECT_EQ(g_GuardExits, (std::vector<AIECS::AiTaskExitReason>{AIECS::AiTaskExitReason::Preempted}));
+    EXPECT_TRUE(PathOf(world, agent).empty());
+    EXPECT_EQ(world.GetComponent<Components::AiAgent>(agent)->PathProgram, Components::AiAgent::kNoProgram);
+}
+
 // A switch from a utility program to a state tree exits the active option, and the tree starts at its
 // root: the path from before the utility program does not continue.
 TEST(AiStateTreeBinding, ASwitchBackToATreeExitsTheOptionAndStartsAtTheRoot)
@@ -403,8 +448,8 @@ TEST(AiStateTreeBinding, APathOutOfRangeForItsProgramExitsNothing)
     EXPECT_EQ(world.GetComponent<Components::AiAgent>(agent)->PathProgram, patrol);
 }
 
-// An agent with no AiStateTree, with no cell for its program's cooldown, or on a program whose condition
-// its module removed does not decide; one error for each cause names the fix.
+// An agent with no cell for its program's cooldown, or on a program whose condition its module removed, does
+// not decide; one error for each cause names the fix.
 TEST(AiStateTreeBinding, AnAgentThatCannotRunItsTreeDoesNotDecide)
 {
     constexpr const char* kModule = "FakeConditionModule";
@@ -418,10 +463,8 @@ TEST(AiStateTreeBinding, AnAgentThatCannotRunItsTreeDoesNotDecide)
     AIECS::AiTestWorld test(registry, 7);
     ECS::World& world = test.GetWorld();
     Components::AiAgent agent;
-    agent.Program = Compile(registry, kWatch);
-    const ECS::EntityHandle noTree = world.Create(agent).GetHandle();
     agent.Program = Compile(registry, kNap);
-    const ECS::EntityHandle noCells = world.Create(agent, Components::AiStateTree{}).GetHandle();
+    const ECS::EntityHandle noCells = world.Create(agent).GetHandle();
     const ECS::EntityHandle removed = AddAgent(world, lookout);
 
     std::vector<std::string> lines;
@@ -431,11 +474,10 @@ TEST(AiStateTreeBinding, AnAgentThatCannotRunItsTreeDoesNotDecide)
         Logger::Log::Flush();
     }
 
-    EXPECT_EQ(TestLog::CountLinesContaining(lines, "Add AiStateTree to each agent"), 1u);
     EXPECT_EQ(TestLog::CountLinesContaining(lines, "Give them a larger cell class"), 1u);
     EXPECT_EQ(TestLog::CountLinesContaining(lines, "Load the module that registers it"), 1u);
-    for (const ECS::EntityHandle entity : {noTree, noCells, removed})
-        EXPECT_TRUE(PathOf(world, entity).empty()) << "entity " << entity.id;
+    for (const ECS::EntityHandle entity : {noCells, removed})
+        EXPECT_TRUE(PathOf(world, entity).empty()) << "entity " << entity.ToString();
 }
 
 // Equal agents and seeds give the same paths on one thread and on a pool of workers.
@@ -480,9 +522,9 @@ TEST(AiStateTreeBinding, TaskOrdersRunInEntityOrderAcrossPrograms)
     const uint16 watch = Compile(registry, kWatch);
     const uint16 copy = Compile(registry, kWatch);
     AIECS::AiTestWorld test(registry, 7);
-    std::vector<uint32> created;
+    std::vector<ECS::EntityHandle> created;
     for (uint32 index = 0; index < 6; ++index)
-        created.push_back(AddAgent(test.GetWorld(), index % 2 == 0 ? copy : watch).id);
+        created.push_back(AddAgent(test.GetWorld(), index % 2 == 0 ? copy : watch));
     g_Reports.clear();
 
     test.Step();
@@ -510,4 +552,30 @@ TEST(AiStateTreeBinding, ThePathTraceRecordsEachDecision)
     EXPECT_EQ(second.States[0], kRoot);
     EXPECT_EQ(second.States[1], kSecondChild);
     EXPECT_EQ(second.States[2], AIECS::AiPathTraceRecord::kNoState);
+}
+
+// The record of the decision in which a condition moves the agent names that transition; the next record, in which
+// nothing moves, names no cause.
+TEST(AiStateTreeBinding, ThePathTraceNamesTheTransitionThatMovedTheAgent)
+{
+    AIECS::AiRegistry registry;
+    RegisterTestEntries(registry);
+    const uint16 program = Compile(registry, kWatch);
+    AIECS::AiTestWorld test(registry, 7);
+    ECS::World& world = test.GetWorld();
+    const ECS::EntityHandle agent = AddAgent(world, program);
+    test.Step(2);
+    world.GetComponentForWrite<TestAlarm>(agent)->Raised = true;
+    test.Step(2);
+
+    const Components::AiPathTrace& trace = *world.GetComponent<Components::AiPathTrace>(agent);
+    ASSERT_EQ(trace.Count, 4u);
+    EXPECT_EQ(trace.Records[0].Move.Cause, AI::StateTreeMoveCause::Start);
+    EXPECT_EQ(trace.Records[1].Move.Cause, AI::StateTreeMoveCause::None);
+    const AI::StateTreeMove& moved = trace.Records[2].Move;
+    EXPECT_EQ(moved.Cause, AI::StateTreeMoveCause::Transition);
+    EXPECT_EQ(moved.Source, kFirstChild);
+    EXPECT_EQ(moved.Target, kSecondChild);
+    EXPECT_EQ(moved.Transition, registry.FindStateTree(program)->Program.GetStates()[kFirstChild].FirstTransition);
+    EXPECT_EQ(trace.Records[3].Move.Cause, AI::StateTreeMoveCause::None);
 }

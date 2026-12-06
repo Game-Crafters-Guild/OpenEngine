@@ -4,10 +4,11 @@
  */
 
 #include "VulkanDevice.h"
-#include "Rendering/Core/TextureFormatSupportGate.h"
+#include "Core/TextureCreateGates.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/RendererProfile.h"
 #include "Rendering/Core/BufferManager.h"
+#include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/Pipeline/PipelineManager.h"
 #include "Rendering/Core/SamplerManager.h"
 #include "Rendering/Core/SpecializationConstants.h"
@@ -36,15 +37,29 @@
 
 #include "Core/EngineVersion.h"
 #include "Logger/Logger.h"
+#include "Memory/ScratchScope.h"
+#include "Platform/Environment.h"
+#include "Types/FlatSet.h"
+#include "Types/Fnv1a.h"
+#include "Types/FormatNumber.h"
+#include "Types/InlineVector.h"
+#include "Types/StringUtils.h"
+#include "Types/Types.h"
 #include "../VulkanPipelineCache/VulkanPipelineCacheAdapter.h"
+#include "../../Materials/Shader/SpirvInstructions.h"
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <format>
 #include <iterator>
+#include <optional>
+#include <string_view>
+#include <utility>
 
 // macOS bundle helpers (MoltenVK ICD discovery)
 #if defined(PLATFORM_MACOS)
+#include "VulkanDeviceMoltenVkIcd.h"
 #include <mach-o/dyld.h>
 #include <filesystem>
 #include <cstdlib>
@@ -68,7 +83,7 @@
 #include <algorithm>
 #include <csignal>
 #include <initializer_list>
-#include <set>
+#include <span>
 #include <vector>
 #define GLFW_INCLUDE_VULKAN
 #include "VulkanHandleHelpers.h"
@@ -118,15 +133,6 @@ static inline VmaAllocator AsVmaAllocator(void* ptr)
 
 namespace
 {
-inline bool IsEnvEnabled(const char* name)
-{
-    const char* v = std::getenv(name);
-    if (!v)
-        return false;
-    // Treat unset/empty/"0" as false; anything else as true
-    return v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
-}
-
 /// GE_VK_CAPTURE_COMPAT: drop the descriptor-buffer and acceleration-structure
 /// device features for this session (see the device-creation site for why).
 /// Instance creation reads it too — it is the one thing knowable that early which
@@ -136,6 +142,13 @@ inline bool IsCaptureCompatRequested()
 {
     const char* env = std::getenv("GE_VK_CAPTURE_COMPAT");
     return env && env[0] != '\0' && env[0] != '0' && env[0] != 'f' && env[0] != 'F';
+}
+
+/// GE_VK_NO_SYNCHRONIZATION2: record barriers and submits without synchronization2, also on a device that supports it.
+/// Read at each device creation, so one process can create devices on both paths.
+inline bool IsSynchronization2Disabled()
+{
+    return GameEngine::Platform::EnvironmentSwitchEnabled("GE_VK_NO_SYNCHRONIZATION2", false);
 }
 
 /// GE_VK_NO_DEBUG_UTILS: drop VK_EXT_debug_utils for this process.
@@ -156,7 +169,9 @@ inline bool IsResourcePoolDiagnosticsEnabled()
 #if defined(DEBUG) || defined(_DEBUG)
     return true;
 #else
-    static const bool s_Enabled = IsEnvEnabled("GE_VK_LOG_POOL_HIGH_WATER") || IsEnvEnabled("GE_VK_LOG_RESOURCE_POOL_HIGH_WATER");
+    static const bool s_Enabled =
+        GameEngine::Platform::EnvironmentSwitchEnabled("GE_VK_LOG_POOL_HIGH_WATER", false) ||
+        GameEngine::Platform::EnvironmentSwitchEnabled("GE_VK_LOG_RESOURCE_POOL_HIGH_WATER", false);
     return s_Enabled;
 #endif
 }
@@ -166,7 +181,8 @@ inline bool ShouldSuppressUnusedVertexInputPerformanceWarning(const char* messag
     // Keep validation logs actionable by default: this specific performance warning
     // is expected when a mesh provides optional vertex streams (e.g. tangent) that
     // a given shader variant does not consume.
-    static const bool s_LogAllPerformanceWarnings = IsEnvEnabled("GE_VK_LOG_ALL_PERF_WARNINGS");
+    static const bool s_LogAllPerformanceWarnings =
+        GameEngine::Platform::EnvironmentSwitchEnabled("GE_VK_LOG_ALL_PERF_WARNINGS", false);
     if (s_LogAllPerformanceWarnings)
         return false;
     if (!messageId || !message)
@@ -269,36 +285,6 @@ VkFormat GetVulkanFormat(TextureFormat format);
 const std::vector<const char*> g_validationLayers = {
     "VK_LAYER_KHRONOS_validation"};
 
-// Required device extensions
-#if RENDERING_ENABLE_SPIRV_REFLECTION
-struct ShaderKey
-{
-    uint64_t vsHash = 0, fsHash = 0, csHash = 0, msHash = 0, gsHash = 0;
-    uint64_t specHash = 0; // specialization constants variant hash
-    bool operator==(const ShaderKey& o) const noexcept
-    {
-        return vsHash == o.vsHash && fsHash == o.fsHash && csHash == o.csHash && msHash == o.msHash && gsHash == o.gsHash && specHash == o.specHash;
-    }
-};
-struct ShaderKeyHasher
-{
-    size_t operator()(const ShaderKey& k) const noexcept
-    {
-        uint64_t h = 1469598103934665603ull;
-        auto mix = [&](uint64_t x)
-        { h ^= x; h *= 1099511628211ull; };
-        mix(k.vsHash);
-        mix(k.fsHash);
-        mix(k.csHash);
-        mix(k.msHash);
-        mix(k.gsHash);
-        mix(k.specHash);
-        return static_cast<size_t>(h);
-    }
-};
-static std::unordered_map<ShaderKey, ShaderMeta, ShaderKeyHasher> g_shaderMetaCache;
-#endif
-
 // Build device extension list dynamically based on actual support
 // Swapchain and maintenance1 are widely supported but still guard them; dynamic rendering KHR is only enabled on < 1.3 when available
 // Note: See CreateLogicalDevice() for the actual assembly of the list.
@@ -306,7 +292,7 @@ static std::unordered_map<ShaderKey, ShaderMeta, ShaderKeyHasher> g_shaderMetaCa
 // Track sampler ownership across devices. Sampler handles are stored in a global manager,
 // but VkSampler objects are device-bound. Guard against cross-device bind/destroy.
 static std::mutex g_samplerOwnerMutex;
-static std::unordered_map<uint64_t, VkDevice> g_samplerOwnerByHandleId;
+static FastHashMap<uint64_t, VkDevice> g_samplerOwnerByHandleId;
 static void RegisterSamplerOwner(SamplerHandle handle, VkDevice owner);
 static void UnregisterSamplerOwner(SamplerHandle handle);
 static void UnregisterSamplerOwnersForDevice(VkDevice owner);
@@ -314,7 +300,7 @@ static VkSampler GetVkSampler(SamplerHandle handle, VkDevice expectedOwner);
 // Track descriptor-set ownership across devices. Descriptor sets are device-bound,
 // but DescriptorSetHandle is opaque and can be accidentally reused cross-device.
 static std::mutex g_descriptorSetOwnerMutex;
-static std::unordered_map<uint64_t, VkDevice> g_descriptorSetOwnerByHandleId;
+static FastHashMap<uint64_t, VkDevice> g_descriptorSetOwnerByHandleId;
 static void RegisterDescriptorSetOwner(DescriptorSetHandle handle, VkDevice owner);
 static void UnregisterDescriptorSetOwner(DescriptorSetHandle handle);
 static void UnregisterDescriptorSetOwnersForDevice(VkDevice owner);
@@ -333,7 +319,7 @@ static const char* WatchedImageDebugName()
 }
 static std::mutex g_watchedImageMutex;
 static VkImage g_watchedImage = VK_NULL_HANDLE;
-static std::unordered_set<VkImageView> g_watchedImageViews;
+static FlatSet<VkImageView> g_watchedImageViews;
 
 static void WatchImageIfNamed(const char* debugName, VkImage image)
 {
@@ -353,7 +339,7 @@ static void WatchViewIfOnWatchedImage(VkImage image, VkImageView view,
     std::scoped_lock lk(g_watchedImageMutex);
     if (g_watchedImage == VK_NULL_HANDLE || image != g_watchedImage)
         return;
-    g_watchedImageViews.insert(view);
+    g_watchedImageViews.Insert(view);
     Logger::Log::Warning("[WatchImage] view={} mips[{}+{}] layers[{}+{}]", (void*)view,
                          range.baseMipLevel, range.levelCount, range.baseArrayLayer,
                          range.layerCount);
@@ -364,7 +350,7 @@ static void WatchCheckDescriptorWrites(const VkWriteDescriptorSet* writes, uint3
     if (!WatchedImageDebugName())
         return;
     std::scoped_lock lk(g_watchedImageMutex);
-    if (g_watchedImageViews.empty())
+    if (g_watchedImageViews.Empty())
         return;
     for (uint32_t w = 0; w < count; ++w)
     {
@@ -372,14 +358,14 @@ static void WatchCheckDescriptorWrites(const VkWriteDescriptorSet* writes, uint3
             continue;
         for (uint32_t i = 0; i < writes[w].descriptorCount; ++i)
         {
-            const VkImageView v = writes[w].pImageInfo[i].imageView;
-            if (v != VK_NULL_HANDLE && g_watchedImageViews.count(v))
+            const VkImageView view = writes[w].pImageInfo[i].imageView;
+            if (view != VK_NULL_HANDLE && g_watchedImageViews.Contains(view))
                 Logger::Log::Error(
                     "[WatchImage] descriptor write: set={} binding={} elem={} type={} "
                     "layout={} view={}",
                     (void*)writes[w].dstSet, writes[w].dstBinding,
                     writes[w].dstArrayElement + i, (int)writes[w].descriptorType,
-                    (int)writes[w].pImageInfo[i].imageLayout, (void*)v);
+                    (int)writes[w].pImageInfo[i].imageLayout, (void*)view);
         }
     }
 }
@@ -416,7 +402,7 @@ static void WatchCheckDescriptorGetInfo(const VkDescriptorGetInfoEXT& getInfo, u
     if (!info || info->imageView == VK_NULL_HANDLE)
         return;
     std::scoped_lock lk(g_watchedImageMutex);
-    if (g_watchedImageViews.count(info->imageView))
+    if (g_watchedImageViews.Contains(info->imageView))
         Logger::Log::Error(
             "[WatchImage] descriptor-buffer write ({}): binding={} elem={} type={} layout={} view={}",
             site, binding, element, (int)getInfo.type, (int)info->imageLayout,
@@ -553,10 +539,13 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL DebugCallback(
         record.Objects = objects;
         record.Labels = labels;
         record.Suppressed = FindVuidSuppression(messageId) != nullptr;
-        const ValidationRecordOutcome outcome = ValidationStatsStore::Get().Record(record);
+        // The user data is the store of this messenger's instance; it lives until the messenger is destroyed.
+        // The engine's only messenger is made in CreateInstance with a store: none is chained into
+        // vkCreateInstance, so the user data is never null here.
+        const ValidationRecordOutcome outcome = static_cast<ValidationStatsStore*>(pUserData)->Record(record);
 
         // 2. Log, deduped per ShouldLogValidationOccurrence: full text on first
-        // occurrence per VUID, then a one-liner every kValidationLogRepeatStride
+        // occurrence per VUID, then a one-liner at each power of kValidationLogRepeatBase
         // repeats. This messenger is the process's only validation log sink, so
         // that policy alone bounds the log for a VUID that fires per-draw.
         const bool hasId = messageId[0] != '\0';
@@ -641,21 +630,48 @@ static bool DeviceRecoveryEnabledFromEnv()
     return kEnabled;
 }
 
+namespace
+{
+// The first device of a process states the start-up report at Info and every later device
+// states it at Debug, so a process that makes a device per test logs the report once.
+std::atomic<bool> g_StartupReportUnstated{true};
+
+// True for the one device that states the start-up report at Info. A logger below Info drops
+// the record, so a device whose logger cannot carry the report leaves it to a later device.
+bool ClaimStartupReportAtInfo()
+{
+    return Logger::Log::ShouldLog(Logger::LogLevel::Info) &&
+           g_StartupReportUnstated.exchange(false, std::memory_order_relaxed);
+}
+
+// Logs one line of the device's start-up report at Info or at Debug.
+template <typename... Args>
+void LogStartupReportLine(bool atInfo, std::format_string<Args...> format, Args&&... args)
+{
+    if (atInfo)
+        Logger::Log::Info(format, std::forward<Args>(args)...);
+    else
+        Logger::Log::Debug(format, std::forward<Args>(args)...);
+}
+} // namespace
+
 bool VulkanDevice::Initialize(const DeviceDesc& desc)
 {
 
     m_Health.Reset();
     m_RecoveryEnabled = DeviceRecoveryEnabledFromEnv();
-    m_FaultInjection = FaultInjectionFromEnv();
+    m_FaultInjection = FaultInjectionFromEnv(desc);
     m_FaultFrameCounter = 0;
     m_FaultSubmitCounter = 0;
     m_FaultAcquireCounter = 0;
+    m_FaultAcquireCallCounter = 0;
     m_FaultAcquireForcedSuboptimal = false;
     m_InitDesc = desc; // stashed for RebuildDevice (Q6 slice 2)
     if (m_FaultInjection.Active())
     {
         Logger::Log::Warning("VulkanDevice: [fault-injection] active — GE_VK_FORCE_DEVICE_LOST / GE_VK_FORCE_BEGINFRAME_TIMEOUT / "
-                             "GE_VK_FORCE_GPU_HANG / GE_VK_FORCE_ACQUIRE_SUBOPTIMAL set");
+                             "GE_VK_FORCE_GPU_HANG / GE_VK_FORCE_ACQUIRE_SUBOPTIMAL / GE_VK_FORCE_ACQUIRE_TIMEOUT / "
+                             "GE_VK_FORCE_IMAGE_VIEW_FAILURE / GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE set");
     }
     m_DebugLayerEnabled = desc.enableDebugLayer;
     m_ApplicationName = desc.applicationName;
@@ -679,12 +695,12 @@ bool VulkanDevice::Initialize(const DeviceDesc& desc)
     // B8G8R8A8_SRGB / R8G8B8A8_SRGB fallbacks, so SDR frames exercise the
     // Finalize D(c) arm (encode_srgb.frag outEncoding 6) against a real
     // hardware-sRGB ROP instead of the raw requantize into RGB10A2.
-    m_FillNewTargetsWithNaN = IsEnvEnabled("GE_VK_FILL_NEW_TARGETS_NAN");
+    m_FillNewTargetsWithNaN = GameEngine::Platform::EnvironmentSwitchEnabled("GE_VK_FILL_NEW_TARGETS_NAN", false);
     if (m_FillNewTargetsWithNaN)
         Logger::Log::Warning("VulkanDevice: GE_VK_FILL_NEW_TARGETS_NAN — new float color targets and storage buffers start "
                              "as NaN and render-graph transients are not recycled, so a read before the first write "
                              "shows NaN (diagnostic; every such creation costs a fill)");
-    if (IsEnvEnabled("GE_FORCE_8BIT_SRGB_SWAPCHAIN"))
+    if (GameEngine::Platform::EnvironmentSwitchEnabled("GE_FORCE_8BIT_SRGB_SWAPCHAIN", false))
     {
         SetPreferTenBitSwapchain(false);
         Logger::Log::Info(
@@ -701,6 +717,8 @@ bool VulkanDevice::Initialize(const DeviceDesc& desc)
         Logger::Log::Error("Failed to create Vulkan instance");
         return false;
     }
+    // The first report line is in SelectPhysicalDevice: a device without an instance keeps the claim free.
+    m_StatesStartupReportAtInfo = ClaimStartupReportAtInfo();
 
     if (!SelectPhysicalDevice())
     {
@@ -766,9 +784,10 @@ void VulkanDevice::ResolveDebugUtilsEntryPoints()
     }
 
     m_DebugUtilsLabelFns = fns;
-    Logger::Log::Info("VulkanDevice: " VK_EXT_DEBUG_UTILS_EXTENSION_NAME " labels active, resolved {}",
-                      allViaDevice ? "via vkGetDeviceProcAddr"
-                                   : "with a vkGetInstanceProcAddr fallback for at least one entry point");
+    LogStartupReportLine(m_StatesStartupReportAtInfo,
+                         "VulkanDevice: " VK_EXT_DEBUG_UTILS_EXTENSION_NAME " labels active, resolved {}",
+                         allViaDevice ? "via vkGetDeviceProcAddr"
+                                      : "with a vkGetInstanceProcAddr fallback for at least one entry point");
 }
 
 // Everything from logical-device creation through the disk pipeline cache. Shared
@@ -905,7 +924,7 @@ bool VulkanDevice::CreateDeviceAndResources(const DeviceDesc& desc)
     // Enable dynamic rendering only if requested and supported.
     m_EnableDynamicRendering = desc.enableDynamicRendering && m_SupportsDynamicRendering;
 
-    m_QueryPool = std::make_unique<VulkanQueryPool>(m_Device, m_PhysicalDevice, queryConfig);
+    m_QueryPool = std::make_unique<VulkanQueryPool>(m_Device, m_PhysicalDevice, m_TimestampSupport, queryConfig);
     if (!m_QueryPool->Initialize())
     {
         Logger::Log::Error("Failed to initialize QueryPool");
@@ -922,10 +941,10 @@ bool VulkanDevice::CreateDeviceAndResources(const DeviceDesc& desc)
 
     // Initialize pipeline cache for performance optimization
 
-    // Configure pipeline cache with platform-specific directory
+    // The folder the description names; no folder keeps the cache in memory.
     VulkanPipelineCache::Config cacheConfig;
-    cacheConfig.CacheDirectory = VulkanPipelineCache::GetPlatformCacheDirectory();
-    cacheConfig.PersistToDisk = desc.persistPipelineCache;
+    cacheConfig.CacheDirectory = desc.pipelineCacheDirectory;
+    cacheConfig.PersistToDisk = !desc.pipelineCacheDirectory.empty();
 
     m_VkDiskPipelineCache = std::make_unique<VulkanPipelineCache>(m_Device, cacheConfig);
     if (!m_VkDiskPipelineCache->Initialize())
@@ -1411,18 +1430,18 @@ void VulkanDevice::TeardownDeviceScopedForRebuild(std::vector<RetainedWindowTarg
         SaveActiveWindowTargetState();
     }
     outTargets.clear();
-    outTargets.reserve(m_WindowTargets.size());
-    for (auto& kv : m_WindowTargets)
+    outTargets.reserve(m_WindowTargets.Size());
+    for (auto& [targetId, state] : m_WindowTargets)
     {
         RetainedWindowTarget rt;
-        rt.id = kv.first;
-        rt.surface = kv.second.surface;
-        rt.width = kv.second.swapchainExtent.width;
-        rt.height = kv.second.swapchainExtent.height;
-        rt.hdrState = kv.second.hdrState;
-        rt.wasActive = (kv.first == m_ActiveWindowTargetId);
+        rt.id = targetId;
+        rt.surface = state->surface;
+        rt.width = state->swapchainExtent.width;
+        rt.height = state->swapchainExtent.height;
+        rt.hdrState = state->hdrState;
+        rt.wasActive = (targetId == m_ActiveWindowTargetId);
         outTargets.push_back(rt);
-        kv.second.surface = VK_NULL_HANDLE; // keep the surface across the rebuild
+        state->surface = VK_NULL_HANDLE; // keep the surface across the rebuild
     }
     // The member mirror also holds the active surface; null it so CleanupVulkan's
     // surface teardown (guarded on VK_NULL_HANDLE) skips it.
@@ -1573,7 +1592,7 @@ bool VulkanDevice::RecreateWindowTargetSwapchainsAfterRebuild(const std::vector<
             // window. The failed target keeps whatever partial objects CreateSwapchain
             // left (captured here, destroyed on the next teardown); the unprocessed
             // targets get a swapchain-less carrier holding just the surface + extent.
-            m_WindowTargets[rt.id] = CaptureWindowTargetState();
+            StoreWindowTargetState(rt.id, CaptureWindowTargetState());
             for (size_t j = i + 1; j < targets.size(); ++j)
             {
                 const RetainedWindowTarget& rem = targets[j];
@@ -1585,14 +1604,14 @@ bool VulkanDevice::RecreateWindowTargetSwapchainsAfterRebuild(const std::vector<
                 carrier.surface = rem.surface;
                 carrier.swapchainExtent = {rem.width, rem.height};
                 carrier.hdrState = rem.hdrState;
-                m_WindowTargets[rem.id] = std::move(carrier);
+                StoreWindowTargetState(rem.id, std::move(carrier));
             }
             // Ownership of the failed target's objects is now in the map entry;
             // clear the member mirror so nothing double-frees on the next teardown.
             ResetWindowTargetMembers();
             return false;
         }
-        m_WindowTargets[rt.id] = CaptureWindowTargetState();
+        StoreWindowTargetState(rt.id, CaptureWindowTargetState());
         if (rt.wasActive)
         {
             activeId = rt.id;
@@ -1601,16 +1620,15 @@ bool VulkanDevice::RecreateWindowTargetSwapchainsAfterRebuild(const std::vector<
 
     // Restore the active target's members (fall back to any target if the previously
     // active one was not recreated).
-    if (activeId == 0 && !m_WindowTargets.empty())
+    if (activeId == 0 && !m_WindowTargets.Empty())
     {
         activeId = m_WindowTargets.begin()->first;
     }
     if (activeId != 0)
     {
-        auto it = m_WindowTargets.find(activeId);
-        if (it != m_WindowTargets.end())
+        if (const WindowTargetState* activeState = FindWindowTargetState(activeId))
         {
-            ApplyWindowTargetState(it->second);
+            ApplyWindowTargetState(*activeState);
             m_ActiveWindowTargetId = activeId;
             m_HasActiveWindowTarget = true;
         }
@@ -1618,182 +1636,123 @@ bool VulkanDevice::RecreateWindowTargetSwapchainsAfterRebuild(const std::vector<
     return true;
 }
 
+#if defined(PLATFORM_MACOS)
+namespace
+{
+
+std::filesystem::path GetCurrentExecutableDirectory()
+{
+    uint32_t bufferSize = 0;
+    (void)_NSGetExecutablePath(nullptr, &bufferSize);
+    if (bufferSize == 0)
+        return {};
+
+    std::string executableBuffer(bufferSize + 1, '\0');
+    uint32_t outputSize = bufferSize;
+    if (_NSGetExecutablePath(executableBuffer.data(), &outputSize) != 0)
+        return {};
+
+    std::error_code errorCode;
+    const std::filesystem::path rawPath(executableBuffer.c_str());
+    const std::filesystem::path canonicalPath = std::filesystem::canonical(rawPath, errorCode);
+    return errorCode ? rawPath.parent_path() : canonicalPath.parent_path();
+}
+
+std::string ReadEnvString(const char* variableName)
+{
+    const char* envValue = std::getenv(variableName);
+    return (envValue != nullptr) ? std::string(envValue) : std::string();
+}
+
+void BootstrapMoltenVkIcd()
+{
+    MoltenVkIcdInputs inputs;
+    inputs.ExecutableDirectory = GetCurrentExecutableDirectory();
+    inputs.VkDriverFiles = ReadEnvString("VK_DRIVER_FILES");
+    inputs.VkIcdFilenames = ReadEnvString("VK_ICD_FILENAMES");
+    inputs.UseSystemMoltenVk = GameEngine::Platform::EnvironmentSwitchEnabled("GE_USE_SYSTEM_MOLTENVK", false);
+    inputs.VulkanSdk = ReadEnvString("VULKAN_SDK");
+    inputs.HomeDirectory = ReadEnvString("HOME");
+
+    const MoltenVkIcdResolution resolution = ResolveMoltenVkIcd(inputs, MakeHostMoltenVkIcdFileSystem());
+
+    if (resolution.Action == MoltenVkIcdAction::UseExistingEnv)
+    {
+        if (resolution.Source == MoltenVkIcdSource::SystemOverrideEnv)
+        {
+            Logger::Log::Info("macOS: GE_USE_SYSTEM_MOLTENVK set; using existing Vulkan ICD/driver environment.");
+        }
+        else if (resolution.Source == MoltenVkIcdSource::ExistingDriverFilesEnv)
+        {
+            Logger::Log::Info(std::string("macOS: VK_DRIVER_FILES already set: ") + inputs.VkDriverFiles);
+        }
+        else if (resolution.Source == MoltenVkIcdSource::ExistingIcdFilenamesEnv)
+        {
+            Logger::Log::Info(std::string("macOS: VK_ICD_FILENAMES already set: ") + inputs.VkIcdFilenames);
+        }
+        return;
+    }
+
+    const bool willOverride = resolution.Action == MoltenVkIcdAction::UseResolvedPath;
+    if (resolution.StaleDriverFilesEnv)
+    {
+        Logger::Log::Warning(std::string("macOS: VK_DRIVER_FILES was set but did not point to an existing ICD json")
+                             + (willOverride ? "; overriding. Value was: " : ". Value was: ") + inputs.VkDriverFiles);
+    }
+    if (resolution.StaleIcdFilenamesEnv)
+    {
+        Logger::Log::Warning(std::string("macOS: VK_ICD_FILENAMES was set but did not point to an existing ICD json")
+                             + (willOverride ? "; overriding. Value was: " : ". Value was: ") + inputs.VkIcdFilenames);
+    }
+
+    if (resolution.Action == MoltenVkIcdAction::UseResolvedPath)
+    {
+        std::error_code errorCode;
+        const std::filesystem::path canonicalPath =
+            std::filesystem::weakly_canonical(resolution.ResolvedPath, errorCode);
+        const std::filesystem::path chosenPath =
+            (!errorCode && !canonicalPath.empty()) ? canonicalPath : resolution.ResolvedPath;
+        const std::string chosenPathString = chosenPath.string();
+
+        ::setenv("VK_ICD_FILENAMES", chosenPathString.c_str(), 1);
+        ::setenv("VK_DRIVER_FILES", chosenPathString.c_str(), 1);
+
+        const bool fromBundle = resolution.Source == MoltenVkIcdSource::AppBundle;
+        const bool overrodeIcd =
+            fromBundle && !inputs.VkIcdFilenames.empty() && chosenPathString != inputs.VkIcdFilenames;
+        const bool overrodeDriver =
+            fromBundle && !inputs.VkDriverFiles.empty() && chosenPathString != inputs.VkDriverFiles;
+        if (overrodeIcd)
+        {
+            Logger::Log::Info(std::string("macOS: overriding VK_ICD_FILENAMES '") + inputs.VkIcdFilenames
+                              + "' with bundled MoltenVK ICD: " + chosenPathString);
+        }
+        if (overrodeDriver)
+        {
+            Logger::Log::Info(std::string("macOS: overriding VK_DRIVER_FILES '") + inputs.VkDriverFiles
+                              + "' with bundled MoltenVK ICD: " + chosenPathString);
+        }
+        if (!overrodeIcd && !overrodeDriver)
+        {
+            Logger::Log::Info(std::string("macOS: using MoltenVK ICD: ") + chosenPathString);
+        }
+        return;
+    }
+
+    Logger::Log::Warning(
+        "macOS: VK_DRIVER_FILES and VK_ICD_FILENAMES are not set to an existing file, and MoltenVK_icd.json was "
+        "not found in the app bundle or common install locations. Vulkan may fail to initialize. "
+        "Bundle MoltenVK into the app or install the Vulkan SDK or Homebrew molten-vk.");
+}
+
+} // namespace
+#endif
+
 bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
 {
 #if defined(PLATFORM_MACOS)
-    // If the app is launched from Finder on a machine without the full Vulkan SDK installed,
-    // the Vulkan loader may not be able to locate MoltenVK's ICD JSON automatically.
-    //
-    // We stage `MoltenVK_icd.json` into the app bundle at:
-    //   Editor.app/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json
-    // and prefer that VK_ICD_FILENAMES at runtime.
-    // This is a temporary bridge for local MoltenVK patches and can be relaxed
-    // once official MoltenVK releases expose the required support.
-    // Upstream PR: https://github.com/KhronosGroup/MoltenVK/pull/2740
-    //
-    // This keeps Vulkan startup self-contained for the Editor app bundle.
-    auto bootstrapMoltenVkIcd = []()
-    {
-        auto envListHasExistingPath = [](const char* value) -> bool
-        {
-            if (!value || value[0] == '\0')
-                return false;
-            try
-            {
-                std::string v(value);
-                // Vulkan loader uses ':' on Unix-like platforms for multiple ICD jsons.
-                size_t start = 0;
-                while (start <= v.size())
-                {
-                    size_t end = v.find(':', start);
-                    if (end == std::string::npos)
-                        end = v.size();
-                    std::string token = v.substr(start, end - start);
-                    if (!token.empty())
-                    {
-                        std::error_code ec;
-                        if (std::filesystem::exists(std::filesystem::path(token), ec))
-                            return true;
-                    }
-                    if (end == v.size())
-                        break;
-                    start = end + 1;
-                }
-            }
-            catch (...)
-            {
-                return false;
-            }
-            return false;
-        };
-
-        const char* existing = std::getenv("VK_ICD_FILENAMES");
-        const char* existingDriverFiles = std::getenv("VK_DRIVER_FILES");
-        const bool preferExistingIcd =
-            (std::getenv("GE_USE_SYSTEM_MOLTENVK") && std::getenv("GE_USE_SYSTEM_MOLTENVK")[0] != '\0');
-
-        auto trySetIcd = [existing, existingDriverFiles](const std::filesystem::path& p, bool preferBundle) -> bool
-        {
-            std::error_code ec;
-            std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
-            if (ec || canon.empty() || !std::filesystem::exists(canon))
-                return false;
-
-            const std::string path = canon.string();
-            ::setenv("VK_ICD_FILENAMES", path.c_str(), preferBundle ? 1 : 0);
-            ::setenv("VK_DRIVER_FILES", path.c_str(), preferBundle ? 1 : 0);
-            const bool overrodeIcd =
-                preferBundle && existing && existing[0] != '\0' && path != existing;
-            const bool overrodeDriver =
-                preferBundle && existingDriverFiles && existingDriverFiles[0] != '\0' &&
-                path != existingDriverFiles;
-            if (overrodeIcd)
-                Logger::Log::Info(std::string("macOS: overriding VK_ICD_FILENAMES '") + existing + "' with bundled MoltenVK ICD: " + path);
-            if (overrodeDriver)
-                Logger::Log::Info(std::string("macOS: overriding VK_DRIVER_FILES '") + existingDriverFiles + "' with bundled MoltenVK ICD: " + path);
-            if (!overrodeIcd && !overrodeDriver)
-                Logger::Log::Info(std::string("macOS: using MoltenVK ICD: ") + path);
-            return true;
-        };
-
-        // Resolve executable directory via _NSGetExecutablePath (avoid Engine::ApplicationPaths dependency).
-        std::filesystem::path exeDir;
-        {
-            uint32_t size = 0;
-            // Probe required size (call returns non-zero and sets size when buffer is too small).
-            (void)_NSGetExecutablePath(nullptr, &size);
-            if (size == 0)
-                return;
-
-            std::string buf;
-            buf.resize(size + 1, '\0');
-            uint32_t outSize = size;
-            if (_NSGetExecutablePath(buf.data(), &outSize) != 0)
-                return;
-
-            // Canonicalize when possible (symlinks, .. components).
-            std::error_code ec;
-            std::filesystem::path full = std::filesystem::path(buf.c_str());
-            std::filesystem::path canon = std::filesystem::canonical(full, ec);
-            exeDir = ec ? full.parent_path() : canon.parent_path();
-        }
-
-        if (exeDir.empty())
-            return;
-
-        if (preferExistingIcd && (envListHasExistingPath(existing) || envListHasExistingPath(existingDriverFiles)))
-        {
-            Logger::Log::Info("macOS: GE_USE_SYSTEM_MOLTENVK set; using existing Vulkan ICD/driver environment.");
-            return;
-        }
-
-        // 1) Prefer the app bundle-staged ICD (Editor.app).
-        if (trySetIcd(exeDir / ".." / "Resources" / "vulkan" / "icd.d" / "MoltenVK_icd.json", true))
-            return;
-
-        if (envListHasExistingPath(existing))
-        {
-            Logger::Log::Info(std::string("macOS: VK_ICD_FILENAMES already set: ") + existing);
-            return;
-        }
-
-        if (existing && existing[0] != '\0')
-            Logger::Log::Warning(std::string("macOS: VK_ICD_FILENAMES was set but did not point to an existing ICD json; overriding. Value was: ") + existing);
-
-        // 2) Fall back to Vulkan SDK if present (useful for terminal launches).
-        if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && sdk[0] != '\0')
-        {
-            if (trySetIcd(std::filesystem::path(sdk) / "share" / "vulkan" / "icd.d" / "MoltenVK_icd.json", true))
-                return;
-            if (trySetIcd(std::filesystem::path(sdk) / "MoltenVK" / "icd" / "MoltenVK_icd.json", true))
-                return;
-        }
-
-        // 3) Common Homebrew/system install locations.
-        if (trySetIcd("/opt/homebrew/share/vulkan/icd.d/MoltenVK_icd.json", true))
-            return;
-        if (trySetIcd("/usr/local/share/vulkan/icd.d/MoltenVK_icd.json", true))
-            return;
-        if (trySetIcd("/etc/vulkan/icd.d/MoltenVK_icd.json", true))
-            return;
-
-        // 4) Default LunarG Vulkan SDK user install: ~/VulkanSDK/<version>/macOS/...
-        if (const char* home = std::getenv("HOME"); home && home[0] != '\0')
-        {
-            std::error_code ec;
-            const std::filesystem::path root = std::filesystem::path(home) / "VulkanSDK";
-            if (std::filesystem::exists(root, ec) && std::filesystem::is_directory(root, ec))
-            {
-                // Pick the lexicographically largest version directory (good enough for typical "X.Y.Z" names).
-                std::filesystem::path best;
-                for (const auto& e : std::filesystem::directory_iterator(root, ec))
-                {
-                    if (ec)
-                        break;
-                    if (!e.is_directory(ec))
-                        continue;
-                    const auto name = e.path().filename().string();
-                    if (name.empty())
-                        continue;
-                    if (best.empty() || name > best.filename().string())
-                        best = e.path();
-                }
-                if (!best.empty())
-                {
-                    if (trySetIcd(best / "macOS" / "share" / "vulkan" / "icd.d" / "MoltenVK_icd.json", true))
-                        return;
-                    if (trySetIcd(best / "macOS" / "MoltenVK" / "icd" / "MoltenVK_icd.json", true))
-                        return;
-                }
-            }
-        }
-
-        Logger::Log::Warning(
-            "macOS: VK_ICD_FILENAMES is not set and MoltenVK_icd.json was not found in the app bundle or common install locations. "
-            "Vulkan may fail to initialize when launching from Finder/Xcode. Ensure MoltenVK is bundled into Editor.app or install the Vulkan SDK/Homebrew MoltenVK.");
-    };
-
-    bootstrapMoltenVkIcd();
+    // Set VK_DRIVER_FILES and VK_ICD_FILENAMES before vkCreateInstance so the loader finds MoltenVK in app bundles and Homebrew installs.
+    BootstrapMoltenVkIcd();
 #endif
 
     VkApplicationInfo appInfo{};
@@ -1838,10 +1797,8 @@ bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
     m_InstanceApiVersion = requestedApi;
 
     // Layer settings for VK_LAYER_KHRONOS_validation: always the dedup-cap removal
-    // (ValidationStatsStore owns dedup and must count exactly), plus synchronization
-    // validation when GE_VK_SYNC_VALIDATION asks for it. Resolved ahead of the
-    // sharing lookup because these are instance-level: they are part of which
-    // instance this device is asking for, not something it can add to one later.
+    // (ValidationStatsStore owns dedup and must count exactly), plus synchronization and GPU-assisted
+    // validation when their variables ask for them. Chained only for a device with the layer.
     ValidationLayerSettingsDesc validationDesc{};
     validationDesc.SyncValidation = ParseSyncValidationEnabled(std::getenv("GE_VK_SYNC_VALIDATION"));
     validationDesc.GpuAssistedValidation = ParseGpuAssistedValidationEnabled(std::getenv("GE_VK_GPU_AV"));
@@ -1863,11 +1820,6 @@ bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
         descriptorBufferPossible,
         ParseGpuAvShaderInstrumentationMode(std::getenv("GE_VK_GPU_AV_SHADER_INSTRUMENTATION")));
 
-    // Read here rather than at the messenger below: the messenger is created once
-    // per instance and inherited as it stands, so asking for verbose output is part
-    // of which instance this device is asking for, not something it can widen later.
-    const bool verboseMessenger = IsEnvEnabled("GE_VK_VALIDATION_VERBOSE");
-
     // Share an existing instance only with a device that is asking for the same
     // one — see SharedInstanceKey for what that means. Built from the members the
     // creation path below actually consumes, and captured before the availability
@@ -1876,13 +1828,14 @@ bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
     instanceKey.ApplicationName = desc.applicationName;
     instanceKey.ApplicationVersion = desc.applicationVersion;
     instanceKey.DebugLayer = m_DebugLayerEnabled;
-    instanceKey.VerboseMessenger = verboseMessenger;
     instanceKey.SurfaceExtensions = m_UseSwapchain;
-    instanceKey.SyncValidation = validationDesc.SyncValidation;
-    instanceKey.GpuAssistedValidation = validationDesc.GpuAssistedValidation;
-    instanceKey.GpuAvShaderInstrumentation = validationDesc.GpuAvShaderInstrumentation;
 
-    if (const auto shared = SharedInstanceRegistry::Get().Acquire(instanceKey))
+    // A device that asks for the validation layer never adopts: its messenger counts into
+    // the store of its instance, so a shared instance would mix two devices' messages.
+    std::optional<SharedInstanceState> shared;
+    if (!instanceKey.DebugLayer)
+        shared = SharedInstanceRegistry::Get().Acquire(instanceKey);
+    if (shared)
     {
         m_Instance = shared->Instance;
         m_DebugMessenger = shared->DebugMessenger;
@@ -2378,7 +2331,7 @@ bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
         severity |= VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
                     VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
 #endif
-        if (verboseMessenger)
+        if (GameEngine::Platform::EnvironmentSwitchEnabled("GE_VK_VALIDATION_VERBOSE", false))
         {
             severity |= VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
@@ -2388,8 +2341,10 @@ bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
                                       VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
                                       VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
 
+        // The callback records into this device's store, which CleanupVulkan destroys after the messenger.
+        m_ValidationStats = std::make_unique<ValidationStatsStore>();
         debugCreateInfo.pfnUserCallback = DebugCallback;
-        debugCreateInfo.pUserData = nullptr; // callback records into ValidationStatsStore::Get()
+        debugCreateInfo.pUserData = m_ValidationStats.get();
 
         auto func = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(m_Instance, "vkCreateDebugUtilsMessengerEXT");
         if (func != nullptr)
@@ -2398,12 +2353,9 @@ bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
         }
     }
 
-    // Register for sharing, with this device's own reference counted. Last, so the
-    // entry a later device adopts is complete — the messenger above is part of the
-    // instance, not of the device that happened to create it. Unconditional by
-    // necessity: every device releases one reference at teardown, so a publish the
-    // creating device skipped would leave that release with no entry to find and
-    // the instance would never be destroyed.
+    // Register with this device's own reference counted, last so that an adopted entry is complete.
+    // Every device publishes, also a validating one whose instance is never adopted: teardown
+    // releases one reference per device, and an unpublished instance would never be destroyed.
     SharedInstanceState state{};
     state.Instance = m_Instance;
     state.DebugMessenger = m_DebugMessenger;
@@ -2461,7 +2413,10 @@ bool VulkanDevice::SelectPhysicalDevice()
     // CreateBuffer reads the topology from job threads without the rebuild lock. A
     // rebuild keeps this physical device, so the value cannot change and must not
     // be seen absent. No extra Vulkan call, no extension.
-    m_MemoryTopology = DeriveMemoryTopology(m_MemoryProperties, m_DeviceProperties.deviceType);
+    const DeviceMemoryTopology derivedTopology = DeriveMemoryTopology(m_MemoryProperties, m_DeviceProperties.deviceType);
+    m_HostWindowEmulation = ReadHostWindowEmulation(derivedTopology);
+    m_HostWindowTypeBits = HostWindowMemoryTypeBits(m_MemoryProperties);
+    m_MemoryTopology = EmulateHostWindow(derivedTopology, m_HostWindowEmulation);
 
     // Find queue families
     uint32_t queueFamilyCount = 0;
@@ -2481,9 +2436,11 @@ bool VulkanDevice::SelectPhysicalDevice()
     m_PresentQueueFamily = selection.Graphics; // Presentation is assumed to follow graphics.
     m_ComputeQueueFamily = selection.Compute;
     m_TransferQueueFamily = selection.Transfer;
+    m_TimestampSupport = VulkanQueryPool::TimestampSupport::FromQueueFamilies(
+        queueFamilies, m_DeviceProperties.limits.timestampPeriod);
 
-    Logger::Log::Info("Vulkan queue families: {}, present={}",
-                      DescribeQueueFamilySelection(selection, queueFamilies), m_PresentQueueFamily);
+    LogStartupReportLine(m_StatesStartupReportAtInfo, "Vulkan queue families: {}, present={}",
+                         DescribeQueueFamilySelection(selection, queueFamilies), m_PresentQueueFamily);
 
     return m_GraphicsQueueFamily != kInvalidQueueFamilyIndex;
 }
@@ -2491,14 +2448,16 @@ bool VulkanDevice::SelectPhysicalDevice()
 bool VulkanDevice::CreateLogicalDevice()
 {
     std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
-    std::set<uint32_t> uniqueQueueFamilies = {m_GraphicsQueueFamily, m_PresentQueueFamily};
+    FlatSet<uint32_t> uniqueQueueFamilies;
+    uniqueQueueFamilies.Insert(m_GraphicsQueueFamily);
+    uniqueQueueFamilies.Insert(m_PresentQueueFamily);
 
     // Compute and transfer families were resolved in SelectPhysicalDevice; a dedicated
     // family that exists gets its own VkDeviceQueueCreateInfo here.
     if (m_ComputeQueueFamily != kInvalidQueueFamilyIndex)
-        uniqueQueueFamilies.insert(m_ComputeQueueFamily);
+        uniqueQueueFamilies.Insert(m_ComputeQueueFamily);
     if (m_TransferQueueFamily != kInvalidQueueFamilyIndex)
-        uniqueQueueFamilies.insert(m_TransferQueueFamily);
+        uniqueQueueFamilies.Insert(m_TransferQueueFamily);
 
     float queuePriority = 1.0f;
     for (uint32_t queueFamily : uniqueQueueFamilies)
@@ -2538,6 +2497,7 @@ bool VulkanDevice::CreateLogicalDevice()
     // capability; we enable Int64 purely because our shaders use the uint64_t
     // scalar type.)
     deviceFeatures.shaderInt64 = supportedFeatures.shaderInt64;
+    deviceFeatures.shaderFloat64 = supportedFeatures.shaderFloat64;
     // BC (DXT/BPTC) sampled-texture support. Universal on desktop GPUs;
     // MoltenVK reports it per Metal GPU family. Loaders check the capability
     // flag and fall back to uncompressed RGBA when absent.
@@ -2622,22 +2582,24 @@ bool VulkanDevice::CreateLogicalDevice()
     enabled12.drawIndirectCount = supported12.drawIndirectCount;
     m_SupportsDrawIndirectCount = (enabled12.drawIndirectCount == VK_TRUE);
     m_SupportsMultiDrawIndirect = (deviceFeatures.multiDrawIndirect == VK_TRUE);
-    Logger::Log::Info("VulkanDevice: indirect features supported: drawIndirectCount={}, multiDrawIndirect={}, "
-                      "drawIndirectFirstInstance={}; enabled: drawIndirectCount={}, multiDrawIndirect={}, "
-                      "drawIndirectFirstInstance={}",
-                      supported12.drawIndirectCount == VK_TRUE,
-                      supportedFeatures.multiDrawIndirect == VK_TRUE,
-                      supportedFeatures.drawIndirectFirstInstance == VK_TRUE,
-                      enabled12.drawIndirectCount == VK_TRUE,
-                      deviceFeatures.multiDrawIndirect == VK_TRUE,
-                      deviceFeatures.drawIndirectFirstInstance == VK_TRUE);
+    LogStartupReportLine(m_StatesStartupReportAtInfo,
+                         "VulkanDevice: indirect features supported: drawIndirectCount={}, multiDrawIndirect={}, "
+                         "drawIndirectFirstInstance={}; enabled: drawIndirectCount={}, multiDrawIndirect={}, "
+                         "drawIndirectFirstInstance={}",
+                         supported12.drawIndirectCount == VK_TRUE,
+                         supportedFeatures.multiDrawIndirect == VK_TRUE,
+                         supportedFeatures.drawIndirectFirstInstance == VK_TRUE,
+                         enabled12.drawIndirectCount == VK_TRUE,
+                         deviceFeatures.multiDrawIndirect == VK_TRUE,
+                         deviceFeatures.drawIndirectFirstInstance == VK_TRUE);
     // Both resolve once from the environment; print them so a run's mode is read
     // from the log rather than assumed from the config.
-    Logger::Log::Info("VulkanDevice: texture usage policy: audit={}, strict={} (images get {})",
-                      TextureUsagePolicy::IsAuditEnabled() ? "ON" : "OFF",
-                      TextureUsagePolicy::IsStrict() ? "ON" : "OFF",
-                      TextureUsagePolicy::IsStrict() ? "exactly their declared usage"
-                                                     : "both transfer bits regardless");
+    LogStartupReportLine(m_StatesStartupReportAtInfo,
+                         "VulkanDevice: texture usage policy: audit={}, strict={} (images get {})",
+                         TextureUsagePolicy::IsAuditEnabled() ? "ON" : "OFF",
+                         TextureUsagePolicy::IsStrict() ? "ON" : "OFF",
+                         TextureUsagePolicy::IsStrict() ? "exactly their declared usage"
+                                                        : "both transfer bits regardless");
     VkPhysicalDeviceVulkan13Features enabled13{};
     enabled13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     // Chain mesh shader features only when extension is supported
@@ -2786,6 +2748,7 @@ bool VulkanDevice::CreateLogicalDevice()
                              "HZB occlusion culling has been observed inert (0 culled) under this "
                              "env; cause unidentified. Do NOT use compat captures for occlusion "
                              "or perf analysis.");
+    const bool synchronization2Disabled = IsSynchronization2Disabled();
 
     // VK_EXT_descriptor_buffer: query support, chain feature struct, record in capabilities.
     // The feature is consumed by the descriptor-buffer migration.
@@ -2887,10 +2850,33 @@ bool VulkanDevice::CreateLogicalDevice()
         }
     }
 
-    Logger::Log::Info("VulkanDevice: ray query {} (extensions {}, bufferDeviceAddress {})",
-                      m_RayQueryEnabledAtInit ? "enabled" : "unavailable",
-                      rayQueryExtsAvailable ? "present" : "missing",
-                      supported12.bufferDeviceAddress == VK_TRUE ? "supported" : "unsupported");
+    // VK_KHR_shader_maximal_reconvergence: a fragment entry that a pixel quad shares the soft shadow search in carries
+    // MaximallyReconvergesKHR, so the quad's lanes run together again after the search loop.
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximalReconvergenceFeatures{};
+    maximalReconvergenceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+    m_MaximalReconvergenceEnabledAtInit = false;
+    if (CheckExtensionSupport(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME))
+    {
+        VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR supportedMaximalReconvergence{};
+        supportedMaximalReconvergence.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
+        VkPhysicalDeviceFeatures2 maximalReconvergenceQry{};
+        maximalReconvergenceQry.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        maximalReconvergenceQry.pNext = &supportedMaximalReconvergence;
+        vkGetPhysicalDeviceFeatures2(m_PhysicalDevice, &maximalReconvergenceQry);
+        if (supportedMaximalReconvergence.shaderMaximalReconvergence == VK_TRUE)
+        {
+            maximalReconvergenceFeatures.shaderMaximalReconvergence = VK_TRUE;
+            maximalReconvergenceFeatures.pNext = enabled13.pNext;
+            enabled13.pNext = &maximalReconvergenceFeatures;
+            m_MaximalReconvergenceEnabledAtInit = true;
+        }
+    }
+
+    LogStartupReportLine(m_StatesStartupReportAtInfo, "VulkanDevice: ray query {} (extensions {}, bufferDeviceAddress {})",
+                         m_RayQueryEnabledAtInit ? "enabled" : "unavailable",
+                         rayQueryExtsAvailable ? "present" : "missing",
+                         supported12.bufferDeviceAddress == VK_TRUE ? "supported" : "unsupported");
 
     enabled12.pNext = &enabled13;
 
@@ -2908,7 +2894,7 @@ bool VulkanDevice::CreateLogicalDevice()
     // Enable device extensions. VK_KHR_swapchain requires VK_KHR_surface at the instance level;
     // we ensured that in CreateInstance even for offscreen contexts.
     // Cache sync2 support
-    m_SupportsSync2 = (m_DeviceProperties.apiVersion >= VK_API_VERSION_1_3) || wantSync2;
+    m_SupportsSync2 = !synchronization2Disabled && ((m_DeviceProperties.apiVersion >= VK_API_VERSION_1_3) || wantSync2);
     std::vector<const char*> deviceExtensions;
     // Guard core/common extensions by availability
     if (m_UseSwapchain && CheckExtensionSupport(VK_KHR_SWAPCHAIN_EXTENSION_NAME))
@@ -2983,6 +2969,11 @@ bool VulkanDevice::CreateLogicalDevice()
     {
         deviceExtensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
     }
+    // Paired with the shaderMaximalReconvergence feature chained above.
+    if (m_MaximalReconvergenceEnabledAtInit)
+    {
+        deviceExtensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+    }
     // If descriptor indexing is available and running on < 1.2, enable the extension for bindless
     if (m_DeviceProperties.apiVersion < VK_API_VERSION_1_2 && CheckExtensionSupport(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME))
     {
@@ -3004,7 +2995,7 @@ bool VulkanDevice::CreateLogicalDevice()
     if (m_DebugLayerEnabled)
     {
         // If VK_KHR_synchronization2 is available on 1.2, enable support flag; extension is optional for core usage
-        m_SupportsSync2 = (m_DeviceProperties.apiVersion >= VK_API_VERSION_1_3) || wantSync2;
+        m_SupportsSync2 = !synchronization2Disabled && ((m_DeviceProperties.apiVersion >= VK_API_VERSION_1_3) || wantSync2);
     }
     // Validation layers are instance-level in modern Vulkan. Passing them to
     // vkCreateDevice is deprecated (device layers "have never worked since Vulkan
@@ -3042,6 +3033,7 @@ bool VulkanDevice::CreateLogicalDevice()
         // Keep Int64 enabled in the fallback path too — buffer_reference shaders
         // on the instanced path declare it regardless of extension availability.
         minimalFeatures.shaderInt64 = supportedFeatures.shaderInt64;
+        minimalFeatures.shaderFloat64 = supportedFeatures.shaderFloat64;
         // Keep BC textures enabled in the fallback path too — capability
         // reporting assumes support == enabled (see caps fill).
         minimalFeatures.textureCompressionBC = supportedFeatures.textureCompressionBC;
@@ -3133,6 +3125,7 @@ bool VulkanDevice::CreateLogicalDevice()
         // creates genuinely does not enable descriptor buffer.
         m_DescriptorBufferExtensionEnabledOnDevice = false;
         m_RayQueryEnabledAtInit = false;
+        m_MaximalReconvergenceEnabledAtInit = false;
         m_SwapchainColorSpaceExtEnabled = false;
         m_HdrMetadataExtEnabled = false;
         // The fallback ext list carries presentation only, so neither the
@@ -3276,21 +3269,19 @@ bool VulkanDevice::CreateLogicalDevice()
         vkGetPhysicalDeviceQueueFamilyProperties2(m_PhysicalDevice, &familyCount, familyProps.data());
 
         m_QueueFamilyCheckpointStages.resize(familyCount);
-        std::string summary;
+        constexpr int kStageMaskHexDigits = static_cast<int>(sizeof(VkPipelineStageFlags) * 2);
+        std::vector<std::string> familyMasks;
+        familyMasks.reserve(familyCount);
         for (uint32_t f = 0; f < familyCount; ++f)
         {
             m_QueueFamilyCheckpointStages[f] = checkpointProps[f].checkpointExecutionStageMask;
-            char maskHex[16];
-            std::snprintf(maskHex, sizeof(maskHex), "0x%08x",
-                          static_cast<unsigned>(m_QueueFamilyCheckpointStages[f]));
-            if (!summary.empty())
-                summary += ", ";
-            summary += std::to_string(f) + "=" + maskHex;
+            familyMasks.push_back(std::to_string(f) + "=0x" + FormatHex(m_QueueFamilyCheckpointStages[f], kStageMaskHexDigits));
         }
         // Loud on purpose: which families are blind decides whether an empty
         // checkpoint result in a loss dump is a finding or an instrument limit.
-        Logger::Log::Info("VulkanDevice: checkpoint stage mask per queue family: {} (graphics={}, compute={}, transfer={})",
-                          summary, m_GraphicsQueueFamily, GetComputeQueueFamilyIndex(), GetTransferQueueFamilyIndex());
+        LogStartupReportLine(m_StatesStartupReportAtInfo,
+                             "VulkanDevice: checkpoint stage mask per queue family: {} (graphics={}, compute={}, transfer={})",
+                             Join(familyMasks, ", "), m_GraphicsQueueFamily, GetComputeQueueFamilyIndex(), GetTransferQueueFamilyIndex());
         for (uint32_t f = 0; f < familyCount; ++f)
         {
             if (m_QueueFamilyCheckpointStages[f] == 0)
@@ -3323,25 +3314,26 @@ bool VulkanDevice::CreateLogicalDevice()
     // and "we did not ask" is a different fact from "the device cannot".
     if (m_FpGetDeviceFaultInfoEXT != nullptr)
     {
-        Logger::Log::Info("VulkanDevice: VK_EXT_device_fault ARMED — a device loss will report fault address/vendor records automatically");
+        LogStartupReportLine(m_StatesStartupReportAtInfo, "VulkanDevice: VK_EXT_device_fault ARMED — a device loss will report fault address/vendor records automatically");
     }
     else if (!deviceFaultRequested)
     {
-        Logger::Log::Info("VulkanDevice: VK_EXT_device_fault NOT REQUESTED (opt-in in this config) — device-lost reports will carry no faulting-address records; set GE_VK_DEVICE_FAULT=1 to arm it");
+        LogStartupReportLine(m_StatesStartupReportAtInfo, "VulkanDevice: VK_EXT_device_fault NOT REQUESTED (opt-in in this config) — device-lost reports will carry no faulting-address records; set GE_VK_DEVICE_FAULT=1 to arm it");
     }
     else
     {
-        Logger::Log::Info("VulkanDevice: VK_EXT_device_fault unavailable — device-lost reports will carry no faulting-address records");
+        LogStartupReportLine(m_StatesStartupReportAtInfo, "VulkanDevice: VK_EXT_device_fault unavailable — device-lost reports will carry no faulting-address records");
     }
 
     if (!m_DeviceDiagnosticCheckpointsEnabledAtInit)
     {
-        Logger::Log::Info("VulkanDevice: GPU device-loss checkpoints unavailable (VK_NV_device_diagnostic_checkpoints not supported) — device-lost reports stay CPU-marker only");
+        LogStartupReportLine(m_StatesStartupReportAtInfo, "VulkanDevice: GPU device-loss checkpoints unavailable (VK_NV_device_diagnostic_checkpoints not supported) — device-lost reports stay CPU-marker only");
     }
     else
     {
-        Logger::Log::Info("VulkanDevice: GPU device-loss checkpoints available; emission {} (GE_VK_GPU_CHECKPOINTS)",
-                          m_GpuCheckpointsEnabled ? "ENABLED" : "off by default — set to 1 to localize a device loss");
+        LogStartupReportLine(m_StatesStartupReportAtInfo,
+                             "VulkanDevice: GPU device-loss checkpoints available; emission {} (GE_VK_GPU_CHECKPOINTS)",
+                             m_GpuCheckpointsEnabled ? "ENABLED" : "off by default — set to 1 to localize a device loss");
     }
 
     // An in-place rebuild keeps the backend (TeardownDeviceScopedForRebuild
@@ -3380,11 +3372,12 @@ bool VulkanDevice::CreateLogicalDevice()
         }
         if (m_UseDescriptorBuffer)
         {
-            Logger::Log::Info("VK_EXT_descriptor_buffer runtime path ENABLED (default on)");
+            LogStartupReportLine(m_StatesStartupReportAtInfo, "VK_EXT_descriptor_buffer runtime path ENABLED (default on)");
         }
         else
         {
-            Logger::Log::Info("VK_EXT_descriptor_buffer runtime path DISABLED (GE_VK_USE_DESCRIPTOR_BUFFER=0)");
+            LogStartupReportLine(m_StatesStartupReportAtInfo,
+                                 "VK_EXT_descriptor_buffer runtime path DISABLED (GE_VK_USE_DESCRIPTOR_BUFFER=0)");
         }
     }
 
@@ -3525,6 +3518,16 @@ bool VulkanDevice::CheckExtensionSupport(const char* extensionName)
     return false;
 }
 
+bool VulkanDevice::SupportsFragmentQuadOperations(uint32_t apiVersion, const VkPhysicalDeviceSubgroupProperties& subgroup,
+                                                  bool maximalReconvergenceEnabled)
+{
+    const VkSubgroupFeatureFlags quadSearchOperations =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+    return apiVersion >= VK_API_VERSION_1_1 && maximalReconvergenceEnabled &&
+           (subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0 &&
+           (subgroup.supportedOperations & quadSearchOperations) == quadSearchOperations;
+}
+
 void VulkanDevice::QueryDeviceCapabilities()
 {
     m_Capabilities = {};
@@ -3540,6 +3543,7 @@ void VulkanDevice::QueryDeviceCapabilities()
     // list emulates DrawIndexedIndirectCount by iterating maxDrawCount records
     // and producers must zero-fill unused trailing draw records.
     m_Capabilities.supportsDrawIndirectCountNative = m_SupportsDrawIndirectCount;
+    m_Capabilities.supportsTextureLayerCopy = true;
 
     // shaderInt64 is enabled by CreateLogicalDevice whenever the device supports
     // it (main + minimal fallback paths both set deviceFeatures.shaderInt64), so
@@ -3549,6 +3553,8 @@ void VulkanDevice::QueryDeviceCapabilities()
         VkPhysicalDeviceFeatures baseFeatures{};
         vkGetPhysicalDeviceFeatures(m_PhysicalDevice, &baseFeatures);
         m_Capabilities.supportsShaderInt64 = (baseFeatures.shaderInt64 == VK_TRUE);
+        // All device-creation paths enable shaderFloat64 whenever supported.
+        m_Capabilities.supportsShaderFloat64 = (baseFeatures.shaderFloat64 == VK_TRUE);
         // Same support == enabled contract as shaderInt64: CreateLogicalDevice
         // enables textureCompressionBC whenever the device reports it.
         m_Capabilities.supportsTextureCompressionBC = (baseFeatures.textureCompressionBC == VK_TRUE);
@@ -3579,6 +3585,28 @@ void VulkanDevice::QueryDeviceCapabilities()
     // (see CreateLogicalDevice; false on the fallback creation paths).
     m_Capabilities.supportsRayQuery = m_RayQueryEnabledAtInit;
 
+    // Subgroup quad and ballot operations in fragment shaders (a pixel quad shares the soft shadow search). The
+    // subgroup properties are core Vulkan 1.1 and need no enable; maximal reconvergence is enabled in CreateLogicalDevice.
+    {
+        VkPhysicalDeviceSubgroupProperties subgroup{};
+        subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        VkPhysicalDeviceProperties2 subgroupProps2{};
+        subgroupProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        subgroupProps2.pNext = &subgroup;
+        vkGetPhysicalDeviceProperties2(m_PhysicalDevice, &subgroupProps2);
+        m_Capabilities.supportsFragmentQuadOperations = SupportsFragmentQuadOperations(
+            m_DeviceProperties.apiVersion, subgroup, m_MaximalReconvergenceEnabledAtInit);
+        if (!m_Capabilities.supportsFragmentQuadOperations &&
+            SupportsFragmentQuadOperations(m_DeviceProperties.apiVersion, subgroup, true))
+        {
+            LogStartupReportLine(m_StatesStartupReportAtInfo,
+                                 "VulkanDevice: shared soft shadow search off: the device has the fragment subgroup "
+                                 "quad operations but maximal reconvergence is not enabled (extension {})",
+                                 CheckExtensionSupport(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME) ? "present"
+                                                                                                            : "missing");
+        }
+    }
+
     // Publish the max SPIR-V version this device can consume to the (backend-
     // agnostic) shader compile service: Vulkan 1.3 devices accept SPIR-V 1.6,
     // 1.2 devices cap at 1.5 so their packages remain loadable.
@@ -3593,6 +3621,9 @@ void VulkanDevice::QueryDeviceCapabilities()
         m_DeviceProperties.limits.maxPerStageDescriptorStorageBuffers;
     m_Capabilities.maxComputeWorkGroupSize = m_DeviceProperties.limits.maxComputeWorkGroupInvocations;
     m_Capabilities.maxComputeSharedMemorySize = m_DeviceProperties.limits.maxComputeSharedMemorySize;
+    m_Capabilities.maxTextureDimension2D = m_DeviceProperties.limits.maxImageDimension2D;
+    m_Capabilities.maxTextureArrayLayers = m_DeviceProperties.limits.maxImageArrayLayers;
+    m_Capabilities.maxTextureDimension3D = m_DeviceProperties.limits.maxImageDimension3D;
     {
         m_Capabilities.vendorId = m_DeviceProperties.vendorID;
         m_Capabilities.vendor   = ClassifyGpuVendor(m_DeviceProperties.vendorID);
@@ -3685,10 +3716,9 @@ void VulkanDevice::QueryDeviceCapabilities()
         const uint32_t bindlessLimit = std::min(perStageBudget, totalBudget / kBindlessVisibleStages);
         m_Capabilities.maxBindlessTextures = std::min(bindlessLimit, 1000000u);
 
-        // The bindless texture set is a single persistent UPDATE_AFTER_BIND
-        // descriptor set, allocated from the legacy descriptor pool on every
-        // platform (UAB layouts can't be descriptor buffers, so it's pool-backed
-        // even on descriptor-buffer-capable GPUs). A descriptor pool must reserve
+        // Without descriptor buffers, the bindless texture set is a single persistent
+        // UPDATE_AFTER_BIND set from the descriptor pool; with them, it is in the
+        // descriptor buffer and its layout has no UAB. A descriptor pool must reserve
         // at least as many descriptors as any set layout it allocates declares,
         // so the bindless SAMPLED_IMAGE array cannot exceed what that pool reserves
         // (DescriptorSetAllocator::Config::UpdateAfterBindSampledImages).
@@ -3789,6 +3819,11 @@ void VulkanDevice::QueryDeviceCapabilities()
         static_cast<size_t>(m_DeviceProperties.limits.minStorageBufferOffsetAlignment);
     m_Capabilities.maxStorageBufferBindingSize =
         static_cast<size_t>(m_DeviceProperties.limits.maxStorageBufferRange);
+    m_Capabilities.maxComputeWorkGroupCountX = m_DeviceProperties.limits.maxComputeWorkGroupCount[0];
+    // With multi-draw indirect off the device states 1, and the field keeps its default of no limit: the
+    // fallback that draws one record per call has no count limit, and 1 would refuse every row past the first.
+    if (m_SupportsMultiDrawIndirect)
+        m_Capabilities.maxDrawIndirectCount = m_DeviceProperties.limits.maxDrawIndirectCount;
 
     // Negative viewport height is available via VK_KHR_maintenance1 and promoted to core in Vulkan 1.1+
     // Honor either the extension or a core API version >= 1.1 so +Y up works broadly
@@ -3808,24 +3843,6 @@ void VulkanDevice::QueryDeviceCapabilities()
         m_Capabilities.supportedStencilResolveModes = VulkanMappings::TranslateVulkanResolveModesToEngine(dsProps.supportedStencilResolveModes);
         // Consider either independentResolve or independentResolveNone as signal for some level of independence
         m_Capabilities.supportsIndependentStencilResolve = (dsProps.independentResolve == VK_TRUE) || (dsProps.independentResolveNone == VK_TRUE);
-
-        if (std::getenv("GE_DEBUG_PRINT_RESOLVE_CAPS"))
-        {
-            auto printModes = [](uint32_t flags)
-            {
-                printf("%s%s%s%s",
-                       (flags & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) ? " SampleZero" : "",
-                       (flags & VK_RESOLVE_MODE_AVERAGE_BIT) ? " Average" : "",
-                       (flags & VK_RESOLVE_MODE_MIN_BIT) ? " Min" : "",
-                       (flags & VK_RESOLVE_MODE_MAX_BIT) ? " Max" : "");
-            };
-            printf("[Caps] Depth resolve modes:");
-            printModes(m_Capabilities.supportedDepthResolveModes);
-            printf("\n");
-            printf("[Caps] Stencil resolve modes:");
-            printModes(m_Capabilities.supportedStencilResolveModes);
-            printf("\n");
-        }
     }
 
     // Choose a preferred depth (and optional stencil) attachment format based on device support.
@@ -3883,6 +3900,21 @@ void VulkanDevice::QueryDeviceCapabilities()
         }
     }
 
+    // Vulkan makes storage of a narrow format optional, so the capability is the device's own answer for each
+    // narrow format the engine writes. A feature that writes one declines on a device that answers no.
+    for (TextureFormat narrow : {TextureFormat::R8_UNORM, TextureFormat::R8G8_UNORM, TextureFormat::R16_FLOAT,
+                                 TextureFormat::R16_UNORM})
+    {
+        if (!IsTextureFormatSupported(narrow, static_cast<uint32_t>(TextureUsage::UnorderedAccess)))
+        {
+            Logger::Log::Warning("[Vulkan] This device cannot write {} as a storage image; features that write "
+                                 "narrow storage formats are off (supportsNarrowStorageFormats = false).",
+                                 ToString(narrow));
+            m_Capabilities.supportsNarrowStorageFormats = false;
+            break;
+        }
+    }
+
     // Query mesh shader properties if supported
     if (m_Capabilities.supportsMeshShaders)
     {
@@ -3911,6 +3943,69 @@ void VulkanDevice::QueryDeviceCapabilities()
     ApplyForceCompatOverride(m_Capabilities);
 }
 
+// The names of the resolve modes set in `engineModes` (ResolveModeToBit bits), each after a space.
+static std::string ResolveModeNames(uint32_t engineModes)
+{
+    std::string names;
+    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::SampleZero))
+        names += " SampleZero";
+    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::Average))
+        names += " Average";
+    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::Min))
+        names += " Min";
+    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::Max))
+        names += " Max";
+    return names;
+}
+
+std::string VulkanDevice::GetHardwareDescription() const
+{
+    const double vramMB = static_cast<double>(m_Capabilities.dedicatedVideoMemory) / (1024.0 * 1024.0);
+    return std::format("{}  Vulkan {}.{}.{}  driver {}.{}.{}  VRAM {:.0f} MB",
+                       static_cast<const char*>(m_DeviceProperties.deviceName),
+                       VK_VERSION_MAJOR(m_DeviceProperties.apiVersion),
+                       VK_VERSION_MINOR(m_DeviceProperties.apiVersion),
+                       VK_VERSION_PATCH(m_DeviceProperties.apiVersion),
+                       VK_VERSION_MAJOR(m_DeviceProperties.driverVersion),
+                       VK_VERSION_MINOR(m_DeviceProperties.driverVersion),
+                       VK_VERSION_PATCH(m_DeviceProperties.driverVersion),
+                       vramMB);
+}
+
+void VulkanDevice::PrintCapabilityReport() const
+{
+    const DescriptorBufferDiagnostics& diagnostics = m_DescBufferDiag;
+    Logger::Log::Info("Vulkan capability report");
+    Logger::Log::Info("  Vulkan API version: {}.{}.{}", VK_VERSION_MAJOR(m_DeviceProperties.apiVersion),
+                      VK_VERSION_MINOR(m_DeviceProperties.apiVersion), VK_VERSION_PATCH(m_DeviceProperties.apiVersion));
+    Logger::Log::Info("  Synchronization2: {}", m_SupportsSync2);
+    Logger::Log::Info("  Depth resolve modes:{}", ResolveModeNames(m_Capabilities.supportedDepthResolveModes));
+    Logger::Log::Info("  Stencil resolve modes:{}", ResolveModeNames(m_Capabilities.supportedStencilResolveModes));
+    Logger::Log::Info("  Independent stencil resolve: {}", m_Capabilities.supportsIndependentStencilResolve);
+    Logger::Log::Info("  Dynamic rendering enabled: {}", m_EnableDynamicRendering);
+    Logger::Log::Info("  Bindless resources: {} (max textures: {})", m_Capabilities.supportsBindlessResources,
+                      m_Capabilities.maxBindlessTextures);
+    Logger::Log::Info("  Descriptor buffer (VK_EXT_descriptor_buffer) available: {}", diagnostics.extensionAvailable);
+    if (diagnostics.extensionAvailable)
+    {
+        Logger::Log::Info("    descriptorBuffer: {}, captureReplay: {}, imageLayoutIgnored: {}, pushDescriptors: {}",
+                          diagnostics.descriptorBuffer, diagnostics.descriptorBufferCaptureReplay,
+                          diagnostics.descriptorBufferImageLayoutIgnored, diagnostics.descriptorBufferPushDescriptors);
+        Logger::Log::Info("    offsetAlignment: {} bytes", diagnostics.descriptorBufferOffsetAlignment);
+        Logger::Log::Info("    descriptor sizes (bytes): sampler={} combinedImageSampler={} sampledImage={} "
+                          "storageImage={} uniformBuffer={} storageBuffer={} inputAttachment={}",
+                          diagnostics.samplerDescriptorSize, diagnostics.combinedImageSamplerDescriptorSize,
+                          diagnostics.sampledImageDescriptorSize, diagnostics.storageImageDescriptorSize,
+                          diagnostics.uniformBufferDescriptorSize, diagnostics.storageBufferDescriptorSize,
+                          diagnostics.inputAttachmentDescriptorSize);
+        Logger::Log::Info("    combinedImageSamplerDescriptorSingleArray: {}, bufferlessPushDescriptors: {}",
+                          diagnostics.combinedImageSamplerDescriptorSingleArray, diagnostics.bufferlessPushDescriptors);
+        Logger::Log::Info("    maxResourceDescriptorBufferRange: {}, maxSamplerDescriptorBufferRange: {}",
+                          diagnostics.maxResourceDescriptorBufferRange, diagnostics.maxSamplerDescriptorBufferRange);
+    }
+    Logger::Log::Info("  maxPushDescriptors (VK_KHR_push_descriptor): {}", diagnostics.maxPushDescriptors);
+}
+
 void VulkanDevice::LogGpuToolingState() const
 {
     bool toolingQueryAvailable = false;
@@ -3920,7 +4015,8 @@ void VulkanDevice::LogGpuToolingState() const
     // "LIVE" is about this device, not this build: the label entry points either
     // resolved here or they did not, and a build compiled with label calls in it
     // proves nothing either way.
-    Logger::Log::Info(
+    LogStartupReportLine(
+        m_StatesStartupReportAtInfo,
         "VulkanDevice GPU tooling: vendor {} (0x{:04X}); debug labels {}; validation layer {}; tools {}",
         GpuVendorName(m_Capabilities.vendor),
         m_Capabilities.vendorId,
@@ -3929,19 +4025,47 @@ void VulkanDevice::LogGpuToolingState() const
         FormatAttachedTools(tools, toolingQueryAvailable));
 }
 
+HostWindowEmulation VulkanDevice::ReadHostWindowEmulation(const DeviceMemoryTopology& derivedTopology) const
+{
+    const char* value = std::getenv("GE_VK_HOST_WINDOW");
+    const std::optional<HostWindowEmulation> emulation = ParseHostWindowEmulation(value);
+    if (!emulation.has_value())
+    {
+        Logger::Log::Error("VulkanDevice: GE_VK_HOST_WINDOW='{}' is not a known value. Set it to device, to none, or "
+                           "to a window size in MiB from 1 to {} (for example 214), or unset it. The device runs as "
+                           "device.",
+                           value, kMaxEmulatedHostWindowMebibytes);
+        return {};
+    }
+    if (emulation->EmulationKind != HostWindowEmulation::Kind::Device &&
+        !HostWindowCanBeEmulated(derivedTopology, m_MemoryProperties))
+    {
+        Logger::Log::Warning("VulkanDevice: GE_VK_HOST_WINDOW='{}' has no effect on this GPU: it has no host-visible "
+                             "memory outside its device-local window, so refusing the window would refuse every "
+                             "mapped buffer. The device runs as device. Unset the variable on this GPU.",
+                             value);
+        return {};
+    }
+    return *emulation;
+}
+
 void VulkanDevice::LogMemoryTopology() const
 {
     const auto& topology = m_MemoryTopology;
     if (!topology.has_value())
         return;
 
-    constexpr double kBytesPerMiB = 1024.0 * 1024.0;
-    Logger::Log::Info(
-        "VulkanDevice memory topology: unified={} deviceLocalTotal={:.0f} MiB "
-        "largestHostVisibleDeviceLocalHeap={:.0f} MiB ({:.1f}% of device-local)",
+    // Under an emulation the topology line below and the gate read the emulated window.
+    LogStartupReportLine(m_StatesStartupReportAtInfo, "VulkanDevice host window: {} (GE_VK_HOST_WINDOW)",
+                         DescribeHostWindowEmulation(m_HostWindowEmulation));
+
+    LogStartupReportLine(
+        m_StatesStartupReportAtInfo,
+        "VulkanDevice memory topology: unified={} deviceLocalTotal={} "
+        "largestHostVisibleDeviceLocalHeap={} ({:.1f}% of device-local)",
         topology->isUnifiedMemory,
-        static_cast<double>(topology->deviceLocalHeapBytesTotal) / kBytesPerMiB,
-        static_cast<double>(topology->largestHostVisibleDeviceLocalHeapBytes) / kBytesPerMiB,
+        FormatMebibytes(topology->deviceLocalHeapBytesTotal),
+        FormatMebibytes(topology->largestHostVisibleDeviceLocalHeapBytes),
         topology->deviceLocalHeapBytesTotal > 0
             ? 100.0 * static_cast<double>(topology->largestHostVisibleDeviceLocalHeapBytes) /
                   static_cast<double>(topology->deviceLocalHeapBytesTotal)
@@ -3952,7 +4076,8 @@ void VulkanDevice::LogMemoryTopology() const
     // belongs to the allocation, not the device — MeshGPURegistry logs the
     // resolved heap of the pools themselves.
     const bool fullyHostWritable = DeviceLocalMemoryIsFullyHostWritable(topology);
-    Logger::Log::Info(
+    LogStartupReportLine(
+        m_StatesStartupReportAtInfo,
         "VulkanDevice device-local host-write gate: {} - UploadDeviceLocalPreferred buffers "
         "(mesh pools) {} on this device. Reason: {}",
         fullyHostWritable ? "ELIGIBLE" : "NOT ELIGIBLE",
@@ -3972,6 +4097,10 @@ IDevice::BufferMemoryResidency VulkanDevice::GetBufferMemoryResidency(BufferHand
     residency.deviceLocal = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     residency.hostVisible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     residency.hostCoherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    residency.hostCached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+    // The same branch as UpdateBuffer: it reads the requested properties, not the resolved ones.
+    residency.writesStaged = vulkanBuffer->persistentMappedData == nullptr &&
+                             (vulkanBuffer->memoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0;
 
 #ifdef RENDERING_HAS_VMA
     // The property flags alone cannot say WHICH heap absorbed the allocation,
@@ -3983,6 +4112,7 @@ IDevice::BufferMemoryResidency VulkanDevice::GetBufferMemoryResidency(BufferHand
         vmaGetAllocationInfo(AsVmaAllocator(m_VmaAllocator), vulkanBuffer->allocation, &allocInfo);
         if (allocInfo.memoryType < m_MemoryProperties.memoryTypeCount)
         {
+            residency.memoryTypeIndex = allocInfo.memoryType;
             residency.heapIndex = m_MemoryProperties.memoryTypes[allocInfo.memoryType].heapIndex;
             if (residency.heapIndex < m_MemoryProperties.memoryHeapCount)
                 residency.heapSizeBytes = m_MemoryProperties.memoryHeaps[residency.heapIndex].size;
@@ -3990,6 +4120,110 @@ IDevice::BufferMemoryResidency VulkanDevice::GetBufferMemoryResidency(BufferHand
     }
 #endif
     return residency;
+}
+
+void VulkanDevice::LogBufferSpill(const VulkanBuffer& buffer, BufferMemoryUsage memoryUsage,
+                                  const BufferResidencyPolicy& policy, VkBufferUsageFlags vkUsage,
+                                  uint32_t receivedType)
+{
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(m_Device, buffer.buffer, &requirements);
+    const BufferPlacement placement = ClassifyBufferPlacement(
+        m_MemoryProperties, requirements.memoryTypeBits, ResolveMemoryTypePreferences(policy, vkUsage), receivedType);
+    if (!placement.Spilled)
+        return;
+    m_BufferSpillCount.fetch_add(1, std::memory_order_relaxed);
+
+    const VkMemoryType& received = m_MemoryProperties.memoryTypes[placement.ReceivedType];
+    const VkMemoryType& firstChoice = m_MemoryProperties.memoryTypes[placement.FirstChoiceType];
+    Logger::Log::Info("VulkanDevice buffer '{}' ({} B, {}) landed in memory type {} [{}] heap {} ({}), not in "
+                      "first-choice type {} [{}] heap {} ({}): {}",
+                      buffer.debugName, buffer.size, ToString(memoryUsage), placement.ReceivedType,
+                      FormatMemoryPropertyFlags(received.propertyFlags), received.heapIndex,
+                      FormatMebibytes(m_MemoryProperties.memoryHeaps[received.heapIndex].size),
+                      placement.FirstChoiceType, FormatMemoryPropertyFlags(firstChoice.propertyFlags),
+                      firstChoice.heapIndex, FormatMebibytes(m_MemoryProperties.memoryHeaps[firstChoice.heapIndex].size),
+                      DescribeBufferSpill(placement));
+}
+
+namespace
+{
+// One live buffer as GetMemoryResidencyReport reads it.
+struct LiveBufferResidency
+{
+    BufferHandle Handle;
+    std::string Name;
+    uint64_t Bytes = 0;
+    IDevice::BufferMemoryResidency Residency;
+};
+
+// Buffers with an equal key are one group of the memory report: one name, one landing, one write path.
+auto ResidencyGroupKey(const LiveBufferResidency& buffer)
+{
+    return std::tie(buffer.Name, buffer.Residency.memoryTypeIndex, buffer.Residency.heapIndex,
+                    buffer.Residency.writesStaged);
+}
+} // namespace
+
+uint64_t VulkanDevice::HostWindowBytesInUse() const
+{
+    constexpr VkMemoryPropertyFlags kWindow = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
+    uint64_t bytes = 0;
+    for (const VulkanBuffer* buffer : m_LiveBuffers)
+    {
+        if ((buffer->resolvedMemoryProperties & kWindow) == kWindow)
+            bytes += buffer->size;
+    }
+    return bytes;
+}
+
+IDevice::MemoryResidencyReport VulkanDevice::GetMemoryResidencyReport() const
+{
+    MemoryResidencyReport report{};
+    report.bufferSpillCount = m_BufferSpillCount.load(std::memory_order_relaxed);
+
+#ifdef RENDERING_HAS_VMA
+    if (m_VmaAllocator != nullptr)
+    {
+        std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets{};
+        vmaGetHeapBudgets(AsVmaAllocator(m_VmaAllocator), budgets.data());
+        const uint32_t heapCount = std::min<uint32_t>(m_MemoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+        for (uint32_t heap = 0; heap < heapCount; ++heap)
+        {
+            MemoryHeapUse use{};
+            use.sizeBytes = m_MemoryProperties.memoryHeaps[heap].size;
+            use.deviceLocal = (m_MemoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+            use.usageBytes = budgets[heap].usage;
+            use.budgetBytes = budgets[heap].budget;
+            report.heaps.push_back(use);
+        }
+    }
+#endif
+
+    std::vector<LiveBufferResidency> live;
+    {
+        std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
+        live.reserve(m_LiveBuffers.size());
+        for (const VulkanBuffer* buffer : m_LiveBuffers)
+            live.push_back({buffer->handle, buffer->debugName.empty() ? "<unnamed>" : buffer->debugName, buffer->size, {}});
+    }
+    for (LiveBufferResidency& buffer : live)
+        buffer.Residency = GetBufferMemoryResidency(buffer.Handle);
+    std::erase_if(live, [](const LiveBufferResidency& buffer) { return !buffer.Residency.reported; });
+
+    // Sorted so that the buffers of one name and one landing are adjacent.
+    std::sort(live.begin(), live.end(), [](const LiveBufferResidency& a, const LiveBufferResidency& b)
+              { return ResidencyGroupKey(a) < ResidencyGroupKey(b); });
+    for (size_t index = 0; index < live.size(); ++index)
+    {
+        if (index == 0 || ResidencyGroupKey(live[index - 1]) != ResidencyGroupKey(live[index]))
+            report.buffers.push_back({live[index].Name, 0, 0, live[index].Residency});
+        BufferResidencyGroup& group = report.buffers.back();
+        ++group.count;
+        group.totalBytes += live[index].Bytes;
+    }
+    return report;
 }
 
 VkMemoryPropertyFlags VulkanDevice::GetBufferResolvedMemoryProperties(BufferHandle handle) const
@@ -4144,6 +4378,10 @@ BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc)
     VmaAllocationCreateInfo vmaAllocInfo = {};
     vmaAllocInfo.usage = residency.Usage;
     vmaAllocInfo.flags = residency.Flags;
+    // 0 (every type) unless GE_VK_HOST_WINDOW emulates a window size or none.
+    vmaAllocInfo.memoryTypeBits = EmulatedMemoryTypeBits(
+        m_HostWindowEmulation, m_HostWindowTypeBits,
+        m_HostWindowEmulation.EmulationKind == HostWindowEmulation::Kind::Size ? HostWindowBytesInUse() : 0, desc.size);
     if ((desc.flags & BufferCreateFlags::PersistentlyMapped) == BufferCreateFlags::PersistentlyMapped)
     {
         // Only allow persistent mapping on host-visible usages.
@@ -4175,6 +4413,11 @@ BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc)
 
     if (result != VK_SUCCESS)
     {
+        Logger::Log::Error("VulkanDevice: buffer '{}' ({} B, {}, usage 0x{:X}) was not created: vmaCreateBuffer "
+                           "returned {}. Lower the capacity that sizes this buffer, or free video memory: close "
+                           "other programs that use the GPU.",
+                           vulkanBuffer->debugName, desc.size, ToString(desc.memoryUsage), bufferInfo.usage,
+                           VkResultToString(result));
         delete vulkanBuffer;
         return INVALID_BUFFER_HANDLE;
     }
@@ -4193,6 +4436,7 @@ BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc)
 
     vmaGetAllocationMemoryProperties(AsVmaAllocator(m_VmaAllocator), allocation,
                                      &vulkanBuffer->resolvedMemoryProperties);
+    LogBufferSpill(*vulkanBuffer, desc.memoryUsage, residency, bufferInfo.usage, allocInfo.memoryType);
 #else
     // Fallback to direct Vulkan buffer creation
     VkResult result = vkCreateBuffer(m_Device, &bufferInfo, nullptr, &vulkanBuffer->buffer);
@@ -4239,21 +4483,11 @@ BufferHandle VulkanDevice::CreateBuffer(const BufferDesc& desc)
     {
         vulkanBuffer->handle = h;
         std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
-        if (vulkanBuffer->allocation)
-            m_VmaBufferAllocs[vulkanBuffer->allocation] = vulkanBuffer->buffer;
+#ifdef RENDERING_HAS_VMA
+        RegisterVmaBufferLocked(vulkanBuffer->allocation, vulkanBuffer->buffer, allocInfo.size);
+#endif
         vulkanBuffer->liveSlot = m_LiveBuffers.size();
         m_LiveBuffers.push_back(vulkanBuffer);
-    }
-    else
-    {
-        // Cleanup if handle creation failed
-        // (Assume Vulkan resources are destroyed by caller if CreateBuffer returns invalid, but here we allocated the struct)
-        // Actually we need to destroy the buffer if handle creation failed to avoid leak
-        // But CreateBuffer currently just pushes to vector. If it returns Invalid, it means Manager logic failed (rare).
-        // For now, leak prevention:
-        // delete vulkanBuffer; // Careful, we need to destroy VK resources too.
-        // Call helper to destroy buffer resources?
-        // For now, assume valid handle.
     }
     if (h.IsValid() && m_FillNewTargetsWithNaN && (vkUsage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0)
         FillNewStorageBufferWithNaN(h, vulkanBuffer->size);
@@ -4324,14 +4558,14 @@ void VulkanDevice::FillNewTargetWithNaN(TextureHandle texture, const TextureDesc
     if (!floatColor || (desc.usage & targetUsage) == 0)
         return;
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    const float rgba[4] = {nan, nan, nan, nan};
+    const ColorLinear nanColor(nan, nan, nan, nan);
     auto cl = CreateCommandList(QueueType::Graphics);
     cl->Begin();
     const uint32_t mips = desc.mipLevels > 0 ? desc.mipLevels : 1;
     const uint32_t layers = desc.arrayLayers > 0 ? desc.arrayLayers : 1;
     for (uint32_t mip = 0; mip < mips; ++mip)
         for (uint32_t layer = 0; layer < layers; ++layer)
-            cl->ClearColorImageSubresource(texture, mip, layer, rgba);
+            cl->ClearColorImageSubresource(texture, mip, layer, nanColor);
     cl->End();
     CommandList* raw = cl.get();
     ExecuteCommandLists({raw});
@@ -4362,7 +4596,7 @@ TextureHandle VulkanDevice::CreateTexture(const TextureDesc& desc)
     {
         return INVALID_TEXTURE_HANDLE;
     }
-    if (TextureFormatSupportGateRefuses(*this, desc))
+    if (TextureFormatSupportGateRefuses(*this, desc) || TextureSizeGateRefuses(*this, desc))
     {
         return INVALID_TEXTURE_HANDLE;
     }
@@ -4380,7 +4614,7 @@ TextureHandle VulkanDevice::CreateTexture(const TextureDesc& desc)
     }
 #endif
 
-    const bool is3DTexture = desc.depth > 1;
+    const bool is3DTexture = IsVolumeTexture(desc);
     if (is3DTexture)
     {
         const char* name = desc.debugName ? desc.debugName : "<unnamed>";
@@ -4405,20 +4639,6 @@ TextureHandle VulkanDevice::CreateTexture(const TextureDesc& desc)
             return INVALID_TEXTURE_HANDLE;
         }
     }
-    // Defensive: reject absurd sizes early to surface the culprit cleanly
-    const uint32_t kMaxTexDim = 32768u;
-    if (desc.width > kMaxTexDim || desc.height > kMaxTexDim || desc.depth > kMaxTexDim)
-    {
-        const char* name = desc.debugName ? desc.debugName : "<unnamed>";
-        Logger::Log::Error("CreateTexture invalid size: '{}' {}x{}x{}, format={} ",
-                           name,
-                           desc.width,
-                           desc.height,
-                           desc.depth,
-                           (int)desc.format);
-        return INVALID_TEXTURE_HANDLE;
-    }
-
     VulkanTexture* vulkanTexture = new VulkanTexture();
     vulkanTexture->device = m_Device;
     vulkanTexture->extent = {desc.width, desc.height, desc.depth > 0 ? desc.depth : 1};
@@ -4551,15 +4771,16 @@ TextureHandle VulkanDevice::CreateTexture(const TextureDesc& desc)
     }
 
     VmaAllocation allocation;
-    result = vmaCreateImage(AsVmaAllocator(m_VmaAllocator), &imageInfo, &vmaAllocInfo, &vulkanTexture->image, &allocation, nullptr);
+    VmaAllocationInfo imageAllocInfo{};
+    result = vmaCreateImage(AsVmaAllocator(m_VmaAllocator), &imageInfo, &vmaAllocInfo, &vulkanTexture->image, &allocation,
+                            &imageAllocInfo);
     if (result == VK_SUCCESS)
     {
         vulkanTexture->allocation = allocation;
         vulkanTexture->memory = VK_NULL_HANDLE; // VMA handles memory
-        // Register raw VMA allocation defensively for shutdown sweep (thread-safe)
         {
             std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
-            m_VmaImageAllocs[allocation] = vulkanTexture->image;
+            RegisterVmaImageLocked(allocation, vulkanTexture->image, imageAllocInfo.size);
         }
         imageCreated = true;
     }
@@ -4687,7 +4908,9 @@ TextureHandle VulkanDevice::CreateTexture(const TextureDesc& desc)
             viewInfo.subresourceRange.layerCount = imageInfo.arrayLayers;
         }
 
-        result = vkCreateImageView(m_Device, &viewInfo, nullptr, &vulkanTexture->view);
+        result = m_FaultInjection.ShouldForceImageViewFailure(vulkanTexture->debugName)
+                     ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                     : vkCreateImageView(m_Device, &viewInfo, nullptr, &vulkanTexture->view);
         if (result == VK_SUCCESS)
         {
             if (!vulkanTexture->debugName.empty())
@@ -4706,6 +4929,10 @@ TextureHandle VulkanDevice::CreateTexture(const TextureDesc& desc)
 #ifdef RENDERING_HAS_VMA
             if (vulkanTexture->allocation != nullptr)
             {
+                {
+                    std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
+                    UnregisterVmaImageLocked(vulkanTexture->allocation);
+                }
                 vmaDestroyImage(AsVmaAllocator(m_VmaAllocator), vulkanTexture->image, vulkanTexture->allocation);
             }
             else
@@ -4864,6 +5091,33 @@ SamplerHandle VulkanDevice::CreateSampler(const SamplerDesc& desc)
     return h;
 }
 
+namespace
+{
+// The byte size of the push-constant block that a compute shader's SPIR-V declares: 0 when it declares none,
+// when reflection fails, or when reflection is not compiled in.
+// Not ComputeTotalPushConstantSizeOrThrow: it throws past 128 bytes; the caller refuses past the device's push policy.
+uint32_t ReflectComputePushConstantSize(const std::vector<uint8_t>& spirv)
+{
+#if RENDERING_ENABLE_SPIRV_REFLECTION
+    StageReflectionResult stage{};
+    if (!ReflectSpirv(ShaderStageKind::Compute, reinterpret_cast<const uint32_t*>(spirv.data()), spirv.size() / 4, {},
+                      stage, nullptr))
+    {
+        return 0;
+    }
+    uint32_t size = 0;
+    for (const PushConstantRangeMeta& range : stage.Pcr)
+    {
+        size = std::max(size, range.Size);
+    }
+    return size;
+#else
+    (void)spirv;
+    return 0;
+#endif
+}
+} // namespace
+
 PipelineHandle VulkanDevice::CreateConcreteGraphicsPipeline(
     const GraphicsPipelineDesc& gd, const PipelineFormatKey& fk)
 {
@@ -4906,10 +5160,21 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
         }
 
         PipelineDesc reflected = desc;
-        // Higher layers should have applied ShaderMeta; if not provided, we proceed with what we have
-        // Enforce push constant policy
+        // A desc that declares no push constants takes the shader's own block, so the layout's range, the
+        // recorded size and the shader agree. A shader with no block gives a layout with no range.
+        if (reflected.pushConstantRanges.empty() && reflected.pushConstantSize == 0)
+        {
+            reflected.pushConstantSize = ReflectComputePushConstantSize(desc.computeShader);
+        }
         if (reflected.pushConstantSize && reflected.pushConstantSize > m_MaxPushConstantBytes)
         {
+            Logger::Log::Error("VulkanDevice: compute pipeline refused: pipeline '{}' needs {} bytes of push constants "
+                               "({}), past the push policy of {} bytes. Make the push constant block {} bytes or less, "
+                               "move the data to a uniform buffer, or raise DeviceDesc::maxPushConstantBytes.",
+                               vulkanPipeline.debugName, reflected.pushConstantSize,
+                               desc.pushConstantSize ? "declared by PipelineDesc::pushConstantSize"
+                                                     : "the shader's push constant block; the desc declares no size",
+                               m_MaxPushConstantBytes, m_MaxPushConstantBytes);
             return INVALID_PIPELINE_HANDLE;
         }
         auto computePipelineResult = CreateComputePipelineFromDesc(reflected);
@@ -4921,11 +5186,9 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
             vulkanPipeline.renderPass = VK_NULL_HANDLE;  // Compute pipelines don't use render passes
             vulkanPipeline.type = PipelineType::Compute; // Store pipeline type
             vulkanPipeline.descriptorSetLayout = computePipelineResult.descriptorSetLayout;
-            // Store push constant layout for typed push constants (use effective size/mask).
-            // Compute pipelines can only carry VK_SHADER_STAGE_COMPUTE_BIT in any push range;
-            // default the mask accordingly so the metadata matches the actual layout built
-            // above in CreateComputePipelineFromDesc.
-            uint32_t effectivePcSize = reflected.pushConstantSize ? reflected.pushConstantSize : m_MaxPushConstantBytes;
+            // Record: the declared size; with no size and no named ranges, the shader's block size (0 with no block).
+            // A compute push range carries only VK_SHADER_STAGE_COMPUTE_BIT; the mask defaults to it, as in the layout.
+            uint32_t effectivePcSize = reflected.pushConstantSize;
             uint32_t effectivePcStages = reflected.pushConstantStagesMask
                                              ? reflected.pushConstantStagesMask
                                              : static_cast<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT);
@@ -4954,6 +5217,11 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
                     runningOffset += ((pr.size + 3u) & ~3u);
                     vulkanPipeline.pushRanges.push_back(std::move(vr));
                 }
+                // Named ranges with no declared size record the policy size.
+                if (effectivePcSize == 0)
+                {
+                    vulkanPipeline.pushConstantSize = m_MaxPushConstantBytes;
+                }
             }
             else if (effectivePcSize)
             {
@@ -4971,8 +5239,7 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
 #ifndef NDEBUG
             if (std::getenv("GE_DEBUG_TRACE_RENDERING"))
             {
-                fprintf(stderr, "[VK] Created pipeline (compute) name='%s' handle=%llu\n",
-                        pipelinePtr->debugName.c_str(), (unsigned long long)h);
+                Logger::Log::Debug("[VK] Created pipeline (compute) name='{}' handle={}", pipelinePtr->debugName, h.id);
             }
 #endif
             if (!h.IsValid())
@@ -5004,10 +5271,17 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
         }
 
         // Create shader modules
-        VkShaderModule meshModule = CreateShaderModuleFromBytes(reflected.meshShader);
-        VkShaderModule fragModule = reflected.pixelShader.empty() ? VK_NULL_HANDLE : CreateShaderModuleFromBytes(reflected.pixelShader);
-        if (meshModule == VK_NULL_HANDLE)
+        VkShaderModule meshModule =
+            CreateShaderModuleFromBytes(reflected.meshShader, reflected.debugName, VK_SHADER_STAGE_MESH_BIT_EXT);
+        VkShaderModule fragModule =
+            reflected.pixelShader.empty()
+                ? VK_NULL_HANDLE
+                : CreateShaderModuleFromBytes(reflected.pixelShader, reflected.debugName, VK_SHADER_STAGE_FRAGMENT_BIT);
+        // A stage that has code and no module fails the pipeline: a pipeline without that stage is not the one asked for.
+        if (meshModule == VK_NULL_HANDLE || (!reflected.pixelShader.empty() && fragModule == VK_NULL_HANDLE))
         {
+            if (meshModule != VK_NULL_HANDLE)
+                vkDestroyShaderModule(m_Device, meshModule, nullptr);
             if (fragModule != VK_NULL_HANDLE)
                 vkDestroyShaderModule(m_Device, fragModule, nullptr);
             return INVALID_PIPELINE_HANDLE;
@@ -5318,8 +5592,21 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
             return INVALID_PIPELINE_HANDLE;
         }
         // Use reflected desc for creation
-        VkShaderModule vsm = CreateShaderModuleFromBytes(reflected.vertexShader);
-        VkShaderModule fsm = CreateShaderModuleFromBytes(reflected.pixelShader);
+        VkShaderModule vsm =
+            CreateShaderModuleFromBytes(reflected.vertexShader, reflected.debugName, VK_SHADER_STAGE_VERTEX_BIT);
+        VkShaderModule fsm =
+            reflected.pixelShader.empty()
+                ? VK_NULL_HANDLE
+                : CreateShaderModuleFromBytes(reflected.pixelShader, reflected.debugName, VK_SHADER_STAGE_FRAGMENT_BIT);
+        // A stage that has code and no module fails the pipeline: a pipeline without that stage is not the one asked for.
+        if (vsm == VK_NULL_HANDLE || (!reflected.pixelShader.empty() && fsm == VK_NULL_HANDLE))
+        {
+            if (vsm != VK_NULL_HANDLE)
+                vkDestroyShaderModule(m_Device, vsm, nullptr);
+            if (fsm != VK_NULL_HANDLE)
+                vkDestroyShaderModule(m_Device, fsm, nullptr);
+            return INVALID_PIPELINE_HANDLE;
+        }
         auto pipelineResult = CreateVulkanPipelineFromDesc(reflected, vsm, fsm);
         if (vsm != VK_NULL_HANDLE)
             vkDestroyShaderModule(m_Device, vsm, nullptr);
@@ -5388,18 +5675,14 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
             VulkanPipeline* pipelinePtr = new VulkanPipeline(std::move(vulkanPipeline));
             PipelineHandle h = GameEngine::Rendering::CreatePipeline(pipelinePtr);
 #ifndef NDEBUG
-            // Print color formats for diagnostics
             if (std::getenv("GE_DEBUG_TRACE_RENDERING"))
             {
-                fprintf(stderr, "[VK] Created pipeline (gfx) name='%s' handle=%llu formats=[",
-                        pipelinePtr->debugName.c_str(), (unsigned long long)h);
-                for (size_t i = 0; i < vulkanPipeline.colorAttachmentFormats.size(); ++i)
-                {
-                    if (i)
-                        fputs(", ", stderr);
-                    fprintf(stderr, "%u", (unsigned)vulkanPipeline.colorAttachmentFormats[i]);
-                }
-                fputs("]\n", stderr);
+                std::string formats;
+                for (VkFormat format : pipelinePtr->colorAttachmentFormats)
+                    std::format_to(std::back_inserter(formats), "{}{}", formats.empty() ? "" : ", ",
+                                   static_cast<uint32_t>(format));
+                Logger::Log::Debug("[VK] Created pipeline (gfx) name='{}' handle={} formats=[{}]",
+                                   pipelinePtr->debugName, h.id, formats);
             }
 #endif
             return h;
@@ -5420,18 +5703,16 @@ PipelineHandle VulkanDevice::CreatePipelineInternal(const PipelineDesc& desc)
     }
 
     // Create shader modules from provided SPIR-V data
-    VkShaderModule vertShaderModule = CreateShaderModuleFromBytes(desc.vertexShader);
+    VkShaderModule vertShaderModule =
+        CreateShaderModuleFromBytes(desc.vertexShader, desc.debugName, VK_SHADER_STAGE_VERTEX_BIT);
     VkShaderModule fragShaderModule = VK_NULL_HANDLE;
     if (!desc.pixelShader.empty())
     {
-        fragShaderModule = CreateShaderModuleFromBytes(desc.pixelShader);
+        fragShaderModule = CreateShaderModuleFromBytes(desc.pixelShader, desc.debugName, VK_SHADER_STAGE_FRAGMENT_BIT);
     }
 
     if (vertShaderModule == VK_NULL_HANDLE || (!desc.pixelShader.empty() && fragShaderModule == VK_NULL_HANDLE))
     {
-        Logger::Log::Error("CreatePipeline: Shader module creation failed (VS={}, FS={})",
-                           vertShaderModule != VK_NULL_HANDLE,
-                           fragShaderModule != VK_NULL_HANDLE);
         if (vertShaderModule != VK_NULL_HANDLE)
             vkDestroyShaderModule(m_Device, vertShaderModule, nullptr);
         if (fragShaderModule != VK_NULL_HANDLE)
@@ -5527,12 +5808,6 @@ void VulkanDevice::DestroyBuffer(BufferHandle handle)
     // device mid-teardown.
     DeviceRebuildSharedGuard rebuildGuard(*this, DeviceRebuildSharedGuard::Kind::Access);
 
-    // Untrack from ResourceManager for leak detection
-    if (handle.IsValid() && m_ResourceManager)
-    {
-        m_ResourceManager->UntrackBuffer(handle);
-    }
-
     if (!InTeardown() && handle.IsValid())
     {
         QueueDeferredBufferDestroy(handle);
@@ -5546,12 +5821,6 @@ void VulkanDevice::DestroyTexture(TextureHandle handle)
     EvictCachedDescriptorSetsUsing(handle);
     // Same InTeardown() coherence as DestroyBuffer (see there).
     DeviceRebuildSharedGuard rebuildGuard(*this, DeviceRebuildSharedGuard::Kind::Access);
-
-    // Untrack from ResourceManager for leak detection
-    if (handle.IsValid() && m_ResourceManager)
-    {
-        m_ResourceManager->UntrackTexture(handle);
-    }
 
     if (!InTeardown() && handle.IsValid())
     {
@@ -5685,6 +5954,27 @@ void VulkanDevice::QueueDeferredPoolDescriptorSetFree(VkDescriptorSet set)
         slot->deferredPoolDescriptorSets.push_back(set);
 }
 
+void VulkanDevice::QueueDeferredPipelineDestroy(const RetiredPipelineObjects& objects)
+{
+    // No duplicate guard: DestroyPipeline frees the handle's slot when it queues the
+    // objects, so a second destroy of the handle finds nothing to queue.
+    std::lock_guard<std::mutex> lock(m_DeferredDestroyMutex);
+    if (HasGraphicsTimelineSemaphore())
+        m_DeferredPipelinesTimeline.push_back({objects, NextSubmitTagsLocked()});
+    else if (PerQueueFrame* slot = DeferralFrameSlotLocked())
+        slot->deferredPipelines.push_back(objects);
+}
+
+void VulkanDevice::DestroyPipelineObjectsImmediate(const RetiredPipelineObjects& objects)
+{
+    if (objects.Pipeline != VK_NULL_HANDLE)
+        vkDestroyPipeline(m_Device, objects.Pipeline, nullptr);
+    if (objects.Layout != VK_NULL_HANDLE)
+        ReleasePipelineLayoutCached(objects.Layout);
+    if (objects.SetLayout != VK_NULL_HANDLE)
+        ReleaseDescriptorSetLayoutCached(objects.SetLayout);
+}
+
 void VulkanDevice::ReleaseDescriptorBytesImmediate(const PersistentDescriptorBytes& bytes)
 {
     if (m_DescriptorBufferPool && m_DescriptorBufferPool->InstanceId() == bytes.PoolInstance)
@@ -5710,8 +6000,7 @@ void VulkanDevice::DestroyBufferImmediate(BufferHandle handle)
     {
         {
             std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
-            if (buffer->allocation != nullptr)
-                m_VmaBufferAllocs.erase(buffer->allocation);
+            UnregisterVmaBufferLocked(buffer->allocation);
             assert(buffer->liveSlot < m_LiveBuffers.size() && m_LiveBuffers[buffer->liveSlot] == buffer &&
                    "a destroyed buffer is not at its live slot");
             VulkanBuffer* moved = m_LiveBuffers.back();
@@ -5787,7 +6076,7 @@ void VulkanDevice::DestroyTextureImmediate(TextureHandle handle)
             {
                 {
                     std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
-                    m_VmaImageAllocs.erase(texture->allocation);
+                    UnregisterVmaImageLocked(texture->allocation);
                 }
                 vmaDestroyImage(AsVmaAllocator(m_VmaAllocator), texture->image, texture->allocation);
             }
@@ -5844,13 +6133,7 @@ static void UnregisterSamplerOwnersForDevice(VkDevice owner)
     if (owner == VK_NULL_HANDLE)
         return;
     std::lock_guard<std::mutex> lock(g_samplerOwnerMutex);
-    for (auto it = g_samplerOwnerByHandleId.begin(); it != g_samplerOwnerByHandleId.end();)
-    {
-        if (it->second == owner)
-            it = g_samplerOwnerByHandleId.erase(it);
-        else
-            ++it;
-    }
+    std::erase_if(g_samplerOwnerByHandleId, [owner](const auto& entry) { return entry.second == owner; });
 }
 
 static void RegisterDescriptorSetOwner(DescriptorSetHandle handle, VkDevice owner)
@@ -5874,13 +6157,7 @@ static void UnregisterDescriptorSetOwnersForDevice(VkDevice owner)
     if (owner == VK_NULL_HANDLE)
         return;
     std::lock_guard<std::mutex> lock(g_descriptorSetOwnerMutex);
-    for (auto it = g_descriptorSetOwnerByHandleId.begin(); it != g_descriptorSetOwnerByHandleId.end();)
-    {
-        if (it->second == owner)
-            it = g_descriptorSetOwnerByHandleId.erase(it);
-        else
-            ++it;
-    }
+    std::erase_if(g_descriptorSetOwnerByHandleId, [owner](const auto& entry) { return entry.second == owner; });
 }
 
 static bool DescriptorSetOwnerMatches(DescriptorSetHandle handle, VkDevice expectedOwner)
@@ -5962,10 +6239,10 @@ VulkanDevice::PipelineCreationResult VulkanDevice::CreateComputePipeline(const s
                                                                          const std::vector<DescriptorSetLayoutDesc>& descriptorSetLayouts)
 {
     // Create shader module from compute shader code
-    VkShaderModule computeShaderModule = CreateShaderModuleFromBytes(computeShaderCode);
+    VkShaderModule computeShaderModule =
+        CreateShaderModuleFromBytes(computeShaderCode, nullptr, VK_SHADER_STAGE_COMPUTE_BIT);
     if (computeShaderModule == VK_NULL_HANDLE)
     {
-        Logger::Log::Error("Failed to create compute shader module (CreateComputePipeline)");
         return {VK_NULL_HANDLE, VK_NULL_HANDLE};
     }
 
@@ -6056,10 +6333,10 @@ VulkanDevice::PipelineCreationResult VulkanDevice::CreateComputePipeline(const s
 VulkanDevice::PipelineCreationResult VulkanDevice::CreateComputePipelineFromDesc(const PipelineDesc& desc)
 {
     // Create shader module from compute shader code
-    VkShaderModule computeShaderModule = CreateShaderModuleFromBytes(desc.computeShader);
+    VkShaderModule computeShaderModule =
+        CreateShaderModuleFromBytes(desc.computeShader, desc.debugName, VK_SHADER_STAGE_COMPUTE_BIT);
     if (computeShaderModule == VK_NULL_HANDLE)
     {
-        Logger::Log::Error("Failed to create compute shader module (CreateComputePipelineFromDesc)");
         return {VK_NULL_HANDLE, VK_NULL_HANDLE};
     }
 
@@ -6070,7 +6347,7 @@ VulkanDevice::PipelineCreationResult VulkanDevice::CreateComputePipelineFromDesc
     if (desc.specializationConstants && !desc.specializationConstants->IsEmpty())
     {
         const auto& entries = desc.specializationConstants->GetEntries();
-        specializationEntries.reserve(entries.size());
+        specializationEntries.reserve(entries.Size());
         for (const auto& kv : entries)
         {
             const auto& entry = kv.second;
@@ -6222,32 +6499,29 @@ VulkanDevice::PipelineCreationResult VulkanDevice::CreateComputePipelineFromDesc
 
 void VulkanDevice::DestroyPipeline(PipelineHandle handle)
 {
-    if (VulkanPipeline* pipeline = GetVulkanPipeline(handle))
+    // Same InTeardown() coherence as DestroyBuffer (see there).
+    DeviceRebuildSharedGuard rebuildGuard(*this, DeviceRebuildSharedGuard::Kind::Access);
+
+    VulkanPipeline* pipeline = GetVulkanPipeline(handle);
+    if (pipeline == nullptr)
+        return;
+    // The handle dies now, so a cache probe or a bind reads it as dead. The Vulkan objects
+    // and the layout references retire after the GPU passes the work that can name them.
+    if (pipeline->device == m_Device)
     {
-        if (pipeline->device != VK_NULL_HANDLE)
-        {
-            if (pipeline->pipeline != VK_NULL_HANDLE)
-            {
-                vkDestroyPipeline(pipeline->device, pipeline->pipeline, nullptr);
-            }
-            // Release pipeline layout and descriptor set layout via cache-aware helpers
-            // Guard: only release via this device's caches if the pipeline belongs to this VkDevice
-            if (pipeline->device == m_Device)
-            {
-                if (pipeline->layout != VK_NULL_HANDLE)
-                {
-                    ReleasePipelineLayoutCached(pipeline->layout);
-                }
-                if (pipeline->descriptorSetLayout != VK_NULL_HANDLE)
-                {
-                    ReleaseDescriptorSetLayoutCached(pipeline->descriptorSetLayout);
-                }
-            }
-        }
-        // Destroy using global manager
-        GameEngine::Rendering::DestroyPipeline(handle);
-        delete pipeline;
+        const RetiredPipelineObjects objects{pipeline->pipeline, pipeline->layout, pipeline->descriptorSetLayout};
+        if (InTeardown())
+            DestroyPipelineObjectsImmediate(objects);
+        else
+            QueueDeferredPipelineDestroy(objects);
     }
+    else if (pipeline->device != VK_NULL_HANDLE && pipeline->pipeline != VK_NULL_HANDLE)
+    {
+        // Another VkDevice made it: this device's queues cannot tag that device's work.
+        vkDestroyPipeline(pipeline->device, pipeline->pipeline, nullptr);
+    }
+    GameEngine::Rendering::DestroyPipeline(handle);
+    delete pipeline;
 }
 
 void VulkanDevice::DiagnoseFrameSlottedHostWrite(const VulkanBuffer& buffer) const
@@ -6831,9 +7105,15 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
                 m_FaultInjection.ConsumeLostTarget();
             }
         }
-        if (res == VK_ERROR_DEVICE_LOST && m_RecoveryEnabled)
+        // A submit that fails with another code is still a loss when a queue timeline reads more
+        // than one past its submitted value: the driver reset the GPU and did not report it.
+        const bool lossReported = res == VK_ERROR_DEVICE_LOST;
+        const bool lossUnreported =
+            !lossReported && res != VK_SUCCESS && SampleQueueTimelines().CompletedIsImpossible();
+        if ((lossReported || lossUnreported) && m_RecoveryEnabled)
         {
-            OnDeviceLostObserved("render-graph queue submit", res, /*deviceActuallyLost=*/!synthesized);
+            OnDeviceLostObserved("render-graph queue submit", res,
+                                 /*deviceActuallyLost=*/lossReported && !synthesized);
         }
     };
 
@@ -6846,20 +7126,20 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
     // Keep the lists alongside their buffers: only the lists whose buffers actually reach
     // vkQueueSubmit may be routed for retirement, and they must be routed against that submit's
     // value. Collecting them together is what keeps the two sets from drifting apart.
-    std::vector<VkCommandBuffer> cbs;
-    std::vector<VulkanCommandList*> submittedLists;
-    cbs.reserve(cmdLists.size());
-    submittedLists.reserve(cmdLists.size());
+    InlineVector<VkCommandBuffer, 8> cbs;
+    InlineVector<VulkanCommandList*, 8> submittedLists;
+    cbs.Reserve(cmdLists.size());
+    submittedLists.Reserve(cmdLists.size());
     for (auto* cl : cmdLists)
     {
         auto* vcl = dynamic_cast<VulkanCommandList*>(cl);
         if (vcl && vcl->IsReadyToSubmit())
         {
-            cbs.push_back(vcl->GetVkCommandBuffer());
-            submittedLists.push_back(vcl);
+            cbs.PushBack(vcl->GetVkCommandBuffer());
+            submittedLists.PushBack(vcl);
         }
     }
-    if (cbs.empty())
+    if (cbs.Empty())
         return true;
 
     bool touchesSwapchainPath = false;
@@ -6886,9 +7166,6 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
     }
 
     // Prefer vkQueueSubmit2 with timeline semaphores and synchronization2 when enabled; fallback to vkQueueSubmit
-    std::vector<VkSemaphoreSubmitInfo> waitInfos;
-    std::vector<VkSemaphore> binWaitSems;
-    std::vector<VkPipelineStageFlags> binWaitStages;
     bool timelinesAvailable = true;
     for (auto& w : waitSemaphores)
     {
@@ -6919,9 +7196,12 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
     PFN_vkQueueSubmit2 queueSubmit2 = GetQueueSubmit2();
     bool useSubmit2 = timelinesAvailable && SupportsSynchronization2() && queueSubmit2 && !shouldConsumeAcquire;
 
+    const std::span<VulkanCommandList* const> submittedSpan(submittedLists.begin(), submittedLists.Size());
+
     if (useSubmit2)
     {
-        waitInfos.reserve(waitSemaphores.size() + 8);
+        InlineVector<VkSemaphoreSubmitInfo, 16> waitInfos;
+        waitInfos.Reserve(waitSemaphores.size() + 2);
         // Do NOT consume imageAvailable in submit2 path (handled in legacy submit path when needed)
         for (auto& w : waitSemaphores)
         {
@@ -6931,19 +7211,19 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             info.semaphore = sem;
             info.value = w.second;
             info.stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            waitInfos.push_back(info);
+            waitInfos.PushBack(info);
         }
-        std::vector<VkCommandBufferSubmitInfo> cbInfos;
-        cbInfos.reserve(cbs.size());
+        InlineVector<VkCommandBufferSubmitInfo, 8> cbInfos;
+        cbInfos.Reserve(cbs.Size());
         for (auto cb : cbs)
         {
             VkCommandBufferSubmitInfo cbsi{};
             cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
             cbsi.commandBuffer = cb;
-            cbInfos.push_back(cbsi);
+            cbInfos.PushBack(cbsi);
         }
-        std::vector<VkSemaphoreSubmitInfo> signalInfos;
-        signalInfos.reserve(signalSemaphores.size() + 2);
+        InlineVector<VkSemaphoreSubmitInfo, 8> signalInfos;
+        signalInfos.Reserve(signalSemaphores.size() + 2);
         for (auto& s : signalSemaphores)
         {
             VkSemaphore sem = m_TimelineSemaphores[s.first.id].sem;
@@ -6952,25 +7232,25 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             info.semaphore = sem;
             info.value = s.second;
             info.stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            signalInfos.push_back(info);
+            signalInfos.PushBack(info);
         }
         // Slot for this queue's own timeline signal, so completion tracks these command buffers.
         // The value goes in once the chokepoint allocates it; the slot is dropped on a device
         // whose queue has no timeline semaphore.
-        const size_t ownSignalSlot = signalInfos.size();
+        const size_t ownSignalSlot = signalInfos.Size();
         {
             VkSemaphoreSubmitInfo sig{};
             sig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
             sig.semaphore = submitContext.TimelineSemaphore();
             sig.stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            signalInfos.push_back(sig);
+            signalInfos.PushBack(sig);
         }
 
         VkSubmitInfo2 submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-        submit.pSignalSemaphoreInfos = signalInfos.data();
-        submit.commandBufferInfoCount = (uint32_t)cbInfos.size();
-        submit.pCommandBufferInfos = cbInfos.data();
+        submit.pSignalSemaphoreInfos = signalInfos.begin();
+        submit.commandBufferInfoCount = (uint32_t)cbInfos.Size();
+        submit.pCommandBufferInfos = cbInfos.begin();
 
         // No per-frame fence here; fence is signaled in Present() barrier submit once per frame.
         // Classification runs inside the chokepoint but does not decide publication: forced
@@ -6978,11 +7258,11 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
         // value the GPU will signal would hand the same value to the next submit.
         VkResult submitRes = VK_SUCCESS;
         const QueueSubmitContext::SubmitResult submitted =
-            SubmitBatchToQueue(submitContext, submittedLists, [&](uint64_t signalValue)
+            SubmitBatchToQueue(submitContext, submittedSpan, [&](uint64_t signalValue)
         {
             signalInfos[ownSignalSlot].value = signalValue;
             submit.signalSemaphoreInfoCount =
-                (uint32_t)(signalValue != 0 ? signalInfos.size() : ownSignalSlot);
+                (uint32_t)(signalValue != 0 ? signalInfos.Size() : ownSignalSlot);
 
             const UploadWait uploadWait = PendingUploadWait(submitContext);
             if (uploadWait.Value != 0)
@@ -6992,10 +7272,10 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
                 info.semaphore = uploadWait.Semaphore;
                 info.value = uploadWait.Value;
                 info.stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-                waitInfos.push_back(info);
+                waitInfos.PushBack(info);
             }
-            submit.waitSemaphoreInfoCount = (uint32_t)waitInfos.size();
-            submit.pWaitSemaphoreInfos = waitInfos.data();
+            submit.waitSemaphoreInfoCount = (uint32_t)waitInfos.Size();
+            submit.pWaitSemaphoreInfos = waitInfos.Empty() ? nullptr : waitInfos.begin();
 
             submitRes = queueSubmit2(vkQueue, 1, &submit, VK_NULL_HANDLE);
             // Answer taken before classification, which rewrites submitRes to
@@ -7022,12 +7302,12 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
         // Legacy submit path (vkQueueSubmit) or special-case first-graphics-after-acquire.
         // IMPORTANT: we still need correct timeline waits/signals via VkTimelineSemaphoreSubmitInfo.
 
-        std::vector<VkSemaphore> waitSems;
-        std::vector<uint64_t> waitValues;
-        std::vector<VkPipelineStageFlags> waitStagesLocal;
-        waitSems.reserve(waitSemaphores.size() + 4);
-        waitValues.reserve(waitSemaphores.size() + 4);
-        waitStagesLocal.reserve(waitSemaphores.size() + 4);
+        InlineVector<VkSemaphore, 16> waitSems;
+        InlineVector<uint64_t, 16> waitValues;
+        InlineVector<VkPipelineStageFlags, 16> waitStagesLocal;
+        waitSems.Reserve(waitSemaphores.size() + 4);
+        waitValues.Reserve(waitSemaphores.size() + 4);
+        waitStagesLocal.Reserve(waitSemaphores.size() + 4);
 
         // Caller-provided timeline waits
         for (auto& w : waitSemaphores)
@@ -7035,9 +7315,9 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             auto it = m_TimelineSemaphores.find(w.first.id);
             if (it == m_TimelineSemaphores.end() || it->second.sem == VK_NULL_HANDLE || !it->second.isTimeline)
                 continue;
-            waitSems.push_back(it->second.sem);
-            waitValues.push_back(w.second);
-            waitStagesLocal.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            waitSems.PushBack(it->second.sem);
+            waitValues.PushBack(w.second);
+            waitStagesLocal.PushBack(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         }
 
         // First-graphics-after-acquire: add imageAvailable binary wait (value=0)
@@ -7046,17 +7326,17 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             VkSemaphore acquireSem = m_ImageAvailableSemaphores[m_CurrentFrame];
             if (acquireSem != VK_NULL_HANDLE)
             {
-                waitSems.push_back(acquireSem);
-                waitValues.push_back(0ull);
-                waitStagesLocal.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                waitSems.PushBack(acquireSem);
+                waitValues.PushBack(0ull);
+                waitStagesLocal.PushBack(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
                 m_WaitedOnImageAvailableThisFrame = true;
             }
         }
 
-        std::vector<VkSemaphore> signalSems;
-        std::vector<uint64_t> signalValues;
-        signalSems.reserve(signalSemaphores.size() + 2);
-        signalValues.reserve(signalSemaphores.size() + 2);
+        InlineVector<VkSemaphore, 8> signalSems;
+        InlineVector<uint64_t, 8> signalValues;
+        signalSems.Reserve(signalSemaphores.size() + 2);
+        signalValues.Reserve(signalSemaphores.size() + 2);
 
         // Caller-provided timeline signals
         for (auto& s : signalSemaphores)
@@ -7064,51 +7344,51 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             auto it = m_TimelineSemaphores.find(s.first.id);
             if (it == m_TimelineSemaphores.end() || it->second.sem == VK_NULL_HANDLE || !it->second.isTimeline)
                 continue;
-            signalSems.push_back(it->second.sem);
-            signalValues.push_back(s.second);
+            signalSems.PushBack(it->second.sem);
+            signalValues.PushBack(s.second);
         }
 
         // Slot for this queue's own timeline signal, so completion tracks these command buffers
         // (matches the submit2 path). The value goes in once the chokepoint allocates it; the
         // slot is dropped on a device whose queue has no timeline semaphore.
-        const size_t ownSignalSlot = signalSems.size();
-        signalSems.push_back(submitContext.TimelineSemaphore());
-        signalValues.push_back(0ull);
+        const size_t ownSignalSlot = signalSems.Size();
+        signalSems.PushBack(submitContext.TimelineSemaphore());
+        signalValues.PushBack(0ull);
 
         VkTimelineSemaphoreSubmitInfo tsi{};
         tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-        tsi.pSignalSemaphoreValues = signalValues.data();
+        tsi.pSignalSemaphoreValues = signalValues.begin();
 
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.pNext = &tsi;
-        submit.commandBufferCount = (uint32_t)cbs.size();
-        submit.pCommandBuffers = cbs.data();
-        submit.pSignalSemaphores = signalSems.data();
+        submit.commandBufferCount = (uint32_t)cbs.Size();
+        submit.pCommandBuffers = cbs.begin();
+        submit.pSignalSemaphores = signalSems.begin();
 
         // Classification runs inside the chokepoint but does not decide publication — see the
         // submit2 path above for why a synthesized loss must not un-publish a real signal.
         VkResult submitRes = VK_SUCCESS;
         const QueueSubmitContext::SubmitResult submitted =
-            SubmitBatchToQueue(submitContext, submittedLists, [&](uint64_t signalValue)
+            SubmitBatchToQueue(submitContext, submittedSpan, [&](uint64_t signalValue)
         {
             signalValues[ownSignalSlot] = signalValue;
-            const uint32_t signalCount = (uint32_t)(signalValue != 0 ? signalSems.size() : ownSignalSlot);
+            const uint32_t signalCount = (uint32_t)(signalValue != 0 ? signalSems.Size() : ownSignalSlot);
             tsi.signalSemaphoreValueCount = signalCount;
             submit.signalSemaphoreCount = signalCount;
 
             const UploadWait uploadWait = PendingUploadWait(submitContext);
             if (uploadWait.Value != 0)
             {
-                waitSems.push_back(uploadWait.Semaphore);
-                waitValues.push_back(uploadWait.Value);
-                waitStagesLocal.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                waitSems.PushBack(uploadWait.Semaphore);
+                waitValues.PushBack(uploadWait.Value);
+                waitStagesLocal.PushBack(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             }
-            tsi.waitSemaphoreValueCount = (uint32_t)waitValues.size();
-            tsi.pWaitSemaphoreValues = waitValues.empty() ? nullptr : waitValues.data();
-            submit.waitSemaphoreCount = (uint32_t)waitSems.size();
-            submit.pWaitSemaphores = waitSems.empty() ? nullptr : waitSems.data();
-            submit.pWaitDstStageMask = waitStagesLocal.empty() ? nullptr : waitStagesLocal.data();
+            tsi.waitSemaphoreValueCount = (uint32_t)waitValues.Size();
+            tsi.pWaitSemaphoreValues = waitValues.Empty() ? nullptr : waitValues.begin();
+            submit.waitSemaphoreCount = (uint32_t)waitSems.Size();
+            submit.pWaitSemaphores = waitSems.Empty() ? nullptr : waitSems.begin();
+            submit.pWaitDstStageMask = waitStagesLocal.Empty() ? nullptr : waitStagesLocal.begin();
 
             submitRes = vkQueueSubmit(vkQueue, 1, &submit, VK_NULL_HANDLE);
             // Answer taken before classification, which rewrites submitRes to
@@ -8008,7 +8288,7 @@ void VulkanDevice::OnDeviceLostObserved(const char* site, VkResult result, bool 
     {
         Logger::Log::Error(
             "VulkanDevice: device lost observed at {} (VkResult={}{}); rendering suppressed while recovery rebuilds the device in place",
-            site, (int)result, deviceActuallyLost ? "" : ", synthesized");
+            site, (int)result, deviceActuallyLost ? "" : ", not reported by the driver");
         // Recorded (CPU) markers run ahead of GPU execution, so this is a
         // locality hint (newest last), not a precise executed-culprit.
         Logger::Log::Error("VulkanDevice: recent GPU markers (recorded, newest last): {}",
@@ -8030,13 +8310,12 @@ void VulkanDevice::ReportDeviceFaultOnLoss(bool deviceActuallyLost)
     if (!deviceActuallyLost)
     {
         // VUID-vkGetDeviceFaultInfoEXT-device-07336: the device must be in the
-        // _lost_ state. A synthesized loss runs against a live device, so the
-        // query is undefined here and anything it returned would describe a fault
-        // that never happened.
-        m_LastDeviceFaultReport = "<not queried: loss was synthesized, device is not in the lost state>";
-        Logger::Log::Error("VulkanDevice: device-fault records NOT QUERIED — this loss was synthesized (fault "
-                           "injection or hung-escalation cap), so the device is still alive and the query would "
-                           "be invalid");
+        // _lost_ state. The driver did not report this loss, so that state is not
+        // proven and the query is undefined here.
+        m_LastDeviceFaultReport = "<not queried: the driver did not report the loss>";
+        Logger::Log::Error("VulkanDevice: device-fault records NOT QUERIED — the driver did not report this loss "
+                           "(fault injection, hung-escalation cap or an impossible queue timeline value), so the "
+                           "lost state is not proven and the query would be invalid");
         return;
     }
     if (m_FpGetDeviceFaultInfoEXT == nullptr)
@@ -8138,6 +8417,24 @@ void VulkanDevice::MaybeSurfaceHungFrame(const char* queueName, std::chrono::ste
     }
 }
 
+void VulkanDevice::RecordFrameEndTimestamp(uint64_t timestampTick)
+{
+    m_LastFrameSyncTimings.frameGpuPeriodMs = 0.0;
+    if (m_HaveReadAnyFrameEndTimestamp && m_QueryPool)
+    {
+        uint64_t deltaTicks = 0;
+        if (m_TimestampSupport.TrySpanTicks(m_LastReadFrameEndTimestamp, timestampTick,
+                                            m_GraphicsQueueFamily, deltaTicks) &&
+            deltaTicks > 0)
+        {
+            m_LastFrameSyncTimings.frameGpuPeriodMs =
+                m_QueryPool->TimestampToMs(deltaTicks);
+        }
+    }
+    m_LastReadFrameEndTimestamp = timestampTick;
+    m_HaveReadAnyFrameEndTimestamp = true;
+}
+
 // Begin a new frame: wait/reset fence for this frame index, recycle command buffers, and acquire swapchain image once
 // Reset graphics timeline value consumption marker
 // Note: We do not reset the actual timeline semaphore; we only reset the per-frame usage flags
@@ -8176,7 +8473,8 @@ bool VulkanDevice::BeginFrame()
     }
 
     // Frame serial for validation-stats first/last-occurrence stamps (relaxed atomic).
-    ValidationStatsStore::Get().NoteFrameBegin();
+    if (m_ValidationStats)
+        m_ValidationStats->NoteFrameBegin();
 
     // Fault-injection frame ordinal (zero cost when inert).
     if (m_FaultInjection.Active())
@@ -8397,14 +8695,7 @@ bool VulkanDevice::BeginFrame()
             QueryResult result{};
             if (m_QueryPool->GetTimestampResult(pendingQuery, result) && result.Available)
             {
-                if (m_HaveReadAnyFrameEndTimestamp && result.Value > m_LastReadFrameEndTimestamp)
-                {
-                    const uint64_t deltaTicks = result.Value - m_LastReadFrameEndTimestamp;
-                    m_LastFrameSyncTimings.frameGpuPeriodMs =
-                        m_QueryPool->TimestampToMs(deltaTicks);
-                }
-                m_LastReadFrameEndTimestamp = result.Value;
-                m_HaveReadAnyFrameEndTimestamp = true;
+                RecordFrameEndTimestamp(result.Value);
             }
             m_FrameEndQuery[m_CurrentFrame] = UINT32_MAX;
         }
@@ -8435,6 +8726,7 @@ bool VulkanDevice::BeginFrame()
             std::vector<SamplerHandle> samplers;
             std::vector<PersistentDescriptorBytes> descriptorBytes;
             std::vector<VkDescriptorSet> poolDescriptorSets;
+            std::vector<RetiredPipelineObjects> pipelines;
             {
                 std::lock_guard<std::mutex> lock(m_DeferredDestroyMutex);
                 buffers.swap(pq.deferredBuffers);
@@ -8443,11 +8735,14 @@ bool VulkanDevice::BeginFrame()
                 samplers.swap(pq.deferredSamplers);
                 descriptorBytes.swap(pq.deferredDescriptorBytes);
                 poolDescriptorSets.swap(pq.deferredPoolDescriptorSets);
+                pipelines.swap(pq.deferredPipelines);
             }
             for (const PersistentDescriptorBytes& bytes : descriptorBytes)
                 ReleaseDescriptorBytesImmediate(bytes);
             for (VkDescriptorSet set : poolDescriptorSets)
                 m_DsAllocator.FreePersistent(set);
+            for (const RetiredPipelineObjects& objects : pipelines)
+                DestroyPipelineObjectsImmediate(objects);
             if (s_DeferLogEnabled && !(buffers.empty() && textures.empty()) && s_DeferLogBudget-- > 0)
             {
                 Logger::Log::Info("[VulkanDefer] drain frame={} buffers={} textures={}",
@@ -8487,6 +8782,23 @@ bool VulkanDevice::BeginFrame()
     if (HasGraphicsTimelineSemaphore())
     {
         const QueueTimelineProgress progress = SampleQueueTimelines();
+        // Some drivers report a GPU reset only here: every timeline reads UINT64_MAX with
+        // VK_SUCCESS (Qualcomm 1.3.295). Such a reading is a device loss, not completed work.
+        // The frame is skipped with recovery on or off. The values are logged only on the edge into Lost.
+        if (progress.CompletedIsImpossible())
+        {
+            if (!m_Health.IsLost())
+            {
+                Logger::Log::Error(
+                    "VulkanDevice: the driver returned VK_SUCCESS with an impossible queue timeline value (completed / "
+                    "submitted: graphics {} / {}, compute {} / {}, transfer {} / {}); the GPU was reset without a "
+                    "device-lost report",
+                    progress.graphicsCompleted, progress.graphicsSubmitted, progress.computeCompleted,
+                    progress.computeSubmitted, progress.transferCompleted, progress.transferSubmitted);
+            }
+            OnDeviceLostObserved("queue timeline read", VK_SUCCESS, /*deviceActuallyLost=*/false);
+            return false;
+        }
 
         std::vector<TextureViewHandle> views;
         std::vector<TextureHandle> textures;
@@ -8494,6 +8806,7 @@ bool VulkanDevice::BeginFrame()
         std::vector<BufferHandle> buffers;
         std::vector<PersistentDescriptorBytes> descriptorBytes;
         std::vector<VkDescriptorSet> poolDescriptorSets;
+        std::vector<RetiredPipelineObjects> pipelines;
         {
             std::lock_guard<std::mutex> lock(m_DeferredDestroyMutex);
             auto partition = [&progress](auto& deferred, auto& retired)
@@ -8521,11 +8834,14 @@ bool VulkanDevice::BeginFrame()
             partition(m_DeferredBuffersTimeline, buffers);
             partition(m_DeferredDescriptorBytesTimeline, descriptorBytes);
             partition(m_DeferredPoolDescriptorSetsTimeline, poolDescriptorSets);
+            partition(m_DeferredPipelinesTimeline, pipelines);
         }
         for (const PersistentDescriptorBytes& bytes : descriptorBytes)
             ReleaseDescriptorBytesImmediate(bytes);
         for (VkDescriptorSet set : poolDescriptorSets)
             m_DsAllocator.FreePersistent(set);
+        for (const RetiredPipelineObjects& objects : pipelines)
+            DestroyPipelineObjectsImmediate(objects);
         // Views first: a live view holds a refcount on its owning image.
         for (auto h : views)
             DestroyTextureViewImmediate(h);
@@ -8653,11 +8969,6 @@ const VulkanPipelineCache::Statistics& VulkanDevice::GetVkDiskPipelineCacheStati
     return m_VkDiskPipelineCache ? m_VkDiskPipelineCache->GetStatistics() : emptyStats;
 }
 
-const IQueryPool::ProfilingStats& VulkanDevice::GetProfilingStats() const
-{
-    static IQueryPool::ProfilingStats emptyStats{};
-    return m_QueryPool ? m_QueryPool->GetProfilingStats() : emptyStats;
-}
 // Centralized present-time transition recording. Uses tracked swapchain image
 // layout instead of a render-flag heuristic so Present is robust across mixed
 // rendering paths (draw/no-draw, UI-only, etc.).
@@ -9150,9 +9461,8 @@ void VulkanDevice::Present()
             // transitions outside passes, cross-queue waits).
             if (m_QueryPool)
             {
-                auto* vkPool = dynamic_cast<VulkanQueryPool*>(m_QueryPool.get());
-                if (vkPool)
-                    m_FrameEndQuery[m_CurrentFrame] = vkPool->WriteTimestampRaw(cmd, "_FrameEnd");
+                m_FrameEndQuery[m_CurrentFrame] =
+                    m_QueryPool->WriteTimestampRaw(cmd, m_GraphicsQueueFamily, "_FrameEnd");
             }
             vkEndCommandBuffer(cmd);
             VkSubmitInfo submit{};
@@ -9454,10 +9764,9 @@ void VulkanDevice::RecordActiveWindowTargetGraphicsProgress(uint64_t graphicsTim
     if (!m_HasActiveWindowTarget || m_ActiveWindowTargetId == 0 || graphicsTimelineValue == 0)
         return;
     m_ActiveWindowTargetLastGraphicsTimelineValue = graphicsTimelineValue;
-    auto it = m_WindowTargets.find(m_ActiveWindowTargetId);
-    if (it != m_WindowTargets.end())
+    if (WindowTargetState* state = FindWindowTargetState(m_ActiveWindowTargetId))
     {
-        it->second.lastGraphicsTimelineValue = graphicsTimelineValue;
+        state->lastGraphicsTimelineValue = graphicsTimelineValue;
     }
 }
 
@@ -9466,10 +9775,9 @@ void VulkanDevice::RecordActiveWindowTargetFenceArmed(uint32_t frameIndex)
     if (!m_HasActiveWindowTarget || m_ActiveWindowTargetId == 0)
         return;
     m_ActiveWindowTargetLastArmedFrameIndex = frameIndex;
-    auto it = m_WindowTargets.find(m_ActiveWindowTargetId);
-    if (it != m_WindowTargets.end())
+    if (WindowTargetState* state = FindWindowTargetState(m_ActiveWindowTargetId))
     {
-        it->second.lastArmedFrameIndex = frameIndex;
+        state->lastArmedFrameIndex = frameIndex;
     }
 }
 
@@ -9647,13 +9955,13 @@ void VulkanDevice::TeardownAllWindowTargetsForShutdown()
         SaveActiveWindowTargetState();
     }
 
-    if (!m_WindowTargets.empty())
+    if (!m_WindowTargets.Empty())
     {
-        for (auto& kv : m_WindowTargets)
+        for (auto& entry : m_WindowTargets)
         {
-            DestroyWindowTargetState(kv.second);
+            DestroyWindowTargetState(*entry.second);
         }
-        m_WindowTargets.clear();
+        m_WindowTargets.Clear();
     }
     else
     {
@@ -9744,6 +10052,7 @@ void VulkanDevice::FlushPerFrameDeferredResourcesAfterIdle()
             std::vector<TextureHandle> textures;
             std::vector<PersistentDescriptorBytes> descriptorBytes;
             std::vector<VkDescriptorSet> poolDescriptorSets;
+            std::vector<RetiredPipelineObjects> pipelines;
             {
                 std::lock_guard<std::mutex> lock(m_DeferredDestroyMutex);
                 buffers.swap(q.deferredBuffers);
@@ -9752,11 +10061,14 @@ void VulkanDevice::FlushPerFrameDeferredResourcesAfterIdle()
                 textures.swap(q.deferredTextures);
                 descriptorBytes.swap(q.deferredDescriptorBytes);
                 poolDescriptorSets.swap(q.deferredPoolDescriptorSets);
+                pipelines.swap(q.deferredPipelines);
             }
             for (const PersistentDescriptorBytes& bytes : descriptorBytes)
                 ReleaseDescriptorBytesImmediate(bytes);
             for (VkDescriptorSet set : poolDescriptorSets)
                 m_DsAllocator.FreePersistent(set);
+            for (const RetiredPipelineObjects& objects : pipelines)
+                DestroyPipelineObjectsImmediate(objects);
             for (auto h : views)
                 if (h.IsValid())
                     DestroyTextureViewImmediate(h);
@@ -9786,6 +10098,7 @@ void VulkanDevice::FlushTimelineDeferredResourcesAfterIdle()
     std::vector<DeferredBuffer> buffers;
     std::vector<DeferredDescriptorBytes> descriptorBytes;
     std::vector<DeferredPoolDescriptorSet> poolDescriptorSets;
+    std::vector<DeferredPipeline> pipelines;
     {
         std::lock_guard<std::mutex> lock(m_DeferredDestroyMutex);
         views.swap(m_DeferredTextureViewsTimeline);
@@ -9794,11 +10107,14 @@ void VulkanDevice::FlushTimelineDeferredResourcesAfterIdle()
         buffers.swap(m_DeferredBuffersTimeline);
         descriptorBytes.swap(m_DeferredDescriptorBytesTimeline);
         poolDescriptorSets.swap(m_DeferredPoolDescriptorSetsTimeline);
+        pipelines.swap(m_DeferredPipelinesTimeline);
     }
     for (const DeferredDescriptorBytes& deferred : descriptorBytes)
         ReleaseDescriptorBytesImmediate(deferred.handle);
     for (const DeferredPoolDescriptorSet& deferred : poolDescriptorSets)
         m_DsAllocator.FreePersistent(deferred.handle);
+    for (const DeferredPipeline& deferred : pipelines)
+        DestroyPipelineObjectsImmediate(deferred.handle);
     for (const auto& dv : views)
         if (dv.handle.IsValid())
             DestroyTextureViewImmediate(dv.handle);
@@ -10094,7 +10410,21 @@ void VulkanDevice::SaveActiveWindowTargetState()
     {
         return;
     }
-    m_WindowTargets[m_ActiveWindowTargetId] = CaptureWindowTargetState();
+    StoreWindowTargetState(m_ActiveWindowTargetId, CaptureWindowTargetState());
+}
+
+VulkanDevice::WindowTargetState* VulkanDevice::FindWindowTargetState(uint64_t id) const
+{
+    const std::unique_ptr<WindowTargetState>* entry = m_WindowTargets.Find(id);
+    return entry ? entry->get() : nullptr;
+}
+
+void VulkanDevice::StoreWindowTargetState(uint64_t id, WindowTargetState&& state)
+{
+    std::unique_ptr<WindowTargetState>& entry = m_WindowTargets.GetOrInsert(id);
+    if (!entry)
+        entry = std::make_unique<WindowTargetState>();
+    *entry = std::move(state);
 }
 
 bool VulkanDevice::CreateAndActivateWindowTarget(void* windowHandle, uint32_t width, uint32_t height,
@@ -10114,10 +10444,11 @@ bool VulkanDevice::CreateAndActivateWindowTarget(void* windowHandle, uint32_t wi
     }
     ApplySwapchainPlanProperties(pending->plan);
     pending->device = m_Device;
+    pending->forceFailure = m_FaultInjection.swapchainCreateFailure;
     pending->begun = std::chrono::steady_clock::now();
 
     const uint64_t newId = m_NextWindowTargetId++;
-    m_WindowTargets[newId] = CaptureWindowTargetState();
+    StoreWindowTargetState(newId, CaptureWindowTargetState());
     m_ActiveWindowTargetId = newId;
     m_HasActiveWindowTarget = true;
     m_PendingSwapchain = pending;
@@ -10143,7 +10474,10 @@ static VkResult CreateSwapchainFromPlan(VkDevice device, const VkSwapchainCreate
 void VulkanDevice::RunPendingSwapchainCreation(PendingSwapchainCreation& pending)
 {
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-    const VkResult result = CreateSwapchainFromPlan(pending.device, pending.plan.createInfo, pending.plan.queueFamilyIndices, swapchain);
+    // A forced failure carries the code the specification gives for an implementation-specific failure.
+    const VkResult result = pending.forceFailure ? VK_ERROR_INITIALIZATION_FAILED
+                                                 : CreateSwapchainFromPlan(pending.device, pending.plan.createInfo,
+                                                                           pending.plan.queueFamilyIndices, swapchain);
     std::lock_guard lock(pending.mutex);
     pending.swapchain = swapchain;
     pending.result = result;
@@ -10188,7 +10522,7 @@ bool VulkanDevice::ResolvePendingSwapchain(std::chrono::milliseconds timeout)
     WindowTargetState failedState = CaptureWindowTargetState();
     DestroyWindowTargetState(failedState);
     ResetWindowTargetMembers();
-    m_WindowTargets.erase(failedId);
+    m_WindowTargets.Erase(failedId);
     m_ActiveWindowTargetId = 0;
     m_HasActiveWindowTarget = false;
     m_FailedWindowTargetId = failedId;
@@ -10221,10 +10555,9 @@ WindowTargetHandle VulkanDevice::CreateWindowTarget(void* windowHandle, uint32_t
 
         if (hadActive)
         {
-            auto itPrev = m_WindowTargets.find(previousActiveId);
-            if (itPrev != m_WindowTargets.end())
+            if (const WindowTargetState* previousState = FindWindowTargetState(previousActiveId))
             {
-                ApplyWindowTargetState(itPrev->second);
+                ApplyWindowTargetState(*previousState);
                 m_ActiveWindowTargetId = previousActiveId;
                 m_HasActiveWindowTarget = true;
             }
@@ -10239,14 +10572,13 @@ WindowTargetHandle VulkanDevice::CreateWindowTarget(void* windowHandle, uint32_t
     }
 
     const uint64_t newId = m_NextWindowTargetId++;
-    m_WindowTargets[newId] = CaptureWindowTargetState();
+    StoreWindowTargetState(newId, CaptureWindowTargetState());
 
     if (hadActive)
     {
-        auto itPrev = m_WindowTargets.find(previousActiveId);
-        if (itPrev != m_WindowTargets.end())
+        if (const WindowTargetState* previousState = FindWindowTargetState(previousActiveId))
         {
-            ApplyWindowTargetState(itPrev->second);
+            ApplyWindowTargetState(*previousState);
             m_ActiveWindowTargetId = previousActiveId;
             m_HasActiveWindowTarget = true;
         }
@@ -10283,12 +10615,11 @@ bool VulkanDevice::DrainWindowTarget(WindowTargetHandle target, uint64_t timeout
     }
     else
     {
-        auto it = m_WindowTargets.find(id);
-        if (it == m_WindowTargets.end())
+        state = FindWindowTargetState(id);
+        if (!state)
         {
             return false;
         }
-        state = &it->second;
     }
 
     if (m_Device == VK_NULL_HANDLE)
@@ -10373,8 +10704,8 @@ bool VulkanDevice::DestroyWindowTarget(WindowTargetHandle target)
     }
 
     const uint64_t id = target.id;
-    auto it = m_WindowTargets.find(id);
-    if (it == m_WindowTargets.end())
+    WindowTargetState* state = FindWindowTargetState(id);
+    if (!state)
     {
         return false;
     }
@@ -10386,23 +10717,23 @@ bool VulkanDevice::DestroyWindowTarget(WindowTargetHandle target)
     if (isActive)
     {
         stateToRetire = CaptureWindowTargetState();
-        m_WindowTargets.erase(it);
+        m_WindowTargets.Erase(id);
         ResetWindowTargetMembers();
         m_ActiveWindowTargetId = 0;
         m_HasActiveWindowTarget = false;
 
-        if (!m_WindowTargets.empty())
+        if (!m_WindowTargets.Empty())
         {
-            auto itNew = m_WindowTargets.begin();
-            ApplyWindowTargetState(itNew->second);
-            m_ActiveWindowTargetId = itNew->first;
+            const auto& [nextId, nextState] = *m_WindowTargets.begin();
+            ApplyWindowTargetState(*nextState);
+            m_ActiveWindowTargetId = nextId;
             m_HasActiveWindowTarget = true;
         }
     }
     else
     {
-        stateToRetire = std::move(it->second);
-        m_WindowTargets.erase(it);
+        stateToRetire = std::move(*state);
+        m_WindowTargets.Erase(id);
     }
 
     const uint64_t retireTimelineValue =
@@ -10428,8 +10759,8 @@ bool VulkanDevice::SetActiveWindowTarget(WindowTargetHandle target)
     }
 
     const uint64_t id = target.id;
-    auto it = m_WindowTargets.find(id);
-    if (it == m_WindowTargets.end())
+    const WindowTargetState* state = FindWindowTargetState(id);
+    if (!state)
     {
         return false;
     }
@@ -10445,7 +10776,7 @@ bool VulkanDevice::SetActiveWindowTarget(WindowTargetHandle target)
         SaveActiveWindowTargetState();
     }
 
-    ApplyWindowTargetState(it->second);
+    ApplyWindowTargetState(*state);
     m_ActiveWindowTargetId = id;
     m_HasActiveWindowTarget = true;
     return true;
@@ -10467,9 +10798,8 @@ uint32_t VulkanDevice::GetFrameIndexForWindowTarget(WindowTargetHandle target) c
     const uint64_t id = target.id;
     if (m_HasActiveWindowTarget && m_ActiveWindowTargetId == id)
         return m_ActiveWindowTargetFrameIndex;
-    auto it = m_WindowTargets.find(id);
-    if (it != m_WindowTargets.end())
-        return it->second.frameIndex;
+    if (const WindowTargetState* state = FindWindowTargetState(id))
+        return state->frameIndex;
     return m_CurrentFrame;
 }
 
@@ -10552,15 +10882,15 @@ bool VulkanDevice::GetWindowTargetSize(WindowTargetHandle target, uint32_t& outW
     {
         return GetSwapchainSize(outWidth, outHeight);
     }
-    auto it = m_WindowTargets.find(id);
-    if (it == m_WindowTargets.end())
+    const WindowTargetState* state = FindWindowTargetState(id);
+    if (!state)
     {
         outWidth = 0;
         outHeight = 0;
         return false;
     }
-    outWidth = it->second.swapchainExtent.width;
-    outHeight = it->second.swapchainExtent.height;
+    outWidth = state->swapchainExtent.width;
+    outHeight = state->swapchainExtent.height;
     return (outWidth > 0 && outHeight > 0);
 }
 
@@ -10791,6 +11121,18 @@ void VulkanDevice::ShutdownVMA()
 #ifdef RENDERING_HAS_VMA
     if (m_VmaAllocator)
     {
+        // The registries move out under the lock, so the totals return to zero with them.
+        FastHashMap<void*, VmaBufferRecord> strayBuffers;
+        FastHashMap<void*, VmaImageRecord> strayImages;
+        {
+            std::lock_guard<std::mutex> lock(m_ResourceTrackingMutex);
+            strayBuffers.swap(m_VmaBufferAllocs);
+            strayImages.swap(m_VmaImageAllocs);
+            m_VmaBufferBytes.store(0, std::memory_order_relaxed);
+            m_VmaImageBytes.store(0, std::memory_order_relaxed);
+            m_VmaBufferCount.store(0, std::memory_order_relaxed);
+            m_VmaImageCount.store(0, std::memory_order_relaxed);
+        }
         // DEBUG guards: By this point, all tracked resources should be destroyed.
         // If registries still contain entries, warn (we will still force-destroy for safety).
 #if defined(DEBUG) || defined(_DEBUG)
@@ -10802,12 +11144,12 @@ void VulkanDevice::ShutdownVMA()
                 m_LiveTextures.size(),
                 m_LiveSamplers.size());
         }
-        if (!m_VmaBufferAllocs.empty() || !m_VmaImageAllocs.empty())
+        if (!strayBuffers.empty() || !strayImages.empty())
         {
             Logger::Log::Warning(
                 "[VMA Shutdown] Raw VMA allocation registries not empty (buffers={}, images={}). Forcing cleanup.",
-                m_VmaBufferAllocs.size(),
-                m_VmaImageAllocs.size());
+                strayBuffers.size(),
+                strayImages.size());
         }
         if (!m_DirectMemoryAllocations.empty())
         {
@@ -10816,35 +11158,23 @@ void VulkanDevice::ShutdownVMA()
         }
 #endif
         // Defensive sweep: destroy any VMA-backed buffers/images that escaped normal tracking
-        if (!m_VmaBufferAllocs.empty() || !m_VmaImageAllocs.empty())
+        for (const auto& [allocation, record] : strayBuffers)
         {
-            for (auto& kv : m_VmaBufferAllocs)
-            {
-                VmaAllocation alloc = static_cast<VmaAllocation>(kv.first);
-                VkBuffer buf = kv.second;
-                if (buf != VK_NULL_HANDLE && alloc)
-                {
-                    vmaDestroyBuffer(AsVmaAllocator(m_VmaAllocator), buf, alloc);
-                }
-            }
-            m_VmaBufferAllocs.clear();
-            for (auto& kv : m_VmaImageAllocs)
-            {
-                VmaAllocation alloc = static_cast<VmaAllocation>(kv.first);
-                VkImage img = kv.second;
-                if (img != VK_NULL_HANDLE && alloc)
-                {
-                    vmaDestroyImage(AsVmaAllocator(m_VmaAllocator), img, alloc);
-                }
-            }
-            m_VmaImageAllocs.clear();
+            if (record.Buffer != VK_NULL_HANDLE && allocation)
+                vmaDestroyBuffer(AsVmaAllocator(m_VmaAllocator), record.Buffer, static_cast<VmaAllocation>(allocation));
+        }
+        for (const auto& [allocation, record] : strayImages)
+        {
+            if (record.Image != VK_NULL_HANDLE && allocation)
+                vmaDestroyImage(AsVmaAllocator(m_VmaAllocator), record.Image, static_cast<VmaAllocation>(allocation));
         }
 
         // Debug: print live allocation stats before shutdown to catch leaks in tests
         VmaTotalStatistics stats{};
         vmaCalculateStatistics(AsVmaAllocator(m_VmaAllocator), &stats);
         // Detailed leak diagnostics (gated behind env var to avoid JSON spam)
-        if (IsEnvEnabled("GE_DUMP_VMA_STATS") || IsEnvEnabled("GE_VMA_DUMP"))
+        if (GameEngine::Platform::EnvironmentSwitchEnabled("GE_DUMP_VMA_STATS", false) ||
+            GameEngine::Platform::EnvironmentSwitchEnabled("GE_VMA_DUMP", false))
         {
             char* statsStr = nullptr;
             vmaBuildStatsString(AsVmaAllocator(m_VmaAllocator), &statsStr, VK_TRUE);
@@ -10875,20 +11205,12 @@ size_t VulkanDevice::DebugGetAllocationCount() const
 
 size_t VulkanDevice::DebugGetBufferRegistryCount() const
 {
-#ifdef RENDERING_HAS_VMA
-    return m_VmaBufferAllocs.size();
-#else
-    return 0;
-#endif
+    return m_VmaBufferCount.load(std::memory_order_relaxed);
 }
 
 size_t VulkanDevice::DebugGetImageRegistryCount() const
 {
-#ifdef RENDERING_HAS_VMA
-    return m_VmaImageAllocs.size();
-#else
-    return 0;
-#endif
+    return m_VmaImageCount.load(std::memory_order_relaxed);
 }
 
 size_t VulkanDevice::DebugGetAllocatedBytes() const
@@ -10906,44 +11228,56 @@ size_t VulkanDevice::DebugGetAllocatedBytes() const
 
 size_t VulkanDevice::DebugGetTextureBytes() const
 {
-#ifdef RENDERING_HAS_VMA
-    if (!m_VmaAllocator)
-        return 0;
-    size_t total = 0;
-    for (const auto& kv : m_VmaImageAllocs)
-    {
-        VmaAllocation alloc = static_cast<VmaAllocation>(kv.first);
-        if (!alloc)
-            continue;
-        VmaAllocationInfo info{};
-        vmaGetAllocationInfo(AsVmaAllocator(m_VmaAllocator), alloc, &info);
-        total += static_cast<size_t>(info.size);
-    }
-    return total;
-#else
-    return 0;
-#endif
+    return static_cast<size_t>(m_VmaImageBytes.load(std::memory_order_relaxed));
 }
 
 size_t VulkanDevice::DebugGetBufferBytes() const
 {
-#ifdef RENDERING_HAS_VMA
-    if (!m_VmaAllocator)
-        return 0;
-    size_t total = 0;
-    for (const auto& kv : m_VmaBufferAllocs)
-    {
-        VmaAllocation alloc = static_cast<VmaAllocation>(kv.first);
-        if (!alloc)
-            continue;
-        VmaAllocationInfo info{};
-        vmaGetAllocationInfo(AsVmaAllocator(m_VmaAllocator), alloc, &info);
-        total += static_cast<size_t>(info.size);
-    }
-    return total;
-#else
-    return 0;
-#endif
+    return static_cast<size_t>(m_VmaBufferBytes.load(std::memory_order_relaxed));
+}
+
+void VulkanDevice::RegisterVmaBufferLocked(void* allocation, VkBuffer buffer, uint64_t bytes)
+{
+    if (allocation == nullptr)
+        return;
+    const bool inserted = m_VmaBufferAllocs.try_emplace(allocation, VmaBufferRecord{buffer, bytes}).second;
+    assert(inserted && "a VMA buffer allocation is registered twice");
+    if (!inserted)
+        return;
+    m_VmaBufferBytes.fetch_add(bytes, std::memory_order_relaxed);
+    m_VmaBufferCount.store(m_VmaBufferAllocs.size(), std::memory_order_relaxed);
+}
+
+void VulkanDevice::UnregisterVmaBufferLocked(void* allocation)
+{
+    const auto it = m_VmaBufferAllocs.find(allocation);
+    if (it == m_VmaBufferAllocs.end())
+        return;
+    m_VmaBufferBytes.fetch_sub(it->second.Bytes, std::memory_order_relaxed);
+    m_VmaBufferAllocs.erase(it);
+    m_VmaBufferCount.store(m_VmaBufferAllocs.size(), std::memory_order_relaxed);
+}
+
+void VulkanDevice::RegisterVmaImageLocked(void* allocation, VkImage image, uint64_t bytes)
+{
+    if (allocation == nullptr)
+        return;
+    const bool inserted = m_VmaImageAllocs.try_emplace(allocation, VmaImageRecord{image, bytes}).second;
+    assert(inserted && "a VMA image allocation is registered twice");
+    if (!inserted)
+        return;
+    m_VmaImageBytes.fetch_add(bytes, std::memory_order_relaxed);
+    m_VmaImageCount.store(m_VmaImageAllocs.size(), std::memory_order_relaxed);
+}
+
+void VulkanDevice::UnregisterVmaImageLocked(void* allocation)
+{
+    const auto it = m_VmaImageAllocs.find(allocation);
+    if (it == m_VmaImageAllocs.end())
+        return;
+    m_VmaImageBytes.fetch_sub(it->second.Bytes, std::memory_order_relaxed);
+    m_VmaImageAllocs.erase(it);
+    m_VmaImageCount.store(m_VmaImageAllocs.size(), std::memory_order_relaxed);
 }
 
 static TextureFormat FromVkFormat(VkFormat f); // defined below; used here for the VRAM list
@@ -11009,6 +11343,7 @@ void VulkanDevice::UpdateResourcePoolHighWater()
     bump(m_ResourcePoolHighWater.deferredTextures, s.deferredTextures);
     bump(m_ResourcePoolHighWater.deferredTextureViews, s.deferredTextureViews);
     bump(m_ResourcePoolHighWater.deferredSamplers, s.deferredSamplers);
+    bump(m_ResourcePoolHighWater.deferredPipelines, s.deferredPipelines);
     bump(m_ResourcePoolHighWater.deferredStagingBuffers, s.deferredStagingBuffers);
     bump(m_ResourcePoolHighWater.liveBuffers, s.liveBuffers);
     bump(m_ResourcePoolHighWater.liveTextures, s.liveTextures);
@@ -11030,7 +11365,7 @@ void VulkanDevice::MaybeLogLiveBufferBreakdown()
 
     const size_t sampleBudget = 200000;
     const size_t step = std::max<size_t>(1, liveCount / sampleBudget);
-    std::unordered_map<std::string, size_t> counts;
+    FastHashMap<std::string, size_t> counts;
     counts.reserve(std::min<size_t>(liveCount / step, 4096));
 
     for (size_t i = 0; i < liveCount; i += step)
@@ -11081,7 +11416,7 @@ void VulkanDevice::LogResourcePoolHighWater(const char* reason) const
         return;
     const ResourcePoolStats current = GetResourcePoolStats();
     Logger::Log::Info(
-        "[VulkanPools][{}] current cmd(free={},used={}) deferred(B/T/V/S)={}/{}/{}/{} staging={} live(B/T/V)={}/{}/{} dsPools(T/P)={}/{} | high-water cmd(free={},used={}) deferred(B/T/V/S)={}/{}/{}/{} staging={} live(B/T/V)={}/{}/{} dsPools(T/P)={}/{}",
+        "[VulkanPools][{}] current cmd(free={},used={}) deferred(B/T/V/S/P)={}/{}/{}/{}/{} staging={} live(B/T/V)={}/{}/{} dsPools(T/P)={}/{} | high-water cmd(free={},used={}) deferred(B/T/V/S/P)={}/{}/{}/{}/{} staging={} live(B/T/V)={}/{}/{} dsPools(T/P)={}/{}",
         reason ? reason : "snapshot",
         current.cmdBuffersFree,
         current.cmdBuffersUsed,
@@ -11089,6 +11424,7 @@ void VulkanDevice::LogResourcePoolHighWater(const char* reason) const
         current.deferredTextures,
         current.deferredTextureViews,
         current.deferredSamplers,
+        current.deferredPipelines,
         current.deferredStagingBuffers,
         current.liveBuffers,
         current.liveTextures,
@@ -11101,6 +11437,7 @@ void VulkanDevice::LogResourcePoolHighWater(const char* reason) const
         m_ResourcePoolHighWater.deferredTextures,
         m_ResourcePoolHighWater.deferredTextureViews,
         m_ResourcePoolHighWater.deferredSamplers,
+        m_ResourcePoolHighWater.deferredPipelines,
         m_ResourcePoolHighWater.deferredStagingBuffers,
         m_ResourcePoolHighWater.liveBuffers,
         m_ResourcePoolHighWater.liveTextures,
@@ -11126,6 +11463,7 @@ IDevice::ResourcePoolStats VulkanDevice::GetResourcePoolStats() const
                 s.deferredTextures += pq.deferredTextures.size();
                 s.deferredTextureViews += pq.deferredTextureViews.size();
                 s.deferredSamplers += pq.deferredSamplers.size();
+                s.deferredPipelines += pq.deferredPipelines.size();
             };
             addQueue(fr.graphics);
             addQueue(fr.compute);
@@ -11135,6 +11473,7 @@ IDevice::ResourcePoolStats VulkanDevice::GetResourcePoolStats() const
         s.deferredTextures += m_DeferredTexturesTimeline.size();
         s.deferredTextureViews += m_DeferredTextureViewsTimeline.size();
         s.deferredSamplers += m_DeferredSamplersTimeline.size();
+        s.deferredPipelines += m_DeferredPipelinesTimeline.size();
     }
     // Staging buffers have worker-thread producers (SubmitTextureUploads, UpdateBuffer),
     // so the size read takes their guard rather than racing the push. The scope closes
@@ -11198,22 +11537,6 @@ void VulkanDevice::CleanupDirectMemoryAllocations()
     }
     m_DirectMemoryAllocations.clear();
 }
-
-ResourceManager* VulkanDevice::GetResourceManager()
-{
-    // Create ResourceManager instance if not already created
-    if (!m_ResourceManager)
-    {
-        m_ResourceManager = std::make_unique<ResourceManager>(this);
-    }
-    return m_ResourceManager.get();
-}
-
-// Debug events are now inline no-ops in the header
-
-// GPU timeline profiling removed - use external profiling tools instead
-
-// EndTimestamp method removed
 
 // GetTimestamp method removed
 
@@ -11288,7 +11611,9 @@ bool VulkanDevice::CreateSwapchain(uint32_t width, uint32_t height)
     if (!PrepareSwapchain(width, height, plan))
         return false;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-    const VkResult result = CreateSwapchainFromPlan(m_Device, plan.createInfo, plan.queueFamilyIndices, swapchain);
+    const VkResult result = m_FaultInjection.swapchainCreateFailure
+                                ? VK_ERROR_INITIALIZATION_FAILED
+                                : CreateSwapchainFromPlan(m_Device, plan.createInfo, plan.queueFamilyIndices, swapchain);
     if (result != VK_SUCCESS)
     {
         Logger::Log::Error("Failed to create swapchain! Error: {} ({})", VkResultToString(result), static_cast<int>(result));
@@ -12025,6 +12350,8 @@ static TextureFormat FromVkFormat(VkFormat f)
     // 16-bit float/integer
     case VK_FORMAT_R16_SFLOAT:
         return TextureFormat::R16_FLOAT;
+    case VK_FORMAT_R16_UNORM:
+        return TextureFormat::R16_UNORM;
     case VK_FORMAT_R16G16_SFLOAT:
         return TextureFormat::R16G16_FLOAT;
     case VK_FORMAT_R16_UINT:
@@ -12197,9 +12524,8 @@ TextureFormat VulkanDevice::GetWindowTargetSwapchainFormat(WindowTargetHandle ta
         return TextureFormat::Unknown;
     if (m_HasActiveWindowTarget && m_ActiveWindowTargetId == target.id)
         return FromVkFormat(m_SwapchainImageFormat);
-    auto it = m_WindowTargets.find(target.id);
-    if (it != m_WindowTargets.end())
-        return FromVkFormat(it->second.swapchainImageFormat);
+    if (const WindowTargetState* state = FindWindowTargetState(target.id))
+        return FromVkFormat(state->swapchainImageFormat);
     return TextureFormat::Unknown;
 }
 
@@ -12264,21 +12590,6 @@ bool VulkanDevice::GetSwapchainSize(uint32_t& outWidth, uint32_t& outHeight) con
     return false;
 }
 
-// Simple 64-bit hash helpers for caches (file-scope)
-static uint64_t Hash64(uint64_t x)
-{
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
-}
-static uint64_t CombineHash(uint64_t a, uint64_t b)
-{
-    return Hash64(a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2)));
-}
-
 VkRenderPass VulkanDevice::GetOrCreateRenderPass(
     uint32_t colorCount,
     const VkFormat* colorFormats,
@@ -12302,23 +12613,23 @@ VkRenderPass VulkanDevice::GetOrCreateRenderPass(
     const uint32_t resolvedSamples = ResolveSupportedSampleCount(requestedSamples, usageFlags);
     LogSampleCountFallbackIfNeeded(requestedSamples, resolvedSamples, usageFlags);
 
-    // Build a compact hash key
-    uint64_t key = colorCount;
+    uint64_t key = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, colorCount);
     for (uint32_t i = 0; i < colorCount; ++i)
     {
-        uint64_t f = static_cast<uint64_t>(colorFormats[i]);
-        uint64_t l = static_cast<uint64_t>(colorLoadOps[i]);
-        uint64_t s = static_cast<uint64_t>(colorStoreOps[i]);
-        key = CombineHash(key, (f << 32) ^ (l << 8) ^ s);
+        key = Hashing::Fnv1a64Value(key, colorFormats[i]);
+        key = Hashing::Fnv1a64Value(key, colorLoadOps[i]);
+        key = Hashing::Fnv1a64Value(key, colorStoreOps[i]);
     }
-    key = CombineHash(key, hasDepth ? 1 : 0);
+    key = Hashing::Fnv1a64Value(key, hasDepth);
     if (hasDepth)
     {
-        key = CombineHash(key, static_cast<uint64_t>(depthFormat));
-        key = CombineHash(key, (static_cast<uint64_t>(depthLoadOp) << 8) ^ static_cast<uint64_t>(depthStoreOp));
-        key = CombineHash(key, (static_cast<uint64_t>(stencilLoadOp) << 8) ^ static_cast<uint64_t>(stencilStoreOp));
+        key = Hashing::Fnv1a64Value(key, depthFormat);
+        key = Hashing::Fnv1a64Value(key, depthLoadOp);
+        key = Hashing::Fnv1a64Value(key, depthStoreOp);
+        key = Hashing::Fnv1a64Value(key, stencilLoadOp);
+        key = Hashing::Fnv1a64Value(key, stencilStoreOp);
     }
-    key = CombineHash(key, resolvedSamples);
+    key = Hashing::Fnv1a64Value(key, resolvedSamples);
 
     auto it = m_RenderPassCache.find(key);
     if (it != m_RenderPassCache.end())
@@ -12422,15 +12733,10 @@ VkFramebuffer VulkanDevice::GetOrCreateFramebuffer(
     uint32_t width,
     uint32_t height)
 {
-
-    // Simple hash combining renderPass pointer and views + dims
-    uint64_t key = reinterpret_cast<uint64_t>(renderPass);
-    key = CombineHash(key, width);
-    key = CombineHash(key, height);
-    for (uint32_t i = 0; i < attachmentCount; ++i)
-    {
-        key = CombineHash(key, reinterpret_cast<uint64_t>(attachmentViews[i]));
-    }
+    uint64_t key = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, renderPass);
+    key = Hashing::Fnv1a64Value(key, width);
+    key = Hashing::Fnv1a64Value(key, height);
+    key = Hashing::Fnv1a64Values(key, std::span(attachmentViews, attachmentCount));
 
     auto it = m_FramebufferCache.find(key);
     if (it != m_FramebufferCache.end())
@@ -12619,6 +12925,12 @@ bool VulkanDevice::FindPipelinePushConstantRangeId(PipelineHandle pipeline, cons
     return false;
 }
 
+bool VulkanDevice::ClaimFirstPushConstantRefusalReport(PipelineHandle pipeline, uint32_t rangeIndex)
+{
+    std::lock_guard<std::mutex> lock(m_PushConstantRefusalReportsMutex);
+    return m_PushConstantRefusalReports.Insert({pipeline.id, rangeIndex});
+}
+
 VkPipelineLayout VulkanDevice::GetPipelineLayout(PipelineHandle handle) const
 {
     if (const VulkanPipeline* pipeline = GetVulkanPipelineConst(handle))
@@ -12685,13 +12997,23 @@ bool VulkanDevice::AcquireNextImage(uint32_t& imageIndex)
 
     // Use Vulkan swapchain image acquisition with a small timeout to keep UI responsive during window moves/resizes
     const uint64_t kAcquireTimeoutNanoseconds = 16ull * 1000ull * 1000ull; // ~16 ms
-    VkResult result = vkAcquireNextImageKHR(
-        m_Device,
-        m_Swapchain,
-        kAcquireTimeoutNanoseconds,
-        m_ImageAvailableSemaphores[m_CurrentFrame], // Signal when image is available
-        VK_NULL_HANDLE,                             // No fence
-        &imageIndex);
+    // A forced timeout makes no driver call, so no semaphore is signaled, as after a real timeout.
+    VkResult result = VK_TIMEOUT;
+    if (m_FaultInjection.acquireTimeoutAt > 0 &&
+        m_FaultInjection.ShouldForceAcquireTimeout(++m_FaultAcquireCallCounter))
+    {
+        Logger::Log::Warning("VulkanDevice: [fault-injection] forcing VK_TIMEOUT on acquire {}", m_FaultAcquireCallCounter);
+    }
+    else
+    {
+        result = vkAcquireNextImageKHR(
+            m_Device,
+            m_Swapchain,
+            kAcquireTimeoutNanoseconds,
+            m_ImageAvailableSemaphores[m_CurrentFrame], // Signal when image is available
+            VK_NULL_HANDLE,                             // No fence
+            &imageIndex);
+    }
 
     const auto t1 = std::chrono::high_resolution_clock::now();
     m_LastFrameSyncTimings.acquireMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -12843,11 +13165,10 @@ bool VulkanDevice::PresentImage(uint32_t imageIndex)
                     m_ActiveWindowTargetPresentFenceArmed = true;
                     if (m_HasActiveWindowTarget && m_ActiveWindowTargetId != 0)
                     {
-                        auto it = m_WindowTargets.find(m_ActiveWindowTargetId);
-                        if (it != m_WindowTargets.end())
+                        if (WindowTargetState* state = FindWindowTargetState(m_ActiveWindowTargetId))
                         {
-                            it->second.presentFenceArmed = true;
-                            it->second.presentCompleteFence = m_ActiveWindowTargetPresentCompleteFence;
+                            state->presentFenceArmed = true;
+                            state->presentCompleteFence = m_ActiveWindowTargetPresentCompleteFence;
                         }
                     }
                 }
@@ -12877,9 +13198,8 @@ bool VulkanDevice::PresentImage(uint32_t imageIndex)
         m_ActiveWindowTargetFrameIndex = (m_ActiveWindowTargetFrameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
         if (m_HasActiveWindowTarget && m_ActiveWindowTargetId != 0)
         {
-            auto it = m_WindowTargets.find(m_ActiveWindowTargetId);
-            if (it != m_WindowTargets.end())
-                it->second.frameIndex = m_ActiveWindowTargetFrameIndex;
+            if (WindowTargetState* state = FindWindowTargetState(m_ActiveWindowTargetId))
+                state->frameIndex = m_ActiveWindowTargetFrameIndex;
         }
         // A present can succeed on a swapchain its acquire reported as suboptimal;
         // the surface still no longer matches it.
@@ -13141,8 +13461,64 @@ VkShaderModule VulkanDevice::CreateShaderModule(const std::vector<char>& code)
     return shaderModule;
 }
 
-VkShaderModule VulkanDevice::CreateShaderModuleFromBytes(const std::vector<uint8_t>& code)
+namespace
 {
+// The stage as the refusal line and the module-failure line name it.
+std::string_view ShaderStageName(VkShaderStageFlagBits stage)
+{
+    switch (stage)
+    {
+    case VK_SHADER_STAGE_VERTEX_BIT:
+        return "vertex";
+    case VK_SHADER_STAGE_FRAGMENT_BIT:
+        return "fragment";
+    case VK_SHADER_STAGE_COMPUTE_BIT:
+        return "compute";
+    case VK_SHADER_STAGE_MESH_BIT_EXT:
+        return "mesh";
+    default:
+        return "unknown-stage";
+    }
+}
+
+// How a log line names the pipeline it is about. An empty name is a pipeline with no DebugName.
+std::string PipelineLabel(std::string_view pipelineName)
+{
+    return pipelineName.empty() ? std::string("A pipeline with no DebugName")
+                                : std::format("Pipeline '{}'", pipelineName);
+}
+} // namespace
+
+std::string VulkanDevice::FormatShaderFloat64Refusal(std::string_view pipelineName, VkShaderStageFlagBits stage,
+                                                     bool compatibilityProfileClearedIt)
+{
+    const std::string_view cause = compatibilityProfileClearedIt
+                                       ? "the compatibility profile (GE_FORCE_COMPAT=1) switches 64-bit floats off"
+                                       : "this GPU does not support them (Vulkan feature shaderFloat64)";
+    const std::string_view lastResort = compatibilityProfileClearedIt ? ", or run without GE_FORCE_COMPAT" : "";
+    return std::format("{}: the {} shader uses 64-bit floats, and {}. The pipeline is not created. Read "
+                       "device.GetCapabilities().supportsShaderFloat64 and select a version of the shader that uses "
+                       "32-bit floats{}.",
+                       PipelineLabel(pipelineName), ShaderStageName(stage), cause, lastResort);
+}
+
+VkShaderModule VulkanDevice::CreateShaderModuleFromBytes(const std::vector<uint8_t>& code, const char* pipelineName,
+                                                         VkShaderStageFlagBits stage)
+{
+    if (!m_Capabilities.supportsShaderFloat64)
+    {
+        const std::optional<std::vector<uint32_t>> spirv = ReadSpirvWords(code);
+        if (spirv && SpirvDeclaresCapability(*spirv, Spirv::kCapabilityFloat64))
+        {
+            // The device turns the feature on whenever the GPU has it, so a GPU that has it lost it to the profile.
+            VkPhysicalDeviceFeatures features{};
+            vkGetPhysicalDeviceFeatures(m_PhysicalDevice, &features);
+            Logger::Log::Error("{}", FormatShaderFloat64Refusal(pipelineName ? pipelineName : "", stage,
+                                                                features.shaderFloat64 == VK_TRUE));
+            return VK_NULL_HANDLE;
+        }
+    }
+
     // Ensure 4-byte alignment of SPIR-V words per Vulkan spec
     const size_t byteCount = code.size();
     const size_t wordCount = (byteCount + 3) / 4;
@@ -13162,9 +13538,9 @@ VkShaderModule VulkanDevice::CreateShaderModuleFromBytes(const std::vector<uint8
     VkResult result = vkCreateShaderModule(m_Device, &createInfo, nullptr, &shaderModule);
     if (result != VK_SUCCESS)
     {
-        Logger::Log::Error("vkCreateShaderModule failed (FromBytes) codeSize={} VkResult={}",
-                           (uint32_t)createInfo.codeSize,
-                           (int)result);
+        Logger::Log::Error("{}: the {} shader module was not created (VkResult {}).",
+                           PipelineLabel(pipelineName ? pipelineName : ""), ShaderStageName(stage),
+                           static_cast<int>(result));
         return VK_NULL_HANDLE;
     }
     return shaderModule;
@@ -13187,7 +13563,7 @@ VulkanDevice::PipelineCreationResult VulkanDevice::CreateVulkanPipelineFromDesc(
     if (desc.specializationConstants && !desc.specializationConstants->IsEmpty())
     {
         const auto& entries = desc.specializationConstants->GetEntries();
-        specializationEntries.reserve(entries.size());
+        specializationEntries.reserve(entries.Size());
         for (const auto& kv : entries)
         {
             const auto& entry = kv.second;
@@ -13361,10 +13737,10 @@ VulkanDevice::PipelineCreationResult VulkanDevice::CreateVulkanPipelineFromDesc(
     colorBlending.logicOpEnable = desc.colorBlendState.logicOpEnable ? VK_TRUE : VK_FALSE;
     colorBlending.attachmentCount = static_cast<uint32_t>(colorBlendAttachments.size());
     colorBlending.pAttachments = colorBlendAttachments.data();
-    colorBlending.blendConstants[0] = desc.colorBlendState.blendConstants[0];
-    colorBlending.blendConstants[1] = desc.colorBlendState.blendConstants[1];
-    colorBlending.blendConstants[2] = desc.colorBlendState.blendConstants[2];
-    colorBlending.blendConstants[3] = desc.colorBlendState.blendConstants[3];
+    colorBlending.blendConstants[0] = desc.colorBlendState.blendConstants.r;
+    colorBlending.blendConstants[1] = desc.colorBlendState.blendConstants.g;
+    colorBlending.blendConstants[2] = desc.colorBlendState.blendConstants.b;
+    colorBlending.blendConstants[3] = desc.colorBlendState.blendConstants.a;
     auto syncColorBlendAttachmentCount = [&](uint32_t colorCount)
     {
         while (colorBlendAttachments.size() < colorCount)
@@ -14059,6 +14435,20 @@ VkDescriptorSetLayout VulkanDevice::CreateVulkanDescriptorSetLayout(const Descri
 
 // Proper descriptor set management methods
 
+namespace
+{
+// A copy of `layout` for the descriptor update checks, with every name cleared: the names belong to the
+// caller and can die before the layout cache entry that keeps the copy.
+std::shared_ptr<const DescriptorSetLayoutDesc> MakeCheckedLayout(const DescriptorSetLayoutDesc& layout)
+{
+    auto checked = std::make_shared<DescriptorSetLayoutDesc>(layout);
+    checked->debugName = nullptr;
+    for (DescriptorBinding& binding : checked->bindings)
+        binding.debugName = nullptr;
+    return checked;
+}
+} // namespace
+
 DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& desc)
 {
     // Validate: empty layouts produce sets with 0 descriptors, which causes VUIDs on bind
@@ -14080,14 +14470,24 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
     }
 
     // Look up the per-layout DB eligibility recorded at layout-creation time.
-    // UAB layouts (e.g. the bindless texture array) are forced onto the pool
-    // path even when the device is DB-enabled; the cache mirrors that decision.
+    // On a DB-enabled device every layout is eligible; layout creation strips UAB there.
+    // The set shares the entry's checked layout: the set and the cache each own it, so
+    // either one can go first, a device rebuild included.
     bool layoutDescriptorBufferEligible = false;
+    std::shared_ptr<const DescriptorSetLayoutDesc> checkedLayout;
     {
         std::lock_guard<std::mutex> lock(m_LayoutCacheMutex);
         auto itEntry = m_SetLayoutCache.find(layoutKey);
         if (itEntry != m_SetLayoutCache.end())
+        {
             layoutDescriptorBufferEligible = itEntry->second.descriptorBufferEligible;
+            if (DescriptorValidationActive())
+            {
+                if (!itEntry->second.checkedLayout)
+                    itEntry->second.checkedLayout = MakeCheckedLayout(desc.layout);
+                checkedLayout = itEntry->second.checkedLayout;
+            }
+        }
     }
 
     // Descriptor-buffer fast path: if the layout is DB-eligible and the runtime flag
@@ -14113,9 +14513,9 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
         entry.layout = layout;
         entry.frameSlot = persistent ? kPersistentFrameSlot : m_CurrentFrame.load(std::memory_order_relaxed);
         entry.poolInstance = m_DescriptorBufferPool->InstanceId();
-        if (desc.debugName) entry.debugName = desc.debugName;
-        if (DescriptorValidationActive())
-            entry.layoutDesc = desc.layout;
+        if (desc.debugName)
+            std::string_view(desc.debugName).copy(entry.debugName.data(), entry.debugName.size() - 1);
+        entry.layoutDesc = std::move(checkedLayout);
         {
             std::unique_lock lock(m_DescriptorBufferSetsMutex);
             m_DescriptorBufferSets.emplace(id, std::move(entry));
@@ -14127,17 +14527,18 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
     const bool needsUpdateAfterBind = (desc.poolFlags & DescriptorPoolFlags::UpdateAfterBind) != DescriptorPoolFlags::None;
     VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
     if (desc.transient)
-        descriptorSet = m_DsAllocator.AllocateTransient(layout, desc.debugName);
+        descriptorSet = m_DsAllocator.AllocateTransient(layout);
     else if (needsUpdateAfterBind)
-        descriptorSet = m_DsAllocator.AllocatePersistentUpdateAfterBind(layout, desc.debugName);
+        descriptorSet = m_DsAllocator.AllocatePersistentUpdateAfterBind(layout);
     else
-        descriptorSet = m_DsAllocator.AllocatePersistent(layout, desc.debugName);
+        descriptorSet = m_DsAllocator.AllocatePersistent(layout);
     if (descriptorSet == VK_NULL_HANDLE)
     {
         Logger::Log::Error("VulkanDevice: Failed to allocate descriptor set (allocator)");
         ReleaseDescriptorSetLayoutCached(layout);
         return INVALID_HANDLE;
     }
+    SetVkObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET, reinterpret_cast<uint64_t>(descriptorSet), desc.debugName);
 
     // Track layout and live set for cleanup and double-free prevention.
     // Transient descriptor sets must not enter these maps: they're bulk-reset each
@@ -14150,7 +14551,8 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
         {
             std::lock_guard<std::mutex> lock(m_DescriptorSetLayoutsMutex);
             m_DescriptorSetLayouts[descriptorSet] = layout;
-            m_DescriptorSetLayoutDescs[descriptorSet] = desc.layout;
+            if (DescriptorValidationActive())
+                m_DescriptorSetLayoutDescs[descriptorSet] = desc.layout;
         }
         {
             std::lock_guard<std::mutex> lock(m_LiveDescriptorSetsMutex);
@@ -14160,7 +14562,7 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
     else if (DescriptorValidationActive())
     {
         std::lock_guard<std::mutex> lock(m_DescriptorSetLayoutsMutex);
-        m_TransientDescriptorSetLayoutDescs[m_CurrentFrame][descriptorSet] = desc.layout;
+        m_TransientDescriptorSetLayoutDescs[m_CurrentFrame][descriptorSet] = std::move(checkedLayout);
     }
 
     // Return descriptor set as handle (DestroyDescriptorSet frees a persistent set and its layout)
@@ -14454,54 +14856,68 @@ VkImageView VulkanDevice::GetVkImageView(TextureViewHandle handle)
     return pView ? *pView : VK_NULL_HANDLE;
 }
 
-bool VulkanDevice::TryGetDescriptorLayoutDescForValidation(DescriptorSetHandle handle, DescriptorSetLayoutDesc& out)
+bool VulkanDevice::ValidateDescriptorUpdates(DescriptorSetHandle handle, std::span<const DescriptorSetUpdate> updates)
 {
+    if (!DescriptorValidationActive())
+        return true;
+
     if (IsDescriptorBufferHandle(handle))
     {
         std::shared_lock lock(m_DescriptorBufferSetsMutex);
         auto it = m_DescriptorBufferSets.find(handle.id);
-        if (it == m_DescriptorBufferSets.end() || it->second.layoutDesc.bindings.empty())
-            return false;
-        out = it->second.layoutDesc;
-        return true;
+        if (it == m_DescriptorBufferSets.end() || !it->second.layoutDesc)
+            return true;
+        const char* setName = it->second.debugName[0] == '\0' ? "<unnamed>" : it->second.debugName.data();
+        return ValidateDescriptorUpdatesAgainstLayout(*it->second.layoutDesc, "set", setName, updates);
     }
 
     VkDescriptorSet vkSet = reinterpret_cast<VkDescriptorSet>(handle.id);
     if (vkSet == VK_NULL_HANDLE)
-        return false;
+        return true;
     std::lock_guard<std::mutex> lock(m_DescriptorSetLayoutsMutex);
     auto it = m_DescriptorSetLayoutDescs.find(vkSet);
     if (it != m_DescriptorSetLayoutDescs.end() && !it->second.bindings.empty())
     {
-        out = it->second;
-        return true;
+        const char* layoutName = it->second.debugName ? it->second.debugName : "<unnamed>";
+        return ValidateDescriptorUpdatesAgainstLayout(it->second, "layout", layoutName, updates);
     }
     // Transient sets live in per-frame-slot maps. Set pointers are partitioned by
     // slot-specific pools, so at most one slot map can contain a given pointer.
     for (const auto& slotMap : m_TransientDescriptorSetLayoutDescs)
     {
         auto itT = slotMap.find(vkSet);
-        if (itT != slotMap.end() && !itT->second.bindings.empty())
-        {
-            out = itT->second;
-            return true;
-        }
+        if (itT != slotMap.end() && itT->second)
+            return ValidateDescriptorUpdatesAgainstLayout(*itT->second, "a per-frame pool set", nullptr, updates);
     }
-    return false;
+    return true;
+}
+
+bool VulkanDevice::ValidateDescriptorUpdatesAgainstLayout(const DescriptorSetLayoutDesc& layoutDesc,
+                                                          const char* ownerKind, const char* ownerName,
+                                                          std::span<const DescriptorSetUpdate> updates) const
+{
+    for (const DescriptorSetUpdate& update : updates)
+    {
+        if (!ValidateDescriptorUpdateAgainstLayout(layoutDesc, ownerKind, ownerName, update))
+            return false;
+    }
+    return true;
 }
 
 bool VulkanDevice::ValidateDescriptorUpdateAgainstLayout(const DescriptorSetLayoutDesc& layoutDesc,
+                                                         const char* ownerKind, const char* ownerName,
                                                          const DescriptorSetUpdate& update) const
 {
     auto itB = std::find_if(layoutDesc.bindings.begin(), layoutDesc.bindings.end(), [&](const DescriptorBinding& b)
                             { return b.binding == update.binding; });
     if (itB == layoutDesc.bindings.end())
     {
-        const char* layoutName = layoutDesc.debugName ? layoutDesc.debugName : "<unnamed>";
-        Logger::Log::Error(
-            "VulkanDevice: UpdateDescriptorSet binding not found in layout: {} (layout='{}')",
-            update.binding,
-            layoutName);
+        if (ownerName)
+            Logger::Log::Error("VulkanDevice: UpdateDescriptorSet binding not found in layout: {} ({} '{}')",
+                               update.binding, ownerKind, ownerName);
+        else
+            Logger::Log::Error("VulkanDevice: UpdateDescriptorSet binding not found in layout: {} ({})",
+                               update.binding, ownerKind);
         assert(false && "Descriptor update: binding not found in layout");
         return false;
     }
@@ -14594,6 +15010,54 @@ static void LogDroppedIncompleteDescriptorWrite(const VkDescriptorImageInfo& inf
         info.imageView != VK_NULL_HANDLE ? "live" : "NULL");
 }
 
+// The bytes a uniform or storage buffer descriptor binds, for every write path. A requested range
+// of 0 or VK_WHOLE_SIZE binds from the offset to the end, and a longer range is clamped to the end.
+// 0 means no byte is left to bind: Vulkan has no valid descriptor for that, so the write is dropped.
+static VkDeviceSize ResolveBufferDescriptorRange(VkDeviceSize bufferSize, VkDeviceSize offset,
+                                                 VkDeviceSize requestedRange) noexcept
+{
+    const VkDeviceSize remaining = bufferSize > offset ? bufferSize - offset : 0;
+    return requestedRange == 0 ? remaining : std::min(requestedRange, remaining);
+}
+
+// The requested range of element `element`; 0 (the whole buffer) when the update gives none.
+static VkDeviceSize GetRequestedBufferRange(const DescriptorSetUpdate& update, size_t element) noexcept
+{
+    return element < update.bufferRanges.size() ? static_cast<VkDeviceSize>(update.bufferRanges[element]) : 0;
+}
+
+// Fills `bufferInfo` from element `element` of a pool buffer write. Returns false, with an error, when the
+// handle does not resolve or no byte is left to bind. The pool array is positional, so the caller then
+// drops the whole write: a skipped element would move every later element one slot down.
+static bool FillPoolBufferDescriptorInfo(const DescriptorSetUpdate& update, size_t element, const VulkanBuffer* buffer,
+                                         VkDescriptorBufferInfo& bufferInfo)
+{
+    const uint32_t arrayElement = update.arrayElement + static_cast<uint32_t>(element);
+    if (!buffer)
+    {
+        Logger::Log::Error("VulkanDevice: dropping buffer descriptor write (binding={}, arrayElement={}, type={}): "
+                           "buffer handle {} did not resolve: the handle is empty or its buffer was destroyed. No "
+                           "element of the write is written. Write the handle of a live buffer",
+                           update.binding, arrayElement, static_cast<int>(update.type),
+                           static_cast<uint64_t>(update.buffers[element].id));
+        return false;
+    }
+    bufferInfo = {};
+    bufferInfo.buffer = buffer->buffer;
+    bufferInfo.offset = element < update.bufferOffsets.size() ? update.bufferOffsets[element] : 0;
+    bufferInfo.range = ResolveBufferDescriptorRange(buffer->size, bufferInfo.offset, GetRequestedBufferRange(update, element));
+    if (bufferInfo.range == 0)
+    {
+        Logger::Log::Error(
+            "VulkanDevice: dropping buffer descriptor write (binding={}, arrayElement={}, type={}): offset {} is "
+            "at or past the end of the {}-byte buffer, so no byte is left to bind. No element of the write is "
+            "written. Bind an offset inside the buffer",
+            update.binding, arrayElement, static_cast<int>(update.type), bufferInfo.offset, buffer->size);
+        return false;
+    }
+    return true;
+}
+
 void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const DescriptorSetUpdate& update)
 {
     // Reachable from ECS extraction workers (bindless image-binding updates);
@@ -14604,15 +15068,8 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
     // the single choke point for descriptor writes: the pool path below, and the
     // descriptor-buffer path, which writes raw bytes at binding offsets and would
     // otherwise scribble into the adjacent set's bytes on an array overflow.
-    if (DescriptorValidationActive())
-    {
-        DescriptorSetLayoutDesc layoutDesc{};
-        if (TryGetDescriptorLayoutDescForValidation(descriptorSet, layoutDesc) &&
-            !ValidateDescriptorUpdateAgainstLayout(layoutDesc, update))
-        {
-            return; // validated no-op
-        }
-    }
+    if (!ValidateDescriptorUpdates(descriptorSet, std::span(&update, 1)))
+        return; // validated no-op
 
     // Descriptor-buffer handle? Route to DB write path.
     if (IsDescriptorBufferHandle(descriptorSet))
@@ -14632,9 +15089,13 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
         return;
     }
 
-    std::vector<VkWriteDescriptorSet> writes;
-    std::vector<VkDescriptorBufferInfo> bufferInfos;
-    std::vector<VkDescriptorImageInfo> imageInfos;
+    // The info arrays live on the calling thread's scratch until vkUpdateDescriptorSets has copied them.
+    // One update makes at most two writes: its buffers, and an acceleration-structure or image write by its type.
+    Memory::ScratchScope scratch;
+    std::array<VkWriteDescriptorSet, 2> writes;
+    size_t writeCount = 0;
+    size_t bufferCount = 0;
+    size_t imageCount = 0;
     // Set by the image cases below when an element's handles do not resolve; the
     // whole write is then abandoned (see LogDroppedIncompleteDescriptorWrite).
     bool dropImageWrite = false;
@@ -14642,7 +15103,6 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
     // Acceleration structures are chained through pNext rather than carried in
     // a pBufferInfo/pImageInfo array, so both the handle array and the chained
     // struct must stay alive until vkUpdateDescriptorSets at the end.
-    std::vector<VkAccelerationStructureKHR> accelStructs;
     VkWriteDescriptorSetAccelerationStructureKHR accelWrite{};
     if (update.type == DescriptorType::AccelerationStructure)
     {
@@ -14654,7 +15114,9 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                 update.binding);
             return;
         }
-        accelStructs.reserve(update.accelerationStructures.size());
+        const std::span<VkAccelerationStructureKHR> accelStructs =
+            scratch.AllocateArrayForOverwrite<VkAccelerationStructureKHR>(update.accelerationStructures.size());
+        size_t accelCount = 0;
         for (const TlasSlotHandle slot : update.accelerationStructures)
         {
             const VkAccelerationStructureKHR as = m_AccelerationStructures->GetTlasVkHandle(slot);
@@ -14670,12 +15132,12 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                     update.binding, slot.id);
                 return;
             }
-            accelStructs.push_back(as);
+            accelStructs[accelCount++] = as;
         }
-        if (!accelStructs.empty())
+        if (accelCount > 0)
         {
             accelWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
-            accelWrite.accelerationStructureCount = static_cast<uint32_t>(accelStructs.size());
+            accelWrite.accelerationStructureCount = static_cast<uint32_t>(accelCount);
             accelWrite.pAccelerationStructures = accelStructs.data();
 
             VkWriteDescriptorSet write{};
@@ -14686,22 +15148,22 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
             write.dstArrayElement = update.arrayElement;
             write.descriptorCount = accelWrite.accelerationStructureCount;
             write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-            writes.push_back(write);
+            writes[writeCount++] = write;
         }
     }
 
     // Prepare buffer descriptors
     if (!update.buffers.empty())
     {
-        bufferInfos.reserve(update.buffers.size());
-        for (size_t i = 0; i < update.buffers.size(); ++i)
+        const std::span<VkDescriptorBufferInfo> bufferInfos =
+            scratch.AllocateArrayForOverwrite<VkDescriptorBufferInfo>(update.buffers.size());
+        for (size_t element = 0; element < update.buffers.size(); ++element)
         {
-            VulkanBuffer* buffer = GetVulkanBuffer(update.buffers[i]);
-            if (!buffer)
+            VulkanBuffer* buffer = GetVulkanBuffer(update.buffers[element]);
+            if (!FillPoolBufferDescriptorInfo(update, element, buffer, bufferInfos[bufferCount]))
             {
-                Logger::Log::Error("VulkanDevice: Invalid buffer handle in descriptor set update (handle.id={}, binding={}, type={})",
-                    static_cast<uint64_t>(update.buffers[i].id), update.binding, static_cast<int>(update.type));
-                continue;
+                bufferCount = 0;
+                break;
             }
 
 #ifndef NDEBUG
@@ -14714,37 +15176,23 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                     Logger::Log::Warning(
                         "VulkanDevice: DescriptorSet binding buffer as UniformBuffer without Uniform usage. handle={}, "
                         "debugName='{}', usageBits=0x{:X}",
-                        (uint64_t)update.buffers[i],
+                        (uint64_t)update.buffers[element],
                         buffer->debugName.c_str(),
                         usageBits);
                 }
             }
 #endif
-
-            VkDescriptorBufferInfo bufferInfo{};
-            bufferInfo.buffer = buffer->buffer;
-            bufferInfo.offset = i < update.bufferOffsets.size() ? update.bufferOffsets[i] : 0;
-            const VkDeviceSize remaining =
-                buffer->size > bufferInfo.offset ? buffer->size - bufferInfo.offset : 0;
-            // A descriptor's range must be non-zero
-            // (VUID-VkDescriptorBufferInfo-range-00341), so a requested size of 0
-            // — the public API's "bind the whole buffer" — becomes VK_WHOLE_SIZE
-            // rather than a literal zero range.
-            if (i < update.bufferRanges.size() && update.bufferRanges[i] > 0)
-                bufferInfo.range = std::min<VkDeviceSize>(update.bufferRanges[i], remaining);
-            else
-                bufferInfo.range = VK_WHOLE_SIZE;
-            bufferInfos.push_back(bufferInfo);
+            ++bufferCount;
         }
 
-        if (!bufferInfos.empty())
+        if (bufferCount > 0)
         {
             VkWriteDescriptorSet write{};
             write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             write.dstSet = vkDescriptorSet;
             write.dstBinding = update.binding;
             write.dstArrayElement = update.arrayElement;
-            write.descriptorCount = static_cast<uint32_t>(bufferInfos.size());
+            write.descriptorCount = static_cast<uint32_t>(bufferCount);
             write.pBufferInfo = bufferInfos.data();
 
             // Convert descriptor type
@@ -14761,7 +15209,7 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                 break;
             }
 
-            writes.push_back(write);
+            writes[writeCount++] = write;
         }
     }
 
@@ -14771,7 +15219,7 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
     {
         const bool useViews = !update.textureViews.empty();
         const size_t count = useViews ? update.textureViews.size() : update.textures.size();
-        imageInfos.reserve(count);
+        const std::span<VkDescriptorImageInfo> imageInfos = scratch.AllocateArrayForOverwrite<VkDescriptorImageInfo>(count);
         for (size_t i = 0; i < count; ++i)
         {
             VkDescriptorImageInfo ii{};
@@ -14830,25 +15278,26 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                 dropImageWrite = true;
                 break;
             }
-            imageInfos.push_back(ii);
+            imageInfos[imageCount++] = ii;
         }
-        if (!imageInfos.empty() && !dropImageWrite)
+        if (imageCount > 0 && !dropImageWrite)
         {
             VkWriteDescriptorSet w{};
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w.dstSet = vkDescriptorSet;
             w.dstBinding = update.binding;
             w.dstArrayElement = update.arrayElement;
-            w.descriptorCount = static_cast<uint32_t>(imageInfos.size());
+            w.descriptorCount = static_cast<uint32_t>(imageCount);
             w.pImageInfo = imageInfos.data();
             w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            writes.push_back(w);
+            writes[writeCount++] = w;
         }
     }
     // Case B: Sampler(s) only
     else if (update.type == DescriptorType::Sampler && !update.samplers.empty())
     {
-        imageInfos.reserve(update.samplers.size());
+        const std::span<VkDescriptorImageInfo> imageInfos =
+            scratch.AllocateArrayForOverwrite<VkDescriptorImageInfo>(update.samplers.size());
         for (size_t i = 0; i < update.samplers.size(); ++i)
         {
             VkDescriptorImageInfo ii{};
@@ -14861,19 +15310,19 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                 dropImageWrite = true;
                 break;
             }
-            imageInfos.push_back(ii);
+            imageInfos[imageCount++] = ii;
         }
-        if (!imageInfos.empty() && !dropImageWrite)
+        if (imageCount > 0 && !dropImageWrite)
         {
             VkWriteDescriptorSet w{};
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w.dstSet = vkDescriptorSet;
             w.dstBinding = update.binding;
             w.dstArrayElement = update.arrayElement;
-            w.descriptorCount = static_cast<uint32_t>(imageInfos.size());
+            w.descriptorCount = static_cast<uint32_t>(imageCount);
             w.pImageInfo = imageInfos.data();
             w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-            writes.push_back(w);
+            writes[writeCount++] = w;
         }
     }
     // Case C: Combined image sampler(s)
@@ -14881,7 +15330,7 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
     {
         const bool useViews = !update.textureViews.empty();
         const size_t count = useViews ? update.textureViews.size() : update.textures.size();
-        imageInfos.reserve(count);
+        const std::span<VkDescriptorImageInfo> imageInfos = scratch.AllocateArrayForOverwrite<VkDescriptorImageInfo>(count);
         for (size_t i = 0; i < count; ++i)
         {
             VkDescriptorImageInfo ii{};
@@ -14953,19 +15402,19 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                 dropImageWrite = true;
                 break;
             }
-            imageInfos.push_back(ii);
+            imageInfos[imageCount++] = ii;
         }
-        if (!imageInfos.empty() && !dropImageWrite)
+        if (imageCount > 0 && !dropImageWrite)
         {
             VkWriteDescriptorSet w{};
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w.dstSet = vkDescriptorSet;
             w.dstBinding = update.binding;
             w.dstArrayElement = update.arrayElement;
-            w.descriptorCount = static_cast<uint32_t>(imageInfos.size());
+            w.descriptorCount = static_cast<uint32_t>(imageCount);
             w.pImageInfo = imageInfos.data();
             w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes.push_back(w);
+            writes[writeCount++] = w;
         }
     }
     // Case D: Storage image(s)
@@ -14973,7 +15422,7 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
     {
         const bool useViews = !update.textureViews.empty();
         const size_t count = useViews ? update.textureViews.size() : update.textures.size();
-        imageInfos.reserve(count);
+        const std::span<VkDescriptorImageInfo> imageInfos = scratch.AllocateArrayForOverwrite<VkDescriptorImageInfo>(count);
         for (size_t i = 0; i < count; ++i)
         {
             VkDescriptorImageInfo ii{};
@@ -15000,27 +15449,27 @@ void VulkanDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const 
                 dropImageWrite = true;
                 break;
             }
-            imageInfos.push_back(ii);
+            imageInfos[imageCount++] = ii;
         }
-        if (!imageInfos.empty() && !dropImageWrite)
+        if (imageCount > 0 && !dropImageWrite)
         {
             VkWriteDescriptorSet w{};
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w.dstSet = vkDescriptorSet;
             w.dstBinding = update.binding;
             w.dstArrayElement = update.arrayElement;
-            w.descriptorCount = static_cast<uint32_t>(imageInfos.size());
+            w.descriptorCount = static_cast<uint32_t>(imageCount);
             w.pImageInfo = imageInfos.data();
             w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            writes.push_back(w);
+            writes[writeCount++] = w;
         }
     }
 
     // Update descriptor sets
-    if (!writes.empty())
+    if (writeCount > 0)
     {
-        WatchCheckDescriptorWrites(writes.data(), static_cast<uint32_t>(writes.size()));
-        vkUpdateDescriptorSets(m_Device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        WatchCheckDescriptorWrites(writes.data(), static_cast<uint32_t>(writeCount));
+        vkUpdateDescriptorSets(m_Device, static_cast<uint32_t>(writeCount), writes.data(), 0, nullptr);
     }
 }
 
@@ -15032,22 +15481,28 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
     // Same rebuild exclusion as UpdateDescriptorSet (see there).
     DeviceRebuildSharedGuard rebuildGuard(*this, DeviceRebuildSharedGuard::Kind::Access);
 
+    // The batch writes no acceleration structure into a pool set. Refuse such a batch before the layout check, so that
+    // no write is lost without a message. The descriptor-buffer path below writes the type.
+    if (!IsDescriptorBufferHandle(descriptorSet))
+    {
+        for (const auto& u : updates)
+        {
+            if (u.type != DescriptorType::AccelerationStructure)
+                continue;
+            Logger::Log::Error("VulkanDevice: UpdateDescriptorSetBatch does not write acceleration structures (binding {}); "
+                               "write them with UpdateDescriptorSet or UpdateAccelerationStructureBinding",
+                               u.binding);
+            assert(false && "Descriptor batch: write acceleration structures with UpdateDescriptorSet");
+            return;
+        }
+    }
+
     // Same choke point as UpdateDescriptorSet: fetch the layout metadata once and
     // check every update in the batch. Any violation drops the whole batch as a
     // validated no-op — the entries are typically interdependent (one set's
     // bindings), so partially applying them would leave the set inconsistent.
-    if (DescriptorValidationActive())
-    {
-        DescriptorSetLayoutDesc layoutDesc{};
-        if (TryGetDescriptorLayoutDescForValidation(descriptorSet, layoutDesc))
-        {
-            for (const auto& u : updates)
-            {
-                if (!ValidateDescriptorUpdateAgainstLayout(layoutDesc, u))
-                    return; // validated no-op
-            }
-        }
-    }
+    if (!ValidateDescriptorUpdates(descriptorSet, updates))
+        return; // validated no-op
 
     if (IsDescriptorBufferHandle(descriptorSet))
     {
@@ -15072,12 +15527,17 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
             totalImgEntries += !u.textureViews.empty() ? u.textureViews.size() : u.textures.size();
     }
 
-    std::vector<VkDescriptorBufferInfo> bufferInfos;
-    bufferInfos.reserve(totalBufEntries);
-    std::vector<VkDescriptorImageInfo> imageInfos;
-    imageInfos.reserve(totalImgEntries);
-    std::vector<VkWriteDescriptorSet> writes;
-    writes.reserve(updates.size());
+    // The arrays live on the calling thread's scratch until vkUpdateDescriptorSets has copied them. The totals
+    // bound what the loop fills: one write for each update, and its elements.
+    Memory::ScratchScope scratch;
+    const std::span<VkDescriptorBufferInfo> bufferInfos =
+        scratch.AllocateArrayForOverwrite<VkDescriptorBufferInfo>(totalBufEntries);
+    const std::span<VkDescriptorImageInfo> imageInfos =
+        scratch.AllocateArrayForOverwrite<VkDescriptorImageInfo>(totalImgEntries);
+    const std::span<VkWriteDescriptorSet> writes = scratch.AllocateArrayForOverwrite<VkWriteDescriptorSet>(updates.size());
+    size_t bufferCount = 0;
+    size_t imageCount = 0;
+    size_t writeCount = 0;
 
     for (const auto& update : updates)
     {
@@ -15086,48 +15546,41 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
             if (update.buffers.empty())
                 continue;
 
-            const size_t startIdx = bufferInfos.size();
+            const size_t firstBufferInfo = bufferCount;
             uint32_t count = 0;
-            for (size_t i = 0; i < update.buffers.size(); ++i)
+            for (size_t element = 0; element < update.buffers.size(); ++element)
             {
-                VulkanBuffer* buf = GetVulkanBuffer(update.buffers[i]);
-                if (!buf)
-                    continue;
-                VkDescriptorBufferInfo bi{};
-                bi.buffer = buf->buffer;
-                bi.offset = i < update.bufferOffsets.size() ? update.bufferOffsets[i] : 0;
-                const VkDeviceSize remaining =
-                    buf->size > bi.offset ? buf->size - bi.offset : 0;
-                // Same non-zero range rule as the single-binding path above
-                // (VUID-VkDescriptorBufferInfo-range-00341).
-                if (i < update.bufferRanges.size() && update.bufferRanges[i] > 0)
-                    bi.range = std::min<VkDeviceSize>(update.bufferRanges[i], remaining);
-                else
-                    bi.range = VK_WHOLE_SIZE;
-                bufferInfos.push_back(bi);
+                if (!FillPoolBufferDescriptorInfo(update, element, GetVulkanBuffer(update.buffers[element]),
+                                                  bufferInfos[bufferCount]))
+                {
+                    bufferCount = firstBufferInfo;
+                    count = 0;
+                    break;
+                }
+                ++bufferCount;
                 ++count;
             }
 
             if (count > 0)
             {
-                VkWriteDescriptorSet w{};
-                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w.dstSet = vkSet;
-                w.dstBinding = update.binding;
-                w.dstArrayElement = update.arrayElement;
-                w.descriptorCount = count;
-                w.pBufferInfo = bufferInfos.data() + startIdx;
-                w.descriptorType = (update.type == DescriptorType::StorageBuffer)
-                                       ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                                       : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-                writes.push_back(w);
+                VkWriteDescriptorSet write{};
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.dstSet = vkSet;
+                write.dstBinding = update.binding;
+                write.dstArrayElement = update.arrayElement;
+                write.descriptorCount = count;
+                write.pBufferInfo = bufferInfos.data() + firstBufferInfo;
+                write.descriptorType = (update.type == DescriptorType::StorageBuffer)
+                                           ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                           : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                writes[writeCount++] = write;
             }
         }
         else if (update.type == DescriptorType::Sampler)
         {
             if (update.samplers.empty())
                 continue;
-            const size_t startIdx = imageInfos.size();
+            const size_t startIdx = imageCount;
             bool dropImageWrite = false;
             for (size_t i = 0; i < update.samplers.size(); ++i)
             {
@@ -15141,11 +15594,11 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
                     dropImageWrite = true;
                     break;
                 }
-                imageInfos.push_back(ii);
+                imageInfos[imageCount++] = ii;
             }
             if (dropImageWrite)
             {
-                imageInfos.resize(startIdx);
+                imageCount = startIdx;
                 continue;
             }
             VkWriteDescriptorSet w{};
@@ -15156,7 +15609,7 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
             w.descriptorCount = static_cast<uint32_t>(update.samplers.size());
             w.pImageInfo = imageInfos.data() + startIdx;
             w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-            writes.push_back(w);
+            writes[writeCount++] = w;
         }
         else
         {
@@ -15164,7 +15617,7 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
             const size_t srcCount = useViews ? update.textureViews.size() : update.textures.size();
             if (srcCount == 0)
                 continue;
-            const size_t startIdx = imageInfos.size();
+            const size_t startIdx = imageCount;
             uint32_t count = 0;
             bool dropImageWrite = false;
             for (size_t i = 0; i < srcCount; ++i)
@@ -15234,12 +15687,12 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
                     dropImageWrite = true;
                     break;
                 }
-                imageInfos.push_back(ii);
+                imageInfos[imageCount++] = ii;
                 ++count;
             }
             if (dropImageWrite)
             {
-                imageInfos.resize(startIdx);
+                imageCount = startIdx;
                 continue;
             }
             if (count > 0)
@@ -15258,15 +15711,15 @@ void VulkanDevice::UpdateDescriptorSetBatch(DescriptorSetHandle descriptorSet, s
                 case DescriptorType::StorageImage:       w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; break;
                 default:                                 w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; break;
                 }
-                writes.push_back(w);
+                writes[writeCount++] = w;
             }
         }
     }
 
-    if (!writes.empty())
+    if (writeCount > 0)
     {
-        WatchCheckDescriptorWrites(writes.data(), static_cast<uint32_t>(writes.size()));
-        vkUpdateDescriptorSets(m_Device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        WatchCheckDescriptorWrites(writes.data(), static_cast<uint32_t>(writeCount));
+        vkUpdateDescriptorSets(m_Device, static_cast<uint32_t>(writeCount), writes.data(), 0, nullptr);
     }
 }
 
@@ -15290,9 +15743,7 @@ VulkanDevice::LookupDescriptorBufferSet(DescriptorSetHandle handle)
         return out;
     // Shared lock: lets parallel-recording workers resolve handles concurrently.
     // Writers (CreateDescriptorSet emplace, BeginFrameReset purge, swapchain-
-    // recreate purge) take the exclusive lock. Copying only the POD fields
-    // (alloc / layout / frameSlot) under the lock avoids the std::string copy
-    // that used to happen per-draw on bind — see the Lookup struct comment.
+    // recreate purge) take the exclusive lock. Only the POD fields are copied.
     std::shared_lock lock(m_DescriptorBufferSetsMutex);
     auto it = m_DescriptorBufferSets.find(handle.id);
     if (it == m_DescriptorBufferSets.end())
@@ -15312,7 +15763,7 @@ std::string VulkanDevice::DescriptorBufferSetDebugName(DescriptorSetHandle handl
     auto it = m_DescriptorBufferSets.find(handle.id);
     if (it == m_DescriptorBufferSets.end())
         return "<unknown>";
-    return it->second.debugName.empty() ? "<unnamed>" : it->second.debugName;
+    return it->second.debugName[0] == '\0' ? "<unnamed>" : std::string(it->second.debugName.data());
 }
 
 void VulkanDevice::CleanupVulkan()
@@ -15652,6 +16103,8 @@ void VulkanDevice::CleanupVulkan()
             vkDestroyInstance(m_Instance, nullptr);
         }
         m_DebugMessenger = VK_NULL_HANDLE;
+        // After the messenger is destroyed: the store is its user data.
+        m_ValidationStats.reset();
         m_Instance = VK_NULL_HANDLE;
     }
 }
@@ -15746,17 +16199,14 @@ VkDescriptorSetLayout VulkanDevice::GetOrCreateDescriptorSetLayoutCached(const D
     // FNV-1a 64-bit hash of the layout description. UAB and non-UAB variants of
     // otherwise-identical bindings hash differently because per-binding flags
     // are mixed in.
-    uint64_t key = 1469598103934665603ull;
-    auto mix = [&](uint64_t x)
-    { key ^= x; key *= 1099511628211ull; };
-    mix(static_cast<uint64_t>(layoutDesc.bindings.size()));
-    for (const auto& b : layoutDesc.bindings)
+    uint64_t key = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, layoutDesc.bindings.size());
+    for (const auto& binding : layoutDesc.bindings)
     {
-        mix(static_cast<uint64_t>(b.binding));
-        mix(static_cast<uint64_t>(b.type));
-        mix(static_cast<uint64_t>(b.count));
-        mix(static_cast<uint64_t>(b.shaderStages));
-        mix(static_cast<uint64_t>(b.flags));
+        key = Hashing::Fnv1a64Value(key, binding.binding);
+        key = Hashing::Fnv1a64Value(key, binding.type);
+        key = Hashing::Fnv1a64Value(key, binding.count);
+        key = Hashing::Fnv1a64Value(key, binding.shaderStages);
+        key = Hashing::Fnv1a64Value(key, binding.flags);
     }
     outKey = key;
 
@@ -15794,21 +16244,17 @@ VkPipelineLayout VulkanDevice::GetOrCreatePipelineLayoutCached(const std::vector
     // same key. vkCreatePipelineLayout is fast (no compilation).
     std::lock_guard<std::mutex> lock(m_LayoutCacheMutex);
 
-    uint64_t key = 1469598103934665603ull; // FNV-1a 64
-    auto mix = [&](uint64_t x)
-    { key ^= x; key *= 1099511628211ull; };
-    mix(static_cast<uint64_t>(setLayouts.size()));
-    for (auto l : setLayouts)
+    uint64_t key = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, setLayouts.size());
+    for (auto setLayout : setLayouts)
     {
-        auto itKey = m_SetLayoutReverse.find(l);
-        uint64_t lk = (itKey != m_SetLayoutReverse.end()) ? itKey->second : reinterpret_cast<uint64_t>(l);
-        mix(lk);
+        auto itKey = m_SetLayoutReverse.find(setLayout);
+        uint64_t setLayoutKey = (itKey != m_SetLayoutReverse.end()) ? itKey->second : reinterpret_cast<uint64_t>(setLayout);
+        key = Hashing::Fnv1a64Value(key, setLayoutKey);
     }
-    mix(static_cast<uint64_t>(pushConstantSize));
-    mix(static_cast<uint64_t>(pushConstantStagesMask));
+    key = Hashing::Fnv1a64Value(key, pushConstantSize);
+    key = Hashing::Fnv1a64Value(key, pushConstantStagesMask);
     outKey = key;
-    // See note in the vector-overload: descriptor-buffer eligibility is carried by the
-    // set layout's DESCRIPTOR_BUFFER_BIT_EXT flag; no pipeline-layout flag exists.
+    // The key holds no descriptor-buffer field: see the note in the overload with push ranges.
 
     auto it = m_PipelineLayoutCache.find(key);
     if (it != m_PipelineLayoutCache.end())
@@ -15875,33 +16321,26 @@ VkPipelineLayout VulkanDevice::GetOrCreatePipelineLayoutCached(const std::vector
     // Hold the lock across lookup + create + insert (same rationale as above).
     std::lock_guard<std::mutex> lock(m_LayoutCacheMutex);
 
-    uint64_t key = 1469598103934665603ull; // FNV-1a 64
-    auto mix = [&](uint64_t x)
-    { key ^= x; key *= 1099511628211ull; };
-    mix(static_cast<uint64_t>(setLayouts.size()));
-    for (auto l : setLayouts)
+    uint64_t key = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, setLayouts.size());
+    for (auto setLayout : setLayouts)
     {
-        auto itKey = m_SetLayoutReverse.find(l);
-        uint64_t lk = (itKey != m_SetLayoutReverse.end()) ? itKey->second : reinterpret_cast<uint64_t>(l);
-        mix(lk);
+        auto itKey = m_SetLayoutReverse.find(setLayout);
+        uint64_t setLayoutKey = (itKey != m_SetLayoutReverse.end()) ? itKey->second : reinterpret_cast<uint64_t>(setLayout);
+        key = Hashing::Fnv1a64Value(key, setLayoutKey);
     }
-    mix(static_cast<uint64_t>(pushRanges.size()));
+    key = Hashing::Fnv1a64Value(key, pushRanges.size());
     VkShaderStageFlags unionStages = 0;
     uint32_t totalSize = 0;
-    for (const auto& r : pushRanges)
+    for (const auto& range : pushRanges)
     {
-        unionStages |= r.stageFlags;
-        totalSize = std::max(totalSize, r.offset + r.size);
+        unionStages |= range.stageFlags;
+        totalSize = std::max(totalSize, range.offset + range.size);
     }
-    mix(static_cast<uint64_t>(unionStages));
-    mix(static_cast<uint64_t>(totalSize));
+    key = Hashing::Fnv1a64Value(key, unionStages);
+    key = Hashing::Fnv1a64Value(key, totalSize);
     outKey = key;
-    // Descriptor-buffer eligibility is carried on the set layout
-    // (VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, Phase 1c). Because
-    // DB-eligible set layouts hash distinctly, DB and non-DB pipeline layouts naturally
-    // bucket to different cache keys here. The DB-ness is applied at *pipeline* creation
-    // via VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT (see pipeline creation sites +
-    // AnySetLayoutIsDescriptorBufferEligible).
+    // The key holds no descriptor-buffer field: eligibility is device-wide and each device
+    // has its own layout cache, so descriptor-buffer and pool layouts never share an entry.
 
     auto it = m_PipelineLayoutCache.find(key);
     if (it != m_PipelineLayoutCache.end())
@@ -16061,22 +16500,16 @@ void VulkanDevice::WriteDescriptorBufferUpdate(DescriptorSetHandle handle, const
             case DescriptorType::StorageBuffer:
             {
                 if (element >= update.buffers.size()) return "no buffer supplied for this element";
-                VkBuffer vkBuf = GetVkBuffer(update.buffers[element]);
-                if (vkBuf == VK_NULL_HANDLE) return "buffer handle did not resolve";
+                const VulkanBuffer* buffer = GetVulkanBufferConst(update.buffers[element]);
+                if (!buffer || buffer->buffer == VK_NULL_HANDLE) return "buffer handle did not resolve";
                 VkBufferDeviceAddressInfo ai{}; ai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
-                ai.buffer = vkBuf;
+                ai.buffer = buffer->buffer;
                 VkDeviceAddress base = vkGetBufferDeviceAddress(m_Device, &ai);
-                VkDeviceSize offset = (element < update.bufferOffsets.size()) ? static_cast<VkDeviceSize>(update.bufferOffsets[element]) : 0;
-                VkDeviceSize range  = (element < update.bufferRanges.size())  ? static_cast<VkDeviceSize>(update.bufferRanges[element])  : VK_WHOLE_SIZE;
-                // VkDescriptorAddressInfoEXT forbids VK_WHOLE_SIZE (VUID-08939). Resolve it here
-                // to the remaining bytes of the source buffer so unspecified-range callers still
-                // work on the DB path. Zero-range is explicit "bind no bytes" — leave as-is.
-                if (range == VK_WHOLE_SIZE)
-                {
-                    const VulkanBuffer* vkBufInfo = GetVulkanBufferConst(update.buffers[element]);
-                    const VkDeviceSize bufSize = vkBufInfo ? static_cast<VkDeviceSize>(vkBufInfo->size) : 0;
-                    range = (bufSize > offset) ? (bufSize - offset) : 0;
-                }
+                const VkDeviceSize offset = (element < update.bufferOffsets.size()) ? static_cast<VkDeviceSize>(update.bufferOffsets[element]) : 0;
+                // VkDescriptorAddressInfoEXT takes neither VK_WHOLE_SIZE (VUID-08939) nor a zero
+                // range (VUID-08940), so the range is always a resolved byte count here.
+                const VkDeviceSize range = ResolveBufferDescriptorRange(buffer->size, offset, GetRequestedBufferRange(update, element));
+                if (range == 0) return "the offset is at or past the end of the buffer";
                 addrInfo.sType   = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
                 addrInfo.address = base + offset;
                 addrInfo.range   = range;
@@ -16237,7 +16670,7 @@ void VulkanDevice::WriteDescriptorBufferUpdate(DescriptorSetHandle handle, const
         Logger::Log::Error(
             "VulkanDevice: dropped {} of {} descriptor-buffer write(s) (set='{}', binding={}, "
             "type={}, first bad arrayElement={}): {} — a handle outlived its device (stale after "
-            "a device rebuild?). Descriptor-buffer memory is recycled and never zeroed, so the "
+            "a device rebuild?) or an offset is at or past the end of its buffer. Descriptor-buffer memory is recycled and never zeroed, so the "
             "skipped slot keeps the previous owner's descriptor and the GPU will dereference it",
             droppedCount,
             count,
@@ -16380,12 +16813,16 @@ void VulkanDevice::DebugResetBindCounters()
 
 ValidationStats VulkanDevice::GetValidationStats() const
 {
-    return ValidationStatsStore::Get().Snapshot(m_DebugLayerEnabled);
+    // A device without a messenger reads an empty store: zero counts.
+    static const ValidationStatsStore kEmptyStore;
+    const ValidationStatsStore& store = m_ValidationStats ? *m_ValidationStats : kEmptyStore;
+    return store.Snapshot(m_DebugLayerEnabled);
 }
 
 void VulkanDevice::ResetValidationStats()
 {
-    ValidationStatsStore::Get().Reset();
+    if (m_ValidationStats)
+        m_ValidationStats->Reset();
 }
 
 GpuToolingReport VulkanDevice::GetGpuToolingReport() const
@@ -16442,6 +16879,7 @@ std::vector<IDevice::DebugDescriptorCapture> VulkanDevice::DebugGetDescriptorCap
         dc.DrawIndex = c.DrawIndex;
         dc.DescriptorSetHandle = c.DescriptorSetHandle;
         dc.SetIndex = c.SetIndex;
+        dc.BindingsUnavailableReason = c.BindingsUnavailableReason;
         dc.Bindings.reserve(c.Bindings.size());
         for (const auto& b : c.Bindings)
         {

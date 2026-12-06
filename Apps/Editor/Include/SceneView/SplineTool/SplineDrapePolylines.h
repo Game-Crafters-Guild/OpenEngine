@@ -9,20 +9,16 @@
 #include <vector>
 
 namespace GameEngine::ECS { class World; }
-namespace GameEngine::Mathematics { struct Matrix4x4; }
+namespace GameEngine::Mathematics { struct Matrix4x4; struct WorldPosition; }
 namespace GameEngine::Spline { class SplineData; }
 namespace GameEngine::SplineRecipes { struct ConformMissTally; }
 
 namespace GameEngine::Editor::SceneTools
 {
 
-// Draped display polylines for a spline: the centerline and (optionally) the
-// ±width envelope edges, sampled uniformly along the arc, transformed by the
-// entity's world matrix, then conformed to the visible scene through the
-// shared ConformRayDown. Display and tile placement share the
-// transform-then-conform order, the conform ray, the conform-miss rule
-// (HoldSurfaceAcrossGaps), and the local-to-world scaling of arc length and
-// width.
+// Draped display polylines for a spline: the centerline and, on request, the width edges, sampled along the arc,
+// placed by `frameM`, then conformed to the scene through the shared ConformRayDown. Display and tile placement
+// share this order, the ray, the conform-miss rule (HoldSurfaceAcrossGaps) and the scaling of length and width.
 //
 // The caller names the conform TARGET (SplineConformTarget). The spline drape
 // gizmo reads no recipe and passes Scene, so over a prop its drawn line can sit
@@ -69,13 +65,25 @@ struct SplineDrapedPolylines
 // Output vectors are cleared first; an invalid or zero-length spline leaves
 // them all empty, and wantEdges=false leaves Left/Right empty (and casts no
 // edge rays).
+// `frameM` places the spline relative to `anchor`, and every output point is in meters from `anchor`.
 void BuildSplineDrapedPolylines(ECS::World& world,
                                 const Spline::SplineData& data,
-                                const Mathematics::Matrix4x4& worldM,
+                                const Mathematics::WorldPosition& anchor,
+                                const Mathematics::Matrix4x4& frameM,
                                 std::span<const ECS::EntityHandle> ignore,
                                 bool wantEdges,
                                 Components::SplineConformTarget target,
                                 SplineDrapedPolylines& out,
                                 SplineRecipes::ConformMissTally* tally);
+
+// The conform ray under `framePoint`, a point in meters from `anchor`: true on a hit, with `outFrameY` the hit's
+// height in meters from `anchor`. The ray casts in the frame of `anchor`, so its column does not round far out.
+bool DrapeRayDown(ECS::World& world,
+                  const Mathematics::WorldPosition& anchor,
+                  const Mathematics::Vector3& framePoint,
+                  std::span<const ECS::EntityHandle> ignore,
+                  float& outFrameY,
+                  SplineRecipes::ConformMissTally* tally,
+                  Components::SplineConformTarget target);
 
 } // namespace GameEngine::Editor::SceneTools

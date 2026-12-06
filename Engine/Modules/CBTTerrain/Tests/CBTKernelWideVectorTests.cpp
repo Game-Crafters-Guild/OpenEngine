@@ -15,23 +15,20 @@
 
 #include <gtest/gtest.h>
 
+#include "CBTTestHarness.h"
+#include "Source/Materials/Shader/SpirvInstructions.h"
+#include "Types/FlatSet.h"
+
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <span>
 #include <string>
-#include <unordered_set>
 #include <vector>
-
-#include "CBTTestHarness.h"
 
 using namespace GameEngine::CBTTerrain::Test;
 
 namespace
 {
-constexpr uint32_t kSpvMagic = 0x07230203u;
-constexpr uint32_t kSpvHeaderWords = 5u;
-constexpr uint32_t kSpvOpTypeInt = 21u;
-constexpr uint32_t kSpvOpTypeVector = 23u;
 constexpr uint32_t kWideIntegerBits = 64u;
 
 struct ForbiddenOp
@@ -68,65 +65,58 @@ struct WideVectorScan
     std::string Error;
 };
 
+struct WideVectorVisitor
+{
+    std::span<const uint32_t> Words;
+    GameEngine::FlatSet<uint32_t> WideIntegers;
+    GameEngine::FlatSet<uint32_t> WideVectorTypes;
+    GameEngine::FlatSet<uint32_t> WideVectorValues;
+    WideVectorScan Scan;
+
+    bool Visit(uint32_t opcode, std::span<const uint32_t> operands)
+    {
+        if (opcode == GameEngine::Rendering::Spirv::kOpTypeInt && operands.size() >= 2u &&
+            operands[1] == kWideIntegerBits)
+            WideIntegers.Insert(operands[0]);
+        else if (opcode == GameEngine::Rendering::Spirv::kOpTypeVector && operands.size() >= 2u &&
+                 WideIntegers.Contains(operands[1]))
+            WideVectorTypes.Insert(operands[0]);
+        else if (operands.size() >= 2u && WideVectorTypes.Contains(operands[0]))
+            WideVectorValues.Insert(operands[1]);
+
+        if (const char* name = ForbiddenOpName(opcode); name && operands.size() >= 2u)
+        {
+            bool wide = WideVectorTypes.Contains(operands[0]);
+            for (size_t operandIndex = 2u; operandIndex < operands.size() && !wide; ++operandIndex)
+                wide = WideVectorValues.Contains(operands[operandIndex]);
+            if (wide)
+            {
+                const size_t wordOffset = static_cast<size_t>(operands.data() - Words.data()) - 1u;
+                Scan.Offenders.push_back(std::string(name) + " at word " + std::to_string(wordOffset));
+            }
+        }
+        return true;
+    }
+};
+
 // One forward pass. The logical layout puts every name and decoration before the type section, so
 // once a 64-bit vector type exists, an instruction whose first operand word is that type id is a
 // result-typed instruction producing a value of it.
 WideVectorScan ScanWideVectorOps(const std::vector<uint32_t>& words)
 {
-    WideVectorScan scan;
-    if (words.size() < kSpvHeaderWords || words[0] != kSpvMagic)
+    WideVectorVisitor visitor{words};
+    const bool wellFormed = GameEngine::Rendering::ForEachSpirvInstruction(
+        words, [&visitor](uint32_t opcode, std::span<const uint32_t> operands) {
+            return visitor.Visit(opcode, operands);
+        });
+    if (!wellFormed)
     {
-        scan.Error = "not a SPIR-V module";
-        return scan;
+        visitor.Scan.Error = "not a valid SPIR-V module";
+        return visitor.Scan;
     }
-    std::unordered_set<uint32_t> wideIntegers;
-    std::unordered_set<uint32_t> wideVectorTypes;
-    std::unordered_set<uint32_t> wideVectorValues;
-    for (size_t i = kSpvHeaderWords; i < words.size();)
-    {
-        const uint32_t opcode = words[i] & 0xFFFFu;
-        const uint32_t wordCount = words[i] >> 16;
-        if (wordCount == 0u || i + wordCount > words.size())
-        {
-            scan.Error = "malformed instruction stream at word " + std::to_string(i);
-            return scan;
-        }
-        const uint32_t* operands = words.data() + i + 1u;
-        const uint32_t operandCount = wordCount - 1u;
-        if (opcode == kSpvOpTypeInt && operandCount >= 2u && operands[1] == kWideIntegerBits)
-            wideIntegers.insert(operands[0]);
-        else if (opcode == kSpvOpTypeVector && operandCount >= 2u && wideIntegers.count(operands[1]) != 0u)
-            wideVectorTypes.insert(operands[0]);
-        else if (operandCount >= 2u && wideVectorTypes.count(operands[0]) != 0u)
-            wideVectorValues.insert(operands[1]);
-
-        if (const char* name = ForbiddenOpName(opcode); name && operandCount >= 2u)
-        {
-            bool wide = wideVectorTypes.count(operands[0]) != 0u;
-            for (uint32_t k = 2u; k < operandCount && !wide; ++k)
-                wide = wideVectorValues.count(operands[k]) != 0u;
-            if (wide)
-                scan.Offenders.push_back(std::string(name) + " at word " + std::to_string(i));
-        }
-        i += wordCount;
-    }
-    scan.WideVectorTypes = static_cast<uint32_t>(wideVectorTypes.size());
-    scan.Valid = true;
-    return scan;
-}
-
-std::vector<uint32_t> ReadWords(const std::filesystem::path& path)
-{
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file)
-        return {};
-    const std::streamsize bytes = file.tellg();
-    if (bytes <= 0 || (bytes % 4) != 0)
-        return {};
-    std::vector<uint32_t> words(static_cast<size_t>(bytes) / 4u);
-    file.seekg(0);
-    file.read(reinterpret_cast<char*>(words.data()), bytes);
-    return file ? words : std::vector<uint32_t>{};
+    visitor.Scan.WideVectorTypes = static_cast<uint32_t>(visitor.WideVectorTypes.Size());
+    visitor.Scan.Valid = true;
+    return visitor.Scan;
 }
 
 std::string Join(const std::vector<std::string>& lines)
@@ -141,7 +131,7 @@ std::string Join(const std::vector<std::string>& lines)
 WideVectorScan ExpectNoWideVectorOps(const char* blob)
 {
     const std::filesystem::path path = ShaderOutputDir() / blob;
-    const std::vector<uint32_t> words = ReadWords(path);
+    const std::vector<uint32_t> words = ReadShaderWords(blob);
     EXPECT_FALSE(words.empty()) << "cannot read " << path.string() << " (CBTCompileShaders not built?)";
     const WideVectorScan scan = ScanWideVectorOps(words);
     EXPECT_TRUE(scan.Valid) << path.string() << ": " << scan.Error;

@@ -1,6 +1,7 @@
 #include "SplineRecipes/RecipeControllers.h"
 
 #include "Core/CpuProfiler.h"
+#include "Engine/Rendering/RenderServices.h"
 #include "Paving/PavingApproachGround.h"
 #include "SplineRecipes/Paving/SplinePavingController.h"
 #include "SplineRecipes/SplineExtrudeController.h"
@@ -43,7 +44,7 @@ void RecipeControllers::UpdateGenerators(ECS::World& world, Engine::Renderer::Re
     {
         GE_CPU_PROFILE_SCOPE("RecipeControllers.SplineExtrude");
         m_Extrude->Update(world, renderServices, deltaSeconds, m_BuildStates, m_Paving->RoadTrims(),
-                          m_Paving->HeldRoads());
+                          m_Paving->HeldRoads(), m_Paving->PendingRoads());
     }
     {
         GE_CPU_PROFILE_SCOPE("RecipeControllers.SplineWall");
@@ -55,7 +56,7 @@ void RecipeControllers::Update(ECS::World& world, Engine::Renderer::RenderServic
                                RecipeEditJournal* journal, float32 deltaSeconds)
 {
     m_BuildStates.BeginUpdate(world);
-    if (renderServices)
+    if (renderServices && renderServices->GetDevice())
         UpdateGenerators(world, *renderServices, deltaSeconds);
     else
         m_BuildStates.FailEveryRecipe(world, kNoRenderDeviceReason);

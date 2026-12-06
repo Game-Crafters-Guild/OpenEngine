@@ -7,6 +7,8 @@
 #include "ECS/SwapGenerationGuard.h"
 #include "ECS/World.h"
 #include "ECSModules/Rendering/Systems/KeyedWorldSubmissions.h"
+#include "ECSModules/Rendering/Systems/RecentlyChangedCasters.h"
+#include "ECSModules/Rendering/Systems/RenderExtractionStats.h"
 #include "Engine/Rendering/PointShadowAtlasPlanner.h" // ShadowCasterChangeSphere
 #include "Engine/Rendering/PostProcessVolumeExtract.h"
 #include "Engine/Rendering/DrawCommand.h"
@@ -25,7 +27,6 @@
 #include <memory>
 #include <span>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine { namespace Components { struct MeshGPUData; } }
@@ -37,6 +38,7 @@ namespace GameEngine { namespace Engine::Renderer {
 
 class RenderServices;
 class MaterialRegistry;
+class InstanceRowOverrides;
 
 // A2.1: parallel-extraction scratch state (index-aligned prepared instances +
 // per-chunk accumulators). Defined in the .cpp so the GPUScene/GPUInstance
@@ -57,6 +59,7 @@ public:
     ~RenderExtractionSystem() override;
 
     const char* GetName() const override { return "RenderExtractionSystem"; }
+
     void Update(ECS::World& world, float32 deltaTime) override;
 
     // Per-entity record published by the extraction walk. Public so
@@ -103,6 +106,10 @@ public:
     // another world's records.
     const std::vector<WorldRenderableRecord>& GetRecords() const { return m_Records; }
 
+    /// This system's timing and counters as of its last tick: they describe its own world only.
+    /// The tick writes them on the thread that runs the system. Read them outside the system's tick.
+    const RenderExtractionStats& GetStats() const { return m_Stats; }
+
     // Test-only seam for the lane-parity locks (fusion T4): the per-view
     // submissions most recently handed to SubmitWorldSubmissions — rebuilt on
     // full-lane frames, edited for the instances a structural delta frame
@@ -123,13 +130,14 @@ public:
         kEscalationProbeLocalBounds   = 1u << 5,  // E5
         kEscalationProbeLodGroup      = 1u << 7,  // E5
         kEscalationMeshReload         = 1u << 8,  // E6
-        kEscalationMaterialDigest     = 1u << 9,  // E7
+        kEscalationMaterialDrawnState = 1u << 9,  // E7
         kEscalationPendingTransient   = 1u << 10, // E8
         kEscalationViewSet            = 1u << 11, // E9
         kEscalationSubsetOverBudget   = 1u << 13, // E10 (always-refresh subset)
         kEscalationCachesUnprimed     = 1u << 14, // E11
         kEscalationValidator          = 1u << 15, // D9 shadow validator (debug builds)
         kEscalationHlodResidency      = 1u << 16, // HLOD cluster flip: proxy/member residency changed
+        kEscalationRowOverrides       = 1u << 17, // the row overrides changed (InstanceRowOverrides)
     };
 
     // Force the next extraction Update onto the full lane. The HLODSelectSystem
@@ -157,10 +165,11 @@ private:
     bool EvaluateFastPathPreconditions(ECS::World& world, uint64 worldId, uint32& reasons);
 
     // --- Structural delta lane (S8b) ---
-    // A frame whose only escalations are a structural change (E4) and the four
-    // column probes (E5) re-prepares only the renderables in the chunks those
-    // columns changed in (placement and archetype moves stamp whole chunks, so
-    // new and moved renderables are among them) and drops the submissions of
+    // A frame whose only escalations are a structural change (E4), the four
+    // column probes (E5) and records left pending (E8) re-prepares only the
+    // renderables in the chunks those columns changed in (placement and
+    // archetype moves stamp whole chunks, so new and moved renderables are
+    // among them) and the pending records, and drops the submissions of
     // the slots GPUScene freed since the last run. Everything else the fast
     // lane does runs as on a fast frame. The lane checks the world's enabled
     // renderable count against what it tracks; any case it cannot account for
@@ -174,6 +183,7 @@ private:
         uint32 Prepared = 0;
         uint32 Rebuilt = 0;
         uint32 Skipped = 0;
+        uint32 DigestTermsHashed = 0;
         double PrepareMs = 0.0;
         double ApplyMs = 0.0;
     };
@@ -183,9 +193,10 @@ private:
                                              Rendering::MeshGPURegistry& meshReg, MaterialRegistry& matReg,
                                              bool extractDiag);
     // Records of the enabled renderables in the chunks a probed column changed
-    // in since m_ProbeSince, one per entity. False when one is HLOD-evicted or
-    // is a carrier of the always-refresh subset that is not in it yet.
-    bool GatherStructuralDeltaRecords(ECS::World& world, std::vector<WorldRenderableRecord>& out) const;
+    // in since m_ProbeSince and of the live ones in m_PendingRetry, one per
+    // entity. False when one is HLOD-evicted, waits on its pose or is a carrier
+    // of the always-refresh subset that is not in it yet.
+    bool GatherStructuralDeltaRecords(ECS::World& world, std::vector<WorldRenderableRecord>& out);
     // Full lane: the slot-keyed state the delta lane edits, rebuilt from the
     // pass's records.
     void RebuildKeyedRenderableState(const Rendering::GPUScene& scene, uint32 hlodSkipped);
@@ -193,12 +204,14 @@ private:
     // longer sees (MeshRenderer gone, entity or renderer disabled). Runs before
     // every full lane.
     void ReleaseUngatheredInstances(ECS::World& world, Rendering::GPUScene& scene);
+    // Tombstones the row of a renderable that stops drawing. It names the row's caster at its last bounds first:
+    // a tombstone casts nothing.
+    void TombstoneInstance(Rendering::GPUScene& scene, GameEngine::Components::MeshGPUData& meshGpu);
     uint32 PatchDirtyInstances(ECS::World& world, Rendering::GPUScene& scene);
     uint32 RefreshAlwaysRefreshSubset(ECS::World& world, Rendering::GPUScene& scene,
                                       Rendering::MeshGPURegistry& meshReg,
                                       MaterialRegistry& matReg, uint64 worldId);
     void RebuildAlwaysRefreshSubset(ECS::World& world);
-    uint64 ComputeMaterialDigest() const;
     // E9 fingerprints. All covers every view matching the world and gates the
     // lane; Persistent covers only the Always-participation views, whose
     // submissions are what the world's content versions describe.
@@ -212,12 +225,23 @@ private:
     // probe capture, a mirror) started or stopped participating: nothing a
     // persistent view draws changed, so the content versions stay put.
     bool IsOnDemandViewChurnOnly(const ECS::World& world, uint32 reasons) const;
-    // L1b: record a changed shadow caster's world sphere (old ∪ new bounds) for
-    // caster-proximity keying. Non-casters are ignored; past the tracking cap the
-    // frame degrades to an unattributed (every-light) bump. Call BEFORE the
-    // GPUScene UpdateInstance that overwrites `previous`.
+    // Record the world sphere around a changed caster's old and new bounds. A change where neither row
+    // casts is ignored, and past the cap the frame is unattributed. Call BEFORE the GPUScene write that
+    // overwrites `previous`.
     void TrackChangedCasterSphere(const Rendering::GPUInstance& previous,
                                   const Rendering::GPUInstance& current);
+    // Record the last sphere of every caster of this world released since `releaseCursor`.
+    // A cursor older than the scene's release retention leaves the frame unattributed.
+    void TrackReleasedCasterSpheres(const Rendering::GPUScene& scene, uint64 releaseCursor, uint64 worldId);
+    // Record the sphere of a shadow caster drawn with an animated palette, for
+    // AttributeSkinPoseChange. Past the cap the pose change stays unattributed.
+    void TrackPosedCasterSphere(const Rendering::GPUInstance& previous,
+                                const Rendering::GPUInstance& current);
+    // Track a written row's caster change, and start the recent frames of a caster drawn as
+    // dynamic only because it changed (`recentlyChanged`). `write`: an update, or a row new in its slot.
+    // Call BEFORE the write, as above.
+    void TrackWrittenCaster(uint32 slot, bool recentlyChanged, const Rendering::GPUInstance& previous,
+                            const Rendering::GPUInstance& current, RecentlyChangedCasters::RowWrite write);
 
     bool m_FeedFastPath = false;      // constructor latch (env default / test seam)
     uint32 m_MaxAlwaysRefresh = 0;    // E10 always-refresh subset ceiling
@@ -240,29 +264,44 @@ private:
     // This system is owned by the ECS world and destroyed AFTER RenderServices
     // (and the registry inside it). Both raw pointers above are dangling by
     // then, so the destructor consults these before calling back in.
-    uint64 m_LastMaterialDigest = 0;              // E7 — entry-computed, stored at full-lane end
+    uint64 m_LastMaterialDrawnState = 0;          // E7 — entry-read, stored at full-lane end
+    // The world's row overrides this frame (InstanceRowOverridesState), and the version the last full pass prepared.
+    const InstanceRowOverrides* m_FrameRowOverrides = nullptr;
+    uint64 m_FrameRowOverridesVersion = 0;
+    uint64 m_LastRowOverridesVersion = 0;
     // L1b caster-proximity keying: world-space spheres (old ∪ new bounds) of the
     // shadow casters whose instance record changed this frame — the attribution
     // published alongside the caster content-version bump so far-away point
     // lights keep their cached shadow maps. Cleared every Update; overflow past
     // the cap degrades the frame to an unattributed (every-light) bump.
     std::vector<ShadowCasterChangeSphere> m_ChangedCasterSpheres;
-    bool m_ChangedCasterOverflow = false;
+    bool m_ChangedCasterOverflow = false;      // static spheres past the cap
+    uint32 m_DynamicChangedCasterCount = 0;    // dynamic spheres in m_ChangedCasterSpheres
+    bool m_DynamicCasterOverflow = false;      // dynamic spheres past the cap
+    // The spheres of every shadow caster drawn with an animated palette this
+    // frame, which name the casters behind a skin pose change. Cleared every Update.
+    std::vector<ShadowCasterChangeSphere> m_PosedCasterSpheres;
+    bool m_PosedCasterOverflow = false;
     // Log gate: set on the first overflow of an episode, cleared by the first
     // frame that completes without overflowing (persistent crowds log once).
     bool m_OverflowLogLatched = false;
+    // Written only by the serial row writes and by the join after the lanes.
+    RecentlyChangedCasters m_RecentlyChangedCasters;
     uint64 m_LastViewFingerprint = 0;             // E9
     uint64 m_LastPersistentViewFingerprint = 0;   // E9, Always views only
-    uint32 m_LastPendingTransient = 0;            // E8 — total at the last full pass
+    uint32 m_LastPendingTransient = 0;            // E8 — total at the last full or delta pass
     uint32 m_LastPendingMeshEntry = 0;            // E8 per-shape breakdown (D7/A6)
     uint32 m_LastPendingMaterialLoad = 0;
     uint32 m_LastPendingPipeline = 0;
     uint32 m_LastPendingSentinelIndex = 0;
     uint32 m_LastPendingUnresolvedTransform = 0;
+    // Renderers the last full or delta pass found no GPU scene row for. They are not drawn
+    // and are not pending: only a pass that frees rows lets them in.
+    uint32 m_LastRefusedRows = 0;
     bool m_CachesPrimed = false;                  // E11
     uint64 m_CachesWorldId = 0;
     uint64 m_CachedMeshDigest = 0;                // mesh-only digest term (ocean re-added per frame)
-    uint64 m_FrameMaterialDigest = 0;             // entry samples carried to the full-lane prime
+    uint64 m_FrameMaterialDrawnState = 0;         // entry samples carried to the full-lane prime
     ViewFingerprints m_FrameViewFingerprints;
     std::vector<ECS::EntityHandle> m_FeedScratch;
     // prevTransform settle-window guard: the LastPrevDiffers settle rebuild
@@ -272,8 +311,18 @@ private:
     uint64 m_SettleSwapGen = ~0ull;
     uint64 m_SettleWorldId = 0;
     bool m_AllowPrevSettle = true;
-    std::vector<ECS::EntityHandle> m_AlwaysRefresh;       // D5 subset, rebuilt each full pass
-    std::unordered_set<ECS::EntityId> m_AlwaysRefreshSet; // patch-loop membership test
+    std::vector<ECS::EntityHandle> m_AlwaysRefresh; // D5 subset, rebuilt each full pass
+    // Per entity index up to the highest member's: the handle of the member of m_AlwaysRefresh
+    // at that index, or EntityHandle{}. A rebuild clears only the slots of the last members, so the storage stays.
+    std::vector<ECS::EntityHandle> m_AlwaysRefreshSlots;
+    bool IsAlwaysRefreshMember(ECS::EntityHandle e) const
+    {
+        return e.Index < m_AlwaysRefreshSlots.size() && m_AlwaysRefreshSlots[e.Index] == e;
+    }
+    void AddAlwaysRefreshMember(ECS::EntityHandle e);
+    // Adds every renderable that holds C (ForEachRefreshedEachFrameComponent).
+    template <typename C>
+    void AddAlwaysRefreshMembers(ECS::World& world);
 #if GE_DEBUG_INSTRUMENTATION
     uint32 m_ValidateCounter = 0;     // D9 shadow validator cadence (every 256th fast frame)
     bool m_ValidatorForceFull = false;
@@ -289,7 +338,12 @@ private:
     std::vector<uint64> m_SlotDigest;
     std::vector<uint8> m_SlotTracked;
     uint32 m_TrackedSlots = 0;          // gathered renderables that own a slot
-    uint32 m_TrackedSlotless = 0;       // gathered renderables without one (pending or unrenderable)
+    // The records the last pass left pending (E8), with a slot or without, in handle order: the delta lane prepares
+    // them again with the changed records.
+    std::vector<ECS::EntityHandle> m_PendingRetry;
+    uint64 m_PendingSlotlessDigest = 0; // the digest terms of the slotless records in m_PendingRetry
+    uint32 m_UnlistedSlotless = 0;      // gathered renderables with no slot that are not pending (unrenderable, refused)
+    std::vector<ECS::EntityHandle> m_RetriedIds; // the retries the delta gather read per entity, in handle order
     uint32 m_TrackedHlodSkipped = 0;    // renderables the last gather skipped as HLOD-evicted
     bool m_KeyedStatePrimed = false;    // the full lane built the state above for this world
     uint64 m_ReleaseCursor = 0;         // GPUScene release-log entries already applied
@@ -298,7 +352,7 @@ private:
     std::vector<WorldRenderableRecord> m_DeltaRecords;
     // Entities the delta lane prepared this run, sorted. It runs before the
     // patch lane, which leaves them alone (see PatchDirtyInstances).
-    std::vector<ECS::EntityId> m_DeltaPreparedIds;
+    std::vector<ECS::EntityHandle> m_DeltaPreparedIds;
 
     // Sub-phase timing window (A2.1). Rolling ring of the last N ticks so a
     // single get_render_stats poll returns a stable mean/max under the bench's
@@ -317,6 +371,7 @@ private:
     std::array<ExtractionStatSample, kExtractionStatsWindow> m_StatWindow{};
     std::size_t m_StatWindowHead = 0;
     std::size_t m_StatWindowCount = 0;
+    RenderExtractionStats m_Stats{};
 
     // A2.1: the full lane runs PROCESS as parallel prepare + serial apply.
     std::unique_ptr<RenderExtractionParallelState> m_ParallelState;

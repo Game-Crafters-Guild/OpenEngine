@@ -80,7 +80,7 @@ bool AddLocalPackageToProject(const fs::path& projectRoot,
     outError.clear();
 
     std::string raw = inputPath;
-    if (raw.rfind(kManagementFileSpecPrefix, 0) == 0)
+    if (raw.starts_with(kManagementFileSpecPrefix))
         raw = raw.substr(kManagementFileSpecPrefix.size());
     if (raw.empty())
     {

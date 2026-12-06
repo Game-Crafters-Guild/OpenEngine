@@ -497,7 +497,7 @@ TEST(RGRecord, CrossQueueTransitionLeavesItsLayoutOnTheConsumerList)
     frame.AddComputePass("Xq.Clear", 0, [&](RGPassBuilder& p) { p.Write(tex, RGTextureWrite::CopyDst); },
                          [tex](RGContext& ctx)
                          {
-                             const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                             const GameEngine::ColorLinear white(1.0f, 1.0f, 1.0f, 1.0f);
                              ctx.Cmd->ClearColorImageSubresource(ctx.GetTexture(tex), 0, 0, white);
                          });
     // Graphics work beside Clear that Copy also reads, so it runs before Copy and Clear keeps the compute queue.
@@ -998,6 +998,49 @@ TEST(RGRecord, ReadOnlyDepthAttachRecordsNoStore)
     EXPECT_EQ(prepassDesc.depthStoreOp, RenderPassDesc::StoreOp::Store);
 }
 
+// The record step copies an attachment's clear color into the backend's render pass
+// description in RGBA order. Four different channels show a swap.
+TEST(RGRecord, ClearColorReachesTheBackendInChannelOrder)
+{
+    auto dev = MakeDevice(false);
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(0);
+
+    RGTexture color = frame.CreateTexture("ClearOrder.Color", ColorDesc());
+    frame.AddPass("ClearOrder", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      p.AttachColor(0, color,
+                                    {.Load = RGLoadOp::Clear, .Clear = {.Color = {0.1f, 0.2f, 0.3f, 0.4f}}});
+                  },
+                  [](RGContext&) {});
+    frame.MarkOutput(color);
+    frame.Execute();
+    dev->WaitForIdle();
+
+    ASSERT_EQ(frame.Attachments().size(), 1u);
+    RenderPassDesc desc{};
+    frame.BuildRenderPassDesc(0, 1, desc);
+    EXPECT_TRUE(desc.clearColor[0]);
+    EXPECT_EQ(desc.clearColorValue[0].r, 0.1f);
+    EXPECT_EQ(desc.clearColorValue[0].g, 0.2f);
+    EXPECT_EQ(desc.clearColorValue[0].b, 0.3f);
+    EXPECT_EQ(desc.clearColorValue[0].a, 0.4f);
+}
+
+// A default render pass description clears RT0 to opaque blue and RT1-7 to transparent
+// black. ColorLinear{} has alpha 1, so each default is written out in full.
+TEST(RGRecord, DefaultClearColorsAreBlueThenTransparentBlack)
+{
+    const RenderPassDesc desc{};
+    EXPECT_EQ(desc.clearColorValue[0], GameEngine::ColorLinear(0.0f, 0.0f, 1.0f, 1.0f));
+    for (uint32_t target = 1; target < 8; ++target)
+        EXPECT_EQ(desc.clearColorValue[target], GameEngine::ColorLinear(0.0f, 0.0f, 0.0f, 0.0f)) << "RT" << target;
+}
+
 // A pass can BOTH fork its interior into a worker secondary and attach depth
 // read-only — the world pass and the transmittance shadow pass do exactly that.
 // It matters because the two facts interact: a render pass filled by secondaries
@@ -1099,4 +1142,101 @@ TEST(RGRecord, StoreOpNoneDegradesToStoreWhenWritesAreNotSuppressed)
               VK_ATTACHMENT_STORE_OP_DONT_CARE);
     EXPECT_EQ(VulkanCommandList::ResolveStoreOp(SO::DontCare, false),
               VK_ATTACHMENT_STORE_OP_DONT_CARE);
+}
+
+// A declared copy of source layer 1 into destination layer 0: destination layer 0 takes the depth of source
+// layer 1, and destination layer 1 keeps its clear. Two different indices show which one is the source.
+TEST(RGRecord, CopyTextureLayerCopiesOneDepthLayer)
+{
+    DisarmValidationAssert();
+    auto dev = MakeDevice(/*debugLayer=*/true);
+    if (!dev)
+        GTEST_SKIP() << "no device available";
+    const bool validationActive = dev->GetValidationStats().Enabled;
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    dev->ResetValidationStats();
+
+    constexpr uint32_t kSize = 8;
+    constexpr uint32_t kLayers = 2;
+    constexpr uint32_t kSrcLayer = 1;
+    constexpr uint32_t kDstLayer = 0;
+    constexpr uint32_t kTexels = kSize * kSize;
+    constexpr size_t kLayerBytes = static_cast<size_t>(kTexels) * sizeof(float);
+    constexpr float kSrcDepth[kLayers] = {0.25f, 0.75f};
+    constexpr float kDstDepth = 0.5f;
+    const char* const kFillSrc[kLayers] = {"CopyLayer.FillSrc0", "CopyLayer.FillSrc1"};
+    const char* const kFillDst[kLayers] = {"CopyLayer.FillDst0", "CopyLayer.FillDst1"};
+    const char* const kReadback[kLayers] = {"CopyLayer.Readback0", "CopyLayer.Readback1"};
+    const BufferHandle readback = dev->CreateReadbackBuffer(kLayerBytes * kLayers, "CopyLayer.Readback");
+    ASSERT_TRUE(readback.IsValid());
+
+    frame.BeginFrame(0);
+    TextureDesc desc = DepthDesc(kSize, kSize);
+    desc.arrayLayers = kLayers;
+    desc.usage |= static_cast<uint32_t>(TextureUsage::TransferSrc | TextureUsage::TransferDst);
+    const RGTexture src = frame.CreateTexture("CopyLayer.Src", desc);
+    const RGTexture dst = frame.CreateTexture("CopyLayer.Dst", desc);
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+    {
+        const RGRange range{.BaseLayer = layer, .LayerCount = 1};
+        frame.AddPass(kFillSrc[layer], 0,
+                      [&, layer, range](RGPassBuilder& p)
+                      {
+                          p.AttachDepth(src, {.Load = RGLoadOp::Clear, .Clear = {.Depth = kSrcDepth[layer]}},
+                                        RGDepthAccess::ReadWrite, range);
+                      },
+                      [](RGContext&) {});
+        frame.AddPass(kFillDst[layer], 0,
+                      [&, range](RGPassBuilder& p)
+                      {
+                          p.AttachDepth(dst, {.Load = RGLoadOp::Clear, .Clear = {.Depth = kDstDepth}},
+                                        RGDepthAccess::ReadWrite, range);
+                      },
+                      [](RGContext&) {});
+    }
+    frame.AddPass("CopyLayer.Copy", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      p.Read(src, RGTextureRead::CopySrc, RGRange{.BaseLayer = kSrcLayer, .LayerCount = 1});
+                      p.Write(dst, RGTextureWrite::CopyDst, RGRange{.BaseLayer = kDstLayer, .LayerCount = 1});
+                  },
+                  [src, dst](RGContext& ctx)
+                  { ctx.Cmd->CopyTextureLayer(ctx.GetTexture(src), kSrcLayer, ctx.GetTexture(dst), kDstLayer); });
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+        frame.AddPass(kReadback[layer], 0,
+                      [&, layer](RGPassBuilder& p)
+                      {
+                          p.Read(dst, RGTextureRead::CopySrc, RGRange{.BaseLayer = layer, .LayerCount = 1});
+                          p.PreventCulling();
+                      },
+                      [dst, readback, layer](RGContext& ctx)
+                      {
+                          ctx.Cmd->CopyTextureSubresourceToBuffer(ctx.GetTexture(dst), 0, layer, readback, kSize, kSize,
+                                                                  0, 0, layer * kLayerBytes);
+                      });
+    frame.Execute();
+    dev->WaitForIdle();
+
+    const auto* texels = static_cast<const float*>(dev->MapBuffer(readback));
+    ASSERT_NE(texels, nullptr);
+    const float expected[kLayers] = {kSrcDepth[kSrcLayer], kDstDepth};
+    uint32_t matching[kLayers] = {};
+    float first[kLayers] = {};
+    for (uint32_t layer = 0; layer < kLayers; ++layer)
+    {
+        first[layer] = texels[layer * kTexels];
+        for (uint32_t i = 0; i < kTexels; ++i)
+            matching[layer] += texels[layer * kTexels + i] == expected[layer] ? 1u : 0u;
+    }
+    dev->UnmapBuffer(readback);
+    dev->DestroyBuffer(readback);
+    EXPECT_EQ(matching[0], kTexels) << "destination layer 0 takes the depth of source layer 1; first texel "
+                                    << first[0];
+    EXPECT_EQ(matching[1], kTexels) << "destination layer 1 keeps its clear; first texel " << first[1];
+    if (validationActive)
+    {
+        const ValidationStats stats = dev->GetValidationStats();
+        EXPECT_EQ(stats.ErrorCount, 0u) << VuidSummary(stats);
+    }
 }

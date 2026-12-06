@@ -180,49 +180,53 @@ TEST_F(ScriptBindings, MissingSystemAnswersNotInitializedWithDefaults)
     EXPECT_EQ(options.seed, -3);
 }
 
-// An out entity of a call that does not run names no entity, never entity 0.
+// An out entity of a call that does not run names no entity: 0, the invalid entity on both sides of the
+// C interface.
 TEST_F(ScriptBindings, OutEntityOfAMissingSystemIsTheInvalidEntity)
 {
     ProbeSystem::Current() = nullptr;
     const Mathematics::WorldPosition point{};
-    std::uint32_t nearest = 0;
+    GE_ECS_Entity nearest = 7;
     std::uint8_t found = 1;
 
     EXPECT_EQ(Table().TryNearest(&point, &nearest, &found), GE_Result_NotInitialized);
 
-    EXPECT_EQ(nearest, ECS::kInvalidEntity);
+    EXPECT_EQ(nearest, 0u);
+    EXPECT_FALSE(ECS::EntityHandle::FromBits(nearest).IsValid());
     EXPECT_EQ(found, 0u);
 }
 
-TEST_F(ScriptBindings, EntityCrossesAsItsPackedId)
+// An entity crosses the C interface as its Bits(), in and out, and keeps its index and its version.
+TEST_F(ScriptBindings, EntityCrossesAsItsBits)
 {
     const GE_Probe_Table_v1& table = Table();
     const ECS::EntityHandle entity(5, 3);
+    const GE_ECS_Entity entityBits = static_cast<GE_ECS_Entity>(entity.Bits());
     const Mathematics::Vector3 force{0.0f, 2.0f, 0.0f};
 
-    ASSERT_EQ(table.Push(entity.id, &force), GE_Result_Ok);
+    ASSERT_EQ(table.Push(entityBits, &force), GE_Result_Ok);
     EXPECT_EQ(m_Probe.LastEntity, entity);
     EXPECT_EQ(m_Probe.LastForce.y, 2.0f);
 
-    ASSERT_EQ(table.SetSpeed(entity.id, 4.5f), GE_Result_Ok);
+    ASSERT_EQ(table.SetSpeed(entityBits, 4.5f), GE_Result_Ok);
     float speed = 0.0f;
-    ASSERT_EQ(table.GetSpeed(entity.id, &speed), GE_Result_Ok);
+    ASSERT_EQ(table.GetSpeed(entityBits, &speed), GE_Result_Ok);
     EXPECT_EQ(speed, 4.5f);
 
     m_Probe.Nearest = ECS::EntityHandle(9, 1);
     const Mathematics::WorldPosition point{};
-    std::uint32_t nearest = 0;
+    GE_ECS_Entity nearest = 0;
     std::uint8_t found = 0;
     ASSERT_EQ(table.TryNearest(&point, &nearest, &found), GE_Result_Ok);
     EXPECT_EQ(found, 1u);
-    EXPECT_EQ(nearest, m_Probe.Nearest.id);
+    EXPECT_EQ(ECS::EntityHandle::FromBits(nearest), m_Probe.Nearest);
 }
 
 // A world position crosses by pointer as its three doubles: 0.1 mm at 300 km arrives exact.
 TEST_F(ScriptBindings, WorldPositionCrossesAsItsThreeDoubles)
 {
     const Mathematics::WorldPosition point{300000.0001, -2.5, 1.0e9};
-    std::uint32_t nearest = 0;
+    GE_ECS_Entity nearest = 0;
     std::uint8_t found = 0;
 
     ASSERT_EQ(Table().TryNearest(&point, &nearest, &found), GE_Result_Ok);
@@ -386,6 +390,26 @@ TEST_F(ScriptBindings, ColorLinearCrossesAsFourFloats)
     EXPECT_EQ(previous, ColorLinear{});
 }
 
+// An asset GUID crosses by pointer as its 16 bytes in text order, the layout of the C# AssetGuid; a
+// call that does not run answers the null GUID.
+TEST_F(ScriptBindings, AssetGuidCrossesAsSixteenBytesInTextOrder)
+{
+    m_Probe.Asset = GUID("00112233-4455-6677-8899-aabbccddeeff");
+    const GUID asset("ffeeddcc-bbaa-9988-7766-554433221100");
+    GUID previous = GUID::Generate();
+
+    ASSERT_EQ(Table().SwapAsset(&asset, &previous), GE_Result_Ok);
+    EXPECT_EQ(previous.GetData()[0], 0x00u);
+    EXPECT_EQ(previous.GetData()[15], 0xFFu);
+    EXPECT_EQ(previous, GUID("00112233-4455-6677-8899-aabbccddeeff"));
+    EXPECT_EQ(m_Probe.Asset, asset);
+
+    ProbeSystem::Current() = nullptr;
+    previous = GUID::Generate();
+    EXPECT_EQ(Table().SwapAsset(&asset, &previous), GE_Result_NotInitialized);
+    EXPECT_TRUE(previous.IsNull());
+}
+
 namespace
 {
 struct TouchLog
@@ -416,9 +440,10 @@ TEST_F(ScriptBindings, EventSubscribesAndEndsThroughItsTwoEntries)
     TouchLog log;
     const ScriptCallback<Touch> callback{&OnTouch, &OnTouchEnded, &log};
     const ECS::EntityHandle scope(7, 2);
+    const GE_ECS_Entity scopeBits = static_cast<GE_ECS_Entity>(scope.Bits());
     std::uint64_t subscription = 0;
 
-    ASSERT_EQ(table.SubscribeTouched(scope.id, &callback, &subscription), GE_Result_Ok);
+    ASSERT_EQ(table.SubscribeTouched(scopeBits, &callback, &subscription), GE_Result_Ok);
     ASSERT_NE(subscription, 0u);
     const ProbeSystem::TouchSubscription& touched = ProbeSystem::Touched();
     EXPECT_EQ(touched.Scope, scope);
@@ -435,11 +460,11 @@ TEST_F(ScriptBindings, EventSubscribesAndEndsThroughItsTwoEntries)
 
     const std::uint32_t calls = ProbeSystem::Calls().load();
     std::uint64_t refused = 5;
-    EXPECT_EQ(table.SubscribeTouched(ECS::EntityHandle().id, &callback, &refused), GE_Result_InvalidArg);
+    EXPECT_EQ(table.SubscribeTouched(static_cast<GE_ECS_Entity>(ECS::EntityHandle{}.Bits()), &callback, &refused), GE_Result_InvalidArg);
     EXPECT_EQ(refused, 0u);
     EXPECT_NE(LastError().find("Probe.SubscribeTouched: `scope` is Entity.None"), std::string::npos) << LastError();
     const ScriptCallback<Touch> noInvoke{nullptr, &OnTouchEnded, &log};
-    EXPECT_EQ(table.SubscribeTouched(scope.id, &noInvoke, &refused), GE_Result_InvalidArg);
+    EXPECT_EQ(table.SubscribeTouched(scopeBits, &noInvoke, &refused), GE_Result_InvalidArg);
     EXPECT_EQ(ProbeSystem::Calls().load(), calls);
 }
 

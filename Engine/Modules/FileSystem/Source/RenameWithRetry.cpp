@@ -1,5 +1,7 @@
 #include "FileSystem/RenameWithRetry.h"
+#include "FileSystem/NoFileIoScope.h"
 
+#include <cassert>
 #include <chrono>
 #include <thread>
 
@@ -14,6 +16,7 @@ constexpr std::chrono::milliseconds kRenameRetryDelay{200};
 bool RenameWithRetry(const std::filesystem::path& from, const std::filesystem::path& to,
                      const std::function<bool()>& shouldCancel, std::error_code& error)
 {
+    assert(!NoFileIoScope::IsOn() && "RenameWithRetry renames a file inside a NoFileIoScope mark");
     for (int attempt = 0; attempt < kRenameAttempts; ++attempt)
     {
         if (shouldCancel && shouldCancel())

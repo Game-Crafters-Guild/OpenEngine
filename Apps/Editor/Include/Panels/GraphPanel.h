@@ -200,6 +200,7 @@ public:
     void OnPostLayout() override;
 
 private:
+    class GraphSnapshotCommand;
     void RebuildPalette();
     // Rebuilds the palette on the next deferred drain, at most once however often it is asked.
     void SchedulePaletteRebuild();
@@ -308,6 +309,17 @@ private:
     void HidePaletteNodeDragGhost();
     bool ApplyNodeParameterValue(const std::string& nodeId, const std::string& key,
                                  const std::string& value);
+    // The undo target of a graph edit. The panel owns the document, so the target holds a weak
+    // handle to the panel and does nothing once the panel is gone.
+    Editor::UndoRedoService::SnapshotTarget MakeGraphSnapshotTarget();
+    // What a graph undo step keeps: the panel, checked at each use, and the document it was recorded on.
+    struct GraphDocumentRef
+    {
+        WeakRef<GraphPanel> Panel;
+        std::uint64_t DocumentId = 0;
+    };
+    static bool CaptureGraphSnapshotOf(const GraphDocumentRef& document, std::vector<std::uint8_t>& out);
+    static bool ApplyGraphSnapshotOf(const GraphDocumentRef& document, const std::vector<std::uint8_t>& in);
     Editor::UndoRedoService::InteractiveEdit BeginGraphParameterEdit(const char* actionName);
     Editor::UndoRedoService::InteractiveEdit BeginGraphVariableEdit(const char* actionName);
 
@@ -338,6 +350,9 @@ private:
     std::string m_GraphTransitionEditLinkId;
 
     Graph::Model m_Model;
+    // A save keeps this id; opening, creating or discarding a graph takes a new one, so a step
+    // recorded on the graph before writes nothing into the new one, and undo passes over it.
+    std::uint64_t m_DocumentId = 1;
     std::string m_PanelKindId;
     RequestOpenGraphAssetFn m_RequestOpenGraphAsset;
     bool m_ForwardingOpenGraph = false;

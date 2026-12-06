@@ -53,11 +53,9 @@ struct GameConfig
     // Player applies it to RenderServices at startup.
     Rendering::LodProjectSettings lodSelection;
 
-    // Engine-wide anti-aliasing + render-scale defaults (rendering.aaMode /
-    // msaa / fxaaQuality / taaRenderScale / drsMode / drsTargetFps), copied
-    // from the project at package time and applied to RenderServices at
-    // startup — a shipped game runs the same AA stack the editor previewed,
-    // SSAA included. Per-camera Camera overrides still win per view.
+    // The project's anti-aliasing, render-scale and pixel-density defaults (the rendering.* keys), copied at
+    // package time and applied to RenderServices at startup, so the game draws as the editor previewed, SSAA
+    // included. A Camera's own overrides still win for its view.
     Rendering::AntiAliasingProjectSettings renderQuality;
 
     // The project's render layer names (rendering.renderLayerNames), copied from the project at
@@ -78,8 +76,10 @@ struct GameConfig
     int hdrTargetDisplay = -1;
     Rendering::HdrStaticMetadata hdrStaticMetadata{};
 
-    // Scripting — assembly loaded from Managed/ relative to exe
-    std::string scriptAssemblyPath = "Managed/UserScripts.dll";
+    // The C# script assembly, absolute or relative to the Player's content root (the executable's
+    // folder, Contents/Resources in a macOS bundle), also when --config names another game.config.
+    // Empty: the game has no C# scripts. A package names the assembly that its build staged.
+    std::string scriptAssemblyPath;
 
     // Branding
     std::string appIconPath; // optional, for exe icon / macOS bundle
@@ -97,5 +97,37 @@ GameConfig LoadGameConfig(const std::filesystem::path& path);
 
 /// Save a GameConfig to a JSON file.
 bool SaveGameConfig(const std::filesystem::path& path, const GameConfig& cfg);
+
+/// The path of the project settings file of the project at `projectRoot`: the file that the Editor's settings
+/// panels write and the Engine's readers read. Returns `<projectRoot>/.Editor/ProjectSettings.json`,
+/// lexically normalized; a relative or empty root gives a relative path. The file does not have to exist.
+std::filesystem::path ProjectSettingsFilePath(const std::filesystem::path& projectRoot);
+
+// The keys of a project's settings file that LoadProjectGameConfig reads and the Editor's settings rows write.
+inline constexpr const char* kProjectGameNameKey = "build.gameName";
+inline constexpr const char* kProjectWindowModeKey = "build.player.windowMode";
+inline constexpr const char* kProjectWindowWidthKey = "window.width";
+inline constexpr const char* kProjectWindowHeightKey = "window.height";
+inline constexpr const char* kProjectWindowVsyncKey = "window.vsync";
+inline constexpr const char* kProjectAutoGenerateLodsKey = "import.autoGenerateLODs";
+
+/// The largest width or height, in pixels, of a recorded movie's frame (--movie-width, --movie-height, the Editor's
+/// movie recorder). The Player's window has its own bound, below.
+inline constexpr uint32_t kMaxPlayerFrameExtent = 16384;
+
+/// The smallest and the largest width or height, in pixels, of the window the Player opens from a `game.config`:
+/// LoadGameConfig clamps the window to them, the Build page's rows store no size outside them, and an export ships
+/// none.
+inline constexpr uint32_t kMinExportedWindowExtent = 320;
+inline constexpr uint32_t kMaxExportedWindowExtent = 7680;
+
+/// The window width or height an export uses for a `stored` one: below 1 gives `defaultValue`; any other value is
+/// clamped to kMinExportedWindowExtent and kMaxExportedWindowExtent.
+uint32_t ExportedWindowExtent(int64_t stored, uint32_t defaultValue);
+
+/// The game config every export of the project at `projectRoot` ships, read from its project settings file (the keys
+/// above). A missing file or key, or a value of the wrong type, keeps the default; a file that is not a JSON object
+/// and a window size not used as written log a warning. An empty root gives the defaults, named "My Game".
+GameConfig LoadProjectGameConfig(const std::filesystem::path& projectRoot);
 
 } // namespace GameEngine

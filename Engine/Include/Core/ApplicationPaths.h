@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Types/FunctionRef.h"
+
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -18,6 +21,17 @@ public:
      * @return Absolute path to the executable directory
      */
     static std::filesystem::path GetExecutableDirectory();
+
+    /**
+     * @brief The path that a system call writes into a buffer, read into a buffer that doubles until the path fits.
+     * GetExecutableDirectory reads the executable's path through it on every platform.
+     *
+     * @p read takes a buffer and its size in native units. It gives the path's length without the terminator when
+     * the path fits, the size or more when the path was cut, and a negative value when the call failed.
+     * @return The path; empty when @p read fails or the path does not fit in 65536 units
+     */
+    static std::filesystem::path ReadPathIntoGrowingBuffer(
+        FunctionRef<std::ptrdiff_t(std::filesystem::path::value_type* buffer, std::size_t size)> read);
 
     /**
      * @brief Get the root of the engine assets staged for the executable: beside it, or in
@@ -146,8 +160,9 @@ public:
     /**
      * @brief Sanitize an identifier for safe use as a single folder name.
      *
-     * Replaces characters illegal or problematic on common filesystems with '_',
-     * trims trailing spaces/dots (Windows), and collapses empty to "App".
+     * Replaces characters that filesystems refuse with '_', trims leading spaces and trailing spaces and dots,
+     * and gives "App" for an empty result. The result is the same on every host and is never
+     * IsWindowsSpecialPathPart: a device name gets '_' before its first dot, or at its end ("Aux" gives "Aux_").
      */
     static std::string SanitizeForFolderName(std::string_view name);
 };

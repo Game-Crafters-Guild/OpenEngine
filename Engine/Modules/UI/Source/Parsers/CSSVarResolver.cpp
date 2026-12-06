@@ -1,10 +1,10 @@
-// CSS custom-property var() resolution. Split out of CSSParser.cpp (P4f).
+// CSS custom-property var() resolution.
 
 #include "CSSParserDetail.h"
+#include "Types/StringUtils.h"
 #include "UI/UIStyle.h"
 
 #include <algorithm>
-#include <cctype>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -52,7 +52,6 @@ bool CSSDetail::ContainsVarCall(std::string_view s)
 {
     bool inSingleQuote = false;
     bool inDoubleQuote = false;
-    auto lc = [](char c) { return (char)std::tolower((unsigned char)c); };
     for (size_t i = 0; i + 3 < s.size(); ++i)
     {
         const char c = s[i];
@@ -68,7 +67,7 @@ bool CSSDetail::ContainsVarCall(std::string_view s)
         }
         if (inSingleQuote || inDoubleQuote)
             continue;
-        if (lc(s[i]) == 'v' && lc(s[i + 1]) == 'a' && lc(s[i + 2]) == 'r' && s[i + 3] == '(')
+        if (StartsWithIgnoreCase(s.substr(i), "var("))
             return true;
     }
     return false;
@@ -91,15 +90,6 @@ bool CSSDetail::ResolveVarFunctions(const std::unordered_map<StringId, std::stri
     bool inSingleQuote = false;
     bool inDoubleQuote = false;
 
-    auto startsWithVarParen = [&](std::string_view s) -> bool
-    {
-        if (s.size() < 4)
-            return false;
-        const char v0 = s[0], v1 = s[1], v2 = s[2], v3 = s[3];
-        auto lc = [](char c) { return (char)std::tolower((unsigned char)c); };
-        return lc(v0) == 'v' && lc(v1) == 'a' && lc(v2) == 'r' && v3 == '(';
-    };
-
     size_t i = 0;
     while (i < input.size())
     {
@@ -119,7 +109,7 @@ bool CSSDetail::ResolveVarFunctions(const std::unordered_map<StringId, std::stri
             continue;
         }
 
-        if (!inSingleQuote && !inDoubleQuote && startsWithVarParen(input.substr(i)))
+        if (!inSingleQuote && !inDoubleQuote && StartsWithIgnoreCase(input.substr(i), "var("))
         {
             size_t j = i + 4;
             int parenDepth = 1;
@@ -156,7 +146,7 @@ bool CSSDetail::ResolveVarFunctions(const std::unordered_map<StringId, std::stri
                 return false;
 
             std::string_view inner = input.substr(i + 4, j - (i + 4));
-            inner = TrimView(inner);
+            inner = TrimWhitespaceView(inner);
 
             std::string_view namePart = inner;
             std::string_view fallbackPart{};
@@ -191,8 +181,8 @@ bool CSSDetail::ResolveVarFunctions(const std::unordered_map<StringId, std::stri
                     }
                 }
             }
-            namePart = TrimView(namePart);
-            fallbackPart = TrimView(fallbackPart);
+            namePart = TrimWhitespaceView(namePart);
+            fallbackPart = TrimWhitespaceView(fallbackPart);
 
             if (namePart.size() < 3 || !(namePart[0] == '-' && namePart[1] == '-'))
                 return false;

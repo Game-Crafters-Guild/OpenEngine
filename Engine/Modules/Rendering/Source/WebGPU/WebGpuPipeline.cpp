@@ -3,10 +3,15 @@
 
 #include "WebGpuConversions.h"
 #include "WebGpuDevice.h"
+#if !defined(__EMSCRIPTEN__)
+#include "WebGpuSpirvRewriter.h"
+#endif
 #include "WebGpuUnsupported.h"
 
+#include "../Materials/Shader/SpirvInstructions.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
+#include "Rendering/ShaderCache/ShaderStageRecord.h"
 
 #include "Logger/Logger.h"
 
@@ -22,6 +27,7 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -33,39 +39,21 @@ namespace
 // SPIR-V and WGSL both name the engine's entry point "main".
 constexpr const char* kShaderEntryPoint = "main";
 
-// The workgroup size a compute shader declares: OpExecutionMode LocalSize in SPIR-V, or the
-// literal @workgroup_size of WGSL (an omitted dimension is 1). Nullopt when the size is not
-// a literal (a specialization constant or a WGSL override) or the blob is neither.
+// The workgroup size a compute shader declares: the first OpExecutionMode LocalSize in SPIR-V (nullopt when
+// it does not have three operands), or the literal @workgroup_size of WGSL (an omitted dimension is 1). Nullopt
+// when the size is not a literal (a specialization constant or a WGSL override) or the blob is neither.
 std::optional<std::array<uint32_t, 3>> DeclaredWorkgroupSize(const std::vector<uint8_t>& bytes)
 {
-    constexpr uint32_t kSpirvMagic = 0x07230203u;
-    constexpr uint32_t kSpirvHeaderWords = 5;
-    constexpr uint32_t kOpExecutionMode = 16;
-    constexpr uint32_t kExecutionModeLocalSize = 17;
-    uint32_t firstWord = 0;
-    if (bytes.size() >= sizeof(uint32_t))
+    if (const std::optional<std::vector<uint32_t>> words = ReadSpirvWords(bytes))
     {
-        std::memcpy(&firstWord, bytes.data(), sizeof(uint32_t));
-    }
-    if (firstWord == kSpirvMagic && bytes.size() % sizeof(uint32_t) == 0)
-    {
-        std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
-        std::memcpy(words.data(), bytes.data(), bytes.size());
-        for (size_t at = kSpirvHeaderWords; at < words.size();)
+        // The literal operands of LocalSize are x, y and z.
+        const std::optional<std::span<const uint32_t>> localSize =
+            SpirvExecutionModeOperands(*words, Spirv::kExecutionModeLocalSize);
+        if (!localSize || localSize->size() != 3)
         {
-            const uint32_t wordCount = words[at] >> 16;
-            const uint32_t opcode = words[at] & 0xFFFFu;
-            if (wordCount == 0 || at + wordCount > words.size())
-            {
-                return std::nullopt;
-            }
-            if (opcode == kOpExecutionMode && wordCount == 6 && words[at + 2] == kExecutionModeLocalSize)
-            {
-                return std::array<uint32_t, 3>{words[at + 3], words[at + 4], words[at + 5]};
-            }
-            at += wordCount;
+            return std::nullopt;
         }
-        return std::nullopt;
+        return std::array<uint32_t, 3>{(*localSize)[0], (*localSize)[1], (*localSize)[2]};
     }
 
     const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -219,19 +207,16 @@ WGPUShaderModule WebGpuDevice::CreateShaderModule(const std::vector<uint8_t>& by
     // The SPIR-V magic in the first word tells them apart and validates that:
     // a package cooked without WGSL chunks arrives here as SPIR-V and is
     // rejected by name below instead of reaching wgpu as garbage WGSL.
-    constexpr uint32_t kSpirvMagic = 0x07230203u;
-    uint32_t firstWord = 0;
-    if (bytes.size() >= sizeof(uint32_t))
-    {
-        std::memcpy(&firstWord, bytes.data(), sizeof(uint32_t));
-    }
-    const bool isSpirv = firstWord == kSpirvMagic && (bytes.size() % sizeof(uint32_t)) == 0;
+    const bool isSpirv = IsSpirvModule(bytes) && (bytes.size() % sizeof(uint32_t)) == 0;
 
     WGPUShaderModuleDescriptor desc{};
     desc.label = WebGpu::MakeStringView(debugName);
 
     WGPUShaderSourceSPIRV spirvSource{};
     WGPUShaderSourceWGSL wgslSource{};
+#if !defined(__EMSCRIPTEN__)
+    std::vector<uint32_t> preparedSpirv;
+#endif
     if (isSpirv)
     {
         if (!m_SupportsSpirv)
@@ -240,8 +225,24 @@ WGPUShaderModule WebGpuDevice::CreateShaderModule(const std::vector<uint8_t>& by
             return nullptr;
         }
         spirvSource.chain.sType = WGPUSType_ShaderSourceSPIRV;
-        spirvSource.codeSize = static_cast<uint32_t>(bytes.size() / sizeof(uint32_t));
-        spirvSource.code = reinterpret_cast<const uint32_t*>(bytes.data());
+#if !defined(__EMSCRIPTEN__)
+        // Native SPIR-V modules carry combined image samplers and write-only storage buffers that
+        // wgpu-native's naga frontend rejects; lower them to match the split bind-group layout.
+        if (const std::optional<std::vector<uint32_t>> words = ReadSpirvWords(bytes))
+        {
+            preparedSpirv = WebGpuSpirvRewriter::PrepareForWgpu(*words, kCombinedSamplerBindingOffset);
+        }
+        if (!preparedSpirv.empty())
+        {
+            spirvSource.codeSize = static_cast<uint32_t>(preparedSpirv.size());
+            spirvSource.code = preparedSpirv.data();
+        }
+        else
+#endif
+        {
+            spirvSource.codeSize = static_cast<uint32_t>(bytes.size() / sizeof(uint32_t));
+            spirvSource.code = reinterpret_cast<const uint32_t*>(bytes.data());
+        }
         desc.nextInChain = &spirvSource.chain;
     }
     else
@@ -251,7 +252,18 @@ WGPUShaderModule WebGpuDevice::CreateShaderModule(const std::vector<uint8_t>& by
         wgslSource.code.length = bytes.size();
         desc.nextInChain = &wgslSource.chain;
     }
-    return wgpuDeviceCreateShaderModule(m_Device, &desc);
+    // A module wgpu-native could not compile comes back non-null, and a pipeline built from it
+    // aborts the process inside wgpu-native, so a module whose creation reported an error is refused.
+    const uint64_t errorsBefore = s_UncapturedErrorsOnThisThread;
+    WGPUShaderModule module = wgpuDeviceCreateShaderModule(m_Device, &desc);
+    if (module != nullptr && s_UncapturedErrorsOnThisThread != errorsBefore)
+    {
+        Logger::Log::Error("WebGpuDevice: shader '{}' is refused: wgpu could not compile it (the error above)",
+                           debugName ? debugName : "");
+        wgpuShaderModuleRelease(module);
+        return nullptr;
+    }
+    return module;
 }
 
 namespace
@@ -775,7 +787,7 @@ PipelineHandle WebGpuDevice::CreateConcreteGraphicsPipeline(const GraphicsPipeli
     if (fk.ColorCount > gd.ColorBlend.attachments.size() && !gd.ColorBlend.attachments.empty())
     {
         Logger::Log::Warning(
-            "WebGpuDevice: pipeline '{}' — render pass has {} colour targets but the pipeline "
+            "WebGpuDevice: pipeline '{}' — render pass has {} color targets but the pipeline "
             "describes {}; targets {}+ are write-masked off and store nothing",
             gd.DebugName, static_cast<uint32_t>(fk.ColorCount),
             static_cast<uint32_t>(gd.ColorBlend.attachments.size()),

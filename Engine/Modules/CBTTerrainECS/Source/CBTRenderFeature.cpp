@@ -1,5 +1,6 @@
 #include "CBTTerrainECS/CBTRenderFeature.h"
 
+#include "CBTPlanetPageParams.h"
 #include "CBTTerrainECS/CBTTerrainMaterial.h"
 
 #include "CBTTerrain/CBTDemandTuning.h"
@@ -8,13 +9,16 @@
 #include "CBTTerrain/CBTNearBias.h"
 #include "CBTTerrain/CBTResources.h"
 #include "CBTTerrain/CBTScreenTarget.h"
+#include "CBTTerrain/CBTUpdateNode.h"
 
 #include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/DrawCommand.h"
+#include "Engine/Rendering/DrawCommandProducer.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/PipelineVariantCache.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewRegistry.h"
 
@@ -23,6 +27,7 @@
 #include "Ocean/OceanSeabedVisibility.h"
 #include "Terrain/TerrainMaterialRecord.h"
 #include "TerrainECS/PageLevelRule.h"
+#include "TerrainECS/PagedHeightSampler.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainPages.h"
 #include "TerrainECS/TerrainService.h"
@@ -33,18 +38,19 @@
 #include "Rendering/Camera/CameraTypes.h" // CameraData
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Materials/MaterialAlphaMode.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
 
 #include "AssetCore/GUID.h"
 #include "Core/ApplicationPaths.h"
 #include "Core/CpuProfiler.h"
 #include "Logger/Logger.h"
-#include "Mathematics/CubeFaces.h"
-#include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "Types/Types.h" // HashStringId
 
 #include <algorithm> // std::min/max (sculpt region accumulation, water margin)
+#include <cassert>
 #include <chrono>
 #include <type_traits>
 #include <cmath>     // std::sqrt (planet surface-height sampling)
@@ -52,6 +58,7 @@
 #include <cstring>   // memcpy
 #include <filesystem>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::CBTTerrainECS
@@ -174,29 +181,22 @@ float OceanVisibleDepthM(const Ocean::OceanParamsGPU& params)
     return std::max(Ocean::OceanSeabedVisibleDepthM(params), kOpaqueWaterMarginM);
 }
 
-struct ResolvedWaterPlane
-{
-    bool Present = false;
-    float SurfaceY = 0.0f; // world Y of the calm water surface
-    float MarginM = 0.0f;  // seabed within this depth of it still refines at full detail
-};
-
 // The Ocean module's surface, when one is drawn, IS the water the terrain sits under: its sea
 // level (preset, origin shift and all) is what the surface shades at, so the classifier reads the
 // same value. Without an ocean, the Terrain component's authored SeaLevel names a water mesh the
 // engine cannot otherwise see, under which nothing shows through.
-ResolvedWaterPlane ResolveWaterPlane(RenderServices& rs, float terrainSeaLevel)
+CBTWaterPlane ResolveWaterPlane(RenderServices& rs, float terrainSeaLevel)
 {
     if (!WaterPlaneEnabled())
-        return {};
+        return {CBTWaterPlaneSource::SwitchedOff};
     if (const auto* ocean = rs.GetFeature<Ocean::OceanRenderFeature>(); ocean && ocean->HasOcean())
     {
         const Ocean::OceanParamsGPU params = ocean->GetParams();
-        return {true, params.SeaLevel, OceanVisibleDepthM(params)};
+        return {CBTWaterPlaneSource::Ocean, params.SeaLevel, OceanVisibleDepthM(params), kSubmergedCoarsen};
     }
     if (terrainSeaLevel > Components::kNoTerrainSeaLevel)
-        return {true, terrainSeaLevel, kOpaqueWaterMarginM};
-    return {};
+        return {CBTWaterPlaneSource::TerrainSeaLevel, terrainSeaLevel, kOpaqueWaterMarginM, kSubmergedCoarsen};
+    return {CBTWaterPlaneSource::NoWater};
 }
 
 // The staged CBT shader dir (the kernel program(s) + the graphics shaders + cbt_layout.glsl)
@@ -220,55 +220,28 @@ void AppendInputBytes(std::vector<uint8_t>& out, const T& value)
     out.insert(out.end(), bytes, bytes + sizeof(T));
 }
 
-// A face is anchored while the eye's gnomonic projection on it lies within this of the face's center
-// (1 is the face's side): the fragments near the eye then lie on an anchored face.
-constexpr double kPlanetPageAnchorGnomonic = 1.25;
-
-// The anchor of `face` (cbt_planet_page.glsl): the level-0 lattice point, on a face of `samples` a side, of
-// the eye's projection on the face, split in float64 into texels and the fractions past them.
-CBTTerrain::CBTPlanetPageAnchor PlanetPageAnchor(uint32_t face, const Mathematics::Vector3& eye, uint32_t samples)
-{
-    const Mathematics::CubeFaceAxes& axes = Mathematics::kCubeFaceAxes[face];
-    const double normal = static_cast<double>(axes.NormalSign) * static_cast<double>(eye[axes.NormalAxis]);
-    const double alongX = static_cast<double>(axes.XSign) * static_cast<double>(eye[axes.XAxis]);
-    const double alongZ = static_cast<double>(axes.ZSign) * static_cast<double>(eye[axes.ZAxis]);
-    CBTTerrain::CBTPlanetPageAnchor anchor;
-    anchor.TexelX = CBTTerrain::kCBTPlanetPageNoAnchor;
-    const double limit = kPlanetPageAnchorGnomonic * normal;
-    if (!(normal > 0.0) || std::abs(alongX) > limit || std::abs(alongZ) > limit)
-        return anchor;
-    const double halfSpan = 0.5 * static_cast<double>(samples - 1u);
-    const double x = (PageStreaming::EqualAngleFaceCoordinate(alongX / normal) + 1.0) * halfSpan;
-    const double z = (PageStreaming::EqualAngleFaceCoordinate(alongZ / normal) + 1.0) * halfSpan;
-    anchor.TexelX = static_cast<int32_t>(std::floor(x));
-    anchor.TexelZ = static_cast<int32_t>(std::floor(z));
-    anchor.FractionX = static_cast<float>(x - std::floor(x));
-    anchor.FractionZ = static_cast<float>(z - std::floor(z));
-    return anchor;
-}
-
-// The planet page tail of the surface params: the eye (planet-local, the planet centered at the world
-// origin, and relative to the render origin) and the anchor of every face of `samples` a side.
-void FillPlanetPageParams(const Rendering::CameraData& cam, uint32_t samples, CBTTerrain::CBTSurfaceParams& out)
-{
-    const Mathematics::Vector3 eye(cam.cameraPos.x, cam.cameraPos.y, cam.cameraPos.z);
-    const double sectorSize = static_cast<double>(cam.renderOriginSector[3]);
-    out.PlanetPaged = 1u;
-    out.PageEye = Mathematics::Vector4(eye.x, eye.y, eye.z, 0.0f);
-    out.PageEyeRelative = Mathematics::Vector4(
-        static_cast<float>(static_cast<double>(eye.x) - cam.renderOriginSector[0] * sectorSize),
-        static_cast<float>(static_cast<double>(eye.y) - cam.renderOriginSector[1] * sectorSize),
-        static_cast<float>(static_cast<double>(eye.z) - cam.renderOriginSector[2] * sectorSize), 0.0f);
-    for (uint32_t face = 0; face < CBTTerrain::kCubeFaceCount6; ++face)
-        out.PageAnchors[face] = PlanetPageAnchor(face, eye, samples);
-}
-
 // One axis of the authored size in terrain uv: kCBTSurfaceUnclipped where the lattice does not reach
 // past the authored size (or no authored size is set), so no triangle at the lattice's edge is clipped.
 float SurfaceExtentAxis(float authoredSize, float latticeSize)
 {
     return authoredSize > 0.0f && authoredSize < latticeSize ? authoredSize / latticeSize
                                                              : CBTTerrain::kCBTSurfaceUnclipped;
+}
+
+// The view-projection of `camera` for points relative to the origin of sector `originSector` (the CBT
+// frame's render origin), from its viewProjRel in double: one fp32 rounding per element. The matrix is the
+// unjittered logic-domain one; a flipped viewport (negative height, WorldPassFlipY) acts after clip space.
+Mathematics::Matrix4x4 CullViewProjection(const Rendering::CameraData& camera,
+                                          const Mathematics::Vector3Int& originSector)
+{
+    return PostmultiplyTranslationBySectorDelta(camera.viewProjRel, CameraRenderOriginSector(camera), originSector);
+}
+
+// Whether a pipeline view draws the CBT terrain this frame (CBTRenderNode::DeclareForView's gates).
+bool PipelineViewDrawsCbtTerrain(const Rendering::ViewDesc& view, const TerrainECS::TerrainRenderFeature* terrainRender)
+{
+    return TerrainECS::TerrainRenderFeature::PurposeDrawsTerrain(view.purpose) && terrainRender != nullptr &&
+           terrainRender->ViewDrawsActiveTerrain(view.ActiveRenderLayerMask());
 }
 } // namespace
 
@@ -340,6 +313,13 @@ bool CBTRenderFeature::EnsureInitialized(IDevice& device, RenderServices& rs)
     // is retried in BuildDrawCommand.
     EnsureMaterial(rs);
 
+    // A device rebuild runs the bring-up again; the registration stays. writesDepth is false: the
+    // terrain reports its depth changes through WritesDynamicDepth, so a terrain at rest keeps the
+    // depth-derived idle skips.
+    if (!m_PlanarReflectionEmit)
+        m_PlanarReflectionEmit = rs.RegisterForwardEmit(
+            [this](ForwardEmitContext& ctx) { EmitPlanarReflectionDraw(ctx); }, /*writesDepth=*/false);
+
     m_Initialized = true;
     Logger::Log::Info("CBTRenderFeature: initialized (kernels + {} MiB instance)",
                       m_Instance.GetResources().GetPersistentByteSize() / (1024u * 1024u));
@@ -396,7 +376,9 @@ void CBTRenderFeature::OnDeviceRebuilt(IDevice* device)
     m_InitAttempted = false;
 
     // Derived caches keyed on the dead resources.
-    m_DrawBuffers.clear();  // rebuilt from live handles by BuildDrawCommand
+    for (auto& arm : m_DrawBuffers)
+        arm.clear(); // rebuilt from live handles by BuildDrawCommand
+    m_CullViews.clear();
     m_BoundHeightmap = {};
     m_TerrainShadowSource = {};
     m_TerrainShadowBake.OnDeviceRebuilt();
@@ -472,12 +454,10 @@ void CBTRenderFeature::RefineRestartedTree(const CBTTerrain::CBTFrameParams& par
 
 void CBTRenderFeature::ConsumeTerrainRetire(const TerrainECS::TerrainRenderFeature& terrainFeature)
 {
-    if (!m_Initialized)
-        return;
     const uint64_t retireGeneration = terrainFeature.GetTerrainTextureRetireGeneration();
-    // First sight: adopt the current generation without acting. A re-provision (or a terrain
-    // teardown) that ran before CBT initialized must not trigger a rebind of an already-clean ring.
-    if (!m_TerrainRetireGenerationSynced)
+    // Before the bring-up and at first sight, the rings name no retired texture: adopt the current
+    // generation without acting, so an earlier retire does not rebind an already-clean ring.
+    if (!m_Initialized || !m_TerrainRetireGenerationSynced)
     {
         m_LastTerrainRetireGeneration = retireGeneration;
         m_TerrainRetireGenerationSynced = true;
@@ -543,6 +523,39 @@ bool CBTRenderFeature::EnsureMaterial(RenderServices& rs)
     return true;
 }
 
+MaterialKeyword CBTRenderFeature::ComposeColorKeywords(
+    MaterialKeyword worldPassKeywords,
+    MaterialKeyword reflectionsKeyword,
+    std::optional<MaterialKeyword> heightFogOverride)
+{
+    MaterialKeyword keywords = worldPassKeywords | reflectionsKeyword;
+    if (heightFogOverride)
+        keywords = (keywords & ~MaterialKeyword::HeightFog) | *heightFogOverride;
+    return Rendering::ContributorColorKeywords(keywords, MaterialKeyword::None, /*meshBacked=*/false);
+}
+
+void CBTRenderFeature::RequestColorPipelines(RenderServices& rs,
+                                             std::optional<MaterialKeyword> worldPassKeywords,
+                                             const std::optional<PipelineFormatKey>& worldColorFormats)
+{
+    if (!EnsureMaterial(rs) || !m_Material)
+        return;
+    // Base compile runs on a worker (EnsureMaterial); a subsequent paused frame warms the color
+    // variant once the base pipeline publishes.
+    if (!m_Material->GetGraphicsPipelineId().IsValid())
+        return;
+    if (!worldPassKeywords || !worldColorFormats || worldColorFormats->ColorCount == 0u)
+        return;
+    // RecordPausedViewWarmKeys already folds the blueprint's height-fog state (via
+    // ReadWorldPassViewState) into DeclaredWorldPassKeywords; ComposeColorKeywords applies the
+    // same mesh-free contributor narrowing as the live draw.
+    const MaterialKeyword contributorKeywords =
+        ComposeColorKeywords(*worldPassKeywords, MaterialKeyword::None, std::nullopt);
+    rs.Materials().Variants().WarmColorVariant(*m_Material, VertexAttributeFlags::None,
+                                               PrimitiveTopology::TriangleList, contributorKeywords,
+                                               rs.GetFrontFace(), ColorDepthTest::Material, *worldColorFormats);
+}
+
 bool CBTRenderFeature::ClaimUpdate(const void* graph, uint64_t rgFrameIndex)
 {
     // Single-frame-graph assumption (documented C3 limitation): the CBT sim runs
@@ -574,6 +587,12 @@ bool CBTRenderFeature::RunsOffFrustumKeepStep() const
 {
     return m_DomainConfig.DomainMode != CBTTerrain::kDomainSpherical &&
            m_Classify.Mode == CBTTerrain::kClassifyScreenSpace && DemandTuningEnabled();
+}
+
+bool CBTRenderFeature::ArmsPoolPressure() const
+{
+    return m_DomainConfig.DomainMode != CBTTerrain::kDomainSpherical &&
+           m_Classify.Mode == CBTTerrain::kClassifyScreenSpace && m_Classify.PoolPressure != 0u;
 }
 
 bool CBTRenderFeature::TerrainSourceChanged() const
@@ -608,30 +627,6 @@ Rendering::TextureHandle CBTRenderFeature::PagedHeightSource(uint32_t terrainInd
     return pages->CacheTexture();
 }
 
-namespace
-{
-// This frame's slot of the page-table ring the grass placement binds too. Invalid when the slot's first
-// word does not fit the frame params' float lane.
-TerrainECS::TerrainPageTableRing::Slot BindPageTableRing(Engine::Renderer::RenderServices* services, uint32_t terrainIndex,
-                                                         uint32_t generation)
-{
-    auto* pages = services ? services->GetFeature<TerrainECS::TerrainPageFeature>() : nullptr;
-    if (pages == nullptr)
-        return {};
-    TerrainECS::TerrainPageTableRing::Slot ring = pages->BindTableRing(terrainIndex, generation);
-    // The first word rides a float lane of the frame params (kCBTPageRingBaseLane).
-    constexpr uint32_t kExactFloatWords = 1u << 24;
-    if (ring.Buffer.IsValid() && ring.FirstWord >= kExactFloatWords)
-    {
-        Logger::Log::Error("CBT: page table ring slot starts at word {}, past the frame params' exact range; the "
-                           "terrain draws from its textures",
-                           ring.FirstWord);
-        return {};
-    }
-    return ring;
-}
-} // namespace
-
 uint32_t CBTRenderFeature::PagedSurfacePlanes(uint32_t terrainIndex, std::span<const uint32_t>& words,
                                               uint64_t& version)
 {
@@ -657,14 +652,12 @@ uint32_t CBTRenderFeature::PagedSurfacePlanes(uint32_t terrainIndex, std::span<c
 }
 
 void CBTRenderFeature::LogCommittedHeightSource(uint32_t terrainIndex, uint32_t generation, bool paged,
-                                                uint32_t frameIndex)
+                                                bool sourceChanged, uint32_t frameIndex)
 {
-    if (terrainIndex == m_CommittedSourceTerrain && generation == m_CommittedSourceGeneration &&
-        paged == m_CommittedSourcePaged)
+    if (terrainIndex == m_CommittedSourceTerrain && generation == m_CommittedSourceGeneration && !sourceChanged)
         return;
     m_CommittedSourceTerrain = terrainIndex;
     m_CommittedSourceGeneration = generation;
-    m_CommittedSourcePaged = paged;
     Logger::Log::Info("Terrain pages: the CBT draws terrain {} (generation {}) from its {} from frame {}", terrainIndex,
                       generation, paged ? "pages" : "texture", frameIndex);
 }
@@ -730,29 +723,28 @@ CBTTerrain::CBTActivitySlot CBTRenderFeature::BeginUpdateActivityReadback(
     return m_ActivityReadback.Begin(frame, m_RestGate.OnUpdateRecorded(forced));
 }
 
-bool CBTRenderFeature::BuildPrepassHead(RenderServices& rs, ViewId viewId, const DrawCommand& colour,
+bool CBTRenderFeature::BuildPrepassHead(RenderServices& rs, ViewId viewId, const DrawCommand& colorDraw,
                                         DrawCommand& outHead) const
 {
     if (!m_Material)
         return false;
-    // The vertex stage fetches the geometry (gIdxVis, gVertex from set 2), so the head is vertex-modified: the
-    // material's depth variant with no fragment stage, never the shared depth pipeline, which knows nothing of
-    // the modifier. It draws with the colour draw's layout (no vertex stream), and binds its geometry through
-    // the sets its pipeline declares (PipelineSetCount below).
+    // The vertex stage fetches the geometry (gIdxVis, gVertex from set 2), so the head is the material's depth
+    // variant with no fragment stage, never the shared depth pipeline, which knows nothing of the modifier. It
+    // has no vertex stream and binds the sets its pipeline declares (PipelineSetCount below).
     const MaterialKeyword headKeywords =
-        ChooseDepthHeadPipeline(DepthPassKeywords(rs.GetWorldPassKeywords(viewId)), DepthPassType::Prepass,
-                                /*alphaTest=*/false, /*vertexModified=*/true, /*sharedDepthOffered=*/false,
-                                /*writesReliefDepth=*/false)
+        ChooseDepthHeadPipeline(ForwardProducerPrepassKeywords(rs.GetWorldPassKeywords(viewId)),
+                                DepthPassType::Prepass, /*alphaTest=*/false, /*vertexModified=*/true, /*sharedDepthOffered=*/false,
+                                /*writesReliefDepth=*/false, /*shadesAlongRay=*/false)
             .Keywords;
-    const VertexAttributeFlags headVertexFlags = colour.VertexFlags;
+    const VertexAttributeFlags headVertexFlags = colorDraw.VertexFlags;
     PipelineVariantCache& variants = rs.Materials().Variants();
-    const PipelineVariantCache::VariantServeUnit* head = variants.FindOrRequestPrepassVariant(
-        *m_Material, headVertexFlags, PrimitiveTopology::TriangleList, headKeywords, FrontFace::CounterClockwise);
-    // A head whose pipeline the device has not built (still building, or failed) is not drawn: the colour
+    const PipelineVariantCache::VariantServeUnit* head =
+        FindOrRequestCBTPrepassHead(rs, *m_Material, headVertexFlags, headKeywords);
+    // A head whose pipeline the device has not built (still building, or failed) is not drawn: the color
     // draw writes its own depth instead.
     if (!head || !variants.EnsureConcreteWarm(*m_Material, head->PipelineId, rs.Views().GetViewPrepassFormatKey(viewId)))
         return false;
-    outHead = colour;
+    outHead = colorDraw;
     outHead.VertexFlags = headVertexFlags;
     outHead.InternedPipeline = head->PipelineId;
     outHead.PipelineMeta = head->VariantMeta.get();
@@ -762,7 +754,7 @@ bool CBTRenderFeature::BuildPrepassHead(RenderServices& rs, ViewId viewId, const
     return true;
 }
 
-bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId /*viewId*/,
+bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId viewId,
                                         MaterialKeyword passKeywords, DrawCommand& outCmd)
 {
     if (!EnsureMaterial(rs) || !m_Material)
@@ -815,74 +807,83 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId /*viewId*/,
         return false;
     }
 
-    // Set-2 SSBOs by reflected instance name: the vertex modifier reads gIdxVis (the VISIBLE stream),
-    // gVertex and TerrainParamsBuffer (the flags); the surface reads TerrainParamsBuffer.
-    // Refresh the handles from the live resources every frame: a stale cached handle binds silently.
+    // The view's draw arm: its cull view, or the ALL arm for a view the table does not list.
+    const uint32_t cullView = FindCullView(viewId);
+    const bool listed = cullView < kCBTMaxCullViews;
+    std::vector<Engine::Renderer::DrawBindings::BufferEntry>& buffers = m_DrawBuffers[cullView];
+
     // Set-2 SSBOs by reflected instance name: the vertex modifier's gIdxVis/gVertex, the shared
     // TerrainParamsBuffer + TerrainMaterialTableBuffer (both nameless blocks, so the block name IS
     // the reflected name), and the planet-shading fragment buffer (gCbtSurf = per-pixel normal
     // params), plus the atlas rows. The surface buffer is offset-bound to THIS frame's ring slot so
-    // the fragment reads element [0].
-    if (m_DrawBuffers.size() != 9)
+    // the fragment reads element [0]. Refresh the handles from the live resources every frame: a stale
+    // cached handle binds silently.
+    if (buffers.size() != 9)
     {
-        m_DrawBuffers.assign(9u, Engine::Renderer::DrawBindings::BufferEntry{});
-        m_DrawBuffers[0].Name = HashStringId("gIdxVis");
-        m_DrawBuffers[1].Name = HashStringId("gVertex");
-        m_DrawBuffers[2].Name = HashStringId("TerrainParamsBuffer");
-        m_DrawBuffers[3].Name = HashStringId("gCbtSurf");
-        m_DrawBuffers[4].Name = HashStringId("gAtlasRows");
-        m_DrawBuffers[5].Name = HashStringId("TerrainMaterialTableBuffer");
-        m_DrawBuffers[6].Name = HashStringId("gCbtChain");
-        m_DrawBuffers[7].Name = HashStringId("gCbtDrawLevel");
-        m_DrawBuffers[8].Name = HashStringId("gPageTable");
+        buffers.assign(9u, Engine::Renderer::DrawBindings::BufferEntry{});
+        buffers[0].Name = HashStringId("gIdxVis");
+        buffers[1].Name = HashStringId("gVertex");
+        buffers[2].Name = HashStringId("TerrainParamsBuffer");
+        buffers[3].Name = HashStringId("gCbtSurf");
+        buffers[4].Name = HashStringId("gAtlasRows");
+        buffers[5].Name = HashStringId("TerrainMaterialTableBuffer");
+        buffers[6].Name = HashStringId("gCbtChain");
+        buffers[7].Name = HashStringId("gCbtDrawLevel");
+        buffers[8].Name = HashStringId("gPageTable");
     }
-    m_DrawBuffers[0].Buffer = res.GetBuffer(CBTBinding::IndicesVisible);
-    m_DrawBuffers[1].Buffer = res.GetBuffer(CBTBinding::CurrentVertex);
-    m_DrawBuffers[2].Buffer = paramsSSBO;
-    m_DrawBuffers[2].Offset = 0u;
-    m_DrawBuffers[2].Range = static_cast<uint64_t>(terrainParamsCount) * sizeof(Terrain::TerrainGPUParams);
-    m_DrawBuffers[3].Buffer = res.GetSurfaceParamsBuffer();
-    m_DrawBuffers[3].Offset =
-        static_cast<uint64_t>(m_FrameSlot) * CBTTerrain::kCBTSurfaceParamsSlotStride;
-    m_DrawBuffers[3].Range = sizeof(CBTTerrain::CBTSurfaceParams);
+    // gIdxVis: cull view k's stream at word k * pool size of the visible streams, or the ALL stream.
+    const uint64_t streamBytes = static_cast<uint64_t>(res.GetPoolSize()) * sizeof(uint32_t);
+    buffers[0].Buffer = res.GetBuffer(listed ? CBTBinding::IndicesVisible : CBTBinding::IndicesAll);
+    buffers[0].Offset = listed ? cullView * streamBytes : 0u;
+    buffers[0].Range = streamBytes;
+    buffers[1].Buffer = res.GetBuffer(CBTBinding::CurrentVertex);
+    buffers[2].Buffer = paramsSSBO;
+    buffers[2].Offset = 0u;
+    buffers[2].Range = static_cast<uint64_t>(terrainParamsCount) * sizeof(Terrain::TerrainGPUParams);
+    buffers[3].Buffer = res.GetSurfaceParamsBuffer();
+    buffers[3].Offset = static_cast<uint64_t>(m_FrameSlot) * CBTTerrain::kCBTSurfaceParamsSlotStride;
+    buffers[3].Range = sizeof(CBTTerrain::CBTSurfaceParams);
     // The atlas indirection rows (quality-sweep slice 1): the SAME binding-17 ring the compute samples,
     // offset-bound to this frame's ring slot so the surface reads Rows[windowRow] directly. Bound
     // unconditionally (the shader declares it always); a non-atlas terrain's surface never reads it.
     const uint64_t atlasRowsSlotBytes =
         static_cast<uint64_t>(CBTTerrain::kAtlasWindowRows) * CBTTerrain::kAtlasRowBytes;
-    m_DrawBuffers[4].Buffer = res.GetAtlasRowsBuffer();
-    m_DrawBuffers[4].Offset = static_cast<uint64_t>(m_FrameSlot) * atlasRowsSlotBytes;
-    m_DrawBuffers[4].Range = atlasRowsSlotBytes;
-    m_DrawBuffers[5].Buffer = materialsSSBO;
-    m_DrawBuffers[5].Offset = 0u;
-    m_DrawBuffers[5].Range =
-        static_cast<uint64_t>(terrainMaterialCount) * sizeof(Terrain::TerrainMaterialRecord);
+    buffers[4].Buffer = res.GetAtlasRowsBuffer();
+    buffers[4].Offset = static_cast<uint64_t>(m_FrameSlot) * atlasRowsSlotBytes;
+    buffers[4].Range = atlasRowsSlotBytes;
+    buffers[5].Buffer = materialsSSBO;
+    buffers[5].Offset = 0u;
+    buffers[5].Range = static_cast<uint64_t>(terrainMaterialCount) * sizeof(Terrain::TerrainMaterialRecord);
     // The draw's prefiltered height chain and this frame's level rule (the vertex modifier moves far
     // vertices to the chain level of their distance). The compat surface declares neither, and the
     // binder leaves an entry the pipeline does not reflect unbound.
-    m_DrawBuffers[6].Buffer = res.GetHeightChainBuffer();
-    m_DrawBuffers[7].Buffer = res.GetDrawLevelParamsBuffer();
-    m_DrawBuffers[7].Offset = static_cast<uint64_t>(m_FrameSlot) * CBTTerrain::kCBTDrawLevelParamsSlotStride;
-    m_DrawBuffers[7].Range = sizeof(CBTTerrain::CBTDrawLevelParams);
+    buffers[6].Buffer = res.GetHeightChainBuffer();
+    buffers[7].Buffer = res.GetDrawLevelParamsBuffer();
+    buffers[7].Offset = static_cast<uint64_t>(m_FrameSlot) * CBTTerrain::kCBTDrawLevelParamsSlotStride;
+    buffers[7].Range = sizeof(CBTTerrain::CBTDrawLevelParams);
     // The planet fragment's page table: this frame's ring slot of the compute's binding 22. The narrow arm
     // has no ring and draws no planet from pages: gVertex stands in there, and the fragment never reads it.
     if (res.GetPageTableBuffer().IsValid())
     {
-        m_DrawBuffers[8].Buffer = res.GetPageTableBuffer();
-        m_DrawBuffers[8].Offset = m_PageRingOffset[m_FrameSlot];
-        m_DrawBuffers[8].Range = m_PageRingBytes[m_FrameSlot] != 0u ? m_PageRingBytes[m_FrameSlot]
-                                                                     : CBTTerrain::kCBTPageHeaderWords * sizeof(uint32_t);
+        buffers[8].Buffer = res.GetPageTableBuffer();
+        buffers[8].Offset = m_PageRingOffset[m_FrameSlot];
+        buffers[8].Range = m_PageRingBytes[m_FrameSlot] != 0u ? m_PageRingBytes[m_FrameSlot]
+                                                              : CBTTerrain::kCBTPageHeaderWords * sizeof(uint32_t);
     }
     else
     {
-        m_DrawBuffers[8].Buffer = m_DrawBuffers[1].Buffer;
-        m_DrawBuffers[8].Offset = 0u;
-        m_DrawBuffers[8].Range = 0u;
+        buffers[8].Buffer = buffers[1].Buffer;
+        buffers[8].Offset = 0u;
+        buffers[8].Range = 0u;
     }
+    // The record the view draws: its cull view's record, or the ALL record. Each indexCount is bounded by
+    // PrepareBisectorIndirect's clamp (3*POOL), so the offset-selected draw never walks past the identity
+    // index buffer.
+    const uint32_t drawStream = listed ? CBTCullViewDrawStream(cullView) : kDrawStreamAll;
 
     // Env-gated (GE_CBT_DESC_DEBUG) diagnostic: dump every set-2 handle the binder
     // resolves for this draw (by reflected name), plus the indirect buffer + the
-    // visible-record byte offset the DrawIndexedIndirectCount reads. A device-lost
+    // record byte offset the DrawIndexedIndirectCount reads. A device-lost
     // repro then shows whether a set-2 handle went 0/stale (unresolved -> the binder's
     // own "set=2 binding=N not resolvable" warning fires; grep for it), whether the
     // per-frame params handle churns (a cycling handle on the fragile per-draw-SSBO
@@ -892,14 +893,13 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId /*viewId*/,
     static const bool kCbtDescDebug = std::getenv("GE_CBT_DESC_DEBUG") != nullptr;
     if (kCbtDescDebug)
     {
-        Logger::Log::Info("CBT.DrawBindings basePipe=0x{:x} set2[gIdxVis]=0x{:x} set2[gVertex]=0x{:x} "
-                          "set2[TerrainParamsBuffer]=0x{:x} paramsRange={} identityIB=0x{:x} "
-                          "countBuf=0x{:x} indirectBuf=0x{:x} visibleRecordOffset={} meta={}",
-                          pipeId.Value, m_DrawBuffers[0].Buffer.id, m_DrawBuffers[1].Buffer.id,
-                          m_DrawBuffers[2].Buffer.id, m_DrawBuffers[2].Range,
+        Logger::Log::Info("CBT.DrawBindings view={} cullView={} basePipe=0x{:x} set2[gIdxVis]=0x{:x}+{} "
+                          "set2[gVertex]=0x{:x} set2[TerrainParamsBuffer]=0x{:x} paramsRange={} identityIB=0x{:x} "
+                          "countBuf=0x{:x} indirectBuf=0x{:x} recordOffset={} meta={}",
+                          static_cast<uint32_t>(viewId), cullView, pipeId.Value, buffers[0].Buffer.id,
+                          buffers[0].Offset, buffers[1].Buffer.id, buffers[2].Buffer.id, buffers[2].Range,
                           res.GetIdentityIndexBuffer().id, res.GetDrawCountBuffer().id,
-                          res.GetBuffer(CBTBinding::IndirectDraw).id,
-                          static_cast<uint32_t>(kDrawStreamVisible) * kIndirectDrawStrideBytes,
+                          res.GetBuffer(CBTBinding::IndirectDraw).id, drawStream * kIndirectDrawStrideBytes,
                           static_cast<const void*>(m_Material->GetShaderMeta().get()));
     }
 
@@ -920,12 +920,8 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId /*viewId*/,
     outCmd.IndirectCountBuffer = res.GetDrawCountBuffer();
     outCmd.IndirectMaxDrawCount = kDrawCountValue; // 1
     outCmd.IndirectStride = kIndirectDrawStrideBytes; // 20 = VkDrawIndexedIndirectCommand
-    // Draw the VISIBLE-stream record (Classify frustum-culls into it); its indexCount
-    // is bounded by PrepareBisectorIndirect's clamp (3*POOL), same as the ALL record,
-    // so the offset-selected draw can never walk past the identity index buffer.
-    outCmd.IndirectCommandOffset =
-        static_cast<size_t>(kDrawStreamVisible) * kIndirectDrawStrideBytes; // 20
-    outCmd.Bindings.Buffers = m_DrawBuffers;
+    outCmd.IndirectCommandOffset = static_cast<size_t>(drawStream) * kIndirectDrawStrideBytes;
+    outCmd.Bindings.Buffers = buffers;
 
     // The twelve maps cbt_surface declares by name under the compat profile (set 2, b20-31). The
     // bindless profile reaches the same images through the indices already in the params/material
@@ -967,7 +963,7 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId /*viewId*/,
         bind("cbt_Layer1Albedo", layers.Albedo[1]);
         bind("cbt_Layer1Normal", layers.Normal[1]);
         bind("cbt_Layer1Orm", layers.Orm[1]);
-        // The unified colour map; the params row's kTerrainFlagHasColorMap says whether to read it.
+        // The unified color map; the params row's kTerrainFlagHasColorMap says whether to read it.
         bind("cbt_Colormap", terrainFeature->GetFieldTexture(TerrainECS::TerrainField::Color, primary,
                                                              TerrainECS::TerrainFieldMap::Unified));
         {
@@ -1013,6 +1009,163 @@ bool CBTRenderFeature::BuildDrawCommand(RenderServices& rs, ViewId /*viewId*/,
     }
 
     return true;
+}
+
+void CBTRenderFeature::EmitForwardDraw(RenderServices& rs, RenderGraph::RGFrame& frame, ViewId viewId,
+                                       MaterialKeyword passKeywords, bool withPrepassHead)
+{
+    // Bisect toggle (GE_CBT_NO_DRAW=1): the CBT.Update compute keeps running, and no view draws the terrain.
+    static const bool kCbtNoDraw = std::getenv("GE_CBT_NO_DRAW") != nullptr;
+    if (kCbtNoDraw)
+        return;
+    // The terrain draws into this view, so an update that is not at rest can change the view's depth.
+    if (WritesDynamicDepth())
+        rs.NotifyUnversionedMotion(viewId);
+
+    // The update outputs, imported into this frame once: every view's reads resolve to the same buffers,
+    // so each draw gets its compute-to-graphics edge.
+    const CBTTerrain::CBTUpdateOutputs outputs = CBTTerrain::CBTUpdateNode::ImportOutputs(frame, m_Instance);
+    if (!outputs.IndirectDraw.IsValid())
+        return;
+
+    DrawCommand cmd{};
+    if (!BuildDrawCommand(rs, viewId, passKeywords, cmd))
+        return;
+    cmd.Producer = m_DrawProducer;
+    const bool listed = FindCullView(viewId) < kCBTMaxCullViews;
+    if (!listed)
+        NoteUnlistedCullView(rs, viewId);
+
+    // The head is the color draw drawn again by the material's depth-only variant into the camera
+    // prepass: the same record through the same vertex modifier, so both rasterize the same depth.
+    DrawCommand head{};
+    const bool hasHead = withPrepassHead && BuildPrepassHead(rs, viewId, cmd, head);
+    head.Producer = cmd.Producer;
+
+    // A contributor of the view's world pass, not a pass of its own: it reuses the pass's set 0 and adds
+    // only its set 2.
+    rs.EmitForwardCommand(viewId, cmd, hasHead ? ForwardDrawDepth::Prepass : ForwardDrawDepth::ColourPass,
+                          hasHead ? &head : nullptr);
+    // The draws read the indirect args, the view's index stream, the vertex cache and the height chain
+    // (vertex stage). The identity index and count buffers are static and not declared.
+    const std::pair<RenderGraph::RGBuffer, RenderGraph::RGBufferRead> drawReads[] = {
+        {outputs.IndirectDraw, RenderGraph::RGBufferRead::Indirect},
+        {listed ? outputs.IndicesVisible : outputs.IndicesAll, RenderGraph::RGBufferRead::Storage},
+        {outputs.CurrentVertex, RenderGraph::RGBufferRead::Storage},
+        {outputs.HeightChain, RenderGraph::RGBufferRead::Storage},
+    };
+    const ForwardBufferReaders readers =
+        hasHead ? ForwardBufferReaders::WorldPassAndPrepass : ForwardBufferReaders::WorldPass;
+    for (const auto& [buffer, access] : drawReads)
+        rs.EmitForwardSampledBufferRead(frame, viewId, buffer, access, readers);
+    // The surface samples the far-field normal chain the update writes (fragment stage, world pass).
+    if (outputs.NormalChain.IsValid())
+        rs.EmitForwardSampledRead(frame, viewId, outputs.NormalChain);
+    // The planet surface samples the page cache the update samples (gPageCache, full profile only). The import
+    // dedups by handle, so the world pass reads the update's "CBT.HeightSource".
+    if (m_DrawPageCache.IsValid() && !rs.GetProfile().IsCompat())
+        rs.EmitForwardSampledRead(
+            frame, viewId, frame.ImportExternalTexture("CBT.HeightSource", m_DrawPageCache, ResourceState::ShaderResource));
+    // A paged planar surface samples its plane caches, which the terrain upload pass leaves in ShaderResource.
+    for (const TextureHandle plane : m_DrawSurfacePlanes)
+        if (plane.IsValid())
+            rs.EmitForwardSampledRead(
+                frame, viewId,
+                frame.ImportExternalTexture("Terrain.SurfacePageCache", plane, ResourceState::ShaderResource));
+}
+
+void CBTRenderFeature::EmitPlanarReflectionDraw(ForwardEmitContext& ctx)
+{
+    if (ctx.Purpose != ForwardEmitPurpose::PlanarReflection || ctx.Services == nullptr || ctx.Frame == nullptr)
+        return;
+    if (!m_Active || !m_Initialized)
+        return;
+    // The draw reads the buffers of this frame's update, so it goes only into the graph that claimed it.
+    if (!UpdateDeclaredInGraph(ctx.Frame, ctx.Frame->FrameIndex()))
+        return;
+    RenderServices& rs = *ctx.Services;
+    const auto* terrainRender = rs.GetFeature<TerrainECS::TerrainRenderFeature>();
+    const ViewDesc* view = rs.Views().FindViewDesc(ctx.ViewId);
+    if (terrainRender == nullptr || view == nullptr ||
+        !terrainRender->ViewDrawsActiveTerrain(view->ActiveRenderLayerMask()))
+        return;
+    // The mirror has no camera prepass, and its world pass sets the keywords (no shadows, no fog).
+    EmitForwardDraw(rs, *ctx.Frame, ctx.ViewId, MaterialKeyword::None, /*withPrepassHead=*/false);
+}
+
+void CBTRenderFeature::CollectCullViewCandidates(RenderServices& rs, ViewId claimingView,
+                                                 std::span<const ViewId> graphViews)
+{
+    m_CullViewCandidates.clear();
+    const ViewRegistry& views = rs.Views();
+    const auto* terrainRender = rs.GetFeature<TerrainECS::TerrainRenderFeature>();
+    if (const ViewDesc* claiming = views.FindViewDesc(claimingView))
+        views.CollectDerivedCullViews(*claiming, views.ResolveCameraData(claimingView), m_CullViewCandidates);
+    for (const ViewId id : graphViews)
+    {
+        const ViewDesc* view = views.FindViewDesc(id);
+        if (id == claimingView || view == nullptr || !PipelineViewDrawsCbtTerrain(*view, terrainRender))
+            continue;
+        const CameraData camera = views.ResolveCameraData(id);
+        m_CullViewCandidates.push_back({id, camera});
+        views.CollectDerivedCullViews(*view, camera, m_CullViewCandidates);
+    }
+}
+
+void CBTRenderFeature::BuildCullViewTable(RenderServices& rs, ViewId viewId, std::span<const ViewId> graphViews,
+                                          CBTTerrain::CBTFrameParams& params)
+{
+    m_CullViews.clear();
+    m_CullViews.push_back(viewId);
+    if (!m_Initialized)
+        return;
+    CollectCullViewCandidates(rs, viewId, graphViews);
+    // The matrices take points relative to the claiming view's render origin, the frame Classify fetches
+    // the corners in (params.RenderOriginSector). They are unjittered; a flipped viewport acts after clip space.
+    const Mathematics::Vector3Int claimingSector = CameraRenderOriginSector(rs.Views().ResolveCameraData(viewId));
+    for (const ViewRegistry::DerivedCullView& candidate : m_CullViewCandidates)
+    {
+        if (m_CullViews.size() == kCBTMaxCullViews)
+            break;
+        if (std::find(m_CullViews.begin(), m_CullViews.end(), candidate.View) != m_CullViews.end())
+            continue;
+        const size_t extra = m_CullViews.size() - 1u;
+        params.CullViewProjRel[extra] = CullViewProjection(candidate.Camera, claimingSector);
+        // The horizon cull's eye is full world, the stored eye rounded once to fp32, as CameraPos is.
+        const Mathematics::Vector3 eye = CameraEye(candidate.Camera) - Mathematics::WorldPosition{};
+        params.CullViewEye[extra] = Mathematics::Vector4(eye.x, eye.y, eye.z, 1.0f);
+        m_CullViews.push_back(candidate.View);
+    }
+    // A refused allocation keeps the views whose streams fit; the others draw every leaf.
+    CBTResources& resources = m_Instance.GetResources();
+    if (!resources.ProvisionCullViewStreams(static_cast<uint32_t>(m_CullViews.size())))
+        m_CullViews.resize(resources.GetCullViewStreams());
+    params.CullViewInfo[0] = static_cast<uint32_t>(m_CullViews.size()) - 1u;
+}
+
+uint32_t CBTRenderFeature::FindCullView(ViewId viewId) const
+{
+    const auto it = std::find(m_CullViews.begin(), m_CullViews.end(), viewId);
+    return it == m_CullViews.end() ? kCBTMaxCullViews : static_cast<uint32_t>(it - m_CullViews.begin());
+}
+
+void CBTRenderFeature::NoteUnlistedCullView(const RenderServices& rs, ViewId viewId)
+{
+    // A view left out of a table with room (a mirror that the claim of this frame did not see yet, or a
+    // view past a refused grow) also draws the whole terrain; only a full table is the user's to change.
+    if (m_CullViews.size() < kCBTMaxCullViews)
+        return;
+    if (std::find(m_LoggedUnlistedCullViews.begin(), m_LoggedUnlistedCullViews.end(), viewId) !=
+        m_LoggedUnlistedCullViews.end())
+        return;
+    m_LoggedUnlistedCullViews.push_back(viewId);
+    const ViewDesc* view = rs.Views().FindViewDesc(viewId);
+    Logger::Log::Warning("CBT terrain: the view '{}' draws the whole terrain without culling (correct, and slower): "
+                         "the terrain culls for at most {} views at once, and other views use all of them. Close "
+                         "a view that shows the terrain (a second Game view, a split-screen camera, a planar "
+                         "reflection) to give this view its culling back.",
+                         view != nullptr && view->debugName != nullptr ? view->debugName : "unnamed",
+                         kCBTMaxCullViews);
 }
 
 void CBTRenderFeature::ApplyHeightChain(const TerrainECS::TerrainInstanceInfo& terrain,
@@ -1129,21 +1282,20 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     // unified or atlas texture, which stay bound for the readers that still use them.
     std::span<const uint32_t> pageWords;
     uint64_t pageVersion = 0;
-    Rendering::TextureHandle pageCache = PagedHeightSource(t.Handle.Index, pageWords, pageVersion);
+    const Rendering::TextureHandle pageCache = PagedHeightSource(t.Handle.Index, pageWords, pageVersion);
     // A paged terrain's surface words, planar or planet, follow its height words in the ring slot. A
-    // refused ring keeps the height and the surface on their textures this frame.
+    // terrain whose tables the ring does not hold is not paged (LatchedTable), so the grass agrees.
     std::span<const uint32_t> surfaceWords;
     uint64_t surfaceVersion = 0;
-    uint32_t surfacePlanes =
+    const uint32_t surfacePlanes =
         pageCache.IsValid() ? PagedSurfacePlanes(t.Handle.Index, surfaceWords, surfaceVersion) : 0u;
     const uint32_t pageSlot = CBTTerrain::CBTFrameRingSlot(frameIndex);
     TerrainECS::TerrainPageTableRing::Slot ring{};
     if (pageCache.IsValid())
-        ring = BindPageTableRing(m_Services, t.Handle.Index, t.Handle.Generation);
-    if (!ring.Buffer.IsValid())
     {
-        pageCache = {};
-        surfacePlanes = 0u;
+        ring = m_Services->GetFeature<TerrainECS::TerrainPageFeature>()->BindTableRing(t.Handle.Index,
+                                                                                      t.Handle.Generation);
+        assert(ring.Buffer.IsValid() && "LatchedTable answers true only for tables that the ring holds");
     }
     if (surfacePlanes == 0u)
         m_DrawSurfacePlanes.fill({});
@@ -1157,17 +1309,28 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     // A switch re-evaluates every corner in this frame. The tree restarts in the next EnsureSeeded.
     if (m_TreeSeed.NoteDrawnTerrain(t.Handle.Index, t.Handle.Generation))
         m_ForceVertexEval.store(true, std::memory_order_relaxed);
-    // A planet's corners switch between the closed-form relief and its pages: every corner re-evaluates.
-    if (m_DomainConfig.DomainMode == CBTTerrain::kDomainSpherical && pageCache.IsValid() != m_CommittedSourcePaged)
+    // The corners switch between the texture (a planet's closed-form relief) and the pages: every corner
+    // re-evaluates on every domain.
+    const bool sourceChanged = m_TreeSeed.NoteHeightSource(pageCache.IsValid());
+    if (sourceChanged)
         m_ForceVertexEval.store(true, std::memory_order_relaxed);
-    LogCommittedHeightSource(t.Handle.Index, t.Handle.Generation, pageCache.IsValid(), frameIndex);
+    LogCommittedHeightSource(t.Handle.Index, t.Handle.Generation, pageCache.IsValid(), sourceChanged, frameIndex);
     // Invalid until the heightmap uploads; feeds the C5 read edge (the page cache when paged, the
     // atlas when atlas-backed).
     m_BoundHeightmap =
         pageCache.IsValid() ? pageCache : BoundHeightSource(t.AtlasBacked, t.AtlasHeightTexture, t.HeightmapTexture);
-    // The clearance map reads the unified height texture; an atlas-backed terrain has none.
+    // The clearance map reads the ground this draw reads: the height pages through this frame's ring
+    // slot when paged, else the unified height texture, whose size is the lattice either way. An
+    // atlas-backed terrain has no unified texture and casts no map.
+    m_TerrainShadowSource = {};
     m_TerrainShadowSource.HeightTexture = t.AtlasBacked ? Rendering::TextureHandle{} : t.HeightmapTexture;
-    m_TerrainShadowSource.HeightBindlessIndex = t.AtlasBacked ? 0u : t.HeightmapBindlessIndex;
+    if (pageCache.IsValid())
+    {
+        m_TerrainShadowSource.PageCache = pageCache;
+        m_TerrainShadowSource.PageSlotBuffer = ring.Buffer;
+        m_TerrainShadowSource.PageSlotOffset = ring.Offset;
+        m_TerrainShadowSource.PageSlotBytes = ring.Bytes;
+    }
     m_TerrainShadowSource.CastShadows = t.CastShadows;
 
     // Phase E resident-window atlas (design §3). An atlas-backed terrain drives the CBT
@@ -1228,11 +1391,12 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     // the CameraUBO draw path reads (ViewRegistry::ResolveCameraData), so terrain and meshes
     // agree on the camera. At sector (0,0,0) viewProjRel equals the world viewProj.
     std::memcpy(out.ViewProjRel, cam.viewProjRel.Data(), sizeof(out.ViewProjRel));
-    // cameraPos stays FULL world (planet-center space): the horizon cull is a conservative
-    // occlusion test about the planet centre and needs true radii, not the rebased frame.
-    out.CameraPos[0] = cam.cameraPos.x;
-    out.CameraPos[1] = cam.cameraPos.y;
-    out.CameraPos[2] = cam.cameraPos.z;
+    // The eye stays FULL world, the stored eye rounded once to fp32: the horizon cull takes it and the corners from
+    // the planet's center (PlanetCenter) and needs true radii, not the rebased frame.
+    const Mathematics::Vector3 eye = CameraEye(cam) - Mathematics::WorldPosition{};
+    out.CameraPos[0] = eye.x;
+    out.CameraPos[1] = eye.y;
+    out.CameraPos[2] = eye.z;
     out.CameraPos[3] = 1.0f;
     // Sector as float(int) — exact for |sector| < 2^23; the shader reconstructs
     // originWorld = xyz * CBT_SECTOR_SIZE, matching GE_RenderOriginWorld bit-for-bit.
@@ -1257,8 +1421,10 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     out.TerrainSize[3] = t.WorldOriginY;
     out.SurfaceExtent = SurfaceExtentOf(t, m_DomainConfig.DomainMode);
 
-    out.TerrainOrigin[0] = t.WorldOriginX;
-    out.TerrainOrigin[1] = t.WorldOriginZ;
+    // The 32-bit corner, which the near-band store adds to; the exact corner rides as its residual, which the
+    // (sector, local) store and the classify box of a terrain outside the near band add on.
+    CBTTerrain::SetPlanarTerrainCorner(out, t.Corner.ExactX(), t.Corner.ExactZ(), t.Corner.Float32X(),
+                                       t.Corner.Float32Z());
     out.TerrainOrigin[2] = static_cast<float>(m_Classify.TargetDepth); // max-depth cap
     // The terrain normalmap bindless index (refreshed per frame — bindless indices
     // are per-frame). The graphics surface samples GE_BTEX(index) per-pixel for the
@@ -1274,6 +1440,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     out.PlanetParams[1] = m_DomainConfig.ReliefAmplitude;
     out.PlanetParams[2] = m_DomainConfig.ReliefFrequency;
     out.PlanetParams[3] = static_cast<float>(m_DomainConfig.ReliefOctaves);
+    CBTTerrain::SetPlanetCenter(out, m_DomainConfig.PlanetCenter);
 
     // View-prioritised split metric (arc slice S2, Option C). Aims the fixed pool at the camera
     // when it is contended; a no-op when disabled or on an unsaturated pool (the in-shader gate).
@@ -1283,10 +1450,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     float altitude;
     if (m_DomainConfig.DomainMode == CBTTerrain::kDomainSpherical)
     {
-        const float camLen = std::sqrt(out.CameraPos[0] * out.CameraPos[0] +
-                                       out.CameraPos[1] * out.CameraPos[1] +
-                                       out.CameraPos[2] * out.CameraPos[2]);
-        altitude = camLen - m_DomainConfig.PlanetRadius;
+        altitude = PlanetCameraAltitude(cam, m_DomainConfig.PlanetCenter, m_DomainConfig.PlanetRadius);
     }
     else
     {
@@ -1323,12 +1487,12 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
 
     // Water plane: the seabed below it stays coarse (Kernel_Classify). No water => zeros => the
     // term is off and the metric is byte-identical to one without it. Planar gates in the shader.
-    const ResolvedWaterPlane water = ResolveWaterPlane(rs, m_TerrainSeaLevel);
-    if (water.Present)
+    m_WaterPlane = ResolveWaterPlane(rs, m_TerrainSeaLevel);
+    if (m_WaterPlane.HasPlane())
     {
-        out.WaterPlane[0] = water.SurfaceY;
-        out.WaterPlane[1] = water.MarginM;
-        out.WaterPlane[2] = kSubmergedCoarsen;
+        out.WaterPlane[0] = m_WaterPlane.SurfaceY;
+        out.WaterPlane[1] = m_WaterPlane.MarginM;
+        out.WaterPlane[2] = m_WaterPlane.SubmergedCoarsen;
     }
     out.WaterPlane[3] = ContentAwareSplitPx();
     ApplyHeightChain(t, cam, frameIndex, out);
@@ -1344,6 +1508,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     surfaceParams.ReliefAmplitude = m_DomainConfig.ReliefAmplitude;
     surfaceParams.ReliefFrequency = m_DomainConfig.ReliefFrequency;
     surfaceParams.ReliefOctaves = m_DomainConfig.ReliefOctaves;
+    surfaceParams.PlanetCenter = out.PlanetCenter;
     surfaceParams.DebugMode = m_DebugView;
     // The surface's material inputs are NOT here: both terrain domains resolve them from the
     // terrain material table (TerrainRenderFeature), authored once by TerrainExtractionSystem.
@@ -1375,7 +1540,7 @@ bool CBTRenderFeature::BuildFrameParams(RenderServices& rs, Rendering::ViewId vi
     // face's samples a side.
     m_DrawPageCache = pageCache;
     if (spherical && pageCache.IsValid() && !pageWords.empty())
-        FillPlanetPageParams(cam, pageWords[0], surfaceParams);
+        FillPlanetPageParams(cam, m_DomainConfig.PlanetCenter, pageWords[0], surfaceParams);
     surfaceParams.SurfacePageBase = m_DrawSurfacePageBase;
     surfaceParams.SurfacePagedPlanes = m_DrawSurfacePlaneBits;
     // Uploaded for BOTH domains: the sphere fragment reads the relief and page fields, and the

@@ -4,6 +4,8 @@
 #include "SceneView/SplineTool/SplineTool.h"
 
 #include "ECS/Entity.h"
+#include "Mathematics/Matrix4x4.h"
+#include "Mathematics/WorldPosition.h"
 #include "SceneView/SplineTool/SplineDrapePolylines.h"
 #include "SceneView/SplineTool/SplineJunctionMarkers.h"
 #include "Spline/SplineTypes.h"
@@ -40,7 +42,7 @@ public:
     }
 
     /// Picks the junction marker under the pointer, whatever tool is active.
-    void UpdateMarkerHover(const GizmoRay& ray) { m_JunctionMarkers.UpdateHover(m_State->World(), ray); }
+    void UpdateMarkerHover(const ScenePointerEvent& event) { m_JunctionMarkers.UpdateHover(m_State->World(), event); }
     /// The hovered junction marker's text; empty for none.
     const std::string& GetMarkerHoverText() const { return m_JunctionMarkers.GetHoverText(); }
 
@@ -53,28 +55,29 @@ public:
 private:
     std::shared_ptr<SplineInteractionState> m_State;
     SplineJunctionMarkers m_JunctionMarkers;
+    // Each spline draws in the frame of its anchor (WorldPosition::FrameAnchor of its position): a cache keys on
+    // the placement relative to the anchor and holds meters from the anchor. Only the drape keys on the anchor
+    // too, because its rays read the ground there.
     struct PassiveLineCache
     {
         uint32_t DataIndex = 0;
         uint32_t Generation = 0;
         uint64_t DataVersion = 0;
-        float Matrix[16] = {};
+        Mathematics::Matrix4x4 FrameMatrix{};
         std::vector<Mathematics::Vector3> Vertices;
         uint64_t LastSeen = 0;
     };
 
-    // Draped display polylines per spline (centerline when draping is on;
-    // ±width envelope edges for the selected spline), built by conform
-    // raycasts and rebuilt only when the spline data, its version, the entity
-    // transform, the edge requirement, or the ground it was draped onto
-    // changes. Stored in world space — the drape is view-independent; only the
-    // camera-facing thick-line expansion runs per frame.
+    // The draped polylines of one spline in its frame: the centerline, and the width edges of the selected spline.
+    // They rebuild only when the spline, its placement, the edge request or the ground under it changes; the view
+    // does not change them.
     struct DrapeCache
     {
         uint32_t DataIndex = 0;
         uint32_t Generation = 0;
         uint64_t DataVersion = 0;
-        float Matrix[16] = {};
+        Mathematics::WorldPosition Anchor{};
+        Mathematics::Matrix4x4 FrameMatrix{};
         bool HasEdges = false;
         // The ground these polylines were draped onto (ConformSurfaceRevision).
         // The drape is MEASURED, so a bake, a sculpt or a moved terrain
@@ -82,8 +85,10 @@ private:
         // centerline must not disagree with where the placement controllers put
         // the pieces, which observe the same revision.
         uint64_t SurfaceRevision = 0;
-        // The run's world bounds at the keys above.
+        // The run's bounds at the keys above, in meters from Anchor.
         Mathematics::AABB RunBounds = Mathematics::AABB::Empty();
+        // The 32-bit world box that the ground read watches: the run's bounds and the ground read's slack.
+        Mathematics::AABB GroundReach = Mathematics::AABB::Empty();
         // The terrain ground under the run, folded again only when the ground stamp or the run changed.
         SplineRecipes::ConformGroundWatch Ground;
         // The meshes under the run the drape can land on. A mesh that arrives, moves or leaves
@@ -104,8 +109,8 @@ private:
     std::function<bool(ECS::EntityHandle)> m_IsEntitySelectedQuery;
     mutable uint64_t m_CacheEpoch = 0;
     uint64_t m_SceneDigestRefreshCount = 0;
-    mutable FlatMap<uint32_t, PassiveLineCache> m_PassiveLineCache;
-    mutable FlatMap<uint32_t, DrapeCache> m_DrapeCache;
+    mutable FlatMap<ECS::EntityHandle, PassiveLineCache> m_PassiveLineCache;
+    mutable FlatMap<ECS::EntityHandle, DrapeCache> m_DrapeCache;
 
     // What one Render pass reads for all its drapes, once and only when a spline is draped.
     struct DrapePassState;
@@ -118,36 +123,39 @@ private:
                                         ECS::EntityHandle e,
                                         const Components::SplineComponent& comp,
                                         const Spline::SplineData& data,
-                                        const Mathematics::Matrix4x4& worldM,
+                                        const Mathematics::WorldPosition& anchor,
+                                        const Mathematics::Matrix4x4& frameM,
                                         bool wantEdges);
 
     // The vertex lists one Render fills and flushes. Render clears them and keeps their
-    // capacity, so a frame that draws what the frame before drew allocates nothing.
+    // capacity, so a frame that draws what the frame before drew allocates nothing. The batches
+    // that span splines hold drawn points; the lists of one spline hold meters from its anchor.
     struct DrawBatches
     {
-        std::vector<Mathematics::Vector3> Centerline;
-        std::vector<Mathematics::Vector3> Knot;
-        std::vector<Mathematics::Vector3> Handle;
-        std::vector<Mathematics::Vector3> Selected;
-        std::vector<Mathematics::Vector3> HoverKnot;
-        std::vector<Mathematics::Vector3> HoverHandle;
+        std::vector<GizmoPoint> Centerline;
+        std::vector<GizmoPoint> Knot;
+        std::vector<GizmoPoint> Handle;
+        std::vector<GizmoPoint> Selected;
+        std::vector<GizmoPoint> HoverKnot;
+        std::vector<GizmoPoint> HoverHandle;
+        std::vector<GizmoPoint> Envelope;
+        std::vector<GizmoPoint> EnvelopeFill;
         std::vector<Mathematics::Vector3> KnotStems;
-        std::vector<Mathematics::Vector3> Envelope;
-        std::vector<Mathematics::Vector3> EnvelopeFill;
         // The line pairs of one passive draped centerline.
         std::vector<Mathematics::Vector3> PassiveDraped;
 
         void Clear()
         {
-            for (std::vector<Mathematics::Vector3>* batch :
-                 {&Centerline, &Knot, &Handle, &Selected, &HoverKnot, &HoverHandle, &KnotStems, &Envelope,
-                  &EnvelopeFill, &PassiveDraped})
+            for (std::vector<GizmoPoint>* batch : {&Centerline, &Knot, &Handle, &Selected, &HoverKnot, &HoverHandle,
+                                                   &Envelope, &EnvelopeFill})
+                batch->clear();
+            for (std::vector<Mathematics::Vector3>* batch : {&KnotStems, &PassiveDraped})
                 batch->clear();
         }
     };
     DrawBatches m_Batches;
-    // One spline's control points in world space, rebuilt for each spline that shows its controls.
-    std::vector<Spline::SplineControlPoint> m_WorldPoints;
+    // One spline's control points in the frame of its anchor, rebuilt for each spline that shows its controls.
+    std::vector<Spline::SplineControlPoint> m_FramePoints;
 };
 
 } // namespace GameEngine::Editor::SceneTools

@@ -8,16 +8,24 @@
 #include "Engine/Rendering/TerrainShadowMap.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
 #include "Mathematics/Vector4.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/LodProjection.h"
 #include "Rendering/Core/RenderGraph/PerViewReadbackRings.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h" // RGFrame, RGFrameStamp
+#include "Types/FlatMap.h"
+#include "Types/ScopedSubscription.h"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -45,6 +53,7 @@ namespace GameEngine
 namespace Engine::Renderer
 {
 class RenderServices;
+struct DepthOnlyPassParamsRG;
 struct ExtractedLight;
 struct FeatureDeclareContext;
 
@@ -195,31 +204,22 @@ struct CascadeFrameData
     float MaxShadowDistance = 100.0f;
     // The camera's render origin sector for this frame: LightVPRel and the depth-pass
     // shadow camera are relative to it. Mirrors CameraData::renderOriginSector.
-    int32 RenderOriginSector[3]{};
+    Mathematics::Vector3Int RenderOriginSector;
 
     // ── Per-cascade cull-content inputs (fit-freeze lane) ──
-    // Everything the cascade CULL consumes besides the fit, snapshotted per
-    // cascade. With the fit freeze ON these hold the FROZEN snapshot captured
-    // when the cascade last refit — the caster footprint, the GPU LOD selection
-    // camera, and the static-cache content key all read them, so a cascade's
-    // rendered content is a pure function of fields that only step when the
-    // cascade actually refits. With the freeze OFF they carry this frame's
-    // live values.
+    // Under the fit freeze they hold the snapshot of the cascade's last refit; with the freeze off, this frame's values.
+    // The cache key's camera: the camera's viewProjRel, relative to RenderOriginSector. Only the cache key reads it.
     Mathematics::Matrix4x4 CullCameraViewProj[kMaxShadowCascades];
-    // What the cascade's casters are culled to: the light-NDC rectangle
-    // {xMin, yMin, xMax, yMax}, in this cascade's own fit, of the receivers the
-    // fit was built to hold (the measured receivers, or the frustum slice)
-    // widened by a shadow lookup's reach (CascadeFitBounds::CasterBox). Under
-    // an orthographic light a caster outside it shadows nothing the cascade
-    // serves. Applies when CasterFootprintApplies
-    // (TightenCascadeSidePlanes); a caster cull for something other than mesh
-    // instances (a terrain caster grid) reads the same rectangle.
-    float CasterFootprint[kMaxShadowCascades][4]{};
+    // Light-NDC rectangle in this cascade's fit that every caster cull uses: the receivers widened by a lookup's reach
+    // (CascadeFitBounds::CasterBox), when CasterFootprintApplies. (x, y) = (xMin, yMin), (z, w) = (xMax, yMax): edges,
+    // not a Mathematics::Rect, because origin plus size does not give the edges back bit for bit.
+    Mathematics::Vector4 CasterFootprint[kMaxShadowCascades];
     bool CasterFootprintApplies[kMaxShadowCascades]{};
-    // GPU LOD selection inputs for this cascade's bucketer slice (xyz + the
-    // 2D-ortho flag in w), plus |proj[1][1]| — MakeViewLODParams' inputs.
-    Mathematics::Vector4 LodCameraPos[kMaxShadowCascades]{};
-    float LodProjScaleY[kMaxShadowCascades]{};
+    // GPU LOD selection inputs for this cascade's bucketer slice: the eye, relative to the origin of
+    // LodOriginSector, and the coverage terms of the camera's projection, ViewLodPolicy::UseFrozenCascadeEye's inputs.
+    Mathematics::Vector3 LodCameraPos[kMaxShadowCascades]{};
+    Mathematics::Vector3Int LodOriginSector[kMaxShadowCascades]{};
+    Rendering::LodProjection LodProjection[kMaxShadowCascades]{};
 };
 
 // Shadow debug modes matching ge_shadowDebug.x in shadow_sampling.glsl.
@@ -307,10 +307,14 @@ static constexpr float kPcssMaxPenumbraWorld = 2.0f;
 // Mirror of kPcssMaxPenumbraWorldAuto in shadow_sampling.glsl.
 static constexpr float kPcssMaxPenumbraWorldAuto = 0.5f;
 
+static_assert(kMaxShadowCascades == 4, "ShadowDataGPU::shadowVP sets one zero matrix per cascade");
+
 // GPU layout matching shadow_sampling.glsl ShadowData UBO.
 struct alignas(16) ShadowDataGPU
 {
-    float shadowVP[kMaxShadowCascades][16]; // mat4 per cascade (column-major)
+    // mat4 per cascade, column-major like the GLSL mat4. All zero by default, not identity.
+    Mathematics::Matrix4x4 shadowVP[kMaxShadowCascades]{glm::mat4(0.0f), glm::mat4(0.0f), glm::mat4(0.0f),
+                                                        glm::mat4(0.0f)};
     float shadowSplits[4];                  // vec4: view-space split distances
     float shadowParams[4];                  // vec4: x=bias, y=normalBias, z=numCascades, w=maxDistance
     float shadowDebug[4];                   // vec4: x=debugMode (0=off, 1=cascade colors, 2=shadow factor)
@@ -341,28 +345,19 @@ struct alignas(16) ShadowDataGPU
     // basis does not vary by cascade, and a per-cascade home for it would read
     // as a bug to anyone who found it later.
     float shadowFilterParams[4];
-    // The terrain's sun-space clearance map (TerrainShadowMap, terrain_shadow.glsl), zero when
-    // none is published. Positions relative to the view's render origin, heights relative to the
-    // terrain's base:
-    //   terrainShadowGrid0: x, y = grid center X, Z; z, w = terrain corner X, Z
-    //   terrainShadowGrid1: x, y = terrain extent X, Z; z, w = sun horizontal direction X, Z
-    //   terrainShadowGrid2: x = tan(elevation); y = texel (m); z, w = u of sample 0, v of line 0
-    //   terrainShadowGrid3: x = samples per line; y = lines; z = the terrain's base height;
-    //                       w = meters per normalized height
-    //   terrainShadowSource: x = map bindless index; y = height texture bindless index;
-    //                        z = 1 when present; w = map side (texels)
-    //   terrainShadowField: x = the lit field's bindless index (0: none); y = its levels; zw = 0
-    //   terrainShadowHeightSpan: x, y = the extent the height texture spans X, Z; zw = 0
-    // The terrain extent (grid1.xy) is the authored size; the height span can be larger (whole tiles).
-    Mathematics::Vector4 terrainShadowGrid0;
-    Mathematics::Vector4 terrainShadowGrid1;
-    Mathematics::Vector4 terrainShadowGrid2;
-    Mathematics::Vector4 terrainShadowGrid3;
-    uint32_t terrainShadowSource[4];
-    uint32_t terrainShadowField[4];
-    Mathematics::Vector4 terrainShadowHeightSpan;
+    // The terrain's clearance map (TerrainShadowMap, terrain_shadow.glsl), zero when none is published.
+    // Positions are relative to the view's render origin, heights to the terrain's base.
+    Mathematics::Vector4 terrainShadowGrid0; // x, y = grid center X, Z; z, w = terrain corner X, Z
+    Mathematics::Vector4 terrainShadowGrid1; // x, y = authored extent X, Z; z, w = sun horizontal X, Z
+    Mathematics::Vector4 terrainShadowGrid2; // x = tan(elevation); y = texel (m); z, w = u of sample 0, v of line 0
+    Mathematics::Vector4 terrainShadowGrid3; // x = samples per line; y = lines; z = the terrain's base height; w = 0
+    uint32_t terrainShadowSource[4];         // x = map, y = ground map (bindless); z = 1 when present; w = side
+    uint32_t terrainShadowField[4];          // x = the lit field (bindless, 0: none); y = its levels; zw = 0
 };
-static_assert(sizeof(ShadowDataGPU) == 576, "ShadowDataGPU must be 576 bytes");
+static_assert(sizeof(ShadowDataGPU) == 560, "ShadowDataGPU must be 560 bytes");
+static_assert(sizeof(Mathematics::Matrix4x4) == 64 && alignof(Mathematics::Matrix4x4) <= 16 &&
+                  offsetof(ShadowDataGPU, shadowVP) == 0 && offsetof(ShadowDataGPU, shadowSplits) == 256,
+              "ShadowDataGPU::shadowVP must hold std140 mat4[4]: 64 bytes each, column-major, from offset 0");
 
 class ShadowMapRenderFeature : public IRenderFeature
 {
@@ -495,7 +490,7 @@ class ShadowMapRenderFeature : public IRenderFeature
         // magnitude (#660 shadow follow-up). Depth-family sampling contract
         // only; the tint twin fills just LightVP for the lockstep gate.
         Mathematics::Matrix4x4 LightVPRel;
-        int32 Sector[3]{};
+        Mathematics::Vector3Int Sector;
         float OrthoHalfExtent = 0.0f;
         float DepthSpan = 0.0f;
         // Frame the content was rendered — or last proven byte-identical to
@@ -515,7 +510,7 @@ class ShadowMapRenderFeature : public IRenderFeature
     // bit-for-bit when its Sector matches the frame's (the retained layer's
     // rasterizing matrix — receivers key into its exact texels), re-anchored
     // across a sector step via the exact integer-sector delta
-    // (RebaseTranslationColumnBySectorDelta); its PCSS metrics ride along
+    // (PostmultiplyTranslationBySectorDelta); its PCSS metrics ride along
     // (outWorldPerTexel = 2*halfExtent/resolution, outDepthSpan). A null or
     // !Valid fit falls back to the current frame's LightVPRel + metrics
     // (first frames, post-invalidate, standalone calls — those slots render
@@ -523,7 +518,7 @@ class ShadowMapRenderFeature : public IRenderFeature
     // the selection reproduces frame.LightVPRel bit-for-bit.
     static void SelectCascadeSamplingFit(const CascadeContentFit* fit,
                                          const CascadeFrameData& frame, uint32_t cascadeIndex,
-                                         float resolution, float outShadowVP[16],
+                                         float resolution, Mathematics::Matrix4x4& outShadowVP,
                                          float& outWorldPerTexel, float& outDepthSpan);
 
     // The widest PCF kernel the PCSS filter can pick in `viewId`'s first
@@ -561,7 +556,7 @@ class ShadowMapRenderFeature : public IRenderFeature
                                                             RenderServices& rs,
                                                             const FeatureDeclareContext& ctx,
                                                             uint32_t cascadeIndex,
-                                                            const float lightDirWS[3],
+                                                            const Mathematics::Vector3& lightDirWS,
                                                             const char* passName);
 
     // Punctual shadow families (A1.1 S2): each no-ops unless the matching
@@ -609,10 +604,9 @@ class ShadowMapRenderFeature : public IRenderFeature
                               RenderServices& rs, RenderGraph::RGFrame& frame);
 
     // Update MomentsResolution at runtime. Validates to {512, 1024, 2048}
-    // (other values snap to nearest). Returns true if the value changed —
-    // caller should expect EnsureMsmMomentsForView to recreate the moments
-    // texture on the next pipeline build, mirroring the depth-array's
-    // resolution-change invalidation contract.
+    // (other values snap to nearest). Returns true if the value changed: the
+    // next import of the moments array states the new size and the pool
+    // reallocates it, as it does the depth array on a resolution change.
     bool SetMomentsResolution(uint32_t res)
     {
         if (res <= 768)       res = 512;
@@ -625,25 +619,31 @@ class ShadowMapRenderFeature : public IRenderFeature
     }
     uint32_t GetMomentsResolution() const { return m_Config.MomentsResolution; }
 
-    // MSM4 moments-array (RGBA16_UNORM, NumCascades layers @ MomentsResolution).
-    // Allocated lazily per-view, invalidated on NumCascades / MomentsResolution
-    // change. Thumbnail / preview views should NOT call EnsureMsm — they fall
-    // back to grid PCF to keep memory bounded; gating happens at the pipeline
-    // node, not here.
-    Rendering::TextureHandle GetMsmMomentsTexture(Rendering::ViewId viewId) const;
-    Rendering::TextureHandle EnsureMsmMomentsForView(Rendering::ViewId viewId,
-                                                     const RenderServices& rs,
-                                                     bool* outRecreated = nullptr);
+    // MSM4 moments array: NumCascades layers at MomentsResolution, owned by the render graph's
+    // persistent pool as `MsmMoments.View<id>`. The MSM node imports it with this desc for a view
+    // whose requested filter is MSM4; a view that stops importing it lets the pool age it out.
+    Rendering::TextureDesc MsmMomentsDesc() const;
+    // The moments array the MSM node imported for this frame, or invalid: the
+    // pool can realloc or age out the physical, so it is served only to the frame
+    // it was adopted for (as GetShadowMapTexture serves the depth array).
+    Rendering::TextureHandle GetMsmMomentsTexture(Rendering::ViewId viewId,
+                                                  const RenderGraph::RGFrame& frame) const;
+    // Records the physical the MSM node imported this frame; an invalid one
+    // forgets the view's array (a switch away from MSM4), which makes MSM4's
+    // next frame shade through the fallback (ResolveEffectiveFilterQuality).
+    void AdoptPooledMsmMoments(Rendering::ViewId viewId, Rendering::TextureHandle physical,
+                               RenderGraph::RGFrame& frame);
     // 1x1 stub texture used as a fallback bind for set 0 binding 10 when
     // MSM4 isn't the active filter quality. Allocated lazily on first
     // access; ~128 bytes total, shared across views. The world-pass
     // descriptor write uses GetMsmMomentsTextureForBinding which prefers
     // the per-view live moments and falls back to this stub.
     Rendering::TextureHandle GetMsmMomentsStubTexture();
-    Rendering::TextureHandle GetMsmMomentsTextureForBinding(Rendering::ViewId viewId);
-    // Linear-clamp sampler used by the MSM read-side. Created lazily on first
-    // EnsureMsmMomentsForView. Distinct from the depth-compare sampler used by
-    // the PCF/PCSS path.
+    Rendering::TextureHandle GetMsmMomentsTextureForBinding(Rendering::ViewId viewId,
+                                                            const RenderGraph::RGFrame& frame);
+    // Linear-clamp sampler used by the MSM read-side. Created lazily on the
+    // first adopted moments array or stub. Distinct from the depth-compare
+    // sampler used by the PCF/PCSS path.
     Rendering::SamplerHandle GetMsmSampler() const { return m_MsmSampler; }
     Rendering::SamplerHandle GetShadowSampler() const { return m_ShadowSampler; }
 
@@ -738,6 +738,36 @@ class ShadowMapRenderFeature : public IRenderFeature
     // without the freeze, motion frames can never hit the cache).
     bool IsFitFreezeEnabled() const { return m_FitFreezeEnabled; }
     void SetFitFreezeEnabled(bool enabled) { m_FitFreezeEnabled = enabled; }
+
+    // True when the view keeps a static caster layer. Never for a probe or on-demand view, above
+    // kMaxStaticCasterLayerResolution, or on a device without the layer copy and GPU-driven draws.
+    bool ViewKeepsStaticCasterLayer(const Rendering::ViewDesc& view) const;
+    // True for every cascade of a view that keeps static caster layers.
+    bool KeepsStaticCasterLayer(const Rendering::ViewDesc& view, uint32_t cascadeIndex) const;
+    // The largest shadow resolution that keeps static caster layers (64 MiB a layer at 4096).
+    static constexpr uint32_t kMaxStaticCasterLayerResolution = 4096;
+
+    // The view's static caster layers ("ShadowStaticLayers.View<N>"): one D32 layer per cascade, of the cascade's
+    // size. Fresh: no content written before survives in it.
+    struct StaticCasterLayerRG
+    {
+        Rendering::RenderGraph::RGTexture Texture{};
+        bool Fresh = false;
+    };
+    // One verified frame of a kept cascade: its live layer after its passes against the reference that draws every
+    // caster.
+    struct StaticLayerVerifyResult
+    {
+        uint64_t Frame = 0;
+        uint32_t Cascade = 0;
+        StaticCasterLayerMode Mode = StaticCasterLayerMode::Full;
+        CascadeCacheDirtyCause LastDropCause = CascadeCacheDirtyCause::FirstRender;
+        uint64_t LiveHash = 0;      // Fnv1a64 of the live layer's texels
+        uint64_t ReferenceHash = 0; // Fnv1a64 of the reference's texels
+        uint64_t DifferingTexels = 0;
+        float LargestDifference = 0.0f; // the largest |live - reference| depth of a differing texel
+        uint64_t CoveredTexels = 0;     // reference texels nearer than the far clear
+    };
 
     // Stability-vs-sharpness for the cascade projection; see ShadowProjection.
     // Takes effect on the next ComputeCascades — the fit freeze re-derives the
@@ -846,19 +876,11 @@ class ShadowMapRenderFeature : public IRenderFeature
     static void BuildCascadeCasterCullPlanes(const Mathematics::Matrix4x4& lightVP,
                                              Mathematics::Vector4 outPlanes[6]);
 
-    // Tighten a cascade's four side planes (L/R/B/T = indices 0..3) in place to
-    // its caster footprint. Under an orthographic light a caster casts its
-    // shadow onto receivers at the SAME light-space XY for all depths, so a
-    // caster whose light-space XY lies outside the receivers' footprint casts
-    // onto nothing the cascade serves and is safe to cull. `footprintNdc` is
-    // the light-NDC rectangle {xMin, yMin, xMax, yMax}
-    // (CascadeFrameData::CasterFootprint), inflated by `slackWorld` (converted
-    // to NDC via `orthoHalfExtent`) and intersected with the existing ortho
-    // extent so the result is never looser than the original planes. planes[4]
-    // (near) and planes[5] (far) are left untouched. No-op (planes unchanged)
-    // on a degenerate footprint — never over-culls.
+    // Moves the side planes 0..3 (L/R/B/T) in to `footprintNdc` (CascadeFrameData::CasterFootprint) plus `slackWorld`,
+    // never past the ortho extent; planes 4 and 5 stay. Under an orthographic light a caster outside the receivers'
+    // light-space XY shadows nothing. A degenerate footprint leaves the planes unchanged.
     static void TightenCascadeSidePlanes(const Mathematics::Matrix4x4& lightVP,
-                                         const float footprintNdc[4], float orthoHalfExtent,
+                                         const Mathematics::Vector4& footprintNdc, float orthoHalfExtent,
                                          float slackWorld, Mathematics::Vector4 planes[6]);
 
     // ── WorldTexel authoring (pure, static, unit-tested) ──
@@ -890,6 +912,9 @@ class ShadowMapRenderFeature : public IRenderFeature
     // leaves sharpness untouched.
     static float CascadeHalfExtentForTexel(const CascadedShadowConfig& config,
                                            uint32_t cascadeIndex);
+
+    // The world size of one shadow texel of a cascade fit: 2 * halfExtent / resolution, in meters.
+    static float WorldPerTexel(float orthoHalfExtent, uint32_t resolution);
 
     // Bounding-sphere radius of the perspective frustum slice [nearDist, farDist].
     // Monotonically increasing in farDist, which is what makes the solver below a
@@ -973,8 +998,10 @@ class ShadowMapRenderFeature : public IRenderFeature
                                  RenderServices& rs);
     // The view's ShadowData upload for `frameStamp`, CPU-visible until the frame executes, so a
     // terrain map published later in the frame's declaration still reaches it. ShadowMapNode
-    // attaches it when it allocates the upload, before BuildShadowDataGPU fills it.
-    void AttachShadowDataUpload(ViewId viewId, uint64_t frameStamp, ShadowDataGPU* upload);
+    // attaches it when it allocates the upload, before BuildShadowDataGPU fills it. The first call
+    // subscribes the feature to `rs`'s view releases, so a released view's state is freed.
+    void AttachShadowDataUpload(ViewId viewId, uint64_t frameStamp, ShadowDataGPU* upload,
+                                RenderServices& rs);
     // The map published for `viewId` in `frameStamp`, or null when none was.
     const TerrainShadowMap* FindTerrainShadowMap(ViewId viewId, uint64_t frameStamp) const;
 
@@ -986,7 +1013,6 @@ class ShadowMapRenderFeature : public IRenderFeature
         Mathematics::Vector4 Grid1;
         Mathematics::Vector4 Grid2;
         Mathematics::Vector4 Grid3;
-        Mathematics::Vector4 HeightSpan;
     };
     static TerrainShadowGrid TerrainShadowGridOf(const TerrainShadowMap& map,
                                                  const Mathematics::WorldPosition& origin);
@@ -1155,6 +1181,48 @@ class ShadowMapRenderFeature : public IRenderFeature
     const PcssBindlessIndices* GetPcssBindlessIndices(Rendering::ViewId viewId) const;
 
   private:
+    friend struct ShadowMapRenderFeatureTestAccess;
+
+    // Turns the kept static caster layers off or on. A change drops every kept layer.
+    void SetKeepStaticCasterLayersForTests(bool enabled);
+    // A check of the kept static layers, off by default. Each Capture or Restore frame also draws every caster into a
+    // scratch layer and reads both layers back (readback slots of 2 x Resolution^2 x 4 bytes per view and cascade).
+    void SetVerifyStaticCasterLayersForTests(bool enabled);
+    // The static layers that a keeping cascade's declare imported for the view in this frame. Invalid Texture when the
+    // view keeps no layer or no keeping cascade declared.
+    StaticCasterLayerRG GetStaticCasterLayerRGForTests(const Rendering::RenderGraph::RGFrame& frame,
+                                                       Rendering::ViewId viewId) const;
+    // Compares and logs the newest read-back verify slot of the view's cascade (older ready slots are dropped);
+    // nullopt when none is ready. While the verify check is on, each kept cascade's declare calls it every frame.
+    std::optional<StaticLayerVerifyResult> ResolveStaticLayerVerify(Rendering::ViewId viewId, uint32_t cascadeIndex);
+
+    // One depth pass of a cascade's casters into `targetLayer` of `target`: `load` is Clear for the first pass and
+    // Load after a pass that wrote the layer. The last pass of the cascade passes `commitsRender`: it commits at exec.
+    Rendering::RenderGraph::RGPass DeclareCascadeDepthPass(Rendering::RenderGraph::RGFrame& frame, RenderServices& rs,
+                                                           const FeatureDeclareContext& ctx,
+                                                           Rendering::RenderGraph::RGTexture target,
+                                                           uint32_t targetLayer, uint32_t cascadeIndex,
+                                                           const char* passName, Rendering::RenderGraph::RGLoadOp load,
+                                                           DepthOnlyPassParamsRG params,
+                                                           const CascadeRenderInputs& cacheIn, bool commitsRender);
+    // The verify mode's reference: every caster of the cascade drawn into a scratch layer, then the live layer and
+    // the reference copied into one readback slot of the cascade's rings that ResolveStaticLayerVerify compares.
+    void DeclareStaticLayerVerify(Rendering::RenderGraph::RGFrame& frame, RenderServices& rs,
+                                  const FeatureDeclareContext& ctx, Rendering::RenderGraph::RGTexture shadowArr,
+                                  uint32_t cascadeIndex, const std::string& passName, DepthOnlyPassParamsRG params,
+                                  StaticCasterLayerMode mode);
+    void DestroyStaticLayerVerifyRings(Rendering::IDevice* device);
+    // Copies one depth layer between the shadow array and the static layer. A capture (`captures`) commits the
+    // static layer to the cache at exec.
+    void DeclareStaticLayerCopy(Rendering::RenderGraph::RGFrame& frame, const char* passName,
+                                Rendering::RenderGraph::RGTexture src, uint32_t srcLayer,
+                                Rendering::RenderGraph::RGTexture dst, uint32_t dstLayer, ViewId viewId,
+                                uint32_t cacheSlot, const CascadeRenderInputs& cacheIn, bool captures);
+    // Imports the view's static caster layers, one layer per cascade, once per frame. Each keeping cascade's declare
+    // calls it and gets the same texture.
+    StaticCasterLayerRG ImportStaticCasterLayerRG(Rendering::RenderGraph::RGFrame& frame, ViewId viewId,
+                                                  uint32_t numCascades);
+
     Rendering::IDevice* m_Device = nullptr;
     CascadedShadowConfig m_Config;
     std::optional<uint32_t> m_ProjectResolutionOverride;
@@ -1168,6 +1236,15 @@ class ShadowMapRenderFeature : public IRenderFeature
         RenderGraph::RGFrameStamp AdoptedFor;
     };
     std::unordered_map<Rendering::ViewId, AdoptedShadowMap> m_ShadowMapByView;
+    // Each view's static caster layer and the frame it was imported for.
+    struct ImportedStaticCasterLayer
+    {
+        StaticCasterLayerRG Layer;
+        RenderGraph::RGFrameStamp ImportedFor;
+        // The layer's pool name "ShadowStaticLayers.View<id>", built at the view's first import.
+        std::string PoolName;
+    };
+    FlatMap<Rendering::ViewId, ImportedStaticCasterLayer> m_StaticCasterLayerByView;
     Rendering::SamplerHandle m_ShadowSampler;
     bool m_Initialized = false;
     bool m_WarnedNoLight = false;
@@ -1189,6 +1266,12 @@ class ShadowMapRenderFeature : public IRenderFeature
     // zero (no term) when none was.
     void WriteTerrainShadowMap(ViewId viewId, RenderServices& rs, uint64_t frameStamp,
                                ShadowDataGPU& out) const;
+    // Subscribes ReleaseView to `rs`'s view registry once. Main thread: AttachShadowDataUpload and
+    // PublishTerrainShadowMap, the calls that make a view's first state in a frame, call it.
+    void TrackViewReleases(RenderServices& rs);
+    // Erases every per-view entry of `viewId`. Destroys the view's MSM moments array and readback
+    // rings and invalidates its bindless slots; the pool frees the pooled textures.
+    void ReleaseView(ViewId viewId, RenderServices& rs);
     // Point-shadow instrumentation (arc M1): per-view log-on-change of the atlas
     // assignment (admitted slot count + each slot's coverage tier / tile
     // resolution / surviving face count). Keyed by a hash of the slot set so a
@@ -1316,13 +1399,9 @@ class ShadowMapRenderFeature : public IRenderFeature
     // else.
     std::unordered_map<Rendering::ViewId, uint32_t> m_CascadeCacheLogCounter;
 
-    // Periodic (~every 300 declares per view) static-cache window log; warns
-    // (edge-triggered) when the cache is enabled but produced zero skips over
-    // a full window whose misses are NOT plain camera motion — the cause
-    // histogram names the churn source. Expected-motion windows (a sustained
-    // orbit: ≥95% camera/fit/settle misses) stay Info. `casterContentVersion`
-    // is the view's world shadow-caster content version as the cache keyed on
-    // it this frame; both lines print it beside the caster miss count.
+    // Reads the cache's stats windows every 300 declares per view. Warns for a cascade on the first window of an
+    // episode where IsCascadeCacheStormWindow holds for that cascade; its histogram names the churn source.
+    // `casterContentVersion` is the version that the cache keyed on this frame.
     void LogCascadeCacheStatsPeriodic(Rendering::ViewId viewId, bool enabled,
                                       uint64_t casterContentVersion);
 
@@ -1331,15 +1410,9 @@ class ShadowMapRenderFeature : public IRenderFeature
     // DestroyTexture these — the RGResourcePool defer-destroys them.
     std::unordered_set<Rendering::ViewId> m_PoolOwnedShadowMapViews;
 
-    // MSM4 moments per-view + parallel dims tracker for invalidation.
-    // Resolution dim source is m_Config.MomentsResolution (NOT .Resolution).
-    std::unordered_map<Rendering::ViewId, Rendering::TextureHandle> m_MsmMomentsByView;
-    struct MomentsDims
-    {
-        uint32_t Resolution = 0;
-        uint32_t NumCascades = 0;
-    };
-    std::unordered_map<Rendering::ViewId, MomentsDims> m_MsmMomentsDimsByView;
+    // Each view's POOL-owned moments array and the frame it was adopted for; the
+    // feature never destroys these (AdoptPooledMsmMoments).
+    std::unordered_map<Rendering::ViewId, AdoptedShadowMap> m_MsmMomentsByView;
     Rendering::SamplerHandle m_MsmSampler;
     // Tiny 1x1 array used to keep set 0 binding 10 valid when MSM4 isn't
     // the active filter quality. See GetMsmMomentsStubTexture().
@@ -1490,6 +1563,14 @@ class ShadowMapRenderFeature : public IRenderFeature
     };
     static bool SameFitInputs(const ViewCascadeFitInputs& a, const ViewCascadeFitInputs& b);
 
+    // The content inputs of one cascade (or tint) slot that the cascade cache compares. With the fit freeze off,
+    // the key's camera is the view's camera from the registry; under the freeze, the cascade's snapshot.
+    static CascadeRenderInputs BuildCascadeCacheInputs(RenderServices& rs, Rendering::ViewId viewId,
+                                                       const CascadeFrameData& fd, uint32_t cascadeIndex,
+                                                       uint64_t physicalId, uint32_t resolution,
+                                                       bool hasContributorCommands, bool fitFreeze,
+                                                       CascadeShadowCache& cache, uint32_t cacheSlot);
+
     // A view's latest fit and what it was computed from. `Authored` is the
     // ShadowMap node's last settings for the view, which the culling-time fit
     // reuses; `FittedForCull` marks a fit OnScheduleCulling computed this frame
@@ -1519,6 +1600,10 @@ class ShadowMapRenderFeature : public IRenderFeature
     // Replaces `inputs`' MaxShadowDistance with the view's scene fit when the
     // node asks for one, carrying the fit's hysteresis in `record`.
     static void ApplySceneDistanceFit(ViewCascadeFit& record, ViewCascadeFitInputs& inputs);
+    // View depth (world units) of the far side of the sphere around `boundsRel`, the scene's box
+    // relative to the camera's render origin, from the camera's exact eye. A sphere rather than the
+    // box's corners keeps the reach, and the cascade splits, still while the camera orbits the scene.
+    static float SceneReachAlongView(const Rendering::CameraData& camera, const SceneBoundsRel& boundsRel);
     // Applies `inputs`' settings, resolves the newest SDSM readback, computes
     // and caches the fit into `record`.
     const CascadeFrameData& RefitView(RenderServices& rs, Rendering::ViewId viewId,
@@ -1533,11 +1618,9 @@ class ShadowMapRenderFeature : public IRenderFeature
     //   * the fresh fit bounds (CascadeFitBounds: the slice's light-space AABB,
     //     narrowed to the measured receivers) inside the frozen ortho box and
     //     depth window (receiver coverage — exact, no drift allowed),
-    //   * the fresh bounds' caster footprint (CascadeFitBounds::CasterBox)
-    //     inside the frozen footprint
-    //     plus kFreezeFootprintDriftFraction (the cull adds the same fraction
-    //     to its slack, so drift eats budget that was genuinely reserved —
-    //     casters for the drifted footprint are present in the retained layer),
+    //   * each side of the fresh caster footprint (CascadeFitBounds::CasterBox)
+    //     within kFreezeFootprintDriftFraction of the frozen side, in both
+    //     directions (the cull adds that slack to the frozen footprint),
     //   * camera travel under the LOD drift bound (GPU LOD selection reads the
     //     frozen camera; the bound caps silhouette-LOD staleness),
     //   * the frozen half-extent no more than one snap band above what a
@@ -1550,18 +1633,19 @@ class ShadowMapRenderFeature : public IRenderFeature
     {
         CascadeFit Fit;
         Mathematics::Vector3 LightDir;    // normalized, exact-compare
-        Mathematics::Vector3 CameraPos;   // LOD drift reference
-        Mathematics::Matrix4x4 CullCameraViewProj;
-        Mathematics::Vector4 LodCameraPos;
-        float LodProjScaleY = 0.0f;
+        Mathematics::WorldPosition CameraPos; // LOD drift reference: the exact eye
+        Mathematics::Matrix4x4 CullCameraViewProj; // the camera's viewProjRel, relative to Sector
+        // The eye relative to the origin of Sector.
+        Mathematics::Vector3 LodCameraPos;
+        Rendering::LodProjection LodProjection;
         // View depth of the capture-time slice's far end (the LOD drift bound
         // scales with it).
         float SliceFarDist = 0.0f;
-        // Light-NDC caster footprint {xMin, yMin, xMax, yMax} of the
+        // Light-NDC caster footprint (xMin, yMin, xMax, yMax) in (x, y, z, w) of the
         // capture-time bounds' CasterBox through Fit: the rectangle the cull
         // tightens the side planes to while this record is reused.
-        float Footprint[4]{};
-        int32 Sector[3]{};
+        Mathematics::Vector4 Footprint;
+        Mathematics::Vector3Int Sector;
         uint32_t Resolution = 0;
         bool Valid = false;
     };
@@ -1573,6 +1657,25 @@ class ShadowMapRenderFeature : public IRenderFeature
     std::unordered_map<Rendering::ViewId,
         std::array<FrozenCascadeFit, kMaxShadowCascades>> m_FrozenFits;
     bool m_FitFreezeEnabled = true; // env-overridable in the constructor
+    bool m_KeepStaticCasterLayers = true;
+    // The device copies one depth layer (Vulkan, Metal) and draws through the GPU-driven path.
+    bool m_DeviceKeepsStaticCasterLayers = false;
+    bool m_VerifyStaticCasterLayers = false;
+    struct StaticLayerVerifyPayload
+    {
+        uint64_t Frame = 0;
+        uint32_t Cascade = 0;
+        uint32_t Resolution = 0;
+        StaticCasterLayerMode Mode = StaticCasterLayerMode::Full;
+        CascadeCacheDirtyCause LastDropCause = CascadeCacheDirtyCause::FirstRender;
+    };
+    // One set of rings per cascade. One slot holds the live layer, then the reference: 2 x Resolution^2 x 4 bytes.
+    // A cascade's rings are made at its first verified frame; a resolution change makes every cascade's rings again.
+    std::array<std::unique_ptr<Rendering::RenderGraph::PerViewReadbackRings<StaticLayerVerifyPayload>>,
+               kMaxShadowCascades>
+        m_StaticLayerVerifyRings;
+    uint32_t m_StaticLayerVerifyResolution = 0;
+    std::vector<uint32_t> m_StaticLayerVerifyTexels;
 
     // What a cascade's box must hold, in the cascade light basis applied to
     // render-origin-relative positions: the light-space AABB of its frustum
@@ -1607,7 +1710,7 @@ class ShadowMapRenderFeature : public IRenderFeature
     // leaving `out` untouched, when the two are the same space.
     static bool MeasuredToCurrentLightSpace(const ShadowReceiverMeasurement& measured,
                                             const Mathematics::Matrix4x4& lightRot,
-                                            const int32 originSector[3],
+                                            const Mathematics::Vector3Int& originSector,
                                             Mathematics::Matrix4x4& out);
 
     // World distance a shadow lookup can land from its receiver beyond the
@@ -1651,9 +1754,9 @@ class ShadowMapRenderFeature : public IRenderFeature
     static bool CanReuseFrozenCascadeFit(const FrozenCascadeFit& frozen,
                                          const CascadeFitBounds& fresh,
                                          const Mathematics::Vector3& lightDir,
-                                         const Mathematics::Vector3& cameraPos,
+                                         const Mathematics::WorldPosition& cameraPos,
                                          uint32_t cascadeIndex, uint32_t resolution,
-                                         const int32 originSector[3],
+                                         const Mathematics::Vector3Int& originSector,
                                          bool casterReduction,
                                          ShadowProjection projection);
 
@@ -1678,11 +1781,14 @@ class ShadowMapRenderFeature : public IRenderFeature
         uint32_t resolution,
         Rendering::ViewId viewId,
         uint32_t cascadeIdx,
-        const int32 originSector[3],
+        const Mathematics::Vector3Int& originSector,
         // Cascade-0 texel size already resolved out of AUTO by the caller.
         // WorldTexel only; the other modes ignore it.
         float worldTexelBase,
         float guardBandFraction);
+
+    // Declared last: unregisters before the per-view state that ReleaseView frees is destroyed.
+    ScopedSubscription m_ViewReleased;
 };
 
 } // namespace Engine::Renderer

@@ -33,6 +33,15 @@ namespace {
 // Round a triangle-index count down to a whole number of triangles.
 size_t RoundToTriangles(size_t indexCount) { return (indexCount / 3) * 3; }
 
+#if defined(GE_HAVE_MESHOPTIMIZER)
+// Reorder the triangles of one level in place; a list that is not whole triangles stays as it is.
+void OrderTrianglesForVertexCache(Vector<uint32>& indices, size_t vertexCount) {
+    if (indices.size() < 3 || indices.size() % 3 != 0 || vertexCount == 0)
+        return;
+    meshopt_optimizeVertexCache(indices.data(), indices.data(), indices.size(), vertexCount);
+}
+#endif
+
 // Grid cell for the pre-simplify position weld, as a fraction of the mesh's
 // largest bounding-box extent. It must sit well below any real geometric
 // feature (so distinct vertices are never merged) yet far above the trig
@@ -1209,10 +1218,6 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
         return result;
     }
 
-    // Vertex-cache optimize LOD0 in place (same vertices, better fetch order).
-    meshopt_optimizeVertexCache(result.LodIndices[0].data(), result.LodIndices[0].data(),
-                                srcIndexCount, vertexCount);
-
     // Position-snap the stream the simplifier collapses over. meshopt groups
     // vertices by EXACT position bytes for its internal topology weld, so UV/
     // normal seam duplicates (one position, split attributes) act as one
@@ -1477,8 +1482,6 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
             ComputeSilhouetteLoss(mesh, lodIndices, meshBounds, *lod0Silhouette);
         lodError = std::max(lodError, kSilhouetteErrorScale * silhouetteLoss);
 
-        meshopt_optimizeVertexCache(lodIndices.data(), lodIndices.data(), newCount, vertexCount);
-
         result.LodIndices.push_back(std::move(lodIndices));
         result.LodErrors.push_back(lodError);
         result.LodSloppy.push_back(0u);
@@ -1524,6 +1527,31 @@ uint32 GenerateMeshLODsInto(Mesh& mesh, const MeshLODConfig& config,
         outStats->LevelsSkippedWithLocks += lods.LevelsSkippedWithLocks;
     }
     return mesh.LODCount();
+}
+
+void OrderShippedLevelsForVertexCache(Vector<Mesh>& meshes,
+                                      const Vector<ImportedMaterialData>& materials) {
+#if defined(GE_HAVE_MESHOPTIMIZER)
+    for (Mesh& mesh : meshes) {
+        if (mesh.PrimitiveTopology != MeshPrimitiveTopology::Triangles)
+            continue;
+        // A Blend submesh can depend on its authored triangle order (sorted hair cards, layered glass).
+        if (mesh.MaterialIndex < materials.size() &&
+            materials[mesh.MaterialIndex].AlphaMode == AlphaMode::Blend)
+            continue;
+        OrderTrianglesForVertexCache(mesh.Indices, mesh.Vertices.size());
+        for (size_t level = 0; level < mesh.ExtraLODs.size(); ++level) {
+            const bool ownVertices = level < mesh.ExtraLODVertices.size() &&
+                                     !mesh.ExtraLODVertices[level].empty();
+            OrderTrianglesForVertexCache(mesh.ExtraLODs[level],
+                                         ownVertices ? mesh.ExtraLODVertices[level].size()
+                                                     : mesh.Vertices.size());
+        }
+    }
+#else
+    (void)meshes;
+    (void)materials;
+#endif
 }
 
 bool ShouldGenerateLODsForMesh(const Mesh& mesh, bool generateSkinned) {

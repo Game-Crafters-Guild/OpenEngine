@@ -44,11 +44,7 @@ std::optional<Effect> CopyOf(const ECS::World& world, ECS::EntityHandle entity)
 template <typename Effect>
 bool ColumnChanged(ECS::World& world, const ECS::ChangeGate& gate)
 {
-    bool changed = false;
-    auto query = world.Query<ECS::Read<Effect>>();
-    query.template Changed<Effect>(gate);
-    query.Each([&changed](const Effect&) { changed = true; });
-    return changed;
+    return world.Query<ECS::Read<Effect>>().template ColumnChangedSince<Effect>(gate);
 }
 
 // A paved area whose ground SplineGroundAuthorityController provisions, resolved to Owns.
@@ -61,13 +57,13 @@ bool OwnsItsGround(const ECS::World& world, ECS::EntityHandle entity)
            && Components::ResolveGroundAuthority(*paving) == SplineGroundAuthority::Owns;
 }
 
-// Each road's own ground authority, by entity id. A road with no extrude is not in the map.
-FlatMap<uint32, SplineGroundAuthority> RoadAuthorities(ECS::World& world)
+// Each road's own ground authority, by entity. A road with no extrude is not in the map.
+FlatMap<ECS::EntityHandle, SplineGroundAuthority> RoadAuthorities(ECS::World& world)
 {
-    FlatMap<uint32, SplineGroundAuthority> roads;
+    FlatMap<ECS::EntityHandle, SplineGroundAuthority> roads;
     world.Query<ECS::Read<Components::SplineExtrude>>().Each(
         [&roads](ECS::EntityHandle entity, const Components::SplineExtrude& recipe)
-        { roads.InsertOrAssign(entity.id, Components::ResolveGroundAuthority(recipe)); });
+        { roads.InsertOrAssign(entity, Components::ResolveGroundAuthority(recipe)); });
     return roads;
 }
 
@@ -93,7 +89,7 @@ std::vector<PavingApproachGround::Piece> PavingApproachGround::Wanted(ECS::World
     std::vector<Piece> wanted;
     if (approaches.empty())
         return wanted;
-    const FlatMap<uint32, SplineGroundAuthority> roads = RoadAuthorities(world);
+    const FlatMap<ECS::EntityHandle, SplineGroundAuthority> roads = RoadAuthorities(world);
     for (const PavingApproach& approach : approaches)
     {
         if (!world.IsValid(approach.Owner) || !OwnsItsGround(world, approach.Owner))
@@ -149,7 +145,7 @@ void PavingApproachGround::Lay(ECS::World& world, Piece& piece, uint32 index) co
 
     // The spline lies in the paving's space: the piece is its child at the identity pose.
     const Mathematics::Matrix4x4 toLocal = SplineLayout::InvertPlacerWorld(
-        pose.ToMatrix4x4(pose.GetPosition() - Mathematics::WorldPosition{}).Data());
+        pose.ToMatrix4x4(pose.GetPosition() - piece.Approach.Anchor));
     const SplineECS::SplineHandle handle = splines->CreateSpline(Spline::SplineType::Linear, false);
     auto* data = splines->GetSplineData(handle);
     for (std::size_t i = 0; i < piece.Approach.Points.size(); ++i)

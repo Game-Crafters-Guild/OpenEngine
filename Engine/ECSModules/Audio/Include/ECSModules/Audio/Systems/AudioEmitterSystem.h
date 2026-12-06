@@ -18,6 +18,8 @@ namespace GameEngine { namespace Engine::Audio {
 class AudioEmitterSystem : public ECS::ISystem
 {
 public:
+    static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
+
     explicit AudioEmitterSystem(Audio::AudioSystem* audioSystem);
     ~AudioEmitterSystem() override;
     const char* GetName() const override { return "AudioEmitterSystem"; }

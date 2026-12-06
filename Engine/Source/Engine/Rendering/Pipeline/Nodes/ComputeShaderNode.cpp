@@ -4,6 +4,8 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/Pipeline/ExpressionEvaluator.h"
 #include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
+#include "Engine/Rendering/Pipeline/PipelineEnumTables.h"
+#include "Types/InlineVector.h"
 #include "Types/StringUtils.h"
 
 #include "Logger/Logger.h"
@@ -15,12 +17,13 @@
 #include "Rendering/Core/NamedPushConstantWriter.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <array>
 #include <cstring>
+#include <span>
+#include <string_view>
 #include <nlohmann/json.hpp>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace GameEngine::Engine::Renderer { using namespace ::GameEngine::Rendering; }
 
@@ -29,50 +32,23 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 using namespace ::GameEngine::Rendering;
 namespace
 {
-// How the dispatch touches a bound graph buffer (blueprint "bufferUsages"). ReadWrite is a
-// read-modify-write: the pass declares the read too, so the previous writer's contents are made
-// visible to it, not merely ordered before it (write->write alone carries no read visibility).
-enum class BufferAccess : uint8_t
+// Writes `value` at `list[count]` and advances `count`. The caller sizes `list` for the most writes of its loop.
+template <class T>
+void Append(std::span<T> list, size_t& count, const T& value)
 {
-    Read,
-    Write,
-    ReadWrite
-};
-
-BufferAccess ParseBufferAccess(const std::string& usage)
-{
-    if (usage == "StorageReadWrite")
-        return BufferAccess::ReadWrite;
-    if (usage == "StorageWrite" || usage == "storageWrite" || usage == "UAV" || usage == "uav")
-        return BufferAccess::Write;
-    return BufferAccess::Read;
+    assert(count < list.size() && "ComputeShaderNode: a binding list is shorter than the writes of its loop");
+    list[count] = value;
+    ++count;
 }
 
-static std::string BindingLeafName(const std::string& ref)
+static std::string_view BindingLeafName(std::string_view ref)
 {
     if (ref.empty())
         return {};
     const size_t dot = ref.find_last_of('.');
-    if (dot == std::string::npos)
+    if (dot == std::string_view::npos)
         return ref;
     return ref.substr(dot + 1);
-}
-
-static const GameEngine::Rendering::DescriptorBindingMeta* FindSet0Binding(
-    const GameEngine::Rendering::ShaderMeta& meta,
-    const std::string& name)
-{
-    for (const auto& set : meta.Sets)
-    {
-        if (set.Set != 0)
-            continue;
-        for (const auto& binding : set.Bindings)
-        {
-            if (binding.Name == name)
-                return &binding;
-        }
-    }
-    return nullptr;
 }
 
 static bool WritePostProcessUniformMember(
@@ -119,7 +95,7 @@ ComputeShaderNode::~ComputeShaderNode()
         m_LinearClampSampler = {};
     }
     m_PipelineId = {};
-    m_Set0Layout = {};
+    m_Set0Desc.layout = {};
     m_ShaderMeta.reset();
     m_Device = nullptr;
 }
@@ -144,7 +120,7 @@ bool ComputeShaderNode::Initialize(std::string nodeId, std::string nodeJson, std
     m_RunOnceDispatched = false;
     m_RunOnceDeclaredFrame = UINT64_MAX;
     m_IdleElide = false;
-    m_ElisionGates.clear(); // re-Initialize (hot reload / blueprint swap) restarts every gate
+    m_ElisionGates.clear();
     m_Inputs.clear();
     m_Samplers.clear();
     m_InputUsageStrings.clear();
@@ -157,7 +133,7 @@ bool ComputeShaderNode::Initialize(std::string nodeId, std::string nodeJson, std
     m_RequiresLights = false;
     m_CsBytes.clear();
     m_PipelineId = {};
-    m_Set0Layout = {};
+    m_Set0Desc.layout = {};
     m_ShaderMeta.reset();
     m_PipelineDebugName.clear();
     m_LoggedShaderPkgIssues = false;
@@ -167,6 +143,7 @@ bool ComputeShaderNode::Initialize(std::string nodeId, std::string nodeJson, std
     m_LoggedBindingsMissingFromMeta = false;
     m_LoggedMissingTextureBindings = false;
     m_LoggedMissingSamplerBindings = false;
+    m_LoggedMultisampledInput = false;
     if (m_Device && m_LinearClampSampler.IsValid())
     {
         m_Device->DestroySampler(m_LinearClampSampler);
@@ -416,7 +393,7 @@ void ComputeShaderNode::EnsureCachedPipeline(GameEngine::Rendering::IDevice* dev
         }
         m_CsBytes.clear();
         m_PipelineId = {};
-        m_Set0Layout = {};
+        m_Set0Desc.layout = {};
         m_ShaderMeta.reset();
         m_RunOnceDispatched = false;
         m_RunOnceDeclaredFrame = UINT64_MAX;
@@ -533,13 +510,12 @@ void ComputeShaderNode::EnsureCachedPipeline(GameEngine::Rendering::IDevice* dev
                 }
             }
 
-            // Snapshot set-0 layout for draw-time descriptor allocation via
-            // the patch callback. No DB-eligibility patch — backend handles
-            // it at layout-create time.
-            m_Set0Layout = GameEngine::Rendering::DescriptorSetLayoutDesc{};
+            // The patch callback keeps the set-0 layout for each dispatch. The Vulkan backend decides
+            // descriptor-buffer use when it creates a layout, so this node sets no flag.
+            m_Set0Desc.layout = {};
             auto patchLayout = [this](uint32_t setIndex, GameEngine::Rendering::DescriptorSetLayoutDesc& dsl) {
                 if (setIndex == 0)
-                    m_Set0Layout = dsl;
+                    m_Set0Desc.layout = dsl;
             };
 
             std::string err;
@@ -556,17 +532,17 @@ void ComputeShaderNode::EnsureCachedPipeline(GameEngine::Rendering::IDevice* dev
     }
 }
 
-void ComputeShaderNode::RequestPausedViewPipelines(const PausedViewPrewarm& prewarm)
+void ComputeShaderNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
     // The gates of DeclareForView that read no frame resource. A runOnce node that dispatched bound
     // its pipeline, so the pipeline is built.
-    GameEngine::Rendering::IDevice* device = prewarm.Services.GetDevice();
+    GameEngine::Rendering::IDevice* device = ahead.Services.GetDevice();
     EnsureCachedPipeline(device);
     if (!device || !m_PipelineId.IsValid() || (m_RunOnce && m_RunOnceDispatched))
         return;
-    if (LacksRequiredLights(prewarm.Services, prewarm.View.id) ||
-        IsSkippedBy(prewarm.Services.GetEffectivePostProcessSettings(prewarm.View.id, prewarm.View.worldId),
-                    prewarm.RenderHeight))
+    if (LacksRequiredLights(ahead.Services, ahead.View.id) ||
+        IsSkippedBy(ahead.Services.GetEffectivePostProcessSettings(ahead.View.id, ahead.View.worldId),
+                    ahead.RenderHeight))
         return;
     device->RequestComputePipeline(m_PipelineId);
 }
@@ -620,8 +596,7 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
         m_RunOnceDeclaredFrame = UINT64_MAX;
     }
 
-    // The old activation predicate, evaluated at declaration (the spine's
-    // node loop already mask-gates the view).
+    // The activation predicate is evaluated at declaration; the spine's node loop already mask-gates the view.
     if (LacksRequiredLights(d.Services, d.View.id))
         return;
     const PostProcessSettings settings =
@@ -633,29 +608,44 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
     if (IsSkippedBy(settings, d.RenderHeight))
         return;
 
-    // Idle recompute elision (blueprint idleElide): collect the dispatch's
-    // content inputs as they are resolved below; the gate decides just before
-    // the pass would be declared.
-    ElisionInputBlob elisionBlob;
+    // Idle recompute elision (blueprint idleElide): the view's gate record collects the dispatch's
+    // content inputs as they are resolved below; the gate decides just before the pass would be
+    // declared. A node without idle elision takes no record.
+    ViewElisionGate* elisionGate = m_IdleElide ? &m_ElisionGates[static_cast<uint32_t>(d.View.id)] : nullptr;
+    if (elisionGate)
+        elisionGate->Inputs.Clear();
 
     // Resolve every binding at declaration. A missing required ref means the
-    // producer didn't declare this frame — skip the whole dispatch (the old
-    // exec-time missing-binding guard, moved up).
+    // producer didn't declare this frame: skip the whole dispatch.
     struct TexBind
     {
-        std::string Name;
+        std::string_view Name;
         Rendering::TextureHandle Tex;
     };
     struct BufBind
     {
-        std::string Name;
+        std::string_view Name;
         Rendering::BufferHandle Buf;
         uint64_t Offset = 0;
         uint64_t Size = 0;
     };
-    std::vector<TexBind> texBinds;
-    texBinds.reserve(m_Inputs.size());
-    std::vector<std::pair<RenderGraph::RGTexture, bool>> texEdges; // (texture, isWrite)
+    struct TextureEdge
+    {
+        RenderGraph::RGTexture Texture{};
+        bool IsWrite = false;
+    };
+    struct BufferEdge
+    {
+        RenderGraph::RGBuffer Buffer{};
+        PipelineBindingAccess Access = PipelineBindingAccess::Read;
+    };
+    // The lists live in the frame's arena, as long as the execute closure that reads them: a warm declare asks the
+    // heap for nothing. A name views a key of the node: only Initialize writes the keys, on a node the factory has
+    // just made, so a key lives as long as the node that the closure reads.
+    std::span<TexBind> texBinds = d.Frame.AllocateArrayForOverwrite<TexBind>(m_Inputs.size());
+    std::span<TextureEdge> texEdges = d.Frame.AllocateArrayForOverwrite<TextureEdge>(m_Inputs.size());
+    size_t texCount = 0;
+    size_t texEdgeCount = 0;
     for (const auto& kv : m_Inputs)
     {
         const RenderGraph::RGTexture t = d.ResolveTexture(kv.second);
@@ -671,23 +661,31 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
             }
             return;
         }
+        // A StorageReadWrite image is declared as a sampled read.
         bool isWrite = false;
         if (auto itU = m_InputUsageStrings.find(kv.first); itU != m_InputUsageStrings.end())
-        {
-            const std::string u = itU->second;
-            isWrite = (u == "StorageWrite" || u == "storageWrite" || u == "UAV" || u == "uav");
-        }
-        texEdges.push_back({t, isWrite});
-        texBinds.push_back({kv.first, d.Frame.PhysicalTexture(t)});
+            isWrite = ParsePipelineBindingAccess(itU->second) == PipelineBindingAccess::Write;
+        // A declined dispatch writes no target and publishes no uniformWrites buffer this frame.
+        if (Detail::DeclinesSampledInputOfOtherSampleClass(
+                d.Frame.Graph().ResourceDesc(t.Id).SampleCount, Detail::IsMultisampledBinding(m_ShaderMeta.get(), kv.first),
+                isWrite, m_LoggedMultisampledInput, "ComputeShader", m_Id, kv.first, "the dispatch is skipped"))
+            return;
+        Append(texEdges, texEdgeCount, {t, isWrite});
+        Append(texBinds, texCount, {kv.first, d.Frame.PhysicalTexture(t)});
     }
+    texEdges = texEdges.first(texEdgeCount);
+    texBinds = texBinds.first(texCount);
 
-    std::vector<BufBind> bufBinds;
-    bufBinds.reserve(m_BufferBindings.size() + m_UniformWritesU32x4.size() +
-                     m_PostProcessUniformBuffers.size());
-    std::vector<std::pair<RenderGraph::RGBuffer, BufferAccess>> bufEdges;
+    std::span<BufBind> bufBinds =
+        d.Frame.AllocateArrayForOverwrite<BufBind>(m_BufferBindings.size() + m_PostProcessUniformBuffers.size());
+    size_t bufCount = 0;
+    // A ReadWrite buffer is a read-modify-write: the pass declares the read too, so the previous
+    // writer's contents are visible to it, not only ordered before it.
+    std::span<BufferEdge> bufEdges = d.Frame.AllocateArrayForOverwrite<BufferEdge>(m_BufferBindings.size());
+    size_t edgeCount = 0;
     for (const auto& bindingName : m_PostProcessUniformBuffers)
     {
-        const auto* bindingMeta = m_ShaderMeta ? FindSet0Binding(*m_ShaderMeta, bindingName) : nullptr;
+        const auto* bindingMeta = m_ShaderMeta ? Detail::FindSet0Binding(*m_ShaderMeta, bindingName) : nullptr;
         if (!bindingMeta || bindingMeta->Type != GameEngine::Rendering::ShaderMetaBindingType::kUniformBuffer ||
             !bindingMeta->Block.has_value())
         {
@@ -720,27 +718,26 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
         }
         // Ring alloc: the OFFSET is fresh every frame (excluded), the CONTENT
         // is the input — append the just-written bytes.
-        if (m_IdleElide)
-            elisionBlob.AppendBytes(alloc.Ptr, static_cast<size_t>(bytes));
+        if (elisionGate)
+            elisionGate->Inputs.AppendBytes(alloc.Ptr, static_cast<size_t>(bytes));
 
-        bufBinds.push_back({bindingName, alloc.Buffer, alloc.Offset, bytes});
+        Append(bufBinds, bufCount, {bindingName, alloc.Buffer, alloc.Offset, bytes});
     }
     for (const auto& kv : m_BufferBindings)
     {
-        // uniformWrites targets (ClusterParams) become their own ring alloc,
-        // written here — the old exec mapped the blueprint Upload buffer.
+        // A uniformWrites target (ClusterParams) gets its own ring allocation, written here.
         if (auto itW = m_UniformWritesU32x4.find(kv.first); itW != m_UniformWritesU32x4.end())
         {
             auto alloc = d.Frame.AllocUpload(sizeof(uint32_t) * 4, 256);
             if (!alloc.Ptr)
                 return;
             std::memcpy(alloc.Ptr, itW->second.data(), sizeof(uint32_t) * 4);
-            if (m_IdleElide)
-                elisionBlob.AppendBytes(itW->second.data(), sizeof(uint32_t) * 4);
+            if (elisionGate)
+                elisionGate->Inputs.AppendBytes(itW->second.data(), sizeof(uint32_t) * 4);
             const PipelineBufferBindingRG binding{alloc.Buffer, alloc.Offset,
                                                   sizeof(uint32_t) * 4, {}};
             d.PublishBuffer(kv.second, binding);
-            bufBinds.push_back({kv.first, binding.Buffer, binding.Offset, binding.Size});
+            Append(bufBinds, bufCount, {kv.first, binding.Buffer, binding.Offset, binding.Size});
             continue;
         }
 
@@ -759,17 +756,18 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
         }
         if (b.Graph.IsValid())
         {
-            BufferAccess access = BufferAccess::Read;
+            PipelineBindingAccess access = PipelineBindingAccess::Read;
             if (auto itU = m_BufferUsageStrings.find(kv.first); itU != m_BufferUsageStrings.end())
-                access = ParseBufferAccess(itU->second);
-            bufEdges.push_back({b.Graph, access});
+                access = ParsePipelineBindingAccess(itU->second);
+            Append(bufEdges, edgeCount, {b.Graph, access});
         }
-        bufBinds.push_back({kv.first, b.Buffer, b.Offset, b.Size});
+        Append(bufBinds, bufCount, {kv.first, b.Buffer, b.Offset, b.Size});
     }
+    bufBinds = bufBinds.first(bufCount);
+    bufEdges = bufEdges.first(edgeCount);
 
     // Compute-target refs: resolve through the blackboard; bound by leaf
-    // name / "TargetBuffer"/"TargetTexture" convention at exec (the old
-    // SetComputeTarget context plumbing has no RenderGraph equivalent).
+    // name / "TargetBuffer"/"TargetTexture" convention at exec.
     Rendering::TextureHandle targetTex{};
     RenderGraph::RGTexture targetTexRG{};
     if (!m_TargetTextureRef.empty())
@@ -800,7 +798,6 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
 
     // Dispatch counts at DECLARATION against the view extent — the same
     // numbers the buffer-size expressions used (cluster-grid agreement).
-    // The old exec's GetTextureSize/swapchain/1280×720 fallback chain dies.
     uint32_t dx = m_DispatchX;
     uint32_t dy = m_DispatchY;
     uint32_t dz = m_DispatchZ;
@@ -851,11 +848,12 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
     // bounds from it every frame — the elided path freezes one phase of that
     // sub-pixel wobble instead (same class of approximation, fail-soft in
     // shading only; geometry/draws are untouched by these passes).
-    if (m_IdleElide)
+    if (elisionGate)
     {
+        ElisionInputBlob& elisionBlob = elisionGate->Inputs;
         const auto& idle = d.Services.GetIdleElisionFrameState();
         const Rendering::CameraData cam = d.Services.Views().ResolveCameraData(d.View.id);
-        static_assert(sizeof(Rendering::CameraData) == 352,
+        static_assert(sizeof(Rendering::CameraData) == offsetof(Rendering::CameraData, Eye) + sizeof(Mathematics::WorldPosition),
                       "CameraData layout changed — padding-free memcmp assumption needs re-verify");
         elisionBlob.AppendBytes(&cam, sizeof(cam));
         elisionBlob.Append(d.RenderWidth);
@@ -899,9 +897,9 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
         }
 
         constexpr uint32_t kSettleFrames = 3;
-        ViewElisionGate& gate = m_ElisionGates[static_cast<uint32_t>(d.View.id)];
+        ViewElisionGate& gate = *elisionGate;
         const Rendering::RecomputeElisionGate::Decision decision = gate.Gate.Evaluate(
-            d.Frame.FrameIndex(), std::move(elisionBlob),
+            d.Frame.FrameIndex(), elisionBlob,
             idle.AllowCluster, kSettleFrames);
         // Settle/unsettle edges are the same opt-in instrument as the window below.
         if (Rendering::IdleElisionLoggingEnabled() && decision.Skip != gate.LogState)
@@ -947,9 +945,9 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
             }
             for (const auto& [b, access] : bufEdges)
             {
-                if (access != BufferAccess::Write)
+                if (access != PipelineBindingAccess::Write)
                     p.Read(b, RenderGraph::RGBufferRead::Storage);
-                if (access != BufferAccess::Read)
+                if (access != PipelineBindingAccess::Read)
                     p.Write(b, RenderGraph::RGBufferWrite::Storage);
             }
             if (targetTexRG.IsValid())
@@ -965,7 +963,7 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
             if (targetBufRG.IsValid())
                 p.Write(targetBufRG, RenderGraph::RGBufferWrite::Storage);
         },
-        [this, texBinds = std::move(texBinds), bufBinds = std::move(bufBinds), targetTex,
+        [this, texBinds, bufBinds, targetTex,
          targetBuf, dx, dy, dz, settings, defaultBuffer, defaultTexture](RenderGraph::RGContext& ctx)
         {
             auto* cl = ctx.Cmd;
@@ -977,8 +975,8 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                 return;
             cl->SetPipeline(pipe);
 
-            if (m_ShaderMeta && !m_ShaderMeta->PushConstants.empty() &&
-                (!m_PushConstantDefaults.empty() || m_PPOverrides))
+            // The block is pushed whenever the shader declares one: a member that gets no value is zero.
+            if (m_ShaderMeta && !m_ShaderMeta->PushConstants.empty())
             {
                 Rendering::NamedPushConstantWriter pcw(*m_ShaderMeta,
                                                        m_ShaderMeta->PushConstants[0].Name);
@@ -1008,19 +1006,15 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                 }
             }
 
-            if (m_ShaderMeta && !m_Set0Layout.bindings.empty())
+            if (m_ShaderMeta && !m_Set0Desc.layout.bindings.empty())
             {
-                Rendering::DescriptorSetDesc ds0{};
-                ds0.layout = m_Set0Layout;
-                ds0.transient = true;
-                ds0.debugName = "Pipeline.ComputeShader.Set0";
-                const auto set0 = device->CreateDescriptorSet(ds0);
+                const auto set0 = device->CreateDescriptorSet(m_Set0Desc);
 
                 uint32_t binding = 0;
                 Rendering::DescriptorType dtype{};
                 auto overrideTypeFromLayout = [&](uint32_t b, Rendering::DescriptorType& inOut)
                 {
-                    for (const auto& lb : m_Set0Layout.bindings)
+                    for (const auto& lb : m_Set0Desc.layout.bindings)
                     {
                         if (lb.binding == b)
                         {
@@ -1030,8 +1024,9 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                     }
                 };
 
-                std::vector<Rendering::DescriptorSetUpdate> updates;
-                updates.reserve(bufBinds.size() + texBinds.size() + m_Samplers.size() + 2);
+                // Up to kSet0InlineBindings writes stay on the stack and reach the device as one batch, so a
+                // steady dispatch asks no memory for them.
+                InlineVector<Rendering::DescriptorWrite, Detail::kSet0InlineBindings> writes;
 
                 for (const auto& bb : bufBinds)
                 {
@@ -1043,18 +1038,13 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                         if (dtype == Rendering::DescriptorType::StorageBuffer ||
                             dtype == Rendering::DescriptorType::UniformBuffer)
                         {
-                            Rendering::DescriptorSetUpdate u{};
-                            u.binding = binding;
-                            u.type = dtype;
-                            u.buffers = {bb.Buf};
                             // Ring-backed bindings live at a nonzero offset
                             // inside the shared upload buffer.
-                            if (bb.Offset != 0 || bb.Size != 0)
-                            {
-                                u.bufferOffsets = {static_cast<size_t>(bb.Offset)};
-                                u.bufferRanges = {static_cast<size_t>(bb.Size)};
-                            }
-                            updates.push_back(std::move(u));
+                            writes.PushBack({.Binding = binding,
+                                             .Type = dtype,
+                                             .Buffer = bb.Buf,
+                                             .Offset = bb.Offset,
+                                             .Range = bb.Size});
                         }
                     }
                 }
@@ -1065,14 +1055,11 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                     if (Rendering::TryGetSet0BindingByName(*m_ShaderMeta, tb.Name, binding, dtype))
                     {
                         overrideTypeFromLayout(binding, dtype);
-                        Rendering::DescriptorSetUpdate u{};
-                        u.binding = binding;
-                        u.type = dtype;
-                        u.textures = {tb.Tex};
+                        Rendering::DescriptorWrite write{.Binding = binding, .Type = dtype, .Texture = tb.Tex};
                         if (dtype == Rendering::DescriptorType::CombinedImageSampler &&
                             m_LinearClampSampler.IsValid())
-                            u.samplers = {m_LinearClampSampler};
-                        updates.push_back(std::move(u));
+                            write.Sampler = m_LinearClampSampler;
+                        writes.PushBack(write);
                     }
                 }
                 for (const auto& kv : m_Samplers)
@@ -1083,17 +1070,15 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                         if (dtype == Rendering::DescriptorType::Sampler &&
                             m_LinearClampSampler.IsValid())
                         {
-                            Rendering::DescriptorSetUpdate u{};
-                            u.binding = binding;
-                            u.type = Rendering::DescriptorType::Sampler;
-                            u.samplers = {m_LinearClampSampler};
-                            updates.push_back(std::move(u));
+                            writes.PushBack({.Binding = binding,
+                                             .Type = Rendering::DescriptorType::Sampler,
+                                             .Sampler = m_LinearClampSampler});
                         }
                     }
                 }
                 if (targetBuf.IsValid())
                 {
-                    const std::string leaf = BindingLeafName(m_TargetBufferRef);
+                    const std::string_view leaf = BindingLeafName(m_TargetBufferRef);
                     if (Rendering::TryGetSet0BindingByName(*m_ShaderMeta, leaf, binding, dtype) ||
                         Rendering::TryGetSet0BindingByName(*m_ShaderMeta, "TargetBuffer", binding,
                                                         dtype))
@@ -1101,17 +1086,15 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                         overrideTypeFromLayout(binding, dtype);
                         if (dtype == Rendering::DescriptorType::StorageBuffer)
                         {
-                            Rendering::DescriptorSetUpdate u{};
-                            u.binding = binding;
-                            u.type = Rendering::DescriptorType::StorageBuffer;
-                            u.buffers = {targetBuf};
-                            updates.push_back(std::move(u));
+                            writes.PushBack({.Binding = binding,
+                                             .Type = Rendering::DescriptorType::StorageBuffer,
+                                             .Buffer = targetBuf});
                         }
                     }
                 }
                 if (targetTex.IsValid())
                 {
-                    const std::string leaf = BindingLeafName(m_TargetTextureRef);
+                    const std::string_view leaf = BindingLeafName(m_TargetTextureRef);
                     if (Rendering::TryGetSet0BindingByName(*m_ShaderMeta, leaf, binding, dtype) ||
                         Rendering::TryGetSet0BindingByName(*m_ShaderMeta, "TargetTexture", binding,
                                                         dtype))
@@ -1119,28 +1102,25 @@ void ComputeShaderNode::DeclareForView(ViewDeclare& d)
                         overrideTypeFromLayout(binding, dtype);
                         if (dtype == Rendering::DescriptorType::StorageImage)
                         {
-                            Rendering::DescriptorSetUpdate u{};
-                            u.binding = binding;
-                            u.type = Rendering::DescriptorType::StorageImage;
-                            u.textures = {targetTex};
-                            updates.push_back(std::move(u));
+                            writes.PushBack({.Binding = binding,
+                                             .Type = Rendering::DescriptorType::StorageImage,
+                                             .Texture = targetTex});
                         }
                     }
                 }
 
-                if (!updates.empty())
-                    device->UpdateDescriptorSetBatch(set0, updates);
+                if (!writes.Empty())
+                    device->WriteDescriptorSet(set0, writes);
 
                 // Any reflected set0 binding the rendergraph didn't wire is left
                 // unbound by the batch above — on a device without
                 // nullDescriptor that is a VUID + undefined read. Default-fill
                 // the remainder with safe placeholders (real binds above win).
-                std::unordered_set<uint32_t> writtenBindings;
-                writtenBindings.reserve(updates.size());
-                for (const auto& u : updates)
-                    writtenBindings.insert(u.binding);
+                Detail::WrittenSet0Bindings writtenBindings;
+                for (const Rendering::DescriptorWrite& write : writes)
+                    writtenBindings.PushBack(write.Binding);
                 Detail::DefaultFillUnwrittenSet0Bindings(
-                    device, set0, m_Set0Layout, *m_ShaderMeta, writtenBindings, defaultBuffer,
+                    device, set0, m_Set0Desc.layout, *m_ShaderMeta, writtenBindings, defaultBuffer,
                     defaultTexture, m_LinearClampSampler, m_Id, m_LoggedDefaultedBindings);
 
                 cl->BindDescriptorSet(0, set0, pipe);

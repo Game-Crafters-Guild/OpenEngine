@@ -221,9 +221,9 @@ class ScreenSpaceShadowComputeTest : public ::testing::Test
             const float c = std::cos(filterAngle), s = std::sin(filterAngle);
             const float sx = float(width) / (64 * filterPixelsPerTexel);
             const float sy = float(height) / (64 * filterPixelsPerTexel);
-            shadow.shadowVP[0][0] = sx * c; shadow.shadowVP[0][4] = -sy * s;
-            shadow.shadowVP[0][1] = sx * s; shadow.shadowVP[0][5] = sy * c;
-            shadow.shadowVP[0][10] = shadow.shadowVP[0][15] = 1;
+            shadow.shadowVP[0].Data()[0] = sx * c; shadow.shadowVP[0].Data()[4] = -sy * s;
+            shadow.shadowVP[0].Data()[1] = sx * s; shadow.shadowVP[0].Data()[5] = sy * c;
+            shadow.shadowVP[0].Data()[10] = shadow.shadowVP[0].Data()[15] = 1;
             shadow.shadowSplits[0] = 100;
             shadow.shadowParams[2] = 1; shadow.shadowParams[3] = 100;
             shadow.shadowDebug[3] = float(filterQuality);

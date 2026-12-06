@@ -1,7 +1,7 @@
 #include "DayCycle/DayCycleWorkingCopy.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/SharedFileRead.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 

@@ -4,11 +4,22 @@
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/SkyBackdrop.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector3F64.h"
+#include "Mathematics/Vector3Int.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Sky/SkySettings.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace GameEngine::Engine::Renderer {
+
+namespace
+{
+// The scale of the height fog's density noise from one octave to the next (GE_HeightFogFbm,
+// height_fog_term.glsl: the fp32 literal 2.03).
+constexpr float kHeightFogNoiseLacunarity = 2.03f;
+} // namespace
 
 void FillHeightFogParamsUBO(const PostProcessSettings& settings, HeightFogParamsUBO& out)
 {
@@ -75,6 +86,46 @@ void FillHeightFogParamsUBO(const PostProcessSettings& settings, HeightFogParams
     out.noiseFadeEnd = settings.HeightFogNoiseFadeEnd;
     out.skyHorizonOffset = settings.HeightFogSkyHorizonOffset;
     out.skyBottomStrength = settings.HeightFogSkyBottomStrength;
+}
+
+void SetHeightFogRenderOrigin(const Mathematics::Vector3Int& sector, HeightFogParamsUBO& out)
+{
+    if (sector.x == 0 && sector.y == 0 && sector.z == 0)
+        return;
+    const Mathematics::WorldPosition originPosition =
+        Mathematics::WorldPosition::FromSector(sector, Mathematics::Vector3{});
+    const Mathematics::Vector3F64 origin(originPosition.X, originPosition.Y, originPosition.Z);
+
+    // The fog axis as the shader reads it (GE_HeightFogAxis): normalized, +Y when unset.
+    const Mathematics::Vector3F64 authoredAxis(out.axisX, out.axisY, out.axisZ);
+    const Mathematics::Vector3F64 axis =
+        authoredAxis.Length() <= 1e-5 ? Mathematics::Vector3F64(0.0, 1.0, 0.0) : authoredAxis.Normalize();
+    out.baseHeight =
+        static_cast<float>(static_cast<double>(out.baseHeight) - Mathematics::Vector3F64::Dot(origin, axis));
+
+    // The origin's noise coordinate (GE_HeightFogFbm): origin / scale in octave 0, and in each later octave the
+    // whole cell of the octave before times the lacunarity; the shader carries every fraction forward itself.
+    // A cell stays exact in fp32 while it is below 2^24.
+    Mathematics::Vector3F64 coordinate = origin / static_cast<double>(std::max(out.noiseScale, 0.01f));
+    for (int32 octave = 0; octave < kHeightFogNoiseOctaves; ++octave)
+    {
+        const Mathematics::Vector3F64 cell(std::floor(coordinate.X), std::floor(coordinate.Y), std::floor(coordinate.Z));
+        const Mathematics::Vector3F64 fraction = coordinate - cell;
+        out.noiseOriginCell[octave][0] = static_cast<float>(cell.X);
+        out.noiseOriginCell[octave][1] = static_cast<float>(cell.Y);
+        out.noiseOriginCell[octave][2] = static_cast<float>(cell.Z);
+        out.noiseOriginFraction[octave][0] = static_cast<float>(fraction.X);
+        out.noiseOriginFraction[octave][1] = static_cast<float>(fraction.Y);
+        out.noiseOriginFraction[octave][2] = static_cast<float>(fraction.Z);
+        coordinate = cell * static_cast<double>(kHeightFogNoiseLacunarity);
+    }
+}
+
+void SetHeightFogStartPlane(float64 height, const Mathematics::Vector3Int& sector, HeightFogParamsUBO& out)
+{
+    const Mathematics::WorldPosition origin = Mathematics::WorldPosition::FromSector(sector, Mathematics::Vector3{});
+    out.startPlane.normal = Mathematics::Vector3{0.0f, 1.0f, 0.0f};
+    out.startPlane.d = static_cast<float>(origin.Y - height);
 }
 
 void FillHeightFogSkyColor(const PostProcessSettings& settings, const Rendering::SkySettings* activeSky,

@@ -145,7 +145,7 @@ void main()
     vec3 bentView = anyOcclusion && dot(bent, bent) > 1e-8 ? normalize(bent) : normal;
     // Numerical quadrature must not point below the receiving hemisphere.
     bentView = normalize(bentView - normal * min(dot(bentView, normal), 0.0) + normal * 1e-5);
-    vec3 bent_world = normalize(transpose(mat3(ge_view)) * bentView);
+    vec3 bent_world = normalize(transpose(mat3(ge_viewRel)) * bentView);
 #if defined(GE_COMPAT_PROFILE)
     if (any(notEqual(bent_world, bent_world)) || any(greaterThan(abs(bent_world), vec3(3.402823e38))) ||
         (visibility != visibility))

@@ -25,7 +25,7 @@ struct TestObservation
     bool operator==(const TestObservation&) const = default;
 };
 
-constexpr uint32 kEntityId = 7u;
+const GameEngine::ECS::EntityHandle kEntity{7u, 1u};
 constexpr float32 kFrameSeconds = 1.0f / 60.0f;
 
 // A frame for a recipe that reads no ground, with its output alive.
@@ -33,7 +33,7 @@ bool Frame(SplineRebuildGate<TestObservation>& gate, uint32 value, float32 delta
            bool outputsAlive = true)
 {
     return gate.ShouldRebuild(TestObservation{value}, outputsAlive, GameEngine::SplineRecipes::ConformSurfaceReadiness::NoSurface,
-                              /*readsSurface*/ false, deltaSeconds, kEntityId);
+                              /*readsSurface*/ false, deltaSeconds, kEntity);
 }
 
 // Rebuilds when asked, as a controller does.
@@ -91,12 +91,12 @@ TEST(SplineRebuildGate, AGroundReadingFirstBuildWaitsForProvisionedSettledGround
     const TestObservation observation{1u};
 
     EXPECT_FALSE(gate.ShouldRebuild(observation, true, GameEngine::SplineRecipes::ConformSurfaceReadiness::Provisioning,
-                                    /*readsSurface*/ true, kFrameSeconds, kEntityId));
+                                    /*readsSurface*/ true, kFrameSeconds, kEntity));
     // Ready, but not yet stable for the settle window.
     EXPECT_FALSE(gate.ShouldRebuild(observation, true, GameEngine::SplineRecipes::ConformSurfaceReadiness::Ready,
-                                    /*readsSurface*/ true, kFrameSeconds, kEntityId));
+                                    /*readsSurface*/ true, kFrameSeconds, kEntity));
     EXPECT_TRUE(gate.ShouldRebuild(observation, true, GameEngine::SplineRecipes::ConformSurfaceReadiness::Ready,
-                                   /*readsSurface*/ true, GameEngine::SplineRecipes::kSplineRebuildSettleSeconds, kEntityId));
+                                   /*readsSurface*/ true, GameEngine::SplineRecipes::kSplineRebuildSettleSeconds, kEntity));
 }
 
 TEST(SplineRebuildGate, MarkUnbuiltReturnsTheRecipeToItsFirstBuild)
@@ -109,10 +109,10 @@ TEST(SplineRebuildGate, MarkUnbuiltReturnsTheRecipeToItsFirstBuild)
     EXPECT_TRUE(Frame(gate, 1u));
 }
 
-TEST(SplineObservedInputs, ANaNWorldMatrixStillEqualsItself)
+TEST(SplineObservedInputs, ANaNFrameMatrixStillEqualsItself)
 {
     GameEngine::SplineRecipes::SplineObservedInputs inputs;
-    inputs.WorldMatrix[1][1] = std::numeric_limits<float32>::quiet_NaN();
+    inputs.FrameMatrix[1][1] = std::numeric_limits<float32>::quiet_NaN();
     const GameEngine::SplineRecipes::SplineObservedInputs copy = inputs;
     EXPECT_TRUE(inputs == copy) << "a NaN would re-arm the settle window every frame";
 }

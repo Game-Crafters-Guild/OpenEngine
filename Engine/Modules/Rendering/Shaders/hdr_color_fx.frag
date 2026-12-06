@@ -1,29 +1,9 @@
 #version 450
 
 
-// Combined HDR color effects before tonemap — the grade block. Composition
-// order follows URP's LutBuilderHdr chain (the industry reference the authoring
-// model mirrors):
-//   1. white balance   — von Kries gains in URP's LMS space, applied in LINEAR.
-//                        (A log-space formulation would be identical in the log
-//                        body — log2(k*x) = log2 k + log2 x — but would tint
-//                        scene blacks through the encode toe; URP is linear.)
-//   2. color filter    — linear blend against the tint (URP's filter is an
-//                        unclipped multiply applied before its SMH trackballs).
-//   3. three-way corrector in grade-log space (SMH offsets -> contrast ->
-//                        saturation; shipped slice-1/2 structure, unchanged).
-//   4. hue shift       — HSV rotation on the graded linear color (URP's HSV ops
-//                        close its chain too).
-//   5. Cube LUT        — a volume's LUT at the Grade stage (lutStage 1): the grade's
-//                        last stage, on the exposed scene-linear color, before the
-//                        look (tonemap.frag samples the Finish stage instead).
-// Documented deviations from URP, both inherited from the unified corrector:
-//   - URP applies log contrast BEFORE its color filter; our contrast lives
-//     inside the corrector, so with contrast != 1 the filter push is
-//     contrast-scaled here.
-//   - URP rotates hue BEFORE global saturation; ours saturates inside the
-//     corrector, so hue rotates the already-saturated color. Hue rotation
-//     ~commutes with luma-lerp saturation; the residual is second-order.
+// The grade block before tonemap, in order: white balance in LINEAR (a log form would tint blacks
+// through the encode toe), color filter, the three-way corrector in grade-log space with contrast and
+// saturation inside it, hue shift, then a volume's LUT at the Grade stage (lutStage 1).
 //
 // Working space: the render's Rec.709-LINEAR RGB (the same primaries the scene
 // is lit and tonemapped in). The three-way grade runs in a log-encoded copy of
@@ -31,8 +11,7 @@
 // future advanced option would gamut-map Rec.709 -> AP1 around the log block
 // and back; hook left below (GRADE_WORKING_SPACE) — not implemented.
 //
-// The whole block is anchored POST-EXPOSURE, like URP's LUT input (URP bakes
-// its grade on post-exposure scene color): exposure is multiplied in at the
+// The whole block is anchored POST-EXPOSURE: exposure is multiplied in at the
 // top so the log pivot sits at exposed mid-grey (0.18) and the filter/WB see
 // display-stable magnitudes, then exposure is divided back out so
 // tonemap.frag's single *exposure still lands exactly once. The filter's
@@ -65,14 +44,16 @@ layout(set = 0, binding = 2, std140) uniform ColorGradeParams {
     vec4 uShadows;    // rgb chroma offset, master lightness in .w
     vec4 uMidtones;
     vec4 uHighlights;
-    vec4 uGlobals;    // contrast-1, saturation-1, gradeInLinear, pad
+    vec4 uGlobals;    // contrast-1, saturation-1, gradeInLinear, hue rotation in turns
     // Band limits as deltas from the kDefault* constants below (zero == default
     // partition): shadowsStart, shadowsEnd, highlightsStart, highlightsEnd.
     // Sanitized CPU-side (FillColorGradeParamsUBO): start in [0,1], end > start.
     vec4 uBandLimits;
-    // White balance LMS gains minus 1 (CPU: URP ColorBalanceToLMSCoeffs from
-    // temperature/tint; exactly zero at neutral), hue rotation in turns in .w.
-    vec4 uWhiteBalance;
+    // Rows of the white balance matrix minus identity in .xyz (FillColorGradeParamsUBO);
+    // uWhiteBalanceRow0.w is 1 when the stage runs, 0 at neutral.
+    vec4 uWhiteBalanceRow0;
+    vec4 uWhiteBalanceRow1;
+    vec4 uWhiteBalanceRow2;
 };
 
 layout(push_constant) uniform ColorFxPC
@@ -87,6 +68,7 @@ layout(push_constant) uniform ColorFxPC
     GE_CUBE_LUT_PUSH_MEMBERS
 } pc;
 
+// Rec. 709 luma weights (ITU-R BT.709-6).
 const vec3 kLumaWeights = vec3(0.2126, 0.7152, 0.0722);
 // Scales the stored band offsets to a calm push (stored offsets are wheel-space,
 // up to ~1.0 at full saturation; a direct add would over-drive the log axis).
@@ -102,29 +84,14 @@ const float kDefaultShadowsEnd = 0.45;
 const float kDefaultHighlightsStart = 0.45;
 const float kDefaultHighlightsEnd = 0.95;
 
-// URP's "sharpened" linear<->LMS pair (Color.hlsl LIN_2_LMS_MAT / LMS_2_LIN_MAT).
-// The HLSL sources are row-major; GLSL mat3 constructors fill COLUMNS, so these
-// listings are the transposed rows.
-const mat3 kLinToLms = mat3(
-    3.90405e-1, 7.08416e-2, 2.31082e-2,
-    5.49941e-1, 9.63172e-1, 1.28021e-1,
-    8.92632e-3, 1.35775e-3, 9.36245e-1);
-const mat3 kLmsToLin = mat3(
-     2.85847e+0, -2.10182e-1, -4.18120e-2,
-    -1.62879e+0,  1.15820e+0, -1.18169e-1,
-    -2.48910e-2,  3.24281e-4,  1.06867e+0);
-
-// Von Kries adaptation with the CPU-resolved gains (URP WhiteBalance parity).
+// White balance: c + (M - I) c, with M the CPU-built adaptation matrix.
 vec3 ApplyWhiteBalance(vec3 c)
 {
-    vec3 lms = kLinToLms * c;
-    lms *= uWhiteBalance.xyz + 1.0;
-    return kLmsToLin * lms;
+    return c + vec3(dot(uWhiteBalanceRow0.xyz, c), dot(uWhiteBalanceRow1.xyz, c), dot(uWhiteBalanceRow2.xyz, c));
 }
 
-// Hocevar branchless RGB<->HSV — the same construction URP's Color.hlsl uses.
-// Hue is in turns [0,1); both are scale-invariant, so HDR magnitudes pass
-// through V untouched.
+// HSV (Smith 1978) in Hocevar's branchless form. Hue is in turns [0,1); both
+// conversions are scale-invariant, so HDR magnitudes pass through V untouched.
 vec3 RgbToHsv(vec3 c)
 {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -146,7 +113,7 @@ vec3 HsvToRgb(vec3 c)
 vec3 ApplyHueShift(vec3 c)
 {
     vec3 hsv = RgbToHsv(c);
-    hsv.x = fract(hsv.x + uWhiteBalance.w);
+    hsv.x = fract(hsv.x + uGlobals.w);
     return HsvToRgb(hsv);
 }
 
@@ -228,8 +195,8 @@ void main()
     // placeholder UBO (or a filter-only frame) never pays a stage it doesn't
     // use — and the corrector's encode/decode round-trip stays gated exactly
     // as slice 1 shipped it.
-    bool wbActive = any(notEqual(uWhiteBalance.xyz, vec3(0.0)));
-    bool hueActive = uWhiteBalance.w != 0.0;
+    bool wbActive = uWhiteBalanceRow0.w != 0.0;
+    bool hueActive = uGlobals.w != 0.0;
     bool correctorActive = any(notEqual(uShadows, vec4(0.0)))
                         || any(notEqual(uMidtones, vec4(0.0)))
                         || any(notEqual(uHighlights, vec4(0.0)))
@@ -248,13 +215,13 @@ void main()
     if (wbActive)
         exposed = ApplyWhiteBalance(exposed);
 
-    // Color filter (post-WB, pre-corrector — URP's filter slot).
+    // Color filter: after white balance, before the corrector.
     vec3 tint = vec3(pc.colorFilterR, pc.colorFilterG, pc.colorFilterB);
     vec3 filtered = ApplyColorFilterBlend(exposed, tint, pc.colorFilterBlendMode);
     exposed = mix(exposed, filtered, clamp(pc.colorFilterIntensity, 0.0, 1.0));
 
-    // WB out-of-gamut and Add/SoftLight underflow both feed the corrector's log
-    // encode; keep it non-negative like URP's max() before its color ops.
+    // A white balance outside the gamut and Add/SoftLight underflow both feed the
+    // corrector's log encode: keep it non-negative.
     exposed = max(exposed, vec3(0.0));
 
     if (correctorActive)

@@ -296,3 +296,22 @@ TEST(UITreeDumpTests, MaxTextLengthZeroReturnsWholeTextHoweverLong)
     EXPECT_EQ(node->value("text", std::string()), text) << "0 means no limit";
     EXPECT_FALSE(node->contains("textTruncated"));
 }
+
+// A check reads from the dump whether a button can be pressed: a disabled element carries
+// "disabled": true, and an enabled one carries no such key.
+TEST(UITreeDumpTests, ADisabledElementSaysSoAndAnEnabledOneDoesNot)
+{
+    UIElement root;
+    root.SetId("root");
+    AddChild(root, "enabled-button");
+    AddChild(root, "disabled-button")->SetEnabled(false);
+
+    const json tree = Dump(root, {/*MaxDepth=*/10, true, false});
+
+    const json* enabled = FindNode(tree, "enabled-button");
+    const json* disabled = FindNode(tree, "disabled-button");
+    ASSERT_NE(enabled, nullptr);
+    ASSERT_NE(disabled, nullptr);
+    EXPECT_FALSE(enabled->contains("disabled"));
+    EXPECT_TRUE(disabled->value("disabled", false));
+}

@@ -1,10 +1,13 @@
 // One Scene View pane: its place in the live list while it is bound, the slot ids of the children its layout
 // builds, its overlays bound to its controller, the hover actions it sends to its host, the pointer inside its
-// bounds, the end of its camera drag, the host label over it, and no activation while another pane drags.
+// bounds, the end of its camera drag, the host label over it, no activation while another pane drags, and the
+// active tool's turn at a key before the camera keys.
 
 #include <gtest/gtest.h>
 
+#include "Input/KeyCodes.h"
 #include "SceneView/SceneViewController.h"
+#include "SceneView/SceneViewTools.h"
 #include "SceneView/SceneViewport/SceneViewport.h"
 #include "SceneView/SceneViewport/SceneViewportBinding.h"
 #include "SceneView/SceneViewport/SceneViewportHost.h"
@@ -470,6 +473,93 @@ TEST(SceneViewportTests, TheHostDragsWhileAPaneOfThatHostDragsAndNotForAnotherHo
 
     gesture.EndPress(GameEngine::Input::kMouseButton_Right);
     EXPECT_FALSE(SceneViewport::IsHostDragging(host, nullptr));
+}
+
+/// A tool that uses one key, as the Terrain Brush uses [ and ]: it records each key it is offered and the phase
+/// of each pointer event it gets.
+class OneKeyTool final : public GameEngine::Editor::SceneTools::ISceneTool
+{
+public:
+    explicit OneKeyTool(int usedKey) : m_UsedKey(usedKey) {}
+
+    const char* GetName() const override { return "OneKeyTool"; }
+    void OnPointerEvent(const GameEngine::Editor::SceneTools::ScenePointerEvent& event) override
+    {
+        Phases.push_back(event.phase);
+    }
+    bool OnKeyEvent(const GameEngine::Editor::SceneTools::SceneKeyEvent& event) override
+    {
+        if (event.pressed)
+            Offered.push_back(static_cast<int>(event.keyCode));
+        return event.pressed && static_cast<int>(event.keyCode) == m_UsedKey;
+    }
+    void GatherGizmos(GameEngine::Editor::SceneTools::GizmoCollector&) override {}
+
+    std::vector<int> Offered;
+    std::vector<GameEngine::Editor::SceneTools::PointerPhase> Phases;
+
+private:
+    int m_UsedKey = 0;
+};
+
+void PressKey(SceneViewport& pane, int key)
+{
+    UIEvent press;
+    press.Id = GameEngine::kEventKeyDown;
+    press.Key = key;
+    pane.DispatchEvent(press);
+}
+
+TEST(SceneViewportTests, TheActiveToolGetsAKeyBeforeTheCameraAndAKeyItUsesDoesNotStepTheCameraHistory)
+{
+    using GameEngine::Input::kKeyCode_LeftBracket;
+    using GameEngine::Input::kKeyCode_RightBracket;
+    SceneViewController* controller = ZeroedController();
+    SceneViewport pane;
+    pane.Bind(BindingTo(controller));
+    int& steps = GameEngine::Editor::TestStubs::CameraHistorySteps();
+    steps = 0;
+
+    OneKeyTool brushLike(kKeyCode_LeftBracket);
+    controller->GetToolContext().SetActiveTool(&brushLike);
+    PressKey(pane, kKeyCode_LeftBracket);
+    EXPECT_EQ(steps, 0) << "the camera history stepped on a key the active tool used";
+    PressKey(pane, kKeyCode_RightBracket);
+    EXPECT_EQ(steps, 1) << "a key the active tool does not use reaches the camera";
+    EXPECT_EQ(brushLike.Offered, (std::vector<int>{kKeyCode_LeftBracket, kKeyCode_RightBracket}));
+
+    OneKeyTool otherTool(GameEngine::Input::kKeyCode_X);
+    controller->GetToolContext().SetActiveTool(&otherTool);
+    PressKey(pane, kKeyCode_LeftBracket);
+    EXPECT_EQ(steps, 0) << "with another tool active, [ steps the camera history back";
+
+    controller->GetToolContext().SetActiveTool(nullptr);
+    steps = 0;
+}
+
+TEST(SceneViewportTests, ACancelledLeftPressReachesTheActiveToolAsARelease)
+{
+    using GameEngine::Editor::SceneTools::PointerPhase;
+    SceneViewController* controller = ZeroedController();
+    SceneViewport pane;
+    pane.Bind(BindingTo(controller));
+    OneKeyTool tool(0);
+    controller->GetToolContext().SetActiveTool(&tool);
+
+    pane.GetCameraGesture().BeginPress(GameEngine::Input::kMouseButton_Left, GameEngine::Mathematics::Vector2(10.0f, 10.0f),
+                                       false, false, false, false);
+    UIEvent cancel;
+    cancel.Id = GameEngine::kEventMouseCancel;
+    cancel.Button = GameEngine::Input::kMouseButton_Left;
+    pane.DispatchEvent(cancel);
+    EXPECT_EQ(tool.Phases, (std::vector<PointerPhase>{PointerPhase::Up}))
+        << "a press the editor cancelled left the tool's press open";
+
+    cancel.Button = GameEngine::Input::kMouseButton_Right;
+    pane.DispatchEvent(cancel);
+    EXPECT_EQ(tool.Phases.size(), 1u) << "a cancelled camera press reached the tool";
+
+    controller->GetToolContext().SetActiveTool(nullptr);
 }
 
 } // namespace

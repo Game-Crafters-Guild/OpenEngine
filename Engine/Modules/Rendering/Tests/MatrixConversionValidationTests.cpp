@@ -54,35 +54,14 @@ protected:
 
 } // namespace
 
-TEST_F(MatrixConversionValidationTest, ConvertMatrixForShader_VulkanPreservesMatrix)
+TEST_F(MatrixConversionValidationTest, ConvertMatrixForShader_PreservesColumnMajorForAllBackends)
 {
-	Matrix4x4 result = ConvertMatrixForShader(translationMatrix, GraphicsAPI::Vulkan);
-	EXPECT_TRUE(MatrixEquals(result, translationMatrix, 1e-5f));
-}
-
-TEST_F(MatrixConversionValidationTest, ConvertMatrixForShader_DirectX12TransposesMatrix)
-{
-	Matrix4x4 result = ConvertMatrixForShader(translationMatrix, GraphicsAPI::DirectX12);
-	Matrix4x4 expected = Transpose(translationMatrix);
-	EXPECT_TRUE(MatrixEquals(result, expected, 1e-5f));
-}
-
-TEST_F(MatrixConversionValidationTest, MatrixUtilsRequiresTranspositionMatchesAPI)
-{
-	EXPECT_FALSE(MatrixUtils::RequiresTransposition(GraphicsAPI::Vulkan));
-	EXPECT_TRUE(MatrixUtils::RequiresTransposition(GraphicsAPI::DirectX12));
-}
-
-TEST_F(MatrixConversionValidationTest, MatrixUtilsToShaderDelegatesToConvertMatrixForShader)
-{
-	Matrix4x4 vulkanViaUtils = MatrixUtils::ToShader(translationMatrix, GraphicsAPI::Vulkan);
-	Matrix4x4 directxViaUtils = MatrixUtils::ToShader(translationMatrix, GraphicsAPI::DirectX12);
-
-	Matrix4x4 vulkanExpected = ConvertMatrixForShader(translationMatrix, GraphicsAPI::Vulkan);
-	Matrix4x4 directxExpected = ConvertMatrixForShader(translationMatrix, GraphicsAPI::DirectX12);
-
-	EXPECT_TRUE(MatrixEquals(vulkanViaUtils, vulkanExpected, 1e-5f));
-	EXPECT_TRUE(MatrixEquals(directxViaUtils, directxExpected, 1e-5f));
+	for (const GraphicsAPI api : {GraphicsAPI::Vulkan, GraphicsAPI::Metal, GraphicsAPI::WebGPU})
+	{
+		EXPECT_FALSE(MatrixUtils::RequiresTransposition(api));
+		EXPECT_TRUE(MatrixEquals(ConvertMatrixForShader(translationMatrix, api), translationMatrix, 1e-5f));
+		EXPECT_TRUE(MatrixEquals(MatrixUtils::ToShader(translationMatrix, api), translationMatrix, 1e-5f));
+	}
 }
 
 TEST_F(MatrixConversionValidationTest, CullingRenderingConsistency)

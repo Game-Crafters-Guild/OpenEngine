@@ -80,7 +80,7 @@ TEST_F(LoggerOwnershipTestFixture, FormatterAndBorrowedDataAreConsumedBeforeRetu
     int formatted = 0;
     int line = 0;
     {
-        std::unique_lock sinkLock(Log::GetStateForSharing()->Mutex);
+        std::unique_lock sinkLock(Log::GetStateForSharing()->SinkWriteMutex);
         line = __LINE__ + 1;
         GE_LOG(CoreLog, Info, "value: {}", LoggerOwnershipTest::BorrowedValue{text, &formatted});
         EXPECT_EQ(formatted, 1);

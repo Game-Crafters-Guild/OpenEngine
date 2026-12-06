@@ -1,11 +1,18 @@
+/* Wraps its groups onto additional rows in a narrow Scene View so controls never overlap. */
 .sceneview-toolbar {
 	display: flex;
 	flex-direction: row;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: 6px;
+	align-content: center;
+	justify-content: flex-end;
+	flex-shrink: 0;
+	position: relative;
+	column-gap: 6px;
+	row-gap: 4px;
 
-	padding: 4px 6px;
-	height: 36px;
+	padding: 4px 6px 3px 6px;
+	height: auto;
 	min-height: 36px;
 
 	background-color: var(--ui_color_bg_toolbar);
@@ -16,8 +23,16 @@
 .sceneview-toolbar-buttons {
 	display: flex;
 	flex-direction: row;
+	flex-wrap: wrap;
 	align-items: center;
-	gap: 6px;
+	min-width: 0;
+	max-width: 100%;
+	column-gap: 6px;
+	row-gap: 4px;
+}
+
+.sceneview-toolbar-right {
+	justify-content: flex-end;
 }
 
 /* Match the authored 35% white icon weight with an opaque gray tint across the
@@ -175,11 +190,6 @@
 	background-size: contain;
 	background-position: center;
 	background-repeat: no-repeat;
-}
-
-/* Spacer to push items to the right */
-.toolbar-spacer {
-	flex: 1;
 }
 
 /* ─── Scene Tool Overlay (floating panel on top of the viewport) ─── */

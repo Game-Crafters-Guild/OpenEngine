@@ -44,6 +44,8 @@ struct SceneReflectionProbeEnvironmentDesc
     float MaxDistance = 0.0f;
     Rendering::RenderLayerMask CapturedLayers = Rendering::RenderLayerMask::All();
     uint64_t WorldId = 0;
+    // The probe's entity in the world that WorldId names.
+    ECS::EntityHandle ProbeEntity;
     uint64_t SourceKey = 0;
     float Intensity = 1.0f;
     float ExposureEV = 0.0f;
@@ -67,6 +69,10 @@ class SceneReflectionProbeEnvironmentSource final : public IEnvironmentSource
     ~SceneReflectionProbeEnvironmentSource() override;
 
     const char* Name() const override { return "SceneReflectionProbeEnvironmentSource"; }
+    EnvironmentSourceIdentity Identity() const override
+    {
+        return {EnvironmentSourceKind::ReflectionProbe, m_Desc.ProbeEntity, m_Desc.WorldId};
+    }
     uint64_t InputDigest() const override;
     bool HasActiveContent() const override { return m_Desc.SourceKey != 0; }
     float IblIntensity() const override { return m_Desc.Intensity; }

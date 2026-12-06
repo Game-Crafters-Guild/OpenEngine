@@ -28,6 +28,7 @@
 #include "../../Engine/Source/Scripting/ScriptsProjectFileInternal.h"
 #include "Logger/Logger.h"
 #include "Logger/CallbackSink.h"
+#include "TestTempDir.h"
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -141,23 +142,23 @@ class LogCapture
 
 TEST(ScriptsProjectGeneration, GeneratedProjectAnchorsPathsAndGuardsEngineBinDir)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojGen";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojGen"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ASSERT_TRUE(mgr.Initialize(MakeConfig(ws), pool));
+    ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRoot), pool));
 
     // At the project root, where an IDE opening it puts new files beside Assets/,
     // and the same path the build pipeline's no-session fallback resolves.
-    const std::filesystem::path projectPath = ws / "GameEngine.Scripts.csproj";
+    const std::filesystem::path projectPath = workspaceRoot / "GameEngine.Scripts.csproj";
     EXPECT_EQ(mgr.GeneratedProjectPath(), projectPath);
-    EXPECT_EQ(ScriptManager::GeneratedProjectPathFor(ws), projectPath);
+    EXPECT_EQ(ScriptManager::GeneratedProjectPathFor(workspaceRoot), projectPath);
     ASSERT_TRUE(std::filesystem::exists(projectPath));
-    EXPECT_FALSE(std::filesystem::exists(ws / "Assets" / "GameEngine.Scripts.csproj"));
-    const std::string content = EngineFilesText(ws);
+    EXPECT_FALSE(std::filesystem::exists(workspaceRoot / "Assets" / "GameEngine.Scripts.csproj"));
+    const std::string content = EngineFilesText(workspaceRoot);
 
     // EngineBinDir: Condition-guarded default holding the live engine location.
     EXPECT_NE(content.find("<EngineBinDir Condition=\"'$(EngineBinDir)' == ''\">" + LiveEngineBinDir() +
@@ -184,29 +185,28 @@ TEST(ScriptsProjectGeneration, GeneratedProjectAnchorsPathsAndGuardsEngineBinDir
     EXPECT_NE(content.find("<Nullable>enable</Nullable>"), std::string::npos) << content;
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 TEST(ScriptsProjectGeneration, SelfHealsStaleEngineBinDirWithLoudDiagnostic)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojSelfHeal";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojSelfHeal"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    const ScriptsConfig cfg = MakeConfig(ws);
+    const ScriptsConfig cfg = MakeConfig(workspaceRoot);
     ASSERT_TRUE(mgr.Initialize(cfg, pool));
 
-    const std::filesystem::path projectPath = ws / "GameEngine.Scripts.csproj";
+    const std::filesystem::path projectPath = workspaceRoot / "GameEngine.Scripts.csproj";
     ASSERT_TRUE(std::filesystem::exists(projectPath));
 
     // Simulate a relocated Editor: the engine props were written by an exe whose
     // directory no longer exists.
     const std::string deadBinDir = "C:/GE_DeadEditorBin_Issue333/bin/DebugFast/";
     ASSERT_FALSE(std::filesystem::exists(deadBinDir));
-    std::string content = ReadFileText(EnginePropsPath(ws));
+    std::string content = ReadFileText(EnginePropsPath(workspaceRoot));
     const std::string liveElement =
         "<EngineBinDir Condition=\"'$(EngineBinDir)' == ''\">" + LiveEngineBinDir() + "</EngineBinDir>";
     const std::string staleElement =
@@ -214,14 +214,14 @@ TEST(ScriptsProjectGeneration, SelfHealsStaleEngineBinDirWithLoudDiagnostic)
     const auto pos = content.find(liveElement);
     ASSERT_NE(pos, std::string::npos);
     content.replace(pos, liveElement.size(), staleElement);
-    WriteFileText(EnginePropsPath(ws), content);
+    WriteFileText(EnginePropsPath(workspaceRoot), content);
 
     LogCapture errors(Logger::LogLevel::Error);
 
     // Re-opening the project (rebind) must regenerate with the live location...
     ASSERT_TRUE(mgr.RebindProjectScripts(cfg));
 
-    const std::string healed = ReadFileText(EnginePropsPath(ws));
+    const std::string healed = ReadFileText(EnginePropsPath(workspaceRoot));
     EXPECT_NE(healed.find(LiveEngineBinDir()), std::string::npos) << healed;
     EXPECT_EQ(healed.find(deadBinDir), std::string::npos) << healed;
 
@@ -230,7 +230,6 @@ TEST(ScriptsProjectGeneration, SelfHealsStaleEngineBinDirWithLoudDiagnostic)
     EXPECT_TRUE(errors.AnyContains("EngineBinDir"));
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 TEST(ScriptsProjectGeneration, PackageReferencesBakedAndRemovedWithModuleSet)
@@ -240,14 +239,14 @@ TEST(ScriptsProjectGeneration, PackageReferencesBakedAndRemovedWithModuleSet)
     // runtime assemblies must appear as <Reference> items, Editor-kind ones
     // must not (GameEngine.Scripts.dll loads in the Player), and clearing the
     // package set must remove them again.
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojPkgRefs";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojPkgRefs"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ASSERT_TRUE(mgr.Initialize(MakeConfig(ws), pool));
+    ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRoot), pool));
 
     PackageCodeModule runtime;
     runtime.PackageName = "ocean-pack";
@@ -259,9 +258,9 @@ TEST(ScriptsProjectGeneration, PackageReferencesBakedAndRemovedWithModuleSet)
     editor.Kind = PackageModuleRecord::ModuleKind::Editor;
     mgr.SetPackageCodeModules({runtime, editor}, {"OCEAN_PACK"});
 
-    const std::filesystem::path projectPath = ws / "GameEngine.Scripts.csproj";
+    const std::filesystem::path projectPath = workspaceRoot / "GameEngine.Scripts.csproj";
     ASSERT_TRUE(std::filesystem::exists(projectPath));
-    std::string content = ReadFileText(EnginePropsPath(ws));
+    std::string content = ReadFileText(EnginePropsPath(workspaceRoot));
 
     // Packages dir anchored like OutputPath; reference presence-gated so IDE
     // loads before the first package compile stay clean.
@@ -279,12 +278,11 @@ TEST(ScriptsProjectGeneration, PackageReferencesBakedAndRemovedWithModuleSet)
 
     // Clearing the set (project close / unmount) removes the baked references.
     mgr.SetPackageCodeModules({}, {});
-    content = ReadFileText(EnginePropsPath(ws));
+    content = ReadFileText(EnginePropsPath(workspaceRoot));
     EXPECT_EQ(content.find("GamePackagesDir"), std::string::npos) << content;
     EXPECT_EQ(content.find("OceanPack"), std::string::npos) << content;
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 // A project last opened when the generated csproj lived inside Assets/: that
@@ -292,65 +290,60 @@ TEST(ScriptsProjectGeneration, PackageReferencesBakedAndRemovedWithModuleSet)
 // the project opens, at startup or by a project switch, and never rewritten.
 TEST(ScriptsProjectGeneration, StaleProjectInsideAssetsIsRemovedOnOpen)
 {
-    const std::filesystem::path wsA = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojStaleA";
-    const std::filesystem::path wsB = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojStaleB";
-    std::error_code ec;
-    std::filesystem::remove_all(wsA, ec);
-    std::filesystem::remove_all(wsB, ec);
-    for (const std::filesystem::path& ws : {wsA, wsB})
+    const TestUtils::ScopedTempDir workspaceA(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojStaleA"));
+    const std::filesystem::path& workspaceRootA = workspaceA.Path();
+    const TestUtils::ScopedTempDir workspaceB(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojStaleB"));
+    const std::filesystem::path& workspaceRootB = workspaceB.Path();
+    for (const std::filesystem::path& workspaceRoot : {workspaceRootA, workspaceRootB})
     {
-        WriteFileText(ws / "Assets" / "GameEngine.Scripts.csproj", kStaleGeneratedProject);
-        WriteFileText(ws / "Assets" / "GameEngine.Scripts.csproj.lscache", "cache");
+        WriteFileText(workspaceRoot / "Assets" / "GameEngine.Scripts.csproj", kStaleGeneratedProject);
+        WriteFileText(workspaceRoot / "Assets" / "GameEngine.Scripts.csproj.lscache", "cache");
     }
 
     LogCapture infos(Logger::LogLevel::Info);
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ASSERT_TRUE(mgr.Initialize(MakeConfig(wsA), pool));
+    ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRootA), pool));
 
-    EXPECT_FALSE(std::filesystem::exists(wsA / "Assets" / "GameEngine.Scripts.csproj"));
-    EXPECT_FALSE(std::filesystem::exists(wsA / "Assets" / "GameEngine.Scripts.csproj.lscache"));
-    EXPECT_TRUE(std::filesystem::exists(wsA / "GameEngine.Scripts.csproj"));
+    EXPECT_FALSE(std::filesystem::exists(workspaceRootA / "Assets" / "GameEngine.Scripts.csproj"));
+    EXPECT_FALSE(std::filesystem::exists(workspaceRootA / "Assets" / "GameEngine.Scripts.csproj.lscache"));
+    EXPECT_TRUE(std::filesystem::exists(workspaceRootA / "GameEngine.Scripts.csproj"));
     EXPECT_TRUE(infos.AnyContains("Removed stale auto-generated scripts project '" +
-                                  (wsA / "Assets" / "GameEngine.Scripts.csproj").string() + "'"));
+                                  (workspaceRootA / "Assets" / "GameEngine.Scripts.csproj").string() + "'"));
 
-    ASSERT_TRUE(mgr.RebindProjectScripts(MakeConfig(wsB)));
+    ASSERT_TRUE(mgr.RebindProjectScripts(MakeConfig(workspaceRootB)));
 
-    EXPECT_FALSE(std::filesystem::exists(wsB / "Assets" / "GameEngine.Scripts.csproj"));
-    EXPECT_FALSE(std::filesystem::exists(wsB / "Assets" / "GameEngine.Scripts.csproj.lscache"));
-    EXPECT_TRUE(std::filesystem::exists(wsB / "GameEngine.Scripts.csproj"));
+    EXPECT_FALSE(std::filesystem::exists(workspaceRootB / "Assets" / "GameEngine.Scripts.csproj"));
+    EXPECT_FALSE(std::filesystem::exists(workspaceRootB / "Assets" / "GameEngine.Scripts.csproj.lscache"));
+    EXPECT_TRUE(std::filesystem::exists(workspaceRootB / "GameEngine.Scripts.csproj"));
     EXPECT_TRUE(infos.AnyContains("Removed stale auto-generated scripts project '" +
-                                  (wsB / "Assets" / "GameEngine.Scripts.csproj").string() + "'"));
+                                  (workspaceRootB / "Assets" / "GameEngine.Scripts.csproj").string() + "'"));
 
     mgr.Shutdown();
-    std::filesystem::remove_all(wsA, ec);
-    std::filesystem::remove_all(wsB, ec);
 }
 
 // A hand-written project at the same path is the user's own: it stays,
 // unchanged, and nothing claims it was removed.
 TEST(ScriptsProjectGeneration, HandWrittenProjectInsideAssetsSurvivesOpen)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojHandWritten";
-    std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojHandWritten"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     const std::string handWritten =
         "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework>"
         "</PropertyGroup></Project>";
-    const std::filesystem::path userProject = ws / "Assets" / "GameEngine.Scripts.csproj";
+    const std::filesystem::path userProject = workspaceRoot / "Assets" / "GameEngine.Scripts.csproj";
     WriteFileText(userProject, handWritten);
 
     LogCapture infos(Logger::LogLevel::Info);
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ASSERT_TRUE(mgr.Initialize(MakeConfig(ws), pool));
+    ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRoot), pool));
 
     ASSERT_TRUE(std::filesystem::exists(userProject));
     EXPECT_EQ(ReadFileText(userProject), handWritten);
     EXPECT_FALSE(infos.AnyContains("Removed stale auto-generated scripts project"));
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 // A stale generated project another program holds open (an IDE) cannot be
@@ -359,11 +352,11 @@ TEST(ScriptsProjectGeneration, HandWrittenProjectInsideAssetsSurvivesOpen)
 TEST(ScriptsProjectGeneration, StaleProjectThatCannotBeRemovedIsReportedNotClaimed)
 {
 #ifdef _WIN32
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojStaleHeld";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojStaleHeld"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
-    const std::filesystem::path staleProject = ws / "Assets" / "GameEngine.Scripts.csproj";
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
+    const std::filesystem::path staleProject = workspaceRoot / "Assets" / "GameEngine.Scripts.csproj";
 
     LogCapture infos(Logger::LogLevel::Info);
     LogCapture warnings(Logger::LogLevel::Warning);
@@ -376,7 +369,7 @@ TEST(ScriptsProjectGeneration, StaleProjectThatCannotBeRemovedIsReportedNotClaim
 
         JobSystem::WorkStealingThreadPool pool(2);
         ScriptManager mgr;
-        ASSERT_TRUE(mgr.Initialize(MakeConfig(ws), pool));
+        ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRoot), pool));
 
         EXPECT_TRUE(std::filesystem::exists(staleProject));
         EXPECT_FALSE(infos.AnyContains("Removed stale auto-generated scripts project"));
@@ -385,7 +378,6 @@ TEST(ScriptsProjectGeneration, StaleProjectThatCannotBeRemovedIsReportedNotClaim
         EXPECT_TRUE(warnings.AnyContains("then delete it"));
         mgr.Shutdown();
     }
-    std::filesystem::remove_all(ws, ec);
 #else
     GTEST_SKIP() << "Holding a file open blocks its deletion only on Windows";
 #endif
@@ -397,26 +389,25 @@ TEST(ScriptsProjectGeneration, CrossRootLayoutFallsBackToAbsoluteSourcePath)
     // sharing the workspace produced a "..\..\..\..\.." Compile Include that
     // re-anchored to the repo root. Such layouts must bake the absolute scripts
     // root instead of a relative climb.
-    const std::filesystem::path wsA = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojCrossRootA";
-    const std::filesystem::path wsB = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojCrossRootB";
+    const TestUtils::ScopedTempDir workspaceA(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojCrossRootA"));
+    const std::filesystem::path& workspaceRootA = workspaceA.Path();
+    const TestUtils::ScopedTempDir workspaceB(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojCrossRootB"));
+    const std::filesystem::path& workspaceRootB = workspaceB.Path();
     std::error_code ec;
-    std::filesystem::remove_all(wsA, ec);
-    std::filesystem::remove_all(wsB, ec);
-    std::filesystem::create_directories(wsA / "Assets", ec);
-    std::filesystem::create_directories(wsB, ec);
+    std::filesystem::create_directories(workspaceRootA / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ScriptsConfig cfg = MakeConfig(wsA);
-    cfg.generatedProjectRoot = wsB; // outside the workspace
+    ScriptsConfig cfg = MakeConfig(workspaceRootA);
+    cfg.generatedProjectRoot = workspaceRootB; // outside the workspace
     ASSERT_TRUE(mgr.Initialize(cfg, pool));
 
-    const std::filesystem::path projectPath = wsB / "GameEngine.Scripts.csproj";
+    const std::filesystem::path projectPath = workspaceRootB / "GameEngine.Scripts.csproj";
     ASSERT_TRUE(std::filesystem::exists(projectPath));
-    const std::string content = ReadFileText(EnginePropsPath(wsB));
+    const std::string content = ReadFileText(EnginePropsPath(workspaceRootB));
 
     // Absolute scripts root, no relative climb out of the project directory.
-    std::string scriptsRootWin = (wsA / "Assets").generic_string() + "/";
+    std::string scriptsRootWin = (workspaceRootA / "Assets").generic_string() + "/";
     for (auto& ch : scriptsRootWin)
     {
         if (ch == '/')
@@ -429,8 +420,6 @@ TEST(ScriptsProjectGeneration, CrossRootLayoutFallsBackToAbsoluteSourcePath)
     EXPECT_EQ(content.find("<Compile Include=\"..\\"), std::string::npos) << content;
 
     mgr.Shutdown();
-    std::filesystem::remove_all(wsA, ec);
-    std::filesystem::remove_all(wsB, ec);
 }
 
 // P4b FINDING B(1): a compiled package assembly left in ScriptAssemblies/Packages
@@ -441,16 +430,16 @@ TEST(ScriptsProjectGeneration, CrossRootLayoutFallsBackToAbsoluteSourcePath)
 // dll/pdb files no resolved module produces, and keep the resolved ones.
 TEST(ScriptsProjectGeneration, StalePackageAssembliesArePrunedOnPackageSetRebind)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsPkgPrune";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsPkgPrune"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ASSERT_TRUE(mgr.Initialize(MakeConfig(ws), pool));
+    ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRoot), pool));
 
-    const std::filesystem::path pkgDir = ws / "ScriptAssemblies" / "Packages";
+    const std::filesystem::path pkgDir = workspaceRoot / "ScriptAssemblies" / "Packages";
     const std::filesystem::path editorDir = pkgDir / "Editor";
     std::filesystem::create_directories(editorDir, ec);
     WriteFileText(pkgDir / "LivePack.dll", "live");
@@ -476,7 +465,6 @@ TEST(ScriptsProjectGeneration, StalePackageAssembliesArePrunedOnPackageSetRebind
     EXPECT_FALSE(std::filesystem::exists(pkgDir / "LivePack.dll"));
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 // Transition-session ordering: the managed domain's initial load (during
@@ -487,28 +475,28 @@ TEST(ScriptsProjectGeneration, StalePackageAssembliesArePrunedOnPackageSetRebind
 // fresh resolution of the workspace manifest before any initial load.
 TEST(ScriptsProjectGeneration, InitializePrunesStalePackageAssembliesFromFreshResolution)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsPkgPruneInit";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsPkgPruneInit"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     // A package that still resolves, with Runtime + Editor CSharp modules
     // ("sample-pack" -> assemblies "SamplePack" / "SamplePack.Editor").
     // Both are discovered from the sources: the C# extension gives the
     // language, the Editor folder the kind. The manifest declares no modules.
-    const std::filesystem::path pkgSrcDir = ws / "Packages" / "sample-pack";
+    const std::filesystem::path pkgSrcDir = workspaceRoot / "Packages" / "sample-pack";
     WriteFileText(pkgSrcDir / "Scripts" / "Sample.cs", "// package module fixture");
     WriteFileText(pkgSrcDir / "Editor" / "SampleTool.cs", "// package module fixture");
     WriteFileText(pkgSrcDir / "package.json", R"({
         "name": "sample-pack",
         "version": "1.0.0"
     })");
-    WriteFileText(ws / "Packages" / "manifest.json", R"({
+    WriteFileText(workspaceRoot / "Packages" / "manifest.json", R"({
         "dependencies": { "sample-pack": "embedded" }
     })");
 
     // Its compiled outputs, plus outputs of a package that no longer resolves.
-    const std::filesystem::path pkgOutDir = ws / "ScriptAssemblies" / "Packages";
+    const std::filesystem::path pkgOutDir = workspaceRoot / "ScriptAssemblies" / "Packages";
     const std::filesystem::path editorOutDir = pkgOutDir / "Editor";
     std::filesystem::create_directories(editorOutDir, ec);
     WriteFileText(pkgOutDir / "SamplePack.dll", "live");
@@ -519,7 +507,7 @@ TEST(ScriptsProjectGeneration, InitializePrunesStalePackageAssembliesFromFreshRe
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ASSERT_TRUE(mgr.Initialize(MakeConfig(ws), pool));
+    ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRoot), pool));
 
     // No SetPackageCodeModules call yet: Initialize itself must have pruned,
     // keeping everything the resolution accounts for (including Editor-kind).
@@ -530,24 +518,23 @@ TEST(ScriptsProjectGeneration, InitializePrunesStalePackageAssembliesFromFreshRe
     EXPECT_FALSE(std::filesystem::exists(editorOutDir / "GhostTool.Editor.dll"));
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 // The csproj belongs to the user: a package added to it survives every regeneration of the
 // engine files, byte for byte.
 TEST(ScriptsProjectGeneration, UserPackageReferenceSurvivesRegeneration)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojUserPackage";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojUserPackage"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    const ScriptsConfig cfg = MakeConfig(ws);
+    const ScriptsConfig cfg = MakeConfig(workspaceRoot);
     ASSERT_TRUE(mgr.Initialize(cfg, pool));
 
-    const std::filesystem::path projectPath = ws / "GameEngine.Scripts.csproj";
+    const std::filesystem::path projectPath = workspaceRoot / "GameEngine.Scripts.csproj";
     std::string project = ReadFileText(projectPath);
     const std::size_t closing = project.rfind("  <Import Project=\"GameEngine.Scripts.Engine.targets\" />");
     ASSERT_NE(closing, std::string::npos) << project;
@@ -564,81 +551,78 @@ TEST(ScriptsProjectGeneration, UserPackageReferenceSurvivesRegeneration)
     mgr.SetPackageCodeModules({runtime}, {});
 
     EXPECT_EQ(ReadFileText(projectPath), project);
-    EXPECT_NE(ReadFileText(EnginePropsPath(ws)).find("OceanPack"), std::string::npos);
+    EXPECT_NE(ReadFileText(EnginePropsPath(workspaceRoot)).find("OceanPack"), std::string::npos);
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 // Scripts come in through the glob in the engine props: a new script changes neither file.
 TEST(ScriptsProjectGeneration, NewScriptChangesNoProjectFile)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojNewScript";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojNewScript"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    const ScriptsConfig cfg = MakeConfig(ws);
+    const ScriptsConfig cfg = MakeConfig(workspaceRoot);
     ASSERT_TRUE(mgr.Initialize(cfg, pool));
-    const std::filesystem::path projectPath = ws / "GameEngine.Scripts.csproj";
+    const std::filesystem::path projectPath = workspaceRoot / "GameEngine.Scripts.csproj";
     const std::string project = ReadFileText(projectPath);
-    const std::string props = ReadFileText(EnginePropsPath(ws));
+    const std::string props = ReadFileText(EnginePropsPath(workspaceRoot));
     EXPECT_NE(props.find("<Compile Include=\"Assets\\**\\*.cs\""), std::string::npos) << props;
 
-    WriteFileText(ws / "Assets" / "Gameplay" / "NewScript.cs", "public static class NewScript {}\n");
+    WriteFileText(workspaceRoot / "Assets" / "Gameplay" / "NewScript.cs", "public static class NewScript {}\n");
     ASSERT_TRUE(mgr.RebindProjectScripts(cfg));
 
     EXPECT_EQ(ReadFileText(projectPath), project);
-    EXPECT_EQ(ReadFileText(EnginePropsPath(ws)), props);
+    EXPECT_EQ(ReadFileText(EnginePropsPath(workspaceRoot)), props);
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 // A removed engine import is put back with a warning; nothing else in the file changes.
 TEST(ScriptsProjectGeneration, MissingEngineImportIsPutBack)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojMissingImport";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojMissingImport"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
     const std::string userProject = "<Project Sdk=\"Microsoft.NET.Sdk\">\n"
                                     "  <Import Project=\"GameEngine.Scripts.Engine.props\" />\n"
                                     "  <ItemGroup>\n"
                                     "    <PackageReference Include=\"Humanizer.Core\" Version=\"2.14.1\" />\n"
                                     "  </ItemGroup>\n"
                                     "</Project>\n";
-    WriteFileText(ws / "GameEngine.Scripts.csproj", userProject);
+    WriteFileText(workspaceRoot / "GameEngine.Scripts.csproj", userProject);
 
     LogCapture warnings(Logger::LogLevel::Warning);
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    ASSERT_TRUE(mgr.Initialize(MakeConfig(ws), pool));
+    ASSERT_TRUE(mgr.Initialize(MakeConfig(workspaceRoot), pool));
 
     std::string expected = userProject;
     expected.insert(expected.rfind("</Project>"), "  <Import Project=\"GameEngine.Scripts.Engine.targets\" />\n");
-    EXPECT_EQ(ReadFileText(ws / "GameEngine.Scripts.csproj"), expected);
+    EXPECT_EQ(ReadFileText(workspaceRoot / "GameEngine.Scripts.csproj"), expected);
     EXPECT_TRUE(warnings.AnyContains("Put back the import of GameEngine.Scripts.Engine.targets"));
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }
 
 // A deleted csproj comes back from the template, and the notice says its packages are gone.
 TEST(ScriptsProjectGeneration, DeletedProjectIsCreatedAgainWithNotice)
 {
-    const std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_ScriptsCsprojDeleted";
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojDeleted"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
     std::error_code ec;
-    std::filesystem::remove_all(ws, ec);
-    std::filesystem::create_directories(ws / "Assets", ec);
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
 
     JobSystem::WorkStealingThreadPool pool(2);
     ScriptManager mgr;
-    const ScriptsConfig cfg = MakeConfig(ws);
+    const ScriptsConfig cfg = MakeConfig(workspaceRoot);
     ASSERT_TRUE(mgr.Initialize(cfg, pool));
-    const std::filesystem::path projectPath = ws / "GameEngine.Scripts.csproj";
+    const std::filesystem::path projectPath = workspaceRoot / "GameEngine.Scripts.csproj";
     ASSERT_TRUE(std::filesystem::remove(projectPath, ec));
 
     LogCapture warnings(Logger::LogLevel::Warning);
@@ -648,5 +632,4 @@ TEST(ScriptsProjectGeneration, DeletedProjectIsCreatedAgainWithNotice)
     EXPECT_TRUE(warnings.AnyContains("was missing and is created again"));
 
     mgr.Shutdown();
-    std::filesystem::remove_all(ws, ec);
 }

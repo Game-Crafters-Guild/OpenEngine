@@ -18,6 +18,7 @@ namespace GameEngine::TerrainECS
 class TerrainService;
 struct PlanetPageFill;
 struct PlanetColliderScratch;
+struct PageColliderScratch;
 
 // A planar terrain's collider describes it when it reads the terrain's current
 // data handle and was sized from the terrain's current extent and height scale.
@@ -44,8 +45,9 @@ private:
     void UpdatePlanetColliders(ECS::World& world, TerrainService& service);
 
     // Provisions a tiled terrain's colliders: one per finest page in its CPU windows (the cameras' and
-    // the dynamic bodies', independent of the view), torn down when the page leaves every window. A
-    // terrain whose pages have no source yet (its height store still cooking) gets none.
+    // the ground points', independent of the view), torn down when the page leaves every window. After a
+    // restart of the terrain's page stream, a built collider of the old stream stays until the new
+    // colliders under it are built. A terrain whose pages have no source yet (its height store still cooking) gets none.
     void UpdatePageColliders(ECS::World& world, TerrainService& service);
 
     // Removes the collider of a terrain that lost its planar data with no
@@ -70,6 +72,8 @@ private:
     std::vector<std::shared_ptr<PlanetPageFill>> m_PlanetFills;
     // The planet pass's per-frame containers.
     std::unique_ptr<PlanetColliderScratch> m_PlanetScratch;
+    // The tiled terrain pass's per-update containers.
+    std::unique_ptr<PageColliderScratch> m_PageScratch;
 };
 
 } // namespace GameEngine::TerrainECS

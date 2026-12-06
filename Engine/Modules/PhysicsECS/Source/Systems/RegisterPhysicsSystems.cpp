@@ -27,9 +27,9 @@ void AddPhysicsSystemsToSchedule(ECS::SystemScheduleBuilder& schedule)
     constexpr const char* kCharacterWriteback = "CharacterControllerWriteback";
     constexpr const char* kPhysicsWriteback = "PhysicsWriteback";
 
-    // RenderExtraction declares optional edges on the two writebacks below;
-    // that edge is what orders extraction after them. The wave solver orders
-    // by declared edges only; phase and order sort within a wave.
+    // TransformHierarchyLate declares optional edges on the two writebacks
+    // below, and extraction follows it: those edges order extraction after them.
+    // The wave solver orders by declared edges only; phase and order sort within a wave.
     schedule.Add<PhysicsWorldBootstrapSystem>(kPhysicsBootstrap, SystemPhase::Extraction, 1, {});
     schedule.Add<PhysicsEventsSystem>(kPhysicsEvents, SystemPhase::Extraction, 2, {kPhysicsBootstrap});
     // PhysicsInit runs after TerrainPhysics so HeightFieldColliderShape
@@ -40,8 +40,12 @@ void AddPhysicsSystemsToSchedule(ECS::SystemScheduleBuilder& schedule)
                              {kHierarchy, kPhysicsBootstrap, ECS::OptionalDependency("TerrainPhysics")});
     schedule.Add<CharacterControllerSystem>(kCharacterController, SystemPhase::Extraction, 4,
                                      {kHierarchy, kPhysicsInit, kPhysicsBootstrap});
+    // A system that adds forces for a step runs before it, in the same block of
+    // simulation systems: the backend clears the forces after each step. Ocean is
+    // an optional module, so the edge is optional, as the TerrainPhysics one is.
     schedule.Add<PhysicsStepSystem>(kPhysicsStep, SystemPhase::Extraction, 5,
-                             {kHierarchy, kPhysicsInit, kPhysicsEvents, kCharacterController});
+                             {kHierarchy, kPhysicsInit, kPhysicsEvents, kCharacterController,
+                              ECS::OptionalDependency("OceanBuoyancy")});
     schedule.Add<CharacterControllerWritebackSystem>(kCharacterWriteback, SystemPhase::Extraction, 6, {kPhysicsStep});
     schedule.Add<PhysicsWritebackSystem>(kPhysicsWriteback, SystemPhase::Extraction, 7, {kPhysicsStep});
 }

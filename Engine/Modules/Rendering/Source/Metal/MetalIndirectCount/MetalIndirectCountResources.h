@@ -2,6 +2,7 @@
 
 #include <Metal/Metal.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -88,9 +89,20 @@ class MetalIndirectCountResources
     // completion handler). Thread-safe.
     void ReleaseArena(MetalIndirectCommandArena* arena);
 
-    // Resident allocations for arenas; owned (+1) by the caller.
+    // Resident allocations for arenas; owned (+1) by the caller. nullptr when
+    // the memory is refused.
     MTL::IndirectCommandBuffer* CreateCommandPage(uint32_t commandCapacity);
     MTL::Buffer* CreateUploadPage(size_t bytes);
+
+    // Test hook: once this many pages of a kind exist, a new page of that
+    // kind is refused as Metal refuses memory. Pages live until shutdown, so
+    // the count of pages made is the count of pages alive.
+    struct PageLimits
+    {
+        uint32_t CommandPages = UINT32_MAX;
+        uint32_t UploadPages = UINT32_MAX;
+    };
+    void SetPageLimitsForTests(const PageLimits& limits);
 
   private:
     void MakeResident(const MTL::Allocation* allocation);
@@ -104,6 +116,13 @@ class MetalIndirectCountResources
     std::mutex m_Mutex;
     std::vector<std::unique_ptr<MetalIndirectCommandArena>> m_Arenas;
     std::vector<MetalIndirectCommandArena*> m_FreeArenas;
+
+    // Pages made and the test hook's limits; arenas of several command lists
+    // make pages at once.
+    std::atomic<uint32_t> m_CommandPagesMade{0};
+    std::atomic<uint32_t> m_UploadPagesMade{0};
+    std::atomic<uint32_t> m_CommandPageLimit{UINT32_MAX};
+    std::atomic<uint32_t> m_UploadPageLimit{UINT32_MAX};
 };
 
 } // namespace Rendering

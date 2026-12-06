@@ -49,6 +49,7 @@ kPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "encode_srgb": {"vs": "fullscreen_noinput.vert", "fs": "encode_srgb.frag"},
     "tonemap": {"vs": "fullscreen_noinput.vert", "fs": "tonemap.frag"},
     "copy": {"vs": "fullscreen_noinput.vert", "fs": "copy.frag"},
+    "scene_grab_resolve": {"vs": "fullscreen_noinput.vert", "fs": "scene_grab_resolve.frag"},
     "msaa_color_resolve": {"vs": "fullscreen_noinput.vert", "fs": "msaa_color_resolve.frag"},
     "msaa_color_resolve_bloom_delta": {"vs": "fullscreen_noinput.vert", "fs": "msaa_color_resolve_bloom_delta.frag"},
     "clear_color_backdrop": {"vs": "fullscreen_noinput.vert", "fs": "clear_color_backdrop.frag"},
@@ -64,6 +65,9 @@ kPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "sky_transmittance_lut": {"cs": "sky_transmittance_lut.comp"},
     "sky_multiscatter_lut": {"cs": "sky_multiscatter_lut.comp"},
     "sky_view_lut": {"cs": "sky_view_lut.comp"},
+    "sky_horizon_mean": {"cs": "sky_horizon_mean.comp"},
+    # SkyRenderer::CreatePipelines refuses the whole sky when this package does not load.
+    "sky_irradiance_table": {"cs": "sky_irradiance_table.comp"},
     "depth_resolve": {"cs": "depth_resolve.comp"},
     "depth_copy": {"cs": "depth_copy.comp"},
     # The late transparents' single-sample depth under MSAA (WebGPU runs 4x): sample 0 of the view depth.
@@ -72,10 +76,10 @@ kPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "taau_depth_upsample": {"vs": "fullscreen_noinput.vert", "fs": "taau_depth_upsample.frag"},
     "depth_reduce": {"cs": "depth_reduce.comp"},
     "depth_reduce_ms": {"cs": "depth_reduce_ms.comp"},
-    # Web.rendergraph's SSSR path (HZBBuild + ScreenSpaceReflections). These
-    # used to live only in the Editor cook set, so a player dist that ran that
-    # graph loaded no packages, left HDRSSSR unwritten, and tonemapped black.
+    # ScreenSpaceReflectionsNode builds its nearest-depth trace pyramid with HZBBuildNode
+    # (hzb_build, mip 0 from hzb_build_from_depth), so Web.rendergraph's SSSR path needs all nine packages.
     "hzb_build": {"cs": "hzb_build.comp"},
+    "hzb_build_from_depth": {"cs": ("hzb_build.comp", ["HZB_BUILD_FROM_DEPTH"])},
     "sssr_classify": {"cs": "ScreenSpaceReflections/sssr_classify.comp"},
     "sssr_composite": {"cs": "ScreenSpaceReflections/sssr_composite.comp"},
     "sssr_intersect": {"cs": "ScreenSpaceReflections/sssr_intersect.comp"},
@@ -135,7 +139,7 @@ kPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
 # Built-in packages only the Editor's own render path binds, on top of
 # kPackages. Determined from what the wasm Editor asks for at runtime (the
 # "failed to load shaderpkg" lines in its first frame), not from filenames.
-kEditorPackages: dict[str, dict[str, str]] = {
+kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     # The frustum-culling half of the GPU-culling set. hzb_culling and
     # runtime_visibility_aggregate are NOT here: tint rejects them (the
     # GPU-driven path's constructs), and the compat profile never dispatches
@@ -173,18 +177,10 @@ kEditorPackages: dict[str, dict[str, str]] = {
     "gtao_blur": {"cs": "AmbientOcclusion/gtao_blur.comp"},
     "gtao_upsample": {"cs": "AmbientOcclusion/gtao_upsample.comp"},
     "gtao_temporal": {"cs": "AmbientOcclusion/gtao_temporal.comp"},
-    "hzb_build": {"cs": "hzb_build.comp"},
     "lens_flare": {"vs": "lens_flare.vert", "fs": "lens_flare.frag"},
     "sun_glare": {"vs": "sun_glare.vert", "fs": "sun_glare.frag"},
     "sun_glare_ms": {"vs": "sun_glare_ms.vert", "fs": "sun_glare.frag"},
     "sun_glare_casters": {"cs": "sun_glare_casters.comp"},
-    "sssr_classify": {"cs": "ScreenSpaceReflections/sssr_classify.comp"},
-    "sssr_composite": {"cs": "ScreenSpaceReflections/sssr_composite.comp"},
-    "sssr_intersect": {"cs": "ScreenSpaceReflections/sssr_intersect.comp"},
-    "sssr_prefilter": {"cs": "ScreenSpaceReflections/sssr_prefilter.comp"},
-    "sssr_prepare_args": {"cs": "ScreenSpaceReflections/sssr_prepare_args.comp"},
-    "sssr_reproject": {"cs": "ScreenSpaceReflections/sssr_reproject.comp"},
-    "sssr_temporal": {"cs": "ScreenSpaceReflections/sssr_temporal.comp"},
     # Volumetric fog: five compute stages + the fullscreen composite. Sources
     # live in Engine/Modules/VolumetricFog/Shaders (an extra-root glob).
     "volumetric_fog_media": {"cs": "volumetric_fog_media.comp"},
@@ -226,11 +222,12 @@ kEditorPackages: dict[str, dict[str, str]] = {
     "ocean_underwater": {"vs": "ocean_fullscreen.vert", "fs": "ocean_underwater.frag"},
     "ocean_underwater_shadowed": {"vs": "ocean_fullscreen.vert", "fs": "ocean_underwater.frag"},
     "ocean_underwater_resolve": {"vs": "ocean_fullscreen.vert", "fs": "ocean_resolve.frag"},
-    "ocean_scenegrab_resolve": {"vs": "ocean_fullscreen.vert", "fs": "ocean_scene_resolve.frag"},
     "ocean_reflected_caustics": {"vs": "ocean_fullscreen.vert", "fs": "ocean_lightshafts.frag"},
     "ocean_reflected_caustics_resolve": {"vs": "ocean_fullscreen.vert", "fs": "ocean_resolve.frag"},
     "taa_motion_vectors": {"vs": "taa_motion_vectors.vert", "fs": "taa_motion_vectors.frag"},
     "taa_motion_vectors_skinned": {"vs": "taa_motion_vectors_skinned.vert", "fs": "taa_motion_vectors.frag"},
+    "taa_motion_vectors_skinned8": {"vs": ("taa_motion_vectors_skinned.vert", ["SKINNED_8"]),
+                                    "fs": "taa_motion_vectors.frag"},
     "taa_resolve": {"cs": "taa_resolve.comp"},
     # Render scale != 1.0 resolves through the upscale variant; without it web
     # degrades to the warned bilinear passthrough.
@@ -281,13 +278,14 @@ kEditorPackages: dict[str, dict[str, str]] = {
 # the DDGI software lane with its screen-space resolve, which the graph's DDGIGen pass and
 # the compat forward pass (GE_DDGI_RESOLVE_ONLY, Includes/ibl.glsl) run once a page adds a
 # DDGIVolume: without them the volume lights nothing.
-kLibraryPackages: dict[str, dict[str, str]] = {
+kLibraryPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     name: kEditorPackages[name] for name in (
         "auto_exposure_histogram", "auto_exposure_resolve", "pre_exposure_snapshot", "sun_glare",
         "sun_glare_ms", "sun_glare_casters",
         "bloom_threshold", "bloom_downsample", "bloom_octave_gather", "bloom_lens_dirt_gather",
         "bloom_combine", "bloom_lens_dirt",
-        "taa_motion_vectors", "taa_motion_vectors_skinned", "taa_resolve", "taa_resolve_upscale",
+        "taa_motion_vectors", "taa_motion_vectors_skinned", "taa_motion_vectors_skinned8",
+        "taa_resolve", "taa_resolve_upscale",
         *(name for name in kEditorPackages if name.startswith("ddgi_")))
 }
 # The render-scale crossing without TAA (RenderScaleUpscaleNode): the graph's RenderScaleUpscale pass
@@ -332,14 +330,13 @@ kEditorStageShaders: dict[str, tuple[str, list[str]]] = {
     "selection_mask_alpha.vert": ("selection_mask_alpha.vert", []),
     "selection_mask_alpha.frag": ("selection_mask_alpha.frag", []),
     "selection_outline.frag": ("selection_outline.frag", []),
-    # Grass plan + placement. The desktop build compiles these at runtime through
-    # ShaderCompileService; a browser ships no compiler, so they have to be cooked here and
-    # loaded by name (EnsureComputePipeline dispatches both stages on web). The placement's
-    # terrain/atlas taps resolve against named set-0 maps (see grassMapTap) rather than the
-    # bindless array WebGPU does not expose; the plan samples no texture at all.
+    # The grass compute programs (kGrassComputePrograms): a browser ships no compiler, so they are cooked
+    # here and loaded by name. WebGPU has no bindless array: the placement reads named set-0 maps (see
+    # grassMapTap), and the wind keeps the placed root height.
     "TerrainGrass/terrain_grass_classify.comp": ("TerrainGrass/terrain_grass_classify.comp", []),
     "TerrainGrass/terrain_grass_plan.comp": ("TerrainGrass/terrain_grass_plan.comp", []),
     "TerrainGrass/terrain_grass_place.comp": ("TerrainGrass/terrain_grass_place.comp", []),
+    "TerrainGrass/terrain_grass_wind.comp": ("TerrainGrass/terrain_grass_wind.comp", []),
 }
 
 # CBT terrain's compute kernels. Two things make these unlike every other entry above.

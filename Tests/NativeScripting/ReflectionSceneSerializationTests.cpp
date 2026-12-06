@@ -598,7 +598,7 @@ TEST_F(ReflectionSceneSerializationTests, EntityHandleRoundTripsViaReflection)
         ASSERT_TRUE(target.IsValid());
         const auto* h = world.GetComponent<GeReflectTest::RefHolder>(holder);
         ASSERT_NE(h, nullptr);
-        EXPECT_EQ(h->Target.id, target.id) << "entity ref must resolve to the reloaded target handle";
+        EXPECT_EQ(h->Target, target) << "entity ref must resolve to the reloaded target handle";
         EXPECT_EQ(h->Tag, 5);
 
         const auto emptyHandle = FindByName(world, "EmptyRef");

@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "InspectorRegistry.h"
+#include "UndoRedo/UndoRedoService.h"
 
 #include "UI/UIElement.h"
 #include "UI/Controls/FloatField.h"
@@ -13,16 +14,14 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Toggle.h"
 
-namespace GameEngine::Editor
-{
-class UndoRedoService;
-class EditorChangeNotifications;
-} // namespace GameEngine::Editor
-
 namespace GameEngine
 {
 namespace InspectorPhysicsUI
 {
+// The play-mode refresh sets a float field only when the live value and the shown value differ by more than this,
+// in the field's own unit.
+inline constexpr float kFloatRefreshTolerance = 1.0e-4f;
+
 inline UIElement* AddRow(UIElement* parent)
 {
     if (!parent)
@@ -87,6 +86,20 @@ inline Toggle* AddToggle(UIElement* parent, bool v)
     raw->SetValue(v);
     parent->AddChild(std::move(t));
     return raw;
+}
+
+// Escape after typing in `field` cancels `edit`: each selected entity gets back its value from before the first
+// preview, and the history records no step. Without an undo service the field announces its start value.
+template <typename NumberField>
+inline void CancelEditOnEscape(NumberField& field, const Editor::UndoRedoService* undo,
+                               Editor::UndoRedoService::InteractiveEdit& edit)
+{
+    if (undo)
+        field.SetOnCancel([&edit]() {
+            // Cancel notifies, which can rebuild the inspector: cancel a local, not the section's member.
+            auto open = std::move(edit);
+            open.Cancel();
+        });
 }
 
 template <typename T>

@@ -2,7 +2,9 @@
 
 #include "Logger/Logger.h"
 #include "Scripting/ManagedTypeOwners.h"
+#include "Types/Fnv1a.h"
 #include "Types/StringUtils.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "UI/Registration/ElementRegistration.h"
 
 #include <algorithm>
@@ -23,7 +25,7 @@ namespace
 // (tagId, state) folded into one key for the dedup set.
 std::uint64_t LogKey(StringId tagId, ManagedTypeState state)
 {
-    return tagId ^ (static_cast<std::uint64_t>(state) + 0x9E3779B97F4A7C15ull);
+    return tagId ^ (static_cast<std::uint64_t>(state) + Hashing::kGoldenRatio64);
 }
 
 // (tagId, holder) folded into one key for the refusal dedup set. Its own function rather than a
@@ -31,7 +33,7 @@ std::uint64_t LogKey(StringId tagId, ManagedTypeState state)
 // 3-value enum is folded would be a different mixing question.
 std::uint64_t RefusalKey(StringId tagId, std::uint64_t holder)
 {
-    return tagId ^ (holder * 0x9E3779B97F4A7C15ull);
+    return tagId ^ (holder * Hashing::kGoldenRatio64);
 }
 } // namespace
 
@@ -48,8 +50,8 @@ ManagedElementProxy::ManagedElementProxy(StringId tagId, std::string_view displa
     // RTTI reverse map, which holds one entry for the whole shared proxy class, and a
     // document of managed elements reads as the same tag repeated in the inspector and in
     // XML export.
-    m_TagId = tagId;
-    m_TagName = std::string(displayTag);
+    UIAttributeAccess::SetCreatedTagId(*this, tagId);
+    UIAttributeAccess::SetCreatedTagName(*this, displayTag);
     ManagedElementTypes::Instance().NoteProxy(this);
 }
 
@@ -97,7 +99,7 @@ void ManagedElementProxy::ApplyAttributeToInstance(const std::string& name,
 
 void ManagedElementProxy::ApplyAuthoredAttributesToInstance() const
 {
-    for (const auto& kv : m_Attributes)
+    for (const auto& kv : UIAttributeAccess::GetAuthoredAttributes(*this))
         ApplyAttributeToInstance(kv.first, kv.second);
 }
 
@@ -566,7 +568,7 @@ void ManagedElementTypes::Reconcile(std::uint64_t owner)
         if (proxy->m_State == ManagedTypeState::Live)
             continue;
 
-        const auto tagOwner = m_OwnerByTagId.find(proxy->m_TagId);
+        const auto tagOwner = m_OwnerByTagId.find(proxy->GetTagId());
         if (tagOwner != m_OwnerByTagId.end())
         {
             // The type is available again, so the element comes back whatever left it inert —
@@ -597,13 +599,13 @@ void ManagedElementTypes::Reconcile(std::uint64_t owner)
 
         proxy->m_State = ManagedTypeState::Faulted;
         SetBadge(*proxy, ManagedTypeState::Faulted);
-        if (ShouldLogOnce(proxy->m_TagId, ManagedTypeState::Faulted))
+        if (ShouldLogOnce(proxy->GetTagId(), ManagedTypeState::Faulted))
         {
             Logger::Log::Warning(
                 "UI: element type '{}' did not come back after a script reload - its elements "
                 "stay in the tree as inert containers. The type was deleted, renamed, or its "
                 "assembly failed to load.",
-                proxy->m_TagName);
+                UIAttributeAccess::GetDebugTypeName(*proxy));
         }
     }
 }
@@ -624,7 +626,7 @@ void ManagedElementTypes::Materialize(ManagedElementProxy& proxy)
     // (~ManagedElementProxy leaves it before anything else runs), so the handle
     // waits in a local until the proxy is known to still be there.
     const std::intptr_t created =
-        m_Callbacks.Create ? m_Callbacks.Create(proxy.m_TagId, proxy.GetInstanceId()) : 0;
+        m_Callbacks.Create ? m_Callbacks.Create(proxy.GetTagId(), proxy.GetInstanceId()) : 0;
     if (!StillIndexed(&proxy))
         return;
     proxy.m_Handle = created;
@@ -635,11 +637,11 @@ void ManagedElementTypes::Materialize(ManagedElementProxy& proxy)
         // threw. Faulted rather than Pending: no reload is pending, this one already failed.
         proxy.m_State = ManagedTypeState::Faulted;
         SetBadge(proxy, ManagedTypeState::Faulted);
-        if (ShouldLogOnce(proxy.m_TagId, ManagedTypeState::Faulted))
+        if (ShouldLogOnce(proxy.GetTagId(), ManagedTypeState::Faulted))
         {
             Logger::Log::Warning("UI: element type '{}' is registered but its instance could not "
                                  "be constructed; the element renders as an inert container.",
-                                 proxy.m_TagName);
+                                 UIAttributeAccess::GetDebugTypeName(proxy));
         }
         return;
     }
@@ -663,8 +665,8 @@ void ManagedElementTypes::Orphan(ManagedElementProxy& proxy)
     // unload callback is on the stack. The badge that goes with this state change is queued by
     // the caller instead.
     const std::intptr_t handle = proxy.m_Handle;
-    const StringId tagId = proxy.m_TagId;
-    const std::string tagName = proxy.m_TagName;
+    const StringId tagId = proxy.GetTagId();
+    const std::string tagName = UIAttributeAccess::GetDebugTypeName(proxy);
 
     proxy.m_Handle = 0;
     proxy.m_State = ManagedTypeState::Pending;

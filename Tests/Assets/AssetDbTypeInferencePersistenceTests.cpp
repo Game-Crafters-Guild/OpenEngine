@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -174,6 +175,111 @@ TEST(AssetDatabase, TypeInferenceUpgradesUnknownTypesAndPersistsAcrossRuns)
     }
 
     fs::remove_all(tmpRoot, ec);
+}
+
+namespace
+{
+// Writes a project database that holds one record, typed Unknown.
+void WriteDatabaseWithAnUnknownRow(const std::filesystem::path& dbPath, const GUID& guid, const char* rel)
+{
+    std::ofstream out(dbPath, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open()) << dbPath.string();
+    out << "{\"guid\":\"" << guid.ToString() << "\",\"path\":\"" << rel
+        << "\",\"type\":\"Unknown\",\"missing\":false,\"kv\":{}}\n";
+}
+
+std::optional<AssetType> StoredType(const std::filesystem::path& dbPath, const GUID& guid)
+{
+    AssetDatabase::AssetStore_TextJsonl store(nullptr);
+    std::string err;
+    AssetDatabase::AssetRecord record{};
+    if (!store.LoadFromFile(dbPath, &err) || !store.TryGetAsset(guid, record))
+        return std::nullopt;
+    return record.type;
+}
+
+// One session over the project: start, wait for the startup scan, read the record's type, save and shut down.
+// `warmStart` is whether the session loaded the last session's snapshot.
+std::optional<AssetType> RunSessionAndReadType(const std::filesystem::path& root, const std::filesystem::path& file,
+                                               bool& warmStart)
+{
+    JobSystem::WorkStealingThreadPool pool(2);
+    ParserRegistry parsers;
+    EXPECT_TRUE(parsers.Initialize());
+    AssetRegistry reg;
+    reg.SetParserRegistry(&parsers);
+    EXPECT_TRUE(reg.Initialize(root, &pool));
+    reg.WaitForStartupScan();
+    const auto pinned = reg.ProjectSourcePinned();
+    warmStart = pinned && !pinned->SnapshotByPath.empty();
+    AssetMetadata md{};
+    const std::optional<AssetType> type =
+        reg.TryGetAssetMetadata(file, md) ? std::optional<AssetType>(md.Type) : std::nullopt;
+    EXPECT_TRUE(reg.SaveToFile({}));
+    reg.Shutdown();
+    return type;
+}
+} // namespace
+
+// A stored row typed Unknown for a file whose extension the table knows is typed at each start; a cold start also
+// rewrites the row, a warm start (the last session's snapshot) leaves it.
+TEST(AssetDatabase, AStoredUnknownOceanRowIsTypedAtEachStartAndRewrittenByAColdStart)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_assetdb_ocean_unknown_row");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const fs::path file = root / "Sea.oceandepth";
+    WriteTextFile(file, "DUMMY");
+    const GUID guid("abababab-abab-abab-abab-abababababab");
+    const fs::path dbPath = root / "AssetDatabase.assetdb";
+    WriteDatabaseWithAnUnknownRow(dbPath, guid, "Sea.oceandepth");
+
+    bool warmStart = true;
+    EXPECT_EQ(RunSessionAndReadType(root, file, warmStart), AssetType::OceanDepthCache);
+    EXPECT_FALSE(warmStart);
+    EXPECT_EQ(StoredType(dbPath, guid), AssetType::OceanDepthCache);
+
+    // The same old row again, now with the first session's snapshot beside the database.
+    WriteDatabaseWithAnUnknownRow(dbPath, guid, "Sea.oceandepth");
+    EXPECT_EQ(RunSessionAndReadType(root, file, warmStart), AssetType::OceanDepthCache);
+    EXPECT_TRUE(warmStart);
+    EXPECT_EQ(StoredType(dbPath, guid), AssetType::Unknown);
+
+    fs::remove_all(root, ec);
+}
+
+// A parser that names a type wins over the extension table: a UI layout's .xml is a layout, not plain XML. A file
+// whose parser names no type and whose extension the table does not know stays Unknown.
+TEST(AssetDatabase, AScanTypesAFileByItsParserBeforeTheExtensionTable)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_assetdb_parser_before_table");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const fs::path layout = root / "Menu.xml";
+    const fs::path bytes = root / "Blob.bin";
+    WriteTextFile(layout, "<?xml version=\"1.0\"?>\n<UI id=\"root\"></UI>\n");
+    WriteTextFile(bytes, "DUMMY");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ParserRegistry parsers;
+    ASSERT_TRUE(parsers.Initialize());
+    AssetRegistry reg;
+    reg.SetParserRegistry(&parsers);
+    ASSERT_TRUE(reg.Initialize(root, &pool));
+    reg.WaitForStartupScan();
+
+    AssetMetadata md{};
+    ASSERT_TRUE(reg.TryGetAssetMetadata(layout, md));
+    EXPECT_EQ(md.Type, AssetType::UILayout);
+    ASSERT_TRUE(reg.TryGetAssetMetadata(bytes, md));
+    EXPECT_EQ(md.Type, AssetType::Unknown);
+    reg.Shutdown();
+
+    fs::remove_all(root, ec);
 }
 
 // A directory scan and a caller registering the same asset are two registrars

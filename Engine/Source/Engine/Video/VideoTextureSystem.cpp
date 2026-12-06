@@ -8,6 +8,8 @@
 #include "Core/Engine.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/TextureService.h"
 #include "Engine/Video/VideoFrameUploader.h"
@@ -40,6 +42,9 @@ VideoTextureSystem::VideoTextureSystem(Rendering::IDevice* device,
     , m_RenderServices(renderServices)
     , m_Uploader(std::make_unique<VideoFrameUploader>(device))
 {
+    if (m_RenderServices)
+        m_MeshEventSubscription = m_RenderServices->GetMeshGPURegistry().SubscribeReload(
+            [this](const GUID& /*assetGuid*/) { m_MeshEventGeneration.fetch_add(1, std::memory_order_relaxed); });
 }
 
 VideoTextureSystem::~VideoTextureSystem()
@@ -316,12 +321,28 @@ void VideoTextureSystem::StageFrame(VideoPlayerEntry& entry)
                       static_cast<uint32_t>(entry.textureHeight), rowPitch);
 }
 
+GUID VideoTextureSystem::DrawnMaterial(const Components::MeshRenderer& meshRenderer, VideoPlayerEntry& entry)
+{
+    if (!meshRenderer.materialAssetGuid.IsNull())
+        return meshRenderer.materialAssetGuid.ToGuid();
+    const uint64 generation = m_MeshEventGeneration.load(std::memory_order_relaxed);
+    if (entry.followMeshHandle == meshRenderer.meshGpuHandleId && entry.followEventGeneration == generation)
+        return entry.followMaterial;
+    // The system runs inside a wave, so the registry read takes the table scope.
+    const Rendering::MeshGPURegistry& registry = m_RenderServices->GetMeshGPURegistry();
+    Rendering::MeshGPURegistry::TableScope scope(registry);
+    entry.followMaterial = Engine::Renderer::DrawnMaterialGuid(registry, meshRenderer);
+    entry.followMeshHandle = meshRenderer.meshGpuHandleId;
+    entry.followEventGeneration = generation;
+    return entry.followMaterial;
+}
+
 void VideoTextureSystem::BindToMaterial(ECS::World& world, ECS::EntityHandle entity,
                                         const Components::VideoTextureComponent& comp,
                                         VideoPlayerEntry& entry)
 {
     const auto* mr = world.GetComponent<Components::MeshRenderer>(entity);
-    const GUID matGuid = mr ? mr->materialAssetGuid.ToGuid() : GUID{};
+    const GUID matGuid = mr ? DrawnMaterial(*mr, entry) : GUID{};
     const StringId slotId = HashStringId(comp.UniformName());
 
     // Material swapped or slot renamed: return the previous slot to its

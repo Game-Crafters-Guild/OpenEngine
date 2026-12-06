@@ -22,11 +22,6 @@ namespace GameEngine::Ocean
 namespace fs = std::filesystem;
 using namespace ::GameEngine::Rendering;
 
-namespace
-{
-
-} // anonymous namespace
-
 bool OceanHeightField::Initialize(IDevice* device)
 {
     if (m_Ready)
@@ -133,20 +128,21 @@ bool OceanHeightField::Initialize(IDevice* device)
     return true;
 }
 
-void OceanHeightField::BeginFrame(float cameraX, float cameraZ)
+void OceanHeightField::BeginFrame(const OceanSnapEye& eye)
 {
-    // Snap the tile's min corner to the texel grid so the field is stable
+    // Snap the tile's min corner to the world texel grid so the field is stable
     // frame-to-frame (no shimmer as the camera drifts sub-texel). The tile is
-    // centered on the camera.
+    // centered on the eye.
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(eye.Anchor);
     const float halfTile = kTileMeters * 0.5f;
-    m_OriginX = std::floor((cameraX - halfTile) / m_TexelSize) * m_TexelSize;
-    m_OriginZ = std::floor((cameraZ - halfTile) / m_TexelSize) * m_TexelSize;
+    m_OriginX = OceanSnapToAnchorGrid(anchorOrigin.X, eye.X - halfTile, m_TexelSize);
+    m_OriginZ = OceanSnapToAnchorGrid(anchorOrigin.Z, eye.Z - halfTile, m_TexelSize);
+    m_Anchor = eye.Anchor;
 }
 
 void OceanHeightField::SetFrameInputs(TextureHandle fftDisplacement, SamplerHandle fftSampler,
                                       uint32 fftCascadeCount, float seaLevel, float weight,
-                                      float maxHorizontal, float maxVertical,
-                                      float waveOriginOffsetX, float waveOriginOffsetZ)
+                                      float maxHorizontal, float maxVertical)
 {
     m_FFTDisplacement = fftDisplacement;
     m_FFTSampler = fftSampler;
@@ -155,25 +151,6 @@ void OceanHeightField::SetFrameInputs(TextureHandle fftDisplacement, SamplerHand
     m_Weight = weight;
     m_MaxHorizontal = maxHorizontal;
     m_MaxVertical = maxVertical;
-    m_WaveOriginOffsetX = waveOriginOffsetX;
-    m_WaveOriginOffsetZ = waveOriginOffsetZ;
-}
-
-void OceanHeightField::OnOriginShift(float32 shiftX, float32 shiftZ, bool invalidate)
-{
-    m_OriginX -= shiftX;
-    m_OriginZ -= shiftZ;
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    m_ReadOriginX -= shiftX;
-    m_ReadOriginZ -= shiftZ;
-    // Payload metadata in pending GPU slots still uses the pre-shift coordinate
-    // frame and cannot be rewritten safely. Drop it; a fresh non-blocking bake
-    // repopulates the cache while collision falls through to baked/Gerstner.
-    m_Readback.DropPendings();
-    if (invalidate)
-    {
-        m_HasData = false;
-    }
 }
 
 void OceanHeightField::DiscardCpuData()
@@ -195,8 +172,9 @@ void OceanHeightField::FillParams(OceanHeightQueryParamsGPU& out) const
     p.Weight = m_Weight;
     p.MaxHorizontal = m_MaxHorizontal;
     p.MaxVertical = m_MaxVertical;
-    p.WaveOriginOffsetX = m_WaveOriginOffsetX;
-    p.WaveOriginOffsetZ = m_WaveOriginOffsetZ;
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(m_Anchor);
+    p.PatternOffsetX = OceanFFTPatternOffset(anchorOrigin.X);
+    p.PatternOffsetZ = OceanFFTPatternOffset(anchorOrigin.Z);
     out = p;
 }
 
@@ -220,6 +198,7 @@ void OceanHeightField::RecordDispatch(IDevice* device, CommandList* cl,
     ReadbackMeta meta{};
     meta.OriginX = m_OriginX;
     meta.OriginZ = m_OriginZ;
+    meta.Anchor = m_Anchor;
     const BufferHandle outBuf = m_Readback.BeginWrite(frame, meta);
     if (!outBuf.IsValid())
         return;
@@ -261,6 +240,7 @@ void OceanHeightField::RecordDispatch(IDevice* device, CommandList* cl,
                         sizeof(DisplacementSample) * size_t(kResolution) * size_t(kResolution));
             m_ReadOriginX = readMeta.OriginX;
             m_ReadOriginZ = readMeta.OriginZ;
+            m_ReadAnchor = readMeta.Anchor;
             m_HasData = true;
         }
         m_Readback.Unmap(device);
@@ -280,15 +260,15 @@ bool OceanHeightField::GetRecentMaxVerticalDisplacement(float& outMeters) const
     return m_RecentMaxVertical.Get(OceanRecentMaximum::Clock::now(), outMeters);
 }
 
-bool OceanHeightField::Sample(float worldX, float worldZ, float& outHeight) const
+bool OceanHeightField::Sample(const OceanAnchor& frame, float x, float z, float& outHeight) const
 {
     float dx = 0.0f;
     float dy = 0.0f;
     float dz = 0.0f;
-    return SampleDisplacement(worldX, worldZ, dx, dy, dz, outHeight);
+    return SampleDisplacement(frame, x, z, dx, dy, dz, outHeight);
 }
 
-bool OceanHeightField::SampleDisplacement(float worldX, float worldZ,
+bool OceanHeightField::SampleDisplacement(const OceanAnchor& frame, float x, float z,
                                           float& outDx, float& outDy, float& outDz,
                                           float& outHeight) const
 {
@@ -296,9 +276,10 @@ bool OceanHeightField::SampleDisplacement(float worldX, float worldZ,
     if (!m_HasData)
         return false;
 
-    // Fractional texel coordinate (integer = texel center).
-    const float gx = (worldX - m_ReadOriginX) / m_TexelSize - 0.5f;
-    const float gz = (worldZ - m_ReadOriginZ) / m_TexelSize - 0.5f;
+    // Fractional texel coordinate (integer = texel center), in the frame the slot was baked in.
+    const Mathematics::Vector3 point = OceanPointInAnchor(Mathematics::Vector3(x, 0.0f, z), frame, m_ReadAnchor);
+    const float gx = (point.x - m_ReadOriginX) / m_TexelSize - 0.5f;
+    const float gz = (point.z - m_ReadOriginZ) / m_TexelSize - 0.5f;
     const float fi = std::floor(gx);
     const float fj = std::floor(gz);
     const int i0 = static_cast<int>(fi);

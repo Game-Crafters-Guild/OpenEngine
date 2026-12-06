@@ -25,34 +25,54 @@ void BuildExporterRegistry::Register(BuildExporterDescriptor descriptor)
         return;
     }
 
-    const auto sameId = [&](const BuildExporterDescriptor& existing)
+    const auto sameId = [&descriptor](const Entry& existing)
     {
-        return existing.ExporterId == descriptor.ExporterId;
+        return existing.Descriptor.ExporterId == descriptor.ExporterId;
     };
     const auto existing = std::find_if(m_Exporters.begin(), m_Exporters.end(), sameId);
     if (existing != m_Exporters.end())
     {
         Logger::Log::Info("BuildExporterRegistry: exporter '{}' re-registered; replacing forward",
                           descriptor.ExporterId);
-        *existing = std::move(descriptor);
+        existing->Descriptor = std::move(descriptor);
+        existing->Module = ECS::GetActiveRegistrationModule();
         return;
     }
 
-    m_Exporters.push_back(std::move(descriptor));
+    m_Exporters.push_back(Entry{std::move(descriptor), ECS::GetActiveRegistrationModule()});
 }
 
 bool BuildExporterRegistry::TryFindForPlatform(std::string_view platformName,
                                                BuildExporterDescriptor& outDescriptor) const
 {
-    for (const BuildExporterDescriptor& exporter : m_Exporters)
+    for (const Entry& entry : m_Exporters)
     {
-        if (exporter.HandlesPlatform(platformName))
+        if (entry.Descriptor.HandlesPlatform(platformName))
         {
-            outDescriptor = exporter;
+            outDescriptor = entry.Descriptor;
             return true;
         }
     }
     return false;
+}
+
+std::size_t BuildExporterRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+    return std::erase_if(m_Exporters, [moduleId, generation](const Entry& entry)
+                         { return entry.Module.Matches(moduleId, generation); });
+}
+
+void BuildExporterRegistry::AppendModulePins(std::string_view moduleId, std::vector<std::string>& outPins) const
+{
+    if (moduleId.empty())
+        return;
+    for (const Entry& entry : m_Exporters)
+    {
+        if (entry.Module.ModuleId == moduleId)
+            outPins.push_back("build exporter '" + entry.Descriptor.ExporterId + "'");
+    }
 }
 
 } // namespace GameEngine::Editor

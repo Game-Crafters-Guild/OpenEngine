@@ -6,9 +6,17 @@
 
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 
+#include "Engine/Rendering/RenderOrigin.h"
+#include "Mathematics/MatrixOps.h"
+#include "Mathematics/WorldPosition.h"
+#include "ShadowMapRenderFeatureTestAccess.h"
+
 #include <gtest/gtest.h>
 
 using GameEngine::Engine::Renderer::ShadowMapRenderFeature;
+using GameEngine::Engine::Renderer::ShadowMapRenderFeatureTestAccess;
+using GameEngine::Mathematics::Vector3;
+using GameEngine::Mathematics::WorldPosition;
 
 namespace
 {
@@ -19,6 +27,24 @@ constexpr float kFade = 0.1f;
 float Fit(float previous, float reach, float fade = kFade)
 {
     return ShadowMapRenderFeature::FitShadowDistanceToScene(previous, reach, kNear, fade);
+}
+
+// The scene reach of a camera at `eye` that looks along +X, toward a 4 m box whose center is 50 m ahead.
+float ReachOfABoxAhead(const WorldPosition& eye)
+{
+    const Vector3 eyeF(static_cast<float>(eye.X), static_cast<float>(eye.Y), static_cast<float>(eye.Z));
+    GameEngine::Rendering::CameraData camera{};
+    camera.view = GameEngine::Mathematics::MakeLookAtLH(eyeF, eyeF + Vector3(1.0f, 0.0f, 0.0f),
+                                                        Vector3(0.0f, 1.0f, 0.0f));
+    camera.proj = GameEngine::Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0f, 1.5f, kNear, 1000.0f);
+    camera.viewProj = camera.proj * camera.view;
+    GameEngine::Engine::Renderer::SetCameraEye(camera, eye);
+    const Vector3 center = WorldPosition{eye.X + 50.0, eye.Y, eye.Z} -
+                           WorldPosition::FromSector(GameEngine::Engine::Renderer::CameraRenderOriginSector(camera),
+                                                     Vector3{});
+    const ShadowMapRenderFeature::SceneBoundsRel bounds{center - Vector3(2.0f, 2.0f, 2.0f),
+                                                        center + Vector3(2.0f, 2.0f, 2.0f)};
+    return ShadowMapRenderFeatureTestAccess::SceneReachAlongView(camera, bounds);
 }
 
 } // namespace
@@ -70,4 +96,13 @@ TEST(ShadowDistanceFit, NothingAheadOfTheCameraKeepsThePreviousRange)
     EXPECT_EQ(Fit(0.0f, kNear), 0.0f) << "no fit and no previous range";
     EXPECT_EQ(Fit(0.0f, -5.0f), 0.0f);
     EXPECT_EQ(Fit(17.0f, -5.0f), 17.0f);
+}
+
+// 300 km out, an eye that is not a 32-bit value (300,000.01 m rounds to 300,000.0 m) reads the scene reach of
+// the same layout at the origin: the reach comes from the exact eye, not from cameraPos 10 mm behind it.
+TEST(ShadowDistanceFit, TheSceneReachFarFromTheOriginIsTheReachAtTheOrigin)
+{
+    const float nearReach = ReachOfABoxAhead(WorldPosition{0.01, 2.0, -40.0});
+    const float farReach = ReachOfABoxAhead(WorldPosition{300000.01, 2.0, -40.0});
+    EXPECT_NEAR(farReach, nearReach, 1e-4f);
 }

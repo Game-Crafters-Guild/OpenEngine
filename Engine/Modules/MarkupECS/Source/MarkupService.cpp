@@ -5,6 +5,7 @@
 #include "ECS/Entity.h"
 #include "ECS/UnresolvedComponentStore.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/Color.h"
 
 #include <algorithm>
 #include <cassert>
@@ -72,7 +73,7 @@ struct DefaultStatus
 {
     uint32 Id;
     std::string_view Name;
-    float32 Color[4];
+    ColorSRGB Color;
 };
 
 // The status group every vocabulary starts with, in id order.
@@ -129,7 +130,11 @@ MarkupService::MarkupService()
         MarkupTag& tag = m_Tags.emplace_back();
         tag.Name = status.Name;
         tag.Group = kMarkupStatusGroup;
-        CopyColor(status.Color, tag.Color);
+        // MarkupTag::Color is the raw RGBA of the public tag record.
+        tag.Color[0] = status.Color.r;
+        tag.Color[1] = status.Color.g;
+        tag.Color[2] = status.Color.b;
+        tag.Color[3] = status.Color.a;
     }
 }
 
@@ -184,7 +189,7 @@ bool MarkupService::RemoveTag(uint32 id)
         return false;
     for (const auto& [worldId, state] : m_Worlds)
     {
-        for (const auto& [entityId, notes] : state.State.Notes)
+        for (const auto& [entity, notes] : state.State.Notes)
         {
             if (std::find(notes.Tags.begin(), notes.Tags.end(), id) != notes.Tags.end())
                 return false;
@@ -229,13 +234,13 @@ const MarkupNotes* MarkupService::FindNotes(const ECS::World& world, ECS::Entity
     const WorldMarkups* state = ReadableState(world);
     if (!state)
         return nullptr;
-    const auto it = state->State.Notes.find(entity.id);
+    const auto it = state->State.Notes.find(entity);
     return it == state->State.Notes.end() ? nullptr : &it->second;
 }
 
 MarkupNotes& MarkupService::EnsureNotes(const ECS::World& world, ECS::EntityHandle entity)
 {
-    return WritableState(world).State.Notes[entity.id];
+    return WritableState(world).State.Notes[entity];
 }
 
 std::vector<ECS::EntityHandle> MarkupService::GetMarkups(const ECS::World& world) const
@@ -246,7 +251,7 @@ std::vector<ECS::EntityHandle> MarkupService::GetMarkups(const ECS::World& world
         return markups;
     for (const auto& entry : state->State.Notes)
     {
-        const ECS::EntityHandle entity(entry.first);
+        const ECS::EntityHandle entity = entry.first;
         if (world.IsValid(entity) && world.GetComponent<Components::Markup>(entity))
             markups.push_back(entity);
     }

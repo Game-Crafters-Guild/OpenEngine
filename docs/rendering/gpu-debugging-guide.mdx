@@ -223,6 +223,13 @@ resolved frame with its CPU time (`cpuMs`) and GPU time (`gpuSpanMs`). Call it
 once with `{"enabled": true}` to start the timestamps; the rows arrive a few
 frames later.
 
+`lastFrame.frame` is the number of the frame that recorded the rows: the render
+graph's frame count, not the frame in which the call arrived. Two replies with
+the same `frame` describe the same frame, so a tool that reads many times counts
+the distinct values to know how many frames it read. The field is absent while
+`lastFrame.passes` is empty. It is not `get_render_stats` `frameCount`; compare
+`frame` only with other `get_gpu_profiler` replies.
+
 A GPU time says how long a pass takes, not why. To see which stage does the
 work, call it with `{"stats": true}`. Each pass row then also has `stats`, the
 pass's pipeline-statistics counters, which the GPU counts over that pass's own
@@ -281,3 +288,4 @@ Things to know:
 | `get_render_graph_resources type aliveOnly` | List all RG resources |
 | `get_render_graph_dependencies` | Check pass ordering |
 | `get_gpu_profiler enabled stats` | Per-pass CPU and GPU times, and pipeline-statistics counters |
+| `node mcp/ge.mjs raw get_sun_glare` | Why the sun glare drew or did not, for each view: the gate at which the glare stopped, its push constants, and the values its vertex stage derives (the transmittance to the sun, the screen probe, the cascade term, the scale) read back from the GPU |

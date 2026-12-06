@@ -1,9 +1,11 @@
 #pragma once
 
 #include "Mathematics/Types.h"
+#include "Mathematics/Vector2.h"
 #include "Types/Types.h"
 
 #include <array>
+#include <span>
 
 namespace GameEngine::Ocean
 {
@@ -20,9 +22,9 @@ public:
     /// False only when the box lies entirely outside one frustum plane.
     bool Intersects(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) const;
 
-    /// Intersects() for the XZ bounding box of a polygon's first `count` points,
-    /// spanning [minY, maxY]; false for an empty polygon.
-    bool IntersectsPolygon(const float* xs, const float* zs, uint32 count, float minY,
+    /// Intersects() for the XZ bounding box of a polygon's points (world X in .x, world Z
+    /// in .y), spanning [minY, maxY]; false for an empty polygon.
+    bool IntersectsPolygon(std::span<const Mathematics::Vector2> pointsXZ, float minY,
                            float maxY, float horizontalMargin) const;
 
     /// True when the band [minY, maxY], unbounded in X and Z, reaches into the

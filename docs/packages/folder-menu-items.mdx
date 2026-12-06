@@ -1,0 +1,113 @@
+---
+title: Folder menu items
+description: Add an item to the Assets panel's folder menu from an Editor-kind package module, and report a file that it created or could not create.
+---
+
+The Assets panel shows a menu when the user right-clicks a folder, or the empty area of the list. An Editor-kind package module can add its own items to that menu, for example a Create item for an asset type of the package. See [native C++ scripting](../scripting/native-cpp-scripting.mdx#project-layout) for package modules and their kinds.
+
+## Register an item
+
+Register the item once, when the module loads. The registry keeps the item for the rest of the session. A second registration with the same path replaces the first.
+
+```cpp title="Editor/Registries/EditorMenuRegistry.h"
+namespace GameEngine::Editor
+{
+struct EditorDirectoryMenuItemDescriptor
+{
+    std::string Path;
+    int32_t Priority = 0;
+    std::string Icon;
+    std::function<EditorDirectoryItemOutcome(const std::filesystem::path& folder)> Action;
+};
+
+class EditorMenuRegistry
+{
+  public:
+    static EditorMenuRegistry& Get();
+    void RegisterDirectoryMenuItem(EditorDirectoryMenuItemDescriptor descriptor);
+};
+}
+```
+
+| Field | What it holds |
+|---|---|
+| `Path` | The place of the item in the menu. `Create/Dialogue` puts the item `Dialogue` in the `Create` submenu. |
+| `Priority` | The sort order in the menu. A lower number sorts higher. The built-in items of the `Create` submenu have priorities from -1100 (Import) to -1077 (Navigation Grid), and AI Program has -1076. The items in its C# and C++ submenus have -1091, and -959 to -954. The other built-in items of the folder menu have 0 and 50. An item in `Create` with a priority above -1076 sorts after AI Program. |
+| `Icon` | An icon path from `EditorIcons`, or empty for no icon. |
+| `Action` | The function that the menu calls with the folder that the user opened the menu on. It returns what it did. |
+
+## Say what the item did
+
+The `Action` returns an `EditorDirectoryItemOutcome`. The outcome has no default value. Make it with one of the three functions below, so that the panel always knows what happened.
+
+```cpp title="Editor/Registries/EditorMenuRegistry.h"
+class EditorDirectoryItemOutcome
+{
+  public:
+    static EditorDirectoryItemOutcome Created(std::filesystem::path file);
+    static EditorDirectoryItemOutcome NoFile();
+    static EditorDirectoryItemOutcome CreateFailed();
+};
+```
+
+| Return | When | What the Assets panel does |
+|---|---|---|
+| `Created(file)` | The item wrote `file` in the folder. | It selects the file and opens the name field, so the user can name the file at once. |
+| `NoFile()` | The item did its work and made no file to show, for example because it queued work. | Nothing. |
+| `CreateFailed()` | The item had to write a file and wrote none. | It tells the user that the item was not created in the folder, and that the Log has the details. |
+
+`Created` with an empty path is a failed create too. Thus, when your item writes its file with a function that returns an empty path on a failure, return `Created` with that path. A failed write then reaches the user without more code.
+
+When the create fails, write one error to the log in the form that the built-in items use: `<Menu item>: could not create "<name>" in <folder>: <the system's reason>. <the fix>.` The notice that the user sees is short and points to the Log for that line.
+
+The `Action` gets only the folder. The editor's file-create functions and its undo history are not part of the EditorSDK, so the item writes its file with its own code, and its create is not an undo step.
+
+## Example
+
+```cpp title="Add Create > Dialogue to the folder menu"
+#include "Editor/Registries/EditorMenuRegistry.h"
+#include "Logger/Logger.h"
+#include "UI/EditorIcons.h"
+
+#include <cerrno>
+#include <filesystem>
+#include <fstream>
+#include <system_error>
+
+namespace
+{
+GameEngine::Editor::EditorDirectoryItemOutcome CreateDialogue(const std::filesystem::path& folder)
+{
+    using GameEngine::Editor::EditorDirectoryItemOutcome;
+    const std::filesystem::path file = folder / "NewDialogue.dialogue";
+    errno = 0;
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    const bool opened = out.is_open();
+    out << "{ \"name\": \"NewDialogue\", \"lines\": [] }\n";
+    out.close();
+    if (!out.fail())
+        return EditorDirectoryItemOutcome::Created(file);
+
+    const int error = errno;
+    if (opened)
+    {
+        // Remove only the file that this create opened and could not write whole.
+        std::error_code removeError;
+        std::filesystem::remove(file, removeError);
+    }
+    Logger::Log::Error(
+        "Create Dialogue: could not create \"{}\" in {}: {}. Make sure that you can write to the folder and that "
+        "the disk has free space, then try again.",
+        file.filename().string(), folder.string(), std::generic_category().message(error));
+    return EditorDirectoryItemOutcome::CreateFailed();
+}
+} // namespace
+
+void RegisterDialogueMenuItems()
+{
+    GameEngine::Editor::EditorMenuRegistry::Get().RegisterDirectoryMenuItem(
+        {"Create/Dialogue", -1070, GameEngine::EditorIcons::kScript, &CreateDialogue});
+}
+```
+
+Call `RegisterDialogueMenuItems` once, when the module loads. The example writes over a file with the same name; check for one first and pick another name when your item must keep it.

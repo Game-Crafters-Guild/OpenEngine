@@ -3,6 +3,7 @@
 #include "AssetCore/AssetTypes.h"
 #include "Components/AssetRef.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Pathfinding/PathfindingTypes.h"
 #include "Types/Types.h"
 
@@ -61,6 +62,11 @@ enum class NavigationBakeFailure : uint8
     TileBuild = 4,
     // The grid bake threw; the log says why.
     GridBuild = 5,
+    // The mesh bake's static geometry build threw; the log says why.
+    GeometryBuild = 6,
+    // Recast takes no configuration of the mesh settings (Cell Size, the agent's size, Step Height, Max
+    // Slope), or a grid's Cell Size is not a positive finite number; the log names the setting.
+    RefusedSettings = 7,
 };
 
 // A walkable surface for navigation agents, baked from the terrain, static collider shapes and
@@ -203,10 +209,10 @@ struct NavigationSurface
     // @ge-hidden
     // [DoNotSerialize]
     int32 BlockingTileZ = 0;
-    // Waiting on TerrainPage: the world point (meters) whose finest terrain height is not loaded yet.
+    // Waiting on TerrainPage: the exact world point (meters) whose finest terrain height is not loaded yet.
     // @ge-hidden
     // [DoNotSerialize]
-    Mathematics::Vector3 BlockingPoint{0.0f, 0.0f, 0.0f};
+    Mathematics::WorldPosition BlockingPoint;
     // Waiting for Model: the model still loading.
     // @ge-hidden
     // [DoNotSerialize]

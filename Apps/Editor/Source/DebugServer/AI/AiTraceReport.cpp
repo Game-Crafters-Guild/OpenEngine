@@ -1,7 +1,11 @@
 #include "DebugServer/AI/AiDebugHandlers.h"
 
+#include "AIECS/AiRegistry.h"
+#include "AIECS/AiStateTreeProgram.h"
+#include "AIECS/Assets/AiStateTree/AiStateTreeData.h"
 #include "AIECS/Components/AiPathTrace.h"
 #include "AIECS/Components/AiTrace.h"
+#include "DebugServer/DebugServerReply.h"
 
 #include <algorithm>
 #include <string_view>
@@ -56,7 +60,7 @@ json RecordJson(const AIECS::AiTraceRecord& record)
     for (uint32 index = 0; index < kept; ++index)
     {
         commands.push_back({{"type", record.CommandTypes[index]},
-                            {"targetEntityId", record.CommandTargets[index].id},
+                            {"targetEntityId", EntityJson(record.CommandTargets[index])},
                             {"argument", record.CommandArguments[index]}});
     }
     return {{"tick", record.Tick},
@@ -70,15 +74,68 @@ json RecordJson(const AIECS::AiTraceRecord& record)
             {"commands", std::move(commands)}};
 }
 
-json PathRecordJson(const AIECS::AiPathTraceRecord& record)
+std::string_view CauseName(AI::StateTreeMoveCause cause)
 {
+    switch (cause)
+    {
+        case AI::StateTreeMoveCause::None:
+            return "none";
+        case AI::StateTreeMoveCause::Start:
+            return "start";
+        case AI::StateTreeMoveCause::Transition:
+            return "transition";
+        case AI::StateTreeMoveCause::AbortIf:
+            return "abortIf";
+        case AI::StateTreeMoveCause::Utility:
+            return "utility";
+        case AI::StateTreeMoveCause::Choice:
+            return "choice";
+        case AI::StateTreeMoveCause::Completed:
+            return "completed";
+    }
+    return "none";
+}
+
+// A state of the record as {index, name, file}; null for no state. The name is null when the registry has no name for
+// it, and the file (the GUID of the program file of the state) when the program has no asset for it.
+json StateJson(const AIECS::AiStateTreeProgram* program, uint16 state)
+{
+    if (state == AI::kStateTreeNone)
+        return nullptr;
+    const bool named = program != nullptr && state < program->StateNames.size() && !program->StateNames[state].empty();
+    const bool filed = program != nullptr && state < program->StateFiles.size() &&
+                       program->StateFiles[state] < program->Files.size() &&
+                       !program->Files[program->StateFiles[state]].IsNull();
+    return {{"index", state},
+            {"name", named ? json(program->StateNames[state]) : json(nullptr)},
+            {"file", filed ? json(program->Files[program->StateFiles[state]].ToString()) : json(nullptr)}};
+}
+
+json MoveJson(const AIECS::AiStateTreeProgram* program, const AI::StateTreeMove& move)
+{
+    const bool fired = move.Transition != AI::kStateTreeNone;
+    const bool known = fired && program != nullptr && move.Transition < program->Program.GetTransitions().size();
+    return {{"cause", CauseName(move.Cause)},
+            {"from", StateJson(program, move.Source)},
+            {"to", StateJson(program, move.Target)},
+            {"transition", fired ? json(move.Transition) : json(nullptr)},
+            {"trigger", known ? json(AIECS::TriggerKeyword(program->Program.GetTransitions()[move.Transition].Trigger))
+                              : json(nullptr)},
+            {"completedWith",
+             move.Result == AI::StateTreeTaskStatus::Running ? json(nullptr) : json(ResultName(move.Result))}};
+}
+
+json PathRecordJson(const AIECS::AiPathTraceRecord& record, const AIECS::AiRegistry& registry)
+{
+    const AIECS::AiStateTreeProgram* program = registry.FindStateTree(record.Program);
     json states = json::array();
     for (uint8 depth = 0; depth < record.Depth; ++depth)
-        states.push_back(record.States[depth]);
+        states.push_back(StateJson(program, record.States[depth]));
     return {{"tick", record.Tick},
             {"program", record.Program},
             {"result", ResultName(record.Result)},
-            {"states", std::move(states)}};
+            {"states", std::move(states)},
+            {"move", MoveJson(program, record.Move)}};
 }
 
 // The record number of the oldest record shown: a ring of `capacity` records that recorded `count` shows its
@@ -99,12 +156,13 @@ json BuildAiTraceReport(const Components::AiTrace& trace, std::uint32_t maxRecor
     return {{"recorded", trace.Count}, {"records", std::move(records)}};
 }
 
-json BuildAiPathTraceReport(const Components::AiPathTrace& trace, std::uint32_t maxRecords)
+json BuildAiPathTraceReport(const Components::AiPathTrace& trace, const AIECS::AiRegistry& registry,
+                            std::uint32_t maxRecords)
 {
     json records = json::array();
     for (uint32 record = FirstShownRecord(trace.Count, Components::AiPathTrace::kCapacity, maxRecords);
          record < trace.Count; ++record)
-        records.push_back(PathRecordJson(trace.Records[record % Components::AiPathTrace::kCapacity]));
+        records.push_back(PathRecordJson(trace.Records[record % Components::AiPathTrace::kCapacity], registry));
     return {{"pathRecorded", trace.Count}, {"pathRecords", std::move(records)}};
 }
 

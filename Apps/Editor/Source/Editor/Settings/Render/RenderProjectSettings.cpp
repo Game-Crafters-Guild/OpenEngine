@@ -10,6 +10,7 @@
 #include "Engine/Rendering/DynamicResolutionController.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
+#include "Engine/Settings/PlayerSettingsHost.h"
 #include "Logger/Logger.h"
 #include "Types/StringUtils.h"
 
@@ -252,7 +253,7 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
     // the write landed.
     Rendering::AntiAliasingProjectSettings::ReadFrom(rendering).ApplyTo(renderServices);
 
-    Rendering::LodProjectSettings::ReadFrom(rendering).ApplyTo(renderServices);
+    Rendering::LodProjectSettings::ReadFrom(rendering, store.GetFilePath()).ApplyTo(renderServices);
 
     // The render layer names are one table for the process, not per RenderServices, so every window's
     // apply sets the same names.
@@ -316,6 +317,41 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
     // anti-aliasing mode gets one written. A no-op for every project that has.
     (void)MaterializeDefaultAntiAliasing(store, renderServices.GetAntiAliasingDeviceCaps());
     ApplyProjectRenderSettings(renderServices, store);
+}
+
+void ApplyProjectRenderSettingsToWindows(
+    const std::filesystem::path& projectRoot,
+    const std::vector<Engine::Renderer::RenderServices*>& renderers,
+    Settings::PlayerSettings& playerSettings,
+    std::function<std::vector<Engine::Renderer::RenderServices*>()> windowRenderers)
+{
+    if (renderers.empty() || renderers.front() == nullptr)
+        return;
+    Engine::Renderer::RenderServices& mainRenderServices = *renderers.front();
+    SettingsStore store = OpenProjectSettings(projectRoot);
+    std::string error;
+    (void)store.Load(&error);
+    // Every window's device is the same GPU, so the main one answers for all of them.
+    const Engine::Renderer::AntiAliasingDeviceCaps caps =
+        mainRenderServices.GetAntiAliasingDeviceCaps();
+    (void)MaterializeDefaultAntiAliasing(store, caps);
+    for (Engine::Renderer::RenderServices* renderServices : renderers)
+        ApplyProjectRenderSettings(*renderServices, store);
+
+    // The editor has no game window: the display values keep their defaults and are not applied.
+    Settings::PlayerSettingsHost::SetShippedValues(
+        playerSettings,
+        Settings::PlayerSettingsHost::QualityFromProjectSettings(
+            GetAntiAliasingSettings(store), mainRenderServices.GetLODErrorBudgetPx(), caps),
+        {}, caps);
+    Settings::PlayerSettingsHost::SetTargets(
+        playerSettings, [windowRenderers = std::move(windowRenderers)]
+        { return Settings::PlayerSettingsTargets{windowRenderers()}; });
+}
+
+void StopApplyingPlayerSettingsToWindows(Settings::PlayerSettings& playerSettings)
+{
+    Settings::PlayerSettingsHost::SetTargets(playerSettings, {});
 }
 
 } // namespace GameEngine::Editor

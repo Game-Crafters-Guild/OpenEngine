@@ -6,6 +6,7 @@
 
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Assets/MeshLODGeometry.h"
 #include "Assets/ModelAsset.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <unordered_set>
@@ -377,6 +379,33 @@ TEST_F(MeshGPURegistryTest, ColorAndUV1Streams_HaveFlagsAndBindings)
     EXPECT_TRUE(bindings.uv1VB.IsValid());
 }
 
+// A colour stream with a non-finite value uploads without colour, and the registration says so once.
+TEST_F(MeshGPURegistryTest, ANonFiniteColorStreamUploadsWithoutColorAndWarnsOnce)
+{
+    Logger::Log::Initialize({});
+    auto sink = std::make_unique<Logger::CallbackSink>();
+    auto* sinkPtr = sink.get();
+    auto colorWarnings = std::make_shared<std::atomic<int>>(0);
+    const std::uint64_t callbackId = sinkPtr->RegisterCallback(
+        [colorWarnings](const Logger::LogMessage& message)
+        {
+            if (message.Message.find("non-finite vertex color stream") != std::string::npos)
+                colorWarnings->fetch_add(1);
+        });
+    Logger::Log::AddSink(std::move(sink));
+
+    Mesh mesh = MakeTriangleMesh();
+    mesh.Color0.assign(3 * 4, 1.0f);
+    mesh.Color0[6] = std::numeric_limits<float>::infinity();
+    const MeshGPUEntry* entry = m_registry.Find(m_registry.RegisterSubmesh({GUID::Generate(), 0}, mesh));
+    Logger::Log::Flush();
+    sinkPtr->UnregisterCallback(callbackId);
+
+    ASSERT_NE(entry, nullptr);
+    EXPECT_FALSE(HasFlag(entry->vertexFlags, VertexAttributeFlags::HasColor));
+    EXPECT_EQ(colorWarnings->load(), 1);
+}
+
 // Meshes with more than four skin influences upload JOINTS_1/WEIGHTS_1 too.
 TEST_F(MeshGPURegistryTest, EightWeightSkinning_HasSecondSkinningBindings)
 {
@@ -398,6 +427,86 @@ TEST_F(MeshGPURegistryTest, EightWeightSkinning_HasSecondSkinningBindings)
     ASSERT_TRUE(m_registry.TryGetDrawableBindings(*entry, bindings));
     EXPECT_TRUE(bindings.joints1VB.IsValid());
     EXPECT_TRUE(bindings.weights1VB.IsValid());
+}
+
+// --- MeshVertexFlags: the layout rule of a mesh's streams, with no device ---
+
+namespace
+{
+// Three vertices with zero tangents and no optional stream.
+Mesh MakeBareTriangle()
+{
+    Mesh mesh{};
+    mesh.Vertices.resize(3);
+    mesh.Indices = {0, 1, 2};
+    return mesh;
+}
+} // namespace
+
+TEST(MeshVertexFlags, AMeshWithNoAdmittedLevelHasNoLayout)
+{
+    Mesh mesh = MakeBareTriangle();
+    mesh.Color0.assign(3 * 4, 0.5f);
+    mesh.Indices.clear();
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::None);
+}
+
+TEST(MeshVertexFlags, AFiniteColorStreamAddsColor)
+{
+    Mesh mesh = MakeBareTriangle();
+    mesh.Color0.assign(3 * 4, 0.5f);
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor);
+}
+
+TEST(MeshVertexFlags, AColorStreamWithANonFiniteValueAddsNoColor)
+{
+    Mesh mesh = MakeBareTriangle();
+    mesh.Color0.assign(3 * 4, 0.5f);
+    mesh.Color0[5] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::StandardMesh);
+}
+
+TEST(MeshVertexFlags, ASecondUvStreamAddsUV1)
+{
+    Mesh mesh = MakeBareTriangle();
+    mesh.TexCoords1.assign(3 * 2, 0.25f);
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasUV1);
+}
+
+TEST(MeshVertexFlags, AnExtraUvStreamAddsOnlyItsOwnFlag)
+{
+    Mesh mesh = MakeBareTriangle();
+    mesh.ExtraTexCoords.resize(3);
+    mesh.ExtraTexCoords[2].assign(3 * 2, 0.25f);
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasUV4);
+}
+
+TEST(MeshVertexFlags, OnlyANonZeroTangentAddsTangent)
+{
+    Mesh mesh = MakeBareTriangle();
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::StandardMesh);
+    mesh.Vertices[2].Tangent[1] = 1.0f;
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::StandardMeshWithTangent);
+}
+
+TEST(MeshVertexFlags, OneSkinSetAddsSkinned)
+{
+    Mesh mesh = MakeBareTriangle();
+    mesh.Skinned = true;
+    mesh.Joints0.assign(3 * 4, 1);
+    mesh.Weights0.assign(3 * 4, 0.25f);
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::SkinnedMesh);
+}
+
+TEST(MeshVertexFlags, TwoSkinSetsAddTheSecondJointsAndWeights)
+{
+    Mesh mesh = MakeBareTriangle();
+    mesh.Skinned = true;
+    mesh.Joints0.assign(3 * 4, 1);
+    mesh.Weights0.assign(3 * 4, 0.125f);
+    mesh.Joints1.assign(3 * 4, 2);
+    mesh.Weights1.assign(3 * 4, 0.125f);
+    EXPECT_EQ(MeshVertexFlags(mesh, ResolveMeshLODGeometry(mesh)), VertexAttributeFlags::StandardMesh | VertexAttributeFlags::Skinned8);
 }
 
 TEST_F(MeshGPURegistryTest, UnregisterSubmesh_RemovesRuntimeKey)
@@ -1062,4 +1171,81 @@ TEST_F(MeshGPURegistryTest, UploadedStreamBytesMatchTheMeshLayout)
         ExpectStreamBytes(*m_device, "joints1", bindings.joints1VB, entry->joints1SubAlloc, BytesOf(mesh.Joints1));
         ExpectStreamBytes(*m_device, "weights1", bindings.weights1VB, entry->weights1SubAlloc, BytesOf(mesh.Weights1));
     }
+}
+
+// The model's material state writes each submesh entry's FollowMaterial: the material a part with no
+// material of its own draws.
+TEST_F(MeshGPURegistryTest, KeepModelMaterialsWritesEachEntrysFollowMaterial)
+{
+    const GUID model = GUID::Generate();
+    const MeshGPUHandle first = m_registry.RegisterSubmesh({model, 0}, MakeTriangleMesh());
+    const MeshGPUHandle second = m_registry.RegisterSubmesh({model, 1}, MakeTriangleMesh());
+    const GUID bark = GUID::Generate();
+
+    auto state = std::make_shared<ModelMaterialState>();
+    state->FollowMaterials = {bark, GUID::Null()};
+    m_registry.KeepModelMaterials(model, state);
+
+    EXPECT_EQ(m_registry.Find(first)->FollowMaterial, bark);
+    EXPECT_TRUE(m_registry.Find(second)->FollowMaterial.IsNull()) << "a submesh with no file material follows nothing";
+    EXPECT_EQ(m_registry.FindModelMaterials(model), state);
+}
+
+// A re-upload of changed geometry into the same handle keeps the entry's follow material.
+TEST_F(MeshGPURegistryTest, AReuploadKeepsTheFollowMaterial)
+{
+    const GUID model = GUID::Generate();
+    const MeshGPUHandle handle = m_registry.RegisterSubmesh({model, 0}, MakeTriangleMesh());
+    const GUID bark = GUID::Generate();
+    auto state = std::make_shared<ModelMaterialState>();
+    state->FollowMaterials = {bark};
+    m_registry.KeepModelMaterials(model, state);
+
+    Mesh changed = MakeTriangleMesh();
+    changed.Vertices[0].Position[1] = 2.0f;
+    ASSERT_EQ(m_registry.RegisterSubmesh({model, 0}, changed), handle);
+    EXPECT_EQ(m_registry.Find(handle)->FollowMaterial, bark);
+}
+
+// A changed follow material raises the reload event, so extraction rebuilds the parts that draw it.
+// The first write onto fresh entries raises nothing: no part has drawn them yet.
+TEST_F(MeshGPURegistryTest, AChangedFollowMaterialRaisesTheReloadEvent)
+{
+    const GUID model = GUID::Generate();
+    (void)m_registry.RegisterSubmesh({model, 0}, MakeTriangleMesh());
+    int notifications = 0;
+    auto token = m_registry.SubscribeReload([&](const GUID&) { ++notifications; });
+
+    auto bark = std::make_shared<ModelMaterialState>();
+    bark->FollowMaterials = {GUID::Generate()};
+    m_registry.KeepModelMaterials(model, bark);
+    EXPECT_EQ(notifications, 0);
+
+    m_registry.KeepModelMaterials(model, bark);
+    EXPECT_EQ(notifications, 0) << "the same follow material is no change";
+
+    auto stone = std::make_shared<ModelMaterialState>();
+    stone->FollowMaterials = {GUID::Generate()};
+    m_registry.KeepModelMaterials(model, stone);
+    EXPECT_EQ(notifications, 1);
+}
+
+// An entry that had no follow material and gains one (a reload of a file that adds the material) raises the
+// reload event: a part of that submesh drew nothing and has to be rebuilt to draw.
+TEST_F(MeshGPURegistryTest, AFollowMaterialGainedAfterTheFirstWriteRaisesTheReloadEvent)
+{
+    const GUID model = GUID::Generate();
+    (void)m_registry.RegisterSubmesh({model, 0}, MakeTriangleMesh());
+    int notifications = 0;
+    auto token = m_registry.SubscribeReload([&](const GUID&) { ++notifications; });
+
+    auto none = std::make_shared<ModelMaterialState>();
+    none->FollowMaterials = {GUID::Null()};
+    m_registry.KeepModelMaterials(model, none);
+    EXPECT_EQ(notifications, 0);
+
+    auto gained = std::make_shared<ModelMaterialState>();
+    gained->FollowMaterials = {GUID::Generate()};
+    m_registry.KeepModelMaterials(model, gained);
+    EXPECT_EQ(notifications, 1);
 }

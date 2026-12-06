@@ -81,18 +81,26 @@ void EditorComponentTraitsRegistry::Register(ECS::ComponentTypeId typeId, Editor
     }
 
     std::lock_guard<std::mutex> lock(m_Mutex);
-    m_Traits[typeId] = std::move(traits);
-    m_ModuleOwners[typeId] = ECS::GetActiveRegistrationModule();
-    m_Snapshot = std::make_shared<const Entries>(m_Traits.begin(), m_Traits.end());
+    m_Traits.InsertOrAssign(typeId, Entry{std::move(traits), ECS::GetActiveRegistrationModule()});
+    RebuildSnapshotLocked();
+}
+
+void EditorComponentTraitsRegistry::RebuildSnapshotLocked()
+{
+    auto entries = std::make_shared<Entries>();
+    entries->reserve(m_Traits.Size());
+    for (const auto& [typeId, entry] : m_Traits)
+        entries->emplace_back(typeId, entry.Traits);
+    m_Snapshot = std::move(entries);
 }
 
 bool EditorComponentTraitsRegistry::TryGet(ECS::ComponentTypeId typeId, EditorComponentTraits& outTraits) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    const auto it = m_Traits.find(typeId);
-    if (it == m_Traits.end())
+    const Entry* entry = m_Traits.Find(typeId);
+    if (!entry)
         return false;
-    outTraits = it->second;
+    outTraits = entry->Traits;
     return true;
 }
 
@@ -101,9 +109,9 @@ std::string EditorComponentTraitsRegistry::UntitledNameOf(const std::vector<ECS:
     std::lock_guard<std::mutex> lock(m_Mutex);
     for (const ECS::ComponentTypeId type : types)
     {
-        const auto it = m_Traits.find(type);
-        if (it != m_Traits.end() && !it->second.UntitledName.empty())
-            return it->second.UntitledName;
+        const Entry* entry = m_Traits.Find(type);
+        if (entry && !entry->Traits.UntitledName.empty())
+            return entry->Traits.UntitledName;
     }
     return {};
 }
@@ -117,10 +125,10 @@ bool EditorComponentTraitsRegistry::TryGetSectionHost(ECS::ComponentTypeId hoste
     std::vector<std::pair<ECS::ComponentTypeId, EditorComponentTraits>> hosts;
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        for (const auto& [typeId, traits] : m_Traits)
+        for (const auto& [typeId, entry] : m_Traits)
         {
-            if (traits.HostsInspectorSection)
-                hosts.emplace_back(typeId, traits);
+            if (entry.Traits.HostsInspectorSection)
+                hosts.emplace_back(typeId, entry.Traits);
         }
     }
     for (auto& [typeId, traits] : hosts)
@@ -141,15 +149,29 @@ std::shared_ptr<const EditorComponentTraitsRegistry::Entries> EditorComponentTra
     return m_Snapshot;
 }
 
+std::size_t EditorComponentTraitsRegistry::PurgeModuleRegistrations(std::string_view moduleId,
+                                                                    std::uint64_t generation)
+{
+    if (moduleId.empty())
+        return 0;
+    std::lock_guard<std::mutex> registration(m_RegistrationMutex);
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    const std::size_t purged = m_Traits.EraseIf([moduleId, generation](ECS::ComponentTypeId, const Entry& entry)
+                                                { return entry.Module.Matches(moduleId, generation); });
+    if (purged > 0)
+        RebuildSnapshotLocked();
+    return purged;
+}
+
 void EditorComponentTraitsRegistry::AppendModulePins(std::string_view moduleId,
                                                      std::vector<std::string>& outPins) const
 {
     if (moduleId.empty())
         return;
     std::lock_guard<std::mutex> lock(m_Mutex);
-    for (const auto& [typeId, stamp] : m_ModuleOwners)
+    for (const auto& [typeId, entry] : m_Traits)
     {
-        if (stamp.ModuleId == moduleId)
+        if (entry.Module.ModuleId == moduleId)
             outPins.push_back("component traits '" + ComponentDisplayName(typeId) + "'");
     }
 }

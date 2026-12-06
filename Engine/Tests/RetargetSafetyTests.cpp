@@ -80,8 +80,8 @@ uint32 CreateLine2BoneSkeleton()
     }
     skel->SkinJointCount = 2;
     skel->JointNodes = { 0, 1 };
-    skel->BoneNameLookup[HashStringId("Hips")] = 0;
-    skel->BoneNameLookup[HashStringId("Spine")] = 1;
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Hips"), 0);
+    skel->BoneNameLookup.insert_or_assign(HashStringId("Spine"), 1);
     return id;
 }
 
@@ -156,8 +156,8 @@ struct SafetySetup
     {
         PopulateMinimalRig(SrcRig);
         PopulateMinimalRig(TgtRig);
-        Map.SetSourceRigRef(SrcRig.GetGUID());
-        Map.SetTargetRigRef(TgtRig.GetGUID());
+        Map.SetSourceModelRef(::GameEngine::GUID::Generate());
+        Map.SetTargetModelRef(::GameEngine::GUID::Generate());
         AutoCreateRetargetMap(SrcRig, TgtRig, Map);
         SrcSkelId = CreateLine2BoneSkeleton();
         TgtSkelId = CreateLine2BoneSkeleton();

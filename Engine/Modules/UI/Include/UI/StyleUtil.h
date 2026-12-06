@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace GameEngine {
 
@@ -18,6 +19,10 @@ void SetShown(UIElement& element, bool shown);
 
 /// Adds `className` to `element` when `present` is true and removes it when it is false.
 void SetClassPresent(UIElement& element, const std::string& className, bool present);
+
+/// Gives `element` the class `className` in place of each class that is `prefix` followed by digits
+/// only, a size step such as "modal-window-480". Other classes with the prefix stay.
+void ReplaceNumberedClass(UIElement& element, std::string_view prefix, const std::string& className);
 
 } // namespace UIUtil
 } // namespace GameEngine

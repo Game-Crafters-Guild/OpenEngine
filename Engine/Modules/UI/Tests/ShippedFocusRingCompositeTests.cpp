@@ -37,6 +37,7 @@
 #include "IsolatedUIFixture.h"
 
 #include "Core/ApplicationPaths.h"
+#include "UI/Controls/Dropdown.h"
 #include "UI/ResolvedStyle.h"
 #include "UI/UIPrimitive.h"
 #include "UI/UIStyle.h"
@@ -100,47 +101,58 @@ std::string BuildShippedCss(const std::vector<const char*>& sheets, const char* 
     return css;
 }
 
-// The ring is identified by the CASCADE's answer for outline-color and
-// outline-width, never by where it sits — a test about the ring's geometry
-// cannot use that geometry to find it.
-//
-// "Transparent fill and stroked on all four edges" is NOT enough here, and the
-// difference is not academic: it is what ShippedFocusRingTests can afford
-// because its button is opaque. Every button under test in this file is
-// `.secondary`, whose background-color is transparent (Button.css), so the
-// button's OWN bordered box satisfies that predicate and is emitted FIRST. A
-// search on it returns the border box — which sits exactly inside every clip
-// and never reaches a sibling, so both defects in this file report clean.
-std::optional<UIPrimitive> FindRing(const IsolatedUIFixture& fx, const std::string& id)
+// Everything `element` emitted this frame, in emission order.
+std::vector<UIPrimitive> PrimitivesOf(const IsolatedUIFixture& fx, const GameEngine::UIElement& element)
 {
-    const GameEngine::ResolvedStyle* style = fx.Style(id);
-    if (!style || style->Visual.OutlineStyle == GameEngine::BorderStyle::None)
+    std::vector<UIPrimitive> out;
+    for (uint16_t index = 0;; ++index)
+    {
+        const UIPrimitive* primitive = fx.Manager().PeekPrimitiveForTesting(element, index);
+        if (!primitive)
+            break;
+        out.push_back(*primitive);
+    }
+    return out;
+}
+
+// The ring is found by the cascade's outline color and width, never by its position: the bordered box of a
+// transparent `.secondary` button also paints only a stroke, and it is emitted first.
+std::optional<UIPrimitive> FindRingOf(const IsolatedUIFixture& fx, const GameEngine::UIElement& element)
+{
+    const GameEngine::ResolvedStyle& style = element.GetResolvedStyle();
+    if (style.Visual.OutlineStyle == GameEngine::BorderStyle::None)
         return std::nullopt;
 
     const uint32_t argb =
-        style->Visual.HasOutlineColor ? style->Visual.OutlineColor : style->Visual.Color;
+        style.Visual.HasOutlineColor ? style.Visual.OutlineColor : style.Visual.Color;
     const uint32_t wanted = GameEngine::UI::PackFromARGB(argb);
     // Content scale is 1.0 in every fixture here, so the resolved logical width
     // is also the physical one.
-    const float width = style->Visual.OutlineWidth;
+    const float width = style.Visual.OutlineWidth;
 
-    for (const UIPrimitive& p : fx.Primitives(id))
+    for (const UIPrimitive& primitive : PrimitivesOf(fx, element))
     {
-        if (GameEngine::UI::GetMode(p.ModeAndFlags) != PrimitiveMode::Rect)
+        if (GameEngine::UI::GetMode(primitive.ModeAndFlags) != PrimitiveMode::Rect)
             continue;
-        if ((p.FillColor & 0xFF000000u) != 0u)
+        if ((primitive.FillColor & 0xFF000000u) != 0u)
             continue; // the ring paints its stroke and nothing else
-        if (p.BorderColor != wanted)
+        if (primitive.BorderColor != wanted)
             continue; // outline-color, from the cascade
-        const bool allEdges = std::abs(p.BorderWidths[0] - width) < 0.01f &&
-                              std::abs(p.BorderWidths[1] - width) < 0.01f &&
-                              std::abs(p.BorderWidths[2] - width) < 0.01f &&
-                              std::abs(p.BorderWidths[3] - width) < 0.01f;
+        const bool allEdges = std::abs(primitive.BorderWidths[0] - width) < 0.01f &&
+                              std::abs(primitive.BorderWidths[1] - width) < 0.01f &&
+                              std::abs(primitive.BorderWidths[2] - width) < 0.01f &&
+                              std::abs(primitive.BorderWidths[3] - width) < 0.01f;
         if (!allEdges)
             continue; // outline-width, from the cascade
-        return p;
+        return primitive;
     }
     return std::nullopt;
+}
+
+std::optional<UIPrimitive> FindRing(const IsolatedUIFixture& fx, const std::string& id)
+{
+    const GameEngine::UIElement* element = fx.Element(id);
+    return element ? FindRingOf(fx, *element) : std::nullopt;
 }
 
 // A filled Rect with any visible alpha — what a sibling's background paints,
@@ -377,4 +389,243 @@ TEST(ShippedFocusRingComposite, AdjacentViewButtonDoesNotPaintOverTheRing)
            "next box cover the band. Sibling fill alpha 0x" << std::hex
         << ((neighbourFill->FillColor >> 24) & 0xFFu) << std::dec
         << " (0xFF would erase the band outright; anything lower tints it)";
+}
+
+// ---------------------------------------------------------------------------
+// 3. A dropdown's plate, and the surfaces that restyle a dropdown
+// ---------------------------------------------------------------------------
+//
+// The header paints the plate after the dropdown's root, so the ring is on the header, not on the root. It is
+// inside the header, so a row or a scroll view does not cut it, and it never lies over the value text or the arrow.
+
+namespace
+{
+
+// Concatenated into one sheet, a later rule wins a tie. The control sheet comes
+// first, because in the editor every host sheet wins its ties with a control sheet.
+std::vector<const char*> DropdownSheets(const char* hostSheet)
+{
+    std::vector<const char*> sheets = {"theme/tokens.css", "controls/Dropdown.css", "theme/widgets.css"};
+    if (hostSheet)
+        sheets.push_back(hostSheet);
+    return sheets;
+}
+
+const GameEngine::UIElement* FindWithClass(const GameEngine::UIElement& root, const char* className)
+{
+    if (root.HasClass(className))
+        return &root;
+    for (const auto& child : root.GetChildren())
+    {
+        if (!child)
+            continue;
+        if (const GameEngine::UIElement* found = FindWithClass(*child, className))
+            return found;
+    }
+    return nullptr;
+}
+
+// Content scale is 1.0 here, so the layout rect is also the physical one.
+PhysicalRect LayoutRectOf(const GameEngine::UIElement& element)
+{
+    return {element.GetLayoutX(), element.GetLayoutY(), element.GetLayoutWidth(), element.GetLayoutHeight()};
+}
+
+// The ring's edges snap to whole pixels, so a ring may pass a fractional box edge by up to half a pixel.
+bool Contains(const PhysicalRect& outer, const PhysicalRect& inner)
+{
+    constexpr float kTolerancePx = 0.5f;
+    return inner.X >= outer.X - kTolerancePx && inner.Y >= outer.Y - kTolerancePx &&
+           inner.X + inner.W <= outer.X + outer.W + kTolerancePx &&
+           inner.Y + inner.H <= outer.Y + outer.H + kTolerancePx;
+}
+
+// True when a descendant of `element` paints an opaque fill over `ring`.
+bool PaintsOverRing(const IsolatedUIFixture& fx, const GameEngine::UIElement& element, const PhysicalRect& ring)
+{
+    for (const auto& child : element.GetChildren())
+    {
+        if (!child)
+            continue;
+        for (const UIPrimitive& primitive : PrimitivesOf(fx, *child))
+        {
+            const bool filled = GameEngine::UI::GetMode(primitive.ModeAndFlags) == PrimitiveMode::Rect &&
+                                (primitive.FillColor & 0xFF000000u) != 0u;
+            if (filled && Intersects(RectOf(primitive), ring))
+                return true;
+        }
+        if (PaintsOverRing(fx, *child, ring))
+            return true;
+    }
+    return false;
+}
+
+// Gives the dropdown #target a value and keyboard focus, then checks the ring on
+// its header: drawn, inside the header, not under a later fill, and clear of the
+// value text and the arrow.
+void ExpectDropdownRingOnItsPlate(IsolatedUIFixture& fx)
+{
+    auto* dropdown = dynamic_cast<GameEngine::Dropdown*>(fx.Element("target"));
+    ASSERT_NE(dropdown, nullptr) << "#target is not a Dropdown";
+    dropdown->SetOptionsFromLabels({"Highest quality", "Low"}, 0);
+    fx.Settle();
+    fx.FocusViaTab();
+    ASSERT_EQ(fx.Manager().GetFocusedElementId(), "target") << "Tab must reach the dropdown";
+    ASSERT_TRUE(fx.Manager().IsFocusViaKeyboard()) << "Tab focus is keyboard focus";
+
+    const GameEngine::UIElement* header = FindWithClass(*dropdown, "dropdown-header");
+    ASSERT_NE(header, nullptr);
+    if (const auto rootRing = FindRing(fx, "target"))
+        EXPECT_FALSE(PaintsOverRing(fx, *dropdown, RectOf(*rootRing)))
+            << "the header's plate paints over the ring on the dropdown's root";
+    const auto ring = FindRingOf(fx, *header);
+    ASSERT_TRUE(ring.has_value()) << "keyboard focus must draw a ring on the dropdown's header";
+    const PhysicalRect ringRect = RectOf(*ring);
+    EXPECT_TRUE(Contains(LayoutRectOf(*header), ringRect)) << "the ring lies outside the header, where a row can cut it";
+    EXPECT_FALSE(PaintsOverRing(fx, *header, ringRect)) << "a part of the header paints over the ring";
+
+    const float width = header->GetResolvedStyle().Visual.OutlineWidth;
+    const PhysicalRect inside{ringRect.X + width, ringRect.Y + width, ringRect.W - 2.0f * width,
+                              ringRect.H - 2.0f * width};
+    for (const char* part : {"dropdown-header-label", "dropdown-chevron"})
+    {
+        const GameEngine::UIElement* element = FindWithClass(*header, part);
+        ASSERT_NE(element, nullptr) << part;
+        if (element->GetResolvedStyle().Layout.DisplayMode == GameEngine::DisplayMode::None)
+            continue;
+        EXPECT_TRUE(Contains(inside, LayoutRectOf(*element)))
+            << "the ring lies over the " << part << ": ring " << ringRect.X << "," << ringRect.Y << " " << ringRect.W
+            << "x" << ringRect.H
+            << " width " << width << ", part " << element->GetLayoutX() << "," << element->GetLayoutY() << " "
+            << element->GetLayoutWidth() << "x" << element->GetLayoutHeight();
+    }
+}
+
+constexpr char kDropdownGeometryCss[] = R"(
+#root { display: flex; flex-direction: column; width: 400px; height: 200px; padding: 20px; }
+#target { width: 160px; }
+)";
+
+} // namespace
+
+TEST(ShippedFocusRingComposite, ADropdownRingsOnItsPlateClearOfItsTextAndArrow)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets(nullptr), kDropdownGeometryCss,
+                            R"(<uielement id="root"><Dropdown id="target"/></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+// A settings page's dropdown: the root has no border and no plate of its own.
+TEST(ShippedFocusRingComposite, ASettingsRowDropdownRingsOnItsPlate)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets("panels/SettingsPanel.css"), kDropdownGeometryCss,
+                            R"(<uielement id="root"><uielement class="settings-row">
+                                 <Dropdown id="target" class="settings-row-field"/>
+                               </uielement></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+TEST(ShippedFocusRingComposite, AnInspectorRowDropdownRingsOnItsPlate)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets("theme/inspector.css"), kDropdownGeometryCss,
+                            R"(<uielement id="root"><uielement class="inspector-field">
+                                 <Dropdown id="target" class="inspector-dropdown"/>
+                               </uielement></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+// The texture swizzle strip: narrow dropdowns with the tightest padding of the inspector.
+TEST(ShippedFocusRingComposite, ASwizzleStripDropdownRingsOnItsPlate)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets("theme/inspector.css"), kDropdownGeometryCss,
+                            R"(<uielement id="root"><uielement class="inspector-field">
+                                 <uielement class="inspector-swizzle-strip"><uielement class="inspector-swizzle-cell">
+                                   <Dropdown id="target" class="inspector-dropdown inspector-swizzle-enum"/>
+                                 </uielement></uielement>
+                               </uielement></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+// A panel search's filter: the smallest dropdown header, 16 x 18 px with an 8 px arrow and no label.
+TEST(ShippedFocusRingComposite, APanelSearchFilterDropdownRingsOnItsPlate)
+{
+    constexpr char kSearchGeometryCss[] = R"(
+#root { display: flex; flex-direction: column; width: 400px; height: 200px; padding: 20px; }
+#bar { position: relative; width: 240px; height: 26px; }
+)";
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets(nullptr), kSearchGeometryCss,
+                            R"(<uielement id="root"><uielement id="bar" class="panel-search-bar">
+                                 <Dropdown id="target" class="panel-search-filter"/>
+                               </uielement></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+// The Hierarchy's render layer dropdown: a 20 px header in a tree row.
+TEST(ShippedFocusRingComposite, AHierarchyRowDropdownRingsOnItsPlate)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets("theme/views.css"), kDropdownGeometryCss,
+                            R"(<uielement id="root"><uielement class="tree"><uielement class="tree-item">
+                                 <Dropdown id="target" class="hierarchy-render-layer-dropdown"/>
+                               </uielement></uielement></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+TEST(ShippedFocusRingComposite, TheVisualProfilerBudgetDropdownRingsOnItsPlate)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets("panels/VisualProfilerPanel.css"), kDropdownGeometryCss,
+                            R"(<uielement id="root"><Dropdown id="target" class="visual-profiler-budget-dropdown"/></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+TEST(ShippedFocusRingComposite, TheScriptEditorTextScaleDropdownRingsOnItsPlate)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets(nullptr), kDropdownGeometryCss,
+                            R"(<uielement id="root"><Dropdown id="target" class="script-editor-text-scale-dropdown"/></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+// A graph node's dropdown at the lowest zoom: a header about 10 px tall with no vertical padding.
+TEST(ShippedFocusRingComposite, AGraphNodeDropdownAtTheLowestZoomRingsClearOfItsText)
+{
+    constexpr char kGraphGeometryCss[] = R"(
+#root { display: flex; flex-direction: column; width: 400px; height: 200px; }
+#layer { --length-scale: 0.585; }
+#host { position: absolute; left: 20px; top: 20px; width: 64px; height: 10.5px; }
+)";
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets("theme/node-graph.css"), kGraphGeometryCss,
+                            R"(<uielement id="root"><uielement id="layer" class="graph-node-layer graph-z0">
+                                 <uielement id="host" class="graph-inline-editors graph-node-detail">
+                                   <Dropdown id="target" class="graph-inline-field graph-node-detail"/>
+                                 </uielement>
+                               </uielement></uielement>)");
+    ExpectDropdownRingOnItsPlate(fx);
+}
+
+// The graph's variable type dropdown has its own focus look, the accent border of its plate, so a ring
+// would mark the focus twice.
+TEST(ShippedFocusRingComposite, TheGraphVariableTypeDropdownShowsOnlyItsOwnFocusLook)
+{
+    IsolatedUIFixture fx;
+    REQUIRE_SHIPPED_FIXTURE(fx, DropdownSheets("theme/node-graph.css"), kDropdownGeometryCss,
+                            R"(<uielement id="root"><Dropdown id="target" class="node-graph-variable-type"/></uielement>)");
+    fx.FocusViaTab();
+    ASSERT_EQ(fx.Manager().GetFocusedElementId(), "target") << "Tab must reach the dropdown";
+    ASSERT_TRUE(fx.Manager().IsFocusViaKeyboard());
+    const GameEngine::UIElement* header = FindWithClass(*fx.Element("target"), "dropdown-header");
+    ASSERT_NE(header, nullptr);
+    ASSERT_NE(header->GetResolvedStyle().Visual.BorderColor.Top & 0xFF000000u, 0u)
+        << "instrument: the focused plate must show its own accent border";
+    EXPECT_FALSE(FindRingOf(fx, *header).has_value())
+        << "the variable type dropdown draws a ring over its own focus look";
+    EXPECT_FALSE(FindRing(fx, "target").has_value())
+        << "the variable type dropdown draws a ring over its own focus look";
 }

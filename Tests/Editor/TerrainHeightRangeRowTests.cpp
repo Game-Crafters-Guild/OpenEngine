@@ -23,6 +23,7 @@
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
+#include "UIElementSearch.h"
 
 #include <functional>
 #include <string>
@@ -33,16 +34,7 @@ using namespace GameEngine;
 namespace
 {
 
-template<typename T>
-T* FindFirst(UIElement& element)
-{
-    if (auto* found = dynamic_cast<T*>(&element))
-        return found;
-    for (const auto& child : element.GetChildren())
-        if (T* found = FindFirst<T>(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 // The inspector row whose label reads `text`: the row is the label's cell's parent.
 UIElement* FindRow(UIElement& element, const std::string& text)

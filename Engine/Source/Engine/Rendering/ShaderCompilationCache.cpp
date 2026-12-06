@@ -31,6 +31,38 @@ ShaderSourceKey MakeShaderSourceKey(const std::string& surfaceShaderPath,
         ShaderComposer::ShaderLocalDirectory(surfaceShaderPath, vertexModifierPath, materialDir).lexically_normal()};
 }
 
+MaterialDocument CompileSpecDocument(const MaterialCompileSpec& spec)
+{
+    MaterialDocument doc{};
+    doc.surfaceShader = spec.surfaceShaderPath;
+    doc.lightingModel = spec.lightingModel;
+    doc.vertexModifier = spec.vertexModifierPath;
+    doc.customVertexShader = spec.customVertexShader;
+    // Keyword strings reconstitute the GE_USER_ defines on the cache-driven path;
+    // without them a cache-miss recompile would hash-as-keyworded but compile
+    // define-less.
+    doc.keywords = spec.userKeywords;
+    if (spec.alphaTest)
+        doc.alphaMode = MaterialAlphaMode::Mask;
+    // The relief march is derived from a bound height slot on a surface that declares one, so the
+    // derived decision reaches the build as that binding. The build reads only that the slot is
+    // bound, never the reference, so the value names what it stands for.
+    if (spec.parallax)
+        doc.textures[Rendering::kParallaxHeightMapSlot] = "<height binding carried by the compile spec>";
+    return doc;
+}
+
+std::filesystem::path CompileBuildMaterialPath(const Rendering::MaterialBuildContext& buildContext,
+                                               const ShaderCacheKey& key,
+                                               const std::filesystem::path& materialAssetPath)
+{
+    // A material with no asset path builds at a stand-in path under the cache root, a directory with
+    // no shaders, so its parent never resolves a surface ahead of the project, package and engine roots.
+    if (!materialAssetPath.empty())
+        return materialAssetPath;
+    return buildContext.CacheRoot / "Synthetic" / ("cache_" + std::to_string(key.VariantKey.Hash()) + ".material");
+}
+
 std::shared_ptr<SharedShaderVariant> ShaderCompilationCache::GetOrCompile(
     const ShaderCacheKey& key,
     const MaterialCompileSpec& spec,
@@ -120,26 +152,11 @@ std::shared_ptr<SharedShaderVariant> ShaderCompilationCache::GetOrCompile(
         return result;
     };
 
-    MaterialDocument doc{};
-    doc.surfaceShader = spec.surfaceShaderPath;
-    doc.lightingModel = spec.lightingModel;
-    doc.vertexModifier = spec.vertexModifierPath;
-    doc.customVertexShader = spec.customVertexShader;
-    // Keyword strings reconstitute the GE_USER_ defines on the cache-driven path;
-    // without them a cache-miss recompile would hash-as-keyworded but compile
-    // define-less.
-    doc.keywords = spec.userKeywords;
-    if (spec.alphaTest)
-        doc.alphaMode = MaterialAlphaMode::Mask;
-    // The relief march is derived from a bound height slot on a surface that declares one, so the
-    // derived decision reaches the build as that binding. The build reads only that the slot is
-    // bound, never the reference, so the value names what it stands for.
     assert(spec.parallax ==
                Rendering::HasKeyword(key.VariantKey.materialKeywords, Rendering::MaterialKeyword::Parallax) &&
            "the compile spec's parallax decision and the key's Parallax bit disagree: derive both where the "
            "registration key is derived");
-    if (spec.parallax)
-        doc.textures[Rendering::kParallaxHeightMapSlot] = "<height binding carried by the compile spec>";
+    MaterialDocument doc = CompileSpecDocument(spec);
 
     // The requesting material's own path anchors the build's diagnostics (an
     // unresolved surface names the material dir it probed). It cannot change
@@ -150,20 +167,8 @@ std::shared_ptr<SharedShaderVariant> ShaderCompilationCache::GetOrCompile(
             || key.Source.MaterialDirectory == materialAssetPath.parent_path().lexically_normal())
            && "a directory-local key compiled for a material in another directory: build the key with "
               "MakeShaderSourceKey from this material's asset path");
-    // A material with no asset path still needs a non-empty stand-in path
-    // (generated-package naming, debug names). Anchor
-    // it under the CACHE root — a directory that contains no shaders — so its
-    // parent can never masquerade as a materialDir and shadow the
-    // project/package/engine resolution chain. (Anchoring it under
-    // AdapterShaderDir made engine surfaces resolve "through the material dir"
-    // while PROJECT-side surfaces silently missed — the copied-project-root
-    // portability bug.) ShaderComposer::ResolveShaderReference treats the
-    // stand-in's nonexistent parent as a miss and walks the real roots.
     namespace fs = std::filesystem;
-    const fs::path syntheticPath =
-        buildContext.CacheRoot / "Synthetic" /
-        ("cache_" + std::to_string(key.VariantKey.Hash()) + ".material");
-    const fs::path buildMaterialPath = materialAssetPath.empty() ? syntheticPath : materialAssetPath;
+    const fs::path buildMaterialPath = CompileBuildMaterialPath(buildContext, key, materialAssetPath);
 
     auto reportFailure = [&](const std::vector<std::string>& errors)
     {

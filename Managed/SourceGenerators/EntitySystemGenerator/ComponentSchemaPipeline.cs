@@ -185,6 +185,7 @@ namespace GameEngine.SourceGenerators
         private const ushort kUInt8 = 6, kUInt16 = 7, kUInt32 = 8, kUInt64 = 9;
         private const ushort kFloat = 10, kDouble = 11;
         private const ushort kVec2 = 12, kVec3 = 13, kVec4 = 14, kQuat = 15, kColor = 17, kRenderLayerMask = 22;
+        private const ushort kWorldPosition = 23;
         private const ushort kAssetGuid = 18;
 
         // The engine's AssetType::Prefab, which ECSABI.h names GE_ECS_ASSET_CATEGORY_PREFAB.
@@ -236,6 +237,7 @@ namespace GameEngine.SourceGenerators
                     "System.Numerics.Vector4" => kVec4,
                     "System.Numerics.Quaternion" => kQuat,
                     "GameEngine.Scripting.RenderLayerMask" => kRenderLayerMask,
+                    "GameEngine.Scripting.WorldPosition" => kWorldPosition,
                     _ => (ushort)0, // unknown composite: occupies space, not schema-representable
                 };
                 return new TypeLayout(nested.Size, nested.Alignment, fieldType);

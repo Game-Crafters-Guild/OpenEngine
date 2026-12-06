@@ -76,8 +76,9 @@ TEST_F(FoldedPathIndexTest, PathAbsentFromTheTreeDoesNotResolve)
 
 TEST(FoldedPathIndexRootTest, UnreadableRootYieldsAnEmptyIndexRatherThanThrowing)
 {
-    const fs::path missing =
-        GameEngine::TestUtils::MakeUniqueTempDirectory("ge_folded_path_index_absent");
+    const GameEngine::TestUtils::ScopedTempDir scratch(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("ge_folded_path_index_absent"));
+    const fs::path missing = scratch.Path() / "absent";
     ASSERT_FALSE(fs::exists(missing));
 
     EXPECT_TRUE(GameEngine::AssetPaths::BuildFoldedPathIndex(missing).empty());

@@ -1,12 +1,20 @@
-/* Default vertical gap between inspector property rows; Settings → UI → Inspector Row Gap updates --inspector-row-gap via stylesheet injection. */
+/* Default vertical gap, indent and label width for inspector property rows; Settings -> UI updates
+   these custom properties via stylesheet injection. */
 .inspector-panel {
 	--inspector-row-gap: 4px;
+	--inspector-row-indent: 0px;
+	--inspector-label-width: 37%;
 }
 
-/* Inspector scrollview content margins; min-width: 0 so flex children (e.g. Vector3) can shrink without clipping */
-.inspector-scrollview .scroll-content {
+/* Inspector scrollview content margins; min-width: 0 so flex children (e.g. Vector3) can shrink without clipping. */
+.inspector-scroll-content {
 	padding: 8px;
 	min-width: 0;
+}
+
+/* Hide the Inspector panel's own horizontal scrollbar. */
+.inspector-scroll-horizontal-bar {
+	display: none;
 }
 
 /* Fixed top strip (header + quick actions) lives outside ScrollView. */
@@ -554,11 +562,13 @@
 	padding-bottom: 4px;
 }
 
-/* Transform TRS rows: stacked by default; label beside X/Y/Z when .inspector-transform-wide is set from code (width >= threshold). */
+/* Transform TRS rows: the label beside X/Y/Z; stacked under it when the row gets .inspector-row-stacked from code
+   (Vector3Row: the row is too narrow for the field beside the label). The field has the Vector3 field's own frame,
+   so a stacked Transform row lies on the grid of the other stacked rows. */
 .inspector-transform-trs-row {
 	display: flex;
-	flex-direction: column;
-	align-items: stretch;
+	flex-direction: row;
+	align-items: center;
 	width: 100%;
 	min-width: 0;
 	gap: 6px;
@@ -566,60 +576,12 @@
 	box-sizing: border-box;
 }
 
-.inspector-transform-trs-row > .inspector-field-label {
-	margin-top: 4px;
-	margin-bottom: 0;
+.inspector-transform-trs-row.inspector-row-stacked {
+	flex-direction: column;
+	align-items: stretch;
 }
 
-/* Transform Vector3: no extra block margin below the strip (row spacing uses --inspector-row-gap on the row). */
-.inspector-section.inspector-section-transform .inspector-transform-trs-row > .inspector-vector3 {
-	margin-bottom: 0;
-}
-
-/* Extra space before each axis letter so the three value cells do not run up to X/Y/Z; keep a tight label→field gap. */
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field {
-	gap: 4px;
-	padding-left: 8px;
-}
-
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field > .vector3-label-y,
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field > .vector3-label-z {
-	margin-left: 12px;
-}
-
-/* X/Y/Z inputs: match .inspector-field TextInput elsewhere in this file (Transform rows omit the .inspector-field wrapper). */
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field .float-field-input {
-	min-width: 56px;
-	padding: 4px 8px;
-	border-radius: 4px;
-	background-color: #202020;
-	border-width: 1px;
-	border-color: transparent;
-	border-style: solid;
-}
-
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field {
-	min-width: 56px;
-}
-
-/* Same specificity as the block above so hover/focus win over border-color: transparent; mirrors
-   widgets.css rules for .inspector-field / .inspector-vector3 float fields. */
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field:hover .float-field-input,
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field .float-field-input:focus,
-.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field.focused .float-field-input {
-	border-color: var(--ui_color_accent);
-	color: #FFFFFF;
-}
-
-.inspector-section.inspector-section-transform.inspector-transform-wide .inspector-transform-trs-row {
-	flex-direction: row;
-	align-items: center;
-	gap: 6px;
-	/* Vertical row gap comes from the base .inspector-transform-trs-row margin-bottom, which owns it;
-	   do not restate it here. */
-}
-
-.inspector-section.inspector-section-transform.inspector-transform-wide .inspector-transform-trs-row > .inspector-field-label {
+.inspector-section.inspector-section-transform .inspector-transform-trs-row > .inspector-field-label {
 	display: flex;
 	align-items: center;
 	flex: 0 1 108px;
@@ -633,10 +595,48 @@
 	align-self: center;
 }
 
-.inspector-section.inspector-section-transform.inspector-transform-wide .inspector-transform-trs-row > .inspector-vector3 {
+/* Stacked, the label keeps its width and limits: the row reads them to decide (Vector3Row). */
+.inspector-section.inspector-section-transform .inspector-transform-trs-row.inspector-row-stacked > .inspector-field-label {
+	display: block;
+	flex: 0 0 auto;
+	height: auto;
+	min-height: 0;
+	margin-top: 4px;
+	align-self: flex-start;
+}
+
+/* Transform Vector3: no extra block margin below the strip (row spacing uses --inspector-row-gap on the row). */
+.inspector-section.inspector-section-transform .inspector-transform-trs-row > .inspector-vector3 {
 	flex: 1 1 0;
 	min-width: 0;
+	margin-bottom: 0;
 }
+
+.inspector-section.inspector-section-transform .inspector-transform-trs-row.inspector-row-stacked > .inspector-vector3 {
+	flex: 0 0 auto;
+}
+
+/* X/Y/Z inputs: match .inspector-field TextInput elsewhere in this file (Transform rows omit the .inspector-field wrapper).
+   No floor: beside the label the row keeps each box wide enough for any short form (Vector3Row), and stacked the
+   boxes share the row as in every other stacked row. */
+.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field .float-field-input {
+	padding: 4px 8px;
+	border-radius: 4px;
+	background-color: #202020;
+	border-width: 1px;
+	border-color: transparent;
+	border-style: solid;
+}
+
+/* Same specificity as the block above so hover/focus win over border-color: transparent; mirrors
+   widgets.css rules for .inspector-field / .inspector-vector3 float fields. */
+.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field:hover .float-field-input,
+.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field .float-field-input:focus,
+.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field.focused .float-field-input {
+	border-color: var(--ui_color_accent);
+	color: #FFFFFF;
+}
+
 
 .inspector-section-header-row {
 	display: flex;
@@ -1448,22 +1448,23 @@ button.flare-element-header-menu,
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row {
 	flex-wrap: nowrap;
 	align-items: center;
+	padding-left: var(--inspector-row-indent, 0px);
 }
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row.inspector-guide-row {
 	align-items: flex-start;
 }
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-label-cell {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
-/* Bare labels (no cell wrapper) still get 37% for backward compatibility */
+/* Bare labels (no cell wrapper) take the label column width. */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row > .inspector-label {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 /* Value column: field and (when present) direct toggle fill remaining space after the label. */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-field,
@@ -1478,20 +1479,21 @@ button.flare-element-header-menu,
 	width: auto;
 	max-width: none;
 }
-/* The Inspector's columns for a host outside an Inspector section: each label cell has the same width and the
-   field fills the rest. */
-.inspector-columns .inspector-row .inspector-label-cell {
-	flex: 0 0 37%;
-	width: 37%;
-	min-width: 0;
-	max-width: 37%;
+/* A Vector3 row too narrow for its field beside the label (Vector3Row): the label on one line and the field across
+   the row under it, in every host of a row. The host rules of a row are more specific, so the properties that they
+   also set are important here. Only the row gap changes: the row reads its column gap to decide. */
+.inspector-row.inspector-row-stacked {
+	flex-direction: column;
+	align-items: flex-start !important;
+	row-gap: 4px;
 }
-.inspector-columns .inspector-row .inspector-field {
-	flex: 1 1 0%;
-	min-width: 0;
-	width: auto;
-	max-width: none;
-	margin-right: 0;
+.inspector-row.inspector-row-stacked .inspector-label-cell {
+	flex: 0 0 auto !important;
+}
+.inspector-row.inspector-row-stacked .inspector-field {
+	flex: 0 0 auto !important;
+	width: 100% !important;
+	align-self: stretch !important;
 }
 /* Toggle-only value column: flex container for optional left/center/right alignment. */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-field.inspector-field-toggle {
@@ -1534,6 +1536,37 @@ button.flare-element-header-menu,
 	width: 180px;
 	text-align: left;
 	margin-right: 32px;
+}
+
+/* Single-line two-column row outside an Inspector section (ShipRuleRow, Scribe details): label
+   follows --inspector-label-width and field fills the rest. Sits after .inspector-row,
+   .inspector-label-cell and .inspector-field so each single-class rule wins at equal specificity. */
+.inspector-column-row {
+	flex-wrap: nowrap;
+	align-items: center;
+	padding-left: var(--inspector-row-indent, 0px);
+}
+
+.inspector-column-label-cell {
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
+	min-width: 0;
+	max-width: var(--inspector-label-width, 37%);
+}
+
+.inspector-column-field {
+	flex: 1 1 0%;
+	min-width: 0;
+	width: auto;
+	max-width: none;
+	margin-right: 0;
+}
+
+/* Color swatch and RGB readout on one line inside an inspector field cell. */
+.inspector-color-swatch-field {
+	flex-direction: row;
+	align-items: center;
+	gap: 6px;
 }
 
 .inspector-field.inspector-slider-with-value {
@@ -1710,6 +1743,11 @@ button.flare-element-header-menu,
 	margin-bottom: 6px;
 }
 
+/* The texture coverage note ends its block of rows: space before the next import setting. */
+.texture-coverage-notice {
+	margin-bottom: 6px;
+}
+
 .inspector-type-hint {
 	flex: 0 0 auto;
 	font-size: 13px;
@@ -1875,11 +1913,11 @@ button.flare-element-header-menu,
 .lod-submesh-foldout > .foldout-header {
 	gap: 6px;
 	padding: 4px 8px;
-	background-color: rgba(0, 0, 0, 0.13);
+	background-color: var(--ui_color_list_row_background);
 }
 
 .lod-submesh-foldout > .foldout-header:hover {
-	background-color: rgba(0, 0, 0, 0.13);
+	background-color: var(--ui_color_list_row_background);
 }
 
 .lod-submesh-foldout > .foldout-header.pressed {
@@ -1898,13 +1936,13 @@ button.flare-element-header-menu,
 
 .lod-submesh-counts {
 	flex: 0 0 auto;
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--ui_color_text_dim);
 }
 
 .lod-submesh-active {
 	flex: 0 0 auto;
-	font-size: 11px;
+	font-size: 12px;
 	color: var(--ui_color_accent_blue);
 }
 
@@ -1947,6 +1985,48 @@ button.flare-element-header-menu,
 .inspector-provenance-badge.package {
 	color: var(--ui_color_text_dim);
 	background-color: var(--ui_color_bg_selected);
+}
+
+/* State pill: where a piece of work stands (a bake). One color per kind of state, the same in every
+   panel; the pill keeps the width of its word. */
+.inspector-state-pill {
+	flex: 0 0 auto;
+	align-self: center;
+	font-size: 12px;
+	padding: 0 7px;
+	border-radius: 8px;
+}
+
+.inspector-state-pill.state-done {
+	color: var(--ui_color_state_done_text);
+	background-color: var(--ui_color_state_done_fill);
+}
+
+.inspector-state-pill.state-busy {
+	color: var(--ui_color_state_busy_text);
+	background-color: var(--ui_color_state_busy_fill);
+}
+
+.inspector-state-pill.state-waiting {
+	color: var(--ui_color_state_waiting_text);
+	background-color: var(--ui_color_state_waiting_fill);
+}
+
+.inspector-state-pill.state-attention {
+	color: var(--ui_color_state_attention_text);
+	background-color: var(--ui_color_state_attention_fill);
+}
+
+.inspector-state-pill.state-failed {
+	color: var(--ui_color_state_failed_text);
+	background-color: var(--ui_color_state_failed_fill);
+}
+
+/* A busy pill on a selected row: its fill is close to the selection highlight, so a border in the pill's mid tone
+   keeps its shape. The row sets this class with state-busy; the padding gives back the border's width. */
+.inspector-state-pill.state-busy-on-selection {
+	border: 1px solid var(--ui_color_state_busy_border);
+	padding: 0 6px;
 }
 
 /* Terrain material library cards: a .rp-foldout section per material, with the slot ID the
@@ -2126,20 +2206,21 @@ button.flare-element-header-menu,
 	flex-wrap: nowrap;
 	align-items: center;
 	margin-bottom: 0;
+	padding-left: var(--inspector-row-indent, 0px);
 }
 
 .inspector-asset-content > .inspector-row .inspector-label-cell {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 
 .inspector-asset-content > .inspector-row > .inspector-label {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 
 .inspector-asset-content > .inspector-row .inspector-field,
@@ -2239,20 +2320,21 @@ button.flare-element-header-menu,
 	flex-wrap: nowrap;
 	align-items: center;
 	margin-bottom: 0;
+	padding-left: var(--inspector-row-indent, 0px);
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row .inspector-label-cell {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row > .inspector-label {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row .inspector-field,
@@ -2427,13 +2509,6 @@ button.inspector-button.inspector-new-material-button,
 	margin-bottom: var(--inspector-row-gap);
 }
 
-/* Fix row label width so labels never wrap and rows stay single-line height. */
-.rp-foldout .settings-row-label {
-	flex: 0 0 37%;
-	width: 37%;
-	min-width: 0;
-}
-
 .rp-foldout .inspector-row {
 	flex-wrap: nowrap;
 	align-items: center;
@@ -2443,17 +2518,17 @@ button.inspector-button.inspector-new-material-button,
 }
 
 .rp-foldout .inspector-row .inspector-label-cell {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 
 .rp-foldout .inspector-row > .inspector-label {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 	white-space: nowrap;
 }
 
@@ -3050,6 +3125,7 @@ button.inspector-button.inspector-new-material-button,
    minimum follows the Script Editor line height, which would make each row 1px taller than theirs. */
 .material-inspector .inspector-row {
 	margin-bottom: var(--inspector-row-gap);
+	padding-left: var(--inspector-row-indent, 0px);
 	min-height: 0;
 }
 
@@ -3066,16 +3142,16 @@ button.inspector-button.inspector-new-material-button,
 	align-items: center;
 }
 .material-properties-foldout .material-inspector .inspector-row .inspector-label-cell {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 .material-properties-foldout .material-inspector .inspector-row > .inspector-label {
-	flex: 0 0 37%;
-	width: 37%;
+	flex: 0 0 var(--inspector-label-width, 37%);
+	width: var(--inspector-label-width, 37%);
 	min-width: 0;
-	max-width: 37%;
+	max-width: var(--inspector-label-width, 37%);
 }
 .material-properties-foldout .material-inspector .inspector-row .inspector-field,
 .material-properties-foldout .material-inspector .inspector-row > toggle,
@@ -3231,21 +3307,27 @@ button.inspector-button.inspector-new-material-button,
 	white-space: normal;
 }
 
-/* An inactive inspector row (its value unused in the object's current state) reads as one: its
-   disabled label greys as a disabled button greys its text, and the row hands its numeric field the
-   same colour for the value it still shows (FloatField.css reads --float-field-disabled-text). */
+/* An inactive inspector row reads as one: its disabled label greys as a disabled button greys its
+   text, and the row gives its numeric field and its dropdown that color for their values
+   (--float-field-disabled-text, --dropdown-disabled-text). */
 .inspector-label:disabled {
 	color: var(--ui_color_text_disabled);
 }
 
-/* A value a row shows as text (a driven Intensity, a driven colour) greys with its disabled row; the
+/* A value a row shows as text (a driven Intensity, a driven color) grays with its disabled row; the
    caption beside it that says who sets it stays enabled, at full contrast. */
 .inspector-text:disabled {
 	color: var(--ui_color_text_disabled);
 }
 
+/* A slider's value grays with its disabled row. */
+.inspector-value:disabled {
+	color: var(--ui_color_text_disabled);
+}
+
 .inspector-row:disabled {
 	--float-field-disabled-text: var(--ui_color_text_disabled);
+	--dropdown-disabled-text: var(--ui_color_text_disabled);
 }
 
 /* A row's text field greys its value with its disabled row and loses the edit accent;
@@ -3259,6 +3341,12 @@ button.inspector-button.inspector-new-material-button,
    the gap, so the warning adds none above itself and one below. After .inspector-warning, whose
    margin it replaces at equal specificity. */
 .material-warning {
+	margin-top: 0;
+	margin-bottom: var(--inspector-row-gap);
+}
+
+/* A material notice keeps the row gap of a warning line; base plus variant outranks InspectorNotice.css. */
+.inspector-notice.material-notice {
 	margin-top: 0;
 	margin-bottom: var(--inspector-row-gap);
 }

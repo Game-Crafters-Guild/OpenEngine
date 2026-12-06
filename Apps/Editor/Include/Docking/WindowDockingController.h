@@ -69,6 +69,8 @@ class WindowDockingController
         // The app's pre-UI safe point; floating-frame tear-off and close land
         // there because both arrive mid-dispatch.
         DeferredActionQueue* PreUiActions = nullptr;
+        // EditorApplication::MayAskForForeground: the tear-off end focuses its window only when this is true.
+        std::function<bool()> MayAskForForeground;
     };
 
     void Initialize(Dependencies deps);

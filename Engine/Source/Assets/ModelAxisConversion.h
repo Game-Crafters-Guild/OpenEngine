@@ -121,9 +121,8 @@ inline void ComposeEngineEulerDegrees(AxisConversion& c, float degX, float degY,
 inline AxisConversion MakeEngineConversion(AxisConversion source, const AxisOptions& opts)
 {
     ApplyEngineMirrors(source, opts.MirrorAxis[0], opts.MirrorAxis[1], opts.MirrorAxis[2]);
-    float bakeDeg[3];
-    opts.EffectiveBakeRotationDeg(bakeDeg);
-    ComposeEngineEulerDegrees(source, bakeDeg[0], bakeDeg[1], bakeDeg[2]);
+    const Mathematics::Vector3 bakeDeg = opts.EffectiveBakeRotationDeg();
+    ComposeEngineEulerDegrees(source, bakeDeg.x, bakeDeg.y, bakeDeg.z);
     return source;
 }
 

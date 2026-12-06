@@ -493,12 +493,9 @@ TEST_F(HzbCullingComputeTest, PhaseBAppliesCorrectedPrevVisibleRule)
     EXPECT_EQ(r.stats.prevVisibleNew, 3u); // inst1, inst2, inst3 (h == true)
 }
 
-// Phase B: the occlusion test must consume the MARGINED radius, not the raw
-// bounding radius. cullMargins[0] carries the skinned-pose slack for bind-pose
-// bounds (GPUScene.h kCullMarginConservative); if HzbTest ignores it, a pose
-// that exceeds the bind-pose sphere can be occlusion-culled while visibly
-// protruding past an occluder — and the §5-A2 prevVisible drop makes that a
-// PERSISTENT hole, not a one-frame pop.
+// Phase B: the kernel passes the margined radius to SpherePassesHzb. With the raw radius, a pose
+// past the bind-pose sphere can be occlusion-culled while it shows past an occluder, and the
+// prevVisible drop keeps that hole from frame to frame.
 //
 // Geometry (near=0.1, far=100, occluder depth 0.02 ⇔ viewZ≈4.77):
 //   inst0 viewZ=6, r=1: raw nearest z=5 → ndc≈0.0190 < 0.02 (occluded raw);

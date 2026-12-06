@@ -1,6 +1,6 @@
 #include "Assets/ScriptAsset.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 
 namespace GameEngine
 {

@@ -22,6 +22,7 @@
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
+#include "UIElementSearch.h"
 
 #include <string>
 
@@ -30,16 +31,7 @@ using namespace GameEngine;
 namespace
 {
 
-template<typename T>
-T* FindFirst(UIElement& element)
-{
-    if (auto* found = dynamic_cast<T*>(&element))
-        return found;
-    for (const auto& child : element.GetChildren())
-        if (T* found = FindFirst<T>(*child))
-            return found;
-    return nullptr;
-}
+using EditorTesting::FindFirst;
 
 UIElement* FindFirstWithClass(UIElement& element, const std::string& className)
 {

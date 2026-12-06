@@ -54,10 +54,11 @@
 // sidesteps tangents too). Build a cotangent frame from screen-space position/UV gradients
 // (Schuler, "Followup: Normal Mapping Without Precomputed Tangents") so the Normals map perturbs
 // the geometric normal without depending on the HAS_TANGENT vertex path.
-vec3 GE_WaterPerturbNormal(vec3 N, vec3 posWS, vec2 uv, vec3 tangentNormal)
+// posRel is relative to the render origin, so its derivatives stay smooth at any distance from the world origin.
+vec3 GE_WaterPerturbNormal(vec3 N, vec3 posRel, vec2 uv, vec3 tangentNormal)
 {
-    vec3 dpx = dFdx(posWS);
-    vec3 dpy = dFdy(posWS);
+    vec3 dpx = dFdx(posRel);
+    vec3 dpy = dFdy(posRel);
     vec2 duvx = dFdx(uv);
     vec2 duvy = dFdy(uv);
 
@@ -109,7 +110,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     // --- Ripple normal: scrolling Normals through the tangent-free frame ---
     // Z reconstructed — see GE_DecodeTangentNormal (uniform for RGB8 and BC5 payloads).
     vec3 rippleTS = GE_DecodeTangentNormal(texture(normalMap, uvMain));
-    o.normalWS = GE_WaterPerturbNormal(normalize(sIn.normalWS), sIn.positionWS, uvMain, rippleTS);
+    o.normalWS = GE_WaterPerturbNormal(normalize(sIn.normalWS), sIn.positionRelWS, uvMain, rippleTS);
     o.coatNormalWS = o.normalWS;
 
     // --- Emissive: the authored luminous overlay, UNCONDITIONAL ---

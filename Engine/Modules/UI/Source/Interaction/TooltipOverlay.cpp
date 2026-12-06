@@ -352,10 +352,9 @@ TooltipOverlay::TooltipContent TooltipOverlay::OwnTooltip(UIElement& source)
 
 TooltipOverlay::TooltipContent TooltipOverlay::FindTooltip(UIElement* element)
 {
-    // An authored tooltip anywhere on the ancestor chain is the answer. Only
-    // when the whole chain has none does a label truncated by
-    // text-overflow: ellipsis stand in as its own tooltip, so hover reveals
-    // the full text without per-call-site wiring.
+    // An authored tooltip on the ancestor chain is the answer. When the chain has none, a label that
+    // text-overflow: ellipsis or ellipsis-middle cuts shows its full text as its own tooltip, and a
+    // text that its field shows in a short or cut form shows its whole text.
     TooltipContent truncated;
 
     for (UIElement* el = element; el; el = el->GetParent())
@@ -367,8 +366,12 @@ TooltipOverlay::TooltipContent TooltipOverlay::FindTooltip(UIElement* element)
                 return {};
             return OwnTooltip(*el);
         }
-        if (const ITextMeasurable* tm = truncated.Text ? nullptr : el->GetTextMeasurable();
-            tm && tm->WasLastRunEllipsized())
+        const ITextMeasurable* tm = truncated.Text ? nullptr : el->GetTextMeasurable();
+        if (const std::string* whole = tm ? tm->GetWholeTextOfShortForm() : nullptr)
+        {
+            truncated = {el, whole, nullptr};
+        }
+        else if (tm && tm->WasLastRunEllipsized())
         {
             // GetTextContent is the same accessor emission truncated, and it
             // returns stable storage, so the pointer outlives this walk.

@@ -65,12 +65,14 @@ struct SceneSurfaceStore
     std::string Terrain; ///< the FNV-1a 64 of the terrain's scene tag, 16 hex digits
     PageStreaming::PageFieldKind Plane = PageStreaming::PageFieldKind::Splat;
     std::filesystem::path File;
+    bool Writing = false; ///< a writer holds the store (a bake run): `File` is absent or not its last state
 
     bool operator==(const SceneSurfaceStore&) const = default;
 };
 
 /// The surface stores of scene `scene` in `directory`, by terrain then plane: every plane of every
-/// terrain, the samples caches not included.
+/// terrain, the samples caches not included. A store that a writer holds is listed by its published
+/// name, with Writing set.
 std::vector<SceneSurfaceStore> SceneSurfaceStores(const std::filesystem::path& directory, const GUID& scene);
 
 } // namespace GameEngine::TerrainECS

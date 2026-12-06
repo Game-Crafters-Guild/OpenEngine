@@ -1,10 +1,13 @@
 #include "Editor/Entities/EntityDisplayName.h"
 
+#include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Editor/Entities/EditorComponentTraits.h"
+#include "Types/FlatSet.h"
 #include "Types/StringUtils.h"
 
 namespace GameEngine::Editor
@@ -24,9 +27,41 @@ std::string EntityDisplayName(const ECS::World& world, ECS::EntityHandle entity)
     return EntityIdLabel(entity);
 }
 
+std::vector<ECS::EntityHandle> EntitySubtreeRoots(const ECS::World& world, std::span<const ECS::EntityHandle> entities)
+{
+    FlatSet<ECS::EntityHandle> members;
+    for (const ECS::EntityHandle entity : entities)
+        members.Insert(entity);
+    std::vector<ECS::EntityHandle> roots;
+    for (const ECS::EntityHandle entity : entities)
+    {
+        bool ancestorIsMember = false;
+        ECS::EntityHandle walk = entity;
+        for (std::size_t step = 0; step < Components::kMaxHierarchyDepth && !ancestorIsMember; ++step)
+        {
+            const auto* parent = world.GetComponent<Components::Parent>(walk);
+            if (!parent || !parent->Entity.IsValid() || !world.IsValid(parent->Entity))
+                break;
+            ancestorIsMember = members.Contains(parent->Entity);
+            walk = parent->Entity;
+        }
+        if (!ancestorIsMember)
+            roots.push_back(entity);
+    }
+    return roots;
+}
+
+std::vector<std::string> EntityRootDisplayNames(const ECS::World& world, std::span<const ECS::EntityHandle> entities)
+{
+    std::vector<std::string> names;
+    for (const ECS::EntityHandle root : EntitySubtreeRoots(world, entities))
+        names.push_back(EntityDisplayName(world, root));
+    return names;
+}
+
 std::string EntityIdLabel(ECS::EntityHandle entity)
 {
-    return "Entity " + std::to_string(entity.id);
+    return std::string(kEntityIdLabelPrefix) + entity.ToString();
 }
 
 std::string ComponentTypeNameAsWords(std::string_view registeredTypeName)

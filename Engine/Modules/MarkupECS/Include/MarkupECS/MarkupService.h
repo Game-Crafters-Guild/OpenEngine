@@ -104,7 +104,9 @@ struct MarkupNotes
 struct MarkupWorldNotes
 {
     uint32 Revision = 0;
-    std::unordered_map<uint32, MarkupNotes> Notes; // by EntityHandle::id
+    // Node-based: FindNotes and EnsureNotes hand out the address of an entity's notes, which an
+    // insert must not move.
+    std::unordered_map<ECS::EntityHandle, MarkupNotes, ECS::EntityHandleHash> Notes;
 };
 
 // The mark-ups' notes, the project's tag vocabulary and each world's mark-up revision.
@@ -234,7 +236,9 @@ private:
     const WorldMarkups* ReadableState(const ECS::World& world) const;
 
     std::vector<MarkupTag> m_Tags;
-    std::unordered_map<uint64, WorldMarkups> m_Worlds; // by World::GetWorldId
+    // By World::GetWorldId. Node-based: a flat map that grows copies its entries, because the notes
+    // map's move can throw, and a copy moves the notes that FindNotes and EnsureNotes hand out.
+    std::unordered_map<uint64, WorldMarkups> m_Worlds;
 
     static std::unique_ptr<MarkupService> s_Instance;
 };

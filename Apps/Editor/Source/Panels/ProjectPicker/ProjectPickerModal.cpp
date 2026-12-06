@@ -173,16 +173,10 @@ constexpr float kProjectPickerLibraryWidthPx =
 /// Slightly longer than the ProjectPicker.css opacity transition so WKWebView stays off-screen until display:none.
 constexpr float kNativeWebViewSuppressionAfterHideSeconds = 0.11f;
 
-// Hit-testing compares z-index flat across stacking contexts, so any
-// interactive element inside the modal window that sets its own z-index must
-// sit ABOVE the window's value — a small local value (e.g. the 10/20 the
-// panel-search CSS uses) loses the hit test to every plain container in the
-// modal and becomes unclickable.
+// A z-index orders an element only among its siblings. These values put the
+// search clear button and the scroll bars after their siblings.
 constexpr int kProjectPickerModalWindowZIndex = 10001;
 constexpr int kProjectPickerSearchClearZIndex = kProjectPickerModalWindowZIndex + 2;
-// Above the stacked scrim too, so the create/import grid's bar stays grabbable
-// there as well: `.scrollbar { z-index: 50 }` from the theme would otherwise
-// lose the flat hit test to every plain container in the modal.
 constexpr int kProjectPickerScrollbarZIndex = kProjectPickerModalWindowZIndex + 4;
 
 // Lane between the card grid and the window edge: the bar is a layout sibling
@@ -763,11 +757,9 @@ void ProjectPickerModal::BuildTree()
         // Keep the shared search-bar clear handler. Routing focus through the
         // field prevents mouse-up from focusing the clear button after it runs.
         clearButton->SetFocusProxy(m_SearchField);
-        // Lift the clear button above the modal-window z context. The theme's
-        // z-index of 20 both loses the flat hit test inside the modal and lets
-        // the search bar's own background paint over the glyph. Kept in code:
-        // the shared control owns the element, so nothing in this modal's
-        // stylesheet reliably selects it.
+        // Orders the clear button after its sibling, the search field (10002),
+        // so it paints over the field and takes the press. Set in code: the
+        // shared control owns the element.
         clearButton->Style().Set(Style::ZIndex, kProjectPickerSearchClearZIndex);
         clearButton->RegisterEventHandler(kEventMouseEnter, [clearButton](UIEvent&) {
             clearButton->Style().Set(Style::Opacity, 1.0f);

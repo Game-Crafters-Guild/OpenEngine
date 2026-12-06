@@ -88,7 +88,7 @@ struct RegistrationScope
 template<class T> void RegisterLite(const char* module, uint64_t generation)
 {
     RegistrationScope scope(module,generation);
-    EXPECT_TRUE(GameEngine::Components::RegisterReflectedComponent<T>(true));
+    EXPECT_TRUE(GameEngine::Components::RegisterReflectedBlobComponent<T>(true));
 }
 }
 
@@ -119,7 +119,7 @@ TEST(LiteComponentRegistration, BlobRegistrationCannotReownTypedHandlerCode)
         RegistrationScope scope("LiteOwnerTyped",2);
         // Exercise the registry entry point as well as the lightweight caller.
         EXPECT_EQ(ComponentRegistry::RegisterBlobComponent(name,sizeof(T)),id);
-        EXPECT_TRUE(GameEngine::Components::RegisterReflectedComponent<T>(true));
+        EXPECT_TRUE(GameEngine::Components::RegisterReflectedBlobComponent<T>(true));
     }
     EXPECT_EQ(ComponentRegistry::GetHandler(id),handler);
     EXPECT_EQ(ComponentRegistry::CountSupersededModuleComponents("LiteOwnerTyped",2),1u);

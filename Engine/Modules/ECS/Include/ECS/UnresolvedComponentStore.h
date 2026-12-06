@@ -22,6 +22,10 @@ struct PreservedComponent
 {
     std::string Name;                                       // e.g. "Jumpable"
     std::vector<std::pair<std::string, std::string>> Props; // {propNameAuthored, rawValue}
+    // The entity that each entity id in Props named in the scope of the load that kept the component,
+    // by id. An apply after the type registers resolves an entity field through it; a clone into another
+    // world remaps it as it remaps an entity field.
+    std::vector<std::pair<std::string, EntityHandle>> NamedEntities;
 };
 
 // One field of a KNOWN component whose authored text this binary cannot represent — typically an
@@ -65,13 +69,24 @@ struct PreservedField
     // compare equal to the real one.
     std::string FallbackText;
     bool FallbackTextCaptured = false;
+
+    // The component had no field of this name when the line was read: a module may add the field
+    // later. A save writes the line after the other lines of the component, and the kept-component
+    // apply (Scene::ResolveKeptComponents) sets the field once the component has it.
+    bool AwaitsField = false;
+
+    // For an AwaitsField line: the entity that its entity id named in the scope of the load, as
+    // PreservedComponent::NamedEntities holds them. A clone into another world remaps it.
+    std::vector<std::pair<std::string, EntityHandle>> NamedEntities;
 };
 
 // Per-World side-table for scene data this binary could not turn into live components. Three kinds,
 // deliberately separate because they resolve on different events:
 //   - PreservedComponent: the whole TYPE was unknown; resolves when a module registers the type.
 //   - PreservedField:     the type is known but one VALUE was unrepresentable; resolves when the
-//                         value becomes representable, or is superseded by a real write.
+//                         value becomes representable, or is superseded by a real write. An entry
+//                         with AwaitsField names a field the type does not have; it resolves when a
+//                         module adds the field.
 //   - Unresolved reference: an asset reference loaded, but its GUID named no asset and the
 //                         component keeps only the GUID. The GUID is kept here with the path the scene
 //                         authored, so a save writes the path back and the editor can name it; once
@@ -174,6 +189,10 @@ class UnresolvedComponentStore
             m_FieldsByEntity.erase(it);
         return erased;
     }
+
+    // The kept line of `entity` that waits for the field `authoredField` of `typeId` (AwaitsField),
+    // matched case-insensitively on the authored key; null when there is none.
+    PreservedField* FindAwaitedField(EntityHandle entity, ComponentTypeId typeId, std::string_view authoredField);
 
     // Appends `from`'s preserved components and fields of `source` to `to` in this store.
     void CopyEntity(const UnresolvedComponentStore& source, EntityHandle from, EntityHandle to)

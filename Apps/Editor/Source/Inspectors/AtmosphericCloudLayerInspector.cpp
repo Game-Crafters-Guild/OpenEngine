@@ -7,6 +7,7 @@
 #include "Components/Rendering/PostProcessEffects/AtmosphericCloudLayer.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 
+#include "Inspectors/InspectorComponent/InspectorColorPickerEdit.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
@@ -17,8 +18,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace GameEngine
 {
@@ -81,6 +84,39 @@ static void StyleSwatch(UIElement* swatch, uint32_t argb)
         .Set(Style::Cursor, CursorStyle::Pointer);
 }
 
+void WriteCloudPickerColor(Components::AtmosphericCloudLayer& cloud, uint32_t argb, float intensity)
+{
+    PickerStateToCloudRgb(argb, intensity, cloud.CloudColor);
+}
+
+void RefreshCloudColorRow(const InspectorContext& context, UIElement::WeakRef<UIElement> swatchRef,
+                          UIElement::WeakRef<Label> labelRef)
+{
+    const auto* cloud = context.World->GetComponent<Components::AtmosphericCloudLayer>(context.Entity);
+    UIElement* swatch = swatchRef.Get();
+    Label* label = labelRef.Get();
+    if (!cloud || !swatch || !label)
+        return;
+    StyleSwatch(swatch, CloudRgbToArgb(cloud->CloudColor));
+    label->SetText(FormatRgb(cloud->CloudColor));
+}
+
+void OpenCloudColorPicker(const InspectorContext& context, UIEvent& event, const std::function<void()>& refresh)
+{
+    if (event.Button != 0)
+        return;
+    event.Stop();
+    const auto* cloud = context.World->GetComponent<Components::AtmosphericCloudLayer>(context.Entity);
+    if (!context.OpenColorPickerWindow || !cloud)
+        return;
+    uint32_t argb = 0;
+    float intensity = 1.0f;
+    CloudRgbToPickerState(cloud->CloudColor, argb, intensity);
+    auto binding = InspectorUI::InspectorColorPickerEdit::ForComponent<Components::AtmosphericCloudLayer>(
+        context, "Change Atmospheric Cloud Color", WriteCloudPickerColor, refresh);
+    context.OpenColorPickerWindow(argb, intensity, InspectorUI::InspectorColorPickerEdit::Bind(std::move(binding)));
+}
+
 } // namespace
 
 void RegisterAtmosphericCloudLayerInspector()
@@ -104,21 +140,20 @@ void RegisterAtmosphericCloudLayerInspector()
         ECS::EntityHandle e = ctx.Entity;
         Editor::EditorChangeNotifications* n = ctx.ChangeNotifications;
         Editor::UndoRedoService* undo = ctx.Undo;
-        OpenColorPickerWindowFn openPicker = ctx.OpenColorPickerWindow;
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "SkyFill", layer->SkyFill, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Sky Fill", layer->SkyFill, w, e, n,
             undo, "Change Cloud Sky Fill",
             [](Layer& u, float v) { u.SkyFill = Math::Clamp01(v); },
             0.48f, "How much of the open sky can be occupied", {}, 0.0f, 1.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "VaporMass", layer->VaporMass, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Vapor Mass", layer->VaporMass, w, e, n,
             undo, "Change Cloud Vapor Mass",
             [](Layer& u, float v) { u.VaporMass = Math::Clamp01(v); },
             0.62f, "Overall visual weight of the layer", {}, 0.0f, 1.0f);
 
         {
             UIElement* row = InspectorUI::AddRow(ctx.Parent);
-            Label* colorLabel = InspectorUI::AddLabel(row, "CloudColor", "HDR cloud scattering color (click to open color picker; double-click to reset to white)");
+            Label* colorLabel = InspectorUI::AddLabel(row, "Cloud Color", "HDR cloud scattering color (click to open color picker; double-click to reset to white)");
             if (colorLabel) colorLabel->AddClass("inspector-label-no-drag");
             UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
             fieldContainer->Style()
@@ -141,86 +176,14 @@ void RegisterAtmosphericCloudLayerInspector()
             Label* rgbLabelRaw = rgbLabel.get();
             fieldContainer->AddChild(std::move(rgbLabel));
 
-            // The picker's callbacks outlive an inspector rebuild: resolve the row through
-            // weak refs instead of holding the freed widgets.
-            auto updateUI = [swatchRef = UIElement::MakeWeakRef(swatchRaw),
-                             rgbLabelRef = UIElement::MakeWeakRef(rgbLabelRaw), w, e]() {
-                auto* c = w->GetComponent<Layer>(e);
-                UIElement* swatch = swatchRef.Get();
-                Label* rgbLabel = rgbLabelRef.Get();
-                if (!c || !swatch || !rgbLabel) return;
-                StyleSwatch(swatch, CloudRgbToArgb(c->CloudColor));
-                rgbLabel->SetText(FormatRgb(c->CloudColor));
+            auto updateUI = [ctx, swatchRef = UIElement::MakeWeakRef(swatchRaw),
+                             labelRef = UIElement::MakeWeakRef(rgbLabelRaw)]
+            {
+                RefreshCloudColorRow(ctx, swatchRef, labelRef);
             };
-
-            auto clickHandler = [w, e, n, undo, openPicker, updateUI](UIEvent& ev) {
-                if (ev.Button != 0)
-                    return;
-                ev.Stop();
-
-                if (!openPicker)
-                    return;
-
-                auto* comp = w->GetComponent<Layer>(e);
-                if (!comp)
-                    return;
-
-                uint32_t currentArgb = 0;
-                float currentIntensity = 1.0f;
-                CloudRgbToPickerState(comp->CloudColor, currentArgb, currentIntensity);
-
-                using Edit = Editor::UndoRedoService::InteractiveEdit;
-                auto edit = std::make_shared<Edit>();
-
-                if (undo)
-                {
-                    auto target = MakeComponentSnapshotTarget<Layer>(w, e, n, "Atmospheric Cloud Color");
-                    *edit = undo->BeginInteractiveEdit("Change Atmospheric Cloud Color", std::move(target));
-                }
-
-                ColorPickerCallbacks cbs;
-                cbs.onApply = [w, e, n, edit, updateUI](uint32_t newArgb, float newIntensity) {
-                    if (*edit)
-                    {
-                        edit->Preview([&] {
-                            auto* c = w->GetComponentForWrite<Layer>(e);
-                            if (c) PickerStateToCloudRgb(newArgb, newIntensity, c->CloudColor);
-                        });
-                        edit->Commit();
-                    }
-                    else
-                    {
-                        auto* c = w->GetComponent<Layer>(e);
-                        if (!c) return;
-                        Layer updated = *c;
-                        PickerStateToCloudRgb(newArgb, newIntensity, updated.CloudColor);
-                        Editor::CommitComponentUpdate(w, e, n, updated);
-                    }
-                    updateUI();
-                };
-                cbs.onCancel = [edit, updateUI]() {
-                    if (*edit) edit->Cancel();
-                    updateUI();
-                };
-                cbs.onValueChanging = [w, e, n, edit, updateUI](uint32_t newArgb, float newIntensity) {
-                    if (*edit)
-                    {
-                        edit->Preview([&] {
-                            auto* c = w->GetComponentForWrite<Layer>(e);
-                            if (c) PickerStateToCloudRgb(newArgb, newIntensity, c->CloudColor);
-                        });
-                    }
-                    else
-                    {
-                        auto* c = w->GetComponent<Layer>(e);
-                        if (!c) return;
-                        Layer updated = *c;
-                        PickerStateToCloudRgb(newArgb, newIntensity, updated.CloudColor);
-                        Editor::PreviewComponentUpdate(w, e, n, updated);
-                    }
-                    updateUI();
-                };
-                openPicker(currentArgb, currentIntensity, std::move(cbs));
+            auto clickHandler = [ctx, updateUI](UIEvent& event)
+            {
+                OpenCloudColorPicker(ctx, event, updateUI);
             };
 
             swatchRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
@@ -253,52 +216,52 @@ void RegisterAtmosphericCloudLayerInspector()
             [](Layer& u, float v) { u.Opacity = std::clamp(v, 0.0f, 8.0f); },
             1.0f, "Optical thickness independent of coverage; raise it to suppress background color showing through the clouds", {}, 0.0f, 8.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "FloorHeight", layer->FloorHeight, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Floor Height (m)", layer->FloorHeight, w, e, n,
             undo, "Change Cloud Floor Height",
             [](Layer& u, float v) { u.FloorHeight = std::max(0.0f, v); },
             900.0f, "Lower visual altitude for the volume", {}, 0.0f, 20000.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "LayerDepth", layer->LayerDepth, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Layer Depth (m)", layer->LayerDepth, w, e, n,
             undo, "Change Cloud Layer Depth",
             [](Layer& u, float v) { u.LayerDepth = std::max(1.0f, v); },
             1800.0f, "Vertical span of the volume", {}, 1.0f, 40000.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "BodyFrequency", layer->BodyFrequency, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Body Frequency", layer->BodyFrequency, w, e, n,
             undo, "Change Cloud Body Frequency",
             [](Layer& u, float v) { u.BodyFrequency = std::max(0.01f, v); },
             0.72f, "Large form pattern frequency", {}, 0.01f, 12.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "EdgeFrequency", layer->EdgeFrequency, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Edge Frequency", layer->EdgeFrequency, w, e, n,
             undo, "Change Cloud Edge Frequency",
             [](Layer& u, float v) { u.EdgeFrequency = std::max(0.01f, v); },
             3.2f, "Smaller breakup pattern frequency", {}, 0.01f, 24.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "EdgeBreakup", layer->EdgeBreakup, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Edge Breakup", layer->EdgeBreakup, w, e, n,
             undo, "Change Cloud Edge Breakup",
             [](Layer& u, float v) { u.EdgeBreakup = Math::Clamp01(v); },
             0.58f, "How strongly small patterns carve the edges", {}, 0.0f, 1.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "DriftAngle", layer->DriftAngle, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Drift Angle (deg)", layer->DriftAngle, w, e, n,
             undo, "Change Cloud Drift Angle",
             [](Layer& u, float v) { u.DriftAngle = v; },
             24.0f, "Direction of procedural layer drift");
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "DriftRate", layer->DriftRate, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Drift Rate", layer->DriftRate, w, e, n,
             undo, "Change Cloud Drift Rate",
             [](Layer& u, float v) { u.DriftRate = v; },
             0.08f, "Amount of drift offset applied to the pattern");
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "SunFade", layer->SunFade, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Sun Fade", layer->SunFade, w, e, n,
             undo, "Change Cloud Sun Fade",
             [](Layer& u, float v) { u.SunFade = Math::Clamp01(v); },
             0.55f, "Backlit fade near the upper sky direction", {}, 0.0f, 1.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "SkyBounce", layer->SkyBounce, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Sky Bounce", layer->SkyBounce, w, e, n,
             undo, "Change Cloud Sky Bounce",
             [](Layer& u, float v) { u.SkyBounce = std::clamp(v, 0.0f, 2.0f); },
             0.32f, "Ambient sky light mixed into the cloud color", {}, 0.0f, 2.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "RimBoost", layer->RimBoost, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Rim Boost", layer->RimBoost, w, e, n,
             undo, "Change Cloud Rim Boost",
             [](Layer& u, float v) { u.RimBoost = std::clamp(v, 0.0f, 2.0f); },
             0.42f, "Brightening on thinner lit edges", {}, 0.0f, 2.0f);
@@ -308,12 +271,12 @@ void RegisterAtmosphericCloudLayerInspector()
             [](Layer& u, float v) { u.Occlusion = Math::Clamp01(v); },
             0.55f, "Self-shadowing amount for heavier regions", {}, 0.0f, 1.0f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "HistoryWeight", layer->HistoryWeight, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "History Weight", layer->HistoryWeight, w, e, n,
             undo, "Change Cloud History Weight",
             [](Layer& u, float v) { u.HistoryWeight = std::clamp(v, 0.0f, 0.99f); },
             0.90f, "Reserved blend weight for temporal smoothing", {}, 0.0f, 0.99f);
 
-        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "PixelScale", layer->PixelScale, w, e, n,
+        AddComponentFloatRowWithDrag<Layer>(ctx.Parent, "Pixel Scale", layer->PixelScale, w, e, n,
             undo, "Change Cloud Pixel Scale",
             [](Layer& u, float v) { u.PixelScale = std::clamp(v, 0.25f, 1.0f); },
             0.75f, "Reserved internal resolution scale", {}, 0.25f, 1.0f);

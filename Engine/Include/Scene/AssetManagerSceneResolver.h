@@ -3,6 +3,8 @@
 #include "Scene/SceneAssetResolver.h"
 
 #include <filesystem>
+#include <optional>
+#include <vector>
 
 namespace GameEngine
 {
@@ -33,12 +35,18 @@ class AssetManagerSceneResolver final : public ISceneAssetResolver
     GUID GetOrCreateAssetGuid(const std::filesystem::path& absolutePath) override;
     bool TryGetPathAndType(const GUID& guid, std::filesystem::path& outPath, AssetType& outType) const override;
     bool TryGetGuidAndType(const std::filesystem::path& absolutePath, GUID& outGuid, AssetType& outType) const override;
+    std::vector<std::filesystem::path> GetSourceRoots() const override;
+
+    /// Takes the root of each mounted source now; GetSourceRoots then gives these. Call it on the main thread
+    /// before a read on a job worker: the AssetManager's source list has no lock, and the main thread mounts sources.
+    void HoldSourceRoots();
 
   private:
     AssetManager& m_AssetManager;
     AssetRegistry& m_Registry;
     std::filesystem::path m_AssetRoot;
     UnknownFile m_UnknownFile;
+    std::optional<std::vector<std::filesystem::path>> m_HeldSourceRoots;
 };
 
 } // namespace GameEngine::Scene

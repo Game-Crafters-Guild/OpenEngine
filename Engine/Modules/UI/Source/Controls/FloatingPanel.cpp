@@ -209,8 +209,8 @@ UIElement* FloatingPanel::GetMountedPanel() const
 
 void FloatingPanel::AssignChromeIds(const std::string& panelId)
 {
-    // Every open frame has its own chrome ids: capture is restored by id after
-    // a tree mutation, and Raise() reparents mid-press.
+    // Every open frame has its own chrome ids, so GetCaptureId names one frame.
+    // The capture itself follows the element instance.
     auto idFor = [&](const char* prefix) -> std::string
     {
         if (panelId.empty())
@@ -225,8 +225,8 @@ void FloatingPanel::AssignChromeIds(const std::string& panelId)
 void FloatingPanel::Raise()
 {
     Style().Set(Style::ZIndex, ++s_TopZIndex);
-    // Reparenting mid-drag changes tree generation; capture is restored by id
-    // on the next Update. Stay put until the gesture ends.
+    // A reparent during a drag or a resize changes the tree under the gesture.
+    // The frame stays where it is until the gesture ends.
     if (m_Dragging || m_Resizing)
         return;
     UIElement* parent = GetParent();
@@ -308,8 +308,8 @@ void FloatingPanel::BeginTitleDrag(UIEvent& e)
     m_DragMouseStartY = e.Y;
     m_DragFrameStartX = GetLayoutX();
     m_DragFrameStartY = GetLayoutY();
-    // Capture the frame, not the title bar: the frame id is unique per open
-    // frame, so a tree mutation mid-drag restores capture onto this frame.
+    // The frame takes the capture, not the title bar. The capture stays on
+    // this frame instance through a tree change during the drag.
     e.Capture(this);
     e.Stop();
 }

@@ -43,6 +43,7 @@ class ShippedTemplateScene : public testing::TestWithParam<const char*>, public 
     }
 
     std::filesystem::path GetAssetRoot() const override { return TemplateRoot() / GetParam() / "Assets"; }
+    std::vector<std::filesystem::path> GetSourceRoots() const override { return {GetAssetRoot()}; }
     std::filesystem::path ResolveAssetPath(const std::filesystem::path& path) const override
     {
         return path.is_absolute() ? path : GetAssetRoot() / path;

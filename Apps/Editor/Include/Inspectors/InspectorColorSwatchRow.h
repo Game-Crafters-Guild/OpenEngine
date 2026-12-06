@@ -3,13 +3,13 @@
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Types/Color.h"
 #include "Types/ColorUtils.h"
+#include "Types/FormatNumber.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
 #include <memory>
 #include <string>
 
@@ -21,7 +21,6 @@ namespace GameEngine::InspectorUI
 /// speak sRGB bytes, so a linear value is encoded on the way in.
 inline constexpr float kColorSwatchSizePx = 20.0f;
 inline constexpr float kColorSwatchBorderRadiusPx = 3.0f;
-inline constexpr float kColorSwatchGapPx = 6.0f;
 inline constexpr std::uint32_t kColorSwatchBorderArgb = 0xFF555555u;
 
 inline void StyleColorSwatch(UIElement* swatch, std::uint32_t argb)
@@ -73,9 +72,8 @@ inline ColorLinear PickerStateToHdrColor(std::uint32_t argb, float intensity, fl
 /// How every inspector prints a color beside its chip.
 inline std::string FormatColorRgb(float r, float g, float b)
 {
-    char buffer[48];
-    std::snprintf(buffer, sizeof(buffer), "(%.2f, %.2f, %.2f)", r, g, b);
-    return buffer;
+    return "(" + FormatFixedPlaces(r, 2) + ", " + FormatFixedPlaces(g, 2) + ", " +
+           FormatFixedPlaces(b, 2) + ")";
 }
 
 struct ColorSwatchRow
@@ -104,10 +102,7 @@ inline ColorSwatchRow AddColorSwatchRow(UIElement* parent, const std::string& la
     UIElement* field = InspectorUI::AddFieldContainer(rowElement);
     if (!field)
         return row;
-    field->Style()
-        .Set(Style::FlexDir, FlexDirection::Row)
-        .Set(Style::AlignItems, AlignItems::Center)
-        .Set(Style::Gap, StyleLength::Px(kColorSwatchGapPx));
+    field->AddClass("inspector-color-swatch-field");
 
     auto swatch = std::make_unique<UIElement>();
     row.Swatch = swatch.get();

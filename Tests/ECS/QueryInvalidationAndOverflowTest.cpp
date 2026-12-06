@@ -136,6 +136,23 @@ TEST_F(QueryInvalidationAndOverflowTest, PrunedArchetypeIsNotVisited) {
     EXPECT_EQ(CountPositions(*world), 2u);
 }
 
+// A prune leaves no empty archetype, also when the archetype created last is one that it removes.
+TEST_F(QueryInvalidationAndOverflowTest, PruneRemovesEveryEmptyArchetype) {
+    Entity first = world->Create();
+    first.Set(Position{1, 0, 0});
+    Entity kept = world->Create();
+    kept.Set(Position{2, 0, 0}).Set(Velocity{1, 0, 0});
+    Entity last = world->Create();
+    last.Set(Velocity{3, 0, 0});
+    world->ProcessCommands();
+    world->DestroyEntityImmediate(first.GetHandle());
+    world->DestroyEntityImmediate(last.GetHandle());
+    world->PruneEmptyArchetypes();
+    for (auto* archetype : world->GetAllArchetypes())
+        EXPECT_GT(archetype->GetEntityCount(), 0u);
+    EXPECT_EQ(world->GetArchetypeCount(), 1u);
+}
+
 // Clear drops every archetype; the queries that ran before see only what is created after it.
 TEST_F(QueryInvalidationAndOverflowTest, QueryAfterClearSeesOnlyNewEntities) {
     world->Create().Set(Position{1, 0, 0});

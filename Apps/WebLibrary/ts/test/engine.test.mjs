@@ -106,6 +106,22 @@ test('a create that fails leaves no resize observer and no engine running', asyn
     assert.ok(abi.calls.includes('ge_shutdown'), 'the engine was not shut down');
 });
 
+test('a create that fails reports its own error when the shutdown after it fails too', async () => {
+    const abi = new StubAbi();
+    abi.refuseResize = true;
+    abi.refuseShutdown = true;
+    await assert.rejects(createEngine({ canvas: fakeCanvas() }, new FakeHost(), async () => abi, { version: '0.1.0', fingerprint: null }),
+        { code: 'Engine', message: /^engine\.resize failed: ge_resize needs a positive size and pixel ratio/ });
+    assert.ok(abi.calls.includes('ge_shutdown'), 'the engine was not shut down');
+});
+
+test('a dispose whose shutdown fails reports the shutdown\'s own message', async () => {
+    const abi = new StubAbi();
+    const engine = await createEngine({ canvas: fakeCanvas() }, new FakeHost(), async () => abi, { version: '0.1.0', fingerprint: null });
+    abi.refuseShutdown = true;
+    await assert.rejects(engine.dispose(), { code: 'Engine', message: /^engine\.dispose failed: ge_shutdown was called before ge_create succeeded/ });
+});
+
 test('a drawing-buffer cap that is not a positive number or Infinity is refused, naming the option', async () => {
     for (const cap of [0, -5, NaN, 'big']) {
         await assert.rejects(startEngine({ canvas: fakeCanvas(), maxDrawingBufferPixels: cap }),

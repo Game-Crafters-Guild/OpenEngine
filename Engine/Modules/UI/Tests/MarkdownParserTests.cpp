@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -156,6 +157,25 @@ TEST(MarkdownParserTests, FencedCodeKeepsItsLinesAndAnOpenFenceClosesAtTheEnd)
     EXPECT_EQ(inItem.Blocks[2].Kind, MarkdownBlockKind::ListItem);
 }
 
+// A fence's info string loses the Markdown white space around it (tab, vertical tab, form feed, carriage return,
+// space) and keeps every other byte. A line feed ends the line, and a backtick in the info string of a backtick
+// fence makes the line no fence, so the test does not try those two bytes.
+TEST(MarkdownParserTests, FenceInfoStringLosesOnlyMarkdownWhiteSpace)
+{
+    constexpr std::string_view kMarkdownSpace = "\t\v\f\r ";
+    for (int value = 0; value < 256; ++value)
+    {
+        const char byte = static_cast<char>(value);
+        if (byte == '\n' || byte == '`')
+            continue;
+        const std::string around(1, byte);
+        const MarkdownDocument document = MarkdownParser::Parse("```" + around + "cpp" + around + "\ncode\n```");
+        ASSERT_EQ(document.Blocks.size(), 1u) << value;
+        const bool isSpace = kMarkdownSpace.find(byte) != std::string_view::npos;
+        EXPECT_EQ(document.Blocks[0].Language, isSpace ? "cpp" : around + "cpp" + around) << value;
+    }
+}
+
 // A web link keeps its address; a bare address is a link without its sentence's full stop.
 TEST(MarkdownParserTests, LinksKeepTheirTextAndAddress)
 {
@@ -212,6 +232,17 @@ TEST(MarkdownParserTests, QuotesRulesAndTables)
     EXPECT_EQ(pipes.Blocks[0].Kind, MarkdownBlockKind::Paragraph);
 }
 
+// Spaces after a header's last pipe add no column.
+TEST(MarkdownParserTests, TableHeaderMayEndWithSpacesAfterItsLastPipe)
+{
+    const MarkdownDocument document = MarkdownParser::Parse("|a|b|  \n|---|---|\n|1|2|");
+    ASSERT_EQ(document.Blocks.size(), 1u);
+    const MarkdownBlock& table = document.Blocks[0];
+    ASSERT_EQ(table.Kind, MarkdownBlockKind::Table);
+    ASSERT_EQ(table.Rows[0].size(), 2u);
+    EXPECT_EQ(PlainText(table.Rows[0][1]), "b");
+}
+
 namespace
 {
 std::string Repeat(std::string_view unit, size_t count)
@@ -223,11 +254,80 @@ std::string Repeat(std::string_view unit, size_t count)
     return text;
 }
 
-double ParseMilliseconds(const std::string& text, MarkdownDocument& out)
+// The wall-clock milliseconds of `repeats` parses of `text`, back to back.
+double ParseMilliseconds(const std::string& text, MarkdownDocument& out, int repeats)
 {
     const auto start = std::chrono::steady_clock::now();
-    out = MarkdownParser::Parse(text);
+    for (int run = 0; run < repeats; ++run)
+        out = MarkdownParser::Parse(text);
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+// A hostile input at its full size and at 1/kPartsPerInput of it.
+struct HostileInput
+{
+    const char* Name = "";
+    std::string Part;
+    std::string Full;
+};
+
+constexpr int kPartsPerInput = 16;
+// A linear parse costs the same per byte at both sizes, a quadratic one kPartsPerInput times
+// more at the full size. The bound is the geometric middle, sqrt(kPartsPerInput).
+constexpr double kMaxCostPerByteGrowth = 4.0;
+constexpr double kMaxFullSizeMs = 1000.0;
+
+// The best wall-clock times of the two arms of one input: kPartsPerInput parses of the part
+// (the same bytes as the full input) and one parse of the full input, over `Pairs` pairs.
+struct ArmTimes
+{
+    double PartMs = 0.0;
+    double FullMs = 0.0;
+    int Pairs = 0;
+};
+
+bool ScalesLinearly(const HostileInput& input, const ArmTimes& times)
+{
+    const double partCostPerByte =
+        times.PartMs / (static_cast<double>(kPartsPerInput) * static_cast<double>(input.Part.size()));
+    const double fullCostPerByte = times.FullMs / static_cast<double>(input.Full.size());
+    return fullCostPerByte < kMaxCostPerByteGrowth * partCostPerByte && times.FullMs < kMaxFullSizeMs;
+}
+
+// A linear parse costs both arms about the same, so a busy machine slows them alike. The arms alternate
+// and the best time of each counts, until the times pass, the pairs run out or kRetryBudgetMs is spent.
+// A part arm over kMaxFullSizeMs skips the full arm of its pair; a full arm that never ran is infinite.
+ArmTimes BestArmTimes(const HostileInput& input)
+{
+    constexpr int kMaxPairs = 5;
+    constexpr double kRetryBudgetMs = 10000.0;
+    constexpr double kNotRun = std::numeric_limits<double>::infinity();
+    MarkdownDocument document;
+    ArmTimes best{kNotRun, kNotRun, 0};
+    double spentMs = 0.0;
+    while (best.Pairs < kMaxPairs && spentMs < kRetryBudgetMs && (best.Pairs == 0 || !ScalesLinearly(input, best)))
+    {
+        ++best.Pairs;
+        const double partMs = ParseMilliseconds(input.Part, document, kPartsPerInput);
+        EXPECT_FALSE(document.Blocks.empty()) << input.Name;
+        best.PartMs = std::min(best.PartMs, partMs);
+        spentMs += partMs;
+        if (partMs >= kMaxFullSizeMs)
+            continue;
+        const double fullMs = ParseMilliseconds(input.Full, document, 1);
+        EXPECT_FALSE(document.Blocks.empty()) << input.Name;
+        best.FullMs = std::min(best.FullMs, fullMs);
+        spentMs += fullMs;
+    }
+    return best;
+}
+
+std::string BacktickRuns(size_t count)
+{
+    std::string text;
+    for (size_t length = 1; length <= count; ++length)
+        text += std::string(length, '`') + "a";
+    return text;
 }
 
 size_t TableCells(const MarkdownDocument& document)
@@ -256,56 +356,34 @@ TEST(MarkdownParserTests, LinkTextNestedTenThousandDeepIsParsedFlat)
     EXPECT_EQ(PlainText(inlines), std::string(kDepth - 1, '[') + "x" + Repeat("](https://a.example)", kDepth - 1));
 }
 
-// Hostile replies (the review of #3950 measured each at 5 to 18 s, or a stack overflow) parse
-// in linear time: each input at its full size costs under 8 times the same input at a quarter
-// of it (linear is about 4, quadratic about 16), and under a second. Wall-clock time on a
-// shared machine moves several-fold from run to run, so the full-size times are printed, not
-// held to a figure; the ratio of two runs taken back to back is what holds.
+// Hostile inputs parse in linear time: per byte, one parse at the full size costs under 4 times
+// what 16 parses at a 16th of the size cost (linear is about 1, quadratic 16), and under a second.
 TEST(MarkdownParserTests, HostileInputsParseInLinearTime)
 {
-    constexpr double kMaxScaling = 8.0;
-    // Times below this are too short for a ratio to mean anything.
-    constexpr double kNoiseFloorMs = 2.0;
-    constexpr double kMaxFullSizeMs = 1000.0;
-    const auto backtickRuns = [](size_t count) {
-        std::string text;
-        for (size_t length = 1; length <= count; ++length)
-            text += std::string(length, '`') + "a";
-        return text;
-    };
-    // Each input at a quarter of the reviewer's size, then at the full size.
-    const std::vector<std::pair<const char*, std::pair<std::string, std::string>>> inputs = {
-        {"'[' x 100,000", {std::string(25000, '['), std::string(100000, '[')}},
-        {"'[a](' x 25,000", {Repeat("[a](", 6250), Repeat("[a](", 25000)}},
-        {"'a* ' x 100,000", {Repeat("a* ", 25000), Repeat("a* ", 100000)}},
-        {"'**a ' x 50,000 then 'a** ' x 50,000",
-         {Repeat("**a ", 12500) + Repeat("a** ", 12500), Repeat("**a ", 50000) + Repeat("a** ", 50000)}},
-        {"nested link text, depth 10,000",
-         {std::string(2500, '[') + "x" + Repeat("](u)", 2500), std::string(10000, '[') + "x" + Repeat("](u)", 10000)}},
-        {"unmatched backtick runs 1..1,400", {backtickRuns(700), backtickRuns(1400)}},
+    const std::vector<HostileInput> inputs = {
+        {"'[' x 100,000", std::string(6250, '['), std::string(100000, '[')},
+        {"'[a](' x 25,000", Repeat("[a](", 1563), Repeat("[a](", 25000)},
+        {"'a* ' x 100,000", Repeat("a* ", 6250), Repeat("a* ", 100000)},
+        {"'**a ' x 50,000 then 'a** ' x 50,000", Repeat("**a ", 3125) + Repeat("a** ", 3125),
+         Repeat("**a ", 50000) + Repeat("a** ", 50000)},
+        {"nested link text, depth 10,000", std::string(625, '[') + "x" + Repeat("](u)", 625),
+         std::string(10000, '[') + "x" + Repeat("](u)", 10000)},
+        {"unmatched backtick runs 1..1,400", BacktickRuns(350), BacktickRuns(1400)},
         // Every link close deactivates the brackets below it: once each, not once per link.
-        {"'[' x 500,000 then '[a](u)' x 83,000",
-         {std::string(125000, '[') + Repeat("[a](u)", 20750), std::string(500000, '[') + Repeat("[a](u)", 83000)}},
+        {"'[' x 500,000 then '[a](u)' x 83,000", std::string(31250, '[') + Repeat("[a](u)", 5188),
+         std::string(500000, '[') + Repeat("[a](u)", 83000)},
         // '_' closers that find no '_' opener must not search back through every '*' opener.
-        {"'*a ' x 50,000 then 'a_ ' x 50,000",
-         {Repeat("*a ", 12500) + Repeat("a_ ", 12500), Repeat("*a ", 50000) + Repeat("a_ ", 50000)}},
+        {"'*a ' x 50,000 then 'a_ ' x 50,000", Repeat("*a ", 3125) + Repeat("a_ ", 3125),
+         Repeat("*a ", 50000) + Repeat("a_ ", 50000)},
     };
-    for (const auto& [name, texts] : inputs)
+    for (const HostileInput& input : inputs)
     {
-        const auto fastest = [](const std::string& text) {
-            MarkdownDocument document;
-            double ms = ParseMilliseconds(text, document);
-            for (int run = 1; run < 3; ++run)
-                ms = std::min(ms, ParseMilliseconds(text, document));
-            EXPECT_FALSE(document.Blocks.empty());
-            return ms;
-        };
-        const double quarter = fastest(texts.first);
-        const double full = fastest(texts.second);
-        std::printf("[markdown] %s (%zu bytes): %.1f ms; a quarter of it: %.1f ms (fastest of 3)\n", name,
-                    texts.second.size(), full, quarter);
-        EXPECT_LT(full, kMaxScaling * std::max(quarter, kNoiseFloorMs)) << name;
-        EXPECT_LT(full, kMaxFullSizeMs) << name;
+        const ArmTimes best = BestArmTimes(input);
+        std::printf("[markdown] %s (%zu bytes): %.1f ms; %d parses of a 16th of it: %.1f ms (best of %d pairs)\n",
+                    input.Name, input.Full.size(), best.FullMs, kPartsPerInput, best.PartMs, best.Pairs);
+        EXPECT_TRUE(ScalesLinearly(input, best))
+            << input.Name << ": " << best.FullMs << " ms at the full size, " << best.PartMs << " ms for "
+            << kPartsPerInput << " parts";
     }
 }
 
@@ -315,7 +393,7 @@ TEST(MarkdownParserTests, AHeaderWiderThanThirtyTwoColumnsIsText)
 {
     const std::string text = Repeat("| h ", 2000) + "|\n" + Repeat("|---", 2000) + "|\n" + Repeat("|\n", 50000);
     MarkdownDocument document;
-    const double ms = ParseMilliseconds(text, document);
+    const double ms = ParseMilliseconds(text, document, 1);
     std::printf("[markdown] table bomb (%zu bytes): %.1f ms, %zu cells\n", text.size(), ms, TableCells(document));
     EXPECT_EQ(TableCells(document), 0u);
     for (const MarkdownBlock& block : document.Blocks)

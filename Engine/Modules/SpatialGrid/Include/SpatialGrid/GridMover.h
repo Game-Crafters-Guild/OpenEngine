@@ -16,7 +16,9 @@ struct GridMover
     /// A query finds the mover when this mask and the query's mask share a bit.
     uint32 Mask = 1u;
     /// The caller's identity of the mover. List queries return hits in ascending id.
-    uint32 Id = 0u;
+    uint64 Id = 0u;
 };
+// The build copies every mover; its size is part of the build's cost.
+static_assert(sizeof(GridMover) == 40, "GridMover is a world position, the radius, the mask and the id");
 
 } // namespace GameEngine::SpatialGrid

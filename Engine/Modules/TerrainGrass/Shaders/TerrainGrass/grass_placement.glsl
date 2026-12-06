@@ -44,6 +44,28 @@ const uint kGrassCellValidBit = 0x80000000u;
 const uint kGrassCellLodShift = 30u;
 const uint kGrassCellTerrainMask = 0x3FFFFFFFu;
 
+// GE_SHARED_GRASS_WIND_DISPATCH_BEGIN
+// The wind kernel runs one invocation per slot of the two draw ranges: LOD 0's range first, then LOD 1's.
+const uint kGrassWindWorkgroupSize = 64u;
+const uint kGrassWindNoSlot = 0xFFFFFFFFu;
+
+// The workgroup count of the wind dispatch over `coveredSlots` slots.
+uint GrassWindGroupCount(uint coveredSlots)
+{
+    return (coveredSlots + kGrassWindWorkgroupSize - 1u) / kGrassWindWorkgroupSize;
+}
+
+// The slot of wind invocation `index`, or kGrassWindNoSlot past the end of both ranges.
+uint GrassWindCoveredSlot(uint index, uint first0, uint count0, uint first1, uint count1)
+{
+    if (index < count0)
+        return first0 + index;
+    if (index - count0 < count1)
+        return first1 + (index - count0);
+    return kGrassWindNoSlot;
+}
+// GE_SHARED_GRASS_WIND_DISPATCH_END
+
 // GE_SHARED_GRASS_CELL_BOX_BEGIN
 // Every point of a cell lies within this distance of one of its four corners or its center.
 const float kGrassCellSampleCover = 4.0;
@@ -86,6 +108,19 @@ GrassCellBox GrassCellBladeBox(vec2 cellMin, vec2 cellMax, vec2 groundRange, flo
     return box;
 }
 // GE_SHARED_GRASS_CELL_BOX_END
+
+// The world position of a render origin, given as xyz = its sector and w = the sector size in meters. It is exact
+// in fp32, so a world position moves into the origin's frame with one rounding at most.
+vec3 GrassRenderOriginWorld(ivec4 renderOriginSector)
+{
+    return vec3(renderOriginSector.xyz) * float(renderOriginSector.w);
+}
+
+// The lattice cell whose lower corner is a render origin, the center of its sector. A sector is a whole number of cells.
+ivec2 GrassRenderOriginCell(ivec4 renderOriginSector)
+{
+    return renderOriginSector.xz * (renderOriginSector.w / int(kGrassCellSize));
+}
 
 // Blades per square metre at `distanceMeters` from the camera. nearDensity is the authored spec
 // unit (blades/m² AT the camera) and is independent of terrain size.

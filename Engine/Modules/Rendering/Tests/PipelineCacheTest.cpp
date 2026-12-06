@@ -5,16 +5,19 @@
 
 #include <gtest/gtest.h>
 #include "VulkanPipelineCache/VulkanPipelineCache.h"
+#include "VulkanDevice/VulkanDevice.h"
 #include "Logger/LogSink.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
-#include "ScopedPlatformCacheRoot.h"
 #include "TestTempDir.h"
+#include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -72,10 +75,8 @@ TEST_F(VulkanPipelineCacheTest, ConfigurationSettings) {
     VulkanPipelineCache::Config config;
     config.CacheDirectory = "custom_cache/";
     config.CacheFileName = "custom_cache.bin";
-    config.EnableCompression = false;
     config.EnableValidation = false;
     config.MaxCacheSize = 32 * 1024 * 1024; // 32MB
-    config.CacheVersion = 2;
 
     VulkanPipelineCache cache(m_Device, config);
     
@@ -180,18 +181,6 @@ TEST_F(VulkanPipelineCacheTest, MultipleInstances) {
     EXPECT_NE(cache1.GetCacheFilePath(), cache2.GetCacheFilePath());
 }
 
-TEST_F(VulkanPipelineCacheTest, ErrorHandling) {
-    // Test with invalid cache directory (read-only or invalid path)
-    VulkanPipelineCache::Config invalidConfig = m_Config;
-    invalidConfig.CacheDirectory = ""; // Invalid empty directory
-    
-    VulkanPipelineCache cache(m_Device, invalidConfig);
-    
-    // Should handle invalid configuration gracefully
-    bool result = cache.Initialize();
-    EXPECT_FALSE(result);
-}
-
 // A cache configured for memory only touches no file system path at all: no directory,
 // no read, no write. The null device stops Initialize before vkCreatePipelineCache,
 // which is past the point where a directory would have been created.
@@ -204,7 +193,6 @@ TEST_F(VulkanPipelineCacheTest, AnInMemoryCacheCreatesNoDirectory) {
 
 namespace
 {
-using GameEngine::TestUtils::ScopedPlatformCacheRoot;
 using LogLines = std::vector<std::string>;
 
 // This binary links the Rendering module and its Logger objects directly, so the
@@ -238,7 +226,7 @@ class ScopedLogCapture
     ScopedLogCapture() : m_Lines(std::make_shared<LogLines>())
     {
         Logger::Log::Config config;
-        config.GlobalMinLevel = Logger::LogLevel::Warning;
+        config.GlobalMinLevel = Logger::LogLevel::Info;
         Logger::Log::Initialize(config);
         Logger::Log::ClearSinks();
         Logger::Log::AddSink(std::make_unique<CapturingSink>(m_Lines));
@@ -267,31 +255,46 @@ class ScopedLogCapture
     std::shared_ptr<LogLines> m_Lines;
 };
 
-// Writes a cache file at `path` whose header is structurally valid (magic, version 1,
-// payload size, uncompressed) but whose checksum does not match the payload, so a
-// reader that opens it logs the checksum warning and ignores it.
-void WriteCacheFileWithBadChecksum(const std::filesystem::path& path)
+// The cache file's layout, written by hand: magic, version, payload size, payload hash, payload.
+struct CacheFileHeader
+{
+    uint32_t Magic = 0x56504C43;
+    uint32_t Version = 2;
+    uint64_t PayloadSize = 0;
+    uint64_t PayloadHash = 0;
+};
+
+void WriteCacheFile(const std::filesystem::path& path, const std::vector<uint8_t>& payload, uint64_t payloadHash)
 {
     std::filesystem::create_directories(path.parent_path());
-    constexpr uint32_t kMagic = 0x56504C43;
-    constexpr uint32_t kVersion = 1;
-    constexpr uint32_t kPayloadSize = 64;
-    constexpr uint32_t kWrongChecksum = 0xFFFFFFFFu;
-    constexpr uint32_t kUncompressed = 0;
-    const uint32_t header[5] = {kMagic, kVersion, kPayloadSize, kWrongChecksum, kUncompressed};
-    const std::vector<char> payload(kPayloadSize, 'x');
+    const CacheFileHeader header{.PayloadSize = payload.size(), .PayloadHash = payloadHash};
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(header), sizeof(header));
-    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
 }
 
-std::unique_ptr<IDevice> CreateHeadlessDevice(bool persistPipelineCache)
+// A structurally valid file whose hash does not match the payload, so a reader that opens it
+// logs the checksum warning and ignores it.
+void WriteCacheFileWithBadChecksum(const std::filesystem::path& path)
+{
+    constexpr uint64_t kWrongHash = 0;
+    WriteCacheFile(path, std::vector<uint8_t>(64, 'x'), kWrongHash);
+}
+
+std::vector<uint8_t> ReadFileBytes(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// An empty folder keeps the device's pipeline cache in memory.
+std::unique_ptr<IDevice> CreateHeadlessDevice(const std::filesystem::path& pipelineCacheDirectory = {})
 {
     DeviceDesc desc{};
     desc.preferredAPI = GraphicsAPI::Vulkan;
     desc.enableSwapchain = false;
     desc.enableDynamicRendering = true;
-    desc.persistPipelineCache = persistPipelineCache;
+    desc.pipelineCacheDirectory = pipelineCacheDirectory;
     std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(desc);
     if (!device || !device->Initialize(desc))
         return nullptr;
@@ -299,64 +302,167 @@ std::unique_ptr<IDevice> CreateHeadlessDevice(bool persistPipelineCache)
 }
 } // namespace
 
-// A device persists its pipeline cache only when its DeviceDesc asks for it: by default a
-// device's whole life leaves no cache file behind, and with persistPipelineCache the file
-// appears at destruction.
-TEST_F(VulkanPipelineCacheTest, ADeviceWritesItsCacheFileOnlyWhenAskedToPersist) {
+// A device persists its pipeline cache only when its DeviceDesc names a folder: a device with
+// no folder saves nothing, and a device with a folder writes the file there at destruction.
+// The second device also proves the capture sees the save line, so the first zero is a measurement.
+TEST_F(VulkanPipelineCacheTest, ADeviceWritesItsCacheFileOnlyWhenItsDescriptionNamesAFolder) {
     GameEngine::TestUtils::ScopedTempDir root(
         GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_root"));
-    ScopedPlatformCacheRoot redirect(root.Path());
-    const std::filesystem::path file =
-        std::filesystem::path(VulkanPipelineCache::GetPlatformCacheDirectory()) / "vulkan_pipeline_cache.bin";
-    ASSERT_NE(file.string().find(root.Path().string()), std::string::npos)
-        << "the platform cache directory did not follow the redirect: " << file;
-
-    {
-        std::unique_ptr<IDevice> device = CreateHeadlessDevice(/*persistPipelineCache=*/false);
-        if (!device)
-            GTEST_SKIP() << "no Vulkan device";
-    }
-    EXPECT_FALSE(std::filesystem::exists(file)) << file;
-
-    {
-        std::unique_ptr<IDevice> device = CreateHeadlessDevice(/*persistPipelineCache=*/true);
-        ASSERT_NE(device, nullptr);
-    }
-    EXPECT_TRUE(std::filesystem::exists(file)) << file;
-}
-
-// The other half of the contract: an in-memory device never opens the cache file. A file
-// with a bad checksum is planted where the platform cache lives; the device that keeps its
-// cache in memory logs nothing about it, and the device that persists reads it, logs the
-// checksum warning and ignores it. The second device also proves the capture sees the
-// warning at all, so the first count's zero is a measurement and not a silent sink.
-TEST_F(VulkanPipelineCacheTest, AnInMemoryDeviceReadsNoCacheFile) {
-    GameEngine::TestUtils::ScopedTempDir root(
-        GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_root"));
-    ScopedPlatformCacheRoot redirect(root.Path());
-    const std::filesystem::path file =
-        std::filesystem::path(VulkanPipelineCache::GetPlatformCacheDirectory()) / "vulkan_pipeline_cache.bin";
-    ASSERT_NE(file.string().find(root.Path().string()), std::string::npos)
-        << "the platform cache directory did not follow the redirect: " << file;
-    WriteCacheFileWithBadChecksum(file);
-    ASSERT_TRUE(std::filesystem::exists(file)) << file;
-    constexpr const char* kChecksumWarning = "PipelineCache: checksum mismatch";
+    const std::filesystem::path directory = root.Path() / "PipelineCache";
+    const std::filesystem::path file = directory / "vulkan_pipeline_cache.bin";
 
     ScopedLogCapture capture;
     {
-        std::unique_ptr<IDevice> device = CreateHeadlessDevice(/*persistPipelineCache=*/false);
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice();
         if (!device)
             GTEST_SKIP() << "no Vulkan device";
     }
-    EXPECT_EQ(capture.CountLinesContaining(kChecksumWarning), 0u)
-        << "an in-memory device opened the on-disk cache";
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: Saving"), 0u) << "a device with no folder saved its cache";
 
     {
-        std::unique_ptr<IDevice> device = CreateHeadlessDevice(/*persistPipelineCache=*/true);
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(directory);
         ASSERT_NE(device, nullptr);
     }
-    EXPECT_EQ(capture.CountLinesContaining(kChecksumWarning), 1u)
-        << "the persisting device did not read the planted file, so the capture proves nothing";
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: Saving"), 1u);
+    EXPECT_TRUE(std::filesystem::exists(file)) << file;
+}
+
+// A device that closes with the cache it loaded leaves the file alone: the second device
+// seeds from the first one's file, compiles nothing, and logs that it skipped the write.
+TEST_F(VulkanPipelineCacheTest, ADeviceDoesNotRewriteACacheThatDidNotChange) {
+    GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_root"));
+    const std::filesystem::path directory = root.Path() / "PipelineCache";
+    const std::filesystem::path file = directory / "vulkan_pipeline_cache.bin";
+    {
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(directory);
+        if (!device)
+            GTEST_SKIP() << "no Vulkan device";
+    }
+    ASSERT_TRUE(std::filesystem::exists(file)) << file;
+    const std::vector<uint8_t> firstWrite = ReadFileBytes(file);
+
+    ScopedLogCapture capture;
+    {
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(directory);
+        ASSERT_NE(device, nullptr);
+    }
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: Saving"), 0u)
+        << "the second device rewrote a cache that did not change";
+    EXPECT_EQ(capture.CountLinesContaining("unchanged since the last read or write"), 1u)
+        << "the capture saw no skipped save, so the zero above proves nothing";
+    EXPECT_EQ(ReadFileBytes(file), firstWrite);
+}
+
+// A save records what it wrote: a second save of the same cache object, here the one at
+// device close, finds the data unchanged and does not write the file again.
+TEST_F(VulkanPipelineCacheTest, ASecondSaveOfAnUnchangedCacheDoesNotWriteAgain) {
+    GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_root"));
+    const std::filesystem::path directory = root.Path() / "PipelineCache";
+    const std::filesystem::path file = directory / "vulkan_pipeline_cache.bin";
+
+    ScopedLogCapture capture;
+    {
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(directory);
+        if (!device)
+            GTEST_SKIP() << "no Vulkan device";
+        VulkanPipelineCache* cache = static_cast<VulkanDevice&>(*device).GetVkDiskPipelineCache();
+        ASSERT_NE(cache, nullptr);
+        ASSERT_TRUE(cache->SaveCache());
+    }
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: Saving"), 1u)
+        << "the save at device close wrote the data that the explicit save had written";
+    EXPECT_EQ(capture.CountLinesContaining("unchanged since the last read or write"), 1u);
+    EXPECT_TRUE(std::filesystem::exists(file)) << file;
+}
+
+// The other half: a file that passes the reader's checks but holds a cache that the driver
+// does not accept (a driver header for no real device) is replaced at close.
+TEST_F(VulkanPipelineCacheTest, ADeviceReplacesACacheThatTheDriverDoesNotAccept) {
+    GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_root"));
+    const std::filesystem::path directory = root.Path() / "PipelineCache";
+    const std::filesystem::path file = directory / "vulkan_pipeline_cache.bin";
+    VkPipelineCacheHeaderVersionOne foreignHeader{};
+    foreignHeader.headerSize = sizeof(foreignHeader);
+    foreignHeader.headerVersion = VK_PIPELINE_CACHE_HEADER_VERSION_ONE;
+    std::vector<uint8_t> foreignPayload(sizeof(foreignHeader));
+    std::memcpy(foreignPayload.data(), &foreignHeader, sizeof(foreignHeader));
+    WriteCacheFile(file, foreignPayload, GameEngine::Hashing::Fnv1a64(foreignPayload.data(), foreignPayload.size()));
+    const std::vector<uint8_t> planted = ReadFileBytes(file);
+
+    ScopedLogCapture capture;
+    {
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(directory);
+        if (!device)
+            GTEST_SKIP() << "no Vulkan device";
+    }
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: checksum mismatch"), 0u)
+        << "the reader refused the planted file, so the device did not seed from it";
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: Saving"), 1u);
+    EXPECT_NE(ReadFileBytes(file), planted);
+}
+
+// A device whose description names a cache folder reads and writes its cache there: an editor
+// session with its own cache root keeps the pipeline cache in that root. A file with a bad
+// checksum in the named folder shows the read.
+TEST_F(VulkanPipelineCacheTest, ADeviceKeepsItsCacheInTheFolderItsDescriptionNames) {
+    GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_root"));
+    const std::filesystem::path directory = root.Path() / "session" / "PipelineCache";
+    const std::filesystem::path file = directory / "vulkan_pipeline_cache.bin";
+    WriteCacheFileWithBadChecksum(file);
+    const std::vector<uint8_t> planted = ReadFileBytes(file);
+
+    ScopedLogCapture capture;
+    {
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(directory);
+        if (!device)
+            GTEST_SKIP() << "no Vulkan device";
+    }
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: checksum mismatch"), 1u)
+        << "the device did not read the cache file in " << directory;
+    EXPECT_NE(ReadFileBytes(file), planted) << "the device did not write its cache to " << directory;
+}
+
+// A cache folder whose name is outside ASCII and outside the Windows code pages of Western
+// languages: the read and the save log the folder by its UTF-8 name, and nothing throws.
+TEST_F(VulkanPipelineCacheTest, ADeviceLogsACacheFolderNameOutsideAscii) {
+    GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_unicode"));
+    const std::filesystem::path directory = root.Path() / std::filesystem::path(u8"キャッシュ");
+    WriteCacheFileWithBadChecksum(directory / "vulkan_pipeline_cache.bin");
+    const std::string name = GameEngine::PathToUtf8(directory);
+
+    ScopedLogCapture capture;
+    {
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(directory);
+        if (!device)
+            GTEST_SKIP() << "no Vulkan device";
+    }
+    EXPECT_EQ(capture.CountLinesContaining(("checksum mismatch in " + name).c_str()), 1u) << "the read did not log " << name;
+    EXPECT_EQ(capture.CountLinesContaining(("bytes to " + name).c_str()), 1u) << "the save did not log " << name;
+}
+
+// A cache folder that cannot be created (here a path under a file) keeps the cache in memory:
+// the device still starts, and one warning names the folder and the fix.
+TEST_F(VulkanPipelineCacheTest, ADeviceStartsWhenItsCacheFolderCannotBeCreated) {
+    GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("pipeline_cache_blocked"));
+    if (!CreateHeadlessDevice())
+        GTEST_SKIP() << "no Vulkan device";
+    const std::filesystem::path blocker = root.Path() / "file";
+    std::ofstream(blocker) << "not a folder";
+
+    ScopedLogCapture capture;
+    {
+        std::unique_ptr<IDevice> device = CreateHeadlessDevice(blocker / "PipelineCache");
+        EXPECT_NE(device, nullptr) << "a cache folder that cannot be created stopped the device";
+    }
+    EXPECT_EQ(capture.CountLinesContaining("the pipeline cache stays in memory"), 1u);
+    EXPECT_EQ(capture.CountLinesContaining("PipelineCache: Saving"), 0u) << "the device tried to save at teardown";
+    EXPECT_EQ(capture.CountLinesContaining("create_directories failed"), 0u);
 }
 
 // Performance test for cache operations

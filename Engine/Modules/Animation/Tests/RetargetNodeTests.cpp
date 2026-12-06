@@ -3,6 +3,7 @@
 #include "Animation/AnimationPose.h"
 #include "Animation/EvaluationContext.h"
 #include "Animation/HumanBone.h"
+#include "Animation/Humanoid/HumanoidImport.h"
 #include "Animation/Humanoid/HumanoidRig.h"
 #include "Animation/Nodes/RetargetNode.h"
 #include "Animation/PoseStack.h"
@@ -21,6 +22,9 @@
 
 #include <array>
 #include <filesystem>
+#include <string>
+#include <tuple>
+#include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::Animation;
@@ -743,5 +747,437 @@ TEST(RetargetNodeTests, Stage3_ScaledRoots_HipTranslationScalesOnce)
         EXPECT_NEAR(out.Positions[1].x, 0.2f * kHeightRatio, 1e-5f);
         EXPECT_NEAR(out.Positions[1].y, 1.1f * kHeightRatio, 1e-5f);
         EXPECT_NEAR(out.Positions[1].z, 0.3f * kHeightRatio, 1e-5f);
+    }
+}
+
+namespace
+{
+
+// Known-answer fixture: one skeleton (spine, both arms, a middle finger and a
+// thumb on each hand) whose bone frames are turned away from the bones, so a
+// wrong roll shows. Its T-pose rest has the arms along X and the palms down.
+enum HandBone : uint32
+{
+    kHHips, kHSpine, kHChest,
+    kHLShoulder, kHLUpperArm, kHLLowerArm, kHLHand, kHLMiddle, kHLThumb,
+    kHRShoulder, kHRUpperArm, kHRLowerArm, kHRHand, kHRMiddle, kHRThumb,
+    kHBoneCount
+};
+constexpr int32 kHParent[kHBoneCount] = {-1, 0, 1, 2, 3, 4, 5, 6, 6, 2, 9, 10, 11, 12, 12};
+constexpr HumanBone kHCanonical[kHBoneCount] = {
+    HumanBone::Hips, HumanBone::Spine, HumanBone::Chest,
+    HumanBone::LeftShoulder, HumanBone::LeftUpperArm, HumanBone::LeftLowerArm, HumanBone::LeftHand,
+    HumanBone::LeftMiddleProximal, HumanBone::LeftThumbProximal,
+    HumanBone::RightShoulder, HumanBone::RightUpperArm, HumanBone::RightLowerArm, HumanBone::RightHand,
+    HumanBone::RightMiddleProximal, HumanBone::RightThumbProximal};
+// The thumb's base is forward (+Z) of the hand and below it, so no axis holds it.
+const glm::vec3 kHTPosePosition[kHBoneCount] = {
+    {0.0f, 1.0f, 0.0f}, {0.0f, 1.1f, 0.0f}, {0.0f, 1.3f, 0.0f},
+    {-0.05f, 1.45f, 0.0f}, {-0.18f, 1.45f, 0.0f}, {-0.48f, 1.45f, 0.0f}, {-0.73f, 1.45f, 0.0f},
+    {-0.83f, 1.45f, 0.0f}, {-0.76f, 1.43f, 0.04f},
+    {0.05f, 1.45f, 0.0f}, {0.18f, 1.45f, 0.0f}, {0.48f, 1.45f, 0.0f}, {0.73f, 1.45f, 0.0f},
+    {0.83f, 1.45f, 0.0f}, {0.76f, 1.43f, 0.04f}};
+// The finger rows with their sides swapped, as a name matcher can map them.
+constexpr HumanBone kHOtherSide[kHBoneCount] = {
+    HumanBone::None, HumanBone::None, HumanBone::None, HumanBone::None, HumanBone::None, HumanBone::None, HumanBone::None,
+    HumanBone::RightMiddleProximal, HumanBone::RightThumbProximal,
+    HumanBone::None, HumanBone::None, HumanBone::None, HumanBone::None,
+    HumanBone::LeftMiddleProximal, HumanBone::LeftThumbProximal};
+
+// How a rig maps the finger bones.
+enum class FingerRows
+{
+    Unmapped,
+    OwnSide,
+    OtherSide,
+    Matched, // every row from the name matcher over the skeleton
+    ThumbOnly, // own side, thumbs only: no finger base turns the hand
+    LeftOnly, // own side, the left hand's digits only: no finger base turns the right hand
+    FingerBaseOnly, // own side, finger bases only: no thumb rolls the hand
+};
+
+// Bone names as some file importers write them: the importer gives the
+// second hand's digits a `_1` suffix.
+const std::vector<std::string> kHClipNames = {
+    "Hips", "Spine_01", "Spine_02", "Clavicle_L", "Shoulder_L", "Elbow_L", "Hand_L", "Finger_01", "Thumb_01",
+    "Clavicle_R", "Shoulder_R", "Elbow_R", "Hand_R", "Finger_01_1", "Thumb_01_1"};
+// Bone names of a character whose hands repeat digit names: both hands' digits have one name.
+const std::vector<std::string> kHCharacterNames = {
+    "Hips", "Spine_01", "Spine_02", "Clavicle_L", "Shoulder_L", "Elbow_L", "Hand_L", "Finger_01", "Thumb_01",
+    "Clavicle_R", "Shoulder_R", "Elbow_R", "Hand_R", "Finger_01", "Thumb_01"};
+const glm::vec3 kHProfileForward[kHBoneCount] = {
+    {0, 0, 1}, {0, 1, 0}, {0, 1, 0}, {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}, {}, {},
+    {1, 0, 0}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0}, {}, {}};
+
+// A turn of one bone's rest, as an axis in the T-pose world and an angle.
+struct WristTurn
+{
+    uint32 Bone;
+    glm::vec3 Axis;
+    float Degrees;
+};
+
+glm::quat HandFixtureWorldRotation(uint32 b)
+{
+    const float i = static_cast<float>(b);
+    return glm::angleAxis(glm::radians(25.0f + 17.0f * i),
+                          glm::normalize(glm::vec3(1.0f + static_cast<float>(b % 3), 2.0f - static_cast<float>(b % 2), 0.5f + i)));
+}
+
+// The T-pose skeleton with each listed turn applied to its bone's local rest.
+// Bone b is named names[b], or "H<b>" when names is empty.
+SkeletonData MakeHandSkeleton(const std::vector<WristTurn>& turns, const std::vector<std::string>& names = {})
+{
+    SkeletonData s;
+    for (uint32 b = 0; b < kHBoneCount; ++b)
+    {
+        const int32 p = kHParent[b];
+        const glm::quat parentWorld = p < 0 ? glm::quat(1.0f, 0.0f, 0.0f, 0.0f) : HandFixtureWorldRotation(static_cast<uint32>(p));
+        const glm::vec3 parentPos = p < 0 ? glm::vec3(0.0f) : kHTPosePosition[p];
+        glm::quat local = glm::inverse(parentWorld) * HandFixtureWorldRotation(b);
+        for (const WristTurn& turn : turns)
+            if (turn.Bone == b)
+                local = local * glm::angleAxis(glm::radians(turn.Degrees),
+                                               glm::inverse(HandFixtureWorldRotation(b)) * glm::normalize(turn.Axis));
+        const glm::vec3 t = glm::inverse(parentWorld) * (kHTPosePosition[b] - parentPos);
+        s.BoneNames.push_back(names.empty() ? "H" + std::to_string(b) : names[b]);
+        s.Parent.push_back(p);
+        s.RestTranslation.insert(s.RestTranslation.end(), {t.x, t.y, t.z});
+        s.RestRotation.insert(s.RestRotation.end(), {local.x, local.y, local.z, local.w});
+        s.RestScale.insert(s.RestScale.end(), {1.0f, 1.0f, 1.0f});
+        s.RestLocalMatrix.insert(s.RestLocalMatrix.end(),
+                                 {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                                  0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f});
+    }
+    s.BoneCount = kHBoneCount;
+    s.BuildBoneNameLookup();
+    return s;
+}
+
+// Bakes the rig through the importer's bake. The profile holds no finger bones,
+// as the engine's standard profile does not.
+void BakeHandRig(const SkeletonData& skel, HumanoidRig& rig, FingerRows fingerRows)
+{
+    SkeletonProfile profile(GUID(), std::filesystem::path("test://HumanoidStandard.profile.json"));
+    std::vector<ProfileBone> bones;
+    auto& bm = rig.BoneMapMutable();
+    for (uint32 b = 0; b < kHBoneCount; ++b)
+    {
+        const bool finger = glm::length(kHProfileForward[b]) == 0.0f;
+        if (!finger)
+        {
+            ProfileBone pb;
+            pb.Bone = kHCanonical[b];
+            pb.Parent = kHParent[b] < 0 ? HumanBone::None : kHCanonical[kHParent[b]];
+            pb.LocalForward = Vector3(kHProfileForward[b].x, kHProfileForward[b].y, kHProfileForward[b].z);
+            bones.push_back(pb);
+        }
+        if ((finger && fingerRows == FingerRows::Unmapped) || fingerRows == FingerRows::Matched) continue;
+        if (fingerRows == FingerRows::ThumbOnly && (b == kHLMiddle || b == kHRMiddle)) continue;
+        if (fingerRows == FingerRows::LeftOnly && (b == kHRMiddle || b == kHRThumb)) continue;
+        if (fingerRows == FingerRows::FingerBaseOnly && (b == kHLThumb || b == kHRThumb)) continue;
+        HumanoidBoneMapping m;
+        m.Canonical = finger && fingerRows == FingerRows::OtherSide ? kHOtherSide[b] : kHCanonical[b];
+        m.SourceBoneName = skel.BoneNames[b];
+        m.CachedSourceIndex = b;
+        bm.push_back(m);
+    }
+    profile.SetBonesForTest(std::move(bones));
+    profile.SetNameForTest("HumanoidStandard");
+    if (fingerRows == FingerRows::Matched)
+        for (const auto& m : HumanoidNameMatcher().MatchSkeleton(skel.BoneNames, skel.Parent, profile).Mappings)
+            bm.push_back({m.Canonical, m.SourceBoneName, m.CachedSourceIndex, Quaternion::Identity(), m.SourceBoneOccurrence});
+    using HB = HumanBone;
+    rig.ChainsMutable() = {
+        {ChainKind::Spine, HB::Hips, HB::Chest, {HB::Hips, HB::Spine, HB::Chest}},
+        {ChainKind::LeftArm, HB::LeftShoulder, HB::LeftHand, {HB::LeftShoulder, HB::LeftUpperArm, HB::LeftLowerArm, HB::LeftHand}},
+        {ChainKind::RightArm, HB::RightShoulder, HB::RightHand, {HB::RightShoulder, HB::RightUpperArm, HB::RightLowerArm, HB::RightHand}}};
+    rig.TranslationBonesMutable() = {HumanBone::Hips};
+    rig.ProportionsMutable().HipHeight = 1.0f;
+    BakeRetargetPoseFromAPose(skel, profile, rig);
+}
+
+std::vector<glm::quat> HandFixtureWorld(const std::vector<glm::quat>& local)
+{
+    std::vector<glm::quat> world(local.size());
+    for (uint32 b = 0; b < kHBoneCount; ++b)
+        world[b] = kHParent[b] < 0 ? local[b] : world[kHParent[b]] * local[b];
+    return world;
+}
+
+// Plays a clip authored on src onto tgt through two rigs of one skeleton. Returns,
+// per bone, the angle between its world rotation on tgt and on src.
+std::vector<float> PlayHandClipErrorDeg(const SkeletonData& src, const HumanoidRig& srcRig, const SkeletonData& tgt, const HumanoidRig& tgtRig)
+{
+    RetargetMap map(GUID(), std::filesystem::path("test://h.retargetmap.json"));
+    for (ChainKind kind : {ChainKind::Spine, ChainKind::LeftArm, ChainKind::RightArm})
+    {
+        ChainPairing p;
+        p.Kind = kind;
+        p.FK.RotationMode = FKRotationMode::OneToOne;
+        p.FK.RotationAlpha = 1.0f;
+        map.ChainMapMutable().push_back(p);
+    }
+
+    // The clip: every bone turned off its rest by a fixed, bone-specific rotation.
+    StaticPoseNode source;
+    source.Pose.Resize(kHBoneCount);
+    std::vector<glm::quat> srcLocal(kHBoneCount);
+    for (uint32 b = 0; b < kHBoneCount; ++b)
+    {
+        const float* r = &src.RestRotation[b * 4];
+        const float i = static_cast<float>(b);
+        srcLocal[b] = glm::quat(r[3], r[0], r[1], r[2])
+                    * glm::angleAxis(glm::radians(10.0f + 3.0f * i), glm::normalize(glm::vec3(0.3f + i, 1.0f, -0.7f)));
+        source.Pose.Rotations[b] = Quaternion(srcLocal[b]);
+        source.Pose.Positions[b] = Vector3(src.RestTranslation[b * 3], src.RestTranslation[b * 3 + 1], src.RestTranslation[b * 3 + 2]);
+    }
+
+    RetargetNode node;
+    node.Configure(&source, &srcRig, &tgtRig, &map);
+    if (!node.Build(src, tgt)) return std::vector<float>(kHBoneCount, 180.0f);
+    PoseStack stack;
+    stack.Reserve(8);
+    EvaluationContext ctx = MakeCtx(stack);
+    AnimationPose out;
+    node.Evaluate(ctx, out);
+    std::vector<glm::quat> tgtLocal(kHBoneCount);
+    for (uint32 b = 0; b < kHBoneCount; ++b)
+        tgtLocal[b] = out.Rotations[b].GetGLM();
+    const auto srcWorld = HandFixtureWorld(srcLocal);
+    const auto tgtWorld = HandFixtureWorld(tgtLocal);
+    std::vector<float> error(kHBoneCount);
+    for (uint32 b = 0; b < kHBoneCount; ++b)
+        error[b] = DegBetween(Quaternion(srcWorld[b]), Quaternion(tgtWorld[b]));
+    return error;
+}
+
+// PlayHandClipErrorDeg with each rig baked through BakeHandRig.
+std::vector<float> HandWorldErrorDeg(const SkeletonData& src, FingerRows srcRows, const SkeletonData& tgt, FingerRows tgtRows)
+{
+    HumanoidRig srcRig(GUID(), std::filesystem::path("test://h-src.humanoidrig.json"));
+    BakeHandRig(src, srcRig, srcRows);
+    HumanoidRig tgtRig(GUID(), std::filesystem::path("test://h-tgt.humanoidrig.json"));
+    BakeHandRig(tgt, tgtRig, tgtRows);
+    return PlayHandClipErrorDeg(src, srcRig, tgt, tgtRig);
+}
+
+// Wrist bends of the posed rests: a flexion, and a flexion with a twist about the hand.
+const std::vector<std::vector<WristTurn>> kWristBends = {
+    {{kHLHand, {0.2f, 0.3f, 1.0f}, 40.0f}, {kHRHand, {-0.2f, 0.3f, 1.0f}, -40.0f}},
+    {{kHLHand, {1.0f, 0.0f, 0.0f}, 35.0f}, {kHLHand, {0.0f, 0.3f, 1.0f}, 30.0f},
+     {kHRHand, {1.0f, 0.0f, 0.0f}, 35.0f}, {kHRHand, {0.0f, 0.3f, -1.0f}, 30.0f}}};
+
+} // namespace
+
+// Known answer: one skeleton authored twice, with rests that differ only by a bend
+// at each wrist. A clip played across must give each hand the world rotation it
+// has on the clip's own skeleton, roll included; the arm bones are already exact.
+// The finger rows may carry the other side's names, as a name matcher can map them.
+TEST(RetargetNodeTests, KnownAnswer_WristBentRest_HandTurnsAsTheClip)
+{
+    const SkeletonData straight = MakeHandSkeleton({});
+    for (size_t c = 0; c < kWristBends.size(); ++c)
+    {
+        const SkeletonData bent = MakeHandSkeleton(kWristBends[c]);
+        for (const auto& [src, tgt, name] : {std::tuple{&bent, &straight, "bent clip on straight rig"},
+                                             std::tuple{&straight, &bent, "straight clip on bent rig"}})
+        {
+            for (const FingerRows rows : {FingerRows::OwnSide, FingerRows::OtherSide})
+            {
+                const std::vector<float> error = HandWorldErrorDeg(*src, rows, *tgt, FingerRows::OwnSide);
+                for (uint32 b : {kHLUpperArm, kHLLowerArm, kHRUpperArm, kHRLowerArm})
+                    EXPECT_LT(error[b], 0.01f) << "case " << c << ", " << name << ", bone " << b;
+                EXPECT_LT(error[kHLHand], 1.0f) << "case " << c << ", " << name << ", left hand";
+                EXPECT_LT(error[kHRHand], 1.0f) << "case " << c << ", " << name << ", right hand";
+            }
+        }
+    }
+}
+
+// Known answer: one rest under the two rigs the name matcher builds from the
+// two ways above to name the digits. Both rigs map both hands, so every bone
+// takes the clip's world rotation.
+TEST(RetargetNodeTests, KnownAnswer_MatchedDigitNames_EveryBoneAsTheClip)
+{
+    for (const auto& turns : {std::vector<WristTurn>{}, kWristBends[1]})
+    {
+        const SkeletonData clip = MakeHandSkeleton(turns, kHClipNames);
+        const SkeletonData character = MakeHandSkeleton(turns, kHCharacterNames);
+        for (const auto& [src, tgt, name] : {std::tuple{&clip, &character, "clip on character"},
+                                             std::tuple{&character, &clip, "character on clip"}})
+        {
+            const std::vector<float> error = HandWorldErrorDeg(*src, FingerRows::Matched, *tgt, FingerRows::Matched);
+            for (uint32 b = 0; b < kHBoneCount; ++b)
+                EXPECT_LT(error[b], 0.01f) << name << ", bone " << b;
+        }
+    }
+}
+
+// Known answer: one rest played onto the same rest, where only one rig of the
+// pair maps the fingers. The hands must stay where the clip has them.
+TEST(RetargetNodeTests, KnownAnswer_SameRest_FingersOnOneRigOnly_HandTurnsAsTheClip)
+{
+    for (const auto& turns : {std::vector<WristTurn>{}, kWristBends[1]})
+    {
+        const SkeletonData skel = MakeHandSkeleton(turns);
+        for (const bool clipHasFingers : {true, false})
+        {
+            const FingerRows clipRows = clipHasFingers ? FingerRows::OwnSide : FingerRows::Unmapped;
+            const FingerRows characterRows = clipHasFingers ? FingerRows::Unmapped : FingerRows::OwnSide;
+            const std::vector<float> error = HandWorldErrorDeg(skel, clipRows, skel, characterRows);
+            EXPECT_LT(error[kHLHand], 1.0f) << "left hand, clip has fingers " << clipHasFingers;
+            EXPECT_LT(error[kHRHand], 1.0f) << "right hand, clip has fingers " << clipHasFingers;
+        }
+    }
+}
+
+// Known answer: both rigs map the thumbs, only one maps a finger base. That
+// rig's hand keeps the forearm's correction, and its thumb rows must follow the clip.
+TEST(RetargetNodeTests, KnownAnswer_SameRest_HandKeepsForearmCorrection_ThumbTurnsAsTheClip)
+{
+    for (const auto& turns : {std::vector<WristTurn>{}, kWristBends[1]})
+    {
+        const SkeletonData skel = MakeHandSkeleton(turns);
+        for (const bool clipHasFingerBase : {true, false})
+        {
+            const FingerRows clipRows = clipHasFingerBase ? FingerRows::OwnSide : FingerRows::ThumbOnly;
+            const FingerRows characterRows = clipHasFingerBase ? FingerRows::ThumbOnly : FingerRows::OwnSide;
+            const std::vector<float> error = HandWorldErrorDeg(skel, clipRows, skel, characterRows);
+            for (uint32 b : {kHLHand, kHLThumb, kHRHand, kHRThumb})
+                EXPECT_LT(error[b], 1.0f) << "bone " << b << ", clip has a finger base " << clipHasFingerBase;
+        }
+    }
+}
+
+// A clip with no fingers: a thumb that only the character maps keeps its bind
+// pose under its hand, also when that hand falls back to the forearm's correction.
+TEST(RetargetNodeTests, KnownAnswer_SameRest_ClipWithoutFingers_ThumbKeepsItsBindUnderTheHand)
+{
+    for (const auto& turns : {std::vector<WristTurn>{}, kWristBends[1]})
+    {
+        const SkeletonData skel = MakeHandSkeleton(turns);
+        const std::vector<float> fellBack = HandWorldErrorDeg(skel, FingerRows::Unmapped, skel, FingerRows::OwnSide);
+        const std::vector<float> notTurned = HandWorldErrorDeg(skel, FingerRows::Unmapped, skel, FingerRows::ThumbOnly);
+        for (uint32 b : {kHLHand, kHLThumb, kHRHand, kHRThumb})
+            EXPECT_NEAR(fellBack[b], notTurned[b], 0.01f) << "bone " << b;
+    }
+}
+
+// Known answer: rests that differ by a bend at each wrist, and one rig that maps
+// the left hand's digits only. The left hand turns as the clip. The right hand
+// keeps its forearm's correction, as when its other rig maps no digits at all.
+TEST(RetargetNodeTests, KnownAnswer_WristBentRest_FingersUnderOneHandOnly_EachHandByItsOwnRule)
+{
+    const SkeletonData straight = MakeHandSkeleton({});
+    for (size_t c = 0; c < kWristBends.size(); ++c)
+    {
+        const SkeletonData bent = MakeHandSkeleton(kWristBends[c]);
+        for (const bool clipHasOneHand : {true, false})
+        {
+            const FingerRows clipRows = clipHasOneHand ? FingerRows::LeftOnly : FingerRows::OwnSide;
+            const FingerRows characterRows = clipHasOneHand ? FingerRows::OwnSide : FingerRows::LeftOnly;
+            const std::vector<float> mixed = HandWorldErrorDeg(straight, clipRows, bent, characterRows);
+            const std::vector<float> fellBack = HandWorldErrorDeg(straight,
+                                                                  clipHasOneHand ? FingerRows::Unmapped : clipRows,
+                                                                  bent,
+                                                                  clipHasOneHand ? characterRows : FingerRows::Unmapped);
+            EXPECT_LT(mixed[kHLHand], 1.0f) << "case " << c << ", clip has one hand " << clipHasOneHand;
+            EXPECT_GT(fellBack[kHRHand], 5.0f) << "case " << c << ", clip has one hand " << clipHasOneHand;
+            EXPECT_NEAR(mixed[kHRHand], fellBack[kHRHand], 0.01f) << "case " << c << ", clip has one hand " << clipHasOneHand;
+        }
+    }
+}
+
+// Known answer: a rig retargeted onto itself gives the clip back.
+TEST(RetargetNodeTests, KnownAnswer_WristBentRest_OntoItselfUnchanged)
+{
+    for (const auto& turns : {std::vector<WristTurn>{}, kWristBends[1]})
+    {
+        const SkeletonData skel = MakeHandSkeleton(turns);
+        const std::vector<float> error = HandWorldErrorDeg(skel, FingerRows::OwnSide, skel, FingerRows::OwnSide);
+        for (uint32 b = 0; b < kHBoneCount; ++b)
+            EXPECT_LT(error[b], 0.01f) << "bone " << b;
+    }
+}
+
+// Known answer: rests that differ by a bend at each wrist; the character maps no digits and
+// its hand rows were baked from a clip frame that holds each hand in the T-pose. Those rows keep
+// their rotation beside a clip whose hands the bake turned by their fingers: each hand turns as the clip.
+TEST(RetargetNodeTests, KnownAnswer_WristBentRest_HandRowsBakedFromAClipFrame_KeepTheirRotation)
+{
+    const SkeletonData straight = MakeHandSkeleton({});
+    for (size_t c = 0; c < kWristBends.size(); ++c)
+    {
+        const SkeletonData bent = MakeHandSkeleton(kWristBends[c]);
+        HumanoidRig clipRig(GUID(), std::filesystem::path("test://h-src.humanoidrig.json"));
+        BakeHandRig(straight, clipRig, FingerRows::OwnSide);
+        HumanoidRig tPoseFrame(GUID(), std::filesystem::path("test://h-frame.humanoidrig.json"));
+        BakeHandRig(bent, tPoseFrame, FingerRows::OwnSide);
+        HumanoidRig character(GUID(), std::filesystem::path("test://h-tgt.humanoidrig.json"));
+        BakeHandRig(bent, character, FingerRows::Unmapped);
+        for (auto& row : character.BoneMapMutable())
+        {
+            if (row.Canonical != HumanBone::LeftHand && row.Canonical != HumanBone::RightHand) continue;
+            for (const auto& frameRow : tPoseFrame.BoneMap())
+                if (frameRow.Canonical == row.Canonical) row.RetargetPoseRotation = frameRow.RetargetPoseRotation;
+            row.HandTurnSource = HandTurn::AsWritten; // as BakeRetargetPoseFromClipFrame leaves it
+        }
+        const std::vector<float> error = PlayHandClipErrorDeg(straight, clipRig, bent, character);
+        EXPECT_LT(error[kHLHand], 1.0f) << "case " << c << ", left hand";
+        EXPECT_LT(error[kHRHand], 1.0f) << "case " << c << ", right hand";
+    }
+}
+
+// Known answer: both rigs map the finger bases and one maps the thumbs, on the
+// twisted wrist bend. Neither hand rolls by its thumb: on one rest the hands turn
+// as the clip, and across two rests each hand equals the pair without thumbs, within 0.01 degrees.
+TEST(RetargetNodeTests, KnownAnswer_TwistedWrist_ThumbsOnOneRigOnly_NeitherRollsByTheThumb)
+{
+    const SkeletonData straight = MakeHandSkeleton({});
+    const SkeletonData twisted = MakeHandSkeleton(kWristBends[1]);
+    const std::vector<float> noThumbs = HandWorldErrorDeg(straight, FingerRows::FingerBaseOnly, twisted, FingerRows::FingerBaseOnly);
+    for (const bool clipHasThumbs : {true, false})
+    {
+        const FingerRows clipRows = clipHasThumbs ? FingerRows::OwnSide : FingerRows::FingerBaseOnly;
+        const FingerRows characterRows = clipHasThumbs ? FingerRows::FingerBaseOnly : FingerRows::OwnSide;
+        const std::vector<float> sameRest = HandWorldErrorDeg(twisted, clipRows, twisted, characterRows);
+        const std::vector<float> mixed = HandWorldErrorDeg(straight, clipRows, twisted, characterRows);
+        for (uint32 b : {kHLHand, kHRHand})
+        {
+            EXPECT_LT(sameRest[b], 0.01f) << "bone " << b << ", clip has thumbs " << clipHasThumbs;
+            EXPECT_NEAR(mixed[b], noThumbs[b], 0.01f) << "bone " << b << ", clip has thumbs " << clipHasThumbs;
+        }
+    }
+}
+
+// Known answer: a thumb base at the hand, or 1e-6 across from it, gives no roll. Each hand
+// records fingers, and its rotation is the one baked without thumbs.
+TEST(RetargetNodeTests, KnownAnswer_ThumbBaseAtTheHand_HandRecordsFingersWithoutRoll)
+{
+    HumanoidRig noThumbs(GUID(), std::filesystem::path("test://h-nothumbs.humanoidrig.json"));
+    BakeHandRig(MakeHandSkeleton({}), noThumbs, FingerRows::FingerBaseOnly);
+    for (const float across : {0.0f, 1e-6f})
+    {
+        SkeletonData skel = MakeHandSkeleton({});
+        for (uint32 b : {kHLThumb, kHRThumb})
+        {
+            const glm::vec3 t = glm::inverse(HandFixtureWorldRotation(static_cast<uint32>(kHParent[b]))) * glm::vec3(0.0f, 0.0f, across);
+            skel.RestTranslation[3 * b] = t.x;
+            skel.RestTranslation[3 * b + 1] = t.y;
+            skel.RestTranslation[3 * b + 2] = t.z;
+        }
+        HumanoidRig rig(GUID(), std::filesystem::path("test://h-thumbathand.humanoidrig.json"));
+        BakeHandRig(skel, rig, FingerRows::OwnSide);
+        for (size_t i = 0; i < rig.BoneMap().size(); ++i)
+        {
+            const HumanoidBoneMapping& row = rig.BoneMap()[i];
+            if (row.Canonical != HumanBone::LeftHand && row.Canonical != HumanBone::RightHand) continue;
+            EXPECT_EQ(row.HandTurnSource, HandTurn::Fingers) << "across " << across;
+            for (const HumanoidBoneMapping& ref : noThumbs.BoneMap())
+                if (ref.Canonical == row.Canonical)
+                    EXPECT_NEAR(std::abs(glm::dot(row.RetargetPoseRotation.GetGLM(), ref.RetargetPoseRotation.GetGLM())), 1.0f, 1e-6f)
+                        << "across " << across;
+        }
     }
 }

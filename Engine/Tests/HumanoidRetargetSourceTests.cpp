@@ -16,13 +16,25 @@
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "ECSModules/Rendering/Systems/HumanoidRetargetSystem.h"
+#include "ECSModules/Rendering/Systems/SkinningUploadSystem.h"
+#include "Engine/Rendering/BonePaletteLayout.h"
+#include "Engine/Rendering/PerFrameWritePool.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/RetargetGPUDataStore.h"
+#include "Engine/Rendering/RetargetRenderFeature.h"
+#include "Engine/Rendering/RetargetSubmission.h"
+#include "Engine/Rendering/SkinPaletteAtlas.h"
 #include "EngineLogCapture.h"
+#include "Memory/AllocationCountScope.h"
+#include "Rendering/Core/CommandList.h"
+#include "TestDeviceHelper.h"
+#include "Types/PathUtils.h"
 
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <string>
 
 #include <glm/gtc/quaternion.hpp>
@@ -50,6 +62,8 @@ class RetargetSourceTest : public testing::Test
     std::unique_ptr<R::HumanoidRetargetSystem> System;
     std::shared_ptr<TestAsset<ModelAsset>> SourceModel;
     std::shared_ptr<A::HumanoidRig> SourceRig, TargetRig;
+    // The target model is not loaded; only its rig is registered.
+    GUID TargetModel = GUID::Generate();
     std::shared_ptr<TestAsset<A::RetargetMap>> Map;
     uint32 Source = 0, Target = 0;
     std::vector<uint32> Runtimes;
@@ -80,12 +94,12 @@ class RetargetSourceTest : public testing::Test
         SourceModel->SetSkeletonIdForTest(Source);
         SourceModel->SetMeshesForTest({});
         Assets->RegisterLoadedAsset(SourceModel->GetGUID(), SourceModel);
-        SourceRig = Rig("source.humanoidrig.json");
-        TargetRig = Rig("target.humanoidrig.json");
+        SourceRig = Rig("source.humanoidrig.json", SourceModel->GetGUID());
+        TargetRig = Rig("target.humanoidrig.json", TargetModel);
         Map = std::make_shared<TestAsset<A::RetargetMap>>(GUID::Generate(), Root / "Assets/pair.retargetmap.json");
         A::AutoCreateRetargetMap(*SourceRig, *TargetRig, *Map);
-        Map->SetSourceRigRef(SourceRig->GetGUID());
-        Map->SetTargetRigRef(TargetRig->GetGUID());
+        Map->SetSourceModelRef(SourceModel->GetGUID());
+        Map->SetTargetModelRef(TargetModel);
         Map->SetState(AssetState::Loaded);
         Assets->RegisterLoadedAsset(Map->GetGUID(), Map);
     }
@@ -138,9 +152,10 @@ class RetargetSourceTest : public testing::Test
         return id;
     }
 
-    std::shared_ptr<A::HumanoidRig> Rig(const char* name)
+    std::shared_ptr<A::HumanoidRig> Rig(const char* name, const GUID& model)
     {
-        auto rig = std::make_shared<TestAsset<A::HumanoidRig>>(GUID::Generate(), Root / "Assets" / name);
+        auto rig = std::make_shared<TestAsset<A::HumanoidRig>>(ModelAsset::DeriveHumanoidRigGuid(model),
+                                                               Root / "Assets" / name);
         for (const auto bone : {A::HumanBone::Hips, A::HumanBone::Spine})
         {
             A::HumanoidBoneMapping mapping;
@@ -180,7 +195,7 @@ class RetargetSourceTest : public testing::Test
         rig = returned;
     }
 
-    uint32 Clip(bool sourceInfo = true, fs::path assetPath = "memory.anim")
+    uint32 Clip(bool sourceInfo = true, fs::path assetPath = "memory.anim", std::optional<GUID> modelGuid = {})
     {
         auto clip = std::make_shared<AnimationClip>(GUID::Generate(), std::move(assetPath));
         AnimChannel channel;
@@ -195,7 +210,9 @@ class RetargetSourceTest : public testing::Test
         channel.keys.push_back(key);
         clip->SetChannelsAndDurationForTest({channel}, 1);
         if (sourceInfo)
-            clip->SetSourceInfo(SourcePath, 0);
+            clip->SetSource(AssetReference(modelGuid.value_or(Assets->ResolveAssetGuid(SourcePath)), AssetType::Model,
+                                           PathToUtf8(SourcePath)),
+                            0);
         return R::ClipStore::Instance().RegisterRuntimeClip(clip->GetGUID(), clip);
     }
 
@@ -227,6 +244,65 @@ TEST_F(RetargetSourceTest, ClipChangeResolvesTheAnimationModelBeforeEvaluation)
     System->Update(*World, .1f);
     EXPECT_EQ(State(actor).SourceSkeletonId, Source);
     EXPECT_FALSE(Palette(actor).empty());
+}
+
+// A crossfade samples the outgoing and the incoming source clip through an entry each: the table binds each clip once,
+// not once a frame.
+TEST_F(RetargetSourceTest, ACrossfadeBindsEachSourceClipOnce)
+{
+    const uint32 outgoing = Clip();
+    const auto actor = Actor(Clip(), Source);
+    C::AnimatorRef* animator = World->GetComponentForWrite<C::AnimatorRef>(actor);
+    animator->PrevClipIndex = outgoing;
+    animator->BlendDuration = 100.0f;
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        for (int frame = 0; frame < 3; ++frame)
+            System->Update(*World, .1f);
+        Logger::Log::Flush();
+    }
+    EXPECT_FALSE(Palette(actor).empty());
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "AnimationSampling: skeletonBones="), 2u) << "one bind of each clip";
+}
+
+// A warm frame of one retargeted character asks for no more memory when its clip names a model than when the clip
+// names none: the frame reads the GUID that the clip holds.
+TEST_F(RetargetSourceTest, WarmFrameReadsTheClipModelWithoutMemoryRequests)
+{
+    const auto actor = Actor(Clip(), Source);
+    const auto warmFrame = [&]
+    {
+        for (int i = 0; i < 3; ++i)
+            System->Update(*World, .1f);
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        System->Update(*World, .1f);
+        return scope.Count();
+    };
+    const auto play = [&](uint32 clip)
+    {
+        World->GetComponentForWrite<C::AnimatorRef>(actor)->ClipIndex = clip;
+        World->GetComponentForWrite<C::HumanoidRetargeterComponent>(actor)->SourceClipIndex = clip;
+        World->GetComponentForWrite<C::HumanoidRetargeterComponent>(actor)->SourceSkeletonId = Source;
+        return warmFrame();
+    };
+    const uint64 namesModel = warmFrame();
+    ASSERT_EQ(State(actor).SourceSkeletonId, Source);
+    // A clip that names no model keeps the source skeleton the character holds, as Actor() sets it up.
+    const uint64 namesNone = play(Clip(false));
+    ASSERT_EQ(State(actor).SourceSkeletonId, Source);
+    // A clip that names its model by a path alone, or by a GUID nothing knows, is looked up once.
+    const uint64 pathOnly = play(Clip(true, "memory.anim", GUID::Null()));
+    ASSERT_EQ(State(actor).SourceSkeletonId, Source);
+    const uint64 unknownId = play(Clip(true, "memory.anim", GUID::Generate()));
+    ASSERT_EQ(State(actor).SourceSkeletonId, Source);
+    std::printf("[frame-count] one character, warm frame: clip names its model %llu, names none %llu, "
+                "path only %llu, unknown GUID %llu\n",
+                static_cast<unsigned long long>(namesModel), static_cast<unsigned long long>(namesNone),
+                static_cast<unsigned long long>(pathOnly), static_cast<unsigned long long>(unknownId));
+    EXPECT_EQ(namesModel, namesNone);
+    EXPECT_EQ(pathOnly, namesModel);
+    EXPECT_EQ(unknownId, namesModel);
 }
 
 TEST_F(RetargetSourceTest, FirstColdActorCannotSeedTargetAsSourceForTheSharedMap)
@@ -291,7 +367,8 @@ TEST_F(RetargetSourceTest, SwitchingAnimationModelsUsesTheNewModelsSkeleton)
     model->SetMeshesForTest({});
     Assets->RegisterLoadedAsset(model->GetGUID(), model);
     const auto next = Clip();
-    R::ClipStore::Instance().Get(next)->SetSourceInfo(path, 0);
+    R::ClipStore::Instance().Get(next)->SetSource(
+        AssetReference(Assets->ResolveAssetGuid(path), AssetType::Model, PathToUtf8(path)), 0);
     World->GetComponentForWrite<C::AnimatorRef>(actor)->ClipIndex = next;
     System->Update(*World, .1f);
     EXPECT_EQ(State(actor).SourceSkeletonId, skeleton);
@@ -327,6 +404,46 @@ TEST_F(RetargetSourceTest, UnusableSourceModelIsReportedOncePerCharacter)
                   .find(SourcePath.filename().string()),
               std::string::npos);
     EXPECT_EQ(State(actor).SourceSkeletonId, 0u);
+}
+
+TEST_F(RetargetSourceTest, UnusableSourceModelNamedByGuidAloneIsReportedByItsGuid)
+{
+    const GUID unknown = GUID::Generate();
+    const auto clip = Clip();
+    R::ClipStore::Instance().Get(clip)->SetSource(AssetReference(unknown, AssetType::Model, ""), 0);
+    Actor(clip, 0);
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("RetargetSourceTest sink is live");
+        System->Update(*World, .1f);
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    EXPECT_NE(TestLog::FirstLineContaining(lines, "cannot read a source skeleton").find(unknown.ToString()),
+              std::string::npos);
+}
+
+// A clip names its model by a path that has no model yet. The model appears with a content event: the next frame
+// finds it.
+TEST_F(RetargetSourceTest, ModelThatAppearsAfterAFailedLookupIsFoundOnTheNextFrame)
+{
+    const auto path = Root / "Assets/late.fbx";
+    const auto clip = Clip(false);
+    R::ClipStore::Instance().Get(clip)->SetSource(AssetReference(GUID::Null(), AssetType::Model, PathToUtf8(path)), 0);
+    const auto actor = Actor(clip, 0);
+    System->Update(*World, .1f);
+    ASSERT_EQ(State(actor).SourceSkeletonId, 0u);
+    std::ofstream(path) << "late in-memory animation model";
+    const auto skeleton = Skeleton(2, path);
+    auto model = std::make_shared<TestAsset<ModelAsset>>(Assets->ResolveAssetGuid(path), path);
+    model->SetSkeletonIdForTest(skeleton);
+    model->SetMeshesForTest({});
+    Assets->RegisterLoadedAsset(model->GetGUID(), model);
+    Assets->GetEventDispatcher().DispatchEvent(
+        AssetEvents::AssetCreated(model->GetGUID(), AssetType::Model, path.string()));
+    System->Update(*World, .1f);
+    EXPECT_EQ(State(actor).SourceSkeletonId, skeleton);
 }
 
 TEST_F(RetargetSourceTest, LoadingSourceModelStaysQuietUntilItCannotResolve)
@@ -387,7 +504,8 @@ TEST_F(RetargetSourceTest, SharedPendingClipRetriesAllActorsAndKeepsOtherSources
     otherModel->SetMeshesForTest({});
     Assets->RegisterLoadedAsset(otherModel->GetGUID(), otherModel);
     const auto otherClip = Clip();
-    R::ClipStore::Instance().Get(otherClip)->SetSourceInfo(path, 0);
+    R::ClipStore::Instance().Get(otherClip)->SetSource(
+        AssetReference(Assets->ResolveAssetGuid(path), AssetType::Model, PathToUtf8(path)), 0);
     const auto other = Actor(otherClip, 0);
 
     SourceModel->SetState(AssetState::Loading);
@@ -433,7 +551,7 @@ TEST_F(RetargetSourceTest, ReplacedClipAtTheSameIndexIsResolvedWithoutRetainedFr
     Assets->RegisterLoadedAsset(model->GetGUID(), model);
     auto replacement = std::make_shared<AnimationClip>(old->GetGUID(), old->GetPath());
     replacement->SetChannelsAndDurationForTest(old->GetChannels(), old->GetDuration());
-    replacement->SetSourceInfo(path, 0);
+    replacement->SetSource(AssetReference(Assets->ResolveAssetGuid(path), AssetType::Model, PathToUtf8(path)), 0);
     ASSERT_EQ(R::ClipStore::Instance().RegisterRuntimeClip(replacement->GetGUID(), replacement), index);
     old.reset();
     EXPECT_TRUE(weak.expired());
@@ -448,7 +566,7 @@ TEST_F(RetargetSourceTest, PausedCharacterLetsAStillSceneSettle)
     R::RenderServices services;
     System = std::make_unique<R::HumanoidRetargetSystem>(&services);
     const auto actor = Actor(Clip(), Source);
-    const auto casterVersion = [&] { return services.ShadowCasterContentVersion(World->GetWorldId()); };
+    const auto casterVersion = [&] { return services.ReadShadowCasterContentVersion(World->GetWorldId()); };
     System->Update(*World, .1f);
     ASSERT_FALSE(Palette(actor).empty());
 
@@ -478,7 +596,7 @@ TEST_F(RetargetSourceTest, PausedCharacterReportsAReimportedClipAndAReloadedMap)
     const auto index = Clip();
     const auto actor = Actor(index, Source);
     World->GetComponentForWrite<C::AnimatorRef>(actor)->Flags |= C::AnimatorRef::kFlag_Paused;
-    const auto casterVersion = [&] { return services.ShadowCasterContentVersion(World->GetWorldId()); };
+    const auto casterVersion = [&] { return services.ReadShadowCasterContentVersion(World->GetWorldId()); };
     System->Update(*World, .1f);
     ASSERT_FALSE(Palette(actor).empty());
     auto before = casterVersion();
@@ -490,7 +608,8 @@ TEST_F(RetargetSourceTest, PausedCharacterReportsAReimportedClipAndAReloadedMap)
     const auto old = R::ClipStore::Instance().Get(index);
     auto replacement = std::make_shared<AnimationClip>(old->GetGUID(), old->GetPath());
     replacement->SetChannelsAndDurationForTest(old->GetChannels(), old->GetDuration());
-    replacement->SetSourceInfo(SourcePath, 0);
+    replacement->SetSource(
+        AssetReference(Assets->ResolveAssetGuid(SourcePath), AssetType::Model, PathToUtf8(SourcePath)), 0);
     ASSERT_EQ(R::ClipStore::Instance().RegisterRuntimeClip(replacement->GetGUID(), replacement), index);
     System->Update(*World, .1f);
     EXPECT_GT(casterVersion(), before) << "a re-imported clip re-poses the character";
@@ -521,13 +640,14 @@ TEST_F(RetargetSourceTest, AMapThatLeavesMemoryIsResolvedAgainWhenItReturns)
     Assets->GetEventDispatcher().DispatchEvent(
         AssetEvents::AssetUnloaded(departed->GetGUID(), AssetType::RetargetMap, departed->GetPath().string()));
 
-    auto tilted = Rig("tilted.humanoidrig.json");
+    const GUID tiltedModel = GUID::Generate();
+    auto tilted = Rig("tilted.humanoidrig.json", tiltedModel);
     tilted->BoneMapMutable()[1].RetargetPoseRotation =
         Mathematics::Quaternion(glm::angleAxis(glm::radians(90.0f), glm::vec3(0, 0, 1)));
     Map = std::make_shared<TestAsset<A::RetargetMap>>(departed->GetGUID(), departed->GetPath());
     A::AutoCreateRetargetMap(*tilted, *TargetRig, *Map);
-    Map->SetSourceRigRef(tilted->GetGUID());
-    Map->SetTargetRigRef(TargetRig->GetGUID());
+    Map->SetSourceModelRef(tiltedModel);
+    Map->SetTargetModelRef(TargetModel);
     Map->SetState(AssetState::Loaded);
     Assets->RegisterLoadedAsset(Map->GetGUID(), Map);
 
@@ -579,5 +699,117 @@ TEST_F(RetargetSourceTest, SourceLessSharedClipRetainsEachActorsOwnSource)
     System->Update(*World, .1f);
     EXPECT_EQ(State(crossRig).SourceSkeletonId, Source);
     EXPECT_EQ(State(sameRig).SourceSkeletonId, Target);
+}
+
+// Sets GE_RETARGET_CPU=1 for one scope and restores the unset state. The CPU toggle cache is
+// reset on both edges, so the flag is read again by the system under test and by later tests.
+class ForcedCpuRetargetScope
+{
+  public:
+    ForcedCpuRetargetScope()
+    {
+#if defined(_WIN32)
+        _putenv_s("GE_RETARGET_CPU", "1");
+#else
+        setenv("GE_RETARGET_CPU", "1", 1);
+#endif
+        R::ResetRetargetCPUToggle();
+    }
+    ~ForcedCpuRetargetScope()
+    {
+#if defined(_WIN32)
+        _putenv_s("GE_RETARGET_CPU", "");
+#else
+        unsetenv("GE_RETARGET_CPU");
+#endif
+        R::ResetRetargetCPUToggle();
+    }
+};
+
+// Releases the system before the render services it points at, then the device.
+struct DeviceServicesScope
+{
+    std::unique_ptr<R::HumanoidRetargetSystem>& System;
+    R::RenderServices& Services;
+    GameEngine::Rendering::IDevice& Device;
+    ~DeviceServicesScope()
+    {
+        System.reset();
+        Services.Shutdown();
+        Device.Shutdown();
+    }
+};
+
+// Copies the palette writes that the frame's render graph records into the atlas, then waits.
+void ExecutePaletteGrowthCopies(R::RenderServices& services, GameEngine::Rendering::IDevice& device)
+{
+    using GameEngine::Rendering::CommandList;
+    using GameEngine::Rendering::IDevice;
+    const auto copies = services.GetPerFrameWritePool().TakeFrameCopies(R::FrameWriteUsage::BonePalette);
+    if (copies.empty())
+        return;
+    auto commands = device.CreateCommandList(IDevice::QueueType::Graphics);
+    commands->Begin();
+    for (const auto& copy : copies)
+        commands->CopyBuffer(copy.Source, services.GetSkinPaletteAtlas().GetBuffer(), copy.Bytes, copy.Offset,
+                             copy.Offset);
+    commands->End();
+    std::vector<CommandList*> lists{commands.get()};
+    device.ExecuteCommandLists(lists);
+    device.WaitForIdle();
+}
+
+TEST_F(RetargetSourceTest, ForcedCpuPathUploadsTheRetargetedPalette)
+{
+    // With GE_RETARGET_CPU=1 the GPU dispatch is off, so the CPU palette is the only producer:
+    // it must reach the atlas slot that the character's offset names.
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    ForcedCpuRetargetScope forcedCpu;
+    ASSERT_TRUE(R::IsRetargetCPUOnly());
+    R::RenderServices services;
+    DeviceServicesScope release{System, services, *device};
+    ASSERT_TRUE(services.Initialize(device.get()));
+    auto& feature = services.GetRetargetRenderFeature();
+    ASSERT_TRUE(feature.IsInitialized()) << "the retarget kernel must be staged beside the test";
+    ASSERT_FALSE(feature.IsGpuEnabled()) << "the feature and the system read one flag";
+
+    System = std::make_unique<R::HumanoidRetargetSystem>(&services);
+    R::SkinningUploadSystem upload(&services);
+    const auto actor = Actor(Clip(), Source);
+
+    auto& store = R::SkeletonStore::Instance();
+    services.GetPerFrameWritePool().BeginFrame(0);
+    services.GetSkinPaletteAtlas().BeginFrame(services.GetPerFrameWritePool(), store.GetLivePaletteBoneCount());
+    store.RollPaletteOffsets();
+    feature.BeginFrame(0);
+    System->Update(*World, .1f);
+    upload.Update(*World, .1f);
+    ExecutePaletteGrowthCopies(services, *device);
+
+    const auto& palette = Palette(actor);
+    ASSERT_EQ(palette.size(), 3u * 16u);
+    const float spineCosine = palette[16 + 5];
+    ASSERT_LT(spineCosine, .99f) << "premise: the clip turns the spine, so the palette is not the bind pose";
+
+    const uint32 runtimeId = World->GetComponent<C::SkeletonRef>(actor)->runtimeId;
+    EXPECT_FALSE(feature.GetDataStore().IsRetargetGPUHandled(runtimeId))
+        << "a forced-CPU character must not take a slot that only the GPU dispatch writes";
+    const uint32 offset = store.GetRuntime(runtimeId)->AtlasPaletteOffsetBones;
+    ASSERT_NE(offset, R::SkinPaletteAtlas::kIdentityPaletteOffsetBones);
+
+    const auto& atlas = services.GetSkinPaletteAtlas();
+    const auto* rows = static_cast<const float*>(device->MapBuffer(atlas.GetBuffer()));
+    ASSERT_NE(rows, nullptr);
+    for (uint32 bone = 0; bone < 3; ++bone)
+    {
+        float expected[R::BonePaletteLayout::kFloatsPerBone];
+        R::BonePaletteLayout::PackMat4ToRows(palette.data() + bone * 16, expected);
+        const float* stored = rows + (offset + bone) * R::BonePaletteLayout::kFloatsPerBone;
+        for (uint32 k = 0; k < R::BonePaletteLayout::kFloatsPerBone; ++k)
+            EXPECT_NEAR(stored[k], expected[k], 1e-4f) << "bone " << bone << " element " << k;
+    }
+    device->UnmapBuffer(atlas.GetBuffer());
 }
 } // namespace

@@ -5,7 +5,8 @@
 //      reason (a crash, a forced stop).
 //   2. CompileServerClient::StopStartedServers stops the hosts a compile
 //      launched, which is what an orderly Editor shutdown runs, and returns
-//      within its bound even when a host has stopped responding.
+//      within its bound even when a host has stopped responding. A compile
+//      after the stop launches a new host.
 // Fixture teardown also reaps test hosts on orderly exit (__shutdown__,
 // bounded grace, then kill), so cleanup does not depend on the job alone.
 #include <gtest/gtest.h>
@@ -45,17 +46,19 @@ uint32_t WaitForHostPid(const std::string& pipeName)
     return pid;
 }
 
+// A compile request for an empty workspace.
+constexpr const char* kEmptyWorkspaceRequest =
+    "{\"ProjectRoot\":\".\",\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[],"
+    "\"PreferredStrategy\":\"Incremental\",\"ForceFull\":false}";
+
 // Makes the client launch a host itself, as the Editor's first script compile
 // does: an empty-workspace compile on a pipe nobody serves. Returns the host's
 // pid, or 0 when no host could be started.
 uint32_t LaunchHostThroughCompile(const std::string& pipeName)
 {
-    const std::string requestJson =
-        "{\"ProjectRoot\":\".\",\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[],"
-        "\"PreferredStrategy\":\"Incremental\",\"ForceFull\":false}";
     GameEngine::CompileServerClient client(std::unique_ptr<GameEngine::IHotReloadTransport>{}, pipeName);
     GameEngine::CompileServerResponse response;
-    (void)client.Compile(requestJson, response);
+    (void)client.Compile(kEmptyWorkspaceRequest, response);
     return WaitForHostPid(pipeName);
 }
 
@@ -111,10 +114,8 @@ TEST(CompileServerHostLifetime, TestSpawnedHostIsJobBoundAndReapedByTeardown)
 #ifdef _WIN32
     const std::string pipeName = CompileServerTestHost::UniquePipeName("Lifetime");
 
-    if (!CompileServerTestHost::StartTestCompileServer(pipeName))
-    {
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping lifetime test";
-    }
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName))
+        << "CompileServerHost did not start; the suite's build builds it, so the launch path failed";
 
     const uint32_t pid = WaitForHostPid(pipeName);
     ASSERT_NE(pid, 0u) << "Host never became reachable on pipe '" << pipeName << "'";
@@ -152,10 +153,7 @@ TEST(CompileServerHostLifetime, StopStartedServersStopsTheHostACompileLaunched)
 {
     const std::string pipeName = CompileServerTestHost::UniquePipeName("StopStarted");
     const uint32_t pid = LaunchHostThroughCompile(pipeName);
-    if (pid == 0)
-    {
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping stop test";
-    }
+    ASSERT_NE(pid, 0u) << "The compile launched no reachable host on pipe '" << pipeName << "'";
     ASSERT_TRUE(std::filesystem::exists(HostPidFile(pipeName))) << "Host pid=" << pid << " wrote no pid file";
 
     GameEngine::CompileServerClient::StopStartedServers();
@@ -167,14 +165,31 @@ TEST(CompileServerHostLifetime, StopStartedServersStopsTheHostACompileLaunched)
     EXPECT_EQ(CompileServerTestHost::QueryHostPid(pipeName), 0u);
 }
 
+TEST(CompileServerHostLifetime, CompileAfterStopStartedServersLaunchesANewHost)
+{
+    const std::string pipeName = CompileServerTestHost::UniquePipeName("RelaunchAfterStop");
+    const uint32_t stoppedPid = LaunchHostThroughCompile(pipeName);
+    ASSERT_NE(stoppedPid, 0u) << "The compile launched no reachable host on pipe '" << pipeName << "'";
+    GameEngine::CompileServerClient::StopStartedServers();
+    ASSERT_TRUE(IsProcessGone(stoppedPid)) << "Host pid=" << stoppedPid << " still alive after StopStartedServers";
+
+    // The next compile on the pipe comes right after the stop, so the launch of the
+    // stopped host is still recent. It must start a new host, not wait for the stopped one.
+    GameEngine::CompileServerClient client(std::unique_ptr<GameEngine::IHotReloadTransport>{}, pipeName);
+    GameEngine::CompileServerResponse response;
+    EXPECT_TRUE(client.Compile(kEmptyWorkspaceRequest, response)) << "The compile after the stop got no answer from a host";
+    const uint32_t newPid = WaitForHostPid(pipeName);
+    EXPECT_NE(newPid, 0u) << "No host serves pipe '" << pipeName << "' after the compile";
+    EXPECT_NE(newPid, stoppedPid);
+
+    GameEngine::CompileServerClient::StopStartedServers();
+}
+
 TEST(CompileServerHostLifetime, StopStartedServersReturnsWhileTheHostIsFrozen)
 {
     const std::string pipeName = CompileServerTestHost::UniquePipeName("StopFrozen");
     const uint32_t pid = LaunchHostThroughCompile(pipeName);
-    if (pid == 0)
-    {
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping frozen-host test";
-    }
+    ASSERT_NE(pid, 0u) << "The compile launched no reachable host on pipe '" << pipeName << "'";
     FreezeProcess(pid);
 
     const auto start = std::chrono::steady_clock::now();

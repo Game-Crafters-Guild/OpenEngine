@@ -26,6 +26,7 @@ namespace GameEngine.SourceGenerators
         private const string BeforeAttributeFqn = "GameEngine.Scripting.BeforeAttribute";
         private const string ReadOnlyOptionalFqn = "GameEngine.Scripting.ReadOnlyOptional";
         private const string EntityCommandsFqn = "GameEngine.Scripting.EntityCommands";
+        private const string EntityFqn = "GameEngine.Entity";
         private const string BuiltInComponentAttributeFqn = "GameEngine.Scripting.BuiltInComponentAttribute";
 
         public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -55,6 +56,10 @@ namespace GameEngine.SourceGenerators
                 .Collect();
 
             context.RegisterSourceOutput(componentSchemaCandidates, ComponentSchemaPipeline.EmitComponentSchemas);
+
+            // Pipeline 4: register the AI input, condition, task and event of each [AiInput], [AiCondition],
+            // [AiTask] and [AiEvent] class at assembly load.
+            AiNamesPipeline.Register(context);
         }
 
         /// <summary>
@@ -254,8 +259,7 @@ namespace GameEngine.SourceGenerators
                     {
                         ep.Role = ParameterRole.DeltaTime;
                     }
-                    else if (param.Type.SpecialType == SpecialType.System_UInt32
-                        && param.Name == "entityId")
+                    else if (param.Type.ToDisplayString() == EntityFqn)
                     {
                         ep.Role = ParameterRole.EntityId;
                     }
@@ -1504,14 +1508,14 @@ namespace GameEngine.SourceGenerators
             sb.AppendLine("if (__count == 0) continue;");
             sb.AppendLine();
 
-            // Get entity IDs if needed (clamped so __entityIds[__i] can never overrun).
+            // Get the chunk's entities if needed (clamped so __entities[__i] can never overrun).
             if (model.HasEntityId)
             {
                 sb.Append(indent5);
                 sb.AppendLine(
-                    "var __entityIds = ChunkQueryNative.GetChunkEntityIds(__queryHandle, __a, __c);");
+                    "var __entities = ChunkQueryNative.GetChunkEntities(__queryHandle, __a, __c);");
                 sb.Append(indent5);
-                sb.AppendLine("__count = Math.Min(__count, __entityIds.Length);");
+                sb.AppendLine("__count = Math.Min(__count, __entities.Length);");
             }
 
             // Inner entity loop.
@@ -1561,7 +1565,7 @@ namespace GameEngine.SourceGenerators
                 }
                 else if (param.Role == ParameterRole.EntityId)
                 {
-                    sb.Append("__entityIds[__i]");
+                    sb.Append("__entities[__i]");
                 }
                 else if (param.Role == ParameterRole.Component)
                 {
@@ -1897,7 +1901,7 @@ namespace GameEngine.SourceGenerators
             id: "GE0004",
             title: "Component parameter type does not implement IComponent",
             messageFormat:
-                "Parameter type '{0}' does not implement IComponent",
+                "Parameter type '{0}' does not implement IComponent. Implement IComponent on '{0}', or use a parameter that Execute also takes: 'float deltaTime', EntityCommands, or an Entity to get the current entity.",
             category: Category,
             defaultSeverity: DiagnosticSeverity.Error,
             isEnabledByDefault: true);
@@ -2120,6 +2124,198 @@ namespace GameEngine.SourceGenerators
                 "'{0} = ...' writes every byte of '{1}', including the fields the engine keeps (hidden, read-only "
                 + "and runtime fields); set the fields you change",
             category: Category,
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0029_AiNameWithoutMethod = new(
+            id: "GE0029",
+            title: "An AI name class without its method",
+            messageFormat:
+                "'{0}' has [{1}] but no '{2}'; add the method, or the AI does not get the name",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0030_AiNameNotReachable = new(
+            id: "GE0030",
+            title: "An AI name class that the generated code cannot reach",
+            messageFormat:
+                "'{0}' has [{1}] but it or a class around it is private or protected; make it public or internal",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0031_AiNameEmpty = new(
+            id: "GE0031",
+            title: "An AI name class with an empty name",
+            messageFormat: "'{0}' has [{1}] with an empty name; give the name that a program file uses",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0032_AiNameGenericClass = new(
+            id: "GE0032",
+            title: "An AI name class that is generic",
+            messageFormat:
+                "'{0}' has [{1}] but it or a class around it is generic, so the generated code cannot name it; "
+                + "make it a class that is not generic",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0033_AiNameFileClash = new(
+            id: "GE0033",
+            title: "Two AI name classes with one generated file name",
+            messageFormat:
+                "'{0}' and '{2}' have [{1}] and give one generated file name; rename one of the two classes",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0034_AiNameTwice = new(
+            id: "GE0034",
+            title: "Two classes with one AI name",
+            messageFormat:
+                "'{0}' and '{2}' both have [{1}(\"{3}\")]; give each class a name of its own, or the engine refuses "
+                + "the second when the scripts load",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0035_AiTaskMemoryTypes = new(
+            id: "GE0035",
+            title: "An AI task whose methods name different memory types",
+            messageFormat:
+                "'{0}' has [{1}] but its methods name the memory types '{2}'; give Enter, Tick and Exit the same "
+                + "memory struct, or no memory parameter",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0036_AiTaskMemoryNotValues = new(
+            id: "GE0036",
+            title: "An AI task memory that holds more than values",
+            messageFormat:
+                "'{0}' has [{1}] but its memory '{2}' is not a struct of value fields; the engine keeps the memory "
+                + "as numbers, so give it only numbers, bools, enums, fixed buffers and structs of them, and no "
+                + "pointer",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0037_AiTaskMemoryHoldsEntity = new(
+            id: "GE0037",
+            title: "An AI task memory that holds an Entity",
+            messageFormat:
+                "'{0}' has [{1}] but its memory '{2}' holds an Entity; a game save keeps the memory as numbers, and "
+                + "after a load the number does not name the entity, so keep the entity in a component of the game",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0038_AiTaskMemoryTooLarge = new(
+            id: "GE0038",
+            title: "An AI task memory over 252 bytes",
+            messageFormat:
+                "'{0}' has [{1}] but its memory '{2}; the engine keeps 252 bytes for the memory of a task, so make "
+                + "the struct smaller",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0039_AiCommandDataNotValues = new(
+            id: "GE0039",
+            title: "An AI command data that holds more than values",
+            messageFormat:
+                "'{0}' has [{1}] but its data '{2}' is not a struct of value fields; the engine copies the data as "
+                + "bytes, so give it only numbers, bools, enums, fixed buffers, entities and structs of them, and no "
+                + "pointer",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0040_AiCommandDataTooLarge = new(
+            id: "GE0040",
+            title: "An AI command data over 64 bytes",
+            messageFormat:
+                "'{0}' has [{1}] but its data '{2}; an order holds 64 bytes at most, so make the struct smaller, or "
+                + "keep the rest in a component and give its entity",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0041_AiArgumentType = new(
+            id: "GE0041",
+            title: "An AI argument of a type that an argument does not take",
+            messageFormat:
+                "'{0}' has [{1}] but the field {2}; an argument is a float, a uint, a System.Numerics.Vector3, an "
+                + "AssetGuid or an Entity, so use one of them",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0042_AiArgumentWithoutAttribute = new(
+            id: "GE0042",
+            title: "AI arguments with no field, or with a field without [AiArgument]",
+            messageFormat: "'{0}' has [{1}] but {2}",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0043_AiArgumentDefault = new(
+            id: "GE0043",
+            title: "An AI argument default of another type",
+            messageFormat:
+                "'{0}' has [{1}] but the default of its argument '{2}; give a default of the type of the field, or no "
+                + "default",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0044_AiArgumentEntityDefault = new(
+            id: "GE0044",
+            title: "An Entity AI argument with a default",
+            messageFormat:
+                "'{0}' has [{1}] but the argument '{2}' is an Entity and has a default; remove the default, because "
+                + "each agent gives the entity of a parameter of the program",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0045_AiArgumentName = new(
+            id: "GE0045",
+            title: "AI arguments with an empty or a repeated name",
+            messageFormat: "'{0}' has [{1}] but {2}; give each argument a name of its own",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0046_AiArgumentsTypes = new(
+            id: "GE0046",
+            title: "AI task methods that name different arguments",
+            messageFormat:
+                "'{0}' has [{1}] but its methods name the arguments '{2}'; name one struct in each method that takes "
+                + "arguments",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0047_AiArgumentsTooLarge = new(
+            id: "GE0047",
+            title: "AI arguments over 64 bytes",
+            messageFormat:
+                "'{0}' has [{1}] but its arguments '{2}; the arguments of a task or a condition take 64 bytes at most, "
+                + "so use fewer arguments",
+            category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0048_AiArgumentsLayout = new(
+            id: "GE0048",
+            title: "AI arguments with a layout of their own",
+            messageFormat:
+                "'{0}' has [{1}] but its arguments {2}, because the engine writes the fields in their order",
+            category: "GameEngine.AI",
             defaultSeverity: DiagnosticSeverity.Error,
             isEnabledByDefault: true);
     }

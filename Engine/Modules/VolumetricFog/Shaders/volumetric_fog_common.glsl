@@ -77,56 +77,10 @@ float FogFrameJitter(ivec3 id)
     return (FogStbnStyleScalar(id) - 0.5) * fog.uVolumeParams.w;
 }
 
-float FogLocalVolumeOutsideDistance(vec3 worldPos)
-{
-    vec3 delta = worldPos - fog.uLocalVolumeCenterShape.xyz;
-    vec3 localPos = vec3(
-        dot(delta, fog.uLocalVolumeAxisXHalfExtent.xyz),
-        dot(delta, fog.uLocalVolumeAxisYHalfExtent.xyz),
-        dot(delta, fog.uLocalVolumeAxisZHalfExtent.xyz));
-    vec3 halfExtents = max(vec3(
-        fog.uLocalVolumeAxisXHalfExtent.w,
-        fog.uLocalVolumeAxisYHalfExtent.w,
-        fog.uLocalVolumeAxisZHalfExtent.w), vec3(0.001));
-
-    int shape = int(fog.uLocalVolumeCenterShape.w + 0.5);
-    if (shape == 1)
-    {
-        vec3 k1v = localPos / halfExtents;
-        vec3 k2v = localPos / (halfExtents * halfExtents);
-        float k1 = length(k1v);
-        float k2 = length(k2v);
-        return max(k1 > 0.0 && k2 > 0.0 ? k1 * (k1 - 1.0) / k2 : 0.0, 0.0);
-    }
-    if (shape == 2 || shape == 3)
-    {
-        float radial = max(halfExtents.x, halfExtents.z);
-        float axisCore = max(halfExtents.y - radial, 0.0);
-        float qy = abs(localPos.y) - axisCore;
-        float qLen = length(localPos.xz);
-        if (shape == 2)
-        {
-            float dx = qLen;
-            float dy = max(qy, 0.0);
-            return max(sqrt(dx * dx + dy * dy) - radial, 0.0);
-        }
-
-        float dx = qLen - radial;
-        float dy = max(qy, 0.0);
-        float dist = max(dx, 0.0);
-        if (dy > 0.0)
-            dist = sqrt(max(dx, 0.0) * max(dx, 0.0) + dy * dy);
-        return max(dist, 0.0);
-    }
-
-    vec3 outside = max(abs(localPos) - halfExtents, vec3(0.0));
-    return length(outside);
-}
-
 #ifdef GE_VOLUMETRIC_FOG_BIND_LOCAL_VOLUMES
-float FogLocalVolumeOutsideDistancePacked(vec3 worldPos, vec4 centerShape, vec4 axisXHalfExtent, vec4 axisYHalfExtent, vec4 axisZHalfExtent)
+float FogLocalVolumeOutsideDistancePacked(vec3 positionRel, vec4 centerShape, vec4 axisXHalfExtent, vec4 axisYHalfExtent, vec4 axisZHalfExtent)
 {
-    vec3 delta = worldPos - centerShape.xyz;
+    vec3 delta = positionRel - centerShape.xyz;
     vec3 localPos = vec3(
         dot(delta, axisXHalfExtent.xyz),
         dot(delta, axisYHalfExtent.xyz),
@@ -167,10 +121,10 @@ float FogLocalVolumeOutsideDistancePacked(vec3 worldPos, vec4 centerShape, vec4 
     return length(outside);
 }
 
-float FogLocalVolumeWeightPacked(vec3 worldPos, FogLocalVolumePacked volume)
+float FogLocalVolumeWeightPacked(vec3 positionRel, FogLocalVolumePacked volume)
 {
     float outsideDistance = FogLocalVolumeOutsideDistancePacked(
-        worldPos,
+        positionRel,
         volume.centerShape,
         volume.axisXHalfExtent,
         volume.axisYHalfExtent,
@@ -186,9 +140,10 @@ float FogLocalVolumeWeightPacked(vec3 worldPos, FogLocalVolumePacked volume)
     return t * t * (3.0 - 2.0 * t) * clamp(volume.params0.y, 0.0, 64.0);
 }
 
-vec3 FogLocalPositionPacked(vec3 worldPos, FogLocalVolumePacked volume)
+// The position in the volume's axes, divided by the half extents: 1 is the volume's edge on each axis.
+vec3 FogLocalPositionPacked(vec3 positionRel, FogLocalVolumePacked volume)
 {
-    vec3 delta = worldPos - volume.centerShape.xyz;
+    vec3 delta = positionRel - volume.centerShape.xyz;
     vec3 halfExtents = max(vec3(volume.axisXHalfExtent.w, volume.axisYHalfExtent.w, volume.axisZHalfExtent.w), vec3(0.001));
     return vec3(
         dot(delta, volume.axisXHalfExtent.xyz),
@@ -196,45 +151,27 @@ vec3 FogLocalPositionPacked(vec3 worldPos, FogLocalVolumePacked volume)
         dot(delta, volume.axisZHalfExtent.xyz)) / halfExtents;
 }
 
-vec3 FogLocalPositionWorldPacked(vec3 worldPos, FogLocalVolumePacked volume)
+// The position in the volume's axes, in meters from the volume's center.
+vec3 FogLocalPositionMetersPacked(vec3 positionRel, FogLocalVolumePacked volume)
 {
-    vec3 delta = worldPos - volume.centerShape.xyz;
+    vec3 delta = positionRel - volume.centerShape.xyz;
     return vec3(
         dot(delta, volume.axisXHalfExtent.xyz),
         dot(delta, volume.axisYHalfExtent.xyz),
         dot(delta, volume.axisZHalfExtent.xyz));
 }
 
-float FogLocalGradientFactor(vec3 worldPos, vec2 uv, vec3 sunDir, FogLocalVolumePacked volume)
+float FogLocalGradientFactor(vec3 positionRel, vec2 uv, vec3 sunDir, FogLocalVolumePacked volume)
 {
     int mode = int(volume.params1.z + 0.5);
-    if (mode == 1) return clamp(FogLocalPositionPacked(worldPos, volume).x * 0.5 + 0.5, 0.0, 1.0);
-    if (mode == 2) return clamp(FogLocalPositionPacked(worldPos, volume).y * 0.5 + 0.5, 0.0, 1.0);
-    if (mode == 3) return clamp(FogLocalPositionPacked(worldPos, volume).z * 0.5 + 0.5, 0.0, 1.0);
+    if (mode == 1) return clamp(FogLocalPositionPacked(positionRel, volume).x * 0.5 + 0.5, 0.0, 1.0);
+    if (mode == 2) return clamp(FogLocalPositionPacked(positionRel, volume).y * 0.5 + 0.5, 0.0, 1.0);
+    if (mode == 3) return clamp(FogLocalPositionPacked(positionRel, volume).z * 0.5 + 0.5, 0.0, 1.0);
     if (mode == 4) return clamp(1.0 - uv.y, 0.0, 1.0);
-    if (mode == 5) return clamp(dot(normalize(worldPos - volume.centerShape.xyz), normalize(sunDir)) * 0.5 + 0.5, 0.0, 1.0);
+    if (mode == 5) return clamp(dot(normalize(positionRel - volume.centerShape.xyz), normalize(sunDir)) * 0.5 + 0.5, 0.0, 1.0);
     return 0.5;
 }
 #endif
-
-float FogLocalVolumeWeight(vec3 worldPos)
-{
-    if (fog.uHeightParams.w > 0.5)
-        return 1.0;
-    if (fog.uLocalVolumeParams.y < 0.5)
-        return 0.0;
-
-    float outsideDistance = FogLocalVolumeOutsideDistance(worldPos);
-    if (outsideDistance <= 0.0)
-        return 1.0;
-
-    float blend = max(fog.uLocalVolumeParams.x, 0.0);
-    if (blend <= 0.0 || outsideDistance >= blend)
-        return 0.0;
-
-    float t = 1.0 - outsideDistance / blend;
-    return t * t * (3.0 - 2.0 * t);
-}
 
 float FogSliceCoord(int z, float jitter)
 {

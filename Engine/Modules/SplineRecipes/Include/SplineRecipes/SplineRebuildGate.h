@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/WorldPosition.h"
 #include "SplineRecipes/SplineRecipesScriptApi.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
 #include "Types/Types.h"
@@ -18,13 +19,15 @@ namespace GameEngine::SplineRecipes
 inline constexpr float32 kSplineRebuildSettleSeconds = 0.25f;
 
 // The inputs every spline recipe controller observes besides its own recipe: the
-// spline data it samples and the transform that places it.
+// spline data it samples and the frame of the transform that places it.
 struct SplineObservedInputs
 {
     uint64 SplineVersion = 0;
     uint32 DataIndex = 0;      // service handle: a scene reload or MCP
     uint32 DataGeneration = 0; // re-create binds fresh data at any version
-    Mathematics::Matrix4x4 WorldMatrix;
+    // The placer's frame: its anchor (WorldPosition::FrameAnchor) and its matrix relative to the anchor.
+    Mathematics::WorldPosition Anchor{};
+    Mathematics::Matrix4x4 FrameMatrix;
     bool Valid = false;
 
     // Bitwise on the matrix, so a NaN in a transform cannot make an observation
@@ -33,13 +36,14 @@ struct SplineObservedInputs
 };
 
 // Reads the spline data a recipe entity binds (version and validity) alongside its
-// handle and world matrix. The SplineData pointer is read only within this call on
+// handle and frame. The SplineData pointer is read only within this call on
 // the main thread, never held across a CreateSpline, per SplineService's
 // pointer-stability caveat.
 SplineObservedInputs ObserveSpline(const SplineECS::SplineService& splineService,
                                    uint32 dataIndex,
                                    uint32 dataGeneration,
-                                   const Mathematics::Matrix4x4& worldMatrix);
+                                   const Mathematics::WorldPosition& anchor,
+                                   const Mathematics::Matrix4x4& frameMatrix);
 
 // The observe, settle and defer state machine that decides when a spline recipe
 // controller rebuilds its generated output. ObservedT is the controller's own
@@ -55,11 +59,9 @@ class SplineRebuildGate
 public:
     // Records this frame's observation and answers whether the recipe rebuilds now.
     //
-    // "Applied" counts only while every piece of output is still alive
-    // (outputsAlive): a scene reload can revive the same entity id, handle slot and
-    // version while the output died with the old world, so dead output always
-    // forces a rebuild. Otherwise a built recipe rebuilds once an edit has been
-    // stable for the settle window.
+    // "Applied" counts only while all output is still alive (outputsAlive): a scene reload can revive
+    // the same entity handle whose output died with the old world, so dead output forces a rebuild.
+    // Otherwise a built recipe rebuilds once an edit has been stable for the settle window.
     //
     // The first build of a ground-reading recipe waits for ground that is both
     // there and final. The scene loader instantiates every entity up front and
@@ -73,7 +75,7 @@ public:
                                      ConformSurfaceReadiness surfaceReadiness,
                                      bool readsSurface,
                                      float32 deltaSeconds,
-                                     uint32 entityId)
+                                     ECS::EntityHandle entity)
     {
         if (!(m_LastSeen == current))
         {
@@ -89,7 +91,7 @@ public:
             return false;
 
         if (DeferFirstBuild(surfaceReadiness, readsSurface, m_AppliedOnce,
-                            m_StableSeconds >= kSplineRebuildSettleSeconds, deltaSeconds, entityId,
+                            m_StableSeconds >= kSplineRebuildSettleSeconds, deltaSeconds, entity,
                             m_FirstBuildDeferredSeconds, m_FirstBuildDeferWarned))
             return false;
 

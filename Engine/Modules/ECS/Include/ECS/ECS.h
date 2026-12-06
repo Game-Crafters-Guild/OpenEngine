@@ -6,12 +6,14 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Types.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cassert>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <compare>
 #include <concepts>
 #include <cstdint>
 #include <cstring>
@@ -23,7 +25,10 @@
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -63,22 +68,28 @@ concept System = requires(T t) {
 
 // Type aliases
 //
-// ComponentTypeId is the consteval Hash64 of the normalized type name
+// ComponentTypeId is the consteval FNV-1a hash of the normalized type name
 // (see ComponentTypeName.h). Explicit uint64_t — must not narrow to size_t,
 // which is 32-bit on some ARM targets.
 using ComponentTypeId = std::uint64_t;
-using EntityId = uint32;
-using EntityVersion = uint16;
+using EntityVersion = uint32;
 using EntityIndex = uint32;
 
 // Constants
 inline constexpr std::size_t kChunkSize = 16 * 1024; // 16KB chunks for cache efficiency
 inline constexpr std::size_t kCacheLineSize = 64;
-inline constexpr EntityId kInvalidEntity = std::numeric_limits<EntityId>::max();
-inline constexpr EntityIndex kEntityIndexBits = 20;     // 1M entities
-inline constexpr EntityVersion kEntityVersionBits = 12; // 4096 versions
-inline constexpr EntityIndex kEntityIndexMask = (1u << kEntityIndexBits) - 1;
-inline constexpr EntityVersion kEntityVersionMask = (1u << kEntityVersionBits) - 1;
+// A slot issues the versions 1 to kMaxEntityVersion; version 0 means the slot issued no handle.
+// After its last version the slot retires and never returns to the free list, so a version never
+// wraps. The slot record keeps bit 31 of its version word for `alive`, so a version has 31 bits.
+inline constexpr EntityVersion kMaxEntityVersion = 0x7FFF'FFFFu;
+// The most entities a world holds: the indices 0 to kMaxEntities - 1. The all-ones index is never
+// issued: the spatial grid's filter and the hierarchy's root row use all ones for "no entity".
+// A create past this limit returns an invalid handle.
+inline constexpr std::size_t kMaxEntities = 0xFFFF'FFFFu;
+// The slot record holds a chunk index in kChunkIndexBits bits: 524,288 chunks of 16 KB, 8 GiB of rows in
+// one archetype. It holds a row in kIndexInChunkBits bits: a 16 KB chunk holds at most 2,046 rows.
+inline constexpr uint32 kChunkIndexBits = 19;
+inline constexpr uint32 kIndexInChunkBits = 11;
 
 // Two-level entity location within an ArchetypeTable.
 // ChunkIndex identifies the 16KB chunk; IndexInChunk is the slot within it.
@@ -89,78 +100,94 @@ struct EntityLocation
 };
 
 
-// Enhanced entity handle with stable reference guarantee
+// Reference to an entity of a world: the slot index and the version of the slot that issued it.
+// A raw number is not a handle: Bits() and FromBits() are the only ways across an interface.
 struct EntityHandle
 {
-    union
-    {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4201) // nonstandard extension used: nameless struct/union
-#endif
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#endif
-        struct
-        {
-            uint32 index : kEntityIndexBits;
-            uint32 version : kEntityVersionBits;
-        };
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-        uint32 id;
-    };
+    EntityIndex Index = 0;     // The slot in the world's entity table.
+    EntityVersion Version = 0; // 0 names no entity. A slot issues 1 to kMaxEntityVersion.
 
-    constexpr EntityHandle() : id(kInvalidEntity) {}
-    EntityHandle(EntityIndex idx, EntityVersion ver) : index(idx), version(ver) {}
+    // No slot issues version 0, so a handle with version 0 names no entity. EntityHandle{} is all bits
+    // zero, so zeroed memory names no entity.
+    constexpr EntityHandle() = default;
+    constexpr EntityHandle(EntityIndex index, EntityVersion version) : Index(index), Version(version) {}
 
-    static EntityHandle Invalid()
+    /// The handle as one 64-bit value, for an interface, a hash or a sort key: the index in the low
+    /// 32 bits, the version in the high 32 bits. The order of the values is the order of the handles.
+    constexpr uint64 Bits() const
     {
-        return EntityHandle();
+        return std::bit_cast<uint64>(*this);
     }
-    constexpr explicit EntityHandle(uint32 entityId) : id(entityId) {}
 
+    /// The handle whose Bits() is `bits`, for a value that comes back from an interface. The result is
+    /// not checked against a world: World::IsValid tells whether the entity is alive.
+    static constexpr EntityHandle FromBits(uint64 bits)
+    {
+        return std::bit_cast<EntityHandle>(bits);
+    }
+
+    /// The text form "index:version", for example "5123:1". Logs, tools and saved references use it.
+    std::string ToString() const;
+
+    /// Reads only the text that ToString() writes: decimal parts with no sign, space or leading zero,
+    /// an index under kMaxEntities and a version up to kMaxEntityVersion. Refuses version 0 with an index
+    /// other than 0; "0:0" is EntityHandle{}.
+    static std::optional<EntityHandle> Parse(std::string_view text);
+
+    // True when the version is not 0.
     constexpr bool IsValid() const
     {
-        return id != kInvalidEntity;
+        return Version != 0;
     }
-    operator bool() const
+    constexpr explicit operator bool() const
     {
         return IsValid();
     }
 
-    bool operator==(const EntityHandle& other) const
+    friend constexpr bool operator==(EntityHandle a, EntityHandle b)
     {
-        return id == other.id;
+        return a.Bits() == b.Bits();
     }
-    bool operator!=(const EntityHandle& other) const
+    friend constexpr auto operator<=>(EntityHandle a, EntityHandle b)
     {
-        return id != other.id;
-    }
-    bool operator<(const EntityHandle& other) const
-    {
-        return id < other.id;
+        return a.Bits() <=> b.Bits();
     }
 };
-static_assert(sizeof(EntityHandle) == sizeof(uint32),
-    "EntityHandle must be exactly 4 bytes (index + version packed in a single uint32)");
+static_assert(sizeof(EntityHandle) == 8 && alignof(EntityHandle) == 4,
+    "EntityHandle is two 32-bit words: a component of a handle and a uint32 stays 12 bytes");
+static_assert(std::endian::native == std::endian::little, "EntityHandle::Bits() reads the index in the low bits");
 
-// Hash support for EntityHandle
+// Hash support for EntityHandle. SplitMix64 avalanches all 64 handle bits, so flat hash tables
+// skip an extra mix pass.
 struct EntityHandleHash
 {
+    using is_avalanching = void;
+
     std::size_t operator()(const EntityHandle& handle) const
     {
-        return std::hash<uint32>{}(handle.id);
+        return static_cast<std::size_t>(Hashing::SplitMix64(handle.Bits()));
     }
+};
+
+/// Identifies one run of entity handles in one world (`WorldId` and handle `Epoch`).
+/// Within one run no EntityHandle is issued twice; World::Clear, world destruction, or restoring
+/// a snapshot from an earlier run ends the run, while an in-place snapshot restore keeps it.
+struct EntityHandleRun
+{
+    uint64 WorldId = 0; // World::GetWorldId; 0 names no world.
+    uint64 Epoch = 0;   // World::GetEntityHandleEpoch within that world.
+
+    /// True when this run names a world (`WorldId` is non-zero).
+    constexpr bool IsValid() const
+    {
+        return WorldId != 0;
+    }
+
+    constexpr bool operator==(const EntityHandleRun&) const = default;
 };
 
 // Forward declaration so Command::addComponent can call GetComponentTypeId<T>().
-// Definition is below — consteval, returns the 64-bit Hash64 of the normalized type name.
+// Definition is below — consteval, returns the 64-bit FNV-1a hash of the normalized type name.
 template <Component T>
 consteval ComponentTypeId GetComponentTypeId();
 
@@ -255,11 +282,12 @@ struct Command
         SET_COMPONENT_FROM_SCRIPT
     };
 
+    // The order leaves no padding before the 16-aligned componentData: 112 bytes.
     Type type;
-    EntityHandle entity;
-    ComponentTypeId componentType = 0;
-    CommandData componentData;
     bool entityEnabled = false; // SET_ENTITY_ENABLED only
+    EntityHandle entity;
+    CommandData componentData;
+    ComponentTypeId componentType = 0;
 
     template <Component T>
     static Command addComponent(EntityHandle entity, const T& component)
@@ -272,6 +300,7 @@ struct Command
         return cmd;
     }
 };
+static_assert(sizeof(Command) == 112, "a deferred command keeps its field order: no padding before componentData");
 
 template <Component T>
 consteval ComponentTypeId GetComponentTypeId()
@@ -488,37 +517,51 @@ struct ArchetypeFilter
     }
 };
 
-// Entity metadata for efficient lookups.
-// Stores a two-level {chunkIndex, indexInChunk} that locates the entity
-// inside the archetype's colocated ArchetypeTable.
+// A slot of the world's entity table: the entity's archetype, its version and `alive`, and its
+// {chunkIndex, indexInChunk} inside the archetype's colocated ArchetypeTable.
+// The read rule: a reader without the world mutex (World::IsValid) reads the version word only.
+// Create, destroy, revive and the snapshot restore write that word; a move writes the location word.
 struct EntityMetadata
 {
-    Archetype* archetype = nullptr; // 8 bytes
-    uint16_t chunkIndex = 0;       // Which 16KB chunk in the table (max 65535)
-    uint16_t indexInChunk = 0;     // Slot within that chunk (max 65535, typical ~200)
-    EntityVersion version = 0;     // 2 bytes
-    bool alive = false;            // 1 byte
-    bool onFreeList = false;       // 1 byte (16 bytes total): the index is in World's free list
+    static constexpr uint32 kAliveBit = 1u << 31;
+
+    Archetype* archetype = nullptr;
+    // The version in bits 0 to 30 and `alive` in bit 31.
+    uint32 versionAndAlive = 0;
+    // The location and the free-list flag. Read and written under the world mutex only. The fields
+    // have one type: a bool bit field starts a new storage unit under MSVC.
+    uint32 chunkIndex : kChunkIndexBits = 0;
+    uint32 indexInChunk : kIndexInChunkBits = 0;
+    uint32 onFreeList : 1 = 0; // The index is in World's free list.
+    uint32 : 1;
+
+    EntityVersion GetVersion() const { return versionAndAlive & ~kAliveBit; }
+    bool IsAlive() const { return (versionAndAlive & kAliveBit) != 0; }
+    // Writes the version and `alive` in one store of the version word.
+    void SetVersion(EntityVersion version, bool alive) { versionAndAlive = version | (alive ? kAliveBit : 0u); }
+    void SetAlive(bool alive) { SetVersion(GetVersion(), alive); }
+    // True when `entity` names the live entity of this slot. One load of the version word, so a reader
+    // without the world mutex sees one state. A Version with bit 31 set names no entity: the compare of
+    // the low 31 bits alone would accept it.
+    bool Holds(EntityHandle entity) const
+    {
+        const uint32 word = versionAndAlive;
+        return (word & kAliveBit) != 0 && (word & ~kAliveBit) == entity.Version;
+    }
 
     EntityLocation GetLocation() const { return {chunkIndex, indexInChunk}; }
     void SetLocation(const EntityLocation& loc)
     {
-        // 16-bit fields support up to 65535 chunks × ~600 entities/chunk ≈ 39M entities per archetype.
-        // Assert in debug to catch overflow before silent truncation.
-        assert(loc.ChunkIndex <= UINT16_MAX && "ChunkIndex overflow — archetype exceeds 65535 chunks");
-        assert(loc.IndexInChunk <= UINT16_MAX && "IndexInChunk overflow — chunk capacity exceeds 65535");
-        chunkIndex = static_cast<uint16_t>(loc.ChunkIndex);
-        indexInChunk = static_cast<uint16_t>(loc.IndexInChunk);
-    }
-    void SetLocation(uint16_t ci, uint16_t ii)
-    {
-        chunkIndex = ci;
-        indexInChunk = ii;
+        assert(loc.ChunkIndex < (1u << kChunkIndexBits) && "ChunkIndex overflow: the archetype is past its chunk limit");
+        assert(loc.IndexInChunk < (1u << kIndexInChunkBits) && "IndexInChunk overflow: the row field holds 2,048 rows");
+        chunkIndex = loc.ChunkIndex;
+        indexInChunk = loc.IndexInChunk;
     }
 };
-// Pointer + 6 payload bytes + tail padding to pointer alignment: 16 bytes on
-// 64-bit, 12 on wasm32. Guards against accidental padding growth on both.
+// A pointer and two 32-bit words: 16 bytes on 64-bit, 12 on wasm32.
 static_assert(sizeof(EntityMetadata) == sizeof(Archetype*) + 8, "EntityMetadata must stay pointer + 8 bytes");
+static_assert(kChunkSize / sizeof(EntityHandle) <= (1u << kIndexInChunkBits),
+              "a row of the handle alone must fit the row field of the slot record");
 
 
 } // namespace ECS

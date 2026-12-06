@@ -2,13 +2,17 @@
 
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/DeviceFormatting.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
+#include <format>
 #include <new>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace GameEngine
@@ -50,7 +54,6 @@ struct TextureUploadEntry
 namespace Detail
 {
 constexpr size_t kUploadEntryStackCapacity = 4;
-constexpr size_t kD3D12TextureDataPitchAlignment = 256; // matches D3D12_TEXTURE_DATA_PITCH_ALIGNMENT
 
 inline size_t AlignUp(size_t value, size_t alignment)
 {
@@ -62,8 +65,8 @@ inline size_t AlignUp(size_t value, size_t alignment)
 // Each texture must already be created with TextureUsage::TransferDst.
 // Source layout is each entry's SourceState; final state is ShaderResource.
 //
-// D3D12 callers can supply any RowPitch/SlicePitch; this helper repacks the
-// source into a tightly-packed, pitch-aligned staging buffer transparently.
+// Callers can supply any RowPitch/SlicePitch; this helper repacks the source
+// into a tightly-packed, pitch-aligned staging buffer when the device requires it.
 // False means preparation failed and no command list was submitted. True means
 // the complete batch was handed to ExecuteCommandLists; that void device API
 // does not report submission/completion success. Device health/reprovision owns
@@ -81,13 +84,10 @@ inline bool UploadTexturesBatched(IDevice* device,
             !entries[i].Width || !entries[i].Height || !entries[i].RowPitchBytes)
             return false;
 
-    const bool isD3D12 = device->GetAPI() == GraphicsAPI::DirectX12;
-    // Row-pitch alignment for buffer->texture copies: D3D12 and WebGPU both
-    // require 256 (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT / COPY_BYTES_PER_ROW_ALIGNMENT);
-    // Vulkan/Metal report 1.
-    const size_t rowPitchAlignment = isD3D12
-                                         ? Detail::kD3D12TextureDataPitchAlignment
-                                         : std::max<size_t>(1, device->GetCapabilities().textureCopyRowPitchAlignment);
+    // Row-pitch alignment for buffer->texture copies (WebGPU requires 256;
+    // Vulkan and Metal report 1).
+    const size_t rowPitchAlignment =
+        std::max<size_t>(1, device->GetCapabilities().textureCopyRowPitchAlignment);
 
     // Per-entry scratch state. Common case (≤4 textures) stays on the stack.
     struct EntryScratch
@@ -125,7 +125,7 @@ inline bool UploadTexturesBatched(IDevice* device,
         }
     } cleanup{device, scratch, count};
 
-    // Reusable padding buffer when D3D12 row-pitch alignment forces a copy.
+    // Reusable padding buffer when row-pitch alignment forces a copy.
     // Kept outside the loop so allocations amortize across the batch.
     std::vector<unsigned char> padded;
     std::unique_ptr<CommandList> cl;
@@ -257,6 +257,51 @@ struct TextureMipUploadEntry
     uint32_t Height;
 };
 
+/// Why a mip chain is refused: the cause, and the fix for the code that builds the chain. Both are empty for a
+/// valid chain.
+struct MipChainRefusal
+{
+    std::string Cause;
+    std::string Fix;
+};
+
+/// Why `levels` is not a mip chain of one 2D texture in `format`; empty for a valid chain. Each level halves the
+/// extent of the level above, to at least 1 x 1, and holds the tight payload of its extent.
+inline MipChainRefusal RefuseMipChain(TextureFormat format, std::span<const TextureMipUploadEntry> levels)
+{
+    if (levels.empty())
+        return {"it has no levels", "pass level 0 and each smaller level after it"};
+    const uint32_t width = levels.front().Width;
+    const uint32_t height = levels.front().Height;
+    if (width == 0 || height == 0)
+        return {std::format("level 0 is {} x {} texels", width, height), "give level 0 the extent of the texture"};
+    const size_t fullChain = static_cast<size_t>(std::bit_width(std::max(width, height)));
+    if (levels.size() > fullChain)
+        return {std::format("it has {} levels, and a {} x {} texture has at most {}", levels.size(), width, height,
+                            fullChain),
+                "drop the levels after the 1 x 1 level"};
+    for (size_t level = 0; level < levels.size(); ++level)
+    {
+        const uint32_t levelWidth = std::max(1u, width >> level);
+        const uint32_t levelHeight = std::max(1u, height >> level);
+        const TextureMipUploadEntry& entry = levels[level];
+        if (entry.Width != levelWidth || entry.Height != levelHeight)
+            return {std::format("level {} is {} x {} texels, and level {} of a {} x {} texture is {} x {}", level,
+                                entry.Width, entry.Height, level, width, height, levelWidth, levelHeight),
+                    "give each level half the extent of the level above"};
+        const TightCopyRows rows = ComputeTightCopyRows(format, levelWidth, levelHeight);
+        const size_t payload = rows.RowBytes * rows.RowCount;
+        if (payload == 0)
+            return {std::format("the format {} has no size per texel", ToString(format)),
+                    "pass a color or block-compressed format"};
+        if (entry.SizeBytes != payload)
+            return {std::format("level {} holds {} bytes, and a {} level of {} x {} texels holds {}", level,
+                                entry.SizeBytes, ToString(format), levelWidth, levelHeight, payload),
+                    "pass the tightly packed bytes of each level"};
+    }
+    return {};
+}
+
 // Where one mip level sits in a staging buffer.
 struct TextureMipStagingLevel
 {
@@ -302,9 +347,9 @@ struct TextureMipExtent
     uint32_t Height;
 };
 
-// Plan one staging buffer for a 2D mip chain. Each level starts 16-byte aligned (Vulkan's texel-block
-// rule; 512 on D3D12), and uncompressed rows use the device's copy row pitch. The plan is invalid for
-// a format with no per-pixel size and for a block-compressed format on D3D12 (no DXGI mapping yet).
+// Plan one staging buffer for a 2D mip chain. Each level starts 16-byte aligned,
+// and uncompressed rows use the device's copy row pitch. The plan is invalid for
+// a format with no per-pixel size.
 inline TextureMipStagingPlan PlanTextureMipStaging(const IDevice& device,
                                                    TextureFormat format,
                                                    std::span<const TextureMipExtent> levels)
@@ -313,16 +358,12 @@ inline TextureMipStagingPlan PlanTextureMipStaging(const IDevice& device,
     plan.Format = format;
     const bool isBlock = IsBlockCompressedFormat(format);
     const uint32_t bpp = BytesPerPixel(format);
-    const bool isD3D12 = device.GetAPI() == GraphicsAPI::DirectX12;
-    if (levels.empty() || (isBlock && isD3D12) || (!isBlock && bpp == 0))
+    if (levels.empty() || (!isBlock && bpp == 0))
         return plan;
 
-    const size_t rowPitchAlignment = isD3D12
-                                         ? kD3D12TextureDataPitchAlignment
-                                         : std::max<size_t>(1, device.GetCapabilities().textureCopyRowPitchAlignment);
-    constexpr size_t kVulkanMipOffsetAlignment = 16;
-    constexpr size_t kD3D12TextureDataPlacementAlignment = 512;
-    const size_t mipOffsetAlignment = isD3D12 ? kD3D12TextureDataPlacementAlignment : kVulkanMipOffsetAlignment;
+    const size_t rowPitchAlignment =
+        std::max<size_t>(1, device.GetCapabilities().textureCopyRowPitchAlignment);
+    constexpr size_t kMipOffsetAlignment = 16;
 
     plan.Levels.resize(levels.size());
     for (size_t m = 0; m < levels.size(); ++m)
@@ -340,7 +381,7 @@ inline TextureMipStagingPlan PlanTextureMipStaging(const IDevice& device,
                 level.StagedBytes = level.RowPitch * level.Height;
         }
         level.Offset = plan.TotalBytes;
-        plan.TotalBytes += AlignUp(level.StagedBytes, mipOffsetAlignment);
+        plan.TotalBytes += AlignUp(level.StagedBytes, kMipOffsetAlignment);
     }
     return plan;
 }

@@ -3,15 +3,20 @@
 // A paged height field for the resolve's oracles: a page cache driven a frame at a time, its page
 // table and the cache texture's texels, filled from an analytic field. Shared by the CPU oracles
 // (TerrainPageResidencyTests) and the device parity test (TerrainPageResolveGpuTests); the requests
-// of a flat paged tile and a flat paged planet, shared by the height pages' tests and the classify's
-// consume tests.
+// of a flat paged tile, its surface and a flat paged planet, shared by the height pages' tests, the
+// classify's consume tests and the Scene View's far plane tests.
 
 #include "TerrainECS/PagedHeightSampler.h"
+#include "TerrainECS/PageLevelRule.h"
 #include "TerrainECS/Planet/PlanetPageRequester.h"
 #include "TerrainECS/TerrainPages.h"
+#include "TerrainECS/TerrainSurface/TerrainSurfacePageSource.h"
+#include "TerrainECS/TerrainSurface/TerrainSurfacePages.h"
+#include "TerrainECS/TerrainSurface/TerrainSurfaceStore.h"
 
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PageStreaming/PageCache.h"
+#include "PageStreaming/PageStore/PageStoreAccess.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 
 #include <algorithm>
@@ -64,12 +69,63 @@ inline PagedTerrainRequest FlatTileRequest(uint32 samples)
     request.TerrainGeneration = 7;
     request.SourceIdentity = 11;
     request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
-    request.Shape.Level0TexelX = 1.0f;
-    request.Shape.Level0TexelZ = 1.0f;
+    request.Shape.LatticeSizeX = static_cast<float32>(samples - 1u);
+    request.Shape.LatticeSizeZ = static_cast<float32>(samples - 1u);
     request.Shape.SamplesX = samples;
     request.Shape.SamplesZ = samples;
     request.Shape.MaxHeight = 1.0f;
     return request;
+}
+
+// A surface source of `planes` (in PageFieldKind order) on a 257-sample lattice whose stores hold no page.
+inline TerrainSurfacePageSource EmptySurfaceSource(std::span<const PageStreaming::PageFieldKind> planes)
+{
+    TerrainSurfacePageSource source;
+    for (PageStreaming::PageFieldKind plane : planes)
+    {
+        PageStreaming::PageStoreHeader header;
+        header.Format = SurfacePlaneFormat(plane);
+        header.SamplesX = 257u;
+        header.SamplesZ = 257u;
+        source.Planes.push_back(std::make_shared<const PageStreaming::PageStoreAccess>(plane, header));
+        const uint32 bit = static_cast<uint32>(plane) - static_cast<uint32>(PageStreaming::PageFieldKind::Splat);
+        source.PlaneMask |= 1u << bit;
+    }
+    source.PinnedLevelsBaked = true;
+    return source;
+}
+
+// The surface request of render terrain `terrain` over `source`, on a 257-sample lattice at one texel a sample.
+inline SurfacePagedRequest SurfaceRequestOver(uint32 terrain, const TerrainSurfacePageSource& source)
+{
+    SurfacePagedRequest request;
+    request.Terrain = terrain;
+    request.Source = &source;
+    request.Shape.LatticeSizeX = 256.0f;
+    request.Shape.LatticeSizeZ = 256.0f;
+    request.Shape.SamplesX = 257u;
+    request.Shape.SamplesZ = 257u;
+    request.Shape.MaxHeight = 1.0f;
+    return request;
+}
+
+// Asks for the surface pages of render terrain `terrain` over `source`, seen from far above.
+inline void RequestSurface(TerrainPages& pages, uint32 terrain, const TerrainSurfacePageSource& source)
+{
+    const PageRequestCamera camera{Mathematics::WorldPosition{0.0, 1.0e6, 0.0}, {}, 0.0f, false};
+    pages.Surface().Request(SurfaceRequestOver(terrain, source), std::span(&camera, 1),
+                            MakePageLevelView(kPageLevelReferenceRows, 1.0f, kSurfacePageTargetPixels));
+}
+
+// Asks for the GPU height pages of `height` and the surface pages of its render terrain over `surface`, from one
+// camera over the tile, then runs Update `frame`: that Update publishes both GPU tables.
+inline void RequestGpuPages(TerrainPages& pages, const PagedTerrainRequest& height, const TerrainSurfacePageSource& surface,
+                            uint64 frame)
+{
+    const Mathematics::WorldPosition camera{128.0, 10.0, 128.0};
+    pages.Request(height, std::span(&camera, 1), MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f));
+    RequestSurface(pages, height.Terrain, surface);
+    pages.Update(frame, 1.0f / 60.0f, false, 2);
 }
 
 // Planet 7: a flat 2 km planet at 2 m (a dense six-face table), drawn by render terrain 3.
@@ -83,7 +139,7 @@ inline PlanetPagedRequest FlatPlanetRequest(bool gpuPages)
     };
     lattice.HeightRange = [](const Mathematics::Vector3&, float32, float32) { return PageStreaming::PageHeightRange{}; };
     PlanetPagedRequest request;
-    request.Planet = 7;
+    request.Planet = ECS::EntityHandle(7, 1);
     request.RenderTerrain = 3;
     request.GpuPages = gpuPages;
     request.SourceIdentity = 1;

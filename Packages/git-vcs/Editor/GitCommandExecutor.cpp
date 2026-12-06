@@ -1,13 +1,11 @@
 #include "GitCommandExecutor.h"
 
+#include "Platform/Process.h"
+
 #include <cstdio>
 #include <filesystem>
 #include <string>
 #include <vector>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace GameEngine
 {
@@ -22,7 +20,8 @@ GitCommandExecutor::Result GitCommandExecutor::Execute(
     {
         Result result;
         result.success = false;
-        result.error = "Git executable not found";
+        result.error = "Git was not found in a PATH folder or in its install folder. Install Git, put the folder of "
+                       "git.exe on PATH, or set the full path of git.exe in the version control settings.";
         return result;
     }
 
@@ -32,19 +31,14 @@ GitCommandExecutor::Result GitCommandExecutor::Execute(
 std::filesystem::path GitCommandExecutor::FindGitExecutable()
 {
 #ifdef _WIN32
-    // Try common locations
+    // A PATH folder first, never the current folder (the project root); then the install folders.
+    if (std::filesystem::path found = Platform::FindNativeProgramOnPath("git"); !found.empty())
+        return found;
+
     std::vector<std::filesystem::path> paths = {
         "C:\\Program Files\\Git\\cmd\\git.exe",
         "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
     };
-
-    // Also check PATH
-    wchar_t gitPath[MAX_PATH];
-    DWORD found = SearchPathW(nullptr, L"git.exe", nullptr, MAX_PATH, gitPath, nullptr);
-    if (found > 0 && found < MAX_PATH)
-    {
-        return std::filesystem::path(gitPath);
-    }
 
     for (const auto& path : paths)
     {

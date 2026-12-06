@@ -28,15 +28,15 @@ layout(set = 0, binding = 56) uniform samplerCube ge_volumetricFogIrradiance;
 
 /// The volumetric fog between the camera and a surface.
 /// @param uv         the surface's screen position in [0, 1].
-/// @param positionWS the surface's world position.
+/// @param positionRel the surface's position, relative to the view's render origin.
 /// @return rgb: the in-scattered radiance, absolute scene-linear; a: the transmittance in [0, 1].
 ///         A view whose fog has no volume (maxDistance 0) returns (0, 0, 0, 1).
-vec4 GE_VolumetricFogForward(vec2 uv, vec3 positionWS)
+vec4 GE_VolumetricFogForward(vec2 uv, vec3 positionRel)
 {
     if (VolumetricFogParams.uVolumeParams.x <= 0.0)
         return vec4(0.0, 0.0, 0.0, 1.0);
     float distanceToCamera =
-        max(FogViewDistanceFromWorld(uv, positionWS) + VolumetricFogParams.uFogExtraParams.x, 0.0);
+        max(FogViewDistanceFromRelativePosition(uv, positionRel) + VolumetricFogParams.uFogExtraParams.x, 0.0);
     // One trilinear tap at the surface's own slice. The composite filters five taps around a pixel
     // because its depth changes from tap to tap; a surface's own distance is one distance.
     vec4 fogSample = textureLod(ge_volumetricFog, vec3(uv, clamp(FogDistanceToSlice01(distanceToCamera), 0.0, 1.0)), 0.0);

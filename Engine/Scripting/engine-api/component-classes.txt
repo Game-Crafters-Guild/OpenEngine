@@ -23,11 +23,13 @@ DDGIVolume: game data, a full mirror
 DebandEffect: game data, a full mirror
 DepthOfFieldEffect: game data, a full mirror
 ExposureAdjustmentEffect: game data, a full mirror
+FarRepresentation: engine-internal, no mirror (@ge-engine-internal)
 FastBlurEffect: game data, a full mirror
 FilmSimulationEffect: game data, a full mirror
 GIEmitter: game data, a full mirror
 GameLogicGraphRef: game data, a full mirror
 GeneratedEntity: engine-internal, no mirror (@ge-engine-internal)
+GroundStreamingSource: game data, a full mirror
 HLODProxy: engine-internal, no mirror (@ge-engine-internal)
 HLODVolume: game data, a full mirror
 HeatDistortionEffect: game data, a full mirror
@@ -40,7 +42,7 @@ Light: game data, a full mirror
 LocalBounds: game data, a full mirror
 Markup: editor-only, no mirror (@ge-editor-only)
 MarkupRegion: editor-only, no mirror (@ge-editor-only)
-MarkupRegionMember: game data, a full mirror
+MarkupRegionMember: element struct, owner has no mirror
 MarkupVolume: editor-only, no mirror (@ge-editor-only)
 MeasureComponent: editor-only, no mirror (@ge-editor-only)
 MeshGPUData: engine-internal, no mirror (@ge-engine-internal)
@@ -100,6 +102,8 @@ SceneEntityTag: engine-internal, no mirror (@ge-engine-internal)
 SceneSubsceneInstance: engine-internal, no mirror (@ge-engine-internal)
 SceneViewHidden: game data, a full mirror
 SceneViewHiddenInHierarchy: game data, a full mirror
+SceneWind: game data, a full mirror
+SceneWindLayer: element struct, mirrored inside its owner
 ScreenSpaceReflectionsEffect: game data, a full mirror
 ShadowSettingsEffect: game data, a full mirror
 SkeletonRef: game data, a full mirror
@@ -132,9 +136,9 @@ TerrainGrass: game data, a full mirror
 TerrainModifierVolume: game data, a full mirror
 TerrainPaintZone: game data, a full mirror
 TerrainPlanetRelief: game data, a full mirror
-TerrainRuleCondition: element struct, mirrored inside its owner
+TerrainRuleCondition: element struct, owner has no mirror
 TerrainSculptZone: game data, a full mirror
-TerrainSurfaceRule: game data, a full mirror
+TerrainSurfaceRule: element struct, owner has no mirror
 TimelinePlaybackState: engine-owned, a readonly mirror (@ge-readonly)
 Transform: game data, a full mirror
 UIDocument: game data, a full mirror

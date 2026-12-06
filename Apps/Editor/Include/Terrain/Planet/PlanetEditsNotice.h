@@ -13,6 +13,10 @@ namespace EditorUI
 {
 class InspectorNotice;
 } // namespace EditorUI
+namespace ECS
+{
+struct EntityHandle;
+} // namespace ECS
 namespace TerrainECS
 {
 class TerrainService;
@@ -24,18 +28,20 @@ namespace GameEngine::Editor
 {
 
 // The text that tells the author that a device without 64-bit shader integers (`narrowHeap`) draws
-// planet `planet` (its terrain entity id) without its sculpt and modifier edits. Empty when
+// planet `planet` (its terrain entity) without its sculpt and modifier edits. Empty when
 // `narrowHeap` is false or the planet has no edits.
-std::string DescribeUndrawnPlanetEdits(const TerrainECS::TerrainService& service, uint32 planet, bool narrowHeap);
+std::string DescribeUndrawnPlanetEdits(const TerrainECS::TerrainService& service, ECS::EntityHandle planet,
+                                       bool narrowHeap);
 
 // Shows DescribeUndrawnPlanetEdits for the running device as an information notice under `parent`
 // when the text is not empty.
-void AddPlanetEditsNotice(UIElement* parent, uint32 planet);
+void AddPlanetEditsNotice(UIElement* parent, ECS::EntityHandle planet);
 
 // Shows TerrainService::PlanetSculptRefusal for planet `planet`, whose height pages have `faceSamples`
 // level-0 samples a side at a level-0 texel of `level0Texel` meters, as a warning notice under `parent`
 // when the text is not empty.
-void AddPlanetSculptRefusalNotice(UIElement* parent, uint32 planet, uint32 faceSamples, float32 level0Texel);
+void AddPlanetSculptRefusalNotice(UIElement* parent, ECS::EntityHandle planet, uint32 faceSamples,
+                                  float32 level0Texel);
 
 // The text that tells the author that a planet's ground shows less detail because the view needs more
 // surface pages than the field's `slots` hold (`fit` from TerrainSurfacePages::PlanetFit). Empty while
@@ -50,7 +56,7 @@ EditorUI::InspectorNotice* AddReducedPlanetSurfaceNotice(UIElement* parent, std:
 
 // AddReducedPlanetSurfaceNotice with DescribeReducedPlanetSurface for planet `planet`'s last surface request
 // and the field's slots.
-void AddPlanetSurfaceFitNotice(UIElement* parent, uint32 planet,
+void AddPlanetSurfaceFitNotice(UIElement* parent, ECS::EntityHandle planet,
                                std::vector<std::function<void()>>* frameRefreshCallbacks);
 
 } // namespace GameEngine::Editor

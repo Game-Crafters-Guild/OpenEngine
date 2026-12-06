@@ -9,6 +9,7 @@
 #include "ParticleProcessor/ParticleProcessorRevision.h"
 #include "Particles/Assets/ParticleStackAsset.h"
 #include "PhysicsECS/PhysicsWorldService.h"
+#include "Types/Fnv1a.h"
 
 #include <glm/gtc/type_ptr.hpp>
 
@@ -42,10 +43,10 @@ std::string EntityLabel(const ECS::World& world, ECS::EntityHandle entity)
 {
     if (const auto* name = world.GetComponent<Name>(entity); name && name->value[0] != '\0')
         return name->value;
-    return "entity " + std::to_string(entity.id);
+    return "entity " + entity.ToString();
 }
 
-// The seed of an emitter whose Seed is 0, mixed with its entity id.
+// The seed of an emitter whose Seed is 0, mixed with its entity handle.
 constexpr uint32 kEntitySeed = 0xC0FFEEu;
 
 // Hands the events a game queued on the emitter's ParticlePlayback to its simulation, which runs the
@@ -80,7 +81,7 @@ void RecordStackLoad(bool succeeded, uint64 requestedRevision, std::atomic<bool>
 // refuses the asset after the request recorded the new revision.
 const ParticleWorldState::StackLoad& RequestStackLoad(ParticleWorldState& state, const GUID& guid)
 {
-    auto& load = state.StackLoads[guid];
+    auto& load = state.StackLoads.GetOrInsert(guid);
     const uint64 revision = ParticleProcessorRevision();
     const bool revisedDuringLoad = load.RevisedDuringLoad->exchange(false, std::memory_order_acq_rel);
     const bool processorsAdded = revision != load.ProcessorRevision || revisedDuringLoad;
@@ -164,21 +165,18 @@ void UpdateStack(const ECS::World& world, ParticleWorldState& state, ParticleEmi
 void GatherEmitter(ECS::World& world, ParticleWorldState& state, ECS::EntityHandle entity,
                    const WorldTransform& transform, const ParticleEmitter3D& emitter)
 {
-    auto found = state.Emitters.find(entity.id);
-    if (found != state.Emitters.end() && found->second.Entity != entity)
-    {
-        state.Emitters.erase(found);
-        found = state.Emitters.end();
-    }
-    if (found == state.Emitters.end())
-        found = state.Emitters.try_emplace(entity.id).first;
-    auto& entry = found->second;
+    auto& slot = state.Emitters.GetOrInsert(entity);
+    if (!slot)
+        slot = std::make_unique<ParticleEmitterState>();
+    auto& entry = *slot;
     const bool restart = entry.Seen != 0 &&
                          (entry.Emitter.LocalSpace != emitter.LocalSpace || entry.Emitter.Dimension != emitter.Dimension);
     entry.Entity = entity;
     entry.Seen = state.Frame;
     entry.Emitter = emitter;
-    entry.Transform = transform.ToMatrix4x4(transform.GetPosition() - Mathematics::WorldPosition{});
+    Mathematics::Vector3 local;
+    transform.GetPosition().ToSector(entry.Sector, local);
+    entry.Transform = transform.ToMatrix4x4(local);
     UpdateStack(world, state, entry);
     if (restart)
     {
@@ -191,12 +189,20 @@ void GatherEmitter(ECS::World& world, ParticleWorldState& state, ECS::EntityHand
 struct CollisionContext
 {
     Physics::PhysicsWorld* Physics = nullptr;
+    /// The simulation origin of the emitter that sweeps now.
+    Mathematics::WorldPosition SimulationOrigin{};
 };
+
+Mathematics::WorldPosition SectorOrigin(const Mathematics::Vector3Int& sector)
+{
+    return Mathematics::WorldPosition::FromSector(sector, Mathematics::Vector3{});
+}
 
 bool SweepPhysics(const void* context, const Mathematics::Vector3& from, const Mathematics::Vector3& to, float radius,
                   uint32 layerMask, CollisionHit& hit)
 {
-    auto* physics = static_cast<const CollisionContext*>(context)->Physics;
+    const auto& collision = *static_cast<const CollisionContext*>(context);
+    auto* physics = collision.Physics;
     if (!physics)
         return false;
     const auto delta = to - from;
@@ -205,7 +211,7 @@ bool SweepPhysics(const void* context, const Mathematics::Vector3& from, const M
     if (distance < kMinimumSweepDistance)
         return false;
     Physics::RayCastQuery query;
-    query.origin = Mathematics::WorldPosition::FromVector3(from);
+    query.origin = collision.SimulationOrigin + from;
     query.direction = delta / distance;
     // Extend the ray by the particle radius; the collision processor places the center off the normal.
     query.maxDistance = distance + radius;
@@ -214,8 +220,8 @@ bool SweepPhysics(const void* context, const Mathematics::Vector3& from, const M
     Physics::RayCastResult result;
     if (!physics->RayCast(query, result))
         return false;
-    // Particles hold 32-bit positions: the subtraction rounds the exact hit point once.
-    hit.Position = result.hitPoint - Mathematics::WorldPosition{};
+    // Particles hold 32-bit offsets from their origin: the subtraction rounds the exact hit point once.
+    hit.Position = result.hitPoint - collision.SimulationOrigin;
     hit.Normal = {result.hitNormal.x, result.hitNormal.y, result.hitNormal.z};
     return true;
 }
@@ -240,7 +246,7 @@ void PublishCollisions(ECS::World& world, const ParticleEmitterState& entry,
         event.Emitter = entry.Entity;
         event.ParticleId = collision.ParticleId;
         event.KilledParticle = collision.Killed;
-        event.Position = collision.Hit.Position;
+        event.Position = SectorOrigin(entry.Sector) + collision.Hit.Position;
         event.Normal = collision.Hit.Normal;
         event.Velocity = collision.Velocity;
         event.Speed = collision.Velocity.Length();
@@ -259,8 +265,8 @@ void ParticleSimulationSystem::RouteSpawnEvents(ECS::World& world, ParticleEmitt
         if (event.SubEmitter >= ParticleMaxSubEmitters)
             continue;
         const ECS::EntityHandle child = source.Emitter.SubEmitters[event.SubEmitter].Emitter;
-        auto target = state.Emitters.find(child.id);
-        if (target == state.Emitters.end() || target->second.Entity != child || !world.IsValid(child))
+        const auto* target = state.Emitters.Find(child);
+        if (!target || !world.IsValid(child))
             continue;
         ParticleSpawnRequest request;
         request.Count = event.Count;
@@ -271,9 +277,11 @@ void ParticleSimulationSystem::RouteSpawnEvents(ECS::World& world, ParticleEmitt
         request.AlignToNormal = event.AlignToNormal;
         request.Normal = event.Normal;
         request.Color = event.Color;
-        request.Position = event.Position;
+        // The child simulates relative to its own sector's corner.
+        request.Position = Mathematics::WorldPosition::FromSector(source.Sector, event.Position) -
+                           SectorOrigin((*target)->Sector);
         request.Velocity = event.Velocity;
-        target->second.Simulation.QueueSpawn(request);
+        (*target)->Simulation.QueueSpawn(request);
     }
 }
 
@@ -305,27 +313,27 @@ void ParticleSimulationSystem::Update(ECS::World& world, float32 deltaTime)
                 fallbackEvents = &events;
         });
 
-    m_Order.clear();
     // A switched-off emitter is not visited, so its entry is erased below.
     world.Query<ECS::Read<WorldTransform>, ECS::Read<ParticleEmitter3D>>().Each(
-        [this, &world, &state](ECS::EntityHandle entity, const WorldTransform& transform, const ParticleEmitter3D& emitter)
-        {
-            GatherEmitter(world, state, entity, transform, emitter);
-            m_Order.push_back(entity.id);
-        });
-    std::erase_if(state.Emitters, [&state](const auto& pair)
-                  { return pair.second.Seen != state.Frame; });
-    std::sort(m_Order.begin(), m_Order.end()); // stable global-budget and sub-emitter order
+        [&world, &state](ECS::EntityHandle entity, const WorldTransform& transform, const ParticleEmitter3D& emitter)
+        { GatherEmitter(world, state, entity, transform, emitter); });
+    state.Emitters.EraseIf([&state](ECS::EntityHandle, const std::unique_ptr<ParticleEmitterState>& entry)
+                           { return entry->Seen != state.Frame; });
     CollisionContext collisionContext{PhysicsECS::PhysicsWorldService::TryGet()};
     const ParticleCollisionWorld collisionWorld{SweepPhysics, &collisionContext};
     uint32 remaining = state.Budget;
-    for (const auto id : m_Order)
+    // Entity handle order: a stable global-budget and sub-emitter order.
+    for (const auto& [entity, slot] : state.Emitters)
     {
-        auto& entry = state.Emitters.at(id);
+        auto& entry = *slot;
         const auto emitterBegin = Clock::now();
         ParticleSimulationInput input;
-        input.Transform = entry.Transform.Data();
-        input.Seed = entry.Emitter.Seed != 0 ? entry.Emitter.Seed : kEntitySeed ^ static_cast<uint32>(id);
+        input.SimulationOrigin = SectorOrigin(entry.Sector);
+        collisionContext.SimulationOrigin = input.SimulationOrigin;
+        input.Transform = &entry.Transform;
+        // The default seed: each entity has a stream of its own, also an entity in a slot that the world uses again.
+        const uint32 entitySeed = kEntitySeed ^ static_cast<uint32>(Hashing::SplitMix64(entity.Bits()));
+        input.Seed = entry.Emitter.Seed != 0 ? entry.Emitter.Seed : entitySeed;
         input.Budget = std::min(remaining, Capacity(entry.Emitter));
         input.FixedFps = entry.Emitter.TicksPerSecond;
         input.SpeedScale = entry.Emitter.SimulationSpeed;
@@ -379,8 +387,8 @@ void ParticleSimulationSystem::Update(ECS::World& world, float32 deltaTime)
     }
     // Children receive their requests on their next update; cycles cannot recurse within a frame,
     // and both the event count and the world's particle budget bound the work.
-    for (const auto id : m_Order)
-        RouteSpawnEvents(world, state.Emitters.at(id));
+    for (const auto& [entity, slot] : state.Emitters)
+        RouteSpawnEvents(world, *slot);
     state.LiveParticles = state.Budget - remaining;
     state.SimulationMs = std::chrono::duration<float, std::milli>(Clock::now() - begin).count();
 }

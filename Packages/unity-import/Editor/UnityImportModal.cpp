@@ -200,7 +200,7 @@ void UnityImportModal::BuildUI() {
                 if (!m_BundleField) return;
                 const std::string v = m_BundleField->GetValue();
                 if (v.empty()) return;
-                m_BundlePath = std::filesystem::path(v);
+                m_BundlePath = PathFromUtf8(v);
                 StartListScenes(m_BundlePath);
             });
             r->AddChild(std::move(field));
@@ -429,7 +429,7 @@ void UnityImportModal::Show() {
 
     m_BundlePath.clear();
     if (m_BundleField) m_BundleField->SetValue("");
-    if (m_DestField) m_DestField->SetValue(m_DefaultDestination.string());
+    if (m_DestField) m_DestField->SetValue(PathToUtf8(m_DefaultDestination));
     if (m_SharedAssetsLabel) m_SharedAssetsLabel->SetText("");
     if (m_TexturesLabel) m_TexturesLabel->SetText("");
     if (m_SceneHeaderLabel) m_SceneHeaderLabel->SetText("Scenes in bundle");
@@ -469,20 +469,20 @@ void UnityImportModal::OnBrowseBundle() {
         Platform::SelectFile(m_BundlePath, "Unity Package", "*.unitypackage");
     if (picked.empty()) return;
     m_BundlePath = picked;
-    if (m_BundleField) m_BundleField->SetValue(picked.string());
+    if (m_BundleField) m_BundleField->SetValue(PathToUtf8(picked));
     StartListScenes(picked);
 }
 
 void UnityImportModal::OnBrowseDestination() {
     const std::filesystem::path picked = Platform::SelectFolder(DestinationDir());
     if (picked.empty()) return;
-    if (m_DestField) m_DestField->SetValue(picked.string());
+    if (m_DestField) m_DestField->SetValue(PathToUtf8(picked));
 }
 
 std::filesystem::path UnityImportModal::DestinationDir() const {
     if (m_DestField) {
         const std::string v = m_DestField->GetValue();
-        if (!v.empty()) return std::filesystem::path(v);
+        if (!v.empty()) return PathFromUtf8(v);
     }
     return m_DefaultDestination;
 }
@@ -624,10 +624,16 @@ void UnityImportModal::StartConversion(const std::vector<std::string>& sceneArgs
     const long long stamp = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
     m_StageDir = m_CacheRoot / "UnityImport" / ("import-" + std::to_string(stamp));
     m_StageAssetsDir = m_StageDir / "assets";
+    if (!HasExactUtf8Form(m_StageDir)) {
+        ShowError("The import cannot write to the staging folder '" + PathToUtf8(m_StageDir) +
+                  "': a folder name in its path holds a character that cannot be passed to another "
+                  "program. Rename that folder, then import again.");
+        return;
+    }
     std::error_code ec;
     std::filesystem::create_directories(m_StageDir, ec);
     if (ec) {
-        ShowError("Could not create the staging folder:\n" + m_StageDir.string());
+        ShowError("Could not create the staging folder:\n" + PathToUtf8(m_StageDir));
         return;
     }
 
@@ -822,7 +828,7 @@ void UnityImportModal::OnConversionFinished() {
 std::filesystem::path UnityImportModal::RemapStagePath(const std::string& absPath,
                                                        const std::filesystem::path& stageAssets,
                                                        const std::filesystem::path& dest) {
-    const std::filesystem::path p(absPath);
+    const std::filesystem::path p = PathFromUtf8(absPath);
     std::filesystem::path rel = p.lexically_relative(stageAssets);
     if (rel.empty() || rel.begin() == rel.end() || *rel.begin() == "..")
         rel = p.filename();
@@ -884,7 +890,7 @@ void UnityImportModal::OnCollisionScanDone(std::filesystem::path dest,
                           " file(s) already exist at the destination and will be replaced:\n\n";
         const size_t shown = std::min<size_t>(collisions.size(), 12);
         for (size_t i = 0; i < shown; ++i)
-            msg += "  " + collisions[i].filename().string() + "\n";
+            msg += "  " + PathToUtf8(collisions[i].filename()) + "\n";
         if (collisions.size() > shown)
             msg += "  … and " + std::to_string(collisions.size() - shown) + " more\n";
 
@@ -981,7 +987,7 @@ void UnityImportModal::FinalizeMoveAndRegister(std::filesystem::path dest,
 
     // Remap scene output paths for the "Open Scene" buttons.
     for (auto& s : scenes)
-        if (!s.Output.empty()) s.RemappedOutput = RemapStagePath(s.Output, stageAssets, dest).string();
+        if (!s.Output.empty()) s.RemappedOutput = RemapStagePath(s.Output, stageAssets, dest);
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
         m_Scenes = scenes;
@@ -993,7 +999,7 @@ void UnityImportModal::FinalizeMoveAndRegister(std::filesystem::path dest,
     const auto ms = [](auto a, auto b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
-    Logger::Log::Info("UnityImport: moved {} output file(s) into {}", movedFiles.size(), dest.string());
+    Logger::Log::Info("UnityImport: moved {} output file(s) into {}", movedFiles.size(), PathToUtf8(dest));
     Logger::Log::Info("UnityImport: finalize timings (worker thread) — movePass={:.0f}ms "
                       "cleanupStage={:.0f}ms ({} outputs, {} unmoved)",
                       ms(tMove0, tMove1), ms(tMove1, tClean1), outputs.size(), unmovedOutputs);

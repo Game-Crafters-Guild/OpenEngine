@@ -14,7 +14,12 @@
 
 #include "CBTTerrain/CBTInstance.h"          // CBTClassifyDesc
 #include "CBTTerrain/CBTSphereFaceMap.h"     // SphereEditRegions (cross-face drain)
+#include "CBTTerrain/HeightChangeSets.h"
+#include "AssetCore/GUID.h"
+#include "CBTTerrainECS/CBTRenderFeature.h"
 #include "CBTTerrainECS/Systems/CBTUpdateSystem.h"
+#include "Engine/Rendering/RenderServices.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "CBTTerrainECS/Systems/RegisterCBTSystems.h"
 #include "Components/Terrain/Terrain.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
@@ -38,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -126,7 +132,52 @@ ECS::EntityHandle AddTiledTerrainEntity(ECS::World& world, uint32 tiledIndex,
 
 bool RectIsEmpty(const CBTTerrain::CBTClassifyDesc& c)
 {
-    return c.DirtyMaxU <= c.DirtyMinU || c.DirtyMaxV <= c.DirtyMinV;
+    return !c.TexelCells.HasArea();
+}
+
+// Height changes whose texels changed over the rect.
+CBTTerrain::HeightChangeSets TexelChanges(float minU, float minV, float maxU, float maxV)
+{
+    CBTTerrain::HeightChangeSets changes;
+    changes.TexelCells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
+    return changes;
+}
+
+// True when the cell under (u, v) is marked: the cells hold every bit a mark of that point sets.
+bool CellAt(const CBTTerrain::HeightChangeCells& cells, float u, float v)
+{
+    const CBTTerrain::HeightChangeCells point = TexelChanges(u, v, u, v).TexelCells;
+    for (uint32_t i = 0; i < CBTTerrain::kHeightChangeWords; ++i)
+        if ((cells.Words()[i] & point.Words()[i]) != point.Words()[i])
+            return false;
+    return true;
+}
+
+// The feature's texel changes as a rect (their bounds), for the accumulator math below.
+bool PeekRect(const TerrainRenderFeature& feature, TerrainHandle handle, float& minU, float& minV, float& maxU,
+              float& maxV, uint64& version)
+{
+    CBTTerrain::HeightChangeSets changes;
+    if (!feature.PeekHeightChanges(handle, changes, version))
+        return false;
+    minU = changes.TexelCells.Bounds().X;
+    minV = changes.TexelCells.Bounds().Y;
+    maxU = changes.TexelCells.Bounds().Right();
+    maxV = changes.TexelCells.Bounds().Bottom();
+    return true;
+}
+
+bool TakeRect(TerrainRenderFeature& feature, TerrainHandle handle, float& minU, float& minV, float& maxU, float& maxV,
+              uint64& version)
+{
+    CBTTerrain::HeightChangeSets changes;
+    if (!feature.TakeHeightChanges(handle, changes, version))
+        return false;
+    minU = changes.TexelCells.Bounds().X;
+    minV = changes.TexelCells.Bounds().Y;
+    maxU = changes.TexelCells.Bounds().Right();
+    maxV = changes.TexelCells.Bounds().Bottom();
+    return true;
 }
 
 // The face rect the classify carries for `face`, or null.
@@ -165,14 +216,14 @@ void RunPlanetPageFrames(TerrainService& service, TerrainRenderFeature& renderFe
             request.OverlayChangedSince = overlay->ChangedSince;
         }
         service.GetTerrainPages().RequestPlanet(request, {&camera, 1}, view);
-        UpdateHeightPages(service, renderFeature, pageFeature, frame, 1.0f / 60.0f, 2);
+        UpdateHeightPages(service, renderFeature, pageFeature, frame, 1.0f / 60.0f, false, 2);
     }
 }
 } // namespace
 
 // C1 regression guard: slot 0 (handle index 0, generation 1) must reclassify. This
 // FAILS if ConsumeDirtyRegion's terrain guard reverts to the `handle == 0` sentinel.
-TEST(CBTRegionConsume, FirstTerrainSlotYieldsNonEmptyRect)
+TEST(CBTRegionConsume, FirstTerrainSlotMarksTheWholeTerrain)
 {
     ScopedTerrainService svc;
     const TerrainHandle handle = TerrainService::Get().CreateTerrain(MakeConfig());
@@ -190,10 +241,10 @@ TEST(CBTRegionConsume, FirstTerrainSlotYieldsNonEmptyRect)
 
     EXPECT_FALSE(RectIsEmpty(classify))
         << "the default single-terrain scene produced an empty dirty rect — C5 is inert";
-    EXPECT_NEAR(classify.DirtyMinU, 0.0f, 1e-3f);
-    EXPECT_NEAR(classify.DirtyMinV, 0.0f, 1e-3f);
-    EXPECT_NEAR(classify.DirtyMaxU, 1.0f, 1e-3f);
-    EXPECT_NEAR(classify.DirtyMaxV, 1.0f, 1e-3f);
+    EXPECT_NEAR(classify.TexelCells.Bounds().X, 0.0f, 1e-3f);
+    EXPECT_NEAR(classify.TexelCells.Bounds().Y, 0.0f, 1e-3f);
+    EXPECT_NEAR(classify.TexelCells.Bounds().Right(), 1.0f, 1e-3f);
+    EXPECT_NEAR(classify.TexelCells.Bounds().Bottom(), 1.0f, 1e-3f);
 }
 
 // m3: with no confirmation (the update-record count never advances), the pushed rect
@@ -397,6 +448,41 @@ TEST(CBTRegionConsume, SingleTerrainActivatesCBTDrawGate)
     EXPECT_TRUE(CBTUpdateSystem::ComputeTerrainActive(world));
 }
 
+// The update on a worker of a pool, as the scheduler runs it, over an active terrain whose base is an imported
+// heightmap: the depth cap resolves the heightmap through the terrain service, and the CBTUpdate scope opens the
+// service to that worker. Where the one-caller check is on, the update aborts without that scope.
+TEST(CBTRegionConsume, AnUpdateOnAPoolWorkerResolvesTheImportedHeightmapInItsScope)
+{
+    ScopedTerrainService svc;
+    const TerrainHandle handle = TerrainService::Get().CreateTerrain(MakeConfig());
+    Components::Terrain terrain{};
+    terrain.TerrainDataHandle = handle.Index;
+    terrain.TerrainDataGeneration = handle.Generation;
+    terrain.SizeX = terrain.SizeZ = 256.0f; // 257 samples: one tile, so the depth cap reads the import
+    terrain.SamplesPerMeter = 1.0f;
+    terrain.BaseSource = Components::TerrainBaseSource::HeightmapAsset;
+    terrain.TerrainAssetGuid.Set(GUID::Generate()); // no such asset: the resolve caches a failed decode
+    ECS::World world;
+    world.AddComponentImmediate<Components::Terrain>(world.CreateEntity(), terrain);
+    Engine::Renderer::RenderServices services;
+    CBTUpdateSystem system(&services);
+
+    // Declared before the pool: the job can still be inside set_value() after the wait returns.
+    std::promise<void> started;
+    JobSystem::WorkStealingThreadPool pool(4);
+    JobSystem::JobCounter counter;
+    auto workerStarted = started.get_future();
+    pool.Run(
+        [&]() {
+            started.set_value();
+            system.Update(world, 1.0f / 60.0f);
+        },
+        counter);
+    workerStarted.wait();
+    pool.Wait(counter);
+    EXPECT_TRUE(services.EnsureFeature<CBTTerrainECS::CBTRenderFeature>().IsActive());
+}
+
 TEST(CBTRegionConsume, NoHandleOrDisabledTerrainLeavesCBTInactive)
 {
     ECS::World empty;
@@ -448,88 +534,86 @@ TEST(CBTRegionConsume, RemoveTiledTerrainComponentReleasesTiledStore)
     EXPECT_EQ(world.GetComponent<Components::Terrain>(e), nullptr);
 }
 
-// ---------------------------------------------------------------------------
-// Tiled streaming (E6): ConsumeUnifiedDirtyRect — the tiled analogue of
-// ConsumeDirtyRegion. A tiled terrain's edits (tile streaming + modifier re-bakes) land
-// in the unified GPU texture, which TerrainRenderFeature accumulates into a UV dirty rect;
-// CBTUpdateSystem drains it here with the SAME confirm / re-arm discipline as the planar
-// log path so a rect drained on a non-recording frame is re-armed, not dropped. Drives the
-// discipline directly (no device / RenderServices), like the ConsumePlanetLayerEdits tests.
-// ---------------------------------------------------------------------------
+// ConsumeHeightChanges: a tiled terrain's height changes reach the classify under the planar log path's confirm and
+// re-arm rule, so changes drained on a frame without an update are kept. No device, like ConsumePlanetLayerEdits.
 
 // No upload since the last drain -> the rect stays empty (streaming quiescence: a parked
 // camera over settled tiles must publish nothing so Classify stays idle-zero-work).
-TEST(CBTRegionConsume, UnifiedDirtyQuiescentUntilUpload)
+TEST(CBTRegionConsume, HeightChangesQuiescentUntilUpload)
 {
     CBTUpdateSystem system(nullptr);
     CBTTerrain::CBTClassifyDesc c{};
-    system.ConsumeUnifiedDirtyRect(/*takenHasRect=*/false, 0, 0, 0, 0, /*recordCount=*/0u, c);
+    system.ConsumeHeightChanges({}, /*recordCount=*/0u, c);
     EXPECT_TRUE(RectIsEmpty(c));
 }
 
 // A drained upload rect reaches the classify.
-TEST(CBTRegionConsume, UnifiedDirtyUploadPushesRect)
+TEST(CBTRegionConsume, HeightChangeUploadReachesTheClassify)
 {
     CBTUpdateSystem system(nullptr);
     CBTTerrain::CBTClassifyDesc c{};
-    system.ConsumeUnifiedDirtyRect(true, 0.25f, 0.30f, 0.55f, 0.60f, 0u, c);
+    system.ConsumeHeightChanges(TexelChanges(0.25f, 0.30f, 0.55f, 0.60f), 0u, c);
     EXPECT_FALSE(RectIsEmpty(c));
-    EXPECT_NEAR(c.DirtyMinU, 0.25f, 1e-4f);
-    EXPECT_NEAR(c.DirtyMinV, 0.30f, 1e-4f);
-    EXPECT_NEAR(c.DirtyMaxU, 0.55f, 1e-4f);
-    EXPECT_NEAR(c.DirtyMaxV, 0.60f, 1e-4f);
+    EXPECT_NEAR(c.TexelCells.Bounds().X, 0.25f, 1e-4f);
+    EXPECT_NEAR(c.TexelCells.Bounds().Y, 0.30f, 1e-4f);
+    EXPECT_NEAR(c.TexelCells.Bounds().Right(), 0.55f, 1e-4f);
+    EXPECT_NEAR(c.TexelCells.Bounds().Bottom(), 0.60f, 1e-4f);
 }
 
 // An unconfirmed streamed rect (record count never advances) is RE-ARMED, not dropped —
 // the same no-scene-view guard the planar + sphere paths carry.
-TEST(CBTRegionConsume, UnifiedDirtyUnconfirmedReArmed)
+TEST(CBTRegionConsume, HeightChangesUnconfirmedReArmed)
 {
     CBTUpdateSystem system(nullptr);
     CBTTerrain::CBTClassifyDesc a{};
-    system.ConsumeUnifiedDirtyRect(true, 0.1f, 0.1f, 0.4f, 0.4f, 0u, a);
+    system.ConsumeHeightChanges(TexelChanges(0.1f, 0.1f, 0.4f, 0.4f), 0u, a);
     ASSERT_FALSE(RectIsEmpty(a));
     // Next frame: no NEW upload (takenHasRect=false) + same record count => re-arm the union.
     CBTTerrain::CBTClassifyDesc b{};
-    system.ConsumeUnifiedDirtyRect(false, 0, 0, 0, 0, 0u, b);
+    system.ConsumeHeightChanges({}, 0u, b);
     EXPECT_FALSE(RectIsEmpty(b)) << "an unconfirmed streamed rect was dropped instead of re-armed";
-    EXPECT_NEAR(b.DirtyMinU, 0.1f, 1e-4f);
-    EXPECT_NEAR(b.DirtyMaxU, 0.4f, 1e-4f);
+    EXPECT_NEAR(b.TexelCells.Bounds().X, 0.1f, 1e-4f);
+    EXPECT_NEAR(b.TexelCells.Bounds().Right(), 0.4f, 1e-4f);
 }
 
 // Once confirmed (record count advanced), a held rect goes quiescent (empty); a NEW upload
 // re-arms again.
-TEST(CBTRegionConsume, UnifiedDirtyConfirmedQuiescentThenReArms)
+TEST(CBTRegionConsume, HeightChangesConfirmedQuiescentThenReArm)
 {
     CBTUpdateSystem system(nullptr);
     CBTTerrain::CBTClassifyDesc push{};
-    system.ConsumeUnifiedDirtyRect(true, 0.2f, 0.2f, 0.5f, 0.5f, 0u, push);
+    system.ConsumeHeightChanges(TexelChanges(0.2f, 0.2f, 0.5f, 0.5f), 0u, push);
     ASSERT_FALSE(RectIsEmpty(push));
 
     // Record count advanced -> the pushed rect was recorded -> commit; no new upload.
     CBTTerrain::CBTClassifyDesc quiescent{};
-    system.ConsumeUnifiedDirtyRect(false, 0, 0, 0, 0, 1u, quiescent);
+    system.ConsumeHeightChanges({}, 1u, quiescent);
     EXPECT_TRUE(RectIsEmpty(quiescent)) << "confirmed streamed rect still re-armed";
 
     // A new upload (still record count 1) reclassifies again.
     CBTTerrain::CBTClassifyDesc reupload{};
-    system.ConsumeUnifiedDirtyRect(true, 0.6f, 0.6f, 0.8f, 0.8f, 1u, reupload);
+    system.ConsumeHeightChanges(TexelChanges(0.6f, 0.6f, 0.8f, 0.8f), 1u, reupload);
     EXPECT_FALSE(RectIsEmpty(reupload)) << "a new upload after a committed one was not reclassified";
-    EXPECT_NEAR(reupload.DirtyMinU, 0.6f, 1e-4f);
+    EXPECT_NEAR(reupload.TexelCells.Bounds().X, 0.6f, 1e-4f);
 }
 
-// Multiple uploads before a confirm union into their bounding rect (a multi-tile streaming
-// frame, or several unconfirmed frames, must reclassify the whole touched footprint).
-TEST(CBTRegionConsume, UnifiedDirtyUnionsAcrossUnconfirmedFrames)
+// Changes of several unconfirmed frames OR their cells (every touched footprint re-evaluates) and
+// grow the bounds to hold them, but the cells between them stay clear.
+TEST(CBTRegionConsume, UnconfirmedFramesOrTheirCellsNotTheBoxBetween)
 {
     CBTUpdateSystem system(nullptr);
     CBTTerrain::CBTClassifyDesc a{};
-    system.ConsumeUnifiedDirtyRect(true, 0.1f, 0.1f, 0.3f, 0.3f, 0u, a);
+    system.ConsumeHeightChanges(TexelChanges(0.1f, 0.1f, 0.3f, 0.3f), 0u, a);
     CBTTerrain::CBTClassifyDesc b{};
-    system.ConsumeUnifiedDirtyRect(true, 0.5f, 0.5f, 0.7f, 0.7f, 0u, b); // still unconfirmed
-    EXPECT_NEAR(b.DirtyMinU, 0.1f, 1e-4f);
-    EXPECT_NEAR(b.DirtyMinV, 0.1f, 1e-4f);
-    EXPECT_NEAR(b.DirtyMaxU, 0.7f, 1e-4f);
-    EXPECT_NEAR(b.DirtyMaxV, 0.7f, 1e-4f);
+    system.ConsumeHeightChanges(TexelChanges(0.5f, 0.5f, 0.7f, 0.7f), 0u, b); // still unconfirmed
+    EXPECT_NEAR(b.TexelCells.Bounds().X, 0.1f, 1e-4f);
+    EXPECT_NEAR(b.TexelCells.Bounds().Y, 0.1f, 1e-4f);
+    EXPECT_NEAR(b.TexelCells.Bounds().Right(), 0.7f, 1e-4f);
+    EXPECT_NEAR(b.TexelCells.Bounds().Bottom(), 0.7f, 1e-4f);
+    EXPECT_TRUE(CellAt(b.TexelCells, 0.2f, 0.2f)) << "the first frame's cells were dropped";
+    EXPECT_TRUE(CellAt(b.TexelCells, 0.6f, 0.6f));
+    EXPECT_FALSE(CellAt(b.TexelCells, 0.4f, 0.4f)) << "a cell between the two changes was marked";
+    EXPECT_FALSE(CellAt(b.TexelCells, 0.2f, 0.6f));
 }
 
 // ---------------------------------------------------------------------------
@@ -537,7 +621,7 @@ TEST(CBTRegionConsume, UnifiedDirtyUnionsAcrossUnconfirmedFrames)
 // patched texel sub-rect to the correct UV AABB and unions across uploads. Device-backed
 // (needs the unified textures); skips when no headless Vulkan device is available.
 // ---------------------------------------------------------------------------
-TEST(CBTRegionConsume, UnifiedHeightDirtyRectExtractionMath)
+TEST(CBTRegionConsume, TexelUploadsMarkTheirPaddedBounds)
 {
     auto device = MakeHeadlessDeviceOrNull();
     if (!device)
@@ -556,14 +640,14 @@ TEST(CBTRegionConsume, UnifiedHeightDirtyRectExtractionMath)
         float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
         uint64 ver = 0;
         // Nothing uploaded yet -> empty.
-        EXPECT_FALSE(feature.PeekUnifiedHeightDirtyRect(handle, u0, v0, u1, v1, ver));
+        EXPECT_FALSE(PeekRect(feature, handle, u0, v0, u1, v1, ver));
 
         // Interior 32x32 block at texel origin (32,64). The raw texel rect is [32,64..64,96];
         // the accumulator pads ONE texel each side (bilinear footprint), so the UV AABB is
         // exactly [31,63 .. 65,97] texels wide.
         const std::vector<float32> block(32u * 32u, 0.5f);
         feature.UploadHeightmapRegion(handle, block.data(), 32u, 32u, 32u, 64u);
-        ASSERT_TRUE(feature.PeekUnifiedHeightDirtyRect(handle, u0, v0, u1, v1, ver));
+        ASSERT_TRUE(PeekRect(feature, handle, u0, v0, u1, v1, ver));
         EXPECT_NEAR(u0, 31.0f * kTexel, 1e-5f) << "min U not padded one texel";
         EXPECT_NEAR(v0, 63.0f * kTexel, 1e-5f) << "min V not padded one texel";
         EXPECT_NEAR(u1, 65.0f * kTexel, 1e-5f) << "max U not padded one texel";
@@ -573,7 +657,7 @@ TEST(CBTRegionConsume, UnifiedHeightDirtyRectExtractionMath)
         // A second upload at texel origin (0,0): its padded min would go below 0 and must
         // CLAMP to 0 (not wrap negative); the union preserves the interior upload's max.
         feature.UploadHeightmapRegion(handle, block.data(), 32u, 32u, 0u, 0u);
-        ASSERT_TRUE(feature.PeekUnifiedHeightDirtyRect(handle, u0, v0, u1, v1, ver));
+        ASSERT_TRUE(PeekRect(feature, handle, u0, v0, u1, v1, ver));
         EXPECT_NEAR(u0, 0.0f, 1e-5f) << "edge-touching min U did not clamp to 0";
         EXPECT_NEAR(v0, 0.0f, 1e-5f) << "edge-touching min V did not clamp to 0";
         EXPECT_NEAR(u1, 65.0f * kTexel, 1e-5f);
@@ -584,17 +668,17 @@ TEST(CBTRegionConsume, UnifiedHeightDirtyRectExtractionMath)
         // written, per the Take/Peek contract — even on the false return below).
         float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
         uint64 tver = 0;
-        ASSERT_TRUE(feature.TakeUnifiedHeightDirtyRect(handle, t0, t1, t2, t3, tver));
+        ASSERT_TRUE(TakeRect(feature, handle, t0, t1, t2, t3, tver));
         EXPECT_EQ(tver, 2u);
         float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
         uint64 dver = 0;
-        EXPECT_FALSE(feature.PeekUnifiedHeightDirtyRect(handle, d0, d1, d2, d3, dver));
+        EXPECT_FALSE(PeekRect(feature, handle, d0, d1, d2, d3, dver));
         EXPECT_EQ(dver, 2u) << "version must stay monotonic across a drain";
 
         // A block flush against the far edge (dstX+srcW == W): the padded max must CLAMP to
         // 1.0, and the accumulator is empty post-drain so this rect stands alone.
         feature.UploadHeightmapRegion(handle, block.data(), 32u, 32u, 96u, 96u);
-        ASSERT_TRUE(feature.PeekUnifiedHeightDirtyRect(handle, u0, v0, u1, v1, ver));
+        ASSERT_TRUE(PeekRect(feature, handle, u0, v0, u1, v1, ver));
         EXPECT_NEAR(u0, 95.0f * kTexel, 1e-5f);
         EXPECT_NEAR(v0, 95.0f * kTexel, 1e-5f);
         EXPECT_NEAR(u1, 1.0f, 1e-5f) << "edge-touching max U did not clamp to 1";
@@ -607,13 +691,9 @@ TEST(CBTRegionConsume, UnifiedHeightDirtyRectExtractionMath)
     device->Shutdown();
 }
 
-// Routing (E6, C1-mirage guard): ConsumeUnifiedTiledDirtyRegion must resolve the tiled
-// terrain's TiledTerrainHandle -> GlobalGpuHandle (via TerrainService) and drain THAT
-// handle's accumulator into the classify. The global handle is deliberately a DISTINCT slot
-// from the tiled handle, so a resolution that used the tiled handle directly (the exact
-// handle-disambiguation class that left a feature inert for months) would drain an empty
-// slot and leave the rect empty -> this fails. Device-backed (needs the unified textures).
-TEST(CBTRegionConsume, UnifiedTiledDirtyRoutingResolvesGlobalHandleAndLandsRect)
+// ConsumeTiledHeightChanges drains the accumulator of the global handle that TerrainService resolves from the tiled
+// handle. The two handles are different slots on purpose: a drain of the tiled handle finds nothing and fails here.
+TEST(CBTRegionConsume, TiledHeightChangesResolveTheGlobalHandleAndReachTheClassify)
 {
     auto device = MakeHeadlessDeviceOrNull();
     if (!device)
@@ -652,12 +732,12 @@ TEST(CBTRegionConsume, UnifiedTiledDirtyRoutingResolvesGlobalHandleAndLandsRect)
 
         CBTUpdateSystem system(nullptr);
         CBTTerrain::CBTClassifyDesc classify{};
-        system.ConsumeUnifiedTiledDirtyRegion(&feature, /*updateRecordCount=*/0u, tuning, classify);
+        system.ConsumeTiledHeightChanges(&feature, /*updateRecordCount=*/0u, tuning, classify);
         EXPECT_FALSE(RectIsEmpty(classify))
             << "tiled routing did not resolve the global handle / drain the rect";
         constexpr float32 kTexel = 1.0f / 128.0f;
-        EXPECT_NEAR(classify.DirtyMinU, 31.0f * kTexel, 1e-4f);
-        EXPECT_NEAR(classify.DirtyMaxV, 97.0f * kTexel, 1e-4f);
+        EXPECT_NEAR(classify.TexelCells.Bounds().X, 31.0f * kTexel, 1e-4f);
+        EXPECT_NEAR(classify.TexelCells.Bounds().Bottom(), 97.0f * kTexel, 1e-4f);
 
         feature.ReleaseTerrainResources(globalHandle);
     }
@@ -690,9 +770,9 @@ TEST(CBTRegionConsume, APagedTerrainEditReachesTheClassifyAsTheRectItsPagesPubli
     request.Terrain = globalHandle.Index;
     request.TerrainGeneration = globalHandle.Generation;
 
-    TerrainPages pages(nullptr, nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
+    TerrainPages pages(nullptr, HeightPageProfile{64, kDesktopHeightPages.DenseTableWords},
                        DesktopSurfacePageProfile());
-    const Mathematics::Vector3 camera{128.0f, 10.0f, 128.0f};
+    const Mathematics::WorldPosition camera{128.0f, 10.0f, 128.0f};
     const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     pages.Update(1, 1.0f / 60.0f, false, 2);
     uint64 frame = 2;
@@ -701,7 +781,7 @@ TEST(CBTRegionConsume, APagedTerrainEditReachesTheClassifyAsTheRectItsPagesPubli
         pages.Request(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
     }
-    pages.DirtyRects().clear();
+    pages.HeightChanges().clear();
 
     const PageStreaming::PageSampleRect edit{100, 100, 110, 110};
     auto layer = std::make_shared<PageStreaming::HeightPageLayer>(1u, PageStreaming::BuildPageStoreLevels(257, 257));
@@ -714,10 +794,9 @@ TEST(CBTRegionConsume, APagedTerrainEditReachesTheClassifyAsTheRectItsPagesPubli
     {
         pages.Request(request, {&camera, 1}, view);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
-        for (const HeightPageDirtyRect& rect : pages.DirtyRects())
-            feature.AccumulateAtlasHeightDirtyUV(TerrainHandle{rect.Terrain, rect.TerrainGeneration}, rect.MinU,
-                                                 rect.MinV, rect.MaxU, rect.MaxV);
-        pages.DirtyRects().clear();
+        for (const HeightPageChange& change : pages.HeightChanges())
+            feature.AccumulateHeightChanges(TerrainHandle{change.Terrain, change.TerrainGeneration}, change.Cells);
+        pages.HeightChanges().clear();
     }
 
     Components::Terrain tuning{};
@@ -725,11 +804,51 @@ TEST(CBTRegionConsume, APagedTerrainEditReachesTheClassifyAsTheRectItsPagesPubli
     tuning.TiledTerrainGeneration = tiled.Generation;
     CBTUpdateSystem system(nullptr);
     CBTTerrain::CBTClassifyDesc classify{};
-    system.ConsumeUnifiedTiledDirtyRegion(&feature, /*updateRecordCount=*/0u, tuning, classify);
-    EXPECT_FLOAT_EQ(classify.DirtyMinU, 96.0f / 256.0f);
-    EXPECT_FLOAT_EQ(classify.DirtyMinV, 96.0f / 256.0f);
-    EXPECT_FLOAT_EQ(classify.DirtyMaxU, 116.0f / 256.0f);
-    EXPECT_FLOAT_EQ(classify.DirtyMaxV, 116.0f / 256.0f);
+    system.ConsumeTiledHeightChanges(&feature, /*updateRecordCount=*/0u, tuning, classify);
+    EXPECT_FLOAT_EQ(classify.PageCells.Bounds().X, 96.0f / 256.0f);
+    EXPECT_FLOAT_EQ(classify.PageCells.Bounds().Y, 96.0f / 256.0f);
+    EXPECT_FLOAT_EQ(classify.PageCells.Bounds().Right(), 116.0f / 256.0f);
+    EXPECT_FLOAT_EQ(classify.PageCells.Bounds().Bottom(), 116.0f / 256.0f);
+    EXPECT_FALSE(classify.TexelCells.AnyCellMarked()) << "a page change marks no texel of the height texture";
+}
+
+// A texel upload and a page change in one frame: the readers of the height texture (the ranges, the chain,
+// the self-shadow bake) get the texel cells alone, and Classify gets both sets.
+TEST(CBTRegionConsume, AFrameWithTexelAndPageChangesGivesEachReaderItsOwnSet)
+{
+    TerrainRenderFeature feature;
+    const TerrainHandle handle{0u, 1u};
+    feature.MarkHeightChangeUV(handle, 0.10f, 0.10f, 0.20f, 0.20f);
+    CBTTerrain::HeightChangeCells pages;
+    pages.Mark(Mathematics::Rect::FromEdges(0.60f, 0.60f, 0.70f, 0.70f));
+    feature.AccumulateHeightChanges(handle, pages);
+
+    CBTTerrain::HeightChangeSets taken;
+    uint64 version = 0;
+    ASSERT_TRUE(feature.TakeHeightChanges(handle, taken, version));
+    CBTUpdateSystem system(nullptr);
+    CBTTerrain::CBTClassifyDesc classify{};
+    system.ConsumeHeightChanges(taken, /*updateRecordCount=*/0u, classify);
+
+    EXPECT_FLOAT_EQ(classify.TexelCells.Bounds().X, 0.10f);
+    EXPECT_FLOAT_EQ(classify.TexelCells.Bounds().Bottom(), 0.20f);
+    EXPECT_FALSE(CellAt(classify.TexelCells, 0.65f, 0.65f)) << "a page change reached the texel cells";
+    EXPECT_FLOAT_EQ(classify.PageCells.Bounds().X, 0.60f);
+    EXPECT_FLOAT_EQ(classify.PageCells.Bounds().Bottom(), 0.70f);
+    EXPECT_FALSE(CellAt(classify.PageCells, 0.15f, 0.15f)) << "a texel change reached the page cells";
+    EXPECT_TRUE(classify.HasDirtyRegion());
+
+    // Unconfirmed, the next frame re-arms each set into its own field.
+    CBTTerrain::CBTClassifyDesc next{};
+    system.ConsumeHeightChanges({}, 0u, next);
+    EXPECT_TRUE(CellAt(next.TexelCells, 0.15f, 0.15f));
+    EXPECT_FALSE(CellAt(next.TexelCells, 0.65f, 0.65f));
+    EXPECT_TRUE(CellAt(next.PageCells, 0.65f, 0.65f));
+
+    // Confirmed by a later recorded update, both sets clear and no reader takes them again.
+    CBTTerrain::CBTClassifyDesc confirmed{};
+    system.ConsumeHeightChanges({}, 1u, confirmed);
+    EXPECT_FALSE(confirmed.HasDirtyRegion()) << "a confirmed update left height changes pending";
 }
 
 // The planet layers' drain: a sculpt dab on face +X and one on face +Y of a paged planet rewrite pages on
@@ -783,7 +902,7 @@ TEST(CBTRegionConsume, PlanetDabsOnTwoFacesReachTheDrainAsOneRectOnEachFaceOnce)
 // Defensive routing: a null feature or a tiled handle with no live TiledTerrainData drains
 // nothing and leaves the rect empty (no crash) — the discipline still runs so a prior
 // pending rect could re-arm / commit.
-TEST(CBTRegionConsume, UnifiedTiledDirtyNullFeatureOrMissingDataIsEmptyRect)
+TEST(CBTRegionConsume, TiledHeightChangesWithNoFeatureOrDataMarkNothing)
 {
     ScopedTerrainService svc;
     CBTUpdateSystem system(nullptr);
@@ -793,7 +912,7 @@ TEST(CBTRegionConsume, UnifiedTiledDirtyNullFeatureOrMissingDataIsEmptyRect)
     tuning.TiledTerrainGeneration = 1u;
 
     CBTTerrain::CBTClassifyDesc nullFeature{};
-    system.ConsumeUnifiedTiledDirtyRegion(nullptr, 0u, tuning, nullFeature);
+    system.ConsumeTiledHeightChanges(nullptr, 0u, tuning, nullFeature);
     EXPECT_TRUE(RectIsEmpty(nullFeature));
 }
 

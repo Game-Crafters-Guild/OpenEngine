@@ -89,8 +89,7 @@ TEST_F(HierarchyEntityDeleteTest, TakesEachSelectedSubtreeOnceAndLeavesTheRest)
     const std::vector<ECS::EntityHandle> deletion = Editor::CollectHierarchyDeletion(m_World, selected);
 
     std::vector<ECS::EntityHandle> expected{parent, child, grandchild, other};
-    std::sort(expected.begin(), expected.end(),
-              [](const ECS::EntityHandle& a, const ECS::EntityHandle& b) { return a.id < b.id; });
+    std::sort(expected.begin(), expected.end());
     EXPECT_EQ(deletion, expected);
     EXPECT_EQ(std::count(deletion.begin(), deletion.end(), bystander), 0);
 }
@@ -135,7 +134,7 @@ TEST_F(HierarchyEntityDeleteTest, TheHierarchyDeleteIsOneUndoStepThatRestoresThe
     EXPECT_FALSE(m_World.IsValid(parent));
     EXPECT_FALSE(m_World.IsValid(child));
     ASSERT_EQ(undo.GetUndoCount(), 1u) << "the delete is not one step on the undo stack";
-    EXPECT_STREQ(undo.PeekUndoName(), "Delete Entities");
+    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Delete Entities");
     EXPECT_EQ(deselects, 1);
 
     undo.Undo();

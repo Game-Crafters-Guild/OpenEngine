@@ -13,14 +13,17 @@
 #include <gtest/gtest.h>
 
 #include "GameUIHostTestAccess.h"
+#include "TestTempDir.h"
 
 #include "Engine/GameUI/GameUIHost.h"
 #include "Engine/Build/GameConfig.h"
 #include "Engine/GameUI/GameplayUI.h"
 #include "Engine/GameUI/SessionEvent.h"
+#include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/ScrollView.h"
+#include "UI/Controls/Slider.h"
 #include "Rendering/Core/Device.h"
 #include "UIRgTestHarness.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
@@ -43,6 +46,7 @@
 #include "ECS/Query.h"
 #include "ECS/WorldTemplateImplementations.inl"
 #include "Assets/AssetManager.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Components/UI/UIDocument.h"
 #include "AssetCore/AssetEvents.h" // AssetEvent/AssetEventType for the hot-reload drive
 #include "AssetCore/GUID.h"
@@ -120,19 +124,18 @@ TEST(GameUIHostTests, SetPointerDrivesInteractiveHoverAndClick)
     EXPECT_EQ(leave, 1);
 }
 
-// A press that the pointer walks out on must not become a click.
+// A press whose pointer stream ends (the Game View hidden, rebound or destroyed)
+// must not become a click.
 //
 // Button::OnEvent captures on MouseDown ("receive MouseUp even if pointer leaves"),
 // and UIManager::OnCursorEnter(false) deliberately PRESERVES the cursor position
-// while captured — correct for the editor chrome, where the OS keeps delivering
-// moves and the real release. The Game View viewport has no such stream: once the
-// cursor is outside, this UIManager never hears from it again. So a synthesised
-// release resolved at the last known position lands inside the armed button and
-// activates it — the user let go somewhere else entirely, and the HUD button fired.
+// while captured. Once the stream ends, this UIManager never hears from the pointer
+// again. So a synthesised release resolved at the last known position lands inside
+// the armed button and activates it, although the user let go somewhere else.
 //
 // The release edge must still reach the tree (controls clear drag state on MouseUp);
 // what must not survive is its reading as a click-completing release.
-TEST(GameUIHostTests, CursorLeavingSurfaceWhileArmedDoesNotClick)
+TEST(GameUIHostTests, AnEndedPointerStreamWhileArmedDoesNotClick)
 {
     auto dev = MakeHeadlessDevice();
     if (!dev)
@@ -190,19 +193,19 @@ TEST(GameUIHostTests, CursorLeavingSurfaceWhileArmedDoesNotClick)
     ASSERT_TRUE(btn->HasClass("pressed")) << "press did not arm the button — the rest proves nothing";
     ASSERT_EQ(clicks, 0);
 
-    // Cursor leaves the host surface while still held. The last position UIManager
+    // The pointer stream ends while the button is held. The last position UIManager
     // has is (80,60) — inside the button.
-    GameUIHostTestAccess::PointerLeftSurface(host);
+    GameUIHostTestAccess::EndPointerStream(host);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
 
-    EXPECT_EQ(clicks, 0) << "leaving the surface mid-press fired a phantom click at the stale "
-                            "in-window pointer position";
+    EXPECT_EQ(clicks, 0) << "the end of the pointer stream mid-press fired a phantom click at the stale "
+                            "in-surface pointer position";
     EXPECT_EQ(mouseUps, 0) << "the abandoned press was delivered as a real MouseUp — every "
                               "position-blind subscriber reads that as a click";
     EXPECT_EQ(buttonClicks, 0) << "UI.ButtonClick fired on a cancelled gesture — the activation "
                                   "path was reached without a release";
     EXPECT_EQ(cancels, 1) << "the gesture was never terminated, so armed controls keep their state";
-    EXPECT_FALSE(btn->HasClass("pressed")) << "pressed visual latched after the pointer left";
+    EXPECT_FALSE(btn->HasClass("pressed")) << "pressed visual latched after the pointer stream ended";
     EXPECT_FALSE(ui->IsMouseCaptured()) << "the abandoned press still holds UIManager capture, so "
                                            "hit-testing stays overridden for every later event";
 
@@ -217,15 +220,15 @@ TEST(GameUIHostTests, CursorLeavingSurfaceWhileArmedDoesNotClick)
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
     GameUIHostTestAccess::SetPointer(host, 80.0f, 60.0f, false);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
-    EXPECT_EQ(clicks, 1) << "a normal click stopped working after a leave-cancelled press";
+    EXPECT_EQ(clicks, 1) << "a normal click stopped working after a press that the stream end cancelled";
     EXPECT_EQ(buttonClicks, 1) << "UI.ButtonClick stopped firing for a real click";
 }
 
 // The damaging consequence of an unterminated gesture: UIManager's capture is still
-// held by the button the pointer walked out on, and capture outranks hit-testing for
+// held by the button whose pointer stream ended, and capture outranks hit-testing for
 // both the press and the release target. Every other control in the HUD is therefore
 // dead — the user's next click goes to the abandoned button instead.
-TEST(GameUIHostTests, LeavingMidPressDoesNotStealLaterClicksFromOtherControls)
+TEST(GameUIHostTests, AnEndedPointerStreamMidPressDoesNotStealLaterClicksFromOtherControls)
 {
     auto dev = MakeHeadlessDevice();
     if (!dev)
@@ -265,11 +268,11 @@ TEST(GameUIHostTests, LeavingMidPressDoesNotStealLaterClicksFromOtherControls)
     a->RegisterEventHandler(kEventButtonClick, [&](UIEvent&) { ++aClicks; });
     b->RegisterEventHandler(kEventButtonClick, [&](UIEvent&) { ++bClicks; });
 
-    // Press and hold A (centre 80,60), then walk the pointer out of the surface.
+    // Press and hold A (centre 80,60), then the surface stops receiving the pointer.
     GameUIHostTestAccess::SetPointer(host, 80.0f, 60.0f, true);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
     ASSERT_TRUE(a->HasClass("pressed"));
-    GameUIHostTestAccess::PointerLeftSurface(host);
+    GameUIHostTestAccess::EndPointerStream(host);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
 
     EXPECT_FALSE(ui->IsMouseCaptured()) << "the abandoned press still holds UIManager capture";
@@ -287,9 +290,8 @@ TEST(GameUIHostTests, LeavingMidPressDoesNotStealLaterClicksFromOtherControls)
 }
 
 // The stale gesture must not revive when the cursor comes back over the button it was
-// abandoned on: the user released the mouse outside the surface, where this host can
-// neither see it nor be told about it.
-TEST(GameUIHostTests, ReturningOverTheButtonAfterLeavingMidPressDoesNotClick)
+// abandoned on: the pointer stream ended, so the release never reaches this host.
+TEST(GameUIHostTests, ReturningOverTheButtonAfterTheStreamEndedMidPressDoesNotClick)
 {
     auto dev = MakeHeadlessDevice();
     if (!dev)
@@ -330,23 +332,275 @@ TEST(GameUIHostTests, ReturningOverTheButtonAfterLeavingMidPressDoesNotClick)
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
     ASSERT_TRUE(btn->HasClass("pressed"));
 
-    // Leave the surface while held; the user releases the button out there, where
-    // this host can neither see it nor be told about it.
-    GameUIHostTestAccess::PointerLeftSurface(host);
+    // The pointer stream ends while the button is held; the release never reaches this host.
+    GameUIHostTestAccess::EndPointerStream(host);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
-    EXPECT_EQ(clicks, 0) << "click fired on the leave frame itself";
+    EXPECT_EQ(clicks, 0) << "click fired on the frame of the stream end itself";
 
     // Cursor comes back over the button, no button held.
     GameUIHostTestAccess::SetPointer(host, 80.0f, 60.0f, false);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
-    EXPECT_EQ(clicks, 0) << "re-entering over the button completed a press the user "
-                            "already released outside the surface";
+    EXPECT_EQ(clicks, 0) << "re-entering over the button completed a press whose stream "
+                            "already ended";
 
     // And the gesture is genuinely over, not merely delayed again: an idle frame
     // over the button stays quiet.
     GameUIHostTestAccess::SetPointer(host, 80.0f, 60.0f, false);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
     EXPECT_EQ(clicks, 0);
+}
+
+// A slider drag whose pointer stream ends ends on the value it reached, as a release would.
+// Only Escape and a disabled slider put back the value from before the press.
+TEST(GameUIHostTests, AnEndedPointerStreamMidSliderDragKeepsTheReachedValue)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+
+    UIRegistration::RegisterBuiltInControls();
+    UiRgHarness rg(dev.get());
+
+    GameUIHost host(dev.get(), /*assetManager=*/nullptr, /*jobSystem=*/nullptr);
+    UIManager* ui = host.GetUIManager();
+    ASSERT_NE(ui, nullptr);
+
+    std::unique_ptr<UIElement> root;
+    ASSERT_TRUE(XMLParser::ParseLayoutFromString(
+        R"(<uielement id='root'><slider id='volume' /></uielement>)", root));
+    ui->SetRoot(std::move(root));
+
+    const auto css = std::filesystem::temp_directory_path() / "gameui_host_leave_slider.css";
+    {
+        std::ofstream f(css);
+        f << "#root { position: relative; width: 200px; height: 200px; }\n"
+             "#volume { position: absolute; left: 20px; top: 40px; width: 160px; height: 20px; }\n";
+    }
+    ASSERT_TRUE(ui->AttachStyleFromFile(css.string()));
+
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+    DriveUiRender(*ui, rg);
+
+    auto* volume = dynamic_cast<Slider*>(ui->GetRootElement()->FindById("volume"_sid));
+    ASSERT_NE(volume, nullptr);
+    ASSERT_GT(volume->GetLayoutWidth(), 0.0f);
+    constexpr float kStartValue = 0.25f;
+    volume->SetValueWithoutNotify(kStartValue);
+    int changed = 0;
+    float lastChanged = -1.0f;
+    volume->SetOnValueChanged([&changed, &lastChanged](const float& value) {
+        ++changed;
+        lastChanged = value;
+    });
+
+    // Press on the track, drag toward the high end, then end the pointer stream with the button held.
+    GameUIHostTestAccess::SetPointer(host, 100.0f, 50.0f, true);
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+    GameUIHostTestAccess::SetPointer(host, 160.0f, 50.0f, true);
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+    const float reached = volume->GetValue();
+    ASSERT_GT(reached, 0.6f) << "the drag moved the value";
+    GameUIHostTestAccess::EndPointerStream(host);
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+
+    EXPECT_EQ(volume->GetValue(), reached);
+    EXPECT_EQ(changed, 1);
+    EXPECT_EQ(lastChanged, reached);
+}
+
+// ---------------------------------------------------------------------------
+// A window that keeps reporting the pointer after it leaves the surface (the
+// platform holds the pointer for the pressed window): a press goes on until its
+// release, Escape or the end of the surface's pointer stream.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+// A slider above a button on a 200 x 200 surface, laid out, with no pointer fed yet.
+struct SliderSurface
+{
+    Slider* Volume = nullptr;
+    Button* Other = nullptr;
+    int Changed = 0;
+    float LastChanged = -1.0f;
+    int Cancels = 0;
+};
+
+bool MakeSliderSurface(GameUIHost& host, UiRgHarness& rg, const char* cssName, SliderSurface& surface)
+{
+    UIManager* ui = host.GetUIManager();
+    std::unique_ptr<UIElement> root;
+    if (!ui || !XMLParser::ParseLayoutFromString(
+                   R"(<uielement id='root'><slider id='volume' /><button id='other' /></uielement>)", root))
+        return false;
+    ui->SetRoot(std::move(root));
+    const auto css = std::filesystem::temp_directory_path() / cssName;
+    {
+        std::ofstream f(css);
+        f << "#root { position: relative; width: 200px; height: 200px; }\n"
+             "#volume { position: absolute; left: 20px; top: 40px; width: 160px; height: 20px; }\n"
+             "#other { position: absolute; left: 20px; top: 120px; width: 160px; height: 40px; }\n";
+    }
+    if (!ui->AttachStyleFromFile(css.string()))
+        return false;
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+    DriveUiRender(*ui, rg);
+    surface.Volume = dynamic_cast<Slider*>(ui->GetRootElement()->FindById("volume"_sid));
+    surface.Other = dynamic_cast<Button*>(ui->GetRootElement()->FindById("other"_sid));
+    if (!surface.Volume || !surface.Other || surface.Volume->GetLayoutWidth() <= 0.0f)
+        return false;
+    surface.Volume->SetValueWithoutNotify(0.25f);
+    surface.Volume->SetOnValueChanged([&surface](const float& value) {
+        ++surface.Changed;
+        surface.LastChanged = value;
+    });
+    surface.Volume->RegisterEventHandler(kEventMouseCancel, [&surface](UIEvent&) { ++surface.Cancels; });
+    return true;
+}
+
+// One pointer sample through the host's event entry, then the frame that dispatches it.
+void MovePointer(GameUIHost& host, float x, float y)
+{
+    host.OnMouseMove({x, y});
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+}
+
+// Press on the slider track and drag toward its high end, then the pointer leaves the surface.
+void DragOffTheSurface(GameUIHost& host)
+{
+    MovePointer(host, 100.0f, 50.0f);
+    host.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/true, 0);
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+    MovePointer(host, 160.0f, 50.0f);
+    host.OnPointerLeave();
+    GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
+}
+} // namespace
+
+TEST(GameUIHostTests, ASliderDragThatLeavesTheSurfaceFollowsThePointerAndCommitsOnTheRelease)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+    UiRgHarness rg(dev.get());
+    GameUIHost host(dev.get(), /*assetManager=*/nullptr, /*jobSystem=*/nullptr);
+    SliderSurface surface;
+    ASSERT_TRUE(MakeSliderSurface(host, rg, "gameui_host_capture_follow.css", surface));
+
+    DragOffTheSurface(host);
+    MovePointer(host, 260.0f, 50.0f);
+    EXPECT_EQ(surface.Volume->GetValue(), 1.0f) << "the drag stopped following at the surface edge";
+    MovePointer(host, -30.0f, 50.0f);
+    EXPECT_EQ(surface.Volume->GetValue(), 0.0f) << "the drag stopped following past the low edge";
+    EXPECT_EQ(surface.Changed, 0) << "the drag committed before its release";
+
+    host.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_EQ(surface.Changed, 1);
+    EXPECT_EQ(surface.LastChanged, 0.0f);
+    EXPECT_EQ(surface.Cancels, 0);
+    EXPECT_FALSE(host.GetUIManager()->IsMouseCaptured());
+}
+
+TEST(GameUIHostTests, EscapeAfterTheDragLeftTheSurfacePutsBackTheStartValue)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+    UiRgHarness rg(dev.get());
+    GameUIHost host(dev.get(), /*assetManager=*/nullptr, /*jobSystem=*/nullptr);
+    SliderSurface surface;
+    ASSERT_TRUE(MakeSliderSurface(host, rg, "gameui_host_capture_escape.css", surface));
+
+    DragOffTheSurface(host);
+    MovePointer(host, 260.0f, 50.0f);
+    ASSERT_EQ(surface.Volume->GetValue(), 1.0f) << "the drag stopped at the edge, so Escape proves nothing";
+
+    EXPECT_TRUE(host.OnKey(Input::kKeyCode_Escape, Input::kKeyActionPress, 0));
+    EXPECT_EQ(surface.Volume->GetValue(), 0.25f);
+    EXPECT_EQ(surface.Cancels, 1);
+    host.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_EQ(surface.Volume->GetValue(), 0.25f);
+    EXPECT_EQ(surface.Changed, 1) << "the cancel announces the start value once, and the release adds nothing";
+    EXPECT_EQ(surface.LastChanged, 0.25f);
+}
+
+TEST(GameUIHostTests, AnEndedPointerStreamStillCancelsADragThatLeftTheSurface)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+    UiRgHarness rg(dev.get());
+    GameUIHost host(dev.get(), /*assetManager=*/nullptr, /*jobSystem=*/nullptr);
+    SliderSurface surface;
+    ASSERT_TRUE(MakeSliderSurface(host, rg, "gameui_host_capture_ended.css", surface));
+
+    DragOffTheSurface(host);
+    MovePointer(host, 260.0f, 50.0f);
+    ASSERT_EQ(surface.Volume->GetValue(), 1.0f) << "the drag stopped at the edge, so the cancel proves nothing";
+
+    host.CancelPointer(GameUIHost::PrimaryButtonState::Released);
+    EXPECT_EQ(surface.Cancels, 1);
+    EXPECT_EQ(surface.Volume->GetValue(), 1.0f) << "an ended surface keeps the value the drag reached";
+    EXPECT_EQ(surface.Changed, 1);
+    EXPECT_FALSE(host.GetUIManager()->IsMouseCaptured());
+    host.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_EQ(surface.Changed, 1) << "a release after the cancel committed the drag a second time";
+}
+
+TEST(GameUIHostTests, NoOtherElementTakesTheHoverWhileADragHoldsThePointer)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+    UiRgHarness rg(dev.get());
+    GameUIHost host(dev.get(), /*assetManager=*/nullptr, /*jobSystem=*/nullptr);
+    SliderSurface surface;
+    ASSERT_TRUE(MakeSliderSurface(host, rg, "gameui_host_capture_hover.css", surface));
+    int otherEnters = 0;
+    int volumeLeaves = 0;
+    surface.Other->RegisterEventHandler(kEventMouseEnter, [&otherEnters](UIEvent&) { ++otherEnters; });
+    surface.Volume->RegisterEventHandler(kEventMouseLeave, [&volumeLeaves](UIEvent&) { ++volumeLeaves; });
+
+    DragOffTheSurface(host);
+    UIManager* ui = host.GetUIManager();
+    MovePointer(host, 100.0f, 140.0f);
+    EXPECT_EQ(ui->GetHoveredElement(), surface.Volume) << "the button under the pointer took the hover";
+    MovePointer(host, -30.0f, -30.0f);
+    EXPECT_EQ(ui->GetHoveredElement(), surface.Volume) << "the slider lost the hover at a negative position";
+    EXPECT_EQ(otherEnters, 0);
+    EXPECT_EQ(volumeLeaves, 0) << "the slider that holds the pointer was told the pointer left it";
+}
+
+// The leave that a press held back completes at a release outside the surface: the hover
+// goes and Update drops to its passive path. A press released back over the surface keeps both.
+TEST(GameUIHostTests, AReleaseOutsideTheSurfaceCompletesTheLeaveThePressHeldBack)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    UIRegistration::RegisterBuiltInControls();
+    UiRgHarness rg(dev.get());
+    GameUIHost host(dev.get(), /*assetManager=*/nullptr, /*jobSystem=*/nullptr);
+    SliderSurface surface;
+    ASSERT_TRUE(MakeSliderSurface(host, rg, "gameui_host_capture_release_leave.css", surface));
+    UIManager* ui = host.GetUIManager();
+
+    DragOffTheSurface(host);
+    MovePointer(host, 260.0f, 50.0f);
+    ASSERT_TRUE(GameUIHostTestAccess::IsInteractive(host)) << "the press did not hold the hover";
+    host.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_FALSE(GameUIHostTestAccess::IsInteractive(host)) << "Update stayed interactive with the pointer outside";
+    EXPECT_FALSE(ui->IsMousePositionKnown()) << "the hover stayed at a pointer outside the surface";
+
+    DragOffTheSurface(host);
+    MovePointer(host, 100.0f, 50.0f);
+    host.OnMouseButton(Input::kMouseButton_Left, /*pressed=*/false, 0);
+    EXPECT_TRUE(GameUIHostTestAccess::IsInteractive(host)) << "a release over the surface ended the hover";
+    EXPECT_TRUE(ui->IsMousePositionKnown());
 }
 
 // ---------------------------------------------------------------------------
@@ -771,9 +1025,10 @@ TEST(GameUIHostTests, LayoutSwapReplacesSubtree)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_host_layoutswap";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
     ASSERT_FALSE(guidA.IsNull());
@@ -818,9 +1073,10 @@ TEST(GameUIHostTests, MultipleDocumentsCompose)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_host_multidoc";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
 
@@ -866,9 +1122,10 @@ TEST(GameUIHostTests, FullscreenCoversTargetOnlyOnceItsLayoutIsBound)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_host_fs_readiness";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
 
@@ -919,9 +1176,10 @@ TEST(GameUIHostTests, ReadyFullscreenSuppressesOverlayDocuments)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_host_overlay_suppress";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
 
@@ -941,8 +1199,8 @@ TEST(GameUIHostTests, ReadyFullscreenSuppressesOverlayDocuments)
     world.ProcessCommands();
 
     GameUIHostTestAccess::SyncFromWorld(host, world);
-    UIElement* hudRoot = host.FindDocumentRoot(hudE.GetHandle().id);
-    UIElement* menuRoot = host.FindDocumentRoot(menuE.GetHandle().id);
+    UIElement* hudRoot = host.FindDocumentRoot(hudE.GetHandle().Bits());
+    UIElement* menuRoot = host.FindDocumentRoot(menuE.GetHandle().Bits());
     ASSERT_NE(hudRoot, nullptr);
     ASSERT_NE(menuRoot, nullptr);
     ASSERT_TRUE(GameUIHostTestAccess::AnyReadyFullscreenSubtree(host))
@@ -955,7 +1213,7 @@ TEST(GameUIHostTests, ReadyFullscreenSuppressesOverlayDocuments)
     // The menu goes away (disable -> its subtree is removed): the HUD comes back.
     menuE.SetEnabled<Components::UIDocument>(false);
     GameUIHostTestAccess::SyncFromWorld(host, world);
-    EXPECT_EQ(host.FindDocumentRoot(menuE.GetHandle().id), nullptr)
+    EXPECT_EQ(host.FindDocumentRoot(menuE.GetHandle().Bits()), nullptr)
         << "fixture precondition: the disabled menu's subtree must be gone";
     EXPECT_FALSE(hudRoot->Style().Get(Style::Display).has_value())
         << "the Overlay HUD must be restored once no Fullscreen document is ready";
@@ -975,9 +1233,10 @@ TEST(GameUIHostTests, CoversTargetOpaqueArms)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_host_covers_target";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
 
@@ -1038,9 +1297,10 @@ TEST(GameUIHostTests, NotReadyFullscreenDoesNotSuppressOverlay)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_host_overlay_notready";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
 
@@ -1070,7 +1330,7 @@ TEST(GameUIHostTests, NotReadyFullscreenDoesNotSuppressOverlay)
     world.ProcessCommands();
 
     GameUIHostTestAccess::SyncFromWorld(host, world);
-    UIElement* hudRoot = host.FindDocumentRoot(hudE.GetHandle().id);
+    UIElement* hudRoot = host.FindDocumentRoot(hudE.GetHandle().Bits());
     ASSERT_NE(hudRoot, nullptr);
     EXPECT_FALSE(hudRoot->Style().Get(Style::Display).has_value())
         << "an Overlay HUD must stay visible while the Fullscreen menu cannot draw";
@@ -1242,9 +1502,10 @@ TEST(GameUIHostTests, BindGenerationBumpsOnLayoutBindAndReset)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_bindgen";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
 
@@ -1261,12 +1522,12 @@ TEST(GameUIHostTests, BindGenerationBumpsOnLayoutBindAndReset)
     GameUIHostTestAccess::SyncFromWorld(host, world);
     const uint64_t afterBind = GameUI::GetBindGeneration();
     EXPECT_GT(afterBind, 0u);
-    EXPECT_NE(GameUI::FindDocumentRoot(entity.GetHandle().id), nullptr);
+    EXPECT_NE(GameUI::FindDocumentRoot(entity.GetHandle().Bits()), nullptr);
     EXPECT_NE(host.GetUIManager()->GetRootElement()->FindById("leafA"_sid), nullptr);
 
     host.ResetBoundDocuments();
     EXPECT_GT(GameUI::GetBindGeneration(), afterBind);
-    EXPECT_EQ(GameUI::FindDocumentRoot(entity.GetHandle().id), nullptr);
+    EXPECT_EQ(GameUI::FindDocumentRoot(entity.GetHandle().Bits()), nullptr);
     EXPECT_EQ(host.GetUIManager()->GetRootElement()->FindById("leafA"_sid), nullptr);
 
     GameUIHostTestAccess::SyncFromWorld(host, world);
@@ -1281,9 +1542,10 @@ TEST(GameUIHostTests, DocumentRootScopesLookupToItsDocument)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_findelement";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
     GUID guidA, guidB;
     SetupTwoLayouts(assets, root, guidA, guidB);
 
@@ -1300,8 +1562,8 @@ TEST(GameUIHostTests, DocumentRootScopesLookupToItsDocument)
     world.ProcessCommands();
 
     GameUIHostTestAccess::SyncFromWorld(host, world);
-    UIElement* docRootA = GameUI::FindDocumentRoot(entityA.GetHandle().id);
-    UIElement* docRootB = GameUI::FindDocumentRoot(entityB.GetHandle().id);
+    UIElement* docRootA = GameUI::FindDocumentRoot(entityA.GetHandle().Bits());
+    UIElement* docRootB = GameUI::FindDocumentRoot(entityB.GetHandle().Bits());
     ASSERT_NE(docRootA, nullptr);
     ASSERT_NE(docRootB, nullptr);
     EXPECT_NE(docRootA->FindById("leafA"_sid), nullptr);
@@ -1324,9 +1586,10 @@ TEST(GameUIHostTests, BindGenerationBumpsOnLayoutHotReload)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_bindgen_hotreload";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
 
     const auto path = WriteTempUxml(root, "hud_reload.uxml",
                                     "<uielement id='hud'><button id='take-damage' /></uielement>\n");
@@ -1380,9 +1643,10 @@ TEST(GameUIHostTests, NotifyGameplayStoppedDiscardsBoundDocumentsAndBumpsSession
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_playstop";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
 
     const auto path = WriteTempUxml(root, "hud.uxml",
                                     "<uielement id='hud'><button id='take-damage' /></uielement>\n");
@@ -1424,9 +1688,10 @@ TEST(GameUIHostTests, NotifyGameplayStoppedRebuildDropsPlayHandlers)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_playstop_click";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
 
     const auto path = WriteTempUxml(root, "hud.uxml",
                                     "<uielement id='hud'><button id='take-damage' /></uielement>\n");
@@ -1477,9 +1742,10 @@ TEST(GameUIHostTests, FindElementByIdResolvesSharedIdDeterministically)
     UIRegistration::RegisterBuiltInControls();
 
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_findany";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
 
     // The layout root merges into the per-entity container on bind, so findable ids
     // must sit on child leaves (see MultipleDocumentsCompose).
@@ -1520,9 +1786,9 @@ TEST(GameUIHostTests, FindElementByIdResolvesSharedIdDeterministically)
 
     GameUIHostTestAccess::SyncFromWorld(host, world);
 
-    const uint64_t idA = eA.GetHandle().id;
-    const uint64_t idB = eB.GetHandle().id;
-    const uint64_t idC = eC.GetHandle().id;
+    const uint64_t idA = eA.GetHandle().Bits();
+    const uint64_t idB = eB.GetHandle().Bits();
+    const uint64_t idC = eC.GetHandle().Bits();
 
     // Unique id -> its owning document, reported through the out-param.
     uint64_t owner = 0;
@@ -1565,9 +1831,10 @@ TEST(GameUIHostTests, SessionEventGoesInertAfterPlayStops)
 
     UiRgHarness rg(dev.get());
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_sessionclick";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
 
     // Root classes land on the per-entity container (the layout root merges into it),
     // so size the HUD through a class, not the root's id.
@@ -1607,7 +1874,7 @@ TEST(GameUIHostTests, SessionEventGoesInertAfterPlayStops)
     UIElement* btn = GameUI::FindElementById("take-damage"_sid, &owner);
     ASSERT_NE(btn, nullptr);
     ASSERT_GT(btn->GetLayoutWidth(), 0.0f) << "button has no layout — the pointer could never hit it";
-    EXPECT_EQ(owner, entity.GetHandle().id) << "owner out-param must name the document that matched";
+    EXPECT_EQ(owner, entity.GetHandle().Bits()) << "owner out-param must name the document that matched";
 
     int clicks = 0;
     const uint64_t token =
@@ -1642,7 +1909,7 @@ TEST(GameUIHostTests, SessionEventGoesInertAfterPlayStops)
 // a HUD script binds through. It subscribes to UI.ButtonClick, so what protects it is
 // that a cancelled gesture never reaches Button::TriggerClick — the only dispatcher of
 // that event. This arm fails if cancellation is ever routed through the activation path.
-TEST(GameUIHostTests, SessionEventDoesNotFireWhenTheCursorLeavesMidPress)
+TEST(GameUIHostTests, SessionEventDoesNotFireWhenThePointerStreamEndsMidPress)
 {
     auto dev = MakeHeadlessDevice();
     if (!dev)
@@ -1651,9 +1918,10 @@ TEST(GameUIHostTests, SessionEventDoesNotFireWhenTheCursorLeavesMidPress)
 
     UiRgHarness rg(dev.get());
     JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
     const auto root = std::filesystem::temp_directory_path() / "gameui_sessionclick_leave";
     AssetManager assets;
-    ASSERT_TRUE(assets.Initialize(root, &pool));
+    ASSERT_TRUE(assets.Initialize(root, &readQueue));
 
     const auto uxml = WriteTempUxml(
         root, "leave_hud.uxml",
@@ -1701,14 +1969,14 @@ TEST(GameUIHostTests, SessionEventDoesNotFireWhenTheCursorLeavesMidPress)
     int buttonClicks = 0;
     btn->RegisterEventHandler(kEventButtonClick, [&](UIEvent&) { ++buttonClicks; });
 
-    // Press over the button and hold, then take the cursor off the surface. The player
-    // releases the mouse out there; this host is never told.
+    // Press over the button and hold, then end the surface's pointer stream. The
+    // player's release never reaches this host.
     GameUIHostTestAccess::SetPointer(host, 80.0f, 60.0f, true);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
-    GameUIHostTestAccess::PointerLeftSurface(host);
+    GameUIHostTestAccess::EndPointerStream(host);
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
 
-    EXPECT_EQ(clicks, 0) << "the HUD action fired for a press the player walked away from";
+    EXPECT_EQ(clicks, 0) << "the HUD action fired for a press whose pointer stream ended";
     EXPECT_EQ(buttonClicks, 0) << "UI.ButtonClick fired on a cancelled gesture — TriggerClick "
                                   "was reached without a release";
 
@@ -1719,6 +1987,148 @@ TEST(GameUIHostTests, SessionEventDoesNotFireWhenTheCursorLeavesMidPress)
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
     EXPECT_EQ(clicks, 1) << "the session click stopped working after a cancelled press";
     EXPECT_EQ(buttonClicks, 1) << "UI.ButtonClick stopped firing for a real click";
+}
+
+namespace
+{
+
+// A document that hot reload replaces while a press on its button is held. The
+// reconcile destroys the armed button and clones one with another id at the same
+// place, and the manager keeps its own press state: only the host can end the gesture.
+struct ReplacedUnderPressFixture
+{
+    decltype(MakeHeadlessDevice()) Dev = MakeHeadlessDevice();
+    std::unique_ptr<UiRgHarness> Rg;
+    JobSystem::WorkStealingThreadPool Pool{2};
+    FileSystem::FileReadQueue ReadQueue{Pool};
+    // Declared before Assets: the folder is removed after the asset manager shuts down.
+    TestUtils::ScopedTempDir TempDir{TestUtils::MakeUniqueTempDirectory("gameui_replaced_under_press")};
+    AssetManager Assets;
+    std::unique_ptr<GameUIHost> Host;
+    std::unique_ptr<ECS::World> World;
+    Button* Replacement = nullptr;
+    int ReplacementUps = 0;
+    int ReplacementMoves = 0;
+    int ReplacementHeldMoves = 0;
+    int ReplacementClicks = 0;
+
+    void Update() { GameUIHostTestAccess::Update(*Host, 0.0f, 200, 200); }
+
+    // Arms a press on the document's button, then replaces the document under it.
+    void ArmPressThenReplaceDocument()
+    {
+        UIRegistration::RegisterBuiltInControls();
+        Rg = std::make_unique<UiRgHarness>(Dev.get());
+        const std::filesystem::path& root = TempDir.Path();
+        ASSERT_TRUE(Assets.Initialize(root, &ReadQueue));
+
+        const auto uxml = WriteTempUxml(
+            root, "replaced_hud.uxml",
+            "<uielement class='hud-root'><button id='take-damage' class='btn' /></uielement>\n");
+        const auto cssPath = root / "replaced_hud.css";
+        {
+            std::ofstream f(cssPath);
+            f << ".hud-root { position: relative; width: 200px; height: 200px; }\n"
+                 ".btn { position: absolute; left: 40px; top: 40px; width: 80px; height: 40px; }\n";
+        }
+        auto& reg = Assets.GetRegistry();
+        ASSERT_TRUE(reg.RegisterAsset(uxml));
+        ASSERT_TRUE(reg.RegisterAsset(cssPath));
+        const GUID layoutGuid = reg.GetAssetGUID(uxml);
+        const GUID styleGuid = reg.GetAssetGUID(cssPath);
+        ASSERT_FALSE(layoutGuid.IsNull());
+        Assets.LoadAssetAsync(layoutGuid, AssetLoadPriority::Normal).get();
+        Assets.LoadAssetAsync(styleGuid, AssetLoadPriority::Normal).get();
+
+        Host = std::make_unique<GameUIHost>(Dev.get(), &Assets, &Pool);
+        World = std::make_unique<ECS::World>(&Pool);
+        Components::UIDocument doc;
+        doc.Layout.Set(layoutGuid);
+        doc.Style.Set(styleGuid);
+        World->Create<Components::UIDocument>(doc);
+        World->ProcessCommands();
+
+        GameUIHostTestAccess::SyncFromWorld(*Host, *World);
+        Update();
+        UIManager* ui = Host->GetUIManager();
+        DriveUiRender(*ui, *Rg);
+
+        auto* armed = dynamic_cast<Button*>(ui->GetRootElement()->FindById("take-damage"_sid));
+        ASSERT_NE(armed, nullptr);
+        Host->OnMouseMove({80.0f, 60.0f});
+        Update();
+        ASSERT_TRUE(Host->OnMouseButton(Input::kMouseButton_Left, true, 0));
+        ASSERT_TRUE(armed->HasClass("pressed")) << "the press did not arm the document's button";
+
+        {
+            std::ofstream f(uxml);
+            f << "<uielement class='hud-root'><button id='heal' class='btn' /></uielement>\n";
+        }
+        Assets.GetEventDispatcher().DispatchEvent(
+            AssetEvent(AssetEventType::AssetModified, layoutGuid, AssetType::UILayout, uxml.string()));
+        Update();
+
+        // Instrument checks: the armed button is gone, its replacement sits under the
+        // cursor, and the manager still holds the press the host has to cancel.
+        ASSERT_EQ(ui->GetRootElement()->FindById("take-damage"_sid), nullptr) << "hot reload did not replace the button";
+        Replacement = dynamic_cast<Button*>(ui->GetRootElement()->FindById("heal"_sid));
+        ASSERT_NE(Replacement, nullptr);
+        ASSERT_TRUE(Replacement->ContainsPoint(80.0f, 60.0f)) << "the replacement is not under the cursor";
+        ASSERT_TRUE(ui->IsMouseDown()) << "the manager dropped the press itself; the host guard is not reached";
+
+        Replacement->RegisterEventHandler(kEventMouseUp, [this](UIEvent&) { ++ReplacementUps; });
+        Replacement->RegisterEventHandler(kEventMouseMove, [this](UIEvent& e) {
+            ++ReplacementMoves;
+            if (e.ButtonDown)
+                ++ReplacementHeldMoves;
+        });
+        Replacement->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { ++ReplacementClicks; });
+    }
+};
+
+} // namespace
+
+// The release that ends a press armed on a replaced document is swallowed: the
+// control that now sits under the cursor never pressed, so it gets no release.
+TEST(GameUIHostTests, AReleaseUnderAReplacedDocumentIsSwallowed)
+{
+    ReplacedUnderPressFixture fx;
+    if (!fx.Dev)
+        GTEST_SKIP() << "Device init failed";
+    fx.ArmPressThenReplaceDocument();
+    if (HasFatalFailure())
+        return;
+
+    EXPECT_FALSE(fx.Host->OnMouseButton(Input::kMouseButton_Left, false, 0))
+        << "the release of a gesture on a replaced document is not the surface's to act on";
+    fx.Update();
+    EXPECT_EQ(fx.ReplacementUps, 0) << "an orphan release reached the replacement control";
+    EXPECT_EQ(fx.ReplacementClicks, 0);
+
+    // Positive control: a real press and release on the replacement still lands.
+    fx.Host->OnMouseMove({80.0f, 60.0f});
+    fx.Update();
+    fx.Host->OnMouseButton(Input::kMouseButton_Left, true, 0);
+    fx.Host->OnMouseButton(Input::kMouseButton_Left, false, 0);
+    fx.Update();
+    EXPECT_EQ(fx.ReplacementClicks, 1) << "the replacement is not reachable, so the checks above prove nothing";
+}
+
+// A move under a press armed on a replaced document cancels the gesture: the
+// replacement control sees the pointer, but never as a drag it did not start.
+TEST(GameUIHostTests, AMoveUnderAReplacedDocumentIsNotADrag)
+{
+    ReplacedUnderPressFixture fx;
+    if (!fx.Dev)
+        GTEST_SKIP() << "Device init failed";
+    fx.ArmPressThenReplaceDocument();
+    if (HasFatalFailure())
+        return;
+
+    fx.Host->OnMouseMove({82.0f, 62.0f});
+    fx.Update();
+    ASSERT_GT(fx.ReplacementMoves, 0) << "the move never reached the replacement, so the check below proves nothing";
+    EXPECT_EQ(fx.ReplacementHeldMoves, 0) << "the replacement saw a drag that began on the old document";
 }
 
 TEST(GameUIHostTests, ReferenceModesKeepLayoutAndPointerAlignedAcrossResize)

@@ -127,7 +127,7 @@ TEST(OversizedChunkAllocation, RejectsUnrepresentableLayoutsBeforeAllocation)
     if constexpr (sizeof(std::size_t) > sizeof(uint32_t))
     {
         const std::array<ComponentTypeId, 1> ids{1};
-        const std::unordered_map<ComponentTypeId, std::size_t> sizes{{1, std::size_t{maximum} + 1}};
+        const GameEngine::FastHashMap<ComponentTypeId, std::size_t> sizes{{1, std::size_t{maximum} + 1}};
         EXPECT_THROW(BuildSortedComponentMetas(ids, sizes), std::length_error);
     }
 }
@@ -144,7 +144,7 @@ TEST(OversizedChunkAllocation, RemovalAndTableMovesPreserveOwnershipAndVersions)
     }
     // The last row moves into the hole; each emptied last chunk leaves the table as a spare.
     EXPECT_EQ(table.RemoveEntity({0, 0}), EntityHandle(4, 1));
-    EXPECT_EQ(table.RemoveEntity({2, 0}), EntityHandle::Invalid());
+    EXPECT_EQ(table.RemoveEntity({2, 0}), EntityHandle{});
     EXPECT_EQ(table.GetChunkCount(), 2u);
     EXPECT_EQ(table.GetEntityCount(), 2u);
     ArchetypeTable moved(std::move(table));
@@ -213,7 +213,7 @@ TEST(OversizedChunkAllocation, WorldTransitionsKeepLargeAndCompositePayloadsInta
     EXPECT_EQ(world.GetComponent<HalfPayloadA>(composite)->BytesValue, first.BytesValue);
     world.DestroyEntityImmediate(big);
     world.DestroyEntityImmediate(composite);
-    world.CompactAllChunks();
+    world.FreeSpareChunks();
     EXPECT_FALSE(world.IsValid(big));
     EXPECT_FALSE(world.IsValid(composite));
 }
@@ -249,7 +249,7 @@ TEST(OversizedChunkAllocation, RemovalHooksReleaseEachResourceOnce)
         EXPECT_EQ(releases, (std::array<unsigned, 4>{0, 0, 0, 0}));
         world.RemoveComponentImmediate<LargePayload>(entities[0]);
         world.DestroyEntityImmediate(entities[1]);
-        world.CompactAllChunks();
+        world.FreeSpareChunks();
         EXPECT_EQ(releases, (std::array<unsigned, 4>{1, 1, 0, 0}));
         // Clear and destructor independently release live oversized rows.
         world.Clear();

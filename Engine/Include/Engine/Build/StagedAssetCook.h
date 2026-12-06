@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace JobSystem
 {
@@ -41,4 +42,11 @@ bool CookStagedContent(const std::filesystem::path& contentRoot, const AssetMani
 bool CookStagedAssets(const std::filesystem::path& contentRoot, const AssetManifest& manifest,
                       const ParserRegistry& parsers, const std::function<bool()>& cancelRequested,
                       std::string& error);
+
+/// Packs the shader cache folder `<contentRoot>/.Cache/Shaders` and `lodCaches` (files under `contentRoot`) into
+/// `<contentRoot>/Content.gepak`, each at its path under `contentRoot`, then removes the loose files. With nothing to
+/// pack it writes no archive. False with `error` naming the file that could not be packed, written or removed.
+bool PackStagedContent(const std::filesystem::path& contentRoot,
+                       const std::vector<std::filesystem::path>& lodCaches,
+                       std::string& error);
 } // namespace GameEngine

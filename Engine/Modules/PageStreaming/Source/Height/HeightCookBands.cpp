@@ -24,11 +24,7 @@ CookBandResult PushCookBands(HeightSourceRows& rows, uint32 firstRow, uint32 row
         if (nextRow < rowCount)
             rows.RequestRows(firstRow + nextRow, std::min(kCookBandRows, rowCount - nextRow));
         if (Cancelled(cancel))
-        {
-            if (nextRow < rowCount)
-                rows.TakeRows(band.data()); // never leave a read outstanding past the reader
             return CookBandResult::Cancelled;
-        }
         builder.PushLevel0Rows(reinterpret_cast<const uint8*>(band.data()), count);
         if (afterBand)
             afterBand(band.data(), row, count);

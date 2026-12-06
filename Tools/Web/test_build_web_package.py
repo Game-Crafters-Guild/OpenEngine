@@ -3,9 +3,12 @@
 size report, the refusal of a stub or incomplete module, the notices of the package and of a
 game, and the version derivation.
 
-    python Tools/Web/test_build_web_package.py
+    GE_CONTENT_ARCHIVE_TOOL=build/<preset>/bin/DebugFast/Tools/ContentArchiveTool \
+        python Tools/Web/test_build_web_package.py
 
-The package tests bundle the facade, so they need `npm ci` in Apps/WebLibrary/ts.
+The package tests bundle the facade, so they need `npm ci` in Apps/WebLibrary/ts. The tests that
+write or read an engine pack run the ContentArchiveTool GE_CONTENT_ARCHIVE_TOOL names (a desktop
+build's bin/<config>/Tools/ContentArchiveTool); without it they fail with that fix.
 """
 
 from __future__ import annotations
@@ -15,6 +18,9 @@ import contextlib
 import fnmatch
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,16 +31,39 @@ import build_web_package as package  # noqa: E402
 import builtin_shader_cook  # noqa: E402
 import engine_pack  # noqa: E402
 import export_web_player  # noqa: E402
-import gepak  # noqa: E402
+import content_archive  # noqa: E402
 
 kSourceVersion = package.SourceVersion(package.kRepoRoot / "VERSION")
 kHasBundler = (package.kFacadeDir / "node_modules" / "esbuild" / "bin" / "esbuild").is_file()
+
+
+def ArchiveTool() -> Path:
+    tool = Path(os.environ.get("GE_CONTENT_ARCHIVE_TOOL", ""))
+    if not tool.is_file():
+        raise AssertionError("set GE_CONTENT_ARCHIVE_TOOL to a built ContentArchiveTool "
+                             "(cmake --build <desktop build> --target ContentArchiveTool)")
+    return tool
+
+
+def WritePack(pack: Path, files: dict[str, bytes]) -> None:
+    """Pack `files` (path: bytes) into `pack` through the tool."""
+    with tempfile.TemporaryDirectory(prefix="test_pack_") as scratch:
+        for path, data in files.items():
+            (Path(scratch) / path).parent.mkdir(parents=True, exist_ok=True)
+            (Path(scratch) / path).write_bytes(data)
+        content_archive.Pack(ArchiveTool(), Path(scratch), list(files), pack)
+
+
+def LongPathForm(path: Path) -> Path:
+    """`path` in the form that this process opens past 260 characters: extended-length on Windows, else as given."""
+    return Path("\\\\?\\" + str(path)) if os.name == "nt" else path
 
 # Shader sources that hold third-party code, by the repository notice that covers them.
 # Patterns are relative to the repository root.
 # A new shader port adds its row here; the test checks only the ports this table names.
 kShaderPortNotices = {
-    "Engine/Modules/Ocean/NOTICE": ("Engine/Modules/Rendering/Shaders/Ocean/*",),
+    "Engine/Modules/Ocean/NOTICE": ("Engine/Modules/Rendering/Shaders/Ocean/*",
+                                    "Engine/Modules/Rendering/Shaders/Water/*"),
     "Engine/Modules/VolumetricClouds/ThirdParty/SebLague-Clouds/LICENSE": (
         "Engine/Modules/VolumetricClouds/Shaders/volumetric_clouds_*",),
     "Packages/fidelityfx-dof/LICENSE.txt": ("Packages/fidelityfx-dof/Assets/Shaders/ffx_dof_*.comp",),
@@ -105,7 +134,7 @@ class StubTree:
                 (directory / name).write_bytes(b"")
             self.dirs[build] = directory
         self.pack = root / "engine.gepak"
-        self.pack.write_bytes(gepak.Pack([gepak.PackEntry("Assets/stub.txt", b"stub")]))
+        WritePack(self.pack, {"Assets/stub.txt": b"stub"})
         self.dts = root / "components.d.ts"
         self.dts.write_text("export {};\n")
         self.share = root / "share"
@@ -168,11 +197,11 @@ class PackageTests(unittest.TestCase):
 
     @unittest.skipUnless(kHasBundler, "the facade's bundler is not installed: npm ci in Apps/WebLibrary/ts")
     def test_check_reports_each_build_download(self):
-        self.tree.pack.write_bytes(gepak.Pack([gepak.PackEntry("Assets/zeros.bin", bytes(100_000))]))
+        WritePack(self.tree.pack, {"Assets/zeros.bin": bytes(100_000)})
         package.Build(self.tree.Args(), self.out)
         report = io.StringIO()
         with contextlib.redirect_stdout(report):
-            self.assertEqual(package.Check(self.out, allowStub=True, reportSizes=False), [])
+            self.assertEqual(package.Check(self.out, ArchiveTool(), allowStub=True, reportSizes=True), [])
         rows = {line[:32].strip(): [int(value.replace(",", "")) for value in line[32:].split()]
                 for line in report.getvalue().splitlines()[1:-1]}
         pack = rows["opengine-core.gepak"]
@@ -186,8 +215,7 @@ class PackageTests(unittest.TestCase):
 
     @unittest.skipUnless(kHasBundler, "the facade's bundler is not installed: npm ci in Apps/WebLibrary/ts")
     def test_a_split_pack_joins_back_and_checks(self):
-        self.tree.pack.write_bytes(gepak.Pack([gepak.PackEntry(f"Assets/{n}.bin", bytes(range(256)) * 40)
-                                               for n in range(10)]))
+        WritePack(self.tree.pack, {f"Assets/{n}.bin": bytes(range(256)) * 40 for n in range(10)})
         package.Build(self.tree.Args(), self.out)
         whole = (self.out / package.kEnginePackName).read_bytes()
         parts = package.SplitPack(self.out, partBytes=4096)
@@ -196,7 +224,7 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(all((self.out / name).stat().st_size <= 4096 for name in parts))
         self.assertEqual(package.JoinPack(self.out), whole)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(package.Check(self.out, allowStub=True, reportSizes=False), [])
+            self.assertEqual(package.Check(self.out, ArchiveTool(), allowStub=True, reportSizes=False), [])
         (self.out / parts[1]).write_bytes(b"x" + (self.out / parts[1]).read_bytes()[1:])
         with self.assertRaises(package.PackageError):
             package.JoinPack(self.out)
@@ -215,13 +243,29 @@ class PackageTests(unittest.TestCase):
 
     def test_the_site_pack_drops_the_particle_programs_only(self):
         self.out.mkdir()
-        entries = [gepak.PackEntry(".workspace/.Cache/Shaders/aa/program.shaderpkg", b"mesh program"),
-                   gepak.PackEntry(".workspace/.Cache/Shaders/bb/program.shaderpkg", b"out vParticleBasis"),
-                   gepak.PackEntry("Assets/Shaders/Adapters/adapter_vertex.glsl", b"out vParticleBasis")]
-        (self.out / package.kEnginePackName).write_bytes(gepak.Pack(entries))
-        self.assertEqual(package.StripParticlePrograms(self.out), (1, 1))
-        kept = [entry.Path for entry in gepak.Unpack((self.out / package.kEnginePackName).read_bytes())]
-        self.assertEqual(kept, [entries[0].Path, entries[2].Path])
+        files = {".workspace/.Cache/Shaders/aa/program.shaderpkg": b"mesh program",
+                 ".workspace/.Cache/Shaders/bb/program.shaderpkg": b"out vParticleBasis",
+                 "Assets/Shaders/Adapters/adapter_vertex.glsl": b"out vParticleBasis"}
+        pack = self.out / package.kEnginePackName
+        WritePack(pack, files)
+        self.assertEqual(package.StripParticlePrograms(self.out, ArchiveTool()), (1, 1))
+        kept = content_archive.Paths(ArchiveTool(), pack)
+        self.assertEqual(kept, [".workspace/.Cache/Shaders/aa/program.shaderpkg",
+                                "Assets/Shaders/Adapters/adapter_vertex.glsl"])
+        unpacked = Path(self.temp.name) / "unpacked"
+        content_archive.Unpack(ArchiveTool(), pack, unpacked)
+        self.assertEqual({path: (unpacked / path).read_bytes() for path in kept},
+                         {path: files[path] for path in kept})
+
+    def test_check_reports_a_pack_the_reader_refuses(self):
+        self.out.mkdir()
+        WritePack(self.out / package.kEnginePackName, {"Assets/a.txt": b"a"})
+        image = bytearray((self.out / package.kEnginePackName).read_bytes())
+        image[-1] ^= 0xFF  # the index's last byte: its hash no longer matches
+        problems = package.PackProblems(bytes(image), ArchiveTool())
+        self.assertEqual(len(problems), 1)
+        self.assertIn("does not unpack", problems[0])
+        self.assertIn("is corrupt", problems[0])
 
     def test_notices_carry_complete_toolchain_texts_and_example_credits(self):
         self.out.mkdir()
@@ -326,6 +370,93 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(manifest["publishConfig"], {"tag": "alpha"})
         package.WritePackageJson(self.out, "2026.10.0")
         self.assertNotIn("publishConfig", json.loads((self.out / "package.json").read_text(encoding="utf-8")))
+
+
+class PackPathTests(unittest.TestCase):
+    # The archive refuses these paths (IsContainedRelativePath); the scripts get the refusal with its fix.
+    def test_a_path_the_archive_refuses_fails_the_pack_with_the_fix(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for path in ("a/../b.txt", "a\\b.txt", "a/b:c.txt", "a/Con.txt", "a/file."):
+                with self.subTest(path=path), self.assertRaisesRegex(content_archive.ContentArchiveError, "rename it"):
+                    content_archive.Pack(ArchiveTool(), Path(scratch), [path], Path(scratch) / "pack.gepak")
+
+    def test_a_contained_path_packs_and_lists(self):
+        paths = ["Assets/a.txt", "a/b.c/d", "console.txt", "com10.bin", "LPT.txt", "a/.hidden", "coninx", "\u0130con"]
+        with tempfile.TemporaryDirectory() as scratch:
+            pack = Path(scratch) / "pack.gepak"
+            WritePack(pack, {path: b"x" for path in paths})
+            self.assertEqual(sorted(content_archive.Paths(ArchiveTool(), pack)), sorted(paths))
+
+    def test_a_name_outside_ascii_lists_the_same_in_a_locale_that_is_not_utf8(self):
+        # The tool prints UTF-8 whatever the locale; a child Python in a Latin-1 locale (macOS, Linux) or the ANSI code
+        # page (Windows) reads its paths back. The names go back to this process as JSON escapes.
+        paths = ["Café/名前.txt", "İcon"]
+        with tempfile.TemporaryDirectory() as scratch:
+            pack = Path(scratch) / "pack.gepak"
+            WritePack(pack, {path: b"x" for path in paths})
+            child = ("import json, sys; sys.path.insert(0, sys.argv[1]); import content_archive; "
+                     "from pathlib import Path; print(json.dumps(content_archive.Paths(Path(sys.argv[2]), Path(sys.argv[3]))))")
+            environment = {**os.environ, "LC_ALL": "en_US.ISO8859-1", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+            result = subprocess.run([sys.executable, "-c", child, str(Path(__file__).resolve().parent), str(ArchiveTool()),
+                                     str(pack)], capture_output=True, text=True, env=environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(json.loads(result.stdout)), sorted(paths))
+
+    def test_a_pack_into_the_folder_it_packs_leaves_out_its_own_archive(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "a.txt").write_bytes(b"a")
+            (folder / "b").mkdir()
+            (folder / "b" / "c.txt").write_bytes(b"c")
+            pack = folder / "pack.gepak"
+            for run in (1, 2):
+                with self.subTest(run=run):
+                    content_archive.Run(ArchiveTool(), "pack", folder, pack)
+                    self.assertEqual(sorted(content_archive.Paths(ArchiveTool(), pack)), ["a.txt", "b/c.txt"])
+
+    def test_a_pack_of_a_folder_past_the_path_limit_lists_its_files_and_leaves_out_its_own_archive(self):
+        # The tool gets the plain paths; this process makes and removes the folder in the long-path form.
+        with tempfile.TemporaryDirectory() as scratch:
+            top = Path(scratch).resolve() / ("d" * 60)
+            folder = top
+            while len(str(folder)) <= 300:
+                folder = folder / ("d" * 60)
+            (LongPathForm(folder) / "b").mkdir(parents=True)
+            (LongPathForm(folder) / "a.txt").write_bytes(b"a")
+            (LongPathForm(folder) / "b" / "c.txt").write_bytes(b"c")
+            pack = folder / "pack.gepak"
+            try:
+                for run in (1, 2):
+                    with self.subTest(run=run):
+                        content_archive.Run(ArchiveTool(), "pack", folder, pack)
+                        self.assertEqual(sorted(content_archive.Paths(ArchiveTool(), pack)), ["a.txt", "b/c.txt"])
+            finally:
+                shutil.rmtree(LongPathForm(top))
+
+    @unittest.skipUnless(sys.platform == "win32", "only Windows has an argument with no exact UTF-8 form "
+                                                  "(an unpaired surrogate); elsewhere the tool takes the bytes as given")
+    def test_an_argument_that_is_not_valid_utf16_is_refused_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            (folder / "a.txt").write_bytes(b"a")
+            archive = folder / "pack\ud800.gepak"
+            result = subprocess.run([str(ArchiveTool()), "pack", str(folder), str(archive)], capture_output=True,
+                                    encoding="utf-8", errors="replace")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("argument 3 is not valid UTF-16 text", result.stderr)
+            self.assertEqual(os.listdir(folder), ["a.txt"])
+
+
+class EsbuildCommandTests(unittest.TestCase):
+    # An install puts either the bundler's node script or its native program at node_modules/esbuild/bin/esbuild.
+    def test_a_script_runs_through_node_and_a_native_program_runs_by_itself(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            bundler = Path(scratch) / "esbuild"
+            bundler.write_bytes(b"#!/usr/bin/env node\n")
+            self.assertEqual(package.EsbuildCommand(bundler), ["node", str(bundler)])
+            bundler.write_bytes(b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01")
+            self.assertEqual(package.EsbuildCommand(bundler), [str(bundler)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,11 +31,8 @@ add_library(WebLibraryAbi OBJECT
     Source/UrlAssetLoads.cpp
     Source/UrlAssetLoads.h
     Source/WebLibraryApplication.cpp
-    Source/WebLibraryApplication.h
-    # The .gepak reader the web Player unpacks its dist with; the format is Tools/Web/gepak.py.
-    ${CMAKE_SOURCE_DIR}/Apps/Player/Source/WebPackReader.cpp
-    ${CMAKE_SOURCE_DIR}/Apps/Player/Source/WebPackReader.h)
-target_include_directories(WebLibraryAbi PRIVATE Source ${CMAKE_SOURCE_DIR}/Apps/Player/Source)
+    Source/WebLibraryApplication.h)
+target_include_directories(WebLibraryAbi PRIVATE Source)
 target_compile_features(WebLibraryAbi PRIVATE cxx_std_20)
 target_link_libraries(WebLibraryAbi PUBLIC Engine Types nlohmann_json::nlohmann_json)
 

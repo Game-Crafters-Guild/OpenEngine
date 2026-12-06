@@ -1,11 +1,15 @@
 #include "GltfAllocationBudget.h"
+#include "ModelAssetLoadGltf.h"
 
 #if defined(GE_HAVE_CGLTF)
+
+#include "FileSystem/FileSystem.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <cgltf.h>
 
 #include <algorithm>
-#include <cstring>
 #include <limits>
 #include <system_error>
 #include <utility>
@@ -109,35 +113,15 @@ std::string ReadersSentence(const cgltf_data& document, const cgltf_accessor& ac
         readers.push_back(Counted(morphTargets, "morph target"));
     if (channels > 0)
         readers.push_back(Counted(channels, "animation channel"));
-    std::string sentence;
-    for (size_t i = 0; i < readers.size(); ++i)
-        sentence += (i == 0 ? "" : i + 1 == readers.size() ? " and " : ", ") + readers[i];
-    return sentence + " read this accessor, and each one sizes its own copy of it. ";
+    return Join(readers, ", ", " and ") + " read this accessor, and each one sizes its own copy of it. ";
 }
 
-// True when `uri` is a data URI, whose bytes the document's JSON already holds (base64, 4/3 of the
-// decoded size).
-bool IsDataUri(const char* uri)
+// The file cgltf_load_buffers opens for `buffer` (ExternalGltfBufferPath), in a form two names of one
+// file share: ".", "..", repeated separators and symbolic links are resolved where the file system has
+// them. Two hard links to one file stay two files.
+std::filesystem::path BufferFile(const cgltf_buffer& buffer, const std::filesystem::path& gltfPath)
 {
-    return std::strncmp(uri, "data:", 5) == 0;
-}
-
-// The file a buffer's `uri` names, in a form two names of one file share. The path is built as
-// cgltf_load_buffers builds it: the text of `gltfPath` up to its last '/' or '\', then the
-// percent-decoded URI (the URI alone when `gltfPath` has no separator), so a URI that starts with '/'
-// names a file inside the glTF file's folder. ".", "..", repeated separators and symbolic links are then
-// resolved where the file system has them. Two hard links to one file stay two files.
-std::filesystem::path BufferFile(const char* uri, const std::filesystem::path& gltfPath)
-{
-    std::string decoded(uri);
-    decoded.resize(cgltf_decode_uri(decoded.data()));
-    const std::string gltfFile = gltfPath.string();
-    const size_t lastSeparator = gltfFile.find_last_of("/\\");
-    const std::filesystem::path named(
-        lastSeparator == std::string::npos ? decoded : gltfFile.substr(0, lastSeparator + 1) + decoded);
-    std::error_code error;
-    std::filesystem::path resolved = std::filesystem::weakly_canonical(named, error);
-    return error ? named.lexically_normal() : resolved;
+    return FileSystem::PathAsOnDisk(PathFromUtf8(ExternalGltfBufferPath(buffer, PathToUtf8(gltfPath)))).lexically_normal();
 }
 
 // The bytes of the document's JSON and of the buffers that hold data, each file once:
@@ -157,7 +141,7 @@ size_t FileBytes(const cgltf_data& document, const std::filesystem::path& gltfPa
         if (!buffer.uri)
             bytes = SaturatingAdd(bytes, buffer.size);
         else if (!IsDataUri(buffer.uri))
-            files.emplace_back(BufferFile(buffer.uri, gltfPath), buffer.size);
+            files.emplace_back(BufferFile(buffer, gltfPath), buffer.size);
     }
     std::sort(files.begin(), files.end());
     for (size_t i = 0; i < files.size(); ++i)

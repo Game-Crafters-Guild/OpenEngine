@@ -9,17 +9,6 @@ namespace GameEngine
 namespace
 {
 
-bool IsSpaceChar(char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }
-
-std::string_view TrimView(std::string_view s)
-{
-    while (!s.empty() && IsSpaceChar(s.front()))
-        s.remove_prefix(1);
-    while (!s.empty() && IsSpaceChar(s.back()))
-        s.remove_suffix(1);
-    return s;
-}
-
 // The project-relative rendering of `path`, or an empty string when it does not
 // sit under `projectRoot`. Single source for both the display text and the
 // project/engine classification.
@@ -43,9 +32,9 @@ std::string ProjectRelativeDisplay(const std::filesystem::path& path,
 bool ParseShaderDiagnosticLine(std::string_view line, std::string& outFile, size_t& outLine,
                                std::string& outMessage)
 {
-    line = TrimView(line);
+    line = TrimWhitespaceView(line);
     if (!line.empty() && line.front() == '-')
-        line = TrimView(line.substr(1));
+        line = TrimWhitespaceView(line.substr(1));
     if (line.empty())
         return false;
 
@@ -72,12 +61,12 @@ bool ParseShaderDiagnosticLine(std::string_view line, std::string& outFile, size
         std::string_view rest = line.substr(p);
         if (!rest.empty() && rest.front() == ':')
             rest.remove_prefix(1);
-        rest = TrimView(rest);
+        rest = TrimWhitespaceView(rest);
         for (std::string_view sev : {std::string_view("error:"), std::string_view("warning:")})
         {
             if (StartsWithIgnoreCase(rest, sev))
             {
-                rest = TrimView(rest.substr(sev.size()));
+                rest = TrimWhitespaceView(rest.substr(sev.size()));
                 break;
             }
         }
@@ -153,7 +142,7 @@ std::vector<ShaderErrorRow> BuildShaderErrorRows(
             for (const std::string& raw : entry.Errors)
             {
                 const std::string_view trimmed =
-                    TrimView(std::string_view(raw).substr(0, raw.find('\n')));
+                    TrimWhitespaceView(std::string_view(raw).substr(0, raw.find('\n')));
                 if (trimmed.empty())
                     continue;
                 ShaderErrorRow row;

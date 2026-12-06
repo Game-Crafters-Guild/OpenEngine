@@ -113,7 +113,14 @@ TEST(CompileServerClientFakeTransport, MalformedJsonReturnsFalse) {
     EXPECT_FALSE(ok);
 }
 
+TEST(CompileServerClientFakeTransport, AssemblyBytesThatAreNotBase64FailTheCompile) {
+    std::string response = R"({"Success": true, "AssemblyBytes": "AQ*D"})";
+    auto transport = std::make_unique<FakeTransport>(response, /*connectOk*/true);
+    CompileServerClient client(std::move(transport), "FAKE_PIPE");
 
+    CompileServerResponse resp;
+    EXPECT_FALSE(client.Compile("{}", resp)) << "a payload that does not decode is a failed compile, not an empty assembly";
+}
 
 TEST(CompileServerClientFakeTransport, ConnectFailsReturnsFalse) {
     std::string response = R"({"Success":true})";

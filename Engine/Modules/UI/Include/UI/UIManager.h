@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -30,6 +31,8 @@
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Geometry/ShapeBuilder.h"
 #include "Scheduler/Scheduler.h"
+#include "Types/StringHash.h"
+#include "Types/Types.h"
 #include "UI/ModifierKeyState.h"
 #include "UI/Internal/ElementIdIndex.h"
 #include "UI/ResolvedStyle.h"
@@ -269,12 +272,6 @@ class UIManager
     // Called during Update() and before Render() to ensure style data is fresh.
     void ResolveStyles();
 
-    // Refresh the dynamic pseudo-class analysis (hover/active/focus property
-    // classification) when the stylesheet set or content changes.
-    void RefreshDynamicStyleAnalysis(
-        const std::unordered_set<const Stylesheet*>& sheets,
-        uint64_t sheetHash);
-
     // RenderGraph arm (slice 8b): declares the UI overlay pass into an immediate-mode
     // frame, attaching `target` with ClearOps — the UI pass is the target's
     // clearer (it absorbs the old Editor.ClearPresentationTarget). Declared
@@ -391,6 +388,11 @@ class UIManager
     /// edges. Escape or another button sends kEventMouseCancel to the capture element. Call it only once
     /// the press is a drag, so a click never hides the cursor. Does nothing without a capture.
     void LockCapturedPointer();
+
+    /// Makes Escape cancel the current capture: the capture element receives kEventMouseCancel with
+    /// PointerCancelCause::Escape, and the release that follows reaches no element. The capture element
+    /// calls it while it holds the capture. The request ends with the capture. Does nothing without one.
+    void CancelCaptureOnEscape();
 
     const std::string& GetCaptureId() const { return m_CaptureId; }
 
@@ -693,8 +695,8 @@ public:
     // Test-only peek at a persistent clip slot. Returns nullptr when the slot
     // is out of bounds. Used by text-overflow clip regression tests.
     const UI::UIClipRect* PeekClipRectForTesting(uint16_t slot) const;
-    // Test-only peek at a persistent transform slot (UIElement::
-    // m_TransformSlotIdx). Returns nullptr when the slot is out of bounds.
+    // Test-only peek at a persistent transform slot (RenderCache::TransformSlotIndex).
+    // Returns nullptr when the slot is out of bounds.
     const UI::UITransformSlot* PeekTransformSlotForTesting(uint32_t slot) const;
     // Test-only: position of `el`'s first persistent primitive slot in the
     // frame's draw order, or -1 when the element emitted nothing. Later
@@ -745,11 +747,11 @@ public:
     // Use for static/asset textures (e.g., color picker) or persistent textures
     // that are no longer written by the RG (e.g., ready thumbnails).
     // The format for the cross-check comes from a live device query.
-    void SetExternalTexture(const std::string& name, Rendering::TextureHandle handle,
+    void SetExternalTexture(std::string_view name, Rendering::TextureHandle handle,
                             Rendering::SamplerHandle sampler,
                             uint32_t width, uint32_t height,
                             UI::UITextureSpace space);
-    void SetExternalTexture(const std::string& name, Rendering::TextureHandle handle,
+    void SetExternalTexture(std::string_view name, Rendering::TextureHandle handle,
                             uint32_t width, uint32_t height,
                             UI::UITextureSpace space);
     // RenderGraph arm (slice 8b), two-phase by design. REGISTRATION is persistent —
@@ -763,17 +765,17 @@ public:
     // No device handle exists at registration, so the caller passes the format
     // its import declared (or the RG resource desc's format) — the same value
     // the texture it will publish carries.
-    void SetExternalTextureRG(const std::string& name, uint32_t width, uint32_t height,
+    void SetExternalTextureRG(std::string_view name, uint32_t width, uint32_t height,
                                UI::UITextureSpace space, Rendering::TextureFormat format);
-    void PublishExternalTextureRG(const std::string& name, Rendering::RenderGraph::RGFrame& frame,
+    void PublishExternalTextureRG(std::string_view name, Rendering::RenderGraph::RGFrame& frame,
                                    Rendering::RenderGraph::RGTexture tex);
-    void RemoveExternalTexture(const std::string& name);
+    void RemoveExternalTexture(std::string_view name);
 
     // On-demand external-texture requests. Primitive generation records each
     // engine texture name it cannot resolve this frame; the producer (e.g. the
     // thumbnail service) drains the set to render the missing textures. Consume
     // returns the pending names and clears the set.
-    void NoteUnresolvedExternalTextureRequest(const std::string& name);
+    void NoteUnresolvedExternalTextureRequest(std::string_view name);
     std::vector<std::string> ConsumeUnresolvedExternalTextureRequests();
 
     // A producer that temporarily deferred misses can ask visible primitives
@@ -864,10 +866,9 @@ public:
     // A press belongs to the button that began it: only that button's release
     // ends it, and another button's edges while it is held dispatch nothing.
     bool OnMouseButton(int button, bool down);
-    // Ends an in-flight press with no release: the pointer stream ended (the Game View viewport
-    // was left), or Escape or another button cancelled a locked drag. The armed control disarms
-    // and the capture drops, but nothing activates.
-    void CancelPress();
+    // Ends an in-flight press with no release. The armed control receives kEventMouseCancel with
+    // `cause` and disarms, the capture drops, and nothing activates.
+    void CancelPress(PointerCancelCause cause);
     // Called when the OS reports the cursor entering/leaving this window.
     // This helps keep hover state correct even if the cursor leaves the window
     // without generating further cursor-pos callbacks.
@@ -892,6 +893,10 @@ public:
     std::string GetHoveredElementDebugName() const;
     // Return the currently hovered element (or null). Use for tooling (e.g. CSS inspector overlay).
     UIElement* GetHoveredElement() const;
+    /// The hit test of the hover and clicks: the topmost element at (x, y) whose pointer-events is not
+    /// none, or null (also outside an open popup). (x, y): window-space UI pixels, as GetWindowRect, from
+    /// the last layout. It moves no hover and sends no event. Main thread only.
+    UIElement* FindPointerTargetAt(float x, float y) const;
     // Return selector string for an element (tag#id.class1.class2). Used by tooling (e.g. CSS inspector).
     std::string GetElementSelector(const UIElement* el) const;
     // Clear hover/ capture state. Useful when large portions of the UI tree are rebuilt
@@ -972,7 +977,7 @@ public:
     // UpdateProfileFrame::GenAllPrimitivesRegenCause holds the bits seen in a frame.
     enum class PrimitiveRegenCause : uint32_t
     {
-        MarkDirty         = 0x1u,    // style, layout or children dirty mark
+        MarkDirty         = 0x1u,    // layout or children dirty mark
         TreeRebuilt       = 0x2u,    // element added or removed
         ForceGlobalStyle  = 0x4u,
         ViewportChanged   = 0x8u,
@@ -984,6 +989,8 @@ public:
         RangelessContent  = 0x800u,  // content mark on an element that owns no primitive range
         FontResolved      = 0x1000u, // a font install changed text measurement or glyphs
         TooltipArrow      = 0x2000u, // the tooltip arrow moved, turned or appeared
+        OverrideResize    = 0x4000u, // a layout-override element changed size after the solve
+        Restyled          = 0x8000u, // a pending style was applied to an element that paints
     };
 
     // Update profiling (CPU-side). Populated when update profiling is enabled.
@@ -1049,11 +1056,27 @@ public:
         // OR-folded across all late passes in the frame so diagnosing a
         // spike frame tells you every trigger that contributed.
         uint32_t LateRelayoutReasons = 0;
+
+        /// One bit per term that asks for the frame's first layout solve. SolveReasons holds the bits.
+        enum class SolveReason : uint32_t
+        {
+            ViewportChanged           = 0x1u,  ///< The layout viewport size differs from the last frame.
+            ContentScaleChanged       = 0x2u,  ///< The content scale differs from the last frame.
+            RelayoutRequested         = 0x4u,  ///< RequestRelayout() was called before this frame's build.
+            ChildrenChanged           = 0x8u,  ///< An element added, removed or reordered a child.
+            LayoutInputsChanged       = 0x10u, ///< An element's layout style or measured content changed.
+            PreSolveChildrenChanged   = 0x20u, ///< The pre-solve scroll or virtualization pass changed children.
+            PreSolveLayoutChanged     = 0x40u, ///< The pre-solve scroll or virtualization pass marked layout dirty.
+            PreSolveRelayoutRequested = 0x80u, ///< The pre-solve scroll or virtualization pass asked for a relayout.
+        };
+        /// OR of the SolveReason bits that made this frame's first layout solve run; 0 when it did not solve.
+        uint32_t SolveReasons = 0;
         uint32_t LayoutOverridePatchCount = 0;
-        // Slice 2 subtree-skip fast path instrumentation. Useful for verifying
+        // Subtree-skip fast path counters. Useful for verifying
         // the fast path actually fires and diagnosing why it doesn't.
         uint32_t SubtreeFastPathHits          = 0;  // subtrees served from cache
         uint32_t SubtreeSlowPathWalks         = 0;  // subtrees taking the full slow path
+        uint32_t StyleResolveVisits           = 0;  // elements the frame's style resolve walk visited
         // Why each slow-path walk happened. The fast-path gate is a long AND
         // chain — when an element falls to slow path, multiple conditions may
         // be true simultaneously, so each bit is OR'd in separately.
@@ -1173,27 +1196,20 @@ public:
     }
 
 private:
-    // Block E1 helper. Adjust m_DrawOrderIdx on every element whose
-    // draw-order slice starts at-or-after `threshold` by `delta`.
-    // Walks the tree (children + Mount targets). Used by drain when a
-    // count change shifts m_DrawOrder entries downstream of an element.
+    // Adds `delta` to RenderCache::DrawOrderIndex on every element (children and Mount targets)
+    // whose draw-order slice starts at or after `threshold`; the drain calls it when a count
+    // change shifts later m_DrawOrder entries.
     void ShiftDrawOrderIndicesAfter(uint32_t threshold, int32_t delta);
 
-    // Block E (E0/E1) helper. Out-of-line so it can call UIElement methods
-    // (UIElement is forward-declared in this header).
-    //
-    // Routes the mutation by flag scope:
-    //   * Layout-affecting flags (StyleDirty / LayoutDirty / ChildrenDirty)
-    //     → set m_PrimitivesNeedRegen = full DFS regen needed next frame.
-    //   * Visual-only (VisualDirty alone) → DON'T set regen; element is
-    //     already in m_PrimitiveDataDirty (pushed by NotifyElementDirty
-    //     above). DrainPrimitiveDataDirty will refresh just that element's
-    //     primitive bytes — no full DFS, no Yoga, no DrawOrder shift.
-    //
-    // In all cases, elements the emit walk does not enter (EmitWalkEntersSubtree)
-    // skip the flag set. A zero layout rect is not that test on its own: an
-    // unclipped empty box still descends into children that paint.
+    // A LayoutDirty or ChildrenDirty mark on an element the emit walk enters asks
+    // for a full regen. A VisualDirty mark rides the drain; a StyleDirty mark asks
+    // when a cascade consumes it (RequestRegenForRestyle).
     void NotifyDirty_UpdateRegenFlag(UIElement* el, unsigned flags);
+
+    // Called after a cascade consumes a StyleDirty mark on `el`, or a late override
+    // applies to an element that waits for its cascade. Asks for a full regen when
+    // the last full DFS entered `el` or the emit walk enters it now.
+    void RequestRegenForRestyle(const UIElement& el);
 
     // Sets m_PrimitivesNeedRegen and adds `cause` to the last pushed profile
     // frame. A cause raised inside Update lands on the previous frame's record.
@@ -1217,11 +1233,8 @@ public:
         // thread's style-field writes are visible to the resolve walk that
         // consumes the flag (matters on weakly-ordered targets).
         m_ResolvedStylesDirty.store(true, std::memory_order_release);
-        // Block E (E0/E1): route the mutation by flag scope. Layout-affecting
-        // flags trigger a full regen on next render; visual-only mutations
-        // (already pushed onto m_PrimitiveDataDirty below) are handled
-        // surgically by DrainPrimitiveDataDirty without touching unrelated
-        // elements.
+        // Layout and children marks ask for a full regen here; a visual mark is
+        // queued for the drain below; a style mark asks when its cascade runs.
         NotifyDirty_UpdateRegenFlag(el, flags);
         if (m_DirtyTraceEnabled && el)
         {
@@ -1457,7 +1470,7 @@ public:
     // after warm-up the settle allocates nothing.
     std::vector<UIElement*> m_AttachSettleWalk;
 
-#ifdef _DEBUG
+#if GE_DEBUG_INSTRUMENTATION
     // C-6: MarkDirty and the primitive-data queue are UI-thread-only — the
     // hint flags are atomic, but the queue push and regen-cause bookkeeping
     // are not. Captured at the first Update (construction may run on a
@@ -1468,7 +1481,7 @@ public:
 #endif
 
   public:
-#ifdef _DEBUG
+#if GE_DEBUG_INSTRUMENTATION
     void AssertUiThread() const
     {
         assert((!m_UiThreadCaptured || std::this_thread::get_id() == m_UiThreadId) &&
@@ -1497,6 +1510,8 @@ public:
     // Called by the controls' OnOwnerManagerChanged overrides / dtors.
     void RegisterScrollView(ScrollView* sv);
     void UnregisterScrollView(ScrollView* sv);
+    // Scroll translation (layout pixels) that ApplyScrollTransforms still owes to `scroll`'s content.
+    Mathematics::Vector2 GetPendingScrollTranslation(const ScrollView& scroll) const;
     void RegisterDismissablePopup(DismissablePopup* popup);
     void UnregisterDismissablePopup(DismissablePopup* popup);
 
@@ -1520,6 +1535,7 @@ public:
     // Deferred dockspace rebuilds, queued by DockspaceElement::RequestRebuildFromModel
     // and run by Update after event dispatch.
     friend class DockspaceElement;
+    friend struct UIHotReloadTestAccess;
     void RequestDockspaceRebuild(DockspaceElement* dockspace);
     void CancelDockspaceRebuild(DockspaceElement* dockspace);
 
@@ -1588,13 +1604,11 @@ public:
     uint32_t m_RelayoutRequestsSinceLastUpdate = 0;
     uint64_t m_RelayoutLastSourceInstanceId = 0;
     std::atomic<unsigned> m_DirtyHintFlags{0u};
-    // ResolveStyles (inheritance + override safety net) is a full-tree walk;
-    // this flag lets it run only when something could have changed a resolved
-    // style since the last walk: any dirty mark, any structural change, or a
-    // heavy Update pass (whose cascade rebuilds styles from scratch).
-    // Consumed by ResolveStyles() via exchange(false) — marks raised during
-    // the walk re-arm it for the next frame.
+    // Set when a resolved style can have changed since the last ResolveStyles walk.
+    // ResolveStyles takes it with exchange(false), so a mark raised during the walk re-arms it.
     std::atomic<bool> m_ResolvedStylesDirty{true};
+    // Elements the last ResolveStyles walk visited (UpdateProfileFrame::StyleResolveVisits).
+    uint32_t m_LastStyleResolveVisits = 0;
     std::atomic<uint64_t> m_TreeStructureGeneration{1u};
     // Snapshot of m_TreeStructureGeneration at the end of the last
     // BuildYogaRecursive pass. Update() compares against
@@ -1664,6 +1678,8 @@ public:
     PointerLockCallback m_PointerLockCallback;
     uint64_t m_PointerLockCaptureInstanceId = 0;
     bool m_PointerLocked = false;
+    // The capture instance that asked Escape to cancel it (0 = none).
+    uint64_t m_EscapeCancelCaptureInstanceId = 0;
     std::string m_FocusId;                            // persistent focus by element id
     // The element under the root that m_FocusId names. Keeps the last hit and looks up
     // again only when the focus id or a tree generation changed, or the held element
@@ -2029,15 +2045,21 @@ public:
         const UIParsing::ElementState& st,
         const std::unordered_set<const UIElement*>* hover,
         uint64_t& outKey, uint16_t& outStateBits, uint32_t& outSheetSetId) const;
+    // Refresh the dynamic pseudo-class analysis (hover/active/focus property
+    // classification) when the stylesheet set or content changes.
+    void RefreshDynamicStyleAnalysis(
+        const std::pmr::unordered_set<const Stylesheet*>& sheets,
+        uint64_t sheetHash);
     const StylesheetRuleIndex* GetOrBuildRuleIndex(const Stylesheet* s);
     static void ResetFlatSheetTable(::UpdateContext& ctx, UIManager& mgr);
     static void AddSheetForAnalysis(const Stylesheet* s, ::UpdateContext& ctx);
 
-    // Event dispatch (extracted from Update). Returns whether a handler marked
-    // the event handled — the consumption answer callers route on. Also accepts
-    // any capture a handler requested, which is what arms drag gestures.
+    // Dispatches `id` from `target` and returns whether a handler marked it handled. It also
+    // accepts a capture that a handler requested. `cancelCause` is the event's CancelCause;
+    // only kEventMouseCancel carries one.
     bool DispatchBubbleEvent(UIElement* target, EventId id, int button,
-                             bool bubble, bool& treeMutated, uint64_t treeGenBefore);
+                             bool bubble, bool& treeMutated, uint64_t treeGenBefore,
+                             PointerCancelCause cancelCause = PointerCancelCause::None);
 
     // Walk `target` and its ancestors with `ev`, stopping at the first handler
     // that marks it Handled. The chain is snapshotted by instanceId because a
@@ -2110,30 +2132,20 @@ public:
     // for in release frames.
     void RebuildClipCaches();
 
-    // Returns the topmost UIElement under (mx, my): pre-order DFS from
-    // m_Root with on-the-fly clip + z-index. Mount targets are walked
-    // alongside the host's children so portal subtrees stay hittable.
-    // Tiebreak on equal z favors the later DFS visit (later-painted wins).
-    //
-    // requirePointerEvents=false relaxes the gate so the post-relayout
-    // rehover path can reattach to elements that have pointer-events
-    // disabled (a known quirk callers depend on); leave it true for
-    // every interactive query.
-    UIElement* HitTestTree(float mx, float my, bool requirePointerEvents = true) const;
+    // Commits the drag session that DragDropManager::RequestCommit marked, then fires its OnDragEnded: the
+    // release came from outside the frame, so this manager ends the session.
+    void CommitRequestedDrop();
     // Translates committed layout rects for a subtree (following Mount
     // targets). markForDrain additionally queues every node the full
     // primitive DFS would visit for E1 drain re-emission at the new rects
     // (EmitWalkEntersSubtree).
     void TranslateLayoutSubtree(UIElement* root, float dx, float dy, bool markForDrain = false);
-    // Mark-only variant of the walk above (Mount-aware, same gates) for
-    // patches that resize without translating.
-    void MarkSubtreeForDrainReEmit(UIElement* root);
 
     // --- Emit-path gates, single-sourced -----------------------------------
     // GeneratePrimitivesForElement gates SELF-EMISSION and SUBTREE DESCENT on
     // different predicates, and several other walks have to agree with it:
     // the drain's collect phase pre-warms only what will self-emit, and the
-    // mark walks above queue only what the DFS visits. Restating either gate
+    // mark walk above queues only what the DFS visits. Restating either gate
     // is how they drift apart, so they live here and everyone asks.
     // Defined in UIManager_PrimitiveGen.cpp next to the DFS itself.
 
@@ -2246,6 +2258,8 @@ public:
     void SyncPointerLock();
     // True while the current capture holds the pointer lock it asked for.
     bool IsCapturedPointerLocked() const;
+    // True while the current capture holds the Escape cancel it asked for.
+    bool IsCaptureCancelledByEscape() const;
     // Finalize + push the per-frame update profile (TotalMs, dirty-source
     // top-N, history cap). Shared by the heavy tail and the gate's early
     // return so pointer-only frames still appear in profiling history.
@@ -2332,7 +2346,8 @@ public:
     // warmOnly: fill the per-element shape cache + register the font's Slug
     // pages, then return without emitting. Used by the drain's collect phase
     // so worker-side emission runs entirely from warm caches.
-    void EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx, const ResolvedStyle& style, float x, float y, float w, float h, std::string_view text, bool warmOnly = false);
+    // isFocused: the element has the focus; a text input at rest can start its text left of its content box.
+    void EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx, const ResolvedStyle& style, float x, float y, float w, float h, std::string_view text, bool isFocused, bool warmOnly = false);
     // Settles the input's internal horizontal scroll for the frame. The glyph
     // run, the selection highlight and the caret all read m_TextScrollX and
     // must read the same value, so this is the only place on the emit path
@@ -2380,6 +2395,16 @@ public:
         std::string ExternalName;
     };
     std::vector<DeferredRGBinding> m_SdfDeferredRGBindings;
+    // Resolved deferred bindings reused across RenderRG calls for one RGFrame.
+    // One UIManager declares into one RGFrame at a time; Execute must finish
+    // before the next frame's RenderRG clears this buffer.
+    struct ResolvedRGTextureBinding
+    {
+        GenerationalVector::Handle Reservation;
+        Rendering::RenderGraph::RGResourceId TexId = Rendering::RenderGraph::kInvalidId;
+    };
+    std::vector<ResolvedRGTextureBinding> m_SdfResolvedRGBindings;
+    Rendering::RenderGraph::RGFrameStamp m_SdfResolvedRGBindingsFrame;
 
 
 
@@ -2453,7 +2478,7 @@ public:
         uint32_t Height = 0;
         UI::UITextureSpace Space; // no default: the registration states it
     };
-    std::unordered_map<std::string, ExternalDeviceTexture> m_ExternalDeviceTextures;
+    FastHashMap<std::string, ExternalDeviceTexture, StringHash, std::equal_to<>> m_ExternalDeviceTextures;
     // RenderGraph registrations (PERSISTENT: name resolvable for primitive gen) and
     // publications (PER-FRAME: the current frame's id, validity-stamped).
     // Stored as raw RGResourceId + stamps — never a typed RenderGraph handle, so a
@@ -2465,21 +2490,21 @@ public:
         uint32_t Height = 0;
         UI::UITextureSpace Space; // no default: the registration states it
     };
-    std::unordered_map<std::string, ExternalRGRegistration> m_ExternalRGRegistrations;
+    FastHashMap<std::string, ExternalRGRegistration, StringHash, std::equal_to<>> m_ExternalRGRegistrations;
     struct PublishedRGTexture
     {
         Rendering::RenderGraph::RGResourceId TexId = Rendering::RenderGraph::kInvalidId;
         Rendering::RenderGraph::RGFrameStamp For;
     };
-    std::unordered_map<std::string, PublishedRGTexture> m_ExternalRGPublished;
+    FastHashMap<std::string, PublishedRGTexture, StringHash, std::equal_to<>> m_ExternalRGPublished;
 
     // Engine texture names requested by primitive generation that did not
     // resolve this frame (drained by the producer via Consume...).
-    std::unordered_set<std::string> m_UnresolvedExternalTextureRequests;
+    FastHashSet<std::string, StringHash, std::equal_to<>> m_UnresolvedExternalTextureRequests;
 
     // Registration names already reported by the format cross-check, so a
     // per-frame re-registration logs its diagnostic once rather than every frame.
-    std::unordered_set<std::string> m_TextureSpaceMismatchReported;
+    FastHashSet<std::string, StringHash, std::equal_to<>> m_TextureSpaceMismatchReported;
 
     // Result of resolving an external texture name against the registries. A
     // resolved binding always carries a space; an unresolved name is nullopt,
@@ -2495,12 +2520,12 @@ public:
         // per-frame publish map (externalName), no device handle here.
         bool Rg2Registered = false;
     };
-    std::optional<ResolvedExternalTexture> ResolveExternalTexture(const std::string& name) const;
+    std::optional<ResolvedExternalTexture> ResolveExternalTexture(std::string_view name) const;
 
     // Cross-checks a stamp against the texture's real format and returns whether
     // the registration may proceed. Diagnoses (once per name) on any pair the
     // check does not accept.
-    bool AcceptTextureSpaceForFormat(const std::string& name, Rendering::TextureFormat format,
+    bool AcceptTextureSpaceForFormat(std::string_view name, Rendering::TextureFormat format,
                                      UI::UITextureSpace space);
 
     // Keyboard and text events dispatch synchronously from OnKey/OnChar, so
@@ -2537,9 +2562,9 @@ public:
 
     // Simple mouse capture (logical capture within UI, not OS-level)
     bool m_MouseCaptured = false;
-    UIElement* m_CaptureElement = nullptr; // preferred pointer for capture routing (works across Mount portals)
+    UIElement* m_CaptureElement = nullptr; // the element that holds the capture; never null while m_MouseCaptured
     uint64_t m_CaptureInstanceId = 0;
-    std::string m_CaptureId;               // element id holding the capture
+    std::string m_CaptureId;               // id text of the holder, for GetCaptureId only
 
     // ScrollView post-layout scroll application:
     // We apply scroll as a translation of the scroll-content subtree instead of
@@ -2877,18 +2902,15 @@ public:
     // mirrors clips; Stage 4 introduces m_DrawOrder + its allocator
     // and switches the render pipeline to read through these fields.
     //
-    // Today these stay default-constructed and are not referenced by
-    // any code path. Their presence is purely so UIElement's render
-    // handle fields (m_PrimitiveRangeStart / m_ClipSlotIdx / etc.) have
-    // an addressable destination, and so ~UIElement can route through
-    // UIManagerFreeRenderSlots when those handles do start getting set.
+    // An element's RenderCache slot fields index these buffers; ~UIElement returns its slots
+    // through UIManagerFreeRenderSlots.
     std::vector<UI::UIPrimitive> m_PersistentPrimitives;
     UI::SlotAllocator            m_PrimitiveAllocator;
     std::vector<UI::UIClipRect>  m_PersistentClipRects;
     UI::SimpleSlotAllocator      m_ClipAllocator;
-    // CSS transforms: one slot per transformed element (UIElement::
-    // m_TransformSlotIdx). Slot 0 is the identity every untransformed
-    // primitive points at; AllocateTransformSlot never hands it out.
+    // CSS transforms: one slot per transformed element (RenderCache::TransformSlotIndex). Slot 0
+    // is the identity every untransformed primitive points at; AllocateTransformSlot never hands
+    // it out.
     std::vector<UI::UITransformSlot> m_PersistentTransforms;
     UI::SimpleSlotAllocator          m_TransformAllocator;
     // Set once a transform past UI::kMaxTransformChainDepth has been
@@ -2897,29 +2919,18 @@ public:
     std::vector<uint32_t>        m_DrawOrder;
     UI::SlotAllocator            m_DrawOrderAllocator;
 
-    // Stage 2: PrimitiveGen frame counter, paired with UIElement::
-    // m_LastPrimitiveGenFrame for re-entrancy detection. Bumped at the
-    // top of every GenerateAllPrimitives. Skips 0 on wrap so default-
-    // initialized element counters cannot collide with the current value.
+    // PrimitiveGen frame counter, paired with RenderCache::LastPrimitiveGenFrame for re-entrancy
+    // detection. Bumped at the top of every GenerateAllPrimitives; skips 0 on wrap, so a new
+    // element's counter never matches.
     uint32_t m_PrimitiveGenFrame = 0;
 
-    // Counter value of the last FULL primitive DFS (drains bump
-    // m_PrimitiveGenFrame too, so this is recorded separately). Elements
-    // stamped with this value (UIElement::m_LastFullDfsFrame) were processed
-    // by that walk; the drain rejects surgery on any element that wasn't.
+    // Counter value of the last full primitive walk (drains bump m_PrimitiveGenFrame too). The
+    // drain edits slots in place only on elements stamped with it (RenderCache::LastFullDfsFrame).
     uint32_t m_LastFullDfsGenFrame = 0;
 
-    // Block E (E0) — idle-frame skip for GenerateAllPrimitives.
-    // Set true by NotifyElementDirty (via MarkDirty on any element of this
-    // manager) and by Update for the few mutation paths that don't route
-    // through MarkDirty (Yoga solve, dock rebuild, viewport / scroll,
-    // sheet hot-reload, transitions). Cleared at the end of a successful
-    // GenerateAllPrimitives. When false (and m_DrawOrder non-empty),
-    // the render path skips PrimitiveGen and re-uploads the existing snapshot.
-    //
-    // Default true so the first frame always generates. Atomic because
-    // MarkDirty can fire from worker threads (e.g. async font / asset
-    // callbacks) before being marshalled onto the UI thread.
+    // True when the next GenerateAllPrimitives runs the full DFS: set by
+    // MarkPrimitivesNeedRegen, cleared by the DFS, true at start. Read and written
+    // on the UI thread only; the atomic type orders nothing.
     std::atomic<bool> m_PrimitivesNeedRegen{true};
 
     // Dedicated slot range for the tooltip overlay arrow primitives.
@@ -2932,11 +2943,9 @@ public:
     // The arrow primitives in this frame's draw order; 0 while it is hidden.
     uint16_t m_TooltipArrowCount = 0;
 
-    // Stage 3: dedicated clip slot for the anonymous viewport clip used by
-    // deferred-overlay rendering (tooltips, dropdowns, modals). Lifecycle
-    // mirrors m_TooltipArrowSlot — allocated lazily, retained for the
-    // lifetime of this UIManager. Per-element clips are owned by the
-    // element via UIElement::m_ClipSlotIdx.
+    // Clip slot of the anonymous viewport clip that deferred overlays (tooltips, dropdowns,
+    // modals) render under: allocated lazily, kept for the manager's lifetime. Per-element clips
+    // are owned by the element via RenderCache::ClipSlotIndex.
     uint32_t m_ViewportClipSlot = 0xFFFFFFFFu;
 
     // Stage 5 Block D: :focus-within chain. Set of (focused element +
@@ -2953,11 +2962,9 @@ public:
     std::unordered_set<UIElement*> m_FocusWithinChain;
 
   public:
-    // Enqueue an element for the render-side primitive-data drain
-    // (DrainPrimitiveDataDirty, called from GenerateAllPrimitives): its
-    // primitive bytes are re-emitted in place into its persistent slot
-    // range, no tree walk. No-op if already enqueued (dedup'd via
-    // UIElement::m_InQueueFlags). Cheap to call from any mutation site.
+    // Enqueue an element for the render-side drain (DrainPrimitiveDataDirty), which re-emits its
+    // primitives in place into its persistent slot range. No-op when already enqueued
+    // (RenderCache::InQueueFlags). Cheap to call from any mutation site.
     void PushPrimitiveDataDirty(UIElement* el);
 
     // Called by ~UIElement to remove the element from the primitive-data

@@ -1,5 +1,5 @@
 #include "UI/Registration/ElementRegistration.h"
-#include "../UIAttributeAccess.h"
+#include "UI/Internal/AttributeAccess.h"
 #include "Logger/Logger.h"
 #include "Types/FlatSet.h"
 #include "Types/StringUtils.h"
@@ -382,11 +382,9 @@ void ElementFactoryRegistry::RegisterAttrHandler(const std::shared_ptr<AttrHandl
     m_AllHandlers.push_back(handler);
 }
 
-static inline std::string Trim(const std::string& s) {
-    size_t a = 0; while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) ++a;
-    size_t b = s.size(); while (b > a && (s[b-1] == ' ' || s[b-1] == '\t' || s[b-1] == '\n' || s[b-1] == '\r')) --b;
-    return s.substr(a, b - a);
-}
+// The XML blanks cut from each end of an element's inner text: space, tab, line feed and carriage return. A vertical
+// tab or a form feed is not an XML blank, so it stays in the text.
+constexpr std::string_view kXmlBlanks = " \t\n\r";
 
 // The element builders take these names themselves (the id, the classes, the inline style).
 constexpr std::string_view kBuilderAttributes[] = {"id", "name", "class", "style"};
@@ -424,6 +422,17 @@ static void ReportUnknownAttributes(std::string_view tag, const std::vector<std:
     }
 }
 
+// Logs once for each call that applies a layout element's attributes without a required attribute:
+// at a parse and again at each reconcile that keeps the element.
+static void ReportMissingAttribute(const UIElement& el, const AttrHandler& handler, std::string_view sourceFile,
+                                   int sourceLine)
+{
+    const std::string tag = UIAttributeAccess::GetDebugTypeName(el);
+    Logger::Log::Warning("UI XML: <{} id='{}'> in '{}' at line {} has no '{}' attribute: {}. Add {}=\"...\" to the tag.",
+                         tag, el.GetId(), sourceFile, sourceLine, handler.NamesLower.front(), handler.RequiredReason,
+                         handler.NamesLower.front());
+}
+
 void ElementFactoryRegistry::ApplyAttributes(UIElement& el,
                          const std::unordered_map<std::string, std::string>& attrsLower,
                          const std::string& innerText,
@@ -448,7 +457,7 @@ void ElementFactoryRegistry::ApplyAttributes(UIElement& el,
     // 2) Apply inner text if bound
     bool textApplied = false;
     if (!innerText.empty()) {
-        const std::string trimmed = Trim(innerText);
+        const std::string_view trimmed = TrimAnyOfView(innerText, kXmlBlanks);
         if (!trimmed.empty()) {
             for (const auto& h : m_AllHandlers) {
                 if (h->IsText && h->Apply && h->Apply(el, trimmed))
@@ -467,16 +476,19 @@ void ElementFactoryRegistry::ApplyAttributes(UIElement& el,
             ReportUnknownAttributes(tag, unknownNames, sourceFile, sourceLine);
     }
 
-    // 3) Apply defaults for handlers whose names/aliases are absent
+    // 3) Apply defaults and report required attributes for handlers whose names/aliases are absent
     for (const auto& h : m_AllHandlers) {
-        if (h->IsText || !h->ApplyDefault) continue;
+        if (h->IsText || (!h->ApplyDefault && !h->IsRequiredOn)) continue;
         bool present = false;
         for (const auto& n : h->NamesLower) {
             if (attrsLower.find(n) != attrsLower.end()) { present = true; break; }
         }
-        if (!present) {
+        if (present)
+            continue;
+        if (h->ApplyDefault)
             h->ApplyDefault(el);
-        }
+        if (h->IsRequiredOn && h->IsRequiredOn(el))
+            ReportMissingAttribute(el, *h, sourceFile, sourceLine);
     }
 
     // Last, so an element that binds attributes itself sees the same state a handler-bound

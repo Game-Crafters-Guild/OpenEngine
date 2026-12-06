@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 using GameEngine.ECS;
+using GameEngine.ECS.Internal;
 
 namespace GameEngine.Scripting
 {
@@ -128,39 +129,39 @@ namespace GameEngine.Scripting
             throw new InvalidOperationException("Timeline evaluation result buffer overflow");
         }
 
-        public static void Play(WorldHandle world, uint entityId, Guid timelineAssetGuid, bool loop = true, bool autoPlay = true)
+        public static void Play(WorldHandle world, Entity entity, Guid timelineAssetGuid, bool loop = true, bool autoPlay = true)
         {
             byte[] guidBytes = timelineAssetGuid.ToByteArray();
-            int rc = Native.PlayOnEntity(world.Handle, entityId, guidBytes, loop ? 1 : 0, autoPlay ? 1 : 0);
+            int rc = Native.PlayOnEntity(world.Handle, entity.Bits, guidBytes, loop ? 1 : 0, autoPlay ? 1 : 0);
             if (rc != 0)
                 throw new InvalidOperationException($"Timeline Play failed: {(NativeResult)rc}");
         }
 
-        public static void Pause(WorldHandle world, uint entityId)
+        public static void Pause(WorldHandle world, Entity entity)
         {
-            int rc = Native.PauseOnEntity(world.Handle, entityId);
+            int rc = Native.PauseOnEntity(world.Handle, entity.Bits);
             if (rc != 0)
                 throw new InvalidOperationException($"Timeline Pause failed: {(NativeResult)rc}");
         }
 
-        public static void Stop(WorldHandle world, uint entityId)
+        public static void Stop(WorldHandle world, Entity entity)
         {
-            int rc = Native.StopOnEntity(world.Handle, entityId);
+            int rc = Native.StopOnEntity(world.Handle, entity.Bits);
             if (rc != 0)
                 throw new InvalidOperationException($"Timeline Stop failed: {(NativeResult)rc}");
         }
 
-        public static void Seek(WorldHandle world, uint entityId, float timeSeconds)
+        public static void Seek(WorldHandle world, Entity entity, float timeSeconds)
         {
-            int rc = Native.SeekOnEntity(world.Handle, entityId, timeSeconds);
+            int rc = Native.SeekOnEntity(world.Handle, entity.Bits, timeSeconds);
             if (rc != 0)
                 throw new InvalidOperationException($"Timeline Seek failed: {(NativeResult)rc}");
         }
 
-        private static Action<ulong, string, string>? s_MethodListener;
+        private static Action<Entity, string, string>? s_MethodListener;
         private static Native.ManagedMethodListenerDelegate? s_MethodListenerThunk;
 
-        public static void SetMethodListener(Action<ulong, string, string>? listener)
+        public static void SetMethodListener(Action<Entity, string, string>? listener)
         {
             s_MethodListener = listener;
             if (listener == null)
@@ -185,7 +186,7 @@ namespace GameEngine.Scripting
 
             string method = ReadUtf8(methodNameUtf8, methodNameLength);
             string args = ReadUtf8(argumentsUtf8, argumentsLength);
-            s_MethodListener(entityId, method, args);
+            s_MethodListener(Entity.FromBits(entityId), method, args);
         }
 
         private static string ReadUtf8(IntPtr ptr, uint length)
@@ -195,16 +196,6 @@ namespace GameEngine.Scripting
             byte[] bytes = new byte[length];
             Marshal.Copy(ptr, bytes, 0, (int)length);
             return Encoding.UTF8.GetString(bytes);
-        }
-
-        private enum NativeResult
-        {
-            Ok = 0,
-            Fail = -1,
-            InvalidArg = -2,
-            NotFound = -3,
-            NotInitialized = -4,
-            BufferFull = -6
         }
 
         private static unsafe class Native

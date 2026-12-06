@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ECS/ECS.h"
 #include "Types/Types.h"
 
 #include <string>
@@ -17,7 +18,7 @@ namespace GameEngine::SplineRecipes
 // what is wrong and where, not measurements that move while the author drags.
 // Returns whether it logged.
 bool ReportRecipeValidation(const std::vector<std::string>& validation,
-                            std::string_view entityName, uint32 entityId,
+                            std::string_view entityName, ECS::EntityHandle entity,
                             std::vector<std::string>& loggedValidation);
 
 } // namespace GameEngine::SplineRecipes

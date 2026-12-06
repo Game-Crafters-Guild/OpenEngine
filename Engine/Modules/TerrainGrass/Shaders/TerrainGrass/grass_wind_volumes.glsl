@@ -1,4 +1,5 @@
-// CPU snapshot: WindVolumeResolver::ExtractGPU. Positions share WorldTransform's render space.
+// CPU snapshot: WindVolumeResolver::ExtractGPU. A center is its offset from the origin of the blade
+// frame that the terrain extraction passes, so a center and a blade position share one frame.
 // GE_SHARED_GRASS_WIND_VOLUMES_BEGIN
 struct GrassWindVolume
 {
@@ -91,7 +92,8 @@ GrassResolvedWind grassBlendVolume(GrassResolvedWind wind, GrassWindVolume v, ve
 }
 // GE_SHARED_GRASS_WIND_VOLUMES_END
 
-layout(std430, set = 2, binding = 8) readonly buffer GrassWindVolumes
+// The includer defines the set and the binding (terrain_grass_wind.comp).
+layout(std430, set = GRASS_WIND_VOLUMES_SET, binding = GRASS_WIND_VOLUMES_BINDING) readonly buffer GrassWindVolumes
 {
     GrassWindVolume grassWindVolumes[];
 };

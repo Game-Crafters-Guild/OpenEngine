@@ -42,11 +42,16 @@ class Log
     };
 
     static void Initialize(const Config& config);
+    /// Delivers the queued records, then removes and destroys every sink. It waits for a write in progress, so
+    /// no sink is written after it returns.
     static void Shutdown();
+    /// Does not wait for a sink's write in progress. A batch of records that the logger writes after the call
+    /// returns reaches the sink; a batch already in progress does not.
     static void AddSink(std::unique_ptr<LogSink> sink);
-    /// Flushes, then removes every sink. Every record logged before the call reaches the sinks it removes;
-    /// a record logged at the same time reaches the sinks installed when it is dispatched.
-    /// Do not call it from a sink: the sinks' mutex is held there, so the call deadlocks.
+    /// Flushes, then removes and destroys every sink. Every record logged before the call reaches the sinks it
+    /// removes; a record logged at the same time reaches the sinks installed when it is dispatched. It waits for
+    /// a write in progress, so no removed sink is written after it returns.
+    /// Do not call it from a sink: the sink write lock is held there, so the call deadlocks.
     static void ClearSinks();
     static void SetLogLevel(LogLevel level);
     static LogLevel GetLogLevel();
@@ -72,8 +77,9 @@ class Log
      *
      * Unbounded by design: the wait ends only when the drain thread acknowledges,
      * and the drain thread cannot acknowledge while another thread holds the sink
-     * lock. A caller that must make progress even then — anything on a path that
+     * write lock. A caller that must make progress even then — anything on a path that
      * ends in abort(), raise() or a debug break — wants FlushForCrash instead.
+     * Called from a sink's own Write or Flush, it returns at once.
      */
     static void Flush();
 
@@ -82,7 +88,7 @@ class Log
      *        either way.
      *
      * For death paths — anything that ends in abort(), raise() or a debug break.
-     * It never takes the sink mutex and never waits on one without a deadline,
+     * It never takes the sink write lock and never waits on one without a deadline,
      * so a thread stuck or dead inside a sink cannot turn a crash into a hang.
      *
      * @return true if the logger acknowledged the flush (or had nothing to
@@ -159,7 +165,9 @@ class Log
         EnqueueFormatted(LogLevel::Error, fmt.get(), std::make_format_args(args...));
     }
 
-    // Critical formats eagerly and dispatches synchronously for crash safety.
+    // Critical formats eagerly and writes to the sinks before it returns, for crash safety. The records queued
+    // before it are written first, so the records of one thread keep their order. A sink that logs from its own
+    // Write or Flush is the exception: its Critical record is written at once, before the records it queued.
     static void Critical(std::string_view message) { if (ShouldLog(LogLevel::Critical)) CriticalImpl(message); }
 
     template <typename... Args>
@@ -206,7 +214,6 @@ class Log
 
     // Async drain thread
     static void DrainThreadFunc();
-    static void DispatchToSinks(const LogMessage& message);
 
   private:
     static LoggerState& GetState();

@@ -597,7 +597,7 @@ TEST(AssetDbCaseIdentity, FrozenBigglesJournalMigratesWithLanscapeBindingsIntact
 
     // The survivor is not a magic constant: it is what the derived-identity
     // project source computes for that path. Nothing about which row wins can
-    // move it, which is why the scene's material bindings are safe.
+    // move it, which is why the slot materials that the scene's parts draw are safe.
     EXPECT_EQ(AssetRegistry::DeriveGuidForSourcePath("project", kBigglesModelRel), survivor)
         << "the model's derived identity is no longer the GUID this suite pins";
     EXPECT_EQ(AssetRegistry::DeriveGuidForSourcePath("project",
@@ -656,14 +656,22 @@ TEST(AssetDbCaseIdentity, FrozenBigglesJournalMigratesWithLanscapeBindingsIntact
                 << "scene binding " << guidText << " was moved by the migration";
         }
 
-        // Pinned by value: the scene's four materials are
-        // Derive(<survivor>, "material/0..3").
-        for (uint32 i = 0; i < 4; ++i)
+        // A part with no material line draws its model's slot material, which is
+        // Derive(<survivor>, key) for each key in the journal's derive-key row.
+        // The frozen journal's row lists four slots, and the migration must keep the row as it is.
+        const Vector<String> frozenKeys = {ModelMaterialDeriveKey(0), ModelMaterialDeriveKey(1),
+                                           ModelMaterialDeriveKey(2), ModelMaterialDeriveKey(3)};
+        std::string keyRow;
+        ASSERT_TRUE(pinned->Store->TryGetKeyValue(survivor, kSubassetDeriveKeysKvKey, keyRow))
+            << "the migration dropped the survivor's derive-key row";
+        EXPECT_EQ(SplitSubassetDeriveKeys(keyRow), frozenKeys)
+            << "the migration rewrote the survivor's derive-key row";
+        for (const String& key : frozenKeys)
         {
-            const GUID material = GUID::Derive(survivor, ModelMaterialDeriveKey(i));
-            EXPECT_NE(sceneGuids.find(material.ToString()), sceneGuids.end())
-                << "material/" << i << " (" << material.ToString()
-                << ") is no longer bound by the shipped scene";
+            const GUID material = GUID::Derive(survivor, key);
+            EXPECT_EQ(reg.ResolveGuid(material), material)
+                << "the model's slot material '" << key << "' (" << material.ToString()
+                << ") was moved by the migration";
         }
     });
 

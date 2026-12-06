@@ -48,6 +48,13 @@ private:
     bool IsPointInLeaf(float x, float y) const;
 
     std::string GetPanelIdFromSelf() const;
+    // Disarms the drag and clears its feedback: the dragging class, the live reorder, the drop
+    // preview and the ghost. A release and a cancel both end a drag here.
+    void EndDragFeedback();
+    // The tab's index in its leaf of the dock model and the leaf's path; -1 outside a dockspace.
+    int FindModelTabIndex(std::string& outLeafPath) const;
+    // Moves the tab back to its index from the press, when a live reorder moved it.
+    void RestorePressTabOrder();
 
     Label* m_Label = nullptr;
 
@@ -61,6 +68,7 @@ private:
     bool m_DraggingForDock = false;
     bool m_ShowingGhost = false;
     int m_LastLiveReorderSlot = -1; // tracks last committed reorder slot for live reorder
+    int m_PressTabIndex = -1;       // the tab's index in its leaf at the press; -1 outside a dockspace
 
     // Magnet latch state for hysteresis
     mutable bool  m_MagnetSnapped = false;

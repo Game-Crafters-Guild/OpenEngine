@@ -1,0 +1,71 @@
+/* AiAssistantProgramList: Find it's line, then the candidates, one row each: the file name, its
+   folder, its version and why it does not fit in the text column, Use at the end. The frame and
+   the rows are SetupStepList.css's (setup-step-rows, setup-step-row), which the control loads too. */
+
+.ai-setup-programs {
+	display: flex;
+	flex-direction: column;
+	row-gap: var(--ui_spacing_sm);
+	padding-top: var(--ui_spacing_sm);
+	padding-bottom: var(--ui_spacing_sm);
+	min-width: 0;
+}
+
+.ai-setup-programs-line {
+	font-size: 13px;
+	white-space: normal;
+}
+
+.ai-setup-program-text {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 0px;
+	row-gap: 2px;
+	min-width: 0;
+}
+
+/* The file name on the row's first line, whole. */
+.ai-setup-program-name {
+	font-size: 13px;
+	white-space: normal;
+	overflow-wrap: break-word;
+}
+
+/* A candidate that does not fit has a gray name, as its Use button is gray. */
+.ai-setup-program-name-refused {
+	color: var(--ui_color_text_dim);
+}
+
+/* The folder breaks inside itself at the column's edge, as the step list's finding does. */
+.ai-setup-program-folder {
+	font-size: 12px;
+	color: var(--ui_color_text_dim);
+	white-space: normal;
+	overflow-wrap: break-word;
+}
+
+.ai-setup-program-version {
+	font-size: 12px;
+	color: var(--ui_color_text_dim);
+	white-space: normal;
+}
+
+/* Why a candidate does not fit, and its fix: the text the user acts on, in the body color. */
+.ai-setup-program-fix {
+	font-size: 12px;
+	color: var(--ui_color_text);
+	white-space: normal;
+	overflow-wrap: break-word;
+}
+
+.ai-setup-program-use {
+	flex-shrink: 0;
+}
+
+/* The configured program's row: a state in the place of Use, not a button. */
+.ai-setup-program-in-use {
+	flex-shrink: 0;
+	padding: 4px 8px;
+	font-size: 12px;
+	color: var(--ui_color_text_dim);
+}

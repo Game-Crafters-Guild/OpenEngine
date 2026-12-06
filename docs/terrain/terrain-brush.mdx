@@ -1,0 +1,74 @@
+---
+title: Terrain brush
+description: How the Terrain Brush raises, lowers and paints a terrain by hand, what its bar and keys do, and where its strokes are kept.
+---
+
+The **Terrain Brush** shapes and paints a terrain by hand. Select it in the Scene View's tool strip; the tool strip shows it when the scene has a terrain. A ring under the pointer shows where the brush acts and how large it is. Hold the left mouse button on the terrain to make a stroke.
+
+![The brush bar along the top of the Scene View, in Paint mode](img/terrain-brush-bar.png)
+
+*The brush bar in Paint mode.*
+
+## The brush bar
+
+While the Terrain Brush is active, a bar along the top of the Scene View shows its settings. **Raise**, **Lower** and **Paint** show their keys, and the tooltips of the **-** and **+** buttons name theirs. A key press moves the control. The keys reach the brush while the pointer is over the Scene View or the view has the keyboard focus; a text field that has the focus takes the keys typed into it. All Scene Views share one brush: a radius or a material you set in one view is the one the next view uses.
+
+| Control | Key | What it does |
+|---|---|---|
+| **Raise** | `1` | The ground rises under the brush while you hold it. |
+| **Lower** | `2` | The ground falls under the brush while you hold it. |
+| **Paint** | `3` | The brush paints the chosen material. |
+| **Radius** | `[` and `]` | The radius of the ring in meters, from 1 m to 256 m, in steps of 1 m. Type a value in the field to set it. |
+| **Strength** | `-` and `=` | Raise and Lower: how fast the ground at the brush center rises or falls, in meters a second, in steps of 0.5. |
+| **Opacity** | `-` and `=` | Paint: the opacity the brush paints at its center, in percent, in steps of 10%. |
+| **Material** | | Paint only. The material a Paint stroke paints, from the terrain's materials. |
+| **Into** | | The hand modifier that the next stroke writes: **Auto**, one modifier that you pinned, or a new one. See [Where strokes go](#where-strokes-go). |
+
+The bar sits at the top of the view between the corner controls, below any control there, such as the 2D rulers or an FPS label at the top. In a narrow Scene View the bar wraps to at most three lines, and then drops words that its tooltips still hold, in this order: **Into**, the keys in the mode names and the captions. Last, the **Into** list takes a narrower width. A name too long for the list loses letters before its number, so "Hand Paint (Dirt) (2)" keeps "(2)", and the tooltip holds the whole name. The list does not change its width while you move the brush. The radius and the strength keep their units. In a view too narrow for that, a plate shows the brush's state in place of the bar, for example "Paint, Dirt, 8 m, 100 %" or "Raise, 8 m, 6 m/s", and it changes when you press a brush key. Where the whole state does not fit, the plate drops the radius, then the material, then the strength; it reads **Brush** only where not even the mode fits. Its tooltip holds the whole state and names the keys. The plate sits where it shows the most of the state: where the bar sits, or at the first place from the top of the view that keeps clear of every control in the view. Where both show as much, it sits where the bar sits. A key or a material that changes the state leaves the plate where it is while the new state fits there. Widen the view to show the bar: once the view is wide enough, the bar comes back, and within a few frames it shows the fullest form that fits. While you drag the edge of the editor's window, the bar can keep a narrower form until the drag ends.
+
+While another tool is active, `[` and `]` step back and forward through the Scene View's camera history.
+
+## How a stroke builds
+
+A Raise or Lower stroke adds height for as long as you hold the brush, once a frame at the point under the pointer. At the default strength of 6 m a second, a one-second hold makes a hill about 6 m high at the brush center, and the height falls smoothly to zero at the edge of the ring. Short strokes add little height, and a long hold builds a mountain. Move the pointer while you hold to spread the height along the stroke. A frame that takes longer than a quarter of a second adds only a quarter second of height.
+
+A Paint stroke paints the material up to the brush **Opacity** at the center and less toward the edge. Holding the brush longer does not paint past that opacity, and painting the same material again at a lower opacity does not take paint away. To blend two materials, paint the second material over the first at a lower opacity.
+
+## Where strokes go
+
+The brush never changes the terrain's own height or materials. Each stroke writes into a hand modifier of the terrain, a child of the terrain in the Hierarchy: a **Hand Sculpt** for Raise and Lower, and for Paint a **Hand Paint** of the material you paint, such as "Hand Paint (Dirt)". Painting another material writes that material's own Hand Paint.
+
+A Hand Sculpt or Hand Paint covers at most 128 m by 128 m (more for a brush with a radius over 60 m). Strokes in one place go into one, and it grows to hold them. A stroke far from it, or a stroke that walks past its edge, goes on in the next one, so no part of a stroke is lost at an edge. A stroke into a pinned modifier is different: see below.
+
+![The Into list open, with Auto, three Hand Paint modifiers and New Hand Paint (Dirt)](img/terrain-brush-target-list.png)
+
+*The **Into** list in Paint mode, on a terrain with three Hand Paint (Dirt) modifiers.*
+
+The bar's **Into** list shows where the next stroke goes. Pick a row to choose where your strokes go:
+
+- **Auto** uses the modifier under the brush, or makes a new one. The list then reads, for example, "Auto: Hand Paint (Dirt)", or "Auto: new Hand Paint (Dirt)" when the stroke makes a new one. The name can change while you move the brush.
+- Pick a modifier to pin it: every stroke goes into it and into no other modifier, and the list shows its name after a pin mark. The list shows each modifier of the brush's mode and material on the terrain, in the order of the Hierarchy.
+- **+ New Hand Sculpt** or **+ New Hand Paint (Dirt)** makes the next stroke start a new modifier, and the list shows "New Hand Paint (Dirt)" in the accent color until that stroke. The new modifier is named "Hand Sculpt (1)", "Hand Sculpt (2)" and on, or "Hand Paint (Dirt) (1)" and on. After that stroke, the list goes back to **Auto**. Pick another row to cancel it.
+
+The next stroke goes into:
+
+1. A new one, when you picked **New**.
+2. The modifier that you pinned. Where it cannot grow to hold the brush, the stroke paints nothing.
+3. The one selected in the Hierarchy, when it is of the stroke's kind and material, belongs to the terrain under the brush, and can hold the stroke.
+4. The one that holds the brush.
+5. The nearest one that can grow to hold the brush.
+6. A new one.
+
+A pinned modifier stays pinned until you pick another row, change to a mode or a material that it cannot take, delete it, move the brush to another terrain while no stroke is in progress, or open a scene. An undo of a stroke does not change the pin. Where the pinned modifier cannot grow to reach the brush, the list reads, for example, "Hand Paint (Dirt) (2): out of reach". There the brush paints nothing, and the pin stays. A stroke that leaves the reach of the pinned modifier, or goes onto another terrain, paints nothing until it comes back, and then paints the pinned modifier again. A press out of reach paints nothing, and a drag from it into reach paints. When a stroke goes out of reach, a notice at the top of the Scene View names the modifier. It stays while you hold the stroke out of reach, and for a few seconds after you release it there. To end the pin, click **Use Auto** in the notice, or pick **Auto** in the list. The pin is not saved with the scene.
+
+A Hand Sculpt or Hand Paint is an ordinary scene entity. You can move it, turn it, switch it off, or delete it to remove its strokes. One that you turned or scaled keeps its size: a stroke past its edge goes into a new one, or paints nothing there when the modifier is pinned.
+
+## Undo
+
+Each stroke is one undo step, from the press of the mouse button to its release, also when it wrote into two Hand Sculpts. The undo of the stroke that made a Hand Sculpt or Hand Paint also removes it. A stroke that paints nothing makes no undo step.
+
+The undo step of a stroke keeps a copy of each band of rows that the stroke wrote into, and the step of the stroke that made a Hand Sculpt or Hand Paint keeps all of its texels. The undo history keeps at most 256 MiB of such state. After many strokes on large modifiers, the oldest steps leave the history (see [Undo and history branches](../editor/keyboard-shortcuts.mdx#undo-and-history-branches)).
+
+## Planets
+
+On a planet (a terrain with **Domain** set to Spherical) the brush raises and lowers only, and the strokes go into the planet's own sculpt. The bar's **Into** list reads **Planet** and does not open, and **Paint** is off. **Material**, which shows only in Paint, does not show. A planet's materials follow its height and slope, so raising or lowering the ground changes where they show (see [Surface rules](surface-rules.mdx)). A brush in Paint changes to Raise on a planet, and `3` does nothing there; back on a flat terrain the brush stays in Raise. See [Planet sculpt](planet-sculpt.mdx).

@@ -205,16 +205,17 @@ export const tools: ToolDef[] = [
     name: "launch_editor",
     category: "lifecycle",
     actsOnHost: true,
-    description: "Launch the Editor process in the background. Frees the debug port first (graceful IPC shutdown of the editor holding the configured debug port — GE_EDITOR_DEBUG_PORT, default 9999 — force-kill only if it hangs); editors on other ports are left running. Returns immediately — use wait_for_editor to confirm it's ready. Set renderdoc=true to launch under RenderDoc so trigger_capture works; captures then land at <captureDir>/editor_frameN.rdc.",
+    description: "Launch the Editor process in the background. Frees the debug port first (graceful IPC shutdown of the editor holding the configured debug port — GE_EDITOR_DEBUG_PORT, default 9999 — force-kill only if it hangs); editors on other ports are left running. If the process check does not finish, the holder is verified only if it answers get_editor_state with a matching process id, and the check can take more than a minute on a busy machine. By default the editor starts with --start-unfocused: its window shows behind the program you use and does not take the keyboard focus. An editor window that stays in the background can draw much slower, because the operating system gives priority to the program in front; pass focused=true, or click the window, for interactive speed. Returns immediately — use wait_for_editor to confirm it's ready. Set renderdoc=true to launch under RenderDoc so trigger_capture works; captures then land at <captureDir>/editor_frameN.rdc.",
     schema: {
       config: z.string().optional().describe("Build config: DebugFast, Debug or Release (default: DebugFast)"),
       preset: z.string().optional().describe("CMake preset (auto-detected if omitted)"),
       extraArgs: z.array(z.string()).optional().describe("Extra command-line args passed to Editor.exe"),
+      focused: z.boolean().optional().describe("Start the editor in front with the keyboard focus, as a start by a person does (default false: the editor starts without taking the focus)."),
       renderdoc: z.boolean().optional().describe("Launch under 'renderdoccmd capture' so trigger_capture can capture frames. Defaults captureCompat=true, which drops VK_EXT_descriptor_buffer so the .rdc replays — but that also makes HZB occlusion culling report zero culled draws, so pass captureCompat=false for occlusion or perf captures."),
       captureCompat: z.boolean().optional().describe("renderdoc=true: set GE_VK_CAPTURE_COMPAT=1 (default true). Set false to keep VK_EXT_descriptor_buffer — occlusion/perf numbers stay trustworthy, but the capture may fail to replay."),
       captureDir: z.string().optional().describe("renderdoc=true: directory for .rdc files (default: <editor exe dir>/Captures). The editor is pointed at the same directory via GE_RENDERDOC_CAPTURE_DIR."),
     },
-    run: async ({ config, preset, extraArgs, renderdoc, captureCompat, captureDir }) => {
+    run: async ({ config, preset, extraArgs, focused, renderdoc, captureCompat, captureDir }) => {
       const c = config ?? "DebugFast";
       const p = normalizePreset(preset ?? detectPreset(c));
       const exe = editorExePath(p, c);
@@ -245,7 +246,7 @@ export const tools: ToolDef[] = [
       const portResult = await freeDebugPort();
       if (portResult.blocked) throw new ToolError(portResult.blocked);
 
-      const { pid, logFile, renderdoccmdLog } = launchEditorProcess(exe, extraArgs ?? [], renderdocLaunch);
+      const { pid, logFile, renderdoccmdLog } = launchEditorProcess(exe, focused ?? false, extraArgs ?? [], renderdocLaunch);
 
       return { data: {
         launched: true,
@@ -291,13 +292,14 @@ export const tools: ToolDef[] = [
     name: "editor_full_cycle",
     category: "lifecycle",
     actsOnHost: true,
-    description: "Full build-launch-verify cycle: frees the debug port (graceful shutdown of the editor on the configured debug port only), builds the Editor target, launches it, and waits for it to be ready. Returns editor state when ready. If an editor on another port holds this build's PDB, the build step reports the lock — stop that editor yourself (shutdown_editor with --port set to its debug port).",
+    description: "Full build-launch-verify cycle: frees the debug port (graceful shutdown of the editor on the configured debug port only), builds the Editor target, launches it, and waits for it to be ready. If the process check does not finish, the holder is verified only if it answers get_editor_state with a matching process id, and the check can take more than a minute on a busy machine. Returns editor state when ready. Like launch_editor, by default the editor starts with --start-unfocused: its window shows behind the program you use and does not take the keyboard focus. An editor window that stays in the background can draw much slower, because the operating system gives priority to the program in front; pass focused=true, or click the window, for interactive speed. If an editor on another port holds this build's PDB, the build step reports the lock — stop that editor yourself (shutdown_editor with --port set to its debug port).",
     schema: {
       config: z.string().optional().describe("Build config: DebugFast, Debug or Release (default: DebugFast)"),
       target: z.string().optional().describe("CMake target (default: Editor)"),
       jobs: z.coerce.number().optional().describe("Parallel jobs (default: 12)"),
+      focused: z.boolean().optional().describe("Start the editor in front with the keyboard focus, as a start by a person does (default false: the editor starts without taking the focus)."),
     },
-    run: async ({ config, target, jobs }) => {
+    run: async ({ config, target, jobs, focused }) => {
       const c = config ?? "DebugFast";
       const t = target ?? "Editor";
       const j = String(jobs ?? kDefaultBuildJobs);
@@ -321,7 +323,7 @@ export const tools: ToolDef[] = [
       // Step 3: Launch editor.
       const exe = editorExePath(p, c);
       if (!fs.existsSync(exe)) throw new ToolError(`Editor exe not found at ${exe} after build.`);
-      const { pid } = launchEditorProcess(exe);
+      const { pid } = launchEditorProcess(exe, focused ?? false);
       steps.push(`Launched editor (PID ${pid}).`);
 
       // Step 4: Wait for connection.
@@ -342,7 +344,7 @@ export const tools: ToolDef[] = [
     // Drives `shutdown` over IPC before force-killing, so the drift check counts
     // that method as covered even though there is no plain proxy for it.
     coversIpcMethods: ["shutdown"],
-    description: "Shut down the editor holding the configured debug port (GE_EDITOR_DEBUG_PORT / --port, default 9999) — graceful IPC shutdown first, then force-kill of that port's holder only if it hangs. Editors on other ports (other worktrees, other sessions) are never touched, and a non-Editor port holder is never killed. Use it to release PDB locks before rebuilding; to stop a different editor, target its port with --port.",
+    description: "Shut down the editor holding the configured debug port (GE_EDITOR_DEBUG_PORT / --port, default 9999) — graceful IPC shutdown first, then force-kill of that port's holder only if it hangs. Editors on other ports (other worktrees, other sessions) are never touched, and a non-Editor port holder is never killed. If the process check does not finish, the holder is verified only if it answers get_editor_state with a matching process id, and the check can take more than a minute on a busy machine. Use it to release PDB locks before rebuilding; to stop a different editor, target its port with --port.",
     schema: {},
     run: async () => {
       const result = await freeDebugPort();

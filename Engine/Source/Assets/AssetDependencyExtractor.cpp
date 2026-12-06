@@ -2,10 +2,11 @@
 #include "AssetPathSyntax.h"
 
 #include "AssetCore/Asset.h"
-#include "AssetCore/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <cctype>
@@ -29,10 +30,7 @@ static std::vector<std::string> ExtractSceneIniPathRefs(const std::string& conte
     auto push = [&](std::string_view v) {
         if (v.empty())
             return;
-        while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front())))
-            v.remove_prefix(1);
-        while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back())))
-            v.remove_suffix(1);
+        v = TrimWhitespaceView(v);
         if (!v.empty())
             out.emplace_back(v);
     };
@@ -131,16 +129,16 @@ AssetDependencyInfo AssetDependencyExtractor::ExtractDependencies(const AssetMet
         if (!ReadFileTextShared(metadata.Path, content))
         {
             Logger::Log::Warning("Could not open asset file for dependency extraction: {}",
-                                 metadata.Path.string());
+                                 PathToUtf8(metadata.Path));
             return info;
         }
 
         info.Dependencies = ExtractGUIDReferences(content);
         info.DependencyPaths = ExtractPathReferences(content);
 
-        if (metadata.Type == AssetType::Scene || metadata.Type == AssetType::Prefab ||
-            EndsWithIgnoreCase(metadata.Path.string(), ".scene") ||
-            EndsWithIgnoreCase(metadata.Path.string(), ".prefab"))
+        const std::string extension = LowerCaseExtension(metadata.Path);
+        if (metadata.Type == AssetType::Scene || metadata.Type == AssetType::Prefab || extension == ".scene" ||
+            extension == ".prefab")
         {
             std::vector<std::string> extra = ExtractSceneIniPathRefs(content);
             if (!extra.empty())
@@ -162,7 +160,7 @@ AssetDependencyInfo AssetDependencyExtractor::ExtractDependencies(const AssetMet
             Logger::Log::Debug("Extracted {} GUID deps and {} path deps from asset '{}'",
                                info.Dependencies.size(),
                                info.DependencyPaths.size(),
-                               metadata.Path.string());
+                               PathToUtf8(metadata.Path));
         }
     }
     catch (const std::exception& e)
@@ -184,11 +182,12 @@ void AssetDependencyExtractor::ResolveDependencyPathsToGuids(AssetDependencyInfo
     for (const std::string& p : info.DependencyPaths)
     {
         // A control character is never in an authored path; the file API reads a path
-        // only up to a NUL, so "<NUL>..." would name the mount root itself.
-        if (p.empty() || ContainsControlCharacter(p))
+        // only up to a NUL, so "<NUL>..." would name the mount root itself. A string that is
+        // not valid UTF-8 is damaged text: on Windows, its conversion to a path throws.
+        if (p.empty() || ContainsControlCharacter(p) || !IsValidUtf8(p))
             continue;
 
-        std::filesystem::path abs = p;
+        std::filesystem::path abs = PathFromUtf8(p);
         std::string sourceAlias;
         std::filesystem::path sourceRelativePath;
         if (AssetPathSyntax::TrySplitAssetSourcePrefix(abs, sourceAlias, sourceRelativePath))
@@ -260,7 +259,9 @@ std::vector<std::string> AssetDependencyExtractor::ExtractPathReferences(const s
         std::regex(R"(["']([^"']*\.(fbx|obj|dae|gltf|glb))["'])", std::regex_constants::icase),
         std::regex(R"(["']([^"']*\.(wav|mp3|ogg|flac))["'])", std::regex_constants::icase),
         std::regex(R"(["']([^"']*\.(xml|uxml|css|uss))["'])", std::regex_constants::icase),
-        std::regex(R"(["']([^"']*\.(scene|prefab))["'])", std::regex_constants::icase),
+        // A scene, a prefab, or a data file, an icon or a clip that a game reads by path. A string ships its
+        // file only when the whole string resolves to an existing asset, so a sentence that mentions a file adds nothing.
+        std::regex(R"(["']([^"']*\.(scene|prefab|json|svg|anim))["'])", std::regex_constants::icase),
         // A project or package shader package is named with its source, as a render
         // pipeline pass names it ("project:RenderPipelines/Shaders/fog.shaderpkg"). An
         // unprefixed name is an engine package, which the export ships with the engine's

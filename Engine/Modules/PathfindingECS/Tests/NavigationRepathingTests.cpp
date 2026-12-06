@@ -60,16 +60,16 @@ protected:
         agent.Acceleration = 100.0f;
         agent.StoppingDistance = 0.3f;
         agent.Radius = 0.25f;
-        agent.AgentId = entity.GetHandle().id;
+        agent.AgentId = static_cast<uint32>(entity.GetHandle().Bits());
         agent.ReplanInterval = replanInterval;
         entity.Set(agent);
 
         Components::NavigationAgentState state{};
         state.NavMapIndex = mapIndex;
         state.NavMapGeneration = mapGen;
-        state.DestinationX = destX;
-        state.DestinationY = 0.0f;
-        state.DestinationZ = destZ;
+        state.Destination.X = destX;
+        state.Destination.Y = 0.0f;
+        state.Destination.Z = destZ;
         state.HasDestination = true;
         state.PathDirty = true;
         entity.Set(state);

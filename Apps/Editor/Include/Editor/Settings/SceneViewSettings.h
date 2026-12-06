@@ -253,6 +253,7 @@ public:
         prefs.TryGetBool("sceneView.postFxColorFilterEnabled", m_PostFxColorFilterEnabled);
         prefs.TryGetBool("sceneView.postFxCasEnabled", m_PostFxCasEnabled);
         prefs.TryGetBool("sceneView.postFxCrtEnabled", m_PostFxCrtEnabled);
+        prefs.TryGetBool("sceneView.postFxFogEnabled", m_PostFxFogEnabled);
         {
             std::string name;
             if (prefs.TryGetString("sceneView.exposure", name))
@@ -432,6 +433,7 @@ public:
         prefs.SetBool("sceneView.postFxColorFilterEnabled", m_PostFxColorFilterEnabled);
         prefs.SetBool("sceneView.postFxCasEnabled", m_PostFxCasEnabled);
         prefs.SetBool("sceneView.postFxCrtEnabled", m_PostFxCrtEnabled);
+        prefs.SetBool("sceneView.postFxFogEnabled", m_PostFxFogEnabled);
         // While the view uses a session-only exposure, the user's own is the one saved.
         const Exposure exposure = m_UserExposure.value_or(GetExposure());
         prefs.SetString("sceneView.exposure", exposure.Mode == SceneViewExposureMode::Fixed ? "fixed" : "auto");
@@ -521,6 +523,8 @@ public:
     bool GetPostFxColorFilterEnabled() const { return m_PostFxColorFilterEnabled; }
     bool GetPostFxCasEnabled() const { return m_PostFxCasEnabled; }
     bool GetPostFxCrtEnabled() const { return m_PostFxCrtEnabled; }
+    // When false, the Scene View draws no height fog and no volumetric fog; the scene keeps them.
+    bool GetPostFxFogEnabled() const { return m_PostFxFogEnabled; }
     // Scene View exposure mode, applied via the per-view post-process override.
     SceneViewExposureMode GetExposureMode() const { return m_ExposureMode; }
     // What the Scene View meters under Auto.
@@ -910,6 +914,12 @@ public:
     void SetPostFxCrtEnabled(bool value)
     {
         m_PostFxCrtEnabled = value;
+        Save();
+    }
+
+    void SetPostFxFogEnabled(bool value)
+    {
+        m_PostFxFogEnabled = value;
         Save();
     }
 
@@ -1325,6 +1335,7 @@ private:
     bool m_PostFxColorFilterEnabled = true;
     bool m_PostFxCasEnabled = true;
     bool m_PostFxCrtEnabled = true;
+    bool m_PostFxFogEnabled = true;
     SceneViewExposureMode m_ExposureMode = kDefaultExposureMode;
     Components::ExposureMeter m_ExposureMeter = kDefaultExposureMeter;
     bool m_PostFxAutoExposureUseAdaptationDelay = kDefaultAutoExposureAdaptationDelay;

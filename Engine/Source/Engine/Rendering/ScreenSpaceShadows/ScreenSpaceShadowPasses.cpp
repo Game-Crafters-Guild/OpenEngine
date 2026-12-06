@@ -100,25 +100,20 @@ bool ScreenSpaceShadowPasses::InternPipelines()
 void ScreenSpaceShadowPasses::RequestPipelines()
 {
     // DeclareMaskPass declares nothing on a device without R32_UINT storage images.
-    if (!InternPipelines() ||
-        !m_Device->IsTextureFormatSupported(Rendering::TextureFormat::R32_UINT,
+    if (m_Device->IsTextureFormatSupported(Rendering::TextureFormat::R32_UINT,
             static_cast<uint32_t>(Rendering::TextureUsage::UnorderedAccess |
                                    Rendering::TextureUsage::ShaderResource)))
-        return;
-    for (const Rendering::ComputePipelineId id : {m_PreparePipeline, m_Pipeline, m_ResolvePipeline, m_MatchPipeline})
-        m_Device->RequestComputePipeline(id);
+        (void)RequestPassPipelines();
 }
 
-bool ScreenSpaceShadowPasses::LoadShader()
+bool ScreenSpaceShadowPasses::RequestPassPipelines()
 {
     if (!InternPipelines())
         return false;
-    for (const Rendering::ComputePipelineId id : {m_Pipeline, m_PreparePipeline, m_ResolvePipeline, m_MatchPipeline})
-        if (!m_Device->GetOrCreateComputePipeline(id).IsValid())
-            return false;
-    if (!m_Sampler.IsValid())
-        m_Sampler = m_Device->CreateSampler(Rendering::SamplerDesc::PointClamp("ScreenSpaceShadows"));
-    return m_Sampler.IsValid();
+    bool failed = false;
+    for (const Rendering::ComputePipelineId id : {m_PreparePipeline, m_Pipeline, m_ResolvePipeline, m_MatchPipeline})
+        failed |= m_Device->RequestComputePipeline(id) == Rendering::PipelineBuildState::Failed;
+    return !failed;
 }
 
 Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
@@ -148,7 +143,11 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
     if (!plan.Count ||
         !m_Device->IsTextureFormatSupported(Rendering::TextureFormat::R32_UINT,
             static_cast<uint32_t>(Rendering::TextureUsage::UnorderedAccess |
-                                   Rendering::TextureUsage::ShaderResource)) || !LoadShader())
+                                   Rendering::TextureUsage::ShaderResource)) || !RequestPassPipelines())
+        return {};
+    if (!m_Sampler.IsValid())
+        m_Sampler = m_Device->CreateSampler(Rendering::SamplerDesc::PointClamp("ScreenSpaceShadows"));
+    if (!m_Sampler.IsValid())
         return {};
     Rendering::TextureDesc desc{};
     desc.width = source.Width;

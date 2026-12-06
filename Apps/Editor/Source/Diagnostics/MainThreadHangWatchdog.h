@@ -11,21 +11,22 @@
 // own messages but suppress our heartbeat; those show up as stalls whose stack
 // names the dialog — informative, not a false alarm.
 //
-// Teardown is watched too, on its own clock and WITHOUT stack capture: see
-// BeginShutdownWatch.
+// Teardown is watched too, on its own clock: see BeginShutdownWatch.
 //
 // Enabled by default in the editor. GE_HANG_WATCHDOG=0 disables;
-// GE_HANG_WATCHDOG_MS overrides the report threshold (default 2000),
-// GE_HANG_WATCHDOG_SHUTDOWN_MS the teardown one (default 10000), and
-// GE_HANG_WATCHDOG_SHUTDOWN_STACKS=1 arms teardown stack capture for a
-// diagnostic run (hazard below).
+// GE_HANG_WATCHDOG_MS overrides the report threshold (default 2000) and
+// GE_HANG_WATCHDOG_SHUTDOWN_MS the teardown one (default 10000).
 // Stack capture is Windows-only; other platforms log durations without stacks.
+//
+// A report is two log lines: the stall with its phase, then the stack. The capture
+// suspends the main thread only to copy its registers and its stack. DbgHelp walks the
+// copy later, so it never waits on a lock that a suspended thread holds.
 //
 // Every frame-window stall report also names what each thread of the engine's
 // job system is running (WorkStealingThreadPool::SnapshotOccupancy: lock-free
-// and allocation-free, so the read cannot wait on a wedged pool or on the
-// suspended main thread). Teardown reports leave it out: the pool is destroyed
-// during teardown, so BeginShutdownWatch stops reading it.
+// and allocation-free, so the read cannot wait on a wedged pool). Teardown
+// reports leave it out: the pool is destroyed during teardown, so
+// BeginShutdownWatch stops reading it.
 
 namespace JobSystem
 {
@@ -44,23 +45,9 @@ class MainThreadHangWatchdog
     // report carries; it must stay alive until BeginShutdownWatch or Stop.
     static void Start(const JobSystem::WorkStealingThreadPool* jobSystem);
 
-    // Switches the watch to the teardown window: the main loop is over, so no
-    // heartbeat is coming and the stall clock restarts here against a
-    // threshold sized for a whole shutdown. Call on the main thread
-    // immediately before Application::Shutdown, so a teardown step that wedges
-    // is reported instead of vanishing into a log that simply stops. From here
-    // on the job system given to Start is no longer read: teardown destroys it.
-    //
-    // The report carries duration and phase only, not a stack. Capturing one
-    // means suspending the main thread and running dbghelp inside the suspend
-    // window, and dbghelp allocates and touches the loader: a main thread
-    // frozen while holding the CRT heap or loader lock deadlocks the capture
-    // against itself and the process never exits. Teardown — a burst of frees
-    // and module unloads — is where the main thread holds those locks most, so
-    // an on-by-default capture there could wedge the shutdown it was added to
-    // observe. Attach cdb out of process for the stack, or accept the risk for
-    // one run with GE_HANG_WATCHDOG_SHUTDOWN_STACKS=1; when it is armed the
-    // hazard is named in the log line that says so.
+    // Switches the watch to the teardown window: the stall clock restarts against a threshold sized for a
+    // whole shutdown, so a teardown step that wedges is reported. Call on the main thread immediately before
+    // Application::Shutdown. From this call on, the job system given to Start is not read: teardown destroys it.
     static void BeginShutdownWatch();
 
     // Joins the watchdog thread. Call after teardown — everything between

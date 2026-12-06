@@ -78,4 +78,37 @@ enum class StateTreeExitReason : uint8
     Reloaded,  ///< Its state is not in the reloaded program, or its state's task list changed.
 };
 
+/// What changed an agent's active path. A transition that fires is always the cause, also when an AbortIf or a
+/// completion started the change.
+enum class StateTreeMoveCause : uint8
+{
+    None,       ///< The path did not change: the tasks ran.
+    Start,      ///< The tree started at its root.
+    Transition, ///< A transition of Source fired; its trigger is in the program.
+    AbortIf,    ///< An AbortIf modifier of Source stopped it, and no transition fired.
+    Utility,    ///< The Utility state Source chose another child.
+    Choice,     ///< The state Source had no active child and entered one by its policy.
+    Completed,  ///< The tasks of Source completed, and no transition fired.
+};
+
+/// The rule that changed an agent's active path, as indices in the program. Plain data with no padding, so a
+/// trace record that holds it compares byte for byte.
+struct StateTreeMove
+{
+    /// The state that holds the transition or the modifier, the Utility or Choice parent, or the completed state;
+    /// kStateTreeNone for None and Start.
+    uint16 Source = kStateTreeNone;
+    /// The state the rule entered: the transition's target, the chosen child, the next child of a Sequence, the
+    /// state a Repeat runs again, or the root at Start; kStateTreeNone when the rule entered no state.
+    uint16 Target = kStateTreeNone;
+    /// The index in StateTreeProgram::GetTransitions of the transition that fired; kStateTreeNone when none fired.
+    uint16 Transition = kStateTreeNone;
+    /// What changed the path; None when nothing changed it.
+    StateTreeMoveCause Cause = StateTreeMoveCause::None;
+    /// The result that Source completed with, for a completion, an AbortIf or a Completion transition; else Running.
+    StateTreeTaskStatus Result = StateTreeTaskStatus::Running;
+};
+
+static_assert(sizeof(StateTreeMove) == 8, "StateTreeMove must have no padding");
+
 } // namespace GameEngine::AI

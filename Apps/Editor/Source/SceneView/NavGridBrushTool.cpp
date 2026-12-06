@@ -11,6 +11,7 @@
 #include "Pathfinding/GridMap.h"
 #include "Pathfinding/PathfindingTypes.h"
 #include "Assets/NavGridAsset.h"
+#include "Input/KeyCodes.h"
 #include "Platform/Shell.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
@@ -102,10 +103,11 @@ void NavGridBrushGizmo::Render(GizmoRenderContext& context)
     const auto& settings = gridMap->GetSettings();
     const float cellSize = settings.CellSize;
 
-    // Convert brush center to cell coordinates
+    // Convert brush center to cell coordinates. The brush and the gizmo work in 32-bit world values.
     uint32_t centerCellX = 0;
     uint32_t centerCellZ = 0;
-    if (!gridMap->WorldToCell(BrushCenterX, BrushCenterZ, centerCellX, centerCellZ))
+    const Mathematics::Vector3 center = settings.ToLocal(Mathematics::WorldPosition{BrushCenter.X, 0.0, BrushCenter.Z});
+    if (!gridMap->LocalToCell(center, centerCellX, centerCellZ))
         return;
 
     const int32_t radius = static_cast<int32_t>(BrushRadius);
@@ -135,15 +137,12 @@ void NavGridBrushGizmo::Render(GizmoRenderContext& context)
             if (!gridMap->IsValidCell(cellX, cellZ))
                 continue;
 
-            float worldX = 0.0f;
-            float worldZ = 0.0f;
-            gridMap->CellToWorld(cellX, cellZ, worldX, worldZ);
-
             const float halfCell = cellSize * 0.5f;
-            const float cellY = gridMap->GetCellHeight(cellX, cellZ) + yOffset;
+            const Mathematics::Vector3 cellCenter =
+                gridMap->CellCenter(cellX, cellZ) + Mathematics::Vector3(0.0f, yOffset, 0.0f);
 
-            // Draw wireframe box for this cell
-            context.DrawWireBox(Mathematics::Vector3(worldX, cellY, worldZ),
+            // Draw wireframe box for this cell, at its exact center.
+            context.DrawWireBox(context.ToDrawFrame(settings.ToWorld(cellCenter)),
                                 Mathematics::Vector3(halfCell, 0.01f, halfCell),
                                 color, 1.5f);
         }
@@ -173,43 +172,40 @@ void NavGridBrushTool::OnDeactivated()
     m_BrushGizmo.Active = false;
 }
 
-bool NavGridBrushTool::RaycastToGrid(const GizmoRay& ray, float& outWorldX, float& outWorldZ, float& outWorldY)
+bool NavGridBrushTool::RaycastToGrid(const ScenePointerEvent& event, Mathematics::WorldPosition& outHit)
 {
-    // Default to Y=0 plane; could be refined to use grid origin Y
-    float planeY = 0.0f;
-
+    // Default to the Y=0 plane; with a grid, the plane through its origin. The plane is solved as an offset from
+    // the event's anchor, on its AnchorRay.
+    double planeY = 0.0;
     auto* gridMap = FindFirstGridMap(&m_Owner.GetWorld());
     if (gridMap)
-        planeY = gridMap->GetSettings().OriginY;
+        planeY = gridMap->GetSettings().Origin.Y;
 
+    const GizmoRay& ray = event.AnchorRay;
     // Avoid division by near-zero when looking horizontally
     if (std::abs(ray.direction.y) < kRayDirectionEpsilon)
         return false;
 
-    const float t = (planeY - ray.origin.y) / ray.direction.y;
+    const float planeOffsetY = static_cast<float>(planeY - event.Anchor.Y);
+    const float t = (planeOffsetY - ray.origin.y) / ray.direction.y;
     if (t < 0.0f)
         return false;
 
-    outWorldX = ray.origin.x + ray.direction.x * t;
-    outWorldZ = ray.origin.z + ray.direction.z * t;
-    outWorldY = planeY;
+    outHit = event.Anchor + Mathematics::Vector3(ray.origin.x + ray.direction.x * t, 0.0f,
+                                                 ray.origin.z + ray.direction.z * t);
+    outHit.Y = planeY;
     return true;
 }
 
 void NavGridBrushTool::OnPointerEvent(const ScenePointerEvent& event)
 {
-    float hitX = 0.0f;
-    float hitZ = 0.0f;
-    float hitY = 0.0f;
-
-    const bool hitGrid = RaycastToGrid(event.ray, hitX, hitZ, hitY);
+    Mathematics::WorldPosition hit{};
+    const bool hitGrid = RaycastToGrid(event, hit);
 
     // Always update brush gizmo position for preview
     if (hitGrid)
     {
-        m_BrushGizmo.BrushCenterX = hitX;
-        m_BrushGizmo.BrushCenterY = hitY;
-        m_BrushGizmo.BrushCenterZ = hitZ;
+        m_BrushGizmo.BrushCenter = hit;
         m_BrushGizmo.BrushRadius = m_BrushRadius;
         m_BrushGizmo.Mode = m_Mode;
         m_BrushGizmo.Active = true;
@@ -224,17 +220,19 @@ void NavGridBrushTool::OnPointerEvent(const ScenePointerEvent& event)
     case PointerPhase::Down:
         if (event.button == PointerButton::Left && hitGrid)
         {
+            if (m_UndoRedo)
+                m_UndoRedo->CommitPendingEdit();
             m_StrokeBeforeState.clear();
             m_StrokeCellsModified.clear();
             m_IsPainting = true;
-            PaintAtPosition(hitX, hitZ);
+            PaintAtPosition(hit);
         }
         break;
 
     case PointerPhase::Move:
         if (m_IsPainting && hitGrid)
         {
-            PaintAtPosition(hitX, hitZ);
+            PaintAtPosition(hit);
         }
         break;
 
@@ -248,7 +246,7 @@ void NavGridBrushTool::OnPointerEvent(const ScenePointerEvent& event)
     }
 }
 
-void NavGridBrushTool::PaintAtPosition(float worldX, float worldZ)
+void NavGridBrushTool::PaintAtPosition(const Mathematics::WorldPosition& world)
 {
     auto* gridMap = FindFirstGridMap(&m_Owner.GetWorld());
     if (!gridMap)
@@ -256,7 +254,9 @@ void NavGridBrushTool::PaintAtPosition(float worldX, float worldZ)
 
     uint32_t centerCellX = 0;
     uint32_t centerCellZ = 0;
-    if (!gridMap->WorldToCell(worldX, worldZ, centerCellX, centerCellZ))
+    const Mathematics::Vector3 center =
+        gridMap->GetSettings().ToLocal(Mathematics::WorldPosition{world.X, 0.0, world.Z});
+    if (!gridMap->LocalToCell(center, centerCellX, centerCellZ))
         return;
 
     const int32_t radius = static_cast<int32_t>(m_BrushRadius);
@@ -358,62 +358,51 @@ void NavGridBrushTool::SaveGridToFile()
     const auto& settings = gridMap->GetSettings();
     const uint32_t cellCount = gridMap->GetCellCount();
 
+    std::string reason;
     bool ok = NavGridAsset::SaveToFile(savePath, settings,
                                        gridMap->GetCostData(),
                                        gridMap->GetBlockedData(),
-                                       cellCount);
+                                       cellCount, reason);
     if (ok)
         Logger::Log::Info("[NavGridBrushTool] Saved grid to {}", savePath.string());
     else
-        Logger::Log::Error("[NavGridBrushTool] Failed to save grid to {}", savePath.string());
+        Logger::Log::Error("[NavGridBrushTool] Failed to save grid to {}: {}", savePath.string(), reason);
 }
 
-void NavGridBrushTool::OnKeyEvent(const SceneKeyEvent& event)
+bool NavGridBrushTool::OnKeyEvent(const SceneKeyEvent& event)
 {
     if (!event.pressed)
-        return;
+        return false;
 
-    // Ctrl+S to save grid
-    constexpr uint32_t kKeyS = 83;
-    if (event.ctrl && event.keyCode == kKeyS)
+    if (event.ctrl && static_cast<int>(event.keyCode) == Input::kKeyCode_S)
     {
         SaveGridToFile();
-        return;
+        return true;
     }
 
-    // '[' = decrease brush radius, ']' = increase brush radius
-    // Key codes: '[' = 91, ']' = 93
-    constexpr uint32_t kKeyLeftBracket  = 91;
-    constexpr uint32_t kKeyRightBracket = 93;
-    constexpr uint32_t kKey1 = 49;
-    constexpr uint32_t kKey2 = 50;
-    constexpr uint32_t kKey3 = 51;
-
-    switch (event.keyCode)
+    switch (static_cast<int>(event.keyCode))
     {
-    case kKeyLeftBracket:
+    case Input::kKeyCode_LeftBracket:
         if (m_BrushRadius > 0)
             --m_BrushRadius;
         m_BrushGizmo.BrushRadius = m_BrushRadius;
-        break;
-
-    case kKeyRightBracket:
+        return true;
+    case Input::kKeyCode_RightBracket:
         if (m_BrushRadius < kMaxBrushRadius)
             ++m_BrushRadius;
         m_BrushGizmo.BrushRadius = m_BrushRadius;
-        break;
-
-    case kKey1:
+        return true;
+    case Input::kKeyCode_1:
         m_Mode = NavGridBrushMode::Cost;
-        break;
-
-    case kKey2:
+        return true;
+    case Input::kKeyCode_2:
         m_Mode = NavGridBrushMode::Block;
-        break;
-
-    case kKey3:
+        return true;
+    case Input::kKeyCode_3:
         m_Mode = NavGridBrushMode::Unblock;
-        break;
+        return true;
+    default:
+        return false;
     }
 }
 

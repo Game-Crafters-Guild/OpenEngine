@@ -1,9 +1,10 @@
 #include "UIAccentStyleHelper.h"
 
-#include <cstdio>
-
+#include "Types/ColorUtils.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIStyle.h"
+
+#include <string>
 
 namespace GameEngine
 {
@@ -80,60 +81,29 @@ uint32_t CalculatePickerPressedColor(uint32_t argb)
 
 std::string GenerateAccentColorCSS(uint32_t accentColor)
 {
-    const uint8_t r = (accentColor >> 16) & 0xFF;
-    const uint8_t g = (accentColor >> 8) & 0xFF;
-    const uint8_t b = accentColor & 0xFF;
-
-    const uint32_t hoverColor = CalculateHoverColor(accentColor);
-    const uint32_t pressedColor = CalculatePressedColor(accentColor);
-    const uint32_t pickerColor = CalculatePickerColor(accentColor);
-    const uint32_t pickerHoverColor = CalculatePickerHoverColor(accentColor);
-    const uint32_t pickerPressedColor = CalculatePickerPressedColor(accentColor);
-
-    const uint8_t rHover = (hoverColor >> 16) & 0xFF;
-    const uint8_t gHover = (hoverColor >> 8) & 0xFF;
-    const uint8_t bHover = hoverColor & 0xFF;
-    const uint8_t rPressed = (pressedColor >> 16) & 0xFF;
-    const uint8_t gPressed = (pressedColor >> 8) & 0xFF;
-    const uint8_t bPressed = pressedColor & 0xFF;
-    const uint8_t rPicker = (pickerColor >> 16) & 0xFF;
-    const uint8_t gPicker = (pickerColor >> 8) & 0xFF;
-    const uint8_t bPicker = pickerColor & 0xFF;
-    const uint8_t rPickerHover = (pickerHoverColor >> 16) & 0xFF;
-    const uint8_t gPickerHover = (pickerHoverColor >> 8) & 0xFF;
-    const uint8_t bPickerHover = pickerHoverColor & 0xFF;
-    const uint8_t rPickerPressed = (pickerPressedColor >> 16) & 0xFF;
-    const uint8_t gPickerPressed = (pickerPressedColor >> 8) & 0xFF;
-    const uint8_t bPickerPressed = pickerPressedColor & 0xFF;
+    using ColorUtils::FormatHexColor;
+    using ColorUtils::HexColorForm;
+    const std::string accentRgb = std::to_string((accentColor >> 16) & 0xFF) + ", " +
+                                  std::to_string((accentColor >> 8) & 0xFF) + ", " +
+                                  std::to_string(accentColor & 0xFF);
+    const std::string accentHex = FormatHexColor(accentColor, HexColorForm::Rgb);
 
     // Only the :root token overrides are dynamic. Every accent-driven rule
     // lives in the static theme stylesheets and consumes these variables
     // (tokens.css declares the defaults), so changing the accent is a
     // variable redefinition, never a second copy of the rules.
-    char cssText[1024];
-    std::snprintf(cssText, sizeof(cssText),
-        ":root { "
-        "--ui_color_accent: #%02X%02X%02X; "
-        "--ui_color_accent_highlight: rgba(%d, %d, %d, 0.3); "
-        "--ui_color_accent_translucent: rgba(%d, %d, %d, 0.2); "
-        "--ui_color_accent_blue: #%02X%02X%02X; "
-        "--ui_color_accent_blue_hover: #%02X%02X%02X; "
-        "--ui_color_accent_blue_pressed: #%02X%02X%02X; "
-        "--ui_color_picker_accent: #%02X%02X%02X; "
-        "--ui_color_picker_accent_hover: #%02X%02X%02X; "
-        "--ui_color_picker_accent_pressed: #%02X%02X%02X; "
-        "}",
-        r, g, b,                                    // --ui_color_accent
-        r, g, b,                                    // --ui_color_accent_highlight
-        r, g, b,                                    // --ui_color_accent_translucent
-        r, g, b,                                    // --ui_color_accent_blue
-        rHover, gHover, bHover,                     // --ui_color_accent_blue_hover
-        rPressed, gPressed, bPressed,               // --ui_color_accent_blue_pressed
-        rPicker, gPicker, bPicker,                  // --ui_color_picker_accent
-        rPickerHover, gPickerHover, bPickerHover,   // --ui_color_picker_accent_hover
-        rPickerPressed, gPickerPressed, bPickerPressed); // --ui_color_picker_accent_pressed
-
-    return std::string(cssText);
+    return ":root { "
+           "--ui_color_accent: " + accentHex + "; "
+           "--ui_color_accent_highlight: rgba(" + accentRgb + ", 0.3); "
+           "--ui_color_accent_translucent: rgba(" + accentRgb + ", 0.2); "
+           "--ui_color_accent_tool_active: rgba(" + accentRgb + ", 0.5); "
+           "--ui_color_accent_blue: " + accentHex + "; "
+           "--ui_color_accent_blue_hover: " + FormatHexColor(CalculateHoverColor(accentColor), HexColorForm::Rgb) + "; "
+           "--ui_color_accent_blue_pressed: " + FormatHexColor(CalculatePressedColor(accentColor), HexColorForm::Rgb) + "; "
+           "--ui_color_picker_accent: " + FormatHexColor(CalculatePickerColor(accentColor), HexColorForm::Rgb) + "; "
+           "--ui_color_picker_accent_hover: " + FormatHexColor(CalculatePickerHoverColor(accentColor), HexColorForm::Rgb) + "; "
+           "--ui_color_picker_accent_pressed: " + FormatHexColor(CalculatePickerPressedColor(accentColor), HexColorForm::Rgb) + "; "
+           "}";
 }
 
 std::shared_ptr<Stylesheet> BuildAccentColorStylesheet(uint32_t accentColor)

@@ -88,6 +88,7 @@ layout(std140, set = 0, binding = 5) uniform DDGIVolumeParams
     vec4 uParams0;        // x=minCellWS, y=normalBiasScale, z=hysteresis(unused here), w=intensity(unused here)
     uvec4 uDispatch0;     // x=probeBase, y=raysPerProbe, z=frameIndex, w=lightCount
     vec4 uParams1;        // x=radianceClamp, y=chebyshevStrength, z=skyScale, w=classifyStrength
+    ivec4 uGridMinCell;   // xyz = world cell of uGridMinWS (GE_DDGIGridInfo.minCell)
     uvec4 uSwScene;       // x=tlasNodeCount, y=instanceBase, z=tlasBase (both float-element offsets), w=unused
 } DDGIParams;
 
@@ -128,6 +129,7 @@ GE_DDGIGridInfo GE_DDGIBuildGridInfo()
 {
     GE_DDGIGridInfo g;
     g.gridMinWS = DDGIParams.uGridMinWS.xyz;
+    g.minCell = DDGIParams.uGridMinCell.xyz;
     g.gridSizeWS = DDGIParams.uGridSizeWS.xyz;
     g.probeCount = DDGIParams.uProbeCount.xyz;
     g.probeTotal = DDGIParams.uProbeCount.w;

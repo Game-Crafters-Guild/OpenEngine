@@ -5,6 +5,7 @@
 #include "PageStreaming/PageStore/PageStoreReader.h"
 
 #include "FileSystem/FileSystem.h"
+#include "Types/PathUtils.h"
 
 #include <optional>
 #include <system_error>
@@ -25,8 +26,8 @@ std::vector<std::filesystem::path> StoresOf(const std::filesystem::path& directo
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(directory, ec))
     {
-        const std::string name = entry.path().filename().string();
-        if (entry.path().extension() == kStoreExtension && name.compare(0, prefix.size(), prefix) == 0)
+        const std::string name = PathToUtf8(entry.path().filename());
+        if (entry.path().extension() == kStoreExtension && name.starts_with(prefix))
             stores.push_back(entry.path());
     }
     return stores;
@@ -43,8 +44,8 @@ bool IsCurrentStore(const std::filesystem::path& store, uint64 key)
 }
 
 std::string ResolveIdentity(const std::filesystem::path& directory, const GUID& asset, const HeightCookSource& source,
-                            AssetIOService* io, const std::atomic<bool>* cancel, HeightCookProgress* progress,
-                            HeightSourceIdentity& out)
+                            FileSystem::FileReadQueue* reads, const std::atomic<bool>* cancel,
+                            HeightCookProgress* progress, HeightSourceIdentity& out)
 {
     const std::optional<HeightSourceIdentity> memo = ReadHeightSourceMemo(directory, asset, source.File);
     if (memo && memo->SamplesX == source.SamplesX && memo->SamplesZ == source.SamplesZ)
@@ -52,7 +53,7 @@ std::string ResolveIdentity(const std::filesystem::path& directory, const GUID& 
         out = *memo;
         return {};
     }
-    if (std::string reason = ScanHeightSource(source, io, out, cancel, progress); !reason.empty())
+    if (std::string reason = ScanHeightSource(source, reads, out, cancel, progress); !reason.empty())
         return reason;
     WriteHeightSourceMemo(directory, asset, source.File, out);
     return {};
@@ -67,7 +68,7 @@ HeightStoreCache::HeightStoreCache(std::filesystem::path directory)
 
 HeightStoreCache::Result HeightStoreCache::Ensure(const GUID& asset, const std::filesystem::path& source, uint32 samplesX,
                                                   uint32 samplesZ, JobSystem::WorkStealingThreadPool* pool,
-                                                  AssetIOService* io, const std::atomic<bool>* cancel,
+                                                  FileSystem::FileReadQueue* reads, const std::atomic<bool>* cancel,
                                                   HeightCookProgress* progress) const
 {
     Result result;
@@ -78,7 +79,7 @@ HeightStoreCache::Result HeightStoreCache::Ensure(const GUID& asset, const std::
     std::filesystem::create_directories(m_Directory, ec);
     if (progress)
         progress->RowsTotal.store(2ull * request.Source.SamplesZ);
-    if (result.Error = ResolveIdentity(m_Directory, asset, request.Source, io, cancel, progress, request.Identity);
+    if (result.Error = ResolveIdentity(m_Directory, asset, request.Source, reads, cancel, progress, request.Identity);
         !result.Error.empty())
         return result;
     if (progress)
@@ -99,7 +100,7 @@ HeightStoreCache::Result HeightStoreCache::Ensure(const GUID& asset, const std::
             break;
         }
     request.Pool = pool;
-    request.Io = io;
+    request.Reads = reads;
     request.Cancel = cancel;
     request.Progress = progress;
     const HeightCookResult cook = CookHeightPageStore(request);

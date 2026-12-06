@@ -21,15 +21,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <vector>
 
 #include "CBTTerrain/CBTInstance.h"
 #include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/CBTPlanetShading.h" // SphereCornerOccluded (horizon oracle mirror)
-#include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Core/CommandList.h"
 #include "CBTTestHarness.h"
 
@@ -59,24 +58,25 @@ struct Proj
     double Px = 0.0, Py = 0.0, W = 0.0;
     bool InFront = false;
 };
-Proj ProjectPix(const float* m, double x, double y, double z, double sw, double sh)
+Proj ProjectPix(const float* m, const GameEngine::Mathematics::WorldPosition& c, double sw, double sh)
 {
     Proj r;
-    r.W = static_cast<double>(m[3]) * x + m[7] * y + m[11] * z + m[15];
+    r.W = static_cast<double>(m[3]) * c.X + m[7] * c.Y + m[11] * c.Z + m[15];
     if (r.W <= 1e-5)
         return r;
-    const double cx = static_cast<double>(m[0]) * x + m[4] * y + m[8] * z + m[12];
-    const double cy = static_cast<double>(m[1]) * x + m[5] * y + m[9] * z + m[13];
+    const double cx = static_cast<double>(m[0]) * c.X + m[4] * c.Y + m[8] * c.Z + m[12];
+    const double cy = static_cast<double>(m[1]) * c.X + m[5] * c.Y + m[9] * c.Z + m[13];
     r.Px = (cx / r.W * 0.5 + 0.5) * sw;
     r.Py = (cy / r.W * 0.5 + 0.5) * sh;
     r.InFront = true;
     return r;
 }
 
-// Mirror of CBT_TriangleInFrustum (cbt_layout.glsl): Gribb-Hartmann planes from the column-major
-// world->clip rows; culls only when all three corners fall strictly outside one plane.
-bool TriInFrustum(const float* m, const std::array<double, 3>& a, const std::array<double, 3>& b,
-                  const std::array<double, 3>& c)
+// CBT_TriangleInFrustum's rule on the rows of FrustumPlanesFromViewProjection, in double: the engine has
+// no four-component double vector, so the rows stay here.
+// A triangle is out only when all three corners are outside one plane.
+bool TriInFrustum(const float* m, const GameEngine::Mathematics::WorldPosition& a,
+                  const GameEngine::Mathematics::WorldPosition& b, const GameEngine::Mathematics::WorldPosition& c)
 {
     const std::array<double, 4> r0 = {m[0], m[4], m[8], m[12]};
     const std::array<double, 4> r1 = {m[1], m[5], m[9], m[13]};
@@ -86,13 +86,13 @@ bool TriInFrustum(const float* m, const std::array<double, 3>& a, const std::arr
                                                     {r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]},
                                                     {r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]},
                                                     {r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]},
-                                                    {r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]},
-                                                    {r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]}}};
+                                                    {r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]},
+                                                    {r2[0], r2[1], r2[2], r2[3]}}};
     for (const auto& pl : planes)
     {
-        const double da = pl[0] * a[0] + pl[1] * a[1] + pl[2] * a[2] + pl[3];
-        const double db = pl[0] * b[0] + pl[1] * b[1] + pl[2] * b[2] + pl[3];
-        const double dc = pl[0] * c[0] + pl[1] * c[1] + pl[2] * c[2] + pl[3];
+        const double da = pl[0] * a.X + pl[1] * a.Y + pl[2] * a.Z + pl[3];
+        const double db = pl[0] * b.X + pl[1] * b.Y + pl[2] * b.Z + pl[3];
+        const double dc = pl[0] * c.X + pl[1] * c.Y + pl[2] * c.Z + pl[3];
         if (da < 0.0 && db < 0.0 && dc < 0.0)
             return false;
     }
@@ -104,15 +104,6 @@ double TriAreaPx(const Proj& p0, const Proj& p1, const Proj& p2)
     const double ux = p1.Px - p0.Px, uy = p1.Py - p0.Py;
     const double vx = p2.Px - p0.Px, vy = p2.Py - p0.Py;
     return 0.5 * std::abs(ux * vy - uy * vx);
-}
-
-CBTFrameParams SphereParams(float radius, float reliefAmp, float reliefFreq)
-{
-    CBTFrameParams p{};
-    p.PlanetParams[0] = radius;
-    p.PlanetParams[1] = reliefAmp;
-    p.PlanetParams[2] = reliefFreq;
-    return p;
 }
 } // namespace
 
@@ -162,11 +153,10 @@ TEST_F(CBTDemandAuditTest, SplitDemandHistogramAtSurfacePose)
     ASSERT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
     ASSERT_TRUE(instance.InitializeRoots(kDomainSpherical));
 
-    const float radius = 2000.0f;
-    const float amp = 60.0f, freq = 6.0f;
+    const float radius = kShippedTestPlanet.RadiusM;
+    const float amp = kShippedTestPlanet.ReliefAmplitudeM;
     const float finalAlt = 150.0f;
     const double reliefFloor = radius - kReliefEnvelope * amp; // conservative horizon floor (1910 m)
-    const Matrix4x4 proj = MakePerspectiveLH_ZO_ReverseZ(1.2f, 16.0f / 9.0f, 0.05f, 20000.0f);
     const uint32_t cap = kSphereBaseDepth + kMaxDecodeSubdiv;
     const double kSplitPx = 8.0, kMergePx = 4.0;
     const double kScreenW = 1600.0, kScreenH = 900.0;
@@ -176,23 +166,16 @@ TEST_F(CBTDemandAuditTest, SplitDemandHistogramAtSurfacePose)
     const double kAreaOurs = (kSplitPx * kSplitPx) / 4.0; // 16 px^2
     const double kAreaRef = 49.0;
 
-    CBTFrameParams p = SphereParams(radius, amp, freq);
-    p.PlanetParams[3] = 4.0f;
-    p.Screen[0] = static_cast<float>(kScreenW);
-    p.Screen[1] = static_cast<float>(kScreenH);
-    p.Screen[2] = static_cast<float>(kSplitPx);
-    p.Screen[3] = static_cast<float>(kMergePx);
-    p.TerrainOrigin[2] = static_cast<float>(cap);
+    CBTFrameParams p{};
+    WritePlanet(p, kShippedTestPlanet);
 
     CBTClassifyDesc classify{};
     classify.Mode = kClassifyScreenSpace;
     classify.TargetDepth = cap;
 
     auto poseAt = [&](float alt) {
-        const Vector3 eye(0.0f, 0.0f, -(radius + alt));
-        const Matrix4x4 vp = proj * MakeLookAtLH(eye, Vector3(0, 0, 0), Vector3(0, 1, 0));
-        std::memcpy(p.ViewProjRel, &vp.GetGLM()[0][0], sizeof(p.ViewProjRel));
-        p.CameraPos[0] = eye.x; p.CameraPos[1] = eye.y; p.CameraPos[2] = eye.z; p.CameraPos[3] = 1.0f;
+        WriteCameraFrame(p, {Vector3(0.0f, 0.0f, -(radius + alt)), Vector3(0, 0, 0), Vector3(0, 1, 0), 1.2f, 0.05f,
+                             20000.0f, static_cast<float>(kSplitPx), cap});
     };
 
     constexpr uint32_t kDescend = 160u;
@@ -234,16 +217,13 @@ TEST_F(CBTDemandAuditTest, SplitDemandHistogramAtSurfacePose)
                            (static_cast<uint64_t>(heap[slot * 2u + 1u]) << 32);
         const uint32_t depth = HeapDepth(h);
 
-        auto corner = [&](uint32_t k) {
-            double world[3];
-            ReadCornerWorld(verts, slot, k, world);
-            return std::array<double, 3>{world[0], world[1], world[2]};
-        };
-        const std::array<double, 3> c0 = corner(0), c1 = corner(1), c2 = corner(2);
+        const GameEngine::Mathematics::WorldPosition c0 = ReadCornerWorld(verts, slot, 0u);
+        const GameEngine::Mathematics::WorldPosition c1 = ReadCornerWorld(verts, slot, 1u);
+        const GameEngine::Mathematics::WorldPosition c2 = ReadCornerWorld(verts, slot, 2u);
 
         // Screen-space metric on the split edge (corner0, corner2) — the exact Kernel_Classify path.
-        const Proj q0 = ProjectPix(p.ViewProjRel, c0[0], c0[1], c0[2], kScreenW, kScreenH);
-        const Proj q2 = ProjectPix(p.ViewProjRel, c2[0], c2[1], c2[2], kScreenW, kScreenH);
+        const Proj q0 = ProjectPix(p.ViewProjRel, c0, kScreenW, kScreenH);
+        const Proj q2 = ProjectPix(p.ViewProjRel, c2, kScreenW, kScreenH);
         bool wSplit = false, wMerge = false;
         double edgePx = 0.0;
         const bool behind = !q0.InFront || !q2.InFront;
@@ -262,8 +242,8 @@ TEST_F(CBTDemandAuditTest, SplitDemandHistogramAtSurfacePose)
 
         // Category flags (independent of the split decision).
         const bool inFrustum = TriInFrustum(p.ViewProjRel, c0, c1, c2);
-        auto occ = [&](const std::array<double, 3>& c) {
-            return SphereCornerOccluded({float(c[0]), float(c[1]), float(c[2])},
+        auto occ = [&](const GameEngine::Mathematics::WorldPosition& c) {
+            return SphereCornerOccluded({float(c.X), float(c.Y), float(c.Z)},
                                         {p.CameraPos[0], p.CameraPos[1], p.CameraPos[2]},
                                         float(reliefFloor));
         };
@@ -276,7 +256,7 @@ TEST_F(CBTDemandAuditTest, SplitDemandHistogramAtSurfacePose)
 
         // Area demand (reference metric): project all three corners; a fully-in-front triangle whose
         // projected area exceeds the target wants to split. A behind/foreshortened triangle has ~0 area.
-        const Proj q1 = ProjectPix(p.ViewProjRel, c1[0], c1[1], c1[2], kScreenW, kScreenH);
+        const Proj q1 = ProjectPix(p.ViewProjRel, c1, kScreenW, kScreenH);
         double areaPx = 0.0;
         if (q0.InFront && q1.InFront && q2.InFront)
             areaPx = TriAreaPx(q0, q1, q2);

@@ -3,6 +3,7 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Mathematics/Types.h"
+#include "Mathematics/WorldPosition.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -40,8 +41,8 @@ public:
         AssetManager* assets,
         const std::string& slug,
         const std::string& assetType,
-        const Mathematics::Vector3& worldPos,
-        const Mathematics::Vector3& cameraPos,
+        const Mathematics::WorldPosition& worldPos,
+        const Mathematics::WorldPosition& cameraPos,
         const std::filesystem::path& thumbnailPath = {},
         ECS::EntityHandle parent = {},
         bool addPlaceholderComponent = true);

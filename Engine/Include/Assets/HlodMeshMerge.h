@@ -16,6 +16,7 @@
 // of scope — eligibility already excludes skinned members.
 
 #include "AssetCore/GUID.h"
+#include "Mathematics/Matrix4x4.h"
 #include "Types/Types.h"
 
 #include <cstdint>
@@ -32,11 +33,7 @@ struct MergeMember {
     const Mesh* Source = nullptr;   // member submesh (LOD0 vertices + ExtraLODs)
     GUID   MaterialGuid;            // resolved runtime material identity (group key)
     uint32 ChosenLod = 0u;         // which LOD's index buffer to bake (coarsest)
-    float  Transform[16] = {       // cluster-relative world matrix (column-major)
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f};
+    Mathematics::Matrix4x4 Transform; // cluster-relative world matrix
 };
 
 // The baked proxy: one Mesh per distinct material GUID (in ascending GUID order

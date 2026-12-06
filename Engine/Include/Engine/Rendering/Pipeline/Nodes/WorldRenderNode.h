@@ -4,6 +4,11 @@
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/Core/RenderGraph/RGBarrier.h"
 
+namespace GameEngine::Rendering
+{
+struct WorldPassViewState;
+} // namespace GameEngine::Rendering
+
 // Explicit imports from the Rendering module (CodingStyle: no namespace-scope using-directives in headers).
 namespace GameEngine::Engine::Renderer
 {
@@ -19,18 +24,24 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // compiles match the keywords the world draw will actually request.
 Rendering::MaterialKeyword ParseWorldPassKeywords(const std::string& passJson);
 
-// The keywords a view's world pass takes from the view's state, added to the pass's `passKeywords`:
-// GTAO, HeightFog (needs `heightFogParamsPublished`), DDGI and ParallaxStepsView. The world pass and a
-// paused view's warm keys both use this. The reflection and shadow keywords come from their own passes.
-Rendering::MaterialKeyword WorldPassViewKeywords(Engine::Renderer::RenderServices& services,
-                                                 const Rendering::ViewDesc& view,
-                                                 Rendering::MaterialKeyword passKeywords,
-                                                 bool heightFogParamsPublished);
+// The sky light keyword of a colour pass with `passKeywords` in `view` (decided once per frame per view by
+// ImageBasedLightingFeature::DecideSkyLightPassKeyword); None without the feature. Each IBL colour pass asks it.
+Rendering::MaterialKeyword DecideViewSkyLightKeyword(Engine::Renderer::RenderServices& services,
+                                                     const Rendering::ViewDesc& view,
+                                                     Rendering::MaterialKeyword passKeywords);
 
-// The keywords that WorldPassViewKeywords sets from the view's state.
-inline constexpr Rendering::MaterialKeyword kWorldPassViewStateKeywords =
-    Rendering::MaterialKeyword::GTAO | Rendering::MaterialKeyword::HeightFog | Rendering::MaterialKeyword::DDGI |
-    Rendering::MaterialKeyword::ParallaxStepsView;
+// The planet light's share of the sky light of view `viewId` this frame, 0 to 1, for its ViewParams (decided by
+// ImageBasedLightingFeature::DecideSkyLightViewShare in the keyword's frame, on the animation clock); 0 without
+// the feature.
+float DecideViewSkyLightShare(Engine::Renderer::RenderServices& services, Rendering::ViewId viewId);
+
+// The state of `view` that adds keywords to a world pass with `passKeywords`: AO, height fog (needs
+// `heightFogParamsPublished`), DDGI and sky light (IBL passes only), and the Parallax steps view. Reflections stay
+// off: the caller sets them from the reflection slices, then forms the key with Rendering::ComposeWorldPassViewKeywords.
+Rendering::WorldPassViewState ReadWorldPassViewState(Engine::Renderer::RenderServices& services,
+                                                     const Rendering::ViewDesc& view,
+                                                     Rendering::MaterialKeyword passKeywords,
+                                                     bool heightFogParamsPublished);
 
 // Per-view node that schedules the standard world/entities pass for each active view.
 // Parses optional "keywords" from .rendergraph JSON to inject pass-level shader
@@ -42,7 +53,7 @@ class WorldRenderNode final : public IRenderPipelineNode
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void DeclareForView(ViewDeclare& d) override;
-    void RequestPausedViewPipelines(const PausedViewPrewarm& prewarm) override;
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
     std::string m_Id;

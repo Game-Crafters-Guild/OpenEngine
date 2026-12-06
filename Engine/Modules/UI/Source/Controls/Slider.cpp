@@ -11,6 +11,7 @@
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/ResolvedStyle.h"
 #include "UI/StyleProperties.h"
+#include "UI/UIManager.h"
 #include "UI/UIPrimitive.h"
 #include "UI/UIStyle.h"
 #ifdef _DEBUG
@@ -58,11 +59,8 @@ uint32_t TrackColor(const ResolvedStyle& style, StringId var)
 void CommitThumbRect(UIElement* thumb, float absX, float absY, float w, float h,
                      float parentX, float parentY)
 {
-    // Pure moves take the position-only fast path: layout dirt here converts
-    // every drag/scroll tick into a full Yoga solve, which is exactly what
-    // drain-only frames exist to avoid. The stale window the fast path used to
-    // leak (its post-solve patch never runs on quiet frames) is closed by the
-    // direct rect commit below, not by forcing solves.
+    // A pure move takes the position-only fast path: layout dirt here makes every drag tick a full Yoga solve.
+    // The direct rect commit below keeps the thumb at its rect on frames that run no solve.
     const bool sizeChanged =
         thumb->GetLayoutWidth() != w || thumb->GetLayoutHeight() != h;
     UI::Layout::SetAbsolutePosition(*thumb,
@@ -109,20 +107,53 @@ Slider::Slider()
     if (m_LowThumb)
         m_LowThumb->AddClass("hidden");
 
-    // Reset range drag session when mouse is released so next click starts fresh.
-    auto endDragSession = [this](UIEvent& /*e*/)
+    RegisterEventHandler(kEventMouseUp, [this](UIEvent&) { EndPointerDrag(); });
+    RegisterEventHandler(kEventMouseCancel, [this](UIEvent& e) { OnPointerCancel(e.CancelCause); });
+}
+
+void Slider::OnPointerCancel(PointerCancelCause cause)
+{
+    // An ended pointer stream ends the drag on the value it reached, as a release does.
+    if (cause == PointerCancelCause::PointerStreamEnded)
+        EndPointerDrag();
+    else
+        CancelPointerDrag();
+}
+
+void Slider::EndPointerDrag()
+{
+    // The range session resets so the next click starts fresh.
+    m_RangeDragSessionActive = false;
+    if (m_PendingCommittedValueNotifications)
     {
-        m_RangeDragSessionActive = false;
-        if (m_PendingCommittedValueNotifications)
-        {
-            NotifyValueChanged();
-            m_PendingCommittedValueNotifications = false;
-        }
-    };
-    RegisterEventHandler(kEventMouseUp, endDragSession);
-    // A pointer that leaves the surface mid-drag ends the session on the value it
-    // reached, the same as a release would.
-    RegisterEventHandler(kEventMouseCancel, endDragSession);
+        NotifyValueChanged();
+        m_PendingCommittedValueNotifications = false;
+    }
+}
+
+void Slider::CancelPointerDrag()
+{
+    m_RangeDragSessionActive = false;
+    if (!m_PendingCommittedValueNotifications)
+        return;
+    m_PendingCommittedValueNotifications = false;
+    // The setters clamp and quantize, so a range or step change during the drag keeps the value in the domain.
+    if (m_IsRange)
+        SetRangeValuesWithoutNotify(m_DragStartRangeStart, m_DragStartValue);
+    else
+        SetValueWithoutNotify(m_DragStartValue);
+    MarkDirty(LayoutDirty | VisualDirty);
+    UpdateThumbLayout();
+    if (!NotifyCancelled())
+        NotifyValueChanged();
+}
+
+bool Slider::NotifyCancelled()
+{
+    if (!m_OnCancel)
+        return false;
+    m_OnCancel();
+    return true;
 }
 
 void Slider::SetTrackPaddingPx(float px)
@@ -336,15 +367,20 @@ void Slider::SetRangeStart(float value)
 
 void Slider::SetRangeValues(float start, float end)
 {
+    SetRangeValuesWithoutNotify(start, end);
+    NotifyValueChanging();
+    NotifyValueChanged();
+}
+
+void Slider::SetRangeValuesWithoutNotify(float start, float end)
+{
     const float lo = QuantizeToStep(ClampToDomain(std::min(start, end)));
     const float hi = QuantizeToStep(ClampToDomain(std::max(start, end)));
 
     m_IsRange = true;
     m_RangeStart = lo;
-    Field<float>::SetValue(hi);
+    Field<float>::SetValueWithoutNotify(hi);
     MarkDirty(LayoutDirty | VisualDirty);
-    NotifyValueChanging();
-    NotifyValueChanged();
 }
 
 void Slider::SetValue(const float& v)
@@ -761,6 +797,8 @@ void Slider::OnPointerDown(float mouseX, float mouseY,
     const float hi = GetDomainMax();
     if (hi <= lo)
         return;
+    m_DragStartValue = GetValue();
+    m_DragStartRangeStart = m_RangeStart;
 
     float t;
     float trackX, trackW, trackY, trackH;
@@ -982,6 +1020,10 @@ void Slider::OnPointerDrag(float mouseX, float mouseY,
     const float hi = GetDomainMax();
     if (hi <= lo)
         return;
+    // Each pointer update of the capture asks that Escape cancels it (CancelPointerDrag). The first
+    // update comes on the frame after the press, also when the pointer did not move.
+    if (UIManager* owner = GetOwnerManager())
+        owner->CancelCaptureOnEscape();
 
     float t;
     const float pad = GetTrackPaddingPx();

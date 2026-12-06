@@ -35,10 +35,12 @@ using ClearTexel = std::array<uint8_t, kMaxClearTexelBytes>;
 
 namespace ClearTexelDetail
 {
+// The product is in double: a float times a maximum of up to 16 bits is exact there, so the round
+// sees the true value. In float, 0.7f * 65535 rounds up to the tie 45874.5 and stores one step high.
 inline uint32_t Unorm(float value, uint32_t bits)
 {
-    const float maxValue = static_cast<float>((1u << bits) - 1u);
-    return static_cast<uint32_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * maxValue));
+    const double maxValue = static_cast<double>((1u << bits) - 1u);
+    return static_cast<uint32_t>(std::lround(std::clamp(static_cast<double>(value), 0.0, 1.0) * maxValue));
 }
 
 template <typename T>
@@ -121,13 +123,15 @@ uint32_t EncodeFloats(const float rgba[4], uint32_t channels, ClearTexel& out)
 }
 } // namespace ClearTexelDetail
 
-// Writes one texel of `rgba` in `format` to `out` and returns its size in
+// Writes one texel of `color` in `format` to `out` and returns its size in
 // bytes, or 0 for a format this cannot encode (depth/stencil, block
 // compressed, formats without a Metal equivalent).
-inline uint32_t EncodeClearTexel(TextureFormat format, const float rgba[4], ClearTexel& out)
+inline uint32_t EncodeClearTexel(TextureFormat format, const ColorLinear& color, ClearTexel& out)
 {
     using namespace ClearTexelDetail;
     out.fill(0);
+    // The encoders take the channels in RGBA order.
+    const float rgba[4] = {color.r, color.g, color.b, color.a};
 
     switch (format)
     {
@@ -161,6 +165,9 @@ inline uint32_t EncodeClearTexel(TextureFormat format, const float rgba[4], Clea
         for (uint32_t i = 0; i < 4; ++i)
             Store(out, i, static_cast<uint16_t>(Unorm(rgba[i], 16)));
         return 8;
+    case TextureFormat::R16_UNORM:
+        Store(out, 0, static_cast<uint16_t>(Unorm(rgba[0], 16)));
+        return 2;
     case TextureFormat::R16_FLOAT: return EncodeFloats<uint16_t>(rgba, 1, out);
     case TextureFormat::R16G16_FLOAT: return EncodeFloats<uint16_t>(rgba, 2, out);
     case TextureFormat::R16G16B16A16_FLOAT: return EncodeFloats<uint16_t>(rgba, 4, out);

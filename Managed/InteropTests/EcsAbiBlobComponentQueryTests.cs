@@ -11,7 +11,7 @@ namespace GameEngine.ManagedInteropTests
     /// </summary>
     public class EcsAbiBlobComponentQueryTests
     {
-        private static bool CachedQueryContainsEntity(ulong worldHandle, ulong typeId, uint entityId)
+        private static bool CachedQueryContainsEntity(ulong worldHandle, ulong typeId, Entity entity)
         {
             ulong query = ChunkQueryNative.CreateCachedQuery(worldHandle, new[] { typeId }, ReadOnlySpan<ulong>.Empty);
             try
@@ -22,9 +22,9 @@ namespace GameEngine.ManagedInteropTests
                     ChunkQueryNative.GetArchetypeInfo(query, a, out _, out int chunkCount);
                     for (int c = 0; c < chunkCount; c++)
                     {
-                        foreach (uint id in ChunkQueryNative.GetChunkEntityIds(query, a, c))
+                        foreach (Entity id in ChunkQueryNative.GetChunkEntities(query, a, c))
                         {
-                            if (id == entityId)
+                            if (id == entity)
                                 return true;
                         }
                     }
@@ -60,7 +60,7 @@ namespace GameEngine.ManagedInteropTests
                 return;
             }
 
-            uint e = world.CreateEmptyEntity("EcsAbi.BlobEntity");
+            Entity e = world.CreateEmptyEntity("EcsAbi.BlobEntity");
 
             var payload = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
             try { world.SetComponentBytes(e, blobTypeId, payload); }

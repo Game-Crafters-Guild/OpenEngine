@@ -138,7 +138,7 @@ TEST_F(CancellationTest, CancelQueuedLambdaTaskNeverExecutes) {
     }
     for (auto& handle : handles) {
         EXPECT_TRUE(handle.IsDone());
-        EXPECT_TRUE(handle.HasFailed());
+        EXPECT_TRUE(handle.IsCancelled());
         EXPECT_FALSE(handle.IsCompleted());
     }
 
@@ -284,7 +284,7 @@ TEST_F(CancellationTest, TileStreamingShapeCancelHalfMidFlight) {
         if (cancelWon[idx]) {
             ++cancelled;
             EXPECT_EQ(ran[idx].load(), 0) << "cancelled-not-yet-running job " << i << " executed";
-            EXPECT_TRUE(handles[idx].HasFailed());
+            EXPECT_TRUE(handles[idx].IsCancelled());
             EXPECT_FALSE(handles[idx].IsCompleted());
         } else {
             EXPECT_EQ(ran[idx].load(), 1) << "job " << i << " lost without cancellation";
@@ -324,7 +324,7 @@ TEST_F(CancellationTest, CancelParkedDependentFiresExactlyOnce) {
     EXPECT_TRUE(dependentHandle.Cancel());
     EXPECT_FALSE(dependentHandle.Cancel()); // arbitration already decided
     EXPECT_TRUE(dependentHandle.IsDone());
-    EXPECT_TRUE(dependentHandle.HasFailed());
+    EXPECT_TRUE(dependentHandle.IsCancelled());
     EXPECT_EQ(failureFires.load(), 1);
 
     gate.store(true, std::memory_order_release);
@@ -411,8 +411,8 @@ TEST_F(ShutdownContractTest, ShutdownWakesAllWaiters) {
     EXPECT_FALSE(dependentRan.load(std::memory_order_acquire));
     for (TaskHandle& handle : waitTargets) {
         EXPECT_TRUE(handle.IsDone());
-        EXPECT_TRUE(handle.HasFailed());     // Cancelled reads as failed
-        EXPECT_FALSE(handle.IsCompleted());  // ...and never as completed
+        EXPECT_TRUE(handle.IsCancelled());
+        EXPECT_FALSE(handle.IsCompleted());
     }
     EXPECT_EQ(pool.GetGraphTaskCountForTests(), 0u);
 }
@@ -681,7 +681,7 @@ TEST_F(ShutdownContractTest, DrainedBareTaskWaitingOnQueuedHandleTaskReturns) {
     std::atomic<bool> observedCancelled{false};
     pool.EnqueueWork([victimCopy = victimHandle, &bareReturned, &observedCancelled]() mutable {
         victimCopy.Wait(); // pre-fix: wedges the drain forever
-        observedCancelled.store(victimCopy.HasFailed() && !victimCopy.IsCompleted());
+        observedCancelled.store(victimCopy.IsCancelled());
         bareReturned.store(true, std::memory_order_release);
     });
 
@@ -693,7 +693,7 @@ TEST_F(ShutdownContractTest, DrainedBareTaskWaitingOnQueuedHandleTaskReturns) {
         << "the queued handle task was not cancelled before the bare task ran";
     EXPECT_FALSE(victimRan.load());
     EXPECT_TRUE(victimHandle.IsDone());
-    EXPECT_TRUE(victimHandle.HasFailed());
+    EXPECT_TRUE(victimHandle.IsCancelled());
 }
 
 } // namespace GameEngine::Tests

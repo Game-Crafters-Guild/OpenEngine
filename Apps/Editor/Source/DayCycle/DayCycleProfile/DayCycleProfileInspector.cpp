@@ -7,7 +7,6 @@
 #include "DayCycle/DayCycleEditorServices.h"
 #include "DayCycle/DayCycleProfile/DayCycleProfileControls.h"
 #include "DayCycle/DayCycleRowsHost.h"
-#include "DayCycle/DayCycleSunNow.h"
 #include "DayCycle/DayCycleTrackRows.h"
 #include "DayCycle/DayCycleWindow/DayCycleWindowRegistration.h"
 #include "DayCycle/DayCycleWorkingCopy.h"

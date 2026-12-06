@@ -38,12 +38,12 @@ static_assert(GameEngine::Probe::SoundOptions{}.volume == static_cast<float>(1),
 static_assert(GameEngine::Probe::SoundOptions{}.loudness == GameEngine::Probe::Loudness::Normal, "Probe.SoundOptions.loudness: the default differs from the description");
 static_assert(GameEngine::Probe::SoundOptions{}.layers == static_cast<std::uint32_t>(4294967295ull), "Probe.SoundOptions.layers: the default differs from the description");
 static_assert(GameEngine::Probe::SoundOptions{}.seed == static_cast<std::int64_t>(-3ll), "Probe.SoundOptions.seed: the default differs from the description");
-static_assert(sizeof(GameEngine::Probe::Touch) == 16, "Probe.Touch: the size differs from the description");
+static_assert(sizeof(GameEngine::Probe::Touch) == 24, "Probe.Touch: the size differs from the description");
 static_assert(alignof(GameEngine::Probe::Touch) == 4, "Probe.Touch: the alignment differs from the description");
 static_assert(offsetof(GameEngine::Probe::Touch, self) == 0, "Probe.Touch.self: the offset differs from the description");
-static_assert(offsetof(GameEngine::Probe::Touch, other) == 4, "Probe.Touch.other: the offset differs from the description");
-static_assert(offsetof(GameEngine::Probe::Touch, entering) == 8, "Probe.Touch.entering: the offset differs from the description");
-static_assert(offsetof(GameEngine::Probe::Touch, force) == 12, "Probe.Touch.force: the offset differs from the description");
+static_assert(offsetof(GameEngine::Probe::Touch, other) == 8, "Probe.Touch.other: the offset differs from the description");
+static_assert(offsetof(GameEngine::Probe::Touch, entering) == 16, "Probe.Touch.entering: the offset differs from the description");
+static_assert(offsetof(GameEngine::Probe::Touch, force) == 20, "Probe.Touch.force: the offset differs from the description");
 static_assert(!GameEngine::Probe::Touch{}.self.IsValid(), "Probe.Touch.self: an entity field starts as the invalid entity");
 static_assert(!GameEngine::Probe::Touch{}.other.IsValid(), "Probe.Touch.other: an entity field starts as the invalid entity");
 static_assert(GameEngine::Probe::Touch{}.entering == true, "Probe.Touch.entering: the default differs from the description");
@@ -173,7 +173,7 @@ GE_Result GE_CDECL GetPoseThunk(GameEngine::Mathematics::Matrix4x4* outResult)
     }
 }
 
-GE_Result GE_CDECL GetSpeedThunk(std::uint32_t entity, float* outResult)
+GE_Result GE_CDECL GetSpeedThunk(GE_ECS_Entity entity, float* outResult)
 {
     constexpr const char* kFunction = "Probe.GetSpeed";
     if (outResult == nullptr)
@@ -189,7 +189,7 @@ GE_Result GE_CDECL GetSpeedThunk(std::uint32_t entity, float* outResult)
         ProbeSystem* scriptContext = ::GameEngine::ScriptingAbi::ScriptContext<ProbeSystem>(scriptEngine);
         if (scriptContext == nullptr)
             return ::GameEngine::ScriptingAbi::ContextMissing();
-        *outResult = ::GameEngine::Probe::Script::GetSpeed(*scriptContext, ::GameEngine::ECS::EntityHandle(entity));
+        *outResult = ::GameEngine::Probe::Script::GetSpeed(*scriptContext, ::GameEngine::ECS::EntityHandle::FromBits(entity));
         return GE_Result_Ok;
     }
     catch (const std::exception& error)
@@ -270,7 +270,7 @@ GE_Result GE_CDECL PlayThunk(std::uint64_t sound, const GameEngine::Probe::Sound
     }
 }
 
-GE_Result GE_CDECL PushThunk(std::uint32_t entity, const GameEngine::Mathematics::Vector3* force)
+GE_Result GE_CDECL PushThunk(GE_ECS_Entity entity, const GameEngine::Mathematics::Vector3* force)
 {
     constexpr const char* kFunction = "Probe.Push";
     if (force == nullptr)
@@ -285,7 +285,7 @@ GE_Result GE_CDECL PushThunk(std::uint32_t entity, const GameEngine::Mathematics
         ProbeSystem* scriptContext = ::GameEngine::ScriptingAbi::ScriptContext<ProbeSystem>(scriptEngine);
         if (scriptContext == nullptr)
             return ::GameEngine::ScriptingAbi::ContextMissing();
-        ::GameEngine::Probe::Script::Push(*scriptContext, ::GameEngine::ECS::EntityHandle(entity), *force);
+        ::GameEngine::Probe::Script::Push(*scriptContext, ::GameEngine::ECS::EntityHandle::FromBits(entity), *force);
         return GE_Result_Ok;
     }
     catch (const std::exception& error)
@@ -324,7 +324,7 @@ GE_Result GE_CDECL SetFlagThunk(std::uint8_t on, std::int8_t level, double weigh
     }
 }
 
-GE_Result GE_CDECL SetSpeedThunk(std::uint32_t entity, float speed)
+GE_Result GE_CDECL SetSpeedThunk(GE_ECS_Entity entity, float speed)
 {
     constexpr const char* kFunction = "Probe.SetSpeed";
     try
@@ -337,7 +337,38 @@ GE_Result GE_CDECL SetSpeedThunk(std::uint32_t entity, float speed)
         ProbeSystem* scriptContext = ::GameEngine::ScriptingAbi::ScriptContext<ProbeSystem>(scriptEngine);
         if (scriptContext == nullptr)
             return ::GameEngine::ScriptingAbi::ContextMissing();
-        ::GameEngine::Probe::Script::SetSpeed(*scriptContext, ::GameEngine::ECS::EntityHandle(entity), speed);
+        ::GameEngine::Probe::Script::SetSpeed(*scriptContext, ::GameEngine::ECS::EntityHandle::FromBits(entity), speed);
+        return GE_Result_Ok;
+    }
+    catch (const std::exception& error)
+    {
+        return ::GameEngine::ScriptingAbi::CallFailed(kFunction, error.what());
+    }
+    catch (...)
+    {
+        return ::GameEngine::ScriptingAbi::CallFailed(kFunction, "an exception that is not a std::exception");
+    }
+}
+
+GE_Result GE_CDECL SwapAssetThunk(const GameEngine::GUID* asset, GameEngine::GUID* outResult)
+{
+    constexpr const char* kFunction = "Probe.SwapAsset";
+    if (asset == nullptr)
+        return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, "asset");
+    if (outResult == nullptr)
+        return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, "outResult");
+    *outResult = {};
+    try
+    {
+        ::GameEngine::EngineCore& scriptEngine = ::GameEngine::EngineCore::GetInstance();
+        if (::GameEngine::DllBootstrap::EnsureEngineInitializedFor(scriptEngine) != GE_Result_Ok)
+            return ::GameEngine::ScriptingAbi::EngineNotRunning();
+        if (!::GameEngine::ScriptingAbi::OnEngineMainThreadFor(scriptEngine))
+            return ::GameEngine::ScriptingAbi::RefuseThread(kFunction, ::GameEngine::ScriptingAbi::ThreadRule::Main);
+        ProbeSystem* scriptContext = ::GameEngine::ScriptingAbi::ScriptContext<ProbeSystem>(scriptEngine);
+        if (scriptContext == nullptr)
+            return ::GameEngine::ScriptingAbi::ContextMissing();
+        *outResult = ::GameEngine::Probe::Script::SwapAsset(*scriptContext, *asset);
         return GE_Result_Ok;
     }
     catch (const std::exception& error)
@@ -469,7 +500,7 @@ GE_Result GE_CDECL TryCastThunk(const GameEngine::Mathematics::Vector3* origin, 
     }
 }
 
-GE_Result GE_CDECL TryNearestThunk(const GameEngine::Mathematics::WorldPosition* point, std::uint32_t* outEntity, std::uint8_t* outResult)
+GE_Result GE_CDECL TryNearestThunk(const GameEngine::Mathematics::WorldPosition* point, GE_ECS_Entity* outEntity, std::uint8_t* outResult)
 {
     constexpr const char* kFunction = "Probe.TryNearest";
     if (point == nullptr)
@@ -478,7 +509,7 @@ GE_Result GE_CDECL TryNearestThunk(const GameEngine::Mathematics::WorldPosition*
         return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, "outEntity");
     if (outResult == nullptr)
         return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, "outResult");
-    *outEntity = ::GameEngine::ECS::kInvalidEntity;
+    *outEntity = {};
     *outResult = {};
     try
     {
@@ -492,7 +523,7 @@ GE_Result GE_CDECL TryNearestThunk(const GameEngine::Mathematics::WorldPosition*
             return ::GameEngine::ScriptingAbi::ContextMissing();
         GameEngine::ECS::EntityHandle outEntityValue{};
         *outResult = ::GameEngine::Probe::Script::TryNearest(*scriptContext, *point, outEntityValue) ? 1u : 0u;
-        *outEntity = outEntityValue.id;
+        *outEntity = static_cast<GE_ECS_Entity>(outEntityValue.Bits());
         return GE_Result_Ok;
     }
     catch (const std::exception& error)
@@ -505,7 +536,7 @@ GE_Result GE_CDECL TryNearestThunk(const GameEngine::Mathematics::WorldPosition*
     }
 }
 
-GE_Result GE_CDECL SubscribeTouchedThunk(std::uint32_t scope, const GameEngine::ScriptCallback<GameEngine::Probe::Touch>* callback, std::uint64_t* outResult)
+GE_Result GE_CDECL SubscribeTouchedThunk(GE_ECS_Entity scope, const GameEngine::ScriptCallback<GameEngine::Probe::Touch>* callback, std::uint64_t* outResult)
 {
     constexpr const char* kFunction = "Probe.SubscribeTouched";
     if (callback == nullptr || callback->Invoke == nullptr)
@@ -513,7 +544,7 @@ GE_Result GE_CDECL SubscribeTouchedThunk(std::uint32_t scope, const GameEngine::
     if (outResult == nullptr)
         return ::GameEngine::ScriptingAbi::RefuseNull(kFunction, "outResult");
     *outResult = 0;
-    if (!::GameEngine::ECS::EntityHandle(scope).IsValid())
+    if (!::GameEngine::ECS::EntityHandle::FromBits(scope).IsValid())
         return ::GameEngine::ScriptingAbi::RefuseNoEntity(kFunction, "scope");
     try
     {
@@ -522,7 +553,7 @@ GE_Result GE_CDECL SubscribeTouchedThunk(std::uint32_t scope, const GameEngine::
             return ::GameEngine::ScriptingAbi::EngineNotRunning();
         if (!::GameEngine::ScriptingAbi::OnEngineMainThreadFor(scriptEngine))
             return ::GameEngine::ScriptingAbi::RefuseThread(kFunction, ::GameEngine::ScriptingAbi::ThreadRule::Main);
-        *outResult = ::GameEngine::Probe::Script::SubscribeTouched(::GameEngine::ECS::EntityHandle(scope), *callback);
+        *outResult = ::GameEngine::Probe::Script::SubscribeTouched(::GameEngine::ECS::EntityHandle::FromBits(scope), *callback);
         return GE_Result_Ok;
     }
     catch (const std::exception& error)
@@ -578,6 +609,7 @@ constexpr GE_Probe_Table_v1 kTable{
     &GameEngine::Probe::Script::PushThunk,
     &GameEngine::Probe::Script::SetFlagThunk,
     &GameEngine::Probe::Script::SetSpeedThunk,
+    &GameEngine::Probe::Script::SwapAssetThunk,
     &GameEngine::Probe::Script::SwapLayersThunk,
     &GameEngine::Probe::Script::SwapTintThunk,
     &GameEngine::Probe::Script::ThrowThunk,
@@ -613,7 +645,7 @@ EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_get_pose(GameEngine::Mathematics::Matrix
 {
     return GameEngine::Probe::Script::GetPoseThunk(outResult);
 }
-EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_get_speed(std::uint32_t entity, float* outResult)
+EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_get_speed(GE_ECS_Entity entity, float* outResult)
 {
     return GameEngine::Probe::Script::GetSpeedThunk(entity, outResult);
 }
@@ -625,7 +657,7 @@ EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_play(std::uint64_t sound, const GameEngi
 {
     return GameEngine::Probe::Script::PlayThunk(sound, options, gain, loudness, layers, outResult);
 }
-EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_push(std::uint32_t entity, const GameEngine::Mathematics::Vector3* force)
+EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_push(GE_ECS_Entity entity, const GameEngine::Mathematics::Vector3* force)
 {
     return GameEngine::Probe::Script::PushThunk(entity, force);
 }
@@ -633,9 +665,13 @@ EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_set_flag(std::uint8_t on, std::int8_t le
 {
     return GameEngine::Probe::Script::SetFlagThunk(on, level, weight);
 }
-EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_set_speed(std::uint32_t entity, float speed)
+EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_set_speed(GE_ECS_Entity entity, float speed)
 {
     return GameEngine::Probe::Script::SetSpeedThunk(entity, speed);
+}
+EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_swap_asset(const GameEngine::GUID* asset, GameEngine::GUID* outResult)
+{
+    return GameEngine::Probe::Script::SwapAssetThunk(asset, outResult);
 }
 EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_swap_layers(std::uint32_t layers, std::uint32_t* outResult)
 {
@@ -653,11 +689,11 @@ EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_try_cast(const GameEngine::Mathematics::
 {
     return GameEngine::Probe::Script::TryCastThunk(origin, direction, outHit, maxDistance, outResult);
 }
-EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_try_nearest(const GameEngine::Mathematics::WorldPosition* point, std::uint32_t* outEntity, std::uint8_t* outResult)
+EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_try_nearest(const GameEngine::Mathematics::WorldPosition* point, GE_ECS_Entity* outEntity, std::uint8_t* outResult)
 {
     return GameEngine::Probe::Script::TryNearestThunk(point, outEntity, outResult);
 }
-EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_subscribe_touched(std::uint32_t scope, const GameEngine::ScriptCallback<GameEngine::Probe::Touch>* callback, std::uint64_t* outResult)
+EMSCRIPTEN_KEEPALIVE GE_Result ge_probe_subscribe_touched(GE_ECS_Entity scope, const GameEngine::ScriptCallback<GameEngine::Probe::Touch>* callback, std::uint64_t* outResult)
 {
     return GameEngine::Probe::Script::SubscribeTouchedThunk(scope, callback, outResult);
 }

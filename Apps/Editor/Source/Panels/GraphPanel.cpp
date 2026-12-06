@@ -1,6 +1,7 @@
 #include "Panels/GraphPanel.h"
+#include "Graph/History/GraphSnapshotCommand.h"
 #include "Platform/SystemMetrics.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Panels/ConfirmActionModal.h"
 #include "Panels/SaveSceneChangesModal.h"
@@ -34,6 +35,7 @@
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/Toggle.h"
+#include "Types/FlatSet.h"
 #include "Types/StringUtils.h"
 #include <string_view>
 #include "EditorContextMenu/UIContextMenu.h"
@@ -51,7 +53,6 @@
 #include "Platform/Shell.h"
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -90,9 +91,8 @@ constexpr float kNodePaletteWidth = 220.f;
 constexpr float kNodePaletteMinHeight = 120.f;
 constexpr float kVariablesPanelCollapsedHeight = 48.f;
 /* Wide enough for a whole variable row: name 92 + value 96 + type 82 + spacer 8
-   + two 72px toggle groups, five 6px gaps, and the row's and panel's padding. At
-   420 the Global toggle fell off the right edge. Mirrored by .node-graph-variables
-   in node-graph.css, which this override wins over. */
+   + two 72px toggle groups, five 6px gaps, and the row's and panel's padding.
+   Mirrored by .node-graph-variables in node-graph.css, which this override wins over. */
 constexpr float kVariablesPanelWidth = 480.f;
 constexpr float kVariablesPanelMinHeight = 120.f;
 constexpr float kVariableRowHeight = 44.f;
@@ -260,40 +260,6 @@ bool AreNodeGraphPortTypesCompatible(const std::string& sourceType, const std::s
     return ShaderGraph::ArePortTypesCompatible(sourceType, targetType);
 }
 
-class GraphSnapshotCommand final : public Editor::IEditorCommand
-{
-public:
-    GraphSnapshotCommand(GraphPanel* panel,
-                         std::vector<std::uint8_t> before,
-                         std::vector<std::uint8_t> after,
-                         std::string name)
-        : m_Panel(panel), m_Before(std::move(before)), m_After(std::move(after)), m_Name(std::move(name))
-    {
-    }
-
-    const char* GetName() const override { return m_Name.c_str(); }
-
-    void Do() override
-    {
-        if (m_Panel && !m_After.empty())
-            m_Panel->ApplyGraphSnapshot(m_After);
-    }
-
-    void Undo() override
-    {
-        if (m_Panel && !m_Before.empty())
-            m_Panel->ApplyGraphSnapshot(m_Before);
-    }
-
-    void Redo() override { Do(); }
-
-private:
-    GraphPanel* m_Panel = nullptr;
-    std::vector<std::uint8_t> m_Before;
-    std::vector<std::uint8_t> m_After;
-    std::string m_Name;
-};
-
 void ShiftLayoutSubtree(UIElement* el, float dx, float dy)
 {
     if (!el)
@@ -341,27 +307,18 @@ uint32_t WithAlpha(uint32_t argb, uint32_t alpha)
     return (argb & 0x00FFFFFFu) | ((alpha & 0xFFu) << 24u);
 }
 
-std::string TrimCopy(const std::string& value)
-{
-    auto begin = std::find_if_not(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c) != 0; });
-    auto end = std::find_if_not(value.rbegin(), value.rend(), [](unsigned char c) { return std::isspace(c) != 0; }).base();
-    if (begin >= end)
-        return {};
-    return std::string(begin, end);
-}
-
 bool NodeReferencesGraphVariable(const Graph::Node& node, const std::string& name)
 {
     auto it = node.Parameters.find("variableName");
-    return it != node.Parameters.end() && TrimCopy(it->second.ToString()) == name;
+    return it != node.Parameters.end() && TrimWhitespace(it->second.ToString()) == name;
 }
 
 std::string NormalizeGraphVariableType(const std::string& type)
 {
-    static const std::unordered_set<std::string> kTypes = {
+    static constexpr std::string_view kTypes[] = {
         "bool", "float", "int", "string", "float2", "float3", "float4"
     };
-    return kTypes.count(type) ? type : std::string("float");
+    return std::ranges::find(kTypes, type) != std::end(kTypes) ? type : std::string("float");
 }
 
 std::string FormatGraphVariableFloat(float value)
@@ -881,7 +838,7 @@ std::string NormalizeGraphVariableValue(const std::string& type, const std::stri
     const std::string normalized = NormalizeGraphVariableType(type);
     if (normalized == "bool")
     {
-        const std::string lower = ToLowerAscii(TrimCopy(value));
+        const std::string lower = ToLowerAscii(TrimWhitespaceView(value));
         return (lower == "true" || lower == "1" || lower == "yes" || lower == "on") ? "true" : "false";
     }
     if (normalized == "int")
@@ -1530,12 +1487,7 @@ void GraphPanel::ApplyVariablesPanelBounds()
 bool GraphPanel::MatchSearch(const std::string& displayName, const std::string& typeId,
                                   const std::string& search)
 {
-    if (search.empty())
-        return true;
-    const std::string q = ToLowerAscii(search);
-    const std::string d = ToLowerAscii(displayName);
-    const std::string t = ToLowerAscii(typeId);
-    return d.find(q) != std::string::npos || t.find(q) != std::string::npos;
+    return ContainsIgnoreCase(displayName, search) || ContainsIgnoreCase(typeId, search);
 }
 
 void GraphPanel::RebuildPalette()
@@ -1727,15 +1679,15 @@ std::uint64_t GraphPanel::NextGraphVariableCreatedOrder() const
 
 void GraphPanel::AssignMissingVariableCreatedOrders()
 {
-    std::unordered_set<std::uint64_t> seen;
+    FlatSet<std::uint64_t> seen;
     std::uint64_t next = 0;
     for (auto& variable : m_Model.Variables)
     {
-        while (seen.count(next))
+        while (seen.Contains(next))
             ++next;
-        if (seen.count(variable.CreatedOrder))
+        if (seen.Contains(variable.CreatedOrder))
             variable.CreatedOrder = next;
-        seen.insert(variable.CreatedOrder);
+        seen.Insert(variable.CreatedOrder);
     }
 }
 
@@ -1834,7 +1786,10 @@ void GraphPanel::ShowVariablesSortContextMenu(float screenX, float screenY)
 
 bool GraphPanel::ReorderGraphVariable(const std::string& name, size_t targetDisplayIndex)
 {
-    const std::string cleanName = TrimCopy(name);
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
+    const std::string cleanName = TrimWhitespace(name);
     if (cleanName.empty())
         return false;
 
@@ -1878,7 +1833,7 @@ bool GraphPanel::ReorderGraphVariable(const std::string& name, size_t targetDisp
 
     std::vector<Graph::Variable> reordered;
     reordered.reserve(m_Model.Variables.size());
-    std::unordered_set<std::string> placed;
+    FlatSet<std::string> placed;
     for (const std::string& variableName : displayNames)
     {
         auto it = std::find_if(m_Model.Variables.begin(), m_Model.Variables.end(),
@@ -1886,11 +1841,11 @@ bool GraphPanel::ReorderGraphVariable(const std::string& name, size_t targetDisp
         if (it == m_Model.Variables.end())
             continue;
         reordered.push_back(*it);
-        placed.insert(variableName);
+        placed.Insert(variableName);
     }
     for (const auto& variable : m_Model.Variables)
     {
-        if (!placed.count(variable.Name))
+        if (!placed.Contains(variable.Name))
             reordered.push_back(variable);
     }
 
@@ -1916,7 +1871,7 @@ bool GraphPanel::ReorderGraphVariable(const std::string& name, size_t targetDisp
 
 Graph::Variable* GraphPanel::EnsureGraphVariable(const std::string& name)
 {
-    const std::string cleanName = TrimCopy(name);
+    const std::string cleanName = TrimWhitespace(name);
     if (cleanName.empty())
         return nullptr;
     if (Graph::Variable* existing = FindGraphVariable(cleanName))
@@ -1937,7 +1892,7 @@ std::vector<Graph::Variable> GraphPanel::CollectVariablesForDisplay() const
     std::unordered_set<std::string> names;
     for (auto& variable : variables)
     {
-        variable.Name = TrimCopy(variable.Name);
+        variable.Name = TrimWhitespace(std::move(variable.Name));
         variable.Type = NormalizeGraphVariableType(variable.Type);
         variable.Value = NormalizeGraphVariableValue(variable.Type, variable.Value.empty() ? DefaultGraphVariableValue(variable.Type) : variable.Value);
         if (!variable.Name.empty())
@@ -1953,9 +1908,7 @@ std::vector<Graph::Variable> GraphPanel::CollectVariablesForDisplay() const
     if (m_VariablesSortMode == VariablesSortMode::Name)
     {
         std::sort(variables.begin(), variables.end(), [](const Graph::Variable& a, const Graph::Variable& b) {
-            const std::string aName = ToLowerAscii(a.Name);
-            const std::string bName = ToLowerAscii(b.Name);
-            return aName == bName ? a.Name < b.Name : aName < bName;
+            return EqualsIgnoreCase(a.Name, b.Name) ? a.Name < b.Name : LessIgnoreCase(a.Name, b.Name);
         });
     }
     else if (m_VariablesSortMode == VariablesSortMode::Created)
@@ -1971,12 +1924,15 @@ std::vector<Graph::Variable> GraphPanel::CollectVariablesForDisplay() const
 
 void GraphPanel::AddGraphVariable()
 {
-    std::unordered_set<std::string> existing;
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
+    FlatSet<std::string> existing;
     for (const auto& variable : CollectVariablesForDisplay())
-        existing.insert(variable.Name);
+        existing.Insert(variable.Name);
 
     std::string name = "variable";
-    for (int i = 1; existing.count(name); ++i)
+    for (int i = 1; existing.Contains(name); ++i)
         name = "variable" + std::to_string(i);
 
     std::vector<std::uint8_t> before;
@@ -2004,8 +1960,11 @@ void GraphPanel::AddGraphVariable()
 
 void GraphPanel::RenameGraphVariable(const std::string& oldName, const std::string& newName)
 {
-    const std::string cleanOldName = TrimCopy(oldName);
-    const std::string cleanNewName = TrimCopy(newName);
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
+    const std::string cleanOldName = TrimWhitespace(oldName);
+    const std::string cleanNewName = TrimWhitespace(newName);
     if (cleanOldName.empty() || cleanNewName.empty() || cleanOldName == cleanNewName)
     {
         ScheduleVariablesPanelRebuild();
@@ -2052,7 +2011,7 @@ void GraphPanel::RenameGraphVariable(const std::string& oldName, const std::stri
 
 int GraphPanel::CountGraphVariableUsages(const std::string& name) const
 {
-    const std::string cleanName = TrimCopy(name);
+    const std::string cleanName = TrimWhitespace(name);
     if (cleanName.empty())
         return 0;
 
@@ -2082,7 +2041,7 @@ void GraphPanel::EnsureVariableTypeWarningModal()
 
 void GraphPanel::RequestSetGraphVariableType(const std::string& name, const std::string& type)
 {
-    const std::string cleanName = TrimCopy(name);
+    const std::string cleanName = TrimWhitespace(name);
     const std::string normalized = NormalizeGraphVariableType(type);
     if (cleanName.empty())
     {
@@ -2143,6 +2102,9 @@ void GraphPanel::RequestSetGraphVariableType(const std::string& name, const std:
 
 void GraphPanel::SetGraphVariableType(const std::string& name, const std::string& type)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     std::vector<std::uint8_t> before;
     const bool haveBefore = (m_Undo && CaptureGraphSnapshot(before));
     Graph::Variable* variable = EnsureGraphVariable(name);
@@ -2196,7 +2158,7 @@ bool GraphPanel::ApplyGraphVariableValue(const std::string& name,
 
 bool GraphPanel::SetGraphVariableValue(const std::string& name, const std::string& value, bool commitUndo)
 {
-    const std::string cleanName = TrimCopy(name);
+    const std::string cleanName = TrimWhitespace(name);
     if (cleanName.empty())
         return false;
 
@@ -2280,6 +2242,9 @@ bool GraphPanel::SetGraphVariableValue(const std::string& name, const std::strin
         return true;
     }
 
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     std::vector<std::uint8_t> before;
     const bool haveBefore = CaptureGraphSnapshot(before);
     if (!ApplyGraphVariableValue(cleanName, value, false))
@@ -2311,6 +2276,9 @@ bool GraphPanel::SetGraphVariableValue(const std::string& name, const std::strin
 
 void GraphPanel::SetGraphVariablePublic(const std::string& name, bool isPublic)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     std::vector<std::uint8_t> before;
     const bool haveBefore = (m_Undo && CaptureGraphSnapshot(before));
     Graph::Variable* variable = EnsureGraphVariable(name);
@@ -2337,6 +2305,9 @@ void GraphPanel::SetGraphVariablePublic(const std::string& name, bool isPublic)
 
 void GraphPanel::SetGraphVariableGlobal(const std::string& name, bool isGlobal)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     std::vector<std::uint8_t> before;
     const bool haveBefore = (m_Undo && CaptureGraphSnapshot(before));
     Graph::Variable* variable = EnsureGraphVariable(name);
@@ -2745,6 +2716,9 @@ void GraphPanel::AddNodeFromPalette(const std::string& typeId)
 void GraphPanel::AddNodeFromPaletteAtScreen(const std::string& typeId, float screenX, float screenY,
                                                 bool centerOnPointer, bool rejectPaletteArea)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     if (!m_Canvas || !m_Canvas->GetModel())
         return;
 
@@ -2821,6 +2795,9 @@ void GraphPanel::AddNodeFromWireDropAtScreen(const std::string& anchorNodeId, co
                                                  const std::string& typeId, const std::string& connectPortId,
                                                  float screenX, float screenY, bool fromInputPort)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     if (!m_Canvas || !m_Canvas->GetModel())
         return;
 
@@ -3442,6 +3419,8 @@ void GraphPanel::LoadTestGraph()
 {
     if (!m_Canvas || !m_Canvas->GetModel())
         return;
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
 
     Graph::Model& model = *m_Canvas->GetModel();
 
@@ -3459,6 +3438,7 @@ void GraphPanel::LoadTestGraph()
 
     if (m_KindHooks.Sample.Build && m_KindHooks.Sample.Build(model))
     {
+        ++m_DocumentId;
         SyncCanvasNodeFactory();
         m_CurrentPath.clear();
         if (m_Canvas)
@@ -4115,12 +4095,8 @@ void GraphPanel::SetupUI()
     });
     canvas->SetOnGraphChanged([this]()
     {
-        /* A node drag only moves rects, so the inspector and the variables board
-           have nothing to re-read. The canvas reports the drag's change after it
-           has already cleared the latch (drag-ended runs first in the same
-           post-update action), hence the second flag: without it the release
-           rebuilt the whole inspector and left the canvas unresponsive while the
-           node settled. */
+        /* A node drag moves only rects. The canvas clears the drag latch before it
+           reports the change, so m_ChangeFromNodeMove marks the change of a drag. */
         const bool fromNodeMove = m_NodeDragInProgress || m_ChangeFromNodeMove;
         m_ChangeFromNodeMove = false;
         MarkDirty();
@@ -4134,44 +4110,14 @@ void GraphPanel::SetupUI()
     });
     canvas->SetUndoScope([this](const std::string& actionName, std::function<void()> mutate)
     {
-        if (!m_Undo || !m_Canvas)
-        {
-            if (mutate)
-                mutate();
-            return;
-        }
-        std::vector<std::uint8_t> before;
-        if (!CaptureGraphSnapshot(before))
-        {
-            if (mutate)
-                mutate();
-            return;
-        }
-        if (mutate)
-            mutate();
-        std::vector<std::uint8_t> after;
-        if (!CaptureGraphSnapshot(after))
-            return;
-        auto cmd = std::make_unique<GraphSnapshotCommand>(this, std::move(before), std::move(after),
-                                                          actionName);
-        m_Undo->CommitAlreadyApplied(std::move(cmd));
+        CommitLiveGraphMutation(actionName.c_str(), std::move(mutate));
     });
     canvas->SetOnNodeDragStarted([this]()
     {
         m_NodeDragInProgress = true;
         if (!m_Undo || !m_Canvas)
             return;
-        Editor::UndoRedoService::SnapshotTarget target;
-        target.debugLabel = "Graph";
-        target.Capture = [this](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-        {
-            return CaptureGraphSnapshot(out);
-        };
-        target.Apply = [this](const Editor::UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-        {
-            return ApplyGraphSnapshot(in);
-        };
-        m_GraphDragEdit = m_Undo->BeginInteractiveEdit("Move Nodes", std::move(target));
+        m_GraphDragEdit = m_Undo->BeginInteractiveEdit("Move Nodes", MakeGraphSnapshotTarget());
     });
     canvas->SetOnNodeDragEnded([this]()
     {
@@ -4260,7 +4206,10 @@ void GraphPanel::OnNewGraphButtonClicked()
 
 void GraphPanel::CreateNewGraph(const std::filesystem::path& path)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
     ExitAllNests(true);
+    ++m_DocumentId;
     m_Model = Graph::Model{};
     m_Model.KindId = m_PanelKindId;
     m_CurrentPath = path;
@@ -4285,6 +4234,8 @@ void GraphPanel::CreateNewGraph(const std::filesystem::path& path)
 
 void GraphPanel::DiscardCurrentGraphChanges()
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
     ExitAllNests(false);
     Graph::Model cleanModel;
     std::filesystem::path cleanPath = m_CurrentPath;
@@ -4297,6 +4248,7 @@ void GraphPanel::DiscardCurrentGraphChanges()
         cleanPath.clear();
     }
 
+    ++m_DocumentId;
     m_Model = std::move(cleanModel);
     m_CurrentPath = cleanPath;
     m_Dirty = false;
@@ -4794,22 +4746,30 @@ bool GraphPanel::ApplyGraphSnapshot(const std::vector<std::uint8_t>& snapshot)
     return true;
 }
 
+bool GraphPanel::CaptureGraphSnapshotOf(const GraphDocumentRef& document, std::vector<std::uint8_t>& out)
+{
+    const GraphPanel* live = document.Panel.Get();
+    return live && live->m_DocumentId == document.DocumentId && live->CaptureGraphSnapshot(out);
+}
+
+bool GraphPanel::ApplyGraphSnapshotOf(const GraphDocumentRef& document, const std::vector<std::uint8_t>& in)
+{
+    GraphPanel* live = document.Panel.Get();
+    return live && live->m_DocumentId == document.DocumentId && live->ApplyGraphSnapshot(in);
+}
+
+Editor::UndoRedoService::SnapshotTarget GraphPanel::MakeGraphSnapshotTarget()
+{
+    return Editor::UndoRedoService::SnapshotTarget(GraphDocumentRef{MakeWeakRef(this), m_DocumentId},
+                                                   &CaptureGraphSnapshotOf, &ApplyGraphSnapshotOf);
+}
+
 Editor::UndoRedoService::InteractiveEdit GraphPanel::BeginGraphParameterEdit(const char* actionName)
 {
     if (!m_Undo)
         return {};
 
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.debugLabel = "Graph";
-    target.Capture = [this](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-    {
-        return CaptureGraphSnapshot(out);
-    };
-    target.Apply = [this](const Editor::UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-    {
-        return ApplyGraphSnapshot(in);
-    };
-    return m_Undo->BeginInteractiveEdit(actionName ? actionName : "Edit Node Parameter", std::move(target));
+    return m_Undo->BeginInteractiveEdit(actionName ? actionName : "Edit Node Parameter", MakeGraphSnapshotTarget());
 }
 
 Editor::UndoRedoService::InteractiveEdit GraphPanel::BeginGraphVariableEdit(const char* actionName)
@@ -4817,17 +4777,7 @@ Editor::UndoRedoService::InteractiveEdit GraphPanel::BeginGraphVariableEdit(cons
     if (!m_Undo)
         return {};
 
-    Editor::UndoRedoService::SnapshotTarget target;
-    target.debugLabel = "Graph";
-    target.Capture = [this](Editor::UndoRedoService::SnapshotTarget::Snapshot& out) -> bool
-    {
-        return CaptureGraphSnapshot(out);
-    };
-    target.Apply = [this](const Editor::UndoRedoService::SnapshotTarget::Snapshot& in) -> bool
-    {
-        return ApplyGraphSnapshot(in);
-    };
-    return m_Undo->BeginInteractiveEdit(actionName ? actionName : "Edit Graph Variable", std::move(target));
+    return m_Undo->BeginInteractiveEdit(actionName ? actionName : "Edit Graph Variable", MakeGraphSnapshotTarget());
 }
 
 bool GraphPanel::ApplyNodeParameterValue(const std::string& nodeId, const std::string& key,
@@ -4900,6 +4850,9 @@ bool GraphPanel::SetNodeParameter(const std::string& nodeId, const std::string& 
         return true;
     }
 
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     std::vector<std::uint8_t> before;
     if (!CaptureGraphSnapshot(before))
         return ApplyNodeParameterValue(nodeId, key, value);
@@ -4961,6 +4914,9 @@ bool GraphPanel::SetTransitionFromInspector(const std::string& linkId, const Gra
         m_GraphTransitionEditLinkId.clear();
         return true;
     }
+
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
 
     std::vector<std::uint8_t> before;
     if (!CaptureGraphSnapshot(before))
@@ -5191,6 +5147,9 @@ void GraphPanel::MarkDirty()
 
 void GraphPanel::CommitLiveGraphMutation(const char* actionName, std::function<void()> mutate)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
+
     if (!m_Undo)
     {
         if (mutate)
@@ -5589,6 +5548,8 @@ void GraphPanel::OnCanvasWireDropMenu(float screenX, float screenY,
 
 bool GraphPanel::OpenGraph(const std::filesystem::path& path)
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
     if (path.empty())
         return false;
     Graph::Model loaded;
@@ -5611,6 +5572,7 @@ bool GraphPanel::OpenGraph(const std::filesystem::path& path)
         return opened;
     }
     ExitAllNests(true);
+    ++m_DocumentId;
     m_Model = std::move(loaded);
     m_Model.KindId = m_PanelKindId;
     AssignMissingVariableCreatedOrders();
@@ -5677,6 +5639,8 @@ std::filesystem::path GraphPanel::PromptSaveAsPath()
 
 bool GraphPanel::SaveGraph()
 {
+    if (m_Undo)
+        m_Undo->CommitPendingEdit();
     if (m_CurrentPath.empty())
     {
         const std::filesystem::path chosen = PromptSaveAsPath();

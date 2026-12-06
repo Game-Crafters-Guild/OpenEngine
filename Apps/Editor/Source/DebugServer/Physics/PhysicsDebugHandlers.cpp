@@ -56,9 +56,8 @@ void RegisterPhysicsDebugHandlers(EditorDebugServer& server)
                         {"note", "no body along the ray — an unbuilt collider looks identical to "
                                  "empty space here, so check the entity carries a collider shape"}};
 
-        // PhysicsECS stores the owning ECS entity id in the backend body's userData.
-        const auto entityId = static_cast<uint32_t>(result.userData);
-        const ECS::EntityHandle entity(entityId);
+        // PhysicsECS stores the body's entity as its handle's Bits() in userData.
+        const ECS::EntityHandle entity = ECS::EntityHandle::FromBits(result.userData);
         std::string name;
         if (auto* world = EngineCore::GetInstance().GetPrimaryWorld(); world && world->IsValid(entity))
         {
@@ -68,7 +67,7 @@ void RegisterPhysicsDebugHandlers(EditorDebugServer& server)
 
         return json{
             {"hit", true},
-            {"entityId", entityId},
+            {"entityId", Editor::EntityJson(entity)},
             {"entityName", name},
             {"point", {result.hitPoint.X, result.hitPoint.Y, result.hitPoint.Z}},
             {"normal", {result.hitNormal.x, result.hitNormal.y, result.hitNormal.z}},

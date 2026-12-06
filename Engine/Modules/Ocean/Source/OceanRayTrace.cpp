@@ -16,7 +16,7 @@ struct OceanRayTracer::Impl
     struct PendingRay
     {
         OceanRayTraceDesc Desc{};
-        std::vector<OceanSurfaceQueryPoint> Points;
+        std::vector<Mathematics::WorldPosition> Points;
     };
 
     explicit Impl(IOceanCollisionProvider& inProvider) : Provider(inProvider) {}
@@ -54,8 +54,7 @@ OceanCollisionQueryHandle OceanRayTracer::Submit(const OceanRayTraceDesc& ray)
         const float32 t = static_cast<float32>(i) /
                           static_cast<float32>(pending.Desc.SampleCount - 1u);
         const float32 distance = pending.Desc.MaximumDistance * t;
-        pending.Points[i].X = pending.Desc.Origin[0] + pending.Desc.Direction[0] * distance;
-        pending.Points[i].Z = pending.Desc.Origin[2] + pending.Desc.Direction[2] * distance;
+        pending.Points[i] = pending.Desc.Origin + pending.Desc.Direction * distance;
     }
 
     OceanCollisionQueryDesc query{};
@@ -101,16 +100,16 @@ bool OceanRayTracer::TryResolve(OceanCollisionQueryHandle handle,
 
     outResult = {};
     const auto rayY = [&](uint32 index) {
-        const float32 t = static_cast<float32>(index) /
-                          static_cast<float32>(samples.size() - 1u);
-        return ray.Desc.Origin[1] + ray.Desc.Direction[1] * ray.Desc.MaximumDistance * t;
+        const float32 fraction = static_cast<float32>(index) /
+                                 static_cast<float32>(samples.size() - 1u);
+        return ray.Desc.Origin.Y + ray.Desc.Direction[1] * ray.Desc.MaximumDistance * fraction;
     };
     for (uint32 i = 1u; i < count; ++i)
     {
         if (!samples[i - 1u].Valid || !samples[i].Valid)
             continue;
-        const float32 d0 = rayY(i - 1u) - samples[i - 1u].Height;
-        const float32 d1 = rayY(i) - samples[i].Height;
+        const float32 d0 = static_cast<float32>(rayY(i - 1u) - samples[i - 1u].Height);
+        const float32 d1 = static_cast<float32>(rayY(i) - samples[i].Height);
         if ((d0 > 0.0f && d1 > 0.0f) || (d0 < 0.0f && d1 < 0.0f))
             continue;
         const float32 denom = d0 - d1;
@@ -121,17 +120,16 @@ bool OceanRayTracer::TryResolve(OceanCollisionQueryHandle handle,
                                static_cast<float32>(count - 1u);
         outResult.Hit = true;
         outResult.Distance = ray.Desc.MaximumDistance * indexT;
+        outResult.PositionWS = ray.Desc.Origin + ray.Desc.Direction * outResult.Distance;
         for (uint32 axis = 0u; axis < 3u; ++axis)
         {
-            outResult.PositionWS[axis] = ray.Desc.Origin[axis] +
-                                         ray.Desc.Direction[axis] * outResult.Distance;
             outResult.NormalWS[axis] = samples[i - 1u].NormalWS[axis] +
                                        (samples[i].NormalWS[axis] -
                                         samples[i - 1u].NormalWS[axis]) * blend;
         }
         outResult.Surface = blend < 0.5f ? samples[i - 1u] : samples[i];
-        outResult.PositionWS[1] = samples[i - 1u].Height +
-                                  (samples[i].Height - samples[i - 1u].Height) * blend;
+        outResult.PositionWS.Y = samples[i - 1u].Height +
+                                 (samples[i].Height - samples[i - 1u].Height) * blend;
         return true;
     }
     return true; // resolved successfully, but the segment did not hit water

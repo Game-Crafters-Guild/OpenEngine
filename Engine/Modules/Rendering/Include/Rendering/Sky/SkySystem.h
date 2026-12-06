@@ -6,7 +6,6 @@
 #include "Rendering/Sky/SkySystemConfig.h"
 #include "Rendering/Sky/SolarPath.h"
 
-#include <algorithm>
 #include <cmath>
 
 namespace GameEngine {
@@ -26,107 +25,6 @@ inline float Smoothstep01(float edge0, float edge1, float x)
         return (x >= edge1) ? 1.0f : 0.0f;
     float t = Math::Clamp01((x - edge0) / (edge1 - edge0));
     return t * t * (3.0f - 2.0f * t);
-}
-
-/// Piecewise-linear curve through midnight (0h), dawn (6h), midday (12h), sunset (18h), wrapping to midnight at 24h.
-inline float SampleSkyScalarKeyframeCurve(float timeOfDayHours,
-                                          float vMidnight,
-                                          float vDawn,
-                                          float vMidday,
-                                          float vSunset)
-{
-    constexpr float kMidnightH = 0.0f;
-    constexpr float kDawnH = 6.0f;
-    constexpr float kMiddayH = 12.0f;
-    constexpr float kSunsetH = 18.0f;
-    constexpr float kDayHours = 24.0f;
-
-    float t = std::fmod(timeOfDayHours, kDayHours);
-    if (t < 0.0f)
-        t += kDayHours;
-
-    auto lerp = [](float a, float b, float u) { return a + (b - a) * u; };
-
-    if (t < kDawnH)
-        return lerp(vMidnight, vDawn, (t - kMidnightH) / (kDawnH - kMidnightH));
-    if (t < kMiddayH)
-        return lerp(vDawn, vMidday, (t - kDawnH) / (kMiddayH - kDawnH));
-    if (t < kSunsetH)
-        return lerp(vMidday, vSunset, (t - kMiddayH) / (kSunsetH - kMiddayH));
-    return lerp(vSunset, vMidnight, (t - kSunsetH) / (kDayHours - kSunsetH));
-}
-
-inline float SampleSkyScalarKeyframeCurve(float timeOfDayHours,
-                                          const float (&keyTimesHours)[4],
-                                          float vMidnight,
-                                          float vDawn,
-                                          float vMidday,
-                                          float vSunset)
-{
-    constexpr float kDayHours = 24.0f;
-    constexpr float kEpsilon = 1e-4f;
-
-    float t = std::fmod(timeOfDayHours, kDayHours);
-    if (t < 0.0f)
-        t += kDayHours;
-
-    const float values[4] = {vMidnight, vDawn, vMidday, vSunset};
-    float keyTimes[4] = {
-        std::clamp(keyTimesHours[0], 0.0f, kDayHours - kEpsilon),
-        std::clamp(keyTimesHours[1], 0.0f, kDayHours - kEpsilon),
-        std::clamp(keyTimesHours[2], 0.0f, kDayHours - kEpsilon),
-        std::clamp(keyTimesHours[3], 0.0f, kDayHours - kEpsilon),
-    };
-
-    // Keep a strict ordering so interpolation segments remain well-defined.
-    keyTimes[1] = std::max(keyTimes[1], keyTimes[0] + kEpsilon);
-    keyTimes[2] = std::max(keyTimes[2], keyTimes[1] + kEpsilon);
-    keyTimes[3] = std::max(keyTimes[3], keyTimes[2] + kEpsilon);
-    keyTimes[3] = std::min(keyTimes[3], kDayHours - kEpsilon);
-
-    auto lerp = [](float a, float b, float u) { return a + (b - a) * u; };
-
-    for (int i = 0; i < 3; ++i)
-    {
-        const float t0 = keyTimes[i];
-        const float t1 = keyTimes[i + 1];
-        if (t >= t0 && t < t1)
-        {
-            const float denom = std::max(kEpsilon, t1 - t0);
-            const float u = (t - t0) / denom;
-            return lerp(values[i], values[i + 1], u);
-        }
-    }
-
-    const float wrapStart = keyTimes[3];
-    const float wrapEnd = keyTimes[0] + kDayHours;
-    const float wrappedT = (t < keyTimes[0]) ? (t + kDayHours) : t;
-    const float wrapDenom = std::max(kEpsilon, wrapEnd - wrapStart);
-    const float u = Math::Clamp01((wrappedT - wrapStart) / wrapDenom);
-    return lerp(values[3], values[0], u);
-}
-
-inline ColorLinear SampleSkyColorKeyframeCurve(float timeOfDayHours,
-                                               const float (&km)[3],
-                                               const float (&kd)[3],
-                                               const float (&kn)[3],
-                                               const float (&ks)[3])
-{
-    return ColorLinear(SampleSkyScalarKeyframeCurve(timeOfDayHours, km[0], kd[0], kn[0], ks[0]),
-                       SampleSkyScalarKeyframeCurve(timeOfDayHours, km[1], kd[1], kn[1], ks[1]),
-                       SampleSkyScalarKeyframeCurve(timeOfDayHours, km[2], kd[2], kn[2], ks[2]));
-}
-
-inline ColorLinear SampleSkyColorKeyframeCurve(float timeOfDayHours,
-                                               const float (&keyTimesHours)[4],
-                                               const float (&km)[3],
-                                               const float (&kd)[3],
-                                               const float (&kn)[3],
-                                               const float (&ks)[3])
-{
-    return ColorLinear(SampleSkyScalarKeyframeCurve(timeOfDayHours, keyTimesHours, km[0], kd[0], kn[0], ks[0]),
-                       SampleSkyScalarKeyframeCurve(timeOfDayHours, keyTimesHours, km[1], kd[1], kn[1], ks[1]),
-                       SampleSkyScalarKeyframeCurve(timeOfDayHours, keyTimesHours, km[2], kd[2], kn[2], ks[2]));
 }
 
 /// Places the sun and the moon for the hour in `settings.timeOfDayHours`.
@@ -189,16 +87,12 @@ inline void ComputeSimpleSunMoon(const SkySettings& settings,
                                  const SolarFrame& solarFrame,
                                  SkySystemState& outState)
 {
-    constexpr float kPi = 3.14159265f;
-    constexpr float kTwoPi = 2.0f * kPi;
+    constexpr float kTwoPi = 2.0f * 3.14159265f;
 
-    // Wrap time-of-day to [0, 1).
-    float t = settings.timeOfDayHours / 24.0f;
-    t = t - std::floor(t);
-
-    float theta = (t - 0.25f) * kTwoPi;
+    const float theta = SolarHourAngleRadians(settings.timeOfDayHours);
     outState.sunDirWS = SolarDirection(solarFrame, std::cos(theta), std::sin(theta));
 
+    // The moon runs `cycle` of a turn behind the sun on the same circle.
     float cycle = settings.moonArcPosition;
     cycle = cycle - std::floor(cycle);
     const float moonTheta = theta - cycle * kTwoPi;
@@ -211,10 +105,8 @@ inline void ComputeSimpleSunMoon(const SkySettings& settings,
 // The caller can then use primarySunDir both for the sky shaders and to drive the main directional light.
 //
 // `sunTint` scales the SUN's share of the source colour only; the moon's share stays
-// `config.moonColor` untouched. The asymmetry is the point rather than an oversight: the tint is art
-// direction for the sun, and the moon DISC is drawn straight from config.moonColor with no tint
-// applied, so tinting the moon's light too would hang an orange dome over a grey moon. Pass white
-// for no tint.
+// `config.moonColor` untouched. The tint is art direction for the sun; the moon's light has its own
+// colour, config.moonColor. Pass white for no tint.
 //
 // `moonSourceIntensity` is the moon's own source on the same scale as primarySunIntensity: its
 // illuminance for the phase, lifted to the top of the atmosphere as the sun's is. It follows the

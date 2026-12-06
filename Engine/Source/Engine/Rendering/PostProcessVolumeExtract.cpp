@@ -6,8 +6,6 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 
-#include <cstring>
-
 namespace GameEngine {
 namespace Engine {
 namespace Renderer {
@@ -16,7 +14,7 @@ namespace {
 struct WorldTimeOfDayState
 {
     float hours = 12.0f;
-    float dayKeyTimesHours[4] = {0.0f, 6.0f, 12.0f, 18.0f};
+    Components::SkyScalarDayKeys dayKeyTimesHours{0.0f, 6.0f, 12.0f, 18.0f};
 };
 
 WorldTimeOfDayState FindWorldTimeOfDayState(GameEngine::ECS::World& world)
@@ -25,16 +23,13 @@ WorldTimeOfDayState FindWorldTimeOfDayState(GameEngine::ECS::World& world)
     bool found = false;
     world.Query<
              GameEngine::ECS::Read<GameEngine::Components::SkyEnvironment>>()
-        .Each([&](GameEngine::ECS::EntityHandle,
-                  const GameEngine::Components::SkyEnvironment& sky)
+        .Each([&state, &found](GameEngine::ECS::EntityHandle,
+                               const GameEngine::Components::SkyEnvironment& sky)
               {
                   if (found)
                       return;
                   state.hours = sky.TimeOfDayHours;
-                  state.dayKeyTimesHours[0] = sky.DayKeyTimesHours.Midnight;
-                  state.dayKeyTimesHours[1] = sky.DayKeyTimesHours.Dawn;
-                  state.dayKeyTimesHours[2] = sky.DayKeyTimesHours.Midday;
-                  state.dayKeyTimesHours[3] = sky.DayKeyTimesHours.Sunset;
+                  state.dayKeyTimesHours = sky.DayKeyTimesHours;
                   found = true; });
     return state;
 }
@@ -47,10 +42,16 @@ PostProcessExtractContext MakePostProcessExtractContext(ECS::World& world, Rende
     PostProcessExtractContext context{};
     context.Services = services;
     context.TimeOfDayHours = worldTimeOfDay.hours;
-    std::memcpy(context.DayKeyTimesHours, worldTimeOfDay.dayKeyTimesHours, sizeof(context.DayKeyTimesHours));
+    context.DayKeyTimesHours = worldTimeOfDay.dayKeyTimesHours;
     const auto* sky = services ? services->GetFeature<SkyRenderFeature>() : nullptr;
     if (sky && sky->HasActiveSettings())
+    {
         context.SunState = sky->GetSunState();
+        const Rendering::SkySettings& published = sky->GetSettings();
+        // Match the sky dome's day-key hour for this world (followed light, preview, or planet-local).
+        if (published.groundWorldId == world.GetWorldId())
+            context.TimeOfDayHours = published.dayKeyHours;
+    }
     return context;
 }
 

@@ -11,7 +11,7 @@ ViewContentStamp ViewContentStamp::Capture(const RenderServices& rs, uint64_t wo
     ViewContentStamp stamp;
     stamp.WorldId = worldId;
     stamp.RenderContentVersion = rs.RenderContentVersion(worldId);
-    stamp.ShadowCasterContentVersion = rs.ShadowCasterContentVersion(worldId);
+    stamp.ShadowCasterContentVersion = rs.ReadShadowCasterContentVersion(worldId);
     stamp.LightListVersion = rs.WorldLightListVersion(worldId);
     stamp.AppFrame = rs.Spine().WorldFrameEpoch();
     return stamp;
@@ -29,9 +29,13 @@ bool ViewContentStamp::ViewIsStill(const ViewContentStamp& previous,
                                    const Rendering::CameraData& previousCamera,
                                    const Rendering::CameraData& currentCamera, bool viewHasMovers)
 {
+    // The relative frame holds a move of the exact eye at any distance; the full-world viewProj
+    // holds the eye rounded to fp32 and misses a move under one fp32 step far from the origin.
     return current.WorldId != 0u && previous.SameContent(current) &&
            current.AppFrame == previous.AppFrame + 1u && !viewHasMovers &&
-           std::memcmp(previousCamera.viewProj.Data(), currentCamera.viewProj.Data(),
-                       sizeof(currentCamera.viewProj)) == 0;
+           std::memcmp(previousCamera.renderOriginSector, currentCamera.renderOriginSector,
+                       sizeof(currentCamera.renderOriginSector)) == 0 &&
+           std::memcmp(previousCamera.viewProjRel.Data(), currentCamera.viewProjRel.Data(),
+                       sizeof(currentCamera.viewProjRel)) == 0;
 }
 } // namespace GameEngine::Engine::Renderer::Pipeline

@@ -15,6 +15,7 @@ add_library(SplineRecipes OBJECT
     Source/FenceSpanOverrides.cpp
     Source/Paving/PavingApproach.cpp
     Source/Paving/PavingApproachGround.cpp
+    Source/Paving/PavingAsyncBuild.cpp
     Source/Paving/PavingLidPieces.cpp
     Source/Paving/PavingMesh.cpp
     Source/Paving/PavingPlan.cpp
@@ -25,6 +26,7 @@ add_library(SplineRecipes OBJECT
     Source/Paving/SplinePavingController.cpp
     Source/Paving/SplinePavingSanitize.cpp
     Source/PlacementGroundGap.cpp
+    Source/PlanarGroundSnapshot.cpp
     Source/RecipeBuildStates.cpp
     Source/RecipeControllers.cpp
     Source/RecipeValidation.cpp
@@ -102,6 +104,10 @@ if(BUILD_TESTING)
         Tests/SplineRecipeScheduleTests.cpp
         # The build state of each recipe and the scene's settled summary, over a headless device.
         Tests/SplineRecipeBuildStateTests.cpp
+        # The frame a recipe builds in, over a headless device: far from the origin a path and a fence match their
+        # build at the origin, a conformed fence, placement and wall stand on the ground, and inside the band the
+        # bytes stay the world build's.
+        Tests/SplineRecipeFrameTests.cpp
         # What a fence conform ray may land on, end to end: the drape, the run fill
         # solved from the DRAPED length, and the per-station probe, over a running
         # engine's world with a terrain and a cube.
@@ -212,7 +218,12 @@ if(BUILD_TESTING)
     )
     # TestTempDir.h, shared across the test trees.
     # RoadVergeTests.cpp: the private header beside RoadVerge.cpp.
-    target_include_directories(SplineRecipesTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+    # Engine/Source and Engine/Tests: MeshBvhCache.h and PendingBvhGrid.h for async pending-BVH hold tests.
+    target_include_directories(SplineRecipesTests PRIVATE
+        ${CMAKE_SOURCE_DIR}/Tests
+        ${CMAKE_SOURCE_DIR}/Engine/Source
+        ${CMAKE_SOURCE_DIR}/Engine/Tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/Source)
     target_link_libraries(SplineRecipesTests PRIVATE Engine SharedHeadlessDeviceTestSupport GTest::gtest GTest::gtest_main)
     set_target_properties(SplineRecipesTests PROPERTIES FOLDER "Engine/Tests")
     ge_set_output_tests(SplineRecipesTests)

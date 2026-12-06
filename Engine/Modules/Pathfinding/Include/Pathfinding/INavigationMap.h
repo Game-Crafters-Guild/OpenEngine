@@ -20,15 +20,13 @@ public:
     // must keep clear of every blocked cell and the grid's edge, so a larger radius accepts less).
     // A radius of 0 asks only whether the point lies on the map's walkable area on either; on a
     // mesh it also bounds the height, so the point must sit at the mesh's own height.
-    virtual bool IsPointNavigable(float32 x, float32 y, float32 z, float32 radius) const = 0;
+    virtual bool IsPointNavigable(const Mathematics::WorldPosition& point, float32 radius) const = 0;
 
-    virtual bool GetClosestNavigablePoint(float32 x, float32 y, float32 z,
-                                           float32 searchRadius,
-                                           float32& outX, float32& outY, float32& outZ) const = 0;
+    virtual bool GetClosestNavigablePoint(const Mathematics::WorldPosition& point, float32 searchRadius,
+                                          Mathematics::WorldPosition& outPoint) const = 0;
 
-    virtual bool Raycast(float32 startX, float32 startY, float32 startZ,
-                         float32 endX, float32 endY, float32 endZ,
-                         float32& hitX, float32& hitY, float32& hitZ) const = 0;
+    virtual bool Raycast(const Mathematics::WorldPosition& start, const Mathematics::WorldPosition& end,
+                         Mathematics::WorldPosition& outHit) const = 0;
 };
 
 } // namespace GameEngine::Pathfinding

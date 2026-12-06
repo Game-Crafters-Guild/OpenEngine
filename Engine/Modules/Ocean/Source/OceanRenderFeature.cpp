@@ -2,13 +2,17 @@
 #include "Ocean/OceanCollisionProvider.h"
 #include "Ocean/OceanFootprintFrustum.h"
 #include "Ocean/OceanForwardContributor.h"
+#include "OceanQuerySector.h"
 #include "OceanRingMesh.h"
+#include "OceanPatternFrame.h"
+#include "OceanWaveSample.h"
 
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector2.h"
+#include "Mathematics/VectorOps.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Utils/BufferHelpers.h"
 
@@ -51,9 +55,57 @@ float32 AuthoredInputWeight(const OceanInputDrawPacket& input, float32 worldX, f
     return Math::SmoothStep(0.0f, input.Feather, inside);
 }
 
+// A surface query point: split into its sector, which places the surface point and the wave pattern, and
+// in the anchor frame for the reads of the extraction's records and the camera-snapped data.
+struct SurfaceQueryPoint
+{
+    OceanQuerySectorPoint Sector;
+    OceanAnchor Anchor;
+    float32 AnchorX = 0.0f;
+    float32 AnchorZ = 0.0f;
+};
+
+// At anchor (0,0) the anchor-frame X and Z are the 32-bit world X and Z, bit for bit.
+SurfaceQueryPoint MakeSurfaceQueryPoint(const Mathematics::WorldPosition& point, const OceanAnchor& anchor)
+{
+    const Mathematics::Vector3 anchorPoint = point - OceanAnchorOrigin(anchor);
+    return SurfaceQueryPoint{SplitOceanQueryPoint(point), anchor, anchorPoint.x, anchorPoint.z};
+}
+
+// The sample helpers below hold PositionWS relative to the query point's sector: X and Z are 32-bit values.
+float32 RelativeSurfaceX(const OceanSurfaceSample& sample)
+{
+    return static_cast<float32>(sample.PositionWS.X);
+}
+
+float32 RelativeSurfaceZ(const OceanSurfaceSample& sample)
+{
+    return static_cast<float32>(sample.PositionWS.Z);
+}
+
+// Blends one axis of the displacement; the part of the waves that the blend removes leaves the
+// wave displacement factor.
+void BlendDisplacement(OceanSurfaceSample& sample, Mathematics::Vector3& waveFactor, uint32 axis,
+                       float32 value, float32 weight, OceanInputBlendMode blend)
+{
+    float32& displacement = sample.DisplacementWS[axis];
+    waveFactor[axis] *= OceanInputDrawRegistry::ApplyBlendRate(displacement, value, weight, blend);
+    displacement = OceanInputDrawRegistry::ApplyBlend(displacement, value, weight, blend);
+}
+
+// A clamped axis holds still, so its wave displacement factor is 0.
+void ClampDisplacement(OceanSurfaceSample& sample, Mathematics::Vector3& waveFactor, uint32 axis,
+                       float32 limit)
+{
+    float32& displacement = sample.DisplacementWS[axis];
+    if (std::abs(displacement) > limit)
+        waveFactor[axis] = 0.0f;
+    displacement = std::clamp(displacement, -limit, limit);
+}
+
 void ApplyTypedShapeInputs(const std::vector<OceanInputDrawPacket>& inputs,
-                           OceanSurfaceSample& sample, const OceanParamsGPU& params,
-                           float32 worldX, float32 worldZ)
+                           OceanSurfaceSample& sample, Mathematics::Vector3& waveFactor,
+                           const OceanParamsGPU& params, const SurfaceQueryPoint& point)
 {
     float32 slopeX = 0.0f;
     float32 slopeZ = 0.0f;
@@ -64,7 +116,7 @@ void ApplyTypedShapeInputs(const std::vector<OceanInputDrawPacket>& inputs,
         {
             continue;
         }
-        const float32 weight = AuthoredInputWeight(input, worldX, worldZ);
+        const float32 weight = AuthoredInputWeight(input, point.AnchorX, point.AnchorZ);
         if (weight <= 0.0f)
             continue;
 
@@ -75,8 +127,7 @@ void ApplyTypedShapeInputs(const std::vector<OceanInputDrawPacket>& inputs,
             const OceanInputBlendMode mode = absolute
                                                  ? OceanInputBlendMode::Replace
                                                  : input.Blend;
-            sample.DisplacementWS[1] = OceanInputDrawRegistry::ApplyBlend(
-                sample.DisplacementWS[1], target, weight, mode);
+            BlendDisplacement(sample, waveFactor, 1u, target, weight, mode);
             continue;
         }
 
@@ -89,38 +140,30 @@ void ApplyTypedShapeInputs(const std::vector<OceanInputDrawPacket>& inputs,
             continue;
         dirX /= dirLength;
         dirZ /= dirLength;
-        const float32 k = 6.28318530718f / wavelength;
-        const float32 phaseX = worldX + params.WaveOriginOffsetX;
-        const float32 phaseZ = worldZ + params.WaveOriginOffsetZ;
-        const float32 phase = k * (dirX * phaseX + dirZ * phaseZ) +
-                              std::sqrt(9.81f * k) * params.Time;
+        const float32 k = 2.0f * Mathematics::Pi / wavelength;
+        // Relative to the point's own sector, with that sector's phase added last.
+        const float32 phase = (k * (dirX * point.Sector.LocalX + dirZ * point.Sector.LocalZ) +
+                               std::sqrt(9.81f * k) * params.Time) +
+                              OceanWavePhaseAtOrigin(dirX, dirZ, k, point.Sector.SectorOriginX,
+                                                     point.Sector.SectorOriginZ);
         const float32 sine = std::sin(phase);
         const float32 cosine = std::cos(phase);
         const float32 vertical = amplitude * sine;
         const float32 horizontal = amplitude * 0.65f * cosine;
-        sample.DisplacementWS[0] = OceanInputDrawRegistry::ApplyBlend(
-            sample.DisplacementWS[0], dirX * horizontal, weight, input.Blend);
-        sample.DisplacementWS[1] = OceanInputDrawRegistry::ApplyBlend(
-            sample.DisplacementWS[1], vertical, weight, input.Blend);
-        sample.DisplacementWS[2] = OceanInputDrawRegistry::ApplyBlend(
-            sample.DisplacementWS[2], dirZ * horizontal, weight, input.Blend);
+        BlendDisplacement(sample, waveFactor, 0u, dirX * horizontal, weight, input.Blend);
+        BlendDisplacement(sample, waveFactor, 1u, vertical, weight, input.Blend);
+        BlendDisplacement(sample, waveFactor, 2u, dirZ * horizontal, weight, input.Blend);
         slopeX += amplitude * k * cosine * dirX * weight;
         slopeZ += amplitude * k * cosine * dirZ * weight;
     }
 
-    sample.DisplacementWS[0] = std::clamp(sample.DisplacementWS[0],
-                                          -params.MaxHorizontalDisplacement,
-                                          params.MaxHorizontalDisplacement);
-    sample.DisplacementWS[2] = std::clamp(sample.DisplacementWS[2],
-                                          -params.MaxHorizontalDisplacement,
-                                          params.MaxHorizontalDisplacement);
-    sample.DisplacementWS[1] = std::clamp(sample.DisplacementWS[1],
-                                          -params.MaxVerticalDisplacement,
-                                          params.MaxVerticalDisplacement);
-    sample.PositionWS[0] = worldX + sample.DisplacementWS[0];
-    sample.PositionWS[1] = params.SeaLevel + sample.DisplacementWS[1];
-    sample.PositionWS[2] = worldZ + sample.DisplacementWS[2];
-    sample.Height = sample.PositionWS[1];
+    ClampDisplacement(sample, waveFactor, 0u, params.MaxHorizontalDisplacement);
+    ClampDisplacement(sample, waveFactor, 2u, params.MaxHorizontalDisplacement);
+    ClampDisplacement(sample, waveFactor, 1u, params.MaxVerticalDisplacement);
+    sample.PositionWS.X = point.Sector.LocalX + sample.DisplacementWS[0];
+    sample.Height = params.SeaLevel + sample.DisplacementWS[1];
+    sample.PositionWS.Y = sample.Height;
+    sample.PositionWS.Z = point.Sector.LocalZ + sample.DisplacementWS[2];
     if (std::abs(slopeX) > 1e-6f || std::abs(slopeZ) > 1e-6f)
     {
         float32 nx = sample.NormalWS[0] - slopeX;
@@ -137,20 +180,23 @@ void ApplyTypedShapeInputs(const std::vector<OceanInputDrawPacket>& inputs,
 }
 
 void ApplyBakedHeightFieldSample(const OceanHeightField& heightField, OceanSurfaceSample& sample,
-                                 [[maybe_unused]] const OceanParamsGPU& params, float32 worldX, float32 worldZ)
+                                 const SurfaceQueryPoint& point)
 {
+    const OceanAnchor& frame = point.Anchor;
+    const float32 x = point.AnchorX;
+    const float32 z = point.AnchorZ;
     float dx = 0.0f;
     float dy = 0.0f;
     float dz = 0.0f;
-    float h = 0.0f;
-    if (!heightField.SampleDisplacement(worldX, worldZ, dx, dy, dz, h))
+    float fieldHeight = 0.0f;
+    if (!heightField.SampleDisplacement(frame, x, z, dx, dy, dz, fieldHeight))
         return;
 
     sample.Source = OceanQuerySource::BakedHeightField;
-    sample.Height = h;
-    sample.PositionWS[0] = worldX;
-    sample.PositionWS[1] = h;
-    sample.PositionWS[2] = worldZ;
+    sample.Height = fieldHeight;
+    sample.PositionWS.X = point.Sector.LocalX;
+    sample.PositionWS.Y = fieldHeight;
+    sample.PositionWS.Z = point.Sector.LocalZ;
     sample.DisplacementWS[0] = dx;
     sample.DisplacementWS[1] = dy;
     sample.DisplacementWS[2] = dz;
@@ -160,10 +206,10 @@ void ApplyBakedHeightFieldSample(const OceanHeightField& heightField, OceanSurfa
     float hR = 0.0f;
     float hD = 0.0f;
     float hU = 0.0f;
-    if (heightField.Sample(worldX - e, worldZ, hL) &&
-        heightField.Sample(worldX + e, worldZ, hR) &&
-        heightField.Sample(worldX, worldZ - e, hD) &&
-        heightField.Sample(worldX, worldZ + e, hU))
+    if (heightField.Sample(frame, x - e, z, hL) &&
+        heightField.Sample(frame, x + e, z, hR) &&
+        heightField.Sample(frame, x, z - e, hD) &&
+        heightField.Sample(frame, x, z + e, hU))
     {
         float32 nx = hL - hR;
         float32 ny = 2.0f * e;
@@ -179,8 +225,11 @@ void ApplyBakedHeightFieldSample(const OceanHeightField& heightField, OceanSurfa
 }
 
 void BlendBakedHeightFieldSample(const OceanHeightField& heightField, OceanSurfaceSample& sample,
-                                 float32 worldX, float32 worldZ, float32 blend)
+                                 const SurfaceQueryPoint& point, float32 blend)
 {
+    const OceanAnchor& frame = point.Anchor;
+    const float32 x = point.AnchorX;
+    const float32 z = point.AnchorZ;
     blend = Math::Clamp01(blend);
     if (blend <= 1e-5f)
         return;
@@ -189,14 +238,14 @@ void BlendBakedHeightFieldSample(const OceanHeightField& heightField, OceanSurfa
     float dy = 0.0f;
     float dz = 0.0f;
     float h = 0.0f;
-    if (!heightField.SampleDisplacement(worldX, worldZ, dx, dy, dz, h))
+    if (!heightField.SampleDisplacement(frame, x, z, dx, dy, dz, h))
         return;
 
     sample.Source = OceanQuerySource::BakedHeightField;
     sample.Height = Math::Lerp(sample.Height, h, blend);
-    sample.PositionWS[0] = worldX;
-    sample.PositionWS[1] = sample.Height;
-    sample.PositionWS[2] = worldZ;
+    sample.PositionWS.X = point.Sector.LocalX;
+    sample.PositionWS.Y = sample.Height;
+    sample.PositionWS.Z = point.Sector.LocalZ;
     sample.DisplacementWS[0] = Math::Lerp(sample.DisplacementWS[0], dx, blend);
     sample.DisplacementWS[1] = Math::Lerp(sample.DisplacementWS[1], dy, blend);
     sample.DisplacementWS[2] = Math::Lerp(sample.DisplacementWS[2], dz, blend);
@@ -206,10 +255,10 @@ void BlendBakedHeightFieldSample(const OceanHeightField& heightField, OceanSurfa
     float hR = 0.0f;
     float hD = 0.0f;
     float hU = 0.0f;
-    if (!(heightField.Sample(worldX - e, worldZ, hL) &&
-          heightField.Sample(worldX + e, worldZ, hR) &&
-          heightField.Sample(worldX, worldZ - e, hD) &&
-          heightField.Sample(worldX, worldZ + e, hU)))
+    if (!(heightField.Sample(frame, x - e, z, hL) &&
+          heightField.Sample(frame, x + e, z, hR) &&
+          heightField.Sample(frame, x, z - e, hD) &&
+          heightField.Sample(frame, x, z + e, hU)))
     {
         return;
     }
@@ -238,11 +287,10 @@ void BlendBakedHeightFieldSample(const OceanHeightField& heightField, OceanSurfa
     }
 }
 
-OceanSurfaceSample MakeInvalidSurfaceSample(const OceanParamsGPU& params, float32 worldX, float32 worldZ)
+OceanSurfaceSample MakeInvalidSurfaceSample(const OceanParamsGPU& params, const Mathematics::WorldPosition& point)
 {
-    OceanSurfaceSample sample =
-        MakeOceanSurfaceSample(params, worldX, worldZ, params.SeaLevel, 0.0f, 1.0f, 0.0f,
-                               OceanQuerySource::None);
+    OceanSurfaceSample sample = MakeOceanSurfaceSample(params, SplitOceanQueryPoint(point), params.SeaLevel, 0.0f,
+                                                       1.0f, 0.0f, OceanQuerySource::None);
     sample.Valid = false;
     return sample;
 }
@@ -276,33 +324,34 @@ void ApplyWaterDepthSample(const OceanSeabedDepth& seabedDepth, OceanSurfaceSamp
 void ApplyRasterDepthReadbackSample(const OceanRasterDepthCapture& rasterDepth,
                                     OceanSurfaceSample& sample,
                                     const OceanParamsGPU& params,
-                                    float32 worldX, float32 worldZ)
+                                    const SurfaceQueryPoint& point)
 {
     float32 depth = 0.0f;
-    if (!rasterDepth.SampleDepth(worldX, worldZ, depth))
+    if (!rasterDepth.SampleDepth(point.Anchor, point.AnchorX, point.AnchorZ, depth))
         return;
     if (sample.HasWaterDepth)
         depth = std::min(depth, sample.WaterDepth);
     ApplyWaterDepthValue(sample, params, depth);
 }
 
-void ApplyWaveWeight(OceanSurfaceSample& sample, const OceanParamsGPU& params,
-                     float32 weight, float32 chop)
+void ApplyWaveWeight(OceanSurfaceSample& sample, Mathematics::Vector3& waveFactor,
+                     const OceanParamsGPU& params, float32 weight, float32 chop)
 {
     weight = std::max(weight, 0.0f);
     chop = std::max(chop, 0.0f);
     if (std::abs(weight - 1.0f) < 1e-4f && std::abs(chop - 1.0f) < 1e-4f)
         return;
-    const float32 baseX = sample.PositionWS[0] - sample.DisplacementWS[0];
-    const float32 baseZ = sample.PositionWS[2] - sample.DisplacementWS[2];
+    const float32 baseX = RelativeSurfaceX(sample) - sample.DisplacementWS[0];
+    const float32 baseZ = RelativeSurfaceZ(sample) - sample.DisplacementWS[2];
     const float32 relativeHeight = sample.Height - params.SeaLevel;
     sample.Height = params.SeaLevel + relativeHeight * weight;
     sample.DisplacementWS[0] *= weight * chop;
-    sample.PositionWS[1] = sample.Height;
+    sample.PositionWS.Y = sample.Height;
     sample.DisplacementWS[1] *= weight;
     sample.DisplacementWS[2] *= weight * chop;
-    sample.PositionWS[0] = baseX + sample.DisplacementWS[0];
-    sample.PositionWS[2] = baseZ + sample.DisplacementWS[2];
+    waveFactor = Mathematics::Vector3(weight * chop, weight, weight * chop);
+    sample.PositionWS.X = baseX + sample.DisplacementWS[0];
+    sample.PositionWS.Z = baseZ + sample.DisplacementWS[2];
 
     if (std::abs(sample.NormalWS[1]) > 1e-5f)
     {
@@ -321,7 +370,8 @@ void ApplyWaveWeight(OceanSurfaceSample& sample, const OceanParamsGPU& params,
     }
 }
 
-float32 EvaluateLocalWaterBodyWave(float32 worldX, float32 worldZ, float32 time,
+// The point is relative to the origin of its own sector; that sector's phase is added last.
+float32 EvaluateLocalWaterBodyWave(const OceanQuerySectorPoint& point, float32 time,
                                    float32 amplitude, float32 wavelength,
                                    float32 dirX, float32 dirZ,
                                    float32& outSlopeX, float32& outSlopeZ)
@@ -335,11 +385,12 @@ float32 EvaluateLocalWaterBodyWave(float32 worldX, float32 worldZ, float32 time,
         return 0.0f;
     dirX /= dirLen;
     dirZ /= dirLen;
-    constexpr float32 kTwoPi = 6.28318530718f;
+    constexpr float32 kTwoPi = 2.0f * Mathematics::Pi;
     constexpr float32 kGravity = 9.81f;
     const float32 k = kTwoPi / wavelength;
     const float32 c = std::sqrt(kGravity / k);
-    const float32 phase = k * (dirX * worldX + dirZ * worldZ) + time * k * c;
+    const float32 phase = (k * (dirX * point.LocalX + dirZ * point.LocalZ) + time * k * c) +
+                          OceanWavePhaseAtOrigin(dirX, dirZ, k, point.SectorOriginX, point.SectorOriginZ);
     const float32 slope = amplitude * std::cos(phase) * k;
     outSlopeX = slope * dirX;
     outSlopeZ = slope * dirZ;
@@ -347,7 +398,7 @@ float32 EvaluateLocalWaterBodyWave(float32 worldX, float32 worldZ, float32 time,
 }
 
 float32 EvaluateLocalWaterBodyWavePacket(
-    float32 worldX, float32 worldZ, float32 time, uint32 waveCount, float32 amplitude,
+    const OceanQuerySectorPoint& point, float32 time, uint32 waveCount, float32 amplitude,
     float32 wavelength, float32 dirX, float32 dirZ,
     const Mathematics::Vector4 extraWaves[kMaxOceanWaveMaskLocalWaves - 1u],
     float32& outSlopeX, float32& outSlopeZ)
@@ -361,14 +412,14 @@ float32 EvaluateLocalWaterBodyWavePacket(
     float32 slopeX = 0.0f;
     float32 slopeZ = 0.0f;
     float32 height = EvaluateLocalWaterBodyWave(
-        worldX, worldZ, time, amplitude, wavelength, dirX, dirZ, slopeX, slopeZ);
+        point, time, amplitude, wavelength, dirX, dirZ, slopeX, slopeZ);
     outSlopeX += slopeX;
     outSlopeZ += slopeZ;
     for (uint32 i = 1u; i < waveCount; ++i)
     {
         const Mathematics::Vector4& w = extraWaves[i - 1u];
         height += EvaluateLocalWaterBodyWave(
-            worldX, worldZ, time, w[0], w[1], w[2], w[3], slopeX, slopeZ);
+            point, time, w[0], w[1], w[2], w[3], slopeX, slopeZ);
         outSlopeX += slopeX;
         outSlopeZ += slopeZ;
     }
@@ -381,7 +432,7 @@ void ApplyLocalWaveSample(OceanSurfaceSample& sample, float32 localHeight,
     if (std::abs(localHeight) >= 1e-5f)
     {
         sample.Height += localHeight;
-        sample.PositionWS[1] = sample.Height;
+        sample.PositionWS.Y = sample.Height;
         sample.DisplacementWS[1] += localHeight;
     }
 
@@ -409,15 +460,18 @@ void ApplyLocalWaveSample(OceanSurfaceSample& sample, float32 localHeight,
 }
 
 void ApplyDynamicWaveReadbackSample(const OceanDynWavesReadback& readback,
-                                    OceanSurfaceSample& sample, float32 worldX, float32 worldZ,
+                                    OceanSurfaceSample& sample, const SurfaceQueryPoint& point,
                                     float32 scale, float32 horizontalDisplacement,
                                     float32 displacementClamp)
 {
     if (std::abs(scale) < 1e-5f)
         return;
 
+    const OceanAnchor& frame = point.Anchor;
+    const float32 x = point.AnchorX;
+    const float32 z = point.AnchorZ;
     float32 h = 0.0f;
-    if (!readback.Sample(worldX, worldZ, h))
+    if (!readback.Sample(frame, x, z, h))
         return;
 
     const float32 dynamicHeight = std::clamp(h * scale, -std::max(displacementClamp, 0.01f),
@@ -426,7 +480,7 @@ void ApplyDynamicWaveReadbackSample(const OceanDynWavesReadback& readback,
         return;
 
     sample.Height += dynamicHeight;
-    sample.PositionWS[1] = sample.Height;
+    sample.PositionWS.Y = sample.Height;
     sample.DisplacementWS[1] += dynamicHeight;
 
     constexpr float32 e = 0.5f;
@@ -434,10 +488,10 @@ void ApplyDynamicWaveReadbackSample(const OceanDynWavesReadback& readback,
     float32 hR = 0.0f;
     float32 hD = 0.0f;
     float32 hU = 0.0f;
-    if (!(readback.Sample(worldX - e, worldZ, hL) &&
-          readback.Sample(worldX + e, worldZ, hR) &&
-          readback.Sample(worldX, worldZ - e, hD) &&
-          readback.Sample(worldX, worldZ + e, hU)))
+    if (!(readback.Sample(frame, x - e, z, hL) &&
+          readback.Sample(frame, x + e, z, hR) &&
+          readback.Sample(frame, x, z - e, hD) &&
+          readback.Sample(frame, x, z + e, hU)))
     {
         return;
     }
@@ -455,8 +509,8 @@ void ApplyDynamicWaveReadbackSample(const OceanDynWavesReadback& readback,
     const float32 dynamicSlopeZ = ((hU - hD) / (2.0f * e)) * scale;
     const float32 horizontalX = -dynamicSlopeX * std::max(horizontalDisplacement, 0.0f);
     const float32 horizontalZ = -dynamicSlopeZ * std::max(horizontalDisplacement, 0.0f);
-    sample.PositionWS[0] += horizontalX;
-    sample.PositionWS[2] += horizontalZ;
+    sample.PositionWS.X = RelativeSurfaceX(sample) + horizontalX;
+    sample.PositionWS.Z = RelativeSurfaceZ(sample) + horizontalZ;
     sample.DisplacementWS[0] += horizontalX;
     sample.DisplacementWS[2] += horizontalZ;
 
@@ -483,6 +537,14 @@ std::span<const Mathematics::Vector2> GatherPolygonPointsXZ(uint32 pointCount, c
     for (uint32 i = 0; i < count; ++i)
         storage[i] = Mathematics::Vector2(xs[i], zs[i]);
     return std::span<const Mathematics::Vector2>(storage.data(), count);
+}
+
+// The points a body or volume polygon uses: its first PointCount, at most kMaxOceanClipPolygonPoints.
+template <typename Polygon>
+std::span<const Mathematics::Vector2> UsedPointsXZ(const Polygon& polygon)
+{
+    return std::span<const Mathematics::Vector2>(polygon.PointsXZ.data(),
+                                                 std::min(polygon.PointCount, kMaxOceanClipPolygonPoints));
 }
 
 float32 SegmentDistanceXZ(float32 x, float32 z, float32 ax, float32 az, float32 bx, float32 bz)
@@ -563,12 +625,75 @@ bool SurfaceDisplacesOverTime(const OceanParamsGPU& params, bool dynamicWaves)
     return params.MaxVerticalDisplacement > 0.0f || params.MaxHorizontalDisplacement > 0.0f;
 }
 
+// The X and Z of a footprint point taken from the frame `from` into the frame `to` (OceanPointInAnchor).
+void MoveFootprintPoint(float32& x, float32& z, const OceanAnchor& from, const OceanAnchor& to)
+{
+    const Mathematics::Vector3 moved = OceanPointInAnchor(Mathematics::Vector3(x, 0.0f, z), from, to);
+    x = moved.x;
+    z = moved.z;
+}
+
+// A water material with its footprint taken from the frame `from` into the frame `to`; in one frame the
+// material, bit for bit.
+OceanWaterMaterialGPU WaterMaterialInFrame(OceanWaterMaterialGPU material, const OceanAnchor& from,
+                                           const OceanAnchor& to)
+{
+    if (from == to)
+        return material;
+    MoveFootprintPoint(material.Bounds[0], material.Bounds[1], from, to);
+    MoveFootprintPoint(material.Bounds[2], material.Bounds[3], from, to);
+    for (Mathematics::Vector4& point : material.Points)
+        MoveFootprintPoint(point[0], point[1], from, to);
+    return material;
+}
+
+// The underwater ribbon tree taken from the frame `from` into the frame `to`: the X and Z of each branch's bounds
+// (A and B hold x, y, z) and of each triangle's corners (A, B and C hold x, z, cross, y).
+void MoveRibbonTree(std::vector<OceanRibbonTriangleGPU>& tree, const OceanAnchor& from, const OceanAnchor& to)
+{
+    constexpr uint32 kRibbonBranchFlag = 0x80000000u;
+    if (from == to)
+        return;
+    for (OceanRibbonTriangleGPU& record : tree)
+    {
+        if ((record.Meta[0] & kRibbonBranchFlag) != 0u)
+        {
+            MoveFootprintPoint(record.A[0], record.A[2], from, to);
+            MoveFootprintPoint(record.B[0], record.B[2], from, to);
+            continue;
+        }
+        for (Mathematics::Vector4* corner : {&record.A, &record.B, &record.C})
+            MoveFootprintPoint((*corner)[0], (*corner)[1], from, to);
+    }
+}
+
+// The surface's frame for a view at the camera's exact eye in `viewFrame`: the ring eye and snap phase, the FFT
+// pattern offset, each Gerstner wave's phase and the pattern frame. In the frame of sector (0,0) the eye's X and
+// Z are cameraPos.x and cameraPos.z, and every phase and offset is +0.
+void WriteViewFrame(OceanParamsGPU& params, const Rendering::CameraData& camera, const OceanAnchor& viewFrame)
+{
+    const OceanSnapEye eye = OceanEyeInAnchor(camera, viewFrame);
+    params.RingEyeX = eye.X;
+    params.RingEyeY = camera.cameraPos.y;
+    params.RingEyeZ = eye.Z;
+
+    const Mathematics::WorldPosition origin = OceanAnchorOrigin(viewFrame);
+    const float32 snapPeriod =
+        OceanRingSnapPeriod(params.PatchExtent, params.RingCellsPerTile, camera.cameraPos.y - params.SeaLevel);
+    params.RingSnapPhaseX = static_cast<float32>(OceanAnchorGridPhase(origin.X, snapPeriod));
+    params.RingSnapPhaseZ = static_cast<float32>(OceanAnchorGridPhase(origin.Z, snapPeriod));
+    params.PatternOffsetX = OceanFFTPatternOffset(origin.X);
+    params.PatternOffsetZ = OceanFFTPatternOffset(origin.Z);
+
+    const OceanGerstnerSectorPhases phases = ComputeOceanGerstnerSectorPhases(params, origin.X, origin.Z);
+    for (uint32 i = 0; i < kMaxGerstnerWaves; ++i)
+        params.Waves[i].SectorPhase = phases.Phase[i];
+    WriteOceanPatternFrame(params, viewFrame);
+}
+
 } // anonymous namespace
 
-OceanRenderFeature::OceanRenderFeature()
-{
-    m_OriginShiftNotifier.AddListener(this);
-}
+OceanRenderFeature::OceanRenderFeature() = default;
 
 OceanRenderFeature::~OceanRenderFeature()
 {
@@ -704,6 +829,11 @@ void OceanRenderFeature::SetLocalFFTParams(uint32 streamIndex, const OceanFFTPar
 
     if (!m_LocalFFTReady[streamIndex])
     {
+        // The init's inputs, the device and the staged FFT shaders, do not change while the feature lives, and a new
+        // device makes a new feature: a failed init is not tried again.
+        if (m_LocalFFTInitAttempted[streamIndex])
+            return;
+        m_LocalFFTInitAttempted[streamIndex] = true;
         m_LocalFFTReady[streamIndex] = m_LocalFFT[streamIndex].Initialize(m_Device);
         if (!m_LocalFFTReady[streamIndex])
         {
@@ -741,16 +871,17 @@ OceanCascadeLayoutGPU OceanRenderFeature::ClampCascadeLayout(
 }
 
 OceanSampledCascadeLayoutsGPU OceanRenderFeature::SampledCascadeLayouts(
-    const SampledCascadeAvailability& available) const
+    const SampledCascadeAvailability& available, const OceanAnchor& viewFrame) const
 {
-    const OceanCascadeLayoutGPU* sources[static_cast<uint32>(OceanSampledCascade::Count)] = {};
-    sources[static_cast<uint32>(OceanSampledCascade::Foam)] = &m_FoamSim.GetFoamLayout();
-    sources[static_cast<uint32>(OceanSampledCascade::SeabedDepth)] = &m_SeabedDepth.GetLayout();
-    sources[static_cast<uint32>(OceanSampledCascade::Flow)] = &m_Flow.GetLayout();
-    sources[static_cast<uint32>(OceanSampledCascade::DynWaves)] = &m_DynWaves.GetLayout();
-    sources[static_cast<uint32>(OceanSampledCascade::WaveMask)] = &m_WaveMask.GetLayout();
-    sources[static_cast<uint32>(OceanSampledCascade::Clip)] = &m_Clip.GetLayout();
-    sources[static_cast<uint32>(OceanSampledCascade::Albedo)] = &m_Albedo.GetLayout();
+    // Each array keeps the anchor of its own last snap, so each moves by its own sector step.
+    OceanCascadeLayoutGPU sources[static_cast<uint32>(OceanSampledCascade::Count)] = {};
+    sources[static_cast<uint32>(OceanSampledCascade::Foam)] = m_FoamSim.FoamLayoutInAnchor(viewFrame);
+    sources[static_cast<uint32>(OceanSampledCascade::SeabedDepth)] = m_SeabedDepth.LayoutInAnchor(viewFrame);
+    sources[static_cast<uint32>(OceanSampledCascade::Flow)] = m_Flow.LayoutInAnchor(viewFrame);
+    sources[static_cast<uint32>(OceanSampledCascade::DynWaves)] = m_DynWaves.LayoutInAnchor(viewFrame);
+    sources[static_cast<uint32>(OceanSampledCascade::WaveMask)] = m_WaveMask.LayoutInAnchor(viewFrame);
+    sources[static_cast<uint32>(OceanSampledCascade::Clip)] = m_Clip.LayoutInAnchor(viewFrame);
+    sources[static_cast<uint32>(OceanSampledCascade::Albedo)] = m_Albedo.LayoutInAnchor(viewFrame);
     // The clip keeps every layer: its coarsest one is anchored over all authored
     // water, so trimming it would cut the water on a camera-relative line again.
     constexpr uint32 kClip = static_cast<uint32>(OceanSampledCascade::Clip);
@@ -758,7 +889,7 @@ OceanSampledCascadeLayoutsGPU OceanRenderFeature::SampledCascadeLayouts(
     for (uint32 index = 0; index < static_cast<uint32>(OceanSampledCascade::Count); ++index)
     {
         if (available.Available[index])
-            layouts.Layouts[index] = index == kClip ? *sources[index] : ClampCascadeLayout(*sources[index]);
+            layouts.Layouts[index] = index == kClip ? sources[index] : ClampCascadeLayout(sources[index]);
     }
     return layouts;
 }
@@ -846,125 +977,12 @@ void OceanRenderFeature::SetParams(const OceanParamsGPU& params)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     m_Params = params;
-    m_Params.WaveOriginOffsetX = m_WaveOriginOffsetX.load(std::memory_order_acquire);
-    m_Params.WaveOriginOffsetZ = m_WaveOriginOffsetZ.load(std::memory_order_acquire);
     // Stash the authored underwater toggle; the per-frame submersion test ANDs
     // onto it in SetUnderwaterActive. The stored params' Underwater flag starts
     // at 0 (not submerged until the render node proves it).
     m_UnderwaterEnabled.store(params.Underwater != 0u, std::memory_order_release);
     m_Params.Underwater = 0u;
-    m_UnderwaterByView.clear();
-}
-
-void OceanRenderFeature::OnOceanOriginShift(const OceanOriginShiftEvent& event)
-{
-    m_WaveOriginOffsetX.fetch_add(event.ShiftX, std::memory_order_acq_rel);
-    m_WaveOriginOffsetZ.fetch_add(event.ShiftZ, std::memory_order_acq_rel);
-
-    {
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        m_Params.WaveOriginOffsetX = m_WaveOriginOffsetX.load(std::memory_order_acquire);
-        m_Params.WaveOriginOffsetZ = m_WaveOriginOffsetZ.load(std::memory_order_acquire);
-        m_Params.SeaLevel -= event.ShiftY;
-        for (OceanInputDrawPacket& packet : m_TypedInputPackets)
-        {
-            packet.CenterX -= event.ShiftX;
-            packet.CenterZ -= event.ShiftZ;
-        }
-        for (UnderwaterVolumeBox& box : m_UnderwaterVolumes)
-        {
-            box.CenterX -= event.ShiftX;
-            box.CenterY -= event.ShiftY;
-            box.CenterZ -= event.ShiftZ;
-        }
-        for (UnderwaterVolumePolygon& polygon : m_UnderwaterVolumePolygons)
-        {
-            polygon.SurfaceY -= event.ShiftY;
-            for (uint32 i = 0u; i < polygon.PointCount; ++i)
-            {
-                polygon.X[i] -= event.ShiftX;
-                polygon.Z[i] -= event.ShiftZ;
-            }
-        }
-        const auto shiftBoxes = [&](std::vector<UnderwaterVolumeBox>& boxes) {
-            for (UnderwaterVolumeBox& box : boxes)
-            {
-                box.CenterX -= event.ShiftX;
-                box.CenterY -= event.ShiftY;
-                box.CenterZ -= event.ShiftZ;
-            }
-        };
-        shiftBoxes(m_UnderwaterExclusionVolumes);
-        shiftBoxes(m_UnderwaterPortalOccluders);
-        for (WaterBodyBox& box : m_WaterBodies)
-        {
-            box.CenterX -= event.ShiftX;
-            box.CenterZ -= event.ShiftZ;
-        }
-        for (WaterBodyStamp& stamp : m_WaterBodyStamps)
-        {
-            stamp.CenterX -= event.ShiftX;
-            stamp.CenterZ -= event.ShiftZ;
-        }
-        for (WaterBodyPolygon& polygon : m_WaterBodyPolygons)
-            for (uint32 i = 0u; i < polygon.PointCount; ++i)
-            {
-                polygon.X[i] -= event.ShiftX;
-                polygon.Z[i] -= event.ShiftZ;
-            }
-        for (WaterBodyWaveBox& box : m_WaterBodyWaveBoxes)
-        {
-            box.CenterX -= event.ShiftX;
-            box.CenterZ -= event.ShiftZ;
-        }
-        for (WaterBodyWavePolygon& polygon : m_WaterBodyWavePolygons)
-            for (uint32 i = 0u; i < polygon.PointCount; ++i)
-            {
-                polygon.X[i] -= event.ShiftX;
-                polygon.Z[i] -= event.ShiftZ;
-            }
-        for (WaterBodyWaveTextureBox& box : m_WaterBodyWaveTextureBoxes)
-        {
-            box.CenterX -= event.ShiftX;
-            box.CenterZ -= event.ShiftZ;
-        }
-        for (auto &material : m_WaterMaterials)
-        {
-            material.Bounds[0] -= event.ShiftX;
-            material.Bounds[2] -= event.ShiftX;
-            material.Bounds[1] -= event.ShiftZ;
-            material.Bounds[3] -= event.ShiftZ;
-            for (auto &point : material.Points)
-            {
-                point[0] -= event.ShiftX;
-                point[1] -= event.ShiftZ;
-            }
-        }
-    }
-
-    m_HeightField.OnOriginShift(event.ShiftX, event.ShiftZ, event.Teleport);
-    for (OceanHeightField& heightField : m_LocalHeightField)
-        heightField.OnOriginShift(event.ShiftX, event.ShiftZ, event.Teleport);
-    m_FoamSim.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    m_Shadows.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    m_SprayGPU.RebaseOrigin(event.ShiftX, event.ShiftY, event.ShiftZ);
-    m_SplineRaster.RebaseOrigin(event.ShiftX, event.ShiftZ, event.ShiftY);
-    m_CombineSim.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    m_SeabedDepth.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    m_Flow.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    m_DynWaves.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    if (event.Teleport)
-    {
-        m_FoamSim.InvalidateHistory();
-        m_DynWaves.InvalidateHistory();
-    }
-    m_DynWavesReadback.OnOriginShift(event.ShiftX, event.ShiftZ, event.Teleport);
-    m_WaveMask.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    m_Clip.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    m_Albedo.RebaseOrigin(event.ShiftX, event.ShiftZ);
-    if (m_CollisionProvider)
-        m_CollisionProvider->Clear();
-    m_GPUQuery.Clear();
+    m_UnderwaterByView.Clear();
 }
 
 OceanParamsGPU OceanRenderFeature::GetParams() const
@@ -1019,31 +1037,53 @@ std::vector<OceanInputDrawPacket> OceanRenderFeature::GetTypedInputPackets() con
     return m_TypedInputPackets;
 }
 
-OceanSurfaceSample OceanRenderFeature::SampleSurface(float worldX, float worldZ) const
+OceanSurfaceSample OceanRenderFeature::SampleSurface(const Mathematics::WorldPosition& point) const
 {
-    m_SimulationDemand.NoteSurfaceQuery();
-    return SampleSurfaceForRendering(worldX, worldZ);
+    Mathematics::Vector3 waveFactor;
+    return SampleSurfaceWithWaveFactor(point, waveFactor);
 }
 
-OceanSurfaceSample OceanRenderFeature::SampleSurfaceForRendering(float worldX, float worldZ) const
+OceanSurfaceSample OceanRenderFeature::SampleSurfaceWithWaveFactor(const Mathematics::WorldPosition& point,
+                                                                   Mathematics::Vector3& outWaveFactor) const
 {
-    OceanParamsGPU params = GetParams();
-    const std::vector<OceanInputDrawPacket> typedInputs = GetTypedInputPackets();
-    if (!IsSurfaceQueryAllowed(worldX, worldZ))
-        return MakeInvalidSurfaceSample(params, worldX, worldZ);
+    outWaveFactor = Mathematics::Vector3(1.0f, 1.0f, 1.0f);
+    if (!HasOcean())
+        return MakeInvalidSurfaceSample(GetParams(), point);
+    m_SimulationDemand.NoteSurfaceQuery();
+    return SampleSurfaceAt(GetParams(), GetTypedInputPackets(), point, outWaveFactor);
+}
 
-    OceanSurfaceSample sample = SampleOceanSurfaceAnalytic(params, worldX, worldZ);
+OceanSurfaceSample OceanRenderFeature::SampleSurfaceForRendering(const Mathematics::WorldPosition& point) const
+{
+    Mathematics::Vector3 waveFactor;
+    return SampleSurfaceAt(GetParams(), GetTypedInputPackets(), point, waveFactor);
+}
+
+OceanSurfaceSample OceanRenderFeature::SampleSurfaceAt(const OceanParamsGPU& params,
+                                                       const std::vector<OceanInputDrawPacket>& typedInputs,
+                                                       const Mathematics::WorldPosition& worldPoint,
+                                                       Mathematics::Vector3& outWaveFactor) const
+{
+    outWaveFactor = Mathematics::Vector3(1.0f, 1.0f, 1.0f);
+    const SurfaceQueryPoint point = MakeSurfaceQueryPoint(worldPoint, GetAnchor());
+    if (!IsSurfaceQueryAllowed(point.AnchorX, point.AnchorZ))
+        return MakeInvalidSurfaceSample(params, worldPoint);
+
+    // The steps below work on the surface point relative to the query point's sector; the sector's
+    // origin is added back at the end, in double.
+    OceanSurfaceSample sample = SampleOceanSurfaceAnalytic(params, worldPoint);
+    sample.PositionWS.X -= point.Sector.SectorOriginX;
+    sample.PositionWS.Z -= point.Sector.SectorOriginZ;
 
     // Prefer the baked FFT height field: it carries the full spectrum, so gameplay
     // can query the same waves the camera renders. If neighbour reads miss near the
     // tile edge, keep the current normal and only replace the height.
     if (m_HeightFieldReady)
-        ApplyBakedHeightFieldSample(m_HeightField, sample, params, worldX, worldZ);
-    const WaterBodyWaveOverrideSample waveOverride =
-        SampleWaterBodyWaveOverride(worldX, worldZ, params.Time);
+        ApplyBakedHeightFieldSample(m_HeightField, sample, point);
+    const WaterBodyWaveOverrideSample waveOverride = SampleWaterBodyWaveOverride(worldPoint, params.Time);
     if (IsLocalHeightFieldReady(waveOverride.LocalFFTStream))
-        BlendBakedHeightFieldSample(m_LocalHeightField[waveOverride.LocalFFTStream], sample,
-                                    worldX, worldZ, waveOverride.LocalFFTBlend);
+        BlendBakedHeightFieldSample(m_LocalHeightField[waveOverride.LocalFFTStream], sample, point,
+                                    waveOverride.LocalFFTBlend);
     sample.WaveWeight = waveOverride.Weight;
     sample.WaveChop = waveOverride.Chop;
     sample.TextureWaveMaskContributes = waveOverride.TextureWaveMaskContributes;
@@ -1053,93 +1093,61 @@ OceanSurfaceSample OceanRenderFeature::SampleSurfaceForRendering(float worldX, f
     sample.LocalWaveHeight = waveOverride.LocalHeight;
     sample.LocalWaveSlopeX = waveOverride.LocalSlopeX;
     sample.LocalWaveSlopeZ = waveOverride.LocalSlopeZ;
-    ApplyWaveWeight(sample, params, waveOverride.Weight, waveOverride.Chop);
+    ApplyWaveWeight(sample, outWaveFactor, params, waveOverride.Weight, waveOverride.Chop);
     ApplyLocalWaveSample(sample, waveOverride.LocalHeight,
                          waveOverride.LocalSlopeX, waveOverride.LocalSlopeZ);
-    ApplyTypedShapeInputs(typedInputs, sample, params, worldX, worldZ);
+    ApplyTypedShapeInputs(typedInputs, sample, outWaveFactor, params, point);
     if (m_DynWavesReadbackReady && IsDynWavesEnabled() && !m_DynWaves.IsQuiescent())
-        ApplyDynamicWaveReadbackSample(m_DynWavesReadback, sample, worldX, worldZ,
+        ApplyDynamicWaveReadbackSample(m_DynWavesReadback, sample, point,
                                        params.DynWavesAmplitude *
                                            std::max(waveOverride.Weight, 0.0f),
                                        params.DynWavesHorizontalDisplacement,
                                        params.DynWavesDisplacementClamp);
-    ApplyWaterDepthSample(m_SeabedDepth, sample, params, worldX, worldZ);
+    ApplyWaterDepthSample(m_SeabedDepth, sample, params, point.AnchorX, point.AnchorZ);
     float ribbonDepth = 0;
-    if (m_SplineRaster.SampleDepth(worldX, worldZ, ribbonDepth))
+    if (m_SplineRaster.SampleDepth(point.AnchorX, point.AnchorZ, ribbonDepth))
         ApplyWaterDepthValue(sample, params,
                              sample.HasWaterDepth ? std::min(sample.WaterDepth, ribbonDepth) : ribbonDepth);
-    ApplyRasterDepthReadbackSample(m_RasterDepthCapture, sample, params, worldX, worldZ);
+    ApplyRasterDepthReadbackSample(m_RasterDepthCapture, sample, params, point);
 
+    sample.PositionWS.X += point.Sector.SectorOriginX;
+    sample.PositionWS.Z += point.Sector.SectorOriginZ;
     return sample;
 }
 
-void OceanRenderFeature::SampleSurfaces(const OceanSurfaceQueryPoint* points, uint32 count,
+void OceanRenderFeature::SampleSurfaces(const Mathematics::WorldPosition* points, uint32 count,
                                         OceanSurfaceSample* outSamples) const
 {
     if (!points || !outSamples || count == 0)
         return;
+    if (!HasOcean())
+    {
+        const OceanParamsGPU noWater = GetParams();
+        for (uint32 i = 0; i < count; ++i)
+            outSamples[i] = MakeInvalidSurfaceSample(noWater, points[i]);
+        return;
+    }
 
     m_SimulationDemand.NoteSurfaceQuery();
     const OceanParamsGPU params = GetParams();
     const std::vector<OceanInputDrawPacket> typedInputs = GetTypedInputPackets();
+    Mathematics::Vector3 waveFactor;
     for (uint32 i = 0; i < count; ++i)
-    {
-        if (!IsSurfaceQueryAllowed(points[i].X, points[i].Z))
-        {
-            outSamples[i] = MakeInvalidSurfaceSample(params, points[i].X, points[i].Z);
-            continue;
-        }
-
-        OceanSurfaceSample sample =
-            SampleOceanSurfaceAnalytic(params, points[i].X, points[i].Z);
-        if (m_HeightFieldReady)
-            ApplyBakedHeightFieldSample(m_HeightField, sample, params, points[i].X, points[i].Z);
-        const WaterBodyWaveOverrideSample waveOverride =
-            SampleWaterBodyWaveOverride(points[i].X, points[i].Z, params.Time);
-        if (IsLocalHeightFieldReady(waveOverride.LocalFFTStream))
-            BlendBakedHeightFieldSample(m_LocalHeightField[waveOverride.LocalFFTStream], sample,
-                                        points[i].X, points[i].Z, waveOverride.LocalFFTBlend);
-        sample.WaveWeight = waveOverride.Weight;
-        sample.WaveChop = waveOverride.Chop;
-        sample.TextureWaveMaskContributes = waveOverride.TextureWaveMaskContributes;
-        sample.TextureWaveMaskCount = waveOverride.TextureWaveMaskCount;
-        sample.LocalFFTBlend = waveOverride.LocalFFTBlend;
-        sample.LocalFFTStream = waveOverride.LocalFFTStream;
-        sample.LocalWaveHeight = waveOverride.LocalHeight;
-        sample.LocalWaveSlopeX = waveOverride.LocalSlopeX;
-        sample.LocalWaveSlopeZ = waveOverride.LocalSlopeZ;
-        ApplyWaveWeight(sample, params, waveOverride.Weight, waveOverride.Chop);
-        ApplyLocalWaveSample(sample, waveOverride.LocalHeight,
-                             waveOverride.LocalSlopeX, waveOverride.LocalSlopeZ);
-        ApplyTypedShapeInputs(typedInputs, sample, params, points[i].X, points[i].Z);
-        if (m_DynWavesReadbackReady && IsDynWavesEnabled() && !m_DynWaves.IsQuiescent())
-            ApplyDynamicWaveReadbackSample(m_DynWavesReadback, sample, points[i].X, points[i].Z,
-                                           params.DynWavesAmplitude *
-                                               std::max(waveOverride.Weight, 0.0f),
-                                           params.DynWavesHorizontalDisplacement,
-                                           params.DynWavesDisplacementClamp);
-        ApplyWaterDepthSample(m_SeabedDepth, sample, params, points[i].X, points[i].Z);
-        float ribbonDepth = 0;
-        if (m_SplineRaster.SampleDepth(points[i].X, points[i].Z, ribbonDepth))
-            ApplyWaterDepthValue(sample, params,
-                                 sample.HasWaterDepth ? std::min(sample.WaterDepth, ribbonDepth)
-                                                      : ribbonDepth);
-        ApplyRasterDepthReadbackSample(m_RasterDepthCapture, sample, params,
-                                       points[i].X, points[i].Z);
-        outSamples[i] = sample;
-    }
+        outSamples[i] = SampleSurfaceAt(params, typedInputs, points[i], waveFactor);
 }
 
-OceanCurrentSample OceanRenderFeature::SampleFlow(float worldX, float worldZ) const
+OceanCurrentSample OceanRenderFeature::SampleFlow(const Mathematics::WorldPosition& point) const
 {
+    // The flow sources are held in the anchor frame.
+    const Mathematics::Vector3 anchorPoint = point - OceanAnchorOrigin(GetAnchor());
     OceanCurrentSample sample{};
-    if (!HasOcean() || !IsSurfaceQueryAllowed(worldX, worldZ))
+    if (!HasOcean() || !IsSurfaceQueryAllowed(anchorPoint.x, anchorPoint.z))
         return sample;
 
     sample.Valid = true;
     if (m_FlowReady && IsFlowEnabled())
-        sample = m_Flow.SampleFlow(worldX, worldZ);
-    m_SplineRaster.ApplyFlow(worldX, worldZ, sample);
+        sample = m_Flow.SampleFlow(anchorPoint.x, anchorPoint.z);
+    m_SplineRaster.ApplyFlow(anchorPoint.x, anchorPoint.z, sample);
     return sample;
 }
 
@@ -1175,7 +1183,7 @@ void OceanRenderFeature::ForgetSimulationClaimsBefore(uint32 frameIndex)
 }
 
 OceanSurfaceQueryHandle OceanRenderFeature::EnqueueSurfaceQueries(
-    const OceanSurfaceQueryPoint* points, uint32 count)
+    const Mathematics::WorldPosition* points, uint32 count)
 {
     if (!points || count == 0)
         return 0;
@@ -1185,10 +1193,16 @@ OceanSurfaceQueryHandle OceanRenderFeature::EnqueueSurfaceQueries(
     if (batch.Handle == 0)
         batch.Handle = m_NextSurfaceQueryHandle.fetch_add(1, std::memory_order_relaxed);
     batch.Points.assign(points, points + count);
-
-    std::lock_guard<std::mutex> lock(m_SurfaceQueryMutex);
-    m_SurfaceQueryBatches.push_back(std::move(batch));
-    return m_SurfaceQueryBatches.back().Handle;
+    const OceanSurfaceQueryHandle handle = batch.Handle;
+    {
+        std::lock_guard<std::mutex> lock(m_SurfaceQueryMutex);
+        m_SurfaceQueryBatches.push_back(std::move(batch));
+    }
+    // With no ocean the extraction system does not serve the queue, so serve it now. Test after the
+    // push: a batch that races the frame the water leaves is served by that frame or by this call.
+    if (!HasOcean())
+        ProcessQueuedSurfaceQueries();
+    return handle;
 }
 
 void OceanRenderFeature::ProcessQueuedSurfaceQueries(uint32 maxBatches)
@@ -1196,12 +1210,14 @@ void OceanRenderFeature::ProcessQueuedSurfaceQueries(uint32 maxBatches)
     struct WorkBatch
     {
         OceanSurfaceQueryHandle Handle = 0;
-        std::vector<OceanSurfaceQueryPoint> Points;
+        std::vector<Mathematics::WorldPosition> Points;
     };
 
     std::vector<WorkBatch> work;
+    OceanFeatureCollisionProvider* collisionProvider = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_SurfaceQueryMutex);
+        collisionProvider = m_CollisionProvider.get();
         for (PendingSurfaceQueryBatch& batch : m_SurfaceQueryBatches)
         {
             if (batch.Ready || batch.InProgress)
@@ -1233,11 +1249,10 @@ void OceanRenderFeature::ProcessQueuedSurfaceQueries(uint32 maxBatches)
         it->InProgress = false;
     }
 
-    // Advance the owner-keyed provider from the same extraction-thread pump as
-    // the legacy deferred batches. This keeps both APIs non-blocking and gives
-    // them identical frame cadence.
-    if (m_CollisionProvider)
-        m_CollisionProvider->Update(maxBatches);
+    // Advance the collision provider with the surface batches, so both queues have one cadence:
+    // the extraction frame with water, or the call that queues the request with no water.
+    if (collisionProvider)
+        collisionProvider->Update(maxBatches);
 }
 
 IOceanCollisionProvider& OceanRenderFeature::GetCollisionProvider()
@@ -1306,16 +1321,16 @@ OceanParamsGPU OceanRenderFeature::GetParamsForView(::GameEngine::Rendering::Vie
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     OceanParamsGPU params = m_Params;
-    if (auto it = m_UnderwaterByView.find(viewId); it != m_UnderwaterByView.end())
-        params.Underwater = it->second.Underwater;
+    if (const UnderwaterViewState* state = m_UnderwaterByView.Find(viewId))
+        params.Underwater = state->Underwater;
     return params;
 }
 
 float OceanRenderFeature::GetSubmergedDepthForView(::GameEngine::Rendering::ViewId viewId) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    if (auto it = m_UnderwaterByView.find(viewId); it != m_UnderwaterByView.end())
-        return it->second.SubmergedDepth;
+    if (const UnderwaterViewState* state = m_UnderwaterByView.Find(viewId))
+        return state->SubmergedDepth;
     return 0.0f;
 }
 
@@ -1324,10 +1339,10 @@ bool OceanRenderFeature::IsSurfaceUndersideVisible(::GameEngine::Rendering::View
     if (!m_UnderwaterEnabled.load(std::memory_order_acquire))
         return false;
     std::lock_guard<std::mutex> lock(m_Mutex);
-    const auto it = m_UnderwaterByView.find(viewId);
-    if (it == m_UnderwaterByView.end())
+    const UnderwaterViewState* state = m_UnderwaterByView.Find(viewId);
+    if (!state)
         return true;
-    return it->second.Underwater != 0u || it->second.SubmergedDepth > -kSurfaceCullClearance;
+    return state->Underwater != 0u || state->SubmergedDepth > -kSurfaceCullClearance;
 }
 
 void OceanRenderFeature::SetUnderwaterActive(::GameEngine::Rendering::ViewId viewId, bool active,
@@ -1335,7 +1350,7 @@ void OceanRenderFeature::SetUnderwaterActive(::GameEngine::Rendering::ViewId vie
 {
     const bool enabled = m_UnderwaterEnabled.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(m_Mutex);
-    UnderwaterViewState& state = m_UnderwaterByView[viewId];
+    UnderwaterViewState& state = m_UnderwaterByView.GetOrInsert(viewId);
     state.Underwater = (enabled && active) ? 1u : 0u;
     state.SubmergedDepth = submergedDepth;
 }
@@ -1377,12 +1392,50 @@ bool OceanRenderFeature::IsUnderwaterExcluded(float x, float y, float z) const
     std::lock_guard<std::mutex> lock(m_Mutex);
     for (const UnderwaterVolumeBox& b : m_UnderwaterExclusionVolumes)
     {
-        if (x < b.CenterX - b.HalfX || x > b.CenterX + b.HalfX || y < b.CenterY - b.HalfY ||
-            y > b.CenterY + b.HalfY || z < b.CenterZ - b.HalfZ || z > b.CenterZ + b.HalfZ)
+        if (x < b.Center.x - b.HalfExtent.x || x > b.Center.x + b.HalfExtent.x || y < b.Center.y - b.HalfExtent.y ||
+            y > b.Center.y + b.HalfExtent.y || z < b.Center.z - b.HalfExtent.z || z > b.Center.z + b.HalfExtent.z)
             continue;
         return true;
     }
     return false;
+}
+
+OceanViewSubmersion OceanRenderFeature::SampleViewSubmersion(const Rendering::CameraData& camera) const
+{
+    const OceanAnchor anchor = GetAnchor();
+    const OceanSnapEye eye = OceanEyeInAnchor(camera, anchor);
+    const float x = eye.X;
+    const float y = camera.cameraPos.y;
+    const float z = eye.Z;
+    OceanViewSubmersion submersion{};
+    if (IsUnderwaterExcluded(x, y, z))
+        return submersion;
+    if (HasUnderwaterVolumes())
+    {
+        // Volume / fly-through mode: submerged only when the camera sits inside
+        // an authored water volume; the overlay fog depth is measured down from
+        // that box's top. Confines the underwater look to a bounded body.
+        submersion.Submerged = TestUnderwaterVolume(x, y, z, submersion.Depth);
+        return submersion;
+    }
+    // Every body that confines the surface is hidden: there is no water to be under.
+    if (IsEveryConfiningWaterBodyHidden())
+        return submersion;
+    // Infinite SeaLevel plane. Enable the overlay + two-sided surface across
+    // the whole near-surface zone using the FLAT sea level plus a wave-crest
+    // headroom, NOT the per-XZ wave height: comparing the camera to the wavy
+    // surface at its exact XZ flickers in troughs (the surface dips a metre+
+    // below the camera), which briefly disables the overlay and exposes the
+    // un-fogged, back-face-culled surface underside as a grey void at the
+    // waterline. The fullscreen frag masks above/below per pixel, so activating
+    // a couple of metres above the surface is a no-op above the line.
+    // The depth keeps the true (wavy) depth so the overlay fog strength
+    // still tracks how deep the camera actually is.
+    constexpr float kOverlayActivationHeadroom = 2.0f; // metres above flat sea level
+    const Mathematics::WorldPosition eyeInWorld = OceanAnchorPointToWorld(anchor, Mathematics::Vector3(x, y, z));
+    submersion.Depth = SampleSurfaceForRendering(eyeInWorld).Height - y;
+    submersion.Submerged = y < GetParams().SeaLevel + kOverlayActivationHeadroom;
+    return submersion;
 }
 
 bool OceanRenderFeature::TestUnderwaterVolume(float x, float y, float z, float& outDepth) const
@@ -1390,8 +1443,8 @@ bool OceanRenderFeature::TestUnderwaterVolume(float x, float y, float z, float& 
     std::lock_guard<std::mutex> lock(m_Mutex);
     for (const UnderwaterVolumeBox& b : m_UnderwaterExclusionVolumes)
     {
-        if (x < b.CenterX - b.HalfX || x > b.CenterX + b.HalfX || y < b.CenterY - b.HalfY ||
-            y > b.CenterY + b.HalfY || z < b.CenterZ - b.HalfZ || z > b.CenterZ + b.HalfZ)
+        if (x < b.Center.x - b.HalfExtent.x || x > b.Center.x + b.HalfExtent.x || y < b.Center.y - b.HalfExtent.y ||
+            y > b.Center.y + b.HalfExtent.y || z < b.Center.z - b.HalfExtent.z || z > b.Center.z + b.HalfExtent.z)
             continue;
         return false;
     }
@@ -1399,19 +1452,20 @@ bool OceanRenderFeature::TestUnderwaterVolume(float x, float y, float z, float& 
         return true;
     for (const UnderwaterVolumeBox& b : m_UnderwaterVolumes)
     {
-        if (x < b.CenterX - b.HalfX || x > b.CenterX + b.HalfX || y < b.CenterY - b.HalfY ||
-            y > b.CenterY + b.HalfY || z < b.CenterZ - b.HalfZ || z > b.CenterZ + b.HalfZ)
+        if (!b.Drawn)
             continue;
-        outDepth = (b.CenterY + b.HalfY) - y; // depth below the box top (>= 0 inside)
+        if (x < b.Center.x - b.HalfExtent.x || x > b.Center.x + b.HalfExtent.x || y < b.Center.y - b.HalfExtent.y ||
+            y > b.Center.y + b.HalfExtent.y || z < b.Center.z - b.HalfExtent.z || z > b.Center.z + b.HalfExtent.z)
+            continue;
+        outDepth = (b.Center.y + b.HalfExtent.y) - y; // depth below the box top (>= 0 inside)
         return true;
     }
-    PolygonPointsXZ points;
     for (const UnderwaterVolumePolygon& p : m_UnderwaterVolumePolygons)
     {
         const float depth = std::max(p.Depth, 0.0f);
-        if (depth <= 0.0f || y > p.SurfaceY || y < p.SurfaceY - depth)
+        if (!p.Drawn || depth <= 0.0f || y > p.SurfaceY || y < p.SurfaceY - depth)
             continue;
-        if (!Mathematics::PointInPolygon(Mathematics::Vector2(x, z), GatherPolygonPointsXZ(p.PointCount, p.X, p.Z, points)))
+        if (!Mathematics::PointInPolygon(Mathematics::Vector2(x, z), UsedPointsXZ(p)))
             continue;
         outDepth = p.SurfaceY - y;
         return true;
@@ -1420,7 +1474,7 @@ bool OceanRenderFeature::TestUnderwaterVolume(float x, float y, float z, float& 
 }
 
 Rendering::RenderGraph::RGUploadRing::Alloc OceanRenderFeature::UploadWaterMaterials(
-    Rendering::RenderGraph::RGFrame& frame, uint64& outBytes) const
+    Rendering::RenderGraph::RGFrame& frame, const OceanAnchor& viewFrame, uint64& outBytes) const
 {
     constexpr uint64 kCountLaneBytes = 16u;
     std::lock_guard<std::mutex> lock(m_Mutex);
@@ -1430,19 +1484,41 @@ Rendering::RenderGraph::RGUploadRing::Alloc OceanRenderFeature::UploadWaterMater
         return upload;
     std::memset(upload.Ptr, 0, kCountLaneBytes);
     static_cast<uint32*>(upload.Ptr)[0] = static_cast<uint32>(m_WaterMaterials.size());
-    if (!m_WaterMaterials.empty())
-        std::memcpy(static_cast<uint8*>(upload.Ptr) + kCountLaneBytes, m_WaterMaterials.data(),
-                    outBytes - kCountLaneBytes);
+    auto* materials = reinterpret_cast<OceanWaterMaterialGPU*>(static_cast<uint8*>(upload.Ptr) + kCountLaneBytes);
+    for (size_t i = 0; i < m_WaterMaterials.size(); ++i)
+    {
+        materials[i] = WaterMaterialInFrame(m_WaterMaterials[i], m_Anchor, viewFrame);
+        materials[i].PatternFrame =
+            ComputeOceanScalePatternFrame(viewFrame, materials[i].Surface[1], materials[i].FoamDetail[1]);
+    }
     return upload;
 }
 
-void OceanRenderFeature::FillUnderwaterPortalData(OceanUnderwaterPortalData& data, uint32 maxVolumeBoxes,
+bool OceanRenderFeature::IsUnderwaterPortalOnScreen(const OceanUnderwaterPortalData& data,
+                                                    const Rendering::CameraData& camera) const
+{
+    const OceanAnchor viewFrame = OceanCameraSector(camera);
+    return IsUnderwaterPortalInView(data, OceanAnchorViewProjection(camera, viewFrame));
+}
+
+OceanCascadeLayoutGPU OceanRenderFeature::GetWaveMaskLayoutForView(const Rendering::CameraData& camera) const
+{
+    return m_WaveMask.LayoutInAnchor(OceanCameraSector(camera));
+}
+
+void OceanRenderFeature::FillUnderwaterPortalData(OceanUnderwaterPortalData& data,
+                                                  const Rendering::CameraData& camera, uint32 maxVolumeBoxes,
                                                   uint32 maxExclusionBoxes, uint32 maxPolygons,
                                                   uint32 maxOccluderBoxes) const
 {
+    // The underwater pass compares the portal data with positions in the view's ocean frame: the records move
+    // there from the anchor frame in double and round once.
+    const OceanAnchor viewFrame = OceanCameraSector(camera);
     std::lock_guard<std::mutex> lock(m_Mutex);
     data.Enabled = false;
-    data.Materials.assign(m_WaterMaterials.begin(), m_WaterMaterials.end());
+    data.Materials.clear();
+    for (const OceanWaterMaterialGPU& material : m_WaterMaterials)
+        data.Materials.push_back(WaterMaterialInFrame(material, m_Anchor, viewFrame));
     data.Ribbons.clear();
     data.Volumes.clear();
     data.Polygons.clear();
@@ -1451,21 +1527,22 @@ void OceanRenderFeature::FillUnderwaterPortalData(OceanUnderwaterPortalData& dat
     if (!m_UnderwaterEnabled.load(std::memory_order_acquire))
         return;
 
-    auto appendBox = [](std::vector<OceanUnderwaterPortalBox>& dst,
-                        const UnderwaterVolumeBox& src, uint32 maxCount)
+    auto appendBox = [this, &viewFrame](std::vector<OceanUnderwaterPortalBox>& dst,
+                                         const UnderwaterVolumeBox& src, uint32 maxCount)
     {
         if (dst.size() >= static_cast<size_t>(maxCount) ||
-            src.HalfX <= 0.0f || src.HalfY <= 0.0f || src.HalfZ <= 0.0f)
+            src.HalfExtent.x <= 0.0f || src.HalfExtent.y <= 0.0f || src.HalfExtent.z <= 0.0f)
         {
             return;
         }
         OceanUnderwaterPortalBox b{};
-        b.CenterX = src.CenterX;
-        b.CenterY = src.CenterY;
-        b.CenterZ = src.CenterZ;
-        b.HalfX = src.HalfX;
-        b.HalfY = src.HalfY;
-        b.HalfZ = src.HalfZ;
+        b.CenterX = src.Center.x;
+        b.CenterY = src.Center.y;
+        b.CenterZ = src.Center.z;
+        b.HalfX = src.HalfExtent.x;
+        b.HalfY = src.HalfExtent.y;
+        b.HalfZ = src.HalfExtent.z;
+        MoveFootprintPoint(b.CenterX, b.CenterZ, m_Anchor, viewFrame);
         dst.push_back(b);
     };
 
@@ -1479,11 +1556,12 @@ void OceanRenderFeature::FillUnderwaterPortalData(OceanUnderwaterPortalData& dat
                                             static_cast<uint32>(m_UnderwaterPortalOccluders.size())));
 
     for (const UnderwaterVolumeBox& b : m_UnderwaterVolumes)
-        appendBox(data.Volumes, b, maxVolumeBoxes);
+        if (b.Drawn)
+            appendBox(data.Volumes, b, maxVolumeBoxes);
 
     for (const UnderwaterVolumePolygon& p : m_UnderwaterVolumePolygons)
     {
-        if (data.Polygons.size() >= static_cast<size_t>(maxPolygons) ||
+        if (!p.Drawn || data.Polygons.size() >= static_cast<size_t>(maxPolygons) ||
             p.PointCount < 3u || p.Depth <= 0.0f)
         {
             continue;
@@ -1496,8 +1574,9 @@ void OceanRenderFeature::FillUnderwaterPortalData(OceanUnderwaterPortalData& dat
             p.PointCount, kMaxOceanUnderwaterPortalPolygonPoints);
         for (uint32 i = 0; i < polygon.PointCount; ++i)
         {
-            polygon.X[i] = p.X[i];
-            polygon.Z[i] = p.Z[i];
+            polygon.X[i] = p.PointsXZ[i].x;
+            polygon.Z[i] = p.PointsXZ[i].y;
+            MoveFootprintPoint(polygon.X[i], polygon.Z[i], m_Anchor, viewFrame);
         }
         data.Polygons.push_back(polygon);
     }
@@ -1509,6 +1588,7 @@ void OceanRenderFeature::FillUnderwaterPortalData(OceanUnderwaterPortalData& dat
         appendBox(data.Occluders, b, maxOccluderBoxes);
 
     m_SplineRaster.CopyUnderwaterTree(data.Ribbons);
+    MoveRibbonTree(data.Ribbons, m_Anchor, viewFrame);
     data.Enabled = !data.Ribbons.empty() || !data.Volumes.empty() || !data.Polygons.empty();
 }
 
@@ -1517,6 +1597,8 @@ void OceanRenderFeature::SetWaterBodies(const std::vector<WaterBodyBox>& boxes, 
     std::lock_guard<std::mutex> lock(m_Mutex);
     m_WaterBodies = boxes;
     m_WaterBodiesConstrainSurface = constrainSurface;
+    m_HiddenWaterBodyBoxes = static_cast<uint32>(std::ranges::count(boxes, false, &WaterBodyBox::Drawn));
+    m_HiddenWaterBodyCount.store(m_HiddenWaterBodyBoxes + m_HiddenWaterBodyPolygons, std::memory_order_relaxed);
 }
 
 void OceanRenderFeature::SetWaterBodyStamps(const std::vector<WaterBodyStamp>& stamps)
@@ -1529,6 +1611,8 @@ void OceanRenderFeature::SetWaterBodyPolygons(const std::vector<WaterBodyPolygon
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     m_WaterBodyPolygons = polygons;
+    m_HiddenWaterBodyPolygons = static_cast<uint32>(std::ranges::count(polygons, false, &WaterBodyPolygon::Drawn));
+    m_HiddenWaterBodyCount.store(m_HiddenWaterBodyBoxes + m_HiddenWaterBodyPolygons, std::memory_order_relaxed);
 }
 
 void OceanRenderFeature::SetWaterBodyWaveOverrides(
@@ -1550,7 +1634,7 @@ bool OceanRenderFeature::IsSurfaceQueryAllowed(float x, float z) const
         return true;
     for (const WaterBodyBox& b : m_WaterBodies)
     {
-        if (std::abs(x - b.CenterX) <= b.HalfX && std::abs(z - b.CenterZ) <= b.HalfZ)
+        if (std::abs(x - b.CenterXZ.x) <= b.HalfExtentXZ.x && std::abs(z - b.CenterXZ.y) <= b.HalfExtentXZ.y)
             return true;
     }
     for (const WaterBodyStamp& s : m_WaterBodyStamps)
@@ -1559,10 +1643,9 @@ bool OceanRenderFeature::IsSurfaceQueryAllowed(float x, float z) const
         if (std::abs(x - s.CenterX) <= halfWidth && std::abs(z - s.CenterZ) <= halfWidth)
             return true;
     }
-    PolygonPointsXZ points;
     for (const WaterBodyPolygon& p : m_WaterBodyPolygons)
     {
-        if (Mathematics::PointInPolygon(Mathematics::Vector2(x, z), GatherPolygonPointsXZ(p.PointCount, p.X, p.Z, points)))
+        if (Mathematics::PointInPolygon(Mathematics::Vector2(x, z), UsedPointsXZ(p)))
             return true;
     }
     return false;
@@ -1586,8 +1669,10 @@ bool OceanRenderFeature::IsWaterFootprintInView(const Mathematics::Matrix4x4& vi
         return true;
     for (const WaterBodyBox& b : m_WaterBodies)
     {
-        if (footprintInView(b.CenterX - b.HalfX, b.CenterZ - b.HalfZ, b.CenterX + b.HalfX,
-                            b.CenterZ + b.HalfZ))
+        if (!b.Drawn)
+            continue;
+        if (footprintInView(b.CenterXZ.x - b.HalfExtentXZ.x, b.CenterXZ.y - b.HalfExtentXZ.y, b.CenterXZ.x + b.HalfExtentXZ.x,
+                            b.CenterXZ.y + b.HalfExtentXZ.y))
             return true;
     }
     for (const WaterBodyStamp& s : m_WaterBodyStamps)
@@ -1599,25 +1684,49 @@ bool OceanRenderFeature::IsWaterFootprintInView(const Mathematics::Matrix4x4& vi
     }
     for (const WaterBodyPolygon& p : m_WaterBodyPolygons)
     {
-        if (frustum.IntersectsPolygon(p.X, p.Z, std::min(p.PointCount, kMaxOceanClipPolygonPoints),
-                                      minY, maxY, horizontalMargin))
+        if (!p.Drawn)
+            continue;
+        if (frustum.IntersectsPolygon(UsedPointsXZ(p), minY, maxY, horizontalMargin))
             return true;
     }
     return false;
 }
 
+bool OceanRenderFeature::IsEveryConfiningWaterBodyHidden() const
+{
+    // No body is hidden (the default): one integer read, no lock.
+    if (m_HiddenWaterBodyCount.load(std::memory_order_relaxed) == 0)
+        return false;
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    // Ribbon surfaces confine the surface but cannot be hidden.
+    float minX = 0.0f, minZ = 0.0f, maxX = 0.0f, maxZ = 0.0f;
+    if (!m_WaterBodiesConstrainSurface || m_HiddenWaterBodyBoxes + m_HiddenWaterBodyPolygons == 0 ||
+        !m_WaterBodyStamps.empty() || m_SplineRaster.SurfaceBoundsXZ(minX, minZ, maxX, maxZ))
+        return false;
+    for (const WaterBodyBox& b : m_WaterBodies)
+        if (b.Drawn)
+            return false;
+    for (const WaterBodyPolygon& p : m_WaterBodyPolygons)
+        if (p.Drawn)
+            return false;
+    return true;
+}
+
 float OceanRenderFeature::SampleWaterBodyWaveWeight(float x, float z) const
 {
-    return SampleWaterBodyWaveOverride(x, z, GetParams().Time).Weight;
+    return SampleWaterBodyWaveOverride(Mathematics::WorldPosition{x, 0.0, z}, GetParams().Time).Weight;
 }
 
 OceanRenderFeature::WaterBodyWaveOverrideSample OceanRenderFeature::SampleWaterBodyWaveOverride(
-    float x, float z, float time) const
+    const Mathematics::WorldPosition& point, float time) const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
+    // The footprints are in the anchor frame; the local waves take the phase of the point's own sector.
+    const Mathematics::Vector3 anchorPoint = point - OceanAnchorOrigin(m_Anchor);
+    const float32 x = anchorPoint.x;
+    const float32 z = anchorPoint.z;
+    const OceanQuerySectorPoint wavePoint = SplitOceanQueryPoint(point);
     WaterBodyWaveOverrideSample sample{};
-    const float32 phaseX = x + m_Params.WaveOriginOffsetX;
-    const float32 phaseZ = z + m_Params.WaveOriginOffsetZ;
     for (const WaterBodyWaveBox& b : m_WaterBodyWaveBoxes)
     {
         const float32 blend = RectInteriorWeight(x, z, b);
@@ -1626,7 +1735,7 @@ OceanRenderFeature::WaterBodyWaveOverrideSample OceanRenderFeature::SampleWaterB
         float32 localSlopeX = 0.0f;
         float32 localSlopeZ = 0.0f;
         const float32 localHeight = EvaluateLocalWaterBodyWavePacket(
-            phaseX, phaseZ, time, b.LocalWaveCount, b.LocalAmplitude, b.LocalWavelength,
+            wavePoint, time, b.LocalWaveCount, b.LocalAmplitude, b.LocalWavelength,
             b.LocalDirX, b.LocalDirZ, b.LocalWaveExtra, localSlopeX, localSlopeZ);
         sample.Weight = Math::Lerp(sample.Weight, std::max(b.Weight, 0.0f), blend);
         sample.Chop = Math::Lerp(sample.Chop, std::max(b.Chop, 0.0f), blend);
@@ -1646,7 +1755,7 @@ OceanRenderFeature::WaterBodyWaveOverrideSample OceanRenderFeature::SampleWaterB
         float32 localSlopeX = 0.0f;
         float32 localSlopeZ = 0.0f;
         const float32 localHeight = EvaluateLocalWaterBodyWavePacket(
-            phaseX, phaseZ, time, p.LocalWaveCount, p.LocalAmplitude, p.LocalWavelength,
+            wavePoint, time, p.LocalWaveCount, p.LocalAmplitude, p.LocalWavelength,
             p.LocalDirX, p.LocalDirZ, p.LocalWaveExtra, localSlopeX, localSlopeZ);
         sample.Weight = Math::Lerp(sample.Weight, std::max(p.Weight, 0.0f), blend);
         sample.Chop = Math::Lerp(sample.Chop, std::max(p.Chop, 0.0f), blend);
@@ -1685,7 +1794,8 @@ OceanRenderFeature::WaterBodyWaveOverrideSample OceanRenderFeature::SampleWaterB
 }
 
 void OceanRenderFeature::FillViewParams(
-    OceanParamsGPU& out, ::GameEngine::Rendering::ViewId viewId, uint32 frameIndex,
+    OceanParamsGPU& out, const ::GameEngine::Rendering::CameraData& camera, const OceanAnchor& viewFrame,
+    ::GameEngine::Rendering::ViewId viewId, uint32 frameIndex,
     bool refractionAvailable, bool seabedDepthAvailable, bool causticsAvailable, bool flowAvailable,
     bool dynWavesAvailable, bool waveMaskAvailable, bool clipAvailable, bool albedoAvailable,
     bool foamTextureAvailable, bool causticsTextureAvailable, bool planarReflectionAvailable)
@@ -1704,6 +1814,7 @@ void OceanRenderFeature::FillViewParams(
     params.CombineWavesAvailable = IsCombineReadyForFrame(frameIndex) ? 1u : 0u;
     params.WaveMaskAvailable = waveMaskAvailable ? 1u : 0u;
     params.LocalFFTAvailable = GetLocalFFTReadyMaskForFrame(frameIndex);
+    WriteViewFrame(params, camera, viewFrame);
     out = params;
 }
 
@@ -1752,6 +1863,12 @@ bool OceanRenderFeature::RequestSurfacePipeline(Engine::Renderer::RenderServices
 {
     EnsureForwardContributor(rs);
     return m_ForwardContributor->RequestSurfacePipeline(viewId, passKeywords, formats);
+}
+
+bool OceanRenderFeature::RequestBoundSurfacePipeline(::GameEngine::Rendering::ViewId viewId,
+                                                     const ::GameEngine::Rendering::PipelineFormatKey& formats)
+{
+    return m_ForwardContributor && m_ForwardContributor->RequestBoundSurfacePipeline(viewId, formats);
 }
 
 bool OceanRenderFeature::BuildSurfaceCommandForView(

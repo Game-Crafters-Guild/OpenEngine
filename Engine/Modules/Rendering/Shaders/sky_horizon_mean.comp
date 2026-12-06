@@ -1,0 +1,80 @@
+#version 450
+
+// Computes the interquartile mean (middle 50% by Rec.709 luminance) of GE_SKY_HORIZON_RING_TAPS
+// compass taps along the sky backdrop's horizon row (v = 0.5) once per sky update, so a small
+// bright sun region cannot pull steep Sky Horizon fog brighter than the surrounding horizon.
+
+#include "Includes/hdr_sanitize.glsl"
+#include "Includes/sky_composite.glsl"
+#include "Includes/storage_access.glsl"
+
+#define GE_SKY_HORIZON_MEAN_WORKGROUP_SIZE 128
+#if !defined(GE_SKY_HORIZON_RING_TAPS) || (GE_SKY_HORIZON_RING_TAPS != 256) || (GE_SKY_HORIZON_RING_TAPS != 2 * GE_SKY_HORIZON_MEAN_WORKGROUP_SIZE)
+#error "sky_horizon_mean.comp assumes GE_SKY_HORIZON_RING_TAPS == 256 (2 * kWorkgroupSize)"
+#endif
+
+layout(local_size_x = GE_SKY_HORIZON_MEAN_WORKGROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) restrict GE_STORAGE_WRITEONLY buffer SkyHorizonMeanOut
+{
+    vec4 mean;
+} oMean;
+
+layout(set = 0, binding = 1) uniform sampler2D uSkyBackdrop;
+
+layout(set = 0, binding = 2, std140) uniform SkyHorizonMeanParams
+{
+    float azimuthOffsetRadians;
+    uint averageAlongRow;
+    float pad0;
+    float pad1;
+} uParams;
+
+const uint kWorkgroupSize = uint(GE_SKY_HORIZON_MEAN_WORKGROUP_SIZE);
+const uint kCapacity = uint(GE_SKY_HORIZON_RING_TAPS);
+const uint kTapsPerLane = kCapacity / kWorkgroupSize;
+const uint kQuartileOffset = kCapacity / 4u;
+const uint kInterquartileCount = kCapacity / 2u;
+const vec3 kRec709Luminance = vec3(0.2126, 0.7152, 0.0722);
+
+shared uvec2 sKeys[kCapacity];
+shared uint sVals[kCapacity];
+shared vec3 sTap[kCapacity];
+shared vec3 sPartial[kWorkgroupSize];
+
+#include "Includes/sorted_transparent_sort_network.glsl"
+
+void main()
+{
+    uint lane = gl_LocalInvocationID.x;
+    float lod = uParams.averageAlongRow != 0u ? GE_SkyHorizonHdriLod(uSkyBackdrop) : 0.0;
+    float uOffset = uParams.azimuthOffsetRadians * (0.5 / GE_SKY_PI);
+
+    for (uint stepIndex = 0u; stepIndex < kTapsPerLane; ++stepIndex)
+    {
+        uint tapIndex = lane + stepIndex * kWorkgroupSize;
+        float u = fract((float(tapIndex) + 0.5) / float(kCapacity) + uOffset);
+        vec3 radiance = textureLod(uSkyBackdrop, vec2(u, 0.5), lod).rgb;
+        radiance = Sanitize(radiance);
+        float luminance = dot(radiance, kRec709Luminance);
+        // IEEE-754 non-negative float bits preserve numeric order; map <= 0 and NaN to 0u.
+        uint luminanceBits = luminance > 0.0 ? floatBitsToUint(luminance) : 0u;
+        sTap[tapIndex] = radiance;
+        sKeys[tapIndex] = uvec2(tapIndex, luminanceBits);
+        sVals[tapIndex] = tapIndex;
+    }
+
+    SortSharedBitonic(lane, kWorkgroupSize);
+
+    // Average the middle half (ranks [kQuartileOffset, kQuartileOffset + kInterquartileCount), one tap per lane).
+    sPartial[lane] = sTap[sVals[kQuartileOffset + lane]];
+    barrier();
+    for (uint stride = kWorkgroupSize >> 1u; stride > 0u; stride >>= 1u)
+    {
+        if (lane < stride)
+            sPartial[lane] += sPartial[lane + stride];
+        barrier();
+    }
+    if (lane == 0u)
+        oMean.mean = vec4(sPartial[0] / float(kInterquartileCount), 1.0);
+}

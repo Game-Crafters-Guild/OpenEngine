@@ -64,12 +64,12 @@ namespace GameEngine.Scripting
     /// </summary>
     public static unsafe partial class Navigation
     {
-        private static readonly BindingTable s_Table = BindingTable.Acquire("Navigation", 0xBB709207A2B9729EUL, 5);
-        private static readonly delegate* unmanaged[Cdecl]<uint, int> s_ClearDestination = (delegate* unmanaged[Cdecl]<uint, int>)s_Table[0];
-        private static readonly delegate* unmanaged[Cdecl]<uint, AgentStatus*, int> s_GetStatus = (delegate* unmanaged[Cdecl]<uint, AgentStatus*, int>)s_Table[1];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, Vector3*, byte*, int> s_MarkDirty = (delegate* unmanaged[Cdecl]<uint, Vector3*, Vector3*, byte*, int>)s_Table[2];
-        private static readonly delegate* unmanaged[Cdecl]<uint, byte*, int> s_RequestBake = (delegate* unmanaged[Cdecl]<uint, byte*, int>)s_Table[3];
-        private static readonly delegate* unmanaged[Cdecl]<uint, Vector3*, byte*, int> s_SetDestination = (delegate* unmanaged[Cdecl]<uint, Vector3*, byte*, int>)s_Table[4];
+        private static readonly BindingTable s_Table = BindingTable.Acquire("Navigation", 0x0EA1CDCABBC21084UL, 5);
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_ClearDestination = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[0];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, AgentStatus*, int> s_GetStatus = (delegate* unmanaged[Cdecl]<ulong, AgentStatus*, int>)s_Table[1];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, WorldPosition*, WorldPosition*, byte*, int> s_MarkDirty = (delegate* unmanaged[Cdecl]<ulong, WorldPosition*, WorldPosition*, byte*, int>)s_Table[2];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, byte*, int> s_RequestBake = (delegate* unmanaged[Cdecl]<ulong, byte*, int>)s_Table[3];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, WorldPosition*, byte*, int> s_SetDestination = (delegate* unmanaged[Cdecl]<ulong, WorldPosition*, byte*, int>)s_Table[4];
 
         /// <summary>
         /// The Navigation script API of one entity: `entity.Navigation`.
@@ -94,7 +94,7 @@ namespace GameEngine.Scripting
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void ClearDestination()
             {
-                int code = s_ClearDestination(m_Entity.Id);
+                int code = s_ClearDestination(m_Entity.Bits);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Navigation.ClearDestination");
             }
@@ -106,20 +106,20 @@ namespace GameEngine.Scripting
             public AgentStatus GetStatus()
             {
                 AgentStatus result = default;
-                int code = s_GetStatus(m_Entity.Id, &result);
+                int code = s_GetStatus(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Navigation.GetStatus");
                 return result;
             }
 
             /// <summary>
-            /// Rebakes the tiles of the entity's mesh NavigationSurface under the box from `min` to `max` (X and Z; a tile spans every height, so Y is not read), for a change the surface does not watch: geometry a game placed or moved that is not a carving obstacle. The surface watches the terrain and its carving obstacles itself. The tiles join the surface's dirty queue, also while it bakes or loads; a few a frame, each whose content changed is rebuilt and replaces the old one, which serves until then, and agents whose path crosses a replaced tile replan. Returns false when the entity has no NavigationSurface in Mesh mode: a grid surface rebakes through RequestBake only.
+            /// Rebakes the tiles under the box from `min` to `max` (exact world positions, any corner order; X and Z only) for geometry that a game placed or moved. Terrain and carving obstacles need no call. A few tiles rebake each frame; the old tiles serve until then. Returns false unless the entity has a Mesh-mode NavigationSurface.
             /// </summary>
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
-            public bool MarkDirty(Vector3 min, Vector3 max)
+            public bool MarkDirty(WorldPosition min, WorldPosition max)
             {
                 byte result = default;
-                int code = s_MarkDirty(m_Entity.Id, &min, &max, &result);
+                int code = s_MarkDirty(m_Entity.Bits, &min, &max, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Navigation.MarkDirty");
                 return result != 0;
@@ -132,35 +132,38 @@ namespace GameEngine.Scripting
             public bool RequestBake()
             {
                 byte result = default;
-                int code = s_RequestBake(m_Entity.Id, &result);
+                int code = s_RequestBake(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Navigation.RequestBake");
                 return result != 0;
             }
 
             /// <summary>
-            /// Orders the entity's NavigationAgent to walk to `worldPoint`, in place of any order it has. The agent walks on the surface its Surface names, or on the only surface in the scene when Surface is empty. The order is always stored: GetStatus says, on this frame and later ones, whether it waits, walks, arrived or failed, and why. The destination moves onto the walkable ground under or beside it; when there is none within 5 m above or below and twice the agent's Radius across, the order fails with DestinationOffSurface. Returns false only when the entity has no NavigationAgent.
+            /// Orders the entity's NavigationAgent to walk to `worldPoint` (an exact world position), in place of any order it has. The agent walks on the surface its Surface names, or on the only surface in the scene when Surface is empty. The order is always stored: GetStatus says, on this frame and later ones, whether it waits, walks, arrived or failed, and why. The destination moves onto the walkable ground under or beside it; when there is none within 5 m above or below and twice the agent's Radius across, the order fails with DestinationOffSurface. Returns false only when the entity has no NavigationAgent.
             /// </summary>
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
-            public bool SetDestination(Vector3 worldPoint)
+            public bool SetDestination(WorldPosition worldPoint)
             {
                 byte result = default;
-                int code = s_SetDestination(m_Entity.Id, &worldPoint, &result);
+                int code = s_SetDestination(m_Entity.Bits, &worldPoint, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Navigation.SetDestination");
                 return result != 0;
             }
         }
     }
-}
 
-namespace GameEngine
-{
-    public readonly partial struct Entity
+    /// <summary>
+    /// The Navigation script API of an entity: `entity.Navigation`.
+    /// </summary>
+    public static class NavigationEntityExtensions
     {
-        /// <summary>
-        /// The Navigation script API of this entity.
-        /// </summary>
-        public global::GameEngine.Scripting.Navigation.View Navigation => new global::GameEngine.Scripting.Navigation.View(this);
+        extension(Entity entity)
+        {
+            /// <summary>
+            /// The Navigation script API of this entity.
+            /// </summary>
+            public global::GameEngine.Scripting.Navigation.View Navigation => new global::GameEngine.Scripting.Navigation.View(entity);
+        }
     }
 }

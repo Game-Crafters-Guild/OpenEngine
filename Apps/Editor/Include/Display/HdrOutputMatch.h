@@ -38,9 +38,7 @@ HdrOutputRequestResolution ResolveHdrOutputRequest(bool projectEnabled,
 ///
 /// Those costs are the editor's own and land on every backend. A swapchain
 /// recreate is backend-dependent on top of them: VulkanDevice::SetHdrOutputMode
-/// returns early when its own inputs are unchanged, while D3D12Device folds
-/// "metadata was supplied" into its changed test and ApplyForMonitor always
-/// supplies it.
+/// returns early when its own inputs are unchanged.
 ///
 /// An HDR request is matched on `enabled`/`requestedMode` — what the device
 /// accepted — never on `activeMode`. A display exposing no HDR colorspace

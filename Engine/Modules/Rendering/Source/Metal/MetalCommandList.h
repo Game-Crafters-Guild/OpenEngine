@@ -60,6 +60,7 @@ class MetalCommandList : public CommandList
 
     void CopyBuffer(BufferHandle src, BufferHandle dst, size_t size, size_t srcOffset = 0, size_t dstOffset = 0) override;
     void CopyTexture(TextureHandle src, TextureHandle dst) override;
+    void CopyTextureLayer(TextureHandle src, uint32_t srcLayer, TextureHandle dst, uint32_t dstLayer) override;
     void FillBuffer(BufferHandle dst, size_t offset, size_t size, uint32_t value) override;
     void CopyTextureToBuffer(TextureHandle srcTexture, BufferHandle dstBuffer, uint32_t width, uint32_t height,
                              uint32_t SrcX = 0, uint32_t SrcY = 0, size_t DstOffsetBytes = 0,
@@ -68,7 +69,7 @@ class MetalCommandList : public CommandList
                                         uint32_t width, uint32_t height, uint32_t SrcX = 0, uint32_t SrcY = 0,
                                         size_t DstOffsetBytes = 0, size_t dstRowPitchBytes = 0, uint32_t depth = 1,
                                         size_t dstSlicePitchBytes = 0) override;
-    void ClearColorImageSubresource(TextureHandle texture, uint32_t mip, uint32_t layer, const float rgba[4]) override;
+    void ClearColorImageSubresource(TextureHandle texture, uint32_t mip, uint32_t layer, const ColorLinear& color) override;
     void CopyBufferToTextureSubresource(BufferHandle srcBuffer, TextureHandle dstTexture, uint32_t mip, uint32_t layer,
                                         uint32_t width, uint32_t height, size_t srcOffsetBytes = 0,
                                         size_t srcRowPitchBytes = 0, uint32_t depth = 1,
@@ -92,7 +93,6 @@ class MetalCommandList : public CommandList
     void EndEvent() override;
     void SetMarker(const char* name) override;
 
-    void ClearRenderTarget(TextureHandle target, float r, float g, float b, float a) override;
     void GetTextureSize(TextureHandle texture, uint32_t& outWidth, uint32_t& outHeight) override;
 
     // Ends open encoders and hands the command buffer (+1, uncommitted) to
@@ -119,6 +119,15 @@ class MetalCommandList : public CommandList
     // pass's attached visibility-result buffer. No-op outside a render pass.
     void SetVisibilityResultMode(uint32_t mode, uint64_t offsetBytes);
 
+#if GE_DEBUG_INSTRUMENTATION
+    // Resident-map probes that the descriptor set binds of this list made since its creation.
+    uint64_t DebugGetResidentLookupCount() const { return m_ResidentLookupCount; }
+    // Updates of the GPU-driven fence, and waits on it at the open of a compute encoder, since the list's creation.
+    uint64_t DebugGetGpuDrivenFenceUpdateCount() const { return m_GpuDrivenFenceUpdateCount; }
+    uint64_t DebugGetComputeGpuDrivenFenceWaitCount() const { return m_ComputeGpuDrivenFenceWaitCount; }
+    uint64_t DebugGetIndirectCountTranslationCount() const { return m_IndirectCount.DebugGetTranslationCount(); }
+#endif
+
   private:
     // Reserved Metal buffer index for engine push constants. Matches the
     // SPIRV-Cross MSL default the milestone-3 translator will pin.
@@ -126,15 +135,22 @@ class MetalCommandList : public CommandList
     static constexpr uint32_t kMaxPushConstantBytes = 128;
 
     void EndActiveEncoders();
+    // An event (a render-graph pass) never shares a compute encoder with another event: each compute encoder holds
+    // one event's dispatches and carries its name, so a GPU trace and the encoder's timestamp samples time that event alone.
+    void EndComputeEncoderAtEventBoundary();
     void EndRenderEncoder();
     void MarkEncoderWork() { ++m_EncoderWorkMark; }
     // A blit that writes `destination` may rewrite draw records or counts.
     void InvalidateIndirectCountTranslationIfWritten(const MetalBuffer* destination);
     MTL::BlitCommandEncoder* EnsureBlitEncoder();
     MTL::ComputeCommandEncoder* EnsureComputeEncoder();
+    // Returns the Metal texture of the attachment. With useView, returns a view of the format, mips and layers
+    // in viewDesc, which the device keeps with the texture (GetOrCreateAttachmentView). Returns null on failure.
+    // A level or layer count of 0 gives 1, not "all remaining" as TextureViewDesc states.
+    MTL::Texture* ResolveAttachmentTexture(TextureHandle handle, bool useView, const TextureViewDesc& viewDesc);
     // ClearColorImageSubresource for a texture without render-target usage.
     void ClearColorImageSubresourceByBlit(const MetalTexture& tex, uint32_t mip, uint32_t layer,
-                                          const float rgba[4]);
+                                          const ColorLinear& color);
     void ApplyRenderState();
     void ApplyPushConstants();
 
@@ -149,6 +165,8 @@ class MetalCommandList : public CommandList
     MetalDevice& m_Device;
     IDevice::QueueType m_Queue;
 
+    // A method that makes an autoreleased object releases it in a scoped pool before it returns, also outside a
+    // frame. The owned (+1) references below keep the command buffer and the open encoder from one call to the next.
     MTL::CommandBuffer* m_CommandBuffer = nullptr; // owned (+1) while recording
     MTL::RenderCommandEncoder* m_RenderEncoder = nullptr;   // owned (+1)
     MTL::BlitCommandEncoder* m_BlitEncoder = nullptr;       // owned (+1)
@@ -164,7 +182,14 @@ class MetalCommandList : public CommandList
     // fresh (stateless) encoder always re-applies; lets ApplyRenderState skip
     // the ~6 redundant Metal calls when the same PSO is re-set within a pass.
     PipelineHandle m_AppliedRenderPipeline{};
-    BufferHandle m_IndexBuffer{};
+    // What draws read from the bound pipeline, copied at SetPipeline, so that a draw does not
+    // look the pipeline up again.
+    MTL::PrimitiveType m_PrimitiveType = MTL::PrimitiveTypeTriangle;
+    bool m_IsMeshPipeline = false;
+    MTL::Size m_MeshThreads = MTL::Size::Make(1, 1, 1);
+    // Taken at SetIndexBuffer. A destroyed buffer releases its Metal object only when its frame
+    // slot is recycled, so the object stays valid for a recording that ends within the frames in flight.
+    MTL::Buffer* m_IndexMtlBuffer = nullptr;
     MTL::IndexType m_IndexType = MTL::IndexTypeUInt16;
 
     // Vulkan vertex binds persist across render-pass boundaries; Metal encoder
@@ -179,6 +204,8 @@ class MetalCommandList : public CommandList
     uint32_t m_RenderTargetHeight = 0;
     bool m_PassHasDepth = false;
     bool m_PassDepthReadOnly = false;
+    // Value of RenderPassDesc::mayDrawIndirectCount for the open render pass.
+    bool m_PassMayDrawIndirectCount = false;
     // Attachment formats of the open pass — gates sticky pipeline reapply
     // (Metal validates formats at bind time, Vulkan only at draw time).
     PipelineFormatKey m_PassFormatKey{};
@@ -213,10 +240,12 @@ class MetalCommandList : public CommandList
     static constexpr uint32_t kMaxDescriptorSets = 8;
     // The argument table bound at each set index of the open encoder. Transient
     // sets share their frame's arena pages, so a table is its buffer and offset.
+    // ResidentsVersion is the stamp of the residents that the encoder declared for the table.
     struct BoundArgumentTable
     {
         MTL::Buffer* Buffer = nullptr;
         size_t Offset = 0;
+        uint64_t ResidentsVersion = 0;
     };
     std::array<BoundArgumentTable, kMaxDescriptorSets> m_EncoderBoundSets{};
     // The usage that the open encoder declares for each resource. A new encoder clears the map, and the
@@ -224,14 +253,20 @@ class MetalCommandList : public CommandList
     FastHashMap<MTL::Resource*, MTL::ResourceUsage> m_EncoderResidents;
     std::vector<MTL::Resource*> m_ScratchReadResidents;
     std::vector<MTL::Resource*> m_ScratchWriteResidents;
+#if GE_DEBUG_INSTRUMENTATION
+    // One list records on one thread at a time, so the count is a plain field.
+    uint64_t m_ResidentLookupCount = 0;
+    uint64_t m_GpuDrivenFenceUpdateCount = 0;
+    uint64_t m_ComputeGpuDrivenFenceWaitCount = 0;
+#endif
 
-    // Residency-set path (MetalDevice::UsesResidencySet): the BDA compute->draw
-    // hazard is ordered with the device fence instead of useResources tracking.
-    // A compute encoder signals the fence at end; the next render/compute
-    // encoder waits before reading. True once a compute has signalled in the
-    // current command buffer (the fence orders within a CB only); reset in
-    // Begin() so a fresh CB does not wait on a stale signal.
+    // Residency-set path (MetalDevice::UsesResidencySet): no encoder declares the device-address buffers, so the
+    // device fence orders a compute write to one before a later read through its address. True once a compute
+    // encoder updated the fence in this command buffer; later render and compute encoders then wait on it.
     bool m_GpuDrivenFenceSignaled = false;
+    // The open compute encoder bound a device-address buffer as storage, dispatched a pipeline that uses device
+    // addresses, or filled a device-address buffer. Only such an encoder updates the fence at its end.
+    bool m_ComputeEncoderTouchesDeviceAddresses = false;
 
     MetalIndirectCountEncoder m_IndirectCount;
 };

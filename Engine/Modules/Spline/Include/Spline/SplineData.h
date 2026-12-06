@@ -42,6 +42,10 @@ public:
     // into A->B->A, which retraces its own centreline and encloses zero area.
     static constexpr size_t kMinClosedPointCount = 3;
 
+    // Most control points that a scene or prefab file can give one spline: 64 MiB of points. A file
+    // whose spline block names more points does not read.
+    static constexpr size_t kMaxPointCount = (64u * 1024u * 1024u) / sizeof(SplineControlPoint);
+
     uint32 GetSegmentCount() const;
     bool IsValid() const { return Points.size() >= kMinPointCount; }
 

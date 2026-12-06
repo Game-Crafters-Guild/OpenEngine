@@ -184,6 +184,14 @@ void RGGraph::PreventCulling(RGPassId pass)
     m_Passes[pass].PreventCull = true;
 }
 
+void RGGraph::DiscardPassDeclarations(RGPassId pass)
+{
+    assert(pass < m_Passes.size() && "DiscardPassDeclarations: unknown pass");
+    std::erase_if(m_Accesses, [pass](const RGAccessRecord& a) { return a.Pass == pass; });
+    m_PassAccValid = false;
+    m_Passes[pass].PreventCull = false;
+}
+
 void RGGraph::AddOrderingEdge(RGPassId before, RGPassId after)
 {
     assert(before < m_Passes.size() && after < m_Passes.size() &&

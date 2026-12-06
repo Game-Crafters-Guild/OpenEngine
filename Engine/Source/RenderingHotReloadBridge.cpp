@@ -5,7 +5,7 @@
 #include <regex>
 
 #include "AssetCore/AssetEvents.h"
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/HotReloadIntegration.h"
 

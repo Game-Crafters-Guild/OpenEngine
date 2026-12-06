@@ -79,11 +79,7 @@ bool SeedCustomPathFromEarth(SkyEnvironment& sky)
 
 float PhysicalSunIlluminanceLux(const SkyEnvironment& sky, float sunElevationDegrees, float sunLux, float hours)
 {
-    const float dayKeyTimesHours[4] = {sky.DayKeyTimesHours.Midnight, sky.DayKeyTimesHours.Dawn,
-                                       sky.DayKeyTimesHours.Midday, sky.DayKeyTimesHours.Sunset};
-    const ColorLinear sunTint =
-        Rendering::SampleSkyColorKeyframeCurve(hours, dayKeyTimesHours, sky.SunTintKeys.Midnight, sky.SunTintKeys.Dawn,
-                                               sky.SunTintKeys.Midday, sky.SunTintKeys.Sunset);
+    const ColorLinear sunTint = SampleSkyColorKeyframeCurve(hours, sky.DayKeyTimesHours, sky.SunTintKeys);
 
     const ColorLinear ground = Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), sunTint,
                                                                       std::sin(sunElevationDegrees * kDegreesToRadians));

@@ -14,6 +14,7 @@ void ApplyCompositeModelFromRuntimeTimeline(const Animation::Timeline& timeline,
 
 nlohmann::json SaveTimelineDocumentFromCompositeModel(const TimeCompositeModel& model);
 
+/// Loads `doc` into `outModel`. When the load fails, `outModel` does not change and `outError` holds the reason.
 bool LoadCompositeModelFromTimelineDocument(const nlohmann::json& doc, TimeCompositeModel& outModel, std::string* outError = nullptr);
 
 } // namespace GameEngine::Editor

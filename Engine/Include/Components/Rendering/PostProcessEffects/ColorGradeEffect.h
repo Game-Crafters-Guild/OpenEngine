@@ -28,16 +28,14 @@ struct ColorGradeEffect {
 
     // Global adjustments. Contrast pivots on encoded mid-grey; Saturation lerps
     // toward luma (1 = unchanged). HueShift rotates hue in degrees [-180, 180]
-    // (HSV rotation on the graded color, applied after the corrector — URP's
-    // ColorAdjustments.hueShift semantics).
+    // (HSV rotation on the graded color, applied after the corrector).
     float32 Contrast{1.0f};
     float32 Saturation{1.0f};
     float32 HueShift{0.0f};
 
-    // White balance, URP ranges: Temperature warms (+) / cools (-), Tint pushes
-    // magenta (+) / green (-), both [-100, 100] with 0 = neutral. Resolved on the
-    // CPU to von Kries LMS gains (URP's ColorBalanceToLMSCoeffs math) and applied
-    // in linear before the corrector, so a converted Unity WhiteBalance matches.
+    // White balance, both [-100, 100] with 0 neutral. Temperature: -100 corrects tungsten (2856 K), +100
+    // 15000 K skylight, linear in mired on each side of D65. Tint: +-100 moves the light +-0.05 Duv off
+    // the Planckian locus, + pushes magenta, and stops where a cone response is 0.2 of D65's.
     float32 Temperature{0.0f};
     float32 Tint{0.0f};
 

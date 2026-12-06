@@ -33,6 +33,7 @@ namespace GameEngine.ECS
         String = 20,
         Bytes = 21,
         RenderLayerMask = 22,
+        WorldPosition = 23,
     }
 
     /// <summary>

@@ -148,7 +148,7 @@ TEST(InlineModeTrampoline, ShutdownConsumesOnlyItsOwnDeferredWork)
         EXPECT_EQ(innerRuns, 1);
         EXPECT_EQ(outerRuns, 0);
         EXPECT_TRUE(cancelled.IsDone());
-        EXPECT_TRUE(cancelled.HasFailed());
+        EXPECT_TRUE(cancelled.IsCancelled());
     };
     outer.EnqueueWork([&] { descend(63); });
     EXPECT_EQ(innerRuns, 1);

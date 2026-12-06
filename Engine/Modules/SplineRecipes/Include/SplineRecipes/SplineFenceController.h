@@ -125,7 +125,9 @@ private:
         Components::SplineFence Recipe{}; // sanitized at gather time
         uint32 SplineDataIndex = 0;
         uint32 SplineDataGeneration = 0;
-        Mathematics::Matrix4x4 WorldMatrix;
+        // The placer's frame: its anchor (WorldPosition::FrameAnchor) and its matrix relative to the anchor.
+        Mathematics::WorldPosition Anchor{};
+        Mathematics::Matrix4x4 FrameMatrix;
     };
 
     // Returns true when pieces were spawned or destroyed (caller flushes the
@@ -144,7 +146,7 @@ private:
     static bool RetireAll(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
                           FenceState& state);
 
-    FlatMap<uint32, FenceState> m_States; // key: spline entity id
+    FlatMap<ECS::EntityHandle, FenceState> m_States; // key: spline entity
     Engine::Renderer::ModelResolveCache m_ModelCache;
     OverrideMaterialCache m_OverrideMaterials;
     uint64 m_VisitStamp = 0;

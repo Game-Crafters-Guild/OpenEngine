@@ -1,7 +1,11 @@
 #include "Ocean/Systems/OceanExtractionSystem.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "FileSystem/SharedFileRead.h"
+#include "Mathematics/Angle.h"
+#include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector2.h"
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanCollisionProvider.h"
 #include "Ocean/OceanFFTCollisionAsset.h"
 #include "Ocean/OceanInputDrawSource.h"
@@ -10,11 +14,12 @@
 #include "Ocean/OceanSeaLevel.h"
 #include "Ocean/OceanSettingsAsset.h"
 #include "Ocean/OceanTypes.h"
+#include "Ocean/OceanWaterMaterial.h"
 
 #include "Assets/AssetManager.h"
-#include "Assets/BinaryAsset.h"
 #include "Assets/TextureAsset.h"
 #include "Assets/TextureCook.h"
+#include "Components/Name.h"
 #include "Components/Rendering/Ocean.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/LightPhotometry.h"
@@ -42,10 +47,9 @@
 #include <filesystem>
 #include <iterator>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 namespace GameEngine::Ocean
 {
@@ -68,9 +72,11 @@ float SrgbChannelToLinear(float value)
     return std::pow((value + 0.055f) / 1.055f, 2.4f);
 }
 
-float32 ClampNonNegativeFinite(float32 value)
+// Ocean seconds per world second of this frame; zero while the engine clock stands still.
+float32 OceanTimeRate(const OceanTimeSample& clock, float32 engineDeltaTime)
 {
-    return std::isfinite(value) ? std::max(value, 0.0f) : 0.0f;
+    return engineDeltaTime > 0.0f ? ClampNonNegativeFinite(clock.DeltaTime / engineDeltaTime)
+                                  : 0.0f;
 }
 
 float ReadTextureChannel01(const TextureAsset& texture, size_t pixelIndex, uint32 channel,
@@ -143,31 +149,11 @@ OceanCpuTextureRG MakeOceanCpuTextureRG(const TextureAsset& texture)
     return out;
 }
 
-OceanCpuTextureRG LoadOceanCpuTextureRG(const GUID& guid)
+// Empty while the texture loads and after a failed load.
+OceanCpuTextureRG LoadOceanCpuTextureRG(OceanAssetCache<TextureAsset>& textures, const GUID& guid)
 {
-    if (guid.IsNull())
-        return {};
-
-    AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
-    SharedPtr<Asset> asset = assetManager.GetAsset(guid);
-    if ((!asset || !asset->IsLoaded()) && !guid.IsNull())
-        asset = assetManager.LoadAssetAsync(guid).get();
-    if (auto* texture = dynamic_cast<TextureAsset*>(asset.get()))
-    {
-        if (texture->IsLoaded())
-            return MakeOceanCpuTextureRG(*texture);
-    }
-
-    AssetMetadata metadata{};
-    if (assetManager.GetRegistry().TryGetAssetMetadata(guid, metadata) &&
-        !metadata.Path.empty())
-    {
-        TextureAsset texture(guid, metadata.Path);
-        if (texture.Load())
-            return MakeOceanCpuTextureRG(texture);
-    }
-
-    return {};
+    const std::shared_ptr<const TextureAsset> texture = textures.Find(guid);
+    return texture ? MakeOceanCpuTextureRG(*texture) : OceanCpuTextureRG{};
 }
 
 float Hash01(uint32 i)
@@ -179,59 +165,88 @@ float Hash01(uint32 i)
 struct DepthCacheStreamCamera
 {
     bool Valid = false;
-    float X = 0.0f;
-    float Z = 0.0f;
+    // X in .x and Z in .y.
+    Mathematics::Vector2 EyeXZ;
 };
 
-DepthCacheStreamCamera ResolveDepthCacheStreamCamera(Engine::Renderer::RenderServices* rs)
+// Sets `out` to the eye of `cameraId` in the anchor frame. False when the camera has no data.
+bool TryUseStreamCamera(Engine::Renderer::RenderServices& renderServices, ::GameEngine::Rendering::CameraId cameraId,
+                        const OceanAnchor& anchor, DepthCacheStreamCamera& out)
+{
+    if (cameraId == 0)
+        return false;
+    const auto* cameraData = renderServices.Views().FindCameraData(cameraId);
+    if (!cameraData)
+        return false;
+    const OceanSnapEye eye = OceanEyeInAnchor(*cameraData, anchor);
+    out.Valid = true;
+    out.EyeXZ = Mathematics::Vector2(eye.X, eye.Z);
+    return true;
+}
+
+// The camera that orders the saved depth caches and the local FFT streams, its eye in the anchor frame.
+DepthCacheStreamCamera ResolveDepthCacheStreamCamera(Engine::Renderer::RenderServices* renderServices,
+                                                     const OceanAnchor& anchor)
 {
     DepthCacheStreamCamera out{};
-    if (!rs)
+    if (!renderServices)
         return out;
 
-    auto useCamera = [&](::GameEngine::Rendering::CameraId cameraId) -> bool {
-        if (cameraId == 0)
-            return false;
-        const auto* cam = rs->Views().FindCameraData(cameraId);
-        if (!cam)
-            return false;
-        out.Valid = true;
-        out.X = cam->cameraPos.x;
-        out.Z = cam->cameraPos.z;
-        return true;
-    };
-
-    if (useCamera(rs->Views().GetViewpointCamera()))
+    if (TryUseStreamCamera(*renderServices, renderServices->Views().GetViewpointCamera(), anchor, out))
         return out;
 
-    for (const auto& view : rs->Views().GetViews())
+    for (const auto& view : renderServices->Views().GetViews())
     {
         if (!view.RenderedByPipeline())
             continue;
-        if (useCamera(view.cameraId))
+        if (TryUseStreamCamera(*renderServices, view.cameraId, anchor, out))
             return out;
     }
     return out;
 }
 
-float DistanceSqToRectXZ(float x, float z, float originX, float originZ,
-                         float sizeX, float sizeZ)
+// The squared distance on the ground from `point` to the rectangle at `origin` (its low corner) with `size`.
+// Each vector holds X in .x and Z in .y.
+float DistanceSquaredToRectXZ(const Mathematics::Vector2& point, const Mathematics::Vector2& origin,
+                              const Mathematics::Vector2& size)
 {
-    const float halfX = std::max(sizeX * 0.5f, 0.0f);
-    const float halfZ = std::max(sizeZ * 0.5f, 0.0f);
-    const float centerX = originX + halfX;
-    const float centerZ = originZ + halfZ;
-    const float dx = std::max(std::abs(x - centerX) - halfX, 0.0f);
-    const float dz = std::max(std::abs(z - centerZ) - halfZ, 0.0f);
-    return dx * dx + dz * dz;
+    const Mathematics::Vector2 half(std::max(size.x * 0.5f, 0.0f), std::max(size.y * 0.5f, 0.0f));
+    const Mathematics::Vector2 center = origin + half;
+    const Mathematics::Vector2 outside(std::max(std::abs(point.x - center.x) - half.x, 0.0f),
+                                       std::max(std::abs(point.y - center.y) - half.y, 0.0f));
+    return outside.x * outside.x + outside.y * outside.y;
 }
 
-float DistanceSqToCenteredRectXZ(float x, float z, float centerX, float centerZ,
-                                 float halfX, float halfZ)
+// The squared distance on the ground from `point` to the rectangle at `center` with half extents `half`.
+// Each vector holds X in .x and Z in .y.
+float DistanceSquaredToCenteredRectXZ(const Mathematics::Vector2& point, const Mathematics::Vector2& center,
+                                      const Mathematics::Vector2& half)
 {
-    const float dx = std::max(std::abs(x - centerX) - std::max(halfX, 0.0f), 0.0f);
-    const float dz = std::max(std::abs(z - centerZ) - std::max(halfZ, 0.0f), 0.0f);
-    return dx * dx + dz * dz;
+    const Mathematics::Vector2 outside(std::max(std::abs(point.x - center.x) - std::max(half.x, 0.0f), 0.0f),
+                                       std::max(std::abs(point.y - center.y) - std::max(half.y, 0.0f), 0.0f));
+    return outside.x * outside.x + outside.y * outside.y;
+}
+
+// The draw packet of one typed input: its center in the anchor frame, its extents and its feather at 0 or more.
+OceanInputDrawPacket MakeTypedInputPacket(ECS::EntityHandle entity, const Components::WorldTransform& transform,
+                                          const Mathematics::WorldPosition& anchorOrigin, OceanInputFamily family,
+                                          int32 priority, Components::OceanInputBlend blend,
+                                          Components::OceanInputGeometryType geometry,
+                                          const Mathematics::Vector2& extentXZ, float32 feather)
+{
+    OceanInputDrawPacket packet{};
+    packet.Family = family;
+    packet.Blend = static_cast<OceanInputBlendMode>(blend);
+    packet.Geometry = static_cast<OceanInputGeometry>(geometry);
+    packet.Priority = priority;
+    packet.Entity = entity;
+    const Mathematics::Vector3 center = transform.GetPosition() - anchorOrigin;
+    packet.CenterX = center.x;
+    packet.CenterZ = center.z;
+    packet.ExtentX = std::max(extentXZ.x, 0.0f);
+    packet.ExtentZ = std::max(extentXZ.y, 0.0f);
+    packet.Feather = std::max(feather, 0.0f);
+    return packet;
 }
 
 static_assert(Components::OceanWaterBodyLocalWaveCapacity == kMaxOceanWaveMaskLocalWaves,
@@ -240,7 +255,7 @@ static_assert(Components::OceanWaterBodyLocalWaveCapacity == kMaxOceanWaveMaskLo
 void WriteLocalWaveSlot(Mathematics::Vector4& outWave, float32 amplitude, float32 wavelength,
                         float32 directionDegrees)
 {
-    const float32 localWaveRad = directionDegrees * 0.01745329252f;
+    const float32 localWaveRad = Mathematics::ToRadians(directionDegrees);
     outWave[0] = std::max(amplitude, 0.0f);
     outWave[1] = std::max(wavelength, 0.1f);
     outWave[2] = std::cos(localWaveRad);
@@ -281,7 +296,7 @@ void BuildGerstnerWaves(const Components::OceanWaveSpectrum& spec, OceanParamsGP
     constexpr uint32 numWaves = 12; // <= kMaxGerstnerWaves
     const float maxWL = (spec.MaxWavelength > 1.0f) ? spec.MaxWavelength : 250.0f;
     const float minWL = maxWL / 64.0f;
-    const float windRad = spec.WindDirectionDegrees * 0.01745329252f;
+    const float windRad = Mathematics::ToRadians(spec.WindDirectionDegrees);
     const float windSpeed = ClampNonNegativeFinite(spec.WindSpeed);
     const float windScale = windSpeed * windSpeed * 0.022f * spec.AmplitudeScale;
     const float spread = std::max(spec.DirectionalSpread, 0.0f);
@@ -295,7 +310,7 @@ void BuildGerstnerWaves(const Components::OceanWaveSpectrum& spec, OceanParamsGP
         const float amp = windScale * std::pow(wl / maxWL, 0.9f);
         const float angOffset = (Hash01(i * 7u + 3u) - 0.5f) * spread * 2.0f;
         const float a = windRad + angOffset;
-        const float k = 6.2831853f / wl;
+        const float k = 2.0f * std::numbers::pi_v<float> / wl;
         float steep = 0.75f /
                       (k * std::max(amp, 1e-3f) * static_cast<float>(numWaves));
         steep = std::min(steep, 1.0f);
@@ -321,157 +336,56 @@ uint32 BuildWaterBodySpectrumWavePacket(const Components::OceanWaveSpectrum& spe
     {
         float32 Amplitude = 0.0f;
         float32 Wavelength = 12.0f;
-        float32 DirectionX = 1.0f;
-        float32 DirectionZ = 0.0f;
+        // The unit direction of travel on the ground: X in .x, Z in .y.
+        Mathematics::Vector2 Direction = Mathematics::Vector2(1.0f, 0.0f);
     };
 
-    constexpr uint32 generatedCount = 12u;
-    GeneratedWave generated[generatedCount]{};
-    const float32 maxWL = (spec.MaxWavelength > 1.0f) ? spec.MaxWavelength : 250.0f;
-    const float32 minWL = maxWL / 64.0f;
-    const float32 windRad = spec.WindDirectionDegrees * 0.01745329252f;
+    constexpr uint32 kGeneratedCount = 12u;
+    GeneratedWave generated[kGeneratedCount]{};
+    const float32 maxWavelength = (spec.MaxWavelength > 1.0f) ? spec.MaxWavelength : 250.0f;
+    const float32 minWavelength = maxWavelength / 64.0f;
+    const float32 windRadians = Mathematics::ToRadians(spec.WindDirectionDegrees);
     const float32 windSpeed = ClampNonNegativeFinite(spec.WindSpeed);
     const float32 windScale = windSpeed * windSpeed * 0.022f * spec.AmplitudeScale;
     const float32 spread = (spec.DirectionalSpread < 0.0f) ? 0.0f : spec.DirectionalSpread;
 
-    for (uint32 i = 0u; i < generatedCount; ++i)
+    for (uint32 i = 0u; i < kGeneratedCount; ++i)
     {
-        const float32 t = static_cast<float32>(i) / static_cast<float32>(generatedCount - 1u);
-        const float32 wl = minWL * std::pow(maxWL / minWL, t);
-        const float32 amp = windScale * std::pow(wl / maxWL, 0.9f);
-        const float32 angOffset = (Hash01(i * 7u + 3u) - 0.5f) * spread * 2.0f;
-        const float32 a = windRad + angOffset;
-        generated[i].Amplitude = std::max(amp, 0.0f);
-        generated[i].Wavelength = std::max(wl, 0.1f);
-        generated[i].DirectionX = std::cos(a);
-        generated[i].DirectionZ = std::sin(a);
+        const float32 t = static_cast<float32>(i) / static_cast<float32>(kGeneratedCount - 1u);
+        const float32 wavelength = minWavelength * std::pow(maxWavelength / minWavelength, t);
+        const float32 amplitude = windScale * std::pow(wavelength / maxWavelength, 0.9f);
+        const float32 angleOffset = (Hash01(i * 7u + 3u) - 0.5f) * spread * 2.0f;
+        const float32 angle = windRadians + angleOffset;
+        generated[i].Amplitude = std::max(amplitude, 0.0f);
+        generated[i].Wavelength = std::max(wavelength, 0.1f);
+        generated[i].Direction = Mathematics::Vector2(std::cos(angle), std::sin(angle));
     }
 
     // The local packet is intentionally small, so take the dominant long-wave end
     // of the generated spectrum. These are the bands a bounded water body can most
     // visibly differentiate without a full independent FFT cascade.
-    const uint32 count = std::min(generatedCount, kMaxOceanWaveMaskLocalWaves);
-    const uint32 first = generatedCount - count;
+    const uint32 count = std::min(kGeneratedCount, kMaxOceanWaveMaskLocalWaves);
+    const uint32 first = kGeneratedCount - count;
     for (uint32 i = 0u; i < count; ++i)
     {
         const GeneratedWave& wave = generated[first + i];
         outWaves[i][0] = wave.Amplitude;
         outWaves[i][1] = wave.Wavelength;
-        outWaves[i][2] = wave.DirectionX;
-        outWaves[i][3] = wave.DirectionZ;
+        outWaves[i][2] = wave.Direction.x;
+        outWaves[i][3] = wave.Direction.y;
     }
     return count;
 }
 
-float32 JsonFloat(const nlohmann::json& doc, const char* key, float32 fallback)
+// False while the spectrum loads and after a failed load.
+bool TryLoadOceanWaveSpectrumAsset(OceanAssetCache<Components::OceanWaveSpectrum>& spectra,
+                                   const Components::OceanWaveSpectrumRef& ref, Components::OceanWaveSpectrum& out)
 {
-    auto it = doc.find(key);
-    return (it != doc.end() && it->is_number()) ? it->get<float32>() : fallback;
-}
-
-void JsonFloatArray(const nlohmann::json& doc, const char* key,
-                    float32 (&dst)[kOceanSpectrumOctaves])
-{
-    auto it = doc.find(key);
-    if (it == doc.end() || !it->is_array())
-        return;
-    const size_t count = std::min(it->size(), static_cast<size_t>(kOceanSpectrumOctaves));
-    for (size_t i = 0; i < count; ++i)
-        if ((*it)[i].is_number())
-            dst[i] = (*it)[i].get<float32>();
-}
-
-void JsonBoolArray(const nlohmann::json& doc, const char* key,
-                   bool (&dst)[kOceanSpectrumOctaves])
-{
-    auto it = doc.find(key);
-    if (it == doc.end() || !it->is_array())
-        return;
-    const size_t count = std::min(it->size(), static_cast<size_t>(kOceanSpectrumOctaves));
-    for (size_t i = 0; i < count; ++i)
-        if ((*it)[i].is_boolean())
-            dst[i] = (*it)[i].get<bool>();
-}
-
-bool TryParseOceanWaveSpectrumJson(const std::string& body,
-                                   Components::OceanWaveSpectrum& out)
-{
-    if (body.empty())
+    const std::shared_ptr<const Components::OceanWaveSpectrum> spectrum = spectra.Find(ref.ToGuid());
+    if (!spectrum)
         return false;
-
-    nlohmann::json doc;
-    try
-    {
-        doc = nlohmann::json::parse(body);
-    }
-    catch (...)
-    {
-        return false;
-    }
-    if (!doc.is_object())
-        return false;
-
-    out.WindSpeed = JsonFloat(doc, "WindSpeed", out.WindSpeed);
-    out.WindSpeed = ClampNonNegativeFinite(out.WindSpeed);
-    out.WindDirectionDegrees = JsonFloat(doc, "WindDirectionDegrees", out.WindDirectionDegrees);
-    out.Turbulence = JsonFloat(doc, "Turbulence", out.Turbulence);
-    out.Multiplier = JsonFloat(doc, "Multiplier", out.Multiplier);
-    out.Chop = JsonFloat(doc, "Chop", out.Chop);
-    out.GravityScale = JsonFloat(doc, "GravityScale", out.GravityScale);
-    out.LoopPeriod = JsonFloat(doc, "LoopPeriod", out.LoopPeriod);
-    out.DirectionalSpread = JsonFloat(doc, "DirectionalSpread", out.DirectionalSpread);
-    out.AmplitudeScale = JsonFloat(doc, "AmplitudeScale", out.AmplitudeScale);
-    out.MaxWavelength = JsonFloat(doc, "MaxWavelength", out.MaxWavelength);
-    out.Weight = JsonFloat(doc, "Weight", out.Weight);
-    out.MaxHorizontalDisplacement =
-        JsonFloat(doc, "MaxHorizontalDisplacement", out.MaxHorizontalDisplacement);
-    out.MaxVerticalDisplacement =
-        JsonFloat(doc, "MaxVerticalDisplacement", out.MaxVerticalDisplacement);
-    out.RespectShallowWaterAttenuation =
-        JsonFloat(doc, "RespectShallowWaterAttenuation", out.RespectShallowWaterAttenuation);
-    JsonFloatArray(doc, "SpectrumPower", out.SpectrumPower);
-    JsonFloatArray(doc, "ChopScales", out.ChopScales);
-    JsonFloatArray(doc, "GravityScales", out.GravityScales);
-    JsonBoolArray(doc, "OctaveDisabled", out.OctaveDisabled);
+    out = *spectrum;
     return true;
-}
-
-bool TryLoadOceanWaveSpectrumAsset(const Components::OceanWaveSpectrumRef& ref,
-                                   Components::OceanWaveSpectrum& out)
-{
-    const GUID guid = ref.ToGuid();
-    if (guid.IsNull())
-        return false;
-
-    AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
-    SharedPtr<Asset> asset = assetManager.GetAsset(guid);
-    if ((!asset || !asset->IsLoaded()) && !guid.IsNull())
-        asset = assetManager.LoadAssetAsync(guid).get();
-    if (!asset || !asset->IsLoaded())
-        return false;
-    if (asset->GetType() != AssetType::OceanWaveSpectrum &&
-        asset->GetType() != AssetType::Unknown)
-    {
-        return false;
-    }
-
-    std::string body;
-    if (auto* binary = dynamic_cast<BinaryAsset*>(asset.get()))
-    {
-        if (!binary->HasData())
-            return false;
-        body.assign(reinterpret_cast<const char*>(binary->GetData()),
-                    static_cast<size_t>(binary->GetDataSize()));
-    }
-    else
-    {
-        String text;
-        if (!ReadFileTextShared(asset->GetPath(), text))
-            return false;
-        body = std::move(text);
-    }
-
-    return TryParseOceanWaveSpectrumJson(body, out);
 }
 
 bool OceanWaveSpectrumEquivalent(const Components::OceanWaveSpectrum& a,
@@ -495,33 +409,6 @@ bool OceanWaveSpectrumEquivalent(const Components::OceanWaveSpectrum& a,
            std::memcmp(a.ChopScales, b.ChopScales, sizeof(a.ChopScales)) == 0 &&
            std::memcmp(a.GravityScales, b.GravityScales, sizeof(a.GravityScales)) == 0 &&
            std::memcmp(a.OctaveDisabled, b.OctaveDisabled, sizeof(a.OctaveDisabled)) == 0;
-}
-
-std::filesystem::path ResolveOceanDepthCacheSourcePath(
-    const Components::OceanDepthCacheSource& cache)
-{
-    const GUID assetGuid = cache.CacheAsset.ToGuid();
-    if (!assetGuid.IsNull())
-    {
-        AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
-        AssetMetadata metadata{};
-        if (assetManager.GetRegistry().TryGetAssetMetadata(assetGuid, metadata) &&
-            (metadata.Type == AssetType::OceanDepthCache || metadata.Type == AssetType::Unknown))
-        {
-            return metadata.Path;
-        }
-
-        SharedPtr<Asset> asset = assetManager.GetAsset(assetGuid);
-        if ((!asset || !asset->IsLoaded()) && !assetGuid.IsNull())
-            asset = assetManager.LoadAssetAsync(assetGuid).get();
-        if (asset && (asset->GetType() == AssetType::OceanDepthCache ||
-                      asset->GetType() == AssetType::Unknown))
-        {
-            return asset->GetPath();
-        }
-    }
-
-    return std::filesystem::path(cache.GetPath());
 }
 
 bool TryApplyLocalSpectrumWaveOverride(
@@ -595,6 +482,66 @@ void PackShallowClarityWindow(const Components::OceanSurface& surface, OceanPara
 OceanExtractionSystem::OceanExtractionSystem(Engine::Renderer::RenderServices* renderServices)
     : m_RenderServices(renderServices)
 {
+    auto& engine = EngineCore::GetInstance();
+    if (!engine.IsInitialized())
+        return;
+    // Each cache hears the asset system's reports of a change of its kind of asset.
+    AssetEventDispatcher& dispatcher = engine.GetAssetManager().GetEventDispatcher();
+    m_Presets.Subscribe(dispatcher);
+    m_Settings.Subscribe(dispatcher);
+    m_DepthCaches.Subscribe(dispatcher);
+    m_Collisions.Subscribe(dispatcher);
+    m_Textures.Subscribe(dispatcher);
+    m_Spectra.Subscribe(dispatcher);
+}
+
+OceanExtractionSystem::~OceanExtractionSystem() = default;
+
+void OceanExtractionSystem::ReportDepthCacheSourceWithoutAsset(const ECS::World& world, ECS::EntityHandle entity)
+{
+    m_DepthCacheSourcesWithoutAssetNow.push_back(entity);
+    if (std::find(m_DepthCacheSourcesWithoutAsset.begin(), m_DepthCacheSourcesWithoutAsset.end(), entity) !=
+        m_DepthCacheSourcesWithoutAsset.end())
+        return;
+    // A user finds an entity by its name in the hierarchy. An entity with no name is given by its text index:version.
+    const Components::Name* name = world.GetComponent<Components::Name>(entity);
+    const std::string label =
+        name && !name->View().empty() ? "'" + std::string(name->View()) + "'" : entity.ToString();
+    Logger::Log::Error("Ocean depth cache source on entity {} names no depth cache asset; bake it again in its "
+                       "inspector, or choose a .oceandepth file in its Cache Asset field",
+                       label);
+}
+
+OceanWaterMaterialGPU* OceanExtractionSystem::AddWaterMaterial(const GUID& presetGuid, int32 priority,
+                                                               ECS::EntityHandle entity,
+                                                               const Components::OceanSurface& baseSurface,
+                                                               std::vector<OceanWaterMaterialGPU>& materials)
+{
+    const auto preset = m_Presets.Find(presetGuid);
+    if (!preset)
+        return nullptr;
+    auto surface = baseSurface;
+    preset->Apply("Surface", ECS::GetComponentTypeId<Components::OceanSurface>(), &surface,
+                         sizeof(surface), {});
+    auto material = BuildOceanWaterMaterial(surface);
+    material.EntityIndex = entity.Index;
+    material.Priority = priority;
+    const GUID textures[] = {surface.FoamTexture.ToGuid(), surface.NormalTexture.ToGuid()};
+    // Render services with no device have no texture service: the material keeps its no-texture slots.
+    for (uint32 i = 0; i < 2; ++i)
+        if (!textures[i].IsNull() && m_RenderServices->GetDevice())
+        {
+            m_RenderServices->Textures().DeclareTextureClassification(
+                textures[i], TextureColorSpace::Linear,
+                i == 0 ? TextureCookUsage::Mask : TextureCookUsage::Normal);
+            const auto texture = m_RenderServices->Textures().GetOrUpload(textures[i]);
+            if (texture.IsValid())
+                (i == 0 ? material.FoamTexture : material.NormalTexture) =
+                    m_RenderServices->Textures().GetBindlessIndex(texture);
+        }
+    materials.push_back(material);
+    m_WaterMaterialOwners.push_back(entity);
+    return &materials.back();
 }
 
 void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
@@ -602,9 +549,21 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     if (!m_RenderServices)
         return;
 
-    auto& feature = m_RenderServices->EnsureFeature<OceanRenderFeature>();
+    // The clock runs with no water, so the ocean time is correct on the frame water appears.
     m_Time += deltaTime;
+    // Without water (HasOceanWater) the frame does no ocean work. The frame the water goes runs the
+    // body once with found == false: it clears HasOcean, the parameters and the depth claim.
+    const bool hasWater = HasOceanWater(world);
+    if (!hasWater && !m_HoldsWater)
+        return;
+    m_HoldsWater = hasWater;
+
+    auto& feature = m_RenderServices->EnsureFeature<OceanRenderFeature>();
     m_PresetOverrideValidator.Validate(world);
+    // Every record below holds X and Z relative to the anchor origin and a world Y.
+    const OceanAnchor anchor = ResolveOceanAnchor(m_RenderServices->Views());
+    feature.SetAnchor(anchor);
+    const Mathematics::WorldPosition anchorOrigin = OceanAnchorOrigin(anchor);
 
     bool found = false;
     bool oceanFlowEnabled = false;
@@ -616,12 +575,13 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     GUID oceanCausticsTextureGuid{};
     OceanParamsGPU params{};
     params.PatchExtent = kDefaultPatchExtent;
-    OceanInputRegistryFrame inputs;
+    OceanInputRegistryFrame& inputs = m_Inputs;
+    inputs.Clear();
     OceanInputFrameStats& inputStats = inputs.Stats;
 
     // Renderer-level config (quality tier, global wind, gravity multiplier, LOD
     // budget). Optional — when absent the tier defaults to High and the spectrum's
-    // own wind is used. One per scene; the first enabled wins.
+    // own wind is used. One per scene; the first switched-on one wins.
     Components::OceanRenderer renderer{};
     ECS::EntityHandle rendererPresetEntity{};
     GUID presetGuid = GUID::Null();
@@ -644,6 +604,12 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     haveRendererPresetBinding = true;
                 }
             });
+    m_Presets.TakeChanges(deltaTime);
+    m_Settings.TakeChanges(deltaTime);
+    m_DepthCaches.TakeChanges(deltaTime);
+    m_Collisions.TakeChanges(deltaTime);
+    m_Textures.TakeChanges(deltaTime);
+    m_Spectra.TakeChanges(deltaTime);
     m_LastPresetAssetGuid = presetGuid;
     m_PresetAsset = m_Presets.Find(presetGuid);
     if (m_PresetAsset && haveRendererPresetBinding)
@@ -653,80 +619,27 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                              PresetOverridesOf(world, rendererPresetEntity));
     }
 
-    // Resolve the four reusable settings sections. Inline component fields stay
-    // authoritative when no asset is assigned; an assigned asset replaces only
-    // the matching typed section. Keeping the cache per slot also avoids parsing
-    // JSON every extraction tick while still making a changed reference live.
+    // Resolve the four reusable settings sections. Inline component fields stay authoritative when no asset
+    // is assigned or while it loads; an assigned asset of the slot's kind replaces only the matching section.
+    // The update holds each section: a later Find of the same asset can replace the cache's copy.
     auto resolveSettings = [&](const Components::OceanSettingsRef& reference,
-                               OceanSettingsKind expectedKind,
-                               uint32 slot) -> const OceanSettingsAsset*
+                               OceanSettingsKind expectedKind) -> std::shared_ptr<const OceanSettingsAsset>
     {
-        const GUID guid = reference.ToGuid();
-        bool changed = guid != m_LastSettingsAssetGuids[slot];
-        if (!changed && !guid.IsNull() && !m_SettingsAssetPaths[slot].empty())
-        {
-            std::error_code ec;
-            const auto writeTime =
-                std::filesystem::last_write_time(m_SettingsAssetPaths[slot], ec);
-            changed = !ec && writeTime != m_SettingsAssetWriteTimes[slot];
-        }
-        if (changed)
-        {
-            m_LastSettingsAssetGuids[slot] = guid;
-            m_SettingsAssets[slot].reset();
-            m_SettingsAssetPaths[slot].clear();
-            m_SettingsAssetWriteTimes[slot] = {};
-            if (!guid.IsNull())
-            {
-                AssetManager& manager = EngineCore::GetInstance().GetAssetManager();
-                SharedPtr<Asset> asset = manager.GetAsset(guid);
-                if (!asset || !asset->IsLoaded())
-                    asset = manager.LoadAssetAsync(guid).get();
-                if (asset && asset->IsLoaded() &&
-                    (asset->GetType() == AssetType::OceanSettings ||
-                     asset->GetType() == AssetType::Unknown))
-                {
-                    auto settings = std::make_shared<OceanSettingsAsset>();
-                    if (settings->LoadJson(asset->GetPath()) && settings->Kind == expectedKind)
-                    {
-                        m_SettingsAssets[slot] = std::move(settings);
-                        m_SettingsAssetPaths[slot] = asset->GetPath();
-                        std::error_code ec;
-                        m_SettingsAssetWriteTimes[slot] = std::filesystem::last_write_time(
-                            m_SettingsAssetPaths[slot], ec);
-                        if (ec)
-                            m_SettingsAssetWriteTimes[slot] = {};
-                    }
-                }
-            }
-        }
-        const auto& settings = m_SettingsAssets[slot];
-        return settings && settings->Kind == expectedKind ? settings.get() : nullptr;
+        auto settings = m_Settings.Find(reference.ToGuid());
+        return settings && settings->Kind == expectedKind ? settings : nullptr;
     };
 
-    const OceanSettingsAsset* collisionSettings = nullptr;
-    const OceanSettingsAsset* dynamicSettings = nullptr;
-    const OceanSettingsAsset* foamSettings = nullptr;
-    const OceanSettingsAsset* shadowSettings = nullptr;
+    std::shared_ptr<const OceanSettingsAsset> collisionSettings;
+    std::shared_ptr<const OceanSettingsAsset> dynamicSettings;
+    std::shared_ptr<const OceanSettingsAsset> foamSettings;
+    std::shared_ptr<const OceanSettingsAsset> shadowSettings;
     if (haveRenderer)
     {
         collisionSettings = resolveSettings(renderer.AnimatedWavesCollisionSettings,
-                                            OceanSettingsKind::AnimatedWavesCollision, 0u);
-        dynamicSettings = resolveSettings(renderer.DynamicWaveSettings,
-                                          OceanSettingsKind::DynamicWaves, 1u);
-        foamSettings = resolveSettings(renderer.FoamSettings, OceanSettingsKind::Foam, 2u);
-        shadowSettings = resolveSettings(renderer.ShadowSettings,
-                                         OceanSettingsKind::Shadows, 3u);
-    }
-    else
-    {
-        for (uint32 slot = 0u; slot < m_SettingsAssets.size(); ++slot)
-        {
-            m_LastSettingsAssetGuids[slot] = GUID::Null();
-            m_SettingsAssets[slot].reset();
-            m_SettingsAssetPaths[slot].clear();
-            m_SettingsAssetWriteTimes[slot] = {};
-        }
+                                            OceanSettingsKind::AnimatedWavesCollision);
+        dynamicSettings = resolveSettings(renderer.DynamicWaveSettings, OceanSettingsKind::DynamicWaves);
+        foamSettings = resolveSettings(renderer.FoamSettings, OceanSettingsKind::Foam);
+        shadowSettings = resolveSettings(renderer.ShadowSettings, OceanSettingsKind::Shadows);
     }
     // Shadow settings are resolved here with the other live assets; the temporal
     // shadow cascade consumes this pointer once its render-graph stage is active.
@@ -737,7 +650,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                                                   : renderer.QualityOverride)
                                   : OceanQuality::High;
     const DepthCacheStreamCamera depthCacheStreamCamera =
-        ResolveDepthCacheStreamCamera(m_RenderServices);
+        ResolveDepthCacheStreamCamera(m_RenderServices, anchor);
     const uint32 maxActiveDepthCaches = haveRenderer ? renderer.MaxActiveDepthCaches : 0u;
     inputStats.SavedDepthCacheBudget = maxActiveDepthCaches;
     OceanTimeSample oceanClock{};
@@ -770,8 +683,6 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     const float32 oceanTime = oceanClock.Time;
     const float32 oceanDeltaTime = oceanClock.DeltaTime;
     params.Time = oceanTime;
-    params.WaveOriginOffsetX = feature.GetWaveOriginOffsetX();
-    params.WaveOriginOffsetZ = feature.GetWaveOriginOffsetZ();
 
     auto& collisionProvider = static_cast<OceanFeatureCollisionProvider&>(
         feature.GetCollisionProvider());
@@ -782,6 +693,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                      : (haveRenderer ? std::min(renderer.CollisionProvider, 4u)
                                                      : 0u);
     collisionProvider.SetMode(static_cast<OceanCollisionProviderMode>(collisionMode));
+    collisionProvider.SetTimeRate(OceanTimeRate(oceanClock, deltaTime));
     collisionProvider.SetMaxQueryPoints(
         collisionSettings
             ? std::max(collisionSettings->AnimatedWavesCollision.MaximumQueryPoints, 1u)
@@ -801,42 +713,24 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     const GUID collisionAssetGuid = haveRenderer
                                         ? renderer.FFTCollisionAsset.ToGuid()
                                         : GUID::Null();
-    if (collisionAssetGuid != m_LastCollisionAssetGuid)
+    // A reload publishes new data, so the provider takes the reloaded collision data too.
+    std::shared_ptr<const OceanFFTCollisionAsset> collisionAsset = m_Collisions.Find(collisionAssetGuid);
+    if (collisionAsset != m_CollisionAsset)
     {
-        m_LastCollisionAssetGuid = collisionAssetGuid;
-        m_CollisionAsset.reset();
-        if (!collisionAssetGuid.IsNull())
-        {
-            AssetManager& manager = EngineCore::GetInstance().GetAssetManager();
-            SharedPtr<Asset> asset = manager.GetAsset(collisionAssetGuid);
-            if (!asset || !asset->IsLoaded())
-                asset = manager.LoadAssetAsync(collisionAssetGuid).get();
-            if (asset && asset->IsLoaded() &&
-                (asset->GetType() == AssetType::OceanFFTCollision ||
-                 asset->GetType() == AssetType::Unknown))
-            {
-                auto collision = std::make_shared<OceanFFTCollisionAsset>();
-                if (collision->LoadBinary(asset->GetPath()))
-                    m_CollisionAsset = std::move(collision);
-            }
-        }
+        m_CollisionAsset = std::move(collisionAsset);
         collisionProvider.SetBakedFFTAsset(m_CollisionAsset);
     }
 
     Components::OceanSurface materialBaseSurface{};
     OceanUnderwaterSettings uwSettings{};
-    std::vector<Components::OceanWaveSpectrum> localFftSpecs;
-    localFftSpecs.reserve(kMaxOceanLocalFFTStreams);
+    std::vector<Components::OceanWaveSpectrum>& localFftSpectra = m_LocalFftSpectra;
     struct WaterBodyEmit
     {
-        float X = 0.0f;
-        float Y = 0.0f;
-        float Z = 0.0f;
-        float ExtentX = 0.0f;
-        float ExtentZ = 0.0f;
+        Mathematics::Vector3 Position;
+        // HalfExtentXZ and FlowXZ hold X in .x and Z in .y.
+        Mathematics::Vector2 HalfExtentXZ;
         float UnderwaterDepth = 0.0f;
-        float FlowX = 0.0f;
-        float FlowZ = 0.0f;
+        Mathematics::Vector2 FlowXZ;
         float ClipFeather = 0.0f;
         float WaveWeight = 1.0f;
         float WaveChop = 1.0f;
@@ -848,6 +742,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         bool LocalSpectrumApplied = false;
         Components::OceanWaveSpectrum LocalSpectrum{};
         bool ConfineSurface = false;
+        bool Drawn = true;
         bool UnderwaterVolume = false;
         bool Flow = false;
         bool WaveOverride = false;
@@ -859,14 +754,11 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         OceanClipPolygonGPU Clip{};
         OceanFlowPolygonGPU FlowPolygon{};
         OceanWaveMaskPolygonGPU WavePolygon{};
-        float CenterX = 0.0f;
-        float CenterY = 0.0f;
-        float CenterZ = 0.0f;
-        float HalfX = 0.0f;
-        float HalfZ = 0.0f;
+        // The center of the XZ bounds at the height of the body origin, and the half extents of the bounds
+        // (X in .x, Z in .y).
+        Mathematics::Vector3 Center;
+        Mathematics::Vector2 HalfExtentXZ;
         float UnderwaterDepth = 0.0f;
-        float FlowX = 0.0f;
-        float FlowZ = 0.0f;
         bool LocalSpectrumApplied = false;
         Components::OceanWaveSpectrum LocalSpectrum{};
         bool ConfineSurface = false;
@@ -878,7 +770,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     auto& savedDepthCacheSources = inputs.SavedDepthCaches;
     struct DepthCacheCandidate
     {
-        OceanSavedDepthCacheSource Source{};
+        GUID Asset{};
         float DistanceSq = 0.0f;
         uint32 Priority = 0u;
         uint32 Order = 0u;
@@ -902,7 +794,8 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     "Surface", ECS::GetComponentTypeId<Components::OceanSurface>(),
                     &ocean, sizeof(ocean), presetBinding->Overrides);
             }
-            if (found)
+            // While HasOceanWater is false (the renderers are off), a surface is not water.
+            if (found || !hasWater)
                 return;
             found = true;
             materialBaseSurface = ocean;
@@ -1052,17 +945,11 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 }
                 if (wb.ExtentX <= 0.0f || wb.ExtentZ <= 0.0f)
                     return;
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
                 WaterBodyEmit e{};
-                e.X = m[12];
-                e.Y = m[13];
-                e.Z = m[14];
-                e.ExtentX = wb.ExtentX;
-                e.ExtentZ = wb.ExtentZ;
+                e.Position = wt.GetPosition() - anchorOrigin;
+                e.HalfExtentXZ = Mathematics::Vector2(wb.ExtentX, wb.ExtentZ);
                 e.UnderwaterDepth = std::max(wb.UnderwaterDepth, 0.0f);
-                e.FlowX = wb.FlowX;
-                e.FlowZ = wb.FlowZ;
+                e.FlowXZ = Mathematics::Vector2(wb.FlowX, wb.FlowZ);
                 e.ClipFeather = std::max(wb.ClipFeather, 0.0f);
                 e.WaveWeight = std::max(wb.WaveWeight, 0.0f);
                 e.WaveChop = std::max(wb.WaveChop, 0.0f);
@@ -1075,7 +962,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 Components::OceanWaveSpectrum assetSpectrum{};
                 const Components::OceanWaveSpectrum* resolvedSpectrum = localSpectrum;
                 const bool haveSpectrumAsset =
-                    TryLoadOceanWaveSpectrumAsset(wb.LocalSpectrumAsset, assetSpectrum);
+                    TryLoadOceanWaveSpectrumAsset(m_Spectra, wb.LocalSpectrumAsset, assetSpectrum);
                 if (haveSpectrumAsset)
                     resolvedSpectrum = &assetSpectrum;
                 const bool localSpectrumApplied = TryApplyLocalSpectrumWaveOverride(
@@ -1090,6 +977,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 e.UnderwaterVolume = wb.UnderwaterVolume && e.UnderwaterDepth > 0.0f;
                 e.Flow = wb.Flow;
                 e.WaveOverride = wb.WaveOverride || localSpectrumApplied;
+                e.Drawn = wb.Drawn;
                 waterBodies.push_back(e);
                 if (e.ConfineSurface)
                 {
@@ -1127,10 +1015,11 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 if (count < 3u)
                     return;
 
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
+                const Mathematics::Vector3 bodyPosition = wt.GetPosition() - anchorOrigin;
+                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(bodyPosition);
                 PolygonBodyEmit e{};
                 e.Query.PointCount = count;
+                e.Query.Drawn = wb.Drawn;
                 e.Clip.Meta[0] = static_cast<float32>(count);
                 e.Clip.Meta[1] = 0.0f; // restore water inside the polygon
                 e.Clip.Meta[2] = std::max(wb.ClipFeather, 0.0f);
@@ -1139,60 +1028,56 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 e.WavePolygon.Meta[0] = static_cast<float32>(count);
                 e.WavePolygon.Meta[1] = std::max(wb.WaveFeather, 0.0f);
 
-                float32 minX = 0.0f;
-                float32 minZ = 0.0f;
-                float32 maxX = 0.0f;
-                float32 maxZ = 0.0f;
+                // The corners of the XZ bounds and each point hold X in .x and Z in .y.
+                Mathematics::Vector2 minXZ;
+                Mathematics::Vector2 maxXZ;
                 for (uint32 i = 0; i < count; ++i)
                 {
-                    const float32 lx = wb.PointX[i];
-                    const float32 lz = wb.PointZ[i];
-                    const float32 wx = m[0] * lx + m[8] * lz + m[12];
-                    const float32 wz = m[2] * lx + m[10] * lz + m[14];
-                    e.Query.X[i] = wx;
-                    e.Query.Z[i] = wz;
-                    e.Clip.Points[i][0] = wx;
-                    e.Clip.Points[i][1] = wz;
-                    e.FlowPolygon.Points[i][0] = wx;
-                    e.FlowPolygon.Points[i][1] = wz;
-                    e.WavePolygon.Points[i][0] = wx;
-                    e.WavePolygon.Points[i][1] = wz;
+                    const Mathematics::Vector3 worldPoint =
+                        worldMatrix.TransformPoint(Mathematics::Vector3(wb.PointX[i], 0.0f, wb.PointZ[i]));
+                    const Mathematics::Vector2 pointXZ = Mathematics::GroundPoint(worldPoint);
+                    e.Query.PointsXZ[i] = pointXZ;
+                    e.Clip.Points[i][0] = pointXZ.x;
+                    e.Clip.Points[i][1] = pointXZ.y;
+                    e.FlowPolygon.Points[i][0] = pointXZ.x;
+                    e.FlowPolygon.Points[i][1] = pointXZ.y;
+                    e.WavePolygon.Points[i][0] = pointXZ.x;
+                    e.WavePolygon.Points[i][1] = pointXZ.y;
                     if (i == 0u)
                     {
-                        minX = maxX = wx;
-                        minZ = maxZ = wz;
+                        minXZ = pointXZ;
+                        maxXZ = pointXZ;
                     }
                     else
                     {
-                        minX = std::min(minX, wx);
-                        minZ = std::min(minZ, wz);
-                        maxX = std::max(maxX, wx);
-                        maxZ = std::max(maxZ, wz);
+                        minXZ.x = std::min(minXZ.x, pointXZ.x);
+                        minXZ.y = std::min(minXZ.y, pointXZ.y);
+                        maxXZ.x = std::max(maxXZ.x, pointXZ.x);
+                        maxXZ.y = std::max(maxXZ.y, pointXZ.y);
                     }
                 }
-                if ((maxX - minX) <= 1e-4f || (maxZ - minZ) <= 1e-4f)
+                const Mathematics::Vector2 sizeXZ = maxXZ - minXZ;
+                // A polygon with a side of its XZ bounds at or below this size gives no record.
+                constexpr float32 kMinPolygonSizeMeters = 1e-4f;
+                if (sizeXZ.x <= kMinPolygonSizeMeters || sizeXZ.y <= kMinPolygonSizeMeters)
                     return;
 
-                e.Clip.Bounds[0] = minX;
-                e.Clip.Bounds[1] = minZ;
-                e.Clip.Bounds[2] = maxX;
-                e.Clip.Bounds[3] = maxZ;
-                e.FlowPolygon.Bounds[0] = minX;
-                e.FlowPolygon.Bounds[1] = minZ;
-                e.FlowPolygon.Bounds[2] = maxX;
-                e.FlowPolygon.Bounds[3] = maxZ;
-                e.WavePolygon.Bounds[0] = minX;
-                e.WavePolygon.Bounds[1] = minZ;
-                e.WavePolygon.Bounds[2] = maxX;
-                e.WavePolygon.Bounds[3] = maxZ;
-                e.CenterX = 0.5f * (minX + maxX);
-                e.CenterY = m[13];
-                e.CenterZ = 0.5f * (minZ + maxZ);
-                e.HalfX = 0.5f * (maxX - minX);
-                e.HalfZ = 0.5f * (maxZ - minZ);
+                e.Clip.Bounds[0] = minXZ.x;
+                e.Clip.Bounds[1] = minXZ.y;
+                e.Clip.Bounds[2] = maxXZ.x;
+                e.Clip.Bounds[3] = maxXZ.y;
+                e.FlowPolygon.Bounds[0] = minXZ.x;
+                e.FlowPolygon.Bounds[1] = minXZ.y;
+                e.FlowPolygon.Bounds[2] = maxXZ.x;
+                e.FlowPolygon.Bounds[3] = maxXZ.y;
+                e.WavePolygon.Bounds[0] = minXZ.x;
+                e.WavePolygon.Bounds[1] = minXZ.y;
+                e.WavePolygon.Bounds[2] = maxXZ.x;
+                e.WavePolygon.Bounds[3] = maxXZ.y;
+                const Mathematics::Vector2 centerXZ = (minXZ + maxXZ) * 0.5f;
+                e.Center = Mathematics::Vector3(centerXZ.x, bodyPosition.y, centerXZ.y);
+                e.HalfExtentXZ = sizeXZ * 0.5f;
                 e.UnderwaterDepth = std::max(wb.UnderwaterDepth, 0.0f);
-                e.FlowX = wb.FlowX;
-                e.FlowZ = wb.FlowZ;
                 e.FlowPolygon.FlowVelocity[0] = wb.FlowX;
                 e.FlowPolygon.FlowVelocity[1] = wb.FlowZ;
                 e.WavePolygon.WaveChop[0] = std::max(wb.WaveWeight, 0.0f);
@@ -1208,7 +1093,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 Components::OceanWaveSpectrum assetSpectrum{};
                 const Components::OceanWaveSpectrum* resolvedSpectrum = localSpectrum;
                 const bool haveSpectrumAsset =
-                    TryLoadOceanWaveSpectrumAsset(wb.LocalSpectrumAsset, assetSpectrum);
+                    TryLoadOceanWaveSpectrumAsset(m_Spectra, wb.LocalSpectrumAsset, assetSpectrum);
                 if (haveSpectrumAsset)
                     resolvedSpectrum = &assetSpectrum;
                 const bool localSpectrumApplied = TryApplyLocalSpectrumWaveOverride(
@@ -1270,8 +1155,8 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (wb.LocalSpectrumApplied)
         {
             const float distanceSq = depthCacheStreamCamera.Valid
-                ? DistanceSqToCenteredRectXZ(depthCacheStreamCamera.X, depthCacheStreamCamera.Z,
-                                             wb.X, wb.Z, wb.ExtentX, wb.ExtentZ)
+                ? DistanceSquaredToCenteredRectXZ(depthCacheStreamCamera.EyeXZ, Mathematics::GroundPoint(wb.Position),
+                                                  wb.HalfExtentXZ)
                 : 0.0f;
             submitLocalFftCandidate(wb.LocalSpectrum, distanceSq, localFftOrder);
         }
@@ -1282,8 +1167,8 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (wb.LocalSpectrumApplied)
         {
             const float distanceSq = depthCacheStreamCamera.Valid
-                ? DistanceSqToCenteredRectXZ(depthCacheStreamCamera.X, depthCacheStreamCamera.Z,
-                                             wb.CenterX, wb.CenterZ, wb.HalfX, wb.HalfZ)
+                ? DistanceSquaredToCenteredRectXZ(depthCacheStreamCamera.EyeXZ, Mathematics::GroundPoint(wb.Center),
+                                                  wb.HalfExtentXZ)
                 : 0.0f;
             submitLocalFftCandidate(wb.LocalSpectrum, distanceSq, localFftOrder);
         }
@@ -1300,14 +1185,14 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             return a.Order < b.Order;
         });
 
-    localFftSpecs.clear();
+    localFftSpectra.clear();
     const uint32 selectedLocalFftCount =
         std::min<uint32>(static_cast<uint32>(localFftCandidates.size()),
                          kMaxOceanLocalFFTStreams);
     for (uint32 stream = 0u; stream < selectedLocalFftCount; ++stream)
     {
         localFftCandidates[stream].Stream = stream;
-        localFftSpecs.push_back(localFftCandidates[stream].Spectrum);
+        localFftSpectra.push_back(localFftCandidates[stream].Spectrum);
     }
 
     auto resolveLocalFftStream = [&](const Components::OceanWaveSpectrum& spectrum) -> uint32
@@ -1359,10 +1244,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (!wb.ConfineSurface)
             continue;
         OceanRenderFeature::WaterBodyBox box{};
-        box.CenterX = wb.X;
-        box.CenterZ = wb.Z;
-        box.HalfX = wb.ExtentX;
-        box.HalfZ = wb.ExtentZ;
+        box.CenterXZ = Mathematics::GroundPoint(wb.Position);
+        box.HalfExtentXZ = wb.HalfExtentXZ;
+        box.Drawn = wb.Drawn;
         waterBodyBounds.push_back(box);
         waterBodiesConstrainSurface = true;
     }
@@ -1374,11 +1258,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         waterBodiesConstrainSurface = true;
     }
 
-    // Apply the quality tier (ANDed onto the authored toggles). Medium drops flow
-    // + dynamic waves; High keeps all. Wave mode is no longer an authoring option:
-    // the surface uses FFT when available and falls back analytically only if the
-    // FFT resources are unavailable.
-    // Clip / albedo / seabed depth stay content-gated, so the tier leaves them be.
+    // Apply the quality tier (ANDed onto the authored toggles): Medium drops flow and dynamic waves,
+    // High keeps all. The surface uses analytic waves only without the FFT resources. The tier does
+    // not change clip, albedo or seabed depth: the content sets them.
     if (found)
     {
         oceanFlowEnabled = oceanFlowEnabled && OceanTierAllowsFlow(tier);
@@ -1400,15 +1282,13 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     foundSun = true;
                     // Shine is +Z (col2). OceanParams wants surface-to-sun,
                     // the opposite of travel direction.
-                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                    const float32* m = worldMatrix.Data();
-                    const float32 fx = -m[8], fy = -m[9], fz = -m[10];
-                    float32 len = std::sqrt(fx * fx + fy * fy + fz * fz);
+                    const Mathematics::Vector3 toSun = Mathematics::Vector3(wt.Basis[2]) * -1.0f;
+                    float32 len = std::sqrt(toSun.x * toSun.x + toSun.y * toSun.y + toSun.z * toSun.z);
                     if (len < 1e-6f)
                         len = 1.0f;
-                    params.SunDirection[0] = fx / len;
-                    params.SunDirection[1] = fy / len;
-                    params.SunDirection[2] = fz / len;
+                    params.SunDirection[0] = toSun.x / len;
+                    params.SunDirection[1] = toSun.y / len;
+                    params.SunDirection[2] = toSun.z / len;
                     // Resolve color temperature + intensity unit so ocean matches world meshes.
                     float sunColor[3];
                     float sunIntensity;
@@ -1421,30 +1301,29 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
 
     // Optional saved depth caches. These supply broad baked terrain/geometry
     // depth before analytic seabeds and dynamic contributors refine it.
+    m_DepthCacheSourcesWithoutAssetNow.clear();
     world.Query<ECS::Read<Components::OceanDepthCacheSource>>()
         .Each(
-            [&](ECS::EntityHandle, const Components::OceanDepthCacheSource& cache)
+            [&](ECS::EntityHandle entity, const Components::OceanDepthCacheSource& cache)
             {
-                if ((cache.Path[0] == '\0' && cache.CacheAsset.IsNull()))
+                const GUID cacheGuid = cache.CacheAsset.ToGuid();
+                if (cacheGuid.IsNull())
+                {
+                    ReportDepthCacheSourceWithoutAsset(world, entity);
                     return;
-                const std::filesystem::path resolvedPath = ResolveOceanDepthCacheSourcePath(cache);
-                if (resolvedPath.empty())
+                }
+                if (!cache.UseWhenStale && cache.SourceRevision != cache.BakedRevision)
                     return;
-                OceanSavedDepthCacheSource source{};
-                source.Path = resolvedPath;
-                source.SourceRevision = cache.SourceRevision;
-                source.BakedRevision = cache.BakedRevision;
-                source.CacheRevision = cache.CacheRevision;
-                source.UseWhenStale = cache.UseWhenStale;
 
                 float distanceSq = 0.0f;
                 const float streamRadius = std::max(cache.StreamRadius, 0.0f);
                 if (depthCacheStreamCamera.Valid)
                 {
-                    distanceSq = DistanceSqToRectXZ(
-                        depthCacheStreamCamera.X, depthCacheStreamCamera.Z,
-                        cache.BakeOriginX, cache.BakeOriginZ,
-                        std::max(cache.BakeSizeX, 0.0f), std::max(cache.BakeSizeZ, 0.0f));
+                    const Mathematics::Vector2 bakeOrigin(static_cast<float>(cache.BakeOriginX - anchorOrigin.X),
+                                                          static_cast<float>(cache.BakeOriginZ - anchorOrigin.Z));
+                    const Mathematics::Vector2 bakeSize(std::max(cache.BakeSizeX, 0.0f),
+                                                        std::max(cache.BakeSizeZ, 0.0f));
+                    distanceSq = DistanceSquaredToRectXZ(depthCacheStreamCamera.EyeXZ, bakeOrigin, bakeSize);
                     if (streamRadius > 0.0f && distanceSq > streamRadius * streamRadius)
                     {
                         ++inputStats.DroppedSavedDepthCaches;
@@ -1453,12 +1332,13 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 }
 
                 DepthCacheCandidate candidate{};
-                candidate.Source = std::move(source);
+                candidate.Asset = cacheGuid;
                 candidate.DistanceSq = distanceSq;
                 candidate.Priority = cache.StreamPriority;
                 candidate.Order = static_cast<uint32>(savedDepthCacheCandidates.size());
                 savedDepthCacheCandidates.push_back(std::move(candidate));
             });
+    m_DepthCacheSourcesWithoutAsset.swap(m_DepthCacheSourcesWithoutAssetNow);
 
     if (!savedDepthCacheCandidates.empty())
     {
@@ -1477,9 +1357,13 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (maxActiveDepthCaches != 0u)
             activeCount = std::min(activeCount, maxActiveDepthCaches);
 
+        // Only the active caches are asked for. One that still loads is left out of this update's set.
         savedDepthCacheSources.reserve(activeCount);
         for (uint32 i = 0; i < activeCount; ++i)
-            inputs.AddSavedDepthCache(savedDepthCacheCandidates[i].Source);
+        {
+            if (std::shared_ptr<const OceanDepthCacheAsset> cache = m_DepthCaches.Find(savedDepthCacheCandidates[i].Asset))
+                inputs.AddSavedDepthCache(std::move(cache));
+        }
 
         if (activeCount < candidateCount)
             inputStats.DroppedSavedDepthCaches += candidateCount - activeCount;
@@ -1498,11 +1382,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             {
                 if (sb.ExtentX <= 0.0f || sb.ExtentZ <= 0.0f)
                     return;
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
+                const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                 OceanSeabedGPU g{};
-                g.OriginExtent[0] = m[12]; // world X of the entity origin
-                g.OriginExtent[1] = m[14]; // world Z of the entity origin
+                g.OriginExtent[0] = origin.x;
+                g.OriginExtent[1] = origin.z;
                 g.OriginExtent[2] = sb.ExtentX;
                 g.OriginExtent[3] = sb.ExtentZ;
                 g.HeightSlope[0] = sb.BaseHeight;
@@ -1523,11 +1406,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             {
                 if (dc.ExtentX <= 0.0f || dc.ExtentZ <= 0.0f || dc.Depth < 0.0f)
                     return;
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
+                const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                 OceanDepthContributorGPU g{};
-                g.OriginExtent[0] = m[12];
-                g.OriginExtent[1] = m[14];
+                g.OriginExtent[0] = origin.x;
+                g.OriginExtent[1] = origin.z;
                 g.OriginExtent[2] = dc.ExtentX;
                 g.OriginExtent[3] = dc.ExtentZ;
                 g.DepthShape[0] = dc.Depth;
@@ -1554,18 +1436,21 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 if (renderer && !renderer->RenderLayers.Intersects(mc.ContributorLayers))
                     return;
 
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
+                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - anchorOrigin);
                 const Mathematics::AABB aabb = bounds.Box.TransformToAABB(worldMatrix.Data());
                 if (aabb.max.y < aabb.min.y || aabb.max.x < aabb.min.x || aabb.max.z < aabb.min.z)
                     return;
                 if (aabb.min.y > params.SeaLevel)
                     return; // entirely above the calm water plane
 
-                const float32 centerX = 0.5f * (aabb.min.x + aabb.max.x);
-                const float32 centerZ = 0.5f * (aabb.min.z + aabb.max.z);
-                const float32 extentX = 0.5f * (aabb.max.x - aabb.min.x) + std::max(mc.ExtentPadding, 0.0f);
-                const float32 extentZ = 0.5f * (aabb.max.z - aabb.min.z) + std::max(mc.ExtentPadding, 0.0f);
-                if (extentX <= 0.0f || extentZ <= 0.0f)
+                // The box on the ground: X in .x and Z in .y.
+                const Mathematics::Vector2 minXZ = Mathematics::GroundPoint(aabb.min);
+                const Mathematics::Vector2 maxXZ = Mathematics::GroundPoint(aabb.max);
+                const Mathematics::Vector2 centerXZ = (minXZ + maxXZ) * 0.5f;
+                const Mathematics::Vector2 halfExtentXZ = (maxXZ - minXZ) * 0.5f;
+                const float32 padding = std::max(mc.ExtentPadding, 0.0f);
+                const Mathematics::Vector2 extentXZ(halfExtentXZ.x + padding, halfExtentXZ.y + padding);
+                if (extentXZ.x <= 0.0f || extentXZ.y <= 0.0f)
                     return;
                 const float32 minDepth = std::max(mc.MinDepth, 0.0f);
                 const float32 maxDepth = std::max(mc.MaxDepth, minDepth);
@@ -1573,10 +1458,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                                  minDepth, maxDepth);
 
                 OceanDepthContributorGPU g{};
-                g.OriginExtent[0] = centerX;
-                g.OriginExtent[1] = centerZ;
-                g.OriginExtent[2] = extentX;
-                g.OriginExtent[3] = extentZ;
+                g.OriginExtent[0] = centerXZ.x;
+                g.OriginExtent[1] = centerXZ.y;
+                g.OriginExtent[2] = extentXZ.x;
+                g.OriginExtent[3] = extentXZ.y;
                 g.DepthShape[0] = depth;
                 g.DepthShape[1] = std::max(mc.Feather, 0.0f);
                 g.DepthShape[2] = Math::Clamp01(mc.Roundness);
@@ -1584,50 +1469,27 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             });
 
     // Typed input components share one draw-packet contract. Collection is sorted
-    // by priority then stable entity ID before any family is routed into its
+    // by priority then entity handle before any family is routed into its
     // cascade representation, so overlap behavior is deterministic.
     std::vector<OceanWaterMaterialGPU> waterMaterials;
-    auto materialFor = [&](const Components::OceanPresetRef &ref, int32 priority,
-                           uint32 entity) -> OceanWaterMaterialGPU * {
-        const auto preset = m_Presets.Find(ref.ToGuid());
-        if (!preset)
-            return nullptr;
-        auto surface = materialBaseSurface;
-        preset->Apply("Surface", ECS::GetComponentTypeId<Components::OceanSurface>(), &surface,
-                             sizeof(surface), {});
-        auto material = BuildOceanWaterMaterial(surface);
-        material.EntityId = entity;
-        material.Priority = priority;
-        const GUID textures[] = {surface.FoamTexture.ToGuid(), surface.NormalTexture.ToGuid()};
-        for (uint32 i = 0; i < 2; ++i)
-            if (!textures[i].IsNull())
-            {
-                m_RenderServices->Textures().DeclareTextureClassification(
-                    textures[i], TextureColorSpace::Linear,
-                    i == 0 ? TextureCookUsage::Mask : TextureCookUsage::Normal);
-                const auto texture = m_RenderServices->Textures().GetOrUpload(textures[i]);
-                if (texture.IsValid())
-                    (i == 0 ? material.FoamTexture : material.NormalTexture) =
-                        m_RenderServices->Textures().GetBindlessIndex(texture);
-            }
-        waterMaterials.push_back(material);
-        return &waterMaterials.back();
-    };
+    // m_WaterMaterialOwners[i] is the entity of waterMaterials[i]: a priority tie sorts by the handle,
+    // and the GPU record keeps only the index.
+    m_WaterMaterialOwners.clear();
     world.Query<ECS::Read<Components::OceanWaterBody>, ECS::Read<Components::WorldTransform>>()
         .Without<ECS::Disabled>()
         .Each([&](ECS::EntityHandle entity, const Components::OceanWaterBody &body,
                   const Components::WorldTransform &wt) {
             if (body.ExtentX <= 0 || body.ExtentZ <= 0)
                 return;
-            auto *m = materialFor(body.MaterialOverride, body.MaterialPriority, entity.id);
+            auto *m = AddWaterMaterial(body.MaterialOverride.ToGuid(), body.MaterialPriority, entity,
+                                       materialBaseSurface, waterMaterials);
             if (!m)
                 return;
-            const Mathematics::Vector3 position = wt.GetPosition() - Mathematics::WorldPosition{};
-            const float x = position.x, z = position.z;
-            m->Bounds[0] = x - body.ExtentX;
-            m->Bounds[1] = z - body.ExtentZ;
-            m->Bounds[2] = x + body.ExtentX;
-            m->Bounds[3] = z + body.ExtentZ;
+            const Mathematics::Vector3 position = wt.GetPosition() - anchorOrigin;
+            m->Bounds[0] = position.x - body.ExtentX;
+            m->Bounds[1] = position.z - body.ExtentZ;
+            m->Bounds[2] = position.x + body.ExtentX;
+            m->Bounds[3] = position.z + body.ExtentZ;
             m->PointCount = 4;
             for (uint32 i = 0; i < 4; ++i)
             {
@@ -1641,66 +1503,41 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform &wt) {
             if (body.PointCount < 3)
                 return;
-            auto *m = materialFor(body.MaterialOverride, body.MaterialPriority, entity.id);
+            auto *m = AddWaterMaterial(body.MaterialOverride.ToGuid(), body.MaterialPriority, entity,
+                                       materialBaseSurface, waterMaterials);
             if (!m)
                 return;
             const uint32 count = std::min(body.PointCount, 8u);
             m->PointCount = static_cast<float>(count);
             m->Bounds[0] = m->Bounds[1] = std::numeric_limits<float>::max();
             m->Bounds[2] = m->Bounds[3] = -std::numeric_limits<float>::max();
-            const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-            const float32* wm = worldMatrix.Data();
+            const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - anchorOrigin);
             for (uint32 i = 0; i < count; ++i)
             {
-                const float x = wm[0] * body.PointX[i] + wm[8] * body.PointZ[i] + wm[12];
-                const float z = wm[2] * body.PointX[i] + wm[10] * body.PointZ[i] + wm[14];
-                m->Points[i][0] = x;
-                m->Points[i][1] = z;
-                m->Bounds[0] = std::min(m->Bounds[0], x);
-                m->Bounds[1] = std::min(m->Bounds[1], z);
-                m->Bounds[2] = std::max(m->Bounds[2], x);
-                m->Bounds[3] = std::max(m->Bounds[3], z);
+                const Mathematics::Vector3 worldPoint =
+                    worldMatrix.TransformPoint(Mathematics::Vector3(body.PointX[i], 0.0f, body.PointZ[i]));
+                m->Points[i][0] = worldPoint.x;
+                m->Points[i][1] = worldPoint.z;
+                m->Bounds[0] = std::min(m->Bounds[0], worldPoint.x);
+                m->Bounds[1] = std::min(m->Bounds[1], worldPoint.z);
+                m->Bounds[2] = std::max(m->Bounds[2], worldPoint.x);
+                m->Bounds[3] = std::max(m->Bounds[3], worldPoint.z);
             }
         });
-    std::sort(waterMaterials.begin(), waterMaterials.end(), [](const auto &a, const auto &b) {
-        return a.Priority == b.Priority ? a.EntityId < b.EntityId : a.Priority < b.Priority;
-    });
+    SortOceanWaterMaterials(waterMaterials, m_WaterMaterialOwners, m_WaterMaterialOrder);
     feature.SetWaterMaterials(std::move(waterMaterials));
 
     std::vector<OceanInputDrawPacket> typedInputPackets;
-    const auto makeTypedPacket = [](ECS::EntityHandle entity,
-                                    const Components::WorldTransform& wt,
-                                    OceanInputFamily family,
-                                    int32 priority,
-                                    Components::OceanInputBlend blend,
-                                    Components::OceanInputGeometryType geometry,
-                                    float32 extentX, float32 extentZ,
-                                    float32 feather) {
-        OceanInputDrawPacket packet{};
-        packet.Family = family;
-        packet.Blend = static_cast<OceanInputBlendMode>(blend);
-        packet.Geometry = static_cast<OceanInputGeometry>(geometry);
-        packet.Priority = priority;
-        packet.EntityId = entity.id;
-        const Mathematics::Vector3 center = wt.GetPosition() - Mathematics::WorldPosition{};
-        packet.CenterX = center.x;
-        packet.CenterZ = center.z;
-        packet.ExtentX = std::max(extentX, 0.0f);
-        packet.ExtentZ = std::max(extentZ, 0.0f);
-        packet.Feather = std::max(feather, 0.0f);
-        return packet;
-    };
-
     world.Query<ECS::Read<Components::OceanAnimatedWaveInput>,
                 ECS::Read<Components::WorldTransform>>()
         .Each([&](ECS::EntityHandle entity, const Components::OceanAnimatedWaveInput& input,
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::AnimatedWaves, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
-            const float32 radians = input.DirectionDegrees * 0.01745329252f;
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::AnimatedWaves, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
+            const float32 radians = Mathematics::ToRadians(input.DirectionDegrees);
             packet.Value[0] = input.Amplitude;
             packet.Value[1] = std::max(input.Wavelength, 0.1f);
             packet.Value[2] = std::cos(radians);
@@ -1717,12 +1554,12 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                           Components::OceanGerstnerShapeWaveCapacity);
             for (uint32 wave = 0u; wave < count; ++wave)
             {
-                OceanInputDrawPacket packet = makeTypedPacket(
-                    entity, wt, OceanInputFamily::AnimatedWaves, input.Priority,
+                OceanInputDrawPacket packet = MakeTypedInputPacket(
+                    entity, wt, anchorOrigin, OceanInputFamily::AnimatedWaves, input.Priority,
                     Components::OceanInputBlend::Additive,
                     Components::OceanInputGeometryType::Rectangle,
-                    input.ExtentX, input.ExtentZ, input.Feather);
-                const float32 radians = input.DirectionDegrees[wave] * 0.01745329252f;
+                    Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
+                const float32 radians = Mathematics::ToRadians(input.DirectionDegrees[wave]);
                 packet.Value[0] = input.Amplitude[wave];
                 packet.Value[1] = std::max(input.Wavelength[wave], 0.1f);
                 packet.Value[2] = std::cos(radians);
@@ -1735,9 +1572,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::Height, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::Height, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.Height;
             packet.Value[1] = input.AbsoluteHeight ? 1.0f : 0.0f;
             typedInputPackets.push_back(packet);
@@ -1747,9 +1584,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::Foam, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::Foam, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.Amount;
             packet.Value[1] = input.UseVertexColor ? 1.0f : 0.0f;
             typedInputPackets.push_back(packet);
@@ -1760,9 +1597,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::DynamicWaves, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::DynamicWaves, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.Amplitude;
             typedInputPackets.push_back(packet);
         });
@@ -1771,9 +1608,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::Flow, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::Flow, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.FlowX;
             packet.Value[1] = input.FlowZ;
             typedInputPackets.push_back(packet);
@@ -1783,9 +1620,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::Clip, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::Clip, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.ClipState;
             typedInputPackets.push_back(packet);
         });
@@ -1794,9 +1631,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::Albedo, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::Albedo, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.Color.r;
             packet.Value[1] = input.Color.g;
             packet.Value[2] = input.Color.b;
@@ -1808,9 +1645,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::Depth, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::Depth, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.Depth;
             packet.Value[1] = input.Roundness;
             typedInputPackets.push_back(packet);
@@ -1820,9 +1657,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                   const Components::WorldTransform& wt) {
             if (input.ExtentX <= 0.0f || input.ExtentZ <= 0.0f)
                 return;
-            OceanInputDrawPacket packet = makeTypedPacket(
-                entity, wt, OceanInputFamily::Shadow, input.Priority, input.Blend,
-                input.Geometry, input.ExtentX, input.ExtentZ, input.Feather);
+            OceanInputDrawPacket packet = MakeTypedInputPacket(
+                entity, wt, anchorOrigin, OceanInputFamily::Shadow, input.Priority, input.Blend,
+                input.Geometry, Mathematics::Vector2(input.ExtentX, input.ExtentZ), input.Feather);
             packet.Value[0] = input.HardShadow;
             packet.Value[1] = input.SoftShadow;
             typedInputPackets.push_back(packet);
@@ -1960,8 +1797,8 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     // These triangles do not consume the analytic point-source budgets.
     struct SplineSample
     {
-        float X = 0.0f, Y = 0.0f, Z = 0.0f; // world position of the sample
-        float TX = 0.0f, TZ = 0.0f; // world tangent XZ (normalized) for the flow direction
+        Mathematics::Vector3 Position; // the sample: X and Z in the anchor frame, world Y
+        Mathematics::Vector2 TangentXZ; // the normalized tangent on the ground for the flow: X in .x, Z in .y
     };
     struct SplineEmit
     {
@@ -2026,28 +1863,21 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     e.Albedo = si.Albedo;
                     e.Depth = si.Depth;
                     e.ReverseFlow = si.ReverseFlow;
-                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                    const float32* m = worldMatrix.Data(); // column-major: local -> world
+                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - anchorOrigin);
                     e.Samples.reserve(frames.size());
                     for (const Spline::SplineFrame& fr : frames)
                     {
                         SplineSample s{};
-                        s.X = m[0] * fr.Position.x + m[4] * fr.Position.y +
-                              m[8] * fr.Position.z + m[12];
-                        s.Y = m[1] * fr.Position.x + m[5] * fr.Position.y +
-                              m[9] * fr.Position.z + m[13];
-                        s.Z = m[2] * fr.Position.x + m[6] * fr.Position.y +
-                              m[10] * fr.Position.z + m[14];
-                        float tx = m[0] * fr.Forward.x + m[4] * fr.Forward.y + m[8] * fr.Forward.z;
-                        float tz = m[2] * fr.Forward.x + m[6] * fr.Forward.y + m[10] * fr.Forward.z;
-                        const float len = std::sqrt(tx * tx + tz * tz);
-                        if (len > 1e-4f)
-                        {
-                            tx /= len;
-                            tz /= len;
-                        }
-                        s.TX = tx;
-                        s.TZ = tz;
+                        s.Position = worldMatrix.TransformPoint(fr.Position);
+                        const Mathematics::Vector4 worldForward =
+                            worldMatrix.Transform(Mathematics::Vector4(fr.Forward, 0.0f));
+                        s.TangentXZ = Mathematics::Vector2(worldForward.x, worldForward.z);
+                        // A ground tangent at or below this length (a vertical segment) is not normalized.
+                        constexpr float32 kMinGroundTangentLength = 1e-4f;
+                        const float length =
+                            std::sqrt(s.TangentXZ.x * s.TangentXZ.x + s.TangentXZ.y * s.TangentXZ.y);
+                        if (length > kMinGroundTangentLength)
+                            s.TangentXZ = s.TangentXZ / length;
                         e.Samples.push_back(s);
                     }
                     splineInputs.push_back(std::move(e));
@@ -2080,7 +1910,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         style.Id = ribbonId++;
         std::vector<OceanRibbonPoint> points;
         for (const auto &v : e.Samples)
-            points.push_back({v.X, v.Y, v.Z, v.TX, v.TZ});
+            points.push_back({v.Position.x, v.Position.y, v.Position.z, v.TangentXZ.x, v.TangentXZ.y});
         auto triangles = BuildOceanRibbon(points, style);
         ribbonTriangles.insert(ribbonTriangles.end(), triangles.begin(), triangles.end());
     }
@@ -2106,8 +1936,9 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     if (feature.IsSeabedDepthReady())
     {
         if (!savedDepthCacheSources.empty())
-            feature.GetSeabedDepth().LoadSavedDepthCaches(
-                savedDepthCacheSources.data(), static_cast<uint32>(savedDepthCacheSources.size()));
+        {
+            feature.GetSeabedDepth().SetSavedDepthCacheSet(savedDepthCacheSources);
+        }
         else
             feature.GetSeabedDepth().ClearSavedDepthCache();
 
@@ -2136,11 +1967,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 {
                     if (fs.ExtentX <= 0.0f || fs.ExtentZ <= 0.0f)
                         return;
-                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                    const float32* m = worldMatrix.Data();
+                    const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                     OceanFlowSourceGPU g{};
-                    g.OriginExtent[0] = m[12]; // world X of the entity origin
-                    g.OriginExtent[1] = m[14]; // world Z of the entity origin
+                    g.OriginExtent[0] = origin.x;
+                    g.OriginExtent[1] = origin.z;
                     g.OriginExtent[2] = fs.ExtentX;
                     g.OriginExtent[3] = fs.ExtentZ;
                     g.FlowVelocity[0] = fs.FlowX;
@@ -2159,11 +1989,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     if (flowMapGuid.IsNull())
                         return;
 
-                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                    const float32* m = worldMatrix.Data();
+                    const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                     OceanFlowMapSourceGPU g{};
-                    g.OriginExtent[0] = m[12]; // world X of the entity origin
-                    g.OriginExtent[1] = m[14]; // world Z of the entity origin
+                    g.OriginExtent[0] = origin.x;
+                    g.OriginExtent[1] = origin.z;
                     g.OriginExtent[2] = fs.ExtentX;
                     g.OriginExtent[3] = fs.ExtentZ;
                     g.StrengthFeather[0] = fs.Strength;
@@ -2173,7 +2002,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     if (inputs.AddFlowMapSource(g))
                     {
                         flowMapTextureGuids.push_back(flowMapGuid);
-                        flowMapCpuTextures.push_back(LoadOceanCpuTextureRG(flowMapGuid));
+                        flowMapCpuTextures.push_back(LoadOceanCpuTextureRG(m_Textures, flowMapGuid));
                     }
                 });
 
@@ -2183,12 +2012,12 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             if (!wb.Flow)
                 continue;
             OceanFlowSourceGPU g{};
-            g.OriginExtent[0] = wb.X;
-            g.OriginExtent[1] = wb.Z;
-            g.OriginExtent[2] = wb.ExtentX;
-            g.OriginExtent[3] = wb.ExtentZ;
-            g.FlowVelocity[0] = wb.FlowX;
-            g.FlowVelocity[1] = wb.FlowZ;
+            g.OriginExtent[0] = wb.Position.x;
+            g.OriginExtent[1] = wb.Position.z;
+            g.OriginExtent[2] = wb.HalfExtentXZ.x;
+            g.OriginExtent[3] = wb.HalfExtentXZ.y;
+            g.FlowVelocity[0] = wb.FlowXZ.x;
+            g.FlowVelocity[1] = wb.FlowXZ.y;
             inputs.AddFlowSource(g);
         }
 
@@ -2237,11 +2066,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 if (maskGuid.IsNull())
                     return;
 
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
+                const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                 OceanWaveMaskTextureSourceGPU g{};
-                g.OriginExtent[0] = m[12]; // world X of the entity origin
-                g.OriginExtent[1] = m[14]; // world Z of the entity origin
+                g.OriginExtent[0] = origin.x;
+                g.OriginExtent[1] = origin.z;
                 g.OriginExtent[2] = ms.ExtentX;
                 g.OriginExtent[3] = ms.ExtentZ;
                 g.ScaleBias[0] = ms.WeightScale;
@@ -2265,7 +2093,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 box.ChopBias = g.ScaleBias[3];
                 box.Coverage = g.FeatherCoverage[1];
                 box.Feather = g.FeatherCoverage[0];
-                box.Texture = LoadOceanCpuTextureRG(maskGuid);
+                box.Texture = LoadOceanCpuTextureRG(m_Textures, maskGuid);
                 waveWeightTextureBoxes.push_back(box);
             });
 
@@ -2274,10 +2102,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (!wb.WaveOverride)
             continue;
         OceanWaveMaskSourceGPU g{};
-        g.OriginExtent[0] = wb.X;
-        g.OriginExtent[1] = wb.Z;
-        g.OriginExtent[2] = wb.ExtentX;
-        g.OriginExtent[3] = wb.ExtentZ;
+        g.OriginExtent[0] = wb.Position.x;
+        g.OriginExtent[1] = wb.Position.z;
+        g.OriginExtent[2] = wb.HalfExtentXZ.x;
+        g.OriginExtent[3] = wb.HalfExtentXZ.y;
         g.WaveChopFeather[0] = wb.WaveWeight;
         g.WaveChopFeather[1] = wb.WaveChop;
         g.WaveChopFeather[2] = wb.WaveFeather;
@@ -2289,10 +2117,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             continue;
 
         OceanRenderFeature::WaterBodyWaveBox box{};
-        box.CenterX = wb.X;
-        box.CenterZ = wb.Z;
-        box.HalfX = wb.ExtentX;
-        box.HalfZ = wb.ExtentZ;
+        box.CenterX = wb.Position.x;
+        box.CenterZ = wb.Position.z;
+        box.HalfX = wb.HalfExtentXZ.x;
+        box.HalfZ = wb.HalfExtentXZ.y;
         box.Weight = wb.WaveWeight;
         box.Chop = wb.WaveChop;
         box.Feather = wb.WaveFeather;
@@ -2335,8 +2163,8 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         const uint32 count = std::min(poly.PointCount, kMaxOceanClipPolygonPoints);
         for (uint32 i = 0; i < count; ++i)
         {
-            poly.X[i] = wb.Query.X[i];
-            poly.Z[i] = wb.Query.Z[i];
+            poly.X[i] = wb.Query.PointsXZ[i].x;
+            poly.Z[i] = wb.Query.PointsXZ[i].y;
         }
         waveWeightPolygons.push_back(poly);
     }
@@ -2344,8 +2172,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                                       waveWeightTextureBoxes);
     if (feature.IsWaveMaskReady())
     {
-        feature.GetWaveMask().SetTime(oceanTime, params.WaveOriginOffsetX,
-                                      params.WaveOriginOffsetZ);
+        feature.GetWaveMask().SetTime(oceanTime);
         feature.GetWaveMask().SetSources(waveMaskSources.empty() ? nullptr : waveMaskSources.data(),
                                          static_cast<uint32>(waveMaskSources.size()));
         feature.GetWaveMask().SetPolygonSources(waveMaskPolygons.empty() ? nullptr : waveMaskPolygons.data(),
@@ -2369,22 +2196,22 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     {
         for (const PolygonBodyEmit& wb : polygonWaterBodies)
         {
-            if (!wb.ConfineSurface)
+            if (!wb.ConfineSurface || !wb.Query.Drawn)
                 continue;
             inputs.AddClipPolygon(wb.Clip);
         }
 
         // Water bodies: with DefaultClippingState = 1, these restore water inside
-        // each bounded body footprint.
+        // each bounded body footprint. A hidden body restores none, so no view draws it.
         for (const WaterBodyEmit& wb : waterBodies)
         {
-            if (!wb.ConfineSurface)
+            if (!wb.ConfineSurface || !wb.Drawn)
                 continue;
             OceanClipSourceGPU g{};
-            g.OriginExtent[0] = wb.X;
-            g.OriginExtent[1] = wb.Z;
-            g.OriginExtent[2] = wb.ExtentX;
-            g.OriginExtent[3] = wb.ExtentZ;
+            g.OriginExtent[0] = wb.Position.x;
+            g.OriginExtent[1] = wb.Position.z;
+            g.OriginExtent[2] = wb.HalfExtentXZ.x;
+            g.OriginExtent[3] = wb.HalfExtentXZ.y;
             g.ClipState[0] = 0.0f;
             g.ClipState[1] = wb.ClipFeather;
             inputs.AddClipSource(g);
@@ -2397,11 +2224,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 {
                     if (cs.ExtentX <= 0.0f || cs.ExtentZ <= 0.0f)
                         return;
-                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                    const float32* m = worldMatrix.Data();
+                    const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                     OceanClipSourceGPU g{};
-                    g.OriginExtent[0] = m[12]; // world X of the entity origin
-                    g.OriginExtent[1] = m[14]; // world Z of the entity origin
+                    g.OriginExtent[0] = origin.x;
+                    g.OriginExtent[1] = origin.z;
                     g.OriginExtent[2] = cs.ExtentX;
                     g.OriginExtent[3] = cs.ExtentZ;
                     g.ClipState[0] = cs.ClipState;
@@ -2432,11 +2258,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 {
                     if (as.ExtentX <= 0.0f || as.ExtentZ <= 0.0f)
                         return;
-                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                    const float32* m = worldMatrix.Data();
+                    const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                     OceanAlbedoSourceGPU g{};
-                    g.OriginExtent[0] = m[12]; // world X of the entity origin
-                    g.OriginExtent[1] = m[14]; // world Z of the entity origin
+                    g.OriginExtent[0] = origin.x;
+                    g.OriginExtent[1] = origin.z;
                     g.OriginExtent[2] = as.ExtentX;
                     g.OriginExtent[3] = as.ExtentZ;
                     g.Color = ColorLinear(as.Color.r, as.Color.g, as.Color.b, as.Coverage); // alpha = coverage (the colour's own alpha is ignored)
@@ -2462,12 +2287,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (!wb.UnderwaterVolume)
             continue;
         OceanRenderFeature::UnderwaterVolumeBox b{};
-        b.CenterX = wb.X;
-        b.CenterY = wb.Y - wb.UnderwaterDepth * 0.5f;
-        b.CenterZ = wb.Z;
-        b.HalfX = wb.ExtentX;
-        b.HalfY = wb.UnderwaterDepth * 0.5f;
-        b.HalfZ = wb.ExtentZ;
+        const float32 halfDepth = wb.UnderwaterDepth * 0.5f;
+        b.Center = Mathematics::Vector3(wb.Position.x, wb.Position.y - halfDepth, wb.Position.z);
+        b.HalfExtent = Mathematics::Vector3(wb.HalfExtentXZ.x, halfDepth, wb.HalfExtentXZ.y);
+        b.Drawn = wb.Drawn;
         underwaterVolumes.push_back(b);
     }
     for (const PolygonBodyEmit& wb : polygonWaterBodies)
@@ -2475,14 +2298,15 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (!wb.UnderwaterVolume)
             continue;
         OceanRenderFeature::UnderwaterVolumePolygon p{};
-        p.SurfaceY = wb.CenterY;
+        p.SurfaceY = wb.Center.y;
         p.Depth = wb.UnderwaterDepth;
         p.PointCount = wb.Query.PointCount;
+        p.Drawn = wb.Query.Drawn;
         const uint32 count = std::min(p.PointCount, kMaxOceanClipPolygonPoints);
         for (uint32 i = 0; i < count; ++i)
         {
-            p.X[i] = wb.Query.X[i];
-            p.Z[i] = wb.Query.Z[i];
+            p.PointsXZ[i].x = wb.Query.PointsXZ[i].x;
+            p.PointsXZ[i].y = wb.Query.PointsXZ[i].y;
         }
         underwaterVolumePolygons.push_back(p);
     }
@@ -2494,15 +2318,11 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             {
                 if (uv.ExtentX <= 0.0f || uv.ExtentY <= 0.0f || uv.ExtentZ <= 0.0f)
                     return;
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
                 OceanRenderFeature::UnderwaterVolumeBox b{};
-                b.CenterX = m[12];
-                b.CenterY = m[13];
-                b.CenterZ = m[14];
-                b.HalfX = uv.ExtentX;
-                b.HalfY = uv.ExtentY;
-                b.HalfZ = uv.ExtentZ;
+                b.Center = wt.GetPosition() - anchorOrigin;
+                b.HalfExtent.x = uv.ExtentX;
+                b.HalfExtent.y = uv.ExtentY;
+                b.HalfExtent.z = uv.ExtentZ;
                 underwaterVolumes.push_back(b);
             });
     world.Query<ECS::Read<Components::OceanUnderwaterExclusionVolume>,
@@ -2513,15 +2333,11 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             {
                 if (uv.ExtentX <= 0.0f || uv.ExtentY <= 0.0f || uv.ExtentZ <= 0.0f)
                     return;
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
                 OceanRenderFeature::UnderwaterVolumeBox b{};
-                b.CenterX = m[12];
-                b.CenterY = m[13];
-                b.CenterZ = m[14];
-                b.HalfX = uv.ExtentX;
-                b.HalfY = uv.ExtentY;
-                b.HalfZ = uv.ExtentZ;
+                b.Center = wt.GetPosition() - anchorOrigin;
+                b.HalfExtent.x = uv.ExtentX;
+                b.HalfExtent.y = uv.ExtentY;
+                b.HalfExtent.z = uv.ExtentZ;
                 underwaterExclusionVolumes.push_back(b);
             });
     world.Query<ECS::Read<Components::OceanUnderwaterPortalOccluder>,
@@ -2532,15 +2348,11 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             {
                 if (uv.ExtentX <= 0.0f || uv.ExtentY <= 0.0f || uv.ExtentZ <= 0.0f)
                     return;
-                const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                const float32* m = worldMatrix.Data();
                 OceanRenderFeature::UnderwaterVolumeBox b{};
-                b.CenterX = m[12];
-                b.CenterY = m[13];
-                b.CenterZ = m[14];
-                b.HalfX = uv.ExtentX;
-                b.HalfY = uv.ExtentY;
-                b.HalfZ = uv.ExtentZ;
+                b.Center = wt.GetPosition() - anchorOrigin;
+                b.HalfExtent.x = uv.ExtentX;
+                b.HalfExtent.y = uv.ExtentY;
+                b.HalfExtent.z = uv.ExtentZ;
                 underwaterPortalOccluders.push_back(b);
             });
     feature.SetUnderwaterVolumes(underwaterVolumes);
@@ -2561,11 +2373,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 {
                     if (imp.Radius <= 0.0f)
                         return;
-                    const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                    const float32* m = worldMatrix.Data();
+                    const Mathematics::Vector3 origin = wt.GetPosition() - anchorOrigin;
                     OceanWaveImpulseGPU g{};
-                    g.CenterRadiusAmp[0] = m[12]; // world X of the entity origin
-                    g.CenterRadiusAmp[1] = m[14]; // world Z of the entity origin
+                    g.CenterRadiusAmp[0] = origin.x;
+                    g.CenterRadiusAmp[1] = origin.z;
                     g.CenterRadiusAmp[2] = imp.Radius;
                     g.CenterRadiusAmp[3] = imp.Amplitude;
                     inputs.AddDynamicWaveImpulse(g);
@@ -2585,65 +2396,54 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                     [&](ECS::EntityHandle entity, const Components::OceanWaterInteraction& inter,
                         const Components::WorldTransform& wt)
                     {
-                        const Mathematics::Matrix4x4 worldMatrix = wt.ToMatrix4x4(wt.GetPosition() - Mathematics::WorldPosition{});
-                        const float32* m = worldMatrix.Data();
-                        const float32 wx = m[12];
-                        const float32 wy = m[13];
-                        const float32 wz = m[14];
+                        const Mathematics::Vector3 position = wt.GetPosition() - anchorOrigin;
                         // Read the previous position BEFORE the update: an insert can
                         // move the entries and make the pointer invalid.
-                        const Mathematics::Vector3* prev = m_PrevInteractionXYZ.Find(entity.id);
+                        const InteractionPosition* prev = m_PrevInteractionPositions.Find(entity);
                         const bool havePrev = prev != nullptr;
-                        const float32 px = havePrev ? prev->x : wx;
-                        const float32 py = havePrev ? prev->y : wy;
-                        const float32 pz = havePrev ? prev->z : wz;
-                        m_PrevInteractionXYZ.InsertOrAssign(entity.id, Mathematics::Vector3(wx, wy, wz));
+                        const Mathematics::Vector3 prevPosition =
+                            havePrev ? OceanPointInAnchor(prev->Position, prev->Anchor, anchor) : position;
+                        m_PrevInteractionPositions.InsertOrAssign(entity, InteractionPosition{position, anchor});
 
                         if (inter.Radius <= 0.0f || !havePrev)
                             return;
-                        const float32 dx = wx - px;
-                        const float32 dy = wy - py;
-                        const float32 dz = wz - pz;
-                        const float32 travelDistance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        const Mathematics::Vector3 travel = position - prevPosition;
+                        const float32 travelDistance =
+                            std::sqrt(travel.x * travel.x + travel.y * travel.y + travel.z * travel.z);
                         if (inter.TeleportDistance > 0.0f &&
                             travelDistance > inter.TeleportDistance)
                             return;
 
-                        float32 velocityX = dx / deltaTime;
-                        float32 velocityY = dy / deltaTime;
-                        float32 velocityZ = dz / deltaTime;
-                        const OceanSurfaceSample surfaceSample = feature.SampleSurfaceForRendering(wx, wz);
+                        Mathematics::Vector3 velocity = travel / deltaTime;
+                        const Mathematics::WorldPosition interactionPoint = OceanAnchorPointToWorld(anchor, position);
+                        const OceanSurfaceSample surfaceSample = feature.SampleSurfaceForRendering(interactionPoint);
                         if (inter.FlowRelativeVelocity)
                         {
-                            const OceanCurrentSample current = feature.SampleFlow(wx, wz);
+                            const OceanCurrentSample current = feature.SampleFlow(interactionPoint);
                             if (current.Valid)
                             {
-                                velocityX -= current.FlowX;
-                                velocityZ -= current.FlowZ;
+                                velocity.x -= current.FlowX;
+                                velocity.z -= current.FlowZ;
                             }
                         }
                         if (surfaceSample.Valid && inter.WaveMotionCompensation > 0.0f)
                         {
                             const float32 compensation =
                                 Math::Clamp01(inter.WaveMotionCompensation);
-                            velocityX -= surfaceSample.VelocityWS[0] * compensation;
-                            velocityY -= surfaceSample.VelocityWS[1] * compensation;
-                            velocityZ -= surfaceSample.VelocityWS[2] * compensation;
+                            velocity = velocity - surfaceSample.VelocityWS * compensation;
                         }
                         const float32 speed =
-                            std::sqrt(velocityX * velocityX + velocityY * velocityY +
-                                      velocityZ * velocityZ);
+                            std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y +
+                                      velocity.z * velocity.z);
                         const float32 speedClamp = std::max(inter.SpeedClamp, 0.0f);
                         if (speedClamp > 0.0f && speed > speedClamp)
                         {
                             const float32 scale = speedClamp / std::max(speed, 1e-5f);
-                            velocityX *= scale;
-                            velocityY *= scale;
-                            velocityZ *= scale;
+                            velocity = velocity * scale;
                         }
                         const float32 horizontalSpeed =
-                            std::sqrt(velocityX * velocityX + velocityZ * velocityZ);
-                        const float32 verticalSpeed = velocityY;
+                            std::sqrt(velocity.x * velocity.x + velocity.z * velocity.z);
+                        const float32 verticalSpeed = velocity.y;
                         float32 amplitude = 0.0f;
                         if (horizontalSpeed >= inter.MinSpeed)
                             amplitude -= horizontalSpeed * inter.Strength;
@@ -2667,15 +2467,17 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                         {
                             const float32 t = static_cast<float32>(pathStep + 1u) /
                                               static_cast<float32>(pathSteps);
-                            const float32 centerX = px + dx * t + velocityX * inter.VelocityLead;
-                            const float32 centerZ = pz + dz * t + velocityZ * inter.VelocityLead;
+                            // The impulse center on the ground: X in .x and Z in .y.
+                            const Mathematics::Vector2 centerXZ = Mathematics::GroundPoint(prevPosition) +
+                                                                  Mathematics::GroundPoint(travel) * t +
+                                                                  Mathematics::GroundPoint(velocity) * inter.VelocityLead;
                             float32 radius = inter.Radius;
                             float32 weight = 1.0f;
                             for (uint32 sphere = 0u; sphere < spheres; ++sphere)
                             {
                                 OceanWaveImpulseGPU g{};
-                                g.CenterRadiusAmp[0] = centerX;
-                                g.CenterRadiusAmp[1] = centerZ;
+                                g.CenterRadiusAmp[0] = centerXZ.x;
+                                g.CenterRadiusAmp[1] = centerXZ.y;
                                 g.CenterRadiusAmp[2] = radius;
                                 g.CenterRadiusAmp[3] = amplitude * weight /
                                                        static_cast<float32>(pathSteps);
@@ -2696,22 +2498,25 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     feature.SetClipEnabled(oceanClipEnabled);
     feature.SetAlbedoEnabled(oceanAlbedoEnabled);
 
-    // Resolve optional texture overrides (GUID -> GPU, cached by RenderServices).
-    // Classify normal/foam data before upload. Empty slots clear the handles so
-    // the shader can use its procedural fallbacks.
-    m_RenderServices->Textures().DeclareTextureClassification(
-        oceanNormalTextureGuid, TextureColorSpace::Linear, TextureCookUsage::Normal);
-    m_RenderServices->Textures().DeclareTextureClassification(
-        oceanFoamTextureGuid, TextureColorSpace::Linear, TextureCookUsage::Mask);
-    feature.SetUserNormalTexture(oceanNormalTextureGuid.IsNull()
-                                     ? Rendering::TextureHandle{}
-                                     : m_RenderServices->Textures().GetOrUpload(oceanNormalTextureGuid));
-    feature.SetUserFoamTexture(oceanFoamTextureGuid.IsNull()
-                                   ? Rendering::TextureHandle{}
-                                   : m_RenderServices->Textures().GetOrUpload(oceanFoamTextureGuid));
-    feature.SetUserCausticsTexture(oceanCausticsTextureGuid.IsNull()
+    // Resolve optional texture overrides (GUID -> GPU, cached by RenderServices), classified before upload.
+    // Empty slots clear the handles so the shader can use its procedural fallbacks. With no device, the render
+    // services have no texture service, and the feature's handles stay empty.
+    if (m_RenderServices->GetDevice())
+    {
+        m_RenderServices->Textures().DeclareTextureClassification(
+            oceanNormalTextureGuid, TextureColorSpace::Linear, TextureCookUsage::Normal);
+        m_RenderServices->Textures().DeclareTextureClassification(
+            oceanFoamTextureGuid, TextureColorSpace::Linear, TextureCookUsage::Mask);
+        feature.SetUserNormalTexture(oceanNormalTextureGuid.IsNull()
+                                         ? Rendering::TextureHandle{}
+                                         : m_RenderServices->Textures().GetOrUpload(oceanNormalTextureGuid));
+        feature.SetUserFoamTexture(oceanFoamTextureGuid.IsNull()
                                        ? Rendering::TextureHandle{}
-                                       : m_RenderServices->Textures().GetOrUpload(oceanCausticsTextureGuid));
+                                       : m_RenderServices->Textures().GetOrUpload(oceanFoamTextureGuid));
+        feature.SetUserCausticsTexture(oceanCausticsTextureGuid.IsNull()
+                                           ? Rendering::TextureHandle{}
+                                           : m_RenderServices->Textures().GetOrUpload(oceanCausticsTextureGuid));
+    }
 
     // Cascade LOD-count limit from the renderer (clamps the surface's snapped-
     // cascade sampling down, trimming fill). Clamped to the engine ceiling; 0 =
@@ -2770,7 +2575,7 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         Components::OceanWaveSpectrum spec{};
         Components::OceanWaveSpectrum assetSpec{};
         bool haveSpec = haveRenderer &&
-                        TryLoadOceanWaveSpectrumAsset(renderer.SpectrumAsset, assetSpec);
+                        TryLoadOceanWaveSpectrumAsset(m_Spectra, renderer.SpectrumAsset, assetSpec);
         if (haveSpec)
         {
             spec = assetSpec;
@@ -2813,10 +2618,10 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             spec.WindSpeed = ClampNonNegativeFinite(spec.WindSpeed);
         }
         const float windSpeed = ClampNonNegativeFinite(spec.WindSpeed);
-        const float windDirDeg = spec.WindDirectionDegrees;
-        feature.GetSprayGPU().SetSettings(materialBaseSurface, windSpeed, windDirDeg);
+        const float windDirectionDegrees = spec.WindDirectionDegrees;
+        feature.GetSprayGPU().SetSettings(materialBaseSurface, windSpeed, windDirectionDegrees);
         const float turbulence = spec.Turbulence;
-        const float gravityMul =
+        const float gravityMultiplier =
             (haveRenderer && renderer.GravityMultiplier > 0.0f) ? renderer.GravityMultiplier : 1.0f;
 
         BuildGerstnerWaves(spec, params);
@@ -2842,12 +2647,12 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         OceanFFTParamsGPU fft{};
         fft.Resolution = kOceanFFTResolution;
         fft.CascadeCount = kOceanFFTCascades;
-        fft.Gravity = 9.81f * gravityMul;
+        fft.Gravity = 9.81f * gravityMultiplier;
         fft.Time = oceanTime * spec.GravityScale; // the reference scales sim time by gravityScale
         fft.WindSpeed = windSpeed;
-        const float windRad = windDirDeg * 0.01745329252f;
-        fft.WindDirX = std::cos(windRad);
-        fft.WindDirZ = std::sin(windRad);
+        const float windRadians = Mathematics::ToRadians(windDirectionDegrees);
+        fft.WindDirX = std::cos(windRadians);
+        fft.WindDirZ = std::sin(windRadians);
         fft.Turbulence = turbulence;
         fft.Chop = spec.Chop;
         fft.Multiplier = spec.Multiplier;
@@ -2871,19 +2676,19 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
             disableMask != m_LastOctaveDisableMask;
         const bool dirty = !m_HaveLastSpectrum ||
                            windSpeed != m_LastWindSpeed ||
-                           windDirDeg != m_LastWindDirDeg ||
+                           windDirectionDegrees != m_LastWindDirectionDegrees ||
                            turbulence != m_LastTurbulence ||
                            spec.Multiplier != m_LastMultiplier ||
                            spec.LoopPeriod != m_LastPeriod ||
-                           gravityMul != m_LastGravityMul ||
+                           gravityMultiplier != m_LastGravityMultiplier ||
                            octaveDirty;
         m_HaveLastSpectrum = true;
         m_LastWindSpeed = windSpeed;
-        m_LastWindDirDeg = windDirDeg;
+        m_LastWindDirectionDegrees = windDirectionDegrees;
         m_LastTurbulence = turbulence;
         m_LastMultiplier = spec.Multiplier;
         m_LastPeriod = spec.LoopPeriod;
-        m_LastGravityMul = gravityMul;
+        m_LastGravityMultiplier = gravityMultiplier;
         std::memcpy(m_LastSpectrumPower, spec.SpectrumPower, sizeof(m_LastSpectrumPower));
         std::memcpy(m_LastChopScales, spec.ChopScales, sizeof(m_LastChopScales));
         std::memcpy(m_LastGravityScales, spec.GravityScales, sizeof(m_LastGravityScales));
@@ -2893,74 +2698,72 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
         if (feature.IsCombineReady())
             feature.GetCombineSim().SetFrameInputs(feature.GetDisplacementTexture(),
                                                     feature.GetDisplacementSampler(),
-                                                    params.FFTCascadeCount,
-                                                    params.WaveOriginOffsetX,
-                                                    params.WaveOriginOffsetZ);
+                                                    params.FFTCascadeCount);
         collisionProvider.SetExpectedSpectrumHash(
             OceanFFTCollisionAsset::ComputeSpectrumHash(fft));
 
         const uint32 localStreamCount = fftActive
-            ? std::min<uint32>(static_cast<uint32>(localFftSpecs.size()),
+            ? std::min<uint32>(static_cast<uint32>(localFftSpectra.size()),
                                kMaxOceanLocalFFTStreams)
             : 0u;
         for (uint32 stream = 0u; stream < localStreamCount; ++stream)
         {
-            const Components::OceanWaveSpectrum& localFftSpec = localFftSpecs[stream];
+            const Components::OceanWaveSpectrum& localFftSpectrum = localFftSpectra[stream];
             OceanFFTParamsGPU localFft{};
             localFft.Resolution = kOceanFFTResolution;
             localFft.CascadeCount = kOceanFFTCascades;
-            const float localGravityMul = localFftSpec.GravityScale;
-            localFft.Gravity = 9.81f * localGravityMul;
-            localFft.Time = oceanTime * localGravityMul;
-            const float localWindSpeed = ClampNonNegativeFinite(localFftSpec.WindSpeed);
-            const float localWindDirDeg = localFftSpec.WindDirectionDegrees;
-            const float localTurbulence = localFftSpec.Turbulence;
+            const float localGravityScale = localFftSpectrum.GravityScale;
+            localFft.Gravity = 9.81f * localGravityScale;
+            localFft.Time = oceanTime * localGravityScale;
+            const float localWindSpeed = ClampNonNegativeFinite(localFftSpectrum.WindSpeed);
+            const float localWindDirectionDegrees = localFftSpectrum.WindDirectionDegrees;
+            const float localTurbulence = localFftSpectrum.Turbulence;
             localFft.WindSpeed = localWindSpeed;
-            const float localWindRad = localWindDirDeg * 0.01745329252f;
-            localFft.WindDirX = std::cos(localWindRad);
-            localFft.WindDirZ = std::sin(localWindRad);
+            const float localWindRadians = Mathematics::ToRadians(localWindDirectionDegrees);
+            localFft.WindDirX = std::cos(localWindRadians);
+            localFft.WindDirZ = std::sin(localWindRadians);
             localFft.Turbulence = localTurbulence;
-            localFft.Chop = localFftSpec.Chop;
-            localFft.Multiplier = localFftSpec.Multiplier;
-            localFft.Period = localFftSpec.LoopPeriod;
-            FillSpectrumLUT(localFftSpec.Multiplier, localFftSpec.SpectrumPower,
+            localFft.Chop = localFftSpectrum.Chop;
+            localFft.Multiplier = localFftSpectrum.Multiplier;
+            localFft.Period = localFftSpectrum.LoopPeriod;
+            FillSpectrumLUT(localFftSpectrum.Multiplier, localFftSpectrum.SpectrumPower,
                             localFft.SpectrumPower);
-            FillOctaveArray(localFftSpec.ChopScales, localFft.ChopScales, 1.0f);
-            FillOctaveArray(localFftSpec.GravityScales, localFft.GravityScales, 1.0f);
+            FillOctaveArray(localFftSpectrum.ChopScales, localFft.ChopScales, 1.0f);
+            FillOctaveArray(localFftSpectrum.GravityScales, localFft.GravityScales, 1.0f);
             uint32 localDisableMask = 0u;
             for (uint32 i = 0; i < kOceanSpectrumOctaves; ++i)
-                if (localFftSpec.OctaveDisabled[i])
+                if (localFftSpectrum.OctaveDisabled[i])
                     localDisableMask |= (1u << i);
             localFft.OctaveDisableMask = localDisableMask;
 
             const bool localOctaveDirty =
-                std::memcmp(localFftSpec.SpectrumPower, m_LastLocalSpectrumPower[stream],
+                std::memcmp(localFftSpectrum.SpectrumPower, m_LastLocalSpectrumPower[stream],
                             sizeof(m_LastLocalSpectrumPower[stream])) != 0 ||
-                std::memcmp(localFftSpec.ChopScales, m_LastLocalChopScales[stream],
+                std::memcmp(localFftSpectrum.ChopScales, m_LastLocalChopScales[stream],
                             sizeof(m_LastLocalChopScales[stream])) != 0 ||
-                std::memcmp(localFftSpec.GravityScales, m_LastLocalGravityScales[stream],
+                std::memcmp(localFftSpectrum.GravityScales, m_LastLocalGravityScales[stream],
                             sizeof(m_LastLocalGravityScales[stream])) != 0 ||
                 localDisableMask != m_LastLocalOctaveDisableMask[stream];
             const bool localDirty = !m_HaveLastLocalSpectrum[stream] ||
                                     localWindSpeed != m_LastLocalWindSpeed[stream] ||
-                                    localWindDirDeg != m_LastLocalWindDirDeg[stream] ||
+                                    localWindDirectionDegrees != m_LastLocalWindDirectionDegrees[stream] ||
                                     localTurbulence != m_LastLocalTurbulence[stream] ||
-                                    localFftSpec.Multiplier != m_LastLocalMultiplier[stream] ||
-                                    localFftSpec.LoopPeriod != m_LastLocalPeriod[stream] ||
-                                    localGravityMul != m_LastLocalGravityMul[stream] ||
+                                    localFftSpectrum.Multiplier != m_LastLocalMultiplier[stream] ||
+                                    localFftSpectrum.LoopPeriod != m_LastLocalPeriod[stream] ||
+                                    localGravityScale != m_LastLocalGravityScale[stream] ||
                                     localOctaveDirty;
             m_HaveLastLocalSpectrum[stream] = true;
             m_LastLocalWindSpeed[stream] = localWindSpeed;
-            m_LastLocalWindDirDeg[stream] = localWindDirDeg;
+            m_LastLocalWindDirectionDegrees[stream] = localWindDirectionDegrees;
             m_LastLocalTurbulence[stream] = localTurbulence;
-            m_LastLocalMultiplier[stream] = localFftSpec.Multiplier;
-            m_LastLocalPeriod[stream] = localFftSpec.LoopPeriod;
-            m_LastLocalGravityMul[stream] = localGravityMul;
-            std::memcpy(m_LastLocalSpectrumPower[stream], localFftSpec.SpectrumPower,
+            m_LastLocalMultiplier[stream] = localFftSpectrum.Multiplier;
+            m_LastLocalPeriod[stream] = localFftSpectrum.LoopPeriod;
+            m_LastLocalGravityScale[stream] = localGravityScale;
+            std::memcpy(m_LastLocalSpectrumPower[stream], localFftSpectrum.SpectrumPower,
                         sizeof(m_LastLocalSpectrumPower[stream]));
-            std::memcpy(m_LastLocalChopScales[stream], localFftSpec.ChopScales,
+            std::memcpy(m_LastLocalChopScales[stream], localFftSpectrum.ChopScales,
                         sizeof(m_LastLocalChopScales[stream]));
-            std::memcpy(m_LastLocalGravityScales[stream], localFftSpec.GravityScales,
+            std::memcpy(m_LastLocalGravityScales[stream], localFftSpectrum.GravityScales,
                         sizeof(m_LastLocalGravityScales[stream]));
             m_LastLocalOctaveDisableMask[stream] = localDisableMask;
 
@@ -3000,9 +2803,8 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
                 params.Weight, params.MaxHorizontalDisplacement,
                 params.MaxVerticalDisplacement, params.RespectShallowAttenuation,
                 params.SubSurfaceDepthMax,
-                std::cos(windRad) * foamWindSpeed,
-                std::sin(windRad) * foamWindSpeed,
-                params.WaveOriginOffsetX, params.WaveOriginOffsetZ);
+                std::cos(windRadians) * foamWindSpeed,
+                std::sin(windRadians) * foamWindSpeed);
 
             // Shoreline foam: feed the seabed depth cascade (the foam cascade's
             // resolution, LOD count and base scale; the foam sim reads it with its
@@ -3084,12 +2886,23 @@ void OceanExtractionSystem::Update(ECS::World& world, float32 deltaTime)
     inputStats.WaterBodyStamps = static_cast<uint32>(waterBodyStamps.size());
     inputStats.SplineInputs = static_cast<uint32>(splineInputs.size());
     inputStats.RibbonTriangles = static_cast<uint32>(feature.GetSplineRaster().GetTriangleCount());
+    inputStats.AssetRequests = m_Presets.TakeRequestCount() + m_Settings.TakeRequestCount() +
+                               m_DepthCaches.TakeRequestCount() + m_Collisions.TakeRequestCount() +
+                               m_Textures.TakeRequestCount() + m_Spectra.TakeRequestCount();
+    inputStats.AssetLoadsInFlight = m_Presets.GetLoadsInFlight() + m_Settings.GetLoadsInFlight() +
+                                    m_DepthCaches.GetLoadsInFlight() + m_Collisions.GetLoadsInFlight() +
+                                    m_Textures.GetLoadsInFlight() + m_Spectra.GetLoadsInFlight();
+    inputStats.AssetChangeLocks = m_Presets.TakeChangeLockCount() + m_Settings.TakeChangeLockCount() +
+                                  m_DepthCaches.TakeChangeLockCount() + m_Collisions.TakeChangeLockCount() +
+                                  m_Textures.TakeChangeLockCount() + m_Spectra.TakeChangeLockCount();
     feature.SetInputStats(inputStats);
     if (!found)
     {
         for (uint32 stream = 0u; stream < kMaxOceanLocalFFTStreams; ++stream)
             feature.SetLocalFFTParams(stream, OceanFFTParamsGPU{}, false, false);
         feature.SetPlanarReflectionScale(0.5f);
+        feature.SetParams(OceanParamsGPU{});
+        m_PrevInteractionPositions.Clear();
     }
     feature.SetHasOcean(found);
     feature.PublishDepthClaim();

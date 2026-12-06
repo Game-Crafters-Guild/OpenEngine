@@ -4,6 +4,8 @@
 #include "NavigationSourceCollector.h"
 #include "NavigationTestSurfaces.h"
 
+#include "EngineLogCapture.h"
+
 #include "Components/Navigation/NavigationAgent.h"
 #include "Components/Navigation/NavigationSource.h"
 #include "Components/Navigation/NavigationSurface.h"
@@ -46,6 +48,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -196,7 +199,8 @@ protected:
     // The policy the gather bakes `entity`'s mesh under, or none when it reads no mesh of it.
     std::optional<NavigationSourcePolicy> PolicyGatheredFor(ECS::Entity& entity)
     {
-        const NavigationStaticGeometry geometry = GatherNavigationStaticGeometry(*world, &meshes);
+        const NavigationStaticGeometry geometry =
+            GatherNavigationStaticGeometry(*world, &meshes, Mathematics::WorldPosition{});
         std::vector<Navigation::BakeSource> sources;
         for (const auto& item : geometry.Items)
             sources.push_back(item.Source);
@@ -272,16 +276,16 @@ protected:
 
     Pathfinding::PathStatus FindPath(ECS::Entity& surfaceEntity, float32 fromX, float32 fromY, float32 fromZ,
                                      float32 toX, float32 toY, float32 toZ, float32* outEndY = nullptr,
-                                     std::vector<Pathfinding::PathPoint>* outCorners = nullptr)
+                                     std::vector<Mathematics::WorldPosition>* outCorners = nullptr)
     {
         auto& navigation = NavigationService::Get();
         Pathfinding::PathRequest request;
-        request.StartX = fromX;
-        request.StartY = fromY;
-        request.StartZ = fromZ;
-        request.EndX = toX;
-        request.EndY = toY;
-        request.EndZ = toZ;
+        request.Start.X = fromX;
+        request.Start.Y = fromY;
+        request.Start.Z = fromZ;
+        request.End.X = toX;
+        request.End.Y = toY;
+        request.End.Z = toZ;
         request.AgentRadius = 0.5f;
         request.AgentHeight = 1.8f;
         Pathfinding::PathHandle path;
@@ -290,7 +294,7 @@ protected:
         {
             const uint32 count = navigation.GetPathBuffer().GetPointCount(path);
             if (count > 0)
-                *outEndY = navigation.GetPathBuffer().GetPoint(path, count - 1).Y;
+                *outEndY = static_cast<float32>(navigation.GetPathBuffer().GetPoint(path, count - 1).Y);
         }
         if (outCorners && path.IsValid())
             for (uint32 i = 0; i < navigation.GetPathBuffer().GetPointCount(path); ++i)
@@ -303,12 +307,12 @@ protected:
     const NavigationSurface& SurfaceOf(ECS::Entity& entity) { return *entity.Get<NavigationSurface>(); }
 
     // Metres along the path's corners.
-    static float32 PathLength(const std::vector<Pathfinding::PathPoint>& corners)
+    static float32 PathLength(const std::vector<Mathematics::WorldPosition>& corners)
     {
         float32 length = 0.0f;
         for (size_t i = 1; i < corners.size(); ++i)
-            length += std::hypot(corners[i].X - corners[i - 1].X, corners[i].Y - corners[i - 1].Y,
-                                 corners[i].Z - corners[i - 1].Z);
+            length += static_cast<float32>(std::hypot(corners[i].X - corners[i - 1].X, corners[i].Y - corners[i - 1].Y,
+                                 corners[i].Z - corners[i - 1].Z));
         return length;
     }
 
@@ -362,6 +366,34 @@ TEST_F(NavigationSurfaceTest, TerrainIsBakedFromItsHeightfield)
     EXPECT_NEAR(endY, 6.0f, 0.3f);
 }
 
+// A grid baked on a terrain stores each cell's height as an offset from the grid origin's height, on the
+// terrain and on a 0.5 m box that stands on it.
+TEST_F(NavigationSurfaceTest, AGridOnATerrainStoresEachCellsHeightAboveItsOrigin)
+{
+    CreateTerrain(64.0f, 16.0f, 65, [](float32) { return 6.0f; });
+    CreateCubeMesh(0.0f, 6.25f, 0.0f, 4.0f, 0.5f, 4.0f);
+    auto entity = world->Create();
+    NavigationSurface surface{}; // fitted to the terrain
+    surface.Mode = NavigationSurfaceMode::Grid;
+    surface.CellSize = 1.0f;
+    entity.Set(surface);
+    world->ProcessCommands();
+
+    BakeAll();
+
+    ASSERT_EQ(SurfaceOf(entity).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(SurfaceOf(entity));
+    const auto* grid = ResolveNavigationSurfaceGrid(*world, SurfaceOf(entity));
+    ASSERT_NE(grid, nullptr);
+    const float64 originY = grid->GetSettings().Origin.Y;
+    ASSERT_GT(std::abs(originY), 1.0) << "the grid's origin height must not be zero for this test";
+    EXPECT_NEAR(originY + grid->GetCellLocalHeight(10, 10), 6.0, 0.01);
+
+    uint32 boxCellX = 0, boxCellZ = 0;
+    ASSERT_TRUE(grid->LocalToCell(grid->GetSettings().ToLocal({0.0, 6.5, 0.0}), boxCellX, boxCellZ));
+    EXPECT_FALSE(grid->IsCellBlocked(boxCellX, boxCellZ));
+    EXPECT_NEAR(originY + grid->GetCellLocalHeight(boxCellX, boxCellZ), 6.5, 0.01) << "the box's top";
+}
+
 // A fitted surface spans the heights the terrain holds, not its nominal band above the
 // transform, and a valley below the transform is walkable.
 TEST_F(NavigationSurfaceTest, AValleyBelowTheTerrainsTransformIsBaked)
@@ -371,10 +403,10 @@ TEST_F(NavigationSurfaceTest, AValleyBelowTheTerrainsTransformIsBaked)
     entity.Set(NavigationSurface{}); // fitted to the terrain
     world->ProcessCommands();
 
-    Mathematics::Vector3 min, max;
+    Mathematics::WorldPosition min, max;
     ASSERT_TRUE(Navigation::SurfaceBounds(*world, entity.GetHandle(), min, max));
-    EXPECT_NEAR(min.y, -6.0f, 0.01f);
-    EXPECT_NEAR(max.y, 0.0f, 0.01f);
+    EXPECT_NEAR(min.Y, -6.0, 0.01);
+    EXPECT_NEAR(max.Y, 0.0, 0.01);
 
     BakeAll();
 
@@ -476,6 +508,38 @@ TEST_F(NavigationSurfaceTest, ASurfaceOffAPlanetBakesItsGeometryAndOneThatReache
     EXPECT_EQ(SurfaceOf(above).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(SurfaceOf(above));
 }
 
+// The same P-2 planet with its entity at (8192, 0, -4096): the relief test measures from the entity, so a surface
+// whose bounds reach down to 2060 m over the planet's ground is refused and one that stops at 2100 m bakes.
+TEST_F(NavigationSurfaceTest, ASurfaceThatReachesAPlanetAwayFromTheOriginIsRefused)
+{
+    constexpr float32 kX = 8192.0f;
+    constexpr float32 kZ = -4096.0f;
+    auto planet = world->Create();
+    Components::Terrain component{};
+    component.Domain = Components::TerrainDomain::Spherical;
+    component.PlanetRadius = 2000.0f;
+    component.HeightScale = 20.0f;
+    planet.Set(component);
+    planet.Set(Components::TerrainPlanetRelief{50.0f, 6.0f, 4u});
+    planet.Set(Components::Transform{});
+    planet.Set(Placed(kX, 0.0f, kZ));
+    CreateCubeMesh(kX, 2110.0f, kZ, 4.0f, 1.0f, 4.0f);
+    CreateCubeMesh(kX, 2150.0f, kZ + 50.0f, 4.0f, 1.0f, 4.0f);
+    auto reaching = CreateMeshSurface(16.0f); // extent 50 m on Y: its bounds reach down to 2060 m
+    reaching.Set(Components::Transform{});
+    reaching.Set(Placed(kX, 2110.0f, kZ));
+    auto above = CreateMeshSurface(16.0f); // its bounds stop at 2100 m
+    above.Set(Components::Transform{});
+    above.Set(Placed(kX, 2150.0f, kZ + 50.0f));
+    world->ProcessCommands();
+
+    BakeAll();
+
+    EXPECT_EQ(SurfaceOf(reaching).BakePhase, NavigationBakePhase::Failed) << Navigation::FormatBakeStatus(SurfaceOf(reaching));
+    EXPECT_EQ(SurfaceOf(reaching).BakeFailure, Components::NavigationBakeFailure::SphericalTerrain);
+    EXPECT_EQ(SurfaceOf(above).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(SurfaceOf(above));
+}
+
 // A trigger volume is not ground: a static trigger collider is left out of the bake.
 TEST_F(NavigationSurfaceTest, TriggerCollidersAreNotBaked)
 {
@@ -490,27 +554,31 @@ TEST_F(NavigationSurfaceTest, TriggerCollidersAreNotBaked)
     EXPECT_EQ(SurfaceOf(surface).BakeFailure, Components::NavigationBakeFailure::NoGeometry);
 }
 
-// A bake with a new cell size replaces the mesh's Detour data: the crowd steering on the old data
-// moves to the new data instead of keeping a pointer into freed memory.
+// A bake with a new cell size replaces the mesh's Detour data: the surface's crowd is shut down
+// instead of keeping a pointer into freed memory, and its next start steers on the new data.
 TEST_F(NavigationSurfaceTest, RebakeWithANewCellSizeMovesTheCrowdToTheNewMesh)
 {
     CreateBoxCollider(Physics::MotionType::Static, 0.0f, -0.5f, 0.0f, 20.0f, 0.5f, 20.0f);
     auto surface = CreateMeshSurface(16.0f);
     BakeAll();
-    auto& crowd = NavigationService::Get().GetCrowdManager();
-    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
-    ASSERT_NE(mesh, nullptr);
-    ASSERT_TRUE(crowd.IsBoundTo(*mesh));
+    const Pathfinding::NavMapHandle map = ResolveNavigationSurfaceMap(*world, SurfaceOf(surface));
+    const auto* crowd = NavigationService::Get().StartCrowd(map, 1);
+    ASSERT_NE(crowd, nullptr);
+    const uint32 firstStart = crowd->GetGeneration();
 
     world->GetComponentForWrite<NavigationSurface>(surface.GetHandle())->CellSize = 0.25f;
     ASSERT_TRUE(Navigation::RequestBake(*world, surface.GetHandle()));
     BakeAll(64);
 
     ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(SurfaceOf(surface));
-    mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
+    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
     ASSERT_NE(mesh, nullptr);
     EXPECT_EQ(mesh->GetSettings().CellSize, 0.25f);
-    EXPECT_TRUE(crowd.IsBoundTo(*mesh));
+    ASSERT_TRUE(ResolveNavigationSurfaceMap(*world, SurfaceOf(surface)) == map);
+    EXPECT_EQ(NavigationService::Get().GetCrowd(map), nullptr) << "the crowd still steers on the old mesh";
+    crowd = NavigationService::Get().StartCrowd(map, 1);
+    ASSERT_NE(crowd, nullptr);
+    EXPECT_NE(crowd->GetGeneration(), firstStart);
 }
 
 // A game sizing its own progress bar before a bake reads the count the bake makes, in both modes.
@@ -533,11 +601,39 @@ TEST_F(NavigationSurfaceTest, BakeUnitCountIsWhatTheBakeMakes)
         BakeAll(64);
         ASSERT_EQ(SurfaceOf(entity).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(SurfaceOf(entity));
 
-        Mathematics::Vector3 min, max;
+        Mathematics::WorldPosition min, max;
         ASSERT_TRUE(Navigation::SurfaceBounds(*world, entity.GetHandle(), min, max));
         EXPECT_EQ(Navigation::BakeUnitCount(SurfaceOf(entity), min, max), SurfaceOf(entity).BakeTotal)
             << (mode == NavigationSurfaceMode::Grid ? "grid" : "mesh");
     }
+}
+
+// SurfaceBounds gives a surface's corners where they are: 300 km out a 32-bit corner is up to 15.6 mm off.
+TEST_F(NavigationSurfaceTest, SurfaceBoundsKeepsTheCornersOfASurface300KilometersOut)
+{
+    constexpr float64 kFar = 300000.01;
+    constexpr float64 kMicrometer = 1.0e-6;
+    auto entity = world->Create();
+    NavigationSurface authored{};
+    authored.FitBounds = false;
+    authored.Center = {1.0f, 2.0f, 3.0f};
+    authored.Extent = {48.0f, 5.0f, 16.0f};
+    entity.Set(authored);
+    entity.Set(Components::Transform{});
+    Components::WorldTransform placed{};
+    placed.Position = Mathematics::WorldPosition{kFar, 0.0, -kFar};
+    placed.Version = 1u;
+    entity.Set(placed);
+    world->ProcessCommands();
+
+    Mathematics::WorldPosition min, max;
+    ASSERT_TRUE(Navigation::SurfaceBounds(*world, entity.GetHandle(), min, max));
+    EXPECT_NEAR(min.X, kFar + 1.0 - 48.0, kMicrometer);
+    EXPECT_NEAR(max.X, kFar + 1.0 + 48.0, kMicrometer);
+    EXPECT_NEAR(min.Y, -3.0, kMicrometer);
+    EXPECT_NEAR(max.Y, 7.0, kMicrometer);
+    EXPECT_NEAR(min.Z, -kFar + 3.0 - 16.0, kMicrometer);
+    EXPECT_NEAR(max.Z, -kFar + 3.0 + 16.0, kMicrometer);
 }
 
 // A primitive has no model asset behind it; the bake generates its mesh from its GUID.
@@ -617,7 +713,7 @@ TEST_F(NavigationSurfaceTest, ExcludedTreeKeepsItsTrunkColliderAndFreesTheGround
     BakeAll();
 
     ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(SurfaceOf(surface));
-    std::vector<Pathfinding::PathPoint> underCrown;
+    std::vector<Mathematics::WorldPosition> underCrown;
     EXPECT_EQ(FindPath(surface, -10.0f, 0.0f, -10.0f, 2.0f, 0.0f, 2.0f, nullptr, &underCrown),
               Pathfinding::PathStatus::Complete);
     ASSERT_FALSE(underCrown.empty());
@@ -626,7 +722,7 @@ TEST_F(NavigationSurfaceTest, ExcludedTreeKeepsItsTrunkColliderAndFreesTheGround
     EXPECT_NEAR(underCrown.back().Z, 2.0f, 0.3f);
 
     // Straight past the trunk is 3 m; the path bends around it.
-    std::vector<Pathfinding::PathPoint> pastTrunk;
+    std::vector<Mathematics::WorldPosition> pastTrunk;
     ASSERT_EQ(FindPath(surface, -1.5f, 0.0f, 0.0f, 1.5f, 0.0f, 0.0f, nullptr, &pastTrunk), Pathfinding::PathStatus::Complete);
     EXPECT_GT(PathLength(pastTrunk), 3.2f);
 }
@@ -651,7 +747,7 @@ TEST_F(NavigationSurfaceTest, IncludedPlatformUnderAnExcludedRootIsWalkable)
     BakeAll();
 
     ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(SurfaceOf(surface));
-    std::vector<Pathfinding::PathPoint> corners;
+    std::vector<Mathematics::WorldPosition> corners;
     EXPECT_EQ(FindPath(surface, -12.0f, 2.0f, -12.0f, 0.0f, 2.0f, 0.0f, nullptr, &corners),
               Pathfinding::PathStatus::Complete);
     ASSERT_FALSE(corners.empty());
@@ -803,6 +899,51 @@ TEST_F(NavigationSurfaceTest, RetiredGeneratedMeshIsNotBaked)
 
     ASSERT_TRUE(meshes.UnregisterSubmesh(key));
     EXPECT_EQ(PolicyGatheredFor(chunk), std::nullopt);
+}
+
+// A generated mesh does not change while it is referenced. The snapshot, which the update runs, copies none of its
+// vertices: the build reads it in place, kept alive by the snapshot after the registry lets it go.
+TEST_F(NavigationSurfaceTest, TheSnapshotReferencesAGeneratedMeshForTheBuildToReadInPlace)
+{
+    const Rendering::MeshGPUKey key{GUID::Derive(GUID::Null(), "test/spline-paving/3"), 0u};
+    CreateGeneratedFloor(key, true);
+
+    const NavigationGeometrySources sources = SnapshotNavigationGeometrySources(*world, &meshes);
+    ASSERT_EQ(sources.Instances.size(), 1u);
+    ASSERT_EQ(sources.Meshes.size(), 1u);
+    EXPECT_NE(sources.Meshes[0].InPlace, nullptr) << "the snapshot copied a generated mesh";
+    EXPECT_EQ(sources.Meshes[0].Triangles.VertexCount(), 0u);
+
+    ASSERT_TRUE(meshes.UnregisterSubmesh(key));
+    const NavigationStaticGeometry geometry =
+        BuildNavigationStaticGeometry(sources, Mathematics::WorldPosition{}, nullptr, nullptr);
+    ASSERT_EQ(geometry.Items.size(), 1u);
+    EXPECT_EQ(geometry.Triangles.VertexCount(), 4u);
+    EXPECT_FLOAT_EQ(geometry.Bounds.min.x, -2.0f);
+    EXPECT_FLOAT_EQ(geometry.Bounds.max.z, 2.0f);
+}
+
+// A primitive's mesh is kept for the process. The snapshot neither generates nor copies it: every renderer of the cube
+// references the one kept mesh, which the build reads in place.
+TEST_F(NavigationSurfaceTest, TheSnapshotReferencesThePrimitivesKeptMesh)
+{
+    using Engine::Renderer::PrimitiveGenerator;
+    CreateCubeMesh(4.0f, 0.5f, 0.0f, 1.0f, 1.0f, 1.0f);
+    CreateCubeMesh(-4.0f, 0.5f, 0.0f, 1.0f, 1.0f, 1.0f);
+
+    const NavigationGeometrySources sources = SnapshotNavigationGeometrySources(*world, &meshes);
+    ASSERT_EQ(sources.Instances.size(), 2u);
+    ASSERT_EQ(sources.Meshes.size(), 1u) << "the cube is one mesh for both of its renderers";
+    ASSERT_EQ(sources.Meshes[0].InPlace, PrimitiveGenerator::CachedMeshByGuid(PrimitiveGenerator::CubeGuid()))
+        << "the snapshot generated or copied the primitive's mesh";
+    EXPECT_EQ(sources.Meshes[0].Triangles.VertexCount(), 0u);
+
+    const NavigationStaticGeometry geometry =
+        BuildNavigationStaticGeometry(sources, Mathematics::WorldPosition{}, nullptr, nullptr);
+    ASSERT_EQ(geometry.Items.size(), 2u);
+    EXPECT_EQ(geometry.Triangles.VertexCount(), 2u * sources.Meshes[0].InPlace->Vertices.size());
+    EXPECT_FLOAT_EQ(geometry.Bounds.min.x, -4.5f);
+    EXPECT_FLOAT_EQ(geometry.Bounds.max.x, 4.5f);
 }
 
 // A primitive that a script creates has no model. Its renderer holds the handle of the cube that
@@ -958,22 +1099,22 @@ TEST_F(NavigationSurfaceTest, GridBlocksAWallBetweenCellCentres)
 
     const auto* grid = ResolveNavigationSurfaceGrid(*world, SurfaceOf(surface));
     ASSERT_NE(grid, nullptr);
-    float32 hitX = 0.0f, hitY = 0.0f, hitZ = 0.0f;
-    EXPECT_TRUE(grid->Raycast(-2.5f, 0.0f, 0.5f, 2.5f, 0.0f, 0.5f, hitX, hitY, hitZ));
+    Mathematics::WorldPosition hitPoint;
+    EXPECT_TRUE(grid->Raycast({-2.5f, 0.0f, 0.5f}, {2.5f, 0.0f, 0.5f}, hitPoint));
 
     auto& navigation = NavigationService::Get();
     Pathfinding::PathRequest request;
-    request.StartX = -2.5f;
-    request.StartZ = 0.5f;
-    request.EndX = 2.5f;
-    request.EndZ = 0.5f;
+    request.Start.X = -2.5f;
+    request.Start.Z = 0.5f;
+    request.End.X = 2.5f;
+    request.End.Z = 0.5f;
     request.AgentRadius = 0.4f;
     Pathfinding::PathHandle path;
     ASSERT_EQ(navigation.FindPath(Testing::SurfaceMap(*world, surface), request, path), Pathfinding::PathStatus::Complete);
     // The only way across is round an end of the wall, past z = -3 or z = 3.
     float32 farthestZ = 0.0f;
     for (uint32 i = 0; i < navigation.GetPathBuffer().GetPointCount(path); ++i)
-        farthestZ = std::max(farthestZ, std::abs(navigation.GetPathBuffer().GetPoint(path, i).Z));
+        farthestZ = std::max(farthestZ, static_cast<float32>(std::abs(navigation.GetPathBuffer().GetPoint(path, i).Z)));
     navigation.GetPathBuffer().FreePath(path);
     EXPECT_GT(farthestZ, 3.0f);
 }
@@ -1074,18 +1215,18 @@ TEST_F(NavigationSurfaceTest, GridBlocksARotatedWall)
             }
         EXPECT_TRUE(missing.empty()) << missing.size() << " cells under the wall at x = " << wallX << " are open";
         const auto* grid = ResolveNavigationSurfaceGrid(*world, SurfaceOf(surface));
-        float32 hitX = 0.0f, hitY = 0.0f, hitZ = 0.0f;
-        EXPECT_TRUE(grid->Raycast(-2.5f, 0.0f, 0.5f, 2.5f, 0.0f, 0.5f, hitX, hitY, hitZ)) << wallX;
+        Mathematics::WorldPosition hitPoint;
+        EXPECT_TRUE(grid->Raycast({-2.5f, 0.0f, 0.5f}, {2.5f, 0.0f, 0.5f}, hitPoint)) << wallX;
     }
 }
 
-// The grid a bake makes is the one the cell-by-cell bake made before the bake read each triangle
-// once: the digests were taken from that bake, on square and hex cells.
+// The grid a bake makes is the one the cell-by-cell bake made: the same blocked cells and the same
+// world heights, read in the grid's frame. The digests pin it on square and hex cells.
 TEST_F(NavigationSurfaceTest, GridBakeOfABoxFieldMatchesTheCellByCellBake)
 {
     for (const auto& [gridType, digest, topology] :
-         {std::tuple{Pathfinding::GridType::Square, uint64{13504515380522120182ull}, uint32{7827}},
-          std::tuple{Pathfinding::GridType::Hex, uint64{13637765875097549514ull}, uint32{7679}}})
+         {std::tuple{Pathfinding::GridType::Square, uint64{11851768633130687918ull}, uint32{7827}},
+          std::tuple{Pathfinding::GridType::Hex, uint64{5193838842198001186ull}, uint32{7679}}})
     {
         world = std::make_unique<ECS::World>();
         RegisterNavigationWorldHooks(*world);
@@ -1124,7 +1265,7 @@ TEST_F(NavigationSurfaceTest, GridBakeGroundsACellCentreTheTriangleTestAcceptsOu
     // Cell 19 lies on the floor, cell 20 (centre x = 0.025) just past its edge at x = -0.001.
     EXPECT_FALSE(grid->IsCellBlocked(19, 5));
     EXPECT_FALSE(grid->IsCellBlocked(20, 5)) << "a centre the triangle test accepts was never tried";
-    EXPECT_FLOAT_EQ(grid->GetCellHeight(20, 5), 0.0f);
+    EXPECT_DOUBLE_EQ(grid->GetSettings().Origin.Y + grid->GetCellLocalHeight(20, 5), 0.0);
     EXPECT_TRUE(grid->IsCellBlocked(21, 5));
 }
 
@@ -1135,7 +1276,7 @@ TEST_F(NavigationSurfaceTest, BakeStatusReadsAsTheInspectorShowsIt)
     EXPECT_EQ(Navigation::FormatBakeStatus(surface), "Not baked");
 
     surface.BakePhase = NavigationBakePhase::Waiting;
-    surface.BlockingPoint = {1500.6f, 12.0f, 300.6f};
+    surface.BlockingPoint = {1500.6, 12.0, 300.6};
     EXPECT_EQ(Navigation::FormatBakeStatus(surface), "Waiting for: terrain height near X 1501, Z 301 to load");
 
     surface.BakePhase = NavigationBakePhase::Baking;
@@ -1165,6 +1306,73 @@ TEST_F(NavigationSurfaceTest, BakeStatusReadsAsTheInspectorShowsIt)
     EXPECT_EQ(Navigation::FormatBakeStatus(surface),
               "Failed: no geometry inside the bounds; the bake reads the terrain, static collider shapes and mesh "
               "renderers");
+}
+
+// Settings that Recast takes no configuration of fail the bake with a cause of their own, not as too large.
+TEST_F(NavigationSurfaceTest, AMeshSurfaceWithANaNAgentHeightFailsWithRefusedSettings)
+{
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, -0.5f, 0.0f, 8.0f, 0.5f, 8.0f);
+    auto surface = CreateMeshSurface(16.0f);
+    surface.GetForWrite<NavigationSurface>()->AgentHeight = std::numeric_limits<float32>::quiet_NaN();
+
+    BakeAll();
+
+    EXPECT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Failed);
+    EXPECT_EQ(SurfaceOf(surface).BakeFailure, Components::NavigationBakeFailure::RefusedSettings);
+    EXPECT_EQ(Navigation::FormatBakeStatus(SurfaceOf(surface)),
+              "Failed: a setting is out of range (the log says which): check Cell Size, Agent Radius, Agent "
+              "Height, Step Height and Max Slope");
+}
+
+// A grid Cell Size that is not a positive finite number fails the bake before the grid is built, with
+// the cause of refused settings, not as too large.
+TEST_F(NavigationSurfaceTest, AGridSurfaceWithAnInfiniteCellSizeFailsTheBake)
+{
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, -0.5f, 0.0f, 8.0f, 0.5f, 8.0f);
+    auto surface = CreateMeshSurface(16.0f, std::numeric_limits<float32>::infinity());
+    surface.GetForWrite<NavigationSurface>()->Mode = NavigationSurfaceMode::Grid;
+
+    BakeAll();
+
+    EXPECT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Failed);
+    EXPECT_EQ(SurfaceOf(surface).BakeFailure, Components::NavigationBakeFailure::RefusedSettings);
+    EXPECT_EQ(Navigation::FormatBakeStatus(SurfaceOf(surface)), "Failed: Cell Size must be a positive finite number");
+}
+
+TEST_F(NavigationSurfaceTest, AGridSurfaceWithANaNCellSizeFailsTheBake)
+{
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, -0.5f, 0.0f, 8.0f, 0.5f, 8.0f);
+    auto surface = CreateMeshSurface(16.0f, std::numeric_limits<float32>::quiet_NaN());
+    surface.GetForWrite<NavigationSurface>()->Mode = NavigationSurfaceMode::Grid;
+
+    BakeAll();
+
+    EXPECT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Failed);
+    EXPECT_EQ(SurfaceOf(surface).BakeFailure, Components::NavigationBakeFailure::RefusedSettings);
+}
+
+// A mesh surface refuses the same Cell Size as a grid one, before its tile count is taken.
+TEST_F(NavigationSurfaceTest, AMeshSurfaceWithANaNCellSizeFailsTheBake)
+{
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, -0.5f, 0.0f, 8.0f, 0.5f, 8.0f);
+    auto surface = CreateMeshSurface(16.0f, std::numeric_limits<float32>::quiet_NaN());
+
+    BakeAll();
+
+    EXPECT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Failed);
+    EXPECT_EQ(SurfaceOf(surface).BakeFailure, Components::NavigationBakeFailure::RefusedSettings);
+}
+
+// A positive Cell Size too small for one chart stays too large, with the advice to raise it.
+TEST_F(NavigationSurfaceTest, AMeshSurfaceWithATinyCellSizeIsTooLarge)
+{
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, -0.5f, 0.0f, 8.0f, 0.5f, 8.0f);
+    auto surface = CreateMeshSurface(16.0f, 1.0e-4f);
+
+    BakeAll();
+
+    EXPECT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Failed);
+    EXPECT_EQ(SurfaceOf(surface).BakeFailure, Components::NavigationBakeFailure::TooLarge);
 }
 
 // A mesh surface is one chart: 64 x 64 tiles, 2,048 m on a side at a 0.5 m cell. A wider one is
@@ -1262,4 +1470,51 @@ TEST_F(NavigationSurfaceTest, SceneRoundTripKeepsTheAuthoredFields)
         EXPECT_FLOAT_EQ(loaded.Extent.z, 30.0f);
         EXPECT_EQ(loaded.BakeVersion, 0u) << "bake state is runtime data and must not be saved";
     });
+}
+
+// Starting a mesh or grid bake logs its Baking status before the Baked completion line, naming the
+// same entity so elapsed bake time can be read from the log.
+TEST_F(NavigationSurfaceTest, BakeLogsStartBeforeFinish)
+{
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, -0.5f, 0.0f, 40.0f, 0.5f, 40.0f);
+    auto meshSurface = CreateMeshSurface(32.0f);
+
+    auto gridSurface = world->Create();
+    NavigationSurface gridAuthored{};
+    gridAuthored.Mode = NavigationSurfaceMode::Grid;
+    gridAuthored.CellSize = 1.0f;
+    gridAuthored.FitBounds = false;
+    gridAuthored.Extent = {4.0f, 5.0f, 4.0f};
+    gridSurface.Set(gridAuthored);
+    world->ProcessCommands();
+
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        BakeAll();
+        Logger::Log::Flush();
+    }
+
+    ASSERT_EQ(SurfaceOf(meshSurface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(meshSurface));
+    ASSERT_EQ(SurfaceOf(gridSurface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(gridSurface));
+
+    const std::string meshPrefix =
+        "[PathfindingECS] Navigation surface on entity " + meshSurface.GetHandle().ToString() + ": ";
+    const size_t meshStart = TestLog::FindLogLineIndex(lines, meshPrefix + "Baking: 0 of 4 tiles");
+    const size_t meshFinish = TestLog::FindLogLineIndex(lines, meshPrefix + "Baked: 4 tiles,");
+    EXPECT_LT(meshStart, lines.size()) << "missing mesh bake start log";
+    EXPECT_LT(meshFinish, lines.size()) << "missing mesh bake completion log";
+    if (meshStart < lines.size() && meshFinish < lines.size())
+        EXPECT_LT(meshStart, meshFinish);
+
+    const std::string gridPrefix =
+        "[PathfindingECS] Navigation surface on entity " + gridSurface.GetHandle().ToString() + ": ";
+    const size_t gridStart = TestLog::FindLogLineIndex(lines, gridPrefix + "Baking: 64 cells");
+    const size_t gridFinish = TestLog::FindLogLineIndex(lines, gridPrefix + "Baked: 64 cells,");
+    EXPECT_LT(gridStart, lines.size()) << "missing grid bake start log";
+    EXPECT_LT(gridFinish, lines.size()) << "missing grid bake completion log";
+    if (gridStart < lines.size() && gridFinish < lines.size())
+        EXPECT_LT(gridStart, gridFinish);
 }

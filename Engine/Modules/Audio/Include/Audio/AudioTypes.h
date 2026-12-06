@@ -1,11 +1,9 @@
 #pragma once
 
-#include <algorithm>
-#include <cctype>
+#include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+
 #include <cstdint>
-#include <optional>
-#include <string>
-#include <string_view>
 
 namespace GameEngine::Audio
 {
@@ -34,23 +32,6 @@ enum class AudioOutput : std::uint8_t
     Device,     // the system's default playback device
 };
 
-/// Parses an output name ("device" or "silent", any case, whitespace
-/// ignored). Nullopt for anything else, so a caller can refuse a typo.
-inline std::optional<AudioOutput> TryParseAudioOutput(std::string_view value)
-{
-    std::string normalized(value);
-    normalized.erase(std::remove_if(normalized.begin(), normalized.end(),
-                                    [](unsigned char c) { return std::isspace(c) != 0; }),
-                     normalized.end());
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (normalized == "device")
-        return AudioOutput::Device;
-    if (normalized == "silent")
-        return AudioOutput::Silent;
-    return std::nullopt;
-}
-
 struct AudioSystemConfig
 {
     std::uint32_t maxListeners = 4;
@@ -59,17 +40,19 @@ struct AudioSystemConfig
     std::uint32_t mixSampleRate = 48000;
     std::uint32_t mixBufferSizeFrames = 512;
     bool enable3D = true;
-    // Silent unless the caller asks for the device: a test or a tool that
-    // builds an AudioSystem opens no audio device.
+    // Silent unless the caller requests Device. GE_AUDIO_OUTPUT=silent forces
+    // Silent in AudioSystem::Initialize; device or unset keeps this value.
     AudioOutput output = AudioOutput::Silent;
 };
 
+/// Where a listener is and how it faces, in world space. The engine is left-handed: +Z is forward
+/// and +Y is up.
 struct ListenerState
 {
-    float position[3] = {0, 0, 0};
-    float forward[3] = {0, 0, 1}; // local +Z; matches WorldTransform column 2
-    float up[3] = {0, 1, 0};
-    float velocity[3] = {0, 0, 0};
+    Mathematics::WorldPosition Position;
+    Mathematics::Vector3 Forward{0.0f, 0.0f, 1.0f}; ///< The Z column of a WorldTransform.
+    Mathematics::Vector3 Up{0.0f, 1.0f, 0.0f};
+    Mathematics::Vector3 Velocity; ///< World units per second, for the pitch shift of a moving listener.
 };
 
 // Distance attenuation curve of a spatialized voice; each maps to the miniaudio

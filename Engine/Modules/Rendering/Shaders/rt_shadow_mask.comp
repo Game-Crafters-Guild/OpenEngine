@@ -71,24 +71,19 @@ layout(set = 0, binding = 2, std140) uniform RTShadowMaskParams
     vec4 uTemporal;     // x = cone-jitter phase (a short frame cycle while TAA
                         // resolves the jitter, else 0), y = rays per pixel,
                         // z = authored distance fade fraction, w reserved
-    // The terrain's clearance map (terrain_shadow.glsl) in the full world frame, ShadowData's
-    // terrainShadowGrid* layout; uTerrainSource x = 1 when present, y = map side (texels), z = the lit
-    // field's levels (0: none); uTerrainView x = the terrain draw's level scale (0: no level rule, and
-    // no pixel reads the field); uTerrainHeightSpan xy = the extent the height texture spans (ShadowData's
-    // terrainShadowHeightSpan).
+    // The terrain's clearance map in the full world frame, ShadowData's terrainShadowGrid* layout.
     vec4 uTerrainGrid0;
     vec4 uTerrainGrid1;
     vec4 uTerrainGrid2;
     vec4 uTerrainGrid3;
-    uvec4 uTerrainSource;
-    vec4 uTerrainView;
-    vec4 uTerrainHeightSpan;
+    uvec4 uTerrainSource; // x = 1 when present; y = map side (texels); z = the lit field's levels (0: none)
+    vec4 uTerrainView;    // x = the draw's level scale (0: no level rule, and no pixel reads the field)
 };
 
 layout(set = 0, binding = 3) uniform accelerationStructureEXT uTlas;
-// The terrain's clearance map and height texture; stand-ins when uTerrainSource.x is 0.
+// The terrain's clearance map and the ground map beside it; stand-ins when uTerrainSource.x is 0.
 layout(set = 0, binding = 4) uniform sampler2D uTerrainClearance;
-layout(set = 0, binding = 5) uniform sampler2D uTerrainHeight;
+layout(set = 0, binding = 5) uniform sampler2D uTerrainGround;
 // The terrain shadow's lit field (TerrainShadowFieldLit); a stand-in when uTerrainSource.z is 0.
 layout(set = 0, binding = 6) uniform sampler2D uTerrainField;
 
@@ -96,11 +91,9 @@ vec2 GE_TerrainShadowReadClearance(vec2 gridCoord)
 {
     return textureLod(uTerrainClearance, (gridCoord + 0.5) / float(uTerrainSource.y), 0.0).rg;
 }
-float GE_TerrainShadowReadGround(float x, float z)
+float GE_TerrainShadowReadMapGround(vec2 gridCoord)
 {
-    vec2 dim = vec2(textureSize(uTerrainHeight, 0));
-    vec2 terrainUV = clamp((vec2(x, z) - uTerrainGrid0.zw) / uTerrainHeightSpan.xy, 0.0, 1.0);
-    return textureLod(uTerrainHeight, (terrainUV * (dim - 1.0) + 0.5) / dim, 0.0).r * uTerrainGrid3.w;
+    return textureLod(uTerrainGround, (gridCoord + 0.5) / float(uTerrainSource.y), 0.0).r;
 }
 #define GE_TERRAIN_SHADOW_READS_FIELD 1
 vec2 GE_TerrainShadowReadField(vec2 gridCoord, float level)
@@ -163,7 +156,7 @@ float TerrainLit(vec2 uv, vec3 posVS)
     float headOn = uTerrainView.x > 0.0 ? eyeDistance * pixelAngle : 0.0;
     float drawLevel = log2(max(eyeDistance * uTerrainView.x, 1.0e-30));
     float footprint = GE_TerrainShadowFootprint(headOn, cosView, drawLevel);
-    float above = abs(y - GE_TerrainShadowReadGround(p.x, p.z));
+    float above = abs(y - GE_TerrainShadowReadMapGround(GE_TerrainShadowGridCoord(g, p.x, p.z)));
     float nearGround = footprint > 0.0 ? 1.0 - smoothstep(footprint, 2.0 * footprint, above) : 0.0;
     return GE_TerrainShadowFootprintLit(g, p.x, y, p.z, 0.0, uRayParams.w, kGE_TerrainShadowUncappedPenumbra,
                                         nearGround * headOn, toEye, cosView, drawLevel);

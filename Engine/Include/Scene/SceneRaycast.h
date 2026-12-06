@@ -1,8 +1,9 @@
 #pragma once
 
 #include "ECS/ECS.h"
-#include "Mathematics/Ray.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "Mathematics/WorldRay.h"
 #include "Rendering/RenderLayerMask.h"
 #include "Types/Types.h"
 
@@ -31,8 +32,9 @@ struct PickOptions
     bool                          IncludeMeshes        = true;
     bool                          IncludeTerrain       = true;
     bool                          IncludePrimitives    = true;
-    /// A renderer with no CPU mesh, or a mesh still preparing its picking data, answers with the
-    /// top of its world box. Off by default: a box is not a surface. A click that selects sets it.
+    /// A renderer with no CPU mesh, or a mesh still preparing its picking data, answers where the ray
+    /// enters its world box; a ray that starts inside the box answers at its own origin. Off by
+    /// default: a box is not a surface. A click that selects sets it.
     bool                          IncludeBoundsFallback = false;
     bool                          IncludeDisabled      = false;   ///< Include ECS::Disabled entities.
     Rendering::RenderLayerMask    LayerMask            = Rendering::RenderLayerMask::All();
@@ -48,6 +50,11 @@ struct PickOptions
     /// while it refits after something moved. False for a caller that already saw
     /// RequestCurrent or CheckRequest report Ready this frame.
     bool WaitForSceneTlas = true;
+
+    /// Whether a mesh whose picking data is not ready gets it before the ray tests it
+    /// (MeshBvhCache::GetOrBuild): one build or one disk-cache load on the calling thread, so the
+    /// answer is exact and never MeshBvhPending. False: the ray starts a job and the mesh gives no hit.
+    bool WaitForMeshBvh = false;
 };
 
 /// One hit. The world position and normal are filled for every kind; the triangle index and
@@ -59,8 +66,11 @@ struct PickHit
     uint32                        SubmeshIndex  = 0u;
     uint32                        TriangleIndex = ~0u;
     Mathematics::Vector3          Barycentrics{};
-    Mathematics::Vector3          Point{};
+    /// The hit in world meters: the ray's origin plus an offset along the ray, added in double. A hit
+    /// on a planet's ground is the planet's center plus an offset solved in double.
+    Mathematics::WorldPosition    Point{};
     Mathematics::Vector3          WorldNormal{};
+    /// The distance along the ray, in units of the direction's length, from the ray's exact origin.
     float32                       Distance      = 0.0f;
     /// A Bounds hit standing in for a mesh still preparing its picking data. A caller that would
     /// write the hit into the scene refuses it and asks again once the data is published.
@@ -80,24 +90,31 @@ struct PickResult
     bool    MeshBvhPending = false;
 };
 
-/// Casts a world-space ray against the scene and returns the closest hit: every renderer with a
-/// WorldTransform and a MeshRenderer, through the scene TLAS, and the terrain. A mesh and the
-/// terrain at the same distance (within 1e-5 of it) answer with the mesh: a mesh laid flush on the
-/// ground is what the author put on top of it.
+/// Casts `ray` against the scene and returns the closest hit: every renderer with a WorldTransform
+/// and a MeshRenderer, through the scene TLAS, and the terrain. A mesh and the terrain at the same
+/// distance (within 1e-5 of it) answer with the mesh: a mesh laid flush on the ground is what the
+/// author put on top of it. A ray whose origin is more than about 2.2e12 m from the world origin on an axis
+/// (outside WorldPosition::IsInSectorRange) gives no hit.
+///
+/// Each mesh is tested, and each planar terrain marched, in the frame of the ray's exact origin. The
+/// scene TLAS holds each box in its sector's frame: within about 16 km of the ray's origin it finds a
+/// mesh the ray passes 1 mm inside of. A planet's ground reads its height in a 32-bit direction from
+/// the planet's center: on a slope of a large planet, the ground can answer in front of a flush mesh.
 ///
 /// Main thread: it reads the live world and the CPU meshes of resident models, which a hot
 /// reload mutates there. The BVH cache under it is thread-safe and builds on the job system.
 /// The first call registers an asset-event callback that drops a model's cached BVH when the
 /// model is modified, reloaded or destroyed.
-PickResult RaycastScene(const Mathematics::Ray3D& ray,
+PickResult RaycastScene(const Mathematics::WorldRay& ray,
                         ECS::World& world,
                         const PickOptions& options = {});
 
-/// Casts a world-space ray and returns every hit along it, sorted front to back, for a caller
+/// Casts `ray` and returns every hit along it, sorted front to back, for a caller
 /// that steps through stacked entities, under the same tie rule as RaycastScene. The terrain
 /// contributes at most its nearest hit. Returns true when a mesh on the ray is still preparing
-/// its picking data and gave no hit (IncludeBoundsFallback off): ask again on a later frame.
-bool RaycastSceneAll(const Mathematics::Ray3D& ray,
+/// its picking data and gave no hit (IncludeBoundsFallback off): ask again on a later frame. A ray whose origin
+/// is outside WorldPosition::IsInSectorRange gives an empty list and false.
+bool RaycastSceneAll(const Mathematics::WorldRay& ray,
                      ECS::World& world,
                      std::vector<PickHit>& outHits,
                      const PickOptions& options = {});

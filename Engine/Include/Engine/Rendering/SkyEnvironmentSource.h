@@ -8,6 +8,11 @@
 #include <cstdint>
 #include <optional>
 
+namespace GameEngine::Rendering
+{
+enum class SkyViewLut : uint8_t;
+}
+
 namespace GameEngine
 {
 namespace Rendering
@@ -48,19 +53,20 @@ class SkyEnvironmentSource final : public IEnvironmentSource
     explicit SkyEnvironmentSource(RenderServices& services) : m_Services(&services) {}
 
     const char* Name() const override { return "SkyEnvironmentSource"; }
+    EnvironmentSourceIdentity Identity() const override { return {EnvironmentSourceKind::Sky}; }
     uint64_t InputDigest() const override;
     bool HasActiveContent() const override { return HasActiveSky(); }
     float IblIntensity() const override;
     float LowerHemisphereDarkness() const override;
     EnvironmentAmbientGradientTint AmbientGradientTint() const override;
+    /// Under the procedural sky, flat or spherical, once the sky irradiance table has landed: the table
+    /// in the cubes' units. Else the cubes as they are.
+    EnvironmentSkyLightScale SkyLightScale() const override;
     void ScheduleBake(const EnvironmentBakeContext& ctx) override;
 
-    // Digest of the sky state the renderer's sky-view LUT currently CONTAINS
-    // (0 until first computed / no active sky). InputDigest() hashes the LIVE
-    // settings, which a capture declared on the change frame can race — the
-    // LUT recompute may land a frame later (or in another window's stream),
-    // so the capture samples the previous sky. Digest-driven captures fold
-    // this in so the LUT catching up re-triggers them.
+    // Digest of the sky state that the LUT the capture samples holds now (SkyRenderer::LightingSkyViewLut;
+    // 0 before its first compute). The LUT can lag the live settings by a frame, so a digest-driven
+    // capture folds this in and bakes again when the LUT catches up.
     uint64_t MaterializedLutDigest() const;
 
     void SetProbeOverrides(const SkyEnvironmentProbeOverrides& overrides);
@@ -95,13 +101,17 @@ class SkyEnvironmentSource final : public IEnvironmentSource
         uint64_t AtmoOffset = 0;
         bool Valid() const { return SkyBuffer.IsValid() && AtmoBuffer.IsValid(); }
     };
-    // Fill both capture UBO blocks for `face` into the frame upload ring.
-    // Called at declaration; the returned allocs ride the exec closure.
-    CaptureFaceUploads AllocCaptureFaceUploads(
-        GameEngine::Rendering::RenderGraph::RGFrame& frame, uint32_t face) const;
+    // Fill both capture UBO blocks for `face` into the frame upload ring. The cubes are on world axes and
+    // hold the sky of the eye whose unit up is `eyeUp`. Called at declaration; the returned allocs ride
+    // the exec closure.
+    CaptureFaceUploads AllocCaptureFaceUploads(GameEngine::Rendering::RenderGraph::RGFrame& frame, uint32_t face,
+                                               const Mathematics::Vector3& eyeUp) const;
+    // `skyViewLut` is the sky-view LUT the face samples, the one the pass imported at
+    // declaration (SkyRenderer::LightingSkyViewLut).
     void RecordCaptureFace(GameEngine::Rendering::RenderGraph::RGContext& ctx,
                            ImageBasedLightingFeature& feature,
-                           const CaptureFaceUploads& uploads) const;
+                           const CaptureFaceUploads& uploads,
+                           GameEngine::Rendering::RenderGraph::RGTexture skyViewLut) const;
     // Box-downsample the env cube's mip `dstMip` from `dstMip - 1`. Run for each
     // mip 1..N-1 after the capture renders mip 0, so the convolve/prefilter read a
     // pre-blurred chain (kills the residual horizon-glow banding).
@@ -109,8 +119,11 @@ class SkyEnvironmentSource final : public IEnvironmentSource
                              ImageBasedLightingFeature& feature, uint32_t dstMip) const;
     void RecordDiffuseConvolve(GameEngine::Rendering::RenderGraph::RGContext& ctx,
                                ImageBasedLightingFeature& feature) const;
+    // `bakedLutDigest` is the digest `bakedLut` held at declaration. The bake records `bakedDigest` only
+    // when that LUT holds it at execution; else it records 0, so the next bake the throttle allows runs.
     void RecordSpecularPrefilter(GameEngine::Rendering::RenderGraph::RGContext& ctx,
-                                 ImageBasedLightingFeature& feature, uint64_t bakedDigest) const;
+                                 ImageBasedLightingFeature& feature, uint64_t bakedDigest,
+                                 GameEngine::Rendering::SkyViewLut bakedLut, uint64_t bakedLutDigest) const;
 
     RenderServices* m_Services = nullptr;
     std::optional<SkyEnvironmentProbeOverrides> m_ProbeOverrides{};

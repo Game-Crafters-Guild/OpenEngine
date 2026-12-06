@@ -14,6 +14,7 @@ namespace
 
 using GameEngine::ECS::SystemWaveTrace;
 using GameEngine::Editor::BuildSystemWaveTraceReport;
+using GameEngine::Editor::RunSystemWaveTraceRequest;
 using GameEngine::Editor::SystemWaveTraceContext;
 
 constexpr std::uint64_t kUs = 1000;
@@ -226,4 +227,25 @@ TEST(SystemWaveTraceReportTest, AnEmptyTraceReportsNoDistributions)
     EXPECT_TRUE(report["summary"]["ecsMs"].is_null());
     EXPECT_TRUE(report["waves"].empty());
     EXPECT_TRUE(report["systems"].empty());
+}
+
+// The tool says that enabled: true clears the ring. The frames of a trace that is armed already
+// must not survive it, and the next frame starts a fresh count.
+TEST(SystemWaveTraceReportTest, ArmingAnArmedTraceClearsItsFrames)
+{
+    constexpr std::uint64_t kRecordedFrames = 3;
+    SystemWaveTrace trace;
+    trace.SetEnabled(true);
+    for (std::uint64_t frame = 0; frame < kRecordedFrames; ++frame)
+        trace.EndFrame(trace.BeginFrame(0), 0);
+    ASSERT_EQ(trace.GetFramesRecorded(), kRecordedFrames);
+
+    const std::vector<std::string> names;
+    const nlohmann::json report = RunSystemWaveTraceRequest(trace, nlohmann::json{{"enabled", true}}, names);
+
+    EXPECT_EQ(report["enabled"], true);
+    EXPECT_EQ(report["framesRecorded"], 0);
+    EXPECT_EQ(report["summary"]["frames"], 0);
+    trace.EndFrame(trace.BeginFrame(0), 0);
+    EXPECT_EQ(trace.GetFramesRecorded(), 1u);
 }

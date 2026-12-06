@@ -1,8 +1,10 @@
 #pragma once
 
+#include "Mathematics/Vector3.h"
 #include "Mathematics/Vector3Int.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 namespace GameEngine::Mathematics
@@ -73,5 +75,52 @@ constexpr CubeFaceAxes CubeFaceAxesOf(uint32_t face)
 /// The frames of kCubeFaces, by face.
 inline constexpr std::array<CubeFaceAxes, kCubeFaceCount> kCubeFaceAxes{CubeFaceAxesOf(0), CubeFaceAxesOf(1), CubeFaceAxesOf(2),
                                                           CubeFaceAxesOf(3), CubeFaceAxesOf(4), CubeFaceAxesOf(5)};
+
+/// Where a cube map texture lookup reads a direction: the face, an array layer in the order +X, -X,
+/// +Y, -Y, +Z, -Z, and S and T in [0, 1] on that face, S along a row and T down the rows.
+struct CubeMapCoordinate
+{
+    uint32_t Face = 0;
+    float S = 0.5f;
+    float T = 0.5f;
+};
+
+/// The cube map coordinate of the non-zero `direction`, by the graphics APIs' rule (the Vulkan
+/// specification, cube map face selection): the face of the largest component. Ties go to X, then Y
+/// (a choice of this function).
+inline CubeMapCoordinate CubeMapCoordinateOf(const Vector3& direction)
+{
+    const float magnitudeX = std::fabs(direction.x);
+    const float magnitudeY = std::fabs(direction.y);
+    const float magnitudeZ = std::fabs(direction.z);
+    CubeMapCoordinate coordinate;
+    float major = 0.0f;
+    float alongS = 0.0f;
+    float alongT = 0.0f;
+    if (magnitudeX >= magnitudeY && magnitudeX >= magnitudeZ)
+    {
+        major = magnitudeX;
+        coordinate.Face = direction.x >= 0.0f ? 0u : 1u;
+        alongS = direction.x >= 0.0f ? -direction.z : direction.z;
+        alongT = -direction.y;
+    }
+    else if (magnitudeY >= magnitudeZ)
+    {
+        major = magnitudeY;
+        coordinate.Face = direction.y >= 0.0f ? 2u : 3u;
+        alongS = direction.x;
+        alongT = direction.y >= 0.0f ? direction.z : -direction.z;
+    }
+    else
+    {
+        major = magnitudeZ;
+        coordinate.Face = direction.z >= 0.0f ? 4u : 5u;
+        alongS = direction.z >= 0.0f ? direction.x : -direction.x;
+        alongT = -direction.y;
+    }
+    coordinate.S = 0.5f * (alongS / major + 1.0f);
+    coordinate.T = 0.5f * (alongT / major + 1.0f);
+    return coordinate;
+}
 
 } // namespace GameEngine::Mathematics

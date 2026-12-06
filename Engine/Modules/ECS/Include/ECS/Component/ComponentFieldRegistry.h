@@ -25,7 +25,7 @@
 namespace GameEngine {
 namespace ECS {
 
-// Mirror of ECS.h's alias (consteval Hash64 of the type name). Declared here to
+// Mirror of ECS.h's alias (consteval FNV-1a hash of the type name). Declared here to
 // avoid pulling the heavy ECS.h into this small header; identical re-declaration
 // is well-formed when both are visible.
 using ComponentTypeId = std::uint64_t;
@@ -55,6 +55,17 @@ struct ScriptWriteRule
     ScriptWrite Access = ScriptWrite::Allowed;
     std::string_view Writer;
     std::span<const ScriptWritableRange> Ranges;
+};
+
+/// Maximum nesting depth when resolving reflected arrays of structures.
+inline constexpr std::uint32_t kMaxStructArrayDepth = 8;
+
+/// Layout of a reflected C array of a registered struct (FieldInfo::ElementStruct).
+struct StructArrayLayout
+{
+    std::span<const FieldInfo> ElementFields;
+    std::uint32_t Stride = 0;
+    std::uint32_t Count = 0;
 };
 
 // Thread rule: FindByName runs on any thread, also while the main thread registers. Every other call
@@ -173,7 +184,18 @@ public:
     // The script-write rule of a component in one lookup (World::SetComponentBytesFromScriptImmediate,
     // the scripting ABI). An unregistered type is Allowed with no ranges; a tag has no ranges.
     static ScriptWriteRule GetScriptWriteRule(ComponentTypeId typeId);
+
+    /// Resolve a C array of a registered struct (FieldInfo::ElementStruct) into its element
+    /// field table, stride and element count. False when the field names no struct, the struct
+    /// has no field table or default bytes, or the field size is not a positive multiple of the stride.
+    static bool ResolveStructArray(const FieldInfo& field, StructArrayLayout& out);
 };
+
+/// Main thread only; true when two captures of `typeId` carry the same values: compares each reflected
+/// field for native reflected components, and every byte for unreflected components and blob (script)
+/// components whose field tables cover only public plain fields.
+bool ComponentFieldBytesEqual(ComponentTypeId typeId, std::span<const std::uint8_t> before,
+                              std::span<const std::uint8_t> after);
 
 } // namespace ECS
 } // namespace GameEngine

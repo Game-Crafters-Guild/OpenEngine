@@ -69,18 +69,19 @@ fs::path MakeTempCacheRoot()
             std::to_string(counter.fetch_add(1)));
 }
 
-MaterialBuildResult Build(const MaterialDocument& doc, MaterialKeyword keywords)
+MaterialBuildResult Build(const MaterialDocument& doc, MaterialKeyword keywords,
+                          VertexAttributeFlags meshVertexFlags = VertexAttributeFlags::None)
 {
-    MaterialBuildContext ctx{};
-    ctx.AdapterShaderDir = Tests::GetAdapterShaderDir();
-    ctx.PackageShaderDirs = {fs::path(EZTREE_PACKAGE_SHADERS_DIR)};
-    ctx.CacheRoot = MakeTempCacheRoot();
+    MaterialBuildContext context{};
+    context.AdapterShaderDir = Tests::GetAdapterShaderDir();
+    context.PackageShaderDirs = {fs::path(EZTREE_PACKAGE_SHADERS_DIR)};
+    context.CacheRoot = MakeTempCacheRoot();
 
     auto result = BuildMaterialToShaderPackage(
         doc, TestPaths::StagedEngineAssetsDir() / "Materials" / "MotionVariantProbe.material",
-        "MotionVariantProbe", ctx, ShaderSourceKind::SpirV, keywords);
+        "MotionVariantProbe", context, ShaderSourceKind::SpirV, keywords, meshVertexFlags);
     std::error_code ec;
-    fs::remove_all(ctx.CacheRoot, ec);
+    fs::remove_all(context.CacheRoot, ec);
     return result;
 }
 
@@ -490,6 +491,48 @@ TEST(DeformationMotionVariant, MotionVertexStageEvaluatesTheModifierAtBothEndpoi
            "previous endpoint is this frame's row with two fields moved back in time";
 }
 
+// Whether the vertex stage of `result` declares the set-0 buffer `name`.
+static bool VertexStageDeclares(const MaterialBuildResult& result, const char* name)
+{
+    constexpr uint32_t kVertexStageBit = 1u << 0;
+    if (result.package == nullptr)
+        return false;
+    for (const DescriptorSetMeta& set : result.package->meta.Sets)
+        for (const DescriptorBindingMeta& binding : set.Bindings)
+            if (set.Set == 0u && binding.Name == name && (binding.StagesMask & kVertexStageBit) != 0u)
+                return true;
+    return false;
+}
+
+// A skinned motion variant skins its previous endpoint with last frame's palette, at the offset the
+// producer uploads per instance. A motion variant without skinning reads neither buffer, so a
+// deforming mesh that is not skinned pays nothing for it.
+TEST(DeformationMotionVariant, OnlyASkinnedMotionVariantReadsLastFramesPalette)
+{
+    for (const VertexAttributeFlags skin : {VertexAttributeFlags::SkinnedMesh,
+                                            VertexAttributeFlags::SkinnedMesh | VertexAttributeFlags::Skinned8})
+    {
+        const auto skinned = Build(WindTreeDocument(), kMotionPass, VertexAttributeFlags::StandardMesh | skin);
+        SKIP_WITHOUT_SHADERC(skinned);
+        for (const auto& e : skinned.errors)
+            ADD_FAILURE() << "skinned motion variant: " << e;
+        ASSERT_TRUE(skinned.success);
+        EXPECT_TRUE(VertexStageDeclares(skinned, "PrevBonePaletteAtlas"));
+        EXPECT_TRUE(VertexStageDeclares(skinned, "MotionPreviousSkinPoses"));
+        EXPECT_TRUE(StageSpvNames(skinned, "vs", "ge_PreviousSkinnedPosition"));
+    }
+
+    const auto rigid = Build(WindTreeDocument(), kMotionPass, VertexAttributeFlags::StandardMesh);
+    ASSERT_TRUE(rigid.success);
+    EXPECT_FALSE(VertexStageDeclares(rigid, "PrevBonePaletteAtlas"));
+    EXPECT_FALSE(VertexStageDeclares(rigid, "MotionPreviousSkinPoses"));
+
+    const auto shading = Build(WindTreeDocument(), kWorldPass, VertexAttributeFlags::SkinnedMesh);
+    ASSERT_TRUE(shading.success);
+    EXPECT_FALSE(VertexStageDeclares(shading, "PrevBonePaletteAtlas"))
+        << "the skinned shading variant must not carry the motion variant's previous palette";
+}
+
 // The absence gate: every variant that does not carry the keyword is untouched by any of it. No
 // define, no output rename, no previous fetch, no motion block.
 TEST(DeformationMotionVariant, VariantsWithoutTheKeywordCarryNoneOfTheMotionInterface)
@@ -618,6 +661,47 @@ TEST(DeformationMotionVariant, MotionVariantComposesOnThePushConstantFetchForm)
         << "the push-constant motion vertex stage does not build a previous endpoint";
     EXPECT_TRUE(StageSpvNames(motion, "vs", "ge_EmitPreviousDeformationEndpoint"))
         << "the push-constant motion vertex stage never emits the endpoint it evaluated";
+    const StageMeta* fs = FragmentStage(motion);
+    ASSERT_NE(fs, nullptr);
+    ASSERT_EQ(fs->Outputs.size(), 1u);
+    EXPECT_EQ(fs->Outputs[0].Name, "oMotion");
+}
+
+// A materialized shader graph with a vertex sink is its own simple-form modifier, so the motion variant
+// composes for it as for a hand-written modifier: both endpoints and one motion output.
+TEST(DeformationMotionVariant, MotionVariantComposesForAGraphWithAVertexSink)
+{
+    const fs::path dir = MakeTempCacheRoot();
+    fs::create_directories(dir);
+    const fs::path surface = dir / "graph_sway_built.glsl";
+    std::ofstream(surface, std::ios::binary | std::ios::trunc)
+        << "// @sg-graph     GraphSway\n"
+           "// @sg-stage     both\n"
+           "// @sg-materialized true\n"
+           "// @sg-variant   HAS_VERTEX_MODIFIER\n"
+           "#ifndef GE_STAGE_VERTEX\n"
+           "SurfaceOutput EvaluateSurface(SurfaceInput sIn) { return DefaultSurfaceOutput(); }\n"
+           "#endif\n"
+           "#ifdef GE_STAGE_VERTEX\n"
+           "vec3 ModifyVertex(vec3 position, InstanceData inst)\n"
+           "{\n"
+           "    return position + vec3(0.1 * sin(inst.deformationTimeSeconds), 0.0, 0.0);\n"
+           "}\n"
+           "#endif\n";
+    MaterialDocument doc{};
+    doc.materialName = "MotionVariantGraphSway";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = surface.generic_string();
+
+    const auto motion = Build(doc, kMotionPass);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    SKIP_WITHOUT_SHADERC(motion);
+    for (const auto& e : motion.errors)
+        ADD_FAILURE() << "graph motion variant: " << e;
+    ASSERT_TRUE(motion.success);
+    EXPECT_TRUE(StageSpvNames(motion, "vs", "ge_PreviousEndpoint"))
+        << "the graph's motion vertex stage does not build a previous endpoint";
     const StageMeta* fs = FragmentStage(motion);
     ASSERT_NE(fs, nullptr);
     ASSERT_EQ(fs->Outputs.size(), 1u);

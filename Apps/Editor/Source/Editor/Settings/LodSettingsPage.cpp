@@ -3,6 +3,7 @@
 #include "Core/Engine.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/LodProjectSettingsWriter.h"
+#include "Engine/Rendering/FarRepresentation/FarMatchPreset.h"
 #include "Engine/Rendering/LodProjectSettings.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
@@ -25,6 +26,12 @@ constexpr float kSkinnedBudgetScaleStep = 0.01f;
 constexpr float kBudgetPercentStep = 5.0f;
 constexpr float kCrossfadeDurationStep = 0.05f;
 constexpr float kHysteresisBandStep = 0.05f;
+constexpr float kGlobalBiasStep = 0.25f;
+constexpr float kSizeCullStepPx = 0.5f;
+constexpr float kDensityBudgetStep = 0.05f;
+// The caster detail row shows the stored fraction in percent.
+constexpr float kPercentPerUnit = 100.0f;
+constexpr float kShadowCasterDetailStepPercent = 5.0f;
 
 const char* ModeLabel(Rendering::LodSelectionMode mode)
 {
@@ -46,6 +53,22 @@ Rendering::LodSelectionMode ModeFromLabel(const std::string& label)
     return Rendering::LodSelectionMode::Sse;
 }
 
+using Engine::Renderer::FarMatchPreset;
+using Engine::Renderer::kFarMatchPresets;
+
+std::string FarMatchLabel(FarMatchPreset preset)
+{
+    return std::string(Engine::Renderer::DisplayName(preset));
+}
+
+FarMatchPreset FarMatchFromLabel(const std::string& label)
+{
+    for (const FarMatchPreset preset : kFarMatchPresets)
+        if (label == Engine::Renderer::DisplayName(preset))
+            return preset;
+    return FarMatchPreset::Default;
+}
+
 const std::filesystem::path& WorkspaceRoot()
 {
     return EngineCore::GetInstance().GetWorkspaceRoot();
@@ -60,6 +83,32 @@ void CommitAndApply(const Rendering::LodProjectSettings& settings, const char* w
         Logger::Log::Warning("LodSettings: cannot save {} -- no writable project settings", what);
     if (auto* renderServices = EngineCore::GetInstance().GetRenderServices())
         settings.ApplyTo(*renderServices);
+}
+
+// One optional knob of the project's LOD settings, and the accessor that reports its value in effect.
+using LodSettings = Rendering::LodProjectSettings;
+using KnobMember = std::optional<float> LodSettings::*;
+using KnobEffective = float (LodSettings::*)() const;
+
+// Stores a slider value, shown as displayScale times the stored value, in one knob and applies it.
+// The row fires Set once with the value it was seeded from, so an unchanged value writes nothing.
+void SetKnob(KnobMember knob, KnobEffective effective, float displayScale, const char* what, float shown)
+{
+    Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
+    if ((settings.*effective)() * displayScale == shown)
+        return;
+    settings.*knob = shown / displayScale;
+    CommitAndApply(settings, what);
+}
+
+// Stores and applies the impostor match; the row's first Set with its seeded value writes nothing.
+void SetFarMatch(FarMatchPreset preset)
+{
+    Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
+    if (settings.EffectiveFarMatch() == preset)
+        return;
+    settings.FarMatch = preset;
+    CommitAndApply(settings, "impostor match");
 }
 
 // The enable + percent row pair for one view class. Both classes take the same
@@ -195,16 +244,7 @@ void RegisterLodSettingsCategory()
     budgetSlider.Get = []()
     { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveErrorBudgetPx(); };
     budgetSlider.Set = [](float value)
-    {
-        Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
-        // The row fires its callback once with the value it was seeded from, so
-        // an unchanged value must not write the file or overwrite a runtime
-        // override: opening the page is not an edit.
-        if (settings.EffectiveErrorBudgetPx() == value)
-            return;
-        settings.ErrorBudgetPx = value;
-        CommitAndApply(settings, "LOD error budget");
-    };
+    { SetKnob(&LodSettings::ErrorBudgetPx, &LodSettings::EffectiveErrorBudgetPx, 1.0f, "LOD error budget", value); };
     budget.Control = budgetSlider;
     lod.Fields.push_back(std::move(budget));
 
@@ -224,11 +264,8 @@ void RegisterLodSettingsCategory()
     { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveSkinnedBudgetScale(); };
     skinnedSlider.Set = [](float value)
     {
-        Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
-        if (settings.EffectiveSkinnedBudgetScale() == value)
-            return;
-        settings.SkinnedBudgetScale = value;
-        CommitAndApply(settings, "skinned LOD budget scale");
+        SetKnob(&LodSettings::SkinnedBudgetScale, &LodSettings::EffectiveSkinnedBudgetScale, 1.0f,
+                "skinned LOD budget scale", value);
     };
     skinned.Control = skinnedSlider;
     lod.Fields.push_back(std::move(skinned));
@@ -261,11 +298,8 @@ void RegisterLodSettingsCategory()
     { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveCrossfadeDuration(); };
     crossfadeSlider.Set = [](float value)
     {
-        Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
-        if (settings.EffectiveCrossfadeDuration() == value)
-            return;
-        settings.CrossfadeDuration = value;
-        CommitAndApply(settings, "LOD crossfade duration");
+        SetKnob(&LodSettings::CrossfadeDuration, &LodSettings::EffectiveCrossfadeDuration, 1.0f,
+                "LOD crossfade duration", value);
     };
     crossfade.Control = crossfadeSlider;
     lod.Fields.push_back(std::move(crossfade));
@@ -290,14 +324,112 @@ void RegisterLodSettingsCategory()
     { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveHysteresisBand(); };
     hysteresisSlider.Set = [](float value)
     {
-        Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
-        if (settings.EffectiveHysteresisBand() == value)
-            return;
-        settings.HysteresisBand = value;
-        CommitAndApply(settings, "LOD hysteresis band");
+        SetKnob(&LodSettings::HysteresisBand, &LodSettings::EffectiveHysteresisBand, 1.0f, "LOD hysteresis band",
+                value);
     };
     hysteresis.Control = hysteresisSlider;
     lod.Fields.push_back(std::move(hysteresis));
+
+    SettingsFieldDescriptor globalBias;
+    globalBias.Label = "Global LOD Bias";
+    globalBias.Tooltip =
+        "Each step of -1 switches every mesh to simpler levels at half the distance, which costs less "
+        "GPU time and shows less distant detail. Positive values keep detail longer and cost more.";
+    globalBias.SearchKeywords = "lod global bias detail distance quality coarser finer";
+    SettingsFieldDescriptor::SliderField globalBiasSlider;
+    globalBiasSlider.DefaultValue = Rendering::LodProjectSettings::kDefaultLodGlobalBias;
+    globalBiasSlider.MinValue = Rendering::LodProjectSettings::kMinLodGlobalBias;
+    globalBiasSlider.MaxValue = Rendering::LodProjectSettings::kMaxLodGlobalBias;
+    globalBiasSlider.Step = kGlobalBiasStep;
+    globalBiasSlider.Get = []()
+    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveGlobalBias(); };
+    globalBiasSlider.Set = [](float value)
+    { SetKnob(&LodSettings::GlobalBias, &LodSettings::EffectiveGlobalBias, 1.0f, "global LOD bias", value); };
+    globalBias.Control = globalBiasSlider;
+    lod.Fields.push_back(std::move(globalBias));
+
+    SettingsFieldDescriptor casterDetail;
+    casterDetail.Label = "Shadow Caster Detail (%)";
+    casterDetail.Tooltip =
+        "Below 100%, shadows draw their casters with simpler levels than the camera sees, which makes "
+        "the shadow passes cheaper. Far shadows can then lose small parts of their shape or leak light.";
+    casterDetail.SearchKeywords = "lod shadow caster detail cascade coarser cheaper";
+    SettingsFieldDescriptor::SliderField casterDetailSlider;
+    casterDetailSlider.DefaultValue = Rendering::LodProjectSettings::kDefaultShadowCasterDetail * kPercentPerUnit;
+    casterDetailSlider.MinValue = Rendering::LodProjectSettings::kMinShadowCasterDetail * kPercentPerUnit;
+    casterDetailSlider.MaxValue = Rendering::LodProjectSettings::kMaxShadowCasterDetail * kPercentPerUnit;
+    casterDetailSlider.Step = kShadowCasterDetailStepPercent;
+    casterDetailSlider.Get = []()
+    {
+        return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveShadowCasterDetail() *
+               kPercentPerUnit;
+    };
+    casterDetailSlider.Set = [](float percent)
+    {
+        SetKnob(&LodSettings::ShadowCasterDetail, &LodSettings::EffectiveShadowCasterDetail, kPercentPerUnit,
+                "shadow caster detail", percent);
+    };
+    casterDetail.Control = casterDetailSlider;
+    lod.Fields.push_back(std::move(casterDetail));
+
+    SettingsFieldDescriptor densityBudget;
+    densityBudget.Label = "Triangle Density Limit";
+    densityBudget.Tooltip =
+        "Triangles per pixel of the circle that bounds a mesh on screen: a mesh level draws only while it stays "
+        "at or under this limit, so a lower value picks simpler levels sooner and a higher value keeps detail "
+        "longer. 0 turns the limit off, and a larger LOD Error Budget lowers it by the same factor.";
+    densityBudget.SearchKeywords = "lod triangle density limit triangles per pixel detail distant forest";
+    SettingsFieldDescriptor::SliderField densityBudgetSlider;
+    densityBudgetSlider.DefaultValue = Rendering::LodProjectSettings::kDefaultLodDensityBudget;
+    densityBudgetSlider.MinValue = Rendering::LodProjectSettings::kMinLodDensityBudget;
+    densityBudgetSlider.MaxValue = Rendering::LodProjectSettings::kMaxLodDensityBudget;
+    densityBudgetSlider.Step = kDensityBudgetStep;
+    densityBudgetSlider.Get = []()
+    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveDensityBudget(); };
+    densityBudgetSlider.Set = [](float value)
+    {
+        SetKnob(&LodSettings::DensityBudget, &LodSettings::EffectiveDensityBudget, 1.0f, "triangle density limit",
+                value);
+    };
+    densityBudget.Control = densityBudgetSlider;
+    lod.Fields.push_back(std::move(densityBudget));
+
+    SettingsFieldDescriptor farMatch;
+    farMatch.Label = "Impostor Match";
+    farMatch.Tooltip =
+        "How closely an impostor must match its model before it replaces the model at a distance. Strict: only where "
+        "the match is close, and an impostor with no close match is not used, so distant models cost more triangles. "
+        "Loose: impostors take over at larger on-screen sizes, so distant models cost fewer triangles, but the switch "
+        "can show. Applies at once, with no new bake.";
+    farMatch.SearchKeywords = "lod impostor match strict default loose far tree forest switch quality";
+    SettingsFieldDescriptor::DropdownField farMatchDropdown;
+    for (const FarMatchPreset preset : kFarMatchPresets)
+        farMatchDropdown.Options.push_back(FarMatchLabel(preset));
+    farMatchDropdown.DefaultValue = FarMatchLabel(FarMatchPreset::Default);
+    farMatchDropdown.Get = []() -> std::string
+    { return FarMatchLabel(Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveFarMatch()); };
+    farMatchDropdown.Set = [](const std::string& label) { SetFarMatch(FarMatchFromLabel(label)); };
+    farMatch.Control = farMatchDropdown;
+    lod.Fields.push_back(std::move(farMatch));
+
+    SettingsFieldDescriptor sizeCull;
+    sizeCull.Label = "Small Object Cull (px)";
+    sizeCull.Tooltip =
+        "Camera views skip every mesh narrower than this many pixels, which saves GPU time on distant "
+        "small objects; a skipped object disappears with no fade. 0 is off, and an object's LOD bias "
+        "changes the size this compares.";
+    sizeCull.SearchKeywords = "lod small object size cull pixels distant hide";
+    SettingsFieldDescriptor::SliderField sizeCullSlider;
+    sizeCullSlider.DefaultValue = Rendering::LodProjectSettings::kDefaultLodSizeCullPx;
+    sizeCullSlider.MinValue = Rendering::LodProjectSettings::kMinLodSizeCullPx;
+    sizeCullSlider.MaxValue = Rendering::LodProjectSettings::kMaxLodSizeCullPx;
+    sizeCullSlider.Step = kSizeCullStepPx;
+    sizeCullSlider.Get = []()
+    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveSizeCullPx(); };
+    sizeCullSlider.Set = [](float value)
+    { SetKnob(&LodSettings::SizeCullPx, &LodSettings::EffectiveSizeCullPx, 1.0f, "small object cull", value); };
+    sizeCull.Control = sizeCullSlider;
+    lod.Fields.push_back(std::move(sizeCull));
 
     EditorSettingsRegistry::Get().RegisterCategory(std::move(lod));
 }

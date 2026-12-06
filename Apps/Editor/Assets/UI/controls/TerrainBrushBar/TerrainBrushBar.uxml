@@ -1,0 +1,34 @@
+<!-- TerrainBrushBar (Apps/Editor/Include/Terrain/TerrainBrush/TerrainBrushBar.h): the Terrain Brush's bar over
+     the Scene View. The ids are the contract with TerrainBrushBar.cpp, which sets the text of each control
+     that names a key, a mode, a unit or the state, hides the captions in the bar's narrower forms,
+     and shows the state line alone in its narrowest forms. -->
+<UIElement class="terrain-brush-bar">
+  <UIElement class="terrain-brush-bar-modes">
+    <Button id="terrain-brush-raise" class="segmented-button segmented-button-accent terrain-brush-bar-mode" />
+    <Button id="terrain-brush-lower" class="segmented-button segmented-button-accent terrain-brush-bar-mode" />
+    <Button id="terrain-brush-paint" class="segmented-button segmented-button-accent terrain-brush-bar-mode" />
+  </UIElement>
+  <UIElement class="terrain-brush-bar-group">
+    <Label id="terrain-brush-size-caption" class="terrain-brush-bar-caption" text="Radius" />
+    <Button id="terrain-brush-smaller" class="small secondary terrain-brush-bar-step" />
+    <FloatField id="terrain-brush-size" class="terrain-brush-bar-value" />
+    <Button id="terrain-brush-larger" class="small secondary terrain-brush-bar-step" />
+    <Label id="terrain-brush-size-unit" class="terrain-brush-bar-unit" />
+  </UIElement>
+  <UIElement class="terrain-brush-bar-group">
+    <Label id="terrain-brush-strength-caption" class="terrain-brush-bar-caption" />
+    <Button id="terrain-brush-weaker" class="small secondary terrain-brush-bar-step" />
+    <FloatField id="terrain-brush-strength" class="terrain-brush-bar-value" />
+    <Button id="terrain-brush-stronger" class="small secondary terrain-brush-bar-step" />
+    <Label id="terrain-brush-strength-unit" class="terrain-brush-bar-unit" />
+  </UIElement>
+  <UIElement id="terrain-brush-material-group" class="terrain-brush-bar-group">
+    <Label id="terrain-brush-material-caption" class="terrain-brush-bar-caption" text="Material" />
+    <Dropdown id="terrain-brush-material" class="terrain-brush-bar-material" />
+  </UIElement>
+  <UIElement class="terrain-brush-bar-group">
+    <Label id="terrain-brush-into-caption" class="terrain-brush-bar-caption" text="Into" />
+    <Dropdown id="terrain-brush-target" class="terrain-brush-bar-target" />
+  </UIElement>
+  <Label id="terrain-brush-state" class="terrain-brush-bar-state hidden" />
+</UIElement>

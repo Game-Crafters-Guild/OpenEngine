@@ -40,6 +40,31 @@ static float ClampToViewport(float x, float w, float viewportW)
     return x;
 }
 
+// What the overlay shows sits right of the pointer's arrow and below its tip, so it covers neither
+// the pointer nor the item under it. Logical pixels.
+constexpr float kRightOfPointerPx = 16.0f;
+constexpr float kBelowPointerPx = 24.0f;
+constexpr float kOverlayGapPx = 4.0f;
+// The size an element of the overlay takes before its first layout, in logical pixels.
+constexpr float kUnmeasuredSizePx = 1.0f;
+
+// The top of a stack of `height` under the pointer and clear of the hovered item; above them when
+// the stack does not fit under them in the window.
+static float StackTopNearPointer(const DropHit& hit, float mouseY, float height, float viewportH)
+{
+    float top = mouseY + kBelowPointerPx;
+    if (hit.HasItemSpan)
+        top = std::max(top, hit.ItemBottom + kOverlayGapPx);
+    if (viewportH > 0.0f && top + height > viewportH)
+    {
+        float bottom = mouseY - kOverlayGapPx;
+        if (hit.HasItemSpan)
+            bottom = std::min(bottom, hit.ItemTop - kOverlayGapPx);
+        top = bottom - height;
+    }
+    return ClampToViewport(top, std::max(height, kUnmeasuredSizePx), viewportH);
+}
+
 void DragDropOverlay::ResetIfDetached()
 {
     if (m_Ghost && m_Ghost->GetParent() == nullptr)
@@ -210,12 +235,16 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
 
     const float viewportW = root->GetLayoutWidth();
     const float viewportH = root->GetLayoutHeight();
+    const DropHit& hit = dnd.GetCurrentHit();
+    const DropFeedback& feedback = dnd.GetCurrentFeedback();
+    const bool showReason = !feedback.Allowed && !feedback.Reason.empty();
+    const float reasonHeight = showReason && m_Tooltip ? m_Tooltip->GetLayoutHeight() : 0.0f;
+    const float ghostHeight = m_Ghost ? m_Ghost->GetLayoutHeight() : 0.0f;
 
     // Ghost
     {
         const DragPayload& p = dnd.GetPayload();
-        const bool suppressedByTarget = dnd.GetCurrentFeedback().SuppressGhost;
-        const bool showGhost = !p.DisplayLabel.empty() && !suppressedByTarget;
+        const bool showGhost = !p.DisplayLabel.empty() && !feedback.SuppressGhost;
 
         if (showGhost)
         {
@@ -227,6 +256,8 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
             }
             if (m_GhostIcon)
             {
+                const bool plateChanges = m_LastGhostIconKind != p.GhostIconKind ||
+                                          m_LastGhostThumbnailEngineName != p.GhostThumbnailEngineName;
                 if (m_LastGhostIconKind != p.GhostIconKind)
                 {
                     const char* prev = GhostIconClassFor(m_LastGhostIconKind);
@@ -247,8 +278,6 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                     if (!p.GhostThumbnailEngineName.empty())
                     {
                         m_GhostIcon->AddClass("dnd-ghost-icon-thumbnail");
-                        if (m_Ghost)
-                            m_Ghost->AddClass("dnd-ghost-has-thumbnail");
                         constexpr std::string_view kEnginePrefix = "engine:";
                         constexpr std::string_view kFilePrefix = "file:";
                         constexpr std::string_view kEditorPrefix = "editor:";
@@ -301,10 +330,16 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                     else
                     {
                         m_GhostIcon->RemoveClass("dnd-ghost-icon-thumbnail");
-                        if (m_Ghost)
-                            m_Ghost->RemoveClass("dnd-ghost-has-thumbnail");
                         m_GhostIcon->Style().Reset(Style::BackgroundImage).Reset(Style::BackgroundSize);
                     }
+                }
+                // A thumbnail ghost floats its picture with no plate; an entity row keeps its row plate.
+                if (m_Ghost && plateChanges)
+                {
+                    if (!m_LastGhostThumbnailEngineName.empty() && m_LastGhostIconKind != DragGhostIconKind::Entity)
+                        m_Ghost->AddClass("dnd-ghost-has-thumbnail");
+                    else
+                        m_Ghost->RemoveClass("dnd-ghost-has-thumbnail");
                 }
             }
 
@@ -320,14 +355,13 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
 
             if (m_Ghost)
             {
-                const float ox = 18.0f; // to the right of cursor
-                float x = mouseX + ox;
-                // Align ghost vertically to the mouse tip (centered on cursor Y).
-                const float ghostH = m_Ghost->GetLayoutHeight();
-                const float h = (ghostH > 0.0f) ? ghostH : 30.0f; // fallback when layout not yet run
-                float y = mouseY - h * 0.5f;
-                const int xi = (int)std::lround(ClampToViewport(x, 1.0f, viewportW));
-                const int yi = (int)std::lround(ClampToViewport(y, 1.0f, viewportH));
+                // The ghost heads a stack under the pointer; a refusal reason sits under the ghost.
+                const float width = std::max(m_Ghost->GetLayoutWidth(), kUnmeasuredSizePx);
+                const float stackHeight = ghostHeight + (reasonHeight > 0.0f ? kOverlayGapPx + reasonHeight : 0.0f);
+                const float x = ClampToViewport(mouseX + kRightOfPointerPx, width, viewportW);
+                const float y = StackTopNearPointer(hit, mouseY, stackHeight, viewportH);
+                const int xi = (int)std::lround(x);
+                const int yi = (int)std::lround(y);
                 if (!m_LastGhostVisible || xi != m_LastGhostX || yi != m_LastGhostY)
                 {
                     m_Ghost->Style()
@@ -352,31 +386,26 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
 
     // Tooltip (shows DropFeedback.reason near the cursor when invalid).
     {
-        const auto& fb = dnd.GetCurrentFeedback();
-        const bool show = (!fb.Allowed && !fb.Reason.empty());
-
-        if (show)
+        if (showReason)
         {
             EnsureTooltip(root);
-            if (m_TooltipLabel && m_LastTooltipText != fb.Reason)
+            if (m_TooltipLabel && m_LastTooltipText != feedback.Reason)
             {
-                m_LastTooltipText = fb.Reason;
+                m_LastTooltipText = feedback.Reason;
                 m_TooltipLabel->SetText(m_LastTooltipText);
             }
             if (m_Tooltip)
             {
-                const float oy = 18.0f;
-                float x = mouseX - 40.0f;
-                float y = mouseY - oy - 28.0f; // above cursor (approx; auto-sized by layout)
-                if (y < 0.0f)
-                    y = mouseY + oy; // fallback below cursor if near top edge
-
-                const int xi = (int)std::lround(ClampToViewport(x, 1.0f, viewportW));
-                const int yi = (int)std::lround(ClampToViewport(y, 1.0f, viewportH));
+                const float width = std::max(m_Tooltip->GetLayoutWidth(), kUnmeasuredSizePx);
+                const float x = ClampToViewport(mouseX + kRightOfPointerPx, width, viewportW);
+                const float y = m_LastGhostVisible ? static_cast<float>(m_LastGhostY) + ghostHeight + kOverlayGapPx
+                                                   : StackTopNearPointer(hit, mouseY, reasonHeight, viewportH);
+                const int xi = (int)std::lround(x);
+                const int yi = (int)std::lround(y);
                 if (!m_LastTooltipVisible || xi != m_LastTooltipX || yi != m_LastTooltipY)
                 {
                     m_Tooltip->Style()
-                        .Set(Style::Display, DisplayMode::Block)
+                        .Set(Style::Display, DisplayMode::Flex)
                         .Set(Style::PositionLeft, StyleLength::Px((float)xi))
                         .Set(Style::PositionTop, StyleLength::Px((float)yi));
                     m_LastTooltipX = xi;

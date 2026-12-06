@@ -12,6 +12,9 @@ enum class CountWindow : std::uint8_t
     ThisThread,
     /// Allocations made on every thread while the scope is open: the window for a path
     /// that forks units onto workers, whose allocations a `ThisThread` window misses.
+    /// It also counts a worker's own first-use allocations (its first task-slab release):
+    /// before the window opens, run a unit on each worker and confirm where it ran, because a
+    /// thread that waits on a fork can run the unit itself.
     Process,
 };
 

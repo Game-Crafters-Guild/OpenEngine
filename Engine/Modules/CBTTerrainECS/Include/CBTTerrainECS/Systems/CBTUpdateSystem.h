@@ -8,6 +8,7 @@
 // inactive -> the node early-outs, no CBT passes recorded).
 
 #include "CBTTerrain/CBTSphereFaceMap.h" // SphereEditRegions (a member)
+#include "CBTTerrain/HeightChangeSets.h"
 #include "ECS/ECS.h"     // EntityHandle (active-planet identity for the sculpt reset)
 #include "ECS/Systems.h"
 #include "Types/Types.h"
@@ -70,30 +71,19 @@ class CBTUpdateSystem : public ECS::ISystem
     void ConsumePlanetLayerEdits(uint64 updateRecordCount, const CBTTerrain::SphereEditRegions& regions,
                                  CBTTerrain::CBTClassifyDesc& classify);
 
-    // Tiled-streaming analogue of ConsumeDirtyRegion: applies TerrainRenderFeature's
-    // unified-height dirty rect (streamed / re-baked tile uploads) to `classify` with the
-    // same in-flight / record-count confirm discipline. `takenHasRect` + the rect are this
-    // frame's drained accumulator (TakeUnifiedHeightDirtyRect result); the consumer unions
-    // unconfirmed rects and re-arms until a CBT.Update records them, so a rect drained on a
-    // frame whose update never ran (no scene view / instance not ready) is not dropped.
-    // A tiled terrain zeroes its heightfield DirtyRegionLog handle, so the log-based
-    // ConsumeDirtyRegion is inert for it — this feeds the same channel from the GPU
-    // texture side instead. Public so it is directly unit-testable (no RenderServices).
-    void ConsumeUnifiedDirtyRect(bool takenHasRect, float minU, float minV, float maxU,
-                                 float maxV, uint64 updateRecordCount,
-                                 CBTTerrain::CBTClassifyDesc& classify);
+    // Applies `taken`, this frame's drained height changes (TakeHeightChanges), to `classify`, each set to its own
+    // field, and keeps them pending until a CBT.Update records them, so a change taken on a frame without an update
+    // is not lost. A tiled terrain has no DirtyRegionLog, so ConsumeDirtyRegion never sees them. Public for tests.
+    void ConsumeHeightChanges(const CBTTerrain::HeightChangeSets& taken, uint64 updateRecordCount,
+                              CBTTerrain::CBTClassifyDesc& classify);
 
-    // Update()'s tiled-planar routing: resolves the active tiled terrain's global GPU
-    // handle (the key its unified textures + region uploads use) from `tuning`'s tiled
-    // handle via TerrainService, drains that terrain's unified-height dirty rect from
-    // `feature`, and feeds it to ConsumeUnifiedDirtyRect. `feature` is injected (Update()
-    // passes RenderServices' TerrainRenderFeature) so this is directly unit-testable with a
-    // real feature + TerrainService tiled terrain; a null feature / missing tiled data runs
-    // the discipline with nothing drained (a pending rect still re-arms / commits).
-    void ConsumeUnifiedTiledDirtyRegion(TerrainECS::TerrainRenderFeature* feature,
-                                        uint64 updateRecordCount,
-                                        const Components::Terrain& tuning,
-                                        CBTTerrain::CBTClassifyDesc& classify);
+    // Update()'s tiled planar route: drains, from `feature`, the height changes of the global GPU handle that
+    // TerrainService resolves from `tuning`'s tiled handle, and passes them to ConsumeHeightChanges. With a null
+    // `feature` or no tiled data nothing is drained, and pending changes still re-arm or commit. Public for tests.
+    void ConsumeTiledHeightChanges(TerrainECS::TerrainRenderFeature* feature,
+                                   uint64 updateRecordCount,
+                                   const Components::Terrain& tuning,
+                                   CBTTerrain::CBTClassifyDesc& classify);
 
     // True when any enabled Terrain entity is live — the gate that makes CBT (the
     // only terrain renderer) active and lets CBTRenderNode emit its draw. A terrain
@@ -169,18 +159,11 @@ class CBTUpdateSystem : public ECS::ISystem
     // a spherical planet is first seen.
     ECS::EntityHandle m_ActivePlanetEntity{};
 
-    // Tiled-streaming dirty-rect cursor (ConsumeUnifiedDirtyRect). TerrainRenderFeature's
-    // accumulator is drained destructively each frame, so the consumer holds the union of
-    // taken-but-unconfirmed rects here and re-arms it until a CBT.Update records it. Same
-    // confirm model as the sphere cursor: commit (drop the pending union) once the render
-    // record count moves past what we saw when we pushed.
-    bool m_UnifiedInFlight = false;
-    uint64 m_UnifiedInFlightRecordCount = 0;
-    bool m_UnifiedPendingHasRect = false;
-    float m_UnifiedPendingMinU = 0.0f;
-    float m_UnifiedPendingMinV = 0.0f;
-    float m_UnifiedPendingMaxU = 0.0f;
-    float m_UnifiedPendingMaxV = 0.0f;
+    // The height changes taken but not yet recorded (ConsumeHeightChanges), as an OR. They re-arm each frame and
+    // clear when the render feature's update record count moves past the count seen at the push.
+    bool m_HeightChangesInFlight = false;
+    uint64 m_HeightChangesInFlightRecordCount = 0;
+    CBTTerrain::HeightChangeSets m_PendingHeightChanges;
 };
 
 } // namespace GameEngine::CBTTerrainECS

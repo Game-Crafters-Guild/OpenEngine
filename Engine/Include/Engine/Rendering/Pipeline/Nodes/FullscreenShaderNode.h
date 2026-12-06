@@ -7,12 +7,14 @@
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Types/FlatMap.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <limits>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 
 namespace GameEngine::Engine::Renderer { class RenderServices; }
 #include <vector>
@@ -63,7 +65,7 @@ class FullscreenShaderNode : public IRenderPipelineNode
     void Declare(RenderPipelineInstance& instance, const PipelineDeclareContext& ctx) override;
     void DeclareForView(ViewDeclare& d) override;
     // Asks for the base pipeline under the format key of the node's output.
-    void RequestPausedViewPipelines(const PausedViewPrewarm& prewarm) override;
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
     friend class Detail::FullscreenShaderNodeRenderer;
@@ -73,7 +75,7 @@ class FullscreenShaderNode : public IRenderPipelineNode
     using BlendMode = ::GameEngine::Engine::Renderer::Pipeline::BlendMode;
 
     void EnsureCachedResources(GameEngine::Rendering::IDevice* device);
-    GameEngine::Rendering::SamplerHandle SamplerForPreset(const std::string& preset) const;
+    GameEngine::Rendering::SamplerHandle SamplerForPreset(std::string_view preset) const;
 
     static constexpr int32_t kMaxPingPongChainSegments = 4;
 
@@ -100,22 +102,24 @@ class FullscreenShaderNode : public IRenderPipelineNode
     std::string m_Json;
 
     std::string m_OutputRef = Names::View::Resolve;
-    std::unordered_map<std::string, std::string> m_Inputs; // bindingName -> resourceRef
+    // Only Initialize inserts into the binding maps and name lists. A pass record points into the
+    // names of m_InputNames, m_BufferNames and the keys of m_AssetTextures until it executes.
+    FlatMap<std::string, std::string> m_Inputs; // bindingName -> resourceRef
     // Inputs sampled only while a PostProcessSettings gate reads active. This stage
     // neither resolves nor reads a gated-off input and its binding samples the
     // engine's black texture; a skipped stage upstream that passes its input
     // through can still allocate that input (#2158).
     // JSON: "inputGates": { "uScattering": "bloomScatteringActive" }.
-    std::unordered_map<std::string, std::string> m_InputGates; // bindingName -> gate name
+    FlatMap<std::string, std::string> m_InputGates; // bindingName -> gate name
     // Inputs whose ref may not resolve this frame: such a binding samples the engine's black texture
     // and the stage still runs. JSON: "optionalInputs": [ "uSampleDelta" ].
     std::vector<std::string> m_OptionalInputs;
     // Package/project texture assets bound directly by source-prefixed path.
     // JSON: "assetTextures": { "uLensDirt": "package-alias:/Textures/dirt.png" }.
-    std::unordered_map<std::string, std::string> m_AssetTextures;
-    std::unordered_map<std::string, std::string> m_InputUsages; // bindingName -> RGUsage string
-    std::unordered_map<std::string, std::string> m_Buffers; // bindingName -> resourceRef
-    std::unordered_map<std::string, std::string> m_BufferUsages; // bindingName -> RGUsage string
+    FlatMap<std::string, std::string> m_AssetTextures;
+    FlatMap<std::string, std::string> m_InputUsages; // bindingName -> RGUsage string
+    FlatMap<std::string, std::string> m_Buffers; // bindingName -> resourceRef
+    FlatMap<std::string, std::string> m_BufferUsages; // bindingName -> RGUsage string
 
     std::string m_ShaderPkg;
     // Optional package whose mounted asset source authorizes this pass.
@@ -125,7 +129,7 @@ class FullscreenShaderNode : public IRenderPipelineNode
     std::vector<uint8_t> m_FsBytes;
 
     // Per-input sampler preset. Unknown names fall back to LinearClamp.
-    std::unordered_map<std::string, std::string> m_Samplers;
+    FlatMap<std::string, std::string> m_Samplers;
 
     // When true and blendMode is not specified, defaults to Alpha blending.
     bool m_AlphaBlend = false;
@@ -146,7 +150,9 @@ class FullscreenShaderNode : public IRenderPipelineNode
     // Concrete (id, formatKey) handles are resolved at execute time via the
     // active pass context.
     GameEngine::Rendering::GraphicsPipelineId m_BasePipelineId{};
-    GameEngine::Rendering::DescriptorSetLayoutDesc m_Set0Layout{};
+    // The set-0 description of each draw. The pipeline build sets its layout; a draw uses it without a copy.
+    GameEngine::Rendering::DescriptorSetDesc m_Set0Desc{.debugName = "Pipeline.FullscreenShader.Set0",
+                                                        .transient = true};
     std::string m_PipelineDebugName;
     // Cached metadata for binding name->slot mapping.
     std::unique_ptr<GameEngine::Rendering::ShaderMeta> m_ShaderMeta;
@@ -250,11 +256,13 @@ class TemporalFullscreenShaderNode final : public FullscreenShaderNode
         uint64_t WorldId = 0;
         uint32_t Width = 0;
         uint32_t Height = 0;
+        // The graph names of the view's two history textures, by parity. Set on the view's first declare.
+        std::array<std::string, 2> TextureNames;
     };
 
     std::string m_HistoryBinding;
     std::string m_HistoryValidPushConstant;
-    std::unordered_map<uint32_t, HistoryState> m_History;
+    FlatMap<uint32_t, HistoryState> m_History;
     bool m_LoggedMissingHistoryBinding = false;
 };
 

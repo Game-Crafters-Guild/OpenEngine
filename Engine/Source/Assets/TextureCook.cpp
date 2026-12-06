@@ -1,9 +1,9 @@
 #include "Assets/TextureCook.h"
 
-#include "AssetCore/SharedFileRead.h"
-
+#include "Assets/BlockLevelLayout.h"
 #include "Assets/TextureCookWorkers.h"
-#include "Assets/Textures/BC7TransparentEndpointRepair.h"
+#include "BlockCompression/BC7.h"
+#include "FileSystem/FileSystem.h"
 #include "Image/Decode.h"
 #include "Image/Resample.h"
 #include "Logger/Logger.h"
@@ -27,7 +27,6 @@
 #include <cstring>
 #include <cstdio>
 #include <limits>
-#include <mutex>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -43,12 +42,8 @@
 #if defined(GE_HAVE_DIRECTXTEX)
 #include <DirectXTex.h>
 #endif
-#if defined(GE_HAVE_BC7E)
-#include <bc7e_isa_ispc.h>
-#include <bc7e_ispc.h>
-#endif
-// BC7 encodes through bc7e and every other BC format through DirectXTex: the
-// cook encodes only when both are compiled in.
+// BC7 encodes through BlockCompression (bc7e) and every other BC format through DirectXTex:
+// the cook encodes only when both are compiled in (GE_HAVE_BC7E: Engine/CMakeLists.txt).
 #if defined(GE_HAVE_DIRECTXTEX) && defined(GE_HAVE_BC7E)
 #define GE_TEXTURE_COOK_ENCODER 1
 #endif
@@ -62,19 +57,21 @@ struct SlotUsage
     std::string_view Name;
     StringId Slot;
     TextureCookUsage Usage;
+    // The surface shaders multiply this slot's alpha into the opacity that a Mask material cuts.
+    bool CarriesOpacity = false;
 };
 
-constexpr SlotUsage MakeSlotUsage(std::string_view name, TextureCookUsage usage)
+constexpr SlotUsage MakeSlotUsage(std::string_view name, TextureCookUsage usage, bool carriesOpacity = false)
 {
-    return {name, HashStringId(name), usage};
+    return {name, HashStringId(name), usage, carriesOpacity};
 }
 
 constexpr SlotUsage kSlotUsages[] = {
-    MakeSlotUsage("albedoMap", TextureCookUsage::Color),
+    MakeSlotUsage("albedoMap", TextureCookUsage::Color, true),
     MakeSlotUsage("emissiveMap", TextureCookUsage::Color),
-    MakeSlotUsage("triplanarAlbedoTop", TextureCookUsage::Color),
-    MakeSlotUsage("triplanarAlbedoSide", TextureCookUsage::Color),
-    MakeSlotUsage("triplanarAlbedoBottom", TextureCookUsage::Color),
+    MakeSlotUsage("triplanarAlbedoTop", TextureCookUsage::Color, true),
+    MakeSlotUsage("triplanarAlbedoSide", TextureCookUsage::Color, true),
+    MakeSlotUsage("triplanarAlbedoBottom", TextureCookUsage::Color, true),
     MakeSlotUsage("normalMap", TextureCookUsage::Normal),
     MakeSlotUsage("coatNormalMap", TextureCookUsage::Normal),
     MakeSlotUsage("triplanarNormalTop", TextureCookUsage::Normal),
@@ -97,6 +94,12 @@ const SlotUsage* FindSlotUsage(StringId slotName)
     }
     return nullptr;
 }
+
+// The side of a BC block (4 x 4 pixels), the bytes of one BC7 block and of one RGBA8 texel. The BC7
+// decode and the coverage search use them in every build, and the encoder in builds that have one.
+constexpr uint32 kCompressionBlockSide = 4;
+constexpr size_t kBC7BlockBytes = TextureFormatBlockBytes(TextureFormat::BC7);
+constexpr size_t kTexelBytes = 4;
 } // namespace
 
 TextureCookUsage TextureCookUsageForMaterialSlot(StringId slotName)
@@ -109,6 +112,12 @@ std::string_view TextureCookUsageSlotName(StringId slotName)
 {
     const SlotUsage* entry = FindSlotUsage(slotName);
     return entry ? entry->Name : std::string_view{};
+}
+
+bool IsOpacityTextureSlot(StringId slotName)
+{
+    const SlotUsage* entry = FindSlotUsage(slotName);
+    return entry && entry->CarriesOpacity;
 }
 
 std::optional<TextureCookUsage> WidenTextureCookUsage(TextureCookUsage current, TextureCookUsage required)
@@ -165,8 +174,8 @@ bool ResolveTextureCookInputs(
     std::string coverageEnabled, coverageCutoff;
     readMetadata(kTextureAlphaCoverageMetaKey, coverageEnabled);
     readMetadata(kTextureAlphaCutoffMetaKey, coverageCutoff);
-    return ParseTextureAlphaCoverageMeta(coverageEnabled, coverageCutoff, inputs.Settings, error) &&
-           ValidateTextureAlphaCoverageSettings(inputs.Settings, extensionLower == ".hdr", error);
+    return ResolveTextureAlphaCoverage(coverageEnabled, coverageCutoff, extensionLower == ".hdr", inputs.Settings,
+                                       error);
 }
 
 bool IsTextureCookSourceExtension(const std::string& extensionLower)
@@ -226,17 +235,8 @@ std::filesystem::path TextureCookVarianceCompanionPath(const std::filesystem::pa
 void RemoveSupersededTextureCookArtifacts(const std::filesystem::path& kept, const GUID& guid,
                                           TextureCookOutput output)
 {
-    const std::string prefix = TextureCookArtifactPrefix(guid, output);
-    const std::filesystem::path keptCompanion = TextureCookVarianceCompanionPath(kept);
-    std::error_code listError;
-    for (std::filesystem::directory_iterator it(kept.parent_path(), listError), end; !listError && it != end;
-         it.increment(listError))
-    {
-        const std::filesystem::path& file = it->path();
-        std::error_code removeError;
-        if (file != kept && file != keptCompanion && file.filename().string().starts_with(prefix))
-            std::filesystem::remove(file, removeError);
-    }
+    const std::filesystem::path keptFiles[] = {kept, TextureCookVarianceCompanionPath(kept)};
+    FileSystem::RemoveSupersededSiblings(keptFiles, TextureCookArtifactPrefix(guid, output), {}, {});
 }
 
 namespace
@@ -246,6 +246,13 @@ namespace
     constexpr uint32 kTextureCookVersion = 3;
     // Bump when the normal-variance companion recipe changes: only normal maps re-key.
     constexpr uint32 kNormalVarianceCompanionVersion = 1;
+    // Bump when the alpha coverage recipe changes: only textures with coverage on re-key.
+    constexpr uint32 kAlphaCoverageVersion = 6;
+
+    // The smallest level the coverage rule corrects. A 2 x 2 or 1 x 1 level holds so few values
+    // that the nearest one can sit far from level 0's share, so a chain that keeps its coverage
+    // ends at its last level of this many texels or more.
+    constexpr size_t kSmallestCorrectedTexels = 16;
 
     // Encoder-library versions folded into the config hash: a vcpkg bump that
     // changes artifact bytes under an unchanged recipe must re-key to a clean
@@ -257,34 +264,6 @@ namespace
 #else
     constexpr uint32 kDirectXTexVersion = 0;
 #endif
-    // The bc7e build id: the kernel commit, the ISPC version and, on arm64, the
-    // pinned ISPC CPU (cmake/ports/bc7e).
-#if defined(BC7E_VERSION)
-    constexpr const char* kBc7eVersion = BC7E_VERSION;
-#else
-    constexpr const char* kBc7eVersion = "none";
-#endif
-
-    // The instruction set bc7e runs on (on x64, the set ISPC's dispatcher picks
-    // for this CPU). It keys BC7 artifacts because the sets emit different
-    // bytes for a small share of blocks (the search's float arithmetic rounds
-    // differently on each), so a cache built on a CPU with another set
-    // re-cooks rather than serving bytes this one would not produce.
-    const char* Bc7eInstructionSet()
-    {
-#if defined(GE_HAVE_BC7E)
-        switch (ispc::bc7e_isa())
-        {
-        case 1: return "sse4";
-        case 2: return "avx2";
-        case 3: return "avx512";
-        case 4: return "neon";
-        default: return "unknown";
-        }
-#else
-        return "none";
-#endif
-    }
 #if defined(GE_STBIR_VERSION)
     constexpr const char* kStbirVersion = GE_STBIR_VERSION;
 #else
@@ -381,9 +360,9 @@ bool ParseTextureAlphaCoverageMeta(const std::string& enabled, const std::string
         settings.AlphaCoverageCutoff = 0.5f;
         return true;
     }
-    if (enabled != "1")
+    if (enabled != "1" && enabled != kTextureAlphaCoverageDefault)
     {
-        error = "alpha coverage enable must be 0 or 1";
+        error = std::string("alpha coverage enable must be 0, 1 or ") + kTextureAlphaCoverageDefault;
         return false;
     }
     float value = 0.5f;
@@ -453,6 +432,53 @@ bool ValidateTextureAlphaCoverageSettings(const TextureCookSettings& settings,
     return error.empty();
 }
 
+bool ResolveTextureAlphaCoverage(const std::string& enabled, const std::string& cutoff, bool isFloat,
+                                 TextureCookSettings& settings, std::string& error)
+{
+    if (!ParseTextureAlphaCoverageMeta(enabled, cutoff, settings, error))
+        return false;
+    if (ValidateTextureAlphaCoverageSettings(settings, isFloat, error))
+        return true;
+    if (enabled != kTextureAlphaCoverageDefault)
+        return false;
+    // The default never refuses a texture: settings it cannot use turn it off.
+    error.clear();
+    settings.PreserveAlphaCoverage = false;
+    settings.AlphaCoverageCutoff = 0.5f;
+    return true;
+}
+
+std::optional<float> MaskedTextureCoverageCutoff(
+    const std::string& extensionLower, const std::function<bool(const char*, std::string&)>& readMetadata,
+    float materialCutoff)
+{
+    // At cutoff 0 every texel passes, so there is no coverage to keep.
+    if (!std::isfinite(materialCutoff) || materialCutoff <= 0.0f)
+        return std::nullopt;
+    if (!IsTextureCookSourceExtension(extensionLower) || extensionLower == ".hdr")
+        return std::nullopt;
+    std::string policy;
+    readMetadata(kTextureAlphaCoverageMetaKey, policy);
+    const bool storedDefault = policy == kTextureAlphaCoverageDefault;
+    if (!policy.empty() && !storedDefault)
+        return std::nullopt;
+    TextureCookInputs inputs;
+    std::string error;
+    if (!ResolveTextureCookInputs(extensionLower, readMetadata, inputs, error))
+        return std::nullopt;
+    const float candidate = std::min(materialCutoff, 1.0f);
+    std::string storedCutoff;
+    TextureCookSettings stored;
+    if (storedDefault && readMetadata(kTextureAlphaCutoffMetaKey, storedCutoff) &&
+        ParseTextureAlphaCoverageMeta("1", storedCutoff, stored, error) && stored.AlphaCoverageCutoff <= candidate)
+        return std::nullopt;
+    inputs.Settings.PreserveAlphaCoverage = true;
+    inputs.Settings.AlphaCoverageCutoff = candidate;
+    if (!ValidateTextureAlphaCoverageSettings(inputs.Settings, /*isFloat*/ false, error))
+        return std::nullopt;
+    return candidate;
+}
+
 bool IsTextureCookEncoderAvailable()
 {
 #if defined(GE_TEXTURE_COOK_ENCODER) && defined(GE_HAVE_KTX)
@@ -471,11 +497,58 @@ bool IsTextureCookDisabled()
     return disabled;
 }
 
+std::optional<BlockLevelLayout> MeasureBlockLevel(uint32 width, uint32 height, uint64 blockBytes, uint64 texelBytes,
+                                                  uint64 payloadSize, uint64 maxBytes)
+{
+    // In 64 bits and compared by division, so no rounding or product wraps before the bounds check.
+    if (width == 0 || height == 0 || blockBytes == 0 || texelBytes == 0)
+        return std::nullopt;
+    const uint64 blocksW = (static_cast<uint64>(width) + kCompressionBlockSide - 1) / kCompressionBlockSide;
+    const uint64 blocksH = (static_cast<uint64>(height) + kCompressionBlockSide - 1) / kCompressionBlockSide;
+    const uint64 texels = static_cast<uint64>(width) * height;
+    if (blocksW * blocksH > payloadSize / blockBytes || texels > maxBytes / texelBytes)
+        return std::nullopt;
+    return BlockLevelLayout{static_cast<uint32>(blocksW), static_cast<uint32>(blocksH), texels * texelBytes};
+}
+
 bool DecodeBlockPayloadRGBA8(TextureFormat format, uint32 width, uint32 height,
                              const uint8* payload, size_t payloadSize,
                              std::vector<uint8>& outRgba8)
 {
     outRgba8.clear();
+    if (format == TextureFormat::BC7)
+    {
+        // The engine's one BC7 decode: block by block through DecodeBC7Block, clipped at the level's edges.
+        const std::optional<BlockLevelLayout> layout = MeasureBlockLevel(
+            width, height, kBC7BlockBytes, kTexelBytes, payloadSize, std::numeric_limits<size_t>::max());
+        if (!layout)
+            return false;
+        const uint32 blocksW = layout->BlocksWide;
+        const uint32 blocksH = layout->BlocksHigh;
+        outRgba8.resize(static_cast<size_t>(layout->DecodedBytes));
+        std::array<uint8, kCompressionBlockSide * kCompressionBlockSide * kTexelBytes> texels{};
+        const size_t blockRowBytes = kCompressionBlockSide * kTexelBytes;
+        for (uint32 by = 0; by < blocksH; ++by)
+        {
+            const uint32 rows = std::min(kCompressionBlockSide, height - by * kCompressionBlockSide);
+            for (uint32 bx = 0; bx < blocksW; ++bx)
+            {
+                const size_t blockIndex = static_cast<size_t>(by) * blocksW + bx;
+                BlockCompression::DecodeBC7Block(
+                    std::span<const uint8, kBC7BlockBytes>(payload + blockIndex * kBC7BlockBytes, kBC7BlockBytes),
+                    texels);
+                const uint32 columns = std::min(kCompressionBlockSide, width - bx * kCompressionBlockSide);
+                for (uint32 row = 0; row < rows; ++row)
+                {
+                    const size_t texel = (static_cast<size_t>(by) * kCompressionBlockSide + row) * width +
+                                         static_cast<size_t>(bx) * kCompressionBlockSide;
+                    std::memcpy(outRgba8.data() + texel * kTexelBytes, texels.data() + row * blockRowBytes,
+                                columns * kTexelBytes);
+                }
+            }
+        }
+        return true;
+    }
 #if defined(GE_HAVE_DIRECTXTEX)
     DXGI_FORMAT dxgi = DXGI_FORMAT_UNKNOWN;
     switch (format)
@@ -483,32 +556,32 @@ bool DecodeBlockPayloadRGBA8(TextureFormat format, uint32 width, uint32 height,
     case TextureFormat::BC1: dxgi = DXGI_FORMAT_BC1_UNORM; break;
     case TextureFormat::BC4: dxgi = DXGI_FORMAT_BC4_UNORM; break;
     case TextureFormat::BC5: dxgi = DXGI_FORMAT_BC5_UNORM; break;
-    case TextureFormat::BC7: dxgi = DXGI_FORMAT_BC7_UNORM; break;
     default: return false; // BC6H (HDR) and non-block formats unsupported here
     }
+    const size_t blockBytes = TextureFormatBlockBytes(format);
 
-    const uint32 blocksW = (width + 3) / 4;
-    const uint32 blocksH = (height + 3) / 4;
+    const std::optional<BlockLevelLayout> layout =
+        MeasureBlockLevel(width, height, blockBytes, kTexelBytes, payloadSize, std::numeric_limits<size_t>::max());
+    if (!layout)
+        return false;
     DirectX::Image src{};
     src.width = width;
     src.height = height;
     src.format = dxgi;
-    src.rowPitch = static_cast<size_t>(blocksW) * (format == TextureFormat::BC7 ? 16 : (format == TextureFormat::BC5 ? 16 : 8));
-    src.slicePitch = src.rowPitch * blocksH;
+    src.rowPitch = static_cast<size_t>(layout->BlocksWide) * blockBytes;
+    src.slicePitch = src.rowPitch * layout->BlocksHigh;
     src.pixels = const_cast<uint8*>(payload);
-    if (payloadSize < src.slicePitch)
-        return false;
 
     DirectX::ScratchImage decoded;
     if (FAILED(DirectX::Decompress(src, DXGI_FORMAT_R8G8B8A8_UNORM, decoded)) ||
         !decoded.GetImage(0, 0, 0))
         return false;
     const DirectX::Image* img = decoded.GetImage(0, 0, 0);
-    outRgba8.resize(static_cast<size_t>(width) * height * 4);
+    outRgba8.resize(static_cast<size_t>(layout->DecodedBytes));
     for (uint32 y = 0; y < height; ++y)
-        std::memcpy(outRgba8.data() + static_cast<size_t>(y) * width * 4,
+        std::memcpy(outRgba8.data() + static_cast<size_t>(y) * width * kTexelBytes,
                     img->pixels + static_cast<size_t>(y) * img->rowPitch,
-                    static_cast<size_t>(width) * 4);
+                    static_cast<size_t>(width) * kTexelBytes);
     return true;
 #else
     (void)format; (void)width; (void)height; (void)payload; (void)payloadSize;
@@ -524,25 +597,29 @@ bool DecodeBlockPayloadRGBA32F(TextureFormat format, uint32 width, uint32 height
 #if defined(GE_HAVE_DIRECTXTEX)
     if (format != TextureFormat::BC6H)
         return false;
-    constexpr size_t kBc6hBlockBytes = 16;
+    constexpr size_t kBc6hBlockBytes = TextureFormatBlockBytes(TextureFormat::BC6H);
+    constexpr size_t kRgba32fTexelBytes = 4 * sizeof(float);
+    const std::optional<BlockLevelLayout> layout = MeasureBlockLevel(
+        width, height, kBc6hBlockBytes, kRgba32fTexelBytes, payloadSize, std::numeric_limits<size_t>::max());
+    if (!layout)
+        return false;
     DirectX::Image src{};
     src.width = width;
     src.height = height;
     src.format = DXGI_FORMAT_BC6H_UF16;
-    src.rowPitch = static_cast<size_t>((width + 3) / 4) * kBc6hBlockBytes;
-    src.slicePitch = src.rowPitch * ((height + 3) / 4);
+    src.rowPitch = static_cast<size_t>(layout->BlocksWide) * kBc6hBlockBytes;
+    src.slicePitch = src.rowPitch * layout->BlocksHigh;
     src.pixels = const_cast<uint8*>(payload);
-    if (payloadSize < src.slicePitch)
-        return false;
     DirectX::ScratchImage decoded;
     if (FAILED(DirectX::Decompress(src, DXGI_FORMAT_R32G32B32A32_FLOAT, decoded)) || !decoded.GetImage(0, 0, 0))
         return false;
     const DirectX::Image* img = decoded.GetImage(0, 0, 0);
-    const size_t rowFloats = static_cast<size_t>(width) * 4;
+    const size_t rowBytes = static_cast<size_t>(width) * kRgba32fTexelBytes;
+    const size_t rowFloats = rowBytes / sizeof(float);
     outRgba32f.resize(rowFloats * height);
     for (uint32 y = 0; y < height; ++y)
         std::memcpy(outRgba32f.data() + y * rowFloats, img->pixels + static_cast<size_t>(y) * img->rowPitch,
-                    rowFloats * sizeof(float));
+                    rowBytes);
     return true;
 #else
     (void)format; (void)width; (void)height; (void)payload; (void)payloadSize;
@@ -575,8 +652,6 @@ namespace
 #if defined(GE_TEXTURE_COOK_ENCODER)
 namespace
 {
-    // BCn blocks are 4x4 pixels.
-    constexpr uint32 kBlockDim = 4;
 
     DXGI_FORMAT DxgiTargetFor(TextureCookOutput out)
     {
@@ -602,9 +677,10 @@ namespace
 
     LevelBlocks BlocksOf(DXGI_FORMAT format, uint32 width, uint32 height)
     {
-        const uint32 perRow = (width + kBlockDim - 1) / kBlockDim;
-        const size_t blockBytes = DirectX::BitsPerPixel(format) * kBlockDim * kBlockDim / 8;
-        return {perRow, std::max(1u, (height + kBlockDim - 1) / kBlockDim), perRow * blockBytes};
+        const uint32 perRow = (width + kCompressionBlockSide - 1) / kCompressionBlockSide;
+        const size_t blockBytes = DirectX::BitsPerPixel(format) * kCompressionBlockSide * kCompressionBlockSide / 8;
+        return {perRow, std::max(1u, (height + kCompressionBlockSide - 1) / kCompressionBlockSide),
+                perRow * blockBytes};
     }
 }
 #endif
@@ -630,28 +706,18 @@ namespace
         DXGI_FORMAT TargetFormat = DXGI_FORMAT_UNKNOWN;
         size_t RowPitch = 0;      // source bytes per pixel row
         size_t BlockRowBytes = 0; // payload bytes per block row
-        uint32 BandHeight = 0;    // pixel rows per band, a multiple of kBlockDim
+        uint32 BandHeight = 0;    // pixel rows per band, a multiple of kCompressionBlockSide
         uint32 BandCount = 0;
         uint8* Payload = nullptr; // the level's whole payload, sized up front
         std::atomic<long> FirstFailure{0}; // HRESULT of the first band that failed
+        bool KeepsAlpha = false;  // a level of one block that keeps its alpha coverage: BC7 weights alpha
     };
 
-    constexpr uint32 kBlockTexels = kBlockDim * kBlockDim;
-    constexpr size_t kBC7BlockBytes = 16;
+    constexpr uint32 kBlockTexels = kCompressionBlockSide * kCompressionBlockSide;
 
-    // bc7e's `slow` profile with RGB error (perceptual = false). The codec's
-    // tables are global and filled once; bc7e_compress_blocks writes zero blocks
-    // when called before that, so every BC7 encode takes its parameters here.
-    const ispc::bc7e_compress_block_params& BC7EncodeParams()
-    {
-        static std::once_flag initialized;
-        static ispc::bc7e_compress_block_params params{};
-        std::call_once(initialized, [] {
-            ispc::bc7e_compress_block_init();
-            ispc::bc7e_compress_block_params_init_slow(&params, /*perceptual=*/false);
-        });
-        return params;
-    }
+    // How much more an alpha error counts than a color error when a level of one block keeps its
+    // alpha coverage: the encoder then keeps alpha codes apart that the cutoff tells apart.
+    constexpr uint32 kKeptAlphaWeight = 64;
 
     uint8 SaturateToUnorm8(float value)
     {
@@ -679,7 +745,7 @@ namespace
         return packed;
     }
 
-    // Encodes the band's block rows with bc7e: each row's blocks are gathered to
+    // Encodes the band's block rows at bc7e's `slow` profile: each row's blocks are gathered to
     // 16 contiguous texels, edge-replicated past the level's right and bottom
     // edges (only extents that are not a multiple of 4 reach them, the 2x2 and
     // 1x1 tails among them), and compressed in one call per row. The gathered row lives in
@@ -690,25 +756,48 @@ namespace
         Memory::ScratchScope scratch;
         const std::span<uint32> gathered =
             scratch.AllocateArrayForOverwrite<uint32>(static_cast<size_t>(blocksPerRow) * kBlockTexels);
-        const ispc::bc7e_compress_block_params& params = BC7EncodeParams();
-        for (uint32 rowY = 0; rowY < height; rowY += kBlockDim)
+        const BlockCompression::BC7EncodeSettings settings{BlockCompression::BC7Profile::Slow,
+                                                           bands.KeepsAlpha ? kKeptAlphaWeight : 1u};
+        for (uint32 rowY = 0; rowY < height; rowY += kCompressionBlockSide)
         {
             for (uint32 block = 0; block < blocksPerRow; ++block)
             {
-                for (uint32 ty = 0; ty < kBlockDim; ++ty)
+                for (uint32 ty = 0; ty < kCompressionBlockSide; ++ty)
                 {
                     const uint32 sy = std::min(y + rowY + ty, bands.Height - 1);
-                    for (uint32 tx = 0; tx < kBlockDim; ++tx)
+                    for (uint32 tx = 0; tx < kCompressionBlockSide; ++tx)
                     {
-                        const uint32 sx = std::min(block * kBlockDim + tx, bands.Width - 1);
-                        gathered[static_cast<size_t>(block) * kBlockTexels + ty * kBlockDim + tx] =
+                        const uint32 sx = std::min(block * kCompressionBlockSide + tx, bands.Width - 1);
+                        gathered[static_cast<size_t>(block) * kBlockTexels + ty * kCompressionBlockSide + tx] =
                             LevelTexelRGBA8(bands, sx, sy);
                     }
                 }
             }
-            uint8* rowBlocks = payload + static_cast<size_t>(rowY / kBlockDim) * bands.BlockRowBytes;
-            ispc::bc7e_compress_blocks(blocksPerRow, reinterpret_cast<uint64*>(rowBlocks), gathered.data(), &params);
+            uint8* rowBlocks = payload + static_cast<size_t>(rowY / kCompressionBlockSide) * bands.BlockRowBytes;
+            BlockCompression::EncodeBC7Blocks(gathered, std::span<uint8>(rowBlocks, bands.BlockRowBytes), settings);
         }
+    }
+
+    // A level of one block as the GPU samples it: encoded as EncodeLevelBand encodes it, endpoint
+    // repair included, then decoded in place. The level is at most 4 x 4 texels. The decode uses
+    // stack storage, so it allocates nothing.
+    void RoundTripBC7Block(const MipLevelView& level)
+    {
+        constexpr size_t kBlockRowBytes = kCompressionBlockSide * kTexelBytes;
+        LevelBands bands;
+        bands.Pixels = level.Bytes;
+        bands.Width = level.Width;
+        bands.Height = level.Height;
+        bands.BlockRowBytes = kBC7BlockBytes;
+        bands.KeepsAlpha = true;
+        std::array<uint8, kBC7BlockBytes> block{};
+        EncodeBC7Band(bands, 0, level.Height, block.data());
+        BlockCompression::RepairBC7TransparentEndpoints(level.Bytes.data(), level.Width, level.Height, block);
+        std::array<uint8, kCompressionBlockSide * kBlockRowBytes> decoded{};
+        BlockCompression::DecodeBC7Block(block, decoded);
+        const size_t rowBytes = static_cast<size_t>(level.Width) * kTexelBytes;
+        for (uint32 y = 0; y < level.Height; ++y)
+            std::memcpy(level.Bytes.data() + y * rowBytes, decoded.data() + y * kBlockRowBytes, rowBytes);
     }
 
     bool EncodeDirectXTexBand(LevelBands& bands, const DirectX::Image& src, uint8* payload)
@@ -717,7 +806,8 @@ namespace
         const HRESULT hr = DirectX::Compress(src, bands.TargetFormat, DirectX::TEX_COMPRESS_DEFAULT,
                                              DirectX::TEX_THRESHOLD_DEFAULT, compressed);
         const DirectX::Image* img = SUCCEEDED(hr) ? compressed.GetImage(0, 0, 0) : nullptr;
-        const size_t expectedBytes = bands.BlockRowBytes * ((src.height + kBlockDim - 1) / kBlockDim);
+        const size_t expectedBytes =
+            bands.BlockRowBytes * ((src.height + kCompressionBlockSide - 1) / kCompressionBlockSide);
         if (!img || img->slicePitch != expectedBytes)
         {
             long expected = 0;
@@ -740,19 +830,21 @@ namespace
         src.slicePitch = bands.RowPitch * src.height;
         src.pixels = const_cast<uint8*>(bands.Pixels.data()) + static_cast<size_t>(y) * bands.RowPitch;
 
-        uint8* payload = bands.Payload + static_cast<size_t>(y / kBlockDim) * bands.BlockRowBytes;
+        uint8* payload = bands.Payload + static_cast<size_t>(y / kCompressionBlockSide) * bands.BlockRowBytes;
         if (bands.Output != TextureCookOutput::BC7)
             return EncodeDirectXTexBand(bands, src, payload);
 
         const uint32 height = static_cast<uint32>(src.height);
         EncodeBC7Band(bands, y, height, payload);
         // A transparent endpoint can come out with p-bit 1 and decode to alpha 1/255
-        // or 4/255; see BC7TransparentEndpointRepair.h. Per block, so banding stays
+        // or 4/255; see BlockCompression/BC7.h. Per block, so banding stays
         // byte-exact.
         if (!bands.IsFloat)
         {
-            const size_t bandBytes = bands.BlockRowBytes * ((height + kBlockDim - 1) / kBlockDim);
-            RepairBC7TransparentEndpoints(src.pixels, bands.Width, height, std::span<uint8>(payload, bandBytes));
+            const size_t bandBytes =
+                bands.BlockRowBytes * ((height + kCompressionBlockSide - 1) / kCompressionBlockSide);
+            BlockCompression::RepairBC7TransparentEndpoints(src.pixels, bands.Width, height,
+                                                            std::span<uint8>(payload, bandBytes));
         }
         return true;
     }
@@ -763,11 +855,12 @@ namespace
 {
     // Block-compresses one tightly packed level into `payload`, which holds exactly its
     // ceil(w/4) x ceil(h/4) blocks: CompressTextureCookLevel's encode, into storage the caller
-    // owns. A failure leaves `payload` partly written.
+    // owns. `keepsAlpha` weights alpha in a BC7 level of one block, as RoundTripBC7Block does.
+    // A failure leaves `payload` partly written.
     bool CompressLevelInto(std::span<const uint8> pixels, uint32 width, uint32 height, bool isFloat,
                            TextureCookOutput output, uint32 bandBlocks, std::span<uint8> payload,
                            std::string& outError, const std::function<bool()>& cancelRequested,
-                           TextureCookWorkers* workers)
+                           TextureCookWorkers* workers, bool keepsAlpha)
     {
 #if defined(GE_TEXTURE_COOK_ENCODER)
         const DXGI_FORMAT dstFormat = DxgiTargetFor(output);
@@ -783,6 +876,8 @@ namespace
         bands.Height = height;
         bands.IsFloat = isFloat;
         bands.Output = output;
+        // Only a corrected level of one block, 4 x 4, weights alpha above color.
+        bands.KeepsAlpha = keepsAlpha && !isFloat && width == kCompressionBlockSide && height == kCompressionBlockSide;
         bands.SourceFormat = isFloat ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
         bands.TargetFormat = dstFormat;
         bands.RowPitch = static_cast<size_t>(width) * 4 * (isFloat ? sizeof(float) : 1);
@@ -796,7 +891,7 @@ namespace
         // wraps bandHeight to 0, and the encoder refuses a zero-height band. A band at or above
         // the level is one whole-level call.
         const uint32 bandBlockRows = std::clamp(targetBlocks / std::max(1u, blocks.PerRow), 1u, blocks.Rows);
-        bands.BandHeight = bandBlockRows * kBlockDim;
+        bands.BandHeight = bandBlockRows * kCompressionBlockSide;
         bands.BandCount = (blocks.Rows + bandBlockRows - 1) / bandBlockRows;
         bands.BlockRowBytes = blocks.RowBytes;
         if (payload.size() != blocks.Bytes())
@@ -836,6 +931,7 @@ namespace
         (void)payload;
         (void)cancelRequested;
         (void)workers;
+        (void)keepsAlpha;
         outError = "BC encoder not compiled in";
         return false;
 #endif
@@ -846,7 +942,7 @@ bool CompressTextureCookLevel(const TextureCookMipLevel& level, bool isFloat,
                               TextureCookOutput output, uint32 bandBlocks,
                               std::vector<uint8>& outBytes, std::string& outError,
                               const std::function<bool()>& cancelRequested,
-                              TextureCookWorkers* workers)
+                              TextureCookWorkers* workers, bool keepsAlpha)
 {
     outBytes.clear();
 #if defined(GE_TEXTURE_COOK_ENCODER)
@@ -859,7 +955,7 @@ bool CompressTextureCookLevel(const TextureCookMipLevel& level, bool isFloat,
     outBytes.resize(BlocksOf(dstFormat, level.Width, level.Height).Bytes());
 #endif
     if (CompressLevelInto(level.Bytes, level.Width, level.Height, isFloat, output, bandBlocks, outBytes, outError,
-                          cancelRequested, workers))
+                          cancelRequested, workers, keepsAlpha))
         return true;
     // A partial payload must never reach the container: drop every band.
     outBytes.clear();
@@ -899,13 +995,9 @@ TextureCookOutput ResolveTextureCookOutput(const TextureCookSettings& settings,
             case TextureCookUsage::Packed: wanted = TextureCookOutput::BC7; break;
             case TextureCookUsage::Auto:
             default:
-                // Unknown usage: stay uncompressed so CPU consumers (UI
-                // backgrounds, terrain masks) keep per-pixel access. In the
-                // editor a material bind tags a usage and re-keys the cook
-                // (TextureService's usage tag); for packaged content the export
-                // resolves it once (CollectPackagedTextureUsages), because a
-                // packaged mount derives no import data at runtime. A texture no
-                // material document references stays here.
+                // Unknown usage: stay uncompressed so CPU readers (UI backgrounds,
+                // terrain masks) keep per-pixel access. A material bind or the export
+                // tags a usage; a texture no material references stays here.
                 return TextureCookOutput::Uncompressed;
             }
         }
@@ -918,25 +1010,6 @@ TextureCookOutput ResolveTextureCookOutput(const TextureCookSettings& settings,
 uint64 ComputeTextureCookSourceHash(const uint8* bytes, size_t size)
 {
     return Hashing::Fnv1a64(bytes, size);
-}
-
-std::optional<uint64> ComputeTextureCookSourceFileHash(const std::filesystem::path& source)
-{
-    constexpr size_t kChunkBytes = 64 * 1024;
-    SharedFileReader reader;
-    if (!reader.Open(source))
-        return std::nullopt;
-    std::array<uint8, kChunkBytes> chunk;
-    uint64 hash = Hashing::kFnv1a64OffsetBasis;
-    for (;;)
-    {
-        const int64 read = reader.Read(chunk.data(), chunk.size());
-        if (read < 0)
-            return std::nullopt;
-        if (read == 0)
-            return hash;
-        hash = Hashing::Fnv1a64(chunk.data(), static_cast<size_t>(read), hash);
-    }
 }
 
 bool HasNormalVarianceCompanion(const TextureCookInputs& inputs, TextureCookOutput output)
@@ -971,17 +1044,19 @@ uint64 ComputeTextureCookConfigHash(const TextureCookInputs& inputs, TextureCook
     }
     if (inputs.Settings.PreserveAlphaCoverage)
     {
-        // Preserve every legacy key when disabled. Only the opt-in recipe is
-        // versioned; exact float bits distinguish cutoff-adjacent references.
+        // A disabled policy adds nothing to the key; exact float bits distinguish
+        // cutoff-adjacent references.
         const float cutoff = inputs.Settings.AlphaCoverageCutoff == 0.0f
             ? 0.0f : inputs.Settings.AlphaCoverageCutoff;
-        key += "|acov=1|cut=";
+        key += "|acov=" + std::to_string(kAlphaCoverageVersion) + "|cut=";
         key += std::to_string(std::bit_cast<uint32>(cutoff));
     }
     if (output == TextureCookOutput::BC7)
     {
-        static const char* const isa = Bc7eInstructionSet();
-        key += "|enc=bc7e-"; key += kBc7eVersion; key += '-'; key += isa;
+        // The instruction set keys BC7 artifacts: the sets give different bytes for a small share of
+        // blocks, so a cache built on a CPU with another set cooks again.
+        key += "|enc=bc7e-"; key += BlockCompression::BC7EncoderVersion();
+        key += '-'; key += BlockCompression::BC7EncoderInstructionSet();
     }
     else if (output != TextureCookOutput::Uncompressed)
     {
@@ -1000,6 +1075,8 @@ uint32 ComputeTextureCookMipCount(uint32 width, uint32 height, const TextureCook
     {
         w = std::max(w / 2u, 1u);
         h = std::max(h / 2u, 1u);
+        if (settings.PreserveAlphaCoverage && static_cast<size_t>(w) * h < kSmallestCorrectedTexels)
+            break;
         ++levels;
     }
     if (settings.MipLimit > 0)
@@ -1009,7 +1086,6 @@ uint32 ComputeTextureCookMipCount(uint32 width, uint32 height, const TextureCook
 
 namespace
 {
-    using AlphaHistogram = std::array<uint64, 256>;
     using Mathematics::Vector3;
 
     constexpr float kMinNormalLength = 1e-5f;
@@ -1024,80 +1100,243 @@ namespace
         return length > kMinNormalLength ? n / length : Vector3(0.0f, 0.0f, 1.0f);
     }
 
-    AlphaHistogram AlphaCounts(const MipLevelView& mip)
-    {
-        AlphaHistogram counts{};
-        for (size_t i = 3; i < mip.Bytes.size(); i += 4)
-            ++counts[mip.Bytes[i]];
-        return counts;
-    }
+    // Coverage is the share of bilinear samples that pass the cutoff at a level's own footprint:
+    // four sub-samples per texel, a quarter texel from its center, with wrap addressing. A
+    // sub-sample weights its texel 9, the two side neighbors 3 each and the corner 1, of 16.
+    constexpr uint32 kCenterWeight = 9;
+    constexpr uint32 kSideWeight = 3;
+    constexpr double kSampleWeightTotal = 16.0;
+    constexpr double kSubSamplesPerTexel = 4.0;
+    // Bisection steps over [0, kMaxAlphaScale]: the scale is found to 255 / 2^24. A coverage that
+    // only a narrower range of scales gives is not found, so "nearest" holds to that resolution.
+    constexpr int kScaleSearchSteps = 24;
+    constexpr double kMaxAlphaScale = 255.0;
+    using AlphaScaleTable = std::array<uint8, 256>;
 
     uint8 ScaleAlphaByte(uint32 alpha, double scale)
     {
         return static_cast<uint8>(std::clamp(std::floor(alpha * scale + 0.5), 0.0, 255.0));
     }
 
+    AlphaScaleTable MakeAlphaScaleTable(double scale)
+    {
+        AlphaScaleTable table{};
+        for (uint32 alpha = 0; alpha < 256; ++alpha)
+            table[alpha] = ScaleAlphaByte(alpha, scale);
+        return table;
+    }
+
+    uint32 ScaledAlphaAt(const MipLevelView& mip, const AlphaScaleTable& table, uint32 column, uint32 row)
+    {
+        return table[mip.Bytes[(static_cast<size_t>(row) * mip.Width + column) * 4 + 3]];
+    }
+
+    // The share of sub-samples whose filtered alpha, after `table`, reaches `cutoff`.
+    double SampledAlphaCoverage(const MipLevelView& mip, const AlphaScaleTable& table, float cutoff)
+    {
+        const double threshold = static_cast<double>(cutoff) * 255.0 * kSampleWeightTotal;
+        const uint32 width = mip.Width, height = mip.Height;
+        uint64 passing = 0;
+        for (uint32 y = 0; y < height; ++y)
+        {
+            const uint32 rows[2] = {(y + height - 1) % height, (y + 1) % height};
+            for (uint32 x = 0; x < width; ++x)
+            {
+                const uint32 columns[2] = {(x + width - 1) % width, (x + 1) % width};
+                const uint32 center = kCenterWeight * ScaledAlphaAt(mip, table, x, y);
+                for (const uint32 row : rows)
+                    for (const uint32 column : columns)
+                    {
+                        const uint32 sum = center + kSideWeight * (ScaledAlphaAt(mip, table, column, y) +
+                                                                   ScaledAlphaAt(mip, table, x, row)) +
+                                           ScaledAlphaAt(mip, table, column, row);
+                        passing += static_cast<double>(sum) >= threshold ? 1u : 0u;
+                    }
+            }
+        }
+        return static_cast<double>(passing) / (kSubSamplesPerTexel * width * height);
+    }
+
+    double CoverageAtScale(const MipLevelView& mip, float cutoff, double scale)
+    {
+        return SampledAlphaCoverage(mip, MakeAlphaScaleTable(scale), cutoff);
+    }
+
+    // A bracket of scales around a step of the coverage: coverage at Low does not pass the limit,
+    // coverage at High does.
+    struct ScaleBracket
+    {
+        double Low = 0.0;
+        double High = 0.0;
+    };
+
+    // Narrows [low, high] to the step where coverage first passes `limit` (coverage never falls as
+    // the scale grows), given that coverage at `low` does not pass it and coverage at `high` does.
+    ScaleBracket StepAbove(const MipLevelView& mip, float cutoff, double limit, double low, double high)
+    {
+        for (int step = 0; step < kScaleSearchSteps; ++step)
+        {
+            const double middle = 0.5 * (low + high);
+            if (CoverageAtScale(mip, cutoff, middle) <= limit)
+                low = middle;
+            else
+                high = middle;
+        }
+        return {low, high};
+    }
+
+    // The scale whose sampled coverage is nearest `target` among the uniform scales, a tie to the
+    // lower coverage; among the scales that give that coverage, the one nearest 1.
+    double ChooseAlphaScale(const MipLevelView& mip, float cutoff, double target)
+    {
+        // The run of scales with the highest coverage not above the target. Coverage at scale 0 is 0.
+        double belowLowest = 0.0, belowHighest = kMaxAlphaScale;
+        double belowCoverage = CoverageAtScale(mip, cutoff, kMaxAlphaScale);
+        if (belowCoverage > target)
+        {
+            const ScaleBracket step = StepAbove(mip, cutoff, target, 0.0, kMaxAlphaScale);
+            belowHighest = step.Low;
+            belowCoverage = CoverageAtScale(mip, cutoff, step.Low);
+            // The run with the lowest coverage above the target starts at the step.
+            const double aboveCoverage = CoverageAtScale(mip, cutoff, step.High);
+            if (aboveCoverage - target < target - belowCoverage)
+            {
+                double aboveHighest = kMaxAlphaScale;
+                if (CoverageAtScale(mip, cutoff, kMaxAlphaScale) > aboveCoverage)
+                    aboveHighest = StepAbove(mip, cutoff, aboveCoverage, step.High, kMaxAlphaScale).Low;
+                return std::clamp(1.0, step.High, aboveHighest);
+            }
+        }
+        if (CoverageAtScale(mip, cutoff, belowLowest) < belowCoverage)
+            belowLowest = StepAbove(mip, cutoff, std::nextafter(belowCoverage, 0.0), 0.0, belowHighest).High;
+        return std::clamp(1.0, belowLowest, belowHighest);
+    }
+
+    // A build without the encoder block-compresses no level, so it has no decoded level to judge.
+#if defined(GE_TEXTURE_COOK_ENCODER)
+    constexpr bool kJudgesDecodedBlocks = true;
+
+    void RoundTripBlock(const MipLevelView& level)
+    {
+        RoundTripBC7Block(level);
+    }
+#else
+    constexpr bool kJudgesDecodedBlocks = false;
+
+    void RoundTripBlock(const MipLevelView&)
+    {
+    }
+#endif
+
+    // The sampled coverage of a level of one block at `scale`, encoded and decoded.
+    double DecodedCoverageAtScale(const MipLevelView& mip, float cutoff, double scale)
+    {
+        std::array<uint8, kCompressionBlockSide * kCompressionBlockSide * 4> bytes{};
+        const AlphaScaleTable table = MakeAlphaScaleTable(scale);
+        std::copy(mip.Bytes.begin(), mip.Bytes.end(), bytes.begin());
+        for (size_t i = 3; i < mip.Bytes.size(); i += 4)
+            bytes[i] = table[bytes[i]];
+        const MipLevelView scaled{std::span(bytes).first(mip.Bytes.size()), mip.Width, mip.Height};
+        RoundTripBlock(scaled);
+        return SampledAlphaCoverage(scaled, MakeAlphaScaleTable(1.0), cutoff);
+    }
+
+    // One scale for each distinct scaled level of `mip`, in `scratch`: a scaled byte is
+    // round(alpha x scale), so the level changes only where alpha x scale crosses k + 0.5, and one
+    // scale between each pair of such crossings stands for all scales between them.
+    std::span<double> DistinctScales(const MipLevelView& mip, Memory::ScratchScope& scratch)
+    {
+        std::array<bool, 256> present{};
+        for (size_t i = 3; i < mip.Bytes.size(); i += 4)
+            present[mip.Bytes[i]] = true;
+        const size_t distinct = static_cast<size_t>(std::count(present.begin() + 1, present.end(), true));
+        const std::span<double> crossings = scratch.AllocateArrayForOverwrite<double>(distinct * 255 + 2);
+        size_t count = 0;
+        crossings[count++] = 0.0;
+        crossings[count++] = kMaxAlphaScale;
+        for (uint32 alpha = 1; alpha < 256; ++alpha)
+            if (present[alpha])
+                for (uint32 code = 1; code < 256; ++code)
+                    if (const double scale = (code - 0.5) / alpha; scale < kMaxAlphaScale)
+                        crossings[count++] = scale;
+        std::sort(crossings.begin(), crossings.begin() + count);
+        count = static_cast<size_t>(std::unique(crossings.begin(), crossings.begin() + count) - crossings.begin());
+        // Each scale lands where its lower crossing was, so the span is rewritten in place.
+        for (size_t i = 0; i + 1 < count; ++i)
+            crossings[i] = 0.5 * (crossings[i] + crossings[i + 1]);
+        crossings[count - 1] = kMaxAlphaScale;
+        return crossings.first(count);
+    }
+
+    // A level's scale, the coverage the rule gives it before encoding, and the coverage its decoded
+    // BC7 level keeps.
+    struct DecodedChoice
+    {
+        double Scale = 1.0;
+        double Rule = 0.0;
+        double Delivered = 0.0;
+    };
+
+    // The scale of a level of one block, among those that give `searched`'s coverage before
+    // encoding, whose decoded BC7 level keeps that coverage: the encoder moves alpha by a few
+    // codes, and in a level of one block no other block averages that move out. Nearest
+    // `searched` first, a tie to the smaller scale; every such scale is tried. When none
+    // keeps it, the try whose decoded coverage is nearest the rule's, a tie to the lower coverage.
+    DecodedChoice ChooseDecodedScale(const MipLevelView& mip, float cutoff, double searched)
+    {
+        const double rule = CoverageAtScale(mip, cutoff, searched);
+        if (!kJudgesDecodedBlocks)
+            return {searched, rule, rule};
+        DecodedChoice best{searched, rule, DecodedCoverageAtScale(mip, cutoff, searched)};
+        if (best.Delivered == rule)
+            return best;
+        Memory::ScratchScope scratch;
+        const std::span<double> scales = DistinctScales(mip, scratch);
+        const auto ruleEnd = std::partition(scales.begin(), scales.end(), [&mip, cutoff, rule](double scale) {
+            return CoverageAtScale(mip, cutoff, scale) == rule;
+        });
+        std::sort(scales.begin(), ruleEnd, [searched](double a, double b) {
+            const double toA = std::abs(a - searched), toB = std::abs(b - searched);
+            return toA != toB ? toA < toB : a < b;
+        });
+        const size_t tries = static_cast<size_t>(ruleEnd - scales.begin());
+        for (size_t i = 0; i < tries; ++i)
+        {
+            const double delivered = DecodedCoverageAtScale(mip, cutoff, scales[i]);
+            if (delivered == rule)
+                return {scales[i], rule, delivered};
+            const double distance = std::abs(delivered - rule), bestDistance = std::abs(best.Delivered - rule);
+            if (distance < bestDistance || (distance == bestDistance && delivered < best.Delivered))
+                best = {scales[i], rule, delivered};
+        }
+        return best;
+    }
+
     void PreserveMipAlphaCoverage(std::span<MipLevelView> chain, float cutoff)
     {
-        // The material discards alpha < cutoff: cutoff 0 already admits every
-        // texel, including transparent zero. UNORM8 conversion also defines 1.
-        uint32 passingByte = 0;
-        while (passingByte < 255 && static_cast<float>(passingByte) / 255.0f < cutoff)
-            ++passingByte;
-        if (passingByte == 0)
+        // The material discards alpha < cutoff: cutoff 0 admits every texel.
+        if (cutoff <= 0.0f)
             return;
-        const auto base = AlphaCounts(chain[0]);
-        const uint64 basePixels = static_cast<uint64>(chain[0].Width) * chain[0].Height;
-        uint64 basePassing = 0;
-        for (uint32 a = passingByte; a < 256; ++a) basePassing += base[a];
-
+        const double share = SampledAlphaCoverage(chain[0], MakeAlphaScaleTable(1.0), cutoff);
         for (size_t level = 1; level < chain.size(); ++level)
         {
             auto& mip = chain[level];
-            const auto histogram = AlphaCounts(mip);
-            const uint64 pixels = static_cast<uint64>(mip.Width) * mip.Height;
-            const auto error = [&](uint64 count) {
-                // Admission bounds each count to uint32, so products fit uint64.
-                const uint64 have = count * basePixels, want = basePassing * pixels;
-                return have > want ? have - want : want - have;
-            };
-            uint64 unscaledPassing = 0;
-            for (uint32 a = passingByte; a < 256; ++a) unscaledPassing += histogram[a];
-            double bestScale = 1.0;
-            uint64 bestError = error(unscaledPassing);
-            const auto consider = [&](uint64 count, double scale) {
-                const uint64 candidateError = error(count);
-                const double distortion = std::abs(scale - 1.0);
-                const double bestDistortion = std::abs(bestScale - 1.0);
-                if (candidateError < bestError ||
-                    (candidateError == bestError && (distortion < bestDistortion ||
-                     (distortion == bestDistortion && scale < bestScale))))
-                {
-                    bestError = candidateError;
-                    bestScale = scale;
-                }
-            };
-            // Coverage changes only when one of the 255 nonzero alpha bins
-            // crosses the quantized cutoff. Test each side of those boundaries,
-            // plus the already-tested identity; no repeated whole-image scans.
-            uint64 above = 0;
-            for (uint32 a = 255; a > 0; --a)
+            double scale = ChooseAlphaScale(mip, cutoff, share);
+            if (mip.Width <= kCompressionBlockSide && mip.Height <= kCompressionBlockSide)
             {
-                if (!histogram[a]) continue;
-                const double boundary = (static_cast<double>(passingByte) - 0.5) / a;
-                double before = boundary, after = boundary;
-                while (ScaleAlphaByte(a, before) >= passingByte)
-                    before = std::nextafter(before, 0.0);
-                while (ScaleAlphaByte(a, after) < passingByte)
-                    after = std::nextafter(after, std::numeric_limits<double>::infinity());
-                consider(above, before);
-                above += histogram[a];
-                consider(above, after);
+                const DecodedChoice choice = ChooseDecodedScale(mip, cutoff, scale);
+                // One level of one block is corrected per texture, so this logs at most once for it.
+                if (choice.Delivered != choice.Rule)
+                    Logger::Log::Info("Alpha coverage: BC7 keeps {} at the {}x{} level, where the rule gives {}: "
+                                      "no scale tried keeps the rule's value, so the nearest one ships",
+                                      choice.Delivered, mip.Width, mip.Height, choice.Rule);
+                scale = choice.Scale;
             }
-            if (bestScale == 1.0) continue;
-            std::array<uint8, 256> scaled{};
-            for (uint32 a = 0; a < 256; ++a) scaled[a] = ScaleAlphaByte(a, bestScale);
-            for (size_t i = 3; i < mip.Bytes.size(); i += 4) mip.Bytes[i] = scaled[mip.Bytes[i]];
+            if (scale == 1.0)
+                continue;
+            const AlphaScaleTable table = MakeAlphaScaleTable(scale);
+            for (size_t i = 3; i < mip.Bytes.size(); i += 4)
+                mip.Bytes[i] = table[mip.Bytes[i]];
         }
     }
 
@@ -1123,7 +1362,8 @@ namespace
 namespace
 {
     // The mip chain's input contract: valid coverage settings and, when coverage is on, one
-    // tightly packed RGBA8 base (`levelsHeld` == 1) and a natural mip count.
+    // tightly packed RGBA8 base (`levelsHeld` == 1) and a mip count within the kept chain, whose
+    // every level holds kSmallestCorrectedTexels or more (ComputeTextureCookMipCount).
     bool ValidateMipChainInputs(const MipLevelView& base, size_t levelsHeld, uint32 mipCount, bool isFloat,
                                 const TextureCookSettings& settings, std::string& error)
     {
@@ -1131,12 +1371,15 @@ namespace
             return false;
         if (!settings.PreserveAlphaCoverage)
             return true;
+        TextureCookSettings keptChain = settings;
+        keptChain.MipLimit = 0;
         const uint64 pixels = levelsHeld == 0 ? 0 : static_cast<uint64>(base.Width) * base.Height;
         if (levelsHeld != 1 || !pixels || pixels > std::numeric_limits<uint32>::max() || base.Width > INT_MAX ||
             base.Height > INT_MAX || pixels * 4 != base.Bytes.size() || mipCount == 0 ||
-            mipCount > ComputeTextureCookMipCount(base.Width, base.Height, TextureCookSettings{}))
+            mipCount > ComputeTextureCookMipCount(base.Width, base.Height, keptChain))
         {
-            error = "alpha coverage requires one valid tightly packed RGBA8 base and a natural mip count";
+            error = "alpha coverage requires one valid tightly packed RGBA8 base and a mip count no longer than "
+                    "its kept chain (ComputeTextureCookMipCount)";
             return false;
         }
         return true;
@@ -1220,7 +1463,7 @@ bool BuildTextureCookMipChain(std::vector<TextureCookMipLevel>& chain, uint32 mi
     }
     if (settings.PreserveAlphaCoverage)
     {
-        // Validation holds the chain to its natural count, at most kMaxMipLevels.
+        // Validation holds the chain to its kept count, at most kMaxMipLevels.
         MipChainStorage storage;
         PreserveMipAlphaCoverage(
             FillMipChainViews(storage, chain.size(), [&chain](uint32 level) { return ViewOf(chain[level]); }),
@@ -1536,9 +1779,10 @@ namespace
     // Encodes each level of `chain` into its place in `file`; an uncompressed chain is there
     // already. This check catches a cancel between levels; the band encode checks again
     // between block-row bands within a level, which bounds the wait on a large base level.
+    // `keepsAlpha` weights alpha in the levels of one block, as the coverage search judged them.
     bool EncodeLevels(std::span<const MipLevelView> chain, bool isFloat, TextureCookOutput output,
                       const Ktx2InPlaceWriter& file, std::string& outError,
-                      const std::function<bool()>& cancelRequested, TextureCookWorkers* workers)
+                      const std::function<bool()>& cancelRequested, TextureCookWorkers* workers, bool keepsAlpha)
     {
         for (uint32 level = 0; level < chain.size(); ++level)
         {
@@ -1549,7 +1793,8 @@ namespace
             }
             if (output != TextureCookOutput::Uncompressed &&
                 !CompressLevelInto(chain[level].Bytes, chain[level].Width, chain[level].Height, isFloat, output,
-                                   /*bandBlocks=*/0, file.Level(level), outError, cancelRequested, workers))
+                                   /*bandBlocks=*/0, file.Level(level), outError, cancelRequested, workers,
+                                   keepsAlpha))
                 return false;
         }
         return true;
@@ -1611,7 +1856,8 @@ namespace
         Ktx2InPlaceWriter file(outKtx2Bytes);
         return file.Begin(TextureCookOutput::BC4, false, false, levels[0].Width, levels[0].Height,
                           static_cast<uint32>(levels.size()), outError) &&
-               EncodeLevels(levels, false, TextureCookOutput::BC4, file, outError, cancelRequested, workers) &&
+               EncodeLevels(levels, false, TextureCookOutput::BC4, file, outError, cancelRequested, workers,
+                            /*keepsAlpha=*/false) &&
                file.Finish(outError);
     }
 
@@ -1743,7 +1989,10 @@ bool CookTexture(const uint8* srcBytes, size_t srcSize, std::string_view sourceN
     if (cookCompanion && !CookNormalVarianceCompanion(chain[0], mipCount, arena, *outVarianceCompanionKtx2,
                                                       outError, cancelRequested, workers))
         return DropCookOutputs(outKtx2Bytes, outVarianceCompanionKtx2);
-    if (!EncodeLevels(chain, isFloat, output, file, outError, cancelRequested, workers) || !file.Finish(outError))
+    // The levels of one block were judged as this encode decodes them.
+    if (!EncodeLevels(chain, isFloat, output, file, outError, cancelRequested, workers,
+                      inputs.Settings.PreserveAlphaCoverage) ||
+        !file.Finish(outError))
         return DropCookOutputs(outKtx2Bytes, outVarianceCompanionKtx2);
     return true;
 }

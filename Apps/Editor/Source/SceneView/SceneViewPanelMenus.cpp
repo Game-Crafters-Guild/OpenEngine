@@ -7,6 +7,7 @@
 
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Types/ColorUtils.h"
 #include "UI/ContextMenuLabels.h"
 #include "UI/EditorIcons.h"
 
@@ -86,8 +87,9 @@ std::vector<ContextMenuManipulator::Item> SceneViewPanel::BuildSelectToolMenuIte
                                          std::move(cbs));
              },
          .State = [] {
-             return ItemState{.ColorHex = ArgbToHexRGB(
-                                  Editor::SceneViewSettings::Get().GetMarqueeColor())};
+             return ItemState{.ColorHex = ColorUtils::FormatHexColor(
+                                  Editor::SceneViewSettings::Get().GetMarqueeColor(),
+                                  ColorUtils::HexColorForm::Rgb)};
          }});
 
     items.push_back({.Separator = true});
@@ -156,8 +158,9 @@ std::vector<ContextMenuManipulator::Item> SceneViewPanel::BuildSelectToolMenuIte
              },
          .State = [boxEnabled] {
              return ItemState{.Enabled = boxEnabled(),
-                              .ColorHex = ArgbToHexRGB(
-                                  Editor::SceneViewSettings::Get().GetSelectionBoxColor())};
+                              .ColorHex = ColorUtils::FormatHexColor(
+                                  Editor::SceneViewSettings::Get().GetSelectionBoxColor(),
+                                  ColorUtils::HexColorForm::Rgb)};
          }});
     items.push_back({.Path = "Selection Highlight/Bounding Box Settings/Thickness",
                      .IconPath = EditorIcons::kSplineCurve});
@@ -197,8 +200,9 @@ std::vector<ContextMenuManipulator::Item> SceneViewPanel::BuildSelectToolMenuIte
              },
          .State = [outlineEnabled] {
              return ItemState{.Enabled = outlineEnabled(),
-                              .ColorHex = ArgbToHexRGB(
-                                  Editor::SceneViewSettings::Get().GetSelectionOutlineColor())};
+                              .ColorHex = ColorUtils::FormatHexColor(
+                                  Editor::SceneViewSettings::Get().GetSelectionOutlineColor(),
+                                  ColorUtils::HexColorForm::Rgb)};
          }});
     items.push_back({.Path = "Selection Highlight/Outline Settings/Thickness",
                      .IconPath = EditorIcons::kSplineCurve});

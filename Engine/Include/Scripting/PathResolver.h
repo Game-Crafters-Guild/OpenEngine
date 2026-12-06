@@ -16,6 +16,17 @@ inline constexpr std::string_view kScriptsAssemblyFileName = "GameEngine.Scripts
 /// NuGet packages. The scripts' dependency context loads it; the export ships it.
 inline constexpr std::string_view kScriptDependenciesFolderName = "Dependencies";
 
+/// The name of the folder that holds compiled script assemblies.
+inline constexpr std::string_view kScriptAssembliesFolderName = "ScriptAssemblies";
+
+/// The folder the editor compiles a project's scripts into: <workspaceRoot>/ScriptAssemblies.
+/// The workspace root is the project folder. A development Player run finds the built
+/// assemblies here too.
+inline std::filesystem::path ProjectScriptAssembliesDirectory(const std::filesystem::path& workspaceRoot)
+{
+    return workspaceRoot / kScriptAssembliesFolderName;
+}
+
 /// Engine assemblies native code loads by file name from the engine managed directory:
 /// CoreBridge (the CLR entry point, ResolveCoreBridgeDll), HotReload (its runtimeconfig.json
 /// boots the CLR, ResolveHotReloadDll) and Scripting.Runtime (the GameSystem runner
@@ -30,13 +41,23 @@ inline constexpr std::array<std::string_view, 3> kHostLoadedEngineAssemblyFileNa
 /// The generated C# bindings of the engine's script API (Managed/Scripting.Bindings).
 inline constexpr std::string_view kScriptBindingsAssemblyFileName = "GameEngine.Scripting.Bindings.dll";
 
+/// The hand-written engine ABI that every script assembly compiles against.
+inline constexpr std::string_view kScriptingAbiAssemblyFileName = "GameEngine.Scripting.ABI.dll";
+
+/**
+ * @brief True when `assembly` was written before kScriptingAbiAssemblyFileName in
+ *        `engineManagedDirectory`: it was compiled against an older script API and can fail
+ *        to load. False when either file is missing.
+ */
+bool IsOlderThanScriptingAbi(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory);
+
 /// The assemblies scripts compile against, by file name: the generated bindings and the
 /// hand-written engine ABI surfaces, the editor's own (GameEngine.Editor.Scripting.ABI.dll)
 /// included. A list, not a pattern: a file the build no longer stages, left in an existing
 /// output folder, is never referenced or shipped. Compile-server requests carry it
 /// (ScriptSurfaceRequestField), so the server holds no copy.
 inline constexpr std::array<std::string_view, 5> kScriptSurfaceAssemblyFileNames = {
-    kScriptBindingsAssemblyFileName, "GameEngine.Scripting.ABI.dll", "GameEngine.ECS.ABI.dll",
+    kScriptBindingsAssemblyFileName, kScriptingAbiAssemblyFileName, "GameEngine.ECS.ABI.dll",
     "GameEngine.Platform.ABI.dll", "GameEngine.Editor.Scripting.ABI.dll"};
 
 /// True for an assembly of kScriptSurfaceAssemblyFileNames.

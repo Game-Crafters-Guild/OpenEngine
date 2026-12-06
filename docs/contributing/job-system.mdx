@@ -32,6 +32,7 @@ Tests and tools construct their own: `JobSystem::WorkStealingThreadPool pool(4);
 | N units claimed one at a time, an index range to split into chunks, or a range to sort | `ParallelFor` (units, or chunks with a `minBatchSize`) / `ParallelSort` | One slab run block + at most one batch of helper envelopes (min(workers, units − 1, 64)) at the start, and with `HelpersToKeepQueued` at most one more before each claim of the caller; 0 heap allocations per call | Blocks until done; legal on **any thread**, a worker included; the first exception a chunk threw is rethrown on the caller |
 | Per-task result, status, cancellation, or completion callbacks | `Submit(lambda)` → `TaskHandle` | under 1 µs in Release, exactly 1 heap alloc | `TryGetResult<T>`, `Wait`, `Cancel`, `OnComplete`/`OnFailure`, dependency-graph attachable |
 | Work whose thread waits on another process, the OS or a driver for most of its run (a compiler, cmake, a compile server) | `JobChannel::Submit(fn)`, or `JobChannel::Enqueue(fn)` for work that must never be dropped, on the owning service's channel (§12) | Runs on a blocking thread, never a compute worker; at most the channel's cap run at once, the rest wait in its FIFO and hold no thread | A `TaskHandle`, as `Submit(lambda)`: cancellable while queued, a `Submit(fn, deps)` dependency |
+| One job a key, where a newer request replaces a waiting one (a bake asked for again on each edit, a tile load) | `CoalescedJobs<Key, Result>`: `TakeFinished`, then `Request` and `Abort`, then `StartWaitingRequests` on every path out of the update (§5.1) | One `Submit` a started request | Each finished result once, on the caller; none for an aborted key |
 | Execution ordering between tasks (B runs after A) | `Submit(fn, deps)`: a callable and a span of dependency handles. A stateful job is a function object that holds its state as members | Graph node + TaskData; node erased eagerly at terminal | Dependents run only after every dependency is terminal; failure cascades to parked dependents; cancel cascades too |
 
 The timings in this table are the rounded measurements of [9. Performance reference](#9-performance-reference).
@@ -293,7 +294,7 @@ TaskHandle CreateCompletedHandle(T result);  // born-terminal handle carrying it
 
 // TaskHandle.h (the useful surface — there are NO public state mutators)
 bool IsValid() const;   bool IsDone() const;   bool IsCompleted() const;
-bool IsRunning() const; bool HasFailed() const;
+bool IsRunning() const; bool HasFailed() const; bool IsCancelled() const;
 String GetErrorMessage() const;
 template <typename T> bool TryGetResult(T& result) const;   // non-blocking
 void Wait();                                 // blocks calling thread until terminal
@@ -330,7 +331,7 @@ handle.Wait();
 - **Result typing:** the result rides in a `std::any`. `TryGetResult<T>` returns false both when the task is not `Completed` yet *and* on a type mismatch. Debug builds **assert on the mismatch** (task completed, a result exists, T does not match). Release returns false.
 - **No public mutators:** `SetResult`/`SetException`/`Mark*` are private: force-completing a handle from outside the pool races the worker's F12 arbitration CAS. A job publishes its result when its callable returns a value, and its failure when the callable throws.
 - **Already-available results:** if the value already exists (asset already loaded), do *not* submit a dummy task and force-complete it. That races the worker's status arbitration and is a contract violation. Use `CreateCompletedHandle(payload)`: born terminal with the payload bound at creation, waiters never block, `TryGetResult<T>` yields it immediately (T = the decayed argument type: match it to the polling side).
-- **Failure:** a throwing body flips the handle to `Failed` with the exception message in `GetErrorMessage()`. `OnFailure` callbacks fire. `HasFailed()` is true for both `Failed` and `Cancelled`.
+- **Failure:** a throwing body flips the handle to `Failed` with the exception message in `GetErrorMessage()`. `OnFailure` callbacks fire. `HasFailed()` is true only for `Failed`: a body that threw, or a dependent that a failed dependency cascaded to `Failed`. A canceled task reads `IsCancelled()`, and an empty handle reads `IsValid() == false`; neither reads `HasFailed()`.
 - **Result lifetime:** a finished task's result and callbacks live until its last handle is gone and the pool releases its own reference. An idle worker can keep up to 31 finished tasks until it next submits a task or its cleanup batch fills; the engine releases them when a native module unloads at hot reload (`ReleaseFinishedTasks`). A task that fails or is cancelled drops its `OnComplete` callbacks at that moment, unrun, and drops any `OnComplete` callback registered later. A job in a hot-reloadable native module can therefore return a value whose type the module defines. Release the module's handles before it unloads.
 
 ## 5. Cancellation: single-fire CAS arbitration
@@ -341,39 +342,29 @@ handle.Wait();
 
 :::
 
-- **Canceller wins → returns `true`:** the body *never* executes. Canceled callbacks (the `OnFailure` set) and waiter wakeups fire exactly once, inline on the canceling thread. The handle reads `IsDone() == true`, `HasFailed() == true`, `IsCompleted() == false`. For dependency-managed tasks, parked payloads are retired and pending dependents cascade to `Cancelled`.
+- **Canceller wins → returns `true`:** the body *never* executes. Canceled callbacks (the `OnFailure` set) and waiter wakeups fire exactly once, inline on the canceling thread. The handle reads `IsDone() == true`, `IsCancelled() == true`, `HasFailed() == false`, `IsCompleted() == false`. For dependency-managed tasks, parked payloads are retired and pending dependents cascade to `Cancelled`.
 - **Worker wins → returns `false`:** the task is Running or already terminal. A running task **completes normally** and its callbacks fire with its actual outcome, never the cancellation path. Canceled callbacks and the body are mutually exclusive by construction.
 - **Every handle path is cancellable**, including plain `Submit(lambda)`.
 - **Destruction latency (F14):** a won Cancel does not free the queued envelope. It is destroyed when a worker dequeues it and loses the arbitration. Captured resources in a canceled closure live until then. Do not capture things whose destruction is time-critical.
 - **Fire-and-forget and JobCounter tasks are not cancellable**: no handle, no status to arbitrate. If you need cancel, you need `Submit`.
 
-### 5.1. The cancel-on-supersede pattern (hot reload / streaming)
+### 5.1. One job a key, the newest request wins (hot reload / streaming)
 
-The typical customer: a newer request makes the in-flight one worthless (`TileStreamingManager` is the in-tree example, pinned by `Tests/Jobs/CancellationAndShutdownTests.cpp`).
+The typical customer: a newer request makes the one before it worthless (a bake asked for again on each edit, a tile asked for again while it loads). `JobSystem::CoalescedJobs<Key, Result>` (`JobSystem/CoalescedJobs.h`) owns that rule. At most one job runs a key. A request for a key whose job runs waits, and a newer request replaces it before its inputs are built. Each finished result is delivered once, on the caller. `TerrainModifierSystem`'s grass compose is the in-tree example, pinned by `Engine/Modules/JobSystem/Tests/CoalescedJobsTests.cpp`.
 
-```cpp title="Cancel on supersede"
-void RequestTile(TileKey key)
-{
-    if (m_InFlight.IsValid())
-    {
-        m_InFlight.Cancel();
-        // true  -> old body never runs; nothing to clean up.
-        // false -> old job is running or already done; it will complete
-        //          normally. The generation check below defuses its result.
-    }
-
-    const uint64_t gen = ++m_Generation;
-    m_InFlight = pool.Submit([this, gen, key]
-    {
-        TileData data = LoadTile(key);
-        ApplyTileIfCurrent(gen, std::move(data));   // zombie-completion guard
-    });
-}
+```cpp title="One job a key"
+// Once an update, in this order.
+m_Jobs.TakeFinished([&](const TileKey& key, TileResult&& result) { Apply(key, std::move(result)); });
+for (const TileKey& key : changedTiles)
+    m_Jobs.Request(pool, key, [this, key] { return BuildTileJob(key); }); // inputs built here, on the caller
+m_Jobs.StartWaitingRequests(); // on every path out of the update
 ```
+
+A waiting request does not stop the job that runs: that job's result is still delivered, and the waiting request starts after it. `Abort(key)` is for a result that must never land: it drops the key's waiting request and flags the running job, which reads the flag to stop early, and whose result is then not delivered.
 
 :::caution
 
-Because a running task always completes, **Cancel alone is an optimization, not a correctness mechanism**. Pair it with an application-side supersede guard (generation counter, key compare) so a completion that lost the race cannot overwrite newer state.
+Because a running task always completes, **Cancel alone is an optimization, not a correctness mechanism**. `CoalescedJobs` carries the guard: an aborted key delivers nothing. Code that calls `Submit` and `Cancel` by hand (`TileStreamingManager` still does, pinned by `Tests/Jobs/CancellationAndShutdownTests.cpp`) pairs the cancel with its own supersede guard (generation counter, key compare) so a completion that lost the race cannot overwrite newer state.
 
 :::
 
@@ -413,8 +404,8 @@ class CompressJob
     void operator()() const
     {
         // Runs only after decode is terminal: read its outcome through its handle.
-        // A throw marks this job's handle Failed.
-        if (m_CancelRequested->load() || m_Decode.HasFailed())
+        // A decode that did not complete failed or was canceled. A throw marks this job's handle Failed.
+        if (m_CancelRequested->load() || !m_Decode.IsCompleted())
         {
             throw std::runtime_error("compress skipped");
         }
@@ -458,15 +449,17 @@ Plain `Submit(lambda)` tasks do not register in the graph (that keeps them at 1 
 
 | Path | Racing `Shutdown()` | After `Shutdown()` returned |
 |---|---|---|
-| `Submit` (with or without dependencies) | F13a gate: returns an **invalid handle**, callable never runs. If the submit passed the gate concurrently, it re-checks after publish (F13e) and cancels its own task: the handle is valid but terminal (`Cancelled`); `Wait()` always returns. | Invalid handle; callable never runs. Check `IsValid()` if you submit near teardown. |
+| `Submit` (with or without dependencies) | F13a gate: returns an **invalid handle**, callable never runs. If the submit passed the gate concurrently, it re-checks after publish (F13e) and cancels its own task: the handle is valid but terminal (`Cancelled`); `Wait()` always returns. | Invalid handle; callable never runs. |
 | `EnqueueWork` / `EnqueueWorkBatch` | F13c: **never drops work.** If shutdown is detected after the publish, the caller self-drains the queues (bare tasks execute inline, handle/graph tasks are canceled). | Runs **synchronously on the calling thread**. Every callable runs exactly once: on a worker, in the drain, or on the caller. |
 | `JobChannel::Submit` / `JobChannel::Enqueue` | `Submit`: gated like `Submit`; a channel submit that passed the gate concurrently returns a handle that reads `Cancelled`. `Enqueue`: never dropped; handed back to the caller and run there. | `Submit`: invalid handle, the job never runs. `Enqueue`: runs synchronously on the calling thread. |
 | `Run(fn, counter)` | Inherits F13c via its visit: never dropped, the counter always drains, `Wait(counter)` always returns. | `fn` runs synchronously on the calling thread; counter drains. |
 | `ParallelFor` / `ParallelSort` | No helper is published once shutdown is requested, and none re-publishes itself after it: the caller runs every unit left. A helper already queued runs in the drain or on a worker; it finds the run closed and ends, or claims a unit and finishes it, and the caller returns once no unit is in progress. | Every unit runs on the caller. |
 
+Check `!IsValid() || IsCancelled()` if you submit near teardown.
+
 :::tip
 
-Practical upshot: teardown-adjacent code does not need its own "is the pool alive" ceremony. Fire-and-forget and fork-join degrade to synchronous execution. Handle-based code must tolerate `Cancelled` outcomes and invalid handles.
+Practical upshot: teardown-adjacent code does not need its own "is the pool alive" ceremony. Fire-and-forget and fork-join degrade to synchronous execution. Handle-based code must tolerate `Cancelled` outcomes and invalid handles: unlike `Run` and `EnqueueWork`, `Submit` never runs the callable on the caller. A `Submit` caller that needs the work done checks `!IsValid() || IsCancelled()` and runs it itself.
 
 :::
 
@@ -474,7 +467,7 @@ Practical upshot: teardown-adjacent code does not need its own "is the pool aliv
 
 :::danger[Blocking I/O in jobs]
 
-A job doing blocking file/network I/O parks a worker for the full I/O latency. A handful of these starve the entire pool (the editor default is one pool for everything). Asset loading has dedicated reader threads (`AssetIOService`, `Engine/Include/Assets/AssetIOService.h`). Route disk/network work there and use the pool for CPU work. Work that waits on another process (a build, a compile, a tool) goes on a `JobChannel` (§12). The same applies to `std::this_thread::sleep_for` and long lock waits inside job bodies.
+A job doing blocking file/network I/O parks a worker for the full I/O latency. A handful of these starve the entire pool (the editor default is one pool for everything). A read of a file, a byte range or to its end, goes to the engine's file read queue (`FileSystem::FileReadQueue`, `EngineCore::GetFileReadQueue()`): it reads on the `File reads` channel's blocking threads (§12) at a job priority, with a cancel flag, and runs a continuation on the pool. Terrain page streaming reads its store pages there, and asset loads read their files there too (`AssetIOService`, `Engine/Include/Assets/AssetIOService.h`). Use the pool for the CPU work that follows a read. Work that waits on another process (a build, a compile, a tool) goes on a `JobChannel` (§12). The same applies to `std::this_thread::sleep_for` and long lock waits inside job bodies.
 
 :::
 
@@ -596,11 +589,11 @@ pool.Submit([] { /* runs after the build */ }, std::span<const JobSystem::TaskHa
 m_Removals.Enqueue([root] { std::filesystem::remove_all(root); });
 ```
 
-- **Threads.** Blocking threads are created on a channel's first dispatch, up to the sum of the registered channels' caps and never above the budget the pool was constructed with (the engine passes `Platform::BlockingThreadBudget()`: 64 on desktop, 1 on the threaded web build), and are never retired. They run channel jobs only, never compute work, and never touch the compute workers' wake protocol. They are named `Job Blocking #k` in a debugger or a profiler.
+- **Threads.** Blocking threads are created on a channel's first dispatch, up to the sum of the registered channels' caps and never above the budget the pool was constructed with (the engine passes `Platform::BlockingThreadBudget()`: 64 on desktop, 2 on the threaded web build), and are never retired. They run channel jobs only, never compute work, and never touch the compute workers' wake protocol. They are named `Job Blocking #k` in a debugger or a profiler.
 - **The cap.** At most `MaxRunning` jobs of the channel run at once. The rest wait in the channel's FIFO and hold no thread. A queued job starts when a running job of the same channel ends, in submission order.
 - **Two ways in, one FIFO.** `Submit` is for jobs a quit may abandon: it returns a handle, and a queued `Submit` job is cancelled when its channel is destroyed or the pool shuts down. `Enqueue` is fire-and-forget and **never dropped** (the `EnqueueWork` contract): use it for work that must happen once it was asked for, and for jobs whose scope guards release a counter someone waits on. A throw in an `Enqueue` job is logged and swallowed, as for `EnqueueWork`. Both share the channel's cap and FIFO order.
 - **The handle.** `Submit` returns a `TaskHandle` with the same semantics as `pool.Submit(lambda)`: `Cancel()` wins while the job is queued (the job never runs and its slot is never taken), a throw fails the handle with the exception's message, a non-void job's value is read with `TryGetResult<T>`, and the handle is a dependency of `Submit(fn, deps)`. A callback registered before the job ends runs on the blocking thread that ran it; one registered after runs at once on the registering thread.
-- **Waits.** A channel job may wait on a compute handle. `TaskHandle::Wait()` is not asserted on a blocking thread. It must **never wait on a job of its own channel**: with a cap of 1 that wait never returns. A wait on **another channel's job** needs a free blocking thread for that job, which holds only while the pool's budget covers the sum of the registered channels' caps. Below that, the waiter can hold the last blocking thread and the job it waits on never starts. On the threaded web build the budget is 1, so there **no channel job may wait on another channel's job**.
+- **Waits.** A channel job may wait on a compute handle. `TaskHandle::Wait()` is not asserted on a blocking thread. It must **never wait on a job of its own channel**: with a cap of 1 that wait never returns. A wait on **another channel's job** needs a free blocking thread for that job, which holds only while the pool's budget covers the sum of the registered channels' caps. Below that, the waiter can hold the last blocking thread and the job it waits on never starts. On the threaded web build the budget is 2, below the sum of the channels' caps, so there **no channel job may wait on another channel's job**.
 - **The cap is not a lock.** It bounds concurrency until the pool's shutdown gate. Do not use a cap of 1 as mutual exclusion over shared state. Guard shared state with its own mutex.
 - **Destroying a channel** cancels its queued `Submit` jobs and hands its queued `Enqueue` jobs, in order, to the blocking threads, where they run with no cap on the threads that already exist. Its running jobs finish and keep the channel's internal state alive until they do. Destroy it before the pool: the pool's destructor asserts that no channel is still registered.
 - **Shutdown.** After `Shutdown()` has started, `Submit` returns an invalid handle and the job never runs, and `Enqueue` runs the job on the calling thread. A `Submit` that passed the gate concurrently returns a handle that reads `Cancelled`, an `Enqueue` that did runs on its caller. The drain (§7) cancels every queued `Submit` job, across every channel, before it runs any queued `Enqueue` job on the thread that called `Shutdown()`. A job that finishes after the gate starts nothing more from its channel's FIFO.
@@ -614,6 +607,7 @@ The engine's channels:
 | `Native module builds` | `NativeScriptManager` | 1 | The cmake configure and build of the stale native modules, one job per batch. |
 | `MSVC detection` | `MsvcToolchain` | 1 | The one-time fast-build toolchain detection (vswhere, vcvars; a PATH scan for Ninja off Windows). |
 | `Engine startup` | `EngineCore` (`GetStartupChannel()`) | 2 | One-time startup loads that wait on the disk or a device: the audio device open (where the joining thread may block; on the browser main thread it runs inline on first use) and the editor's shader package preload. |
+| `File reads` | `EngineCore` (`GetFileReadQueue()`, a `FileSystem::FileReadQueue`) | 2 | Reads of files, a byte range or to the end of the file (`FileRead::kToEnd`), one job per submitted batch, Awaited batches first, then Normal, then Background: the store page reads of terrain page streaming (Background) and the UI's font file reads (`Engine::UI::FontResolver`, Normal). `Enqueue`: a batch is never dropped. A read that has not started when its cancel flag is set, the queue is destroyed or the pool shuts down ends `Cancelled`, and the batch's continuation still runs once. |
 | `Terrain bake store` | `TerrainService` (one per process) | 1 | A save's terrain bake-cache copy, writes, and prune. The cap of 1 schedules one store at a time across every world; it is not a lock, so a caller that needs mutual exclusion takes its own. |
 | `Tree removals` | `FileSystem::TreeRemoval` | 1 | `Enqueue`: the removal of a directory tree the user deleted (the project picker's project removal); never dropped. |
 | `Polyhaven` | the editor's `PolyhavenDownloadManager` | 4 | Every Polyhaven network transfer in the editor: the placeholder downloads and the Assets browser's listing, category, thumbnail, and download fetches, reached through the editor context. Queued transfers are cancelled at quit. |
@@ -657,7 +651,7 @@ size_t count = pool.SnapshotOccupancy(threads);   // workers first, then blockin
 - **The class a body runs as comes from where it was dequeued:** the Normal lane (global queue, local queues, steal ring), the Awaited lane or the Background lane on a worker, its channel on a blocking thread, the class given at publish on an inline pool, the lane or channel it was queued in when the shutdown drain runs it. A participating `Wait` runs a tagged job as the waiter's own class, and a `ParallelFor` caller runs its units as its own class (Normal outside a body). `IsExecutingJob()` answers whether the calling thread is inside any of these bodies.
 - **Inline pools** (0 workers) have no threads, so they report no occupancy and zero traffic.
 
-Two consumers ship with it. The editor's `get_job_system` debug method (MCP tool and `node mcp/ge.mjs get_job_system`) returns the statistics as JSON, the instrument for any live check of the pool: which thread holds a long job, which lane or channel is backed up, how many blocking threads exist. The editor's main-thread hang watchdog adds every pool thread's occupancy to each stall report beside the main thread's stack, for example `Job Worker #3: Background for 2.4s` or `Job Blocking #0: Script compiles for 12.0s`. Teardown reports leave it out, because teardown destroys the pool.
+Two consumers ship with it. The editor's `get_job_system` debug method (MCP tool and `node mcp/ge.mjs get_job_system`) returns the statistics as JSON, the instrument for any live check of the pool: which thread holds a long job, which lane or channel is backed up, how many blocking threads exist. The editor's main-thread hang watchdog adds every pool thread's occupancy to each stall line, for example `Job Worker #3: Background for 2.4s` or `Job Blocking #0: Script compiles for 12.0s`. On Windows, the next `[HangWatchdog]` line holds the main thread's stack. Teardown reports leave the occupancy out, because teardown destroys the pool.
 
 ### 13.1. The ECS wave trace and publish attribution
 

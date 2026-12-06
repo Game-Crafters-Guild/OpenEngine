@@ -1,4 +1,6 @@
-// The allocation cost of a mouse click, measured rather than argued.
+// The allocation cost of a mouse click, measured rather than argued. The AThreadsFirst tests compare
+// a thread's first hover, scroll, key, focus and Update work with the same work on a second manager,
+// so a per-thread container on those paths that keeps its memory shows as extra allocations.
 //
 // THE CONTRACT this inherits: the #1089 transition queue's own test measured
 // "zero per-event heap allocation" as the pending vector's CAPACITY holding
@@ -29,6 +31,9 @@
 #include "UIRgTestHarness.h"
 
 #include "Memory/AllocationCountScope.h"
+#include "Memory/StatsSnapshot.h"
+#include "UI/Parsers/CSSParser.h"
+#include "UI/UIStyle.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -308,6 +313,7 @@ struct DeepChainFixture
 
     std::unique_ptr<Rendering::IDevice> Dev;
     std::unique_ptr<UIManager> Ui;
+    UIElement* Leaf = nullptr;
 
     bool Init()
     {
@@ -337,6 +343,7 @@ struct DeepChainFixture
             child->AddClass("c");
             leaf->AddChild(std::move(child));
         }
+        Leaf = leaf.get();
         parent->AddChild(std::move(leaf));
         root->AddChild(std::move(head));
         auto shallow = std::make_unique<UIElement>();
@@ -346,8 +353,8 @@ struct DeepChainFixture
         Ui = std::make_unique<UIManager>(Dev.get());
         Ui->SetRoot(std::move(root));
 
-        // This suite pins the dispatch sites only. The cascade keeps its own per-thread scratch, so
-        // #shallow has as many properties as a hovered .n box, and Init grows that scratch first.
+        // The cascade keeps its own per-thread scratch, so #shallow has as many properties as a
+        // hovered .n box, and Init grows that scratch first.
         const auto css = std::filesystem::temp_directory_path() / "ui_mouse_dispatch_deep_chain.css";
         {
             std::ofstream f(css);
@@ -388,6 +395,13 @@ struct DeepChainFixture
         Ui->OnScroll(0.0f, -1.0f);
         Ui->OnKey(65, 1, 0);
         Ui->OnKey(65, 0, 0);
+    }
+
+    // Focuses the leaf, so the next Update builds a :focus-within chain from the leaf to the root.
+    void FocusLeaf()
+    {
+        Ui->FocusElement(Leaf);
+        Ui->Update(0.0f, /*interactive=*/true);
     }
 };
 
@@ -437,4 +451,147 @@ TEST(UIMouseDispatchAllocationTests, AThreadsFirstDeepScrollAndKeyAllocateNoMore
     EXPECT_EQ(firstCount, secondCount)
         << "the first deep scroll and key on this thread allocated more than the same events on a second "
            "manager; a per-thread bubble chain grew to the chain";
+}
+
+// Each Update builds the :focus-within chain from the focused element to the root in a scope. Two identical
+// managers focus their leaf in turn, so the counts differ only by what the thread kept from the first.
+TEST(UIMouseDispatchAllocationTests, AThreadsFirstDeepFocusAllocatesNoMoreThanItsNext)
+{
+    DeepChainFixture first;
+    DeepChainFixture second;
+    if (!first.Init() || !second.Init())
+        GTEST_SKIP() << "headless device or stylesheet unavailable";
+
+    const size_t firstCount = AllocationsOver([&] { first.FocusLeaf(); });
+    const size_t secondCount = AllocationsOver([&] { second.FocusLeaf(); });
+
+    EXPECT_GT(firstCount, 0u) << "control: a first focus on a new manager allocates its own state";
+    EXPECT_EQ(firstCount, secondCount)
+        << "the first deep focus on this thread allocated more than the same focus on a second manager; "
+           "a per-thread container on the focus path grew to the chain";
+}
+
+namespace
+{
+
+// A root with one child that has its own stylesheet. Init updates that shape once, so the cascade's
+// per-thread scratch does not grow when AddChildren adds more children of the same shape.
+struct LocalSheetRowFixture
+{
+    // Earlier tests grow a per-thread child stack to less than twice kLeafChildren, so a row this wide
+    // still needs one more growth step, whatever the test order.
+    static constexpr int kChildren = 2 * DeepChainFixture::kLeafChildren;
+
+    std::unique_ptr<Rendering::IDevice> Dev;
+    std::unique_ptr<UIManager> Ui;
+    UIElement* Root = nullptr;
+    StylesheetHandle LocalSheet;
+
+    bool Init()
+    {
+        Dev = MakeHeadlessDevice();
+        if (!Dev)
+            return false;
+        UIRegistration::RegisterBuiltInControls();
+
+        Stylesheet sheet;
+        if (!UIParsing::CSSParser::ParseStylesFromString(".item { width: 4px; height: 4px; background-color: #405060; }", sheet))
+            return false;
+        LocalSheet = std::make_shared<Stylesheet>(std::move(sheet));
+
+        auto root = std::make_unique<UIElement>();
+        root->SetId("root");
+        Root = root.get();
+        Ui = std::make_unique<UIManager>(Dev.get());
+        Ui->SetRoot(std::move(root));
+        AddChildren(1);
+        return true;
+    }
+
+    // Adds count children that each carry the local sheet, so each one gets its own merged sheet set.
+    void AddChildren(int count)
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            auto child = std::make_unique<UIElement>();
+            child->AddClass("item");
+            child->AddStylesheet(LocalSheet);
+            Root->AddChild(std::move(child));
+        }
+        Ui->Update(0.0f, /*interactive=*/false);
+    }
+
+    // Adds one child that carries count copies of the local sheet, so its one merged set has count sheets.
+    void AddChildWithSheets(int count)
+    {
+        auto child = std::make_unique<UIElement>();
+        child->AddClass("item");
+        for (int i = 0; i < count; ++i)
+            child->AddStylesheet(std::make_shared<Stylesheet>(*LocalSheet));
+        Root->AddChild(std::move(child));
+        Ui->Update(0.0f, /*interactive=*/false);
+    }
+};
+
+// Allocations of every thread's scratch that went through a scope that was not the innermost one.
+std::uint64_t OutOfOrderScratchAllocations()
+{
+    std::uint64_t total = 0;
+    for (const Memory::StatsEntry& entry : Memory::SnapshotStats())
+    {
+        if (entry.Kind == Memory::StatsKind::Scratch)
+            total += entry.OutOfOrder;
+    }
+    return total;
+}
+} // namespace
+
+// Each Update keeps its sheet-set table and the Yoga build's child stack on one scope. Two identical
+// managers add the same row of children with local sheets in turn, so the counts differ only by what the
+// thread kept from the first. The sheet-handle table stays per thread, so one large set grows it first.
+TEST(UIMouseDispatchAllocationTests, AThreadsFirstWideLocalSheetRowAllocatesNoMoreThanItsNext)
+{
+    LocalSheetRowFixture first;
+    LocalSheetRowFixture second;
+    if (!first.Init() || !second.Init())
+        GTEST_SKIP() << "headless device or stylesheet unavailable";
+    {
+        LocalSheetRowFixture warm;
+        if (!warm.Init())
+            GTEST_SKIP() << "headless device or stylesheet unavailable";
+        warm.AddChildWithSheets(8 * LocalSheetRowFixture::kChildren);
+    }
+    const std::uint64_t outOfOrderBefore = OutOfOrderScratchAllocations();
+
+    const size_t firstCount = AllocationsOver([&] { first.AddChildren(LocalSheetRowFixture::kChildren); });
+    const size_t secondCount = AllocationsOver([&] { second.AddChildren(LocalSheetRowFixture::kChildren); });
+
+    EXPECT_GT(firstCount, 0u) << "control: new children allocate their own state";
+    EXPECT_EQ(firstCount, secondCount)
+        << "the first wide row on this thread allocated more than the same row on a second manager; "
+           "a per-thread table on the Update path grew to the row";
+    EXPECT_EQ(OutOfOrderScratchAllocations(), outOfOrderBefore)
+        << "an Update table grew while a nested scope was open, so it grew on the heap";
+}
+
+// A frame in which nothing changed takes the idle gate. The work before that gate runs on every
+// frame, so it must ask for no memory: a per-frame request there is paid by every idle UI.
+TEST(UIMouseDispatchAllocationTests, ASteadyUpdateAsksForNoMemory)
+{
+    ClickFixture f;
+    if (!f.Init())
+        GTEST_SKIP() << "Device init failed";
+    for (int i = 0; i < 4; ++i)
+        f.Ui->Update(0.0f, /*interactive=*/false);
+
+    constexpr int kFrames = 16;
+    size_t count = 0;
+    {
+        const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+        for (int i = 0; i < kFrames; ++i)
+            f.Ui->Update(0.0f, /*interactive=*/false);
+        count = probe.Count();
+    }
+    EXPECT_EQ(count, 0u) << "a UI in which nothing changed asked for memory " << count << " times over "
+                         << kFrames << " frames";
 }

@@ -75,8 +75,8 @@ TEST_F(LogChannelTest, HeaderChannelIsOneChannelInEveryTranslationUnit)
 {
     EXPECT_EQ(&QuietTestLogInSecondUnit(), &QuietTestLog());
 
-    Log::SetChannelLevel(QuietTestLog().Index, LogLevel::Debug);
-    LogDebugInSecondUnit(5);
+    Log::SetChannelLevel(QuietTestLog().Index, LogLevel::Info);
+    LogInfoInSecondUnit(5);
     Log::SetChannelLevel(QuietTestLog().Index, std::nullopt);
     Log::Flush();
 

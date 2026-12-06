@@ -58,3 +58,15 @@
 #elif defined(__clang__) || defined(__GNUC__)
 #  pragma GCC diagnostic pop
 #endif
+
+namespace GameEngine
+{
+// Looks up a built-in struct id in the parser's memory table so callers outside
+// this translation unit (where fbtBinTables is only forward-declared) do not
+// have to re-parse the SDNA table.
+FBTtype FindBlendMemoryTypeId(fbtFile& file, const char* name)
+{
+    fbtBinTables* memoryTable = file.getMemoryTable();
+    return (memoryTable && name) ? memoryTable->findTypeId(name) : static_cast<FBTtype>(-1);
+}
+} // namespace GameEngine

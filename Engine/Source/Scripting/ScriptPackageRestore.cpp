@@ -3,9 +3,9 @@
 #include "ScriptPackageRestoreInternal.h"
 #include "ScriptsProjectFileInternal.h"
 
-#include "AssetCore/SharedFileRead.h"
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Engine/Build/DotnetHost.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Platform/Process.h"
 #include "Scripting/ScriptTargetFramework.h"

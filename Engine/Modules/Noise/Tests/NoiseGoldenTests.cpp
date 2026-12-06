@@ -26,17 +26,18 @@ constexpr uint64_t kGoldenGradientNoise2DDerivatives = 0xD2F326354D5CF97Full;
 constexpr uint64_t kGoldenFBMNoise2D = 0x3EB360D743C3543Dull;
 constexpr uint64_t kGoldenFBMNoise2DDerivatives = 0x9A5F8CAB75F39231ull;
 
+// The shared module at a lattice coordinate with base cell 0, and at a point in a frame with anchor 0.
 struct SharedModule
 {
     static float Gradient(float x, float z, uint32_t seed)
     {
-        return GradientNoise2D(x, z, seed);
+        return GradientNoise2D(NoiseLatticeCoordinate2D{0, 0, x, z}, seed);
     }
 
     static void GradientWithDerivatives(float x, float z, uint32_t seed, float& value, float& dx,
                                         float& dz)
     {
-        const NoiseSample s = GradientNoise2DWithDerivatives(x, z, seed);
+        const NoiseSample s = GradientNoise2DWithDerivatives(NoiseLatticeCoordinate2D{0, 0, x, z}, seed);
         value = s.Value;
         dx = s.DValueDX;
         dz = s.DValueDZ;
@@ -45,15 +46,16 @@ struct SharedModule
     static float FBM(float x, float z, float frequency, float amplitude, uint32_t octaves,
                      uint32_t seed, float lacunarity, float persistence)
     {
-        return FBMNoise2D(x, z, frequency, amplitude, octaves, seed, lacunarity, persistence);
+        return FBMNoise2D(NoiseFramePoint2D{{0.0f, 0.0f}, {x, z}}, frequency, amplitude, octaves, seed, lacunarity,
+                          persistence);
     }
 
     static void FBMWithDerivatives(float x, float z, float frequency, float amplitude,
                                    uint32_t octaves, uint32_t seed, float lacunarity,
                                    float persistence, float& value, float& dx, float& dz)
     {
-        const NoiseSample s = FBMNoise2DWithDerivatives(x, z, frequency, amplitude, octaves, seed,
-                                                        lacunarity, persistence);
+        const NoiseSample s = FBMNoise2DWithDerivatives(NoiseFramePoint2D{{0.0f, 0.0f}, {x, z}}, frequency, amplitude,
+                                                        octaves, seed, lacunarity, persistence);
         value = s.Value;
         dx = s.DValueDX;
         dz = s.DValueDZ;
@@ -141,20 +143,21 @@ TEST(NoiseGolden, DerivativeCarryingSampleValueMatchesThePlainValue)
         for (int j = 0; j < kCoordSteps; ++j)
         {
             const float z = kCoordOrigin + static_cast<float>(j) * kCoordStepZ;
-            EXPECT_EQ(GradientNoise2DWithDerivatives(x, z, 1337u).Value,
-                      GradientNoise2D(x, z, 1337u));
+            const NoiseLatticeCoordinate2D coordinate{0, 0, x, z};
+            EXPECT_EQ(GradientNoise2DWithDerivatives(coordinate, 1337u).Value, GradientNoise2D(coordinate, 1337u));
         }
     }
 }
 
 TEST(NoiseGolden, OctaveCountIsClampedToTheModuleBound)
 {
-    const float clamped = FBMNoise2D(1.5f, -2.25f, 0.1f, 1.0f, kMaxOctaves, 7u, 2.0f, 0.5f);
-    const float absurd = FBMNoise2D(1.5f, -2.25f, 0.1f, 1.0f, 4096u, 7u, 2.0f, 0.5f);
+    const NoiseFramePoint2D point{{0.0f, 0.0f}, {1.5f, -2.25f}};
+    const float clamped = FBMNoise2D(point, 0.1f, 1.0f, kMaxOctaves, 7u, 2.0f, 0.5f);
+    const float absurd = FBMNoise2D(point, 0.1f, 1.0f, 4096u, 7u, 2.0f, 0.5f);
     EXPECT_EQ(clamped, absurd);
 }
 
 TEST(NoiseGolden, ZeroOctavesSumsNothing)
 {
-    EXPECT_EQ(FBMNoise2D(1.5f, -2.25f, 0.1f, 1.0f, 0u, 7u, 2.0f, 0.5f), 0.0f);
+    EXPECT_EQ(FBMNoise2D(NoiseFramePoint2D{{0.0f, 0.0f}, {1.5f, -2.25f}}, 0.1f, 1.0f, 0u, 7u, 2.0f, 0.5f), 0.0f);
 }

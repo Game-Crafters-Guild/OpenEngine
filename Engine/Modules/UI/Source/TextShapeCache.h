@@ -1,8 +1,14 @@
 #pragma once
 
 #include "UI/ITextMeasurable.h"
+#include "UI/ResolvedStyle.h"
+#include "Mathematics/Interpolation.h"
 #include "Rendering/Text/FontAtlas.h"
+#include "Rendering/Text/TextLayout.h"
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <span>
 #include <vector>
 
 namespace GameEngine {
@@ -19,6 +25,9 @@ struct ITextMeasurable::TextShapeCache {
         // device pixel; a per-glyph round would shred the run instead, because
         // Glyphs[i].y is that glyph's quad top, not the shared baseline.
         float BaselineY = 0.0f;
+        // The bytes of the text the line shows, [ByteStart, ByteEnd).
+        size_t ByteStart = 0;
+        size_t ByteEnd = 0;
     };
 
     uint64_t Key = 0;
@@ -37,11 +46,9 @@ struct ITextMeasurable::TextShapeCache {
     // GPU re-upload through a JobSystem worker via EmitGlyphRun.
     bool HasColorGlyphs = false;
     int ActualLineCount = 1;
-    // "…" shaped with this cache's font/size/color, for text-overflow:
-    // ellipsis on a single-line run. Shaped at cache build (UI thread — the
-    // atlas mutates) so a clipped emission on any thread is a pure lookup.
-    // Empty when the style did not ask for ellipsis; the ellipsis flag is
-    // folded into Key, so a style flip rebuilds the cache.
+    // "…" in this cache's font, size and color, for text-overflow: ellipsis or ellipsis-middle. Shaped
+    // on the UI thread at cache build, so emission on any thread only reads it. Empty when the style
+    // cuts no text; that flag is part of Key.
     std::vector<Rendering::Text::FontAtlas::GlyphPlacement> EllipsisGlyphs;
     float EllipsisWidth = 0.0f;
     // Whether the most recent emission actually truncated the run. Stamped by
@@ -58,5 +65,158 @@ struct ITextMeasurable::TextShapeCache {
     // clip slot before any worker emits and must reproduce the same shape.
     std::atomic<bool> LastRunCut{false};
 };
+
+// Where the generic text path draws a cached run in its content box, in device px. Emission places
+// its glyphs and its selection fill with these, and UI::TextRunSelection hit-tests with them.
+
+// What moves a run off its text-align: a TextInput aligns per run and scrolls, and a run that a
+// TextInput scrolls or an ellipsis cuts starts at the content box's left edge.
+struct DrawnRunAnchor
+{
+    bool IsInput = false;
+    bool LeftAnchored = false;
+};
+
+// The height of one line box: the CSS line-height, or the font's own when it is normal.
+inline float DrawnLineBoxPx(const ITextMeasurable::TextShapeCache& cache, const VisualStyle& style,
+                            float contentScale)
+{
+    const float lineBox = Rendering::Text::TextLayout::ResolveLineBoxPx(style.LineHeight, style.FontSize, contentScale);
+    return lineBox > 0.0f ? lineBox : cache.LineH;
+}
+
+// How far the whole run starts from the content box's left edge: text-align on `runWidth`, the
+// width of its widest line. A text input's caret and selection overlay use it with the measured width.
+inline float DrawnBlockLeftPx(float runWidth, TextAlign align, float contentWidth, const DrawnRunAnchor& anchor)
+{
+    if (anchor.LeftAnchored)
+        return 0.0f;
+    if (align == TextAlign::Center)
+        return (contentWidth - runWidth) * 0.5f;
+    if (align == TextAlign::Right)
+        return contentWidth - runWidth;
+    return 0.0f;
+}
+
+// Whether text-align resolves on each line's own width: a block of several lines in an element that is
+// not a text input.
+inline bool DrawnLinesAlignEach(const ITextMeasurable::TextShapeCache& cache, TextAlign align,
+                                const DrawnRunAnchor& anchor)
+{
+    return align != TextAlign::Left && !anchor.IsInput && cache.Lines.size() > 1;
+}
+
+// How far line `index` starts from the content box's left edge, before an input's scroll.
+inline float DrawnLineLeftPx(const ITextMeasurable::TextShapeCache& cache, size_t index, TextAlign align,
+                             float contentWidth, const DrawnRunAnchor& anchor)
+{
+    if (!DrawnLinesAlignEach(cache, align, anchor))
+        return DrawnBlockLeftPx(cache.TotalWidth, align, contentWidth, anchor);
+    const float slack = contentWidth - cache.Lines[index].Width;
+    return align == TextAlign::Center ? slack * 0.5f : slack;
+}
+
+// How far the block's first line box starts below the content box's top: one line is centered in
+// the box, a block of several starts at its top.
+inline float DrawnBlockTopPx(const ITextMeasurable::TextShapeCache& cache, float contentHeight, float lineBox)
+{
+    return cache.ActualLineCount <= 1 ? (contentHeight - lineBox) * 0.5f : 0.0f;
+}
+
+// How far the line box of line `index` starts below the content box's top.
+inline float DrawnLineTopPx(const ITextMeasurable::TextShapeCache& cache, size_t index, float contentHeight,
+                            float lineBox)
+{
+    return DrawnBlockTopPx(cache, contentHeight, lineBox) + cache.Lines[index].BaselineY - cache.Lines.front().BaselineY;
+}
+
+// Where text-overflow cuts one line of glyphs, in the line's pen space, in device px. The head
+// [0, HeadEnd) keeps its place, the "…" spans EllipsisWidth from EllipsisPenX, and the tail
+// [TailBegin, size) starts at TailPenX (the line's width when there is no tail) and moves by TailShiftX.
+struct EllipsisCut
+{
+    size_t HeadEnd = 0;
+    size_t TailBegin = 0;
+    float EllipsisPenX = 0.0f;
+    float EllipsisWidth = 0.0f;
+    float TailPenX = 0.0f;
+    float TailShiftX = 0.0f;
+};
+
+// The glyphs whose quads end at or before `limit`, and the "…" pen where the first dropped glyph
+// began, clamped into [0, limit]. Glyph x is a pen-space quad edge in visual order, so it grows
+// along the line; the line is always drawn left to right, whatever `direction` says.
+inline EllipsisCut CutHeadForEllipsis(std::span<const Rendering::Text::FontAtlas::GlyphPlacement> glyphs,
+                                      float limit, float lineWidth, float ellipsisWidth)
+{
+    EllipsisCut cut;
+    while (cut.HeadEnd < glyphs.size() && glyphs[cut.HeadEnd].x + glyphs[cut.HeadEnd].width <= limit)
+        ++cut.HeadEnd;
+    const float dropped = cut.HeadEnd < glyphs.size() ? glyphs[cut.HeadEnd].x : limit;
+    cut.EllipsisPenX = std::max(0.0f, std::min(dropped, limit));
+    cut.EllipsisWidth = ellipsisWidth;
+    cut.TailBegin = glyphs.size();
+    cut.TailPenX = lineWidth;
+    cut.TailShiftX = cut.EllipsisPenX + ellipsisWidth - lineWidth;
+    return cut;
+}
+
+// `ellipsis`: the "…" at the line's end edge, its right edge, where CSS puts it, inside `contentW`.
+inline EllipsisCut CutEndForEllipsis(std::span<const Rendering::Text::FontAtlas::GlyphPlacement> glyphs,
+                                     float lineWidth, float contentW, float ellipsisWidth)
+{
+    return CutHeadForEllipsis(glyphs, contentW - ellipsisWidth, lineWidth, ellipsisWidth);
+}
+
+// The most of the room that `ellipsis-middle` gives the head; the tail takes the rest.
+inline constexpr float kMiddleCutHeadShare = 0.5f;
+
+// `ellipsis-middle`: the head takes at most kMiddleCutHeadShare of the room that the "…" leaves in
+// `contentW`, and the tail takes the rest from the end of the line (`lineWidth` wide), so the end of
+// a path or a name keeps the larger share. The tail starts right after the "…".
+inline EllipsisCut CutMiddleForEllipsis(std::span<const Rendering::Text::FontAtlas::GlyphPlacement> glyphs,
+                                        float lineWidth, float contentW, float ellipsisWidth)
+{
+    const float room = contentW - ellipsisWidth;
+    EllipsisCut cut = CutHeadForEllipsis(glyphs, room * kMiddleCutHeadShare, lineWidth, ellipsisWidth);
+    const float tailRoom = room - cut.EllipsisPenX;
+    while (cut.TailBegin > cut.HeadEnd && lineWidth - glyphs[cut.TailBegin - 1].x <= tailRoom)
+        --cut.TailBegin;
+    if (cut.TailBegin < glyphs.size())
+    {
+        cut.TailPenX = glyphs[cut.TailBegin].x;
+        cut.TailShiftX = cut.EllipsisPenX + ellipsisWidth - cut.TailPenX;
+    }
+    return cut;
+}
+
+// The cut that `mode` (Ellipsis or EllipsisMiddle) makes in line `index` of a run wider than
+// `contentWidth`, in device px. Emission draws with it, and the selection fill and the hit test map carets with it.
+inline EllipsisCut CutLineForEllipsis(const ITextMeasurable::TextShapeCache& cache, size_t index,
+                                      TextOverflowMode mode, float contentWidth)
+{
+    const ITextMeasurable::TextShapeCache::Line& line = cache.Lines[index];
+    const size_t begin = std::min(line.GlyphStart, cache.Glyphs.size());
+    const size_t end = std::min(line.GlyphEnd, cache.Glyphs.size());
+    const std::span<const Rendering::Text::FontAtlas::GlyphPlacement> glyphs{cache.Glyphs.data() + begin, end - begin};
+    return mode == TextOverflowMode::EllipsisMiddle
+               ? CutMiddleForEllipsis(glyphs, line.Width, contentWidth, cache.EllipsisWidth)
+               : CutEndForEllipsis(glyphs, line.Width, contentWidth, cache.EllipsisWidth);
+}
+
+// Moves the carets of a cut line (pen x per byte) to where they are drawn: a head caret stays, a tail
+// caret moves with the tail, and the carets of the hidden glyphs spread over the "…" in order.
+inline void MapCaretsThroughEllipsisCut(const EllipsisCut& cut, std::span<float> caretX)
+{
+    for (float& x : caretX)
+    {
+        if (x <= cut.EllipsisPenX)
+            continue;
+        if (x >= cut.TailPenX)
+            x += cut.TailShiftX;
+        else
+            x = Math::Remap(cut.EllipsisPenX, cut.TailPenX, cut.EllipsisPenX, cut.EllipsisPenX + cut.EllipsisWidth, x);
+    }
+}
 
 } // namespace GameEngine

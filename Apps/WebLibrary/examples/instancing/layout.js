@@ -25,16 +25,15 @@ export function framedRadius(count) {
 }
 
 /**
- * Turns `count` matrices `degrees` about world up through their own positions, +Z toward +X: the
- * matrices' layout as a query chunk hands it (QueryChunk.floats), element `k` of matrix `i` at
- * `values[offset + i * stride + k]`. A matrix is column-major: its first three columns are the
- * copy's axes and turn; the fourth, its position, stays.
+ * Turns `count` Transform bases `degrees` about world up, +Z toward +X: the bases' layout as a
+ * query chunk hands it (QueryChunk.floats), element `k` of basis `i` at `values[offset + i * stride + k]`.
+ * A basis is column-major: its three columns are the copy's axes and turn; the position is not in it.
  * @param {Float32Array} values @param {number} offset @param {number} stride @param {number} count @param {number} degrees
  */
 export function turnAboutUp(values, offset, stride, count, degrees) {
     const c = Math.cos((degrees * Math.PI) / 180), s = Math.sin((degrees * Math.PI) / 180);
     for (let i = 0; i < count; ++i) {
-        for (let column = offset + i * stride; column < offset + i * stride + 12; column += 4) {
+        for (let column = offset + i * stride; column < offset + i * stride + 9; column += 3) {
             const x = values[column], z = values[column + 2];
             values[column] = c * x + s * z;
             values[column + 2] = c * z - s * x;

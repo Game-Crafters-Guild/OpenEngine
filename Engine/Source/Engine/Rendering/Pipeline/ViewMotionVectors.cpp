@@ -2,6 +2,7 @@
 #include "Engine/Rendering/Pipeline/DeformationMotionProducer.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Core/Time.h"
 #include "Logger/Logger.h"
@@ -35,10 +36,12 @@ struct MoverDraw
 {
     BufferHandle CoreVB;
     BufferHandle IndexBuffer;
-    // Skinned draws only: the joint/weight streams the dual-skinned vertex
-    // stage reads. Null on rigid draws.
+    // Skinned draws only: the joint/weight streams the skinned vertex stage
+    // reads, and the second set for eight influences. Null where unused.
     BufferHandle JointsVB;
     BufferHandle WeightsVB;
+    BufferHandle Joints1VB;
+    BufferHandle Weights1VB;
     GraphicsPipelineId Pipeline;
     uint32_t IndexCount = 0;
     uint32_t FirstIndex = 0;
@@ -46,8 +49,29 @@ struct MoverDraw
     uint32_t InstanceSlot = 0;
     uint32_t PrevPaletteOffset = 0;
     IndexType IndexKind = IndexType::Uint16;
-    bool Skinned = false;
+    ViewMotionVectors::MoverMotionPath Path = ViewMotionVectors::MoverMotionPath::Rigid;
 };
+
+// Per stage, indexed by MoverMotionPath: its package, the debug names of its
+// descriptor set and of its pipelines.
+constexpr const char* kMoverPackages[] = {"Shaders/taa_motion_vectors.shaderpkg",
+                                          "Shaders/taa_motion_vectors_skinned.shaderpkg",
+                                          "Shaders/taa_motion_vectors_skinned8.shaderpkg"};
+constexpr const char* kMoverSetNames[] = {"MotionVectors.Set0", "MotionVectors.Skinned.Set0",
+                                          "MotionVectors.Skinned8.Set0"};
+constexpr const char* kMoverPipelineNames[] = {"ViewMotionVectors.Stride",
+                                               "ViewMotionVectors.Skinned.Stride",
+                                               "ViewMotionVectors.Skinned8.Stride"};
+
+// Adds one joint and weight stream pair to a mover pipeline's vertex input.
+void AddSkinSetInput(GraphicsPipelineDesc& gd, uint32_t jointsBinding, uint32_t weightsBinding,
+                     uint32_t jointsLocation, uint32_t weightsLocation)
+{
+    gd.VertexBindings.push_back({jointsBinding, sizeof(uint16_t) * 4u, 0u});
+    gd.VertexBindings.push_back({weightsBinding, sizeof(float) * 4u, 0u});
+    gd.VertexAttributes.push_back({jointsLocation, jointsBinding, Format::R16G16B16A16_UINT, 0u});
+    gd.VertexAttributes.push_back({weightsLocation, weightsBinding, Format::R32G32B32A32_FLOAT, 0u});
+}
 
 } // namespace
 
@@ -56,7 +80,7 @@ bool ViewMotionVectors::DrawsMover(const Rendering::GPUInstance& instance, uint3
 {
     if (!Rendering::InstanceInColorPass(instance.flags, dropEditorHidden))
         return false;
-    return viewWorldKey == 0u || ((instance.flags >> 16u) & 0xFFFFu) == viewWorldKey;
+    return viewWorldKey == 0u || Rendering::UnpackWorldKey16(instance.flags) == viewWorldKey;
 }
 
 bool ViewMotionVectors::ViewHasMovers(const RenderServices& rs, Rendering::ViewId viewId,
@@ -84,8 +108,8 @@ bool ViewMotionVectors::ViewHasMovers(const RenderServices& rs, Rendering::ViewI
 }
 
 ViewMotionVectors::MoverMotionPath ViewMotionVectors::ClassifyMoverMotionPath(
-    VertexAttributeFlags vertexFlags, bool paletteActive, bool hasSkinStreams,
-    bool skinnedShaderAvailable)
+    VertexAttributeFlags vertexFlags, bool paletteActive, const MeshGPUEntryBindings& bindings,
+    bool skinnedStaged, bool skinned8Staged)
 {
     // No live palette: the instance transform carries all of this mover's
     // motion, which is exactly right for a bind-pose skinned mesh being moved.
@@ -98,19 +122,21 @@ ViewMotionVectors::MoverMotionPath ViewMotionVectors::ClassifyMoverMotionPath(
     // writes overrides the resolve's camera reprojection — worse than not
     // drawing at all. Skipping leaves the MV clear sentinel, so those pixels
     // reproject analytically: conservative, but never wrong about the surface.
-    if (!hasSkinStreams || !skinnedShaderAvailable)
+    if (!bindings.jointsVB.IsValid() || !bindings.weightsVB.IsValid())
         return MoverMotionPath::Skip;
 
-    // SKINNED_8 content is blended with eight influences by the world and
-    // prepass stages; the shared skinned MV stage reads joints0/weights0 only,
-    // and those weights are not normalized on their own. Its surface therefore
-    // diverges from the depth it tests against — the same divergence that keeps
-    // SKINNED_8 off the shared 4-influence depth VS in DepthDrawRecorder.
-    if (HasFlag(vertexFlags, VertexAttributeFlags::HasJoints1) ||
-        HasFlag(vertexFlags, VertexAttributeFlags::HasWeights1))
-        return MoverMotionPath::Skip;
+    const bool hasJoints1 = HasFlag(vertexFlags, VertexAttributeFlags::HasJoints1);
+    const bool hasWeights1 = HasFlag(vertexFlags, VertexAttributeFlags::HasWeights1);
+    if (!hasJoints1 && !hasWeights1)
+        return skinnedStaged ? MoverMotionPath::Skinned : MoverMotionPath::Skip;
 
-    return MoverMotionPath::Skinned;
+    // SKINNED_8: the world and prepass stages blend both influence sets, and
+    // the weights of one set do not sum to one. Only the stage that reads both
+    // sets reproduces that surface; a half-declared or unbound set has none.
+    if (hasJoints1 && hasWeights1 && bindings.joints1VB.IsValid() &&
+        bindings.weights1VB.IsValid() && skinned8Staged)
+        return MoverMotionPath::Skinned8;
+    return MoverMotionPath::Skip;
 }
 
 RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
@@ -156,8 +182,7 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
     // the clear: the mover writes that follow load into its image rather than
     // erasing it. A view it refuses records nothing, and the mover pass below
     // clears the target itself.
-    const bool producedDeformation = DeclareDeformationMotion(d, mvTex, previous, previousValid,
-                                                              clock.Origin);
+    const bool producedDeformation = DeclareDeformationMotion(d, mvTex, previous, previousValid, current);
 
     if (letterboxed)
     {
@@ -171,8 +196,8 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
                 RenderGraph::RGAttachmentOps ops{};
                 ops.Load = RenderGraph::RGLoadOp::Clear;
                 ops.Store = RenderGraph::RGStoreOp::Store;
-                ops.Clear.Color[0] = kMotionVectorSentinelDelta;
-                ops.Clear.Color[1] = kMotionVectorSentinelDelta;
+                ops.Clear.Color =
+                    ColorLinear(kMotionVectorSentinelDelta, kMotionVectorSentinelDelta, 0.0f, 0.0f);
                 p.AttachColor(0, mvTex, ops);
             }, [](RenderGraph::RGContext&) {});
         d.PublishTexture(Names::View::MotionVectors, mvTex);
@@ -221,7 +246,7 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
                 continue;
             // The two lanes must not both write one pixel. An instance whose
             // material deforms is covered by the producer, which composes its
-            // transform motion and its deformation into ONE pair of endpoints;
+            // transform motion, its skin pose and its deformation into ONE pair of endpoints;
             // writing it here as well would put two vectors on the same pixel
             // and let record order decide which survives.
             if (producedDeformation &&
@@ -239,13 +264,12 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
             if (stride == 0)
                 continue;
             const MoverMotionPath path = ClassifyMoverMotionPath(
-                vertexFlags, mover.SkinPaletteOffset != 0u,
-                bindings.jointsVB.IsValid() && bindings.weightsVB.IsValid(),
-                !m_MVSkinnedVertexSpv.empty());
+                vertexFlags, mover.SkinPaletteOffset != 0u, bindings,
+                !Stage(MoverMotionPath::Skinned).VertexSpv.empty(),
+                !Stage(MoverMotionPath::Skinned8).VertexSpv.empty());
             if (path == MoverMotionPath::Skip)
                 continue;
-            const bool skinned = path == MoverMotionPath::Skinned;
-            const GraphicsPipelineId pso = GetOrCreateMVPipeline(dev, stride, skinned);
+            const GraphicsPipelineId pso = GetOrCreateMVPipeline(dev, stride, path);
             if (!pso.IsValid())
                 continue;
             MoverDraw draw{};
@@ -257,8 +281,13 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
             draw.VertexOffset = static_cast<int32_t>(entry->vertexOffset);
             draw.InstanceSlot = mover.InstanceIndex;
             draw.IndexKind = static_cast<IndexType>(bindings.indexType);
-            draw.Skinned = skinned;
-            if (skinned)
+            draw.Path = path;
+            if (path == MoverMotionPath::Skinned8)
+            {
+                draw.Joints1VB = bindings.joints1VB;
+                draw.Weights1VB = bindings.weights1VB;
+            }
+            if (path != MoverMotionPath::Rigid)
             {
                 draw.JointsVB = bindings.jointsVB;
                 draw.WeightsVB = bindings.weightsVB;
@@ -282,10 +311,9 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
         return {};
     *camAlloc.Ptr =
         d.Services.Views().ResolveJitteredCameraData(d.View.id, frameIndex, w, h);
-    std::memcpy(mvParamsAlloc.Ptr->CurrViewProj, current.Camera.viewProj.Data(), sizeof(float) * 16);
-    std::memcpy(mvParamsAlloc.Ptr->PrevViewProj,
-                previous->Camera.viewProj.Data(),
-                sizeof(float) * 16);
+    const TemporalReprojection reprojection = ResolveTemporalReprojection(current.Camera, previous->Camera);
+    std::memcpy(mvParamsAlloc.Ptr->CurrViewProj, reprojection.CurrentViewProj.Data(), sizeof(float) * 16);
+    std::memcpy(mvParamsAlloc.Ptr->PrevViewProj, reprojection.PreviousViewProj.Data(), sizeof(float) * 16);
 
     const auto sceneRG = scene != nullptr ? scene->ImportFrameResources(d.Frame)
                                           : GPUScene::GPUSceneFrameRG{};
@@ -304,8 +332,8 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
             colorOps.Load = producedDeformation ? RenderGraph::RGLoadOp::Load
                                                 : RenderGraph::RGLoadOp::Clear;
             colorOps.Store = RenderGraph::RGStoreOp::Store;
-            colorOps.Clear.Color[0] = kMotionVectorSentinelDelta;
-            colorOps.Clear.Color[1] = kMotionVectorSentinelDelta;
+            colorOps.Clear.Color =
+                ColorLinear(kMotionVectorSentinelDelta, kMotionVectorSentinelDelta, 0.0f, 0.0f);
             p.AttachColor(0, mvTex, colorOps);
             RenderGraph::RGAttachmentOps depthOps{};
             depthOps.Load = RenderGraph::RGLoadOp::Load;
@@ -318,7 +346,7 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
         {
             auto* dev = ctx.GetDevice();
             auto* cl = ctx.Cmd;
-            if (!dev || !cl || draws.empty() || !m_MVMeta)
+            if (!dev || !cl || draws.empty() || !Stage(MoverMotionPath::Rigid).Meta)
                 return;
             const BufferHandle instanceBuf =
                 sceneRG.Instances.IsValid() ? ctx.GetBuffer(sceneRG.Instances) : BufferHandle{};
@@ -328,87 +356,57 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
             cl->SetViewport(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
             cl->SetScissor(0, 0, w, h);
 
-            // A set-0 layout is only known once that variant's PSO has been
-            // interned, so each set is built ONLY when its variant actually has
-            // draws this frame. Building the rigid set unconditionally would
-            // hand the device an empty layout on an all-skinned frame.
-            const bool anyRigid = std::any_of(draws.begin(), draws.end(),
-                                              [](const MoverDraw& d) { return !d.Skinned; });
-            const bool anySkinned = std::any_of(draws.begin(), draws.end(),
-                                                [](const MoverDraw& d) { return d.Skinned; });
-
-            DescriptorSetHandle ds{};
-            if (anyRigid && m_MVMeta)
+            // A set-0 layout is known only after the stage's PSO is interned, so
+            // only a stage with draws this frame gets a set: a set built without
+            // a layout gives the device an empty layout.
+            std::array<DescriptorSetHandle, kMoverStageCount> sets{};
+            for (size_t stageIndex = 0; stageIndex < kMoverStageCount; ++stageIndex)
             {
-                DescriptorSetDesc dsDesc{};
-                dsDesc.layout = m_MVSet0Layout;
-                dsDesc.transient = true;
-                dsDesc.debugName = "MotionVectors.Set0";
-                ds = dev->CreateDescriptorSet(dsDesc);
+                const auto path = static_cast<MoverMotionPath>(stageIndex);
+                MoverStage& stage = m_Stages[stageIndex];
+                const bool skinned = path != MoverMotionPath::Rigid;
+                const bool used = std::any_of(draws.begin(), draws.end(),
+                                              [path](const MoverDraw& d) { return d.Path == path; });
+                if (!used || !stage.Meta ||
+                    (skinned && (!paletteBuf.IsValid() || !prevPaletteBuf.IsValid())))
+                    continue;
+                DescriptorSetDesc setDesc{};
+                setDesc.layout = stage.Set0Layout;
+                setDesc.transient = true;
+                setDesc.debugName = kMoverSetNames[stageIndex];
+                const DescriptorSetHandle set = dev->CreateDescriptorSet(setDesc);
                 // Reflection names UBOs and SSBOs with an instance name by that
                 // instance ("Cam"/"MV"/"BonePaletteAtlas"), and a block without
                 // one by its block name ("GPUInstances"). TryAdd + warn-once: a
                 // silently skipped write here is an unwritten descriptor —
                 // black output at best, undefined access at worst.
-                NamedDescriptorWriter wd(dev, ds, *m_MVMeta, 0);
+                NamedDescriptorWriter wd(dev, set, *stage.Meta, 0);
                 bool ok = true;
                 ok &= wd.TryAddStorageBuffer("GPUInstances", instanceBuf, 0, instanceRangeBytes);
                 ok &= wd.TryAddUniformBuffer("Cam", camAlloc.Buffer, camAlloc.Offset,
                                              sizeof(Rendering::CameraData));
                 ok &= wd.TryAddUniformBuffer("MV", mvParamsAlloc.Buffer, mvParamsAlloc.Offset,
                                              sizeof(TaaMVParamsCPU));
+                if (skinned)
+                {
+                    ok &= wd.TryAddStorageBuffer("BonePaletteAtlas", paletteBuf, 0, paletteBytes);
+                    ok &= wd.TryAddStorageBuffer("PrevBonePaletteAtlas", prevPaletteBuf, 0,
+                                                 prevPaletteBytes);
+                }
                 if (!ok)
                 {
-                    if (!m_WarnedBindingMismatch)
+                    if (!stage.WarnedBindingMismatch)
                     {
-                        m_WarnedBindingMismatch = true;
-                        Logger::Log::Error(
-                            "ViewMotionVectors: MV pass descriptor name mismatch vs "
-                            "taa_motion_vectors reflection — rigid movers skipped (would draw "
-                            "with unwritten descriptors)");
+                        stage.WarnedBindingMismatch = true;
+                        Logger::Log::Error("ViewMotionVectors: descriptor name mismatch vs {} "
+                                           "reflection: its movers are skipped (they would draw "
+                                           "with unwritten descriptors)",
+                                           kMoverPackages[stageIndex]);
                     }
-                    ds = {};
+                    continue;
                 }
-                else
-                    wd.Flush();
-            }
-
-            // Skinned draws need their own set: the dual-skinned stage reflects
-            // two extra storage buffers (current + previous palette atlas), so
-            // its set-0 layout differs from the rigid one.
-            DescriptorSetHandle dsSkinned{};
-            if (anySkinned && m_MVSkinnedMeta && paletteBuf.IsValid() && prevPaletteBuf.IsValid())
-            {
-                DescriptorSetDesc skinnedDesc{};
-                skinnedDesc.layout = m_MVSkinnedSet0Layout;
-                skinnedDesc.transient = true;
-                skinnedDesc.debugName = "MotionVectors.Skinned.Set0";
-                dsSkinned = dev->CreateDescriptorSet(skinnedDesc);
-                NamedDescriptorWriter wd(dev, dsSkinned, *m_MVSkinnedMeta, 0);
-                bool ok = true;
-                ok &= wd.TryAddStorageBuffer("GPUInstances", instanceBuf, 0, instanceRangeBytes);
-                ok &= wd.TryAddUniformBuffer("Cam", camAlloc.Buffer, camAlloc.Offset,
-                                             sizeof(Rendering::CameraData));
-                ok &= wd.TryAddUniformBuffer("MV", mvParamsAlloc.Buffer, mvParamsAlloc.Offset,
-                                             sizeof(TaaMVParamsCPU));
-                // Reflection names these by INSTANCE (matching how the world
-                // pass binds "BonePaletteAtlas"), not by block.
-                ok &= wd.TryAddStorageBuffer("BonePaletteAtlas", paletteBuf, 0, paletteBytes);
-                ok &= wd.TryAddStorageBuffer("PrevBonePaletteAtlas", prevPaletteBuf, 0,
-                                             prevPaletteBytes);
-                if (!ok)
-                {
-                    if (!m_WarnedSkinnedBindingMismatch)
-                    {
-                        m_WarnedSkinnedBindingMismatch = true;
-                        Logger::Log::Error(
-                            "ViewMotionVectors: skinned MV descriptor name mismatch vs "
-                            "taa_motion_vectors_skinned reflection — skinned movers skipped");
-                    }
-                    dsSkinned = {};
-                }
-                else
-                    wd.Flush();
+                wd.Flush();
+                sets[stageIndex] = set;
             }
 
             GraphicsPipelineId lastPso{};
@@ -416,13 +414,15 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
             BufferHandle lastIB{};
             BufferHandle lastJointsVB{};
             BufferHandle lastWeightsVB{};
+            BufferHandle lastJoints1VB{};
+            BufferHandle lastWeights1VB{};
             IndexType lastIndexKind = IndexType::Uint16;
             bool first = true;
             for (const MoverDraw& draw : draws)
             {
                 // A draw whose set could not be built must be dropped, not
                 // demoted: its PSO expects exactly that set's bindings.
-                const DescriptorSetHandle drawSet = draw.Skinned ? dsSkinned : ds;
+                const DescriptorSetHandle drawSet = sets[static_cast<size_t>(draw.Path)];
                 if (!drawSet.IsValid())
                     continue;
                 if (first || !(draw.Pipeline == lastPso))
@@ -434,7 +434,7 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
                     cl->BindDescriptorSet(0, drawSet, pipe);
                     lastPso = draw.Pipeline;
                 }
-                if (draw.Skinned &&
+                if (draw.Path != MoverMotionPath::Rigid &&
                     (first || !(draw.JointsVB == lastJointsVB) ||
                      !(draw.WeightsVB == lastWeightsVB)))
                 {
@@ -442,6 +442,15 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
                     cl->SetVertexBuffer(draw.WeightsVB, Rendering::VertexBinding::Weights);
                     lastJointsVB = draw.JointsVB;
                     lastWeightsVB = draw.WeightsVB;
+                }
+                if (draw.Path == MoverMotionPath::Skinned8 &&
+                    (first || !(draw.Joints1VB == lastJoints1VB) ||
+                     !(draw.Weights1VB == lastWeights1VB)))
+                {
+                    cl->SetVertexBuffer(draw.Joints1VB, Rendering::VertexBinding::Joints1);
+                    cl->SetVertexBuffer(draw.Weights1VB, Rendering::VertexBinding::Weights1);
+                    lastJoints1VB = draw.Joints1VB;
+                    lastWeights1VB = draw.Weights1VB;
                 }
                 if (first || !(draw.CoreVB == lastVB))
                 {
@@ -455,10 +464,9 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
                     lastIndexKind = draw.IndexKind;
                 }
                 first = false;
-                // Layouts are per-shader, so a skinned draw must write through
-                // its own meta even though the block's members are identical.
-                const ShaderMeta& pcMeta =
-                    draw.Skinned && m_MVSkinnedMeta ? *m_MVSkinnedMeta : *m_MVMeta;
+                // Layouts are per-shader, so each draw writes through its own
+                // stage's meta even though the block's members are identical.
+                const ShaderMeta& pcMeta = *Stage(draw.Path).Meta;
                 if (!pcMeta.PushConstants.empty())
                 {
                     NamedPushConstantWriter pcw(pcMeta, pcMeta.PushConstants[0].Name);
@@ -481,23 +489,22 @@ RenderGraph::RGTexture ViewMotionVectors::Declare(ViewDeclare& d)
 }
 
 GraphicsPipelineId ViewMotionVectors::GetOrCreateMVPipeline(IDevice* device, uint32_t strideBytes,
-                                                         bool skinned)
+                                                         MoverMotionPath path)
 {
     if (device == nullptr || m_MVFragmentSpv.empty())
         return {};
-    const std::vector<uint8_t>& vertexSpv = skinned ? m_MVSkinnedVertexSpv : m_MVVertexSpv;
-    if (vertexSpv.empty())
+    MoverStage& stage = Stage(path);
+    if (stage.VertexSpv.empty())
         return {};
-    const MVPipelineKey key{strideBytes, skinned};
-    if (const auto it = m_MVPipelines.find(key); it != m_MVPipelines.end())
-        return it->second;
+    const MVPipelineKey key{strideBytes, path};
+    if (const GraphicsPipelineId* cached = m_MVPipelines.Find(key))
+        return *cached;
 
     GraphicsPipelineDesc gd{};
     gd.Kind = GraphicsPipelineKind::VertexFragment;
-    gd.VertexShader = std::make_shared<const std::vector<uint8_t>>(vertexSpv);
+    gd.VertexShader = std::make_shared<const std::vector<uint8_t>>(stage.VertexSpv);
     gd.PixelShader = std::make_shared<const std::vector<uint8_t>>(m_MVFragmentSpv);
-    gd.DebugName = (skinned ? "ViewMotionVectors.Skinned.Stride" : "ViewMotionVectors.Stride") +
-                   std::to_string(strideBytes);
+    gd.DebugName = kMoverPipelineNames[static_cast<size_t>(path)] + std::to_string(strideBytes);
     // Cull none: the mover set is tiny and this sidesteps per-instance
     // mirrored-winding handling entirely; the read-only GreaterOrEqual depth
     // test against the prepass depth keeps only the visible surface.
@@ -510,104 +517,106 @@ GraphicsPipelineId ViewMotionVectors::GetOrCreateMVPipeline(IDevice* device, uin
     gd.DynamicState = dyn;
     // Position-only vertex input over the bucket's interleaved core stream
     // (position always leads at offset 0; stride varies per bucket). The
-    // skinned variant adds the joint/weight streams at the engine-wide
+    // skinned stages add the joint/weight streams at the engine-wide
     // VertexBinding/VertexLocation slots so the mesh registry's existing
     // buffers bind unchanged.
     gd.VertexBindings = {{Rendering::VertexBinding::Core, strideBytes, 0u}};
     gd.VertexAttributes = {
         {Rendering::VertexLocation::Position, Rendering::VertexBinding::Core,
          Format::R32G32B32_FLOAT, 0u}};
-    if (skinned)
-    {
-        gd.VertexBindings.push_back(
-            {Rendering::VertexBinding::Joints, sizeof(uint16_t) * 4u, 0u});
-        gd.VertexBindings.push_back(
-            {Rendering::VertexBinding::Weights, sizeof(float) * 4u, 0u});
-        gd.VertexAttributes.push_back({Rendering::VertexLocation::Joints,
-                                       Rendering::VertexBinding::Joints,
-                                       Format::R16G16B16A16_UINT, 0u});
-        gd.VertexAttributes.push_back({Rendering::VertexLocation::Weights,
-                                       Rendering::VertexBinding::Weights,
-                                       Format::R32G32B32A32_FLOAT, 0u});
-    }
+    if (path != MoverMotionPath::Rigid)
+        AddSkinSetInput(gd, Rendering::VertexBinding::Joints, Rendering::VertexBinding::Weights,
+                        Rendering::VertexLocation::Joints, Rendering::VertexLocation::Weights);
+    if (path == MoverMotionPath::Skinned8)
+        AddSkinSetInput(gd, Rendering::VertexBinding::Joints1, Rendering::VertexBinding::Weights1,
+                        Rendering::VertexLocation::Joints1, Rendering::VertexLocation::Weights1);
 
-    if (const ShaderMeta* meta = skinned ? m_MVSkinnedMeta.get() : m_MVMeta.get(); meta != nullptr)
+    if (stage.Meta)
     {
-        auto patchLayout = [this, skinned](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
+        auto patchLayout = [&stage](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
         {
-            if (setIndex != 0)
-                return;
-            if (skinned)
-                m_MVSkinnedSet0Layout = dsl;
-            else
-                m_MVSet0Layout = dsl;
+            if (setIndex == 0)
+                stage.Set0Layout = dsl;
         };
         std::string err;
-        MaterialHelper::ApplyShaderMetaToGraphicsDesc(*device, *meta, gd,
+        MaterialHelper::ApplyShaderMetaToGraphicsDesc(*device, *stage.Meta, gd,
                                                       MaterialBuilder::MergeMode::Auto,
                                                       {true, 128}, patchLayout, &err);
     }
     const GraphicsPipelineId id = device->InternGraphicsPipeline(std::move(gd));
-    m_MVPipelines[key] = id;
+    m_MVPipelines.InsertOrAssign(key, id);
     return id;
 }
 
 bool ViewMotionVectors::EnsureLoaded(IDevice* device)
 {
-    bool mvOk = !m_MVVertexSpv.empty();
+    static_assert(std::size(kMoverPackages) == kMoverStageCount &&
+                      std::size(kMoverSetNames) == kMoverStageCount &&
+                      std::size(kMoverPipelineNames) == kMoverStageCount,
+                  "each mover stage has one package, one set name and one pipeline name");
+    static_assert(static_cast<size_t>(MoverMotionPath::Skip) == kMoverStageCount,
+                  "the stage paths come first in MoverMotionPath, so Stage() never sees Skip");
+    MoverStage& rigid = Stage(MoverMotionPath::Rigid);
+    bool mvOk = !rigid.VertexSpv.empty();
     if (!mvOk)
     {
+        const char* packagePath = kMoverPackages[static_cast<size_t>(MoverMotionPath::Rigid)];
         ShaderPackage pkg{};
         std::string loadErr;
-        if (LoadShaderPkg("Shaders/taa_motion_vectors.shaderpkg", device->PreferredShaderSource(), pkg, &loadErr))
+        if (LoadShaderPkg(packagePath, device->PreferredShaderSource(), pkg, &loadErr))
         {
             auto itVs = pkg.stageBytes.find("vs");
             auto itFs = pkg.stageBytes.find("fs");
             if (itVs != pkg.stageBytes.end() && itFs != pkg.stageBytes.end())
             {
-                m_MVVertexSpv = std::move(itVs->second);
+                rigid.VertexSpv = std::move(itVs->second);
                 m_MVFragmentSpv = std::move(itFs->second);
-                m_MVMeta = std::make_unique<ShaderMeta>(std::move(pkg.meta));
+                rigid.Meta = std::make_unique<ShaderMeta>(std::move(pkg.meta));
                 mvOk = true;
             }
             else
-                LOG_WARNING("ViewMotionVectors: taa_motion_vectors.shaderpkg missing vs/fs");
+                loadErr = "no vs or fs stage";
         }
-        else
-            LOG_WARNING("ViewMotionVectors: failed to load taa_motion_vectors.shaderpkg: {}", loadErr);
+        // No mover pass runs without this stage; the warning comes once.
+        if (!mvOk && !rigid.WarnedUnstaged)
+        {
+            rigid.WarnedUnstaged = true;
+            LOG_WARNING("ViewMotionVectors: failed to load {} ({}): no mover writes its motion",
+                        packagePath, loadErr);
+        }
     }
 
     // Skinned movers. Not part of the ShadersLoaded latch: an unstaged skinned
-    // package must not stop the rigid movers pass from running — skinned movers
-    // simply fall back to the analytic camera reprojection they get today.
-    if (m_MVSkinnedVertexSpv.empty())
-    {
-        ShaderPackage skinnedPkg{};
-        std::string skinnedErr;
-        if (LoadShaderPkg("Shaders/taa_motion_vectors_skinned.shaderpkg", device->PreferredShaderSource(), skinnedPkg, &skinnedErr))
-        {
-            auto itVs = skinnedPkg.stageBytes.find("vs");
-            if (itVs != skinnedPkg.stageBytes.end() && !itVs->second.empty())
-            {
-                m_MVSkinnedVertexSpv = std::move(itVs->second);
-                m_MVSkinnedMeta = std::make_unique<ShaderMeta>(std::move(skinnedPkg.meta));
-            }
-            else if (!m_WarnedSkinnedMVUnstaged)
-            {
-                m_WarnedSkinnedMVUnstaged = true;
-                LOG_WARNING("ViewMotionVectors: taa_motion_vectors_skinned.shaderpkg missing vs — "
-                            "skinned movers fall back to camera reprojection");
-            }
-        }
-        else if (!m_WarnedSkinnedMVUnstaged)
-        {
-            m_WarnedSkinnedMVUnstaged = true;
-            LOG_WARNING("ViewMotionVectors: failed to load taa_motion_vectors_skinned.shaderpkg ({}) "
-                        "— skinned movers fall back to camera reprojection",
-                        skinnedErr);
-        }
-    }
-
+    // package must not stop the rigid movers pass from running.
+    LoadSkinnedStage(device, MoverMotionPath::Skinned);
+    LoadSkinnedStage(device, MoverMotionPath::Skinned8);
     return mvOk;
+}
+
+void ViewMotionVectors::LoadSkinnedStage(IDevice* device, MoverMotionPath path)
+{
+    MoverStage& stage = Stage(path);
+    if (!stage.VertexSpv.empty())
+        return;
+    const char* packagePath = kMoverPackages[static_cast<size_t>(path)];
+    ShaderPackage pkg{};
+    std::string loadErr;
+    if (LoadShaderPkg(packagePath, device->PreferredShaderSource(), pkg, &loadErr))
+    {
+        if (auto itVs = pkg.stageBytes.find("vs"); itVs != pkg.stageBytes.end() && !itVs->second.empty())
+        {
+            stage.VertexSpv = std::move(itVs->second);
+            stage.Meta = std::make_unique<ShaderMeta>(std::move(pkg.meta));
+            return;
+        }
+        loadErr = "no vs stage";
+    }
+    // Its movers then fall back to the analytic camera reprojection.
+    if (stage.WarnedUnstaged)
+        return;
+    stage.WarnedUnstaged = true;
+    LOG_WARNING("ViewMotionVectors: failed to load {} ({}): its skinned movers fall back to camera "
+                "reprojection",
+                packagePath, loadErr);
 }
 } // namespace GameEngine::Engine::Renderer::Pipeline

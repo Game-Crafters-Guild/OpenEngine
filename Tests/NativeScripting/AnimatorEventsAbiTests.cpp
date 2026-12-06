@@ -89,14 +89,14 @@ TEST(AnimatorEventsAbi, AFiredEventReachesPollEventsOnceWithItsNameAndTime)
 
     GE_AnimationEventRecord records[4] = {};
     int32_t count = -1;
-    ASSERT_EQ(GE_Animator_PollEventsOnEntity(HandleOf(&world), entity.id, records, 4, &count), GE_Result_Ok);
+    ASSERT_EQ(GE_Animator_PollEventsOnEntity(HandleOf(&world), entity.Bits(), records, 4, &count), GE_Result_Ok);
     ASSERT_EQ(count, 1);
     EXPECT_EQ(NameOf(records[0]), "hit");
     EXPECT_EQ(records[0].nameId, GameEngine::HashStringId("hit"));
     EXPECT_EQ(records[0].timeSeconds, static_cast<float>(19.0 / 30.0));
 
     count = -1;
-    ASSERT_EQ(GE_Animator_PollEventsOnEntity(HandleOf(&world), entity.id, records, 4, &count), GE_Result_Ok);
+    ASSERT_EQ(GE_Animator_PollEventsOnEntity(HandleOf(&world), entity.Bits(), records, 4, &count), GE_Result_Ok);
     EXPECT_EQ(count, 0) << "a second poll in the same frame returns none";
 
     world.DestroyEntityImmediate(entity);
@@ -122,25 +122,25 @@ TEST(AnimatorEventsAbi, PollEventsFillsWhatFitsAndRefusesBadArguments)
 
     GE_AnimationEventRecord record{};
     int32_t count = -1;
-    ASSERT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.id, &record, 1, &count), GE_Result_Ok);
+    ASSERT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.Bits(), &record, 1, &count), GE_Result_Ok);
     ASSERT_EQ(count, 1);
     EXPECT_EQ(NameOf(record), "step");
-    ASSERT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.id, &record, 1, &count), GE_Result_Ok);
+    ASSERT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.Bits(), &record, 1, &count), GE_Result_Ok);
     ASSERT_EQ(count, 1) << "a buffer that filled leaves the rest for the next poll";
     EXPECT_EQ(NameOf(record), "land");
-    ASSERT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.id, nullptr, 0, &count), GE_Result_Ok);
+    ASSERT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.Bits(), nullptr, 0, &count), GE_Result_Ok);
     EXPECT_EQ(count, 0);
 
-    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.id, &record, 1, nullptr), GE_Result_InvalidArg);
+    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.Bits(), &record, 1, nullptr), GE_Result_InvalidArg);
     count = -1;
-    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.id, &record, -1, &count), GE_Result_InvalidArg);
+    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.Bits(), &record, -1, &count), GE_Result_InvalidArg);
     EXPECT_EQ(count, 0);
-    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.id, nullptr, 1, &count), GE_Result_InvalidArg);
-    EXPECT_EQ(GE_Animator_PollEventsOnEntity(0, entity.id, &record, 1, &count), GE_Result_InvalidArg);
-    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, bare.id, &record, 1, &count), GE_Result_NotFound)
+    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, entity.Bits(), nullptr, 1, &count), GE_Result_InvalidArg);
+    EXPECT_EQ(GE_Animator_PollEventsOnEntity(0, entity.Bits(), &record, 1, &count), GE_Result_InvalidArg);
+    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, bare.Bits(), &record, 1, &count), GE_Result_NotFound)
         << "an entity with no Animator";
     world.DestroyEntityImmediate(bare);
-    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, bare.id, &record, 1, &count), GE_Result_NotFound)
+    EXPECT_EQ(GE_Animator_PollEventsOnEntity(handle, bare.Bits(), &record, 1, &count), GE_Result_NotFound)
         << "an entity that is gone";
 
     AnimationEventCollectorStore::Instance().ClearForTest();
@@ -200,7 +200,7 @@ GE_Result PollFromAThreadOfOurOwn(OneEventWorld& world, int32_t& count)
     GE_AnimationEventRecord record{};
     GE_Result result = GE_Result_Ok;
     std::thread thread([&] {
-        result = GE_Animator_PollEventsOnEntity(HandleOf(&world.World), world.Entity.id, &record, 1, &count);
+        result = GE_Animator_PollEventsOnEntity(HandleOf(&world.World), world.Entity.Bits(), &record, 1, &count);
     });
     thread.join();
     return result;
@@ -230,7 +230,7 @@ TEST(AnimatorEventsAbi, PollEventsFromAForeignThreadIsRefused)
 
         GE_AnimationEventRecord record{};
         int32_t count = -1;
-        ASSERT_EQ(GE_Animator_PollEventsOnEntity(HandleOf(&world.World), world.Entity.id, &record, 1, &count),
+        ASSERT_EQ(GE_Animator_PollEventsOnEntity(HandleOf(&world.World), world.Entity.Bits(), &record, 1, &count),
                   GE_Result_Ok);
         EXPECT_EQ(count, 1) << "the refused poll left the event for the main thread";
     }
@@ -256,7 +256,7 @@ TEST(AnimatorEventsAbi, PollEventsFromAWaveBodyOnAWorkerIsAdmitted)
     pool.EnqueueWork([&] {
         GE_AnimationEventRecord record{};
         const GE_Result result =
-            GE_Animator_PollEventsOnEntity(HandleOf(&world.World), world.Entity.id, &record, 1, &count);
+            GE_Animator_PollEventsOnEntity(HandleOf(&world.World), world.Entity.Bits(), &record, 1, &count);
         polled.set_value({result, GameEngine::EngineCore::GetInstance().IsMainThread()});
     });
     const auto [result, onMainThread] = polled.get_future().get();

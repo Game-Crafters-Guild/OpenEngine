@@ -27,8 +27,8 @@ layout(set = 0, binding = 16) uniform sampler2DArray uOceanLocalFFTMask1;
 
 layout(std140, set = 0, binding = 1) uniform OceanReflectedCausticsParams
 {
-    mat4 uInvViewProj;
-    vec4 uCameraPos;
+    mat4 uInvViewProj; // clip -> the view's ocean frame (X and Z relative to the view's sector, world Y)
+    vec4 uCameraPos;   // xyz the eye in the view's ocean frame
     vec4 uTime;      // x = time
     vec4 uSunDirection; // xyz = toward the sun
     vec4 uOcean;     // x = seaLevel, y = causticsAvailable, z = surface displacement bound, w = minimum reflected rise (kReflectedCausticsMinRise)
@@ -38,8 +38,11 @@ layout(std140, set = 0, binding = 1) uniform OceanReflectedCausticsParams
     vec4 uLocalFFT;  // x = ready local FFT stream bit mask
     vec4 uLocalFFTMaskCascadeOriginScale[7];
     vec4 uLocalFFTMaskCascadeMeta; // x = lod count
-    vec4 uGerstner;  // legacy ABI pad
-    vec4 uWaves[32]; // legacy ABI pad
+    vec4 uGerstner;  // x = wave count, y = choppy scale
+    vec4 uWaves[32]; // two vec4 a wave: direction xy, amplitude, wavelength; steepness, speed, pad
+    vec4 uPatternOffset; // xy = the FFT pattern offset of the view's sector
+    vec4 uWavePhases[4]; // wave i's phase at the view's sector origin in [i / 4][i % 4]
+    vec4 uCausticsOffset; // the view's sector origin in the first caustics layer (xy) and the 1.37 layer (zw)
 };
 
 const int OCEAN_REFLECTED_CAUSTICS_LOCALFFT_MASK_LODS = 7;
@@ -50,6 +53,12 @@ vec3 WorldFromDepth(vec2 uv, float rawDepth)
     vec4 clip = vec4(ndc, rawDepth, 1.0);
     vec4 world = uInvViewProj * clip;
     return world.xyz / max(abs(world.w), 1e-5);
+}
+
+// The UV of FFT tile `worldSize` at a point of the view's frame: the sector's pattern offset is added last.
+vec2 FFTPatternUV(vec2 worldXZ, float worldSize)
+{
+    return worldXZ / worldSize + fract(uPatternOffset.xy / worldSize);
 }
 
 float GerstnerHeight(vec2 worldXZ)
@@ -65,7 +74,7 @@ float GerstnerHeight(vec2 worldXZ)
         float wl = max(a.w, 1e-3);
         float k = 6.2831853 / wl;
         float c = sqrt(9.81 / k) * b.y;
-        float phase = k * dot(dir, worldXZ) + uTime.x * (k * c);
+        float phase = (k * dot(dir, worldXZ) + uTime.x * (k * c)) + uWavePhases[i / 4][i % 4];
         y += a.z * sin(phase);
     }
     return y;
@@ -121,7 +130,7 @@ float OceanFFTHeightAt(sampler2DArray displacementTex, vec2 worldXZ, float viewD
         float fade = 1.0 - smoothstep(fadeFar * 0.5, fadeFar, viewDist);
         if (fade <= 0.0)
             continue;
-        h += textureLod(displacementTex, vec3(worldXZ / worldSize, float(c)), 0.0).y * fade;
+        h += textureLod(displacementTex, vec3(FFTPatternUV(worldXZ, worldSize), float(c)), 0.0).y * fade;
     }
     return h;
 }
@@ -137,7 +146,7 @@ float OceanLocalFFTHeightAt(vec2 worldXZ, float viewDist, uint stream)
         float fade = 1.0 - smoothstep(fadeFar * 0.5, fadeFar, viewDist);
         if (fade <= 0.0)
             continue;
-        vec3 uvw = vec3(worldXZ / worldSize, float(c));
+        vec3 uvw = vec3(FFTPatternUV(worldXZ, worldSize), float(c));
         float localH = 0.0;
         if (stream == 0u)
             localH = textureLod(uOceanLocalDisplacement0, uvw, 0.0).y;
@@ -256,9 +265,9 @@ void main()
         float invScale = 1.0 / max(uCaustics.x, 1.0e-3);
         float t = uTime.x;
         float a = textureLod(uOceanCaustics,
-                             basePos * invScale + vec2(0.044 * t + 17.16, -0.169 * t), 0.0).b;
+                             (basePos * invScale + vec2(0.044 * t + 17.16, -0.169 * t)) + uCausticsOffset.xy, 0.0).b;
         float b = textureLod(uOceanCaustics,
-                             1.37 * basePos * invScale + vec2(0.248 * t, 0.117 * t), 0.0).b;
+                             (1.37 * basePos * invScale + vec2(0.248 * t, 0.117 * t)) + uCausticsOffset.zw, 0.0).b;
         float caustic = (a * b - uCaustics.y) * uCaustics.z;
         float weight = heightMask * sideMask * reflectedUp * sunAbove * max(uReflectedCaustics.x, 0.0);
         result *= max(vec3(0.0), vec3(1.0 + caustic * weight));

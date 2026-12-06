@@ -38,6 +38,8 @@ class ColorPickerPresenter
         // rule every editor window follows: it hands its UIManager to no router
         // while a replay owns the input stream.
         std::function<bool()> IsUiReplayActive;
+        // EditorApplication::MayAskForForeground: a native picker takes the focus when it shows only when this is true.
+        std::function<bool()> MayAskForForeground;
     };
 
     void Initialize(Dependencies deps);

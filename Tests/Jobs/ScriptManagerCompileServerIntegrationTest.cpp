@@ -7,6 +7,7 @@
 #include "Jobs/WorkspaceId.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Core/ApplicationPaths.h"
+#include "TestTempDir.h"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -21,10 +22,10 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectUsesServerWhenAvailabl
 #endif
 #ifdef _WIN32
     // Arrange temporary workspace with a simple C# file and fake project file
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_SM_CS_Integration";
-    std::error_code ec; std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_SM_CS_Integration"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
 
-    auto sourcePath = ws / "Foo.cs";
+    auto sourcePath = workspaceRoot / "Foo.cs";
     {
         std::ofstream f(sourcePath);
         f << "public static class Foo { public static int Smoke(){ return 1; } }";
@@ -32,10 +33,9 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectUsesServerWhenAvailabl
     }
 
     // Compute pipe name and start server
-    std::string pipeName = std::string("GE_CompileServer_") + WorkspaceId::Compute(ws.string());
-    if (!CompileServerTestHost::StartTestCompileServer(pipeName)) {
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping integration test";
-    }
+    std::string pipeName = std::string("GE_CompileServer_") + WorkspaceId::Compute(workspaceRoot);
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName))
+        << "CompileServerHost did not start; the suite's build builds it, so the launch path failed";
 
     // Ensure server-first path is enabled
     _putenv_s("GE_DISABLE_COMPILE_SERVER", "0");
@@ -45,10 +45,10 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectUsesServerWhenAvailabl
     ScriptManager mgr;
 
     ScriptsConfig cfg{};
-    cfg.workspaceRoot = ws;
-    cfg.scriptsRoot = ws;                         // Place sources directly in the workspace
-    cfg.assembliesRoot = ws / "ScriptAssemblies"; // Output for compiled assemblies
-    cfg.generatedProjectRoot = ws;                // Not used in this test (auto-generation disabled)
+    cfg.workspaceRoot = workspaceRoot;
+    cfg.scriptsRoot = workspaceRoot;                         // Place sources directly in the workspace
+    cfg.assembliesRoot = workspaceRoot / "ScriptAssemblies"; // Output for compiled assemblies
+    cfg.generatedProjectRoot = workspaceRoot;                // Not used in this test (auto-generation disabled)
     cfg.disableClr = true;                        // CompileServer path does not require CoreCLR
     cfg.enableHotReload = false;
     cfg.enableAsyncHotReload = false;
@@ -57,7 +57,7 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectUsesServerWhenAvailabl
     ASSERT_TRUE(mgr.Initialize(cfg, pool));
 
     // Use a fake .csproj path under the workspace; server ignores contents and uses AllFiles list
-    auto fakeProject = ws / "GameEngine.Scripts.csproj";
+    auto fakeProject = workspaceRoot / "GameEngine.Scripts.csproj";
     {
         std::ofstream f(fakeProject);
         f << "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
@@ -65,11 +65,7 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectUsesServerWhenAvailabl
     }
 
     auto result = mgr.CompileProject(fakeProject, nullptr);
-    if (!result.success) {
-        GTEST_SKIP() << "CompileServer path failed in this environment; skipping assertions";
-    }
-
-    EXPECT_TRUE(result.success);
+    EXPECT_TRUE(result.success) << result.errorMessage;
 #endif
 }
 
@@ -79,19 +75,16 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectCanReferenceEcsAbiWhen
     GTEST_SKIP() << "ScriptManager compile server integration test is Windows-only in this environment";
 #endif
 #ifdef _WIN32
-    // Only run when the ECS ABI module is staged next to the test executable.
+    // The suite's build stages the ECS ABI module next to the test executable.
     std::filesystem::path engineBinDir = GameEngine::ApplicationPaths::GetExecutableDirectory();
-    if (!std::filesystem::exists(engineBinDir / "GameEngine.ECS.ABI.dll"))
-    {
-        GTEST_SKIP() << "GameEngine.ECS.ABI.dll not found next to test executable; skipping";
-    }
+    ASSERT_TRUE(std::filesystem::exists(engineBinDir / "GameEngine.ECS.ABI.dll"))
+        << "GameEngine.ECS.ABI.dll is not next to the test executable; build HotReloadPipelineTests to stage it";
 
     // Arrange temporary workspace with a simple C# file that references the ECS ABI surface.
-    std::filesystem::path ws = std::filesystem::temp_directory_path() / "GE_SM_CS_EcsAbi";
-    std::error_code ec;
-    std::filesystem::create_directories(ws, ec);
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_SM_CS_EcsAbi"));
+    const std::filesystem::path& workspaceRoot = workspace.Path();
 
-    auto sourcePath = ws / "Foo.cs";
+    auto sourcePath = workspaceRoot / "Foo.cs";
     {
         std::ofstream f(sourcePath);
         f << "using GameEngine.ECS;\n";
@@ -100,11 +93,9 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectCanReferenceEcsAbiWhen
     }
 
     // Compute pipe name and start server
-    std::string pipeName = std::string("GE_CompileServer_") + WorkspaceId::Compute(ws.string());
-    if (!CompileServerTestHost::StartTestCompileServer(pipeName))
-    {
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping integration test";
-    }
+    std::string pipeName = std::string("GE_CompileServer_") + WorkspaceId::Compute(workspaceRoot);
+    ASSERT_TRUE(CompileServerTestHost::StartTestCompileServer(pipeName))
+        << "CompileServerHost did not start; the suite's build builds it, so the launch path failed";
 
     // Ensure server-first path is enabled
     _putenv_s("GE_DISABLE_COMPILE_SERVER", "0");
@@ -113,10 +104,10 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectCanReferenceEcsAbiWhen
     ScriptManager mgr;
 
     ScriptsConfig cfg{};
-    cfg.workspaceRoot = ws;
-    cfg.scriptsRoot = ws;                         // Place sources directly in the workspace
-    cfg.assembliesRoot = ws / "ScriptAssemblies"; // Output for compiled assemblies
-    cfg.generatedProjectRoot = ws;                // Not used in this test (auto-generation disabled)
+    cfg.workspaceRoot = workspaceRoot;
+    cfg.scriptsRoot = workspaceRoot;                         // Place sources directly in the workspace
+    cfg.assembliesRoot = workspaceRoot / "ScriptAssemblies"; // Output for compiled assemblies
+    cfg.generatedProjectRoot = workspaceRoot;                // Not used in this test (auto-generation disabled)
     cfg.disableClr = true;                        // CompileServer path does not require CoreCLR
     cfg.enableHotReload = false;
     cfg.enableAsyncHotReload = false;
@@ -125,7 +116,7 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectCanReferenceEcsAbiWhen
     ASSERT_TRUE(mgr.Initialize(cfg, pool));
 
     // Use a fake .csproj path under the workspace; server ignores contents and uses AllFiles list
-    auto fakeProject = ws / "GameEngine.Scripts.csproj";
+    auto fakeProject = workspaceRoot / "GameEngine.Scripts.csproj";
     {
         std::ofstream f(fakeProject);
         f << "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
@@ -133,12 +124,7 @@ TEST(ScriptManagerCompileServerIntegration, CompileProjectCanReferenceEcsAbiWhen
     }
 
     auto result = mgr.CompileProject(fakeProject, nullptr);
-    if (!result.success)
-    {
-        GTEST_SKIP() << "CompileServer path failed in this environment; skipping assertions";
-    }
-
-    EXPECT_TRUE(result.success);
+    EXPECT_TRUE(result.success) << result.errorMessage;
 #endif
 }
 #ifdef _WIN32
@@ -158,32 +144,31 @@ std::string ReadText(const std::filesystem::path& path)
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-// A workspace whose NuGet sources are one local folder and whose package cache is its own,
-// so a restore never reaches the network or the user's cache. The cache variable is put back
-// when the workspace goes, on every path out of the test.
+// A workspace of its own per test, whose NuGet sources are one local folder and whose package
+// cache is its own, so a restore never reaches the network or the user's cache. The cache
+// variable is put back and the folder is removed when the workspace goes, on every path out.
 class PackageWorkspace
 {
   public:
-    explicit PackageWorkspace(const char* name) : m_Root(std::filesystem::temp_directory_path() / name)
+    explicit PackageWorkspace(const char* prefix) : m_Directory(TestUtils::MakeUniqueTempDirectory(prefix))
     {
         std::error_code ec;
-        std::filesystem::remove_all(m_Root, ec);
-        std::filesystem::create_directories(m_Root / "Assets", ec);
-        std::filesystem::create_directories(m_Root / "feed", ec);
-        WriteText(m_Root / "nuget.config", "<configuration><packageSources><clear />"
+        std::filesystem::create_directories(Root() / "Assets", ec);
+        std::filesystem::create_directories(Root() / "feed", ec);
+        WriteText(Root() / "nuget.config", "<configuration><packageSources><clear />"
                                            "<add key=\"local\" value=\"feed\" /></packageSources></configuration>\n");
         if (const char* previous = std::getenv("NUGET_PACKAGES"))
             m_PreviousCache = previous;
-        _putenv_s("NUGET_PACKAGES", (m_Root / "nuget-cache").string().c_str());
+        _putenv_s("NUGET_PACKAGES", (Root() / "nuget-cache").string().c_str());
     }
     ~PackageWorkspace() { _putenv_s("NUGET_PACKAGES", m_PreviousCache.c_str()); }
     PackageWorkspace(const PackageWorkspace&) = delete;
     PackageWorkspace& operator=(const PackageWorkspace&) = delete;
 
-    const std::filesystem::path& Root() const { return m_Root; }
+    const std::filesystem::path& Root() const { return m_Directory.Path(); }
 
   private:
-    std::filesystem::path m_Root;
+    TestUtils::ScopedTempDir m_Directory;
     std::string m_PreviousCache;
 };
 
@@ -237,7 +222,7 @@ void AddPackage(const std::filesystem::path& projectPath, const std::string& id)
 
 bool StartCompileServerFor(const std::filesystem::path& ws)
 {
-    const std::string pipeName = std::string("GE_CompileServer_") + WorkspaceId::Compute(ws.string());
+    const std::string pipeName = std::string("GE_CompileServer_") + WorkspaceId::Compute(ws);
     if (!CompileServerTestHost::StartTestCompileServer(pipeName))
         return false;
     _putenv_s("GE_DISABLE_COMPILE_SERVER", "0");
@@ -254,8 +239,8 @@ TEST(ScriptManagerCompileServerIntegration, ScriptUsingAPackageCompiles)
     ASSERT_TRUE(PackDependency(ws, "1.0.0", 42));
     WriteText(ws / "Assets" / "Foo.cs",
               "public static class Foo { public static int Smoke() => GeTestDependency.Greeter.Value(); }\n");
-    if (!StartCompileServerFor(ws))
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping integration test";
+    ASSERT_TRUE(StartCompileServerFor(ws))
+        << "CompileServerHost did not start; the suite's build builds it, so the launch path failed";
 
     JobSystem::WorkStealingThreadPool pool(4);
     ScriptManager mgr;
@@ -311,8 +296,8 @@ TEST(ScriptManagerCompileServerIntegration, CentralVersionBumpRestoresTheNewVers
     WriteCentralVersion(ws, "1.0.0");
     WriteText(ws / "Assets" / "Foo.cs",
               "public static class Foo { public static int Smoke() => GeTestDependency.Greeter.Value(); }\n");
-    if (!StartCompileServerFor(ws))
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping integration test";
+    ASSERT_TRUE(StartCompileServerFor(ws))
+        << "CompileServerHost did not start; the suite's build builds it, so the launch path failed";
 
     JobSystem::WorkStealingThreadPool pool(4);
     ScriptManager mgr;
@@ -361,8 +346,8 @@ TEST(ScriptManagerCompileServerIntegration, ClearedPackageCacheRestoresAgain)
     ASSERT_TRUE(PackDependency(ws, "1.0.0", 42));
     WriteText(ws / "Assets" / "Foo.cs",
               "public static class Foo { public static int Smoke() => GeTestDependency.Greeter.Value(); }\n");
-    if (!StartCompileServerFor(ws))
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping integration test";
+    ASSERT_TRUE(StartCompileServerFor(ws))
+        << "CompileServerHost did not start; the suite's build builds it, so the launch path failed";
 
     JobSystem::WorkStealingThreadPool pool(4);
     ScriptManager mgr;
@@ -396,8 +381,8 @@ TEST(ScriptManagerCompileServerIntegration, ReferenceItemCompilesAndIsStaged)
     ASSERT_EQ(build.exitCode, 0) << build.output;
     WriteText(ws / "Assets" / "Foo.cs",
               "public static class Foo { public static int Smoke() => GeTestLocal.Local.Value(); }\n");
-    if (!StartCompileServerFor(ws))
-        GTEST_SKIP() << "CompileServerHost not found or failed to start; skipping integration test";
+    ASSERT_TRUE(StartCompileServerFor(ws))
+        << "CompileServerHost did not start; the suite's build builds it, so the launch path failed";
 
     JobSystem::WorkStealingThreadPool pool(4);
     ScriptManager mgr;

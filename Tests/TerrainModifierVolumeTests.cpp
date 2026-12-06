@@ -2,31 +2,12 @@
 // weight and priority, with shape-unaware effect components stacked on it
 // (spline-modifier-tools-design.html §2a).
 //
-// The oracles here are of three kinds:
+// The oracles here are of two kinds:
 //
-//  1. MIGRATION PARITY — the contract that makes the new model a replacement
-//     rather than an addition. For each of the five migrated effects, a scene
-//     authored the OLD way — the named property block a legacy scene file still
-//     carries, put through the registered schema that converts it — and the SAME
-//     content authored the NEW way (volume + effect) must produce a
-//     BYTE-IDENTICAL bake. Compared with memcmp over the whole
-//     heightfield/splatmap, so a one-LSB arithmetic reordering fails.
+//  1. STACKING — that the effect order is real and reproducible. An
+//     order-dependent pair (flatten-then-noise vs noise-then-flatten) must differ.
 //
-//     The old arm goes through the SCHEMA rather than constructing a pre-volume
-//     component directly, because the schema conversion is what a legacy scene
-//     actually depends on: no scene in this repo carries these blocks any more,
-//     but a project's does, and this is the oracle that keeps such a scene
-//     baking what it always baked. The FILE spelling has its own fixture —
-//     Engine/Tests/Fixtures/TerrainLegacyModifierScene/LegacyTerrainModifiers.scene,
-//     loaded by EngineSceneIOTests — which pins that the blocks still parse and
-//     migrate; these oracles pin that the result bakes identically.
-//
-//  2. STACKING — that the effect order is real and reproducible. An
-//     order-dependent pair (flatten-then-noise vs noise-then-flatten) must differ,
-//     and each ordering must equal the two pre-volume modifiers whose priorities
-//     express the same sequence.
-//
-//  3. SHAPE — that the volume owns the region: spline volumes reproduce the
+//  2. SHAPE — that the volume owns the region: spline volumes reproduce the
 //     Shape::Spline composition, SplinePath and SplineArea differ exactly where a
 //     closed loop encloses something, the inward feather softens a filled rim, and
 //     the sphere guards still refuse what has no sphere path.
@@ -39,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "AssetCore/GUID.h"
+#include "Components/Hierarchy.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
@@ -48,8 +30,8 @@
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
-#include "Scene/SceneIOContext.h"
-#include "Scene/SceneSchemaRegistry.h"
+#include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
+#include "Mathematics/Angle.h"
 #include "Spline/SplineData.h"
 #include "Spline/SplineEvaluator.h"
 #include "SplineECS/SplineService.h"
@@ -58,7 +40,6 @@
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "TerrainECS/Erosion/ErosionFilter.h"
-#include "TerrainECS/Scene/TerrainSceneSchemas.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
@@ -67,7 +48,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -167,7 +147,8 @@ ECS::EntityHandle CreateTerrainEntity(ECS::World& world, TerrainHandle handle, f
     return e;
 }
 
-ECS::EntityHandle CreatePlanetEntity(ECS::World& world, TerrainHandle handle)
+// A planet of kPlanetRadius whose entity stands at `center`.
+ECS::EntityHandle CreatePlanetEntity(ECS::World& world, TerrainHandle handle, const Mathematics::WorldPosition& center)
 {
     auto e = world.CreateEntity();
     Components::Terrain terrain{};
@@ -176,7 +157,9 @@ ECS::EntityHandle CreatePlanetEntity(ECS::World& world, TerrainHandle handle)
     terrain.TerrainDataHandle = handle.Index;
     terrain.TerrainDataGeneration = handle.Generation;
     world.AddComponentImmediate<Components::Terrain>(e, terrain);
-    world.AddComponentImmediate<Components::WorldTransform>(e, Components::WorldTransform{});
+    Components::WorldTransform transform{};
+    transform.Position = center;
+    world.AddComponentImmediate<Components::WorldTransform>(e, transform);
     return e;
 }
 
@@ -309,15 +292,10 @@ std::vector<float32> BakeWorldHeights(
     return worldHeights;
 }
 
-// A sphere bake arm. Answers "did the planet change" by scanning the sculpt store
-// over a fan of directions spanning the modifier's footprint around +Y and
-// returning the largest |offset| found.
-//
-// One direction would not do: fBM is exactly zero at its lattice corners AND at
-// the tangent-plane origin, so the modifier's own centre direction reads
-// unmodified for a noise effect however well it baked. The fan is the aggregate
-// instrument, the sphere analogue of the changed-sample set on the planar side.
-float32 BakeSphereMaxAbsOffset(const std::function<void(ECS::World&, SplineECS::SplineService&)>& author)
+// A sphere bake arm: the heights the planet's layers add over a 9 x 9 fan of
+// directions around +Y, `halfAngle` radians to each side. The planet's entity stands at `planetCenter`.
+std::vector<float32> BakeSphereFanHeights(const std::function<void(ECS::World&, SplineECS::SplineService&)>& author,
+                                          float32 halfAngle, const Mathematics::WorldPosition& planetCenter = {})
 {
     ScopedTerrainService terrainScope;
     ScopedSplineService splineScope;
@@ -326,26 +304,42 @@ float32 BakeSphereMaxAbsOffset(const std::function<void(ECS::World&, SplineECS::
 
     const TerrainHandle handle = CreateBakedTerrain(terrainSvc);
     ECS::World world;
-    const ECS::EntityHandle planet = CreatePlanetEntity(world, handle);
+    const ECS::EntityHandle planet = CreatePlanetEntity(world, handle, planetCenter);
     author(world, splineSvc);
 
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
 
-    // The footprints under test are <= ~150 m on a 2 km planet, so 0.08 rad of
-    // angular half-extent covers them with room to spare.
     constexpr int32 kFan = 9;
-    constexpr float32 kHalfAngle = 0.08f;
-    float32 maxAbs = 0.0f;
+    std::vector<float32> heights;
+    heights.reserve(kFan * kFan);
     for (int32 iz = 0; iz < kFan; ++iz)
         for (int32 ix = 0; ix < kFan; ++ix)
         {
-            const float32 ax = kHalfAngle * (2.0f * static_cast<float32>(ix) / (kFan - 1) - 1.0f);
-            const float32 az = kHalfAngle * (2.0f * static_cast<float32>(iz) / (kFan - 1) - 1.0f);
+            const float32 ax = halfAngle * (2.0f * static_cast<float32>(ix) / (kFan - 1) - 1.0f);
+            const float32 az = halfAngle * (2.0f * static_cast<float32>(iz) / (kFan - 1) - 1.0f);
             const float32 len = std::sqrt(ax * ax + 1.0f + az * az);
-            const float32 h = PlanetLayerHeight(terrainSvc, planet.id, Mathematics::Vector3(ax / len, 1.0f / len, az / len));
-            maxAbs = std::max(maxAbs, std::abs(h));
+            heights.push_back(
+                PlanetLayerHeight(terrainSvc, planet, Mathematics::Vector3(ax / len, 1.0f / len, az / len)));
         }
+    return heights;
+}
+
+// Answers "did the planet change": the largest |offset| over a fan that spans
+// the modifier's footprint around +Y.
+//
+// One direction would not do: fBM is exactly zero at its lattice corners AND at
+// the tangent-plane origin, so the modifier's own centre direction reads
+// unmodified for a noise effect however well it baked. The fan is the aggregate
+// instrument, the sphere analogue of the changed-sample set on the planar side.
+float32 BakeSphereMaxAbsOffset(const std::function<void(ECS::World&, SplineECS::SplineService&)>& author)
+{
+    // The footprints under test are <= ~150 m on a 2 km planet, so 0.08 rad of
+    // angular half-extent covers them with room to spare.
+    constexpr float32 kHalfAngle = 0.08f;
+    float32 maxAbs = 0.0f;
+    for (const float32 h : BakeSphereFanHeights(author, kHalfAngle))
+        maxAbs = std::max(maxAbs, std::abs(h));
     return maxAbs;
 }
 
@@ -410,97 +404,17 @@ ECS::EntityHandle CreateCircleVolume(ECS::World& world, float32 priority = 0.0f)
     return e;
 }
 
-// Author a pre-volume modifier the ONLY way a scene can still express one: as the
-// named property block a legacy scene file carries, applied through the registered
-// schema. The schema converts it to a volume + effect on the spot, so what these
-// oracles compare is the MIGRATION's output against the same content authored
-// directly — the contract that keeps a legacy scene baking what it always baked.
-//
-// The shape block is spelled from the same constants CreateCircleVolume uses, so
-// the two arms cannot drift into describing different regions.
-// 9 significant digits is the round-trip width for binary32: the text these
-// oracles feed the schema must parse back to the SAME float the volume arm is
-// built from, or a byte-identical bake comparison would fail on the formatting
-// rather than on the migration.
-std::string FormatF32(float32 v)
-{
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(v));
-    return std::string(buf);
-}
-
-// Apply one legacy block to an existing entity. ApplyProperties is the grouped
-// hook the scene loader uses, and the only one that sees a whole block at once.
-void ApplyLegacyBlock(ECS::World& world, ECS::EntityHandle entity,
-                      std::string_view componentName,
-                      const std::vector<std::pair<std::string, std::string>>& block)
-{
-    Scene::EnsureTerrainSceneSchemasRegistered();
-    const auto* schema = Scene::SceneSchemaRegistry::Find(componentName);
-    ASSERT_NE(schema, nullptr) << componentName;
-
-    std::vector<std::pair<std::string_view, std::string_view>> pairs;
-    pairs.reserve(block.size());
-    for (const auto& kv : block)
-        pairs.emplace_back(kv.first, kv.second);
-
-    Scene::SceneReadContext ctx{};
-    std::string err;
-    std::size_t failed = 0;
-    ASSERT_TRUE(schema->ApplyProperties(world, entity, ctx, pairs, &err, &failed))
-        << componentName << " property " << failed << ": " << err;
-}
-
-// The pre-volume common shape block, spelled to match CreateCircleVolume exactly.
-std::vector<std::pair<std::string, std::string>> LegacyCircleShapeProps(float32 priority = 0.0f)
-{
-    return {{"shape", "0"}, // TerrainModifierShape::Circle
-            {"radius", FormatF32(kCircleRadius)},
-            {"recthalfx", FormatF32(kCircleRadius)},
-            {"recthalfz", FormatF32(kCircleRadius)},
-            {"falloff", FormatF32(kCircleFalloff)},
-            {"priority", FormatF32(priority)}};
-}
-
-ECS::EntityHandle CreateMigratedLegacyModifier(
-    ECS::World& world, std::string_view componentName,
-    const std::vector<std::pair<std::string, std::string>>& props,
-    float32 priority = 0.0f)
-{
-    auto e = world.CreateEntity();
-    world.AddComponentImmediate<Components::WorldTransform>(e, IdentityAt(kModX, kModY, kModZ));
-
-    std::vector<std::pair<std::string, std::string>> block = LegacyCircleShapeProps(priority);
-    block.insert(block.end(), props.begin(), props.end());
-    ApplyLegacyBlock(world, e, componentName, block);
-    return e;
-}
-
 Components::TerrainNoiseEffect SharedNoiseEffect()
 {
     Components::TerrainNoiseEffect fx{};
     fx.Blend = Components::TerrainModifierBlend::Add;
-    fx.Frequency = 6.0f;
+    fx.FeatureSize = 42.0f;
     fx.Amplitude = 18.0f;
     fx.Octaves = 3;
     fx.Seed = 91u;
     fx.Lacunarity = 2.1f;
     fx.Persistence = 0.45f;
     return fx;
-}
-
-// The same noise, spelled as the property block a legacy scene carries. Folded
-// from SharedNoiseEffect so the two arms cannot drift into different noise.
-std::vector<std::pair<std::string, std::string>> SharedNoiseProps()
-{
-    const auto fx = SharedNoiseEffect();
-    return {{"blend", std::to_string(static_cast<uint32>(fx.Blend))},
-            {"frequency", FormatF32(fx.Frequency)},
-            {"amplitude", FormatF32(fx.Amplitude)},
-            {"octaves", std::to_string(fx.Octaves)},
-            {"seed", std::to_string(fx.Seed)},
-            {"lacunarity", FormatF32(fx.Lacunarity)},
-            {"persistence", FormatF32(fx.Persistence)}};
 }
 
 // A straight band along +X at Z = 0 spanning x = -80..80, authored at height y.
@@ -516,251 +430,6 @@ std::vector<Mathematics::Vector3> ClosedLoopPoints(float32 y)
 }
 
 } // namespace
-
-// ---------------------------------------------------------------------------
-// 1 · Migration parity — the same content, authored both ways, byte-identical
-// ---------------------------------------------------------------------------
-
-TEST(TerrainVolumeMigration, FlattenAbsoluteTargetMatchesLegacyModifier)
-{
-    constexpr float32 kTarget = 42.0f;
-
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        CreateMigratedLegacyModifier(w, "TerrainFlattenModifier",
-                                     {{"targetheight", "42"}, {"useentityheight", "false"}});
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        const auto e = CreateCircleVolume(w);
-        Components::TerrainFlattenEffect fx{};
-        fx.UseVolumeHeight = false;
-        fx.TargetHeight = kTarget;
-        w.AddComponentImmediate<Components::TerrainFlattenEffect>(e, fx);
-    });
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty())
-        << "the migrated arm baked nothing — the parity assertion below would be vacuous";
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights))
-        << "volume + flatten effect is not byte-identical to the migrated flatten block";
-}
-
-TEST(TerrainVolumeMigration, FlattenToEntityHeightMatchesLegacyModifier)
-{
-    // The legacy block ignored targetHeight when useEntityHeight was set; the
-    // effect expresses that as a zero offset from the volume's reference height.
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        CreateMigratedLegacyModifier(w, "TerrainFlattenModifier",
-                                     {{"targetheight", "42"}, {"useentityheight", "true"}});
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        const auto e = CreateCircleVolume(w);
-        Components::TerrainFlattenEffect fx{};
-        fx.UseVolumeHeight = true;
-        fx.TargetHeight = 0.0f;
-        w.AddComponentImmediate<Components::TerrainFlattenEffect>(e, fx);
-    });
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty());
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights));
-}
-
-TEST(TerrainVolumeMigration, NoiseMatchesLegacyModifier)
-{
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        CreateMigratedLegacyModifier(w, "TerrainNoiseModifier", SharedNoiseProps());
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        const auto e = CreateCircleVolume(w);
-        w.AddComponentImmediate<Components::TerrainNoiseEffect>(e, SharedNoiseEffect());
-    });
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty());
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights));
-}
-
-TEST(TerrainVolumeMigration, StampWithMaskMatchesLegacyModifier)
-{
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        CreateMigratedLegacyModifier(
-            w, "TerrainStampModifier",
-            {{"blend", std::to_string(static_cast<uint32>(Components::TerrainModifierBlend::Add))},
-             {"heightscale", "22"},
-             {"rotation", "37"},
-             // The schema takes an asset slot as a quoted GUID string.
-             {"stampasset", "\"" + StampMaskGuid().ToString() + "\""}});
-    }, /*seedStampMask=*/true);
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        const auto e = CreateCircleVolume(w);
-        Components::TerrainStampEffect fx{};
-        fx.Blend = Components::TerrainModifierBlend::Add;
-        fx.HeightScale = 22.0f;
-        fx.Rotation = 37.0f;
-        fx.StampAssetGuid.Set(StampMaskGuid());
-        w.AddComponentImmediate<Components::TerrainStampEffect>(e, fx);
-    }, /*seedStampMask=*/true);
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty());
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights));
-}
-
-TEST(TerrainVolumeMigration, PaintLayerMatchesLegacyModifier)
-{
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        CreateMigratedLegacyModifier(w, "TerrainPaintLayerModifier",
-                                     {{"layerindex", "2"},
-                                      {"strength", "0.65"},
-                                      {"replace", "true"}});
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        const auto e = CreateCircleVolume(w);
-        Components::TerrainPaintLayerEffect fx{};
-        fx.LayerIndex = 2;
-        fx.Strength = 0.65f;
-        fx.Replace = true;
-        w.AddComponentImmediate<Components::TerrainPaintLayerEffect>(e, fx);
-    });
-
-    EXPECT_FALSE(BytewiseEqual(legacy.BaseSplat, legacy.BakedSplat))
-        << "the legacy arm painted nothing — the parity assertion below would be vacuous";
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedSplat, volume.BakedSplat))
-        << "volume + paint effect is not byte-identical to the paint layer modifier";
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights))
-        << "a paint-only volume must leave the heightfield alone, exactly as PaintLayer does";
-}
-
-// The spline modifier is volume(SplinePath) + flatten, and its HeightOffset is the
-// flatten effect's offset from the volume reference height (the spline's own Y).
-TEST(TerrainVolumeMigration, SplineFlattenMatchesLegacySplineModifier)
-{
-    constexpr float32 kSplineY = 24.0f;
-    constexpr float32 kOffset = -6.0f;
-    constexpr float32 kFalloff = 7.0f;
-    constexpr float32 kRadius = 12.0f;
-
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService& svc) {
-        const auto e = CreateSplineEntity(w, svc, StraightSplinePoints(kSplineY), kRadius, false);
-        ApplyLegacyBlock(w, e, "TerrainSplineModifier",
-                         {{"falloff", FormatF32(kFalloff)},
-                          {"flatten", "true"},
-                          {"heightoffset", FormatF32(kOffset)}});
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService& svc) {
-        const auto e = CreateSplineEntity(w, svc, StraightSplinePoints(kSplineY), kRadius, false);
-        Components::TerrainModifierVolume vol{};
-        vol.Shape = Components::TerrainVolumeShape::SplinePath;
-        vol.Falloff = kFalloff;
-        w.AddComponentImmediate<Components::TerrainModifierVolume>(e, vol);
-        Components::TerrainFlattenEffect fx{};
-        fx.UseVolumeHeight = true;
-        fx.TargetHeight = kOffset;
-        w.AddComponentImmediate<Components::TerrainFlattenEffect>(e, fx);
-    });
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty());
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights));
-}
-
-TEST(TerrainVolumeMigration, SplineOffsetModeMatchesLegacySplineModifier)
-{
-    constexpr float32 kSplineY = 24.0f;
-    constexpr float32 kOffset = 9.0f;
-    constexpr float32 kFalloff = 7.0f;
-    constexpr float32 kRadius = 12.0f;
-
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService& svc) {
-        const auto e = CreateSplineEntity(w, svc, StraightSplinePoints(kSplineY), kRadius, false);
-        ApplyLegacyBlock(w, e, "TerrainSplineModifier",
-                         {{"falloff", FormatF32(kFalloff)},
-                          {"flatten", "false"},
-                          {"heightoffset", FormatF32(kOffset)}});
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService& svc) {
-        const auto e = CreateSplineEntity(w, svc, StraightSplinePoints(kSplineY), kRadius, false);
-        Components::TerrainModifierVolume vol{};
-        vol.Shape = Components::TerrainVolumeShape::SplinePath;
-        vol.Falloff = kFalloff;
-        w.AddComponentImmediate<Components::TerrainModifierVolume>(e, vol);
-        Components::TerrainHeightOffsetEffect fx{};
-        fx.Offset = kOffset;
-        fx.Blend = Components::TerrainModifierBlend::Add;
-        w.AddComponentImmediate<Components::TerrainHeightOffsetEffect>(e, fx);
-    });
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty());
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights));
-}
-
-// Shape::Spline on a shared-shape modifier (#832) is volume(SplinePath) + effect.
-TEST(TerrainVolumeMigration, SplineShapedNoiseMatchesLegacyShapeSpline)
-{
-    constexpr float32 kFalloff = 4.0f;
-    constexpr float32 kRadius = 10.0f;
-
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService& svc) {
-        const auto e = CreateSplineEntity(w, svc, StraightSplinePoints(0.0f), kRadius, false);
-        auto block = SharedNoiseProps();
-        block.emplace_back("shape", "2"); // TerrainModifierShape::Spline
-        block.emplace_back("falloff", FormatF32(kFalloff));
-        ApplyLegacyBlock(w, e, "TerrainNoiseModifier", block);
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService& svc) {
-        const auto e = CreateSplineEntity(w, svc, StraightSplinePoints(0.0f), kRadius, false);
-        Components::TerrainModifierVolume vol{};
-        vol.Shape = Components::TerrainVolumeShape::SplinePath;
-        vol.Falloff = kFalloff;
-        w.AddComponentImmediate<Components::TerrainModifierVolume>(e, vol);
-        w.AddComponentImmediate<Components::TerrainNoiseEffect>(e, SharedNoiseEffect());
-    });
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty());
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights));
-}
-
-// Shape::Spline resolved through the XZ SDF, which FILLS a closed loop — so the
-// exact migration of a spline-shaped modifier is SplineArea, not SplinePath.
-// Pins the schema layer's mapping choice: with SplinePath, a closed-loop scene
-// would silently lose its interior on load.
-TEST(TerrainVolumeMigration, ClosedSplineShapeMigratesToSplineAreaNotPath)
-{
-    constexpr float32 kFalloff = 4.0f;
-    constexpr float32 kRadius = 6.0f;
-
-    auto legacyAuthor = [](ECS::World& w, SplineECS::SplineService& svc) {
-        const auto e = CreateSplineEntity(w, svc, ClosedLoopPoints(0.0f), kRadius, /*closed=*/true);
-        auto block = SharedNoiseProps();
-        block.emplace_back("shape", "2"); // TerrainModifierShape::Spline
-        block.emplace_back("falloff", FormatF32(kFalloff));
-        ApplyLegacyBlock(w, e, "TerrainNoiseModifier", block);
-    };
-    auto volumeAuthor = [](Components::TerrainVolumeShape shape) {
-        return [shape](ECS::World& w, SplineECS::SplineService& svc) {
-            const auto e = CreateSplineEntity(w, svc, ClosedLoopPoints(0.0f), kRadius, /*closed=*/true);
-            Components::TerrainModifierVolume vol{};
-            vol.Shape = shape;
-            vol.Falloff = kFalloff;
-            w.AddComponentImmediate<Components::TerrainModifierVolume>(e, vol);
-            w.AddComponentImmediate<Components::TerrainNoiseEffect>(e, SharedNoiseEffect());
-        };
-    };
-
-    const BakeArm legacy = Bake(legacyAuthor);
-    const BakeArm area = Bake(volumeAuthor(Components::TerrainVolumeShape::SplineArea));
-    const BakeArm path = Bake(volumeAuthor(Components::TerrainVolumeShape::SplinePath));
-
-    EXPECT_FALSE(ChangedSamples(legacy.BaseHeights, legacy.BakedHeights).empty());
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, area.BakedHeights))
-        << "SplineArea must reproduce Shape::Spline exactly on a closed loop";
-    EXPECT_FALSE(BytewiseEqual(legacy.BakedHeights, path.BakedHeights))
-        << "SplinePath equals Shape::Spline here — then the two shapes are one behaviour "
-           "and the migration mapping is untested";
-}
 
 // ---------------------------------------------------------------------------
 // 1b · Flatten's unit — TargetHeight is a WORLD Y, not a height above the terrain
@@ -892,7 +561,7 @@ TEST(TerrainFlattenWorldHeight, VolumeReferenceFlattenLandsOnTheSameWorldHeightW
 }
 
 // ---------------------------------------------------------------------------
-// 2 · Stacking — the order is real, reproducible, and equals the priority chain
+// 2 · Stacking — the order is real and reproducible
 // ---------------------------------------------------------------------------
 
 namespace
@@ -954,27 +623,6 @@ TEST(TerrainVolumeStacking, StackOrderIsDeterministicAcrossBakes)
 
     EXPECT_TRUE(BytewiseEqual(first.BakedHeights, second.BakedHeights))
         << "the stack order depends on component ADD order, not on StackOrder";
-}
-
-// The stack within a volume is the same sequencing the pre-volume model expressed
-// with per-modifier Priority — so a migrated two-effect region is byte-identical
-// to the two components it replaces.
-TEST(TerrainVolumeStacking, StackOrderMatchesLegacyPriorityChain)
-{
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        CreateMigratedLegacyModifier(w, "TerrainFlattenModifier",
-                                     {{"targetheight", "42"}, {"useentityheight", "false"}},
-                                     /*priority=*/0.0f);
-        CreateMigratedLegacyModifier(w, "TerrainNoiseModifier", SharedNoiseProps(),
-                                     /*priority=*/1.0f);
-    });
-
-    const BakeArm volume = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        AuthorFlattenAndNoiseVolume(w, /*flattenOrder=*/0, /*noiseOrder=*/1);
-    });
-
-    EXPECT_TRUE(BytewiseEqual(legacy.BakedHeights, volume.BakedHeights))
-        << "a two-effect volume is not byte-identical to the two priority-ordered modifiers";
 }
 
 // Cross-volume ordering stays Priority, independent of the within-volume stack.
@@ -1394,6 +1042,16 @@ ECS::EntityHandle CreateSphereVolume(ECS::World& w, Components::TerrainVolumeSha
     w.AddComponentImmediate<Components::WorldTransform>(e, IdentityAt(0.0f, kPlanetRadius, 0.0f));
     return e;
 }
+
+// A circle of `radius` and `falloff` on the planet along +Y with the shared noise.
+void AddSphereNoiseCircle(ECS::World& w, float32 radius, float32 falloff)
+{
+    const auto e = CreateSphereVolume(w, Components::TerrainVolumeShape::Circle);
+    auto* volume = w.GetComponentForWrite<Components::TerrainModifierVolume>(e);
+    volume->Radius = radius;
+    volume->Falloff = falloff;
+    w.AddComponentImmediate<Components::TerrainNoiseEffect>(e, SharedNoiseEffect());
+}
 } // namespace
 
 // Positive control: without this, the two refusal oracles below would pass on a
@@ -1405,6 +1063,53 @@ TEST(TerrainVolumeSphere, NoiseEffectVolumeBakesOnAPlanet)
         w.AddComponentImmediate<Components::TerrainNoiseEffect>(e, SharedNoiseEffect());
     });
     EXPECT_GT(maxOffset, 0.0f) << "a circle volume with a noise effect baked nothing on the planet";
+}
+
+// A noise circle on a 2 km planet whose entity stands at (8192, 0, -4096), 2 km above the entity, bakes the layer
+// bytes that the same circle bakes 2 km above a planet at the origin: the bake takes the circle's direction from the
+// entity.
+TEST(TerrainVolumeSphere, ANoiseCircleOnAPlanetAwayFromTheOriginBakesWhatItBakesAtTheOrigin)
+{
+    constexpr float32 kHalfAngle = 0.05f;
+    const std::vector<float32> atOrigin = BakeSphereFanHeights(
+        [](ECS::World& w, SplineECS::SplineService&) { AddSphereNoiseCircle(w, 80.0f, 20.0f); }, kHalfAngle);
+    const Mathematics::WorldPosition center{8192.0, 0.0, -4096.0};
+    const std::vector<float32> away = BakeSphereFanHeights(
+        [&center](ECS::World& w, SplineECS::SplineService&) {
+            AddSphereNoiseCircle(w, 80.0f, 20.0f);
+            w.Query<ECS::Write<Components::WorldTransform>, ECS::Read<Components::TerrainModifierVolume>>().Each(
+                [&center](Components::WorldTransform& transform, const Components::TerrainModifierVolume&) {
+                    transform.Position = center + Mathematics::Vector3(0.0f, kPlanetRadius, 0.0f);
+                });
+        },
+        kHalfAngle, center);
+    float32 largest = 0.0f;
+    for (const float32 h : atOrigin)
+        largest = std::max(largest, std::abs(h));
+    ASSERT_GT(largest, 1.0f) << "the noise moved no ground on the planet at the origin";
+    EXPECT_TRUE(BytewiseEqual(away, atOrigin)) << "the circle on the far planet baked other heights";
+}
+
+// The noise's size is meters on a planet too: a 100 m volume and a 60 m volume with the same noise hold
+// the same heights where both reach with full weight. Both footprints write level 0 of the planet's layer.
+TEST(TerrainVolumeSphere, ANoiseOnAPlanetKeepsItsBumpsWhateverTheVolumeSize)
+{
+    // 0.02 rad is 40 m on the 2 km planet: inside both volumes, past their falloff.
+    constexpr float32 kHalfAngle = 0.02f;
+    const std::vector<float32> wide = BakeSphereFanHeights(
+        [](ECS::World& w, SplineECS::SplineService&) { AddSphereNoiseCircle(w, 80.0f, 20.0f); }, kHalfAngle);
+    const std::vector<float32> narrow = BakeSphereFanHeights(
+        [](ECS::World& w, SplineECS::SplineService&) { AddSphereNoiseCircle(w, 60.0f, 0.0f); }, kHalfAngle);
+    ASSERT_EQ(wide.size(), narrow.size());
+    float32 largestHeight = 0.0f;
+    float32 largestDifference = 0.0f;
+    for (std::size_t i = 0; i < wide.size(); ++i)
+    {
+        largestHeight = std::max(largestHeight, std::abs(wide[i]));
+        largestDifference = std::max(largestDifference, std::abs(wide[i] - narrow[i]));
+    }
+    EXPECT_GT(largestHeight, 1.0f) << "the noise moved no ground on the planet";
+    EXPECT_LE(largestDifference, 1.0e-4f) << "the bumps changed size with the volume";
 }
 
 TEST(TerrainVolumeSphere, PaintOnlyVolumeBakesNothingOnAPlanet)
@@ -1479,9 +1184,9 @@ TEST(TerrainVolumeSphere, PooledFlattenBakesNothingOnAPlanet)
 // the gate sleeps is a lost edit: the terrain keeps the previous bake, and the
 // only recovery is nudging something the gate does happen to watch.
 //
-// Every terrain scene is a volume scene now, migrated or authored: the entity
-// carries the volume (a watched root) plus its effect columns and nothing else,
-// so these tests exercise the only shape there is.
+// Every terrain scene is a volume scene: the entity carries the volume (a watched
+// root) plus its effect columns and nothing else, so these tests exercise the only
+// shape there is.
 //
 // Two instrument traps these tests are built around:
 //
@@ -1494,9 +1199,8 @@ TEST(TerrainVolumeSphere, PooledFlattenBakesNothingOnAPlanet)
 
 namespace
 {
-// The volume + one noise effect — what TerrainSceneSchemas leaves behind once a
-// scene load migrates a legacy noise modifier.
-ECS::EntityHandle CreateMigratedNoiseVolume(ECS::World& world)
+// The volume + one noise effect, as a scene load leaves them on an entity.
+ECS::EntityHandle CreateCircleNoiseVolume(ECS::World& world)
 {
     const auto e = CreateCircleVolume(world);
     world.AddComponentImmediate<Components::TerrainNoiseEffect>(e, SharedNoiseEffect());
@@ -1518,7 +1222,7 @@ uint64 SettleGate(ECS::World& world, TerrainModifierSystem& system)
 {
     for (int i = 0; i < 6; ++i)
         Tick(world, system);
-    return TerrainModifierSystem::GetGatherCountForTests();
+    return TerrainModifierSystem::GetGatherCount();
 }
 
 // Settle, then confirm the scene is genuinely quiet before an edit is applied.
@@ -1528,10 +1232,10 @@ uint64 SettleAndRequireQuiet(ECS::World& world, TerrainModifierSystem& system)
     const uint64 settled = SettleGate(world, system);
     for (int i = 0; i < 8; ++i)
         Tick(world, system);
-    EXPECT_EQ(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled)
         << "idle ticks still ran the modifier gather in a volume scene — the wake "
            "assertions in this suite would pass vacuously";
-    return TerrainModifierSystem::GetGatherCountForTests();
+    return TerrainModifierSystem::GetGatherCount();
 }
 
 std::vector<float32> CopyHeights(const TerrainData& data)
@@ -1552,14 +1256,48 @@ struct VolumeGateScene
     TerrainData* Data = nullptr;
     ECS::World World;
     TerrainModifierSystem System;
+    ECS::EntityHandle TerrainEntity;
 
-    VolumeGateScene()
+    explicit VolumeGateScene(bool withTerrainEntity = true)
     {
         auto& svc = TerrainService::Get();
         Handle = CreateBakedTerrain(svc);
         Data = svc.GetTerrainData(Handle);
         EnableTerrainModifierLifecycleEvents(World);
-        CreateTerrainEntity(World, Handle, 0.0f);
+        if (withTerrainEntity)
+            TerrainEntity = CreateTerrainEntity(World, Handle, 0.0f);
+    }
+
+    void MoveTerrainX(float32 x)
+    {
+        auto* xf = World.GetComponentForWrite<Components::WorldTransform>(TerrainEntity);
+        ASSERT_NE(xf, nullptr);
+        xf->Position.X = x;
+    }
+
+    // Destroys the terrain entity and its data, then creates both again on the Flat base (zero heights).
+    void RecreateTerrainOnFlatBase()
+    {
+        auto& svc = TerrainService::Get();
+        World.DestroyEntityImmediate(TerrainEntity);
+        svc.DestroyTerrain(Handle);
+        Handle = svc.CreateTerrain(MakeTestConfig());
+        Data = svc.GetTerrainData(Handle);
+        ASSERT_NE(Data, nullptr);
+        Data->MarkFullDirty();
+        svc.RebuildQuadtree(Handle);
+        Data->ResetSplatmapAndCommitRange();
+
+        Components::Terrain terrain{};
+        terrain.SizeX = kWorldSize;
+        terrain.SizeZ = kWorldSize;
+        terrain.HeightScale = kHeightScale;
+        terrain.TerrainDataHandle = Handle.Index;
+        terrain.TerrainDataGeneration = Handle.Generation;
+        ASSERT_EQ(terrain.BaseSource, Components::TerrainBaseSource::Flat);
+        TerrainEntity = World.CreateEntity();
+        World.AddComponentImmediate<Components::Terrain>(TerrainEntity, terrain);
+        World.AddComponentImmediate<Components::WorldTransform>(TerrainEntity, IdentityAt(0.0f, 0.0f, 0.0f));
     }
 };
 } // namespace
@@ -1571,13 +1309,107 @@ TEST(TerrainVolumeGate, IdleVolumeSceneStopsGathering)
 {
     VolumeGateScene scene;
     ASSERT_NE(scene.Data, nullptr);
-    CreateMigratedNoiseVolume(scene.World);
+    CreateCircleNoiseVolume(scene.World);
 
     const uint64 settled = SettleGate(scene.World, scene.System);
+    const uint64 settledVersion = scene.Data->HeightfieldVersion;
     for (int i = 0; i < 8; ++i)
         Tick(scene.World, scene.System);
-    EXPECT_EQ(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled)
         << "idle ticks still ran the modifier gather in a volume scene";
+    EXPECT_EQ(scene.Data->HeightfieldVersion, settledVersion) << "idle ticks still re-baked the terrain";
+}
+
+// A terrain move changes no input of the gather. The bake runs again from the last gather and
+// lands the heights that a gather after the move lands.
+TEST(TerrainVolumeGate, TerrainMoveBakesFromTheLastGather)
+{
+    constexpr float32 kMovedX = 24.0f;
+    std::vector<float32> movedAfterSettle;
+    {
+        VolumeGateScene scene;
+        ASSERT_NE(scene.Data, nullptr);
+        CreateCircleNoiseVolume(scene.World);
+        const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
+        const uint64 versionBefore = scene.Data->HeightfieldVersion;
+        const std::vector<float32> beforeMove = CopyHeights(*scene.Data);
+
+        scene.MoveTerrainX(kMovedX);
+        Tick(scene.World, scene.System);
+
+        EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled)
+            << "a terrain move ran the modifier gather";
+        EXPECT_GT(scene.Data->HeightfieldVersion, versionBefore) << "a terrain move did not re-bake the terrain";
+        movedAfterSettle = CopyHeights(*scene.Data);
+        EXPECT_FALSE(BytewiseEqual(beforeMove, movedAfterSettle)) << "the move changed no height";
+    }
+
+    VolumeGateScene scene;
+    ASSERT_NE(scene.Data, nullptr);
+    CreateCircleNoiseVolume(scene.World);
+    scene.MoveTerrainX(kMovedX);
+    SettleGate(scene.World, scene.System);
+    EXPECT_TRUE(BytewiseEqual(movedAfterSettle, CopyHeights(*scene.Data)))
+        << "the bake from the last gather differs from a bake after a fresh gather";
+}
+
+// Progressive load: the terrain arrives after its modifiers were gathered. That changes no input of
+// the gather, so the bake from the last gather lands the heights of a scene that had the terrain first.
+TEST(TerrainVolumeGate, TerrainArrivingAfterItsModifiersBakesFromTheLastGather)
+{
+    std::vector<float32> terrainFirst;
+    {
+        VolumeGateScene scene;
+        ASSERT_NE(scene.Data, nullptr);
+        CreateCircleNoiseVolume(scene.World);
+        SettleGate(scene.World, scene.System);
+        terrainFirst = CopyHeights(*scene.Data);
+    }
+
+    VolumeGateScene scene(false);
+    ASSERT_NE(scene.Data, nullptr);
+    const std::vector<float32> base = CopyHeights(*scene.Data);
+    CreateCircleNoiseVolume(scene.World);
+    const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
+    CreateTerrainEntity(scene.World, scene.Handle, 0.0f);
+    Tick(scene.World, scene.System);
+
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled) << "the terrain arrival ran the modifier gather";
+    EXPECT_FALSE(BytewiseEqual(base, terrainFirst)) << "the volume changed no height, so the check below proves nothing";
+    EXPECT_TRUE(BytewiseEqual(terrainFirst, CopyHeights(*scene.Data)))
+        << "the terrain that arrived after its modifiers did not get their bake";
+}
+
+// Base change: the terrain is destroyed and created again with another base. That changes no input of
+// the gather, so the bake from the last gather lands the heights of a scene that had the new base first.
+TEST(TerrainVolumeGate, TerrainRecreatedWithAnotherBaseBakesFromTheLastGather)
+{
+    std::vector<float32> flatBase;
+    std::vector<float32> flatFirst;
+    {
+        VolumeGateScene scene;
+        scene.RecreateTerrainOnFlatBase();
+        ASSERT_NE(scene.Data, nullptr);
+        flatBase = CopyHeights(*scene.Data);
+        CreateCircleNoiseVolume(scene.World);
+        SettleGate(scene.World, scene.System);
+        flatFirst = CopyHeights(*scene.Data);
+    }
+
+    VolumeGateScene scene;
+    ASSERT_NE(scene.Data, nullptr);
+    CreateCircleNoiseVolume(scene.World);
+    const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
+    const std::vector<float32> noiseBaked = CopyHeights(*scene.Data);
+    scene.RecreateTerrainOnFlatBase();
+    ASSERT_NE(scene.Data, nullptr);
+    Tick(scene.World, scene.System);
+
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled) << "the base change ran the modifier gather";
+    EXPECT_FALSE(BytewiseEqual(flatBase, flatFirst)) << "the volume changed no height, so the check below proves nothing";
+    EXPECT_FALSE(BytewiseEqual(noiseBaked, flatFirst)) << "the base change changed no height";
+    EXPECT_TRUE(BytewiseEqual(flatFirst, CopyHeights(*scene.Data)))
+        << "the terrain created again with another base did not get the bake of its modifiers";
 }
 
 // The headline escape: editing the volume's own region fields while the gate
@@ -1586,7 +1418,7 @@ TEST(TerrainVolumeGate, VolumeFalloffEditWakesTheGatherAndRebakes)
 {
     VolumeGateScene scene;
     ASSERT_NE(scene.Data, nullptr);
-    const auto volume = CreateMigratedNoiseVolume(scene.World);
+    const auto volume = CreateCircleNoiseVolume(scene.World);
 
     const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
     const std::vector<float32> beforeEdit = CopyHeights(*scene.Data);
@@ -1597,7 +1429,7 @@ TEST(TerrainVolumeGate, VolumeFalloffEditWakesTheGatherAndRebakes)
 
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "editing a volume's falloff did not wake the modifier gather";
     EXPECT_FALSE(BytewiseEqual(beforeEdit, CopyHeights(*scene.Data)))
         << "editing a volume's falloff did not re-bake the terrain";
@@ -1609,7 +1441,7 @@ TEST(TerrainVolumeGate, MovingAVolumeWakesTheGatherAndRebakes)
 {
     VolumeGateScene scene;
     ASSERT_NE(scene.Data, nullptr);
-    const auto volume = CreateMigratedNoiseVolume(scene.World);
+    const auto volume = CreateCircleNoiseVolume(scene.World);
 
     const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
     const std::vector<float32> beforeEdit = CopyHeights(*scene.Data);
@@ -1620,8 +1452,8 @@ TEST(TerrainVolumeGate, MovingAVolumeWakesTheGatherAndRebakes)
 
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
-        << "moving a volume did not wake the modifier gather";
+    EXPECT_EQ(TerrainModifierSystem::GetGatherCount(), settled + 1)
+        << "moving a volume did not run the modifier gather exactly once";
     EXPECT_FALSE(BytewiseEqual(beforeEdit, CopyHeights(*scene.Data)))
         << "moving a volume did not re-bake the terrain";
 }
@@ -1633,7 +1465,7 @@ TEST(TerrainVolumeGate, EffectFieldEditWakesTheGatherAndRebakes)
 {
     VolumeGateScene scene;
     ASSERT_NE(scene.Data, nullptr);
-    const auto volume = CreateMigratedNoiseVolume(scene.World);
+    const auto volume = CreateCircleNoiseVolume(scene.World);
 
     const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
     const std::vector<float32> beforeEdit = CopyHeights(*scene.Data);
@@ -1644,7 +1476,7 @@ TEST(TerrainVolumeGate, EffectFieldEditWakesTheGatherAndRebakes)
 
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "editing an effect's amplitude did not wake the modifier gather";
     EXPECT_FALSE(BytewiseEqual(beforeEdit, CopyHeights(*scene.Data)))
         << "editing an effect's amplitude did not re-bake the terrain";
@@ -1666,7 +1498,7 @@ TEST(TerrainVolumeGate, AddingAnEffectWakesTheGatherAndRebakes)
     Tick(scene.World, scene.System);
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "adding an effect to a volume did not wake the modifier gather";
     EXPECT_FALSE(BytewiseEqual(beforeEdit, CopyHeights(*scene.Data)))
         << "adding an effect to a volume did not re-bake the terrain";
@@ -1678,7 +1510,7 @@ TEST(TerrainVolumeGate, RemovingAnEffectWakesTheGatherAndRebakes)
 {
     VolumeGateScene scene;
     ASSERT_NE(scene.Data, nullptr);
-    const auto volume = CreateMigratedNoiseVolume(scene.World);
+    const auto volume = CreateCircleNoiseVolume(scene.World);
 
     const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
     const std::vector<float32> beforeEdit = CopyHeights(*scene.Data);
@@ -1687,7 +1519,7 @@ TEST(TerrainVolumeGate, RemovingAnEffectWakesTheGatherAndRebakes)
     Tick(scene.World, scene.System);
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "removing an effect from a volume did not wake the modifier gather";
     EXPECT_FALSE(BytewiseEqual(beforeEdit, CopyHeights(*scene.Data)))
         << "removing an effect from a volume did not re-bake the terrain";
@@ -1698,7 +1530,7 @@ TEST(TerrainVolumeGate, RemovingAVolumeWakesTheGatherAndRebakes)
 {
     VolumeGateScene scene;
     ASSERT_NE(scene.Data, nullptr);
-    const auto volume = CreateMigratedNoiseVolume(scene.World);
+    const auto volume = CreateCircleNoiseVolume(scene.World);
 
     const uint64 settled = SettleAndRequireQuiet(scene.World, scene.System);
     const std::vector<float32> beforeEdit = CopyHeights(*scene.Data);
@@ -1707,7 +1539,7 @@ TEST(TerrainVolumeGate, RemovingAVolumeWakesTheGatherAndRebakes)
     Tick(scene.World, scene.System);
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "removing a volume did not wake the modifier gather";
     EXPECT_FALSE(BytewiseEqual(beforeEdit, CopyHeights(*scene.Data)))
         << "removing a volume did not retire its footprint from the terrain";
@@ -1750,7 +1582,7 @@ void ExpectBlendEditRebakes(const char* what, const TEffect& authored, TMutate m
 
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << what << ": the edit did not wake the modifier gather";
     EXPECT_FALSE(BytewiseEqual(beforeEdit, CopyHeights(*scene.Data)))
         << what << ": the edit woke the gather but did not re-bake — the field is missing "
@@ -1953,7 +1785,7 @@ void ExpectPadBlendEditFillsItsOwnNotch(const char* what,
     // IPC set_component produces, and it has to wake the gate on its own.
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << what << ": the blend edit did not wake the modifier gather";
     EXPECT_EQ(CountBelowPlateau(CopyHeights(*scene.Data), core), 0u)
         << what << ": " << notchBefore << " samples were cut below the plateau and the "
@@ -2345,10 +2177,8 @@ TEST(TerrainBlendUnionOperators, VolumeHeightFlattenHonorsUnionOperatorsAndNever
         << "Max rose above max(height, target) at " << maxOvershot << " samples — it accumulated";
 }
 
-// Flatten's blend defaults to Set, which is the expression it hardcoded before it had a
-// blend at all — so every scene authored without the field bakes byte-identically. The
-// legacy pre-volume flatten is pinned to Set for the same reason and is the second,
-// independent witness here.
+// Flatten's blend defaults to Set, so a flatten authored without the field bakes
+// byte-identically to one that sets Set.
 TEST(TerrainBlendUnionOperators, FlattenDefaultBlendIsSetAndBakesIdentically)
 {
     const BakeArm defaulted = Bake([](ECS::World& w, SplineECS::SplineService&) {
@@ -2360,18 +2190,12 @@ TEST(TerrainBlendUnionOperators, FlattenDefaultBlendIsSetAndBakesIdentically)
     });
     const BakeArm explicitSet =
         BakeFlattenWithBlend(22.0f, Components::TerrainModifierBlend::Set);
-    const BakeArm legacy = Bake([](ECS::World& w, SplineECS::SplineService&) {
-        CreateMigratedLegacyModifier(w, "TerrainFlattenModifier",
-                                     {{"targetheight", "22"}, {"useentityheight", "false"}});
-    });
 
     ASSERT_FALSE(ChangedSamples(defaulted.BaseHeights, defaulted.BakedHeights).empty())
         << "the default-blend flatten baked nothing — the comparisons below are vacuous";
     EXPECT_EQ(Components::TerrainFlattenEffect{}.Blend, Components::TerrainModifierBlend::Set);
     EXPECT_TRUE(BytewiseEqual(defaulted.BakedHeights, explicitSet.BakedHeights))
         << "the flatten blend default is no longer Set";
-    EXPECT_TRUE(BytewiseEqual(defaulted.BakedHeights, legacy.BakedHeights))
-        << "the pre-volume flatten no longer bakes as the Set-blended effect";
 }
 
 // The operators reach the displacement effects too, not just flatten — the switch is
@@ -2950,14 +2774,14 @@ GullyAnisotropy MeasureGullyAnisotropy(uint32 noiseOctaves, float32 baseFrequenc
     constexpr float32 kPersistence = 0.5f;
 
     auto plain = [&](float32 x, float32 z) {
-        return FBMNoise2DWithDerivatives(x, z, baseFrequency, kAmp, noiseOctaves, kSeed,
-                                         kLacunarity, kPersistence);
+        return FBMNoise2DWithDerivatives(NoiseFramePoint2D{{0.0f, 0.0f}, {x, z}}, baseFrequency, kAmp, noiseOctaves,
+                                         kSeed, kLacunarity, kPersistence);
     };
     // The carved offset alone — subtracting the base removes the terrain's own
     // slope from both readings, leaving only what the filter added.
     auto carve = [&](float32 x, float32 z) {
-        return ErodedFBMNoise2D(x, z, baseFrequency, kAmp, noiseOctaves, kSeed, kLacunarity,
-                                kPersistence, params) - plain(x, z).Value;
+        return ErodedFBMNoise2D(NoiseFramePoint2D{{0.0f, 0.0f}, {x, z}}, baseFrequency, kAmp, noiseOctaves, kSeed,
+                                kLacunarity, kPersistence, params) - plain(x, z).Value;
     };
 
     GullyAnisotropy out{};
@@ -3017,6 +2841,46 @@ TEST(TerrainErosion, GulliesRunAcrossTheGradientNotAlongIt)
     EXPECT_GT(rough.Across, rough.Along * 1.5)
         << "gullies lost their gradient alignment on multi-octave terrain: across "
         << rough.Across << " vs along " << rough.Along;
+}
+
+// The gullies far from the origin are the gullies of the exact point: a frame anchored 4 sectors out reads what
+// the world frame reads at the same place. The point and the power-of-two frequency keep both coordinates exact.
+TEST(TerrainErosion, AFramePointFarFromTheOriginCarvesTheGulliesOfItsWorldPoint)
+{
+    using namespace GameEngine::Noise;
+    using namespace GameEngine::TerrainECS::Erosion;
+
+    ErosionParams params{};
+    params.Strength = 1.0f;
+    params.Octaves = 2u;
+    params.Frequency = 1.0f;
+    params.Detail = 1.0f;
+    params.GullyWeight = 0.5f;
+    params.EdgeRounding = 0.5f;
+    params.Fade = 0.5f;
+    constexpr float32 kBaseFrequency = 1.0f / 64.0f;
+    constexpr float32 kAnchor = 4.0f * 1024.0f;
+    constexpr float32 kTolerance = 1e-4f;
+    constexpr uint32 kSeed = 4242u;
+
+    float32 worst = 0.0f;
+    float32 carved = 0.0f;
+    for (int32 iz = 0; iz < 24; ++iz)
+        for (int32 ix = 0; ix < 24; ++ix)
+        {
+            const float32 x = 0.125f + 1.75f * static_cast<float32>(ix);
+            const float32 z = 0.375f + 1.75f * static_cast<float32>(iz);
+            const float32 framed =
+                ErodedFBMNoise2D({{kAnchor, kAnchor}, {x, z}}, kBaseFrequency, 1.0f, 3u, kSeed, 2.0f, 0.5f, params);
+            const float32 world = ErodedFBMNoise2D({{0.0f, 0.0f}, {kAnchor + x, kAnchor + z}}, kBaseFrequency, 1.0f,
+                                                   3u, kSeed, 2.0f, 0.5f, params);
+            const float32 plain = FBMNoise2D({{0.0f, 0.0f}, {kAnchor + x, kAnchor + z}}, kBaseFrequency, 1.0f, 3u,
+                                             kSeed, 2.0f, 0.5f);
+            worst = std::max(worst, std::abs(framed - world));
+            carved = std::max(carved, std::abs(world - plain));
+        }
+    ASSERT_GT(carved, 0.01f) << "the filter carved nothing, so the comparison would be vacuous";
+    EXPECT_LE(worst, kTolerance) << "the far frame carves other gullies than the world frame at the same point";
 }
 
 // Scene text is not a trusted input: the schema's ParseU32 accepts any uint32,
@@ -3128,8 +2992,22 @@ TEST(TerrainEffectRegistry, VolumeAndOtherRootsAreNotEffects)
     EXPECT_EQ(TerrainECS::FindTerrainEffectType(0), nullptr);
 }
 
+// The Terrain panel and the Inspector use this to tell "every effect is off"
+// from "no effect".
+TEST(TerrainEffectRegistry, HasTerrainEffectCountsAnEffectThatIsSwitchedOff)
+{
+    ECS::World world;
+    const auto volume = CreateCircleVolume(world);
+    EXPECT_FALSE(TerrainECS::HasTerrainEffect(world, volume)) << "a bare volume holds no effect";
+
+    Components::TerrainFlattenEffect flatten{};
+    flatten.Enabled = false;
+    world.AddComponentImmediate<Components::TerrainFlattenEffect>(volume, flatten);
+    EXPECT_TRUE(TerrainECS::HasTerrainEffect(world, volume)) << "an effect that is switched off is an effect";
+}
+
 // Add Effect stacks a new effect ON TOP: max + 1, counting every canonical type,
-// which is the same rule the loader's migration uses for converted modifiers.
+// which is the same rule a bare effect block in a scene uses.
 TEST(TerrainEffectRegistry, NextStackOrderIsOnePastTheHighestPresent)
 {
     ECS::World w;
@@ -3695,7 +3573,7 @@ TEST(TerrainVolumeGate, SwitchingARectangleVolumeToGlobalRebakes)
 
     Tick(scene.World, scene.System);
 
-    EXPECT_GT(TerrainModifierSystem::GetGatherCountForTests(), settled)
+    EXPECT_GT(TerrainModifierSystem::GetGatherCount(), settled)
         << "switching a volume's shape to Global did not wake the modifier gather";
 
     const std::vector<float32> afterEdit = CopyHeights(*scene.Data);
@@ -3758,5 +3636,413 @@ TEST(ModifierSampleIndex, FiniteCoordinatesTruncateExactlyLikeTheBareCast)
     {
         const int32 bare = static_cast<int32>((world - origin) / spacing);
         ASSERT_EQ(ModifierSampleIndex(world, origin, spacing), bare) << "world = " << world;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11 · A volume under a parent entity follows the parent
+// ---------------------------------------------------------------------------
+//
+// A scene entity carries a local Transform and a Parent. TransformHierarchySystem
+// writes its WorldTransform from the parent's, and the gather reads only that. A
+// terrain starter is a parent with volumes under it, so a moved parent moves each
+// footprint and a parent turned about +Y turns it. These tests do not pin scale.
+
+namespace
+{
+// The flatten target of the parented volume, in world meters.
+constexpr float32 kParentedTarget = 40.0f;
+constexpr float32 kParentedSpacing = kWorldSize / static_cast<float32>(kHeightmapDim - 1);
+
+// A terrain on the noise base, a group entity with a local Transform, and one
+// flatten volume under the group, as a scene authors them: a local Transform and
+// a Parent, and no WorldTransform.
+struct ParentedVolumeScene
+{
+    ScopedTerrainService TerrainScope;
+    ScopedSplineService SplineScope;
+    TerrainData* Data = nullptr;
+    std::vector<float32> BaseHeights;
+    ECS::World World;
+    ECS::EntityHandle Group;
+    GameEngine::Engine::Renderer::TransformHierarchySystem Hierarchy;
+    TerrainModifierSystem System;
+
+    ParentedVolumeScene(const Components::TerrainModifierVolume& volume, const Components::Transform& groupAt,
+                        const Mathematics::WorldPosition& childLocal)
+    {
+        auto& svc = TerrainService::Get();
+        const TerrainHandle handle = CreateBakedTerrain(svc);
+        Data = svc.GetTerrainData(handle);
+        if (!Data)
+            return;
+        BaseHeights = CopyHeights(*Data);
+        EnableTerrainModifierLifecycleEvents(World);
+        CreateTerrainEntity(World, handle, 0.0f);
+
+        Group = World.CreateEntity();
+        World.AddComponentImmediate<Components::Transform>(Group, groupAt);
+
+        const ECS::EntityHandle child = World.CreateEntity();
+        World.AddComponentImmediate<Components::TerrainModifierVolume>(child, volume);
+        Components::TerrainFlattenEffect flatten{};
+        flatten.UseVolumeHeight = false;
+        flatten.TargetHeight = kParentedTarget;
+        World.AddComponentImmediate<Components::TerrainFlattenEffect>(child, flatten);
+        World.AddComponentImmediate<Components::Transform>(
+            child, Components::Transform::FromTRS(childLocal, Mathematics::Quaternion::Identity(),
+                                                  Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+        World.AddComponentImmediate<Components::Parent>(child, Components::Parent{Group});
+    }
+
+    // One engine tick: the hierarchy, the modifier system, then one lifecycle swap.
+    void Tick()
+    {
+        Hierarchy.Update(World, 1.0f / 60.0f);
+        System.Update(World, 1.0f / 60.0f);
+        World.SwapLifecycleEvents();
+    }
+
+    // Moves the group with the write of the Inspector: its local Transform only.
+    void MoveGroup(const Mathematics::WorldPosition& to)
+    {
+        World.AddComponentImmediate<Components::Transform>(
+            Group, Components::Transform::FromTRS(to, Mathematics::Quaternion::Identity(),
+                                                  Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+    }
+};
+
+// The samples within `radius` of (x, z), and how many of them hold the flatten
+// target and how many the base height.
+struct DiscSamples
+{
+    int32 Count = 0;
+    int32 AtTarget = 0;
+    int32 AtBase = 0;
+};
+
+template <typename Scene>
+DiscSamples CountDisc(const Scene& scene, float32 x, float32 z, float32 radius)
+{
+    DiscSamples disc{};
+    const float32* baked = scene.Data->Heightfield.GetRawSamples();
+    for (std::size_t i = 0; i < scene.BaseHeights.size(); ++i)
+    {
+        float32 sampleX = 0.0f;
+        float32 sampleZ = 0.0f;
+        SampleWorldXZ(i, sampleX, sampleZ);
+        if (std::hypot(sampleX - x, sampleZ - z) > radius)
+            continue;
+        ++disc.Count;
+        if (std::abs(baked[i] * kHeightScale - kParentedTarget) < 1.0e-3f)
+            ++disc.AtTarget;
+        if (baked[i] == scene.BaseHeights[i])
+            ++disc.AtBase;
+    }
+    return disc;
+}
+
+constexpr float32 kParentedRadius = 12.0f;
+constexpr float32 kParentedFalloff = 4.0f;
+
+Components::TerrainModifierVolume ParentedCircle()
+{
+    Components::TerrainModifierVolume vol{};
+    vol.Shape = Components::TerrainVolumeShape::Circle;
+    vol.Radius = kParentedRadius;
+    vol.Falloff = kParentedFalloff;
+    return vol;
+}
+
+// The disc the circle covers at full weight, and the disc clear of its falloff.
+constexpr float32 kCircleCore = kParentedRadius - kParentedSpacing;
+constexpr float32 kCircleClear = kParentedRadius + kParentedFalloff + kParentedSpacing;
+
+// The group's place, the volume's local place, and their sum (30, -20): each pair is
+// at least 50 m apart, more than a core and a clear disc together (10 m + 18 m), so a
+// footprint at one spot leaves the others untouched.
+constexpr float32 kGroupX = 60.0f;
+constexpr float32 kGroupZ = -60.0f;
+constexpr float32 kLocalX = -30.0f;
+constexpr float32 kLocalZ = 40.0f;
+// The group's place after a move, with the footprint then at (-70, 70).
+constexpr float32 kMovedGroupX = -40.0f;
+constexpr float32 kMovedGroupZ = 30.0f;
+
+Mathematics::WorldPosition PlaceXZ(float32 x, float32 z)
+{
+    return Mathematics::WorldPosition{x, 0.0, z};
+}
+
+Components::Transform GroupAt(float32 x, float32 z)
+{
+    return Components::Transform::FromTRS(PlaceXZ(x, z), Mathematics::Quaternion::Identity(),
+                                          Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+}
+} // namespace
+
+// The footprint of a volume under a moved group is at the group's place plus the
+// volume's local offset. The local offset alone, and the group's place alone, stay
+// unchanged ground.
+TEST(TerrainVolumeParent, AVolumeUnderAMovedGroupBakesAtTheGroupPlacePlusItsLocalOffset)
+{
+    ParentedVolumeScene scene(ParentedCircle(), GroupAt(kGroupX, kGroupZ), PlaceXZ(kLocalX, kLocalZ));
+    ASSERT_NE(scene.Data, nullptr);
+    scene.Tick();
+
+    const DiscSamples placed = CountDisc(scene, kGroupX + kLocalX, kGroupZ + kLocalZ, kCircleCore);
+    ASSERT_GT(placed.Count, 0);
+    EXPECT_EQ(placed.AtTarget, placed.Count) << "the footprint is not at the group's place plus the local offset";
+
+    const DiscSamples localOnly = CountDisc(scene, kLocalX, kLocalZ, kCircleClear);
+    EXPECT_EQ(localOnly.AtBase, localOnly.Count) << "the footprint is at the local offset: the group's place is lost";
+    const DiscSamples groupOnly = CountDisc(scene, kGroupX, kGroupZ, kCircleClear);
+    EXPECT_EQ(groupOnly.AtBase, groupOnly.Count) << "the footprint is at the group's place: the local offset is lost";
+}
+
+// A group moved after the first bake: the next bake gives the old footprint its
+// base ground back and flattens the new one. The change probe sees a move that
+// only the hierarchy writes into the volume's WorldTransform.
+TEST(TerrainVolumeParent, AGroupMovedAfterTheBakeRepairsTheOldAndTheNewFootprint)
+{
+    ParentedVolumeScene scene(ParentedCircle(), GroupAt(kGroupX, kGroupZ), PlaceXZ(kLocalX, kLocalZ));
+    ASSERT_NE(scene.Data, nullptr);
+    for (int i = 0; i < 4; ++i)
+        scene.Tick();
+    const DiscSamples before = CountDisc(scene, kGroupX + kLocalX, kGroupZ + kLocalZ, kCircleCore);
+    ASSERT_GT(before.Count, 0);
+    ASSERT_EQ(before.AtTarget, before.Count) << "the first bake did not place the footprint";
+
+    scene.MoveGroup(PlaceXZ(kMovedGroupX, kMovedGroupZ));
+    scene.Tick();
+
+    const DiscSamples oldPlace = CountDisc(scene, kGroupX + kLocalX, kGroupZ + kLocalZ, kCircleClear);
+    EXPECT_EQ(oldPlace.AtBase, oldPlace.Count) << "the old footprint kept the flatten after the group moved";
+    const DiscSamples newPlace = CountDisc(scene, kMovedGroupX + kLocalX, kMovedGroupZ + kLocalZ, kCircleCore);
+    ASSERT_GT(newPlace.Count, 0);
+    EXPECT_EQ(newPlace.AtTarget, newPlace.Count) << "the new footprint was not flattened after the group moved";
+}
+
+// A group turned about +Y by 30 degrees turns a Rectangle volume under it with the
+// group's frame: the points on the turned long axis are inside the rectangle. The
+// points on the unturned long axis, and on the long axis turned the other way, are
+// outside it.
+TEST(TerrainVolumeParent, AGroupTurnedAboutUpTurnsARectangleUnderItWithItsFrame)
+{
+    const Mathematics::Quaternion turn =
+        Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(0.0f, 1.0f, 0.0f), Mathematics::ToRadians(30.0f));
+    Components::TerrainModifierVolume rectangle{};
+    rectangle.Shape = Components::TerrainVolumeShape::Rectangle;
+    rectangle.RectHalfX = 40.0f;
+    rectangle.RectHalfZ = 6.0f;
+    rectangle.Falloff = kParentedFalloff;
+    constexpr float32 kTurnedGroupX = 20.0f;
+    constexpr float32 kTurnedGroupZ = -10.0f;
+    ParentedVolumeScene scene(rectangle,
+                              Components::Transform::FromTRS(PlaceXZ(kTurnedGroupX, kTurnedGroupZ), turn,
+                                                             Mathematics::Vector3(1.0f, 1.0f, 1.0f)),
+                              Mathematics::WorldPosition{});
+    ASSERT_NE(scene.Data, nullptr);
+    scene.Tick();
+
+    // 30 m along the long axis, the turned, the unturned and the other-way axes are
+    // 15 m apart across it: past the half width and the falloff on each side.
+    constexpr float32 kAlong = 30.0f;
+    constexpr float32 kProbe = 1.5f;
+    for (const float32 side : {-1.0f, 1.0f})
+    {
+        const Mathematics::Vector3 turned = turn.Rotate(Mathematics::Vector3(side * kAlong, 0.0f, 0.0f));
+        const float32 turnedX = kTurnedGroupX + turned.x;
+        const float32 turnedZ = kTurnedGroupZ + turned.z;
+        const DiscSamples onTurnedAxis = CountDisc(scene, turnedX, turnedZ, kProbe);
+        ASSERT_GT(onTurnedAxis.Count, 0);
+        EXPECT_EQ(onTurnedAxis.AtTarget, onTurnedAxis.Count)
+            << "a point on the turned long axis at (" << turnedX << ", " << turnedZ << ") is outside the baked rectangle";
+
+        const float32 unturnedX = kTurnedGroupX + side * kAlong;
+        const DiscSamples onUnturnedAxis = CountDisc(scene, unturnedX, kTurnedGroupZ, kProbe);
+        ASSERT_GT(onUnturnedAxis.Count, 0);
+        EXPECT_EQ(onUnturnedAxis.AtBase, onUnturnedAxis.Count)
+            << "a point on the unturned long axis at (" << unturnedX << ", " << kTurnedGroupZ
+            << ") is inside the baked rectangle: the turn is lost";
+
+        const float32 otherWayZ = kTurnedGroupZ - turned.z;
+        const DiscSamples onOtherWayAxis = CountDisc(scene, turnedX, otherWayZ, kProbe);
+        ASSERT_GT(onOtherWayAxis.Count, 0);
+        EXPECT_EQ(onOtherWayAxis.AtBase, onOtherWayAxis.Count)
+            << "a point on the long axis turned the other way at (" << turnedX << ", " << otherWayZ
+            << ") is inside the baked rectangle: the rectangle turns against the group's frame";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12 · A volume turned about +Y turns with its own entity
+// ---------------------------------------------------------------------------
+//
+// An entity with a Transform and no Parent: its yaw turns its axes (+yaw sends +Z
+// toward +X), and a Rectangle footprint and a Stamp's picture turn with those axes.
+
+namespace
+{
+// A terrain on the noise base and one volume entity with a local Transform and no Parent.
+struct TurnedVolumeScene
+{
+    ScopedTerrainService TerrainScope;
+    ScopedSplineService SplineScope;
+    TerrainData* Data = nullptr;
+    std::vector<float32> BaseHeights;
+    ECS::World World;
+    ECS::EntityHandle Volume;
+    GameEngine::Engine::Renderer::TransformHierarchySystem Hierarchy;
+    TerrainModifierSystem System;
+
+    TurnedVolumeScene(const Components::TerrainModifierVolume& volume, const Components::Transform& at)
+    {
+        auto& svc = TerrainService::Get();
+        const TerrainHandle handle = CreateBakedTerrain(svc);
+        Data = svc.GetTerrainData(handle);
+        if (!Data)
+            return;
+        BaseHeights = CopyHeights(*Data);
+        EnableTerrainModifierLifecycleEvents(World);
+        CreateTerrainEntity(World, handle, 0.0f);
+        Volume = World.CreateEntity();
+        World.AddComponentImmediate<Components::TerrainModifierVolume>(Volume, volume);
+        World.AddComponentImmediate<Components::Transform>(Volume, at);
+    }
+
+    // One engine tick: the hierarchy, the modifier system, then one lifecycle swap.
+    void Tick()
+    {
+        Hierarchy.Update(World, 1.0f / 60.0f);
+        System.Update(World, 1.0f / 60.0f);
+        World.SwapLifecycleEvents();
+    }
+};
+
+constexpr float32 kTurnedX = 20.0f;
+constexpr float32 kTurnedZ = -10.0f;
+
+Mathematics::Quaternion TurnAboutUp(float32 degrees)
+{
+    return Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(0.0f, 1.0f, 0.0f),
+                                                  Mathematics::ToRadians(degrees));
+}
+
+Components::Transform TurnedAt(const Mathematics::Quaternion& turn)
+{
+    return Components::Transform::FromTRS(PlaceXZ(kTurnedX, kTurnedZ), turn, Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+}
+} // namespace
+
+// A Rectangle 80 m by 12 m on an entity turned 30 degrees about +Y: the points on the
+// entity's turned long axis are inside the baked rectangle, and the points on the long
+// axis turned the other way are outside it.
+TEST(TerrainVolumeTurn, ARectangleTurnsWithItsEntity)
+{
+    const Mathematics::Quaternion turn = TurnAboutUp(30.0f);
+    Components::TerrainModifierVolume rectangle{};
+    rectangle.Shape = Components::TerrainVolumeShape::Rectangle;
+    rectangle.RectHalfX = 40.0f;
+    rectangle.RectHalfZ = 6.0f;
+    rectangle.Falloff = kParentedFalloff;
+    TurnedVolumeScene scene(rectangle, TurnedAt(turn));
+    ASSERT_NE(scene.Data, nullptr);
+    Components::TerrainFlattenEffect flatten{};
+    flatten.UseVolumeHeight = false;
+    flatten.TargetHeight = kParentedTarget;
+    scene.World.AddComponentImmediate<Components::TerrainFlattenEffect>(scene.Volume, flatten);
+    scene.Tick();
+
+    // 30 m along the long axis, the axis turned with the entity and the axis turned the
+    // other way are 30 m apart across it: past the half width and the falloff.
+    constexpr float32 kAlong = 30.0f;
+    constexpr float32 kProbe = 1.5f;
+    for (const float32 side : {-1.0f, 1.0f})
+    {
+        const Mathematics::Vector3 turned = turn.Rotate(Mathematics::Vector3(side * kAlong, 0.0f, 0.0f));
+        const float32 turnedX = kTurnedX + turned.x;
+        const float32 turnedZ = kTurnedZ + turned.z;
+        const DiscSamples onTurnedAxis = CountDisc(scene, turnedX, turnedZ, kProbe);
+        ASSERT_GT(onTurnedAxis.Count, 0);
+        EXPECT_EQ(onTurnedAxis.AtTarget, onTurnedAxis.Count)
+            << "a point on the entity's long axis at (" << turnedX << ", " << turnedZ << ") is outside the baked rectangle";
+
+        const float32 otherWayZ = kTurnedZ - turned.z;
+        const DiscSamples onOtherWayAxis = CountDisc(scene, turnedX, otherWayZ, kProbe);
+        ASSERT_GT(onOtherWayAxis.Count, 0);
+        EXPECT_EQ(onOtherWayAxis.AtBase, onOtherWayAxis.Count)
+            << "a point on the long axis turned the other way at (" << turnedX << ", " << otherWayZ
+            << ") is inside the baked rectangle: the rectangle turns against its entity";
+    }
+}
+
+// A Stamp on a Rectangle turned 30 degrees about +Y: inside the rectangle, each sample
+// adds the mask's value at the sample's place in the entity's frame. The mask is not
+// symmetric, so a picture turned the other way adds other values.
+TEST(TerrainVolumeTurn, AStampPictureTurnsWithItsEntity)
+{
+    const Mathematics::Quaternion turn = TurnAboutUp(30.0f);
+    constexpr float32 kHalfX = 30.0f;
+    constexpr float32 kHalfZ = 20.0f;
+    constexpr float32 kStampHeight = 10.0f;
+    constexpr uint32 kMaskDim = 16;
+    Components::TerrainModifierVolume rectangle{};
+    rectangle.Shape = Components::TerrainVolumeShape::Rectangle;
+    rectangle.RectHalfX = kHalfX;
+    rectangle.RectHalfZ = kHalfZ;
+    rectangle.Falloff = kParentedFalloff;
+    TurnedVolumeScene scene(rectangle, TurnedAt(turn));
+    ASSERT_NE(scene.Data, nullptr);
+    Components::TerrainStampEffect stamp{};
+    stamp.HeightScale = kStampHeight;
+    stamp.StampAssetGuid.Set(StampMaskGuid());
+    scene.World.AddComponentImmediate<Components::TerrainStampEffect>(scene.Volume, stamp);
+    scene.System.SeedDecodedStampMaskForTests(StampMaskGuid(), MakeGradientMask(kMaskDim, kMaskDim), kMaskDim,
+                                              kMaskDim);
+    scene.Tick();
+
+    // The mask spans the rectangle and its falloff. MakeGradientMask is bilinear in
+    // (u, v), so the bilinear sample of it is the same closed form.
+    const float32 extentX = kHalfX + kParentedFalloff;
+    const float32 extentZ = kHalfZ + kParentedFalloff;
+    const Mathematics::Quaternion unturn = turn.Conjugated();
+    const float32* baked = scene.Data->Heightfield.GetRawSamples();
+    int32 inside = 0;
+    int32 wrong = 0;
+    for (std::size_t sample = 0; sample < scene.BaseHeights.size(); ++sample)
+    {
+        float32 sampleX = 0.0f;
+        float32 sampleZ = 0.0f;
+        SampleWorldXZ(sample, sampleX, sampleZ);
+        const Mathematics::Vector3 local =
+            unturn.Rotate(Mathematics::Vector3(sampleX - kTurnedX, 0.0f, sampleZ - kTurnedZ));
+        if (std::abs(local.x) > kHalfX - kParentedSpacing || std::abs(local.z) > kHalfZ - kParentedSpacing)
+            continue;
+        ++inside;
+        const float32 u = 0.5f + 0.5f * local.x / extentX;
+        const float32 v = 0.5f + 0.5f * local.z / extentZ;
+        const float32 mask = 0.15f + 0.7f * u * (0.3f + 0.7f * v);
+        const float32 added = (baked[sample] - scene.BaseHeights[sample]) * kHeightScale;
+        if (std::abs(added - kStampHeight * mask) > 1.0e-3f)
+            ++wrong;
+    }
+    ASSERT_GT(inside, 0);
+    EXPECT_EQ(wrong, 0) << wrong << " of " << inside
+                        << " samples inside the rectangle add another part of the picture: the picture turns "
+                           "against its entity";
+}
+
+// ExtractYaw reads back the angle of a turn about +Y from a world basis that also scales, at
+// angles on each side of 0 and past 90 degrees.
+TEST(TerrainVolumeTurn, ExtractYawReadsTheTurnAboutUp)
+{
+    for (const float32 degrees : {-150.0f, -30.0f, 0.0f, 30.0f, 90.0f, 135.0f})
+    {
+        const Components::Transform local = Components::Transform::FromTRS(
+            PlaceXZ(kTurnedX, kTurnedZ), TurnAboutUp(degrees), Mathematics::Vector3(2.0f, 1.0f, 3.0f));
+        Components::WorldTransform world{};
+        world.Basis = local.Basis;
+        EXPECT_NEAR(ExtractYaw(world), Mathematics::ToRadians(degrees), 1.0e-5f) << degrees << " degrees";
     }
 }

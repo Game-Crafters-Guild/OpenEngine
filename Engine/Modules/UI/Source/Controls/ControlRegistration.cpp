@@ -13,6 +13,7 @@
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Checkbox.h"
 #include "UI/Controls/Dropdown.h"
+#include "UI/Controls/EnableDot.h"
 #include "UI/Controls/MaskField.h"
 #include "UI/Controls/PopoverArrow.h"
 #include "UI/Controls/ProgressBar.h"
@@ -37,6 +38,7 @@
 #include "UI/Controls/SplitView.h"
 #include "UI/Controls/Splitter.h"
 #include "UI/Controls/SearchDialog.h"
+#include "UI/Controls/SearchFieldWithFilter.h"
 #include "UI/Controls/TreeView.h"
 
 namespace GameEngine::UIRegistration
@@ -210,6 +212,8 @@ void DefineBuiltInControls()
         .Attr("checked", &Toggle::SetChecked)
         .TagAlias("toggle");
 
+    Register<EnableDot>("EnableDot").Attr("checked", &EnableDot::SetChecked);
+
     RegisterWithFactory<MaskField>("MaskField", []()
                                    { return std::make_unique<MaskField>(); });
 
@@ -267,6 +271,15 @@ void DefineBuiltInControls()
     RegisterWithFactory<SearchDialog>("SearchDialog", []()
                                       { return std::make_unique<SearchDialog>(); })
         .TagAlias("searchdialog");
+
+    // The search field a panel declares in its layout. `fieldid` names the query field, the
+    // element that automation and focus address; a tag without it logs a warning. `placeholder`
+    // is the field's hint, "Search" when the tag has none.
+    Register<SearchFieldWithFilter>("SearchFieldWithFilter")
+        .Attr("fieldid", &SearchFieldWithFilter::SetFieldId)
+        .Required("focus, tooltips and automation address the query field by this id")
+        .Attr("placeholder", &SearchFieldWithFilter::SetPlaceholder)
+        .Default(std::string("Search"));
 }
 } // namespace
 

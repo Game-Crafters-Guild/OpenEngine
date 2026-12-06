@@ -1,12 +1,15 @@
 #include "Ocean/OceanFFTCollisionAsset.h"
+#include "OceanQuerySector.h"
 
-#include "AssetCore/SharedFileRead.h"
+#include "OceanByteReader.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <span>
 
 namespace GameEngine::Ocean
 {
@@ -15,6 +18,9 @@ namespace
 constexpr char kMagic[8] = {'G', 'E', 'O', 'F', 'F', 'T', 'C', 'L'};
 constexpr uint32 kMaxResolution = 4096u;
 constexpr uint32 kMaxFrames = 4096u;
+// The start value of the spectrum hash. It is not the FNV-1a offset basis. Baked collision files store the hash,
+// so this value must not change.
+constexpr uint64 kSpectrumHashSeed = 1469598103934665603ull;
 
 void SetFFTCollisionError(std::string* error, const char* message)
 {
@@ -30,9 +36,9 @@ bool WriteValue(std::ofstream& out, const T& value)
 }
 
 template <typename T>
-bool ReadValue(SharedFileReader& in, T& value)
+bool ReadValue(OceanByteReader& in, T& value)
 {
-    return in.Read(&value, sizeof(T)) == static_cast<int64>(sizeof(T));
+    return in.Read(&value, sizeof(T));
 }
 
 float32 PositiveModulo(float32 value, float32 period)
@@ -41,24 +47,29 @@ float32 PositiveModulo(float32 value, float32 period)
     return result < 0.0f ? result + period : result;
 }
 
+// A sector origin's offset into one loop, in [0, period]: exact in double, rounded once.
+float32 LoopOffset(float64 sectorOrigin, float32 period)
+{
+    const float64 offset = std::fmod(sectorOrigin, static_cast<float64>(period));
+    return static_cast<float32>(offset < 0.0 ? offset + period : offset);
+}
+
+// A point relative to a sector, wrapped into the loop: the 32-bit point wraps first and the sector's
+// loop offset is added last, so a point in sector 0 keeps the bits of its 32-bit world point.
+float32 WrapIntoLoop(float32 local, float32 loopOffset, float32 period)
+{
+    float32 wrapped = PositiveModulo(local, period) + loopOffset;
+    if (wrapped >= period)
+        wrapped -= period;
+    return wrapped;
+}
+
 OceanFFTDisplacementSample Lerp(const OceanFFTDisplacementSample& a,
                                 const OceanFFTDisplacementSample& b, float32 t)
 {
     return {a.X + (b.X - a.X) * t,
             a.Y + (b.Y - a.Y) * t,
             a.Z + (b.Z - a.Z) * t};
-}
-
-uint64 Fnv1a64(const void* data, size_t bytes, uint64 seed = 1469598103934665603ull)
-{
-    const auto* values = static_cast<const uint8*>(data);
-    uint64 hash = seed;
-    for (size_t i = 0; i < bytes; ++i)
-    {
-        hash ^= static_cast<uint64>(values[i]);
-        hash *= 1099511628211ull;
-    }
-    return hash;
 }
 } // namespace
 
@@ -125,15 +136,15 @@ bool OceanFFTCollisionAsset::IsCompatible(uint64 expectedSpectrumHash) const
 }
 
 OceanFFTDisplacementSample OceanFFTCollisionAsset::SampleDisplacement(
-    float32 worldX, float32 worldZ, float32 time) const
+    float32 localX, float32 localZ, float32 loopOffsetX, float32 loopOffsetZ, float32 time) const
 {
     if (!IsValid())
         return {};
 
     const uint32 resolution = m_Desc.Resolution;
     const size_t frameStride = static_cast<size_t>(resolution) * resolution;
-    const float32 u = PositiveModulo(worldX, m_Desc.LoopLength) / m_Desc.LoopLength * resolution;
-    const float32 v = PositiveModulo(worldZ, m_Desc.LoopLength) / m_Desc.LoopLength * resolution;
+    const float32 u = WrapIntoLoop(localX, loopOffsetX, m_Desc.LoopLength) / m_Desc.LoopLength * resolution;
+    const float32 v = WrapIntoLoop(localZ, loopOffsetZ, m_Desc.LoopLength) / m_Desc.LoopLength * resolution;
     const uint32 x0 = static_cast<uint32>(std::floor(u)) % resolution;
     const uint32 z0 = static_cast<uint32>(std::floor(v)) % resolution;
     const uint32 x1 = (x0 + 1u) % resolution;
@@ -161,63 +172,66 @@ OceanFFTDisplacementSample OceanFFTCollisionAsset::SampleDisplacement(
 }
 
 float32 OceanFFTCollisionAsset::SampleHeightInverted(
-    float32 worldX, float32 worldZ, float32 time,
+    float32 localX, float32 localZ, float32 loopOffsetX, float32 loopOffsetZ, float32 time,
     OceanFFTDisplacementSample* outDisplacement) const
 {
-    float32 baseX = worldX;
-    float32 baseZ = worldZ;
+    float32 baseX = localX;
+    float32 baseZ = localZ;
     OceanFFTDisplacementSample displacement{};
     for (uint32 iteration = 0u; iteration < 6u; ++iteration)
     {
-        displacement = SampleDisplacement(baseX, baseZ, time);
-        baseX = worldX - displacement.X;
-        baseZ = worldZ - displacement.Z;
+        displacement = SampleDisplacement(baseX, baseZ, loopOffsetX, loopOffsetZ, time);
+        baseX = localX - displacement.X;
+        baseZ = localZ - displacement.Z;
     }
-    displacement = SampleDisplacement(baseX, baseZ, time);
+    displacement = SampleDisplacement(baseX, baseZ, loopOffsetX, loopOffsetZ, time);
     if (outDisplacement)
         *outDisplacement = displacement;
     return m_Desc.SeaLevel + displacement.Y;
 }
 
-bool OceanFFTCollisionAsset::SampleSurface(float32 worldX, float32 worldZ, float32 time,
+bool OceanFFTCollisionAsset::SampleSurface(const Mathematics::WorldPosition& point, float32 time,
                                            OceanSurfaceSample& outSample) const
 {
-    if (!IsValid() || !std::isfinite(worldX) || !std::isfinite(worldZ) || !std::isfinite(time))
+    if (!IsValid() || !std::isfinite(point.X) || !std::isfinite(point.Z) || !std::isfinite(time))
         return false;
 
+    const OceanQuerySectorPoint split = SplitOceanQueryPoint(point);
+    const float32 x = split.LocalX;
+    const float32 z = split.LocalZ;
+    const float32 offsetX = LoopOffset(split.SectorOriginX, m_Desc.LoopLength);
+    const float32 offsetZ = LoopOffset(split.SectorOriginZ, m_Desc.LoopLength);
     OceanFFTDisplacementSample displacement{};
-    const float32 height = SampleHeightInverted(worldX, worldZ, time, &displacement);
-    const float32 e = std::max(m_Desc.SpatialResolution, 0.05f);
-    const float32 left = SampleHeightInverted(worldX - e, worldZ, time);
-    const float32 right = SampleHeightInverted(worldX + e, worldZ, time);
-    const float32 down = SampleHeightInverted(worldX, worldZ - e, time);
-    const float32 up = SampleHeightInverted(worldX, worldZ + e, time);
-    float32 nx = left - right;
-    float32 ny = 2.0f * e;
-    float32 nz = down - up;
-    const float32 nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
-    if (nlen > 1e-6f)
+    const float32 height = SampleHeightInverted(x, z, offsetX, offsetZ, time, &displacement);
+    const float32 step = std::max(m_Desc.SpatialResolution, 0.05f);
+    const float32 left = SampleHeightInverted(x - step, z, offsetX, offsetZ, time);
+    const float32 right = SampleHeightInverted(x + step, z, offsetX, offsetZ, time);
+    const float32 down = SampleHeightInverted(x, z - step, offsetX, offsetZ, time);
+    const float32 up = SampleHeightInverted(x, z + step, offsetX, offsetZ, time);
+    float32 normalX = left - right;
+    float32 normalY = 2.0f * step;
+    float32 normalZ = down - up;
+    const float32 normalLength = std::sqrt(normalX * normalX + normalY * normalY + normalZ * normalZ);
+    if (normalLength > 1e-6f)
     {
-        nx /= nlen;
-        ny /= nlen;
-        nz /= nlen;
+        normalX /= normalLength;
+        normalY /= normalLength;
+        normalZ /= normalLength;
     }
 
     OceanParamsGPU params{};
     params.SeaLevel = m_Desc.SeaLevel;
-    outSample = MakeOceanSurfaceSample(params, worldX, worldZ, height, nx, ny, nz,
-                                       OceanQuerySource::BakedFFTCPU);
+    outSample =
+        MakeOceanSurfaceSample(params, split, height, normalX, normalY, normalZ, OceanQuerySource::BakedFFTCPU);
     outSample.DisplacementWS[0] = displacement.X;
     outSample.DisplacementWS[1] = displacement.Y;
     outSample.DisplacementWS[2] = displacement.Z;
-    outSample.PositionWS[0] = worldX;
-    outSample.PositionWS[2] = worldZ;
 
     const float32 dt = std::max(m_Desc.TimeResolution * 0.5f, 1e-3f);
-    const OceanFFTDisplacementSample previous = SampleDisplacement(
-        worldX - displacement.X, worldZ - displacement.Z, time - dt);
-    const OceanFFTDisplacementSample next = SampleDisplacement(
-        worldX - displacement.X, worldZ - displacement.Z, time + dt);
+    const OceanFFTDisplacementSample previous =
+        SampleDisplacement(x - displacement.X, z - displacement.Z, offsetX, offsetZ, time - dt);
+    const OceanFFTDisplacementSample next =
+        SampleDisplacement(x - displacement.X, z - displacement.Z, offsetX, offsetZ, time + dt);
     outSample.VelocityWS[0] = (next.X - previous.X) / (2.0f * dt);
     outSample.VelocityWS[1] = (next.Y - previous.Y) / (2.0f * dt);
     outSample.VelocityWS[2] = (next.Z - previous.Z) / (2.0f * dt);
@@ -259,16 +273,11 @@ bool OceanFFTCollisionAsset::SaveBinary(const std::filesystem::path& path,
     return true;
 }
 
-bool OceanFFTCollisionAsset::LoadBinary(const std::filesystem::path& path, std::string* error)
+bool OceanFFTCollisionAsset::ParseBinary(std::span<const uint8> bytes, std::string* error)
 {
-    SharedFileReader in(path);
-    if (!in.IsOpen())
-    {
-        SetFFTCollisionError(error, "failed to open ocean FFT collision asset");
-        return false;
-    }
+    OceanByteReader in{bytes};
     char magic[sizeof(kMagic)]{};
-    if (in.Read(magic, sizeof(magic)) != static_cast<int64>(sizeof(magic)) ||
+    if (!in.Read(magic, sizeof(magic)) ||
         std::memcmp(magic, kMagic, sizeof(kMagic)) != 0)
     {
         SetFFTCollisionError(error, "invalid ocean FFT collision magic");
@@ -296,9 +305,15 @@ bool OceanFFTCollisionAsset::LoadBinary(const std::filesystem::path& path, std::
         SetFFTCollisionError(error, "ocean FFT collision data is too large");
         return false;
     }
+    // The file holds every sample that the header asks for, so a bad header reserves no memory.
+    if (count > in.Remaining() / sizeof(OceanFFTDisplacementSample))
+    {
+        SetFFTCollisionError(error, "truncated ocean FFT collision samples");
+        return false;
+    }
     std::vector<OceanFFTDisplacementSample> samples(static_cast<size_t>(count));
     const uint64 sampleBytes = samples.size() * sizeof(samples[0]);
-    if (in.Read(samples.data(), sampleBytes) != static_cast<int64>(sampleBytes))
+    if (!in.Read(samples.data(), sampleBytes))
     {
         SetFFTCollisionError(error, "truncated ocean FFT collision samples");
         return false;
@@ -310,7 +325,7 @@ uint64 OceanFFTCollisionAsset::ComputeSpectrumHash(const OceanFFTParamsGPU& para
 {
     OceanFFTParamsGPU stable = params;
     stable.Time = 0.0f;
-    return Fnv1a64(&stable, sizeof(stable));
+    return Hashing::Fnv1a64(&stable, sizeof(stable), kSpectrumHashSeed);
 }
 
 bool BakeOceanFFTCollision(const OceanFFTCollisionAssetDesc& desc,

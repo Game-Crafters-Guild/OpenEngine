@@ -34,25 +34,31 @@ const char* ValueAfter(int argc, const char* const* argv, std::string_view flag,
     return nullptr;
 }
 
-// --silent-audio, else GE_AUDIO_OUTPUT, else the device.
-Audio::AudioOutput ResolveAudioOutput(int argc, const char* const* argv, const char* environment)
+// The path after a flag that writes a file into `out`; `out` stays empty when the flag is absent. A relative path
+// is taken from `launchFolder` (the Player moves its working folder); an empty `launchFolder` leaves it as given.
+// False, with the fix logged, when no path follows the flag.
+bool ReadOutputPath(int argc, const char* const* argv, std::string_view flag, std::string_view example,
+                    const std::filesystem::path& launchFolder, std::filesystem::path& out)
 {
-    if (HasFlag(argc, argv, "--silent-audio"))
-        return Audio::AudioOutput::Silent;
-    if (!environment || environment[0] == '\0')
-        return Audio::AudioOutput::Device;
-    if (const std::optional<Audio::AudioOutput> output = Audio::TryParseAudioOutput(environment))
-        return *output;
-    Logger::Log::Warning("Player: GE_AUDIO_OUTPUT='{}' is not an audio output; ignoring it and playing on the "
-                         "device. Recognized values: silent, device.",
-                         environment);
-    return Audio::AudioOutput::Device;
+    bool present = false;
+    const char* path = ValueAfter(argc, argv, flag, present);
+    if (!present)
+        return true;
+    if (!path || std::string_view(path).starts_with("--"))
+    {
+        Logger::Log::Error("Player: {} requires a file path, for example {} {}", flag, flag, example);
+        return false;
+    }
+    out = path;
+    if (out.is_relative() && !launchFolder.empty())
+        out = launchFolder / out;
+    return true;
 }
 
 // A headless run has no render device, so these flags ask for output it cannot make.
-constexpr const char* kDeviceOnlyFlags[] = {"--write-movie",   "--screenshot",    "--hdr",
-                                            "--hdr-mode",      "--hdr-bit-depth", "--hdr-swapchain-bit-depth",
-                                            "--allow-hdr-toggle"};
+constexpr const char* kDeviceOnlyFlags[] = {"--write-movie",       "--screenshot",    "--texture-list",
+                                            "--hdr",               "--hdr-mode",      "--hdr-bit-depth",
+                                            "--hdr-swapchain-bit-depth", "--allow-hdr-toggle"};
 } // namespace
 
 bool TryParsePlayerDouble(const char* text, double& out)
@@ -80,11 +86,20 @@ bool TryParsePlayerUint64(const char* text, uint64_t& out)
 }
 
 std::optional<PlayerRunOptions> ParsePlayerRunOptions(int argc, const char* const* argv,
-                                                      const char* audioOutputEnvironment)
+                                                      const std::filesystem::path& launchFolder)
 {
     PlayerRunOptions options;
     options.Headless = HasFlag(argc, argv, "--headless");
-    options.AudioOutput = ResolveAudioOutput(argc, argv, audioOutputEnvironment);
+    options.Unpaced = HasFlag(argc, argv, "--unpaced");
+    // A windowed frame waits only for VSync or GE_FRAME_CAP, and a movie capture has no CPU frame wait.
+    if (options.Unpaced && !options.Headless)
+    {
+        Logger::Log::Error("Player: --unpaced applies only to a headless run. Add --headless, or remove --unpaced.");
+        return std::nullopt;
+    }
+    options.AudioOutput =
+        HasFlag(argc, argv, "--silent-audio") ? Audio::AudioOutput::Silent : Audio::AudioOutput::Device;
+    options.StartUnfocused = HasFlag(argc, argv, "--start-unfocused");
 
     bool present = false;
     const char* quitAfter = ValueAfter(argc, argv, "--quit-after", present);
@@ -93,6 +108,11 @@ std::optional<PlayerRunOptions> ParsePlayerRunOptions(int argc, const char* cons
         Logger::Log::Error("Player: --quit-after requires a non-negative frame count, for example --quit-after 600");
         return std::nullopt;
     }
+
+    if (!ReadOutputPath(argc, argv, "--screenshot", "frame.png", launchFolder, options.ScreenshotPath) ||
+        !ReadOutputPath(argc, argv, "--texture-list", "textures.json", launchFolder, options.TextureListPath) ||
+        !ReadOutputPath(argc, argv, "--file-open-list", "opened-files.txt", launchFolder, options.FileOpenListPath))
+        return std::nullopt;
 
     const char* fixedFps = ValueAfter(argc, argv, "--fixed-fps", present);
     if (!options.Headless)

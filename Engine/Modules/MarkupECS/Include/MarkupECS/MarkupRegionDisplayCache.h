@@ -23,7 +23,10 @@ struct MarkupRegionGroundKey
     uint32 SplineIndex = 0;
     uint32 SplineGeneration = 0;
     uint64 SplineVersion = 0;
-    float32 Matrix[16] = {};
+    // The display's frame: its ground, its mesh and its label are offsets from Anchor (the
+    // placement's WorldPosition::FrameAnchor), and FrameMatrix places the outline relative to it.
+    Mathematics::WorldPosition Anchor{};
+    Mathematics::Matrix4x4 FrameMatrix{};
     float32 SeaLevel = 0.0f;
     uint64 GroundRevision = 0;
     // The members as the region lists them (Components::MarkupRegion); none for a path.
@@ -83,22 +86,22 @@ class MarkupRegionDisplayCache
     uint64 GetMeshBuilds() const { return m_MeshBuilds; }
 
   private:
-    // A member's footprint key as last read, and the regions whose ground lists it (by handle id).
+    // A member's footprint key as last read, and the regions whose ground lists it.
     struct MemberState
     {
         MarkupFootprintKey Key;
-        std::vector<uint32> Regions;
+        std::vector<ECS::EntityHandle> Regions;
     };
 
     // Reads `member`; a changed footprint marks every region listing it.
     void RefreshMember(ECS::EntityHandle member, const MemberKeyReader& readMember);
     // Adds `region` to the reverse index of each member `key` lists, reading a member listed by no
     // other region.
-    void ListMembers(uint32 region, const MarkupRegionGroundKey& key, const MemberKeyReader& readMember);
-    void UnlistMembers(uint32 region, const MarkupRegionGroundKey& key);
+    void ListMembers(ECS::EntityHandle region, const MarkupRegionGroundKey& key, const MemberKeyReader& readMember);
+    void UnlistMembers(ECS::EntityHandle region, const MarkupRegionGroundKey& key);
 
-    FlatMap<uint32, std::unique_ptr<Entry>> m_Entries; // by the region's handle id
-    FlatMap<uint32, MemberState> m_Members;            // by the member's handle id
+    FlatMap<ECS::EntityHandle, std::unique_ptr<Entry>> m_Entries; // by the region
+    FlatMap<ECS::EntityHandle, MemberState> m_Members;            // by the member
     uint64 m_GroundBuilds = 0;
     uint64 m_MeshBuilds = 0;
     uint64 m_NextMeshRevision = 1;
